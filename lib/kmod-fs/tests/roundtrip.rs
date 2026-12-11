@@ -37,13 +37,13 @@ impl DirSink for Collect {
 #[test]
 fn slots_cover_the_shim_table() {
     // every name in the macro list is filled by the shim's table (reconfigure included)
-    let o = &OPS;
-    let filled = [o.kill_sb.is_some(), o.info.is_some(), o.root.is_some(), o.statfs.is_some(), o.sync_fs.is_some(), o.reconfigure.is_some(),
-        o.iget.is_some(), o.evict.is_some(), o.drop_caches.is_some(), o.drop_block_caches.is_some(), o.lookup.is_some(), o.getattr.is_some(),
-        o.readdir.is_some(), o.readlink.is_some(), o.xattr_get.is_some(), o.xattr_list.is_some(), o.acl_codec.is_some(), o.open.is_some(),
-        o.flush.is_some(), o.release.is_some(), o.fsync.is_some(), o.read_run.is_some()];
-    assert_eq!(filled.len(), KFsOps::SLOT_NAMES.len());
-    assert!(filled.iter().all(|&b| b));
+    // every slot of the macro list is a non-null function pointer in the shim's table
+    let base = &OPS as *const KFsOps as *const usize;
+    let words = (core::mem::size_of::<KFsOps>() - 8) / 8;
+    assert_eq!(words, KFsOps::SLOT_NAMES.len());
+    for (i, n) in KFsOps::SLOT_NAMES.iter().enumerate() {
+        assert_ne!(unsafe { *base.add(1 + i) }, 0, "slot {n} not wired in the shim");
+    }
     assert_eq!(OPS.size as usize, core::mem::size_of::<KFsOps>());
 }
 
@@ -127,7 +127,31 @@ fn ramfs_roundtrip() {
     let (fh, _) = fs.open(e.ino, 0, &cx).unwrap();
     fs.release(e.ino, fh);
     fs.fsync(e.ino, fh, false).unwrap();
-    assert_eq!(fs.create(root, b"x", NewNode::Reg, 0o644, &cx), Err(EROFS));
+    // ABI v2: mutations go through the table (the adapter and shim thunks both carry them)
+    let x = fs.create(root, b"x", NewNode::Reg, 0o644, &cx).unwrap();
+    assert_eq!(fs.lookup(root, b"x", &cx).unwrap().ino, x.ino);
+    let d = fs.create(root, b"d", NewNode::Dir, 0o755, &cx).unwrap();
+    let s2 = fs.create(d.ino, b"sl", NewNode::Symlink(b"to/x"), 0o777, &cx).unwrap();
+    let mut v = vec![];
+    fs.readlink(s2.ino, &mut v).unwrap();
+    assert_eq!(v, b"to/x");
+    fs.link(x.ino, d.ino, b"x2", &cx).unwrap();
+    fs.rename(root, b"x", d.ino, b"x3", RenameFlags(0), &cx).unwrap();
+    assert_eq!(fs.lookup(root, b"x", &cx), Err(ENOENT));
+    fs.xattr_set(x.ino, XattrNs::User, b"a", b"bb", 0).unwrap();
+    let mut xv = vec![];
+    assert_eq!(fs.xattr_get(x.ino, XattrNs::User, b"a", &mut xv), Ok(2));
+    fs.xattr_remove(x.ino, XattrNs::User, b"a").unwrap();
+    assert_eq!(fs.xattr_get(x.ino, XattrNs::User, b"a", &mut xv), Err(ENODATA));
+    let sa = SetAttr { mask: sa::MODE, mode: 0o600, ..Default::default() };
+    assert_eq!(fs.setattr(x.ino, &sa, &cx).unwrap().mode & 0o7777, 0o600);
+    assert_eq!(fs.unlink(d.ino, b"x2", false, &cx), Ok(()));
+    assert_eq!(fs.unlink(root, b"d", true, &cx), Err(ENOTEMPTY));
+    // a v1 table (size ends before the first v2 slot) keeps mutations at EROFS
+    let mut v1 = OPS;
+    v1.size = core::mem::offset_of!(KFsOps, shutdown) as u32;
+    let cp1 = kmod_fs::adapter::copy_ops(&v1);
+    assert!(cp1.create.is_none() && cp1.write_file.is_none() && cp1.read_run.is_some());
     let mut buf = [0u8; 4096];
     assert_eq!(fs.read_run(e.ino, 0, &mut buf), Err(EOPNOTSUPP));
     assert!(!fs.trait_mutations());

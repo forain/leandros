@@ -23,7 +23,7 @@ compatibility guarantee).
   new superblock. An empty slot is the trait default (or `EROFS` for a mutation). v1 covers what a
   read-only file system needs: `info root statfs sync_fs reconfigure iget evict drop_caches
   drop_block_caches lookup getattr readdir readlink xattr_get xattr_list acl_codec open flush release
-  fsync read_run`. Mutation slots are added later (append at the end of the macro list).
+  fsync read_run`. ABI v2 (lane fusemod) appended the mutation and handle-I/O slots, see "ABI v2" below.
 - Marshalling: `R<T>` is `0`/`-errno` plus an out pointer; `Cx`, `Attr`, `Entry`, `StatFs` are fscore's own
   `repr(C)` structs (layout asserted in fscore); readlink/xattr output and directory entries go through
   kernel-owned sinks (`KSink`, `KDirSink`).
@@ -140,3 +140,19 @@ kernel feature `drv-xfs-fs` out (so no xfs code is linked), sets `mod-xfs-fs` an
   with an fd / mapping held, unmount under the holders and touch before and after rmmod, reload x3 with tree hash, 200x
   mount/umount memory check, 50x load/rmmod memory check, 200x mount/umount against a concurrent rmmod loop (twice), blacklist,
   then `xfsrotest.py` and `xfsrecov.py` on the same variant tree.
+
+## ABI v2: mutation slots (lane fusemod)
+
+Appended after `read_run` in the `kfs_ops!` list, so a v1 module (hellofs, xfs) has a smaller `size` and the kernel
+sees every v2 slot empty: mutations stay `EROFS` exactly as before. A module fills what it implements:
+
+`shutdown`, `setattr`, `create` (mkdir / symlink / mknod / tmpfile through `KNewNode { kind: KNN_*, rdev, target, tlen }`), `link`,
+`unlink` (`rmdir` flag), `rename` (renameat2 flags), `xattr_set`, `xattr_remove`, `fallocate`, `remote_access`, `read_file`,
+`write_file`, `write_append` (returns the offset written at). `KFSI_TRAIT_MUT` in `KFsInfo::flags` tells `fscore::serve`
+to route mutating requests to the traits. Pointers handed to `read_file`/`write_file`/`write_append` may be user memory, as in the
+in-kernel traits: a module needs a uaccess kapi (not yet exported; the first user is FUSE) before it can dereference them.
+Not yet in v2 (needed by FUSE as a module, see TODO.md): `create_open`, `poll`, `ioctl`, `seek_data_hole`, `write_direct`/`read_direct`,
+`writepages`, `iomap_*`, `getattr_ttl`/`lookup2` (TTL/negative answers).
+
+The host round trip (`lib/kmod-fs/tests/roundtrip.rs`) exercises every v2 slot through shim and adapter over `RamFs` and checks that a
+v1-sized table leaves them empty; `slots_cover_the_shim_table` fails when a slot is added to the macro and not wired in the shim.

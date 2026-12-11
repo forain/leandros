@@ -98,6 +98,46 @@ extern "C" fn t_read_run(sb: usize, ino: u64, off: u64, buf: *mut u8, len: usize
     match fs(sb).read_run(Ino(ino), off, b) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
 }
 
+extern "C" fn t_shutdown(sb: usize) { fs(sb).shutdown() }
+extern "C" fn t_setattr(sb: usize, ino: u64, sa: *const SetAttr, cx: *const Cx, out: *mut Attr) -> i32 {
+    rv(fs(sb).setattr(Ino(ino), unsafe { &*sa }, unsafe { &*cx }), |a| unsafe { *out = a })
+}
+extern "C" fn t_create(sb: usize, dir: u64, name: *const u8, nlen: usize, nn: *const KNewNode, mode: u32, cx: *const Cx, out: *mut Entry) -> i32 {
+    let k = unsafe { &*nn };
+    let n = match k.kind {
+        KNN_REG => NewNode::Reg, KNN_DIR => NewNode::Dir, KNN_SYMLINK => NewNode::Symlink(bytes(k.target, k.tlen)),
+        KNN_CHR => NewNode::Chr(k.rdev), KNN_BLK => NewNode::Blk(k.rdev), KNN_FIFO => NewNode::Fifo, KNN_SOCK => NewNode::Sock,
+        KNN_WHITEOUT => NewNode::Whiteout, KNN_TMPFILE => NewNode::Tmpfile, _ => return -22,
+    };
+    rv(fs(sb).create(Ino(dir), bytes(name, nlen), n, mode, unsafe { &*cx }), |e| unsafe { *out = e })
+}
+extern "C" fn t_link(sb: usize, ino: u64, dir: u64, name: *const u8, nlen: usize, cx: *const Cx, out: *mut Entry) -> i32 {
+    rv(fs(sb).link(Ino(ino), Ino(dir), bytes(name, nlen), unsafe { &*cx }), |e| unsafe { *out = e })
+}
+extern "C" fn t_unlink(sb: usize, dir: u64, name: *const u8, nlen: usize, rmdir: u32, cx: *const Cx) -> i32 {
+    rv(fs(sb).unlink(Ino(dir), bytes(name, nlen), rmdir != 0, unsafe { &*cx }), |_| ())
+}
+extern "C" fn t_rename(sb: usize, od: u64, on: *const u8, onl: usize, nd: u64, nn: *const u8, nnl: usize, flags: u32, cx: *const Cx) -> i32 {
+    rv(fs(sb).rename(Ino(od), bytes(on, onl), Ino(nd), bytes(nn, nnl), RenameFlags(flags), unsafe { &*cx }), |_| ())
+}
+extern "C" fn t_xattr_set(sb: usize, ino: u64, ns: u32, name: *const u8, nlen: usize, v: *const u8, vlen: usize, flags: u32) -> i32 {
+    rv(fs(sb).xattr_set(Ino(ino), ns_of(ns), bytes(name, nlen), bytes(v, vlen), flags), |_| ())
+}
+extern "C" fn t_xattr_remove(sb: usize, ino: u64, ns: u32, name: *const u8, nlen: usize) -> i32 {
+    rv(fs(sb).xattr_remove(Ino(ino), ns_of(ns), bytes(name, nlen)), |_| ())
+}
+extern "C" fn t_fallocate(sb: usize, ino: u64, mode: u32, off: u64, len: u64) -> i32 { rv(fs(sb).fallocate(Ino(ino), mode, off, len), |_| ()) }
+extern "C" fn t_remote_access(sb: usize, ino: u64, mask: u32, cx: *const Cx) -> i32 { rv(fs(sb).remote_access(Ino(ino), mask, unsafe { &*cx }), |_| ()) }
+extern "C" fn t_read_file(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8, len: usize, cx: *const Cx) -> i64 {
+    match fs(sb).read_file(Ino(ino), Fh(fh), off, dst, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
+}
+extern "C" fn t_write_file(sb: usize, ino: u64, fh: u64, off: u64, src: *const u8, len: usize, cx: *const Cx) -> i64 {
+    match fs(sb).write_file(Ino(ino), Fh(fh), off, src, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
+}
+extern "C" fn t_write_append(sb: usize, ino: u64, fh: u64, src: *const u8, len: usize, cx: *const Cx, off: *mut u64) -> i64 {
+    match fs(sb).write_append(Ino(ino), Fh(fh), src, len, unsafe { &*cx }) { Ok((n, o)) => { unsafe { *off = o; } n as i64 } Err(e) => -(e.0 as i64) }
+}
+
 /// The ops table of every module superblock.
 pub static OPS: KFsOps = KFsOps {
     kill_sb: Some(t_kill_sb), info: Some(t_info), root: Some(t_root), statfs: Some(t_statfs), sync_fs: Some(t_sync_fs),
@@ -105,7 +145,11 @@ pub static OPS: KFsOps = KFsOps {
     drop_block_caches: Some(t_drop_block_caches), lookup: Some(t_lookup), getattr: Some(t_getattr),
     readdir: Some(t_readdir), readlink: Some(t_readlink), xattr_get: Some(t_xattr_get), xattr_list: Some(t_xattr_list),
     acl_codec: Some(t_acl_codec), open: Some(t_open), flush: Some(t_flush), release: Some(t_release),
-    fsync: Some(t_fsync), read_run: Some(t_read_run), ..KFsOps::EMPTY
+    fsync: Some(t_fsync), read_run: Some(t_read_run),
+    shutdown: Some(t_shutdown), setattr: Some(t_setattr), create: Some(t_create), link: Some(t_link), unlink: Some(t_unlink),
+    rename: Some(t_rename), xattr_set: Some(t_xattr_set), xattr_remove: Some(t_xattr_remove), fallocate: Some(t_fallocate),
+    remote_access: Some(t_remote_access), read_file: Some(t_read_file), write_file: Some(t_write_file), write_append: Some(t_write_append),
+    ..KFsOps::EMPTY
 };
 
 /// Rebuild an `FsContext` from the kernel's flat view.

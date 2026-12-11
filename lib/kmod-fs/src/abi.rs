@@ -9,7 +9,7 @@
 //!
 //! `KFsOps` slots take the module's superblock handle `sb` first. They are called by the kernel
 //! WITHOUT crossing the module gate: a live superblock pins its module (rmmod answers EBUSY).
-use fscore::{Attr, Cx, Entry, StatFs};
+use fscore::{Attr, Cx, Entry, SetAttr, StatFs};
 
 /// `KFsInfo::flags`.
 pub const KFSI_TRAIT_MUT: u32 = 1;
@@ -65,6 +65,22 @@ pub struct KFsCtx {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct KSb { pub ops: *const KFsOps, pub sb: usize }
+
+/// `KNewNode::kind` values (`fscore::NewNode`).
+pub const KNN_REG: u32 = 0;
+pub const KNN_DIR: u32 = 1;
+pub const KNN_SYMLINK: u32 = 2;
+pub const KNN_CHR: u32 = 3;
+pub const KNN_BLK: u32 = 4;
+pub const KNN_FIFO: u32 = 5;
+pub const KNN_SOCK: u32 = 6;
+pub const KNN_WHITEOUT: u32 = 7;
+pub const KNN_TMPFILE: u32 = 8;
+
+/// `fscore::NewNode` as plain data: `rdev` for chr/blk, `target` (ptr, len) for a symlink.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KNewNode { pub kind: u32, pub _pad: u32, pub rdev: u64, pub target: *const u8, pub tlen: usize }
 
 /// Append-only byte sink owned by the kernel (readlink target, xattr value, xattr names). Returns 0.
 #[repr(C)]
@@ -159,6 +175,30 @@ kfs_ops! {
     fsync: fn(usize, u64, u64, u32) -> i32;
     /// One contiguous run of whole pages; returns the bytes that exist or -errno.
     read_run: fn(usize, u64, u64, *mut u8, usize) -> i64;
+
+    // ---- ABI v2: mutation and handle I/O slots (a read-only module leaves all of them empty) ----
+    /// Last reference gone: `SuperOps::shutdown`.
+    shutdown: fn(usize);
+    setattr: fn(usize, u64, *const SetAttr, *const Cx, *mut Attr) -> i32;
+    /// (sb, dir, name, nlen, node, mode, cx, out). Covers mkdir/symlink/mknod/tmpfile through `KNewNode`.
+    create: fn(usize, u64, *const u8, usize, *const KNewNode, u32, *const Cx, *mut Entry) -> i32;
+    /// (sb, ino, dir, name, nlen, cx, out)
+    link: fn(usize, u64, u64, *const u8, usize, *const Cx, *mut Entry) -> i32;
+    /// (sb, dir, name, nlen, rmdir, cx)
+    unlink: fn(usize, u64, *const u8, usize, u32, *const Cx) -> i32;
+    /// (sb, old dir, old name, olen, new dir, new name, nlen, flags, cx)
+    rename: fn(usize, u64, *const u8, usize, u64, *const u8, usize, u32, *const Cx) -> i32;
+    /// (sb, ino, ns, name, nlen, value, vlen, flags)
+    xattr_set: fn(usize, u64, u32, *const u8, usize, *const u8, usize, u32) -> i32;
+    xattr_remove: fn(usize, u64, u32, *const u8, usize) -> i32;
+    fallocate: fn(usize, u64, u32, u64, u64) -> i32;
+    remote_access: fn(usize, u64, u32, *const Cx) -> i32;
+    /// (sb, ino, fh, off, dst, len, cx) -> bytes or -errno. `dst` is kernel or user memory (see doc).
+    read_file: fn(usize, u64, u64, u64, *mut u8, usize, *const Cx) -> i64;
+    /// (sb, ino, fh, off, src, len, cx) -> bytes or -errno.
+    write_file: fn(usize, u64, u64, u64, *const u8, usize, *const Cx) -> i64;
+    /// (sb, ino, fh, src, len, cx, offset out) -> bytes or -errno.
+    write_append: fn(usize, u64, u64, *const u8, usize, *const Cx, *mut u64) -> i64;
 }
 
 // ── module -> kernel (kapi_*) ────────────────────────────────────────────────────────────────

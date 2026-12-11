@@ -80,6 +80,8 @@ extern "C" fn dir_push(ctx: usize, name: *const u8, nlen: usize, ino: u64, kind:
     sink.push(n, Ino(ino), k, next, p) as i32
 }
 
+fn ns_num(ns: XattrNs) -> u32 { match ns { XattrNs::User => 0, XattrNs::Trusted => 1, XattrNs::Security => 2, XattrNs::System => 3 } }
+
 impl SuperOps for ModFs {
     fn info(&self) -> FsInfo { self.info }
     fn root(&self) -> Ino { Ino(self.ops.root.map_or(1, |f| f(self.sb))) }
@@ -102,6 +104,7 @@ impl SuperOps for ModFs {
     fn trait_mutations(&self) -> bool { self.flags & KFSI_TRAIT_MUT != 0 }
     fn atomic_trunc(&self) -> bool { self.flags & KFSI_ATOMIC_TRUNC != 0 }
     fn has_ioctl(&self) -> bool { self.flags & KFSI_HAS_IOCTL != 0 }
+    fn shutdown(&self) { if let Some(f) = self.ops.shutdown { f(self.sb) } }
 }
 
 impl InodeOps for ModFs {
@@ -115,7 +118,11 @@ impl InodeOps for ModFs {
         let mut a = Attr::default();
         match f(self.sb, ino.0, &mut a) { 0 => Ok(a), r => Err(e(r)) }
     }
-    fn setattr(&self, _: Ino, _: &SetAttr, _: &Cx) -> R<Attr> { Err(EROFS) }
+    fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> {
+        let f = self.ops.setattr.ok_or(EROFS)?;
+        let mut a = Attr::default();
+        match f(self.sb, ino.0, sa, cx, &mut a) { 0 => Ok(a), r => Err(e(r)) }
+    }
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let f = self.ops.readdir.ok_or(ENOTDIR)?;
         let mut s: &mut dyn DirSink = sink;
@@ -126,13 +133,44 @@ impl InodeOps for ModFs {
         let f = self.ops.readlink.ok_or(EINVAL)?;
         match with_sink(out, |s| f(self.sb, ino.0, s)) { 0 => Ok(()), r => Err(e(r)) }
     }
-    fn create(&self, _: Ino, _: &[u8], _: NewNode<'_>, _: u32, _: &Cx) -> R<Entry> { Err(EROFS) }
-    fn link(&self, _: Ino, _: Ino, _: &[u8], _: &Cx) -> R<Entry> { Err(EROFS) }
-    fn unlink(&self, _: Ino, _: &[u8], _: bool, _: &Cx) -> R<()> { Err(EROFS) }
-    fn rename(&self, _: Ino, _: &[u8], _: Ino, _: &[u8], _: RenameFlags, _: &Cx) -> R<()> { Err(EROFS) }
+    fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
+        let f = self.ops.create.ok_or(EROFS)?;
+        let (kind, rdev, t): (u32, u64, &[u8]) = match n {
+            NewNode::Reg => (KNN_REG, 0, &[]), NewNode::Dir => (KNN_DIR, 0, &[]), NewNode::Symlink(t) => (KNN_SYMLINK, 0, t),
+            NewNode::Chr(d) => (KNN_CHR, d, &[]), NewNode::Blk(d) => (KNN_BLK, d, &[]), NewNode::Fifo => (KNN_FIFO, 0, &[]),
+            NewNode::Sock => (KNN_SOCK, 0, &[]), NewNode::Whiteout => (KNN_WHITEOUT, 0, &[]), NewNode::Tmpfile => (KNN_TMPFILE, 0, &[]),
+        };
+        let kn = KNewNode { kind, _pad: 0, rdev, target: t.as_ptr(), tlen: t.len() };
+        let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
+        match f(self.sb, dir.0, name.as_ptr(), name.len(), &kn, mode, cx, o.as_mut_ptr()) { 0 => Ok(unsafe { o.assume_init() }), r => Err(e(r)) }
+    }
+    fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
+        let f = self.ops.link.ok_or(EROFS)?;
+        let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
+        match f(self.sb, ino.0, dir.0, name.as_ptr(), name.len(), cx, o.as_mut_ptr()) { 0 => Ok(unsafe { o.assume_init() }), r => Err(e(r)) }
+    }
+    fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()> {
+        let f = self.ops.unlink.ok_or(EROFS)?;
+        match f(self.sb, dir.0, name.as_ptr(), name.len(), rmdir as u32, cx) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], fl: RenameFlags, cx: &Cx) -> R<()> {
+        let f = self.ops.rename.ok_or(EROFS)?;
+        match f(self.sb, od.0, on.as_ptr(), on.len(), nd.0, nn.as_ptr(), nn.len(), fl.0, cx) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
+        let f = self.ops.xattr_set.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, ino.0, ns_num(ns), name.as_ptr(), name.len(), v.as_ptr(), v.len(), flags) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
+        let f = self.ops.xattr_remove.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, ino.0, ns_num(ns), name.as_ptr(), name.len()) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn remote_access(&self, ino: Ino, mask: u32, cx: &Cx) -> R<()> {
+        match self.ops.remote_access { None => Ok(()), Some(f) => match f(self.sb, ino.0, mask, cx) { 0 => Ok(()), r => Err(e(r)) } }
+    }
     fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
         let f = self.ops.xattr_get.ok_or(EOPNOTSUPP)?;
-        let n = match ns { XattrNs::User => 0, XattrNs::Trusted => 1, XattrNs::Security => 2, XattrNs::System => 3 };
+        let n = ns_num(ns);
         match with_sink(out, |s| f(self.sb, ino.0, n, name.as_ptr(), name.len(), s)) {
             r if r >= 0 => Ok(r as usize),
             r => Err(Errno((-r) as i32)),
@@ -159,6 +197,23 @@ impl FileOps for ModFs {
     fn release(&self, ino: Ino, fh: Fh) { if let Some(f) = self.ops.release { f(self.sb, ino.0, fh.0) } }
     fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()> {
         match self.ops.fsync { None => Ok(()), Some(f) => match f(self.sb, ino.0, fh.0, datasync as u32) { 0 => Ok(()), r => Err(e(r)) } }
+    }
+    fn fallocate(&self, ino: Ino, mode: u32, off: u64, len: u64) -> R<()> {
+        let f = self.ops.fallocate.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, ino.0, mode, off, len) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
+        let f = self.ops.read_file.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, ino.0, fh.0, off, dst, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
+    }
+    fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
+        let f = self.ops.write_file.ok_or(EROFS)?;
+        match f(self.sb, ino.0, fh.0, off, src, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
+    }
+    fn write_append(&self, ino: Ino, fh: Fh, src: *const u8, len: usize, cx: &Cx) -> R<(usize, u64)> {
+        let f = self.ops.write_append.ok_or(EOPNOTSUPP)?;
+        let mut off = 0u64;
+        match f(self.sb, ino.0, fh.0, src, len, cx, &mut off) { r if r >= 0 => Ok((r as usize, off)), r => Err(Errno((-r) as i32)) }
     }
 }
 
