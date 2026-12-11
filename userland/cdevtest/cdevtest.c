@@ -196,17 +196,30 @@ static void devtmpfs_dynamic(void) {
     printf("cdevtest: devtmpfs_dynamic done\n");
 }
 
-/* `cdevtest bench`: ns per open+close and per stat of /dev/null (the S3 perf gate, knob on vs off). */
-static void bench(void) {
+/* `cdevtest bench`: ns per open+close and per stat of device nodes (the S3 perf gate, knob on vs off). */
+static long bench_ns(struct timespec a, struct timespec b, int n) {
+    return ((b.tv_sec - a.tv_sec) * 1000000000L + (b.tv_nsec - a.tv_nsec)) / n;
+}
+static void bench_open(const char *p) {
+    struct timespec a, b; const int N = 20000; int f = open(p, O_RDWR);
+    if (f < 0) { printf("cdevtest bench: open+close %s skipped\n", p); return; }
+    close(f);
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int i = 0; i < N; i++) { f = open(p, O_RDWR); if (f >= 0) close(f); }
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    printf("cdevtest bench: open+close %s %ld ns\n", p, bench_ns(a, b, N));
+}
+static void bench_stat(const char *p) {
     struct timespec a, b; struct stat st; const int N = 20000;
+    if (stat(p, &st) < 0) { printf("cdevtest bench: stat %s skipped\n", p); return; }
     clock_gettime(CLOCK_MONOTONIC, &a);
-    for (int i = 0; i < N; i++) { int f = open("/dev/null", O_RDWR); if (f >= 0) close(f); }
+    for (int i = 0; i < N; i++) stat(p, &st);
     clock_gettime(CLOCK_MONOTONIC, &b);
-    printf("cdevtest bench: open+close /dev/null %ld ns\n", ((b.tv_sec - a.tv_sec) * 1000000000L + (b.tv_nsec - a.tv_nsec)) / N);
-    clock_gettime(CLOCK_MONOTONIC, &a);
-    for (int i = 0; i < N; i++) stat("/dev/null", &st);
-    clock_gettime(CLOCK_MONOTONIC, &b);
-    printf("cdevtest bench: stat /dev/null %ld ns\n", ((b.tv_sec - a.tv_sec) * 1000000000L + (b.tv_nsec - a.tv_nsec)) / N);
+    printf("cdevtest bench: stat %s %ld ns\n", p, bench_ns(a, b, N));
+}
+static void bench(void) {
+    bench_open("/dev/null"); bench_stat("/dev/null");
+    bench_stat("/dev/dri/card0"); bench_open("/dev/tty");
 }
 
 int main(int argc, char **argv) {

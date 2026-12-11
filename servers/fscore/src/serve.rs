@@ -1259,22 +1259,22 @@ impl Serve {
 }
 
 // ── registry by port (the vfs asks for handle resolution) ─────────────────────────────────────
-static SERVES: Mutex<Vec<(u32, Arc<Serve>)>> = Mutex::new(Vec::new());
+static SERVES: spin::RwLock<Vec<(u32, Arc<Serve>)>> = spin::RwLock::new(Vec::new());
 
 pub fn register(port: u32, s: Arc<Serve>) {
-    let mut g = SERVES.lock();
+    let mut g = SERVES.write();
     g.retain(|e| e.0 != port);
     s.port.store(port, Relaxed);
     g.push((port, s));
 }
 /// Global drop_caches bit 2: every mounted filesystem forgets its private metadata caches.
 pub fn drop_block_caches() {
-    let v: Vec<Arc<Serve>> = SERVES.lock().iter().map(|e| e.1.clone()).collect();
+    let v: Vec<Arc<Serve>> = SERVES.read().iter().map(|e| e.1.clone()).collect();
     for s in v { s.fs.drop_block_caches(); }
 }
-pub fn unregister(port: u32) { SERVES.lock().retain(|e| e.0 != port); }
+pub fn unregister(port: u32) { SERVES.write().retain(|e| e.0 != port); }
 /// Every registered mount's `Serve` (periodic write-back walks them).
-pub fn all() -> Vec<Arc<Serve>> { SERVES.lock().iter().map(|e| e.1.clone()).collect() }
+pub fn all() -> Vec<Arc<Serve>> { SERVES.read().iter().map(|e| e.1.clone()).collect() }
 /// True when `port` has a registered `Serve` (no Arc clone: read hot path).
-pub fn has(port: u32) -> bool { SERVES.lock().iter().any(|e| e.0 == port) }
-pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.lock().iter().find(|e| e.0 == port).map(|e| e.1.clone()) }
+pub fn has(port: u32) -> bool { SERVES.read().iter().any(|e| e.0 == port) }
+pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.read().iter().find(|e| e.0 == port).map(|e| e.1.clone()) }

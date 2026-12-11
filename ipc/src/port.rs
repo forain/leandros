@@ -24,7 +24,7 @@
 
 #[cfg(not(feature = "kernel"))]
 use spin::Mutex;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use super::message::Message;
 
 extern crate alloc;
@@ -199,6 +199,7 @@ impl PortTable {
     fn remove(&mut self, idx: usize) -> Option<Queue> {
         let e = self.slots[idx].entry.take()?;
         let g = self.slots[idx].gen;
+        dh_remove(make_id(g, idx));
         self.slots[idx].gen = if g >= GEN_MAX { 0 } else { g + 1 };
         self.push_free(idx);
         self.live -= 1;
@@ -235,6 +236,46 @@ fn note_high_water(live: usize, owner_pid: u32) {
     port_serial_debug(" new high water, pid=");
     port_serial_dec(owner_pid as usize);
     port_serial_debug("\n");
+}
+
+/// Lock-free index of the direct handlers (every in-kernel file system answers through one): a port id hashed into a small
+/// open-addressed table, so `call_direct` (one per file system operation) does not take the global port-table lock. Entries
+/// are written and cleared only with PORT_TABLE held; a lookup that misses falls back to the locked path.
+const DH_SLOTS: usize = 256;
+const DH_PROBE: usize = 8;
+struct DirectSlot { id: AtomicU32, h: AtomicUsize }
+static DIRECT: [DirectSlot; DH_SLOTS] = [const { DirectSlot { id: AtomicU32::new(0), h: AtomicUsize::new(0) } }; DH_SLOTS];
+#[inline] fn dh_hash(id: u32) -> usize { (id.wrapping_mul(0x9E37_79B1) >> 8) as usize }
+/// PORT_TABLE held.
+fn dh_insert(id: u32, h: HandlerFn) {
+    for i in 0..DH_PROBE {
+        let s = &DIRECT[(dh_hash(id) + i) % DH_SLOTS];
+        let cur = s.id.load(Ordering::Relaxed);
+        if cur == 0 || cur == id {
+            s.id.store(0, Ordering::Release);
+            s.h.store(h as usize, Ordering::Release);
+            s.id.store(id, Ordering::Release);
+            return;
+        }
+    }
+}
+/// PORT_TABLE held.
+fn dh_remove(id: u32) {
+    for i in 0..DH_PROBE {
+        let s = &DIRECT[(dh_hash(id) + i) % DH_SLOTS];
+        if s.id.load(Ordering::Relaxed) == id { s.id.store(0, Ordering::Release); s.h.store(0, Ordering::Release); }
+    }
+}
+#[inline] fn dh_lookup(id: u32) -> Option<HandlerFn> {
+    for i in 0..DH_PROBE {
+        let s = &DIRECT[(dh_hash(id) + i) % DH_SLOTS];
+        if s.id.load(Ordering::Acquire) == id {
+            let h = s.h.load(Ordering::Acquire);
+            // SAFETY: only `dh_insert` stores a non-zero value, and it stores a `HandlerFn`.
+            if h != 0 && s.id.load(Ordering::Acquire) == id { return Some(unsafe { core::mem::transmute::<usize, HandlerFn>(h) }); }
+        }
+    }
+    None
 }
 
 #[cfg(feature = "kernel")]
@@ -440,6 +481,7 @@ pub fn send(port: Port, msg: Message) -> Result<(), SendError> {
 /// took the table twice more). `None` when the port has no direct handler (a real IPC queue
 /// port) or does not exist: the caller then takes the queued path.
 pub fn call_direct(port: Port, msg: &Message, caller_pid: u32) -> Option<Message> {
+    if let Some(h) = dh_lookup(port) { return Some(h(msg, caller_pid, port)); }
     let handler = PORT_TABLE.lock().entry(port)?.handler?;
     Some(handler(msg, caller_pid, port))
 }
@@ -455,7 +497,7 @@ pub fn call_direct(port: Port, msg: &Message, caller_pid: u32) -> Option<Message
 pub fn register_handler(port: Port, handler: HandlerFn) -> bool {
     let mut table = PORT_TABLE.lock();
     match table.entry_mut(port) {
-        Some(e) => { e.handler = Some(handler); true }
+        Some(e) => { e.handler = Some(handler); dh_insert(port, handler); true }
         None => false,
     }
 }

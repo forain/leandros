@@ -18689,7 +18689,8 @@ pub fn write_stat_full_blocks(
 /// As `write_stat_full`, but also fills `st_rdev` (device number) for
 /// character/block device nodes. The st_rdev offset is arch-specific
 /// (x86-64: 40, aarch64: 32 — see the layout comment above).
-pub fn write_stat_full_rdev(
+/// The `struct stat` image for the caller's user namespace, built in a kernel buffer (one copy out serves a whole stat).
+fn build_stat_rdev(
     stat_ptr: usize,
     mode:     u32,
     nlink:    u64,
@@ -18698,7 +18699,7 @@ pub fn write_stat_full_rdev(
     uid:      u32,
     gid:      u32,
     rdev:     u64,
-) {
+) -> [u8; STAT_SIZE] {
     // Kernel buffers carry kuids; translation happens only on the copy to
     // user memory, as the calling task's user namespace sees them (65534
     // unmapped). Kernel callers (exec_setid, access checks) read raw kuids.
@@ -18709,9 +18710,9 @@ pub fn write_stat_full_rdev(
     let (uid, gid) = if to_user {
         (sched::ns::view_id(0, uid), sched::ns::view_id(1, gid))
     } else { (uid, gid) };
+    let mut kb = [0u8; STAT_SIZE];
     unsafe {
         // Built in a kernel buffer, then one PAN-safe copy out.
-        let mut kb = [0u8; STAT_SIZE];
         let p = kb.as_mut_ptr();
         (p.add(0) as *mut u64).write_unaligned(1u64); // st_dev
         (p.add(8) as *mut u64).write_unaligned(ino);  // st_ino
@@ -18737,8 +18738,22 @@ pub fn write_stat_full_rdev(
 
         (p.add(48) as *mut u64).write_unaligned(size);                // st_size
         (p.add(64) as *mut u64).write_unaligned((size + 511) / 512);  // st_blocks
-        sched::uaccess::copy_raw(stat_ptr as *mut u8, kb.as_ptr(), STAT_SIZE);
     }
+    kb
+}
+
+pub fn write_stat_full_rdev(
+    stat_ptr: usize,
+    mode:     u32,
+    nlink:    u64,
+    size:     u64,
+    ino:      u64,
+    uid:      u32,
+    gid:      u32,
+    rdev:     u64,
+) {
+    let kb = build_stat_rdev(stat_ptr, mode, nlink, size, ino, uid, gid, rdev);
+    unsafe { sched::uaccess::copy_raw(stat_ptr as *mut u8, kb.as_ptr(), STAT_SIZE); }
 }
 
 /// Fill `st_atim` / `st_mtim` / `st_ctim` (bytes 72..120 on both ABIs: three
@@ -19360,7 +19375,31 @@ fn stat_common(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message {
     r
 }
 
+/// One stat/lstat on the fscore mount behind `port`.
+fn stat_mount_call(port: u32, path_ptr: usize, stat_ptr: usize, follow: bool, src: &mut DevSrc) -> Message {
+    let mut proxy = Message::empty();
+    proxy.tag = if follow { VFS_STAT } else { VFS_LSTAT };
+    proxy.data[0..8].copy_from_slice(&(path_ptr as u64).to_le_bytes());
+    proxy.data[8..16].copy_from_slice(&(stat_ptr as u64).to_le_bytes());
+    let mut r = call_port(port, proxy);
+    // A mount server that predates VFS_LSTAT answers ENOSYS; degrade to stat rather than failing the call outright.
+    if !follow && reply_val(&r) == -38 {
+        let mut retry = Message::empty();
+        retry.tag = VFS_STAT;
+        retry.data[0..8].copy_from_slice(&(path_ptr as u64).to_le_bytes());
+        retry.data[8..16].copy_from_slice(&(stat_ptr as u64).to_le_bytes());
+        r = call_port(port, retry);
+    }
+    *src = DevSrc::Port(port);
+    r
+}
+
 fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool, src: &mut DevSrc) -> Message {
+    // /dev is a memfs mount (devtmpfs.memfs): its nodes are answered by the mount, none of the synthesised
+    // /proc, /dev/pts, mqueue or namespace-file cases below can apply, so go straight to it.
+    if devtmpfs::on() && path.starts_with(b"/dev/") && !dev_special(path) {
+        if let Some(port) = find_mount_port(path) { return stat_mount_call(port, path_ptr, stat_ptr, follow, src); }
+    }
 
     if !mount_only_path(path) {
     // /proc/self and /proc/thread-self are symlinks: lstat describes the link
@@ -19623,24 +19662,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     }
 
     // Fall back to mounted filesystems.
-    if let Some(port) = find_mount_port(path) {
-        let mut proxy = Message::empty();
-        proxy.tag = if follow { VFS_STAT } else { VFS_LSTAT };
-        proxy.data[0..8].copy_from_slice(&(path_ptr as u64).to_le_bytes());
-        proxy.data[8..16].copy_from_slice(&(stat_ptr as u64).to_le_bytes());
-        let mut r = call_port(port, proxy);
-        // A mount server that predates VFS_LSTAT answers ENOSYS; degrade to
-        // stat rather than failing the call outright.
-        if !follow && reply_val(&r) == -38 {
-            let mut retry = Message::empty();
-            retry.tag = VFS_STAT;
-            retry.data[0..8].copy_from_slice(&(path_ptr as u64).to_le_bytes());
-            retry.data[8..16].copy_from_slice(&(stat_ptr as u64).to_le_bytes());
-            r = call_port(port, retry);
-        }
-        *src = DevSrc::Port(port);
-        return r;
-    }
+    if let Some(port) = find_mount_port(path) { return stat_mount_call(port, path_ptr, stat_ptr, follow, src); }
 
     err_reply(-2) // ENOENT
 }
@@ -19858,10 +19880,13 @@ impl fscore::serve::Host for FscoreHost {
         src.is_empty() || unsafe { sched::uaccess::copy_raw(dst as *mut u8, src.as_ptr(), src.len()) } == 0
     }
     fn write_stat(&self, ptr: u64, ino: u64, a: &fscore::Attr) {
-        write_stat_full_rdev(ptr as usize, a.mode, a.nlink as u64, a.size, ino, a.uid, a.gid, a.rdev);
-        unsafe { sched::uaccess::copy_raw((ptr as *mut u8).add(64), &a.blocks as *const u64 as *const u8, 8); }
+        // One kernel-side image, one copy out (was four: struct, blocks, times).
+        let mut kb = build_stat_rdev(ptr as usize, a.mode, a.nlink as u64, a.size, ino, a.uid, a.gid, a.rdev);
+        kb[64..72].copy_from_slice(&a.blocks.to_ne_bytes());
         let ts = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
-        write_stat_times(ptr as usize, ts(a.atime_ns), ts(a.mtime_ns), ts(a.ctime_ns));
+        let (at, mt, ct) = (ts(a.atime_ns), ts(a.mtime_ns), ts(a.ctime_ns));
+        for (i, v) in [at.0, at.1, mt.0, mt.1, ct.0, ct.1].iter().enumerate() { kb[72 + i * 8..80 + i * 8].copy_from_slice(&v.to_ne_bytes()); }
+        unsafe { sched::uaccess::copy_raw(ptr as *mut u8, kb.as_ptr(), STAT_SIZE); }
     }
     fn get(&self, src: u64, n: usize) -> Option<Vec<u8>> {
         let mut v = alloc::vec![0u8; n];
