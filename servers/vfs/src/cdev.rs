@@ -327,8 +327,28 @@ fn port_open(pid: u32, port: u32, dev_id: u32, notify_open: bool, flags: u32) ->
 /// `cdev.selftest=1`: register `n` dummy port devices `/dev/cdevself<i>` numbered 240:i, to prove
 /// the table holds more than the 32 slots the old registry had (cdevtest `cdev_many`).
 pub fn selftest_register(n: u32) {
+    SELFTEST.store(true, Ordering::Release);
     for i in 0..n {
         let name: &'static str = alloc::boxed::Box::leak(alloc::format!("/dev/cdevself{}", i).into_boxed_str());
         add_port(name, 0, i, 240, i, false);
     }
+}
+
+/// Set by `selftest_register` (`cdev.selftest=1`): `/proc/sys/kernel/cdev_selftest` exists.
+pub static SELFTEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Write to `/proc/sys/kernel/cdev_selftest` (`cdev.selftest=1` only): `+<path> <minor>` registers the port device
+/// `<path>` as 241:<minor> (a device that appears on demand, like a hot-plugged input node), `-<minor>` unregisters it.
+pub fn selftest_ctl(cmd: &[u8]) -> Result<(), i32> {
+    let s = core::str::from_utf8(cmd).map_err(|_| -22)?.trim();
+    let num = |t: &str| t.parse::<u32>().map_err(|_| -22);
+    if let Some(r) = s.strip_prefix('+') {
+        let (path, min) = r.rsplit_once(' ').ok_or(-22)?;
+        if !path.starts_with("/dev/") { return Err(-22); }
+        let name: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(path).into_boxed_str());
+        add_port(name, 0, num(min)?, 241, num(min)?, false);
+        Ok(())
+    } else if let Some(r) = s.strip_prefix('-') {
+        if remove_port(0, num(r)?) { Ok(()) } else { Err(-2) }
+    } else { Err(-22) }
 }
