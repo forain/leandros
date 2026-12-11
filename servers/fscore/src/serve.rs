@@ -123,7 +123,21 @@ struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64 
 
 /// Cache statistics (`/proc`-style counters for the perf notes).
 #[derive(Default)]
-pub struct Stats { pub dhit: AtomicU64, pub dmiss: AtomicU64, pub dneg: AtomicU64, pub ihit: AtomicU64, pub imiss: AtomicU64 }
+pub struct Stats { pub dhit: Ctr, pub dmiss: Ctr, pub dneg: Ctr, pub ihit: Ctr, pub imiss: Ctr }
+
+/// A statistics counter sharded over cache-line padded per-CPU cells: one shared `AtomicU64` bumped on every
+/// lookup was a line bouncing between all CPUs (cross-L3 it cost more than the lookup itself).
+pub struct Ctr([CtrCell; CTR_SHARDS]);
+const CTR_SHARDS: usize = 16;
+#[repr(align(64))]
+#[derive(Default)]
+struct CtrCell(AtomicU64);
+impl Default for Ctr { fn default() -> Self { Ctr(Default::default()) } }
+impl Ctr {
+    #[inline]
+    pub fn fetch_add(&self, n: u64, _o: core::sync::atomic::Ordering) { self.0[crate::registry::rd_cpu() % CTR_SHARDS].0.fetch_add(n, Relaxed); }
+    pub fn load(&self, _o: core::sync::atomic::Ordering) -> u64 { self.0.iter().map(|c| c.0.load(Relaxed)).sum() }
+}
 
 pub struct Serve {
     pub fs: Arc<dyn Fs>,

@@ -1176,6 +1176,7 @@ pub fn callctx_set(pid: u32, c: CallCtx) {
 }
 
 pub fn callctx_clear(pid: u32, ptr: usize) {
+    if CALLCTX_N.load(Ordering::Acquire) == 0 { return; } // nothing registered (see `callctx_get`)
     let mut g = CALLCTX.lock();
     if let Some(v) = g.get_mut(&pid) {
         v.retain(|c| c.ptr != ptr);

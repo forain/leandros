@@ -226,8 +226,14 @@ fn acct_cpu() -> usize {
 fn account(size: usize, delta: isize) {
     if size <= 4096 {
         let a = &ACCT[acct_cpu()];
-        a.by_size[(size + 7) / 8].fetch_add(delta, Ordering::Relaxed);
-        if let Some(i) = size_class_idx(size) { a.class_live[i].fetch_add(delta, Ordering::Relaxed); }
+        // Plain load + store, not an RMW: the cell is this CPU's own (an interrupt allocating between the
+        // two would lose one count of a diagnostic census, never corrupt anything).
+        let c = &a.by_size[(size + 7) / 8];
+        c.store(c.load(Ordering::Relaxed).wrapping_add(delta), Ordering::Relaxed);
+        if let Some(i) = size_class_idx(size) {
+            let c = &a.class_live[i];
+            c.store(c.load(Ordering::Relaxed).wrapping_add(delta), Ordering::Relaxed);
+        }
     } else {
         let pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
         LIVE_BY_PAGES[pages.min(LARGE_BUCKETS - 1)].fetch_add(delta, Ordering::Relaxed);
