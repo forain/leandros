@@ -3017,11 +3017,28 @@ fn trim_nl(mut s: &[u8]) -> &[u8] {
     while let Some((&l, r)) = s.split_last() { if l == b'\n' || l == b' ' { s = r } else { break } }
     s
 }
+/// The one write-permission rule of the owned sysctls, asked at open (`proc_sys_may_write`) and again at store: net sysctls
+/// need CAP_NET_ADMIN over the netns' owner userns, the user-namespace limits `nslimit_may_write`, the rest CAP_SYS_ADMIN in
+/// the initial userns.
+fn sysk_may_write(k: &SysK, pid: u32) -> bool {
+    match k {
+        SysK::Net(_) => { let ns = sched::ns::netns_of(pid); sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12) }
+        SysK::NsLim(_) => nslimit_may_write(pid),
+        _ => sched::caps::pid_capable_in(pid, 0, 21),
+    }
+}
+/// Open-time gate of the owned sysctl `/proc<rem>`: may task `pid` open it for writing (Linux `proc_sys_permission`).
+pub fn proc_sys_may_write(rem: &[u8], pid: u32) -> bool {
+    let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
+    p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
+    match proc_sys_kind(&p) { Some(k) => sysk_may_write(&k, pid), None => true }
+}
 /// A write to the owned sysctl `/proc<rem>` by task `pid`: bytes accepted or a negative errno.
 pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
     let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
     p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
     let k = proc_sys_kind(&p).ok_or(-2)?;
+    if !sysk_may_write(&k, pid) { return Err(-13); }
     let count = data.len();
     let num = |t: &[u8]| -> Result<u64, i32> {
         if t.is_empty() || t.len() > 15 || !t.iter().all(|c| c.is_ascii_digit()) { return Err(-22); }
@@ -3030,30 +3047,25 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
     match k {
         SysK::Net(k) => {
             let ns = sched::ns::netns_of(pid);
-            if !sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12) { return Err(-13); }
             let r = sched::ns::netctl_set(ns, k, &data[..count.min(63)]);
             if r < 0 { Err(r as i32) } else { Ok(count) }
         }
         SysK::NsLim(c) => {
-            if !nslimit_may_write(pid) { return Err(-13); }
             let v = num(trim_nl(&data[..count.min(15)]))?.min(u32::MAX as u64) as u32;
             let r = sched::ns::limit_set_in(sched::ns::userns_of(pid), c, v);
             if r < 0 { Err(r as i32) } else { Ok(count) }
         }
         SysK::Inot(k) => {
-            if !sched::caps::pid_capable_in(pid, 0, 21) { return Err(-13); }
             let v = num(trim_nl(&data[..count.min(15)]))? as usize;
             inotify::limit_set(k, v).map(|_| count)
         }
         SysK::DropCaches => {
-            if !sched::caps::pid_capable_in(pid, 0, 21) { return Err(-13); }
             let t = trim_nl(&data[..count.min(15)]);
             if t.len() != 1 || !(b'1'..=b'3').contains(&t[0]) { return Err(-22); }
             do_drop_caches((t[0] - b'0') as u32);
             Ok(count)
         }
         SysK::Duid => {
-            if !sched::caps::pid_capable_in(pid, 0, 21) { return Err(-13); }
             let s = trim_nl(&data[..count.min(2 * sched::ns::DUID_MAX + 2)]);
             if s.len() % 2 != 0 || !s.iter().all(|c| c.is_ascii_hexdigit()) { return Err(-22); }
             let hv = |c: u8| (c as char).to_digit(16).unwrap() as u8;

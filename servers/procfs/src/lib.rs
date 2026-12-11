@@ -131,13 +131,19 @@ fn build_sys(fs: &Synth) {
     for path in vfs_server::proc_sys_files() {
         let rem: alloc::vec::Vec<u8> = { let mut v = alloc::vec::Vec::with_capacity(path.len() + 1); v.push(b'/'); v.extend_from_slice(path.as_bytes()); v };
         let rem2 = rem.clone();
+        let rem2g = rem.clone();
         let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_sys_show(&rem, cx.pid, o); });
         let store: fscore::synth::Store = Arc::new(move |d: &[u8], cx: &fscore::types::Cx| vfs_server::proc_sys_store(&rem2, cx.pid, d).map_err(errno));
         let mut sp = Spec::attr_cx_rw(show, store);
         if let fscore::synth::Kind::AttrCx { size, .. } = &mut sp.kind { *size = 0; }
-        // The user-namespace limits are writable by the owner of (or CAP_SYS_RESOURCE in) the caller's own userns, which
-        // the generic owner/mode check cannot express: open them for everyone, the store decides (EACCES).
-        if path.starts_with("sys/user/") { sp.mode = 0o666; }
+        // Writers depend on the caller's namespaces (netns owner, own userns owner), which the generic owner/mode check cannot
+        // express: the open gate applies the same rule as the store (`proc_sys_may_write`); the mode stays Linux's 0644.
+        let rem3 = rem2g.clone();
+        let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
+            fscore::types::Access::Open(fl) if fl & 3 != 0 && !vfs_server::proc_sys_may_write(&rem3, cx.pid) => Err(errno(-13)),
+            _ => Ok(0),
+        });
+        sp = sp.gated(gate).gate_decides_write();
         let _ = fs.add_path(&path, sp);
     }
 }

@@ -974,7 +974,9 @@ impl Serve {
         if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
         if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
         if flags & O_PATH != 0 && kind != S_IFREG && kind != S_IFDIR { want = 0; }
-        if !self.mayf(c, &node.v, want) { return er(EACCES); }
+        // A gate that decides write opens itself (/proc/sys) replaces the owner/mode check of the write bit; it runs in `open` below.
+        let chk = if node.v.attr.attributes & ATTR_GATE_WR != 0 { want & !xattr::MAY_WRITE } else { want };
+        if !self.mayf(c, &node.v, chk) { return er(EACCES); }
         let trunc = !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations();
         // Truncating drops set-id bits (like any write) before the data goes.
         if trunc { if let Err(e) = self.kill_priv(host, node.ino, c, cx) { return er(e); } }

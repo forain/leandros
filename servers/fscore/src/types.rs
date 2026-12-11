@@ -68,6 +68,9 @@ pub const ATTR_NO_ACL: u64 = 1 << 62;
 /// `Attr::attributes` bit (internal, never reported): the node has an open-time gate (`InodeOps::gate`), so a cached walk must
 /// ask the filesystem before searching a gated directory, following a gated link or reading its target.
 pub const ATTR_GATED: u64 = 1 << 61;
+/// `Attr::attributes` bit (internal, never reported): the open gate alone decides write access, the owner/mode check is skipped
+/// for write opens (the reported mode is still the Linux one; /proc/sys writers depend on the caller's namespaces).
+pub const ATTR_GATE_WR: u64 = 1 << 60;
 /// Why a gate is asked: an `open` (with its flags), a path walk through a gated directory (`Search`), `readlink` of a gated
 /// link (`Readlink`), or a walk following it (`Follow`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
