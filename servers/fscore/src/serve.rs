@@ -293,12 +293,14 @@ impl Serve {
     fn lc_get(&self, dir: u64, name: &[u8]) -> Option<Node> {
         let c = &self.lc[crate::registry::rd_cpu() % LC_CPUS];
         if c.busy.compare_exchange(false, true, core::sync::atomic::Ordering::Acquire, Relaxed).is_err() { return None; }
-        let e = unsafe { (*c.e.get())[fnv(dir, name) % LC_N] };
+        // Compared in place: copying the whole slot (name + Attr, ~200 bytes) out first was a memcpy per component.
+        let hit = match unsafe { &(*c.e.get())[fnv(dir, name) % LC_N] } {
+            Some(e) if e.dir == dir && &e.name[..e.nlen as usize] == name && e.cg == self.cgen.load(core::sync::atomic::Ordering::Acquire) && e.epoch == self.epoch()
+                => Some(Node { ino: e.ino, v: IView { attr: e.attr, gen: e.attr.gen, acl: None } }),
+            _ => None,
+        };
         c.busy.store(false, core::sync::atomic::Ordering::Release);
-        let e = e?;
-        if e.dir == dir && &e.name[..e.nlen as usize] == name && e.cg == self.cgen.load(core::sync::atomic::Ordering::Acquire) && e.epoch == self.epoch() {
-            Some(Node { ino: e.ino, v: IView { attr: e.attr, gen: e.attr.gen, acl: None } })
-        } else { None }
+        hit
     }
     fn lc_put(&self, dir: u64, name: &[u8], n: &Node, cg: u64, epoch: u64) {
         if name.len() > LC_NAME || n.v.acl.is_some() { return; }
