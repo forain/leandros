@@ -191,5 +191,32 @@ dirty/writeback/invalidate/drop, `copy_raw`, `cred_of`, a poll-wait with deadlin
 from the device. `mount -o ro,fd=3` goes through `kapi_fd_chrdev`; `rmmod` while `/dev/hellochr` is open and nothing is mounted is EBUSY. Suite `fsabi`.
 `mount(8)` now passes other `-o` words to mount(2) as the data string.
 
-Remaining for the module conversion itself (lane 6b): `FUSE_FS` tristate, `modules/fuse`, aliases `fs fuse` / `char 10 229`, moving FuseFs's
-kernel calls to `ModKStore` / `kapi_serve_*` / `kapi_cred_of` / `kapi_poll_*`, mount via `mount_module` + `fd=`, config + suite.
+## FUSE as a module (lane fusemod6b)
+
+`CONFIG_FUSE_FS` is a `tristate` (default `y`). `=m` builds `modules/fuse` (slots 456-459, aliases `fs fuse` and `char 10 229`) from the same
+`servers/fuse` crate as the built-in server: features `kernel` (default: `kenv.rs` calls `sched`/`vfs-server`/`fscore::kstore` directly, zero
+overhead, legacy path walker and `fscore.fs=` knob kept) and `module` (`kenv.rs` calls the `kapi_*` file-system group; `ops.rs` is not built, so
+no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; `ServeBind` is the per-mount handle on the kernel's `Serve`
+(an `Arc<Serve>` in the kernel, the `sb` handle + `kapi_serve_*` in the module).
+
+* **/dev/fuse**: `kapi_chrdev_register(10, 229)`; the module's `KChrOps` call `dev_open/read/write/poll/close` of `servers/fuse/src/lib.rs`, the same
+  functions the kernel build's ipc handler calls. Opening an `mknod`ed 10:229 node autoloads the module (the node must exist before the first
+  load; the built-in server creates it itself). rmmod is EBUSY while any open file description of the device lives.
+* **mount**: `mount_module` (no block device); `fd=N` -> `kapi_fd_chrdev` -> the connection; `FuseFs` is the `Fs` the shim wraps. The type pin
+  keeps the module while mounted. `umount` is EBUSY with open files (like the built-in), the kernel calls `Fs::shutdown` which FORGETs every node
+  and sends DESTROY (bounded 300 ms) before the connection is released. Mount flags `nosuid`/`noexec` now apply to every module mount.
+* **Without `allow_other`** only the mounting uid/gid reaches the mount: `kapi_serve_set_owner(sb, uid, gid)` (called from `bind_kernel_serve`) arms
+  `Serve::set_owner_only`, checked at `handle` entry for every request except close (an open descriptor keeps working, as in Linux).
+* **Page cache**: `FuseFs` runs `fscore::filemap::Fm` over `ModKStore`; its key space comes from `kapi_serve_sbid` (`Serve::sb_id`). The kernel's
+  `Serve::inval_inode` calls `Fs::invalidate`, which a module's table has no slot for, so the module drops the cache range itself in
+  `notify_inval_inode`; `kapi_serve_iview_peek` is the notify-safe attribute read that never asks the daemon.
+* **Kernel side for REMOTE types**: a mount whose `FsFeatures::REMOTE` is set gets the non-mappable `ServeFast` (`can_map() == false`: a fault cannot
+  wait for a daemon) whose `pread`/`pwrite` go to `read_file`/`write_file` with the caller's credentials (set-id kill, O_APPEND through
+  `append_write`), exactly what the built-in `FuseFast` did; other writable module types fall back to the message path.
+* **FUSE_FALLOCATE** needs a handle but the `fallocate` slot has none: the module uses a writable open handle of the inode.
+* **Suite** `fusemod` (`fusemodtest.py`, private `FUSE_FS=m` kernel, `configs/fusemod.config`): `/bin/fusemini` (a 150-line real daemon,
+  `userland/fusemini`), whole `/bin/fusetest` (88 checks), autoload by char node and by `mount -t fuse`, EBUSY (open fd, mounted, open file at
+  umount), reload x3, 100x mount/umount against a background rmmod loop (memory <= control + 4 MiB, no fd leak), `modules.blacklist=fuse`.
+  Farm: `RG_KCFG=fusemod regress3.sh <ref> x86_64 --suite fusemod --suite fuse`.
+* Not done: `/dev/fuse` is not created before the first load (a static `mknod` in the image or a udev-like rule would be needed for tools that
+  open it without `mknod`); FuseFast-vs-ServeFast perf A/B (perfab has no FUSE row); `fuseblk`.

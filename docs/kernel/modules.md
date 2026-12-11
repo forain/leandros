@@ -231,3 +231,7 @@ All of this is in the regression/ktest tooling, none on real hardware:
 - [boot.md](boot.md) — Limine and the initrd hand-off
 - [hardware/pc.md](../hardware/pc.md), [hardware/](../hardware/) — drivers that are candidates for modules
 - [getting-started/building.md](../getting-started/building.md#kernel-configuration-kconfig) — `menuconfig.sh` and defconfigs
+
+## fuse as fuse.ko
+
+`FUSE_FS` is a `tristate` (default `y`). `CONFIG_MODULES=y` + `CONFIG_FUSE_FS=m` builds `modules/fuse` (slots 456-459) from the same `servers/fuse` crate (`module` feature, `kenv.rs` over the generic `kapi_*` file-system group). The module owns `/dev/fuse` (char 10:229, `kapi_chrdev_register`) and the `fuse` type; `mount -t fuse[.sub]` autoloads it (`fs fuse`), and so does opening an existing 10:229 node (`char 10 229`). `rmmod fuse` is EBUSY while a mount exists or `/dev/fuse` is open. The `fscore.fs=` knob and `fscore=0` only exist in the `=y` build. Design: [fs-module-abi.md](../design/fs-module-abi.md) "FUSE as a module". Test: `runtests --suite fusemod`; farm kernel variant: `RG_KCFG=fusemod` (`configs/fusemod.config`).
