@@ -10330,8 +10330,10 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
 #[cfg(feature = "drv-xfs-fs")]
 // ── overlay (lane ovl1) ──────────────────────────────────────────────────────────────────────
 
-/// Mounted overlays: mount point -> ports of the layer mounts they pin.
-static OVL_MOUNTS: spin::Mutex<Vec<(&'static str, Vec<u32>)>> = spin::Mutex::new(Vec::new());
+/// Mounted overlays: mount point -> ports of the layer mounts they pin, and the mount id of the credential
+/// registered for the generic (VFS path) layer adapter.
+static OVL_MOUNTS: spin::Mutex<Vec<(&'static str, Vec<u32>, u32)>> = spin::Mutex::new(Vec::new());
+static OVL_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x100);
 
 /// Lexically normalise an absolute path (`.`, `..`, `//`).
 fn ovl_normalize(p: &[u8]) -> Vec<u8> {
@@ -10346,8 +10348,9 @@ fn ovl_normalize(p: &[u8]) -> Vec<u8> {
 }
 
 /// One overlay layer directory (`path`, relative to the caller's cwd or absolute, symlinks followed) as a stacking
-/// `Layer` on the fscore mount it lives on. Err = errno (EINVAL for a path no fscore mount serves).
-fn ovl_layer(path: &str, cx: &fscore::Cx) -> Result<(fscore::stack::Layer, Vec<u8>), isize> {
+/// `Layer`. A mount served by fscore is used directly; any other mount (the legacy f2fs, the built-in tmpfs roots)
+/// goes through the generic `VfsFs` adapter over the VFS path operations. Err = errno.
+fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs::VfsFs>) -> Result<(fscore::stack::Layer, Vec<u8>), isize> {
     let mut abs: Vec<u8> = Vec::new();
     if !path.starts_with('/') {
         match sched::current_cwd_arc() { Some(c) => abs.extend_from_slice(&c), None => abs.push(b'/') }
@@ -10358,8 +10361,33 @@ fn ovl_layer(path: &str, cx: &fscore::Cx) -> Result<(fscore::stack::Layer, Vec<u
     loop {
         let kp = KPath::from_ns(ovl_normalize(&abs))?;
         let bp = kp.bytes().to_vec();
-        let (port, plen) = vfs::route_port_of(&bp).ok_or(-22isize)?;
-        let sv = fscore::serve::get(port).ok_or(-22isize)?;
+        let (port, plen) = vfs::route_port_of(&bp).unwrap_or((0, 0));
+        let Some(sv) = fscore::serve::get(port) else {
+            // Not an fscore mount: the adapter, with the same symlink following.
+            let mut cur = bp.clone();
+            loop {
+                let ino = ad.ino_of(&cur);
+                let a = fscore::InodeOps::getattr(&**ad, ino).map_err(|e| e.neg() as isize)?;
+                if a.kind() == fscore::S_IFLNK {
+                    hops += 1;
+                    if hops > 40 { return Err(-40); }
+                    let mut t = Vec::new();
+                    fscore::InodeOps::readlink(&**ad, ino, &mut t).map_err(|e| e.neg() as isize)?;
+                    let mut n = if t.first() == Some(&b'/') { t } else {
+                        let mut d = cur.clone();
+                        while d.last().map_or(false, |&c| c != b'/') { d.pop(); }
+                        d.extend_from_slice(&t);
+                        d
+                    };
+                    n = ovl_normalize(&n);
+                    cur = KPath::from_ns(n)?.bytes().to_vec();
+                    continue;
+                }
+                if !a.is_dir() { return Err(-20); }
+                let layer = fscore::stack::Layer { fs: ad.clone() as alloc::sync::Arc<dyn fscore::Fs>, root: ino, read: None, port };
+                return Ok((layer, cur));
+            }
+        };
         // Walk the components below the mount, following symlinks inside it (an absolute target restarts the resolution).
         let mut pending: alloc::collections::VecDeque<Vec<u8>> =
             bp[plen.min(bp.len())..].split(|&b| b == b'/').filter(|c| !c.is_empty()).map(|c| c.to_vec()).collect();
@@ -10398,8 +10426,8 @@ fn ovl_layer(path: &str, cx: &fscore::Cx) -> Result<(fscore::stack::Layer, Vec<u
     }
 }
 
-/// mount -t overlay: read side (lookup, readdir, reads). Always read-only: `upperdir`/`workdir` are validated and
-/// accepted, writes are EROFS until copy-up (lane ovl2).
+/// mount -t overlay. With `upperdir`/`workdir` the overlay is writable (copy-up, whiteouts, dirops); layers may be on
+/// any mounted file system. Without an upper layer, or with `ro`, it is read-only.
 pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
     let Ok(ds) = core::str::from_utf8(&data) else { return -22 };
@@ -10407,40 +10435,48 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
     let cred = vfs::cred_of(current_pid());
     let mut cx = fscore::Cx { pid: current_pid(), fsuid: cred.euid, fsgid: cred.egid, ..fscore::Cx::default() };
     if cred.euid == 0 { cx.caps = u64::MAX; }
+    // The mounter's credential for the adapter's path operations.
+    let mid = OVL_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    vfs::ovl::register(mid, cred);
+    let ad = vfs::ovl::vfsfs::VfsFs::new(vfs::ovl::pseudo_pid(mid));
+    let fail = |e: isize| -> isize { vfs::ovl::unregister(mid); e };
     let mut layers: Vec<fscore::stack::Layer> = Vec::new();
-    let mut backing: Vec<Vec<u8>> = Vec::new();
-    let mut upper_bp = None;
+    let mut work: Option<fscore::stack::Layer> = None;
     if let Some(u) = &o.upper {
         let w = o.work.as_deref().unwrap_or("");
-        let (ul, ub) = match ovl_layer(u, &cx) { Ok(x) => x, Err(e) => { return e } };
-        let (wl, wb) = match ovl_layer(w, &cx) { Ok(x) => x, Err(e) => { return e } };
+        let (ul, ub) = match ovl_layer(u, &cx, &ad) { Ok(x) => x, Err(e) => { return fail(e) } };
+        let (wl, wb) = match ovl_layer(w, &cx, &ad) { Ok(x) => x, Err(e) => { return fail(e) } };
         let under = |a: &[u8], b: &[u8]| a == b || (a.starts_with(b) && (b == b"/" || a.get(b.len()) == Some(&b'/')));
-        if ul.port != wl.port || under(&ub, &wb) || under(&wb, &ub) { return -22; }
-        upper_bp = Some(ub.clone());
+        if ul.port != wl.port || under(&ub, &wb) || under(&wb, &ub) { return fail(-22); }
+        ad.set_statfs_path(&ub);
         layers.push(ul);
-        backing.push(ub);
+        work = Some(wl);
     }
     for l in &o.lower {
-        let (ll, lb) = match ovl_layer(l, &cx) { Ok(x) => x, Err(e) => { return e } };
+        let (ll, _lb) = match ovl_layer(l, &cx, &ad) { Ok(x) => x, Err(e) => { return fail(e) } };
         // No overlay on overlay (design sec. 3.2 step 2).
-        if fscore::serve::get(ll.port).map_or(false, |s| s.info.name == "overlay") { return -22; }
+        if fscore::serve::get(ll.port).map_or(false, |s| s.info.name == "overlay") { return fail(-22); }
         layers.push(ll);
-        backing.push(lb);
     }
-    let _ = upper_bp;
     let has_upper = o.upper.is_some();
     let ports: Vec<u32> = layers.iter().map(|l| l.port).collect();
-    let fs = match overlay_server::OvlFs::new(layers, has_upper, o.userxattr, cx) { Ok(f) => f, Err(e) => { return e.neg() as isize } };
-    let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return -19 };
+    let userxattr = o.userxattr || (has_upper && cred.euid != 0);
+    let built = match work {
+        Some(w) => overlay_server::OvlFs::new_rw(layers, userxattr, cx, w),
+        None => overlay_server::OvlFs::new(layers, false, userxattr, cx),
+    };
+    let fs = match built { Ok(f) => f, Err(e) => { return fail(e.neg() as isize) } };
+    let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
     let mp = mount_point_static(c.target_str);
-    match crate::fstype::serve_mount(&ty, None, mp, true, false, |_port| Ok(fs as alloc::sync::Arc<dyn fscore::Fs>)) {
+    let ro = !has_upper || c.flags & 1 != 0;
+    match crate::fstype::serve_mount(&ty, None, mp, ro, false, |_port| Ok(fs as alloc::sync::Arc<dyn fscore::Fs>)) {
         Ok(_) => {
             for p in &ports { fscore::stack::pin_port(*p); }
-            OVL_MOUNTS.lock().push((mp, ports));
+            OVL_MOUNTS.lock().push((mp, ports, mid));
             vfs::set_mount_nosuid(mp, c.flags & MS_NOSUID_BIT != 0);
             0
         }
-        Err(e) => { e as isize }
+        Err(e) => { vfs::ovl::unregister(mid); e as isize }
     }
 }
 
@@ -10449,8 +10485,9 @@ pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
     let i = OVL_MOUNTS.lock().iter().position(|m| m.0 == t)?;
     let r = crate::fstype::umount_serve(target, flags)?;
     if r == 0 {
-        let (_, ports) = OVL_MOUNTS.lock().remove(i);
+        let (_, ports, mid) = OVL_MOUNTS.lock().remove(i);
         for p in ports { fscore::stack::unpin_port(p); }
+        vfs::ovl::unregister(mid);
     }
     Some(r)
 }
