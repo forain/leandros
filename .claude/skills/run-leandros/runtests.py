@@ -415,6 +415,8 @@ SUITES = {
     "timertest5": ["/bin/timertest"] * 5,
     "schedstress3": ["/bin/schedstress short"] * 3,
     "devmem": ["/bin/devmemtest"],
+    # device open by (type, major, minor) through the cdev table (lane cdevtab); implies cdev.selftest=1.
+    "cdev": ["/bin/cdevtest"],
     # lane jobrepro: terminal job control alone (also part of regress).
     "job": ["/bin/jobtest"],
     # lane futexpoll: futex + poll lost-wake guard alone.
@@ -1685,6 +1687,8 @@ def main(argv):
         cmdline = "drm.vrrsim=1"
     if "drmfmts" in suites and cmdline is None:
         cmdline = "drm.testfmts=1"
+    if "cdev" in suites and cmdline is None:
+        cmdline = "cdev.selftest=1"
     if "i915fake" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1"
     if "amdfake" in suites and cmdline is None:

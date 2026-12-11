@@ -293,3 +293,12 @@ fn port_open(pid: u32, port: u32, dev_id: u32, notify_open: bool, flags: u32) ->
     }
     Ok(VnodeKind::DynamicDevice { port, dev_id, open_id })
 }
+
+/// `cdev.selftest=1`: register `n` dummy port devices `/dev/cdevself<i>` numbered 240:i, to prove
+/// the table holds more than the 32 slots the old registry had (cdevtest `cdev_many`).
+pub fn selftest_register(n: u32) {
+    for i in 0..n {
+        let name: &'static str = alloc::boxed::Box::leak(alloc::format!("/dev/cdevself{}", i).into_boxed_str());
+        add_port(name, 0, i, 240, i, false);
+    }
+}
