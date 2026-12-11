@@ -2110,7 +2110,8 @@ fn add_partition(dev: u16, pno: u32, start: i64, length: i64) -> isize {
         size: length,
         lbs,
         major,
-        minor: base_minor + pno,
+        // A loop's index is its minor, so base+pno would be another loop's number: the rdev-keyed /dev instance resolves by it.
+        minor: if matches!(b[d].backing, Backing::Loop(_)) { 0x400 + base_minor * 16 + pno } else { base_minor + pno },
         removable,
         ro,
         special: false,
