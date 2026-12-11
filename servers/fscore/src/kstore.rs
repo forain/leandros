@@ -91,8 +91,8 @@ impl PageStore for KStore {
     fn writeback_done(&self, d: &WbPage, ok: bool) { pc::writeback_done(&from_wb(d), ok) }
     fn dirty_pages(&self) -> usize { pc::dirty_pages() }
     fn dirty_in(&self, lo: u64, hi: u64) -> usize { pc::dirty_in(lo, hi) }
-    fn invalidate_range(&self, key: u64, first: u64, last: u64) { pc::invalidate_range(key, first, last) }
-    fn invalidate_clean_range(&self, key: u64, first: u64, last: u64) { pc::invalidate_clean_range(key, first, last) }
+    fn invalidate_range(&self, key: u64, first: u64, last: u64) { pc::invalidate_range(key, first, last); unmap_range(key, first, last); }
+    fn invalidate_clean_range(&self, key: u64, first: u64, last: u64) { pc::invalidate_clean_range(key, first, last); unmap_range(key, first, last); }
     fn dirty_limit(&self) -> usize { (pc::cap_pages() / 4).max(64) }
     fn drop_file(&self, key: u64) { pc::drop_file(key) }
     fn wait(&self) {
@@ -110,4 +110,11 @@ impl PageStore for KStore {
     fn critical(&self, enter: bool) {
         if enter { sched::ksync::must_finish_begin() } else { sched::ksync::must_finish_end() }
     }
+}
+
+/// Pages `first..=last` of a mapped file were invalidated: no mapping keeps the detached frame (it refaults).
+fn unmap_range(key: u64, first: u64, last: u64) {
+    if pc::users(key) == 0 || !sched::irqctx::can_sleep() { return; }
+    let (from, to) = (first.saturating_mul(PG as u64), last.saturating_add(1).saturating_mul(PG as u64));
+    sched::zap_cached_key_all(key, from, to);
 }

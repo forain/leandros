@@ -118,6 +118,8 @@ pub(crate) fn reply(v: i64) -> Message {
 /// `fscore::fast` backend: positional pread/pwrite go straight to the daemon with the caller's
 /// credentials; mmap/exec stay on the message path (a fault cannot wait for the daemon).
 #[cfg(feature = "kernel")]
+fn remote_cx(pid: u32) -> fscore::Cx { let c = kenv::cred_of(pid); fscore::Cx { pid, fsuid: c.euid, fsgid: c.egid, ..fscore::Cx::default() } }
+#[cfg(feature = "kernel")]
 struct FuseFast;
 #[cfg(feature = "kernel")]
 static FUSE_FAST: FuseFast = FuseFast;
@@ -130,7 +132,35 @@ impl fscore::fast::FastFs for FuseFast {
     fn pwrite(&self, port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> Option<isize> {
         Some(ops::fast_pwrite(port, file_id, src as u64, len, pos, append, pid))
     }
-    fn can_map(&self) -> bool { false }
+    // Shared / private file mappings go through the page cache (`fs/cache.rs`); only the fscore::serve path has the
+    // open-file table they need (a legacy `fscore=0` mount answers `ino_of` with None and keeps the eager copy).
+    fn can_map(&self) -> bool { true }
+    /// An executable image is not demand-paged from a daemon.
+    fn can_exec(&self) -> bool { false }
+    fn remote(&self) -> bool { true }
+    fn ino_of(&self, port: u32, file_id: u64) -> Option<u64> {
+        match fscore::serve::get(port)?.file(file_id) { Some((ino, false)) => Some(ino), _ => None }
+    }
+    fn hold_open(&self, port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> {
+        fscore::serve::get(port)?.dup_file(file_id, flags, &remote_cx(pid))
+    }
+    fn open_flags(&self, port: u32, file_id: u64) -> u32 { fscore::serve::get(port).map_or(0, |sv| sv.file_oflags(file_id)) }
+    fn fsync_file(&self, port: u32, file_id: u64, datasync: bool) -> isize {
+        let Some(sv) = fscore::serve::get(port) else { return -9 };
+        match sv.file_info(file_id) {
+            Some((ino, false, fh, ..)) => match sv.fs.fsync(fscore::Ino(ino), fh, datasync) { Ok(()) => 0, Err(e) => e.neg() as isize },
+            _ => -9,
+        }
+    }
+    /// A fault reads through the open handle the mapping holds (`hold_open`), with the faulting process's credentials.
+    fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+        let Some(sv) = fscore::serve::get(port) else { return -9 };
+        match sv.file_info(file_id) {
+            Some((ino, false, fh, ..)) => match sv.fs.read_file(fscore::Ino(ino), fh, pos, dst, len, &remote_cx(kenv::current_pid())) {
+                Ok(n) => n as isize, Err(e) => e.neg() as isize },
+            _ => -9,
+        }
+    }
     fn close(&self, port: u32, file_id: u64) { ops::fast_close(port, file_id) }
 }
 

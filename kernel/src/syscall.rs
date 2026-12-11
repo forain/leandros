@@ -294,6 +294,11 @@ struct MmapFileEntry {
     /// `mm::pagecache` key, fixed at registration (a fault never asks the filesystem for it).
     key:  u64,
     refs: u32,
+    /// REMOTE file systems (FUSE): open-file slot of the mount this entry keeps for its mappings, plus one (0: none).
+    /// A fault reads through it and write-back / msync use it after the mapper's descriptor was closed.
+    hold: u64,
+    /// The held slot was opened writable.
+    hold_w: bool,
 }
 
 struct MmapFiles {
@@ -341,12 +346,59 @@ fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64) -> Option<usize> {
         }
     };
     let Some(key) = fscore::fast::key_of(fscore::SbId(sb), ino) else { tbl.free.push(i); return None; };
-    tbl.v[i] = Some(MmapFileEntry { port, sb, ino, key, refs: 1 });
+    tbl.v[i] = Some(MmapFileEntry { port, sb, ino, key, refs: 1, hold: 0, hold_w: false });
     tbl.by_key.insert((sb, ino), i);
     fscore::fast::pin(port, ino);
     drop(tbl);
     mm::pagecache::key_get(key);
     Some(MMAP_CAP_BASE + i)
+}
+
+/// Open-file slots of REMOTE mounts whose mapping registry entry went away, to be closed from a sleepable context.
+static MAP_HOLD_DROP: spin::Mutex<alloc::vec::Vec<(u32, u64)>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Close the handles unmapped REMOTE files kept (each close flushes the file's dirty pages, then RELEASEs).
+/// Sleeps for the daemon: only from a task that may (the remote flusher, umount).
+pub(crate) fn drain_map_holds() {
+    loop {
+        let (port, fid) = match MAP_HOLD_DROP.lock().pop() { Some(x) => x, None => return };
+        fscore::fast::close_file(port, fid);
+    }
+}
+
+/// Make registry entry `cap` of a REMOTE mount keep an open handle of the file behind `file_id` for its mappings
+/// (`want_w`: a writable one). False: the file system refused the second open.
+fn mmap_file_hold(cap: usize, port: u32, file_id: u64, pid: u32, acc: u32, want_w: bool) -> bool {
+    let i = cap - MMAP_CAP_BASE;
+    {
+        let tbl = MMAP_FILES.lock();
+        match tbl.v.get(i) {
+            Some(Some(e)) if e.hold != 0 && (e.hold_w || !want_w) => return true,
+            Some(Some(_)) => {}
+            _ => return false,
+        }
+    }
+    let Some(fid) = fscore::fast::hold_open(port, file_id, acc, pid) else { return false };
+    let old = {
+        let mut tbl = MMAP_FILES.lock();
+        match tbl.v.get_mut(i) {
+            Some(Some(e)) if !(e.hold != 0 && (e.hold_w || !want_w)) => {
+                let o = e.hold; e.hold = fid + 1; e.hold_w = acc & 3 == 2 || acc & 3 == 1; o
+            }
+            _ => { drop(tbl); MAP_HOLD_DROP.lock().push((port, fid)); return true; }
+        }
+    };
+    if old != 0 { MAP_HOLD_DROP.lock().push((port, old - 1)); }
+    true
+}
+
+/// msync(MS_SYNC) of the shared mappings of cache key `key` on a REMOTE mount: fsync through the held handle.
+fn mmap_msync_remote(key: u64) -> isize {
+    let hold = {
+        let tbl = MMAP_FILES.lock();
+        tbl.v.iter().flatten().find(|e| e.key == key && e.hold != 0).map(|e| (e.port, e.hold - 1))
+    };
+    match hold { Some((port, fid)) => fscore::fast::fsync_file(port, fid, false), None => 0 }
 }
 
 /// mm file-key hook: inode-backed caps share pages through the page cache;
@@ -398,10 +450,12 @@ fn mmap_file_ref(cap: usize, inc: bool) {
         } else {
             e.refs -= 1;
             if e.refs == 0 {
-                let (port, ino, key) = (e.port, e.ino, e.key);
+                let (port, ino, key, hold) = (e.port, e.ino, e.key, e.hold);
                 tbl.remove(i);
                 fscore::fast::unpin(port, ino);
                 drop(tbl);
+                // Releasing the held handle sleeps for the daemon: queue it for the flusher (see `drain_map_holds`).
+                if hold != 0 { MAP_HOLD_DROP.lock().push((port, hold - 1)); }
                 file_name_forget(cap);
                 mm::pagecache::key_put(key);
                 return;
@@ -417,6 +471,7 @@ fn mmap_file_read(cap: usize, offset: u64, dst: *mut u8, len: usize) -> isize {
         Some(e) => e,
         None    => return -9,
     };
+    if e.hold != 0 { return fscore::fast::exec_read(e.port, e.hold - 1, dst, len, offset); }
     fscore::fast::fault_page(e.port, e.ino, dst, len, offset)
 }
 
@@ -2978,6 +3033,12 @@ fn sys_mmap(addr: usize, len: usize, prot: usize,
         && vfs::fd_on_noexec_mount(current_pid(), fd) {
         with_current_address_space_mut(|as_| as_.mark_noexec_mount(r as usize, len));
     }
+    // A MAP_SHARED mapping of a file that was not opened for writing can never become writable (Linux clears
+    // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
+    if r > 0 && flags & 0x20 == 0 && flags & 0x01 != 0 && fd != usize::MAX && len != 0
+        && vfs::fd_flags(current_pid(), fd).map_or(false, |f| f & 3 == 0) {
+        with_current_address_space_mut(|as_| as_.mark_nomaywrite(r as usize, len));
+    }
     let _ = &mut r;
     let dt = monotonic_ns().wrapping_sub(t0);
     if CHURN_STATS { churn_note(0, tr.kind, len, (flags as u32) | ((prot as u32) << 24), dt, 0); }
@@ -3535,16 +3596,36 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     if mounted && flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && !acc_rdwr {
         return -13; // EACCES
     }
+    // A REMOTE file system (FUSE): a DIRECT_IO file cannot be shared-mapped (Linux: ENODEV, we do not negotiate
+    // FUSE_DIRECT_IO_ALLOW_MMAP) and a private map of one stays an eager copy (its reads bypass the cache).
+    let mut remote_port = None;
+    let mut remote_dio = false;
+    if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
+        if fscore::fast::remote(port) {
+            remote_port = Some(port);
+            remote_dio = fscore::fast::open_flags(port, file_id as u64) & fscore::OpenFlags::DIRECT_IO != 0;
+            if remote_dio && flags & MAP_SHARED != 0 { return -19; } // ENODEV
+        }
+    }
     if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
         // F_SEAL_WRITE: no new writable shared mapping.
         if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && fscore::fast::deny_map(port, file_id as u64, true) { return -1; }
     }
     let shared_cached = flags & MAP_SHARED != 0 && acc_rdwr && mm::pagecache::read_cache_enabled();
-    if (flags & MAP_SHARED == 0 || prot & PROT_WRITE == 0 || shared_cached) && off % page == 0 {
+    if (flags & MAP_SHARED == 0 || prot & PROT_WRITE == 0 || shared_cached) && off % page == 0 && !remote_dio {
         if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
             if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
                 .and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
             {
+                // A remote file's mapping keeps a handle of its own: faults read through it and write-back
+                // finds it after the descriptor is closed (Linux keeps the struct file in the VMA).
+                if remote_port == Some(port) {
+                    let acc = vfs::fd_flags(pid, fd).map_or(0, |f| f & O_ACCMODE);
+                    if !mmap_file_hold(cap, port, file_id as u64, pid, acc, shared_cached && prot & PROT_WRITE != 0) {
+                        mmap_file_ref(cap, false);
+                        return enomem_site("mmap/remote-hold");
+                    }
+                }
                 tr.kind = 5;
                 let tm = monotonic_ns();
                 let map = |as_: &mut mm::vmm::AddressSpace, at: usize| {
@@ -3570,6 +3651,12 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                     Some(Some((true, at))) => at as isize,
                     _ => enomem_map_site("mmap/file-private"),
                 };
+            }
+            // A writable MAP_SHARED of a page-cache-backed file never degrades to the eager private copy
+            // below (its stores would silently stop reaching the file): the registry could not take the
+            // inode, so fail the map. Only a REMOTE file system (FUSE, `can_map` false) copies, by design.
+            if shared_cached && prot & PROT_WRITE != 0 && fscore::fast::can_map(port) {
+                return enomem_site("mmap/shared-file/register");
             }
         }
     }
@@ -3743,7 +3830,12 @@ fn sys_msync(addr: usize, len: usize, flags: usize) -> isize {
     };
     let mut rc = 0isize;
     for key in keys {
-        let r = f2fs_server::pcache_msync(key, flags & MS_SYNC != 0);
+        let (port, _) = fscore::fast::port_ino_of_key(key);
+        let r = if port != 0 && fscore::fast::remote(port) {
+            if flags & MS_SYNC != 0 { mmap_msync_remote(key) } else { 0 }
+        } else {
+            f2fs_server::pcache_msync(key, flags & MS_SYNC != 0)
+        };
         if r < 0 { rc = r; }
     }
     rc
@@ -6128,6 +6220,10 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
         && with_current_address_space_mut(|as_| as_.range_noexec_mount(addr, len)) == Some(true) {
         return -1;
     }
+    if prot & 2 != 0
+        && with_current_address_space_mut(|as_| as_.range_nomaywrite(addr, len)) == Some(true) {
+        return -13; // EACCES
+    }
     let ok = with_current_address_space_mut(|as_| as_.mprotect(addr, len, prot as u32));
     match ok {
         Some(true)  =>  0,
@@ -6684,7 +6780,7 @@ fn read_file_from_vfs(path: &str) -> Option<alloc::vec::Vec<u8>> {
 fn open_interp_lazy(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)> {
     let (fd, hdr) = open_exec_header(path, pid)?;
     let cap = match vfs::vfs_get_node_kind(pid, fd) {
-        Some(vfs::VnodeKind::MountedFile { port, file_id }) =>
+        Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::can_exec(port) =>
             fscore::fast::ino_of(port, file_id as u64)
                 .and_then(|(sb, ino)| mmap_file_register(port, sb, ino)),
         _ => None,
@@ -11291,6 +11387,7 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     let source: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(source).into_boxed_str());
     let fst: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(fstype).into_boxed_str());
     let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0);
+    if r == 0 { crate::fstype::start_remote_flusher(); }
     if r == 0 { vfs::set_mount_nosuid(prefix, flags & MS_NOSUID != 0); vfs::set_mount_noexec(prefix, flags & 8 != 0); }
     r
 }
@@ -11339,6 +11436,8 @@ pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isiz
 #[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize> {
     if !vfs::list_mounts().iter().any(|e| e.in_use && e.prefix == target_str && e.fstype.starts_with("fuse")) { return None; }
+    // The handles unmapped files kept open count as open files: release them first.
+    if umount_flags & 3 == 0 { drain_map_holds(); }
     // MNT_FORCE (1) | MNT_DETACH (2)
     let r = fuse_server::unmount(target_str, umount_flags & 3 != 0);
     if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); }

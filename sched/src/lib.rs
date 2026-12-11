@@ -1966,6 +1966,20 @@ pub fn zap_backing_all(file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
     total
 }
 
+/// Drop the resident pages of every file mapping of page-cache key `key` whose file bytes start in
+/// `[from, to)` ([`mm::vmm::AddressSpace::zap_cached_key`]): the cache invalidated them, so a mapping
+/// must not keep a detached frame. Same locking rules as [`zap_backing_all`].
+pub fn zap_cached_key_all(key: u64, from: u64, to: u64) -> usize {
+    mm::vmm::backing_shrink_begin();
+    let mut pids: alloc::vec::Vec<Pid> = alloc::vec![0; runqueue::MAX_TASKS];
+    let n = process_pids_from(1, &mut pids);
+    let mut total = 0usize;
+    for &pid in &pids[..n] {
+        total += with_address_space_mut(pid, |a| a.zap_cached_key(key, from, to)).unwrap_or(0);
+    }
+    total
+}
+
 /// Write-back is about to copy the page-cache pages `pgoffs` (sorted) of file
 /// `key`: write-protect them in every address space that maps them writable
 /// ([`mm::vmm::AddressSpace::wrprotect_cached`]), so a store after the copy

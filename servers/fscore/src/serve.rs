@@ -132,7 +132,8 @@ pub struct Node { pub ino: u64, pub v: IView }
 pub enum Wr { E(Errno), Redirect }
 impl From<Errno> for Wr { fn from(e: Errno) -> Wr { Wr::E(e) } }
 
-struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64 }
+/// `oflags`: the `OpenFlags` the file system answered at open.
+struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32 }
 
 /// Cache statistics (`/proc`-style counters for the perf notes).
 #[derive(Default)]
@@ -609,11 +610,15 @@ impl Serve {
     pub fn dup_file(&self, fid: u64, flags: u32, cx: &Cx) -> Option<u64> {
         let (ino, path) = { let g = self.files.lock(); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
         let of = (flags & 3) as u64;
-        let (fh, _) = self.fs.open(Ino(ino), of as u32, cx).ok()?;
-        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of }) {
+        let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).ok()?;
+        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0 }) {
             Some(slot) => Some(slot as u64),
             None => { self.fs.release(Ino(ino), fh); None }
         }
+    }
+    /// The `OpenFlags` (DIRECT_IO, KEEP_CACHE, ...) the file system answered when open file `fid` was opened.
+    pub fn file_oflags(&self, fid: u64) -> u32 {
+        self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map_or(0, |f| f.oflags)
     }
     /// Everything about open file `fid`: (ino, dir, fh, pos, open flags).
     pub fn file_info(&self, fid: u64) -> Option<(u64, bool, Fh, u64, u64)> {
@@ -951,7 +956,7 @@ impl Serve {
         let trunc = !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations();
         // Truncating drops set-id bits (like any write) before the data goes.
         if trunc { if let Err(e) = self.kill_priv(host, node.ino, c, cx) { return er(e); } }
-        let (fh, _of) = match self.fs.open(Ino(node.ino), flags as u32, cx) { Ok(x) => x, Err(e) => return er(e) };
+        let (fh, ofl) = match self.fs.open(Ino(node.ino), flags as u32, cx) { Ok(x) => x, Err(e) => return er(e) };
         if trunc {
             if self.fs.atomic_trunc() { self.drop_inode(node.ino); }
             else {
@@ -966,7 +971,7 @@ impl Serve {
             if canon_path == b"/" { if p.is_empty() { p.push(b'/'); } } else { p.extend_from_slice(&canon_path); }
             p
         } else { full.to_vec() };
-        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags };
+        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0 };
         match self.add_file(f) {
             Some(slot) => reply(slot as i64),
             None => { self.fs.release(Ino(node.ino), fh); er(Errno(24)) }
@@ -1154,6 +1159,8 @@ pub fn drop_block_caches() {
     for s in v { s.fs.drop_block_caches(); }
 }
 pub fn unregister(port: u32) { SERVES.lock().retain(|e| e.0 != port); }
+/// Every registered mount's `Serve` (periodic write-back walks them).
+pub fn all() -> Vec<Arc<Serve>> { SERVES.lock().iter().map(|e| e.1.clone()).collect() }
 /// True when `port` has a registered `Serve` (no Arc clone: read hot path).
 pub fn has(port: u32) -> bool { SERVES.lock().iter().any(|e| e.0 == port) }
 pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.lock().iter().find(|e| e.0 == port).map(|e| e.1.clone()) }

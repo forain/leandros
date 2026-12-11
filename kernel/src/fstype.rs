@@ -196,14 +196,16 @@ fn serve_dispatch(msg: &ipc::Message, caller: u32, port: u32) -> ipc::Message {
 
 /// Fast path of every Serve mount: reads go to the file system's `read_user` (page cache in the
 /// kernel; a hit never reaches the type's code). Read-only types keep the default EBADF pwrite.
-/// `map`: demand-paged mmap/exec allowed. A REMOTE file system (FUSE) answers from a daemon that a page fault cannot wait for.
-struct ServeFast { map: bool }
-static SERVE_FAST: ServeFast = ServeFast { map: true };
-static SERVE_FAST_NOMAP: ServeFast = ServeFast { map: false };
+/// `map`: demand-paged mmap allowed. `remote`: a REMOTE file system (FUSE) answers from a daemon: reads/writes go through
+/// its own `read_file`/`write_file` with the caller's credentials, a mapping keeps an open handle of its own (a page fault
+/// sleeps for the daemon) and an executable image is not demand-paged.
+struct ServeFast { map: bool, remote: bool }
+static SERVE_FAST: ServeFast = ServeFast { map: true, remote: false };
+static SERVE_FAST_REMOTE: ServeFast = ServeFast { map: true, remote: true };
 
 impl fscore::fast::FastFs for ServeFast {
     fn pread(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, pid: u32) -> Option<isize> {
-        if !self.map { return Some(Self::remote_pread(port, file_id, dst, len, pos, pid)); }
+        if self.remote { return Some(Self::remote_pread(port, file_id, dst, len, pos, pid)); }
         Some(Self::read_fid(port, file_id, dst, len, pos))
     }
     fn ino_of(&self, port: u32, file_id: u64) -> Option<u64> {
@@ -213,16 +215,31 @@ impl fscore::fast::FastFs for ServeFast {
         match fscore::serve::get(port) { Some(sv) => sv.read_at(ino, pos, dst, len), None => -9 }
     }
     fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+        if self.remote { return Self::remote_pread(port, file_id, dst, len, pos, sched::current_pid() as u32); }
         Self::read_fid(port, file_id, dst, len, pos)
     }
     fn can_map(&self) -> bool { self.map }
+    fn can_exec(&self) -> bool { self.map && !self.remote }
+    fn remote(&self) -> bool { self.remote }
+    fn hold_open(&self, port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> {
+        if !self.remote { return None; }
+        fscore::serve::get(port)?.dup_file(file_id, flags, &Self::remote_cx(pid))
+    }
+    fn open_flags(&self, port: u32, file_id: u64) -> u32 { fscore::serve::get(port).map_or(0, |sv| sv.file_oflags(file_id)) }
+    fn fsync_file(&self, port: u32, file_id: u64, datasync: bool) -> isize {
+        let Some(sv) = fscore::serve::get(port) else { return -9 };
+        match sv.file_info(file_id) {
+            Some((ino, false, fh, ..)) => match sv.fs.fsync(fscore::Ino(ino), fh, datasync) { Ok(()) => 0, Err(e) => e.neg() as isize },
+            _ => -9,
+        }
+    }
     fn close(&self, port: u32, file_id: u64) {
         if let Some(sv) = fscore::serve::get(port) { sv.close(file_id); }
     }
     // A writable type goes through the message path (the Serve handler: setid kill, O_APPEND, quotas); read-only keeps EBADF.
     // A REMOTE one (FUSE) writes through the file system's `write_file` with the caller's credentials, as the built-in FUSE backend did.
     fn pwrite(&self, port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> Option<isize> {
-        if !self.map { return Some(Self::remote_pwrite(port, file_id, src, len, pos, append, pid)); }
+        if self.remote { return Some(Self::remote_pwrite(port, file_id, src, len, pos, append, pid)); }
         match fscore::serve::get(port) { Some(sv) if !sv.info.features.has(fscore::FsFeatures::RDONLY) => None, _ => Some(-9) }
     }
 }
@@ -303,8 +320,48 @@ fn serve_mount_pinned(
     ipc::port::register_kernel_handler(port, serve_dispatch);
     vfs_server::register_mount(mp, port, devstr, ty.name());
     if ro { vfs_server::set_mount_rdonly_by_port(port, true); }
-    if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, if remote { &SERVE_FAST_NOMAP } else { &SERVE_FAST }); }
+    if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, if remote { &SERVE_FAST_REMOTE } else { &SERVE_FAST }); }
+    if remote { start_remote_flusher(); }
     Ok(port)
+}
+
+/// Write-back of REMOTE file systems (FUSE): the dirty pages of shared mappings and of writeback-cache files go to
+/// the daemon every few seconds (Linux's periodic flusher), and the open handles that unmapped files kept alive
+/// are released here (munmap cannot sleep for the daemon). Runs with interrupts masked like a syscall.
+fn remote_flusher() -> ! {
+    extern "C" {
+        fn arch_interrupt_save() -> usize;
+        fn arch_interrupt_restore(flags: usize);
+    }
+    let mut next_sync = sched::monotonic_ns() + 5_000_000_000;
+    let mut was_dirty = false;
+    loop {
+        sched::kthread::msleep(100);
+        let f = unsafe { arch_interrupt_save() };
+        crate::syscall::drain_map_holds();
+        // Every 5 s; only dirty pages that were already dirty at the previous round (Linux writes pages older than
+        // dirty_expire, not each one at once: a writeback-cache file's data waits for its close / fsync / this age).
+        if sched::monotonic_ns() >= next_sync {
+            next_sync = sched::monotonic_ns() + 5_000_000_000;
+            let dirty = mm::pagecache::dirty_pages() != 0;
+            if dirty && was_dirty {
+                let mounts: Vec<Arc<fscore::serve::Serve>> = fscore::serve::all().into_iter()
+                    .filter(|sv| sv.info.features.has(fscore::FsFeatures::REMOTE)).collect();
+                for sv in mounts { let _ = sv.fs.sync_fs(false); }
+            }
+            was_dirty = dirty;
+        }
+        unsafe { arch_interrupt_restore(f) };
+    }
+}
+
+/// Start the write-back task of REMOTE file systems (first remote mount).
+pub fn start_remote_flusher() {
+    static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::AcqRel) { return; }
+    if sched::spawn(remote_flusher, 0).map(|p| sched::set_comm(p, b"fuse-flush")).is_none() {
+        STARTED.store(false, Ordering::Release);
+    }
 }
 
 /// Unmount the Serve mount at `mp`; false when none is mounted there.
@@ -326,6 +383,7 @@ pub fn serve_unmount(mp: &str) -> bool {
 pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
     // FUSE (a module type): open files make umount EBUSY unless MNT_FORCE/MNT_DETACH, as the built-in server does.
     if flags & 3 == 0 {
+        crate::syscall::drain_map_holds();
         let busy = MOUNTS.lock().iter().find(|m| m.mp == target).map_or(false, |m| m._ty.name() == "fuse" && m.serve.open_files() > 0);
         if busy { return Some(-16); }
     }
