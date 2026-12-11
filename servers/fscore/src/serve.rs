@@ -70,6 +70,8 @@ pub trait Host: Sync {
     fn redirect(&self, walked: &[u8], to: &[u8]);
     /// The caller's chroot root as a host path (empty or "/" = not chrooted).
     fn jail_root(&self) -> Vec<u8> { Vec::new() }
+    /// The caller is chrooted (`jail_root` longer than "/"), without building the path.
+    fn jailed(&self) -> bool { self.jail_root().len() > 1 }
     /// Copy `n` bytes of user memory at `src`.
     fn get(&self, _src: u64, _n: usize) -> Option<Vec<u8>> { None }
 }
@@ -219,11 +221,13 @@ fn dirname(p: &str) -> &[u8] {
 }
 
 fn arg(m: &Message, n: usize) -> u64 { u64::from_le_bytes(m.data[n * 8..n * 8 + 8].try_into().unwrap()) }
+#[inline(always)]
 fn reply(v: i64) -> Message {
     let mut m = Message::empty();
     m.data[0..8].copy_from_slice(&(v as u64).to_le_bytes());
     m
 }
+#[inline(always)]
 fn er(e: Errno) -> Message { reply(e.neg()) }
 
 /// Requests that change the namespace or data of a filesystem.
@@ -454,9 +458,36 @@ impl Serve {
         self.walk_inner(host, rel, full, follow, c, cx, chain, None)
     }
 
+    /// The common walk without allocation: plain components, no ".." / trailing slash / jail / symlink.
+    /// `None`: the case needs the general walk (nothing observable happened except cache fills).
+    fn walk_fast(&self, host: &dyn Host, rel: &[u8], c: &xattr::Cred, cx: &Cx) -> Option<Result<Node, Wr>> {
+        if rel.len() > 1 && rel.last() == Some(&b'/') { return None; }
+        if host.jailed() { return None; }
+        let name_max = if self.info.name_max == 0 { 255 } else { self.info.name_max as usize };
+        let mut cur = match self.iview(host, self.root, None, None) { Ok(v) => Node { ino: self.root, v }, Err(e) => return Some(Err(Wr::E(e))) };
+        let mut it = rel.split(|&b| b == b'/').filter(|s| !s.is_empty() && *s != b".");
+        let mut next = it.next();
+        while let Some(cp) = next {
+            if cp == b".." { return None; }
+            next = it.next();
+            if !cur.v.attr.is_dir() { return Some(Err(Wr::E(ENOTDIR))); }
+            if !self.mayf(c, &cur.v, xattr::MAY_EXEC) { return Some(Err(Wr::E(EACCES))); }
+            if cp.len() > name_max { return Some(Err(Wr::E(ENAMETOOLONG))); }
+            let node = match self.lookup_child(host, cur.ino, cp, cx) { Ok(n) => n, Err(e) => return Some(Err(Wr::E(e))) };
+            if node.v.attr.kind() == S_IFLNK { return None; }
+            if next.is_none() { return Some(Ok(node)); }
+            if !node.v.attr.is_dir() { return Some(Err(Wr::E(ENOTDIR))); }
+            cur = node;
+        }
+        Some(Ok(cur))
+    }
+
     /// `walk_ch`; `canon` receives the volume-relative path of the result with every symlink resolved.
     pub fn walk_inner(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut chain: Option<&mut Vec<u64>>,
                       mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
+        if chain.is_none() && canon.is_none() {
+            if let Some(r) = self.walk_fast(host, rel, c, cx) { return r; }
+        }
         let mut names: Vec<Vec<u8>> = Vec::new();
         let rootn = Node { ino: self.root, v: self.iview(host, self.root, None, None)? };
         let mut stack: Vec<Node> = alloc::vec![rootn];

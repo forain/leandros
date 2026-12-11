@@ -93,6 +93,7 @@ fn arg(msg: &Message, n: usize) -> u64 {
     u64::from_le_bytes(msg.data[off..off + 8].try_into().unwrap_or([0u8; 8]))
 }
 
+#[inline(always)]
 fn make_reply(v: i64) -> Message {
     let mut m = Message::empty();
     m.data[0..8].copy_from_slice(&(v as u64).to_le_bytes());
@@ -106,8 +107,11 @@ fn reply_val(m: &Message) -> i64 {
     i64::from_le_bytes(m.data[0..8].try_into().unwrap_or([0; 8]))
 }
 
+#[inline(always)]
 fn ok_reply()        -> Message { make_reply(0) }
+#[inline(always)]
 fn err_reply(e: i32) -> Message { make_reply(e as i64) }
+#[inline(always)]
 fn val_reply(v: u64) -> Message { make_reply(v as i64) }
 
 /// VFS_POLL reply carrying both the revents bitmask (data[0..8]) and the
@@ -19467,4 +19471,5 @@ impl fscore::serve::Host for FscoreHost {
     fn redirect(&self, walked: &[u8], to: &[u8]) { sched::link_redirect_set(walked, to); }
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
+    fn jailed(&self) -> bool { sched::current_root_arc().map_or(false, |r| r.len() > 1) }
 }
