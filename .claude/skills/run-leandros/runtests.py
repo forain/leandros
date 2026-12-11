@@ -1123,9 +1123,14 @@ def save_evidence(out, idx, cmd, r, snap, arch, shared_vm):
                         _ev_write(os.path.join(d, "qemu-stderr.log" if p == driver.QEMU_STDERR_LOG else "host-" + os.path.basename(p)), f.read(EV_LOG_MAX))
         step(qerr)
         def hostinfo():
-            t = "loadavg: " + open("/proc/loadavg").read()
             try:
-                t += "\ntop5 cpu:\n" + subprocess.run(["ps", "-eo", "pid,pcpu,pmem,etime,args", "--sort=-pcpu", "-ww"],
+                t = "loadavg: " + " ".join("%.2f" % x for x in os.getloadavg()) + "\n"   # /proc/loadavg does not exist on macOS
+            except OSError:
+                t = "loadavg: ?\n"
+            try:
+                # GNU ps sorts with --sort=-pcpu; BSD/macOS ps has -r (sort by cpu) and no --sort
+                psargs = ["ps", "-eo", "pid,pcpu,pmem,etime,args", "-r"] if sys.platform == "darwin" else ["ps", "-eo", "pid,pcpu,pmem,etime,args", "--sort=-pcpu", "-ww"]
+                t += "\ntop5 cpu:\n" + subprocess.run(psargs,
                                                        capture_output=True, text=True, errors="replace", timeout=10).stdout.splitlines()[0:6].__str__().replace("', '", "\n").strip("[]'") + "\n"
             except Exception:  # noqa: BLE001
                 pass
