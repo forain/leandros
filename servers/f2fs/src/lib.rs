@@ -7878,7 +7878,9 @@ fn handle_close(ms: &mut MountState, file_id: u64) -> Message {
         // rmdir while open): reclaim it now (lane f2fsync; it used to leak,
         // e.g. every directory `rm -rf` removed through an open descriptor).
         // A mapping that outlives the last close is handled by `reap_orphans`.
-        if was_open && ino != 0 && !ino_is_open(ms, ino) {
+        // Only an inode unlinked while open is in `ms.orphans` (every such path pushes it); the others used to
+        // pay an open-file scan, the MMAP_PINS lock and an inode-block read per close.
+        if was_open && ino != 0 && ms.orphans.contains(&ino) && !ino_is_open(ms, ino) {
             // Done with it: drop the id so a stale entry cannot outlive the
             // inode (skipped when the cache is poisoned: a doomed run is
             // undone and the inode lives on).
