@@ -1,0 +1,118 @@
+# File-system module ABI (lane kfsabi)
+
+A file system can be built as a loadable module (`=m`) the way a driver can. Design and lane plan:
+`orch/designs/fskmod-plan.md`. This file says what exists and how to write one. The first user is the
+test module `modules/hellofs`; xfs follows (lane xfsmod).
+
+## What crosses the boundary
+
+`fscore` (types, trait set, `Serve`, dcache/icache, page cache, fast table, mount registry) stays built in.
+The module implements only the fscore traits (`FsType`, `SuperOps`, `InodeOps`, `FileOps`,
+`AddressSpaceOps`) for one superblock; it never sees a port, an IPC message, the fast table or the page
+cache. A page-cache or dcache hit never enters module code, only a miss does (`lookup`, `getattr`,
+`read_run`, ...).
+
+Rust trait objects do not cross. The ABI is `lib/kmod-fs/src/abi.rs`: `repr(C)` tables of `extern "C"`
+functions, size-prefixed and add-only (the `KBlkOps` pattern; build-id pairing is the real
+compatibility guarantee).
+
+- `KFsTypeOps` (name, flags, parameter table, `get_tree`): registered with `kapi_fs_register`. The kernel
+  copies the name and parameter names into kernel memory (interned once per name), so no kernel structure
+  ever points into module memory.
+- `KFsOps` (one `Option<extern "C" fn>` per trait method, `sb` handle first): returned by `get_tree` for a
+  new superblock. An empty slot is the trait default (or `EROFS` for a mutation). v1 covers what a
+  read-only file system needs: `info root statfs sync_fs reconfigure iget evict drop_caches
+  drop_block_caches lookup getattr readdir readlink xattr_get xattr_list acl_codec open flush release
+  fsync read_run`. Mutation slots are added later (append at the end of the macro list).
+- Marshalling: `R<T>` is `0`/`-errno` plus an out pointer; `Cx`, `Attr`, `Entry`, `StatFs` are fscore's own
+  `repr(C)` structs (layout asserted in fscore); readlink/xattr output and directory entries go through
+  kernel-owned sinks (`KSink`, `KDirSink`).
+- One macro (`kfs_ops!` in `abi.rs`) generates the table struct, the empty table and the slot names. The
+  module thunks (`shim.rs`) and the kernel adapter (`adapter.rs`, `ModFs`) are written against that one
+  struct; the host test `lib/kmod-fs/tests/roundtrip.rs` fails when a slot is added and not wired on
+  both sides.
+
+## Module side
+
+```rust
+kmod_rt::module! { name: "myfs", init: init, exit: exit }
+static REG: spin::Mutex<Option<kmod_fs::shim::Registration>> = ...;
+fn init() -> i32 { REG.lock() = Some(kmod_fs::shim::register(kmod_rt::owner(), &TYPE)?) ... }
+fn exit() { kmod_fs::shim::unregister(REG.lock().take().unwrap()) }
+```
+
+`TYPE` is a `&'static dyn fscore::FsType`. `get_tree(&FsContext) -> Arc<dyn Fs>` builds the superblock;
+`ctx.dev` is the block-device registry index the kernel resolved from the mount source (None = no
+device), `ctx.params` the mount options (the kernel does not interpret a module's options: reject unknown
+ones yourself). The shim turns the `Arc<dyn Fs>` into a handle and the static `kmod_fs::shim::OPS` table.
+
+Build rules (`modules/hellofs/Cargo.toml` is the template): staticlib, dependencies `kmod-rt`, `kmod-fs`,
+`fscore` with `default-features = false` (no `kernel` feature: no `ipc`, no fast table, no `Serve`; a
+module that touches them does not compile), `spin`. `kmodpost.py` allows `fscore xattr kmod-fs` and
+forbids the `ipc` crate. Add a line to `modules/SLOTS`. `FsTypeFlags::RDONLY_ONLY` (`KFST_RDONLY_ONLY`)
+makes the kernel refuse read-write mounts and raise the block-layer write fence for the mount's lifetime.
+A module never installs a `FastFs`; the kernel attaches the generic `ServeFast` (xfs-style: reads go
+through the page cache and `read_run`).
+
+kapi for file-system modules (`kernel/src/kmod/exports/fs.rs`):
+
+| symbol | meaning |
+|---|---|
+| `kapi_fs_register(owner, *KFsTypeOps, tctx) -> handle` | register a type; `-17` name taken, `-22` bad table/name |
+| `kapi_fs_unregister(handle) -> 0` | `-16` (EBUSY) while a superblock, mount or lookup of the type is live |
+| `kapi_blk_raw_read(dev, off, buf, len)` | read a block device by registry index (sector aligned) |
+| `kapi_blk_info(dev, *KBlkInfo)` | sector size, bytes, read-only, removable |
+| `kapi_free_bytes()` | free physical memory |
+
+`RegKind::FSTYPE = 24` records the registration; `RegKind::BDEV = 25` is reserved for a block-device
+claim group (not used yet).
+
+## Lifetime and unload
+
+Invariant: module code is reachable from the kernel only (a) through a gated entry (`get_tree`, under the
+Upper gate of the module generation) or (b) through the ops of a superblock that is counted in the
+type's `live` count. `rmmod` refuses (EBUSY, "filesystem in use") while `live > 0` or the registry holds a
+pin on the type.
+
+- `ModType::get_tree` raises `live` before the gated call and the count is released by the `Pin` that the
+  `ModFs` owns, i.e. only after `kill_sb` returned. Mounted volume, lazily detached mount, open fd,
+  mapping and writeback worker each hold the `Arc<ModFs>` through `Serve`, so each keeps the module.
+- Superblock operations skip `Gate::call` (two SeqCst RMWs on one counter per call would hurt the hot
+  paths); the pin gives the same safety, like Linux' module reference per superblock.
+- A closed gate (unload in progress) makes a mount attempt fail with `ENODEV`.
+- rmmod order is the driver one: busy check, drain, busy check again, `exit()` (calls
+  `kapi_fs_unregister`), release of what is left (`release_one(FSTYPE)`), free.
+
+## Mounting
+
+`kapi_fs_register` adds an `fstype::FsTypeDef` whose `mount` is `syscall::mount_module`: it resolves the
+device (when the type has `REQUIRES_DEV` or the source is `/dev/...`) like the built-in block file
+systems, splits the option string into `FsContext.params`, calls `get_tree` and hands the result to
+`fstype::serve_mount`. Umount is `fstype::umount_serve`.
+
+## Autoload (lane fsautoload)
+
+A module declares its aliases in its `module!` line: `alias: ["fs hellofs", "char 10 230"]` (needs `exit:`).
+The macro emits them as NUL-separated strings in the `.kmod.alias` section; `kmodpost.py` validates each
+(`fs [a-z0-9_-]{1,31}` or `char <major> <minor>`), appends the module name and writes them to `modules.alias`
+(`fs hellofs hellofs`, `char 10 230 hellofs`). The kernel parses the same file as the driver aliases
+(`kmod_abi::alias`, rows `BUS_FS` / `BUS_CHAR`).
+
+- `fstype::get_or_load(name)` is `get` plus one retry: on a miss it asks `autoload::fs_hook`, which loads the module
+  of the matching `fs` row and the lookup is repeated once. It is called by `mount(2)` (host path) and `fsopen(2)`
+  only AFTER their `may_mount` capability check, so unprivileged input never reaches the loader. Names without an
+  `fs` row load nothing (the alias file is the allow-list; names outside `[a-z0-9_-]{1,31}`, paths and `;` never match),
+  `modules.blacklist=` and `kmod=0` are honoured by `load_by_name`; the result is plain ENODEV. `fuse.<sub>` resolves to
+  the `fuse` row. Mounts inside a non-host mount namespace use `sys_mount_ns`'s own type table and do not autoload.
+- Character devices: `devnode_open` (open of a mknod node, major:minor) that nothing claims calls
+  `autoload::char_hook`, which loads the module of the `char <major> <minor>` row, then retries the lookup once.
+  The future fusemod declares `char 10 229`; fuse stays `=y` for now. fsabitest proves the path with hellofs on 10:230.
+- `/proc/filesystems` is generated from the registry, so an autoloaded type is listed (`nodev hellofs`) while loaded and
+  disappears at rmmod; the next mount loads it again.
+
+## Test
+
+`host:fsabitest.py` (suite key `fsabi`): private `CONFIG_MODULES=y` variant with `KMOD_EXTRA=hellofs`;
+load, `/proc/filesystems`, mount, read/list/readlink, EROFS on a read-write mount, EBUSY while mounted,
+device sector read through `kapi_blk_raw_read`, unload, reload x3. Host: `cargo test -p kmod-fs --target
+x86_64-unknown-linux-gnu` (adapter over shim over `RamFs`).

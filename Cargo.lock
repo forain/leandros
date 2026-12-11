@@ -262,6 +262,7 @@ dependencies = [
  "ipc",
  "kmod-abi",
  "kmod-elf",
+ "kmod-fs",
  "kvm",
  "leandros-lib",
  "limine",
@@ -359,6 +360,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-fs"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "kmod-abi",
+]
+
+[[package]]
 name = "kmod-gpu"
 version = "0.1.0"
 dependencies = [
@@ -392,6 +401,16 @@ dependencies = [
 name = "kmod-hello"
 version = "0.1.0"
 dependencies = [
+ "kmod-rt",
+ "spin",
+]
+
+[[package]]
+name = "kmod-hellofs"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "kmod-fs",
  "kmod-rt",
  "spin",
 ]
@@ -962,9 +981,7 @@ version = "0.1.0"
 dependencies = [
  "drivers",
  "fscore",
- "ipc",
  "mm",
- "sched",
  "spin",
  "vfs-server",
  "xattr",

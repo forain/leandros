@@ -3,12 +3,15 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// Inode number within one superblock.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Ino(pub u64);
 /// Inode generation: a handle with a stale generation is ESTALE.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Gen(pub u32);
 /// Superblock (mount instance) id.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct SbId(pub u32);
 
@@ -17,6 +20,7 @@ pub struct SbId(pub u32);
 pub struct ObjKey { pub sb: SbId, pub ino: Ino, pub gen: Gen }
 
 /// Open file handle chosen by the filesystem.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Fh(pub u64);
 
@@ -40,6 +44,7 @@ pub const S_IFCHR: u32 = 0o020000;
 pub const S_IFIFO: u32 = 0o010000;
 
 /// statx-shaped attributes. Times are nanoseconds since the epoch.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Attr {
     pub mode: u32,
@@ -50,13 +55,14 @@ pub struct Attr {
     pub size: u64,
     pub blocks: u64,
     pub blksize: u32,
+    pub gen: u32,
     pub atime_ns: i64,
     pub mtime_ns: i64,
     pub ctime_ns: i64,
     pub btime_ns: i64,
     pub attributes: u64,
-    pub gen: u32,
 }
+const _: () = assert!(core::mem::size_of::<Attr>() == 88 && core::mem::align_of::<Attr>() == 8);
 impl Attr {
     pub const fn kind(&self) -> u32 { self.mode & S_IFMT }
     pub const fn is_dir(&self) -> bool { self.mode & S_IFMT == S_IFDIR }
@@ -76,6 +82,7 @@ pub mod sa {
     pub const MTIME_NOW: u32 = 256;
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SetAttr {
     pub mask: u32,
@@ -87,8 +94,10 @@ pub struct SetAttr {
     pub mtime_ns: i64,
     pub ctime_ns: i64,
 }
+const _: () = assert!(core::mem::size_of::<SetAttr>() == 48);
 
 /// Result of lookup/create/link. TTL `u64::MAX` = local filesystem (never expires).
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub ino: Ino,
@@ -97,6 +106,7 @@ pub struct Entry {
     pub entry_ttl_ns: u64,
     pub attr_ttl_ns: u64,
 }
+const _: () = assert!(core::mem::size_of::<Entry>() == 120);
 pub const TTL_FOREVER: u64 = u64::MAX;
 
 /// Result of [`InodeOps::lookup2`]: a positive entry, or a negative one with the filesystem's own
@@ -152,6 +162,10 @@ impl FsFeatures {
     pub const BIGINO: u32 = 1 << 11;
     /// The filesystem decides access itself (FUSE without `default_permissions`): fscore skips mode-bit checks.
     pub const NOPERM: u32 = 1 << 12;
+    /// Regular-file data is read by the kernel's generic page-cache path (`fscore::filemap` over
+    /// `AddressSpaceOps::read_run`, the shared page store, readahead); the filesystem need not implement
+    /// `FileOps::read_user`. Read-through policy only (`WritePolicy::Through`): xfs.
+    pub const PCREAD: u32 = 1 << 13;
     pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
 }
 
@@ -171,6 +185,7 @@ pub struct FsInfo {
     pub name_max: u32,
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatFs {
     pub magic: u32,
@@ -184,6 +199,7 @@ pub struct StatFs {
     pub frsize: u32,
     pub flags: u64,
 }
+const _: () = assert!(core::mem::size_of::<StatFs>() == 64);
 
 /// Mount parameter kind (fs_context).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,6 +213,9 @@ pub struct FsTypeFlags(pub u32);
 impl FsTypeFlags {
     pub const REQUIRES_DEV: u32 = 1;
     pub const USERNS_MOUNT: u32 = 2;
+    /// Module file systems: only read-only mounts, behind the block-layer write fence.
+    pub const RDONLY_ONLY: u32 = 1 << 8;
+    pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
 }
 
 /// Mount-time configuration: parsed params plus a log readable from the fsopen fd.
@@ -209,6 +228,8 @@ pub struct FsContext {
     pub rdonly: bool,
     /// Last explicit `ro`/`rw` parameter (None = unspecified; reconfigure then keeps the mode).
     pub ro_req: Option<bool>,
+    /// Block-device registry index the kernel resolved `source` to (module file systems; None = no device).
+    pub dev: Option<usize>,
 }
 impl FsContext {
     pub fn param(&self, name: &str) -> Option<&Option<String>> {
@@ -216,19 +237,42 @@ impl FsContext {
     }
 }
 
+/// Supplementary groups a [`Cx`] carries (the kernel's `NGROUPS_MAX`).
+pub const CX_NGROUPS: usize = 32;
+
 /// Caller credentials. `caps` is a bitmask of effective capabilities.
-#[derive(Clone, Debug, Default)]
+///
+/// Plain data (`repr(C)`, no heap): it can cross the module ABI by pointer and is built per request
+/// without an allocation. Layout is checked below; the supplementary groups are the first
+/// `ngroups` entries of `groups`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct Cx {
+    pub caps: u64,
     pub pid: u32,
     pub fsuid: u32,
     pub fsgid: u32,
-    pub groups: Vec<u32>,
-    pub caps: u64,
     pub userns: u32,
+    pub ngroups: u32,
+    /// Reserved (zero).
+    pub _rsvd: u32,
+    pub groups: [u32; CX_NGROUPS],
 }
+impl Default for Cx {
+    fn default() -> Cx { Cx { caps: 0, pid: 0, fsuid: 0, fsgid: 0, userns: 0, ngroups: 0, _rsvd: 0, groups: [0; CX_NGROUPS] } }
+}
+const _: () = assert!(core::mem::size_of::<Cx>() == 160 && core::mem::align_of::<Cx>() == 8);
 impl Cx {
     pub fn root() -> Cx { Cx { caps: u64::MAX, ..Cx::default() } }
-    pub fn in_group(&self, gid: u32) -> bool { self.fsgid == gid || self.groups.contains(&gid) }
+    /// The supplementary groups.
+    #[inline] pub fn groups(&self) -> &[u32] { &self.groups[..(self.ngroups as usize).min(CX_NGROUPS)] }
+    /// Set the supplementary groups (extra entries beyond `CX_NGROUPS` are dropped).
+    pub fn set_groups(&mut self, g: &[u32]) {
+        let n = g.len().min(CX_NGROUPS);
+        self.groups[..n].copy_from_slice(&g[..n]);
+        self.ngroups = n as u32;
+    }
+    pub fn in_group(&self, gid: u32) -> bool { self.fsgid == gid || self.groups().contains(&gid) }
     /// Linux `mode_strip_sgid`: a new non-directory in a set-group-ID directory loses S_ISGID (with
     /// group execute set) unless the caller is in the directory's group or has CAP_FSETID.
     pub fn strip_sgid(&self, mode: u32, dir_mode: u32, dir_gid: u32) -> u32 {
@@ -258,21 +302,27 @@ pub trait DirSink {
 }
 
 /// One dirty page handed to `writepages`.
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DirtyPage { pub pgoff: u64, pub frame_va: usize, pub len: u32 }
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<DirtyPage>() == 24);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AclCodec { LinuxXattr, F2fsCompact, SgiAcl }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QIds { pub uid: u32, pub gid: u32, pub prj: u32 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QType { User, Group, Project }
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DQuot {
     pub bhard: u64, pub bsoft: u64, pub curspace: u64,
     pub ihard: u64, pub isoft: u64, pub curinodes: u64,
 }
+const _: () = assert!(core::mem::size_of::<QIds>() == 12 && core::mem::size_of::<DQuot>() == 48);
 
 /// ioctl argument window: `data` is the fs-private in/out buffer.
 #[derive(Debug, Default)]

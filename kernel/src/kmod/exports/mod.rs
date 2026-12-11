@@ -31,6 +31,7 @@ mod v4l2;
 mod usbfn;
 mod hci;
 mod blk;
+mod fs;
 mod input;
 mod wifi;
 mod drm;
@@ -49,6 +50,7 @@ pub use net::*;
 pub use snd::*;
 pub use pm::*;
 pub use blk::*;
+pub use fs::*;
 pub use input::*;
 pub use wifi::*;
 pub use drm::*;
@@ -108,6 +110,11 @@ const _: sys::YieldFn = kapi_yield;
 const _: sys::CanSleepFn = kapi_irqs_masked;
 const _: kmod_abi::blk::sys_blk::BlkRegisterFn = kapi_blk_register;
 const _: kmod_abi::blk::sys_blk::BlkRemoveFn = kapi_blk_remove;
+const _: kmod_fs::abi::FsRegisterFn = kapi_fs_register;
+const _: kmod_fs::abi::FsUnregisterFn = kapi_fs_unregister;
+const _: kmod_fs::abi::BlkRawReadFn = kapi_blk_raw_read;
+const _: kmod_fs::abi::BlkInfoFn = kapi_blk_info;
+const _: kmod_fs::abi::FreeBytesFn = kapi_free_bytes;
 const _: kmod_abi::input::sys_input::InputRegisterFn = kapi_input_register;
 const _: kmod_abi::input::sys_input::InputEventFn = kapi_input_event;
 const _: kmod_abi::input::sys_input::InputSetCapsFn = kapi_input_set_caps;
@@ -397,6 +404,11 @@ ksymtab! {
     sym!("kapi_v4l2_unregister", kapi_v4l2_unregister),
     sym!("kapi_blk_register", kapi_blk_register),
     sym!("kapi_blk_remove", kapi_blk_remove),
+    sym!("kapi_fs_register", kapi_fs_register),
+    sym!("kapi_fs_unregister", kapi_fs_unregister),
+    sym!("kapi_blk_raw_read", kapi_blk_raw_read),
+    sym!("kapi_blk_info", kapi_blk_info),
+    sym!("kapi_free_bytes", kapi_free_bytes),
     sym!("kapi_input_register", kapi_input_register),
     sym!("kapi_input_event", kapi_input_event),
     sym!("kapi_input_set_caps", kapi_input_set_caps),

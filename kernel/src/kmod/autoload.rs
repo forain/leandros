@@ -96,7 +96,7 @@ pub fn boot() {
     crate::klog::on_disk_registered();
 }
 
-pub use kmod_abi::alias::{match_of, match_pci, match_sdio, parse_aliases, Alias};
+pub use kmod_abi::alias::{match_char, match_fs, match_of, match_pci, match_sdio, parse_aliases, Alias};
 
 /// The initrd's parsed `modules.alias`, read once on first use.
 static ALIASES: spin::Mutex<Option<Vec<Alias>>> = spin::Mutex::new(None);
@@ -183,4 +183,32 @@ fn plat_selftest() {
     if opt("plat.alias_selftest") != Some("1") { return; }
     drivers::platform::announce("leandros,test", drivers::platform::PlatDev::default());
     log("[kmod] plat alias selftest: announced leandros,test\n");
+}
+
+/// File-system autoload (lane fsautoload): mount(2)/fsopen named a type nobody registered. Loads the module
+/// the `fs <type> <module>` alias names; true when a load happened (or the module is already there), so the
+/// caller retries the lookup once. The allow-list is `modules.alias` itself: a name without an `fs` row loads
+/// nothing, whatever the caller passed. Callers invoke this only after the may_mount capability check.
+/// Policy (kmod=0, blacklist) is enforced by `load_by_name`.
+pub fn fs_hook(fstype: &str) -> bool {
+    if super::disabled() || opt("kmod") == Some("0") { return false; }
+    if !kmod_abi::alias::valid_fstype(fstype) { return false; }
+    let Some(Some(name)) = with_aliases(|al| match_fs(al, fstype).map(String::from)) else { return false };
+    match load_by_name(&name, Source::Initrd) {
+        Ok(_) => { log(&alloc::format!("[kmod] fs {} -> {}\n", fstype, name)); true }
+        Err(KmodErr::Exists) => true,
+        Err(e) => { log(&alloc::format!("[kmod] alias fs {} {}: {:?}\n", fstype, name, e)); false }
+    }
+}
+
+/// Character-device autoload: an open of a node whose major:minor nothing claims. Same policy as `fs_hook`.
+pub fn char_hook(major: u32, minor: u32) -> bool {
+    if super::disabled() || opt("kmod") == Some("0") { return false; }
+    if major > 0xffff || minor > 0xffff { return false; }
+    let Some(Some(name)) = with_aliases(|al| match_char(al, major as u16, minor as u16).map(String::from)) else { return false };
+    match load_by_name(&name, Source::Initrd) {
+        Ok(_) => { log(&alloc::format!("[kmod] char {}:{} -> {}\n", major, minor, name)); true }
+        Err(KmodErr::Exists) => true,
+        Err(e) => { log(&alloc::format!("[kmod] alias char {}:{} {}: {:?}\n", major, minor, name, e)); false }
+    }
 }

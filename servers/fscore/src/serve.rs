@@ -34,6 +34,8 @@ use spin::Mutex;
 use crate::errno::*;
 use crate::proto::*;
 use crate::traits::Fs;
+#[cfg(feature = "kstore")]
+use crate::traits::AddressSpaceOps;
 use crate::types::*;
 
 mod mutate;
@@ -170,6 +172,15 @@ pub struct Serve {
     ic: Box<[Mutex<Bucket<IEnt>>]>,
     files: Mutex<Vec<Option<OFile>>>,
     pub stats: Stats,
+    /// `FsFeatures::PCREAD`: reads of regular files take the generic page-cache path.
+    pcread: bool,
+    /// The mount's port (set by `register`) and its superblock id once bound (`u32::MAX`: not yet);
+    /// the page-cache key needs both.
+    port: core::sync::atomic::AtomicU32,
+    sb: core::sync::atomic::AtomicU32,
+    /// Per-inode error state of the generic page-cache path.
+    #[cfg(feature = "kstore")]
+    maps: crate::filemap::Mappings,
 }
 
 fn mk_buckets<T>(n: usize) -> Box<[Mutex<Bucket<T>>]> {
@@ -179,7 +190,9 @@ fn mk_buckets<T>(n: usize) -> Box<[Mutex<Bucket<T>>]> {
 }
 
 fn mkcx(pid: u32, c: &xattr::Cred) -> Cx {
-    Cx { pid, fsuid: c.euid, fsgid: c.egid, groups: c.groups().to_vec(), caps: c.caps, userns: c.view.ns as u32 }
+    let mut cx = Cx { pid, fsuid: c.euid, fsgid: c.egid, caps: c.caps, userns: c.view.ns as u32, ..Cx::default() };
+    cx.set_groups(c.groups());
+    cx
 }
 
 fn rel<'a>(prefix: &str, path: &'a [u8]) -> &'a [u8] {
@@ -233,6 +246,10 @@ impl Serve {
             lc: (0..LC_CPUS).map(|_| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }).collect::<Vec<_>>().into_boxed_slice(),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
             files: Mutex::new(Vec::new()), stats: Stats::default(),
+            pcread: info.features.has(FsFeatures::PCREAD),
+            port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
+            #[cfg(feature = "kstore")]
+            maps: crate::filemap::Mappings::new(),
         })
     }
 
@@ -358,6 +375,14 @@ impl Serve {
             self.iput(ino, attr, acl.clone(), Self::exp(host, ttl), ep, hint);
         }
         Ok(IView { attr, gen: attr.gen, acl })
+    }
+
+    /// The cached attributes of `ino` when their TTL is forever (and the namespace epoch is current).
+    #[cfg(feature = "kstore")]
+    fn iview_forever(&self, ino: u64) -> Option<Attr> {
+        let ep = self.epoch();
+        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        b.v.iter().find(|e| e.ino == ino && e.epoch == ep && e.expires == TTL_FOREVER).map(|e| e.attr)
     }
 
     /// The cached attributes of `ino` if still valid; never asks the filesystem.
@@ -596,7 +621,33 @@ impl Serve {
     }
     /// Positional read of `len` bytes of inode `ino` into `dst` (no descriptor involved).
     pub fn read_at(&self, ino: u64, off: u64, dst: *mut u8, len: usize) -> isize {
+        #[cfg(feature = "kstore")]
+        if self.pcread { return self.pc_read(ino, off, dst, len); }
         match self.fs.read_user(Ino(ino), off, dst, len) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
+    }
+
+    /// The generic page-cache read (`PCREAD` filesystems): `fscore::filemap` over the kernel page cache,
+    /// fills straight from the filesystem's `AddressSpaceOps::read_run` (hit path, readahead window, uncached
+    /// fallback for non-regular inodes, short-read semantics). A hit never reaches the filesystem's code.
+    #[cfg(feature = "kstore")]
+    fn pc_read(&self, ino: u64, pos: u64, dst: *mut u8, len: usize) -> isize {
+        if len == 0 { return 0; }
+        // Size and type: the cached attributes when they never expire (a local file system), else the filesystem.
+        let a = match self.iview_forever(ino) {
+            Some(a) => a,
+            None => match self.fs.getattr(Ino(ino)) { Ok(a) => a, Err(e) => return e.neg() as isize },
+        };
+        if pos >= a.size { return 0; }
+        let size = (a.size, a.mode & S_IFMT == S_IFREG);
+        // An unbound mount id makes the key unrepresentable: the read goes uncached.
+        let mut sb = self.sb.load(Relaxed);
+        if sb == u32::MAX {
+            if let Some(s) = crate::fast::sb_bound(self.port.load(Relaxed)) { sb = s.0; self.sb.store(sb, Relaxed); }
+        }
+        let aops: &dyn AddressSpaceOps = &*self.fs;
+        let fm = crate::filemap::Fm { store: &crate::kstore::KSTORE, aops, maps: &self.maps, sb: SbId(sb), policy: WritePolicy::Through };
+        if !size.1 { return crate::filemap::read_uncached_pub(&fm, Ino(ino), size.0, pos, dst, len); }
+        crate::filemap::read(&fm, Ino(ino), size.0, pos, dst, len)
     }
 
     // ── handlers ────────────────────────────────────────────────────────────────────────────
@@ -653,7 +704,7 @@ impl Serve {
                 if dir { return er(EISDIR); }
                 let direct = self.files.lock().get(slot).and_then(|f| f.as_ref()).map_or(false, |f| f.flags & 0o40000 != 0);
                 if direct && (buf as usize) < 0xffff_8000_0000_0000 { if let Err(e) = crate::dio::check_align(pos, count as u64, buf as u64) { return er(e); } }
-                let r = match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, &cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize };
+                let r = if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, &cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
                 if r < 0 { return reply(r as i64); }
                 if let Some(Some(f)) = self.files.lock().get_mut(slot) { f.pos = pos + r as u64; }
                 reply(r as i64)
@@ -1036,7 +1087,13 @@ static SERVES: Mutex<Vec<(u32, Arc<Serve>)>> = Mutex::new(Vec::new());
 pub fn register(port: u32, s: Arc<Serve>) {
     let mut g = SERVES.lock();
     g.retain(|e| e.0 != port);
+    s.port.store(port, Relaxed);
     g.push((port, s));
+}
+/// Global drop_caches bit 2: every mounted filesystem forgets its private metadata caches.
+pub fn drop_block_caches() {
+    let v: Vec<Arc<Serve>> = SERVES.lock().iter().map(|e| e.1.clone()).collect();
+    for s in v { s.fs.drop_block_caches(); }
 }
 pub fn unregister(port: u32) { SERVES.lock().retain(|e| e.0 != port); }
 /// True when `port` has a registered `Serve` (no Arc clone: read hot path).

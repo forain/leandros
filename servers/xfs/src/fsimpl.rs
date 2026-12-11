@@ -2,7 +2,6 @@
 //! old server did by hand (path walk, permissions, open files, stat, getdents, xattr gates) is
 //! `fscore::serve` now; this file only maps trait calls onto `xfs-core`.
 use super::*;
-use alloc::sync::Weak;
 use fscore::{
     Attr, DirKind, DirSink, Entry, Errno, FsFeatures, FsInfo, Gen, Ino, StatFs, WritePolicy, XattrNs,
     TTL_FOREVER, R,
@@ -13,16 +12,28 @@ const SGI_ACL_DEFAULT: &[u8] = b"SGI_ACL_DEFAULT";
 const ATTR_BAD: u8 = ATTR_PARENT | ATTR_INCOMPLETE;
 
 pub(crate) struct XfsFs {
-    m: Weak<XMount>,
+    m: Arc<XMount>,
     /// Recently listed directories keyed by inode (cookie = entry index + 1): a getdents sequence
     /// reads the on-disk directory once, not once per buffer, and one directory being listed does
     /// not evict another's snapshot (cookie 0 refreshes). Small LRU, most recent last.
     dents: Mutex<Vec<(u64, Arc<Vec<xfs_core::read::DirEnt>>)>>,
+    /// Parsed inodes the page-cache fills read through (one `read_run` per readahead run: the kernel's
+    /// generic read path calls it per run, not once per read). The volume is read-only and fenced, so an
+    /// inode never changes while mounted; cleared by drop_caches. Small LRU, most recent last.
+    runs: Mutex<Vec<(u64, Arc<Inode>)>>,
 }
 
 impl XfsFs {
-    pub(crate) fn new(m: &Arc<XMount>) -> XfsFs { XfsFs { m: Arc::downgrade(m), dents: Mutex::new(Vec::new()) } }
-    fn mount(&self) -> R<Arc<XMount>> { self.m.upgrade().ok_or(fscore::EIO) }
+    pub(crate) fn new(m: &Arc<XMount>) -> XfsFs { XfsFs { m: m.clone(), dents: Mutex::new(Vec::new()), runs: Mutex::new(Vec::new()) } }
+    fn mount(&self) -> R<Arc<XMount>> { Ok(self.m.clone()) }
+    fn run_inode(&self, ino: Ino) -> R<Arc<Inode>> {
+        if let Some(e) = self.runs.lock().iter().find(|e| e.0 == ino.0) { return Ok(e.1.clone()); }
+        let ip = Arc::new(self.m.iget(ino.0).map_err(|e| Errno(-e))?);
+        let mut g = self.runs.lock();
+        if g.len() >= 8 { g.remove(0); }
+        g.push((ino.0, ip.clone()));
+        Ok(ip)
+    }
 }
 
 fn ferr(e: Error) -> Errno { Errno(-errno_of(e)) }
@@ -32,7 +43,7 @@ fn attr_of(m: &XMount, ip: &Inode) -> Attr {
     let d = &ip.d;
     let rdev = if matches!(d.mode & S_IFMT, 0o020000 | 0o060000) {
         let (ma, mi) = ip.rdev(&m.fs.sb);
-        vfs_server::makedev(ma, mi)
+        kenv::makedev(ma, mi)
     } else { 0 };
     Attr {
         mode: d.mode as u32, nlink: d.nlink, uid: d.uid, gid: d.gid, rdev, size: d.size,
@@ -73,7 +84,7 @@ impl fscore::SuperOps for XfsFs {
     fn info(&self) -> FsInfo {
         FsInfo {
             magic: XFS_SUPER_MAGIC as u32, name: "xfs",
-            features: FsFeatures(FsFeatures::RDONLY | FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::EXPORT | FsFeatures::BIGINO),
+            features: FsFeatures(FsFeatures::RDONLY | FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::EXPORT | FsFeatures::BIGINO | FsFeatures::PCREAD),
             wpolicy: WritePolicy::Through, blksize: BLOCK as u32, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255,
         }
     }
@@ -88,6 +99,7 @@ impl fscore::SuperOps for XfsFs {
         })
     }
     fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
+    fn drop_block_caches(&self) { self.runs.lock().clear(); self.m.fs.dev().drop_cache(); }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         let m = self.mount()?;
         let ip = m.iget(ino.0).map_err(|e| if e == EIO { fscore::ESTALE } else { Errno(-e) })?;
@@ -177,18 +189,11 @@ impl fscore::InodeOps for XfsFs {
 
 impl fscore::FileOps for XfsFs {
     fn fsync(&self, _: Ino, _: fscore::Fh, _: bool) -> R<()> { Ok(()) }
-    fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
-        let m = self.mount()?;
-        let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
-        let r = pc_read(&m, &ip, off, dst, len);
-        if r < 0 { Err(Errno(-(r as i32))) } else { Ok(r as usize) }
-    }
 }
 
 impl fscore::AddressSpaceOps for XfsFs {
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
-        let m = self.mount()?;
-        let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
-        m.fs.read_file(&ip, off, buf).map_err(ferr)
+        let ip = self.run_inode(ino)?;
+        self.m.fs.read_file(&ip, off, buf).map_err(ferr)
     }
 }

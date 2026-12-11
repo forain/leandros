@@ -4576,8 +4576,7 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/cpuinfo",
                data: b"processor\t: 0\nmodel name\t: Leandros Virtual CPU\ncpu MHz\t\t: 1000.000\n\
                        cache size\t: 4096 KB\nflags\t\t: fpu vme de pse tsc msr pae mce\n" },
-    RamEntry { path: b"/proc/filesystems",
-               data: b"nodev\ttmpfs\nnodev\tramfs\nnodev\tprocfs\nnodev\tcgroup\nnodev\tcgroup2\n\text2\n" },
+    // /proc/filesystems is generated from the type registry (`gen_filesystems`).
     // /proc/mounts is generated from list_mounts() by gen_proc_system_content
     // (see the "/proc/mounts" arm there) — a static entry here would shadow
     // the generated one and go stale the moment a real filesystem is
@@ -7946,11 +7945,9 @@ fn gen_leandros_timer() -> Option<VnodeKind> {
 const PROC_TIMER_W: &[u8] = b"/tmp/.leandros_timer";
 
 /// `/proc/sys/vm/drop_caches` (lane fsperf): a write of 1 drops the clean page cache, 2 the f2fs block
-/// cache and the xfs metadata cache (the servers apply it on their next request), 3 both. Write-only
+/// cache (applied on its next request) and every Serve filesystem's private metadata cache (xfs), 3 both. Write-only
 /// in effect (reads give 0); CAP_SYS_ADMIN in the initial user namespace like Linux's root-only knob.
 const PROC_DROPC_W: &[u8] = b"/tmp/.proc_drop_caches";
-/// Bumped by every drop_caches write with bit 2 set; each xfs mount compares it with the one it saw.
-pub static XFS_DROP_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Clean page-cache pages dropped by the last drop_caches write (diagnostics, `/proc/pcache` neighbours).
 pub static DROPC_LAST_PAGES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 fn gen_dropcaches() -> Option<VnodeKind> {
@@ -7969,7 +7966,7 @@ fn do_drop_caches(v: u32) {
     }
     if v & 2 != 0 {
         F2FS_DROP_CLEAN.store(true, core::sync::atomic::Ordering::Relaxed);
-        XFS_DROP_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        fscore::serve::drop_block_caches();
     }
 }
 
@@ -8263,6 +8260,15 @@ fn gen_modules() -> Option<VnodeKind> {
     let n = unsafe { arch_kmod_report(out.as_mut_ptr(), out.len()) };
     out.truncate(n);
     proc_snapshot(b"/tmp/.modules", &out, false)
+}
+
+/// `/proc/filesystems`: every registered file-system type (`kernel::fstype`), Linux format.
+fn gen_filesystems() -> Option<VnodeKind> {
+    let mut out = alloc::vec![0u8; 1024];
+    extern "C" { fn arch_fs_report(buf: *mut u8, cap: usize) -> usize; }
+    let n = unsafe { arch_fs_report(out.as_mut_ptr(), out.len()) };
+    out.truncate(n);
+    proc_snapshot(b"/tmp/.filesystems", &out, false)
 }
 
 /// `/proc/kmod_buildid`: this kernel's build-id in hex (the `lib/modules/<id>/` directory
@@ -9442,7 +9448,7 @@ fn gen_proc_self(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
 const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
                                      b"/proc/lockstat", b"/proc/lockdep", b"/proc/i915", b"/proc/cpufreq", b"/proc/thermal",
-                                     b"/proc/pcache", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
+                                     b"/proc/pcache", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
 /// The regular files `handle_open` generates through `gen_proc_system` (and
 /// the `/proc/sys/fs` ones), none of which is a RAMFS entry: stat must answer
 /// for them or they cannot be a bind-mount target.
@@ -10586,6 +10592,11 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             }
         } else if lookup_path == b"/proc/cgroups" {
             match proc_snapshot(b"/tmp/.proc_cgroups", &cgroupfs::proc_cgroups(), false) {
+                Some(v) => v,
+                None    => return err_reply(-2),
+            }
+        } else if lookup_path == b"/proc/filesystems" {
+            match gen_filesystems() {
                 Some(v) => v,
                 None    => return err_reply(-2),
             }
@@ -16540,6 +16551,20 @@ pub fn fifo_wait_ready(w: FifoWait) -> bool {
 /// The poll-wake bit a blocked FIFO open parks on (the opposite end's open wakes `pipe_rkey(ring)`).
 pub fn fifo_wait_mask(w: FifoWait) -> u64 { sched::poll_key_bit(pipe_rkey(w.0)) }
 
+static CHAR_AUTOLOAD_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Hook for an open of a character node nothing claims: load the module a `char` alias names. True = loaded.
+pub fn set_char_autoload(f: Option<fn(u32, u32) -> bool>) {
+    CHAR_AUTOLOAD_HOOK.store(f.map_or(0, |f| f as usize), core::sync::atomic::Ordering::Release);
+}
+
+fn char_autoload(major: u32, minor: u32) -> bool {
+    let h = CHAR_AUTOLOAD_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if h == 0 { return false; }
+    let f: fn(u32, u32) -> bool = unsafe { core::mem::transmute(h) };
+    f(major, minor)
+}
+
 fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, mode: u32) -> Message {
     let (major, minor) = dev_major_minor(rdev as u64);
     let mut buf: Vec<u8> = Vec::new();
@@ -16562,10 +16587,17 @@ fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, mode: u32) -> Mes
             buf.extend_from_slice(b"/dev/pts/");
             push_decimal(&mut buf, (major - 136) * 256 + minor);
         } else {
-            let devices = DYNAMIC_DEVICES.lock();
-            match devices.iter().find(|d| d.in_use && d.major == major && d.minor == minor && (major, minor) != (0, 0)) {
-                Some(d) => buf.extend_from_slice(d.path.as_bytes()),
-                None => return err_reply(-6), // ENXIO
+            let find = |buf: &mut Vec<u8>| -> bool {
+                let devices = DYNAMIC_DEVICES.lock();
+                match devices.iter().find(|d| d.in_use && d.major == major && d.minor == minor && (major, minor) != (0, 0)) {
+                    Some(d) => { buf.extend_from_slice(d.path.as_bytes()); true }
+                    None => false,
+                }
+            };
+            // Nothing claims this node: a `char <major> <minor> <module>` alias may load the module that
+            // does (lane fsautoload), then the lookup is retried once. The DYNAMIC_DEVICES lock is not held.
+            if !find(&mut buf) {
+                if !(char_autoload(major, minor) && find(&mut buf)) { return err_reply(-6); } // ENXIO
             }
         }
     }

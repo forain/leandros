@@ -96,6 +96,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
             serial_print_str("\n");
         }
     }
+    crate::fstype::init();
     fuse_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     f2fs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     memfs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
@@ -271,7 +272,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         part_del: |i, pno| drivers::blkdev::part_del(i, pno),
         rescan: |i| drivers::blkdev::rescan(i).is_ok(),
         part_mounted: |i, pno| drivers::blkdev::part_indices(i).into_iter().any(|x| {
-            (pno == 0 || drivers::blkdev::describe(x).map_or(false, |d| d.pno == pno)) && (f2fs_server::dev_mounted(x) || xfs_dev_mounted(x))
+            (pno == 0 || drivers::blkdev::describe(x).map_or(false, |d| d.pno == pno)) && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
         }),
         read_blocks: |i, blk, buf| drivers::blkdev::read_blocks(i, blk, buf),
         write_block: |i, blk, buf| match <&[u8; 4096]>::try_from(buf) {
@@ -343,6 +344,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     arch_x86_64::psmouse::init();
     vfs_server::set_kernel_cmdline(crate::boot_cmdline().unwrap_or("")); // /proc/cmdline
     vfs_server::set_proc_pcipm(drivers::pci::pm_report); // /proc/pcipm
+    vfs_server::set_char_autoload(Some(crate::kmod::autoload::char_hook)); // open of an unclaimed char node (lane fsautoload)
     #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
     vfs_server::set_proc_sd(drivers::sdhci::proc_text); // /proc/leandros_sd
     vfs_server::set_proc_klog_ram(crate::klog::ram_only); // /proc/klog_ram (klogpersist gate)
@@ -850,8 +852,3 @@ fn scan_memory_for_initrd() -> Option<(usize, usize)> {
     None
 }
 
-/// An XFS volume (read-only server) is mounted on block entry `x`.
-#[cfg(feature = "drv-xfs-fs")]
-fn xfs_dev_mounted(x: usize) -> bool { xfs_server::dev_mounted(x) }
-#[cfg(not(feature = "drv-xfs-fs"))]
-fn xfs_dev_mounted(_x: usize) -> bool { false }

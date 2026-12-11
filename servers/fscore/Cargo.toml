@@ -8,10 +8,12 @@ crate-type = ["rlib"]
 
 [features]
 default = ["kernel"]
-# Kernel-only parts (ipc Message based `legacy` hook). Off for host tests.
+# Everything stateful or kernel-bound: the fast-path table, `serve` (per-mount handlers + dcache/icache),
+# the mount registry, `filemap`, and the ipc based `legacy` hook. A filesystem module builds with
+# `default-features = false` and gets only the plain-data types and the trait set.
 kernel = ["dep:ipc"]
 # Page store over the kernel page cache (`mm::pagecache`); xfs/f2fs servers turn it on.
-kstore = ["dep:mm", "dep:sched"]
+kstore = ["kernel", "dep:mm", "dep:sched"]
 
 [dependencies]
 spin   = { workspace = true }
@@ -19,3 +21,11 @@ xattr  = { path = "../xattr" }
 ipc    = { path = "../../ipc", optional = true }
 mm     = { path = "../../mm", optional = true }
 sched  = { path = "../../sched", optional = true }
+
+# Host tests of the stateful parts need the kernel feature (the default).
+[[test]]
+name = "filemap"
+required-features = ["kernel"]
+[[test]]
+name = "serve_walk"
+required-features = ["kernel"]

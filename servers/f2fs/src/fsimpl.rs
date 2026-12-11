@@ -761,7 +761,8 @@ pub(crate) fn fast_pwrite(port: u32, file_id: u64, src: *const u8, len: usize, p
     if flags & 3 == 0 { return Some(-9); }
     let c = vfs_server::cred_of(pid);
     if len > 0 {
-        let cx = Cx { pid, fsuid: c.euid, fsgid: c.egid, groups: c.groups().to_vec(), caps: c.caps, userns: c.view.ns as u32 };
+        let mut cx = Cx { pid, fsuid: c.euid, fsgid: c.egid, caps: c.caps, userns: c.view.ns as u32, ..Cx::default() };
+        cx.set_groups(c.groups());
         if let Err(e) = sv.kill_priv_at(ino, &c, &cx, sched::monotonic_ns()) { return Some(e.neg() as isize); }
     }
     let at = if append { WritePos::Append } else { WritePos::At(pos) };
