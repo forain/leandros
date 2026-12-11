@@ -315,6 +315,10 @@ fn reply(v: i64) -> Message {
     m
 }
 #[inline(always)]
+fn erv(e: Errno) -> i64 { e.neg() }
+#[inline(always)]
+fn rv(v: i64) -> i64 { v }
+#[inline(always)]
 fn er(e: Errno) -> Message { reply(e.neg()) }
 
 /// Requests that change the namespace or data of a filesystem.
@@ -1085,8 +1089,7 @@ impl Serve {
             Err(Wr::E(e)) => return Some(e.neg()),
             Err(Wr::Redirect) => return None,
         };
-        let m = self.open_finish(host, node, full, flags, &lc, false, &[]);
-        Some(i64::from_le_bytes(m.data[0..8].try_into().unwrap()))
+        Some(self.open_finish_v(host, node, full, flags, &lc, false, &[]))
     }
     /// `close(2)` of open file `fid` (no credentials needed).
     pub fn close_direct(&self, fid: u64) -> i64 {
@@ -1167,6 +1170,10 @@ impl Serve {
 
     /// The part of `open(2)` after the walk, shared by `open_x` and `open_direct`.
     fn open_finish(&self, host: &dyn Host, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8]) -> Message {
+        reply(self.open_finish_v(host, node, full, flags, lc, want_canon, canon_path))
+    }
+
+    fn open_finish_v(&self, host: &dyn Host, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8]) -> i64 {
         let ro = self.is_ro();
         let acc = flags & O_ACCMODE;
         let kind = node.v.attr.kind();
@@ -1175,7 +1182,7 @@ impl Serve {
             S_IFREG | S_IFDIR => {}
             // O_PATH names any kind (crun opens the device nodes it just made with it); no permission check.
             _ if flags & O_PATH != 0 => {}
-            S_IFLNK => return er(ELOOP),
+            S_IFLNK => return erv(ELOOP),
             // An O_PATH open is a path handle for any type (never an end of the FIFO / the device).
             S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK if flags & O_PATH != 0 => {}
             // Device nodes and FIFOs: the VFS owns the object (same reply encodings as f2fs).
@@ -1183,41 +1190,41 @@ impl Serve {
                 let mut want = 0u8;
                 if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
                 if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
-                if !self.mayl(lc, &node.v, want) { return er(EACCES); }
-                if kind != S_IFIFO && self.nodev.load(core::sync::atomic::Ordering::Relaxed) { return er(EACCES); }
+                if !self.mayl(lc, &node.v, want) { return erv(EACCES); }
+                if kind != S_IFIFO && self.nodev.load(core::sync::atomic::Ordering::Relaxed) { return erv(EACCES); }
                 if kind == S_IFIFO {
-                    if node.ino >> 32 != 0 { return er(ENXIO); }
-                    return reply(-(FIFO_BASE + (((node.v.attr.gen & 0xff_ffff) as i64) << 32 | node.ino as i64)));
+                    if node.ino >> 32 != 0 { return erv(ENXIO); }
+                    return rv(-(FIFO_BASE + (((node.v.attr.gen & 0xff_ffff) as i64) << 32 | node.ino as i64)));
                 }
                 let rd = node.v.attr.rdev;
-                if kind == S_IFCHR && rd as u32 == 0 { return er(ENXIO); } // whiteout
-                return reply(-(DEVNODE_BASE + (((kind == S_IFBLK) as i64) << 32 | (rd & 0xFFFF_FFFF) as i64)));
+                if kind == S_IFCHR && rd as u32 == 0 { return erv(ENXIO); } // whiteout
+                return rv(-(DEVNODE_BASE + (((kind == S_IFBLK) as i64) << 32 | (rd & 0xFFFF_FFFF) as i64)));
             }
-            _ => return er(ENXIO),
+            _ => return erv(ENXIO),
         }
         // Linux may_open: a directory opened for writing (O_TRUNC counts) or with O_CREAT is EISDIR.
-        if dir && (acc != 0 || flags & (O_TRUNC | O_CREAT) != 0) { return er(EISDIR); }
-        if !dir && flags & O_DIRECTORY != 0 { return er(ENOTDIR); }
-        if ro && (acc != 0 || flags & O_TRUNC != 0) { return er(EROFS); }
+        if dir && (acc != 0 || flags & (O_TRUNC | O_CREAT) != 0) { return erv(EISDIR); }
+        if !dir && flags & O_DIRECTORY != 0 { return erv(ENOTDIR); }
+        if ro && (acc != 0 || flags & O_TRUNC != 0) { return erv(EROFS); }
         let mut want = 0u8;
         if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
         if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
         if flags & O_PATH != 0 && kind != S_IFREG && kind != S_IFDIR { want = 0; }
         // A gate that decides write opens itself (/proc/sys) replaces the owner/mode check of the write bit; it runs in `open` below.
         let chk = if node.v.attr.attributes & ATTR_GATE_WR != 0 { want & !xattr::MAY_WRITE } else { want };
-        if !self.mayl(lc, &node.v, chk) { return er(EACCES); }
+        if !self.mayl(lc, &node.v, chk) { return erv(EACCES); }
         let trunc = !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations();
         // Truncating drops set-id bits (like any write) before the data goes.
-        if trunc { if let Err(e) = self.kill_priv(host, node.ino, lc.cred(), lc.cx()) { return er(e); } }
+        if trunc { if let Err(e) = self.kill_priv(host, node.ino, lc.cred(), lc.cx()) { return erv(e); } }
        
-        let (fh, ofl) = match self.fs.open(Ino(node.ino), flags as u32, lc.cx()) { Ok(x) => x, Err(e) => return er(e) };
+        let (fh, ofl) = match self.fs.open(Ino(node.ino), flags as u32, lc.cx()) { Ok(x) => x, Err(e) => return erv(e) };
         if trunc {
             if self.fs.atomic_trunc() { self.drop_inode(node.ino); }
             else {
                 let sa = SetAttr { mask: sa::SIZE, size: 0, ..SetAttr::default() };
                 let r = self.fs.setattr(Ino(node.ino), &sa, lc.cx());
                 self.drop_inode(node.ino);
-                if let Err(e) = r { self.fs.release(Ino(node.ino), fh); return er(e); }
+                if let Err(e) = r { self.fs.release(Ino(node.ino), fh); return erv(e); }
             }
         }
        
@@ -1232,8 +1239,8 @@ impl Serve {
        
        
         match self.add_file(f) {
-            Some(slot) => reply(slot as i64),
-            None => { self.fs.release(Ino(node.ino), fh); er(Errno(24)) }
+            Some(slot) => rv(slot as i64),
+            None => { self.fs.release(Ino(node.ino), fh); erv(Errno(24)) }
         }
     }
 
@@ -1418,4 +1425,11 @@ pub fn unregister(port: u32) { SERVES.write().retain(|e| e.0 != port); }
 pub fn all() -> Vec<Arc<Serve>> { SERVES.read().iter().map(|e| e.1.clone()).collect() }
 /// True when `port` has a registered `Serve` (no Arc clone: read hot path).
 pub fn has(port: u32) -> bool { SERVES.read().iter().any(|e| e.0 == port) }
+/// Run `f` on the direct-capable `Serve` of `port` without an `Arc` clone (the registry read lock is held meanwhile).
+pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
+    let g = SERVES.read();
+    let sv = &g.iter().find(|e| e.0 == port)?.1;
+    if !sv.is_direct() { return None; }
+    Some(f(sv))
+}
 pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.read().iter().find(|e| e.0 == port).map(|e| e.1.clone()) }
