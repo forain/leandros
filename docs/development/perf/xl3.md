@@ -57,3 +57,56 @@ Result: cross/same penalty tmpfs stat 3.4x -> 1.6x, f2fs stat 3.7x -> 2.1x; same
   f2fs to fscore (`fscore.fs=f2fs`).
 * PORT_TABLE spin lock (1 hold per stat), `kapi_spin_held` hook, `monotonic_ns` stamps in the RUN_QUEUE census
   (two `rdtsc` per hold) remain.
+
+## Follow-up (lane credsnap, 2026-12-11): lock-free per-task fs / credential snapshot
+
+Measured in the guest with `/proc/rqhold` (holds per op) after one `unshare -r` + `chroot` (the sticky gates then
+no longer help):
+
+| row | RUN_QUEUE holds per op before | after |
+|---|---|---|
+| tmpfs / f2fs `stat_hot1` | 3.0 (`current_fs_ctx`, `root_arc_of`, `cred_snap_of`) | 0.00 |
+| tmpfs `open_close1` | 5.0 | 0.01 |
+
+Design (`sched/src/fsctx.rs`): every task slot owns a published copy of root, cwd, mount / net / ipc namespace ids,
+umask and the whole `CredSnap` (uids, gids, groups, user namespace, capability sets). The reader is the running
+task: it finds its slot through the per-CPU `CURRENT_SLOT`, takes the slot's own spin lock (IRQs off, a line private
+to the CPU the task runs on) and clones the `Arc`s / copies the values out. No RUN_QUEUE, no shared line. Writers
+keep RUN_QUEUE as the authority: every site that changes a mirrored `Task` field calls `fsctx::publish(t)` right
+after, still under RUN_QUEUE (order RUN_QUEUE -> cell): chdir / chroot / pivot rebase (`for_fs_group`, so CLONE_FS
+threads see it), umask, the set*id family (`commit_id_change`), setgroups, exec ids, capset / prctl caps, unshare /
+setns (`ns::join`, `unshare_user`, `unshare_flat`, `swap_mntns`); a new task publishes in `slot::on_insert`, and
+`on_remove` drops the cell's clones. Credentials stay per thread (the cell of the calling thread), cwd / root are
+shared through the existing `fs_id` group. Reclamation is trivial: the cell owns its own `Arc` clones, taken and
+dropped under the cell lock, and a reader clones under that lock, so nothing it holds can be freed under it; a
+replaced `Arc` is dropped after the cell lock is released.
+
+Safety net: the tick checker (`slot::scan_check` -> `fsctx::check`) compares each cell with its task, heals it and
+counts `fsctx_miss` (`/proc/rqhold`, `# percpu` line; the first 8 misses log `[fsctx] stale cell ... pid=N` on the
+serial console). It stayed 0 over ns / mnt / vfs / idmap / nsrun / svc / chroottest / sudotest / proctest / memfs /
+ksync. `sched.fsctx=0` on the kernel command line restores the RUN_QUEUE readers (A/B switch).
+
+Also: vfs open no longer evaluates `netns_of(pid)` (one RUN_QUEUE hold) for every path, only under
+`/proc/sys/net/`.
+
+Numbers (ns per op per thread, median of 3, `PERFAB_CPUS="0 1 2 7 15 6"` cross-L3 = vCPUs on host cpus 7 and 15,
+same-L3 = vCPU 1 moved to host cpu 5; host shared with other lanes, +-10 %), before -> after:
+
+| row | cross-L3 | same-L3 |
+|---|---|---|
+| tmpfs stat_hot_t1 | 2531 -> 2332 | 2455 -> 2364 |
+| tmpfs stat_hot_t4 | 9978 -> 7919 | 5594 -> 5207 |
+| tmpfs open_close_t1 | 3623 -> 3261 | 3533 -> 3377 |
+| tmpfs open_close_t4 | 23423 -> 19119 | 8913 -> 8242 |
+| f2fs stat_hot_t1 | 2507 -> 2331 | 2414 -> 2322 |
+| f2fs stat_hot_t4 | 13322 -> 17486 (3 reps 11-20 k) | 7605 -> 7188 |
+| f2fs open_close_t1 | 3701 -> 3408 | 3540 -> 3350 |
+| f2fs open_close_t4 | 20101 -> 20325 | 7743 -> 9137 (noisy) |
+
+tmpfs cross/same penalty: stat_t4 1.78x -> 1.52x, open_close_t4 2.63x -> 2.32x. f2fs t4 rows are dominated by the
+legacy `F2FS_MOUNTS` lock (below) and by host noise, they did not move. Removing the holds saves ~200-300 ns per
+op single-threaded (the old holds were uncontended there); the gain is in the contended 4-thread rows.
+
+Still open: the f2fs legacy path (F2FS_MOUNTS) and PORT_TABLE, slab accounting; the same-L3 4-thread rows are still
+~3x Linux. `strict_links()` and the `rlimit_of` / `fsuid_of` style single-field getters keep their RUN_QUEUE hold
+(not on the stat / open path).

@@ -10575,7 +10575,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                 Some(v) => v,
                 None    => return err_reply(-23),
             }
-        } else if let Some(k) = netctl_slot(sched::ns::netns_of(pid), lookup_path) {
+        } else if let Some(k) = if lookup_path.starts_with(b"/proc/sys/net/") { netctl_slot(sched::ns::netns_of(pid), lookup_path) } else { None } {
             // Per-netns sysctl; writing needs CAP_NET_ADMIN over the netns owner.
             let write = flags & 0o3 != 0;
             if write && !sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, sched::ns::netns_of(pid)), 12) {

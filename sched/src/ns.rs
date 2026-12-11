@@ -422,11 +422,13 @@ pub fn new_flat(owner: NsId, class: u8) -> Result<NsRef, isize> {
 }
 
 /// Network namespace of `pid` (0 = initial, also when `pid` is unknown).
+#[track_caller]
 pub fn netns_of(pid: u32) -> NsId {
     if crate::fsctx::is_current(pid) { if let Some(n) = crate::fsctx::with_current(|d| d.netns) { return n; } }
     crate::RUN_QUEUE.lock().find_pid(pid).map(|t| t.netns.id()).unwrap_or(0)
 }
 /// IPC namespace of `pid`.
+#[track_caller]
 pub fn ipcns_of(pid: u32) -> NsId {
     if crate::fsctx::is_current(pid) { if let Some(n) = crate::fsctx::with_current(|d| d.ipcns) { return n; } }
     crate::RUN_QUEUE.lock().find_pid(pid).map(|t| t.ipcns.id()).unwrap_or(0)
