@@ -129,3 +129,39 @@ that a synth port must keep green. The synth port is in progress: step 1 landed 
 * **Perf (x86 KVM, 1000 iterations, ms, synth=1 / synth=0, two runs)**: `ls -f /proc` 3028,3083,3307 / 3005,2949; `ls /proc/self/fd` 3007,3122,3151 / 3097,3396;
   `cat /proc/self/maps` 2751,2829,3252 / 2820,3331; `read x < /proc/self/status` 37,42,49 / 37,44. Run-to-run noise ~10 %; `ls -f /proc` is still not clearly at
   parity (legacy-name enumeration `proc_root_legacy(idx)` is O(n) per entry and is the next thing to batch).
+
+## Synth port (lane procsyn7, step 7: open-time gates, reads by handle, environ/maps on synth)
+
+Design: `~/code/leandros-artifacts/orch/designs/procsyn7.md` (procsyn7..9). Base `lane/procsyn6`.
+
+* **Gates.** `Spec::gated(Gate)`; `Gate = Fn(Access, &Cx) -> R<u64>`, `Access = Open(flags) | Search | Readlink | Follow`.
+  `Synth::open` runs the gate once (outside the lock) and keeps the returned token in the handle; `Kind::AttrTok` shows/stores
+  receive it. `Synth` sets `ATTR_GATED` in `Attr.attributes` for gated nodes and implements the new `InodeOps::gate`; `Serve`
+  asks it on every walk through a gated directory (also on dcache hits), before following a gated link and in `readlink`.
+  `walk_fast` bails on a gated directory. `read_user` (no handle: page fault, exec) of a gated node is EACCES.
+* **Reads by handle.** `FsFeatures::HANDLE_READ` (set by `Synth`, so sysfs too): `Serve::read_fid` calls `read_file` with the fid's
+  handle and the reader's `Cx` (kernel `ServeFast::read_fid` builds it from the pid only for such filesystems). Chunked reads of
+  one descriptor cut one snapshot instead of regenerating the text per 4 KiB.
+* **`proc_ptrace_gate(caller, target) -> Result<token, errno>`** (vfs): `ptrace_read_check` (READ_FSCREDS incl. dumpable) and the
+  token `tgid << 32 | sched::exec_seq(tgid)`. `exec_seq` is a per-group generation bumped at fork and at execve (before the
+  close-on-exec sweep, so "cloexec fd closed" implies the new generation). A show whose token no longer matches yields an empty
+  file (Linux: the mm captured at open is gone). `proc_environ_allowed` and the kernel's exe/cwd/root `proc_link_allowed` are now
+  this helper (the host-capability shortcut and the euid-equality rule are gone). `/proc/<pid>/ns/*` lstat/readlink keep the old
+  same-euid rule (`proc_ns_link_allowed`): nstest `setns_userns_owner` reads the ns links of a child that dropped ids from root
+  and is therefore non-dumpable; procsyn9 moves ns to the gate with the magic links.
+* **Moved to synth** (`PROC_PID_SYNTH_FILES` now: status stat statm comm environ maps smaps smaps_rollup), gated ones in
+  `PROC_PID_GATED_FILES`: environ (0400), maps, smaps, smaps_rollup (0444), owner = dump owner. **Security fix:** maps/smaps/
+  smaps_rollup had no permission check at all; the synth gate and the legacy arms (`procfs.synth=0`) both check now.
+* **`proc_claim`** (vfs) is the single predicate: the registry claim, `proc_synth_owned` and the open bypass
+  (`proc_open_on_synth`) all use it, so they cannot disagree. Claimed paths skip the VFS intercept chain in `handle_open` (before
+  this lane only the global names did; `/proc/<pid>/status` still opened a /tmp snapshot). `self/<moved file>` is claimed and the
+  Serve walk follows the synth `self` link (walk_fast now follows a single-name link). `Serve::canon` is on for /proc, so a
+  directory fd opened through `/proc/self` records `/proc/<tgid>` (proctest `self_fork_dirfd`).
+  Not yet: `thread-self/<file>` (the strict-links resolver re-walks it textually and fails ELOOP; procdirfdtest
+  `*_thread_self`) and write opens of `comm` (the synth owner is the dump owner as on Linux, pstest renames from a setresuid'd
+  child through the legacy owner-or-root rule).
+* **Root listing.** The legacy names are static synth children added once at mount (`proc_root_legacy_all`); the root provider
+  only enumerates pids and `lookup` is digits only. Linux order (names, then pids). The O(n^2) scan per listing is gone.
+* **caller_cx** (`procfs`) carries the real fsuid/fsgid/groups/caps of the reading task (was `caps = u64::MAX`).
+* Tests: fscore host tests (`gate_runs_once_per_open_and_token_reaches_reads`, `gated_dir_checked_on_cached_lookup`), proctest
+  `environ_fdpass`, `maps_other_uid`, `environ_after_exec`, `self_fork_dirfd`, `openat2_self_nosymlinks`.
