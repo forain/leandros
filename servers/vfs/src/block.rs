@@ -546,6 +546,13 @@ pub fn path_for_rdev(major: u32, minor: u32, out: &mut alloc::vec::Vec<u8>) -> b
     }
 }
 
+/// Registry slot of the device numbered `major:minor` (`/dev/loop-control` is the char 10:237).
+pub fn dev_for_rdev(major: u32, minor: u32) -> Option<u16> {
+    if (major, minor) == (10, 237) { return Some(LOOP_CONTROL); }
+    let b = synced();
+    b.iter().position(|e| e.in_use && e.major == major && e.minor == minor).map(|i| i as u16)
+}
+
 /// The `idx`-th visible device's `(major, minor)`, in `/sys/class/block` order
 /// (the entries of `/sys/dev/block`).
 pub fn rdev_at(idx: usize) -> Option<(u32, u32)> {

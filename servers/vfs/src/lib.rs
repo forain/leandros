@@ -56,6 +56,7 @@ pub mod sysinput;
 pub mod sysdrm;
 pub mod sysv4l;
 pub mod cgroupfs;
+pub mod cdev;
 
 /// Open file descriptions (see the module docs): what epoll keys by.
 pub mod ofd;
@@ -1964,7 +1965,7 @@ pub fn fd_wake_tag(pid: u32, fd: usize, write: bool) -> Option<sched::PollTag> {
             (*port, *dev_id, *open_id),
         _ => return None,
     };
-    // DYNAMIC_DEVICES is not taken under an FD table elsewhere, and the poll
+    // The cdev table is not taken under an FD table elsewhere, and the poll
     // proxy below is an IPC round-trip: release the table first.
     tbls.release();
     // /dev/netctl: the net server wakes an open's readers with
@@ -2478,48 +2479,19 @@ pub fn vfs_get_node_kind(pid: u32, fd: usize) -> Option<VnodeKind> {
 
 // ── Dynamic Device Registry ───────────────────────────────────────────────────
 
-const MAX_DYNAMIC_DEVICES: usize = 32;
-
-#[derive(Clone, Copy)]
-pub struct DynamicDeviceEntry {
-    pub path: &'static str,
-    pub port: u32,
-    pub dev_id: u32,
-    /// Character-device major/minor. libdrm derives /sys/dev/char/226:0 from
-    /// major(st_rdev)=226; libudev likewise keys on the node's rdev. 0/0 for
-    /// nodes with no meaningful device number (e.g. /dev/pipewire).
-    pub major: u32,
-    pub minor: u32,
-    pub in_use: bool,
-    /// The server wants a VFS_OPEN for every new open (see
-    /// `register_device_notify_open`) and may refuse it.
-    pub notify_open: bool,
-}
-
-impl DynamicDeviceEntry {
-    const fn empty() -> Self {
-        Self { path: "", port: 0, dev_id: 0, major: 0, minor: 0, in_use: false, notify_open: false }
-    }
-}
-
 /// Character-device major of the dynamic device `(port, dev_id)`, if registered.
 /// `sys_mmap` uses it to tell a DRM node (major 226) apart from other device
 /// servers when the device refuses a mapping.
 pub fn dynamic_device_major(port: u32, dev_id: u32) -> Option<u32> {
-    DYNAMIC_DEVICES.lock().iter().find(|d| d.in_use && d.port == port && d.dev_id == dev_id).map(|d| d.major)
+    cdev::number_of_port(port, dev_id).map(|n| n.0)
 }
 
 /// `(major, minor)` of the dynamic device `(port, dev_id)`, if registered.
 pub fn dynamic_device_number(port: u32, dev_id: u32) -> Option<(u32, u32)> {
-    DYNAMIC_DEVICES.lock().iter()
-        .find(|d| d.in_use && d.port == port && d.dev_id == dev_id)
-        .map(|d| (d.major, d.minor))
+    cdev::number_of_port(port, dev_id)
 }
 
 use netctl_abi::{NETCTL_MAJOR, NETCTL_MINOR};
-
-static DYNAMIC_DEVICES: Mutex<[DynamicDeviceEntry; MAX_DYNAMIC_DEVICES]> =
-    Mutex::new([const { DynamicDeviceEntry::empty() }; MAX_DYNAMIC_DEVICES]);
 
 /// Linux dev_t encoding: major in bits 8..20 + 32.., minor split around bit 8.
 pub fn makedev(major: u32, minor: u32) -> u64 {
@@ -2535,13 +2507,7 @@ pub fn dev_major_minor(dev: u64) -> (u32, u32) {
 /// Look up the rdev (as dev_t) for a registered dynamic device by (port, dev_id).
 /// Returns 0 if the node has no device number registered.
 fn lookup_device_rdev(port: u32, dev_id: u32) -> u64 {
-    let devices = DYNAMIC_DEVICES.lock();
-    for d in devices.iter() {
-        if d.in_use && d.port == port && d.dev_id == dev_id {
-            return makedev(d.major, d.minor);
-        }
-    }
-    0
+    match cdev::number_of_port(port, dev_id) { Some((ma, mi)) => makedev(ma, mi), None => 0 }
 }
 
 /// Register a dynamic device path to be proxied to a specific IPC port,
@@ -2561,10 +2527,13 @@ pub fn register_device_notify_open(path: &'static str, port: u32, dev_id: u32, m
 }
 
 fn register_device_ex(path: &'static str, port: u32, dev_id: u32, major: u32, minor: u32, notify_open: bool) {
-    let mut devices = DYNAMIC_DEVICES.lock();
-    if let Some(slot) = devices.iter_mut().find(|d| !d.in_use) {
-        *slot = DynamicDeviceEntry { path, port, dev_id, major, minor, in_use: true, notify_open };
-    }
+    cdev::add_port(path, port, dev_id, major, minor, notify_open);
+}
+
+/// Declare a char device number whose driver is not loaded: its first open runs the
+/// autoload hook ([`cdev::set_char_autoload`]) once.
+pub fn create_boot_chardev(path: &'static str, major: u32, minor: u32) {
+    cdev::add_pending(path, major, minor);
 }
 
 /// Remove the dynamic device `(port, dev_id)` (a hot-unplugged input device):
@@ -2572,11 +2541,7 @@ fn register_device_ex(path: &'static str, port: u32, dev_id: u32, major: u32, mi
 /// already open keep routing to `port`, which answers them itself (evdev:
 /// ENODEV, POLLHUP|POLLERR). Returns whether an entry was removed.
 pub fn unregister_device(port: u32, dev_id: u32) -> bool {
-    let mut devices = DYNAMIC_DEVICES.lock();
-    match devices.iter_mut().find(|d| d.in_use && d.port == port && d.dev_id == dev_id) {
-        Some(slot) => { *slot = DynamicDeviceEntry::empty(); true }
-        None => false,
-    }
+    cdev::remove_port(port, dev_id)
 }
 
 // ── Filesystem mount registry ─────────────────────────────────────────────────
@@ -4908,22 +4873,6 @@ pub fn init(owner_pid: u32) -> Option<u32> {
             handle(msg, pid)
         }
     });
-
-    // Test: manually register a test device that should route to DRM server for testing
-    {
-        let mut devices = DYNAMIC_DEVICES.lock();
-        if let Some(slot) = devices.iter_mut().find(|d| !d.in_use) {
-            *slot = DynamicDeviceEntry {
-                path: "/dev/input/testdrm",
-                port: 999, // Invalid port - should fail but help us debug
-                dev_id: 888,
-                major: 0,
-                minor: 0,
-                in_use: true,
-                notify_open: false,
-            };
-        }
-    }
 
     // Register PID 1 with stdin/stdout/stderr → /dev/null.
     let mut tbls = TblSlot::new();
@@ -9970,92 +9919,22 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     let kind = if let Some(l) = self_link {
         VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0 }
     } else if let Some(lookup_path) = should_lookup_ramfs(path) {
-        if lookup_path == b"/dev/null" {
-            VnodeKind::DevNull
-        } else if lookup_path == b"/dev/zero" {
-            VnodeKind::DevZero
-        } else if lookup_path == b"/dev/full" {
-            VnodeKind::DevFull
-        } else if lookup_path == b"/dev/mem" {
-            // Linux open_port(): CAP_SYS_RAWIO in the initial namespace, else EPERM.
-            if !sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_RAWIO) { return err_reply(-1); }
-            VnodeKind::DevMem { pos: 0 }
-        } else if lookup_path == b"/dev/urandom" || lookup_path == b"/dev/random" {
-            VnodeKind::DevUrandom
-        } else if lookup_path == b"/dev/watchdog" || lookup_path == b"/dev/watchdog0" {
-            // Linux: root-only (0600). One opener (EBUSY); opening starts the watchdog.
-            if !sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_ADMIN) { return err_reply(-13); }
-            if let Err(e) = sched::wdtdev::open() { return err_reply(-e); }
-            VnodeKind::DevWatchdog
+        if let Some((maj, min)) = cdev::builtin_by_path(lookup_path) {
+            // Built-in character devices (null, zero, mem, tty, console, ttyN, fb0, ...):
+            // the device cgroup was checked above; /dev/fb0 is root:video 0660.
+            if (maj, min) == (29, 0) && !xattr::may_access(&fb_meta(), &cred_of(pid), None, open_mask(flags)) {
+                return err_reply(-13); // EACCES
+            }
+            match cdev::dev_open_nocg(pid, false, maj, min, flags, Some(lookup_path)) {
+                Ok(k) => k,
+                Err(e) => return err_reply(e),
+            }
         } else if lookup_path == b"/dev/stdin" {
             VnodeKind::DevStdio { target_fd: 0 }
         } else if lookup_path == b"/dev/stdout" {
             VnodeKind::DevStdio { target_fd: 1 }
         } else if lookup_path == b"/dev/stderr" {
             VnodeKind::DevStdio { target_fd: 2 }
-        } else if lookup_path == b"/dev/tty" {
-            // The caller's *controlling* terminal — which for anything running
-            // under a terminal emulator is its pty slave, not the machine
-            // console. Resolving it to the console unconditionally is what a
-            // shell on a pty cannot survive: crossterm (reedline, brush) opens
-            // /dev/tty for its raw-mode handle and writes the ESC[6n cursor
-            // query there, so the prompt was painted on the framebuffer while
-            // the emulator holding the master saw nothing.
-            //
-            // A session whose controlling terminal is the console (the serial
-            // login's, see `tty_server::console_is_ctty_of`) gets the console
-            // object: the same one a dup'd stdin gives, and the reason a
-            // plain empty RamFile here used to return instant EOF and starve
-            // crossterm's input reader.
-            //
-            // Anything else has no controlling terminal — a daemon, a
-            // `setsid` child, a session whose pty hung up — and gets Linux's
-            // ENXIO. Until lane procfix (2026-10-18) that case got the
-            // console proxy too, which answered termios from whatever fd 0
-            // was: with stdin a pipe, sudo-rs "had a terminal" whose every
-            // termios call was ENOTTY (it carried a patch for it).
-            //
-            // O_PATH never reaches the driver on Linux: it only names the
-            // /dev/tty node, so it succeeds with no controlling terminal
-            // (bwrap's --dev opens its bind sources O_PATH, flatpak runs have
-            // no ctty). Only a real open gets ENXIO.
-            let sid = sched::current_sid();
-            match tty_server::pty::ctty_for_sid(sid) {
-                _ if flags & O_PATH != 0 => VnodeKind::DevStdio { target_fd: TTY_NODE_FD },
-                Some(n) => {
-                    if let Err(e) = tty_server::pty::slave_open(n) { return err_reply(e); }
-                    VnodeKind::Pty { pair: n as u16, is_master: false }
-                }
-                None if tty_server::console_is_ctty_of(sid) => VnodeKind::DevStdio { target_fd: 0 },
-                None => return err_reply(-6), // ENXIO
-            }
-        } else if lookup_path == b"/dev/console" {
-            // Always the machine console, never a pty: /dev/console is the
-            // system's console device, not "whatever terminal I happen to be
-            // on". init and the getty write here on purpose.
-            VnodeKind::DevStdio { target_fd: 0 }
-        } else if let Some(vt) = vt_number(lookup_path).filter(|&v| v >= 2) {
-            // VT 2..6 carries a text session of its own — a pty pair whose
-            // master is the kernel (see "Text sessions" in
-            // servers/tty/src/vt.rs). The fd is that pair's slave, so termios,
-            // job control, TIOCSCTTY and `/dev/tty` resolution are the pty
-            // pool's, and the VT/KD ioctls are routed to this VT by sys_ioctl.
-            match tty_server::vt::session_open(vt as usize) {
-                Ok(pair) => VnodeKind::Pty { pair: pair as u16, is_master: false },
-                Err(e) => return err_reply(e),
-            }
-        } else if let Some(vt) = vt_number(lookup_path) {
-            // A virtual console. `seen` is snapshotted at open so a fresh
-            // /dev/tty0 is NOT immediately notification-readable: the contract
-            // is "the active VT changed since *this* open last looked", and an
-            // open that has never looked has to start from the truth on screen,
-            // or every consumer would process one phantom switch at start-up.
-            VnodeKind::DevVt { vt, seen: tty_server::vt::active() as u8 }
-        } else if lookup_path == b"/dev/fb0" {
-            if !xattr::may_access(&fb_meta(), &cred_of(pid), None, open_mask(flags)) {
-                return err_reply(-13); // EACCES
-            }
-            VnodeKind::DevFb { pos: 0 }
         } else if cgroupfs::is_path(lookup_path) {
             match cgroupfs::open(pid, lookup_path, flags) {
                 cgroupfs::Open::Err(e) => return err_reply(e),
@@ -10081,20 +9960,13 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             if !xattr::may_access(&blockdev_meta(dev), &cred_of(pid), None, open_mask(flags)) {
                 return err_reply(-13); // EACCES
             }
-            let pos = if flags & O_APPEND != 0 { block::dev_size(dev) } else { 0 };
-            VnodeKind::BlockDev { dev, pos }
+            cdev::block_open(dev, flags)
         } else if let Some(inst) = ptmx_inst(lookup_path) {
-            // Every open of the multiplexor is a *new* pair, not a new handle
-            // on a shared object — that is the whole ptmx contract, and what
-            // TIOCGPTN then reports. A devpts instance's ptmx allocates in
-            // that instance's number space.
-            if inst != 0 && !xattr::may_access(&ptmx_meta(inst), &cred_of(pid), None, open_mask(flags)) {
-                return err_reply(-13); // EACCES
-            }
-            match tty_server::pty::alloc_in(inst) {
-                Some(pair) => { pts_meta_init(pair, pid); VnodeKind::Pty { pair: pair as u16, is_master: true } }
-                // ENOSPC, as Linux's devpts answers at its pty limit.
-                None => { report_pool_full("pty", tty_server::pty::MAX_PTYS); return err_reply(-28) }
+            // Every open of the multiplexor is a *new* pair; a devpts instance's ptmx
+            // allocates in that instance's number space.
+            match cdev::ptmx_open(pid, inst, flags) {
+                Ok(k) => k,
+                Err(e) => return err_reply(e),
             }
         } else if let Some(n) = pts_number(lookup_path) {
             // The slave half. `slave_open` enforces the TIOCSPTLCK lock and the
@@ -10649,48 +10521,17 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             }
         } else {
             // General lookup for RAMFS, initrd, and mounts
-            let mut dev_num = None;
-            let mut notify_open = false;
-            let mut found = {
-                let devices = DYNAMIC_DEVICES.lock();
-                devices.iter()
-                    .find(|d| d.in_use && d.path.as_bytes() == lookup_path)
-                    .map(|d| {
-                        dev_num = Some((d.major, d.minor));
-                        notify_open = d.notify_open;
-                        VnodeKind::DynamicDevice { port: d.port, dev_id: d.dev_id, open_id: 0 }
-                    })
-            };
-            // Device node permissions (see dyn_dev_meta): evdev is root:input
-            // and the DRM primary node root:video, both 0660, as on Linux.
-            if let Some((maj, min)) = dev_num {
+            // A registered port-backed device (drm, evdev, ...): permissions by number
+            // (see dyn_dev_meta: evdev is root:input, the DRM primary node root:video, both
+            // 0660, as on Linux), then the common device open.
+            let mut found = None;
+            if let Some((maj, min, _)) = cdev::port_by_path(lookup_path) {
                 if !xattr::may_access(&dyn_dev_meta(maj, min), &cred_of(pid), None, open_mask(flags)) {
                     return err_reply(-13); // EACCES
                 }
-            }
-            // Claim the open identity out here, NOT inside the `.map()` above:
-            // that closure runs while the DYNAMIC_DEVICES guard is still held,
-            // and device_open_alloc takes another lock.
-            if let Some(VnodeKind::DynamicDevice { port, dev_id, open_id }) = &mut found {
-                *open_id = device_open_alloc();
-                if *open_id == 0 { return err_reply(-23); } // ENFILE
-                // The driver's ->open (register_device_notify_open): it may
-                // refuse, e.g. EBUSY from an exclusive device. A refused open
-                // never existed, so its identity is released without the
-                // VFS_CLOSE a real last close sends.
-                if notify_open {
-                    let mut m = Message::empty();
-                    m.tag = VFS_OPEN;
-                    m.data[0..8].copy_from_slice(&(*dev_id as u64).to_le_bytes());
-                    m.data[8..16].copy_from_slice(&(flags as u64).to_le_bytes());
-                    m.data[24..32].copy_from_slice(&(pid as u64).to_le_bytes());
-                    m.data[32..40].copy_from_slice(&(*open_id as u64).to_le_bytes());
-                    let r = call_port(*port, m);
-                    let rv = i64::from_le_bytes(r.data[0..8].try_into().unwrap_or([0u8; 8]));
-                    if rv < 0 {
-                        if let Some(i) = device_open_idx(*open_id) { DEVICE_OPEN_REFS.lock()[i] = 0; }
-                        return err_reply(rv as i32);
-                    }
+                match cdev::dev_open_nocg(pid, false, maj, min, flags, Some(lookup_path)) {
+                    Ok(k) => found = Some(k),
+                    Err(e) => return err_reply(e),
                 }
             }
             if found.is_none() {
@@ -13788,13 +13629,13 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
 
     // Dynamic devices
     {
-        let devices = DYNAMIC_DEVICES.lock();
+        let devices = cdev::port_paths();
         let dir_len = dir_path.len();
         let mut seen_dirs: [Option<&'static str>; 4] = [None; 4]; // Avoid duplicate directory entries
 
-        for device in devices.iter() {
-            if device.in_use && device.path.as_bytes().starts_with(dir_path) {
-                let rel_path = &device.path[dir_len..];
+        for &device_path in devices.iter() {
+            if device_path.as_bytes().starts_with(dir_path) {
+                let rel_path = &device_path[dir_len..];
                 if rel_path.starts_with('/') {
                     let name = &rel_path[1..];
                     if let Some(slash_pos) = name.find('/') {
@@ -13807,7 +13648,7 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
                         // would show it twice — once from each pass. The index
                         // bookkeeping stays right because that pass already
                         // consumed a virtual_idx for it.
-                        let full = &device.path.as_bytes()[..dir_len + 1 + slash_pos];
+                        let full = &device_path.as_bytes()[..dir_len + 1 + slash_pos];
                         if RAMFS_DIRS.iter().any(|&d| d == full) { continue; }
 
                         // Check if we already added this directory
@@ -16420,10 +16261,7 @@ fn open_dev_identity(path: &[u8]) -> Option<(bool, u32, u32)> {
             let (ma, mi) = dev_major_minor(block::dev_rdev(dev));
             return Some((true, ma, mi));
         }
-        let devices = DYNAMIC_DEVICES.lock();
-        if let Some(d) = devices.iter().find(|d| d.in_use && d.path.as_bytes() == path) {
-            return Some((false, d.major, d.minor));
-        }
+        if let Some((ma, mi, _)) = cdev::port_by_path(path) { return Some((false, ma, mi)); }
     }
     None
 }
@@ -16540,37 +16378,46 @@ pub fn fifo_wait_ready(w: FifoWait) -> bool {
 /// The poll-wake bit a blocked FIFO open parks on (the opposite end's open wakes `pipe_rkey(ring)`).
 pub fn fifo_wait_mask(w: FifoWait) -> u64 { sched::poll_key_bit(pipe_rkey(w.0)) }
 
-fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, mode: u32) -> Message {
+fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, _mode: u32) -> Message {
     let (major, minor) = dev_major_minor(rdev as u64);
-    let mut buf: Vec<u8> = Vec::new();
-    if is_blk {
-        if !block::path_for_rdev(major, minor, &mut buf) { return err_reply(-6); }
+    // devpts slaves (majors 136..143) are served by the pty pool, not the char table.
+    let kind = if !is_blk && (136..=143).contains(&major) {
+        let n = ((major - 136) * 256 + minor) as usize;
+        if let Err(e) = tty_server::pty::slave_open(n) { return err_reply(e); }
+        VnodeKind::Pty { pair: n as u16, is_master: false }
     } else {
-        let fixed: Option<&[u8]> = match (major, minor) {
-            (1, 1) => Some(b"/dev/mem"), (1, 3) => Some(b"/dev/null"), (1, 5) => Some(b"/dev/zero"), (1, 7) => Some(b"/dev/full"),
-            (1, 8) => Some(b"/dev/random"), (1, 9) => Some(b"/dev/urandom"),
-            (5, 0) => Some(b"/dev/tty"), (5, 1) => Some(b"/dev/console"),
-            (5, 2) => Some(b"/dev/ptmx"), (29, 0) => Some(b"/dev/fb0"),
-            _ => None,
-        };
-        if let Some(p) = fixed {
-            buf.extend_from_slice(p);
-        } else if major == 4 && (1..=63).contains(&minor) {
-            buf.extend_from_slice(b"/dev/tty");
-            push_decimal(&mut buf, minor);
-        } else if major >= 136 && major <= 143 {
-            buf.extend_from_slice(b"/dev/pts/");
-            push_decimal(&mut buf, (major - 136) * 256 + minor);
-        } else {
-            let devices = DYNAMIC_DEVICES.lock();
-            match devices.iter().find(|d| d.in_use && d.major == major && d.minor == minor && (major, minor) != (0, 0)) {
-                Some(d) => buf.extend_from_slice(d.path.as_bytes()),
-                None => return err_reply(-6), // ENXIO
+        match cdev::dev_open(pid, is_blk, major, minor, flags, None) {
+            Ok(k) => k,
+            Err(e) => return err_reply(e),
+        }
+    };
+    install_dev_fd(pid, kind, flags)
+}
+
+/// Install a freshly opened device in the caller's fd table (the tail of `handle_open` for
+/// a node that reached its driver through `devnode_open`).
+fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32) -> Message {
+    let installed = {
+        let mut tbls = TblSlot::new();
+        match get_or_create(pid, &mut tbls) {
+            None => Err(-23),
+            Some(tbl) => match tbl.alloc_fd() {
+                None => Err(-24),
+                Some(fd) => { tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd::alloc() }); Ok(fd) }
+            },
+        }
+    };
+    match installed {
+        Ok(fd) => val_reply(fd as u64),
+        Err(e) => {
+            match kind {
+                VnodeKind::DynamicDevice { port, dev_id, open_id } => device_close(port, dev_id, open_id),
+                VnodeKind::Pty { pair, is_master } => tty_server::pty::drop_ref(pair as usize, is_master),
+                _ => {}
             }
+            err_reply(e)
         }
     }
-    buf.push(0);
-    handle_open(pid, buf.as_ptr() as usize, flags, mode)
 }
 
 fn push_decimal(buf: &mut Vec<u8>, mut n: u32) {
@@ -16965,7 +16812,7 @@ fn handle_readlink(path_ptr: usize, buf_ptr: usize, buf_len: usize) -> Message {
     // flatpak's --dev-bind-try /dev/dri, and the sandbox had no GPU.
     if raw.starts_with(b"/dev/") {
         if RAMFS_DIRS.iter().any(|&d| d == raw) { return err_reply(-22); }
-        let dynamic = DYNAMIC_DEVICES.lock().iter().any(|d| d.in_use && d.path.as_bytes() == raw);
+        let dynamic = cdev::port_by_path(raw).is_some();
         if dynamic { return err_reply(-22); }
     }
     if let Some(port) = find_mount_port(raw) {
@@ -17962,10 +17809,7 @@ fn handle_access(pid: u32, path_ptr: usize, amode: u32, eaccess: bool) -> Messag
     } else if raw == b"/dev/fb0" {
         Some(fb_meta())
     } else {
-        let devices = DYNAMIC_DEVICES.lock();
-        devices.iter()
-            .find(|d| d.in_use && d.path.as_bytes() == raw)
-            .map(|d| dyn_dev_meta(d.major, d.minor))
+        cdev::port_by_path(raw).map(|(ma, mi, _)| dyn_dev_meta(ma, mi))
     };
     if let Some(meta) = dev_meta {
         if amode == 0 { return ok_reply(); }
@@ -19094,12 +18938,7 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool, src: &mut D
         }
         // Dynamic devices. Report the real st_rdev so a path-based stat of
         // /dev/dri/card0 agrees with fstat (libdrm derives 226:0 from it).
-        let dyn_rdev = {
-            let devices = DYNAMIC_DEVICES.lock();
-            devices.iter()
-                .find(|d| d.in_use && d.path.as_bytes() == lookup_path)
-                .map(|d| makedev(d.major, d.minor))
-        };
+        let dyn_rdev = cdev::port_by_path(lookup_path).map(|(ma, mi, _)| makedev(ma, mi));
         if let Some(rdev) = dyn_rdev {
             let m = dyn_dev_meta_rdev(rdev);
             write_stat_full_rdev(stat_ptr, m.mode as u32, 1, 0, 4, m.uid, m.gid, rdev);
