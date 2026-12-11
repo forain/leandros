@@ -135,6 +135,9 @@ fn build_sys(fs: &Synth) {
         let store: fscore::synth::Store = Arc::new(move |d: &[u8], cx: &fscore::types::Cx| vfs_server::proc_sys_store(&rem2, cx.pid, d).map_err(errno));
         let mut sp = Spec::attr_cx_rw(show, store);
         if let fscore::synth::Kind::AttrCx { size, .. } = &mut sp.kind { *size = 0; }
+        // The user-namespace limits are writable by the owner of (or CAP_SYS_RESOURCE in) the caller's own userns, which
+        // the generic owner/mode check cannot express: open them for everyone, the store decides (EACCES).
+        if path.starts_with("sys/user/") { sp.mode = 0o666; }
         let _ = fs.add_path(&path, sp);
     }
 }
