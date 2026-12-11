@@ -169,6 +169,7 @@ pub fn mount() -> isize {
     if g.is_some() { return 0; }
     let fs = Synth::with_copy("proc", copy, copy);
     fs.set_caller(caller_cx);
+    fs.set_magic(0x9fa0); // PROC_SUPER_MAGIC: one proc superblock to userspace
     build(&fs);
     let Some(p) = port::create(0) else { return -12 };
     let sv = fscore::serve::Serve::new(fs, "/proc");

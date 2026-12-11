@@ -486,6 +486,7 @@ static void proc_root_dirino(void) {
         total++;
         if (!strcmp(e->d_name, mine)) mypid++;
         if (!strcmp(e->d_name, "self")) nself++;
+        if (!strcmp(e->d_name, "self") || !strcmp(e->d_name, "thread-self")) continue; /* per-caller targets */
         char p[300]; struct stat st;
         snprintf(p, sizeof p, "/proc/%s", e->d_name);
         if (lstat(p, &st) != 0) continue; /* exited meanwhile */

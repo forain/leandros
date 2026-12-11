@@ -149,6 +149,8 @@ pub struct Synth {
     copy_in: fn(*mut u8, *const u8, usize) -> usize,
     /// The calling task's context for reads that arrive without one (`read_user`); 0 = `Cx::root()`.
     caller: core::sync::atomic::AtomicUsize,
+    /// statfs/info magic (`SYNTH_MAGIC` unless a tree reports a Linux one, e.g. PROC_SUPER_MAGIC).
+    magic: core::sync::atomic::AtomicU32,
 }
 
 fn memcpy(dst: *mut u8, src: *const u8, len: usize) -> usize {
@@ -167,10 +169,11 @@ impl Synth {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
             kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: BTreeMap::new(), next_fh: 1, tombs: BTreeMap::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0) })
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: BTreeMap::new(), next_fh: 1, tombs: BTreeMap::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC) })
     }
 
     /// Supply the current task's context for readers that carry none (positional reads through `read_user`).
+    pub fn set_magic(&self, m: u32) { self.magic.store(m, core::sync::atomic::Ordering::Relaxed); }
     pub fn set_caller(&self, f: fn() -> Cx) { self.caller.store(f as usize, core::sync::atomic::Ordering::Release); }
     fn caller_cx(&self) -> Cx {
         match self.caller.load(core::sync::atomic::Ordering::Acquire) {
@@ -429,11 +432,11 @@ impl FsType for SynthType {
 
 impl SuperOps for Synth {
     fn info(&self) -> FsInfo {
-        FsInfo { magic: SYNTH_MAGIC, name: self.name, features: FsFeatures(FsFeatures::NO_CACHE), wpolicy: WritePolicy::Through,
+        FsInfo { magic: self.magic.load(core::sync::atomic::Ordering::Relaxed), name: self.name, features: FsFeatures(FsFeatures::NO_CACHE), wpolicy: WritePolicy::Through,
             blksize: 4096, max_file: 1 << 31, time_gran_ns: 1, name_max: 255 }
     }
     fn root(&self) -> Ino { Ino(ROOT) }
-    fn statfs(&self) -> R<StatFs> { Ok(StatFs { magic: SYNTH_MAGIC, bsize: 4096, namelen: 255, frsize: 4096, ..Default::default() }) }
+    fn statfs(&self) -> R<StatFs> { Ok(StatFs { magic: self.magic.load(core::sync::atomic::Ordering::Relaxed), bsize: 4096, namelen: 255, frsize: 4096, ..Default::default() }) }
     fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         self.revalidate(ino.0)?;
