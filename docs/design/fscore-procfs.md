@@ -3,7 +3,7 @@
 FS plan row 17 asked for /proc on `fscore::synth`. /proc is still answered by the VFS path intercepts (about 200
 `/proc` branches in `servers/vfs/src/lib.rs`, snapshots parked in ephemeral tmp slots by `proc_snapshot`), not by a
 synth mount. This lane fixed the user-visible semantics row 17 names inside that structure and added the tests
-that a synth port must keep green. The synth port itself is NOT done (see "Not done").
+that a synth port must keep green. The synth port is in progress: step 1 landed in lane procsyn1 (see "Synth port").
 
 ## Done
 * **Stable handles**: `proc_ino(path)` = hash of the canonical path (`/proc/self` -> `/proc/<tgid>`,
@@ -30,3 +30,23 @@ that a synth port must keep green. The synth port itself is NOT done (see "Not d
   dead path). proctest `deleted_fd[/root]` SKIPs that step. Needs open-by-handle in the reopen.
 * Seq-file offsets: snapshot files are already read at correct offsets from one snapshot per open (`proc_seq_short`);
   `pread` on a synthetic file returns the same snapshot, not a fresh one as the synth `read_user` does.
+
+## Synth port (lane procsyn1, step 1)
+* **Partial mount**: `servers/procfs` registers a `fscore::synth` filesystem at `/proc` (`vfs_server::register_partial_mount`). The
+  registry `Mount` has a `claim` predicate (`Registry::set_claim`): a partial mount covers a path only if `claim(path[prefix..])`
+  accepts it, so `/proc` itself and every unmoved name keep routing to the "/" mount and the VFS path intercepts. The mount is
+  not in `MOUNTS`, so `/proc/mounts` and mountinfo print their old /proc line only. Families are added by extending
+  `vfs_server::PROC_SYNTH_NAMES` (one list: claim, intercept bypass, RAMFS bypass) and the synth tree in `servers/procfs`.
+* **Moved (step 1)**: `version` (static text), `uptime loadavg meminfo stat cpuinfo interrupts partitions diskstats`. The generator
+  text stays in `gen_proc_system_content` (`vfs_server::proc_global_show` calls it; the synth `show` is the seq-file snapshot), but
+  the intercepts are bypassed when the mount exists: the `handle_open` `gen_proc_system` arm, the `PROC_SYSTEM_FILES` stat answer
+  and the RAMFS `version`/`cpuinfo` entries for open/stat/access (`proc_synth_owned`). `/proc/cmdline` (root-dependent redaction)
+  and `mounts` / `self` / `sys/*` / `nvrm_state` stay on the intercepts.
+* **Knob**: `procfs.synth=0` (or `off`) on the kernel command line mounts nothing: the old path answers everything. Default 1.
+  st_size of the moved files is 0 as on Linux (sysfs attributes report 4096).
+* **Measured** (x86_64 KVM, 1000 iterations of a shell loop, ms synth=1 / synth=0): `read < /proc/meminfo` 67 / 61, `[ -e
+  /proc/meminfo ]` 36 / 35, `read < /proc/self/stat` 137 / 138, `[ -e /proc/self/stat ]` 41 / 40 (self/stat is not moved).
+* **Next**: (1) make `show` caller-aware (synth `Cx`) so `cmdline`, `mounts`, `self` and the pidns/mntns-relative files can move;
+  (2) `/proc/sys/**` as a synth subtree with `store` (sysctls, drop_caches, the nslimit/inotify files); (3) `/proc/net` provider;
+  (4) `/proc/<pid>` and `task/<tid>` as `DirProvider`s revalidated against pid liveness (needs partial-mount claim by
+  pid-directory predicate and the pidns view), then delete the 200 intercepts and make the mount total.
