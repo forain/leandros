@@ -362,12 +362,16 @@ pub fn new_mntns(owner_user: NsId) -> Result<NsRef, isize> {
 pub fn swap_mntns(n: NsRef) -> Result<NsRef, isize> {
     let pid = crate::current_pid();
     let mut rq = crate::RUN_QUEUE.lock();
-    match rq.find_pid_mut(pid) { Some(t) => Ok(core::mem::replace(&mut t.mntns, n)), None => Err(-3) }
+    match rq.find_pid_mut(pid) {
+        Some(t) => { let o = core::mem::replace(&mut t.mntns, n); crate::fsctx::publish(t); Ok(o) }
+        None => Err(-3),
+    }
 }
 
 /// Mount namespace of `pid` (0 = initial, also when `pid` is unknown).
 pub fn mntns_of(pid: u32) -> NsId {
     if !mnt_active() { return 0; } // a task holds a reference on its namespace: none live, none used
+    if crate::fsctx::is_current(pid) { if let Some(m) = crate::fsctx::with_current(|d| d.mntns) { return m; } }
     crate::RUN_QUEUE.lock().find_pid(pid).map(|t| t.mntns.id()).unwrap_or(0)
 }
 
@@ -540,6 +544,7 @@ pub fn current_userns() -> NsId { userns_of(crate::current_pid()) }
 pub fn userns_of(pid: u32) -> NsId {
     // No user namespace besides the initial one was ever created: every task is in it (no hold).
     if !ANY_USERNS.load(Relaxed) { return 0; }
+    if crate::fsctx::is_current(pid) { if let Some(u) = crate::fsctx::with_current(|d| d.cred.userns) { return u; } }
     crate::RUN_QUEUE.lock().find_pid(pid).map(|t| t.userns.id()).unwrap_or(0)
 }
 
@@ -562,7 +567,9 @@ pub fn unshare_user() -> isize {
         match rq.find_pid_mut(pid) {
             Some(t) => {
                 t.caps = crate::caps::userns_root_caps(t.caps[3]);
-                core::mem::replace(&mut t.userns, new)
+                let o = core::mem::replace(&mut t.userns, new);
+                crate::fsctx::publish(t);
+                o
             }
             None => return -3,
         }
@@ -1128,6 +1135,7 @@ pub fn join(items: alloc::vec::Vec<(usize, NsRef)>, alone: bool, chrooted: bool)
                 _ => old.push(core::mem::replace(&mut t.ipcns, n)),
             }
         }
+        crate::fsctx::publish(t);
     }
     drop(old);
     0
