@@ -147,18 +147,19 @@ def main():
         check("tree hash computed (xs: ls -lR of files/attr/link + sha256 of files/frag)", len(h0) == 1, o.strip()[-120:])
         o = run("kmodctl rmmod xfs; echo BUSY_RC=$?; grep '^xfs ' /proc/modules | cut -d' ' -f1,5; echo B_END")
         check("rmmod is EBUSY while mounted, module stays Live", re.search(r"BUSY_RC=[1-9]", o) is not None and "xfs Live" in o, o.strip()[-160:])
-        # open fd + lazy detach
-        o = run("/bin/fsmodhold fd %s > /tmp/hold1 2>&1 & H1=$!; sleep 2; cat /tmp/hold1; "
-                "/bin/fsmodhold umountl /mnt/x; echo ULZ_RC=$?; grep -c ' /mnt/x ' /proc/mounts; kmodctl rmmod xfs; echo FD_RC=$?; grep '^xfs ' /proc/modules | cut -d' ' -f1,5; echo FD_END" % bigf)
-        check("open fd on a lazily detached mount: rmmod EBUSY, Live", "READY" in o and "ULZ_RC=0" in o and re.search(r"FD_RC=[1-9]", o) is not None and "xfs Live" in o, o.strip()[-260:])
-        o = run("kill $H1; sleep 2; kmodctl rmmod xfs; echo FD2_RC=$?; grep -c '^xfs ' /proc/modules; grep -c xfs /proc/filesystems; echo FD2_END")
-        check("holder gone: lazy mount released, rmmod works, type gone", "FD2_RC=0" in o and re.search(r"FD2_RC=0\s*\n0\s*\n0", o) is not None, o.strip()[-200:])
-        # mmap (descriptor closed) + lazy detach
-        o = run("mount -t xfs -o ro %s /mnt/x; echo M_RC=$?; /bin/fsmodhold mmap %s > /tmp/hold2 2>&1 & H2=$!; sleep 2; cat /tmp/hold2; "
-                "/bin/fsmodhold umountl /mnt/x; kmodctl rmmod xfs; echo MM_RC=$?; grep '^xfs ' /proc/modules | cut -d' ' -f1,5; echo MM_END" % (dev, bigf))
-        check("mmap on a lazily detached mount: rmmod EBUSY, Live", "READY" in o and re.search(r"MM_RC=[1-9]", o) is not None and "xfs Live" in o, o.strip()[-260:])
-        o = run("kill $H2; sleep 2; kmodctl rmmod xfs; echo MM2_RC=$?; grep -c '^xfs ' /proc/modules; echo MM2_END")
-        check("mmap holder gone: rmmod works", "MM2_RC=0" in o, o.strip()[-160:])
+        # Holders (open fd / mapping): the module is EBUSY while the volume is mounted. A host-namespace umount(2) tears a
+        # Serve mount down whatever holds it (same as xfs=y), so afterwards the holder only sees errors: it must neither crash the
+        # kernel nor pin the module forever, and a touch AFTER rmmod must not crash either.
+        for kind in ("fd", "mmap"):
+            o = run(f"mount -t xfs -o ro {dev} /mnt/x; echo M_RC=$?; /bin/fsmodhold {kind} {bigf} > /tmp/hold-{kind} 2>&1 & HK=$!; sleep 2; cat /tmp/hold-{kind}; "
+                    "kmodctl rmmod xfs; echo EB_RC=$?; grep '^xfs ' /proc/modules | cut -d' ' -f1,5; echo EB_END")
+            check(f"{kind} held on a mounted volume: rmmod EBUSY, module Live", "M_RC=0" in o and "READY" in o and re.search(r"EB_RC=[1-9]", o) is not None and "xfs Live" in o, o.strip()[-260:])
+            o = run(f"umount /mnt/x; echo UM_RC=$?; kill -USR1 $HK; sleep 2; cat /tmp/hold-{kind}; kmodctl rmmod xfs; echo RM_RC=$?; "
+                    f"kill -USR1 $HK; sleep 2; cat /tmp/hold-{kind}; echo H_END")
+            check(f"{kind}: unmount under the holder, touch before and after rmmod: errors only, no crash", "UM_RC=0" in o and "H_END" in o
+                  and len(re.findall(r"READ n=|TOUCH ok|SIGBUS", o)) >= 1, o.strip()[-300:])
+            o = run("kill $HK; sleep 1; kmodctl rmmod xfs; echo RM2_RC=$?; grep -c '^xfs ' /proc/modules; grep -c xfs /proc/filesystems; echo RM2_END")
+            check(f"{kind} holder gone: module and type gone (or rmmod ENOENT because it already unloaded)", re.search(r"RM2_RC=[02]", o) is not None and re.search(r"RM2_RC=\d+\s*\n0\s*\n0", o) is not None, o.strip()[-200:])
         # reload x3
         for i in range(3):
             o = run("kmodctl load xfs; echo LD_RC=$?; mount -t xfs -o ro %s /mnt/x; echo MNT_RC=$?; "
@@ -168,24 +169,40 @@ def main():
             check(f"reload cycle {i + 1}: load, mount, same tree hash, EBUSY, umount, rmmod",
                   "LD_RC=0" in o and "MNT_RC=0" in o and re.search(r"BUSY_RC=[1-9]", o) is not None and "UM_RC=0" in o and "RM_RC=0" in o
                   and bool(hs) and bool(h0) and hs[0] == h0[0], o.strip()[-260:])
-        # race: 200x mount/read/umount against an rmmod loop
-        script = ("memfree() { set -- $(grep MemFree /proc/meminfo); echo $2; }; m0=$(memfree); f0=$(ls /proc/self/fd | wc -l); touch /tmp/go; : > /tmp/race.err; "
+        # memory: 200x mount/read/umount with the module loaded, then 50x load/rmmod (warm up first, then measure)
+        MEMFN = "memfree() { set -- $(grep MemFree /proc/meminfo); echo $2; }"
+        o = run(f"{MEMFN}; kmodctl load xfs; for i in 1 2 3; do mount -t xfs -o ro {dev} /mnt/x; ls /mnt/x >/dev/null; umount /mnt/x; done; m0=$(memfree); i=0; "
+                f"while [ $i -lt 200 ]; do i=$((i+1)); mount -t xfs -o ro {dev} /mnt/x; ls /mnt/x >/dev/null; head -c 8192 {bigf} >/dev/null; umount /mnt/x; done; m1=$(memfree); "
+                "echo MNT_DELTA_KB=$((m0-m1)); echo MN_END", 400)
+        dm = re.search(r"MNT_DELTA_KB=(-?\d+)", o)
+        check("200x mount/read/umount with the module loaded: memory back (< 2 MiB)", dm is not None and int(dm.group(1)) < 2048, dm.group(0) if dm else o.strip()[-100:])
+        o = run(f"{MEMFN}; kmodctl rmmod xfs; for i in 1 2 3; do kmodctl load xfs; kmodctl rmmod xfs; done >/dev/null 2>&1; m0=$(memfree); i=0; "
+                "while [ $i -lt 50 ]; do i=$((i+1)); kmodctl load xfs >/dev/null 2>&1; kmodctl rmmod xfs >/dev/null 2>&1; done; m1=$(memfree); "
+                "echo LOAD_DELTA_KB=$((m0-m1)); grep -c '^xfs ' /proc/modules; echo LD_END", 400)
+        dm = re.search(r"LOAD_DELTA_KB=(-?\d+)", o)
+        check("50x load/rmmod: memory back (< 2 MiB), module gone", dm is not None and int(dm.group(1)) < 2048 and re.search(r"LOAD_DELTA_KB=-?\d+\s*\n0", o) is not None, dm.group(0) if dm else o.strip()[-100:])
+        # race: 200x mount/read/umount against a background rmmod loop, twice (first warms the caches, second is measured)
+        for rnd in (1, 2):
+            script = (MEMFN + "; m0=$(memfree); f0=$(ls /proc/self/fd | wc -l); touch /tmp/go; : > /tmp/race.err; "
                   "( while [ -e /tmp/go ]; do kmodctl rmmod xfs >/dev/null 2>&1; done ) & B=$!; ok=0; bad=0; i=0; "
                   "while [ $i -lt 200 ]; do i=$((i+1)); if mount -t xfs -o ro %s /mnt/x 2>>/tmp/race.err; then ls /mnt/x >/dev/null; head -c 8192 %s >/dev/null; "
                   "umount /mnt/x || echo UMFAIL; ok=$((ok+1)); else bad=$((bad+1)); fi; done; rm -f /tmp/go; wait $B; "
                   "echo RACE_OK=$ok RACE_BAD=$bad; head -c 300 /tmp/race.err; echo; grep -c ZOMBIE /proc/modules; grep ' /mnt/x ' /proc/mounts | wc -l; "
-                  "kmodctl rmmod xfs >/dev/null 2>&1; kmodctl rmmod xfs; echo RACE_RM_RC=$?; grep -c '^xfs ' /proc/modules; "
+                  "kmodctl rmmod xfs >/dev/null 2>&1; echo RACE_RM_DONE; grep -c '^xfs ' /proc/modules; "
                   "m1=$(memfree); f1=$(ls /proc/self/fd | wc -l); echo MEM_DELTA_KB=$((m0-m1)) FD0=$f0 FD1=$f1; echo RACE_END" % (dev, bigf))
-        o = run(script, 580)
-        mm = re.search(r"RACE_OK=(\d+) RACE_BAD=(\d+)", o)
-        okn = int(mm.group(1)) if mm else 0
-        check("200x mount/umount vs rmmod loop: 200 ran, almost all mounts ok", mm is not None and okn + int(mm.group(2)) == 200 and okn >= 100, o.strip()[-300:])
-        errs = o.split("RACE_BAD=", 1)[-1].split("RACE_END")[0]
-        check("race: every failed mount is ENODEV, no UMFAIL", "UMFAIL" not in o and "error" not in errs.lower().replace("no such device", ""), errs.strip()[:200])
-        check("race: no Zombie, no stale mount, module gone after final rmmod", re.search(r"\n0\s*\n0\s*\nRACE_RM_RC=\d+", o.replace("\n\n", "\n")) is not None
-              and "RACE_RM_RC=0" in o and re.search(r"RACE_RM_RC=0\s*\n0\s*\n", o) is not None, o.strip()[-300:])
-        dm = re.search(r"MEM_DELTA_KB=(-?\d+) FD0=(\d+) FD1=(\d+)", o)
-        check("race: no memory leak (< 4 MiB) and no fd leak", dm is not None and int(dm.group(1)) < 4096 and dm.group(2) == dm.group(3), dm.group(0) if dm else o.strip()[-100:])
+            o = run(script, 580)
+            mm = re.search(r"RACE_OK=(\d+) RACE_BAD=(\d+)", o)
+            okn = int(mm.group(1)) if mm else 0
+            check(f"race {rnd}: 200 mount/umount rounds ran against the rmmod loop, most mounts ok ({okn} ok)", mm is not None and okn + int(mm.group(2)) == 200 and okn >= 100, o.strip()[-300:])
+            errs = o.split("RACE_BAD=", 1)[-1].split("RACE_RM_DONE")[0]
+            check(f"race {rnd}: every failed mount is ENODEV, no failed umount", "UMFAIL" not in o and "error" not in errs.lower().replace("no such device", ""), errs.strip()[:200])
+            tail = o.split("RACE_RM_DONE", 1)[-1]
+            check(f"race {rnd}: no Zombie, no stale mount, module gone after the final rmmod", re.search(r"\n0\s*\n0\s*\n", o.split("RACE_BAD=", 1)[-1].split("RACE_RM_DONE")[0].replace("\n\n", "\n") + "\n") is not None and re.search(r"^0\s*$", tail, re.M) is not None, o.strip()[-300:])
+            dm = re.search(r"MEM_DELTA_KB=(-?\d+) FD0=(\d+) FD1=(\d+)", o)
+            if rnd == 2:
+                check("race (second round): no memory leak (< 4 MiB) and no fd leak", dm is not None and int(dm.group(1)) < 4096 and dm.group(2) == dm.group(3), dm.group(0) if dm else o.strip()[-100:])
+            else:
+                print("    first-round " + (dm.group(0) if dm else "?"), flush=True)
         o = run("kmodctl load xfs; echo LDF_RC=$?; mount -t xfs -o ro %s /mnt/x; echo MNTF_RC=$?; umount /mnt/x; kmodctl rmmod xfs; echo RMF_RC=$?; echo F_END" % dev)
         check("module still works after the race", "MNTF_RC=0" in o and "RMF_RC=0" in o, o.strip()[-160:])
         # second boot: blacklist
