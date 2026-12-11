@@ -67,8 +67,18 @@ tty, console, ptmx, tty0..6, fb0, loop-control, inserted lazily on first use wit
   needs them (as Linux); `stat /dev/tty` is the node (no per-caller ctty answer).
 - Tests: `cdevtest` `devtmpfs_memfs` (mounts line, chmod persists, user mknod/mkdir/unlink under /dev, console/tty1
   fstat-vs-stat identity, `/dev/stdin` symlink reopens a pipe, pts/shm stay dirs); mnttest's pivot case accepts a
-  `/dev/stdin` that is already a symlink. Not yet written (need a device that unregisters on demand):
-  `dev_user_mknod_kept`, `dev_kmade_removed_after_chmod`, `dev_subdir_gc`, `dev_hotplug_settle`.
+  `/dev/stdin` that is already a symlink. `devtmpfs_dynamic` (lane devtmpfs3): `dev_hotplug_settle`, `dev_kmade_removed_after_chmod`, `dev_user_mknod_kept`,
+  `dev_subdir_gc`. They drive a generic test hook: with `cdev.selftest=1`, `/proc/sys/kernel/cdev_selftest` (root) takes
+  `+<path> <minor>` (register port device 241:<minor> at `<path>`, like a hot-plugged node) and `-<minor>` (unregister).
+- **S3 done (lane devtmpfs3)**: `devtmpfs.memfs` defaults ON (`=0`/`off` restores the VFS-served /dev); boot log prints
+  `[INIT] devtmpfs on memfs`. Perf (`cdevtest bench`, knob on vs off, ns): x86_64 KVM open+close 1722 vs 1471 (1.17x),
+  stat 1287 vs 1006 (1.28x) (earlier run 1.11x); aarch64 TCG open+close 33-35k vs 25-27k (1.27-1.30x), stat 24.6-25.2k vs
+  19.4k (1.26-1.30x). Inside the 1.3x gate, no dcache needed.
+- **Deviation closed/re-judged**: nosuid /dev is NOT added. mnttest `bwrap_dev_null_*` binds /dev/null inside a fresh user
+  namespace, where the copied /dev mount carries MNT_LOCK_NOSUID; the bind copies the lock bits (Linux clone_mnt does too)
+  and the test's remount that drops nosuid is EPERM on Linux as well, so the existing mnt semantics already match Linux and
+  the test expects an un-nosuid /dev. Leave /dev rw,relatime until that test is changed. Per-caller `/dev/tty` stat answer
+  stays open (needs a ctty-aware fstat/stat path; low value).
 
 ## Design reference (from the plan)
 
