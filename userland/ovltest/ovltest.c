@@ -643,11 +643,12 @@ int main(void)
         umount("/mnt/ovlt");
     } else check("tmpfs_instance_mount", 0);
     /* Layers on the legacy mounts (the default /tmp tmpfs root and /home f2fs): the generic VfsFs adapter. */
-    {   /* the generic VfsFs adapter is opt-in (ovl.vfsfs=1): its data path hangs, see docs/design/overlay.md */
-        char cl[4096] = ""; int fd = open("/proc/cmdline", O_RDONLY);
+    /* Layers on the legacy mounts (the default /tmp tmpfs root and /home f2fs): the generic VfsFs adapter
+     * (`ovl.vfsfs=0` on the command line turns it off). */
+    {   char cl[4096] = ""; int fd = open("/proc/cmdline", O_RDONLY);
         if (fd >= 0) { ssize_t n = read(fd, cl, sizeof cl - 1); if (n > 0) cl[n] = 0; close(fd); }
-        if (strstr(cl, "ovl.vfsfs=1")) { rw_groups("/tmp", "tmproot"); rw_groups("/home", "f2fsleg"); }
-        else printf("SKIP legacy-mount layers: ovl.vfsfs=1 not on the command line\n");
+        if (!strstr(cl, "ovl.vfsfs=0")) { rw_groups("/tmp", "tmproot"); rw_groups("/home", "f2fsleg"); }
+        else printf("SKIP legacy-mount layers: ovl.vfsfs=0\n");
     }
     {   /* f2fs layers need the volume served by fscore (kernel command line fscore.fs=f2fs) */
         char cl[4096] = ""; int fd = open("/proc/cmdline", O_RDONLY);

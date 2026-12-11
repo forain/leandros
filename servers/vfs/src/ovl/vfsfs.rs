@@ -124,7 +124,12 @@ impl VfsFs {
             let want = (len - done).min(CHUNK);
             let n = real::pread(self.pid, fd, &mut buf[..want], off + done as u64).map_err(en)?;
             if n == 0 { break; }
-            unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(done), n); }
+            // `dst` is a user address of the caller (read(2) through the overlay) or kernel memory: fault-safe copy
+            // (a plain store to a user page faults under SMAP/PAN and killed the CPU with IRQs off).
+            if unsafe { sched::uaccess::copy_raw(dst.add(done), buf.as_ptr(), n) } != 0 {
+                if done == 0 { return Err(EFAULT); }
+                break;
+            }
             done += n;
             if n < want { break; }
         }
@@ -136,7 +141,10 @@ impl VfsFs {
         let mut buf = alloc::vec![0u8; len.min(CHUNK)];
         while done < len {
             let n = (len - done).min(CHUNK);
-            unsafe { core::ptr::copy_nonoverlapping(src.add(done), buf.as_mut_ptr(), n); }
+            if unsafe { sched::uaccess::copy_raw(buf.as_mut_ptr(), src.add(done), n) } != 0 {
+                if done == 0 { return Err(EFAULT); }
+                break;
+            }
             let w = real::pwrite(self.pid, fd, &buf[..n], off + done as u64).map_err(en)?;
             done += w;
             if w < n { break; }
