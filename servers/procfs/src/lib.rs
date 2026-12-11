@@ -40,8 +40,11 @@ fn root_owned(n: &[u8]) -> bool { n == b"self" || n == b"thread-self" || n == b"
 /// names it; every callback resolves it again for the caller, so one node serves every namespace.
 struct PidProv { vname: alloc::vec::Vec<u8>, tname: Option<alloc::vec::Vec<u8>> }
 fn pid_dir_spec(vname: &[u8]) -> Spec {
-    let (u, g) = vfs_server::proc_pid_owner(vname, None);
-    Spec::dir_with(Arc::new(PidProv { vname: vname.to_vec(), tname: None })).with_mode(0o555).owned(u, g)
+    // Owner and start token are only needed once the directories themselves are claimed (`vfs_server::PID_DIRS_ON_SYNTH`): their
+    // per-entry task-table lookups made `ls /proc` slower than the legacy listing, so the root listing stays lean.
+    let mut sp = Spec::dir_with(Arc::new(PidProv { vname: vname.to_vec(), tname: None })).with_mode(0o555);
+    if vfs_server::PID_DIRS_ON_SYNTH { let (u, g) = vfs_server::proc_pid_owner(vname, None); sp = sp.owned(u, g); }
+    sp
 }
 /// `/proc/<pid>/task`: one directory per thread of the group (same file family as the process directory).
 struct TaskProv { vname: alloc::vec::Vec<u8> }
@@ -132,7 +135,7 @@ impl fscore::synth::DirProvider for RootProv {
         for (pid, name) in pids { let sp = pid_dir_spec(&name); out.push((pid as u64 + 1, name, sp)); }
     }
     fn ino_of(&self, name: &[u8]) -> u64 { vfs_server::proc_path_ino(&path_of(name)) }
-    fn token(&self, name: &[u8]) -> u64 { vfs_server::proc_family_token(name, None) }
+    fn token(&self, name: &[u8]) -> u64 { if vfs_server::PID_DIRS_ON_SYNTH { vfs_server::proc_family_token(name, None) } else { 0 } }
 }
 
 fn errno(e: i32) -> fscore::errno::Errno { fscore::errno::Errno(-e) }

@@ -2762,6 +2762,11 @@ fn proc_open_on_synth(path: &[u8], flags: u32) -> bool {
 /// Which remainders (`/name`, relative to `/proc`) the synth mount claims: the root, `/sys/**`, the global names, `self` and
 /// `thread-self` (links the Serve walk follows), `<pid>[/task/<tid>]/<moved file>` of a live process and
 /// `self/<moved file>`, `thread-self/<moved file>` (the walk follows the link; the reader is live, so no liveness test).
+/// Whether `/proc/<pid>`, `task` and `task/<tid>` are claimed by the synth tree. OFF: measured on x86 KVM the synth listing of these
+/// directories is 3-4x slower than the legacy one (getdents /proc/<pid> 12.6 us vs 2.7 us) because every entry costs several
+/// task-table lookups; the gate is "no moved path slower than `procfs.synth=0`". Turn on with the batched provider (DirEnt) lands.
+pub const PID_DIRS_ON_SYNTH: bool = false;
+
 pub fn proc_claim(rem: &[u8]) -> bool {
     if rem.is_empty() || rem == b"/" { return true; }
     if rem.starts_with(b"/sys/") { return proc_sys_claim(rem); }
@@ -2769,7 +2774,7 @@ pub fn proc_claim(rem: &[u8]) -> bool {
     let r = r.strip_suffix(b"/").unwrap_or(r);
     if r.first().map_or(false, |c| c.is_ascii_digit()) { return proc_pid_file_claim(rem); }
     if r == b"self" || r == b"thread-self" || PROC_SYNTH_NAMES.contains(&r) { return true; }
-    match r.strip_prefix(b"self/") { Some(f) => proc_moved_file(f) || proc_moved_dir(f, None), None => false }
+    match r.strip_prefix(b"self/") { Some(f) => proc_moved_file(f) || (PID_DIRS_ON_SYNTH && proc_moved_dir(f, None)), None => false }
 }
 
 /// `st_ino` of a /proc path, the number `stat` reports (a hash of the canonical path): the synth root listing gives its
@@ -2871,13 +2876,13 @@ fn proc_vname_pid(vname: &[u8]) -> Option<u32> {
 pub fn proc_pid_file_claim(rem: &[u8]) -> bool {
     let Some(r) = rem.strip_prefix(b"/") else { return false };
     let r = r.strip_suffix(b"/").unwrap_or(r);
-    let Some(sl) = r.iter().position(|&b| b == b'/') else { return proc_vname_pid(r).is_some() }; // /proc/<pid> itself
+    let Some(sl) = r.iter().position(|&b| b == b'/') else { return PID_DIRS_ON_SYNTH && proc_vname_pid(r).is_some() }; // /proc/<pid> itself
     let (v, f) = (&r[..sl], &r[sl + 1..]);
     if let Some(t) = f.strip_prefix(b"task/") {
-        let Some(sl2) = t.iter().position(|&b| b == b'/') else { return proc_task_tid(v, t).is_some() };
+        let Some(sl2) = t.iter().position(|&b| b == b'/') else { return PID_DIRS_ON_SYNTH && proc_task_tid(v, t).is_some() };
         return proc_moved_file(&t[sl2 + 1..]) && proc_task_tid(v, &t[..sl2]).is_some();
     }
-    if f == b"task" { return proc_vname_pid(v).is_some(); }
+    if f == b"task" { return PID_DIRS_ON_SYNTH && proc_vname_pid(v).is_some(); }
     proc_moved_file(f) && proc_vname_pid(v).is_some()
 }
 

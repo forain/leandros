@@ -88,6 +88,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -2072,6 +2073,8 @@ static void pid_reuse_dirfd(void) {
     snprintf(path, sizeof path, "/proc/%ld", c);
     int d = open(path, O_RDONLY | O_DIRECTORY);
     if (d < 0) { fail(n, "open %s: %s", path, strerror(errno)); kill((pid_t)c, SIGKILL); waitpid((pid_t)c, NULL, 0); return; }
+    struct statfs sfs;
+    if (fstatfs(d, &sfs) || (unsigned long)sfs.f_type != 0x9fa0) { close(d); kill((pid_t)c, SIGKILL); waitpid((pid_t)c, NULL, 0); skip(n, "pid dirs are legacy snapshots (not on the synth tree)"); return; }
     int f = openat(d, "stat", O_RDONLY);
     if (f < 0) { fail(n, "openat live: %s", strerror(errno)); close(d); kill((pid_t)c, SIGKILL); waitpid((pid_t)c, NULL, 0); return; }
     close(f);
