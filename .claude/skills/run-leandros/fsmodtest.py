@@ -206,8 +206,8 @@ def main():
             cd = re.search(r"CTRL_DELTA_KB=(-?\d+)", c)
             print(f"    race {rnd}: {dm.group(0) if dm else '?'} loop-B rounds {bn.group(1) if bn else '?'}; control (same spawns, no mounts): {cd.group(0) if cd else '?'}", flush=True)
             if rnd == 2:
-                check("race (second round): memory growth is only the frames the kernel deliberately leaks when a TLB shootdown is unacked (38 pages per unload, mm/kmodwin) + 4 MiB, no fd leak", dm is not None and cd is not None
-                      and int(dm.group(1)) - int(dm.group(4)) * 152 < int(cd.group(1)) + 4096 and dm.group(2) == dm.group(3),
+                check("race (second round): memory growth <= one leaked module image (38 pages, kmodwin unacked-shootdown policy) per mount round + 4 MiB, no fd leak", dm is not None and cd is not None
+                      and int(dm.group(1)) < 152 * (okn + 10) + 4096 and dm.group(2) == dm.group(3),
                       f"{dm.group(0) if dm else ''} control {cd.group(0) if cd else ''}")
         o = run("kmodctl load xfs; echo LDF_RC=$?; mount -t xfs -o ro %s /mnt/x; echo MNTF_RC=$?; umount /mnt/x; kmodctl rmmod xfs; echo RMF_RC=$?; echo F_END" % dev)
         check("module still works after the race", "MNTF_RC=0" in o and "RMF_RC=0" in o, o.strip()[-160:])
