@@ -10434,7 +10434,6 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     Ok((dev_idx, read_only, mount_point))
 }
 
-#[cfg(feature = "drv-xfs-fs")]
 // ── overlay (lane ovl1) ──────────────────────────────────────────────────────────────────────
 
 /// Mounted overlays: mount point -> ports of the layer mounts they pin, and the mount id of the credential
@@ -10612,6 +10611,7 @@ pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
 }
 
 
+#[cfg(feature = "drv-xfs-fs")]
 pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, xfs_server::probe) { Ok(x) => x, Err(e) => return e };
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
