@@ -1,7 +1,8 @@
-# overlayfs on fscore (lane ovl1: read side)
+# overlayfs on fscore (lanes ovl1: read side, ovl2: write side)
 
 Design reference: orch/designs/design-overlay.md (semantics), fscommon.md rows 20/21. This lane delivers
-read-only overlays; copy-up and the namespace mutations are lane ovl2.
+read-only overlays; lane ovl2 added the write side (copy-up, whiteouts, opaque dirs, namespace operations) and the
+generic layer adapter (section "Write side" at the end).
 
 ## Pieces
 
@@ -42,23 +43,31 @@ read-only overlays; copy-up and the namespace mutations are lane ovl2.
 * statfs: the upper layer's numbers (lowest lower when read-only), `f_type = 0x794c7630`.
 * Permissions: fscore checks the caller against the overlay's (top copy's) attributes; layer operations run with
   the mounter's `Cx` captured at mount (`cred_override`/pseudo-pid are not needed on this path).
-* `upperdir=`/`workdir=` are accepted and validated (both directories, same mount, neither inside the other)
-  but the overlay is mounted read-only: every mutation (`create`, `unlink`, `rename`, `setattr`, write open) is
-  EROFS until ovl2.
+* `upperdir=`/`workdir=` are validated (both directories, same mount, neither inside the other); with them the
+  overlay is writable (see "Write side"). Without an upper layer, or with `MS_RDONLY`, every mutation is EROFS.
 * Overlay on overlay is EINVAL (a layer whose Serve is an overlay).
 
 ## Known limits
 
-* Layers must be on `Serve`-backed mounts: memfs tmpfs instances (any `mount -t tmpfs`), xfs, FUSE, and f2fs when
-  served by fscore (`fscore.fs=f2fs` on the command line or the `fscore=1` mount option; default off). The legacy
-  built-in tmpfs roots (`/tmp`, `/dev/shm`, ...) and the default f2fs `/home` are not `Serve` mounts and answer
-  EINVAL. (`real.rs` stays for the pseudo-pid selftest until ovl2 replaces it.)
+* Layers may be on ANY mounted file system: a directory on an fscore `Serve` mount is used directly (page-cache
+  aware `ReadFn`), any other (the default f2fs `/home`, the built-in tmpfs roots `/tmp` ...) goes through
+  `vfs_server::ovl::vfsfs::VfsFs`, a generic `fscore::Fs` over the VFS path operations run as a per-mount pseudo-pid
+  with the mounter's credentials (no file-system-specific hook). `ovl/real.rs` stays: it is the path-op transport of
+  `VfsFs` (and the `/proc/sys/fs/ovl_selftest` self-test).
 * The overlay mount point must be a path that is its own backing path (a directory of the root volume, not inside
   a tmpfs instance): the mount table is keyed by backing path.
 * Mount namespaces other than 0: not wired (`sys_mount_ns` has no overlay path yet).
 * Access ACL decoding uses the generic Linux-xattr codec; a layer with another codec (f2fs compact) is not
   translated.
-* xattr-form whiteouts (`overlay.whiteout`), `xino=on`, `metacopy`, `redirect_dir`, `index`, `volatile` semantics.
+* xattr-form whiteouts (`overlay.whiteout`) are not created (chr 0:0 only; read side honours chr 0:0), `xino=on`,
+  `metacopy`, `redirect_dir`, `index`, `volatile` semantics.
+* Shared writable `mmap` of an overlay file is not supported (a read-only shared mapping sees data written through the
+  overlay: the pages are dropped from the overlay's page cache after each write); a descriptor opened read-only
+  before a copy-up keeps reading the new upper data once the page cache is invalidated (Linux documents this as
+  unspecified).
+* `VfsFs` layers: chr/blk copy-up goes through `VFS_MKNOD` with the real rdev; the inode numbers of a `VfsFs` layer are
+  synthetic (bound to the backing path, moved on rename), so hard links of one file under two names have two inos in
+  the lower layer.
 * Directory `st_nlink` is the top copy's.
 * The lookup cache of design sec. 4 is not built; every lookup asks the layers (the overlay's own dentry cache in
   `Serve` caches the result; entries have no TTL, so changing a layer under a mounted overlay is undefined, as in
@@ -67,3 +76,26 @@ read-only overlays; copy-up and the namespace mutations are lane ovl2.
 Tests: ovltest groups `<base>_M_*` (mount), `_L_*` (lookup/attrs/xattrs/mmap/EROFS), `_R_*` (readdir, 3000 entries
 through a 128-byte `getdents64` buffer, telldir/seekdir) on a fresh tmpfs instance and, when the f2fs volume is
 Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
+
+## Write side (lane ovl2)
+
+* Mutations are serialised by `OvlFs::mu`; every layer operation uses the mounter's `Cx` (`VfsFs` layers: the
+  mounter's credential registered for the pseudo-pid). Overlay inode numbers are stable across copy-up (`Node.stack`
+  is rewritten, `dents` maps (dir, name) to the node already handed out); the caller's fsuid/fsgid own new objects
+  (chown after create when it differs from the mounter).
+* Copy-up (`write.rs`): parent chain first, object built in `<workdir>/work/#<seq>` (regular: data via the reflink
+  `RemapOps::remap_range` when the layers share the upper fs, else 128 KiB read/write chunks with all-zero chunks
+  skipped so holes stay holes; dir 0700; symlink; fifo/sock/chr/blk), xattrs copied minus `*.overlay.*`, then
+  chown, chmod, utimes, and one `rename` into the upper dir. A crash leaves only `#<seq>` scrap in the workdir; it is
+  removed (recursively) at the next mount. Triggers: write open (not O_TRUNC data), truncate, chmod/chown/utimes,
+  set/removexattr, link source, rename source, parents of every create/unlink.
+* Whiteouts are chr 0:0 nodes built in the workdir and renamed over the upper entry (atomic). `mkdir` over a whiteout
+  or over a name present in a lower layer, and a directory renamed over a lower name, get `overlay.opaque=y`
+  (`trusted.` or, with `userxattr`, `user.`; mounts by a non-root mounter imply `userxattr`). `rmdir` renames the upper
+  dir to the workdir, whites the name out if a lower has it, then removes the scrap. Directory rename of a merged or
+  lower dir is `EXDEV` (redirect_dir off); `RENAME_NOREPLACE` is honoured, `EXCHANGE`/`WHITEOUT` are `EINVAL`.
+* ovltest groups: `_C*_` (copy-up: append/trunc/chmod/chown/times/xattrs/sparse big file/read-only mmap coherence/dir,
+  fifo, symlink/workdir clean/stale scrap removed at remount/read-only mount) and `_N*_` (create/mkdir/mknod/symlink/
+  link/unlink/rmdir/mkdir-opaque/rename incl. EXDEV and NOREPLACE, unprivileged caller creds and ownership,
+  persistence across remount), each for the trusted. and the userxattr (`ux`) forms, on a tmpfs instance, the legacy
+  `/tmp` root and the default f2fs `/home` (the `tmproot_` and `f2fsleg_` tags are the `VfsFs` layers).
