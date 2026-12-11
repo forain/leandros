@@ -10001,9 +10001,11 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     // refused every portal call ("Unable to open /proc/<pid>/root").
     // Mount servers re-read the path from the pointer they are handed, so a
     // rewritten path is forwarded from `root_buf` (NUL-terminated).
-    let mut root_buf = alloc::vec![0u8; HOST_PATH_MAX];
+    // Allocated only for /proc/<pid>/root: an unconditional 8 KiB zeroed Vec was ~7 % of an open/close.
+    let mut root_buf: Vec<u8> = Vec::new();
     let mut fwd_ptr = path_ptr;
     if let Some(rest) = proc_pid_root_rest(path) {
+        root_buf = alloc::vec![0u8; HOST_PATH_MAX];
         fwd_ptr = root_buf.as_ptr() as usize;
         root_buf[0] = b'/';
         let rest = rest.strip_prefix(b"/").unwrap_or(rest);
@@ -10034,7 +10036,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     let mut fifo_pending: Option<FifoWait> = None;
     let kind = if let Some(l) = self_link {
         VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0 }
-    } else if let Some(lookup_path) = should_lookup_ramfs(path) {
+    } else if let Some(lookup_path) = should_lookup_ramfs(path).filter(|_| !mount_only_path(path)) {
         if lookup_path == b"/dev/null" {
             VnodeKind::DevNull
         } else if lookup_path == b"/dev/zero" {
