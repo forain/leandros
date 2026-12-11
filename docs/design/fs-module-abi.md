@@ -218,5 +218,6 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
   `userland/fusemini`), whole `/bin/fusetest` (88 checks), autoload by char node and by `mount -t fuse`, EBUSY (open fd, mounted, open file at
   umount), reload x3, 100x mount/umount against a background rmmod loop (memory <= control + 4 MiB, no fd leak), `modules.blacklist=fuse`.
   Farm: `RG_KCFG=fusemod regress3.sh <ref> x86_64 --suite fusemod --suite fuse`.
+* `fusetest` and `fusemini` `mknod` the 10:229 node when it is missing (`EEXIST` under `=y`).
 * Not done: `/dev/fuse` is not created before the first load (a static `mknod` in the image or a udev-like rule would be needed for tools that
   open it without `mknod`); FuseFast-vs-ServeFast perf A/B (perfab has no FUSE row); `fuseblk`.

@@ -43,6 +43,8 @@ static void reply(int fd, uint64_t unique, int err, const void *body, size_t n)
 int main(int argc, char **argv)
 {
 	if (argc < 2) { fprintf(stderr, "usage: fusemini <dir>\n"); return 2; }
+	/* FUSE_FS=m: no node before the first load; opening a 10:229 node autoloads fuse.ko */
+	mknod("/dev/fuse", S_IFCHR | 0666, (10 << 8) | 229);
 	int fd = open("/dev/fuse", O_RDWR);
 	if (fd < 0) { perror("open /dev/fuse"); return 1; }
 	char opt[128];
