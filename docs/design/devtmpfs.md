@@ -43,6 +43,33 @@ tty, console, ptmx, tty0..6, fb0, loop-control, inserted lazily on first use wit
   The evdev server itself has 16 slots, so >32 devices cannot be made with uinput; the selftest
   registers them directly.
 
+## S2 "devtmpfs-memfs" (done, knob `devtmpfs.memfs=1`, default OFF)
+
+- `servers/memfs`: `Node.kmade`; `St::mk_raw` (fixed serials, the counter skips 0x3000_0000..0x6000_0000);
+  `dev_mknod` / `dev_remove` (the design's `k_mknod` / `k_remove`: missing parents are made kmade 0755, EEXIST leaves
+  the entry alone, remove only deletes a kmade inode of the same kind and rdev, then empty kmade parents; a chmod does
+  not protect a node, a user mknod/rename/replace does); `devtmpfs_init()` mounts the one instance at `/dev` through
+  `mount_inner(.., "devtmpfs")` (a normal registry mount, mode 0755) and hands the two functions to
+  `vfs_server::devtmpfs::start`. Called from kernel/src/init.rs only when the knob is on.
+- `servers/vfs/src/devtmpfs.rs`: no DEVQ. `settle()` diffs the device tables (`cdev::snapshot`, `block::visible_nodes`)
+  against what it made (`TRACK`) and creates/removes the nodes (same result as Linux's FIFO queue, idempotent, no
+  ordering state). It runs synchronously from `cdev::add_port/remove_port/add_pending` (`changed()`), lazily on a
+  block-registry change (`mark_dirty`, `block::stale`) at the top of `handle_as` and of every `/dev` path
+  resolution (`should_lookup_ramfs`). Fixed entries: `pts` (0755), `shm`/`mqueue` (1777), symlinks `fd`, `stdin|out|err`
+  -> `/proc/self/fd/N`, `core`. `console` and `ttyN` carry `CONSOLE_INO` / `VT_INO_BASE+n`. inotify IN_CREATE/IN_DELETE are
+  emitted for kernel-made nodes. `watchdog0` is a second node for 10:130.
+- `should_lookup_ramfs`: with the instance on only `dev_special` (`/dev/pts|shm|mqueue|.devpts`, whole components) stays
+  VFS-served; everything else under /dev reaches the mount table. Switched off while on: the `PSEUDO_MOUNTS` /dev row (and
+  the ns0 mount-list row), `devfs_owns` (legacy rename/unlink/link tables), `devfs_canon`, the /dev block of `handle_access`;
+  `stat_dev_of_path` answers the memfs mount's device so console/tty fstat agree with stat.
+- Deviations: `/dev` is not mounted nosuid (a bind of /dev/null inherited it and a following remount hit the locked-flag
+  EPERM, mnttest `bwrap_dev_null_bind_opens_in_nodev_tmpfs`); `/dev/dri`, `/dev/input`, `/dev/net` exist only while a node
+  needs them (as Linux); `stat /dev/tty` is the node (no per-caller ctty answer).
+- Tests: `cdevtest` `devtmpfs_memfs` (mounts line, chmod persists, user mknod/mkdir/unlink under /dev, console/tty1
+  fstat-vs-stat identity, `/dev/stdin` symlink reopens a pipe, pts/shm stay dirs); mnttest's pivot case accepts a
+  `/dev/stdin` that is already a symlink. Not yet written (need a device that unregisters on demand):
+  `dev_user_mknod_kept`, `dev_kmade_removed_after_chmod`, `dev_subdir_gc`, `dev_hotplug_settle`.
+
 ## Design reference (from the plan)
 
 ## (a) Device dispatch by (type, rdev): `servers/vfs/src/cdev.rs` (new)
