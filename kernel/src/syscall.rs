@@ -3608,6 +3608,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         }
     }
     if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
+        if fscore::fast::no_map(port, file_id as u64) { return -19; } // ENODEV: generated procfs file
         // F_SEAL_WRITE: no new writable shared mapping.
         if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && fscore::fast::deny_map(port, file_id as u64, true) { return -1; }
     }
@@ -10434,7 +10435,6 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     Ok((dev_idx, read_only, mount_point))
 }
 
-#[cfg(feature = "drv-xfs-fs")]
 // ── overlay (lane ovl1) ──────────────────────────────────────────────────────────────────────
 
 /// Mounted overlays: mount point -> ports of the layer mounts they pin, and the mount id of the credential
@@ -10612,6 +10612,7 @@ pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
 }
 
 
+#[cfg(feature = "drv-xfs-fs")]
 pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, xfs_server::probe) { Ok(x) => x, Err(e) => return e };
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };

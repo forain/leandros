@@ -192,6 +192,12 @@ pub fn unpin(port: u32, ino: u64) { if let Some((_, f)) = find(port) { f.unpin(p
 pub fn seals(port: u32, file_id: u64) -> Option<u32> { find(port)?.1.seals(port, file_id) }
 pub fn add_seals(port: u32, file_id: u64, bits: u32) -> isize { find(port).map_or(-22, |x| x.1.add_seals(port, file_id, bits)) }
 pub fn deny_map(port: u32, file_id: u64, shared_write: bool) -> bool { find(port).map_or(false, |x| x.1.deny_map(port, file_id, shared_write)) }
+pub fn no_map(port: u32, file_id: u64) -> bool {
+    // Generated procfs files (size 0) cannot be mapped (Linux: ENODEV); procfs has no fast table entry, so ask the Serve.
+    let Some(sv) = crate::serve::get(port) else { return false };
+    if sv.info.name != "proc" { return false; }
+    match sv.file(file_id) { Some((ino, false)) => sv.fs.getattr(crate::Ino(ino)).map_or(false, |a| a.size == 0), _ => false }
+}
 pub fn memfd_name(port: u32, file_id: u64) -> Option<([u8; 32], usize)> { find(port)?.1.memfd_name(port, file_id) }
 pub fn set_memfd_name(port: u32, file_id: u64, name: &[u8]) { if let Some((_, f)) = find(port) { f.set_memfd_name(port, file_id, name); } }
 pub fn dup_open(port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> { find(port)?.1.dup_open(port, file_id, flags, pid) }

@@ -1,0 +1,133 @@
+# devtmpfs on memfs + a device-number table (FS plan lane 15)
+
+Base: `lane/fusemmap` 1d747fcf. Reference semantics: Linux `drivers/base/devtmpfs.c`, `fs/char_dev.c`
+(`cdev_map`). Goal: /dev becomes an ordinary memfs instance and a device is reached by (type, rdev) from
+ANY filesystem's node. Steps S1..S5; this file records the design parts S1 implements and what S1 did.
+
+## S1 "cdevtab" (done)
+
+`servers/vfs/src/cdev.rs`: a growable `BTreeMap<(major, minor), Cdev>` behind one spin lock replaces the
+32-slot `DYNAMIC_DEVICES`. Entries are `Builtin(Bi)` (mem, null, zero, full, random, urandom, watchdog,
+tty, console, ptmx, tty0..6, fb0, loop-control, inserted lazily on first use with today's numbers),
+`Port { port, dev_id, notify_open }` and `Pending` (declared number, driver not loaded).
+
+- `register_device*`, `unregister_device`, `dynamic_device_major/number`, `lookup_device_rdev` stay as
+  wrappers (drivers unchanged); `create_boot_chardev(path, major, minor)` declares a `Pending` number.
+  `(0, 0)` registrations get a dynamic number from 234..=254 (none exist in the tree: pipewire is 116:16).
+  A re-registration of a number or of a path replaces the old entry. getdents keeps registration order.
+- `cdev::dev_open(pid, is_blk, maj, min, flags, via)`: device cgroup check by number (replaces
+  `open_dev_identity(path)` for these nodes; the path-based /dev open runs the same check by the
+  node's number before its own permission checks and calls `dev_open_nocg`), block devices through
+  `block::dev_for_rdev`, char devices through the table. A `Pending` or missing number runs the autoload
+  hook (`cdev::set_char_autoload`) once and retries, then ENXIO. No permission check inside: the
+  filesystem that owns the node checked its mode/ACL and `nodev`.
+- The open bodies of /dev/null, zero, full, mem, random, urandom, watchdog, tty, console, ttyN, fb0,
+  ptmx, raw block nodes and port devices (incl. the VFS_OPEN notify) moved out of `handle_open`.
+- `devnode_open` (mknod nodes on f2fs, tmpfs, overlay) calls `dev_open` directly and installs the fd
+  itself (`install_dev_fd`): no re-entry into `handle_open`. devpts slaves (majors 136..143) are served
+  by the pty pool. A node on any filesystem now reaches /dev/loop-control, /dev/fb0, ttyN as well.
+- Merged with lane/fusemmap (cdevtab2): module `devnode` aliases call `create_boot_chardev(name, mode, maj, min)` at
+  boot, which is `cdev::add_pending` (one implementation; the old DEVNODE_PENDING/DEVNODES placeholders in
+  lib.rs are deleted). `Pending` entries stat/list/open like ports (`port_by_path`, `port_paths`); the open
+  goes `handle_open` -> `cdev::dev_open_nocg`, which runs the kernel `char_hook` once (`set_char_autoload`)
+  and retries. A module registering the number replaces `Pending`; `unregister_device` (`remove_port`)
+  restores it for boot-declared numbers, so the next open reloads the module. No re-entry into handle_open.
+- Not yet (later steps): node permissions from the node's own mode for /dev paths (the /dev paths still use
+  `dyn_dev_meta`/`fb_meta`/`blockdev_meta`), devtmpfs memfs (S2).
+- The `/dev/input/testdrm` debug registration (port 999, 0:0) was dropped: it never opened.
+- Tests: `cdevtest` (suite `cdev`, implies `cdev.selftest=1`): mknod of 1:3 1:5 1:7 1:8 1:9 5:0 5:1 4:2
+  29:0 13:64 226:0 10:229 10:232 10:237 and b 7:0 on /tmp (tmpfs) and /home (f2fs) opens with the same
+  result as the /dev name, null/zero/full behave, an unserved number is ENXIO; with `cdev.selftest=1` 64
+  registered port devices (`/dev/cdevself0..63`, 240:i; the old table held 32) stat as char devices with
+  their number and all list in /dev. Device cgroup by number on a tmpfs node: bpftest `enforce`.
+  The evdev server itself has 16 slots, so >32 devices cannot be made with uinput; the selftest
+  registers them directly.
+
+## Design reference (from the plan)
+
+## (a) Device dispatch by (type, rdev): `servers/vfs/src/cdev.rs` (new)
+
+**Table.** `static CDEV: RwLock<CdevTab>`; `CdevTab { by_num: BTreeMap<(u32 maj, u32 min), Cdev>,
+by_port: BTreeMap<(port, dev_id), (maj, min)> }` (growable, O(log n), read-mostly). Block devices stay in
+`block.rs` (`BDEVS`, 512) — only a lookup by rdev is added (`block::dev_for_rdev(maj, min) -> Option<u16>`,
+from the existing `path_for_rdev` logic).
+```
+struct Cdev { name: Box<str>,          // devtmpfs name relative to /dev: "input/event3", "dri/card0", "null"
+              mode: u16, uid: u32, gid: u32,   // node defaults (Linux ->devnode), from devnode_mode()
+              ops: CdevOps, devnode_decl: bool }  // devnode_decl: declared by a module `devnode` alias
+enum CdevOps { Builtin(Bi), Port { port: u32, dev_id: u32, notify_open: bool }, Pending }
+enum Bi { Mem, Null, Zero, Full, Random, Urandom, Watchdog, Tty, Console, Ptmx, Vt(u8), Fb0, LoopControl }
+```
+Builtins are inserted by `cdev::init()` with today's numbers: 1:1,3,5,7,8,9; 5:0,1,2; 4:0..6; 29:0; 10:130 (+
+watchdog0's current rdev); 10:237. pts (136-143) is NOT in the table: devpts serves it (section c).
+
+**API (replaces the DYNAMIC_DEVICES functions, same signatures kept as thin wrappers so callers in
+servers/{drm,evdev,pipewire,fuse,net}, kernel/{kvm,v4l2,init.rs,kmod/exports/{hci,fsk}.rs} do not change):**
+- `register_device_ex(path, port, dev_id, maj, min, notify)` -> `cdev::add(name_of(path), maj, min, Port{..})`;
+  replaces a `Pending` entry of the same number (today: same path). `(0,0)` is no longer accepted silently:
+  it gets a dynamic number from `cdev::alloc_dynamic()` (char majors 234..254 then 511..384, Linux ranges);
+  check `servers/pipewire` DEV_MAJOR/MINOR and give it a fixed one if still 0:0.
+- `unregister_device(port, dev_id)` -> entry back to `Pending` if `devnode_decl`, else removed.
+- `create_boot_chardev(name, mode, maj, min)` -> `cdev::add(.., Pending, devnode_decl=true)` with the alias mode.
+- `dynamic_device_major/number`, `lookup_device_rdev` -> `by_port` lookups. sysfs `/sys/dev/char`, `class/*`
+  synthesisers that iterate `DYNAMIC_DEVICES` -> `cdev::for_each(|maj, min, &Cdev|)`.
+- every add/remove calls the devtmpfs hook (b) and `sysfs_ev::emit` as today.
+
+**Open.** One entry point, path-free:
+`fn dev_open(pid, is_blk, maj, min, flags, mode, via: &NodeRef) -> Result<VnodeKind, i32>`
+1. device cgroup (`sched::bpfcg::dev_check`) by (is_blk, maj, min) — replaces `open_dev_identity(path)`;
+2. block: `block::dev_for_rdev` -> `VnodeKind::BlockDev{dev,pos}` (O_APPEND pos as today), else ENXIO;
+3. char: look up `by_num` (read lock, clone the small ops value, drop lock);
+   `Pending` or miss -> `char_autoload(maj, min)` (no lock held), retry once, still none -> ENXIO (-6);
+   `Builtin(b)` -> `builtin_open(b, pid, flags, via)` = the bodies moved verbatim out of the handle_open
+   path branches (ctty resolution of 5:0, `tty_server::vt::session_open` of 5:1/4:n, wdtdev, DevMem
+   CAP_SYS_RAWIO, ptmx: `alloc_in(inst)` with `inst` = devpts instance of `<dir of via>/pts` if one is mounted
+   there, else 0 (Linux `devpts_acquire`), loop-control);
+   `Port{..}` -> `device_open_alloc` + optional VFS_OPEN notify (the code at lib.rs ~10768 moved here).
+4. NO permission check here: the filesystem that owns the node already checked the inode's mode/ACL (memfs
+   `Serve`, f2fs) and `nodev` (memfs: EACCES). `dyn_dev_meta` survives only as `devnode_mode(maj,min)`
+   (initial mode/uid/gid of devtmpfs nodes) and for `dyn_dev_may_write` (pipewire IPC port check).
+`devnode_open(pid, is_blk, rdev, flags, mode)` (the `-(DEVNODE_BASE+..)` sites at lib.rs ~10844/10874)
+calls `dev_open` directly — no re-entry into `handle_open`, so no loop, and every node on f2fs, memfs,
+overlay, a container tmpfs or a FUSE-less bind reaches its driver.
+
+## (e) Migration — 5 fast-worker lanes (≤150 calls each), knob `devtmpfs.memfs=0|1`
+
+Knob parsed in vfs like `tmpfs.memfs` (`devtmpfs::enabled()`); `=0` keeps the RamFS /dev path; S1 is
+knob-independent.
+
+**S1 `cdevtab`** — cdev.rs table + `dev_open` + `builtin_open`; DYNAMIC_DEVICES/DEVNODES/DEVNODE_PENDING
+become wrappers over CDEV; `devnode_open` calls `dev_open` (no handle_open re-entry); the path-based general
+branch in `handle_open` and the /dev builtin branches become `name -> rdev -> dev_open` (same behaviour);
+`open_dev_identity` -> number-based. Tests: devtest (incl. `ls_dev_input`), vttest, mqtest, shmtest, chroottest
+(regress subset), `fsabi` (devnode placeholder autoload hellofs 10:230), `fusemod` (/dev/fuse autoload),
+`kvm` smoke, `drm` (drmsmoke), `udevhot`, `usbunplug`, `inotify`; NEW devtest cases: `mknod_any_fs` (mknod
+c for 1:3, 5:0, 13:64, 226:0, 10:229, 10:232 and b loop0 on tmpfs AND f2fs, open each, expect same driver
+as /dev/X), `cdev_many` (create 40 uinput devices: all get nodes/opens; was 32-slot ENOSPC),
+`devcg_by_num` (device cgroup denies a mknod'd copy too). x86 per lane; both arches at merge.
+
+**S2 `devtmpfs-memfs`** — memfs `k_mknod/k_remove/kmade/fixed_ino` + `mount_at`; devtmpfs.rs (init,
+population, DEVQ/settle, block hooks); `dev_special` in `should_lookup_ramfs` behind the knob; stdin/out/err/fd
+symlinks + any /proc/self/fd reopen fix; `mount -t devtmpfs` unchanged. Knob default 0; run the whole lane
+test set with `--cmdline devtmpfs.memfs=1`. NEW devtest cases: `dev_chmod_persists`, `dev_user_mknod_kept`
+(user node with a registered name survives unregister), `dev_kmade_removed_after_chmod` (Linux rule),
+`dev_subdir_gc` (last input node removed -> `/dev/input` gone only if kernel-made and empty),
+`dev_hotplug_settle` (open right after the uinput create returns), `ttyname_console`, `ttyname_vt`,
+`stdin_pipe_symlink`, `bash_procsubst`, `dev_mounts_line`. Plus: ptys (`vttest`, `script -c tty`), `shmtest`,
+`mqtest`, `chroottest`, `mnt`, `ns`, `podsmoke`, `flatpak`, `fsabi`, `fusemod`, `usbunplug`, `drm`, `inotify`
+(`/dev/input` watch sees IN_CREATE on hotplug), `stdev`.
+
+**S3 `devtmpfs-on`** — default `devtmpfs.memfs=1`; full regress both arches (queue), desktop boot (COSMIC
+login: libinput + DRM + PipeWire), Firefox sandbox (`/dev` broker paths), `podbridge`/`podpasta`, KVM suites;
+real laptop (USB hid hotplug, Wi-Fi, i915) and Pi (V3D, brcmf) via device-update. Perf gate (perf-parity
+goal): `open+close /dev/null` and `stat /dev/dri/card0` loops (devtest `bench`) ≤1.3x of S1, else add a
+`/dev` negative/positive dcache in `Serve` before merge.
+
+**S4 `devtmpfs-rm`** — delete the `=0` path: RAMFS /dev rows, RAMFS_DIRS /dev rows, `devfs_*`, `dev_node_rdev`,
+/dev stat/access/getdents specials (~19150-19190, 18983), `lookup_device_rdev` path users, `block::lookup_dev_node`
+path users, PSEUDO_MOUNTS /dev row; knob becomes accepted-and-ignored. Gate: `grep -c '"/dev' lib.rs` down from
+~320 to the special-mount + fd-path report sites; full regress both arches.
+
+**S5 (optional) `devorigin`** — record the opening node (dev, ino, path) in the OFD for device fds; fstat and
+/proc/self/fd readlink use it (removes the fixed_ino trick and the mknod'd-console deviation).
+
