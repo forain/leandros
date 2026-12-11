@@ -32,6 +32,9 @@ pub trait SuperOps {
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr>;
     /// Inode release; FUSE FORGET batching.
     fn evict(&self, _ino: Ino, _nlookup: u64) {}
+    /// The kernel created the `Serve` of this mount (a `fscore::serve::Serve` behind `Any`). Filesystems that call
+    /// back into it (invalidation, seeding) keep it; the default ignores it.
+    fn bind_serve(&self, _serve: alloc::sync::Weak<dyn core::any::Any + Send + Sync>) {}
     fn drop_caches(&self, _level: u32) {}
     /// `echo 2 > /proc/sys/vm/drop_caches`: forget the filesystem's own private metadata / block caches
     /// (the page cache and the generic dentry/inode caches are the kernel's). Default: nothing.

@@ -11,6 +11,15 @@ use fscore::*;
 
 use crate::abi::*;
 
+/// Superblock handle -> the kernel's `Serve` of the mount (a `fscore::serve::Serve` behind `Any`):
+/// what the `kapi_serve_*` callbacks of a module resolve.
+static BOUND: spin::Mutex<Vec<(usize, alloc::sync::Weak<dyn Any + Send + Sync>)>> = spin::Mutex::new(Vec::new());
+
+/// The live mount's `Serve` for module superblock `sb` (downcast it to `fscore::serve::Serve`).
+pub fn bound_serve(sb: usize) -> Option<Arc<dyn Any + Send + Sync>> {
+    BOUND.lock().iter().find(|b| b.0 == sb).and_then(|b| b.1.upgrade())
+}
+
 pub struct ModFs {
     ops: KFsOps,
     sb: usize,
@@ -56,7 +65,10 @@ impl ModFs {
 }
 
 impl Drop for ModFs {
-    fn drop(&mut self) { if let Some(f) = self.ops.kill_sb { f(self.sb); } }
+    fn drop(&mut self) {
+        BOUND.lock().retain(|b| b.0 != self.sb);
+        if let Some(f) = self.ops.kill_sb { f(self.sb); }
+    }
 }
 
 #[inline]
@@ -105,9 +117,40 @@ impl SuperOps for ModFs {
     fn atomic_trunc(&self) -> bool { self.flags & KFSI_ATOMIC_TRUNC != 0 }
     fn has_ioctl(&self) -> bool { self.flags & KFSI_HAS_IOCTL != 0 }
     fn shutdown(&self) { if let Some(f) = self.ops.shutdown { f(self.sb) } }
+    fn bind_serve(&self, serve: alloc::sync::Weak<dyn Any + Send + Sync>) {
+        let mut g = BOUND.lock();
+        g.retain(|b| b.0 != self.sb);
+        g.push((self.sb, serve));
+    }
 }
 
 impl InodeOps for ModFs {
+    fn getattr_ttl(&self, ino: Ino) -> R<(Attr, u64)> {
+        let Some(f) = self.ops.getattr_ttl else { return self.getattr(ino).map(|a| (a, TTL_FOREVER)) };
+        let (mut a, mut ttl) = (Attr::default(), TTL_FOREVER);
+        match f(self.sb, ino.0, &mut a, &mut ttl) { 0 => Ok((a, ttl)), r => Err(e(r)) }
+    }
+    fn lookup2(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Lookup> {
+        let Some(f) = self.ops.lookup2 else {
+            return match self.lookup(dir, name, cx) { Ok(x) => Ok(Lookup::Pos(x)), Err(x) if x == ENOENT => Ok(Lookup::Neg(None)), Err(x) => Err(x) };
+        };
+        let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
+        let mut n = KNegTtl::default();
+        match f(self.sb, dir.0, name.as_ptr(), name.len(), cx, o.as_mut_ptr(), &mut n) {
+            0 => Ok(Lookup::Pos(unsafe { o.assume_init() })),
+            1 => Ok(Lookup::Neg(if n.has_ttl != 0 { Some(n.ttl_ns) } else { None })),
+            r => Err(e(r)),
+        }
+    }
+    fn create_open(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
+        let Some(f) = self.ops.create_open else { return self.create(dir, name, NewNode::Reg, mode, cx).map(|x| (x, None)) };
+        let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
+        let mut c = KCreateOpen::default();
+        match f(self.sb, dir.0, name.as_ptr(), name.len(), mode, flags, cx, o.as_mut_ptr(), &mut c) {
+            0 => Ok((unsafe { o.assume_init() }, if c.has_open != 0 { Some((Fh(c.fh), OpenFlags(c.open_flags))) } else { None })),
+            r => Err(e(r)),
+        }
+    }
     fn lookup(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
         let f = self.ops.lookup.ok_or(ENOENT)?;
         let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
@@ -210,6 +253,38 @@ impl FileOps for ModFs {
         let f = self.ops.write_file.ok_or(EROFS)?;
         match f(self.sb, ino.0, fh.0, off, src, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
     }
+    fn ioctl(&self, ino: Ino, fh: Fh, cmd: u32, arg: &mut IoctlArg) -> R<i64> {
+        let f = self.ops.ioctl.ok_or(ENOTTY)?;
+        let len = arg.data.len();
+        let cap = len.max(4096).min(1 << 20);
+        arg.data.resize(cap, 0);
+        let mut k = KIoctlArg { data: arg.data.as_mut_ptr(), len, cap, user: arg.user, pid: arg.pid, _pad: 0 };
+        let r = f(self.sb, ino.0, fh.0, cmd, &mut k);
+        arg.data.truncate(k.len.min(cap));
+        if r >= 0 { Ok(r) } else { Err(Errno((-r) as i32)) }
+    }
+    fn poll(&self, ino: Ino, fh: Fh, ev: u32) -> R<u32> {
+        match self.ops.poll {
+            None => Ok(ev & (POLLIN | POLLOUT)),
+            Some(f) => match f(self.sb, ino.0, fh.0, ev) { r if r >= 0 => Ok(r as u32), r => Err(Errno((-r) as i32)) },
+        }
+    }
+    fn seek_data_hole(&self, ino: Ino, fh: Fh, off: u64, whence: u32, size: u64, cx: &Cx) -> R<u64> {
+        let Some(f) = self.ops.seek_data_hole else {
+            if off >= size { return Err(ENXIO); }
+            return Ok(if whence == 3 { off } else { size });
+        };
+        let mut o = 0u64;
+        match f(self.sb, ino.0, fh.0, off, whence, size, cx, &mut o) { 0 => Ok(o), r => Err(e(r)) }
+    }
+    fn read_direct(&self, ino: Ino, fh: Fh, off: u64, dst: &mut [u8]) -> R<usize> {
+        let f = self.ops.read_direct.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, ino.0, fh.0, off, dst.as_mut_ptr(), dst.len()) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
+    }
+    fn write_direct(&self, ino: Ino, fh: Fh, off: u64, src: &[u8]) -> R<usize> {
+        let f = self.ops.write_direct.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, ino.0, fh.0, off, src.as_ptr(), src.len()) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
+    }
     fn write_append(&self, ino: Ino, fh: Fh, src: *const u8, len: usize, cx: &Cx) -> R<(usize, u64)> {
         let f = self.ops.write_append.ok_or(EOPNOTSUPP)?;
         let mut off = 0u64;
@@ -218,6 +293,11 @@ impl FileOps for ModFs {
 }
 
 impl AddressSpaceOps for ModFs {
+    fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
+        let f = self.ops.writepages.ok_or(EOPNOTSUPP)?;
+        let v: Vec<KDirtyPage> = pages.iter().map(|p| KDirtyPage { pgoff: p.pgoff, frame_va: p.frame_va, len: p.len, _pad: 0 }).collect();
+        match f(self.sb, ino.0, v.as_ptr(), v.len()) { 0 => Ok(()), r => Err(e(r)) }
+    }
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
         let f = self.ops.read_run.ok_or(EOPNOTSUPP)?;
         match f(self.sb, ino.0, off, buf.as_mut_ptr(), buf.len()) {

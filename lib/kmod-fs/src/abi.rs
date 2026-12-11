@@ -199,7 +199,47 @@ kfs_ops! {
     write_file: fn(usize, u64, u64, u64, *const u8, usize, *const Cx) -> i64;
     /// (sb, ino, fh, src, len, cx, offset out) -> bytes or -errno.
     write_append: fn(usize, u64, u64, *const u8, usize, *const Cx, *mut u64) -> i64;
+
+    // ---- ABI v3: handle, poll, ioctl, direct I/O, TTL slots (lane fusekapi) ----
+    /// (sb, dir, name, nlen, mode, open flags, cx, entry out, ret) -> 0 or -errno; `ret` is a `KCreateOpen`.
+    create_open: fn(usize, u64, *const u8, usize, u32, u32, *const Cx, *mut Entry, *mut KCreateOpen) -> i32;
+    /// (sb, ino, fh, events) -> ready events (>= 0) or -errno.
+    poll: fn(usize, u64, u64, u32) -> i64;
+    /// (sb, ino, fh, cmd, arg) -> result (>= 0) or -errno. See `KIoctlArg`.
+    ioctl: fn(usize, u64, u64, u32, *mut KIoctlArg) -> i64;
+    /// (sb, ino, fh, off, whence, size, cx, out) -> 0 or -errno.
+    seek_data_hole: fn(usize, u64, u64, u64, u32, u64, *const Cx, *mut u64) -> i32;
+    /// (sb, ino, fh, off, dst, len) -> bytes or -errno (kernel memory).
+    read_direct: fn(usize, u64, u64, u64, *mut u8, usize) -> i64;
+    /// (sb, ino, fh, off, src, len) -> bytes or -errno (kernel memory).
+    write_direct: fn(usize, u64, u64, u64, *const u8, usize) -> i64;
+    /// (sb, ino, pages, npages) -> 0 or -errno.
+    writepages: fn(usize, u64, *const KDirtyPage, usize) -> i32;
+    /// (sb, ino, attr out, ttl ns out) -> 0 or -errno.
+    getattr_ttl: fn(usize, u64, *mut Attr, *mut u64) -> i32;
+    /// (sb, dir, name, nlen, cx, entry out, neg out) -> 0 positive (entry set), 1 negative (`neg` set), -errno.
+    lookup2: fn(usize, u64, *const u8, usize, *const Cx, *mut Entry, *mut KNegTtl) -> i32;
 }
+
+/// `create_open` answer: `has_open` says whether the filesystem opened the file as part of the create.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KCreateOpen { pub fh: u64, pub open_flags: u32, pub has_open: u32 }
+
+/// `ioctl` argument: `data[..len]` is the caller's copy, the module may rewrite it and set `len <= cap`
+/// (the kernel hands the reply buffer back to the caller). `user` is the caller's raw argument.
+#[repr(C)]
+pub struct KIoctlArg { pub data: *mut u8, pub len: usize, pub cap: usize, pub user: u64, pub pid: u32, pub _pad: u32 }
+
+/// `fscore::DirtyPage` as plain data (`frame_va` is a kernel virtual address of the page).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KDirtyPage { pub pgoff: u64, pub frame_va: usize, pub len: u32, pub _pad: u32 }
+
+/// Negative `lookup2` answer: `has_ttl` 0 means no TTL given.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KNegTtl { pub ttl_ns: u64, pub has_ttl: u32, pub _pad: u32 }
 
 // ── module -> kernel (kapi_*) ────────────────────────────────────────────────────────────────
 
@@ -228,5 +268,138 @@ pub mod sys_fs {
         pub fn kapi_blk_info(dev: u64, out: *mut KBlkInfo) -> i32;
         /// Free physical memory in bytes.
         pub fn kapi_free_bytes() -> u64;
+    }
+}
+
+// ── kernel services for any file-system module (lane fusekapi) ───────────────────────────────
+
+/// A dirty page taken for writeback (`fscore::filemap::WbPage` as plain data).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KWbPage { pub key: u64, pub pgoff: u64, pub phys: usize, pub seq: u32, pub mapped: u32 }
+
+/// The kernel page cache as a table (`kapi_kstore_ops`): what `fscore::filemap::PageStore` needs.
+/// Add-only, size-prefixed. Booleans are u32. `pin_run` returns n > 0 (hit of n frames), 0 (miss),
+/// -1 (busy). Everything is callable from any context the in-kernel `KSTORE` is.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KStoreOps {
+    pub size: u32,
+    pub _pad: u32,
+    pub read_cache_enabled: extern "C" fn() -> u32,
+    /// 1 and `*out` set when the file is tracked.
+    pub file_size: extern "C" fn(u64, *mut u64) -> u32,
+    pub set_size: extern "C" fn(u64, u64),
+    pub pin_run: extern "C" fn(u64, u64, *mut usize, usize) -> i64,
+    pub unpin: extern "C" fn(*const usize, usize),
+    pub page_ptr: extern "C" fn(usize) -> *mut u8,
+    pub ra_window: extern "C" fn(u64, u64, usize, usize) -> usize,
+    pub ra_window_read: extern "C" fn(u64, u64, usize, usize) -> usize,
+    pub make_room: extern "C" fn(usize, u32) -> u32,
+    /// (key, pg, want, token out, n out) -> 1 when a fill was begun.
+    pub begin_fill: extern "C" fn(u64, u64, usize, *mut u32, *mut usize) -> u32,
+    /// (n, base out) -> pages got (0: none).
+    pub alloc_run: extern "C" fn(usize, *mut usize) -> usize,
+    pub free_run: extern "C" fn(usize, usize),
+    /// (key, token, pg, frames, nframes, valid) -> pages published.
+    pub end_fill: extern "C" fn(u64, u32, u64, *const usize, usize, usize) -> usize,
+    pub abort_fill: extern "C" fn(u64, u32, u64, usize),
+    pub truncate: extern "C" fn(u64, u64),
+    pub extend: extern "C" fn(u64, u64, u64),
+    pub note_size: extern "C" fn(u64, u64),
+    pub update_cached: extern "C" fn(u64, u64, *const u8, usize),
+    pub mark_dirty: extern "C" fn(u64, u64, usize) -> u32,
+    /// (lo, hi, mapped, max, out, cap) -> count written (<= min(max, cap)).
+    pub take_dirty: extern "C" fn(u64, u64, u32, usize, *mut KWbPage, usize) -> usize,
+    pub still_dirty: extern "C" fn(u64, u64, usize) -> u32,
+    pub mkclean: extern "C" fn(*const KWbPage, usize),
+    pub writeback_done: extern "C" fn(*const KWbPage, u32),
+    pub dirty_pages: extern "C" fn() -> usize,
+    pub dirty_in: extern "C" fn(u64, u64) -> usize,
+    pub invalidate_range: extern "C" fn(u64, u64, u64),
+    pub invalidate_clean_range: extern "C" fn(u64, u64, u64),
+    pub dirty_limit: extern "C" fn() -> usize,
+    pub drop_file: extern "C" fn(u64),
+    pub wait: extern "C" fn(),
+    /// `sched::uaccess::copy_raw`: bytes NOT copied (user or kernel on either side).
+    pub copy_raw: extern "C" fn(*mut u8, *const u8, usize) -> usize,
+    pub flush: extern "C" fn(*mut u8, usize),
+    pub critical: extern "C" fn(u32),
+}
+
+/// Character-device operations a module serves (`kapi_chrdev_register`). `open_id` is the kernel's
+/// identity of one open file description. `open` runs once per `open_id`, `close` once when the last
+/// descriptor of it is gone. The device is busy (rmmod EBUSY) while any `open_id` is open.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KChrOps {
+    pub size: u32,
+    pub _pad: u32,
+    /// (ctx, open_id, pid) -> 0 or -errno.
+    pub open: Option<extern "C" fn(usize, u32, u32) -> i32>,
+    /// (ctx, open_id, user buf, count) -> bytes or -errno (-EAGAIN = nothing yet).
+    pub read: Option<extern "C" fn(usize, u32, *mut u8, usize) -> i64>,
+    /// (ctx, open_id, user buf, count, pid) -> bytes or -errno.
+    pub write: Option<extern "C" fn(usize, u32, *const u8, usize, u32) -> i64>,
+    /// (ctx, open_id, seq out) -> POLL* mask. `seq` changes when the state may have (poll re-arm token).
+    pub poll: Option<extern "C" fn(usize, u32, *mut u64) -> u32>,
+    /// (ctx, open_id)
+    pub close: Option<extern "C" fn(usize, u32)>,
+}
+
+/// `kapi_fd_chrdev` answer: the module that serves the descriptor's device.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KChrFd { pub open_id: u32, pub _pad: u32, pub ctx: usize }
+
+pub type KstoreOpsFn = unsafe extern "C" fn() -> *const KStoreOps;
+pub type CopyRawFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> usize;
+pub type PollWakeFn = unsafe extern "C" fn();
+pub type PollPrepareFn = unsafe extern "C" fn(u64);
+pub type HasSignalFn = unsafe extern "C" fn() -> u32;
+pub type CredOfFn = unsafe extern "C" fn(u32, *mut xattr::Cred, usize) -> i32;
+pub type ChrdevRegisterFn = unsafe extern "C" fn(kmod_abi::KmodId, u32, u32, *const u8, usize, *const KChrOps, usize) -> i64;
+pub type ChrdevUnregisterFn = unsafe extern "C" fn(i64) -> i32;
+pub type FdChrdevFn = unsafe extern "C" fn(i32, i64, *mut KChrFd) -> i32;
+
+pub mod sys_fsk {
+    use super::*;
+    extern "C" {
+        /// The kernel's page cache table. Never null; valid forever.
+        pub fn kapi_kstore_ops() -> *const KStoreOps;
+        /// Copy between user and kernel memory (either side may fault): the bytes NOT copied.
+        pub fn kapi_copy_raw(dst: *mut u8, src: *const u8, len: usize) -> usize;
+        /// Wake every poller (`sched::wake_poll`).
+        pub fn kapi_poll_wake();
+        /// `block_on_poll_*`: prepare (deadline in `kapi_monotonic_ns` units, 0 = none), then commit
+        /// (sleep until woken or the deadline) or cancel. Only from a thread that may sleep.
+        pub fn kapi_poll_prepare_until(deadline_ns: u64);
+        pub fn kapi_poll_commit();
+        pub fn kapi_poll_cancel();
+        /// 1 when the current task has a deliverable signal.
+        pub fn kapi_has_signal() -> u32;
+        /// Credentials of `pid` (`vfs_server::cred_of`). `size` = `size_of::<xattr::Cred>()` of the
+        /// caller's build; -22 on a mismatch.
+        pub fn kapi_cred_of(pid: u32, out: *mut xattr::Cred, size: usize) -> i32;
+        /// Serve a character device `/dev/<name>` (major, minor). Returns a handle (> 0) or -errno
+        /// (-17 taken, -22 bad name/table, -19 module not running). `ctx` is passed to every op.
+        pub fn kapi_chrdev_register(owner: kmod_abi::KmodId, major: u32, minor: u32, name: *const u8, nlen: usize, ops: *const KChrOps, ctx: usize) -> i64;
+        /// 0, or -16 (EBUSY) while an open file description of the device is live, -2 unknown handle.
+        pub fn kapi_chrdev_unregister(handle: i64) -> i32;
+        /// Resolve descriptor `fd` of the calling task: -9 not an fd, -22 not a device of `handle`.
+        pub fn kapi_fd_chrdev(fd: i32, handle: i64, out: *mut KChrFd) -> i32;
+        /// Serve-side callbacks (`fscore::serve::Serve` of the mount whose superblock handle is `sb`).
+        /// -19 when `sb` has no live mount (not mounted yet, or unmounted).
+        pub fn kapi_serve_bump_ns_gen(sb: usize) -> i32;
+        pub fn kapi_serve_inval_entry(sb: usize, parent: u64, name: *const u8, nlen: usize) -> i32;
+        pub fn kapi_serve_inval_inode(sb: usize, ino: u64, off: u64, len: u64) -> i32;
+        pub fn kapi_serve_drop_inode(sb: usize, ino: u64) -> i32;
+        pub fn kapi_serve_seed(sb: usize, dir: u64, name: *const u8, nlen: usize, ent: *const Entry) -> i32;
+        /// (sb, ino, seed or null, attr out, gen out) -> 0 or -errno.
+        pub fn kapi_serve_iview(sb: usize, ino: u64, seed: *const Entry, attr: *mut Attr, gen: *mut u32) -> i32;
+        /// (sb, ino, fh, src, len, cx, written out, offset out) -> 0 or -errno.
+        pub fn kapi_serve_append_write(sb: usize, ino: u64, fh: u64, src: *const u8, len: usize, cx: *const Cx, n: *mut usize, off: *mut u64) -> i32;
+        /// (sb, ino, cred, cx, now_ns) -> 0 or -errno.
+        pub fn kapi_serve_kill_priv_at(sb: usize, ino: u64, cred: *const xattr::Cred, cx: *const Cx, now_ns: u64) -> i32;
     }
 }

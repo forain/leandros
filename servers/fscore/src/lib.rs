@@ -14,8 +14,7 @@ pub mod acl;
 pub mod dio;
 pub mod errno;
 pub mod fast;
-#[cfg(feature = "kernel")]
-pub mod filemap;
+pub mod filemap; // plain data + the PageStore trait: a module builds it too (lane fusekapi)
 #[cfg(feature = "kernel")]
 pub mod memstore;
 pub mod mountapi;

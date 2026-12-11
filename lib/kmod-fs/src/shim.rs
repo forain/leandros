@@ -138,6 +138,48 @@ extern "C" fn t_write_append(sb: usize, ino: u64, fh: u64, src: *const u8, len: 
     match fs(sb).write_append(Ino(ino), Fh(fh), src, len, unsafe { &*cx }) { Ok((n, o)) => { unsafe { *off = o; } n as i64 } Err(e) => -(e.0 as i64) }
 }
 
+extern "C" fn t_create_open(sb: usize, dir: u64, name: *const u8, nlen: usize, mode: u32, flags: u32, cx: *const Cx, out: *mut Entry, ret: *mut KCreateOpen) -> i32 {
+    rv(fs(sb).create_open(Ino(dir), bytes(name, nlen), mode, flags, unsafe { &*cx }), |(en, o)| unsafe {
+        *out = en;
+        *ret = match o { Some((h, f)) => KCreateOpen { fh: h.0, open_flags: f.0, has_open: 1 }, None => KCreateOpen::default() };
+    })
+}
+extern "C" fn t_poll(sb: usize, ino: u64, fh: u64, ev: u32) -> i64 { match fs(sb).poll(Ino(ino), Fh(fh), ev) { Ok(m) => m as i64, Err(e) => -(e.0 as i64) } }
+extern "C" fn t_ioctl(sb: usize, ino: u64, fh: u64, cmd: u32, a: *mut KIoctlArg) -> i64 {
+    let k = unsafe { &mut *a };
+    let mut arg = IoctlArg { data: bytes(k.data, k.len).to_vec(), user: k.user, pid: k.pid };
+    let r = fs(sb).ioctl(Ino(ino), Fh(fh), cmd, &mut arg);
+    let n = arg.data.len().min(k.cap);
+    if n != 0 { unsafe { core::ptr::copy_nonoverlapping(arg.data.as_ptr(), k.data, n); } }
+    k.len = n;
+    match r { Ok(v) => v, Err(e) => -(e.0 as i64) }
+}
+extern "C" fn t_seek_data_hole(sb: usize, ino: u64, fh: u64, off: u64, whence: u32, size: u64, cx: *const Cx, out: *mut u64) -> i32 {
+    rv(fs(sb).seek_data_hole(Ino(ino), Fh(fh), off, whence, size, unsafe { &*cx }), |v| unsafe { *out = v })
+}
+extern "C" fn t_read_direct(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8, len: usize) -> i64 {
+    let b = if len == 0 { &mut [][..] } else { unsafe { core::slice::from_raw_parts_mut(dst, len) } };
+    match fs(sb).read_direct(Ino(ino), Fh(fh), off, b) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
+}
+extern "C" fn t_write_direct(sb: usize, ino: u64, fh: u64, off: u64, src: *const u8, len: usize) -> i64 {
+    match fs(sb).write_direct(Ino(ino), Fh(fh), off, bytes(src, len)) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
+}
+extern "C" fn t_writepages(sb: usize, ino: u64, p: *const KDirtyPage, n: usize) -> i32 {
+    let ks: &[KDirtyPage] = if n == 0 { &[] } else { unsafe { core::slice::from_raw_parts(p, n) } };
+    let v: Vec<DirtyPage> = ks.iter().map(|k| DirtyPage { pgoff: k.pgoff, frame_va: k.frame_va, len: k.len }).collect();
+    rv(fs(sb).writepages(Ino(ino), &v), |_| ())
+}
+extern "C" fn t_getattr_ttl(sb: usize, ino: u64, a: *mut Attr, ttl: *mut u64) -> i32 {
+    rv(fs(sb).getattr_ttl(Ino(ino)), |(x, t)| unsafe { *a = x; *ttl = t })
+}
+extern "C" fn t_lookup2(sb: usize, dir: u64, name: *const u8, nlen: usize, cx: *const Cx, out: *mut Entry, neg: *mut KNegTtl) -> i32 {
+    match fs(sb).lookup2(Ino(dir), bytes(name, nlen), unsafe { &*cx }) {
+        Ok(Lookup::Pos(e)) => { unsafe { *out = e; } 0 }
+        Ok(Lookup::Neg(t)) => { unsafe { *neg = KNegTtl { ttl_ns: t.unwrap_or(0), has_ttl: t.is_some() as u32, _pad: 0 }; } 1 }
+        Err(e) => -e.0,
+    }
+}
+
 /// The ops table of every module superblock.
 pub static OPS: KFsOps = KFsOps {
     kill_sb: Some(t_kill_sb), info: Some(t_info), root: Some(t_root), statfs: Some(t_statfs), sync_fs: Some(t_sync_fs),
@@ -149,6 +191,9 @@ pub static OPS: KFsOps = KFsOps {
     shutdown: Some(t_shutdown), setattr: Some(t_setattr), create: Some(t_create), link: Some(t_link), unlink: Some(t_unlink),
     rename: Some(t_rename), xattr_set: Some(t_xattr_set), xattr_remove: Some(t_xattr_remove), fallocate: Some(t_fallocate),
     remote_access: Some(t_remote_access), read_file: Some(t_read_file), write_file: Some(t_write_file), write_append: Some(t_write_append),
+    create_open: Some(t_create_open), poll: Some(t_poll), ioctl: Some(t_ioctl), seek_data_hole: Some(t_seek_data_hole),
+    read_direct: Some(t_read_direct), write_direct: Some(t_write_direct), writepages: Some(t_writepages),
+    getattr_ttl: Some(t_getattr_ttl), lookup2: Some(t_lookup2),
     ..KFsOps::EMPTY
 };
 
