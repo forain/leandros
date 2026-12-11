@@ -16383,7 +16383,7 @@ fn devfs_drop(t: &mut DevfsNames, path: &[u8]) {
 /// Names a devfs rename/link/unlink concerns: a single-component /dev name
 /// that is a built-in node or an alias. `None` when the path is not devfs's.
 fn devfs_owns(path: &[u8]) -> bool {
-    if !devfs_leaf(path) { return false; }
+    if devtmpfs::on() || !devfs_leaf(path) { return false; }
     let t = DEVFS_NAMES.lock();
     devfs_target(&t, path).is_some() || t.gone.iter().any(|n| n.as_slice() == path)
 }
