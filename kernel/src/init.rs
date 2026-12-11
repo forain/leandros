@@ -77,6 +77,9 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     crate::syscall::init_exit_teardown();
 
     // ── In-Kernel Servers ──────────────────────────────────────────────────
+    if crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "cdev.selftest=1")) {
+        vfs_server::cdev::selftest_register(64);
+    }
     if let Some(vfs_port) = vfs_server::init(0) {
         crate::syscall::set_vfs_server_port(vfs_port);
         serial_print_str("[INIT] VFS server port: ");
