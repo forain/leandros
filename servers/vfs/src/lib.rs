@@ -57,6 +57,7 @@ pub mod sysdrm;
 pub mod sysv4l;
 pub mod cgroupfs;
 pub mod cdev;
+pub mod devtmpfs;
 
 /// Open file descriptions (see the module docs): what epoll keys by.
 pub mod ofd;
@@ -2619,7 +2620,7 @@ fn reg() -> &'static fscore::Registry {
         for (i, root) in TMPFS_ROOTS.iter().enumerate() {
             REG.add(root, 0, "tmpfs", Some(tmpfs_root_dev(i)), 0);
         }
-        for (p, ty) in PSEUDO_MOUNTS { REG.add(p, 0, ty, None, 0); }
+        for (p, ty) in PSEUDO_MOUNTS { if *p == b"/dev" && devtmpfs::enabled() { continue; } REG.add(p, 0, ty, None, 0); }
     });
     &REG
 }
@@ -2693,6 +2694,8 @@ fn fill_stat_dev(stat_ptr: usize, src: DevSrc, path: &[u8], fd_dev: Option<u64>)
 /// `st_dev` of a path the VFS serves itself: a tmpfs namespace (unless a server mount sits
 /// inside it), a hidden superblock's backing tree, or a pseudo filesystem.
 fn stat_dev_of_path(path: &[u8]) -> Option<u64> {
+    // /dev is a memfs instance (a served mount): its anonymous device, whichever node is asked.
+    if devtmpfs::on() && path.starts_with(b"/dev/") && !dev_special(path) { return reg().route(path).map(|r| r.dev); }
     if !mounted_inside_tmpfs(path) {
         if let Some(d) = tmpfs_dev_of(path) { return Some(d); }
     }
@@ -5590,7 +5593,7 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
     let path = strip_trailing_slash(&raw[..rlen]);
     // devfs: a renamed/linked/removed static /dev node is addressed by its
     // canonical name from here on (rename/unlink/link see the raw names).
-    if !matches!(msg.tag, VFS_RENAME | VFS_UNLINK | VFS_LINK) && path.starts_with(b"/dev/") {
+    if !matches!(msg.tag, VFS_RENAME | VFS_UNLINK | VFS_LINK) && path.starts_with(b"/dev/") && !devtmpfs::on() {
         if let Some(c) = devfs_canon(path) {
             *buf = c;
             buf.push(0);
@@ -5663,6 +5666,7 @@ pub(crate) fn handle_close_all_pub(pid: u32) -> Message { handle_close_all(pid) 
 /// `handle` for a caller that is already canonical (no tgid mapping): the
 /// overlay's pseudo-pids are not scheduler tasks, so `tgid_of` must not see them.
 pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
+    if devtmpfs::on() && devtmpfs::pending() { devtmpfs::settle(); }
     // Symlink resolution happens here, once, for every path-taking operation —
     // rather than in each of the fifteen handlers that would otherwise each
     // need their own copy of the walk. The rewritten paths live in this
@@ -6361,8 +6365,22 @@ fn etc_on_disk(path: &[u8]) -> bool {
         && find_mount_port(path).is_some()
 }
 
+/// `/dev/pts`, `/dev/shm`, `/dev/mqueue`, `/dev/.devpts` (whole-component prefixes): the paths the VFS still
+/// serves itself while /dev is a memfs instance.
+fn dev_special(path: &[u8]) -> bool {
+    let Some(rest) = path.strip_prefix(b"/dev/".as_slice()) else { return false };
+    let first = rest.split(|&c| c == b'/').next().unwrap_or(b"");
+    matches!(first, b"pts" | b"shm" | b"mqueue" | b".devpts")
+}
+
 fn should_lookup_ramfs<'a>(path: &'a [u8]) -> Option<&'a [u8]> {
     if etc_on_disk(path) { return None; }
+    // /dev as a memfs instance (devtmpfs.memfs=1): only the intercepted subtrees stay here, the rest is the mount's.
+    let dev_mem = devtmpfs::on() && (path == b"/dev" || path.starts_with(b"/dev/"));
+    if dev_mem {
+        devtmpfs::settle_if_pending();
+        return if dev_special(path) { Some(path) } else { None };
+    }
     if path.starts_with(b"/dev/") || path.starts_with(b"/proc/")
        || path.starts_with(b"/tmp/") || path.starts_with(b"/etc/")
        || path == b"/dev" || path == b"/proc" || path == b"/tmp" || path == b"/etc"
@@ -8209,6 +8227,7 @@ pub(crate) fn ns0_snapshot() -> Vec<mnt::Mnt> {
     if !have_root { raw.insert(0, (b"/".to_vec(), b"/".to_vec(), "rootfs", b"rootfs".to_vec(), mnt::MNT_RELATIME)); }
     for r in TMPFS_ROOTS.iter() { raw.push((r.to_vec(), r.to_vec(), "tmpfs", b"tmpfs".to_vec(), mnt::MNT_RELATIME)); }
     for (p, fs) in [(&b"/proc"[..], "proc"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts")] {
+        if p == b"/dev" && devtmpfs::enabled() { continue; }
         raw.push((p.to_vec(), p.to_vec(), fs, fs.as_bytes().to_vec(), mnt::MNT_RELATIME));
     }
     let mut nssb: Vec<(Vec<u8>, mnt::SbId)> = Vec::new();
@@ -18367,7 +18386,9 @@ fn handle_access(pid: u32, path_ptr: usize, amode: u32, eaccess: bool) -> Messag
     // Synthesized block device nodes live under the root mount's prefix but
     // not on it: answer from the mode stat reports (see blockdev_meta).
     // The same goes for the registered character devices and /dev/fb0.
-    let dev_meta = if let Some(dev) = block::lookup_dev_node(raw) {
+    let dev_meta = if devtmpfs::on() && raw.starts_with(b"/dev") && !dev_special(raw) {
+        None // a memfs node: the mount answers (its mode, chmod included)
+    } else if let Some(dev) = block::lookup_dev_node(raw) {
         Some(blockdev_meta(dev))
     } else if raw == b"/dev/fb0" {
         Some(fb_meta())
@@ -18395,7 +18416,7 @@ fn handle_access(pid: u32, path_ptr: usize, amode: u32, eaccess: bool) -> Messag
     // root volume: proxying answered its ENOENT, so access("/dev/dri", F_OK)
     // failed (glib g_file_test EXISTS) and flatpak never emitted its /dev/dri
     // bind for a --device=dri app. The kernel's stat-based fallback answers.
-    if raw.starts_with(b"/dev/") && RAMFS_DIRS.iter().any(|&d| d == raw) { return err_reply(-38); }
+    if raw.starts_with(b"/dev/") && !devtmpfs::on() && RAMFS_DIRS.iter().any(|&d| d == raw) { return err_reply(-38); }
     if let Some(port) = find_mount_port(raw) {
         return xattr_proxy(port, VFS_ACCESS, path_ptr as u64, amode as u64, eaccess as u64, 0, 0);
     }
