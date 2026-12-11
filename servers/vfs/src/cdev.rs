@@ -90,6 +90,8 @@ pub fn add_port(path: &'static str, port: u32, dev_id: u32, major: u32, minor: u
     if let Some(k) = stale { t.by_num.remove(&k); }
     let seq = t.next_seq; t.next_seq += 1;
     t.by_num.insert((maj, min), Cdev { path, ops: Ops::Port { port, dev_id, notify_open }, seq });
+    drop(t);
+    crate::devtmpfs::changed();
 }
 
 /// Remove the port-backed device `(port, dev_id)`. Returns whether one was removed.
@@ -106,6 +108,8 @@ pub fn remove_port(port: u32, dev_id: u32) -> bool {
                 let seq = t.next_seq; t.next_seq += 1;
                 t.by_num.insert((ma, mi), Cdev { path, ops: Ops::Pending, seq });
             }
+            drop(t);
+            crate::devtmpfs::changed();
             true
         }
         None => false,
@@ -120,6 +124,8 @@ pub fn add_pending(path: &'static str, major: u32, minor: u32) -> i32 {
     let seq = t.next_seq; t.next_seq += 1;
     t.by_num.insert((major, minor), Cdev { path, ops: Ops::Pending, seq });
     t.boot.push((path, major, minor));
+    drop(t);
+    crate::devtmpfs::changed();
     0
 }
 
@@ -148,6 +154,14 @@ pub fn port_paths() -> Vec<&'static str> {
         .filter(|e| matches!(e.ops, Ops::Port { .. } | Ops::Pending)).map(|e| (e.seq, e.path)).collect();
     v.sort_by_key(|x| x.0);
     v.into_iter().map(|x| x.1).collect()
+}
+
+/// Every entry as `(major, minor, canonical /dev path, ops)` in registration order (devtmpfs population).
+pub fn snapshot() -> Vec<(u32, u32, &'static str, Ops)> {
+    let t = tab();
+    let mut v: Vec<(u64, u32, u32, &'static str, Ops)> = t.by_num.iter().map(|(k, e)| (e.seq, k.0, k.1, e.path, e.ops)).collect();
+    v.sort_by_key(|x| x.0);
+    v.into_iter().map(|x| (x.1, x.2, x.3, x.4)).collect()
 }
 
 /// Number of table entries (tests and diagnostics).

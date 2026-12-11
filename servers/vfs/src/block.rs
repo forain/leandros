@@ -306,6 +306,7 @@ pub fn init(disk_ops: &'static DiskOps) {
 /// Create the registry node of loop device `l` (false: registry full). The
 /// node of an index that already exists is left alone (true).
 fn add_loop_node(b: &mut [BDev; MAX_BDEV], l: usize) -> bool {
+    crate::devtmpfs::mark_dirty();
     if b.iter().any(|e| e.in_use && matches!(e.backing, Backing::Loop(n) if n as usize == l)) { return true; }
     let mut name = [0u8; NAME_MAX];
     name[..4].copy_from_slice(b"loop");
@@ -341,6 +342,7 @@ fn remove_loop_node(b: &mut [BDev; MAX_BDEV], l: usize) {
         if e.in_use && matches!(e.backing, Backing::Part { parent, .. } if parent as usize == slot) { e.in_use = false; }
     }
     b[slot].in_use = false;
+    crate::devtmpfs::mark_dirty();
 }
 
 /// Mirror backend entries registered since the last call (boot disks on the
@@ -363,6 +365,7 @@ fn retire_removed(b: &mut [BDev; MAX_BDEV], o: &DiskOps) {
     use core::sync::atomic::Ordering;
     let mut retire = |b: &mut [BDev; MAX_BDEV], i: usize| {
         b[i].in_use = false;
+        crate::devtmpfs::mark_dirty();
         if i < 64 { RETIRED.fetch_or(1 << i, Ordering::AcqRel); }
     };
     for i in 0..MAX_BDEV {
@@ -439,7 +442,7 @@ fn sync_disks(b: &mut [BDev; MAX_BDEV]) {
         }
         i += 1;
     }
-    if i != KNOWN_DISKS.load(Ordering::Acquire) { crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK); }
+    if i != KNOWN_DISKS.load(Ordering::Acquire) { crate::devtmpfs::mark_dirty(); crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK); }
     KNOWN_DISKS.store(i, Ordering::Release);
 }
 
@@ -588,6 +591,18 @@ pub fn family_slots(roots: &[u16]) -> alloc::vec::Vec<(u16, alloc::string::Strin
 pub fn loop_bound_on(fam: &[(u16, alloc::string::String)]) -> bool {
     LOOPS.lock().iter().any(|l| l.bound
         && matches!(l.backing, VnodeKind::BlockDev { dev, .. } if fam.iter().any(|(d, _)| *d == dev)))
+}
+
+/// Every visible block node as `(name, major, minor, private)` (devtmpfs population).
+pub fn visible_nodes() -> alloc::vec::Vec<(alloc::vec::Vec<u8>, u32, u32, bool)> {
+    let b = synced();
+    b.iter().filter(|e| e.in_use && !e.special).map(|e| (e.name().to_vec(), e.major, e.minor, e.private)).collect()
+}
+
+/// True when the disk backend has devices the registry has not seen yet (or lost some).
+pub fn stale() -> bool {
+    use core::sync::atomic::Ordering;
+    match ops() { Some(o) => (o.disk_count)() != KNOWN_DISKS.load(Ordering::Acquire), None => false }
 }
 
 /// Name of the `idx`-th registry entry, for enumerating `/dev`.

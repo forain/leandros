@@ -1,0 +1,137 @@
+//! devtmpfs: /dev as a memfs instance (docs/design/devtmpfs.md S2, knob `devtmpfs.memfs=1`, default off).
+//!
+//! The memfs crate owns the instance and hands this module two node functions ([`start`]); the device
+//! tables ([`cdev`], [`block`]) stay the source of truth. [`settle`] diffs the tables against what it made
+//! and creates / removes the nodes (Linux `devtmpfs_create_node` / `devtmpfs_delete_node`): a node that the
+//! kernel made is removed only while it is still the same kind and rdev, so a user's replacement, mknod or
+//! rename survives and a chmod does not protect a stale node. Registrations call [`changed`] (settles at
+//! once, so "register returned" implies "open works"); block changes and `/dev` lookups settle lazily.
+
+use super::*;
+use alloc::collections::BTreeMap;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// What a kernel-made node is.
+pub enum K<'a> { Chr, Blk, Dir, /// A directory the kernel never removes.
+    DirKeep, Link(&'a [u8]) }
+
+/// `mknod(path below /dev, kind, rdev, mode, uid, gid, fixed ino)`: 1 created, 0 existed (left alone), -errno.
+type Mk = fn(&[u8], K<'_>, u64, u32, u32, u32, Option<u64>) -> i32;
+/// `remove(path below /dev, is_block, rdev)`: remove only a kernel-made node of that kind and rdev.
+type Rm = fn(&[u8], bool, u64) -> bool;
+
+static KNOB: AtomicBool = AtomicBool::new(false);
+static ON: AtomicBool = AtomicBool::new(false);
+static DIRTY: AtomicBool = AtomicBool::new(true);
+static BACK: spin::Once<(Mk, Rm)> = spin::Once::new();
+static DRAIN: Mutex<()> = Mutex::new(());
+/// Nodes this module made: name -> (is_block, rdev).
+static TRACK: Mutex<BTreeMap<Vec<u8>, (bool, u64)>> = Mutex::new(BTreeMap::new());
+
+/// Parse `devtmpfs.memfs=` from the kernel command line (default off).
+pub fn set_cmdline(cmdline: &str) {
+    for t in cmdline.split_ascii_whitespace() {
+        if let Some(v) = t.strip_prefix("devtmpfs.memfs=") { KNOB.store(!(v == "0" || v == "off"), Ordering::Relaxed); }
+    }
+}
+pub fn enabled() -> bool { KNOB.load(Ordering::Relaxed) }
+/// True once /dev is the memfs instance.
+#[inline] pub fn on() -> bool { ON.load(Ordering::Relaxed) }
+
+pub fn mark_dirty() { DIRTY.store(true, Ordering::Release); }
+
+/// A device table changed: settle now.
+pub fn changed() {
+    mark_dirty();
+    if on() { settle(); }
+}
+
+/// Is there something to settle (a flagged change or a disk the registry has not seen)?
+#[inline] pub fn pending() -> bool { on() && (DIRTY.load(Ordering::Acquire) || block::stale()) }
+
+pub fn settle_if_pending() { if pending() { settle(); } }
+
+/// The instance is mounted: create the fixed entries and every node the tables hold.
+pub fn start(mk: Mk, rm: Rm) {
+    BACK.call_once(|| (mk, rm));
+    for (n, mode) in [(&b"pts"[..], 0o755u32), (b"shm", 0o1777), (b"mqueue", 0o1777)] { mk(n, K::DirKeep, 0, mode, 0, 0, None); }
+    for (n, t) in [(&b"fd"[..], &b"/proc/self/fd"[..]), (b"stdin", b"/proc/self/fd/0"), (b"stdout", b"/proc/self/fd/1"),
+                   (b"stderr", b"/proc/self/fd/2"), (b"core", b"/proc/kcore")] { mk(n, K::Link(t), 0, 0o777, 0, 0, None); }
+    ON.store(true, Ordering::Release);
+    settle();
+}
+
+struct Want { blk: bool, rdev: u64, mode: u32, uid: u32, gid: u32, ino: Option<u64> }
+
+fn builtin_meta(b: cdev::Bi) -> (u32, u32, u32) {
+    use cdev::Bi::*;
+    match b {
+        Mem => (0o640, 0, 0), Watchdog => (0o600, 0, 0), Vt(_) => (0o620, 0, 0), Fb0 => (0o660, 0, GID_VIDEO),
+        LoopControl => (0o660, 0, 6),
+        _ => (0o666, 0, 0),
+    }
+}
+
+fn desired() -> BTreeMap<Vec<u8>, Want> {
+    let mut w: BTreeMap<Vec<u8>, Want> = BTreeMap::new();
+    for (maj, min, path, ops) in cdev::snapshot() {
+        let Some(name) = path.strip_prefix("/dev/") else { continue };
+        let rdev = makedev(maj, min);
+        let (mode, uid, gid, ino) = match ops {
+            cdev::Ops::Builtin(b) => {
+                let (m, u, g) = builtin_meta(b);
+                let ino = match b { cdev::Bi::Console => Some(CONSOLE_INO), cdev::Bi::Vt(n) => Some(VT_INO_BASE + n as u64), _ => None };
+                (m, u, g, ino)
+            }
+            _ => { let m = dyn_dev_meta(maj, min); ((m.mode & 0o7777) as u32, m.uid, m.gid, None) }
+        };
+        w.insert(name.as_bytes().to_vec(), Want { blk: false, rdev, mode, uid, gid, ino });
+        if (maj, min) == (10, 130) {
+            w.insert(b"watchdog0".to_vec(), Want { blk: false, rdev, mode, uid, gid, ino: None });
+        }
+    }
+    for (name, maj, min, private) in block::visible_nodes() {
+        let (mode, gid) = if private { (0o600, 0) } else { (0o660, 6) };
+        w.insert(name, Want { blk: true, rdev: makedev(maj, min), mode, uid: 0, gid, ino: None });
+    }
+    w
+}
+
+fn split_parent(name: &[u8]) -> (Vec<u8>, &[u8]) {
+    match name.iter().rposition(|&c| c == b'/') {
+        Some(i) => { let mut p = b"/dev/".to_vec(); p.extend_from_slice(&name[..i]); (p, &name[i + 1..]) }
+        None => (b"/dev".to_vec(), name),
+    }
+}
+
+/// Bring /dev in line with the device tables. A concurrent caller returns at once: the holder repeats until clean.
+pub fn settle() {
+    let Some(&(mk, rm)) = BACK.get() else { return };
+    let Some(_g) = DRAIN.try_lock() else { return };
+    for _ in 0..4 {
+        DIRTY.store(false, Ordering::Release);
+        let want = desired();
+        let mut gone: Vec<Vec<u8>> = Vec::new();
+        let mut made: Vec<Vec<u8>> = Vec::new();
+        {
+            let mut tr = TRACK.lock();
+            let stale: Vec<(Vec<u8>, (bool, u64))> = tr.iter()
+                .filter(|(n, v)| !want.get(*n).is_some_and(|w| w.blk == v.0 && w.rdev == v.1)).map(|(n, v)| (n.clone(), *v)).collect();
+            for (n, (blk, rdev)) in stale {
+                if rm(&n, blk, rdev) { gone.push(n.clone()); }
+                tr.remove(&n);
+            }
+            for (n, w) in &want {
+                if tr.contains_key(n) { continue; }
+                let r = mk(n, if w.blk { K::Blk } else { K::Chr }, w.rdev, w.mode, w.uid, w.gid, w.ino);
+                if r >= 0 { tr.insert(n.clone(), (w.blk, w.rdev)); }
+                if r == 1 { made.push(n.clone()); }
+            }
+        }
+        if inotify::armed() {
+            for n in &gone { let mut p = b"/dev/".to_vec(); p.extend_from_slice(n); inotify::removed(&p, false); }
+            for n in &made { let (par, leaf) = split_parent(n); inotify::dirent(&par, leaf, inotify::IN_CREATE, 0); }
+        }
+        if !DIRTY.load(Ordering::Acquire) { break; }
+    }
+}

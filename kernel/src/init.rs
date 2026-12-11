@@ -104,6 +104,12 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     fuse_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     f2fs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     memfs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
+    // /dev as a memfs instance (docs/design/devtmpfs.md S2): knob devtmpfs.memfs=1, default off.
+    vfs_server::devtmpfs::set_cmdline(crate::boot_cmdline().unwrap_or(""));
+    if vfs_server::devtmpfs::enabled() {
+        let r = memfs_server::devtmpfs_init();
+        serial_print_str(if r == 0 { "[INIT] devtmpfs on memfs\n" } else { "[INIT] ERROR: devtmpfs mount failed\n" });
+    }
     #[cfg(feature = "drv-fuse-fs")]
     if let Some(p) = fuse_server::init(0) {
         serial_print_str("[INIT] fuse server port: ");
