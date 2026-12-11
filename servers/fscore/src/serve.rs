@@ -956,7 +956,7 @@ impl Serve {
                 true
             }
         }
-        let mut sink = Sink { out: Vec::new(), cap: count, next: pos, refused: false };
+        let mut sink = Sink { out: Vec::with_capacity(count.min(1 << 16)), cap: count, next: pos, refused: false };
         if let Err(e) = self.fs.readdir(Ino(ino), pos, false, &mut sink) { return er(e); }
         if sink.out.is_empty() && sink.refused { return er(EINVAL); }
         if !host.put(buf, &sink.out) { return er(Errno(14)); }
