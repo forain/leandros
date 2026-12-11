@@ -97,7 +97,9 @@ impl fscore::synth::DirProvider for RootProv {
         vfs_server::proc_root_legacy(idx as usize, &root_owned)
             .map(|(n, dir)| (LEGACY + idx + 1, n.to_vec(), if dir { Spec::dir(0o555) } else { Spec::text("") }))
     }
-    fn ino_of(&self, name: &[u8]) -> u64 { vfs_server::proc_path_ino(&path_of(name)) }
+    fn ino_of(&self, name: &[u8]) -> u64 {
+        if name.first().map_or(false, |c| c.is_ascii_digit()) { vfs_server::proc_path_ino(&path_of(name)) } else { vfs_server::proc_ramfs_ino(&path_of(name)) }
+    }
 }
 
 fn errno(e: i32) -> fscore::errno::Errno { fscore::errno::Errno(-e) }
@@ -137,7 +139,7 @@ fn caller_cx() -> fscore::types::Cx {
 }
 
 fn build(fs: &Synth) {
-    let _ = fs.add_ino(fscore::synth::ROOT, b"sys", Spec::dir(0o555), vfs_server::proc_path_ino(b"/proc/sys"));
+    let _ = fs.add_ino(fscore::synth::ROOT, b"sys", Spec::dir(0o555), vfs_server::proc_ramfs_ino(b"/proc/sys"));
     build_sys(fs);
     let _ = fs.set_provider(fscore::synth::ROOT, Arc::new(RootProv));
     for (name, thread) in [("self", false), ("thread-self", true)] {

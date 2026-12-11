@@ -2808,12 +2808,15 @@ fn proc_synth_owned(path: &[u8]) -> bool {
 /// `st_ino` of a /proc path, the number `stat` reports (a hash of the canonical path): the synth root listing gives its
 /// entries the same one, so `readdir` and `stat` agree.
 pub fn proc_path_ino(path: &[u8]) -> u64 { proc_ino(path) }
+/// `st_ino` of a RAMFS entry under /proc (a different hash salt than the per-process nodes).
+pub fn proc_ramfs_ino(path: &[u8]) -> u64 { path_ino(path, 3) }
 
 /// The next process at or after real pid `from` that the caller's pid namespace can see: (its real pid, its pid in that
 /// namespace as text). The synth /proc root listing cursor is the real pid, so an exiting process neither repeats nor
 /// skips an entry between two `getdents`.
 pub fn proc_root_pid_from(from: u32) -> Option<(u32, alloc::vec::Vec<u8>)> {
-    let rn = sched::pidns::cur();
+    // The synth handler does not run with the caller's per-CPU pid namespace installed: take it from the calling task.
+    let rn = sched::pidns::pidns_of(sched::current_pid());
     let mut next = from;
     loop {
         let mut one = [0u32; 256];
@@ -2832,11 +2835,7 @@ pub fn proc_root_pid_from(from: u32) -> Option<(u32, alloc::vec::Vec<u8>)> {
 }
 
 /// True when `/proc/<name>` is a process directory the caller can see (digits naming a live pid in its namespace).
-pub fn proc_pid_name_live(name: &[u8]) -> bool {
-    let mut p = alloc::vec::Vec::with_capacity(6 + name.len());
-    p.extend_from_slice(b"/proc/"); p.extend_from_slice(name);
-    proc_pid_dir(&p).is_some()
-}
+pub fn proc_pid_name_live(name: &[u8]) -> bool { proc_vname_pid(name).is_some() }
 
 /// The `idx`-th name `readdir("/proc")` lists that is neither a process directory nor in `skip` (names the synth root
 /// carries itself): RAMFS directories then RAMFS files directly under /proc, as the VFS listing walks them. `true` = directory.
@@ -2861,7 +2860,7 @@ fn proc_vname_pid(vname: &[u8]) -> Option<u32> {
     if vname.is_empty() || vname.len() > 9 || !vname.iter().all(|b| b.is_ascii_digit()) { return None; }
     let mut v = 0u32;
     for &d in vname { v = v * 10 + (d - b'0') as u32; }
-    let p = pv_in(v)?;
+    let p = sched::pidns::from_v(sched::pidns::pidns_of(sched::current_pid()), v).ok()?;
     if sched::proc_stat_of(p).is_some() { Some(p) } else { None }
 }
 
