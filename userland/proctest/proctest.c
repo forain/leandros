@@ -1748,6 +1748,184 @@ static void tmpfile_link(const char *dir) {
     pass(name);
 }
 
+/* ---- procfs on synth (lane procfs): task/ dirs, zombies, "(deleted)", stable inodes, seq reads ---- */
+
+static volatile int td_tid;
+static volatile int td_stop;
+static void *td_thread(void *a) {
+    (void)a;
+    td_tid = (int)syscall(SYS_gettid);
+    while (!td_stop) usleep(2000);
+    return NULL;
+}
+
+static int dir_has_num(const char *dir, int want) {
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    struct dirent *e;
+    int found = 0;
+    while ((e = readdir(d))) if (e->d_name[0] != '.' && atoi(e->d_name) == want) found = 1;
+    closedir(d);
+    return found;
+}
+
+/* /proc/<pid>/task: lists every live thread, is a directory, exited threads vanish. */
+static void task_dir(void) {
+    const char *n = "task_dir";
+    pthread_t th;
+    td_tid = 0; td_stop = 0;
+    if (pthread_create(&th, NULL, td_thread, NULL)) { fail(n, "pthread_create"); return; }
+    for (int i = 0; i < 500 && !td_tid; i++) usleep(2000);
+    int me = (int)getpid(), tid = td_tid;
+    char p[128], c[64], s[2048], want[32];
+    struct stat st;
+    snprintf(p, sizeof p, "/proc/%d/task", me);
+    int a = dir_has_num(p, me), b = dir_has_num(p, tid);
+    if (a != 1 || b != 1) { fail(n, "%s lists leader %d thread %d (want 1 1)", p, a, b); goto out; }
+    snprintf(p, sizeof p, "/proc/self/task/%d", tid);
+    if (stat(p, &st) || !S_ISDIR(st.st_mode)) { fail(n, "stat %s: %s", p, strerror(errno)); goto out; }
+    snprintf(p, sizeof p, "/proc/%d/task/%d/comm", me, tid);
+    if (pt_slurp(p, c, sizeof c) <= 0) { fail(n, "read %s: %s", p, strerror(errno)); goto out; }
+    snprintf(p, sizeof p, "/proc/%d/task/%d/status", me, tid);
+    snprintf(want, sizeof want, "Pid:\t%d", tid);
+    if (pt_slurp(p, s, sizeof s) <= 0 || !strstr(s, want)) { fail(n, "task/%d/status has no '%s'", tid, want); goto out; }
+    td_stop = 1;
+    pthread_join(th, NULL);
+    snprintf(p, sizeof p, "/proc/self/task/%d", tid);
+    int gone = 0;
+    for (int i = 0; i < 500; i++) { if (stat(p, &st) && errno == ENOENT) { gone = 1; break; } usleep(2000); }
+    snprintf(p, sizeof p, "/proc/%d/task", me);
+    if (!gone || dir_has_num(p, tid) != 0) { fail(n, "joined thread %d still visible (stat gone=%d)", tid, gone); return; }
+    pass(n);
+    return;
+out:
+    td_stop = 1;
+    pthread_join(th, NULL);
+}
+
+/* A zombie is visible as state Z (stat/status), has no cmdline/exe; reaped it is ENOENT. */
+static void zombie(void) {
+    const char *n = "zombie";
+    pid_t c = fork();
+    if (c < 0) { fail(n, "fork"); return; }
+    if (c == 0) _exit(7);
+    char p[96], b[2048], l[256];
+    int ok = 0, st = 0;
+    struct stat sb;
+    ssize_t r;
+    snprintf(p, sizeof p, "/proc/%d/stat", (int)c);
+    b[0] = 0;
+    for (int i = 0; i < 1000 && !ok; i++) {
+        if (pt_slurp(p, b, sizeof b) > 0) {
+            char *rp = strrchr(b, ')');
+            if (rp && rp[1] == ' ' && rp[2] == 'Z') ok = 1;
+        }
+        if (!ok) usleep(2000);
+    }
+    if (!ok) { fail(n, "/proc/%d/stat never showed state Z: '%.60s'", (int)c, b); goto reap; }
+    snprintf(p, sizeof p, "/proc/%d/status", (int)c);
+    if (pt_slurp(p, b, sizeof b) <= 0 || !strstr(b, "State:\tZ")) { fail(n, "status lacks State:\\tZ"); goto reap; }
+    snprintf(p, sizeof p, "/proc/%d/cmdline", (int)c);
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) { fail(n, "open cmdline of zombie: %s", strerror(errno)); goto reap; }
+    r = read(fd, b, sizeof b);
+    close(fd);
+    if (r != 0) { fail(n, "zombie cmdline read %zd (want 0)", r); goto reap; }
+    snprintf(p, sizeof p, "/proc/%d/exe", (int)c);
+    if (readlink(p, l, sizeof l) >= 0 || errno != ENOENT) { fail(n, "zombie exe readlink errno %d (want ENOENT)", errno); goto reap; }
+    if (dir_has_num("/proc", (int)c) != 1) { fail(n, "zombie missing from /proc listing"); goto reap; }
+    if (waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 7) { fail(n, "waitpid"); return; }
+    snprintf(p, sizeof p, "/proc/%d", (int)c);
+    if (!stat(p, &sb) || errno != ENOENT || dir_has_num("/proc", (int)c) != 0) { fail(n, "reaped %d still visible", (int)c); return; }
+    snprintf(p, sizeof p, "/proc/%d/stat", (int)c);
+    if (open(p, O_RDONLY) >= 0 || errno != ENOENT) { fail(n, "reaped stat open errno %d", errno); return; }
+    pass(n);
+    return;
+reap:
+    waitpid(c, NULL, 0);
+}
+
+/* An unlinked-but-open file: fd link ends in " (deleted)", stat through the link still reaches the inode. */
+static void deleted_fd(const char *dir) {
+    char nm[64];
+    snprintf(nm, sizeof nm, "deleted_fd[%s]", dir);
+    char f[256], l[512], lp[64];
+    snprintf(f, sizeof f, "%s/proctest-delfd.%d", dir, (int)getpid());
+    int fd = open(f, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) { fail(nm, "create %s: %s", f, strerror(errno)); return; }
+    if (write(fd, "abc", 3) != 3) { fail(nm, "write"); close(fd); unlink(f); return; }
+    if (unlink(f)) { fail(nm, "unlink"); close(fd); return; }
+    snprintf(lp, sizeof lp, "/proc/self/fd/%d", fd);
+    ssize_t r = readlink(lp, l, sizeof l - 1);
+    if (r < 0) { fail(nm, "readlink: %s", strerror(errno)); close(fd); return; }
+    l[r] = 0;
+    char want[300];
+    snprintf(want, sizeof want, "%s (deleted)", f);
+    if (strcmp(l, want)) { fail(nm, "link '%s' want '%s'", l, want); close(fd); return; }
+    struct stat a, b;
+    if (fstat(fd, &a) || stat(lp, &b) || a.st_ino != b.st_ino || a.st_size != 3 || b.st_nlink != 0) {
+        fail(nm, "stat via fd link: ino %lu/%lu size %ld nlink %lu", (unsigned long)a.st_ino, (unsigned long)b.st_ino, (long)b.st_size, (unsigned long)b.st_nlink);
+        close(fd); return;
+    }
+    int fd2 = open(lp, O_RDONLY);
+    char buf[8] = {0};
+    if (fd2 < 0 && errno == ENOENT && strncmp(dir, "/tmp", 4)) {
+        /* known gap: an unlinked file of a mounted filesystem cannot be reopened by its dead path yet */
+        close(fd);
+        skip(nm, "reopen of an unlinked mounted file through /proc/self/fd (open by handle)");
+        return;
+    }
+    if (fd2 < 0 || read(fd2, buf, 8) != 3 || memcmp(buf, "abc", 3)) { fail(nm, "reopen through the deleted link: %s", strerror(errno)); if (fd2 >= 0) close(fd2); close(fd); return; }
+    close(fd2); close(fd);
+    pass(nm);
+}
+
+/* Inode numbers of /proc nodes do not change between lookups, and stat == fstat. */
+static void proc_stable_ino(void) {
+    const char *n = "proc_stable_ino";
+    const char *paths[] = { "/proc", "/proc/self", "/proc/self/status", "/proc/self/task", "/proc/self/fd", "/proc/version" };
+    for (unsigned i = 0; i < sizeof paths / sizeof *paths; i++) {
+        struct stat a, b, c;
+        if (stat(paths[i], &a) || stat(paths[i], &b)) { fail(n, "stat %s: %s", paths[i], strerror(errno)); return; }
+        int fd = open(paths[i], O_RDONLY);
+        if (fd < 0 || fstat(fd, &c)) { fail(n, "open/fstat %s: %s", paths[i], strerror(errno)); if (fd >= 0) close(fd); return; }
+        close(fd);
+        if (a.st_ino != b.st_ino || a.st_ino != c.st_ino) {
+            fail(n, "%s ino %lu / %lu / fstat %lu", paths[i], (unsigned long)a.st_ino, (unsigned long)b.st_ino, (unsigned long)c.st_ino);
+            return;
+        }
+    }
+    struct stat x, y;
+    char p[64];
+    snprintf(p, sizeof p, "/proc/%d", (int)getpid());
+    if (stat(p, &x) || stat("/proc/self", &y) || x.st_ino != y.st_ino) { fail(n, "/proc/<pid> and /proc/self differ in ino"); return; }
+    pass(n);
+}
+
+/* seq-file reads: short reads, then lseek and re-read, reproduce one coherent stream. */
+static void proc_seq_short(void) {
+    const char *n = "proc_seq_short";
+    char full[4096], part[4096], b[16];
+    int fd = open("/proc/version", O_RDONLY);
+    if (fd < 0) { fail(n, "open /proc/version"); return; }
+    ssize_t t = read(fd, full, sizeof full);
+    if (t <= 8) { fail(n, "full read %zd", t); close(fd); return; }
+    if (lseek(fd, 0, SEEK_SET) != 0) { fail(n, "lseek 0"); close(fd); return; }
+    ssize_t got = 0;
+    for (;;) {
+        ssize_t r = read(fd, part + got, 5);
+        if (r < 0) { fail(n, "short read: %s", strerror(errno)); close(fd); return; }
+        if (r == 0) break;
+        got += r;
+        if (got >= (ssize_t)sizeof part - 8) break;
+    }
+    if (got != t || memcmp(full, part, t)) { fail(n, "5-byte reads gave %zd bytes (want %zd) / differ", got, t); close(fd); return; }
+    if (pread(fd, b, 4, 3) != 4 || memcmp(b, full + 3, 4)) { fail(n, "pread at offset 3"); close(fd); return; }
+    if (lseek(fd, 2, SEEK_SET) != 2 || read(fd, b, 4) != 4 || memcmp(b, full + 2, 4)) { fail(n, "lseek 2 + read"); close(fd); return; }
+    close(fd);
+    pass(n);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--print-faults") == 0) {
         unsigned long mi = 0, ma = 0;
@@ -1812,6 +1990,12 @@ int main(int argc, char **argv) {
     stop_thread_sigchld();
     clone_fs_threads(dirs[0]);
     clone_fs_process(dirs[0]);
+
+    task_dir();
+    zombie();
+    for (int i = 0; i < ndirs; i++) deleted_fd(dirs[i]);
+    proc_stable_ino();
+    proc_seq_short();
 
     printf("proctest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
     return nfail;

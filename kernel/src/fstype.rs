@@ -167,7 +167,7 @@ pub fn init() {
         // Alias-mounted trees: do_mount's alias path serves them; listed here for /proc/filesystems and fsopen.
         let _ = register(def(n, NODEV, None, None, None));
     }
-    let _ = register(def("overlay", HIDDEN, None, None, None));
+    let _ = register(def("overlay", NODEV, Some(sc::mount_overlay), Some(sc::umount_overlay), None));
 }
 
 // ── generic Serve mount ──────────────────────────────────────────────────────────────────────

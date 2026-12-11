@@ -1,0 +1,113 @@
+# overlayfs on fscore (lanes ovl1: read side, ovl2: write side)
+
+Design reference: orch/designs/design-overlay.md (semantics), fscommon.md rows 20/21. This lane delivers
+read-only overlays; lane ovl2 added the write side (copy-up, whiteouts, opaque dirs, namespace operations) and the
+generic layer adapter (section "Write side" at the end).
+
+## Pieces
+
+* `servers/overlay` (`overlay-server`): `OvlFs`, an ordinary `fscore::Fs` over stacked layers; `opts::parse`
+  (option table of design sec. 3.1, unknown key / `metacopy=on` / `redirect_dir=on` / `index=on` / `datadir+` /
+  `::` / `volatile`-less combinations EINVAL, `lowerdir+=`, `\:` and `\,` escapes, 1..500 layers, `upperdir`
+  xor `workdir` is EINVAL). Host tests: `cargo test -p overlay-server --target x86_64-unknown-linux-gnu`
+  (RamFs layers: merge, whiteouts, opaque dirs, type mismatch, d_ino == st_ino, cookie resume, private xattrs).
+* `fscore::stack`: the generic stacking layer. A `Layer` = `Arc<dyn Fs>` + the directory ino the layer is rooted
+  at + a page-cache-aware `ReadFn` + the port of the mount it lives on. `pin_port/unpin_port/pinned` count
+  stacking mounts over a mount; `umount(2)` of a pinned mount is EBUSY (MNT_FORCE/DETACH skip it). A later
+  module lane builds on `Layer` unchanged.
+* Kernel glue (`kernel/src/syscall.rs`, `mount_overlay` / `umount_overlay`, type registered in
+  `fstype.rs`, no longer hidden): layer directories are resolved in the mounter's view (relative to cwd,
+  symlinks followed inside the layer's mount, 40 hops), through `ns_follow_links`/`KPath::from_ns` to the backing
+  path, `vfs::route_port_of` to the mount's port and `fscore::serve::get(port)` to the `Serve`; the walk then uses
+  the layer fs's `lookup`. The overlay itself is mounted with the generic `serve_mount` (`NODEV`, always `ro`).
+
+## Semantics delivered
+
+* Lookup (design sec. 4): layers top to bottom; chr 0:0 whiteout stops (ENOENT if first), a non-directory ends the
+  merge, a lower non-directory under a directory is hidden, `trusted.overlay.opaque="y"` (`user.` with
+  `userxattr`) cuts the stack. Symlinks, devices, FIFOs are served from the top copy.
+* `st_dev` is the overlay's anonymous device; `st_ino` = the top copy's real ino, tagged `ino | (layer+1) << 56`
+  when the layers are not on one fs (`Arc::ptr_eq` of the layer fs objects) so (dev, ino) stays unique; the
+  readdir `d_ino` is computed the same way, so `d_ino == st_ino`.
+* Readdir (sec. 5): merged snapshot built at cookie 0 (`.` `..` once, then the top layer's names in real order,
+  then each lower's new names), whiteouts recorded as seen but not listed, `d_type` of the top copy, cookie = index
+  + 1 (stable for telldir/seekdir/lseek); layers that return a bounded batch per call (f2fs 1024) are resumed by
+  their own cookie.
+* Data: the overlay mount sets `FsFeatures::PCREAD`; reads (and mmap/exec faults) go through the generic page-cache
+  path over `read_run`, which calls the layer's `ReadFn` (the layer `Serve::read_at`): one cached copy, keyed by the
+  overlay mount. `Opened::Backing` (the VFS handing the descriptor straight to the layer inode) is NOT used: nothing
+  in the VFS consumes it yet; `fstat`/`fd_path`/proc maps already show overlay values because the descriptor is an
+  ordinary file of the overlay mount. Revisit when a lane wires `Backing` through `fscore::serve::open`.
+* xattrs: `listxattr` hides `trusted.overlay.*` / `user.overlay.*`; get/set/remove of `user.overlay.*` is
+  EOPNOTSUPP; `trusted.overlay.*` get is ENODATA (the generic layer maps EOPNOTSUPP of non-user names to ENODATA).
+* statfs: the upper layer's numbers (lowest lower when read-only), `f_type = 0x794c7630`.
+* Permissions: fscore checks the caller against the overlay's (top copy's) attributes; layer operations run with
+  the mounter's `Cx` captured at mount (`cred_override`/pseudo-pid are not needed on this path).
+* `upperdir=`/`workdir=` are validated (both directories, same mount, neither inside the other); with them the
+  overlay is writable (see "Write side"). Without an upper layer, or with `MS_RDONLY`, every mutation is EROFS.
+* Overlay on overlay is EINVAL (a layer whose Serve is an overlay).
+
+## Known limits
+
+* Layers on non-Serve mounts (`VfsFs`: the default f2fs `/home`, the built-in tmpfs roots) work and are on by default
+  (`ovl.vfsfs=0` on the kernel command line refuses them with EINVAL as in ovl1). The first-data-write hang was a kernel
+  fault, not a lock: `VfsFs::read_fd`/`write_fd` copied with plain stores to/from the caller's user buffer, which faults
+  under SMAP/PAN inside the port handler and spun the CPU in the panic path with interrupts off (WDOG "no timer tick");
+  both now use the fault-safe `sched::uaccess::copy_raw` (works for kernel and user pointers).
+* Layers may be on ANY mounted file system: a directory on an fscore `Serve` mount is used directly (page-cache
+  aware `ReadFn`), any other (the default f2fs `/home`, the built-in tmpfs roots `/tmp` ...) goes through
+  `vfs_server::ovl::vfsfs::VfsFs`, a generic `fscore::Fs` over the VFS path operations run as a per-mount pseudo-pid
+  with the mounter's credentials (no file-system-specific hook). `ovl/real.rs` stays: it is the path-op transport of
+  `VfsFs` (and the `/proc/sys/fs/ovl_selftest` self-test).
+* The overlay mount point must be a path that is its own backing path (a directory of the root volume, not inside
+  a tmpfs instance): the mount table is keyed by backing path.
+* Mount namespaces other than 0: not wired (`sys_mount_ns` has no overlay path yet).
+* Access ACL decoding uses the generic Linux-xattr codec; a layer with another codec (f2fs compact) is not
+  translated.
+* xattr-form whiteouts (`overlay.whiteout` on a zero-size regular file inside a directory whose `overlay.opaque` is `x`,
+  as Linux) are honoured on the read side (lookup, readdir, "does a lower have it", write-side whiteout detection);
+  they are never created (whiteouts are chr 0:0). `xino=on`, `metacopy`, `redirect_dir`, `index`, `volatile` semantics
+  are not implemented.
+* NOT DONE (open): mapping the REAL layer file's pages (Linux: `ovl_mmap` maps the real file, so a shared mapping made
+  after copy-up is coherent with writes through any path, and a mapping made before copy-up of a lower file does not
+  see later upper writes, which Linux documents as unspecified). Our mmap faults go through the overlay's own page
+  cache (keyed by the overlay inode), which needs the fault path to alias the overlay inode onto the real file's cache
+  key (`fscore::fast` key of the top layer's port/ino); the earlier in-place page patch hook hung and was dropped.
+  Until then: shared writable `mmap` of an overlay file is not supported (a read-only shared mapping sees data written through the
+  overlay: the pages are dropped from the overlay's page cache after each write); a descriptor opened read-only
+  before a copy-up keeps reading the new upper data once the page cache is invalidated (Linux documents this as
+  unspecified).
+* `VfsFs` layers: chr/blk copy-up goes through `VFS_MKNOD` with the real rdev; the inode numbers of a `VfsFs` layer are
+  synthetic (bound to the backing path, moved on rename), so hard links of one file under two names have two inos in
+  the lower layer.
+* Directory `st_nlink` is the top copy's.
+* The lookup cache of design sec. 4 is not built; every lookup asks the layers (the overlay's own dentry cache in
+  `Serve` caches the result; entries have no TTL, so changing a layer under a mounted overlay is undefined, as in
+  Linux).
+
+Tests: ovltest groups `<base>_M_*` (mount), `_L_*` (lookup/attrs/xattrs/mmap/EROFS), `_R_*` (readdir, 3000 entries
+through a 128-byte `getdents64` buffer, telldir/seekdir) on a fresh tmpfs instance and, when the f2fs volume is
+Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
+
+## Write side (lane ovl2)
+
+* Mutations are serialised by `OvlFs::mu`; every layer operation uses the mounter's `Cx` (`VfsFs` layers: the
+  mounter's credential registered for the pseudo-pid). Overlay inode numbers are stable across copy-up (`Node.stack`
+  is rewritten, `dents` maps (dir, name) to the node already handed out); the caller's fsuid/fsgid own new objects
+  (chown after create when it differs from the mounter).
+* Copy-up (`write.rs`): parent chain first, object built in `<workdir>/work/#<seq>` (regular: data via the reflink
+  `RemapOps::remap_range` when the layers share the upper fs, else 128 KiB read/write chunks with all-zero chunks
+  skipped so holes stay holes; dir 0700; symlink; fifo/sock/chr/blk), xattrs copied minus `*.overlay.*`, then
+  chown, chmod, utimes, and one `rename` into the upper dir. A crash leaves only `#<seq>` scrap in the workdir; it is
+  removed (recursively) at the next mount. Triggers: write open (not O_TRUNC data), truncate, chmod/chown/utimes,
+  set/removexattr, link source, rename source, parents of every create/unlink.
+* Whiteouts are chr 0:0 nodes built in the workdir and renamed over the upper entry (atomic). `mkdir` over a whiteout
+  or over a name present in a lower layer, and a directory renamed over a lower name, get `overlay.opaque=y`
+  (`trusted.` or, with `userxattr`, `user.`; mounts by a non-root mounter imply `userxattr`). `rmdir` renames the upper
+  dir to the workdir, whites the name out if a lower has it, then removes the scrap. Directory rename of a merged or
+  lower dir is `EXDEV` (redirect_dir off); `RENAME_NOREPLACE` is honoured, `EXCHANGE`/`WHITEOUT` are `EINVAL`.
+* ovltest groups: `_C*_` (copy-up: append/trunc/chmod/chown/times/xattrs/sparse big file/read-only mmap coherence/dir,
+  fifo, symlink/workdir clean/stale scrap removed at remount/read-only mount) and `_N*_` (create/mkdir/mknod/symlink/
+  link/unlink/rmdir/mkdir-opaque/rename incl. EXDEV and NOREPLACE, unprivileged caller creds and ownership,
+  persistence across remount), each for the trusted. and the userxattr (`ux`) forms, on a tmpfs instance, the legacy
+  `/tmp` root and the default f2fs `/home` (the `tmproot_` and `f2fsleg_` tags are the `VfsFs` layers).

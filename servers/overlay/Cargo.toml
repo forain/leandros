@@ -1,0 +1,12 @@
+# overlayfs on the fscore traits (lane ovl1): merged lookup/readdir over stacked `fscore::stack::Layer`s.
+[package]
+name = "overlay-server"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+spin   = { workspace = true }
+fscore = { path = "../fscore", default-features = false }

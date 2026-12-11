@@ -325,6 +325,12 @@ const DT_DIR:  u8 = 4;
 const DT_REG:  u8 = 8;
 const DT_LNK:  u8 = 10;
 
+/// The dentry type byte of an inode mode (a renamed or linked chr/blk/fifo/sock node keeps its type: overlay
+/// whiteouts are chr 0:0 nodes renamed into place, and readdir must still report them as DT_CHR).
+fn dt_of_mode(m: u16) -> u8 {
+    match m & S_IFMT { S_IFDIR => DT_DIR, S_IFLNK => DT_LNK, S_IFCHR => 2, S_IFBLK => 6, S_IFIFO => 1, 0o140000 => 12, _ => DT_REG }
+}
+
 // File mode bits
 const S_IFMT:  u16 = 0o170000;
 const S_IFDIR: u16 = 0o040000;
@@ -8695,10 +8701,7 @@ fn handle_link(ms: &mut MountState, old_ptr: u64, new_ptr: u64) -> Message {
         if xattr::hardlink_denied_c(&smeta, &scred, may_rw) { return err_reply(-1); } // EPERM
     }
 
-    let ftype = match mode & S_IFMT {
-        S_IFLNK => DT_LNK,
-        _       => DT_REG,
-    };
+    let ftype = dt_of_mode(mode);
     if !dir_add_entry(ms, parent_ino, name, src_ino, ftype) { return err_reply(-28); }
 
     let iblk = ms.cache.get_mut(ms.dev, addr as u64);
@@ -9073,7 +9076,7 @@ fn handle_rename(ms: &mut MountState, old_ptr: u64, new_ptr: u64, flags: u64) ->
     let ftype = if is_dir { DT_DIR } else {
         let addr = nat_lookup(ms, ino);
         let m = { let iblk = ms.cache.read(ms.dev, addr as u64); inode_mode(iblk) };
-        if m & S_IFMT == S_IFLNK { DT_LNK } else { DT_REG }
+        dt_of_mode(m)
     };
     if !dir_add_entry(ms, new_parent_ino, new_name, ino, ftype) { return err_reply(-28); } // ENOSPC
     dir_remove_entry(ms, old_parent_ino, old_name);

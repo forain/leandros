@@ -1,0 +1,71 @@
+# /proc handles and lifetime semantics (lane procfs, 2026-12-11)
+
+FS plan row 17 asked for /proc on `fscore::synth`. /proc is still answered by the VFS path intercepts (about 200
+`/proc` branches in `servers/vfs/src/lib.rs`, snapshots parked in ephemeral tmp slots by `proc_snapshot`), not by a
+synth mount. This lane fixed the user-visible semantics row 17 names inside that structure and added the tests
+that a synth port must keep green. The synth port is in progress: step 1 landed in lane procsyn1 (see "Synth port").
+
+## Done
+* **Stable handles**: `proc_ino(path)` = hash of the canonical path (`/proc/self` -> `/proc/<tgid>`,
+  `/proc/thread-self` -> `/proc/<tgid>/task/<tid>`). stat, fstat of the opened snapshot (the tmp slot's ino is
+  overwritten at open) and every lookup report one number; `/proc/self` and `/proc/<pid>` are the same inode.
+  RamFS pseudo-directories and files (`/proc`, `/proc/version`, `/dev`...) use `path_ino(path, 3)` in both stat and
+  fstat (stat used the address of the path string, fstat reported 0).
+* **Zombies**: a zombie is listed in `/proc` (sched `process_pids_from` also walks unconsumed EXIT_LOG process
+  records), `stat`/`status` show Z, `cmdline`/`environ` read empty, `exe` is ENOENT; reaped = ENOENT everywhere.
+* **"(deleted)"**: fd links of unlinked tmpfs/memfs files already had the suffix; `stat("/proc/self/fd/N")` of an
+  unlinked mounted-fs file (f2fs/xfs) and of a tmpfs file is now `fstat` of the open inode (kernel
+  `proc_own_deleted_fd`, `proc_own_tmp_inode_fd`), so ino/size/nlink 0 match.
+* **Tests** (`userland/proctest/proctest.c`, suite key `proc` = proctest + pstest + procdirfdtest, Linux-checked on
+  the host): `task_dir`, `zombie`, `deleted_fd[dir]`, `proc_stable_ino`, `proc_seq_short` (5-byte reads, lseek, pread
+  reproduce one stream).
+
+## Not done
+* The synth port (`procfs.synth=` knob, generators as `show` attributes, `/proc/<pid>` as a `DirProvider` revalidated
+  against pid liveness, `task/<tid>` provider, seq-file offsets from the synth handle snapshot). Needs the 200 intercepts
+  (caller-relative `self`, pid/mount-namespace views, writable files such as comm/oom_score_adj/uid_map, `/proc/net`,
+  `/proc/sys`) moved one family at a time behind the synth mount, and the VFS `/proc` branches deleted as lane 16 did for
+  `/sys`. The knob is not added because nothing yet sits behind it.
+* Reopen through `/proc/self/fd/N` of an unlinked file on a mounted filesystem (f2fs/xfs): ENOENT (the reopen goes by the
+  dead path). proctest `deleted_fd[/root]` SKIPs that step. Needs open-by-handle in the reopen.
+* Seq-file offsets: snapshot files are already read at correct offsets from one snapshot per open (`proc_seq_short`);
+  `pread` on a synthetic file returns the same snapshot, not a fresh one as the synth `read_user` does.
+
+## Synth port (lane procsyn1, step 1)
+* **Partial mount**: `servers/procfs` registers a `fscore::synth` filesystem at `/proc` (`vfs_server::register_partial_mount`). The
+  registry `Mount` has a `claim` predicate (`Registry::set_claim`): a partial mount covers a path only if `claim(path[prefix..])`
+  accepts it, so `/proc` itself and every unmoved name keep routing to the "/" mount and the VFS path intercepts. The mount is
+  not in `MOUNTS`, so `/proc/mounts` and mountinfo print their old /proc line only. Families are added by extending
+  `vfs_server::PROC_SYNTH_NAMES` (one list: claim, intercept bypass, RAMFS bypass) and the synth tree in `servers/procfs`.
+* **Moved (step 1)**: `version` (static text), `uptime loadavg meminfo stat cpuinfo interrupts partitions diskstats`. The generator
+  text stays in `gen_proc_system_content` (`vfs_server::proc_global_show` calls it; the synth `show` is the seq-file snapshot), but
+  the intercepts are bypassed when the mount exists: the `handle_open` `gen_proc_system` arm, the `PROC_SYSTEM_FILES` stat answer
+  and the RAMFS `version`/`cpuinfo` entries for open/stat/access (`proc_synth_owned`). `/proc/cmdline` (root-dependent redaction)
+  and `mounts` / `self` / `sys/*` / `nvrm_state` stay on the intercepts.
+* **Knob**: `procfs.synth=0` (or `off`) on the kernel command line mounts nothing: the old path answers everything. Default 1.
+  st_size of the moved files is 0 as on Linux (sysfs attributes report 4096).
+* **Measured** (x86_64 KVM, 1000 iterations of a shell loop, ms synth=1 / synth=0): `read < /proc/meminfo` 67 / 61, `[ -e
+  /proc/meminfo ]` 36 / 35, `read < /proc/self/stat` 137 / 138, `[ -e /proc/self/stat ]` 41 / 40 (self/stat is not moved).
+* **Next**: (1) make `show` caller-aware (synth `Cx`) so `cmdline`, `mounts`, `self` and the pidns/mntns-relative files can move;
+  (2) `/proc/sys/**` as a synth subtree with `store` (sysctls, drop_caches, the nslimit/inotify files); (3) `/proc/net` provider;
+  (4) `/proc/<pid>` and `task/<tid>` as `DirProvider`s revalidated against pid liveness (needs partial-mount claim by
+  pid-directory predicate and the pidns view), then delete the 200 intercepts and make the mount total.
+
+## Synth port (lane procsyn2, step 2)
+* **Caller-aware show**: `fscore::synth` gained `Kind::AttrCx` / `Spec::attr_cx` / `attr_cx_rw` (`ShowCx = Fn(&mut Vec<u8>, &Cx)`); `Cx`
+  carries pid, uid/gid, caps and the user namespace, so `show` and `store` see the reader. Positional reads that reach
+  `read_user` without a request context get the current task through `Synth::set_caller` (procfs installs `sched::current_pid`).
+  Generic: /sys can use it the same way. `Show`/`Spec::attr` are unchanged.
+* **Moved**: `cmdline` (redaction by `host_root_of(pid)` + `cmdline.raw=1`) and `mounts` (the reader's mount namespace) via
+  `vfs_server::proc_show_cx`; the old intercepts remain only for `procfs.synth=0`. `self` stays on the intercept (symlink getattr/readlink
+  carry no `Cx` yet).
+* **/proc/sys**: `vfs_server::proc_sys_{claim,files,show,store}` own the static net sysctls (`sched::ns::NETCTL`, value per reader's netns,
+  write needs CAP_NET_ADMIN over the netns owner), `user/max_*_namespaces` (per user namespace), `fs/inotify/*`, `vm/drop_caches`,
+  `net/ipv6/dhcp6_duid`. The claim is exact-path, so directories, hostname/domainname, `fs/{nr_open,file-max,file-nr,mqueue}`, `kernel/*`,
+  `kernel/random/*` and per-interface `net/ipv{4,6}/conf/<if>/*` still answer through the VFS (old arms, now gated by `proc_synth_owned`).
+* **Perf**: the synth path built its text in a heap-zeroed 8 KiB buffer plus a path Vec and a window `to_vec()` per read, and took four
+  locks per read. Now a stack buffer, shared `Arc` snapshot, one lock on the cached path. x86_64 KVM, 1000x `read < /proc/meminfo`, ms,
+  synth=0 / synth=1: before (procsyn1) 61 / 67; after 50-56 / 57 (run-to-run noise about 5 ms; synth is within noise of the old path, not
+  clearly below it: the rest is the Serve walk/open/close round trip shared by every synth mount).
+* **Next**: `self`/`thread-self` (Cx in getattr/readlink), hostname/domainname + `kernel/*` + `fs/*` sysctls, per-interface conf
+  `DirProvider` keyed by caller netns, then `/proc/net`, `/proc/<pid>`.

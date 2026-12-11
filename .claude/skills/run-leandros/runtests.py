@@ -656,6 +656,8 @@ SUITES = {
     # Rootless podman on the default pasta network, as user leandro (needs LEANDROS_IMAGE_ARCHIVE image).
     "podpasta": ["host:podpastatest.py"],
     # /proc/<pid>/comm, prctl names and /bin/ps.
+    # /proc on fscore::synth (lane procfs): task/, zombies, "(deleted)", stable inodes, seq reads, plus the pid-dir readers.
+    "proc": ["/bin/proctest", "/bin/pstest", "/bin/procdirfdtest"],
     "procps": ["/bin/pstest"],
     "utmp": ["/bin/utmptest"],
     # /dev/netctl: permission model, event stream, profiles (runs as root).

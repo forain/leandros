@@ -63,7 +63,7 @@ through mount(2) so they are covered.
 * Reconfigure changes ro/rw only.
 * The shipped `/bin/mount` is the in-tree minimal tool (`-o ro|rw|remount` only), not util-linux,
   so it does not use the new API; util-linux from apk would pick fsopen automatically.
-* The overlay table is present for fsconfig validation; overlay mounting itself is lane-external.
+* The overlay table is present for fsconfig validation; mount(2) of `overlay` works for read-only overlays on Serve-backed layers (lane ovl1, docs/design/overlay.md); the fsconfig/fsmount path renders the same option string, so it reaches the same `mount_overlay`.
 
 Tests: vfstest `fsctx_tmpfs`, `fsctx_params`, `fsctx_attr`, `fsctx_reconfigure`, `fsctx_perm`,
 `fsctx_ns0`; mnttest `newapi_enosys` (error paths); fscore `mountapi::tests`.
@@ -134,3 +134,10 @@ quiet runs gave 2550 vs 2530), stat_hot_t4 10768 -> 10467, open_close_t1 3691 ->
 12405, exec_small 162 -> 139 us, randread_4k_cached 13.2 -> 4.6 us (the old path parsed the inode on every read;
 the generic path takes size/type from the attribute cache), randread_4k_cold 71.8 -> 56.4 us, seqread_cached 5.3
 -> 8.0 GB/s, mmap_fault_cached +3.5% and mmap_fault_cold +4.9% (inside the run-to-run IQR).
+
+## Stacking layer (lane ovl1)
+
+`fscore::stack` (`Layer`, `ReadFn`, `pin_port`/`unpin_port`/`pinned`) is the generic "path -> mounted fs handle + ops with
+refcounts" a stacking file system uses; the overlay resolves each layer directory to a `Layer` at mount time and pins the
+layer's mount port, so `umount(2)` of a mount an overlay stands on is EBUSY (not with MNT_FORCE/MNT_DETACH). See
+docs/design/overlay.md.

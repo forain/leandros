@@ -204,6 +204,9 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // backend crosses the boundary as this vtable — the same shape the DRM
     // dmabuf hook uses. Registered here because this crate is the one place
     // that already depends on both.
+    // procfs: partial synth mount at /proc (families moved off the VFS intercepts; procfs.synth=0 leaves it all to the old path).
+    procfs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
+    if procfs_server::mount() != 0 { serial_print_str("[procfs] mount failed\n"); }
     // sysfs: the synthetic tree (fscore::synth) at /sys, replacing the staged-on-disk skeleton.
     {
         let r = sysfs_server::mount(cfg!(feature = "rpi5"));
