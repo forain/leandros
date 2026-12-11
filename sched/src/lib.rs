@@ -5724,11 +5724,12 @@ pub fn inherit_exe_path(parent_tgid: Pid, child_tgid: Pid) {
 }
 
 pub fn umask(mask: u32) -> u32 {
+    if mask == u32::MAX { if let Some(u) = fsctx::with_current(|d| d.umask) { return u; } }
     let pid = current_pid();
     let mut rq = RUN_QUEUE.lock();
     let Some(old) = rq.find_pid(pid).map(|t| t.umask) else { return 0 };
     // CLONE_FS: shared by the threads of a process (and CLONE_FS children).
-    if mask != u32::MAX { for_fs_group(&mut rq, pid, |t| t.umask = mask & 0o777); }
+    if mask != u32::MAX { for_fs_group(&mut rq, pid, |t| { t.umask = mask & 0o777; fsctx::publish(t); }); }
     old
 }
 

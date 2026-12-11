@@ -38,6 +38,9 @@ pub struct Data {
     /// allocated under RUN_QUEUE) and carried across publishes.
     slash: Option<Arc<[u8]>>,
     pub mntns: crate::ns::NsId,
+    pub netns: crate::ns::NsId,
+    pub ipcns: crate::ns::NsId,
+    pub umask: u32,
     pub cred: crate::CredSnap,
 }
 
@@ -82,7 +85,7 @@ impl Data {
 fn build(t: &Task, old: Option<&mut Data>) -> Data {
     let cred = crate::cred_of_task(t);
     let slash = old.and_then(|o| o.slash.take());
-    Data { root: t.root.clone(), cwd: t.cwd.clone(), slash, mntns: t.mntns.id(), cred }
+    Data { root: t.root.clone(), cwd: t.cwd.clone(), slash, mntns: t.mntns.id(), netns: t.netns.id(), ipcns: t.ipcns.id(), umask: t.umask, cred }
 }
 
 /// Re-publish `t`'s mirrored fields. Call next to every write of `root`,
@@ -123,7 +126,7 @@ pub(crate) fn check(idx: usize, t: &Task) {
         c.lock();
         let s = match unsafe { &*c.d.get() } {
             Some(d) => c.valid.load(Ordering::Relaxed)
-                && d.mntns == t.mntns.id()
+                && d.mntns == t.mntns.id() && d.netns == t.netns.id() && d.ipcns == t.ipcns.id() && d.umask == t.umask
                 && cred_eq(&d.cred, &cred)
                 && opt_eq(&d.root, &t.root)
                 && opt_eq(&d.cwd, &t.cwd),

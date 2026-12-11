@@ -423,10 +423,12 @@ pub fn new_flat(owner: NsId, class: u8) -> Result<NsRef, isize> {
 
 /// Network namespace of `pid` (0 = initial, also when `pid` is unknown).
 pub fn netns_of(pid: u32) -> NsId {
+    if crate::fsctx::is_current(pid) { if let Some(n) = crate::fsctx::with_current(|d| d.netns) { return n; } }
     crate::RUN_QUEUE.lock().find_pid(pid).map(|t| t.netns.id()).unwrap_or(0)
 }
 /// IPC namespace of `pid`.
 pub fn ipcns_of(pid: u32) -> NsId {
+    if crate::fsctx::is_current(pid) { if let Some(n) = crate::fsctx::with_current(|d| d.ipcns) { return n; } }
     crate::RUN_QUEUE.lock().find_pid(pid).map(|t| t.ipcns.id()).unwrap_or(0)
 }
 
@@ -440,10 +442,14 @@ pub fn unshare_flat(net: bool, ipc: bool) -> isize {
     let (o1, o2) = {
         let mut rq = crate::RUN_QUEUE.lock();
         match rq.find_pid_mut(pid) {
-            Some(t) => (
-                nn.map(|n| core::mem::replace(&mut t.netns, n)),
-                ni.map(|n| core::mem::replace(&mut t.ipcns, n)),
-            ),
+            Some(t) => {
+                let r = (
+                    nn.map(|n| core::mem::replace(&mut t.netns, n)),
+                    ni.map(|n| core::mem::replace(&mut t.ipcns, n)),
+                );
+                crate::fsctx::publish(t);
+                r
+            }
             None => return -3,
         }
     };
