@@ -43,29 +43,54 @@ fn root_owned(n: &[u8]) -> bool { n == b"self" || n == b"thread-self" || n == b"
 /// `/proc/<pid>/{status,stat,statm,comm}`: the files of a process directory that live on the synth tree; the rest of the
 /// directory (fd, maps, task, ...) is still answered by the VFS intercepts. `vname` is the pid as the reader's pid namespace
 /// names it; every callback resolves it again for the caller, so one node serves every namespace.
-struct PidProv { vname: alloc::vec::Vec<u8> }
-fn pid_dir_spec(vname: &[u8]) -> Spec { Spec::dir_with(Arc::new(PidProv { vname: vname.to_vec() })).with_mode(0o555) }
+struct PidProv { vname: alloc::vec::Vec<u8>, tname: Option<alloc::vec::Vec<u8>> }
+fn pid_dir_spec(vname: &[u8]) -> Spec { Spec::dir_with(Arc::new(PidProv { vname: vname.to_vec(), tname: None })).with_mode(0o555) }
+/// `/proc/<pid>/task`: one directory per thread of the group (same file family as the process directory).
+struct TaskProv { vname: alloc::vec::Vec<u8> }
+impl fscore::synth::DirProvider for TaskProv {
+    fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        vfs_server::proc_task_tid(&self.vname, name)?;
+        Some(Spec::dir_with(Arc::new(PidProv { vname: self.vname.clone(), tname: Some(name.to_vec()) })).with_mode(0o555))
+    }
+    fn entry(&self, idx: usize) -> Option<(alloc::vec::Vec<u8>, Spec)> { self.entry_from(idx as u64).map(|(_, n, s)| (n, s)) }
+    fn entry_from(&self, cursor: u64) -> Option<(u64, alloc::vec::Vec<u8>, Spec)> {
+        let (t, name) = vfs_server::proc_task_tid_from(&self.vname, cursor as u32)?;
+        let sp = self.lookup(&name)?;
+        Some((t as u64 + 1, name, sp))
+    }
+    fn ino_of(&self, name: &[u8]) -> u64 {
+        let mut p = path_of(&self.vname); p.extend_from_slice(b"/task/"); p.extend_from_slice(name);
+        vfs_server::proc_path_ino(&p)
+    }
+}
 impl fscore::synth::DirProvider for PidProv {
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        if self.tname.is_none() && name == b"task" {
+            if !vfs_server::proc_family_live(&self.vname, None) { return None; }
+            return Some(Spec::dir_with(Arc::new(TaskProv { vname: self.vname.clone() })).with_mode(0o555));
+        }
         let file: &'static [u8] = *vfs_server::PROC_PID_SYNTH_FILES.iter().find(|f| **f == name)?;
-        if !vfs_server::proc_pid_name_live(&self.vname) { return None; }
-        let v = self.vname.clone();
-        let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx| { vfs_server::proc_pid_show(file, &v, o); });
-        let (u, g) = vfs_server::proc_pid_owner(&self.vname);
+        let tn = self.tname.as_deref();
+        if !vfs_server::proc_family_live(&self.vname, tn) { return None; }
+        let (v, t) = (self.vname.clone(), self.tname.clone());
+        let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx| { vfs_server::proc_pid_show(file, &v, t.as_deref(), o); });
+        let (u, g) = vfs_server::proc_pid_owner(&self.vname, tn);
         let mut sp = if file == b"comm" {
-            let v = self.vname.clone();
-            let store: fscore::synth::Store = Arc::new(move |d: &[u8], cx: &fscore::types::Cx| vfs_server::proc_comm_store(&v, d, cx.pid).map_err(errno));
+            let (v, t) = (self.vname.clone(), self.tname.clone());
+            let store: fscore::synth::Store = Arc::new(move |d: &[u8], cx: &fscore::types::Cx| vfs_server::proc_comm_store(&v, t.as_deref(), d, cx.pid).map_err(errno));
             Spec::attr_cx_rw(show, store)
         } else { Spec::attr_cx(show) };
         if let fscore::synth::Kind::AttrCx { size, .. } = &mut sp.kind { *size = 0; }
         Some(sp.owned(u, g))
     }
     fn entry(&self, idx: usize) -> Option<(alloc::vec::Vec<u8>, Spec)> {
-        let n = *vfs_server::PROC_PID_SYNTH_FILES.get(idx)?;
+        let n: &[u8] = match vfs_server::PROC_PID_SYNTH_FILES.get(idx) { Some(n) => n, None if idx == vfs_server::PROC_PID_SYNTH_FILES.len() && self.tname.is_none() => b"task", None => return None };
         self.lookup(n).map(|s| (n.to_vec(), s))
     }
     fn ino_of(&self, name: &[u8]) -> u64 {
-        let mut p = path_of(&self.vname); p.push(b'/'); p.extend_from_slice(name);
+        let mut p = path_of(&self.vname);
+        if let Some(t) = &self.tname { p.extend_from_slice(b"/task/"); p.extend_from_slice(t); }
+        p.push(b'/'); p.extend_from_slice(name);
         vfs_server::proc_path_ino(&p)
     }
 }
