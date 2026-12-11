@@ -118,7 +118,7 @@ def main():
         m = re.search(r"build-id ([0-9a-f]{40})", o)
         check("booted kernel is the variant's kernel", bool(vb) and m is not None and m.group(1) == vb, f"variant={vb} booted={m.group(1) if m else None}")
         o = run("mkdir -p /mnt/f; grep -c fuse /proc/modules; grep -c fuse /proc/filesystems; echo PRE_END")
-        check("no fuse in /proc/modules or /proc/filesystems at boot", re.search(r"\n0\s*\n0\s*\nPRE_END", o) is not None, o.strip()[-80:])
+        check("no fuse in /proc/modules or /proc/filesystems at boot", re.search(r"(?:^|\n)0\s*\n0\s*\nPRE_END", o) is not None, o.strip()[-80:])
         # autoload through the character node alias
         o = run("[ -e /dev/fuse ] || mknod /dev/fuse c 10 229; exec 3</dev/fuse; echo OPEN_RC=$?; grep '^fuse ' /proc/modules | cut -d' ' -f1,5; grep -c fuse /proc/filesystems; "
                 "kmodctl rmmod fuse; echo EB_RC=$?; grep '^fuse ' /proc/modules | cut -d' ' -f1,5; exec 3<&-; kmodctl rmmod fuse; echo RM_RC=$?; grep -c '^fuse ' /proc/modules; echo A_END")
@@ -134,7 +134,7 @@ def main():
                 "grep -c ' /mnt/f ' /proc/mounts; kmodctl rmmod fuse; echo RM_RC=$?; grep -c '^fuse ' /proc/modules; echo D_END", 120)
         check("fusemini mounts and serves hello (read, readdir, statfs)", "hello from fusemini" in o and re.search(r"^hello\s*$", o, re.M) is not None, o.strip()[-300:])
         check("rmmod is EBUSY while mounted, module Live", re.search(r"EBM_RC=[1-9]", o) is not None and "fuse Live" in o, o.strip()[-200:])
-        check("umount with an open file is EBUSY; after close umount works, mount gone, rmmod works", re.search(r"UMBUSY_RC=[1-9]", o) is not None and "DOWN_RC=0" in o and re.search(r"DOWN_RC=0\s*\n0\s*\n(kmodctl.*\n)?RM_RC=0", o) is not None, o.strip()[-260:])
+        check("umount with an open file is EBUSY; after close umount works, mount gone, rmmod works", re.search(r"UMBUSY_RC=[1-9]", o) is not None and "DOWN_RC=0" in o and re.search(r"DOWN_RC=0\s*\n0\s*\n(?:[^\n]*\n)?RM_RC=0", o) is not None, o.strip()[-260:])
         # the whole fuse suite under =m
         o = run("kmodctl load fuse; /bin/fusetest > /tmp/ft.out 2>&1; echo FT_RC=$?; echo PASSES=$(grep -c ': PASS' /tmp/ft.out); grep ': FAIL' /tmp/ft.out; echo FT_END", 580)
         mp = re.search(r"PASSES=(\d+)", o)
