@@ -93,6 +93,7 @@ fn arg(msg: &Message, n: usize) -> u64 {
     u64::from_le_bytes(msg.data[off..off + 8].try_into().unwrap_or([0u8; 8]))
 }
 
+#[inline(always)]
 fn make_reply(v: i64) -> Message {
     let mut m = Message::empty();
     m.data[0..8].copy_from_slice(&(v as u64).to_le_bytes());
@@ -106,8 +107,11 @@ fn reply_val(m: &Message) -> i64 {
     i64::from_le_bytes(m.data[0..8].try_into().unwrap_or([0; 8]))
 }
 
+#[inline(always)]
 fn ok_reply()        -> Message { make_reply(0) }
+#[inline(always)]
 fn err_reply(e: i32) -> Message { make_reply(e as i64) }
+#[inline(always)]
 fn val_reply(v: u64) -> Message { make_reply(v as i64) }
 
 /// VFS_POLL reply carrying both the revents bitmask (data[0..8]) and the
@@ -2847,6 +2851,11 @@ pub fn unregister_mount(prefix: &str) -> bool {
 /// True when a mount whose prefix lies inside a tmpfs namespace (something
 /// mounted on /tmp/x) covers `path`.
 fn mounted_inside_tmpfs(path: &[u8]) -> bool {
+    // The deepest mount covering `path` decides: a shallower mount inside a tmpfs root implies the deeper one
+    // is inside it too. Answers the common memfs-instance case without the MOUNTS lock and scan.
+    if let Some(rt) = reg().route_port(path) {
+        if rt.plen > 1 && tmpfs_root_of(&path[..rt.plen]).is_some() { return true; }
+    }
     MOUNTS.lock().iter().any(|e| {
         let pb = e.prefix.as_bytes();
         e.in_use && tmpfs_root_of(pb).is_some() && path.starts_with(pb)
@@ -5901,6 +5910,8 @@ fn handle_pivot_root(new_root_ptr: usize, put_old_ptr: usize) -> Message {
     reg().rename(mounts[mount_idx].prefix.as_bytes(), mounts[mount_idx].port, b"/");
     mounts[mount_idx].prefix = "/";
     if let Some(sv) = fscore::serve::get(mounts[mount_idx].port) { sv.set_prefix("/"); }
+    OLD_ROOT_PTR.store(put_old_str.as_ptr() as usize, atomic::Ordering::Relaxed);
+    OLD_ROOT_SET.store(put_old_str.len(), atomic::Ordering::Release);
     *OLD_ROOT_PREFIX.lock() = Some(put_old_str);
 
     ok_reply()
@@ -5931,6 +5942,52 @@ const O_NOFOLLOW:  u32 = 0x20000;
 const O_PATH:      u32 = 0x200000;
 
 static OLD_ROOT_PREFIX: Mutex<Option<&'static str>> = Mutex::new(None);
+/// Length of the put_old prefix once `OLD_ROOT_PREFIX` is `Some` (0: none; pointer in OLD_ROOT_PTR); lets the stat fast gate skip the lock.
+static OLD_ROOT_SET: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+static OLD_ROOT_PTR: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+
+/// First path components the VFS answers itself (the RAMFS / tmpfs pool / synthesised trees / initrd).
+static VFS_OWN_FIRST: spin::Once<alloc::collections::BTreeSet<&'static [u8]>> = spin::Once::new();
+
+fn first_comp(p: &[u8]) -> &[u8] {
+    let r = p.strip_prefix(b"/").unwrap_or(p);
+    match r.iter().position(|&c| c == b'/') { Some(i) => &r[..i], None => r }
+}
+
+/// True when `path` is an absolute path whose first component none of the VFS-answered trees (RAMFS,
+/// RAMFS_DIRS, tmpfs roots, /proc /sys /dev, hidden pools, initrd names) starts with: it can only belong
+/// to a mounted file system, so stat / access skip the whole chain of special-case probes (about a
+/// dozen prefix tests, two lock round trips and the pool lookups) before reaching the mount table.
+fn mount_only_path(path: &[u8]) -> bool {
+    if path.first() != Some(&b'/') { return false; }
+    // Before a pivot_root the initrd names are probed too; after it only the special prefixes (and the
+    // put_old tree, whose first component is added below) reach the RAMFS section.
+    let fc = first_comp(path);
+    if fc == b".leandros-sb" {
+        // A path strictly below a mount that sits inside a tmpfs root (a memfs instance): the mount owns it.
+        if TMP_NESTED_MOUNTS.load(atomic::Ordering::Relaxed) == 0 { return false; }
+        return match reg().route_port(path) {
+            Some(rt) => rt.plen > 1 && rt.plen < path.len() && path[rt.plen] == b'/' && tmpfs_root_of(&path[..rt.plen]).is_some(),
+            None => false,
+        };
+    }
+    let old = OLD_ROOT_SET.load(atomic::Ordering::Acquire);
+    if old == 0 && INITRD_BASE.load(atomic::Ordering::Relaxed) == 0 { return false; }
+    if old != 0 {
+        let pb = unsafe { core::slice::from_raw_parts(OLD_ROOT_PTR.load(atomic::Ordering::Relaxed) as *const u8, old) };
+        if first_comp(path) == first_comp(pb) { return false; }
+    }
+    let set = VFS_OWN_FIRST.call_once(|| {
+        let mut m = alloc::collections::BTreeSet::new();
+        for k in [&b"proc"[..], b"sys", b"dev", b"tmp", b"run", b"etc", b".leandros-sb", b".leandros-ns", b".leandros-void", b""] { m.insert(k); }
+        for d in RAMFS_DIRS { m.insert(first_comp(d)); }
+        for e in RAMFS { m.insert(first_comp(e.path)); }
+        for r in TMPFS_ROOTS { m.insert(first_comp(r)); }
+        initrd_walk(&mut |name, _| { let n: &'static [u8] = name; m.insert(match n.iter().position(|&c| c == b'/') { Some(i) => &n[..i], None => n }); });
+        m
+    });
+    !set.contains(fc)
+}
 
 /// Is `path` /etc (or below it) on a mounted root filesystem? The disk's /etc
 /// is the real one: the static RamFS entries (hostname, hosts, ...) only
@@ -6203,6 +6260,8 @@ fn is_tmpfs_root(path: &[u8]) -> bool {
 /// The tmpfs root that owns `path` (the root itself, or a descendant under it),
 /// or `None` when no tmpfs mount owns it.
 fn tmpfs_root_of(path: &[u8]) -> Option<&'static [u8]> {
+    // Every root ("/tmp", "/dev/shm", "/run...", "/.leandros-sb/tmpfs") starts with one of these two bytes.
+    if path.len() < 2 || path[0] != b'/' || !matches!(path[1], b't' | b'd' | b'r' | b'.') { return None; }
     let under = |r: &[u8]| path == r || (path.len() > r.len() && path.starts_with(r) && path[r.len()] == b'/');
     // The hidden namespace-instance pool counts as a tmpfs space, but only
     // strictly below its kind directory (the directory itself is a plain
@@ -9958,9 +10017,11 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     // refused every portal call ("Unable to open /proc/<pid>/root").
     // Mount servers re-read the path from the pointer they are handed, so a
     // rewritten path is forwarded from `root_buf` (NUL-terminated).
-    let mut root_buf = alloc::vec![0u8; HOST_PATH_MAX];
+    // Allocated only for /proc/<pid>/root: an unconditional 8 KiB zeroed Vec was ~7 % of an open/close.
+    let mut root_buf: Vec<u8> = Vec::new();
     let mut fwd_ptr = path_ptr;
     if let Some(rest) = proc_pid_root_rest(path) {
+        root_buf = alloc::vec![0u8; HOST_PATH_MAX];
         fwd_ptr = root_buf.as_ptr() as usize;
         root_buf[0] = b'/';
         let rest = rest.strip_prefix(b"/").unwrap_or(rest);
@@ -9991,7 +10052,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     let mut fifo_pending: Option<FifoWait> = None;
     let kind = if let Some(l) = self_link {
         VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0 }
-    } else if let Some(lookup_path) = should_lookup_ramfs(path) {
+    } else if let Some(lookup_path) = should_lookup_ramfs(path).filter(|_| !mount_only_path(path)) {
         if lookup_path == b"/dev/null" {
             VnodeKind::DevNull
         } else if lookup_path == b"/dev/zero" {
@@ -13973,18 +14034,31 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
 
 /// Look up a file by absolute path in the initrd CPIO archive.
 /// Returns a `'static` slice to the raw file bytes, or `None` if not found.
+/// name (no leading slash or "./") -> contents, built once from the CPIO archive. stat / access / open of
+/// every path that reaches the RAMFS section used to walk the whole archive linearly (`parse_cpio_hex`
+/// was 2 % of a tmpfs stat). The first entry of a name wins, as in the walk.
+static INITRD_INDEX: spin::Once<alloc::collections::BTreeMap<&'static [u8], &'static [u8]>> = spin::Once::new();
+
 fn find_in_initrd(path: &[u8]) -> Option<&'static [u8]> {
+    if INITRD_BASE.load(atomic::Ordering::SeqCst) == 0 || INITRD_SIZE.load(atomic::Ordering::SeqCst) == 0 { return None; }
+    let idx = INITRD_INDEX.call_once(|| {
+        let mut m = alloc::collections::BTreeMap::new();
+        initrd_walk(&mut |name, data| { m.entry(name).or_insert(data); });
+        m
+    });
+    let query = if path.starts_with(b"/") { &path[1..] } else { path };
+    idx.get(query).copied()
+}
+
+fn initrd_walk(f: &mut dyn FnMut(&'static [u8], &'static [u8])) {
     let initrd_base = INITRD_BASE.load(atomic::Ordering::SeqCst);
     let initrd_size = INITRD_SIZE.load(atomic::Ordering::SeqCst);
-    if initrd_base == 0 || initrd_size == 0 { return None; }
+    if initrd_base == 0 || initrd_size == 0 { return; }
 
     let ptr = mm::phys_to_virt(initrd_base) as *const u8;
     let data: &'static [u8] = unsafe { core::slice::from_raw_parts(ptr, initrd_size) };
 
-    if data.len() < 6 || &data[0..6] != b"070701" { return None; }
-
-    // Strip leading slash from the query path for comparison.
-    let query = if path.starts_with(b"/") { &path[1..] } else { path };
+    if data.len() < 6 || &data[0..6] != b"070701" { return; }
 
     let mut offset = 0usize;
     loop {
@@ -14003,17 +14077,16 @@ fn find_in_initrd(path: &[u8]) -> Option<&'static [u8]> {
         if cpio_name.starts_with(b"/") { cpio_name = &cpio_name[1..]; }
 
         let file_off = (name_off + namesize + 3) & !3;
-        if cpio_name == query {
+        {
             let end = file_off + filesize;
             if end <= data.len() {
-                return Some(&data[file_off..end]);
+                f(cpio_name, &data[file_off..end]);
             }
         }
         let next_off = (file_off + filesize + 3) & !3;
         if next_off <= offset { break; }
         offset = next_off;
     }
-    None
 }
 
 fn parse_cpio_hex(s: &[u8]) -> usize {
@@ -18935,14 +19008,18 @@ fn dev_node_rdev(path: &[u8]) -> u64 {
 /// the query is forwarded to mount servers as VFS_LSTAT rather than VFS_STAT.
 fn stat_common(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message {
     let mut src = DevSrc::Path;
-    let mut r = stat_common_inner(path_ptr, stat_ptr, follow, &mut src);
+    if stat_ptr == 0 { return err_reply(-14); }
+    // One copy of the path for the whole call (it was read three times: inner, the ENOENT ownership
+    // check and the st_dev fill).
+    let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
+    let mut r = stat_common_inner(path_ptr, &pbuf[..plen], stat_ptr, follow, &mut src);
     // A mount port that refused definitively (ENOENT/ENOTDIR/EACCES) owns the path: tell the
     // kernel's stat wrapper (data[8] = 1) so it skips the is_directory + VFS_OPEN re-walks.
     if let DevSrc::Port(_) = src {
         // Only mounts below "/" (and outside the synthesised /proc /sys /dev trees): the root
         // filesystem's ENOENT is not final, `open` synthesises files there (/etc/mtab, resolv.conf, ...).
         if matches!(reply_val(&r), -2 | -20 | -13) {
-            if let Some((pbuf, plen)) = read_cstr_raw(path_ptr) {
+            {
                 let p = &pbuf[..plen];
                 let under = |d: &[u8]| p.starts_with(d) && (p.len() == d.len() || p[d.len()] == b'/');
                 if !(under(b"/proc") || under(b"/sys") || under(b"/dev"))
@@ -18957,20 +19034,16 @@ fn stat_common(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message {
     if reply_val(&r) == 0 {
         match src {
             DevSrc::Port(_) => fill_stat_dev(stat_ptr, src, &[], None),
-            DevSrc::Path => if let Some((pbuf, plen)) = read_cstr_raw(path_ptr) {
-                fill_stat_dev(stat_ptr, DevSrc::Path, &pbuf[..plen], None);
-            },
+            DevSrc::Path => fill_stat_dev(stat_ptr, DevSrc::Path, &pbuf[..plen], None),
             DevSrc::Keep => {}
         }
     }
     r
 }
 
-fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool, src: &mut DevSrc) -> Message {
-    if stat_ptr == 0 { return err_reply(-14); }
-    let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
-    let path = &pbuf[..plen];
+fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool, src: &mut DevSrc) -> Message {
 
+    if !mount_only_path(path) {
     // /proc/self and /proc/thread-self are symlinks: lstat describes the link
     // (S_IFLNK 0777, size = target length), stat the directory it names.
     {
@@ -19233,6 +19306,7 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool, src: &mut D
             return ok_reply();
         }
     }
+    }
 
     // Fall back to mounted filesystems.
     if let Some(port) = find_mount_port(path) {
@@ -19491,4 +19565,5 @@ impl fscore::serve::Host for FscoreHost {
     fn redirect(&self, walked: &[u8], to: &[u8]) { sched::link_redirect_set(walked, to); }
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
+    fn jailed(&self) -> bool { sched::current_root_arc().map_or(false, |r| r.len() > 1) }
 }

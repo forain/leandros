@@ -1086,18 +1086,30 @@ static int psn_is(const char *f, const char *want)
 {
     char b[64]; return psn_rd(f, b, sizeof b) > 0 && strcmp(b, want) == 0;
 }
+/* Linux defaults are checked in a FRESH netns: the init netns may legitimately carry
+ * state set by earlier suites in the same boot (podman enables ip_forward). */
+static int psn_defaults_body(void)
+{
+    if (unshare(CLONE_NEWNET) != 0) return 2;
+    if (!psn_is("ipv4/ip_unprivileged_port_start", "1024\n")) return 3;
+    if (!psn_is("ipv4/ip_forward", "0\n")) return 4;
+    if (!psn_is("ipv4/conf/all/forwarding", "0\n")) return 5;
+    if (!psn_is("ipv4/conf/default/forwarding", "0\n")) return 6;
+    if (!psn_is("ipv4/conf/lo/forwarding", "0\n")) return 7;
+    if (!psn_is("ipv4/ip_local_port_range", "32768\t60999\n")) return 8;
+    if (!psn_is("ipv6/conf/all/disable_ipv6", "0\n")) return 9;
+    if (!psn_is("ipv6/conf/default/disable_ipv6", "0\n")) return 10;
+    if (!psn_is("core/somaxconn", "4096\n")) return 11;
+    char b[64]; if (psn_rd("ipv4/ping_group_range", b, sizeof b) <= 0) return 12;
+    return 0;
+}
 static int t_procsysnet_defaults(void)
 {
-    CHECK(psn_is("ipv4/ip_unprivileged_port_start", "1024\n"));
-    CHECK(psn_is("ipv4/ip_forward", "0\n"));
-    CHECK(psn_is("ipv4/conf/all/forwarding", "0\n"));
-    CHECK(psn_is("ipv4/conf/default/forwarding", "0\n"));
-    CHECK(psn_is("ipv4/conf/lo/forwarding", "0\n"));
-    CHECK(psn_is("ipv4/ip_local_port_range", "32768\t60999\n"));
-    CHECK(psn_is("ipv6/conf/all/disable_ipv6", "0\n"));
-    CHECK(psn_is("ipv6/conf/default/disable_ipv6", "0\n"));
-    CHECK(psn_is("core/somaxconn", "4096\n"));
-    char b[64]; CHECK(psn_rd("ipv4/ping_group_range", b, sizeof b) > 0);
+    pid_t c = fork();
+    if (c == 0) _exit(psn_defaults_body());
+    int st = 0; waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) printf("  defaults_body=%d\n", WIFEXITED(st) ? WEXITSTATUS(st) : 100);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     return 0;
 }
 /* Fresh netns of a new userns: Linux defaults, writable by its root, host untouched. */
@@ -1121,12 +1133,14 @@ static int t_procsysnet_netns_isolated(void)
     char before[64], after[64];
     CHECK(psn_rd("ipv4/ip_unprivileged_port_start", before, sizeof before) > 0);
     char pb[64]; CHECK(psn_rd("ipv4/ping_group_range", pb, sizeof pb) > 0);
+    char fwd[64], dis6[64];
+    CHECK(psn_rd("ipv4/ip_forward", fwd, sizeof fwd) > 0 && psn_rd("ipv6/conf/all/disable_ipv6", dis6, sizeof dis6) > 0);
     pid_t c = fork();
     if (c == 0) _exit(psn_child_userns());
     int st = 0; waitpid(c, &st, 0);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     CHECK(psn_rd("ipv4/ip_unprivileged_port_start", after, sizeof after) > 0 && strcmp(before, after) == 0);
-    CHECK(psn_is("ipv4/ip_forward", "0\n") && psn_is("ipv6/conf/all/disable_ipv6", "0\n"));
+    CHECK(psn_is("ipv4/ip_forward", fwd) && psn_is("ipv6/conf/all/disable_ipv6", dis6));   /* init ns untouched, whatever it held */
     CHECK(psn_rd("ipv4/ping_group_range", after, sizeof after) > 0 && strcmp(pb, after) == 0);
     /* a second new netns starts from defaults again */
     c = fork();
@@ -1227,6 +1241,7 @@ static int t_procsysnet_root_write(void)
 }
 static int t_procsysnet_unpriv_denied(void)
 {
+    char fwd[64]; CHECK(psn_rd("ipv4/ip_forward", fwd, sizeof fwd) > 0);   /* init ns value, may be 1 after podman */
     pid_t c = fork();
     if (c == 0) {
         if (drop_to(1000) != 0) _exit(2);
@@ -1236,11 +1251,11 @@ static int t_procsysnet_unpriv_denied(void)
         if (unshare(CLONE_NEWUSER) != 0) _exit(4);
         r = psn_wr("ipv4/ip_forward", "1");
         if (r != -EACCES && r != -EPERM) _exit(5);
-        _exit(psn_is("ipv4/ip_forward", "0\n") ? 0 : 6);
+        _exit(psn_is("ipv4/ip_forward", fwd) ? 0 : 6);
     }
     int st = 0; waitpid(c, &st, 0);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
-    CHECK(psn_is("ipv4/ip_forward", "0\n"));
+    CHECK(psn_is("ipv4/ip_forward", fwd));
     return 0;
 }
 static int t_procsysnet_port_start(void)
@@ -3221,6 +3236,33 @@ static int t_setns_net(void)
     return 0;
 }
 
+/* A new netns starts from defaults even when the init ns has ip_forward=1; setns back sees the init value again. */
+static int psn_initfwd_body(void)
+{
+    if (psn_wr("ipv4/ip_forward", "1") != 0 || !psn_is("ipv4/ip_forward", "1\n")) return 2;
+    int fd = open("/proc/self/ns/net", O_RDONLY);
+    if (fd < 0) return 3;
+    if (unshare(CLONE_NEWNET) != 0) return 4;
+    if (!psn_is("ipv4/ip_forward", "0\n")) return 5;
+    if (!psn_is("ipv4/conf/all/forwarding", "0\n")) return 6;
+    if (sys_setns(fd, CLONE_NEWNET) != 0) return 7;
+    if (!psn_is("ipv4/ip_forward", "1\n")) return 8;
+    close(fd);
+    return 0;
+}
+static int t_procsysnet_newns_ignores_init(void)
+{
+    char old[64]; CHECK(psn_rd("ipv4/ip_forward", old, sizeof old) > 0);
+    pid_t c = fork();
+    if (c == 0) _exit(psn_initfwd_body());
+    int st = 0; waitpid(c, &st, 0);
+    psn_wr("ipv4/ip_forward", old);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) printf("  initfwd_body=%d\n", WIFEXITED(st) ? WEXITSTATUS(st) : 100);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(psn_is("ipv4/ip_forward", old));
+    return 0;
+}
+
 /* Guard: the setns cases' fixed port must not be an ephemeral one. */
 static int t_setns_port_not_ephemeral(void)
 {
@@ -3726,7 +3768,7 @@ static int run_userns_cases(void)
         { "sock_ns_reuse", t_sock_ns_reuse }, { "sock_ns_leak", t_sock_ns_leak },
         { "map_deputy", t_map_deputy }, { "map_race", t_map_race }, { "chroot_newuser_eperm", t_chroot_newuser },
         { "fdinfo_other_uid", t_fdinfo_other_uid },
-        { "setns_net", t_setns_net }, { "setns_port_not_ephemeral", t_setns_port_not_ephemeral }, { "setns_stat", t_setns_stat }, { "setns_eperm", t_setns_eperm },
+        { "setns_net", t_setns_net }, { "procsysnet_newns_ignores_init", t_procsysnet_newns_ignores_init }, { "setns_port_not_ephemeral", t_setns_port_not_ephemeral }, { "setns_stat", t_setns_stat }, { "setns_eperm", t_setns_eperm },
         { "setns_userns_owner", t_setns_userns_owner }, { "setns_userns_root", t_setns_userns_root },
         { "setns_userns_threaded", t_setns_userns_threaded }, { "setns_userns_chroot", t_setns_userns_chroot },
         { "setns_misc", t_setns_misc }, { "setns_pid_children", t_setns_pid_children },
