@@ -269,11 +269,11 @@ static void open_cache_cases(void) {
         CHECK(mknod("/dev/cdt_g", S_IFCHR | 0660, makedev(1, 3)) == 0);
         CHECK(chmod("/dev/cdt_g", 0660) == 0);
         CHECK(chown("/dev/cdt_g", 0, 4242) == 0);
-        gid_t g[1] = { 4242 }; int r2 = 0;
-        int r1 = user_open("/dev/cdt_g", O_RDWR, 65534, 65534, g, 1, &r2);
-        if (r1 != 0 || r2 != -EACCES) printf("cdevtest: dev_cred_change r1=%d r2=%d\n", r1, r2);
-        CHECK(r1 == 0);
-        CHECK(r2 == -EACCES);
+        gid_t g[1] = { 4242 };
+        /* the same path opened by callers with and without the group (a cached grant would leak across them) */
+        CHECK(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, g, 1, NULL) == 0);
+        CHECK(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
+        CHECK(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, g, 1, NULL) == 0);
         CHECK(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
         /* dev_rdev_swap: unlink + mknod of the same name with another rdev reaches the new driver */
         CHECK(try_open("/dev/cdt_g", O_RDWR) == 0);
