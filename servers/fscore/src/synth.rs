@@ -88,6 +88,13 @@ pub trait DirProvider: Send + Sync {
     /// Identity of the live child directory `name` (e.g. a bind sequence): a changed value means the object was
     /// removed and re-added, so it gets a new generation even when nobody looked while it was absent. 0 = none.
     fn token(&self, _name: &[u8]) -> u64 { 0 }
+    /// Inode number the child `name` must report (0 = let the tree allocate): lets a registry keep numbers that are
+    /// already visible elsewhere (stat on a path the tree does not own), so stat, fstat and `d_ino` agree.
+    fn ino_of(&self, _name: &[u8]) -> u64 { 0 }
+    /// Enumeration with an opaque cursor: the child at or after `cursor` and the cursor of the one after it. The default is
+    /// the index order of [`DirProvider::entry`]; a registry whose members come and go (pids) overrides it with a key-based
+    /// cursor, so a member exiting between two `getdents` calls neither repeats nor skips an entry.
+    fn entry_from(&self, cursor: u64) -> Option<(u64, Vec<u8>, Spec)> { self.entry(cursor as usize).map(|(n, s)| (cursor + 1, n, s)) }
 }
 
 struct Kids {
@@ -177,14 +184,24 @@ impl Synth {
 
     /// Inode number and generation for a new node `name` in `dir`: a removed name comes back with its old number and
     /// a bumped generation, a fresh name gets a fresh number.
-    fn alloc(st: &mut St, dir: u64, name: &[u8]) -> (u64, u32) {
+    fn alloc(st: &mut St, dir: u64, name: &[u8]) -> (u64, u32) { Self::alloc_ino(st, dir, name, 0) }
+
+    /// [`Synth::alloc`] with a wanted inode number (0 = any); a number already taken by another node is not honoured.
+    fn alloc_ino(st: &mut St, dir: u64, name: &[u8], want: u64) -> (u64, u32) {
+        if want != 0 {
+            let gen = st.tombs.remove(&(dir, name.to_vec())).map_or(1, |(_, g)| g + 1);
+            if want >= 2 && !st.nodes.contains_key(&want) { return (want, gen); }
+        }
         if let Some((ino, gen)) = st.tombs.remove(&(dir, name.to_vec())) { return (ino, gen + 1); }
         let ino = st.next_ino; st.next_ino += 1;
         (ino, 1)
     }
 
     /// Add (or replace) the static child `name` of directory `dir`; returns its inode number.
-    pub fn add(&self, dir: u64, name: &[u8], spec: Spec) -> R<u64> {
+    pub fn add(&self, dir: u64, name: &[u8], spec: Spec) -> R<u64> { self.add_ino(dir, name, spec, 0) }
+
+    /// [`Synth::add`] reporting inode number `ino` for a new node (0 = allocate).
+    pub fn add_ino(&self, dir: u64, name: &[u8], spec: Spec, want: u64) -> R<u64> {
         let mut st = self.st.lock();
         let is_dir = matches!(spec.kind, Kind::Dir(_));
         if !matches!(st.nodes.get(&dir).map(|n| &n.spec.kind), Some(Kind::Dir(_))) { return Err(ENOTDIR); }
@@ -195,7 +212,7 @@ impl Synth {
             n.spec = spec; n.ver += 1;
             return Ok(old);
         }
-        let (ino, gen) = Self::alloc(&mut st, dir, name);
+        let (ino, gen) = Self::alloc_ino(&mut st, dir, name, want);
         let kids = if is_dir { Some(Kids::new()) } else { None };
         st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok: 0, dead: false, dynamic: false, kids, ver: 0, mode: None, uid: None, gid: None });
         let k = st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap();
@@ -320,7 +337,7 @@ impl Synth {
     }
 
     /// Intern provider child `name` of `dir` with `spec`: stable inode number, spec refreshed.
-    fn intern(st: &mut St, dir: u64, name: &[u8], spec: Spec, tok: u64) -> u64 {
+    fn intern(st: &mut St, dir: u64, name: &[u8], spec: Spec, tok: u64, want: u64) -> u64 {
         let is_dir = matches!(spec.kind, Kind::Dir(_));
         if let Some(ino) = st.nodes.get(&dir).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(name)).copied() {
             let renewed = is_dir && st.nodes.get(&ino).map_or(false, |n| n.tok != tok && !n.dead);
@@ -334,7 +351,7 @@ impl Synth {
                 return ino;
             }
         }
-        let (ino, gen) = Self::alloc(st, dir, name);
+        let (ino, gen) = Self::alloc_ino(st, dir, name, want);
         st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok, dead: false, dynamic: true,
             kids: if is_dir { Some(Kids::new()) } else { None }, ver: 0, mode: None, uid: None, gid: None });
         st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap().dyn_ids.insert(name.to_vec(), ino);
@@ -354,7 +371,7 @@ impl Synth {
         };
         let p = p.ok_or(ESTALE)?;
         match p.lookup(&name) {
-            Some(spec) => { let tok = p.token(&name); let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok); } Ok(()) }
+            Some(spec) => { let tok = p.token(&name); let want = p.ino_of(&name); let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok, want); } Ok(()) }
             None => {
                 let mut st = self.st.lock();
                 Self::retire_dyn(&mut st, ino);
@@ -439,7 +456,7 @@ impl InodeOps for Synth {
         };
         let p = prov.ok_or(ENOENT)?;
         match p.lookup(name) {
-            Some(spec) => { let tok = p.token(name); let mut st = self.st.lock(); let i = Self::intern(&mut st, dir.0, name, spec, tok); self.entry_of(&st, i) }
+            Some(spec) => { let tok = p.token(name); let want = p.ino_of(name); let mut st = self.st.lock(); let i = Self::intern(&mut st, dir.0, name, spec, tok, want); self.entry_of(&st, i) }
             None => Err(ENOENT),
         }
     }
@@ -485,18 +502,19 @@ impl InodeOps for Synth {
             }
         }
         let p = match Self::provider(&self.st.lock(), dir.0) { Some(p) => p, None => return Ok(()) };
-        let mut i = cookie.saturating_sub(DYN_COOKIE) as usize;
-        while let Some((name, spec)) = p.entry(i) {
+        let mut cur = cookie.saturating_sub(DYN_COOKIE);
+        while let Some((next, name, spec)) = p.entry_from(cur) {
             let tok = p.token(&name);
+            let want = p.ino_of(&name);
             let (ino, e) = {
                 let mut st = self.st.lock();
                 if st.nodes.contains_key(&dir.0) {
-                    let ino = Self::intern(&mut st, dir.0, &name, spec, tok);
+                    let ino = Self::intern(&mut st, dir.0, &name, spec, tok, want);
                     (ino, self.entry_of(&st, ino)?)
                 } else { return Err(ESTALE); }
             };
-            i += 1;
-            if !sink.push(&name, Ino(ino), DirKind::from_mode(e.attr.mode), DYN_COOKIE + i as u64, if plus { Some(e) } else { None }) { break; }
+            cur = next;
+            if !sink.push(&name, Ino(ino), DirKind::from_mode(e.attr.mode), DYN_COOKIE + cur, if plus { Some(e) } else { None }) { break; }
         }
         Ok(())
     }

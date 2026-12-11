@@ -31,8 +31,42 @@ const VERSION: &[u8] = b"Linux version 6.0.0-leandros (Leandros Project) (gcc 13
 
 /// Which remainders (`/name`, relative to `/proc`) the mount claims.
 fn claim(rem: &[u8]) -> bool {
+    if rem.is_empty() || rem == b"/" { return true; }
     if rem.starts_with(b"/sys/") { return vfs_server::proc_sys_claim(rem); }
     match rem.strip_prefix(b"/") { Some(n) => n == b"self" || n == b"thread-self" || NAMES.iter().any(|x| *x == n), None => false }
+}
+
+/// Top-level names the synth root lists from its own tree (the provider skips them).
+fn root_owned(n: &[u8]) -> bool { n == b"self" || n == b"thread-self" || n == b"sys" || NAMES.iter().any(|x| *x == n) }
+
+/// Cursor space of the root provider: real pids below `LEGACY`, then the legacy (not yet moved) names by index.
+const LEGACY: u64 = 1 << 32;
+
+/// The part of the /proc root that is computed per listing: one directory per process visible to the reader's pid
+/// namespace (zombies included) and the names that still answer through the VFS intercepts. Every entry reports the
+/// inode number `stat` reports (`vfs_server::proc_path_ino`).
+struct RootProv;
+fn path_of(name: &[u8]) -> alloc::vec::Vec<u8> { let mut p = alloc::vec::Vec::with_capacity(6 + name.len()); p.extend_from_slice(b"/proc/"); p.extend_from_slice(name); p }
+impl fscore::synth::DirProvider for RootProv {
+    fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        if vfs_server::proc_pid_name_live(name) { return Some(Spec::dir(0o555)); }
+        let mut i = 0;
+        while let Some((n, dir)) = vfs_server::proc_root_legacy(i, &root_owned) {
+            if n == name { return Some(if dir { Spec::dir(0o555) } else { Spec::text("") }); }
+            i += 1;
+        }
+        None
+    }
+    fn entry(&self, idx: usize) -> Option<(alloc::vec::Vec<u8>, Spec)> { self.entry_from(idx as u64).map(|(_, n, s)| (n, s)) }
+    fn entry_from(&self, cursor: u64) -> Option<(u64, alloc::vec::Vec<u8>, Spec)> {
+        if cursor < LEGACY {
+            if let Some((pid, name)) = vfs_server::proc_root_pid_from(cursor as u32) { return Some((pid as u64 + 1, name, Spec::dir(0o555))); }
+        }
+        let idx = cursor.max(LEGACY) - LEGACY;
+        vfs_server::proc_root_legacy(idx as usize, &root_owned)
+            .map(|(n, dir)| (LEGACY + idx + 1, n.to_vec(), if dir { Spec::dir(0o555) } else { Spec::text("") }))
+    }
+    fn ino_of(&self, name: &[u8]) -> u64 { vfs_server::proc_path_ino(&path_of(name)) }
 }
 
 fn errno(e: i32) -> fscore::errno::Errno { fscore::errno::Errno(-e) }
@@ -72,7 +106,9 @@ fn caller_cx() -> fscore::types::Cx {
 }
 
 fn build(fs: &Synth) {
+    let _ = fs.add_ino(fscore::synth::ROOT, b"sys", Spec::dir(0o555), vfs_server::proc_path_ino(b"/proc/sys"));
     build_sys(fs);
+    let _ = fs.set_provider(fscore::synth::ROOT, Arc::new(RootProv));
     for (name, thread) in [("self", false), ("thread-self", true)] {
         let f: fscore::synth::LinkFnCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_self_link_text(thread, cx.pid, o); });
         let _ = fs.add_path(name, Spec::link_cx(f));

@@ -2805,6 +2805,54 @@ fn proc_synth_owned(path: &[u8]) -> bool {
             || (path.starts_with(b"/proc/sys/") && proc_sys_kind(path).is_some()))
 }
 
+/// `st_ino` of a /proc path, the number `stat` reports (a hash of the canonical path): the synth root listing gives its
+/// entries the same one, so `readdir` and `stat` agree.
+pub fn proc_path_ino(path: &[u8]) -> u64 { proc_ino(path) }
+
+/// The next process at or after real pid `from` that the caller's pid namespace can see: (its real pid, its pid in that
+/// namespace as text). The synth /proc root listing cursor is the real pid, so an exiting process neither repeats nor
+/// skips an entry between two `getdents`.
+pub fn proc_root_pid_from(from: u32) -> Option<(u32, alloc::vec::Vec<u8>)> {
+    let rn = sched::pidns::cur();
+    let mut next = from;
+    loop {
+        let mut one = [0u32; 256];
+        if sched::process_pids_from(next, &mut one) == 0 { return None; }
+        let p = one[0];
+        let v = if rn == 0 { p } else { sched::pidns::to_v(rn, p) };
+        if v != 0 {
+            let mut name = alloc::vec::Vec::with_capacity(10);
+            let mut d = [0u8; 10]; let mut k = 0; let mut x = v;
+            loop { d[k] = b'0' + (x % 10) as u8; k += 1; x /= 10; if x == 0 { break; } }
+            for j in (0..k).rev() { name.push(d[j]); }
+            return Some((p, name));
+        }
+        next = p + 1;
+    }
+}
+
+/// True when `/proc/<name>` is a process directory the caller can see (digits naming a live pid in its namespace).
+pub fn proc_pid_name_live(name: &[u8]) -> bool {
+    let mut p = alloc::vec::Vec::with_capacity(6 + name.len());
+    p.extend_from_slice(b"/proc/"); p.extend_from_slice(name);
+    proc_pid_dir(&p).is_some()
+}
+
+/// The `idx`-th name `readdir("/proc")` lists that is neither a process directory nor in `skip` (names the synth root
+/// carries itself): RAMFS directories then RAMFS files directly under /proc, as the VFS listing walks them. `true` = directory.
+pub fn proc_root_legacy(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'static [u8], bool)> {
+    let mut n = 0usize;
+    let mut one = |path: &'static [u8], dir: bool| -> Option<(&'static [u8], bool)> {
+        let name = path.strip_prefix(b"/proc/")?;
+        if name.is_empty() || name.contains(&b'/') || skip(name) { return None; }
+        if n == idx { return Some((name, dir)); }
+        n += 1; None
+    };
+    for &d in RAMFS_DIRS { if let Some(r) = one(d, true) { return Some(r); } }
+    for e in RAMFS { if let Some(r) = one(e.path, false) { return Some(r); } }
+    None
+}
+
 /// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
 /// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
 #[derive(Clone, Copy)]
