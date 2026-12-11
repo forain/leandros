@@ -399,6 +399,12 @@ pub mod sys_fsk {
         pub fn kapi_serve_seed(sb: usize, dir: u64, name: *const u8, nlen: usize, ent: *const Entry) -> i32;
         /// (sb, ino, seed or null, attr out, gen out) -> 0 or -errno.
         pub fn kapi_serve_iview(sb: usize, ino: u64, seed: *const Entry, attr: *mut Attr, gen: *mut u32) -> i32;
+        /// (sb, ino, attr out) -> 0, -61 when no valid cached attributes (never asks the filesystem).
+        pub fn kapi_serve_iview_peek(sb: usize, ino: u64, attr: *mut Attr) -> i32;
+        /// The mount's superblock id (page cache key space): >= 0, or -19.
+        pub fn kapi_serve_sbid(sb: usize) -> i64;
+        /// Only callers with exactly these effective ids reach the mount.
+        pub fn kapi_serve_set_owner(sb: usize, uid: u32, gid: u32) -> i32;
         /// (sb, ino, fh, src, len, cx, written out, offset out) -> 0 or -errno.
         pub fn kapi_serve_append_write(sb: usize, ino: u64, fh: u64, src: *const u8, len: usize, cx: *const Cx, n: *mut usize, off: *mut u64) -> i32;
         /// (sb, ino, cred, cx, now_ns) -> 0 or -errno.

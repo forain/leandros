@@ -6,11 +6,11 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use fscore::serve::Serve;
 use fscore::*;
-use spin::{Mutex, Once};
+use spin::Mutex;
 
-use crate::ops::Cr;
+use crate::Cr;
+use crate::kenv;
 use crate::proto::{self as px, u32_at, u64_at, ATTR_SZ, ENTRY_SZ};
 use crate::proto::{ACCESS, BATCH_FORGET, CREATE, FALLOCATE, FLUSH, FORGET, FSYNC, FSYNCDIR, GETATTR, GETXATTR, LINK, LISTXATTR, LOOKUP, MKDIR, MKNOD, OPEN, OPENDIR, READ, READDIR, READDIRPLUS, READLINK, RELEASE, RELEASEDIR, REMOVEXATTR, RENAME, RENAME2, RMDIR, SETATTR, SETXATTR, STATFS, SYMLINK, UNLINK, WRITE};
 use crate::proto::{F_ATOMIC_O_TRUNC, F_DO_READDIRPLUS, F_SETXATTR_EXT, NOTIFY_DELETE, NOTIFY_INVAL_ENTRY, NOTIFY_INVAL_INODE, NOTIFY_RETRIEVE, NOTIFY_STORE};
@@ -28,7 +28,11 @@ const O_TRUNC: u32 = 0o1000;
 const O_APPEND: u32 = 0o2000;
 
 #[derive(Clone, Copy)]
-pub struct FuseCfg { pub default_perms: bool, pub rdonly: bool, pub readdirplus: bool }
+pub struct FuseCfg {
+    pub default_perms: bool, pub rdonly: bool, pub readdirplus: bool,
+    /// Module build: only this (uid, gid) reaches the mount (no `allow_other`); the kernel enforces it at the Serve.
+    pub owner: Option<(u32, u32)>,
+}
 
 struct Node { nlookup: u64, kind: u32, gen: u64, tick: u64 }
 #[derive(Clone, Copy)]
@@ -51,7 +55,7 @@ pub struct FuseFs {
     tr: Arc<dyn FuseTransport>,
     cfg: FuseCfg,
     st: Mutex<St>,
-    serve: Once<Weak<Serve>>,
+    pub(crate) sv: kenv::ServeBind,
     pub ctr: Counters,
     pc: Pc,
 }
@@ -75,7 +79,7 @@ fn attr_of(b: &[u8], gen: u64) -> R<Attr> {
     let bs = u32_at(b, 80);
     Ok(Attr {
         mode: a.mode(), nlink: a.nlink(), uid: a.uid(), gid: a.gid(),
-        rdev: vfs_server::makedev(rd >> 8, rd & 0xff), size: a.size().min(i64::MAX as u64), blocks: a.blocks(),
+        rdev: kenv::makedev(rd >> 8, rd & 0xff), size: a.size().min(i64::MAX as u64), blocks: a.blocks(),
         blksize: if bs == 0 { 4096 } else { bs },
         atime_ns: ns(at.0 as u64, at.1 as u32), mtime_ns: ns(mt.0 as u64, mt.1 as u32), ctime_ns: ns(ct.0 as u64, ct.1 as u32),
         btime_ns: 0, attributes: 0, gen: (gen ^ (gen >> 32)) as u32,
@@ -87,18 +91,18 @@ impl FuseFs {
         let mut nodes = BTreeMap::new();
         nodes.insert(1, Node { nlookup: 1, kind: S_IFDIR, gen: 0, tick: 0 });
         FuseFs {
-            tr, cfg, serve: Once::new(), ctr: Counters::default(), pc: Pc::new(),
+            tr, cfg, sv: kenv::ServeBind::new(), ctr: Counters::default(), pc: Pc::new(),
             st: Mutex::new(St { nodes, handles: BTreeMap::new(), clock: 0, no_access: false, no_create: false, no_open: false, no_opendir: false }),
         }
     }
-    pub fn bind(&self, s: Weak<Serve>) { self.serve.call_once(|| s); }
-    fn serve(&self) -> Option<Arc<Serve>> { self.serve.get().and_then(|w| w.upgrade()) }
+    #[cfg(feature = "kernel")]
+    pub fn bind(&self, s: Weak<fscore::serve::Serve>) { self.sv.bind(s); }
     fn init(&self) -> InitInfo { self.tr.init() }
 
     /// The calling task as a context, for operations the traits give no `Cx` (getattr, readdir, ...).
     fn cx_now() -> Cx {
-        let pid = sched::current_pid() as u32;
-        let c = vfs_server::cred_of(pid);
+        let pid = kenv::current_pid();
+        let c = kenv::cred_of(pid);
         Cx { pid, fsuid: c.euid, fsgid: c.egid, ..Cx::default() }
     }
     fn cr(cx: &Cx) -> Cr { Cr { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid } }
@@ -134,7 +138,7 @@ impl FuseFs {
                 None => { s.nodes.insert(nodeid, Node { nlookup: 1, kind, gen, tick }); }
             }
         }
-        if changed { if let Some(sv) = self.serve() { sv.bump_ns_gen(); } }
+        if changed { self.sv.bump_ns_gen(); }
         if bad { Err(EIO) } else { Ok(()) }
     }
 
@@ -152,7 +156,7 @@ impl FuseFs {
             c.into_iter().filter_map(|(_, id)| s.nodes.remove(&id).map(|n| (id, n.nlookup))).collect()
         };
         if v.is_empty() { return; }
-        if let Some(sv) = self.serve() { sv.bump_ns_gen(); }
+        self.sv.bump_ns_gen();
         self.forget(v);
     }
 
@@ -162,7 +166,7 @@ impl FuseFs {
         if n.kind == a.kind() { return Ok(()); }
         n.kind = a.kind();
         drop(s);
-        if let Some(sv) = self.serve() { sv.bump_ns_gen(); }
+        self.sv.bump_ns_gen();
         Err(EIO)
     }
 
@@ -227,11 +231,14 @@ impl FuseFs {
         if !self.st.lock().nodes.contains_key(&ino) { return; }
         // off < 0: attributes only (no page range); len 0: to the end of the file.
         let o = if off < 0 { u64::MAX } else { off as u64 };
-        if let Some(sv) = self.serve() { sv.inval_inode(ino, o, len.max(0) as u64); }
+        // The kernel's Serve calls `invalidate` on the file system object; a module's ABI has no such slot, so drop the pages here.
+        #[cfg(feature = "module")]
+        self.pc_invalidate(Ino(ino), o, len.max(0) as u64);
+        self.sv.inval_inode(ino, o, len.max(0) as u64);
     }
     pub fn notify_inval_entry(&self, parent: u64, name: &[u8]) {
         if !valid_name(name) || !self.st.lock().nodes.contains_key(&parent) { return; }
-        if let Some(sv) = self.serve() { sv.inval_entry(parent, name); }
+        self.sv.inval_entry(parent, name);
     }
     /// Handle one decoded notification message body (`code`, payload after the 16 byte header).
     pub fn notify(&self, code: i32, p: &[u8]) {
@@ -314,6 +321,14 @@ impl SuperOps for FuseFs {
         };
         self.forget(v);
     }
+    #[cfg(feature = "module")]
+    fn bind_kernel_serve(&self, sb: usize) {
+        self.sv.bind_sb(sb);
+        if let Some((u, g)) = self.cfg.owner { self.sv.owner_only(u, g); }
+    }
+    /// The mount goes away: FORGET what the daemon was told about, then DESTROY.
+    #[cfg(feature = "module")]
+    fn shutdown(&self) { self.drop_caches(2); self.tr.destroy(); }
     fn evict(&self, ino: Ino, _nlookup: u64) {
         let v = {
             let mut s = self.st.lock();
@@ -624,9 +639,7 @@ impl FuseFs {
             out.push(E { name: name.to_vec(), ino, kind, next: off, ent });
             o += hdr + ((24 + nl + 7) & !7);
         }
-        if let Some(sv) = self.serve() {
-            for e in &out { if let Some(x) = &e.ent { sv.seed(&vfs_server::FSCORE_HOST, dir.0, &e.name, x); } }
-        }
+        for e in &out { if let Some(x) = &e.ent { self.sv.seed(dir.0, &e.name, x); } }
         for e in &out {
             if !sink.push(&e.name, Ino(e.ino), e.kind, e.next, e.ent) { return Ok(()); }
         }
@@ -659,6 +672,12 @@ impl FileOps for FuseFs {
             x => x.map(|_| ()),
         }
     }
+    /// The module ABI's `fallocate` slot carries no handle: FUSE_FALLOCATE needs one, so use a writable open handle of the inode.
+    #[cfg(feature = "module")]
+    fn fallocate(&self, ino: Ino, mode: u32, off: u64, len: u64) -> R<()> {
+        let (fh, _) = self.writer_of(ino).ok_or(EBADF)?;
+        self.fallocate_fh(ino, fh, mode, off, len, &Self::cx_now())
+    }
     fn fallocate_fh(&self, ino: Ino, fh: Fh, mode: u32, off: u64, len: u64, cx: &Cx) -> R<()> {
         self.known(ino)?;
         let mut b = [0u8; 32];
@@ -667,7 +686,7 @@ impl FileOps for FuseFs {
         self.call(FALLOCATE, ino.0, &Self::cr(cx), &[&b])?;
         // Hole punch / zero / collapse / insert change data under the cache; a size extension changes attributes.
         if mode & (2 | 8 | 0x10 | 0x20) != 0 { self.pc_drop_all(ino); }
-        if let Some(sv) = self.serve() { sv.drop_inode(ino.0); }
+        self.sv.drop_inode(ino.0);
         Ok(())
     }
     fn write_append(&self, ino: Ino, fh: Fh, src: *const u8, len: usize, cx: &Cx) -> R<(usize, u64)> { self.append(ino, fh, src, len, cx) }
@@ -681,7 +700,7 @@ impl FileOps for FuseFs {
         while done < len {
             let n = (len - done).min(self.max_io());
             let r = match self.rd(ino, fh, off, n, &cr) { Ok(r) => r, Err(e) => { if done > 0 { break; } return Err(e); } };
-            if !r.is_empty() && unsafe { sched::uaccess::copy_raw(dst.add(done), r.as_ptr(), r.len()) } != 0 {
+            if !r.is_empty() && unsafe { kenv::copy_raw(dst.add(done), r.as_ptr(), r.len()) } != 0 {
                 return if done > 0 { Ok(done) } else { Err(EFAULT) };
             }
             done += r.len(); off += r.len() as u64;
@@ -711,7 +730,7 @@ impl FuseFs {
         while done < len {
             let n = (len - done).min(self.max_io());
             let mut data = alloc::vec![0u8; n];
-            if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), src.add(done), n) } != 0 {
+            if unsafe { kenv::copy_raw(data.as_mut_ptr(), src.add(done), n) } != 0 {
                 if done > 0 { break; }
                 return Err(EFAULT);
             }
@@ -721,7 +740,7 @@ impl FuseFs {
         }
         if done > 0 {
             if let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) {
-                fscore::kstore::KSTORE.invalidate_clean_range(key, start / 4096, (start + done as u64 - 1) / 4096);
+                kenv::KSTORE.invalidate_clean_range(key, start / 4096, (start + done as u64 - 1) / 4096);
             }
             self.pc.selfw.lock().insert(ino.0);
         }

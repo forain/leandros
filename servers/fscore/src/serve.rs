@@ -151,6 +151,9 @@ pub struct Serve {
     /// the page-cache key needs both.
     port: core::sync::atomic::AtomicU32,
     sb: core::sync::atomic::AtomicU32,
+    /// `set_owner_only`: when set, only callers with exactly these effective ids reach the filesystem
+    /// (FUSE without `allow_other`). Packed `1 << 63 | uid << 32 | gid`; 0 = open to everyone.
+    owner_gate: core::sync::atomic::AtomicU64,
     /// Per-inode error state of the generic page-cache path.
     #[cfg(feature = "kstore")]
     maps: crate::filemap::Mappings,
@@ -220,6 +223,7 @@ impl Serve {
             files: Mutex::new(Vec::new()), stats: Stats::default(),
             pcread: info.features.has(FsFeatures::PCREAD),
             port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
+            owner_gate: core::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "kstore")]
             maps: crate::filemap::Mappings::new(),
         })
@@ -251,6 +255,16 @@ impl Serve {
     }
     /// drop_caches(2): forget all dentries and inodes.
     pub fn drop_caches(&self) { self.bump_ns_gen(); self.fs.drop_caches(2); }
+    /// Only callers whose effective uid and gid are `uid`/`gid` reach the filesystem (EACCES otherwise; root is no exception).
+    pub fn set_owner_only(&self, uid: u32, gid: u32) { self.owner_gate.store(1 << 63 | (uid as u64) << 32 | gid as u64, SeqCst); }
+    /// The superblock id of the mount (None until the fast table attached a backend).
+    pub fn sb_id(&self) -> Option<u32> {
+        let sb = self.sb.load(Relaxed);
+        if sb != u32::MAX { return Some(sb); }
+        let s = crate::fast::sb_bound(self.port.load(Relaxed))?;
+        self.sb.store(s.0, Relaxed);
+        Some(s.0)
+    }
     pub fn shutdown(&self) { self.bump_ns_gen(); self.files.lock().clear(); self.fs.shutdown(); }
 
     fn neg_ttl(&self) -> u64 { if self.info.features.has(FsFeatures::REMOTE) { 1_000_000_000 } else { TTL_FOREVER } }
@@ -589,6 +603,8 @@ impl Serve {
         let ro = self.is_ro();
         if ro && is_mutating(msg.tag) { return er(EROFS); }
         let c = host.cred(caller);
+        let gate = self.owner_gate.load(SeqCst);
+        if gate != 0 && msg.tag != VFS_CLOSE && (c.euid != ((gate >> 32) & 0x7fff_ffff) as u32 || c.egid != gate as u32) { return er(EACCES); }
         let cx = mkcx(caller, &c);
         let a = |n| arg(msg, n);
         let prefix = self.pfx();

@@ -1,7 +1,7 @@
 //! `FuseTransport`: how requests reach a FUSE server and replies come back. `/dev/fuse`
 //! ([`DevTransport`]) is the only implementation today; a virtqueue (virtiofs) is the next.
 use alloc::vec::Vec;
-use crate::ops::Cr;
+use crate::Cr;
 
 /// What INIT negotiated (zeroed until the reply arrived).
 #[derive(Clone, Copy, Default)]
@@ -32,6 +32,8 @@ pub trait FuseTransport: Send + Sync {
     fn reply_notify(&self, _unique: u64, _nodeid: u64, _parts: &[&[u8]]) {}
     fn init(&self) -> InitInfo;
     fn dead(&self) -> bool;
+    /// The mount is going away: DESTROY (bounded wait) and release the connection.
+    fn destroy(&self) {}
 }
 
 /// The `/dev/fuse` connection `ci` of `CONNS`.
@@ -53,6 +55,8 @@ impl FuseTransport for DevTransport {
         let mut g = crate::CONNS.lock();
         crate::conn_g(&mut g, self.ci, Some(self.open_id)).map_or(InitInfo::default(), |c| c.init)
     }
+    #[cfg(feature = "module")]
+    fn destroy(&self) { crate::conn_destroy(self.ci, self.open_id) }
     fn dead(&self) -> bool {
         let mut g = crate::CONNS.lock();
         crate::conn_g(&mut g, self.ci, Some(self.open_id)).map_or(true, |c| c.dead)

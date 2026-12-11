@@ -203,9 +203,12 @@ version = "0.1.0"
 dependencies = [
  "fscore",
  "ipc",
+ "kmod-fs",
+ "kmod-rt",
  "sched",
  "spin",
  "vfs-server",
+ "xattr",
 ]
 
 [[package]]
@@ -367,6 +370,17 @@ dependencies = [
  "kmod-abi",
  "spin",
  "xattr",
+]
+
+[[package]]
+name = "kmod-fuse"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "fuse-server",
+ "kmod-fs",
+ "kmod-rt",
+ "spin",
 ]
 
 [[package]]

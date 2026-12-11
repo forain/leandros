@@ -3,9 +3,24 @@ name = "fuse-server"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = ["kernel"]
+# Built into the kernel: kenv.rs calls sched, vfs-server and the fscore kernel services directly; the
+# legacy path walker (ops.rs) and the `fscore.fs=` knob exist.
+kernel = ["dep:ipc", "dep:sched", "dep:vfs-server", "fscore/kernel", "fscore/kstore"]
+# Built as the loadable module modules/fuse: kenv.rs calls the kapi_* file-system group (kmod-fs); the
+# server is the fscore::serve one only (no legacy path).
+module = ["dep:kmod-fs", "dep:kmod-rt"]
+
 [dependencies]
-ipc   = { path = "../../ipc" }
-sched = { path = "../../sched" }
-vfs-server = { path = "../vfs" }
-fscore = { path = "../fscore", default-features = false, features = ["kstore"] }
+ipc   = { path = "../../ipc", optional = true }
+sched = { path = "../../sched", optional = true }
+vfs-server = { path = "../vfs", optional = true }
+fscore = { path = "../fscore", default-features = false }
+xattr = { path = "../xattr" }
+kmod-rt = { path = "../../lib/kmod-rt", optional = true }
+kmod-fs = { path = "../../lib/kmod-fs", optional = true }
 spin.workspace = true

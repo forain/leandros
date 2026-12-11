@@ -157,6 +157,7 @@ pub fn init() {
     let mut tmpfs = def("tmpfs", NODEV, Some(sc::mount_tmpfs), Some(sc::umount_tmpfs), Some(sc::remount_tmpfs));
     tmpfs.reconf = Some(sc::reconf_tmpfs);
     let _ = register(tmpfs);
+    #[cfg(feature = "drv-fuse-fs")]
     let _ = register(def("fuse", NODEV, Some(sc::mount_fuse), Some(sc::umount_fuse), None));
     let _ = register(def("fuseblk", HIDDEN, None, None, None));
     #[cfg(feature = "drv-xfs-fs")]
@@ -195,11 +196,14 @@ fn serve_dispatch(msg: &ipc::Message, caller: u32, port: u32) -> ipc::Message {
 
 /// Fast path of every Serve mount: reads go to the file system's `read_user` (page cache in the
 /// kernel; a hit never reaches the type's code). Read-only types keep the default EBADF pwrite.
-struct ServeFast;
-static SERVE_FAST: ServeFast = ServeFast;
+/// `map`: demand-paged mmap/exec allowed. A REMOTE file system (FUSE) answers from a daemon that a page fault cannot wait for.
+struct ServeFast { map: bool }
+static SERVE_FAST: ServeFast = ServeFast { map: true };
+static SERVE_FAST_NOMAP: ServeFast = ServeFast { map: false };
 
 impl fscore::fast::FastFs for ServeFast {
-    fn pread(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, _pid: u32) -> Option<isize> {
+    fn pread(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, pid: u32) -> Option<isize> {
+        if !self.map { return Some(Self::remote_pread(port, file_id, dst, len, pos, pid)); }
         Some(Self::read_fid(port, file_id, dst, len, pos))
     }
     fn ino_of(&self, port: u32, file_id: u64) -> Option<u64> {
@@ -211,12 +215,46 @@ impl fscore::fast::FastFs for ServeFast {
     fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
         Self::read_fid(port, file_id, dst, len, pos)
     }
+    fn can_map(&self) -> bool { self.map }
     fn close(&self, port: u32, file_id: u64) {
         if let Some(sv) = fscore::serve::get(port) { sv.close(file_id); }
+    }
+    // A writable type goes through the message path (the Serve handler: setid kill, O_APPEND, quotas); read-only keeps EBADF.
+    // A REMOTE one (FUSE) writes through the file system's `write_file` with the caller's credentials, as the built-in FUSE backend did.
+    fn pwrite(&self, port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> Option<isize> {
+        if !self.map { return Some(Self::remote_pwrite(port, file_id, src, len, pos, append, pid)); }
+        match fscore::serve::get(port) { Some(sv) if !sv.info.features.has(fscore::FsFeatures::RDONLY) => None, _ => Some(-9) }
     }
 }
 
 impl ServeFast {
+    fn remote_cx(pid: u32) -> fscore::Cx { let c = vfs_server::cred_of(pid); fscore::Cx { pid, fsuid: c.euid, fsgid: c.egid, ..fscore::Cx::default() } }
+
+    /// pread(2) on a REMOTE file system: `read_file` (its own page cache and readahead) on the open handle.
+    fn remote_pread(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, pid: u32) -> isize {
+        let Some(sv) = fscore::serve::get(port) else { return -9 };
+        let Some((ino, dir, fh, ..)) = sv.file_info(file_id) else { return -9 };
+        if dir { return -21; }
+        match sv.fs.read_file(fscore::Ino(ino), fh, pos, dst, len, &Self::remote_cx(pid)) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
+    }
+
+    /// pwrite(2) on a REMOTE file system: set-id bits dropped first, O_APPEND through `append_write`, then `write_file`.
+    fn remote_pwrite(port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> isize {
+        let Some(sv) = fscore::serve::get(port) else { return -9 };
+        if sv.is_ro() { return -30; }
+        let Some((ino, dir, fh, _, flags)) = sv.file_info(file_id) else { return -9 };
+        if dir { return -21; }
+        if flags & 3 == 0 { return -9; }
+        let cx = Self::remote_cx(pid);
+        if len > 0 {
+            if let Err(e) = sv.kill_priv_at(ino, &vfs_server::cred_of(pid), &cx, sched::monotonic_ns()) { return e.neg() as isize; }
+        }
+        let r = if append { sv.append_write(ino, fh, src, len, &cx).map(|x| x.0) }
+                else { sv.fs.write_file(fscore::Ino(ino), fh, pos, src, len, &cx) };
+        sv.drop_inode(ino);
+        match r { Ok(n) => n as isize, Err(e) => e.neg() as isize }
+    }
+
     fn read_fid(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
         match sv.file(file_id) {
@@ -253,6 +291,7 @@ fn serve_mount_pinned(
         Ok(f) => f,
         Err(e) => { ipc::port::close(port); return Err(e); }
     };
+    let remote = fs.info().features.has(fscore::FsFeatures::REMOTE);
     let fs_for_bind = fs.clone();
     let sv = fscore::serve::Serve::new(fs, mp);
     fs_for_bind.bind_serve(Arc::downgrade(&sv) as alloc::sync::Weak<dyn core::any::Any + Send + Sync>);
@@ -264,7 +303,7 @@ fn serve_mount_pinned(
     ipc::port::register_kernel_handler(port, serve_dispatch);
     vfs_server::register_mount(mp, port, devstr, ty.name());
     if ro { vfs_server::set_mount_rdonly_by_port(port, true); }
-    if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &SERVE_FAST); }
+    if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, if remote { &SERVE_FAST_NOMAP } else { &SERVE_FAST }); }
     Ok(port)
 }
 
@@ -284,8 +323,14 @@ pub fn serve_unmount(mp: &str) -> bool {
 }
 
 /// `UmountFn` of every Serve-based type.
-pub fn umount_serve(target: &str, _flags: usize) -> Option<isize> {
+pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
+    // FUSE (a module type): open files make umount EBUSY unless MNT_FORCE/MNT_DETACH, as the built-in server does.
+    if flags & 3 == 0 {
+        let busy = MOUNTS.lock().iter().find(|m| m.mp == target).map_or(false, |m| m._ty.name() == "fuse" && m.serve.open_files() > 0);
+        if busy { return Some(-16); }
+    }
     if serve_unmount(target) {
+        vfs::set_mount_noexec(target.trim_end_matches('/'), false);
         if target != "/" { vfs::inotify_unmounted(target.as_bytes()); }
         Some(0)
     } else { None }

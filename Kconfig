@@ -49,6 +49,15 @@ config XFS_FS
 	  MODULES=y): mount -t xfs autoloads it; the xfs.* kernel command line knobs do not apply to the
 	  module (norecovery is a mount option), and rmmod is EBUSY while a volume is mounted.
 
+config FUSE_FS
+	tristate "FUSE (filesystem in userspace): /dev/fuse and mount -t fuse"
+	default y
+	help
+	  The /dev/fuse protocol server (INIT 7.40, page cache with writeback, notify, hostile-server
+	  checks). =m builds fuse.ko (needs MODULES=y): opening /dev/fuse or mount -t fuse autoloads it
+	  (aliases `char 10 229`, `fs fuse`); rmmod is EBUSY while a mount exists or /dev/fuse is open.
+	  The `fscore.fs=` knob and the legacy path walker (`fscore=0`) only exist in the =y build.
+
 config PCI
 	def_bool y
 

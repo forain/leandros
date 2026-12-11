@@ -10221,6 +10221,7 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
 
 }
 
+#[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn mount_fuse(c: &MountCall<'_>) -> isize {
     sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex)
 }
@@ -10362,7 +10363,7 @@ pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
     }
     match crate::fstype::serve_mount(&ty, dev, mount_point, read_only, ro_only,
                                      |_port| fst.get_tree(&ctx).map_err(|e| -e.0)) {
-        Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); 0 }
+        Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); vfs::set_mount_noexec(mount_point, c.flags & 8 != 0); 0 }
         Err(e) => e as isize,
     }
 }
@@ -11072,6 +11073,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
 }
 
 /// mount(2) of a FUSE filesystem: `data` names the daemon's /dev/fuse fd.
+#[cfg(feature = "drv-fuse-fs")]
 fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra) -> isize {
     const MS_RDONLY: usize = 1;
     const MS_NOSUID: usize = 2;
@@ -11128,6 +11130,7 @@ pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isiz
     Some(r)
 }
 
+#[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize> {
     if !vfs::list_mounts().iter().any(|e| e.in_use && e.prefix == target_str && e.fstype.starts_with("fuse")) { return None; }
     // MNT_FORCE (1) | MNT_DETACH (2)

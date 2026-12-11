@@ -67,6 +67,9 @@ drv-hdmi-audio = ["drivers/hdmi-audio"]
 # Read-only XFS server (lane xfsrosrv). CONFIG_XFS_FS=y; =m builds modules/xfs instead (mod-xfs-fs).
 drv-xfs-fs = ["dep:xfs-server"]
 mod-xfs-fs = []
+# FUSE (lane fusemod6b). CONFIG_FUSE_FS=y; =m builds modules/fuse instead (mod-fuse-fs): no built-in /dev/fuse, mount_fuse or fuse type.
+drv-fuse-fs = ["dep:fuse-server"]
+mod-fuse-fs = []
 mod-hdmi-audio = []
 
 [dependencies]
@@ -81,7 +84,7 @@ boot       = { path = "../boot" }
 drivers    = { path = "../drivers" }
 vfs-server  = { path = "../servers/vfs" }
 evdev-server = { path = "../servers/evdev" }
-fuse-server = { path = "../servers/fuse" }
+fuse-server = { path = "../servers/fuse", optional = true }
 memfs-server = { path = "../servers/memfs" }
 sysfs-server = { path = "../servers/sysfs" }
 drm-server = { path = "../servers/drm" }

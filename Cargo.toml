@@ -42,6 +42,7 @@ members = [
     "modules/hello",
     "modules/hellofs",
     "modules/xfs",
+    "modules/fuse",
     "modules/kmbad-hang",
     "modules/kmbad-reload",
     "modules/kmbad-thread",

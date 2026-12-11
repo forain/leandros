@@ -97,9 +97,11 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         }
     }
     crate::fstype::init();
+    #[cfg(feature = "drv-fuse-fs")]
     fuse_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     f2fs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     memfs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
+    #[cfg(feature = "drv-fuse-fs")]
     if let Some(p) = fuse_server::init(0) {
         serial_print_str("[INIT] fuse server port: ");
         crate::print_number(p);

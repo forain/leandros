@@ -142,6 +142,23 @@ pub extern "C" fn kapi_serve_iview(sb: usize, ino: u64, seed: *const fscore::Ent
         Err(e) => eno(e),
     }
 }
+/// Cached attributes of `ino` that are still valid, without asking the filesystem (a notify must not wait on its daemon).
+/// 0 and `*attr` filled, or -61 (ENODATA) when nothing valid is cached.
+#[no_mangle]
+pub extern "C" fn kapi_serve_iview_peek(sb: usize, ino: u64, attr: *mut fscore::Attr) -> i32 {
+    let Some(s) = serve_of(sb) else { return -19 };
+    match s.iview_peek(&vfs_server::FSCORE_HOST, ino) { Some(a) => { unsafe { *attr = a; } 0 } None => -61 }
+}
+/// The superblock id (page cache key space, `fscore::fast::key_of`) of the live mount `sb`: >= 0, or -19.
+#[no_mangle]
+pub extern "C" fn kapi_serve_sbid(sb: usize) -> i64 {
+    match serve_of(sb).and_then(|s| s.sb_id()) { Some(i) => i as i64, None => -19 }
+}
+/// Only callers with exactly these effective ids reach the mount (FUSE without allow_other).
+#[no_mangle]
+pub extern "C" fn kapi_serve_set_owner(sb: usize, uid: u32, gid: u32) -> i32 {
+    match serve_of(sb) { Some(s) => { s.set_owner_only(uid, gid); 0 } None => -19 }
+}
 #[no_mangle]
 pub extern "C" fn kapi_serve_append_write(sb: usize, ino: u64, fh: u64, src: *const u8, len: usize, cx: *const fscore::Cx, n: *mut usize, off: *mut u64) -> i32 {
     let Some(s) = serve_of(sb) else { return -19 };
