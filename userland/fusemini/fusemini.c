@@ -12,7 +12,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define BODY "hello from fusemini\n"
+static const char body[] = "hello from fusemini\n";
+#define BODY body
 #define BUFSZ ((1 << 20) + 8192)
 
 struct in_hdr { uint32_t len, opcode; uint64_t unique, nodeid; uint32_t uid, gid, pid, pad; };
@@ -79,7 +80,7 @@ int main(int argc, char **argv)
 			memcpy(&off, a + 8, 8); memcpy(&sz, a + 16, 4);
 			size_t len = sizeof BODY - 1;
 			if (off >= len) reply(fd, h->unique, 0, NULL, 0);
-			else { size_t r = len - off < sz ? len - off : sz; reply(fd, h->unique, 0, BODY + off, r); }
+			else { size_t r = len - off < sz ? len - off : sz; reply(fd, h->unique, 0, body + off, r); }
 			break; }
 		case 28: case 44: { /* READDIR (READDIRPLUS is refused below) */
 			uint64_t off; memcpy(&off, a + 8, 8);
