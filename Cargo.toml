@@ -17,6 +17,7 @@ members = [
     "servers/xfs",
     "servers/fuse",
     "servers/memfs",
+    "servers/overlay",
     "servers/sysfs",
     "servers/xattr",
     "servers/fscore",

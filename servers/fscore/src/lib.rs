@@ -27,6 +27,7 @@ pub mod registry;
 pub mod kstore;
 #[cfg(feature = "kernel")]
 pub mod serve;
+pub mod stack;
 pub mod synth;
 pub mod traits;
 pub mod types;

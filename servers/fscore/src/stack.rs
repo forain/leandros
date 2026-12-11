@@ -1,0 +1,44 @@
+//! Stacking support (fscommon.md row 20/21): a stacking file system (overlay) works over `Layer`s, each one a
+//! mounted file system object plus the ino of the directory the layer is rooted at. A layer pins the mount it
+//! lives on, so that mount cannot be unmounted while a stacking mount uses it (`pinned`).
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use spin::Mutex;
+
+use crate::errno::*;
+use crate::traits::Fs;
+use crate::types::Ino;
+
+/// Page-cache-aware read of a layer inode: `(ino, off, dst, len)` -> bytes read. A layer whose type reads through the
+/// kernel's generic page cache (`FsFeatures::PCREAD`) has no `read_user`; the glue supplies this instead.
+pub type ReadFn = Arc<dyn Fn(Ino, u64, *mut u8, usize) -> R<usize> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Layer {
+    pub fs: Arc<dyn Fs>,
+    /// The directory of `fs` the layer is rooted at.
+    pub root: Ino,
+    pub read: Option<ReadFn>,
+    /// Port of the mount the layer lives on (0 = not a kernel mount, host tests); it is pinned while `pin_port` holds.
+    pub port: u32,
+}
+
+impl Layer {
+    pub fn new(fs: Arc<dyn Fs>, root: Ino) -> Layer { Layer { fs, root, read: None, port: 0 } }
+    /// Read `len` bytes of `ino` at `off` into kernel-or-user memory `dst`.
+    pub fn read_at(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        match &self.read { Some(f) => f(ino, off, dst, len), None => self.fs.read_user(ino, off, dst, len) }
+    }
+}
+
+static PINS: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
+
+/// Count one stacking mount on top of the mount served on `port`.
+pub fn pin_port(port: u32) { if port != 0 { *PINS.lock().entry(port).or_insert(0) += 1; } }
+pub fn unpin_port(port: u32) {
+    if port == 0 { return; }
+    let mut g = PINS.lock();
+    if let Some(n) = g.get_mut(&port) { *n -= 1; if *n == 0 { g.remove(&port); } }
+}
+/// A stacking mount uses the mount on `port` (umount of it is EBUSY).
+pub fn pinned(port: u32) -> bool { port != 0 && PINS.lock().contains_key(&port) }
