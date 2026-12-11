@@ -321,6 +321,7 @@ fn serve_mount_pinned(
     vfs_server::register_mount(mp, port, devstr, ty.name());
     if ro { vfs_server::set_mount_rdonly_by_port(port, true); }
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, if remote { &SERVE_FAST_REMOTE } else { &SERVE_FAST }); }
+    if remote { start_remote_flusher(); }
     Ok(port)
 }
 
