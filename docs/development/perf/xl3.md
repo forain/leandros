@@ -66,7 +66,7 @@ no longer help):
 | row | RUN_QUEUE holds per op before | after |
 |---|---|---|
 | tmpfs / f2fs `stat_hot1` | 3.0 (`current_fs_ctx`, `root_arc_of`, `cred_snap_of`) | 0.00 |
-| tmpfs `open_close1` | 5.0 | 0.01 |
+| tmpfs `open_close1` | ~5 (the 3 above, measured; +2 `umask` and `netns_of` seen after step 1) | 0.01 |
 
 Design (`sched/src/fsctx.rs`): every task slot owns a published copy of root, cwd, mount / net / ipc namespace ids,
 umask and the whole `CredSnap` (uids, gids, groups, user namespace, capability sets). The reader is the running
