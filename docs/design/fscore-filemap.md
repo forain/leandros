@@ -47,3 +47,39 @@ It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the
   `cargo test --release --no-default-features --target x86_64-unknown-linux-gnu --test filemap` in `servers/fscore`.
 
 O_DIRECT (alignment, iomap plan, f2fs/xfs direct paths): see fscore-odirect.md.
+
+## Shared file mappings (lane sharedmap, 2026-12-11)
+
+State of `mmap(MAP_SHARED)` on a mounted file system, by case:
+
+| open mode / prot | file system | mapping |
+|---|---|---|
+| `O_RDWR`, any prot | f2fs, tmpfs/memfs (everything that `FastFs::can_map`) | `map_shared_file`: every page is the page-cache frame (`mm::pagecache`), read-only until the first store; the write fault runs `FastFs::page_mkwrite` (SIGBUS = refused), marks the page DIRTY and maps it writable. |
+| `O_RDONLY`, `PROT_READ` | f2fs, xfs (read-only), memfs | demand-paged `map_private_file`: the same cache frame mapped read-only, so it stays coherent with write(2) (write-through) and with stores of other shared mappers; it can never be written (an later `mprotect(PROT_WRITE)` gives a COW private page, not Linux's EACCES). |
+| `MAP_PRIVATE` | all of the above | cache frame read-only, COW on the first store; later write(2)s show through on pages the mapping never stored to, as on Linux. |
+| any | FUSE (`can_map == false`) | eager private copy (see below). |
+| any, `pcache=0` | all | eager private copy (the A/B knob). |
+
+Write-back of a dirty shared page: `msync(MS_SYNC)`, `fsync`/`fdatasync`/`syncfs`/`sync`, munmap + the background task. The file
+system takes the dirty batch (`pagecache::take_dirty`), write-protects the page in every address space
+(`sched::wrprotect_cache_all`, no reverse map), writes it through its `AddressSpaceOps::writepages` and `writeback_done`s it, so a later
+store faults again and re-dirties. Truncate / punch hole drop the cached pages (`pagecache::truncate` / `invalidate_range`) and the
+fault path returns SIGBUS for a page wholly past EOF (`MAP_EOF_SIGBUS`), zeros for the tail of the EOF page. A page cached only because
+a hole was read through the mapping owns no block: st_blocks and SEEK_DATA see only stored pages.
+
+A writable `MAP_SHARED` of a mapping-capable file system whose inode cannot be registered (table full / key unrepresentable) fails with
+ENOMEM; it no longer degrades silently to a private copy.
+
+### FUSE stays on the copy path
+
+A FUSE page fault could sleep for the daemon (the fault plan runs the read outside the address-space lock, so sleeping itself is
+allowed), but three things keep `can_map` false: (1) FUSE_READ/FUSE_WRITE need a file handle (`fh`) and the kernel's fault/writeback
+entry points are per inode, so a mapping would have to keep an open handle alive after `close(2)` (Linux holds a `struct file` per
+VMA) and `writer_of` finds none then; (2) the mapped dirty pages of a FUSE inode are not wired into the background flusher
+(only f2fs's `writeback_tick` and `filemap::writeback_sb` for the generic path), so msync/fsync/munmap would have to be the only
+write-back points and an unmount with live mappings would drop data; (3) a daemon that maps its own mount deadlocks (as on Linux, but
+without the VMA-held handle that lets the daemon's own writeback proceed). Revisit together with the filemap-based FUSE flusher.
+
+Tests: `pcachetest` cases `mmap_coherent`, `mmap_clean`, `mmap_fork`, `truncate`, `shared_two_procs`, `munmap_fsync_private`,
+`truncate_sigbus`, `seek_after_mmap` (f2fs root); `memfstest` mmap cases (tmpfs); `xfsrotest` (read-only mapping of the factory images);
+the crash half (store + msync / munmap + fsync, then power cut and verify) is `pagecache-crashtest.py`.

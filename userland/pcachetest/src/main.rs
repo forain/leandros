@@ -595,6 +595,8 @@ unsafe fn t_seek_after_mmap() -> bool {
     let fd = open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
     if fd < 0 { return why(name, b"open", 0); }
     if ftruncate(fd, 16 * PS) != 0 { close(fd); return why(name, b"ftruncate", 0); }
+    // f2fs counts the inode's own node block in st_blocks (Linux does too): compare against it.
+    let base = blocks_of(fd).unwrap_or(999);
     let map = mmap(core::ptr::null_mut(), 16 * PS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if map as isize == -1 { close(fd); return why(name, b"mmap", get_errno() as u64); }
     let hole_read = *map.add(5 * PS) | *map.add(12 * PS);
@@ -610,9 +612,9 @@ unsafe fn t_seek_after_mmap() -> bool {
     munmap(map, 16 * PS);
     close(fd); unlink(path.as_ptr());
     if hole_read != 0 { return why(name, b"hole not zero", hole_read as u64); }
-    if d0 != -1 || b0 != 0 { return why(name, b"hole read allocated: blocks", b0); }
+    if d0 != -1 || b0 != base { return why(name, b"hole read allocated: blocks", b0); }
     if d1 != (3 * PS) as i64 || h1 != (4 * PS) as i64 || d2 != (10 * PS) as i64 { return why(name, b"seek data/hole", d1 as u64); }
-    if b1 != 16 { return why(name, b"st_blocks after 2 stored pages", b1); }
+    if b1 != base + 16 { return why(name, b"st_blocks after 2 stored pages", b1); }
     report(name, true)
 }
 

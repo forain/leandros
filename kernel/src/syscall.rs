@@ -3571,6 +3571,12 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                     _ => enomem_map_site("mmap/file-private"),
                 };
             }
+            // A writable MAP_SHARED of a page-cache-backed file never degrades to the eager private copy
+            // below (its stores would silently stop reaching the file): the registry could not take the
+            // inode, so fail the map. Only a REMOTE file system (FUSE, `can_map` false) copies, by design.
+            if shared_cached && prot & PROT_WRITE != 0 && fscore::fast::can_exec(port) {
+                return enomem_site("mmap/shared-file/register");
+            }
         }
     }
 
