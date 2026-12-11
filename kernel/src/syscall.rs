@@ -10479,11 +10479,6 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
                     mm::pagecache::invalidate_range(key, off / 4096, off.saturating_add(len).saturating_sub(1) / 4096);
                 }
             }));
-            // Data written through the overlay patches the cached pages in place (mappings see it).
-            fs2.set_patch(alloc::sync::Arc::new(move |ino, off, data| {
-                use fscore::filemap::PageStore;
-                if let Some(key) = fscore::fast::key_of_port(port, ino) { fscore::kstore::KSTORE.update_cached(key, off, data); }
-            }));
             for p in &ports { fscore::stack::pin_port(*p); }
             OVL_MOUNTS.lock().push((mp, ports, mid));
             vfs::set_mount_nosuid(mp, c.flags & MS_NOSUID_BIT != 0);

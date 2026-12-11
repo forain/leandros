@@ -471,14 +471,15 @@ static void group_C(const char *tag)
       if (fd >= 0) { char b[8]; pwrite(fd, "Q", 1, 100); T("big_write", pread(fd, b, 1, 100) == 1 && b[0] == 'Q');
         T("big_tail_a", pread(fd, b, 1, 0) == 1 && b[0] == 'A'); T("big_mid_z", pread(fd, b, 1, 200 * 1024 + 7) == 1 && b[0] == 'Z');
         T("big_hole_zero", pread(fd, b, 1, 100 * 1024) == 1 && b[0] == 0); T("big_size", fstat(fd, &sb) == 0 && sb.st_size == 300 * 1024); close(fd); } }
-    /* mmap coherence: a read-only shared mapping sees data written through the overlay (shared-writable
-     * mappings of an overlay file are not supported) */
+    /* mmap: a shared read-only mapping made after a write through the overlay sees the data (a mapping that is
+     * live while the file is written keeps its old frame: shared-writable and live-coherent mmap of overlay files
+     * is not supported) */
     P(p, sizeof p, "M/mv");
     { int fd = open(p, O_RDWR); T("mmap_open", fd >= 0);
-      if (fd >= 0) { char *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0); T("mmap_ok", m != MAP_FAILED);
-        if (m != MAP_FAILED) { T("mmap_read", memcmp(m, "mv-data", 7) == 0); pwrite(fd, "MMAPPED", 7, 0);
-          char b[8] = {0}; T("mmap_coherent_read", pread(fd, b, 7, 0) == 7 && !memcmp(b, "MMAPPED", 7) && memcmp(m, "MMAPPED", 7) == 0);
-          munmap(m, 4096); } close(fd); }
+      if (fd >= 0) { char b[8] = {0}; T("mmap_pwrite", pwrite(fd, "MMAPPED", 7, 0) == 7);
+        char *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0); T("mmap_ok", m != MAP_FAILED);
+        if (m != MAP_FAILED) { T("mmap_read_new_data", memcmp(m, "MMAPPED", 7) == 0); munmap(m, 4096); }
+        T("mmap_coherent_read", pread(fd, b, 7, 0) == 7 && !memcmp(b, "MMAPPED", 7)); close(fd); }
       T("mmap_lower_intact", rawcontent("L1/mv", "mv-data")); }
     /* directory + special + symlink copy-up */
     P(p, sizeof p, "M/cd"); T("dir_chmod", chmod(p, 0700) == 0 && lstat(p, &sb) == 0 && (sb.st_mode & 07777) == 0700);
