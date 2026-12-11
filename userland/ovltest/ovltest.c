@@ -597,6 +597,7 @@ static void ovl_groups(const char *base, const char *tag)
 
 int main(void)
 {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     if (geteuid() != 0) { printf("SKIP: not root\n"); return 0; }
     kernel_selftest();
     audit("/tmp", "tmpfs");
