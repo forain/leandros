@@ -2160,26 +2160,7 @@ static void bench(int iters) {
     bench_one("open+read /proc/self/cmdline", 0, "/proc/self/cmdline", iters);
 }
 
-static void probe(void) {
-    char p[64]; int fd;
-    if (unshare(CLONE_NEWNS) != 0) printf("unshare failed e=%d\n", errno);
-    { struct stat st; errno = 0; int r = lstat("/proc/self", &st); printf("L1 lstat /proc/self r=%d mode=%o e=%d\n", r, st.st_mode, errno);
-      errno = 0; r = stat("/proc/self", &st); printf("L2 stat /proc/self r=%d mode=%o e=%d\n", r, st.st_mode, errno);
-      snprintf(p, sizeof p, "/proc/%d", (int)getpid()); errno = 0; r = lstat(p, &st); printf("L3 lstat %s r=%d mode=%o e=%d\n", p, r, st.st_mode, errno); }
-    int pfd = open("/proc", O_RDONLY | O_DIRECTORY);
-    snprintf(p, sizeof p, "%d", (int)getpid());
-    errno = 0; fd = open("/proc/self", O_PATH | O_DIRECTORY); printf("P1 open /proc/self OPATH|DIR fd=%d e=%d\n", fd, errno);
-    errno = 0; fd = open("/proc/self", O_RDONLY | O_DIRECTORY); printf("P2 open /proc/self RDONLY|DIR fd=%d e=%d\n", fd, errno);
-    errno = 0; fd = openat(pfd, "self", O_PATH | O_DIRECTORY); printf("P3 openat self OPATH|DIR fd=%d e=%d\n", fd, errno);
-    errno = 0; fd = openat(pfd, "self", O_RDONLY | O_DIRECTORY); printf("P4 openat self RDONLY|DIR fd=%d e=%d\n", fd, errno);
-    errno = 0; fd = openat(pfd, p, O_PATH | O_DIRECTORY); printf("P5 openat pid OPATH|DIR fd=%d e=%d\n", fd, errno);
-    errno = 0; fd = openat(pfd, "self", O_PATH); printf("P6 openat self OPATH fd=%d e=%d\n", fd, errno);
-    errno = 0; fd = openat(pfd, "self/", O_PATH | O_DIRECTORY); printf("P7 openat self/ OPATH|DIR fd=%d e=%d\n", fd, errno);
-    fflush(stdout);
-}
-
 int main(int argc, char **argv) {
-    if (argc > 1 && !strcmp(argv[1], "probe")) { probe(); return 0; }
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(argc > 2 ? atoi(argv[2]) : 20000); return 0; }
     if (argc == 2 && strcmp(argv[1], "--print-faults") == 0) {
         unsigned long mi = 0, ma = 0;
