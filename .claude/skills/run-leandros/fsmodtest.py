@@ -150,6 +150,7 @@ def main():
         # Holders (open fd / mapping): the module is EBUSY while the volume is mounted. A host-namespace umount(2) tears a
         # Serve mount down whatever holds it (same as xfs=y), so afterwards the holder only sees errors: it must neither crash the
         # kernel nor pin the module forever, and a touch AFTER rmmod must not crash either.
+        run("umount /mnt/x")
         for kind in ("fd", "mmap"):
             o = run(f"mount -t xfs -o ro {dev} /mnt/x; echo M_RC=$?; /bin/fsmodhold {kind} {bigf} > /tmp/hold-{kind} 2>&1 & HK=$!; sleep 2; cat /tmp/hold-{kind}; "
                     "kmodctl rmmod xfs; echo EB_RC=$?; grep '^xfs ' /proc/modules | cut -d' ' -f1,5; echo EB_END")
@@ -159,7 +160,7 @@ def main():
             check(f"{kind}: unmount under the holder, touch before and after rmmod: errors only, no crash", "UM_RC=0" in o and "H_END" in o
                   and len(re.findall(r"READ n=|TOUCH ok|SIGBUS", o)) >= 1, o.strip()[-300:])
             o = run("kill $HK; sleep 1; kmodctl rmmod xfs; echo RM2_RC=$?; grep -c '^xfs ' /proc/modules; grep -c xfs /proc/filesystems; echo RM2_END")
-            check(f"{kind} holder gone: module and type gone (or rmmod ENOENT because it already unloaded)", re.search(r"RM2_RC=[02]", o) is not None and re.search(r"RM2_RC=\d+\s*\n0\s*\n0", o) is not None, o.strip()[-200:])
+            check(f"{kind} holder gone: module and type gone (or rmmod ENOENT because it already unloaded)", re.search(r"RM2_RC=[01]", o) is not None and re.search(r"RM2_RC=\d+\s*\n0\s*\n0", o) is not None, o.strip()[-200:])
         # reload x3
         for i in range(3):
             o = run("kmodctl load xfs; echo LD_RC=$?; mount -t xfs -o ro %s /mnt/x; echo MNT_RC=$?; "
@@ -184,10 +185,10 @@ def main():
         # race: 200x mount/read/umount against a background rmmod loop, twice (first warms the caches, second is measured)
         for rnd in (1, 2):
             script = (MEMFN + "; m0=$(memfree); f0=$(ls /proc/self/fd | wc -l); touch /tmp/go; : > /tmp/race.err; "
-                  "( while [ -e /tmp/go ]; do kmodctl rmmod xfs >/dev/null 2>&1; done ) & B=$!; ok=0; bad=0; i=0; "
+                  "( n=0; while [ -e /tmp/go ]; do kmodctl rmmod xfs >/dev/null 2>&1; n=$((n+1)); done; echo $n > /tmp/bn ) & B=$!; ok=0; bad=0; i=0; "
                   "while [ $i -lt 200 ]; do i=$((i+1)); if mount -t xfs -o ro %s /mnt/x 2>>/tmp/race.err; then ls /mnt/x >/dev/null; head -c 8192 %s >/dev/null; "
                   "umount /mnt/x || echo UMFAIL; ok=$((ok+1)); else bad=$((bad+1)); fi; done; rm -f /tmp/go; wait $B; "
-                  "echo RACE_OK=$ok RACE_BAD=$bad; head -c 300 /tmp/race.err; echo; grep -c ZOMBIE /proc/modules; grep ' /mnt/x ' /proc/mounts | wc -l; "
+                  "echo RACE_OK=$ok RACE_BAD=$bad BN=$(cat /tmp/bn); head -c 300 /tmp/race.err; echo; grep -c ZOMBIE /proc/modules; grep ' /mnt/x ' /proc/mounts | wc -l; "
                   "kmodctl rmmod xfs >/dev/null 2>&1; echo RACE_RM_DONE; grep -c '^xfs ' /proc/modules; "
                   "m1=$(memfree); f1=$(ls /proc/self/fd | wc -l); echo MEM_DELTA_KB=$((m0-m1)) FD0=$f0 FD1=$f1; echo RACE_END" % (dev, bigf))
             o = run(script, 580)
@@ -199,10 +200,14 @@ def main():
             tail = o.split("RACE_RM_DONE", 1)[-1]
             check(f"race {rnd}: no Zombie, no stale mount, module gone after the final rmmod", re.search(r"\n0\s*\n0\s*\n", o.split("RACE_BAD=", 1)[-1].split("RACE_RM_DONE")[0].replace("\n\n", "\n") + "\n") is not None and re.search(r"^0\s*$", tail, re.M) is not None, o.strip()[-300:])
             dm = re.search(r"MEM_DELTA_KB=(-?\d+) FD0=(\d+) FD1=(\d+)", o)
+            bn = re.search(r"BN=(\d+)", o)
+            # control: the same number of kmodctl process spawns with no mount and no module (isolates the cost of the rmmod loop itself)
+            c = run(f"{MEMFN}; m0=$(memfree); i=0; while [ $i -lt {bn.group(1) if bn else 1000} ]; do kmodctl rmmod xfs >/dev/null 2>&1; i=$((i+1)); done; m1=$(memfree); echo CTRL_DELTA_KB=$((m0-m1)); echo CT_END", 580)
+            cd = re.search(r"CTRL_DELTA_KB=(-?\d+)", c)
+            print(f"    race {rnd}: {dm.group(0) if dm else '?'} loop-B rounds {bn.group(1) if bn else '?'}; control (same spawns, no mounts): {cd.group(0) if cd else '?'}", flush=True)
             if rnd == 2:
-                check("race (second round): no memory leak (< 4 MiB) and no fd leak", dm is not None and int(dm.group(1)) < 4096 and dm.group(2) == dm.group(3), dm.group(0) if dm else o.strip()[-100:])
-            else:
-                print("    first-round " + (dm.group(0) if dm else "?"), flush=True)
+                check("race (second round): memory growth is what the spawns alone cost (< control + 4 MiB), no fd leak", dm is not None and cd is not None
+                      and int(dm.group(1)) < int(cd.group(1)) + 4096 and dm.group(2) == dm.group(3), f"{dm.group(0) if dm else ''} control {cd.group(0) if cd else ''}")
         o = run("kmodctl load xfs; echo LDF_RC=$?; mount -t xfs -o ro %s /mnt/x; echo MNTF_RC=$?; umount /mnt/x; kmodctl rmmod xfs; echo RMF_RC=$?; echo F_END" % dev)
         check("module still works after the race", "MNTF_RC=0" in o and "RMF_RC=0" in o, o.strip()[-160:])
         # second boot: blacklist
