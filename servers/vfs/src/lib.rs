@@ -13951,18 +13951,31 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
 
 /// Look up a file by absolute path in the initrd CPIO archive.
 /// Returns a `'static` slice to the raw file bytes, or `None` if not found.
+/// name (no leading slash or "./") -> contents, built once from the CPIO archive. stat / access / open of
+/// every path that reaches the RAMFS section used to walk the whole archive linearly (`parse_cpio_hex`
+/// was 2 % of a tmpfs stat). The first entry of a name wins, as in the walk.
+static INITRD_INDEX: spin::Once<alloc::collections::BTreeMap<&'static [u8], &'static [u8]>> = spin::Once::new();
+
 fn find_in_initrd(path: &[u8]) -> Option<&'static [u8]> {
+    if INITRD_BASE.load(atomic::Ordering::SeqCst) == 0 || INITRD_SIZE.load(atomic::Ordering::SeqCst) == 0 { return None; }
+    let idx = INITRD_INDEX.call_once(|| {
+        let mut m = alloc::collections::BTreeMap::new();
+        initrd_walk(&mut |name, data| { m.entry(name).or_insert(data); });
+        m
+    });
+    let query = if path.starts_with(b"/") { &path[1..] } else { path };
+    idx.get(query).copied()
+}
+
+fn initrd_walk(f: &mut dyn FnMut(&'static [u8], &'static [u8])) {
     let initrd_base = INITRD_BASE.load(atomic::Ordering::SeqCst);
     let initrd_size = INITRD_SIZE.load(atomic::Ordering::SeqCst);
-    if initrd_base == 0 || initrd_size == 0 { return None; }
+    if initrd_base == 0 || initrd_size == 0 { return; }
 
     let ptr = mm::phys_to_virt(initrd_base) as *const u8;
     let data: &'static [u8] = unsafe { core::slice::from_raw_parts(ptr, initrd_size) };
 
-    if data.len() < 6 || &data[0..6] != b"070701" { return None; }
-
-    // Strip leading slash from the query path for comparison.
-    let query = if path.starts_with(b"/") { &path[1..] } else { path };
+    if data.len() < 6 || &data[0..6] != b"070701" { return; }
 
     let mut offset = 0usize;
     loop {
@@ -13981,17 +13994,16 @@ fn find_in_initrd(path: &[u8]) -> Option<&'static [u8]> {
         if cpio_name.starts_with(b"/") { cpio_name = &cpio_name[1..]; }
 
         let file_off = (name_off + namesize + 3) & !3;
-        if cpio_name == query {
+        {
             let end = file_off + filesize;
             if end <= data.len() {
-                return Some(&data[file_off..end]);
+                f(cpio_name, &data[file_off..end]);
             }
         }
         let next_off = (file_off + filesize + 3) & !3;
         if next_off <= offset { break; }
         offset = next_off;
     }
-    None
 }
 
 fn parse_cpio_hex(s: &[u8]) -> usize {
@@ -18900,14 +18912,18 @@ fn dev_node_rdev(path: &[u8]) -> u64 {
 /// the query is forwarded to mount servers as VFS_LSTAT rather than VFS_STAT.
 fn stat_common(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message {
     let mut src = DevSrc::Path;
-    let mut r = stat_common_inner(path_ptr, stat_ptr, follow, &mut src);
+    if stat_ptr == 0 { return err_reply(-14); }
+    // One copy of the path for the whole call (it was read three times: inner, the ENOENT ownership
+    // check and the st_dev fill).
+    let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
+    let mut r = stat_common_inner(path_ptr, &pbuf[..plen], stat_ptr, follow, &mut src);
     // A mount port that refused definitively (ENOENT/ENOTDIR/EACCES) owns the path: tell the
     // kernel's stat wrapper (data[8] = 1) so it skips the is_directory + VFS_OPEN re-walks.
     if let DevSrc::Port(_) = src {
         // Only mounts below "/" (and outside the synthesised /proc /sys /dev trees): the root
         // filesystem's ENOENT is not final, `open` synthesises files there (/etc/mtab, resolv.conf, ...).
         if matches!(reply_val(&r), -2 | -20 | -13) {
-            if let Some((pbuf, plen)) = read_cstr_raw(path_ptr) {
+            {
                 let p = &pbuf[..plen];
                 let under = |d: &[u8]| p.starts_with(d) && (p.len() == d.len() || p[d.len()] == b'/');
                 if !(under(b"/proc") || under(b"/sys") || under(b"/dev"))
@@ -18922,19 +18938,14 @@ fn stat_common(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message {
     if reply_val(&r) == 0 {
         match src {
             DevSrc::Port(_) => fill_stat_dev(stat_ptr, src, &[], None),
-            DevSrc::Path => if let Some((pbuf, plen)) = read_cstr_raw(path_ptr) {
-                fill_stat_dev(stat_ptr, DevSrc::Path, &pbuf[..plen], None);
-            },
+            DevSrc::Path => fill_stat_dev(stat_ptr, DevSrc::Path, &pbuf[..plen], None),
             DevSrc::Keep => {}
         }
     }
     r
 }
 
-fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool, src: &mut DevSrc) -> Message {
-    if stat_ptr == 0 { return err_reply(-14); }
-    let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
-    let path = &pbuf[..plen];
+fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool, src: &mut DevSrc) -> Message {
 
     // /proc/self and /proc/thread-self are symlinks: lstat describes the link
     // (S_IFLNK 0777, size = target length), stat the directory it names.
