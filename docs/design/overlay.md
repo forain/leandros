@@ -49,10 +49,11 @@ generic layer adapter (section "Write side" at the end).
 
 ## Known limits
 
-* OPEN BUG (lane ovl2): layers on non-Serve mounts (`VfsFs`) are opt-in (`ovl.vfsfs=1` on the kernel command line;
-  otherwise EINVAL as in ovl1) because the first data write through the adapter blocks forever (likely the VFS
-  handlers' file I/O re-entered from a port handler while the caller's fd lock is held; metadata ops and copy-up
-  reads were not isolated). Serve-backed layers (tmpfs instances, xfs, FUSE, fscore f2fs) are fully supported.
+* Layers on non-Serve mounts (`VfsFs`: the default f2fs `/home`, the built-in tmpfs roots) work and are on by default
+  (`ovl.vfsfs=0` on the kernel command line refuses them with EINVAL as in ovl1). The first-data-write hang was a kernel
+  fault, not a lock: `VfsFs::read_fd`/`write_fd` copied with plain stores to/from the caller's user buffer, which faults
+  under SMAP/PAN inside the port handler and spun the CPU in the panic path with interrupts off (WDOG "no timer tick");
+  both now use the fault-safe `sched::uaccess::copy_raw` (works for kernel and user pointers).
 * Layers may be on ANY mounted file system: a directory on an fscore `Serve` mount is used directly (page-cache
   aware `ReadFn`), any other (the default f2fs `/home`, the built-in tmpfs roots `/tmp` ...) goes through
   `vfs_server::ovl::vfsfs::VfsFs`, a generic `fscore::Fs` over the VFS path operations run as a per-mount pseudo-pid
@@ -63,9 +64,16 @@ generic layer adapter (section "Write side" at the end).
 * Mount namespaces other than 0: not wired (`sys_mount_ns` has no overlay path yet).
 * Access ACL decoding uses the generic Linux-xattr codec; a layer with another codec (f2fs compact) is not
   translated.
-* xattr-form whiteouts (`overlay.whiteout`) are not created (chr 0:0 only; read side honours chr 0:0), `xino=on`,
-  `metacopy`, `redirect_dir`, `index`, `volatile` semantics.
-* Shared writable `mmap` of an overlay file is not supported (a read-only shared mapping sees data written through the
+* xattr-form whiteouts (`overlay.whiteout` on a zero-size regular file inside a directory whose `overlay.opaque` is `x`,
+  as Linux) are honoured on the read side (lookup, readdir, "does a lower have it", write-side whiteout detection);
+  they are never created (whiteouts are chr 0:0). `xino=on`, `metacopy`, `redirect_dir`, `index`, `volatile` semantics
+  are not implemented.
+* NOT DONE (open): mapping the REAL layer file's pages (Linux: `ovl_mmap` maps the real file, so a shared mapping made
+  after copy-up is coherent with writes through any path, and a mapping made before copy-up of a lower file does not
+  see later upper writes, which Linux documents as unspecified). Our mmap faults go through the overlay's own page
+  cache (keyed by the overlay inode), which needs the fault path to alias the overlay inode onto the real file's cache
+  key (`fscore::fast` key of the top layer's port/ino); the earlier in-place page patch hook hung and was dropped.
+  Until then: shared writable `mmap` of an overlay file is not supported (a read-only shared mapping sees data written through the
   overlay: the pages are dropped from the overlay's page cache after each write); a descriptor opened read-only
   before a copy-up keeps reading the new upper data once the page cache is invalidated (Linux documents this as
   unspecified).
