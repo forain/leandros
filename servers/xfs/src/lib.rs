@@ -82,7 +82,7 @@ pub struct Knobs {
     pub norecovery: bool,
     pub refuse_dirty: bool,
     pub cache_mb: u32,
-    /// `fscore.fs=` lists xfs (or is absent): requests go through `fscore::serve`.
+    /// On unless `fscore.fs=` says `none` or `-xfs` (other names, e.g. `f2fs`, do not affect xfs).
     pub fscore: bool,
 }
 
@@ -95,7 +95,7 @@ impl Knobs {
         for t in cmdline.split_ascii_whitespace() {
             if let Some(v) = t.strip_prefix("xfs.mountro=") { k.mountro = v != "0"; }
             else if let Some(v) = t.strip_prefix("xfs.dirty=") { k.norecovery = v == "norecovery"; k.refuse_dirty = v == "refuse"; }
-            else if let Some(v) = t.strip_prefix("fscore.fs=") { k.fscore = v.split(',').any(|x| x == "xfs" || x == "all"); }
+            else if let Some(v) = t.strip_prefix("fscore.fs=") { k.fscore = !v.split(',').any(|x| x == "none" || x == "-xfs"); }
             else if let Some(v) = t.strip_prefix("xfs.cache_mb=") {
                 if let Ok(n) = v.parse::<u32>() { k.cache_mb = n.clamp(1, 256); }
             }

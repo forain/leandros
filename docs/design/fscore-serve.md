@@ -30,8 +30,7 @@ lanes 18/11 and answer through the same `Serve` later (`Fs::legacy` is the per-m
   `fscore::acl` SGI codec) and a (parent, name) hint used to rebuild a path for a handle.
 * Handles: `name_to_handle_at` = (ino, di_gen); `open_by_handle_at` = `Serve::ino_path` (iget with
   generation check, hint chain verified by a walk, else a bounded tree scan); ESTALE otherwise.
-* Knobs: kernel command line `fscore.fs=<list>` (xfs on unless a list without `xfs`/`all` is given;
-  `fscore.fs=none`), mount option `fscore=0|1` per mount.
+* Knobs: kernel command line `fscore.fs=<list>` (xfs on unless the list has `none` or `-xfs`; other names such as `f2fs` never turn xfs off), mount option `fscore=0|1` per mount.
 * Tests: `userland/walktest` (error-order matrix, symlinks, ACL gates, handles, stat/open timing),
   fixture image `tests/xfs/walkimg.sh` (xw), driven by `.claude/skills/run-leandros/xfsrotest.py` on xfs
   and on the f2fs root.
@@ -40,7 +39,7 @@ lanes 18/11 and answer through the same `Serve` later (`Fs::legacy` is the per-m
 
 `servers/fuse` serves mounts through `Serve` over `FuseFs` (`servers/fuse/src/fs.rs`), a FUSE connection
 implementing the fscore traits. The old path walker (`ops.rs::run`) stays selectable: kernel command line
-`fscore.fs=<list>` (FUSE on unless a list without `fuse`/`all` is given, `fscore.fs=none` = legacy) and the
+`fscore.fs=<list>` (FUSE on unless the list has `none` or `-fuse`; `fscore.fs=none` = legacy) and the
 mount option `fscore=0|1` per mount.
 
 * **FuseTransport** (`transport.rs`): `push(op, nodeid, cr, parts) -> unique`, `wait(unique)`, `post` (no reply),
