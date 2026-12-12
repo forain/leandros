@@ -17,6 +17,8 @@ bucketed with `nm -C` (xl3.md method). Lock counts: `[fslock]` windows in dmesg.
 |---|---|---|
 | getdents hot 575 ns/entry (legacy 22) | musl reads dirents with a 2 KiB buffer (~80 entries); `F2fsFs::readdir` snapshotted up to 1024 names (one `Vec` each) per call and the sink refused all but ~80 | `DirSink::room()` hint (fscore getdents sink: free bytes / 24), names in one arena, dirent buffer sized once: 575 -> 53 |
 | randread_4k_cold 48 us (legacy 9.5) | plain reads used the request-sized Linux readahead (4 pages for a 4 KiB miss) while f2fs always used the mmap-style 16-page-start window, which on random reads turns most later reads into hits | `AddressSpaceOps::ra_fault_sizing()` (f2fs true): 48 -> 2.1 us (faster than legacy) |
+
+> Superseded 2026-12-12 (lane rara): the 16-page window only hid misses by reading ~4x the sectors of Linux. f2fs now uses the request-sized read window like xfs and tmpfs; per-miss latency matches Linux (~97 vs ~122 us) at 1.2x the sectors. See docs/design/colddrop.md.
 | create_unlink 108 us t4 (legacy 60) | 8.3 F2FS_MOUNTS acquisitions per create+unlink (legacy 4.0): lookup miss, create, open (separate holds), close, parent/child iview = getattr + ACL xattr_get (two holds each) | `release` uses the lock-free close queue (`fast_close`, shared with VFS_CLOSE); `InodeOps::getattr_acl` (attr + access ACL in one hold); f2fs `create_open` (create + open in one hold): 108 -> 75 |
 
 ## Final numbers (5 reps interleaved, ns/op unless noted; `on` = fscore, `off` = legacy `fscore.fs=-f2fs`)
