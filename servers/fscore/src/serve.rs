@@ -668,7 +668,8 @@ impl Serve {
             let was_clean = clean;
             // `lookup_child_l` builds the credential for the filesystem call even when a cached dentry answers; what
             // matters for a negative fill is whether the directory permission checks above needed it.
-            let built0 = lc.is_built();
+            // (Only with vfs.fast on: the default keeps the old rule, which never filled a negative.)
+            let built0 = lc.is_built() && crate::vfast::mode() == 0;
             let mut node = match self.lookup_child_l(host, cur.ino, cp, lc, &mut clean) {
                 Ok(n) => n,
                 Err(e) => {
