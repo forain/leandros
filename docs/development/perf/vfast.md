@@ -33,7 +33,7 @@ repeats and no routing input changed meanwhile (another task may change the tree
 
 ## Found on the way
 
-* Latent pcache bug: a never-expiring NEGATIVE path-cache entry was never filled, because `lookup_child_l` builds the
+* Latent pcache bug (fix active only with vfs.fast on): a never-expiring NEGATIVE path-cache entry was never filled, because `lookup_child_l` builds the
   credential for the filesystem call even when a cached dentry answers, and the fill rule tested `!lc.is_built()` afterwards.
   stat_missing therefore walked the dentry cache on every call. The test is now taken before the lookup (only the directory
   permission checks decide).
