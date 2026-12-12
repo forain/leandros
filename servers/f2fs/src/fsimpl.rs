@@ -655,7 +655,11 @@ impl fscore::FileOps for F2fsFs {
         let i = i32_of(ino)?;
         let fl = flags as u64;
         let port = self.port;
-        let r = run_mutating(port, |ms| open_slot(ms, i, fl)).unwrap_or(Err(X_EIO))?;
+        // Only an open that can write is throttled (the old path's `open_w`): a reader, above all a no-sleep caller
+        // such as request_firmware under a spin lock, must never run or wait out a checkpoint.
+        let can_write = fl & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0;
+        let r = if can_write { run_mutating(port, |ms| open_slot(ms, i, fl)) } else { with_mount(port, |ms| open_slot(ms, i, fl)) }
+            .unwrap_or(Err(X_EIO))?;
         let sample = maps_of(self.port).peek(ino).map_or(0, |m| m.err.sample());
         self.since.lock().insert(r as u64, sample);
         Ok((Fh(r as u64), OpenFlags(0)))
