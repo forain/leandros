@@ -1142,6 +1142,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_rename_replace(b"/home/.vfstest", b"rename_replace_f2fs\0") { failures += 1; }
     if !test_flock_conflict() { failures += 1; }
     if !test_fcntl_byte_range_conflict() { failures += 1; }
+    if !test_mount_fd_share_stress() { failures += 1; }
     if !test_ofd_locks(b"/tmp/vt_ofd_lock\0", b"ofd_locks_tmpfs\0") { failures += 1; }
     if !test_ofd_locks(b"/home/.vfstest/vt_ofd_lock\0", b"ofd_locks_f2fs\0") { failures += 1; }
     if !test_permission_enforced() { failures += 1; }
@@ -1556,6 +1557,61 @@ unsafe fn test_ofd_locks(path: &[u8], name: &[u8]) -> bool {
     chk!(ofd_lk(fd1, F_OFD_SETLK, F_WRLCK, 200, 1, 0).0 == 0);
     close(fd1);
     unlink(path.as_ptr());
+    report(name, ok)
+}
+
+/// Descriptors on a mounted (f2fs) file shared across fork: the parent and the
+/// child close (or the child exits) concurrently, then both reopen files that
+/// reuse the freed mount-server slots. A double VFS_CLOSE for the last
+/// reference would close the slot the other process just reopened.
+unsafe fn test_mount_fd_share_stress() -> bool {
+    let name = b"mount_fd_share_close_race\0";
+    const N: usize = 8;
+    let mut ok = true;
+    for round in 0..40u32 {
+        let mut fds = [-1i32; N];
+        for i in 0..N {
+            let mut p = *b"/home/.vfstest/fdsh_x\0";
+            p[20] = b'a' + i as u8;
+            let fd = open(p.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+            if fd < 0 { ok = false; break; }
+            let b = [b'A' + i as u8; 16];
+            if write(fd, b.as_ptr(), 16) != 16 { ok = false; }
+            fds[i] = fd;
+        }
+        if !ok { break; }
+        let pid = fork();
+        // Both sides: drop every shared fd (child on even rounds leaves them to exit), reopen
+        // different files, and verify what each fd reads back.
+        let exit_path = pid == 0 && round % 2 == 0;
+        if !exit_path { for i in 0..N { close(fds[i]); } }
+        let tag = if pid == 0 { b'c' } else { b'p' };
+        let mut good = true;
+        let mut nf = [-1i32; N];
+        for i in 0..N {
+            let mut p = *b"/home/.vfstest/fdsh_Xn\0";
+            p[20] = tag; p[21] = b'a' + i as u8;
+            let fd = open(p.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+            if fd < 0 { good = false; continue; }
+            let b = [tag ^ (i as u8); 16];
+            if write(fd, b.as_ptr(), 16) != 16 { good = false; }
+            nf[i] = fd;
+        }
+        for _ in 0..3 {
+            for i in 0..N {
+                if nf[i] < 0 { continue; }
+                let mut r = [0u8; 16];
+                if lseek(nf[i], 0, SEEK_SET) != 0 || read(nf[i], r.as_mut_ptr(), 16) != 16
+                    || r != [tag ^ (i as u8); 16] { good = false; }
+            }
+        }
+        for i in 0..N { if nf[i] >= 0 { close(nf[i]); } }
+        if pid == 0 { exit(if good { 0 } else { 1 }); }
+        let mut st: i32 = -1;
+        wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+        if !good || st != 0 { ok = false; }
+        if !ok { break; }
+    }
     report(name, ok)
 }
 

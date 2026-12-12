@@ -7090,15 +7090,24 @@ fn mount_fdref_shard(port: u32, file_id: u32) -> &'static Mutex<alloc::vec::Vec<
 fn mount_fdref_add(port: u32, file_id: u32, inc: bool) {
     let mut v = mount_fdref_shard(port, file_id).lock();
     if let Some(i) = v.iter().position(|e| e.0 == port && e.1 == file_id) {
-        if inc { v[i].2 += 1; } else { v[i].2 = v[i].2.saturating_sub(1); if v[i].2 == 0 { v.swap_remove(i); } }
+        // A dec to zero leaves a tombstone that exactly one closer claims
+        // (`mount_take_last`); an inc revives it.
+        if inc { v[i].2 += 1; } else { v[i].2 = v[i].2.saturating_sub(1); }
     } else if inc {
         v.push((port, file_id, 1));
     }
 }
 
-/// Is a mounted-file open still named by any descriptor or queued copy?
-fn mount_referenced(port: u32, file_id: u32) -> bool {
-    mount_fdref_shard(port, file_id).lock().iter().any(|e| e.0 == port && e.1 == file_id)
+/// Atomically claim the last-reference close of a mounted-file open: true for
+/// exactly one caller once every descriptor and queued copy is gone. Two
+/// processes sharing the slot after fork that close concurrently can no longer
+/// both send VFS_CLOSE (the second would close a reused slot).
+fn mount_take_last(port: u32, file_id: u32) -> bool {
+    let mut v = mount_fdref_shard(port, file_id).lock();
+    match v.iter().position(|e| e.0 == port && e.1 == file_id) {
+        Some(i) if v[i].2 == 0 => { v.swap_remove(i); true }
+        _ => false,
+    }
 }
 
 /// Open fd-table entries (plus queued copies) on block registry slot `dev`.
@@ -12678,8 +12687,8 @@ fn handle_close(pid: u32, fd: usize) -> Message {
             // fd `fdopendir` makes to run one `readdir` — freed the slot out from
             // under the original, and the next fstat/unlink on it came back
             // EBADF. That is what broke `rm -r`, `du` and every fts-style walk.
-            let still_referenced = mount_referenced(port, file_id);
-            if !still_referenced {
+            let last = mount_take_last(port, file_id);
+            if last {
                 // A flush error (FUSE writeback) is close(2)'s result, like Linux fuse_flush.
                 let v = if let Some(v) = fscore::serve::with_direct(port, |sv| sv.close_direct(file_id as u64)) { v } else {
                     let mut proxy = Message::empty();
@@ -13228,8 +13237,8 @@ fn release_vnode(kind: VnodeKind, pid: u32) {
         // killmt fs_io ran the pool dry (EMFILE for every later open, logins
         // included) after ~100 kills. Same last-reference rule as `handle_close`.
         VnodeKind::MountedFile { port, file_id } => {
-            let still_referenced = mount_referenced(port, file_id);
-            if !still_referenced {
+            let last = mount_take_last(port, file_id);
+            if last {
                 let mut proxy = Message::empty();
                 proxy.tag = VFS_CLOSE;
                 proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
