@@ -6657,6 +6657,11 @@ const EXEC_HEADER_MAX: usize = 512 * 1024;
 /// exec.  On any failure the fd is closed and None is returned so the caller
 /// can fall back to the eager whole-file loader.
 fn open_exec_header(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)> {
+    open_exec_header_k(path, pid, false)
+}
+
+/// `tmp`: accept a tmpfs (`TmpFile`) image instead of a file-system one (the caller maps it from the object's pages).
+fn open_exec_header_k(path: &str, pid: u32, tmp: bool) -> Option<(usize, alloc::vec::Vec<u8>)> {
     // `path` is already absolute (sys_execve resolved it) and lives in kernel
     // memory, so it must bypass sys_open's user-pointer validation.
     let fd = open_kernel_path(path, 0 /* O_RDONLY */, 0);
@@ -6665,10 +6670,10 @@ fn open_exec_header(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)
 
     // Demand paging needs a filesystem-backed file (positional reads via the
     // mount port); anything else (ramfs, devices) uses the eager path.
-    if !matches!(
-        vfs::vfs_get_node_kind(pid, fd),
-        Some(vfs::VnodeKind::MountedFile { .. })
-    ) {
+    let kind = vfs::vfs_get_node_kind(pid, fd);
+    let ok = if tmp { matches!(kind, Some(vfs::VnodeKind::TmpFile { .. })) }
+             else { matches!(kind, Some(vfs::VnodeKind::MountedFile { .. })) };
+    if !ok {
         let _ = sys_close(fd);
         return None;
     }
@@ -6880,6 +6885,7 @@ fn ns_follow_links_ex(kp: KPath, follow: bool) -> Result<KPath, isize> {
 }
 
 fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: bool) -> isize {
+    sched::prof::stamp(21);
     let mut kpath = match ns_follow_links(kpath) { Ok(k) => k, Err(e) => return e };
     let pid = current_pid();
     // A memfd image stays the task's /proc/self/exe past the close-on-exec
@@ -7006,9 +7012,26 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         }
     }
 
-    let vfs_elf_data = if exec_cap == 0 { read_file_from_vfs(path) } else { None };
+    sched::prof::stamp(35);
+    // tmpfs image: map the object's own pages lazily (no whole-image read or copy); .data/.bss are copied.
+    let mut tmp_img: Option<(usize, u64)> = None; // (fd, vmo)
+    if exec_cap == 0 {
+        if let Some((fd, hdr)) = open_exec_header_k(path, pid, true) {
+            let size = sys_lseek(fd, 0, 2 /* SEEK_END */);
+            let vmo = if size > 0 && elf::lazy_vmo_ok(&hdr) && elf::fits_in(&hdr, size as usize) {
+                vfs::vmo_lazy_prepare(pid, fd, 0, size as usize)
+            } else { None };
+            match vmo {
+                Some(v) => { tmp_img = Some((fd, v)); header_data = Some(hdr); }
+                None => { let _ = sys_close(fd); }
+            }
+        }
+    }
+    let lazy_hdr = exec_cap != 0 || tmp_img.is_some();
 
-    let (elf_ptr, elf_len) = if exec_cap != 0 {
+    let vfs_elf_data = if !lazy_hdr { read_file_from_vfs(path) } else { None };
+
+    let (elf_ptr, elf_len) = if lazy_hdr {
         (0usize, 0usize) // unused on the demand-paged path
     } else if let Some(ref data) = vfs_elf_data {
         (data.as_ptr() as usize, data.len())
@@ -7033,7 +7056,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         }
     };
 
-    if exec_cap == 0 && elf_len == 0 { return -22; }
+    if !lazy_hdr && elf_len == 0 { return -22; }
 
     // The image and its interpreter are loaded into the new address space
     // BEFORE argv/envp are collected. The collection holds the global
@@ -7045,13 +7068,16 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     let pt_root = unsafe { arch_alloc_page_table_root() };
     if pt_root == 0 {
         if exec_cap != 0 { exec_file_release(exec_cap); }
+        if let Some((fd, _)) = tmp_img { let _ = sys_close(fd); }
         return enomem_site("execve/page-table-root");
     }
+    sched::prof::stamp(57);
     let mut new_as = alloc::boxed::Box::new(mm::vmm::AddressSpace::new(pt_root));
+    sched::prof::stamp(58);
 
     // Header bytes for inspection: the full image (eager) or just the ELF +
     // program-header + interp-string prefix (demand-paged).
-    let elf_bytes: &[u8] = if exec_cap != 0 {
+    let elf_bytes: &[u8] = if lazy_hdr {
         header_data.as_deref().unwrap_or(&[])
     } else {
         unsafe { core::slice::from_raw_parts(elf_ptr as *const u8, elf_len) }
@@ -7065,10 +7091,22 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     } else { 0 };
     let bias = if e_type == ET_DYN { MAIN_DYN_BASE } else { 0 };
 
-    let elf_info = if exec_cap != 0 {
+    let elf_info = if let Some((tfd, vmo)) = tmp_img {
+        let mut rd = |off: usize, dst: &mut [u8]| -> bool {
+            sys_lseek(tfd, off, 0) >= 0 && read_fd_upto(tfd, dst) == dst.len() as isize
+        };
+        let r = elf::load_lazy_vmo(elf_bytes, &mut new_as, vmo, bias, &mut rd);
+        sched::prof::stamp(59);
+        let _ = sys_close(tfd);
+        match r {
+            Ok(e)  => e,
+            Err(_) => { drop(new_as); return -8; }
+        }
+    } else if exec_cap != 0 {
         // Demand-paged: map PT_LOADs as file-backed lazy VMAs (each takes a
         // reference on exec_cap), no segment data read here.
         let r = elf::load_lazy(elf_bytes, &mut new_as, exec_cap, bias);
+        sched::prof::stamp(59);
         // Drop the creation reference: the image's lifetime is now carried
         // by the VMAs (dropping new_as on the error paths below releases
         // theirs, letting the refcount reach zero and close the file).
@@ -7153,6 +7191,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         }
         }
     }
+    sched::prof::stamp(36);
     // Pin the heap to the main image regardless of whether the interpreter load
     // moved it.
     new_as.heap_start = main_heap;
@@ -7221,6 +7260,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     }
 
 
+    sched::prof::stamp(37);
     // Reserve the user stack. It is demand-paged like any anonymous private
     // mapping: only the pages holding argv/envp/auxv (plus a small prefault
     // below the initial SP, see STACK_PREFAULT) are populated here, the rest
@@ -7419,6 +7459,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     drop(argv);
     drop(envp);
 
+    sched::prof::stamp(38);
     // ── VFS lifecycle and address space replacement ────────────────────────────
     // POSIX execve terminates every *other* thread in the caller's group: the
     // old program image (their code and stacks) is about to be replaced, so any
@@ -7445,8 +7486,10 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // siblings' lists right after, both while the old address space is
     // still mapped (Linux: exec_mm_release).
     sched::robust::release_current();
+    sched::prof::stamp(56);
     let pre_tid = current_pid();
     sched::dethread_current_group();
+    sched::prof::stamp(41);
     // exec unshares: an owner whose table CLONE_FILES children share keeps a
     // private copy (they keep the original); a task on someone else's table
     // (or a private one shared with other processes) leaves it with a copy.
@@ -7483,10 +7526,12 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         net_server::rekey_table(key, tgid);
         epoll_rekey(key, tgid);
     }
+    sched::prof::stamp(42);
     sched::robust::release_orphans(sched::current_tgid());
     let pid = current_pid();
     // The new image's credentials: the set-ID bits of the file, and the
     // saved ids following the effective ones (see exec_setid).
+    sched::prof::stamp(55);
     sched::exec_commit_ids(setid_uid, setid_gid, at_secure);
     // Linux clears the parent-death signal when exec changes credentials.
     if setid_uid.is_some() || setid_gid.is_some() { sched::set_pdeath_signal(0); }
@@ -7504,9 +7549,11 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     trace_fd("execve cloexec-sweep", pid as usize, fd_owner as usize, 0, 0);
     let cloexec_msg = make_vfs_msg(vfs::VFS_EXEC_CLOEXEC, &[fd_owner as u64]);
     let _ = vfs::handle(&cloexec_msg, fd_owner);
+    sched::prof::stamp(43);
     let net_cloexec = make_vfs_msg(net_server::NET_EXEC_CLOEXEC, &[fd_owner as u64]);
     let _ = net_server::handle(&net_cloexec, fd_owner);
     epoll_exec_cloexec(ep_key(fd_owner));
+    sched::prof::stamp(44);
     // A socket's or an epoll fd's close-on-exec flag lives on its handle,
     // which the sweeps above just closed if it was set; drop the descriptors
     // left naming nothing.
@@ -7515,6 +7562,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // A CLONE_VFORK child stops borrowing the parent's address space here —
     // release the parent from its vfork suspension (POSIX: parent resumes on
     // the child's successful exec or exit).
+    sched::prof::stamp(39);
     sched::vfork_complete(pid);
 
     // Record the executable path for /proc/self/exe (tgid-keyed side table);
@@ -7559,6 +7607,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // is ever dropped: the resolved path (one or two small Vecs) leaked on
     // every successful exec until 2026-10-23 (openbugs L1.9).
     drop(kpath);
+    sched::prof::stamp(40);
     replace_address_space(new_as, pt_root, heap_start, entry, user_sp);
 }
 

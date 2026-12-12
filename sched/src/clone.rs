@@ -200,6 +200,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
 
         if frame_ptr == 0 { return -38; }
 
+        crate::prof::stamp(45);
         let parent_pid = super::current_pid();
         if parent_pid == 0 { return -38; }
         let pidns_target = match crate::pidns::fork_target(parent_pid, false, opts.pidns) { Ok(t) => t, Err(e) => return e };
@@ -216,7 +217,10 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         };
         let stack_size = super::KERNEL_STACK_SIZE;
         let stack_base_virt = mm::phys_to_virt(stack_base_phys);
-        unsafe { (stack_base_virt as *mut u8).write_bytes(0, stack_size); }
+        // Only the top page (the UserFrame and the first kernel frames) starts
+        // zeroed: zeroing all of the 128 KiB stack was ~10k cycles per fork, and
+        // nothing reads a kernel stack's untouched depth.
+        unsafe { (stack_base_virt as *mut u8).add(stack_size - 4096).write_bytes(0, 4096); }
         super::arm_kernel_stack(stack_base_phys);
 
         // ── Step 2: allocate child page-table root ────────────────────────────
@@ -279,6 +283,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                 }
             };
 
+        crate::prof::stamp(46);
         let clone_t0 = super::monotonic_ns();
         // Chunked: drop the AS lock (and open an IRQ window) every
         // CLONE_CHUNK_PAGES pages. Siblings stay quiesced for the whole loop,
@@ -352,6 +357,8 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             }
         };
 
+        crate::prof::stamp(47);
+        if crate::prof::on() { crate::prof::CTR[13].fetch_add(mm::cow::LAST_SHARED_PAGES.load(core::sync::atomic::Ordering::Relaxed) as u64, core::sync::atomic::Ordering::Relaxed); crate::prof::CTR[14].fetch_add(holds as u64, core::sync::atomic::Ordering::Relaxed); }
         // ── Step 4: copy UserFrame to top of child kernel stack ───────────────
         // The frame base becomes the child's kernel SP (ctx.sp on aarch64),
         // so it must stay 16-byte aligned: with SCTLR_EL1.SA=1 real hardware
@@ -408,15 +415,16 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // ── Step 6: gather parent credentials ────────────────────────────────
         let mut rlimits = crate::task::RLIMIT_DEFAULTS;
         let mut affinity = 0u64;
-        let pmm = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| t.mm_userns.id()).unwrap_or(0);
-        let (caps, puser) = super::RUN_QUEUE.lock().find_pid(parent_pid)
-            .map(|t| (t.caps, t.userns.id())).unwrap_or((crate::caps::ROOT_CAPS, 0));
-        let (oom_adj, persona) = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| (t.oom_score_adj, t.persona)).unwrap_or((0, 0));
-        let (pnet, pipc) = super::RUN_QUEUE.lock().find_pid(parent_pid)
-            .map(|t| (t.netns.id(), t.ipcns.id())).unwrap_or((0, 0));
-        let pmnt = { let m = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| t.mntns.id()).unwrap_or(0);
-                     if opts.mntns != 0 { opts.mntns } else { m } };
-        let putsns = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| t.utsns.id()).unwrap_or(0);
+        // One run-queue hold for all the inherited ids (this used to be nine).
+        let (pmm, caps, puser, oom_adj, persona, pnet, pipc, pmnt, putsns) = {
+            let rq = super::RUN_QUEUE.lock();
+            match rq.find_pid(parent_pid) {
+                Some(t) => (t.mm_userns.id(), t.caps, t.userns.id(), t.oom_score_adj, t.persona,
+                            t.netns.id(), t.ipcns.id(), t.mntns.id(), t.utsns.id()),
+                None => (0, crate::caps::ROOT_CAPS, 0, 0, 0, 0, 0, 0, 0),
+            }
+        };
+        let pmnt = if opts.mntns != 0 { opts.mntns } else { pmnt };
         let putsns = if opts.utsns != 0 { opts.utsns } else { putsns };
         let (pcg, pcgns) = super::RUN_QUEUE.lock().find_pid(parent_pid)
             .map(|t| (t.cgroup, t.cgns.id())).unwrap_or((0, 0));
@@ -477,6 +485,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         { child_ctx.tpidr_el0 = opts.tls.unwrap_or_else(crate::context::current_tls_base); }
         let tls_base = opts.tls.unwrap_or(tls_base);
 
+        crate::prof::stamp(48);
         // ── Step 7: build and enqueue child task ──────────────────────────────
         let child_pid = opts.set_tid.unwrap_or_else(super::alloc_pid);
 
@@ -571,6 +580,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // fd table) while the child is still invisible to other CPUs.
         before_enqueue(child_pid);
 
+        crate::prof::stamp(49);
         child.exit_signal = opts.exit_signal;
         let mut rq = super::RUN_QUEUE.lock();
         if opts.share_fs { join_fs_group(&mut rq, parent_pid, &mut child); }
@@ -614,6 +624,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         }
         drop(rq);
         super::wake_up_an_idle_cpu();
+        crate::prof::stamp(50);
 
         // CLONE_VFORK without CLONE_VM: the child has its own copy of the
         // memory, but the parent still waits for its exec or exit (Linux).
@@ -714,7 +725,10 @@ pub fn clone_thread(
         };
         let stack_size = super::KERNEL_STACK_SIZE;
         let stack_base_virt = mm::phys_to_virt(stack_base_phys);
-        unsafe { (stack_base_virt as *mut u8).write_bytes(0, stack_size); }
+        // Only the top page (the UserFrame and the first kernel frames) starts
+        // zeroed: zeroing all of the 128 KiB stack was ~10k cycles per fork, and
+        // nothing reads a kernel stack's untouched depth.
+        unsafe { (stack_base_virt as *mut u8).add(stack_size - 4096).write_bytes(0, 4096); }
         super::arm_kernel_stack(stack_base_phys);
 
         // ── Copy parent's UserFrame to top of child kernel stack ──────────────
