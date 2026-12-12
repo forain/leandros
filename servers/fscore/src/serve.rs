@@ -398,11 +398,19 @@ impl Serve {
         let c = &self.lc[crate::registry::rd_cpu() % LC_CPUS];
         if c.busy.compare_exchange(false, true, core::sync::atomic::Ordering::Acquire, Relaxed).is_err() { return None; }
         // Compared in place: copying the whole slot (name + Attr, ~200 bytes) out first was a memcpy per component.
-        let hit = match unsafe { &(*c.e.get())[fnv(dir, name) % LC_N] } {
-            Some(e) if e.dir == dir && &e.name[..e.nlen as usize] == name && e.cg == self.cgen.load(core::sync::atomic::Ordering::Acquire) && e.epoch == self.epoch()
-                => Some(Node { ino: e.ino, v: IView { attr: e.attr, gen: e.attr.gen, acl: None } }),
-            _ => None,
-        };
+        // Two ways per set: a pair of keys that hash alike (a path and one of its own components) no longer evict each other.
+        let (cg, ep) = (self.cgen.load(core::sync::atomic::Ordering::Acquire), self.epoch());
+        let base = fnv(dir, name) % (LC_N / 2) * 2;
+        let tab = unsafe { &*c.e.get() };
+        let mut hit = None;
+        for w in 0..2 {
+            if let Some(e) = &tab[base + w] {
+                if e.dir == dir && &e.name[..e.nlen as usize] == name && e.cg == cg && e.epoch == ep {
+                    hit = Some(Node { ino: e.ino, v: IView { attr: e.attr, gen: e.attr.gen, acl: None } });
+                    break;
+                }
+            }
+        }
         c.busy.store(false, core::sync::atomic::Ordering::Release);
         hit
     }
@@ -412,7 +420,18 @@ impl Serve {
         if c.busy.compare_exchange(false, true, core::sync::atomic::Ordering::Acquire, Relaxed).is_err() { return; }
         let mut nm = [0u8; LC_NAME];
         nm[..name.len()].copy_from_slice(name);
-        unsafe { (*c.e.get())[fnv(dir, name) % LC_N] = Some(LcEnt { cg, epoch, dir, nlen: name.len() as u8, name: nm, ino: n.ino, attr: n.v.attr }); }
+        let base = fnv(dir, name) % (LC_N / 2) * 2;
+        let tab = unsafe { &mut *c.e.get() };
+        // Same key, else an empty or stale way, else the older fill.
+        let cur = self.cgen.load(core::sync::atomic::Ordering::Relaxed);
+        let way = {
+            let same = |e: &Option<LcEnt>| matches!(e, Some(x) if x.dir == dir && &x.name[..x.nlen as usize] == name);
+            let dead = |e: &Option<LcEnt>| match e { None => true, Some(x) => x.cg != cur };
+            if same(&tab[base]) { 0 } else if same(&tab[base + 1]) { 1 }
+            else if dead(&tab[base]) { 0 } else if dead(&tab[base + 1]) { 1 }
+            else { 0 }
+        };
+        tab[base + way] = Some(LcEnt { cg, epoch, dir, nlen: name.len() as u8, name: nm, ino: n.ino, attr: n.v.attr });
         c.busy.store(false, core::sync::atomic::Ordering::Release);
     }
 
@@ -963,6 +982,18 @@ impl Serve {
         // A mount whose reads look at the reader's pid only (/proc) skips building the credentials.
         if msg.tag == VFS_READ && self.lean_read.load(Relaxed) && self.owner_gate.load(Relaxed) == 0 {
             return self.read_arm(msg, &Cx { pid: caller, ..Cx::default() });
+        }
+        // stat/lstat: the walk takes credentials only when a directory or ACL needs them, so a path that every
+        // caller may search is answered from the per-CPU path cache without building them.
+        if (msg.tag == VFS_STAT || msg.tag == VFS_LSTAT) && self.owner_gate.load(SeqCst) == 0 {
+            let full = host.cstr(arg(msg, 0));
+            let lc = LazyCred::new(host, caller);
+            if let Some(r) = self.walk_fast(host, rel(self.pfx(), full), msg.tag == VFS_STAT, &lc, None) {
+                return match r {
+                    Ok(n) => { host.write_stat(arg(msg, 1), n.ino, &n.v.attr); reply(0) }
+                    Err(r) => self.wr(host, r),
+                };
+            }
         }
         let c = host.cred(caller);
         let gate = self.owner_gate.load(SeqCst);

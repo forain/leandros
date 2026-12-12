@@ -887,6 +887,8 @@ pub(crate) fn fm_msync(port: u32, ino: u32) -> Option<isize> {
 /// Build the `Serve` of a mount (knob on) and register it for its port.
 pub(crate) fn attach(port: u32, mount_point: &'static str, ro: bool) {
     let s = fscore::serve::Serve::new(Arc::new(F2fsFs::new(port, ro)), mount_point);
+    // Plain `Serve::handle` behind the port (`route` only special-cases fsync/setdirect): the VFS may open/close directly.
+    s.set_direct(true);
     fscore::serve::register(port, s);
     SERVE_ANY.store(true, atomic::Ordering::Release);
 }
