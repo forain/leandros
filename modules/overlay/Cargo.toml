@@ -1,0 +1,16 @@
+[package]
+name = "kmod-overlay"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+kmod-rt        = { path = "../../lib/kmod-rt" }
+kmod-fs        = { path = "../../lib/kmod-fs" }
+fscore         = { path = "../../servers/fscore", default-features = false }
+overlay-server = { path = "../../servers/overlay" }
+spin           = { workspace = true }

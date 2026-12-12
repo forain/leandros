@@ -428,3 +428,94 @@ pub fn load_lazy(
         interp,
     })
 }
+
+/// True when [`load_lazy_vmo`] can map this image: every non-writable PT_LOAD is page-congruent with its file
+/// offset and has no BSS tail (its pages are the file's own); writable segments are copied, whatever they hold.
+pub fn lazy_vmo_ok(header: &[u8]) -> bool {
+    let Ok(ehdr) = parse_ehdr(header) else { return false };
+    let (phoff, phentsize, phnum) = (ehdr.e_phoff as usize, ehdr.e_phentsize as usize, ehdr.e_phnum as usize);
+    let Some(end) = phentsize.checked_mul(phnum).and_then(|n| n.checked_add(phoff)) else { return false };
+    if end > header.len() { return false; }
+    for i in 0..phnum {
+        let Ok(ph) = parse_phdr(header, phoff + i * phentsize) else { return false };
+        if ph.p_type != PT_LOAD || ph.p_memsz == 0 || ph.p_flags & PF_W != 0 { continue; }
+        if ph.p_memsz != ph.p_filesz || ph.p_offset % 4096 != ph.p_vaddr % 4096 { return false; }
+    }
+    true
+}
+
+/// [`load_lazy`] for an image in a tmpfs object `vmo`: non-writable segments are mapped lazily from the object's
+/// own pages (nothing read or copied here); writable ones (.data/.bss) are mapped and filled through `read`
+/// (file offset, destination), which must copy exactly `dst.len()` bytes. Check [`lazy_vmo_ok`] first.
+pub fn load_lazy_vmo(
+    header: &[u8],
+    as_: &mut AddressSpace,
+    vmo: u64,
+    bias: usize,
+    read: &mut dyn FnMut(usize, &mut [u8]) -> bool,
+) -> Result<ElfInfo, ElfError> {
+    let ehdr = parse_ehdr(header)?;
+    let (phoff, phentsize, phnum) = (ehdr.e_phoff as usize, ehdr.e_phentsize as usize, ehdr.e_phnum as usize);
+    let end = phentsize.checked_mul(phnum).and_then(|n| n.checked_add(phoff)).ok_or(ElfError::BadProgramHeader)?;
+    if end > header.len() { return Err(ElfError::BadProgramHeader); }
+    let page_size = mm::buddy::PAGE_SIZE;
+    let (mut highest, mut load_base, mut first_load) = (0usize, 0usize, true);
+    let mut interp: Option<(usize, usize)> = None;
+    for i in 0..phnum {
+        let ph = parse_phdr(header, phoff + i * phentsize)?;
+        if ph.p_type == PT_INTERP { interp = Some((ph.p_offset as usize, ph.p_filesz as usize)); }
+        if ph.p_type != PT_LOAD || ph.p_memsz == 0 { continue; }
+        let vaddr = (ph.p_vaddr as usize).wrapping_add(bias);
+        let (memsz, filesz, foffset) = (ph.p_memsz as usize, ph.p_filesz as usize, ph.p_offset as usize);
+        if first_load { load_base = vaddr.wrapping_sub(foffset); first_load = false; }
+        let mut flags = PageFlags::PRESENT | PageFlags::USER;
+        if ph.p_flags & PF_W != 0 && ph.p_flags & PF_X == 0 { flags |= PageFlags::WRITABLE; }
+        if ph.p_flags & PF_X != 0 { flags |= PageFlags::EXECUTE; }
+        let page_vaddr = vaddr & !(page_size - 1);
+        let page_offset = vaddr - page_vaddr;
+        let map_size = memsz + page_offset;
+        if ph.p_flags & PF_W == 0 {
+            let file_off = (foffset as u64).checked_sub(page_offset as u64).ok_or(ElfError::BadProgramHeader)?;
+            if !as_.map_private_vmo_lazy(page_vaddr, map_size, flags, vmo, file_off) { return Err(ElfError::MappingFailed); }
+        } else {
+            if !as_.map_lazy(page_vaddr, map_size, flags, false) { return Err(ElfError::MappingFailed); }
+            let (mut src, mut dst_va, mut remaining) = (foffset, vaddr, filesz);
+            while remaining > 0 {
+                if !as_.handle_user_page_fault(dst_va, false) { return Err(ElfError::MappingFailed); }
+                let phys = as_.virt_to_phys(dst_va).ok_or(ElfError::MappingFailed)?;
+                let chunk = (page_size - (dst_va & (page_size - 1))).min(remaining);
+                let dst = unsafe { core::slice::from_raw_parts_mut(mm::phys_to_virt(phys) as *mut u8, chunk) };
+                if !read(src, dst) { return Err(ElfError::BadProgramHeader); }
+                dst_va += chunk; src += chunk; remaining -= chunk;
+            }
+        }
+        let seg_end = vaddr.checked_add(memsz).ok_or(ElfError::SegmentOverflow)?;
+        if seg_end > highest { highest = seg_end; }
+    }
+    if first_load { return Err(ElfError::BadProgramHeader); }
+    if highest > 0 {
+        let heap_page = (highest + page_size - 1) & !(page_size - 1);
+        as_.heap_start = heap_page + page_size;
+        as_.heap_end = as_.heap_start;
+    }
+    Ok(ElfInfo {
+        entry: (ehdr.e_entry as usize).wrapping_add(bias),
+        phdr_va: load_base.wrapping_add(phoff),
+        phentsize: ehdr.e_phentsize as usize,
+        phnum: ehdr.e_phnum as usize,
+        e_type: ehdr.e_type,
+        interp,
+    })
+}
+
+/// True when every PT_LOAD's file bytes lie inside a file of `size` bytes.
+pub fn fits_in(header: &[u8], size: usize) -> bool {
+    let Ok(ehdr) = parse_ehdr(header) else { return false };
+    let (phoff, phentsize, phnum) = (ehdr.e_phoff as usize, ehdr.e_phentsize as usize, ehdr.e_phnum as usize);
+    for i in 0..phnum {
+        let Ok(ph) = parse_phdr(header, phoff + i * phentsize) else { return false };
+        if ph.p_type != PT_LOAD { continue; }
+        match (ph.p_offset as usize).checked_add(ph.p_filesz as usize) { Some(e) if e <= size => {}, _ => return false }
+    }
+    true
+}

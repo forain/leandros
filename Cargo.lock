@@ -553,6 +553,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-overlay"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "kmod-fs",
+ "kmod-rt",
+ "overlay-server",
+ "spin",
+]
+
+[[package]]
 name = "kmod-r8169"
 version = "0.1.0"
 dependencies = [

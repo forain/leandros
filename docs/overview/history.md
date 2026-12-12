@@ -119,6 +119,11 @@ A dated timeline of LeandrOS's milestones, with the commits that mark them. The 
 | 2026-12-02 | `device-update.sh --trial-only` and `--persist`: a trial kernel's knobs never become defaults | `8a48cd6e` |
 | 2026-12-04 | A real Flathub app installs and runs sandboxed on virgl, and installs through the COSMIC Store (12-05); brush gains a patch so `export $(cat file)` exports | `d9d43ea9`, `23f07128`, `3ac95b70` |
 | 2026-12-04 | The KVM suites run in the merge queue through `RG_KCFG=kvm` and `build-all.sh --kconfig kvm` (`kvmgate`) | `c50956cb` |
+| 2026-12-08 | **The shared file-system layer (`fscore`)**: tmpfs (memfs), FUSE, sysfs, overlay, then f2fs and `/proc` families and `/dev` move onto one `Serve` with a shared dcache, per-CPU path cache and page cache; every old path stays behind a knob | [fscore](../servers/fscore.md) |
+| 2026-12-09 | **xfs read-write** with Linux-format log recovery and a transaction writer; filesystems become loadable modules (xfs, FUSE, overlay; ABI v3) | [filesystems](../servers/filesystems.md#xfs) |
+| 2026-12-10 | **x86-64 KVM on AMD SVM** (split irqchip; an unmodified QEMU boots a guest); the vDSO clock fast path; NVMe multi-queue with shadow doorbells | [kvm](../kernel/kvm.md) |
+| 2026-12-11 | Loopback and socket-path rework (inline poll, placed segments, reserve/commit copies, optional shards); fork/exec 1.5 to 2.5 times faster (lazy tmpfs exec) | [networking](../servers/networking.md), [forkexec](../development/perf/forkexec.md) |
+| 2026-12-12 | `drop_caches` through a shrinker registry (cold reads for perfab), kernel `stat` fast path, overlay as a module, `/dev` on memfs by default | [fscore](../servers/fscore.md#shrinkers-and-drop_caches) |
 
 ## See also
 

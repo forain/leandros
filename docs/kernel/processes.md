@@ -141,6 +141,15 @@ A kernel thread (`kthread::spawn`, the `kexit` canary, drivers such as `btusb`) 
 - **pid 1 belongs to init.** `alloc_pid` hands pids out in order, and a kernel thread spawned before `/bin/init` (btusb on the laptop) took pid 1; init became pid 3, and when that thread returned, pid 1 was gone, so `ps -e`, `ps aux`, `ps -u root`, `/proc/1/stat` and sudotest's start time all failed. `alloc_kthread_pid` never returns pid 1 while it is unclaimed; the first non-kernel task gets it. The permanent canary in `kernel/src/init.rs` (`kexit0`, `kexit1`, which take pids 2 and 3) makes a regression visible in every boot, and `pstest` case `test_kthread_exit` checks `/proc/1/stat`, `ps -e` and the absence of a kernel zombie.
 - **Returning is `kthread_exit()`.** `kthread_main` ends in it: the task becomes a born-reaped zombie with no exit-log entry and no process-exit hooks, and `exit()` diverts for kernel threads. A returning kernel thread therefore leaves no process behind.
 
+### Cheaper fork and exec (December 2026)
+
+Measured in-guest (x86_64 KVM, `scripts/forkexec/`, notes in [../development/perf/forkexec.md](../development/perf/forkexec.md)): `fork`+`exit`+`wait` 57 to 41 us, `vfork` 40 to 27 us, `fork`+`exec`+`wait` of a tiny static binary from tmpfs 117 to 67 us, of the 1.7 MiB perfab binary 179 to 72 us.
+
+- **Lazy tmpfs exec.** An image on tmpfs maps its read-only segments lazily and copy-on-write from the file's pages instead of copying them eagerly; the first touch faults them in.
+- **fork** zeroes only the top page of the child's kernel stack (it cleared all 128 KiB), reads the parent's inherited ids in one run-queue hold, scans the address space skipping untouched ranges, and compacts the parent's VMA table first (a thread-churned parent used to cost every child 1 MiB).
+- **wait.** A `wait4`/`waitid`/`pidfd` waiter is woken inside the exiting task's own run-queue hold, not at the next 100 Hz tick (`fork`+`wait` went from 10 ms to immediate).
+- **Per-task fs/credential snapshot (`fsctx`).** Root, cwd, mount namespace, credentials and capabilities are published per slot in a lock-free snapshot, so a path syscall takes no run-queue lock; `sched.fsctx=0` falls back. Path operations also skip the run-queue hold while no non-initial namespace, chroot or strict-links state exists.
+
 ## Design decisions
 
 ### Fatal signals and faults end the whole thread group

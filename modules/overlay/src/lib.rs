@@ -1,0 +1,92 @@
+//! Overlay as a loadable module (`CONFIG_OVERLAY_FS=m`): the same `overlay-server` crate as the built-in
+//! type. The kernel keeps `mount(2)` option parsing and the path resolution of every layer (it needs the
+//! VFS), and stages the resolved layers; `get_tree` takes them over the `kapi_ovl_stage_*` group, wraps
+//! each kernel file system in a `ModFs` (the module-side view of the shim table) and builds the `OvlFs`.
+//! The overlay's own page cache is invalidated through `kapi_serve_pc_inval` once the mount is bound.
+//! docs/design/fs-module-abi.md.
+#![no_std]
+extern crate alloc;
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use fscore::stack::{Layer, NotifyFn, ReadFn};
+use fscore::*;
+use kmod_fs::abi::{sys_fsk, KLayer, KOvlStage, KSb};
+use kmod_fs::{shim, ModFs};
+use kmod_rt::{kerr, kinfo};
+
+kmod_rt::module! { name: "overlay", init: init, exit: exit, alias: ["fs overlay"] }
+
+struct OvlType;
+static TYPE: OvlType = OvlType;
+
+/// Frees the kernel's layer context (its read/notify closures) when the last closure over it drops.
+struct Ctx(usize, extern "C" fn(usize));
+impl Drop for Ctx { fn drop(&mut self) { (self.1)(self.0); } }
+
+fn import(token: u64, idx: u32, seen: &mut Vec<(usize, Arc<dyn Fs>)>) -> R<Layer> {
+    let mut k: KLayer = unsafe { core::mem::zeroed() };
+    let r = unsafe { sys_fsk::kapi_ovl_stage_layer(token, idx, &mut k) };
+    if r != 0 { return Err(Errno(-r)); }
+    let rel = k.release.ok_or(EIO)?;
+    let ctx = Arc::new(Ctx(k.ctx, rel));
+    let fs: Arc<dyn Fs> = if k.sb != 0 {
+        let f: Arc<dyn Fs> = Arc::new(ModFs::new("layer", KSb { ops: k.ops, sb: k.sb }, None)?);
+        seen.push((k.fs_id, f.clone()));
+        f
+    } else {
+        seen.iter().find(|s| s.0 == k.fs_id).map(|s| s.1.clone()).ok_or(EIO)?
+    };
+    let (rd, nt) = (k.read.ok_or(EIO)?, k.notify.ok_or(EIO)?);
+    let c1 = ctx.clone();
+    let read: ReadFn = Arc::new(move |i, off, dst, len| {
+        let r = rd(c1.0, i.0, off, dst, len);
+        if r < 0 { Err(Errno(-r as i32)) } else { Ok(r as usize) }
+    });
+    let c2 = ctx;
+    let notify: NotifyFn = Arc::new(move |i, n| match n {
+        Some(n) => nt(c2.0, i, n.as_ptr(), n.len(), 1),
+        None => nt(c2.0, i, core::ptr::null(), 0, 0),
+    });
+    Ok(Layer { fs, root: Ino(k.root), read: Some(read), port: k.port, notify: Some(notify) })
+}
+
+impl FsType for OvlType {
+    fn name(&self) -> &'static str { "overlay" }
+    fn flags(&self) -> FsTypeFlags { FsTypeFlags(0) }
+    fn params(&self) -> &'static [FsParam] { &[] }
+    fn get_tree(&self, ctx: &FsContext) -> R<Arc<dyn Fs>> {
+        let token: u64 = ctx.params.iter().find(|(k, _)| k == "ovl.stage").and_then(|(_, v)| v.as_deref()).and_then(|v| v.parse().ok()).ok_or(EINVAL)?;
+        let mut st: KOvlStage = unsafe { core::mem::zeroed() };
+        let r = unsafe { sys_fsk::kapi_ovl_stage_info(token, &mut st) };
+        if r != 0 { return Err(Errno(-r)); }
+        let mut seen = Vec::new();
+        let mut layers = Vec::new();
+        for i in 0..st.nlayers { layers.push(import(token, i, &mut seen)?); }
+        let work = if st.has_work != 0 { Some(import(token, st.nlayers, &mut seen)?) } else { None };
+        let built = match work {
+            Some(w) if st.want_ro == 0 => overlay_server::OvlFs::new_rw(layers, st.userxattr != 0, st.cx, w),
+            _ => overlay_server::OvlFs::new(layers, st.has_upper != 0, st.userxattr != 0, st.cx),
+        }?;
+        built.set_inval_sb(Arc::new(|sb, ino, off, len| { unsafe { sys_fsk::kapi_serve_pc_inval(sb, ino, off, len); } }));
+        Ok(built)
+    }
+}
+
+static REG: spin::Mutex<Option<shim::Registration>> = spin::Mutex::new(None);
+
+fn init() -> i32 {
+    match shim::register(kmod_rt::owner(), &TYPE) {
+        Ok(r) => { *REG.lock() = Some(r); kinfo!("overlay: type registered"); 0 }
+        Err(e) => { kerr!("overlay: register failed {}", e); e }
+    }
+}
+
+fn exit() {
+    if let Some(r) = REG.lock().take() {
+        match shim::unregister(r) {
+            Ok(()) => kinfo!("overlay: type unregistered"),
+            Err((e, _)) => kerr!("overlay: unregister failed {}", e),
+        }
+    }
+}

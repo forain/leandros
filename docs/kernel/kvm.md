@@ -1,6 +1,6 @@
 # KVM on AArch64
 
-LeandrOS can host virtual machines on AArch64 through `/dev/kvm`, with the Linux KVM ioctl ABI. The point is compatibility: an unmodified QEMU (`-accel kvm`) boots a Linux guest on a LeandrOS host, on the QEMU `virt` machine under TCG and on a real Raspberry Pi 5. The feature is **off by default**: the shipped kernels are not built with it, they drop to EL1 at boot exactly as before, and there is no `/dev/kvm` in them.
+LeandrOS can host virtual machines on AArch64 and, since December 2026, on x86-64 with AMD SVM, through `/dev/kvm`, with the Linux KVM ioctl ABI. The point is compatibility: an unmodified QEMU (`-accel kvm`) boots a Linux guest on a LeandrOS host, on the QEMU `virt` machine under TCG and on a real Raspberry Pi 5. The feature is **off by default**: the shipped kernels are not built with it, they drop to EL1 at boot exactly as before, and there is no `/dev/kvm` in them.
 
 ## Overview
 
@@ -68,6 +68,10 @@ A host frame must not carry stale tags into a guest, so each frame is stripped o
 - **Under QEMU** the outer machine is `virt,virtualization=on` (TCG), or the Mac/farm equivalents; the launcher switch is `LEANDROS_VIRT=1`, and `LEANDROS_VIRT_MTE=1` adds `mte=on` with `-cpu max`.
 - **On the Pi 5** the firmware enters the kernel at EL1 unless an EL2 hand-over is arranged. The kernel installs the EL2 stub described in [boot.md](boot.md#the-el2-stub-and-kexec-across-kvm-and-non-kvm-kernels) at its own EL2 -> EL1 drop, and a kexec into a `KVM=y` kernel gets EL2 back through it. A `KVM=y` kernel logs `[el] running at EL2 (VHE)` and offers `/dev/kvm` with the GICv2 vGIC; Alpine's QEMU runs nested Linux guests (`-accel kvm -cpu host -M virt,gic-version=2`, up to `-smp 4`, virtio-blk and virtio-net over GICv2m MSI) and live migration with the dirty ring completes. The trusted firmware must leave `SCR_EL3.HCE` set; `kexec -l` pings the stub and falls back to an EL1 hand-over otherwise.
 
+## x86-64 backend (AMD SVM)
+
+`kernel/src/kvm` is split into an architecture-neutral core and `aarch64`/`x86` backends (`KVM` depends on `ARCH_ARM64 || ARCH_X86_64`; `CONFIG_KVM=y` in the x86-64 default config). Both share one stage-2 walker over a `PteFormat` (AArch64 stage 2, or 4-level NPT with a 48-bit guest-physical cap) and one flush protocol (a generation plus a kick and wait before unpinning). The x86 side has the VMCB set-up and run loop with the exit set, a CPUID filter (supported-CPUID hide/expose table) and MSR routes (EFER and PAT validation, MTRR/MCE/HWCR/DE_CFG/OSVW/SPEC_CTRL), FP state swap, and two interrupt-controller modes: userspace irqchip, and the **split irqchip** (an in-kernel LAPIC with MSI routing, `KVM_SIGNAL_MSI`, `irqfd` with resample, IOAPIC EOI exits, `GET/SET_LAPIC`) with which an **unmodified QEMU** boots a guest (`kvmqemux86`). Guest TSCs are aligned from the pvclock records so the guest's vDSO fast path is on when the host clock is stable. A CPU without next-RIP save (TCG) decodes intercept lengths; only NPT is required. The speculation mitigations are in the next section; `kvm.srso=ibpb_exit|off` (default `ibpb_exit`) is the knob.
+
 ## x86 (AMD SVM): speculation mitigations and the trust model
 
 The x86 backend (`kernel/src/kvm/x86/`, world switch in `arch/x86_64/src/kvm/{svm.rs,vmrun.s}`) treats the guest as a source of branch predictor poison against the host and against other guests. What the world switch does, from the AMD APM (vol. 2 ch. 15, the Speculation Control white paper and the SRSO guidance) and observed behaviour:
@@ -112,7 +116,7 @@ The merge-queue runs `kvmgate` when `arch/aarch64`, `kvm/` or `kernel/src/kvm` c
 
 ## Limitations and open work
 
-- **AArch64 hosts only.** There is no x86-64 KVM; `--suite kvm` skips there.
+- **x86-64 hosts need AMD SVM with NPT** (no Intel VMX). The x86 backend is newer than the AArch64 one: see the section above; the suite is `kvmx86` (`kvmtest` x86 phases).
 - **Host MTE is not used by the kernel**, and there is no real MTE hardware in the test set (the Pi 5's Cortex-A76 has none), so guest MTE is proven on TCG only.
 - **No GICv4/vLPI, one ITS, 8 vCPUs, 32 memslots.**
 - **Spectre-BHB:** only the loop path ran on real hardware (A76, k = 24); `CLRBHB`, the SMC variant and the k = 132 loop are unexercised, and no big.LITTLE machine has run the per-CPU choice.

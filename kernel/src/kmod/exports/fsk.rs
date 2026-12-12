@@ -159,6 +159,31 @@ pub extern "C" fn kapi_serve_sbid(sb: usize) -> i64 {
 pub extern "C" fn kapi_serve_set_owner(sb: usize, uid: u32, gid: u32) -> i32 {
     match serve_of(sb) { Some(s) => { s.set_owner_only(uid, gid); 0 } None => -19 }
 }
+/// Drop the page-cache pages `[off, off+len)` of `ino` of the mount `sb` (the overlay module's own cache).
+#[no_mangle]
+pub extern "C" fn kapi_serve_pc_inval(sb: usize, ino: u64, off: u64, len: u64) -> i32 {
+    let Some(s) = serve_of(sb) else { return -19 };
+    let Some(sbid) = s.sb_id() else { return -19 };
+    if let Some(key) = fscore::fast::key_of(fscore::SbId(sbid), ino) {
+        mm::pagecache::invalidate_range(key, off / 4096, off.saturating_add(len).saturating_sub(1) / 4096);
+    }
+    0
+}
+/// Staged overlay mount (`mount -t overlay` with CONFIG_OVERLAY_FS=m): see `syscall::ovl_stage_*`.
+#[no_mangle]
+pub extern "C" fn kapi_ovl_stage_info(token: u64, out: *mut KOvlStage) -> i32 {
+    #[cfg(feature = "mod-overlay-fs")]
+    { if out.is_null() { return -22; } return crate::syscall::ovl_stage_info(token, unsafe { &mut *out }); }
+    #[cfg(not(feature = "mod-overlay-fs"))]
+    { let _ = (token, out); -38 }
+}
+#[no_mangle]
+pub extern "C" fn kapi_ovl_stage_layer(token: u64, idx: u32, out: *mut KLayer) -> i32 {
+    #[cfg(feature = "mod-overlay-fs")]
+    { if out.is_null() { return -22; } return crate::syscall::ovl_stage_layer(token, idx, unsafe { &mut *out }); }
+    #[cfg(not(feature = "mod-overlay-fs"))]
+    { let _ = (token, idx, out); -38 }
+}
 #[no_mangle]
 pub extern "C" fn kapi_serve_append_write(sb: usize, ino: u64, fh: u64, src: *const u8, len: usize, cx: *const fscore::Cx, n: *mut usize, off: *mut u64) -> i32 {
     let Some(s) = serve_of(sb) else { return -19 };

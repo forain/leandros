@@ -724,6 +724,58 @@ unsafe fn punch_mapped() {
     umnt(M2);
 }
 
+/// Absolute-path mutations into a tmpfs mounted outside /tmp (lane tmpfsrm): `rm /mnt/pt/x` with cwd=/ was ENOENT.
+unsafe fn abs_mutations() {
+    const P: &[u8] = b"/mnt/pt\0";
+    mkdir(b"/mnt\0", 0o755); mkdir(P, 0o755);
+    if mnt(b"tmpfs\0", P, b"\0") != 0 { verdict(b"abs_mount", false); return; }
+    let ex = |p: &[u8]| stat(p).is_some();
+    let lnk = |a: &[u8], b: &[u8]| syscall5(LINKAT, AT_FDCWD, a.as_ptr() as usize, AT_FDCWD, b.as_ptr() as usize, 0);
+    let sym = |t: &[u8], p: &[u8]| syscall3(SYMLINKAT, t.as_ptr() as usize, AT_FDCWD, p.as_ptr() as usize);
+    let rn = |a: &[u8], b: &[u8]| syscall5(RENAMEAT2, AT_FDCWD, a.as_ptr() as usize, AT_FDCWD, b.as_ptr() as usize, 0);
+    let rmd = |p: &[u8]| syscall3(UNLINKAT, AT_FDCWD, p.as_ptr() as usize, 0x200);
+    for (cwd, tag) in [(&b"/\0"[..], &b"cwd_root"[..]), (&b"/etc\0"[..], &b"cwd_other"[..]), (&b"/mnt/pt\0"[..], &b"cwd_in"[..])] {
+        syscall3(CHDIR, cwd.as_ptr() as usize, 0, 0);
+        let mut nm = [0u8; 64];
+        let n = |suffix: &[u8], nm: &mut [u8; 64]| -> usize { let l = b"abs_".len() + tag.len(); nm[..4].copy_from_slice(b"abs_"); nm[4..l].copy_from_slice(tag); nm[l..l + suffix.len()].copy_from_slice(suffix); l + suffix.len() };
+        let f = openp(b"/mnt/pt/x\0", O_CREAT | O_RDWR, 0o644); if f >= 0 { closef(f); }
+        let ok = ex(b"/mnt/pt/x\0") && unlinkp(b"/mnt/pt/x\0") == 0 && !ex(b"/mnt/pt/x\0");
+        let l = n(b"_unlink", &mut nm); verdict(&nm[..l], ok);
+        let ok = mkdir(b"/mnt/pt/d\0", 0o755) == 0 && mkdir(b"/mnt/pt/d/e\0", 0o755) == 0;
+        let f = openp(b"/mnt/pt/d/e/y\0", O_CREAT | O_RDWR, 0o644); if f >= 0 { closef(f); }
+        let ok = ok && unlinkp(b"/mnt/pt/d/e/y\0") == 0 && !ex(b"/mnt/pt/d/e/y\0");
+        let l = n(b"_unlink_nested", &mut nm); verdict(&nm[..l], ok);
+        let f = openp(b"/mnt/pt/d/a\0", O_CREAT | O_RDWR, 0o644); if f >= 0 { closef(f); }
+        let ok = rn(b"/mnt/pt/d/a\0", b"/mnt/pt/d/e/b\0") == 0 && ex(b"/mnt/pt/d/e/b\0") && !ex(b"/mnt/pt/d/a\0")
+            && lnk(b"/mnt/pt/d/e/b\0", b"/mnt/pt/d/h\0") == 0 && ex(b"/mnt/pt/d/h\0")
+            && sym(b"e/b\0", b"/mnt/pt/d/s\0") == 0 && ex(b"/mnt/pt/d/s\0")
+            && unlinkp(b"/mnt/pt/d/s\0") == 0 && unlinkp(b"/mnt/pt/d/h\0") == 0 && unlinkp(b"/mnt/pt/d/e/b\0") == 0;
+        let l = n(b"_rename_link_symlink", &mut nm); verdict(&nm[..l], ok);
+        let ok = rmd(b"/mnt/pt/d/e\0") == 0 && !ex(b"/mnt/pt/d/e\0") && rmd(b"/mnt/pt/d\0") == 0 && !ex(b"/mnt/pt/d\0");
+        let l = n(b"_rmdir_nested", &mut nm); verdict(&nm[..l], ok);
+
+        // dirfd-relative forms (what coreutils rm / mv / ln use): *at with a directory fd opened on the mount path.
+        let dfd = openp(b"/mnt/pt\0", O_RDONLY | O_DIRECTORY, 0);
+        let f = openp(b"/mnt/pt/z\0", O_CREAT | O_RDWR, 0o644); if f >= 0 { closef(f); }
+        let d = dfd as usize;
+        let p = |x: &'static [u8]| x.as_ptr() as usize;
+        let steps: [(&[u8], bool); 8] = [
+            (b"_dirfd_mkdir", mkdir(b"/mnt/pt/dd\0", 0o755) == 0),
+            (b"_dirfd_rename", syscall5(RENAMEAT2, d, p(b"z\0"), d, p(b"dd/z2\0"), 0) == 0 && ex(b"/mnt/pt/dd/z2\0")),
+            (b"_dirfd_link", syscall5(LINKAT, d, p(b"dd/z2\0"), d, p(b"z3\0"), 0) == 0 && ex(b"/mnt/pt/z3\0")),
+            (b"_dirfd_symlink", syscall3(SYMLINKAT, p(b"z3\0"), d, p(b"sl\0")) == 0),
+            (b"_dirfd_unlink_sym", syscall3(UNLINKAT, d, p(b"sl\0"), 0) == 0),
+            (b"_dirfd_unlink", syscall3(UNLINKAT, d, p(b"z3\0"), 0) == 0),
+            (b"_dirfd_unlink_nested", syscall3(UNLINKAT, d, p(b"dd/z2\0"), 0) == 0),
+            (b"_dirfd_rmdir", syscall3(UNLINKAT, d, p(b"dd\0"), 0x200) == 0 && !ex(b"/mnt/pt/dd\0")),
+        ];
+        for (sfx, r) in steps { let l = n(sfx, &mut nm); verdict(&nm[..l], r); }
+        if dfd >= 0 { closef(dfd); }
+    }
+    syscall3(CHDIR, b"/\0".as_ptr() as usize, 0, 0);
+    umnt(P);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const *const u8) -> i32 {
     if argc >= 2 { bench(); return 0; }
@@ -751,6 +803,7 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const 
     } else {
         for n in [&b"many_files"[..], b"rename_exchange_whiteout", b"big_file", b"xattrs", b"acl_inherit", b"size_enospc", b"nr_inodes", b"options", b"punch_frees"] { skip(n); }
     }
+    abs_mutations();
     verdict(b"umount", umnt(M) == 0);
     FAILS as i32
 }

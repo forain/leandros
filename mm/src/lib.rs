@@ -21,6 +21,7 @@ pub mod pagecache;
 pub mod pageref;
 pub mod shmem;
 pub mod pagevec;
+pub mod shrink;
 pub mod paging;
 pub mod slab;
 pub mod vmm;

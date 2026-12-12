@@ -70,6 +70,9 @@ mod-xfs-fs = []
 # FUSE (lane fusemod6b). CONFIG_FUSE_FS=y; =m builds modules/fuse instead (mod-fuse-fs): no built-in /dev/fuse, mount_fuse or fuse type.
 drv-fuse-fs = ["dep:fuse-server"]
 mod-fuse-fs = []
+# Overlay (lane ovlmod). CONFIG_OVERLAY_FS=y; =m builds modules/overlay instead (mod-overlay-fs): no built-in overlay type, the kernel stages the layers for the module.
+drv-overlay-fs = []
+mod-overlay-fs = []
 mod-hdmi-audio = []
 
 [dependencies]
