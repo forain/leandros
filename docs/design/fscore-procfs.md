@@ -165,3 +165,47 @@ Design: `~/code/leandros-artifacts/orch/designs/procsyn7.md` (procsyn7..9). Base
 * **caller_cx** (`procfs`) carries the real fsuid/fsgid/groups/caps of the reading task (was `caps = u64::MAX`).
 * Tests: fscore host tests (`gate_runs_once_per_open_and_token_reaches_reads`, `gated_dir_checked_on_cached_lookup`), proctest
   `environ_fdpass`, `maps_other_uid`, `environ_after_exec`, `self_fork_dirfd`, `openat2_self_nosymlinks`.
+
+## Synth port (lane procperf, perf gate for the migrated paths)
+
+Rule: a migrated path must be no slower than `procfs.synth=0`. `/bin/proctest bench [iters]` (median of 3, ns/op, one process) is the
+gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/status` was 6021 ns (legacy 3885), `/proc/<pid>/stat`
+5844 (4052); aarch64 TCG 131 us / 138 us (legacy 92 / 88).
+
+* **Where it went** (rdtsc probes in the Serve/Synth/procfs path, x86 KVM cycles per open+read+close): the generator itself
+  (`gen_proc_self_content`) 5.8k, shared with legacy. The rest, ~9k before: a general walk (canon forced `walk_inner`, which skipped
+  `walk_fast`, with Vec/VecDeque allocations per component) 2.6k; `revalidate` twice per open (a full provider `lookup`: two Arcs, name
+  clones, owner lookup, `ino_of` hashing) 2.8k; credentials built for `read` and `close` 0.4k each; per-open BTreeMap node allocation
+  for the handle (the dominant cost on TCG); path Vec and `fmt` for `/proc/self` text; double snapshot copies.
+* **Fixes (all generic)**: `walk_fast` also builds the canonical path (no general walk for plain paths); a per-mount **walk memo**
+  (`Serve::walk_memo_ns`, 20 ms on /proc): same path + caller pid + credentials + flags, valid while no cache changed (`cgen`), the
+  namespace epoch and strict-links state are the same; `DirProvider::alive` lets a revalidation of a plain node skip rebuilding its spec
+  (names copied to the stack; `ino_of` no longer recomputed for an existing node); `VFS_CLOSE` and (opt-in `Serve::lean_read`, /proc)
+  `VFS_READ` do not build credentials; Synth handles live in a slab (generation-tagged numbers, a shared empty snapshot: no allocation per
+  open); `Serve::may` returns early when owner, group and other all grant the request and there is no ACL (exact: every credential passes);
+  `proc_self_link_text` formats without `fmt`; `sched::proc_exists` is the liveness test of a /proc lookup (no state letter / parent).
+* **Result** (ns/op, synth vs legacy `procfs.synth=0`, same build, median of 3):
+
+| row | x86 KVM synth | x86 legacy | aarch64 TCG synth | aarch64 legacy |
+|---|---|---|---|---|
+| open+read /proc/self/status | 4325 | 3835 | 82.8-86.3 us | 86.7 us |
+| open+read /proc/<pid>/stat | 4620 | 4022 | 83.8-85.0 us | 89.9 us |
+| getdents /proc/self/fd | 2644 | 2601 | 44.5-47.4 us | 44.8 us |
+| getdents /proc/<pid>/task | 3641 | 3567 | (not in the 5000-iter run) | 70.1 us |
+| stat /proc/<pid> | 992 | 886 | 17.0-17.3 us | 17.3 us |
+| getdents /proc/<pid> | 2693 | 2734 | (not in run) | 53.3 us |
+| readlink /proc/self/fd/0 | 838 | 849 | 18.0-19.0 us | 18.7 us |
+| stat /proc/self | 980 | 971 | 18.3-19.1 us | 18.6 us |
+| open+read /proc/self/cmdline | 2945 | 2967 | 61.4-62.0 us | 63.5 us |
+
+  aarch64 numbers are 5000 iterations on TCG (noise about 5 %). **Open gap on x86 KVM**: status/stat remain 13-15 % above legacy
+  (about 2.3k cycles of ~19k): the remaining non-generator cost is spread thin (credentials for the open, 2 pid resolutions
+  (`revalidate` + snapshot), snapshot Vec + Arc, the OFile path, add_file). The next step would be an Fs-level token that carries the
+  resolved tid from open to read, and a lazy credential for the open of a world-readable memoised path.
+* **Pid/task directory claim** (`vfs_server::PID_DIRS_ON_SYNTH`) stays OFF: not retried (budget went to the open path above).
+* **`Serve::strict_samedir` review**: it only matters when `host.strict_links()` (a task in a mount namespace; the namespace walker
+  re-resolves links textually) and is set on the /proc Serve only. It allows exactly the links whose target text is one plain name
+  (no `/`, not `.`/`..`): `/proc/self` -> `<tgid>`. `thread-self` (`<tgid>/task/<tid>`) and anything absolute still fail closed. The
+  synth tree holds only these two links (fd/exe magic links are on the intercepts), so the loosening applies to nothing else.
+  RESOLVE_NO_SYMLINKS / NO_MAGICLINKS are decided before the Serve walk (openat2 flags in the VFS), unrelated to strict links:
+  `openat2_self_nosymlinks` (ELOOP on `/proc/self`) passes; `/proc/self` is a plain symlink in Linux too, so NO_MAGICLINKS follows it.
