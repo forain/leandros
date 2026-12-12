@@ -368,12 +368,15 @@ impl Serve {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
         let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
         b.v.retain(|e| !(e.parent == parent && &*e.name == name));
+        drop(b);
+        self.cgen.fetch_add(1, SeqCst);
     }
     /// Remote invalidation: drop the cached attributes/ACL of `ino` and tell the filesystem.
     pub fn inval_inode(&self, ino: u64, off: u64, len: u64) {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
         self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
         self.fs.invalidate(Ino(ino), off, len);
+        self.cgen.fetch_add(1, SeqCst);
     }
     /// drop_caches(2): forget all dentries and inodes.
     pub fn drop_caches(&self) { self.bump_ns_gen(); self.fs.drop_caches(2); }
@@ -452,6 +455,9 @@ impl Serve {
         self.cgen.fetch_add(1, SeqCst);
         let e = DEnt { parent, name: name.into(), ino, neg, expires, epoch };
         self.dc[fnv(parent, name) % DBUCKETS].lock().put(e, |x| x.parent == parent && &*x.name == name);
+        // And after: a path-cache fill that read the generation between the bump above and the insert saw the old
+        // dentry (e.g. a negative one a create just replaced) and must not survive it.
+        self.cgen.fetch_add(1, SeqCst);
     }
 
     // ── icache ──────────────────────────────────────────────────────────────────────────────
@@ -463,6 +469,8 @@ impl Serve {
             None => match b.v.iter().find(|e| e.ino == ino) { Some(o) => (o.parent, o.name.clone()), None => (0, Box::new([])) },
         };
         b.put(IEnt { ino, attr, acl, expires, epoch, parent, name }, |x| x.ino == ino);
+        drop(b);
+        self.cgen.fetch_add(1, SeqCst);
     }
 
     /// The access ACL of `ino`. No ACL (ENODATA / unsupported / empty) is `None` and the mode bits
