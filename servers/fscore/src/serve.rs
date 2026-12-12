@@ -1475,8 +1475,9 @@ static SERVES: ServeTab = ServeTab {
     retired: spin::Mutex::new(Vec::new()),
 };
 impl ServeTab {
-    /// Run `f` on the current table. `f` may sleep (a reader only delays the free of an old table), but must not
-    /// register/unregister a port itself.
+    /// Run `f` on the current table. `f` must be short and must not block, fault or register/unregister: a reader
+    /// parked inside would stall every later update, and a task reaped while parked (group kill) would leak its
+    /// counter. Callers that run a filesystem operation take the `Arc` (`get`) and call it outside.
     #[inline]
     fn read<R>(&self, f: impl FnOnce(&[(u32, Arc<Serve>)]) -> R) -> R {
         let cpu = crate::registry::rd_cpu();
@@ -1491,7 +1492,6 @@ impl ServeTab {
         self.readers[slot][cpu].0.fetch_sub(1, SeqCst);
         r
     }
-    fn active(&self) -> bool { self.readers.iter().any(|sl| sl.iter().any(|c| c.0.load(SeqCst) != 0)) }
     /// Replace the table by `edit(copy of the current one)`.
     fn update(&self, edit: impl FnOnce(&mut Vec<(u32, Arc<Serve>)>)) {
         let _w = self.w.lock();
@@ -1500,14 +1500,22 @@ impl ServeTab {
         edit(&mut v);
         let new = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(v));
         let old = self.cur.swap(new, SeqCst);
-        self.epoch.fetch_add(1, SeqCst);
         let mut retired = self.retired.lock();
         if !old.is_null() { retired.push(old as usize); }
-        let mut spins = 0u64;
-        while self.active() {
-            core::hint::spin_loop();
-            spins += 1;
-            if spins > 4_000_000 { return; }   // a reader is parked in a long call: free on a later update
+        // Grace period (two-phase): flip the epoch and wait for the readers of the parity that just closed, twice.
+        // Readers that start after a flip count in the other parity, so a steady stream of short readers never
+        // delays the writer; only a reader that started before the call does. Everything on `retired` was swapped
+        // out before this call, so a completed grace period frees all of it. A reader never blocks (see
+        // `read`), so the bound only guards against a bug.
+        for _ in 0..2 {
+            let e = self.epoch.fetch_add(1, SeqCst);
+            let slot = e & 1;
+            let mut spins = 0u64;
+            while self.readers[slot].iter().any(|c| c.0.load(SeqCst) != 0) {
+                core::hint::spin_loop();
+                spins += 1;
+                if spins > 4_000_000 { return; }   // free on a later update
+            }
         }
         for q in retired.drain(..) { drop(unsafe { alloc::boxed::Box::from_raw(q as *mut Vec<(u32, Arc<Serve>)>) }); }
     }
@@ -1526,19 +1534,11 @@ pub fn unregister(port: u32) { SERVES.update(|g| g.retain(|e| e.0 != port)); }
 pub fn all() -> Vec<Arc<Serve>> { SERVES.read(|g| g.iter().map(|e| e.1.clone()).collect()) }
 /// True when `port` has a registered `Serve` (no Arc clone: read hot path).
 pub fn has(port: u32) -> bool { SERVES.read(|g| g.iter().any(|e| e.0 == port)) }
-/// Run `f` on the `Serve` of `port` without an `Arc` clone (the reader epoch is held meanwhile, so the table
-/// cannot be freed under `f`). `f` must not register/unregister.
-#[inline]
-pub fn with_serve<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
-    SERVES.read(|g| g.iter().find(|e| e.0 == port).map(|e| f(&e.1)))
-}
-/// Run `f` on the direct-capable `Serve` of `port` without an `Arc` clone.
+/// Run `f` on the direct-capable `Serve` of `port` (an `Arc` is held meanwhile; the table read itself is short).
 #[inline]
 pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
-    SERVES.read(|g| {
-        let sv = &g.iter().find(|e| e.0 == port)?.1;
-        if !sv.is_direct() { return None; }
-        Some(f(sv))
-    })
+    let sv = get(port)?;
+    if !sv.is_direct() { return None; }
+    Some(f(&sv))
 }
 pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.read(|g| g.iter().find(|e| e.0 == port).map(|e| e.1.clone())) }

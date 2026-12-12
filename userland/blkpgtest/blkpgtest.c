@@ -14,6 +14,9 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define BLKRRPART_ 0x125F
@@ -141,7 +144,32 @@ int main(int argc, char **argv) {
 		rep("persisted_file", rd >= 0 && read(rd, buf, 8) == 8 && !memcmp(buf, "blkpg-ok", 8));
 		if (rd >= 0) close(rd);
 		errno = 0; rep("blkpg_del_ebusy_mounted2", blkpg(fd, 2, 2, 0, 0) == -1 && errno == EBUSY);
-		rep("umount2", umount(mp) == 0);
+		/* umount while another process does stat/open/read on the volume: the unmount must not stall
+		 * (a write to the serve table waits for table readers; f2fs ops must not hold them) */
+		pid_t kid = fork();
+		if (kid == 0) {
+			char b[16]; struct stat st;
+			for (;;) {
+				stat(f, &st);
+				int d = open(f, O_RDONLY);
+				if (d >= 0) { if (read(d, b, 8) < 0) {} close(d); }
+			}
+		}
+		usleep(30000);
+		long worst = 0; int ok = 0;
+		for (int t = 0; t < 400 && !ok; t++) {
+			struct timespec a, z; clock_gettime(CLOCK_MONOTONIC, &a);
+			int ur = umount(mp);
+			clock_gettime(CLOCK_MONOTONIC, &z);
+			long us = (z.tv_sec - a.tv_sec) * 1000000L + (z.tv_nsec - a.tv_nsec) / 1000;
+			if (us > worst) worst = us;
+			ok = ur == 0;
+			if (!ok) usleep(2000);
+		}
+		printf("umount under stat/read load: worst call %ld us\n", worst);
+		rep("umount2_under_load", ok);
+		rep("umount_no_stall", worst < 100000);
+		if (kid > 0) { kill(kid, SIGKILL); waitpid(kid, 0, 0); }
 	}
 	rep("blkpg_del", blkpg(fd, 2, 2, 0, 0) == 0);
 	errno = 0; rep("mount_after_blkpg_del", try_mount(p2, mp) != 0 && errno == ENXIO);

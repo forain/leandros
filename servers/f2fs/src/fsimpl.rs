@@ -917,7 +917,8 @@ pub(crate) fn xl(port: u32, id: u64) -> Option<u64> {
 /// Route one request through `Serve` when the mount is on it; None = the old path handles it.
 pub(crate) fn route(msg: &Message, caller_pid: u32, port: u32) -> Option<Message> {
     if !SERVE_ANY.load(atomic::Ordering::Acquire) { return None; }
-    fscore::serve::with_serve(port, |sv| route_serve(sv, msg, caller_pid, port)).flatten()
+    let sv = fscore::serve::get(port)?;
+    route_serve(&sv, msg, caller_pid, port)
 }
 fn route_serve(sv: &fscore::serve::Serve, msg: &Message, caller_pid: u32, port: u32) -> Option<Message> {
     match msg.tag {
