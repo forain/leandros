@@ -155,6 +155,36 @@ Three boot paths reach the drop with different hardware state, and each is handl
 
 On the real Pi 5 all three kexec chains (non-KVM to KVM through the stub, KVM to KVM in VHE, KVM to non-KVM) pass with four CPUs each.
 
+### Kernel command-line knobs added in December 2026
+
+Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the default. The owning page has the detail.
+
+| Knob | Default | Effect | Page |
+|---|---|---|---|
+| `fscore.fs=` | all on | `none`, `-f2fs`, `-xfs`, `-fuse`: keep that filesystem on its previous path | [fscore](../servers/fscore.md) |
+| `fscore.pcache=` | `1` | per-CPU path cache: `0` off, `verify` compare | [fscore](../servers/fscore.md) |
+| `procfs.synth=`, `devtmpfs.memfs=`, `tmpfs.memfs=` | `1` | `0` restores the previous VFS-served `/proc` arms, `/dev`, tmpfs | [fscore](../servers/fscore.md) |
+| `memfd.memfs=` | `0` | `1` puts `memfd_create` on memfs | [fscore](../servers/fscore.md) |
+| `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, `recover`, `8` | xfs mount policy and cache | [filesystems](../servers/filesystems.md#xfs) |
+| `f2fs.mra=` | `8` | f2fs metadata readahead batch | [filesystems](../servers/filesystems.md) |
+| `mm.pcp=`, `mm.mag=` | on | `0` disables per-CPU page lists / slab magazines | [memory](memory.md) |
+| `sched.fsctx=` | on | `0` disables the lock-free fs/credential snapshot | [processes](processes.md) |
+| `sched.prof=` | `0` | `1` enables per-path profiling counters | [scheduler](scheduler.md) |
+| `tlb.off=N` | `0` | TLB-shootdown experiment selector (test aid) | [memory](memory.md) |
+| `x86.sysret=` | `1` | `0` exits system calls with `iretq` | [arch-x86_64](arch-x86_64.md) |
+| `apic.x2apic=`, `timer.tscdeadline=` | on | `0` disables x2APIC / TSC-deadline under a hypervisor | [arch-x86_64](arch-x86_64.md) |
+| `amdvi.off=` | `0` | `1` skips AMD-Vi detection | [arch-x86_64](arch-x86_64.md) |
+| `a64.retflush=` | `0` | `1` flushes the TLB on every return to user | [arch-aarch64](arch-aarch64.md) |
+| `its.sweep=`, `its.lab=`, `its.diag2=`, `gic.its.force=` | off | GICv3 ITS diagnostics | [arch-aarch64](arch-aarch64.md) |
+| `vdso.tsc=` | auto | `0`/`1` force the vDSO user-mode clock off/on | [time](time.md) |
+| `kvm.srso=` | `ibpb_exit` | `off`: no IBPB per VM exit (trusted guests only) | [kvm](kvm.md) |
+| `net.lopoll=`, `net.loshard=`, `net.txresv=`, `net.rxresv=`, `tcp.sack=` | `1`, `0`, `4096`, `4096`, `2` | loopback and socket-path tuning | [networking](../servers/networking.md) |
+| `nvme.queues=N`, `nvme.spin=NS` | auto, `0` | I/O queue pairs; microseconds an MSI-X waiter spins before parking (`0` parks at once) | [drivers](../hardware/drivers.md) |
+| `wdt.user=`, `tryboot.arm=SECS` | on, off | `/dev/watchdog`; arm a kexec trial deadline | [raspberry-pi-5](../hardware/raspberry-pi-5.md) |
+| `wdt.fch=SECS`, `trial.deadline=MIN` | off | AMD FCH hardware watchdog (a deadline trial turns it on at the default heartbeat) | [pc](../hardware/pc.md) |
+| `ena.keepalive=` | on | `0` ignores ENA keep-alive loss | [aws-ec2](../hardware/aws-ec2.md) |
+| `amdgpu.fake=1`, `drm.testfmts=1`, `mt7921.sim=1` | off | test backends | [drivers](../hardware/drivers.md) |
+
 ## Design decisions
 
 ### Limine everywhere, with the direct paths kept alive

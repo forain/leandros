@@ -334,6 +334,22 @@ default `30:10:0`). The `wifisimtest` self-test includes `ht-addba`, `ht-reorder
 
 Some drivers no longer live only in the kernel image: e1000e, ENA, r8169, HDA (and virtio-snd), iwlwifi, i915, UVC, USB HID, USB storage, NVMe, virtio-blk, virtio-keyboard, virtio-net, virtio-rng, USB Bluetooth and, on the Pi, brcmf, macb, V3D, HDMI audio and sdhci, plus NVIDIA's OpenRM on x86_64, build as modules with Y/M/N selection (`modules/` holds the crates and their slot table) and are bound through kernel-API (`kapi_*`) shims. How modules are built, aliased, autoloaded and unloaded is in [kernel/modules.md](../kernel/modules.md). The module map above still names the source file; the load path is the thing that changed.
 
+## NVMe queues and doorbells (December 2026)
+
+The NVMe driver keeps many commands in flight per controller: one I/O queue pair per CPU (up to the controller's limit and `nvme.queues=N`), 32 slots per queue with a completion table and a lock-free slot bitmap, backpressure when a queue is full, command abort on timeout, and MSI-X completion by default. Waiters park at once instead of spinning for 200 us (`nvme.spin=N` sets the spin, in nanoseconds, before parking). Controllers that support Doorbell Buffer Config use shadow doorbells with the EventIdx rule, so no doorbell MMIO happens under a queue lock and one completion-queue doorbell is written per reaped batch; on aarch64 a full `dsb sy` separates the shadow store from the EventIdx load. Measured (x86_64 KVM, 4 KiB random read, 16 jobs): 10.3 k to 16.7 k IOPS with p99 down from 60 ms. Raw block reads and writes are accounted in `/proc/diskstats` (sectors included).
+
+## MediaTek MT7921 (work in progress)
+
+`modules/mt7921` (`CONFIG_MT7921` tristate, default `n`) holds a dormant PCI probe for 14c3:0608 / 14c3:7961, the mt76 operational-mode bring-up, the connac2 MCU command layer (command ids, UNI TXD, sequence numbers 1 to 15, RXD and event routing, firmware download, capability and BSS commands) and the MT7961 patch and RAM firmware, staged from Alpine with the licence files of every shipped firmware (sha256-pinned). It runs against a simulator (`mt7921.sim=1`); there is no scan or association on real hardware yet.
+
+## AMD GPU userspace (December 2026)
+
+On x86-64 the AMD userspace is the `mesa-leandros` packages (radeonsi, RADV, VA-API) with `libdrm_amdgpu` in the base libdrm. `amdgpu.fake=1` selects a fake kernel UAPI backend whose `INFO` answers were captured from a real Raphael iGPU: GEM, VA, context, BO list and command submission with signalled fences. Its soft command processor executes PM4 packet streams (`WRITE_DATA`, `COPY_DATA`, `WAIT_REG_MEM`, `RELEASE_MEM`, indirect buffers) and SDMA 5.2 copy, fill and fence, with layouts checked against Linux v6.12. This is a test backend, not hardware support; `amdgpu.uapi_log=1` logs the ioctls. No firmware or vendor BIOS image is shipped.
+
+## Watchdog
+
+`/dev/watchdog` implements the Linux uapi (`WDIOC_*`, magic close `V`; an unclean close keeps the deadline). Pi 5: the PM watchdog is fed by the kernel until userspace first opens the device, then `/bin/wdtd` (60 s timeout, pings every 10 s, supervised by init) feeds it; when userspace misses its timeout, or an unconfirmed `tryboot` trial passes its deadline plus 60 s, the kernel stops feeding after flushing the log. Other machines get a softdog kernel thread that restarts the machine; `wdt.user=0` removes the device. A hung-task detector reports runnable-but-unscheduled tasks and soft-lockup reports reach the kernel log; the `[WDOG]` stall line carries each CPU's last interrupt (see [../development/debugging.md](../development/debugging.md)). Suite `wdt`.
+
 ## Rules every driver follows
 
 These come from bugs, each of which cost days:
