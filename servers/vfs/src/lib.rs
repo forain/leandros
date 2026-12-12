@@ -20204,6 +20204,13 @@ pub mod op {
     /// O_CREAT, O_TRUNC, O_EXCL, O_PATH, O_TMPFILE, O_DIRECT, O_SYNC ... need the general path.
     pub const OPEN_FAST_FLAGS: u32 = 3 | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY | 0x800 | 0x100 | 0x400 | 0x8000;
 
+    /// Namespace path `ns` that the typed open never serves (/dev, /proc, /sys and the VFS tmpfs roots): decided before
+    /// the alias translation.
+    pub fn open_early_decline(ns: &[u8]) -> bool {
+        let under = |d: &[u8]| ns.starts_with(d) && (ns.len() == d.len() || ns[d.len()] == b'/');
+        under(b"/dev") || under(b"/proc") || under(b"/sys") || is_tmp_path(ns)
+    }
+
     /// Can the typed open take these flags at all?
     #[inline] pub fn open_flags_ok(flags: u32) -> bool { flags & !OPEN_FAST_FLAGS == 0 && FASTOPEN.load(atomic::Ordering::Relaxed) }
     /// `vfs.fastopen=0` turns the typed open off (A/B and bisecting; default on).
@@ -20220,17 +20227,20 @@ pub mod op {
         if !open_flags_ok(flags) || path.len() < 2 || path[0] != b'/' || path.len() >= HOST_PATH_MAX || path[path.len() - 1] == b'/' {
             return OpenRes::Slow;
         }
-        if devtmpfs::on() && devtmpfs::pending() { return OpenRes::Slow; }
-        if inotify::armed() || mnt::orphan_dirty() || sched::bpfcg::ATTACHED.load(core::sync::atomic::Ordering::Acquire) != 0 { return OpenRes::Slow; }
         let under = |d: &[u8]| path.starts_with(d) && (path.len() == d.len() || path[d.len()] == b'/');
         if under(b"/dev") || under(b"/proc") || under(b"/sys") || is_tmp_path(path) || !reaches_mount_table(path) { return OpenRes::Slow; }
         let Some(rt) = reg().route_port(path) else { return OpenRes::Slow };
+        // Routes that are not direct pay nothing more.
+        if !fscore::serve::port_direct(rt.port) { return OpenRes::Slow; }
+        if devtmpfs::on() && devtmpfs::pending() { return OpenRes::Slow; }
+        if inotify::armed() || mnt::orphan_dirty() || sched::bpfcg::ATTACHED.load(core::sync::atomic::Ordering::Acquire) != 0 { return OpenRes::Slow; }
         let pid = sched::tgid_of(sched::current_pid());
         let Some(Some(v)) = fscore::serve::with_direct(rt.port, |sv| sv.open_direct(&FSCORE_HOST, path, flags as u64, pid)) else {
             return OpenRes::Slow;
         };
-        // Errors, FIFOs and device nodes (`-FIFO_BASE`/`-DEVNODE_BASE` codes): the open had no effect, the chain redoes it.
-        if v < 0 { return OpenRes::Slow; }
+        // A plain errno (ENOENT, EACCES, ENOTDIR ...) is the final answer, as for `stat`. FIFOs, device nodes
+        // (`-FIFO_BASE`/`-DEVNODE_BASE` codes), link redirects (-4101) and ELINKRACE (-4100) have no effect here: the chain redoes them.
+        if v < 0 { return if v >= -4095 { OpenRes::Done(v as isize) } else { OpenRes::Slow }; }
         let kind = VnodeKind::MountedFile { port: rt.port, file_id: v as u32 };
         let ofd_id = match mnt { Some(m) => ofd::alloc_mnt(m.max(1), 0), None => ofd::alloc() };
         tmp_fdref_inc(&kind);

@@ -9470,6 +9470,7 @@ fn open_fast(dirfd: usize, path_ptr: usize, flags: usize) -> Option<isize> {
     })??;
     let ns = &out[..on];
     if ns.starts_with(b"/proc") && (on == 5 || ns[5] == b'/') { return None; }
+    if vfs::op::open_early_decline(ns) { return None; }
     // The backing path through the ns-0 alias mounts and the mount the path lies in (what the general path records on
     // the fd), from one pass over the alias table. A bind mount or a flagged (ro/nodev) mount: general path.
     let (tr, mid) = vfs::alias::translate_plain(ns)?;
@@ -9490,11 +9491,16 @@ fn open_verify(fd1: isize, dirfd: usize, path_ptr: usize, flags: usize, mode: us
         Ok(p) => match follow_magic_final(p) { Ok(p) => vfs_open_resolved(p.ptr(), flags, mode), Err(e) => e },
         Err(e) => e,
     };
-    let mut same = fd2 >= 0;
-    if same {
+    // The fast fd took the last slot: the general open fails EMFILE only because of it (no compare).
+    let skip = fd1 >= 0 && fd2 == -24;
+    let mut same = if fd1 < 0 { fd1 == fd2 } else { fd2 >= 0 };
+    if skip { same = true; }
+    if same && fd1 >= 0 && !skip {
         let (k1, k2) = (vfs::vfs_get_node_kind(pid, fd1 as usize), vfs::vfs_get_node_kind(pid, fd2 as usize));
         same = matches!((k1, k2), (Some(vfs::VnodeKind::MountedFile { port: a, .. }), Some(vfs::VnodeKind::MountedFile { port: b, .. })) if a == b)
-            && vfs::fd_flags(tg, fd1 as usize) == vfs::fd_flags(tg, fd2 as usize);
+            && vfs::fd_flags(tg, fd1 as usize) == vfs::fd_flags(tg, fd2 as usize)
+            && vfs::fd_mnt(pid, fd1 as usize) == vfs::fd_mnt(pid, fd2 as usize)
+            && vfs::fd_mnt_flags(pid, fd1 as usize) == vfs::fd_mnt_flags(pid, fd2 as usize);
         if same {
             let (mut a, mut b) = ([0u64; STAT_SIZE.div_ceil(8)], [0u64; STAT_SIZE.div_ceil(8)]);
             let m1 = make_vfs_msg(vfs::VFS_FSTAT, &[fd1 as u64, a.as_mut_ptr() as u64]);
@@ -9517,7 +9523,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize
     let uflags = open_flags_from_user(flags);
     if vfs::op::open_flags_ok(uflags as u32) {
         if let Some(r) = open_fast(dirfd, path_ptr, uflags) {
-            if r >= 0 && fscore::vfast::mode() == 2 { open_verify(r, dirfd, path_ptr, uflags, mode); }
+            if fscore::vfast::mode() == 2 { open_verify(r, dirfd, path_ptr, uflags, mode); }
             return r;
         }
     }

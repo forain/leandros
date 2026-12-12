@@ -171,11 +171,15 @@ impl FileTab {
 const FSHARDS: usize = 8;
 #[repr(align(64))]
 struct FShard(Mutex<FileTab>);
-struct Files([FShard; FSHARDS]);
+struct Files([FShard; FSHARDS + 1]);
 impl Files {
     fn new() -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default())))) }
     #[inline]
-    fn lock(&self, fid: u64) -> spin::MutexGuard<'_, FileTab> { self.0[(fid >> 16) as usize % FSHARDS].0.lock() }
+    fn lock(&self, fid: u64) -> spin::MutexGuard<'_, FileTab> {
+        // A fid naming no shard hits the extra shard, which never holds a file: EBADF, not an alias of a real shard.
+        let s = (fid >> 16) as usize;
+        self.0[if s < FSHARDS { s } else { FSHARDS }].0.lock()
+    }
     fn insert(&self, f: OFile) -> Option<usize> {
         let s0 = crate::registry::rd_cpu() % FSHARDS;
         let mut f = Some(f);
@@ -188,10 +192,10 @@ impl Files {
         }
         None
     }
-    fn each_mut(&self, mut f: impl FnMut(&mut OFile)) { for s in &self.0 { for o in s.0.lock().iter_mut().flatten() { f(o); } } }
-    fn any(&self, f: impl Fn(&OFile) -> bool) -> bool { self.0.iter().any(|s| s.0.lock().iter().flatten().any(|o| f(o))) }
-    fn clear(&self) { for s in &self.0 { let mut g = s.0.lock(); g.v.clear(); g.free.clear(); } }
-    fn sum(&self, f: impl Fn(&FileTab) -> usize) -> usize { self.0.iter().map(|s| f(&s.0.lock())).sum() }
+    fn each_mut(&self, mut f: impl FnMut(&mut OFile)) { for s in &self.0[..FSHARDS] { for o in s.0.lock().iter_mut().flatten() { f(o); } } }
+    fn any(&self, f: impl Fn(&OFile) -> bool) -> bool { self.0[..FSHARDS].iter().any(|s| s.0.lock().iter().flatten().any(|o| f(o))) }
+    fn clear(&self) { for s in &self.0[..FSHARDS] { let mut g = s.0.lock(); g.v.clear(); g.free.clear(); } }
+    fn sum(&self, f: impl Fn(&FileTab) -> usize) -> usize { self.0[..FSHARDS].iter().map(|s| f(&s.0.lock())).sum() }
 }
 
 struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32 }
@@ -1610,4 +1614,6 @@ pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
     if !sv.is_direct() { return None; }
     Some(f(sv))
 }
+/// Is `port` a served mount that takes the direct (message-free) calls?
+pub fn port_direct(port: u32) -> bool { SERVES.read().iter().find(|e| e.0 == port).map_or(false, |e| e.1.is_direct()) }
 pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.read().iter().find(|e| e.0 == port).map(|e| e.1.clone()) }
