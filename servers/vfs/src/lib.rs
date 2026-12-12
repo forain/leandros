@@ -2901,8 +2901,40 @@ fn proc_vname_pid(vname: &[u8]) -> Option<u32> {
     if vname.is_empty() || vname.len() > 9 || !vname.iter().all(|b| b.is_ascii_digit()) { return None; }
     let mut v = 0u32;
     for &d in vname { v = v * 10 + (d - b'0') as u32; }
-    let p = sched::pidns::from_v(sched::pidns::pidns_of(sched::current_pid()), v).ok()?;
-    if sched::proc_exists(p) { Some(p) } else { None }
+    let caller = sched::current_pid();
+    let gen = sched::task_gen();
+    if let Some(r) = pidc_get(gen, caller, v, 0) { return r; }
+    let p = sched::pidns::from_v(sched::pidns::pidns_of(caller), v).ok().filter(|&p| sched::proc_exists(p));
+    pidc_put(gen, caller, v, 0, p);
+    p
+}
+
+/// Small lock-free memo of `/proc/<v>[/task/<t>]` name resolution for the caller: (task table generation, caller pid, name, tid
+/// name) -> kernel pid or none. The claim predicate, the walk and the revalidation all resolve the same name within one syscall;
+/// `sched::task_gen()` moves at every task add/remove/leader promotion and when a zombie is reaped, so a hit is always current.
+/// 4 entries, each guarded by its own seqlock (odd = being written; a reader that sees a change retries as a miss).
+struct PidcEnt { seq: atomic::AtomicU64, gen: atomic::AtomicU64, k1: atomic::AtomicU64, k2: atomic::AtomicU64, val: atomic::AtomicU64 }
+const PIDC_NONE: u64 = u64::MAX;
+static PIDC: [PidcEnt; 4] = [const { PidcEnt { seq: atomic::AtomicU64::new(0), gen: atomic::AtomicU64::new(0), k1: atomic::AtomicU64::new(0), k2: atomic::AtomicU64::new(0), val: atomic::AtomicU64::new(0) } }; 4];
+#[inline] fn pidc_slot(caller: u32, v: u32, t: u32) -> usize { ((v ^ t.wrapping_mul(7) ^ caller) & 3) as usize }
+fn pidc_get(gen: u64, caller: u32, v: u32, t: u32) -> Option<Option<u32>> {
+    let e = &PIDC[pidc_slot(caller, v, t)];
+    let s0 = e.seq.load(atomic::Ordering::Acquire);
+    if s0 & 1 != 0 || s0 == 0 { return None; }
+    let (g, k1, k2, val) = (e.gen.load(atomic::Ordering::Relaxed), e.k1.load(atomic::Ordering::Relaxed), e.k2.load(atomic::Ordering::Relaxed), e.val.load(atomic::Ordering::Relaxed));
+    atomic::fence(atomic::Ordering::Acquire);
+    if e.seq.load(atomic::Ordering::Relaxed) != s0 || g != gen || k1 != ((caller as u64) << 32 | v as u64) || k2 != t as u64 { return None; }
+    Some(if val == PIDC_NONE { None } else { Some(val as u32) })
+}
+fn pidc_put(gen: u64, caller: u32, v: u32, t: u32, r: Option<u32>) {
+    // Only a table that did not move while it was resolved may be remembered.
+    if sched::task_gen() != gen { return; }
+    let e = &PIDC[pidc_slot(caller, v, t)];
+    let s0 = e.seq.load(atomic::Ordering::Relaxed);
+    if s0 & 1 != 0 || e.seq.compare_exchange(s0, s0 + 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() { return; }
+    e.gen.store(gen, atomic::Ordering::Relaxed); e.k1.store((caller as u64) << 32 | v as u64, atomic::Ordering::Relaxed);
+    e.k2.store(t as u64, atomic::Ordering::Relaxed); e.val.store(r.map_or(PIDC_NONE, |p| p as u64), atomic::Ordering::Relaxed);
+    e.seq.store(s0 + 2, atomic::Ordering::Release);
 }
 
 /// Claim predicate for `/<digits>/<file>` below /proc: a synth-owned per-process file of a live process.
@@ -2925,8 +2957,14 @@ pub fn proc_task_tid(vname: &[u8], tname: &[u8]) -> Option<u32> {
     if tname.is_empty() || tname.len() > 9 || !tname.iter().all(|b| b.is_ascii_digit()) { return None; }
     let mut v = 0u32;
     for &d in tname { v = v * 10 + (d - b'0') as u32; }
-    let tid = sched::pidns::from_v(sched::pidns::pidns_of(sched::current_pid()), v).ok()?;
-    if sched::proc_stat_of(tid).is_some() && sched::tgid_of(tid) == sched::tgid_of(pid) { Some(tid) } else { None }
+    let caller = sched::current_pid();
+    let gen = sched::task_gen();
+    // Keyed by the process's kernel pid and the tid name + 1 (0 is the process-name entry kind).
+    if let Some(r) = pidc_get(gen, caller, pid, v.wrapping_add(1)) { return r; }
+    let tid = sched::pidns::from_v(sched::pidns::pidns_of(caller), v).ok()
+        .filter(|&tid| sched::proc_stat_of(tid).is_some() && sched::tgid_of(tid) == sched::tgid_of(pid));
+    pidc_put(gen, caller, pid, v.wrapping_add(1), tid);
+    tid
 }
 
 /// The next thread of `vname`'s group with tid >= `from` (kernel numbers): (tid, name in the reader's pid namespace).

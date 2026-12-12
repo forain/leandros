@@ -164,7 +164,7 @@ struct Kids {
     dyn_ids: BTreeMap<Vec<u8>, u64>,
     /// Full listing of a provider with a static child set ([`DirProvider::static_listing`]), cached after one complete pass:
     /// (name, inode, kind) in cursor order. Dropped when the directory is renewed or retired.
-    listing: Option<Arc<(u64, Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)>)>>,
+    listing: Option<Arc<(u64, Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)>, Vec<u8>)>>,
 }
 impl Kids {
     fn new() -> Kids { Kids { by_name: BTreeMap::new(), by_seq: BTreeMap::new(), next_seq: 1, ndirs: 0, dyn_ids: BTreeMap::new(), listing: None } }
@@ -619,9 +619,24 @@ impl InodeOps for Synth {
     }
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
         // A provider-made directory that vanished (or was replaced by another object under the same name) lists nothing.
-        self.revalidate(dir.0)?;
+        // One lock for the provider, the cached listing and whether the node has static children.
+        let (prov, lst, has_static) = {
+            let st = self.st.lock();
+            let n = st.nodes.get(&dir.0);
+            (Self::provider(&st, dir.0), n.and_then(|n| n.kids.as_ref()).and_then(|k| k.listing.clone()), n.and_then(|n| n.kids.as_ref()).map_or(false, |k| !k.by_seq.is_empty()))
+        };
+        let lkey = prov.as_ref().and_then(|p| p.listing_key());
+        let lst = lst.filter(|l| Some(l.0) == lkey);
+        // At the end of a cached complete listing (its key names the task table generation, so the directory is still alive and
+        // the same object): nothing more to list, no revalidation needed.
+        if cookie > DYN_COOKIE {
+            if let Some(l) = &lst { if l.1.last().map_or(false, |e| e.3 <= cookie - DYN_COOKIE) { return Ok(()); } }
+        }
+        // A key-matching cached listing of a directory with no static children already proves the directory is alive and the same
+        // object (the key moves with the task table generation), so the revalidation is skipped for the replay.
+        if !(lst.is_some() && !has_static) { self.revalidate(dir.0)?; }
         // Static children, by creation order. The lock is dropped between entries only for providers.
-        if cookie < DYN_COOKIE {
+        if cookie < DYN_COOKIE && (has_static || prov.is_none()) {
             let st = self.st.lock();
             let d = st.nodes.get(&dir.0).ok_or(ESTALE)?;
             let k = d.kids.as_ref().ok_or(ENOTDIR)?;
@@ -633,24 +648,21 @@ impl InodeOps for Synth {
                 } else if !sink.push(&n.name, Ino(ino), Self::dirkind_of(&st, ino)?, seq, None) { return Ok(()); }
             }
         }
-        let p = match Self::provider(&self.st.lock(), dir.0) { Some(p) => p, None => return Ok(()) };
+        let p = match prov { Some(p) => p, None => return Ok(()) };
         let mut cur = cookie.saturating_sub(DYN_COOKIE);
-        let lkey = p.listing_key();
-        if let Some(key) = lkey {
+        if let Some(l) = lst {
             // A complete listing cached with the node: replayed with no provider call (the revalidation above already proved
             // the directory is alive and the same object).
-            let l = { let st = self.st.lock(); st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.listing.clone()) };
-            if let Some(l) = l.filter(|l| l.0 == key) {
-                let st = self.st.lock();
-                for (name, ino, kind, next) in l.1.iter().filter(|e| e.3 > cur) {
-                    let c = DYN_COOKIE + *next;
-                    if plus {
-                        let e = self.entry_of(&st, *ino)?;
-                        if !sink.push(name, Ino(*ino), DirKind::from_mode(e.attr.mode), c, Some(e)) { return Ok(()); }
-                    } else if !sink.push(name, Ino(*ino), *kind, c, None) { return Ok(()); }
-                }
-                return Ok(());
+            if !plus && cur == 0 && sink.blob(&l.2, DYN_COOKIE + l.1.last().map_or(0, |e| e.3)) { return Ok(()); }
+            let st = self.st.lock();
+            for (name, ino, kind, next) in l.1.iter().filter(|e| e.3 > cur) {
+                let c = DYN_COOKIE + *next;
+                if plus {
+                    let e = self.entry_of(&st, *ino)?;
+                    if !sink.push(name, Ino(*ino), DirKind::from_mode(e.attr.mode), c, Some(e)) { return Ok(()); }
+                } else if !sink.push(name, Ino(*ino), *kind, c, None) { return Ok(()); }
             }
+            return Ok(());
         }
         let mut acc: Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)> = Vec::new();
         let mut record = lkey.is_some() && cur == 0;
@@ -686,7 +698,7 @@ impl InodeOps for Synth {
         }
         if record && !acc.is_empty() {
             let mut st = self.st.lock();
-            if let (Some(key), Some(k)) = (lkey, st.nodes.get_mut(&dir.0).and_then(|n| n.kids.as_mut())) { k.listing = Some(Arc::new((key, acc))); }
+            if let (Some(key), Some(k)) = (lkey, st.nodes.get_mut(&dir.0).and_then(|n| n.kids.as_mut())) { { let mut blob = Vec::new(); for (name, ino, kind, next) in acc.iter() { let rl = (19 + name.len() + 1 + 7) & !7; blob.extend_from_slice(&ino.to_le_bytes()); blob.extend_from_slice(&(DYN_COOKIE + *next).to_le_bytes()); blob.extend_from_slice(&(rl as u16).to_le_bytes()); blob.push(*kind as u8); blob.extend_from_slice(name); blob.resize(blob.len() + (rl - 19 - name.len()), 0); } k.listing = Some(Arc::new((key, acc, blob))); } }
         }
         Ok(())
     }
@@ -795,3 +807,4 @@ impl FileOps for Synth {
 
 
 impl AddressSpaceOps for Synth {}
+

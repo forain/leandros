@@ -134,7 +134,7 @@ impl fscore::synth::DirProvider for PidProv {
         let sp = match dt { 4 => Spec::dir(mode), 10 => Spec::link(b""), _ => Spec::text("").with_mode(mode) };
         Some((n.to_vec(), sp))
     }
-    fn listing_key(&self) -> Option<u64> { Some(0) }
+    fn listing_key(&self) -> Option<u64> { Some(sched::task_gen() << 20) }
     fn fresh(&self, name: &[u8], _tok: u64, uid: u32, gid: u32) -> Option<bool> {
         // The `task` directory of a process directory (the only directory child; token 0).
         if name != b"task" || self.tname.is_some() { return None; }

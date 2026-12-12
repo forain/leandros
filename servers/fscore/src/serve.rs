@@ -1337,6 +1337,10 @@ impl Serve {
         impl DirSink for Sink {
             // the smallest record (1-byte name) is 24 bytes
             fn room(&self) -> usize { self.cap.saturating_sub(self.out.len()) / 24 }
+            fn blob(&mut self, recs: &[u8], last: u64) -> bool {
+                if self.out.len() + recs.len() > self.cap { return false; }
+                self.out.extend_from_slice(recs); self.next = last; true
+            }
             fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, next: u64, _p: Option<Entry>) -> bool {
                 let reclen = (19 + name.len() + 1 + 7) & !7;
                 if self.out.len() + reclen > self.cap { self.refused = true; return false; }

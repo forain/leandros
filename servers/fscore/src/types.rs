@@ -318,6 +318,9 @@ pub trait DirSink {
     /// Upper bound on the entries the sink can still take (a hint: an fs that batches a snapshot before
     /// pushing stops there instead of reading entries the sink would refuse; musl's getdents buffer is 2 KiB).
     fn room(&self) -> usize { usize::MAX }
+    /// A whole run of `linux_dirent64` records already encoded (cookies as `push` would have been given them), the last one's
+    /// cookie being `last`: taken when it fits, so a cached listing is copied once instead of pushed entry by entry. Default: refused.
+    fn blob(&mut self, _recs: &[u8], _last: u64) -> bool { false }
 }
 
 /// One dirty page handed to `writepages`.

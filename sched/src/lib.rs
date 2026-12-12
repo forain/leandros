@@ -435,6 +435,7 @@ impl ExitLog {
             self.zused[i / 64] &= !(1u64 << (i % 64));
             ZOMBIE_RECORDS.fetch_sub(1, Ordering::Relaxed);
             rec.consumed = true;
+            runqueue::TASK_GEN.fetch_add(1, Ordering::Release);
             self.push_recent(rec);
             percpu::pexit_bump();
         }
@@ -499,6 +500,8 @@ fn log_exit(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_tg
     // Linux do_notify_parent: only a SIGCHLD child is auto-reaped.
     let consumed = consumed || (is_process && exit_signal == 17 && parent_autoreaps(rq, parent_tgid));
     EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal });
+    // /proc visibility of an exited process (a zombie until waited for) follows this record: the name-resolution memo must see it.
+    runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
     // A parent parked in wait4 on this child: every exit passes through here
     // on its way out of the run queue, so this is the one edge its park can
     // rely on (lock-free; the next tick pays it). The child's SIGCHLD wakes it
@@ -5989,7 +5992,7 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
         if let Some((i, pid, status)) = zombie {
             let mut a = ChildAcct::default();
             if consume {
-                if let Some(t) = rq.get_mut(i) { t.wait_reported = true; }
+                if let Some(t) = rq.get_mut(i) { t.wait_reported = true; runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release); }
                 percpu::pexit_bump();
                 a = group_acct(&rq, pid);
                 credit_child(&mut rq, caller_tgid, a);
@@ -6029,6 +6032,7 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
                         let (pid, status, acct) = (entry.pid, entry.status, entry.acct);
                         if consume {
                             entry.consumed = true;
+                            runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
                             percpu::pexit_bump();
                             drop(log);
                             credit_child(&mut rq, caller_tgid, acct);
@@ -8334,6 +8338,7 @@ pub fn kthread_exit() -> ! {
             t.exiting = true;
             t.exit_code = 0;
             t.wait_reported = true;
+            runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
             t.set_state(TaskState::Zombie);
         }
     }
