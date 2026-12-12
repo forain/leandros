@@ -1037,10 +1037,14 @@ impl BlockCache {
         self.acct_pages = pages;
     }
 
-    /// Forget every clean, unpinned block (test knob `/proc/f2fsdropcache`).
-    fn drop_clean(&mut self) {
+    /// Forget every clean, unpinned block (drop_caches 2, `/proc/f2fsdropcache`). Returns `(dropped, kept)`
+    /// where kept counts the live pinned (dirty or writeback) slots.
+    fn drop_clean(&mut self) -> (usize, usize) {
+        let (mut dropped, mut kept) = (0usize, 0usize);
         for i in 0..self.meta.len() {
+            if self.meta[i].blk_no != NULL_BLK && self.pinned(i) { kept += 1; }
             if !self.pinned(i) && self.meta[i].blk_no != NULL_BLK {
+                dropped += 1;
                 self.hash_remove(i);
                 self.meta[i].blk_no = NULL_BLK;
                 self.meta[i].uep = 0;
@@ -1048,6 +1052,7 @@ impl BlockCache {
                 self.lru_push_back(i);
             }
         }
+        (dropped, kept)
     }
 
     /// A slot for a block not in the cache, detached from its old block (if
@@ -2006,6 +2011,28 @@ fn apply_pending_fd_closes(g: &mut MountsGuard) {
     }
 }
 
+/// drop_caches 2 (lane colddrop): every mount's clean block-cache slots are forgotten now, synchronously, with the
+/// mount-table lock held. Returns `(dropped, kept)`.
+fn drop_all_clean() -> (usize, usize) {
+    let mut mounts = lock_mounts();
+    let (mut d, mut k) = (0, 0);
+    for ms in mounts.iter_mut().flatten() { let r = ms.cache.drop_clean(); d += r.0; k += r.1; }
+    (d, k)
+}
+struct F2fsShrinker;
+impl mm::shrink::Shrinker for F2fsShrinker {
+    fn name(&self) -> &'static str { "f2fs_cache" }
+    fn levels(&self) -> u32 { mm::shrink::DROP_SLAB }
+    fn order(&self) -> u8 { 2 }
+    fn count(&self) -> usize { 0 }
+    fn scan(&self, _c: &mm::shrink::ShrinkCtl) -> mm::shrink::ShrinkStat {
+        let (d, k) = drop_all_clean();
+        mm::shrink::ShrinkStat { freed_pages: 0, objs: d, kept: k }
+    }
+}
+static F2FS_SHRINKER: F2fsShrinker = F2fsShrinker;
+static F2FS_SHRINKER_REG: atomic::AtomicBool = atomic::AtomicBool::new(false);
+
 /// Take the mount-table lock (sleeping) and apply deferred closes.
 #[track_caller]
 fn lock_mounts() -> MountsGuard {
@@ -2843,7 +2870,10 @@ enum FillErr {
 /// window, placeholders, one read of the whole run into fresh frames,
 /// publish. Ok(pages published).
 fn pc_fill(port: u32, ino: u32, key: u64, pg: u64, req: usize, mode: PcMode) -> Result<usize, FillErr> {
-    let want = mm::pagecache::ra_window(key, pg, req.min(PC_RA_MAX), PC_RA_MAX);
+    // read(2) misses use the read-path window (small random reads are fetched as is, like Linux and the shared filemap);
+    // faults keep the mmap window.
+    let want = if mode == PcMode::Fault { mm::pagecache::ra_window(key, pg, req.min(PC_RA_MAX), PC_RA_MAX) }
+               else { mm::pagecache::ra_window_read(key, pg, req.min(PC_RA_MAX), PC_RA_MAX) };
     if !mm::pagecache::make_room(want, mode == PcMode::Fault) {
         mm::pagecache::COUNTERS.bypass.fetch_add(1, atomic::Ordering::Relaxed);
         return Err(FillErr::NoRoom);
@@ -10397,6 +10427,7 @@ pub fn mount_with_opts(dev_idx: usize, mount_point: &'static str, owner_pid: u32
 }
 
 pub fn mount_with(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_only: bool) -> Option<u32> {
+    if !F2FS_SHRINKER_REG.swap(true, atomic::Ordering::Relaxed) { mm::shrink::register(&F2FS_SHRINKER); }
     // Pin the device from the first I/O (superblock) until the mount is registered: an rmmod of the
     // module that owns the disk sees the pin as busy.
     let dev = virtio_blk::dev_path(dev_idx);

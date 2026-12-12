@@ -568,6 +568,14 @@ pub fn ra_window_read(key: u64, pgoff: u64, req: usize, max: usize) -> usize {
     let mut c = cache_lock();
     let fe = match c.files.get_mut(&key) { Some(f) => f, None => return req.max(1) };
     let max = max.max(1);
+    // Linux `page_cache_sync_ra`: a miss that neither starts the file nor continues the previous read is a random
+    // read: fetch exactly the request ("as is"), no readahead, and forget the sequential state.
+    if pgoff != 0 && pgoff != fe.rd_next {
+        let n = req.max(1).min(max.max(req));
+        fe.rd_win = 0;
+        fe.rd_next = pgoff + n as u64;
+        return n;
+    }
     let win = if pgoff == fe.rd_next && fe.rd_win != 0 {
         (fe.rd_win as usize).saturating_mul(2).min(max)
     } else {

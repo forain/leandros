@@ -739,6 +739,8 @@ SUITES = {
     "pinmem": ["host:pinmemtest.py"],  # lane blkzc: ktest=kvmmem (pin_user_page/unpin, eager VMA pins survive unmap)
     "blkpgreg": ["host:blkpgregtest.py"],
     "xfsro": ["host:xfsrotest.py"],
+    # lane colddrop: drop_caches makes f2fs and xfs reads cold (diskstats sectors), keeps fds/mmaps/inotify intact.
+    "droptest": ["host:droptest.py"],
     "xfsrecov": ["host:xfsrecov.py"],
     # --features rpi5 kernel compile-check (cargo check, no boot; integ lanes run it).
     "rpi5check": ["host:rpi5checktest.py"],

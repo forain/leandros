@@ -850,8 +850,13 @@ fn raw_locate(e: &Entry, byte_off: u64, len: usize) -> Option<u64> {
 pub fn raw_read(idx: usize, byte_off: u64, buf: &mut [u8]) -> bool {
     let _io = io_enter();
     let e = match get(idx) { Some(e) => e, None => return false };
+    sched::note_block_read();
     match raw_locate(&e, byte_off, buf.len()) {
-        Some(lba) => e.dev.read_sectors(lba, buf).is_ok(),
+        Some(lba) => {
+            let ok = e.dev.read_sectors(lba, buf).is_ok();
+            if ok { io_account(idx, false, buf.len()); }
+            ok
+        }
         None => false,
     }
 }
@@ -868,7 +873,12 @@ pub fn raw_read_batch(idx: usize, reqs: &mut [(u64, &mut [u8])]) -> bool {
             None => return false,
         }
     }
-    e.dev.submit_batch(&mut b).iter().all(|r| r.is_ok())
+    let res = e.dev.submit_batch(&mut b);
+    let mut all = true;
+    for (r, (_, buf)) in res.iter().zip(reqs.iter()) {
+        if r.is_ok() { io_account(idx, false, buf.len()); } else { all = false; }
+    }
+    all && res.len() == reqs.len()
 }
 
 /// Write `buf` at `byte_off` within entry `idx`. `panic_path` selects the
@@ -886,11 +896,11 @@ pub fn raw_write(idx: usize, byte_off: u64, buf: &[u8], panic_path: bool) -> boo
     if e.dev.read_only() || (!panic_path && e.parent.is_some() && policy_ro(idx)) { return false; }
     if !panic_path && fence_hits(idx, byte_off, buf.len()) { return false; }
     match raw_locate(&e, byte_off, buf.len()) {
-        Some(lba) => if panic_path {
-            e.dev.try_write_sectors(lba, buf).is_ok()
-        } else {
-            e.dev.write_sectors(lba, buf).is_ok()
-        },
+        Some(lba) => {
+            let ok = if panic_path { e.dev.try_write_sectors(lba, buf).is_ok() } else { e.dev.write_sectors(lba, buf).is_ok() };
+            if ok && !panic_path { io_account(idx, true, buf.len()); }
+            ok
+        }
         None => false,
     }
 }

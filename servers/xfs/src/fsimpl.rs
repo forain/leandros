@@ -99,7 +99,11 @@ impl fscore::SuperOps for XfsFs {
         })
     }
     fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
-    fn drop_block_caches(&self) { self.runs.lock().clear(); self.m.fs.dev().drop_cache(); }
+    fn drop_block_caches(&self) { self.drop_block_caches_counted(); }
+    fn drop_block_caches_counted(&self) -> (usize, usize) {
+        let mut r = self.runs.lock(); let nr = r.len(); r.clear(); drop(r);
+        (self.m.fs.dev().drop_cache() + nr, 0)
+    }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         let m = self.mount()?;
         let ip = m.iget(ino.0).map_err(|e| if e == EIO { fscore::ESTALE } else { Errno(-e) })?;
