@@ -17,11 +17,12 @@ use alloc::borrow::Cow;
 use fscore::synth::{DirEnt, Gate, Show, ShowCx, ShowTok, Spec, Synth};
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
+static PIDDIRS: AtomicBool = AtomicBool::new(false);
 
 /// Read the `procfs.synth=` knob from the kernel command line.
 pub fn set_cmdline(cmdline: &str) {
     for t in cmdline.split_ascii_whitespace() {
-        if let Some(v) = t.strip_prefix("procfs.piddirs=") { vfs_server::set_pid_dirs_on_synth(!(v == "0" || v == "off")); }
+        if let Some(v) = t.strip_prefix("procfs.piddirs=") { let on = !(v == "0" || v == "off"); PIDDIRS.store(on, Ordering::Relaxed); vfs_server::set_pid_dirs_on_synth(on); }
         if let Some(v) = t.strip_prefix("procfs.synth=") { ENABLED.store(!(v == "0" || v == "off"), Ordering::Relaxed); }
     }
 }
@@ -310,12 +311,13 @@ pub fn mount() -> isize {
     fs.set_magic(0x9fa0); // PROC_SUPER_MAGIC: one proc superblock to userspace
     build(&fs);
     let Some(p) = port::create(0) else { return -12 };
-    let sv = fscore::serve::Serve::new(fs, "/proc");
+    let mut sv = fscore::serve::Serve::new(fs, "/proc");
     // A directory fd opened through `/proc/self` records `/proc/<tgid>`, not the spelling: it must name the same process
     // after fork or when passed to another one.
     sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);
     sv.strict_samedir.store(true, core::sync::atomic::Ordering::Relaxed);
     sv.lean_read.store(true, core::sync::atomic::Ordering::Relaxed);
+    if PIDDIRS.load(Ordering::Relaxed) { if let Some(s) = alloc::sync::Arc::get_mut(&mut sv) { s.set_ext_epoch(sched::cred::cred_gen); } }
     sv.walk_memo_ns.store(20_000_000, core::sync::atomic::Ordering::Relaxed);
     fscore::serve::register(p, sv);
     port::register_kernel_handler(p, dispatch);

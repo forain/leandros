@@ -441,9 +441,21 @@ pub fn proc_dump_owner(pid: Pid) -> (u32, u32) {
     (crate::ns::to_k(0, ns, 0).unwrap_or(0), crate::ns::to_k(1, ns, 0).unwrap_or(0))
 }
 
+/// Generation of what /proc ownership and visibility derive from and the /proc cache epoch keys on: effective ids, dumpable,
+/// user namespace id and uid/gid maps. Bumped (after the write, before the syscall returns) by every writer of those:
+/// `commit_id_change`, `set_dumpable`, `exec_commit_ids` (only when an effective id or dumpable actually changes), the exec
+/// leader promotion, `ns::write_map` and the user-namespace swaps (unshare/setns). The caller's capabilities and groups are not
+/// part of it: they are checked live in `mayl`. The bumps in capset/setgroups are kept (harmless). Task creation, exit and
+/// reap move `task_gen` instead.
+static CRED_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+#[inline] pub fn cred_gen() -> u64 { CRED_GEN.load(core::sync::atomic::Ordering::Acquire) }
+#[inline] pub fn bump_gen() { CRED_GEN.fetch_add(1, core::sync::atomic::Ordering::Release); }
+
 /// `process_start_ns(pid)|1 == tok` (tok 0 = any) and `proc_dump_owner(pid) == (uid, gid)` under one task-table lock; false when
 /// no such task. The revalidation of an interned `/proc/<pid>` directory.
-pub fn proc_fresh(pid: Pid, tok: u64, uid: u32, gid: u32) -> bool {
+pub fn proc_fresh(pid: Pid, tok: u64, uid: u32, gid: u32) -> bool { proc_fresh_locked(pid, tok, uid, gid) }
+
+fn proc_fresh_locked(pid: Pid, tok: u64, uid: u32, gid: u32) -> bool {
     let rq = RUN_QUEUE.lock();
     let Some(t) = rq.find_pid(pid) else { return false };
     if tok != 0 && (t.start_ns | 1) != tok { return false; }

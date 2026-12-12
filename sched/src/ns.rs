@@ -577,6 +577,7 @@ pub fn unshare_user() -> isize {
                 t.caps = crate::caps::userns_root_caps(t.caps[3]);
                 let o = core::mem::replace(&mut t.userns, new);
                 crate::fsctx::publish(t);
+                crate::cred::bump_gen();
                 o
             }
             None => return -3,
@@ -916,6 +917,7 @@ pub fn write_map(opener: &Opener, writer: u32, kind: usize, data: &[u8]) -> isiz
         MAP_DATA[kind][b + 2].store(comp[i].2, Release);
     }
     MAP_N[kind][t].store(n as u8, Release);
+    crate::cred::bump_gen();
     data.len() as isize
 }
 
@@ -1144,6 +1146,7 @@ pub fn join(items: alloc::vec::Vec<(usize, NsRef)>, alone: bool, chrooted: bool)
             }
         }
         crate::fsctx::publish(t);
+        crate::cred::bump_gen();
     }
     drop(old);
     0

@@ -3586,6 +3586,7 @@ pub fn set_current_groups(groups: &[u32]) -> bool {
         t.groups[..n].copy_from_slice(&groups[..n]);
         t.ngroups = n as u8;
         fsctx::publish(t);
+        cred::bump_gen();
         return true;
     }
     false
@@ -3621,8 +3622,10 @@ pub fn no_new_privs() -> bool {
 pub fn exec_commit_ids(euid: Option<u32>, egid: Option<u32>, secure: bool) {
     let pid = current_pid();
     let mut rq = RUN_QUEUE.lock();
+    let mut changed = false;
     let tgid = match rq.find_pid_mut(pid) {
         Some(t) => {
+            changed = euid.is_some_and(|u| u != t.euid) || egid.is_some_and(|g| g != t.egid);
             if let Some(u) = euid { t.euid = u; }
             if let Some(g) = egid { t.egid = g; }
             t.suid = t.euid;
@@ -3637,7 +3640,8 @@ pub fn exec_commit_ids(euid: Option<u32>, egid: Option<u32>, secure: bool) {
         None => return,
     };
     let dumpable = !secure;
-    for_each_thread_mut(&mut rq, tgid, |t| t.dumpable = dumpable);
+    for_each_thread_mut(&mut rq, tgid, |t| { if t.dumpable != dumpable { changed = true; } t.dumpable = dumpable; });
+    if changed { cred::bump_gen(); }
 }
 
 /// Run `f` on every live task of thread group `tgid` (RUN_QUEUE held).
@@ -3657,6 +3661,7 @@ fn dump_ids(t: &task::Task) -> [u32; 4] { [t.euid, t.egid, t.fsuid, t.fsgid] }
 pub(crate) fn commit_id_change(rq: &mut runqueue::RunQueue, pid: Pid, before: [u32; 4]) {
     let (tgid, after) = match rq.find_pid(pid) { Some(t) => { fsctx::publish(t); (t.tgid, dump_ids(t)) }, None => return };
     if after != before { for_each_thread_mut(rq, tgid, |t| t.dumpable = false); }
+    cred::bump_gen();
 }
 
 /// `prctl(PR_GET_DUMPABLE)` of the calling process.
@@ -3669,6 +3674,7 @@ pub fn set_dumpable(v: bool) {
     let mut rq = RUN_QUEUE.lock();
     let tgid = match rq.find_pid(current_pid()) { Some(t) => t.tgid, None => return };
     for_each_thread_mut(&mut rq, tgid, |t| t.dumpable = v);
+    cred::bump_gen();
 }
 
 /// May `t` change uids (`gid == false`, CAP_SETUID) or gids (CAP_SETGID)
@@ -9432,6 +9438,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
         // SIGCHLD, whatever the old leader's was (Linux de_thread).
         me.exit_signal = 17;
         (me.uid, me.gid, me.euid, me.egid, me.suid, me.sgid, (me.no_new_privs, me.fsuid, me.fsgid, me.dumpable)) = creds;
+        cred::bump_gen();
         me.signal_actions = actions;
         // Only the payload slots whose bits are actually taken over move,
         // never the whole array (see `Task::signal_info`).

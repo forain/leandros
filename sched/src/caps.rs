@@ -132,6 +132,7 @@ pub fn set_caps(eff: u64, prm: u64, inh: u64) -> isize {
     let amb = t.caps[AMB] & prm & inh;
     t.caps = [eff, prm, inh, bnd, amb, t.caps[SEC]];
     crate::fsctx::publish(t);
+    crate::cred::bump_gen();
     0
 }
 

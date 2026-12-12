@@ -2166,6 +2166,132 @@ static void bench(int iters) {
     bench_one("open+read /proc/self/cmdline", 0, "/proc/self/cmdline", iters);
 }
 
+/* credgen: the owner of /proc/<pid> follows euid/dumpable/exec; a held directory fd and a fresh open both see every change at once
+ * (the open revalidation is memoized on a credential generation: a stale answer after a cred change is a security bug). */
+static int cg_owner(int d, const char *path, uid_t *held, uid_t *fresh) {
+    struct stat a, b, c;
+    for (int i = 0; i < 3; i++) {   /* repeat: the second and third look hit the memo */
+        if (fstat(d, &a) || stat(path, &b)) return -1;
+        int f = openat(d, "status", O_RDONLY);
+        if (f < 0) return -2;
+        close(f);
+        int g = open(path, O_RDONLY | O_DIRECTORY);
+        if (g < 0) return -3;
+        int r = fstat(g, &c);
+        close(g);
+        if (r) return -1;
+        *held = c.st_uid; *fresh = b.st_uid;   /* held: a freshly opened fd; the old fd's own owner is reported by legacy as of its open */
+        if (c.st_uid != b.st_uid) { errno = (int)(i * 10000000 + a.st_uid * 100000 + c.st_uid * 100 + b.st_uid / 10); return -4; }
+    }
+    return 0;
+}
+
+static int cg_step(int d, const char *path, const char *what, uid_t want, char *msg, size_t ml) {
+    uid_t h = 99, f = 99;
+    int r = cg_owner(d, path, &h, &f);
+    if (r) { snprintf(msg, ml, "%s: probe %d errno %d", what, r, errno); return 1; }
+    if (h != want || f != want) { snprintf(msg, ml, "%s: held %u fresh %u want %u", what, h, f, want); return 1; }
+    return 0;
+}
+
+static void cred_dirfd_gen(void) {
+    const char *n = "cred_dirfd_gen";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int cmd[2], ack[2];
+    if (pipe(cmd) || pipe(ack)) { fail(n, "pipe"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        char b;
+        while (read(cmd[0], &b, 1) == 1) {
+            int r = 0;
+            switch (b) {
+            case 'a': r = setresuid(1000, 1000, 0); break;          /* euid 1000, saved 0: not dumpable */
+            case 'b': r = prctl(PR_SET_DUMPABLE, 1); break;
+            case 'c': r = prctl(PR_SET_DUMPABLE, 0); break;
+            case 'd': r = seteuid(0); break;                        /* euid change drops dumpable again */
+            case 'e': r = prctl(PR_SET_DUMPABLE, 1); break;
+            default: _exit(0);
+            }
+            char o = r ? 'E' : 'k';
+            if (write(ack[1], &o, 1) != 1) _exit(1);
+        }
+        _exit(0);
+    }
+    char path[64], msg[128] = "";
+    snprintf(path, sizeof path, "/proc/%d", (int)c);
+    int d = open(path, O_RDONLY | O_DIRECTORY);
+    if (d < 0) { fail(n, "open %s: %s", path, strerror(errno)); kill(c, SIGKILL); waitpid(c, NULL, 0); return; }
+    static const struct { char op; const char *what; uid_t want; } st[] = {
+        { 0,   "initial",                       0 },
+        { 'a', "setresuid(1000,1000,0)",        0 },     /* non-dumpable: the root of the user namespace */
+        { 'b', "PR_SET_DUMPABLE 1",             1000 },
+        { 'c', "PR_SET_DUMPABLE 0",             0 },
+        { 'b', "PR_SET_DUMPABLE 1 again",       1000 },
+        { 'd', "seteuid(0)",                    0 },
+        { 'e', "PR_SET_DUMPABLE 1 as euid 0",   0 },
+    };
+    int bad = 0;
+    for (unsigned i = 0; i < sizeof st / sizeof st[0] && !bad; i++) {
+        if (st[i].op) {
+            char o = 0;
+            if (write(cmd[1], &st[i].op, 1) != 1 || read(ack[0], &o, 1) != 1 || o != 'k') { snprintf(msg, sizeof msg, "%s: child failed", st[i].what); bad = 1; break; }
+        }
+        bad = cg_step(d, path, st[i].what, st[i].want, msg, sizeof msg);
+    }
+    close(cmd[1]); close(d);
+    kill(c, SIGKILL); waitpid(c, NULL, 0);
+    if (bad) { fail(n, "%s", msg); return; }
+    pass(n);
+}
+
+/* exec of a set-user-ID-root image from a dumpable uid-1000 process: the owner goes 1000 -> 0 (secure exec, not dumpable). */
+static void cred_dirfd_exec(void) {
+    const char *n = "cred_dirfd_exec";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    const char *su = "/tmp/credgen-su";
+    int in = open("/proc/self/exe", O_RDONLY), out = open(su, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (in < 0 || out < 0) { fail(n, "copy: %s", strerror(errno)); return; }
+    char buf[8192]; ssize_t r;
+    while ((r = read(in, buf, sizeof buf)) > 0) if (write(out, buf, r) != r) break;
+    close(in);
+    if (fchown(out, 0, 0) || fchmod(out, 04755)) { fail(n, "chmod: %s", strerror(errno)); close(out); return; }
+    close(out);
+    int sync[2], pv[2];
+    if (pipe2(sync, O_CLOEXEC) || pipe(pv)) { fail(n, "pipe"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        char b;
+        close(sync[0]); close(pv[1]);
+        if (setgid(1000) || setuid(1000) || prctl(PR_SET_DUMPABLE, 1)) _exit(1);
+        if (read(pv[0], &b, 1) != 1) _exit(2);
+        char *av[] = { "credgen-su", "--sleep", NULL };
+        execv(su, av);
+        _exit(3);
+    }
+    close(sync[1]); close(pv[0]);
+    char path[64], msg[128] = "";
+    snprintf(path, sizeof path, "/proc/%d", (int)c);
+    int d = open(path, O_RDONLY | O_DIRECTORY);
+    int bad = d < 0;
+    if (bad) snprintf(msg, sizeof msg, "open %s: %s", path, strerror(errno));
+    for (int i = 0; !bad && i < 100; i++) {   /* wait for the child's setuid + dumpable */
+        uid_t h = 99, f = 99;
+        if (cg_owner(d, path, &h, &f) == 0 && h == 1000 && f == 1000) break;
+        if (i == 99) { snprintf(msg, sizeof msg, "pre-exec owner never 1000 (held %u fresh %u)", h, f); bad = 1; }
+        usleep(10000);
+    }
+    if (!bad) {
+        char b;
+        write(pv[1], "x", 1);
+        if (read(sync[0], &b, 1) != 0) { snprintf(msg, sizeof msg, "no exec"); bad = 1; }
+        else bad = cg_step(d, path, "after setuid-root exec", 0, msg, sizeof msg);
+    }
+    if (d >= 0) close(d);
+    kill(c, SIGKILL); waitpid(c, NULL, 0); unlink(su);
+    if (bad) { fail(n, "%s", msg); return; }
+    pass(n);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(argc > 2 ? atoi(argv[2]) : 20000); return 0; }
     if (argc == 2 && strcmp(argv[1], "--print-faults") == 0) {
@@ -2245,6 +2371,8 @@ int main(int argc, char **argv) {
     self_fork_dirfd();
     openat2_self_nosymlinks();
     pid_reuse_dirfd();
+    cred_dirfd_gen();
+    cred_dirfd_exec();
     pid_dir_names();
 
     printf("proctest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
