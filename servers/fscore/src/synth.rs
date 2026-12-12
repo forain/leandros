@@ -153,13 +153,44 @@ struct Node {
     gid: Option<u32>,
 }
 
+/// The shared empty snapshot of a handle that has not read yet (one allocation, ever).
+fn empty_snap() -> Arc<Vec<u8>> {
+    static E: spin::Once<Arc<Vec<u8>>> = spin::Once::new();
+    E.call_once(|| Arc::new(Vec::new())).clone()
+}
+
 struct Handle { snap: Arc<Vec<u8>>, have: bool, seen: u64, wr: bool, tok: u64 }
+
+/// Open handles: a slab (no allocation per open once warm). A handle number is `generation << 32 | slot + 1`, so a stale number
+/// never reaches a handle that reused its slot.
+struct HTab { slots: Vec<(u32, Option<Handle>)>, free: Vec<u32> }
+impl HTab {
+    fn new() -> HTab { HTab { slots: Vec::new(), free: Vec::new() } }
+    fn insert(&mut self, h: Handle) -> u64 {
+        match self.free.pop() {
+            Some(i) => { let e = &mut self.slots[i as usize]; e.1 = Some(h); ((e.0 as u64) << 32) | (i as u64 + 1) }
+            None => { self.slots.push((1, Some(h))); ((1u64) << 32) | self.slots.len() as u64 }
+        }
+    }
+    fn slot(&self, fh: u64) -> Option<usize> {
+        let i = (fh & 0xffff_ffff) as usize;
+        if i == 0 || i > self.slots.len() || self.slots[i - 1].0 as u64 != fh >> 32 { return None; }
+        Some(i - 1)
+    }
+    fn get(&self, fh: &u64) -> Option<&Handle> { let i = self.slot(*fh)?; self.slots[i].1.as_ref() }
+    fn get_mut(&mut self, fh: &u64) -> Option<&mut Handle> { let i = self.slot(*fh)?; self.slots[i].1.as_mut() }
+    fn remove(&mut self, fh: &u64) {
+        if let Some(i) = self.slot(*fh) {
+            let e = &mut self.slots[i];
+            if e.1.take().is_some() { e.0 = e.0.wrapping_add(1).max(1); self.free.push(i as u32); }
+        }
+    }
+}
 
 struct St {
     nodes: BTreeMap<u64, Node>,
     next_ino: u64,
-    handles: BTreeMap<u64, Handle>,
-    next_fh: u64,
+    handles: HTab,
     /// (parent, name) of removed nodes -> (inode number, generation): a re-added node keeps its number with a
     /// higher generation, so handles from before the removal stay ESTALE and a number is never given to another name.
     tombs: BTreeMap<(u64, Vec<u8>), (u64, u32)>,
@@ -195,7 +226,7 @@ impl Synth {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
             kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: BTreeMap::new(), next_fh: 1, tombs: BTreeMap::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC) })
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: BTreeMap::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC) })
     }
 
     /// Supply the current task's context for readers that carry none (positional reads through `read_user`).
@@ -624,8 +655,7 @@ impl FileOps for Synth {
             if wr && store.is_none() { return Err(EACCES); }
         } else if wr { return Err(EACCES); }
         let seen = n.ver;
-        let fh = st.next_fh; st.next_fh += 1;
-        st.handles.insert(fh, Handle { snap: Arc::new(Vec::new()), have: false, seen, wr, tok });
+        let fh = st.handles.insert(Handle { snap: empty_snap(), have: false, seen, wr, tok });
         Ok((Fh(fh), OpenFlags(OpenFlags::DIRECT_IO)))
     }
     fn release(&self, _ino: Ino, fh: Fh) { self.st.lock().handles.remove(&fh.0); }
