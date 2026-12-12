@@ -98,6 +98,9 @@ pub trait InodeOps {
     /// Appends NUL-terminated full names (`user.foo\0`).
     fn xattr_list(&self, _ino: Ino, _out: &mut Vec<u8>) -> R<()> { Ok(()) }
     fn xattr_remove(&self, _ino: Ino, _ns: XattrNs, _name: &[u8]) -> R<()> { Err(EOPNOTSUPP) }
+    /// Permission gate of a node whose `Attr::attributes` carries `ATTR_GATED` (never asked for others): `Ok` lets the walk
+    /// search / follow / readlink it. Runs on dcache hits too, so a cached lookup cannot bypass it.
+    fn gate(&self, _ino: Ino, _a: Access, _cx: &Cx) -> R<()> { Ok(()) }
     /// f2fs compact, xfs SGI_ACL_*: fs codec, generic cache.
     fn acl_codec(&self) -> AclCodec { AclCodec::LinuxXattr }
 }

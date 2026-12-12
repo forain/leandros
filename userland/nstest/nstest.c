@@ -1265,6 +1265,25 @@ static int t_procsysnet_unpriv_denied(void)
     CHECK(psn_is("ipv4/ip_forward", fwd));
     return 0;
 }
+static int t_procsys_user_open_gate(void)
+{
+    const char *f = "/proc/sys/user/max_user_namespaces";
+    struct stat sb; CHECK(stat(f, &sb) == 0);
+    CHECK((sb.st_mode & 07777) == 0644);
+    pid_t c = fork();
+    if (c == 0) {
+        if (drop_to(1000) != 0) _exit(2);
+        int fd = open(f, O_WRONLY);                         /* EACCES at open, not at write */
+        if (fd >= 0 || errno != EACCES) _exit(3);
+        fd = open(f, O_RDONLY);
+        if (fd < 0) _exit(4);
+        close(fd);
+        _exit(0);
+    }
+    int st = 0; waitpid(c, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    return 0;
+}
 static int t_procsysnet_port_start(void)
 {
     CHECK(psn_wr("ipv4/ip_unprivileged_port_start", "1024") == 0);
@@ -3769,7 +3788,7 @@ static int run_userns_cases(void)
         { "proc_listing", t_proc_listing }, { "status_views", t_status_views },
         { "ff_seq_identity", t_ff_seq_identity }, { "ff_seq_nsroot", t_ff_seq_nsroot }, { "ns_links", t_ns_links }, { "void_root_link", t_void_root_link },
         { "setid_guard", t_setid_guard }, { "root_einval", t_root_einval }, { "id_translate", t_id_translate },
-        { "procsysnet_defaults", t_procsysnet_defaults }, { "procsysnet_ifdirs", t_procsysnet_ifdirs }, { "ip_forward_fanout", t_ip_forward_fanout }, { "ifdir_isolated", t_ifdir_isolated }, { "procsysnet_netns_isolated", t_procsysnet_netns_isolated }, { "procsysnet_root_write", t_procsysnet_root_write }, { "procsysnet_unpriv_denied", t_procsysnet_unpriv_denied }, { "procsysnet_port_start", t_procsysnet_port_start }, { "procsysnet_ping_range", t_procsysnet_ping_range }, { "netns_sendfam", t_netns_sendfam }, { "netns_sees_only_lo", t_netns_sees_only_lo }, { "netns_lo_up_ack", t_netns_lo_up_ack }, { "netns_siocsifflags_lo", t_netns_siocsifflags_lo }, { "netns_siocsifflags_lo_userns", t_netns_siocsifflags_lo_userns }, { "netns_ipcns", t_netns_ipcns }, { "netns_isolate_reverse", t_netns_isolate_reverse },
+        { "procsysnet_defaults", t_procsysnet_defaults }, { "procsysnet_ifdirs", t_procsysnet_ifdirs }, { "ip_forward_fanout", t_ip_forward_fanout }, { "ifdir_isolated", t_ifdir_isolated }, { "procsysnet_netns_isolated", t_procsysnet_netns_isolated }, { "procsysnet_root_write", t_procsysnet_root_write }, { "procsysnet_unpriv_denied", t_procsysnet_unpriv_denied }, { "procsys_user_open_gate", t_procsys_user_open_gate }, { "procsysnet_port_start", t_procsysnet_port_start }, { "procsysnet_ping_range", t_procsysnet_ping_range }, { "netns_sendfam", t_netns_sendfam }, { "netns_sees_only_lo", t_netns_sees_only_lo }, { "netns_lo_up_ack", t_netns_lo_up_ack }, { "netns_siocsifflags_lo", t_netns_siocsifflags_lo }, { "netns_siocsifflags_lo_userns", t_netns_siocsifflags_lo_userns }, { "netns_ipcns", t_netns_ipcns }, { "netns_isolate_reverse", t_netns_isolate_reverse },
         { "sock_netns_inherited", t_sock_netns_inherited }, { "sock_netns_scm", t_sock_netns_scm },
         { "sock_before_unshare", t_sock_before_unshare }, { "netns_portspace", t_netns_portspace }, { "netns_udp_bind", t_netns_udp_bind }, { "netns_lo_echo", t_netns_lo_echo }, { "netns_lo_two_ns_same_port", t_netns_lo_two_ns_same_port }, { "netns_lo_host_unreachable", t_netns_lo_host_unreachable }, { "netns_lo_slots_reclaimed", t_netns_lo_slots_reclaimed },
         { "sock_ns_reuse", t_sock_ns_reuse }, { "sock_ns_leak", t_sock_ns_leak },

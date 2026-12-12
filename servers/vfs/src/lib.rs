@@ -2749,10 +2749,35 @@ static PROC_SYNTH_ON: atomic::AtomicBool = atomic::AtomicBool::new(false);
 /// Top-level /proc names the synth mount serves (moved off the path intercepts; `version` is static text there).
 pub const PROC_SYNTH_NAMES: &[&[u8]] = &[b"version", b"uptime", b"loadavg", b"meminfo", b"stat", b"cpuinfo", b"interrupts", b"partitions", b"diskstats", b"cmdline", b"mounts"];
 /// True when `path` (absolute) is a /proc file the synth mount answers, so the old intercepts and RAMFS entries stand aside.
+/// The same predicate the registry asks (`proc_claim`), so the claim and the VFS bypass can never disagree.
 fn proc_synth_owned(path: &[u8]) -> bool {
     PROC_SYNTH_ON.load(atomic::Ordering::Acquire)
-        && (path.strip_prefix(b"/proc/").map_or(false, |n| PROC_SYNTH_NAMES.contains(&n))
-            || (path.starts_with(b"/proc/sys/") && proc_sys_kind(path).is_some()))
+        && path.strip_prefix(b"/proc").map_or(false, |rem| rem.len() > 1 && proc_claim(rem))
+}
+
+/// An `open` of `path` that skips the VFS intercept chain and reaches the synth mount. Not yet: a write open of `comm` (the
+/// intercept's owner-or-CAP_DAC_OVERRIDE rule ignores `dumpable`; the synth node's owner is the dump owner, as Linux's, and pstest
+/// has a setresuid'd child rename itself) and the `thread-self/...` spellings (the strict-links resolver re-walks them textually).
+fn proc_open_on_synth(path: &[u8], flags: u32) -> bool {
+    proc_synth_owned(path) && !(flags & 3 != 0 && path.ends_with(b"/comm")) && !path.starts_with(b"/proc/thread-self/")
+}
+
+/// Which remainders (`/name`, relative to `/proc`) the synth mount claims: the root, `/sys/**`, the global names, `self` and
+/// `thread-self` (links the Serve walk follows), `<pid>[/task/<tid>]/<moved file>` of a live process and
+/// `self/<moved file>`, `thread-self/<moved file>` (the walk follows the link; the reader is live, so no liveness test).
+/// Whether `/proc/<pid>`, `task` and `task/<tid>` are claimed by the synth tree. OFF: measured on x86 KVM the synth listing of these
+/// directories is 3-4x slower than the legacy one (getdents /proc/<pid> 12.6 us vs 2.7 us) because every entry costs several
+/// task-table lookups; the gate is "no moved path slower than `procfs.synth=0`". Turn on with the batched provider (DirEnt) lands.
+pub const PID_DIRS_ON_SYNTH: bool = false;
+
+pub fn proc_claim(rem: &[u8]) -> bool {
+    if rem.is_empty() || rem == b"/" { return true; }
+    if rem.starts_with(b"/sys/") { return proc_sys_claim(rem); }
+    let Some(r) = rem.strip_prefix(b"/") else { return false };
+    let r = r.strip_suffix(b"/").unwrap_or(r);
+    if r.first().map_or(false, |c| c.is_ascii_digit()) { return proc_pid_file_claim(rem); }
+    if r == b"self" || r == b"thread-self" || PROC_SYNTH_NAMES.contains(&r) { return true; }
+    match r.strip_prefix(b"self/") { Some(f) => proc_moved_file(f) || (PID_DIRS_ON_SYNTH && proc_moved_dir(f, None)), None => false }
 }
 
 /// `st_ino` of a /proc path, the number `stat` reports (a hash of the canonical path): the synth root listing gives its
@@ -2807,7 +2832,13 @@ pub fn proc_pid_name_live(name: &[u8]) -> bool { proc_vname_pid(name).is_some() 
 
 /// The `idx`-th name `readdir("/proc")` lists that is neither a process directory nor in `skip` (names the synth root
 /// carries itself): RAMFS directories then RAMFS files directly under /proc, as the VFS listing walks them. `true` = directory.
-pub fn proc_root_legacy(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'static [u8], bool)> {
+pub fn proc_root_legacy_all(skip: &dyn Fn(&[u8]) -> bool) -> alloc::vec::Vec<(&'static [u8], bool)> {
+    let mut v = alloc::vec::Vec::new();
+    let mut i = 0;
+    while let Some(e) = proc_root_legacy_at(i, skip) { v.push(e); i += 1; }
+    v
+}
+fn proc_root_legacy_at(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'static [u8], bool)> {
     let mut n = 0usize;
     let mut one = |path: &'static [u8], dir: bool| -> Option<(&'static [u8], bool)> {
         let name = path.strip_prefix(b"/proc/")?;
@@ -2821,7 +2852,19 @@ pub fn proc_root_legacy(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'s
 }
 
 /// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry).
-pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm"];
+pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup"];
+/// Of those, the ones behind an open-time `proc_ptrace_gate` (token = the target's address space).
+pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup"];
+fn proc_moved_file(f: &[u8]) -> bool { PROC_PID_SYNTH_FILES.contains(&f) }
+/// `task` or `task/<digits>` below a process: the directories the synth tree owns (`live` = the process, when to be tested).
+fn proc_moved_dir(f: &[u8], live: Option<&[u8]>) -> bool {
+    if let Some(v) = live { if proc_vname_pid(v).is_none() { return false; } }
+    match f.strip_prefix(b"task") {
+        Some(b"") => true,
+        Some(t) => t.strip_prefix(b"/").map_or(false, |t| !t.is_empty() && t.iter().all(|b| b.is_ascii_digit()) && live.map_or(true, |v| proc_task_tid(v, t).is_some())),
+        None => false,
+    }
+}
 
 /// Real pid behind `/proc/<vname>` for the calling task's pid namespace, when it is alive.
 fn proc_vname_pid(vname: &[u8]) -> Option<u32> {
@@ -2829,19 +2872,21 @@ fn proc_vname_pid(vname: &[u8]) -> Option<u32> {
     let mut v = 0u32;
     for &d in vname { v = v * 10 + (d - b'0') as u32; }
     let p = sched::pidns::from_v(sched::pidns::pidns_of(sched::current_pid()), v).ok()?;
-    if sched::proc_stat_of(p).is_some() { Some(p) } else { None }
+    if sched::proc_exists(p) { Some(p) } else { None }
 }
 
 /// Claim predicate for `/<digits>/<file>` below /proc: a synth-owned per-process file of a live process.
 pub fn proc_pid_file_claim(rem: &[u8]) -> bool {
     let Some(r) = rem.strip_prefix(b"/") else { return false };
-    let Some(sl) = r.iter().position(|&b| b == b'/') else { return false };
+    let r = r.strip_suffix(b"/").unwrap_or(r);
+    let Some(sl) = r.iter().position(|&b| b == b'/') else { return PID_DIRS_ON_SYNTH && proc_vname_pid(r).is_some() }; // /proc/<pid> itself
     let (v, f) = (&r[..sl], &r[sl + 1..]);
     if let Some(t) = f.strip_prefix(b"task/") {
-        let Some(sl2) = t.iter().position(|&b| b == b'/') else { return false };
-        return PROC_PID_SYNTH_FILES.contains(&&t[sl2 + 1..]) && proc_task_tid(v, &t[..sl2]).is_some();
+        let Some(sl2) = t.iter().position(|&b| b == b'/') else { return PID_DIRS_ON_SYNTH && proc_task_tid(v, t).is_some() };
+        return proc_moved_file(&t[sl2 + 1..]) && proc_task_tid(v, &t[..sl2]).is_some();
     }
-    PROC_PID_SYNTH_FILES.contains(&f) && proc_vname_pid(v).is_some()
+    if f == b"task" { return PID_DIRS_ON_SYNTH && proc_vname_pid(v).is_some(); }
+    proc_moved_file(f) && proc_vname_pid(v).is_some()
 }
 
 /// The kernel tid `/proc/<vname>/task/<tname>` names: `tname` must be a live thread of the group of `vname`.
@@ -2876,8 +2921,14 @@ pub fn proc_task_tid_from(vname: &[u8], from: u32) -> Option<(u32, alloc::vec::V
 }
 
 /// Kernel task a synth pid-family node serves: the process `vname`, or its thread `tname`.
-fn proc_family_tid(vname: &[u8], tname: Option<&[u8]>) -> Option<u32> {
+pub fn proc_family_tid(vname: &[u8], tname: Option<&[u8]>) -> Option<u32> {
     match tname { Some(t) => proc_task_tid(vname, t), None => proc_vname_pid(vname) }
+}
+
+/// Identity of the process (thread) `/proc/<vname>[/task/<tname>]` names: its start time, so a reused pid number gets a new
+/// generation (a directory fd taken on the old process then reports ENOENT, never the new one). Never 0.
+pub fn proc_family_token(vname: &[u8], tname: Option<&[u8]>) -> u64 {
+    proc_family_tid(vname, tname).and_then(sched::process_start_ns).map_or(1, |n| n | 1)
 }
 
 /// True when `/proc/<vname>[/task/<tname>]` names a live process (thread) of the reader.
@@ -2886,12 +2937,35 @@ pub fn proc_family_live(vname: &[u8], tname: Option<&[u8]>) -> bool { proc_famil
 /// Text of `/proc/<vname>[/task/<tname>]/<file>` (a [`PROC_PID_SYNTH_FILES`] name) appended to `out`; empty when the task is gone.
 pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, out: &mut alloc::vec::Vec<u8>) {
     let Some(tpid) = proc_family_tid(vname, tname) else { return };
-    let mut path = alloc::vec::Vec::with_capacity(16 + vname.len() + file.len() + tname.map_or(0, |t| t.len()));
-    path.extend_from_slice(b"/proc/"); path.extend_from_slice(vname);
-    if let Some(t) = tname { path.extend_from_slice(b"/task/"); path.extend_from_slice(t); }
-    path.push(b'/'); path.extend_from_slice(file);
+    // The path only selects the file inside the generator: built on the stack (a pid is at most 9 digits).
+    let mut path = [0u8; 80];
+    let mut l = 0;
+    for part in [&b"/proc/"[..], vname, if tname.is_some() { &b"/task/"[..] } else { &b""[..] }, tname.unwrap_or(&[]), &b"/"[..], file] {
+        if l + part.len() > path.len() { return; }
+        path[l..l + part.len()].copy_from_slice(part); l += part.len();
+    }
     let mut buf = [0u8; TMP_BUF_SIZE];
-    if let Some(n) = gen_proc_self_content(tpid, &path, &mut buf) { out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]); }
+    if let Some(n) = gen_proc_self_content(tpid, &path[..l], &mut buf) { out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]); }
+}
+
+/// Open-time gate of a [`PROC_PID_GATED_FILES`] file of `/proc/<vname>[/task/<tname>]` for `caller`: the token of
+/// [`proc_ptrace_gate`] or a negative errno.
+pub fn proc_gated_open(vname: &[u8], tname: Option<&[u8]>, caller: u32) -> Result<u64, i32> {
+    let t = proc_family_tid(vname, tname).ok_or(-2)?;
+    proc_ptrace_gate(caller, t)
+}
+
+/// Text of a [`PROC_PID_GATED_FILES`] file for the handle token `tok` (see [`proc_ptrace_gate`]); empty when the target is gone
+/// or exec'd since the open.
+pub fn proc_gated_show(file: &[u8], tok: u64, out: &mut alloc::vec::Vec<u8>) {
+    let Some(tg) = proc_tok_target(tok) else { return };
+    match file {
+        b"environ" => proc_args_text(tg, true, out),
+        b"maps" => { let _ = proc_maps_text(tg, MapsKind::Maps, out); }
+        b"smaps" => { let _ = proc_maps_text(tg, MapsKind::Smaps, out); }
+        b"smaps_rollup" => { let _ = proc_maps_text(tg, MapsKind::Rollup, out); }
+        _ => {}
+    }
 }
 
 /// Owner a stat of a file of `/proc/<vname>[/task/<tname>]` reports (the task's dump owner).
@@ -2972,11 +3046,28 @@ fn trim_nl(mut s: &[u8]) -> &[u8] {
     while let Some((&l, r)) = s.split_last() { if l == b'\n' || l == b' ' { s = r } else { break } }
     s
 }
+/// The one write-permission rule of the owned sysctls, asked at open (`proc_sys_may_write`) and again at store: net sysctls
+/// need CAP_NET_ADMIN over the netns' owner userns, the user-namespace limits `nslimit_may_write`, the rest CAP_SYS_ADMIN in
+/// the initial userns.
+fn sysk_may_write(k: &SysK, pid: u32) -> bool {
+    match k {
+        SysK::Net(_) => { let ns = sched::ns::netns_of(pid); sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12) }
+        SysK::NsLim(_) => nslimit_may_write(pid),
+        _ => sched::caps::pid_capable_in(pid, 0, 21),
+    }
+}
+/// Open-time gate of the owned sysctl `/proc<rem>`: may task `pid` open it for writing (Linux `proc_sys_permission`).
+pub fn proc_sys_may_write(rem: &[u8], pid: u32) -> bool {
+    let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
+    p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
+    match proc_sys_kind(&p) { Some(k) => sysk_may_write(&k, pid), None => true }
+}
 /// A write to the owned sysctl `/proc<rem>` by task `pid`: bytes accepted or a negative errno.
 pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
     let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
     p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
     let k = proc_sys_kind(&p).ok_or(-2)?;
+    if !sysk_may_write(&k, pid) { return Err(-13); }
     let count = data.len();
     let num = |t: &[u8]| -> Result<u64, i32> {
         if t.is_empty() || t.len() > 15 || !t.iter().all(|c| c.is_ascii_digit()) { return Err(-22); }
@@ -2985,30 +3076,25 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
     match k {
         SysK::Net(k) => {
             let ns = sched::ns::netns_of(pid);
-            if !sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12) { return Err(-13); }
             let r = sched::ns::netctl_set(ns, k, &data[..count.min(63)]);
             if r < 0 { Err(r as i32) } else { Ok(count) }
         }
         SysK::NsLim(c) => {
-            if !nslimit_may_write(pid) { return Err(-13); }
             let v = num(trim_nl(&data[..count.min(15)]))?.min(u32::MAX as u64) as u32;
             let r = sched::ns::limit_set_in(sched::ns::userns_of(pid), c, v);
             if r < 0 { Err(r as i32) } else { Ok(count) }
         }
         SysK::Inot(k) => {
-            if !sched::caps::pid_capable_in(pid, 0, 21) { return Err(-13); }
             let v = num(trim_nl(&data[..count.min(15)]))? as usize;
             inotify::limit_set(k, v).map(|_| count)
         }
         SysK::DropCaches => {
-            if !sched::caps::pid_capable_in(pid, 0, 21) { return Err(-13); }
             let t = trim_nl(&data[..count.min(15)]);
             if t.len() != 1 || !(b'1'..=b'3').contains(&t[0]) { return Err(-22); }
             do_drop_caches((t[0] - b'0') as u32);
             Ok(count)
         }
         SysK::Duid => {
-            if !sched::caps::pid_capable_in(pid, 0, 21) { return Err(-13); }
             let s = trim_nl(&data[..count.min(2 * sched::ns::DUID_MAX + 2)]);
             if s.len() % 2 != 0 || !s.iter().all(|c| c.is_ascii_hexdigit()) { return Err(-22); }
             let hv = |c: u8| (c as char).to_digit(16).unwrap() as u8;
@@ -3060,11 +3146,13 @@ pub fn proc_show_cx(name: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) -> boo
 /// Target text of `/proc/self` (`thread` false: "<tgid>") and `/proc/thread-self` ("<tgid>/task/<tid>") for task `me`,
 /// numbered in the reader's pid namespace.
 pub fn proc_self_link_text(thread: bool, me: u32, out: &mut alloc::vec::Vec<u8>) {
-    use core::fmt::Write;
-    let mut s = alloc::string::String::new();
-    let tg = pv(sched::tgid_of(me));
-    let _ = if thread { write!(s, "{}/task/{}", tg, pv(me)) } else { write!(s, "{}", tg) };
-    out.extend_from_slice(s.as_bytes());
+    fn num(v: u32, out: &mut alloc::vec::Vec<u8>) {
+        let mut d = [0u8; 10]; let mut k = 0; let mut x = v;
+        loop { d[k] = b'0' + (x % 10) as u8; k += 1; x /= 10; if x == 0 { break; } }
+        for j in (0..k).rev() { out.push(d[j]); }
+    }
+    num(pv(sched::tgid_of(me)), out);
+    if thread { out.extend_from_slice(b"/task/"); num(pv(me), out); }
 }
 
 /// Devices a filesystem is mounting right now (its first I/O precedes `register_mount`):
@@ -9247,6 +9335,17 @@ enum MapsKind { Maps, Smaps, Rollup }
 /// Until 2026-10-19 `maps` was a stub that always read as 0 bytes and
 /// `smaps` named nothing but the heap and stack.
 fn gen_proc_maps(pid: u32, kind: MapsKind) -> Option<VnodeKind> {
+    let mut v = alloc::vec::Vec::new();
+    if !proc_maps_text(pid, kind, &mut v) { return None; }
+    proc_snapshot(match kind {
+        MapsKind::Maps => b"/tmp/.proc_maps",
+        MapsKind::Smaps => b"/tmp/.proc_smaps",
+        MapsKind::Rollup => b"/tmp/.proc_smaps_rollup",
+    }, &v, false)
+}
+
+/// The text of `maps` / `smaps` / `smaps_rollup` of `pid` appended to `out`; false when the process has no address space.
+fn proc_maps_text(pid: u32, kind: MapsKind, out: &mut alloc::vec::Vec<u8>) -> bool {
     // Far above any real process (Firefox: a few thousand VMAs); a bound so a
     // pathological one cannot take the heap with it.
     const MAPS_MAX: usize = 16 << 20;
@@ -9273,9 +9372,9 @@ fn gen_proc_maps(pid: u32, kind: MapsKind) -> Option<VnodeKind> {
     }
     let mut stats: alloc::vec::Vec<mm::vmm::VmaStat> = alloc::vec::Vec::new();
     let ok = sched::proc_vma_census(pid, !matches!(kind, MapsKind::Maps), &mut |v: &mm::vmm::VmaStat| stats.push(*v));
-    if !ok { return None; }
+    if !ok { return false; }
 
-    let mut w = W { buf: alloc::vec::Vec::new(), full: false };
+    let mut w = W { buf: core::mem::take(out), full: false };
     let mut tot = mm::vmm::VmaStat::default();
     let mut lo = usize::MAX; let mut hi = 0usize;
     let mut name = alloc::vec![0u8; HOST_PATH_MAX];
@@ -9335,11 +9434,8 @@ fn gen_proc_maps(pid: u32, kind: MapsKind) -> Option<VnodeKind> {
         w.kb(b"SwapPss:        ", 0);
         w.kb(b"Locked:         ", 0);
     }
-    proc_snapshot(match kind {
-        MapsKind::Maps => b"/tmp/.proc_maps",
-        MapsKind::Smaps => b"/tmp/.proc_smaps",
-        MapsKind::Rollup => b"/tmp/.proc_smaps_rollup",
-    }, &w.buf, false)
+    *out = w.buf;
+    true
 }
 
 /// Open of the directory `/proc/<pid>`: an ephemeral pool directory whose
@@ -9504,7 +9600,7 @@ fn open_proc_task(caller: u32, t: ProcTask, flags: u32) -> Result<VnodeKind, i32
             proc_snapshot(&p[..n], b"", true).ok_or(-23)
         }
         ProcTask::File { tgid, tid, name } => {
-            if name == b"environ" && !proc_environ_allowed(caller, tid) { return Err(-13); }
+            if PROC_PID_GATED_FILES.contains(&name) && !proc_environ_allowed(caller, tid) { return Err(-13); }
             let n = proc_task_path(&mut p, tgid, Some(tid), name);
             gen_proc_self(caller, tid, &p[..n]).ok_or(-2)
         }
@@ -9513,8 +9609,26 @@ fn open_proc_task(caller: u32, t: ProcTask, flags: u32) -> Result<VnodeKind, i32
 
 /// `/proc/<pid>/environ` is readable by root and by the process's owner
 /// (Linux: PTRACE_MODE_READ_FSCREDS, so non-dumpable targets need CAP_SYS_PTRACE).
-fn proc_environ_allowed(caller: u32, target: u32) -> bool {
-    sched::caps::host_capable_of(caller, sched::caps::CAP_SYS_PTRACE) || sched::cred::ptrace_read_check(caller, target) == 0
+fn proc_environ_allowed(caller: u32, target: u32) -> bool { proc_ptrace_gate(caller, target).is_ok() }
+
+/// The one `/proc/<pid>/...` permission decision (Linux `proc_mem_open` / `proc_fd_access_allowed`:
+/// `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)`): the caller's own thread group, or matching ids, or CAP_SYS_PTRACE in the
+/// target's user namespace; a non-dumpable target also needs it in the mm's. `Ok(token)` names the target's address space
+/// (`tgid << 32 | exec generation`): a handle keeps it and a read after the target exec'd sees an empty file. Errno (negative):
+/// ENOENT for a target that is gone, EACCES otherwise. Replaces the host-capability shortcut (ptrace_read_check already asks
+/// the capability in the right namespace) and the kernel's euid-only exe/cwd/root test.
+pub fn proc_ptrace_gate(caller: u32, target: u32) -> Result<u64, i32> {
+    if sched::proc_stat_of(target).is_none() { return Err(-2); }
+    match sched::cred::ptrace_read_check(caller, target) { 0 => {} _ => return Err(-13) }
+    let tg = sched::tgid_of(target);
+    Ok(((tg as u64) << 32) | sched::exec_seq(tg) as u64)
+}
+
+/// The file's gate for `/proc/<tgid>/<file>` shows: the target the token names, or None when it is gone or exec'd since open.
+fn proc_tok_target(tok: u64) -> Option<u32> {
+    let (tg, seq) = ((tok >> 32) as u32, tok as u32);
+    if sched::proc_stat_of(tg).is_none() || sched::exec_seq(tg) != seq { return None; }
+    Some(tg)
 }
 
 /// stat of a per-process procfs path: `None` not one; `Some(None)` it names
@@ -9547,12 +9661,24 @@ fn proc_stat_kind(path: &[u8]) -> Option<Option<(bool, u32, &[u8])>> {
     None
 }
 
-/// What `/proc/<pid>` (and `/proc/<pid>/task/<tid>`) directories list.
+/// One row of what `/proc/<pid>` (and, for `both`, `/proc/<pid>/task/<tid>`) lists: name, `d_type`, permission bits. The one
+/// table both listings read (the synth `PidProv` and the `procfs.synth=0` getdents), so they cannot disagree; rows whose name is
+/// in [`PROC_PID_SYNTH_FILES`] (or `task`) are served by the synth tree, the rest are placeholders there.
+pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
+    (b"fd", 4, 0o500, true), (b"fdinfo", 4, 0o500, true), (b"ns", 4, 0o511, true), (b"task", 4, 0o555, false),
+    (b"environ", 8, 0o400, true), (b"status", 8, 0o444, true), (b"cmdline", 8, 0o444, true), (b"comm", 8, 0o644, true),
+    (b"stat", 8, 0o444, true), (b"statm", 8, 0o444, true), (b"maps", 8, 0o444, true), (b"smaps", 8, 0o444, true),
+    (b"smaps_rollup", 8, 0o444, true), (b"mountinfo", 8, 0o444, true), (b"mounts", 8, 0o444, true), (b"cgroup", 8, 0o444, true),
+    (b"wchan", 8, 0o444, true), (b"syscall", 8, 0o400, true), (b"uid_map", 8, 0o644, true), (b"gid_map", 8, 0o644, true),
+    (b"setgroups", 8, 0o644, true), (b"oom_score_adj", 8, 0o644, true),
+    (b"exe", 10, 0o777, true), (b"cwd", 10, 0o777, true), (b"root", 10, 0o777, true),
+];
+/// The `i`-th row of [`PROC_PID_ENTRIES`] visible in a process directory (`with_task`) or a thread directory.
+pub fn proc_pid_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8, u32)> {
+    PROC_PID_ENTRIES.iter().filter(|e| e.3 || with_task).nth(i).map(|e| (e.0, e.1, e.2))
+}
 fn proc_dir_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8)> {
-    if i < PROC_PID_FILES.len() { return Some((PROC_PID_FILES[i], 8)); }
-    if i == PROC_PID_FILES.len() { return Some((b"ns", 4)); }
-    if with_task && i == PROC_PID_FILES.len() + 1 { return Some((b"task", 4)); }
-    None
+    proc_pid_entry(i, with_task).map(|e| (e.0, e.1))
 }
 
 /// `/proc/<pid>/cmdline` / `environ`: the strings the process was exec'd
@@ -9562,11 +9688,15 @@ fn proc_dir_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8)> {
 const PROC_ARGS_MAX: usize = 64 * 1024;
 fn gen_proc_args(pid: u32, environ: bool) -> Option<VnodeKind> {
     let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    proc_args_text(pid, environ, &mut v);
+    proc_snapshot(if environ { b"/tmp/.proc_environ" } else { b"/tmp/.proc_cmdline" }, &v, false)
+}
+
+/// `cmdline` / `environ` of `pid` appended to `v`.
+fn proc_args_text(pid: u32, environ: bool, v: &mut alloc::vec::Vec<u8>) {
     // A zombie has no address space left: cmdline and environ read empty (Linux mm == NULL).
-    if matches!(sched::proc_stat_of(pid), Some((_, _, _, b'Z'))) {
-        return proc_snapshot(if environ { b"/tmp/.proc_environ" } else { b"/tmp/.proc_cmdline" }, &v, false);
-    }
-    match sched::read_proc_args(pid, environ, PROC_ARGS_MAX, &mut v) {
+    if matches!(sched::proc_stat_of(pid), Some((_, _, _, b'Z'))) { return; }
+    match sched::read_proc_args(pid, environ, PROC_ARGS_MAX, v) {
         Some(true) | None => {}
         Some(false) => if !environ {
             let mut exe = alloc::vec![0u8; PATH_MAX];
@@ -9576,7 +9706,6 @@ fn gen_proc_args(pid: u32, environ: bool) -> Option<VnodeKind> {
             v.push(0);
         },
     }
-    proc_snapshot(if environ { b"/tmp/.proc_environ" } else { b"/tmp/.proc_cmdline" }, &v, false)
 }
 
 const PROC_COMM_W: &[u8] = b"/tmp/.proc_comm_";
@@ -10343,7 +10472,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     let mut fifo_pending: Option<FifoWait> = None;
     let kind = if let Some(l) = self_link {
         VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0 }
-    } else if let Some(lookup_path) = should_lookup_ramfs(path).filter(|_| !mount_only_path(path)) {
+    } else if let Some(lookup_path) = should_lookup_ramfs(path).filter(|_| !mount_only_path(path) && !proc_open_on_synth(path, flags)) {
         if let Some((maj, min)) = cdev::builtin_by_path(lookup_path) {
             // Built-in character devices (null, zero, mem, tty, console, ttyN, fb0, ...):
             // the device cgroup was checked above; /dev/fb0 is root:video 0660.
@@ -10655,6 +10784,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
         } else if let Some(tpid) = proc_pid_path(lookup_path) {
             // /proc/<pid>/<file> of another live process (PROC_PID_FILES).
             if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
+            if PROC_PID_GATED_FILES.iter().any(|f| lookup_path.ends_with(f) && lookup_path[..lookup_path.len() - f.len()].last() == Some(&b'/')) && !proc_environ_allowed(pid, tpid) { return err_reply(-13); }
             match gen_proc_self(pid, tpid, lookup_path) {
                 Some(v) => v,
                 None    => return err_reply(-2),

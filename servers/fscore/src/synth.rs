@@ -37,6 +37,14 @@ pub type Show = Arc<dyn Fn(&mut Vec<u8>) + Send + Sync>;
 pub type ShowCx = Arc<dyn Fn(&mut Vec<u8>, &Cx) + Send + Sync>;
 /// Consumes a write to an attribute; returns the bytes accepted or an errno.
 pub type Store = Arc<dyn Fn(&[u8], &Cx) -> R<usize> + Send + Sync>;
+/// Permission gate of a node (procfs: `ptrace_may_access`-style decisions). `Ok(tok)`: allowed; for `Access::Open` the token is
+/// kept by the open handle and handed to every [`ShowTok`] / [`StoreTok`] of that handle, so what was decided at open reaches
+/// every read (an fd passed to another process keeps working, as Linux). `Search`, `Readlink` and `Follow` ignore the token.
+pub type Gate = Arc<dyn Fn(Access, &Cx) -> R<u64> + Send + Sync>;
+/// [`ShowCx`] with the open-time gate token of the handle.
+pub type ShowTok = Arc<dyn Fn(&mut Vec<u8>, &Cx, u64) + Send + Sync>;
+/// [`Store`] with the open-time gate token of the handle.
+pub type StoreTok = Arc<dyn Fn(&[u8], &Cx, u64) -> R<usize> + Send + Sync>;
 /// Computes a symlink target.
 pub type LinkFn = Arc<dyn Fn(&mut Vec<u8>) + Send + Sync>;
 /// Like [`LinkFn`] with the reader (pid, credentials): `/proc/self` differs per task.
@@ -53,6 +61,8 @@ pub enum Kind {
     Attr { show: Option<Show>, store: Option<Store>, size: u64 },
     /// Attribute file whose `show` sees the caller (`store` already does).
     AttrCx { show: ShowCx, store: Option<Store>, size: u64 },
+    /// Attribute file of a gated node: `show` / `store` get the token the gate returned at open.
+    AttrTok { show: ShowTok, store: Option<StoreTok>, size: u64 },
     Link(LinkTarget),
     /// Fixed bytes (PCI config space, ACPI tables).
     Bin(Arc<[u8]>),
@@ -60,21 +70,27 @@ pub enum Kind {
 
 /// What a node is plus its permission bits (`mode` is only the permission part) and owner.
 #[derive(Clone)]
-pub struct Spec { pub kind: Kind, pub mode: u32, pub uid: u32, pub gid: u32 }
+pub struct Spec { pub kind: Kind, pub mode: u32, pub uid: u32, pub gid: u32, pub gate: Option<Gate>, pub gate_wr: bool }
 
 impl Spec {
-    pub fn dir(mode: u32) -> Spec { Spec { kind: Kind::Dir(None), mode, uid: 0, gid: 0 } }
-    pub fn dir_with(p: Arc<dyn DirProvider>) -> Spec { Spec { kind: Kind::Dir(Some(p)), mode: 0o755, uid: 0, gid: 0 } }
-    pub fn link(target: &[u8]) -> Spec { Spec { kind: Kind::Link(LinkTarget::Fixed(target.to_vec())), mode: 0o777, uid: 0, gid: 0 } }
-    pub fn link_fn(f: LinkFn) -> Spec { Spec { kind: Kind::Link(LinkTarget::Dyn(f)), mode: 0o777, uid: 0, gid: 0 } }
-    pub fn link_cx(f: LinkFnCx) -> Spec { Spec { kind: Kind::Link(LinkTarget::DynCx(f)), mode: 0o777, uid: 0, gid: 0 } }
-    pub fn bin(data: &[u8], mode: u32) -> Spec { Spec { kind: Kind::Bin(data.into()), mode, uid: 0, gid: 0 } }
+    pub fn dir(mode: u32) -> Spec { Spec { kind: Kind::Dir(None), mode, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    pub fn dir_with(p: Arc<dyn DirProvider>) -> Spec { Spec { kind: Kind::Dir(Some(p)), mode: 0o755, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    pub fn link(target: &[u8]) -> Spec { Spec { kind: Kind::Link(LinkTarget::Fixed(target.to_vec())), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    pub fn link_fn(f: LinkFn) -> Spec { Spec { kind: Kind::Link(LinkTarget::Dyn(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    pub fn link_cx(f: LinkFnCx) -> Spec { Spec { kind: Kind::Link(LinkTarget::DynCx(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    pub fn bin(data: &[u8], mode: u32) -> Spec { Spec { kind: Kind::Bin(data.into()), mode, uid: 0, gid: 0, gate: None, gate_wr: false } }
     /// Fixed text, read-only 0444.
     pub fn text(s: &str) -> Spec { Spec::bin(s.as_bytes(), 0o444) }
-    pub fn attr(show: Show) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0 } }
-    pub fn attr_rw(show: Show, store: Store) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0 } }
-    pub fn attr_cx(show: ShowCx) -> Spec { Spec { kind: Kind::AttrCx { show, store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0 } }
-    pub fn attr_cx_rw(show: ShowCx, store: Store) -> Spec { Spec { kind: Kind::AttrCx { show, store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0 } }
+    pub fn attr(show: Show) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    pub fn attr_rw(show: Show, store: Store) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    pub fn attr_cx(show: ShowCx) -> Spec { Spec { kind: Kind::AttrCx { show, store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    pub fn attr_cx_rw(show: ShowCx, store: Store) -> Spec { Spec { kind: Kind::AttrCx { show, store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    /// Read-only attribute whose text depends on the caller and on the token of its gate (see [`Spec::gated`]).
+    pub fn attr_tok(show: ShowTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: None, size: 0 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    /// Attach a permission gate: asked at open (and, for directories and links, on every walk through the node).
+    pub fn gated(mut self, g: Gate) -> Spec { self.gate = Some(g); self }
+    /// With a gate: the gate alone decides write opens (the generic owner/mode check is skipped for them).
+    pub fn gate_decides_write(mut self) -> Spec { self.gate_wr = true; self }
     pub fn owned(mut self, uid: u32, gid: u32) -> Spec { self.uid = uid; self.gid = gid; self }
     pub fn with_mode(mut self, mode: u32) -> Spec { self.mode = mode; self }
 }
@@ -88,6 +104,10 @@ pub trait DirProvider: Send + Sync {
     /// Identity of the live child directory `name` (e.g. a bind sequence): a changed value means the object was
     /// removed and re-added, so it gets a new generation even when nobody looked while it was absent. 0 = none.
     fn token(&self, _name: &[u8]) -> u64 { 0 }
+    /// Cheap liveness of child `name` for nodes whose spec does not depend on anything but existence (the owner may lag one
+    /// cache lifetime): `Some(true)` lets a revalidation of a node with an unchanged token skip rebuilding its spec; `None`
+    /// (the default) always runs `lookup`.
+    fn alive(&self, _name: &[u8]) -> Option<bool> { None }
     /// Inode number the child `name` must report (0 = let the tree allocate): lets a registry keep numbers that are
     /// already visible elsewhere (stat on a path the tree does not own), so stat, fstat and `d_ino` agree.
     fn ino_of(&self, _name: &[u8]) -> u64 { 0 }
@@ -133,13 +153,44 @@ struct Node {
     gid: Option<u32>,
 }
 
-struct Handle { snap: Arc<Vec<u8>>, have: bool, seen: u64, wr: bool }
+/// The shared empty snapshot of a handle that has not read yet (one allocation, ever).
+fn empty_snap() -> Arc<Vec<u8>> {
+    static E: spin::Once<Arc<Vec<u8>>> = spin::Once::new();
+    E.call_once(|| Arc::new(Vec::new())).clone()
+}
+
+struct Handle { snap: Arc<Vec<u8>>, have: bool, seen: u64, wr: bool, tok: u64 }
+
+/// Open handles: a slab (no allocation per open once warm). A handle number is `generation << 32 | slot + 1`, so a stale number
+/// never reaches a handle that reused its slot.
+struct HTab { slots: Vec<(u32, Option<Handle>)>, free: Vec<u32> }
+impl HTab {
+    fn new() -> HTab { HTab { slots: Vec::new(), free: Vec::new() } }
+    fn insert(&mut self, h: Handle) -> u64 {
+        match self.free.pop() {
+            Some(i) => { let e = &mut self.slots[i as usize]; e.1 = Some(h); ((e.0 as u64) << 32) | (i as u64 + 1) }
+            None => { self.slots.push((1, Some(h))); ((1u64) << 32) | self.slots.len() as u64 }
+        }
+    }
+    fn slot(&self, fh: u64) -> Option<usize> {
+        let i = (fh & 0xffff_ffff) as usize;
+        if i == 0 || i > self.slots.len() || self.slots[i - 1].0 as u64 != fh >> 32 { return None; }
+        Some(i - 1)
+    }
+    fn get(&self, fh: &u64) -> Option<&Handle> { let i = self.slot(*fh)?; self.slots[i].1.as_ref() }
+    fn get_mut(&mut self, fh: &u64) -> Option<&mut Handle> { let i = self.slot(*fh)?; self.slots[i].1.as_mut() }
+    fn remove(&mut self, fh: &u64) {
+        if let Some(i) = self.slot(*fh) {
+            let e = &mut self.slots[i];
+            if e.1.take().is_some() { e.0 = e.0.wrapping_add(1).max(1); self.free.push(i as u32); }
+        }
+    }
+}
 
 struct St {
     nodes: BTreeMap<u64, Node>,
     next_ino: u64,
-    handles: BTreeMap<u64, Handle>,
-    next_fh: u64,
+    handles: HTab,
     /// (parent, name) of removed nodes -> (inode number, generation): a re-added node keeps its number with a
     /// higher generation, so handles from before the removal stay ESTALE and a number is never given to another name.
     tombs: BTreeMap<(u64, Vec<u8>), (u64, u32)>,
@@ -154,6 +205,7 @@ pub struct Synth {
     copy_in: fn(*mut u8, *const u8, usize) -> usize,
     /// The calling task's context for reads that arrive without one (`read_user`); 0 = `Cx::root()`.
     caller: core::sync::atomic::AtomicUsize,
+    caller_pid: core::sync::atomic::AtomicUsize,
     /// statfs/info magic (`SYNTH_MAGIC` unless a tree reports a Linux one, e.g. PROC_SUPER_MAGIC).
     magic: core::sync::atomic::AtomicU32,
 }
@@ -174,12 +226,21 @@ impl Synth {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
             kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: BTreeMap::new(), next_fh: 1, tombs: BTreeMap::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC) })
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: BTreeMap::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC) })
     }
 
     /// Supply the current task's context for readers that carry none (positional reads through `read_user`).
     pub fn set_magic(&self, m: u32) { self.magic.store(m, core::sync::atomic::Ordering::Relaxed); }
     pub fn set_caller(&self, f: fn() -> Cx) { self.caller.store(f as usize, core::sync::atomic::Ordering::Release); }
+    /// Like [`Synth::set_caller`] but only `Cx::pid` has to be right: used for link targets, which never look at credentials.
+    pub fn set_caller_pid(&self, f: fn() -> Cx) { self.caller_pid.store(f as usize, core::sync::atomic::Ordering::Release); }
+    fn caller_pid_cx(&self) -> Cx {
+        match self.caller_pid.load(core::sync::atomic::Ordering::Acquire) {
+            0 => self.caller_cx(),
+            // SAFETY: only `set_caller_pid` stores a nonzero value, and it is a `fn() -> Cx`.
+            f => unsafe { core::mem::transmute::<usize, fn() -> Cx>(f)() },
+        }
+    }
     fn caller_cx(&self) -> Cx {
         match self.caller.load(core::sync::atomic::Ordering::Acquire) {
             0 => Cx::root(),
@@ -322,15 +383,25 @@ impl Synth {
         let perm = n.mode.unwrap_or(n.spec.mode) & 0o7777;
         let (fmt, size, nlink) = match &n.spec.kind {
             Kind::Dir(_) => (S_IFDIR, 0, 2 + n.kids.as_ref().map_or(0, |k| k.ndirs)),
-            Kind::Attr { size, .. } | Kind::AttrCx { size, .. } => (S_IFREG, *size, 1),
+            Kind::Attr { size, .. } | Kind::AttrCx { size, .. } | Kind::AttrTok { size, .. } => (S_IFREG, *size, 1),
             Kind::Bin(b) => (S_IFREG, b.len() as u64, 1),
             Kind::Link(LinkTarget::Fixed(t)) => (S_IFLNK, t.len() as u64, 1),
             Kind::Link(LinkTarget::Dyn(f)) => { let mut v = Vec::new(); f(&mut v); (S_IFLNK, v.len() as u64, 1) }
-            Kind::Link(LinkTarget::DynCx(f)) => { let mut v = Vec::new(); f(&mut v, &self.caller_cx()); (S_IFLNK, v.len() as u64, 1) }
+            Kind::Link(LinkTarget::DynCx(f)) => { let mut v = Vec::new(); f(&mut v, &self.caller_pid_cx()); (S_IFLNK, v.len() as u64, 1) }
         };
         let perm = if fmt == S_IFLNK { 0o777 } else { perm };
         Ok(Attr { mode: fmt | perm, nlink, uid: n.uid.unwrap_or(n.spec.uid), gid: n.gid.unwrap_or(n.spec.gid), size, blksize: 4096,
-            gen: n.gen, ..Default::default() })
+            gen: n.gen, attributes: if n.spec.gate.is_some() { ATTR_GATED | if n.spec.gate_wr { ATTR_GATE_WR } else { 0 } } else { 0 }, ..Default::default() })
+    }
+
+    /// The directory-entry type of node `ino` without building its attributes (no link-target call, no caller lookup).
+    fn dirkind_of(st: &St, ino: u64) -> R<DirKind> {
+        let n = st.nodes.get(&ino).ok_or(ESTALE)?;
+        Ok(match &n.spec.kind {
+            Kind::Dir(_) => DirKind::from_mode(S_IFDIR),
+            Kind::Link(_) => DirKind::from_mode(S_IFLNK),
+            _ => DirKind::from_mode(S_IFREG),
+        })
     }
 
     fn entry_of(&self, st: &St, ino: u64) -> R<Entry> {
@@ -371,15 +442,23 @@ impl Synth {
 
     /// A vanished node is never dropped (inode numbers are never reused): it is retired with a generation bump.
     fn revalidate_ev(&self, ino: u64, _forget: bool) -> R<()> {
-        let (parent, name, p) = {
+        // Names are short: copied to the stack for the common cheap check, to the heap only when the spec must be rebuilt.
+        let mut nb = [0u8; 32];
+        let (parent, name, p, otok, plain) = {
             let st = self.st.lock();
             let n = st.nodes.get(&ino).ok_or(ESTALE)?;
             if !n.dynamic { return Ok(()); }
-            (n.parent, n.name.clone(), Self::provider(&st, n.parent))
+            let plain = n.spec.gate.is_none() && !n.dead && !matches!(n.spec.kind, Kind::Dir(_)) && n.name.len() <= nb.len();
+            if plain { nb[..n.name.len()].copy_from_slice(&n.name); }
+            (n.parent, if plain { Vec::new() } else { n.name.clone() }, Self::provider(&st, n.parent), n.tok, if plain { n.name.len() } else { 0 })
         };
         let p = p.ok_or(ESTALE)?;
+        let name = if plain != 0 {
+            if p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok { return Ok(()); }
+            nb[..plain].to_vec()
+        } else { name };
         match p.lookup(&name) {
-            Some(spec) => { let tok = p.token(&name); let want = p.ino_of(&name); let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok, want); } Ok(()) }
+            Some(spec) => { let tok = p.token(&name); let want = 0; /* the node exists: its dyn_ids entry names it, the number is never recomputed */ let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok, want); } Ok(()) }
             None => {
                 let mut st = self.st.lock();
                 Self::retire_dyn(&mut st, ino);
@@ -400,11 +479,12 @@ impl Synth {
         }
     }
 
-    fn snapshot(&self, ino: u64, cx: &Cx) -> R<(Vec<u8>, u64)> {
+    fn snapshot(&self, ino: u64, cx: &Cx, tok: u64) -> R<(Vec<u8>, u64)> {
         let (kind, ver) = { let st = self.st.lock(); let n = st.nodes.get(&ino).ok_or(ESTALE)?; (n.spec.kind.clone(), n.ver) };
         match kind {
             Kind::Attr { show: Some(f), .. } => { let mut v = Vec::new(); f(&mut v); Ok((v, ver)) }
             Kind::AttrCx { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx); Ok((v, ver)) }
+            Kind::AttrTok { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx, tok); Ok((v, ver)) }
             Kind::Attr { show: None, .. } => Err(EIO),
             Kind::Bin(b) => Ok((b.to_vec(), ver)),
             Kind::Dir(_) => Err(EISDIR),
@@ -437,7 +517,7 @@ impl FsType for SynthType {
 
 impl SuperOps for Synth {
     fn info(&self) -> FsInfo {
-        FsInfo { magic: self.magic.load(core::sync::atomic::Ordering::Relaxed), name: self.name, features: FsFeatures(FsFeatures::NO_CACHE), wpolicy: WritePolicy::Through,
+        FsInfo { magic: self.magic.load(core::sync::atomic::Ordering::Relaxed), name: self.name, features: FsFeatures(FsFeatures::NO_CACHE | FsFeatures::HANDLE_READ), wpolicy: WritePolicy::Through,
             blksize: 4096, max_file: 1 << 31, time_gran_ns: 1, name_max: 255 }
     }
     fn root(&self) -> Ino { Ino(ROOT) }
@@ -498,6 +578,8 @@ impl InodeOps for Synth {
         self.attr_of(&st, ino.0)
     }
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
+        // A provider-made directory that vanished (or was replaced by another object under the same name) lists nothing.
+        self.revalidate(dir.0)?;
         // Static children, by creation order. The lock is dropped between entries only for providers.
         if cookie < DYN_COOKIE {
             let st = self.st.lock();
@@ -505,8 +587,10 @@ impl InodeOps for Synth {
             let k = d.kids.as_ref().ok_or(ENOTDIR)?;
             for (&seq, &ino) in k.by_seq.range(cookie + 1..) {
                 let n = &st.nodes[&ino];
-                let e = self.entry_of(&st, ino)?;
-                if !sink.push(&n.name, Ino(ino), DirKind::from_mode(e.attr.mode), seq, if plus { Some(e) } else { None }) { return Ok(()); }
+                if plus {
+                    let e = self.entry_of(&st, ino)?;
+                    if !sink.push(&n.name, Ino(ino), DirKind::from_mode(e.attr.mode), seq, Some(e)) { return Ok(()); }
+                } else if !sink.push(&n.name, Ino(ino), Self::dirkind_of(&st, ino)?, seq, None) { return Ok(()); }
             }
         }
         let p = match Self::provider(&self.st.lock(), dir.0) { Some(p) => p, None => return Ok(()) };
@@ -516,22 +600,30 @@ impl InodeOps for Synth {
             batch.clear();
             p.entries_from(cur, 64, &mut batch);
             if batch.is_empty() { break; }
-            let metas: Vec<(u64, u64)> = batch.iter().map(|(_, name, _)| (p.token(name), p.ino_of(name))).collect();
+            // The wanted inode number only matters for a name not interned yet: skip its path hash for the known ones.
+            let known: Vec<bool> = { let st = self.st.lock(); batch.iter().map(|(_, name, _)| st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).map_or(false, |k| k.dyn_ids.contains_key(name.as_slice()))).collect() };
+            let metas: Vec<(u64, u64)> = batch.iter().zip(known).map(|((_, name, _), k)| (p.token(name), if k { 0 } else { p.ino_of(name) })).collect();
             let mut st = self.st.lock();
             if !st.nodes.contains_key(&dir.0) { return Err(ESTALE); }
             for ((next, name, spec), (tok, want)) in batch.drain(..).zip(metas) {
                 let ino = Self::intern(&mut st, dir.0, &name, spec, tok, want);
-                let e = self.entry_of(&st, ino)?;
                 cur = next;
-                if !sink.push(&name, Ino(ino), DirKind::from_mode(e.attr.mode), DYN_COOKIE + cur, if plus { Some(e) } else { None }) { return Ok(()); }
+                if plus {
+                    let e = self.entry_of(&st, ino)?;
+                    if !sink.push(&name, Ino(ino), DirKind::from_mode(e.attr.mode), DYN_COOKIE + cur, Some(e)) { return Ok(()); }
+                } else if !sink.push(&name, Ino(ino), Self::dirkind_of(&st, ino)?, DYN_COOKIE + cur, None) { return Ok(()); }
             }
         }
         Ok(())
     }
+    fn gate(&self, ino: Ino, a: Access, cx: &Cx) -> R<()> {
+        let g = { let st = self.st.lock(); st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.gate.clone() };
+        match g { Some(g) => g(a, cx).map(|_| ()), None => Ok(()) }
+    }
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
         self.revalidate(ino.0)?;
         let t = { let st = self.st.lock(); match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind { Kind::Link(t) => t.clone(), _ => return Err(EINVAL) } };
-        match t { LinkTarget::Fixed(v) => out.extend_from_slice(&v), LinkTarget::Dyn(f) => f(out), LinkTarget::DynCx(f) => f(out, &self.caller_cx()) }
+        match t { LinkTarget::Fixed(v) => out.extend_from_slice(&v), LinkTarget::Dyn(f) => f(out), LinkTarget::DynCx(f) => f(out, &self.caller_pid_cx()) }
         Ok(())
     }
     fn create(&self, _d: Ino, _n: &[u8], _nn: NewNode<'_>, _m: u32, _cx: &Cx) -> R<Entry> { Err(EPERM) }
@@ -541,9 +633,16 @@ impl InodeOps for Synth {
 }
 
 impl FileOps for Synth {
-    fn open(&self, ino: Ino, flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
+    fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> {
         self.revalidate(ino.0)?;
+        // The gate runs outside the lock; its token lives in the handle.
         let mut st = self.st.lock();
+        let gate = st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.gate.clone();
+        let tok = match gate {
+            // The gate runs outside the lock.
+            Some(g) => { drop(st); let t = g(Access::Open(flags), cx)?; st = self.st.lock(); t }
+            None => 0,
+        };
         let n = st.nodes.get(&ino.0).ok_or(ESTALE)?;
         if matches!(n.spec.kind, Kind::Dir(_)) { return Ok((Fh(0), OpenFlags::default())); }
         let wr = flags & 3 != 0;
@@ -552,10 +651,11 @@ impl FileOps for Synth {
             if !wr && show.is_none() { return Err(EACCES); }
         } else if let Kind::AttrCx { store, .. } = &n.spec.kind {
             if wr && store.is_none() { return Err(EACCES); }
+        } else if let Kind::AttrTok { store, .. } = &n.spec.kind {
+            if wr && store.is_none() { return Err(EACCES); }
         } else if wr { return Err(EACCES); }
         let seen = n.ver;
-        let fh = st.next_fh; st.next_fh += 1;
-        st.handles.insert(fh, Handle { snap: Arc::new(Vec::new()), have: false, seen, wr });
+        let fh = st.handles.insert(Handle { snap: empty_snap(), have: false, seen, wr, tok });
         Ok((Fh(fh), OpenFlags(OpenFlags::DIRECT_IO)))
     }
     fn release(&self, _ino: Ino, fh: Fh) { self.st.lock().handles.remove(&fh.0); }
@@ -572,13 +672,14 @@ impl FileOps for Synth {
     }
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         // One lock for the common case (snapshot already taken); the snapshot is shared, never cloned.
+        let mut tok = 0u64;
         let cached = { let st = self.st.lock(); match st.handles.get(&fh.0) {
-            Some(h) => if off == 0 || !h.have { None } else { Some(h.snap.clone()) },
+            Some(h) => { tok = h.tok; if off == 0 || !h.have { None } else { Some(h.snap.clone()) } },
             None => { drop(st); return self.read_user(ino, off, dst, len) } } };
         let snap = match cached {
             Some(s) => s,
             None => {
-                let (snap, ver) = self.snapshot(ino.0, cx)?;
+                let (snap, ver) = self.snapshot(ino.0, cx, tok)?;
                 let snap = Arc::new(snap);
                 let mut st = self.st.lock();
                 let h = st.handles.get_mut(&fh.0).ok_or(EBADF)?;
@@ -590,23 +691,29 @@ impl FileOps for Synth {
     }
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
         self.revalidate(ino.0)?;
+        // No handle, no gate token: a gated node is never read this way (page faults, exec); procfs files are not mappable.
+        if self.st.lock().nodes.get(&ino.0).map_or(false, |n| n.spec.gate.is_some()) { return Err(EACCES); }
         let cx = self.caller_cx();
-        let (snap, _) = self.snapshot(ino.0, &cx)?;
+        let (snap, _) = self.snapshot(ino.0, &cx, 0)?;
         self.read_window(&snap, off, dst, len)
     }
     fn read_direct(&self, ino: Ino, fh: Fh, off: u64, dst: &mut [u8]) -> R<usize> {
         self.read_file(ino, fh, off, dst.as_mut_ptr(), dst.len(), &Cx::root())
     }
     fn write_file(&self, ino: Ino, fh: Fh, _off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
-        let store = {
+        let (store, tstore, tok) = {
             let st = self.st.lock();
-            match st.handles.get(&fh.0) { Some(h) if h.wr => {} _ => return Err(EBADF) }
-            match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind { Kind::Attr { store: Some(s), .. } | Kind::AttrCx { store: Some(s), .. } => s.clone(), _ => return Err(EACCES) }
+            let tok = match st.handles.get(&fh.0) { Some(h) if h.wr => h.tok, _ => return Err(EBADF) };
+            match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind {
+                Kind::Attr { store: Some(s), .. } | Kind::AttrCx { store: Some(s), .. } => (Some(s.clone()), None, tok),
+                Kind::AttrTok { store: Some(s), .. } => (None, Some(s.clone()), tok),
+                _ => return Err(EACCES),
+            }
         };
         let len = len.min(4096);
         let mut buf = alloc::vec![0u8; len];
         if (self.copy_in)(buf.as_mut_ptr(), src, len) != 0 { return Err(EFAULT); }
-        let r = store(&buf, cx)?;
+        let r = match (store, tstore) { (Some(f), _) => f(&buf, cx)?, (_, Some(f)) => f(&buf, cx, tok)?, _ => return Err(EACCES) };
         self.notify(ino.0);
         Ok(r)
     }

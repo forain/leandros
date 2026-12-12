@@ -129,6 +129,15 @@ pub struct IView { pub attr: Attr, pub gen: u32, pub acl: Option<Arc<Vec<u8>>> }
 #[derive(Clone)]
 pub struct Node { pub ino: u64, pub v: IView }
 
+/// One remembered walk (see `Serve::walk_memo_ns`): the key is the path, the caller (pid and every credential field the permission
+/// checks read) and the walk flags; the value is the result with its canonical path.
+struct WMemo {
+    rel: Vec<u8>, pid: u32, follow: bool, strict: bool,
+    euid: u32, egid: u32, ngroups: u8, groups: [u32; xattr::NGROUPS_MAX], caps: u64, host_root: bool, vns: u16,
+    cgen: u64, epoch: u64, expires: u64, node: Node, canon: Vec<u8>,
+}
+const WMEMO_MAX: usize = 4;
+
 pub enum Wr { E(Errno), Redirect }
 impl From<Errno> for Wr { fn from(e: Errno) -> Wr { Wr::E(e) } }
 
@@ -165,6 +174,15 @@ pub struct Serve {
     pub nodev: core::sync::atomic::AtomicBool,
     /// Record the symlink-resolved path in open files (`/proc/self/fd` shows where a link led, as Linux d_path).
     pub canon: core::sync::atomic::AtomicBool,
+    /// Under strict links, still follow a symlink whose target is one plain name of its own directory (`/proc/self` -> `<tgid>`):
+    /// it cannot leave the directory, so there is no resolution race for the namespace walker to redo.
+    pub strict_samedir: core::sync::atomic::AtomicBool,
+    /// Lifetime (ns) of a remembered canonical walk (0: off): a hot open of the same path by the same caller skips the walk while
+    /// no cache changed (`cgen`), the namespace is the same and the lifetime holds. Only for mounts whose dentries expire (/proc).
+    pub walk_memo_ns: AtomicU64,
+    /// Reads of this mount need the reader's pid only: `VFS_READ` gets a `Cx` without credentials.
+    pub lean_read: core::sync::atomic::AtomicBool,
+    walk_memo: Mutex<Vec<WMemo>>,
     ns_gen: AtomicU64,
     inval_seq: AtomicU64,
     /// Bumped by every change of the dentry/inode caches (invalidations, fills): validates `lc`.
@@ -249,8 +267,8 @@ impl Serve {
         let info = fs.info();
         let root = fs.root().0;
         Arc::new(Serve {
-            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), canon: core::sync::atomic::AtomicBool::new(false), fs, prefix: Mutex::new(prefix), info, root,
-            ns_gen: AtomicU64::new(1), inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
+            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: Mutex::new(prefix), info, root,
+            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             lc: (0..LC_CPUS).map(|_| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }).collect::<Vec<_>>().into_boxed_slice(),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
             files: Mutex::new(Vec::new()), stats: Stats::default(),
@@ -458,6 +476,11 @@ impl Serve {
     // ── permissions ─────────────────────────────────────────────────────────────────────────
     fn mayf(&self, c: &xattr::Cred, v: &IView, want: u8) -> bool { self.noperm || Self::may(c, v, want) }
     fn may(c: &xattr::Cred, v: &IView, want: u8) -> bool {
+        // Owner, group and other all grant `want` (and no ACL refines it): every caller passes, whatever its credentials.
+        if v.acl.is_none() {
+            let m = v.attr.mode as u32;
+            if want as u32 & !((m >> 6) & (m >> 3) & m & 7) == 0 { return true; }
+        }
         let m = xattr::FileMeta { mode: v.attr.mode as u16, uid: v.attr.uid, gid: v.attr.gid };
         xattr::may_access(&m, c, v.acl.as_ref().map(|a| &a[..]), want)
     }
@@ -477,10 +500,35 @@ impl Serve {
 
     /// The common walk without allocation: plain components, no ".." / trailing slash / jail / symlink.
     /// `None`: the case needs the general walk (nothing observable happened except cache fills).
-    fn walk_fast(&self, host: &dyn Host, rel: &[u8], c: &xattr::Cred, cx: &Cx) -> Option<Result<Node, Wr>> {
+    fn memo_get(&self, host: &dyn Host, rel: &[u8], follow: bool, c: &xattr::Cred, pid: u32, canon: &mut Vec<u8>) -> Option<Node> {
+        let m = self.walk_memo.lock();
+        let e = m.iter().find(|e| e.pid == pid && e.follow == follow && e.rel == rel && e.euid == c.euid && e.egid == c.egid
+            && e.ngroups == c.ngroups && e.groups[..c.ngroups as usize] == c.groups[..c.ngroups as usize] && e.caps == c.caps
+            && e.host_root == c.host_root && e.vns == c.view.ns)?;
+        if e.cgen != self.cgen.load(SeqCst) || e.epoch != self.epoch() || e.strict != host.strict_links() || host.jailed() { return None; }
+        if host.now_ns() >= e.expires { return None; }
+        canon.clear(); canon.extend_from_slice(&e.canon);
+        Some(e.node.clone())
+    }
+    fn memo_put(&self, host: &dyn Host, rel: &[u8], follow: bool, c: &xattr::Cred, pid: u32, node: &Node, canon: &[u8], cgen0: u64) {
+        let ttl = self.walk_memo_ns.load(Relaxed);
+        // A walk that filled a cache moved `cgen`: the next one (all hits) is remembered instead.
+        if ttl == 0 || self.cgen.load(SeqCst) != cgen0 { return; }
+        let mut g = [0u32; xattr::NGROUPS_MAX];
+        g[..c.ngroups as usize].copy_from_slice(&c.groups[..c.ngroups as usize]);
+        let e = WMemo { rel: rel.to_vec(), pid, follow, strict: host.strict_links(), euid: c.euid, egid: c.egid, ngroups: c.ngroups, groups: g, caps: c.caps,
+            host_root: c.host_root, vns: c.view.ns, cgen: cgen0, epoch: self.epoch(), expires: host.now_ns().saturating_add(ttl), node: node.clone(), canon: canon.to_vec() };
+        let mut m = self.walk_memo.lock();
+        if let Some(i) = m.iter().position(|x| x.pid == pid && x.follow == follow && x.rel == rel) { m[i] = e; }
+        else { if m.len() >= WMEMO_MAX { m.remove(0); } m.push(e); }
+    }
+    fn walk_fast(&self, host: &dyn Host, rel: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut canon: Option<&mut Vec<u8>>) -> Option<Result<Node, Wr>> {
+        if let Some(cn) = canon.as_mut() { cn.clear(); }
         if rel.len() > 1 && rel.last() == Some(&b'/') { return None; }
+       
         if host.jailed() { return None; }
         let name_max = if self.info.name_max == 0 { 255 } else { self.info.name_max as usize };
+       
         let mut cur = match self.iview(host, self.root, None, None) { Ok(v) => Node { ino: self.root, v }, Err(e) => return Some(Err(Wr::E(e))) };
         let mut it = rel.split(|&b| b == b'/').filter(|s| !s.is_empty() && *s != b".");
         let mut next = it.next();
@@ -488,22 +536,51 @@ impl Serve {
             if cp == b".." { return None; }
             next = it.next();
             if !cur.v.attr.is_dir() { return Some(Err(Wr::E(ENOTDIR))); }
+           
             if !self.mayf(c, &cur.v, xattr::MAY_EXEC) { return Some(Err(Wr::E(EACCES))); }
             if cp.len() > name_max { return Some(Err(Wr::E(ENAMETOOLONG))); }
-            let node = match self.lookup_child(host, cur.ino, cp, cx) { Ok(n) => n, Err(e) => return Some(Err(Wr::E(e))) };
-            if node.v.attr.kind() == S_IFLNK { return None; }
+            // A gated directory is searched through the general walk (it asks the filesystem's gate).
+            if cur.v.attr.attributes & ATTR_GATED != 0 { return None; }
+           
+            let mut node = match self.lookup_child(host, cur.ino, cp, cx) { Ok(n) => n, Err(e) => return Some(Err(Wr::E(e))) };
+            // A symlink whose target is one plain name of the same directory (`/proc/self` -> `<tgid>`) is followed here;
+            // anything else (a path, `..`, a gated link, strict links) takes the general walk.
+            let mut hops = 0;
+            let mut resolved: Option<Vec<u8>> = None;
+            while node.v.attr.kind() == S_IFLNK {
+                if next.is_none() && !follow {
+                    if let Some(cn) = canon.as_mut() { cn.push(b'/'); cn.extend_from_slice(cp); }
+                    return Some(Ok(node));
+                }
+                if hops >= 4 || host.strict_links() || node.v.attr.attributes & ATTR_GATED != 0 { return None; }
+
+                let mut t = Vec::new();
+                if self.fs.readlink(Ino(node.ino), &mut t).is_err() { return None; }
+                if t.is_empty() || t == b"." || t == b".." || t.contains(&b'/') { return None; }
+                node = match self.lookup_child(host, cur.ino, &t, cx) { Ok(n) => n, Err(_) => return None };
+                resolved = Some(t);
+                hops += 1;
+            }
+            if let Some(cn) = canon.as_mut() { cn.push(b'/'); cn.extend_from_slice(resolved.as_deref().unwrap_or(cp)); }
             if next.is_none() { return Some(Ok(node)); }
             if !node.v.attr.is_dir() { return Some(Err(Wr::E(ENOTDIR))); }
             cur = node;
         }
+        if let Some(cn) = canon.as_mut() { if cn.is_empty() { cn.push(b'/'); } }
         Some(Ok(cur))
     }
 
     /// `walk_ch`; `canon` receives the volume-relative path of the result with every symlink resolved.
     pub fn walk_inner(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut chain: Option<&mut Vec<u64>>,
                       mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
-        if chain.is_none() && canon.is_none() {
-            if let Some(r) = self.walk_fast(host, rel, c, cx) { return r; }
+        if chain.is_none() {
+            let memo = canon.is_some() && self.walk_memo_ns.load(Relaxed) != 0;
+            if memo { if let Some(n) = self.memo_get(host, rel, follow, c, cx.pid, canon.as_deref_mut().unwrap()) { return Ok(n); } }
+            let cgen0 = self.cgen.load(SeqCst);
+            if let Some(r) = self.walk_fast(host, rel, follow, c, cx, canon.as_deref_mut()) {
+                if memo { if let Ok(n) = &r { self.memo_put(host, rel, follow, c, cx.pid, n, canon.as_deref().unwrap(), cgen0); } }
+                return r;
+            }
         }
         let mut names: Vec<Vec<u8>> = Vec::new();
         let rootn = Node { ino: self.root, v: self.iview(host, self.root, None, None)? };
@@ -553,9 +630,16 @@ impl Serve {
             if !dir.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
             if !self.mayf(c, &dir.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
             if cp.len() > name_max { return Err(Wr::E(ENAMETOOLONG)); }
+            if dir.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(dir.ino), Access::Search, cx)?; }
             let node = self.lookup_child(host, dir.ino, &cp, cx)?;
             if node.v.attr.kind() == S_IFLNK && (!last || follow) {
-                if host.strict_links() { return Err(Wr::E(Errno(4100))); }
+                if host.strict_links() {
+                    let mut t = Vec::new();
+                    let same = self.strict_samedir.load(core::sync::atomic::Ordering::Relaxed) && self.fs.readlink(Ino(node.ino), &mut t).is_ok()
+                        && !t.is_empty() && t != b"." && t != b".." && !t.contains(&b'/');
+                    if !same { return Err(Wr::E(Errno(4100))); }
+                }
+                if node.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(node.ino), Access::Follow, cx)?; }
                 links += 1;
                 if links > MAX_LINKS { return Err(Wr::E(ELOOP)); }
                 let mut t = Vec::new();
@@ -673,7 +757,13 @@ impl Serve {
     }
     /// `read_at` for open file `fid`: an O_DIRECT descriptor (x86_64 value 0o40000, the syscall layer
     /// normalises aarch64) gets the direct-I/O alignment rule (EINVAL, `crate::dio`).
-    pub fn read_fid(&self, fid: u64, ino: u64, off: u64, dst: *mut u8, len: usize) -> isize {
+    pub fn read_fid(&self, fid: u64, ino: u64, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> isize {
+        // A HANDLE_READ filesystem (synth trees) reads through the open handle: what `open` decided (a gate token) and its
+        // snapshot reach every read of the descriptor.
+        if self.info.features.has(FsFeatures::HANDLE_READ) {
+            let fh = self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map(|f| f.fh);
+            if let Some(fh) = fh { return match self.fs.read_file(Ino(ino), fh, off, dst, len, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize }; }
+        }
         let direct = self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map_or(false, |f| f.flags & 0o40000 != 0);
         if direct && (dst as usize) < 0xffff_8000_0000_0000 { if let Err(e) = crate::dio::check_align(off, len as u64, dst as u64) { return e.neg() as isize; } }
         self.read_at(ino, off, dst, len)
@@ -711,9 +801,33 @@ impl Serve {
 
     // ── handlers ────────────────────────────────────────────────────────────────────────────
     /// Answer one VFS message. `caller` is the calling pid.
+    /// `VFS_READ`: a read through the open descriptor at its position.
+    fn read_arm(&self, msg: &Message, cx: &Cx) -> Message {
+        let (slot, buf, count) = (arg(msg, 0) as usize, arg(msg, 1), (arg(msg, 2) as usize).min(1 << 24));
+        let (ino, dir, pos, fh, direct) = match self.files.lock().get(slot).and_then(|f| f.as_ref()) {
+            Some(f) => (f.ino, f.dir, f.pos, f.fh, f.flags & 0o40000 != 0), None => return er(EBADF),
+        };
+        if dir { return er(EISDIR); }
+        if direct && (buf as usize) < 0xffff_8000_0000_0000 { if let Err(e) = crate::dio::check_align(pos, count as u64, buf as u64) { return er(e); } }
+        let r = if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
+        if r < 0 { return reply(r as i64); }
+        if let Some(Some(f)) = self.files.lock().get_mut(slot) { f.pos = pos + r as u64; }
+        reply(r as i64)
+    }
+
     pub fn handle(&self, host: &dyn Host, msg: &Message, caller: u32) -> Message {
         let ro = self.is_ro();
         if ro && is_mutating(msg.tag) { return er(EROFS); }
+        // A close needs no credentials: it is not subject to the owner gate and no `mutate` arm takes it.
+        if msg.tag == VFS_CLOSE {
+            if self.file(arg(msg, 0)).is_none() { return er(EBADF); }
+            return match self.close_flush(arg(msg, 0)) { Ok(()) => reply(0), Err(e) => er(e) };
+        }
+       
+        // A mount whose reads look at the reader's pid only (/proc) skips building the credentials.
+        if msg.tag == VFS_READ && self.lean_read.load(Relaxed) && self.owner_gate.load(Relaxed) == 0 {
+            return self.read_arm(msg, &Cx { pid: caller, ..Cx::default() });
+        }
         let c = host.cred(caller);
         let gate = self.owner_gate.load(SeqCst);
         if gate != 0 && msg.tag != VFS_CLOSE && (c.euid != ((gate >> 32) & 0x7fff_ffff) as u32 || c.egid != gate as u32) { return er(EACCES); }
@@ -757,19 +871,7 @@ impl Serve {
                 if !had { return er(EBADF); }
                 match self.close_flush(a(0)) { Ok(()) => reply(0), Err(e) => er(e) }
             }
-            VFS_READ => {
-                let (slot, buf, count) = (a(0) as usize, a(1), (a(2) as usize).min(1 << 24));
-                let (ino, dir, pos, fh) = match self.files.lock().get(slot).and_then(|f| f.as_ref()) {
-                    Some(f) => (f.ino, f.dir, f.pos, f.fh), None => return er(EBADF),
-                };
-                if dir { return er(EISDIR); }
-                let direct = self.files.lock().get(slot).and_then(|f| f.as_ref()).map_or(false, |f| f.flags & 0o40000 != 0);
-                if direct && (buf as usize) < 0xffff_8000_0000_0000 { if let Err(e) = crate::dio::check_align(pos, count as u64, buf as u64) { return er(e); } }
-                let r = if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, &cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
-                if r < 0 { return reply(r as i64); }
-                if let Some(Some(f)) = self.files.lock().get_mut(slot) { f.pos = pos + r as u64; }
-                reply(r as i64)
-            }
+            VFS_READ => self.read_arm(msg, &cx),
             VFS_LSEEK => {
                 let slot = a(0) as usize;
                 let (ino, dir, pos, fh) = match self.files.lock().get(slot).and_then(|f| f.as_ref()) {
@@ -797,6 +899,7 @@ impl Serve {
                 match self.walk(host, rel(prefix, full), full, false, &c, &cx) {
                     Ok(n) => {
                         if n.v.attr.kind() != S_IFLNK { return er(EINVAL); }
+                        if n.v.attr.attributes & ATTR_GATED != 0 { if let Err(e) = self.fs.gate(Ino(n.ino), Access::Readlink, &cx) { return er(e); } }
                         let mut t = Vec::new();
                         if let Err(e) = self.fs.readlink(Ino(n.ino), &mut t) { return er(e); }
                         let k = t.len().min(a(2) as usize);
@@ -880,8 +983,11 @@ impl Serve {
         let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
         let mut canon_path: Vec<u8> = Vec::new();
         let want_canon = self.canon.load(core::sync::atomic::Ordering::Relaxed);
+       
+       
         let walked = if want_canon { self.walk_inner(host, rel(self.pfx(), full), full, follow, c, cx, None, Some(&mut canon_path)) }
                      else { self.walk(host, rel(self.pfx(), full), full, follow, c, cx) };
+       
         let node = match walked {
             Ok(n) => n,
             Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 => {
@@ -952,10 +1058,13 @@ impl Serve {
         if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
         if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
         if flags & O_PATH != 0 && kind != S_IFREG && kind != S_IFDIR { want = 0; }
-        if !self.mayf(c, &node.v, want) { return er(EACCES); }
+        // A gate that decides write opens itself (/proc/sys) replaces the owner/mode check of the write bit; it runs in `open` below.
+        let chk = if node.v.attr.attributes & ATTR_GATE_WR != 0 { want & !xattr::MAY_WRITE } else { want };
+        if !self.mayf(c, &node.v, chk) { return er(EACCES); }
         let trunc = !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations();
         // Truncating drops set-id bits (like any write) before the data goes.
         if trunc { if let Err(e) = self.kill_priv(host, node.ino, c, cx) { return er(e); } }
+       
         let (fh, ofl) = match self.fs.open(Ino(node.ino), flags as u32, cx) { Ok(x) => x, Err(e) => return er(e) };
         if trunc {
             if self.fs.atomic_trunc() { self.drop_inode(node.ino); }
@@ -966,12 +1075,17 @@ impl Serve {
                 if let Err(e) = r { self.fs.release(Ino(node.ino), fh); return er(e); }
             }
         }
+       
+       
         let opath = if want_canon && !canon_path.is_empty() {
-            let mut p = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
+            let mut p = Vec::with_capacity(self.pfx().len() + canon_path.len());
+            if self.pfx() != "/" { p.extend_from_slice(self.pfx().as_bytes()); }
             if canon_path == b"/" { if p.is_empty() { p.push(b'/'); } } else { p.extend_from_slice(&canon_path); }
             p
         } else { full.to_vec() };
         let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0 };
+       
+       
         match self.add_file(f) {
             Some(slot) => reply(slot as i64),
             None => { self.fs.release(Ino(node.ino), fh); er(Errno(24)) }

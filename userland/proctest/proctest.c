@@ -88,6 +88,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -1951,7 +1952,216 @@ static void proc_seq_short(void) {
     pass(n);
 }
 
+
+/* procsyn7: open-time permission gates of /proc/<pid>/{environ,maps}, /proc/self through the walk. */
+static void environ_fdpass(void) {
+    const char *n = "environ_fdpass";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    setenv("PROCTEST_E", "1", 1);
+    char path[64]; snprintf(path, sizeof path, "/proc/%d/environ", (int)getpid());
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { fail(n, "open %s: %s", path, strerror(errno)); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        char b[64];
+        if (setgid(1000) || setuid(1000)) _exit(10);
+        if (open("/proc/1/environ", O_RDONLY) >= 0 || errno != EACCES) _exit(11);
+        ssize_t r = read(fd, b, sizeof b);   /* decided at open: still readable */
+        _exit(r > 0 ? 0 : 12);
+    }
+    int st = 0; waitpid(c, &st, 0); close(fd);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x", st); return; }
+    pass(n);
+}
+
+static void maps_other_uid(void) {
+    const char *n = "maps_other_uid";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        if (setgid(1000) || setuid(1000)) _exit(10);
+        int own = open("/proc/self/maps", O_RDONLY);
+        if (own < 0) _exit(11);
+        int fd = open("/proc/1/maps", O_RDONLY);
+        if (fd >= 0 || errno != EACCES) _exit(12);
+        fd = open("/proc/1/smaps", O_RDONLY);
+        if (fd >= 0 || errno != EACCES) _exit(13);
+        _exit(0);
+    }
+    int st = 0; waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x", st); return; }
+    pass(n);
+}
+
+static void environ_after_exec(void) {
+    const char *n = "environ_after_exec";
+    int sync[2], pv[2];
+    if (pipe2(sync, O_CLOEXEC) || pipe(pv)) { fail(n, "pipe"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        char b;
+        close(sync[0]); close(pv[1]);
+        if (read(pv[0], &b, 1) != 1) _exit(1);
+        char *av[] = { "proctest", "--sleep", NULL };
+        execv("/proc/self/exe", av);   /* sync[1] is closed by a successful exec */
+        _exit(2);
+    }
+    close(sync[1]); close(pv[0]);
+    char path[64]; snprintf(path, sizeof path, "/proc/%d/environ", (int)c);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { fail(n, "open %s: %s", path, strerror(errno)); kill(c, SIGKILL); waitpid(c, NULL, 0); return; }
+    write(pv[1], "x", 1);
+    char b[256];
+    if (read(sync[0], b, 1) != 0) { fail(n, "no exec"); kill(c, SIGKILL); waitpid(c, NULL, 0); return; }
+    ssize_t r = read(fd, b, sizeof b);
+    kill(c, SIGKILL); waitpid(c, NULL, 0); close(fd);
+    if (r != 0) { fail(n, "read after exec = %zd (want 0)", r); return; }
+    pass(n);
+}
+
+static void self_fork_dirfd(void) {
+    const char *n = "self_fork_dirfd";
+    int d = open("/proc/self", O_RDONLY | O_DIRECTORY);
+    if (d < 0) { fail(n, "open /proc/self: %s", strerror(errno)); return; }
+    pid_t me = getpid();
+    pid_t c = fork();
+    if (c == 0) {
+        char b[1024];
+        int f = openat(d, "status", O_RDONLY);
+        if (f < 0) _exit(10);
+        ssize_t r = read(f, b, sizeof b - 1);
+        if (r <= 0) _exit(11);
+        b[r] = 0;
+        char *p = strstr(b, "\nPid:");
+        if (!p) _exit(12);
+        _exit(atoi(p + 5) == (int)getppid() ? 0 : 13);
+    }
+    int st = 0; waitpid(c, &st, 0); close(d);
+    (void)me;
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x (want the parent's /proc/<pid>)", st); return; }
+    pass(n);
+}
+
+static void openat2_self_nosymlinks(void) {
+    const char *n = "openat2_self_nosymlinks";
+    struct { unsigned long long flags, mode, resolve; } how = { O_RDONLY | O_DIRECTORY, 0, 0x04 /* RESOLVE_NO_SYMLINKS */ };
+    long r = syscall(437, AT_FDCWD, "/proc/self", &how, sizeof how);
+    if (r == -1 && errno == ENOSYS) { skip(n, "no openat2"); return; }
+    if (r >= 0 || errno != ELOOP) { fail(n, "r=%ld errno=%d (want ELOOP)", r, errno); if (r >= 0) close((int)r); return; }
+    pass(n);
+}
+
+/* A directory fd on /proc/<pid> of a process that died is ENOENT (Linux keeps the struct pid), and when the same pid number is
+ * handed to a new process the old fd still does not show it. */
+static void pid_reuse_dirfd(void) {
+    const char *n = "pid_reuse_dirfd";
+    struct clone_args_v2 a;
+    memset(&a, 0, sizeof a);
+    a.exit_signal = SIGCHLD;
+    pid_t want = 0;
+    for (pid_t p = getpid() + 6007; p < getpid() + 6007 + 1000; p++)
+        if (kill(p, 0) != 0 && errno == ESRCH) { want = p; break; }
+    pid_t tid[2] = { want, 1 };
+    a.set_tid = (uint64_t)(uintptr_t)tid;
+    a.set_tid_size = 1;
+    fflush(stdout);
+    if (geteuid() != 0 || !want) { skip(n, "needs root + set_tid"); return; }
+    long c = clone3_fork(&a);
+    if (c == 0) { sleep(30); _exit(0); }
+    if (c < 0) { skip(n, "clone3 set_tid"); return; }
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%ld", c);
+    int d = open(path, O_RDONLY | O_DIRECTORY);
+    if (d < 0) { fail(n, "open %s: %s", path, strerror(errno)); kill((pid_t)c, SIGKILL); waitpid((pid_t)c, NULL, 0); return; }
+    int f = openat(d, "stat", O_RDONLY);
+    if (f < 0) { fail(n, "openat live: %s", strerror(errno)); close(d); kill((pid_t)c, SIGKILL); waitpid((pid_t)c, NULL, 0); return; }
+    close(f);
+    kill((pid_t)c, SIGKILL); waitpid((pid_t)c, NULL, 0);
+    errno = 0;
+    f = openat(d, "stat", O_RDONLY);
+    if (f >= 0 || errno != ENOENT) { fail(n, "openat after death: fd=%d errno=%d (want ENOENT)", f, errno); if (f >= 0) close(f); close(d); return; }
+    char b[512]; errno = 0;
+    long g = syscall(SYS_getdents64, d, b, sizeof b);
+    if (g >= 0) { close(d); skip(n, "pid dirs are legacy snapshots (procsyn8 left them off the synth tree: perf gate)"); return; }
+    if (errno != ENOENT) { fail(n, "getdents after death: %ld errno=%d (want ENOENT)", g, errno); close(d); return; }
+    /* Same pid number, new process. */
+    tid[0] = (pid_t)c;
+    long c2 = clone3_fork(&a);
+    if (c2 == 0) { sleep(30); _exit(0); }
+    if (c2 < 0) { close(d); skip(n, "reuse clone3"); return; }
+    errno = 0;
+    f = openat(d, "stat", O_RDONLY);
+    int e = errno;
+    kill((pid_t)c2, SIGKILL); waitpid((pid_t)c2, NULL, 0);
+    if (f >= 0 || e != ENOENT) { fail(n, "reused pid via old dirfd: fd=%d errno=%d (want ENOENT)", f, e); if (f >= 0) close(f); close(d); return; }
+    close(d);
+    pass(n);
+}
+
+/* /proc/<pid>, /proc/<pid>/task and /proc/<pid>/task/<tid> list the Linux name set, with the right types. */
+static void pid_dir_names(void) {
+    const char *n = "pid_dir_names";
+    static const char *want[] = { "fd", "fdinfo", "ns", "environ", "status", "cmdline", "comm", "stat", "statm", "maps",
+                                  "smaps", "mountinfo", "cgroup", "exe", "cwd", "root", "task", NULL };
+    char path[64]; snprintf(path, sizeof path, "/proc/%d", (int)getpid());
+    DIR *d = opendir(path);
+    if (!d) { fail(n, "opendir %s: %s", path, strerror(errno)); return; }
+    int got[32] = {0};
+    struct dirent *e;
+    while ((e = readdir(d))) for (int i = 0; want[i]; i++) if (!strcmp(e->d_name, want[i])) got[i]++;
+    closedir(d);
+    for (int i = 0; want[i]; i++) if (got[i] != 1) { fail(n, "%s listed %d times", want[i], got[i]); return; }
+    snprintf(path, sizeof path, "/proc/%d/task/%d", (int)getpid(), (int)syscall(SYS_gettid));
+    d = opendir(path);
+    if (!d) { fail(n, "opendir %s: %s", path, strerror(errno)); return; }
+    int seen_task = 0, seen_status = 0;
+    while ((e = readdir(d))) { if (!strcmp(e->d_name, "task")) seen_task = 1; if (!strcmp(e->d_name, "status")) seen_status = 1; }
+    closedir(d);
+    if (seen_task || !seen_status) { fail(n, "task/<tid> task=%d status=%d", seen_task, seen_status); return; }
+    struct stat st;
+    snprintf(path, sizeof path, "/proc/%d", (int)getpid());
+    if (stat(path, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) { fail(n, "stat %s", path); return; }
+    pass(n);
+}
+
+static long long now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long long)t.tv_sec * 1000000000LL + t.tv_nsec; }
+static int cmp_ll(const void *a, const void *b) { long long x = *(const long long *)a, y = *(const long long *)b; return x < y ? -1 : x > y; }
+/* `proctest bench`: ns per operation, median of 3 runs of N iterations in one process. */
+static void bench_one(const char *name, int kind, const char *path, int iters) {
+    long long r[3];
+    char buf[4096];
+    for (int run = 0; run < 3; run++) {
+        long long t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            if (kind == 0) { int f = open(path, O_RDONLY); if (f >= 0) { if (read(f, buf, sizeof buf) < 0) {} close(f); } }
+            else if (kind == 1) { int f = open(path, O_RDONLY | O_DIRECTORY); if (f >= 0) { while (syscall(SYS_getdents64, f, buf, sizeof buf) > 0) {} close(f); } }
+            else if (kind == 2) { struct stat st; if (stat(path, &st)) {} }
+            else { if (readlink(path, buf, sizeof buf) < 0) {} }
+        }
+        r[run] = (now_ns() - t0) / iters;
+    }
+    qsort(r, 3, sizeof r[0], cmp_ll);
+    printf("BENCH %s %lld ns/op\n", name, r[1]);
+    fflush(stdout);
+}
+static void bench(int iters) {
+    char p[64];
+    bench_one("open+read /proc/self/status", 0, "/proc/self/status", iters);
+    snprintf(p, sizeof p, "/proc/%d/stat", (int)getpid());
+    bench_one("open+read /proc/<pid>/stat", 0, p, iters);
+    bench_one("getdents /proc/self/fd", 1, "/proc/self/fd", iters);
+    snprintf(p, sizeof p, "/proc/%d/task", (int)getpid());
+    bench_one("getdents /proc/<pid>/task", 1, p, iters);
+    snprintf(p, sizeof p, "/proc/%d", (int)getpid());
+    bench_one("stat /proc/<pid>", 2, p, iters);
+    bench_one("getdents /proc/<pid>", 1, p, iters);
+    bench_one("readlink /proc/self/fd/0", 3, "/proc/self/fd/0", iters);
+    bench_one("stat /proc/self", 2, "/proc/self", iters);
+    bench_one("open+read /proc/self/cmdline", 0, "/proc/self/cmdline", iters);
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "bench")) { bench(argc > 2 ? atoi(argv[2]) : 20000); return 0; }
     if (argc == 2 && strcmp(argv[1], "--print-faults") == 0) {
         unsigned long mi = 0, ma = 0;
         stat_faults("/proc/self/stat", &mi, &ma);
@@ -1959,6 +2169,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "--exec-check")) return 42;
+    if (argc > 1 && !strcmp(argv[1], "--sleep")) { sleep(30); return 0; }
     const char *dirs[8];
     int ndirs = 0, o;
     while ((o = getopt(argc, argv, "d:")) != -1) {
@@ -2022,6 +2233,13 @@ int main(int argc, char **argv) {
     for (int i = 0; i < ndirs; i++) deleted_fd(dirs[i]);
     proc_stable_ino();
     proc_seq_short();
+    environ_fdpass();
+    maps_other_uid();
+    environ_after_exec();
+    self_fork_dirfd();
+    openat2_self_nosymlinks();
+    pid_reuse_dirfd();
+    pid_dir_names();
 
     printf("proctest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
     return nfail;

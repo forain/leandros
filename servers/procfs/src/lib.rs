@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use ipc::{port, Message};
 use spin::Mutex;
 
-use fscore::synth::{Show, ShowCx, Spec, Synth};
+use fscore::synth::{Gate, Show, ShowCx, ShowTok, Spec, Synth};
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -29,13 +29,8 @@ pub fn enabled() -> bool { ENABLED.load(Ordering::Relaxed) }
 const NAMES: &[&[u8]] = vfs_server::PROC_SYNTH_NAMES;
 const VERSION: &[u8] = b"Linux version 6.0.0-leandros (Leandros Project) (gcc 13.0)\n";
 
-/// Which remainders (`/name`, relative to `/proc`) the mount claims.
-fn claim(rem: &[u8]) -> bool {
-    if rem.is_empty() || rem == b"/" { return true; }
-    if rem.starts_with(b"/sys/") { return vfs_server::proc_sys_claim(rem); }
-    if rem.get(1).map_or(false, |c| c.is_ascii_digit()) { return vfs_server::proc_pid_file_claim(rem); }
-    match rem.strip_prefix(b"/") { Some(n) => n == b"self" || n == b"thread-self" || NAMES.iter().any(|x| *x == n), None => false }
-}
+/// Which remainders (`/name`, relative to `/proc`) the mount claims: the one predicate the VFS bypass shares (`vfs_server::proc_claim`).
+fn claim(rem: &[u8]) -> bool { vfs_server::proc_claim(rem) }
 
 /// Top-level names the synth root lists from its own tree (the provider skips them).
 fn root_owned(n: &[u8]) -> bool { n == b"self" || n == b"thread-self" || n == b"sys" || NAMES.iter().any(|x| *x == n) }
@@ -44,14 +39,22 @@ fn root_owned(n: &[u8]) -> bool { n == b"self" || n == b"thread-self" || n == b"
 /// directory (fd, maps, task, ...) is still answered by the VFS intercepts. `vname` is the pid as the reader's pid namespace
 /// names it; every callback resolves it again for the caller, so one node serves every namespace.
 struct PidProv { vname: alloc::vec::Vec<u8>, tname: Option<alloc::vec::Vec<u8>> }
-fn pid_dir_spec(vname: &[u8]) -> Spec { Spec::dir_with(Arc::new(PidProv { vname: vname.to_vec(), tname: None })).with_mode(0o555) }
+fn pid_dir_spec(vname: &[u8]) -> Spec {
+    // Owner and start token are only needed once the directories themselves are claimed (`vfs_server::PID_DIRS_ON_SYNTH`): their
+    // per-entry task-table lookups made `ls /proc` slower than the legacy listing, so the root listing stays lean.
+    let mut sp = Spec::dir_with(Arc::new(PidProv { vname: vname.to_vec(), tname: None })).with_mode(0o555);
+    if vfs_server::PID_DIRS_ON_SYNTH { let (u, g) = vfs_server::proc_pid_owner(vname, None); sp = sp.owned(u, g); }
+    sp
+}
 /// `/proc/<pid>/task`: one directory per thread of the group (same file family as the process directory).
 struct TaskProv { vname: alloc::vec::Vec<u8> }
 impl fscore::synth::DirProvider for TaskProv {
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
         vfs_server::proc_task_tid(&self.vname, name)?;
-        Some(Spec::dir_with(Arc::new(PidProv { vname: self.vname.clone(), tname: Some(name.to_vec()) })).with_mode(0o555))
+        let (u, g) = vfs_server::proc_pid_owner(&self.vname, Some(name));
+        Some(Spec::dir_with(Arc::new(PidProv { vname: self.vname.clone(), tname: Some(name.to_vec()) })).with_mode(0o555).owned(u, g))
     }
+    fn token(&self, name: &[u8]) -> u64 { vfs_server::proc_family_token(&self.vname, Some(name)) }
     fn entry(&self, idx: usize) -> Option<(alloc::vec::Vec<u8>, Spec)> { self.entry_from(idx as u64).map(|(_, n, s)| (n, s)) }
     fn entry_from(&self, cursor: u64) -> Option<(u64, alloc::vec::Vec<u8>, Spec)> {
         let (t, name) = vfs_server::proc_task_tid_from(&self.vname, cursor as u32)?;
@@ -64,15 +67,32 @@ impl fscore::synth::DirProvider for TaskProv {
     }
 }
 impl fscore::synth::DirProvider for PidProv {
+    fn alive(&self, name: &[u8]) -> Option<bool> {
+        if name == b"task" || !vfs_server::PROC_PID_SYNTH_FILES.iter().any(|f| *f == name) { return None; }
+        Some(vfs_server::proc_family_live(&self.vname, self.tname.as_deref()))
+    }
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        if self.tname.is_some() && name == b"task" { return None; }
         if self.tname.is_none() && name == b"task" {
             if !vfs_server::proc_family_live(&self.vname, None) { return None; }
-            return Some(Spec::dir_with(Arc::new(TaskProv { vname: self.vname.clone() })).with_mode(0o555));
+            let (u, g) = vfs_server::proc_pid_owner(&self.vname, None);
+            return Some(Spec::dir_with(Arc::new(TaskProv { vname: self.vname.clone() })).with_mode(0o555).owned(u, g));
         }
         let file: &'static [u8] = *vfs_server::PROC_PID_SYNTH_FILES.iter().find(|f| **f == name)?;
         let tn = self.tname.as_deref();
         if !vfs_server::proc_family_live(&self.vname, tn) { return None; }
         let (v, t) = (self.vname.clone(), self.tname.clone());
+        if vfs_server::PROC_PID_GATED_FILES.contains(&file) {
+            // environ, maps, smaps, smaps_rollup: `ptrace_may_access(READ_FSCREDS)` decided once at open; the handle keeps the
+            // token (the target's address space) for every read.
+            let show: ShowTok = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| { vfs_server::proc_gated_show(file, tok, o); });
+            let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
+                fscore::types::Access::Open(_) => vfs_server::proc_gated_open(&v, t.as_deref(), cx.pid).map_err(errno),
+                _ => Ok(0),
+            });
+            let (u, g) = vfs_server::proc_pid_owner(&self.vname, tn);
+            return Some(Spec::attr_tok(show).gated(gate).with_mode(if file == b"environ" { 0o400 } else { 0o444 }).owned(u, g));
+        }
         let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx| { vfs_server::proc_pid_show(file, &v, t.as_deref(), o); });
         let (u, g) = vfs_server::proc_pid_owner(&self.vname, tn);
         let mut sp = if file == b"comm" {
@@ -84,8 +104,11 @@ impl fscore::synth::DirProvider for PidProv {
         Some(sp.owned(u, g))
     }
     fn entry(&self, idx: usize) -> Option<(alloc::vec::Vec<u8>, Spec)> {
-        let n: &[u8] = match vfs_server::PROC_PID_SYNTH_FILES.get(idx) { Some(n) => n, None if idx == vfs_server::PROC_PID_SYNTH_FILES.len() && self.tname.is_none() => b"task", None => return None };
-        self.lookup(n).map(|s| (n.to_vec(), s))
+        let (n, dt, mode) = vfs_server::proc_pid_entry(idx, self.tname.is_none())?;
+        if let Some(sp) = self.lookup(n) { return Some((n.to_vec(), sp)); }
+        // Names still answered by the VFS intercepts: placeholders with the right type and mode, so getdents and stat agree.
+        let sp = match dt { 4 => Spec::dir(mode), 10 => Spec::link(b""), _ => Spec::text("").with_mode(mode) };
+        Some((n.to_vec(), sp))
     }
     fn ino_of(&self, name: &[u8]) -> u64 {
         let mut p = path_of(&self.vname);
@@ -95,47 +118,28 @@ impl fscore::synth::DirProvider for PidProv {
     }
 }
 
-/// Cursor space of the root provider: real pids below `LEGACY`, then the legacy (not yet moved) names by index.
-const LEGACY: u64 = 1 << 32;
-
 /// The part of the /proc root that is computed per listing: one directory per process visible to the reader's pid
-/// namespace (zombies included) and the names that still answer through the VFS intercepts. Every entry reports the
-/// inode number `stat` reports (`vfs_server::proc_path_ino`).
+/// namespace (zombies included). The names that answer through the VFS intercepts are static children added once at mount.
+/// Every entry reports the inode number `stat` reports (`vfs_server::proc_path_ino`).
 struct RootProv;
 fn path_of(name: &[u8]) -> alloc::vec::Vec<u8> { let mut p = alloc::vec::Vec::with_capacity(6 + name.len()); p.extend_from_slice(b"/proc/"); p.extend_from_slice(name); p }
 impl fscore::synth::DirProvider for RootProv {
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
-        if vfs_server::proc_pid_name_live(name) { return Some(pid_dir_spec(name)); }
-        let mut i = 0;
-        while let Some((n, dir)) = vfs_server::proc_root_legacy(i, &root_owned) {
-            if n == name { return Some(if dir { Spec::dir(0o555) } else { Spec::text("") }); }
-            i += 1;
-        }
-        None
+        if vfs_server::proc_pid_name_live(name) { Some(pid_dir_spec(name)) } else { None }
     }
     fn entry(&self, idx: usize) -> Option<(alloc::vec::Vec<u8>, Spec)> { self.entry_from(idx as u64).map(|(_, n, s)| (n, s)) }
     fn entry_from(&self, cursor: u64) -> Option<(u64, alloc::vec::Vec<u8>, Spec)> {
-        if cursor < LEGACY {
-            if let Some((pid, name)) = vfs_server::proc_root_pid_from(cursor as u32) { let sp = pid_dir_spec(&name); return Some((pid as u64 + 1, name, sp)); }
-        }
-        let idx = cursor.max(LEGACY) - LEGACY;
-        vfs_server::proc_root_legacy(idx as usize, &root_owned)
-            .map(|(n, dir)| (LEGACY + idx + 1, n.to_vec(), if dir { Spec::dir(0o555) } else { Spec::text("") }))
+        let (pid, name) = vfs_server::proc_root_pid_from(cursor as u32)?;
+        let sp = pid_dir_spec(&name);
+        Some((pid as u64 + 1, name, sp))
     }
     fn entries_from(&self, cursor: u64, max: usize, out: &mut alloc::vec::Vec<(u64, alloc::vec::Vec<u8>, Spec)>) {
-        let mut cur = cursor;
-        if cur < LEGACY {
-            let mut pids = alloc::vec::Vec::new();
-            vfs_server::proc_root_pids_from(cur as u32, max, &mut pids);
-            for (pid, name) in pids { let sp = pid_dir_spec(&name); cur = pid as u64 + 1; out.push((cur, name, sp)); }
-            if out.len() >= max { return; }
-            cur = LEGACY;
-        }
-        while out.len() < max { match self.entry_from(cur) { Some(e) => { cur = e.0; out.push(e); } None => break } }
+        let mut pids = alloc::vec::Vec::new();
+        vfs_server::proc_root_pids_from(cursor as u32, max, &mut pids);
+        for (pid, name) in pids { let sp = pid_dir_spec(&name); out.push((pid as u64 + 1, name, sp)); }
     }
-    fn ino_of(&self, name: &[u8]) -> u64 {
-        if name.first().map_or(false, |c| c.is_ascii_digit()) { vfs_server::proc_path_ino(&path_of(name)) } else { vfs_server::proc_ramfs_ino(&path_of(name)) }
-    }
+    fn ino_of(&self, name: &[u8]) -> u64 { vfs_server::proc_path_ino(&path_of(name)) }
+    fn token(&self, name: &[u8]) -> u64 { if vfs_server::PID_DIRS_ON_SYNTH { vfs_server::proc_family_token(name, None) } else { 0 } }
 }
 
 fn errno(e: i32) -> fscore::errno::Errno { fscore::errno::Errno(-e) }
@@ -145,10 +149,19 @@ fn build_sys(fs: &Synth) {
     for path in vfs_server::proc_sys_files() {
         let rem: alloc::vec::Vec<u8> = { let mut v = alloc::vec::Vec::with_capacity(path.len() + 1); v.push(b'/'); v.extend_from_slice(path.as_bytes()); v };
         let rem2 = rem.clone();
+        let rem2g = rem.clone();
         let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_sys_show(&rem, cx.pid, o); });
         let store: fscore::synth::Store = Arc::new(move |d: &[u8], cx: &fscore::types::Cx| vfs_server::proc_sys_store(&rem2, cx.pid, d).map_err(errno));
         let mut sp = Spec::attr_cx_rw(show, store);
         if let fscore::synth::Kind::AttrCx { size, .. } = &mut sp.kind { *size = 0; }
+        // Writers depend on the caller's namespaces (netns owner, own userns owner), which the generic owner/mode check cannot
+        // express: the open gate applies the same rule as the store (`proc_sys_may_write`); the mode stays Linux's 0644.
+        let rem3 = rem2g.clone();
+        let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
+            fscore::types::Access::Open(fl) if fl & 3 != 0 && !vfs_server::proc_sys_may_write(&rem3, cx.pid) => Err(errno(-13)),
+            _ => Ok(0),
+        });
+        sp = sp.gated(gate).gate_decides_write();
         let _ = fs.add_path(&path, sp);
     }
 }
@@ -158,7 +171,12 @@ static MOUNT: Mutex<Option<Mnt>> = Mutex::new(None);
 
 fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
     match fscore::serve::get(port) {
-        Some(sv) => sv.handle(&vfs_server::FSCORE_HOST, msg, caller),
+        Some(sv) => {
+            let mut r = sv.handle(&vfs_server::FSCORE_HOST, msg, caller);
+            // A dead process directory is ENOENT (Linux holds the struct pid), not ESTALE.
+            if i64::from_le_bytes(r.data[0..8].try_into().unwrap_or([0; 8])) == -116 { r.data[0..8].copy_from_slice(&(-2i64 as u64).to_le_bytes()); }
+            r
+        }
         None => { let mut m = Message::empty(); m.data[0..8].copy_from_slice(&(-5i64 as u64).to_le_bytes()); m }
     }
 }
@@ -168,11 +186,18 @@ fn copy(dst: *mut u8, src: *const u8, len: usize) -> usize {
     unsafe { sched::uaccess::copy_raw(dst, src, len) }
 }
 
-/// The reading task, for reads that reach the synth tree without a request context.
+/// The reading task with its real credentials (fsuid/fsgid, groups, effective capabilities), for reads that reach the synth
+/// tree without a request context. Gates decide from `pid` through the scheduler; the rest is honest for callbacks that look.
 fn caller_cx() -> fscore::types::Cx {
     let pid = sched::current_pid() as u32;
-    fscore::types::Cx { pid, caps: u64::MAX, ..fscore::types::Cx::default() }
+    let c = vfs_server::cred_of(pid);
+    let mut cx = fscore::types::Cx { pid, fsuid: c.euid, fsgid: c.egid, caps: c.caps, ..fscore::types::Cx::default() };
+    cx.set_groups(&c.groups[..(c.ngroups as usize).min(c.groups.len())]);
+    cx
 }
+
+/// Only the pid of the reading task (link targets look at nothing else).
+fn caller_pid_cx() -> fscore::types::Cx { fscore::types::Cx { pid: sched::current_pid() as u32, ..fscore::types::Cx::default() } }
 
 fn build(fs: &Synth) {
     let _ = fs.add_ino(fscore::synth::ROOT, b"sys", Spec::dir(0o555), vfs_server::proc_ramfs_ino(b"/proc/sys"));
@@ -198,6 +223,12 @@ fn build(fs: &Synth) {
         };
         let _ = fs.add_path(core::str::from_utf8(n).unwrap_or(""), spec);
     }
+    // The names that still answer through the VFS intercepts: static placeholders (right type and number, so getdents and stat
+    // agree), built once; lookups of them never reach this tree (the claim is false), so the placeholder text is never read.
+    for (n, dir) in vfs_server::proc_root_legacy_all(&root_owned) {
+        let spec = if dir { Spec::dir(0o555) } else { Spec::text("") };
+        let _ = fs.add_ino(fscore::synth::ROOT, n, spec, vfs_server::proc_ramfs_ino(&path_of(n)));
+    }
 }
 
 /// Mount the partial /proc. Idempotent; 0 or -errno. Does nothing when `procfs.synth=0`.
@@ -207,10 +238,17 @@ pub fn mount() -> isize {
     if g.is_some() { return 0; }
     let fs = Synth::with_copy("proc", copy, copy);
     fs.set_caller(caller_cx);
+    fs.set_caller_pid(caller_pid_cx);
     fs.set_magic(0x9fa0); // PROC_SUPER_MAGIC: one proc superblock to userspace
     build(&fs);
     let Some(p) = port::create(0) else { return -12 };
     let sv = fscore::serve::Serve::new(fs, "/proc");
+    // A directory fd opened through `/proc/self` records `/proc/<tgid>`, not the spelling: it must name the same process
+    // after fork or when passed to another one.
+    sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);
+    sv.strict_samedir.store(true, core::sync::atomic::Ordering::Relaxed);
+    sv.lean_read.store(true, core::sync::atomic::Ordering::Relaxed);
+    sv.walk_memo_ns.store(20_000_000, core::sync::atomic::Ordering::Relaxed);
     fscore::serve::register(p, sv);
     port::register_kernel_handler(p, dispatch);
     if !vfs_server::register_partial_mount("/proc", p, "proc", claim) { return -22; }

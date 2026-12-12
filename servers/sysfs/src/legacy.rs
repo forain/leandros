@@ -48,7 +48,7 @@ pub fn node(path: &str) -> Option<Spec> {
     });
     let writable = sysclass::is_writable(p);
     let video = sysclass::is_video_writable(p);
-    if !writable && !video { return Some(Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0 }); }
+    if !writable && !video { return Some(Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false }); }
     let pw: Vec<u8> = p.to_vec();
     let store: Store = Arc::new(move |data: &[u8], cx: &Cx| {
         if !sysclass::write_allowed(cx.userns == 0 && cx.caps & (1u64 << 1) != 0, /* CAP_DAC_OVERRIDE */ cx.fsgid, &cx.groups, writable, video) { return Err(EACCES); }
@@ -57,7 +57,7 @@ pub fn node(path: &str) -> Option<Spec> {
         if r < 0 { Err(Errno((-r) as i32)) } else { Ok(data.len()) }
     });
     Some(Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 },
-                mode: if video { 0o664 } else { 0o644 }, uid: 0, gid: if video { sysclass::VIDEO_GID } else { 0 } })
+                mode: if video { 0o664 } else { 0o644 }, uid: 0, gid: if video { sysclass::VIDEO_GID } else { 0 }, gate: None, gate_wr: false })
 }
 
 /// The `idx`-th raw entry name of directory `path`.
