@@ -1320,7 +1320,11 @@ impl Serve {
         // Truncating drops set-id bits (like any write) before the data goes.
         if trunc { if let Err(e) = self.kill_priv(host, node.ino, lc.cred(), lc.cx()) { return erv(e); } }
        
-        let (fh, ofl) = match self.fs.open(Ino(node.ino), flags as u32, lc.cx()) { Ok(x) => x, Err(e) => return erv(e) };
+        let fast = if dir { self.fs.open_dir_fast(Ino(node.ino)) } else { None };
+        let (fh, ofl) = match fast {
+            Some(x) => x,
+            None => match self.fs.open(Ino(node.ino), flags as u32, lc.cx()) { Ok(x) => x, Err(e) => return erv(e) },
+        };
         if trunc {
             if self.fs.atomic_trunc() { self.drop_inode(node.ino); }
             else {
@@ -1361,9 +1365,15 @@ impl Serve {
         impl DirSink for Sink {
             // the smallest record (1-byte name) is 24 bytes
             fn room(&self) -> usize { self.cap.saturating_sub(self.out.len()) / 24 }
+            fn blob(&mut self, recs: &[u8], last: u64) -> bool {
+                if self.out.len() + recs.len() > self.cap { return false; }
+                self.out.reserve_exact(recs.len());
+                self.out.extend_from_slice(recs); self.next = last; true
+            }
             fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, next: u64, _p: Option<Entry>) -> bool {
                 let reclen = (19 + name.len() + 1 + 7) & !7;
                 if self.out.len() + reclen > self.cap { self.refused = true; return false; }
+                if self.out.capacity() == 0 { self.out.reserve(self.cap.min(4096)); }
                 let s = self.out.len();
                 self.out.resize(s + reclen, 0);
                 self.out[s..s + 8].copy_from_slice(&ino.0.to_le_bytes());
@@ -1375,7 +1385,7 @@ impl Serve {
                 true
             }
         }
-        let mut sink = Sink { out: Vec::with_capacity(count.min(1 << 16)), cap: count, next: pos, refused: false };
+        let mut sink = Sink { out: Vec::new(), cap: count, next: pos, refused: false };
         if let Err(e) = self.fs.readdir(Ino(ino), pos, false, &mut sink) { return er(e); }
         if sink.out.is_empty() && sink.refused { return er(EINVAL); }
         if !host.put(buf, &sink.out) { return er(Errno(14)); }

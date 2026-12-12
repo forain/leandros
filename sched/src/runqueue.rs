@@ -266,6 +266,10 @@ pub struct RunQueue {
     pub rtq: crate::rtq::RtQueue,
 }
 
+/// Bumped whenever a task enters or leaves the task table (or a thread is promoted to group leader): a cache of a
+/// thread listing (`/proc/<pid>/task`) is valid while it is unchanged.
+pub static TASK_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
 impl RunQueue {
     pub const fn new() -> Self {
         Self {
@@ -430,6 +434,7 @@ impl RunQueue {
         // do under this lock: the table is only ever written from here
         // and from `remove`, both of which hold it.
         crate::pid_tgid_insert(task.pid, task.tgid);
+        TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
         let pid = task.pid;
         if task.pid == task.tgid { self.nproc += 1; }
         // A task created inside a frozen cgroup is born frozen (Linux
@@ -1793,6 +1798,7 @@ impl RunQueue {
             drop(g);
         }
         if let Some(task) = t.as_ref() {
+            TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
             self.len = self.len.saturating_sub(1);
             if task.pid == task.tgid { self.nproc = self.nproc.saturating_sub(1); }
             self.occupied[idx / 64] &= !(1u64 << (idx % 64));

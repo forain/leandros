@@ -95,6 +95,19 @@ impl Spec {
     pub fn with_mode(mut self, mode: u32) -> Spec { self.mode = mode; self }
 }
 
+/// One listed child of a provider directory (see [`DirProvider::dir_ents`]).
+pub struct DirEnt {
+    /// Cursor of the entry after this one.
+    pub next: u64,
+    pub name: alloc::borrow::Cow<'static, [u8]>,
+    /// None: the child is already interned with this same `tok` and the provider says it is unchanged (no spec is built).
+    pub spec: Option<Spec>,
+    /// Identity token (see [`DirProvider::token`]).
+    pub tok: u64,
+    /// Wanted inode number (see [`DirProvider::ino_of`]); 0 when the child is already interned or the tree may allocate.
+    pub ino: u64,
+}
+
 /// Children of a directory that a registry owns. Callbacks must not re-enter the `Synth`.
 pub trait DirProvider: Send + Sync {
     /// The child called `name`, or None.
@@ -120,6 +133,27 @@ pub trait DirProvider: Send + Sync {
     fn entries_from(&self, mut cursor: u64, max: usize, out: &mut Vec<(u64, Vec<u8>, Spec)>) {
         while out.len() < max { match self.entry_from(cursor) { Some(e) => { cursor = e.0; out.push(e); } None => break } }
     }
+    /// Liveness, token and owner of the child directory `name` in one call: true when the interned node (token `tok`, owner
+    /// `uid:gid`) is exactly what `lookup` would build again, so a revalidation may skip `lookup`. None (default): unknown.
+    fn fresh(&self, _name: &[u8], _tok: u64, _uid: u32, _gid: u32) -> Option<bool> { None }
+    /// A key naming the state of the listing as seen by the current reader (the same key = the same names, order and cursors):
+    /// a complete listing is cached with the node and replayed while the key is unchanged, without asking the provider again.
+    /// None (default): never cached. The key must be read before the listing pass it guards.
+    fn listing_key(&self) -> Option<u64> { None }
+    /// Batched listing: up to `max` entries from `cursor` with their token and wanted inode number, so a registry computes
+    /// per-member facts once per batch (one task-table snapshot) instead of once per entry. `known(name)` is the token of the
+    /// live interned child `name` (None: not interned or retired): a provider may answer `spec: None` for a child whose token
+    /// is unchanged, and has no need of `ino` for a known one. The default loops over [`DirProvider::entries_from`].
+    fn dir_ents(&self, cursor: u64, max: usize, known: &dyn Fn(&[u8]) -> Option<u64>, out: &mut Vec<DirEnt>) {
+        let mut batch: Vec<(u64, Vec<u8>, Spec)> = Vec::new();
+        self.entries_from(cursor, max, &mut batch);
+        for (next, name, spec) in batch {
+            let k = known(&name);
+            let ino = if k.is_some() { 0 } else { self.ino_of(&name) };
+            let tok = self.token(&name);
+            out.push(DirEnt { next, name: alloc::borrow::Cow::Owned(name), spec: Some(spec), tok, ino });
+        }
+    }
 }
 
 struct Kids {
@@ -128,9 +162,12 @@ struct Kids {
     next_seq: u64,
     ndirs: u32,
     dyn_ids: BTreeMap<Vec<u8>, u64>,
+    /// Full listing of a provider with a static child set ([`DirProvider::static_listing`]), cached after one complete pass:
+    /// (name, inode, kind) in cursor order. Dropped when the directory is renewed or retired.
+    listing: Option<Arc<(u64, Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)>, Vec<u8>)>>,
 }
 impl Kids {
-    fn new() -> Kids { Kids { by_name: BTreeMap::new(), by_seq: BTreeMap::new(), next_seq: 1, ndirs: 0, dyn_ids: BTreeMap::new() } }
+    fn new() -> Kids { Kids { by_name: BTreeMap::new(), by_seq: BTreeMap::new(), next_seq: 1, ndirs: 0, dyn_ids: BTreeMap::new(), listing: None } }
 }
 
 struct Node {
@@ -421,6 +458,7 @@ impl Synth {
         if let Some(ino) = st.nodes.get(&dir).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(name)).copied() {
             let renewed = is_dir && st.nodes.get(&ino).map_or(false, |n| n.tok != tok && !n.dead);
             if renewed { Self::retire_dyn(st, ino); }
+            if let Some(k) = st.nodes.get_mut(&ino).and_then(|n| n.kids.as_mut()) { if renewed || !is_dir { k.listing = None; } }
             if let Some(n) = st.nodes.get_mut(&ino) {
                 n.tok = tok;
                 n.dead = false;
@@ -438,27 +476,29 @@ impl Synth {
     }
 
     /// Refresh a provider-made node from its provider (ESTALE when it vanished).
-    fn revalidate(&self, ino: u64) -> R<()> { self.revalidate_ev(ino, false) }
+    fn revalidate(&self, ino: u64) -> R<()> { self.revalidate_ev(ino, false).map(|_| ()) }
 
     /// A vanished node is never dropped (inode numbers are never reused): it is retired with a generation bump.
-    fn revalidate_ev(&self, ino: u64, _forget: bool) -> R<()> {
+    /// Ok(true): the node was found current without a rebuild and is a directory with no gate (an open of it needs nothing else).
+    fn revalidate_ev(&self, ino: u64, _forget: bool) -> R<bool> {
         // Names are short: copied to the stack for the common cheap check, to the heap only when the spec must be rebuilt.
         let mut nb = [0u8; 32];
-        let (parent, name, p, otok, plain) = {
+        let (parent, name, p, otok, plain, is_dir, ouid, ogid) = {
             let st = self.st.lock();
             let n = st.nodes.get(&ino).ok_or(ESTALE)?;
-            if !n.dynamic { return Ok(()); }
-            let plain = n.spec.gate.is_none() && !n.dead && !matches!(n.spec.kind, Kind::Dir(_)) && n.name.len() <= nb.len();
+            if !n.dynamic { return Ok(false); }
+            let plain = n.spec.gate.is_none() && !n.dead && n.name.len() <= nb.len();
             if plain { nb[..n.name.len()].copy_from_slice(&n.name); }
-            (n.parent, if plain { Vec::new() } else { n.name.clone() }, Self::provider(&st, n.parent), n.tok, if plain { n.name.len() } else { 0 })
+            (n.parent, if plain { Vec::new() } else { n.name.clone() }, Self::provider(&st, n.parent), n.tok, if plain { n.name.len() } else { 0 }, matches!(n.spec.kind, Kind::Dir(_)), n.spec.uid, n.spec.gid)
         };
         let p = p.ok_or(ESTALE)?;
         let name = if plain != 0 {
-            if p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok { return Ok(()); }
+            if is_dir { if p.fresh(&nb[..plain], otok, ouid, ogid) == Some(true) { return Ok(true); } }
+            else if p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok { return Ok(false); }
             nb[..plain].to_vec()
         } else { name };
         match p.lookup(&name) {
-            Some(spec) => { let tok = p.token(&name); let want = 0; /* the node exists: its dyn_ids entry names it, the number is never recomputed */ let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok, want); } Ok(()) }
+            Some(spec) => { let tok = p.token(&name); let want = 0; /* the node exists: its dyn_ids entry names it, the number is never recomputed */ let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok, want); } Ok(false) }
             None => {
                 let mut st = self.st.lock();
                 Self::retire_dyn(&mut st, ino);
@@ -474,6 +514,7 @@ impl Synth {
         while let Some(i) = stack.pop() {
             if let Some(n) = st.nodes.get_mut(&i) {
                 if !n.dead { n.gen += 1; n.dead = true; }
+                if let Some(k) = n.kids.as_mut() { k.listing = None; }
                 if let Some(k) = &n.kids { stack.extend(k.dyn_ids.values().copied()); }
             }
         }
@@ -579,9 +620,24 @@ impl InodeOps for Synth {
     }
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
         // A provider-made directory that vanished (or was replaced by another object under the same name) lists nothing.
-        self.revalidate(dir.0)?;
+        // One lock for the provider, the cached listing and whether the node has static children.
+        let (prov, lst, has_static) = {
+            let st = self.st.lock();
+            let n = st.nodes.get(&dir.0);
+            (Self::provider(&st, dir.0), n.and_then(|n| n.kids.as_ref()).and_then(|k| k.listing.clone()), n.and_then(|n| n.kids.as_ref()).map_or(false, |k| !k.by_seq.is_empty()))
+        };
+        let lkey = prov.as_ref().and_then(|p| p.listing_key());
+        let lst = lst.filter(|l| Some(l.0) == lkey);
+        // At the end of a cached complete listing (its key names the task table generation, so the directory is still alive and
+        // the same object): nothing more to list, no revalidation needed.
+        if cookie > DYN_COOKIE {
+            if let Some(l) = &lst { if l.1.last().map_or(false, |e| e.3 <= cookie - DYN_COOKIE) { return Ok(()); } }
+        }
+        // A key-matching cached listing of a directory with no static children already proves the directory is alive and the same
+        // object (the key moves with the task table generation), so the revalidation is skipped for the replay.
+        if !(lst.is_some() && !has_static) { self.revalidate(dir.0)?; }
         // Static children, by creation order. The lock is dropped between entries only for providers.
-        if cookie < DYN_COOKIE {
+        if cookie < DYN_COOKIE && (has_static || prov.is_none()) {
             let st = self.st.lock();
             let d = st.nodes.get(&dir.0).ok_or(ESTALE)?;
             let k = d.kids.as_ref().ok_or(ENOTDIR)?;
@@ -593,26 +649,57 @@ impl InodeOps for Synth {
                 } else if !sink.push(&n.name, Ino(ino), Self::dirkind_of(&st, ino)?, seq, None) { return Ok(()); }
             }
         }
-        let p = match Self::provider(&self.st.lock(), dir.0) { Some(p) => p, None => return Ok(()) };
+        let p = match prov { Some(p) => p, None => return Ok(()) };
         let mut cur = cookie.saturating_sub(DYN_COOKIE);
-        let mut batch: Vec<(u64, Vec<u8>, Spec)> = Vec::new();
+        if let Some(l) = lst {
+            // A complete listing cached with the node: replayed with no provider call (the revalidation above already proved
+            // the directory is alive and the same object).
+            if !plus && cur == 0 && sink.blob(&l.2, DYN_COOKIE + l.1.last().map_or(0, |e| e.3)) { return Ok(()); }
+            let st = self.st.lock();
+            for (name, ino, kind, next) in l.1.iter().filter(|e| e.3 > cur) {
+                let c = DYN_COOKIE + *next;
+                if plus {
+                    let e = self.entry_of(&st, *ino)?;
+                    if !sink.push(name, Ino(*ino), DirKind::from_mode(e.attr.mode), c, Some(e)) { return Ok(()); }
+                } else if !sink.push(name, Ino(*ino), *kind, c, None) { return Ok(()); }
+            }
+            return Ok(());
+        }
+        let mut acc: Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)> = Vec::new();
+        let mut record = lkey.is_some() && cur == 0;
+        let mut batch: Vec<DirEnt> = Vec::new();
         loop {
             batch.clear();
-            p.entries_from(cur, 64, &mut batch);
+            {
+                let st = self.st.lock();
+                let kids = st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref());
+                let known = |name: &[u8]| -> Option<u64> {
+                    let ino = *kids?.dyn_ids.get(name)?;
+                    let n = st.nodes.get(&ino)?;
+                    if n.dead { None } else { Some(n.tok) }
+                };
+                p.dir_ents(cur, 64, &known, &mut batch);
+            }
             if batch.is_empty() { break; }
-            // The wanted inode number only matters for a name not interned yet: skip its path hash for the known ones.
-            let known: Vec<bool> = { let st = self.st.lock(); batch.iter().map(|(_, name, _)| st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).map_or(false, |k| k.dyn_ids.contains_key(name.as_slice()))).collect() };
-            let metas: Vec<(u64, u64)> = batch.iter().zip(known).map(|((_, name, _), k)| (p.token(name), if k { 0 } else { p.ino_of(name) })).collect();
             let mut st = self.st.lock();
             if !st.nodes.contains_key(&dir.0) { return Err(ESTALE); }
-            for ((next, name, spec), (tok, want)) in batch.drain(..).zip(metas) {
-                let ino = Self::intern(&mut st, dir.0, &name, spec, tok, want);
+            for DirEnt { next, name, spec, tok, ino: want } in batch.drain(..) {
                 cur = next;
+                let ino = match spec {
+                    Some(spec) => Self::intern(&mut st, dir.0, &name, spec, tok, want),
+                    None => match st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(&*name)).copied() { Some(i) => i, None => { record = false; continue } },
+                };
+                let kind = Self::dirkind_of(&st, ino)?;
+                if record { acc.push((name.clone(), ino, kind, cur)); }
                 if plus {
                     let e = self.entry_of(&st, ino)?;
                     if !sink.push(&name, Ino(ino), DirKind::from_mode(e.attr.mode), DYN_COOKIE + cur, Some(e)) { return Ok(()); }
-                } else if !sink.push(&name, Ino(ino), Self::dirkind_of(&st, ino)?, DYN_COOKIE + cur, None) { return Ok(()); }
+                } else if !sink.push(&name, Ino(ino), kind, DYN_COOKIE + cur, None) { return Ok(()); }
             }
+        }
+        if record && !acc.is_empty() {
+            let mut st = self.st.lock();
+            if let (Some(key), Some(k)) = (lkey, st.nodes.get_mut(&dir.0).and_then(|n| n.kids.as_mut())) { { let mut blob = Vec::new(); for (name, ino, kind, next) in acc.iter() { let rl = (19 + name.len() + 1 + 7) & !7; blob.extend_from_slice(&ino.to_le_bytes()); blob.extend_from_slice(&(DYN_COOKIE + *next).to_le_bytes()); blob.extend_from_slice(&(rl as u16).to_le_bytes()); blob.push(*kind as u8); blob.extend_from_slice(name); blob.resize(blob.len() + (rl - 19 - name.len()), 0); } k.listing = Some(Arc::new((key, acc, blob))); } }
         }
         Ok(())
     }
@@ -633,8 +720,12 @@ impl InodeOps for Synth {
 }
 
 impl FileOps for Synth {
+    fn open_dir_fast(&self, ino: Ino) -> Option<(Fh, OpenFlags)> {
+        match self.revalidate_ev(ino.0, false) { Ok(true) => Some((Fh(0), OpenFlags::default())), _ => None }
+    }
     fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> {
-        self.revalidate(ino.0)?;
+        // A provider directory found current by the revalidation (no gate) needs nothing else: one lock fewer per directory open.
+        if self.revalidate_ev(ino.0, false)? { return Ok((Fh(0), OpenFlags::default())); }
         // The gate runs outside the lock; its token lives in the handle.
         let mut st = self.st.lock();
         let gate = st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.gate.clone();
@@ -658,7 +749,7 @@ impl FileOps for Synth {
         let fh = st.handles.insert(Handle { snap: empty_snap(), have: false, seen, wr, tok });
         Ok((Fh(fh), OpenFlags(OpenFlags::DIRECT_IO)))
     }
-    fn release(&self, _ino: Ino, fh: Fh) { self.st.lock().handles.remove(&fh.0); }
+    fn release(&self, _ino: Ino, fh: Fh) { if fh.0 != 0 { self.st.lock().handles.remove(&fh.0); } }
     fn flush(&self, _ino: Ino, _fh: Fh) -> R<()> { Ok(()) }
     fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { Ok(()) }
     fn poll(&self, ino: Ino, fh: Fh, ev: u32) -> R<u32> {
@@ -721,3 +812,4 @@ impl FileOps for Synth {
 
 
 impl AddressSpaceOps for Synth {}
+

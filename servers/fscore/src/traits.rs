@@ -110,6 +110,9 @@ pub trait InodeOps {
 
 pub trait FileOps {
     fn open(&self, _ino: Ino, _flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> { Ok(Default::default()) }
+    /// Open of directory `ino` that needs neither the caller's credentials nor a handle (no gate): `Some` skips building the `Cx`.
+    /// `None`: take the regular `open`.
+    fn open_dir_fast(&self, _ino: Ino) -> Option<(Fh, OpenFlags)> { None }
     /// close(2) of a descriptor (Linux `->flush`): write back and report the error to the closer.
     /// Dirty pages stay dirty when it fails. Default: nothing to flush.
     fn flush(&self, _ino: Ino, _fh: Fh) -> R<()> { Ok(()) }

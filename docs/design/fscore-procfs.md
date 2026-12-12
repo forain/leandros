@@ -202,7 +202,76 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   (about 2.3k cycles of ~19k): the remaining non-generator cost is spread thin (credentials for the open, 2 pid resolutions
   (`revalidate` + snapshot), snapshot Vec + Arc, the OFile path, add_file). The next step would be an Fs-level token that carries the
   resolved tid from open to read, and a lazy credential for the open of a world-readable memoised path.
-* **Pid/task directory claim** (`vfs_server::PID_DIRS_ON_SYNTH`) stays OFF: not retried (budget went to the open path above).
+* **Pid/task directory claim** stays OFF (lane procdirs, retried): now the runtime knob `procfs.piddirs=1` (`vfs_server::pid_dirs_on_synth`,
+  default off, kept so the code is testable: proc/procps/procdirfd suites pass with it on, x86).
+  Generic pieces landed in `fscore::synth` and benefit any provider directory:
+  * `DirProvider::dir_ents(cursor, max, known, out)`: batched listing; the provider resolves the task once per batch, hands back the
+    token and wanted inode number with each entry, and answers `spec: None` for a child already interned with the same token (no
+    `Spec`/closure allocation, no per-entry `lookup`, `ino_of` or `token`). `PROC_PID_ENTRIES` names are `Cow::Borrowed` (no allocation).
+  * `DirProvider::listing_key()`: a complete listing is cached on the node and replayed with no provider call while the key holds
+    (`/proc/<pid>`: static table; `/proc/<pid>/task`: `sched::task_gen()` (bumped at task enqueue/remove and leader promotion) x reader pid ns).
+  * `DirProvider::fresh(name, tok, uid, gid)`: revalidation of a child *directory* in one call (`sched::cred::proc_fresh`: one task-table
+    lock for liveness, start token and dump owner) instead of rebuilding its spec.
+  Profile (x86 KVM, rdtsc, cycles): before, per `getdents /proc/<pid>` 12.5k ns = 25 entries x (family lookup + owner + token +
+    `ino_of` path hash + 2 Arcs + name Vec); after the batch 7.5k; readdir body 8.3k cyc (revalidate 2.2k, provider 2.7k x 1.5 calls, intern/push 3.2k);
+    with the listing cache a replay is ~1.7k cyc incl. a 0.85k revalidation. Remaining gap is per-call overhead of a claimed path (claim predicate:
+    pid parse + 2 locks, walk memo, dispatch, revalidation) x 4 syscalls per bench iteration, about +0.2 us each (stat /proc/<pid> 0.9 -> 1.1 us).
+  Result (ns/op, x86 KVM, 20000 iterations, median of 3; aarch64 TCG 5000 iterations, noisy host):
+
+| row | x86 synth default | x86 piddirs=1 | x86 legacy (synth=0) | a64 synth default | a64 piddirs=1 | a64 legacy |
+|---|---|---|---|---|---|---|
+| getdents /proc/<pid> | 2741 | 4101 | 2739 | 65.2 us | 110 us | 57.0 us |
+| getdents /proc/<pid>/task | 3569 | 3905 | 3592 | 86.5 us | 109 us | 80.6 us |
+| stat /proc/<pid> | 913 | 1044 | 893 | 21.1 us | 27.3 us | 20.4 us |
+| open+read /proc/self/status | 4327 | 4371 | 3806 | 109.6 us | 109.6 us | 94.5 us |
+| open+read /proc/<pid>/stat | 4587 | 4607 | 4059 | 114.1 us | 110.8 us | 93.8 us |
+| open+read /proc/self/cmdline | 3035 | 3031 | 3043 | - | - | - |
+| readlink /proc/self/fd/0 | 847 | 841 | 849 | - | - | - |
+| stat /proc/self | 1021 | 1145 | 993 | 42.6 us | 26.4 us | 21.0 us |
+
+  The gate (every row <= `procfs.synth=0`) is not met: piddirs=1 is ~1.5x on `getdents /proc/<pid>`, still 10 % on the task directory, and the
+  x86 status/stat gap (+13 %, see above) is untouched. So the claim, the dump owner + start token on pid dirs, the `fd/`/`fdinfo/` families and
+  deleting the legacy arms stay undone; `pid_reuse_dirfd` still SKIPs (`reuse clone3`: the test cannot force the pid number back). The next
+  step is to cut the per-call cost of a claimed path (cache the claim decision per (pid, TASK_GEN); a combined claim+revalidate lock) rather than
+  the listing.
+* **Pid/task directory claim, round 2 (lane procdirs2)**: still OFF. Changes (all generic or tied to `task_gen`):
+  * `vfs_server::proc_vname_pid` / `proc_task_tid` resolve through a 4-entry lock-free (seqlock) memo keyed by (`sched::task_gen()`,
+    caller pid, name): the claim predicate, walk and revalidation each resolved the same name (pid parse + `pidns_of` lock + `from_v`
+    lock + `proc_exists` lock) up to 3x per syscall. `TASK_GEN` now also moves when a zombie is reaped (`wait_reported`), an exit
+    record is inserted or consumed, so a cached "alive" / "gone" never outlives `waitpid` (proctest `zombie` caught the first cut).
+  * Provider listings are cached with a pre-encoded `linux_dirent64` blob (`DirSink::blob`, taken by `Serve::getdents`): a replay is
+    one copy instead of 25 `push`es (rep 1.5k -> 0.13k cycles). A `getdents` at the end of a key-matching cached listing returns at
+    once, and a key-matching replay of a directory with no static children skips `revalidate` (the key carries `task_gen`, which proves
+    the directory is alive and the same object). `/proc/<pid>` now keys its listing on `task_gen` too.
+  * Profile (x86 KVM, rdtsc, cycles per bench iteration of `getdents /proc/<pid>`, 2 getdents calls): readdir body 3.4k -> 1.2k; remaining
+    per iteration: Serve getdents shell (2 `files` locks + 4 KiB `Vec` alloc) ~0.5k, revalidation at open ~0.6k, open/close of the handle.
+  * Result (ns/op, 20000 iterations median of 3; a64: 5000 iterations on TCG, one QEMU at a time, noisy):
+
+| row | x86 piddirs=1 | x86 legacy | a64 piddirs=1 | a64 legacy |
+|---|---|---|---|---|
+| open+read /proc/self/status | 4215 | 3826 | 83.5 us | 86.7 us |
+| open+read /proc/<pid>/stat | 4303 | 4100 | 75.1 us | 92.4 us |
+| getdents /proc/self/fd | 2502 | 2626 | 44.3 us | 46.7 us |
+| getdents /proc/<pid>/task | 3116 | 3449 | 71.3 us | 76.7 us |
+| stat /proc/<pid> | 992 | 926 | 23.2 us | 20.1 us |
+| getdents /proc/<pid> | 3199 | 2574 | 69.2 us | 59.8 us |
+| readlink /proc/self/fd/0 | 887 | 888 | 19.2 us | 18.2 us |
+| stat /proc/self | 1104 | 1033 | 25.0 us | 23.2 us |
+| open+read /proc/self/cmdline | 2853 | 2831 | 64.6 us | 66.2 us |
+
+  Gate still not met (`getdents /proc/<pid>` +25 % x86, +16 % a64; `stat /proc/<pid>` +7 % / +15 %; x86 status/stat +10 % / +5 % from the
+  non-claim path), so the claim stays behind `procfs.piddirs=1`, the owner/start-token dump, `fd/` + `fdinfo/` and deleting the legacy arms
+  are not done. Next step: a per-open fast path for claimed directories (open + close of a Synth dir handle without `files` lock round
+  trips and with the revalidation folded into the walk), then the same lazy-credential treatment as f2fshot for the synth open.
+* **Pid/task directory claim, round 3 (lane procdirs3)**: still OFF. `Fs::open_dir_fast` (provider directory with no gate: no `Cx`
+  built, no handle, `Synth::revalidate_ev` reports "plain current dir" from its single lock), `Synth::release` skips fh 0, the
+  `Serve::getdents` buffer grows lazily (was `count`-sized), `cred::proc_fresh` looks the task up once. `proctest bench` gained
+  `open+close /proc/<pid>` and `lseek+getdents held /proc/<pid>` rows. x86 KVM, 20000 iterations, min of 5 boots (ns, piddirs=1 / legacy):
+  getdents /proc/<pid> 2724 / 2496 (+9 %), open+close 1511 / 1310 (+15 %), held-fd getdents 1034 / 1023 (+1 %), task 2795 / 3244 (-14 %),
+  status 3781 / 3792, stat 3911 / 3911, stat /proc/<pid> 998 / 997, cmdline 2711 / 2680, fd 2332 / 2340. a64 TCG (5000 it, min of 3,
+  us): getdents pid 56.4 / 52.4 (+8 %), task 59.7 / 69.1 (-14 %), open+close 33.1 / 31.6, stat pid 19.0 / 19.9, status 74.4 / 75.1,
+  stat 69.3 / 74.3. Experiment: dropping the revalidation from the open takes open+close to +3 %, so the remaining gap is the
+  `RUN_QUEUE` lock in `proc_fresh` (owner uid/gid and start token cannot be proven by `task_gen` alone: setuid/dumpable do not move it).
 * **`Serve::strict_samedir` review**: it only matters when `host.strict_links()` (a task in a mount namespace; the namespace walker
   re-resolves links textually) and is set on the /proc Serve only. It allows exactly the links whose target text is one plain name
   (no `/`, not `.`/`..`): `/proc/self` -> `<tgid>`. `thread-self` (`<tgid>/task/<tid>`) and anything absolute still fail closed. The

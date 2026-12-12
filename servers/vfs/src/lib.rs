@@ -2765,10 +2765,13 @@ fn proc_open_on_synth(path: &[u8], flags: u32) -> bool {
 /// Which remainders (`/name`, relative to `/proc`) the synth mount claims: the root, `/sys/**`, the global names, `self` and
 /// `thread-self` (links the Serve walk follows), `<pid>[/task/<tid>]/<moved file>` of a live process and
 /// `self/<moved file>`, `thread-self/<moved file>` (the walk follows the link; the reader is live, so no liveness test).
-/// Whether `/proc/<pid>`, `task` and `task/<tid>` are claimed by the synth tree. OFF: measured on x86 KVM the synth listing of these
-/// directories is 3-4x slower than the legacy one (getdents /proc/<pid> 12.6 us vs 2.7 us) because every entry costs several
-/// task-table lookups; the gate is "no moved path slower than `procfs.synth=0`". Turn on with the batched provider (DirEnt) lands.
-pub const PID_DIRS_ON_SYNTH: bool = false;
+/// Whether `/proc/<pid>`, `task` and `task/<tid>` are claimed by the synth tree. OFF by default: the gate is "no moved path slower than
+/// `procfs.synth=0`" and, even with the batched provider listing (`DirProvider::dir_ents`), the cached listings and the fused
+/// revalidation, getdents /proc/<pid> stays ~1.5x the legacy cost on x86 KVM (docs/design/fscore-procfs.md, lane procdirs).
+/// `procfs.piddirs=1` on the kernel command line turns it on (tests, benchmarks).
+static PID_DIRS: atomic::AtomicBool = atomic::AtomicBool::new(false);
+pub fn set_pid_dirs_on_synth(on: bool) { PID_DIRS.store(on, atomic::Ordering::Relaxed); }
+#[inline] pub fn pid_dirs_on_synth() -> bool { PID_DIRS.load(atomic::Ordering::Relaxed) }
 
 pub fn proc_claim(rem: &[u8]) -> bool {
     if rem.is_empty() || rem == b"/" { return true; }
@@ -2777,7 +2780,7 @@ pub fn proc_claim(rem: &[u8]) -> bool {
     let r = r.strip_suffix(b"/").unwrap_or(r);
     if r.first().map_or(false, |c| c.is_ascii_digit()) { return proc_pid_file_claim(rem); }
     if r == b"self" || r == b"thread-self" || PROC_SYNTH_NAMES.contains(&r) { return true; }
-    match r.strip_prefix(b"self/") { Some(f) => proc_moved_file(f) || (PID_DIRS_ON_SYNTH && proc_moved_dir(f, None)), None => false }
+    match r.strip_prefix(b"self/") { Some(f) => proc_moved_file(f) || (pid_dirs_on_synth() && proc_moved_dir(f, None)), None => false }
 }
 
 /// `st_ino` of a /proc path, the number `stat` reports (a hash of the canonical path): the synth root listing gives its
@@ -2801,6 +2804,33 @@ pub fn proc_root_pids_from(from: u32, max: usize, out: &mut alloc::vec::Vec<(u32
         loop { d[k] = b'0' + (x % 10) as u8; k += 1; x /= 10; if x == 0 { break; } }
         for j in (0..k).rev() { name.push(d[j]); }
         out.push((p, name));
+    }
+}
+
+/// [`proc_root_pids_from`] with each process's start token (`proc_family_token`), for the batched synth root listing.
+pub fn proc_root_pids_tok_from(from: u32, max: usize, out: &mut alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, u64)>) {
+    let mut v = alloc::vec::Vec::new();
+    proc_root_pids_from(from, max, &mut v);
+    for (p, n) in v { let t = sched::process_start_ns(p).map_or(1, |x| x | 1); out.push((p, n, t)); }
+}
+
+/// Up to `max` (<= 256) threads of `vname`'s group with tid >= `from` (kernel numbers), ascending, from one scan of the task
+/// table: (tid, name in the reader's pid namespace, start token as `proc_family_token` gives for the thread).
+pub fn proc_task_tids_from(vname: &[u8], from: u32, max: usize, out: &mut alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, u64)>) {
+    let rn = sched::pidns::pidns_of(sched::current_pid());
+    let Some(pid) = proc_vname_pid(vname) else { return };
+    let tg = sched::tgid_of(pid);
+    let mut buf = [0u32; 256];
+    let n = sched::thread_ids_from(tg, from, &mut buf);
+    for &t in &buf[..n] {
+        if out.len() >= max { break; }
+        let v = if rn == 0 { t } else { sched::pidns::to_v_live(rn, t) };
+        if v == 0 { continue; }
+        let mut name = alloc::vec::Vec::with_capacity(10);
+        let mut d = [0u8; 10]; let mut k = 0; let mut x = v;
+        loop { d[k] = b'0' + (x % 10) as u8; k += 1; x /= 10; if x == 0 { break; } }
+        for j in (0..k).rev() { name.push(d[j]); }
+        out.push((t, name, sched::process_start_ns(t).map_or(1, |x| x | 1)));
     }
 }
 
@@ -2871,21 +2901,53 @@ fn proc_vname_pid(vname: &[u8]) -> Option<u32> {
     if vname.is_empty() || vname.len() > 9 || !vname.iter().all(|b| b.is_ascii_digit()) { return None; }
     let mut v = 0u32;
     for &d in vname { v = v * 10 + (d - b'0') as u32; }
-    let p = sched::pidns::from_v(sched::pidns::pidns_of(sched::current_pid()), v).ok()?;
-    if sched::proc_exists(p) { Some(p) } else { None }
+    let caller = sched::current_pid();
+    let gen = sched::task_gen();
+    if let Some(r) = pidc_get(gen, caller, v, 0) { return r; }
+    let p = sched::pidns::from_v(sched::pidns::pidns_of(caller), v).ok().filter(|&p| sched::proc_exists(p));
+    pidc_put(gen, caller, v, 0, p);
+    p
+}
+
+/// Small lock-free memo of `/proc/<v>[/task/<t>]` name resolution for the caller: (task table generation, caller pid, name, tid
+/// name) -> kernel pid or none. The claim predicate, the walk and the revalidation all resolve the same name within one syscall;
+/// `sched::task_gen()` moves at every task add/remove/leader promotion and when a zombie is reaped, so a hit is always current.
+/// 4 entries, each guarded by its own seqlock (odd = being written; a reader that sees a change retries as a miss).
+struct PidcEnt { seq: atomic::AtomicU64, gen: atomic::AtomicU64, k1: atomic::AtomicU64, k2: atomic::AtomicU64, val: atomic::AtomicU64 }
+const PIDC_NONE: u64 = u64::MAX;
+static PIDC: [PidcEnt; 4] = [const { PidcEnt { seq: atomic::AtomicU64::new(0), gen: atomic::AtomicU64::new(0), k1: atomic::AtomicU64::new(0), k2: atomic::AtomicU64::new(0), val: atomic::AtomicU64::new(0) } }; 4];
+#[inline] fn pidc_slot(caller: u32, v: u32, t: u32) -> usize { ((v ^ t.wrapping_mul(7) ^ caller) & 3) as usize }
+fn pidc_get(gen: u64, caller: u32, v: u32, t: u32) -> Option<Option<u32>> {
+    let e = &PIDC[pidc_slot(caller, v, t)];
+    let s0 = e.seq.load(atomic::Ordering::Acquire);
+    if s0 & 1 != 0 || s0 == 0 { return None; }
+    let (g, k1, k2, val) = (e.gen.load(atomic::Ordering::Relaxed), e.k1.load(atomic::Ordering::Relaxed), e.k2.load(atomic::Ordering::Relaxed), e.val.load(atomic::Ordering::Relaxed));
+    atomic::fence(atomic::Ordering::Acquire);
+    if e.seq.load(atomic::Ordering::Relaxed) != s0 || g != gen || k1 != ((caller as u64) << 32 | v as u64) || k2 != t as u64 { return None; }
+    Some(if val == PIDC_NONE { None } else { Some(val as u32) })
+}
+fn pidc_put(gen: u64, caller: u32, v: u32, t: u32, r: Option<u32>) {
+    // Only a table that did not move while it was resolved may be remembered.
+    if sched::task_gen() != gen { return; }
+    let e = &PIDC[pidc_slot(caller, v, t)];
+    let s0 = e.seq.load(atomic::Ordering::Relaxed);
+    if s0 & 1 != 0 || e.seq.compare_exchange(s0, s0 + 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() { return; }
+    e.gen.store(gen, atomic::Ordering::Relaxed); e.k1.store((caller as u64) << 32 | v as u64, atomic::Ordering::Relaxed);
+    e.k2.store(t as u64, atomic::Ordering::Relaxed); e.val.store(r.map_or(PIDC_NONE, |p| p as u64), atomic::Ordering::Relaxed);
+    e.seq.store(s0 + 2, atomic::Ordering::Release);
 }
 
 /// Claim predicate for `/<digits>/<file>` below /proc: a synth-owned per-process file of a live process.
 pub fn proc_pid_file_claim(rem: &[u8]) -> bool {
     let Some(r) = rem.strip_prefix(b"/") else { return false };
     let r = r.strip_suffix(b"/").unwrap_or(r);
-    let Some(sl) = r.iter().position(|&b| b == b'/') else { return PID_DIRS_ON_SYNTH && proc_vname_pid(r).is_some() }; // /proc/<pid> itself
+    let Some(sl) = r.iter().position(|&b| b == b'/') else { return pid_dirs_on_synth() && proc_vname_pid(r).is_some() }; // /proc/<pid> itself
     let (v, f) = (&r[..sl], &r[sl + 1..]);
     if let Some(t) = f.strip_prefix(b"task/") {
-        let Some(sl2) = t.iter().position(|&b| b == b'/') else { return PID_DIRS_ON_SYNTH && proc_task_tid(v, t).is_some() };
+        let Some(sl2) = t.iter().position(|&b| b == b'/') else { return pid_dirs_on_synth() && proc_task_tid(v, t).is_some() };
         return proc_moved_file(&t[sl2 + 1..]) && proc_task_tid(v, &t[..sl2]).is_some();
     }
-    if f == b"task" { return PID_DIRS_ON_SYNTH && proc_vname_pid(v).is_some(); }
+    if f == b"task" { return pid_dirs_on_synth() && proc_vname_pid(v).is_some(); }
     proc_moved_file(f) && proc_vname_pid(v).is_some()
 }
 
@@ -2895,8 +2957,14 @@ pub fn proc_task_tid(vname: &[u8], tname: &[u8]) -> Option<u32> {
     if tname.is_empty() || tname.len() > 9 || !tname.iter().all(|b| b.is_ascii_digit()) { return None; }
     let mut v = 0u32;
     for &d in tname { v = v * 10 + (d - b'0') as u32; }
-    let tid = sched::pidns::from_v(sched::pidns::pidns_of(sched::current_pid()), v).ok()?;
-    if sched::proc_stat_of(tid).is_some() && sched::tgid_of(tid) == sched::tgid_of(pid) { Some(tid) } else { None }
+    let caller = sched::current_pid();
+    let gen = sched::task_gen();
+    // Keyed by the process's kernel pid and the tid name + 1 (0 is the process-name entry kind).
+    if let Some(r) = pidc_get(gen, caller, pid, v.wrapping_add(1)) { return r; }
+    let tid = sched::pidns::from_v(sched::pidns::pidns_of(caller), v).ok()
+        .filter(|&tid| sched::proc_stat_of(tid).is_some() && sched::tgid_of(tid) == sched::tgid_of(pid));
+    pidc_put(gen, caller, pid, v.wrapping_add(1), tid);
+    tid
 }
 
 /// The next thread of `vname`'s group with tid >= `from` (kernel numbers): (tid, name in the reader's pid namespace).
@@ -2929,6 +2997,13 @@ pub fn proc_family_tid(vname: &[u8], tname: Option<&[u8]>) -> Option<u32> {
 /// generation (a directory fd taken on the old process then reports ENOENT, never the new one). Never 0.
 pub fn proc_family_token(vname: &[u8], tname: Option<&[u8]>) -> u64 {
     proc_family_tid(vname, tname).and_then(sched::process_start_ns).map_or(1, |n| n | 1)
+}
+
+/// True when the interned directory `/proc/<vname>[/task/<tname>]` (start token `tok`, 0 = any, owner `uid:gid`) is exactly what
+/// a fresh lookup would build: one task resolution for the liveness, generation and owner checks.
+pub fn proc_family_fresh(vname: &[u8], tname: Option<&[u8]>, tok: u64, uid: u32, gid: u32) -> bool {
+    let Some(t) = proc_family_tid(vname, tname) else { return false };
+    sched::cred::proc_fresh(t, tok, uid, gid)
 }
 
 /// True when `/proc/<vname>[/task/<tname>]` names a live process (thread) of the reader.
