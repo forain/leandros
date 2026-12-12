@@ -16673,7 +16673,11 @@ fn bindpin_orphan_gc() {
 fn bindpin_orphan_nlink(path_ptr: usize, stat_ptr: usize) {
     if !mnt::orphans_any() { return; }
     let (b, l) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return };
-    if !mnt::is_orphan(strip_trailing_slash(&b[..l])) { return; }
+    orphan_nlink_adjust(&b[..l], stat_ptr);
+}
+
+fn orphan_nlink_adjust(path: &[u8], stat_ptr: usize) {
+    if !mnt::is_orphan(strip_trailing_slash(path)) { return; }
     unsafe {
         #[cfg(target_arch = "x86_64")] { let p = (stat_ptr + 16) as *mut u64; p.write_unaligned(p.read_unaligned().saturating_sub(1)); }
         #[cfg(not(target_arch = "x86_64"))] { let p = (stat_ptr + 20) as *mut u32; p.write_unaligned(p.read_unaligned().saturating_sub(1)); }
@@ -19960,4 +19964,85 @@ impl fscore::serve::Host for FscoreHost {
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
     fn jailed(&self) -> bool { sched::current_rooted() }
     fn log(&self, s: &str) { dbg_str(s); }
+}
+
+/// Typed hot entries: the same answers as the `VFS_*` message chain for the plain common case, without building a
+/// `Message` or re-reading the path (the caller hands the already normalised host path). Every gate that sends the
+/// message chain down a special branch makes these answer `Slow`, and the caller then runs the chain unchanged.
+pub mod op {
+    use super::*;
+
+    pub enum StatRes {
+        /// Not handled here: take the `VFS_STAT`/`VFS_LSTAT` message chain.
+        Slow,
+        /// The call's final return value (0 with the buffer filled, or a definitive errno).
+        Done(isize),
+    }
+
+    /// Exact RAMFS section names (static dirs and files) that a stat of a path below /mnt or /home could match.
+    static RAMFS_NAMES: spin::Once<alloc::collections::BTreeSet<&'static [u8]>> = spin::Once::new();
+
+    /// True when `path` reaches no special branch of `stat_common_inner` before the mount-table lookup.
+    /// `mount_only_path` says so for names outside the VFS-owned first components; /mnt and /home are in that set
+    /// only because they are pseudo directories of the RAMFS section: a path strictly below one that no RAMFS or
+    /// initrd entry names passes every probe and reaches `find_mount_port`.
+    fn reaches_mount_table(path: &[u8]) -> bool {
+        if mount_only_path(path) { return true; }
+        let fc = first_comp(path);
+        if fc != b"mnt" && fc != b"home" { return false; }
+        if path.len() <= fc.len() + 1 { return false; }
+        let old = OLD_ROOT_SET.load(atomic::Ordering::Acquire);
+        if old != 0 {
+            let pb = unsafe { core::slice::from_raw_parts(OLD_ROOT_PTR.load(atomic::Ordering::Relaxed) as *const u8, old) };
+            if first_comp(path) == first_comp(pb) { return false; }
+        }
+        let names = RAMFS_NAMES.call_once(|| {
+            let mut m = alloc::collections::BTreeSet::new();
+            for d in RAMFS_DIRS { m.insert(*d); }
+            for e in RAMFS { m.insert(e.path); }
+            m
+        });
+        !names.contains(path) && find_in_initrd(path).is_none()
+    }
+
+    /// `close(2)` of descriptor `fd` for task `caller`: `vfs::handle(VFS_CLOSE)` without the `Message`.
+    pub fn close(caller: u32, fd: usize) -> isize {
+        // An armed inotify/fanotify hooks the close (IN_CLOSE_*): that stays on the message chain.
+        if inotify::armed() {
+            let mut m = Message::empty();
+            m.tag = VFS_CLOSE;
+            m.data[0..8].copy_from_slice(&(fd as u64).to_le_bytes());
+            return reply_val(&handle(&m, caller)) as isize;
+        }
+        let pid = sched::tgid_of(caller);
+        if devtmpfs::on() && devtmpfs::pending() { devtmpfs::settle(); }
+        reply_val(&handle_close(pid, fd)) as isize
+    }
+
+    /// `stat`/`lstat` of the normalised absolute host path `path` into the kernel stat buffer at `out`.
+    pub fn stat(path: &[u8], follow: bool, out: usize) -> StatRes {
+        if path.len() < 2 || path[0] != b'/' || path.len() >= HOST_PATH_MAX || path[path.len() - 1] == b'/' || out == 0 {
+            return StatRes::Slow;
+        }
+        // The special branches of handle_as / dispatch / rewrite_one / stat_common_inner.
+        if devtmpfs::on() && devtmpfs::pending() { return StatRes::Slow; }
+        if inotify::armed() || mnt::orphan_dirty() { return StatRes::Slow; }
+        if path.starts_with(b"/dev") || is_tmp_path(path) || !reaches_mount_table(path) { return StatRes::Slow; }
+        let Some(rt) = reg().route_port(path) else { return StatRes::Slow };
+        let pid = sched::current_pid();
+        let Some(Some(v)) = fscore::serve::with_direct(rt.port, |sv| sv.stat_direct(&FSCORE_HOST, path, follow, pid, out as u64)) else {
+            return StatRes::Slow;
+        };
+        if v >= 0 {
+            unsafe { sched::uaccess::copy_raw(out as *mut u8, &rt.dev as *const u64 as *const u8, 8); }
+            if mnt::orphans_any() { orphan_nlink_adjust(path, out); }
+            return StatRes::Done(0);
+        }
+        // A mount port's definitive refusal (stat_common's rule); everything else re-walks on the chain.
+        let under = |d: &[u8]| path.starts_with(d) && (path.len() == d.len() || path[d.len()] == b'/');
+        if matches!(v, -2 | -20 | -13) && rt.plen > 1 && !(under(b"/proc") || under(b"/sys") || under(b"/dev")) {
+            return StatRes::Done(v as isize);
+        }
+        StatRes::Slow
+    }
 }
