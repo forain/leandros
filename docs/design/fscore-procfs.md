@@ -290,6 +290,30 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   2766 / 3297 (-16 %), status 3807 / 3756, stat 3921 / 3918, stat /proc/<pid> 991 / 996, cmdline 2750 / 2720, fd 2339 / 2336. Gate still
   not met (the rest of the open is in `Synth::revalidate_ev`: node lock + map lookup + name copy + `proc_vname_pid` memo, and the held
   getdents +7 % has no open in it), `procfs.piddirs` stays default OFF.
+* **Pid directory revalidation stamp and direct open (lane procrev)**: profile (x86, TSC cycles per `revalidate_ev` hit): node lock + two
+  map lookups + provider clone ~150, `proc_vname_pid` memo ~40, `cred::proc_fresh` (RUN_QUEUE lock) ~200, so ~400 of ~1000 cycles of the
+  open were the revalidation; the rest of `Serve::open_x` was walk memo ~470 + finish ~250 + message dispatch.
+  Design: (1) `Synth` keeps a `Stamp { ino, v: AtomicU64 }` per provider directory node and a 64-slot direct-mapped table of
+  `AtomicPtr<Stamp>`; `Synth::set_memo_key(f)` gives one number `K` that moves whenever anything `DirProvider::fresh` depends on outside the tree
+  moves; procfs: `(task_gen + CRED_GEN) << 24 | caller tid`. Both generations only grow, so their sum changes whenever either does, and the key
+  is read BEFORE the check, so a change during the check can only make the stamp stale-looking, never current. A hit is: read `K`, Acquire-load
+  the table slot, `ino` equal (immutable after publish), Acquire-load `v == K`, no lock, no multi-word state. (2) Publish and reset run under the
+  tree lock with Release stores (publish re-verifies tok/uid/gid/gate/dead of the node are what the check saw; `intern` resets only when one of
+  those changed, `retire_dyn` and `remove` always). Stamps are leaked (nodes are never freed), so a reader's pointer never dangles. No seqlock, no
+  Relaxed data stores. A node with no memo key (piddirs off) or an unmemoizable key (sum >= 2^40, tid >= 2^24) takes the locked path.
+  (2b) Writers' ordering: CRED_GEN/`task_gen` are bumped after the write with Release and read with Acquire, so a task that returned from setuid
+  or exec sees the new key in its next open, as the Serve epoch already relied on. (3) `Serve::open_direct` on a canonical-path mount (opt-in
+  `set_direct_open`, procfs with piddirs on): only a walk-memo hit is answered without the message (never O_CREAT/O_TRUNC/O_TMPFILE, never
+  when the path was not remembered); `close_direct` and a new `getdents_direct` (VFS `MountedFile` directory fd) skip the message too; an
+  `ESTALE` answer returns `None` so the message path maps it to ENOENT as before. Not `set_direct`: stat and the rest keep going through
+  `dispatch`, which maps ESTALE.
+  Result, piddirs=1 / 0 (x86 ns min of 7; a64 TCG us min of 5, 5000 it): open+close 1311 / 1324 (-1 %), a64 28.5 / 31.4 (-9 %); getdents
+  /proc/<pid> 2252 / 2450 (-8 %), a64 44.8 / 51.3 (-13 %); held getdents 898 / 962 (-7 %), a64 13.6 / 14.2 (-5 %); task 2348 / 3303 (-29 %), a64
+  48.0 / 63.8 (-25 %); open+read status 3693 / 3821 (-3 %), a64 73.9 / 76.5 (-3 %); /proc/<pid>/stat 3833 / 3968 (-3 %), a64 69.9 / 72.8 (-4 %);
+  stat /proc/<pid> 1006 / 1011, a64 20.7 / 20.7; cmdline 2696 / 2710, a64 59.9 / 60.8; fd listing 2356 / 2351 (+0.2 %, same code both ways),
+  a64 42.0 / 41.3 (+1.6 %); readlink 885 / 882, a64 +3.9 % (first run -5.6 %: TCG noise); stat /proc/self 1096 / 1097, a64 22.5 / 21.6 (+4.3 %;
+  +1.6, +6.3, +4.3 over three runs: not touched by this change, a general walk through the symlink, left open). x86 meets the gate; a64 TCG
+  does not cleanly (only rows this change cannot affect), so `procfs.piddirs` stays default OFF.
 * **`Serve::strict_samedir` review**: it only matters when `host.strict_links()` (a task in a mount namespace; the namespace walker
   re-resolves links textually) and is set on the /proc Serve only. It allows exactly the links whose target text is one plain name
   (no `/`, not `.`/`..`): `/proc/self` -> `<tgid>`. `thread-self` (`<tgid>/task/<tid>`) and anything absolute still fail closed. The

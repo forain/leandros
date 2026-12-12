@@ -1189,9 +1189,13 @@ impl Serve {
     /// nothing observable done.
     fn open_direct_canon(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<i64> {
         if !self.direct_open.load(Relaxed) || self.walk_memo_ns.load(Relaxed) == 0 || flags & O_TRUNC != 0 || self.tmpfile_src(full).is_some() { return None; }
+        let rl = rel(self.pfx(), full);
+        let follow = flags & O_NOFOLLOW == 0;
+        // A path that was never remembered for this caller (a symlink in it needs the general walk) pays no credential build.
+        if !self.walk_memo.lock().iter().any(|e| e.pid == pid && e.follow == follow && e.rel == rl) { return None; }
         let lc = LazyCred::new(host, pid);
         let mut canon_path: Vec<u8> = Vec::new();
-        let node = self.memo_get(host, rel(self.pfx(), full), flags & O_NOFOLLOW == 0, lc.cred(), pid, &mut canon_path)?;
+        let node = self.memo_get(host, rl, follow, lc.cred(), pid, &mut canon_path)?;
         let v = self.open_finish_v(host, node, full, flags, &lc, true, &canon_path);
         if v == ESTALE.neg() { return None; }
         Some(v)
