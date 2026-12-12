@@ -181,3 +181,35 @@ path users, PSEUDO_MOUNTS /dev row; knob becomes accepted-and-ignored. Gate: `gr
 **S5 (optional) `devorigin`** — record the opening node (dev, ino, path) in the OFD for device fds; fstat and
 /proc/self/fd readlink use it (removes the fixed_ino trick and the mknod'd-console deviation).
 
+## Open perf profile (lane openfast2, 2026-12-11)
+
+rdtsc probes in `handle_open` (x86 KVM, `cdevtest bench`, open+close `/dev/null`, cycles per call, rdtsc overhead
+~25 per probe included; probes removed before commit):
+
+| step | memfs=0 | memfs=1 before | memfs=1 after |
+|---|---|---|---|
+| read path + prelude (proc/mqueue/root/bpf checks) | 101+61 | 103+70 | 101+55 |
+| RAMFS chain (`should_lookup_ramfs`, `mount_only_path`) | 207 | 126 | 48 (prefix + `dev_special`) |
+| route: `builtin_by_path` / `find_mount_port` | 81 | 105 | 31 (memoized per registry generation) |
+| settle check | in chain | ~70 | 29 (dirty flag only) |
+| `with_direct` + LazyCred + `tmpfile_src` | - | 49 | 32 |
+| `walk_fast` (pcache hit) | - | 180-197 | 199 |
+| `open_finish_v` (perm, device code) | - | 46 | 46 |
+| `dev_open` (cgroup check + BTreeMap + builtin) | 162 | 157 | 168 |
+| fd install (`get_or_create`, alloc, `ofd`, `fds.set`) + reply | ~1500 | ~1500 | ~1500 |
+| close | 502 | 531 | ~500 |
+
+Findings:
+
+- The biggest cost was shared: `FdVec::clear` freed chunk 0 when the last fd closed, so every open/close on an
+  otherwise empty table allocated and zeroed a 64-entry chunk (`fds.set` ~1100 cycles). Chunk 0 now stays allocated:
+  open+close /dev/null 1311 -> 1022 ns (memfs=1), 1230 -> 930 (memfs=0).
+- memfs=1 paid the route scan (4 locked RMWs in `Registry::read`) plus the RAMFS chain per open. Plain `/dev/<name>`
+  opens now skip both: `dev_route_port()` memoizes `Registry::sole_port_at("/dev")` per routing generation, and
+  the open goes straight to the mount's `open_direct`; the result feeds the unchanged devnode/fifo/error handling.
+- `settle_if_pending` polled two driver counters per open. A flagged change still settles first; the driver poll
+  (new disks, removed disks) runs only when the open returns ENOENT or a block node, then retries once. Exact:
+  a missing node or a node that may have gone away is the only place a stale registry is visible.
+- What is left (~3 %): `walk_fast` hit (hash, per-CPU cache CAS, 120-byte `Node` copies), the `SERVES` read lock in
+  `with_direct`. A per-CPU /dev node memo validated by `cgen`/epoch would remove both.
+
