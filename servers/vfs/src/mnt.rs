@@ -188,6 +188,9 @@ static ORPHAN_SEQ: AtomicU32 = AtomicU32::new(1);
 /// Self-test counters: full mount-root scans done by `orphan_take_unused`, next name number.
 static ORPHAN_SCANS: AtomicU32 = AtomicU32::new(0);
 pub fn orphan_stats() -> (u32, u32, usize) { (ORPHAN_SCANS.load(Ordering::Relaxed), ORPHAN_SEQ.load(Ordering::Relaxed), ORPHANS.lock().len()) }
+/// Set the first time an orphan is queued, never cleared: while false, `orphans_any()` is false without the lock.
+static ORPHAN_EVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn orphan_ever() -> bool { ORPHAN_EVER.load(Ordering::Acquire) }
 static ORPHAN_DIRTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// True when some mount of any namespace has backing root `path`. Only a
@@ -214,6 +217,7 @@ pub fn orphan_adopt(old: &[u8], new: &[u8]) {
     for n in NS.lock().values_mut() {
         for m in n.mnts.iter_mut() { if &*m.root == old { m.root = new.to_vec().into_boxed_slice(); } }
     }
+    ORPHAN_EVER.store(true, Ordering::Release);
     ORPHANS.lock().push((new.to_vec(), 0));
 }
 pub fn is_orphan(path: &[u8]) -> bool { ORPHANS.lock().iter().any(|o| o.0.as_slice() == path) }
@@ -237,7 +241,7 @@ pub fn orphan_take_unused() -> Vec<(Vec<u8>, u8)> {
 /// Give an orphan back after a failed delete: retried at the next VFS op, at
 /// most `ORPHAN_TRIES` attempts in all, then it is dropped (left on disk).
 pub const ORPHAN_TRIES: u8 = 3;
-pub fn orphan_requeue(p: Vec<u8>, tries: u8) { ORPHANS.lock().push((p, tries)); ORPHAN_DIRTY.store(true, Ordering::Release); }
+pub fn orphan_requeue(p: Vec<u8>, tries: u8) { ORPHAN_EVER.store(true, Ordering::Release); ORPHANS.lock().push((p, tries)); ORPHAN_DIRTY.store(true, Ordering::Release); }
 
 /// Backing root of mount `id` (for pinning at bind time).
 pub fn root_of(ns: NsId, id: u32) -> Option<Vec<u8>> {
@@ -1431,6 +1435,7 @@ pub fn set_flags(mountpoint: &[u8], flags: u8) -> bool {
     let mut hit = false;
     if let Some(a) = ALIASES.lock().iter_mut().find(|a| a.mountpoint == mountpoint) { a.flags = flags; hit = true; }
     else if let Some(m) = SELF_BINDS.lock().iter_mut().find(|m| m.0.as_slice() == mountpoint) { m.1 = flags; hit = true; }
+    fscore::vfast::bump();
     recount();
     hit
 }
@@ -1484,7 +1489,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
         if !sb.iter().any(|m| m.0.as_slice() == mountpoint) {
             if sb.len() >= MAX_ALIASES { return Err(-28); }
             sb.push((mountpoint.to_vec(), 0, next_id()));
-            SELF_N.store(sb.len(), Ordering::Release);
+            SELF_N.store(sb.len(), Ordering::Release); fscore::vfast::bump();
         }
         return Ok(());
     }
@@ -1500,6 +1505,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
         detach(a.gen, a.flags);
         a.gen = next_id();
         a.flags = 0;
+        fscore::vfast::bump();
         if let Some(n) = tmpfs_inst_of(source) { super::sb_get(n); }
         if let Some(n) = crate::devpts::inst_of_backing(source) { crate::devpts::get(n); }
         drop(t);
@@ -1510,7 +1516,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
     if t.len() >= MAX_ALIASES { return Err(-28); }
     t.push(Alias { mountpoint: mountpoint.to_vec(), source: source.to_vec(), fstype,
                    device: device.to_vec(), flags: 0, gen: next_id() });
-    ACTIVE.store(t.len(), Ordering::Release);
+    ACTIVE.store(t.len(), Ordering::Release); fscore::vfast::bump();
     // A mount holds a reference on the tmpfs instance it exposes.
     if let Some(n) = tmpfs_inst_of(source) { super::sb_get(n); }
     if let Some(n) = crate::devpts::inst_of_backing(source) { crate::devpts::get(n); }
@@ -1536,7 +1542,7 @@ pub fn tmpfs_sb_at(mountpoint: &[u8]) -> Option<(u32, u32)> {
 pub fn remove(mountpoint: &[u8]) -> bool {
     {
         let mut sb = SELF_BINDS.lock();
-        if let Some(i) = sb.iter().position(|m| m.0.as_slice() == mountpoint) { let m = sb.remove(i); SELF_N.store(sb.len(), Ordering::Release); drop(sb); detach(m.2, m.1); recount(); return true; }
+        if let Some(i) = sb.iter().position(|m| m.0.as_slice() == mountpoint) { let m = sb.remove(i); SELF_N.store(sb.len(), Ordering::Release); fscore::vfast::bump(); drop(sb); detach(m.2, m.1); recount(); return true; }
     }
     let mut t = ALIASES.lock();
     let nsid = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| ns_src(&a.source));
@@ -1545,7 +1551,7 @@ pub fn remove(mountpoint: &[u8]) -> bool {
     let tmp_inst = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| tmpfs_inst_of(&a.source));
     if let Some(a) = t.iter().find(|a| a.mountpoint == mountpoint) { detach(a.gen, a.flags); }
     t.retain(|a| a.mountpoint != mountpoint);
-    ACTIVE.store(t.len(), Ordering::Release);
+    ACTIVE.store(t.len(), Ordering::Release); fscore::vfast::bump();
     let removed = t.len() != before;
     drop(t);
     recount();

@@ -1131,6 +1131,10 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_rmdir() { failures += 1; }
     if !test_pathsem_on(b"/tmp", b"pathsem_tmpfs\0") { failures += 1; }
     if !test_pathsem_on(b"/home/.vfstest", b"pathsem_f2fs\0") { failures += 1; }
+    if !test_vfast_on(b"/tmp", b"vfast_tmpfs\0") { failures += 1; }
+    if !test_vfast_on(b"/home/.vfstest", b"vfast_f2fs\0") { failures += 1; }
+    if !test_vfast_storm(b"/home/.vfstest", b"vfast_storm_f2fs\0") { failures += 1; }
+    if !test_vfast_storm(b"/mnt", b"vfast_storm_mnt\0") { failures += 1; }
     if !test_rename() { failures += 1; }
     if !test_rename_replace(b"/tmp", b"rename_replace_tmpfs\0") { failures += 1; }
     if !test_rename_replace(b"/home/.vfstest", b"rename_replace_f2fs\0") { failures += 1; }
@@ -4344,3 +4348,139 @@ unsafe fn test_pathsem_on(root: &[u8], name: &[u8]) -> bool {
 #[cfg(target_arch = "x86_64")]  const SYS_MKDIRAT_PS: usize = 258;
 #[cfg(target_arch = "aarch64")] const SYS_RENAMEAT_PS: usize = 38;
 #[cfg(target_arch = "x86_64")]  const SYS_RENAMEAT_PS: usize = 264;
+
+/// Layer `vfast` (vfs.fast knob; the checks hold with it off too): a repeated stat must see every change that
+/// went through other paths: pwrite (size, mtime), chmod, rename, unlink/create, mkdir over a missing name.
+unsafe fn test_vfast_on(root: &[u8], name: &[u8]) -> bool {
+    let mut ok = true;
+    let mut b = [[0u8; 128]; 3];
+    let mut st = [0u8; 256];
+    let mut r0 = [0u8; 96];
+    let mut n = 0;
+    for &c in root { r0[n] = c; n += 1; }
+    for &c in b"/vf" { r0[n] = c; n += 1; }
+    let base = &r0[..n];
+    macro_rules! chk { ($what:expr, $got:expr, $want:expr) => {
+        let g: isize = $got;
+        if g != $want { ok = false; ps_fail(b"vfast", $what, g); }
+    } }
+    let size = |st: &[u8; 256]| u64::from_ne_bytes(st[48..56].try_into().unwrap()) as isize;
+    for s in [&b"/f"[..], b"/g", b"/h"] { syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, s), 0); }
+    syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/d"), 0x200);
+    syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b""), 0x200);
+    if mkdir(ps_p(&mut b[0], base, b"") as *const u8, 0o755) < 0 { return report(name, false); }
+    let fd = open(ps_p(&mut b[1], base, b"/f") as *const u8, O_CREAT | O_RDWR, 0o644);
+    if fd < 0 { return report(name, false); }
+    let buf = [0x5au8; 4096];
+    for _ in 0..6 { ps_stat(ps_p(&mut b[1], base, b"/f"), 0, &mut st); }
+    chk!(b"stat empty", ps_stat(ps_p(&mut b[1], base, b"/f"), 0, &mut st), 0);
+    chk!(b"size 0", size(&st), 0);
+    let mt0: [u8; 16] = st[88..104].try_into().unwrap();
+    // pwrite (the fscore::fast path) then stat, repeated so every stat after the first is a cache hit
+    chk!(b"pwrite 4096", syscall4(SYS_PWRITE64_, fd as usize, buf.as_ptr() as usize, 4096, 0) as isize, 4096);
+    chk!(b"stat after pwrite", ps_stat(ps_p(&mut b[1], base, b"/f"), 0, &mut st), 0);
+    chk!(b"size 4096", size(&st), 4096);
+    for _ in 0..4 { ps_stat(ps_p(&mut b[1], base, b"/f"), 0, &mut st); }
+    chk!(b"pwrite ext", syscall4(SYS_PWRITE64_, fd as usize, buf.as_ptr() as usize, 100, 8192) as isize, 100);
+    chk!(b"stat after ext", ps_stat(ps_p(&mut b[1], base, b"/f"), 0, &mut st), 0);
+    chk!(b"size 8292", size(&st), 8292);
+    let mut moved = st[88..104] != mt0;
+    let mut i = 0;
+    while !moved && i < 300 {
+        syscall4(SYS_PWRITE64_, fd as usize, buf.as_ptr() as usize, 1, 8300);
+        ps_stat(ps_p(&mut b[1], base, b"/f"), 0, &mut st);
+        moved = st[88..104] != mt0;
+        i += 1;
+    }
+    chk!(b"mtime moves after pwrite", moved as isize, 1);
+    close(fd);
+    // chmod
+    for _ in 0..4 { ps_stat(ps_p(&mut b[1], base, b"/f"), 0, &mut st); }
+    chmod(ps_p(&mut b[1], base, b"/f") as *const u8, 0o600);
+    chk!(b"stat after chmod", ps_stat(ps_p(&mut b[1], base, b"/f"), 0, &mut st), 0);
+    chk!(b"mode 0600", (ps_mode(&st) & 0o7777) as isize, 0o600);
+    // missing -> created -> removed -> missing
+    for _ in 0..4 { chk!(b"missing g", ps_stat(ps_p(&mut b[1], base, b"/g"), 0, &mut st), -2); }
+    let fd = open(ps_p(&mut b[1], base, b"/g") as *const u8, O_CREAT | O_WRONLY, 0o644);
+    if fd >= 0 { close(fd); }
+    chk!(b"g after create", ps_stat(ps_p(&mut b[1], base, b"/g"), 0, &mut st), 0);
+    for _ in 0..4 { ps_stat(ps_p(&mut b[1], base, b"/g"), 0, &mut st); }
+    syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/g"), 0);
+    chk!(b"g after unlink", ps_stat(ps_p(&mut b[1], base, b"/g"), 0, &mut st), -2);
+    // rename: old name vanishes, new name appears, same inode
+    ps_stat(ps_p(&mut b[1], base, b"/f"), 0, &mut st);
+    let ino = ps_ino(&st);
+    for _ in 0..3 { ps_stat(ps_p(&mut b[1], base, b"/h"), 0, &mut st); }
+    chk!(b"rename f h", syscall4(SYS_RENAMEAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f"), AT_FDCWD as usize, ps_p(&mut b[2], base, b"/h")) as isize, 0);
+    chk!(b"f gone", ps_stat(ps_p(&mut b[1], base, b"/f"), 0, &mut st), -2);
+    chk!(b"h there", ps_stat(ps_p(&mut b[2], base, b"/h"), 0, &mut st), 0);
+    chk!(b"same ino", (ps_ino(&st) == ino) as isize, 1);
+    // a directory made over a cached negative
+    for _ in 0..3 { ps_stat(ps_p(&mut b[1], base, b"/d"), 0, &mut st); }
+    mkdir(ps_p(&mut b[1], base, b"/d") as *const u8, 0o755);
+    chk!(b"d after mkdir", ps_stat(ps_p(&mut b[1], base, b"/d"), 0, &mut st), 0);
+    chk!(b"d is dir", (ps_mode(&st) & 0o170000) as isize, 0o040000);
+    syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/d"), 0x200);
+    chk!(b"d after rmdir", ps_stat(ps_p(&mut b[1], base, b"/d"), 0, &mut st), -2);
+    syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/h"), 0);
+    syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[0], base, b""), 0x200);
+    report(name, ok)
+}
+
+unsafe fn ps_fail(tag: &[u8], what: &[u8], got: isize) {
+    let mut l = [0u8; 112];
+    let mut n = 0;
+    for &c in b"  " { l[n] = c; n += 1; }
+    for &c in tag { l[n] = c; n += 1; }
+    for &c in b" FAIL " { l[n] = c; n += 1; }
+    for &c in what { if n < 80 { l[n] = c; n += 1; } }
+    for &c in b" got=" { l[n] = c; n += 1; }
+    let mut v = got; if v < 0 { l[n] = b'-'; n += 1; v = -v; }
+    let mut d = [0u8; 20]; let mut k = 0; if v == 0 { d[0] = b'0'; k = 1; }
+    while v > 0 { d[k] = b'0' + (v % 10) as u8; v /= 10; k += 1; }
+    while k > 0 { k -= 1; l[n] = d[k]; n += 1; }
+    l[n] = b'\n'; n += 1;
+    write(STDOUT_FILENO, l.as_ptr(), n);
+}
+
+/// Mount / umount storm: a child stats `<root>/vfm/x` in a loop while the parent mounts a tmpfs over `<root>/vfm`
+/// (the name appears), unmounts it (the name goes), many times, checking its own stat after every step. A route
+/// memo that outlives a mount or an umount shows up as a wrong answer in the parent (or a vfs.fast=2 mismatch).
+unsafe fn test_vfast_storm(root: &[u8], name: &[u8]) -> bool {
+    let mut ok = true;
+    let mut b = [[0u8; 128]; 2];
+    let mut st = [0u8; 256];
+    let mut r0 = [0u8; 96];
+    let mut n = 0;
+    for &c in root { r0[n] = c; n += 1; }
+    for &c in b"/vfm" { r0[n] = c; n += 1; }
+    let base = &r0[..n];
+    let dir = ps_p(&mut b[0], base, b"");
+    let x = ps_p(&mut b[1], base, b"/x");
+    mkdir(dir as *const u8, 0o755);
+    let pid = fork();
+    if pid < 0 { return report(name, false); }
+    if pid == 0 {
+        let mut bad = 0u32;
+        let mut st = [0u8; 256];
+        for _ in 0..30000 {
+            let r = ps_stat(x, 0, &mut st);
+            if r != 0 && r != -2 { bad += 1; }
+        }
+        exit(if bad == 0 { 0 } else { 1 });
+    }
+    for round in 0..80 {
+        for _ in 0..3 { if ps_stat(x, 0, &mut st) != -2 { ok = false; ps_fail(b"storm", b"x before mount", round); } }
+        if syscall5(SYS_MOUNT_RAW, b"tmpfs\0".as_ptr() as usize, dir, b"tmpfs\0".as_ptr() as usize, 0, 0) != 0 { ok = false; ps_fail(b"storm", b"mount", round); break; }
+        let fd = open(x as *const u8, O_CREAT | O_WRONLY, 0o644);
+        if fd >= 0 { close(fd); }
+        for _ in 0..3 { if ps_stat(x, 0, &mut st) != 0 { ok = false; ps_fail(b"storm", b"x on mount", round); } }
+        if syscall2(SYS_UMOUNT2, dir, 0) != 0 { ok = false; ps_fail(b"storm", b"umount", round); break; }
+        for _ in 0..3 { if ps_stat(x, 0, &mut st) != -2 { ok = false; ps_fail(b"storm", b"x after umount", round); } }
+    }
+    let mut stt = -1i32;
+    wait4(pid, &mut stt as *mut i32, 0, core::ptr::null_mut());
+    if stt != 0 { ok = false; ps_fail(b"storm", b"child saw a bad stat", stt as isize); }
+    rmdir(dir as *const u8);
+    report(name, ok)
+}

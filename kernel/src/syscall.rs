@@ -11699,7 +11699,10 @@ fn normalize_stack(raw: &[u8], abs: bool, cwd: &[u8], out: &mut [u8; 256]) -> Op
 /// stat/lstat of a plain path (no jail, no mount namespace, no alias or /proc hop) answered with one path copy on
 /// the stack and the VFS's typed entry. `None` = take the general path (which re-derives everything, so this only
 /// ever answers what that path would answer the same way).
-fn stat_fast(dirfd: usize, path_ptr: usize, statbuf: usize, follow: bool) -> Option<isize> {
+/// `vfs.fast=2`: what a `vfast` hit answered, kept for the comparison against the general path.
+struct VfastStash { r: isize, buf: [u64; STAT_SIZE.div_ceil(8)], n: usize, ns: [u8; 96] }
+
+fn stat_fast(dirfd: usize, path_ptr: usize, statbuf: usize, follow: bool, stash: &mut Option<VfastStash>) -> Option<isize> {
     let mut raw = [0u8; 256];
     let rn = copy_user_cstr_small(path_ptr, &mut raw)?;
     let abs = raw[0] == b'/';
@@ -11716,10 +11719,25 @@ fn stat_fast(dirfd: usize, path_ptr: usize, statbuf: usize, follow: bool) -> Opt
     // The namespace path through the ns-0 alias mounts (a tmpfs mount is one: its backing is the hidden instance).
     // The mount flags `from_ns` records for a later open (callctx) change nothing for a stat, and the /proc hops of
     // `backing_walk_ns0` need a /proc name, which was turned away above and is again below.
+    let g0 = fscore::vfast::gen();
+    match fscore::vfast::mode() {
+        0 => {}
+        1 => { if let Some(r) = vfs::op::vfast_stat(ns, statbuf) { return Some(r); } }
+        _ => {
+            let mut st = VfastStash { r: 0, buf: [0; STAT_SIZE.div_ceil(8)], n: on.min(96), ns: [0; 96] };
+            if on <= 96 {
+                if let Some(r) = vfs::op::vfast_stat(ns, st.buf.as_mut_ptr() as usize) {
+                    st.r = r; st.ns[..on].copy_from_slice(ns);
+                    *stash = Some(st);
+                    return None;
+                }
+            }
+        }
+    }
     let tr = vfs::alias::translate(ns);
     let backing: &[u8] = tr.as_deref().unwrap_or(ns);
     if tr.is_some() && (backing.starts_with(b"/proc") || backing.len() >= HOST_PATH_MAX) { return None; }
-    match vfs::op::stat(backing, follow, statbuf) {
+    match vfs::op::stat(ns, g0, backing, follow, statbuf) {
         vfs::op::StatRes::Done(r) => Some(r),
         vfs::op::StatRes::Slow => None,
     }
@@ -11760,8 +11778,25 @@ fn fstatat_into(
         if path_ptr == 0 || empty { return fstat_into(dirfd, statbuf_ptr, user_dest); }
     }
 
-    if let Some(r) = stat_fast(dirfd, path_ptr, statbuf_ptr, flags & AT_SYMLINK_NOFOLLOW == 0) { return r; }
+    let mut stash = None;
+    if let Some(r) = stat_fast(dirfd, path_ptr, statbuf_ptr, flags & AT_SYMLINK_NOFOLLOW == 0, &mut stash) { return r; }
+    let r = fstatat_general(dirfd, path_ptr, statbuf_ptr, flags, user_dest);
+    if let Some(st) = stash {
+        // vfs.fast=2: the general path is the reference; a hit must have returned the same value and bytes.
+        let same = r == st.r && (r < 0 || unsafe { core::slice::from_raw_parts(statbuf_ptr as *const u8, STAT_SIZE) } == &unsafe { core::slice::from_raw_parts(st.buf.as_ptr() as *const u8, STAT_SIZE) }[..]);
+        if !same {
+            if fscore::vfast::note_mismatch() == 0 {
+                crate::serial_print_str("[vfast] MISMATCH ");
+                crate::serial_print_str(core::str::from_utf8(&st.ns[..st.n]).unwrap_or("?"));
+                crate::serial_print_str(if r == st.r { " bytes differ\n" } else { " rc differs\n" });
+            }
+        }
+    }
+    r
+}
 
+/// The general `fstatat` path (everything after the typed fast entry).
+fn fstatat_general(dirfd: usize, path_ptr: usize, statbuf_ptr: usize, flags: usize, user_dest: bool) -> isize {
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
         if let Some(fd) = proc_own_tmpfs_dir_fd(path.ns_bytes()).or_else(|| proc_own_anon_fd(path.ns_bytes())).or_else(|| proc_own_deleted_fd(path.ns_bytes())).or_else(|| proc_own_tmp_inode_fd(path.ns_bytes())) {
