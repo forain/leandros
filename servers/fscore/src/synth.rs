@@ -476,28 +476,29 @@ impl Synth {
     }
 
     /// Refresh a provider-made node from its provider (ESTALE when it vanished).
-    fn revalidate(&self, ino: u64) -> R<()> { self.revalidate_ev(ino, false) }
+    fn revalidate(&self, ino: u64) -> R<()> { self.revalidate_ev(ino, false).map(|_| ()) }
 
     /// A vanished node is never dropped (inode numbers are never reused): it is retired with a generation bump.
-    fn revalidate_ev(&self, ino: u64, _forget: bool) -> R<()> {
+    /// Ok(true): the node was found current without a rebuild and is a directory with no gate (an open of it needs nothing else).
+    fn revalidate_ev(&self, ino: u64, _forget: bool) -> R<bool> {
         // Names are short: copied to the stack for the common cheap check, to the heap only when the spec must be rebuilt.
         let mut nb = [0u8; 32];
         let (parent, name, p, otok, plain, is_dir, ouid, ogid) = {
             let st = self.st.lock();
             let n = st.nodes.get(&ino).ok_or(ESTALE)?;
-            if !n.dynamic { return Ok(()); }
+            if !n.dynamic { return Ok(false); }
             let plain = n.spec.gate.is_none() && !n.dead && n.name.len() <= nb.len();
             if plain { nb[..n.name.len()].copy_from_slice(&n.name); }
             (n.parent, if plain { Vec::new() } else { n.name.clone() }, Self::provider(&st, n.parent), n.tok, if plain { n.name.len() } else { 0 }, matches!(n.spec.kind, Kind::Dir(_)), n.spec.uid, n.spec.gid)
         };
         let p = p.ok_or(ESTALE)?;
         let name = if plain != 0 {
-            if is_dir { if p.fresh(&nb[..plain], otok, ouid, ogid) == Some(true) { return Ok(()); } }
-            else if p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok { return Ok(()); }
+            if is_dir { if p.fresh(&nb[..plain], otok, ouid, ogid) == Some(true) { return Ok(true); } }
+            else if p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok { return Ok(false); }
             nb[..plain].to_vec()
         } else { name };
         match p.lookup(&name) {
-            Some(spec) => { let tok = p.token(&name); let want = 0; /* the node exists: its dyn_ids entry names it, the number is never recomputed */ let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok, want); } Ok(()) }
+            Some(spec) => { let tok = p.token(&name); let want = 0; /* the node exists: its dyn_ids entry names it, the number is never recomputed */ let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok, want); } Ok(false) }
             None => {
                 let mut st = self.st.lock();
                 Self::retire_dyn(&mut st, ino);
@@ -719,8 +720,12 @@ impl InodeOps for Synth {
 }
 
 impl FileOps for Synth {
+    fn open_dir_fast(&self, ino: Ino) -> Option<(Fh, OpenFlags)> {
+        match self.revalidate_ev(ino.0, false) { Ok(true) => Some((Fh(0), OpenFlags::default())), _ => None }
+    }
     fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> {
-        self.revalidate(ino.0)?;
+        // A provider directory found current by the revalidation (no gate) needs nothing else: one lock fewer per directory open.
+        if self.revalidate_ev(ino.0, false)? { return Ok((Fh(0), OpenFlags::default())); }
         // The gate runs outside the lock; its token lives in the handle.
         let mut st = self.st.lock();
         let gate = st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.gate.clone();
@@ -744,7 +749,7 @@ impl FileOps for Synth {
         let fh = st.handles.insert(Handle { snap: empty_snap(), have: false, seen, wr, tok });
         Ok((Fh(fh), OpenFlags(OpenFlags::DIRECT_IO)))
     }
-    fn release(&self, _ino: Ino, fh: Fh) { self.st.lock().handles.remove(&fh.0); }
+    fn release(&self, _ino: Ino, fh: Fh) { if fh.0 != 0 { self.st.lock().handles.remove(&fh.0); } }
     fn flush(&self, _ino: Ino, _fh: Fh) -> R<()> { Ok(()) }
     fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { Ok(()) }
     fn poll(&self, ino: Ino, fh: Fh, ev: u32) -> R<u32> {

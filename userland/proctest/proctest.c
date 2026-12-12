@@ -2130,16 +2130,20 @@ static int cmp_ll(const void *a, const void *b) { long long x = *(const long lon
 static void bench_one(const char *name, int kind, const char *path, int iters) {
     long long r[3];
     char buf[4096];
+    int hold = -1;
     for (int run = 0; run < 3; run++) {
         long long t0 = now_ns();
         for (int i = 0; i < iters; i++) {
             if (kind == 0) { int f = open(path, O_RDONLY); if (f >= 0) { if (read(f, buf, sizeof buf) < 0) {} close(f); } }
             else if (kind == 1) { int f = open(path, O_RDONLY | O_DIRECTORY); if (f >= 0) { while (syscall(SYS_getdents64, f, buf, sizeof buf) > 0) {} close(f); } }
             else if (kind == 2) { struct stat st; if (stat(path, &st)) {} }
+            else if (kind == 4) { int f = open(path, O_RDONLY | O_DIRECTORY); if (f >= 0) close(f); }
+            else if (kind == 5) { if (hold < 0) hold = open(path, O_RDONLY | O_DIRECTORY); if (hold >= 0) { lseek(hold, 0, SEEK_SET); if (syscall(SYS_getdents64, hold, buf, sizeof buf) < 0) {} } }
             else { if (readlink(path, buf, sizeof buf) < 0) {} }
         }
         r[run] = (now_ns() - t0) / iters;
     }
+    if (hold >= 0) close(hold);
     qsort(r, 3, sizeof r[0], cmp_ll);
     printf("BENCH %s %lld ns/op\n", name, r[1]);
     fflush(stdout);
@@ -2155,6 +2159,8 @@ static void bench(int iters) {
     snprintf(p, sizeof p, "/proc/%d", (int)getpid());
     bench_one("stat /proc/<pid>", 2, p, iters);
     bench_one("getdents /proc/<pid>", 1, p, iters);
+    bench_one("  open+close /proc/<pid>", 4, p, iters);
+    bench_one("  lseek+getdents held /proc/<pid>", 5, p, iters);
     bench_one("readlink /proc/self/fd/0", 3, "/proc/self/fd/0", iters);
     bench_one("stat /proc/self", 2, "/proc/self", iters);
     bench_one("open+read /proc/self/cmdline", 0, "/proc/self/cmdline", iters);

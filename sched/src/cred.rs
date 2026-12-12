@@ -447,7 +447,7 @@ pub fn proc_fresh(pid: Pid, tok: u64, uid: u32, gid: u32) -> bool {
     let rq = RUN_QUEUE.lock();
     let Some(t) = rq.find_pid(pid) else { return false };
     if tok != 0 && (t.start_ns | 1) != tok { return false; }
-    let dumpable = rq.find_pid(t.tgid).unwrap_or(t).dumpable;
+    let dumpable = if t.tgid == pid { t.dumpable } else { rq.find_pid(t.tgid).unwrap_or(t).dumpable };
     if dumpable { return (t.euid, t.egid) == (uid, gid); }
     let ns = t.userns.id();
     (crate::ns::to_k(0, ns, 0).unwrap_or(0), crate::ns::to_k(1, ns, 0).unwrap_or(0)) == (uid, gid)
