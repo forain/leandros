@@ -16,13 +16,17 @@ base, new, ...); host load ~6 (other lanes), so +-5 % is noise.
 
 Kept (B2, B3, B6):
 * `mnt::orphan_take_unused` loads `ORPHAN_DIRTY` before the swap (no global write per stat/open/unlink).
-* `fscore::serve` SERVES: the `spin::RwLock<Vec>` + `Arc` clone is a pointer-swapped table read under the same
-  per-CPU reader-epoch scheme as `registry::Registry` (2 RMWs on the reader's own line instead of 4 on shared
-  lines). `serve::with_serve`/`with_direct` borrow the `Serve`; memfs, procfs and the f2fs `route` dispatch use it
-  (no Arc clone). Writers (register/unregister, mount/umount) wait at most ~4M spins for readers and leave the old
-  table on a retire list otherwise (a reader may sleep in a long I/O call). The `Arc<Serve>` is NOT stored in the
-  registry `Mount`: Serve registration and `Registry::add` are separate calls in 20+ places in a different order per
-  filesystem, so one snapshot would need a second publish protocol; the table keeps its own epoch instead.
+* `fscore::serve` SERVES: the `spin::RwLock<Vec>` is a pointer-swapped table read under a per-CPU reader epoch
+  (two RMWs on the reader's own line); `get`/`has`/`all`/`with_direct` hold the epoch only for the table lookup
+  and clone the `Arc` (review 2026-12-12: an epoch held across `Serve::handle` stalled every f2fs umount, because
+  `f2fs::unmount` holds the F2FS_MOUNTS IoMutex while `unregister` waits for readers and every f2fs op takes the
+  same mutex; a reader that sleeps also leaks its counter if a group kill reaps it, `kill_next_group_member` only
+  defers members holding a sleeping kernel lock). So no reader ever blocks, `with_serve` is gone, and
+  `update` is a proper two-phase grace period: flip the epoch, wait for the readers of the closed parity, twice;
+  readers that start later count in the other parity and never delay a writer. A debug assert against
+  register/unregister from inside a reader is moot (the table closure takes no user code).
+  The `Arc<Serve>` is NOT stored in the registry `Mount`: Serve registration and `Registry::add` are separate calls
+  in 20+ places in a different order per filesystem.
 * `resolve_ns` borrows root/cwd (`sched::with_fs_ctx`) instead of cloning both `Arc`s (the cwd `Arc` is shared by
   all threads of a process). The output buffer is allocated before (the closure runs with IRQs off); a context
   that does not fit is retried with the exact size.
@@ -39,3 +43,6 @@ SERVES) are not visible at 4 threads on this host: stat_hot t4/t1 is only 1.2-1.
 (<= 2200 tmpfs, <= 2600 f2fs) was already met by the base (1606 / 1454) in this 4-vCPU setup.
 
 New bench rows: `ec2bench fs getppid1|getppid4 <dir> <secs>` (also in perfab's fs group).
+
+blkpgtest (suite blkpgreg) now also unmounts the f2fs volume while a child does stat/open/read on it and prints
+`umount under stat/read load: worst call N us`; it fails above 100 ms.
