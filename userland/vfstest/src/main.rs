@@ -4312,6 +4312,9 @@ unsafe fn test_pathsem_on(root: &[u8], name: &[u8]) -> bool {
     chk!(b"statx bad flag", syscall5(SYS_STATX_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f"), 0x80, 0x7ff, st.as_mut_ptr() as usize) as isize, -22);
     chk!(b"statx sync both", syscall5(SYS_STATX_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f"), 0x6000, 0x7ff, st.as_mut_ptr() as usize) as isize, -22);
     chk!(b"statx ok", syscall5(SYS_STATX_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f"), 0x100, 0x7ff, st.as_mut_ptr() as usize) as isize, 0);
+    // `int flags`: garbage in the upper half of the register is ignored (Linux takes an int)
+    chk!(b"statx hi garbage", syscall5(SYS_STATX_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f"), 0x100 | (0xdead_beefusize << 32), 0x7ff, st.as_mut_ptr() as usize) as isize, 0);
+    chk!(b"fstatat hi garbage", ps_stat(ps_p(&mut b[1], base, b"/f"), 0x100 | (0xdead_beefusize << 32), &mut st), 0);
     // open
     chk!(b"open f/", syscall4(leandros_libc::syscall::nr::OPENAT, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f/"), 0, 0) as isize, -20);
     let e = open(ps_p(&mut b[1], base, b"/ls/") as *const u8, O_RDONLY, 0);

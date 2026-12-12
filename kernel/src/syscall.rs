@@ -8953,6 +8953,7 @@ fn sys_capset(hdr_ptr: usize, data_ptr: usize) -> isize {
 /// wider statx layout.  The statx struct is 256 bytes; struct stat is 144 bytes.
 fn sys_statx(dirfd: usize, path_ptr: usize, flags: usize, _mask: usize, statxbuf_user: usize) -> isize {
     // The AT_* path flags plus the AT_STATX_SYNC_TYPE field (0x6000; both bits set is invalid).
+    let flags = flags as u32 as usize; // `int flags`: the upper half of the register is undefined
     if flags & !(0x100 | 0x800 | 0x1000 | 0x6000) != 0 || flags & 0x6000 == 0x6000 { return -22; }
     if !validate_user_buf(statxbuf_user, 256) { return -14; }
     // Built in a kernel buffer, copied out once (PAN-safe).
@@ -11766,6 +11767,7 @@ fn sys_mounts_info(index: usize, out_ptr: usize) -> isize {
 
 fn sys_newfstatat(dirfd: usize, path_ptr: usize, statbuf_ptr: usize, flags: usize) -> isize {
     // AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH only; anything else is EINVAL as on Linux.
+    let flags = flags as u32 as usize; // `int flags`: the upper half of the register is undefined
     if flags & !(0x100 | 0x800 | 0x1000) != 0 { return -22; }
     fstatat_into(dirfd, path_ptr, statbuf_ptr, flags, true)
 }
