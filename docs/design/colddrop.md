@@ -31,7 +31,7 @@ Before the readahead commit (drop fixes only) / after. L = LeandrOS, A = Linux; 
   ns/op L 94-224 us vs A 14-92 us: the gap is the miss latency (one NVMe read per 4 KiB), not a surviving cache.
 * seqread_cold sectors identical before/after; hot rows (open_close, seqread_cached, randread_cached, exec) within
   the run-to-run spread of A.
-Open: f2fs getdents/stat_cold read far more sectors than Linux; f2fs cold random miss costs ~90 us on L.
+Open: f2fs getdents/stat_cold read far more sectors than Linux; f2fs cold random miss: see "f2fs randread_4k_cold" below (no L-specific overhead).
 
 ## f2fs metadata readahead (lane f2fsmra, 2026-12-12)
 In-guest trace (x86_64 KVM, block reads per cold op, `f2fs.mra`=8 fixed): getdents_10k 18 commands / 144 blocks (1152
@@ -41,4 +41,18 @@ each). The window is now adaptive (`BlockCache::ra_window_meta`): base `f2fs.mra
 previous window ended quadruples it up to `FETCH_MAX` (32), any other miss resets to the base. Fixed mra sweep, stat_cold
 ns/op: mra=1 66 us, 8 52 us, 32 11 us; adaptive: 9.3 us (Linux 14-20 us); getdents 190-390 ns/entry (was 733); sectors
 16512 / 1344. Hot rows unchanged. randread_4k_cold is a data-path miss (pc_fill, one 4 KiB command per miss) and does not
-depend on mra: still open.
+depend on mra.
+
+## f2fs randread_4k_cold (lane f2fsrr, 2026-12-12)
+Closed, no code change. perfab x86_64 KVM (NVMe, host load ~8-9), median of 3, fs_f2fs rows (L / A):
+randread_4k_cold 2.6 us / 115 us per op (sectors 525472 / 126248); seqread_cold 2.70 / 1.72 GB/s; randread_4k_cached
+1047 / 1086 ns; stat_hot_t1 484 / 974 ns. The "2.4x slower" figure does not reproduce. f2fs runs on fscore::serve by default
+(e5e4e07e5), so read(2) misses go through the shared filemap with `ra_fault_sizing` (16-page window per random miss, not
+`pc_fill`); a 2 s run therefore pulls the whole 256 MiB file (525472 sectors, ~9.3k commands of ~28 KiB) and most ops are
+hits. Per miss in a short window (0.05-0.2 s): L 128-158 us (64 KiB read) vs Linux 112 us (4 KiB). The legacy path
+(`fscore.fs=-f2fs`, `pc_fill`, 4 KiB as is) measures L 88-106 us per op vs Linux 98-112 us: parity, ~1 command of 4 KiB per
+op on both (no extra node reads). Device floor, raw O_DIRECT 4 KiB qd1 on the same disk: p50 29 us on L, 32 us on A; the
+~60-70 us a buffered miss adds over that is the same on both guests (not f2fs or block-driver software on L: the block
+driver is called in-kernel, no IPC, interrupt-woken completion). The ~90 us figure was the legacy `pc_fill` path.
+Residual: with fault-style windows a cold random miss is ~1.2-1.4x Linux in latency but the over-read makes the 2 s row
+look 40x better; compare `sectors`, not ns/op, for this row.
