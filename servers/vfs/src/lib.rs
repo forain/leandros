@@ -2932,6 +2932,8 @@ fn pidc_put(gen: u64, caller: u32, v: u32, t: u32, r: Option<u32>) {
     let e = &PIDC[pidc_slot(caller, v, t)];
     let s0 = e.seq.load(atomic::Ordering::Relaxed);
     if s0 & 1 != 0 || e.seq.compare_exchange(s0, s0 + 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() { return; }
+    // Order the odd seq before the data stores (seqlock writer pattern); Acquire on the CAS alone does not on aarch64.
+    atomic::fence(atomic::Ordering::Release);
     e.gen.store(gen, atomic::Ordering::Relaxed); e.k1.store((caller as u64) << 32 | v as u64, atomic::Ordering::Relaxed);
     e.k2.store(t as u64, atomic::Ordering::Relaxed); e.val.store(r.map_or(PIDC_NONE, |p| p as u64), atomic::Ordering::Relaxed);
     e.seq.store(s0 + 2, atomic::Ordering::Release);
