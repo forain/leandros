@@ -1129,6 +1129,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_proc_partitions() { failures += 1; }
     if !test_proc_diskstats() { failures += 1; }
     if !test_rmdir() { failures += 1; }
+    if !test_pathsem_on(b"/tmp", b"pathsem_tmpfs\0") { failures += 1; }
+    if !test_pathsem_on(b"/home/.vfstest", b"pathsem_f2fs\0") { failures += 1; }
     if !test_rename() { failures += 1; }
     if !test_rename_replace(b"/tmp", b"rename_replace_tmpfs\0") { failures += 1; }
     if !test_rename_replace(b"/home/.vfstest", b"rename_replace_f2fs\0") { failures += 1; }
@@ -4204,3 +4206,141 @@ unsafe fn test_seek_sparse_1t() -> bool {
     unlink(F2D.as_ptr());
     report(name, ok)
 }
+
+// ── path semantics: trailing slash, `..` after a name, unknown at-flags ─────
+#[cfg(target_arch = "aarch64")] const SYS_READLINKAT_PS: usize = 78;
+#[cfg(target_arch = "x86_64")]  const SYS_READLINKAT_PS: usize = 267;
+#[cfg(target_arch = "aarch64")] const SYS_STATX_PS: usize = 291;
+#[cfg(target_arch = "x86_64")]  const SYS_STATX_PS: usize = 332;
+
+unsafe fn ps_p(buf: &mut [u8; 128], root: &[u8], sfx: &[u8]) -> usize {
+    let mut i = 0;
+    for &b in root { buf[i] = b; i += 1; }
+    for &b in sfx { buf[i] = b; i += 1; }
+    buf[i] = 0;
+    buf.as_ptr() as usize
+}
+
+unsafe fn ps_stat(p: usize, fl: usize, st: &mut [u8; 256]) -> isize {
+    syscall4(SYS_NEWFSTATAT, AT_FDCWD as usize, p, st.as_mut_ptr() as usize, fl) as isize
+}
+
+fn ps_mode(st: &[u8; 256]) -> u32 {
+    #[cfg(target_arch = "x86_64")] { u32::from_ne_bytes(st[24..28].try_into().unwrap()) }
+    #[cfg(target_arch = "aarch64")] { u32::from_ne_bytes(st[16..20].try_into().unwrap()) }
+}
+
+fn ps_ino(st: &[u8; 256]) -> u64 { u64::from_ne_bytes(st[8..16].try_into().unwrap()) }
+
+/// Linux errno for the trailing-slash / `..` rules, one directory tree (`root` is an existing directory).
+unsafe fn test_pathsem_on(root: &[u8], name: &[u8]) -> bool {
+    let mut ok = true;
+    let mut b = [[0u8; 128]; 4];
+    let mut st = [0u8; 256];
+    let mut st2 = [0u8; 256];
+    // Fresh tree: root/ps/{f, d/sub, lf->f, ls->d, ls2->d/sub}
+    let mut r0 = [0u8; 96];
+    let mut n = 0;
+    for &c in root { r0[n] = c; n += 1; }
+    for &c in b"/ps" { r0[n] = c; n += 1; }
+    let base = &r0[..n];
+    macro_rules! chk { ($what:expr, $got:expr, $want:expr) => {
+        let g: isize = $got;
+        if g != $want { ok = false; print_ps_fail($what, g, $want); }
+    } }
+    unsafe fn print_ps_fail(what: &[u8], got: isize, want: isize) {
+        let mut l = [0u8; 96];
+        let mut n = 0;
+        for &c in b"  pathsem FAIL " { l[n] = c; n += 1; }
+        for &c in what { if n < 70 { l[n] = c; n += 1; } }
+        for &c in b" got=" { l[n] = c; n += 1; }
+        let mut v = got; if v < 0 { l[n] = b'-'; n += 1; v = -v; }
+        let mut d = [0u8; 8]; let mut k = 0; if v == 0 { d[0] = b'0'; k = 1; }
+        while v > 0 { d[k] = b'0' + (v % 10) as u8; v /= 10; k += 1; }
+        while k > 0 { k -= 1; l[n] = d[k]; n += 1; }
+        l[n] = b'\n'; n += 1;
+        let _ = want;
+        write(STDOUT_FILENO, l.as_ptr(), n);
+    }
+    let rp = ps_p(&mut b[0], base, b"");
+    syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/lf"), 0);
+    syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/ls"), 0);
+    syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/ls2"), 0);
+    syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f"), 0);
+    syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/d/sub"), 0x200);
+    syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/d"), 0x200);
+    syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, rp, 0x200);
+    if mkdir(rp as *const u8, 0o755) < 0 { return report(name, false); }
+    let fd = open(ps_p(&mut b[1], base, b"/f") as *const u8, O_CREAT | O_WRONLY, 0o644);
+    if fd < 0 { return report(name, false); }
+    close(fd);
+    mkdir(ps_p(&mut b[1], base, b"/d") as *const u8, 0o755);
+    mkdir(ps_p(&mut b[1], base, b"/d/sub") as *const u8, 0o755);
+    syscall3(SYS_SYMLINKAT, b"f\0".as_ptr() as usize, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/lf"));
+    syscall3(SYS_SYMLINKAT, b"d\0".as_ptr() as usize, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/ls"));
+    syscall3(SYS_SYMLINKAT, b"d/sub\0".as_ptr() as usize, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/ls2"));
+
+    const DIR: isize = 0o040000;
+    let isdir = |st: &[u8; 256]| (ps_mode(st) & 0o170000) as isize;
+    // stat family
+    chk!(b"stat f/", ps_stat(ps_p(&mut b[1], base, b"/f/"), 0, &mut st), -20);
+    chk!(b"lstat f/", ps_stat(ps_p(&mut b[1], base, b"/f/"), 0x100, &mut st), -20);
+    chk!(b"stat f/.", ps_stat(ps_p(&mut b[1], base, b"/f/."), 0, &mut st), -20);
+    chk!(b"stat lf/", ps_stat(ps_p(&mut b[1], base, b"/lf/"), 0, &mut st), -20);
+    chk!(b"lstat lf/", ps_stat(ps_p(&mut b[1], base, b"/lf/"), 0x100, &mut st), -20);
+    chk!(b"stat missing/", ps_stat(ps_p(&mut b[1], base, b"/missing/"), 0, &mut st), -2);
+    chk!(b"stat d/", ps_stat(ps_p(&mut b[1], base, b"/d/"), 0, &mut st), 0);
+    chk!(b"d/ is dir", isdir(&st), DIR);
+    chk!(b"stat d/.", ps_stat(ps_p(&mut b[1], base, b"/d/."), 0, &mut st), 0);
+    chk!(b"stat ls/", ps_stat(ps_p(&mut b[1], base, b"/ls/"), 0, &mut st), 0);
+    chk!(b"lstat ls/ (follows)", ps_stat(ps_p(&mut b[1], base, b"/ls/"), 0x100, &mut st), 0);
+    chk!(b"lstat ls/ is dir", isdir(&st), DIR);
+    chk!(b"lstat ls is link", { ps_stat(ps_p(&mut b[1], base, b"/ls"), 0x100, &mut st); isdir(&st) }, 0o120000);
+    chk!(b"stat missing/..", ps_stat(ps_p(&mut b[1], base, b"/missing/.."), 0, &mut st), -2);
+    chk!(b"stat f/..", ps_stat(ps_p(&mut b[1], base, b"/f/.."), 0, &mut st), -20);
+    chk!(b"stat lf/..", ps_stat(ps_p(&mut b[1], base, b"/lf/.."), 0, &mut st), -20);
+    chk!(b"stat d/..", ps_stat(ps_p(&mut b[1], base, b"/d/.."), 0, &mut st), 0);
+    chk!(b"stat d/../f", ps_stat(ps_p(&mut b[1], base, b"/d/../f"), 0, &mut st), 0);
+    chk!(b"stat missing/../f", ps_stat(ps_p(&mut b[1], base, b"/missing/../f"), 0, &mut st), -2);
+    // `..` through a symlinked dir goes to the link target's parent: ls2 -> d/sub, so ls2/.. is d
+    ps_stat(ps_p(&mut b[1], base, b"/d"), 0, &mut st);
+    chk!(b"stat ls2/..", ps_stat(ps_p(&mut b[2], base, b"/ls2/.."), 0, &mut st2), 0);
+    chk!(b"ls2/.. is d (not root)", (ps_ino(&st) == ps_ino(&st2)) as isize, 1);
+    // flags
+    chk!(b"fstatat bad flag", ps_stat(ps_p(&mut b[1], base, b"/f"), 0x80, &mut st), -22);
+    chk!(b"fstatat bad flag hi", ps_stat(ps_p(&mut b[1], base, b"/f"), 0x10000, &mut st), -22);
+    chk!(b"statx bad flag", syscall5(SYS_STATX_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f"), 0x80, 0x7ff, st.as_mut_ptr() as usize) as isize, -22);
+    chk!(b"statx sync both", syscall5(SYS_STATX_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f"), 0x6000, 0x7ff, st.as_mut_ptr() as usize) as isize, -22);
+    chk!(b"statx ok", syscall5(SYS_STATX_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f"), 0x100, 0x7ff, st.as_mut_ptr() as usize) as isize, 0);
+    // open
+    chk!(b"open f/", syscall4(leandros_libc::syscall::nr::OPENAT, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f/"), 0, 0) as isize, -20);
+    let e = open(ps_p(&mut b[1], base, b"/ls/") as *const u8, O_RDONLY, 0);
+    chk!(b"open ls/", (e >= 0) as isize, 1);
+    if e >= 0 { close(e); }
+    // mkdir / rmdir / unlink / rename / readlink
+    chk!(b"mkdir f/", syscall3(SYS_MKDIRAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f/"), 0o755) as isize, -17);
+    chk!(b"mkdir nd/", syscall3(SYS_MKDIRAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/nd/"), 0o755) as isize, 0);
+    chk!(b"rmdir nd/", syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/nd/"), 0x200) as isize, 0);
+    chk!(b"rmdir f/", syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f/"), 0x200) as isize, -20);
+    chk!(b"rmdir ls/", syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/ls/"), 0x200) as isize, -20);
+    chk!(b"unlink f/", syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f/"), 0) as isize, -20);
+    chk!(b"rename f/ x", syscall4(SYS_RENAMEAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f/"), AT_FDCWD as usize, ps_p(&mut b[2], base, b"/fx")) as isize, -20);
+    chk!(b"readlink f/", syscall4(SYS_READLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f/"), st.as_mut_ptr() as usize, 64) as isize, -20);
+    chk!(b"readlink ls/", syscall4(SYS_READLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/ls/"), st.as_mut_ptr() as usize, 64) as isize, -22);
+    chk!(b"readlink ls", (syscall4(SYS_READLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/ls"), st.as_mut_ptr() as usize, 64) as isize > 0) as isize, 1);
+    // still intact after the refusals
+    chk!(b"f survives", ps_stat(ps_p(&mut b[1], base, b"/f"), 0, &mut st), 0);
+    chk!(b"ls survives", ps_stat(ps_p(&mut b[1], base, b"/ls"), 0x100, &mut st), 0);
+    // clean up
+    for s in [&b"/lf"[..], b"/ls", b"/ls2", b"/f"] { syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, s), 0); }
+    for s in [&b"/d/sub"[..], b"/d"] { syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, s), 0x200); }
+    syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, rp, 0x200);
+    let _ = (&mut st, &mut st2);
+    report(name, ok)
+}
+#[cfg(target_arch = "aarch64")] const SYS_UNLINKAT_PS: usize = 35;
+#[cfg(target_arch = "x86_64")]  const SYS_UNLINKAT_PS: usize = 263;
+#[cfg(target_arch = "aarch64")] const SYS_MKDIRAT_PS: usize = 34;
+#[cfg(target_arch = "x86_64")]  const SYS_MKDIRAT_PS: usize = 258;
+#[cfg(target_arch = "aarch64")] const SYS_RENAMEAT_PS: usize = 38;
+#[cfg(target_arch = "x86_64")]  const SYS_RENAMEAT_PS: usize = 264;

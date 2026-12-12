@@ -8903,6 +8903,8 @@ fn sys_capset(hdr_ptr: usize, data_ptr: usize) -> isize {
 /// Delegates to sys_newfstatat for the path lookup, then zero-extends to the
 /// wider statx layout.  The statx struct is 256 bytes; struct stat is 144 bytes.
 fn sys_statx(dirfd: usize, path_ptr: usize, flags: usize, _mask: usize, statxbuf_user: usize) -> isize {
+    // The AT_* path flags plus the AT_STATX_SYNC_TYPE field (0x6000; both bits set is invalid).
+    if flags & !(0x100 | 0x800 | 0x1000 | 0x6000) != 0 || flags & 0x6000 == 0x6000 { return -22; }
     if !validate_user_buf(statxbuf_user, 256) { return -14; }
     // Built in a kernel buffer, copied out once (PAN-safe).
     let mut kb = [0u64; 32];
@@ -11632,6 +11634,8 @@ fn sys_mounts_info(index: usize, out_ptr: usize) -> isize {
 }
 
 fn sys_newfstatat(dirfd: usize, path_ptr: usize, statbuf_ptr: usize, flags: usize) -> isize {
+    // AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH only; anything else is EINVAL as on Linux.
+    if flags & !(0x100 | 0x800 | 0x1000) != 0 { return -22; }
     fstatat_into(dirfd, path_ptr, statbuf_ptr, flags, true)
 }
 
@@ -11700,6 +11704,8 @@ fn stat_fast(dirfd: usize, path_ptr: usize, statbuf: usize, follow: bool) -> Opt
     let rn = copy_user_cstr_small(path_ptr, &mut raw)?;
     let abs = raw[0] == b'/';
     if !abs && dirfd as u32 as i32 as isize as usize != AT_FDCWD { return None; }
+    // A trailing slash or a `..` after a name needs the component walk (resolve_at_ns_ex).
+    if path_needs_walk(&raw[..rn]).0 { return None; }
     let mut out = [0u8; 256];
     let on = sched::with_fs_borrowed(|root, cwd, mns| {
         if mns != 0 || root.map_or(false, |r| r.len() > 1) { return None; }
@@ -12663,14 +12669,14 @@ fn sys_getdents64(fd: usize, buf_ptr: usize, count: usize) -> isize {
 }
 
 fn sys_mkdirat(dirfd: usize, path_ptr: usize, mode: usize) -> isize {
-    let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
+    let path = match resolve_at_path_ex(dirfd, path_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
     let pid = current_pid();
     let msg = make_vfs_msg(vfs::VFS_MKDIR, &[path.ptr() as u64, pack_create_mode(mode)]);
     vfs_reply_val(&vfs::handle(&msg, pid))
 }
 
 fn sys_mknodat(dirfd: usize, path_ptr: usize, mode: usize, dev: usize) -> isize {
-    let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
+    let path = match resolve_at_path_ex(dirfd, path_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
 
     // Linux `may_mknod`/`vfs_mknod`: regular files, FIFOs and sockets are open
     // to everyone; character and block devices need CAP_MKNOD in the initial
@@ -12708,7 +12714,7 @@ fn sys_mknodat(dirfd: usize, path_ptr: usize, mode: usize, dev: usize) -> isize 
 /// name is cwd-resolved.
 fn sys_symlinkat(target_ptr: usize, newdirfd: usize, linkpath_ptr: usize) -> isize {
     let target = match read_user_cstr_kpath(target_ptr) { Ok(p) => p, Err(e) => return e };
-    let link   = match resolve_at_path(newdirfd, linkpath_ptr) { Ok(p) => p, Err(e) => return e };
+    let link   = match resolve_at_path_ex(newdirfd, linkpath_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
     let msg = make_vfs_msg(vfs::VFS_SYMLINK, &[target.ptr() as u64, link.ptr() as u64]);
     vfs_reply_val(&vfs::handle(&msg, current_pid()))
 }
@@ -12739,14 +12745,14 @@ fn sys_linkat(
         Some(fd) => match fd_host_path(fd) { Some(h) => KPath::raw(&h), None => return -2 },
         None => match resolve_at_path(olddirfd, oldpath_ptr) { Ok(p) => p, Err(e) => return e },
     };
-    let new = match resolve_at_path(newdirfd, newpath_ptr) { Ok(p) => p, Err(e) => return e };
+    let new = match resolve_at_path_ex(newdirfd, newpath_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
     let msg = make_vfs_msg(vfs::VFS_LINK, &[old.ptr() as u64, new.ptr() as u64]);
     vfs_reply_val(&vfs::handle(&msg, current_pid()))
 }
 
 fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> isize {
     const AT_REMOVEDIR: usize = 0x200;
-    let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
+    let path = match resolve_at_path_ex(dirfd, path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
     let pid = current_pid();
     let tag = if flags & AT_REMOVEDIR != 0 { vfs::VFS_RMDIR } else { vfs::VFS_UNLINK };
     let msg = make_vfs_msg(tag, &[path.ptr() as u64]);
@@ -13855,6 +13861,56 @@ fn fd_host_path(fd: usize) -> Option<Vec<u8>> {
 /// old cwd-relative behaviour rather than failing, so nothing that worked
 /// before can start returning EBADF.
 fn resolve_at_path(dirfd: usize, path_ptr: usize) -> Result<KPath, isize> {
+    resolve_at_path_ex(dirfd, path_ptr, PathMode::Follow)
+}
+
+/// How a trailing slash treats the final component (see `path_walk`).
+#[derive(Clone, Copy, PartialEq)]
+enum PathMode {
+    /// Follow a final symlink and require a directory (stat, open, chdir, ...).
+    Follow,
+    /// The name is operated on, not followed (unlink, rmdir, rename): a final symlink with a slash is ENOTDIR.
+    Last,
+    /// The name is created (mkdir, mknod, symlink, link): only the way to it is checked.
+    Create,
+}
+
+/// `(needs_walk, dir_required)` for a user path: a trailing slash (or a final `.`) after a name requires a
+/// directory; a `..` after a name must be resolved against what the name is (ENOENT/ENOTDIR/symlink target's
+/// parent). Leading `..`/`.` and plain names (the hot case) answer `(false, false)`.
+#[inline]
+fn path_needs_walk(raw: &[u8]) -> (bool, bool) {
+    let mut seen = false;
+    let mut walk = false;
+    for comp in raw.split(|&b| b == b'/') {
+        if comp.is_empty() || comp == b"." { continue; }
+        if comp == b".." { if seen { walk = true; } continue; }
+        seen = true;
+    }
+    let mut dir = false;
+    if seen {
+        let last = raw.rsplit(|&b| b == b'/').next().unwrap_or(b"");
+        if last.is_empty() || last == b"." { dir = true; walk = true; }
+    }
+    (walk, dir)
+}
+
+/// Component-wise resolution of a path with a trailing slash or a `..` after a name: every name before a `..` or
+/// the final slash must exist and be a directory (or a symlink to one, followed); the result is the canonical
+/// namespace path, which `resolve_ns` then only has to vet. Cold: the plain path never gets here.
+fn path_walk(dirfd: usize, raw: &[u8], mode: PathMode, dir: bool) -> Result<Vec<u8>, isize> {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFDIR: u32 = 0o040000;
+    let res = resolve_scoped(dirfd, raw, 0, dir && mode == PathMode::Follow)?;
+    if dir && mode != PathMode::Create {
+        if let Ok((m, _)) = ns_lstat(&res) {
+            if m & S_IFMT != S_IFDIR { return Err(-20); }
+        }
+    }
+    Ok(res)
+}
+
+fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<KPath, isize> {
     let raw = copy_user_path(path_ptr)?;
     if raw.is_empty() { return Err(-2); }
     let d = dirfd as u32 as i32 as isize as usize;
@@ -13898,14 +13954,22 @@ fn resolve_at_path(dirfd: usize, path_ptr: usize) -> Result<KPath, isize> {
         }
         if let Some(h) = fd_hidden_host(sched::current_mntns(), d) { return hidden_below(h, &raw, d); }
     }
-    KPath::from_ns(resolve_at_ns(dirfd, &raw)?)
+    KPath::from_ns(resolve_at_ns_ex(dirfd, &raw, mode)?)
 }
 
 /// The namespace path `raw` names relative to `dirfd` (see resolve_at_path).
 fn resolve_at_ns(dirfd: usize, raw: &[u8]) -> Result<Vec<u8>, isize> {
+    resolve_at_ns_ex(dirfd, raw, PathMode::Follow)
+}
+
+fn resolve_at_ns_ex(dirfd: usize, raw: &[u8], mode: PathMode) -> Result<Vec<u8>, isize> {
     // dirfd is an `int`: only the low 32 bits count (a caller passing an int
     // through a variadic syscall() leaves the upper half undefined).
     let dirfd = dirfd as u32 as i32 as isize as usize;
+    let (walk, dir) = path_needs_walk(raw);
+    if walk && (dirfd == AT_FDCWD || raw.first() == Some(&b'/') || fd_hidden_host(sched::current_mntns(), dirfd).is_none()) {
+        return resolve_ns(&path_walk(dirfd, raw, mode, dir)?);
+    }
     // An absolute path ignores the dirfd entirely, per POSIX.
     if dirfd == AT_FDCWD || raw.first() == Some(&b'/') { return resolve_ns(raw); }
     // A descriptor with no name in the caller's namespace must not have its
@@ -19096,8 +19160,8 @@ fn select_wait(nfds: usize, rfds: usize, wfds: usize, efds: usize, deadline: u64
 fn sys_renameat(olddirfd: usize, old_path_ptr: usize,
                 newdirfd: usize, new_path_ptr: usize, flags: usize) -> isize {
     const RENAME_NOREPLACE: usize = 1;
-    let old = match resolve_at_path(olddirfd, old_path_ptr) { Ok(p) => p, Err(e) => return e };
-    let new = match resolve_at_path(newdirfd, new_path_ptr) { Ok(p) => p, Err(e) => return e };
+    let old = match resolve_at_path_ex(olddirfd, old_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
+    let new = match resolve_at_path_ex(newdirfd, new_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
     // EXCHANGE (2) / WHITEOUT (4) only where the filesystem implements them (memfs); EINVAL elsewhere.
     let extra_ok = flags & !(RENAME_NOREPLACE | 6) == 0 && memfs_server::covers(old.bytes()) && memfs_server::covers(new.bytes());
     if flags & !RENAME_NOREPLACE != 0 && !extra_ok { return -22; } // EINVAL
