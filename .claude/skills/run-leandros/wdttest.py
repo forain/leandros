@@ -98,8 +98,13 @@ def main(argv):
 
     try:
         # Host logic first: no boot needed.
-        r = subprocess.run(["cargo", "test", "--release", "--target", "x86_64-unknown-linux-gnu"],
-                           cwd=os.path.join(REPO, "sched/wdtcore-tests"), capture_output=True, text=True)
+        # Mac farm (no Linux cargo target there): WDT_HOST_TARGET=aarch64-apple-darwin runs the same
+        # pure-logic crate natively; WDT_CARGO_TARGET_DIR keeps the read-only tree clean. Default unchanged.
+        cargo = ["cargo", "test", "--release", "--target", os.environ.get("WDT_HOST_TARGET", "x86_64-unknown-linux-gnu")]
+        cenv = dict(os.environ)
+        if os.environ.get("WDT_CARGO_TARGET_DIR"):
+            cenv["CARGO_TARGET_DIR"] = os.environ["WDT_CARGO_TARGET_DIR"]
+        r = subprocess.run(cargo, cwd=os.path.join(REPO, "sched/wdtcore-tests"), capture_output=True, text=True, env=cenv)
         verdict("hostlogic", r.returncode == 0, "" if r.returncode == 0 else (r.stdout[-1500:] + r.stderr[-800:]))
 
         if driver._qemu_pid() is not None:

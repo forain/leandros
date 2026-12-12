@@ -1,0 +1,55 @@
+--- a/src/socket.c
++++ b/src/socket.c
+@@ -784,9 +784,35 @@
+         return -1;
+     }
+ 
++#if !defined(__linux__) && !defined(_WIN32)
++    /*
++     * No IP_RECVERR here: the only way the kernel reports a refused UDP
++     * destination is on a connected socket (ECONNREFUSED on the next
++     * send/recv). Connect to the destination (re-connecting on change) so
++     * that sorecvfrom() sees the error and answers with an ICMP unreachable.
++     */
++    if (so->so_type == IPPROTO_UDP &&
++        connect(so->s, (struct sockaddr *)&addr, sockaddr_size(&addr)) == 0) {
++        ret = send(so->s, m->m_data, m->m_len, 0);
++    } else {
++        if (so->so_type == IPPROTO_UDP) {
++            /* connect failed (e.g. broadcast): fall back to unconnected */
++            struct sockaddr sa_un;
++            memset(&sa_un, 0, sizeof(sa_un));
++            sa_un.sa_family = AF_UNSPEC;
++#ifdef __APPLE__
++            sa_un.sa_len = sizeof(sa_un);
++#endif
++            (void)connect(so->s, &sa_un, sizeof(sa_un));
++        }
++        ret = sendto(so->s, m->m_data, m->m_len, 0, (struct sockaddr *)&addr,
++                     sockaddr_size(&addr));
++    }
++#else
+     /* Don't care what port we get */
+     ret = sendto(so->s, m->m_data, m->m_len, 0, (struct sockaddr *)&addr,
+                  sockaddr_size(&addr));
++#endif
+     if (ret < 0)
+         return -1;
+ 
+--- a/src/udp.c
++++ b/src/udp.c
+@@ -230,6 +230,14 @@
+         m->m_data -= iphlen;
+         *ip = save_ip;
+         DEBUG_MISC("udp tx errno = %d-%s", errno, g_strerror(errno));
++#if !defined(__linux__) && !defined(_WIN32)
++        /* connected-socket send reports a previously refused port */
++        if (errno == ECONNREFUSED) {
++            icmp_send_error(m, ICMP_UNREACH, ICMP_UNREACH_PORT, 0,
++                            g_strerror(errno));
++            goto bad;
++        }
++#endif
+         icmp_send_error(m, ICMP_UNREACH, ICMP_UNREACH_NET, 0, g_strerror(errno));
+         goto bad;
+     }

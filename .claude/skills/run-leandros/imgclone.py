@@ -5,8 +5,8 @@ import subprocess
 import sys
 
 
-# argv prefix for a copy-on-write clone: APFS `cp -c` on macOS, reflink elsewhere (GNU cp -c is not a clone flag)
-CPC = ["cp", "-c"] if sys.platform == "darwin" else ["cp", "--reflink=auto", "--sparse=always"]
+# argv prefix for a copy-on-write clone: APFS `/bin/cp -c` on macOS (absolute: Homebrew coreutils gnubin cp shadows it and has no -c), reflink elsewhere
+CPC = ["/bin/cp", "-c"] if sys.platform == "darwin" else ["cp", "--reflink=auto", "--sparse=always"]
 
 
 def clone_file(src, dst):
@@ -18,7 +18,7 @@ def clone_file(src, dst):
         pass
     # GNU cp accepts -c (= --preserve=context) and would make a full dense copy, so
     # only use it on macOS.
-    clone = ["cp", "-c", src, dst] if sys.platform == "darwin" else ["cp", "--reflink=always", src, dst]
+    clone = ["/bin/cp", "-c", src, dst] if sys.platform == "darwin" else ["cp", "--reflink=always", src, dst]
     for cmd in (clone, ["cp", "--reflink=always", src, dst],
                 ["cp", "--sparse=always", src, dst]):
         if subprocess.run(cmd, stderr=subprocess.DEVNULL).returncode == 0:
