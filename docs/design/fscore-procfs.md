@@ -202,7 +202,38 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   (about 2.3k cycles of ~19k): the remaining non-generator cost is spread thin (credentials for the open, 2 pid resolutions
   (`revalidate` + snapshot), snapshot Vec + Arc, the OFile path, add_file). The next step would be an Fs-level token that carries the
   resolved tid from open to read, and a lazy credential for the open of a world-readable memoised path.
-* **Pid/task directory claim** (`vfs_server::PID_DIRS_ON_SYNTH`) stays OFF: not retried (budget went to the open path above).
+* **Pid/task directory claim** stays OFF (lane procdirs, retried): now the runtime knob `procfs.piddirs=1` (`vfs_server::pid_dirs_on_synth`,
+  default off, kept so the code is testable: proc/procps/procdirfd suites pass with it on, x86).
+  Generic pieces landed in `fscore::synth` and benefit any provider directory:
+  * `DirProvider::dir_ents(cursor, max, known, out)`: batched listing; the provider resolves the task once per batch, hands back the
+    token and wanted inode number with each entry, and answers `spec: None` for a child already interned with the same token (no
+    `Spec`/closure allocation, no per-entry `lookup`, `ino_of` or `token`). `PROC_PID_ENTRIES` names are `Cow::Borrowed` (no allocation).
+  * `DirProvider::listing_key()`: a complete listing is cached on the node and replayed with no provider call while the key holds
+    (`/proc/<pid>`: static table; `/proc/<pid>/task`: `sched::task_gen()` (bumped at task enqueue/remove and leader promotion) x reader pid ns).
+  * `DirProvider::fresh(name, tok, uid, gid)`: revalidation of a child *directory* in one call (`sched::cred::proc_fresh`: one task-table
+    lock for liveness, start token and dump owner) instead of rebuilding its spec.
+  Profile (x86 KVM, rdtsc, cycles): before, per `getdents /proc/<pid>` 12.5k ns = 25 entries x (family lookup + owner + token +
+    `ino_of` path hash + 2 Arcs + name Vec); after the batch 7.5k; readdir body 8.3k cyc (revalidate 2.2k, provider 2.7k x 1.5 calls, intern/push 3.2k);
+    with the listing cache a replay is ~1.7k cyc incl. a 0.85k revalidation. Remaining gap is per-call overhead of a claimed path (claim predicate:
+    pid parse + 2 locks, walk memo, dispatch, revalidation) x 4 syscalls per bench iteration, about +0.2 us each (stat /proc/<pid> 0.9 -> 1.1 us).
+  Result (ns/op, x86 KVM, 20000 iterations, median of 3; aarch64 TCG 5000 iterations, noisy host):
+
+| row | x86 synth default | x86 piddirs=1 | x86 legacy (synth=0) | a64 synth default | a64 piddirs=1 | a64 legacy |
+|---|---|---|---|---|---|---|
+| getdents /proc/<pid> | 2741 | 4101 | 2739 | 65.2 us | 110 us | 57.0 us |
+| getdents /proc/<pid>/task | 3569 | 3905 | 3592 | 86.5 us | 109 us | 80.6 us |
+| stat /proc/<pid> | 913 | 1044 | 893 | 21.1 us | 27.3 us | 20.4 us |
+| open+read /proc/self/status | 4327 | 4371 | 3806 | 109.6 us | 109.6 us | 94.5 us |
+| open+read /proc/<pid>/stat | 4587 | 4607 | 4059 | 114.1 us | 110.8 us | 93.8 us |
+| open+read /proc/self/cmdline | 3035 | 3031 | 3043 | - | - | - |
+| readlink /proc/self/fd/0 | 847 | 841 | 849 | - | - | - |
+| stat /proc/self | 1021 | 1145 | 993 | 42.6 us | 26.4 us | 21.0 us |
+
+  The gate (every row <= `procfs.synth=0`) is not met: piddirs=1 is ~1.5x on `getdents /proc/<pid>`, still 10 % on the task directory, and the
+  x86 status/stat gap (+13 %, see above) is untouched. So the claim, the dump owner + start token on pid dirs, the `fd/`/`fdinfo/` families and
+  deleting the legacy arms stay undone; `pid_reuse_dirfd` still SKIPs (`reuse clone3`: the test cannot force the pid number back). The next
+  step is to cut the per-call cost of a claimed path (cache the claim decision per (pid, TASK_GEN); a combined claim+revalidate lock) rather than
+  the listing.
 * **`Serve::strict_samedir` review**: it only matters when `host.strict_links()` (a task in a mount namespace; the namespace walker
   re-resolves links textually) and is set on the /proc Serve only. It allows exactly the links whose target text is one plain name
   (no `/`, not `.`/`..`): `/proc/self` -> `<tgid>`. `thread-self` (`<tgid>/task/<tid>`) and anything absolute still fail closed. The
