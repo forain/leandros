@@ -2870,7 +2870,10 @@ enum FillErr {
 /// window, placeholders, one read of the whole run into fresh frames,
 /// publish. Ok(pages published).
 fn pc_fill(port: u32, ino: u32, key: u64, pg: u64, req: usize, mode: PcMode) -> Result<usize, FillErr> {
-    let want = mm::pagecache::ra_window(key, pg, req.min(PC_RA_MAX), PC_RA_MAX);
+    // read(2) misses use the read-path window (small random reads are fetched as is, like Linux and the shared filemap);
+    // faults keep the mmap window.
+    let want = if mode == PcMode::Fault { mm::pagecache::ra_window(key, pg, req.min(PC_RA_MAX), PC_RA_MAX) }
+               else { mm::pagecache::ra_window_read(key, pg, req.min(PC_RA_MAX), PC_RA_MAX) };
     if !mm::pagecache::make_room(want, mode == PcMode::Fault) {
         mm::pagecache::COUNTERS.bypass.fetch_add(1, atomic::Ordering::Relaxed);
         return Err(FillErr::NoRoom);
