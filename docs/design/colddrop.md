@@ -42,3 +42,13 @@ previous window ended quadruples it up to `FETCH_MAX` (32), any other miss reset
 ns/op: mra=1 66 us, 8 52 us, 32 11 us; adaptive: 9.3 us (Linux 14-20 us); getdents 190-390 ns/entry (was 733); sectors
 16512 / 1344. Hot rows unchanged. randread_4k_cold is a data-path miss (pc_fill, one 4 KiB command per miss) and does not
 depend on mra: still open.
+
+## f2fs read(2) readahead = Linux request-sized (lane rara, 2026-12-12)
+The fscore filemap already has a Linux-style per-file read state (`pagecache::ra_window_read`: a miss that is neither at page 0 nor
+at the previous fill's end reads exactly the request and resets the window; a miss at the end of the last fill doubles it, first read
+4x/2x the request, min 4 pages). f2fs opted out (`ra_fault_sizing`, 16-page window per miss, 11822ca8f), which caused the 4.2x over-read.
+Fix: f2fs drops the override, so plain reads use `ra_window_read` like xfs/ext; mmap/exec faults keep the separate fault state (`ra_window`).
+perfab x86_64 KVM, median of 3, fs_f2fs (A = Linux first, L second): randread_4k_cold sectors 144112 / 525472 -> 119792 / 143680 (1.2x);
+ns/op 100 us / 2.3 us (hits on the over-read) -> 122 us / 96.6 us (parity); seqread_cold 2.11 / 3.05 -> 1.87 / 2.70 GB/s (sectors identical,
+spread of the loaded host); mmap_fault_cold sectors 131088 / 131456 unchanged; randread_4k_cached 0.93 / 0.97 -> 1.07 / 1.23 us (noise);
+stat_hot_t1 0.90 / 0.48 -> 1.0 / 0.52 us. fs_xfs unchanged (already request-sized).
