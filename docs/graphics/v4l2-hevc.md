@@ -36,6 +36,8 @@ OUTPUT `HEVC` (an Annex-B byte stream, any chunking), CAPTURE linear `NV12` (the
 
 Correctness was measured against software decoding with `framecrc`: the full clip set up to 2160p is bit-identical on the stateful node, and the stateless node matches software on the matrix of WPP, multiple slices, scaling lists and QP/deblock offsets.
 
+**Buffer and selection details (December 2026).** `CREATE_BUFS` keeps, per buffer, the plane lengths it was created with and `QUERYBUF` reports them (vb2 semantics; `v4l2-compliance` `test-buffers`). The selection ioctls accept the single-plane `CAPTURE`/`OUTPUT` types on multi-plane nodes, because rpi-ffmpeg reads the stateful crop with `G_SELECTION` type `CAPTURE`.
+
 ## Userland
 
 - **FFmpeg on aarch64** is the `rpi-ffmpeg9` APK from the public LeandrOS APK repository (`forain/leandros-apk`, repository `leandros`, signed index pinned by `ports/apk/keys`): FFmpeg 9.1 plus the Raspberry Pi patch set (DRM_PRIME `hevc_v4l2m2m`, the V4L2 Request HEVC hwaccel, SAND and `NV12_COL128`, the `unsand` filter). `ports/alpine/world.aarch64` lists `rpi-ffmpeg9-libs` (it provides and replaces the `ffmpeg-lib*` names, `libavcodec.so.63`) and `rpi-ffmpeg9-tools` (`/usr/bin/ffmpeg`, `ffprobe`). x86_64 keeps Alpine's stock FFmpeg. Try `ffmpeg -hwaccel drm -i clip.hevc -f null -` (stateless) or `ffmpeg -c:v hevc_v4l2m2m -i clip.hevc -f null -` (stateful).
