@@ -603,6 +603,16 @@ static void sockcost(void) {
 #define FS_MID (64u << 20)
 static char fs_root[400];
 static void fs_path(char *o, size_t n, const char *rel) { snprintf(o, n, "%s/%s", fs_root, rel); }
+static unsigned long long fs_nvme_sectors(void) {
+    FILE *f = fopen("/proc/diskstats", "r");
+    char l[512]; unsigned long long tot = 0;
+    while (f && fgets(l, sizeof l, f)) {
+        unsigned ma, mi; char nm[64]; unsigned long long a, b, c;
+        if (sscanf(l, "%u %u %63s %llu %llu %llu", &ma, &mi, nm, &a, &b, &c) == 6 && strncmp(nm, "nvme", 4) == 0 && strchr(nm + 4, 'p') == 0) tot += c;
+    }
+    if (f) fclose(f);
+    return tot;
+}
 static int fs_drop(void) {
     sync();
     int fd = open("/proc/sys/vm/drop_caches", O_WRONLY);
@@ -699,22 +709,26 @@ static void fs_threads(const char *name, int kind, int nt, double secs) {
 static void fs_getdents(void) {
     char p[512]; fs_path(p, sizeof p, "d10k");
     int dr = fs_drop(), cnt = 0;
+    unsigned long long sc0 = fs_nvme_sectors();
     uint64_t t0 = now_ns();
     DIR *d = opendir(p); struct dirent *e;
     while (d && (e = readdir(d))) cnt++;
     if (d) closedir(d);
     double cold = (double)(now_ns() - t0);
+    unsigned long long sc = fs_nvme_sectors() - sc0;
     uint64_t t1 = now_ns(); int tot = 0;
     for (int r = 0; r < 10; r++) { d = opendir(p); while (d && (e = readdir(d))) tot++; if (d) closedir(d); }
     double hot = (double)(now_ns() - t1);
-    emit("getdents_10k", "\"entries\":%d,\"cold_ns_per_entry\":%.0f,\"ns_per_op\":%.0f,\"drop_err\":%d,\"errno\":%d", cnt, cnt ? cold / cnt : 0.0, tot ? hot / tot : 0.0, dr, d || cnt ? 0 : errno);
+    emit("getdents_10k", "\"entries\":%d,\"cold_ns_per_entry\":%.0f,\"ns_per_op\":%.0f,\"sectors\":%llu,\"drop_err\":%d,\"errno\":%d", cnt, cnt ? cold / cnt : 0.0, tot ? hot / tot : 0.0, sc, dr, d || cnt ? 0 : errno);
 }
 static void fs_stat_cold(void) {
     char q[600]; struct stat st; int err = 0;
     int dr = fs_drop();
+    unsigned long long sc0 = fs_nvme_sectors();
     uint64_t t0 = now_ns();
     for (int i = 0; i < 2000; i++) { snprintf(q, sizeof q, "%s/cold/f%04d", fs_root, i); if (stat(q, &st)) err = errno; }
-    emit("stat_cold", "\"ns_per_op\":%.0f,\"drop_err\":%d,\"errno\":%d", (double)(now_ns() - t0) / 2000, dr, err);
+    double e = (double)(now_ns() - t0) / 2000;
+    emit("stat_cold", "\"ns_per_op\":%.0f,\"sectors\":%llu,\"drop_err\":%d,\"errno\":%d", e, fs_nvme_sectors() - sc0, dr, err);
 }
 static void fs_seq(const char *name, int cold) {
     static char buf[131072];
@@ -723,12 +737,13 @@ static void fs_seq(const char *name, int cold) {
     int fd = open(p, O_RDONLY);
     if (fd < 0) { emit(name, "\"errno\":%d", errno); return; }
     if (!cold) { while (read(fd, buf, sizeof buf) > 0) { } lseek(fd, 0, SEEK_SET); } else { dr = fs_drop(); }
+    unsigned long long sc0 = fs_nvme_sectors();
     uint64_t t0 = now_ns(), tot = 0; ssize_t r;
     while ((r = read(fd, buf, sizeof buf)) > 0) tot += (uint64_t)r;
     if (r < 0) err = errno;
     double e = (double)(now_ns() - t0) / 1e9;
     close(fd);
-    emit(name, "\"mb_per_s\":%.1f,\"gb_per_s\":%.3f,\"bytes\":%llu,\"drop_err\":%d,\"errno\":%d", (double)tot / e / 1e6, (double)tot / e / 1e9, (unsigned long long)tot, dr, err);
+    emit(name, "\"mb_per_s\":%.1f,\"gb_per_s\":%.3f,\"bytes\":%llu,\"sectors\":%llu,\"drop_err\":%d,\"errno\":%d", (double)tot / e / 1e6, (double)tot / e / 1e9, (unsigned long long)tot, fs_nvme_sectors() - sc0, dr, err);
 }
 static void fs_rand(const char *name, int cold, double secs) {
     static char buf[4096];
@@ -736,6 +751,7 @@ static void fs_rand(const char *name, int cold, double secs) {
     int fd = open(p, O_RDONLY), dr = 0, err = 0;
     if (fd < 0) { emit(name, "\"errno\":%d", errno); return; }
     if (!cold) { static char b2[131072]; while (read(fd, b2, sizeof b2) > 0) ; } else dr = fs_drop();
+    unsigned long long sc0 = fs_nvme_sectors();
     uint64_t s = 0x9e3779b97f4a7c15ull, ops = 0, t0 = now_ns(), lim = (uint64_t)(secs * 1e9);
     do {
         for (int i = 0; i < 16; i++) {
@@ -746,7 +762,7 @@ static void fs_rand(const char *name, int cold, double secs) {
     } while (now_ns() - t0 < lim && !err);
     double e = (double)(now_ns() - t0) / 1e9;
     close(fd);
-    emit(name, "\"iops\":%.0f,\"ns_per_op\":%.0f,\"drop_err\":%d,\"errno\":%d", (double)ops / e, e * 1e9 / (double)ops, dr, err);
+    emit(name, "\"iops\":%.0f,\"ns_per_op\":%.0f,\"sectors\":%llu,\"drop_err\":%d,\"errno\":%d", (double)ops / e, e * 1e9 / (double)ops, fs_nvme_sectors() - sc0, dr, err);
 }
 static void fs_write_fsync(double secs) {
     static char buf[4096];
@@ -771,11 +787,13 @@ static void fs_mmap(const char *name, int cold) {
     char *m = mmap(0, FS_MID, PROT_READ, MAP_PRIVATE, fd, 0);
     if (m == MAP_FAILED) { emit(name, "\"drop_err\":%d,\"errno\":%d", dr, errno); close(fd); return; }
     volatile char sink = 0;
+    unsigned long long sc0 = fs_nvme_sectors();
     uint64_t t0 = now_ns();
     for (size_t o = 0; o < FS_MID; o += 4096) sink += m[o];
     double e = (double)(now_ns() - t0);
+    unsigned long long sc = fs_nvme_sectors() - sc0;
     (void)sink; munmap(m, FS_MID); close(fd);
-    emit(name, "\"ns_per_op\":%.0f,\"drop_err\":%d,\"errno\":0", e / (FS_MID / 4096), dr);
+    emit(name, "\"ns_per_op\":%.0f,\"sectors\":%llu,\"drop_err\":%d,\"errno\":0", e / (FS_MID / 4096), sc, dr);
 }
 static void fs_exec(double secs) {
     char p[512]; fs_path(p, sizeof p, "bin/nop");
@@ -833,16 +851,6 @@ static void fs_copy(const char *name, int cfr) {
     emit(name, "\"mb_per_s\":%.1f,\"bytes\":%llu,\"errno\":%d", (double)tot / e / 1e6, (unsigned long long)tot, err);
 }
 // drop_caches proof: a re-read of `mid` after the drop must read it from the device again.
-static unsigned long long fs_nvme_sectors(void) {
-    FILE *f = fopen("/proc/diskstats", "r");
-    char l[512]; unsigned long long tot = 0;
-    while (f && fgets(l, sizeof l, f)) {
-        unsigned ma, mi; char nm[64]; unsigned long long a, b, c;
-        if (sscanf(l, "%u %u %63s %llu %llu %llu", &ma, &mi, nm, &a, &b, &c) == 6 && strncmp(nm, "nvme", 4) == 0 && strchr(nm + 4, 'p') == 0) tot += c;
-    }
-    if (f) fclose(f);
-    return tot;
-}
 static unsigned long fs_cached_kb(void) {
     FILE *f = fopen("/proc/meminfo", "r");
     char l[256]; unsigned long v = 0;
@@ -865,9 +873,9 @@ static void fs_dropcheck(void) {
     unsigned long c1 = fs_cached_kb();
     t0 = now_ns(); fs_readall(p); double cold = (double)(now_ns() - t0);
     unsigned long long s2 = fs_nvme_sectors(); unsigned long c2 = fs_cached_kb();
-    // the xfs server reads through blkdev::raw_read, which /proc/diskstats does not count on LeandrOS: there the
-    // dropped page cache being refilled by the cold pass (Cached grows by >= 90% of the file) stands in for the sector count
-    int dev_read = s2 - s1 >= (FS_MID / 512) * 9 / 10 || (s2 == s1 && c2 - c1 >= (FS_MID / 1024) * 9 / 10);
+    // sectors only (blkdev accounts every read path since lane colddrop): the cold pass reads >= 90% of the file again
+    int dev_read = s2 - s1 >= (FS_MID / 512) * 9 / 10;
+    (void)c2;
     int ok = dr == 0 && s1 - s0 < 2048 && dev_read && c0 > c1;
     emit("dropcheck", "\"pass\":%d,\"cached_kb_before\":%lu,\"cached_kb_after\":%lu,\"sectors_hot\":%llu,\"sectors_cold\":%llu,\"hot_ms\":%.1f,\"cold_ms\":%.1f,\"drop_err\":%d,\"errno\":0",
          ok, c0, c1, s1 - s0, s2 - s1, hot / 1e6, cold / 1e6, dr);
