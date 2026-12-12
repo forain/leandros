@@ -10515,11 +10515,17 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     // chain and the per-open route scan (the result is the same either way: such a path is the mount's).
     let mut dev_pre: Option<(u32, i64)> = None;
     if raw_ok && self_link.is_none() && devtmpfs::on() && path.starts_with(b"/dev/") && !dev_special(path) {
-        devtmpfs::settle_if_pending();
+        // A changed table settles at once; a disk the registry has not mirrored yet (the driver-polling half of
+        // `pending`) matters only to a node that is missing (ENOENT) or a block node (it may be gone).
+        if devtmpfs::dirty() { devtmpfs::settle(); }
         if let Some(port) = dev_route_port() {
-            if let Some(Some(v)) = fscore::serve::with_direct(port, |sv| sv.open_direct(&FSCORE_HOST, &pbuf[..plen], flags as u64, pid)) {
-                dev_pre = Some((port, v));
+            let go = || fscore::serve::with_direct(port, |sv| sv.open_direct(&FSCORE_HOST, &pbuf[..plen], flags as u64, pid));
+            let mut r = go();
+            if let Some(Some(v)) = r {
+                let blk = v <= -DEVNODE_BASE && v > -FIFO_BASE && (-v - DEVNODE_BASE) >> 32 & 1 == 1;
+                if (v == -2 || blk) && devtmpfs::pending() { devtmpfs::settle(); r = go(); }
             }
+            if let Some(Some(v)) = r { dev_pre = Some((port, v)); }
         }
     }
     let kind = if let Some(l) = self_link {

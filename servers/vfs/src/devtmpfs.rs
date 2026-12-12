@@ -50,6 +50,9 @@ pub fn changed() {
 /// Is there something to settle (a flagged change or a disk the registry has not seen)?
 #[inline] pub fn pending() -> bool { on() && (DIRTY.load(Ordering::Acquire) || block::stale()) }
 
+/// A flagged table change is waiting (the cheap half of [`pending`]: one load, no driver calls).
+#[inline] pub fn dirty() -> bool { on() && DIRTY.load(Ordering::Acquire) }
+
 pub fn settle_if_pending() { if pending() { settle(); } }
 
 /// The instance is mounted: create the fixed entries and every node the tables hold.
