@@ -6561,11 +6561,6 @@ pub(crate) fn pid_on_cpu(cpu: usize) -> u32 { CURRENT_PID[cpu.min(MAX_CPUS - 1)]
 /// every dump is a kernel-side yield-spin (the idle-CPU floor of 2026-09-16
 /// was three of those), one that is "out" is a userland busy loop. One
 /// relaxed store on entry and exit; the pid load is a per-CPU atomic.
-/// Slot of `pid` in `LAST_SYSCALL*`: sequential pids are 64 B apart (8 u64 slots), so threads running on different
-/// CPUs do not write the same cache line on every syscall. A bijection on the 10 low bits: same 1024 slots, same
-/// collision set as `pid & 1023`.
-#[inline(always)]
-fn sc_slot(pid: u32) -> usize { let p = pid as usize & 1023; ((p & 127) << 3) | (p >> 7) }
 static LAST_SYSCALL: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
 /// Per-pid address of the user frame of the syscall in progress (same index
 /// as `LAST_SYSCALL`): it lives on the task's kernel stack, so a blocked task's
@@ -6577,8 +6572,8 @@ pub fn note_syscall_enter(number: usize, frame_ptr: usize) {
     let id = unsafe { cpu_id() }.min(MAX_CPUS - 1);
     CUR_SYSCALL[id].store(number as u32, Ordering::Relaxed);
     let pid = CURRENT_PID[id].load(Ordering::Relaxed);
-    LAST_SYSCALL_FRAME[sc_slot(pid)].store(frame_ptr, Ordering::Relaxed);
-    LAST_SYSCALL[sc_slot(pid)]
+    LAST_SYSCALL_FRAME[(pid as usize) & 1023].store(frame_ptr, Ordering::Relaxed);
+    LAST_SYSCALL[(pid as usize) & 1023]
         .store(((pid as u64) << 32) | ((number as u64) << 1) | 1, Ordering::Relaxed);
     sysacct::enter(id);
 }
@@ -6596,7 +6591,7 @@ fn wait_view(tid: Pid) -> Option<WaitView> {
         if let Some(rq) = RUN_QUEUE.try_lock() {
             let t = rq.find_pid(tid)?;
             let st = t.eff_state();
-            let slot = LAST_SYSCALL[sc_slot(tid)].load(Ordering::Relaxed);
+            let slot = LAST_SYSCALL[(tid as usize) & 1023].load(Ordering::Relaxed);
             let in_sc = (slot >> 32) as u32 == tid && slot & 1 != 0;
             return Some(WaitView {
                 blocked: st == TaskState::Blocked,
@@ -6604,7 +6599,7 @@ fn wait_view(tid: Pid) -> Option<WaitView> {
                 blocked_on: t.blocked_on,
                 futex: t.blocked_futex != 0,
                 nr: if in_sc { Some(((slot >> 1) & 0xffff) as u32) } else { None },
-                frame: if in_sc { LAST_SYSCALL_FRAME[sc_slot(tid)].load(Ordering::Relaxed) } else { 0 },
+                frame: if in_sc { LAST_SYSCALL_FRAME[(tid as usize) & 1023].load(Ordering::Relaxed) } else { 0 },
             });
         }
         core::hint::spin_loop();
@@ -6704,7 +6699,7 @@ pub fn note_syscall_exit(ret: isize) {
         sysacct::exit(id, CURRENT_TGID[id].load(Ordering::Relaxed), nr, ret);
     }
     let pid = CURRENT_PID[id].load(Ordering::Relaxed);
-    let slot = &LAST_SYSCALL[sc_slot(pid)];
+    let slot = &LAST_SYSCALL[(pid as usize) & 1023];
     let v = slot.load(Ordering::Relaxed);
     if (v >> 32) as u32 == pid { slot.store(v & !1, Ordering::Relaxed); }
 }
@@ -7671,7 +7666,7 @@ fn report_segv(pid: Pid, addr: usize, is_write: bool) {
     ps(" exit_owner="); pn(owner as usize);
     // What the leader (main thread) last entered: an exiting process's main
     // thread sits in exit_group (0xe7 x86 / 0x5e arm) or in its atexit work.
-    let l = LAST_SYSCALL[sc_slot(tgid)].load(Ordering::Relaxed);
+    let l = LAST_SYSCALL[(tgid as usize) & 1023].load(Ordering::Relaxed);
     if (l >> 32) as u32 == tgid as u32 {
         ps(" leader_last="); ph(((l >> 1) & 0x7FFF_FFFF) as usize);
         ps(if l & 1 != 0 { "/in" } else { "/out" });
@@ -7868,7 +7863,7 @@ pub fn dump_tasks() {
         }
         if t.vfork_pending { print_str(" vfork_pending"); }
         // Last syscall entered by this pid and whether it is still inside it.
-        let l = LAST_SYSCALL[sc_slot(t.pid)].load(Ordering::Relaxed);
+        let l = LAST_SYSCALL[(t.pid as usize) & 1023].load(Ordering::Relaxed);
         if (l >> 32) as u32 == t.pid {
             print_str(" last=0x"); ph(((l >> 1) & 0x7FFF_FFFF) as usize);
             print_str(if l & 1 != 0 { " in" } else { " out" });
@@ -8533,7 +8528,7 @@ fn scheduler_run_loop() -> ! {
             CUR_SYSCALL[id].store(sc_saved.0, Ordering::Relaxed);
             sysacct::on_dispatch(id, sc_saved.0, sc_saved.1, sc_saved.2, dispatched_ns);
             if idlestat::ENABLED {
-                let l = LAST_SYSCALL[sc_slot(dispatched_pid)].load(Ordering::Relaxed);
+                let l = LAST_SYSCALL[(dispatched_pid as usize) & 1023].load(Ordering::Relaxed);
                 let sc = if (l >> 32) as u32 == dispatched_pid && l & 1 != 0 {
                     ((l >> 1) & 0x7FFF_FFFF) as u32
                 } else { u32::MAX };
