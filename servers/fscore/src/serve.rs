@@ -1158,6 +1158,18 @@ impl Serve {
         };
         Some(self.open_finish_v(host, node, full, flags, &lc, false, &[]))
     }
+    /// `stat`/`lstat` of `full` (the host path) straight into the kernel buffer `out`, as `handle` would answer a
+    /// `VFS_STAT`/`VFS_LSTAT` message from the per-CPU path cache: no `Message`, no path re-read. `None`: not
+    /// answerable here (owner gate, cache miss, link redirect), the caller takes the message path.
+    pub fn stat_direct(&self, host: &dyn Host, full: &[u8], follow: bool, caller: u32, out: u64) -> Option<i64> {
+        if self.owner_gate.load(SeqCst) != 0 { return None; }
+        let lc = LazyCred::new(host, caller);
+        match self.walk_fast(host, rel(self.pfx(), full), follow, &lc, None)? {
+            Ok(n) => { host.write_stat(out, n.ino, &n.v.attr); Some(0) }
+            Err(Wr::E(e)) => Some(e.neg()),
+            Err(Wr::Redirect) => None,
+        }
+    }
     /// `close(2)` of open file `fid` (no credentials needed).
     pub fn close_direct(&self, fid: u64) -> i64 {
         if self.file(fid).is_none() { return EBADF.neg(); }

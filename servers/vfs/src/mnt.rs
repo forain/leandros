@@ -218,6 +218,9 @@ pub fn orphan_adopt(old: &[u8], new: &[u8]) {
 }
 pub fn is_orphan(path: &[u8]) -> bool { ORPHANS.lock().iter().any(|o| o.0.as_slice() == path) }
 pub fn orphans_any() -> bool { !ORPHANS.lock().is_empty() }
+/// A scan of the orphans is pending (read only, `orphan_take_unused` clears it).
+#[inline]
+pub fn orphan_dirty() -> bool { ORPHAN_DIRTY.load(Ordering::Relaxed) }
 /// A mount went away: an orphan may be unreferenced now.
 pub fn orphan_mark_dirty() { if orphans_any() { ORPHAN_DIRTY.store(true, Ordering::Release); } }
 /// Orphans no mount refers to any more (removed from the registry); `[]`

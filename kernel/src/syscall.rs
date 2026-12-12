@@ -9899,8 +9899,7 @@ fn sys_close(fd: usize) -> isize {
         // hung cosmic-term's exit in tokio's blocking-pool shutdown).
         if !fd_private() { epoll_release_fd(pid, ep_cur(), fd); }
     }
-    let msg = make_vfs_msg(vfs::VFS_CLOSE, &[fd as u64]);
-    vfs_reply_val(&vfs::handle(&msg, pid))
+    vfs::op::close(pid, fd)
 }
 
 /// Real Linux `struct stat` size: 144 bytes on x86-64, but only 128 on
@@ -11725,6 +11724,83 @@ fn sys_newfstatat(dirfd: usize, path_ptr: usize, statbuf_ptr: usize, flags: usiz
 /// stack `struct stat` this way; validating it as user memory rejected every
 /// kernel address (kernel stacks live above the user/kernel split), so statx
 /// returned `-EFAULT` unconditionally.
+/// Copy the user C string at `ptr` into `buf` (NUL excluded) without allocating. `None`: fault, null, empty, or no
+/// NUL within `buf` (the general path produces the errno).
+fn copy_user_cstr_small(ptr: usize, buf: &mut [u8; 256]) -> Option<usize> {
+    if ptr == 0 || !validate_user_buf(ptr, 1) { return None; }
+    let mut p = ptr;
+    let mut got = 0usize;
+    loop {
+        let n = (4096 - (p & 4095)).min(256 - got);
+        if n == 0 { return None; }
+        if unsafe { sched::uaccess::copy_from_user(buf.as_mut_ptr().add(got), p, n) } != 0 { return None; }
+        if let Some(z) = buf[got..got + n].iter().position(|&b| b == 0) {
+            return if got + z == 0 { None } else { Some(got + z) };
+        }
+        got += n;
+        p += n;
+    }
+}
+
+/// `resolve_ns` for the unjailed case on a stack buffer: root "/" (or none), borrowed cwd, lexical `.`/`..`.
+/// `None` for anything the general path must judge (long result, long component, reserved trees).
+fn normalize_stack(raw: &[u8], abs: bool, cwd: &[u8], out: &mut [u8; 256]) -> Option<usize> {
+    let mut n = 1usize;
+    out[0] = b'/';
+    if !abs && cwd.first() == Some(&b'/') {
+        if cwd.len() >= 255 { return None; }
+        out[..cwd.len()].copy_from_slice(cwd);
+        n = cwd.len();
+    }
+    for comp in raw.split(|&b| b == b'/') {
+        if comp.is_empty() || comp == b"." { continue; }
+        if comp == b".." {
+            if n > 1 {
+                let mut last = n - 1;
+                while last > 0 && out[last] != b'/' { last -= 1; }
+                n = if last == 0 { 1 } else { last };
+            }
+            continue;
+        }
+        if comp.len() > NAME_MAX || n + 1 + comp.len() >= 255 { return None; }
+        if out[n - 1] != b'/' { out[n] = b'/'; n += 1; }
+        out[n..n + comp.len()].copy_from_slice(comp);
+        n += comp.len();
+    }
+    if n > 1 && out[n - 1] == b'/' { n -= 1; }
+    let p = &out[..n];
+    if vfs::alias::under(p, vfs::VOID_ROOT) || p == b"/.leandros-ns" || p.starts_with(vfs::alias::NS_SRC)
+        || (p.len() >= vfs::mnt::SB_ROOT.len() && vfs::alias::under(p, vfs::mnt::SB_ROOT)) { return None; }
+    Some(n)
+}
+
+/// stat/lstat of a plain path (no jail, no mount namespace, no alias or /proc hop) answered with one path copy on
+/// the stack and the VFS's typed entry. `None` = take the general path (which re-derives everything, so this only
+/// ever answers what that path would answer the same way).
+fn stat_fast(dirfd: usize, path_ptr: usize, statbuf: usize, follow: bool) -> Option<isize> {
+    let mut raw = [0u8; 256];
+    let rn = copy_user_cstr_small(path_ptr, &mut raw)?;
+    let abs = raw[0] == b'/';
+    if !abs && dirfd as u32 as i32 as isize as usize != AT_FDCWD { return None; }
+    let mut out = [0u8; 256];
+    let on = sched::with_fs_borrowed(|root, cwd, mns| {
+        if mns != 0 || root.map_or(false, |r| r.len() > 1) { return None; }
+        normalize_stack(&raw[..rn], abs, cwd, &mut out)
+    })??;
+    let ns = &out[..on];
+    if ns.starts_with(b"/proc") && (on == 5 || ns[5] == b'/') { return None; }
+    // The namespace path through the ns-0 alias mounts (a tmpfs mount is one: its backing is the hidden instance).
+    // The mount flags `from_ns` records for a later open (callctx) change nothing for a stat, and the /proc hops of
+    // `backing_walk_ns0` need a /proc name, which was turned away above and is again below.
+    let tr = vfs::alias::translate(ns);
+    let backing: &[u8] = tr.as_deref().unwrap_or(ns);
+    if tr.is_some() && (backing.starts_with(b"/proc") || backing.len() >= HOST_PATH_MAX) { return None; }
+    match vfs::op::stat(backing, follow, statbuf) {
+        vfs::op::StatRes::Done(r) => Some(r),
+        vfs::op::StatRes::Slow => None,
+    }
+}
+
 fn fstatat_into(
     dirfd: usize,
     path_ptr: usize,
@@ -11759,6 +11835,8 @@ fn fstatat_into(
             && ur::<u8>(path_ptr) == 0;
         if path_ptr == 0 || empty { return fstat_into(dirfd, statbuf_ptr, user_dest); }
     }
+
+    if let Some(r) = stat_fast(dirfd, path_ptr, statbuf_ptr, flags & AT_SYMLINK_NOFOLLOW == 0) { return r; }
 
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {

@@ -3208,6 +3208,17 @@ pub fn current_fs_ctx() -> (Option<alloc::sync::Arc<[u8]>>, alloc::sync::Arc<[u8
     (root, cwd.unwrap_or_else(|| alloc::sync::Arc::from(&b"/"[..])), m)
 }
 
+/// Borrowed view of the caller's `(chroot root, cwd, mount namespace)`: no `Arc` clone, no run-queue lock. `f` runs
+/// with the per-task cell locked and interrupts off, so it must be short and must not block or allocate.
+/// `None`: no published cell (use [`current_fs_ctx`]).
+#[inline]
+pub fn with_fs_borrowed<R>(f: impl FnOnce(Option<&[u8]>, &[u8], ns::NsId) -> R) -> Option<R> {
+    fsctx::with_current(|d| {
+        let cwd: &[u8] = match &d.cwd { Some(c) => &c[..], None => b"/" };
+        f(d.root.as_deref(), cwd, d.mntns)
+    })
+}
+
 /// Mount namespace of the calling task, but only while any non-initial one
 /// exists (otherwise 0 without taking the run-queue lock).
 #[inline]
