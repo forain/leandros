@@ -270,6 +270,8 @@ impl<'a> LazyCred<'a> {
 
 const ROOT_KEY: u64 = u64::MAX;
 const PC_KEY: u64 = u64::MAX - 1;
+/// `ino` of a negative path-cache entry (a walk that ended in ENOENT).
+const PC_NEG: u64 = u64::MAX - 2;
 /// `fscore.pcache=`: 0 off, 1 on (default), 2 verify (every hit is re-walked and compared; mismatches counted, the fresh result used).
 static PCACHE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
 static PC_MISMATCH: AtomicU64 = AtomicU64::new(0);
@@ -604,10 +606,11 @@ impl Serve {
         // are those of the fill, which any attribute, namespace or data change moves. Filled only by a walk that needed
         // no credential (every directory searchable by all, no ACL), so a hit holds for every caller.
         if let Some(n) = self.lc_get(PC_KEY, rel) {
-            if mode == 1 { return Some(Ok(n)); }
+            let neg = n.ino == PC_NEG;
+            if mode == 1 { return Some(if neg { Err(Wr::E(ENOENT)) } else { Ok(n) }); }
             let r = self.walk_fast_x(host, rel, follow, lc, None, None);
-            let same = matches!(&r, Some(Ok(m)) if m.ino == n.ino && m.v.attr.mode == n.v.attr.mode && m.v.attr.uid == n.v.attr.uid
-                && m.v.attr.gid == n.v.attr.gid && m.v.attr.rdev == n.v.attr.rdev);
+            let same = if neg { matches!(&r, Some(Err(Wr::E(e))) if *e == ENOENT) } else { matches!(&r, Some(Ok(m)) if m.ino == n.ino && m.v.attr.mode == n.v.attr.mode && m.v.attr.uid == n.v.attr.uid
+                && m.v.attr.gid == n.v.attr.gid && m.v.attr.rdev == n.v.attr.rdev) };
             if !same && !matches!(&r, None) {
                 PC_MISMATCH.fetch_add(1, Relaxed);
                 host.log("[pcache] MISMATCH: cached path result differs from a fresh walk\n");
@@ -635,7 +638,23 @@ impl Serve {
             // A gated directory is searched through the general walk (it asks the filesystem's gate).
             if cur.v.attr.attributes & ATTR_GATED != 0 { return None; }
            
-            let mut node = match self.lookup_child_l(host, cur.ino, cp, lc, &mut clean) { Ok(n) => n, Err(e) => return Some(Err(Wr::E(e))) };
+            let was_clean = clean;
+            let mut node = match self.lookup_child_l(host, cur.ino, cp, lc, &mut clean) {
+                Ok(n) => n,
+                Err(e) => {
+                    // A path that ends in a never-expiring negative dentry below directories every caller may search:
+                    // kept in the per-CPU path cache (stat of a missing name, create probes).
+                    if e == ENOENT && next.is_none() && was_clean && !lc.is_built() && !self.noperm {
+                        if let Some((cg, ep)) = fill {
+                            if self.dexp_forever(cur.ino, cp) {
+                                let z = Node { ino: PC_NEG, v: IView { attr: cur.v.attr, gen: cur.v.attr.gen, acl: None } };
+                                self.lc_put(PC_KEY, rel, &z, cg, ep);
+                            }
+                        }
+                    }
+                    return Some(Err(Wr::E(e)));
+                }
+            };
             // A symlink whose target is one plain name of the same directory (`/proc/self` -> `<tgid>`) is followed here;
             // anything else (a path, `..`, a gated link, strict links) takes the general walk.
             if node.v.attr.kind() == S_IFLNK { clean = false; }
