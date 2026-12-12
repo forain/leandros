@@ -1391,6 +1391,7 @@ impl Serve {
     /// `getdents64` of open file `slot` without the message (`direct_open` mounts, the VFS calls it for a directory fd). `None`
     /// for `ESTALE`, which the mount's handler maps: nothing observable happened (the position moves only on success).
     pub fn getdents_direct(&self, host: &dyn Host, slot: usize, buf: u64, count: usize) -> Option<i64> {
+        if !self.direct_open.load(Relaxed) || self.owner_gate.load(SeqCst) != 0 { return None; }
         let v = self.getdents_v(host, slot, buf, count);
         if v == ESTALE.neg() { None } else { Some(v) }
     }
