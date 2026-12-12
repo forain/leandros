@@ -4325,7 +4325,9 @@ impl FdVec {
             // the implicit console.
             if fd <= 2 { self.con_closed |= 1u8 << fd; }
         }
-        if self.bits[ci] == 0 {
+        // Chunk 0 stays allocated: closing the last descriptor and opening another (an open/close loop on an
+        // otherwise empty table) would free and re-zero a 64-entry chunk on every pass.
+        if self.bits[ci] == 0 && ci != 0 {
             self.chunks[ci] = None;
             while matches!(self.chunks.last(), Some(None)) { self.chunks.pop(); self.bits.pop(); }
         }
