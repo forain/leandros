@@ -2192,6 +2192,8 @@ fn pid_tgid_get(pid: Pid) -> Option<Pid> {
 /// made an epoll fd fail EBADF for its surviving siblings, so anything relying
 /// on `tgid_of` for a possibly-exited pid gets the same answer it always did.
 #[track_caller]
+/// Generation of the task table (see `runqueue::TASK_GEN`).
+pub fn task_gen() -> u64 { runqueue::TASK_GEN.load(core::sync::atomic::Ordering::Acquire) }
 pub fn tgid_of(pid: Pid) -> Pid {
     // pid 0 is never allocated, so no task has it: the scan below would
     // always answer `pid`.
@@ -9335,6 +9337,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
             // one exception, and it is re-published here).
             if let Some(me) = rq.get_mut(me_idx) {
                 me.tgid = pid;
+                runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
                 // A thread's exit_signal is 0; as the new leader it reports
                 // to the parent with SIGCHLD (Linux de_thread).
                 me.exit_signal = 17;

@@ -441,6 +441,18 @@ pub fn proc_dump_owner(pid: Pid) -> (u32, u32) {
     (crate::ns::to_k(0, ns, 0).unwrap_or(0), crate::ns::to_k(1, ns, 0).unwrap_or(0))
 }
 
+/// `process_start_ns(pid)|1 == tok` (tok 0 = any) and `proc_dump_owner(pid) == (uid, gid)` under one task-table lock; false when
+/// no such task. The revalidation of an interned `/proc/<pid>` directory.
+pub fn proc_fresh(pid: Pid, tok: u64, uid: u32, gid: u32) -> bool {
+    let rq = RUN_QUEUE.lock();
+    let Some(t) = rq.find_pid(pid) else { return false };
+    if tok != 0 && (t.start_ns | 1) != tok { return false; }
+    let dumpable = rq.find_pid(t.tgid).unwrap_or(t).dumpable;
+    if dumpable { return (t.euid, t.egid) == (uid, gid); }
+    let ns = t.userns.id();
+    (crate::ns::to_k(0, ns, 0).unwrap_or(0), crate::ns::to_k(1, ns, 0).unwrap_or(0)) == (uid, gid)
+}
+
 /// May the calling thread put a message on a queue port owned by `owner`
 /// (SYS_IPC_SEND / SYS_IPC_CALL, and a caller-chosen `reply_port`)?
 /// 0 = allowed, else -EPERM.

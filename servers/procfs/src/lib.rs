@@ -21,6 +21,7 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 /// Read the `procfs.synth=` knob from the kernel command line.
 pub fn set_cmdline(cmdline: &str) {
     for t in cmdline.split_ascii_whitespace() {
+        if let Some(v) = t.strip_prefix("procfs.piddirs=") { vfs_server::set_pid_dirs_on_synth(!(v == "0" || v == "off")); }
         if let Some(v) = t.strip_prefix("procfs.synth=") { ENABLED.store(!(v == "0" || v == "off"), Ordering::Relaxed); }
     }
 }
@@ -41,10 +42,10 @@ fn root_owned(n: &[u8]) -> bool { n == b"self" || n == b"thread-self" || n == b"
 /// names it; every callback resolves it again for the caller, so one node serves every namespace.
 struct PidProv { vname: alloc::vec::Vec<u8>, tname: Option<alloc::vec::Vec<u8>> }
 fn pid_dir_spec(vname: &[u8]) -> Spec {
-    // Owner and start token are only needed once the directories themselves are claimed (`vfs_server::PID_DIRS_ON_SYNTH`): their
+    // Owner and start token are only needed once the directories themselves are claimed (`vfs_server::pid_dirs_on_synth()`): their
     // per-entry task-table lookups made `ls /proc` slower than the legacy listing, so the root listing stays lean.
     let mut sp = Spec::dir_with(Arc::new(PidProv { vname: vname.to_vec(), tname: None })).with_mode(0o555);
-    if vfs_server::PID_DIRS_ON_SYNTH { let (u, g) = vfs_server::proc_pid_owner(vname, None); sp = sp.owned(u, g); }
+    if vfs_server::pid_dirs_on_synth() { let (u, g) = vfs_server::proc_pid_owner(vname, None); sp = sp.owned(u, g); }
     sp
 }
 /// `/proc/<pid>/task`: one directory per thread of the group (same file family as the process directory).
@@ -65,6 +66,10 @@ impl fscore::synth::DirProvider for TaskProv {
     fn ino_of(&self, name: &[u8]) -> u64 {
         let mut p = path_of(&self.vname); p.extend_from_slice(b"/task/"); p.extend_from_slice(name);
         vfs_server::proc_path_ino(&p)
+    }
+    fn listing_key(&self) -> Option<u64> {
+        // Names are the reader's pid numbers of the group's threads: the task table generation and the reader's pid namespace.
+        Some(sched::task_gen() << 20 ^ (sched::pidns::pidns_of(sched::current_pid()) as u64 + 1))
     }
     fn fresh(&self, name: &[u8], tok: u64, uid: u32, gid: u32) -> Option<bool> {
         // A thread directory: gone, or a reused tid (new start token), or another owner all rebuild it.
@@ -129,7 +134,7 @@ impl fscore::synth::DirProvider for PidProv {
         let sp = match dt { 4 => Spec::dir(mode), 10 => Spec::link(b""), _ => Spec::text("").with_mode(mode) };
         Some((n.to_vec(), sp))
     }
-    fn static_listing(&self) -> bool { true }
+    fn listing_key(&self) -> Option<u64> { Some(0) }
     fn fresh(&self, name: &[u8], _tok: u64, uid: u32, gid: u32) -> Option<bool> {
         // The `task` directory of a process directory (the only directory child; token 0).
         if name != b"task" || self.tname.is_some() { return None; }
@@ -182,13 +187,13 @@ impl fscore::synth::DirProvider for RootProv {
         for (pid, name) in pids { let sp = pid_dir_spec(&name); out.push((pid as u64 + 1, name, sp)); }
     }
     fn fresh(&self, name: &[u8], tok: u64, uid: u32, gid: u32) -> Option<bool> {
-        if !vfs_server::PID_DIRS_ON_SYNTH { return None; }
+        if !vfs_server::pid_dirs_on_synth() { return None; }
         Some(vfs_server::proc_family_fresh(name, None, tok, uid, gid))
     }
     fn dir_ents(&self, cursor: u64, max: usize, known: &dyn Fn(&[u8]) -> Option<u64>, out: &mut Vec<DirEnt>) {
         let mut pids = Vec::new();
         vfs_server::proc_root_pids_tok_from(cursor as u32, max, &mut pids);
-        let on = vfs_server::PID_DIRS_ON_SYNTH;
+        let on = vfs_server::pid_dirs_on_synth();
         for (pid, name, tok) in pids {
             let tok = if on { tok } else { 0 };
             let k = known(&name);
@@ -202,7 +207,7 @@ impl fscore::synth::DirProvider for RootProv {
         }
     }
     fn ino_of(&self, name: &[u8]) -> u64 { vfs_server::proc_path_ino(&path_of(name)) }
-    fn token(&self, name: &[u8]) -> u64 { if vfs_server::PID_DIRS_ON_SYNTH { vfs_server::proc_family_token(name, None) } else { 0 } }
+    fn token(&self, name: &[u8]) -> u64 { if vfs_server::pid_dirs_on_synth() { vfs_server::proc_family_token(name, None) } else { 0 } }
 }
 
 fn errno(e: i32) -> fscore::errno::Errno { fscore::errno::Errno(-e) }
