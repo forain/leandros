@@ -1582,7 +1582,9 @@ pub fn translate(path: &[u8]) -> Option<Vec<u8>> {
 pub fn reverse(path: &[u8], root: Option<&[u8]>) -> Option<Vec<u8>> {
     if ACTIVE.load(Ordering::Acquire) == 0 { return None; }
     let root = root.unwrap_or(b"/");
-    if under(path, root) { return None; }
+    // A hidden superblock path (a tmpfs/devpts/... instance behind a mount) is never visible as such: with no
+    // chroot every path is "under /", yet only its mount point names it (dirfd bases of `*at` calls: fd -> path).
+    if under(path, root) && !under(path, crate::mnt::SB_ROOT) { return None; }
     let t = ALIASES.lock();
     t.iter()
         .filter(|a| under(path, &a.source) && under(&a.mountpoint, root))
