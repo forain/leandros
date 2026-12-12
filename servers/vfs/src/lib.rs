@@ -6378,8 +6378,21 @@ fn etc_on_disk(path: &[u8]) -> bool {
 /// serves itself while /dev is a memfs instance.
 fn dev_special(path: &[u8]) -> bool {
     let Some(rest) = path.strip_prefix(b"/dev/".as_slice()) else { return false };
+    if !matches!(rest.first(), Some(b'p' | b's' | b'm' | b'.')) { return false; }
     let first = rest.split(|&c| c == b'/').next().unwrap_or(b"");
     matches!(first, b"pts" | b"shm" | b"mqueue" | b".devpts")
+}
+
+/// The port that serves every `/dev/<name>` path the VFS does not intercept, while /dev is a memfs instance:
+/// resolved once per routing-table generation (the path-by-path route scan costs several locked operations).
+fn dev_route_port() -> Option<u32> {
+    static MEMO: atomic::AtomicU64 = atomic::AtomicU64::new(0); // (generation + 1) << 32 | port; port 0 = no fast route
+    let g = reg().generation() as u64 + 1;
+    let m = MEMO.load(atomic::Ordering::Relaxed);
+    if m >> 32 == g { return if m as u32 != 0 { Some(m as u32) } else { None }; }
+    let p = reg().sole_port_at(b"/dev", dev_special);
+    MEMO.store(g << 32 | p.unwrap_or(0) as u64, atomic::Ordering::Relaxed);
+    p
 }
 
 fn should_lookup_ramfs<'a>(path: &'a [u8]) -> Option<&'a [u8]> {
@@ -10498,9 +10511,20 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     let mut trunc_zap: Option<u64> = None;
     let mut fifo_ino: Option<u64> = None;
     let mut fifo_pending: Option<FifoWait> = None;
+    // /dev as a memfs instance: a plain node below /dev goes straight to its mount's direct entry, ahead of the RAMFS
+    // chain and the per-open route scan (the result is the same either way: such a path is the mount's).
+    let mut dev_pre: Option<(u32, i64)> = None;
+    if raw_ok && self_link.is_none() && devtmpfs::on() && path.starts_with(b"/dev/") && !dev_special(path) {
+        devtmpfs::settle_if_pending();
+        if let Some(port) = dev_route_port() {
+            if let Some(Some(v)) = fscore::serve::with_direct(port, |sv| sv.open_direct(&FSCORE_HOST, &pbuf[..plen], flags as u64, pid)) {
+                dev_pre = Some((port, v));
+            }
+        }
+    }
     let kind = if let Some(l) = self_link {
         VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0 }
-    } else if let Some(lookup_path) = should_lookup_ramfs(path).filter(|_| !mount_only_path(path) && !proc_open_on_synth(path, flags)) {
+    } else if let Some(lookup_path) = (if dev_pre.is_some() { None } else { should_lookup_ramfs(path).filter(|_| !mount_only_path(path) && !proc_open_on_synth(path, flags)) }) {
         if let Some((maj, min)) = cdev::builtin_by_path(lookup_path) {
             // Built-in character devices (null, zero, mem, tty, console, ttyN, fb0, ...):
             // the device cgroup was checked above; /dev/fb0 is root:video 0660.
@@ -11182,8 +11206,11 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
         }
     } else {
         // Only mounts should be checked if we are NOT looking up RAMFS
-        if let Some(port) = find_mount_port(path) {
-            let file_id_raw = mount_open(port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode);
+        let routed = match dev_pre {
+            Some(r) => Some(r),
+            None => find_mount_port(path).map(|port| (port, mount_open(port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode))),
+        };
+        if let Some((port, file_id_raw)) = routed {
             if file_id_raw <= -FIFO_BASE {
                 match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags) {
                     Ok((k, w)) => { fifo_pending = w; k }

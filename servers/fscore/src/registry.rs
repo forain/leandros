@@ -164,6 +164,22 @@ impl Registry {
     }
 
     pub fn route(&self, path: &[u8]) -> Option<Route> { self.read(|s| s.route(path)) }
+    /// Bumped by every change of the routing table: a memo of a routing decision is good while it is unchanged.
+    pub fn generation(&self) -> usize { self.epoch.load(SeqCst) }
+    /// The port of the plain served mount at `prefix` when it is the only routing candidate for every path below
+    /// it (no whole-mount claim predicate, no other mount below `prefix/` except those `ignore` names).
+    pub fn sole_port_at(&self, prefix: &[u8], ignore: impl Fn(&[u8]) -> bool) -> Option<u32> {
+        self.read(|s| {
+            let mut port = None;
+            for m in s.mounts.iter() {
+                if m.prefix == prefix {
+                    if m.claim.is_some() { return None; }
+                    if port.is_none() && m.port != 0 { port = Some(m.port); }
+                } else if m.prefix.len() > prefix.len() && m.prefix.starts_with(prefix) && m.prefix[prefix.len()] == b'/' && !ignore(&m.prefix) { return None; }
+            }
+            port
+        })
+    }
     pub fn by_port(&self, port: u32) -> Option<Route> {
         self.read(|s| s.mounts.iter().find(|m| m.port == port && port != 0).map(|m| m.route()))
     }
