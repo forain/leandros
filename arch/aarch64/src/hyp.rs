@@ -298,7 +298,7 @@ pub fn dump_state(tag: &str) {
         let g = gich_va_kvm();
         let g = if g != 0 { g } else if super::gic::gich_base() != 0 && !super::gic::is_v3() { mm::phys_to_virt(super::gic::gich_base()) } else { 0 };
         if g != 0 {
-            let r = |o: usize| ((g + o) as *const u32).read_volatile() as usize;
+            let r = |o: usize| leandros_lib::mmio::read((g + o) as *const u32) as usize;
             p(" gich_hcr="); x(r(0)); p(" lr0="); x(r(0x100)); p(" apr="); x(r(0xf0)); p(" vmcr="); x(r(0x8));
         }
         p("\n");

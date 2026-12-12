@@ -1359,9 +1359,9 @@ unsafe fn gicv2_clear_sgis() {
 /// # Safety
 /// `va` must be a mapped Device-memory GICH frame (0x1000 bytes).
 pub unsafe fn gich_quiesce(va: usize) {
-    let w = |off: usize, v: u32| ((va + off) as *mut u32).write_volatile(v);
+    let w = |off: usize, v: u32| ((va + off) as *mut u32).mmio_write(v);
     w(0x0, 0); // GICH_HCR
-    let vtr = ((va + 0x4) as *const u32).read_volatile();
+    let vtr = ((va + 0x4) as *const u32).mmio_read();
     let nlr = ((vtr & 0x3f) + 1).min(64) as usize;
     for i in 0..nlr { w(0x100 + 4 * i, 0); }
     w(0xf0, 0); // GICH_APR
