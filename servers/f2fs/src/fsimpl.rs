@@ -41,10 +41,18 @@ pub(crate) struct F2fsFs {
     ro: bool,
     /// Per open file (`Fh` = slot): the errseq sample taken at open (writeback errors seen since).
     since: Mutex<alloc::collections::BTreeMap<u64, u32>>,
+    /// Some `since` entry was ever stored: while false, an absent entry (= sample 0) is all there is and open/close skip the lock.
+    since_used: core::sync::atomic::AtomicBool,
 }
 
 impl F2fsFs {
-    pub(crate) fn new(port: u32, ro: bool) -> F2fsFs { F2fsFs { port, ro, since: Mutex::new(alloc::collections::BTreeMap::new()) } }
+    /// Remember the errseq sample of a new open file; sample 0 is the absent entry.
+    fn note_since(&self, fh: u64, sample: u32) {
+        if sample == 0 { return; }
+        self.since_used.store(true, core::sync::atomic::Ordering::Release);
+        self.since.lock().insert(fh, sample);
+    }
+    pub(crate) fn new(port: u32, ro: bool) -> F2fsFs { F2fsFs { port, ro, since: Mutex::new(alloc::collections::BTreeMap::new()), since_used: core::sync::atomic::AtomicBool::new(false) } }
 
     /// A read-only request: the mount lock, no write-back policy.
     fn rd<T>(&self, mut f: impl FnMut(&mut MountState) -> R<T>) -> R<T> {
@@ -522,7 +530,7 @@ impl fscore::InodeOps for F2fsFs {
             Ok((e, slot))
         })?;
         let sample = maps_of(self.port).peek(e.ino).map_or(0, |m| m.err.sample());
-        self.since.lock().insert(slot as u64, sample);
+        self.note_since(slot as u64, sample);
         Ok((e, Some((Fh(slot as u64), OpenFlags(0)))))
     }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
@@ -661,18 +669,19 @@ impl fscore::FileOps for F2fsFs {
         let r = if can_write { run_mutating(port, |ms| open_slot(ms, i, fl)) } else { with_mount(port, |ms| open_slot(ms, i, fl)) }
             .unwrap_or(Err(X_EIO))?;
         let sample = maps_of(self.port).peek(ino).map_or(0, |m| m.err.sample());
-        self.since.lock().insert(r as u64, sample);
+        self.note_since(r as u64, sample);
         Ok((Fh(r as u64), OpenFlags(0)))
     }
     /// close(2): a writeback error nobody has seen on this open file is reported once.
     fn flush(&self, ino: Ino, fh: Fh) -> R<()> {
         let Some(m) = maps_of(self.port).peek(ino) else { return Ok(()) };
+        self.since_used.store(true, core::sync::atomic::Ordering::Release);
         let mut g = self.since.lock();
         let since = g.entry(fh.0).or_insert(0);
         m.err.check(since)
     }
     fn release(&self, ino: Ino, fh: Fh) {
-        self.since.lock().remove(&fh.0);
+        if self.since_used.load(core::sync::atomic::Ordering::Acquire) { self.since.lock().remove(&fh.0); }
         // A mapping that never saw an error is dropped with its last open file's release.
         if let Some(m) = maps_of(self.port).peek(ino) { if m.err.sample() == 0 { maps_of(self.port).forget(ino); } }
         if crate::fast_close(self.port, fh.0 as usize) {
@@ -690,6 +699,7 @@ impl fscore::FileOps for F2fsFs {
         let fm = fm_of(self.port, &aops, WritePolicy::Back);
         let mut since = self.since.lock().get(&fh.0).copied().unwrap_or(0);
         let r = fscore::filemap::fsync(&fm, ino, Some((&Commit { port: self.port }, fh)), &mut since, datasync);
+        self.since_used.store(true, core::sync::atomic::Ordering::Release);
         self.since.lock().insert(fh.0, since);
         r
     }

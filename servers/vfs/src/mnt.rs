@@ -1584,6 +1584,29 @@ pub fn translate(path: &[u8]) -> Option<Vec<u8>> {
     cur
 }
 
+/// [`translate`] and the id of the alias mount [`mount_at`] reports, in one pass over the table (open's fast path).
+/// `None`: a self bind covers the path or the mount carries enforced flags (read-only, nodev ...): the caller takes the general
+/// path. `Some((None, None))`: nothing mounted at the path.
+pub fn translate_plain(path: &[u8]) -> Option<(Option<Vec<u8>>, Option<u32>)> {
+    // A self bind covering the path decides the mount id (and its flags): the general path.
+    if SELF_N.load(Ordering::Acquire) != 0 && SELF_BINDS.lock().iter().any(|m| under(path, &m.0)) { return None; }
+    if ACTIVE.load(Ordering::Acquire) == 0 { return Some((None, None)); }
+    let t = ALIASES.lock();
+    let id = match t.iter().filter(|a| under(path, &a.mountpoint)).max_by_key(|a| a.mountpoint.len()) {
+        Some(a) => { if a.flags & ENFORCED != 0 { return None; } Some(a.gen) }
+        None => None,
+    };
+    let mut cur: Option<Vec<u8>> = None;
+    for _ in 0..8 {
+        let p: &[u8] = cur.as_deref().unwrap_or(path);
+        match t.iter().filter(|a| under(p, &a.mountpoint)).max_by_key(|a| a.mountpoint.len()) {
+            Some(a) => cur = Some(rebase(p, &a.mountpoint, &a.source)),
+            None => break,
+        }
+    }
+    Some((cur, id))
+}
+
 /// The inverse of [`translate`] as seen by a task whose root is `root`
 /// (`None` = not chrooted): a backing path that is not itself visible under
 /// `root` but lies under the source of an alias mounted inside `root` is

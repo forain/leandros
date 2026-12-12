@@ -149,6 +149,9 @@ struct FileTab { v: Vec<Option<OFile>>, free: Vec<u32> }
 impl core::ops::Deref for FileTab { type Target = Vec<Option<OFile>>; fn deref(&self) -> &Self::Target { &self.v } }
 impl core::ops::DerefMut for FileTab { fn deref_mut(&mut self) -> &mut Self::Target { &mut self.v } }
 impl FileTab {
+    /// Slot index of `fid` (the low 16 bits; the bits above name the shard, see `Files`).
+    fn get(&self, fid: usize) -> Option<&Option<OFile>> { self.v.get(fid & 0xffff) }
+    fn get_mut(&mut self, fid: usize) -> Option<&mut Option<OFile>> { self.v.get_mut(fid & 0xffff) }
     fn insert(&mut self, f: OFile) -> Option<usize> {
         if let Some(i) = self.free.pop() { self.v[i as usize] = Some(f); return Some(i as usize); }
         if self.v.len() >= 1 << 16 { return None; }
@@ -156,10 +159,39 @@ impl FileTab {
         Some(self.v.len() - 1)
     }
     fn remove(&mut self, fid: u64) -> Option<OFile> {
-        let f = self.v.get_mut(fid as usize)?.take();
-        if f.is_some() { self.free.push(fid as u32); }
+        let slot = (fid & 0xffff) as usize;
+        let f = self.v.get_mut(slot)?.take();
+        if f.is_some() { self.free.push(slot as u32); }
         f
     }
+}
+
+/// The open-file table in `FSHARDS` shards (lane vp5): a file id is `shard << 16 | slot`, so open/close on different CPUs
+/// take different locks. An open picks the shard of its CPU; every later access finds it again from the id.
+const FSHARDS: usize = 8;
+#[repr(align(64))]
+struct FShard(Mutex<FileTab>);
+struct Files([FShard; FSHARDS]);
+impl Files {
+    fn new() -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default())))) }
+    #[inline]
+    fn lock(&self, fid: u64) -> spin::MutexGuard<'_, FileTab> { self.0[(fid >> 16) as usize % FSHARDS].0.lock() }
+    fn insert(&self, f: OFile) -> Option<usize> {
+        let s0 = crate::registry::rd_cpu() % FSHARDS;
+        let mut f = Some(f);
+        for k in 0..FSHARDS {
+            let s = (s0 + k) % FSHARDS;
+            let mut g = self.0[s].0.lock();
+            // The slot is taken only if there is room, so `f` is never lost to a full shard.
+            if g.free.is_empty() && g.v.len() >= 1 << 16 { continue; }
+            return g.insert(f.take()?).map(|i| s << 16 | i);
+        }
+        None
+    }
+    fn each_mut(&self, mut f: impl FnMut(&mut OFile)) { for s in &self.0 { for o in s.0.lock().iter_mut().flatten() { f(o); } } }
+    fn any(&self, f: impl Fn(&OFile) -> bool) -> bool { self.0.iter().any(|s| s.0.lock().iter().flatten().any(|o| f(o))) }
+    fn clear(&self) { for s in &self.0 { let mut g = s.0.lock(); g.v.clear(); g.free.clear(); } }
+    fn sum(&self, f: impl Fn(&FileTab) -> usize) -> usize { self.0.iter().map(|s| f(&s.0.lock())).sum() }
 }
 
 struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32 }
@@ -212,7 +244,7 @@ pub struct Serve {
     lc: Box<[LcCpu]>,
     dc: Box<[Mutex<Bucket<DEnt>>]>,
     ic: Box<[Mutex<Bucket<IEnt>>]>,
-    files: Mutex<FileTab>,
+    files: Files,
     pub stats: Stats,
     /// `FsFeatures::PCREAD`: reads of regular files take the generic page-cache path.
     pcread: bool,
@@ -342,7 +374,7 @@ impl Serve {
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             lc: (0..LC_CPUS).map(|_| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }).collect::<Vec<_>>().into_boxed_slice(),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
-            files: Mutex::new(FileTab::default()), stats: Stats::default(),
+            files: Files::new(), stats: Stats::default(),
             pcread: info.features.has(FsFeatures::PCREAD),
             port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
             owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false),
@@ -407,7 +439,7 @@ impl Serve {
         self.sb.store(s.0, Relaxed);
         Some(s.0)
     }
-    pub fn shutdown(&self) { self.bump_ns_gen(); { let mut g = self.files.lock(); g.v.clear(); g.free.clear(); } self.fs.shutdown(); }
+    pub fn shutdown(&self) { self.bump_ns_gen(); self.files.clear(); self.fs.shutdown(); }
 
     fn neg_ttl(&self) -> u64 { if self.info.features.has(FsFeatures::REMOTE) { 1_000_000_000 } else { TTL_FOREVER } }
     fn exp(host: &dyn Host, ttl: u64) -> u64 { if ttl == TTL_FOREVER { TTL_FOREVER } else { host.now_ns().saturating_add(ttl) } }
@@ -871,12 +903,12 @@ impl Serve {
     // ── open-file table ─────────────────────────────────────────────────────────────────────
     /// (inode, is_dir) behind open file `fid`.
     pub fn file(&self, fid: u64) -> Option<(u64, bool)> {
-        self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map(|f| (f.ino, f.dir))
+        self.files.lock(fid).get(fid as usize).and_then(|f| f.as_ref()).map(|f| (f.ino, f.dir))
     }
     /// A second open of the inode behind regular open file `fid` with access mode `flags & 3` (the exe pin of an
     /// anonymous file re-opens through it); no path or permission check, the caller holds the descriptor.
     pub fn dup_file(&self, fid: u64, flags: u32, cx: &Cx) -> Option<u64> {
-        let (ino, path) = { let g = self.files.lock(); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
+        let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
         let of = (flags & 3) as u64;
         let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).ok()?;
         match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0 }) {
@@ -886,11 +918,11 @@ impl Serve {
     }
     /// The `OpenFlags` (DIRECT_IO, KEEP_CACHE, ...) the file system answered when open file `fid` was opened.
     pub fn file_oflags(&self, fid: u64) -> u32 {
-        self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map_or(0, |f| f.oflags)
+        self.files.lock(fid).get(fid as usize).and_then(|f| f.as_ref()).map_or(0, |f| f.oflags)
     }
     /// Everything about open file `fid`: (ino, dir, fh, pos, open flags).
     pub fn file_info(&self, fid: u64) -> Option<(u64, bool, Fh, u64, u64)> {
-        self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map(|f| (f.ino, f.dir, f.fh, f.pos, f.flags))
+        self.files.lock(fid).get(fid as usize).and_then(|f| f.as_ref()).map(|f| (f.ino, f.dir, f.fh, f.pos, f.flags))
     }
     /// `O_APPEND` write through open file `fid` (the filesystem's own `write_append`, else size + write).
     pub fn append_write(&self, ino: u64, fh: Fh, src: *const u8, len: usize, cx: &Cx) -> R<(usize, u64)> {
@@ -902,13 +934,13 @@ impl Serve {
             r => r,
         }
     }
-    pub fn set_pos(&self, fid: u64, pos: u64) { if let Some(Some(f)) = self.files.lock().get_mut(fid as usize) { f.pos = pos; } }
+    pub fn set_pos(&self, fid: u64, pos: u64) { if let Some(Some(f)) = self.files.lock(fid).get_mut(fid as usize) { f.pos = pos; } }
     /// Number of open files of this mount.
     /// Open regular-file descriptors with write access (remount-ro refuses while any exist).
     pub fn open_writers(&self) -> usize {
-        self.files.lock().iter().flatten().filter(|f| !f.dir && f.flags & 3 != 0).count()
+        self.files.sum(|t| t.iter().flatten().filter(|f| !f.dir && f.flags & 3 != 0).count())
     }
-    pub fn open_files(&self) -> usize { self.files.lock().iter().filter(|f| f.is_some()).count() }
+    pub fn open_files(&self) -> usize { self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
     /// Forget the cached attributes of `ino` (it changed through us): no filesystem callback, and an
     /// insert racing this is dropped.
     pub fn drop_inode(&self, ino: u64) {
@@ -928,12 +960,12 @@ impl Serve {
         self.dput(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep);
     }
     pub fn close(&self, fid: u64) {
-        let f = self.files.lock().remove(fid);
+        let f = self.files.lock(fid).remove(fid);
         if let Some(f) = f { self.fs.release(Ino(f.ino), f.fh); }
     }
     /// close(2): flush (its error is the close's), then release.
     pub fn close_flush(&self, fid: u64) -> R<()> {
-        let f = self.files.lock().remove(fid);
+        let f = self.files.lock(fid).remove(fid);
         let Some(f) = f else { return Ok(()) };
         let r = if f.dir { Ok(()) } else { self.fs.flush(Ino(f.ino), f.fh) };
         self.fs.release(Ino(f.ino), f.fh);
@@ -945,10 +977,10 @@ impl Serve {
         // A HANDLE_READ filesystem (synth trees) reads through the open handle: what `open` decided (a gate token) and its
         // snapshot reach every read of the descriptor.
         if self.info.features.has(FsFeatures::HANDLE_READ) {
-            let fh = self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map(|f| f.fh);
+            let fh = self.files.lock(fid).get(fid as usize).and_then(|f| f.as_ref()).map(|f| f.fh);
             if let Some(fh) = fh { return match self.fs.read_file(Ino(ino), fh, off, dst, len, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize }; }
         }
-        let direct = self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map_or(false, |f| f.flags & 0o40000 != 0);
+        let direct = self.files.lock(fid).get(fid as usize).and_then(|f| f.as_ref()).map_or(false, |f| f.flags & 0o40000 != 0);
         if direct && (dst as usize) < 0xffff_8000_0000_0000 { if let Err(e) = crate::dio::check_align(off, len as u64, dst as u64) { return e.neg() as isize; } }
         self.read_at(ino, off, dst, len)
     }
@@ -988,14 +1020,14 @@ impl Serve {
     /// `VFS_READ`: a read through the open descriptor at its position.
     fn read_arm(&self, msg: &Message, cx: &Cx) -> Message {
         let (slot, buf, count) = (arg(msg, 0) as usize, arg(msg, 1), (arg(msg, 2) as usize).min(1 << 24));
-        let (ino, dir, pos, fh, direct) = match self.files.lock().get(slot).and_then(|f| f.as_ref()) {
+        let (ino, dir, pos, fh, direct) = match self.files.lock(slot as u64).get(slot).and_then(|f| f.as_ref()) {
             Some(f) => (f.ino, f.dir, f.pos, f.fh, f.flags & 0o40000 != 0), None => return er(EBADF),
         };
         if dir { return er(EISDIR); }
         if direct && (buf as usize) < 0xffff_8000_0000_0000 { if let Err(e) = crate::dio::check_align(pos, count as u64, buf as u64) { return er(e); } }
         let r = if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
         if r < 0 { return reply(r as i64); }
-        if let Some(Some(f)) = self.files.lock().get_mut(slot) { f.pos = pos + r as u64; }
+        if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = pos + r as u64; }
         reply(r as i64)
     }
 
@@ -1035,7 +1067,7 @@ impl Serve {
         }
         match msg.tag {
             VFS_SETDIRECT => {
-                match self.files.lock().get_mut(a(0) as usize).and_then(|f| f.as_mut()) {
+                match self.files.lock(a(0)).get_mut(a(0) as usize).and_then(|f| f.as_mut()) {
                     Some(f) => { if a(1) != 0 { f.flags |= 0o40000 } else { f.flags &= !0o40000 }; reply(0) }
                     None => er(EBADF),
                 }
@@ -1070,7 +1102,7 @@ impl Serve {
             VFS_READ => self.read_arm(msg, &cx),
             VFS_LSEEK => {
                 let slot = a(0) as usize;
-                let (ino, dir, pos, fh) = match self.files.lock().get(slot).and_then(|f| f.as_ref()) {
+                let (ino, dir, pos, fh) = match self.files.lock(slot as u64).get(slot).and_then(|f| f.as_ref()) {
                     Some(f) => (f.ino, f.dir, f.pos, f.fh), None => return er(EBADF),
                 };
                 let off = a(1);
@@ -1085,7 +1117,7 @@ impl Serve {
                     2 if !dir => match self.iview(host, ino, None, None) { Ok(v) => v.attr.size.wrapping_add(off), Err(e) => return er(e) },
                     _ => return er(EINVAL),
                 };
-                if let Some(Some(f)) = self.files.lock().get_mut(slot) { f.pos = np; }
+                if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = np; }
                 reply(np as i64)
             }
             VFS_GETDENTS64 => self.getdents(host, a(0) as usize, a(1), a(2) as usize),
@@ -1130,7 +1162,7 @@ impl Serve {
                 }
             }
             VFS_FD_PATH => {
-                let (ino, mut path) = match self.files.lock().get(a(0) as usize).and_then(|f| f.as_ref()) {
+                let (ino, mut path) = match self.files.lock(a(0)).get(a(0) as usize).and_then(|f| f.as_ref()) {
                     Some(f) => (f.ino, f.path.clone()), None => return er(EBADF),
                 };
                 if let Ok(v) = self.iview(host, ino, None, None) { if v.attr.nlink == 0 && !path.ends_with(b" (deleted)") { path.extend_from_slice(b" (deleted)"); } }
@@ -1196,8 +1228,11 @@ impl Serve {
     }
     /// `close(2)` of open file `fid` (no credentials needed).
     pub fn close_direct(&self, fid: u64) -> i64 {
-        if self.file(fid).is_none() { return EBADF.neg(); }
-        match self.close_flush(fid) { Ok(()) => 0, Err(e) => e.neg() }
+        // `close_flush` with its existence test in the same lock round (an unknown slot is EBADF here, Ok there).
+        let Some(f) = self.files.lock(fid).remove(fid) else { return EBADF.neg() };
+        let r = if f.dir { Ok(()) } else { self.fs.flush(Ino(f.ino), f.fh) };
+        self.fs.release(Ino(f.ino), f.fh);
+        match r { Ok(()) => 0, Err(e) => e.neg() }
     }
 
     fn legacy(&self, msg: &Message, cx: &Cx) -> Message {
@@ -1353,11 +1388,11 @@ impl Serve {
 
     /// Enter `f` into the open-file table (None: table full).
     fn add_file(&self, f: OFile) -> Option<usize> {
-        self.files.lock().insert(f)
+        self.files.insert(f)
     }
 
     fn getdents(&self, host: &dyn Host, slot: usize, buf: u64, count: usize) -> Message {
-        let (ino, dir, pos) = match self.files.lock().get(slot).and_then(|f| f.as_ref()) {
+        let (ino, dir, pos) = match self.files.lock(slot as u64).get(slot).and_then(|f| f.as_ref()) {
             Some(f) => (f.ino, f.dir, f.pos), None => return er(EBADF),
         };
         if !dir { return er(ENOTDIR); }
@@ -1389,7 +1424,7 @@ impl Serve {
         if let Err(e) = self.fs.readdir(Ino(ino), pos, false, &mut sink) { return er(e); }
         if sink.out.is_empty() && sink.refused { return er(EINVAL); }
         if !host.put(buf, &sink.out) { return er(Errno(14)); }
-        if let Some(Some(f)) = self.files.lock().get_mut(slot) { f.pos = sink.next; }
+        if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = sink.next; }
         reply(sink.out.len() as i64)
     }
 

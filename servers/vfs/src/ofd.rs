@@ -73,7 +73,16 @@ fn split(id: u32) -> Option<(usize, u16)> {
 }
 
 /// A new description with one reference, or 0 when the table is full.
-pub fn alloc() -> u32 {
+pub fn alloc() -> u32 { alloc_with(0, 0) }
+
+/// [`alloc`] and [`set_mnt`] of an ns-0 mount `(mnt, mfl)` in one lock round.
+pub fn alloc_mnt(mnt: u32, mfl: u8) -> u32 {
+    let id = alloc_with(mnt, mfl);
+    if id != 0 { crate::mnt::ns0::mnt_ref_at(mnt, mfl); }
+    id
+}
+
+fn alloc_with(mnt: u32, mfl: u8) -> u32 {
     let mut t = OFDS.lock();
     // Slot 0 is id 0 ("none") and is never handed out: it stays busy.
     if t.s.is_empty() {
@@ -95,8 +104,8 @@ pub fn alloc() -> u32 {
                 t.s[i].refs = 1;
                 t.s[i].watched = false;
                 t.s[i].pos = 0;
-                t.s[i].mnt = 0; t.s[i].mfl = 0;
-                t.s[i].mns = 0;
+                t.s[i].mnt = mnt; t.s[i].mfl = mfl;
+                t.s[i].mns = if mnt != 0 { u16::MAX } else { 0 };
                 t.cursor = if i + 1 >= n { 1 } else { i + 1 };
                 t.live += 1;
                 return (t.s[i].gen as u32) << IDX_BITS | i as u32;
