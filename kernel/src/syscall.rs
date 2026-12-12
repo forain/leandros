@@ -11700,7 +11700,7 @@ fn normalize_stack(raw: &[u8], abs: bool, cwd: &[u8], out: &mut [u8; 256]) -> Op
 /// the stack and the VFS's typed entry. `None` = take the general path (which re-derives everything, so this only
 /// ever answers what that path would answer the same way).
 /// `vfs.fast=2`: what a `vfast` hit answered, kept for the comparison against the general path.
-struct VfastStash { r: isize, buf: [u64; STAT_SIZE.div_ceil(8)], n: usize, ns: [u8; 96] }
+struct VfastStash { r: isize, buf: [u64; STAT_SIZE.div_ceil(8)], n: usize, ns: [u8; 96], gen: u64 }
 
 fn stat_fast(dirfd: usize, path_ptr: usize, statbuf: usize, follow: bool, stash: &mut Option<VfastStash>) -> Option<isize> {
     let mut raw = [0u8; 256];
@@ -11725,7 +11725,7 @@ fn stat_fast(dirfd: usize, path_ptr: usize, statbuf: usize, follow: bool, stash:
         0 => {}
         1 => { if let Some(r) = vfs::op::vfast_stat(ns, statbuf) { return Some(r); } }
         _ => {
-            let mut st = VfastStash { r: 0, buf: [0; STAT_SIZE.div_ceil(8)], n: on.min(96), ns: [0; 96] };
+            let mut st = VfastStash { r: 0, buf: [0; STAT_SIZE.div_ceil(8)], n: on.min(96), ns: [0; 96], gen: fscore::vfast::gen() };
             if on <= 96 {
                 if let Some(r) = vfs::op::vfast_stat(ns, st.buf.as_mut_ptr() as usize) {
                     st.r = r; st.ns[..on].copy_from_slice(ns);
@@ -11782,16 +11782,30 @@ fn fstatat_into(
     let mut stash = None;
     if let Some(r) = stat_fast(dirfd, path_ptr, statbuf_ptr, flags & AT_SYMLINK_NOFOLLOW == 0, &mut stash) { return r; }
     let r = fstatat_general(dirfd, path_ptr, statbuf_ptr, flags, user_dest);
-    if let Some(st) = stash {
-        // vfs.fast=2: the general path is the reference; a hit must have returned the same value and bytes.
-        let same = r == st.r && (r < 0 || unsafe { core::slice::from_raw_parts(statbuf_ptr as *const u8, STAT_SIZE) } == &unsafe { core::slice::from_raw_parts(st.buf.as_ptr() as *const u8, STAT_SIZE) }[..]);
-        if !same {
-            if fscore::vfast::note_mismatch() == 0 {
-                crate::serial_print_str("[vfast] MISMATCH ");
-                crate::serial_print_str(core::str::from_utf8(&st.ns[..st.n]).unwrap_or("?"));
-                crate::serial_print_str(if r == st.r { " bytes differ\n" } else { " rc differs\n" });
+    if let Some(mut st) = stash {
+        // vfs.fast=2: the general path is the reference; a hit must have returned the same value and bytes. Another task
+        // changing the tree between the hit and the reference is not a mismatch: a difference counts only when it
+        // survives a repeat of both (and no routing input changed meanwhile).
+        let mut r = r;
+        let mut tries = 0;
+        loop {
+            let same = r == st.r && (r < 0 || unsafe { core::slice::from_raw_parts(statbuf_ptr as *const u8, STAT_SIZE) } == &unsafe { core::slice::from_raw_parts(st.buf.as_ptr() as *const u8, STAT_SIZE) }[..]);
+            if same || st.gen != fscore::vfast::gen() { break; }
+            tries += 1;
+            if tries > 2 {
+                if fscore::vfast::note_mismatch() == 0 {
+                    crate::serial_print_str("[vfast] MISMATCH ");
+                    crate::serial_print_str(core::str::from_utf8(&st.ns[..st.n]).unwrap_or("?"));
+                    crate::serial_print_str(if r == st.r { " bytes differ\n" } else { " rc differs\n" });
+                }
+                break;
             }
+            // Repeat: the hit again (a miss now means the entry died: fine), then the reference again.
+            st.gen = fscore::vfast::gen();
+            match vfs::op::vfast_stat(&st.ns[..st.n], st.buf.as_mut_ptr() as usize) { Some(x) => st.r = x, None => break }
+            r = fstatat_general(dirfd, path_ptr, statbuf_ptr, flags, user_dest);
         }
+        return r;
     }
     r
 }
