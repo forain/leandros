@@ -21,6 +21,7 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 /// Read the `procfs.synth=` knob from the kernel command line.
 pub fn set_cmdline(cmdline: &str) {
     for t in cmdline.split_ascii_whitespace() {
+        if let Some(v) = t.strip_prefix("procfs.credmemo=") { sched::cred::FRESH_MEMO_OFF.store(v == "0" || v == "off", core::sync::atomic::Ordering::Relaxed); }
         if let Some(v) = t.strip_prefix("procfs.piddirs=") { vfs_server::set_pid_dirs_on_synth(!(v == "0" || v == "off")); }
         if let Some(v) = t.strip_prefix("procfs.synth=") { ENABLED.store(!(v == "0" || v == "off"), Ordering::Relaxed); }
     }
@@ -316,6 +317,7 @@ pub fn mount() -> isize {
     sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);
     sv.strict_samedir.store(true, core::sync::atomic::Ordering::Relaxed);
     sv.lean_read.store(true, core::sync::atomic::Ordering::Relaxed);
+    sv.set_ext_epoch(sched::cred::cred_gen);
     sv.walk_memo_ns.store(20_000_000, core::sync::atomic::Ordering::Relaxed);
     fscore::serve::register(p, sv);
     port::register_kernel_handler(p, dispatch);

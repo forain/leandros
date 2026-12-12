@@ -441,9 +441,58 @@ pub fn proc_dump_owner(pid: Pid) -> (u32, u32) {
     (crate::ns::to_k(0, ns, 0).unwrap_or(0), crate::ns::to_k(1, ns, 0).unwrap_or(0))
 }
 
+/// Generation of everything /proc ownership and visibility derive from: euid/egid and the other ids, groups, capabilities,
+/// dumpable, user namespace, uid/gid maps, exec. Bumped (after the write, before the syscall returns) by every writer:
+/// `commit_id_change` (every set*id / setfsuid / setgroups-free id change, incl. the dumpable drop), `set_dumpable`, `exec_commit_ids`,
+/// the exec leader promotion, `ns::write_map`, the user-namespace swaps (unshare/setns) and capset. Also the cache epoch of the /proc mount (`Serve::set_ext_epoch`). Task creation, exit and reap move `task_gen` instead.
+static CRED_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+/// `procfs.credmemo=0`: bypass the memo (A/B and bisecting).
+pub static FRESH_MEMO_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[inline] pub fn cred_gen() -> u64 { CRED_GEN.load(core::sync::atomic::Ordering::Acquire) }
+#[inline] pub fn bump_gen() { CRED_GEN.fetch_add(1, core::sync::atomic::Ordering::Release); }
+
+/// Lock-free memo of positive `proc_fresh` answers: (pid, token, owner) valid while neither `task_gen` nor `CRED_GEN` moved.
+/// Entries are seqlocked; a torn or concurrently written entry reads as a miss.
+struct FreshEnt { seq: core::sync::atomic::AtomicU64, k1: core::sync::atomic::AtomicU64, k2: core::sync::atomic::AtomicU64,
+                  k3: core::sync::atomic::AtomicU64, g1: core::sync::atomic::AtomicU64, g2: core::sync::atomic::AtomicU64 }
+static FRESH: [FreshEnt; 8] = [const { FreshEnt { seq: core::sync::atomic::AtomicU64::new(0), k1: core::sync::atomic::AtomicU64::new(0),
+    k2: core::sync::atomic::AtomicU64::new(0), k3: core::sync::atomic::AtomicU64::new(0), g1: core::sync::atomic::AtomicU64::new(0),
+    g2: core::sync::atomic::AtomicU64::new(0) } }; 8];
+
+fn fresh_get(pid: Pid, tok: u64, uid: u32, gid: u32, tg: u64, cg: u64) -> bool {
+    use core::sync::atomic::{fence, Ordering::*};
+    let e = &FRESH[(pid as usize) & 7];
+    let s0 = e.seq.load(Acquire);
+    if s0 & 1 != 0 || s0 == 0 { return false; }
+    let (k1, k2, k3, g1, g2) = (e.k1.load(Relaxed), e.k2.load(Relaxed), e.k3.load(Relaxed), e.g1.load(Relaxed), e.g2.load(Relaxed));
+    fence(Acquire);
+    e.seq.load(Relaxed) == s0 && k1 == pid as u64 && k2 == tok && k3 == ((uid as u64) << 32 | gid as u64) && g1 == tg && g2 == cg
+}
+fn fresh_put(pid: Pid, tok: u64, uid: u32, gid: u32, tg: u64, cg: u64) {
+    use core::sync::atomic::Ordering::*;
+    let e = &FRESH[(pid as usize) & 7];
+    let s0 = e.seq.load(Relaxed);
+    if s0 & 1 != 0 || e.seq.compare_exchange(s0, s0 + 1, Acquire, Relaxed).is_err() { return; }
+    e.k1.store(pid as u64, Relaxed); e.k2.store(tok, Relaxed); e.k3.store((uid as u64) << 32 | gid as u64, Relaxed);
+    e.g1.store(tg, Relaxed); e.g2.store(cg, Relaxed);
+    e.seq.store(s0 + 2, Release);
+}
+
 /// `process_start_ns(pid)|1 == tok` (tok 0 = any) and `proc_dump_owner(pid) == (uid, gid)` under one task-table lock; false when
-/// no such task. The revalidation of an interned `/proc/<pid>` directory.
+/// no such task. The revalidation of an interned `/proc/<pid>` directory. A positive answer is remembered lock-free until the
+/// task table or any /proc-relevant credential moves (`task_gen`, `CRED_GEN`); both are read before the locked check and
+/// re-read before the answer is stored, so a change racing the check never leaves a stale entry valid.
 pub fn proc_fresh(pid: Pid, tok: u64, uid: u32, gid: u32) -> bool {
+    use core::sync::atomic::Ordering::Acquire;
+    if FRESH_MEMO_OFF.load(core::sync::atomic::Ordering::Relaxed) { return proc_fresh_locked(pid, tok, uid, gid); }
+    let (tg, cg) = (runqueue::TASK_GEN.load(Acquire), CRED_GEN.load(Acquire));
+    if fresh_get(pid, tok, uid, gid, tg, cg) { return true; }
+    let r = proc_fresh_locked(pid, tok, uid, gid);
+    if r && runqueue::TASK_GEN.load(Acquire) == tg && CRED_GEN.load(Acquire) == cg { fresh_put(pid, tok, uid, gid, tg, cg); }
+    r
+}
+
+fn proc_fresh_locked(pid: Pid, tok: u64, uid: u32, gid: u32) -> bool {
     let rq = RUN_QUEUE.lock();
     let Some(t) = rq.find_pid(pid) else { return false };
     if tok != 0 && (t.start_ns | 1) != tok { return false; }

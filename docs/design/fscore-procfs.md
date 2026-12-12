@@ -272,6 +272,24 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   us): getdents pid 56.4 / 52.4 (+8 %), task 59.7 / 69.1 (-14 %), open+close 33.1 / 31.6, stat pid 19.0 / 19.9, status 74.4 / 75.1,
   stat 69.3 / 74.3. Experiment: dropping the revalidation from the open takes open+close to +3 %, so the remaining gap is the
   `RUN_QUEUE` lock in `proc_fresh` (owner uid/gid and start token cannot be proven by `task_gen` alone: setuid/dumpable do not move it).
+* **Pid directory credential generation (lane credgen)**: `sched::cred::CRED_GEN` is bumped (after the write, before the syscall returns)
+  by every writer of what /proc ownership and visibility derive from: `commit_id_change` (all setuid/setgid/setre*/setres*/setfsuid
+  family and the dumpable drop on an effective-id change), `set_dumpable` (PR_SET_DUMPABLE), `exec_commit_ids` (every exec, setuid
+  or not), the exec leader promotion (`de_thread`), `setgroups`, `capset`, `ns::write_map` (uid_map/gid_map), the user-namespace swap
+  of `unshare` and `setns` (kind 0 and the generic setns tail). Task creation, exit and reap move `task_gen`; a reused pid also fails
+  the start token. Two consumers: (1) `cred::proc_fresh` keeps a lock-free 8-entry seqlocked memo of positive answers keyed by
+  (pid, token, owner, `task_gen`, `CRED_GEN`), both generations read before the locked check and re-read before the store (a change
+  racing the check never leaves a stale entry; `procfs.credmemo=0` bypasses it); (2) the /proc `Serve` folds `CRED_GEN` into its cache
+  epoch (`Serve::set_ext_epoch`). (2) fixed a bug the new `proctest` cases `cred_dirfd_gen` / `cred_dirfd_exec` found in the claim
+  itself, independent of the memo: a dynamic directory had a 1 s attribute TTL, so `fstat` of a freshly opened `/proc/<pid>` kept the
+  old owner for up to a second after setuid/dumpable/exec (legacy reports the new one at once). The cases walk uid 0 -> setresuid ->
+  dumpable 1/0 -> seteuid(0) and a setuid-root exec, checking the fresh `stat`, a fresh open + `fstat` and `openat(dirfd, "status")`
+  three times each (memo warm). A directory fd held across the change is not asserted: legacy keeps the owner of its open there.
+  Result: the memo alone saves ~50 ns of the open (1531 -> 1480 ns, memo off/on), not the ~150 ns of the profile; x86 min of 5
+  (ns, piddirs=1 / 0): open+close 1462 / 1313 (+11 %), getdents /proc/<pid> 2687 / 2459 (+9 %), held getdents 1026 / 958 (+7 %), task
+  2766 / 3297 (-16 %), status 3807 / 3756, stat 3921 / 3918, stat /proc/<pid> 991 / 996, cmdline 2750 / 2720, fd 2339 / 2336. Gate still
+  not met (the rest of the open is in `Synth::revalidate_ev`: node lock + map lookup + name copy + `proc_vname_pid` memo, and the held
+  getdents +7 % has no open in it), `procfs.piddirs` stays default OFF.
 * **`Serve::strict_samedir` review**: it only matters when `host.strict_links()` (a task in a mount namespace; the namespace walker
   re-resolves links textually) and is set on the /proc Serve only. It allows exactly the links whose target text is one plain name
   (no `/`, not `.`/`..`): `/proc/self` -> `<tgid>`. `thread-self` (`<tgid>/task/<tid>`) and anything absolute still fail closed. The
