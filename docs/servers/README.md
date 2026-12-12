@@ -7,7 +7,8 @@ Everything above the microkernel core that a Linux program would call "the kerne
 | Server | Crate | Serves | Protocol | Page |
 |---|---|---|---|---|
 | `vfs` | [`servers/vfs`](../../servers/vfs) | the fd tables, mount routing, tmpfs (`/tmp`, `/dev/shm`, `/run/user`), `/dev`, `/proc`, `/sys/class/block`, pipes, eventfd/timerfd/signalfd/inotify, block devices | `VFS_*` tags (`open`/`read`/`write`/`close`/`ioctl`/…) | [vfs.md](vfs.md) |
-| `f2fs` | [`servers/f2fs`](../../servers/f2fs) | `/` and `/data` | the same `VFS_*` tags, forwarded by the VFS | [filesystems.md](filesystems.md) |
+| `f2fs` | [`servers/f2fs`](../../servers/f2fs) | `/` and `/data` | the same `VFS_*` tags, forwarded by the VFS; answered through fscore by default | [filesystems.md](filesystems.md) |
+| `fscore` | [`servers/fscore`](../../servers/fscore) | not a server: the shared walk, caches, page cache, mount API and synthetic-tree layer under f2fs, xfs, FUSE, tmpfs (`memfs`), `/proc` (`procfs`), `/sys`, `/dev` and overlay | the `fscore` traits | [fscore.md](fscore.md) |
 | `xattr` | [`servers/xattr`](../../servers/xattr) | not a server: the shared xattr/ACL/permission contract crate | — | [filesystems.md](filesystems.md#extended-attributes-and-posix-acls), [security.md](security.md) |
 | `net` | [`servers/net`](../../servers/net) | AF_INET (smoltcp with Reno/CUBIC, DHCPv4, ICMP), IPv6 (SLAAC, DHCPv6, NDP, PMTU), `NETLINK_ROUTE` and the nf_tables control plane, AF_UNIX, `/proc/net/*` | `NET_*` tags | [networking.md](networking.md) |
 | `tty` | [`servers/tty`](../../servers/tty) | console termios, job control, PTYs, the six VTs and their keyboard, POSIX timers | `TTY_IOCTL`, `TIMER_*`, plus direct calls | [tty-and-vt.md](tty-and-vt.md) |
@@ -118,7 +119,8 @@ Server-side handles are released on **every** path out of a task, not only a cle
 ## Pages in this section
 
 - [vfs.md](vfs.md) — fd tables, path resolution, mounts, tmpfs, shared memory, pipes, `/proc`, synthetic `/sys`, open-file pools, permission enforcement in resolution.
-- [filesystems.md](filesystems.md) — the f2fs server, the xattr/ACL contract crate, the block-device layer (loop, GPT, BLKPG), `/dev/root` and USB root.
+- [fscore.md](fscore.md) — the shared file-system layer: `Serve`, dcache and per-CPU path cache, page cache, mount API, synthetic trees, shrinkers, filesystem modules and the knobs.
+- [filesystems.md](filesystems.md) — the f2fs server (on fscore), xfs, overlayfs, `/dev` on memfs, the xattr/ACL contract crate, the block-device layer (loop, GPT, BLKPG), `/dev/root` and USB root.
 - [networking.md](networking.md) — smoltcp TCP/IP and IPv6 with DHCP, ICMP and congestion control, path MTU, an nftables rule engine, rtnetlink and `SIOCGIF*`, and AF_UNIX in full.
 - [netctl.md](netctl.md) — the `/dev/netctl` network control protocol (interfaces, route metrics, Wi-Fi radio class, profiles), ABI 1 (additions such as `SET_METRIC` are new ioctls, not layout changes).
 - [tty-and-vt.md](tty-and-vt.md) — the tty server, line discipline, job control, PTYs, virtual terminals and VT switching.
