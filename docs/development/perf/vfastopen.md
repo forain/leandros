@@ -39,7 +39,17 @@ files lock), description alloc 220, fd install 280, set_mnt 175; close: table 33
 | open_close_t4 | 4111 -> 3038 (host-noise 2744-4188) | 4095 -> 4116-5604 (noise) |
 | stat_hot_t1 | 505 -> 541 (noise 486-569) | 523 -> 533 |
 
-Linux (perfab A): open_close_t1 1259/1392, t4 2583/2835.
+perfab (`scripts/perfab/perfab.sh --groups fs --cases fs_tmpfs`, FSROWS="stat_hot1 open_close1 open_close4", 2 vCPU pinned guests, 3 reps,
+median; A = Linux guest, L = LeandrOS, `vfs.fastopen=0` -> `1`):
+
+| row | A (Linux) | L before | L after | score L vs A before -> after |
+|---|---|---|---|---|
+| tmpfs open_close_t1 | 1276 / 1252 | 1817 | 1262 | 0.70 -> 0.99 |
+| tmpfs open_close_t4 | 2870 / 2845 | 4796 | 3720 | 0.60 -> 0.76 |
+| tmpfs stat_hot_t1 | 780 / 830 | 514 | 515 | 1.52 -> 1.61 (no regression) |
+
+f2fs rows were not run in perfab (no f2fs/xfs host images on this box: mkfs images need the loop-mount step); f2fs numbers are the in-guest microbench above.
+`FSROWS` (new, perfab.sh/perfab-guest.sh) limits the fs group's L rows to a list (the A guest still runs them all).
 
 ## Deferred
 
