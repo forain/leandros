@@ -300,6 +300,13 @@ fn build(fs: &Synth) {
     }
 }
 
+fn memo_key() -> Option<u64> {
+    let g = sched::task_gen().checked_add(sched::cred::cred_gen())?;
+    let c = sched::current_pid() as u64;
+    if g >= 1 << 40 || c >= 1 << 24 { return None; }
+    Some(g << 24 | c)
+}
+
 /// Mount the partial /proc. Idempotent; 0 or -errno. Does nothing when `procfs.synth=0`.
 pub fn mount() -> isize {
     if !enabled() { return 0; }
@@ -309,6 +316,10 @@ pub fn mount() -> isize {
     fs.set_caller(caller_cx);
     fs.set_caller_pid(caller_pid_cx);
     fs.set_magic(0x9fa0); // PROC_SUPER_MAGIC: one proc superblock to userspace
+    // Claimed pid directories are remembered as current while nothing they derive from moves: the task table (names, start
+    // times, zombies), credentials and ownership (`CRED_GEN`), and the caller (names are resolved in its pid namespace).
+    // Both generations only grow, so their sum changes whenever either does; the sum and the pid are packed into one number.
+    if PIDDIRS.load(Ordering::Relaxed) { fs.set_memo_key(memo_key); }
     build(&fs);
     let Some(p) = port::create(0) else { return -12 };
     let mut sv = fscore::serve::Serve::new(fs, "/proc");
@@ -318,6 +329,8 @@ pub fn mount() -> isize {
     sv.strict_samedir.store(true, core::sync::atomic::Ordering::Relaxed);
     sv.lean_read.store(true, core::sync::atomic::Ordering::Relaxed);
     if PIDDIRS.load(Ordering::Relaxed) { if let Some(s) = alloc::sync::Arc::get_mut(&mut sv) { s.set_ext_epoch(sched::cred::cred_gen); } }
+    // Opens and closes skip the message; every other operation still goes through `dispatch` (it maps ESTALE to ENOENT).
+    if PIDDIRS.load(Ordering::Relaxed) { sv.set_direct_open(true); }
     sv.walk_memo_ns.store(20_000_000, core::sync::atomic::Ordering::Relaxed);
     fscore::serve::register(p, sv);
     port::register_kernel_handler(p, dispatch);

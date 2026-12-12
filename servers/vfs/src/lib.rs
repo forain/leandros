@@ -10535,7 +10535,7 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
 /// message would carry. Returns the reply's value (`file_id_raw`).
 fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, flags: u32, mode: u32) -> i64 {
     if raw_ok {
-        if let Some(Some(v)) = fscore::serve::with_direct(port, |sv| sv.open_direct(&FSCORE_HOST, raw, flags as u64, pid)) { return v; }
+        if let Some(Some(v)) = fscore::serve::with_direct_open(port, |sv| sv.open_direct(&FSCORE_HOST, raw, flags as u64, pid)) { return v; }
     }
     let mut proxy = Message::empty();
     proxy.tag = VFS_OPEN;
@@ -12681,7 +12681,7 @@ fn handle_close(pid: u32, fd: usize) -> Message {
             let still_referenced = mount_referenced(port, file_id);
             if !still_referenced {
                 // A flush error (FUSE writeback) is close(2)'s result, like Linux fuse_flush.
-                let v = if let Some(v) = fscore::serve::with_direct(port, |sv| sv.close_direct(file_id as u64)) { v } else {
+                let v = if let Some(v) = fscore::serve::with_direct_open(port, |sv| sv.close_direct(file_id as u64)) { v } else {
                     let mut proxy = Message::empty();
                     proxy.tag = VFS_CLOSE;
                     proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
@@ -14036,6 +14036,7 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
         VnodeKind::MountedFile { port, file_id } => {
             let port = *port; let file_id = *file_id;
             drop(tbls);
+            if let Some(Some(v)) = fscore::serve::with_direct_open(port, |sv| sv.getdents_direct(&FSCORE_HOST, file_id as usize, buf_ptr as u64, count)) { return make_reply(v); }
             let mut proxy = Message::empty();
             proxy.tag = VFS_GETDENTS64;
             proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
