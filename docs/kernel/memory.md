@@ -157,6 +157,13 @@ There are three mechanisms, and which one applies depends on whether a lock is h
 
 Before (3), an unresolvable kernel fault on a user address killed the task with its lock still held (AArch64) or halted the CPU (x86-64), wedging every later user of that lock — the unix-socket table after a `recv()` into a `PROT_NONE` page, for instance. The hard rule behind all of this is in [invariants.md](invariants.md#never-touch-user-memory-under-an-irq-off-spinlock).
 
+### DMA pins, fork and the shrinker registry (December 2026)
+
+- **Pins are not sharers.** A page pinned for DMA or by a KVM guest (`pin_user_page`) is counted separately from copy-on-write sharers: a pinned sole-owner frame is reused in place, never copied away. `fork` copies a pinned private page for the child (as Linux's `page_maybe_dma_pinned`) instead of sharing it, and a pinned page that cannot be copied (out of memory) fails the fork with `ENOMEM`. Pinning converts an eager VMA to per-page frames so `munmap`/`exit` honour the pin; `unpin_user_page` takes no COW lock (a fork's range-invalidate unpins under it).
+- **`mm.pcp=0`, `mm.mag=0`** switch the per-CPU page lists and the slab magazines off (A/B and debugging). A double free of a frame parked on a per-CPU list is refused like a buddy one (a pcp bitmap and an atomic claim before parking).
+- **Shrinker registry** (`mm::shrink`): `register`/`unregister`, `shrink_all(level, reason, want)`, levels 0 names, 1 page cache, 2 filesystem metadata, 3 block layer; `drop_caches` is `shrink_all`, synchronous. Counters in `/proc/leandros_shrink`, a minimal `/proc/vmstat`. See [../servers/fscore.md](../servers/fscore.md#shrinkers-and-drop_caches).
+- **Early boot stack.** The boot CPU's early stack is 256 KiB with a boot-time high-water check (it was 64 KiB and overflowed into the saved command line, so `/proc/cmdline` once showed kernel pointers).
+
 ## Design decisions
 
 ### W^X is enforced, at both entry points
