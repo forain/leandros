@@ -1037,10 +1037,14 @@ impl BlockCache {
         self.acct_pages = pages;
     }
 
-    /// Forget every clean, unpinned block (test knob `/proc/f2fsdropcache`).
-    fn drop_clean(&mut self) {
+    /// Forget every clean, unpinned block (drop_caches 2, `/proc/f2fsdropcache`). Returns `(dropped, kept)`
+    /// where kept counts the live pinned (dirty or writeback) slots.
+    fn drop_clean(&mut self) -> (usize, usize) {
+        let (mut dropped, mut kept) = (0usize, 0usize);
         for i in 0..self.meta.len() {
+            if self.meta[i].blk_no != NULL_BLK && self.pinned(i) { kept += 1; }
             if !self.pinned(i) && self.meta[i].blk_no != NULL_BLK {
+                dropped += 1;
                 self.hash_remove(i);
                 self.meta[i].blk_no = NULL_BLK;
                 self.meta[i].uep = 0;
@@ -1048,6 +1052,7 @@ impl BlockCache {
                 self.lru_push_back(i);
             }
         }
+        (dropped, kept)
     }
 
     /// A slot for a block not in the cache, detached from its old block (if
@@ -2003,6 +2008,16 @@ fn apply_pending_fd_closes(g: &mut MountsGuard) {
     if ORPHAN_HINT.load(atomic::Ordering::Acquire)
         && g.iter().all(|m| m.as_ref().map_or(true, |ms| ms.orphans.is_empty())) {
         ORPHAN_HINT.store(false, atomic::Ordering::Release);
+    }
+}
+
+/// drop_caches 2 for one mount (lane colddrop): clean block-cache slots are forgotten now, with the mount-table
+/// lock held. Returns `(dropped, kept)`.
+pub(crate) fn drop_port_clean(port: u32) -> (usize, usize) {
+    let mut mounts = lock_mounts();
+    match mounts.iter_mut().flatten().find(|m| m.port == port) {
+        Some(ms) => ms.cache.drop_clean(),
+        None => (0, 0),
     }
 }
 

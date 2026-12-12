@@ -8430,16 +8430,63 @@ fn gen_dropcaches() -> Option<VnodeKind> {
     if !tmp_fill_kernel(&mut tmp, idx, b"0\n") { tmp.release(idx); return None; }
     Some(VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: 0 })
 }
+struct NamesShrinker;
+impl mm::shrink::Shrinker for NamesShrinker {
+    fn name(&self) -> &'static str { "serve_names" }
+    fn levels(&self) -> u32 { mm::shrink::DROP_SLAB }
+    fn order(&self) -> u8 { 0 }
+    fn count(&self) -> usize { 0 }
+    fn scan(&self, _c: &mm::shrink::ShrinkCtl) -> mm::shrink::ShrinkStat {
+        mm::shrink::ShrinkStat { freed_pages: 0, objs: fscore::serve::shrink_names_all(), kept: 0 }
+    }
+}
+struct FsMetaShrinker;
+impl mm::shrink::Shrinker for FsMetaShrinker {
+    fn name(&self) -> &'static str { "fs_meta" }
+    fn levels(&self) -> u32 { mm::shrink::DROP_SLAB }
+    fn order(&self) -> u8 { 2 }
+    fn count(&self) -> usize { 0 }
+    fn scan(&self, _c: &mm::shrink::ShrinkCtl) -> mm::shrink::ShrinkStat {
+        let (d, k) = fscore::serve::shrink_fs_all();
+        mm::shrink::ShrinkStat { freed_pages: 0, objs: d, kept: k }
+    }
+}
+static NAMES_SHRINKER: NamesShrinker = NamesShrinker;
+static FSMETA_SHRINKER: FsMetaShrinker = FsMetaShrinker;
+static SHRINK_INIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+fn shrink_init() {
+    mm::shrink::init();
+    if !SHRINK_INIT.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        mm::shrink::register(&NAMES_SHRINKER);
+        mm::shrink::register(&FSMETA_SHRINKER);
+    }
+}
 fn do_drop_caches(v: u32) {
+    // Linux does not sync here either (the harness syncs). Order is the shrinker registry's: dentry/inode,
+    // page cache, fs metadata, block layer. `F2FS_DROP_CLEAN` stays only behind `/proc/f2fsdropcache`.
+    shrink_init();
+    let before = mm::pagecache::cached_pages();
+    mm::shrink::shrink_all(v & 3, mm::shrink::Reason::DropCaches, usize::MAX);
     if v & 1 != 0 {
-        let before = mm::pagecache::cached_pages();
-        mm::pagecache::reclaim_pages(usize::MAX / 4);
         DROPC_LAST_PAGES.store(before.saturating_sub(mm::pagecache::cached_pages()), core::sync::atomic::Ordering::Relaxed);
     }
-    if v & 2 != 0 {
-        F2FS_DROP_CLEAN.store(true, core::sync::atomic::Ordering::Relaxed);
-        fscore::serve::drop_block_caches();
-    }
+}
+
+/// `/proc/leandros_shrink`: drop counters and one line per registered shrinker.
+fn gen_leandros_shrink() -> Option<VnodeKind> {
+    shrink_init();
+    let mut s = alloc::string::String::new();
+    mm::shrink::render(&mut s);
+    proc_snapshot(b"/tmp/.leandros_shrink", s.as_bytes(), false)
+}
+/// Minimal `/proc/vmstat`: the Linux `drop_pagecache`/`drop_slab` keys plus `pgpgin` (KiB read from disks).
+fn gen_vmstat() -> Option<VnodeKind> {
+    let mut s = alloc::string::String::new();
+    use core::fmt::Write;
+    let _ = writeln!(s, "drop_pagecache {}", mm::shrink::drop_pagecache_count());
+    let _ = writeln!(s, "drop_slab {}", mm::shrink::drop_slab_count());
+    let _ = writeln!(s, "pgpgin {}", block::total_read_sectors() / 2);
+    proc_snapshot(b"/tmp/.vmstat", s.as_bytes(), false)
 }
 
 /// Fake path of the writable `/proc/leandros_asfree` snapshot (open and write
@@ -9965,7 +10012,7 @@ fn gen_proc_self(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
 const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
                                      b"/proc/lockstat", b"/proc/lockdep", b"/proc/i915", b"/proc/cpufreq", b"/proc/thermal",
-                                     b"/proc/pcache", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
+                                     b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
 /// The regular files `handle_open` generates through `gen_proc_system` (and
 /// the `/proc/sys/fs` ones), none of which is a RAMFS entry: stat must answer
 /// for them or they cannot be a bind-mount target.
@@ -11099,6 +11146,10 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                 Some(v) => v,
                 None    => return err_reply(-2),
             }
+        } else if lookup_path == b"/proc/leandros_shrink" {
+            match gen_leandros_shrink() { Some(v) => v, None => return err_reply(-2) }
+        } else if lookup_path == b"/proc/vmstat" {
+            match gen_vmstat() { Some(v) => v, None => return err_reply(-2) }
         } else if lookup_path == b"/proc/pcache" {
             match gen_pcache() {
                 Some(v) => v,

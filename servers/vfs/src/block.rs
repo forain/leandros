@@ -2231,3 +2231,13 @@ pub fn proc_diskstats(buf: &mut [u8]) -> usize {
     }
     w.n
 }
+
+/// Read sectors (512 B) summed over every device entry (counters are per entry; partitions roll up only on display).
+pub fn total_read_sectors() -> u64 {
+    let o = match ops() { Some(o) => o, None => return 0 };
+    let mut sec = 0u64;
+    for k in 0..(o.disk_count)() {
+        if let Some(d) = (o.describe)(k) { if !d.gone { sec += (o.io_stats)(k)[1]; } }
+    }
+    sec
+}
