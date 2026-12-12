@@ -320,3 +320,5 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   synth tree holds only these two links (fd/exe magic links are on the intercepts), so the loosening applies to nothing else.
   RESOLVE_NO_SYMLINKS / NO_MAGICLINKS are decided before the Serve walk (openat2 flags in the VFS), unrelated to strict links:
   `openat2_self_nosymlinks` (ELOOP on `/proc/self`) passes; `/proc/self` is a plain symlink in Linux too, so NO_MAGICLINKS follows it.
+
+* Review fixes (lane procrevfix): `getdents_direct` returns None unless `direct_open` and no owner gate; PIDC seqlock writer fences its data stores after the odd-seq CAS (aarch64 torn read).
