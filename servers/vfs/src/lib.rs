@@ -4888,6 +4888,7 @@ pub struct FramebufferInfo {
 pub fn set_initrd(base: usize, size: usize) {
     INITRD_BASE.store(base, atomic::Ordering::SeqCst);
     INITRD_SIZE.store(size, atomic::Ordering::SeqCst);
+    fscore::vfast::bump();
 }
 
 pub fn set_framebuffer(base: u64, width: u32, height: u32, pitch: u32) {
@@ -6361,6 +6362,7 @@ fn handle_pivot_root(new_root_ptr: usize, put_old_ptr: usize) -> Message {
     if let Some(sv) = fscore::serve::get(mounts[mount_idx].port) { sv.set_prefix("/"); }
     OLD_ROOT_PTR.store(put_old_str.as_ptr() as usize, atomic::Ordering::Relaxed);
     OLD_ROOT_SET.store(put_old_str.len(), atomic::Ordering::Release);
+    fscore::vfast::bump();
     *OLD_ROOT_PREFIX.lock() = Some(put_old_str);
 
     ok_reply()
@@ -6758,6 +6760,7 @@ static TMP_NESTED_MOUNTS: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 fn recount_tmp_nested(m: &[MountEntry]) {
     let n = m.iter().filter(|e| e.in_use && tmpfs_root_of(e.prefix.as_bytes()).is_some()).count();
     TMP_NESTED_MOUNTS.store(n, atomic::Ordering::Relaxed);
+    fscore::vfast::bump();
 }
 
 /// S_IFDIR mode (type | permission bits) for a RAMFS_DIRS pseudo-directory.
@@ -7998,6 +8001,11 @@ fn gen_lockstat() -> Option<VnodeKind> {
     // Held spin::Mutex count summed over CPUs, then the voluntary switches
     // and sleeps made with one held (lane ipcregress: a leaked count made a
     // CPU look atomic for good, so every wait on it spun).
+    {
+        let (m, h, mi, mm) = fscore::vfast::stats();
+        let (nf, nn, np) = fscore::vfast::dbg();
+        let _ = writeln!(s, "vfast mode {} hit {} miss {} mismatch {} fills {} neg_fills {} peek_nopc {}", m, h, mi, mm, nf, nn, np);
+    }
     let _ = writeln!(s, "spin_held {} {} {}", sched::spinheld::held_total(),
                      sched::spinheld::switch_violations(), sched::irqctx::sleep_violations());
     {
@@ -20145,8 +20153,25 @@ pub mod op {
         reply_val(&handle_close(pid, fd)) as isize
     }
 
-    /// `stat`/`lstat` of the normalised absolute host path `path` into the kernel stat buffer at `out`.
-    pub fn stat(path: &[u8], follow: bool, out: usize) -> StatRes {
+    /// `vfast` hit for the normalised namespace path `ns`: the routing decision memo plus the Serve's path cache
+    /// (`fscore::vfast`). `None`: take `stat` (any gate the chain tests, or no usable entry). Gates are the cheap ones of
+    /// `stat` below; the route-dependent ones (/dev, tmpfs pool, special first components, alias translation, the
+    /// mount) were passed by the slow call that filled the entry and are covered by the generation.
+    pub fn vfast_stat(ns: &[u8], out: usize) -> Option<isize> {
+        if out == 0 || devtmpfs::on() && devtmpfs::pending() || inotify::armed() || mnt::orphan_dirty()
+            || mnt::orphan_ever() && mnt::orphans_any() { return None; }
+        let (v, dev, neg_def) = fscore::vfast::lookup(&FSCORE_HOST, ns, out as u64)?;
+        if v >= 0 {
+            unsafe { sched::uaccess::copy_raw(out as *mut u8, &dev as *const u64 as *const u8, 8); }
+            return Some(0);
+        }
+        if neg_def && matches!(v, -2 | -20 | -13) { return Some(v as isize); }
+        None
+    }
+
+    /// `stat`/`lstat` of the normalised absolute host path `path` (namespace path `ns`) into the kernel stat buffer at
+    /// `out`. `g0`: the `vfast` generation read before the caller translated `ns` to `path` (the memo is filled with it).
+    pub fn stat(ns: &[u8], g0: u64, path: &[u8], follow: bool, out: usize) -> StatRes {
         if path.len() < 2 || path[0] != b'/' || path.len() >= HOST_PATH_MAX || path[path.len() - 1] == b'/' || out == 0 {
             return StatRes::Slow;
         }
@@ -20156,17 +20181,33 @@ pub mod op {
         if path.starts_with(b"/dev") || is_tmp_path(path) || !reaches_mount_table(path) { return StatRes::Slow; }
         let Some(rt) = reg().route_port(path) else { return StatRes::Slow };
         let pid = sched::current_pid();
-        let Some(Some(v)) = fscore::serve::with_direct(rt.port, |sv| sv.stat_direct(&FSCORE_HOST, path, follow, pid, out as u64)) else {
+        let on = fscore::vfast::mode() != 0;
+        let Some(Some((v, sp, rl))) = fscore::serve::with_direct(rt.port, |sv| {
+            sv.stat_direct(&FSCORE_HOST, path, follow, pid, out as u64)
+                .map(|v| (v, sv as *const fscore::serve::Serve, if on { sv.rel_of(path) } else { &path[..0] }))
+        }) else {
             return StatRes::Slow;
         };
+        let under = |d: &[u8]| path.starts_with(d) && (path.len() == d.len() || path[d.len()] == b'/');
+        if !on {
+            if v >= 0 {
+                unsafe { sched::uaccess::copy_raw(out as *mut u8, &rt.dev as *const u64 as *const u8, 8); }
+                if mnt::orphans_any() { orphan_nlink_adjust(path, out); }
+                return StatRes::Done(0);
+            }
+            if matches!(v, -2 | -20 | -13) && rt.plen > 1 && !(under(b"/proc") || under(b"/sys") || under(b"/dev")) { return StatRes::Done(v as isize); }
+            return StatRes::Slow;
+        }
+        // A mount port's definitive refusal (stat_common's rule); everything else re-walks on the chain.
+        let neg_def = rt.plen > 1 && !(under(b"/proc") || under(b"/sys") || under(b"/dev"));
         if v >= 0 {
             unsafe { sched::uaccess::copy_raw(out as *mut u8, &rt.dev as *const u64 as *const u8, 8); }
             if mnt::orphans_any() { orphan_nlink_adjust(path, out); }
+            else { fscore::vfast::note(ns, g0, rt.port, sp, rl, rt.dev, neg_def); }
             return StatRes::Done(0);
         }
-        // A mount port's definitive refusal (stat_common's rule); everything else re-walks on the chain.
-        let under = |d: &[u8]| path.starts_with(d) && (path.len() == d.len() || path[d.len()] == b'/');
-        if matches!(v, -2 | -20 | -13) && rt.plen > 1 && !(under(b"/proc") || under(b"/sys") || under(b"/dev")) {
+        if matches!(v, -2 | -20 | -13) && neg_def {
+            fscore::vfast::note(ns, g0, rt.port, sp, rl, rt.dev, true);
             return StatRes::Done(v as isize);
         }
         StatRes::Slow

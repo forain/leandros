@@ -356,11 +356,11 @@ impl Serve {
 
     #[inline] pub fn is_ro(&self) -> bool { self.ro.load(Relaxed) }
     /// remount ro<->rw: cached attributes and entries are dropped with the flip.
-    pub fn set_ro(&self, ro: bool) { self.ro.store(ro, SeqCst); self.bump_ns_gen(); self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst); }
+    pub fn set_ro(&self, ro: bool) { self.ro.store(ro, SeqCst); crate::vfast::bump(); self.bump_ns_gen(); self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst); }
     /// The mount prefix paths are sent with (rewritten to "/" by pivot_root of the root volume).
     #[inline] pub fn pfx(&self) -> &'static str { unsafe { *self.prefix.load(core::sync::atomic::Ordering::Acquire) } }
     /// The volume's prefix changed (pivot_root): cached entries are volume facts, but walks differ.
-    pub fn set_prefix(&self, p: &'static str) { self.prefix.store(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(p)), core::sync::atomic::Ordering::Release); self.bump_ns_gen(); }
+    pub fn set_prefix(&self, p: &'static str) { self.prefix.store(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(p)), core::sync::atomic::Ordering::Release); self.bump_ns_gen(); crate::vfast::bump(); }
     #[inline] fn epoch(&self) -> u64 {
         let f = self.ext_epoch.load(Relaxed);
         let ext = if f == 0 { 0 } else { (unsafe { core::mem::transmute::<usize, fn() -> u64>(f) })() };
@@ -376,12 +376,15 @@ impl Serve {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
         let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
         b.v.retain(|e| !(e.parent == parent && &*e.name == name));
+        drop(b);
+        self.cgen.fetch_add(1, SeqCst);
     }
     /// Remote invalidation: drop the cached attributes/ACL of `ino` and tell the filesystem.
     pub fn inval_inode(&self, ino: u64, off: u64, len: u64) {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
         self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
         self.fs.invalidate(Ino(ino), off, len);
+        self.cgen.fetch_add(1, SeqCst);
     }
     /// drop_caches(2): forget all dentries and inodes.
     pub fn drop_caches(&self) { self.bump_ns_gen(); self.fs.drop_caches(2); }
@@ -403,7 +406,7 @@ impl Serve {
         self.fs.drop_block_caches_counted()
     }
     /// Only callers whose effective uid and gid are `uid`/`gid` reach the filesystem (EACCES otherwise; root is no exception).
-    pub fn set_owner_only(&self, uid: u32, gid: u32) { self.owner_gate.store(1 << 63 | (uid as u64) << 32 | gid as u64, SeqCst); }
+    pub fn set_owner_only(&self, uid: u32, gid: u32) { self.owner_gate.store(1 << 63 | (uid as u64) << 32 | gid as u64, SeqCst); crate::vfast::bump(); }
     /// The superblock id of the mount (None until the fast table attached a backend).
     pub fn sb_id(&self) -> Option<u32> {
         let sb = self.sb.load(Relaxed);
@@ -477,6 +480,9 @@ impl Serve {
         self.cgen.fetch_add(1, SeqCst);
         let e = DEnt { parent, name: name.into(), ino, neg, expires, epoch };
         self.dc[fnv(parent, name) % DBUCKETS].lock().put(e, |x| x.parent == parent && &*x.name == name);
+        // And after: a path-cache fill that read the generation between the bump above and the insert saw the old
+        // dentry (e.g. a negative one a create just replaced) and must not survive it.
+        self.cgen.fetch_add(1, SeqCst);
     }
 
     // ── icache ──────────────────────────────────────────────────────────────────────────────
@@ -488,6 +494,8 @@ impl Serve {
             None => match b.v.iter().find(|e| e.ino == ino) { Some(o) => (o.parent, o.name.clone()), None => (0, Box::new([])) },
         };
         b.put(IEnt { ino, attr, acl, expires, epoch, parent, name }, |x| x.ino == ino);
+        drop(b);
+        self.cgen.fetch_add(1, SeqCst);
     }
 
     /// The access ACL of `ino`. No ACL (ENODATA / unsupported / empty) is `None` and the mode bits
@@ -683,12 +691,16 @@ impl Serve {
             if cur.v.attr.attributes & ATTR_GATED != 0 { return None; }
            
             let was_clean = clean;
+            // `lookup_child_l` builds the credential for the filesystem call even when a cached dentry answers; what
+            // matters for a negative fill is whether the directory permission checks above needed it.
+            // (Only with vfs.fast on: the default keeps the old rule, which never filled a negative.)
+            let built0 = lc.is_built() || crate::vfast::mode() == 0;
             let mut node = match self.lookup_child_l(host, cur.ino, cp, lc, &mut clean) {
                 Ok(n) => n,
                 Err(e) => {
                     // A path that ends in a never-expiring negative dentry below directories every caller may search:
                     // kept in the per-CPU path cache (stat of a missing name, create probes).
-                    if e == ENOENT && next.is_none() && was_clean && !lc.is_built() && !self.noperm {
+                    if e == ENOENT && next.is_none() && was_clean && !built0 && !self.noperm {
                         if let Some((cg, ep)) = fill {
                             if self.dexp_forever(cur.ino, cp) {
                                 let z = Node { ino: PC_NEG, v: IView { attr: cur.v.attr, gen: cur.v.attr.gen, acl: None } };
@@ -1148,7 +1160,7 @@ impl Serve {
         }
     }
 
-    pub fn set_direct(&self, v: bool) { self.direct.store(v, Relaxed); }
+    pub fn set_direct(&self, v: bool) { self.direct.store(v, Relaxed); crate::vfast::bump(); }
     pub fn is_direct(&self) -> bool { self.direct.load(Relaxed) }
 
     /// `open(2)` of `full` without the message round trip (`Serve::handle`'s prologue): the common case only. `None`
@@ -1177,6 +1189,18 @@ impl Serve {
             Err(Wr::E(e)) => Some(e.neg()),
             Err(Wr::Redirect) => None,
         }
+    }
+    /// `rel(self.pfx(), full)`: the volume-relative part of the mount-prefixed host path `full`.
+    pub fn rel_of<'a>(&self, full: &'a [u8]) -> &'a [u8] { rel(self.pfx(), full) }
+    /// What `stat_direct` answers from the per-CPU path cache alone (`vfast` hit): the cached node into `out`, a cached
+    /// negative as `-ENOENT`, `None` on a miss or any condition `walk_fast` would not answer from the cache.
+    pub fn stat_peek(&self, host: &dyn Host, rel: &[u8], out: u64) -> Option<i64> {
+        if PCACHE.load(Relaxed) != 1 || self.owner_gate.load(SeqCst) != 0 || !self.is_direct() || host.jailed() { return None; }
+        if rel.is_empty() || rel.len() > LC_NAME || (rel.len() > 1 && rel.last() == Some(&b'/')) { return None; }
+        let Some(n) = self.lc_get(PC_KEY, rel) else { crate::vfast::PEEK_NOPC.fetch_add(1, Relaxed); return None; };
+        if n.ino == PC_NEG { return Some(ENOENT.neg()); }
+        host.write_stat(out, n.ino, &n.v.attr);
+        Some(0)
     }
     /// `close(2)` of open file `fid` (no credentials needed).
     pub fn close_direct(&self, fid: u64) -> i64 {
@@ -1508,9 +1532,14 @@ static SERVES: spin::RwLock<Vec<(u32, Arc<Serve>)>> = spin::RwLock::new(Vec::new
 
 pub fn register(port: u32, s: Arc<Serve>) {
     let mut g = SERVES.write();
-    g.retain(|e| e.0 != port);
+    // The replaced entry leaves the registry first; its Arc lives until the memo is purged.
+    let old: Vec<(u32, Arc<Serve>)> = { let mut o = Vec::new(); let mut i = 0; while i < g.len() { if g[i].0 == port { o.push(g.remove(i)); } else { i += 1; } } o };
     s.port.store(port, Relaxed);
     g.push((port, s));
+    drop(g);
+    crate::vfast::bump();
+    if !old.is_empty() { crate::vfast::purge_port(port); }
+    drop(old);
 }
 /// Global drop_caches bit 2: every mounted filesystem forgets its private metadata caches.
 pub fn drop_block_caches() {
@@ -1527,7 +1556,14 @@ pub fn shrink_fs_all() -> (usize, usize) {
     let v: Vec<Arc<Serve>> = SERVES.read().iter().map(|e| e.1.clone()).collect();
     v.iter().fold((0, 0), |a, s| { let r = s.shrink_fs(); (a.0 + r.0, a.1 + r.1) })
 }
-pub fn unregister(port: u32) { SERVES.write().retain(|e| e.0 != port); }
+pub fn unregister(port: u32) {
+    // Out of the registry first (no new note can reach it), then the generation, then the memo purge waits out the
+    // hits in flight; the last Arc drops only after that.
+    let old: Vec<(u32, Arc<Serve>)> = { let mut g = SERVES.write(); let mut o = Vec::new(); let mut i = 0; while i < g.len() { if g[i].0 == port { o.push(g.remove(i)); } else { i += 1; } } o };
+    crate::vfast::bump();
+    crate::vfast::purge_port(port);
+    drop(old);
+}
 /// Every registered mount's `Serve` (periodic write-back walks them).
 pub fn all() -> Vec<Arc<Serve>> { SERVES.read().iter().map(|e| e.1.clone()).collect() }
 /// True when `port` has a registered `Serve` (no Arc clone: read hot path).

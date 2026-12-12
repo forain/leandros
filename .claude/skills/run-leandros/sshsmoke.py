@@ -544,9 +544,16 @@ def forwarding(ssh, user, pw, tmp):
     lp2 = free_port()
     p2 = fwd_client(ssh, user, "-L", f"{lp2}:127.0.0.1:{rp}")
     got = tcp_exchange(lp2, payload=b"ping-R\n", want=b"ping-R")
+    r1 = p1.poll()  # -R client already gone = the forward was refused (e.g. guest port busy), not a data-path failure
+    e1 = b""
+    if r1 is not None:
+        try:
+            e1 = p1.stderr.read()[-200:]
+        except OSError:
+            pass
     stop(p1)
     stop(p2)
-    step("fwd_remote", b"ping-R" in got, f"got={got[:20]!r}")
+    step("fwd_remote", b"ping-R" in got, f"got={got[:20]!r} rp={rp} -R_rc={r1} -R_err={e1!r}")
 
     # -R with port 0: the server picks a port and reports it
     p = errwatch(fwd_client(ssh, user, "-R", f"0:127.0.0.1:{echo_port}", "-v"))

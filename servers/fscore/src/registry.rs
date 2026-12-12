@@ -196,6 +196,9 @@ impl Registry {
         let new = Box::into_raw(Box::new(Snapshot { mounts: list }));
         let old = self.cur.swap(new, SeqCst);
         self.epoch.fetch_add(1, SeqCst);
+        // A routing input changed: every `vfast` memo made before this is dead (after the swap, so a filler that
+        // read the generation afterwards also read the new table).
+        crate::vfast::bump();
         // A snapshot is freed only once BOTH reader slots are empty at a moment after it was
         // swapped out (every reader that could hold it incremented before the swap and stays
         // counted). On a timeout it stays on the retire list for a later publish: never freed

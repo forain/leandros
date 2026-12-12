@@ -818,7 +818,6 @@ fn fm_of<'a>(port: u32, aops: &'a F2fsAs, policy: WritePolicy) -> fscore::filema
 pub(crate) struct F2fsAs { port: u32 }
 
 impl fscore::AddressSpaceOps for F2fsAs {
-    fn ra_fault_sizing(&self) -> bool { true }
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
         let i = i32_of(ino)?;
         let r = read_unlocked(self.port, buf.as_mut_ptr(), buf.len(), &|_| Ok((i, off)), None);
@@ -854,7 +853,6 @@ impl fscore::AddressSpaceOps for F2fsAs {
 }
 
 impl fscore::AddressSpaceOps for F2fsFs {
-    fn ra_fault_sizing(&self) -> bool { true }
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { F2fsAs { port: self.port }.read_run(ino, off, buf) }
     fn write_through(&self, ino: Ino, off: u64, src: &[u8]) -> R<usize> { F2fsAs { port: self.port }.write_through(ino, off, src) }
     fn writepages(&self, ino: Ino, pages: &[fscore::DirtyPage]) -> R<()> { F2fsAs { port: self.port }.writepages(ino, pages) }
