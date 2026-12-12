@@ -205,6 +205,9 @@ pub struct Serve {
     pub lean_read: core::sync::atomic::AtomicBool,
     walk_memo: Mutex<Vec<WMemo>>,
     ns_gen: AtomicU64,
+    /// Extra epoch source (a `fn() -> u64` as usize, 0 = none): folded into every cache epoch, so a mount whose attributes follow
+    /// outside state (/proc owners follow task credentials) drops its cached entries when that state moves.
+    ext_epoch: Option<fn() -> u64>,
     inval_seq: AtomicU64,
     /// Bumped by every change of the dentry/inode caches (invalidations, fills): validates `lc`.
     cgen: AtomicU64,
@@ -339,7 +342,7 @@ impl Serve {
         let root = fs.root().0;
         Arc::new(Serve {
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
-            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
+            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             lc: (0..LC_CPUS).map(|_| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }).collect::<Vec<_>>().into_boxed_slice(),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
             files: Mutex::new(FileTab::default()), stats: Stats::default(),
@@ -358,7 +361,12 @@ impl Serve {
     #[inline] pub fn pfx(&self) -> &'static str { unsafe { *self.prefix.load(core::sync::atomic::Ordering::Acquire) } }
     /// The volume's prefix changed (pivot_root): cached entries are volume facts, but walks differ.
     pub fn set_prefix(&self, p: &'static str) { self.prefix.store(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(p)), core::sync::atomic::Ordering::Release); self.bump_ns_gen(); crate::vfast::bump(); }
-    #[inline] fn epoch(&self) -> u64 { self.ns_gen.load(Relaxed) }
+    #[inline] fn epoch(&self) -> u64 {
+        let ext = match self.ext_epoch { Some(f) => f(), None => 0 };
+        self.ns_gen.load(Relaxed).wrapping_add(ext)
+    }
+    /// Set once before `register()`.
+    pub fn set_ext_epoch(&mut self, f: fn() -> u64) { self.ext_epoch = Some(f); }
 
     /// A legacy (not yet migrated) message may have changed the namespace: all entries miss.
     pub fn bump_ns_gen(&self) { self.ns_gen.fetch_add(1, SeqCst); self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst); }
