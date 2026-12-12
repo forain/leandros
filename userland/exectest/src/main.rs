@@ -26,6 +26,9 @@
 //!     against both the raw console and a pipe, `/dev/stdout` opened before a
 //!     redirect, `/dev/console` while stdin is redirected, and the same
 //!     shapes feeding a pipeline. Each on tmpfs (/tmp) and f2fs (/home, the home volume).
+//! 12. an executable on tmpfs is mapped from the file's own pages (lazy, CoW): a copy of this binary in /tmp runs,
+//!     keeps initialised .data and zeroed .bss, survives being unlinked while running, and a forked child's store
+//!     to .data never reaches the parent or the file.
 //!
 //! Shape as sigtest2: musl crt1 -> main entry, "<name>: PASS"/"<name>: FAIL at
 //! step N" per check, "EXECTEST: PASS"/"EXECTEST: FAIL <n>" summary, exit
@@ -123,6 +126,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if argc > 1 && cstr_is(*argv.add(1), b"--exit0\0") { return 0; }
     // Re-exec targets for test 11.
     if argc > 2 && cstr_is(*argv.add(1), b"--bgfd\0") { bgfd_stage(*argv.add(2)); }
+    if argc > 2 && cstr_is(*argv.add(1), b"--tmpimg\0") { return tmpimg_stage(*argv.add(2)); }
     if argc > 1 { redir_stage(*argv.add(1)); }
     // `exectest bgfd`: only the background-child fd survival cases (L5.6).
     if argc > 1 && cstr_is(*argv.add(1), b"bgfd\0") {
@@ -145,6 +149,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     failures += test_execveat_all();
     if !test_exec_hides_cloexec_from_siblings() { failures += 1; }
     failures += test_bgfd_all();
+    if !test_tmpfs_image() { failures += 1; }
     for base in [b"/tmp/.exectest-redir\0".as_slice(), b"/home/.exectest-redir\0".as_slice()] {
         for (i, c) in REDIR_CASES.iter().enumerate() {
             if !test_redir(base, c, i) { failures += 1; }
@@ -378,6 +383,68 @@ unsafe fn test_launcher_has_shebang() -> bool {
     close(fd);
     if n < 2 { return fail_at(name, 1); }
     if &head[..2] != b"#!" { return fail_at(name, 2); }
+    report(name, true)
+}
+
+// ── 12. exec of a tmpfs image ──────────────────────────────────────────────
+
+static mut TI_DATA: [u8; 8] = *b"initdata";
+static mut TI_BSS: [u8; 20000] = [0; 20000];
+
+/// Runs as the exec'd copy: .data/.bss intact, unlink self, text still runs, CoW across fork.
+unsafe fn tmpimg_stage(path: *const u8) -> i32 {
+    let d = &mut *core::ptr::addr_of_mut!(TI_DATA);
+    let b = &mut *core::ptr::addr_of_mut!(TI_BSS);
+    if d != b"initdata" { return 1; }
+    if b.iter().any(|&x| x != 0) { return 2; }
+    if unlink(path) != 0 { return 3; }
+    d[0] = b'X';
+    b[19999] = 7;
+    let c = fork();
+    if c < 0 { return 4; }
+    if c == 0 {
+        d[0] = b'Y'; b[19999] = 9;
+        _exit(if d[0] == b'Y' && b[19999] == 9 { 0 } else { 5 });
+    }
+    let mut st: c_int = 0;
+    if waitpid(c, &mut st, 0) != c || !wifexited(st) || wexitstatus(st) != 0 { return 6; }
+    if d[0] != b'X' || b[19999] != 7 { return 7; }
+    0
+}
+
+unsafe fn test_tmpfs_image() -> bool {
+    let name = b"tmpfs_image\0";
+    let path = b"/tmp/.exectest-tmpimg\0";
+    let src = open(b"/bin/exectest\0".as_ptr(), O_RDONLY);
+    if src < 0 { puts(b"tmpfs_image: SKIP (no /bin/exectest)\0".as_ptr()); return true; }
+    let dst = open(path.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o755);
+    if dst < 0 { close(src); return fail_at(name, 1); }
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = read(src, buf.as_mut_ptr(), buf.len());
+        if n <= 0 { break; }
+        if write(dst, buf.as_ptr(), n as usize) != n { close(src); close(dst); return fail_at(name, 2); }
+    }
+    close(src); close(dst);
+    // Twice: the second run maps the object the first one promoted.
+    for step in 3..5u8 {
+        let argv: [*const u8; 4] = [path.as_ptr(), b"--tmpimg\0".as_ptr(), path.as_ptr(), core::ptr::null()];
+        let Some(r) = run(path, &argv) else { unlink(path); return fail_at(name, step); };
+        if !(wifexited(r.status) && wexitstatus(r.status) == 0) { unlink(path); return fail_at(name, step + 10); }
+        if step == 3 {
+            // the stage unlinked it: put it back for the second run
+            let src = open(b"/bin/exectest\0".as_ptr(), O_RDONLY);
+            let dst = open(path.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o755);
+            if src < 0 || dst < 0 { return fail_at(name, 5); }
+            loop {
+                let n = read(src, buf.as_mut_ptr(), buf.len());
+                if n <= 0 { break; }
+                write(dst, buf.as_ptr(), n as usize);
+            }
+            close(src); close(dst);
+        }
+    }
+    unlink(path);
     report(name, true)
 }
 
