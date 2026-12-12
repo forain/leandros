@@ -272,6 +272,10 @@ for a Linux host, so the two runs' result lines can be diffed — Linux is the o
 | [scripts/build-all.sh](../../scripts/build-all.sh) | sibling and port builds (`build_brush`, `build_coreutils`, `build_bottom`, …) |
 | [scripts/mkfs-f2fs-populated.py](../../scripts/mkfs-f2fs-populated.py) | what is installed where, accounts, hardlinks |
 
+## Service supervision (December 2026)
+
+`init` starts runit (Alpine's `runsvdir`) on `/etc/service`; `sshd` runs under it, and the farm's daemons are stub services. runit detects a new service directory by the directory's `mtime`, which the filesystem now updates on every entry creation or removal (see [../servers/filesystems.md](../servers/filesystems.md#f2fs-on-fscore)). Suite `svc`.
+
 ## See also
 
 - [README.md](README.md), [libc.md](libc.md), [ports.md](ports.md)
