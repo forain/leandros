@@ -20,3 +20,15 @@ Full diagnosis and protocol: the orchestration design `colddrop.md` (artifacts/o
 
 Test: `userland/droptest` + `.claude/skills/run-leandros/droptest.py` (suite `droptest`; f2fs on the rw root, xfs on
 the `xs` fixture read-only).
+
+## Measured (perfab fs rows, x86_64 KVM, 3 reps, 2026-12-12, noisy host)
+Before the readahead commit (drop fixes only) / after. L = LeandrOS, A = Linux; sectors = read-sector delta of the cold part.
+* xfs (all rows, before the fix L showed 0 sectors): stat_cold 2216 / 2216, getdents_10k 552 / 536, seqread_cold
+  524288 / 524312, mmap_fault_cold 131072 / 131072, randread_4k_cold 215968 / 442368 (L / A).
+* f2fs: stat_cold 16152 / 16448, seqread_cold 524304 / 524992, mmap_fault_cold 131088 / 131392 (L / A). getdents_10k
+  L 80952 vs A 1152: f2fs reads the whole 10k directory chain (`f2fs.mra` batching), open (stat_cold L 67 us vs A 14-20 us).
+* f2fs randread_4k_cold sectors L / A: 148k / 525k before the readahead commit, 68k / 150k after (ratio ~0.45, was 0.28);
+  ns/op L 94-224 us vs A 14-92 us: the gap is the miss latency (one NVMe read per 4 KiB), not a surviving cache.
+* seqread_cold sectors identical before/after; hot rows (open_close, seqread_cached, randread_cached, exec) within
+  the run-to-run spread of A.
+Open: f2fs getdents/stat_cold read far more sectors than Linux; f2fs cold random miss costs ~90 us on L.
