@@ -917,7 +917,9 @@ pub(crate) fn xl(port: u32, id: u64) -> Option<u64> {
 /// Route one request through `Serve` when the mount is on it; None = the old path handles it.
 pub(crate) fn route(msg: &Message, caller_pid: u32, port: u32) -> Option<Message> {
     if !SERVE_ANY.load(atomic::Ordering::Acquire) { return None; }
-    let sv = fscore::serve::get(port)?;
+    fscore::serve::with_serve(port, |sv| route_serve(sv, msg, caller_pid, port)).flatten()
+}
+fn route_serve(sv: &fscore::serve::Serve, msg: &Message, caller_pid: u32, port: u32) -> Option<Message> {
     match msg.tag {
         // sync(2) / syncfs(2) name no descriptor: the volume-wide commit stays as it was.
         VFS_FSYNC if arg(msg, 1) != FSYNC_KIND_FILE && arg(msg, 1) != FSYNC_KIND_DATA => return None,

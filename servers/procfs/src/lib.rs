@@ -170,9 +170,8 @@ struct Mnt { #[allow(dead_code)] port: u32 }
 static MOUNT: Mutex<Option<Mnt>> = Mutex::new(None);
 
 fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
-    match fscore::serve::get(port) {
-        Some(sv) => {
-            let mut r = sv.handle(&vfs_server::FSCORE_HOST, msg, caller);
+    match fscore::serve::with_serve(port, |sv| sv.handle(&vfs_server::FSCORE_HOST, msg, caller)) {
+        Some(mut r) => {
             // A dead process directory is ENOENT (Linux holds the struct pid), not ESTALE.
             if i64::from_le_bytes(r.data[0..8].try_into().unwrap_or([0; 8])) == -116 { r.data[0..8].copy_from_slice(&(-2i64 as u64).to_le_bytes()); }
             r

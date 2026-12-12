@@ -977,8 +977,8 @@ fn reap_detached() {
 }
 
 fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
-    let r = match fscore::serve::get(port) {
-        Some(sv) => sv.handle(&vfs_server::FSCORE_HOST, msg, caller),
+    let r = match fscore::serve::with_serve(port, |sv| sv.handle(&vfs_server::FSCORE_HOST, msg, caller)) {
+        Some(r) => r,
         None => { let mut m = Message::empty(); m.data[0..8].copy_from_slice(&(-5i64 as u64).to_le_bytes()); m }
     };
     reap_detached();

@@ -13855,29 +13855,42 @@ fn resolve_ns(path: &[u8]) -> Result<Vec<u8>, isize> {
     // `path` may carry a NUL terminator; only process up to it.
     let path = match path.iter().position(|&b| b == 0) { Some(n) => &path[..n], None => path };
 
-    // The caller's chroot root (host-absolute). `None` means "not chrooted" —
-    // the overwhelmingly common case, which takes the same path it always did.
-    let (root, cwd_arc, _mntns) = sched::current_fs_ctx();
-    let rlen = root.as_ref().map(|r| r.len()).filter(|&n| n > 1).unwrap_or(0);
+    // root/cwd are borrowed from the task's published fs context (no Arc clone), which runs with interrupts off:
+    // the output buffer is allocated before, and a context that does not fit comes back as `Err(Some(need))`.
+    let mut cap = path.len() + 512;
+    loop {
+        let mut out: Vec<u8> = Vec::new();
+        if out.try_reserve(cap).is_err() { return Err(-12); }
+        match sched::with_fs_ctx(|root, cwd, _mntns| resolve_ns_in(path, root, cwd, &mut out)) {
+            Ok(()) => return Ok(out),
+            Err(Err(e)) => return Err(e),
+            Err(Ok(need)) => cap = need,
+        }
+    }
+}
+
+/// `resolve_ns` body over a pre-sized `out` (never reallocates). `Err(Ok(n))`: `out` needs `n` bytes of capacity.
+fn resolve_ns_in(path: &[u8], root: Option<&[u8]>, cwd_arc: &[u8], out: &mut Vec<u8>) -> Result<(), Result<usize, isize>> {
+    let rlen = root.map(|r| r.len()).filter(|&n| n > 1).unwrap_or(0);
+    let need = path.len() + rlen + cwd_arc.len() + 64;
+    if need > out.capacity() { return Err(Ok(need)); }
     // `..` may never climb above this offset. For a jailed task it is the end
     // of the root prefix; otherwise it is 1 (the real "/").
     let floor = if rlen > 1 { rlen } else { 1 };
 
-    let mut out: Vec<u8> = Vec::new();
-    if out.try_reserve(path.len() + rlen + 64).is_err() { return Err(-12); }
     if path.first() == Some(&b'/') {
         // An absolute path is relative to the jail root, so start there.
-        match &root { Some(r) if rlen > 1 => out.extend_from_slice(r), _ => out.push(b'/') }
+        match root { Some(r) if rlen > 1 => out.extend_from_slice(r), _ => out.push(b'/') }
     } else {
-        match &cwd_arc {
+        match cwd_arc {
             c if c.first() == Some(&b'/') => out.extend_from_slice(c),
             _ => out.push(b'/'),
         }
         // A cwd that somehow lies outside the jail (it cannot be set there)
         // must not let `..` walk the rest of the host: clamp the floor.
-        if rlen > 1 && !vfs::alias::under(&out, root.as_deref().unwrap_or(b"/")) {
+        if rlen > 1 && !vfs::alias::under(out, root.unwrap_or(b"/")) {
             out.clear();
-            out.extend_from_slice(root.as_deref().unwrap());
+            out.extend_from_slice(root.unwrap());
         }
     }
 
@@ -13895,27 +13908,27 @@ fn resolve_ns(path: &[u8]) -> Result<Vec<u8>, isize> {
             }
             continue;
         }
-        if comp.len() > NAME_MAX { return Err(-36); }
+        if comp.len() > NAME_MAX { return Err(Err(-36)); }
         if out.last() != Some(&b'/') { out.push(b'/'); }
         out.extend_from_slice(comp);
-        if out.len() >= HOST_PATH_MAX { return Err(-36); }
+        if out.len() >= HOST_PATH_MAX { return Err(Err(-36)); }
     }
     if out.is_empty() { out.push(b'/'); }
     if out.len() > 1 && out.last() == Some(&b'/') { out.pop(); }
     // The void root's name is not observable from outside it.
-    if vfs::alias::under(&out, vfs::VOID_ROOT) && root.as_deref() != Some(vfs::VOID_ROOT) {
-        return Err(-2);
+    if vfs::alias::under(out, vfs::VOID_ROOT) && root != Some(vfs::VOID_ROOT) {
+        return Err(Err(-2));
     }
     // nsfs has no path (Linux): `/.leandros-ns/..` is the synthetic source of a
     // bound namespace file, produced only by the mount translation.
-    if out == b"/.leandros-ns" || out.starts_with(vfs::alias::NS_SRC) {
-        return Err(-2);
+    if out.as_slice() == b"/.leandros-ns" || out.starts_with(vfs::alias::NS_SRC) {
+        return Err(Err(-2));
     }
     // Superblock backing roots are never reachable by name.
-    if out.len() >= vfs::mnt::SB_ROOT.len() && vfs::alias::under(&out, vfs::mnt::SB_ROOT) {
-        return Err(-2);
+    if out.len() >= vfs::mnt::SB_ROOT.len() && vfs::alias::under(out, vfs::mnt::SB_ROOT) {
+        return Err(Err(-2));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Read a user cstr of at most 256 bytes (NUL included) — the mount(2)

@@ -27,7 +27,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering::{Relaxed, SeqCst}};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 use ipc::Message;
 use spin::Mutex;
 
@@ -1457,29 +1457,88 @@ impl Serve {
 }
 
 // ── registry by port (the vfs asks for handle resolution) ─────────────────────────────────────
-static SERVES: spin::RwLock<Vec<(u32, Arc<Serve>)>> = spin::RwLock::new(Vec::new());
+/// The registered `Serve`s by port. Readers take the per-CPU reader epoch of `registry` (two uncontended RMWs on
+/// the reader's own cache line); a writer builds a fresh table, swaps the pointer and frees the old one once no
+/// reader can still hold it. The old `spin::RwLock` + `Arc` clone cost four RMWs on two shared lines per call.
+struct ServeTab {
+    cur: AtomicPtr<Vec<(u32, Arc<Serve>)>>,
+    epoch: AtomicUsize,
+    readers: [[crate::registry::Cnt; crate::registry::RD_CPUS]; 2],
+    w: spin::Mutex<()>,
+    retired: spin::Mutex<Vec<usize>>,
+}
+static SERVES: ServeTab = ServeTab {
+    cur: AtomicPtr::new(core::ptr::null_mut()),
+    epoch: AtomicUsize::new(0),
+    readers: [const { [const { crate::registry::Cnt::new() }; crate::registry::RD_CPUS] }; 2],
+    w: spin::Mutex::new(()),
+    retired: spin::Mutex::new(Vec::new()),
+};
+impl ServeTab {
+    /// Run `f` on the current table. `f` may sleep (a reader only delays the free of an old table), but must not
+    /// register/unregister a port itself.
+    #[inline]
+    fn read<R>(&self, f: impl FnOnce(&[(u32, Arc<Serve>)]) -> R) -> R {
+        let cpu = crate::registry::rd_cpu();
+        let slot = loop {
+            let e = self.epoch.load(SeqCst);
+            self.readers[e & 1][cpu].0.fetch_add(1, SeqCst);
+            if self.epoch.load(SeqCst) == e { break e & 1; }
+            self.readers[e & 1][cpu].0.fetch_sub(1, SeqCst);
+        };
+        let p = self.cur.load(SeqCst);
+        let r = f(if p.is_null() { &[] } else { unsafe { &*p } });
+        self.readers[slot][cpu].0.fetch_sub(1, SeqCst);
+        r
+    }
+    fn active(&self) -> bool { self.readers.iter().any(|sl| sl.iter().any(|c| c.0.load(SeqCst) != 0)) }
+    /// Replace the table by `edit(copy of the current one)`.
+    fn update(&self, edit: impl FnOnce(&mut Vec<(u32, Arc<Serve>)>)) {
+        let _w = self.w.lock();
+        let p = self.cur.load(SeqCst);
+        let mut v: Vec<(u32, Arc<Serve>)> = if p.is_null() { Vec::new() } else { unsafe { (*p).clone() } };
+        edit(&mut v);
+        let new = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(v));
+        let old = self.cur.swap(new, SeqCst);
+        self.epoch.fetch_add(1, SeqCst);
+        let mut retired = self.retired.lock();
+        if !old.is_null() { retired.push(old as usize); }
+        let mut spins = 0u64;
+        while self.active() {
+            core::hint::spin_loop();
+            spins += 1;
+            if spins > 4_000_000 { return; }   // a reader is parked in a long call: free on a later update
+        }
+        for q in retired.drain(..) { drop(unsafe { alloc::boxed::Box::from_raw(q as *mut Vec<(u32, Arc<Serve>)>) }); }
+    }
+}
 
 pub fn register(port: u32, s: Arc<Serve>) {
-    let mut g = SERVES.write();
-    g.retain(|e| e.0 != port);
     s.port.store(port, Relaxed);
-    g.push((port, s));
+    SERVES.update(|g| { g.retain(|e| e.0 != port); g.push((port, s)); });
 }
 /// Global drop_caches bit 2: every mounted filesystem forgets its private metadata caches.
 pub fn drop_block_caches() {
-    let v: Vec<Arc<Serve>> = SERVES.read().iter().map(|e| e.1.clone()).collect();
-    for s in v { s.fs.drop_block_caches(); }
+    for s in all() { s.fs.drop_block_caches(); }
 }
-pub fn unregister(port: u32) { SERVES.write().retain(|e| e.0 != port); }
+pub fn unregister(port: u32) { SERVES.update(|g| g.retain(|e| e.0 != port)); }
 /// Every registered mount's `Serve` (periodic write-back walks them).
-pub fn all() -> Vec<Arc<Serve>> { SERVES.read().iter().map(|e| e.1.clone()).collect() }
+pub fn all() -> Vec<Arc<Serve>> { SERVES.read(|g| g.iter().map(|e| e.1.clone()).collect()) }
 /// True when `port` has a registered `Serve` (no Arc clone: read hot path).
-pub fn has(port: u32) -> bool { SERVES.read().iter().any(|e| e.0 == port) }
-/// Run `f` on the direct-capable `Serve` of `port` without an `Arc` clone (the registry read lock is held meanwhile).
-pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
-    let g = SERVES.read();
-    let sv = &g.iter().find(|e| e.0 == port)?.1;
-    if !sv.is_direct() { return None; }
-    Some(f(sv))
+pub fn has(port: u32) -> bool { SERVES.read(|g| g.iter().any(|e| e.0 == port)) }
+/// Run `f` on the `Serve` of `port` without an `Arc` clone (the reader epoch is held meanwhile, so the table
+/// cannot be freed under `f`). `f` must not register/unregister.
+#[inline]
+pub fn with_serve<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
+    SERVES.read(|g| g.iter().find(|e| e.0 == port).map(|e| f(&e.1)))
 }
-pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.read().iter().find(|e| e.0 == port).map(|e| e.1.clone()) }
+/// Run `f` on the direct-capable `Serve` of `port` without an `Arc` clone.
+#[inline]
+pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
+    SERVES.read(|g| {
+        let sv = &g.iter().find(|e| e.0 == port)?.1;
+        if !sv.is_direct() { return None; }
+        Some(f(sv))
+    })
+}
+pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.read(|g| g.iter().find(|e| e.0 == port).map(|e| e.1.clone())) }

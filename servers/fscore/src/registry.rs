@@ -106,9 +106,10 @@ struct Writer {
     anon: Vec<u64>,
 }
 
-const RD_CPUS: usize = 64;
+pub(crate) const RD_CPUS: usize = 64;
 #[repr(align(64))]
-struct Cnt(AtomicUsize);
+pub(crate) struct Cnt(pub(crate) AtomicUsize);
+impl Cnt { pub(crate) const fn new() -> Self { Cnt(AtomicUsize::new(0)) } }
 
 #[inline]
 pub(crate) fn rd_cpu() -> usize {

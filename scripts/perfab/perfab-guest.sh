@@ -40,7 +40,7 @@ fsmount() {
 }
 # fsrows <name> <dir> <rw|ro>: one timed row each; xfs is read-only on LeandrOS so it gets the read rows only.
 fsrows() {
-    for c in stat_hot1 stat_hot4 stat_missing open_close1 open_close4 stat_cold getdents seqread_cached seqread_cold randread_cached randread_cold mmap_cached mmap_cold exec; do
+    for c in getppid1 getppid4 stat_hot1 stat_hot4 stat_missing open_close1 open_close4 stat_cold getdents seqread_cached seqread_cold randread_cached randread_cold mmap_cached mmap_cold exec; do
         run1 "fs_$1" "$B" fs $c "$2" "$fsecs"
     done
     [ "$1" != tmpfs ] && run1 "fs_$1" "$B" fs dropcheck "$2"

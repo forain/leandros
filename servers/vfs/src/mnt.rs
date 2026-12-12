@@ -223,7 +223,8 @@ pub fn orphan_mark_dirty() { if orphans_any() { ORPHAN_DIRTY.store(true, Orderin
 /// Orphans no mount refers to any more (removed from the registry); `[]`
 /// unless a mount went away since the last call.
 pub fn orphan_take_unused() -> Vec<(Vec<u8>, u8)> {
-    if !ORPHAN_DIRTY.swap(false, Ordering::AcqRel) { return Vec::new(); }
+    // plain load first: the swap is a write to a global line on every stat/open/unlink
+    if !ORPHAN_DIRTY.load(Ordering::Relaxed) || !ORPHAN_DIRTY.swap(false, Ordering::AcqRel) { return Vec::new(); }
     ORPHAN_SCANS.fetch_add(1, Ordering::Relaxed);
     let used: Vec<Vec<u8>> = NS.lock().values().flat_map(|n| n.mnts.iter().map(|m| m.root.to_vec())).collect();
     let mut o = ORPHANS.lock();
