@@ -2674,6 +2674,42 @@ static int mro_nodev(int m) {
     if (fd >= 0 || errno != EACCES) { printf("  nodev open fd=%d errno=%d\n", fd, errno); return 11; }
     return 0;
 }
+
+/* The fd's mount flags must stick for fds opened from a worker thread too
+ * (the mount call context is keyed by thread id, the VFS dispatch by tgid). */
+struct mro_th { int mode; int res; };
+static int mro_th_body(int mode) {
+    if (mode == 0) {
+        int fd = open("/tmp/mrb/f", O_RDONLY); if (fd < 0) return 10;
+        errno = 0; if (fchmod(fd, 0600) == 0 || errno != EROFS) { printf("  th fchmod errno=%d\n", errno); return 11; }
+        struct timespec ts[2] = {{1, 0}, {1, 0}};
+        errno = 0; if (futimens(fd, ts) == 0 || errno != EROFS) { printf("  th futimens errno=%d\n", errno); return 12; }
+        errno = 0; if (fchown(fd, 5, 5) == 0 || errno != EROFS) { printf("  th fchown errno=%d\n", errno); return 13; }
+        close(fd);
+    } else {
+        int fd = open("/tmp/mrx/m", O_RDONLY); if (fd < 0) return 20;
+        errno = 0; void *p = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+        if (p != MAP_FAILED || (errno != EPERM && errno != EACCES)) { printf("  th mmap exec p=%p errno=%d\n", p, errno); return 21; }
+        close(fd);
+    }
+    return 0;
+}
+static void *mro_th_fn(void *a) { struct mro_th *t = a; t->res = mro_th_body(t->mode); return NULL; }
+static int mro_thread_case(int mode) {
+    int r;
+    if (mode == 0) { if ((r = mro_setup())) return r; }
+    else {
+        mkdir("/tmp/mrx", 0755);
+        if (unshare(CLONE_NEWNS) < 0) return 91;
+        if (mount("tmpfs", "/tmp/mrx", "tmpfs", MS_NOEXEC, NULL) < 0) return 92;
+        if (put("/tmp/mrx/m", "\x7f" "ELF", 0755), !exists("/tmp/mrx/m")) return 93;
+    }
+    if ((r = mro_th_body(mode))) return r + 100;          /* control: main thread */
+    struct mro_th t = { mode, -1 }; pthread_t th;
+    if (pthread_create(&th, NULL, mro_th_fn, &t)) return 99;
+    pthread_join(th, NULL);
+    return t.res;
+}
 static int mns_exec_euid(const char *f) {
     pid_t p = fork();
     if (p == 0) { if (setgid(1000) < 0 || setuid(1000) < 0) _exit(90); execl(f, f, "euid-chk", (char *)0); _exit(99); }
@@ -3781,6 +3817,8 @@ static void mro_suite(void) {
     report("mntro_fd_attr_erofs", nn_in_child(mro_fd_attr, 0));
     report("mntro_noexec_eacces", nn_in_child(mro_noexec, 0));
     report("mntro_nodev_eacces", nn_in_child(mro_nodev, 0));
+    report("mntro_thread_fd_attr_erofs", nn_in_child(mro_thread_case, 0));
+    report("mntro_thread_mmap_exec_denied", nn_in_child(mro_thread_case, 1));
     flatrun3_suite();
     flatrun4_suite();
     filebind_suite();
