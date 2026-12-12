@@ -1339,6 +1339,16 @@ impl AddressSpace {
             let idx = base_idx + i;
             if region.lazy_pages[idx] != 0 { crate::pageref::unref_or_free(phys, 0); continue; }
             let va = p.win_va + i * PAGE_SIZE;
+            // AArch64: an executable page (a tmpfs exec image) holds bytes written through the data side.
+            #[cfg(target_arch = "aarch64")]
+            if region.flags.contains(PageFlags::EXECUTE) {
+                unsafe {
+                    let mut line = crate::phys_to_virt(phys) & !63;
+                    let end_a = crate::phys_to_virt(phys) + PAGE_SIZE;
+                    while line < end_a { core::arch::asm!("dc cvac, {}", in(reg) line); line += 64; }
+                    core::arch::asm!("dsb ish");
+                }
+            }
             if !unsafe { map_page(page_table_root, va, phys, install) } {
                 crate::pageref::unref_or_free(phys, 0);
                 if i == first { release_all(i + 1); return Fault::Oom; }
@@ -1347,6 +1357,10 @@ impl AddressSpace {
             }
             region.lazy_pages[idx] = phys;
             region.lazy_count += 1;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if region.flags.contains(PageFlags::EXECUTE) {
+            unsafe { core::arch::asm!("ic ialluis", "dsb ish", "isb"); }
         }
         Fault::Handled
     }
@@ -2531,6 +2545,30 @@ impl AddressSpace {
             None => return false,
         };
         r.map_flags = MAP_SHARED;
+        r.prot = {
+            let mut p = PROT_READ;
+            if flags.contains(PageFlags::WRITABLE) { p |= PROT_WRITE; }
+            if flags.contains(PageFlags::EXECUTE)  { p |= PROT_EXEC; }
+            p
+        };
+        r.vmo = vmo;
+        r.file_off = off;
+        vmo_retain(vmo);
+        true
+    }
+
+    /// `MAP_PRIVATE` twin of [`map_shared_vmo_lazy`](Self::map_shared_vmo_lazy), for exec images on tmpfs:
+    /// the VMA names the object and its pages are found by the fault path, mapped read-only; the first
+    /// store (after an `mprotect`) takes the ordinary CoW promotion and never reaches the file.
+    pub fn map_private_vmo_lazy(&mut self, virt: usize, size: usize, flags: PageFlags, vmo: u64, off: u64) -> bool {
+        if vmo == 0 || !self.map_lazy(virt, size, flags, false) { return false; }
+        let virt = virt & !(PAGE_SIZE - 1);
+        let r = match self.regions.iter_mut().filter_map(|r| r.as_mut()).find(|r| r.start == virt) {
+            Some(r) => r,
+            None => return false,
+        };
+        r.map_flags = MAP_PRIVATE;
+        r.cow = true;
         r.prot = {
             let mut p = PROT_READ;
             if flags.contains(PageFlags::WRITABLE) { p |= PROT_WRITE; }

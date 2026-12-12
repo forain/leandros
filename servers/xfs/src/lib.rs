@@ -158,7 +158,7 @@ impl RoBlk {
     }
 
     /// Forget every cached metadata block (drop_caches).
-    fn drop_cache(&self) { for t in self.cache.lock().tags.iter_mut() { *t = u64::MAX; } }
+    fn drop_cache(&self) -> usize { let mut n = 0; for t in self.cache.lock().tags.iter_mut() { if *t != u64::MAX { n += 1; } *t = u64::MAX; } n }
 
     /// One 4 KiB block through the cache, copied to `out`.
     fn block(&self, blk: u64, in_off: usize, out: &mut [u8]) -> Result<()> {

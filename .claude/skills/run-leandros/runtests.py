@@ -558,6 +558,8 @@ SUITES = {
                 "host:fsmodtest.py",
                 # FUSE as a module (FUSE_FS=m): autoload, EBUSY, daemon, fusetest, reload x3, 100x race, blacklist (lane fusemod6b).
                 "host:fusemodtest.py",
+                # overlay as a module (OVERLAY_FS=m): autoload, copy-up, EBUSY while mounted, ovltest, reload x3, race, blacklist (lane ovlmod).
+                "host:ovlmodtest.py",
                 # Console must not starve serial RX; NVMe MSI-X vectors (<30 s each; lane suitefail).
                 "host:uartgaptest.py", "host:conlosstest.py", "host:conlossnoisetest.py", "host:nvmemsixtest.py", "host:zen4boottest.py", "host:reboottest.py", "host:wdttest.py", "host:usbstalltest.py", "host:espresettest.py", "host:a64acpitest.py", "host:cmdlinetest.py",
                 # Out-of-tree host suites that were solo-green 3x x86_64 KVM + aarch64 TCG (lane hostcov 2026-11-22): USB unplug, F2FS checkpoint, power control (~2-5 min each).
@@ -737,6 +739,8 @@ SUITES = {
     "pinmem": ["host:pinmemtest.py"],  # lane blkzc: ktest=kvmmem (pin_user_page/unpin, eager VMA pins survive unmap)
     "blkpgreg": ["host:blkpgregtest.py"],
     "xfsro": ["host:xfsrotest.py"],
+    # lane colddrop: drop_caches makes f2fs and xfs reads cold (diskstats sectors), keeps fds/mmaps/inotify intact.
+    "droptest": ["host:droptest.py"],
     "xfsrecov": ["host:xfsrecov.py"],
     # --features rpi5 kernel compile-check (cargo check, no boot; integ lanes run it).
     "rpi5check": ["host:rpi5checktest.py"],
@@ -752,6 +756,8 @@ SUITES = {
     "fsmod": ["host:fsmodtest.py"],
     # lane fusemod6b: FUSE as a loadable module (private FUSE_FS=m variant): autoload via char alias + mount, EBUSY, fusemini daemon, whole fusetest, reload x3, race, blacklist.
     "fusemod": ["host:fusemodtest.py"],
+    # lane ovlmod: overlay as a loadable module (private OVERLAY_FS=m variant): autoload on mount, copy-up through the module, EBUSY, ovltest, reload x3, race, blacklist.
+    "ovlmod": ["host:ovlmodtest.py"],
     # lane mtup: MT7921 op-mode bring-up against the in-kernel mock (private CONFIG_MT7921=m variant, mt7921.sim=1): /proc/net/wifi line, clean shutdown, re-probe.
     "mt7921sim": ["host:mt7921simtest.py"],
     "nvmod": ["host:nvmodtest.py"],
@@ -965,7 +971,7 @@ SUITES = {
 # their timeout (seconds, before scaling) when it exceeds --timeout.
 HOST_TIMEOUTS = {"xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "wdttest.py": 900,
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "portalshottest.py": 900,
-                 "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
+                 "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 
 
 def find_fails(out):

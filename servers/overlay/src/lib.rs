@@ -67,6 +67,8 @@ pub struct OvlFs {
     pub(crate) inval: Mutex<Option<Arc<dyn Fn(u64, u64, u64) + Send + Sync>>>,
     /// Patches the cached pages of `(ino, off, bytes)` with data just written through the overlay.
     pub(crate) patch: Mutex<Option<Arc<dyn Fn(u64, u64, &[u8]) + Send + Sync>>>,
+    /// Module build: `(sb, ino, off, len)` page-cache invalidation through the kernel superblock handle, armed by `bind_kernel_serve`.
+    pub(crate) inval_sb: Mutex<Option<Arc<dyn Fn(usize, u64, u64, u64) + Send + Sync>>>,
 }
 
 impl OvlFs {
@@ -78,6 +80,9 @@ impl OvlFs {
     /// The kernel glue's page-cache invalidation hook: pages of an overlay file written (or truncated) through the
     /// overlay are dropped from the overlay's page cache.
     pub fn set_inval(&self, f: Arc<dyn Fn(u64, u64, u64) + Send + Sync>) { *self.inval.lock() = Some(f); }
+
+    /// Module glue: the invalidation routed through the kernel's superblock handle; `bind_kernel_serve(sb)` turns it into `set_inval`.
+    pub fn set_inval_sb(&self, f: Arc<dyn Fn(usize, u64, u64, u64) + Send + Sync>) { *self.inval_sb.lock() = Some(f); }
 
     pub fn set_patch(&self, f: Arc<dyn Fn(u64, u64, &[u8]) + Send + Sync>) { *self.patch.lock() = Some(f); }
 
@@ -124,7 +129,7 @@ impl OvlFs {
             };
         }
         let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, samefs, cx: mounter, st: Mutex::new(St::default()),
-            seq: AtomicU64::new(1), mu: Mutex::new(()), inval: Mutex::new(None), patch: Mutex::new(None) });
+            seq: AtomicU64::new(1), mu: Mutex::new(()), inval: Mutex::new(None), patch: Mutex::new(None), inval_sb: Mutex::new(None) });
         if rw { fs.clean_work(); }
         let top = fs.layers[0].root;
         let rino = fs.tag(0, top);
@@ -168,6 +173,10 @@ impl OvlFs {
 pub(crate) fn is_whiteout(a: &Attr) -> bool { a.kind() == S_IFCHR && a.rdev == 0 }
 
 impl SuperOps for OvlFs {
+    fn bind_kernel_serve(&self, sb: usize) {
+        let f = self.inval_sb.lock().clone();
+        if let Some(f) = f { self.set_inval(Arc::new(move |ino, off, len| f(sb, ino, off, len))); }
+    }
     fn info(&self) -> FsInfo {
         FsInfo { magic: OVL_MAGIC, name: "overlay", features: FsFeatures(if self.rw { FsFeatures::XATTR | FsFeatures::PCREAD } else { FsFeatures::RDONLY | FsFeatures::XATTR | FsFeatures::PCREAD }),
             wpolicy: WritePolicy::Through, blksize: 4096, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255 }

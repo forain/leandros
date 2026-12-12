@@ -120,8 +120,9 @@ pub extern "C" fn kapi_fs_register(owner: KmodId, ops: *const KFsTypeOps, tctx: 
         name,
         flags: if flags & KFST_REQUIRES_DEV != 0 { 0 } else { crate::fstype::NODEV },
         entry,
-        mount: Some(crate::syscall::mount_module),
-        umount: Some(crate::fstype::umount_serve),
+        // overlay stacks other mounts: the kernel resolves and stages its layers (`syscall::mount_overlay`), the module builds the OvlFs.
+        mount: Some(if name == "overlay" { crate::syscall::mount_overlay } else { crate::syscall::mount_module }),
+        umount: Some(if name == "overlay" { crate::syscall::umount_overlay } else { crate::fstype::umount_serve }),
         remount: None, reconf: None,
         module: Some(mt),
     };

@@ -42,6 +42,9 @@ pub trait SuperOps {
     /// `echo 2 > /proc/sys/vm/drop_caches`: forget the filesystem's own private metadata / block caches
     /// (the page cache and the generic dentry/inode caches are the kernel's). Default: nothing.
     fn drop_block_caches(&self) {}
+    /// Same, synchronous, with counts `(dropped, kept)` of its cache slots (kept: dirty/pinned). Default: calls
+    /// `drop_block_caches` and reports nothing.
+    fn drop_block_caches_counted(&self) -> (usize, usize) { self.drop_block_caches(); (0, 0) }
     fn shutdown(&self) {}
     /// The filesystem implements the mutating operations through the traits (`create`, `unlink`,
     /// `rename`, `setattr`, `write_file`, ...) and `fscore::serve` routes mutating requests to them

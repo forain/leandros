@@ -6,10 +6,13 @@ LeandrOS stores its root and data volumes on a real, read-write **F2FS** impleme
 
 | Filesystem | Mounted at | Backing | Served by |
 |---|---|---|---|
-| `f2fs` | `/`, `/home` | a block device (virtio-blk, USB mass storage, or SD on the Raspberry Pi) — real persistent storage | `servers/f2fs`, one instance per volume |
-| `tmpfs` | `/tmp`, `/dev/shm`, `/run/user` (and `/run/user/<uid>`) | anonymous memory, page-shared across processes | `servers/vfs` ([vfs.md](vfs.md#tmpfs)) |
-| `procfs` | `/proc` | synthesised | `servers/vfs` ([vfs.md](vfs.md#proc)) |
-| devices | `/dev/*` | server-backed nodes | `servers/vfs` and the device servers |
+| `f2fs` | `/`, `/home` | a block device (virtio-blk, USB mass storage, or SD on the Raspberry Pi) — real persistent storage | `servers/f2fs`, one instance per volume, answered through [fscore](fscore.md) by default |
+| `xfs` | any mount point (`mount -t xfs`) | a block device; read-write with log recovery | `servers/xfs` on fscore; optional module ([below](#xfs)) |
+| `overlay` | any mount point | stacked mounts (`lowerdir`, `upperdir`, `workdir`) | `servers/overlay` on fscore; optional module ([below](#overlayfs)) |
+| FUSE | any mount point | a userspace daemon on `/dev/fuse` | `servers/fuse` on fscore; optional module |
+| `tmpfs` | `/tmp`, `/dev/shm`, `/run/user` (and `/run/user/<uid>`) | anonymous memory, page-shared across processes | `servers/memfs` on fscore, one hidden superblock per mount ([vfs.md](vfs.md#tmpfs)) |
+| `procfs` | `/proc` | synthesised | `servers/procfs` on fscore for the migrated families, the rest `servers/vfs` ([vfs.md](vfs.md#proc)) |
+| devices | `/dev/*` | server-backed nodes in a devtmpfs | a memfs instance managed by `servers/vfs`, plus the device servers ([below](#dev-on-memfs)) |
 | sysfs (partial) | `/sys/class/block` and `/sys/class/input` + `/sys/dev/char/13:*` are synthesised from live registries (input: `eventN`/`inputN` with name, phys, id/*, capabilities/* as EVIOCGBIT answers, uevent; hot-plug and unplug included; plain directories, no symlinks; `/sys/dev/char` listing omits 13:*); the rest of `/sys` staged on disk (incl. `/sys/class/drm/{card0,renderD128}` and `/sys/dev/char/{226:0,226:128}`, written by `scripts/mkfs-f2fs-populated.py`) | — | `servers/vfs/src/block.rs`, `servers/vfs/src/sysinput.rs` |
 
 In QEMU the boot disk is `vda` (the Limine image with its ESP), the root volume `vdb` and the home volume `vdc`; `init` mounts `/dev/root` (see [/dev/root](#devroot-and-booting-from-usb)) on `/` with `pivot_root`, then the `/etc/fstab` entries: `LABEL=leandros-home` on `/home` (`rw,nofail`). `mount(2)` resolves `LABEL=<f2fs label>` (the superblock's `volume_name`) and `PARTUUID=` sources itself (`blkdev::resolve_source`); a label on several volumes picks the one on the root's disk, then the boot disk. The home volume is QEMU's `vdc` or a USB stick's home partition, so one fstab line serves both. Without one (Pi SD card, an old stick) the mount fails, init warns, and `/home` is the root's own `/home`, which keeps the seeded skeleton for that reason. After the mounts, init creates `/home/<user>` (0700, owned by the account, with `.config`, `.cache`, `.local`) for every `/etc/passwd` account whose home is missing, and never touches an existing one.
@@ -121,6 +124,10 @@ All are read once, from the kernel command line (`/proc/cmdline`, the stick's `l
 | `f2fs.crashpt=N`, `f2fs.crashpt_mount=K` | off; K = 1 | crash test only: on the K-th volume mounted under `/mnt`, every write after the N-th block is dropped and fails (as at a power cut), and so is every flush |
 | `f2fs.nid_max=N` | NAT size | test only: treat the NAT of a volume mounted under `/mnt` as N entries, to exercise node-id reuse (`f2fsgctest.py --cmdline f2fs.nid_max=64`) |
 | `f2fs.ssr=0` | on | the pre-f2fsgc allocator: a dirty segment is never reused (`f2fsgctest.py --cmdline f2fs.ssr=0` must fail with `ENOSPC`) |
+| `fscore.fs=` | all on | `none` or `-f2fs`, `-xfs`, `-fuse` keeps that filesystem on its previous server path ([fscore.md](fscore.md#kernel-command-line-knobs)) |
+| `fscore.pcache=` | `1` | per-CPU path cache: `0` off, `verify` compares every hit with a fresh walk |
+| `devtmpfs.memfs=`, `tmpfs.memfs=`, `procfs.synth=` | `1` | `0` restores the previous VFS-served `/dev`, tmpfs, `/proc` arms |
+| `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, `recover`, `8` | see [xfs](#xfs) |
 | `pcache=0` | on | no page cache for `read(2)`; mappings cache only for their lifetime. See [memory.md](../kernel/memory.md#the-unified-page-cache) |
 | `pcache.max_mb=N` | half of RAM | page-cache cap |
 | `usbms.wryield=0` | on | one FIFO disk queue instead of reads-first ([pc.md](../hardware/pc.md#reads-before-writes-and-the-slow-stick-emulation)) |
@@ -136,6 +143,22 @@ All are read once, from the kernel command line (`/proc/cmdline`, the stick's `l
 - The roll-forward area is what the checkpoint journal leaves of its 512-block pack; when it is full (or the journal spilled into extra segments) fsync checkpoints until the next checkpoint frees it.
 - The block cache's last-resort eviction (every slot pinned and the cache at twice its cap, logged) and the out-of-memory checkpoint fallback write in place: those two are not crash-atomic.
 - The `with_mount` retry model needs every state change of a request to be undoable; new request kinds must route through it.
+
+## F2FS on fscore
+
+Since December 2026 f2fs requests are answered by the generic [fscore](fscore.md) `Serve` (name and inode caches, the per-CPU path cache, the shared page cache, `O_DIRECT`, range operations) with `F2fsFs` bridging the traits to the unchanged on-disk code. It is the default. `fscore.fs=-f2fs` (or `none`) on the kernel command line, or the mount option `fscore=0`, selects the previous server path; `fscore=1` forces fscore for one mount. What changed for users: `stat`/`open` of a cached path is 2.5 to 3 times faster; a creating or removing a directory entry updates the directory's `mtime`/`ctime` (runit watches that); `setgid` directories pass their group to new entries; a symlink that leaves a non-root volume restarts the lookup in the VFS from the task's root; `O_TMPFILE` and a read-only `open` (which is not a throttled writer, so firmware loading does not trigger a checkpoint) work as on Linux; the close path reclaims only orphan-list inodes; `getdents` stops at the caller's buffer. Read misses use a readahead window (a random small read is fetched as is, as Linux does), which halved the cold random-read sector count.
+
+## xfs
+
+`servers/xfs` mounts xfs volumes (v5 with CRC metadata) **read-write**: it replays the log on a dirty mount (`xfs.dirty=norecovery` mounts a dirty log without replay, `xfs.dirty=refuse` fails it), treats every field of the log as untrusted (bounded sizes, checked geometry), and writes through a Linux-format transaction layer (reservations, buffer and inode log items, a committed-item list, an iclog writer with preflush/FUA ordering, an active-item list with verified home writes). Block mapping (extent and B-tree forks, unwritten conversion), inode allocation and free (inode B-trees, sparse chunks, bigtime), extent and reverse-map updates, and the intent items (extent free, rmap, bmap) are covered by crash matrices checked against Linux's own recovery. It runs on fscore and is a module when `XFS_FS=m` ([modules.md](../kernel/modules.md#xfs-as-xfskmod)). Knobs: `xfs.mountro=1` forces read-only, `xfs.dirty=recover|norecovery|refuse` (default `recover`), `xfs.cache_mb=N` (default 8, 1 to 256), `fscore.fs=-xfs` for the old request path. Suites: `xfsro`, `xfsrecov`, `fsmod`.
+
+## overlayfs
+
+`mount -t overlay` (and `fsopen("overlay")`) stacks mounts on fscore. Lookup merges layers top to bottom with whiteouts (character device 0:0 and the zero-size `overlay.whiteout` xattr form), opaque directories (`trusted.overlay.opaque=y`, `user.` with `userxattr`) and a merged readdir with stable cookies; `st_ino` is the top copy's inode, tagged with the layer when layers sit on different filesystems. With `upperdir=`/`workdir=` it is writable: copy-up through the workdir, whiteouts, opaque directories, cross-layer `rename` giving `EXDEV` where Linux does, and a page cache that follows overlay writes. Layers may be on any mounted filesystem (a VFS adapter copies user buffers fault-safely). Read-only, mapped and executed files go through the generic page-cache read. Overlay on overlay is `EINVAL`; a layer mount that is pinned gives `EBUSY` on `umount`. **`OVERLAY_FS` is `y`, `m` or `n`** (default `y`): as a module the kernel resolves and stages the layers and the module builds the mount, `rmmod` is `EBUSY` while mounted, and the `ovlmod` suite covers autoload, race and reload. Podman keeps its `vfs` storage driver for now ([../userland/containers.md](../userland/containers.md)).
+
+## /dev on memfs
+
+`/dev` is a devtmpfs: one memfs instance mounted at `/dev` at boot, whose device nodes are created and removed by the kernel as devices register (`devtmpfs.memfs=1`, default; `0` restores the VFS-served `/dev`; boot prints `[INIT] devtmpfs on memfs`). Nodes carry Linux's default names and modes, a user's `chmod`/`mknod`/`mkdir`/`unlink` persist, `/dev/stdin|stdout|stderr|fd|core` are symlinks, `pts`, `shm` and `mqueue` stay VFS-served. Devices are found by number in one table ([`cdev.rs`](../../servers/vfs/src/cdev.rs)): built-in, port-backed, and *pending* entries whose driver module loads on first open. Open and stat of `/dev` nodes are within 1.0 to 1.2 times of the old path (stat is faster). Loop devices and their partitions use their own major with partition minors.
 
 ## Extended attributes and POSIX ACLs
 

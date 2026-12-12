@@ -58,6 +58,15 @@ config FUSE_FS
 	  (aliases `char 10 229`, `fs fuse`); rmmod is EBUSY while a mount exists or /dev/fuse is open.
 	  The `fscore.fs=` knob and the legacy path walker (`fscore=0`) only exist in the =y build.
 
+config OVERLAY_FS
+	tristate "Overlay file system (mount -t overlay, rootless podman native overlay)"
+	default y
+	help
+	  Merged lookup/readdir over stacked layers with copy-up, whiteouts and a workdir (servers/overlay).
+	  =m builds overlay.ko (needs MODULES=y): mount -t overlay autoloads it (alias `fs overlay`); the
+	  kernel keeps the option parsing and the layer path resolution (it stages the layers for the module),
+	  rmmod is EBUSY while an overlay is mounted.
+
 config PCI
 	def_bool y
 

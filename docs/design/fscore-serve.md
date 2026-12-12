@@ -3,8 +3,9 @@
 `servers/fscore/src/serve.rs` is the generic request handler of a mount. A filesystem implements the
 `fscore` traits (`SuperOps`, `InodeOps`, `FileOps`, `AddressSpaceOps`) and is wrapped in a `Serve`;
 the port handler of the mount calls `Serve::handle(&vfs_server::FSCORE_HOST, msg, caller)`.
-XFS (`servers/xfs/src/fsimpl.rs`) is the first user; f2fs and FUSE stay on their own servers until
-lanes 18/11 and answer through the same `Serve` later (`Fs::legacy` is the per-message fallthrough).
+XFS (`servers/xfs/src/fsimpl.rs`) was the first user; FUSE, f2fs, memfs (tmpfs), overlay, sysfs and the migrated
+/proc families answer through the same `Serve` now, all by default (the handbook page `servers/fscore.md` has the
+current picture; `Fs::legacy` is the per-message fallthrough).
 
 * Walk: per component ENOTDIR, MAY_EXEC (ACL aware), ENAMETOOLONG, lookup, symlink; relative symlinks are
   followed in the volume (40 hops), an absolute target or a `..` above the volume root parks

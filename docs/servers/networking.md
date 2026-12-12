@@ -70,6 +70,18 @@ The stock smoltcp 0.11 sender had no congestion window: each burst was the whole
 
 Knobs (kernel command line, read once by netd): `tcp.cc=none|reno|cubic` (unknown value logs a warning and uses cubic; `none` restores the old unlimited behaviour), `tcp.iw`, `tcp.rto_min_ms`, `tcp.sndbuf_kb`, `net.cadence_us`. `/proc/net/tcpsnd` has one line per sending TCP socket (flight, cwnd, ssthresh, counters), and `/proc/net/nic` ends with `netd_pass_hist:` (frames sent and received per daemon pass). Not done: fast-recovery inflation and fast convergence.
 
+### Loopback and socket-path performance (December 2026)
+
+Loopback and the socket paths were reworked for throughput and latency; behaviour is unchanged unless a knob says so.
+
+- **Loopback skips work Linux skips.** No TCP/UDP/IP checksums and no frame memset on `lo`, frame buffers recycled through a per-size-class free list, and a TCP segment on `lo` is *placed*: the payload stays in the sender's tx ring and is copied once into the receiver's rx ring (frames are dropped on a length mismatch and only bytes still allocated in the sender's ring are viewed).
+- **Inline poll.** `send`/`recv` poll the default loopback stack themselves instead of waking the net daemon per segment; the daemon is kicked only for an earlier timer. Delayed ACK is capped at 100 us for loopback peers and bulk reads send window updates with the read, which removed loopback TCP stalls. `net.lopoll=0` restores daemon polling.
+- **Copies outside the stack lock.** A TCP send or receive of 4 KiB or more copies through a ring reserve/commit API (generation, single-writer/reader flags, pin count), so the stack lock is not held across the copy; `MSG_PEEK` included. `net.txresv=N` / `net.rxresv=N` set the minimum size (`0` turns it off, nonzero values are at least 512).
+- **Cheaper polling.** smoltcp keeps a change set (dirty/touched sockets), a timer index and port/kind demux indexes, so readiness edges read only the sockets that changed; the interface epoch advances only when a neighbour entry is added, changed or revived. Blocking UDP `recv`/`send` do one attempt and one lookup before sleeping, wildcard UDP servers skip the per-mirror sweep (generation-checked), and UDP socket options are read from a lock-free snapshot.
+- **Loopback shards (`/proc/sys/net/core/loshard`, default 0).** With `K > 0`, connected loopback pairs are placed on one of `K` shard stacks (same MTU and PMTU scope as `lo`, no IGMP/MLD), so independent connections do not share one lock. `net.loshard=K` sets it at boot; `/proc/net/loshard` shows the placement. Default off.
+- **Orphan TCP.** A socket in `FIN_WAIT`/`CLOSING` that receives data answers with an RST, so a writer to a closed reader no longer parks forever.
+- **`tcp.sack=0|1|2`** (default 2): `0` off, `1` passive only (accept SACK, do not send it), `2` full.
+
 ### Late-built stacks
 
 A Wi-Fi netif whose MAC is known late (Pi 5 `wifi0`, after the brcmf firmware reports it) gets its smoltcp stack from the daemon seconds into boot. Listeners and UDP servers created earlier existed only on the stacks present then, so sshd on `0.0.0.0:22` had no LISTEN socket on `wifi0` and every SYN got an RST while ping worked. [`latestack.rs`](../../servers/net/src/latestack.rs) keeps a registry; when `init_nic` stores a new stack it calls `listen::adopt` and `udpany::adopt`, which add the missing sockets (`[NET] wifi0: adopted N listener(s), M udp server(s)`), idempotently and safe against a close racing the adoption. `/proc/net/listen` shows each listener per stack and which registered ones are missing a stack. An unresolved case: after sshd is killed and restarted on the Pi, one probe timed out rather than being refused.

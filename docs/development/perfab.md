@@ -79,10 +79,25 @@ lane 4 (`fileio`) wires mmap/exec for xfs.
 
 ### drop_caches
 
-`echo N > /proc/sys/vm/drop_caches` (CAP_SYS_ADMIN in the initial user namespace; `sync` first, as on Linux):
-1 drops the clean page cache (`mm::pagecache::reclaim_pages`, mapped and dirty pages stay), 2 drops the
-clean f2fs block cache and the xfs metadata cache (each server applies it on its next request), 3 both.
-There is no dentry or inode cache yet to shrink (lane 5 `fswalk` adds one and should hook it here).
+`echo N > /proc/sys/vm/drop_caches` (CAP_SYS_ADMIN in the initial user namespace; no sync, as on Linux, so the
+harness syncs first): the write calls `mm::shrink::shrink_all(N & 3, DropCaches, usize::MAX)`, which runs the registered
+shrinkers top-down (design: docs/design/colddrop.md). 1 = the `pagecache` shrinker (clean, unmapped pages; dirty,
+FILLING and mapped pages stay). 2 = `serve_names` (order 0: the dentry/inode/walk-memo caches of every fscore mount,
+open fds untouched), then `fs_meta` (order 2: `drop_block_caches_counted` of the Serve filesystems, e.g. xfs tags and
+extent runs) and `f2fs_cache` (order 2: the clean slots of every f2fs mount's block cache, synchronous, under the
+mount lock). 3 = both. Level 1 alone does not make a read cold on f2fs/xfs: both keep file data blocks in a private
+block cache that only level 2 clears, so ec2bench drops with 3. `/proc/leandros_shrink` has one line per shrinker
+(`name order calls objs freed_pages kept last_level last_ns`, header = drop counters), `/proc/vmstat` has
+`drop_pagecache`, `drop_slab`, `pgpgin`. The in-guest test is `/bin/droptest` (suite `droptest`).
+
+### Cold rows and `sectors`
+
+Every cold row (`stat_cold`, `getdents_10k`, `seqread_cold`, `randread_4k_cold`, `mmap_fault_cold`) now emits `sectors`:
+the /proc/diskstats read-sector delta (nvme whole disks, 512 B units) around the timed part only, for L and A alike.
+`dropcheck` passes on sectors only (`sectors_cold` >= 90% of 64 MiB). A cold row with `sectors` 0 means the drop did
+not reach a cache, not that the filesystem is fast. Compare L/A `sectors` per row: more sectors with fewer, larger I/Os
+is readahead, ~0 is a bug. Since lane colddrop blkdev `raw_read`, `raw_read_batch` and `raw_write` are accounted too (xfs
+reads through `raw_read`).
 
 ## Clock
 

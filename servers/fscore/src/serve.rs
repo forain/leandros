@@ -380,6 +380,23 @@ impl Serve {
     }
     /// drop_caches(2): forget all dentries and inodes.
     pub fn drop_caches(&self) { self.bump_ns_gen(); self.fs.drop_caches(2); }
+    /// drop_caches(2), dentry/inode half (lane colddrop): stale every cached entry (epoch bump) and free the dcache,
+    /// icache and walk-memo memory. The cached `IEnt` is a plain copy of the filesystem's attributes (the fs is
+    /// write-through: setattr/atime reach it first, `inode_changed` only refreshes the copy), so nothing unwritten
+    /// lives there. The FileTab (open fds) and the inotify watches are not touched. Returns entries freed.
+    pub fn shrink_names(&self) -> usize {
+        self.bump_ns_gen();
+        let mut n = 0usize;
+        for b in self.dc.iter() { let mut g = b.lock(); n += g.v.len(); g.v.clear(); g.v.shrink_to_fit(); g.hand = 0; }
+        for b in self.ic.iter() { let mut g = b.lock(); n += g.v.len(); g.v.clear(); g.v.shrink_to_fit(); g.hand = 0; }
+        { let mut m = self.walk_memo.lock(); n += m.len(); m.clear(); m.shrink_to_fit(); }
+        n
+    }
+    /// drop_caches(2), filesystem half: the fs forgets its generic and private block caches. (dropped, kept).
+    pub fn shrink_fs(&self) -> (usize, usize) {
+        self.fs.drop_caches(2);
+        self.fs.drop_block_caches_counted()
+    }
     /// Only callers whose effective uid and gid are `uid`/`gid` reach the filesystem (EACCES otherwise; root is no exception).
     pub fn set_owner_only(&self, uid: u32, gid: u32) { self.owner_gate.store(1 << 63 | (uid as u64) << 32 | gid as u64, SeqCst); crate::vfast::bump(); }
     /// The superblock id of the mount (None until the fast table attached a backend).
@@ -1510,6 +1527,16 @@ pub fn register(port: u32, s: Arc<Serve>) {
 pub fn drop_block_caches() {
     let v: Vec<Arc<Serve>> = SERVES.read().iter().map(|e| e.1.clone()).collect();
     for s in v { s.fs.drop_block_caches(); }
+}
+/// drop_caches bit 2, dentry/inode half over every mount: entries freed.
+pub fn shrink_names_all() -> usize {
+    let v: Vec<Arc<Serve>> = SERVES.read().iter().map(|e| e.1.clone()).collect();
+    v.iter().map(|s| s.shrink_names()).sum()
+}
+/// drop_caches bit 2, filesystem metadata half over every mount: (dropped, kept) slots.
+pub fn shrink_fs_all() -> (usize, usize) {
+    let v: Vec<Arc<Serve>> = SERVES.read().iter().map(|e| e.1.clone()).collect();
+    v.iter().fold((0, 0), |a, s| { let r = s.shrink_fs(); (a.0 + r.0, a.1 + r.1) })
 }
 pub fn unregister(port: u32) {
     // Out of the registry first (no new note can reach it), then the generation, then the memo purge waits out the

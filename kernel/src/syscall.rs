@@ -6657,6 +6657,11 @@ const EXEC_HEADER_MAX: usize = 512 * 1024;
 /// exec.  On any failure the fd is closed and None is returned so the caller
 /// can fall back to the eager whole-file loader.
 fn open_exec_header(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)> {
+    open_exec_header_k(path, pid, false)
+}
+
+/// `tmp`: accept a tmpfs (`TmpFile`) image instead of a file-system one (the caller maps it from the object's pages).
+fn open_exec_header_k(path: &str, pid: u32, tmp: bool) -> Option<(usize, alloc::vec::Vec<u8>)> {
     // `path` is already absolute (sys_execve resolved it) and lives in kernel
     // memory, so it must bypass sys_open's user-pointer validation.
     let fd = open_kernel_path(path, 0 /* O_RDONLY */, 0);
@@ -6665,10 +6670,10 @@ fn open_exec_header(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)
 
     // Demand paging needs a filesystem-backed file (positional reads via the
     // mount port); anything else (ramfs, devices) uses the eager path.
-    if !matches!(
-        vfs::vfs_get_node_kind(pid, fd),
-        Some(vfs::VnodeKind::MountedFile { .. })
-    ) {
+    let kind = vfs::vfs_get_node_kind(pid, fd);
+    let ok = if tmp { matches!(kind, Some(vfs::VnodeKind::TmpFile { .. })) }
+             else { matches!(kind, Some(vfs::VnodeKind::MountedFile { .. })) };
+    if !ok {
         let _ = sys_close(fd);
         return None;
     }
@@ -6880,6 +6885,7 @@ fn ns_follow_links_ex(kp: KPath, follow: bool) -> Result<KPath, isize> {
 }
 
 fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: bool) -> isize {
+    sched::prof::stamp(21);
     let mut kpath = match ns_follow_links(kpath) { Ok(k) => k, Err(e) => return e };
     let pid = current_pid();
     // A memfd image stays the task's /proc/self/exe past the close-on-exec
@@ -7006,9 +7012,26 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         }
     }
 
-    let vfs_elf_data = if exec_cap == 0 { read_file_from_vfs(path) } else { None };
+    sched::prof::stamp(35);
+    // tmpfs image: map the object's own pages lazily (no whole-image read or copy); .data/.bss are copied.
+    let mut tmp_img: Option<(usize, u64)> = None; // (fd, vmo)
+    if exec_cap == 0 {
+        if let Some((fd, hdr)) = open_exec_header_k(path, pid, true) {
+            let size = sys_lseek(fd, 0, 2 /* SEEK_END */);
+            let vmo = if size > 0 && elf::lazy_vmo_ok(&hdr) && elf::fits_in(&hdr, size as usize) {
+                vfs::vmo_lazy_prepare(pid, fd, 0, size as usize)
+            } else { None };
+            match vmo {
+                Some(v) => { tmp_img = Some((fd, v)); header_data = Some(hdr); }
+                None => { let _ = sys_close(fd); }
+            }
+        }
+    }
+    let lazy_hdr = exec_cap != 0 || tmp_img.is_some();
 
-    let (elf_ptr, elf_len) = if exec_cap != 0 {
+    let vfs_elf_data = if !lazy_hdr { read_file_from_vfs(path) } else { None };
+
+    let (elf_ptr, elf_len) = if lazy_hdr {
         (0usize, 0usize) // unused on the demand-paged path
     } else if let Some(ref data) = vfs_elf_data {
         (data.as_ptr() as usize, data.len())
@@ -7033,7 +7056,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         }
     };
 
-    if exec_cap == 0 && elf_len == 0 { return -22; }
+    if !lazy_hdr && elf_len == 0 { return -22; }
 
     // The image and its interpreter are loaded into the new address space
     // BEFORE argv/envp are collected. The collection holds the global
@@ -7045,13 +7068,16 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     let pt_root = unsafe { arch_alloc_page_table_root() };
     if pt_root == 0 {
         if exec_cap != 0 { exec_file_release(exec_cap); }
+        if let Some((fd, _)) = tmp_img { let _ = sys_close(fd); }
         return enomem_site("execve/page-table-root");
     }
+    sched::prof::stamp(57);
     let mut new_as = alloc::boxed::Box::new(mm::vmm::AddressSpace::new(pt_root));
+    sched::prof::stamp(58);
 
     // Header bytes for inspection: the full image (eager) or just the ELF +
     // program-header + interp-string prefix (demand-paged).
-    let elf_bytes: &[u8] = if exec_cap != 0 {
+    let elf_bytes: &[u8] = if lazy_hdr {
         header_data.as_deref().unwrap_or(&[])
     } else {
         unsafe { core::slice::from_raw_parts(elf_ptr as *const u8, elf_len) }
@@ -7065,10 +7091,22 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     } else { 0 };
     let bias = if e_type == ET_DYN { MAIN_DYN_BASE } else { 0 };
 
-    let elf_info = if exec_cap != 0 {
+    let elf_info = if let Some((tfd, vmo)) = tmp_img {
+        let mut rd = |off: usize, dst: &mut [u8]| -> bool {
+            sys_lseek(tfd, off, 0) >= 0 && read_fd_upto(tfd, dst) == dst.len() as isize
+        };
+        let r = elf::load_lazy_vmo(elf_bytes, &mut new_as, vmo, bias, &mut rd);
+        sched::prof::stamp(59);
+        let _ = sys_close(tfd);
+        match r {
+            Ok(e)  => e,
+            Err(_) => { drop(new_as); return -8; }
+        }
+    } else if exec_cap != 0 {
         // Demand-paged: map PT_LOADs as file-backed lazy VMAs (each takes a
         // reference on exec_cap), no segment data read here.
         let r = elf::load_lazy(elf_bytes, &mut new_as, exec_cap, bias);
+        sched::prof::stamp(59);
         // Drop the creation reference: the image's lifetime is now carried
         // by the VMAs (dropping new_as on the error paths below releases
         // theirs, letting the refcount reach zero and close the file).
@@ -7153,6 +7191,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         }
         }
     }
+    sched::prof::stamp(36);
     // Pin the heap to the main image regardless of whether the interpreter load
     // moved it.
     new_as.heap_start = main_heap;
@@ -7221,6 +7260,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     }
 
 
+    sched::prof::stamp(37);
     // Reserve the user stack. It is demand-paged like any anonymous private
     // mapping: only the pages holding argv/envp/auxv (plus a small prefault
     // below the initial SP, see STACK_PREFAULT) are populated here, the rest
@@ -7419,6 +7459,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     drop(argv);
     drop(envp);
 
+    sched::prof::stamp(38);
     // ── VFS lifecycle and address space replacement ────────────────────────────
     // POSIX execve terminates every *other* thread in the caller's group: the
     // old program image (their code and stacks) is about to be replaced, so any
@@ -7445,8 +7486,10 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // siblings' lists right after, both while the old address space is
     // still mapped (Linux: exec_mm_release).
     sched::robust::release_current();
+    sched::prof::stamp(56);
     let pre_tid = current_pid();
     sched::dethread_current_group();
+    sched::prof::stamp(41);
     // exec unshares: an owner whose table CLONE_FILES children share keeps a
     // private copy (they keep the original); a task on someone else's table
     // (or a private one shared with other processes) leaves it with a copy.
@@ -7483,10 +7526,12 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         net_server::rekey_table(key, tgid);
         epoll_rekey(key, tgid);
     }
+    sched::prof::stamp(42);
     sched::robust::release_orphans(sched::current_tgid());
     let pid = current_pid();
     // The new image's credentials: the set-ID bits of the file, and the
     // saved ids following the effective ones (see exec_setid).
+    sched::prof::stamp(55);
     sched::exec_commit_ids(setid_uid, setid_gid, at_secure);
     // Linux clears the parent-death signal when exec changes credentials.
     if setid_uid.is_some() || setid_gid.is_some() { sched::set_pdeath_signal(0); }
@@ -7504,9 +7549,11 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     trace_fd("execve cloexec-sweep", pid as usize, fd_owner as usize, 0, 0);
     let cloexec_msg = make_vfs_msg(vfs::VFS_EXEC_CLOEXEC, &[fd_owner as u64]);
     let _ = vfs::handle(&cloexec_msg, fd_owner);
+    sched::prof::stamp(43);
     let net_cloexec = make_vfs_msg(net_server::NET_EXEC_CLOEXEC, &[fd_owner as u64]);
     let _ = net_server::handle(&net_cloexec, fd_owner);
     epoll_exec_cloexec(ep_key(fd_owner));
+    sched::prof::stamp(44);
     // A socket's or an epoll fd's close-on-exec flag lives on its handle,
     // which the sweeps above just closed if it was set; drop the descriptors
     // left naming nothing.
@@ -7515,6 +7562,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // A CLONE_VFORK child stops borrowing the parent's address space here —
     // release the parent from its vfork suspension (POSIX: parent resumes on
     // the child's successful exec or exit).
+    sched::prof::stamp(39);
     sched::vfork_complete(pid);
 
     // Record the executable path for /proc/self/exe (tgid-keyed side table);
@@ -7559,6 +7607,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // is ever dropped: the resolved path (one or two small Vecs) leaked on
     // every successful exec until 2026-10-23 (openbugs L1.9).
     drop(kpath);
+    sched::prof::stamp(40);
     replace_address_space(new_as, pt_root, heap_start, entry, user_sp);
 }
 
@@ -8904,6 +8953,7 @@ fn sys_capset(hdr_ptr: usize, data_ptr: usize) -> isize {
 /// wider statx layout.  The statx struct is 256 bytes; struct stat is 144 bytes.
 fn sys_statx(dirfd: usize, path_ptr: usize, flags: usize, _mask: usize, statxbuf_user: usize) -> isize {
     // The AT_* path flags plus the AT_STATX_SYNC_TYPE field (0x6000; both bits set is invalid).
+    let flags = flags as u32 as usize; // `int flags`: the upper half of the register is undefined
     if flags & !(0x100 | 0x800 | 0x1000 | 0x6000) != 0 || flags & 0x6000 == 0x6000 { return -22; }
     if !validate_user_buf(statxbuf_user, 256) { return -14; }
     // Built in a kernel buffer, copied out once (PAN-safe).
@@ -10577,18 +10627,41 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
     let ports: Vec<u32> = layers.iter().map(|l| l.port).collect();
     let userxattr = o.userxattr || (has_upper && cred.euid != 0);
     let want_ro = c.flags & 1 != 0;
-    let built = match work {
-        Some(w) if !want_ro => overlay_server::OvlFs::new_rw(layers, userxattr, cx, w),
-        _ => overlay_server::OvlFs::new(layers, has_upper, userxattr, cx),
-    };
-    let fs = match built { Ok(f) => f, Err(e) => { return fail(e.neg() as isize) } };
-    let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
     let mp = mount_point_static(c.target_str);
     let ro = !has_upper || c.flags & 1 != 0;
-    let fs2 = fs.clone();
-    match crate::fstype::serve_mount(&ty, None, mp, ro, false, |_port| Ok(fs as alloc::sync::Arc<dyn fscore::Fs>)) {
+    #[cfg(feature = "drv-overlay-fs")]
+    let (ty, built) = {
+        let built = match work {
+            Some(w) if !want_ro => overlay_server::OvlFs::new_rw(layers, userxattr, cx, w),
+            _ => overlay_server::OvlFs::new(layers, has_upper, userxattr, cx),
+        };
+        let fs = match built { Ok(f) => f, Err(e) => { return fail(e.neg() as isize) } };
+        let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
+        (ty, fs)
+    };
+    #[cfg(feature = "drv-overlay-fs")]
+    let fs2 = built.clone();
+    #[cfg(feature = "drv-overlay-fs")]
+    let make = |_port: u32| Ok(built as alloc::sync::Arc<dyn fscore::Fs>);
+    // CONFIG_OVERLAY_FS=m: the layers are staged for the module's get_tree (`kapi_ovl_stage_*`); the module builds the OvlFs.
+    #[cfg(feature = "mod-overlay-fs")]
+    let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
+    #[cfg(feature = "mod-overlay-fs")]
+    let token = ovl_stage_put(layers, if want_ro { None } else { work }, has_upper, userxattr, want_ro, cx);
+    #[cfg(feature = "mod-overlay-fs")]
+    let make = |_port: u32| {
+        let Some(fst) = ty.def().module.clone() else { return Err(-22) };
+        let mut ctx = fscore::FsContext::new("overlay");
+        ctx.params.push((alloc::string::String::from("ovl.stage"), Some(alloc::format!("{}", token))));
+        let r = fst.get_tree(&ctx).map_err(|e| -e.0);
+        ovl_stage_drop(token);
+        r
+    };
+    match crate::fstype::serve_mount(&ty, None, mp, ro, false, make) {
         Ok(port) => {
             // Pages of a file written through the overlay leave the overlay's page cache (it caches by overlay inode).
+            // (=m: the module installs the same hook through `kapi_serve_pc_inval` once the mount is bound.)
+            #[cfg(feature = "drv-overlay-fs")]
             fs2.set_inval(alloc::sync::Arc::new(move |ino, off, len| {
                 if let Some(key) = fscore::fast::key_of_port(port, ino) {
                     mm::pagecache::invalidate_range(key, off / 4096, off.saturating_add(len).saturating_sub(1) / 4096);
@@ -10601,6 +10674,65 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
         }
         Err(e) => { vfs::ovl::unregister(mid); e as isize }
     }
+}
+
+/// A staged `mount -t overlay` for the module: the layers (top first), the workdir layer and the mounter's context.
+#[cfg(feature = "mod-overlay-fs")]
+struct OvlStage { layers: Vec<Option<fscore::stack::Layer>>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx, seen: Vec<usize> }
+#[cfg(feature = "mod-overlay-fs")]
+static OVL_STAGE: spin::Mutex<Vec<(u64, OvlStage)>> = spin::Mutex::new(Vec::new());
+#[cfg(feature = "mod-overlay-fs")]
+static OVL_TOKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+#[cfg(feature = "mod-overlay-fs")]
+fn ovl_stage_put(layers: Vec<fscore::stack::Layer>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx) -> u64 {
+    let t = OVL_TOKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    OVL_STAGE.lock().push((t, OvlStage { layers: layers.into_iter().map(Some).collect(), work, has_upper, userxattr, want_ro, cx, seen: Vec::new() }));
+    t
+}
+#[cfg(feature = "mod-overlay-fs")]
+fn ovl_stage_drop(t: u64) { OVL_STAGE.lock().retain(|e| e.0 != t); }
+
+#[cfg(feature = "mod-overlay-fs")]
+pub(crate) fn ovl_stage_info(t: u64, out: &mut kmod_fs::abi::KOvlStage) -> i32 {
+    let g = OVL_STAGE.lock();
+    let Some((_, st)) = g.iter().find(|e| e.0 == t) else { return -2 };
+    *out = kmod_fs::abi::KOvlStage { size: core::mem::size_of::<kmod_fs::abi::KOvlStage>() as u32, nlayers: st.layers.len() as u32,
+        has_upper: st.has_upper as u32, has_work: st.work.is_some() as u32, userxattr: st.userxattr as u32, want_ro: st.want_ro as u32, cx: st.cx };
+    0
+}
+
+/// The kernel half of a layer handed to the module: the layer's `Arc<dyn Fs>` behind the shim table, its read/notify closures behind a context.
+#[cfg(feature = "mod-overlay-fs")]
+pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) -> i32 {
+    use alloc::boxed::Box;
+    let mut g = OVL_STAGE.lock();
+    let Some((_, st)) = g.iter_mut().find(|e| e.0 == t) else { return -2 };
+    let layer = if (idx as usize) < st.layers.len() { st.layers[idx as usize].take() } else { st.work.take() };
+    let Some(l) = layer else { return -22 };
+    let fs_id = alloc::sync::Arc::as_ptr(&l.fs) as *const () as usize;
+    let first = !st.seen.contains(&fs_id);
+    if first { st.seen.push(fs_id); }
+    let (ops, sb) = if first {
+        (&kmod_fs::shim::OPS as *const kmod_fs::abi::KFsOps, Box::into_raw(Box::new(l.fs.clone())) as usize)
+    } else { (&kmod_fs::shim::OPS as *const kmod_fs::abi::KFsOps, 0) };
+    let root = l.root.0;
+    let port = l.port;
+    let ctx = Box::into_raw(Box::new(l)) as usize;
+    extern "C" fn rd(ctx: usize, ino: u64, off: u64, dst: *mut u8, len: usize) -> i64 {
+        let l = unsafe { &*(ctx as *const fscore::stack::Layer) };
+        match l.read_at(fscore::Ino(ino), off, dst, len) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
+    }
+    extern "C" fn nt(ctx: usize, ino: u64, name: *const u8, nlen: usize, has: u32) {
+        let l = unsafe { &*(ctx as *const fscore::stack::Layer) };
+        if let Some(f) = &l.notify {
+            if has != 0 { let n: &[u8] = if nlen == 0 { &[] } else { unsafe { core::slice::from_raw_parts(name, nlen) } }; f(ino, Some(n)) } else { f(ino, None) }
+        }
+    }
+    extern "C" fn rel(ctx: usize) { drop(unsafe { alloc::boxed::Box::from_raw(ctx as *mut fscore::stack::Layer) }); }
+    *out = kmod_fs::abi::KLayer { size: core::mem::size_of::<kmod_fs::abi::KLayer>() as u32, port, ops, sb, fs_id, root, ctx,
+        read: Some(rd), notify: Some(nt), release: Some(rel) };
+    0
 }
 
 pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
@@ -11635,6 +11767,7 @@ fn sys_mounts_info(index: usize, out_ptr: usize) -> isize {
 
 fn sys_newfstatat(dirfd: usize, path_ptr: usize, statbuf_ptr: usize, flags: usize) -> isize {
     // AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH only; anything else is EINVAL as on Linux.
+    let flags = flags as u32 as usize; // `int flags`: the upper half of the register is undefined
     if flags & !(0x100 | 0x800 | 0x1000) != 0 { return -22; }
     fstatat_into(dirfd, path_ptr, statbuf_ptr, flags, true)
 }

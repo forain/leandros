@@ -59,6 +59,8 @@ These are properties of the kernel GPU driver that Mesa and test programs observ
 - **CSD jobs** have their shader and uniform addresses checked against the BOs the open listed; `v3d.csdcheck=0` turns the check off.
 - **Interrupts.** A V3D core or hub interrupt line that is already asserted with an empty status register is treated as stuck (seen on the Pi's core SPI after kexec chains): it is not requested and the driver polls instead of storming. The tick also sweeps `INT_STS` in IRQ mode, so a lost done-interrupt cannot hang every job. Other `v3d.*` options: `v3d.probe`, `v3d.selftest`, `v3d.headless=WxH`, `v3d.pwr`, `v3d.sweep`, `v3d.arm` (see [Raspberry Pi 5](../hardware/raspberry-pi-5.md#v3d-gpu)).
 - **Firefox/WebGL 4K.** cosmic-comp's blur capture asks GL for a texture 150 px larger than the output (4140x2460 at 4K) while v3d GL caps textures at 4096. The Mesa driconf option `v3d_nonmsaa_texture_size_limit` raises it to 7680 for the `cosmic-comp` executable only; see [Mesa and drirc](mesa.md#drirc).
+- **`SUBMIT_TFU` confines the exact extents.** The destination and source ranges are computed from texel size, tiling, UIF padding and the mip chain (the smallest chain over the possible base-level hypotheses when `base_level > 0`; the V3D 7.1 integer output types that v3dv's copies use are known) and must fit their buffer objects. A rejection is logged rate-limited and counted.
+- **`SUBMIT_CPU`** (`DRM_IOCTL_V3D_SUBMIT_CPU`, `SUPPORTS_CPU_QUEUE=1`, required by Mesa 26.3 v3dv): indirect compute dispatch, timestamp query, reset and copy of timestamp and performance queries.
 
 ## Limitations
 

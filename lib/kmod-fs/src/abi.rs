@@ -354,6 +354,40 @@ pub struct KChrOps {
 #[derive(Clone, Copy, Default)]
 pub struct KChrFd { pub open_id: u32, pub _pad: u32, pub ctx: usize }
 
+/// What a stacking file system (overlay) is handed per layer: the kernel exports a mounted file system (`ops`/`sb` are
+/// the module-side-shim table over the kernel's `Arc<dyn Fs>`; `sb` 0 = the same file system as the layer whose `fs_id`
+/// is equal) plus the layer's page-cache read and dentry-notify callbacks. `release(ctx)` runs once, when the layer drops.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KLayer {
+    pub size: u32,
+    pub port: u32,
+    pub ops: *const KFsOps,
+    pub sb: usize,
+    /// Identity of the underlying `Arc<dyn Fs>` (equal ids = the same file system object).
+    pub fs_id: usize,
+    pub root: u64,
+    pub ctx: usize,
+    /// (ctx, ino, off, dst, len) -> bytes or -errno.
+    pub read: Option<extern "C" fn(usize, u64, u64, *mut u8, usize) -> i64>,
+    /// (ctx, ino, name or null, nlen, has_name): `has_name` 1 = invalidate the entry, 0 = drop the inode.
+    pub notify: Option<extern "C" fn(usize, u64, *const u8, usize, u32)>,
+    pub release: Option<extern "C" fn(usize)>,
+}
+
+/// `kapi_ovl_stage_info`: the staged mount a module's `get_tree` builds its overlay from.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KOvlStage {
+    pub size: u32,
+    pub nlayers: u32,
+    pub has_upper: u32,
+    pub has_work: u32,
+    pub userxattr: u32,
+    pub want_ro: u32,
+    pub cx: Cx,
+}
+
 pub type KstoreOpsFn = unsafe extern "C" fn() -> *const KStoreOps;
 pub type CopyRawFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> usize;
 pub type PollWakeFn = unsafe extern "C" fn();
@@ -405,6 +439,12 @@ pub mod sys_fsk {
         pub fn kapi_serve_sbid(sb: usize) -> i64;
         /// Only callers with exactly these effective ids reach the mount.
         pub fn kapi_serve_set_owner(sb: usize, uid: u32, gid: u32) -> i32;
+        /// Drop the page-cache pages `[off, off+len)` of inode `ino` of the mount `sb` (an overlay's own cache).
+        pub fn kapi_serve_pc_inval(sb: usize, ino: u64, off: u64, len: u64) -> i32;
+        /// Staged overlay mount `token` (the `ovl.stage=` parameter): its shape, 0 or -2.
+        pub fn kapi_ovl_stage_info(token: u64, out: *mut KOvlStage) -> i32;
+        /// Take layer `idx` (`idx` >= nlayers: the workdir layer) out of the staged mount, once: 0 or -errno.
+        pub fn kapi_ovl_stage_layer(token: u64, idx: u32, out: *mut KLayer) -> i32;
         /// (sb, ino, fh, src, len, cx, written out, offset out) -> 0 or -errno.
         pub fn kapi_serve_append_write(sb: usize, ino: u64, fh: u64, src: *const u8, len: usize, cx: *const Cx, n: *mut usize, off: *mut u64) -> i32;
         /// (sb, ino, cred, cx, now_ns) -> 0 or -errno.

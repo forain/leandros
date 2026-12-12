@@ -10,6 +10,8 @@ Design records are the working documents written *before* (or while) a subsystem
 | [Dual-boot installer methodology](dualboot-methodology.md) | Shrinking another OS's filesystem safely (ext4 done; NTFS/Windows extension plan): gates, guard bit, durable undo, crash-injection testing, real-machine operation | `userland/leandros-install/README.md` |
 | [AArch64 boot investigation](aarch64-boot-investigation.md) | Getting the AArch64 target from Limine hand-off to a shell: virtual timer, HHDM page-table access, UART relocation, I-cache maintenance | [Kernel › Boot](../kernel/boot.md), [Kernel › AArch64](../kernel/arch-aarch64.md) |
 
+The file-system records (`fscore-*`, `fs-module-abi`, `fs-range-ops`, `devtmpfs`, `overlay`, `vfs`, `colddrop`) are lane-by-lane status logs with measurements; their current description is [Servers › fscore](../servers/fscore.md) and [Servers › Filesystems](../servers/filesystems.md).
+
 Investigation notes for individual work lanes — the measurements each claim in this handbook rests on — live under [`artifacts/notes/`](../../artifacts/notes/).
 
 ## See also
