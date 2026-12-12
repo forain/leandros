@@ -263,6 +263,15 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   non-claim path), so the claim stays behind `procfs.piddirs=1`, the owner/start-token dump, `fd/` + `fdinfo/` and deleting the legacy arms
   are not done. Next step: a per-open fast path for claimed directories (open + close of a Synth dir handle without `files` lock round
   trips and with the revalidation folded into the walk), then the same lazy-credential treatment as f2fshot for the synth open.
+* **Pid/task directory claim, round 3 (lane procdirs3)**: still OFF. `Fs::open_dir_fast` (provider directory with no gate: no `Cx`
+  built, no handle, `Synth::revalidate_ev` reports "plain current dir" from its single lock), `Synth::release` skips fh 0, the
+  `Serve::getdents` buffer grows lazily (was `count`-sized), `cred::proc_fresh` looks the task up once. `proctest bench` gained
+  `open+close /proc/<pid>` and `lseek+getdents held /proc/<pid>` rows. x86 KVM, 20000 iterations, min of 5 boots (ns, piddirs=1 / legacy):
+  getdents /proc/<pid> 2724 / 2496 (+9 %), open+close 1511 / 1310 (+15 %), held-fd getdents 1034 / 1023 (+1 %), task 2795 / 3244 (-14 %),
+  status 3781 / 3792, stat 3911 / 3911, stat /proc/<pid> 998 / 997, cmdline 2711 / 2680, fd 2332 / 2340. a64 TCG (5000 it, min of 3,
+  us): getdents pid 56.4 / 52.4 (+8 %), task 59.7 / 69.1 (-14 %), open+close 33.1 / 31.6, stat pid 19.0 / 19.9, status 74.4 / 75.1,
+  stat 69.3 / 74.3. Experiment: dropping the revalidation from the open takes open+close to +3 %, so the remaining gap is the
+  `RUN_QUEUE` lock in `proc_fresh` (owner uid/gid and start token cannot be proven by `task_gen` alone: setuid/dumpable do not move it).
 * **`Serve::strict_samedir` review**: it only matters when `host.strict_links()` (a task in a mount namespace; the namespace walker
   re-resolves links textually) and is set on the /proc Serve only. It allows exactly the links whose target text is one plain name
   (no `/`, not `.`/`..`): `/proc/self` -> `<tgid>`. `thread-self` (`<tgid>/task/<tid>`) and anything absolute still fail closed. The
