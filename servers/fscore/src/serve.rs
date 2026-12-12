@@ -476,6 +476,11 @@ impl Serve {
     // ── permissions ─────────────────────────────────────────────────────────────────────────
     fn mayf(&self, c: &xattr::Cred, v: &IView, want: u8) -> bool { self.noperm || Self::may(c, v, want) }
     fn may(c: &xattr::Cred, v: &IView, want: u8) -> bool {
+        // Owner, group and other all grant `want` (and no ACL refines it): every caller passes, whatever its credentials.
+        if v.acl.is_none() {
+            let m = v.attr.mode as u32;
+            if want as u32 & !((m >> 6) & (m >> 3) & m & 7) == 0 { return true; }
+        }
         let m = xattr::FileMeta { mode: v.attr.mode as u16, uid: v.attr.uid, gid: v.attr.gid };
         xattr::may_access(&m, c, v.acl.as_ref().map(|a| &a[..]), want)
     }
@@ -829,7 +834,6 @@ impl Serve {
         let cx = mkcx(caller, &c);
         let a = |n| arg(msg, n);
         let prefix = self.pfx();
-       
         if self.fs.trait_mutations() {
             if let Some(m) = self.mutate(host, msg, &c, &cx) { return m; }
         }
@@ -980,6 +984,7 @@ impl Serve {
         let mut canon_path: Vec<u8> = Vec::new();
         let want_canon = self.canon.load(core::sync::atomic::Ordering::Relaxed);
        
+       
         let walked = if want_canon { self.walk_inner(host, rel(self.pfx(), full), full, follow, c, cx, None, Some(&mut canon_path)) }
                      else { self.walk(host, rel(self.pfx(), full), full, follow, c, cx) };
        
@@ -1059,6 +1064,7 @@ impl Serve {
         let trunc = !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations();
         // Truncating drops set-id bits (like any write) before the data goes.
         if trunc { if let Err(e) = self.kill_priv(host, node.ino, c, cx) { return er(e); } }
+       
         let (fh, ofl) = match self.fs.open(Ino(node.ino), flags as u32, cx) { Ok(x) => x, Err(e) => return er(e) };
         if trunc {
             if self.fs.atomic_trunc() { self.drop_inode(node.ino); }
@@ -1070,6 +1076,7 @@ impl Serve {
             }
         }
        
+       
         let opath = if want_canon && !canon_path.is_empty() {
             let mut p = Vec::with_capacity(self.pfx().len() + canon_path.len());
             if self.pfx() != "/" { p.extend_from_slice(self.pfx().as_bytes()); }
@@ -1077,6 +1084,7 @@ impl Serve {
             p
         } else { full.to_vec() };
         let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0 };
+       
        
         match self.add_file(f) {
             Some(slot) => reply(slot as i64),
