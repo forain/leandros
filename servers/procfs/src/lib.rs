@@ -67,6 +67,10 @@ impl fscore::synth::DirProvider for TaskProv {
     }
 }
 impl fscore::synth::DirProvider for PidProv {
+    fn alive(&self, name: &[u8]) -> Option<bool> {
+        if name == b"task" || !vfs_server::PROC_PID_SYNTH_FILES.iter().any(|f| *f == name) { return None; }
+        Some(vfs_server::proc_family_live(&self.vname, self.tname.as_deref()))
+    }
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
         if self.tname.is_some() && name == b"task" { return None; }
         if self.tname.is_none() && name == b"task" {
@@ -243,6 +247,8 @@ pub fn mount() -> isize {
     // after fork or when passed to another one.
     sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);
     sv.strict_samedir.store(true, core::sync::atomic::Ordering::Relaxed);
+    sv.lean_read.store(true, core::sync::atomic::Ordering::Relaxed);
+    sv.walk_memo_ns.store(20_000_000, core::sync::atomic::Ordering::Relaxed);
     fscore::serve::register(p, sv);
     port::register_kernel_handler(p, dispatch);
     if !vfs_server::register_partial_mount("/proc", p, "proc", claim) { return -22; }

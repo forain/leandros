@@ -104,6 +104,10 @@ pub trait DirProvider: Send + Sync {
     /// Identity of the live child directory `name` (e.g. a bind sequence): a changed value means the object was
     /// removed and re-added, so it gets a new generation even when nobody looked while it was absent. 0 = none.
     fn token(&self, _name: &[u8]) -> u64 { 0 }
+    /// Cheap liveness of child `name` for nodes whose spec does not depend on anything but existence (the owner may lag one
+    /// cache lifetime): `Some(true)` lets a revalidation of a node with an unchanged token skip rebuilding its spec; `None`
+    /// (the default) always runs `lookup`.
+    fn alive(&self, _name: &[u8]) -> Option<bool> { None }
     /// Inode number the child `name` must report (0 = let the tree allocate): lets a registry keep numbers that are
     /// already visible elsewhere (stat on a path the tree does not own), so stat, fstat and `d_ino` agree.
     fn ino_of(&self, _name: &[u8]) -> u64 { 0 }
@@ -407,15 +411,23 @@ impl Synth {
 
     /// A vanished node is never dropped (inode numbers are never reused): it is retired with a generation bump.
     fn revalidate_ev(&self, ino: u64, _forget: bool) -> R<()> {
-        let (parent, name, p) = {
+        // Names are short: copied to the stack for the common cheap check, to the heap only when the spec must be rebuilt.
+        let mut nb = [0u8; 32];
+        let (parent, name, p, otok, plain) = {
             let st = self.st.lock();
             let n = st.nodes.get(&ino).ok_or(ESTALE)?;
             if !n.dynamic { return Ok(()); }
-            (n.parent, n.name.clone(), Self::provider(&st, n.parent))
+            let plain = n.spec.gate.is_none() && !n.dead && !matches!(n.spec.kind, Kind::Dir(_)) && n.name.len() <= nb.len();
+            if plain { nb[..n.name.len()].copy_from_slice(&n.name); }
+            (n.parent, if plain { Vec::new() } else { n.name.clone() }, Self::provider(&st, n.parent), n.tok, if plain { n.name.len() } else { 0 })
         };
         let p = p.ok_or(ESTALE)?;
+        let name = if plain != 0 {
+            if p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok { return Ok(()); }
+            nb[..plain].to_vec()
+        } else { name };
         match p.lookup(&name) {
-            Some(spec) => { let tok = p.token(&name); let want = p.ino_of(&name); let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok, want); } Ok(()) }
+            Some(spec) => { let tok = p.token(&name); let want = 0; /* the node exists: its dyn_ids entry names it, the number is never recomputed */ let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok, want); } Ok(()) }
             None => {
                 let mut st = self.st.lock();
                 Self::retire_dyn(&mut st, ino);
@@ -593,9 +605,13 @@ impl FileOps for Synth {
     fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> {
         self.revalidate(ino.0)?;
         // The gate runs outside the lock; its token lives in the handle.
-        let gate = { let st = self.st.lock(); st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.gate.clone() };
-        let tok = match gate { Some(g) => g(Access::Open(flags), cx)?, None => 0 };
         let mut st = self.st.lock();
+        let gate = st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.gate.clone();
+        let tok = match gate {
+            // The gate runs outside the lock.
+            Some(g) => { drop(st); let t = g(Access::Open(flags), cx)?; st = self.st.lock(); t }
+            None => 0,
+        };
         let n = st.nodes.get(&ino.0).ok_or(ESTALE)?;
         if matches!(n.spec.kind, Kind::Dir(_)) { return Ok((Fh(0), OpenFlags::default())); }
         let wr = flags & 3 != 0;

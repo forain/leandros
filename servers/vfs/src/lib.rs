@@ -2869,7 +2869,7 @@ fn proc_vname_pid(vname: &[u8]) -> Option<u32> {
     let mut v = 0u32;
     for &d in vname { v = v * 10 + (d - b'0') as u32; }
     let p = sched::pidns::from_v(sched::pidns::pidns_of(sched::current_pid()), v).ok()?;
-    if sched::proc_stat_of(p).is_some() { Some(p) } else { None }
+    if sched::proc_exists(p) { Some(p) } else { None }
 }
 
 /// Claim predicate for `/<digits>/<file>` below /proc: a synth-owned per-process file of a live process.
@@ -2934,12 +2934,15 @@ pub fn proc_family_live(vname: &[u8], tname: Option<&[u8]>) -> bool { proc_famil
 /// Text of `/proc/<vname>[/task/<tname>]/<file>` (a [`PROC_PID_SYNTH_FILES`] name) appended to `out`; empty when the task is gone.
 pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, out: &mut alloc::vec::Vec<u8>) {
     let Some(tpid) = proc_family_tid(vname, tname) else { return };
-    let mut path = alloc::vec::Vec::with_capacity(16 + vname.len() + file.len() + tname.map_or(0, |t| t.len()));
-    path.extend_from_slice(b"/proc/"); path.extend_from_slice(vname);
-    if let Some(t) = tname { path.extend_from_slice(b"/task/"); path.extend_from_slice(t); }
-    path.push(b'/'); path.extend_from_slice(file);
+    // The path only selects the file inside the generator: built on the stack (a pid is at most 9 digits).
+    let mut path = [0u8; 80];
+    let mut l = 0;
+    for part in [&b"/proc/"[..], vname, if tname.is_some() { &b"/task/"[..] } else { &b""[..] }, tname.unwrap_or(&[]), &b"/"[..], file] {
+        if l + part.len() > path.len() { return; }
+        path[l..l + part.len()].copy_from_slice(part); l += part.len();
+    }
     let mut buf = [0u8; TMP_BUF_SIZE];
-    if let Some(n) = gen_proc_self_content(tpid, &path, &mut buf) { out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]); }
+    if let Some(n) = gen_proc_self_content(tpid, &path[..l], &mut buf) { out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]); }
 }
 
 /// Open-time gate of a [`PROC_PID_GATED_FILES`] file of `/proc/<vname>[/task/<tname>]` for `caller`: the token of
@@ -3140,11 +3143,13 @@ pub fn proc_show_cx(name: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) -> boo
 /// Target text of `/proc/self` (`thread` false: "<tgid>") and `/proc/thread-self` ("<tgid>/task/<tid>") for task `me`,
 /// numbered in the reader's pid namespace.
 pub fn proc_self_link_text(thread: bool, me: u32, out: &mut alloc::vec::Vec<u8>) {
-    use core::fmt::Write;
-    let mut s = alloc::string::String::new();
-    let tg = pv(sched::tgid_of(me));
-    let _ = if thread { write!(s, "{}/task/{}", tg, pv(me)) } else { write!(s, "{}", tg) };
-    out.extend_from_slice(s.as_bytes());
+    fn num(v: u32, out: &mut alloc::vec::Vec<u8>) {
+        let mut d = [0u8; 10]; let mut k = 0; let mut x = v;
+        loop { d[k] = b'0' + (x % 10) as u8; k += 1; x /= 10; if x == 0 { break; } }
+        for j in (0..k).rev() { out.push(d[j]); }
+    }
+    num(pv(sched::tgid_of(me)), out);
+    if thread { out.extend_from_slice(b"/task/"); num(pv(me), out); }
 }
 
 /// Devices a filesystem is mounting right now (its first I/O precedes `register_mount`):

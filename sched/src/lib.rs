@@ -1780,6 +1780,16 @@ pub fn pgrp_in_session(pgid: Pid, sid: Pid) -> bool {
     false
 }
 
+/// Whether `proc_stat_of(pid)` would answer (a live task, or a zombie `wait` has not reaped): the liveness test of a /proc lookup,
+/// without computing the state letter and the parent.
+pub fn proc_exists(pid: Pid) -> bool {
+    let rq = RUN_QUEUE.lock();
+    match rq.find_pid(pid) {
+        Some(t) => !reaped_zombie(t),
+        None => { drop(rq); exit_logged_zombie(pid).is_some() }
+    }
+}
+
 /// `(ppid, pgid, sid, state)` of process `pid` for `/proc/<pid>/stat`, with
 /// the state as its procps letter: `R` runnable, `S` sleeping on a wait
 /// channel, `T` job-control stopped, `Z` zombie. A stop is reported from the
