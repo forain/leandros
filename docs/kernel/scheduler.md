@@ -148,6 +148,13 @@ Added 2026-10-07 for in-kernel drivers (the NVIDIA OpenRM shim is the first cons
 
 `ktest=all` on the kernel command line runs a self-test for each facility (plus `atomicpool`, `kva`, `pci`, `msi`, `firmware`); 10/10 on both architectures. The full API and context table are in the kfacil lane note.
 
+### Wake latency and fairness fixes (December 2026)
+
+- **Synchronous wake for request/reply.** Poll-channel wakes and signal delivery place a single wakee on the waker's CPU and defer the idle-CPU kick to the syscall return; the kick is held back while the waker has run less than 50 us since dispatch, so a ping-pong pair sends no IPI. Resched IPIs are counted per call site in `/proc/rqhold` (`ipi_sites`).
+- **Fair-share corrections.** A non-empty queue uses its own reference clock (the global reference only for empty queues); a migrating task carries a per-queue relative lag capped at 4 ticks; wakee placement across CPUs, affinity hand-off and the balance-pull hold are consistent; the virtual-time pull takes only from strictly more loaded queues. A lone `nice < 0` hog no longer starves wakees. `/proc/rqhold` reports starvation diagnostics (max migrated credit, big imports, max ready wait).
+- **Switches.** `sched.fsctx=0` (see [processes.md](processes.md)), `sched.prof=1` turns on per-path profiling counters (`/proc/lockstat` stamps, loopback counters).
+- **Guards.** The `wakelat` suite measures `fork`+`wait`, `waitid`, pipe/socket/poll/epoll round trips, futex, signal, `nanosleep` and affinity cases; the 20 us pipe round-trip target is still open.
+
 ## Design decisions
 
 ### One global run queue, not per-CPU queues

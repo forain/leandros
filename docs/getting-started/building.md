@@ -85,6 +85,10 @@ The brush pin check exists because an unpatched `../brush` once shipped a `/bin/
 
 When the DOOM sibling checkout is present, the build downloads the pinned [Fluid R3 3.1 SoundFont source archive](https://deb.debian.org/debian/pool/main/f/fluid-soundfont/) (about 129 MiB) for General MIDI music. The 142 MiB `FluidR3_GM.sf2`, its original MIT licence (`COPYING`) and attribution (`README`) are cached under `${XDG_CACHE_HOME:-$HOME/.cache}/leandros/soundfonts` and installed in `/usr/share/soundfonts` on both architectures. Cached files are SHA256-verified; later builds need no download. To stage them separately, run `python3 scripts/soundfont.py`.
 
+## Stale-output guards (December 2026)
+
+When the sysroot or toolchain inputs change, `build-all.sh` wipes the musl userland target directories (`scripts/toolchain/sysroot_guard.py`) and `scripts/stale_check.py` refuses binaries stamped with another sysroot; target directories created by a build are stamped before packing. Kernel configuration gained tristate options for loadable file systems (`XFS_FS`, `FUSE_FS`, `OVERLAY_FS`, default `y`) and `MT7921` (default `n`); `configs/xfsmod.config` and `configs/ovlmod.config` are overlays that build them as modules. `CONFIG_KVM=y` is now the default of the x86-64 configuration (see [../kernel/kvm.md](../kernel/kvm.md)).
+
 ## Image provenance pitfalls
 
 The images are build outputs, and `run-qemu.sh` boots whatever the last build wrote, whatever the checkout now says. Several hours have been lost to booting the wrong bits:

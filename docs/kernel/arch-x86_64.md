@@ -103,6 +103,15 @@ Every vector 0x21–0xEF except 0x40 enters a 16-byte stub, `push v; jmp irq_dyn
 
 The i8042 is probed (and ruled out when the FADT says there is none) before IRQ 1 is trusted, and re-checked after the xHCI BIOS hand-off ends the firmware's USB legacy emulation, because a real PC's "i8042" may be nothing but that emulation. See [input.md](../input.md) and [hardware/pc.md](../hardware/pc.md).
 
+### System-call exit, GS and hypervisor guests (December 2026)
+
+- **`sysretq` exit.** The syscall return uses `sysretq` (`x86.sysret=0` falls back to `iretq`). A non-canonical user RIP never reaches `sysretq`/`iretq`: the task takes `SIGSEGV` instead of a ring-0 `#GP` hang (a `syscall` at `0x7ffffffffffe`, a forged `sigreturn` context). The STAR user selector base carries RPL 3, so `sysret` leaves `SS = 0x1B` on AMD, and GS is restored with `swapgs` plus `wrgsbase` instead of two `wrmsr`.
+- **Per-CPU block through GS.** `cpu_id()` reads the per-CPU block at `gs:[16]` (no `rdtscp`); `GS_BASE` is the CPU's block throughout ring 0, and NMI, `#MC` and `#DF` use the explicit-CPU path.
+- **x2APIC and TSC-deadline under a hypervisor.** A guest enables x2APIC and arms the TSC-deadline timer when CPUID offers them (`apic.x2apic=0` and `timer.tscdeadline=0` turn them off); the liveness check covers TSC-deadline ticks.
+- **Multiple IOAPICs.** Every IOAPIC of the MADT is brought up with its GSI base, interrupt source overrides and NMI sources, all pins masked at init. AMD-Vi is detected from the IVRS table (`amdvi.off=1` skips it).
+- **Copy primitives.** `memcpy`/`memset` of up to 128 bytes use plain moves instead of `rep movs`/`stos`, and `memcmp` compares word-wise.
+- **AMD desktop boot.** A 32-CPU `-cpu host` KVM boot test (`zen4boot`, xAPIC and x2APIC, NVMe, xHCI and HDA probes, topology extensions) guards the Zen 4 bring-up; see [../hardware/pc.md](../hardware/pc.md).
+
 ## Design decisions
 
 ### `arch_cpu_id()` through `RDTSCP`, not the LAPIC

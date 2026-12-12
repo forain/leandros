@@ -43,7 +43,7 @@ tty, console, ptmx, tty0..6, fb0, loop-control, inserted lazily on first use wit
   The evdev server itself has 16 slots, so >32 devices cannot be made with uinput; the selftest
   registers them directly.
 
-## S2 "devtmpfs-memfs" (done, knob `devtmpfs.memfs=1`, default OFF)
+## S2 "devtmpfs-memfs" (done, knob `devtmpfs.memfs=1`; default ON since S3)
 
 - `servers/memfs`: `Node.kmade`; `St::mk_raw` (fixed serials, the counter skips 0x3000_0000..0x6000_0000);
   `dev_mknod` / `dev_remove` (the design's `k_mknod` / `k_remove`: missing parents are made kmade 0755, EEXIST leaves
@@ -158,7 +158,7 @@ as /dev/X), `cdev_many` (create 40 uinput devices: all get nodes/opens; was 32-s
 
 **S2 `devtmpfs-memfs`** — memfs `k_mknod/k_remove/kmade/fixed_ino` + `mount_at`; devtmpfs.rs (init,
 population, DEVQ/settle, block hooks); `dev_special` in `should_lookup_ramfs` behind the knob; stdin/out/err/fd
-symlinks + any /proc/self/fd reopen fix; `mount -t devtmpfs` unchanged. Knob default 0; run the whole lane
+symlinks + any /proc/self/fd reopen fix; `mount -t devtmpfs` unchanged. (historical: the knob defaulted to 0 at this point; it is ON since S3) run the whole lane
 test set with `--cmdline devtmpfs.memfs=1`. NEW devtest cases: `dev_chmod_persists`, `dev_user_mknod_kept`
 (user node with a registered name survives unregister), `dev_kmade_removed_after_chmod` (Linux rule),
 `dev_subdir_gc` (last input node removed -> `/dev/input` gone only if kernel-made and empty),

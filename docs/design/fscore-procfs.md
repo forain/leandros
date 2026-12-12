@@ -3,7 +3,7 @@
 FS plan row 17 asked for /proc on `fscore::synth`. /proc is still answered by the VFS path intercepts (about 200
 `/proc` branches in `servers/vfs/src/lib.rs`, snapshots parked in ephemeral tmp slots by `proc_snapshot`), not by a
 synth mount. This lane fixed the user-visible semantics row 17 names inside that structure and added the tests
-that a synth port must keep green. The synth port is in progress: step 1 landed in lane procsyn1 (see "Synth port").
+that a synth port must keep green. The synth port has since landed in steps (see "Synth port"; `procfs.synth=1` is the default).
 
 ## Done
 * **Stable handles**: `proc_ino(path)` = hash of the canonical path (`/proc/self` -> `/proc/<tgid>`,

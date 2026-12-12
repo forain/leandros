@@ -190,6 +190,32 @@ For a single long command by hand, [`scripts/scmrun.py`](../../scripts/scmrun.py
 
 Integration verification of a wave runs the full battery on both architectures — every suite above, a graphical session on each GPU path, VT switching, power-off and restart, `privtest` as root and as `leandro` — and checks the serial logs for `panic`, `[WDOG]`, `[PF]`/SEGV (other than the suites' intentional faults) and `[BUDDY]` lines ([workflow](workflow.md#lanes-and-waves)).
 
+## Suites added in December 2026
+
+Keys of `SUITES` in `runtests.py` (the earlier suites are above). `runtests.py --list` prints the keys, `--only FILE` runs the commands of a file and `--skip FILE` drops the commands it lists; both filters apply after suite expansion. A suite that runs zero commands looks like a pass, so check the count when you pass a key; the key is a `runtests` suite name (`kmodsuite`), not a `host:*.py` script.
+
+| Key | What it guards |
+|---|---|
+| `proc`, `procdirfd` | `/proc` semantics (`proctest`, `pstest`, `procdirfdtest`: stable inodes, zombies, `(deleted)` links, open-time gates, pid-namespace listings, crun-style dirfd-relative opens in user+mount+pid namespaces); `proctest bench` is the perf gate for migrated paths |
+| `systree` | the synthetic `/sys` tree: skeleton, symlinks, stat/readdir agreement, inode stability, read-only |
+| `cdev` | the device-number table and `/dev` on memfs (`cdevtest`; `cdev.selftest=1` hot-plug hooks) |
+| `memfs`, `memfdbench`, `mnt`, `vfs` | tmpfs on memfs, memfd costs, the mount API and mount namespaces, the VFS cases |
+| `fsabi`, `fsmod`, `fusemod`, `ovlmod` | the filesystem-module ABI (`hellofs`), xfs as a module, FUSE as a module (autoload, `EBUSY`, daemon, reload, blacklist), overlay as a module (including mount/`rmmod` races) |
+| `fuse`, `odirect`, `f2fsstress` | FUSE data path and shared mappings, `O_DIRECT`, an eight-process f2fs stress with a watchdog |
+| `xfsro`, `xfsrecov` | xfs read-only and recovery on crafted images (13 dirty images, two boots per image; long host timeouts); crash matrices are checked against Linux |
+| `droptest` | `drop_caches` makes reads cold: asserts sectors read after level 3, f2fs on the root, xfs on a read-only fixture |
+| `blkzc`, `blkflush`, `nvmeq`, `pinmem` | block-layer zero-copy, flush ordering, NVMe multi-queue, DMA-pinned page semantics |
+| `tun`, `tcpresv`, `tcpstream`, `tcpstream0`, `loshardtest` | `tun`, TCP reserve/commit copies, loopback TCP streams (with and without placement), loopback shards |
+| `wakelat`, `starve`, `schedstress3`, `ksync` | wakeup latency limits, starvation diagnostics, scheduler stress, the kernel locking self-tests (including the spinning `IoMutex` contention case) |
+| `memtest5`, `memtest25`, `timertest5` | repeat suites for flaky-by-race cases |
+| `x86exit`, `x86exitnull`, `vdsotest`, `kvmx86`, `kvmqemux86` | non-canonical-RIP exits, the vDSO clock, the x86 KVM backend and an unmodified QEMU guest on it |
+| `svc` | runit supervision of `/etc/service` (sshd under runit) |
+| `taskmax`, `oomtest` | task-table limits, out-of-memory census |
+| `wdt`, `zen4boot` | `/dev/watchdog` (host logic test and boots), the 32-CPU AMD boot test |
+| `amdfake`, `drmfmts`, `mt7921sim` | the fake AMD UAPI backend, DRM format and framebuffer checks, the MT7921 simulator |
+
+A host machine does not have to be Linux: `runtests` failure evidence works on macOS (no `/proc/loadavg`, BSD `ps`), `wdttest.py` takes `WDT_HOST_TARGET` and `WDT_CARGO_TARGET_DIR` so its host-logic `cargo test` runs natively on a Mac, and `imgclone` uses `/bin/cp -c` there so a gnubin `PATH` does not turn APFS clones into dense copies.
+
 ## Fresh images
 
 Run the suites against a **fresh disk image** when the result matters. Images persist across boots, and a suite that has already run against one can leave state that changes the next run's outcome — `O_TRUNC` clears a file's data but not its xattrs, which is exactly the sort of thing that manufactures a phantom architecture-specific failure. `vfstest` in particular leaves residue (`/tmp/jail`, xattr test files) and should run once per fresh image.

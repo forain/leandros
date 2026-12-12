@@ -713,6 +713,10 @@ Microphone capture, jack sense and the display codec are in [audio.md](../audio.
 - This unit has no ambient-light sensor and no ST accelerometer; the Synaptics/Validity fingerprint reader (`138a:00ab`) is not driven (vendor class, judged not feasible). The inventory note has the full gap table.
 - Brightness keys and the touchpad finger test need a person at the keyboard; automated checks only prove the plumbing.
 
+## AMD Zen 4 desktop (December 2026)
+
+A Ryzen 7000 desktop (Raphael iGPU) is a bring-up target. The kernel handles what it needed: multiple IOAPICs from the MADT, AMD-Vi detection (`amdvi.off=1` skips it), `sysret` and GS handling on AMD, x2APIC with 32 CPUs, and the FCH watchdog (`wdt.fch=SECS`, or on for a `trial.deadline=MIN` trial). The 32-CPU `-cpu host` KVM boot test (`zen4boot`) exercises the topology, NVMe, xHCI and HDA probes. The iGPU has no native driver; see [drivers.md](drivers.md#amd-gpu-userspace-december-2026) for the fake UAPI backend and [../kernel/kvm.md](../kernel/kvm.md) for running KVM guests on SVM.
+
 ## Limitations and open work
 
 - USB hubs and hot-plug exist now (lanes `usbhot2`, `usbstick`, `usbunplug`), but have been exercised mainly

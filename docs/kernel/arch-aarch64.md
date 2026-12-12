@@ -112,6 +112,11 @@ With `acpi=force` on the kernel command line the kernel ignores any DTB and take
 
 `gic.its=0` keeps INTx. Without an ITS (GICv2, rpi5/raspi4b builds, ITS init failure) nothing changes. A kernel entered by kexec that finds LPIs still enabled in the redistributor refuses the ITS and keeps INTx; `kexec_quiesce` disables the ITS and tries to clear EnableLPIs. Limits: flat device table with DeviceIDs < 65536 (no Indirect tables), one ITS, BSP-only delivery, no GICv4. Test: `runtests.py aarch64 <tag> a64its` (`a64itstest.py`, QEMU TCG `its=on`). Real Graviton is unverified.
 
+### GICv3 ITS and the return to user (December 2026)
+
+- **ITS.** The ITS driver follows Linux's table setup: 64 KiB BASER pages are tried first, the Device table is two-level (indirect) with L2 pages allocated on demand, the command queue is 64 KiB and the collection table flat; `GICD_TYPER.num_LPIs` is honoured and the ITS is picked by its IORT group id. A boot-time interrupt self-test gates the ITS: a dead ITS makes drivers fall back to polling instead of waiting for an interrupt that never comes. Diagnostics are on request only: `its.sweep=1` (DeviceID sweep), `its.lab=1`, `its.diag2=1` (staged experiment), `gic.its.force=1` (use the ITS despite a failed self-test). The Graviton findings are in [../hardware/aws-ec2.md](../hardware/aws-ec2.md).
+- **`ret_to_user`** skips the `TTBR0` write and local TLB flush when `TTBR0` already holds the target root; `a64.retflush=1` restores the always-flush path.
+
 ## Design decisions
 
 ### Detect the GIC version by behaviour, not by ID register

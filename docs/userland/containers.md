@@ -56,7 +56,7 @@ The image ships Alpine's container stack (`podman`, `crun`, `conmon`, `netavark`
 
 ## Limitations and open work
 
-- No overlay storage driver; `fsopen`/`fsmount` unsupported.
+- **Storage stays on the `vfs` driver for now.** The kernel has a native overlayfs (`mount -t overlay`, writable with `upperdir`/`workdir`, layers on any mounted filesystem; see [../servers/filesystems.md](../servers/filesystems.md#overlayfs)) and the new mount API (`fsopen`/`fsconfig`/`fsmount`/`fspick`, `move_mount`, `mount_setattr`, crun's private procfs and sysfs). Podman's native overlay driver was tried and failed `podsmoke` and rootless podman on the farm, so `storage.conf` keeps `vfs` and sets no `graphroot`/`runroot` override for rootless users (an explicit graphroot overrides the rootless defaults). The vDSO exports Linux's symbol versions (`LINUX_2.6`, `LINUX_2.6.39` on arm64) because Go's runtime, which podman is built with, crashed without them.
 - VLAN filtering and STP on the bridge are stored only; ICMP errors for NATed flows are not translated.
 - Repeated rootless runs (20x churn) failed a few times in 20 before the lock-keying fix above; it had not been re-measured when this page was written.
 - `keyctl` is `ENOSYS`.

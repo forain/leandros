@@ -186,6 +186,12 @@ Master became a real grant with VT-scoped suspension in `959710d`. A grant remem
 
 The original DOOM path uses custom codes `0x1001`–`0x1007` (set mode, create framebuffer, flip, mmap); `0x1008` returns the GPU interrupt census and `0x1009` (root only) sets the control-queue spin-before-park. Private `GETPARAM`s expose diagnostic counters (live dumb objects, framebuffer sweep statistics, the per-open last fence). `DRM_IOCTL_VIRTGPU_MAP` is backed by `map_kernel_device`, so userspace maps buffers directly and display updates bypass the VFS write path — the "non-blocking DRM mmap" decision that made full-frame rendering throughput possible.
 
+### Framebuffer and ioctl validation (December 2026)
+
+- **`ADDFB2` is checked like Linux's `drm_gem_fb_size_check`.** Every plane (including the SAND planes of NV12/P030) must fit its buffer object, using the real BO size reported by the backend (`bo_size` hook for i915 and NVIDIA, the core's dumb and blob objects otherwise); the fourcc of every framebuffer is recorded, and an atomic commit or `SETPLANE` checks the framebuffer's format against the plane's table.
+- **Per-plane format lists and `IN_FORMATS`.** Each plane advertises its own format list and an `IN_FORMATS` blob; `drm.testfmts=1` exposes one on the primary plane when there is no backend (the `drmsmoke` test accepts a plane without it).
+- **Ioctl size tolerance.** As in Linux, a caller may pass a larger or smaller structure than the kernel knows for virtio-gpu and V3D ioctls (Mesa 26.3 sends a 56-byte `create_blob`); the virtio-gpu canonical-command table is indexed from number `0x40` (`MAP` is `0x41`). `gpu-env` runs `gpuprobe` under a 20 s timeout.
+
 ## Design decisions
 
 | Decision | Why | Rejected alternative |
