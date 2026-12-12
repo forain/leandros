@@ -10374,9 +10374,9 @@ pub fn mount(dev_idx: usize, mount_point: &'static str, owner_pid: u32) -> Optio
 /// every mutating request answers EROFS. The only way to look at an f2fs
 /// volume on a disk the block layer refuses to write (an NVMe disk without
 /// `nvme.rw=1`).
-/// `fscore.fs=` knob (kernel command line): f2fs mounts go through `fscore::serve` only when the list
-/// names `f2fs` (default off until the migration is green; `all` does not include it yet).
-static FSCORE_ON: atomic::AtomicBool = atomic::AtomicBool::new(false);
+/// `fscore.fs=` knob (kernel command line): f2fs mounts go through `fscore::serve` unless the list has
+/// `none` or `-f2fs` (default on since lane f2fshot; `fscore=0` per mount selects the old path).
+static FSCORE_ON: atomic::AtomicBool = atomic::AtomicBool::new(true);
 /// Per-mount override of the next mount (`fscore=0|1` mount option): 0 = knob, 1 = off, 2 = on.
 static FSCORE_NEXT: atomic::AtomicU8 = atomic::AtomicU8::new(0);
 
@@ -10384,7 +10384,7 @@ static FSCORE_NEXT: atomic::AtomicU8 = atomic::AtomicU8::new(0);
 pub fn set_cmdline(cmdline: &str) {
     for t in cmdline.split_ascii_whitespace() {
         if let Some(v) = t.strip_prefix("fscore.fs=") {
-            FSCORE_ON.store(v.split(',').any(|x| x == "f2fs"), atomic::Ordering::Relaxed);
+            FSCORE_ON.store(!v.split(',').any(|x| x == "none" || x == "-f2fs"), atomic::Ordering::Relaxed);
         }
     }
 }

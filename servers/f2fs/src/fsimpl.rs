@@ -134,6 +134,7 @@ fn drop_name(ms: &mut MountState, ino: u32, iblkaddr: u32) {
 
 /// Entry creation shared by create/mkdir/mknod/symlink. Returns the new inode.
 fn mk_node(ms: &mut MountState, parent: u32, name: &[u8], node: &NewNode<'_>, mode: u32) -> R<u32> {
+    if matches!(node, NewNode::Tmpfile) { return Err(X_EOPNOTSUPP); }
     if name.is_empty() { return Err(X_EEXIST); }
     if name.len() > NAME_MAX { return Err(X_ENAMETOOLONG); }
     if !is_dir_ino(ms, parent) { return Err(X_ENOTDIR); }
@@ -654,7 +655,11 @@ impl fscore::FileOps for F2fsFs {
         let i = i32_of(ino)?;
         let fl = flags as u64;
         let port = self.port;
-        let r = run_mutating(port, |ms| open_slot(ms, i, fl)).unwrap_or(Err(X_EIO))?;
+        // Only an open that can write is throttled (the old path's `open_w`): a reader, above all a no-sleep caller
+        // such as request_firmware under a spin lock, must never run or wait out a checkpoint.
+        let can_write = fl & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0;
+        let r = if can_write { run_mutating(port, |ms| open_slot(ms, i, fl)) } else { with_mount(port, |ms| open_slot(ms, i, fl)) }
+            .unwrap_or(Err(X_EIO))?;
         let sample = maps_of(self.port).peek(ino).map_or(0, |m| m.err.sample());
         self.since.lock().insert(r as u64, sample);
         Ok((Fh(r as u64), OpenFlags(0)))
@@ -887,6 +892,8 @@ pub(crate) fn fm_msync(port: u32, ino: u32) -> Option<isize> {
 /// Build the `Serve` of a mount (knob on) and register it for its port.
 pub(crate) fn attach(port: u32, mount_point: &'static str, ro: bool) {
     let s = fscore::serve::Serve::new(Arc::new(F2fsFs::new(port, ro)), mount_point);
+    // Plain `Serve::handle` behind the port (`route` only special-cases fsync/setdirect): the VFS may open/close directly.
+    s.set_direct(true);
     fscore::serve::register(port, s);
     SERVE_ANY.store(true, atomic::Ordering::Release);
 }

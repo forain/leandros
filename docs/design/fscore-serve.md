@@ -160,7 +160,7 @@ mount option `fscore=0|1` per mount.
 The old path walker (`resolve_path_ex`, `handle_*`) stays the default and is not touched: the knob is **off** until
 the lane suites are green with it on.
 
-* **Gate**: kernel command line `fscore.fs=f2fs` (only the literal `f2fs`; `all` does not enable it yet) and mount option
+* **Gate**: kernel command line `fscore.fs=f2fs` (on unless the list has `none` or `-f2fs`) and mount option
   `fscore=0|1` per mount (`f2fs_server::mount_with_opts`, the mount(2) data string). `f2fs_dispatch` first offers every
   message to `fsimpl::route`; no `Serve` registered for the port (the default) = one atomic load and the old path.
 * **Traits**: `SuperOps` (statfs, iget by (ino, i_generation), `sync_fs`, `trait_mutations() = true`), `InodeOps`
