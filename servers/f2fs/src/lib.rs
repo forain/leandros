@@ -622,6 +622,9 @@ struct BlockCache {
     /// once instead of once per block.
     misses: [(u64, u32); MISS_BATCH],
     nmiss: usize,
+    /// Adaptive metadata readahead: end of the last window and its size (see `ra_window_meta`).
+    ra_end: u64,
+    ra_win: u64,
     /// Set while a request walks a whole node tree to free it (truncate,
     /// unlink): a doomed run then records EVERY uncached block it meets in
     /// `extra`, past `MISS_BATCH`, so the fetch pass brings the whole tree in
@@ -727,6 +730,8 @@ impl BlockCache {
             collect_all: false,
             extra: alloc::vec::Vec::new(),
             nmiss: 0,
+            ra_end: 0,
+            ra_win: 0,
             dev_blocks: u64::MAX,
             dirtied: 0,
             scratch_r: Box::new([0u8; BLOCK_SIZE]),
@@ -1152,6 +1157,23 @@ impl BlockCache {
         self.gens[g] = self.gens[g].wrapping_add(1);
     }
 
+    /// Metadata readahead window for a miss at `blk`. The base window is
+    /// `f2fs.mra`; a first miss that lands where the previous window ended
+    /// (a sequential walk: files created in order have adjacent inode and
+    /// dentry blocks) quadruples the window up to `FETCH_MAX`, any other miss
+    /// goes back to the base. Only the request's first miss adapts: later
+    /// misses of a doomed run are addresses read from zeros.
+    fn ra_window_meta(&mut self, blk: u64) -> u64 {
+        let base = meta_readahead() as u64;
+        if self.probe != PROBE_ON { return self.ra_win.max(base); }
+        let win = if base > 1 && self.ra_win != 0 && blk >= self.ra_end && blk <= self.ra_end + FETCH_GAP {
+            (self.ra_win * 4).min(FETCH_MAX as u64)
+        } else { base };
+        self.ra_win = win;
+        self.ra_end = blk + win;
+        win
+    }
+
     /// Load `blk` into the cache (clean) if absent; its slot. In a no-I/O
     /// request a miss is recorded instead (None: the request is doomed).
     fn load(&mut self, dev: usize, blk: u64) -> Option<usize> {
@@ -1164,7 +1186,7 @@ impl BlockCache {
             // the blocks that follow a missed node/NAT/dentry block are fetched
             // in the same device command, so a cold path walk waits for the
             // device once per window instead of once per pointer hop.
-            let ra = meta_readahead() as u64;
+            let ra = self.ra_window_meta(blk);
             let n = if self.dev_blocks > blk { ra.min(self.dev_blocks - blk).max(1) } else { 1 };
             self.note_miss(blk, n as usize);
             return None;
