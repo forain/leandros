@@ -1,4 +1,4 @@
-//! devtmpfs: /dev as a memfs instance (docs/design/devtmpfs.md S2, knob `devtmpfs.memfs=1`, default off).
+//! devtmpfs: /dev as a memfs instance (docs/design/devtmpfs.md S2, knob `devtmpfs.memfs=`, default on since S3).
 //!
 //! The memfs crate owns the instance and hands this module two node functions ([`start`]); the device
 //! tables ([`cdev`], [`block`]) stay the source of truth. [`settle`] diffs the tables against what it made
@@ -20,7 +20,7 @@ type Mk = fn(&[u8], K<'_>, u64, u32, u32, u32, Option<u64>) -> i32;
 /// `remove(path below /dev, is_block, rdev)`: remove only a kernel-made node of that kind and rdev.
 type Rm = fn(&[u8], bool, u64) -> bool;
 
-static KNOB: AtomicBool = AtomicBool::new(false);
+static KNOB: AtomicBool = AtomicBool::new(true);
 static ON: AtomicBool = AtomicBool::new(false);
 static DIRTY: AtomicBool = AtomicBool::new(true);
 static BACK: spin::Once<(Mk, Rm)> = spin::Once::new();
@@ -28,9 +28,10 @@ static DRAIN: Mutex<()> = Mutex::new(());
 /// Nodes this module made: name -> (is_block, rdev).
 static TRACK: Mutex<BTreeMap<Vec<u8>, (bool, u64)>> = Mutex::new(BTreeMap::new());
 
-/// Parse `devtmpfs.memfs=` from the kernel command line (default off).
+/// Parse `devtmpfs.memfs=` from the kernel command line (default on since S3; =0/off restores the old VFS-served /dev).
 pub fn set_cmdline(cmdline: &str) {
     for t in cmdline.split_ascii_whitespace() {
+        if let Some(v) = t.strip_prefix("fscore.pcache=") { fscore::serve::set_pcache_mode(match v { "0" | "off" => 0, "verify" => 2, _ => 1 }); }
         if let Some(v) = t.strip_prefix("devtmpfs.memfs=") { KNOB.store(!(v == "0" || v == "off"), Ordering::Relaxed); }
     }
 }
@@ -48,6 +49,9 @@ pub fn changed() {
 
 /// Is there something to settle (a flagged change or a disk the registry has not seen)?
 #[inline] pub fn pending() -> bool { on() && (DIRTY.load(Ordering::Acquire) || block::stale()) }
+
+/// A flagged table change is waiting (the cheap half of [`pending`]: one load, no driver calls).
+#[inline] pub fn dirty() -> bool { on() && DIRTY.load(Ordering::Acquire) }
 
 pub fn settle_if_pending() { if pending() { settle(); } }
 

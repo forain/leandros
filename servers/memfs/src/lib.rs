@@ -1034,6 +1034,7 @@ fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: 
     fs.set_port(p);
     fs.ro.store(rdonly, Ordering::Relaxed);
     sv.nodev.store(nodev, Ordering::Relaxed);
+    sv.set_direct(true);
     fscore::serve::register(p, sv.clone());
     port::register_kernel_handler(p, dispatch);
     // One superblock-registry entry per instance (/proc/mntselftest sb_devs; its dev is the st_dev).

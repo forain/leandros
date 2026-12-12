@@ -67,8 +67,31 @@ tty, console, ptmx, tty0..6, fb0, loop-control, inserted lazily on first use wit
   needs them (as Linux); `stat /dev/tty` is the node (no per-caller ctty answer).
 - Tests: `cdevtest` `devtmpfs_memfs` (mounts line, chmod persists, user mknod/mkdir/unlink under /dev, console/tty1
   fstat-vs-stat identity, `/dev/stdin` symlink reopens a pipe, pts/shm stay dirs); mnttest's pivot case accepts a
-  `/dev/stdin` that is already a symlink. Not yet written (need a device that unregisters on demand):
-  `dev_user_mknod_kept`, `dev_kmade_removed_after_chmod`, `dev_subdir_gc`, `dev_hotplug_settle`.
+  `/dev/stdin` that is already a symlink. `devtmpfs_dynamic` (lane devtmpfs3): `dev_hotplug_settle`, `dev_kmade_removed_after_chmod`, `dev_user_mknod_kept`,
+  `dev_subdir_gc`. They drive a generic test hook: with `cdev.selftest=1`, `/proc/sys/kernel/cdev_selftest` (root) takes
+  `+<path> <minor>` (register port device 241:<minor> at `<path>`, like a hot-plugged node) and `-<minor>` (unregister).
+- **S3 done (lane devtmpfs3)**: `devtmpfs.memfs` defaults ON (`=0`/`off` restores the VFS-served /dev); boot log prints
+  `[INIT] devtmpfs on memfs`. Perf (`cdevtest bench`, knob on vs off, ns): x86_64 KVM open+close 1722 vs 1471 (1.17x),
+  stat 1287 vs 1006 (1.28x) (earlier run 1.11x); aarch64 TCG open+close 33-35k vs 25-27k (1.27-1.30x), stat 24.6-25.2k vs
+  19.4k (1.26-1.30x). Inside the 1.3x gate, no dcache needed.
+- **Perf lane devperf/devperf2 (2026-12-11)**: lock-free direct-handler lookup and fscore mount prefix, RwLock fscore registry,
+  single-copy fscore stat, /dev stat sent straight to the mount (`stat_mount_call`). Now (memfs=1 vs 0): x86_64 KVM stat
+  /dev/null 0.98x, stat card0 0.89x (faster than the old VFS-served /dev); open+close /dev/null 1.15x, /dev/tty 1.12x;
+  aarch64 TCG open+close /dev/null 1.38x, /dev/tty 1.55x (TCG is noisy). The residual is the open itself: memfs=0 skips the
+  mount round trip, memfs=1 pays one more memfs walk + permission + cred + dispatch prologue. Open gap NOT closed to 1.0x.
+  Candidate: a VFS-side cache of resolved /dev nodes (kind, rdev, mode, uid, gid) keyed by path and invalidated by a new
+  per-mount attribute generation bumped on every memfs mknod/unlink/rename/chmod/chown/setattr (fscore `ns_gen` alone is not
+  enough: mutate.rs invalidates per entry and chmod does not bump it), plus `devtmpfs::changed`. chmod on a node must stay
+  immediate, so the generation must be bumped inside the fscore setattr path.
+- **Regressions fixed in devperf**: `/dev/tty` stat answers the caller's ctty (pstest st_rdev); BLKPG/BLKRRPART and every
+  loop ioctl (PARTSCAN rescan in LOOP_SET_STATUS64) settle /dev before returning; loop partitions got minor = parent minor +
+  pno, which equals another loop's number, so the rdev-keyed /dev resolved `/dev/loop0p1` to `/dev/loop1`: loop partition
+  minors are now 0x400 + loop*16 + pno (mbrtool selftest).
+- **Deviation closed/re-judged**: nosuid /dev is NOT added. mnttest `bwrap_dev_null_*` binds /dev/null inside a fresh user
+  namespace, where the copied /dev mount carries MNT_LOCK_NOSUID; the bind copies the lock bits (Linux clone_mnt does too)
+  and the test's remount that drops nosuid is EPERM on Linux as well, so the existing mnt semantics already match Linux and
+  the test expects an un-nosuid /dev. Leave /dev rw,relatime until that test is changed. Per-caller `/dev/tty` stat answer
+  stays open (needs a ctty-aware fstat/stat path; low value).
 
 ## Design reference (from the plan)
 
@@ -157,4 +180,36 @@ path users, PSEUDO_MOUNTS /dev row; knob becomes accepted-and-ignored. Gate: `gr
 
 **S5 (optional) `devorigin`** — record the opening node (dev, ino, path) in the OFD for device fds; fstat and
 /proc/self/fd readlink use it (removes the fixed_ino trick and the mknod'd-console deviation).
+
+## Open perf profile (lane openfast2, 2026-12-11)
+
+rdtsc probes in `handle_open` (x86 KVM, `cdevtest bench`, open+close `/dev/null`, cycles per call, rdtsc overhead
+~25 per probe included; probes removed before commit):
+
+| step | memfs=0 | memfs=1 before | memfs=1 after |
+|---|---|---|---|
+| read path + prelude (proc/mqueue/root/bpf checks) | 101+61 | 103+70 | 101+55 |
+| RAMFS chain (`should_lookup_ramfs`, `mount_only_path`) | 207 | 126 | 48 (prefix + `dev_special`) |
+| route: `builtin_by_path` / `find_mount_port` | 81 | 105 | 31 (memoized per registry generation) |
+| settle check | in chain | ~70 | 29 (dirty flag only) |
+| `with_direct` + LazyCred + `tmpfile_src` | - | 49 | 32 |
+| `walk_fast` (pcache hit) | - | 180-197 | 199 |
+| `open_finish_v` (perm, device code) | - | 46 | 46 |
+| `dev_open` (cgroup check + BTreeMap + builtin) | 162 | 157 | 168 |
+| fd install (`get_or_create`, alloc, `ofd`, `fds.set`) + reply | ~1500 | ~1500 | ~1500 |
+| close | 502 | 531 | ~500 |
+
+Findings:
+
+- The biggest cost was shared: `FdVec::clear` freed chunk 0 when the last fd closed, so every open/close on an
+  otherwise empty table allocated and zeroed a 64-entry chunk (`fds.set` ~1100 cycles). Chunk 0 now stays allocated:
+  open+close /dev/null 1311 -> 1022 ns (memfs=1), 1230 -> 930 (memfs=0).
+- memfs=1 paid the route scan (4 locked RMWs in `Registry::read`) plus the RAMFS chain per open. Plain `/dev/<name>`
+  opens now skip both: `dev_route_port()` memoizes `Registry::sole_port_at("/dev")` per routing generation, and
+  the open goes straight to the mount's `open_direct`; the result feeds the unchanged devnode/fifo/error handling.
+- `settle_if_pending` polled two driver counters per open. A flagged change still settles first; the driver poll
+  (new disks, removed disks) runs only when the open returns ENOENT or a block node, then retries once. Exact:
+  a missing node or a node that may have gone away is the only place a stale registry is visible.
+- What is left (~3 %): `walk_fast` hit (hash, per-CPU cache CAS, 120-byte `Node` copies), the `SERVES` read lock in
+  `with_direct`. A per-CPU /dev node memo validated by `cgen`/epoch would remove both.
 

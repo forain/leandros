@@ -107,12 +107,12 @@ static int knob_on(void) {
     char b[4096] = {0}; int f = open("/proc/cmdline", O_RDONLY);
     if (f < 0) return 0;
     int n = read(f, b, sizeof b - 1); close(f);
-    return n > 0 && strstr(b, "devtmpfs.memfs=1") != NULL;
+    return n > 0 && !strstr(b, "devtmpfs.memfs=0") && !strstr(b, "devtmpfs.memfs=off");
 }
 
 /* S2 (devtmpfs.memfs=1): /dev is a memfs instance, nodes are ordinary inodes. */
 static void devtmpfs_memfs(void) {
-    if (!knob_on()) { printf("cdevtest: devtmpfs_memfs skipped (no devtmpfs.memfs=1)\n"); return; }
+    if (!knob_on()) { printf("cdevtest: devtmpfs_memfs skipped (devtmpfs.memfs=0)\n"); return; }
     struct stat st, a, b; char buf[64];
     /* dev_mounts_line */
     FILE *m = fopen("/proc/mounts", "r"); int seen = 0;
@@ -155,17 +155,182 @@ static void devtmpfs_memfs(void) {
     printf("cdevtest: devtmpfs_memfs done\n");
 }
 
-/* `cdevtest bench`: ns per open+close and per stat of /dev/null (the S3 perf gate, knob on vs off). */
-static void bench(void) {
+/* Selftest-driven registration (cdev.selftest=1): /proc/sys/kernel/cdev_selftest takes "+<path> <minor>" / "-<minor>". */
+static int selfctl(const char *cmd) {
+    int f = open("/proc/sys/kernel/cdev_selftest", O_WRONLY); if (f < 0) return -errno;
+    ssize_t n = write(f, cmd, strlen(cmd)); int e = errno; close(f);
+    return n == (ssize_t)strlen(cmd) ? 0 : -e;
+}
+
+static void devtmpfs_dynamic(void) {
+    if (!knob_on() || !has_selftest()) { printf("cdevtest: devtmpfs_dynamic skipped (needs devtmpfs.memfs=1 + cdev.selftest=1)\n"); return; }
+    struct stat st;
+    /* dev_hotplug_settle: the node is there the moment the registration returns (not ENOENT on open) */
+    CHECK(selfctl("+/dev/cdevdyn0 200") == 0);
+    CHECK(stat("/dev/cdevdyn0", &st) == 0 && S_ISCHR(st.st_mode) && major(st.st_rdev) == 241 && minor(st.st_rdev) == 200);
+    int f = open("/dev/cdevdyn0", O_RDONLY); int e = errno; if (f >= 0) close(f);
+    if (f < 0 && e == ENOENT) { printf("cdevtest: FAIL hotplug open ENOENT\n"); fails++; }
+    CHECK(selfctl("-200") == 0);
+    CHECK(stat("/dev/cdevdyn0", &st) != 0 && errno == ENOENT);
+    /* dev_kmade_removed_after_chmod: a kernel-made node is removed on unregister even after chmod/chown (Linux rule) */
+    CHECK(selfctl("+/dev/cdevdyn1 201") == 0);
+    CHECK(chmod("/dev/cdevdyn1", 0600) == 0);
+    CHECK(selfctl("-201") == 0);
+    CHECK(stat("/dev/cdevdyn1", &st) != 0 && errno == ENOENT);
+    /* dev_user_mknod_kept: a user node under a name the driver later registers survives the unregister */
+    CHECK(mknod("/dev/cdevdyn2", S_IFCHR | 0666, makedev(1, 3)) == 0);
+    CHECK(selfctl("+/dev/cdevdyn2 202") == 0);
+    CHECK(selfctl("-202") == 0);
+    CHECK(stat("/dev/cdevdyn2", &st) == 0 && S_ISCHR(st.st_mode) && major(st.st_rdev) == 1 && minor(st.st_rdev) == 3);
+    CHECK(unlink("/dev/cdevdyn2") == 0);
+    /* dev_subdir_gc: a kernel-made subdirectory goes with its last node; a user-made one stays */
+    CHECK(selfctl("+/dev/cdevsub/a 203") == 0);
+    CHECK(stat("/dev/cdevsub", &st) == 0 && S_ISDIR(st.st_mode));
+    CHECK(selfctl("-203") == 0);
+    CHECK(stat("/dev/cdevsub", &st) != 0 && errno == ENOENT);
+    CHECK(mkdir("/dev/cdevusub", 0755) == 0);
+    CHECK(selfctl("+/dev/cdevusub/a 204") == 0);
+    CHECK(selfctl("-204") == 0);
+    CHECK(stat("/dev/cdevusub", &st) == 0 && S_ISDIR(st.st_mode));
+    CHECK(rmdir("/dev/cdevusub") == 0);
+    printf("cdevtest: devtmpfs_dynamic done\n");
+}
+
+/* `cdevtest bench`: ns per open+close and per stat of device nodes (the S3 perf gate, knob on vs off). */
+static long bench_ns(struct timespec a, struct timespec b, int n) {
+    return ((b.tv_sec - a.tv_sec) * 1000000000L + (b.tv_nsec - a.tv_nsec)) / n;
+}
+static void bench_open(const char *p) {
+    struct timespec a, b; const int N = 20000; int f = open(p, O_RDWR);
+    if (f < 0) { printf("cdevtest bench: open+close %s skipped\n", p); return; }
+    close(f);
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int i = 0; i < N; i++) { f = open(p, O_RDWR); if (f >= 0) close(f); }
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    printf("cdevtest bench: open+close %s %ld ns\n", p, bench_ns(a, b, N));
+}
+static void bench_stat(const char *p) {
     struct timespec a, b; struct stat st; const int N = 20000;
+    if (stat(p, &st) < 0) { printf("cdevtest bench: stat %s skipped\n", p); return; }
     clock_gettime(CLOCK_MONOTONIC, &a);
-    for (int i = 0; i < N; i++) { int f = open("/dev/null", O_RDWR); if (f >= 0) close(f); }
+    for (int i = 0; i < N; i++) stat(p, &st);
     clock_gettime(CLOCK_MONOTONIC, &b);
-    printf("cdevtest bench: open+close /dev/null %ld ns\n", ((b.tv_sec - a.tv_sec) * 1000000000L + (b.tv_nsec - a.tv_nsec)) / N);
-    clock_gettime(CLOCK_MONOTONIC, &a);
-    for (int i = 0; i < N; i++) stat("/dev/null", &st);
-    clock_gettime(CLOCK_MONOTONIC, &b);
-    printf("cdevtest bench: stat /dev/null %ld ns\n", ((b.tv_sec - a.tv_sec) * 1000000000L + (b.tv_nsec - a.tv_nsec)) / N);
+    printf("cdevtest bench: stat %s %ld ns\n", p, bench_ns(a, b, N));
+}
+static void bench(void) {
+    bench_open("/dev/null"); bench_stat("/dev/null");
+    bench_stat("/dev/dri/card0"); bench_open("/dev/tty");
+    { int f = open("/tmp/cdt_bench", O_CREAT | O_WRONLY, 0644); if (f >= 0) close(f); }
+    bench_open("/tmp/cdt_bench"); bench_stat("/tmp/cdt_bench"); unlink("/tmp/cdt_bench");
+}
+
+
+/* ---- openfast: open fast path invalidation cases (direct open entry, lazy cred, path cache) ---- */
+#include <grp.h>
+#include <sched.h>
+#include <sys/mount.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+
+/* open `p` as uid/gid with supplementary `groups`, in a child; returns 0 or -errno. `again`: after the first
+ * open, drop every supplementary group and try again (second result in *r2). */
+static int user_open(const char *p, int fl, unsigned uid, unsigned gid, const gid_t *groups, int ng, int *r2) {
+    int pp[2]; if (pipe(pp) != 0) return -errno;
+    pid_t c = fork();
+    if (c == 0) {
+        int r[2] = { 0, 0 };
+        int bad = 0;
+        if (setgroups(ng, groups) != 0) bad = 1; else if (setresgid(gid, gid, gid) != 0) bad = 2; else if (setresuid(uid, uid, uid) != 0) bad = 3;
+        if (bad) { r[0] = r[1] = -1000 * bad - errno; if (write(pp[1], r, sizeof r) != sizeof r) _exit(102); _exit(0); }
+        int f = open(p, fl); r[0] = f < 0 ? -errno : 0; if (f >= 0) close(f);
+        if (r2) { if (setgroups(0, NULL) != 0) _exit(101); f = open(p, fl); r[1] = f < 0 ? -errno : 0; if (f >= 0) close(f); }
+        if (write(pp[1], r, sizeof r) != sizeof r) _exit(102);
+        _exit(0);
+    }
+    int r[2] = { -1, -1 }; close(pp[1]);
+    if (read(pp[0], r, sizeof r) != sizeof r) { r[0] = -EIO; }
+    close(pp[0]); int st; waitpid(c, &st, 0);
+    if (r2) *r2 = r[1];
+    return r[0];
+}
+
+static void open_cache_cases(void) {
+    struct stat st;
+    /* dev_chmod_next_open: a chmod is seen by the very next open, no sleep in between */
+    if (!knob_on()) { printf("cdevtest: open_cache dev cases skipped (devtmpfs.memfs=0)\n"); }
+    else {
+        CHECK(user_open("/dev/null", O_RDWR, 65534, 65534, NULL, 0, NULL) == 0);
+        CHECK(chmod("/dev/null", 0600) == 0);
+        CHECK(user_open("/dev/null", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
+        CHECK(chmod("/dev/null", 0666) == 0);
+        CHECK(user_open("/dev/null", O_RDWR, 65534, 65534, NULL, 0, NULL) == 0);
+        /* dev_cred_change: setgroups drops the group that grants the open (cred is never cached) */
+        unlink("/dev/cdt_g");
+        CHECK(mknod("/dev/cdt_g", S_IFCHR | 0660, makedev(1, 3)) == 0);
+        CHECK(chmod("/dev/cdt_g", 0660) == 0);
+        CHECK(chown("/dev/cdt_g", 0, 4242) == 0);
+        gid_t g[1] = { 4242 };
+        /* the same path opened by callers with and without the group (a cached grant would leak across them) */
+        CHECK(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, g, 1, NULL) == 0);
+        CHECK(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
+        CHECK(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, g, 1, NULL) == 0);
+        CHECK(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
+        /* dev_rdev_swap: unlink + mknod of the same name with another rdev reaches the new driver */
+        CHECK(try_open("/dev/cdt_g", O_RDWR) == 0);
+        CHECK(unlink("/dev/cdt_g") == 0);
+        CHECK(mknod("/dev/cdt_g", S_IFCHR | 0666, makedev(1, 5)) == 0);
+        int f = open("/dev/cdt_g", O_RDONLY); CHECK(f >= 0);
+        char c = 'x'; if (f >= 0) { CHECK(read(f, &c, 1) == 1 && c == 0); close(f); }
+        CHECK(unlink("/dev/cdt_g") == 0);
+        /* dev_chroot_open: a chrooted caller resolves under its root */
+        pid_t p = fork();
+        if (p == 0) { if (chroot("/dev") != 0 || chdir("/") != 0) _exit(1); int ff = open("/null", O_RDWR); _exit(ff >= 0 ? 0 : 2); }
+        int stt = 0; waitpid(p, &stt, 0); CHECK(WIFEXITED(stt) && WEXITSTATUS(stt) == 0);
+        CHECK(try_open("/dev/null", O_RDWR) == 0);
+        /* dev_bind_nodev: /dev/null bound into a nodev tmpfs is not openable there */
+        mkdir("/tmp/cdt_nd", 0755);
+        if (mount("tmpfs", "/tmp/cdt_nd", "tmpfs", MS_NODEV, "") == 0) {
+            int ff = open("/tmp/cdt_nd/n", O_CREAT | O_WRONLY, 0666); if (ff >= 0) close(ff);
+            if (mount("/dev/null", "/tmp/cdt_nd/n", NULL, MS_BIND, NULL) == 0) {
+                CHECK(try_open("/tmp/cdt_nd/n", O_RDWR) == 0);
+                if (mount(NULL, "/tmp/cdt_nd/n", NULL, MS_REMOUNT | MS_BIND | MS_NODEV, NULL) == 0)
+                    CHECK(try_open("/tmp/cdt_nd/n", O_RDWR) == -EACCES);
+                else printf("cdevtest: dev_bind_nodev remount skipped (errno %d)\n", errno);
+                umount("/tmp/cdt_nd/n");
+            } else printf("cdevtest: dev_bind_nodev bind skipped (errno %d)\n", errno);
+            umount("/tmp/cdt_nd");
+        } else printf("cdevtest: dev_bind_nodev skipped (errno %d)\n", errno);
+        rmdir("/tmp/cdt_nd");
+    }
+    /* tmpfs: chmod_dir_search, rename_parent_then_open, acl_then_open */
+    mkdir("/tmp/cdt_p", 0755); mkdir("/tmp/cdt_p/sub", 0755);
+    int f = open("/tmp/cdt_p/sub/f", O_CREAT | O_WRONLY, 0644); if (f >= 0) close(f);
+    CHECK(user_open("/tmp/cdt_p/sub/f", O_RDONLY, 65534, 65534, NULL, 0, NULL) == 0);
+    CHECK(chmod("/tmp/cdt_p/sub", 0700) == 0);
+    CHECK(user_open("/tmp/cdt_p/sub/f", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
+    CHECK(chmod("/tmp/cdt_p/sub", 0755) == 0);
+    CHECK(user_open("/tmp/cdt_p/sub/f", O_RDONLY, 65534, 65534, NULL, 0, NULL) == 0);
+    CHECK(try_open("/tmp/cdt_p/sub/f", O_RDONLY) == 0);
+    CHECK(rename("/tmp/cdt_p/sub", "/tmp/cdt_p/sub2") == 0);
+    CHECK(try_open("/tmp/cdt_p/sub/f", O_RDONLY) == -ENOENT);
+    CHECK(try_open("/tmp/cdt_p/sub2/f", O_RDONLY) == 0);
+    CHECK(chmod("/tmp/cdt_p/sub2/f", 0600) == 0);
+    CHECK(user_open("/tmp/cdt_p/sub2/f", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
+    {   /* acl_then_open: an access ACL granting the user read is honoured by the next open */
+        unsigned char acl[4 + 5 * 8] = { 2, 0, 0, 0 };
+        unsigned char *e = acl + 4;
+        unsigned short tag[5] = { 1, 2, 4, 0x10, 0x20 }, perm[5] = { 6, 4, 0, 4, 0 };
+        unsigned id[5] = { 0xffffffffu, 65534, 0xffffffffu, 0xffffffffu, 0xffffffffu };
+        for (int i = 0; i < 5; i++) { memcpy(e, &tag[i], 2); memcpy(e + 2, &perm[i], 2); memcpy(e + 4, &id[i], 4); e += 8; }
+        if (setxattr("/tmp/cdt_p/sub2/f", "system.posix_acl_access", acl, sizeof acl, 0) == 0) {
+            CHECK(user_open("/tmp/cdt_p/sub2/f", O_RDONLY, 65534, 65534, NULL, 0, NULL) == 0);
+            CHECK(removexattr("/tmp/cdt_p/sub2/f", "system.posix_acl_access") == 0);
+            CHECK(user_open("/tmp/cdt_p/sub2/f", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
+        } else printf("cdevtest: acl_then_open skipped (setxattr errno %d)\n", errno);
+    }
+    unlink("/tmp/cdt_p/sub2/f"); rmdir("/tmp/cdt_p/sub2"); rmdir("/tmp/cdt_p");
+    (void)st;
+    printf("cdevtest: open_cache done\n");
 }
 
 int main(int argc, char **argv) {
@@ -174,6 +339,8 @@ int main(int argc, char **argv) {
     mknod_any_fs("/home", "f2fs");
     cdev_many();
     devtmpfs_memfs();
+    devtmpfs_dynamic();
+    open_cache_cases();
     printf("cdevtest: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

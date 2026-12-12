@@ -2991,11 +2991,12 @@ fn proc_root_on_synth(dir: &[u8]) -> bool { dir == b"/proc" && PROC_SYNTH_ON.loa
 /// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
 /// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
 #[derive(Clone, Copy)]
-enum SysK { Net(usize), NsLim(usize), Inot(usize), DropCaches, Duid }
+enum SysK { Net(usize), NsLim(usize), Inot(usize), DropCaches, Duid, CdevSelf }
 fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
     match path {
         b"/proc/sys/vm/drop_caches" => return Some(SysK::DropCaches),
         b"/proc/sys/net/ipv6/dhcp6_duid" => return Some(SysK::Duid),
+        b"/proc/sys/kernel/cdev_selftest" if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) => return Some(SysK::CdevSelf),
         _ => {}
     }
     if let Some(c) = nslimit_sysctl(path) { return Some(SysK::NsLim(c)); }
@@ -3007,6 +3008,7 @@ pub fn proc_sys_files() -> alloc::vec::Vec<alloc::string::String> {
     let mut v = alloc::vec::Vec::new();
     v.push(alloc::string::String::from("sys/vm/drop_caches"));
     v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
+    if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) { v.push(alloc::string::String::from("sys/kernel/cdev_selftest")); }
     for c in 1..sched::ns::LIMIT_N { v.push(alloc::format!("sys/user/{}", core::str::from_utf8(sched::ns::LIMIT_NAMES[c]).unwrap_or(""))); }
     for n in ["max_queued_events", "max_user_instances", "max_user_watches", "events_queued", "events_coalesced", "events_overflow", "instances", "watches"] {
         v.push(alloc::format!("sys/fs/inotify/{}", n));
@@ -3034,6 +3036,7 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
         SysK::NsLim(c) => { let l = oom_text(sched::ns::limit_in(sched::ns::userns_of(pid), c) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
+        SysK::CdevSelf => out.extend_from_slice(b"+<path> <minor> | -<minor>\n"),
         SysK::Duid => {
             let (du, n) = sched::ns::dhcp6_duid();
             for i in 0..n { out.push(b"0123456789abcdef"[(du[i] >> 4) as usize]); out.push(b"0123456789abcdef"[(du[i] & 15) as usize]); }
@@ -3093,6 +3096,10 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
             if t.len() != 1 || !(b'1'..=b'3').contains(&t[0]) { return Err(-22); }
             do_drop_caches((t[0] - b'0') as u32);
             Ok(count)
+        }
+        SysK::CdevSelf => {
+            if !sched::caps::pid_capable_in(pid, 0, 21) { return Err(-13); }
+            cdev::selftest_ctl(&data[..count.min(120)]).map(|_| count)
         }
         SysK::Duid => {
             let s = trim_nl(&data[..count.min(2 * sched::ns::DUID_MAX + 2)]);
@@ -4318,7 +4325,9 @@ impl FdVec {
             // the implicit console.
             if fd <= 2 { self.con_closed |= 1u8 << fd; }
         }
-        if self.bits[ci] == 0 {
+        // Chunk 0 stays allocated: closing the last descriptor and opening another (an open/close loop on an
+        // otherwise empty table) would free and re-zero a 64-entry chunk on every pass.
+        if self.bits[ci] == 0 && ci != 0 {
             self.chunks[ci] = None;
             while matches!(self.chunks.last(), Some(None)) { self.chunks.pop(); self.bits.pop(); }
         }
@@ -6369,8 +6378,21 @@ fn etc_on_disk(path: &[u8]) -> bool {
 /// serves itself while /dev is a memfs instance.
 fn dev_special(path: &[u8]) -> bool {
     let Some(rest) = path.strip_prefix(b"/dev/".as_slice()) else { return false };
+    if !matches!(rest.first(), Some(b'p' | b's' | b'm' | b'.')) { return false; }
     let first = rest.split(|&c| c == b'/').next().unwrap_or(b"");
     matches!(first, b"pts" | b"shm" | b"mqueue" | b".devpts")
+}
+
+/// The port that serves every `/dev/<name>` path the VFS does not intercept, while /dev is a memfs instance:
+/// resolved once per routing-table generation (the path-by-path route scan costs several locked operations).
+fn dev_route_port() -> Option<u32> {
+    static MEMO: atomic::AtomicU64 = atomic::AtomicU64::new(0); // (generation + 1) << 32 | port; port 0 = no fast route
+    let g = reg().generation() as u64 + 1;
+    let m = MEMO.load(atomic::Ordering::Relaxed);
+    if m >> 32 == g { return if m as u32 != 0 { Some(m as u32) } else { None }; }
+    let p = reg().sole_port_at(b"/dev", dev_special);
+    MEMO.store(g << 32 | p.unwrap_or(0) as u64, atomic::Ordering::Relaxed);
+    p
 }
 
 fn should_lookup_ramfs<'a>(path: &'a [u8]) -> Option<&'a [u8]> {
@@ -10373,6 +10395,23 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
     None
 }
 
+/// One open(2) on the mount behind `port`: straight into an fscore mount when it allows (no message, no handle
+/// prologue), else the VFS_OPEN message. `raw` is the path exactly as the caller gave it, `fwd_ptr` the pointer a
+/// message would carry. Returns the reply's value (`file_id_raw`).
+fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, flags: u32, mode: u32) -> i64 {
+    if raw_ok {
+        if let Some(Some(v)) = fscore::serve::with_direct(port, |sv| sv.open_direct(&FSCORE_HOST, raw, flags as u64, pid)) { return v; }
+    }
+    let mut proxy = Message::empty();
+    proxy.tag = VFS_OPEN;
+    proxy.data[0..8].copy_from_slice(&(fwd_ptr as u64).to_le_bytes());
+    proxy.data[8..16].copy_from_slice(&(flags as u64).to_le_bytes());
+    // Forward the real creation mode (a hardcoded 0 was invisible only because f2fs ignored it).
+    proxy.data[16..24].copy_from_slice(&(mode as u64).to_le_bytes());
+    let reply = call_port(port, proxy);
+    i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]))
+}
+
 fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     let (pbuf, plen) = match read_cstr_raw(path_ptr) {
         Some(r) => r,
@@ -10453,6 +10492,8 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
         return err_reply(-2); // ENOENT: no such process
     }
 
+    // The path is still the bytes the caller gave (no `.`/trailing-slash/self rewrite): an fscore mount may take it directly.
+    let raw_ok = fwd_ptr == path_ptr && path.len() == plen && path.as_ptr() == pbuf.as_ptr();
     // Device cgroup (BPF_CGROUP_DEVICE), before any driver open runs. On-disk
     // and tmpfs device nodes re-enter here through `devnode_open` with the
     // canonical /dev name, so they are checked on that pass. O_PATH is skipped.
@@ -10470,9 +10511,26 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     let mut trunc_zap: Option<u64> = None;
     let mut fifo_ino: Option<u64> = None;
     let mut fifo_pending: Option<FifoWait> = None;
+    // /dev as a memfs instance: a plain node below /dev goes straight to its mount's direct entry, ahead of the RAMFS
+    // chain and the per-open route scan (the result is the same either way: such a path is the mount's).
+    let mut dev_pre: Option<(u32, i64)> = None;
+    if raw_ok && self_link.is_none() && devtmpfs::on() && path.starts_with(b"/dev/") && !dev_special(path) {
+        // A changed table settles at once; a disk the registry has not mirrored yet (the driver-polling half of
+        // `pending`) matters only to a node that is missing (ENOENT) or a block node (it may be gone).
+        if devtmpfs::dirty() { devtmpfs::settle(); }
+        if let Some(port) = dev_route_port() {
+            let go = || fscore::serve::with_direct(port, |sv| sv.open_direct(&FSCORE_HOST, &pbuf[..plen], flags as u64, pid));
+            let mut r = go();
+            if let Some(Some(v)) = r {
+                let blk = v <= -DEVNODE_BASE && v > -FIFO_BASE && (-v - DEVNODE_BASE) >> 32 & 1 == 1;
+                if (v == -2 || blk) && devtmpfs::pending() { devtmpfs::settle(); r = go(); }
+            }
+            if let Some(Some(v)) = r { dev_pre = Some((port, v)); }
+        }
+    }
     let kind = if let Some(l) = self_link {
         VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0 }
-    } else if let Some(lookup_path) = should_lookup_ramfs(path).filter(|_| !mount_only_path(path) && !proc_open_on_synth(path, flags)) {
+    } else if let Some(lookup_path) = (if dev_pre.is_some() { None } else { should_lookup_ramfs(path).filter(|_| !mount_only_path(path) && !proc_open_on_synth(path, flags)) }) {
         if let Some((maj, min)) = cdev::builtin_by_path(lookup_path) {
             // Built-in character devices (null, zero, mem, tty, console, ttyN, fb0, ...):
             // the device cgroup was checked above; /dev/fb0 is root:video 0660.
@@ -11132,16 +11190,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             }
             if found.is_none() {
                 if let Some(port) = find_mount_port(path) {
-                    let mut proxy = Message::empty();
-                    proxy.tag = VFS_OPEN;
-                    proxy.data[0..8].copy_from_slice(&(fwd_ptr as u64).to_le_bytes());
-                    proxy.data[8..16].copy_from_slice(&(flags as u64).to_le_bytes());
-                    // Forward the real creation mode. This used to be a
-                    // hardcoded 0, which was invisible only because the f2fs
-                    // server ignored the field and created everything 0644.
-                    proxy.data[16..24].copy_from_slice(&(mode as u64).to_le_bytes());
-                    let reply = call_port(port, proxy);
-                    let file_id_raw = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
+                    let file_id_raw = mount_open(port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode);
                     if file_id_raw <= -FIFO_BASE {
                         match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags) {
                             Ok((k, w)) => { found = Some(k); fifo_pending = w; }
@@ -11163,15 +11212,11 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
         }
     } else {
         // Only mounts should be checked if we are NOT looking up RAMFS
-        if let Some(port) = find_mount_port(path) {
-            let mut proxy = Message::empty();
-            proxy.tag = VFS_OPEN;
-            proxy.data[0..8].copy_from_slice(&(fwd_ptr as u64).to_le_bytes());
-            proxy.data[8..16].copy_from_slice(&(flags as u64).to_le_bytes());
-            // See above: forward the real mode, not 0.
-            proxy.data[16..24].copy_from_slice(&(mode as u64).to_le_bytes());
-            let reply = call_port(port, proxy);
-            let file_id_raw = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
+        let routed = match dev_pre {
+            Some(r) => Some(r),
+            None => find_mount_port(path).map(|port| (port, mount_open(port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode))),
+        };
+        if let Some((port, file_id_raw)) = routed {
             if file_id_raw <= -FIFO_BASE {
                 match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags) {
                     Ok((k, w)) => { fifo_pending = w; k }
@@ -12496,12 +12541,14 @@ fn handle_close(pid: u32, fd: usize) -> Message {
             // EBADF. That is what broke `rm -r`, `du` and every fts-style walk.
             let still_referenced = mount_referenced(port, file_id);
             if !still_referenced {
-                let mut proxy = Message::empty();
-                proxy.tag = VFS_CLOSE;
-                proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
                 // A flush error (FUSE writeback) is close(2)'s result, like Linux fuse_flush.
-                let r = call_port(port, proxy);
-                let v = i64::from_le_bytes(r.data[0..8].try_into().unwrap());
+                let v = if let Some(v) = fscore::serve::with_direct(port, |sv| sv.close_direct(file_id as u64)) { v } else {
+                    let mut proxy = Message::empty();
+                    proxy.tag = VFS_CLOSE;
+                    proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+                    let r = call_port(port, proxy);
+                    i64::from_le_bytes(r.data[0..8].try_into().unwrap())
+                };
                 if v < 0 && v > -4096 && v != -9 { return err_reply(v as i32); }
             }
         }
@@ -18682,7 +18729,8 @@ pub fn write_stat_full_blocks(
 /// As `write_stat_full`, but also fills `st_rdev` (device number) for
 /// character/block device nodes. The st_rdev offset is arch-specific
 /// (x86-64: 40, aarch64: 32 — see the layout comment above).
-pub fn write_stat_full_rdev(
+/// The `struct stat` image for the caller's user namespace, built in a kernel buffer (one copy out serves a whole stat).
+fn build_stat_rdev(
     stat_ptr: usize,
     mode:     u32,
     nlink:    u64,
@@ -18691,7 +18739,7 @@ pub fn write_stat_full_rdev(
     uid:      u32,
     gid:      u32,
     rdev:     u64,
-) {
+) -> [u8; STAT_SIZE] {
     // Kernel buffers carry kuids; translation happens only on the copy to
     // user memory, as the calling task's user namespace sees them (65534
     // unmapped). Kernel callers (exec_setid, access checks) read raw kuids.
@@ -18702,9 +18750,9 @@ pub fn write_stat_full_rdev(
     let (uid, gid) = if to_user {
         (sched::ns::view_id(0, uid), sched::ns::view_id(1, gid))
     } else { (uid, gid) };
+    let mut kb = [0u8; STAT_SIZE];
     unsafe {
         // Built in a kernel buffer, then one PAN-safe copy out.
-        let mut kb = [0u8; STAT_SIZE];
         let p = kb.as_mut_ptr();
         (p.add(0) as *mut u64).write_unaligned(1u64); // st_dev
         (p.add(8) as *mut u64).write_unaligned(ino);  // st_ino
@@ -18730,8 +18778,22 @@ pub fn write_stat_full_rdev(
 
         (p.add(48) as *mut u64).write_unaligned(size);                // st_size
         (p.add(64) as *mut u64).write_unaligned((size + 511) / 512);  // st_blocks
-        sched::uaccess::copy_raw(stat_ptr as *mut u8, kb.as_ptr(), STAT_SIZE);
     }
+    kb
+}
+
+pub fn write_stat_full_rdev(
+    stat_ptr: usize,
+    mode:     u32,
+    nlink:    u64,
+    size:     u64,
+    ino:      u64,
+    uid:      u32,
+    gid:      u32,
+    rdev:     u64,
+) {
+    let kb = build_stat_rdev(stat_ptr, mode, nlink, size, ino, uid, gid, rdev);
+    unsafe { sched::uaccess::copy_raw(stat_ptr as *mut u8, kb.as_ptr(), STAT_SIZE); }
 }
 
 /// Fill `st_atim` / `st_mtim` / `st_ctim` (bytes 72..120 on both ABIs: three
@@ -19353,7 +19415,40 @@ fn stat_common(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message {
     r
 }
 
+/// One stat/lstat on the fscore mount behind `port`.
+fn stat_mount_call(port: u32, path_ptr: usize, stat_ptr: usize, follow: bool, src: &mut DevSrc) -> Message {
+    let mut proxy = Message::empty();
+    proxy.tag = if follow { VFS_STAT } else { VFS_LSTAT };
+    proxy.data[0..8].copy_from_slice(&(path_ptr as u64).to_le_bytes());
+    proxy.data[8..16].copy_from_slice(&(stat_ptr as u64).to_le_bytes());
+    let mut r = call_port(port, proxy);
+    // A mount server that predates VFS_LSTAT answers ENOSYS; degrade to stat rather than failing the call outright.
+    if !follow && reply_val(&r) == -38 {
+        let mut retry = Message::empty();
+        retry.tag = VFS_STAT;
+        retry.data[0..8].copy_from_slice(&(path_ptr as u64).to_le_bytes());
+        retry.data[8..16].copy_from_slice(&(stat_ptr as u64).to_le_bytes());
+        r = call_port(port, retry);
+    }
+    *src = DevSrc::Port(port);
+    r
+}
+
 fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool, src: &mut DevSrc) -> Message {
+    // /dev/tty is per caller (its controlling terminal), which a memfs node cannot say: answered below like /dev/console.
+    if devtmpfs::on() && path == b"/dev/tty" {
+        if let Some(n) = tty_server::pty::ctty_for_sid(sched::current_sid()) {
+            let rdev = match tty_server::pty::vt_of(n) { 0 => pts_rdev(tty_server::pty::ident(n).1 as u32), v => makedev(4, v as u32) };
+            write_stat_full_rdev(stat_ptr, 0o020620, 1, 0, pty_ino(n as u16, false), 0, 0, rdev);
+            tty_stat_times(stat_ptr, n);
+            return ok_reply();
+        }
+    }
+    // /dev is a memfs mount (devtmpfs.memfs): its nodes are answered by the mount, none of the synthesised
+    // /proc, /dev/pts, mqueue or namespace-file cases below can apply, so go straight to it.
+    if devtmpfs::on() && path.starts_with(b"/dev/") && !dev_special(path) {
+        if let Some(port) = find_mount_port(path) { return stat_mount_call(port, path_ptr, stat_ptr, follow, src); }
+    }
 
     if !mount_only_path(path) {
     // /proc/self and /proc/thread-self are symlinks: lstat describes the link
@@ -19616,24 +19711,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     }
 
     // Fall back to mounted filesystems.
-    if let Some(port) = find_mount_port(path) {
-        let mut proxy = Message::empty();
-        proxy.tag = if follow { VFS_STAT } else { VFS_LSTAT };
-        proxy.data[0..8].copy_from_slice(&(path_ptr as u64).to_le_bytes());
-        proxy.data[8..16].copy_from_slice(&(stat_ptr as u64).to_le_bytes());
-        let mut r = call_port(port, proxy);
-        // A mount server that predates VFS_LSTAT answers ENOSYS; degrade to
-        // stat rather than failing the call outright.
-        if !follow && reply_val(&r) == -38 {
-            let mut retry = Message::empty();
-            retry.tag = VFS_STAT;
-            retry.data[0..8].copy_from_slice(&(path_ptr as u64).to_le_bytes());
-            retry.data[8..16].copy_from_slice(&(stat_ptr as u64).to_le_bytes());
-            r = call_port(port, retry);
-        }
-        *src = DevSrc::Port(port);
-        return r;
-    }
+    if let Some(port) = find_mount_port(path) { return stat_mount_call(port, path_ptr, stat_ptr, follow, src); }
 
     err_reply(-2) // ENOENT
 }
@@ -19851,10 +19929,13 @@ impl fscore::serve::Host for FscoreHost {
         src.is_empty() || unsafe { sched::uaccess::copy_raw(dst as *mut u8, src.as_ptr(), src.len()) } == 0
     }
     fn write_stat(&self, ptr: u64, ino: u64, a: &fscore::Attr) {
-        write_stat_full_rdev(ptr as usize, a.mode, a.nlink as u64, a.size, ino, a.uid, a.gid, a.rdev);
-        unsafe { sched::uaccess::copy_raw((ptr as *mut u8).add(64), &a.blocks as *const u64 as *const u8, 8); }
+        // One kernel-side image, one copy out (was four: struct, blocks, times).
+        let mut kb = build_stat_rdev(ptr as usize, a.mode, a.nlink as u64, a.size, ino, a.uid, a.gid, a.rdev);
+        kb[64..72].copy_from_slice(&a.blocks.to_ne_bytes());
         let ts = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
-        write_stat_times(ptr as usize, ts(a.atime_ns), ts(a.mtime_ns), ts(a.ctime_ns));
+        let (at, mt, ct) = (ts(a.atime_ns), ts(a.mtime_ns), ts(a.ctime_ns));
+        for (i, v) in [at.0, at.1, mt.0, mt.1, ct.0, ct.1].iter().enumerate() { kb[72 + i * 8..80 + i * 8].copy_from_slice(&v.to_ne_bytes()); }
+        unsafe { sched::uaccess::copy_raw(ptr as *mut u8, kb.as_ptr(), STAT_SIZE); }
     }
     fn get(&self, src: u64, n: usize) -> Option<Vec<u8>> {
         let mut v = alloc::vec![0u8; n];
@@ -19872,5 +19953,6 @@ impl fscore::serve::Host for FscoreHost {
     fn redirect(&self, walked: &[u8], to: &[u8]) { sched::link_redirect_set(walked, to); }
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
-    fn jailed(&self) -> bool { sched::current_root_arc().map_or(false, |r| r.len() > 1) }
+    fn jailed(&self) -> bool { sched::current_rooted() }
+    fn log(&self, s: &str) { dbg_str(s); }
 }
