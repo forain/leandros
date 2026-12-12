@@ -32,3 +32,13 @@ Before the readahead commit (drop fixes only) / after. L = LeandrOS, A = Linux; 
 * seqread_cold sectors identical before/after; hot rows (open_close, seqread_cached, randread_cached, exec) within
   the run-to-run spread of A.
 Open: f2fs getdents/stat_cold read far more sectors than Linux; f2fs cold random miss costs ~90 us on L.
+
+## f2fs metadata readahead (lane f2fsmra, 2026-12-12)
+In-guest trace (x86_64 KVM, block reads per cold op, `f2fs.mra`=8 fixed): getdents_10k 18 commands / 144 blocks (1152
+sectors, same as Linux, so the 80952 figure above is not reproducible on main 18d515b3); stat_cold 258 commands x 8 blocks
+(16512 sectors, same as Linux). Sector counts match Linux; the gap was the number of sequential miss rounds (about 400 us
+each). The window is now adaptive (`BlockCache::ra_window_meta`): base `f2fs.mra` (8); a first miss landing where the
+previous window ended quadruples it up to `FETCH_MAX` (32), any other miss resets to the base. Fixed mra sweep, stat_cold
+ns/op: mra=1 66 us, 8 52 us, 32 11 us; adaptive: 9.3 us (Linux 14-20 us); getdents 190-390 ns/entry (was 733); sectors
+16512 / 1344. Hot rows unchanged. randread_4k_cold is a data-path miss (pc_fill, one 4 KiB command per miss) and does not
+depend on mra: still open.
