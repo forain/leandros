@@ -167,6 +167,7 @@ pub fn init() {
         // Alias-mounted trees: do_mount's alias path serves them; listed here for /proc/filesystems and fsopen.
         let _ = register(def(n, NODEV, None, None, None));
     }
+    #[cfg(feature = "drv-overlay-fs")]
     let _ = register(def("overlay", NODEV, Some(sc::mount_overlay), Some(sc::umount_overlay), None));
 }
 

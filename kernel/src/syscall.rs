@@ -10576,18 +10576,41 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
     let ports: Vec<u32> = layers.iter().map(|l| l.port).collect();
     let userxattr = o.userxattr || (has_upper && cred.euid != 0);
     let want_ro = c.flags & 1 != 0;
-    let built = match work {
-        Some(w) if !want_ro => overlay_server::OvlFs::new_rw(layers, userxattr, cx, w),
-        _ => overlay_server::OvlFs::new(layers, has_upper, userxattr, cx),
-    };
-    let fs = match built { Ok(f) => f, Err(e) => { return fail(e.neg() as isize) } };
-    let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
     let mp = mount_point_static(c.target_str);
     let ro = !has_upper || c.flags & 1 != 0;
-    let fs2 = fs.clone();
-    match crate::fstype::serve_mount(&ty, None, mp, ro, false, |_port| Ok(fs as alloc::sync::Arc<dyn fscore::Fs>)) {
+    #[cfg(feature = "drv-overlay-fs")]
+    let (ty, built) = {
+        let built = match work {
+            Some(w) if !want_ro => overlay_server::OvlFs::new_rw(layers, userxattr, cx, w),
+            _ => overlay_server::OvlFs::new(layers, has_upper, userxattr, cx),
+        };
+        let fs = match built { Ok(f) => f, Err(e) => { return fail(e.neg() as isize) } };
+        let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
+        (ty, fs)
+    };
+    #[cfg(feature = "drv-overlay-fs")]
+    let fs2 = built.clone();
+    #[cfg(feature = "drv-overlay-fs")]
+    let make = |_port: u32| Ok(built as alloc::sync::Arc<dyn fscore::Fs>);
+    // CONFIG_OVERLAY_FS=m: the layers are staged for the module's get_tree (`kapi_ovl_stage_*`); the module builds the OvlFs.
+    #[cfg(feature = "mod-overlay-fs")]
+    let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
+    #[cfg(feature = "mod-overlay-fs")]
+    let token = ovl_stage_put(layers, if want_ro { None } else { work }, has_upper, userxattr, want_ro, cx);
+    #[cfg(feature = "mod-overlay-fs")]
+    let make = |_port: u32| {
+        let Some(fst) = ty.def().module.clone() else { return Err(-22) };
+        let mut ctx = fscore::FsContext::new("overlay");
+        ctx.params.push((alloc::string::String::from("ovl.stage"), Some(alloc::format!("{}", token))));
+        let r = fst.get_tree(&ctx).map_err(|e| -e.0);
+        ovl_stage_drop(token);
+        r
+    };
+    match crate::fstype::serve_mount(&ty, None, mp, ro, false, make) {
         Ok(port) => {
             // Pages of a file written through the overlay leave the overlay's page cache (it caches by overlay inode).
+            // (=m: the module installs the same hook through `kapi_serve_pc_inval` once the mount is bound.)
+            #[cfg(feature = "drv-overlay-fs")]
             fs2.set_inval(alloc::sync::Arc::new(move |ino, off, len| {
                 if let Some(key) = fscore::fast::key_of_port(port, ino) {
                     mm::pagecache::invalidate_range(key, off / 4096, off.saturating_add(len).saturating_sub(1) / 4096);
@@ -10600,6 +10623,65 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
         }
         Err(e) => { vfs::ovl::unregister(mid); e as isize }
     }
+}
+
+/// A staged `mount -t overlay` for the module: the layers (top first), the workdir layer and the mounter's context.
+#[cfg(feature = "mod-overlay-fs")]
+struct OvlStage { layers: Vec<Option<fscore::stack::Layer>>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx, seen: Vec<usize> }
+#[cfg(feature = "mod-overlay-fs")]
+static OVL_STAGE: spin::Mutex<Vec<(u64, OvlStage)>> = spin::Mutex::new(Vec::new());
+#[cfg(feature = "mod-overlay-fs")]
+static OVL_TOKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+#[cfg(feature = "mod-overlay-fs")]
+fn ovl_stage_put(layers: Vec<fscore::stack::Layer>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx) -> u64 {
+    let t = OVL_TOKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    OVL_STAGE.lock().push((t, OvlStage { layers: layers.into_iter().map(Some).collect(), work, has_upper, userxattr, want_ro, cx, seen: Vec::new() }));
+    t
+}
+#[cfg(feature = "mod-overlay-fs")]
+fn ovl_stage_drop(t: u64) { OVL_STAGE.lock().retain(|e| e.0 != t); }
+
+#[cfg(feature = "mod-overlay-fs")]
+pub(crate) fn ovl_stage_info(t: u64, out: &mut kmod_fs::abi::KOvlStage) -> i32 {
+    let g = OVL_STAGE.lock();
+    let Some((_, st)) = g.iter().find(|e| e.0 == t) else { return -2 };
+    *out = kmod_fs::abi::KOvlStage { size: core::mem::size_of::<kmod_fs::abi::KOvlStage>() as u32, nlayers: st.layers.len() as u32,
+        has_upper: st.has_upper as u32, has_work: st.work.is_some() as u32, userxattr: st.userxattr as u32, want_ro: st.want_ro as u32, cx: st.cx };
+    0
+}
+
+/// The kernel half of a layer handed to the module: the layer's `Arc<dyn Fs>` behind the shim table, its read/notify closures behind a context.
+#[cfg(feature = "mod-overlay-fs")]
+pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) -> i32 {
+    use alloc::boxed::Box;
+    let mut g = OVL_STAGE.lock();
+    let Some((_, st)) = g.iter_mut().find(|e| e.0 == t) else { return -2 };
+    let layer = if (idx as usize) < st.layers.len() { st.layers[idx as usize].take() } else { st.work.take() };
+    let Some(l) = layer else { return -22 };
+    let fs_id = alloc::sync::Arc::as_ptr(&l.fs) as *const () as usize;
+    let first = !st.seen.contains(&fs_id);
+    if first { st.seen.push(fs_id); }
+    let (ops, sb) = if first {
+        (&kmod_fs::shim::OPS as *const kmod_fs::abi::KFsOps, Box::into_raw(Box::new(l.fs.clone())) as usize)
+    } else { (&kmod_fs::shim::OPS as *const kmod_fs::abi::KFsOps, 0) };
+    let root = l.root.0;
+    let port = l.port;
+    let ctx = Box::into_raw(Box::new(l)) as usize;
+    extern "C" fn rd(ctx: usize, ino: u64, off: u64, dst: *mut u8, len: usize) -> i64 {
+        let l = unsafe { &*(ctx as *const fscore::stack::Layer) };
+        match l.read_at(fscore::Ino(ino), off, dst, len) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
+    }
+    extern "C" fn nt(ctx: usize, ino: u64, name: *const u8, nlen: usize, has: u32) {
+        let l = unsafe { &*(ctx as *const fscore::stack::Layer) };
+        if let Some(f) = &l.notify {
+            if has != 0 { let n: &[u8] = if nlen == 0 { &[] } else { unsafe { core::slice::from_raw_parts(name, nlen) } }; f(ino, Some(n)) } else { f(ino, None) }
+        }
+    }
+    extern "C" fn rel(ctx: usize) { drop(unsafe { alloc::boxed::Box::from_raw(ctx as *mut fscore::stack::Layer) }); }
+    *out = kmod_fs::abi::KLayer { size: core::mem::size_of::<kmod_fs::abi::KLayer>() as u32, port, ops, sb, fs_id, root, ctx,
+        read: Some(rd), notify: Some(nt), release: Some(rel) };
+    0
 }
 
 pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {

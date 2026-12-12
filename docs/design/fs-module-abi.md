@@ -227,3 +227,26 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
 * `fusetest` and `fusemini` `mknod` the 10:229 node when it is missing (`EEXIST` under `=y`).
 * Not done: `/dev/fuse` is not created before the first load (a static `mknod` in the image or a udev-like rule would be needed for tools that
   open it without `mknod`); FuseFast-vs-ServeFast perf A/B (perfab has no FUSE row); `fuseblk`.
+## Overlay as a module (lane ovlmod, step 8 of fskmod-plan)
+
+`OVERLAY_FS` is a tristate (default y). `=y` registers the `overlay` type in `fstype::init` (`drv-overlay-fs`); `=m` (`mod-overlay-fs`) builds
+`modules/overlay` (slots 460-463, alias `fs overlay`, `configs/ovlmod.config`) and leaves the type unregistered until `mount -t overlay` /
+`fsopen("overlay")` autoloads it. The module is the unchanged `servers/overlay` crate.
+
+Overlay stacks other mounts, so the kernel keeps what needs the VFS: `syscall::mount_overlay` parses the options (`overlay_server::parse_opts`,
+the one overlay-server symbol the kernel always links), resolves every layer path, registers the mounter credential and `vfs::ovl::VfsFs`
+adapter, and pins the layer ports. For `=m` it then **stages** the resolved layers (`OVL_STAGE`, token = the `ovl.stage=N` parameter of the
+`FsContext`) and calls the module type's `get_tree` through `ModType`. Three kapis carry the stage:
+
+* `kapi_ovl_stage_info(token, &KOvlStage)`: layer count, has_upper/has_work/userxattr/want_ro and the mounter `Cx`.
+* `kapi_ovl_stage_layer(token, idx, &KLayer)`: takes layer `idx` once (`idx >= nlayers` = the workdir layer). A `KLayer` is the **reverse** of
+  a module superblock: the kernel's `Arc<dyn Fs>` of the layer is boxed behind the same `kmod_fs::shim::OPS` table a module would export, so the
+  module wraps it in the existing `ModFs` adapter and gets an `Arc<dyn Fs>` back. `fs_id` identifies the underlying object (`sb` = 0 repeats an
+  earlier layer's file system), which keeps `Arc::ptr_eq` (samefs, work-on-upper check) true. The layer's page-cache `read` and dentry `notify`
+  closures cross as `extern "C"` callbacks plus a `release(ctx)`.
+* `kapi_serve_pc_inval(sb, ino, off, len)`: the overlay's own page-cache invalidation (`OvlFs::set_inval_sb`, armed in `bind_kernel_serve`).
+
+`umount_overlay` and the `OVL_MOUNTS` port pins stay in the kernel; `rmmod overlay` is EBUSY while any overlay is mounted (the module's
+superblock count, like xfs/fuse). Suite `ovlmod` (`ovlmodtest.py`, private `OVERLAY_FS=m` kernel): no overlay at boot, autoload on mount,
+copy-up/create/whiteout through the module, EBUSY while mounted, whole `/bin/ovltest`, reload x3, 100x mount/umount against an rmmod loop,
+`modules.blacklist=overlay`. Farm: `RG_KCFG=ovlmod regress3.sh <ref> x86_64 --suite ovlmod --suite ovl`.
