@@ -31,7 +31,7 @@ Before the readahead commit (drop fixes only) / after. L = LeandrOS, A = Linux; 
   ns/op L 94-224 us vs A 14-92 us: the gap is the miss latency (one NVMe read per 4 KiB), not a surviving cache.
 * seqread_cold sectors identical before/after; hot rows (open_close, seqread_cached, randread_cached, exec) within
   the run-to-run spread of A.
-Open: f2fs getdents/stat_cold read far more sectors than Linux; f2fs cold random miss: see "f2fs randread_4k_cold" below (no L-specific overhead).
+Open: f2fs random reads over-read ~4x the sectors of Linux (every random miss fills a 64 KiB fault-sized window; Linux shrinks readahead for random access). Per-miss cost is at parity: see "f2fs randread_4k_cold" below.
 
 ## f2fs metadata readahead (lane f2fsmra, 2026-12-12)
 In-guest trace (x86_64 KVM, block reads per cold op, `f2fs.mra`=8 fixed): getdents_10k 18 commands / 144 blocks (1152
