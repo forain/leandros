@@ -20,6 +20,10 @@ use crate::serve::{Host, Serve};
 static VFAST_GEN: AtomicU64 = AtomicU64::new(1);
 static MODE: AtomicU8 = AtomicU8::new(0);
 static MISMATCH: AtomicU64 = AtomicU64::new(0);
+/// Fills and fills of a definitive negative (slow path), peeks that found no path-cache entry (hit path): diagnostics.
+pub static NOTES: AtomicU64 = AtomicU64::new(0);
+pub static NOTES_NEG: AtomicU64 = AtomicU64::new(0);
+pub static PEEK_NOPC: AtomicU64 = AtomicU64::new(0);
 
 #[inline] pub fn mode() -> u8 { MODE.load(Relaxed) }
 pub fn set_mode(m: u8) { MODE.store(m.min(2), Relaxed); }
@@ -61,6 +65,7 @@ mod tab {
     /// `g0` is the generation read before the slow path routed.
     pub fn note(ns: &[u8], g0: u64, port: u32, serve: *const Serve, rel: &[u8], dev: u64, neg_def: bool) {
         if mode() == 0 || ns.len() > NS_MAX || rel.is_empty() || rel.len() > REL_MAX || g0 != gen() { return; }
+        NOTES.fetch_add(1, Relaxed); if neg_def { NOTES_NEG.fetch_add(1, Relaxed); }
         let c = cpu();
         if !take(c) { return; }
         let tab = unsafe { &mut *c.e.get() };
@@ -123,3 +128,5 @@ pub fn purge_port(_port: u32) {}
 /// (mode, hits, misses, verify mismatches) for `/proc/lockstat`.
 #[cfg(feature = "kernel")]
 pub fn stats() -> (u8, u64, u64, u64) { let (h, m) = counts(); (mode(), h, m, MISMATCH.load(Relaxed)) }
+/// (fills, negative fills, peeks without a path-cache entry).
+pub fn dbg() -> (u64, u64, u64) { (NOTES.load(Relaxed), NOTES_NEG.load(Relaxed), PEEK_NOPC.load(Relaxed)) }

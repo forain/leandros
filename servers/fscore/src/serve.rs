@@ -658,12 +658,15 @@ impl Serve {
             if cur.v.attr.attributes & ATTR_GATED != 0 { return None; }
            
             let was_clean = clean;
+            // `lookup_child_l` builds the credential for the filesystem call even when a cached dentry answers; what
+            // matters for a negative fill is whether the directory permission checks above needed it.
+            let built0 = lc.is_built();
             let mut node = match self.lookup_child_l(host, cur.ino, cp, lc, &mut clean) {
                 Ok(n) => n,
                 Err(e) => {
                     // A path that ends in a never-expiring negative dentry below directories every caller may search:
                     // kept in the per-CPU path cache (stat of a missing name, create probes).
-                    if e == ENOENT && next.is_none() && was_clean && !lc.is_built() && !self.noperm {
+                    if e == ENOENT && next.is_none() && was_clean && !built0 && !self.noperm {
                         if let Some((cg, ep)) = fill {
                             if self.dexp_forever(cur.ino, cp) {
                                 let z = Node { ino: PC_NEG, v: IView { attr: cur.v.attr, gen: cur.v.attr.gen, acl: None } };
@@ -1160,7 +1163,7 @@ impl Serve {
     pub fn stat_peek(&self, host: &dyn Host, rel: &[u8], out: u64) -> Option<i64> {
         if PCACHE.load(Relaxed) != 1 || self.owner_gate.load(SeqCst) != 0 || !self.is_direct() || host.jailed() { return None; }
         if rel.is_empty() || rel.len() > LC_NAME || (rel.len() > 1 && rel.last() == Some(&b'/')) { return None; }
-        let n = self.lc_get(PC_KEY, rel)?;
+        let Some(n) = self.lc_get(PC_KEY, rel) else { crate::vfast::PEEK_NOPC.fetch_add(1, Relaxed); return None; };
         if n.ino == PC_NEG { return Some(ENOENT.neg()); }
         host.write_stat(out, n.ino, &n.v.attr);
         Some(0)

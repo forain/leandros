@@ -7928,7 +7928,8 @@ fn gen_lockstat() -> Option<VnodeKind> {
     // CPU look atomic for good, so every wait on it spun).
     {
         let (m, h, mi, mm) = fscore::vfast::stats();
-        let _ = writeln!(s, "vfast mode {} hit {} miss {} mismatch {}", m, h, mi, mm);
+        let (nf, nn, np) = fscore::vfast::dbg();
+        let _ = writeln!(s, "vfast mode {} hit {} miss {} mismatch {} fills {} neg_fills {} peek_nopc {}", m, h, mi, mm, nf, nn, np);
     }
     let _ = writeln!(s, "spin_held {} {} {}", sched::spinheld::held_total(),
                      sched::spinheld::switch_violations(), sched::irqctx::sleep_violations());
