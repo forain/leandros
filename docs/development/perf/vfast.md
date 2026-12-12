@@ -19,8 +19,8 @@ does), so attribute changes need no new invalidation rule.
 `VFAST_GEN` (fscore::vfast::bump) is bumped after every writer of a routing input: `Registry::publish` (mount, umount,
 remount, rename, set_flags, claim), `Serve::{register,unregister,set_prefix,set_ro,set_owner_only,set_direct}`, the alias
 table and self binds (`mnt::{add,remove,set_flags}` through the ACTIVE/SELF_N stores), pivot_root (`OLD_ROOT_SET`), initrd base,
-nested tmpfs mount count, devtmpfs coming on. An entry is usable only with `gen == VFAST_GEN`. `serve::unregister` bumps,
-then `vfast::purge_port` takes every CPU's busy flag in turn, so no hit is still using the `Serve` when it goes. A hit holds
+nested tmpfs mount count, devtmpfs coming on. An entry is usable only with `gen == VFAST_GEN`. `serve::unregister` removes the Serve from the registry first, bumps,
+then `vfast::purge_port` (bounded spin, then scheduler yield) takes every CPU's busy flag in turn, so no hit is still using the `Serve` when it goes. A hit holds
 its CPU's busy flag across `stat_peek` (kernel buffer only, no fault, no block).
 
 ## Knob
@@ -30,6 +30,13 @@ general (message) path, the two return values and all stat bytes are compared; a
 repeats and no routing input changed meanwhile (another task may change the tree between the two calls). Counters in
 `/proc/lockstat`: `vfast mode M hit H miss X mismatch N fills F neg_fills G peek_nopc P`. The first mismatch logs
 `[vfast] MISMATCH <path>` on the serial console.
+
+Limits of mode 2: the reference answer is the general path (`vfs::op::stat` -> `Serve::stat_direct`), which uses the SAME per-CPU
+path cache (`lc_get(PC_KEY)`) as the hit. Mode 2 therefore verifies routing (port, relative path, `st_dev`, ENOENT-definitive,
+gates) and not the file state held by the path cache; stale attributes there would pass both ways. The vfstest cases
+(`vfast_*`) cover the file-state side.
+
+Mode 0 costs one `mode()` load in `stat_fast` and `vfs::op::stat` (no `rel_of`, no fill, no generation read).
 
 ## Found on the way
 

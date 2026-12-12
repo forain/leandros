@@ -68,6 +68,8 @@ mod tab {
         NOTES.fetch_add(1, Relaxed); if neg_def { NOTES_NEG.fetch_add(1, Relaxed); }
         let c = cpu();
         if !take(c) { return; }
+        // A bump (unregister) between the first check and the busy flag: the purge may already have passed this CPU.
+        if g0 != gen() { c.busy.store(false, Release); return; }
         let tab = unsafe { &mut *c.e.get() };
         let h = hash(ns);
         let base = (h as usize % (WAYS / 2)) * 2;
@@ -106,10 +108,22 @@ mod tab {
         res
     }
 
+    #[inline] fn relax() {
+        #[cfg(feature = "kstore")]
+        sched::yield_now("vfast purge");
+        #[cfg(not(feature = "kstore"))]
+        core::hint::spin_loop();
+    }
+
     /// Drop every entry of `port` and wait out the hits that may be using its Serve.
     pub fn purge_port(port: u32) {
         for c in TAB.iter() {
-            while !take(c) { core::hint::spin_loop(); }
+            let mut n = 0u32;
+            while !take(c) {
+                n += 1;
+                // The holder may be preempted: give the CPU away after a short spin.
+                if n < 200 { core::hint::spin_loop(); } else { relax(); }
+            }
             let tab = unsafe { &mut *c.e.get() };
             for e in tab.iter_mut() { if e.used && e.port == port { e.used = false; e.serve = core::ptr::null(); } }
             c.busy.store(false, Release);

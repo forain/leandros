@@ -4812,8 +4812,8 @@ pub struct FramebufferInfo {
 
 pub fn set_initrd(base: usize, size: usize) {
     INITRD_BASE.store(base, atomic::Ordering::SeqCst);
-    fscore::vfast::bump();
     INITRD_SIZE.store(size, atomic::Ordering::SeqCst);
+    fscore::vfast::bump();
 }
 
 pub fn set_framebuffer(base: u64, width: u32, height: u32, pitch: u32) {
@@ -20055,13 +20055,24 @@ pub mod op {
         if path.starts_with(b"/dev") || is_tmp_path(path) || !reaches_mount_table(path) { return StatRes::Slow; }
         let Some(rt) = reg().route_port(path) else { return StatRes::Slow };
         let pid = sched::current_pid();
+        let on = fscore::vfast::mode() != 0;
         let Some(Some((v, sp, rl))) = fscore::serve::with_direct(rt.port, |sv| {
-            sv.stat_direct(&FSCORE_HOST, path, follow, pid, out as u64).map(|v| (v, sv as *const fscore::serve::Serve, sv.rel_of(path)))
+            sv.stat_direct(&FSCORE_HOST, path, follow, pid, out as u64)
+                .map(|v| (v, sv as *const fscore::serve::Serve, if on { sv.rel_of(path) } else { &path[..0] }))
         }) else {
             return StatRes::Slow;
         };
-        // A mount port's definitive refusal (stat_common's rule); everything else re-walks on the chain.
         let under = |d: &[u8]| path.starts_with(d) && (path.len() == d.len() || path[d.len()] == b'/');
+        if !on {
+            if v >= 0 {
+                unsafe { sched::uaccess::copy_raw(out as *mut u8, &rt.dev as *const u64 as *const u8, 8); }
+                if mnt::orphans_any() { orphan_nlink_adjust(path, out); }
+                return StatRes::Done(0);
+            }
+            if matches!(v, -2 | -20 | -13) && rt.plen > 1 && !(under(b"/proc") || under(b"/sys") || under(b"/dev")) { return StatRes::Done(v as isize); }
+            return StatRes::Slow;
+        }
+        // A mount port's definitive refusal (stat_common's rule); everything else re-walks on the chain.
         let neg_def = rt.plen > 1 && !(under(b"/proc") || under(b"/sys") || under(b"/dev"));
         if v >= 0 {
             unsafe { sched::uaccess::copy_raw(out as *mut u8, &rt.dev as *const u64 as *const u8, 8); }

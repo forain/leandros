@@ -1133,6 +1133,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_pathsem_on(b"/home/.vfstest", b"pathsem_f2fs\0") { failures += 1; }
     if !test_vfast_on(b"/tmp", b"vfast_tmpfs\0") { failures += 1; }
     if !test_vfast_on(b"/home/.vfstest", b"vfast_f2fs\0") { failures += 1; }
+    if !test_vfast_perm(b"/tmp", b"vfast_perm_tmpfs\0") { failures += 1; }
+    if !test_vfast_perm(b"/home/.vfstest", b"vfast_perm_f2fs\0") { failures += 1; }
     if !test_vfast_storm(b"/home/.vfstest", b"vfast_storm_f2fs\0") { failures += 1; }
     if !test_vfast_storm(b"/mnt", b"vfast_storm_mnt\0") { failures += 1; }
     if !test_rename() { failures += 1; }
@@ -4441,6 +4443,38 @@ unsafe fn ps_fail(tag: &[u8], what: &[u8], got: isize) {
     while k > 0 { k -= 1; l[n] = d[k]; n += 1; }
     l[n] = b'\n'; n += 1;
     write(STDOUT_FILENO, l.as_ptr(), n);
+}
+
+/// A missing name below a directory only root can search: root's stats fill the (negative) memo, the unprivileged
+/// caller must still get EACCES, not the cached ENOENT.
+unsafe fn test_vfast_perm(root: &[u8], name: &[u8]) -> bool {
+    let mut ok = true;
+    let mut b = [[0u8; 128]; 2];
+    let mut st = [0u8; 256];
+    let mut r0 = [0u8; 96];
+    let mut n = 0;
+    for &c in root { r0[n] = c; n += 1; }
+    for &c in b"/vfp" { r0[n] = c; n += 1; }
+    let base = &r0[..n];
+    let dir = ps_p(&mut b[0], base, b"");
+    let x = ps_p(&mut b[1], base, b"/x");
+    rmdir(dir as *const u8);
+    if mkdir(dir as *const u8, 0o700) < 0 { return report(name, false); }
+    for round in 0..6 { if ps_stat(x, 0, &mut st) != -2 { ok = false; ps_fail(b"perm", b"root sees ENOENT", round); } }
+    let pid = fork();
+    if pid < 0 { rmdir(dir as *const u8); return report(name, false); }
+    if pid == 0 {
+        if setuid(1000) != 0 { exit(2); }
+        let mut st = [0u8; 256];
+        let mut bad = 0;
+        for _ in 0..6 { if ps_stat(x, 0, &mut st) != -13 { bad += 1; } }
+        exit(if bad == 0 { 0 } else { 1 });
+    }
+    let mut stt = -1i32;
+    wait4(pid, &mut stt as *mut i32, 0, core::ptr::null_mut());
+    if stt != 0 { ok = false; ps_fail(b"perm", b"uid 1000 did not get EACCES", stt as isize); }
+    rmdir(dir as *const u8);
+    report(name, ok)
 }
 
 /// Mount / umount storm: a child stats `<root>/vfm/x` in a loop while the parent mounts a tmpfs over `<root>/vfm`

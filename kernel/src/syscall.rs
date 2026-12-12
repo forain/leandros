@@ -11719,8 +11719,9 @@ fn stat_fast(dirfd: usize, path_ptr: usize, statbuf: usize, follow: bool, stash:
     // The namespace path through the ns-0 alias mounts (a tmpfs mount is one: its backing is the hidden instance).
     // The mount flags `from_ns` records for a later open (callctx) change nothing for a stat, and the /proc hops of
     // `backing_walk_ns0` need a /proc name, which was turned away above and is again below.
-    let g0 = fscore::vfast::gen();
-    match fscore::vfast::mode() {
+    let vmode = fscore::vfast::mode();
+    let g0 = if vmode == 0 { 0 } else { fscore::vfast::gen() };
+    match vmode {
         0 => {}
         1 => { if let Some(r) = vfs::op::vfast_stat(ns, statbuf) { return Some(r); } }
         _ => {

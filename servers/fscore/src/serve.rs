@@ -353,7 +353,7 @@ impl Serve {
 
     #[inline] pub fn is_ro(&self) -> bool { self.ro.load(Relaxed) }
     /// remount ro<->rw: cached attributes and entries are dropped with the flip.
-    pub fn set_ro(&self, ro: bool) { crate::vfast::bump(); self.ro.store(ro, SeqCst); self.bump_ns_gen(); self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst); }
+    pub fn set_ro(&self, ro: bool) { self.ro.store(ro, SeqCst); crate::vfast::bump(); self.bump_ns_gen(); self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst); }
     /// The mount prefix paths are sent with (rewritten to "/" by pivot_root of the root volume).
     #[inline] pub fn pfx(&self) -> &'static str { unsafe { *self.prefix.load(core::sync::atomic::Ordering::Acquire) } }
     /// The volume's prefix changed (pivot_root): cached entries are volume facts, but walks differ.
@@ -669,7 +669,7 @@ impl Serve {
             // `lookup_child_l` builds the credential for the filesystem call even when a cached dentry answers; what
             // matters for a negative fill is whether the directory permission checks above needed it.
             // (Only with vfs.fast on: the default keeps the old rule, which never filled a negative.)
-            let built0 = lc.is_built() && crate::vfast::mode() == 0;
+            let built0 = lc.is_built() || crate::vfast::mode() == 0;
             let mut node = match self.lookup_child_l(host, cur.ino, cp, lc, &mut clean) {
                 Ok(n) => n,
                 Err(e) => {
@@ -1497,11 +1497,14 @@ static SERVES: spin::RwLock<Vec<(u32, Arc<Serve>)>> = spin::RwLock::new(Vec::new
 
 pub fn register(port: u32, s: Arc<Serve>) {
     let mut g = SERVES.write();
-    g.retain(|e| e.0 != port);
+    // The replaced entry leaves the registry first; its Arc lives until the memo is purged.
+    let old: Vec<(u32, Arc<Serve>)> = { let mut o = Vec::new(); let mut i = 0; while i < g.len() { if g[i].0 == port { o.push(g.remove(i)); } else { i += 1; } } o };
     s.port.store(port, Relaxed);
     g.push((port, s));
     drop(g);
     crate::vfast::bump();
+    if !old.is_empty() { crate::vfast::purge_port(port); }
+    drop(old);
 }
 /// Global drop_caches bit 2: every mounted filesystem forgets its private metadata caches.
 pub fn drop_block_caches() {
@@ -1509,10 +1512,12 @@ pub fn drop_block_caches() {
     for s in v { s.fs.drop_block_caches(); }
 }
 pub fn unregister(port: u32) {
-    // Dead before the Serve can be dropped: entries die with the generation, in-flight hits are waited out.
+    // Out of the registry first (no new note can reach it), then the generation, then the memo purge waits out the
+    // hits in flight; the last Arc drops only after that.
+    let old: Vec<(u32, Arc<Serve>)> = { let mut g = SERVES.write(); let mut o = Vec::new(); let mut i = 0; while i < g.len() { if g[i].0 == port { o.push(g.remove(i)); } else { i += 1; } } o };
     crate::vfast::bump();
     crate::vfast::purge_port(port);
-    SERVES.write().retain(|e| e.0 != port);
+    drop(old);
 }
 /// Every registered mount's `Serve` (periodic write-back walks them).
 pub fn all() -> Vec<Arc<Serve>> { SERVES.read().iter().map(|e| e.1.clone()).collect() }
