@@ -134,6 +134,7 @@ fn drop_name(ms: &mut MountState, ino: u32, iblkaddr: u32) {
 
 /// Entry creation shared by create/mkdir/mknod/symlink. Returns the new inode.
 fn mk_node(ms: &mut MountState, parent: u32, name: &[u8], node: &NewNode<'_>, mode: u32) -> R<u32> {
+    if matches!(node, NewNode::Tmpfile) { return Err(X_EOPNOTSUPP); }
     if name.is_empty() { return Err(X_EEXIST); }
     if name.len() > NAME_MAX { return Err(X_ENAMETOOLONG); }
     if !is_dir_ino(ms, parent) { return Err(X_ENOTDIR); }

@@ -3382,7 +3382,12 @@ fn tmpfs_opts(root: &[u8]) -> &'static [u8] {
 
 /// (port, matched prefix length) of the fscore mount a backing `path` lies on (stacking file systems resolve their layers
 /// through it); None for a path served by no port.
-pub fn route_port_of(path: &[u8]) -> Option<(u32, usize)> { reg().route_port(path).map(|r| (r.port, r.plen)) }
+pub fn route_port_of(path: &[u8]) -> Option<(u32, usize)> {
+    // The built-in tmpfs roots (/tmp, /dev/shm, /run...) are the VFS pool, not part of whichever fscore mount the
+    // registry's longest prefix is (the f2fs root): stacking layers there go through the generic path adapter.
+    if is_tmp_path(path) { return None; }
+    reg().route_port(path).map(|r| (r.port, r.plen))
+}
 
 /// Longest-prefix mount server for `path`: a snapshot read, no lock.
 fn find_mount_port(path: &[u8]) -> Option<u32> {

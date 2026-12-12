@@ -1104,7 +1104,7 @@ impl Serve {
                 let (ino, mut path) = match self.files.lock().get(a(0) as usize).and_then(|f| f.as_ref()) {
                     Some(f) => (f.ino, f.path.clone()), None => return er(EBADF),
                 };
-                if let Ok(v) = self.iview(host, ino, None, None) { if v.attr.nlink == 0 { path.extend_from_slice(b" (deleted)"); } }
+                if let Ok(v) = self.iview(host, ino, None, None) { if v.attr.nlink == 0 && !path.ends_with(b" (deleted)") { path.extend_from_slice(b" (deleted)"); } }
                 let k = path.len().min(a(2) as usize);
                 if !host.put(a(1), &path[..k]) { return er(Errno(14)); }
                 reply(k as i64)
