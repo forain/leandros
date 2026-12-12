@@ -149,9 +149,9 @@ unsafe fn ns_rd(b: usize, idx: usize) -> u32 {
     use core::sync::atomic::Ordering::Relaxed;
     let a = b + (idx << REG_SHIFT.load(Relaxed));
     match ACCESS_BYTES.load(Relaxed) {
-        4 => core::ptr::read_volatile(a as *const u32),
-        2 => core::ptr::read_volatile(a as *const u16) as u32,
-        _ => core::ptr::read_volatile(a as *const u8) as u32,
+        4 => leandros_lib::mmio::read(a as *const u32),
+        2 => leandros_lib::mmio::read(a as *const u16) as u32,
+        _ => leandros_lib::mmio::read(a as *const u8) as u32,
     }
 }
 
@@ -160,9 +160,9 @@ unsafe fn ns_wr(b: usize, idx: usize, v: u32) {
     use core::sync::atomic::Ordering::Relaxed;
     let a = b + (idx << REG_SHIFT.load(Relaxed));
     match ACCESS_BYTES.load(Relaxed) {
-        4 => core::ptr::write_volatile(a as *mut u32, v),
-        2 => core::ptr::write_volatile(a as *mut u16, v as u16),
-        _ => core::ptr::write_volatile(a as *mut u8, v as u8),
+        4 => leandros_lib::mmio::write(a as *mut u32, v),
+        2 => leandros_lib::mmio::write(a as *mut u16, v as u16),
+        _ => leandros_lib::mmio::write(a as *mut u8, v as u8),
     }
 }
 
