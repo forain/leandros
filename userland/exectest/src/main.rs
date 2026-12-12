@@ -429,8 +429,8 @@ unsafe fn test_tmpfs_image() -> bool {
     // Twice: the second run maps the object the first one promoted.
     for step in 3..5u8 {
         let argv: [*const u8; 4] = [path.as_ptr(), b"--tmpimg\0".as_ptr(), path.as_ptr(), core::ptr::null()];
-        let Some(r) = run(path, &argv) else { unlink(path); return fail_at(name, step); };
-        if !(wifexited(r.status) && wexitstatus(r.status) == 0) { unlink(path); return fail_at(name, step + 10); }
+        let Some(r) = run(path, &argv) else { unlink(path.as_ptr()); return fail_at(name, step); };
+        if !(wifexited(r.status) && wexitstatus(r.status) == 0) { unlink(path.as_ptr()); return fail_at(name, step + 10); }
         if step == 3 {
             // the stage unlinked it: put it back for the second run
             let src = open(b"/bin/exectest\0".as_ptr(), O_RDONLY);
@@ -444,7 +444,7 @@ unsafe fn test_tmpfs_image() -> bool {
             close(src); close(dst);
         }
     }
-    unlink(path);
+    unlink(path.as_ptr());
     report(name, true)
 }
 
