@@ -95,6 +95,19 @@ impl Spec {
     pub fn with_mode(mut self, mode: u32) -> Spec { self.mode = mode; self }
 }
 
+/// One listed child of a provider directory (see [`DirProvider::dir_ents`]).
+pub struct DirEnt {
+    /// Cursor of the entry after this one.
+    pub next: u64,
+    pub name: alloc::borrow::Cow<'static, [u8]>,
+    /// None: the child is already interned with this same `tok` and the provider says it is unchanged (no spec is built).
+    pub spec: Option<Spec>,
+    /// Identity token (see [`DirProvider::token`]).
+    pub tok: u64,
+    /// Wanted inode number (see [`DirProvider::ino_of`]); 0 when the child is already interned or the tree may allocate.
+    pub ino: u64,
+}
+
 /// Children of a directory that a registry owns. Callbacks must not re-enter the `Synth`.
 pub trait DirProvider: Send + Sync {
     /// The child called `name`, or None.
@@ -120,6 +133,26 @@ pub trait DirProvider: Send + Sync {
     fn entries_from(&self, mut cursor: u64, max: usize, out: &mut Vec<(u64, Vec<u8>, Spec)>) {
         while out.len() < max { match self.entry_from(cursor) { Some(e) => { cursor = e.0; out.push(e); } None => break } }
     }
+    /// Liveness, token and owner of the child directory `name` in one call: true when the interned node (token `tok`, owner
+    /// `uid:gid`) is exactly what `lookup` would build again, so a revalidation may skip `lookup`. None (default): unknown.
+    fn fresh(&self, _name: &[u8], _tok: u64, _uid: u32, _gid: u32) -> Option<bool> { None }
+    /// True when the directory lists the same names in the same order for as long as it lives (cursor = position): a complete
+    /// listing is cached with the node and replayed without asking the provider again.
+    fn static_listing(&self) -> bool { false }
+    /// Batched listing: up to `max` entries from `cursor` with their token and wanted inode number, so a registry computes
+    /// per-member facts once per batch (one task-table snapshot) instead of once per entry. `known(name)` is the token of the
+    /// live interned child `name` (None: not interned or retired): a provider may answer `spec: None` for a child whose token
+    /// is unchanged, and has no need of `ino` for a known one. The default loops over [`DirProvider::entries_from`].
+    fn dir_ents(&self, cursor: u64, max: usize, known: &dyn Fn(&[u8]) -> Option<u64>, out: &mut Vec<DirEnt>) {
+        let mut batch: Vec<(u64, Vec<u8>, Spec)> = Vec::new();
+        self.entries_from(cursor, max, &mut batch);
+        for (next, name, spec) in batch {
+            let k = known(&name);
+            let ino = if k.is_some() { 0 } else { self.ino_of(&name) };
+            let tok = self.token(&name);
+            out.push(DirEnt { next, name: alloc::borrow::Cow::Owned(name), spec: Some(spec), tok, ino });
+        }
+    }
 }
 
 struct Kids {
@@ -128,9 +161,12 @@ struct Kids {
     next_seq: u64,
     ndirs: u32,
     dyn_ids: BTreeMap<Vec<u8>, u64>,
+    /// Full listing of a provider with a static child set ([`DirProvider::static_listing`]), cached after one complete pass:
+    /// (name, inode, kind) in cursor order. Dropped when the directory is renewed or retired.
+    listing: Option<Arc<Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind)>>>,
 }
 impl Kids {
-    fn new() -> Kids { Kids { by_name: BTreeMap::new(), by_seq: BTreeMap::new(), next_seq: 1, ndirs: 0, dyn_ids: BTreeMap::new() } }
+    fn new() -> Kids { Kids { by_name: BTreeMap::new(), by_seq: BTreeMap::new(), next_seq: 1, ndirs: 0, dyn_ids: BTreeMap::new(), listing: None } }
 }
 
 struct Node {
@@ -421,6 +457,7 @@ impl Synth {
         if let Some(ino) = st.nodes.get(&dir).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(name)).copied() {
             let renewed = is_dir && st.nodes.get(&ino).map_or(false, |n| n.tok != tok && !n.dead);
             if renewed { Self::retire_dyn(st, ino); }
+            if let Some(k) = st.nodes.get_mut(&ino).and_then(|n| n.kids.as_mut()) { if renewed || !is_dir { k.listing = None; } }
             if let Some(n) = st.nodes.get_mut(&ino) {
                 n.tok = tok;
                 n.dead = false;
@@ -444,17 +481,18 @@ impl Synth {
     fn revalidate_ev(&self, ino: u64, _forget: bool) -> R<()> {
         // Names are short: copied to the stack for the common cheap check, to the heap only when the spec must be rebuilt.
         let mut nb = [0u8; 32];
-        let (parent, name, p, otok, plain) = {
+        let (parent, name, p, otok, plain, is_dir, ouid, ogid) = {
             let st = self.st.lock();
             let n = st.nodes.get(&ino).ok_or(ESTALE)?;
             if !n.dynamic { return Ok(()); }
-            let plain = n.spec.gate.is_none() && !n.dead && !matches!(n.spec.kind, Kind::Dir(_)) && n.name.len() <= nb.len();
+            let plain = n.spec.gate.is_none() && !n.dead && n.name.len() <= nb.len();
             if plain { nb[..n.name.len()].copy_from_slice(&n.name); }
-            (n.parent, if plain { Vec::new() } else { n.name.clone() }, Self::provider(&st, n.parent), n.tok, if plain { n.name.len() } else { 0 })
+            (n.parent, if plain { Vec::new() } else { n.name.clone() }, Self::provider(&st, n.parent), n.tok, if plain { n.name.len() } else { 0 }, matches!(n.spec.kind, Kind::Dir(_)), n.spec.uid, n.spec.gid)
         };
         let p = p.ok_or(ESTALE)?;
         let name = if plain != 0 {
-            if p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok { return Ok(()); }
+            if is_dir { if p.fresh(&nb[..plain], otok, ouid, ogid) == Some(true) { return Ok(()); } }
+            else if p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok { return Ok(()); }
             nb[..plain].to_vec()
         } else { name };
         match p.lookup(&name) {
@@ -474,6 +512,7 @@ impl Synth {
         while let Some(i) = stack.pop() {
             if let Some(n) = st.nodes.get_mut(&i) {
                 if !n.dead { n.gen += 1; n.dead = true; }
+                if let Some(k) = n.kids.as_mut() { k.listing = None; }
                 if let Some(k) = &n.kids { stack.extend(k.dyn_ids.values().copied()); }
             }
         }
@@ -595,24 +634,58 @@ impl InodeOps for Synth {
         }
         let p = match Self::provider(&self.st.lock(), dir.0) { Some(p) => p, None => return Ok(()) };
         let mut cur = cookie.saturating_sub(DYN_COOKIE);
-        let mut batch: Vec<(u64, Vec<u8>, Spec)> = Vec::new();
+        let stat = p.static_listing();
+        if stat {
+            // A complete listing cached with the node: replayed with no provider call (the revalidation above already
+            // proved the directory is alive and the same object).
+            let l = { let st = self.st.lock(); st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.listing.clone()) };
+            if let Some(l) = l {
+                let st = self.st.lock();
+                for (i, (name, ino, kind)) in l.iter().enumerate().skip(cur as usize) {
+                    let c = DYN_COOKIE + i as u64 + 1;
+                    if plus {
+                        let e = self.entry_of(&st, *ino)?;
+                        if !sink.push(name, Ino(*ino), DirKind::from_mode(e.attr.mode), c, Some(e)) { return Ok(()); }
+                    } else if !sink.push(name, Ino(*ino), *kind, c, None) { return Ok(()); }
+                }
+                return Ok(());
+            }
+        }
+        let mut acc: Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind)> = Vec::new();
+        let mut record = stat && cur == 0;
+        let mut batch: Vec<DirEnt> = Vec::new();
         loop {
             batch.clear();
-            p.entries_from(cur, 64, &mut batch);
+            {
+                let st = self.st.lock();
+                let kids = st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref());
+                let known = |name: &[u8]| -> Option<u64> {
+                    let ino = *kids?.dyn_ids.get(name)?;
+                    let n = st.nodes.get(&ino)?;
+                    if n.dead { None } else { Some(n.tok) }
+                };
+                p.dir_ents(cur, 64, &known, &mut batch);
+            }
             if batch.is_empty() { break; }
-            // The wanted inode number only matters for a name not interned yet: skip its path hash for the known ones.
-            let known: Vec<bool> = { let st = self.st.lock(); batch.iter().map(|(_, name, _)| st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).map_or(false, |k| k.dyn_ids.contains_key(name.as_slice()))).collect() };
-            let metas: Vec<(u64, u64)> = batch.iter().zip(known).map(|((_, name, _), k)| (p.token(name), if k { 0 } else { p.ino_of(name) })).collect();
             let mut st = self.st.lock();
             if !st.nodes.contains_key(&dir.0) { return Err(ESTALE); }
-            for ((next, name, spec), (tok, want)) in batch.drain(..).zip(metas) {
-                let ino = Self::intern(&mut st, dir.0, &name, spec, tok, want);
+            for DirEnt { next, name, spec, tok, ino: want } in batch.drain(..) {
                 cur = next;
+                let ino = match spec {
+                    Some(spec) => Self::intern(&mut st, dir.0, &name, spec, tok, want),
+                    None => match st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(&*name)).copied() { Some(i) => i, None => { record = false; continue } },
+                };
+                let kind = Self::dirkind_of(&st, ino)?;
+                if record { acc.push((name.clone(), ino, kind)); }
                 if plus {
                     let e = self.entry_of(&st, ino)?;
                     if !sink.push(&name, Ino(ino), DirKind::from_mode(e.attr.mode), DYN_COOKIE + cur, Some(e)) { return Ok(()); }
-                } else if !sink.push(&name, Ino(ino), Self::dirkind_of(&st, ino)?, DYN_COOKIE + cur, None) { return Ok(()); }
+                } else if !sink.push(&name, Ino(ino), kind, DYN_COOKIE + cur, None) { return Ok(()); }
             }
+        }
+        if record && !acc.is_empty() {
+            let mut st = self.st.lock();
+            if let Some(k) = st.nodes.get_mut(&dir.0).and_then(|n| n.kids.as_mut()) { k.listing = Some(Arc::new(acc)); }
         }
         Ok(())
     }

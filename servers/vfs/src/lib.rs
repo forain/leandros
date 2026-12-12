@@ -2768,7 +2768,7 @@ fn proc_open_on_synth(path: &[u8], flags: u32) -> bool {
 /// Whether `/proc/<pid>`, `task` and `task/<tid>` are claimed by the synth tree. OFF: measured on x86 KVM the synth listing of these
 /// directories is 3-4x slower than the legacy one (getdents /proc/<pid> 12.6 us vs 2.7 us) because every entry costs several
 /// task-table lookups; the gate is "no moved path slower than `procfs.synth=0`". Turn on with the batched provider (DirEnt) lands.
-pub const PID_DIRS_ON_SYNTH: bool = false;
+pub const PID_DIRS_ON_SYNTH: bool = true;
 
 pub fn proc_claim(rem: &[u8]) -> bool {
     if rem.is_empty() || rem == b"/" { return true; }
@@ -2801,6 +2801,33 @@ pub fn proc_root_pids_from(from: u32, max: usize, out: &mut alloc::vec::Vec<(u32
         loop { d[k] = b'0' + (x % 10) as u8; k += 1; x /= 10; if x == 0 { break; } }
         for j in (0..k).rev() { name.push(d[j]); }
         out.push((p, name));
+    }
+}
+
+/// [`proc_root_pids_from`] with each process's start token (`proc_family_token`), for the batched synth root listing.
+pub fn proc_root_pids_tok_from(from: u32, max: usize, out: &mut alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, u64)>) {
+    let mut v = alloc::vec::Vec::new();
+    proc_root_pids_from(from, max, &mut v);
+    for (p, n) in v { let t = sched::process_start_ns(p).map_or(1, |x| x | 1); out.push((p, n, t)); }
+}
+
+/// Up to `max` (<= 256) threads of `vname`'s group with tid >= `from` (kernel numbers), ascending, from one scan of the task
+/// table: (tid, name in the reader's pid namespace, start token as `proc_family_token` gives for the thread).
+pub fn proc_task_tids_from(vname: &[u8], from: u32, max: usize, out: &mut alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, u64)>) {
+    let rn = sched::pidns::pidns_of(sched::current_pid());
+    let Some(pid) = proc_vname_pid(vname) else { return };
+    let tg = sched::tgid_of(pid);
+    let mut buf = [0u32; 256];
+    let n = sched::thread_ids_from(tg, from, &mut buf);
+    for &t in &buf[..n] {
+        if out.len() >= max { break; }
+        let v = if rn == 0 { t } else { sched::pidns::to_v_live(rn, t) };
+        if v == 0 { continue; }
+        let mut name = alloc::vec::Vec::with_capacity(10);
+        let mut d = [0u8; 10]; let mut k = 0; let mut x = v;
+        loop { d[k] = b'0' + (x % 10) as u8; k += 1; x /= 10; if x == 0 { break; } }
+        for j in (0..k).rev() { name.push(d[j]); }
+        out.push((t, name, sched::process_start_ns(t).map_or(1, |x| x | 1)));
     }
 }
 
@@ -2929,6 +2956,13 @@ pub fn proc_family_tid(vname: &[u8], tname: Option<&[u8]>) -> Option<u32> {
 /// generation (a directory fd taken on the old process then reports ENOENT, never the new one). Never 0.
 pub fn proc_family_token(vname: &[u8], tname: Option<&[u8]>) -> u64 {
     proc_family_tid(vname, tname).and_then(sched::process_start_ns).map_or(1, |n| n | 1)
+}
+
+/// True when the interned directory `/proc/<vname>[/task/<tname>]` (start token `tok`, 0 = any, owner `uid:gid`) is exactly what
+/// a fresh lookup would build: one task resolution for the liveness, generation and owner checks.
+pub fn proc_family_fresh(vname: &[u8], tname: Option<&[u8]>, tok: u64, uid: u32, gid: u32) -> bool {
+    let Some(t) = proc_family_tid(vname, tname) else { return false };
+    (tok == 0 || sched::process_start_ns(t).map_or(1, |n| n | 1) == tok) && sched::cred::proc_dump_owner(t) == (uid, gid)
 }
 
 /// True when `/proc/<vname>[/task/<tname>]` names a live process (thread) of the reader.

@@ -13,7 +13,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use ipc::{port, Message};
 use spin::Mutex;
 
-use fscore::synth::{Gate, Show, ShowCx, ShowTok, Spec, Synth};
+use alloc::borrow::Cow;
+use fscore::synth::{DirEnt, Gate, Show, ShowCx, ShowTok, Spec, Synth};
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -65,6 +66,24 @@ impl fscore::synth::DirProvider for TaskProv {
         let mut p = path_of(&self.vname); p.extend_from_slice(b"/task/"); p.extend_from_slice(name);
         vfs_server::proc_path_ino(&p)
     }
+    fn fresh(&self, name: &[u8], tok: u64, uid: u32, gid: u32) -> Option<bool> {
+        // A thread directory: gone, or a reused tid (new start token), or another owner all rebuild it.
+        if !vfs_server::proc_family_fresh(&self.vname, Some(name), tok, uid, gid) { return Some(false); }
+        Some(true)
+    }
+    fn dir_ents(&self, cursor: u64, max: usize, known: &dyn Fn(&[u8]) -> Option<u64>, out: &mut Vec<DirEnt>) {
+        let mut ts = Vec::new();
+        vfs_server::proc_task_tids_from(&self.vname, cursor as u32, max, &mut ts);
+        for (t, name, tok) in ts {
+            let k = known(&name);
+            let (spec, ino) = if k == Some(tok) { (None, 0) } else {
+                let (u, g) = sched::cred::proc_dump_owner(t);
+                (Some(Spec::dir_with(Arc::new(PidProv { vname: self.vname.clone(), tname: Some(name.clone()) })).with_mode(0o555).owned(u, g)),
+                 if k.is_some() { 0 } else { self.ino_of(&name) })
+            };
+            out.push(DirEnt { next: t as u64 + 1, name: Cow::Owned(name), spec, tok, ino });
+        }
+    }
 }
 impl fscore::synth::DirProvider for PidProv {
     fn alive(&self, name: &[u8]) -> Option<bool> {
@@ -110,6 +129,30 @@ impl fscore::synth::DirProvider for PidProv {
         let sp = match dt { 4 => Spec::dir(mode), 10 => Spec::link(b""), _ => Spec::text("").with_mode(mode) };
         Some((n.to_vec(), sp))
     }
+    fn static_listing(&self) -> bool { true }
+    fn fresh(&self, name: &[u8], _tok: u64, uid: u32, gid: u32) -> Option<bool> {
+        // The `task` directory of a process directory (the only directory child; token 0).
+        if name != b"task" || self.tname.is_some() { return None; }
+        Some(vfs_server::proc_family_fresh(&self.vname, None, 0, uid, gid))
+    }
+    fn dir_ents(&self, cursor: u64, max: usize, known: &dyn Fn(&[u8]) -> Option<u64>, out: &mut Vec<DirEnt>) {
+        // The row set is a static table: nothing to resolve once the cursor is past it; otherwise one task resolution per batch.
+        let with_task = self.tname.is_none();
+        let rows = vfs_server::PROC_PID_ENTRIES;
+        if cursor as usize >= rows.len() { return; }
+        if vfs_server::proc_family_tid(&self.vname, self.tname.as_deref()).is_none() { return; }
+        let mut pos = cursor as usize; // cursor = position among the rows this directory shows
+        for &(n, dt, mode, _) in rows.iter().filter(|e| e.3 || with_task).skip(pos) {
+            if out.len() >= max { break; }
+            pos += 1;
+            let k = known(n);
+            let spec = if k == Some(0) { None } else {
+                Some(match self.lookup(n) { Some(sp) => sp, None => match dt { 4 => Spec::dir(mode), 10 => Spec::link(b""), _ => Spec::text("").with_mode(mode) } })
+            };
+            let ino = if k.is_some() { 0 } else { self.ino_of(n) };
+            out.push(DirEnt { next: pos as u64, name: Cow::Borrowed(n), spec, tok: 0, ino });
+        }
+    }
     fn ino_of(&self, name: &[u8]) -> u64 {
         let mut p = path_of(&self.vname);
         if let Some(t) = &self.tname { p.extend_from_slice(b"/task/"); p.extend_from_slice(t); }
@@ -137,6 +180,26 @@ impl fscore::synth::DirProvider for RootProv {
         let mut pids = alloc::vec::Vec::new();
         vfs_server::proc_root_pids_from(cursor as u32, max, &mut pids);
         for (pid, name) in pids { let sp = pid_dir_spec(&name); out.push((pid as u64 + 1, name, sp)); }
+    }
+    fn fresh(&self, name: &[u8], tok: u64, uid: u32, gid: u32) -> Option<bool> {
+        if !vfs_server::PID_DIRS_ON_SYNTH { return None; }
+        Some(vfs_server::proc_family_fresh(name, None, tok, uid, gid))
+    }
+    fn dir_ents(&self, cursor: u64, max: usize, known: &dyn Fn(&[u8]) -> Option<u64>, out: &mut Vec<DirEnt>) {
+        let mut pids = Vec::new();
+        vfs_server::proc_root_pids_tok_from(cursor as u32, max, &mut pids);
+        let on = vfs_server::PID_DIRS_ON_SYNTH;
+        for (pid, name, tok) in pids {
+            let tok = if on { tok } else { 0 };
+            let k = known(&name);
+            let spec = if k == Some(tok) { None } else {
+                let mut sp = Spec::dir_with(Arc::new(PidProv { vname: name.clone(), tname: None })).with_mode(0o555);
+                if on { let (u, g) = sched::cred::proc_dump_owner(pid); sp = sp.owned(u, g); }
+                Some(sp)
+            };
+            let ino = if k.is_some() { 0 } else { vfs_server::proc_path_ino(&path_of(&name)) };
+            out.push(DirEnt { next: pid as u64 + 1, name: Cow::Owned(name), spec, tok, ino });
+        }
     }
     fn ino_of(&self, name: &[u8]) -> u64 { vfs_server::proc_path_ino(&path_of(name)) }
     fn token(&self, name: &[u8]) -> u64 { if vfs_server::PID_DIRS_ON_SYNTH { vfs_server::proc_family_token(name, None) } else { 0 } }
