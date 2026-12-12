@@ -3622,8 +3622,10 @@ pub fn no_new_privs() -> bool {
 pub fn exec_commit_ids(euid: Option<u32>, egid: Option<u32>, secure: bool) {
     let pid = current_pid();
     let mut rq = RUN_QUEUE.lock();
+    let mut changed = false;
     let tgid = match rq.find_pid_mut(pid) {
         Some(t) => {
+            changed = euid.is_some_and(|u| u != t.euid) || egid.is_some_and(|g| g != t.egid);
             if let Some(u) = euid { t.euid = u; }
             if let Some(g) = egid { t.egid = g; }
             t.suid = t.euid;
@@ -3638,8 +3640,8 @@ pub fn exec_commit_ids(euid: Option<u32>, egid: Option<u32>, secure: bool) {
         None => return,
     };
     let dumpable = !secure;
-    for_each_thread_mut(&mut rq, tgid, |t| t.dumpable = dumpable);
-    cred::bump_gen();
+    for_each_thread_mut(&mut rq, tgid, |t| { if t.dumpable != dumpable { changed = true; } t.dumpable = dumpable; });
+    if changed { cred::bump_gen(); }
 }
 
 /// Run `f` on every live task of thread group `tgid` (RUN_QUEUE held).
