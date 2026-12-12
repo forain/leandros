@@ -2011,15 +2011,27 @@ fn apply_pending_fd_closes(g: &mut MountsGuard) {
     }
 }
 
-/// drop_caches 2 for one mount (lane colddrop): clean block-cache slots are forgotten now, with the mount-table
-/// lock held. Returns `(dropped, kept)`.
-pub(crate) fn drop_port_clean(port: u32) -> (usize, usize) {
+/// drop_caches 2 (lane colddrop): every mount's clean block-cache slots are forgotten now, synchronously, with the
+/// mount-table lock held. Returns `(dropped, kept)`.
+fn drop_all_clean() -> (usize, usize) {
     let mut mounts = lock_mounts();
-    match mounts.iter_mut().flatten().find(|m| m.port == port) {
-        Some(ms) => ms.cache.drop_clean(),
-        None => (0, 0),
+    let (mut d, mut k) = (0, 0);
+    for ms in mounts.iter_mut().flatten() { let r = ms.cache.drop_clean(); d += r.0; k += r.1; }
+    (d, k)
+}
+struct F2fsShrinker;
+impl mm::shrink::Shrinker for F2fsShrinker {
+    fn name(&self) -> &'static str { "f2fs_cache" }
+    fn levels(&self) -> u32 { mm::shrink::DROP_SLAB }
+    fn order(&self) -> u8 { 2 }
+    fn count(&self) -> usize { 0 }
+    fn scan(&self, _c: &mm::shrink::ShrinkCtl) -> mm::shrink::ShrinkStat {
+        let (d, k) = drop_all_clean();
+        mm::shrink::ShrinkStat { freed_pages: 0, objs: d, kept: k }
     }
 }
+static F2FS_SHRINKER: F2fsShrinker = F2fsShrinker;
+static F2FS_SHRINKER_REG: atomic::AtomicBool = atomic::AtomicBool::new(false);
 
 /// Take the mount-table lock (sleeping) and apply deferred closes.
 #[track_caller]
@@ -10412,6 +10424,7 @@ pub fn mount_with_opts(dev_idx: usize, mount_point: &'static str, owner_pid: u32
 }
 
 pub fn mount_with(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_only: bool) -> Option<u32> {
+    if !F2FS_SHRINKER_REG.swap(true, atomic::Ordering::Relaxed) { mm::shrink::register(&F2FS_SHRINKER); }
     // Pin the device from the first I/O (superblock) until the mount is registered: an rmmod of the
     // module that owns the disk sees the pin as busy.
     let dev = virtio_blk::dev_path(dev_idx);

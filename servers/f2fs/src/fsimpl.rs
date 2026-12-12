@@ -328,9 +328,6 @@ fn xname<'a>(ns: XattrNs, name: &'a [u8]) -> R<(u8, &'a [u8])> {
 }
 
 impl fscore::SuperOps for F2fsFs {
-    fn drop_block_caches(&self) { self.drop_block_caches_counted(); }
-    /// drop_caches 2, synchronous (lane colddrop): this port's clean block-cache slots go now, under the mount lock.
-    fn drop_block_caches_counted(&self) -> (usize, usize) { crate::drop_port_clean(self.port) }
     fn info(&self) -> FsInfo {
         let mut f = FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::EXPORT;
         if self.ro { f |= FsFeatures::RDONLY; }

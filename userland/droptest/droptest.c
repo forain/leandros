@@ -3,8 +3,8 @@
  * f2fs: creates its own files under /var/dt on the root volume (rw). xfs: mounts the first XFS disk read-only
  * on /mnt/dt-xfs (the `xs` fixture of tests/xfs: files/frag is 12 MiB, d/btree/n_100..n_299 are the stat set).
  * Cases (sectors are /proc/diskstats read-sector deltas, 512 B units):
- *   a  warm re-read touches (almost) no disk; drop 1 makes the re-read go to disk (>= 90% of the file) and the
- *      page-cache shrinker freed pages
+ *   a  warm re-read touches (almost) no disk; drop 1 frees page-cache pages; after drop 3 the re-read goes to disk
+ *      (>= 90% of the file)
  *   b  drop 1 keeps dentries/inodes/metadata (stat of 200 files: 0 sectors); drop 2 forgets them (sectors > 0,
  *      serve_names and fs_meta shrinker objs > 0)
  *   c  mmap + an fd opened before drop 3 stay coherent; the page-cache shrinker kept > 0 pages
@@ -125,10 +125,14 @@ int main(int argc, char **argv) {
 	char big[200], dir[200], pfx[16]; int lo;
 	if ((isf2fs ? mk_f2fs(big, dir, pfx, &lo) : mk_xfs(big, dir, pfx, &lo)) != 0) { printf("droptest %s: FAIL (setup)\n", argv[1]); return 1; }
 	size_t sz = 0;
+	dropc('3');
+	uint64_t b0 = rdsec();
 	uint64_t h0 = readall(big, &sz);
+	uint64_t base = rdsec() - b0; /* sectors of the first (cold) read: the xfs fixture file is partly holes */
 	printf("file %s size %zu\n", big, sz);
 	if (sz < (8u << 20)) { printf("droptest %s: FAIL (file too small)\n", argv[1]); return 1; }
-	uint64_t want = sz / 512;
+	uint64_t want = isf2fs ? sz / 512 : base;
+	rep("a_first_read_cold", base >= 4096 && (!isf2fs || base * 10 >= want * 9));
 
 	/* a */
 	readall(big, NULL);
@@ -136,19 +140,25 @@ int main(int argc, char **argv) {
 	struct sh p0 = shrink("pagecache");
 	dropc('1');
 	struct sh p1 = shrink("pagecache");
-	s0 = rdsec(); uint64_t h2 = readall(big, NULL); uint64_t cold = rdsec() - s0;
-	printf("a: warm %llu sectors, cold %llu of %llu, pagecache freed +%llu\n", (unsigned long long)warm, (unsigned long long)cold, (unsigned long long)want, (unsigned long long)(p1.freed - p0.freed));
+	s0 = rdsec(); uint64_t h2 = readall(big, NULL); uint64_t after1 = rdsec() - s0;
+	/* The fs-private block caches (f2fs BlockCache, xfs RoBlk) may still hold data blocks after drop 1 (level 1 is the
+	 * page cache only, as on Linux where no such cache exists); drop 3 clears both and the re-read goes to the disk. */
+	dropc('3');
+	s0 = rdsec(); uint64_t h3 = readall(big, NULL); uint64_t cold = rdsec() - s0;
+	printf("a: warm %llu sectors, after drop1 %llu, after drop3 %llu of %llu, pagecache freed +%llu\n", (unsigned long long)warm, (unsigned long long)after1,
+	       (unsigned long long)cold, (unsigned long long)want, (unsigned long long)(p1.freed - p0.freed));
 	rep("a_warm_reread_cached", warm < 2048 && h1 == h0);
-	rep("a_drop1_rereads_from_disk", cold * 10 >= want * 9 && h2 == h0);
+	rep("a_drop3_rereads_from_disk", cold * 10 >= want * 9 && h2 == h0 && h3 == h0);
 	rep("a_pagecache_freed", p1.freed > p0.freed);
 
 	/* b */
 	statall(dir, pfx, lo, 200);
 	dropc('1');
 	s0 = rdsec(); int n1 = statall(dir, pfx, lo, 200); uint64_t d1 = rdsec() - s0;
-	struct sh n0 = shrink("serve_names"), m0 = shrink("fs_meta");
+	struct sh n0 = shrink("serve_names"), m0 = shrink("fs_meta"), g0 = shrink("f2fs_cache");
 	dropc('2');
-	struct sh n2 = shrink("serve_names"), m2 = shrink("fs_meta");
+	struct sh n2 = shrink("serve_names"), m2 = shrink("fs_meta"), g2 = shrink("f2fs_cache");
+	m2.objs += g2.objs; m0.objs += g0.objs;
 	s0 = rdsec(); int n3 = statall(dir, pfx, lo, 200); uint64_t d2 = rdsec() - s0;
 	printf("b: stat ok %d/%d, drop1 -> %llu sectors, drop2 -> %llu sectors, names +%llu meta +%llu\n", n1, n3, (unsigned long long)d1, (unsigned long long)d2,
 	       (unsigned long long)(n2.objs - n0.objs), (unsigned long long)(m2.objs - m0.objs));
