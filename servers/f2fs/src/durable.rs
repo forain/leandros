@@ -1381,7 +1381,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
     let _cp = CP_MUTEX.lock();
     struct P1 { dev: usize, runs: Vec<(u64, Vec<u8>)>, rec: Vec<u8>, at: u64, era: u64, pos: u32,
                 chain: Vec<u8>, chain_at: u64, chain_n: u32, first: bool,
-                seal_rec: Vec<u8>, seal_at: u64, nb: Vec<(u32, u32)>, flushed_mode: bool,
+                seal_rec: Vec<u8>, seal_at: u64, nb: Vec<(u32, u32)>, fl_bound: Vec<u32>, flushed_mode: bool,
                 tail: Option<(u32, u32, u32, Box<[u8; BLOCK_SIZE]>)>, need: u32 }
     let p1 = {
         let mut mounts = lock_mounts();
@@ -1434,6 +1434,8 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         // `flushed_mode`: flush #1 stands in for them (knob off, overflow, content unavailable).
         let mut flushed_mode = !dcrc;
         let mut nb: Vec<(u32, u32)> = Vec::new();
+        // FLUSHED mode (overflow): flush #1 covers these, so they still join rf_bound (R6) in Phase 3.
+        let mut fl_bound: Vec<u32> = Vec::new();
         if need > 0 && dcrc {
             let main_end = main + ms.sb.seg_cnt_main as u64 * ms.sb.blocks_per_seg as u64;
             let mut set: BTreeSet<u32> = BTreeSet::new();
@@ -1469,7 +1471,20 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
                     nb.push((a, crc));
                 }
             }
-            if flushed_mode { nb.clear(); }
+            if flushed_mode {
+                nb.clear();
+                // Overflow only (not a read failure): every block of the set is either clean or
+                // written by this record's runs, and flush #1 makes them durable.
+                if set.len() > RF_MAX_NODES - node_idx.len() {
+                    for &a in &set {
+                        let covered = match ms.cache.find(a as u64) {
+                            Some(i) => !ms.cache.meta[i].dirty || data_idx.contains(&i),
+                            None => true,
+                        };
+                        if covered { fl_bound.push(a); }
+                    }
+                }
+            }
         }
         // V3: an in-place write of a block the last record left unsealed needs a seal first.
         let seal = !ms.cache.unsealed.is_empty()
@@ -1569,7 +1584,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         let at = pack_base(ms, ms.dur.durable_pack) + pos as u64;
         WB_INFLIGHT.store(true, atomic::Ordering::Release);
         P1 { dev: ms.dev, runs, rec, at, era: ms.dur.durable_ver, pos, chain, chain_at, chain_n, first,
-             seal_rec, seal_at, nb, flushed_mode, tail, need }
+             seal_rec, seal_at, nb, fl_bound, flushed_mode, tail, need }
     };
     // Phase 2: [seal, flush], data, [flush #1 if needed], chain, record, flush #2. Every step is
     // gated on `ok`; a failed seal must never be followed by the overwrite it protects.
@@ -1638,6 +1653,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
             // R6: this record is durable, so the last one (and everything before it) is proven.
             if p1.need > 0 {
                 for &(a, _) in &p1.nb { ms.dur.rf_bound.insert(a); }
+                for &a in &p1.fl_bound { ms.dur.rf_bound.insert(a); }
                 ms.cache.unsealed.clear();
                 for &(a, _) in &p1.nb { ms.cache.unsealed.insert(a); }
                 ms.dur.rf_tail = p1.tail;

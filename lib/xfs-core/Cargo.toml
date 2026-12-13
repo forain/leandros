@@ -17,6 +17,8 @@ license = "GPL-3.0"
 publish = false
 
 [dependencies]
+# No feature here on purpose: servers/f2fs enables fscrc's "kernel" feature
+# (aarch64 CRC detection) and cargo unifies it across the kernel build; without it aarch64 uses the software CRC path.
 fscrc = { path = "../fscrc" }
 
 # The host walk test also reads dirty images through the log replay of xfs-log (which depends on

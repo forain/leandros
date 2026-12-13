@@ -986,11 +986,11 @@ impl BlockCache {
     }
 
     #[inline]
-    #[inline]
     fn is_unsealed_slot(&self, i: usize) -> bool {
         !self.unsealed.is_empty() && self.meta[i].blk_no < u32::MAX as u64 && self.unsealed.contains(&(self.meta[i].blk_no as u32))
     }
 
+    #[inline]
     fn pinned(&self, i: usize) -> bool { self.meta[i].dirty || self.meta[i].wb }
 
     /// Change a slot's dirty/wb flags, keeping the counters and the LRU list
@@ -1111,7 +1111,8 @@ impl BlockCache {
         // R2: an unsealed slot is never a victim. With nothing else to write, the cache grows
         // past its cap (the unsealed set is a few hundred blocks at most).
         let data_victim = pick(self, true);
-        if data_victim.is_none() && !self.unsealed.is_empty() && pick(self, false).is_none() && self.grow() {
+        if data_victim.is_none() && !self.unsealed.is_empty() && pick(self, false).is_none()
+            && self.meta.len() < self.grow_max && self.grow() {
             let i = self.tail as usize;
             if self.meta[i].blk_no != NULL_BLK { self.hash_remove(i); self.meta[i].blk_no = NULL_BLK; }
             self.meta[i].uep = 0;

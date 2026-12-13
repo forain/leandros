@@ -201,6 +201,31 @@ def main(argv):
             run("umount /mnt/cr; echo U")
         hard_kill()
 
+    # ── D: big-then-append: only the first fsync may be FLUSHED / 2-flush ──────────────
+    if os.path.exists(img):
+        os.unlink(img)
+    subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img, "--size", "64M"],
+                   check=True, stdout=subprocess.DEVNULL)
+    ct.relabel(img)
+    boot("")
+    if mount():
+        run("sync; echo S")
+        run("dd if=/dev/urandom of=/mnt/cr/bigapp bs=1M count=3 conv=fsync 2>/dev/null; echo BIG_OK")
+        fm0, rc0 = stat(run, "rf_flushed_mode"), stat(run, "rf_count")
+        fls = [stat(run, "rf_flush")]
+        for _ in range(5):
+            run("head -c 100 /dev/zero | dd of=/mnt/cr/bigapp oflag=append conv=notrunc,fsync status=none; echo AP_OK")
+            fls.append(stat(run, "rf_flush"))
+        fm1, rc1 = stat(run, "rf_flushed_mode"), stat(run, "rf_count")
+        d = [fls[k + 1] - fls[k] for k in range(5)]
+        # The first append may need a seal (2 flushes); the later ones are 1-flush, never FLUSHED.
+        ok = fm1 == fm0 and rc1 - rc0 >= 5 and all(x == 1 for x in d[1:]) and d[0] <= 2
+        print(f"D: big-then-append: {'PASS' if ok else 'FAIL'} (rf_flushed_mode +{fm1 - fm0}, flushes per append {d}, fsyncs +{rc1 - rc0})", flush=True)
+        if not ok:
+            fails.append(f"D: flushed_mode +{fm1 - fm0} flushes {d} fsyncs +{rc1 - rc0}")
+        run("umount /mnt/cr; echo U")
+    hard_kill()
+
     # ── B: seal, no false discard ──────────────────────────────────────────────────
     NLINE = 130
     body = "".join(line(k) for k in range(1, NLINE + 1))
