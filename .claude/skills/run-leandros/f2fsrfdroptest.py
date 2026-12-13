@@ -147,8 +147,9 @@ def main(argv):
         mh, _ = md5_of("/mnt/cr/h")
         run("dd if=/dev/urandom of=/mnt/cr/f bs=4k count=8 conv=fsync 2>/dev/null; echo P1_OK")
         m1, s1 = md5_of("/mnt/cr/f")
-        txt = type_until("dd if=/dev/urandom of=/mnt/cr/f bs=4k count=8 seek=8 conv=notrunc,fsync 2>/dev/null; echo P2_DONE",
-                         b"rfdrop hit", 120)
+        o = run("dd if=/dev/urandom of=/mnt/cr/f bs=4k count=8 seek=8 conv=notrunc,fsync 2>/dev/null; echo P2_DONE; "
+                "dmesg | grep -c 'rfdrop hi[t]'", 120)["output"]
+        txt = "rfdrop hit" if re.search(r"P2_DONE\s+[1-9]", o) else o
         hard_kill()
         if "rfdrop hit" not in txt:
             fails.append(f"{tag}: rfdrop hook did not fire"); break
@@ -181,7 +182,7 @@ def main(argv):
     boot("")
     if mount():
         run("sync; echo S")
-        run("dd if=/dev/urandom of=/mnt/cr/big bs=1M count=4 conv=fsync 2>/dev/null; echo BIG_OK")
+        run("dd if=/dev/urandom of=/mnt/cr/big bs=4k count=1024 conv=fsync 2>/dev/null; echo BIG_OK")
         mb, sb = md5_of("/mnt/cr/big")
         fm = stat(run, "rf_flushed_mode")
         hard_kill()
@@ -236,7 +237,7 @@ def main(argv):
         if last:
             hard_kill(); break
         name = f"log{it}"
-        cmd = app.replace("LOGF", name) + "; dd if=/mnt/cr/%s of=/mnt/cr/%s bs=100 skip=%d seek=%d count=1 conv=notrunc 2>/dev/null; echo hot > /mnt/cr/o; sync; echo BDONE" % (name, name, NLINE - 1, NLINE - 1)
+        cmd = app.replace("LOGF", name) + "; dd if=/mnt/cr/%s of=/mnt/cr/%s bs=100 skip=%d seek=%d count=1 conv=notrunc 2>/dev/null; echo hot > /mnt/cr/o; sync; echo BD''ONE" % (name, name, NLINE - 1, NLINE - 1)
         # The last line is rewritten with itself, without fsync: the fresh tail block is dirty
         # again when the checkpoint (`sync`) runs.
         txt = type_until(cmd, b"BDONE", 240)
