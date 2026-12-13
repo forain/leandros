@@ -17,7 +17,7 @@ use alloc::borrow::Cow;
 use fscore::synth::{DirEnt, Gate, Show, ShowCx, ShowTok, Spec, Synth};
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
-static PIDDIRS: AtomicBool = AtomicBool::new(false);
+static PIDDIRS: AtomicBool = AtomicBool::new(true);
 
 /// Read the `procfs.synth=` knob from the kernel command line.
 pub fn set_cmdline(cmdline: &str) {
