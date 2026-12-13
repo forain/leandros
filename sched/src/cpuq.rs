@@ -60,7 +60,7 @@ extern "C" { fn arch_monotonic_ns() -> u64; }
 fn now() -> u64 { unsafe { arch_monotonic_ns() } }
 
 #[inline(always)]
-fn me() -> usize { unsafe { crate::cpu_id() }.min(MAX_CPUS - 1) }
+fn me() -> usize { crate::ksync::me() }
 
 /// One CPU's ready set: the queued slots (bitmap), their count, the
 /// queue's monotonic minimum vruntime, and the slot running there (+1).
@@ -110,7 +110,7 @@ pub static GVT: AtomicU64 = AtomicU64::new(0);
 /// Set by each CPU's tick: its next pick runs the balance.
 pub static BALANCE_DUE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// RQ locks each CPU holds (lock-order assertions).
-static HELD: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
+/// (Lives in the per-CPU `ksync::IRQ_CPU` line next to the irq_save depth.)
 /// Mask IRQs and count one more RQ lock held on the calling CPU (returned; the
 /// CPU id is read only after the mask, so a migrating IRQ cannot make it stale).
 /// The IRQ state is saved by the shared per-CPU `ksync::irq_save` depth, so the
@@ -125,7 +125,7 @@ static HELD: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::
 #[track_caller]
 fn rq_enter() -> (usize, usize) {
     let (f, cpu) = crate::ksync::irq_save_cpu();
-    let h = &HELD[cpu];
+    let h = &crate::ksync::IRQ_CPU[cpu].0.rq_held;
     h.store(h.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
     (cpu, f)
 }
@@ -134,7 +134,7 @@ fn rq_enter() -> (usize, usize) {
 #[inline(always)]
 #[track_caller]
 fn rq_abort(cpu: usize, f: usize) {
-    let h = &HELD[cpu];
+    let h = &crate::ksync::IRQ_CPU[cpu].0.rq_held;
     h.store(h.load(Ordering::Relaxed).wrapping_sub(1), Ordering::Relaxed);
     crate::ksync::irq_restore_cpu(f, cpu);
 }
@@ -158,7 +158,7 @@ pub static TRY_FAIL: AtomicU64 = AtomicU64::new(0);
 
 /// RQ locks the calling CPU holds.
 #[inline]
-pub fn held_here() -> u32 { HELD[me()].load(Ordering::Relaxed) }
+pub fn held_here() -> u32 { crate::ksync::IRQ_CPU[me()].0.rq_held.load(Ordering::Relaxed) }
 
 /// A held `RQ[c]`.
 pub struct RqGuard { c: usize, t0: u64, cpu: usize, f: usize }
@@ -179,7 +179,7 @@ impl Drop for RqGuard {
     fn drop(&mut self) {
         crate::lockwatch::row_note_hold(crate::lockwatch::row_rq(self.c), now().saturating_sub(self.t0));
         let cpu = self.cpu;
-        let h = &HELD[cpu];
+        let h = &crate::ksync::IRQ_CPU[cpu].0.rq_held;
         h.store(h.load(Ordering::Relaxed).wrapping_sub(1), Ordering::Relaxed);
         if crate::lockdep::on() { crate::lockdep::release(&RQ[self.c].owner as *const _ as usize); }
         RQ[self.c].owner.store(0, Ordering::Release);

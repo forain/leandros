@@ -68,11 +68,14 @@ pub type IrqFlags = usize;
 /// path interleaving a spinlock section) can never turn IRQs back on while
 /// another section on the CPU is still active. Only the owning CPU touches
 /// its slots, with IRQs masked (same shape as the run-queue depth in `cpuq`).
-static IRQ_DEPTH: [crate::Pad<AtomicU32>; crate::MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; crate::MAX_CPUS];
-static IRQ_SAVED: [crate::Pad<AtomicUsize>; crate::MAX_CPUS] = [const { crate::Pad(AtomicUsize::new(0)) }; crate::MAX_CPUS];
+/// One cache line per CPU holds the save depth, the saved IRQ state and the
+/// run-queue lock count (`cpuq`), so an irq_save + RQ lock touches one line.
+pub(crate) struct IrqCpu { pub(crate) depth: AtomicU32, pub(crate) rq_held: AtomicU32, pub(crate) saved: AtomicUsize }
+pub(crate) static IRQ_CPU: [crate::Pad<IrqCpu>; crate::MAX_CPUS] = [const { crate::Pad(IrqCpu { depth: AtomicU32::new(0), rq_held: AtomicU32::new(0), saved: AtomicUsize::new(0) }) }; crate::MAX_CPUS];
 
+const _: () = assert!(crate::MAX_CPUS.is_power_of_two());
 #[inline(always)]
-fn me() -> usize { unsafe { crate::cpu_id() }.min(crate::MAX_CPUS - 1) }
+pub(crate) fn me() -> usize { (unsafe { crate::cpu_id() }) & (crate::MAX_CPUS - 1) }
 
 /// Mask interrupts on this CPU and return the previous state (the cookie is
 /// kept for API compatibility; restore is by depth).
@@ -88,11 +91,11 @@ pub fn irq_save() -> IrqFlags { irq_save_cpu().0 }
 pub fn irq_save_cpu() -> (IrqFlags, usize) {
     let f = unsafe { arch_interrupt_save() };
     let cpu = me();
-    let d = &IRQ_DEPTH[cpu].0;
+    let d = &IRQ_CPU[cpu].0.depth;
     let n = d.load(Ordering::Relaxed);
     d.store(n.wrapping_add(1), Ordering::Relaxed);
     if n == 0 {
-        IRQ_SAVED[cpu].0.store(f, Ordering::Relaxed);
+        IRQ_CPU[cpu].0.saved.store(f, Ordering::Relaxed);
         if crate::lockdep::on() { crate::lockdep::note_save(f, core::panic::Location::caller()); }
     }
     (f, cpu)
@@ -108,7 +111,7 @@ pub fn irq_restore(f: IrqFlags) { irq_restore_cpu(f, me()) }
 #[inline(always)]
 #[track_caller]
 pub fn irq_restore_cpu(f: IrqFlags, cpu: usize) {
-    let d = &IRQ_DEPTH[cpu].0;
+    let d = &IRQ_CPU[cpu].0.depth;
     let n = d.load(Ordering::Relaxed);
     if n == 0 {
         irq_unbalanced(core::panic::Location::caller());
@@ -118,7 +121,7 @@ pub fn irq_restore_cpu(f: IrqFlags, cpu: usize) {
     if n == 1 {
         // Read the saved state BEFORE the depth reaches 0: an NMI/FIQ handler
         // taking an irq_save section in between would overwrite it.
-        let s = IRQ_SAVED[cpu].0.load(Ordering::Relaxed);
+        let s = IRQ_CPU[cpu].0.saved.load(Ordering::Relaxed);
         d.store(0, Ordering::Relaxed);
         if crate::lockdep::on() { crate::lockdep::note_restore(s, core::panic::Location::caller()); }
         unsafe { arch_interrupt_restore(s) }
@@ -141,8 +144,8 @@ fn irq_unbalanced(loc: &'static core::panic::Location<'static>) {
 }
 
 /// The calling CPU's `irq_save` depth.
-#[inline]
-pub fn irq_save_depth() -> u32 { IRQ_DEPTH[me()].0.load(Ordering::Relaxed) }
+#[inline(always)]
+pub fn irq_save_depth() -> u32 { IRQ_CPU[me()].0.depth.load(Ordering::Relaxed) }
 
 /// Report (once per call site) and clear a leaked nonzero depth; used where
 /// the CPU hands over to another task.
@@ -150,7 +153,7 @@ pub fn irq_save_depth() -> u32 { IRQ_DEPTH[me()].0.load(Ordering::Relaxed) }
 #[inline(never)]
 pub(crate) fn irq_depth_leak(site: &'static str) {
     let cpu = me();
-    let d = &IRQ_DEPTH[cpu].0;
+    let d = &IRQ_CPU[cpu].0.depth;
     let n = d.load(Ordering::Relaxed);
     if n == 0 { return; }
     static SITES: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
@@ -178,12 +181,12 @@ pub(crate) fn irq_depth_leak(site: &'static str) {
 #[track_caller]
 pub fn irq_detach(f: IrqFlags) -> IrqFlags {
     let cpu = me();
-    let d = &IRQ_DEPTH[cpu].0;
+    let d = &IRQ_CPU[cpu].0.depth;
     let n = d.load(Ordering::Relaxed);
     if n == 0 { return f; }
     if n > 1 { irq_detach_nested(n); }
     // Saved state is read before the depth reaches 0 (NMI/FIQ race).
-    let s = IRQ_SAVED[cpu].0.load(Ordering::Relaxed);
+    let s = IRQ_CPU[cpu].0.saved.load(Ordering::Relaxed);
     d.store(n - 1, Ordering::Relaxed);
     if n == 1 {
         if crate::lockdep::on() { crate::lockdep::note_restore(s, core::panic::Location::caller()); }
