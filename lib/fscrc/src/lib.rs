@@ -93,7 +93,7 @@ static MODE: AtomicU8 = AtomicU8::new(0);
 fn detect() -> u8 {
     #[cfg(target_arch = "x86_64")]
     {
-        if unsafe { core::arch::x86_64::__cpuid(1).ecx } & (1 << 20) != 0 { 2 } else { 1 }
+        if core::arch::x86_64::__cpuid(1).ecx & (1 << 20) != 0 { 2 } else { 1 }
     }
     #[cfg(all(target_arch = "aarch64", feature = "std"))]
     {
