@@ -2956,6 +2956,7 @@ fn tcp_tx_buf() -> usize { TCP_TX_BUF_CFG.load(Ordering::Relaxed) }
 
 /// Read the TCP / cadence knobs once (kernel command line).
 fn read_net_knobs() {
+    syngate::diag::init(drivers::nvidia_probe::cmdline_opt("net.syndiag") == Some(1));
     use smoltcp::socket::tcp as t;
     match drivers::nvidia_probe::cmdline_word("tcp.cc") {
         Some("reno") => t::CC_MODE.store(1, Ordering::Relaxed),
@@ -4227,6 +4228,7 @@ fn poll_stack<D: syngate::Frames>(s: &mut NetStack, dev: &mut D, timestamp: Inst
         changed |= s.interface.poll(timestamp, &mut gate, &mut s.socket_set);
         mask |= readiness_moved(&mut s.socket_set, &mut s.inet_seq, &mut s.rdy, sid, keys);
         mask |= listen::maintain(s, sched::monotonic_ns(), keys);
+        syngate::diag::check(&s.socket_set);
         if !gate.again() || repolls >= syngate::MAX_REPOLLS { break; }
         repolls += 1;
     }
