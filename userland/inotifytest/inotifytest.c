@@ -1549,6 +1549,7 @@ static void t_fhandle_remount(void)
     }
     if (!dev[0] || access(dev, F_OK) < 0) { printf("  fhandle_remount: skip (no f2fs root block dev)\n"); return; }
     const char *a = "/root/fhtest/rma", *b = "/root/fhtest/rmb", *mnt = "/root/fhtest/rmmnt";
+    unlink(a); unlink(b); rmdir(mnt);   /* leftovers of an earlier run on this image (link would EEXIST) */
     int f = open(a, O_CREAT | O_WRONLY, 0644); if (f >= 0) { (void)!write(f, "remount", 7); close(f); }
     int lk = link(a, b) == 0, ul = unlink(a) == 0;   /* only the non-recorded name survives */
     struct stat st; int sr = stat(b, &st) == 0;

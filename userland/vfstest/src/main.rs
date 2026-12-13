@@ -1093,6 +1093,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     mkdir(F2FS_DIR.as_ptr(), 0o755);
 
     if !test_fifo_f2fs() { failures += 1; }
+    if !test_dup2_last_ref_mounted(b"dup2_last_ref_mounted\0") { failures += 1; }
+    if !test_export_vs_sibling_close(b"export_vs_sibling_close\0") { failures += 1; }
     if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_block\0", 0) { failures += 1; }
     if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_nonblock\0", 1) { failures += 1; }
     if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_rdwr\0", 2) { failures += 1; }
@@ -1149,6 +1151,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_rename_replace(b"/home/.vfstest", b"rename_replace_f2fs\0") { failures += 1; }
     if !test_flock_conflict() { failures += 1; }
     if !test_fcntl_byte_range_conflict() { failures += 1; }
+    if !test_mount_fd_share_stress() { failures += 1; }
     if !test_ofd_locks(b"/tmp/vt_ofd_lock\0", b"ofd_locks_tmpfs\0") { failures += 1; }
     if !test_ofd_locks(b"/home/.vfstest/vt_ofd_lock\0", b"ofd_locks_f2fs\0") { failures += 1; }
     if !test_permission_enforced() { failures += 1; }
@@ -1563,6 +1566,196 @@ unsafe fn test_ofd_locks(path: &[u8], name: &[u8]) -> bool {
     chk!(ofd_lk(fd1, F_OFD_SETLK, F_WRLCK, 200, 1, 0).0 == 0);
     close(fd1);
     unlink(path.as_ptr());
+    report(name, ok)
+}
+
+// ── dup2 over the last reference to a mounted file; export_fd vs a sibling close ──
+
+/// Regression (fdleak): dup2/dup3 over the LAST descriptor of a mounted (f2fs) file never sent the mount server its
+/// VFS_CLOSE (the open-file slot leaked for good: 256 of them, then EMFILE for every later open, umount EBUSY) and
+/// never released the process's POSIX locks on the replaced fd (Linux drops them when dup2 implicitly closes newfd).
+unsafe fn test_dup2_last_ref_mounted(name: &[u8]) -> bool {
+    let mut ok = true;
+    let path = b"/home/.vfstest/dup2_last\0";
+    let sink = open(b"/dev/null\0".as_ptr(), O_RDWR, 0);
+    if sink < 0 { return report(name, false); }
+    // 1) 400 > the mount's 256 open-file slots: every iteration retires its slot only via dup2.
+    let mut emfile = 0;
+    for i in 0..400 {
+        let fd = open(path.as_ptr(), O_CREAT | O_RDWR, 0o644);
+        if fd < 0 { emfile += 1; ok = false; if emfile > 3 { break; } continue; }
+        let r = dup3(sink, fd, if i & 1 == 0 { 0 } else { 0x80000 /* O_CLOEXEC */ });
+        if r != fd { ok = false; }
+        close(fd);
+    }
+    // 2) a duplicate keeps the slot alive: dup2 over one of two fds must not close the file under the other.
+    let a = open(path.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    let b = dup(a);
+    if a < 0 || b < 0 { return report(name, false); }
+    if dup3(sink, a, 0) != a { ok = false; }
+    if write(b, b"x".as_ptr(), 1) != 1 { ok = false; }
+    close(b);
+    close(a);
+    // 3) POSIX lock on the replaced fd is released by the implicit close.
+    let fd = open(path.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    let mut lk = flock_t::default();
+    lk.l_type = F_WRLCK; lk.l_whence = SEEK_SET as i16; lk.l_start = 0; lk.l_len = 10;
+    if fd < 0 || fcntl_lock(fd, F_SETLK, &mut lk as *mut flock_t) != 0 { ok = false; }
+    if fd >= 0 && dup3(sink, fd, 0) != fd { ok = false; }
+    let pid = fork();
+    if pid == 0 {
+        let fd2 = open(path.as_ptr(), O_RDWR, 0);
+        let mut l2 = flock_t::default();
+        l2.l_type = F_WRLCK; l2.l_whence = SEEK_SET as i16; l2.l_start = 0; l2.l_len = 10;
+        let got = fd2 >= 0 && fcntl_lock(fd2, F_SETLK, &mut l2 as *mut flock_t) == 0;
+        exit(if got { 0 } else { 1 });
+    }
+    let mut st: i32 = -1;
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    if st != 0 { ok = false; }
+    if fd >= 0 { close(fd); }
+    close(sink);
+    unlink(path.as_ptr());
+    report(name, ok)
+}
+
+#[cfg(target_arch = "aarch64")] const SYS_FCNTL_X: usize = 25;
+#[cfg(target_arch = "x86_64")]  const SYS_FCNTL_X: usize = 72;
+#[cfg(target_arch = "aarch64")] const SYS_SENDMSG_X: usize = 211;
+#[cfg(target_arch = "x86_64")]  const SYS_SENDMSG_X: usize = 46;
+#[cfg(target_arch = "aarch64")] const SYS_RECVMSG_X: usize = 212;
+#[cfg(target_arch = "x86_64")]  const SYS_RECVMSG_X: usize = 47;
+#[cfg(target_arch = "aarch64")] const SYS_CLONE_X: usize = 220;
+#[cfg(target_arch = "x86_64")]  const SYS_CLONE_X: usize = 56;
+
+#[repr(C)]
+struct XMsghdr { name: usize, namelen: u32, iov: *mut [usize; 2], iovlen: usize, ctl: *mut u8, ctllen: usize, flags: i32 }
+#[repr(C, align(8))]
+struct XCmsg { b: [u8; 32] }
+
+/// Regression (fdleak): `export_fd` read the entry, dropped the table lock, and only then took the in-flight reference,
+/// so a sibling thread (CLONE_FILES) closing the same fd in that gap was the last reference, sent VFS_CLOSE, and the
+/// queued SCM_RIGHTS copy named a dead file. The receiver must read the file's real contents every round.
+unsafe fn test_export_vs_sibling_close(name: &[u8]) -> bool {
+    let mut ok = true;
+    let path = b"/home/.vfstest/exp_race\0";
+    let mut sv = [0i32; 2];
+    if syscall4(SYS_SOCKETPAIR_, 1, 1, 0, sv.as_mut_ptr() as usize) != 0 { return report(name, false); }
+    let mut go = [0i32; 2];
+    if pipe(go.as_mut_ptr()) != 0 { return report(name, false); }
+    // The sibling shares the fd table (CLONE_FILES) but not memory.
+    let pid = syscall5(SYS_CLONE_X, 0x400 | 17, 0, 0, 0, 0) as i32;
+    if pid < 0 { return report(name, false); }
+    if pid == 0 {
+        let mut b = [0u8; 1];
+        loop {
+            if read(go[0], b.as_mut_ptr(), 1) != 1 || b[0] == 255 { exit(0); }
+            close(b[0] as i32);
+        }
+    }
+    let wfd = open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if wfd < 0 { return report(name, false); }
+    write(wfd, b"fdleak-export-data".as_ptr(), 18);
+    close(wfd);
+    let mut sent = 0;
+    for round in 0..300 {
+        let fd = open(path.as_ptr(), O_RDONLY, 0);
+        if fd < 0 { ok = false; break; }
+        let mut cb = XCmsg { b: [0u8; 32] };
+        // cmsghdr {len=20, level=SOL_SOCKET(1), type=SCM_RIGHTS(1)}, fd at offset 16
+        cb.b[0..8].copy_from_slice(&20usize.to_ne_bytes());
+        cb.b[8..12].copy_from_slice(&1i32.to_ne_bytes());
+        cb.b[12..16].copy_from_slice(&1i32.to_ne_bytes());
+        cb.b[16..20].copy_from_slice(&fd.to_ne_bytes());
+        let mut byte = [b'x'];
+        let mut iov = [byte.as_mut_ptr() as usize, 1usize];
+        let mh = XMsghdr { name: 0, namelen: 0, iov: &mut iov, iovlen: 1, ctl: cb.b.as_mut_ptr(), ctllen: 24, flags: 0 };
+        // Release the sibling's close, then export in the same instant (and vary the lead-in).
+        let fb = [fd as u8];
+        write(go[1], fb.as_ptr(), 1);
+        for _ in 0..(round % 7) { sched_yield(); }
+        let r = syscall3(SYS_SENDMSG_X, sv[0] as usize, &mh as *const XMsghdr as usize, 0) as isize;
+        if r == 1 {
+            sent += 1;
+            let mut rb = XCmsg { b: [0u8; 32] };
+            let mut rbyte = [0u8; 1];
+            let mut riov = [rbyte.as_mut_ptr() as usize, 1usize];
+            let rh = XMsghdr { name: 0, namelen: 0, iov: &mut riov, iovlen: 1, ctl: rb.b.as_mut_ptr(), ctllen: 32, flags: 0 };
+            let n = syscall3(SYS_RECVMSG_X, sv[1] as usize, &rh as *const XMsghdr as usize, 0) as isize;
+            let rfd = i32::from_ne_bytes([rb.b[16], rb.b[17], rb.b[18], rb.b[19]]);
+            if n != 1 || rh.ctllen < 20 || rfd < 0 { ok = false; break; }
+            let mut buf = [0u8; 32];
+            let got = syscall4(SYS_PREAD64_, rfd as usize, buf.as_mut_ptr() as usize, 32, 0) as isize;
+            if got != 18 || &buf[..18] != b"fdleak-export-data" { ok = false; }
+            close(rfd);
+        } else if r != -9 { ok = false; } // the sibling won: EBADF is the only legitimate refusal
+        // Wait for the sibling's close to land before the next round reuses the number.
+        let mut spins = 0;
+        while spins < 100000 && (syscall3(SYS_FCNTL_X, fd as usize, 1 /* F_GETFD */, 0) as isize) >= 0 { sched_yield(); spins += 1; }
+        if spins >= 100000 { ok = false; close(fd); break; }
+    }
+    if sent == 0 { ok = false; }
+    let stop = [255u8];
+    write(go[1], stop.as_ptr(), 1);
+    let mut st: i32 = -1;
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    close(go[0]); close(go[1]); close(sv[0]); close(sv[1]);
+    unlink(path.as_ptr());
+    report(name, ok)
+}
+
+/// Descriptors on a mounted (f2fs) file shared across fork: the parent and the
+/// child close (or the child exits) concurrently, then both reopen files that
+/// reuse the freed mount-server slots. A double VFS_CLOSE for the last
+/// reference would close the slot the other process just reopened.
+unsafe fn test_mount_fd_share_stress() -> bool {
+    let name = b"mount_fd_share_close_race\0";
+    const N: usize = 8;
+    let mut ok = true;
+    for round in 0..40u32 {
+        let mut fds = [-1i32; N];
+        for i in 0..N {
+            let mut p = *b"/home/.vfstest/fdsh_x\0";
+            p[20] = b'a' + i as u8;
+            let fd = open(p.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+            if fd < 0 { ok = false; break; }
+            let b = [b'A' + i as u8; 16];
+            if write(fd, b.as_ptr(), 16) != 16 { ok = false; }
+            fds[i] = fd;
+        }
+        if !ok { break; }
+        let pid = fork();
+        // Both sides: drop every shared fd (child on even rounds leaves them to exit), reopen
+        // different files, and verify what each fd reads back.
+        let exit_path = pid == 0 && round % 2 == 0;
+        if !exit_path { for i in 0..N { close(fds[i]); } }
+        let tag = if pid == 0 { b'c' } else { b'p' };
+        let mut good = true;
+        let mut nf = [-1i32; N];
+        for i in 0..N {
+            let mut p = *b"/home/.vfstest/fdsh_Xn\0";
+            p[20] = tag; p[21] = b'a' + i as u8;
+            let fd = open(p.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+            if fd < 0 { good = false; continue; }
+            let b = [tag ^ (i as u8); 16];
+            if write(fd, b.as_ptr(), 16) != 16 { good = false; }
+            nf[i] = fd;
+        }
+        for _ in 0..3 {
+            for i in 0..N {
+                if nf[i] < 0 { continue; }
+                let mut r = [0u8; 16];
+                if lseek(nf[i], 0, SEEK_SET) != 0 || read(nf[i], r.as_mut_ptr(), 16) != 16
+                    || r != [tag ^ (i as u8); 16] { good = false; }
+            }
+        }
+        for i in 0..N { if nf[i] >= 0 { close(nf[i]); } }
+        if pid == 0 { exit(if good { 0 } else { 1 }); }
+        let mut st: i32 = -1;
+        wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+        if !good || st != 0 { ok = false; }
+        if !ok { break; }
+    }
     report(name, ok)
 }
 

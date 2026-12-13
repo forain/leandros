@@ -675,7 +675,8 @@ static void *fs_worker(void *x) {
             if (w->kind == 0) { if (stat(w->p, &st)) w->err = errno; }
             else if (w->kind == 1) { int fd = open(w->p, O_RDONLY); if (fd < 0) w->err = errno; else close(fd); }
             else if (w->kind == 2) { if (stat(w->p, &st) == 0) w->err = EEXIST; }
-            else if (w->kind == 4) { if (access(w->p, F_OK) == 0) w->err = EEXIST; }
+            else if (w->kind == 4) { int fd = open(w->p, O_RDONLY); if (fd >= 0) { close(fd); w->err = EEXIST; } else if (errno != ENOENT) w->err = errno; }
+            else if (w->kind == 5) { if (access(w->p, F_OK) == 0) w->err = EEXIST; }
             else {
                 snprintf(f, sizeof f, "%s/c%u", w->p, n & 63);
                 int fd = open(f, O_CREAT | O_WRONLY | O_TRUNC, 0644);
@@ -687,7 +688,7 @@ static void *fs_worker(void *x) {
     } while (now_ns() - t0 < lim && !w->err);
     return 0;
 }
-// kind 0 stat hot, 1 open+close, 2 stat missing, 3 create+unlink
+// kind 0 stat hot, 1 open+close, 2 stat missing, 3 create+unlink, 4 open missing
 static void fs_threads(const char *name, int kind, int nt, double secs) {
     pthread_t t[16]; struct fw w[16];
     char dir[512];
@@ -696,7 +697,7 @@ static void fs_threads(const char *name, int kind, int nt, double secs) {
         memset(&w[i], 0, sizeof w[i]);
         w[i].kind = kind; w[i].tid = i; w[i].secs = secs;
         if (kind == 3) { snprintf(dir, sizeof dir, "work/t%d", i); fs_path(w[i].p, sizeof w[i].p, dir); mkdir(w[i].p, 0755); }
-        else fs_path(w[i].p, sizeof w[i].p, (kind == 2 || kind == 4) ? "s/a/b/c/nope" : "s/a/b/c/f");
+        else fs_path(w[i].p, sizeof w[i].p, (kind == 2 || kind == 4 || kind == 5) ? "s/a/b/c/nope" : "s/a/b/c/f");
     }
     uint64_t t0 = now_ns();
     for (int i = 0; i < nt; i++) pthread_create(&t[i], 0, fs_worker, &w[i]);
@@ -889,7 +890,8 @@ static void fs_bench(int argc, char **argv) {
     if (FC("stat_hot1")) fs_threads("stat_hot", 0, 1, secs);
     else if (FC("stat_hot4")) fs_threads("stat_hot", 0, 4, secs);
     else if (FC("stat_missing")) fs_threads("stat_missing", 2, 1, secs);
-    else if (FC("access_missing")) fs_threads("access_missing", 4, 1, secs);
+    else if (FC("open_enoent1")) fs_threads("open_enoent", 4, 1, secs);
+    else if (FC("access_missing")) fs_threads("access_missing", 5, 1, secs);
     else if (FC("open_close1")) fs_threads("open_close", 1, 1, secs);
     else if (FC("open_close4")) fs_threads("open_close", 1, 4, secs);
     else if (FC("create_unlink1")) fs_threads("create_unlink", 3, 1, secs);

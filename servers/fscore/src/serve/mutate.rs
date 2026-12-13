@@ -204,7 +204,7 @@ impl Serve {
                 if let Some((_, tp)) = &tmpf {
                     // The descriptor now names the file.
                     let nfull = normalize(nf);
-                    for f in self.files.lock().iter_mut().flatten() { if f.ino == src.ino && &f.path == tp { f.path = nfull.clone(); } }
+                    self.files.each_mut(|f| { if f.ino == src.ino && &f.path == tp { f.path = nfull.clone(); } });
                 }
                 Ok(0)
             })(),
@@ -462,7 +462,7 @@ impl Serve {
         let p = p.strip_suffix(b" (deleted)".as_slice()).unwrap_or(p);
         let i = p.iter().rposition(|&x| x == b'/')?;
         let ino: u64 = core::str::from_utf8(p[i + 1..].strip_prefix(b"#tmpfile:")?).ok()?.parse().ok()?;
-        self.files.lock().iter().flatten().any(|f| f.ino == ino && f.path == p).then(|| (ino, p.to_vec()))
+        self.files.any(|f| f.ino == ino && f.path == p).then(|| (ino, p.to_vec()))
     }
 
     pub(super) fn open_create(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx, budget: u32) -> Message {
@@ -508,16 +508,16 @@ impl Serve {
                 let mut v = to.to_vec(); v.extend_from_slice(&p[from.len()..]); Some(v)
             } else { None }
         };
-        for f in self.files.lock().iter_mut().flatten() {
+        self.files.each_mut(|f| {
             if let Some(v) = moved(&f.path, old, new) { f.path = v; }
             else if exchange { if let Some(v) = moved(&f.path, new, old) { f.path = v; } }
-        }
+        });
     }
 
     /// `path` was removed: descriptors opened by it read as `<path> (deleted)`.
     fn files_deleted(&self, path: &[u8]) {
-        for f in self.files.lock().iter_mut().flatten() {
+        self.files.each_mut(|f| {
             if f.path == path && !f.path.ends_with(b" (deleted)") { f.path.extend_from_slice(b" (deleted)"); }
-        }
+        });
     }
 }

@@ -9454,9 +9454,81 @@ fn sys_open(path_ptr: usize, flags: usize, mode: usize) -> isize {
     sys_openat(AT_FDCWD, path_ptr, flags, mode)
 }
 
+/// `open`/`openat` of an existing file by a plain path (no jail, no mount namespace, no alias or /proc hop, no
+/// creation or truncation) answered with one path copy on the stack and the VFS's typed entry (`vfs::op::open`), the
+/// open twin of `stat_fast`. `None` = take the general path, which re-derives everything.
+fn open_fast(dirfd: usize, path_ptr: usize, flags: usize) -> Option<isize> {
+    let mut raw = [0u8; 256];
+    let rn = copy_user_cstr_small(path_ptr, &mut raw)?;
+    let abs = raw[0] == b'/';
+    if !abs && dirfd as u32 as i32 as isize as usize != AT_FDCWD { return None; }
+    if path_needs_walk(&raw[..rn]).0 { return None; }
+    let mut out = [0u8; 256];
+    let on = sched::with_fs_borrowed(|root, cwd, mns| {
+        if mns != 0 || root.map_or(false, |r| r.len() > 1) { return None; }
+        normalize_stack(&raw[..rn], abs, cwd, &mut out)
+    })??;
+    let ns = &out[..on];
+    if ns.starts_with(b"/proc") && (on == 5 || ns[5] == b'/') { return None; }
+    if vfs::op::open_early_decline(ns) { return None; }
+    // The backing path through the ns-0 alias mounts and the mount the path lies in (what the general path records on
+    // the fd), from one pass over the alias table. A bind mount or a flagged (ro/nodev) mount: general path.
+    let (tr, mid) = vfs::alias::translate_plain(ns)?;
+    let backing: &[u8] = tr.as_deref().unwrap_or(ns);
+    if tr.is_some() && (backing.starts_with(b"/proc") || backing.len() >= HOST_PATH_MAX) { return None; }
+    match vfs::op::open(backing, mid, flags as u32) {
+        vfs::op::OpenRes::Done(r) => Some(r),
+        vfs::op::OpenRes::Slow => None,
+    }
+}
+
+/// `vfs.fast=2`: the fast open's descriptor `fd1` against the general path's `fd2` for the same call (same file object
+/// kind and mount, same flags, same stat bytes). Counts into the `vfast` mismatch counter.
+fn open_verify(fd1: isize, dirfd: usize, path_ptr: usize, flags: usize, mode: usize) {
+    let pid = current_pid();
+    let tg = sched::tgid_of(pid);
+    let fd2 = match resolve_at_path(dirfd, path_ptr) {
+        Ok(p) => match follow_magic_final(p) { Ok(p) => vfs_open_resolved(p.ptr(), flags, mode), Err(e) => e },
+        Err(e) => e,
+    };
+    // The fast fd took the last slot: the general open fails EMFILE only because of it (no compare).
+    let skip = fd1 >= 0 && fd2 == -24;
+    let mut same = if fd1 < 0 { fd1 == fd2 } else { fd2 >= 0 };
+    if skip { same = true; }
+    if same && fd1 >= 0 && !skip {
+        let (k1, k2) = (vfs::vfs_get_node_kind(pid, fd1 as usize), vfs::vfs_get_node_kind(pid, fd2 as usize));
+        same = matches!((k1, k2), (Some(vfs::VnodeKind::MountedFile { port: a, .. }), Some(vfs::VnodeKind::MountedFile { port: b, .. })) if a == b)
+            && vfs::fd_flags(tg, fd1 as usize) == vfs::fd_flags(tg, fd2 as usize)
+            && vfs::fd_mnt(pid, fd1 as usize) == vfs::fd_mnt(pid, fd2 as usize)
+            && vfs::fd_mnt_flags(pid, fd1 as usize) == vfs::fd_mnt_flags(pid, fd2 as usize);
+        if same {
+            let (mut a, mut b) = ([0u64; STAT_SIZE.div_ceil(8)], [0u64; STAT_SIZE.div_ceil(8)]);
+            let m1 = make_vfs_msg(vfs::VFS_FSTAT, &[fd1 as u64, a.as_mut_ptr() as u64]);
+            let m2 = make_vfs_msg(vfs::VFS_FSTAT, &[fd2 as u64, b.as_mut_ptr() as u64]);
+            let (r1, r2) = (vfs_reply_val(&vfs::handle(&m1, pid)), vfs_reply_val(&vfs::handle(&m2, pid)));
+            same = r1 == r2 && (r1 < 0 || a == b);
+        }
+    }
+    if fd2 >= 0 { sys_close(fd2 as usize); }
+    if !same && fscore::vfast::note_mismatch() == 0 {
+        let mut kb = [0u8; 256];
+        let n = copy_user_cstr_small(path_ptr, &mut kb).unwrap_or(0);
+        crate::serial_print_str("[vfast] OPEN MISMATCH ");
+        crate::serial_print_str(core::str::from_utf8(&kb[..n]).unwrap_or("?"));
+        crate::serial_print_str("\n");
+    }
+}
+
 fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize {
+    let uflags = open_flags_from_user(flags);
+    if vfs::op::open_flags_ok(uflags as u32) {
+        if let Some(r) = open_fast(dirfd, path_ptr, uflags) {
+            if fscore::vfast::mode() == 2 { open_verify(r, dirfd, path_ptr, uflags, mode); }
+            return r;
+        }
+    }
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
-    let flags = open_flags_from_user(flags);
+    let flags = uflags;
     let path = if flags & OPEN_O_NOFOLLOW == 0 {
         match follow_magic_final(path) { Ok(p) => p, Err(e) => return e }
     } else { path };

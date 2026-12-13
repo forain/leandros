@@ -5,7 +5,7 @@
 #
 #   sh perfab-guest.sh <os> <rep> <ec2bench-binary> <nvme-device|-> [group...]
 #   groups: micro (syscall..stream), net (loopback tcp/udp), blk (raw NVMe scratch), fs (file systems: f2fs rw, xfs ro, tmpfs); default: micro net blk
-# Env: IDLE_SOCKS (idle lo UDP sockets held during the net group, default 0) CASES (space separated case names to run, default all) NETSECS (5) DISKSECS (5) MICROSECS (1) PORTBASE (derived from rep) PERFAB_DISK_MIB (size guard, 0 = none) FSSECS (2: seconds of each timed fs row)
+# Env: FSROWS (space separated fs rows, default all; `[ -z FSROWS ]` also skips the create/write rows when set) IDLE_SOCKS (idle lo UDP sockets held during the net group, default 0) CASES (space separated case names to run, default all) NETSECS (5) DISKSECS (5) MICROSECS (1) PORTBASE (derived from rep) PERFAB_DISK_MIB (size guard, 0 = none) FSSECS (2: seconds of each timed fs row)
 OS="$1"; REP="$2"; B="$3"; DEV="$4"; shift 4
 GROUPS_="${*:-micro net blk}"
 fsecs="${FSSECS:-2}"
@@ -40,11 +40,12 @@ fsmount() {
 }
 # fsrows <name> <dir> <rw|ro>: one timed row each; xfs is read-only on LeandrOS so it gets the read rows only.
 fsrows() {
-    for c in stat_hot1 stat_hot4 stat_missing access_missing open_close1 open_close4 stat_cold getdents seqread_cached seqread_cold randread_cached randread_cold mmap_cached mmap_cold exec; do
+    for c in ${FSROWS:-stat_hot1 stat_hot4 stat_missing open_enoent1 access_missing open_close1 open_close4 stat_cold getdents seqread_cached seqread_cold randread_cached randread_cold mmap_cached mmap_cold exec}; do
         run1 "fs_$1" "$B" fs $c "$2" "$fsecs"
     done
     [ "$1" != tmpfs ] && run1 "fs_$1" "$B" fs dropcheck "$2"
     [ "$3" = rw ] || return 0
+    [ -n "$FSROWS" ] && return 0
     for c in create_unlink1 create_unlink4 write_fsync untar copy copy_cfr; do run1 "fs_$1" "$B" fs $c "$2" "$fsecs"; done
 }
 
