@@ -509,6 +509,17 @@ pub fn file_release(file_cap: usize) {
 
 /// Pages a file-backed fault reads ahead in one go (64 KiB).
 const FAULT_AROUND_PAGES: usize = 16;
+/// Upper bound of `mm.fawin` (pages).
+pub const FAWIN_MAX: usize = 128;
+static FAWIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(FAULT_AROUND_PAGES);
+static FAALIGN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// `mm.fawin=<pages>` (rounded down to a power of two, 1..=128) and `mm.faalign=0|1`.
+pub fn set_fault_around(pages: usize, align: bool) {
+    let p = pages.clamp(1, FAWIN_MAX);
+    let p = 1usize << (usize::BITS - 1 - p.leading_zeros());
+    FAWIN.store(p, core::sync::atomic::Ordering::Relaxed);
+    FAALIGN.store(align, core::sync::atomic::Ordering::Relaxed);
+}
 /// Pages a batched anonymous fault mapped beyond the faulting one, per CPU:
 /// set by [`AddressSpace::plan_user_page_fault`] (0 at its entry), read by the
 /// fault entry to count minor faults per page mapped (the fault counters and
@@ -1554,13 +1565,43 @@ impl AddressSpace {
                     let wa = shared_w && file_wfault_around(region.file_cap);
                     let mut i = 1usize;
                     if !wa {
-                        // Read-only neighbours: one batched cache lookup for the whole run.
+                        // Read-only neighbours: batched cache lookups. `faalign=1` maps the
+                        // whole file-offset-aligned window around the fault (pages before it
+                        // too); otherwise the window starts at the fault and runs forward.
+                        let win = FAWIN.load(Ordering::Relaxed);
+                        // Default window (<=16) stays a small stack array; the big
+                        // one is only zero-filled when a larger window is asked for.
+                        let mut small = [0usize; 16];
+                        let mut big: [usize; FAWIN_MAX];
+                        let run: &mut [usize] = if win <= 16 { &mut small } else {
+                            big = [0usize; FAWIN_MAX];
+                            &mut big
+                        };
+                        let (lo, hi) = if FAALIGN.load(Ordering::Relaxed) {
+                            let back = (pg0 as usize & (win - 1)).min(page_idx);
+                            (page_idx - back, (page_idx - back + win).min(region_pages))
+                        } else { (page_idx, (page_idx + win).min(region_pages)) };
+                        // Backward part: the contiguous absent, cache-contiguous pages before the fault.
+                        let mut b = page_idx;
+                        while b > lo
+                            && region.lazy_pages.get(b - 1).copied().unwrap_or(0) == 0
+                            && region.cache_pgoff(b - 1) == Some(pg0 - (page_idx - (b - 1)) as u64)
+                        { b -= 1; }
+                        if b < page_idx {
+                            let got = crate::pagecache::lookup_run(key, pg0 - (page_idx - b) as u64, exec, &mut run[..page_idx - b]);
+                            let mut k = 0usize;
+                            while k < got {
+                                if !region.install_cached(page_table_root, b + k, run[k], false) { break; }
+                                k += 1;
+                            }
+                            for &ph in &run[k..got] { crate::pageref::unref_or_free(ph, 0); }
+                        }
+                        // Forward part.
                         let mut m = 0usize;
-                        while m + 1 < FAULT_AROUND_PAGES && page_idx + m + 1 < region_pages
+                        while page_idx + m + 1 < hi
                             && region.lazy_pages.get(page_idx + m + 1).copied().unwrap_or(0) == 0
                             && region.cache_pgoff(page_idx + m + 1) == Some(pg0 + m as u64 + 1)
                         { m += 1; }
-                        let mut run = [0usize; FAULT_AROUND_PAGES];
                         let got = if m != 0 { crate::pagecache::lookup_run(key, pg0 + 1, exec, &mut run[..m]) } else { 0 };
                         let mut k = 0usize;
                         while k < got {
@@ -1568,7 +1609,6 @@ impl AddressSpace {
                             k += 1;
                         }
                         for &ph in &run[k..got] { crate::pageref::unref_or_free(ph, 0); }
-                        let _ = k;
                         // The run is done: skip the per-page loop.
                         i = FAULT_AROUND_PAGES;
                     }
@@ -1594,7 +1634,7 @@ impl AddressSpace {
                 }
             }
             let mut n = 1usize;
-            while n < FAULT_AROUND_PAGES
+            while n < FAWIN.load(Ordering::Relaxed)
                 && page_idx + n < region_pages
                 && region.lazy_pages.get(page_idx + n).copied().unwrap_or(0) == 0
             {

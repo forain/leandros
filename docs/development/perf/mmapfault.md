@@ -117,3 +117,53 @@ Results (x86_64 KVM, perfab `L`, `--no-a`, `sched.prof=1`, 3 alternating rounds 
 Stage counters (f2fs, touch loop): `ref_inc` ~72 -> 5 ns/page (the whole-run figure was 165 in P0, the first
 window included cold inserts), `cache_hold` 92 -> 30, munmap `unref` 90 -> 7 ns/page. Each run touches 16384
 pages (64 MiB); 9 runs per cell.
+
+## P4 fawin (`mm.fawin=<pages>`, `mm.faalign=0|1`, lane fawin, 2026-12-13)
+
+Built: the cached-hit fault of a file VMA (`plan_user_page_fault`, mm/src/vmm.rs) maps the window with batched
+`lookup_run` calls. `mm.fawin` = window in pages (rounded down to a power of two, 1..128, default 16 = old
+behaviour), also the read-ahead window of a cache miss. `mm.faalign=1` aligns the window to a multiple of
+`fawin` in FILE page offsets (Linux `fault_around_bytes`): pages before the fault are mapped too (the contiguous
+absent, cached suffix before it), then the pages after it up to the window end. Never past the VMA, never an
+already-present page (the run stops there), only pages already in the page cache (no allocation, no I/O; the
+EOF/SIGBUS decision is unchanged, it is made for the faulting page before this code), read-only install, write
+faults on private mappings still COW, shared-writable "write-around" keeps its own per-page loop. Defaults
+unchanged. ec2bench: `mmap_fault_cached` now touches 2 x 16384 pages per run; new rows `mmap_sparse` (1 page per
+64 KiB over the 64 MiB file) and `mmap_sparse1m` (1 page per MiB), both with `rss_pages_per_touch`.
+
+Caveats: the value is rounded down to a power of two (e.g. 100 becomes 64). `faalign` only affects the
+cache-hit path; a cache-miss read-ahead always runs forward from the fault. The shared-write write-around loop
+ignores `fawin` (fixed 16 pages). With `fawin=128` the miss bounce buffer is 512 KiB per fault. The cache-hit
+path keeps a 16-entry stack array for windows up to 16 and only zero-fills the 128-entry one for larger windows.
+
+x86_64 KVM perfab (`L` only, FSROWS subset, 3 reps; second sweep 5 reps; load average 4-10 on the host, spread
+of a cell is +-10-20 %, so differences below that are noise). ns/page, exec = us/exec:
+
+| prefarr | fawin/align | root cached | f2fs cached | xfs cached | tmpfs cached | f2fs cold | exec f2fs/tmpfs | sparse1m f2fs (ns/touch, RSS pages/touch) |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 16/0 (today) | 272-347 | 328 | 291 | 407 | 1578 | 79/82 | 3851, 16 |
+| 0 | 32/0 | 242-309 | 280 | 301 | 288 | 1409 | 77/82 | 8508, 32 |
+| 0 | 32/1 | 239-270 | 230 | 261 | 292 | 1376 | 78/79 | 7340, 32 |
+| 0 | 64/0 | 219-277 | 219 | 221 | 286 | 1445 | 87/82 | 14803, 64 |
+| 0 | 64/1 | 211-247 | 229 | 269 | 293 | 1364 | 83/83 | 12533, 64 |
+| 0 | 128/0 | 215 | 212 | 225 | 253 | 1364 | 92/91 | - |
+| 1 | 16/0 (today) | 133-134 | 137-240 | 137-203 | 146-148 | 1368 | 69-77/67-68 | 1665, 16 |
+| 1 | 32/0 | 116-119 | 119-123 | 120-127 | 131-150 | 1256 | 70/69-71 | 2255, 32 |
+| 1 | 32/1 | 115-123 | 120-130 | 118-123 | 140-146 | 1240 | 69-71/69 | 2446, 32 |
+| 1 | 64/0 | 107-109 | 119-120 | 106-116 | 127-134 | 1249 | 74/74-75 | 4187, 64 |
+| 1 | 64/1 | 112-118 | 113 | 122-130 | 121-135 | 1235 | 78-80/75 | 3413, 64 |
+| 1 | 128/0 | 106 | 117 | 123 | 131 | 1357 | 89/84 | - |
+
+Reading: the fixed per-fault cost is only ~15-20 ns/page of the 130 left after prefarr (16 -> 32 pages: -12 to
+-15 %, 64: -18 to -20 %, 128: no more). Cold is read-bound (+-8 %). exec_small is level up to 32 and +7 % at 64,
++15-25 % at 128 (it maps pages the process never touches). The sparse touch is the cost: a window of W pages is
+installed per touch, so a touch every MiB costs ~W x 55 ns more and RSS per touch rises 16 -> W pages (a 64 KiB
+stride is covered by any window: RSS is the whole file in every cell, the row only shows the cost of the extra
+installs, 3.5 -> 2.7 us at prefarr 0 and 1.8 -> 0.9 us at prefarr 1 because fewer faults).
+Full `--groups fs` default vs 32/1 (prefarr=1, 3 reps): mmap_fault_cached root 154 -> 116, f2fs 138 -> 121,
+xfs 174 -> 123, tmpfs 178 -> 162; every other fs row within noise except `open_close_t4` (+40-64 % on
+root/f2fs, a row without any mmap or fault path: host-load noise, not re-run).
+
+Recommendation: keep the default 16/0. 32/aligned gives -12-25 % on the fault row but makes the sparse-touch
+row 1.4-2x worse (RSS per touch 16 -> 32), which fails the "<= today on every row" rule. A flip is a separate
+decision (an adaptive window that grows only on sequential faults, design D4 optional, would avoid the sparse cost).
