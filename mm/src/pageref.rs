@@ -23,19 +23,25 @@ pub fn get(phys: usize) -> u32 {
 /// Record a new reference to `phys` (called once per additional owner, e.g.
 /// once per sibling created by `clone_as`).
 pub fn inc(phys: usize) {
+    let t = crate::lockprof::t0();
     let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
     crate::buddy::track_set(phys, true);
     refs.entry(phys).or_insert((1, 0)).0 += 1;
+    drop(refs);
+    crate::lockprof::done(crate::lockprof::S_REF_INC, t, 1);
 }
 
 /// [`inc`] for every frame of `frames`, under one acquisition of the table.
 pub fn inc_many(frames: &[usize]) {
     if frames.is_empty() { return; }
+    let t = crate::lockprof::t0();
     let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
     for &phys in frames {
         crate::buddy::track_set(phys, true);
         refs.entry(phys).or_insert((1, 0)).0 += 1;
     }
+    drop(refs);
+    crate::lockprof::done(crate::lockprof::S_REF_INC, t, frames.len());
 }
 
 /// [`get`] that never waits: None when the table is busy (the page cache's
@@ -55,6 +61,12 @@ pub fn any_tracked(phys: usize, len: usize) -> bool {
 /// Drop one reference to `phys` without freeing it. Removes the tracking
 /// entry once the count returns to 1 (back to sole ownership, untracked).
 pub fn dec(phys: usize) {
+    let t = crate::lockprof::t0();
+    dec_inner(phys);
+    crate::lockprof::done(crate::lockprof::S_REF_DEC, t, 1);
+}
+
+fn dec_inner(phys: usize) {
     if !crate::buddy::track_maybe(phys) { return; }
     let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
     if let Some(e) = refs.get_mut(&phys) {
@@ -67,6 +79,13 @@ pub fn dec(phys: usize) {
 /// buddy allocator only if this was the last reference.
 /// Returns true when this was the last reference and the block was freed.
 pub fn unref_or_free(phys: usize, order: usize) -> bool {
+    let t = crate::lockprof::t0();
+    let r = unref_or_free_inner(phys, order);
+    crate::lockprof::done(crate::lockprof::S_UNREF, t, 1);
+    r
+}
+
+fn unref_or_free_inner(phys: usize, order: usize) -> bool {
     // Never shared by fork: sole owner, no table lookup, no lock.
     if !crate::buddy::track_maybe(phys) {
         crate::buddy::free(phys, order);

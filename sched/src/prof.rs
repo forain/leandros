@@ -156,6 +156,14 @@ pub fn fmt(s: &mut alloc::string::String) {
         let (c, ns) = (mm::lockprof::CONT[i].load(Relaxed), mm::lockprof::CONT_NS[i].load(Relaxed));
         let _ = writeln!(s, "prof_mmlock {} contended {} spin_us {}", mm::lockprof::NAMES[i], c, ns / 1000);
     }
+    let _ = writeln!(s, "# prof_stage name calls total_ns pages (cached file fault / unmap / read path)");
+    for i in 0..mm::lockprof::NS {
+        let n = mm::lockprof::SN[i].load(Relaxed);
+        if n != 0 {
+            let _ = writeln!(s, "prof_stage {} {} {} {}", mm::lockprof::SNAMES[i], n,
+                mm::lockprof::SNS[i].load(Relaxed), mm::lockprof::SPAGES[i].load(Relaxed));
+        }
+    }
     let _ = writeln!(s, "# prof_fault kind count total_us");
     for k in 0..NF {
         let (mut n, mut ns) = (0u64, 0u64);

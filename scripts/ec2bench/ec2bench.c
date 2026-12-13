@@ -732,6 +732,7 @@ static void fs_stat_cold(void) {
     double e = (double)(now_ns() - t0) / 2000;
     emit("stat_cold", "\"ns_per_op\":%.0f,\"sectors\":%llu,\"drop_err\":%d,\"errno\":%d", e, fs_nvme_sectors() - sc0, dr, err);
 }
+static void fs_lockstat(const char *tag);
 static void fs_seq(const char *name, int cold) {
     static char buf[131072];
     char p[512]; fs_path(p, sizeof p, "big");
@@ -740,10 +741,12 @@ static void fs_seq(const char *name, int cold) {
     if (fd < 0) { emit(name, "\"errno\":%d", errno); return; }
     if (!cold) { while (read(fd, buf, sizeof buf) > 0) { } lseek(fd, 0, SEEK_SET); } else { dr = fs_drop(); }
     unsigned long long sc0 = fs_nvme_sectors();
+    fs_lockstat("SA");
     uint64_t t0 = now_ns(), tot = 0; ssize_t r;
     while ((r = read(fd, buf, sizeof buf)) > 0) tot += (uint64_t)r;
     if (r < 0) err = errno;
     double e = (double)(now_ns() - t0) / 1e9;
+    fs_lockstat("SB");
     close(fd);
     emit(name, "\"mb_per_s\":%.1f,\"gb_per_s\":%.3f,\"bytes\":%llu,\"sectors\":%llu,\"drop_err\":%d,\"errno\":%d", (double)tot / e / 1e6, (double)tot / e / 1e9, (unsigned long long)tot, fs_nvme_sectors() - sc0, dr, err);
 }
@@ -781,6 +784,15 @@ static void fs_write_fsync(double secs) {
     close(fd); unlink(p);
     emit("write_fsync_4k", "\"iops\":%.0f,\"us_per_op\":%.1f,\"errno\":%d", (double)ops / e, e * 1e6 / (double)ops, err);
 }
+// EC2BENCH_LOCKSTAT=1: dump the prof_stage/prof_fault/prof_mmlock lines of /proc/lockstat (LeandrOS
+// with sched.prof=1) as JSON lines, so a before/after pair brackets just the timed loop (lane mmapprof).
+static void fs_lockstat(const char *tag) {
+    if (!getenv("EC2BENCH_LOCKSTAT")) return;
+    FILE *f = fopen("/proc/lockstat", "r"); char l[512]; if (!f) return;
+    printf("{\"ls\":\"%s\",\"v\":\"", tag);
+    while (fgets(l, sizeof l, f)) if (!strncmp(l, "prof_stage", 10) || !strncmp(l, "prof_fault", 10) || !strncmp(l, "prof_mmlock", 11)) { l[strcspn(l, "\n")] = 0; printf("%s;", l); }
+    printf("\"}\n"); fflush(stdout); fclose(f);
+}
 static void fs_mmap(const char *name, int cold) {
     char p[512]; fs_path(p, sizeof p, "mid");
     int fd = open(p, O_RDONLY), dr = 0;
@@ -790,11 +802,13 @@ static void fs_mmap(const char *name, int cold) {
     if (m == MAP_FAILED) { emit(name, "\"drop_err\":%d,\"errno\":%d", dr, errno); close(fd); return; }
     volatile char sink = 0;
     unsigned long long sc0 = fs_nvme_sectors();
+    fs_lockstat("A");
     uint64_t t0 = now_ns();
     for (size_t o = 0; o < FS_MID; o += 4096) sink += m[o];
     double e = (double)(now_ns() - t0);
+    fs_lockstat("B");
     unsigned long long sc = fs_nvme_sectors() - sc0;
-    (void)sink; munmap(m, FS_MID); close(fd);
+    (void)sink; munmap(m, FS_MID); fs_lockstat("C"); close(fd);
     emit(name, "\"ns_per_op\":%.0f,\"sectors\":%llu,\"drop_err\":%d,\"errno\":0", e / (FS_MID / 4096), sc, dr);
 }
 static void fs_exec(double secs) {
