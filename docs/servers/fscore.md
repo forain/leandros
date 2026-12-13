@@ -68,6 +68,7 @@ A filesystem can be a loadable module (`XFS_FS`, `FUSE_FS`, `OVERLAY_FS` are `tr
 | `tmpfs.memfs=` | `1` | `0` restores the old tmpfs in the VFS |
 | `memfd.memfs=` | `0` | `1` puts `memfd_create` on an anonymous-file memfs instance (seals, exe pin); off because it measured slower than the VMO pool |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, recover, `8` | force read-only; `norecovery` or `refuse` for a dirty log; block cache size (1 to 256 MiB) |
+| `xfs.direct=` | `1` | `0` takes xfs open/stat/close through the message path again (default: the VFS calls `Serve` directly, like f2fs and memfs) |
 | `f2fs.mra=` | `8` | metadata read-ahead batch |
 
 ## Limitations and open work

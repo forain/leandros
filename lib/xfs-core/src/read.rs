@@ -117,7 +117,11 @@ pub struct Fs<D: BlockDev> {
     dev: D,
     pub sb: Superblock,
     pub feat: Features,
+    /// Directory blocks (by daddr + 1) whose CRC already verified: a read-only volume's block does not change under
+    /// us, so the lookup path does not checksum the same 4 KiB block again. Direct-mapped; `forget_verified` clears it.
+    vmemo: [core::sync::atomic::AtomicU64; VMEMO],
 }
+const VMEMO: usize = 512;
 
 fn corrupt(what: &'static str) -> Error {
     Error::BadField(what)
@@ -129,7 +133,21 @@ impl<D: BlockDev> Fs<D> {
         let mut b = vec![0u8; 4096];
         dev.read(0, &mut b)?;
         let (sb, feat) = Superblock::open(&b)?;
-        Ok(Fs { dev, sb, feat })
+        Ok(Fs { dev, sb, feat, vmemo: core::array::from_fn(|_| core::sync::atomic::AtomicU64::new(0)) })
+    }
+
+    fn vslot(daddr: u64) -> usize {
+        (daddr.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize % VMEMO
+    }
+    fn vtrust(&self, daddr: u64) -> bool {
+        self.vmemo[Self::vslot(daddr)].load(core::sync::atomic::Ordering::Relaxed) == daddr + 1
+    }
+    fn vmark(&self, daddr: u64) {
+        self.vmemo[Self::vslot(daddr)].store(daddr + 1, core::sync::atomic::Ordering::Relaxed);
+    }
+    /// Forget which blocks verified (after the caller dropped its block cache: the next read checksums again).
+    pub fn forget_verified(&self) {
+        for a in &self.vmemo { a.store(0, core::sync::atomic::Ordering::Relaxed); }
     }
 
     pub fn dev(&self) -> &D {
@@ -257,6 +275,17 @@ impl<D: BlockDev> Fs<D> {
                 Ok(r.slot_present(slot) && !r.slot_free(slot))
             }
         }
+    }
+
+    /// The inode-btree chunk record covering `ino` (None: no such chunk or number out of range). A caller that
+    /// caches it (a chunk covers 64 inodes) checks allocation with `InobtRec::slot_present` / `slot_free` on
+    /// `sb.ino_agino(ino) - rec.startino`, then reads with `iget_unchecked`.
+    pub fn inode_chunk(&self, ino: u64) -> Result<Option<InobtRec>> {
+        let agno = self.sb.ino_agno(ino);
+        if agno >= self.sb.agcount || self.sb.ino_agbno(ino) >= self.sb.ag_blocks(agno) {
+            return Ok(None);
+        }
+        self.inobt_find(ino)
     }
 
     /// Read and verify an allocated inode. `Error::BadField("inode not allocated")` for holes
@@ -513,7 +542,9 @@ impl<D: BlockDev> Fs<D> {
             };
         }
         let (daddr, buf) = self.fork_block(dp.ino, &m, leaf_start)?.ok_or(corrupt("missing dir leaf"))?;
-        let info = Da3Info::parse(&self.sb, daddr, dp.ino, &buf)?;
+        let t = self.vtrust(daddr);
+        let info = Da3Info::parse_t(&self.sb, daddr, dp.ino, &buf, t)?;
+        self.vmark(daddr);
         match info.magic {
             DIR3_LEAF1_MAGIC => Ok(DirForm::Leaf),
             DA3_NODE_MAGIC | DIR3_LEAFN_MAGIC => Ok(DirForm::Node),
@@ -563,7 +594,9 @@ impl<D: BlockDev> Fs<D> {
     fn dir_entry_at(&self, dp: &Inode, m: &ExtentMap, addr: u64) -> Result<DirEnt> {
         let bs = self.sb.blocksize as u64;
         let (daddr, buf) = self.fork_block(dp.ino, m, addr / bs)?.ok_or(corrupt("dir leaf points into a hole"))?;
-        let db = DataBlock::parse(&self.sb, self.feat.ftype, daddr, dp.ino, &buf)?;
+        let t = self.vtrust(daddr);
+        let db = DataBlock::parse_t(&self.sb, self.feat.ftype, daddr, dp.ino, &buf, t)?;
+        self.vmark(daddr);
         let want = (addr % bs) as u16;
         for it in db.items() {
             if let DataItem::Entry(e) = it? {
@@ -646,9 +679,11 @@ impl<D: BlockDev> Fs<D> {
                 return Err(corrupt("dir da-btree depth"));
             }
             let (daddr, buf) = self.fork_block(dp.ino, &m, lblk)?.ok_or(corrupt("dir da-btree hole"))?;
-            let info = Da3Info::parse(&self.sb, daddr, dp.ino, &buf)?;
+            let t = self.vtrust(daddr);
+            let info = Da3Info::parse_t(&self.sb, daddr, dp.ino, &buf, t)?;
+            self.vmark(daddr);
             if info.magic == DA3_NODE_MAGIC {
-                let n = DaNode::parse(&self.sb, daddr, dp.ino, &buf)?;
+                let n = DaNode::parse_t(&self.sb, daddr, dp.ino, &buf, true)?;
                 let cnt = n.count as usize;
                 let (mut lo, mut hi) = (0usize, cnt);
                 while lo < hi {
