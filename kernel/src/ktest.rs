@@ -680,6 +680,43 @@ fn t_sync() -> T {
         t.check(DONE.load(Ordering::Acquire) == 4 && *IOM.lock() == 12_000, &format!("iolock: 4x3000 spin/steal contended, done {} total {}", DONE.load(Ordering::Acquire), *IOM.lock()));
     }
 
+    // IoMutex convoy/starvation bound: 4 threads hammer the lock with no sleeps for 2 s. No single
+    // wait may exceed 100 ms (a loaded host can stall a vCPU for 10+ ms, so a tighter bound flakes;
+    // the fixed lock measures well under 5 ms) and no thread may get under a tenth of the mean
+    // share, which is the real starvation detector.
+    {
+        static IOM2: sched::iolock::IoMutex<u64> = sched::iolock::IoMutex::new_spinning(0, "KTEST_IOM2", 0);
+        static CNT: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+        static DONE2: AtomicU32 = AtomicU32::new(0);
+        DONE2.store(0, Ordering::Release);
+        let t0 = now();
+        for i in 0..4usize {
+            CNT[i].store(0, Ordering::Release);
+            let _ = kthread::spawn("ktest-iom2", move || {
+                let mut k = 0u32;
+                while now() - t0 < 2_000_000_000 {
+                    let mut g = IOM2.lock();
+                    let n = if (k as usize + i) % 7 == 0 { 40_000 } else { 200 };
+                    let mut x = 0u64;
+                    for _ in 0..n { x = x.wrapping_add(core::hint::black_box(1)); }
+                    *g += 1;
+                    drop(g);
+                    CNT[i].fetch_add(1, Ordering::Relaxed);
+                    k += 1;
+                }
+                DONE2.fetch_add(1, Ordering::AcqRel);
+            });
+        }
+        let t1 = now();
+        while DONE2.load(Ordering::Acquire) < 4 && now() - t1 < 20_000_000_000 { kthread::msleep(5); }
+        let c: [u32; 4] = [CNT[0].load(Ordering::Acquire), CNT[1].load(Ordering::Acquire), CNT[2].load(Ordering::Acquire), CNT[3].load(Ordering::Acquire)];
+        let mean = (c[0] as u64 + c[1] as u64 + c[2] as u64 + c[3] as u64) / 4;
+        let min = *c.iter().min().unwrap() as u64;
+        let wmax = IOM2.stats().2;
+        t.check(DONE2.load(Ordering::Acquire) == 4 && wmax < 100_000_000 && min * 10 >= mean && min > 0,
+            &format!("iolock: no-gap hammer wait_max {} us, per-thread {:?}", wmax / 1000, c));
+    }
+
     // RwLock: 3 concurrent readers, then a writer that must see none.
     let mut rs = Vec::new();
     for _ in 0..3 {

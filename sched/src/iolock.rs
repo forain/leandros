@@ -160,7 +160,7 @@ impl<T> IoMutex<T> {
     #[track_caller]
     fn lock_inner(&self) -> Option<IoGuard<'_, T>> {
         let mut waited = 0u64;
-        if !self.raw.try_lock() && !(self.spin && self.spin_acquire()) {
+        if !self.raw.try_lock() && !(self.spin && (self.reclaim() || self.spin_acquire())) {
             let t0 = crate::monotonic_ns();
             // Queued even when the caller cannot sleep (a polling `lock()` is starved by the
             // hand-off to queued sleepers). A spinner is a RUNNING CPU: let it overtake sleeping
@@ -216,6 +216,14 @@ impl<T> IoMutex<T> {
         self.spinners.fetch_sub(1, Ordering::AcqRel);
         crate::preempt_enable();
         got
+    }
+
+    /// Take back a lock handed to a sleeper that has not run yet (bounded by `MAX_STEALS` in a row).
+    fn reclaim(&self) -> bool {
+        if self.steals.load(Ordering::Relaxed) >= MAX_STEALS { return false; }
+        if !self.raw.reclaim_handoff() { return false; }
+        self.steals.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Take the lock only if it is free right now (any context).

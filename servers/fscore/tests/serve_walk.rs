@@ -142,3 +142,36 @@ fn gated_dir_checked_on_cached_lookup() {
     assert!(matches!(walk(2), Err(Wr::E(e)) if e == EACCES));
     assert!(walk(1).is_ok());
 }
+
+// Lane cu4: the per-CPU component cache is validated by dentry/inode shard generations. An unlink that
+// invalidates `(dir, name)` must kill that entry (and only that), and a create of the same name afterwards
+// must be seen by the next walk, with the old inode never answered again.
+#[test]
+fn component_cache_follows_unlink_and_create() {
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let root = fs.root();
+    let d = fs.create(root, b"d", NewNode::Dir, 0o755, &cx).unwrap().ino;
+    let a = fs.create(d, b"a", NewNode::Reg, 0o644, &cx).unwrap().ino;
+    let b = fs.create(d, b"b", NewNode::Reg, 0o644, &cx).unwrap().ino;
+    let sv = Serve::new(fs.clone(), "/");
+    let h = FakeHost::new("");
+    let walk = |p: &str| sv.walk(&h, p.as_bytes(), p.as_bytes(), true, &xattr::Cred::ROOT, &cx).map(|n| n.ino);
+    let ok = |p: &str| match walk(p) { Ok(i) => i, Err(_) => panic!("walk {} failed", p) };
+    for _ in 0..3 { assert_eq!(ok("/d/a"), a.0); assert_eq!(ok("/d/b"), b.0); } // fills lc
+    // unlink a: the layer above the fs call invalidates the entry and the parent's attributes
+    fs.unlink(d, b"a", false, &cx).unwrap();
+    sv.inval_entry(d.0, b"a");
+    sv.drop_inode(d.0);
+    sv.drop_inode(a.0);
+    assert!(matches!(walk("/d/a"), Err(Wr::E(e)) if e == ENOENT));
+    assert!(matches!(walk("/d/a"), Err(Wr::E(e)) if e == ENOENT)); // negative dentry
+    assert_eq!(ok("/d/b"), b.0); // untouched sibling still answers
+    // create the name again: new inode, the negative entry must not survive
+    let a2 = fs.create(d, b"a", NewNode::Reg, 0o644, &cx).unwrap();
+    sv.inval_entry(d.0, b"a");
+    sv.drop_inode(d.0);
+    sv.seed(&h, d.0, b"a", &a2);
+    for _ in 0..3 { assert_eq!(ok("/d/a"), a2.ino.0); }
+    assert_ne!(a2.ino.0, a.0);
+}

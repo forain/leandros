@@ -26,8 +26,11 @@
 //!
 //! Hand-off semantics: `KSemaphore::up`, `KMutex` unlock and `KRwLock`
 //! unlock transfer ownership directly to the first queued waiter (FIFO), so a
-//! waiter that is woken always owns what it waited for; no thundering herd,
-//! no barging past sleepers. A waiter that times out at the same instant it
+//! waiter that is woken owns what it waited for; no thundering herd, no
+//! barging past sleepers. Exception: `KRawMutex::reclaim_handoff` (IoMutex
+//! adaptive spinning) may take a grant back from a sleeper that has not run
+//! yet, at most `MAX_RECLAIMS` times per waiter; the forced anti-starvation
+//! hand-off is never reclaimable. A waiter that times out at the same instant it
 //! is granted keeps the grant (reports success).
 //!
 //! Waits are uninterruptible: a signal makes the parked task runnable, the
@@ -244,6 +247,9 @@ pub enum LockClass {
     Resume,
 }
 
+/// Per-waiter bound on `reclaim_handoff` taking back its grant.
+const MAX_RECLAIMS: u8 = 3;
+
 struct WaitNode {
     pid: Pid,
     kind: u8,
@@ -252,6 +258,9 @@ struct WaitNode {
     /// `CLS_FIFO` nodes: how many classed waiters were queued ahead of it
     /// (the starvation bound of `LockClass::Prio`).
     bypassed: u16,
+    /// Times this waiter's grant was taken back by [`KRawMutex::reclaim_handoff`] (bounded by
+    /// `MAX_RECLAIMS`, saturated by a forced hand-off): starvation bound for a queued sleeper.
+    reclaims: u8,
     /// The waiter spins on `granted` instead of parking (it may not sleep):
     /// the granter must not `kwake` it.
     spin: bool,
@@ -267,7 +276,7 @@ struct WaitNode {
 
 impl WaitNode {
     fn new(kind: u8) -> Self {
-        Self { pid: crate::current_pid(), kind, cls: CLS_FIFO, bypassed: 0, spin: false,
+        Self { pid: crate::current_pid(), kind, cls: CLS_FIFO, bypassed: 0, reclaims: 0, spin: false,
                t0: crate::monotonic_ns(), granted: false, linked: false,
                next: core::ptr::null_mut(), prev: core::ptr::null_mut() }
     }
@@ -635,7 +644,8 @@ impl KRawMutex {
         // `spinners` before it enqueues, and its enqueue needs this spinlock, so
         // a nonzero count seen here means it will still `try_lock` (it finds the
         // lock free) rather than park behind a lock nobody will wake it for.
-        let allow_steal = spinners.load(Ordering::Acquire) != 0 && steals.load(Ordering::Relaxed) < max_steals;
+        let forced = steals.load(Ordering::Relaxed) >= max_steals;
+        let allow_steal = spinners.load(Ordering::Acquire) != 0 && !forced;
         if allow_steal && unsafe { !(*self.waiters.get()).is_empty() } { steals.fetch_add(1, Ordering::Relaxed); } else { steals.store(0, Ordering::Relaxed); }
         let prev = unsafe { *self.owner.get() };
         if prev != 0 { klock_dec(prev - 1); }
@@ -650,6 +660,8 @@ impl KRawMutex {
                 *self.owner.get() = (*n).pid + 1;
                 let spin = (*n).spin;
                 (*n).granted = true;
+                // The anti-starvation hand-off (steal budget spent) must stick.
+                if forced { (*n).reclaims = u8::MAX; }
                 *self.handoff.get() = if spin { core::ptr::null_mut() } else { n };
                 if spin { 0 } else { (*n).pid }
             },
@@ -657,6 +669,30 @@ impl KRawMutex {
         };
         self.lock.unlock_irqrestore(f);
         if pid != 0 { crate::kwake(pid); }
+    }
+
+    /// Take back a lock that was handed to a sleeping waiter which has not run yet (lane cu4): the
+    /// grantee goes back to the head of the queue (it parks again and is woken by the next
+    /// release) and the caller owns the lock. A convoy of sleepers, each handed the lock while
+    /// every running CPU queued behind it, costs one wake-up latency per acquisition; taking the
+    /// idle lock instead lets running CPUs keep going. False when there is no pending hand-off.
+    pub fn reclaim_handoff(&self) -> bool {
+        let f = self.lock.lock_irqsave();
+        let h = unsafe { *self.handoff.get() };
+        let ok = !h.is_null() && unsafe { *self.owner.get() } != 0 && unsafe { (*h).reclaims } < MAX_RECLAIMS;
+        if ok {
+            unsafe {
+                (*h).reclaims += 1;
+                (*h).granted = false;
+                (*self.waiters.get()).push_front(h);
+                *self.handoff.get() = core::ptr::null_mut();
+                let o = &mut *self.owner.get();
+                *o = Self::me();
+            }
+            klock_inc(Self::me() - 1);
+        }
+        self.lock.unlock_irqrestore(f);
+        ok
     }
 
     /// Lock, queueing as `class` says (see [`LockClass`]), giving up at the

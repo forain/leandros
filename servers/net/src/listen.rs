@@ -270,7 +270,7 @@ fn maintain_one(set: &mut SocketSet<'static>, dead: &mut alloc::vec::Vec<SocketH
     if let Some(a) = l.arm {
         match set.get::<tcp::Socket>(a).state() {
             tcp::State::Listen => {}
-            tcp::State::Closed => { crate::sockfree::remove(set, dead, a); l.arm = None; }
+            tcp::State::Closed => { if crate::syngate::diag::enabled() { crate::syngate::diag::out(&alloc::format!("[SYNDIAG] arm closed lid={} port={}\n", l.lid, l.ep.port)); } crate::sockfree::remove(set, dead, a); l.arm = None; }
             _ => { l.queue.push((a, now)); l.arm = None; }
         }
     }
@@ -282,6 +282,8 @@ fn maintain_one(set: &mut SocketSet<'static>, dead: &mut alloc::vec::Vec<SocketH
             // Reset by the peer, aborted by us (stuck handshake, address
             // gone) or timed out: nothing left to accept.
             tcp::State::Closed | tcp::State::TimeWait => {
+                let rp = set.get::<tcp::Socket>(h).remote_endpoint().map(|e| e.port).unwrap_or(0);
+                if crate::syngate::diag::enabled() { crate::syngate::diag::out(&alloc::format!("[SYNDIAG] queued conn gone before accept lid={} port={} rport={} st={:?}\n", l.lid, l.ep.port, rp, st)); }
                 crate::sockfree::remove(set, dead, h);
                 l.queue.remove(i);
                 continue;
