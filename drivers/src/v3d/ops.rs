@@ -166,18 +166,6 @@ fn submit_tfu(arg: usize, open_id: u32) -> Result<usize, DriverError> {
         }
         return Err(map_submit_err(e));
     }
-    {
-        static DBG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        let n = DBG.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if n < 8 || (kenv::sched::monotonic_ns() > 24_000_000_000 && n < 100000) {
-            let r = &a.regs;
-            let d = submit::tfu_dst_extent(r);
-            let s = submit::tfu_src_extent(r);
-            kenv::serial_debug(&alloc::format!(
-                "[v3d] TFU#{} icfg={:#x} iia={:#x} iis={:#x} ica={:#x} iua={:#x} ioa={:#x} ioc={:#x} ios={:#x} dstbo={:x?} srcbo={:x?} dext={:x?} sext={:x?}\n",
-                n, r.icfg, r.iia, r.iis, r.ica, r.iua, r.ioa, r.ioc, r.ios, dst, src, d, s));
-        }
-    }
     let job = queue::ClJob { kind: queue::JobKind::Tfu(a.regs), ..Default::default() };
     enqueue_single(job, &plan, &a.handles(), open_id)
 }
