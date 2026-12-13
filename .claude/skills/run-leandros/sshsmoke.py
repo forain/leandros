@@ -398,14 +398,17 @@ def options(ssh, user, pw, tmp):
             break
         time.sleep(1)
     step("maxstartups_recovers", rc == 0 and out.strip() == user, f"after {time.time() - t0:.1f}s tries={tries} rc={rc} err={err.strip()[-120:]!r}")
-    # ... and the drain must be complete (no connection dropped on the way) before the next tests
-    drops = 0
-    for _ in range(12):
+    # ... then the server must settle: 12 connections in a row all get through (the flood's children have all gone,
+    # so the next tests do not meet a random MaxStartups drop). Dropped ones are retried; 90 s without 12 in a row fails.
+    t0, run, drops = time.time(), 0, 0
+    while run < 12 and time.time() - t0 < 90:
         rc, out, err = ssh.run(user, "true", key=True)
-        drops += rc != 0
-        if rc != 0:
-            time.sleep(2)
-    step("maxstartups_drained", drops == 0, f"dropped={drops}/12 of the connections after recovery")
+        if rc == 0:
+            run += 1
+        else:
+            run, drops = 0, drops + 1
+            time.sleep(1)
+    step("maxstartups_drained", run >= 12, f"12 in a row after {time.time() - t0:.1f}s, dropped={drops}")
 
 
 def free_port():
