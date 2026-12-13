@@ -358,10 +358,13 @@ fn mesa_chain_below(w: u64, h: u64, cpp: u64, n: u32) -> u64 {
 fn tfu_iformat(icfg: u32) -> Option<TfuTiling> {
     Some(match (icfg >> TFU_ICFG_IFORMAT_SHIFT) & 0x1f {
         0 => TfuTiling::Raster,
-        11 => TfuTiling::Linear,
-        12 => TfuTiling::Ub1,
-        13 => TfuTiling::Ub2,
-        14 | 15 => TfuTiling::Uif,
+        // V3D 7.1 encoding as Mesa 26 programs it (LINEARTILE .. UIF_XOR = 3..7, like IOC FORMAT);
+        // the 11..15 of Mesa 25's v3d_tfu.h were wrong and made the kernel refuse every tiled
+        // source on the Pi ("Failed to submit TFU job").
+        3 => TfuTiling::Linear,
+        4 => TfuTiling::Ub1,
+        5 => TfuTiling::Ub2,
+        6 | 7 => TfuTiling::Uif,
         _ => return None,
     })
 }
