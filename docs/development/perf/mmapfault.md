@@ -131,6 +131,11 @@ faults on private mappings still COW, shared-writable "write-around" keeps its o
 unchanged. ec2bench: `mmap_fault_cached` now touches 2 x 16384 pages per run; new rows `mmap_sparse` (1 page per
 64 KiB over the 64 MiB file) and `mmap_sparse1m` (1 page per MiB), both with `rss_pages_per_touch`.
 
+Caveats: the value is rounded down to a power of two (e.g. 100 becomes 64). `faalign` only affects the
+cache-hit path; a cache-miss read-ahead always runs forward from the fault. The shared-write write-around loop
+ignores `fawin` (fixed 16 pages). With `fawin=128` the miss bounce buffer is 512 KiB per fault. The cache-hit
+path keeps a 16-entry stack array for windows up to 16 and only zero-fills the 128-entry one for larger windows.
+
 x86_64 KVM perfab (`L` only, FSROWS subset, 3 reps; second sweep 5 reps; load average 4-10 on the host, spread
 of a cell is +-10-20 %, so differences below that are noise). ns/page, exec = us/exec:
 

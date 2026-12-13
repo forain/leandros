@@ -1569,7 +1569,14 @@ impl AddressSpace {
                         // whole file-offset-aligned window around the fault (pages before it
                         // too); otherwise the window starts at the fault and runs forward.
                         let win = FAWIN.load(Ordering::Relaxed);
-                        let mut run = [0usize; FAWIN_MAX];
+                        // Default window (<=16) stays a small stack array; the big
+                        // one is only zero-filled when a larger window is asked for.
+                        let mut small = [0usize; 16];
+                        let mut big: [usize; FAWIN_MAX];
+                        let run: &mut [usize] = if win <= 16 { &mut small } else {
+                            big = [0usize; FAWIN_MAX];
+                            &mut big
+                        };
                         let (lo, hi) = if FAALIGN.load(Ordering::Relaxed) {
                             let back = (pg0 as usize & (win - 1)).min(page_idx);
                             (page_idx - back, (page_idx - back + win).min(region_pages))
