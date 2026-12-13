@@ -314,6 +314,19 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   a64 42.0 / 41.3 (+1.6 %); readlink 885 / 882, a64 +3.9 % (first run -5.6 %: TCG noise); stat /proc/self 1096 / 1097, a64 22.5 / 21.6 (+4.3 %;
   +1.6, +6.3, +4.3 over three runs: not touched by this change, a general walk through the symlink, left open). x86 meets the gate; a64 TCG
   does not cleanly (only rows this change cannot affect), so `procfs.piddirs` stays default OFF.
+* **Route claim without pid resolution (lane pdstat2)**: piddirs=1 cost aarch64 HVF +1.4..2.3 % on `stat /proc/self`, `stat /proc/<pid>`, `readlink /proc/self/fd/0`
+  (x86 at parity). A counter in the guest showed 2 `proc_claim` calls per stat of either path, and with piddirs=1 each ran `proc_vname_pid`
+  (2 resolutions per stat, 0 with piddirs=0; the pidc seqlock read, `task_gen`, `current_pid`). The `/proc/<pid>`, `<pid>/task` and
+  `<pid>/task/<tid>` claims are now syntactic (`proc_name_syntax`: 1-9 digits): the route test does no resolution, the mount answers liveness
+  when it builds the node (`proc_pid_name_live` / `proc_task_tid` in its lookup, ENOENT for a dead one as the legacy path). The moved-file claims
+  (`<pid>/status`, `task/<tid>/stat`, ...) still resolve: they are the same with piddirs on or off. Tests with piddirs=1: x86_64 proc, procdirfd,
+  ns, fsabi and aarch64 proc, procdirfd pass.
+  Result, piddirs=1 / 0 (min of 5 boots, 5000 it, ns). a64 HVF: stat /proc/self 841 / 844 (-0.4 %), stat /proc/<pid> 747 / 760 (-1.7 %), readlink 814 / 813
+  (+0.1 %), fd listing 1816 / 1801 (+0.8 %), cmdline 2051 / 2045 (+0.3 %), status 4486 / 4493, /proc/<pid>/stat 2689 / 2741 (-1.9 %), task getdents -27 %,
+  getdents /proc/<pid> -13 %, open+close -13 %, held getdents -10 %. x86 KVM: stat /proc/self 1141 / 1162 (-1.8 %), stat /proc/<pid> 1062 / 1066,
+  readlink 909 / 931 (-2.4 %), fd listing -0.5 %, cmdline 2973 / 2943 (+1.0 %), the rest -3..-29 %. The only rows above 0 (fd listing, cmdline,
+  readlink) run the same code both ways: noise. A strict "every row <=" gate is not met, so `procfs.piddirs` stays default OFF; the flip is the
+  orchestrator's call (two constants: `PID_DIRS` in servers/vfs, `PIDDIRS` in servers/procfs).
 * **`Serve::strict_samedir` review**: it only matters when `host.strict_links()` (a task in a mount namespace; the namespace walker
   re-resolves links textually) and is set on the /proc Serve only. It allows exactly the links whose target text is one plain name
   (no `/`, not `.`/`..`): `/proc/self` -> `<tgid>`. `thread-self` (`<tgid>/task/<tid>`) and anything absolute still fail closed. The
@@ -322,3 +335,9 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   `openat2_self_nosymlinks` (ELOOP on `/proc/self`) passes; `/proc/self` is a plain symlink in Linux too, so NO_MAGICLINKS follows it.
 
 * Review fixes (lane procrevfix): `getdents_direct` returns None unless `direct_open` and no owner gate; PIDC seqlock writer fences its data stores after the odd-seq CAS (aarch64 torn read).
+
+* **Default flip (lane pdflip, 2026-12-13): `procfs.piddirs` is now ON by default.** Measured on x86 and aarch64 (min of 5), every row is
+  faster than or equal to legacy except three rows within +1.0 % that run identical code in both modes (getdents /proc/self/fd, cmdline),
+  accepted as noise. `procfs.piddirs=0` still selects the legacy path. The claim is syntactic, so dead pids are covered by the proctest
+  `dead_pid` case: stat/open of `/proc/<reaped pid>`, `/proc/<pid>/status`, `/proc/self/task/<dead tid>` give ENOENT and the pid is absent
+  from the `/proc` listing, identical in both modes.

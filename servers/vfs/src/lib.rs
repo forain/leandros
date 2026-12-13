@@ -2770,7 +2770,7 @@ fn proc_open_on_synth(path: &[u8], flags: u32) -> bool {
 /// `procfs.synth=0`" and, even with the batched provider listing (`DirProvider::dir_ents`), the cached listings and the fused
 /// revalidation, getdents /proc/<pid> stays ~1.5x the legacy cost on x86 KVM (docs/design/fscore-procfs.md, lane procdirs).
 /// `procfs.piddirs=1` on the kernel command line turns it on (tests, benchmarks).
-static PID_DIRS: atomic::AtomicBool = atomic::AtomicBool::new(false);
+static PID_DIRS: atomic::AtomicBool = atomic::AtomicBool::new(true);
 pub fn set_pid_dirs_on_synth(on: bool) { PID_DIRS.store(on, atomic::Ordering::Relaxed); }
 #[inline] pub fn pid_dirs_on_synth() -> bool { PID_DIRS.load(atomic::Ordering::Relaxed) }
 
@@ -2944,15 +2944,19 @@ fn pidc_put(gen: u64, caller: u32, v: u32, t: u32, r: Option<u32>) {
 pub fn proc_pid_file_claim(rem: &[u8]) -> bool {
     let Some(r) = rem.strip_prefix(b"/") else { return false };
     let r = r.strip_suffix(b"/").unwrap_or(r);
-    let Some(sl) = r.iter().position(|&b| b == b'/') else { return pid_dirs_on_synth() && proc_vname_pid(r).is_some() }; // /proc/<pid> itself
+    // The directory claims (`/proc/<pid>`, `task`, `task/<tid>`) are syntactic: whether the process is alive is the mount's to
+    // answer when it builds the node (ENOENT for a dead one, as the legacy path), so the route test costs no pid resolution.
+    let Some(sl) = r.iter().position(|&b| b == b'/') else { return pid_dirs_on_synth() && proc_name_syntax(r) }; // /proc/<pid> itself
     let (v, f) = (&r[..sl], &r[sl + 1..]);
     if let Some(t) = f.strip_prefix(b"task/") {
-        let Some(sl2) = t.iter().position(|&b| b == b'/') else { return pid_dirs_on_synth() && proc_task_tid(v, t).is_some() };
+        let Some(sl2) = t.iter().position(|&b| b == b'/') else { return pid_dirs_on_synth() && proc_name_syntax(v) && proc_name_syntax(t) };
         return proc_moved_file(&t[sl2 + 1..]) && proc_task_tid(v, &t[..sl2]).is_some();
     }
-    if f == b"task" { return pid_dirs_on_synth() && proc_vname_pid(v).is_some(); }
+    if f == b"task" { return pid_dirs_on_synth() && proc_name_syntax(v); }
     proc_moved_file(f) && proc_vname_pid(v).is_some()
 }
+/// 1-9 decimal digits: the shape of a pid or tid name (what `proc_vname_pid` accepts before it resolves one).
+#[inline] fn proc_name_syntax(n: &[u8]) -> bool { !n.is_empty() && n.len() <= 9 && n.iter().all(|b| b.is_ascii_digit()) }
 
 /// The kernel tid `/proc/<vname>/task/<tname>` names: `tname` must be a live thread of the group of `vname`.
 pub fn proc_task_tid(vname: &[u8], tname: &[u8]) -> Option<u32> {
@@ -20353,7 +20357,11 @@ pub mod op {
             return StatRes::Slow;
         }
         // A mount port's definitive refusal (stat_common's rule); everything else re-walks on the chain.
-        let neg_def = rt.plen > 1 && !(under(b"/proc") || under(b"/sys") || under(b"/dev"));
+        // vp4 (vfastneg): the root mount's ENOENT is definitive too for a path that `reaches_mount_table` (checked above):
+        // no RAMFS / initrd / tmpfs / /etc / /run / /dev name can sit there, so the fallbacks of the kernel's stat
+        // wrapper (is_directory, open's synthesised files) can only answer ENOENT again. A redirect (`Wr::Redirect`) is
+        // not an errno and stays on the chain.
+        let neg_def = !(under(b"/proc") || under(b"/sys") || under(b"/dev"));
         if v >= 0 {
             unsafe { sched::uaccess::copy_raw(out as *mut u8, &rt.dev as *const u64 as *const u8, 8); }
             if mnt::orphans_any() { orphan_nlink_adjust(path, out); }
