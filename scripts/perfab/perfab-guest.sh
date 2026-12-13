@@ -30,11 +30,16 @@ run1() {
 # fs group: mount the first 2 GiB NVMe namespace that accepts fs type $1 (options $2) at $3.
 fsmount() {
     mkdir -p "$3"
-    for d in /dev/nvme*n1; do
-        [ -b "$d" ] || continue
-        o="$("$B" blk "$d" randread 4096 1 0.1 1 2>/dev/null)"; z="${o#*size_mib\":}"; z="${z%%[!0-9]*}"
-        [ "$z" = 2048 ] || continue
-        if [ -n "$2" ]; then mount -t "$1" -o "$2" "$d" "$3" 2>/dev/null && return 0; else mount -t "$1" "$d" "$3" 2>/dev/null && return 0; fi
+    # NVMe namespaces can still be enumerating (L) when the first row group starts, and the size probe can fail once: retry the whole scan
+    for try in 1 2 3 4 5; do
+        for d in /dev/nvme*n1; do
+            [ -b "$d" ] || continue
+            o="$("$B" blk "$d" randread 4096 1 0.1 1 2>/dev/null)"; z="${o#*size_mib\":}"; z="${z%%[!0-9]*}"
+            [ "$z" = 2048 ] || continue
+            if [ -n "$2" ]; then mount -t "$1" -o "$2" "$d" "$3" 2>/dev/null && return 0; else mount -t "$1" "$d" "$3" 2>/dev/null && return 0; fi
+        done
+        echo "perfab-guest: fsmount $1 try $try failed (devs: $(ls /dev/nvme*n1 2>/dev/null | tr '\n' ' '))" >&2
+        sleep 2
     done
     return 1
 }
