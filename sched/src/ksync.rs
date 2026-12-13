@@ -537,6 +537,7 @@ impl KRawMutex {
         ok
     }
 
+    #[track_caller]
     pub fn try_lock(&self) -> bool {
         let f = self.lock.lock_irqsave();
         let o = unsafe { &mut *self.owner.get() };
@@ -787,6 +788,7 @@ impl<T> KMutex<T> {
     pub const fn new(v: T) -> Self { Self { raw: KRawMutex::new(), data: UnsafeCell::new(v) } }
     #[track_caller]
     pub fn lock(&self) -> KMutexGuard<'_, T> { self.raw.lock(); KMutexGuard { m: self } }
+    #[track_caller]
     pub fn try_lock(&self) -> Option<KMutexGuard<'_, T>> {
         if self.raw.try_lock() { Some(KMutexGuard { m: self }) } else { None }
     }

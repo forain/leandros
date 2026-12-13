@@ -227,6 +227,7 @@ impl<T> IoMutex<T> {
     }
 
     /// Take the lock only if it is free right now (any context).
+    #[track_caller]
     pub fn try_lock(&self) -> Option<IoGuard<'_, T>> {
         if !self.raw.try_lock() { return None; }
         self.note_acquired()

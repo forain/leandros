@@ -760,6 +760,7 @@ fn stage_bytes(cpu: usize, bytes: &[u8], direct: bool) {
 
 /// `OUTBOX.lock()` with the wedge spin probe: a CPU stuck behind a stalled
 /// holder says so on the raw UART instead of going silent.
+#[track_caller]
 fn outbox_lock() -> spin::MutexGuard<'static, Outbox> {
     let mut sp = sched::wedge::Spin::new();
     loop {
