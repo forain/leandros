@@ -322,6 +322,8 @@ fn serve_mount_pinned(
     let fs_for_bind = fs.clone();
     let sv = fscore::serve::Serve::new(fs, mp);
     fs_for_bind.bind_serve(Arc::downgrade(&sv) as alloc::sync::Weak<dyn core::any::Any + Send + Sync>);
+    // xfs: the port handler is plain `Serve::handle`, so the VFS may open/stat/close without a message (knob `xfs.direct=0` = old path).
+    if ty.name() == "xfs" && !crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "xfs.direct=0") { sv.set_direct(true); }
     fscore::serve::register(port, sv.clone());
     // The fence goes up before the port is reachable: from here on nobody else can write the device.
     let fenced = fence && dev.is_some();

@@ -210,10 +210,41 @@ impl xfs_log::BlockDev for RoBlk {
 /// `XfsFs` the generic serve-mount (kernel `fstype::serve_mount`) holds; dropped with it.
 pub(crate) struct XMount {
     fs: Fs<RoBlk>,
+    /// Verified inodes (read-only volume: an inode never changes under us). Bounded; dropped by `drop_caches`.
+    icache: Mutex<BTreeMap<u64, Arc<Inode>>>,
+    /// Inode-btree chunk records by `ino >> 6`.
+    chunks: Mutex<BTreeMap<u64, xfs_core::btree::InobtRec>>,
 }
 
+/// Inodes kept verified in memory per mount (about 1 KiB each).
+const ICACHE_MAX: usize = 8192;
+
 impl XMount {
-    fn iget(&self, ino: u64) -> core::result::Result<Inode, i32> { self.fs.iget(ino).map_err(errno_of) }
+    fn iget(&self, ino: u64) -> core::result::Result<Arc<Inode>, i32> {
+        if let Some(ip) = self.icache.lock().get(&ino) { return Ok(ip.clone()); }
+        // The inode btree is walked once per 64-inode chunk, not once per inode.
+        let key = ino >> 6;
+        let cached = self.chunks.lock().get(&key).copied();
+        let rec = match cached {
+            Some(r) => r,
+            None => {
+                let r = self.fs.inode_chunk(ino).map_err(errno_of)?;
+                let Some(r) = r else { return Err(EUCLEAN) };
+                let mut g = self.chunks.lock();
+                if g.len() >= ICACHE_MAX { g.clear(); }
+                g.insert(key, r);
+                r
+            }
+        };
+        let slot = self.fs.sb.ino_agino(ino).wrapping_sub(rec.startino);
+        if slot >= 64 || !rec.slot_present(slot) || rec.slot_free(slot) { return Err(EUCLEAN); }
+        let ip = Arc::new(self.fs.iget_unchecked(ino).map_err(errno_of)?);
+        let mut g = self.icache.lock();
+        if g.len() >= ICACHE_MAX { g.clear(); }
+        g.insert(ino, ip.clone());
+        Ok(ip)
+    }
+    pub(crate) fn drop_icache(&self) -> usize { let mut g = self.icache.lock(); let n = g.len(); g.clear(); self.chunks.lock().clear(); n }
 }
 
 impl Drop for XMount {
@@ -291,7 +322,7 @@ pub fn get_tree(dev_idx: usize, read_only: bool, knobs: Knobs) -> core::result::
         if dirty { kenv::log("[XFS] dirty log: reading the on-disk state as it lies (norecovery)\n"); }
         fs
     };
-    let m = Arc::new(XMount { fs });
+    let m = Arc::new(XMount { fs, icache: Mutex::new(BTreeMap::new()), chunks: Mutex::new(BTreeMap::new()) });
     kenv::log("[XFS] mounted read-only, ");
     kenv::log_dec(m.fs.sb.agcount as u64);
     kenv::log(" AGs, write fence up\n");

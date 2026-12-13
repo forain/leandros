@@ -17,7 +17,23 @@ const fn make_table() -> [u32; 256] {
     }
     t
 }
-static TABLE: [u32; 256] = make_table();
+/// Slicing-by-8 tables: `T[0]` is the plain byte table, `T[k][i]` the CRC of byte `i` followed by `k` zero bytes.
+const fn make_tables() -> [[u32; 256]; 8] {
+    let mut t = [[0u32; 256]; 8];
+    t[0] = make_table();
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let p = t[k - 1][i];
+            t[k][i] = (p >> 8) ^ t[0][(p & 0xff) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    t
+}
+static TABLES: [[u32; 256]; 8] = make_tables();
 
 /// Plain CRC32c of `data` (init and final xor 0xffffffff).
 pub fn crc32c(data: &[u8]) -> u32 {
@@ -25,8 +41,16 @@ pub fn crc32c(data: &[u8]) -> u32 {
 }
 
 fn crc32c_raw(mut c: u32, data: &[u8]) -> u32 {
-    for &b in data {
-        c = TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+    let t = &TABLES;
+    let mut chunks = data.chunks_exact(8);
+    for ch in &mut chunks {
+        let lo = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ c;
+        let hi = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
+        c = t[7][(lo & 0xff) as usize] ^ t[6][((lo >> 8) & 0xff) as usize] ^ t[5][((lo >> 16) & 0xff) as usize] ^ t[4][(lo >> 24) as usize]
+            ^ t[3][(hi & 0xff) as usize] ^ t[2][((hi >> 8) & 0xff) as usize] ^ t[1][((hi >> 16) & 0xff) as usize] ^ t[0][(hi >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        c = t[0][((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
     }
     c
 }

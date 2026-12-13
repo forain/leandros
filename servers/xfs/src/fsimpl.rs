@@ -28,7 +28,7 @@ impl XfsFs {
     fn mount(&self) -> R<Arc<XMount>> { Ok(self.m.clone()) }
     fn run_inode(&self, ino: Ino) -> R<Arc<Inode>> {
         if let Some(e) = self.runs.lock().iter().find(|e| e.0 == ino.0) { return Ok(e.1.clone()); }
-        let ip = Arc::new(self.m.iget(ino.0).map_err(|e| Errno(-e))?);
+        let ip = self.m.iget(ino.0).map_err(|e| Errno(-e))?;
         let mut g = self.runs.lock();
         if g.len() >= 8 { g.remove(0); }
         g.push((ino.0, ip.clone()));
@@ -102,7 +102,7 @@ impl fscore::SuperOps for XfsFs {
     fn drop_block_caches(&self) { self.drop_block_caches_counted(); }
     fn drop_block_caches_counted(&self) -> (usize, usize) {
         let mut r = self.runs.lock(); let nr = r.len(); r.clear(); drop(r);
-        (self.m.fs.dev().drop_cache() + nr, 0)
+        { self.m.fs.forget_verified(); (self.m.fs.dev().drop_cache() + nr + self.m.drop_icache(), 0) }
     }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         let m = self.mount()?;

@@ -2083,11 +2083,20 @@ static ACT_WB_TOTAL: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 static ACT_WB_DONE: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 
 fn act_set(code: u64, loc: &'static core::panic::Location<'static>) {
-    ACT_CODE.store(code, atomic::Ordering::Relaxed);
-    ACT_LOC.store(loc as *const _ as usize, atomic::Ordering::Relaxed);
-    ACT_T0.store(sched::monotonic_ns(), atomic::Ordering::Relaxed);
-    ACT_WB_TOTAL.store(0, atomic::Ordering::Relaxed);
-    ACT_WB_DONE.store(0, atomic::Ordering::Relaxed);
+    // Every lock acquisition runs this: no clock read for the plain "holds the
+    // lock" state (its age is the lock's own hold time, T0 == 0), and a store
+    // only when the value changes, so the lines stay shared between CPUs that
+    // take the lock in turn (create/unlink t4: monotonic_ns was 7% of the guest).
+    let l = loc as *const _ as usize;
+    if ACT_CODE.load(atomic::Ordering::Relaxed) != code { ACT_CODE.store(code, atomic::Ordering::Relaxed); }
+    if ACT_LOC.load(atomic::Ordering::Relaxed) != l { ACT_LOC.store(l, atomic::Ordering::Relaxed); }
+    if code == ACT_LOCKED {
+        if ACT_T0.load(atomic::Ordering::Relaxed) != 0 { ACT_T0.store(0, atomic::Ordering::Relaxed); }
+    } else {
+        ACT_T0.store(sched::monotonic_ns(), atomic::Ordering::Relaxed);
+    }
+    if ACT_WB_TOTAL.load(atomic::Ordering::Relaxed) != 0 { ACT_WB_TOTAL.store(0, atomic::Ordering::Relaxed); }
+    if ACT_WB_DONE.load(atomic::Ordering::Relaxed) != 0 { ACT_WB_DONE.store(0, atomic::Ordering::Relaxed); }
 }
 
 #[track_caller]
@@ -2142,7 +2151,7 @@ pub fn lock_snapshot() -> FsLockSnapshot {
         owner_pid,
         hold_ns: if owner_pid != 0 { hold_ns } else { 0 },
         waiters, oldest_pid, oldest_wait_ns, activity,
-        op_age_ns: sched::monotonic_ns().saturating_sub(ACT_T0.load(atomic::Ordering::Relaxed)),
+        op_age_ns: match ACT_T0.load(atomic::Ordering::Relaxed) { 0 => hold_ns, t0 => sched::monotonic_ns().saturating_sub(t0) },
         wb_total: ACT_WB_TOTAL.load(atomic::Ordering::Relaxed),
         wb_done: ACT_WB_DONE.load(atomic::Ordering::Relaxed),
     }
@@ -6190,9 +6199,13 @@ fn free_inode_data_and_nodes_walk(ms: &mut MountState, ino: u32) {
     let iblk = read_block_copy(ms, iblkaddr);
 
     // Inline direct addresses.
+    // (Base and end are read once; 0 is no block. A 923-slot loop of
+    // inode_get_blkaddr calls was 7% of a create+unlink.)
     let max_direct = inode_max_direct(&iblk);
+    let abase = inode_addr_base(&iblk);
     for i in 0..max_direct {
-        free_block(ms, inode_get_blkaddr(&iblk, i));
+        let a = r32(&iblk, abase + i * 4);
+        if a != 0 { free_block(ms, a); }
     }
 
     // i_nid[0], i_nid[1]: direct nodes.
