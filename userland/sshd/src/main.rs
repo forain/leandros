@@ -691,7 +691,10 @@ async fn spawn_child(stream: tokio::net::TcpStream, peer: SocketAddr, grace: u64
     use std::os::unix::process::CommandExt;
     use tokio::io::AsyncReadExt;
     let Some((exe, args, to_stderr)) = CHILD_CMD.get() else { return };
-    let Ok(std_stream) = stream.into_std() else { return };
+    let std_stream = match stream.into_std() {
+        Ok(s) => s,
+        Err(e) => { log(&format!("{peer}: DIAG into_std failed: {e}")); return; }
+    };
     let _ = std_stream.set_nonblocking(false);
     let mut sv = [0i32; 2];
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) } != 0 {
@@ -727,7 +730,7 @@ async fn spawn_child(stream: tokio::net::TcpStream, peer: SocketAddr, grace: u64
     drop(std_stream);
     drop(theirs);
     let mut child = match spawned {
-        Ok(c) => c,
+        Ok(c) => { log(&format!("{peer}: DIAG spawned pid={:?}", c.id())); c }
         Err(e) => {
             log(&format!("{peer}: cannot start {exe}: {e}"));
             return;
@@ -763,6 +766,8 @@ async fn spawn_child(stream: tokio::net::TcpStream, peer: SocketAddr, grace: u64
                 if let Ok(st) = st {
                     if !st.success() {
                         log(&format!("{peer}: connection process ended abnormally: {st}"));
+                    } else {
+                        log(&format!("{peer}: DIAG connection process exited 0"));
                     }
                 }
                 break;
@@ -815,6 +820,7 @@ async fn serve(cfg: Config, fp: String) {
             loop {
                 match l.accept().await {
                     Ok((stream, peer)) => {
+                        log(&format!("{peer}: DIAG accepted fd={} unauth={}", std::os::fd::AsRawFd::as_raw_fd(&stream), UNAUTH.load(std::sync::atomic::Ordering::Relaxed)));
                         let Some(slot) = admit(cfg.max_startups) else {
                             log(&format!("{peer}: dropping connection (MaxStartups)"));
                             continue;

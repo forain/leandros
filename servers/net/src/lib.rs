@@ -4227,6 +4227,7 @@ fn poll_stack<D: syngate::Frames>(s: &mut NetStack, dev: &mut D, timestamp: Inst
         changed |= s.interface.poll(timestamp, &mut gate, &mut s.socket_set);
         mask |= readiness_moved(&mut s.socket_set, &mut s.inet_seq, &mut s.rdy, sid, keys);
         mask |= listen::maintain(s, sched::monotonic_ns(), keys);
+        syngate::diag::check(&s.socket_set);
         if !gate.again() || repolls >= syngate::MAX_REPOLLS { break; }
         repolls += 1;
     }

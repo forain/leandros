@@ -570,6 +570,9 @@ def forwarding(ssh, user, pw, tmp):
     e1, e2 = errtxt(p1)[-700:], errtxt(p2)[-700:]
     stop(p1)
     stop(p2)
+    if not ok:
+        _, sl, _ = sudo_sh(ssh, user, pw, "tail -40 /var/log/sshd.log")
+        print(f"DIAG fwd_remote sshd.log: {sl[-3000:]!r}", flush=True)
     step("fwd_remote", ok, f"got={got[:20]!r} rp={rp} -R_rc={r1} -L_rc={r2}" + ("" if ok else f" -R_err={e1!r} -L_err={e2!r}"))
 
     # -R with port 0: the server picks a port and reports it
@@ -638,6 +641,9 @@ def forwarding(ssh, user, pw, tmp):
     got = tcp_exchange(lp2, payload=b"ping-P\n", want=b"ping-P")
     stop(p)
     stop(p2)
+    if b"ping-P" not in got:
+        _, sl, _ = sudo_sh(ssh, user, pw, "tail -40 /var/log/sshd.log")
+        print(f"DIAG permitlisten -R_rc={p.returncode} -L_rc={p2.returncode} sshd.log: {sl[-3000:]!r}", flush=True)
     step("fwd_permitlisten_allowed", b"ping-P" in got, f"got={got[:20]!r}")
     srv.close()
     set_keys(ssh, user, pw, pub)
@@ -1722,7 +1728,8 @@ def privsep_isolation(ssh, user, pw):
     # Post-auth: the network process stays uid 22; a root monitor (not the listener) is its parent.
     pid, fd = pty.fork()
     if pid == 0:
-        os.execvpe("ssh", ["ssh", *ssh.pw_opts(), "-tt", "-p", str(ssh.port), f"{user}@{ssh.host}", "cat"], ssh.env(pw))
+        opts = ["LogLevel=DEBUG1" if o == "LogLevel=ERROR" else o for o in ssh.pw_opts()]
+        os.execvpe("ssh", ["ssh", *opts, "-E", f"/tmp/sshdie-B-{os.getppid()}.log", "-tt", "-p", str(ssh.port), f"{user}@{ssh.host}", "cat"], ssh.env(pw))
     try:
         time.sleep(4)
         d = sshd_detail(ssh, user, pw)
@@ -2020,6 +2027,15 @@ def privsep_crash(ssh, user, pw):
         b_still = say("hello-b2", "hello-b2")
         rc, out, _ = ssh.run(user, "id -un", pw, timeout=30)
         login = rc == 0 and user in out
+        if not (b_ok and isolated and same and b_still and login and a_eof):
+            try:
+                bl = open(f"/tmp/sshdie-B-{os.getpid()}.log", "rb").read()[-2500:]
+            except OSError as e:
+                bl = repr(e).encode()
+            print(f"DIAG B -E log: {bl!r}", flush=True)
+            _, sl, _ = sudo_sh(ssh, user, pw, "tail -60 /var/log/sshd.log")
+            print(f"DIAG sshd.log: {sl[-4000:]!r}", flush=True)
+            print(f"DIAG B pty saw remote echo: {b''.join(b_log).count(b'hello-b') >= 2}", flush=True)
         step("privsep_crash_isolated", b_ok and isolated and same and b_still and login and a_eof,
              f"procs={after} victim={victim} gone={gone} eof_s={eof_s:.1f} session_b={b_ok} preauth_child={isolated} probe_eof={a_eof} listener_unchanged={same} b_survives={b_still} new_login={login}")
     finally:
