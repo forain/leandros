@@ -1401,6 +1401,10 @@ pub fn discover_gich() {
 fn gich_quiesce_if_present() {
     let p = gich_base();
     if p == 0 || is_v3() { return; }
+    // QEMU virt (GICH at 0x0803_0000): a fresh VM has no leftover EL2 state, and under KVM (Pi 5 / GICv2 hosts) the
+    // frame is not backed for an EL1 guest: touching it was a synchronous external abort at boot (EL1 Sync Fault, ELR in
+    // this function), so no guest booted under KVM since 8f90098a8.
+    if p == 0x0803_0000 { return; }
     unsafe { gich_quiesce(mm::phys_to_virt(p)); }
 }
 
