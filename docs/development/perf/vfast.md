@@ -54,3 +54,22 @@ Mode 0 costs one `mode()` load in `stat_fast` and `vfs::op::stat` (no `rel_of`, 
 negative) and `vfast_storm_f2fs`, `vfast_storm_mnt` (a child stats `<dir>/x` 30000 times while the parent mounts and unmounts
 a tmpfs on `<dir>` 80 times, checking its own stat after every step). Run the lot with `--cmdline vfs.fast=2` and look for
 `mismatch 0` in `grep ^vfast /proc/lockstat`.
+
+## vp4 `vfastneg`: definitive ENOENT on the root mount, long keys, access
+
+* `ENOENT`/`ENOTDIR`/`EACCES` from the root mount (`plen == 1`) is now definitive for a plain path (one that
+  `reaches_mount_table`, not under /proc /sys /dev) when `vfs.fast` is on. The comment in `stat_common` ("the root's ENOENT is
+  not final, `open` synthesises files") concerns names the VFS owns (/etc/mtab, /run, RAMFS, initrd, tmpfs roots, /dev);
+  `reaches_mount_table` already excludes every one of them, so the kernel wrapper's fallbacks (`is_directory`, `VFS_OPEN`)
+  could only answer ENOENT again. A redirect is not an errno and stays on the chain. With the knob off nothing changes.
+* The fscore path cache key (`LC_NAME`) and the memo's `REL_MAX` went from 31 to 63 bytes: `/usr/lib/<arch>/libfoo.so` style
+  PATH/lib probes now fit. No new invalidation scheme: negative entries are the existing `PC_NEG` entries (cgen/epoch) and
+  the memo's ENOENT flag is covered by `VFAST_GEN`.
+* `access`/`faccessat`: with the knob on, `sys_faccessat` first asks `stat_fast`: a definitive errno is the answer, and a
+  hit with `F_OK` is 0. Other modes and misses take the unchanged general path. `vfs.fast=2` compares the general answer
+  with the memo's refusal (`[vfast] MISMATCH access <path>`).
+* Credentials: a negative is only ever put in the path cache when the walk needed no credential build (vp3), so a missing
+  name below a 0700 directory stays `EACCES` for other uids even after root primed it.
+* vfstest: `vfast_neg_{tmpfs,f2fs,root}` (stat/lstat/access of a missing name, then create / link / rename / symlink / mkdir
+  / unlink, long names), `vfast_neg_perm_root`, `vfast_neg_storm_{f2fs,root}` (a child stat/access-loops while the parent
+  creates and unlinks 1000 times: never ENOENT while the file exists).
