@@ -30,6 +30,7 @@ members = [
     "lib/netctl-abi",
     "lib/bt-host",
     "lib/hevcparse",
+    "lib/fscrc",
     "lib/xfs-core",
     "lib/xfs-log",
     "lib/instsetup",

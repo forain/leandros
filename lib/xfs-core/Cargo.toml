@@ -6,7 +6,7 @@
 # and from observed behaviour on test images (xfs_db as a black-box oracle). Linux fs/xfs and
 # xfsprogs (GPL-2.0-only) were NOT read; nothing here is copied from them.
 #
-# No dependencies and no workspace inheritance on purpose.
+# Only dependency: fscrc (CRC32c). No workspace inheritance on purpose.
 # Host tests (the repo's .cargo config defaults to the kernel target):
 #   tests/xfs/fmt-test.sh   (makes the images, then runs cargo test -p xfs-core on the host)
 [package]
@@ -17,6 +17,7 @@ license = "GPL-3.0"
 publish = false
 
 [dependencies]
+fscrc = { path = "../fscrc" }
 
 # The host walk test also reads dirty images through the log replay of xfs-log (which depends on
 # this crate: a dev-dependency cycle is fine for integration tests).

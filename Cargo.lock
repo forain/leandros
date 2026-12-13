@@ -178,6 +178,7 @@ version = "0.1.0"
 dependencies = [
  "drivers",
  "fscore",
+ "fscrc",
  "ipc",
  "mm",
  "sched",
@@ -196,6 +197,10 @@ dependencies = [
  "spin",
  "xattr",
 ]
+
+[[package]]
+name = "fscrc"
+version = "0.1.0"
 
 [[package]]
 name = "fuse-server"
@@ -1025,6 +1030,7 @@ version = "0.1.0"
 name = "xfs-core"
 version = "0.1.0"
 dependencies = [
+ "fscrc",
  "xfs-log",
 ]
 

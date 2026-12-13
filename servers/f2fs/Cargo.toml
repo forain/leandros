@@ -19,3 +19,4 @@ spin    = "0.9"
 vfs-server = { path = "../vfs" }
 fscore = { path = "../fscore", features = ["kernel", "kstore"] }
 xattr   = { path = "../xattr" }
+fscrc = { path = "../../lib/fscrc", features = ["kernel"] }
