@@ -13136,12 +13136,27 @@ fn sys_faccessat(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> is
             _ => {}
         }
     }
-    let r = sys_faccessat_general(dirfd, path_ptr, mode, flags);
-    if let Some(st) = vstash {
-        if st.r < 0 && r != st.r && st.gen == fscore::vfast::gen() && fscore::vfast::note_mismatch() == 0 {
-            crate::serial_print_str("[vfast] MISMATCH access ");
-            crate::serial_print_str(core::str::from_utf8(&st.ns[..st.n]).unwrap_or("?"));
-            crate::serial_print_str(" rc differs\n");
+    let mut r = sys_faccessat_general(dirfd, path_ptr, mode, flags);
+    if let Some(mut st) = vstash {
+        // Another task changing the tree between the memo's answer and the reference is not a mismatch: a difference
+        // counts only when it survives a repeat of both (and no routing input changed meanwhile), as for stat.
+        let mut tries = 0;
+        loop {
+            if st.r >= 0 || r == st.r || st.gen != fscore::vfast::gen() { break; }
+            tries += 1;
+            if tries > 2 {
+                if fscore::vfast::note_mismatch() == 0 {
+                    crate::serial_print_str("[vfast] MISMATCH access ");
+                    crate::serial_print_str(core::str::from_utf8(&st.ns[..st.n]).unwrap_or("?"));
+                    crate::serial_print_str(" rc differs\n");
+                }
+                break;
+            }
+            let mut again = None;
+            let mut sb = [0u64; STAT_SIZE.div_ceil(8)];
+            let _ = stat_fast(dirfd, path_ptr, sb.as_mut_ptr() as usize, true, &mut again);
+            match again { Some(n) => st = n, None => break }
+            r = sys_faccessat_general(dirfd, path_ptr, mode, flags);
         }
     }
     r
