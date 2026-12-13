@@ -249,12 +249,15 @@ fn rf_dcrc_enabled() -> bool {
 }
 const RF_DCRC_DEFAULT: bool = true;
 
+/// Device of the /mnt volume armed by `crash_arm`; the rfdrop/lxtorn hooks count only its fsyncs.
+static RFDROP_DEV: atomic::AtomicUsize = atomic::AtomicUsize::new(usize::MAX);
+
 /// `f2fs.rfdrop=K` (test only): the K-th record with data CRC entries is written without its data
 /// (a volatile cache that reordered the writes), then every write to the volume is dropped.
-fn rf_drop_hit() -> bool {
+fn rf_drop_hit(dev: usize) -> bool {
     static N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
     let k = drivers::nvidia_probe::cmdline_opt("f2fs.rfdrop").unwrap_or(0) as u32;
-    k != 0 && N.fetch_add(1, atomic::Ordering::Relaxed) + 1 == k
+    k != 0 && dev == RFDROP_DEV.load(atomic::Ordering::SeqCst) && N.fetch_add(1, atomic::Ordering::Relaxed) + 1 == k
 }
 
 /// Power cut now: every further write and flush to `dev` fails.
@@ -311,6 +314,7 @@ static CPFAIL_N: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 
 pub(crate) fn crash_arm(dev: usize, mount_point: &str) {
     if !mount_point.starts_with("/mnt/") { return; }
+    RFDROP_DEV.store(dev, atomic::Ordering::SeqCst);
     if drivers::nvidia_probe::cmdline_opt("f2fs.cpfail") == Some(1) {
         CPFAIL_DEV.store(dev, atomic::Ordering::SeqCst);
         dbg_str("[F2FS] cpfail test armed: every 3rd checkpoint snapshot fails\n");
@@ -1363,10 +1367,10 @@ fn lx_build_chain(ms: &mut MountState, ino: u32, dentry: bool, ia: u32, pino: u3
 
 /// `f2fs.lxtorn=K` (test only): the K-th chained fsync writes its chain, then
 /// stops before the LRF1 record (a torn fsync).
-fn lx_torn_hit() -> bool {
+fn lx_torn_hit(dev: usize) -> bool {
     static N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
     let k = drivers::nvidia_probe::cmdline_opt("f2fs.lxtorn").unwrap_or(0) as u32;
-    k != 0 && N.fetch_add(1, atomic::Ordering::Relaxed) + 1 == k
+    k != 0 && dev == RFDROP_DEV.load(atomic::Ordering::SeqCst) && N.fetch_add(1, atomic::Ordering::Relaxed) + 1 == k
 }
 
 /// fsync of regular file `ino` by roll-forward record. None: not possible
@@ -1577,7 +1581,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         if ok { RF_FLUSH.fetch_add(1, atomic::Ordering::Relaxed); ok &= dflush(p1.dev); }
         if ok { RF_SEAL.fetch_add(1, atomic::Ordering::Relaxed); }
     }
-    let dropped = ok && !p1.nb.is_empty() && rf_drop_hit();
+    let dropped = ok && !p1.nb.is_empty() && rf_drop_hit(p1.dev);
     // Gated on `ok`: after a failed write no later write may be issued (R3).
     if !dropped { for (start, data) in &p1.runs { if ok { ok &= dws(p1.dev, *start, data, &mut cmds); } } }
     let has_chain = !p1.chain.is_empty();
@@ -1588,7 +1592,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
     let mut torn = false;
     if ok && has_chain {
         ok &= dws(p1.dev, p1.chain_at, &p1.chain, &mut cmds);
-        if ok && lx_torn_hit() {
+        if ok && lx_torn_hit(p1.dev) {
             ok &= dflush(p1.dev);
             dbg_str("[F2FS] lxtorn hit\n");
             torn = true;
@@ -1604,7 +1608,11 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
     }
     if dropped && ok {
         // Test hook: the data runs never reached the medium; nothing more does either.
-        dbg_str("[F2FS] rfdrop hit\n");
+        dbg_str("[F2FS] rfdrop hit dev ");
+        dbg_dec(p1.dev);
+        dbg_str(" ino ");
+        dbg_dec(ino as usize);
+        dbg_str("\n");
         crash_kill(p1.dev);
     }
     WB_INFLIGHT.store(false, atomic::Ordering::Release);

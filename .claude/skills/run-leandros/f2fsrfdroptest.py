@@ -148,6 +148,10 @@ def main(argv):
         # f exists in a checkpoint first, so P1 and P2 are plain (no dentry) records.
         run(": > /mnt/cr/f; sync; dd if=/dev/urandom of=/mnt/cr/f bs=4k count=8 conv=notrunc,fsync 2>/dev/null; echo P1_OK")
         m1, s1 = md5_of("/mnt/cr/f")
+        early = run("dmesg | grep -v 'f2fs.rfdrop' | grep -c 'rfdrop hi[t]'")["output"]
+        if re.search(r"^[1-9]", early.strip(), re.M):
+            hard_kill()
+            fails.append(f"{tag}: hook fired early"); break
         o = run("dd if=/dev/urandom of=/mnt/cr/f bs=4k count=8 seek=8 conv=notrunc,fsync 2>/dev/null; echo P2_DONE; "
                 "dmesg | grep -q 'rfdrop hi[t]' && echo HOOK_FIRE''D", 120)["output"]
         txt = "rfdrop hit" if re.search(r"^HOOK_FIRED", o, re.M) else o
