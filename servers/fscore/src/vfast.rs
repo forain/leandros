@@ -37,7 +37,7 @@ pub fn note_mismatch() -> u64 { MISMATCH.fetch_add(1, Relaxed) }
 mod tab {
     use super::*;
     pub const NS_MAX: usize = 96;
-    pub const REL_MAX: usize = 31;
+    pub const REL_MAX: usize = 63;
     const CPUS: usize = 16;
     const WAYS: usize = 64;
 

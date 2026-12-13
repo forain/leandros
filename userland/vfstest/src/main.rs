@@ -1139,6 +1139,13 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_vfast_perm(b"/home/.vfstest", b"vfast_perm_f2fs\0") { failures += 1; }
     if !test_vfast_storm(b"/home/.vfstest", b"vfast_storm_f2fs\0") { failures += 1; }
     if !test_vfast_storm(b"/mnt", b"vfast_storm_mnt\0") { failures += 1; }
+    // vp4 (vfastneg): definitive ENOENT of stat / access, on tmpfs, f2fs under /home and the root mount itself.
+    if !test_vfast_neg(b"/tmp", b"vfast_neg_tmpfs\0") { failures += 1; }
+    if !test_vfast_neg(b"/home/.vfstest", b"vfast_neg_f2fs\0") { failures += 1; }
+    if !test_vfast_neg(b"", b"vfast_neg_root\0") { failures += 1; }
+    if !test_vfast_neg_perm(b"/vp4perm", b"vfast_neg_perm_root\0") { failures += 1; }
+    if !test_vfast_neg_storm(b"/home/.vfstest", b"vfast_neg_storm_f2fs\0") { failures += 1; }
+    if !test_vfast_neg_storm(b"", b"vfast_neg_storm_root\0") { failures += 1; }
     if !test_rename() { failures += 1; }
     if !test_rename_replace(b"/tmp", b"rename_replace_tmpfs\0") { failures += 1; }
     if !test_rename_replace(b"/home/.vfstest", b"rename_replace_f2fs\0") { failures += 1; }
@@ -4712,5 +4719,149 @@ unsafe fn test_vfast_storm(root: &[u8], name: &[u8]) -> bool {
     wait4(pid, &mut stt as *mut i32, 0, core::ptr::null_mut());
     if stt != 0 { ok = false; ps_fail(b"storm", b"child saw a bad stat", stt as isize); }
     rmdir(dir as *const u8);
+    report(name, ok)
+}
+
+unsafe fn ps_access(p: usize, mode: usize) -> isize { syscall4(SYS_FACCESSAT2, AT_FDCWD as usize, p, mode, 0) as isize }
+
+/// vp4: a missing name is stat'ed / access'ed repeatedly (the negative memo fills), then created by every route
+/// (create, mkdir, symlink, link, rename) and removed again: every step must be seen at once. A long name (> 31 B)
+/// and a name below a missing directory are covered too.
+unsafe fn test_vfast_neg(root: &[u8], name: &[u8]) -> bool {
+    let mut ok = true;
+    let mut b = [[0u8; 128]; 3];
+    let mut st = [0u8; 256];
+    let mut r0 = [0u8; 96];
+    let mut n = 0;
+    for &c in root { r0[n] = c; n += 1; }
+    for &c in b"/vp4neg-dir-with-a-longer-name" { r0[n] = c; n += 1; }
+    let base = &r0[..n];
+    macro_rules! chk { ($what:expr, $got:expr, $want:expr) => {
+        let g: isize = $got;
+        if g != $want { ok = false; ps_fail(b"vfneg", $what, g); }
+    } }
+    let rm = |b: &mut [u8; 128], s: &[u8], fl: usize| { syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(b, base, s), fl); };
+    for s in [&b"/f"[..], b"/g", b"/l", b"/h", b"/d/x"] { rm(&mut b[1], s, 0); }
+    rm(&mut b[1], b"/d", 0x200); rm(&mut b[1], b"", 0x200);
+    if mkdir(ps_p(&mut b[0], base, b"") as *const u8, 0o755) < 0 { return report(name, false); }
+    for round in 0..3 {
+        for s in [&b"/f"[..], b"/g", b"/l", b"/h", b"/d/x", b"/d"] {
+            for _ in 0..4 {
+                chk!(b"stat missing", ps_stat(ps_p(&mut b[1], base, s), 0, &mut st), -2);
+                chk!(b"lstat missing", ps_stat(ps_p(&mut b[1], base, s), 0x100, &mut st), -2);
+                chk!(b"access missing", ps_access(ps_p(&mut b[1], base, s), 0), -2);
+                chk!(b"access R missing", ps_access(ps_p(&mut b[1], base, s), 4), -2);
+            }
+        }
+        let fd = open(ps_p(&mut b[1], base, b"/f") as *const u8, O_CREAT | O_RDWR, 0o644);
+        chk!(b"create", (fd >= 0) as isize, 1);
+        if fd >= 0 { close(fd); }
+        chk!(b"stat after create", ps_stat(ps_p(&mut b[1], base, b"/f"), 0, &mut st), 0);
+        chk!(b"access after create", ps_access(ps_p(&mut b[1], base, b"/f"), 0), 0);
+        chk!(b"link", link(ps_p(&mut b[1], base, b"/f") as *const u8, ps_p(&mut b[2], base, b"/h") as *const u8) as isize, 0);
+        chk!(b"stat after link", ps_stat(ps_p(&mut b[1], base, b"/h"), 0, &mut st), 0);
+        chk!(b"rename", syscall4(SYS_RENAMEAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f"), AT_FDCWD as usize, ps_p(&mut b[2], base, b"/g")) as isize, 0);
+        chk!(b"stat after rename new", ps_stat(ps_p(&mut b[1], base, b"/g"), 0, &mut st), 0);
+        chk!(b"access after rename new", ps_access(ps_p(&mut b[1], base, b"/g"), 0), 0);
+        chk!(b"stat after rename old", ps_stat(ps_p(&mut b[1], base, b"/f"), 0, &mut st), -2);
+        chk!(b"symlink", syscall3(SYS_SYMLINKAT, b"g\0".as_ptr() as usize, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/l")) as isize, 0);
+        chk!(b"stat after symlink", ps_stat(ps_p(&mut b[1], base, b"/l"), 0, &mut st), 0);
+        chk!(b"lstat after symlink", ps_stat(ps_p(&mut b[1], base, b"/l"), 0x100, &mut st), 0);
+        chk!(b"mkdir", mkdir(ps_p(&mut b[1], base, b"/d") as *const u8, 0o755) as isize, 0);
+        chk!(b"stat after mkdir", ps_stat(ps_p(&mut b[1], base, b"/d"), 0, &mut st), 0);
+        chk!(b"stat d/x still missing", ps_stat(ps_p(&mut b[1], base, b"/d/x"), 0, &mut st), -2);
+        let fd = open(ps_p(&mut b[1], base, b"/d/x") as *const u8, O_CREAT | O_RDWR, 0o644);
+        if fd >= 0 { close(fd); }
+        chk!(b"stat d/x after create", ps_stat(ps_p(&mut b[1], base, b"/d/x"), 0, &mut st), 0);
+        for s in [&b"/g"[..], b"/l", b"/h", b"/d/x"] { rm(&mut b[1], s, 0); }
+        rm(&mut b[1], b"/d", 0x200);
+        for s in [&b"/g"[..], b"/l", b"/d/x"] {
+            chk!(b"stat after unlink", ps_stat(ps_p(&mut b[1], base, s), 0, &mut st), -2);
+            chk!(b"access after unlink", ps_access(ps_p(&mut b[1], base, s), 0), -2);
+        }
+        let _ = round;
+    }
+    rm(&mut b[1], b"", 0x200);
+    report(name, ok)
+}
+
+/// vp4: root primes the negative memo of a name below a 0700 directory; uid 1000 must still get EACCES (stat and access).
+unsafe fn test_vfast_neg_perm(dirp: &[u8], name: &[u8]) -> bool {
+    let mut ok = true;
+    let mut b = [[0u8; 128]; 2];
+    let mut st = [0u8; 256];
+    let dir = ps_p(&mut b[0], dirp, b"");
+    let x = ps_p(&mut b[1], dirp, b"/x");
+    rmdir(dir as *const u8);
+    if mkdir(dir as *const u8, 0o700) < 0 { return report(name, false); }
+    for round in 0..6 {
+        if ps_stat(x, 0, &mut st) != -2 { ok = false; ps_fail(b"vfnegp", b"root stat ENOENT", round); }
+        if ps_access(x, 0) != -2 { ok = false; ps_fail(b"vfnegp", b"root access ENOENT", round); }
+    }
+    let pid = fork();
+    if pid < 0 { rmdir(dir as *const u8); return report(name, false); }
+    if pid == 0 {
+        if setuid(1000) != 0 { exit(2); }
+        let mut st = [0u8; 256];
+        let mut bad = 0;
+        for _ in 0..6 { if ps_stat(x, 0, &mut st) != -13 { bad += 1; } if ps_access(x, 0) != -13 { bad += 1; } }
+        exit(if bad == 0 { 0 } else { 1 });
+    }
+    let mut stt = -1i32;
+    wait4(pid, &mut stt as *mut i32, 0, core::ptr::null_mut());
+    if stt != 0 { ok = false; ps_fail(b"vfnegp", b"uid 1000 did not get EACCES", stt as isize); }
+    rmdir(dir as *const u8);
+    report(name, ok)
+}
+
+/// vp4: a child stat-loops a name while the parent creates and unlinks it 1000 times. Once the parent's create has
+/// returned (flag 1 before and after the child's stat), the child must never see ENOENT.
+unsafe fn test_vfast_neg_storm(root: &[u8], name: &[u8]) -> bool {
+    let mut ok = true;
+    let mut b = [[0u8; 128]; 2];
+    let mut r0 = [0u8; 96];
+    let mut n = 0;
+    for &c in root { r0[n] = c; n += 1; }
+    for &c in b"/vp4storm" { r0[n] = c; n += 1; }
+    let base = &r0[..n];
+    let x = ps_p(&mut b[1], base, b"/x");
+    unlink(x as *const u8);
+    rmdir(ps_p(&mut b[0], base, b"") as *const u8);
+    if mkdir(ps_p(&mut b[0], base, b"") as *const u8, 0o755) < 0 { return report(name, false); }
+    let sh = mmap(core::ptr::null_mut(), 4096, 3, 0x21, -1, 0) as *mut u32;
+    if (sh as isize) < 0 || sh.is_null() { return report(name, false); }
+    core::ptr::write_volatile(sh, 0);
+    core::ptr::write_volatile(sh.add(1), 0); // parent done
+    let pid = fork();
+    if pid < 0 { return report(name, false); }
+    if pid == 0 {
+        let mut st = [0u8; 256];
+        let mut bad = 0u32;
+        while core::ptr::read_volatile(sh.add(1)) == 0 {
+            let f1 = core::ptr::read_volatile(sh);
+            let r = ps_stat(x, 0, &mut st);
+            let a = ps_access(x, 0);
+            let f2 = core::ptr::read_volatile(sh);
+            if f1 != 0 && f1 == f2 && (r == -2 || a == -2) { bad += 1; }
+        }
+        exit(if bad == 0 { 0 } else { 1 });
+    }
+    for i in 0..1000u32 {
+        let fd = open(x as *const u8, O_CREAT | O_RDWR, 0o644);
+        if fd < 0 { ok = false; ps_fail(b"vfnegs", b"create", i as isize); break; }
+        close(fd);
+        core::ptr::write_volatile(sh, i * 2 + 1);
+        // let the child stat a few times with the file present
+        let mut st = [0u8; 256];
+        if ps_stat(x, 0, &mut st) != 0 { ok = false; ps_fail(b"vfnegs", b"parent stat after create", i as isize); }
+        core::ptr::write_volatile(sh, 0);
+        unlink(x as *const u8);
+        if ps_stat(x, 0, &mut st) != -2 { ok = false; ps_fail(b"vfnegs", b"parent stat after unlink", i as isize); }
+    }
+    core::ptr::write_volatile(sh.add(1), 1);
+    let mut stt = -1i32;
+    wait4(pid, &mut stt as *mut i32, 0, core::ptr::null_mut());
+    if stt != 0 { ok = false; ps_fail(b"vfnegs", b"child saw ENOENT of an existing file", stt as isize); }
+    rmdir(ps_p(&mut b[0], base, b"") as *const u8);
     report(name, ok)
 }

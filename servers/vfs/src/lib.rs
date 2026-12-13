@@ -20353,7 +20353,11 @@ pub mod op {
             return StatRes::Slow;
         }
         // A mount port's definitive refusal (stat_common's rule); everything else re-walks on the chain.
-        let neg_def = rt.plen > 1 && !(under(b"/proc") || under(b"/sys") || under(b"/dev"));
+        // vp4 (vfastneg): the root mount's ENOENT is definitive too for a path that `reaches_mount_table` (checked above):
+        // no RAMFS / initrd / tmpfs / /etc / /run / /dev name can sit there, so the fallbacks of the kernel's stat
+        // wrapper (is_directory, open's synthesised files) can only answer ENOENT again. A redirect (`Wr::Redirect`) is
+        // not an errno and stays on the chain.
+        let neg_def = !(under(b"/proc") || under(b"/sys") || under(b"/dev"));
         if v >= 0 {
             unsafe { sched::uaccess::copy_raw(out as *mut u8, &rt.dev as *const u64 as *const u8, 8); }
             if mnt::orphans_any() { orphan_nlink_adjust(path, out); }
