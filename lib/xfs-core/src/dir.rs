@@ -159,6 +159,10 @@ pub struct Da3Info {
 
 impl Da3Info {
     pub fn parse(sb: &Superblock, daddr: u64, owner: u64, buf: &[u8]) -> Result<Da3Info> {
+        Self::parse_t(sb, daddr, owner, buf, false)
+    }
+    /// `trust`: the caller verified this exact block before (the CRC is not computed again).
+    pub fn parse_t(sb: &Superblock, daddr: u64, owner: u64, buf: &[u8], trust: bool) -> Result<Da3Info> {
         if buf.len() < sb.blocksize as usize {
             return Err(Error::Short);
         }
@@ -166,7 +170,7 @@ impl Da3Info {
         if !matches!(magic, DA3_NODE_MAGIC | DIR3_LEAF1_MAGIC | DIR3_LEAFN_MAGIC | ATTR3_LEAF_MAGIC) {
             return Err(Error::BadMagic);
         }
-        if !verify_cksum(&buf[..sb.blocksize as usize], DA3_CRC_OFF) {
+        if !trust && !verify_cksum(&buf[..sb.blocksize as usize], DA3_CRC_OFF) {
             return Err(Error::BadCrc);
         }
         let i = Da3Info {
@@ -206,6 +210,9 @@ pub struct Dir3Hdr {
 impl Dir3Hdr {
     /// `len` is the directory block size in bytes (the CRC covers all of it).
     pub fn parse(sb: &Superblock, daddr: u64, owner: u64, buf: &[u8]) -> Result<Dir3Hdr> {
+        Self::parse_t(sb, daddr, owner, buf, false)
+    }
+    pub fn parse_t(sb: &Superblock, daddr: u64, owner: u64, buf: &[u8], trust: bool) -> Result<Dir3Hdr> {
         let len = sb.dirblksize() as usize;
         if buf.len() < len || len < DIR3_DATA_HDR_SIZE {
             return Err(Error::Short);
@@ -214,7 +221,7 @@ impl Dir3Hdr {
         if !matches!(magic, DIR3_BLOCK_MAGIC | DIR3_DATA_MAGIC | DIR3_FREE_MAGIC) {
             return Err(Error::BadMagic);
         }
-        if !verify_cksum(&buf[..len], DIR3_CRC_OFF) {
+        if !trust && !verify_cksum(&buf[..len], DIR3_CRC_OFF) {
             return Err(Error::BadCrc);
         }
         let h = Dir3Hdr {
@@ -269,7 +276,10 @@ pub struct DataBlock<'a> {
 
 impl<'a> DataBlock<'a> {
     pub fn parse(sb: &Superblock, ftype: bool, daddr: u64, owner: u64, buf: &'a [u8]) -> Result<DataBlock<'a>> {
-        let hdr = Dir3Hdr::parse(sb, daddr, owner, buf)?;
+        Self::parse_t(sb, ftype, daddr, owner, buf, false)
+    }
+    pub fn parse_t(sb: &Superblock, ftype: bool, daddr: u64, owner: u64, buf: &'a [u8], trust: bool) -> Result<DataBlock<'a>> {
+        let hdr = Dir3Hdr::parse_t(sb, daddr, owner, buf, trust)?;
         if hdr.magic == DIR3_FREE_MAGIC {
             return Err(Error::BadMagic);
         }
@@ -359,7 +369,10 @@ pub struct DirLeaf<'a> {
 
 impl<'a> DirLeaf<'a> {
     pub fn parse(sb: &Superblock, daddr: u64, owner: u64, buf: &'a [u8]) -> Result<DirLeaf<'a>> {
-        let info = Da3Info::parse(sb, daddr, owner, buf)?;
+        Self::parse_t(sb, daddr, owner, buf, false)
+    }
+    pub fn parse_t(sb: &Superblock, daddr: u64, owner: u64, buf: &'a [u8], trust: bool) -> Result<DirLeaf<'a>> {
+        let info = Da3Info::parse_t(sb, daddr, owner, buf, trust)?;
         if info.magic != DIR3_LEAF1_MAGIC && info.magic != DIR3_LEAFN_MAGIC {
             return Err(Error::BadMagic);
         }
@@ -399,7 +412,10 @@ pub struct DaNode<'a> {
 
 impl<'a> DaNode<'a> {
     pub fn parse(sb: &Superblock, daddr: u64, owner: u64, buf: &'a [u8]) -> Result<DaNode<'a>> {
-        let info = Da3Info::parse(sb, daddr, owner, buf)?;
+        Self::parse_t(sb, daddr, owner, buf, false)
+    }
+    pub fn parse_t(sb: &Superblock, daddr: u64, owner: u64, buf: &'a [u8], trust: bool) -> Result<DaNode<'a>> {
+        let info = Da3Info::parse_t(sb, daddr, owner, buf, trust)?;
         if info.magic != DA3_NODE_MAGIC {
             return Err(Error::BadMagic);
         }

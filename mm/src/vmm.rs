@@ -1533,6 +1533,7 @@ impl AddressSpace {
             if key != 0 {
                 let exec = region.flags.contains(PageFlags::EXECUTE);
                 let pg0 = region.cache_pgoff(page_idx).unwrap();
+                let t_fault = crate::lockprof::t0();
                 if let Some(phys) = crate::pagecache::lookup(key, pg0, exec) {
                     // A shared mapping's write fault installs the page
                     // writable at once (and dirty); everything else starts
@@ -1588,6 +1589,7 @@ impl AddressSpace {
                     if region.flags.contains(PageFlags::EXECUTE) {
                         unsafe { core::arch::asm!("ic ialluis", "dsb ish", "isb"); }
                     }
+                    crate::lockprof::done(crate::lockprof::S_FAULT, t_fault, 1);
                     return FaultPlan::Done(Fault::Handled);
                 }
             }
@@ -3603,6 +3605,7 @@ impl VmaRegion {
     /// unless `written`: a shared mapping's write fault, installed writable
     /// and recorded as written.
     fn install_cached(&mut self, root: usize, idx: usize, phys: usize, written: bool) -> bool {
+        let t_ins = crate::lockprof::t0();
         let region_pages = self.pages();
         if self.lazy_pages.len() < (idx + 1).min(region_pages) {
             self.lazy_pages.resize((idx + 1).min(region_pages), 0);
@@ -3611,11 +3614,15 @@ impl VmaRegion {
         let install = if written { self.flags } else {
             self.install_flags(idx, self.flags) & !PageFlags::WRITABLE
         };
-        if !unsafe { map_page(root, self.start + idx * PAGE_SIZE, phys, install) } {
+        let t_map = crate::lockprof::t0();
+        let ok = unsafe { map_page(root, self.start + idx * PAGE_SIZE, phys, install) };
+        crate::lockprof::done(crate::lockprof::S_MAP, t_map, 1);
+        if !ok {
             return false;
         }
         self.lazy_pages[idx] = phys;
         self.lazy_count += 1;
+        crate::lockprof::done(crate::lockprof::S_INSTALL, t_ins, 1);
         true
     }
 

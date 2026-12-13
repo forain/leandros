@@ -488,6 +488,7 @@ pub enum Run {
 /// `pgoff` (one `pageref` reference each, dropped with [`unpin`]), so they
 /// can be copied out with no lock held.
 pub fn pin_run(key: u64, pgoff: u64, out: &mut [usize]) -> Run {
+    let t = crate::lockprof::t0();
     let mut c = cache_lock();
     let fe = match c.files.get_mut(&key) { Some(f) => f, None => return Run::Miss };
     let mut n = 0usize;
@@ -505,6 +506,7 @@ pub fn pin_run(key: u64, pgoff: u64, out: &mut [usize]) -> Run {
     }
     crate::pageref::inc_many(&out[..n]);
     drop(c);
+    crate::lockprof::done(crate::lockprof::S_PIN_RUN, t, n);
     bump(&COUNTERS.hits, n);
     Run::Hit(n)
 }
@@ -514,6 +516,7 @@ pub fn pin_run(key: u64, pgoff: u64, out: &mut [usize]) -> Run {
 /// Stops at the first page that is not cached and up to date; returns the bytes copied. The caller
 /// moves them on to the user with no lock held.
 pub fn read_copy(key: u64, pos: u64, out: &mut [u8]) -> usize {
+    let t = crate::lockprof::t0();
     let mut c = cache_lock();
     let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
     let mut done = 0usize;
@@ -529,6 +532,7 @@ pub fn read_copy(key: u64, pos: u64, out: &mut [u8]) -> usize {
         done += n; off = 0; pg += 1; touched += 1;
     }
     drop(c);
+    crate::lockprof::done(crate::lockprof::S_READ_COPY, t, touched);
     if touched != 0 { bump(&COUNTERS.hits, touched); }
     done
 }
@@ -681,6 +685,7 @@ pub fn abort_fill(key: u64, token: u32, pgoff: u64, n: usize) {
 /// the caller's mapping. `exec`: the mapping is executable.
 pub fn lookup(key: u64, pgoff: u64, exec: bool) -> Option<usize> {
     if key == 0 { return None; }
+    let t = crate::lockprof::t0();
     let mut c = cache_lock();
     let p = c.files.get_mut(&key)?.pages.get_mut(&pgoff)?;
     if p.state != ST_UPTODATE || p.phys == 0 { return None; }
@@ -689,6 +694,8 @@ pub fn lookup(key: u64, pgoff: u64, exec: bool) -> Option<usize> {
     let phys = p.phys;
     crate::pageref::inc(phys);
     drop(c);
+    crate::lockprof::done(crate::lockprof::S_CACHE_HOLD, t, 1);
+    crate::lockprof::done(crate::lockprof::S_LOOKUP, t, 1);
     bump(&COUNTERS.hits, 1);
     Some(phys)
 }
@@ -698,6 +705,7 @@ pub fn lookup(key: u64, pgoff: u64, exec: bool) -> Option<usize> {
 /// reference for the caller's mapping); stops at the first page that is not cached and up to date.
 pub fn lookup_run(key: u64, pgoff: u64, exec: bool, out: &mut [usize]) -> usize {
     if key == 0 || out.is_empty() { return 0; }
+    let t = crate::lockprof::t0();
     let mut c = cache_lock();
     let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
     let mut n = 0usize;
@@ -711,6 +719,8 @@ pub fn lookup_run(key: u64, pgoff: u64, exec: bool, out: &mut [usize]) -> usize 
     }
     if n != 0 { crate::pageref::inc_many(&out[..n]); }
     drop(c);
+    crate::lockprof::done(crate::lockprof::S_CACHE_HOLD, t, n);
+    crate::lockprof::done(crate::lockprof::S_LOOKUP_RUN, t, n);
     if n != 0 { bump(&COUNTERS.hits, n); }
     n
 }

@@ -98,6 +98,7 @@ for g in $GROUPS_; do
         ;;
     fs)
         EC2BENCH_ALLOW_WRITE=1; export EC2BENCH_ALLOW_WRITE
+        [ -n "$STATS" ] && { EC2BENCH_LOCKSTAT=1; export EC2BENCH_LOCKSTAT; }
         # the images were made by Linux's mkfs and populated on the host (ec2bench fsmkdata); tmpfs is populated here
         if fsmount f2fs "" /mnt/pfb-f2fs; then fsrows f2fs /mnt/pfb-f2fs rw; umount /mnt/pfb-f2fs
         else echo "perfab-guest: f2fs mount failed, f2fs rows skipped" >&2; fi
