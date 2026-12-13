@@ -149,8 +149,8 @@ def main(argv):
         run(": > /mnt/cr/f; sync; dd if=/dev/urandom of=/mnt/cr/f bs=4k count=8 conv=notrunc,fsync 2>/dev/null; echo P1_OK")
         m1, s1 = md5_of("/mnt/cr/f")
         o = run("dd if=/dev/urandom of=/mnt/cr/f bs=4k count=8 seek=8 conv=notrunc,fsync 2>/dev/null; echo P2_DONE; "
-                "dmesg | grep -c 'rfdrop hi[t]'", 120)["output"]
-        txt = "rfdrop hit" if re.search(r"P2_DONE\s+[1-9]", o) else o
+                "dmesg | grep -q 'rfdrop hi[t]' && echo HOOK_FIRE''D", 120)["output"]
+        txt = "rfdrop hit" if re.search(r"^HOOK_FIRED", o, re.M) else o
         hard_kill()
         if "rfdrop hit" not in txt:
             fails.append(f"{tag}: rfdrop hook did not fire: {txt.strip()[-160:]}"); break
@@ -222,7 +222,7 @@ def main(argv):
     prev = None
     for it in range(iters + 1):
         last = it == iters
-        cp = rnd.randint(300, 1800)
+        cp = rnd.randint(150, 900)
         boot(None if last else f"f2fs.crashpt={cp} f2fs.crashpt_mount={2 if prev else 1}")
         if not mount():
             hard_kill(); break
