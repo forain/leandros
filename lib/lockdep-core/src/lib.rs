@@ -380,8 +380,8 @@ impl Core {
             let ci = ci - 1;
             self.set_flag(ci, F_ACROSS_WINDOW, site);
             let c = &self.classes[ci];
-            if c.flags.load(Relaxed) & F_IN_IRQ != 0 {
-                self.emit(out, ci, R_ACROSS_WINDOW, site, c.site_irq.load(Relaxed));
+            if c.flags.load(Relaxed) & F_IN_IRQ_BLOCK != 0 {
+                self.emit(out, ci, R_ACROSS_WINDOW, site, c.site_irqb.load(Relaxed));
             }
         }
     }
