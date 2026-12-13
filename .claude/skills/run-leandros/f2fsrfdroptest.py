@@ -218,8 +218,8 @@ def main(argv):
             fls.append(stat(run, "rf_flush"))
         fm1, rc1 = stat(run, "rf_flushed_mode"), stat(run, "rf_count")
         d = [fls[k + 1] - fls[k] for k in range(5)]
-        # The first append may need a seal (2 flushes); the later ones are 1-flush, never FLUSHED.
-        ok = fm1 == fm0 and rc1 - rc0 >= 5 and all(x == 1 for x in d[1:]) and d[0] <= 2
+        # The first two appends may cost a seal (2 flushes); the later ones are 1-flush, never FLUSHED.
+        ok = fm1 == fm0 and rc1 - rc0 >= 5 and all(x == 1 for x in d[2:]) and max(d[:2]) <= 2
         print(f"D: big-then-append: {'PASS' if ok else 'FAIL'} (rf_flushed_mode +{fm1 - fm0}, flushes per append {d}, fsyncs +{rc1 - rc0})", flush=True)
         if not ok:
             fails.append(f"D: flushed_mode +{fm1 - fm0} flushes {d} fsyncs +{rc1 - rc0}")

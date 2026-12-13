@@ -784,6 +784,25 @@ static void fs_write_fsync(double secs) {
     close(fd); unlink(p);
     emit("write_fsync_4k", "\"iops\":%.0f,\"us_per_op\":%.1f,\"errno\":%d", (double)ops / e, e * 1e6 / (double)ops, err);
 }
+// Big-then-append (lane f2fs1fl): 3 MiB written and fsynced once, then 100-byte appends each followed by
+// fsync. After the first record the appends must stay on the 1-flush roll-forward path.
+static void fs_bigappend_fsync(double secs) {
+    static char big[1 << 20], rec[100];
+    char p[512]; fs_path(p, sizeof p, "work/ba");
+    memset(big, 0x55, sizeof big); memset(rec, 0x66, sizeof rec);
+    int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0644), err = 0;
+    if (fd < 0) { emit("bigappend_fsync", "\"errno\":%d", errno); return; }
+    for (int i = 0; i < 3 && !err; i++) if (write(fd, big, sizeof big) != (ssize_t)sizeof big) err = errno ? errno : 5;
+    if (!err && fsync(fd)) err = errno ? errno : 5;
+    uint64_t ops = 0, t0 = now_ns(), lim = (uint64_t)(secs * 1e9);
+    while (!err && now_ns() - t0 < lim) {
+        if (write(fd, rec, sizeof rec) != (ssize_t)sizeof rec || fsync(fd)) err = errno ? errno : 5;
+        ops++;
+    }
+    double e = (double)(now_ns() - t0) / 1e9;
+    close(fd); unlink(p);
+    emit("bigappend_fsync", "\"iops\":%.0f,\"us_per_op\":%.1f,\"errno\":%d", (double)ops / e, e * 1e6 / (double)(ops ? ops : 1), err);
+}
 // EC2BENCH_LOCKSTAT=1: dump the prof_stage/prof_fault/prof_mmlock lines of /proc/lockstat (LeandrOS
 // with sched.prof=1) as JSON lines, so a before/after pair brackets just the timed loop (lane mmapprof).
 static void fs_lockstat(const char *tag) {
@@ -946,6 +965,7 @@ static void fs_bench(int argc, char **argv) {
     else if (FC("randread_cached")) fs_rand("randread_4k_cached", 0, secs);
     else if (FC("randread_cold")) fs_rand("randread_4k_cold", 1, secs);
     else if (FC("write_fsync")) fs_write_fsync(secs);
+    else if (FC("bigappend")) fs_bigappend_fsync(secs);
     else if (FC("mmap_cached")) fs_mmap("mmap_fault_cached", 0);
     else if (FC("mmap_cold")) fs_mmap("mmap_fault_cold", 1);
     else if (FC("mmap_sparse")) fs_mmap_sparse("mmap_sparse", 65536);
