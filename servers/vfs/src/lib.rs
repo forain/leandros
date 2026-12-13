@@ -2323,10 +2323,11 @@ pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
         let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
         if fd >= tbl.cap() { return -9; }
         let replaced = tbl.fds.get(fd).map(|e| (e.kind, e.ofd));
+        if replaced.is_some() { tbl.fds.clear_counted(fd); }
         tbl.fds.set(fd, handle_entry(h));
         replaced
     };
-    if let Some((old, old_ofd)) = replaced { release_vnode(old, pid); ofd::put(old_ofd); }
+    if let Some((old, old_ofd)) = replaced { let last = fdref_release(&old); release_vnode(old, pid, last); ofd::put(old_ofd); }
     fd as isize
 }
 
@@ -4391,10 +4392,28 @@ impl FdVec {
         old
     }
 
+    /// [`FdVec::set`] for an entry whose per-object reference (`tmp_fdref_inc`) the caller already took before locking
+    /// the table (open's fast path keeps the shard lock and the description allocation out of the table lock).
+    fn set_counted(&mut self, fd: usize, e: FdEntry) {
+        if fd <= 2 { self.con_closed &= !(1u8 << fd); }
+        let slot = &mut self.chunk_mut(fd)[fd % FD_CHUNK];
+        let old = core::mem::replace(slot, e);
+        let bit = 1u64 << (fd % FD_CHUNK);
+        let w = &mut self.bits[fd / FD_CHUNK];
+        if *w & bit == 0 { *w |= bit; self.count += 1; }
+        else { tmp_fdref_dec(&old.kind); }
+    }
+
     /// Remove whatever is at `fd`, returning it (an empty entry if none).
     /// The chunk itself is freed once its last entry goes, so a burst of
     /// descriptors (or one dup2 to a high number) does not pin memory.
-    fn clear(&mut self, fd: usize) -> FdEntry {
+    fn clear(&mut self, fd: usize) -> FdEntry { self.clear_impl(fd, true) }
+
+    /// [`FdVec::clear`] without the per-object reference drop (`tmp_fdref_dec`): the caller drops it after unlocking the
+    /// table (close keeps the mount's reference shard out of the table lock and reads its answer from the same step).
+    fn clear_counted(&mut self, fd: usize) -> FdEntry { self.clear_impl(fd, false) }
+
+    fn clear_impl(&mut self, fd: usize, dec: bool) -> FdEntry {
         let ci = fd / FD_CHUNK;
         let Some(Some(c)) = self.chunks.get_mut(ci) else { return FdEntry::empty() };
         let old = core::mem::replace(&mut c[fd % FD_CHUNK], FdEntry::empty());
@@ -4402,7 +4421,7 @@ impl FdVec {
         if self.bits[ci] & bit != 0 {
             self.bits[ci] &= !bit;
             self.count -= 1;
-            tmp_fdref_dec(&old.kind);
+            if dec { tmp_fdref_dec(&old.kind); }
             // A closed fd 0-2 stays closed: it does not fall back to being
             // the implicit console.
             if fd <= 2 { self.con_closed |= 1u8 << fd; }
@@ -4452,10 +4471,10 @@ impl FdVec {
     }
 
     /// Remove every entry, returning them in ascending fd order.
-    fn drain(&mut self) -> alloc::vec::Vec<(usize, FdEntry)> {
-        let v: alloc::vec::Vec<(usize, FdEntry)> = self.iter_used().map(|(fd, e)| (fd, *e)).collect();
-        *self = FdVec::new(); // Drop of the old table drops the tmpfs references
-        v
+    /// Every used entry removed without the per-object reference drops: the caller drops each entry's (`fdref_release`).
+    fn drain_counted(&mut self) -> alloc::vec::Vec<(usize, FdEntry)> {
+        let fds: alloc::vec::Vec<usize> = self.iter_used().map(|(fd, _)| fd).collect();
+        fds.into_iter().map(|fd| (fd, self.clear_counted(fd))).collect()
     }
 }
 
@@ -7098,9 +7117,23 @@ fn mount_fdref_add(port: u32, file_id: u32, inc: bool) {
     }
 }
 
-/// Is a mounted-file open still named by any descriptor or queued copy?
-fn mount_referenced(port: u32, file_id: u32) -> bool {
-    mount_fdref_shard(port, file_id).lock().iter().any(|e| e.0 == port && e.1 == file_id)
+/// Drop one reference of a mounted file's open-file slot; true when a descriptor or queued copy still names it.
+fn mount_fdref_dec(port: u32, file_id: u32) -> bool {
+    let mut v = mount_fdref_shard(port, file_id).lock();
+    match v.iter().position(|e| e.0 == port && e.1 == file_id) {
+        Some(i) => { v[i].2 = v[i].2.saturating_sub(1); if v[i].2 == 0 { v.swap_remove(i); false } else { true } }
+        None => false,
+    }
+}
+
+/// Drop the per-object reference of a descriptor entry that has left its table without the drop (`clear_counted`,
+/// `drain_counted`): true when it was the LAST reference of a mounted file's open-file slot (the caller owes the mount
+/// server the `VFS_CLOSE`; two racing closers never both see true). Other kinds: true, their drop is `tmp_fdref_dec`.
+fn fdref_release(kind: &VnodeKind) -> bool {
+    match *kind {
+        VnodeKind::MountedFile { port, file_id } => !mount_fdref_dec(port, file_id),
+        _ => { tmp_fdref_dec(kind); true }
+    }
 }
 
 /// Open fd-table entries (plus queued copies) on block registry slot `dev`.
@@ -12634,8 +12667,15 @@ fn handle_close(pid: u32, fd: usize) -> Message {
     let kind = tbl.fds[fd].kind;
     FDCLOSE[fdkind_idx(&kind)].fetch_add(1, atomic::Ordering::Relaxed);
     let closed_ofd = tbl.fds[fd].ofd;
-    tbl.fds.clear(fd);
+    tbl.fds.clear_counted(fd);
     drop(tbls);
+    // The object's reference goes after the table lock; for a mounted file the same step says whether another descriptor
+    // (a dup, a queued copy) still names the open-file slot.
+    let mut still_referenced = false;
+    match kind {
+        VnodeKind::MountedFile { port, file_id } => still_referenced = mount_fdref_dec(port, file_id),
+        _ => tmp_fdref_dec(&kind),
+    }
     // Last reference anywhere → the epoll layer drops its registrations on it.
     ofd::put(closed_ofd);
     if let Some(key) = lock_key_of(&kind) { release_locks(key, pid); }
@@ -12680,7 +12720,6 @@ fn handle_close(pid: u32, fd: usize) -> Message {
             // fd `fdopendir` makes to run one `readdir` — freed the slot out from
             // under the original, and the next fstat/unlink on it came back
             // EBADF. That is what broke `rm -r`, `du` and every fts-style walk.
-            let still_referenced = mount_referenced(port, file_id);
             if !still_referenced {
                 // A flush error (FUSE writeback) is close(2)'s result, like Linux fuse_flush.
                 let v = if let Some(v) = fscore::serve::with_direct_open(port, |sv| sv.close_direct(file_id as u64)) { v } else {
@@ -13135,8 +13174,8 @@ pub fn import_fd(pid: u32, tf: TransferFd, cloexec: bool) -> isize {
 /// exactly as a close would. Linux closes SCM_RIGHTS fds that don't fit the
 /// receiver's control buffer, and drops queued fds when the socket dies.
 pub fn drop_transfer(tf: TransferFd) {
-    tmp_inflight_dec(&tf.kind);
-    release_vnode(tf.kind, 0);
+    let last = if matches!(tf.kind, VnodeKind::MountedFile { .. }) { fdref_release(&tf.kind) } else { tmp_inflight_dec(&tf.kind); true };
+    release_vnode(tf.kind, 0, last);
     ofd::put(tf.ofd);
 }
 
@@ -13194,7 +13233,8 @@ pub fn rekey_table(from: u32, to: u32) {
 /// tmpfs entries, and advisory locks. Shared by every path that retires an fd
 /// (close_all on exit, the O_CLOEXEC sweep on exec) so they can't drift apart.
 /// Caller must NOT hold the FD_TABLES lock.
-fn release_vnode(kind: VnodeKind, pid: u32) {
+/// `last_mount`: the answer of [`fdref_release`] (or the in-flight drop) for this entry.
+fn release_vnode(kind: VnodeKind, pid: u32, last_mount: bool) {
     if let Some(key) = lock_key_of(&kind) { release_locks(key, pid); }
     match kind {
         VnodeKind::Pipe { ring, is_write, rdwr, .. } => {
@@ -13230,8 +13270,7 @@ fn release_vnode(kind: VnodeKind, pid: u32) {
         // killmt fs_io ran the pool dry (EMFILE for every later open, logins
         // included) after ~100 kills. Same last-reference rule as `handle_close`.
         VnodeKind::MountedFile { port, file_id } => {
-            let still_referenced = mount_referenced(port, file_id);
-            if !still_referenced {
+            if last_mount {
                 let mut proxy = Message::empty();
                 proxy.tag = VFS_CLOSE;
                 proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
@@ -13252,7 +13291,7 @@ fn handle_exec_cloexec(pid: u32) -> Message {
         if let Some(t) = find_tbl(pid, &mut tbls) {
             let doomed: alloc::vec::Vec<usize> = t.fds.iter_used()
                 .filter(|(_, f)| f.flags & O_CLOEXEC != 0).map(|(i, _)| i).collect();
-            for i in doomed { closed.push(t.fds.clear(i)); }
+            for i in doomed { closed.push(t.fds.clear_counted(i)); }
         }
     }
     for e in closed.iter() { ofd::put(e.ofd); }
@@ -13261,7 +13300,7 @@ fn handle_exec_cloexec(pid: u32) -> Message {
     // `$(...)` read_to_string and every `a | b` reader blocked forever waiting
     // for a writer count that could no longer reach zero.
     for e in closed {
-        if !matches!(e.kind, VnodeKind::None) { release_vnode(e.kind, pid); }
+        if !matches!(e.kind, VnodeKind::None) { let last = fdref_release(&e.kind); release_vnode(e.kind, pid, last); }
     }
     ok_reply()
 }
@@ -13274,13 +13313,14 @@ fn handle_close_all(pid: u32) -> Message {
         let (entries, owner) = {
             let mut g = t.lock();
             g.dead = true;
-            (g.fds.drain(), g.owner)
+            (g.fds.drain_counted(), g.owner)
         };
         drop(t);
         for (_, e) in entries.iter() { ofd::put(e.ofd); }
         // Close them all properly
         for (_, e) in entries {
-            release_vnode(e.kind, owner);
+            let last = fdref_release(&e.kind);
+            release_vnode(e.kind, owner, last);
         }
     }
     ok_reply()
@@ -13322,13 +13362,16 @@ impl LockRecord {
 }
 
 static LOCKS: Mutex<alloc::vec::Vec<LockRecord>> = Mutex::new(alloc::vec::Vec::new());
+/// Records in use in `LOCKS` (bumped under the lock): close skips the table scan (and its global lock) while no lock exists.
+static LOCKS_LIVE: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 
 /// Store `rec` in a free record, growing the table if none is free. False:
 /// ENOLCK.
 fn lock_insert(locks: &mut alloc::vec::Vec<LockRecord>, rec: LockRecord) -> bool {
-    if let Some(slot) = locks.iter_mut().find(|l| !l.in_use) { *slot = rec; return true; }
+    if let Some(slot) = locks.iter_mut().find(|l| !l.in_use) { *slot = rec; LOCKS_LIVE.fetch_add(1, atomic::Ordering::Release); return true; }
     if locks.len() >= MAX_LOCKS || locks.try_reserve(1).is_err() { return false; }
     locks.push(rec);
+    LOCKS_LIVE.fetch_add(1, atomic::Ordering::Release);
     true
 }
 
@@ -13471,6 +13514,7 @@ fn locks_clear(locks: &mut [LockRecord], key: LockKey, pid: u32, ofd: u32,
         let own = if ofd != 0 { l.ofd == ofd } else { l.ofd == 0 && l.pid == pid };
         if l.in_use && l.key == key && own && pick(l) {
             *l = LockRecord::empty();
+            LOCKS_LIVE.fetch_sub(1, atomic::Ordering::Release);
             cleared = true;
         }
     }
@@ -13485,14 +13529,16 @@ fn locks_released(key: LockKey) { sched::wake_poll_key(lock_wake_key(key)); }
 /// LOCKS (a leaf) and does not wake: a parked F_OFD_SETLKW re-probes on its
 /// backstop timeout.
 pub(crate) fn ofd_locks_dropped(id: u32) {
+    if LOCKS_LIVE.load(atomic::Ordering::Acquire) == 0 { return; }
     let mut locks = LOCKS.lock();
     for l in locks.iter_mut() {
-        if l.in_use && l.ofd == id { *l = LockRecord::empty(); }
+        if l.in_use && l.ofd == id { *l = LockRecord::empty(); LOCKS_LIVE.fetch_sub(1, atomic::Ordering::Release); }
     }
 }
 
 /// Release every lock `pid` holds on `key`.
 fn release_locks(slot: LockKey, pid: u32) {
+    if LOCKS_LIVE.load(atomic::Ordering::Acquire) == 0 { return; }
     let pid = sched::tgid_of(pid);
     let mut woke: Option<LockKey> = None;
     {
@@ -13501,6 +13547,7 @@ fn release_locks(slot: LockKey, pid: u32) {
             if l.in_use && l.ofd == 0 && l.slot == slot && l.pid == pid {
                 woke = Some(l.key);
                 *l = LockRecord::empty();
+                LOCKS_LIVE.fetch_sub(1, atomic::Ordering::Release);
             }
         }
     }
@@ -20154,6 +20201,84 @@ pub mod op {
         let pid = sched::tgid_of(caller);
         if devtmpfs::on() && devtmpfs::pending() { devtmpfs::settle(); }
         reply_val(&handle_close(pid, fd)) as isize
+    }
+
+    pub enum OpenRes {
+        /// Not handled here: take the `VFS_OPEN` message chain (nothing observable happened).
+        Slow,
+        /// The call's final return value: the new descriptor.
+        Done(isize),
+    }
+
+    /// Open flags (x86_64 layout) the typed open takes: the access mode and flags that only travel into the fd table.
+    /// O_CREAT, O_TRUNC, O_EXCL, O_PATH, O_TMPFILE, O_DIRECT, O_SYNC ... need the general path.
+    pub const OPEN_FAST_FLAGS: u32 = 3 | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY | 0x800 | 0x100 | 0x400 | 0x8000;
+
+    /// Namespace path `ns` that the typed open never serves (/dev, /proc, /sys and the VFS tmpfs roots): decided before
+    /// the alias translation.
+    pub fn open_early_decline(ns: &[u8]) -> bool {
+        let under = |d: &[u8]| ns.starts_with(d) && (ns.len() == d.len() || ns[d.len()] == b'/');
+        under(b"/dev") || under(b"/proc") || under(b"/sys") || is_tmp_path(ns)
+    }
+
+    /// Can the typed open take these flags at all?
+    #[inline] pub fn open_flags_ok(flags: u32) -> bool { flags & !OPEN_FAST_FLAGS == 0 && FASTOPEN.load(atomic::Ordering::Relaxed) }
+    /// `vfs.fastopen=0` turns the typed open off (A/B and bisecting; default on).
+    static FASTOPEN: atomic::AtomicBool = atomic::AtomicBool::new(true);
+    pub fn set_fastopen(on: bool) { FASTOPEN.store(on, atomic::Ordering::Relaxed); }
+
+    /// `open(2)` of the existing regular file or directory `path` (normalised absolute host path, already through the
+    /// ns-0 alias translation) as `VFS_OPEN` answers it, without the `Message`: the same special-branch gates as `stat`,
+    /// then `Serve::open_direct` and the descriptor install of `handle_open`'s tail. `mnt`: `(mount id, 0)` of the ns-0
+    /// alias mount the path lies in (what `KPath::from_ns` records in the callctx; `fd_note_mnt` of `dispatch_inner`).
+    /// Everything that is not a plain successful open of a served mount returns `Slow` before any side effect, so the
+    /// general path re-derives the errno, FIFOs, device nodes, links and every refusal.
+    pub fn open(path: &[u8], mnt: Option<u32>, flags: u32) -> OpenRes {
+        if !open_flags_ok(flags) || path.len() < 2 || path[0] != b'/' || path.len() >= HOST_PATH_MAX || path[path.len() - 1] == b'/' {
+            return OpenRes::Slow;
+        }
+        let under = |d: &[u8]| path.starts_with(d) && (path.len() == d.len() || path[d.len()] == b'/');
+        if under(b"/dev") || under(b"/proc") || under(b"/sys") || is_tmp_path(path) || !reaches_mount_table(path) { return OpenRes::Slow; }
+        let Some(rt) = reg().route_port(path) else { return OpenRes::Slow };
+        // Routes that are not direct pay nothing more.
+        if !fscore::serve::port_direct(rt.port) { return OpenRes::Slow; }
+        if devtmpfs::on() && devtmpfs::pending() { return OpenRes::Slow; }
+        if inotify::armed() || mnt::orphan_dirty() || sched::bpfcg::ATTACHED.load(core::sync::atomic::Ordering::Acquire) != 0 { return OpenRes::Slow; }
+        let pid = sched::tgid_of(sched::current_pid());
+        let Some(Some(v)) = fscore::serve::with_direct(rt.port, |sv| sv.open_direct(&FSCORE_HOST, path, flags as u64, pid)) else {
+            return OpenRes::Slow;
+        };
+        // A plain errno (ENOENT, EACCES, ENOTDIR ...) is the final answer, as for `stat`. FIFOs, device nodes
+        // (`-FIFO_BASE`/`-DEVNODE_BASE` codes), link redirects (-4101) and ELINKRACE (-4100) have no effect here: the chain redoes them.
+        if v < 0 { return if v >= -4095 { OpenRes::Done(v as isize) } else { OpenRes::Slow }; }
+        let kind = VnodeKind::MountedFile { port: rt.port, file_id: v as u32 };
+        let ofd_id = match mnt { Some(m) => ofd::alloc_mnt(m.max(1), 0), None => ofd::alloc() };
+        tmp_fdref_inc(&kind);
+        let installed = {
+            let mut tbls = TblSlot::new();
+            match get_or_create(pid, &mut tbls) {
+                None => Err(-23isize),
+                Some(tbl) => match tbl.alloc_fd() {
+                    None => Err(-24),
+                    Some(fd) => { tbl.fds.set_counted(fd, FdEntry { kind, flags, in_use: true, ofd: ofd_id }); Ok(fd) }
+                },
+            }
+        };
+        match installed {
+            Ok(fd) => {
+                OpenRes::Done(fd as isize)
+            }
+            Err(e) => {
+                // Nothing names the open-file slot: release it, as `handle_open`'s failure arm does.
+                tmp_fdref_dec(&kind);
+                ofd::put(ofd_id);
+                let mut proxy = Message::empty();
+                proxy.tag = VFS_CLOSE;
+                proxy.data[0..8].copy_from_slice(&(v as u64).to_le_bytes());
+                let _ = call_port(rt.port, proxy);
+                OpenRes::Done(e)
+            }
+        }
     }
 
     /// `vfast` hit for the normalised namespace path `ns`: the routing decision memo plus the Serve's path cache
