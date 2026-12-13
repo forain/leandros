@@ -2769,7 +2769,7 @@ fn proc_open_on_synth(path: &[u8], flags: u32) -> bool {
 /// `procfs.synth=0`" and, even with the batched provider listing (`DirProvider::dir_ents`), the cached listings and the fused
 /// revalidation, getdents /proc/<pid> stays ~1.5x the legacy cost on x86 KVM (docs/design/fscore-procfs.md, lane procdirs).
 /// `procfs.piddirs=1` on the kernel command line turns it on (tests, benchmarks).
-static PID_DIRS: atomic::AtomicBool = atomic::AtomicBool::new(false);
+static PID_DIRS: atomic::AtomicBool = atomic::AtomicBool::new(true);
 pub fn set_pid_dirs_on_synth(on: bool) { PID_DIRS.store(on, atomic::Ordering::Relaxed); }
 #[inline] pub fn pid_dirs_on_synth() -> bool { PID_DIRS.load(atomic::Ordering::Relaxed) }
 

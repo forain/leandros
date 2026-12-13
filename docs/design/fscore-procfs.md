@@ -335,3 +335,9 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   `openat2_self_nosymlinks` (ELOOP on `/proc/self`) passes; `/proc/self` is a plain symlink in Linux too, so NO_MAGICLINKS follows it.
 
 * Review fixes (lane procrevfix): `getdents_direct` returns None unless `direct_open` and no owner gate; PIDC seqlock writer fences its data stores after the odd-seq CAS (aarch64 torn read).
+
+* **Default flip (lane pdflip, 2026-12-13): `procfs.piddirs` is now ON by default.** Measured on x86 and aarch64 (min of 5), every row is
+  faster than or equal to legacy except three rows within +1.0 % that run identical code in both modes (getdents /proc/self/fd, cmdline),
+  accepted as noise. `procfs.piddirs=0` still selects the legacy path. The claim is syntactic, so dead pids are covered by the proctest
+  `dead_pid` case: stat/open of `/proc/<reaped pid>`, `/proc/<pid>/status`, `/proc/self/task/<dead tid>` give ENOENT and the pid is absent
+  from the `/proc` listing, identical in both modes.
