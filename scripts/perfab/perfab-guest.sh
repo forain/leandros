@@ -40,7 +40,7 @@ fsmount() {
 }
 # fsrows <name> <dir> <rw|ro>: one timed row each; xfs is read-only on LeandrOS so it gets the read rows only.
 fsrows() {
-    for c in stat_hot1 stat_hot4 stat_missing open_close1 open_close4 stat_cold getdents seqread_cached seqread_cold randread_cached randread_cold mmap_cached mmap_cold exec; do
+    for c in stat_hot1 stat_hot4 stat_missing access_missing open_close1 open_close4 stat_cold getdents seqread_cached seqread_cold randread_cached randread_cold mmap_cached mmap_cold exec; do
         run1 "fs_$1" "$B" fs $c "$2" "$fsecs"
     done
     [ "$1" != tmpfs ] && run1 "fs_$1" "$B" fs dropcheck "$2"
@@ -102,6 +102,10 @@ for g in $GROUPS_; do
         else echo "perfab-guest: f2fs mount failed, f2fs rows skipped" >&2; fi
         if fsmount xfs ro /mnt/pfb-xfs; then fsrows xfs /mnt/pfb-xfs ro; umount /mnt/pfb-xfs
         else echo "perfab-guest: xfs mount failed, xfs rows skipped" >&2; fi
+        # the root mount itself (vfs.fast root-mount negatives)
+        mkdir -p /pfb-root
+        if "$B" fsmkdata /pfb-root >/dev/null 2>&1; then fsrows root /pfb-root rw; rm -rf /pfb-root
+        else echo "perfab-guest: root setup failed, root rows skipped" >&2; fi
         mkdir -p /mnt/pfb-tmp
         if mount -t tmpfs pfbtmp /mnt/pfb-tmp 2>/dev/null && "$B" fsmkdata /mnt/pfb-tmp >/dev/null 2>&1; then fsrows tmpfs /mnt/pfb-tmp rw; umount /mnt/pfb-tmp
         else echo "perfab-guest: tmpfs setup failed, tmpfs rows skipped" >&2; fi
