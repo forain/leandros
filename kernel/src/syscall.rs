@@ -13120,6 +13120,34 @@ fn sys_getresxid(r_ptr: usize, e_ptr: usize, s_ptr: usize, is_gid: bool) -> isiz
 /// verbatim, F_OK short-circuit and RamFS/tmpfs fallback included) so nothing
 /// regresses for a mount that predates VFS_ACCESS.
 fn sys_faccessat(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> isize {
+    // vp4 (vfs.fast): a definitive refusal of the stat fast path (ENOENT / ENOTDIR / EACCES of a directory every caller
+    // may not search) is also access(2)'s answer, and so is existence for F_OK. Everything else, and a miss, takes the
+    // general path. vfs.fast=2: the general answer is compared with the refusal the memo gave.
+    let mut vstash = None;
+    // access(2) checks the REAL ids, the stat memo the effective ones: only a caller whose real and effective ids agree
+    // (and no flags: AT_EACCESS / AT_SYMLINK_NOFOLLOW / AT_EMPTY_PATH) may take it. A dirfd-relative path falls through
+    // inside stat_fast.
+    if fscore::vfast::mode() != 0 && flags == 0
+        && sched::current_uid() == sched::current_euid() && sched::current_gid() == sched::current_egid()
+    {
+        let mut sb = [0u64; STAT_SIZE.div_ceil(8)];
+        match stat_fast(dirfd, path_ptr, sb.as_mut_ptr() as usize, true, &mut vstash) {
+            Some(r) if r < 0 || mode == 0 => return r,
+            _ => {}
+        }
+    }
+    let r = sys_faccessat_general(dirfd, path_ptr, mode, flags);
+    if let Some(st) = vstash {
+        if st.r < 0 && r != st.r && st.gen == fscore::vfast::gen() && fscore::vfast::note_mismatch() == 0 {
+            crate::serial_print_str("[vfast] MISMATCH access ");
+            crate::serial_print_str(core::str::from_utf8(&st.ns[..st.n]).unwrap_or("?"));
+            crate::serial_print_str(" rc differs\n");
+        }
+    }
+    r
+}
+
+fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> isize {
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     // access(2) checks what a final magic link (`/proc/self/exe`) names,
     // unless AT_SYMLINK_NOFOLLOW asks for the link itself.
