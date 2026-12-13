@@ -2323,10 +2323,11 @@ pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
         let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
         if fd >= tbl.cap() { return -9; }
         let replaced = tbl.fds.get(fd).map(|e| (e.kind, e.ofd));
+        if replaced.is_some() { tbl.fds.clear_counted(fd); }
         tbl.fds.set(fd, handle_entry(h));
         replaced
     };
-    if let Some((old, old_ofd)) = replaced { release_vnode(old, pid); ofd::put(old_ofd); }
+    if let Some((old, old_ofd)) = replaced { let last = fdref_release(&old); release_vnode(old, pid, last); ofd::put(old_ofd); }
     fd as isize
 }
 
@@ -4468,10 +4469,10 @@ impl FdVec {
     }
 
     /// Remove every entry, returning them in ascending fd order.
-    fn drain(&mut self) -> alloc::vec::Vec<(usize, FdEntry)> {
-        let v: alloc::vec::Vec<(usize, FdEntry)> = self.iter_used().map(|(fd, e)| (fd, *e)).collect();
-        *self = FdVec::new(); // Drop of the old table drops the tmpfs references
-        v
+    /// Every used entry removed without the per-object reference drops: the caller drops each entry's (`fdref_release`).
+    fn drain_counted(&mut self) -> alloc::vec::Vec<(usize, FdEntry)> {
+        let fds: alloc::vec::Vec<usize> = self.iter_used().map(|(fd, _)| fd).collect();
+        fds.into_iter().map(|fd| (fd, self.clear_counted(fd))).collect()
     }
 }
 
@@ -7123,9 +7124,14 @@ fn mount_fdref_dec(port: u32, file_id: u32) -> bool {
     }
 }
 
-/// Is a mounted-file open still named by any descriptor or queued copy?
-fn mount_referenced(port: u32, file_id: u32) -> bool {
-    mount_fdref_shard(port, file_id).lock().iter().any(|e| e.0 == port && e.1 == file_id)
+/// Drop the per-object reference of a descriptor entry that has left its table without the drop (`clear_counted`,
+/// `drain_counted`): true when it was the LAST reference of a mounted file's open-file slot (the caller owes the mount
+/// server the `VFS_CLOSE`; two racing closers never both see true). Other kinds: true, their drop is `tmp_fdref_dec`.
+fn fdref_release(kind: &VnodeKind) -> bool {
+    match *kind {
+        VnodeKind::MountedFile { port, file_id } => !mount_fdref_dec(port, file_id),
+        _ => { tmp_fdref_dec(kind); true }
+    }
 }
 
 /// Open fd-table entries (plus queued copies) on block registry slot `dev`.
@@ -13166,8 +13172,8 @@ pub fn import_fd(pid: u32, tf: TransferFd, cloexec: bool) -> isize {
 /// exactly as a close would. Linux closes SCM_RIGHTS fds that don't fit the
 /// receiver's control buffer, and drops queued fds when the socket dies.
 pub fn drop_transfer(tf: TransferFd) {
-    tmp_inflight_dec(&tf.kind);
-    release_vnode(tf.kind, 0);
+    let last = if matches!(tf.kind, VnodeKind::MountedFile { .. }) { fdref_release(&tf.kind) } else { tmp_inflight_dec(&tf.kind); true };
+    release_vnode(tf.kind, 0, last);
     ofd::put(tf.ofd);
 }
 
@@ -13225,7 +13231,8 @@ pub fn rekey_table(from: u32, to: u32) {
 /// tmpfs entries, and advisory locks. Shared by every path that retires an fd
 /// (close_all on exit, the O_CLOEXEC sweep on exec) so they can't drift apart.
 /// Caller must NOT hold the FD_TABLES lock.
-fn release_vnode(kind: VnodeKind, pid: u32) {
+/// `last_mount`: the answer of [`fdref_release`] (or the in-flight drop) for this entry.
+fn release_vnode(kind: VnodeKind, pid: u32, last_mount: bool) {
     if let Some(key) = lock_key_of(&kind) { release_locks(key, pid); }
     match kind {
         VnodeKind::Pipe { ring, is_write, rdwr, .. } => {
@@ -13261,8 +13268,7 @@ fn release_vnode(kind: VnodeKind, pid: u32) {
         // killmt fs_io ran the pool dry (EMFILE for every later open, logins
         // included) after ~100 kills. Same last-reference rule as `handle_close`.
         VnodeKind::MountedFile { port, file_id } => {
-            let still_referenced = mount_referenced(port, file_id);
-            if !still_referenced {
+            if last_mount {
                 let mut proxy = Message::empty();
                 proxy.tag = VFS_CLOSE;
                 proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
@@ -13283,7 +13289,7 @@ fn handle_exec_cloexec(pid: u32) -> Message {
         if let Some(t) = find_tbl(pid, &mut tbls) {
             let doomed: alloc::vec::Vec<usize> = t.fds.iter_used()
                 .filter(|(_, f)| f.flags & O_CLOEXEC != 0).map(|(i, _)| i).collect();
-            for i in doomed { closed.push(t.fds.clear(i)); }
+            for i in doomed { closed.push(t.fds.clear_counted(i)); }
         }
     }
     for e in closed.iter() { ofd::put(e.ofd); }
@@ -13292,7 +13298,7 @@ fn handle_exec_cloexec(pid: u32) -> Message {
     // `$(...)` read_to_string and every `a | b` reader blocked forever waiting
     // for a writer count that could no longer reach zero.
     for e in closed {
-        if !matches!(e.kind, VnodeKind::None) { release_vnode(e.kind, pid); }
+        if !matches!(e.kind, VnodeKind::None) { let last = fdref_release(&e.kind); release_vnode(e.kind, pid, last); }
     }
     ok_reply()
 }
@@ -13305,13 +13311,14 @@ fn handle_close_all(pid: u32) -> Message {
         let (entries, owner) = {
             let mut g = t.lock();
             g.dead = true;
-            (g.fds.drain(), g.owner)
+            (g.fds.drain_counted(), g.owner)
         };
         drop(t);
         for (_, e) in entries.iter() { ofd::put(e.ofd); }
         // Close them all properly
         for (_, e) in entries {
-            release_vnode(e.kind, owner);
+            let last = fdref_release(&e.kind);
+            release_vnode(e.kind, owner, last);
         }
     }
     ok_reply()
