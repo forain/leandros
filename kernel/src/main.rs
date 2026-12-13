@@ -1695,6 +1695,9 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     if cmdline_knob("mm.prefarr").map_or(false, |v| v != "0") {
         mm::pageref::enable_array(unsafe { (*core::ptr::addr_of!(BOOT_INFO)).memory_regions() });
     }
+    mm::vmm::set_fault_around(
+        cmdline_knob("mm.fawin").and_then(|v| v.parse().ok()).unwrap_or(16),
+        cmdline_knob("mm.faalign").map_or(false, |v| v != "0"));
     mm::pageref::REFAUDIT.store(cmdline_knob("mm.refaudit").map_or(false, |v| v != "0"), Ordering::Relaxed);
     if cmdline_knob("mm.pcp").map_or(false, |v| v == "0") { mm::buddy::pcp_disable(); }
     if cmdline_knob("mm.mag").map_or(false, |v| v == "0") { mm::slab::mag_disable(); }
