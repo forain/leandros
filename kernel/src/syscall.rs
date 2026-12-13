@@ -9523,7 +9523,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize
     let uflags = open_flags_from_user(flags);
     if vfs::op::open_flags_ok(uflags as u32) {
         if let Some(r) = open_fast(dirfd, path_ptr, uflags) {
-            if fscore::vfast::mode() == 2 { open_verify(r, dirfd, path_ptr, uflags, mode); }
+            if r >= 0 && fscore::vfast::mode() == 2 { open_verify(r, dirfd, path_ptr, uflags, mode); }
             return r;
         }
     }
