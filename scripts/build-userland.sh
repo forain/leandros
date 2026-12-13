@@ -179,6 +179,9 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     "$CCT" -O2 -s -Wall -o "${OUT}/proctest" userland/proctest/proctest.c
     # proctest-cold.bin: 2 MiB of real bytes nothing reads before proctest's majflt_cold (staged into /bin).
     yes proctest-cold | head -c 2097152 > "${OUT}/proctest-cold.bin" || true  # yes dies of SIGPIPE under pipefail
+    # elfbsstest: ELF loader zeroes .bss past p_filesz even with file bytes there (design elfbss R1).
+    echo "[userland] Building elfbsstest (clang $ZT)..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/elfbsstest" userland/elfbsstest/elfbsstest.c
     # chroottest: openat2, vfork/clone3, PATH_MAX paths, /proc in a chroot (checked against a host kernel).
     echo "[userland] Building chroottest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/chroottest" userland/chroottest/chroottest.c
