@@ -386,9 +386,26 @@ def options(ssh, user, pw, tmp):
     for c in socks:
         c.close()
     step("maxstartups_cap", 0 < banners <= 100, f"banners={banners}/{len(socks)}")
-    time.sleep(2)
-    rc, out, err = ssh.run(user, "id -un", key=True)
-    step("maxstartups_recovers", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-120:]!r}")
+    # The server counts a connection until its process is gone, so right after the flood (up to 100 children still
+    # starting up or tearing down) a new connection is dropped with a probability that falls as they drain. Retry until
+    # one gets through and report how long that took; more than 60 s is a real failure to recover.
+    t0 = time.time()
+    tries = 0
+    while True:
+        tries += 1
+        rc, out, err = ssh.run(user, "id -un", key=True)
+        if (rc == 0 and out.strip() == user) or time.time() - t0 > 60:
+            break
+        time.sleep(1)
+    step("maxstartups_recovers", rc == 0 and out.strip() == user, f"after {time.time() - t0:.1f}s tries={tries} rc={rc} err={err.strip()[-120:]!r}")
+    # ... and the drain must be complete (no connection dropped on the way) before the next tests
+    drops = 0
+    for _ in range(12):
+        rc, out, err = ssh.run(user, "true", key=True)
+        drops += rc != 0
+        if rc != 0:
+            time.sleep(2)
+    step("maxstartups_drained", drops == 0, f"dropped={drops}/12 of the connections after recovery")
 
 
 def free_port():
