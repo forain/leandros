@@ -122,6 +122,7 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 | `ENA` | `ena` | netdev, MSI-X, pm; PCI 1d0f:ec20/ec21/0ec2/1ec2 |
 | `R8169` | `r8169` | netdev, MSI, firmware request, pm; PCI 10ec:8168/8161/8136/8169/8167 |
 | `I915` | `i915` | DRM/KMS tables, backlight, pm; PCI alias `8086:* class 030000` |
+| `AMDGPU` | `amdgpu` | fake amdgpu uapi backend (`amdgpu.fake=1`) via `kapi_drm_register`, `kapi_syncobj_create`, `kapi_uapi_active`; PCI alias `1002:* class 030000`; permanent once registered; default `y` (`configs/amdgpumod.config` = `m`) |
 | `NVIDIA` | `nvidia` | DRM/KMS and GPU uapi backends, PCI alias `10de:* class 03xxxx`; x86_64, default `n` |
 | `USB_VIDEO_CLASS` | `uvc` | v4l2 camera, USB ctrl/isoch pipes |
 | `NVME` | `nvme` | block kapi, in BOOT |

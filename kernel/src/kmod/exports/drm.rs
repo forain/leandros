@@ -34,6 +34,16 @@ pub extern "C" fn kapi_syncobj_install(handle: u32, open_id: u32, point: u64, fe
     match drivers::drm_device_interface::syncobj_install(handle, open_id, point, fence) { Ok(()) => 0, Err(e) => errno_of(e) }
 }
 
+/// Mint a syncobj owned by `open_id`; 0 = no handle available (handles are never 0).
+#[no_mangle]
+pub extern "C" fn kapi_syncobj_create(open_id: u32, signaled: bool) -> u32 {
+    drivers::drm_device_interface::syncobj_create(open_id, signaled).unwrap_or(0)
+}
+
+/// Whether any GPU uapi backend (built-in or another module) is already registered.
+#[no_mangle]
+pub extern "C" fn kapi_uapi_active() -> bool { drivers::gpu_uapi::active() }
+
 #[no_mangle]
 pub extern "C" fn kapi_syncobj_exists(handle: u32, open_id: u32) -> bool { drivers::drm_device_interface::syncobj_exists(handle, open_id) }
 
