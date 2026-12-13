@@ -6193,7 +6193,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32) -> Message {
         VFS_OPEN         => {
             // Remember the mount a mount-namespace task opened through, so a
             // later fchmod/fchown/futimens can answer EROFS on a read-only one.
-            let cx = mnt::callctx_get(caller_pid, arg(msg,0) as usize);
+            let cx = mnt::callctx_get(sched::current_pid(), arg(msg,0) as usize);
             let r = handle_open(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32);
             if let Some(cx) = cx {
                 let fd = reply_val(&r);
