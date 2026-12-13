@@ -422,8 +422,10 @@ impl Core {
         }
         let sn = pc.save_n.load(Relaxed);
         if sn != 0 || frame_irq_on != irq_on {
+            // The innermost pending save names who left it open.
+            let open = if sn != 0 { pc.save_sites[(sn as usize).min(SAVE_DEPTH) - 1].load(Relaxed) } else { 0 };
             pc.save_n.store(0, Relaxed);
-            self.report8(site, 0, out);
+            self.report8(site, open, out);
         }
     }
 
