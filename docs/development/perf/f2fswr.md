@@ -86,3 +86,15 @@ of this lane at load ~5):
 | fs_f2fs create_unlink_t1 ns | 12087 / 16307 | 1.35 | 14422 / 15756 (3-rep run: 12930 / 14585) | 1.09 (1.13) |
 | fs_tmpfs create_unlink_t4 ns | 19767 / 12134 | 0.61 | 18692 / 10951 | 0.59 (3 reps: 20931 / 10773, 0.51) |
 | fs_tmpfs create_unlink_t1 ns | 8141 / 6400 | 0.79 | 7848 / 6009 | 0.77 (3 reps: 7673 / 5185, 0.68) |
+
+### cu4b (2026-12-13): reclaim starvation bound (review fix)
+
+Review found `reclaim_handoff` unbounded per waiter: `unlock_steal` zeroed `steals` when it handed the lock to sleeper S, so
+the next arrival could reclaim S again, every time (and the forced anti-starvation hand-off was itself reclaimable). Fix:
+`WaitNode.reclaims` counts takebacks per waiter, `reclaim_handoff` refuses at `MAX_RECLAIMS` (3), and the forced hand-off
+(steal budget spent) saturates the counter so it sticks. KTEST_IOM gained a 2 s, 4-thread, no-msleep hammer asserting
+wait_max < 10 ms and each thread >= 1/10 of the mean share. x86_64 KVM: unbounded reclaim (0a94f2b6 behaviour) wait_max
+50.4 ms, per-thread 178-205k; with the bound 0.31 ms, 172.5-173.0k each. (The old code passed a 100 ms bound, so the test
+threshold is 10 ms.) perfab create_unlink ns/op, median of 5, host load 3-5: f2fs t1 / t4, tmpfs t1 / t4:
+main a9bf31c1 11487 / 67042, 8095 / 19458; unbounded reclaim 11269 / 34456, 7434 / 17795; bounded 10932 / 40341, 7564 / 17402.
+f2fs t1 is below main; t4 keeps most of the convoy win (the bound costs ~15 % of it for the fairness).
