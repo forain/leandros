@@ -21,6 +21,7 @@ usb-storage-module = ["usb/msc-module"]
 # Kconfig CONFIG_I915 / CONFIG_VIRTIO_GPU / CONFIG_V3D (kernel features drv-*).
 # Off: i915 is replaced by drivers/src/i915_stub.rs; the others skip their probe.
 i915 = []
+amdgpu = []
 virtio-gpu = []
 v3d = []
 # Scanout, KMS plane and DRM-side V3D plumbing: on for V3D=y and V3D=m, off for V3D=n.

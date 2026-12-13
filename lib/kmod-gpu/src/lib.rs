@@ -221,6 +221,9 @@ pub mod drm {
         }
     }
     pub fn syncobj_exists(h: u32, open_id: u32) -> bool { kmod_kapi::drm::syncobj_exists(h, open_id) }
+    pub fn syncobj_create(open_id: u32, signaled: bool) -> Option<u32> {
+        match kmod_kapi::drm::syncobj_create(open_id, signaled) { 0 => None, h => Some(h) }
+    }
     pub fn syncobj_install(h: u32, open_id: u32, point: u64, fence: u64) -> Result<(), DriverError> {
         match kmod_kapi::drm::syncobj_install(h, open_id, point, fence) { 0 => Ok(()), e => Err(from_errno(e)) }
     }
@@ -600,6 +603,9 @@ pub mod uapi {
     /// Install the hooks (first call wins); call before the driver registers its backend.
     pub fn set_hooks(h: Hooks) { HOOKS.call_once(|| h); }
     fn hooks() -> Hooks { HOOKS.get().copied().unwrap_or_default() }
+
+    /// True once any GPU uapi backend is registered with the kernel (built-in or another module).
+    pub fn active() -> bool { kmod_kapi::drm::uapi_active() }
 
     static BK: AtomicPtr<UapiBackend> = AtomicPtr::new(core::ptr::null_mut());
     static PIN: AtomicUsize = AtomicUsize::new(0);
