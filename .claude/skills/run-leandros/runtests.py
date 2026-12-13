@@ -765,6 +765,7 @@ SUITES = {
     "failevid": ["host:failevidtest.py"],
     "stdev": ["host:stdevtest.py"],
     "f2fsnid": ["host:f2fsnidtest.py"],
+    "f2fsatomic": ["host:f2fsatomictest.py"],  # probe stall while f2fs atomic commits run (own boot, ~4 min)
     "f2fscommit": ["host:f2fscommittest.py"],
     "blkflush": ["host:blkflushtest.py", "host:blkflushtest.py --dev nvme"],
     "f2fsckpt": PARTS["host:f2fsckpttest.py"],
