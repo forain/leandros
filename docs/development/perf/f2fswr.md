@@ -52,3 +52,37 @@ a checkpoint's data runs are now up to 1024 blocks (4 MiB, `NVME_RUN`) and one r
   generation every create/unlink), `lookup_child` 4 %; t1 already 1.7x Linux's time.
 - f2fs t4 still 2.7x Linux: 5 mount-lock acquisitions per op, cache-line traffic between vCPUs.
 - write_fsync: the second flush (above); chain and record could be written as two commands in flight (3 % of the time).
+
+
+## cu4 (2026-12-13): the t4 convoy and the per-CPU component cache
+
+Profile of f2fs create_unlink_t4 (guest `[fslock]` window + spin-outcome counters, 5 s of the row): 807k F2FS_MOUNTS acquisitions
+in 5 s, **70 % of them queued and slept** although the lock was held only 15 % of the time. Why: `IoMutex::spin_acquire` only
+spins while the owner runs on another CPU. When a release found no spinner it handed the lock to the head sleeper; from then on
+the owner was a sleeper that had not run yet (wake-up IPI + switch in a VM, tens of us), every arriving CPU saw "owner not
+running", queued behind it, and every release handed the lock to the next sleeper: a convoy, one wake-up latency per
+acquisition (spin outcomes: 939k "owner not running", 390k spin-got, 8k timeout). t4 throughput (50k pairs/s) was BELOW t1 (74k).
+- Fix 1 (`KRawMutex::reclaim_handoff`, `IoMutex::reclaim`): a spinning-enabled IoMutex takes back a lock that was handed to a
+  sleeper which has not run (the grantee goes back to the head of the queue, woken by the next release), at most `MAX_STEALS`
+  times in a row. After: 0.25 % of acquisitions queue, t4 80 -> 46 us per pair in the same boot. Per create+unlink pair there are
+  3.1 acquisitions (with_mount 2.5, `inode_by_port` 0.6); two are the create and the unlink themselves.
+- Fix 2 (fscore `Serve`): the per-CPU `lc` component entries were valid by the single mount-wide `cgen`, bumped by every
+  create/unlink/drop_inode, so every walk component of the next op went through the shared dcache/icache bucket locks. Component
+  entries are now valid by two generation shards, `ngen[h(dir,name)]` (moved by `inval_entry`) and `igen[h(ino)]` (moved by
+  `drop_inode`/`inval_inode`, before and after the removal); `cgen` still validates the whole-path (`PC_KEY`) and root entries, so
+  negative path entries die exactly as before, and `bump_ns_gen`/epoch still kills everything. Test:
+  `servers/fscore/tests/serve_walk.rs::component_cache_follows_unlink_and_create` (an unlinked name is ENOENT on a warm cache,
+  the sibling still answers, a re-created name resolves to the new inode, never the old one).
+- Not done: refreshing the parent directory's attributes from the op result instead of `drop_inode(parent)` (needs an ordering
+  rule against two threads in one directory; a "times dirty" flag on the cached entry, usable by permission checks only, is the
+  candidate), tmpfs memfs `st` lock (one lock per mount; getattr/create/unlink each take it).
+
+Numbers (perfab fs rows, 5 reps interleaved, host load 6-10, so IQRs are wide; before = the 3-rep run on the unmodified tree
+of this lane at load ~5):
+
+| row | before L / A | score | after L / A | score |
+|---|---|---|---|---|
+| fs_f2fs create_unlink_t4 ns | 76261 / 29863 | 0.39 | 38094 / 31983 | 0.84 |
+| fs_f2fs create_unlink_t1 ns | 12087 / 16307 | 1.35 | 14422 / 15756 (3-rep run: 12930 / 14585) | 1.09 (1.13) |
+| fs_tmpfs create_unlink_t4 ns | 19767 / 12134 | 0.61 | 18692 / 10951 | 0.59 (3 reps: 20931 / 10773, 0.51) |
+| fs_tmpfs create_unlink_t1 ns | 8141 / 6400 | 0.79 | 7848 / 6009 | 0.77 (3 reps: 7673 / 5185, 0.68) |

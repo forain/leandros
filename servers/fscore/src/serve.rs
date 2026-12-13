@@ -90,12 +90,14 @@ fn jail_in_volume<'a>(prefix: &str, root: &'a [u8]) -> Option<&'a [u8]> {
 // ── caches ──────────────────────────────────────────────────────────────────────────────────
 
 const DBUCKETS: usize = 1024;
+const GSH: usize = 1024;
+#[inline] fn gi_ino(ino: u64) -> usize { (ino.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize }
 
 const LC_CPUS: usize = 16;
 const LC_N: usize = 32;
 const LC_NAME: usize = 31;
 #[derive(Clone, Copy)]
-struct LcEnt { cg: u64, epoch: u64, dir: u64, nlen: u8, name: [u8; LC_NAME], ino: u64, attr: Attr }
+struct LcEnt { cg: u64, ng: u64, ig: u64, epoch: u64, dir: u64, nlen: u8, name: [u8; LC_NAME], ino: u64, attr: Attr }
 #[repr(align(128))]
 struct LcCpu { busy: core::sync::atomic::AtomicBool, e: core::cell::UnsafeCell<[Option<LcEnt>; LC_N]> }
 unsafe impl Sync for LcCpu {}
@@ -249,6 +251,11 @@ pub struct Serve {
     cgen: AtomicU64,
     /// Per-CPU lookup caches: the whole result of a hot `lookup_child` without touching the shared bucket locks.
     lc: Box<[LcCpu]>,
+    /// Sharded validity of the component entries of `lc` (lane cu4): `ngen[h(dir,name)]` moves when that dentry is
+    /// invalidated, `igen[h(ino)]` when that inode's cached attributes are. A create/unlink then kills only its own
+    /// entries instead of every per-CPU entry (`cgen`, which still validates the whole-path entries).
+    ngen: Box<[AtomicU64]>,
+    igen: Box<[AtomicU64]>,
     dc: Box<[Mutex<Bucket<DEnt>>]>,
     ic: Box<[Mutex<Bucket<IEnt>>]>,
     files: Files,
@@ -382,6 +389,8 @@ impl Serve {
         Arc::new(Serve {
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
+            ngen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
+            igen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             lc: (0..LC_CPUS).map(|_| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }).collect::<Vec<_>>().into_boxed_slice(),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
             files: Files::new(), stats: Stats::default(),
@@ -413,16 +422,22 @@ impl Serve {
     /// Remote invalidation: drop the dentry `(parent, name)`.
     pub fn inval_entry(&self, parent: u64, name: &[u8]) {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
+        let g = &self.ngen[fnv(parent, name) % GSH];
+        g.fetch_add(1, SeqCst);
         let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
         b.v.retain(|e| !(e.parent == parent && &*e.name == name));
         drop(b);
+        g.fetch_add(1, SeqCst);
         self.cgen.fetch_add(1, SeqCst);
     }
     /// Remote invalidation: drop the cached attributes/ACL of `ino` and tell the filesystem.
     pub fn inval_inode(&self, ino: u64, off: u64, len: u64) {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
+        let g = &self.igen[gi_ino(ino)];
+        g.fetch_add(1, SeqCst);
         self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
         self.fs.invalidate(Ino(ino), off, len);
+        g.fetch_add(1, SeqCst);
         self.cgen.fetch_add(1, SeqCst);
     }
     /// drop_caches(2): forget all dentries and inodes.
@@ -466,13 +481,19 @@ impl Serve {
         if c.busy.compare_exchange(false, true, core::sync::atomic::Ordering::Acquire, Relaxed).is_err() { return None; }
         // Compared in place: copying the whole slot (name + Attr, ~200 bytes) out first was a memcpy per component.
         // Two ways per set: a pair of keys that hash alike (a path and one of its own components) no longer evict each other.
-        let (cg, ep) = (self.cgen.load(core::sync::atomic::Ordering::Acquire), self.epoch());
-        let base = fnv(dir, name) % (LC_N / 2) * 2;
+        // Whole-path and root entries are valid by `cgen`; component entries by their dentry/inode shard generations.
+        let special = dir == PC_KEY || dir == ROOT_KEY;
+        let h = fnv(dir, name);
+        let ep = self.epoch();
+        let cg = if special { self.cgen.load(core::sync::atomic::Ordering::Acquire) } else { 0 };
+        let ng = if special { 0 } else { self.ngen[h % GSH].load(core::sync::atomic::Ordering::Acquire) };
+        let base = h % (LC_N / 2) * 2;
         let tab = unsafe { &*c.e.get() };
         let mut hit = None;
         for w in 0..2 {
             if let Some(e) = &tab[base + w] {
-                if e.dir == dir && &e.name[..e.nlen as usize] == name && e.cg == cg && e.epoch == ep {
+                if e.dir == dir && &e.name[..e.nlen as usize] == name && e.epoch == ep
+                    && (if special { e.cg == cg } else { e.ng == ng && e.ig == self.igen[gi_ino(e.ino)].load(core::sync::atomic::Ordering::Acquire) }) {
                     hit = Some(Node { ino: e.ino, v: IView { attr: e.attr, gen: e.attr.gen, acl: None } });
                     break;
                 }
@@ -481,7 +502,8 @@ impl Serve {
         c.busy.store(false, core::sync::atomic::Ordering::Release);
         hit
     }
-    fn lc_put(&self, dir: u64, name: &[u8], n: &Node, cg: u64, epoch: u64) {
+    /// `gens`: the `(ngen, igen)` read before the entry's data was (components); ignored for whole-path/root entries (`cg`).
+    fn lc_put(&self, dir: u64, name: &[u8], n: &Node, cg: u64, epoch: u64, gens: (u64, u64)) {
         if name.len() > LC_NAME || n.v.acl.is_some() { return; }
         let c = &self.lc[crate::registry::rd_cpu() % LC_CPUS];
         if c.busy.compare_exchange(false, true, core::sync::atomic::Ordering::Acquire, Relaxed).is_err() { return; }
@@ -493,12 +515,17 @@ impl Serve {
         let cur = self.cgen.load(core::sync::atomic::Ordering::Relaxed);
         let way = {
             let same = |e: &Option<LcEnt>| matches!(e, Some(x) if x.dir == dir && &x.name[..x.nlen as usize] == name);
-            let dead = |e: &Option<LcEnt>| match e { None => true, Some(x) => x.cg != cur };
+            let dead = |e: &Option<LcEnt>| match e {
+                None => true,
+                Some(x) if x.dir == PC_KEY || x.dir == ROOT_KEY => x.cg != cur,
+                Some(x) => x.ng != self.ngen[fnv(x.dir, &x.name[..x.nlen as usize]) % GSH].load(core::sync::atomic::Ordering::Relaxed)
+                    || x.ig != self.igen[gi_ino(x.ino)].load(core::sync::atomic::Ordering::Relaxed),
+            };
             if same(&tab[base]) { 0 } else if same(&tab[base + 1]) { 1 }
             else if dead(&tab[base]) { 0 } else if dead(&tab[base + 1]) { 1 }
             else { 0 }
         };
-        tab[base + way] = Some(LcEnt { cg, epoch, dir, nlen: name.len() as u8, name: nm, ino: n.ino, attr: n.v.attr });
+        tab[base + way] = Some(LcEnt { cg, ng: gens.0, ig: gens.1, epoch, dir, nlen: name.len() as u8, name: nm, ino: n.ino, attr: n.v.attr });
         c.busy.store(false, core::sync::atomic::Ordering::Release);
     }
 
@@ -602,15 +629,17 @@ impl Serve {
 
     fn lookup_child(&self, host: &dyn Host, dir: u64, name: &[u8], cx: &Cx) -> R<Node> {
         if let Some(n) = self.lc_get(dir, name) { self.stats.dhit.fetch_add(1, Relaxed); return Ok(n); }
-        let (cg0, ep0) = (self.cgen.load(SeqCst), self.epoch());
+        let ep0 = self.epoch();
+        let ng0 = self.ngen[fnv(dir, name) % GSH].load(SeqCst);
         if let Some((ino, neg)) = self.dget(host, dir, name) {
             if neg { self.stats.dneg.fetch_add(1, Relaxed); return Err(ENOENT); }
             let mut iexp = 0u64;
+            let ig0 = self.igen[gi_ino(ino)].load(SeqCst);
             if let Ok(v) = self.iview_x(host, ino, None, Some((dir, name)), &mut iexp) {
                 self.stats.dhit.fetch_add(1, Relaxed);
                 let n = Node { ino, v };
                 // Only entries that can never expire (local filesystems) are kept per CPU.
-                if iexp == TTL_FOREVER && self.dexp_forever(dir, name) { self.lc_put(dir, name, &n, cg0, ep0); }
+                if iexp == TTL_FOREVER && self.dexp_forever(dir, name) { self.lc_put(dir, name, &n, 0, ep0, (ng0, ig0)); }
                 return Ok(n);
             }
         }
@@ -743,7 +772,7 @@ impl Serve {
                         if let Some((cg, ep)) = fill {
                             if self.dexp_forever(cur.ino, cp) {
                                 let z = Node { ino: PC_NEG, v: IView { attr: cur.v.attr, gen: cur.v.attr.gen, acl: None } };
-                                self.lc_put(PC_KEY, rel, &z, cg, ep);
+                                self.lc_put(PC_KEY, rel, &z, cg, ep, (0, 0));
                             }
                         }
                     }
@@ -779,7 +808,7 @@ impl Serve {
     }
 
     fn walk_done(&self, rel: &[u8], lc: &LazyCred, fill: Option<(u64, u64)>, clean: bool, n: Node) -> Option<Result<Node, Wr>> {
-        if let Some((cg, ep)) = fill { if clean && !lc.is_built() && !self.noperm { self.lc_put(PC_KEY, rel, &n, cg, ep); } }
+        if let Some((cg, ep)) = fill { if clean && !lc.is_built() && !self.noperm { self.lc_put(PC_KEY, rel, &n, cg, ep, (0, 0)); } }
         Some(Ok(n))
     }
 
@@ -791,7 +820,7 @@ impl Serve {
         let mut iexp = 0u64;
         let v = self.iview_x(host, self.root, None, None, &mut iexp)?;
         let n = Node { ino: self.root, v };
-        if iexp == TTL_FOREVER { self.lc_put(ROOT_KEY, b"", &n, cg0, ep0); }
+        if iexp == TTL_FOREVER { self.lc_put(ROOT_KEY, b"", &n, cg0, ep0, (0, 0)); }
         Ok(n)
     }
 
@@ -960,7 +989,12 @@ impl Serve {
     /// insert racing this is dropped.
     pub fn drop_inode(&self, ino: u64) {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
+        // The shard moves before and after the removal: a component fill that read the old attributes before it
+        // carries the old generation, and one that saw the gap between the two still dies at the second bump.
+        let g = &self.igen[gi_ino(ino)];
+        g.fetch_add(1, SeqCst);
         self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
+        g.fetch_add(1, SeqCst);
     }
     /// Seed the caches with an entry the filesystem produced on its own (READDIRPLUS, create).
     pub fn seed(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry) {

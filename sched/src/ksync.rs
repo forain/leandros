@@ -659,6 +659,29 @@ impl KRawMutex {
         if pid != 0 { crate::kwake(pid); }
     }
 
+    /// Take back a lock that was handed to a sleeping waiter which has not run yet (lane cu4): the
+    /// grantee goes back to the head of the queue (it parks again and is woken by the next
+    /// release) and the caller owns the lock. A convoy of sleepers, each handed the lock while
+    /// every running CPU queued behind it, costs one wake-up latency per acquisition; taking the
+    /// idle lock instead lets running CPUs keep going. False when there is no pending hand-off.
+    pub fn reclaim_handoff(&self) -> bool {
+        let f = self.lock.lock_irqsave();
+        let h = unsafe { *self.handoff.get() };
+        let ok = !h.is_null() && unsafe { *self.owner.get() } != 0;
+        if ok {
+            unsafe {
+                (*h).granted = false;
+                (*self.waiters.get()).push_front(h);
+                *self.handoff.get() = core::ptr::null_mut();
+                let o = &mut *self.owner.get();
+                *o = Self::me();
+            }
+            klock_inc(Self::me() - 1);
+        }
+        self.lock.unlock_irqrestore(f);
+        ok
+    }
+
     /// Lock, queueing as `class` says (see [`LockClass`]), giving up at the
     /// absolute deadline. Unlike [`Self::lock_deadline`], a caller that may
     /// not sleep is queued as well: it spins on its own queue entry (opening
