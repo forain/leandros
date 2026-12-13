@@ -1960,16 +1960,33 @@ def privsep_crash(ssh, user, pw):
     if pid == 0:
         os.execvpe("ssh", ["ssh", *ssh.pw_opts(), "-tt", "-p", str(ssh.port), f"{user}@{ssh.host}", "cat"], ssh.env(pw))
 
+    b_log = []  # everything the B client printed, with timestamps (its stderr lands on the pty)
+    t_start = time.time()
+
     def say(line, want, secs=10):
-        os.write(fd, line.encode() + b"\n")
+        try:
+            os.write(fd, line.encode() + b"\n")
+        except OSError as e:
+            # The B client is gone (pty slave closed): report how it ended instead of a bare traceback.
+            time.sleep(0.5)
+            try:
+                wp, wst = os.waitpid(pid, os.WNOHANG)
+            except OSError:
+                wp, wst = -1, -1
+            print(f"DIAG B client dead at +{time.time() - t_start:.1f}s on write {line!r}: {e}; waitpid={wp} "
+                  f"status={wst} exit={os.waitstatus_to_exitcode(wst) if wp > 0 else None}; "
+                  f"output={b''.join(b_log)[-600:]!r}", flush=True)
+            return False
         end, got = time.time() + secs, b""
         while time.time() < end and want.encode() not in got:
             r, _, _ = select.select([fd], [], [], 0.5)
             if r:
                 try:
-                    got += os.read(fd, 4096)
+                    chunk = os.read(fd, 4096)
                 except OSError:
                     break
+                got += chunk
+                b_log.append(f"[+{time.time() - t_start:.1f}s]".encode() + chunk)
         return want.encode() in got
 
     try:
