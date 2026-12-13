@@ -798,18 +798,44 @@ static void fs_mmap(const char *name, int cold) {
     int fd = open(p, O_RDONLY), dr = 0;
     if (fd < 0) { emit(name, "\"errno\":%d", errno); return; }
     if (!cold) { static char b[131072]; while (read(fd, b, sizeof b) > 0) ; } else dr = fs_drop();
-    char *m = mmap(0, FS_MID, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (m == MAP_FAILED) { emit(name, "\"drop_err\":%d,\"errno\":%d", dr, errno); close(fd); return; }
     volatile char sink = 0;
+    int passes = cold ? 1 : 2;   // cached: 2 x 16384 pages per run (>= 20k)
     unsigned long long sc0 = fs_nvme_sectors();
-    fs_lockstat("A");
-    uint64_t t0 = now_ns();
-    for (size_t o = 0; o < FS_MID; o += 4096) sink += m[o];
-    double e = (double)(now_ns() - t0);
-    fs_lockstat("B");
+    double e = 0;
+    for (int ps = 0; ps < passes; ps++) {
+        char *m = mmap(0, FS_MID, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (m == MAP_FAILED) { emit(name, "\"drop_err\":%d,\"errno\":%d", dr, errno); close(fd); return; }
+        if (ps == 0) fs_lockstat("A");
+        uint64_t t0 = now_ns();
+        for (size_t o = 0; o < FS_MID; o += 4096) sink += m[o];
+        e += (double)(now_ns() - t0);
+        if (ps == passes - 1) fs_lockstat("B");
+        munmap(m, FS_MID);
+    }
     unsigned long long sc = fs_nvme_sectors() - sc0;
-    (void)sink; munmap(m, FS_MID); fs_lockstat("C"); close(fd);
-    emit(name, "\"ns_per_op\":%.0f,\"sectors\":%llu,\"drop_err\":%d,\"errno\":0", e / (FS_MID / 4096), sc, dr);
+    (void)sink; fs_lockstat("C"); close(fd);
+    emit(name, "\"ns_per_op\":%.0f,\"sectors\":%llu,\"drop_err\":%d,\"errno\":0", e / ((FS_MID / 4096) * passes), sc, dr);
+}
+// sparse random-ish touch: 1 page every 64 KiB over the cached file; reports RSS growth (fault-around cost)
+static long fs_rss_pages(void) {
+    long a = 0, r = 0; FILE *f = fopen("/proc/self/statm", "r");
+    if (f) { if (fscanf(f, "%ld %ld", &a, &r) != 2) r = 0; fclose(f); }
+    return r;
+}
+static void fs_mmap_sparse(const char *name, size_t stride) {
+    char p[512]; fs_path(p, sizeof p, "mid");
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) { emit(name, "\"errno\":%d", errno); return; }
+    static char b[131072]; while (read(fd, b, sizeof b) > 0) ;
+    char *m = mmap(0, FS_MID, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED) { emit(name, "\"errno\":%d", errno); close(fd); return; }
+    volatile char sink = 0; long r0 = fs_rss_pages(); size_t n = 0;
+    uint64_t t0 = now_ns();
+    for (size_t o = 0; o < FS_MID; o += stride, n++) sink += m[o];
+    double e = (double)(now_ns() - t0);
+    long r1 = fs_rss_pages();
+    (void)sink; munmap(m, FS_MID); close(fd);
+    emit(name, "\"ns_per_op\":%.0f,\"touches\":%zu,\"rss_pages_per_touch\":%.1f,\"errno\":0", e / (double)n, n, (double)(r1 - r0) / (double)n);
 }
 static void fs_exec(double secs) {
     char p[512]; fs_path(p, sizeof p, "bin/nop");
@@ -922,6 +948,8 @@ static void fs_bench(int argc, char **argv) {
     else if (FC("write_fsync")) fs_write_fsync(secs);
     else if (FC("mmap_cached")) fs_mmap("mmap_fault_cached", 0);
     else if (FC("mmap_cold")) fs_mmap("mmap_fault_cold", 1);
+    else if (FC("mmap_sparse")) fs_mmap_sparse("mmap_sparse", 65536);
+    else if (FC("mmap_sparse1m")) fs_mmap_sparse("mmap_sparse1m", 1u << 20);
     else if (FC("exec")) fs_exec(secs);
     else if (FC("untar")) fs_untar();
     else if (FC("copy")) fs_copy("copy_rw", 0);
