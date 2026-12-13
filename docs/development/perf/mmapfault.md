@@ -91,9 +91,17 @@ so `sharers`, `is_pinned`, `any_pinned` and the `buddy::free` pinned-frame asser
   counter is 0.
 * Knob off: one relaxed load of `DIR_LEN` (0) per operation, then the old code.
 * `mm.refaudit=1`: reading `/proc/lockstat` recounts the lazily mapped user pages of every address space against
-  `pageref::get` (two passes, a mismatch must persist): `refaudit array A under U over O flagged F`;
-  `under` (count below PTE count, a use-after-free hazard) must be 0; `over` is informational (eager regions,
-  exec registry and other kernel holders).
+  `pageref::get` (two passes): `refaudit array A under U owner_missing M over O unstable S flagged F`.
+  `under` (count below PTE count, a use-after-free hazard) and `owner_missing` (a MAP_SHARED file/VMO/shm frame with
+  fewer than PTEs + 1 references: the cache/object's own reference is gone) must be 0; `over` is informational
+  (eager regions, exec registry and other kernel holders); `unstable` = a mismatch whose value changed between the
+  two passes (reported, not dropped). Eager VMAs are not audited.
+* Review fixes (lane prefarr2): `pin`/`unpin` change the counter under the `PINS` lock and `sharers` reads counter and
+  pin count under it once `PIN_TOTAL > 0` (a pin was briefly visible as a second mapper's absence, letting a
+  sibling's mprotect map a shared frame writable); migration clears the buddy track bit; counters saturate at 2^31
+  (frame leaked, logged once) instead of wrapping. The "inc of extra==0 on a cache frame without the CACHE lock"
+  debug assert is NOT implemented (no cheap call-site check); `refaudit` covers it. Test: `ktest=pinrace`
+  (`runtests --suite pinrace`): pin/unpin on two CPUs vs `sharers` on two others, must always read 2.
 
 Results (x86_64 KVM, perfab `L`, `--no-a`, `sched.prof=1`, 3 alternating rounds x 3 reps = 9 samples, ns/op):
 
