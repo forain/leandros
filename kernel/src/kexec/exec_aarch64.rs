@@ -404,6 +404,7 @@ fn straggler_entry() -> ! {
         && !RQ_TAKEN.swap(true, Ordering::AcqRel)
     {
         let c = me;
+        // The forgotten guard leaves cpuq's HELD depth raised and IRQs masked on this parked CPU (intended).
         core::mem::forget(sched::cpuq::lock(c));
         RQ_IDX.store(c, Ordering::Relaxed);
         RQ_HELD.store(true, Ordering::Release);
