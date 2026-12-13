@@ -4429,6 +4429,7 @@ impl GpuMutex {
         GpuGuard { g: core::mem::ManuallyDrop::new(self.0.lock()), nodrain: false }
     }
     #[inline]
+    #[track_caller]
     pub fn try_lock(&'static self) -> Option<GpuGuard> {
         self.0.try_lock().map(|g| GpuGuard { g: core::mem::ManuallyDrop::new(g), nodrain: false })
     }

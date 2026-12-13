@@ -1254,6 +1254,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_dev_zero_big_read() { failures += 1; }
     if !test_mount_table_tmpfs() { failures += 1; }
     if !test_fsctx_tmpfs() { failures += 1; }
+    if !test_tmpfs_abs_unlink() { failures += 1; }
     if !test_fsctx_params() { failures += 1; }
     if !test_fsctx_attr() { failures += 1; }
     if !test_fsctx_reconfigure() { failures += 1; }
@@ -3597,6 +3598,33 @@ unsafe fn fsx_tmpfs_body() -> bool {
     ok
 }
 unsafe fn test_fsctx_tmpfs() -> bool { fsx_in_ns(b"fsctx_tmpfs\0", fsx_tmpfs_body) }
+
+/// A fresh tmpfs mount: create a file right after the mount and unlink it by ABSOLUTE path (TODO "tmpfs rm by
+/// absolute path ENOENT"), at the mount root and one directory down; rename-by-absolute-path and a re-create of
+/// the same name afterwards must also work.
+unsafe fn test_tmpfs_abs_unlink() -> bool {
+    let name = b"tmpfs_abs_unlink\0";
+    mkdir(b"/mnt/vt_au\0".as_ptr(), 0o755);
+    let mut ok = syscall5(SYS_MOUNT_RAW, b"tmpfs\0".as_ptr() as usize, b"/mnt/vt_au\0".as_ptr() as usize,
+                          b"tmpfs\0".as_ptr() as usize, 0, 0) == 0;
+    if !ok { return report(name, false); }
+    for _round in 0..3 {
+        let fd = open(b"/mnt/vt_au/x\0".as_ptr(), O_CREAT | O_WRONLY, 0o644);
+        ok = ok && fd >= 0;
+        if fd >= 0 { close(fd); }
+        ok = ok && unlink(b"/mnt/vt_au/x\0".as_ptr()) == 0;
+        ok = ok && open(b"/mnt/vt_au/x\0".as_ptr(), O_RDONLY, 0) == -1;
+        ok = ok && mkdir(b"/mnt/vt_au/d\0".as_ptr(), 0o755) == 0;
+        let fd = open(b"/mnt/vt_au/d/z\0".as_ptr(), O_CREAT | O_WRONLY, 0o644);
+        ok = ok && fd >= 0;
+        if fd >= 0 { close(fd); }
+        ok = ok && rename(b"/mnt/vt_au/d/z\0".as_ptr(), b"/mnt/vt_au/d/w\0".as_ptr()) == 0;
+        ok = ok && unlink(b"/mnt/vt_au/d/w\0".as_ptr()) == 0;
+        ok = ok && rmdir(b"/mnt/vt_au/d\0".as_ptr()) == 0;
+    }
+    let _ = syscall2(SYS_UMOUNT2, b"/mnt/vt_au\0".as_ptr() as usize, 0);
+    report(name, ok)
+}
 
 unsafe fn fsx_stage(n: u32, c: bool) -> bool {
     if !c { let m = [b'f', b's', b'x', b'#', b'0' + (n / 10) as u8, b'0' + (n % 10) as u8, b'\n']; write(STDOUT_FILENO, m.as_ptr(), 7); }
