@@ -1658,14 +1658,20 @@ def probe_eof(s, secs):
     return False
 
 
-def new_preauth(ssh, user, pw, before):
-    """Open a probe; return (sock, pid owning it): the new sshd-preauth if one exists, else the listener."""
+def new_preauth(ssh, user, pw, before, limit=20):
+    """Open a probe; return (sock, pid of the new sshd-preauth or None, found). The listener forks the connection
+    process after accept, which lags well over 1 s on a loaded host (HVF farm next to builds), so poll up to `limit`
+    seconds. Never fall back to the listener's pid: callers signal the victim, and a SEGV sent to the listener (which
+    is what a missed fork used to do) takes the sshd restart, and with it the other sessions, down."""
     s, ok = probe_open(ssh)
-    time.sleep(1)
-    procs = sshd_procs(ssh, user, pw)
     known = {p for p, _, _ in before}
-    pre = [p for p, _, n in procs if n == "sshd-preauth" and p not in known]
-    return s, (pre[0] if pre else listener_pid(procs)), bool(pre)
+    end = time.time() + limit
+    while True:
+        time.sleep(1)
+        procs = sshd_procs(ssh, user, pw)
+        pre = [p for p, _, n in procs if n == "sshd-preauth" and p not in known]
+        if pre or time.time() > end:
+            return s, (pre[0] if pre else None), bool(pre)
 
 
 PS_DETAIL = r"""for p in /proc/[0-9]*; do
