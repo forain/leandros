@@ -247,7 +247,7 @@ fn rf_dcrc_enabled() -> bool {
         }
     }
 }
-const RF_DCRC_DEFAULT: bool = false;
+const RF_DCRC_DEFAULT: bool = true;
 
 /// `f2fs.rfdrop=K` (test only): the K-th record with data CRC entries is written without its data
 /// (a volatile cache that reordered the writes), then every write to the volume is dropped.
