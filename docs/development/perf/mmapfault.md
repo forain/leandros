@@ -74,3 +74,38 @@ unmap path). perfab median of 9 (3 alternating runs of 3 reps, base = main vs th
 f2fs mmap_fault_cached 335 vs 347, tmpfs 346 vs 369, stat_hot_t1 (no hook on that path) f2fs 496 vs 514: the
 spread (min..max 265-469) is 3-10x the effect and the untouched stat row moves as much, so the difference is
 noise and ordering of the interleaved runs. Instruction-count estimate of the off cost: 2-3 ns/page (<1%).
+
+## P1 prefarr (`mm.prefarr=1`, lane prefarr, 2026-12-13)
+
+`mm/src/pageref.rs`: a dense `AtomicU32` per 4 KiB frame (`extra = references - 1`, 0 = sole owner) replaces the
+PAGE_REFS `BTreeMap` for every frame the boot map lists as RAM. Allocated at boot in 4 MiB chunks (one page of
+1024 counters per chunk, 0.1% of RAM, `[mm] prefarr: N chunks`), reached through a leaked chunk directory; a
+frame without a chunk (device RAM, knob off) keeps the old map path unchanged. Existing map entries are moved
+into the array at enable time. Pins stay in a small `PINS` map (the pin also holds one reference in the array),
+so `sharers`, `is_pinned`, `any_pinned` and the `buddy::free` pinned-frame assert keep their meaning.
+
+* `inc`/`inc_many`: `fetch_add(1, Relaxed)`. 0 -> 1 of a cache frame happens only under the CACHE lock
+  (lookup, lookup_run, pin_run, pin_page, wt_pin); eviction reads `extra == 0` under it.
+* drops (`unref_or_free`, `dec`, `unpin`): CAS loop, Release; the sole owner (count 0) does an Acquire fence
+  before `buddy::free`; of N racing droppers exactly one sees 0 and frees. `buddy::free` debug-asserts the frame's
+  counter is 0.
+* Knob off: one relaxed load of `DIR_LEN` (0) per operation, then the old code.
+* `mm.refaudit=1`: reading `/proc/lockstat` recounts the lazily mapped user pages of every address space against
+  `pageref::get` (two passes, a mismatch must persist): `refaudit array A under U over O flagged F`;
+  `under` (count below PTE count, a use-after-free hazard) must be 0; `over` is informational (eager regions,
+  exec registry and other kernel holders).
+
+Results (x86_64 KVM, perfab `L`, `--no-a`, `sched.prof=1`, 3 alternating rounds x 3 reps = 9 samples, ns/op):
+
+| row | knob 0 | knob 1 |
+|---|---|---|
+| f2fs mmap_fault_cached | 330 | 185 |
+| xfs mmap_fault_cached | 345 | 182 |
+| tmpfs mmap_fault_cached | 372 | 204 |
+| f2fs stat_hot_t1 / open_close_t1 | 501 / 1483 | 503 / 1475 |
+| xfs stat_hot_t1 / open_close_t1 | 1279 / 1893 | 1263 / 1800 |
+| tmpfs stat_hot_t1 / open_close_t1 | 522 / 1214 | 523 / 1222 |
+
+Stage counters (f2fs, touch loop): `ref_inc` ~72 -> 5 ns/page (the whole-run figure was 165 in P0, the first
+window included cold inserts), `cache_hold` 92 -> 30, munmap `unref` 90 -> 7 ns/page. Each run touches 16384
+pages (64 MiB); 9 runs per cell.

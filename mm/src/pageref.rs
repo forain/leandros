@@ -14,8 +14,106 @@ use spin::Mutex;
 /// pins is never dropped from the table, whatever the reference count says.
 static PAGE_REFS: Mutex<BTreeMap<usize, (u32, u32)>> = Mutex::new(BTreeMap::new());
 
+// ---- Dense per-frame reference array (`mm.prefarr=1`) -----------------------------------------------
+//
+// One `AtomicU32` per 4 KiB frame of the RAM the boot map describes, `extra = references - 1`
+// (so 0 is "sole owner", the same encoding as "untracked" in the map). The array is carved in 4 MiB
+// chunks (one 4 KiB page of 1024 counters each); a frame whose chunk has no array (not RAM in the boot
+// map, or the knob off) keeps the old `PAGE_REFS` map path, unchanged. Pins (`pin_user_page`) stay in
+// the small `PINS` map (the pin also holds one reference in the array).
+//
+// Safety rules (a missed increment is a use-after-free of a user-visible frame):
+//  * `inc` needs a reference already held by the caller, or the page-cache lock with the frame published
+//    in the cache (every 0 -> 1 transition of a cache frame happens under that lock; eviction reads
+//    `extra == 0` under the same lock).
+//  * drops are a CAS loop with Release; the freeing drop (count 0, sole owner) does an Acquire fence first.
+//    Of N racing droppers exactly one observes 0 and frees.
+const CH_SHIFT: usize = 22; // 4 MiB of physical address per chunk
+const CH_FRAMES: usize = 1 << (CH_SHIFT - 12);
+use core::sync::atomic::{AtomicPtr, AtomicUsize, AtomicU32, AtomicBool, Ordering as O};
+static DIR: AtomicPtr<AtomicPtr<AtomicU32>> = AtomicPtr::new(core::ptr::null_mut());
+/// Number of chunk slots in `DIR`; 0 = array off (the single check on every fast path).
+static DIR_LEN: AtomicUsize = AtomicUsize::new(0);
+/// Pin counts of frames that live in the array.
+static PINS: Mutex<BTreeMap<usize, u32>> = Mutex::new(BTreeMap::new());
+/// `mm.refaudit=1`: `/proc/lockstat` recounts the PTE references (see `sched::refaudit`).
+pub static REFAUDIT: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+fn slot(phys: usize) -> Option<&'static AtomicU32> {
+    if DIR_LEN.load(O::Relaxed) == 0 { return None; }
+    slot_slow(phys)
+}
+fn slot_slow(phys: usize) -> Option<&'static AtomicU32> {
+    let c = phys >> CH_SHIFT;
+    if c >= DIR_LEN.load(O::Relaxed) { return None; }
+    let d = DIR.load(O::Acquire);
+    let p = unsafe { (*d.add(c)).load(O::Acquire) };
+    if p.is_null() { return None; }
+    Some(unsafe { &*p.add((phys >> 12) & (CH_FRAMES - 1)) })
+}
+
+/// True when the dense array is active.
+pub fn array_on() -> bool { DIR_LEN.load(O::Relaxed) != 0 }
+
+/// `extra` (references - 1) of `phys` when it lives in the array.
+pub fn array_extra(phys: usize) -> Option<u32> { slot(phys).map(|s| s.load(O::Acquire)) }
+
+/// Pins recorded for array frames, for the audit.
+pub fn array_pins(phys: usize) -> u32 { PINS.lock().get(&phys).copied().unwrap_or(0) }
+
+/// True when any array frame of `[phys, phys + len)` has a nonzero count (debug assert in `buddy::free`).
+pub fn array_nonzero(phys: usize, len: usize) -> bool {
+    if !array_on() { return false; }
+    (0..len / 4096).any(|i| slot(phys + i * 4096).map_or(false, |s| s.load(O::Relaxed) != 0))
+}
+
+/// Allocate the array for the RAM of `regions` and move the counts the map already holds into it. Boot
+/// only (`kernel_main`, before userspace): no other CPU is touching shared frames yet.
+pub fn enable_array(regions: &[boot::MemoryRegion]) {
+    if array_on() { return; }
+    let mut top = 0usize;
+    for r in regions {
+        if r.kind != boot::MemoryType::Available { continue; }
+        top = top.max((r.base.saturating_add(r.length)) as usize);
+    }
+    let n = (top + (1 << CH_SHIFT) - 1) >> CH_SHIFT;
+    if n == 0 { return; }
+    let dir: &'static mut [AtomicPtr<AtomicU32>] = alloc::boxed::Box::leak(
+        (0..n).map(|_| AtomicPtr::new(core::ptr::null_mut())).collect::<alloc::vec::Vec<_>>().into_boxed_slice());
+    let mut made = 0usize;
+    for r in regions {
+        if r.kind != boot::MemoryType::Available || r.length == 0 { continue; }
+        let (a, b) = (r.base as usize, (r.base.saturating_add(r.length)) as usize);
+        for c in (a >> CH_SHIFT)..=((b - 1) >> CH_SHIFT) {
+            if c >= n || !dir[c].load(O::Relaxed).is_null() { continue; }
+            let Some(ph) = crate::buddy::alloc(0) else { continue };
+            unsafe { core::ptr::write_bytes(crate::phys_to_virt(ph) as *mut u8, 0, 4096); }
+            dir[c].store(crate::phys_to_virt(ph) as *mut AtomicU32, O::Release);
+            made += 1;
+        }
+    }
+    DIR.store(dir.as_mut_ptr(), O::Release);
+    // Migrate what the map holds; the slots are reachable before DIR_LEN publishes the mode.
+    let mut refs = PAGE_REFS.lock();
+    let keys: alloc::vec::Vec<usize> = refs.keys().copied().collect();
+    for k in keys {
+        let c = k >> CH_SHIFT;
+        if c >= n { continue; }
+        let p = dir[c].load(O::Relaxed);
+        if p.is_null() { continue; }
+        let (r, pn) = refs.remove(&k).unwrap();
+        unsafe { (*p.add((k >> 12) & (CH_FRAMES - 1))).store(r.saturating_sub(1), O::Relaxed); }
+        if pn > 0 { PINS.lock().insert(k, pn); }
+    }
+    drop(refs);
+    DIR_LEN.store(n, O::Release);
+    crate::buddy::dbg_str(b"[mm] prefarr: "); crate::buddy::dbg_dec(made); crate::buddy::dbg_str(b" chunks\n");
+}
+
 /// Current reference count for `phys`. `1` if untracked (sole owner).
 pub fn get(phys: usize) -> u32 {
+    if let Some(s) = slot(phys) { return s.load(O::Acquire) + 1; }
     if !crate::buddy::track_maybe(phys) { return 1; }
     crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS).get(&phys).map_or(1, |e| e.0)
 }
@@ -24,6 +122,11 @@ pub fn get(phys: usize) -> u32 {
 /// once per sibling created by `clone_as`).
 pub fn inc(phys: usize) {
     let t = crate::lockprof::t0();
+    if let Some(s) = slot(phys) {
+        s.fetch_add(1, O::Relaxed);
+        crate::lockprof::done(crate::lockprof::S_REF_INC, t, 1);
+        return;
+    }
     let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
     crate::buddy::track_set(phys, true);
     refs.entry(phys).or_insert((1, 0)).0 += 1;
@@ -35,6 +138,22 @@ pub fn inc(phys: usize) {
 pub fn inc_many(frames: &[usize]) {
     if frames.is_empty() { return; }
     let t = crate::lockprof::t0();
+    if array_on() {
+        let mut rest = false;
+        for &phys in frames {
+            match slot(phys) { Some(s) => { s.fetch_add(1, O::Relaxed); } None => rest = true }
+        }
+        if rest {
+            let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
+            for &phys in frames {
+                if slot(phys).is_some() { continue; }
+                crate::buddy::track_set(phys, true);
+                refs.entry(phys).or_insert((1, 0)).0 += 1;
+            }
+        }
+        crate::lockprof::done(crate::lockprof::S_REF_INC, t, frames.len());
+        return;
+    }
     let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
     for &phys in frames {
         crate::buddy::track_set(phys, true);
@@ -47,6 +166,7 @@ pub fn inc_many(frames: &[usize]) {
 /// [`get`] that never waits: None when the table is busy (the page cache's
 /// emergency reclaim, which may run under any lock, including this one).
 pub fn try_get(phys: usize) -> Option<u32> {
+    if let Some(s) = slot(phys) { return Some(s.load(O::Acquire) + 1); }
     if !crate::buddy::track_maybe(phys) { return Some(1); }
     PAGE_REFS.try_lock().map(|r| r.get(&phys).map_or(1, |e| e.0))
 }
@@ -55,6 +175,13 @@ pub fn try_get(phys: usize) -> Option<u32> {
 /// i.e. somebody besides its owner holds it. One acquisition, O(log n).
 pub fn any_tracked(phys: usize, len: usize) -> bool {
     if len == 0 { return false; }
+    if array_on() {
+        let mut rest = false;
+        for i in 0..len.div_ceil(4096) {
+            match slot(phys + i * 4096) { Some(s) => if s.load(O::Acquire) != 0 { return true; }, None => rest = true }
+        }
+        if !rest { return false; }
+    }
     crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS).range(phys..phys + len).next().is_some()
 }
 
@@ -67,6 +194,10 @@ pub fn dec(phys: usize) {
 }
 
 fn dec_inner(phys: usize) {
+    if let Some(s) = slot(phys) {
+        let _ = s.fetch_update(O::Release, O::Relaxed, |v| if v > 0 { Some(v - 1) } else { None });
+        return;
+    }
     if !crate::buddy::track_maybe(phys) { return; }
     let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
     if let Some(e) = refs.get_mut(&phys) {
@@ -86,6 +217,21 @@ pub fn unref_or_free(phys: usize, order: usize) -> bool {
 }
 
 fn unref_or_free_inner(phys: usize, order: usize) -> bool {
+    if let Some(s) = slot(phys) {
+        let mut v = s.load(O::Relaxed);
+        loop {
+            if v == 0 {
+                // Sole owner: every other dropper's Release decrement happens-before this fence.
+                core::sync::atomic::fence(O::Acquire);
+                crate::buddy::free(phys, order);
+                return true;
+            }
+            match s.compare_exchange_weak(v, v - 1, O::Release, O::Relaxed) {
+                Ok(_) => return false,
+                Err(x) => v = x,
+            }
+        }
+    }
     // Never shared by fork: sole owner, no table lookup, no lock.
     if !crate::buddy::track_maybe(phys) {
         crate::buddy::free(phys, order);
@@ -137,6 +283,13 @@ static PIN_TOTAL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUs
 /// Pins always go through the tracked path (the entry is created here and the buddy track bit set),
 /// which is what lets `buddy::free` assert that a frame it takes back has no pins.
 pub fn pin(phys: usize) {
+    if let Some(s) = slot(phys) {
+        *PINS.lock().entry(phys).or_insert(0) += 1;
+        s.fetch_add(1, O::SeqCst);
+        crate::buddy::track_set(phys, true);
+        PIN_TOTAL.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        return;
+    }
     let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
     crate::buddy::track_set(phys, true);
     let e = refs.entry(phys).or_insert((1, 0));
@@ -152,6 +305,11 @@ pub fn pin(phys: usize) {
 /// away from the DMA that is filling it. References and pins are read under one
 /// lock, so the answer never mixes two states.
 pub fn sharers(phys: usize) -> u32 {
+    if let Some(s) = slot(phys) {
+        let r = s.load(O::Acquire) + 1;
+        if PIN_TOTAL.load(O::SeqCst) == 0 { return r; }
+        return r.saturating_sub(array_pins(phys)).max(1);
+    }
     if !crate::buddy::track_maybe(phys) { return 1; }
     let refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
     refs.get(&phys).map_or(1, |e| e.0.saturating_sub(e.1).max(1))
@@ -163,6 +321,7 @@ pub fn pinned_total() -> usize { PIN_TOTAL.load(core::sync::atomic::Ordering::Se
 /// True when `phys` holds at least one live pin.
 pub fn is_pinned(phys: usize) -> bool {
     if PIN_TOTAL.load(core::sync::atomic::Ordering::SeqCst) == 0 { return false; }
+    if slot(phys).is_some() { return PINS.lock().contains_key(&phys); }
     if !crate::buddy::track_maybe(phys) { return false; }
     crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS).get(&phys).map_or(false, |e| e.1 > 0)
 }
@@ -170,11 +329,23 @@ pub fn is_pinned(phys: usize) -> bool {
 /// True when any 4 KiB frame in `[phys, phys + len)` holds a pin.
 pub fn any_pinned(phys: usize, len: usize) -> bool {
     if PIN_TOTAL.load(core::sync::atomic::Ordering::SeqCst) == 0 || len == 0 { return false; }
+    if array_on() && PINS.lock().range(phys..phys + len).next().is_some() { return true; }
     crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS).range(phys..phys + len).any(|(_, e)| e.1 > 0)
 }
 
 /// Drop a pin taken by [`pin`] and its reference (frees the frame if last).
 pub fn unpin(phys: usize) {
+    if slot(phys).is_some() {
+        {
+            let mut pins = PINS.lock();
+            let Some(n) = pins.get_mut(&phys) else { return };
+            *n -= 1;
+            if *n == 0 { pins.remove(&phys); crate::buddy::track_set(phys, false); }
+        }
+        PIN_TOTAL.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+        unref_or_free_inner(phys, 0);
+        return;
+    }
     let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
     let Some(e) = refs.get_mut(&phys) else { return };
     if e.1 == 0 { return; }

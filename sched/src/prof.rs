@@ -150,6 +150,7 @@ pub fn fmt_stamps(s: &mut alloc::string::String) {
 
 /// Append the profile lines to `s` (empty when never enabled).
 pub fn fmt(s: &mut alloc::string::String) {
+    if mm::pageref::REFAUDIT.load(Relaxed) { refaudit(s); }
     let _ = writeln!(s, "prof {}", if on() { "on" } else { "off" });
     fmt_stamps(s);
     for i in 0..mm::lockprof::N {
@@ -188,4 +189,39 @@ pub fn fmt(s: &mut alloc::string::String) {
         for b in 0..NB { let _ = write!(s, " {}", h[b]); }
         let _ = writeln!(s);
     }
+}
+
+/// `mm.refaudit=1`: recount the references the lazily mapped user pages hold (every address space)
+/// and compare with `pageref`. `under` = frames whose count is below their PTE count (a use-after-free
+/// hazard, a bug); `over` = count above PTE count + 1 cache/owner reference + pins (leak or a kernel
+/// holder: informational). A mismatch must persist over two passes (transient installs race the walk).
+pub fn refaudit(s: &mut alloc::string::String) {
+    use alloc::collections::BTreeMap;
+    let pass = || -> BTreeMap<usize, u32> {
+        let mut cnt: BTreeMap<usize, u32> = BTreeMap::new();
+        let mut pids: alloc::vec::Vec<crate::Pid> = alloc::vec![0; crate::runqueue::MAX_TASKS];
+        let n = crate::process_pids_from(1, &mut pids);
+        for &pid in &pids[..n] {
+            crate::with_address_space(pid, |a| a.audit_frames(&mut |p| *cnt.entry(p).or_insert(0) += 1));
+        }
+        let mut bad = BTreeMap::new();
+        for (&p, &c) in cnt.iter() {
+            let g = mm::pageref::get(p);
+            let pins = mm::pageref::array_pins(p);
+            if g < c { bad.insert(p, c); }
+            else if g > c + 1 + pins { bad.insert(p, 0x8000_0000 | c); }
+        }
+        bad
+    };
+    let (a, b) = (pass(), pass());
+    let (mut under, mut over, mut total) = (0usize, 0usize, 0usize);
+    for (p, c) in b.iter() {
+        if a.get(p) != Some(c) { continue; }
+        total += 1;
+        if c & 0x8000_0000 == 0 {
+            under += 1;
+            let _ = writeln!(s, "refaudit_under {:#x} ptes {} count {}", p, c, mm::pageref::get(*p));
+        } else { over += 1; }
+    }
+    let _ = writeln!(s, "refaudit array {} under {} over {} flagged {}", mm::pageref::array_on() as u8, under, over, total);
 }

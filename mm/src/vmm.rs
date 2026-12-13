@@ -2845,6 +2845,14 @@ impl AddressSpace {
         n
     }
 
+    /// Refaudit: call `f(frame)` once per lazily mapped user page (one reference each).
+    pub fn audit_frames(&self, f: &mut dyn FnMut(usize)) {
+        for r in self.regions.iter().flatten() {
+            if !r.lazy { continue; }
+            for (_, phys) in r.lazy_pages.present() { f(phys); }
+        }
+    }
+
     /// The highest end of the regions that overlap `[virt, virt + len)`, or
     /// None when the range is free (as far as VMAs go: what every `map*`
     /// rejects with `vma-overlap`). mmap's placement uses it to step past
