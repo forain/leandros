@@ -635,6 +635,7 @@ impl SdhciDevice {
     unsafe fn do_io_multi(&self, is_write: bool, sector: u64, count: usize, buf: *mut u8) -> bool {
         if DMA_ON.load(Ordering::Relaxed) && DMA_READY.load(Ordering::Acquire)
             && count * SECTOR_SIZE <= BOUNCE_BYTES
+            && !KEXEC_QUIET.load(Ordering::Acquire)
             && !DMA_BUSY.swap(true, Ordering::Acquire)
         {
             let ok = self.do_io_multi_dma(is_write, sector, count, buf);
@@ -2699,6 +2700,43 @@ unsafe fn probe_card_inner(base: usize, uhs: bool, cycle: bool) -> Option<SdhciD
     Some(dev)
 }
 
+/// Set by the kexec stop hook: no ADMA span starts after it (PIO only).
+static KEXEC_QUIET: AtomicBool = AtomicBool::new(false);
+
+/// kexec stop hook (Device stage, IRQs off, other CPUs may still run): the
+/// controller must not master DRAM behind the next kernel. ADMA2 reads land
+/// in the bounce buffer, a kernel page the next kernel calls free. Refuse new
+/// spans, give a span in flight a bounded time to finish (a counted MMIO
+/// read loop: the timer is already off), then reset the CMD and DAT circuits
+/// (which halts ADMA), clear the descriptor pointer, DMA select and
+/// transfer-mode DMA enable, and mask the completion interrupt. False when
+/// the reset bits never self-cleared or the DAT line is still busy.
+fn kexec_shutdown() -> bool {
+    KEXEC_QUIET.store(true, Ordering::SeqCst);
+    let d = SdhciDevice { base: mm::phys_to_virt(SDHCI_BASE), high_capacity: false, partition_offset: 0, limit_blocks: 0, boot_fat: false };
+    unsafe {
+        for _ in 0..2_000_000u32 {
+            if !DMA_BUSY.load(Ordering::Acquire) { break; }
+            let _ = d.r32(REG_PRESENT_STATE);
+        }
+        d.w16(REG_NORMAL_SIGNAL_ENABLE, 0);
+        d.w8(REG_SOFTWARE_RESET, SWRST_CMD | SWRST_DAT);
+        let mut cleared = false;
+        for _ in 0..200_000u32 {
+            if d.r8(REG_SOFTWARE_RESET) & (SWRST_CMD | SWRST_DAT) == 0 { cleared = true; break; }
+        }
+        d.w32(REG_ADMA_ADDR, 0);
+        d.w32(REG_ADMA_ADDR + 4, 0);
+        let hc = d.r8(REG_HOST_CONTROL1);
+        d.w8(REG_HOST_CONTROL1, hc & !HC1_DMA_MASK);
+        d.w16(REG_TRANSFER_MODE, 0);
+        d.w16(REG_NORMAL_INT_STATUS, NI_ALL);
+        d.w16(REG_ERROR_INT_STATUS, EI_ALL);
+        // PRESENT_STATE bit 1 = DAT line inhibit, bit 2 = DAT line active.
+        cleared && d.r32(REG_PRESENT_STATE) & 0b110 == 0
+    }
+}
+
 // ── Global device table ───────────────────────────────────────────────────────
 
 /// Descriptor table only: written once by `init`, then read in short holds
@@ -2868,6 +2906,7 @@ pub fn init() {
             crate::kenv::pci::serial_debug(dma_state);
             crate::kenv::pci::serial_debug(" (sdhci.dma=0 opts out)\n");
             irq_arm();
+            crate::kenv::dma_quiesce_register("sdhci", kexec_shutdown);
             dbg(b']');
             if MULTITEST.load(Ordering::Relaxed) {
                 if let Some(ref d) = devs[1] { unsafe { d.multitest(); } }
