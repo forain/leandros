@@ -597,6 +597,9 @@ struct BlockCache {
     ndirty: usize,
     /// Slots dirty or `wb` (not evictable).
     npinned: usize,
+    /// Data blocks the last roll-forward record bound that no newer record has sealed (U, lane
+    /// f2fs1fl): never written in place by eviction or a checkpoint before that record is durable.
+    unsealed: alloc::collections::BTreeSet<u32>,
     exhausted: u32,
     /// Most slots the cache may grow to when everything is pinned
     /// (`2 * CACHE_MAX_SLOTS`; `f2fs.cachemax=N` lowers it for tests).
@@ -717,6 +720,7 @@ impl BlockCache {
             tail: NIL,
             ndirty: 0,
             npinned: 0,
+            unsealed: alloc::collections::BTreeSet::new(),
             exhausted: 0,
             grow_max: match drivers::nvidia_probe::cmdline_opt("f2fs.cachemax") {
                 Some(n) if n > 0 => (n as usize).clamp(cap, 2 * CACHE_MAX_SLOTS),
@@ -982,6 +986,11 @@ impl BlockCache {
     }
 
     #[inline]
+    #[inline]
+    fn is_unsealed_slot(&self, i: usize) -> bool {
+        !self.unsealed.is_empty() && self.meta[i].blk_no < u32::MAX as u64 && self.unsealed.contains(&(self.meta[i].blk_no as u32))
+    }
+
     fn pinned(&self, i: usize) -> bool { self.meta[i].dirty || self.meta[i].wb }
 
     /// Change a slot's dirty/wb flags, keeping the counters and the LRU list
@@ -1098,8 +1107,16 @@ impl BlockCache {
         // no-I/O mode first (no miss can have happened yet: a doomed request
         // never installs a block), so it will not be undone.
         let pick = |c: &Self, udata: bool| (0..c.meta.len())
-            .find(|&i| c.meta[i].dirty && !c.meta[i].wb && (!udata || c.meta[i].udata));
+            .find(|&i| c.meta[i].dirty && !c.meta[i].wb && (!udata || c.meta[i].udata) && !c.is_unsealed_slot(i));
+        // R2: an unsealed slot is never a victim. With nothing else to write, the cache grows
+        // past its cap (the unsealed set is a few hundred blocks at most).
         let data_victim = pick(self, true);
+        if data_victim.is_none() && !self.unsealed.is_empty() && pick(self, false).is_none() && self.grow() {
+            let i = self.tail as usize;
+            if self.meta[i].blk_no != NULL_BLK { self.hash_remove(i); self.meta[i].blk_no = NULL_BLK; }
+            self.meta[i].uep = 0;
+            return i;
+        }
         if data_victim.is_none() && self.probe == PROBE_ON
             && CP_MUTEX.owner_raw() != sched::current_pid() as u32 + 1 {
             // Only metadata is left to write back: a block in place would
@@ -1116,7 +1133,15 @@ impl BlockCache {
         // metadata victim is the last resort.
         let i = match data_victim.or_else(|| pick(self, false)) {
             Some(i) => i,
-            None => { wait_wb_idle(); 0 }
+            None => {
+                wait_wb_idle();
+                // Only unsealed slots are left and the cache cannot grow: the last resort writes
+                // one in place (logged; it can cost the last fsync record after a crash).
+                if !self.unsealed.is_empty() {
+                    dbg_str("[F2FS] block cache exhausted: unsealed block written in place\n");
+                    (0..self.meta.len()).find(|&i| self.meta[i].dirty && !self.meta[i].wb).unwrap_or(0)
+                } else { 0 }
+            }
         };
         if self.meta[i].dirty && !self.meta[i].udata {
             let n = META_INPLACE.fetch_add(1, atomic::Ordering::Relaxed);
