@@ -6324,6 +6324,7 @@ pub fn yield_now(reason: &str) {
             // A plain spin::Mutex held across a switch: report it, and carry
             // the count with the task (see `spinheld`).
             let held = spinheld::switch_out(reason);
+            if ksync::irq_save_depth() != 0 { ksync::irq_depth_leak("yield_now"); }
             let kg = kmodgen::switch_out();
             prof::stamp(4);
             context::cpu_switch_to_sched(

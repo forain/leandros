@@ -78,32 +78,96 @@ fn me() -> usize { unsafe { crate::cpu_id() }.min(crate::MAX_CPUS - 1) }
 /// kept for API compatibility; restore is by depth).
 #[inline(always)]
 #[track_caller]
-pub fn irq_save() -> IrqFlags {
+pub fn irq_save() -> IrqFlags { irq_save_cpu().0 }
+
+/// [`irq_save`] that also returns the CPU id (read once, after the mask, so it
+/// cannot be stale); pass it to [`irq_restore_cpu`]. The depth slots are only
+/// touched by their own CPU with IRQs masked, so plain load+store suffice.
+#[inline(always)]
+#[track_caller]
+pub fn irq_save_cpu() -> (IrqFlags, usize) {
     let f = unsafe { arch_interrupt_save() };
     let cpu = me();
-    if IRQ_DEPTH[cpu].0.fetch_add(1, Ordering::Relaxed) == 0 {
+    let d = &IRQ_DEPTH[cpu].0;
+    let n = d.load(Ordering::Relaxed);
+    d.store(n.wrapping_add(1), Ordering::Relaxed);
+    if n == 0 {
         IRQ_SAVED[cpu].0.store(f, Ordering::Relaxed);
         if crate::lockdep::on() { crate::lockdep::note_save(f, core::panic::Location::caller()); }
     }
-    f
+    (f, cpu)
 }
 
 /// Leave one `irq_save` section; the outermost one restores the IRQ state.
-/// A restore with no section open (unpaired) falls back to the cookie.
+/// A restore with no section open (unpaired) falls back to the cookie and is
+/// reported once.
 #[inline(always)]
 #[track_caller]
-pub fn irq_restore(f: IrqFlags) {
-    let cpu = me();
+pub fn irq_restore(f: IrqFlags) { irq_restore_cpu(f, me()) }
+
+#[inline(always)]
+#[track_caller]
+pub fn irq_restore_cpu(f: IrqFlags, cpu: usize) {
     let d = &IRQ_DEPTH[cpu].0;
-    if d.load(Ordering::Relaxed) == 0 {
+    let n = d.load(Ordering::Relaxed);
+    if n == 0 {
+        irq_unbalanced(core::panic::Location::caller());
         unsafe { arch_interrupt_restore(f) }
         return;
     }
-    if d.fetch_sub(1, Ordering::Relaxed) == 1 {
+    if n == 1 {
+        // Read the saved state BEFORE the depth reaches 0: an NMI/FIQ handler
+        // taking an irq_save section in between would overwrite it.
         let s = IRQ_SAVED[cpu].0.load(Ordering::Relaxed);
+        d.store(0, Ordering::Relaxed);
         if crate::lockdep::on() { crate::lockdep::note_restore(s, core::panic::Location::caller()); }
         unsafe { arch_interrupt_restore(s) }
+    } else {
+        d.store(n - 1, Ordering::Relaxed);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn irq_unbalanced(loc: &'static core::panic::Location<'static>) {
+    static WARNED: AtomicUsize = AtomicUsize::new(0);
+    if WARNED.swap(1, Ordering::Relaxed) == 0 {
+        crate::irqctx::raw_log("[KSYNC] irq_restore with no irq_save open at ");
+        crate::irqctx::raw_log(loc.file());
+        crate::irqctx::raw_log(":");
+        crate::irqctx::raw_dec(loc.line() as u64);
+        crate::irqctx::raw_log("\n");
+    }
+}
+
+/// The calling CPU's `irq_save` depth.
+#[inline]
+pub fn irq_save_depth() -> u32 { IRQ_DEPTH[me()].0.load(Ordering::Relaxed) }
+
+/// Report (once per call site) and clear a leaked nonzero depth; used where
+/// the CPU hands over to another task.
+#[cold]
+#[inline(never)]
+pub(crate) fn irq_depth_leak(site: &'static str) {
+    let cpu = me();
+    let d = &IRQ_DEPTH[cpu].0;
+    let n = d.load(Ordering::Relaxed);
+    if n == 0 { return; }
+    static SITES: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+    let key = site.as_ptr() as usize;
+    for s in SITES.iter() {
+        let v = s.load(Ordering::Relaxed);
+        if v == key { break; }
+        if v == 0 && s.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            crate::irqctx::raw_log("[KSYNC] irq_save depth leaked across ");
+            crate::irqctx::raw_log(site);
+            crate::irqctx::raw_log(" (depth ");
+            crate::irqctx::raw_dec(n as u64);
+            crate::irqctx::raw_log("), reset\n");
+            break;
+        }
+    }
+    d.store(0, Ordering::Relaxed);
 }
 
 /// Leave one `irq_save` section WITHOUT restoring the IRQ state: the caller
@@ -115,12 +179,28 @@ pub fn irq_restore(f: IrqFlags) {
 pub fn irq_detach(f: IrqFlags) -> IrqFlags {
     let cpu = me();
     let d = &IRQ_DEPTH[cpu].0;
-    if d.load(Ordering::Relaxed) != 0 && d.fetch_sub(1, Ordering::Relaxed) == 1 {
-        let s = IRQ_SAVED[cpu].0.load(Ordering::Relaxed);
+    let n = d.load(Ordering::Relaxed);
+    if n == 0 { return f; }
+    if n > 1 { irq_detach_nested(n); }
+    // Saved state is read before the depth reaches 0 (NMI/FIQ race).
+    let s = IRQ_SAVED[cpu].0.load(Ordering::Relaxed);
+    d.store(n - 1, Ordering::Relaxed);
+    if n == 1 {
         if crate::lockdep::on() { crate::lockdep::note_restore(s, core::panic::Location::caller()); }
         return s;
     }
     f
+}
+
+#[cold]
+#[inline(never)]
+fn irq_detach_nested(n: u32) {
+    static WARNED: AtomicUsize = AtomicUsize::new(0);
+    if WARNED.swap(1, Ordering::Relaxed) == 0 {
+        crate::irqctx::raw_log("[KSYNC] irq_detach with nested irq_save depth ");
+        crate::irqctx::raw_dec(n as u64);
+        crate::irqctx::raw_log(" (park with an outer section open)\n");
+    }
 }
 
 /// Put back the IRQ state from [`irq_detach`] after the park.
