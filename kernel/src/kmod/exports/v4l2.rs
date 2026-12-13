@@ -44,7 +44,7 @@ pub extern "C" fn kapi_hevc_register(owner: KmodId, ops: *const u8, size: usize)
     {
         if ops.is_null() || size < core::mem::size_of::<drivers::hevc_ops_abi::KHevcOps>() { return -22; }
         let t: &'static drivers::hevc_ops_abi::KHevcOps = unsafe { &*(ops as *const drivers::hevc_ops_abi::KHevcOps) };
-        let r = crate::v4l2::hevc_core::register(t);
+        let r = crate::syscall::v4l2::hevc_core::register(t);
         if r == 0 { crate::kmod::registry::note_registration(owner, RegKind::HEVC, 0); }
         r
     }
