@@ -1522,6 +1522,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_pass_pending_listener_close() { failures += 1; }
     if !test_seqpacket_short_path() { failures += 1; }
     if !test_seqpacket_short_path_forked() { failures += 1; }
+    if !test_fdrelay_stress(true) { failures += 1; }
+    if !test_fdrelay_stress(false) { failures += 1; }
     if !test_seqpacket_long_dir_via_procfd() { failures += 1; }
     if !test_seqpacket_opath_sockfile_procfd() { failures += 1; }
     if !test_memfd_reopen_readonly() { failures += 1; }
@@ -2564,6 +2566,78 @@ unsafe fn test_seqpacket_short_path() -> bool {
     ok = ok && rr == 4 && &b[..4] == b"ping";
     close(cs); close(asf); close(ls); unlink(path.as_ptr());
     report(name, ok)
+}
+
+
+/// sshd streamlocal shape: a helper connects a stream socket and passes it over a
+/// SEQPACKET socketpair to a monitor, which relays it over a second SEQPACKET pair to a
+/// third process and closes its own copy at once (only the in-flight copy keeps the
+/// connection alive). The third process must get a live connected socket every time.
+/// `wait_hup`: the helper waits for the monitor to hang up before exiting; otherwise it
+/// exits right after sendmsg.
+unsafe fn test_fdrelay_stress(wait_hup: bool) -> bool {
+    let name: &[u8] = if wait_hup { b"fdrelay_stress_hup\0" } else { b"fdrelay_stress_exit\0" };
+    let path = b"/tmp/scm_fdrelay";
+    let cpath = b"/tmp/scm_fdrelay\0";
+    let (addr, alen) = sockaddr_un::from_path(path);
+    unlink(cpath.as_ptr());
+    let ls = raw_socket(AF_UNIX, SOCK_STREAM, 0);
+    if ls < 0 || raw_bind(ls, &addr, alen) != 0 || raw_listen(ls, 64) != 0 { return report(name, false); }
+    let mut ctl = [0i32; 2];
+    if raw_socketpair(AF_UNIX, SOCK_SEQPACKET, 0, ctl.as_mut_ptr()) != 0 { return report(name, false); }
+    const ITERS: usize = 300;
+    let npid = fork();
+    if npid == 0 {
+        close(ctl[0]); close(ls);
+        let mut bad = 0;
+        for _ in 0..ITERS {
+            let (n, _fl, fd, _cl) = recv_fd_and_byte(ctl[1], 32, 0);
+            if n != 1 || fd < 0 { dbg2(b"[fdrelay] recv n=%ld fd=%ld\n\0", n as i64, fd as i64); bad += 1; continue; }
+            let mut b = [0u8; 1];
+            let r = raw_recv(fd, b.as_mut_ptr(), 1, 0);
+            if r != 1 || b[0] != b'x' { dbg2(b"[fdrelay] read r=%ld errno=%ld\n\0", r as i64, get_errno() as i64); bad += 1; }
+            else if raw_send(fd, b"y".as_ptr(), 1, 0) != 1 { dbg1(b"[fdrelay] send errno=%ld\n\0", get_errno() as i64); bad += 1; }
+            close(fd);
+            raw_send(ctl[1], b"k".as_ptr(), 1, 0);
+        }
+        exit(if bad == 0 { 0 } else { 1 });
+    }
+    close(ctl[1]);
+    let mut bad = 0;
+    for _ in 0..ITERS {
+        let mut hp = [0i32; 2];
+        if raw_socketpair(AF_UNIX, SOCK_SEQPACKET, 0, hp.as_mut_ptr()) != 0 { bad += 1; break; }
+        let hpid = fork();
+        if hpid == 0 {
+            close(hp[0]); close(ls); close(ctl[0]);
+            let cs = raw_socket(AF_UNIX, SOCK_STREAM, 0);
+            if raw_connect(cs, &addr, alen) != 0 { exit(3); }
+            if send_fd_and_byte(hp[1], cs, b'f') != 1 { exit(4); }
+            if wait_hup { let mut b = [0u8; 1]; raw_recv(hp[1], b.as_mut_ptr(), 1, 0); }
+            exit(0);
+        }
+        close(hp[1]);
+        let (n, _fl, fd, _cl) = recv_fd_and_byte(hp[0], 32, 0);
+        close(hp[0]);
+        let mut st = 0i32;
+        wait4(hpid, &mut st, 0, core::ptr::null_mut());
+        if n != 1 || fd < 0 { dbg2(b"[fdrelay] hop1 n=%ld fd=%ld\n\0", n as i64, fd as i64); bad += 1; continue; }
+        let srv = raw_accept(ls);
+        let sent = send_fd_and_byte(ctl[0], fd, b'r');
+        close(fd);
+        if sent != 1 || srv < 0 { dbg2(b"[fdrelay] hop2 sent=%ld srv=%ld\n\0", sent as i64, srv as i64); bad += 1; if srv >= 0 { close(srv); } continue; }
+        raw_send(srv, b"x".as_ptr(), 1, 0);
+        let mut b = [0u8; 1];
+        let r = raw_recv(srv, b.as_mut_ptr(), 1, 0);
+        if r != 1 || b[0] != b'y' { dbg2(b"[fdrelay] echo r=%ld errno=%ld\n\0", r as i64, get_errno() as i64); bad += 1; }
+        close(srv);
+        raw_recv(ctl[0], b.as_mut_ptr(), 1, 0);
+    }
+    let mut st = 0i32;
+    wait4(npid, &mut st, 0, core::ptr::null_mut());
+    close(ctl[0]); close(ls); unlink(cpath.as_ptr());
+    dbg2(b"[fdrelay] bad=%ld nstatus=%ld\n\0", bad as i64, st as i64);
+    report(name, bad == 0 && st == 0)
 }
 
 /// Control: short path, but the connector is a forked child (as podman is).
