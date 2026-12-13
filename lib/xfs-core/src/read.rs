@@ -26,11 +26,61 @@ use crate::util::*;
 /// Read-only block device. `daddr` is in 512 byte units, `buf.len()` a multiple of 512.
 pub trait BlockDev {
     fn read(&self, daddr: u64, buf: &mut [u8]) -> Result<()>;
+    /// A device with its own block cache returns the verify memo here, so that evicting a block can `forget` it
+    /// (a reused daddr never inherits a stale "verified" mark). `None`: the `Fs` keeps its own memo.
+    fn vmemo(&self) -> Option<&VMemo> {
+        None
+    }
+}
+
+/// Directory-block verify memo (by daddr + 1), direct-mapped; see [`Fs::forget_verified`].
+pub struct VMemo {
+    slots: [core::sync::atomic::AtomicU64; VMEMO],
+}
+
+impl Default for VMemo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VMemo {
+    pub fn new() -> VMemo {
+        VMemo { slots: core::array::from_fn(|_| core::sync::atomic::AtomicU64::new(0)) }
+    }
+    fn vslot(daddr: u64) -> usize {
+        (daddr.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize % VMEMO
+    }
+    pub fn trust(&self, daddr: u64) -> bool {
+        self.slots[Self::vslot(daddr)].load(core::sync::atomic::Ordering::Relaxed) == daddr + 1
+    }
+    /// Store only when not already set: avoids cache-line bouncing between threads on the hot path.
+    pub fn mark(&self, daddr: u64) {
+        let a = &self.slots[Self::vslot(daddr)];
+        if a.load(core::sync::atomic::Ordering::Relaxed) != daddr + 1 {
+            a.store(daddr + 1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    /// Clear the mark of `daddr` (its cached block was evicted).
+    pub fn forget(&self, daddr: u64) {
+        let a = &self.slots[Self::vslot(daddr)];
+        if a.load(core::sync::atomic::Ordering::Relaxed) == daddr + 1 {
+            a.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    pub fn clear(&self) {
+        for a in &self.slots {
+            a.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl<T: BlockDev + ?Sized> BlockDev for &T {
     fn read(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
         (**self).read(daddr, buf)
+    }
+    fn vmemo(&self) -> Option<&VMemo> {
+        (**self).vmemo()
     }
 }
 
@@ -119,7 +169,7 @@ pub struct Fs<D: BlockDev> {
     pub feat: Features,
     /// Directory blocks (by daddr + 1) whose CRC already verified: a read-only volume's block does not change under
     /// us, so the lookup path does not checksum the same 4 KiB block again. Direct-mapped; `forget_verified` clears it.
-    vmemo: [core::sync::atomic::AtomicU64; VMEMO],
+    vmemo: VMemo,
 }
 const VMEMO: usize = 512;
 
@@ -133,23 +183,25 @@ impl<D: BlockDev> Fs<D> {
         let mut b = vec![0u8; 4096];
         dev.read(0, &mut b)?;
         let (sb, feat) = Superblock::open(&b)?;
-        Ok(Fs { dev, sb, feat, vmemo: core::array::from_fn(|_| core::sync::atomic::AtomicU64::new(0)) })
+        Ok(Fs { dev, sb, feat, vmemo: VMemo::new() })
     }
 
-    fn vslot(daddr: u64) -> usize {
-        (daddr.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize % VMEMO
+    fn memo(&self) -> &VMemo {
+        self.dev.vmemo().unwrap_or(&self.vmemo)
     }
     fn vtrust(&self, daddr: u64) -> bool {
-        self.vmemo[Self::vslot(daddr)].load(core::sync::atomic::Ordering::Relaxed) == daddr + 1
+        self.memo().trust(daddr)
     }
     fn vmark(&self, daddr: u64) {
-        self.vmemo[Self::vslot(daddr)].store(daddr + 1, core::sync::atomic::Ordering::Relaxed);
+        self.memo().mark(daddr)
     }
     /// Forget which blocks verified (after the caller dropped its block cache: the next read checksums again).
     pub fn forget_verified(&self) {
-        for a in &self.vmemo { a.store(0, core::sync::atomic::Ordering::Relaxed); }
+        self.vmemo.clear();
+        if let Some(m) = self.dev.vmemo() {
+            m.clear();
+        }
     }
-
     pub fn dev(&self) -> &D {
         &self.dev
     }
