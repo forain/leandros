@@ -799,6 +799,7 @@ impl<T> TrackedRwLock<T> {
     pub const fn new(id: u8, value: T) -> Self { Self { id, inner: spin::RwLock::new(value) } }
 
     #[inline]
+    #[track_caller]
     pub fn lock(&self) -> spin::RwLockWriteGuard<'_, T> {
         spin_acquire(self.id, || self.inner.try_write(), || self.inner.writer_count() != 0 || self.inner.reader_count() != 0)
     }
@@ -809,6 +810,7 @@ impl<T> TrackedRwLock<T> {
     }
 
     #[inline]
+    #[track_caller]
     pub fn try_lock(&self) -> Option<spin::RwLockWriteGuard<'_, T>> {
         let g = self.inner.try_write()?;
         ACQ[me()][self.id as usize].fetch_add(1, Ordering::Relaxed);

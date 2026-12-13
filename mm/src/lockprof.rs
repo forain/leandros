@@ -18,6 +18,7 @@ pub static CONT: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 pub static CONT_NS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 #[inline]
+#[track_caller]
 pub fn lock<T>(m: &spin::Mutex<T>, id: usize) -> spin::MutexGuard<'_, T> {
     if !ON.load(Relaxed) { return m.lock(); }
     if let Some(g) = m.try_lock() { return g; }
