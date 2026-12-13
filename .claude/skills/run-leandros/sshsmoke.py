@@ -540,20 +540,17 @@ def forwarding(ssh, user, pw, tmp):
 
     # -R back to the host echo server, read through a second -L to the guest's remote port
     rp = free_port() % 1000 + 17100
-    p1 = fwd_client(ssh, user, "-R", f"127.0.0.1:{rp}:127.0.0.1:{echo_port}")
+    # -v on both clients: a failure shows where the data stopped (forwarded-tcpip open, echo connect, -L channel)
+    p1 = errwatch(fwd_client(ssh, user, "-R", f"127.0.0.1:{rp}:127.0.0.1:{echo_port}", "-v"))
     lp2 = free_port()
-    p2 = fwd_client(ssh, user, "-L", f"{lp2}:127.0.0.1:{rp}")
+    p2 = errwatch(fwd_client(ssh, user, "-L", f"{lp2}:127.0.0.1:{rp}", "-v"))
     got = tcp_exchange(lp2, payload=b"ping-R\n", want=b"ping-R")
-    r1 = p1.poll()  # -R client already gone = the forward was refused (e.g. guest port busy), not a data-path failure
-    e1 = b""
-    if r1 is not None:
-        try:
-            e1 = p1.stderr.read()[-200:]
-        except OSError:
-            pass
+    r1, r2 = p1.poll(), p2.poll()  # -R client already gone = the forward was refused (e.g. guest port busy), not a data-path failure
+    ok = b"ping-R" in got
+    e1, e2 = errtxt(p1)[-700:], errtxt(p2)[-700:]
     stop(p1)
     stop(p2)
-    step("fwd_remote", b"ping-R" in got, f"got={got[:20]!r} rp={rp} -R_rc={r1} -R_err={e1!r}")
+    step("fwd_remote", ok, f"got={got[:20]!r} rp={rp} -R_rc={r1} -L_rc={r2}" + ("" if ok else f" -R_err={e1!r} -L_err={e2!r}"))
 
     # -R with port 0: the server picks a port and reports it
     p = errwatch(fwd_client(ssh, user, "-R", f"0:127.0.0.1:{echo_port}", "-v"))
