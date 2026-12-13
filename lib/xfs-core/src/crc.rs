@@ -81,3 +81,34 @@ pub fn update_cksum(buf: &mut [u8], crc_off: usize) {
         s.copy_from_slice(&c.to_le_bytes());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytewise(data: &[u8]) -> u32 {
+        let mut c = !0u32;
+        for &b in data {
+            c = TABLES[0][((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+        }
+        !c
+    }
+
+    #[test]
+    fn slicing8_matches_bytewise_random() {
+        let mut x = 0x1234_5678_9abc_def1u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let buf: alloc::vec::Vec<u8> = (0..4096 + 16).map(|_| next() as u8).collect();
+        for len in 0..=4096usize {
+            let off = (next() % 16) as usize;
+            let s = &buf[off..off + len];
+            assert_eq!(crc32c(s), bytewise(s), "len {len} off {off}");
+        }
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    }
+}
