@@ -93,7 +93,7 @@ const DBUCKETS: usize = 1024;
 
 const LC_CPUS: usize = 16;
 const LC_N: usize = 32;
-const LC_NAME: usize = 63;
+const LC_NAME: usize = 31; // 63 grew the per-CPU entry: vp4b perfab stat_hot_t1 vfs.fast=0 +3..16% (keep 31)
 #[derive(Clone, Copy)]
 struct LcEnt { cg: u64, epoch: u64, dir: u64, nlen: u8, name: [u8; LC_NAME], ino: u64, attr: Attr }
 #[repr(align(128))]

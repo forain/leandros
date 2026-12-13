@@ -62,7 +62,7 @@ a tmpfs on `<dir>` 80 times, checking its own stat after every step). Run the lo
   not final, `open` synthesises files") concerns names the VFS owns (/etc/mtab, /run, RAMFS, initrd, tmpfs roots, /dev);
   `reaches_mount_table` already excludes every one of them, so the kernel wrapper's fallbacks (`is_directory`, `VFS_OPEN`)
   could only answer ENOENT again. A redirect is not an errno and stays on the chain. With the knob off nothing changes.
-* The fscore path cache key (`LC_NAME`) and the memo's `REL_MAX` went from 31 to 63 bytes: `/usr/lib/<arch>/libfoo.so` style
+* The memo's `REL_MAX` went from 31 to 63 bytes (the fscore path cache key `LC_NAME` stays 31: 63 grew the per-CPU entry and made the DEFAULT stat_hot_t1 3-16 % slower in perfab, so names over 31 bytes keep no cached negative): `/usr/lib/<arch>/libfoo.so` style
   PATH/lib probes now fit. No new invalidation scheme: negative entries are the existing `PC_NEG` entries (cgen/epoch) and
   the memo's ENOENT flag is covered by `VFAST_GEN`.
 * `access`/`faccessat`: with the knob on, `sys_faccessat` first asks `stat_fast`: a definitive errno is the answer, and a
