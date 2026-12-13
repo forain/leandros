@@ -170,7 +170,7 @@ pub fn irq_enter() { if on() { CORE.irq_enter(cpu()); } }
 pub fn irq_exit() {
     if !on() { return; }
     let s = 1usize; // "IRQ exit"; the class's own site is in the report
-    guarded(|c, o| CORE.irq_exit(c, s, o));
+    guarded(|c, o| { dump_held(c, "irq-exit", CORE.irq_mark_depth(c)); CORE.irq_exit(c, s, o) });
 }
 
 /// Syscall exit: nothing held and no `irq_save` pending. (The IF-vs-frame
@@ -178,7 +178,21 @@ pub fn irq_exit() {
 #[inline]
 pub fn syscall_exit() {
     if !on() { return; }
-    guarded(|c, o| CORE.check_exit(c, 2, true, true, o));
+    guarded(|c, o| { dump_held(c, "syscall-exit", 0); CORE.check_exit(c, 2, true, true, o) });
+}
+
+/// Print the CPU's held-lock stack (class + first-acquire site) when it
+/// holds more than `from` entries, ahead of the leak report it explains.
+fn dump_held(c: usize, what: &str, from: usize) {
+    let mut i = from;
+    if CORE.held_at(c, i).is_none() { return; }
+    let _ = write!(Raw, "[LOCKDEP] held at {} on cpu {}:\n", what, c);
+    while let Some((k, kind, site)) = CORE.held_at(c, i) {
+        let _ = write!(Raw, "[LOCKDEP]   #{} class {:#x} ({}) acquired at ", i, k, lockdep_core::kind_text(kind));
+        fmt_site(&mut Raw, site);
+        let _ = Raw.write_str("\n");
+        i += 1;
+    }
 }
 
 pub fn nmi_enter() { NMI[cpu()].store(true, Relaxed); }
@@ -243,12 +257,12 @@ pub fn render(s: &mut alloc::string::String) {
         CORE.nclasses(), CORE.nedges(), CORE.overflow(), CORE.edge_full(), CORE.stack_overflow(), CORE.nonnested(), CORE.nreports());
     let mut i = 0;
     while let Some(r) = CORE.report_at(i) { fmt_report(s, &r); i += 1; }
-    let _ = writeln!(s, "# classes: addr kind flags(I=in-irq O=held-irq-on W=across-window) site");
+    let _ = writeln!(s, "# classes: addr kind flags(I=blocking-in-irq t=try-only-in-irq O=held-irq-on W=across-window) site");
     for i in 0..lockdep_core::NCLASS {
         if let Some((k, kind, f, site)) = CORE.class_at(i) {
             if f == 0 && kind == PLAIN { continue; } // quiet plain classes: not interesting
             let _ = write!(s, "{:#x} {} {}{}{} ", k, lockdep_core::kind_text(kind),
-                if f & 1 != 0 { 'I' } else { '-' }, if f & 2 != 0 { 'O' } else { '-' }, if f & 4 != 0 { 'W' } else { '-' });
+                if f & 8 != 0 { 'I' } else if f & 1 != 0 { 't' } else { '-' }, if f & 2 != 0 { 'O' } else { '-' }, if f & 4 != 0 { 'W' } else { '-' });
             fmt_site(s, site);
             let _ = s.write_str("\n");
         }
@@ -291,7 +305,7 @@ pub fn selftest() -> (u32, u32) {
     chk(acq(0x1000, PLAIN, irq, true).has(R_IRQ_TAKES_PLAIN));
     chk(acq(0x1100, IRQSAFE, irq, true).n == 0);
     // R2: taken in IRQ and held with IRQs on (both orders).
-    let _ = acq(0x2000, PLAIN, irq, false); core.release(0, 0x2000);
+    let _ = acq(0x2000, PLAIN, irq, true); core.release(0, 0x2000);
     chk(acq(0x2000, PLAIN, task_on, true).has(R_IRQ_ON_VS_IN_IRQ));
     core.release(0, 0x2000);
     chk(acq(0x2100, IRQSAFE, task_off, true).n == 0);
