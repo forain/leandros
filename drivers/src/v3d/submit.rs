@@ -797,7 +797,7 @@ mod hw {
     /// off so the next kernel does not inherit a page-table base inside
     /// memory it calls free. When a queue does not go idle the MMU stays on
     /// (a stray job then faults instead of writing physical memory) and
-    /// the hook reports failure. TFU has no idle poll here: it is one-shot
+    /// the hook reports failure. A busy core first gets an SMS reset. TFU has no idle poll here: it is one-shot
     /// and already stopped because new jobs are refused (`ACTIVE`).
     fn kexec_shutdown() -> bool {
         const CTRUN: u32 = 1 << 5;
@@ -809,12 +809,32 @@ mod hw {
         let r = unsafe { &*p };
         r.core_w(super::super::regs::CLE_CT0CS, CTRSTP);
         r.core_w(super::super::regs::CLE_CT1CS, CTRSTP);
-        let mut idle = false;
-        for _ in 0..200_000 {
-            let ct = r.core_r(super::super::regs::CLE_CT0CS) | r.core_r(super::super::regs::CLE_CT1CS);
-            let csd = r.core_r(super::super::regs::CSD_STATUS);
-            if ct & CTRUN == 0 && csd & CSD_ACTIVE == 0 { idle = true; break; }
-            core::hint::spin_loop();
+        use super::super::regs::{CLE_CT0CS, CLE_CT1CS, CSD_STATUS};
+        let poll_idle = || {
+            for _ in 0..200_000 {
+                let ct = r.core_r(CLE_CT0CS) | r.core_r(CLE_CT1CS);
+                let csd = r.core_r(CSD_STATUS);
+                if ct & CTRUN == 0 && csd & CSD_ACTIVE == 0 { return true; }
+                core::hint::spin_loop();
+            }
+            false
+        };
+        let mut idle = poll_idle();
+        if !idle {
+            // Not idle: GMP stop, then an SMS reset with counted spins only (the timer
+            // is off and IRQs are masked), and poll idle again.
+            r.hub_w(super::super::regs::GMP_CFG, super::super::regs::GMP_CFG_STOP_REQ);
+            for _ in 0..200_000 {
+                if r.hub_r(super::super::regs::GMP_STATUS) & super::super::queue::GMP_STATUS_BUSY == 0 { break; }
+                core::hint::spin_loop();
+            }
+            r.sms_w(super::super::regs::SMS_REE_CS, super::super::regs::SMS_STATE_RESET_REQ);
+            for _ in 0..200_000 {
+                let st = super::super::regs::sms_state(r.sms_r(super::super::regs::SMS_REE_CS));
+                if st != super::super::regs::SMS_STATE_ISOLATING_FOR_RESET && st != super::super::regs::SMS_STATE_RESETTING { break; }
+                core::hint::spin_loop();
+            }
+            idle = poll_idle();
         }
         if idle {
             // Let the GMP's AXI traffic drain before the next kernel's SMS reset.

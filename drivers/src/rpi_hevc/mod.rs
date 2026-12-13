@@ -193,6 +193,8 @@ pub mod hw {
     /// wait a bounded time for the job in flight to finish: `run` holds `JOB` for both phases, so
     /// owning it means the core is idle. The wait is a counted MMIO read loop (the timer is off).
     /// False when a job never finished (the hardware may still be writing).
+    /// No soft reset is exposed by this block's register map here, so a stuck
+    /// job cannot be forced idle; the hook reports failure instead.
     fn kexec_shutdown() -> bool {
         DISABLED.store(true, Ordering::SeqCst);
         let intc = INTC_VA.load(Ordering::Acquire);
