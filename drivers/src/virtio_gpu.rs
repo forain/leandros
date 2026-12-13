@@ -2067,6 +2067,9 @@ impl VirtioGpuDevice {
 
     /// Give back every page a tick-context reap could not. Task context only.
     fn drain_deferred_frees(&mut self) {
+        // The buddy free list is a plain lock held with IRQs on: never enter it from a hard IRQ
+        // (a present/flush reaching here from one); the next task-context caller drains.
+        if sched::irqctx::in_interrupt() { return; }
         while let Some((phys, order)) = self.deferred_free.pop() {
             mm::buddy::free(phys, order);
         }
@@ -2078,7 +2081,7 @@ impl VirtioGpuDevice {
         if e.pay_phys == 0 { bufs[2].0 = 0; }
         for &(phys, order) in bufs.iter() {
             if phys == 0 { continue; }
-            if task_ctx {
+            if task_ctx && !sched::irqctx::in_interrupt() {
                 mm::buddy::free(phys, order);
             } else if self.deferred_free.len() < self.deferred_free.capacity() {
                 self.deferred_free.push((phys, order));
