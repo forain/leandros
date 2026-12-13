@@ -2845,6 +2845,20 @@ impl AddressSpace {
         n
     }
 
+    /// Refaudit: call `f(frame)` once per lazily mapped user page (one reference each).
+    /// `owned` = the frame belongs to a shared file/VMO/shm object that holds its own reference; anonymous,
+    /// private file (may be a plain copy) and CoW-broken pages are not audited for it.
+    pub fn audit_frames(&self, f: &mut dyn FnMut(usize, bool)) {
+        for r in self.regions.iter().flatten() {
+            if !r.lazy { continue; }
+            let shared_obj = r.map_flags & MAP_SHARED != 0 && (r.vmo != 0 || r.shm.is_some() || is_file_backed(r.file_cap));
+            for (idx, phys) in r.lazy_pages.present() {
+                let owned = shared_obj; // private file pages may be plain copies (no cache reference): not auditable
+                f(phys, owned);
+            }
+        }
+    }
+
     /// The highest end of the regions that overlap `[virt, virt + len)`, or
     /// None when the range is free (as far as VMAs go: what every `map*`
     /// rejects with `vma-overlap`). mmap's placement uses it to step past

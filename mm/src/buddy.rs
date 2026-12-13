@@ -1026,6 +1026,7 @@ pub fn free(addr: usize, order: usize) {
     // reused.
     debug_assert!(!(0..1usize << order).any(|i| track_is_set(addr + i * PAGE_SIZE)), "buddy::free of a pageref-tracked frame");
     debug_assert!(!crate::pageref::any_pinned(addr, PAGE_SIZE << order), "buddy::free of a pinned frame");
+    debug_assert!(!crate::pageref::array_nonzero(addr, PAGE_SIZE << order), "buddy::free of a frame with live references");
     if CHECKS {
         let size = PAGE_SIZE << order;
         let end = PHYS_END.load(Ordering::Relaxed);
