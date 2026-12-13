@@ -241,11 +241,25 @@ pub(crate) mod diag {
     /// Called once from the net knob reader.
     pub(crate) fn init(on: bool) {
         ON.store(on, core::sync::atomic::Ordering::Relaxed);
-        if on { smoltcp::socket::tcp::SYN_SYNC_HOOK.store(sync_hook as fn(&smoltcp::socket::tcp::SynSyncInfo) as usize, core::sync::atomic::Ordering::Relaxed); }
+        smoltcp::socket::tcp::SYN_SYNC_ON.store(on, core::sync::atomic::Ordering::Relaxed);
     }
-    fn sync_hook(i: &smoltcp::socket::tcp::SynSyncInfo) {
-        let kind = if i.seq_delta > 0 { "NEW-INCARNATION" } else { "in-window/retransmit" };
-        out(&alloc::format!("[SYNDIAG] SYN on synchronized {:?} {}<-{} {} seq_delta={} age_ms={} idle_ms={} unread={}\n", i.state, i.lport, i.rport, kind, i.seq_delta, i.age_ms, i.idle_ms, i.unread));
+    static TAIL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    /// Print the SYNs smoltcp saw on synchronized sockets since the last call.
+    fn drain_sync() {
+        use core::sync::atomic::Ordering::*;
+        use smoltcp::socket::tcp::{SYN_HEAD, SYN_RING};
+        let head = SYN_HEAD.load(Acquire);
+        let mut t = TAIL.load(Relaxed);
+        if head.wrapping_sub(t) > 32 { t = head - 32; }
+        while t != head {
+            let e = &SYN_RING[t % 32];
+            let (m, d, age, idle) = (e[0].load(Relaxed), e[1].load(Relaxed), e[2].load(Relaxed) as i64, e[3].load(Relaxed) as i64);
+            let delta = d as u32 as i32;
+            let kind = if delta > 0 { "NEW-INCARNATION" } else { "in-window/retransmit" };
+            out(&alloc::format!("[SYNDIAG] SYN on synchronized sock st={} {}<-{} {} seq_delta={} age_ms={} idle_ms={} unread={}\n", m & 0xff, (m >> 8) & 0xffff, (m >> 24) & 0xffff, kind, delta, age, idle, d >> 32));
+            t += 1;
+        }
+        TAIL.store(t, Relaxed);
     }
     pub(crate) fn out(m: &str) {
         if !enabled() { return; }
@@ -271,6 +285,7 @@ pub(crate) mod diag {
     /// After a poll: every SYN seen for port 22 must have exactly one handshake socket.
     pub(crate) fn check(set: &smoltcp::iface::SocketSet<'static>) {
         if !enabled() { return; }
+        drain_sync();
         let v = core::mem::take(&mut *SYNS.lock());
         for sp in v {
             let mut st: Vec<smoltcp::socket::tcp::State> = Vec::new();
