@@ -77,6 +77,18 @@ when the drop emptied `Cached:` and the re-read went back to the device).
 The report names the rows `fs_<fs>/<row>`; xfs rows `exec_small`/`mmap_*` on LeandrOS carry an errno until
 lane 4 (`fileio`) wires mmap/exec for xfs.
 
+### Image prep and mount robustness (lane perfabfix)
+
+* The host loop mounts in `do_fsimg` use an explicit type and our own loop device
+  (`losetup -f --show`, `mount -t f2fs|xfs`, always `losetup -d` afterwards). `mount -o loop` autodetect could
+  fail on a freshly mkfs'd xfs image ("wrong fs type": the f2fs superblock probe ran against the xfs image), and
+  the failed mount left the loop device attached to a file that was then deleted with its lane directory.
+  Leaked devices show up as `losetup -a` entries `/data/perfab-*/... (deleted)`; unmount and `losetup -d` only
+  those, never `losetup -D`.
+* `fsmount` in `perfab-guest.sh` retries the whole NVMe scan 5 times (2 s apart) and logs the device list on a
+  failed try, so a namespace that is still enumerating or a failed size probe no longer ends in
+  "f2fs mount failed, f2fs rows skipped".
+
 ### drop_caches
 
 `echo N > /proc/sys/vm/drop_caches` (CAP_SYS_ADMIN in the initial user namespace; no sync, as on Linux, so the

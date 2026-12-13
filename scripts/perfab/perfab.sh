@@ -113,11 +113,17 @@ do_fsimg() {  # the two Linux-mkfs'd images both guests mount (f2fs rw, xfs ro o
     mkfs.f2fs -q -f -l pfbf2fs "$f2" || die "mkfs.f2fs failed"
     # the xfs feature set of the real /data volume (tests/xfs/mkimg.sh)
     mkfs.xfs -q -f -L pfbxfs -m crc=1,finobt=1,rmapbt=1,reflink=1,bigtime=1,inobtcount=1,metadir=0 -i sparse=1,nrext64=1,exchange=1 -n parent=1,ftype=1 -d agcount=4 "$xf" || die "mkfs.xfs failed"
-    local img
-    for img in "$f2" "$xf"; do
-        sudo mount -o loop "$img" "$mnt" || die "loop mount of $img failed"
-        sudo "$BIN" fsmkdata "$mnt" >/dev/null; local rc=$?
-        sudo umount "$mnt"; [[ $rc == 0 ]] || die "fsmkdata on $img failed"
+    # explicit fs type + our own loop device: `mount -o loop` autodetect (libblkid) sometimes fails on a fresh image and falls back to
+    # probing f2fs first ("wrong fs type"), and a failed mount leaked the loop device. The device is always detached again.
+    local img ty lo rc
+    sync
+    for ty in f2fs xfs; do
+        img="$W/fs-$ty.img"
+        lo="$(sudo losetup -f --show "$img")" || die "losetup of $img failed"
+        if ! sudo mount -t "$ty" "$lo" "$mnt"; then sudo losetup -d "$lo"; die "loop mount of $img failed"; fi
+        sudo "$BIN" fsmkdata "$mnt" >/dev/null; rc=$?
+        sudo umount "$mnt"; sudo losetup -d "$lo"
+        [[ $rc == 0 ]] || die "fsmkdata on $img failed"
     done
     rmdir "$mnt"; say "fs images built: $(du -h --apparent-size "$f2" | cut -f1) f2fs, xfs, $(du -h "$f2" | cut -f1) used"
 }
