@@ -2846,10 +2846,16 @@ impl AddressSpace {
     }
 
     /// Refaudit: call `f(frame)` once per lazily mapped user page (one reference each).
-    pub fn audit_frames(&self, f: &mut dyn FnMut(usize)) {
+    /// `owned` = the frame belongs to a cache/VMO/shm object that holds its own reference (an unwritten
+    /// private file page, or a shared file/VMO/shm page); anonymous and CoW-broken pages are not.
+    pub fn audit_frames(&self, f: &mut dyn FnMut(usize, bool)) {
         for r in self.regions.iter().flatten() {
             if !r.lazy { continue; }
-            for (_, phys) in r.lazy_pages.present() { f(phys); }
+            let shared_obj = r.map_flags & MAP_SHARED != 0 && (r.vmo != 0 || r.shm.is_some() || is_file_backed(r.file_cap));
+            for (idx, phys) in r.lazy_pages.present() {
+                let owned = shared_obj || (r.tracks_written() && r.map_flags & MAP_SHARED == 0 && !r.is_written(idx));
+                f(phys, owned);
+            }
         }
     }
 

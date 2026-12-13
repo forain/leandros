@@ -197,31 +197,35 @@ pub fn fmt(s: &mut alloc::string::String) {
 /// holder: informational). A mismatch must persist over two passes (transient installs race the walk).
 pub fn refaudit(s: &mut alloc::string::String) {
     use alloc::collections::BTreeMap;
-    let pass = || -> BTreeMap<usize, u32> {
-        let mut cnt: BTreeMap<usize, u32> = BTreeMap::new();
+    // frame -> (ptes, owned_by_object)
+    let pass = || -> BTreeMap<usize, (u32, u32, u32)> {
+        let mut cnt: BTreeMap<usize, (u32, bool)> = BTreeMap::new();
         let mut pids: alloc::vec::Vec<crate::Pid> = alloc::vec![0; crate::runqueue::MAX_TASKS];
         let n = crate::process_pids_from(1, &mut pids);
         for &pid in &pids[..n] {
-            crate::with_address_space(pid, |a| a.audit_frames(&mut |p| *cnt.entry(p).or_insert(0) += 1));
+            crate::with_address_space(pid, |a| a.audit_frames(&mut |p, o| { let e = cnt.entry(p).or_insert((0, false)); e.0 += 1; e.1 |= o; }));
         }
+        // value: (kind 1 under, 2 owner_missing, 3 over; ptes; count)
         let mut bad = BTreeMap::new();
-        for (&p, &c) in cnt.iter() {
+        for (&p, &(c, owned)) in cnt.iter() {
             let g = mm::pageref::get(p);
             let pins = mm::pageref::array_pins(p);
-            if g < c { bad.insert(p, c); }
-            else if g > c + 1 + pins { bad.insert(p, 0x8000_0000 | c); }
+            if g < c { bad.insert(p, (1, c, g)); }
+            else if owned && g < c + 1 { bad.insert(p, (2, c, g)); }
+            else if g > c + 1 + pins { bad.insert(p, (3, c, g)); }
         }
         bad
     };
     let (a, b) = (pass(), pass());
-    let (mut under, mut over, mut total) = (0usize, 0usize, 0usize);
-    for (p, c) in b.iter() {
-        if a.get(p) != Some(c) { continue; }
+    let (mut under, mut missing, mut over, mut unstable, mut total) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    for (p, v) in b.iter() {
         total += 1;
-        if c & 0x8000_0000 == 0 {
-            under += 1;
-            let _ = writeln!(s, "refaudit_under {:#x} ptes {} count {}", p, c, mm::pageref::get(*p));
-        } else { over += 1; }
+        if a.get(p) != Some(v) { unstable += 1; continue; }
+        match v.0 {
+            1 => { under += 1; let _ = writeln!(s, "refaudit_under {:#x} ptes {} count {}", p, v.1, v.2); }
+            2 => { missing += 1; let _ = writeln!(s, "refaudit_owner_missing {:#x} ptes {} count {}", p, v.1, v.2); }
+            _ => over += 1,
+        }
     }
-    let _ = writeln!(s, "refaudit array {} under {} over {} flagged {}", mm::pageref::array_on() as u8, under, over, total);
+    let _ = writeln!(s, "refaudit array {} under {} owner_missing {} over {} unstable {} flagged {}", mm::pageref::array_on() as u8, under, missing, over, unstable, total);
 }

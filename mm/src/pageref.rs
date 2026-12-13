@@ -53,6 +53,18 @@ fn slot_slow(phys: usize) -> Option<&'static AtomicU32> {
     Some(unsafe { &*p.add((phys >> 12) & (CH_FRAMES - 1)) })
 }
 
+/// Counter ceiling: past it a frame is leaked (never freed) instead of letting the u32 wrap.
+const SAT: u32 = 1 << 31;
+static SAT_LOGGED: AtomicBool = AtomicBool::new(false);
+#[inline(always)]
+fn bump(s: &AtomicU32) {
+    if s.fetch_add(1, O::Relaxed) >= SAT {
+        // Saturated: hold the count at the ceiling forever (a leaked frame, never a freed mapped one).
+        s.store(SAT, O::Relaxed);
+        if !SAT_LOGGED.swap(true, O::Relaxed) { crate::buddy::dbg_str(b"[mm] pageref: refcount saturated, frame leaked\n"); }
+    }
+}
+
 /// True when the dense array is active.
 pub fn array_on() -> bool { DIR_LEN.load(O::Relaxed) != 0 }
 
@@ -104,7 +116,7 @@ pub fn enable_array(regions: &[boot::MemoryRegion]) {
         if p.is_null() { continue; }
         let (r, pn) = refs.remove(&k).unwrap();
         unsafe { (*p.add((k >> 12) & (CH_FRAMES - 1))).store(r.saturating_sub(1), O::Relaxed); }
-        if pn > 0 { PINS.lock().insert(k, pn); }
+        if pn > 0 { PINS.lock().insert(k, pn); } else { crate::buddy::track_set(k, false); }
     }
     drop(refs);
     DIR_LEN.store(n, O::Release);
@@ -123,7 +135,7 @@ pub fn get(phys: usize) -> u32 {
 pub fn inc(phys: usize) {
     let t = crate::lockprof::t0();
     if let Some(s) = slot(phys) {
-        s.fetch_add(1, O::Relaxed);
+        bump(s);
         crate::lockprof::done(crate::lockprof::S_REF_INC, t, 1);
         return;
     }
@@ -141,7 +153,7 @@ pub fn inc_many(frames: &[usize]) {
     if array_on() {
         let mut rest = false;
         for &phys in frames {
-            match slot(phys) { Some(s) => { s.fetch_add(1, O::Relaxed); } None => rest = true }
+            match slot(phys) { Some(s) => bump(s), None => rest = true }
         }
         if rest {
             let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
@@ -195,7 +207,7 @@ pub fn dec(phys: usize) {
 
 fn dec_inner(phys: usize) {
     if let Some(s) = slot(phys) {
-        let _ = s.fetch_update(O::Release, O::Relaxed, |v| if v > 0 { Some(v - 1) } else { None });
+        let _ = s.fetch_update(O::Release, O::Relaxed, |v| if v > 0 && v < SAT { Some(v - 1) } else { None });
         return;
     }
     if !crate::buddy::track_maybe(phys) { return; }
@@ -220,6 +232,7 @@ fn unref_or_free_inner(phys: usize, order: usize) -> bool {
     if let Some(s) = slot(phys) {
         let mut v = s.load(O::Relaxed);
         loop {
+            if v >= SAT { return false; } // saturated: leaked on purpose
             if v == 0 {
                 // Sole owner: every other dropper's Release decrement happens-before this fence.
                 core::sync::atomic::fence(O::Acquire);
@@ -284,10 +297,14 @@ static PIN_TOTAL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUs
 /// which is what lets `buddy::free` assert that a frame it takes back has no pins.
 pub fn pin(phys: usize) {
     if let Some(s) = slot(phys) {
-        *PINS.lock().entry(phys).or_insert(0) += 1;
+        // Pin count, reference and PIN_TOTAL change under the PINS lock, so `sharers` (which reads
+        // counter and pins under the same lock once PIN_TOTAL > 0) never sees one without the other.
+        let mut pins = PINS.lock();
+        PIN_TOTAL.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        *pins.entry(phys).or_insert(0) += 1;
         s.fetch_add(1, O::SeqCst);
         crate::buddy::track_set(phys, true);
-        PIN_TOTAL.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        drop(pins);
         return;
     }
     let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
@@ -306,9 +323,11 @@ pub fn pin(phys: usize) {
 /// lock, so the answer never mixes two states.
 pub fn sharers(phys: usize) -> u32 {
     if let Some(s) = slot(phys) {
-        let r = s.load(O::Acquire) + 1;
+        let r = s.load(O::SeqCst).saturating_add(1);
         if PIN_TOTAL.load(O::SeqCst) == 0 { return r; }
-        return r.saturating_sub(array_pins(phys)).max(1);
+        let pins = PINS.lock();
+        let r = s.load(O::SeqCst).saturating_add(1);
+        return r.saturating_sub(pins.get(&phys).copied().unwrap_or(0)).max(1);
     }
     if !crate::buddy::track_maybe(phys) { return 1; }
     let refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
@@ -335,15 +354,29 @@ pub fn any_pinned(phys: usize, len: usize) -> bool {
 
 /// Drop a pin taken by [`pin`] and its reference (frees the frame if last).
 pub fn unpin(phys: usize) {
-    if slot(phys).is_some() {
+    if let Some(s) = slot(phys) {
+        let last;
         {
             let mut pins = PINS.lock();
             let Some(n) = pins.get_mut(&phys) else { return };
             *n -= 1;
             if *n == 0 { pins.remove(&phys); crate::buddy::track_set(phys, false); }
+            PIN_TOTAL.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+            // Drop the pin's reference under the lock too (see `pin`); free after releasing it.
+            let mut v = s.load(O::Relaxed);
+            loop {
+                if v >= SAT { last = false; break; }
+                if v == 0 { last = true; break; }
+                match s.compare_exchange_weak(v, v - 1, O::Release, O::Relaxed) {
+                    Ok(_) => { last = false; break; }
+                    Err(x) => v = x,
+                }
+            }
         }
-        PIN_TOTAL.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
-        unref_or_free_inner(phys, 0);
+        if last {
+            core::sync::atomic::fence(O::Acquire);
+            crate::buddy::free(phys, 0);
+        }
         return;
     }
     let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);

@@ -737,6 +737,7 @@ SUITES = {
     "nvmeq": ["host:nvmeqtest.py"],
     "blkzc": ["host:blkzctest.py"],
     "pinmem": ["host:pinmemtest.py"],  # lane blkzc: ktest=kvmmem (pin_user_page/unpin, eager VMA pins survive unmap)
+    "pinrace": ["host:pinracetest.py"],  # lane prefarr2: ktest=pinrace, pin/unpin vs sharers() (array mode)
     "blkpgreg": ["host:blkpgregtest.py"],
     "xfsro": ["host:xfsrotest.py"],
     # lane colddrop: drop_caches makes f2fs and xfs reads cold (diskstats sectors), keeps fds/mmaps/inotify intact.

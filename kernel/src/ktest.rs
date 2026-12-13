@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 11] = ["ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch"];
+const EXTRA: [&str; 12] = ["ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -101,6 +101,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "firmware" => t_firmware(fw.as_deref()),
             "gpulock" => t_gpulock(),
             "kvmmem" => t_kvmmem(),
+            "pinrace" => t_pinrace(),
             "spinfw" => t_spinfw(fw.as_deref()),
             "elcheck" => t_elcheck(),
             "kvmswitch" => t_kvmswitch(),
@@ -2868,6 +2869,53 @@ fn kmodkapi_nv(t: &mut T) {
     t.check(exports::kapi_tsc_khz() > 100_000, "nv: kapi_tsc_khz reports the calibrated TSC rate");
     t.check(exports::kapi_msi_set_masked(a, 0x77, 1) == -1 && exports::kapi_msi_set_masked(b, 0x77, 0) == -1,
             "nv: msi_set_masked on a vector the caller does not hold = -1");
+}
+
+// ── pinrace: pin/unpin vs sharers ────────────────────────────────────────────
+// Opt-in (`ktest=pinrace`). A frame with two mappers (refs 2) is pinned/unpinned in a loop on two CPUs while two
+// other CPUs call `sharers`, the answer every COW / mprotect / mremap decision compares to 1. A pin is not
+// another mapper, so the answer must be 2 at every instant (1 would let a sibling map the frame writable);
+// an unrelated pin holds PIN_TOTAL > 0 so `sharers` takes its pin-aware path.
+fn t_pinrace() -> T {
+    let mut t = T::new("pinrace");
+    let (Some(f), Some(g)) = (mm::buddy::alloc(0), mm::buddy::alloc(0)) else { t.skip("no memory"); return t; };
+    mm::pageref::inc(f);
+    mm::pageref::pin(g);
+    t.check(mm::pageref::sharers(f) == 2 && mm::pageref::sharers(g) == 1, "baseline sharers");
+    let stop = Arc::new(AtomicBool::new(false));
+    let bad = Arc::new(AtomicU64::new(0));
+    let ops = Arc::new(AtomicU64::new(0));
+    let mut ths = Vec::new();
+    for i in 0..4 {
+        let (stop, bad, ops) = (stop.clone(), bad.clone(), ops.clone());
+        let th = kthread::spawn("ktest-pinrace", move || {
+            let t0 = now();
+            let mut n = 0u32;
+            while !stop.load(Ordering::Relaxed) && now() - t0 < 2_000_000_000 {
+                n = n.wrapping_add(1);
+                if n & 0x3ff == 0 { kthread::msleep(1); } // let the other CPUs' work and the timer run
+                if i < 2 {
+                    mm::pageref::pin(f);
+                    mm::pageref::unpin(f);
+                } else if mm::pageref::sharers(f) != 2 {
+                    bad.fetch_add(1, Ordering::Relaxed);
+                }
+                ops.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        match th { Some(th) => ths.push(th), None => t.check(false, "spawn") }
+    }
+    let a = now();
+    while now() - a < 2_200_000_000 { kthread::msleep(10); }
+    stop.store(true, Ordering::Relaxed);
+    for th in &ths { t.check(th.join_timeout(2_000_000_000), "join"); }
+    t.check(bad.load(Ordering::Relaxed) == 0, &format!("sharers(F) stayed 2 ({} bad of {} ops)", bad.load(Ordering::Relaxed), ops.load(Ordering::Relaxed)));
+    t.check(mm::pageref::get(f) == 2 && mm::pageref::sharers(f) == 2 && !mm::pageref::is_pinned(f), "counts back to baseline");
+    mm::pageref::unpin(g);
+    mm::pageref::unref_or_free(g, 0);
+    mm::pageref::unref_or_free(f, 0);
+    mm::pageref::unref_or_free(f, 0);
+    t
 }
 
 // ── kvmmem: pin_user_page / unpin / range-invalidate hook / MADV_DONTFORK ─────
