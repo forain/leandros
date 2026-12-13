@@ -229,6 +229,7 @@ const _: kmod_abi::plat::sys_dma40::Dma40PeriodsFn = kapi_dma40_periods;
 const _: kmod_abi::plat::sys_dma40::Dma40PollFn = kapi_dma40_poll;
 const _: kmod_abi::plat::sys_dma40::Dma40PolledFn = kapi_dma40_polled;
 const _: kmod_abi::plat::sys_dma40::HdmiSinkInfoFn = kapi_hdmi_sink_info;
+const _: kmod_abi::plat::sys_hevc::RegisterFn = kapi_hevc_register;
 const _: kmod_abi::plat::sys_v3d::BoHoldFn = kapi_v3d_bo_hold;
 const _: kmod_abi::plat::sys_v3d::BoSpanFn = kapi_v3d_bo_span;
 const _: kmod_abi::plat::sys_v3d::BoUnrefFn = kapi_v3d_bo_unref;
@@ -505,6 +506,7 @@ ksymtab! {
     sym!("kapi_v3d_fence_retire", kapi_v3d_fence_retire),
     sym!("kapi_v3d_va_alloc", kapi_v3d_va_alloc),
     sym!("kapi_v3d_va_free", kapi_v3d_va_free),
+    sym!("kapi_hevc_register", kapi_hevc_register),
     sym!("kapi_v3d_register", kapi_v3d_register),
     sym!("kapi_v3d_arm", kapi_v3d_arm),
     sym!("kapi_mbox_property", kapi_mbox_property),

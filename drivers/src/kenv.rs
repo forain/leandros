@@ -221,6 +221,25 @@ pub mod hdmi {
     pub fn serror() -> Option<u64> { None }
 }
 
+/// What the Pi 5 HEVC core (`drivers/src/rpi_hevc`) needs from the kernel. Built in (`rpi-hevc`) these are
+/// the kernel's own items; the module build (`modules/rpi-hevc`) supplies the same names over kmod-kapi.
+#[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc-api"))]
+pub mod hevc {
+    pub use crate::pci::serial_debug;
+    pub mod mm { pub use ::mm::{buddy, kva, phys_to_virt}; }
+    pub mod sched { pub use ::sched::{irqctx, ksync, monotonic_ns}; }
+    pub mod irq { pub use crate::irq::{request_irq, IrqReturn, IrqSource}; }
+    pub mod rpi_mailbox { pub use crate::rpi_mailbox::{set_mbox_virt, MBOX_BASE_PHYS}; }
+    pub use crate::bcm2712_dma40::dcache_clean_inval;
+    /// One firmware property-tag call.
+    ///
+    /// # Safety
+    /// As `rpi_mailbox::property_call`.
+    pub unsafe fn mbox_property(hhdm: usize, words: &[u32]) -> Result<&'static [u32], crate::rpi_mailbox::MboxError> {
+        crate::rpi_mailbox::property_call(hhdm, words)
+    }
+}
+
 /// What the V3D driver (`drivers/src/v3d`) needs from the kernel. The built-in build answers with the
 /// kernel's own functions; the module build (V3D=m) answers the same names through `kapi_mbox_property`,
 /// `kapi_pm_base`, `kapi_v3d_arm`, `kapi_v3d_va_alloc/free` and the existing irq/dma/fence exports.

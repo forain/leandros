@@ -114,7 +114,7 @@ config V3D
 	default y
 
 config RPI_HEVC
-	bool "Pi 5 HEVC decoder core (hevc.probe / hevc.test self-test)"
+	tristate "Pi 5 HEVC decoder core (hevc.probe / hevc.test self-test)"
 	depends on BOARD_RPI5
 	default n
 

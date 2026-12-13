@@ -17,8 +17,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::sync::atomic::AtomicBool;
 use drivers::rpi_hevc::front::{desand_nv12, sand_layout, Backend, Front, Geom, PicJob, Sequencer, Ts};
-use drivers::rpi_hevc::hw::{upload_cmds, Core, DmaBuf, PicBufs};
-use drivers::rpi_hevc::hw::RunError;
+use super::hevc_core::{self, upload_cmds, Core, DmaBuf, PicBufs, RunError};
 use drivers::rpi_hevc::{job, sizing};
 
 
@@ -57,7 +56,7 @@ fn ensure_hw() -> bool {
     let mut g = HW.lock();
     if g.is_some() { return true; }
     if HW_FAILED.load(Ordering::Relaxed) { return false; }
-    match drivers::rpi_hevc::hw::bring_up(arch_aarch64::exception::serror_checkpoint) {
+    match hevc_core::bring_up() {
         Some(core) => { *g = Some(Shared { core, cmds: None, pu: None, coeff: None }); true }
         None => { HW_FAILED.store(true, Ordering::Relaxed); false }
     }
@@ -198,7 +197,7 @@ impl HevcBe {
                 mv_base: if job.plan.mk_aux { cur.mv_phys() } else { 0 }, col_base: col, colmv_stride: align(g.w, 64),
                 extra: &extra,
             };
-            result = sh.core.run(&job.plan, &bufs, arch_aarch64::exception::serror_checkpoint);
+            result = hevc_core::run(&sh.core, &job.plan, &bufs);
             drop(extra);
             trace(&alloc::format!("[hevcsf] run attempt={} pu={} coeff={} -> {:?}\n", attempt, pu.len, coeff.len, result));
             // As Linux: an exhausted stream grows one step and phase 1 runs again (the hardware is idle).

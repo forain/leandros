@@ -34,3 +34,4 @@ xfs 448 8
 fuse 456 4
 overlay 460 4
 nvidia 384 64
+rpi_hevc 480 8

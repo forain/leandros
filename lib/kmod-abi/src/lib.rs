@@ -111,6 +111,8 @@ impl RegKind {
     pub const BDEV: RegKind = RegKind(25);
     /// A character device (`kapi_chrdev_register`); the handle is the device's id. Busy while a file description of it is open.
     pub const CHRDEV: RegKind = RegKind(26);
+    /// The Pi 5 HEVC core's `KHevcOps` table (`kapi_hevc_register`), permanent.
+    pub const HEVC: RegKind = RegKind(27);
 }
 
 /// Device-id table entry (`.kmod.ids`), 16 bytes. PCI: a=vendor, b=device (0xffff = any).

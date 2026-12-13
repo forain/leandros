@@ -34,9 +34,11 @@ pub(crate) mod m2m;
 pub(crate) mod media;
 pub(crate) mod mem;
 mod vdectest;
-#[cfg(all(feature = "drv-rpi-hevc", feature = "rpi5", target_arch = "aarch64"))]
+#[cfg(all(any(feature = "drv-rpi-hevc", feature = "mod-rpi-hevc"), feature = "rpi5", target_arch = "aarch64"))]
+pub(crate) mod hevc_core;
+#[cfg(all(any(feature = "drv-rpi-hevc", feature = "mod-rpi-hevc"), feature = "rpi5", target_arch = "aarch64"))]
 mod hevc;
-#[cfg(all(feature = "drv-rpi-hevc", feature = "rpi5", target_arch = "aarch64"))]
+#[cfg(all(any(feature = "drv-rpi-hevc", feature = "mod-rpi-hevc"), feature = "rpi5", target_arch = "aarch64"))]
 mod hevc_stateful;
 
 pub(crate) use camera::*;
@@ -106,9 +108,9 @@ pub(crate) fn init() {
     PORT.store(port, Ordering::Release);
     camera::init(port);
     vdectest::init(port);
-    #[cfg(all(feature = "drv-rpi-hevc", feature = "rpi5", target_arch = "aarch64"))]
+    #[cfg(all(any(feature = "drv-rpi-hevc", feature = "mod-rpi-hevc"), feature = "rpi5", target_arch = "aarch64"))]
     hevc::init(port);
-    #[cfg(all(feature = "drv-rpi-hevc", feature = "rpi5", target_arch = "aarch64"))]
+    #[cfg(all(any(feature = "drv-rpi-hevc", feature = "mod-rpi-hevc"), feature = "rpi5", target_arch = "aarch64"))]
     hevc_stateful::init(port);
 }
 
