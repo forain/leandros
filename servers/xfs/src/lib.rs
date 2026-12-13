@@ -127,6 +127,8 @@ pub struct RoBlk {
     overlay: BTreeMap<u64, Box<[u8; 512]>>,
     hits: AtomicU64,
     misses: AtomicU64,
+    /// Dir-block verify memo, cleared per block when the block cache evicts it.
+    vmemo: xfs_core::read::VMemo,
 }
 
 impl RoBlk {
@@ -138,6 +140,7 @@ impl RoBlk {
             cache: Mutex::new(BlockCache { tags: alloc::vec![u64::MAX; slots], data: alloc::vec![0u8; slots * BLOCK] }),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            vmemo: xfs_core::read::VMemo::new(),
         }
     }
 
@@ -178,12 +181,18 @@ impl RoBlk {
         let mut c = self.cache.lock();
         let slot = (blk.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) as usize % c.tags.len();
         c.data[slot * BLOCK..(slot + 1) * BLOCK].copy_from_slice(&tmp);
-        c.tags[slot] = blk;
+        let old = core::mem::replace(&mut c.tags[slot], blk);
+        drop(c);
+        if old != u64::MAX && old != blk {
+            // The evicted block's daddrs (8 sectors) must not stay "verified": a reused daddr could inherit the mark.
+            for d in 0..(BLOCK as u64 / 512) { self.vmemo.forget(old * (BLOCK as u64 / 512) + d); }
+        }
         Ok(())
     }
 }
 
 impl BlockDev for RoBlk {
+    fn vmemo(&self) -> Option<&xfs_core::read::VMemo> { Some(&self.vmemo) }
     fn read(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
         let byte = daddr * 512;
         let in_off = (byte % BLOCK as u64) as usize;
@@ -216,7 +225,8 @@ pub(crate) struct XMount {
     chunks: Mutex<BTreeMap<u64, xfs_core::btree::InobtRec>>,
 }
 
-/// Inodes kept verified in memory per mount (about 1 KiB each).
+/// Inodes (and inode-chunk records) kept per mount, about 1 KiB per inode. When a map reaches this size it is
+/// emptied as a whole (no LRU); the old map is dropped after the lock is released.
 const ICACHE_MAX: usize = 8192;
 
 impl XMount {
@@ -231,8 +241,10 @@ impl XMount {
                 let r = self.fs.inode_chunk(ino).map_err(errno_of)?;
                 let Some(r) = r else { return Err(EUCLEAN) };
                 let mut g = self.chunks.lock();
-                if g.len() >= ICACHE_MAX { g.clear(); }
+                let old = if g.len() >= ICACHE_MAX { core::mem::take(&mut *g) } else { BTreeMap::new() };
                 g.insert(key, r);
+                drop(g);
+                drop(old);
                 r
             }
         };
@@ -240,11 +252,20 @@ impl XMount {
         if slot >= 64 || !rec.slot_present(slot) || rec.slot_free(slot) { return Err(EUCLEAN); }
         let ip = Arc::new(self.fs.iget_unchecked(ino).map_err(errno_of)?);
         let mut g = self.icache.lock();
-        if g.len() >= ICACHE_MAX { g.clear(); }
+        let old = if g.len() >= ICACHE_MAX { core::mem::take(&mut *g) } else { BTreeMap::new() };
         g.insert(ino, ip.clone());
+        drop(g);
+        drop(old);
         Ok(ip)
     }
-    pub(crate) fn drop_icache(&self) -> usize { let mut g = self.icache.lock(); let n = g.len(); g.clear(); self.chunks.lock().clear(); n }
+    pub(crate) fn drop_icache(&self) -> usize {
+        let old = core::mem::take(&mut *self.icache.lock());
+        let oldc = core::mem::take(&mut *self.chunks.lock());
+        let n = old.len();
+        drop(old);
+        drop(oldc);
+        n
+    }
 }
 
 impl Drop for XMount {
