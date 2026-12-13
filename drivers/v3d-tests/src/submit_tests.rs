@@ -162,8 +162,8 @@ fn tfu(ios: u32, ioa: u32, iia: u32, h0: u32, h1: u32) -> TfuArgs {
     TfuArgs::parse(&b)
 }
 
-/// V3D 7.1 TFU job as Mesa programs it: `otype` output type, `ifmt` ICFG IFORMAT (0 raster, 11 LT,
-/// 12 UB1, 13 UB2, 14/15 UIF), `ofmt` IOC FORMAT (3 LT .. 7 UIF XOR), `iis`/`ostride` the IIS and
+/// V3D 7.1 TFU job as Mesa programs it: `otype` output type, `ifmt` ICFG IFORMAT (0 raster, 3 LT,
+/// 4 UB1, 5 UB2, 6/7 UIF), `ofmt` IOC FORMAT (3 LT .. 7 UIF XOR), `iis`/`ostride` the IIS and
 /// IOC strides, `mm` = NUMMM, `dimtw`.
 #[derive(Clone, Copy)]
 struct J { otype: u32, ifmt: u32, ofmt: u32, w: u32, h: u32, iis: u32, ostride: u32, mm: u32, dimtw: bool, ioa: u32, iia: u32 }
@@ -213,7 +213,7 @@ fn tfu_unsupported_formats_rejected() {
     for otype in [26, 27, 28, 39, 40, 48, 64, 116, 127] { // R1, S8, S16, YCbCr, BC, ASTC, unknown
         assert_eq!(J { otype, ..ok }.run(1 << 20, 1 << 20), Err(SubmitError::Inval), "otype {otype}");
     }
-    for ifmt in [1, 2, 3, 10, 16, 31] { // sand, reserved
+    for ifmt in [1, 2, 8, 10, 11, 12, 14, 15, 16, 31] { // sand, reserved, Mesa 25's wrong 11..15
         assert_eq!(J { ifmt, ..ok }.run(1 << 20, 1 << 20), Err(SubmitError::Inval), "ifmt {ifmt}");
     }
     for ofmt in [1, 2] {
@@ -221,7 +221,7 @@ fn tfu_unsupported_formats_rejected() {
     }
     // A UIF column shorter than the image.
     assert_eq!(J { ostride: 1, ..ok }.run(1 << 20, 1 << 20), Err(SubmitError::Inval));
-    assert_eq!(J { iis: 1, ifmt: 14, ..ok }.run(1 << 20, 1 << 20), Err(SubmitError::Inval));
+    assert_eq!(J { iis: 1, ifmt: 6, ..ok }.run(1 << 20, 1 << 20), Err(SubmitError::Inval));
 }
 
 /// (otype, bytes per texel) of every supported output type.
@@ -278,11 +278,11 @@ fn tfu_every_source_tiling_extent() {
     let uif_rows = up(h, 8) / 8;
     let cases: [(u32, u32, u64); 6] = [
         (0, 50, ((h - 1) * 50 + w) * cpp),
-        (11, 0, up(w, 4) * up(h, 4) * cpp),
-        (12, 0, up(w, 8) * up(h, 8) * cpp),
-        (13, 0, up(w, 16) * up(h, 8) * cpp),
-        (14, uif_rows as u32, up(w, 32) * uif_rows * 8 * cpp),
-        (15, uif_rows as u32 + 2, up(w, 32) * (uif_rows + 2) * 8 * cpp),
+        (3, 0, up(w, 4) * up(h, 4) * cpp),
+        (4, 0, up(w, 8) * up(h, 8) * cpp),
+        (5, 0, up(w, 16) * up(h, 8) * cpp),
+        (6, uif_rows as u32, up(w, 32) * uif_rows * 8 * cpp),
+        (7, uif_rows as u32 + 2, up(w, 32) * (uif_rows + 2) * 8 * cpp),
     ];
     let dbytes = up(w, 4) * up(h, 4) * cpp;
     for (ifmt, iis, bytes) in cases {
@@ -327,7 +327,7 @@ fn tfu_legit_mesa_uploads_pass() {
     assert_eq!(j.run(128 * 64 * 4, 100 * 60 * 4), Ok(()));
     assert_eq!(j.run(128 * 64 * 4 - 1, 100 * 60 * 4), Err(SubmitError::Inval));
     // UIF -> UIF copy with a padded source column (v3dv image-to-image).
-    let j = J { iis: 12, ostride: 8, ..J::new(4, 14, 6, 100, 60) };
+    let j = J { iis: 12, ostride: 8, ..J::new(4, 6, 6, 100, 60) };
     assert_eq!(j.run(128 * 64 * 4, 128 * 96 * 4), Ok(()));
     // Small image: 8x8 R8 into LINEARTILE (one utile).
     let j = J { iis: 8, ..J::new(0, 0, 3, 8, 8) };
@@ -373,7 +373,7 @@ fn tfu_mipmapped_chain_below_ioa() {
     assert_eq!(j.run(0x20_0000 + 640 * 400, 600 * 400), Ok(()));
     assert_eq!(J { ioa: DB, ..j }.run(0x20_0000 + 640 * 400, 600 * 400), Err(SubmitError::Inval));
     // mip generation of a non-power-of-two chain, generous BO below
-    let g = J { iis: 0, ostride: 0, mm: 9, dimtw: true, ioa: DB + 0x20_0000, iia: DB + 0x20_0000, ..J::new(0, 14, 6, 600, 400) };
+    let g = J { iis: 0, ostride: 0, mm: 9, dimtw: true, ioa: DB + 0x20_0000, iia: DB + 0x20_0000, ..J::new(0, 6, 6, 600, 400) };
     let g = J { iis: 25, ostride: 25, ..g };
     assert_eq!(g.args().check(Some((DB as u64, 0x20_0000 + 640 * 400)), None), Ok(()));
     assert_eq!(J { ioa: DB + 0x1000, ..g }.args().check(Some((DB as u64, 0x20_0000 + 640 * 400)), None), Err(SubmitError::Inval));
@@ -593,4 +593,17 @@ fn tfu_v71_uint_buffer_fill_from_stride_zero_source() {
     assert_eq!(j.run(4 << 20, 65536), Ok(()));
     assert_eq!(j.run(0x4000 * 7 * 4 + 0x4000 * 4 - 1, 65536), Err(SubmitError::Inval), "dst 1 byte short");
     assert_eq!(j.run(4 << 20, 65535), Err(SubmitError::Inval), "src 1 byte short");
+}
+
+#[test]
+fn tfu_mesa26_pi_firefox_jobs_accepted() {
+    // Registers captured from Firefox WebGL on the Pi 5 (Mesa 26.3.1), refused before the IFORMAT
+    // fix: 2x2 linear-tile -> linear-tile copy, and a 512x512 UIF XOR in-place mip chain (9 levels).
+    let small = J { iia: DB + 0x40, ..J::new(29, 3, 3, 2, 2) };
+    assert_eq!(small.run(1 << 16, 1 << 16), Ok(()));
+    let mip = J { iis: 64, ostride: 64, mm: 9, dimtw: true, ioa: DB + 0x20_0000, iia: DB + 0x20_0000,
+                  ..J::new(4, 7, 7, 512, 512) };
+    assert_eq!(mip.run(4 << 20, 4 << 20), Ok(()));
+    assert_eq!(mip.args().regs.icfg, 0x0384_0000);
+    assert_eq!(mip.args().regs.ioc, 0x0040_7091);
 }
