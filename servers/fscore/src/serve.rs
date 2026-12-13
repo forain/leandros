@@ -264,6 +264,9 @@ pub struct Serve {
     owner_gate: core::sync::atomic::AtomicU64,
     /// The mount's port handler is plain `Serve::handle`: the VFS may call `open_direct` / `close_direct` instead of a message.
     direct: core::sync::atomic::AtomicBool,
+    /// Only `open_direct` / `close_direct` may bypass the message (a mount whose handler wraps `Serve::handle` for the other
+    /// operations, e.g. to map error codes of replies).
+    direct_open: core::sync::atomic::AtomicBool,
     /// Per-inode error state of the generic page-cache path.
     #[cfg(feature = "kstore")]
     maps: crate::filemap::Mappings,
@@ -384,7 +387,7 @@ impl Serve {
             files: Files::new(), stats: Stats::default(),
             pcread: info.features.has(FsFeatures::PCREAD),
             port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
-            owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false),
+            owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "kstore")]
             maps: crate::filemap::Mappings::new(),
         })
@@ -1198,13 +1201,16 @@ impl Serve {
 
     pub fn set_direct(&self, v: bool) { self.direct.store(v, Relaxed); crate::vfast::bump(); }
     pub fn is_direct(&self) -> bool { self.direct.load(Relaxed) }
+    /// See `direct_open`. Set once, before the mount is served.
+    pub fn set_direct_open(&self, v: bool) { self.direct_open.store(v, Relaxed); crate::vfast::bump(); }
 
     /// `open(2)` of `full` without the message round trip (`Serve::handle`'s prologue): the common case only. `None`
     /// means "take the message path" (create, O_TMPFILE, canon mounts, owner gate, symlinks, `..`, chroot): nothing
     /// observable happened. `Some(v)` is the value `handle(VFS_OPEN)` would put in the reply (fid, `-errno`, device/FIFO code).
     pub fn open_direct(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<i64> {
         if flags & O_CREAT != 0 || flags & (O_DIRECTORY | 0o20000000) == (O_DIRECTORY | 0o20000000)
-            || self.owner_gate.load(SeqCst) != 0 || self.canon.load(Relaxed) { return None; }
+            || self.owner_gate.load(SeqCst) != 0 { return None; }
+        if self.canon.load(Relaxed) { return self.open_direct_canon(host, full, flags, pid); }
         if self.tmpfile_src(full).is_some() { return None; }
         let lc = LazyCred::new(host, pid);
         let node = match self.walk_fast(host, rel(self.pfx(), full), flags & O_NOFOLLOW == 0, &lc, None)? {
@@ -1213,6 +1219,22 @@ impl Serve {
             Err(Wr::Redirect) => return None,
         };
         Some(self.open_finish_v(host, node, full, flags, &lc, false, &[]))
+    }
+    /// `open_direct` on a canonical-path mount: only a hit of the remembered walk (`walk_memo`) is answered here, exactly as
+    /// `open_x` would after it; a miss, a truncating open and an `ESTALE` (the caller maps it) take the message path, with
+    /// nothing observable done.
+    fn open_direct_canon(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<i64> {
+        if !self.direct_open.load(Relaxed) || self.walk_memo_ns.load(Relaxed) == 0 || flags & O_TRUNC != 0 || self.tmpfile_src(full).is_some() { return None; }
+        let rl = rel(self.pfx(), full);
+        let follow = flags & O_NOFOLLOW == 0;
+        // A path that was never remembered for this caller (a symlink in it needs the general walk) pays no credential build.
+        if !self.walk_memo.lock().iter().any(|e| e.pid == pid && e.follow == follow && e.rel == rl) { return None; }
+        let lc = LazyCred::new(host, pid);
+        let mut canon_path: Vec<u8> = Vec::new();
+        let node = self.memo_get(host, rl, follow, lc.cred(), pid, &mut canon_path)?;
+        let v = self.open_finish_v(host, node, full, flags, &lc, true, &canon_path);
+        if v == ESTALE.neg() { return None; }
+        Some(v)
     }
     /// `stat`/`lstat` of `full` (the host path) straight into the kernel buffer `out`, as `handle` would answer a
     /// `VFS_STAT`/`VFS_LSTAT` message from the per-CPU path cache: no `Message`, no path re-read. `None`: not
@@ -1403,11 +1425,21 @@ impl Serve {
         self.files.insert(f)
     }
 
-    fn getdents(&self, host: &dyn Host, slot: usize, buf: u64, count: usize) -> Message {
+    fn getdents(&self, host: &dyn Host, slot: usize, buf: u64, count: usize) -> Message { reply(self.getdents_v(host, slot, buf, count)) }
+
+    /// `getdents64` of open file `slot` without the message (`direct_open` mounts, the VFS calls it for a directory fd). `None`
+    /// for `ESTALE`, which the mount's handler maps: nothing observable happened (the position moves only on success).
+    pub fn getdents_direct(&self, host: &dyn Host, slot: usize, buf: u64, count: usize) -> Option<i64> {
+        if !self.direct_open.load(Relaxed) || self.owner_gate.load(SeqCst) != 0 { return None; }
+        let v = self.getdents_v(host, slot, buf, count);
+        if v == ESTALE.neg() { None } else { Some(v) }
+    }
+
+    fn getdents_v(&self, host: &dyn Host, slot: usize, buf: u64, count: usize) -> i64 {
         let (ino, dir, pos) = match self.files.lock(slot as u64).get(slot).and_then(|f| f.as_ref()) {
-            Some(f) => (f.ino, f.dir, f.pos), None => return er(EBADF),
+            Some(f) => (f.ino, f.dir, f.pos), None => return erv(EBADF),
         };
-        if !dir { return er(ENOTDIR); }
+        if !dir { return erv(ENOTDIR); }
         struct Sink { out: Vec<u8>, cap: usize, next: u64, refused: bool }
         impl DirSink for Sink {
             // the smallest record (1-byte name) is 24 bytes
@@ -1433,11 +1465,11 @@ impl Serve {
             }
         }
         let mut sink = Sink { out: Vec::new(), cap: count, next: pos, refused: false };
-        if let Err(e) = self.fs.readdir(Ino(ino), pos, false, &mut sink) { return er(e); }
-        if sink.out.is_empty() && sink.refused { return er(EINVAL); }
-        if !host.put(buf, &sink.out) { return er(Errno(14)); }
+        if let Err(e) = self.fs.readdir(Ino(ino), pos, false, &mut sink) { return erv(e); }
+        if sink.out.is_empty() && sink.refused { return erv(EINVAL); }
+        if !host.put(buf, &sink.out) { return erv(Errno(14)); }
         if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = sink.next; }
-        reply(sink.out.len() as i64)
+        sink.out.len() as i64
     }
 
     fn xattr_read(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Message {
@@ -1608,6 +1640,13 @@ pub fn all() -> Vec<Arc<Serve>> { SERVES.read().iter().map(|e| e.1.clone()).coll
 /// True when `port` has a registered `Serve` (no Arc clone: read hot path).
 pub fn has(port: u32) -> bool { SERVES.read().iter().any(|e| e.0 == port) }
 /// Run `f` on the direct-capable `Serve` of `port` without an `Arc` clone (the registry read lock is held meanwhile).
+/// `with_direct` for the open and close of a mount that only allows those (`Serve::set_direct_open`).
+pub fn with_direct_open<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
+    let g = SERVES.read();
+    let sv = &g.iter().find(|e| e.0 == port)?.1;
+    if !sv.is_direct() && !sv.direct_open.load(Relaxed) { return None; }
+    Some(f(sv))
+}
 pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
     let g = SERVES.read();
     let sv = &g.iter().find(|e| e.0 == port)?.1;

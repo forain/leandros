@@ -188,7 +188,20 @@ struct Node {
     mode: Option<u32>,
     uid: Option<u32>,
     gid: Option<u32>,
+    /// Revalidation stamp of a provider directory (see [`Stamp`]); set once, then only reset to 0 when the node changes.
+    stamp: Option<&'static Stamp>,
 }
+
+/// "This provider directory was found current" memo, read without any lock. `ino` never changes after the stamp is
+/// published; `v` is the external key (`Synth::set_memo_key`) the node was last validated at, 0 = not valid.
+/// Writers (publish and reset) hold the tree lock and store with Release; the hit path does one Acquire load of the table
+/// slot and one of `v` and trusts nothing else, so there is no multi-word state to tear. A stamp is leaked (nodes are never
+/// freed either), so a reader's pointer never dangles.
+struct Stamp { ino: u64, v: core::sync::atomic::AtomicU64 }
+const MEMO_SLOTS: usize = 64;
+struct MemoTab { slot: [core::sync::atomic::AtomicPtr<Stamp>; MEMO_SLOTS] }
+#[inline] fn memo_idx(ino: u64) -> usize { ((ino ^ (ino >> 17) ^ (ino >> 31)) as usize) & (MEMO_SLOTS - 1) }
+#[inline] fn stamp_reset(n: &Node) { if let Some(s) = n.stamp { s.v.store(0, core::sync::atomic::Ordering::Release); } }
 
 /// The shared empty snapshot of a handle that has not read yet (one allocation, ever).
 fn empty_snap() -> Arc<Vec<u8>> {
@@ -245,6 +258,9 @@ pub struct Synth {
     caller_pid: core::sync::atomic::AtomicUsize,
     /// statfs/info magic (`SYNTH_MAGIC` unless a tree reports a Linux one, e.g. PROC_SUPER_MAGIC).
     magic: core::sync::atomic::AtomicU32,
+    /// Lock-free revalidation memo: the table of published stamps and the key function (see [`Synth::set_memo_key`]).
+    memo: MemoTab,
+    memo_key: spin::Once<fn() -> Option<u64>>,
 }
 
 fn memcpy(dst: *mut u8, src: *const u8, len: usize) -> usize {
@@ -262,11 +278,17 @@ impl Synth {
                      copy_in: fn(*mut u8, *const u8, usize) -> usize) -> Arc<Synth> {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
-            kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: BTreeMap::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC) })
+            kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None, stamp: None });
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: BTreeMap::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC),
+            memo: MemoTab { slot: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; MEMO_SLOTS] }, memo_key: spin::Once::new() })
     }
 
     /// Supply the current task's context for readers that carry none (positional reads through `read_user`).
+    /// Allow the revalidation of provider directories whose `DirProvider::fresh` answered `Some(true)` to be remembered:
+    /// `f` returns one number that changes whenever anything `fresh` depends on outside the tree changes (and `None` when it
+    /// cannot say). A directory found fresh at key K stays fresh while the key is K and the node itself is unchanged.
+    /// Set once, before the tree is served.
+    pub fn set_memo_key(&self, f: fn() -> Option<u64>) { self.memo_key.call_once(|| f); }
     pub fn set_magic(&self, m: u32) { self.magic.store(m, core::sync::atomic::Ordering::Relaxed); }
     pub fn set_caller(&self, f: fn() -> Cx) { self.caller.store(f as usize, core::sync::atomic::Ordering::Release); }
     /// Like [`Synth::set_caller`] but only `Cx::pid` has to be right: used for link targets, which never look at credentials.
@@ -320,7 +342,7 @@ impl Synth {
         }
         let (ino, gen) = Self::alloc_ino(&mut st, dir, name, want);
         let kids = if is_dir { Some(Kids::new()) } else { None };
-        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok: 0, dead: false, dynamic: false, kids, ver: 0, mode: None, uid: None, gid: None });
+        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok: 0, dead: false, dynamic: false, kids, ver: 0, mode: None, uid: None, gid: None, stamp: None });
         let k = st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap();
         let seq = k.next_seq; k.next_seq += 1;
         k.by_name.insert(name.to_vec(), ino);
@@ -367,6 +389,7 @@ impl Synth {
         let mut stack = alloc::vec![ino];
         while let Some(i) = stack.pop() {
             if let Some(n) = st.nodes.remove(&i) {
+                stamp_reset(&n);
                 st.tombs.insert((n.parent, n.name.clone()), (i, n.gen));
                 if let Some(k) = n.kids { stack.extend(k.by_name.values().copied()); stack.extend(k.dyn_ids.values().copied()); }
             }
@@ -460,9 +483,11 @@ impl Synth {
             if renewed { Self::retire_dyn(st, ino); }
             if let Some(k) = st.nodes.get_mut(&ino).and_then(|n| n.kids.as_mut()) { if renewed || !is_dir { k.listing = None; } }
             if let Some(n) = st.nodes.get_mut(&ino) {
+                let same = core::mem::discriminant(&n.spec.kind) == core::mem::discriminant(&spec.kind);
+                // Every lookup interns again: the stamp only goes when what a revalidation looks at actually changes.
+                if n.tok != tok || n.dead || !same || n.spec.uid != spec.uid || n.spec.gid != spec.gid || n.spec.gate.is_some() != spec.gate.is_some() { stamp_reset(n); }
                 n.tok = tok;
                 n.dead = false;
-                let same = core::mem::discriminant(&n.spec.kind) == core::mem::discriminant(&spec.kind);
                 if !same { n.gen += 1; if is_dir && n.kids.is_none() { n.kids = Some(Kids::new()); } }
                 n.spec = spec;
                 return ino;
@@ -470,7 +495,7 @@ impl Synth {
         }
         let (ino, gen) = Self::alloc_ino(st, dir, name, want);
         st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok, dead: false, dynamic: true,
-            kids: if is_dir { Some(Kids::new()) } else { None }, ver: 0, mode: None, uid: None, gid: None });
+            kids: if is_dir { Some(Kids::new()) } else { None }, ver: 0, mode: None, uid: None, gid: None, stamp: None });
         st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap().dyn_ids.insert(name.to_vec(), ino);
         ino
     }
@@ -482,6 +507,13 @@ impl Synth {
     /// Ok(true): the node was found current without a rebuild and is a directory with no gate (an open of it needs nothing else).
     fn revalidate_ev(&self, ino: u64, _forget: bool) -> R<bool> {
         // Names are short: copied to the stack for the common cheap check, to the heap only when the spec must be rebuilt.
+        // Hit without any lock: stamped current at the key now in force (see `Stamp`).
+        let key = match self.memo_key.get() { Some(f) => f(), None => None };
+        if let Some(k) = key {
+            let sp = self.memo.slot[memo_idx(ino)].load(core::sync::atomic::Ordering::Acquire);
+            // SAFETY: a published stamp is leaked and immutable apart from its atomic.
+            if !sp.is_null() { let s = unsafe { &*sp }; if s.ino == ino && s.v.load(core::sync::atomic::Ordering::Acquire) == k { return Ok(true); } }
+        }
         let mut nb = [0u8; 32];
         let (parent, name, p, otok, plain, is_dir, ouid, ogid) = {
             let st = self.st.lock();
@@ -493,7 +525,11 @@ impl Synth {
         };
         let p = p.ok_or(ESTALE)?;
         let name = if plain != 0 {
-            if is_dir { if p.fresh(&nb[..plain], otok, ouid, ogid) == Some(true) { return Ok(true); } }
+            if is_dir { if p.fresh(&nb[..plain], otok, ouid, ogid) == Some(true) {
+                // The key was read before the check: whatever changed after that moves the key and the stamp stops matching.
+                if let Some(k) = key { self.publish_stamp(ino, k, otok, ouid, ogid); }
+                return Ok(true);
+            } }
             else if p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok { return Ok(false); }
             nb[..plain].to_vec()
         } else { name };
@@ -507,12 +543,24 @@ impl Synth {
         }
     }
 
+    /// Stamp `ino` as fresh at key `k`, only if the node is still exactly what the check above looked at (the tree lock orders
+    /// this against every writer of the node, which resets the stamp).
+    fn publish_stamp(&self, ino: u64, k: u64, tok: u64, uid: u32, gid: u32) {
+        let mut st = self.st.lock();
+        let Some(n) = st.nodes.get_mut(&ino) else { return };
+        if !n.dynamic || n.dead || n.tok != tok || n.spec.uid != uid || n.spec.gid != gid || n.spec.gate.is_some() { return; }
+        let s: &'static Stamp = match n.stamp { Some(s) => s, None => { let s: &'static Stamp = alloc::boxed::Box::leak(alloc::boxed::Box::new(Stamp { ino, v: core::sync::atomic::AtomicU64::new(0) })); n.stamp = Some(s); s } };
+        s.v.store(k, core::sync::atomic::Ordering::Release);
+        self.memo.slot[memo_idx(ino)].store(s as *const Stamp as *mut Stamp, core::sync::atomic::Ordering::Release);
+    }
+
     /// A provider node vanished but stays interned (its inode number is never reused): bump the generation of it and
     /// of every provider child, so handles taken before the removal stay ESTALE after the node is re-added.
     fn retire_dyn(st: &mut St, ino: u64) {
         let mut stack = alloc::vec![ino];
         while let Some(i) = stack.pop() {
             if let Some(n) = st.nodes.get_mut(&i) {
+                stamp_reset(n);
                 if !n.dead { n.gen += 1; n.dead = true; }
                 if let Some(k) = n.kids.as_mut() { k.listing = None; }
                 if let Some(k) = &n.kids { stack.extend(k.dyn_ids.values().copied()); }
