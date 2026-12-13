@@ -8,7 +8,7 @@
  * cached) and twice in a row (second exec from cached frames). The child scans its whole .bss
  * for a run of 0xA5 bytes, checks a 3-page array is zero, forks a grandchild that dirties only
  * the first .bss page, then re-checks in the parent (COW of one page must not resurrect file bytes).
- * Usage: elfbsstest [dir ...]   (default: /tmp)
+ * Usage: elfbsstest [dir ...]   (default: /tmp /root)
  */
 #define _GNU_SOURCE
 #include <elf.h>
@@ -126,15 +126,15 @@ static int run(const char *path, const char *tag)
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--check")) return check_child();
-    const char *def[] = {"/tmp"};
-    const char **dirs = def; int nd = 1;
+    const char *def[] = {"/tmp", "/root"};
+    const char **dirs = def; int nd = 2;
     if (argc > 1) { dirs = (const char **)(argv + 1); nd = argc - 1; }
     int fails = 0, skips = 0;
     for (int d = 0; d < nd; d++) {
         char dst[256], tag[300];
         snprintf(dst, sizeof dst, "%s/elfbsstest.%d", dirs[d], (int)getpid());
         int r = craft("/proc/self/exe", dst);
-        if (r) { if (r > 0) skips++; else fails++; continue; }
+        if (r) { unlink(dst); if (r > 0) skips++; else fails++; continue; }
         snprintf(tag, sizeof tag, "%s cold", dirs[d]);
         fails += run(dst, tag);
         /* Hot: read the whole file so its pages sit in the page cache. */
