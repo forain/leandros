@@ -145,14 +145,15 @@ def main(argv):
         run("dd if=/dev/urandom of=/mnt/cr/g bs=4k count=32 2>/dev/null; dd if=/dev/urandom of=/mnt/cr/h bs=4k count=4 2>/dev/null;"
             " sync; rm /mnt/cr/g; sync; echo SETUP_OK")
         mh, _ = md5_of("/mnt/cr/h")
-        run("dd if=/dev/urandom of=/mnt/cr/f bs=4k count=8 conv=fsync 2>/dev/null; echo P1_OK")
+        # f exists in a checkpoint first, so P1 and P2 are plain (no dentry) records.
+        run(": > /mnt/cr/f; sync; dd if=/dev/urandom of=/mnt/cr/f bs=4k count=8 conv=notrunc,fsync 2>/dev/null; echo P1_OK")
         m1, s1 = md5_of("/mnt/cr/f")
         o = run("dd if=/dev/urandom of=/mnt/cr/f bs=4k count=8 seek=8 conv=notrunc,fsync 2>/dev/null; echo P2_DONE; "
                 "dmesg | grep -c 'rfdrop hi[t]'", 120)["output"]
         txt = "rfdrop hit" if re.search(r"P2_DONE\s+[1-9]", o) else o
         hard_kill()
         if "rfdrop hit" not in txt:
-            fails.append(f"{tag}: rfdrop hook did not fire"); break
+            fails.append(f"{tag}: rfdrop hook did not fire: {txt.strip()[-160:]}"); break
         boot("" if verify else "f2fs.rfverify=0")
         if not mount():
             hard_kill(); break
@@ -234,6 +235,8 @@ def main(argv):
             if not ok:
                 fails.append(f"B iter {it - 1}: acked {acked} lines, md5 mismatch or short file: {o.strip()[-120:]}")
             run("umount /mnt/cr; echo U")
+            if not last and not mount():
+                hard_kill(); break
         if last:
             hard_kill(); break
         name = f"log{it}"
