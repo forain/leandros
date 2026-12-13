@@ -540,6 +540,25 @@ struct VirtioGpuTransferToHost3d {
     layer_stride: u32,
 }
 
+/// DMA pages for a control-queue chain. In hard-IRQ context the buddy free list (a plain lock held with
+/// IRQs on) must not be entered: order-0 buffers come from `mm::atomic_pool` (4 KiB class, page aligned,
+/// zeroed here). Larger orders in IRQ context fail like an allocation failure.
+fn chain_alloc(order: usize) -> Option<usize> {
+    if sched::irqctx::in_interrupt() {
+        if order != 0 { return None; }
+        let p = mm::atomic_pool::alloc(4096, 4096)?;
+        unsafe { core::ptr::write_bytes(p, 0, 4096); }
+        return Some(mm::virt_to_phys(p as usize));
+    }
+    mm::buddy::alloc(order)
+}
+
+/// Counterpart of `chain_alloc`: pool pages return to the pool from any context.
+fn chain_free(phys: usize, order: usize) {
+    let v = mm::phys_to_virt(phys) as *mut u8;
+    if mm::atomic_pool::owns(v) { mm::atomic_pool::free(v); } else { mm::buddy::free(phys, order); }
+}
+
 /// Smallest buddy order whose allocation covers `bytes` (a contiguous run of
 /// `1 << order` pages).  `bytes == 0` still yields one page.
 pub fn order_for_bytes(bytes: usize) -> usize {
@@ -2081,7 +2100,9 @@ impl VirtioGpuDevice {
         if e.pay_phys == 0 { bufs[2].0 = 0; }
         for &(phys, order) in bufs.iter() {
             if phys == 0 { continue; }
-            if task_ctx && !sched::irqctx::in_interrupt() {
+            if mm::atomic_pool::owns(mm::phys_to_virt(phys) as *mut u8) {
+                chain_free(phys, order);
+            } else if task_ctx && !sched::irqctx::in_interrupt() {
                 mm::buddy::free(phys, order);
             } else if self.deferred_free.len() < self.deferred_free.capacity() {
                 self.deferred_free.push((phys, order));
@@ -2509,22 +2530,22 @@ impl VirtioGpuDevice {
         let resp_order = order_for_bytes(resp_capacity);
         let pay_order = order_for_bytes(payload.len().max(1));
 
-        let req_phys = mm::buddy::alloc(req_order).ok_or(EnqErr::Other)?;
-        let resp_phys = match mm::buddy::alloc(resp_order) {
+        let req_phys = chain_alloc(req_order).ok_or(EnqErr::Other)?;
+        let resp_phys = match chain_alloc(resp_order) {
             Some(p) => p,
             None => {
-                mm::buddy::free(req_phys, req_order);
+                chain_free(req_phys, req_order);
                 return Err(EnqErr::Other);
             }
         };
         let pay_phys = if payload.is_empty() {
             0
         } else {
-            match mm::buddy::alloc(pay_order) {
+            match chain_alloc(pay_order) {
                 Some(p) => p,
                 None => {
-                    mm::buddy::free(req_phys, req_order);
-                    mm::buddy::free(resp_phys, resp_order);
+                    chain_free(req_phys, req_order);
+                    chain_free(resp_phys, resp_order);
                     return Err(EnqErr::Other);
                 }
             }
