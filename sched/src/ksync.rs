@@ -177,6 +177,8 @@ impl<T> KSpinLock<T> {
     pub fn try_lock(&self) -> Option<KSpinGuard<'_, T>> {
         self.raw.try_lock_irqsave().map(|flags| KSpinGuard { lock: self, flags })
     }
+    #[inline]
+    pub fn is_locked(&self) -> bool { self.raw.is_locked() }
 }
 impl<'a, T> Deref for KSpinGuard<'a, T> {
     type Target = T;

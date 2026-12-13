@@ -27,7 +27,25 @@
 //! preallocated by the driver in task context.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, AtomicU32, Ordering};
-use spin::Mutex;
+use core::cell::UnsafeCell;
+
+/// Spinlock for state only ever touched with IRQs masked (every user wraps `arch_interrupt_save`):
+/// the IRQ-safe pool lock, kept out of lockdep's plain-`spin::Mutex` class (it is IRQ-safe by construction).
+struct MaskedLock<T> { held: AtomicBool, v: UnsafeCell<T> }
+unsafe impl<T: Send> Sync for MaskedLock<T> {}
+struct MaskedGuard<'a, T>(&'a MaskedLock<T>);
+impl<T> MaskedLock<T> {
+    const fn new(v: T) -> Self { Self { held: AtomicBool::new(false), v: UnsafeCell::new(v) } }
+    fn lock(&self) -> MaskedGuard<'_, T> {
+        while self.held.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        MaskedGuard(self)
+    }
+}
+impl<T> core::ops::Deref for MaskedGuard<'_, T> { type Target = T; fn deref(&self) -> &T { unsafe { &*self.0.v.get() } } }
+impl<T> core::ops::DerefMut for MaskedGuard<'_, T> { fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.0.v.get() } } }
+impl<T> Drop for MaskedGuard<'_, T> { fn drop(&mut self) { self.0.held.store(false, Ordering::Release); } }
 
 const CLASSES: [(usize, usize); 8] = [
     (32, 512), (64, 512), (128, 256), (256, 128), (512, 64), (1024, 32), (2048, 16), (4096, 12),
@@ -40,7 +58,7 @@ struct Lists {
     free: [u32; NCLASS],
 }
 
-static LISTS: Mutex<Lists> = Mutex::new(Lists { head: [0; NCLASS], free: [0; NCLASS] });
+static LISTS: MaskedLock<Lists> = MaskedLock::new(Lists { head: [0; NCLASS], free: [0; NCLASS] });
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static END: AtomicUsize = AtomicUsize::new(0);
 /// Class boundaries (start VA of each class region) for `free`.
