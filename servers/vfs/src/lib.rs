@@ -13002,6 +13002,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
         if !tbl.fds.implicit_console(oldfd) { return err_reply(-9); }
         if oldfd != newfd {
             let replaced = tbl.fds.get(newfd).map(|e| (e.kind, e.ofd));
+            if replaced.is_some() { tbl.fds.clear_counted(newfd); }
             tbl.fds.set(newfd, FdEntry {
                 kind:   VnodeKind::DevStdio { target_fd: oldfd },
                 flags:  if cloexec { O_CLOEXEC } else { 0 },
@@ -13009,7 +13010,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
                 ofd:    ofd::alloc(),
             });
             drop(tbls);
-            if let Some((old, old_ofd)) = replaced { pipe_ref_dec(&old); ofd::put(old_ofd); }
+            if let Some((old, old_ofd)) = replaced { retire_replaced_fd(old, old_ofd, pid); }
             return val_reply(newfd as u64);
         }
         return val_reply(newfd as u64); // dup2(console, itself)
@@ -13022,6 +13023,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
     let replaced = tbl.fds.get(newfd).map(|e| (e.kind, e.ofd));
     let dupled = tbl.fds[oldfd].kind;
     let shared = tbl.fds[oldfd].ofd;
+    if replaced.is_some() { tbl.fds.clear_counted(newfd); }
     { let e = tbl.fds[oldfd]; tbl.fds.set(newfd, e); }
     // The duplicate never inherits close-on-exec — only dup3's own flag sets it.
     if cloexec { tbl.fds[newfd].flags |= O_CLOEXEC; }
@@ -13030,7 +13032,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
     // Reference the new copy before dropping the replaced one: dup2(a, b) where
     // b already names a's description must not see it die in between.
     ofd::get(shared);
-    if let Some((old, old_ofd)) = replaced { pipe_ref_dec(&old); ofd::put(old_ofd); }
+    if let Some((old, old_ofd)) = replaced { retire_replaced_fd(old, old_ofd, pid); }
     pipe_ref_inc(&dupled); // newfd is a second fd on the same pipe endpoint
     val_reply(newfd as u64)
 }
@@ -13084,20 +13086,21 @@ pub fn export_fd(pid: u32, fd: usize) -> Option<TransferFd> {
         // A socket is exported by the net server from its own table, and an
         // epoll fd cannot be passed (its holders are tracked per process).
         if handle_of(&e.kind).is_some() { return None; }
-        (e.kind, e.flags, e.ofd)
+        let (kind, flags, desc) = (e.kind, e.flags, e.ofd);
+        // Take every reference while the table lock still pins the entry: a
+        // sibling thread's close in a gap here could be the last reference and
+        // retire the file (VFS_CLOSE) before the queued copy counted it. These
+        // take only small inner locks.
+        // SCM_RIGHTS passes the description itself, not a new open.
+        ofd::get(desc);
+        // A pipe endpoint must not reach EOF/EPIPE just because the sender
+        // closed its fd before the peer recv'd.
+        pipe_ref_inc(&kind);
+        // Tmpfs/memfd lifetime is table-scan driven and a queued descriptor is
+        // in no table; a mounted file's open-file slot needs the count too.
+        tmp_inflight_inc(&kind);
+        (kind, flags, desc)
     };
-    // SCM_RIGHTS passes the description itself, not a new open.
-    ofd::get(desc);
-    // Second reference held by the queued descriptor: a pipe endpoint must not
-    // reach EOF/EPIPE just because the sender closed its fd before the peer
-    // recv'd.
-    pipe_ref_inc(&kind);
-    // Same reason for a tmpfs/memfd fd, and the reason this is no longer a
-    // no-op: its lifetime IS table-scan driven (`tmp_release_ephemeral`) and a
-    // queued descriptor is in no table, so without this the sender closing a
-    // now-anonymous memfd right after `wl_shm_create_pool` frees the slot before
-    // the receiver ever imports it.
-    tmp_inflight_inc(&kind);
     Some(TransferFd { kind, flags, ofd: desc })
 }
 
@@ -13228,6 +13231,26 @@ pub fn rekey_table(from: u32, to: u32) {
     if let Some(stale) = stale { stale.lock().dead = true; }
 }
 
+/// dup2/dup3 implicitly closes the replaced newfd (its table entry left with `clear_counted`): drop the per-object
+/// reference, release the process's POSIX locks on it, send the mount's VFS_CLOSE when it was the last reference to
+/// the open-file slot, and drop the other kinds' refs as `pipe_ref_dec`. Caller must NOT hold the table lock.
+fn retire_replaced_fd(old: VnodeKind, old_ofd: u32, pid: u32) {
+    let last = fdref_release(&old);
+    ofd::put(old_ofd);
+    if let Some(key) = lock_key_of(&old) { release_locks(key, pid); }
+    match old {
+        VnodeKind::MountedFile { port, file_id } => {
+            if last && fscore::serve::with_direct(port, |sv| sv.close_direct(file_id as u64)).is_none() {
+                let mut proxy = Message::empty();
+                proxy.tag = VFS_CLOSE;
+                proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+                let _ = call_port(port, proxy);
+            }
+        }
+        _ => pipe_ref_dec(&old),
+    }
+}
+
 /// Release whatever the vnode behind a closed fd was holding: pipe endpoint
 /// refcounts, eventfd/timerfd pool slots, dynamic-device handles, ephemeral
 /// tmpfs entries, and advisory locks. Shared by every path that retires an fd
@@ -13245,6 +13268,9 @@ fn release_vnode(kind: VnodeKind, pid: u32, last_mount: bool) {
         }
         VnodeKind::Mq { slot } => { mqueue::ref_dec(slot, pid); }
         VnodeKind::NsFd { id, .. } => sched::ns::put_raw(id),
+        VnodeKind::BpfProg { id } => sched::bpfcg::prog_put(id),
+        VnodeKind::FsCtx { id } => fsctx::put(id),
+        VnodeKind::KvmObj { id } => kvm_obj_put(id),
         VnodeKind::EventFd { slot } => {
             // Only free the slot when the LAST dup of this eventfd closes;
             // otherwise a surviving dup keeps using a counter a new eventfd
