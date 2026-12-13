@@ -1795,6 +1795,40 @@ static int dir_has_num(const char *dir, int want) {
     return found;
 }
 
+/* dead pid: every /proc/<dead> path is ENOENT and the pid is absent from /proc (claim is syntactic). */
+static void dead_pid(void) {
+    const char *n = "dead_pid";
+    pid_t c = fork();
+    if (c < 0) { fail(n, "fork"); return; }
+    if (c == 0) _exit(0);
+    int stt;
+    if (waitpid(c, &stt, 0) != c) { fail(n, "waitpid"); return; }
+    char p[128];
+    struct stat st;
+    snprintf(p, sizeof p, "/proc/%d", (int)c);
+    if (!stat(p, &st) || errno != ENOENT) { fail(n, "stat %s errno %d", p, errno); return; }
+    if (open(p, O_RDONLY) >= 0 || errno != ENOENT) { fail(n, "open %s errno %d", p, errno); return; }
+    if (open(p, O_RDONLY | O_DIRECTORY) >= 0 || errno != ENOENT) { fail(n, "open dir %s errno %d", p, errno); return; }
+    if (dir_has_num("/proc", (int)c) != 0) { fail(n, "/proc listing has dead pid %d", (int)c); return; }
+    snprintf(p, sizeof p, "/proc/%d/status", (int)c);
+    if (!stat(p, &st) || errno != ENOENT) { fail(n, "stat %s errno %d", p, errno); return; }
+    snprintf(p, sizeof p, "/proc/%d/task", (int)c);
+    if (!stat(p, &st) || errno != ENOENT) { fail(n, "stat %s errno %d", p, errno); return; }
+    pthread_t th;
+    td_tid = 0; td_stop = 0;
+    if (pthread_create(&th, NULL, td_thread, NULL)) { fail(n, "pthread_create"); return; }
+    for (int i = 0; i < 500 && !td_tid; i++) usleep(2000);
+    int tid = td_tid;
+    td_stop = 1;
+    pthread_join(th, NULL);
+    snprintf(p, sizeof p, "/proc/self/task/%d", tid);
+    int gone = 0;
+    for (int i = 0; i < 500; i++) { if (stat(p, &st) && errno == ENOENT) { gone = 1; break; } usleep(2000); }
+    if (!gone) { fail(n, "dead tid %d still stat-able", tid); return; }
+    if (open(p, O_RDONLY) >= 0 || errno != ENOENT) { fail(n, "open %s errno %d", p, errno); return; }
+    pass(n);
+}
+
 /* /proc/<pid>/task: lists every live thread, is a directory, exited threads vanish. */
 static void task_dir(void) {
     const char *n = "task_dir";
@@ -2361,6 +2395,7 @@ int main(int argc, char **argv) {
     clone_fs_process(dirs[0]);
 
     task_dir();
+    dead_pid();
     zombie();
     for (int i = 0; i < ndirs; i++) deleted_fd(dirs[i]);
     proc_stable_ino();
