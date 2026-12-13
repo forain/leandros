@@ -621,8 +621,8 @@ static STAGING_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 /// interrupts masked and only for a copy, never across UART I/O.
 const OUTBOX_CAP: usize = 8192;
 struct Outbox { head: usize, len: usize, buf: [u16; OUTBOX_CAP] }
-static OUTBOX: spin::Mutex<Outbox> =
-    spin::Mutex::new(Outbox { head: 0, len: 0, buf: [0; OUTBOX_CAP] });
+static OUTBOX: sched::ksync::KSpinLock<Outbox> =
+    sched::ksync::KSpinLock::new(Outbox { head: 0, len: 0, buf: [0; OUTBOX_CAP] });
 /// Lines written past the lock because the outbox was full (may splice).
 pub static OUTBOX_OVERFLOWS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -761,7 +761,7 @@ fn stage_bytes(cpu: usize, bytes: &[u8], direct: bool) {
 /// `OUTBOX.lock()` with the wedge spin probe: a CPU stuck behind a stalled
 /// holder says so on the raw UART instead of going silent.
 #[track_caller]
-fn outbox_lock() -> spin::MutexGuard<'static, Outbox> {
+fn outbox_lock() -> sched::ksync::KSpinGuard<'static, Outbox> {
     let mut sp = sched::wedge::Spin::new();
     loop {
         if let Some(g) = OUTBOX.try_lock() { return g; }
@@ -777,7 +777,6 @@ static OUTBOX_DROPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomi
 /// Pop one line (up to and including '\n', or `out.len()` entries) from the
 /// outbox. Returns how many entries were copied; 0 when it is empty.
 fn outbox_pop_line(out: &mut [u16; POP_CAP]) -> usize {
-    let f = unsafe { arch_interrupt_save() };
     let mut ob = outbox_lock();
     let mut n = 0;
     while ob.len > 0 && n < out.len() {
@@ -788,16 +787,11 @@ fn outbox_pop_line(out: &mut [u16; POP_CAP]) -> usize {
         n += 1;
         if x & 0xFF == b'\n' as u16 { break; }
     }
-    drop(ob);
-    unsafe { arch_interrupt_restore(f) };
     n
 }
 
 fn outbox_empty() -> bool {
-    let f = unsafe { arch_interrupt_save() };
-    let e = OUTBOX.lock().len == 0;
-    unsafe { arch_interrupt_restore(f) };
-    e
+    OUTBOX.lock().len == 0
 }
 
 /// Write staged entries to the UART (and the screen unless `STAGE_DIRECT`).
@@ -914,10 +908,7 @@ pub fn console_drain_outbox() {
 }
 
 fn outbox_len() -> usize {
-    let f = unsafe { arch_interrupt_save() };
-    let n = OUTBOX.lock().len;
-    unsafe { arch_interrupt_restore(f) };
-    n
+    OUTBOX.lock().len
 }
 
 /// A kernel diagnostic fragment (console + framebuffer): staged when staging
