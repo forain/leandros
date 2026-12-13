@@ -847,10 +847,12 @@ static void fs_copy(const char *name, int cfr) {
     uint64_t t0 = now_ns(), tot = 0; ssize_t r;
     if (cfr) { while ((r = copy_file_range(in, 0, out, 0, 1 << 20, 0)) > 0) tot += (uint64_t)r; if (r < 0) err = errno; }
     else { while ((r = read(in, buf, sizeof buf)) > 0) { if (write(out, buf, (size_t)r) != r) { err = errno; break; } tot += (uint64_t)r; } }
+    uint64_t t1 = now_ns();
     if (!err && fsync(out)) err = errno;
     double e = (double)(now_ns() - t0) / 1e9;
+    double wr_ms = (double)(t1 - t0) / 1e6, fs_ms = (double)(now_ns() - t1) / 1e6;
     close(in); close(out); unlink(dp);
-    emit(name, "\"mb_per_s\":%.1f,\"bytes\":%llu,\"errno\":%d", (double)tot / e / 1e6, (unsigned long long)tot, err);
+    emit(name, "\"mb_per_s\":%.1f,\"bytes\":%llu,\"write_ms\":%.1f,\"fsync_ms\":%.1f,\"errno\":%d", (double)tot / e / 1e6, (unsigned long long)tot, wr_ms, fs_ms, err);
 }
 // drop_caches proof: a re-read of `mid` after the drop must read it from the device again.
 static unsigned long fs_cached_kb(void) {

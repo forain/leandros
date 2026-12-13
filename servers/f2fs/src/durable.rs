@@ -386,10 +386,30 @@ fn commit_pack(dev: usize, big: bool, cp_blkno: u64, payload: u32, cp_buf: &[u8;
     (dw_commit(dev, cp_blkno, &real), true)
 }
 
+/// Blocks per write request of a checkpoint's write phase. The 120 KiB of
+/// `WB_IO_BLOCKS` is one USB MSC command; NVMe and virtio-blk split a longer
+/// request into commands that are all in flight together, so a whole run
+/// (`MAX_RUN`) goes out at once: 64 MiB of copy went 30 blocks/cmd, one
+/// command at a time, at ~700 MB/s, Linux's queue-depth write-back ~1.2 GB/s.
+fn wb_io_blocks(dev: usize) -> usize {
+    let p = drivers::blkdev::dev_path(dev);
+    if p.starts_with("/dev/nvme") || p.starts_with("/dev/vd") { NVME_RUN } else { WB_IO_BLOCKS }
+}
+
+/// Longest run of adjacent data blocks one checkpoint or roll-forward write
+/// request covers: 4 MiB on a queued device (about 8 commands in flight).
+const NVME_RUN: usize = 1024;
+
+/// `MAX_RUN` of the data runs of a write-back to device `dev`.
+fn data_run_max(dev: usize) -> usize {
+    if wb_io_blocks(dev) == WB_IO_BLOCKS { MAX_RUN } else { NVME_RUN }
+}
+
 fn dws(dev: usize, blk: u64, data: &[u8], cmds: &mut u32) -> bool {
     let mut ok = true;
-    for (p, piece) in data.chunks(WB_IO_BLOCKS * BLOCK_SIZE).enumerate() {
-        let at = blk + (p * WB_IO_BLOCKS) as u64;
+    let wb = wb_io_blocks(dev);
+    for (p, piece) in data.chunks(wb * BLOCK_SIZE).enumerate() {
+        let at = blk + (p * wb) as u64;
         *cmds += 1;
         let t0c = sched::monotonic_ns();
         if !crash_pass(dev, (piece.len() / BLOCK_SIZE) as u64) { ok = false; continue; }
@@ -876,7 +896,7 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     let mut k = 0;
     while k < direct_idx.len() {
         let mut n = 1;
-        while k + n < direct_idx.len() && n < MAX_RUN
+        while k + n < direct_idx.len() && n < data_run_max(ms.dev)
             && ms.cache.meta[direct_idx[k + n]].blk_no == ms.cache.meta[direct_idx[k]].blk_no + n as u64 { n += 1; }
         bounds.try_reserve(1).map_err(|_| ())?;
         bounds.push((k, n));
@@ -1356,7 +1376,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         let mut k = 0;
         while k < data_idx.len() {
             let mut n = 1;
-            while k + n < data_idx.len() && n < MAX_RUN
+            while k + n < data_idx.len() && n < data_run_max(ms.dev)
                 && ms.cache.meta[data_idx[k + n]].blk_no == ms.cache.meta[data_idx[k]].blk_no + n as u64 { n += 1; }
             let mut v: Vec<u8> = Vec::new();
             if v.try_reserve_exact(n * BLOCK_SIZE).is_err() { return None; }
