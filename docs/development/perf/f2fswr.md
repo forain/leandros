@@ -32,7 +32,15 @@ cross-vCPU line traffic on the remaining shared state (see t4mode.md), not the l
 Both are one 64 MiB write loop plus fsync; `copy_file_range` is the in-kernel generic read/write (no `Remap`/`FsCopy` on f2fs), so
 both run at the write-back speed. fsync is 5 ms of ~100: the write phase is the checkpoints the writer triggers (pressure and
 throttle), and their data writes went out as 30-block (120 KiB, one USB MSC command) requests, one at a time. On NVMe and virtio-blk
-a checkpoint's data runs are now up to 1024 blocks (4 MiB, `NVME_RUN`) and one request, so the driver keeps ~8 commands in flight.
+a checkpoint's data runs are now up to 256 blocks (1 MiB, `NVME_RUN`) and one request, so the driver keeps ~2 commands in flight.
+
+### Run size vs. mount-lock stall (lane f2fsstall, 2026-12-13)
+
+The first cut used 1024 blocks (4 MiB). The checkpoint holds the mount lock across a request, and `f2fsatomictest` (throttled root disk,
+readers probing while a 100 MiB write checkpoints) went 20-200 ms -> 680/740 ms locally and 2190/2890 ms in the loaded merge queue
+(gate 2000). Bisect (x86_64 KVM, worst probe over runs): main a9bf31c1 (1024) 740, 680, 40 ms; `NVME_RUN`=30 (old behaviour; the act_set change
+stays) 10, 50, 260, 270; 128: 130, 160, 80; 256: 210, 160, 170. So the run size, not act_set, is the cause. Copy MB/s (perfab L, medians of 3,
+copy_file_range / copy_rw): 30 blocks 636 / 649 (doc above), 128 681 / 687, 256 770 / 825, 1024 800 / 782 (lane f2fswr numbers). 256 is kept.
 
 ## Numbers (medians of 3, perfab L/A, host load ~3.5)
 

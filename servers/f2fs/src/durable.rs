@@ -397,8 +397,10 @@ fn wb_io_blocks(dev: usize) -> usize {
 }
 
 /// Longest run of adjacent data blocks one checkpoint or roll-forward write
-/// request covers: 4 MiB on a queued device (about 8 commands in flight).
-const NVME_RUN: usize = 1024;
+/// request covers: 1 MiB on a queued device (about 2 commands in flight). The
+/// mount lock is held across the request, so 4 MiB (1024) made a reader wait
+/// 0.7-2.9 s behind it (f2fsatomictest); 1 MiB keeps ~95 % of that copy gain.
+const NVME_RUN: usize = 256;
 
 /// `MAX_RUN` of the data runs of a write-back to device `dev`.
 fn data_run_max(dev: usize) -> usize {
