@@ -212,6 +212,7 @@ pub fn lock_slot(idx: usize) -> RqGuard {
 }
 
 /// Every active CPU's queue, locked in index order (the tick checker).
+#[track_caller]
 pub fn lock_all(out: &mut [Option<RqGuard>; MAX_CPUS]) {
     for c in 0..crate::active_cpus() { out[c] = Some(lock(c)); }
 }

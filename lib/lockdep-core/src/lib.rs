@@ -32,6 +32,8 @@ pub const SLEEPSLOT: u32 = 3;
 pub const F_IN_IRQ: u32 = 1;
 pub const F_HELD_IRQ_ON: u32 = 2;
 pub const F_ACROSS_WINDOW: u32 = 4;
+/// A BLOCKING acquire in IRQ context (rule 2 counts only these; try-only IRQ users keep just F_IN_IRQ).
+pub const F_IN_IRQ_BLOCK: u32 = 8;
 
 /// Rules (design §5 numbering; 8 = non-nested `irq_restore`).
 pub const R_IRQ_TAKES_PLAIN: u32 = 1;
@@ -100,6 +102,7 @@ struct Class {
     rep: AtomicU32,
     site: AtomicUsize,
     site_irq: AtomicUsize,
+    site_irqb: AtomicUsize,
     site_on: AtomicUsize,
     site_win: AtomicUsize,
 }
@@ -108,7 +111,7 @@ impl Class {
     const fn new() -> Self {
         Class {
             key: AtomicUsize::new(0), kind: AtomicU32::new(0), flags: AtomicU32::new(0), rep: AtomicU32::new(0),
-            site: AtomicUsize::new(0), site_irq: AtomicUsize::new(0), site_on: AtomicUsize::new(0),
+            site: AtomicUsize::new(0), site_irq: AtomicUsize::new(0), site_irqb: AtomicUsize::new(0), site_on: AtomicUsize::new(0),
             site_win: AtomicUsize::new(0),
         }
     }
@@ -233,6 +236,7 @@ impl Core {
         if old & flag == 0 {
             match flag {
                 F_IN_IRQ => c.site_irq.store(site, Relaxed),
+                F_IN_IRQ_BLOCK => c.site_irqb.store(site, Relaxed),
                 F_HELD_IRQ_ON => c.site_on.store(site, Relaxed),
                 _ => c.site_win.store(site, Relaxed),
             }
@@ -256,8 +260,9 @@ impl Core {
                 self.emit(out, ci, R_IRQ_TAKES_PLAIN, site, 0);
             }
             self.set_flag(ci, F_IN_IRQ, site);
+            if blocking { self.set_flag(ci, F_IN_IRQ_BLOCK, site); }
             let f = c.flags.load(Relaxed);
-            if f & F_HELD_IRQ_ON != 0 {
+            if blocking && f & F_HELD_IRQ_ON != 0 {
                 self.emit(out, ci, R_IRQ_ON_VS_IN_IRQ, c.site_on.load(Relaxed), site);
             }
             if f & F_ACROSS_WINDOW != 0 && blocking {
@@ -265,8 +270,8 @@ impl Core {
             }
         } else if ctx.irq_on && kind != IRQSAFE {
             self.set_flag(ci, F_HELD_IRQ_ON, site);
-            if c.flags.load(Relaxed) & F_IN_IRQ != 0 {
-                self.emit(out, ci, R_IRQ_ON_VS_IN_IRQ, c.site_irq.load(Relaxed), site);
+            if c.flags.load(Relaxed) & F_IN_IRQ_BLOCK != 0 {
+                self.emit(out, ci, R_IRQ_ON_VS_IN_IRQ, c.site_irqb.load(Relaxed), site);
             }
         }
 
@@ -497,6 +502,24 @@ impl Core {
     pub fn save_n_reset_for_test(&self, cpu: usize) { self.cpu(cpu).save_n.store(0, Relaxed); }
     pub fn save_depth(&self, cpu: usize) -> u32 { self.cpu(cpu).save_n.load(Relaxed) }
 
+    /// Held-stack entry `i` of `cpu` (0 = oldest): `(key, kind, class site)`.
+    pub fn held_at(&self, cpu: usize, i: usize) -> Option<(usize, u32, usize)> {
+        let pc = self.cpu(cpu);
+        if i >= pc.n.load(Relaxed) as usize || i >= HELD_DEPTH { return None; }
+        let ci = pc.held[i].load(Relaxed) as usize;
+        if ci == 0 { return None; }
+        let c = &self.classes[ci - 1];
+        Some((c.key.load(Relaxed), c.kind.load(Relaxed), c.site.load(Relaxed)))
+    }
+
+    /// Held depth recorded at the innermost hard-IRQ entry on `cpu` (0 if none).
+    pub fn irq_mark_depth(&self, cpu: usize) -> usize {
+        let pc = self.cpu(cpu);
+        let k = pc.irq_n.load(Relaxed) as usize;
+        if k == 0 || k > IRQ_NEST_MAX { return 0; }
+        pc.irq_mark[k - 1].load(Relaxed) as usize
+    }
+
     /// Class `i` (table slot): `(key, kind, flags, site)`, `None` if empty.
     pub fn class_at(&self, i: usize) -> Option<(usize, u32, u32, usize)> {
         let c = self.classes.get(i)?;
@@ -570,7 +593,7 @@ mod tests {
     fn rule2_irq_then_task_with_irqs_on() {
         let c = core();
         // Handler path takes it (irqsafe so rule 1 is quiet), task takes with IRQs on.
-        let _ = acq(&c, 0, 0x4000, PLAIN, 10, IRQ, false);
+        let _ = acq(&c, 0, 0x4000, PLAIN, 10, IRQ, true);
         c.release(0, 0x4000);
         let o = acq(&c, 1, 0x4000, PLAIN, 11, TASK_ON, true);
         assert!(o.has(R_IRQ_ON_VS_IN_IRQ));
@@ -583,7 +606,7 @@ mod tests {
         let c = core();
         let _ = acq(&c, 0, 0x5000, PLAIN, 20, TASK_ON, true);
         c.release(0, 0x5000);
-        let o = acq(&c, 1, 0x5000, PLAIN, 21, IRQ, false);
+        let o = acq(&c, 1, 0x5000, PLAIN, 21, IRQ, true);
         assert!(o.has(R_IRQ_ON_VS_IN_IRQ));
     }
 
@@ -596,6 +619,33 @@ mod tests {
         assert_eq!(acq(&c, 0, 0x6000, IRQSAFE, 31, TASK_OFF, true).n, 0);
         // Plain lock, never used in IRQ, held with IRQs on: fine.
         assert_eq!(acq(&c, 0, 0x7000, PLAIN, 32, TASK_ON, true).n, 0);
+    }
+
+    #[test]
+    fn rule2_try_in_irq_is_not_a_report() {
+        let c = core();
+        // IRQ only try-locks; task takes it blocking with IRQs on: no report.
+        let o = acq(&c, 0, 0x7000, PLAIN, 30, IRQ, false);
+        assert!(!o.has(R_IRQ_ON_VS_IN_IRQ));
+        c.release(0, 0x7000);
+        assert!(!acq(&c, 0, 0x7000, PLAIN, 31, TASK_ON, true).has(R_IRQ_ON_VS_IN_IRQ));
+        // Reverse order (task first, then IRQ try): silent too.
+        let c = core();
+        let _ = acq(&c, 0, 0x7100, PLAIN, 32, TASK_ON, true);
+        c.release(0, 0x7100);
+        assert!(!acq(&c, 0, 0x7100, PLAIN, 33, IRQ, false).has(R_IRQ_ON_VS_IN_IRQ));
+    }
+
+    #[test]
+    fn rule2_blocking_in_irq_reports() {
+        let c = core();
+        let _ = acq(&c, 0, 0x7200, PLAIN, 34, IRQ, true);
+        c.release(0, 0x7200);
+        assert!(acq(&c, 0, 0x7200, PLAIN, 35, TASK_ON, true).has(R_IRQ_ON_VS_IN_IRQ));
+        let c = core();
+        let _ = acq(&c, 0, 0x7300, PLAIN, 36, TASK_ON, true);
+        c.release(0, 0x7300);
+        assert!(acq(&c, 0, 0x7300, PLAIN, 37, IRQ, true).has(R_IRQ_ON_VS_IN_IRQ));
     }
 
     #[test]
