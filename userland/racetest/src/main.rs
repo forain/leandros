@@ -584,14 +584,22 @@ unsafe fn test_pf_storm_threads() -> bool {
 
 // ── 6. munmap during eager read (lane aslock, L1.13) ─────────────────────────
 //
-// A file mapped at an unaligned offset keeps the eager (prefilled copy)
-// path.  Thread A maps/verifies/unmaps such a 32 MiB region repeatedly while
+// Linux semantics: mmap(2) of a non-page-aligned file offset is EINVAL (the old
+// eager unaligned-offset copy is gone), so the region is mapped at offset PAGE
+// and demand-paged.  Thread A maps/verifies/unmaps such a 32 MiB region repeatedly while
 // thread B unmaps and remaps an anon range and thread C probes AS-op
 // latency.  Failure: bad bytes (freed block read under a live mapping),
 // leaked prefill memory, or a long AS hold seen by C / the late-tick counter.
 
 const MAP_FIXED: c_int = 0x10;
 const AS_LEN: usize = 32 << 20;
+
+/// Drop a file mapping by replacing it with an inaccessible anonymous one at the same address (MAP_FIXED unmaps
+/// the old VMA). A plain munmap would open a hole the prober's mmap(NULL) can land in, and the next MAP_FIXED
+/// file mapping would then replace the prober's page under it (SEGV on its store: a test race, not a kernel bug).
+unsafe fn unmap_keep(x: *mut c_void, len: usize) {
+    mmap(x, len, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+}
 static AS_STOP: AtomicU32 = AtomicU32::new(0);
 static AS_OK: AtomicU32 = AtomicU32::new(0);
 static AS_BAD: AtomicU32 = AtomicU32::new(0);
@@ -651,16 +659,16 @@ extern "C" fn as_mapper(_a: *mut c_void) -> *mut c_void {
         let x = AS_XADDR as *mut c_void;
         let mut seed = 12345u64;
         for _ in 0..200 {
-            let r = mmap(x, AS_LEN, PROT_READ, MAP_PRIVATE | MAP_FIXED, AS_FD, 1);
+            let r = mmap(x, AS_LEN, PROT_READ, MAP_PRIVATE | MAP_FIXED, AS_FD, PAGE as _);
             if r as isize == -1 { AS_MAP_FAIL.fetch_add(1, Ordering::SeqCst); continue; }
             let p = r as *const u8;
             for _ in 0..256 {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let j = ((seed >> 33) as usize) % (AS_LEN - 1);
-                if *p.add(j) != as_pattern(j + 1) { AS_BAD.fetch_add(1, Ordering::SeqCst); }
+                let j = ((seed >> 33) as usize) % (AS_LEN - PAGE);
+                if *p.add(j) != as_pattern(j + PAGE) { AS_BAD.fetch_add(1, Ordering::SeqCst); }
             }
             AS_OK.fetch_add(1, Ordering::SeqCst);
-            munmap(x, AS_LEN);
+            unmap_keep(x, AS_LEN);
         }
         AS_STOP.store(1, Ordering::SeqCst);
     }
@@ -671,7 +679,8 @@ extern "C" fn as_unmapper(_a: *mut c_void) -> *mut c_void {
     unsafe {
         let y = AS_YADDR as *mut c_void;
         while AS_STOP.load(Ordering::SeqCst) == 0 {
-            munmap(y, AS_LEN);
+            // MAP_FIXED replaces (unmaps) the previous mapping atomically; a munmap first would leave a hole the
+            // prober's mmap(NULL) can take, whose munmap(q) would then remove OUR mapping.
             let r = mmap(y, AS_LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
             if r as isize == -1 { continue; }
             let mut o = 0;
@@ -717,14 +726,24 @@ unsafe fn test_munmap_during_eager_read() -> bool {
     AS_XADDR = res as usize;
     AS_YADDR = res as usize + AS_LEN + PAGE;
     // The eager trigger must work once, or the design premise is gone.
-    let probe = mmap(AS_XADDR as *mut c_void, AS_LEN, PROT_READ, MAP_PRIVATE | MAP_FIXED, AS_FD, 1);
-    if probe as isize == -1 { puts(b"  eager mmap at odd offset failed\n\0".as_ptr()); return report(name, false); }
-    munmap(probe, AS_LEN);
+    let probe = mmap(AS_XADDR as *mut c_void, AS_LEN, PROT_READ, MAP_PRIVATE | MAP_FIXED, AS_FD, PAGE as _);
+    if probe as isize == -1 { puts(b"  mmap at page offset failed\n\0".as_ptr()); return report(name, false); }
+    unmap_keep(probe, AS_LEN);
+    // Linux: a non-page-aligned offset is EINVAL.
+    let odd = mmap(core::ptr::null_mut(), PAGE, PROT_READ, MAP_PRIVATE, AS_FD, 1);
+    if odd as isize != -1 { puts(b"  mmap at offset 1 must fail (EINVAL)\n\0".as_ptr()); return report(name, false); }
     AS_STOP.store(0, Ordering::SeqCst);
     AS_OK.store(0, Ordering::SeqCst);
     AS_BAD.store(0, Ordering::SeqCst);
     AS_MAP_FAIL.store(0, Ordering::SeqCst);
     AS_OP_MAX_US.store(0, Ordering::SeqCst);
+    // Warm the page cache first: demand-paged file pages are cache, not leaked prefill memory, and would
+    // otherwise count as `lost` free memory on their first touch.
+    {
+        let mut b = [0u8; 4096];
+        let wfd = open(path.as_ptr(), 0, 0);
+        if wfd >= 0 { while read(wfd, b.as_mut_ptr() as *mut c_void, 4096) > 0 {} close(wfd); }
+    }
     let free0 = as_free_kib();
     let _ = as_late_tick_ms();
     let mut ta: pthread_t = core::ptr::null_mut();
@@ -752,8 +771,8 @@ unsafe fn test_munmap_during_eager_read() -> bool {
 
 // ── 7. munmap of a 256 MiB eager VMA (lane eagerunmap, L1.13) ────────────────
 //
-// An unaligned-offset file mmap keeps the eager (single prefill block) path;
-// at the 256 MiB ceiling its munmap used to be ONE address-space hold (65k
+// A 256 MiB private file mapping (offset PAGE; an unaligned offset is EINVAL as on
+// Linux); at the ceiling its munmap used to be ONE address-space hold (65k
 // PTEs, ~13 ms native, far more on TCG).  The main thread maps, checks and
 // unmaps such a region while a toucher faults other memory, a reader parses
 // /proc/self/smaps and the prober times small AS ops.  The prober's worst
@@ -853,15 +872,15 @@ unsafe fn test_munmap_eager_256m() -> bool {
     pthread_create(&mut ts, core::ptr::null(), eb_smaps, core::ptr::null_mut());
     pthread_create(&mut tp, core::ptr::null(), eb_prober, core::ptr::null_mut());
     for it in 0..3usize {
-        let r = mmap(x as *mut c_void, EAGER_BIG, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 1);
-        if r as isize == -1 { puts(b"  eager 256M mmap failed\n\0".as_ptr()); continue; }
+        let r = mmap(x as *mut c_void, EAGER_BIG, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, PAGE as _);
+        if r as isize == -1 { puts(b"  256M mmap failed\n\0".as_ptr()); continue; }
         let p = r as *const u8;
         for k in 0..64usize {
-            let j = (k * 4194301 + it * 977) % (EAGER_BIG - 1);
-            if *p.add(j) != as_pattern(j + 1) && (j + 1) % 4096 == 0 { bad += 1; }
+            let j = (k * 4194301 + it * 977) % (EAGER_BIG - PAGE);
+            if *p.add(j) != as_pattern(j + PAGE) && j % 4096 == 0 { bad += 1; }
         }
         okn += 1;
-        munmap(x as *mut c_void, EAGER_BIG);
+        unmap_keep(x as *mut c_void, EAGER_BIG);
     }
     AS_STOP.store(1, Ordering::SeqCst);
     pthread_join(tt, core::ptr::null_mut());
