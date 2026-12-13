@@ -2943,15 +2943,19 @@ fn pidc_put(gen: u64, caller: u32, v: u32, t: u32, r: Option<u32>) {
 pub fn proc_pid_file_claim(rem: &[u8]) -> bool {
     let Some(r) = rem.strip_prefix(b"/") else { return false };
     let r = r.strip_suffix(b"/").unwrap_or(r);
-    let Some(sl) = r.iter().position(|&b| b == b'/') else { return pid_dirs_on_synth() && proc_vname_pid(r).is_some() }; // /proc/<pid> itself
+    // The directory claims (`/proc/<pid>`, `task`, `task/<tid>`) are syntactic: whether the process is alive is the mount's to
+    // answer when it builds the node (ENOENT for a dead one, as the legacy path), so the route test costs no pid resolution.
+    let Some(sl) = r.iter().position(|&b| b == b'/') else { return pid_dirs_on_synth() && proc_name_syntax(r) }; // /proc/<pid> itself
     let (v, f) = (&r[..sl], &r[sl + 1..]);
     if let Some(t) = f.strip_prefix(b"task/") {
-        let Some(sl2) = t.iter().position(|&b| b == b'/') else { return pid_dirs_on_synth() && proc_task_tid(v, t).is_some() };
+        let Some(sl2) = t.iter().position(|&b| b == b'/') else { return pid_dirs_on_synth() && proc_name_syntax(v) && proc_name_syntax(t) };
         return proc_moved_file(&t[sl2 + 1..]) && proc_task_tid(v, &t[..sl2]).is_some();
     }
-    if f == b"task" { return pid_dirs_on_synth() && proc_vname_pid(v).is_some(); }
+    if f == b"task" { return pid_dirs_on_synth() && proc_name_syntax(v); }
     proc_moved_file(f) && proc_vname_pid(v).is_some()
 }
+/// 1-9 decimal digits: the shape of a pid or tid name (what `proc_vname_pid` accepts before it resolves one).
+#[inline] fn proc_name_syntax(n: &[u8]) -> bool { !n.is_empty() && n.len() <= 9 && n.iter().all(|b| b.is_ascii_digit()) }
 
 /// The kernel tid `/proc/<vname>/task/<tname>` names: `tname` must be a live thread of the group of `vname`.
 pub fn proc_task_tid(vname: &[u8], tname: &[u8]) -> Option<u32> {
