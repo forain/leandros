@@ -211,9 +211,9 @@ impl VirtQueue {
         for i in 0..(size - 1) { (*desc.add(i as usize)).next = i + 1; }
         (*desc.add((size - 1) as usize)).next = 0xFFFF;
 
-        core::ptr::addr_of_mut!((*cfg).queue_desc).write_volatile(desc_phys as u64);
-        core::ptr::addr_of_mut!((*cfg).queue_driver).write_volatile(avail_phys as u64);
-        core::ptr::addr_of_mut!((*cfg).queue_device).write_volatile(used_phys as u64);
+        core::ptr::addr_of_mut!((*cfg).queue_desc).mmio_write(desc_phys as u64);
+        core::ptr::addr_of_mut!((*cfg).queue_driver).mmio_write(avail_phys as u64);
+        core::ptr::addr_of_mut!((*cfg).queue_device).mmio_write(used_phys as u64);
         core::ptr::addr_of_mut!((*cfg).queue_enable).mmio_write(1u16);
 
         Some(Self { size, notify_off, free_head: 0, num_free: size, last_used_idx: 0, desc, avail, used })

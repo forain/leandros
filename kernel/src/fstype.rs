@@ -109,8 +109,13 @@ pub fn get(name: &str) -> Option<TypeRef> {
 pub fn get_or_load(name: &str) -> Option<TypeRef> {
     if let Some(t) = get(name) { return Some(t); }
     let base = if name.starts_with("fuse.") { "fuse" } else { name };
-    if !crate::kmod::autoload::fs_hook(base) { return None; }
-    get(name)
+    // A concurrent rmmod can drop the module between our load and the pin (the type is unpinned until `get`
+    // succeeds): reload a few times instead of failing with ENODEV while the module is autoloadable.
+    for _ in 0..8 {
+        if !crate::kmod::autoload::fs_hook(base) { return None; }
+        if let Some(t) = get(name) { return Some(t); }
+    }
+    None
 }
 
 /// Visit every registered type (registration order).

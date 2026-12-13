@@ -2017,9 +2017,9 @@ impl VirtioGpuDevice {
             core::ptr::addr_of_mut!((*avail).flags).write_volatile(1); // VIRTQ_AVAIL_F_NO_INTERRUPT
         }
 
-        core::ptr::addr_of_mut!((*cfg).queue_desc).write_volatile(desc_phys as u64);
-        core::ptr::addr_of_mut!((*cfg).queue_driver).write_volatile(avail_phys as u64);
-        core::ptr::addr_of_mut!((*cfg).queue_device).write_volatile(used_phys as u64);
+        core::ptr::addr_of_mut!((*cfg).queue_desc).mmio_write(desc_phys as u64);
+        core::ptr::addr_of_mut!((*cfg).queue_driver).mmio_write(avail_phys as u64);
+        core::ptr::addr_of_mut!((*cfg).queue_device).mmio_write(used_phys as u64);
         core::ptr::addr_of_mut!((*cfg).queue_enable).mmio_write(1u16);
 
         Some(VirtioQueue {

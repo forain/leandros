@@ -381,9 +381,9 @@ impl VirtioKeyboardDevice {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         core::ptr::addr_of_mut!((*avail).idx).write_volatile(size);
 
-        core::ptr::addr_of_mut!((*cfg).queue_desc).write_volatile(desc_phys as u64);
-        core::ptr::addr_of_mut!((*cfg).queue_driver).write_volatile(avail_phys as u64);
-        core::ptr::addr_of_mut!((*cfg).queue_device).write_volatile(used_phys as u64);
+        core::ptr::addr_of_mut!((*cfg).queue_desc).mmio_write(desc_phys as u64);
+        core::ptr::addr_of_mut!((*cfg).queue_driver).mmio_write(avail_phys as u64);
+        core::ptr::addr_of_mut!((*cfg).queue_device).mmio_write(used_phys as u64);
         core::ptr::addr_of_mut!((*cfg).queue_enable).mmio_write(1u16);
 
         // Notify the device
@@ -588,10 +588,10 @@ unsafe fn arm_irq(d: &VirtioKeyboardDevice) {
         const NO_VECTOR: u16 = 0xFFFF;
         if tab.request(0, virtio_input_irq, slot).is_ok() {
             let cfg = d.common_cfg;
-            core::ptr::addr_of_mut!((*cfg).config_msix_vector).write_volatile(NO_VECTOR);
-            core::ptr::addr_of_mut!((*cfg).queue_select).write_volatile(0);
-            core::ptr::addr_of_mut!((*cfg).queue_msix_vector).write_volatile(0);
-            if core::ptr::addr_of!((*cfg).queue_msix_vector).read_volatile() == 0 {
+            core::ptr::addr_of_mut!((*cfg).config_msix_vector).mmio_write(NO_VECTOR);
+            core::ptr::addr_of_mut!((*cfg).queue_select).mmio_write(0);
+            core::ptr::addr_of_mut!((*cfg).queue_msix_vector).mmio_write(0);
+            if core::ptr::addr_of!((*cfg).queue_msix_vector).mmio_read() == 0 {
                 NEXT_SLOT.store(slot + 1, Relaxed);
                 IRQ_ARMED.store(true, Relaxed);
                 crate::kenv::pci::serial_debug("[INPUT] MSI-X armed\n");

@@ -190,9 +190,9 @@ impl VirtioRng {
         for p in [desc_phys, avail_phys, used_phys, buf_phys] {
             core::ptr::write_bytes(mm::phys_to_virt(p) as *mut u8, 0, 4096);
         }
-        core::ptr::addr_of_mut!((*common).queue_desc).write_volatile(desc_phys as u64);
-        core::ptr::addr_of_mut!((*common).queue_driver).write_volatile(avail_phys as u64);
-        core::ptr::addr_of_mut!((*common).queue_device).write_volatile(used_phys as u64);
+        core::ptr::addr_of_mut!((*common).queue_desc).mmio_write(desc_phys as u64);
+        core::ptr::addr_of_mut!((*common).queue_driver).mmio_write(avail_phys as u64);
+        core::ptr::addr_of_mut!((*common).queue_device).mmio_write(used_phys as u64);
         core::ptr::addr_of_mut!((*common).queue_enable).mmio_write(1u16);
 
         ds.mmio_write(VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER
