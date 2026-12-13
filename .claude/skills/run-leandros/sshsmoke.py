@@ -455,6 +455,17 @@ def errtxt(p):
     return b"".join(p.errbuf).decode(errors="replace")
 
 
+def wait_remote_fwd(p, secs=25):
+    """Block until the -R client (errwatch'd, -v) logged 'remote forward success', or it exited / timed out.
+    A -L client started earlier can race a slirp-reset connection to a half-set-up session."""
+    end = time.time() + secs
+    while time.time() < end and p.poll() is None:
+        if "remote forward success" in errtxt(p):
+            return True
+        time.sleep(0.1)
+    return "remote forward success" in errtxt(p)
+
+
 # What a refused forward looks like to the ssh client: -L gets "channel N: open failed: administratively prohibited"
 # (any other open failure, e.g. a connect failure to a missing target, is NOT a refusal), -R gets "remote port forwarding failed".
 L_REFUSED = re.compile(r"administratively prohibited")
@@ -562,6 +573,7 @@ def forwarding(ssh, user, pw, tmp):
     rp = free_port() % 1000 + 17100
     # -v on both clients: a failure shows where the data stopped (forwarded-tcpip open, echo connect, -L channel)
     p1 = errwatch(fwd_client(ssh, user, "-R", f"127.0.0.1:{rp}:127.0.0.1:{echo_port}", "-v"))
+    wait_remote_fwd(p1)
     lp2 = free_port()
     p2 = errwatch(fwd_client(ssh, user, "-L", f"{lp2}:127.0.0.1:{rp}", "-v"))
     got = tcp_exchange(lp2, payload=b"ping-R\n", want=b"ping-R")
@@ -635,7 +647,8 @@ def forwarding(ssh, user, pw, tmp):
         rc = None
     stop(p)
     step("fwd_permitlisten_refused", rc not in (None, 0), f"rc={rc}")
-    p = fwd_client(ssh, user, "-R", f"127.0.0.1:{rp}:127.0.0.1:{echo_port}")
+    p = errwatch(fwd_client(ssh, user, "-R", f"127.0.0.1:{rp}:127.0.0.1:{echo_port}", "-v"))
+    wait_remote_fwd(p)
     lp2 = free_port()
     p2 = fwd_client(ssh, user, "-L", f"{lp2}:127.0.0.1:{rp}")
     got = tcp_exchange(lp2, payload=b"ping-P\n", want=b"ping-P")
@@ -1728,8 +1741,7 @@ def privsep_isolation(ssh, user, pw):
     # Post-auth: the network process stays uid 22; a root monitor (not the listener) is its parent.
     pid, fd = pty.fork()
     if pid == 0:
-        opts = ["LogLevel=DEBUG1" if o == "LogLevel=ERROR" else o for o in ssh.pw_opts()]
-        os.execvpe("ssh", ["ssh", *opts, "-E", f"/tmp/sshdie-B-{os.getppid()}.log", "-tt", "-p", str(ssh.port), f"{user}@{ssh.host}", "cat"], ssh.env(pw))
+        os.execvpe("ssh", ["ssh", *ssh.pw_opts(), "-tt", "-p", str(ssh.port), f"{user}@{ssh.host}", "cat"], ssh.env(pw))
     try:
         time.sleep(4)
         d = sshd_detail(ssh, user, pw)
@@ -1971,7 +1983,9 @@ def privsep_crash(ssh, user, pw):
     """Crash isolation: a SEGV in one connection's process must not take the listener or other sessions down."""
     pid, fd = pty.fork()
     if pid == 0:
-        os.execvpe("ssh", ["ssh", *ssh.pw_opts(), "-tt", "-p", str(ssh.port), f"{user}@{ssh.host}", "cat"], ssh.env(pw))
+        opts = ["LogLevel=DEBUG1" if o == "LogLevel=ERROR" else o for o in ssh.pw_opts()]
+        os.execvpe("ssh", ["ssh", *opts, "-E", f"/tmp/sshdie-B-{os.getppid()}.log", "-tt", "-p", str(ssh.port), f"{user}@{ssh.host}",
+                           "stty -echo; echo B-READY; cat"], ssh.env(pw))
 
     b_log = []  # everything the B client printed, with timestamps (its stderr lands on the pty)
     t_start = time.time()
@@ -2003,6 +2017,16 @@ def privsep_crash(ssh, user, pw):
         return want.encode() in got
 
     try:
+        # B must be a live remote session before the victim is picked: wait for the remote's
+        # own marker (the host pty's cooked-mode echo of our input proves nothing).
+        b_ready = say("", "B-READY", 20)
+        if not b_ready:
+            try:
+                bl = open(f"/tmp/sshdie-B-{os.getpid()}.log", "rb").read()[-2500:]
+            except OSError as e:
+                bl = repr(e).encode()
+            step("privsep_crash_isolated", False, f"session B never became ready: out={b''.join(b_log)[-300:]!r} -E log={bl!r}")
+            return
         b_ok = say("hello-b", "hello-b", 20)
         before = sshd_procs(ssh, user, pw)
         lpid = listener_pid(before)

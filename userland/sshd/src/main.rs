@@ -466,6 +466,12 @@ static LOG: OnceLock<Mutex<Box<dyn Write + Send>>> = OnceLock::new();
 /// per-connection pipe instead of the root log file.
 pub static CHILD_LOG_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
+/// Debug-level log: only when `SSHD_DEBUG=1` is in the environment.
+pub fn dlog(msg: &str) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("SSHD_DEBUG").map(|v| v == "1").unwrap_or(false)) { log(msg); }
+}
+
 pub fn log(msg: &str) {
     let lfd = CHILD_LOG_FD.load(std::sync::atomic::Ordering::Relaxed);
     if lfd >= 0 {
@@ -693,7 +699,7 @@ async fn spawn_child(stream: tokio::net::TcpStream, peer: SocketAddr, grace: u64
     let Some((exe, args, to_stderr)) = CHILD_CMD.get() else { return };
     let std_stream = match stream.into_std() {
         Ok(s) => s,
-        Err(e) => { log(&format!("{peer}: DIAG into_std failed: {e}")); return; }
+        Err(e) => { log(&format!("{peer}: cannot hand over accepted socket (into_std): {e}")); return; }
     };
     let _ = std_stream.set_nonblocking(false);
     let mut sv = [0i32; 2];
@@ -730,7 +736,7 @@ async fn spawn_child(stream: tokio::net::TcpStream, peer: SocketAddr, grace: u64
     drop(std_stream);
     drop(theirs);
     let mut child = match spawned {
-        Ok(c) => { log(&format!("{peer}: DIAG spawned pid={:?}", c.id())); c }
+        Ok(c) => { dlog(&format!("{peer}: spawned pid={:?}", c.id())); c }
         Err(e) => {
             log(&format!("{peer}: cannot start {exe}: {e}"));
             return;
@@ -767,7 +773,7 @@ async fn spawn_child(stream: tokio::net::TcpStream, peer: SocketAddr, grace: u64
                     if !st.success() {
                         log(&format!("{peer}: connection process ended abnormally: {st}"));
                     } else {
-                        log(&format!("{peer}: DIAG connection process exited 0"));
+                        dlog(&format!("{peer}: connection process exited 0"));
                     }
                 }
                 break;
@@ -820,7 +826,7 @@ async fn serve(cfg: Config, fp: String) {
             loop {
                 match l.accept().await {
                     Ok((stream, peer)) => {
-                        log(&format!("{peer}: DIAG accepted fd={} unauth={}", std::os::fd::AsRawFd::as_raw_fd(&stream), UNAUTH.load(std::sync::atomic::Ordering::Relaxed)));
+                        dlog(&format!("{peer}: accepted fd={} unauth={}", std::os::fd::AsRawFd::as_raw_fd(&stream), UNAUTH.load(std::sync::atomic::Ordering::Relaxed)));
                         let Some(slot) = admit(cfg.max_startups) else {
                             log(&format!("{peer}: dropping connection (MaxStartups)"));
                             continue;

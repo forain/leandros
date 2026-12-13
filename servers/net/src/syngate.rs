@@ -232,16 +232,29 @@ impl<'d, D: Frames> smoltcp::phy::Device for SynGate<'d, D> {
 }
 
 
-/// TEMPORARY (lane sshdie): catch a connection to port 22 that never reaches accept().
+/// Port-22 SYN/RST trace, off unless `net.syndiag=1` on the kernel command line.
 pub(crate) mod diag {
     use alloc::vec::Vec;
     static SYNS: spin::Mutex<Vec<u16>> = spin::Mutex::new(Vec::new());
+    static ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    pub(crate) fn enabled() -> bool { ON.load(core::sync::atomic::Ordering::Relaxed) }
+    /// Called once from the net knob reader.
+    pub(crate) fn init(on: bool) {
+        ON.store(on, core::sync::atomic::Ordering::Relaxed);
+        if on { smoltcp::socket::tcp::SYN_SYNC_HOOK.store(sync_hook as fn(&smoltcp::socket::tcp::SynSyncInfo) as usize, core::sync::atomic::Ordering::Relaxed); }
+    }
+    fn sync_hook(i: &smoltcp::socket::tcp::SynSyncInfo) {
+        let kind = if i.seq_delta > 0 { "NEW-INCARNATION" } else { "in-window/retransmit" };
+        out(&alloc::format!("[SYNDIAG] SYN on synchronized {:?} {}<-{} {} seq_delta={} age_ms={} idle_ms={} unread={}\n", i.state, i.lport, i.rport, kind, i.seq_delta, i.age_ms, i.idle_ms, i.unread));
+    }
     pub(crate) fn out(m: &str) {
+        if !enabled() { return; }
         extern "C" { fn arch_serial_putc(c: u8); }
         for &b in m.as_bytes() { unsafe { arch_serial_putc(b); } }
     }
     /// IPv4 TCP segments to or from port 22: SYNs are remembered, RSTs printed.
     pub(crate) fn rx(f: &[u8], held: bool) {
+        if !enabled() { return; }
         const ETH: usize = 14;
         if f.len() < ETH + 20 || f[12] != 0x08 || f[13] != 0x00 || f[ETH + 9] != 6 { return; }
         let t = ETH + ((f[ETH] & 0x0f) as usize) * 4;
@@ -250,13 +263,14 @@ pub(crate) mod diag {
         let dp = u16::from_be_bytes([f[t + 2], f[t + 3]]);
         if dp != 22 && sp != 22 { return; }
         let fl = f[t + 13];
-        if fl & 0x16 == 0x02 && dp == 22 { SYNS.lock().push(sp); if held { out(&alloc::format!("[SYNDIAG] held SYN {}->22\n", sp)); } }
+        if fl & 0x16 == 0x02 && dp == 22 { SYNS.lock().push(sp); out(&alloc::format!("[SYNDIAG] first-or-any SYN {}->22 t={}\n", sp, sched::monotonic_ns() / 1_000_000)); if held { out(&alloc::format!("[SYNDIAG] held SYN {}->22\n", sp)); } }
         if fl & 0x04 != 0 {
             out(&alloc::format!("[SYNDIAG] rx RST {}->{} flags={:#x} t={}\n", sp, dp, fl, sched::monotonic_ns() / 1_000_000));
         }
     }
     /// After a poll: every SYN seen for port 22 must have exactly one handshake socket.
     pub(crate) fn check(set: &smoltcp::iface::SocketSet<'static>) {
+        if !enabled() { return; }
         let v = core::mem::take(&mut *SYNS.lock());
         for sp in v {
             let mut st: Vec<smoltcp::socket::tcp::State> = Vec::new();

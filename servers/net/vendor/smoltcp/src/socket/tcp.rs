@@ -6,7 +6,13 @@ use core::fmt::Display;
 #[cfg(feature = "async")]
 use core::task::Waker;
 use core::{cmp, fmt, mem};
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicUsize, AtomicU32, AtomicU64, AtomicU8, Ordering as AtomicOrdering};
+
+/// LEANDROS (net.syndiag): when non-zero, a `fn(&SynSyncInfo)` called for every SYN that hits a
+/// synchronized socket (diagnostics only; zero cost while unset).
+pub static SYN_SYNC_HOOK: AtomicUsize = AtomicUsize::new(0);
+#[derive(Debug, Clone, Copy)]
+pub struct SynSyncInfo { pub state: State, pub lport: u16, pub rport: u16, pub seq_delta: i32, pub age_ms: i64, pub idle_ms: i64, pub unread: usize }
 
 /// LEANDROS: loss-recovery counters over all sockets (for /proc/net/nic):
 /// fast retransmits, RTO retransmits (go-back-N), NewReno partial-ACK
@@ -742,6 +748,9 @@ pub struct Socket<'a> {
     /// The last acknowledgement number sent.
     /// I.e. in an idle socket, remote_seq_no+rx_buffer.len().
     remote_last_ack: Option<TcpSeqNumber>,
+    /// LEANDROS (net.syndiag): first / latest segment time (ms), 0 = none.
+    diag_born_ms: i64,
+    diag_last_ms: i64,
     /// The last window length sent.
     remote_last_win: u16,
     /// The sending window scaling factor advertised to remotes which support RFC 1323.
@@ -844,6 +853,8 @@ impl<'a> Socket<'a> {
             remote_seq_no: TcpSeqNumber::default(),
             remote_last_seq: TcpSeqNumber::default(),
             remote_last_ack: None,
+            diag_born_ms: 0,
+            diag_last_ms: 0,
             remote_last_win: 0,
             remote_win_len: 0,
             remote_win_shift: rx_cap_log2.saturating_sub(16) as u8,
@@ -1198,6 +1209,8 @@ impl<'a> Socket<'a> {
         self.remote_seq_no = TcpSeqNumber::default();
         self.remote_last_seq = TcpSeqNumber::default();
         self.remote_last_ack = None;
+        self.diag_born_ms = 0;
+        self.diag_last_ms = 0;
         self.remote_last_win = 0;
         self.remote_win_len = 0;
         self.remote_win_scale = None;
@@ -2009,6 +2022,18 @@ impl<'a> Socket<'a> {
         repr: &TcpRepr,
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
         debug_assert!(self.accepts(cx, ip_repr, repr));
+        let diag_hook = SYN_SYNC_HOOK.load(AtomicOrdering::Relaxed);
+        let diag_now = cx.now().total_millis();
+        if diag_hook != 0 {
+            if self.diag_born_ms == 0 { self.diag_born_ms = diag_now.max(1); }
+            if repr.control == TcpControl::Syn && repr.ack_number.is_none() && self.state != State::Listen && self.state != State::SynReceived {
+                let rcv_nxt = self.remote_seq_no + self.rx_buffer.len();
+                let hook: fn(&SynSyncInfo) = unsafe { core::mem::transmute(diag_hook) };
+                hook(&SynSyncInfo { state: self.state, lport: self.tuple.map(|t| t.local.port).unwrap_or(0), rport: self.tuple.map(|t| t.remote.port).unwrap_or(0),
+                    seq_delta: (repr.seq_number - rcv_nxt) as i32, age_ms: diag_now - self.diag_born_ms, idle_ms: diag_now - self.diag_last_ms, unread: self.rx_buffer.len() });
+            }
+            self.diag_last_ms = diag_now;
+        }
 
         // LEANDROS (loplace): a placed segment's payload lives in the sender's transmit
         // ring (pinned and generation-checked by the interface), not in the frame.
