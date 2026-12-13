@@ -635,9 +635,12 @@ impl SdhciDevice {
     unsafe fn do_io_multi(&self, is_write: bool, sector: u64, count: usize, buf: *mut u8) -> bool {
         if DMA_ON.load(Ordering::Relaxed) && DMA_READY.load(Ordering::Acquire)
             && count * SECTOR_SIZE <= BOUNCE_BYTES
-            && !KEXEC_QUIET.load(Ordering::Acquire)
-            && !DMA_BUSY.swap(true, Ordering::Acquire)
+            && !DMA_BUSY.swap(true, Ordering::SeqCst)
         {
+            if KEXEC_QUIET.load(Ordering::SeqCst) {
+                DMA_BUSY.store(false, Ordering::SeqCst);
+                return self.do_io_multi_pio(is_write, sector, count, buf);
+            }
             let ok = self.do_io_multi_dma(is_write, sector, count, buf);
             DMA_BUSY.store(false, Ordering::Release);
             if ok { return true; }
@@ -2713,10 +2716,21 @@ static KEXEC_QUIET: AtomicBool = AtomicBool::new(false);
 /// the reset bits never self-cleared or the DAT line is still busy.
 fn kexec_shutdown() -> bool {
     KEXEC_QUIET.store(true, Ordering::SeqCst);
+    // Take HOST (bounded spin) and leak the guard: the reset below can then
+    // never fire under another CPU's in-flight command.
+    let mut host = None;
+    for _ in 0..20_000_000u32 {
+        if let Some(g) = HOST.try_lock_nowait() { host = Some(g); break; }
+        core::hint::spin_loop();
+    }
+    match host {
+        Some(g) => core::mem::forget(g),
+        None => return false, // HOST never freed: the hook reports FAILED
+    }
     let d = SdhciDevice { base: mm::phys_to_virt(SDHCI_BASE), high_capacity: false, partition_offset: 0, limit_blocks: 0, boot_fat: false };
     unsafe {
         for _ in 0..2_000_000u32 {
-            if !DMA_BUSY.load(Ordering::Acquire) { break; }
+            if !DMA_BUSY.load(Ordering::SeqCst) { break; }
             let _ = d.r32(REG_PRESENT_STATE);
         }
         d.w16(REG_NORMAL_SIGNAL_ENABLE, 0);
