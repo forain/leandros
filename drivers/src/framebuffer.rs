@@ -1966,7 +1966,7 @@ pub fn fb_flush() {
             FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
             return;
         }
-        if let Some(mut gpu) = crate::vgpu::lock_held() {
+        if let Some(mut gpu) = crate::vgpu::lock_held().dev() {
             gpu.flush(1, x as u32, y as u32, w as u32, h as u32);
         }
     }
@@ -2058,7 +2058,7 @@ pub extern "C" fn fb_dev_written(offset: usize, len: usize) {
         (fb.width, y0, y1 - y0)
     };
     publish_pixels();
-    if let Some(mut gpu) = crate::vgpu::lock_held() {
+    if let Some(mut gpu) = crate::vgpu::lock_held().dev() {
         gpu.flush(1, 0, rect.1 as u32, rect.0 as u32, rect.2 as u32);
     }
 }

@@ -1,50 +1,37 @@
 //! `drivers::vgpu`: the one path through which the kernel reaches the
 //! virtio-gpu driver (modsplit-vg VG1a). With VIRTIO_GPU=y every item here is
 //! `#[inline(always)]` forwarding to `virtio_gpu`, so the generated code is the
-//! one the call sites had before; the guards are `repr(transparent)` newtypes.
+//! one the call sites had before; the guards are transparent wrappers.
 //! No ops table yet. Lock sites keep their bodies; only the held type changes.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::virtio_gpu::{self as vg, GpuGuard, GpuLocked, GpuSync, VirtioGpuDevice};
+use crate::virtio_gpu::{self as vg, GpuGuard, GpuSync, VirtioGpuDevice};
 pub use crate::vgpu_abi::*;
 
 /// `lock_gpu()`: the lock is dropped across host round trips.
-#[repr(transparent)]
-pub struct SyncGuard(GpuLocked);
+pub use crate::virtio_gpu::GpuLocked as SyncGuard;
 
-/// `VIRTIO_GPU.lock()`: held across waits. Only constructed with a device present.
+/// `VIRTIO_GPU.lock()`: held across waits. May hold no device.
 #[repr(transparent)]
 pub struct HeldGuard(GpuGuard);
 
-#[inline(always)]
-#[track_caller]
-pub fn lock_sync() -> Option<SyncGuard> {
-    // `SyncGuard` is `repr(transparent)` over `GpuLocked`: reinterpret the
-    // returned Option in place (`.map` copied the 48-byte guard).
-    unsafe { core::mem::transmute::<Option<GpuLocked>, Option<SyncGuard>>(vg::lock_gpu()) }
-}
+/// The device behind a `HeldGuard`.
+#[repr(transparent)]
+pub struct HeldDev<'a>(&'a mut VirtioGpuDevice);
 
 #[inline(always)]
 #[track_caller]
-pub fn lock_held() -> Option<HeldGuard> {
-    let g = vg::VIRTIO_GPU.lock();
-    if g.is_none() { return None; }
-    Some(HeldGuard(g))
-}
+pub fn lock_sync() -> Option<SyncGuard> { vg::lock_gpu() }
+
+#[inline(always)]
+#[track_caller]
+pub fn lock_held() -> HeldGuard { HeldGuard(vg::VIRTIO_GPU.lock()) }
 
 impl HeldGuard {
     #[inline(always)]
-    fn d(&mut self) -> &mut VirtioGpuDevice {
-        // Constructed only when the device is present, and nothing takes it
-        // while the lock is held.
-        match self.0.as_mut() { Some(d) => d, None => unsafe { core::hint::unreachable_unchecked() } }
-    }
-    #[inline(always)]
-    fn r(&self) -> &VirtioGpuDevice {
-        match self.0.as_ref() { Some(d) => d, None => unsafe { core::hint::unreachable_unchecked() } }
-    }
+    pub fn dev(&mut self) -> Option<HeldDev<'_>> { self.0.as_mut().map(HeldDev) }
 }
 
 /// Methods that are inherent on the device (guard deref reaches them).
@@ -52,11 +39,11 @@ macro_rules! dev_methods {
     ($( fn $name:ident(&mut self $(, $a:ident : $t:ty)*) -> $r:ty; )*) => {
         impl SyncGuard { $(
             #[inline(always)]
-            pub fn $name(&mut self $(, $a: $t)*) -> $r { (*self.0).$name($($a),*) }
+            pub fn $name(&mut self $(, $a: $t)*) -> $r { (**self).$name($($a),*) }
         )* }
-        impl HeldGuard { $(
+        impl HeldDev<'_> { $(
             #[inline(always)]
-            pub fn $name(&mut self $(, $a: $t)*) -> $r { self.d().$name($($a),*) }
+            pub fn $name(&mut self $(, $a: $t)*) -> $r { self.0.$name($($a),*) }
         )* }
     };
 }
@@ -64,11 +51,11 @@ macro_rules! dev_ref_methods {
     ($( fn $name:ident(&self $(, $a:ident : $t:ty)*) -> $r:ty; )*) => {
         impl SyncGuard { $(
             #[inline(always)]
-            pub fn $name(&self $(, $a: $t)*) -> $r { (*self.0).$name($($a),*) }
+            pub fn $name(&self $(, $a: $t)*) -> $r { (**self).$name($($a),*) }
         )* }
-        impl HeldGuard { $(
+        impl HeldDev<'_> { $(
             #[inline(always)]
-            pub fn $name(&self $(, $a: $t)*) -> $r { self.r().$name($($a),*) }
+            pub fn $name(&self $(, $a: $t)*) -> $r { self.0.$name($($a),*) }
         )* }
     };
 }
@@ -105,11 +92,11 @@ macro_rules! sync_methods {
     ($( fn $name:ident(&mut self $(, $a:ident : $t:ty)*) -> $r:ty; )*) => {
         impl SyncGuard { $(
             #[inline(always)]
-            pub fn $name(&mut self $(, $a: $t)*) -> $r { GpuSync::$name(&mut self.0 $(, $a)*) }
+            pub fn $name(&mut self $(, $a: $t)*) -> $r { GpuSync::$name(&mut **self $(, $a)*) }
         )* }
-        impl HeldGuard { $(
+        impl HeldDev<'_> { $(
             #[inline(always)]
-            pub fn $name(&mut self $(, $a: $t)*) -> $r { GpuSync::$name(self.d() $(, $a)*) }
+            pub fn $name(&mut self $(, $a: $t)*) -> $r { GpuSync::$name(&mut *self.0 $(, $a)*) }
         )* }
     };
 }
