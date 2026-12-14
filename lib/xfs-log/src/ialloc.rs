@@ -435,6 +435,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             if be32(ip, 16) != 0 || be32(ip, DI_NEXT_UNLINKED) != NULLAGINO {
                 return Err(LogError::Corrupt("ifree: inode is linked or on an unlinked list"));
             }
+            if be64(ip, 64) != 0 {
+                return Err(LogError::Corrupt("ifree: inode still owns blocks"));
+            }
             fill_free_inode(ip, &sb);
         }
         self.xl.log_inode(self.tp, ino)?;

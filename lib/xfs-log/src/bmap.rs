@@ -679,6 +679,35 @@ pub fn unmap_range<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mu
     Ok(removed)
 }
 
+/// Free every block of the attribute fork of `ino` (extents format): each block's buffer is invalidated
+/// (leaf, node and remote value blocks are metadata) and its extent freed through `d` with the
+/// attribute-fork owner flag, di_nblocks drops, and the fork is removed from the inode (forkoff 0,
+/// no extents), as xfs_attr_inactive does. The AGs must be locked (`lock_fork_ags`).
+pub fn free_attr_fork<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, exts: &[Ext]) -> Result<()> {
+    let sb = a.xl.sb.clone();
+    let bb = (sb.blocksize / 512) as u32;
+    let mut freed = 0u64;
+    for e in exts {
+        for i in 0..e.len as u64 {
+            a.xl.buf_inval(a.tp, sb.fsb_daddr(e.fsb + i), bb, BLFT_ATTR_LEAF)?;
+        }
+        a.free_extent(d, ext_of(a, e.fsb, e.len), Owner::File { ino, off: e.off, flags: RMAP_ATTR_FORK })?;
+        freed += e.len as u64;
+    }
+    let nr64 = be64(a.xl.inode_view(ino)?.as_slice(), 120) & DIFLAG2_NREXT64 != 0;
+    let ip = a.xl.inode_mut(a.tp, ino)?;
+    let nb = be64(ip, 64);
+    if nb < freed {
+        return Err(LogError::Corrupt("attr fork: more blocks than di_nblocks"));
+    }
+    ip[64..72].copy_from_slice(&(nb - freed).to_be_bytes());
+    if nr64 { ip[76..80].fill(0) } else { ip[80..82].fill(0) }
+    ip[82] = 0;
+    ip[83] = 2; // FMT_EXTENTS
+    a.xl.log_inode(a.tp, ino)?;
+    Ok(())
+}
+
 /// Change the unwritten state of the mapped part of [off, off + len): the fork and the rmap
 /// records (flag) in this transaction. Returns whether anything changed.
 pub fn convert_range<D: LogDev>(a: &mut Alloc<D>, ino: u64, fk: &mut Fork, off: u64, len: u64, to_unw: bool) -> Result<bool> {
