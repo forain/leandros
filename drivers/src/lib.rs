@@ -139,7 +139,14 @@ pub mod sync_file;
 pub mod sync_file_core;
 pub mod virtio;
 pub mod vgpu_abi;
+pub mod vgpu_shared;
+/// Facade: direct forwards with CONFIG_VIRTIO_GPU=y, ops-table forwards otherwise.
+#[cfg(feature = "virtio-gpu")]
 pub mod vgpu;
+#[cfg(not(feature = "virtio-gpu"))]
+#[path = "vgpu_ops.rs"]
+pub mod vgpu;
+#[cfg(feature = "virtio-gpu")]
 pub mod virtio_gpu;
 #[cfg(feature = "drv-virtio-blk")]
 pub mod virtio_blk;

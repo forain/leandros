@@ -19,7 +19,7 @@ config VIRTIO_NET
 	default y
 
 config VIRTIO_GPU
-	bool "virtio-gpu"
+	tristate "virtio-gpu"
 	depends on DRM
 	default y
 

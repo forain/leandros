@@ -581,12 +581,10 @@ fn ctrlq_dead() -> bool {
 /// Fence id of the most recent present (`send_present_async`), 0 before the
 /// first. Written under `VIRTIO_GPU`; read by the DRM layer right after the
 /// present it just issued, on the same task, so it names that present.
-pub static LAST_PRESENT_FENCE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// All fence ids `<= GPU_FENCE_FLOOR` have retired. Lock-free mirror of
 /// `VirtioGpuDevice::fence_floor` for the DRM layer's out-fence service, which
 /// runs from the tick and must not take `VIRTIO_GPU`.
-pub static GPU_FENCE_FLOOR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Number of fence timelines: 0 = legacy global, 1..FENCE_TLS = per context id
 /// (`ctx_id < CTX_ID_POOL`). A fence id is `tl << FENCE_TL_SHIFT | seq`; the
@@ -612,7 +610,6 @@ const FENCE_SEQ_MASK: u64 = (1u64 << FENCE_TL_SHIFT) - 1;
 static TL_FLOOR: [core::sync::atomic::AtomicU64; FENCE_TLS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; FENCE_TLS];
 /// Bumped on every floor movement of any timeline (syncobj wake hash).
-pub static FENCE_FLOOR_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Fenced submissions on a per-context timeline (stats).
 static TL_FENCES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -787,7 +784,6 @@ pub const CTX_ID_POOL: u32 = 320;
 
 /// A reap retired at least one fence and the DRM layer has not been told yet.
 /// Set under `VIRTIO_GPU` (any context), consumed by `ctrlq_tick`.
-pub(crate) static FENCE_EVENT_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 // ── Fence completion-path telemetry (lane venusae, design venusasync part A) ──
 //
@@ -872,7 +868,7 @@ static HOL_LAT: LatHist = LatHist::new();
 #[inline]
 fn task_reap_event() {
     TASK_REAP_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    FENCE_EVENT_PENDING.store(true, core::sync::atomic::Ordering::Release);
+    crate::kenv::vgpu_shared().fence_event_pending.store(true, core::sync::atomic::Ordering::Release);
 }
 
 /// Fence-hold test knob. `mode` 1: park every retirement (up to 64); 3: park
@@ -898,7 +894,7 @@ pub fn fence_hold_set(mode: u32) {
         }
         2 => {
             if let Some(gpu) = VIRTIO_GPU.lock().as_mut() { gpu.hold_release_newer(); }
-            FENCE_EVENT_PENDING.store(true, Release);
+            crate::kenv::vgpu_shared().fence_event_pending.store(true, Release);
         }
         _ => {
             FENCE_HOLD_DROP.store(false, Relaxed);
@@ -906,7 +902,7 @@ pub fn fence_hold_set(mode: u32) {
             FENCE_HOLD_SILENT.store(false, Relaxed);
             FENCE_HOLD_UNTIL_US.store(0, Release);
             if let Some(gpu) = VIRTIO_GPU.lock().as_mut() { gpu.hold_release(); }
-            FENCE_EVENT_PENDING.store(true, Release);
+            crate::kenv::vgpu_shared().fence_event_pending.store(true, Release);
         }
     }
 }
@@ -1089,10 +1085,10 @@ fn ctrlq_tick_once() -> bool {
         reaped = true;
         CTRLQ_IRQ_DEFERRED.store(false, core::sync::atomic::Ordering::SeqCst);
         if let Some(gpu) = g.as_mut() {
-            if gpu.ctrlq_reap(false) { FENCE_EVENT_PENDING.store(true, Release); }
-            if gpu.hold_poll(crate::kenv::sched::monotonic_us()) { FENCE_EVENT_PENDING.store(true, Release); }
+            if gpu.ctrlq_reap(false) { crate::kenv::vgpu_shared().fence_event_pending.store(true, Release); }
+            if gpu.hold_poll(crate::kenv::sched::monotonic_us()) { crate::kenv::vgpu_shared().fence_event_pending.store(true, Release); }
             if gpu.fence_watchdog(crate::kenv::sched::monotonic_us()) > 0 {
-                FENCE_EVENT_PENDING.store(true, Release);
+                crate::kenv::vgpu_shared().fence_event_pending.store(true, Release);
             }
         }
     }
@@ -1112,7 +1108,7 @@ fn ctrlq_drain() {
             CTRLQ_UNLOCK_DRAINS.fetch_add(1, Relaxed);
             if !ctrlq_tick_once() { return; }
         } else {
-            if FENCE_EVENT_PENDING.load(Relaxed) {
+            if crate::kenv::vgpu_shared().fence_event_pending.load(Relaxed) {
                 CTRLQ_UNLOCK_DRAINS.fetch_add(1, Relaxed);
                 fence_event_run();
             }
@@ -1130,14 +1126,14 @@ pub fn ctrlq_tick() -> bool {
 /// Pay a pending fence notification (the DRM layer's hook). No device lock.
 fn fence_event_run() {
     use core::sync::atomic::Ordering::{AcqRel, Acquire, Release};
-    if FENCE_EVENT_PENDING.swap(false, AcqRel) {
+    if crate::kenv::vgpu_shared().fence_event_pending.swap(false, AcqRel) {
         let p = FENCE_EVENT_HOOK.load(Acquire);
         if p != 0 {
             // SAFETY: only ever written by `set_fence_event_hook` from a `fn() -> bool`.
             let f: fn() -> bool = unsafe { core::mem::transmute::<usize, fn() -> bool>(p) };
             let t0 = FIRST_RETIRE_US.load(core::sync::atomic::Ordering::Relaxed);
             let t1 = crate::kenv::sched::monotonic_us();
-            if !f() { FENCE_EVENT_PENDING.store(true, Release); }
+            if !f() { crate::kenv::vgpu_shared().fence_event_pending.store(true, Release); }
             else if t0 != 0 && FIRST_RETIRE_US.compare_exchange(t0, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok() {
                 HOOK_LAT.record(t1.saturating_sub(t0));
             }
@@ -2118,8 +2114,8 @@ impl VirtioGpuDevice {
             // The retirement is lost instead (the watchdog reports a hang).
             FENCE_AHEAD_DROPPED.fetch_add(1, Relaxed);
         }
-        GPU_FENCE_FLOOR.store(TL_FLOOR[0].load(Relaxed), Release);
-        FENCE_FLOOR_EPOCH.fetch_add(1, Release);
+        crate::kenv::vgpu_shared().gpu_fence_floor.store(TL_FLOOR[0].load(Relaxed), Release);
+        crate::kenv::vgpu_shared().fence_floor_epoch.fetch_add(1, Release);
         let _ = FIRST_RETIRE_US.compare_exchange(0, now.max(1), Relaxed, Relaxed);
     }
 
@@ -2191,7 +2187,7 @@ impl VirtioGpuDevice {
         if e.fence_id != 0 {
             self.fence_retire_host(e.fence_id);
             host_fence_answered(e.fence_id);
-            FENCE_EVENT_PENDING.store(true, core::sync::atomic::Ordering::Release);
+            crate::kenv::vgpu_shared().fence_event_pending.store(true, core::sync::atomic::Ordering::Release);
         }
         self.note_reclaimed(&e);
         if let Some(q) = self.queues[0].as_mut() { unsafe { q.free_chain(head as u16); } }
@@ -2785,7 +2781,7 @@ impl VirtioGpuDevice {
     /// than on the next tick.
     fn send_present_async(&mut self, cmd_data: &[u8]) -> bool {
         match self.submit_async(cmd_data, None, true) {
-            Ok(f) => { LAST_PRESENT_FENCE.store(f, core::sync::atomic::Ordering::Release); true }
+            Ok(f) => { crate::kenv::vgpu_shared().last_present_fence.store(f, core::sync::atomic::Ordering::Release); true }
             Err(()) => false,
         }
     }

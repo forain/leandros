@@ -828,3 +828,18 @@ impl<'a, T> DerefMut for TrackedGuard<'a, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T { &mut self.guard }
 }
+
+/// Lock accounting for a lock whose mutex lives outside this crate (the virtio-gpu module, which takes
+/// `L_VIRTIO_GPU` itself): acquisition, contention and release feed the same counters and holder line
+/// `TrackedMutex` keeps.
+pub fn ext_acquired(id: u8) {
+    let c = me();
+    ACQ[c][id as usize].fetch_add(1, Ordering::Relaxed);
+    LL[id as usize].holder.store(c as u8 + 1, Ordering::Relaxed);
+}
+pub fn ext_contended(id: u8, wait_ns: u64) {
+    let c = me();
+    CONT[c][id as usize].fetch_add(1, Ordering::Relaxed);
+    CONT_NS[c][id as usize].fetch_add(wait_ns, Ordering::Relaxed);
+}
+pub fn ext_released(id: u8) { LL[id as usize].holder.store(0, Ordering::Relaxed); }

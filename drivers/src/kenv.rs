@@ -7,6 +7,9 @@ pub use crate::irq;
 pub use crate::netdev;
 pub use crate::firmware;
 pub use crate::DriverError;
+/// The four hot virtio-gpu atomics (kernel-owned; the module build gets the pointer from `kapi_vgpu_register`).
+#[inline(always)]
+pub fn vgpu_shared() -> &'static crate::vgpu_abi::VgShared { &crate::vgpu_shared::SHARED }
 /// True in the loadable-module build (its `kenv` sets it).
 pub const IN_KMOD: bool = false;
 
