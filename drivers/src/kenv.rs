@@ -78,6 +78,7 @@ pub mod input {
     pub fn set_device_caps(node: u32, rel: &[u8], key: &[u8]) { ::evdev_server::set_device_caps(node, rel, key) }
     pub fn set_device_props(node: u32, props: &[u8], ff: &[u8]) { ::evdev_server::set_device_props(node, props, ff) }
     pub fn register_stats_hook(f: fn(&mut dyn core::fmt::Write)) { ::tty_server::vt::register_stats_hook(f) }
+    pub fn last_push_us() -> u64 { ::evdev_server::last_push_us() }
     pub fn vt_handoff_stats() -> (u64, u64) { crate::drm_device_interface::vt_handoff_stats() }
 }
 
@@ -109,12 +110,18 @@ pub use crate::kdiag::{emit, emit_logonly, now_ns, delay_us};
 
 /// DRM device-interface seam (fences, sync objects, ext events, offsets, stats).
 pub mod drm {
+    pub use crate::drm_device_interface::{DRM_STATS, v3d_va_stats_text};
     pub use crate::drm_device_interface::{
         ext_event_complete, ext_event_stats, ext_present_stats, gpu_fence_irq_hint, proc_prime,
         syncobj_create, syncobj_exists, syncobj_in_fences, syncobj_install, wait_fences,
     };
     pub use crate::drm_vblank::vblank_handle;
     pub use crate::drm_offset::{offset_for, release as offset_release};
+}
+
+/// Boot framebuffer seam (the virtio-gpu console takes over the firmware FB).
+pub mod fb {
+    pub use crate::framebuffer::{get_hardware_fb_info, init_kernel_fb, set_boot_framebuffer};
 }
 
 /// KMS backend registration seam.

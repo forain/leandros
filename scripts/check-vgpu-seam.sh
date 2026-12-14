@@ -17,6 +17,10 @@ exp_held() { case "$1" in
   drivers/src/drm_device_interface.rs) echo 10;; drivers/src/drm/device.rs) echo 2;;
   drivers/src/framebuffer.rs) echo 2;; kernel/src/ktest.rs) echo 1;; *) echo 0;; esac; }
 rc=0
+# VG1c: the driver reaches kernel services only through crate::kenv (driver-local crate::vgpu_abi / edid_len / virtio are fine)
+DRV=drivers/src/virtio_gpu.rs
+badk=$(grep -nE '(^|[^[:alnum:]_:])(mm|sched|evdev_server|kernel|boot|tty_server)::|(^|[^[:alnum:]_])crate::(pci|irq|snd|drm_device_interface|framebuffer|netdev|firmware|kdiag)\b|^use mm;' $DRV | grep -vE '^[0-9]+:[[:space:]]*//' || true)
+if [ -n "$badk" ]; then echo "seam: $DRV reaches the kernel outside crate::kenv"; echo "$badk"; rc=1; fi
 bad=$(grep -rnE 'virtio_gpu(::| as )|\bvirtio_gpu\b[;,}]' $FILES | grep -vE '^[^:]*:[0-9]+:[[:space:]]*//' || true)
 if [ -n "$bad" ]; then echo "seam: code outside the driver names virtio_gpu"; echo "$bad"; rc=1; fi
 count() { { grep -o "vgpu::$2()" "$1" || true; } | wc -l; }

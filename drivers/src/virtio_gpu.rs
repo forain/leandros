@@ -1,8 +1,7 @@
 #[allow(unused_imports)]
 use leandros_lib::mmio::{MmioRd, MmioWr};
 use alloc::vec::Vec;
-use crate::pci::{PciDevice, find_device, pci_read_config_8, pci_read_config_16, pci_read_config_32, pci_write_config_16};
-use mm;
+use crate::kenv::pci::{PciDevice, find_device, pci_read_config_8, pci_read_config_16, pci_read_config_32, pci_write_config_16};
 
 const VIRTIO_PCI_VENDOR: u16 = 0x1af4;
 const VIRTIO_PCI_DEVICE_GPU: u16 = 0x1050;
@@ -403,7 +402,7 @@ pub const CURSOR_DEBUG: bool = false;
 #[inline(always)]
 fn cdebug(msg: &str) {
     if CURSOR_DEBUG {
-        crate::pci::serial_debug(msg);
+        crate::kenv::pci::serial_debug(msg);
     }
 }
 
@@ -503,22 +502,22 @@ struct VirtioGpuTransferToHost3d {
 }
 
 /// DMA pages for a control-queue chain. In hard-IRQ context the buddy free list (a plain lock held with
-/// IRQs on) must not be entered: order-0 buffers come from `mm::atomic_pool` (4 KiB class, page aligned,
+/// IRQs on) must not be entered: order-0 buffers come from `crate::kenv::mm::atomic_pool` (4 KiB class, page aligned,
 /// zeroed here). Larger orders in IRQ context fail like an allocation failure.
 fn chain_alloc(order: usize) -> Option<usize> {
-    if sched::irqctx::in_interrupt() {
+    if crate::kenv::sched::irqctx::in_interrupt() {
         if order != 0 { return None; }
-        let p = mm::atomic_pool::alloc(4096, 4096)?;
+        let p = crate::kenv::mm::atomic_pool::alloc(4096, 4096)?;
         unsafe { core::ptr::write_bytes(p, 0, 4096); }
-        return Some(mm::virt_to_phys(p as usize));
+        return Some(crate::kenv::mm::virt_to_phys(p as usize));
     }
-    mm::buddy::alloc(order)
+    crate::kenv::mm::buddy::alloc(order)
 }
 
 /// Counterpart of `chain_alloc`: pool pages return to the pool from any context.
 fn chain_free(phys: usize, order: usize) {
-    let v = mm::phys_to_virt(phys) as *mut u8;
-    if mm::atomic_pool::owns(v) { mm::atomic_pool::free(v); } else { mm::buddy::free(phys, order); }
+    let v = crate::kenv::mm::phys_to_virt(phys) as *mut u8;
+    if crate::kenv::mm::atomic_pool::owns(v) { crate::kenv::mm::atomic_pool::free(v); } else { crate::kenv::mm::buddy::free(phys, order); }
 }
 
 /// Smallest buddy order whose allocation covers `bytes` (a contiguous run of
@@ -576,7 +575,7 @@ static CTRLQ_DEAD_UNTIL_US: core::sync::atomic::AtomicU64 = core::sync::atomic::
 
 fn ctrlq_dead() -> bool {
     let u = CTRLQ_DEAD_UNTIL_US.load(core::sync::atomic::Ordering::Relaxed);
-    u != 0 && crate::snd::monotonic_us() < u
+    u != 0 && crate::kenv::sched::monotonic_us() < u
 }
 
 /// Fence id of the most recent present (`send_present_async`), 0 before the
@@ -760,11 +759,11 @@ pub fn host_gpu_hung() -> bool {
 fn host_fence_answered(id: u64) {
     use core::sync::atomic::Ordering::{Relaxed, Acquire};
     if FENCE_HOLD_SILENT.load(Relaxed) && FENCE_HOLD_UNTIL_US.load(Acquire) != 0 { return; }
-    let now = crate::snd::monotonic_us();
+    let now = crate::kenv::sched::monotonic_us();
     LAST_FENCE_ANSWER_US.store(now, Relaxed);
     TL_LAST_ANSWER_US[((id >> FENCE_TL_SHIFT) as usize).min(FENCE_TLS - 1)].store(now, Relaxed);
     if HOST_GPU_HUNG.swap(false, Relaxed) {
-        crate::pci::serial_debug("[GPU] host answers fences again; GPU hang state cleared\n");
+        crate::kenv::pci::serial_debug("[GPU] host answers fences again; GPU hang state cleared\n");
     }
 }
 
@@ -895,7 +894,7 @@ pub fn fence_hold_set(mode: u32) {
             FENCE_HOLD_RING_ONLY.store(mode >= 4, Relaxed);
             // Modes 4/5 (phase 7f) get a long auto-release so slow TCG cannot expire the hold mid-test.
             let lim = if mode >= 4 { 40_000_000 } else if mode == 3 { 20_000_000 } else { FENCE_HOLD_MAX_US };
-            FENCE_HOLD_UNTIL_US.store((crate::snd::monotonic_us() + lim).max(1), Release);
+            FENCE_HOLD_UNTIL_US.store((crate::kenv::sched::monotonic_us() + lim).max(1), Release);
         }
         2 => {
             if let Some(gpu) = VIRTIO_GPU.lock().as_mut() { gpu.hold_release_newer(); }
@@ -915,7 +914,7 @@ pub fn fence_hold_set(mode: u32) {
 /// True while the fence-hold knob is active (not yet expired).
 pub fn fence_hold_active() -> bool {
     let u = FENCE_HOLD_UNTIL_US.load(core::sync::atomic::Ordering::Acquire);
-    u != 0 && crate::snd::monotonic_us() < u
+    u != 0 && crate::kenv::sched::monotonic_us() < u
 }
 
 /// Text for /proc/drm/fence_stats.
@@ -945,7 +944,7 @@ pub fn fence_stats_text(s: &mut alloc::string::String) {
     let _ = writeln!(s, "hold active={} holds={} held_total={} auto_releases={}",
         fence_hold_active() as u8, FENCE_HOLDS.load(Relaxed), FENCE_HELD_TOTAL.load(Relaxed),
         FENCE_HOLD_AUTO_RELEASES.load(Relaxed));
-    crate::drm_device_interface::v3d_va_stats_text(s);
+    crate::kenv::drm::v3d_va_stats_text(s);
 }
 
 /// Called by `ctrlq_tick` after fences retired: the DRM layer's out-fence and
@@ -956,7 +955,7 @@ static FENCE_EVENT_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::A
 static CTRLQ_CORRUPT_WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// IDT vector the control queue's MSI-X message carries, allocated from
-/// `crate::irq` when MSI-X is armed (0 = none). It used to be hardwired to
+/// `crate::kenv::irq` when MSI-X is armed (0 = none). It used to be hardwired to
 /// 0x41; the allocator's first vector is 0x41 and this is its first user, so
 /// in practice it still is. The message (BSP, APIC id 0, fixed, edge) comes
 /// from `irq::msi_message`, the same address/data this driver always wrote.
@@ -977,10 +976,10 @@ pub extern "C" fn virtio_gpu_msix_isr() {
     if !ctrlq_tick_isr() { CTRLQ_ISR_LOCK_LOST.fetch_add(1, core::sync::atomic::Ordering::Relaxed); kick_waiting_cpus(); }
 }
 
-/// `crate::irq` handler shape around [`virtio_gpu_msix_isr`].
-extern "C" fn virtio_gpu_msix_handler(_ctx: usize) -> crate::irq::IrqReturn {
+/// `crate::kenv::irq` handler shape around [`virtio_gpu_msix_isr`].
+extern "C" fn virtio_gpu_msix_handler(_ctx: usize) -> crate::kenv::irq::IrqReturn {
     virtio_gpu_msix_isr();
-    crate::irq::IrqReturn::Handled
+    crate::kenv::irq::IrqReturn::Handled
 }
 
 /// QEMU virt wires the PCIe host bridge's four INTx lines to SPIs 3..6, i.e.
@@ -990,7 +989,7 @@ extern "C" fn virtio_gpu_msix_handler(_ctx: usize) -> crate::irq::IrqReturn {
 const VIRT_PCIE_INTX_BASE_INTID: u32 = 32 + 3;
 /// Deliveries on the armed INTx line that found no GPU condition (`isr == 0`):
 /// another function on the same line. Diagnostic only: the storm guard for a
-/// line held asserted by nobody lives in `crate::irq::dispatch_line`, which
+/// line held asserted by nobody lives in `crate::kenv::irq::dispatch_line`, which
 /// sees every sharer's verdict (this handler's included).
 pub static INTX_SPURIOUS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// INTID the line is armed on, 0 when it is not, for `irq_armed` and the
@@ -1000,7 +999,7 @@ static INTX_INTID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32
 /// the device lock (the lock holder is often the very task it interrupted).
 static INTX_ISR_PTR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// The INTx handler: a `crate::irq` line sharer (the PCIe INTx SPIs are
+/// The INTx handler: a `crate::kenv::irq` line sharer (the PCIe INTx SPIs are
 /// shared with virtio-net and virtio-input), entered in hard-IRQ context
 /// before EOI. Reading the ISR status byte is what deasserts the level line,
 /// so it comes first and unconditionally; then the same body as the MSI-X
@@ -1008,22 +1007,22 @@ static INTX_ISR_PTR: core::sync::atomic::AtomicUsize = core::sync::atomic::Atomi
 /// queue's avail flags ask for none), bit 1 a config change (display-info),
 /// which nobody consumes yet but which is still this device's interrupt.
 #[cfg(target_arch = "aarch64")]
-extern "C" fn virtio_gpu_intx_isr(_ctx: usize) -> crate::irq::IrqReturn {
+extern "C" fn virtio_gpu_intx_isr(_ctx: usize) -> crate::kenv::irq::IrqReturn {
     use core::sync::atomic::Ordering::Relaxed;
     let p = INTX_ISR_PTR.load(core::sync::atomic::Ordering::Acquire) as *mut u8;
-    if p.is_null() { return crate::irq::IrqReturn::None; }
+    if p.is_null() { return crate::kenv::irq::IrqReturn::None; }
     let isr = unsafe { p.mmio_read() };
     if isr == 0 {
         INTX_SPURIOUS.fetch_add(1, Relaxed);
-        return crate::irq::IrqReturn::None;
+        return crate::kenv::irq::IrqReturn::None;
     }
     if isr & 1 != 0 {
         if CTRLQ_IRQS.fetch_add(1, Relaxed) == 0 {
-            crate::pci::serial_debug("[GPU] INTx: first control-queue completion interrupt\n");
+            crate::kenv::pci::serial_debug("[GPU] INTx: first control-queue completion interrupt\n");
         }
         if !ctrlq_tick_isr() { CTRLQ_ISR_LOCK_LOST.fetch_add(1, core::sync::atomic::Ordering::Relaxed); kick_waiting_cpus(); }
     }
-    crate::irq::IrqReturn::Handled
+    crate::kenv::irq::IrqReturn::Handled
 }
 
 /// True when a completion interrupt is armed on this device (MSI-X on x86_64,
@@ -1035,7 +1034,7 @@ pub fn irq_armed() -> bool {
     // The shared line's storm guard may have masked it: then nothing will
     // wake a parked waiter but the poller, so do not park.
     let id = INTX_INTID.load(core::sync::atomic::Ordering::Relaxed);
-    id == 0 || !crate::irq::line_masked(id)
+    id == 0 || !crate::kenv::irq::line_masked(id)
 }
 
 /// Park the CPU until the next interrupt, IRQs masked at entry and exit, and
@@ -1054,7 +1053,7 @@ fn park_until_irq() {
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!("sti; hlt; cli", options(nomem, nostack));
     }
-    sched::irq_window();
+    crate::kenv::sched::irq_window();
 }
 
 /// Register the fence-event service (`fn() -> bool`). One hook; the last
@@ -1091,8 +1090,8 @@ fn ctrlq_tick_once() -> bool {
         CTRLQ_IRQ_DEFERRED.store(false, core::sync::atomic::Ordering::SeqCst);
         if let Some(gpu) = g.as_mut() {
             if gpu.ctrlq_reap(false) { FENCE_EVENT_PENDING.store(true, Release); }
-            if gpu.hold_poll(crate::snd::monotonic_us()) { FENCE_EVENT_PENDING.store(true, Release); }
-            if gpu.fence_watchdog(crate::snd::monotonic_us()) > 0 {
+            if gpu.hold_poll(crate::kenv::sched::monotonic_us()) { FENCE_EVENT_PENDING.store(true, Release); }
+            if gpu.fence_watchdog(crate::kenv::sched::monotonic_us()) > 0 {
                 FENCE_EVENT_PENDING.store(true, Release);
             }
         }
@@ -1137,7 +1136,7 @@ fn fence_event_run() {
             // SAFETY: only ever written by `set_fence_event_hook` from a `fn() -> bool`.
             let f: fn() -> bool = unsafe { core::mem::transmute::<usize, fn() -> bool>(p) };
             let t0 = FIRST_RETIRE_US.load(core::sync::atomic::Ordering::Relaxed);
-            let t1 = crate::snd::monotonic_us();
+            let t1 = crate::kenv::sched::monotonic_us();
             if !f() { FENCE_EVENT_PENDING.store(true, Release); }
             else if t0 != 0 && FIRST_RETIRE_US.compare_exchange(t0, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok() {
                 HOOK_LAT.record(t1.saturating_sub(t0));
@@ -1169,8 +1168,8 @@ fn fence_event_run() {
 struct SpinWindow { open: bool }
 impl SpinWindow {
     fn new() -> Self {
-        let open = sched::irqs_masked() && sched::current_pid() != 0;
-        if open { sched::preempt_disable(); }
+        let open = crate::kenv::sched::irqs_masked() && crate::kenv::sched::current_pid() != 0;
+        if open { crate::kenv::sched::preempt_disable(); }
         SpinWindow { open }
     }
     /// One iteration in 256, not every one: `sti; pause; cli` forces a TCG
@@ -1178,12 +1177,12 @@ impl SpinWindow {
     /// `spin_loop`, and the bail-out below is an iteration count.
     #[inline]
     fn pulse(&self, iter: u64) {
-        if self.open && iter & 0xFF == 0 { sched::irq_window(); }
+        if self.open && iter & 0xFF == 0 { crate::kenv::sched::irq_window(); }
     }
 }
 impl Drop for SpinWindow {
     fn drop(&mut self) {
-        if self.open { sched::preempt_enable_no_resched(); }
+        if self.open { crate::kenv::sched::preempt_enable_no_resched(); }
     }
 }
 
@@ -1272,7 +1271,7 @@ fn ctrlq_unreaped() -> bool {
 #[inline]
 fn kick_waiting_cpus() {
     extern "C" { fn arch_send_resched_ipi(cpu: usize); }
-    let me = unsafe { sched::cpu_id() };
+    let me = unsafe { crate::kenv::sched::cpu_id() };
     let mut m = SYNC_WAITING_CPUS.load(core::sync::atomic::Ordering::SeqCst);
     if me < 64 { m &= !(1u64 << me); }
     while m != 0 {
@@ -1290,13 +1289,13 @@ fn sync_chain_done(head: usize) {
     extern "C" { fn arch_send_resched_ipi(cpu: usize); }
     use core::sync::atomic::Ordering::SeqCst;
     if head >= CTRLQ_MAX { return; }
-    if crate::drm_device_interface::DRM_STATS {
-        SYNC_DONE_US[head].store(crate::snd::monotonic_us(), core::sync::atomic::Ordering::Relaxed);
-        SYNC_DONE_CPU[head].store(unsafe { sched::cpu_id() }, core::sync::atomic::Ordering::Relaxed);
+    if crate::kenv::drm::DRM_STATS {
+        SYNC_DONE_US[head].store(crate::kenv::sched::monotonic_us(), core::sync::atomic::Ordering::Relaxed);
+        SYNC_DONE_CPU[head].store(unsafe { crate::kenv::sched::cpu_id() }, core::sync::atomic::Ordering::Relaxed);
     }
     SYNC_DONE[head].store(true, SeqCst);
     let c = SYNC_WAITER[head].load(SeqCst);
-    if c != NO_PARKED_CPU && c != unsafe { sched::cpu_id() } {
+    if c != NO_PARKED_CPU && c != unsafe { crate::kenv::sched::cpu_id() } {
         CTRLQ_PARK_KICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         unsafe { arch_send_resched_ipi(c); }
     }
@@ -1344,7 +1343,7 @@ struct CtrlqWait {
 impl CtrlqWait {
     fn new(window: &SpinWindow, head: Option<u16>) -> Self {
         use core::sync::atomic::Ordering::SeqCst;
-        let cpu = unsafe { sched::cpu_id() };
+        let cpu = unsafe { crate::kenv::sched::cpu_id() };
         let park = window.open && irq_armed() && cpu < 64;
         let head = head.map(|h| h as usize).filter(|&h| h < CTRLQ_MAX).unwrap_or(usize::MAX);
         if park {
@@ -1353,8 +1352,8 @@ impl CtrlqWait {
         }
         CtrlqWait {
             park,
-            deadline: sched::ticks().wrapping_add(CTRLQ_PARK_TIMEOUT_TICKS),
-            t0: crate::snd::monotonic_us(),
+            deadline: crate::kenv::sched::ticks().wrapping_add(CTRLQ_PARK_TIMEOUT_TICKS),
+            t0: crate::kenv::sched::monotonic_us(),
             spin_us: CTRLQ_SPIN_BEFORE_PARK_US.load(core::sync::atomic::Ordering::Relaxed),
             head,
             cpu,
@@ -1368,12 +1367,12 @@ impl CtrlqWait {
     fn step(&self, window: &SpinWindow, iter: u64) -> bool {
         self.parked_at.set(None);
         if (iter & 0x3FF == 0 || self.park)
-            && crate::snd::monotonic_us().wrapping_sub(self.t0) >= CTRLQ_WAIT_MAX_US
+            && crate::kenv::sched::monotonic_us().wrapping_sub(self.t0) >= CTRLQ_WAIT_MAX_US
         {
             return false;
         }
         if self.park && (self.parking.get()
-            || crate::snd::monotonic_us().wrapping_sub(self.t0) >= self.spin_us)
+            || crate::kenv::sched::monotonic_us().wrapping_sub(self.t0) >= self.spin_us)
         {
             if !self.parking.replace(true) {
                 CTRLQ_PARKED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -1385,12 +1384,12 @@ impl CtrlqWait {
                 window.pulse(0);
                 core::hint::spin_loop();
             } else {
-                let t = sched::ticks();
+                let t = crate::kenv::sched::ticks();
                 park_until_irq();
                 self.parks.set(self.parks.get().wrapping_add(1));
                 self.parked_at.set(Some(t));
             }
-            (sched::ticks().wrapping_sub(self.deadline) as i64) < 0
+            (crate::kenv::sched::ticks().wrapping_sub(self.deadline) as i64) < 0
         } else {
             window.pulse(iter);
             core::hint::spin_loop();
@@ -1405,8 +1404,8 @@ impl Drop for CtrlqWait {
             if self.head != usize::MAX { SYNC_WAITER[self.head].store(NO_PARKED_CPU, SeqCst); }
             SYNC_WAITING_CPUS.fetch_and(!(1u64 << self.cpu), SeqCst);
         }
-        if crate::drm_device_interface::DRM_STATS {
-            let dt = crate::snd::monotonic_us().wrapping_sub(self.t0);
+        if crate::kenv::drm::DRM_STATS {
+            let dt = crate::kenv::sched::monotonic_us().wrapping_sub(self.t0);
             let b = if dt < 50 { 0 } else if dt < 200 { 1 } else if dt < 1000 { 2 } else if dt < 5000 { 3 } else { 4 };
             CTRLQ_WAIT_HIST[b].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
@@ -1417,33 +1416,33 @@ impl Drop for CtrlqWait {
 /// completed. The caller enqueued it under the lock and retakes the lock to
 /// collect the reply (`GpuLocked::submit`).
 fn wait_sync_unlocked(head: u16, hdr_type: u32) -> bool {
-    let stat = crate::drm_device_interface::DRM_STATS;
+    let stat = crate::kenv::drm::DRM_STATS;
     let (irq0, kick0, tick0) = if stat {
         (CTRLQ_IRQS.load(core::sync::atomic::Ordering::Relaxed),
-         CTRLQ_PARK_KICKS.load(core::sync::atomic::Ordering::Relaxed), sched::ticks())
+         CTRLQ_PARK_KICKS.load(core::sync::atomic::Ordering::Relaxed), crate::kenv::sched::ticks())
     } else { (0, 0, 0) };
     let mut self_reaped = false;
     let mut parks = 0u32;
-    let t0 = crate::snd::monotonic_us();
+    let t0 = crate::kenv::sched::monotonic_us();
     let done = wait_sync_unlocked_inner(head, &mut self_reaped, &mut parks);
     if stat {
-        let now = crate::snd::monotonic_us();
+        let now = crate::kenv::sched::monotonic_us();
         let dt = now.wrapping_sub(t0);
         if dt >= 1000 {
             use core::sync::atomic::Ordering::Relaxed;
             let h = head as usize;
-            mm::gap2::s("[CTRLQ-SLOW] cmd="); mm::gap2::h(hdr_type as usize);
-            mm::gap2::kv(" dt_us=", dt as usize);
-            mm::gap2::kv(" done=", done as usize);
-            mm::gap2::kv(" parks=", parks as usize);
-            mm::gap2::kv(" ticks=", sched::ticks().wrapping_sub(tick0) as usize);
-            mm::gap2::kv(" irqs=", CTRLQ_IRQS.load(Relaxed).wrapping_sub(irq0) as usize);
-            mm::gap2::kv(" kicks=", CTRLQ_PARK_KICKS.load(Relaxed).wrapping_sub(kick0) as usize);
-            mm::gap2::kv(" self_reap=", self_reaped as usize);
-            mm::gap2::kv(" reap_to_seen_us=", now.wrapping_sub(SYNC_DONE_US[h].load(Relaxed)) as usize);
-            mm::gap2::kv(" cpu=", unsafe { sched::cpu_id() });
-            mm::gap2::kv(" reaper_cpu=", SYNC_DONE_CPU[h].load(Relaxed));
-            mm::gap2::nl();
+            crate::kenv::mm::gap2::s("[CTRLQ-SLOW] cmd="); crate::kenv::mm::gap2::h(hdr_type as usize);
+            crate::kenv::mm::gap2::kv(" dt_us=", dt as usize);
+            crate::kenv::mm::gap2::kv(" done=", done as usize);
+            crate::kenv::mm::gap2::kv(" parks=", parks as usize);
+            crate::kenv::mm::gap2::kv(" ticks=", crate::kenv::sched::ticks().wrapping_sub(tick0) as usize);
+            crate::kenv::mm::gap2::kv(" irqs=", CTRLQ_IRQS.load(Relaxed).wrapping_sub(irq0) as usize);
+            crate::kenv::mm::gap2::kv(" kicks=", CTRLQ_PARK_KICKS.load(Relaxed).wrapping_sub(kick0) as usize);
+            crate::kenv::mm::gap2::kv(" self_reap=", self_reaped as usize);
+            crate::kenv::mm::gap2::kv(" reap_to_seen_us=", now.wrapping_sub(SYNC_DONE_US[h].load(Relaxed)) as usize);
+            crate::kenv::mm::gap2::kv(" cpu=", unsafe { crate::kenv::sched::cpu_id() });
+            crate::kenv::mm::gap2::kv(" reaper_cpu=", SYNC_DONE_CPU[h].load(Relaxed));
+            crate::kenv::mm::gap2::nl();
         }
     }
     done
@@ -1469,7 +1468,7 @@ fn wait_sync_unlocked_inner(head: u16, self_reaped: &mut bool, parks: &mut u32) 
                     *self_reaped = true;
                     if let Some(t) = woke_at {
                         CTRLQ_PARK_STRANDED.fetch_add(1, Relaxed);
-                        if sched::ticks() != t { CTRLQ_LOST_WAKES.fetch_add(1, Relaxed); }
+                        if crate::kenv::sched::ticks() != t { CTRLQ_LOST_WAKES.fetch_add(1, Relaxed); }
                     }
                     break true;
                 }
@@ -1486,7 +1485,7 @@ fn wait_sync_unlocked_inner(head: u16, self_reaped: &mut bool, parks: &mut u32) 
 impl VirtioGpuDevice {
     pub fn new() -> Option<Self> {
         let dev = find_device(VIRTIO_PCI_VENDOR, VIRTIO_PCI_DEVICE_GPU)?;
-        crate::pci::rdebug("[GPU] Found VirtIO GPU device\n");
+        crate::kenv::pci::rdebug("[GPU] Found VirtIO GPU device\n");
 
         // Enable PCI Memory Space (bit 1) and Bus Master (bit 2) in the command
         // register.  Without these the device decodes no MMIO BAR accesses and
@@ -1529,18 +1528,18 @@ impl VirtioGpuDevice {
                             (raw & !0xF) as u64
                         };
                         if base != 0 {
-                            let virt = mm::paging::map_kernel_device(
+                            let virt = crate::kenv::mm::paging::map_kernel_device(
                                 base as usize + toff,
                                 entries * 16,
-                                mm::paging::PageFlags::PRESENT | mm::paging::PageFlags::WRITABLE | mm::paging::PageFlags::MMIO,
-                            ).unwrap_or_else(|| mm::phys_to_virt(base as usize + toff));
-                            crate::pci::serial_debug("[GPU] MSI-X table: entries=");
-                            crate::pci::serial_debug_hex(entries as u32);
-                            crate::pci::serial_debug(" bar=");
-                            crate::pci::serial_debug_hex(bir as u32);
-                            crate::pci::serial_debug(" off=");
-                            crate::pci::serial_debug_hex(toff as u32);
-                            crate::pci::serial_debug("\n");
+                                crate::kenv::mm::paging::PageFlags::PRESENT | crate::kenv::mm::paging::PageFlags::WRITABLE | crate::kenv::mm::paging::PageFlags::MMIO,
+                            ).unwrap_or_else(|| crate::kenv::mm::phys_to_virt(base as usize + toff));
+                            crate::kenv::pci::serial_debug("[GPU] MSI-X table: entries=");
+                            crate::kenv::pci::serial_debug_hex(entries as u32);
+                            crate::kenv::pci::serial_debug(" bar=");
+                            crate::kenv::pci::serial_debug_hex(bir as u32);
+                            crate::kenv::pci::serial_debug(" off=");
+                            crate::kenv::pci::serial_debug_hex(toff as u32);
+                            crate::kenv::pci::serial_debug("\n");
                             msix = Some((cap_ptr, virt as *mut u32));
                         }
                     }
@@ -1571,15 +1570,15 @@ impl VirtioGpuDevice {
                                 let len_hi = pci_read_config_32(dev.bus, dev.dev, dev.func, cap_ptr + 20);
                                 let off64 = (offset as u64) | ((off_hi as u64) << 32);
                                 let len64 = (length as u64) | ((len_hi as u64) << 32);
-                                crate::pci::serial_debug("[GPU] SHARED_MEMORY_CFG shmid=");
-                                crate::pci::serial_debug_hex(shmid as u32);
-                                crate::pci::serial_debug(" phys=");
-                                crate::pci::serial_debug_hex(((bar64 + off64) >> 32) as u32);
-                                crate::pci::serial_debug_hex((bar64 + off64) as u32);
-                                crate::pci::serial_debug(" len=");
-                                crate::pci::serial_debug_hex((len64 >> 32) as u32);
-                                crate::pci::serial_debug_hex(len64 as u32);
-                                crate::pci::serial_debug("\n");
+                                crate::kenv::pci::serial_debug("[GPU] SHARED_MEMORY_CFG shmid=");
+                                crate::kenv::pci::serial_debug_hex(shmid as u32);
+                                crate::kenv::pci::serial_debug(" phys=");
+                                crate::kenv::pci::serial_debug_hex(((bar64 + off64) >> 32) as u32);
+                                crate::kenv::pci::serial_debug_hex((bar64 + off64) as u32);
+                                crate::kenv::pci::serial_debug(" len=");
+                                crate::kenv::pci::serial_debug_hex((len64 >> 32) as u32);
+                                crate::kenv::pci::serial_debug_hex(len64 as u32);
+                                crate::kenv::pci::serial_debug("\n");
                                 // virtio_gpu.h: SHM_ID_UNDEFINED = 0,
                                 // SHM_ID_HOST_VISIBLE = 1.  Prefer the
                                 // host-visible region; accept the first seen
@@ -1592,32 +1591,32 @@ impl VirtioGpuDevice {
                                     });
                                 }
                             } else if bar64 != 0 {
-                                crate::pci::rdebug("[GPU] Mapping BAR ");
-                                crate::pci::rdebug_hex(bar_idx as u32);
-                                crate::pci::rdebug(" at ");
-                                crate::pci::rdebug_hex((bar64 >> 32) as u32);
-                                crate::pci::rdebug_hex(bar64 as u32);
-                                crate::pci::rdebug("\n");
+                                crate::kenv::pci::rdebug("[GPU] Mapping BAR ");
+                                crate::kenv::pci::rdebug_hex(bar_idx as u32);
+                                crate::kenv::pci::rdebug(" at ");
+                                crate::kenv::pci::rdebug_hex((bar64 >> 32) as u32);
+                                crate::kenv::pci::rdebug_hex(bar64 as u32);
+                                crate::kenv::pci::rdebug("\n");
 
-                                let virt = mm::paging::map_kernel_device(
+                                let virt = crate::kenv::mm::paging::map_kernel_device(
                                     bar64 as usize + offset as usize,
                                     length as usize,
-                                    mm::paging::PageFlags::PRESENT | mm::paging::PageFlags::WRITABLE | mm::paging::PageFlags::MMIO,
-                                ).unwrap_or_else(|| mm::phys_to_virt(bar64 as usize + offset as usize));
+                                    crate::kenv::mm::paging::PageFlags::PRESENT | crate::kenv::mm::paging::PageFlags::WRITABLE | crate::kenv::mm::paging::PageFlags::MMIO,
+                                ).unwrap_or_else(|| crate::kenv::mm::phys_to_virt(bar64 as usize + offset as usize));
                                     
                                 match cfg_type {
                                     VIRTIO_PCI_CAP_COMMON_CFG => {
-                                        crate::pci::rdebug("[GPU] Found COMMON_CFG\n");
+                                        crate::kenv::pci::rdebug("[GPU] Found COMMON_CFG\n");
                                         common_cfg = virt as *mut VirtioPciCommonCfg;
                                     },
                                     VIRTIO_PCI_CAP_NOTIFY_CFG => {
-                                        crate::pci::rdebug("[GPU] Found NOTIFY_CFG\n");
+                                        crate::kenv::pci::rdebug("[GPU] Found NOTIFY_CFG\n");
                                         notify_off_multiplier = pci_read_config_32(dev.bus, dev.dev, dev.func, cap_ptr + 16);
                                         notify_cfg = virt as *mut u32;
                                     },
                                     VIRTIO_PCI_CAP_ISR_CFG => isr_cfg = virt as *mut u8,
                                     VIRTIO_PCI_CAP_DEVICE_CFG => {
-                                        crate::pci::rdebug("[GPU] Found DEVICE_CFG\n");
+                                        crate::kenv::pci::rdebug("[GPU] Found DEVICE_CFG\n");
                                         device_cfg = virt as *mut u8;
                                     },
                                     _ => {}
@@ -1631,7 +1630,7 @@ impl VirtioGpuDevice {
         }
 
         if common_cfg.is_null() || notify_cfg.is_null() || device_cfg.is_null() {
-            crate::pci::rdebug("[GPU] Missing required VirtIO capabilities\n");
+            crate::kenv::pci::rdebug("[GPU] Missing required VirtIO capabilities\n");
             return None;
         }
 
@@ -1706,11 +1705,11 @@ impl VirtioGpuDevice {
             fsel.mmio_write(1);
             let dev_hi = fval.mmio_read();
 
-            crate::pci::serial_debug("[GPU] device features hi=");
-            crate::pci::serial_debug_hex(dev_hi);
-            crate::pci::serial_debug(" lo=");
-            crate::pci::serial_debug_hex(dev_lo);
-            crate::pci::serial_debug("\n");
+            crate::kenv::pci::serial_debug("[GPU] device features hi=");
+            crate::kenv::pci::serial_debug_hex(dev_hi);
+            crate::kenv::pci::serial_debug(" lo=");
+            crate::kenv::pci::serial_debug_hex(dev_lo);
+            crate::kenv::pci::serial_debug("\n");
 
             // Everything this driver can drive.  Bits the host does not offer are
             // dropped from the ack — acking an unoffered bit makes the device
@@ -1739,13 +1738,13 @@ impl VirtioGpuDevice {
                                    core::sync::atomic::Ordering::Relaxed);
             for &(bit, name) in checks.iter() {
                 if dev_lo & (1 << bit) == 0 {
-                    crate::pci::serial_debug("[GPU] *** host does NOT offer VIRTIO_GPU_F_");
-                    crate::pci::serial_debug(name);
-                    crate::pci::serial_debug(" -- 3D/Venus unavailable ***\n");
+                    crate::kenv::pci::serial_debug("[GPU] *** host does NOT offer VIRTIO_GPU_F_");
+                    crate::kenv::pci::serial_debug(name);
+                    crate::kenv::pci::serial_debug(" -- 3D/Venus unavailable ***\n");
                 }
             }
             if ack_hi & (1 << (VIRTIO_F_VERSION_1 - 32)) == 0 {
-                crate::pci::serial_debug("[GPU] *** host does NOT offer VIRTIO_F_VERSION_1 ***\n");
+                crate::kenv::pci::serial_debug("[GPU] *** host does NOT offer VIRTIO_F_VERSION_1 ***\n");
             }
 
             let dsel = core::ptr::addr_of_mut!((*cfg).driver_feature_select);
@@ -1758,18 +1757,18 @@ impl VirtioGpuDevice {
             self.features = ack_lo;
             self.features_hi = ack_hi;
 
-            crate::pci::serial_debug("[GPU] acked features hi=");
-            crate::pci::serial_debug_hex(ack_hi);
-            crate::pci::serial_debug(" lo=");
-            crate::pci::serial_debug_hex(ack_lo);
-            crate::pci::serial_debug("\n");
+            crate::kenv::pci::serial_debug("[GPU] acked features hi=");
+            crate::kenv::pci::serial_debug_hex(ack_hi);
+            crate::kenv::pci::serial_debug(" lo=");
+            crate::kenv::pci::serial_debug_hex(ack_lo);
+            crate::kenv::pci::serial_debug("\n");
 
             // 5. Set FEATURES_OK, then read it back — the device clears the bit
             //    if it cannot accept the subset we acked, and continuing past
             //    that point produces undefined behaviour per the spec.
             status.mmio_write(status.mmio_read() | VIRTIO_STATUS_FEATURES_OK);
             if status.mmio_read() & VIRTIO_STATUS_FEATURES_OK == 0 {
-                crate::pci::serial_debug("[GPU] *** device REJECTED the acked feature set ***\n");
+                crate::kenv::pci::serial_debug("[GPU] *** device REJECTED the acked feature set ***\n");
                 self.features = 0;
                 self.features_hi = 0;
             }
@@ -1813,7 +1812,7 @@ impl VirtioGpuDevice {
             // 7. Set DRIVER_OK status bit
             status.mmio_write(status.mmio_read() | VIRTIO_STATUS_DRIVER_OK);
         }
-        crate::pci::rdebug("[GPU] VirtIO GPU initialized\n");
+        crate::kenv::pci::rdebug("[GPU] VirtIO GPU initialized\n");
     }
 
     /// Route control-queue completions to a LAPIC interrupt through MSI-X.
@@ -1836,20 +1835,20 @@ impl VirtioGpuDevice {
         let dev = &self._pci_dev;
         // A vector from the allocator, its handler installed before the entry
         // can ever fire (the entry stays masked until the very end).
-        let vector = match crate::irq::alloc_vector() {
+        let vector = match crate::kenv::irq::alloc_vector() {
             Some(v) => v,
             None => {
-                crate::pci::serial_debug("[GPU] MSI-X: no free IDT vector; polling only\n");
+                crate::kenv::pci::serial_debug("[GPU] MSI-X: no free IDT vector; polling only\n");
                 self.msix = None;
                 return;
             }
         };
-        let (msg_addr, msg_data) = match crate::irq::msi_message(vector) {
+        let (msg_addr, msg_data) = match crate::kenv::irq::msi_message(vector) {
             Some(m) => m,
-            None => { crate::irq::free_vector(vector); self.msix = None; return; }
+            None => { crate::kenv::irq::free_vector(vector); self.msix = None; return; }
         };
-        if crate::irq::request_irq(crate::irq::IrqSource::Vector(vector), virtio_gpu_msix_handler, 0).is_err() {
-            crate::irq::free_vector(vector);
+        if crate::kenv::irq::request_irq(crate::kenv::irq::IrqSource::Vector(vector), virtio_gpu_msix_handler, 0).is_err() {
+            crate::kenv::irq::free_vector(vector);
             self.msix = None;
             return;
         }
@@ -1868,9 +1867,9 @@ impl VirtioGpuDevice {
         core::ptr::addr_of_mut!((*cfg).queue_msix_vector).mmio_write(0);
         let got = core::ptr::addr_of!((*cfg).queue_msix_vector).mmio_read();
         if got != 0 {
-            crate::pci::serial_debug("[GPU] MSI-X: device refused vector 0 for the control queue; polling only\n");
+            crate::kenv::pci::serial_debug("[GPU] MSI-X: device refused vector 0 for the control queue; polling only\n");
             pci_write_config_16(dev.bus, dev.dev, dev.func, cap + 2, ctrl & !0x8000);
-            crate::irq::free_vector(vector);
+            crate::kenv::irq::free_vector(vector);
             MSIX_VECTOR_CTRLQ.store(0, core::sync::atomic::Ordering::Release);
             self.msix = None;
             return;
@@ -1879,9 +1878,9 @@ impl VirtioGpuDevice {
         pci_write_config_16(dev.bus, dev.dev, dev.func, cap + 2, (ctrl | 0x8000) & !0x4000);
         table.add(3).mmio_write(0);
         CTRLQ_IRQ_ARMED.store(true, core::sync::atomic::Ordering::Release);
-        crate::pci::serial_debug("[GPU] MSI-X armed: control queue -> vector ");
-        crate::pci::serial_debug_hex(vector as u32);
-        crate::pci::serial_debug("\n");
+        crate::kenv::pci::serial_debug("[GPU] MSI-X armed: control queue -> vector ");
+        crate::kenv::pci::serial_debug_hex(vector as u32);
+        crate::kenv::pci::serial_debug("\n");
     }
 
     /// Route control-queue completions to a GIC SPI through the device's INTx
@@ -1892,7 +1891,7 @@ impl VirtioGpuDevice {
     /// deasserts it, before the common dispatcher EOIs.
     ///
     /// The line is shared (virtio-net and virtio-input arm INTx on the same
-    /// SPIs), so the handler is a `crate::irq` line sharer: one dispatcher
+    /// SPIs), so the handler is a `crate::kenv::irq` line sharer: one dispatcher
     /// asks every sharer and one storm guard judges the line on all their
     /// verdicts. Polled functions set their INTx-disable bit (PCI command
     /// bit 10) and never hold the line asserted.
@@ -1907,7 +1906,7 @@ impl VirtioGpuDevice {
         let dev = &self._pci_dev;
         let pin = pci_read_config_8(dev.bus, dev.dev, dev.func, 0x3D);
         if pin == 0 || pin > 4 {
-            crate::pci::serial_debug("[GPU] INTx: device has no interrupt pin; polling only\n");
+            crate::kenv::pci::serial_debug("[GPU] INTx: device has no interrupt pin; polling only\n");
             return;
         }
         let intid = VIRT_PCIE_INTX_BASE_INTID + ((dev.dev as u32 + (pin as u32 - 1)) % 4);
@@ -1920,26 +1919,26 @@ impl VirtioGpuDevice {
         let _ = self.isr_cfg.mmio_read();
         INTX_ISR_PTR.store(self.isr_cfg as usize, core::sync::atomic::Ordering::Release);
         INTX_INTID.store(intid, core::sync::atomic::Ordering::Release);
-        match crate::irq::request_irq(crate::irq::IrqSource::Line(intid), virtio_gpu_intx_isr, 0) {
+        match crate::kenv::irq::request_irq(crate::kenv::irq::IrqSource::Line(intid), virtio_gpu_intx_isr, 0) {
             // Never freed: the device lives as long as the kernel.
             Ok(h) => core::mem::forget(h),
             Err(_) => {
                 INTX_INTID.store(0, core::sync::atomic::Ordering::Release);
-                crate::pci::serial_debug("[GPU] INTx: line registration refused for INTID ");
-                crate::pci::serial_debug_hex(intid);
-                crate::pci::serial_debug("; polling only\n");
+                crate::kenv::pci::serial_debug("[GPU] INTx: line registration refused for INTID ");
+                crate::kenv::pci::serial_debug_hex(intid);
+                crate::kenv::pci::serial_debug("; polling only\n");
                 return;
             }
         }
         self.intx = Some(intid);
         CTRLQ_IRQ_ARMED.store(true, core::sync::atomic::Ordering::Release);
-        crate::pci::serial_debug("[GPU] INTx armed: slot ");
-        crate::pci::serial_debug_hex(dev.dev as u32);
-        crate::pci::serial_debug(" pin ");
-        crate::pci::serial_debug_hex(pin as u32);
-        crate::pci::serial_debug(" -> INTID ");
-        crate::pci::serial_debug_hex(intid);
-        crate::pci::serial_debug("\n");
+        crate::kenv::pci::serial_debug("[GPU] INTx armed: slot ");
+        crate::kenv::pci::serial_debug_hex(dev.dev as u32);
+        crate::kenv::pci::serial_debug(" pin ");
+        crate::kenv::pci::serial_debug_hex(pin as u32);
+        crate::kenv::pci::serial_debug(" -> INTID ");
+        crate::kenv::pci::serial_debug_hex(intid);
+        crate::kenv::pci::serial_debug("\n");
     }
 
     unsafe fn setup_queue(&mut self, id: u16) -> Option<VirtioQueue> {
@@ -1969,13 +1968,13 @@ impl VirtioGpuDevice {
         let notify_off = core::ptr::addr_of!((*cfg).queue_notify_off).mmio_read();
 
         // Allocate descriptors, avail ring, and used ring
-        let desc_phys = mm::buddy::alloc(0)?;
-        let avail_phys = mm::buddy::alloc(0)?;
-        let used_phys = mm::buddy::alloc(0)?;
+        let desc_phys = crate::kenv::mm::buddy::alloc(0)?;
+        let avail_phys = crate::kenv::mm::buddy::alloc(0)?;
+        let used_phys = crate::kenv::mm::buddy::alloc(0)?;
 
-        let desc = mm::phys_to_virt(desc_phys) as *mut VirtqDesc;
-        let avail = mm::phys_to_virt(avail_phys) as *mut VirtqAvail;
-        let used = mm::phys_to_virt(used_phys) as *mut VirtqUsed;
+        let desc = crate::kenv::mm::phys_to_virt(desc_phys) as *mut VirtqDesc;
+        let avail = crate::kenv::mm::phys_to_virt(avail_phys) as *mut VirtqAvail;
+        let used = crate::kenv::mm::phys_to_virt(used_phys) as *mut VirtqUsed;
 
         core::ptr::write_bytes(desc as *mut u8, 0, 4096);
         core::ptr::write_bytes(avail as *mut u8, 0, 4096);
@@ -2048,9 +2047,9 @@ impl VirtioGpuDevice {
     fn drain_deferred_frees(&mut self) {
         // The buddy free list is a plain lock held with IRQs on: never enter it from a hard IRQ
         // (a present/flush reaching here from one); the next task-context caller drains.
-        if sched::irqctx::in_interrupt() { return; }
+        if crate::kenv::sched::irqctx::in_interrupt() { return; }
         while let Some((phys, order)) = self.deferred_free.pop() {
-            mm::buddy::free(phys, order);
+            crate::kenv::mm::buddy::free(phys, order);
         }
     }
 
@@ -2060,10 +2059,10 @@ impl VirtioGpuDevice {
         if e.pay_phys == 0 { bufs[2].0 = 0; }
         for &(phys, order) in bufs.iter() {
             if phys == 0 { continue; }
-            if mm::atomic_pool::owns(mm::phys_to_virt(phys) as *mut u8) {
+            if crate::kenv::mm::atomic_pool::owns(crate::kenv::mm::phys_to_virt(phys) as *mut u8) {
                 chain_free(phys, order);
-            } else if task_ctx && !sched::irqctx::in_interrupt() {
-                mm::buddy::free(phys, order);
+            } else if task_ctx && !crate::kenv::sched::irqctx::in_interrupt() {
+                crate::kenv::mm::buddy::free(phys, order);
             } else if self.deferred_free.len() < self.deferred_free.capacity() {
                 self.deferred_free.push((phys, order));
             } else {
@@ -2083,7 +2082,7 @@ impl VirtioGpuDevice {
         let seq = id & FENCE_SEQ_MASK;
         let base = id & !FENCE_SEQ_MASK;
         if seq <= TL_FLOOR[tl].load(Relaxed) { return; }
-        let now = crate::snd::monotonic_us();
+        let now = crate::kenv::sched::monotonic_us();
         if seq == TL_FLOOR[tl].load(Relaxed) + 1 {
             TL_FLOOR[tl].store(seq, Release);
             // Fold in everything that had finished ahead of this timeline's floor.
@@ -2138,14 +2137,14 @@ impl VirtioGpuDevice {
         if u != 0 {
             // One-shot mode: only the first fence is parked, the rest retire.
             if FENCE_HOLD_ONE.load(core::sync::atomic::Ordering::Relaxed) && self.held_n >= 1
-                && crate::snd::monotonic_us() < u
+                && crate::kenv::sched::monotonic_us() < u
             {
                 self.fence_complete(id);
                 return;
             }
-            if crate::snd::monotonic_us() < u && self.held_n < FENCE_HELD_MAX {
+            if crate::kenv::sched::monotonic_us() < u && self.held_n < FENCE_HELD_MAX {
                 self.held[self.held_n] = id;
-                self.held_t[self.held_n] = crate::snd::monotonic_us();
+                self.held_t[self.held_n] = crate::kenv::sched::monotonic_us();
                 self.held_n += 1;
                 FENCE_HELD_TOTAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return;
@@ -2211,12 +2210,12 @@ impl VirtioGpuDevice {
         } else { return; }
         let n = CTX_CHAINS_RECLAIMED.fetch_add(1, Relaxed);
         if n < 8 {
-            crate::pci::serial_debug(if e.orphaned { "[GPU] orphaned chain answered, reclaimed: ctx " }
+            crate::kenv::pci::serial_debug(if e.orphaned { "[GPU] orphaned chain answered, reclaimed: ctx " }
                 else { "[GPU] abandoned chain answered, reclaimed: ctx " });
-            crate::pci::serial_debug_hex(Self::inflight_ctx(e));
-            crate::pci::serial_debug(" parked now ");
-            crate::pci::serial_debug_hex(CTX_CHAINS_PARKED.load(Relaxed) as u32);
-            crate::pci::serial_debug("\n");
+            crate::kenv::pci::serial_debug_hex(Self::inflight_ctx(e));
+            crate::kenv::pci::serial_debug(" parked now ");
+            crate::kenv::pci::serial_debug_hex(CTX_CHAINS_PARKED.load(Relaxed) as u32);
+            crate::kenv::pci::serial_debug("\n");
         }
     }
 
@@ -2244,7 +2243,7 @@ impl VirtioGpuDevice {
             Some(q) => (q.size as usize, q.used),
             None => return false,
         };
-        let stat = crate::drm_device_interface::DRM_STATS;
+        let stat = crate::kenv::drm::DRM_STATS;
         loop {
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             let (last, idx) = {
@@ -2265,9 +2264,9 @@ impl VirtioGpuDevice {
                     // step with the device. Resync to its index rather than
                     // free pages by a corrupt id. Reported once.
                     if !CTRLQ_CORRUPT_WARNED.swap(true, core::sync::atomic::Ordering::Relaxed) {
-                        crate::pci::serial_debug("[GPU] ctrlq used ring named unknown chain head=");
-                        crate::pci::serial_debug_hex(head as u32);
-                        crate::pci::serial_debug("; resyncing\n");
+                        crate::kenv::pci::serial_debug("[GPU] ctrlq used ring named unknown chain head=");
+                        crate::kenv::pci::serial_debug_hex(head as u32);
+                        crate::kenv::pci::serial_debug("; resyncing\n");
                     }
                     if let Some(q) = self.queues[0].as_mut() { q.last_used_idx = idx; }
                     CTRLQ_LAST_USED.store(idx as u32, core::sync::atomic::Ordering::Release);
@@ -2276,7 +2275,7 @@ impl VirtioGpuDevice {
             };
             // The response header: type @0, flags @4, fence_id @8.
             let (resp_type, resp_flags, resp_fence) = unsafe {
-                let r = mm::phys_to_virt(e.resp_phys) as *const u8;
+                let r = crate::kenv::mm::phys_to_virt(e.resp_phys) as *const u8;
                 ((r as *const u32).mmio_read(),
                  (r.add(4) as *const u32).mmio_read(),
                  (r.add(8) as *const u64).read_unaligned())
@@ -2308,13 +2307,13 @@ impl VirtioGpuDevice {
                     && ((resp_flags & VIRTIO_GPU_FLAG_FENCE) == 0 || resp_fence != e.fence_id)
                     && !SUBMIT3D_FENCE_ECHO_WARNED.swap(true, core::sync::atomic::Ordering::Relaxed)
                 {
-                    crate::pci::serial_debug("[GPU] SUBMIT_3D reply did not echo our fence: sent=");
-                    crate::pci::serial_debug_hex_64(e.fence_id);
-                    crate::pci::serial_debug(" got=");
-                    crate::pci::serial_debug_hex_64(resp_fence);
-                    crate::pci::serial_debug(" flags=");
-                    crate::pci::serial_debug_hex(resp_flags);
-                    crate::pci::serial_debug(" (reported once per boot)\n");
+                    crate::kenv::pci::serial_debug("[GPU] SUBMIT_3D reply did not echo our fence: sent=");
+                    crate::kenv::pci::serial_debug_hex_64(e.fence_id);
+                    crate::kenv::pci::serial_debug(" got=");
+                    crate::kenv::pci::serial_debug_hex_64(resp_fence);
+                    crate::kenv::pci::serial_debug(" flags=");
+                    crate::kenv::pci::serial_debug_hex(resp_flags);
+                    crate::kenv::pci::serial_debug(" (reported once per boot)\n");
                 }
             }
             if e.sync {
@@ -2334,16 +2333,16 @@ impl VirtioGpuDevice {
                 use core::sync::atomic::Ordering::Relaxed;
                 let n = CTRLQ_ASYNC_REFUSED.fetch_add(1, Relaxed);
                 if n < 8 {
-                    crate::pci::serial_debug("[GPU] async cmd ");
-                    crate::pci::serial_debug_hex(e.hdr_type);
-                    crate::pci::serial_debug(" refused by host, resp=");
-                    crate::pci::serial_debug_hex(resp_type);
-                    crate::pci::serial_debug("\n");
+                    crate::kenv::pci::serial_debug("[GPU] async cmd ");
+                    crate::kenv::pci::serial_debug_hex(e.hdr_type);
+                    crate::kenv::pci::serial_debug(" refused by host, resp=");
+                    crate::kenv::pci::serial_debug_hex(resp_type);
+                    crate::kenv::pci::serial_debug("\n");
                 }
             }
             if stat {
                 use core::sync::atomic::Ordering::Relaxed;
-                let lat = crate::snd::monotonic_us().wrapping_sub(e.submitted_us);
+                let lat = crate::kenv::sched::monotonic_us().wrapping_sub(e.submitted_us);
                 CTRLQ_ASYNC_LAT_US.fetch_add(lat, Relaxed);
                 CTRLQ_ASYNC_LAT_MAX_US.fetch_max(lat, Relaxed);
             }
@@ -2513,14 +2512,14 @@ impl VirtioGpuDevice {
 
         let notify_cfg = self.notify_cfg;
         let mult = self.notify_off_multiplier;
-        let stat = crate::drm_device_interface::DRM_STATS;
+        let stat = crate::kenv::drm::DRM_STATS;
         // Always stamped: the fence watchdog (`fence_watchdog`) ages fenced
         // chains by it, not only the DRM_STATS latency census.
         let _ = stat;
-        let submitted_us = crate::snd::monotonic_us();
+        let submitted_us = crate::kenv::sched::monotonic_us();
 
         unsafe {
-            let req_virt = mm::phys_to_virt(req_phys) as *mut u8;
+            let req_virt = crate::kenv::mm::phys_to_virt(req_phys) as *mut u8;
             core::ptr::copy_nonoverlapping(head.as_ptr(), req_virt, head.len());
             if fenced {
                 // VirtioGpuCtrlHdr: flags @4, fence_id @8.
@@ -2531,11 +2530,11 @@ impl VirtioGpuDevice {
             if !payload.is_empty() {
                 core::ptr::copy_nonoverlapping(
                     payload.as_ptr(),
-                    mm::phys_to_virt(pay_phys) as *mut u8,
+                    crate::kenv::mm::phys_to_virt(pay_phys) as *mut u8,
                     payload.len(),
                 );
             }
-            core::ptr::write_bytes(mm::phys_to_virt(resp_phys) as *mut u8, 0, resp_capacity);
+            core::ptr::write_bytes(crate::kenv::mm::phys_to_virt(resp_phys) as *mut u8, 0, resp_capacity);
 
             let q = self.queues[0].as_mut().ok_or(EnqErr::Other)?;
             let head_idx = q.add_desc(req_phys as u64, head.len() as u32, VIRTQ_DESC_F_NEXT);
@@ -2584,8 +2583,8 @@ impl VirtioGpuDevice {
             return false;
         }
 
-        let stat = crate::drm_device_interface::DRM_STATS;
-        let t0 = if stat { crate::snd::monotonic_us() } else { 0 };
+        let stat = crate::kenv::drm::DRM_STATS;
+        let t0 = if stat { crate::kenv::sched::monotonic_us() } else { 0 };
         CTRLQ_ROOM_WAITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let window = SpinWindow::new();
         let wait = CtrlqWait::new(&window, None);
@@ -2601,14 +2600,14 @@ impl VirtioGpuDevice {
         if stat { Self::account_spin(t0); }
         if !ok {
             CTRLQ_TIMEOUTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            crate::pci::serial_debug("[GPU] control-queue TIMEOUT waiting for ring room\n");
+            crate::kenv::pci::serial_debug("[GPU] control-queue TIMEOUT waiting for ring room\n");
         }
         ok
     }
 
     fn account_spin(t0: u64) {
         use core::sync::atomic::Ordering::Relaxed;
-        let dt = crate::snd::monotonic_us().wrapping_sub(t0);
+        let dt = crate::kenv::sched::monotonic_us().wrapping_sub(t0);
         CTRLQ_SPIN_US.fetch_add(dt, Relaxed);
         CTRLQ_SPIN_MAX_US.fetch_max(dt, Relaxed);
     }
@@ -2683,31 +2682,31 @@ impl VirtioGpuDevice {
         // A completion that landed between the wait giving up and this call.
         let done = done || self.inflight.get(head_idx as usize)
             .and_then(|e| e.as_ref()).map(|e| e.sync && e.done).unwrap_or(false);
-        if crate::drm_device_interface::DRM_STATS {
+        if crate::kenv::drm::DRM_STATS {
             use core::sync::atomic::Ordering::Relaxed;
-            let dt = crate::snd::monotonic_us().wrapping_sub(t0);
+            let dt = crate::kenv::sched::monotonic_us().wrapping_sub(t0);
             CTRLQ_SPIN_US.fetch_add(dt, Relaxed);
             CTRLQ_SPIN_MAX_US.fetch_max(dt, Relaxed);
             // Name every synchronous round trip over 20 ms, with the calling
             // task and the age of the last input event.
             if dt > 20_000 {
-                let now = crate::snd::monotonic_us();
-                mm::gap2::s("[SUBMIT] cmd="); mm::gap2::h(hdr_type as usize);
-                mm::gap2::kv(" dt_us=", dt as usize);
-                mm::gap2::kv(" pid=", sched::current_pid() as usize);
-                mm::gap2::kv(" inp_age_us=", now.wrapping_sub(evdev_server::last_push_us()) as usize);
-                mm::gap2::kv(" t_us=", now as usize);
-                mm::gap2::nl();
+                let now = crate::kenv::sched::monotonic_us();
+                crate::kenv::mm::gap2::s("[SUBMIT] cmd="); crate::kenv::mm::gap2::h(hdr_type as usize);
+                crate::kenv::mm::gap2::kv(" dt_us=", dt as usize);
+                crate::kenv::mm::gap2::kv(" pid=", crate::kenv::sched::current_pid() as usize);
+                crate::kenv::mm::gap2::kv(" inp_age_us=", now.wrapping_sub(crate::kenv::input::last_push_us()) as usize);
+                crate::kenv::mm::gap2::kv(" t_us=", now as usize);
+                crate::kenv::mm::gap2::nl();
             }
         }
 
         if !done {
             CTRLQ_TIMEOUTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            CTRLQ_DEAD_UNTIL_US.store(crate::snd::monotonic_us().wrapping_add(CTRLQ_DEAD_WINDOW_US),
+            CTRLQ_DEAD_UNTIL_US.store(crate::kenv::sched::monotonic_us().wrapping_add(CTRLQ_DEAD_WINDOW_US),
                                       core::sync::atomic::Ordering::Relaxed);
-            crate::pci::serial_debug("[GPU] control-queue TIMEOUT, cmd=");
-            crate::pci::serial_debug_hex(hdr_type);
-            crate::pci::serial_debug("\n");
+            crate::kenv::pci::serial_debug("[GPU] control-queue TIMEOUT, cmd=");
+            crate::kenv::pci::serial_debug_hex(hdr_type);
+            crate::kenv::pci::serial_debug("\n");
             // Leave the chain to the reaper: the host may still DMA into it.
             if let Some(e) = self.inflight[head_idx as usize].as_mut() { e.sync = false; }
             return Err(());
@@ -2718,7 +2717,7 @@ impl VirtioGpuDevice {
             None => return Err(()),
         };
         let out = unsafe {
-            let resp_virt = mm::phys_to_virt(e.resp_phys) as *const u8;
+            let resp_virt = crate::kenv::mm::phys_to_virt(e.resp_phys) as *const u8;
             core::slice::from_raw_parts(resp_virt, e.resp_capacity).to_vec()
         };
         if let Some(q) = self.queues[0].as_mut() { unsafe { q.free_chain(head_idx); } }
@@ -2744,7 +2743,7 @@ impl VirtioGpuDevice {
         fenced: bool,
     ) -> Result<Vec<u8>, ()> {
         let (head_idx, hdr_type) = self.submit_begin(head, payload, resp_capacity, fenced)?;
-        let t0 = crate::snd::monotonic_us();
+        let t0 = crate::kenv::sched::monotonic_us();
         let window = SpinWindow::new();
         let wait = CtrlqWait::new(&window, Some(head_idx));
         let mut iter = 0u64;
@@ -2758,14 +2757,14 @@ impl VirtioGpuDevice {
         let parks = wait.parks.get();
         drop(wait);
         drop(window);
-        if crate::drm_device_interface::DRM_STATS {
-            let dt = crate::snd::monotonic_us().wrapping_sub(t0);
+        if crate::kenv::drm::DRM_STATS {
+            let dt = crate::kenv::sched::monotonic_us().wrapping_sub(t0);
             if dt >= 1000 {
-                mm::gap2::s("[CTRLQ-SLOW] locked cmd="); mm::gap2::h(hdr_type as usize);
-                mm::gap2::kv(" dt_us=", dt as usize);
-                mm::gap2::kv(" parks=", parks as usize);
-                mm::gap2::kv(" pid=", sched::current_pid() as usize);
-                mm::gap2::nl();
+                crate::kenv::mm::gap2::s("[CTRLQ-SLOW] locked cmd="); crate::kenv::mm::gap2::h(hdr_type as usize);
+                crate::kenv::mm::gap2::kv(" dt_us=", dt as usize);
+                crate::kenv::mm::gap2::kv(" parks=", parks as usize);
+                crate::kenv::mm::gap2::kv(" pid=", crate::kenv::sched::current_pid() as usize);
+                crate::kenv::mm::gap2::nl();
             }
         }
         self.submit_finish(head_idx, done, hdr_type, t0)
@@ -2824,7 +2823,7 @@ impl VirtioGpuDevice {
                 q.free_chain(head);
                 q.last_used_idx = q.last_used_idx.wrapping_add(1);
                 if phys != 0 {
-                    mm::buddy::free(phys as usize, 0);
+                    crate::kenv::mm::buddy::free(phys as usize, 0);
                 }
             }
         }
@@ -2845,11 +2844,11 @@ impl VirtioGpuDevice {
             return false;
         }
 
-        let req_phys = match mm::buddy::alloc(0) {
+        let req_phys = match crate::kenv::mm::buddy::alloc(0) {
             Some(p) => p,
             None => return false,
         };
-        let req_virt = mm::phys_to_virt(req_phys) as *mut u8;
+        let req_virt = crate::kenv::mm::phys_to_virt(req_phys) as *mut u8;
         let len = core::mem::size_of::<VirtioGpuUpdateCursor>();
         unsafe {
             core::ptr::copy_nonoverlapping(cmd as *const _ as *const u8, req_virt, len);
@@ -2876,12 +2875,12 @@ impl VirtioGpuDevice {
         if self.cursor_phys == 0 {
             // 64*64*4 = 16 KiB = order 2, physically contiguous as
             // `attach_backing` emits exactly one mem entry.
-            let phys = match mm::buddy::alloc(2) {
+            let phys = match crate::kenv::mm::buddy::alloc(2) {
                 Some(p) => p,
                 None => return false,
             };
             self.cursor_phys = phys as u64;
-            self.cursor_virt = mm::phys_to_virt(phys);
+            self.cursor_virt = crate::kenv::mm::phys_to_virt(phys);
             unsafe {
                 core::ptr::write_bytes(
                     self.cursor_virt as *mut u8,
@@ -3157,7 +3156,7 @@ impl VirtioGpuDevice {
         offset: u32,
     ) -> bool {
         if !self.has_feature(VIRTIO_GPU_F_RESOURCE_BLOB) {
-            crate::pci::serial_debug("[GPU] set_scanout_blob refused: no RESOURCE_BLOB\n");
+            crate::kenv::pci::serial_debug("[GPU] set_scanout_blob refused: no RESOURCE_BLOB\n");
             return false;
         }
         #[repr(C, packed)]
@@ -3420,7 +3419,7 @@ impl VirtioGpuDevice {
     /// The context a queued chain was submitted on (`VirtioGpuCtrlHdr::ctx_id`,
     /// read back from the request buffer, which the chain owns until reaped).
     fn inflight_ctx(e: &Inflight) -> u32 {
-        unsafe { ((mm::phys_to_virt(e.req_phys) as *const u8).add(16) as *const u32).read_unaligned() }
+        unsafe { ((crate::kenv::mm::phys_to_virt(e.req_phys) as *const u8).add(16) as *const u32).read_unaligned() }
     }
 
     /// Fenced commands of `ctx_id` the host has not answered, after draining
@@ -3547,7 +3546,7 @@ impl VirtioGpuDevice {
         if lost_n != 0 {
             let k = CTX_LOST_LOGS.fetch_add(1, Relaxed);
             if k < 8 {
-                crate::pci::serial_debug("[GPU] host context HUNG: a stuck timeline's context is LOST \
+                crate::kenv::pci::serial_debug("[GPU] host context HUNG: a stuck timeline's context is LOST \
                     (submits ECANCELED); its fences stay pending until the host answers\n");
             }
         }
@@ -3564,20 +3563,20 @@ impl VirtioGpuDevice {
         let k = if first_pass { HOST_HANGS.fetch_add(1, Relaxed) } else { 8 };
         if k < 8 {
             if whole_host {
-                crate::pci::serial_debug("[GPU] HOST GPU HUNG: no fence answered for ");
-                crate::pci::serial_debug_dec(now.saturating_sub(last_any) / 1000);
-                crate::pci::serial_debug(" ms; wrote off ");
-                crate::pci::serial_debug_dec(total as u64);
-                crate::pci::serial_debug(" pending fences (host GL context lost? check QEMU's stderr). \
+                crate::kenv::pci::serial_debug("[GPU] HOST GPU HUNG: no fence answered for ");
+                crate::kenv::pci::serial_debug_dec(now.saturating_sub(last_any) / 1000);
+                crate::kenv::pci::serial_debug(" ms; wrote off ");
+                crate::kenv::pci::serial_debug_dec(total as u64);
+                crate::kenv::pci::serial_debug(" pending fences (host GL context lost? check QEMU's stderr). \
                     GPU waits now return; rendering will be missing until the host answers again\n");
             } else {
-                crate::pci::serial_debug("[GPU] host context HUNG: ctx ");
-                crate::pci::serial_debug_dec((tl / FENCE_RINGS) as u64);
-                crate::pci::serial_debug(" ring ");
-                crate::pci::serial_debug_dec((tl % FENCE_RINGS) as u64);
-                crate::pci::serial_debug(" fence unanswered; wrote off ");
-                crate::pci::serial_debug_dec(total as u64);
-                crate::pci::serial_debug(" fences of stuck timelines, others unaffected\n");
+                crate::kenv::pci::serial_debug("[GPU] host context HUNG: ctx ");
+                crate::kenv::pci::serial_debug_dec((tl / FENCE_RINGS) as u64);
+                crate::kenv::pci::serial_debug(" ring ");
+                crate::kenv::pci::serial_debug_dec((tl % FENCE_RINGS) as u64);
+                crate::kenv::pci::serial_debug(" fence unanswered; wrote off ");
+                crate::kenv::pci::serial_debug_dec(total as u64);
+                crate::kenv::pci::serial_debug(" fences of stuck timelines, others unaffected\n");
             }
         }
         total
@@ -3609,11 +3608,11 @@ impl VirtioGpuDevice {
             }
             let k = CTX_FENCES_ORPHANED.fetch_add(total as u64, Relaxed);
             if k < 8 {
-                crate::pci::serial_debug("[GPU] ctx ");
-                crate::pci::serial_debug_hex(ctx_id);
-                crate::pci::serial_debug(" destroyed with unanswered fences: orphaned ");
-                crate::pci::serial_debug_hex(total as u32);
-                crate::pci::serial_debug(" (pending until the host answers)\n");
+                crate::kenv::pci::serial_debug("[GPU] ctx ");
+                crate::kenv::pci::serial_debug_hex(ctx_id);
+                crate::kenv::pci::serial_debug(" destroyed with unanswered fences: orphaned ");
+                crate::kenv::pci::serial_debug_hex(total as u32);
+                crate::kenv::pci::serial_debug(" (pending until the host answers)\n");
             }
         }
         total
@@ -3715,7 +3714,7 @@ impl VirtioGpuDevice {
         // "got error from kernel - expect bad rendering" and a compositor that
         // dies with "Backend initialized without output".
         if !self.has_feature(VIRTIO_GPU_F_VIRGL) {
-            crate::pci::serial_debug("[GPU] submit_3d refused: host lacks VIRTIO_GPU_F_VIRGL\n");
+            crate::kenv::pci::serial_debug("[GPU] submit_3d refused: host lacks VIRTIO_GPU_F_VIRGL\n");
             return Err(Submit3dErr::Other);
         }
         if cmds.is_empty() {
@@ -3861,11 +3860,11 @@ pub trait GpuSync {
         let ty = u32::from_le_bytes(resp.get(0..4).ok_or(())?.try_into().map_err(|_| ())?);
         if ty != expect && ty != VIRTIO_GPU_RESP_OK_NODATA {
             let cmd = u32::from_le_bytes(head[0..4].try_into().unwrap_or([0; 4]));
-            crate::pci::serial_debug("[GPU] cmd ");
-            crate::pci::serial_debug_hex(cmd);
-            crate::pci::serial_debug(" failed, resp=");
-            crate::pci::serial_debug_hex(ty);
-            crate::pci::serial_debug("\n");
+            crate::kenv::pci::serial_debug("[GPU] cmd ");
+            crate::kenv::pci::serial_debug_hex(cmd);
+            crate::kenv::pci::serial_debug(" failed, resp=");
+            crate::kenv::pci::serial_debug_hex(ty);
+            crate::kenv::pci::serial_debug("\n");
             return Err(());
         }
         Ok(resp)
@@ -3875,9 +3874,9 @@ pub trait GpuSync {
         let resp = self.submit(cmd_data, None, 4096, false)?;
         let ty = u32::from_le_bytes(resp.get(0..4).ok_or(())?.try_into().map_err(|_| ())?);
         if ty != VIRTIO_GPU_RESP_OK_NODATA && ty != VIRTIO_GPU_RESP_OK_DISPLAY_INFO {
-            crate::pci::rdebug("[GPU] Command failed with resp ");
-            crate::pci::rdebug_hex(ty);
-            crate::pci::rdebug("\n");
+            crate::kenv::pci::rdebug("[GPU] Command failed with resp ");
+            crate::kenv::pci::rdebug_hex(ty);
+            crate::kenv::pci::rdebug("\n");
             return Err(());
         }
         Ok(())
@@ -4048,14 +4047,14 @@ pub trait GpuSync {
         // (SUPPORTED_CAPSET_IDs = 0b110) could never be used at all.
         // Blob remains gated where it belongs, in `resource_create_blob`.
         if !self.dev().has_feature(VIRTIO_GPU_F_VIRGL) {
-            crate::pci::serial_debug("[GPU] ctx_create refused: host lacks VIRTIO_GPU_F_VIRGL\n");
+            crate::kenv::pci::serial_debug("[GPU] ctx_create refused: host lacks VIRTIO_GPU_F_VIRGL\n");
             return Err(());
         }
         // context_init carries the capset selector; without the feature the
         // host ignores the field and hands back its default (virgl) context,
         // so asking for a *specific* capset is the only case that needs it.
         if capset_id != 0 && !self.dev().has_feature(VIRTIO_GPU_F_CONTEXT_INIT) {
-            crate::pci::serial_debug("[GPU] ctx_create refused: capset requested but no CONTEXT_INIT\n");
+            crate::kenv::pci::serial_debug("[GPU] ctx_create refused: capset requested but no CONTEXT_INIT\n");
             return Err(());
         }
         #[repr(C, packed)]
@@ -4069,7 +4068,7 @@ pub trait GpuSync {
         // device lock, and a concurrent create must not pick the same id. A
         // failed create leaks the id, which is harmless.
         let Some(ctx_id) = self.dev().ctx_alloc_id() else {
-            crate::pci::serial_debug("[GPU] ctx_create refused: context id pool exhausted\n");
+            crate::kenv::pci::serial_debug("[GPU] ctx_create refused: context id pool exhausted\n");
             return Err(());
         };
         let mut name = [0u8; 64];
@@ -4133,7 +4132,7 @@ pub trait GpuSync {
         guest_backing: Option<(u64, u32)>,
     ) -> Result<(), ()> {
         if !self.dev().has_feature(VIRTIO_GPU_F_RESOURCE_BLOB) {
-            crate::pci::serial_debug("[GPU] resource_create_blob refused: no RESOURCE_BLOB\n");
+            crate::kenv::pci::serial_debug("[GPU] resource_create_blob refused: no RESOURCE_BLOB\n");
             return Err(());
         }
         #[repr(C, packed)]
@@ -4210,14 +4209,14 @@ pub trait GpuSync {
         let window = match self.dev().shmem {
             Some(r) if r.len != 0 => r,
             _ => {
-                crate::pci::serial_debug(
+                crate::kenv::pci::serial_debug(
                     "[GPU] resource_map_blob refused: no host-visible shmem region\n",
                 );
                 return Err(());
             }
         };
         if offset >= window.len {
-            crate::pci::serial_debug("[GPU] resource_map_blob refused: offset past window\n");
+            crate::kenv::pci::serial_debug("[GPU] resource_map_blob refused: offset past window\n");
             return Err(());
         }
         #[repr(C, packed)]
@@ -4242,9 +4241,9 @@ pub trait GpuSync {
         let resp = self.submit_checked(bytes, None, 64, false, VIRTIO_GPU_RESP_OK_MAP_INFO)?;
         let ty = u32::from_le_bytes(resp.get(0..4).ok_or(())?.try_into().map_err(|_| ())?);
         if ty != VIRTIO_GPU_RESP_OK_MAP_INFO {
-            crate::pci::serial_debug("[GPU] MAP_BLOB: wrong response type resp=");
-            crate::pci::serial_debug_hex(ty);
-            crate::pci::serial_debug("\n");
+            crate::kenv::pci::serial_debug("[GPU] MAP_BLOB: wrong response type resp=");
+            crate::kenv::pci::serial_debug_hex(ty);
+            crate::kenv::pci::serial_debug("\n");
             return Err(());
         }
         Ok(u32::from_le_bytes(
@@ -4373,7 +4372,7 @@ impl GpuSync for GpuLocked {
         -> Result<Vec<u8>, ()>
     {
         let (head_idx, hdr_type) = self.dev().submit_begin(head, payload, resp_capacity, fenced)?;
-        let t0 = crate::snd::monotonic_us();
+        let t0 = crate::kenv::sched::monotonic_us();
         CTRLQ_UNLOCKED_WAITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // No reference into the device survives this: `self` is borrowed
         // mutably for the whole call, so dropping the guard is sound.
@@ -4385,16 +4384,16 @@ impl GpuSync for GpuLocked {
 }
 
 pub static VIRTIO_GPU: GpuMutex =
-    GpuMutex(sched::lockwatch::TrackedMutex::new(sched::lockwatch::L_VIRTIO_GPU, None));
+    GpuMutex(crate::kenv::sched::lockwatch::TrackedMutex::new(crate::kenv::sched::lockwatch::L_VIRTIO_GPU, None));
 
 /// `VIRTIO_GPU`: a `TrackedMutex` whose guard, once the lock is RELEASED,
 /// finishes the completion work an interrupt could not (design venusasync
 /// part B; Linux's `dequeue_ctrlq` takes the lock in process context so a
 /// completion is never lost, here the unlocking task plays that part).
-pub struct GpuMutex(sched::lockwatch::TrackedMutex<Option<VirtioGpuDevice>>);
+pub struct GpuMutex(crate::kenv::sched::lockwatch::TrackedMutex<Option<VirtioGpuDevice>>);
 
 pub struct GpuGuard {
-    g: core::mem::ManuallyDrop<sched::lockwatch::TrackedGuard<'static, Option<VirtioGpuDevice>>>,
+    g: core::mem::ManuallyDrop<crate::kenv::sched::lockwatch::TrackedGuard<'static, Option<VirtioGpuDevice>>>,
     /// Set by `ctrlq_tick_once`, whose caller drains in a loop.
     nodrain: bool,
 }
@@ -4495,7 +4494,7 @@ fn res_census_create(id: u32, bytes: u64) {
     RES_CREATED.fetch_add(1, Relaxed);
     let peak_mark = live > RES_PEAK.load(Relaxed) && live % 256 == 0;
     if live > RES_PEAK.load(Relaxed) { RES_PEAK.store(live, Relaxed); }
-    let now = crate::snd::monotonic_us();
+    let now = crate::kenv::sched::monotonic_us();
     let last = RES_LAST_LOG_US.load(Relaxed);
     if peak_mark || (RES_CENSUS_PERIODIC && now.saturating_sub(last) >= 10_000_000) {
         RES_LAST_LOG_US.store(now, Relaxed);
@@ -4511,15 +4510,15 @@ fn res_census_unref(id: u32) {
 
 pub fn res_census_log() {
     let (live, bytes, created, unrefd) = res_census();
-    crate::pci::serial_debug("[GPURES] live=");
-    crate::pci::serial_debug_dec(live);
-    crate::pci::serial_debug(" est_mib=");
-    crate::pci::serial_debug_dec(bytes >> 20);
-    crate::pci::serial_debug(" created=");
-    crate::pci::serial_debug_dec(created);
-    crate::pci::serial_debug(" unref=");
-    crate::pci::serial_debug_dec(unrefd);
-    crate::pci::serial_debug("\n");
+    crate::kenv::pci::serial_debug("[GPURES] live=");
+    crate::kenv::pci::serial_debug_dec(live);
+    crate::kenv::pci::serial_debug(" est_mib=");
+    crate::kenv::pci::serial_debug_dec(bytes >> 20);
+    crate::kenv::pci::serial_debug(" created=");
+    crate::kenv::pci::serial_debug_dec(created);
+    crate::kenv::pci::serial_debug(" unref=");
+    crate::kenv::pci::serial_debug_dec(unrefd);
+    crate::kenv::pci::serial_debug("\n");
 }
 
 static HOST_RENDERED: spin::Mutex<Vec<u32>> = spin::Mutex::new(Vec::new());
@@ -4672,7 +4671,7 @@ pub fn console_bind(out_w: &mut u32, out_h: &mut u32) -> bool {
     let mut found = false;
     if let Some(gpu) = &mut *VIRTIO_GPU.lock() {
         found = true;
-        crate::pci::rdebug("[KMS] VirtIO GPU available\n");
+        crate::kenv::pci::rdebug("[KMS] VirtIO GPU available\n");
 
         if gpu.scanout_configured() {
             // The early boot console (direct-boot path) already brought up
@@ -4682,19 +4681,19 @@ pub fn console_bind(out_w: &mut u32, out_h: &mut u32) -> bool {
             // harmful: the host rejects the duplicate resource and the device
             // reset wedges the control queue.  Reuse the existing scanout and
             // only report its mode.
-            if let Some((_phys, width, height, _pitch)) = crate::framebuffer::get_hardware_fb_info() {
+            if let Some((_phys, width, height, _pitch)) = crate::kenv::fb::get_hardware_fb_info() {
                 *out_w = width;
                 *out_h = height;
             }
-            crate::pci::rdebug("[KMS] Reusing existing VirtIO GPU console scanout\n");
-        } else if let Some((limine_phys, width, height, _pitch)) = crate::framebuffer::get_hardware_fb_info() {
-            crate::pci::rdebug("[KMS] Limine FB at phys=");
-            crate::pci::rdebug_hex(limine_phys as u32);
-            crate::pci::rdebug(" ");
-            crate::pci::rdebug_hex(width);
-            crate::pci::rdebug("x");
-            crate::pci::rdebug_hex(height);
-            crate::pci::rdebug("\n");
+            crate::kenv::pci::rdebug("[KMS] Reusing existing VirtIO GPU console scanout\n");
+        } else if let Some((limine_phys, width, height, _pitch)) = crate::kenv::fb::get_hardware_fb_info() {
+            crate::kenv::pci::rdebug("[KMS] Limine FB at phys=");
+            crate::kenv::pci::rdebug_hex(limine_phys as u32);
+            crate::kenv::pci::rdebug(" ");
+            crate::kenv::pci::rdebug_hex(width);
+            crate::kenv::pci::rdebug("x");
+            crate::kenv::pci::rdebug_hex(height);
+            crate::kenv::pci::rdebug("\n");
 
             let fb_bytes = (width as usize) * (height as usize) * 4;
 
@@ -4708,20 +4707,20 @@ pub fn console_bind(out_w: &mut u32, out_h: &mut u32) -> bool {
             // so the boot console history is preserved across the DRM handoff.
             let pages  = (fb_bytes + 4095) >> 12;
             let order  = (usize::BITS - pages.leading_zeros()) as usize; // ceil_log2
-            let order  = order.min(mm::buddy::MAX_ORDER - 1);
+            let order  = order.min(crate::kenv::mm::buddy::MAX_ORDER - 1);
 
-            if let Some(ram_phys) = mm::buddy::alloc(order) {
-                let ram_virt = mm::phys_to_virt(ram_phys) as *mut u8;
+            if let Some(ram_phys) = crate::kenv::mm::buddy::alloc(order) {
+                let ram_virt = crate::kenv::mm::phys_to_virt(ram_phys) as *mut u8;
 
                 // Copy Limine FB → new RAM buffer (preserves pre-DRM console text)
                 unsafe {
-                    let src = mm::phys_to_virt(limine_phys as usize) as *const u8;
+                    let src = crate::kenv::mm::phys_to_virt(limine_phys as usize) as *const u8;
                     core::ptr::copy_nonoverlapping(src, ram_virt, fb_bytes);
                 }
 
-                crate::pci::rdebug("[KMS] RAM-backed FB at phys=");
-                crate::pci::rdebug_hex(ram_phys as u32);
-                crate::pci::rdebug("\n");
+                crate::kenv::pci::rdebug("[KMS] RAM-backed FB at phys=");
+                crate::kenv::pci::rdebug_hex(ram_phys as u32);
+                crate::kenv::pci::rdebug("\n");
 
                 // Back resource 1 with the new RAM buffer and set it as the scanout
                 gpu.create_resource_2d(1, width, height);
@@ -4732,10 +4731,10 @@ pub fn console_bind(out_w: &mut u32, out_h: &mut u32) -> bool {
                 // Redirect BOOT_FB and the kernel console to the RAM buffer so that
                 // perform_software_scaling() and fb_flush() both target the same surface
                 // that VirtIO GPU is reading.
-                crate::framebuffer::set_boot_framebuffer(
+                crate::kenv::fb::set_boot_framebuffer(
                     ram_phys as u64, width, height, width * 4);
                 unsafe {
-                    crate::framebuffer::init_kernel_fb(
+                    crate::kenv::fb::init_kernel_fb(
                         ram_virt as *mut u32,
                         width as usize, height as usize, (width * 4) as usize);
                 }
@@ -4750,11 +4749,11 @@ pub fn console_bind(out_w: &mut u32, out_h: &mut u32) -> bool {
 
                 *out_w = width;
                 *out_h = height;
-                crate::pci::rdebug("[KMS] Resource 1 configured with RAM backing\n");
+                crate::kenv::pci::rdebug("[KMS] Resource 1 configured with RAM backing\n");
             } else {
                 // Out of contiguous RAM — fall back to Limine FB address.
                 // May produce a black scanout on virtio-vga but won't crash.
-                crate::pci::rdebug("[KMS] RAM alloc failed, falling back to Limine FB\n");
+                crate::kenv::pci::rdebug("[KMS] RAM alloc failed, falling back to Limine FB\n");
                 gpu.create_resource_2d(1, width, height);
                 gpu.attach_backing(1, limine_phys, fb_bytes as u32);
                 gpu.set_scanout(1, width, height);
@@ -4763,7 +4762,7 @@ pub fn console_bind(out_w: &mut u32, out_h: &mut u32) -> bool {
                 *out_h = height;
             }
         } else {
-            crate::pci::rdebug("[KMS] No Limine FB — running without console surface\n");
+            crate::kenv::pci::rdebug("[KMS] No Limine FB — running without console surface\n");
         }
     }
     found
@@ -4798,15 +4797,15 @@ pub fn setup_console_framebuffer(default_width: u32, default_height: u32) -> Opt
     // Prefer the display's reported mode; fall back to the caller's default.
     let (width, height) = match gpu.get_display_info() {
         Some((w, h)) => {
-            crate::pci::rdebug("[GPU] Preferred display mode ");
-            crate::pci::rdebug_hex(w);
-            crate::pci::rdebug("x");
-            crate::pci::rdebug_hex(h);
-            crate::pci::rdebug("\n");
+            crate::kenv::pci::rdebug("[GPU] Preferred display mode ");
+            crate::kenv::pci::rdebug_hex(w);
+            crate::kenv::pci::rdebug("x");
+            crate::kenv::pci::rdebug_hex(h);
+            crate::kenv::pci::rdebug("\n");
             (w, h)
         }
         None => {
-            crate::pci::rdebug("[GPU] GET_DISPLAY_INFO unavailable; using default mode\n");
+            crate::kenv::pci::rdebug("[GPU] GET_DISPLAY_INFO unavailable; using default mode\n");
             (default_width, default_height)
         }
     };
@@ -4817,24 +4816,24 @@ pub fn setup_console_framebuffer(default_width: u32, default_height: u32) -> Opt
     // Smallest buddy order that covers the surface (ceil_log2 of the page count).
     let pages = (fb_bytes + 4095) >> 12;
     let order = (usize::BITS - pages.leading_zeros()) as usize;
-    let order = order.min(mm::buddy::MAX_ORDER - 1);
+    let order = order.min(crate::kenv::mm::buddy::MAX_ORDER - 1);
 
-    let phys = mm::buddy::alloc(order)?;
-    let virt = mm::phys_to_virt(phys);
+    let phys = crate::kenv::mm::buddy::alloc(order)?;
+    let virt = crate::kenv::mm::phys_to_virt(phys);
 
     // Start on a clean (black) surface.
     unsafe { core::ptr::write_bytes(virt as *mut u8, 0, fb_bytes); }
 
     if !gpu.create_resource_2d(1, width, height) {
-        crate::pci::rdebug("[GPU] create_resource_2d failed\n");
+        crate::kenv::pci::rdebug("[GPU] create_resource_2d failed\n");
         return None;
     }
     if !gpu.attach_backing(1, phys as u64, fb_bytes as u32) {
-        crate::pci::rdebug("[GPU] attach_backing failed\n");
+        crate::kenv::pci::rdebug("[GPU] attach_backing failed\n");
         return None;
     }
     if !gpu.set_scanout(1, width, height) {
-        crate::pci::rdebug("[GPU] set_scanout failed\n");
+        crate::kenv::pci::rdebug("[GPU] set_scanout failed\n");
         return None;
     }
     gpu.flush(1, 0, 0, width, height);
