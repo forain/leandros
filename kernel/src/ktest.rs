@@ -2285,7 +2285,7 @@ fn t_msi() -> T {
             drivers::irq::free_vector(b);
             if let Some(c) = c { drivers::irq::free_vector(c); }
         }
-        let gpu = drivers::virtio_gpu::MSIX_VECTOR_CTRLQ.load(Ordering::Acquire);
+        let gpu = drivers::vgpu::ctrlq_msix_vector();
         say!("msi: virtio-gpu control queue vector {:#x}, {} interrupts so far", gpu, if gpu != 0 { drivers::irq::vector_count(gpu) } else { 0 });
         let rngs: Vec<_> = devs.iter().filter(|d| d.vendor_id == 0x1af4 && d.device_id == 0x1044).collect();
         if rngs.len() >= 2 {
@@ -2345,7 +2345,7 @@ fn t_gpulock() -> T {
     let before = drivers::framebuffer::FLUSH_DEFERRED_REENTRY.load(Ordering::Relaxed);
     let t0 = now();
     {
-        let _g = drivers::virtio_gpu::VIRTIO_GPU.lock();
+        let _g = drivers::vgpu::lock_held();
         t.check(drivers::framebuffer::gpu_held_here(), "VIRTIO_GPU held by this CPU");
         // Through the framebuffer console, not `log` (raw UART).
         crate::serial_print_str("[KTEST] gpulock: console line printed under VIRTIO_GPU\n");

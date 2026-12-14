@@ -125,6 +125,9 @@ command -v rustup >/dev/null 2>&1 || PINNED_TOOLCHAIN=""
 # Host-side sshd userauth unit tests (fails the build on a test failure).
 "$ROOT_DIR/scripts/sshd-unit.sh" || { echo "sshd-unit tests failed"; exit 1; }
 
+# virtio-gpu facade seam (modsplit-vg): callers go through drivers::vgpu.
+"$ROOT_DIR/scripts/check-vgpu-seam.sh" >/dev/null || { "$ROOT_DIR/scripts/check-vgpu-seam.sh"; echo "vgpu seam check failed"; exit 1; }
+
 # Emit `.stack_sizes` (exact per-function frame sizes, straight from the
 # backend) into the linked kernel, and refuse to ship one whose frames threaten
 # the kernel stack. A frame larger than the 128 KiB stack does not fault — the

@@ -3112,7 +3112,7 @@ fn present_blob_fb(
 
     let r = {
         let mut guard = crate::vgpu::lock_held();
-        let gpu = match guard.as_mut() {
+        let mut gpu = match guard.dev() {
             Some(g) => g,
             None => return Some(Err(DriverError::NotFound)),
         };
@@ -4470,7 +4470,7 @@ pub fn prime_import_blob(obj: u32, open_id: u32) -> Option<u32> {
     let ctx = ctx_lookup(open_id);
     if ctx != 0 && res_handle != 0 {
         let mut guard = crate::vgpu::lock_held();
-        if let Some(gpu) = guard.as_mut() {
+        if let Some(mut gpu) = guard.dev() {
             // Logged, not propagated — same contract as RESOURCE_CREATE_BLOB's
             // attach: upstream issues it for effect and returns 0 regardless.
             if !gpu.ctx_attach_resource(ctx, res_handle) {
@@ -10095,7 +10095,7 @@ impl DrmDeviceInterface {
                 .map(|fb| (fb.handles[0], fb.width, fb.height, fb.blob_res != 0 && fb.physical_addresses[0] == 0))
         };
         if let Some((res_id, w, h, host_blob)) = flush_args {
-            if let Some(gpu) = &mut crate::vgpu::lock_held() {
+            if let Some(mut gpu) = crate::vgpu::lock_held().dev() {
                 if host_blob {
                     // Nothing to transfer: the host already holds the pixels.
                     gpu.resource_flush(res_id, 0, 0, w, h);
@@ -10756,7 +10756,7 @@ impl DrmDeviceInterface {
 
         let fence = {
             let mut guard = crate::vgpu::lock_held();
-            let gpu = guard.as_mut().ok_or(DriverError::NotFound)?;
+            let mut gpu = guard.dev().ok_or(DriverError::NotFound)?;
             match gpu.submit_3d(ctx, &cmds, ring_idx) {
                 Ok(f) => f,
                 Err(e) => {
@@ -10929,8 +10929,8 @@ impl DrmDeviceInterface {
                 8 => vg::stat(vg::VgStat::FencesWrittenOff),
                 9 => vg::stat(vg::VgStat::CtxsLostTotal),
                 3 | 4 => {
-                    let g = crate::vgpu::lock_held();
-                    g.as_ref().map(|d| d.inflight_census().0 as u64 * (sel == 3) as u64
+                    let mut g = crate::vgpu::lock_held();
+                    g.dev().map(|d| d.inflight_census().0 as u64 * (sel == 3) as u64
                         + d.inflight_census().1 as u64 * (sel == 4) as u64).unwrap_or(0)
                 }
                 5 => vg::stat(vg::VgStat::CtrlqRoomWaits),
@@ -11163,7 +11163,7 @@ impl DrmDeviceInterface {
             unsafe { ucp_in(cmds.as_mut_ptr(), req.cmd, cmds.len()); }
             let sub = {
                 let mut guard = crate::vgpu::lock_held();
-                match guard.as_mut() { Some(gpu) => gpu.submit_3d(ctx, &cmds, None), None => Err(crate::vgpu::Submit3dErr::Other) }
+                match guard.dev() { Some(mut gpu) => gpu.submit_3d(ctx, &cmds, None), None => Err(crate::vgpu::Submit3dErr::Other) }
             };
             if let Err(e) = sub {
                 if phys != 0 { mm::buddy::free(phys, order); }
@@ -11367,8 +11367,8 @@ impl DrmDeviceInterface {
         // anywhere yet — it is gigabytes wide; only the sub-range this blob lands
         // in ever becomes a mapping, and only in the calling process.
         let window = {
-            let guard = crate::vgpu::lock_held();
-            match guard.as_ref().and_then(|g| g.shared_mem_region()) {
+            let mut guard = crate::vgpu::lock_held();
+            match guard.dev().and_then(|g| g.shared_mem_region()) {
                 Some(r) if r.phys != 0 && r.len != 0 => r,
                 _ => {
                     crate::pci::serial_debug(
@@ -11531,7 +11531,7 @@ impl DrmDeviceInterface {
             }) {
                 let ctx = ctx_ensure(open_id);
                 if ctx != 0 {
-                    if let Some(gpu) = crate::vgpu::lock_held().as_mut() {
+                    if let Some(mut gpu) = crate::vgpu::lock_held().dev() {
                         let _ = gpu.ctx_attach_resource(ctx, d.res_id);
                     }
                 }
@@ -11615,7 +11615,7 @@ impl DrmDeviceInterface {
         const VIRTGPU_WAIT_NOWAIT: u32 = 1;
         let probe = |fence: u64| -> Result<bool, DriverError> {
             let mut guard = crate::vgpu::lock_held();
-            let gpu = guard.as_mut().ok_or(DriverError::NotFound)?;
+            let mut gpu = guard.dev().ok_or(DriverError::NotFound)?;
             Ok(gpu.fence_retired_now(fence))
         };
         // A busy BO is `Busy` (EBUSY, see `is_virtgpu_wait_ioctl`), exactly as
@@ -12735,7 +12735,7 @@ impl DrmDeviceInterface {
         if ctx == 0 { return Err(DriverError::InvalidParameter); }
         let fence = {
             let mut guard = crate::vgpu::lock_held();
-            let gpu = guard.as_mut().ok_or(DriverError::NotFound)?;
+            let mut gpu = guard.dev().ok_or(DriverError::NotFound)?;
             gpu.transfer_3d(to_host, ctx, res,
                             [t.box_x, t.box_y, t.box_z, t.box_w, t.box_h, t.box_d],
                             t.offset as u64, t.level, t.stride, t.layer_stride)
