@@ -138,6 +138,8 @@ pub mod sync_file;
 /// Pure sync-file / dma-buf reservation semantics; host-tested in drivers/uapi-tests.
 pub mod sync_file_core;
 pub mod virtio;
+pub mod vgpu_abi;
+pub mod vgpu;
 pub mod virtio_gpu;
 #[cfg(feature = "drv-virtio-blk")]
 pub mod virtio_blk;

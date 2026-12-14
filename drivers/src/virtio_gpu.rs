@@ -73,15 +73,8 @@ struct VirtqUsedElem {
 /// kernel VA at probe time: QEMU's `hostmem=` is routinely gigabytes, and eagerly
 /// mapping it would exhaust the kernel page tables.  Only the sub-ranges that
 /// `RESOURCE_MAP_BLOB` actually hands out get mapped, on demand.
-#[derive(Copy, Clone, Default)]
-pub struct SharedMemRegion {
-    /// Shared-memory region id (`shmid`) — see `VIRTIO_GPU_SHM_ID_*`.
-    pub id: u8,
-    /// Physical base of the window (BAR base + capability offset).
-    pub phys: u64,
-    /// Window length in bytes.
-    pub len: u64,
-}
+
+pub use crate::vgpu_abi::*;
 
 pub struct VirtioGpuDevice {
     _pci_dev: PciDevice,
@@ -360,11 +353,6 @@ pub const VIRTIO_GPU_FLAG_FENCE: u32 = 1 << 0;
 pub const VIRTIO_GPU_FLAG_INFO_RING_IDX: u32 = 1 << 1;
 
 // ── Feature bits ─────────────────────────────────────────────────────────────
-pub const VIRTIO_GPU_F_VIRGL: u32 = 0;
-pub const VIRTIO_GPU_F_EDID: u32 = 1;
-pub const VIRTIO_GPU_F_RESOURCE_UUID: u32 = 2;
-pub const VIRTIO_GPU_F_RESOURCE_BLOB: u32 = 3;
-pub const VIRTIO_GPU_F_CONTEXT_INIT: u32 = 4;
 /// Transport feature: bit 32, i.e. bit 0 of feature-select word 1.
 pub const VIRTIO_F_VERSION_1: u32 = 32;
 
@@ -377,30 +365,6 @@ pub const VIRTIO_GPU_CAPSET_VENUS: u32 = 4;
 /// `VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK`.
 pub const VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK: u32 = 0x0000_00ff;
 
-// ── Shared-memory region ids (virtio_gpu.h) ──────────────────────────────────
-pub const VIRTIO_GPU_SHM_ID_UNDEFINED: u8 = 0;
-pub const VIRTIO_GPU_SHM_ID_HOST_VISIBLE: u8 = 1;
-
-// ── Blob memory / flags ──────────────────────────────────────────────────────
-pub const VIRTIO_GPU_BLOB_MEM_GUEST: u32 = 0x0001;
-pub const VIRTIO_GPU_BLOB_MEM_HOST3D: u32 = 0x0002;
-pub const VIRTIO_GPU_BLOB_MEM_HOST3D_GUEST: u32 = 0x0003;
-pub const VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE: u32 = 0x0001;
-pub const VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE: u32 = 0x0002;
-/// `enum virtio_gpu_formats`, the subset this KMS can hand SET_SCANOUT_BLOB.
-/// Named after the fourcc each one is the host-side spelling of.
-pub const VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1;   // DRM_FORMAT_ARGB8888
-pub const VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM: u32 = 2;   // DRM_FORMAT_XRGB8888
-pub const VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM: u32 = 67;  // DRM_FORMAT_ABGR8888
-pub const VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM: u32 = 134; // DRM_FORMAT_XBGR8888
-
-// ── RESOURCE_MAP_BLOB `map_info` (cache type the host wants the guest to use) ─
-// virtio_gpu.h: VIRTIO_GPU_MAP_CACHE_*.  The low nibble is the cache type.
-pub const VIRTIO_GPU_MAP_CACHE_MASK: u32 = 0x0f;
-pub const VIRTIO_GPU_MAP_CACHE_NONE: u32 = 0x00;
-pub const VIRTIO_GPU_MAP_CACHE_CACHED: u32 = 0x01;
-pub const VIRTIO_GPU_MAP_CACHE_UNCACHED: u32 = 0x02;
-pub const VIRTIO_GPU_MAP_CACHE_WC: u32 = 0x03;
 
 /// Position payload shared by UPDATE_CURSOR and MOVE_CURSOR (16 bytes).
 #[repr(C, packed)]
@@ -426,8 +390,6 @@ struct VirtioGpuUpdateCursor {
 
 /// The host requires cursor images to be exactly this size; QEMU silently drops
 /// uploads of any other geometry (hw/display/virtio-gpu.c).
-pub const CURSOR_W: u32 = 64;
-pub const CURSOR_H: u32 = 64;
 /// Resource 1 is the scanout framebuffer, so the cursor image lives in 2.
 pub const CURSOR_RESOURCE_ID: u32 = 2;
 
@@ -705,8 +667,6 @@ enum EnqErr { Busy, Other }
 
 /// `submit_3d` failure: `Busy` = retired-ahead fence ceiling (answer EAGAIN),
 /// `Other` = anything else (EIO). Decided under the device lock.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Submit3dErr { Busy, Other, BadRing, Canceled }
 
 /// True while fenced work is refused for want of retired-ahead slots (the
 /// ceiling). Callers turn a `submit_3d` failure into EAGAIN on this.

@@ -336,8 +336,8 @@ fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
                 if cmd == DRM_IOCTL_MMAP {
                     let cache = drivers::drm_device_interface::blob_map_cache_type(result as u64);
                     let uncached = backend_uc
-                        || cache == drivers::virtio_gpu::VIRTIO_GPU_MAP_CACHE_UNCACHED
-                        || cache == drivers::virtio_gpu::VIRTIO_GPU_MAP_CACHE_WC;
+                        || cache == drivers::vgpu_abi::VIRTIO_GPU_MAP_CACHE_UNCACHED
+                        || cache == drivers::vgpu_abi::VIRTIO_GPU_MAP_CACHE_WC;
                     if uncached {
                         m.data[8..16].copy_from_slice(&MMAP_HINT_UNCACHED.to_le_bytes());
                     }
