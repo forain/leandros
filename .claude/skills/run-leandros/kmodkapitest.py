@@ -17,6 +17,8 @@ DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 
 
 KT = os.environ.get("KTEST_NAME", "kmodkapi")
+# KTEST_EXPECT=<regex>: a deliberately fatal ktest; success = the regex shows in the console log (no PASS line, no [WDOG]).
+EXPECT = os.environ.get("KTEST_EXPECT", "")
 
 
 def drv(*args, timeout=200, env=None):
@@ -58,9 +60,16 @@ def main():
                     log = f.read().decode("latin1")
             except OSError:
                 pass
+            if EXPECT and re.search(EXPECT, log):
+                break
             if f"[KTEST] {KT} PASS" in log or f"[KTEST] {KT} FAIL" in log or "[WDOG]" in log:
                 break
             time.sleep(5)
+        if EXPECT:
+            check(f"{KT}: expected report /{EXPECT}/", re.search(EXPECT, log) is not None, log[-300:])
+            check("no [WDOG] tick warning during the test", "[WDOG]" not in log)
+            print(f"ktest {KT} {arch}: {'PASS' if not fails else 'FAIL ' + ', '.join(fails)}")
+            return 1 if fails else 0
         fails_in_log = [l for l in log.splitlines() if re.search(r"\[KTEST\] \S+(: | )FAIL( |$)", l)]
         check(f"{KT} PASS line", f"[KTEST] {KT} PASS" in log, "; ".join(fails_in_log[:3]) or log[-200:])
         check("no failed check", not fails_in_log, "; ".join(fails_in_log[:3]))
