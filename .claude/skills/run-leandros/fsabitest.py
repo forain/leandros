@@ -71,7 +71,7 @@ def build():
         os.unlink(stale)
     with open(os.path.join(VAR, ".config"), "w") as f:
         f.write("CONFIG_MODULES=y\n")
-    env = dict(os.environ, KMOD_ONLY="1", KMOD_EXTRA="hellofs", LEANDROS_RUN_ID=f"{rid}-var")
+    env = dict(os.environ, KMOD_ONLY="1", KMOD_EXTRA="hellofs hello", LEANDROS_RUN_ID=f"{rid}-var")
     env.pop("KMOD_TEST", None)
     with open(os.path.join(VAR, "kmodsuite-build.log"), "w") as lg:
         r = subprocess.run(["./scripts/build-all.sh", "--arch", arch], cwd=VAR, env=env, stdout=lg,
@@ -173,6 +173,9 @@ def main():
         o = run("grep -c '^hellofs ' /proc/modules; mount -t hellofs -o ro none /mnt/h; echo AL_RC=$?; cat /mnt/h/hello.txt; grep '^hellofs ' /proc/modules | cut -d' ' -f1,5; grep hellofs /proc/filesystems; echo AL_END")
         check("mount of an unloaded known type autoloads it (alias fs hellofs hellofs)", "AL_RC=0" in o and "hello from" in o, o.strip()[-300:])
         check("autoloaded type listed in /proc/filesystems", re.search(r"nodev\s+hellofs", o) is not None, o.strip()[-200:])
+        # modsplit W0: modules.softdep (hellofs -> hello) loaded the soft dependency first.
+        o = run("grep -c '^hello ' /proc/modules; echo SD_END")
+        check("autoload loaded the softdep module first (modules.softdep)", re.search(r"(^|\n)1\s", o.replace("\r", "")) is not None, o.strip()[-120:])
         o = run("umount /mnt/h; kmodctl rmmod hellofs; echo RM_RC=$?; grep -c hellofs /proc/filesystems; mkdir -p /mnt/nx; mount -t nosuchfs none /mnt/nx; echo NX_RC=$?; "
                 "mount -t ext4 none /mnt/nx; echo EXT4_RC=$?; mount -t '../hellofs' none /mnt/nx; echo PATH_RC=$?; mount -t 'hellofs;x' none /mnt/nx; echo CHR_RC=$?; "
                 "grep -c '^hellofs ' /proc/modules; grep -c nosuchfs /proc/filesystems; echo NX_END")

@@ -63,7 +63,7 @@ bid_of() { cat "$OUT/ksyms-$1.ld.buildid"; }
 for v in "${variants[@]}"; do
     python3 "$HERE/ksyms.py" "$ROOT/target/final-$arch/$v" "$OUT/ksyms-$v.ld" >/dev/null
     mkdir -p "$OUT/initrd/lib/modules/$(bid_of $v)" "$OUT/rootfs/lib/modules/$(bid_of $v)"
-    : > "$OUT/alias-$v"
+    : > "$OUT/alias-$v"; : > "$OUT/softdep-$v"
 done
 
 # Host-side check with the loader's own validator.
@@ -125,6 +125,13 @@ build_one() { # build_one <name>: 0 = staged; any failure returns 1 after saying
             --alias "$OUT/alias-$v" || return 1
         "$CHECK" "$d/$name.kmod" "$arch" "$id" || return 1
         cp "$d/$name.kmod" "$OUT/rootfs/lib/modules/$id/$name.kmod" || return 1
+        # [package.metadata.kmod] softdep = ["other_module"]: loaded before this one (modules.softdep, `name: dep dep`).
+        python3 - "$ROOT/modules/$dash/Cargo.toml" "$name" >>"$OUT/softdep-$v" <<'PY' || return 1
+import sys, tomllib
+m = tomllib.load(open(sys.argv[1], "rb")).get("package", {}).get("metadata", {}).get("kmod", {})
+d = [x.replace("-", "_") for x in m.get("softdep", [])]
+if d: print(sys.argv[2] + ": " + " ".join(d))
+PY
     done
 }
 
@@ -153,6 +160,11 @@ for v in "${variants[@]}"; do
     awk '!seen[$0]++' "$load" > "$load.tmp" && mv "$load.tmp" "$load"
     [[ -s "$load" ]] || rm -f "$load"
     rm -f "$OUT/alias-$v"
+    if [[ -s "$OUT/softdep-$v" ]]; then
+        sort -u "$OUT/softdep-$v" > "$OUT/initrd/lib/modules/$id/modules.softdep"
+        cp "$OUT/initrd/lib/modules/$id/modules.softdep" "$OUT/rootfs/lib/modules/$id/modules.softdep"
+    fi
+    rm -f "$OUT/softdep-$v"
 done
 echo "kmod-build: staged $OUT"
 if [[ -n "$failed" ]]; then echo "kmod-build: FAILED ($arch):$failed" >&2; exit 1; fi
