@@ -99,13 +99,15 @@ fn detect() -> u8 {
     {
         if std::arch::is_aarch64_feature_detected!("crc") { 2 } else { 1 }
     }
-    #[cfg(all(target_arch = "aarch64", not(feature = "std"), feature = "kernel"))]
+    // Not on Apple hosts: reading ID registers from EL0 raises SIGILL there (host tools such as xlog link this with
+// `kernel`), so they take the software path.
+#[cfg(all(target_arch = "aarch64", not(feature = "std"), feature = "kernel", not(target_vendor = "apple")))]
     {
         let isar0: u64;
         unsafe { core::arch::asm!("mrs {}, id_aa64isar0_el1", out(reg) isar0, options(nomem, nostack)) };
         if (isar0 >> 16) & 0xf != 0 { 2 } else { 1 }
     }
-    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", any(feature = "std", feature = "kernel")))))]
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", any(feature = "std", all(feature = "kernel", not(target_vendor = "apple")))))))]
     { 1 }
 }
 
