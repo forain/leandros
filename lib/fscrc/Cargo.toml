@@ -1,0 +1,20 @@
+# CRC32c (Castagnoli) with hardware acceleration (x86_64 SSE4.2, aarch64 CRC) chosen at run
+# time and a slicing-by-8 software fallback. Integer registers only, so it is safe in kernel
+# code built without SIMD.
+#
+# Features: `std` (aarch64 detection via is_aarch64_feature_detected), `kernel` (aarch64
+# detection via mrs id_aa64isar0_el1). With neither, aarch64 uses the software path.
+# Host tests (the repo's .cargo config defaults to the kernel target):
+#   cargo test -p fscrc --target x86_64-unknown-linux-gnu --features std
+[package]
+name = "fscrc"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[features]
+std = []
+kernel = []
+
+[dependencies]

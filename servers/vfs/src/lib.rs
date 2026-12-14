@@ -8981,6 +8981,13 @@ pub static F2FS_DIO_BOUNCE_BYTES: core::sync::atomic::AtomicU64 = core::sync::at
 /// /proc/f2fsstat counters of the f2fs server's checkpoint and fsync paths (lane f2fsnlog1).
 pub static F2FS_CP_TOTAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_RF_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// LRF1 data-CRC counters (lane f2fs1fl): device flushes of fsync_rf, seal records, CRC entries
+/// written, records written in FLUSHED mode (flush before the record), last records dropped at mount.
+pub static F2FS_RF_FLUSH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static F2FS_RF_SEAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static F2FS_RF_DCRC_BLOCKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static F2FS_RF_FLUSHED_MODE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static F2FS_RF_DROP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_LX_CHAINED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_LX_FALLBACK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_LX_NODES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -9015,6 +9022,11 @@ fn gen_f2fsstat(drop: bool) -> Option<VnodeKind> {
     put("dio_bounce_bytes", F2FS_DIO_BOUNCE_BYTES.load(Relaxed));
     put("cp_total", F2FS_CP_TOTAL.load(Relaxed));
     put("rf_count", F2FS_RF_COUNT.load(Relaxed));
+    put("rf_flush", F2FS_RF_FLUSH.load(Relaxed));
+    put("rf_seal", F2FS_RF_SEAL.load(Relaxed));
+    put("rf_dcrc_blocks", F2FS_RF_DCRC_BLOCKS.load(Relaxed));
+    put("rf_flushed_mode", F2FS_RF_FLUSHED_MODE.load(Relaxed));
+    put("rf_drop", F2FS_RF_DROP.load(Relaxed));
     put("lx_chained", F2FS_LX_CHAINED.load(Relaxed));
     put("lx_fallback", F2FS_LX_FALLBACK.load(Relaxed));
     put("lx_nodes", F2FS_LX_NODES.load(Relaxed));

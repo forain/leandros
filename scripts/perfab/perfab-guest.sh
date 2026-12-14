@@ -51,7 +51,7 @@ fsrows() {
     [ "$1" != tmpfs ] && run1 "fs_$1" "$B" fs dropcheck "$2"
     [ "$3" = rw ] || return 0
     [ -n "$FSROWS" ] && return 0
-    for c in create_unlink1 create_unlink4 write_fsync untar copy copy_cfr; do run1 "fs_$1" "$B" fs $c "$2" "$fsecs"; done
+    for c in create_unlink1 create_unlink4 write_fsync bigappend untar copy copy_cfr; do run1 "fs_$1" "$B" fs $c "$2" "$fsecs"; done
 }
 
 for g in $GROUPS_; do

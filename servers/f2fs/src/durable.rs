@@ -155,6 +155,13 @@ const JIX_PER_BLK: usize = (BLOCK_SIZE - JIX_HDR) / 4;
 /// Roll-forward record header.
 const RF_MAGIC: u32 = 0x3146_524C; // "LRF1"
 const RF_FLAG_DENTRY: u32 = 1;
+/// The header carries `dcnt` (addr, crc32c) entries for the record's newly bound data blocks.
+const RF_FLAG_DCRC: u32 = 2;
+/// Flush #1 was issued before this record: no verification needed.
+const RF_FLAG_FLUSHED: u32 = 4;
+/// Seal record (a copy of the previous record's first node, written before an in-place overwrite).
+const RF_FLAG_SEAL: u32 = 8;
+const RF_DCNT_OFF: usize = 36;
 const RF_HDR: usize = 64;
 const RF_MAX_NODES: usize = (BLOCK_SIZE - RF_HDR) / 8;
 
@@ -227,6 +234,43 @@ pub(crate) fn lx_enabled() -> bool {
         }
     }
 }
+/// `f2fs.rfdcrc=0`: flush #1 before every record (the pre-f2fs1fl order), for A/B timing.
+fn rf_dcrc_enabled() -> bool {
+    static S: atomic::AtomicU8 = atomic::AtomicU8::new(0);
+    match S.load(atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = drivers::nvidia_probe::cmdline_opt("f2fs.rfdcrc").map_or(RF_DCRC_DEFAULT, |v| v != 0);
+            S.store(if on { 1 } else { 2 }, atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+const RF_DCRC_DEFAULT: bool = true;
+
+/// Device of the /mnt volume armed by `crash_arm`; the rfdrop/lxtorn hooks count only its fsyncs.
+static RFDROP_DEV: atomic::AtomicUsize = atomic::AtomicUsize::new(usize::MAX);
+
+/// `f2fs.rfdrop=K` (test only): the K-th record with data CRC entries is written without its data
+/// (a volatile cache that reordered the writes), then every write to the volume is dropped.
+fn rf_drop_hit(dev: usize) -> bool {
+    static N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+    let k = drivers::nvidia_probe::cmdline_opt("f2fs.rfdrop").unwrap_or(0) as u32;
+    k != 0 && dev == RFDROP_DEV.load(atomic::Ordering::SeqCst) && N.fetch_add(1, atomic::Ordering::Relaxed) + 1 == k
+}
+
+/// Power cut now: every further write and flush to `dev` fails.
+fn crash_kill(dev: usize) {
+    CRASH_DEV.store(dev, atomic::Ordering::SeqCst);
+    CRASH_LEFT.store(0, atomic::Ordering::SeqCst);
+    CRASH_HIT.store(true, atomic::Ordering::SeqCst);
+}
+
+/// `f2fs.rfverify=0` (negative control): skip the mount-time CRC check of the last record.
+fn rf_verify_enabled() -> bool { drivers::nvidia_probe::cmdline_opt("f2fs.rfverify").map_or(true, |v| v != 0) }
+pub(crate) use vfs_server::{F2FS_RF_FLUSH as RF_FLUSH, F2FS_RF_SEAL as RF_SEAL, F2FS_RF_DCRC_BLOCKS as RF_DCRC_BLOCKS,
+                      F2FS_RF_FLUSHED_MODE as RF_FLUSHED_MODE, F2FS_RF_DROP as RF_DROP};
 pub(crate) use vfs_server::{F2FS_CP_TOTAL as CP_TOTAL, F2FS_LX_CHAINED as LX_CHAINED,
                       F2FS_LX_FALLBACK as LX_FALLBACK, F2FS_LX_NODES as LX_NODES};
 
@@ -270,6 +314,7 @@ static CPFAIL_N: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 
 pub(crate) fn crash_arm(dev: usize, mount_point: &str) {
     if !mount_point.starts_with("/mnt/") { return; }
+    RFDROP_DEV.store(dev, atomic::Ordering::SeqCst);
     if drivers::nvidia_probe::cmdline_opt("f2fs.cpfail") == Some(1) {
         CPFAIL_DEV.store(dev, atomic::Ordering::SeqCst);
         dbg_str("[F2FS] cpfail test armed: every 3rd checkpoint snapshot fails\n");
@@ -478,6 +523,11 @@ pub(crate) struct Durable {
     pub ns: BTreeMap<u32, (u64, bool)>,
     /// CRC of each inode's last record in the current roll-forward era.
     pub rf_last: BTreeMap<u32, u32>,
+    /// Fresh data addresses already covered by a CRC entry this era (lane f2fs1fl).
+    pub rf_bound: BTreeSet<u32>,
+    /// The first node of the last record (ino, nid, addr, image): the body of a seal record.
+    /// The set of unsealed data blocks (U) lives in `cache.unsealed`.
+    pub rf_tail: Option<(u32, u32, u32, Box<[u8; BLOCK_SIZE]>)>,
     /// Free unprotected whole segments a journal could extend into (capped
     /// at CPJ_EXT_MAX), as of the last settled checkpoint (a throttle bound).
     pub ext_free: u32,
@@ -518,7 +568,7 @@ impl Durable {
             fresh_pending: BTreeMap::new(), fresh_inflight: BTreeMap::new(), nid_pending: BTreeSet::new(), nid_inflight: Vec::new(),
             nid_pool: Vec::new(), inflight_ver: 0, inflight_pack: 0, inflight_rf_start: 0,
             durable_ver: ver, durable_pack: pack, rf_next: 0, rf_end: 0, commit_unknown: false, rf_start: 0, rf_seq: 0,
-            ns: BTreeMap::new(), rf_last: BTreeMap::new(),
+            ns: BTreeMap::new(), rf_last: BTreeMap::new(), rf_bound: BTreeSet::new(), rf_tail: None,
             ext_free: 0, emerg_a: Vec::new(), emerg_b: Vec::new(),
             inflight_logs: [(u32::MAX, 0); 6], inflight_umount: false, lx_heads: [(u32::MAX, 0); 6], lx_seg: u32::MAX,
             lx_stamp: 0, lx_next: 0, lx_open: false, lx_flushed: false,
@@ -577,6 +627,31 @@ fn sit_valid(ms: &mut MountState, blk: u64) -> bool {
     let (blkno, off) = sit_entry_loc(ms, seg);
     let sit = ms.cache.read(ms.dev, blkno);
     sit[off + SIT_VMAP_OFF + b as usize / 8] & sit_vbit(b as usize) != 0
+}
+
+/// `blk` was bound by the last roll-forward record and no newer record is durable (U): a
+/// checkpoint journals it (its home is written after the commit) instead of writing it in place.
+fn is_unsealed(ms: &MountState, blk: u64) -> bool {
+    !ms.cache.unsealed.is_empty() && ms.cache.unsealed.contains(&(blk as u32))
+}
+
+fn is_fresh_inflight(ms: &MountState, blk: u64) -> bool {
+    let Some((seg, b)) = blkaddr_to_seg(ms, blk as u32) else { return false };
+    ms.dur.fresh_inflight.get(&seg).map_or(false, |m| m[b as usize / 64] & (1u64 << (b % 64)) != 0)
+}
+
+/// Node block `img` (of the inode itself when `is_inode`) holds data block addresses (not an
+/// indirect or xattr node, not an inline inode).
+fn node_has_addrs(img: &[u8; BLOCK_SIZE], is_inode: bool) -> bool {
+    if is_inode { return img[INO_INLINE] & (F2FS_INLINE_DATA | F2FS_INLINE_DENTRY) == 0; }
+    let ofs = r32(img, NODE_FOOTER + 8) >> 3;
+    match ofs {
+        0 => false,
+        1 | 2 => true,
+        NODE_OFS_IND1 | NODE_OFS_IND2 | NODE_OFS_DIND | NODE_OFS_XATTR => false,
+        _ if ofs > NODE_OFS_DIND => ofs < NODE_OFS_XATTR && (ofs - NODE_OFS_DIND - 1) % (LX_N + 1) != 0,
+        _ => true,
+    }
 }
 
 fn is_fresh(ms: &MountState, blk: u64) -> bool {
@@ -777,6 +852,11 @@ pub(crate) fn settle(ms: &mut MountState) {
         ms.dur.rf_end = if st == 0 { 0 } else { pack_room(ms) };
         ms.dur.rf_seq = 0;
         ms.dur.rf_last.clear();
+        // A new era: the old records are dead, and the checkpoint wrote every unsealed block
+        // (journaled, so their homes landed only after the commit).
+        ms.dur.rf_bound.clear();
+        ms.dur.rf_tail = None;
+        ms.cache.unsealed.clear();
         ms.dur.commit_unknown = false;
         // (cp_total is counted once, where the checkpoint starts: here it
         // counted every unlocked checkpoint twice, lane f2fsckpt3.)
@@ -877,7 +957,7 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
         // may still be valid in the durable checkpoint, and a journaled
         // copy would be replayed over its next owner after a crash.
         if m.blk_no >= main && !sit_valid(ms, m.blk_no) { dead.push(i); continue; }
-        if m.blk_no >= main && (m.udata || is_fresh(ms, m.blk_no)) { direct_idx.push(i); } else { jidx.push(i); }
+        if m.blk_no >= main && (m.udata || is_fresh(ms, m.blk_no)) && !is_unsealed(ms, m.blk_no) { direct_idx.push(i); } else { jidx.push(i); }
     }
     let j = jidx.len();
     let h = (j + JIX_PER_BLK - 1) / JIX_PER_BLK;
@@ -1287,10 +1367,10 @@ fn lx_build_chain(ms: &mut MountState, ino: u32, dentry: bool, ia: u32, pino: u3
 
 /// `f2fs.lxtorn=K` (test only): the K-th chained fsync writes its chain, then
 /// stops before the LRF1 record (a torn fsync).
-fn lx_torn_hit() -> bool {
+fn lx_torn_hit(dev: usize) -> bool {
     static N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
     let k = drivers::nvidia_probe::cmdline_opt("f2fs.lxtorn").unwrap_or(0) as u32;
-    k != 0 && N.fetch_add(1, atomic::Ordering::Relaxed) + 1 == k
+    k != 0 && dev == RFDROP_DEV.load(atomic::Ordering::SeqCst) && N.fetch_add(1, atomic::Ordering::Relaxed) + 1 == k
 }
 
 /// fsync of regular file `ino` by roll-forward record. None: not possible
@@ -1300,7 +1380,9 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
     if !rf_enabled() { return None; }
     let _cp = CP_MUTEX.lock();
     struct P1 { dev: usize, runs: Vec<(u64, Vec<u8>)>, rec: Vec<u8>, at: u64, era: u64, pos: u32,
-                chain: Vec<u8>, chain_at: u64, chain_n: u32, first: bool }
+                chain: Vec<u8>, chain_at: u64, chain_n: u32, first: bool,
+                seal_rec: Vec<u8>, seal_at: u64, nb: Vec<(u32, u32)>, fl_bound: Vec<u32>, flushed_mode: bool,
+                tail: Option<(u32, u32, u32, Box<[u8; BLOCK_SIZE]>)>, need: u32 }
     let p1 = {
         let mut mounts = lock_mounts();
         let ms = mounts.iter_mut().flatten().find(|m| m.port == port)?;
@@ -1347,22 +1429,112 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
             }
         } else { (Vec::new(), 0, 0) };
         let need = if node_idx.is_empty() { 0 } else { 1 + node_idx.len() as u32 };
-        if ms.dur.rf_next + need > ms.dur.rf_end { rf_full_note(); return None; }
+        let dcrc = rf_dcrc_enabled();
+        // V2: the newly bound data blocks of this record get a CRC32c entry (NB).
+        // `flushed_mode`: flush #1 stands in for them (knob off, overflow, content unavailable).
+        let mut flushed_mode = !dcrc;
+        let mut nb: Vec<(u32, u32)> = Vec::new();
+        // FLUSHED mode (overflow): flush #1 covers these, so they still join rf_bound (R6) in Phase 3.
+        let mut fl_bound: Vec<u32> = Vec::new();
+        if need > 0 && dcrc {
+            let main_end = main + ms.sb.seg_cnt_main as u64 * ms.sb.blocks_per_seg as u64;
+            let mut set: BTreeSet<u32> = BTreeSet::new();
+            for &(i, nid) in &node_idx {
+                let img = ms.cache.data(i);
+                if !node_has_addrs(img, nid == ino) { continue; }
+                let n = if nid == ino { inode_max_direct(img) } else { ADDRS_PER_BLOCK };
+                for q in 0..n {
+                    let a = if nid == ino { inode_get_blkaddr(img, q) } else { dnode_get_blkaddr(img, q) };
+                    if a == 0 || a == NEW_ADDR || (a as u64) < main || (a as u64) >= main_end { continue; }
+                    if ms.dur.rf_bound.contains(&a) { continue; }
+                    if is_fresh(ms, a as u64) || is_fresh_inflight(ms, a as u64) { set.insert(a); }
+                }
+            }
+            if set.len() > RF_MAX_NODES - node_idx.len() { flushed_mode = true; }
+            else {
+                for &a in &set {
+                    let crc = match ms.cache.find(a as u64) {
+                        Some(i) => {
+                            let m = ms.cache.meta[i];
+                            if m.dirty && !data_idx.contains(&i) {
+                                // R5: dirty, not tagged with this inode: it joins the runs.
+                                if m.udata { data_idx.push(i); } else { flushed_mode = true; break; }
+                            }
+                            fscrc::crc32c_sum(ms.cache.data(i))
+                        }
+                        None => {
+                            let mut b = [0u8; BLOCK_SIZE];
+                            if !virtio_blk::read_block(ms.dev, a as u64, &mut b) { flushed_mode = true; break; }
+                            fscrc::crc32c_sum(&b)
+                        }
+                    };
+                    nb.push((a, crc));
+                }
+            }
+            if flushed_mode {
+                nb.clear();
+                // Overflow only (not a read failure): every block of the set is either clean or
+                // written by this record's runs, and flush #1 makes them durable.
+                if set.len() > RF_MAX_NODES - node_idx.len() {
+                    for &a in &set {
+                        let covered = match ms.cache.find(a as u64) {
+                            Some(i) => !ms.cache.meta[i].dirty || data_idx.contains(&i),
+                            None => true,
+                        };
+                        if covered { fl_bound.push(a); }
+                    }
+                }
+            }
+        }
+        // V3: an in-place write of a block the last record left unsealed needs a seal first.
+        let seal = !ms.cache.unsealed.is_empty()
+            && data_idx.iter().any(|&i| ms.cache.unsealed.contains(&(ms.cache.meta[i].blk_no as u32)));
+        let spare = if dcrc && need > 0 { 2 } else { 0 };
+        let seal_blocks = if seal { 2 } else { 0 };
+        if seal && ms.dur.rf_tail.is_none() { rf_full_note(); return None; }
+        if ms.dur.rf_next + need + seal_blocks + spare > ms.dur.rf_end && (need > 0 || seal) { rf_full_note(); return None; }
+        let mut seal_rec: Vec<u8> = Vec::new();
+        let mut seal_at = 0u64;
+        if seal {
+            let Some(t) = ms.dur.rf_tail.as_ref() else { return None };
+            if seal_rec.try_reserve_exact(2 * BLOCK_SIZE).is_err() { return None; }
+            seal_rec.resize(BLOCK_SIZE, 0);
+            w32(&mut seal_rec, 0, RF_MAGIC);
+            w32(&mut seal_rec, 4, RF_FLAG_SEAL);
+            w64(&mut seal_rec, 8, ms.dur.durable_ver);
+            w32(&mut seal_rec, 16, ms.dur.rf_seq);
+            w32(&mut seal_rec, 20, 1);
+            w32(&mut seal_rec, 28, t.0);
+            w32(&mut seal_rec, RF_HDR, t.1);
+            w32(&mut seal_rec, RF_HDR + 4, t.2);
+            seal_rec.extend_from_slice(&t.3[..]);
+            let crc = crc32_upd(crc32_upd(0, &seal_rec[..BLOCK_SIZE]), &seal_rec[BLOCK_SIZE..]);
+            w32(&mut seal_rec, 24, crc);
+            seal_at = pack_base(ms, ms.dur.durable_pack) + ms.dur.rf_next as u64;
+        }
         // The record.
         let mut rec: Vec<u8> = Vec::new();
         if rec.try_reserve_exact(need as usize * BLOCK_SIZE).is_err() { return None; }
         if need > 0 {
             rec.resize(BLOCK_SIZE, 0);
             w32(&mut rec, 0, RF_MAGIC);
-            w32(&mut rec, 4, if dentry { RF_FLAG_DENTRY } else { 0 });
+            let mut fl = if dentry { RF_FLAG_DENTRY } else { 0 };
+            if !nb.is_empty() { fl |= RF_FLAG_DCRC; }
+            if flushed_mode { fl |= RF_FLAG_FLUSHED; }
+            w32(&mut rec, 4, fl);
             w64(&mut rec, 8, ms.dur.durable_ver);
-            w32(&mut rec, 16, ms.dur.rf_seq);
+            w32(&mut rec, 16, ms.dur.rf_seq + if seal { 1 } else { 0 });
             w32(&mut rec, 20, node_idx.len() as u32);
             w32(&mut rec, 28, ino);
             w32(&mut rec, 32, pino);
+            w16(&mut rec, RF_DCNT_OFF, nb.len() as u16);
             for (q, &(i, nid)) in node_idx.iter().enumerate() {
                 w32(&mut rec, RF_HDR + 8 * q, nid);
                 w32(&mut rec, RF_HDR + 8 * q + 4, ms.cache.meta[i].blk_no as u32);
+            }
+            for (q, &(a, c)) in nb.iter().enumerate() {
+                w32(&mut rec, RF_HDR + 8 * (node_idx.len() + q), a);
+                w32(&mut rec, RF_HDR + 8 * (node_idx.len() + q) + 4, c);
             }
             for &(i, _) in &node_idx { rec.extend_from_slice(ms.cache.data(i)); }
             let crc = crc32_upd(crc32_upd(0, &rec[..BLOCK_SIZE]), &rec[BLOCK_SIZE..]);
@@ -1387,6 +1559,15 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
             k += n;
         }
         for &i in &data_idx { ms.cache.set_flags(i, false, true); }
+        let tail = if need > 0 {
+            let mut img: Box<[u8; BLOCK_SIZE]> = Box::new([0u8; BLOCK_SIZE]);
+            img.copy_from_slice(ms.cache.data(node_idx[0].0));
+            Some((ino, node_idx[0].1, ms.cache.meta[node_idx[0].0].blk_no as u32, img))
+        } else { None };
+        // R1: the blocks this record binds are unsealed from now on (a re-dirtied one must not be
+        // written in place or by a checkpoint before a newer record is durable).
+        if !nb.is_empty() { for &(a, _) in &nb { ms.cache.unsealed.insert(a); } }
+        if seal { ms.dur.rf_seq += 1; ms.dur.rf_next += 2; }
         let pos = ms.dur.rf_next;
         ms.dur.rf_next += need;
         let first = !ms.dur.lx_flushed;
@@ -1402,20 +1583,31 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         if need > 0 { ms.dur.rf_seq += 1; }
         let at = pack_base(ms, ms.dur.durable_pack) + pos as u64;
         WB_INFLIGHT.store(true, atomic::Ordering::Release);
-        P1 { dev: ms.dev, runs, rec, at, era: ms.dur.durable_ver, pos, chain, chain_at, chain_n, first }
+        P1 { dev: ms.dev, runs, rec, at, era: ms.dur.durable_ver, pos, chain, chain_at, chain_n, first,
+             seal_rec, seal_at, nb, fl_bound, flushed_mode, tail, need }
     };
-    // Phase 2: data, flush, record, flush.
+    // Phase 2: [seal, flush], data, [flush #1 if needed], chain, record, flush #2. Every step is
+    // gated on `ok`; a failed seal must never be followed by the overwrite it protects.
     let mut ok = true;
     let mut cmds = 0u32;
-    for (start, data) in &p1.runs { ok &= dws(p1.dev, *start, data, &mut cmds); }
+    let sealed = !p1.seal_rec.is_empty();
+    if sealed {
+        ok &= dws(p1.dev, p1.seal_at, &p1.seal_rec, &mut cmds);
+        if ok { RF_FLUSH.fetch_add(1, atomic::Ordering::Relaxed); ok &= dflush(p1.dev); }
+        if ok { RF_SEAL.fetch_add(1, atomic::Ordering::Relaxed); }
+    }
+    let dropped = ok && !p1.nb.is_empty() && rf_drop_hit(p1.dev);
+    // Gated on `ok`: after a failed write no later write may be issued (R3).
+    if !dropped { for (start, data) in &p1.runs { if ok { ok &= dws(p1.dev, *start, data, &mut cmds); } } }
     let has_chain = !p1.chain.is_empty();
     let ev = EVICT_UNFLUSHED.swap(false, atomic::Ordering::AcqRel);
     // M6: the first chain write of an era is preceded by a flush, even with no data runs.
-    if !p1.runs.is_empty() || ev || (has_chain && p1.first) { ok &= dflush(p1.dev); }
+    let f1 = ev || (has_chain && p1.first) || (!p1.runs.is_empty() && p1.flushed_mode);
+    if ok && f1 { RF_FLUSH.fetch_add(1, atomic::Ordering::Relaxed); ok &= dflush(p1.dev); }
     let mut torn = false;
     if ok && has_chain {
         ok &= dws(p1.dev, p1.chain_at, &p1.chain, &mut cmds);
-        if ok && lx_torn_hit() {
+        if ok && lx_torn_hit(p1.dev) {
             ok &= dflush(p1.dev);
             dbg_str("[F2FS] lxtorn hit\n");
             torn = true;
@@ -1425,7 +1617,19 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
     if ok && !p1.rec.is_empty() {
         ok &= dws(p1.dev, p1.at, &p1.rec, &mut cmds);
     }
-    if ok && (has_chain || !p1.rec.is_empty()) { ok &= dflush(p1.dev); }
+    if ok && (has_chain || !p1.rec.is_empty() || (!p1.runs.is_empty() && !p1.flushed_mode)) {
+        RF_FLUSH.fetch_add(1, atomic::Ordering::Relaxed);
+        ok &= dflush(p1.dev);
+    }
+    if dropped && ok {
+        // Test hook: the data runs never reached the medium; nothing more does either.
+        dbg_str("[F2FS] rfdrop hit dev ");
+        dbg_dec(p1.dev);
+        dbg_str(" ino ");
+        dbg_dec(ino as usize);
+        dbg_str("\n");
+        crash_kill(p1.dev);
+    }
     WB_INFLIGHT.store(false, atomic::Ordering::Release);
     // Phase 3.
     let mut mounts = lock_mounts();
@@ -1444,6 +1648,20 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
             // A torn record may lie at `pos`: no more records this era.
             ms.dur.rf_end = 0;
             let _ = p1.pos;
+        }
+        if ok && ms.dur.durable_ver == p1.era {
+            // R6: this record is durable, so the last one (and everything before it) is proven.
+            if p1.need > 0 {
+                for &(a, _) in &p1.nb { ms.dur.rf_bound.insert(a); }
+                for &a in &p1.fl_bound { ms.dur.rf_bound.insert(a); }
+                ms.cache.unsealed.clear();
+                for &(a, _) in &p1.nb { ms.cache.unsealed.insert(a); }
+                ms.dur.rf_tail = p1.tail;
+            } else if sealed {
+                ms.cache.unsealed.clear();
+            }
+            if !p1.nb.is_empty() { RF_DCRC_BLOCKS.fetch_add(p1.nb.len() as u64, atomic::Ordering::Relaxed); }
+            if p1.flushed_mode && p1.need > 0 { RF_FLUSHED_MODE.fetch_add(1, atomic::Ordering::Relaxed); }
         }
         if ms.dur.durable_ver == p1.era && has_chain {
             if ok { ms.dur.lx_flushed = true; } else { ms.dur.lx_open = false; }
@@ -1465,7 +1683,31 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
 // ── Mount: roll-forward recovery ─────────────────────────────────────────────
 
 /// One record read back at mount.
-struct Rec { ino: u32, pino: u32, dentry: bool, nodes: Vec<(u32, u32)>, imgs: Vec<u8> }
+struct Rec { ino: u32, pino: u32, dentry: bool, nodes: Vec<(u32, u32)>, imgs: Vec<u8>,
+             pos: u32, flags: u32, dents: Vec<(u32, u32)> }
+
+/// Check the data entries of the last record `l`: the address of the first block whose content does
+/// not match its CRC32c (stale or foreign content: the data never landed). A read error (EIO is not
+/// stale content) keeps the record.
+fn rec_data_missing(dev: usize, l: &Rec) -> Option<u32> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut k = 0;
+    while k < l.dents.len() {
+        let mut n = 1;
+        while k + n < l.dents.len() && n < 64 && l.dents[k + n].0 == l.dents[k].0 + n as u32 { n += 1; }
+        buf.clear();
+        buf.resize(n * BLOCK_SIZE, 0);
+        if !virtio_blk::read_blocks(dev, l.dents[k].0 as u64, &mut buf) {
+            dbg_str("[F2FS] roll-forward: data block read error, last record kept\n");
+            return None;
+        }
+        for q in 0..n {
+            if fscrc::crc32c_sum(&buf[q * BLOCK_SIZE..(q + 1) * BLOCK_SIZE]) != l.dents[k + q].1 { return Some(l.dents[k + q].0); }
+        }
+        k += n;
+    }
+    None
+}
 
 /// Records of era `ver` in pack `base` from `start`; returns them and the
 /// block after the last valid one.
@@ -1478,7 +1720,8 @@ fn read_records(dev: usize, base: u64, start: u32, end: u32, ver: u64) -> (Vec<R
         if !virtio_blk::read_block(dev, base + pos as u64, &mut hdr) { break; }
         if r32(&hdr, 0) != RF_MAGIC || r64(&hdr, 8) != ver || r32(&hdr, 16) != seq { break; }
         let n = r32(&hdr, 20) as usize;
-        if n == 0 || n > RF_MAX_NODES || pos + 1 + n as u32 > end { break; }
+        let dcnt = r16(&hdr, RF_DCNT_OFF) as usize;
+        if n == 0 || n > RF_MAX_NODES || n + dcnt > RF_MAX_NODES || pos + 1 + n as u32 > end { break; }
         let mut imgs = alloc::vec![0u8; n * BLOCK_SIZE];
         if !virtio_blk::read_blocks(dev, base + pos as u64 + 1, &mut imgs) { break; }
         let want = r32(&hdr, 24);
@@ -1486,8 +1729,12 @@ fn read_records(dev: usize, base: u64, start: u32, end: u32, ver: u64) -> (Vec<R
         w32(&mut h0, 24, 0);
         if crc32_upd(crc32_upd(0, &h0), &imgs) != want { break; }
         let nodes = (0..n).map(|q| (r32(&hdr, RF_HDR + 8 * q), r32(&hdr, RF_HDR + 8 * q + 4))).collect();
-        out.push(Rec { ino: r32(&hdr, 28), pino: r32(&hdr, 32), dentry: r32(&hdr, 4) & RF_FLAG_DENTRY != 0,
-                       nodes, imgs });
+        let flags = r32(&hdr, 4);
+        let dents = if flags & RF_FLAG_DCRC != 0 {
+            (0..dcnt).map(|q| (r32(&hdr, RF_HDR + 8 * (n + q)), r32(&hdr, RF_HDR + 8 * (n + q) + 4))).collect()
+        } else { Vec::new() };
+        out.push(Rec { ino: r32(&hdr, 28), pino: r32(&hdr, 32), dentry: flags & RF_FLAG_DENTRY != 0,
+                       nodes, imgs, pos, flags, dents });
         pos += 1 + n as u32;
         seq += 1;
     }
@@ -1520,7 +1767,35 @@ fn sit_set(ms: &mut MountState, a: u32, used: bool) {
 pub(crate) fn recover(ms: &mut MountState, rf_start: u32, tail: u32) -> u32 {
     let base = pack_base(ms, ms.dur.durable_pack);
     let end = pack_blocks(ms) - ms.sb.cp_payload - tail;
-    let (recs, next, seq) = read_records(ms.dev, base, rf_start, end, ms.dur.durable_ver);
+    let (mut recs, mut next, mut seq) = read_records(ms.dev, base, rf_start, end, ms.dur.durable_ver);
+    // V1: only the last record can have outrun its data (every earlier record is proven durable by
+    // the valid record after it).
+    if rf_verify_enabled() {
+        if let Some(l) = recs.last() {
+            if l.flags & RF_FLAG_DCRC != 0 && l.flags & (RF_FLAG_SEAL | RF_FLAG_FLUSHED) == 0 {
+                if let Some(a) = rec_data_missing(ms.dev, l) {
+                    dbg_str("[F2FS] roll-forward: last record dropped (data block ");
+                    dbg_dec(a as usize);
+                    dbg_str(" not on the medium)\n");
+                    RF_DROP.fetch_add(1, atomic::Ordering::Relaxed);
+                    next = l.pos;
+                    seq -= 1;
+                    recs.pop();
+                }
+            }
+        }
+    }
+    // The last record's blocks stay unsealed until a newer record lands (V3), also across the mount.
+    ms.cache.unsealed.clear();
+    ms.dur.rf_tail = None;
+    if let Some(l) = recs.last() {
+        if l.flags & (RF_FLAG_SEAL | RF_FLAG_FLUSHED) == 0 && !l.dents.is_empty() {
+            for &(a, _) in &l.dents { ms.cache.unsealed.insert(a); }
+            let mut img = Box::new([0u8; BLOCK_SIZE]);
+            img.copy_from_slice(&l.imgs[..BLOCK_SIZE]);
+            ms.dur.rf_tail = Some((l.ino, l.nodes[0].0, l.nodes[0].1, img));
+        }
+    }
     ms.dur.rf_next = if rf_start == 0 { 0 } else { next };
     ms.dur.rf_end = if rf_start == 0 { 0 } else { end };
     ms.dur.rf_start = rf_start;
@@ -1819,7 +2094,7 @@ fn cp_emergency_in(ms: &mut MountState, umount: bool, a: &mut Vec<u32>, b: &mut 
         let m = ms.cache.meta[i];
         if m.blk_no >= cp_lo && m.blk_no < cp_hi { continue; }
         if m.blk_no >= main && !sit_valid(ms, m.blk_no) { ms.cache.set_flags(i, false, false); continue; }
-        if m.blk_no >= main && (m.udata || is_fresh(ms, m.blk_no)) {
+        if m.blk_no >= main && (m.udata || is_fresh(ms, m.blk_no)) && !is_unsealed(ms, m.blk_no) {
             a[nd] = i as u32;
             nd += 1;
         } else {
