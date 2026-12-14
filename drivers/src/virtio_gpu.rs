@@ -4515,7 +4515,9 @@ pub fn res_census_log() {
     crate::kenv::pci::serial_debug("\n");
 }
 
-static HOST_RENDERED: spin::Mutex<Vec<u32>> = spin::Mutex::new(Vec::new());
+// IRQ-safe: read from the flip/fence service that runs in the tick (and from the
+// panic flush when the panic is raised in IRQ context).
+static HOST_RENDERED: sched::ksync::KSpinLock<Vec<u32>> = sched::ksync::KSpinLock::new(Vec::new());
 
 pub fn mark_host_rendered(res_id: u32) {
     let mut v = HOST_RENDERED.lock();
