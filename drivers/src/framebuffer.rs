@@ -1713,12 +1713,16 @@ fn fb_putc_locked(fb: &mut Framebuffer, c: u8) {
 /// panicking context (or the one it interrupted) may hold the lock, so never
 /// block on it. Bounded retry, then `None` (serial and klog keep the text).
 fn fb_lock_panic() -> Option<spin::MutexGuard<'static, Framebuffer>> {
-    for _ in 0..20_000 {
+    // After one bounded failure the holder is presumed dead: one try per call.
+    let spins = if PANIC_FB_GAVE_UP.load(core::sync::atomic::Ordering::Relaxed) { 1 } else { 20_000 };
+    for _ in 0..spins {
         if let Some(g) = KERNEL_FB.try_lock() { return Some(g); }
         core::hint::spin_loop();
     }
+    PANIC_FB_GAVE_UP.store(true, core::sync::atomic::Ordering::Relaxed);
     None
 }
+static PANIC_FB_GAVE_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// From IRQ context this never blocks: `KERNEL_FB` is held with IRQs on by
 /// task-context output, so a blocking take would spin forever. A failed
@@ -1981,9 +1985,15 @@ pub fn fb_flush() {
         if panicking {
             // Never block on the device lock in a panic: the holder may be the
             // context that died.
-            if let Some(mut g) = crate::vgpu::try_lock_held() {
-                if let Some(mut gpu) = g.dev() {
-                    gpu.flush(1, x as u32, y as u32, w as u32, h as u32);
+            match crate::vgpu::try_lock_held() {
+                Some(mut g) => {
+                    if let Some(mut gpu) = g.dev() {
+                        gpu.flush(1, x as u32, y as u32, w as u32, h as u32);
+                    }
+                }
+                None => {
+                    // Keep the rectangle for the next panic flush.
+                    if let Some(mut fb) = fb_lock_panic() { fb.mark_dirty(x, y, w, h); }
                 }
             }
             return;

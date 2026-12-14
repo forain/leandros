@@ -770,8 +770,15 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg_ptr: usize) -> Message {
         }
     };
     let r = termios_ioctl(cmd, arg_ptr, &mut t);
-    let mut console = CONSOLE_TERMIOS.lock();
-    if let Some(c) = get_or_create_console(pid, &mut *console) { c.termios = t; }
+    // Only the set commands change the record: a get snapshot stored back
+    // would overwrite a concurrent set from a sibling thread. Lookup only, so
+    // a process that exited mid-ioctl does not get a slot re-created.
+    let is_set = matches!(cmd, 0x5402 | 0x5403 | 0x5404 | 0x402C_542B | 0x402C_542C | 0x402C_542D);
+    if is_set {
+        let mut console = CONSOLE_TERMIOS.lock();
+        let hwm = console_hwm();
+        if let Some(c) = console[..hwm].iter_mut().find(|c| c.in_use && c.pid == pid) { c.termios = t; }
+    }
     r
 }
 

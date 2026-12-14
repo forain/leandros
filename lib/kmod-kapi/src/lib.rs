@@ -359,6 +359,7 @@ pub mod sched {
         use core::ops::{Deref, DerefMut};
         /// The kernel's `KSemaphore` surface used by the SD driver, over the kapi semaphore (lazy handle).
         pub use crate::ksync::KSemaphore;
+        pub use crate::ksync::KSpinLock;
         pub struct KMutex<T> { h: usize, v: UnsafeCell<T> }
         unsafe impl<T: Send> Send for KMutex<T> {}
         unsafe impl<T: Send> Sync for KMutex<T> {}
