@@ -192,7 +192,11 @@ pub mod cmdline_secrets;
 /// Wrong-passphrase block policy of the manager (host-tested in drivers/brcmf-tests).
 #[cfg(feature = "wifi-stack")] pub mod wifi_wrongkey;
 /// The control seam between /dev/netctl and Wi-Fi backends (types only so far).
+pub mod wifi_api_types;
 pub mod wifi_api;
+#[cfg(any(feature = "wifi-stack", feature = "wifi-stack-api"))] pub mod wifi_ops_abi;
+#[cfg(all(feature = "wifi-stack-api", not(feature = "wifi-stack")))] pub mod wifi_shim;
+#[cfg(all(feature = "wifi-stack-api", not(feature = "wifi-stack")))] pub use wifi_shim::wifi_class;
 /// The Wi-Fi connection manager behind that seam (iwlwifi.mgr=1, wifi_sim).
 #[cfg(feature = "wifi-stack")] pub mod wifi_pure;
 #[cfg(feature = "wifi-stack")] pub mod wifi_sae;

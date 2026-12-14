@@ -14,3 +14,6 @@ kmod-kapi = { path = "../../lib/kmod-kapi" }
 leandros-lib = { path = "../../lib" }
 spin = { workspace = true }
 netctl-abi = { path = "../../lib/netctl-abi" }
+
+[package.metadata.kmod]
+softdep = ["wifi_stack"]

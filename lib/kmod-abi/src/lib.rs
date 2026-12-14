@@ -113,6 +113,8 @@ impl RegKind {
     pub const CHRDEV: RegKind = RegKind(26);
     /// The Pi 5 HEVC core's `KHevcOps` table (`kapi_hevc_register`), permanent.
     pub const HEVC: RegKind = RegKind(27);
+    /// The `wifi_stack` module's `KWifiClassOps` table (`kapi_wifi_class_register`), permanent.
+    pub const WIFI_STACK: RegKind = RegKind(28);
 }
 
 /// Device-id table entry (`.kmod.ids`), 16 bytes. PCI: a=vendor, b=device (0xffff = any).
@@ -539,6 +541,11 @@ pub mod sys {
         pub fn kapi_preempt_enable();
         pub fn kapi_random_fill(buf: *mut u8, len: usize);
         pub fn kapi_wifi_register(owner: super::KmodId, ops: *const u8, ctx: usize, legacy: *const u8) -> i32;
+        pub fn kapi_wifi_class_register(owner: super::KmodId, ops: *const u8, size: usize) -> i32;
+        pub fn kapi_wifi_backend_register(owner: super::KmodId, ifindex: u32, ops: *const u8) -> i32;
+        pub fn kapi_wifi_backend_unregister(owner: super::KmodId, ifindex: u32) -> bool;
+        pub fn kapi_wifi_emit(ifindex: u32, kind: u32, rec: *const u8);
+        pub fn kapi_wifi_profiles(gen: *mut u32, buf: *mut u8, cap: usize) -> usize;
         pub fn kapi_drm_register(owner: super::KmodId, ops: *const u8, ctx: usize) -> i32;
         pub fn kapi_kms_register(owner: super::KmodId, kind: u32, ops: *const u8, ctx: usize) -> i32;
         pub fn kapi_kms_set_internal_panel(v: bool);

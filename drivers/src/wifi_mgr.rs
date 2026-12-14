@@ -98,10 +98,7 @@ const EVENT_RING: usize = 256;
 /// Commands queued at most (Scan requests are merged).
 const CMD_QUEUE_MAX: usize = 32;
 
-extern "C" {
-    fn serial_print_str_raw(s: *const u8, len: usize);
-}
-
+use crate::kenv::sched;
 fn now_ms() -> u64 { sched::monotonic_ns() / 1_000_000 }
 
 fn msleep(ms: u64) { sched::kthread::msleep(ms) }
@@ -468,8 +465,7 @@ impl Mgr {
         s.push_str("] ");
         s.push_str(msg);
         s.push('\n');
-        // SAFETY: the kernel's raw serial writer takes a pointer and length.
-        unsafe { serial_print_str_raw(s.as_ptr(), s.len()); }
+        crate::kenv::serial_raw(&s);
     }
 
     /// The ifindex events are tagged with (0 before [`Mgr::attach`]).
