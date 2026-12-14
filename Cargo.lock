@@ -585,6 +585,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-rpi-hevc"
+version = "0.1.0"
+dependencies = [
+ "hevcparse",
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
+ "spin",
+]
+
+[[package]]
 name = "kmod-rt"
 version = "0.1.0"
 dependencies = [

@@ -148,6 +148,7 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         // Idempotent: a normal unload already removed the netif in unbind_upper.
         RegKind::NETDEV => { super::exports::netdev_unregister(handle); true }
         RegKind::V3D => { drivers::v3d_class::unregister(); true }
+        RegKind::HEVC => true, // permanent: the table is never withdrawn
         RegKind::WORKQ => { super::exports::wq_release(handle); true }
         RegKind::FBHOLD => { super::exports::fbhold_release(owner, handle); true }
         RegKind::GPUHOOK => { super::exports::gpuhook_release(owner); true }
@@ -178,6 +179,7 @@ pub fn busy_reason(id: KmodId) -> Option<&'static str> {
             RegKind::SND => { if super::exports::snd_busy() { return Some("sound open"); } }
             RegKind::DRM | RegKind::KMS => return Some("display in use"),
             RegKind::V3D => return Some("gpu in use"),
+            RegKind::HEVC => return Some("video decoder registered"),
             RegKind::BRINGUP => return Some("gpu bring-up in progress"),
             RegKind::FSTYPE => { if super::exports::fs_busy(id, h) { return Some("filesystem in use"); } }
             RegKind::CHRDEV => { if super::exports::chrdev_busy(h) { return Some("device in use"); } }

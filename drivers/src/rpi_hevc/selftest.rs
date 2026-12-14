@@ -4,7 +4,7 @@
 use super::hw::{upload_cmds, Core, DmaBuf, PicBufs, RunError, SerrorCheck};
 use super::sizing;
 use super::job::{self, DpbEntry, Plan, Pps as JPps, Slice as JSlice, Sps as JSps};
-use crate::pci::serial_debug;
+use crate::kenv::hevc::serial_debug;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;

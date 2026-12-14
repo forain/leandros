@@ -5,13 +5,15 @@
 //! words. One `[hevc] ...` line per fact. Nothing is mapped for DMA and no node is created.
 pub mod regs;
 pub mod job;
-#[cfg(feature = "rpi-hevc")]
+#[cfg(feature = "rpi-hevc-api")]
 pub mod front;
 pub mod sand;
 pub mod sand30;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
 pub mod stateless;
 pub mod sizing;
+#[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc-api"))]
+pub mod api;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
 pub mod selftest;
 
@@ -19,20 +21,19 @@ pub fn probe_enabled(cmdline: &str) -> bool {
     cmdline.split_ascii_whitespace().any(|t| t == "hevc.probe=1")
 }
 
-#[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
+#[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
 pub use hw::probe_boot;
 
-#[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
+#[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
 pub mod hw {
     use super::regs::*;
     use super::*;
-    use crate::pci::serial_debug;
+    use crate::kenv::hevc::{irq, mm, rpi_mailbox, sched, serial_debug};
     use alloc::format;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use leandros_lib::mmio::{MmioRd, MmioWr};
     use mm::kva::{ioremap, CacheMode};
 
-    pub type SerrorCheck = fn() -> Option<u64>;
 
     fn rd(base: usize, off: usize) -> u32 { unsafe { ((base + off) as *const u32).mmio_read() } }
     fn wr(base: usize, off: usize, v: u32) { unsafe { ((base + off) as *mut u32).mmio_write(v) } }
@@ -46,7 +47,7 @@ pub mod hw {
         msg[2] = tag;
         msg[3] = (n * 4) as u32;
         msg[5..5 + n].copy_from_slice(&vals[..n]);
-        let r = unsafe { crate::kenv::v3d::mbox_property(hhdm, &msg[..words]) }.ok()?;
+        let r = unsafe { crate::kenv::hevc::mbox_property(hhdm, &msg[..words]) }.ok()?;
         if r[4] & 0x8000_0000 == 0 { return None; }
         let mut out = [0u32; 3];
         out[..n].copy_from_slice(&r[5..5 + n]);
@@ -68,9 +69,9 @@ pub mod hw {
         let map = |p: u64, l: usize| ioremap(p, l, CacheMode::Uncached);
         let (Some(iommu), Some(iommuc), Some(hevc), Some(intc), Some(mbox)) = (
             map(IOMMU2_PHYS, IOMMU_LEN), map(IOMMUC_PHYS, IOMMU_LEN), map(HEVC_PHYS, HEVC_LEN),
-            map(INTC_PHYS, INTC_LEN), map(crate::rpi_mailbox::MBOX_BASE_PHYS as u64, 0x40),
+            map(INTC_PHYS, INTC_LEN), map(rpi_mailbox::MBOX_BASE_PHYS as u64, 0x40),
         ) else { serial_debug("[hevc] fail ioremap\n"); return; };
-        crate::rpi_mailbox::set_mbox_virt(mbox);
+        rpi_mailbox::set_mbox_virt(mbox);
         let hhdm = hhdm as usize;
         // IOMMU first: read-only.
         dump("iommu2", iommu, 0x20);
@@ -106,8 +107,8 @@ pub mod hw {
             return Some(c);
         }
         let hhdm = mm::phys_to_virt(0);
-        let mbox = ioremap(crate::rpi_mailbox::MBOX_BASE_PHYS as u64, 0x40, CacheMode::Uncached)?;
-        crate::rpi_mailbox::set_mbox_virt(mbox);
+        let mbox = ioremap(rpi_mailbox::MBOX_BASE_PHYS as u64, 0x40, CacheMode::Uncached)?;
+        rpi_mailbox::set_mbox_virt(mbox);
         let maxr = fw_tag(hhdm, 0x0003_0004, &[FW_CLK_HEVC, 0]);
         let on = fw_tag(hhdm, 0x0003_8001, &[FW_CLK_HEVC, 1]);
         let set = maxr.and_then(|m| fw_tag(hhdm, 0x0003_8002, &[FW_CLK_HEVC, m[1], 0]));
@@ -120,7 +121,7 @@ pub mod hw {
         core.sleepy = true;
         INTC_VA.store(core.intc, Ordering::Release);
         // The EN bits are already set by `reset_irq`; the line is level high.
-        if crate::irq::request_irq(crate::irq::IrqSource::Line(32 + SPI), hevc_isr, 0).is_ok() {
+        if irq::request_irq(irq::IrqSource::Line(32 + SPI), hevc_isr, 0).is_ok() {
             core.irq = true;
             serial_debug("[hevc] completion by IRQ (SPI 98)\n");
         } else {
@@ -136,50 +137,7 @@ pub mod hw {
     // (reconstruction), polled. Addresses given to the hardware are bus addresses >> 6.
     // ------------------------------------------------------------------------------------
     use super::job::{Plan, RpiCmd};
-
-    /// A physically contiguous, kernel-mapped (cacheable) buffer from the buddy allocator.
-    /// `len` is the usable size (page multiple); behind it sits a guard region (at least 64 KiB,
-    /// filled with a pattern) that the decoder must never touch: `guard_ok` checks it.
-    pub struct DmaBuf {
-        pub phys: usize,
-        pub va: usize,
-        pub order: usize,
-        pub len: usize,
-        pub guard: usize,
-        pub name: &'static str,
-    }
-
-    impl DmaBuf {
-        /// Zeroed buffer of at least `len` bytes below `limit` (physical), guarded.
-        pub fn alloc(len: usize, limit: usize) -> Option<DmaBuf> { Self::alloc_named(len, limit, "buf") }
-
-        pub fn alloc_named(len: usize, limit: usize, name: &'static str) -> Option<DmaBuf> {
-            let len = sizing::align_up(len.max(1), 4096);
-            let pages = (len + sizing::GUARD_MIN) / 4096;
-            let order = pages.next_power_of_two().trailing_zeros() as usize;
-            let phys = mm::buddy::alloc_below(order, limit)?;
-            let va = mm::phys_to_virt(phys);
-            let guard = sizing::guard_len(4096usize << order, len);
-            unsafe {
-                core::ptr::write_bytes(va as *mut u8, 0, len);
-                sizing::fill_guard(core::slice::from_raw_parts_mut((va + len) as *mut u8, guard));
-            }
-            let b = DmaBuf { phys, va, order, len, guard, name };
-            crate::bcm2712_dma40::dcache_clean_inval(va, len + guard);
-            Some(b)
-        }
-        /// Clean+invalidate the usable part (CPU wrote it / CPU will read hardware output).
-        pub fn flush(&self) { crate::bcm2712_dma40::dcache_clean_inval(self.va, self.len); }
-        /// True while the guard region still holds its pattern (reads memory, not the cache).
-        pub fn guard_ok(&self) -> bool {
-            if self.guard == 0 { return true; }
-            crate::bcm2712_dma40::dcache_clean_inval(self.va + self.len, self.guard);
-            sizing::guard_intact(unsafe { core::slice::from_raw_parts((self.va + self.len) as *const u8, self.guard) })
-        }
-        pub fn free(self) { mm::buddy::free(self.phys, self.order); }
-        pub fn bytes(&self) -> &[u8] { unsafe { core::slice::from_raw_parts(self.va as *const u8, self.len) } }
-        pub fn bytes_mut(&mut self) -> &mut [u8] { unsafe { core::slice::from_raw_parts_mut(self.va as *mut u8, self.len) } }
-    }
+    pub use super::api::{upload_cmds, Core, DmaBuf, PicBufs, RunError, SerrorCheck};
 
     /// Set after a DMA overrun or a decoder timeout (the hardware may still be writing): every
     /// later job fails until reboot.
@@ -222,33 +180,6 @@ pub mod hw {
         Ok(())
     }
 
-    #[derive(Debug)]
-    pub enum RunError {
-        Phase1Timeout(u32),
-        Phase1Status(u32, u32, u32),
-        /// Phase 1 ran out of PU and/or coefficient space (the per-row stride limit): grow
-        /// the buffer(s) with `sizing::next_size` and run again, as Linux does.
-        Exhausted { pu: bool, coeff: bool },
-        Phase2Timeout(u32),
-        Serror(u64),
-        /// A guard region was overwritten (the buffer name); the decoder is disabled until reboot.
-        Overrun(&'static str),
-        /// The decoder was disabled by an earlier overrun or timeout.
-        Disabled,
-        /// A buffer the hardware would write is missing or too small.
-        BadBuffer,
-    }
-
-    /// Mapped decoder block.
-    pub struct Core {
-        pub hevc: usize,
-        pub intc: usize,
-        /// Completion by interrupt (SPI 98) with the caller asleep; false = polled.
-        pub irq: bool,
-        /// Sleep between register polls instead of spinning (production, task context).
-        pub sleepy: bool,
-    }
-
     /// Latched completion bits (`IC_ACTIVE1_INT` / `IC_ACTIVE2_INT`) set by the interrupt handler.
     static PENDING: AtomicU32 = AtomicU32::new(0);
     static STORM: AtomicBool = AtomicBool::new(false);
@@ -259,12 +190,12 @@ pub mod hw {
     static JOB: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
     static WQ: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
 
-    extern "C" fn hevc_isr(_ctx: usize) -> crate::irq::IrqReturn {
+    extern "C" fn hevc_isr(_ctx: usize) -> irq::IrqReturn {
         let intc = INTC_VA.load(Ordering::Acquire);
-        if intc == 0 { return crate::irq::IrqReturn::None; }
+        if intc == 0 { return irq::IrqReturn::None; }
         let ic = rd(intc, 0);
         let got = ic & (IC_ACTIVE1_INT | IC_ACTIVE2_INT);
-        if got == 0 { return crate::irq::IrqReturn::None; }
+        if got == 0 { return irq::IrqReturn::None; }
         wr(intc, 0, ic & !IC_SET_ZERO_MASK);
         // A level line that stays asserted after the clear would storm this CPU (no timer tick):
         // switch the interrupt enables off and let the waiter's register fallback see the status.
@@ -274,25 +205,7 @@ pub mod hw {
         }
         PENDING.fetch_or(got, Ordering::Release);
         WQ.wake_all();
-        crate::irq::IrqReturn::Handled
-    }
-
-    /// One picture's buffers (all bus addresses = physical, see the IOMMU note in the lane report).
-    pub struct PicBufs<'a> {
-        pub cmds: &'a DmaBuf,
-        pub pu: &'a DmaBuf,
-        pub coeff: &'a DmaBuf,
-        pub out_y: u64,
-        pub out_c: u64,
-        pub luma_stride: u32,
-        pub chroma_stride: u32,
-        /// (luma, chroma) bus addresses per DPB slot index (16 entries; unused ones = current frame).
-        pub refs: [(u64, u64); 16],
-        pub mv_base: u64,
-        pub col_base: u64,
-        pub colmv_stride: u32,
-        /// Other hardware-written buffers (current frame, its MV buffer): guard-checked after each phase.
-        pub extra: &'a [&'a DmaBuf],
+        irq::IrqReturn::Handled
     }
 
     fn now_us() -> u64 { sched::monotonic_ns() / 1000 }
@@ -414,13 +327,4 @@ pub mod hw {
         }
     }
 
-    /// Copy the command list into a DMA buffer (cleaned for the hardware).
-    pub fn upload_cmds(buf: &mut DmaBuf, cmds: &[RpiCmd]) -> bool {
-        let bytes = cmds.len() * core::mem::size_of::<RpiCmd>();
-        if bytes > buf.len { return false; }
-        let dst = buf.va as *mut RpiCmd;
-        for (i, c) in cmds.iter().enumerate() { unsafe { dst.add(i).write(*c); } }
-        buf.flush();
-        true
-    }
 }

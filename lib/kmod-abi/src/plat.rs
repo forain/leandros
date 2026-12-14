@@ -176,6 +176,15 @@ pub mod sys_plat {
 }
 
 /// V3D (Pi 5) core services for the `v3d` module; every call returns -19 (or 0/false) off a Pi 5 or when V3D=n.
+pub mod sys_hevc {
+    use crate::KmodId;
+    pub type RegisterFn = unsafe extern "C" fn(KmodId, *const u8, usize) -> i32;
+    extern "C" {
+        /// Hand over the `KHevcOps` table (permanent). -22 bad size, -17 already set, -19 no HEVC support.
+        pub fn kapi_hevc_register(owner: KmodId, ops: *const u8, size: usize) -> i32;
+    }
+}
+
 pub mod sys_v3d {
     use crate::{KIrqHandler, KmodId};
     pub type BoHoldFn = unsafe extern "C" fn(u32, u32) -> i64;

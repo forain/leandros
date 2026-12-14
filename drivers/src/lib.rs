@@ -106,6 +106,8 @@ pub mod v3d_scanout;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "v3d-core"))]
 pub mod pi_kms;
 pub mod v3d_class;
+#[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc-api"))]
+pub mod hevc_ops_abi;
 pub mod vector_font;
 pub mod glyphs;
 pub mod wcwidth;
@@ -216,7 +218,7 @@ pub mod edid_vrr;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
 pub mod hvs_probe;
 /// Pi 5 HEVC decoder core (lane hevccore): phase-0 probe, job core; rpi5 only, inert on failure.
-#[cfg(feature = "rpi-hevc")]
+#[cfg(feature = "rpi-hevc-api")]
 pub mod rpi_hevc;
 pub mod hdmi_audio;
 pub mod hdmi_plat;

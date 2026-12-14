@@ -471,6 +471,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         crate::serial_print_str("[plat] DT scan skipped (plat.scan=0)\n");
     } else {
     drivers::platform::set_autoload(crate::kmod::autoload::of_hook);
+    // RPI_HEVC=m: no DT node; announce the board compatible so the alias autoloads rpi_hevc.
+    #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "mod-rpi-hevc", not(feature = "drv-rpi-hevc")))] { let d = drivers::platform::announce_board("leandros,rpi5-hevc-dec"); crate::serial_print_str(if d { "[plat] announced leandros,rpi5-hevc-dec (dt)\n" } else { "[plat] announced leandros,rpi5-hevc-dec (board)\n" }); }
     // BRCMF=m: the sdio2 `wifi@1` child is not announced by scan_dt; announce it so the alias autoloads brcmf.
     #[cfg(all(target_arch = "aarch64", feature = "rpi5", not(feature = "drv-brcmf")))] { let d = drivers::platform::announce_board("brcm,bcm4329-fmac"); crate::serial_print_str(if d { "[plat] announced brcm,bcm4329-fmac (dt)\n" } else { "[plat] announced brcm,bcm4329-fmac (board)\n" }); }
     // V3D=m: the node is disabled in the DT and a kexec FDT is synthetic; announce the board compatible so the alias autoloads v3d.
