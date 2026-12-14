@@ -2126,7 +2126,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
             const DEFAULT_WIDTH: u32 = 1024;
             const DEFAULT_HEIGHT: u32 = 768;
             if let Some((fb_phys, fb_virt, width, height, pitch_bytes)) =
-                drivers::virtio_gpu::setup_console_framebuffer(DEFAULT_WIDTH, DEFAULT_HEIGHT)
+                drivers::vgpu::console_setup(DEFAULT_WIDTH, DEFAULT_HEIGHT)
             {
                 serial_print_str("[MAIN] VirtIO GPU framebuffer at phys=");
                 serial_print_hex(fb_phys as usize);
@@ -2138,14 +2138,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
                 print_number(height);
                 serial_print_str("\n");
 
-                vfs_server::set_framebuffer(fb_phys, width, height, pitch_bytes);
-                drivers::framebuffer::set_boot_framebuffer(fb_phys, width, height, pitch_bytes);
-                drivers::framebuffer::init_kernel_fb(
-                    fb_virt as *mut u32,
-                    width as usize,
-                    height as usize,
-                    pitch_bytes as usize,
-                );
+                console_attach_fb(fb_phys, fb_virt, width, height, pitch_bytes);
                 serial_print_str("[MAIN] VirtIO GPU framebuffer console initialized.\n");
             } else {
                 serial_print_str("[MAIN] No VirtIO GPU framebuffer available.\n");
@@ -2183,6 +2176,20 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     }
     
     loop { core::hint::spin_loop(); }
+}
+
+/// Hand a console framebuffer (from the GPU driver) to the VFS, the boot
+/// framebuffer record and the kernel console. Shared tail of the no-bootloader
+/// framebuffer path; the driver module attaches through the same sequence.
+fn console_attach_fb(phys: u64, virt: usize, width: u32, height: u32, pitch_bytes: u32) {
+    vfs_server::set_framebuffer(phys, width, height, pitch_bytes);
+    drivers::framebuffer::set_boot_framebuffer(phys, width, height, pitch_bytes);
+    drivers::framebuffer::init_kernel_fb(
+        virt as *mut u32,
+        width as usize,
+        height as usize,
+        pitch_bytes as usize,
+    );
 }
 
 /// Lane-kfacil kernel facilities that must exist before any user address

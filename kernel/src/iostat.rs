@@ -221,7 +221,7 @@ pub extern "C" fn kernel_pollfds_gpu(buf: *mut u8, cap: usize) -> usize {
 #[no_mangle]
 pub extern "C" fn kernel_drm_fence_stats(buf: *mut u8, cap: usize) -> usize {
     let mut s = alloc::string::String::new();
-    drivers::virtio_gpu::fence_stats_text(&mut s);
+    drivers::vgpu::fence_stats_text(&mut s);
     drivers::drm_vblank::stats_text(&mut s);
     let n = s.len().min(cap);
     unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); }
@@ -248,12 +248,12 @@ pub extern "C" fn kernel_hvs_stats_reset() {
 /// `/proc/drm/fence_hold`: state of the fence-retirement hold (test knob).
 #[no_mangle]
 pub extern "C" fn kernel_drm_fence_hold_get() -> u32 {
-    drivers::virtio_gpu::fence_hold_active() as u32
+    drivers::vgpu::fence_hold_active() as u32
 }
 
 /// `/proc/drm/fence_hold` write: nonzero holds fence retirement (auto-released
 /// after 2 s), zero releases it.
 #[no_mangle]
 pub extern "C" fn kernel_drm_fence_hold_set(on: u32) {
-    drivers::virtio_gpu::fence_hold_set(on);
+    drivers::vgpu::fence_hold_set(on);
 }

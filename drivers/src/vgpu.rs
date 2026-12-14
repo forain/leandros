@@ -21,7 +21,9 @@ pub struct HeldGuard(GpuGuard);
 #[inline(always)]
 #[track_caller]
 pub fn lock_sync() -> Option<SyncGuard> {
-    vg::lock_gpu().map(SyncGuard)
+    let g = vg::VIRTIO_GPU.lock();
+    if g.is_none() { return None; }
+    Some(SyncGuard(vg::GpuLocked::from_guard(g)))
 }
 
 #[inline(always)]
@@ -191,3 +193,18 @@ pub const WAIT_HIST_LEN: usize = 5;
 
 #[inline(always)]
 pub fn order_for_bytes(bytes: usize) -> usize { vg::order_for_bytes(bytes) }
+
+// ---- console / KMS bind, stats text (VG1b) ----
+
+pub const CURSOR_DEBUG: bool = vg::CURSOR_DEBUG;
+#[inline(always)] pub fn init() { vg::init() }
+#[inline(always)] pub fn cursor_selftest() -> bool { vg::cursor_selftest() }
+/// KMS console bind: reuse/create the RAM-backed scanout; false = no device.
+#[inline(always)] pub fn console_bind(w: &mut u32, h: &mut u32) -> bool { vg::console_bind(w, h) }
+/// Early console framebuffer on a bootloader-FB-less boot (aarch64).
+#[inline(always)]
+pub fn console_setup(w: u32, h: u32) -> Option<(u64, usize, u32, u32, u32)> { vg::setup_console_framebuffer(w, h) }
+#[inline(always)] pub fn fence_stats_text(s: &mut alloc::string::String) { vg::fence_stats_text(s) }
+#[inline(always)] pub fn fence_hold_active() -> bool { vg::fence_hold_active() }
+#[inline(always)] pub fn fence_hold_set(mode: u32) { vg::fence_hold_set(mode) }
+#[inline(always)] pub fn ctrlq_msix_vector() -> u8 { vg::MSIX_VECTOR_CTRLQ.load(Ordering::Acquire) }

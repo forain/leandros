@@ -4342,6 +4342,13 @@ pub struct GpuLocked {
     guard: Option<GpuGuard>,
 }
 
+impl GpuLocked {
+    /// Wrap an already-taken guard in place (facade `lock_sync`; avoids the
+    /// `Option::map` copy of the 48-byte guard).
+    #[inline(always)]
+    pub(crate) fn from_guard(g: GpuGuard) -> GpuLocked { GpuLocked { guard: Some(g) } }
+}
+
 /// Lock the device for a caller that may issue synchronous commands; see
 /// `GpuLocked`.
 #[track_caller]
@@ -4663,6 +4670,110 @@ pub fn cursor_selftest() -> bool {
     cdebug(if drained { "ok" } else { "FAIL" });
     cdebug("\n");
     ok_update && ok_move && drained
+}
+
+/// KMS console bind (moved from `kms.rs`): reuse or create the RAM-backed
+/// console scanout on resource 1. Returns whether a device was present; the
+/// mode is written through `out_w`/`out_h` when the bind changed it.
+pub fn console_bind(out_w: &mut u32, out_h: &mut u32) -> bool {
+    let mut found = false;
+    if let Some(gpu) = &mut *VIRTIO_GPU.lock() {
+        found = true;
+        crate::pci::rdebug("[KMS] VirtIO GPU available\n");
+
+        if gpu.scanout_configured() {
+            // The early boot console (direct-boot path) already brought up
+            // the VirtIO GPU and bound a RAM-backed surface to resource 1 as
+            // scanout 0.  BOOT_FB and the kernel console already target that
+            // surface, so re-creating resource 1 here is both unnecessary and
+            // harmful: the host rejects the duplicate resource and the device
+            // reset wedges the control queue.  Reuse the existing scanout and
+            // only report its mode.
+            if let Some((_phys, width, height, _pitch)) = crate::framebuffer::get_hardware_fb_info() {
+                *out_w = width;
+                *out_h = height;
+            }
+            crate::pci::rdebug("[KMS] Reusing existing VirtIO GPU console scanout\n");
+        } else if let Some((limine_phys, width, height, _pitch)) = crate::framebuffer::get_hardware_fb_info() {
+            crate::pci::rdebug("[KMS] Limine FB at phys=");
+            crate::pci::rdebug_hex(limine_phys as u32);
+            crate::pci::rdebug(" ");
+            crate::pci::rdebug_hex(width);
+            crate::pci::rdebug("x");
+            crate::pci::rdebug_hex(height);
+            crate::pci::rdebug("\n");
+
+            let fb_bytes = (width as usize) * (height as usize) * 4;
+
+            // VirtIO GPU RESOURCE_ATTACH_BACKING requires guest physical pages in
+            // regular RAM — it cannot DMA from device MMIO/VRAM.  With virtio-vga,
+            // OVMF's GOP framebuffer often lives in the VirtIO VGA VRAM BAR, so
+            // directly backing resource 1 with that address causes TRANSFER_TO_HOST_2D
+            // to read zeroes and the scanout goes black the instant SET_SCANOUT fires.
+            //
+            // Allocate a fresh RAM buffer instead.  Copy existing Limine FB content
+            // so the boot console history is preserved across the DRM handoff.
+            let pages  = (fb_bytes + 4095) >> 12;
+            let order  = (usize::BITS - pages.leading_zeros()) as usize; // ceil_log2
+            let order  = order.min(mm::buddy::MAX_ORDER - 1);
+
+            if let Some(ram_phys) = mm::buddy::alloc(order) {
+                let ram_virt = mm::phys_to_virt(ram_phys) as *mut u8;
+
+                // Copy Limine FB → new RAM buffer (preserves pre-DRM console text)
+                unsafe {
+                    let src = mm::phys_to_virt(limine_phys as usize) as *const u8;
+                    core::ptr::copy_nonoverlapping(src, ram_virt, fb_bytes);
+                }
+
+                crate::pci::rdebug("[KMS] RAM-backed FB at phys=");
+                crate::pci::rdebug_hex(ram_phys as u32);
+                crate::pci::rdebug("\n");
+
+                // Back resource 1 with the new RAM buffer and set it as the scanout
+                gpu.create_resource_2d(1, width, height);
+                gpu.attach_backing(1, ram_phys as u64, fb_bytes as u32);
+                gpu.set_scanout(1, width, height);
+                gpu.flush(1, 0, 0, width, height);
+
+                // Redirect BOOT_FB and the kernel console to the RAM buffer so that
+                // perform_software_scaling() and fb_flush() both target the same surface
+                // that VirtIO GPU is reading.
+                crate::framebuffer::set_boot_framebuffer(
+                    ram_phys as u64, width, height, width * 4);
+                unsafe {
+                    crate::framebuffer::init_kernel_fb(
+                        ram_virt as *mut u32,
+                        width as usize, height as usize, (width * 4) as usize);
+                }
+                // And the VFS with it, or /dev/fb0 and the DRM mmap token keep
+                // naming the bootloader's framebuffer — the surface nothing
+                // writes to any more. On x86_64 that made reads of /dev/fb0
+                // return a frozen snapshot of the boot console forever.
+                extern "C" {
+                    fn vfs_set_framebuffer(base: u64, width: u32, height: u32, pitch: u32);
+                }
+                unsafe { vfs_set_framebuffer(ram_phys as u64, width, height, width * 4); }
+
+                *out_w = width;
+                *out_h = height;
+                crate::pci::rdebug("[KMS] Resource 1 configured with RAM backing\n");
+            } else {
+                // Out of contiguous RAM — fall back to Limine FB address.
+                // May produce a black scanout on virtio-vga but won't crash.
+                crate::pci::rdebug("[KMS] RAM alloc failed, falling back to Limine FB\n");
+                gpu.create_resource_2d(1, width, height);
+                gpu.attach_backing(1, limine_phys, fb_bytes as u32);
+                gpu.set_scanout(1, width, height);
+                gpu.flush(1, 0, 0, width, height);
+                *out_w = width;
+                *out_h = height;
+            }
+        } else {
+            crate::pci::rdebug("[KMS] No Limine FB — running without console surface\n");
+        }
+    }
+    found
 }
 
 /// Bring up the VirtIO GPU and create a scanout-backed framebuffer in guest RAM.

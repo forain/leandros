@@ -326,7 +326,7 @@ impl DrmDevice {
                         return Err(DriverError::Io);
                     }
                 }
-                if let Some(gpu) = &mut *crate::virtio_gpu::VIRTIO_GPU.lock() {
+                if let Some(mut gpu) = crate::vgpu::lock_held() {
                     let (_, hw_width, hw_height, _) = match crate::framebuffer::get_hardware_fb_info() {
                         Some(info) => info,
                         None => {
@@ -523,7 +523,7 @@ impl DrmDevice {
             return Ok(());
         }
 
-        if let Some(gpu) = &mut *crate::virtio_gpu::VIRTIO_GPU.lock() {
+        if let Some(mut gpu) = crate::vgpu::lock_held() {
             if !gpu.flush(1, ux0 as u32, uy0 as u32, (ux1 - ux0) as u32, (uy1 - uy0) as u32) {
                 crate::pci::rdebug("[DRM] damaged gpu.flush FAILED\n");
             }
