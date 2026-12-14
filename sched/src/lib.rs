@@ -1138,8 +1138,18 @@ extern "C" {
     fn arch_core_of(cpu: usize) -> usize;
 }
 
+#[inline(always)]
 pub unsafe fn cpu_id() -> usize {
-    arch_cpu_id()
+    // Same as `arch_cpu_id` (GS_BASE is this CPU's PER_CPU block, index at +16),
+    // inlined: this sits on every irq_save / RQ lock.
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    {
+        let c: usize;
+        core::arch::asm!("mov {}, gs:[16]", out(reg) c, options(nostack, preserves_flags, readonly));
+        c
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    { arch_cpu_id() }
 }
 
 /// Number of CPUs that have entered the scheduler (BSP + booted APs),
@@ -6324,6 +6334,7 @@ pub fn yield_now(reason: &str) {
             // A plain spin::Mutex held across a switch: report it, and carry
             // the count with the task (see `spinheld`).
             let held = spinheld::switch_out(reason);
+            if ksync::irq_save_depth() != 0 { ksync::irq_depth_leak("yield_now"); }
             let kg = kmodgen::switch_out();
             prof::stamp(4);
             context::cpu_switch_to_sched(

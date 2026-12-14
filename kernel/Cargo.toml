@@ -29,6 +29,7 @@ mod-amdgpu = []
 mod-nvidia = []
 drv-virtio-gpu = ["drivers/virtio-gpu"]
 drv-rpi-hevc = ["drivers/rpi-hevc"]
+mod-rpi-hevc = ["drivers/rpi-hevc-api"]
 drv-v3d = ["drivers/v3d", "drivers/v3d-core"]
 mod-v3d = ["drivers/v3d-core"]
 # Kconfig-gated network drivers (kmod L1a).

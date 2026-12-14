@@ -35,3 +35,19 @@ pub extern "C" fn kapi_tick_register(owner: KmodId, f: KTickFn, ctx: usize) -> i
     0
 }
 
+
+/// Hand over the Pi 5 HEVC core's `KHevcOps` (permanent: the module has no `exit`). -22 bad size, -17 already
+/// set, -19 unless this is a Pi 5 build with RPI_HEVC=m.
+#[no_mangle]
+pub extern "C" fn kapi_hevc_register(owner: KmodId, ops: *const u8, size: usize) -> i32 {
+    #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "mod-rpi-hevc", not(feature = "drv-rpi-hevc")))]
+    {
+        if ops.is_null() || size < core::mem::size_of::<drivers::hevc_ops_abi::KHevcOps>() { return -22; }
+        let t: &'static drivers::hevc_ops_abi::KHevcOps = unsafe { &*(ops as *const drivers::hevc_ops_abi::KHevcOps) };
+        let r = crate::syscall::v4l2::hevc_core::register(t);
+        if r == 0 { crate::kmod::registry::note_registration(owner, RegKind::HEVC, 0); }
+        r
+    }
+    #[cfg(not(all(target_arch = "aarch64", feature = "rpi5", feature = "mod-rpi-hevc", not(feature = "drv-rpi-hevc"))))]
+    { let _ = (owner, ops, size); -19 }
+}

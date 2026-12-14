@@ -1652,20 +1652,21 @@ pub extern "C" fn fb_vt_scroll_rows() -> u32 { SCROLL_ROWS as u32 }
 const IRQ_RING_N: usize = 4096;
 static IRQ_RING: [core::sync::atomic::AtomicU16; IRQ_RING_N] =
     [const { core::sync::atomic::AtomicU16::new(0) }; IRQ_RING_N];
-static IRQ_RING_HEAD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static IRQ_RING_TAIL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// HEAD (IRQ producers) and TAIL (the lock holder) on separate cache lines.
+static IRQ_RING_HEAD: sched::Pad<core::sync::atomic::AtomicUsize> = sched::Pad(core::sync::atomic::AtomicUsize::new(0));
+static IRQ_RING_TAIL: sched::Pad<core::sync::atomic::AtomicUsize> = sched::Pad(core::sync::atomic::AtomicUsize::new(0));
 /// Bytes dropped because the ring was full (serial and the VT buffer still have them).
 pub static IRQ_RING_DROPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 fn irq_ring_push(c: u8) {
     use core::sync::atomic::Ordering::*;
     loop {
-        let h = IRQ_RING_HEAD.load(Acquire);
-        if h.wrapping_sub(IRQ_RING_TAIL.load(Acquire)) >= IRQ_RING_N {
+        let h = IRQ_RING_HEAD.0.load(Acquire);
+        if h.wrapping_sub(IRQ_RING_TAIL.0.load(Acquire)) >= IRQ_RING_N {
             IRQ_RING_DROPPED.fetch_add(1, Relaxed);
             return;
         }
-        if IRQ_RING_HEAD.compare_exchange(h, h.wrapping_add(1), AcqRel, Relaxed).is_ok() {
+        if IRQ_RING_HEAD.0.compare_exchange(h, h.wrapping_add(1), AcqRel, Relaxed).is_ok() {
             IRQ_RING[h % IRQ_RING_N].store(0x100 | c as u16, Release);
             return;
         }
@@ -1674,19 +1675,23 @@ fn irq_ring_push(c: u8) {
 
 #[inline]
 fn irq_ring_pending() -> bool {
-    IRQ_RING_HEAD.load(core::sync::atomic::Ordering::Acquire) != IRQ_RING_TAIL.load(core::sync::atomic::Ordering::Relaxed)
+    IRQ_RING_HEAD.0.load(core::sync::atomic::Ordering::Acquire) != IRQ_RING_TAIL.0.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Draw the bytes IRQ context left behind. Caller holds `KERNEL_FB`.
+/// Draw the bytes IRQ context left behind. Caller holds `KERNEL_FB`. One drain
+/// draws at most `IRQ_RING_N` bytes (bounded time with the lock held and, from
+/// IRQ context, IRQs masked); the rest waits for the next holder or the 40 ms kick.
 fn irq_ring_drain(fb: &mut Framebuffer) {
     use core::sync::atomic::Ordering::*;
-    let mut t = IRQ_RING_TAIL.load(Relaxed);
-    while t != IRQ_RING_HEAD.load(Acquire) {
+    let mut t = IRQ_RING_TAIL.0.load(Relaxed);
+    let mut budget = IRQ_RING_N;
+    while budget != 0 && t != IRQ_RING_HEAD.0.load(Acquire) {
+        budget -= 1;
         let v = IRQ_RING[t % IRQ_RING_N].load(Acquire);
         if v == 0 { break; } // producer between reserve and store: next drain
         IRQ_RING[t % IRQ_RING_N].store(0, Relaxed);
         t = t.wrapping_add(1);
-        IRQ_RING_TAIL.store(t, Release);
+        IRQ_RING_TAIL.0.store(t, Release);
         fb_putc_locked(fb, v as u8);
     }
 }
@@ -1710,7 +1715,12 @@ fn fb_putc_locked(fb: &mut Framebuffer, c: u8) {
 pub fn fb_putc(c: u8) {
     if sched::irqctx::in_irq() && !PANIC_FORCED.load(core::sync::atomic::Ordering::Relaxed) {
         match KERNEL_FB.try_lock() {
-            Some(mut fb) => { irq_ring_drain(&mut fb); fb_putc_locked(&mut fb, c); }
+            Some(mut fb) => {
+                irq_ring_drain(&mut fb);
+                // Bytes still queued (capped drain or a producer mid-store): this
+                // byte goes behind them to keep the CPU's order.
+                if irq_ring_pending() { irq_ring_push(c); } else { fb_putc_locked(&mut fb, c); }
+            }
             None => irq_ring_push(c),
         }
         return;

@@ -17,6 +17,7 @@ pub mod ksync;
 pub mod plat;
 pub mod dma40;
 pub mod v3d;
+pub mod hevc;
 pub mod nv;
 
 pub mod pci {

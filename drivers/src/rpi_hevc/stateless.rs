@@ -13,16 +13,12 @@ use super::hw::{bring_up, upload_cmds, Core, DmaBuf, PicBufs, SerrorCheck};
 use super::hw::RunError;
 use super::job::{self, DpbEntry, Plan, Pps, Slice, ScalingMatrix, Sps};
 use super::{sand, sizing};
-use crate::pci::serial_debug;
+use crate::kenv::hevc::{sched, serial_debug};
 use alloc::format;
 use alloc::vec::Vec;
 use spin::Mutex;
 
-pub const SPS_SIZE: usize = 40;
-pub const PPS_SIZE: usize = 64;
-pub const SLICE_SIZE: usize = 280;
-pub const SCALING_SIZE: usize = 1000;
-pub const DECODE_SIZE: usize = 328;
+pub use super::api::{FrameIn, Out, DECODE_SIZE, PPS_SIZE, SCALING_SIZE, SLICE_SIZE, SPS_SIZE};
 /// Everything below this physical address is reachable by the decoder.
 const DMA_LIMIT: usize = 1 << 32;
 
@@ -90,28 +86,6 @@ impl Session {
 }
 
 impl Drop for Session { fn drop(&mut self) { self.release(); } }
-
-pub enum Out<'a> {
-    /// `NV12_COL128`: the SAND frame as is (`sand::frame_bytes`).
-    Col128(&'a mut [u8]),
-    /// Linear NV12: luma at 0 with `bpl`, interleaved chroma at `uv_off`.
-    Nv12 { dst: &'a mut [u8], bpl: usize, uv_off: usize },
-}
-
-/// One request's worth of input.
-pub struct FrameIn<'a> {
-    /// OUTPUT buffer payload: slice NALs, each behind its Annex-B start code.
-    pub src: &'a [u8],
-    pub sps: &'a [u8],
-    pub pps: &'a [u8],
-    /// `SLICE_PARAMS` array payload (N x `SLICE_SIZE`).
-    pub slices: &'a [u8],
-    pub scaling: Option<&'a [u8]>,
-    pub dec: &'a [u8],
-    /// CAPTURE buffer to decode into, and the timestamp (ns) of every CAPTURE buffer's frame by index.
-    pub cap_idx: usize,
-    pub cap_ts: &'a [u64],
-}
 
 fn tile_bounds(pps: &[u8], flags: u64, ctb_w: u32, ctb_h: u32) -> Result<(Vec<u32>, Vec<u32>), &'static str> {
     if flags & (1 << 11) == 0 { return Ok(job::single_tile(ctb_w, ctb_h)); }

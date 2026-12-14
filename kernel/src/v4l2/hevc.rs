@@ -11,7 +11,8 @@
 
 use super::m2m::{self, CtrlDef, DecodeJob, Frame, M2mDriver, FOURCC_NV12};
 use super::*;
-use drivers::rpi_hevc::{sand, stateless};
+use super::hevc_core as stateless;
+use drivers::rpi_hevc::sand;
 
 const CID_SPS: u32 = 0x00A4_0A90;
 const CID_PPS: u32 = 0x00A4_0A91;
@@ -73,7 +74,7 @@ impl M2mDriver for RpiHevc {
         }
     }
     fn open(&self) -> Result<(), isize> {
-        if stateless::init(arch_aarch64::exception::serror_checkpoint) { Ok(()) } else { Err(ENODEV) }
+        if stateless::stateless_init() { Ok(()) } else { Err(ENODEV) }
     }
     fn release(&self, open: u32) {
         let mut l = SESSIONS.lock();
