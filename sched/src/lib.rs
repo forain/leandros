@@ -5213,14 +5213,24 @@ pub struct WakeKeys {
     keys: [u64; WAKE_KEYS_MAX],
     n: usize,
     overflow: bool,
+    /// Keys past `WAKE_KEYS_MAX` when `spilling` (netd): heap, never in a tick.
+    spill: alloc::vec::Vec<u64>,
+    spilling: bool,
 }
 const WAKE_KEYS_MAX: usize = 16;
 
 impl WakeKeys {
-    pub const fn new() -> Self { WakeKeys { keys: [0; WAKE_KEYS_MAX], n: 0, overflow: false } }
+    pub const fn new() -> Self { WakeKeys { keys: [0; WAKE_KEYS_MAX], n: 0, overflow: false, spill: alloc::vec::Vec::new(), spilling: false } }
+    /// A set that spills to the heap instead of overflowing into a wake by
+    /// bloom bit (lane bitsonly). Only for callers that may allocate.
+    pub const fn spilling() -> Self { let mut w = Self::new(); w.spilling = true; w }
     pub fn push(&mut self, k: u64) {
-        if self.n < WAKE_KEYS_MAX { self.keys[self.n] = k; self.n += 1; } else { self.overflow = true; }
+        if self.n < WAKE_KEYS_MAX { self.keys[self.n] = k; self.n += 1; }
+        else if self.spilling { self.spill.push(k); }
+        else { self.overflow = true; }
     }
+    /// Every pushed key beyond `exact()`'s array (spilling sets only).
+    pub fn spilled(&self) -> &[u64] { &self.spill }
     /// The keys, if they are the complete set (else `None`: wake by bit).
     pub fn exact(&self) -> Option<&[u64]> {
         if self.overflow || self.n == 0 { None } else { Some(&self.keys[..self.n]) }
