@@ -2766,10 +2766,8 @@ fn proc_open_on_synth(path: &[u8], flags: u32) -> bool {
 /// Which remainders (`/name`, relative to `/proc`) the synth mount claims: the root, `/sys/**`, the global names, `self` and
 /// `thread-self` (links the Serve walk follows), `<pid>[/task/<tid>]/<moved file>` of a live process and
 /// `self/<moved file>`, `thread-self/<moved file>` (the walk follows the link; the reader is live, so no liveness test).
-/// Whether `/proc/<pid>`, `task` and `task/<tid>` are claimed by the synth tree. OFF by default: the gate is "no moved path slower than
-/// `procfs.synth=0`" and, even with the batched provider listing (`DirProvider::dir_ents`), the cached listings and the fused
-/// revalidation, getdents /proc/<pid> stays ~1.5x the legacy cost on x86 KVM (docs/design/fscore-procfs.md, lane procdirs).
-/// `procfs.piddirs=1` on the kernel command line turns it on (tests, benchmarks).
+/// Whether `/proc/<pid>`, `task` and `task/<tid>` are claimed by the synth tree. ON by default; `procfs.piddirs=0` on the kernel
+/// command line turns it off (the getdents /proc/<pid> cost vs the legacy path is tracked in docs/design/fscore-procfs.md, lane procdirs).
 static PID_DIRS: atomic::AtomicBool = atomic::AtomicBool::new(true);
 pub fn set_pid_dirs_on_synth(on: bool) { PID_DIRS.store(on, atomic::Ordering::Relaxed); }
 #[inline] pub fn pid_dirs_on_synth() -> bool { PID_DIRS.load(atomic::Ordering::Relaxed) }
