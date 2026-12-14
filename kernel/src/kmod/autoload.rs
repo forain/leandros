@@ -29,8 +29,49 @@ pub fn blacklisted(name: &str) -> bool { list_has("modules.blacklist", name) }
 
 use kmod_abi::alias::valid_name;
 
-/// Load `<name>.kmod` from this kernel's build-id directory in the initrd.
+/// Soft dependencies of `name` from the initrd's `modules.softdep` (lines `name: dep dep`).
+fn softdeps(name: &str) -> Vec<String> {
+    let bi = crate::BOOT_INFO_PTR.load(core::sync::atomic::Ordering::SeqCst);
+    if bi == 0 { return Vec::new(); }
+    let bi = unsafe { &*(bi as *const boot::BootInfo) };
+    let path = alloc::format!("lib/modules/{}/modules.softdep", super::buildid::build_id_hex());
+    let Some(b) = crate::init::extract_binary_from_initrd(&path, bi) else { return Vec::new() };
+    let text = String::from_utf8_lossy(b);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some((n, rest)) = line.split_once(':') else { continue };
+        if n.trim() == name { out.extend(rest.split_ascii_whitespace().map(String::from)); }
+    }
+    out
+}
+
+const SOFTDEP_DEPTH: usize = 4;
+
+/// Load `name`'s soft dependencies first (depth-limited, cycle-guarded via `stack`), then `name`
+/// itself. A dependency that fails or is already loaded never fails the requested load.
+fn load_with_deps(name: &str, src: Source, stack: &mut Vec<String>) -> Result<KmodId, KmodErr> {
+    if stack.len() < SOFTDEP_DEPTH && !stack.iter().any(|n| n == name) {
+        stack.push(String::from(name));
+        for d in softdeps(name) {
+            if stack.iter().any(|n| *n == d) { continue; }
+            match load_with_deps(&d, src, stack) {
+                Ok(_) => log(&alloc::format!("[kmod] softdep {} -> {}\n", name, d)),
+                Err(KmodErr::Exists) => {}
+                Err(e) => log(&alloc::format!("[kmod] softdep {} -> {}: {:?}\n", name, d, e)),
+            }
+        }
+        stack.pop();
+    }
+    load_one(name, src)
+}
+
+/// Load `<name>.kmod` (after its `modules.softdep` dependencies) from the initrd.
 pub fn load_by_name(name: &str, src: Source) -> Result<KmodId, KmodErr> {
+    load_with_deps(name, src, &mut Vec::new())
+}
+
+/// Load `<name>.kmod` from this kernel's build-id directory in the initrd.
+fn load_one(name: &str, src: Source) -> Result<KmodId, KmodErr> {
     if super::disabled() { return Err(KmodErr::Disabled); }
     if blacklisted(name) {
         log(&alloc::format!("[kmod] {} Blacklisted\n", name));
