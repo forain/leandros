@@ -2184,12 +2184,15 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
 fn console_attach_fb(phys: u64, virt: usize, width: u32, height: u32, pitch_bytes: u32) {
     vfs_server::set_framebuffer(phys, width, height, pitch_bytes);
     drivers::framebuffer::set_boot_framebuffer(phys, width, height, pitch_bytes);
-    drivers::framebuffer::init_kernel_fb(
-        virt as *mut u32,
-        width as usize,
-        height as usize,
-        pitch_bytes as usize,
-    );
+    // SAFETY: `virt` is the mapped framebuffer the driver just programmed.
+    unsafe {
+        drivers::framebuffer::init_kernel_fb(
+            virt as *mut u32,
+            width as usize,
+            height as usize,
+            pitch_bytes as usize,
+        );
+    }
 }
 
 /// Lane-kfacil kernel facilities that must exist before any user address
