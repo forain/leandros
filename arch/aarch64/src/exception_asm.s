@@ -398,6 +398,19 @@ exc_el0_serror:
 // sp is the overflowed stack pointer. Report on a private stack and halt.
 exc_stack_overflow_entry:
     mov  x0, sp
+    // ovf_stack is shared: the first overflowing CPU owns it and reports; any
+    // other CPU parks without touching it.
+    adrp x4, ovf_lock
+    add  x4, x4, :lo12:ovf_lock
+1:  ldaxr w5, [x4]
+    cbnz w5, 2f
+    mov  w5, #1
+    stxr w6, w5, [x4]
+    cbnz w6, 1b
+    b    3f
+2:  wfe
+    b    2b
+3:
     adrp x1, ovf_stack_top
     add  x1, x1, :lo12:ovf_stack_top
     mov  sp, x1
@@ -412,6 +425,9 @@ exc_stack_overflow_entry:
 ovf_stack:
     .space 16384
 ovf_stack_top:
+.balign 8
+ovf_lock:
+    .space 8
 .section ".text", "ax"
 
 exc_unexpected:

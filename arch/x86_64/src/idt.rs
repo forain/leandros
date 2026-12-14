@@ -314,6 +314,7 @@ fn fatal_ist(frame: &InterruptStackFrame, vector: u64, error_code: u64) -> ! {
     print_exception(frame, vector, error_code);
     if overflow {
         extern "C" { fn kernel_fatal_halt() -> !; } // board reset policy, as a panic
+        super::kvm::svm::emergency_disable(); // like the panic handler: leave SVM before the halt/reset
         unsafe { kernel_fatal_halt() }
     }
     loop { unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)); } }

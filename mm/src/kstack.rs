@@ -270,8 +270,12 @@ fn evict_batch(idxs: &[u16]) {
     let acked = crate::paging::tlbstat::TIMEOUTS.load(Relaxed) == to0;
     EVICTIONS.fetch_add(idxs.len(), Relaxed);
     for (k, &i) in idxs.iter().enumerate() {
-        crate::buddy::free(phys[k].0, if phys[k].1 == Kind::Cpu as usize { Kind::Cpu.order() } else { Kind::Task.order() });
-        if acked { give_back_idx(i as usize); } else { LEAKED_SLOTS.fetch_add(1, Relaxed); }
+        // Unacked flush: a remote TLB may still hold the stack, so neither
+        // the frames nor the VA slot are reused (leaked instead).
+        if acked {
+            crate::buddy::free(phys[k].0, if phys[k].1 == Kind::Cpu as usize { Kind::Cpu.order() } else { Kind::Task.order() });
+            give_back_idx(i as usize);
+        } else { LEAKED_SLOTS.fetch_add(1, Relaxed); }
     }
 }
 

@@ -530,7 +530,7 @@ fn flush_remote_poll(t: &mut mm::paging::FlushTicket) -> bool {
         // A CPU that switched to another root reloaded CR3 already
         // (the kernel-root store follows its CR3 write; a user-root
         // store precedes one that runs before any user access).
-        let left = t.root != usize::MAX && LOADED_ROOT[c].load(Ordering::Acquire) != t.root;
+        let left = t.root != usize::MAX && t.root != KERNEL_ALL && LOADED_ROOT[c].load(Ordering::Acquire) != t.root;
         if moved || left { t.mask &= !(1 << c); }
     }
     t.mask == 0
