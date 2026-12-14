@@ -1476,6 +1476,7 @@ fn console_reclaim() {
 /// nothing at all. The panic text simply overwrites the compositor's last
 /// frame, which is the right outcome for a panic.
 pub fn console_force_reclaim() {
+    PANIC_FORCED.store(true, core::sync::atomic::Ordering::SeqCst);
     SCANOUT_OWNER.store(SCANOUT_UNOWNED, core::sync::atomic::Ordering::SeqCst);
     crate::gpu_kms::console_restore();
     // The panic text is console output, which is drawn only while VT 1 is on
@@ -1644,9 +1645,53 @@ pub extern "C" fn fb_vt_scanout_revoke() {
 #[no_mangle]
 pub extern "C" fn fb_vt_scroll_rows() -> u32 { SCROLL_ROWS as u32 }
 
-/// Output a character to the global kernel framebuffer.
-pub fn fb_putc(c: u8) {
-    let mut fb = KERNEL_FB.lock();
+/// Console bytes printed from IRQ context that could not take `KERNEL_FB`
+/// (a task holds it with IRQs on, so blocking would spin forever on this CPU).
+/// Multi-producer, drained by whoever next holds `KERNEL_FB` (consumer side is
+/// serialised by that lock). Slot value 0 = empty, 0x100|byte = full.
+const IRQ_RING_N: usize = 4096;
+static IRQ_RING: [core::sync::atomic::AtomicU16; IRQ_RING_N] =
+    [const { core::sync::atomic::AtomicU16::new(0) }; IRQ_RING_N];
+static IRQ_RING_HEAD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static IRQ_RING_TAIL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Bytes dropped because the ring was full (serial and the VT buffer still have them).
+pub static IRQ_RING_DROPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn irq_ring_push(c: u8) {
+    use core::sync::atomic::Ordering::*;
+    loop {
+        let h = IRQ_RING_HEAD.load(Acquire);
+        if h.wrapping_sub(IRQ_RING_TAIL.load(Acquire)) >= IRQ_RING_N {
+            IRQ_RING_DROPPED.fetch_add(1, Relaxed);
+            return;
+        }
+        if IRQ_RING_HEAD.compare_exchange(h, h.wrapping_add(1), AcqRel, Relaxed).is_ok() {
+            IRQ_RING[h % IRQ_RING_N].store(0x100 | c as u16, Release);
+            return;
+        }
+    }
+}
+
+#[inline]
+fn irq_ring_pending() -> bool {
+    IRQ_RING_HEAD.load(core::sync::atomic::Ordering::Acquire) != IRQ_RING_TAIL.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Draw the bytes IRQ context left behind. Caller holds `KERNEL_FB`.
+fn irq_ring_drain(fb: &mut Framebuffer) {
+    use core::sync::atomic::Ordering::*;
+    let mut t = IRQ_RING_TAIL.load(Relaxed);
+    while t != IRQ_RING_HEAD.load(Acquire) {
+        let v = IRQ_RING[t % IRQ_RING_N].load(Acquire);
+        if v == 0 { break; } // producer between reserve and store: next drain
+        IRQ_RING[t % IRQ_RING_N].store(0, Relaxed);
+        t = t.wrapping_add(1);
+        IRQ_RING_TAIL.store(t, Release);
+        fb_putc_locked(fb, v as u8);
+    }
+}
+
+fn fb_putc_locked(fb: &mut Framebuffer, c: u8) {
     // Without a shadow the console draws straight into the surface, which
     // the GPU driver's hold forbids: that output is lost (serial keeps it).
     if fb.shadow.is_null() && HW_HOLD.load(core::sync::atomic::Ordering::SeqCst) { return; }
@@ -1655,6 +1700,24 @@ pub fn fb_putc(c: u8) {
     fb.cursor_erase();
     fb.cur_on = true;
     fb.putc(c);
+}
+
+/// Output a character to the global kernel framebuffer.
+///
+/// From IRQ context this never blocks: `KERNEL_FB` is held with IRQs on by
+/// task-context output, so a blocking take would spin forever. A failed
+/// `try_lock` parks the byte in `IRQ_RING`; the next holder draws it first.
+pub fn fb_putc(c: u8) {
+    if sched::irqctx::in_irq() && !PANIC_FORCED.load(core::sync::atomic::Ordering::Relaxed) {
+        match KERNEL_FB.try_lock() {
+            Some(mut fb) => { irq_ring_drain(&mut fb); fb_putc_locked(&mut fb, c); }
+            None => irq_ring_push(c),
+        }
+        return;
+    }
+    let mut fb = KERNEL_FB.lock();
+    irq_ring_drain(&mut fb);
+    fb_putc_locked(&mut fb, c);
 }
 
 /// Console cursor position in 1-based `(row, col)` character cells.
@@ -1846,12 +1909,23 @@ pub fn fb_flush() {
         HW_HOLD_DEFERRED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return;
     }
+    // IRQ context (a tick that reaches the console): never block on KERNEL_FB
+    // (`fb_putc` holds it with IRQs on) nor on VIRTIO_GPU / HOST_RENDERED
+    // (`submit` holds them across `irq_window`). The dirty box stays in the
+    // framebuffer and `FLUSH_PENDING` makes the next `fb_flush_deferred` kick
+    // (task context, every 40 ms) send it. A panic keeps the old forced path.
+    if sched::irqctx::in_irq() && !PANIC_FORCED.load(core::sync::atomic::Ordering::Relaxed) {
+        FLUSH_DEFERRED_IRQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        return;
+    }
     // Pull (and clear) the changed region under the KERNEL_FB lock, then release
     // it before taking the VIRTIO_GPU lock to preserve lock ordering.
     let rect = {
         let mut fb = KERNEL_FB.lock();
         if fb.width == 0 || fb.height == 0 { return; }
         let visible = tty_server::vt::is_text_console() && scanout_owner() == SCANOUT_UNOWNED;
+        irq_ring_drain(&mut fb);
         fb.cursor_sync(visible);
         let rect = fb.take_dirty();
         // Push the changed rows out of the shadow while still holding the lock,
@@ -1901,6 +1975,11 @@ pub fn fb_cursor_tick() {
     fb_flush();
 }
 
+/// Flushes taken out of IRQ context and left to the next task-context kick.
+pub static FLUSH_DEFERRED_IRQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// A panic took the scanout: IRQ-context flushes go through the blocking path again.
+static PANIC_FORCED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Flushes `fb_flush` put back because this CPU already held `VIRTIO_GPU`.
 pub static FLUSH_DEFERRED_REENTRY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// A re-entrant flush was put back and no flush has sent it yet.
@@ -1916,6 +1995,7 @@ pub fn gpu_held_here() -> bool {
 /// Send a flush that [`fb_flush`] put back (see there). Task context with no
 /// GPU lock held; the console's periodic kick calls it.
 pub fn fb_flush_deferred() {
+    if irq_ring_pending() { FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release); }
     if FLUSH_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
         fb_flush();
     }

@@ -108,6 +108,11 @@ config I915
 	depends on PCI && DRM
 	default y
 
+config AMDGPU
+	tristate "AMD GPU (fake amdgpu UAPI backend, amdgpu.fake=1)"
+	depends on DRM
+	default y
+
 config V3D
 	tristate "Broadcom V3D / KMS"
 	depends on DRM && BOARD_RPI5

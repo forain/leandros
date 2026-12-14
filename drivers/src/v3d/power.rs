@@ -282,10 +282,20 @@ pub fn pm_power_on<E: PowerEnv>(env: &mut E, rep: &mut ProbeReport) -> Result<()
 
 /// Step 2: firmware clock on at its maximum rate.
 pub fn clock_on<E: PowerEnv>(env: &mut E, rep: &mut ProbeReport) -> Result<(), PowerError> {
-    let st = env.clk_set_state(FW_CLK_V3D, true).ok_or(PowerError::Firmware { step: Step::ClkState, value: 0 })?;
-    if st & CLK_STATE_NOT_EXIST != 0 || st & CLK_STATE_ON == 0 {
-        return Err(PowerError::Firmware { step: Step::ClkState, value: st });
+    // Always request the clock on, and retry: after a chained kexec the firmware mailbox or clock
+    // manager can answer the first request late or with the state of the previous owner.
+    let mut last = Err(PowerError::Firmware { step: Step::ClkState, value: 0 });
+    for attempt in 0..5 {
+        if attempt > 0 { env.delay_us(2_000); }
+        last = match env.clk_set_state(FW_CLK_V3D, true) {
+            None => Err(PowerError::Firmware { step: Step::ClkState, value: 0 }),
+            Some(st) if st & CLK_STATE_NOT_EXIST != 0 || st & CLK_STATE_ON == 0 =>
+                Err(PowerError::Firmware { step: Step::ClkState, value: st }),
+            Some(_) => Ok(()),
+        };
+        if last.is_ok() { break; }
     }
+    last?;
     let max = env.clk_get_max_rate(FW_CLK_V3D).ok_or(PowerError::Firmware { step: Step::ClkRate, value: 0 })?;
     if max == 0 {
         return Err(PowerError::Firmware { step: Step::ClkRate, value: 0 });

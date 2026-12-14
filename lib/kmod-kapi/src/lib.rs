@@ -738,6 +738,8 @@ pub mod drm {
     pub fn fence_wait(ids: &[u64], deadline_ns: u64) -> i32 { unsafe { sys::kapi_fence_wait(ids.as_ptr(), ids.len(), deadline_ns) } }
     pub fn syncobj_install(handle: u32, open_id: u32, point: u64, fence: u64) -> i32 { unsafe { sys::kapi_syncobj_install(handle, open_id, point, fence) } }
     pub fn syncobj_exists(handle: u32, open_id: u32) -> bool { unsafe { sys::kapi_syncobj_exists(handle, open_id) } }
+    pub fn syncobj_create(open_id: u32, signaled: bool) -> u32 { unsafe { sys::kapi_syncobj_create(open_id, signaled) } }
+    pub fn uapi_active() -> bool { unsafe { sys::kapi_uapi_active() } }
     pub fn syncobj_in_fences(handle: u32, open_id: u32, point: u64, out: &mut [u64]) -> i64 {
         unsafe { sys::kapi_syncobj_in_fences(handle, open_id, point, out.as_mut_ptr(), out.len()) }
     }

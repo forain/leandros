@@ -35,3 +35,4 @@ fuse 456 4
 overlay 460 4
 nvidia 384 64
 rpi_hevc 360 16
+amdgpu 488 16

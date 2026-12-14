@@ -199,7 +199,7 @@ static CONSOLE_TERMIOS: Mutex<alloc::vec::Vec<ConsoleTermios>> = Mutex::new(allo
 /// Foreground process group of the console tty (0 = none set yet).
 /// Maintained by TIOCSPGRP/TIOCSCTTY; consulted by the input-drain
 /// intercept (`console_intercept_byte`) and TIOCGPGRP.
-static CONSOLE_FG_PGID: Mutex<u32> = Mutex::new(0);
+static CONSOLE_FG_PGID: sched::ksync::KSpinLock<u32> = sched::ksync::KSpinLock::new(0);
 
 /// Session that holds the console as its controlling terminal (0 = none).
 /// Set by `TIOCSCTTY` — `init`'s session child does that before exec'ing
@@ -208,7 +208,7 @@ static CONSOLE_FG_PGID: Mutex<u32> = Mutex::new(0);
 /// anything else that has the console on its stdio — the greeter chain,
 /// which `setsid`s without claiming a terminal, or `init` itself — reads and
 /// writes it as a plain device, exactly as on Linux.
-static CONSOLE_SID: Mutex<u32> = Mutex::new(0);
+static CONSOLE_SID: sched::ksync::KSpinLock<u32> = sched::ksync::KSpinLock::new(0);
 
 /// The console's current foreground process group (0 = unset).
 pub fn console_fg_pgid() -> u32 { *CONSOLE_FG_PGID.lock() }
@@ -293,9 +293,19 @@ pub fn console_intercept_byte(b: u8) -> bool {
     let pgid = *CONSOLE_FG_PGID.lock();
     if pgid == 0 { return false; }
     let (lflag, cc) = {
-        let tbl = CONSOLE_TERMIOS.lock();
-        match tbl[..console_hwm()].iter().find(|c| c.in_use && c.pid == pgid) {
-            Some(c) => (c.termios.c_lflag, c.termios.c_cc),
+        // Per-tick UART drain (IRQ side): the table is also held with IRQs on (ioctl
+        // copies under it), so only try it; a contended lock reads the console default.
+        let mut tbl = None;
+        for _ in 0..64 {
+            if let Some(g) = CONSOLE_TERMIOS.try_lock() { tbl = Some(g); break; }
+            core::hint::spin_loop();
+        }
+        let found = tbl.as_ref().and_then(|tbl| {
+            tbl[..console_hwm()].iter().find(|c| c.in_use && c.pid == pgid)
+                .map(|c| (c.termios.c_lflag, c.termios.c_cc))
+        });
+        match found {
+            Some(v) => v,
             None => {
                 let d = Termios::default_console();
                 (d.c_lflag, d.c_cc)
