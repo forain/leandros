@@ -42,6 +42,9 @@ mod hw {
     /// Virtual base of the node window (channel 6 at +0).
     static WIN: AtomicUsize = AtomicUsize::new(0);
     static CLAIMED: AtomicU32 = AtomicU32::new(0);
+    /// Set by the kexec stop hook: no transfer starts after it (a late audio or copy job would
+    /// otherwise re-arm a channel the hook just aborted).
+    static KEXEC_QUIET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     /// Channels found busy (CB != 0, i.e. owned by the firmware) at claim time.
     static FW_BUSY: AtomicU32 = AtomicU32::new(0);
     static IRQ_REGISTERED: AtomicU32 = AtomicU32::new(0);
@@ -99,6 +102,7 @@ mod hw {
     /// claimed is aborted and reset, so no control block chain keeps copying
     /// into memory the next kernel owns. Firmware-owned channels are left alone.
     fn kexec_stop_all() -> bool {
+        KEXEC_QUIET.store(true, Ordering::SeqCst);
         let claimed = CLAIMED.load(Ordering::Acquire);
         CYCLIC.store(0, Ordering::Release);
         let mut ok = true;
@@ -190,6 +194,7 @@ mod hw {
         /// the cache maintenance for both buffers. Finishes on the interrupt or by polling.
         pub fn memcpy(&mut self, dst: u64, src: u64, len: usize, timeout_us: u32) -> Result<(), Dma40Error> {
             if self.ring.is_some() { self.stop(); }
+            if KEXEC_QUIET.load(Ordering::SeqCst) { return Err(Dma40Error::NoChannel); }
             let phys = self.scb_phys as u64;
             let n = cb::build_memcpy(self.scbs(), phys, dst, src, len, true)?;
             self.publish_scbs(n);
@@ -200,6 +205,8 @@ mod hw {
             cb::ack_done(&self.r);
             let before = self.irqs();
             cb::start(&self.r, phys, cb::CS_MEMCPY_FLAGS)?;
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if KEXEC_QUIET.load(Ordering::SeqCst) { cb::abort(&self.r); return Err(Dma40Error::NoChannel); }
             let i = idx(self.ch);
             let res = cb::wait_done(&self.r, timeout_us, &|| IRQS[i].load(Ordering::Acquire) != before);
             if res.is_err() { cb::abort(&self.r); }
@@ -218,6 +225,7 @@ mod hw {
             dreq_cell: u32, irq_per_period: bool) -> Result<usize, Dma40Error>
         {
             self.stop();
+            if KEXEC_QUIET.load(Ordering::SeqCst) { return Err(Dma40Error::NoChannel); }
             let d = cb::DreqCfg::from_cell(dreq_cell);
             let phys = self.scb_phys as u64;
             let n = cb::build_cyclic_tx(self.scbs(), phys, ring, ring_len, period, fifo, &d, irq_per_period)?;
@@ -227,6 +235,8 @@ mod hw {
             CYCLIC.fetch_or(1 << self.ch, Ordering::AcqRel);
             self.ring = Some((ring, ring_len));
             cb::start(&self.r, phys, d.cs_flags)?;
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if KEXEC_QUIET.load(Ordering::SeqCst) { cb::abort(&self.r); return Err(Dma40Error::NoChannel); }
             Ok(n)
         }
 

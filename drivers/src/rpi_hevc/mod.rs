@@ -127,6 +127,7 @@ pub mod hw {
             serial_debug("[hevc] no IRQ line, sleeping poll\n");
         }
         *up = Some(core.irq);
+        crate::kenv::dma_quiesce_register("hevc", kexec_shutdown);
         Some(core)
     }
 
@@ -186,6 +187,24 @@ pub mod hw {
     static REPORTED: AtomicBool = AtomicBool::new(false);
 
     pub fn disabled() -> bool { DISABLED.load(Ordering::SeqCst) }
+
+    /// kexec stop hook (Device stage, IRQs off): the decoder writes the PU/coefficient streams and
+    /// the output picture into DRAM. Refuse new jobs (the same flag a decoder timeout sets), then
+    /// wait a bounded time for the job in flight to finish: `run` holds `JOB` for both phases, so
+    /// owning it means the core is idle. The wait is a counted MMIO read loop (the timer is off).
+    /// False when a job never finished (the hardware may still be writing).
+    /// No soft reset is exposed by this block's register map here, so a stuck
+    /// job cannot be forced idle; the hook reports failure instead.
+    fn kexec_shutdown() -> bool {
+        DISABLED.store(true, Ordering::SeqCst);
+        let intc = INTC_VA.load(Ordering::Acquire);
+        for _ in 0..4_000_000u32 {
+            if JOB.try_lock().is_some() { return true; }
+            if intc != 0 { let _ = rd(intc, 0); }
+            core::hint::spin_loop();
+        }
+        false
+    }
 
     fn disable(msg: &str) {
         DISABLED.store(true, Ordering::SeqCst);

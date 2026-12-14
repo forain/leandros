@@ -11,6 +11,19 @@ use core::sync::atomic::{AtomicBool, Ordering};
 mod kenv {
     pub use kmod_kapi::blk::env::*;
     pub const IN_KMOD: bool = true;
+
+    static QUIESCE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    extern "C" fn quiesce_tramp(_ctx: usize) -> bool {
+        let f = QUIESCE.load(core::sync::atomic::Ordering::Acquire);
+        if f == 0 { return true; }
+        let f: fn() -> bool = unsafe { core::mem::transmute(f) };
+        f()
+    }
+    /// Register the kexec bus-master stop hook (device stage) through `kapi_dma_quiesce_register`.
+    pub fn dma_quiesce_register(name: &'static str, f: fn() -> bool) {
+        QUIESCE.store(f as usize, core::sync::atomic::Ordering::Release);
+        let _ = kmod_kapi::plat::dma_quiesce_register(name, kmod_kapi::plat::quiesce_stage::DEVICE, quiesce_tramp, 0);
+    }
 }
 
 // The driver source names the kernel's `crate::kdiag`.

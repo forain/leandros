@@ -509,6 +509,16 @@ def main(argv):
             else:
                 ser.pump(180, until=lambda b: b"FSYNC_FAIL" in b[start:] or b"WRITE_FAIL" in b[start:]
                          or b"CRASH " in b[start:])
+            # Kill the VM BEFORE taking the capture, and keep draining the held connection until QEMU's end
+            # closes. The guest keeps running (printing a claim line, then issuing the op) while the capture is
+            # cleaned, the connection closed and the kill delivered; those lines used to be lost, so a punch
+            # (Z) of the tail was never seen and the checker blamed LeandrOS for "zeroed, older than fsynced"
+            # (lane f2fslxzero: f2fscrashlxv lx2g/lxdir, 24 lost gens, the last line cut mid-word).
+            if how == "kill":
+                pid = driver._qemu_pid()
+                if pid:
+                    os.kill(pid, signal.SIGKILL)
+                    ser.pump(15)
             text = unsplice(driver._lrc_clean(ser.buf[start:], True))
             if os.environ.get("F2FSCR_OUT"):
                 with open(os.path.join(os.environ["F2FSCR_OUT"], f"raw-{it}.bin"), "wb") as f:

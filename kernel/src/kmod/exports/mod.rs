@@ -307,6 +307,8 @@ ksymtab! {
     sym!("kapi_fence_wait", kapi_fence_wait),
     sym!("kapi_syncobj_install", kapi_syncobj_install),
     sym!("kapi_syncobj_exists", kapi_syncobj_exists),
+    sym!("kapi_syncobj_create", kapi_syncobj_create),
+    sym!("kapi_uapi_active", kapi_uapi_active),
     sym!("kapi_syncobj_in_fences", kapi_syncobj_in_fences),
     sym!("kapi_fence_irq_hint", kapi_fence_irq_hint),
     sym!("kapi_kms_event_complete", kapi_kms_event_complete),

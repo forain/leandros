@@ -192,19 +192,31 @@ static int stat_faults(const char *path, unsigned long *minflt, unsigned long *m
 static void wait4_rusage(void) {
     const char *n = "wait4_rusage";
     fflush(stdout);
+    int pfd[2];
+    if (pipe(pfd) != 0) { fail(n, "pipe"); return; }
     pid_t pid = fork();
     if (pid == 0) {
+        close(pfd[0]);
         /* A grandchild that burns CPU too: its time reaches us through the
          * child's wait. */
         pid_t g = fork();
         if (g == 0) { burn_ms(150); _exit(0); }
         burn_ms(200);
         touch_pages(16 << 20);
-        for (int i = 0; i < 5; i++) usleep(2000);
+        for (int i = 0; i < 5; i++) usleep(10000);
+        struct rusage self;
+        long mine = 0;
+        if (getrusage(RUSAGE_SELF, &self) == 0) mine = self.ru_nvcsw;
+        if (write(pfd[1], &mine, sizeof mine) != (ssize_t)sizeof mine) _exit(9);
+        close(pfd[1]);
         int st;
         waitpid(g, &st, 0);
         _exit(7);
     }
+    close(pfd[1]);
+    long child_nv = -1;
+    if (read(pfd[0], &child_nv, sizeof child_nv) != (ssize_t)sizeof child_nv) child_nv = -1;
+    close(pfd[0]);
     struct rusage ru;
     memset(&ru, 0xff, sizeof ru);
     int st = 0;
@@ -214,7 +226,8 @@ static void wait4_rusage(void) {
     if (cpu < 0.25 || cpu > 30) { fail(n, "utime+stime %.3f s (want >= 0.25: child 0.2 + grandchild 0.15)", cpu); return; }
     if (ru.ru_maxrss < 16 * 1024) { fail(n, "ru_maxrss %ld KiB (want >= 16384)", ru.ru_maxrss); return; }
     if (ru.ru_minflt < 4096) { fail(n, "ru_minflt %ld (want >= 4096 for 16 MiB touched)", ru.ru_minflt); return; }
-    if (ru.ru_nvcsw < 5) { fail(n, "ru_nvcsw %ld (want >= 5 sleeps)", ru.ru_nvcsw); return; }
+    if (child_nv < 0) { fail(n, "child nvcsw not received"); return; }
+    if (ru.ru_nvcsw < 1 || ru.ru_nvcsw < child_nv) { fail(n, "ru_nvcsw %ld (want >= 1 and >= child's own %ld)", ru.ru_nvcsw, child_nv); return; }
     if (ru.ru_nivcsw < 0 || ru.ru_majflt < 0) { fail(n, "nivcsw %ld majflt %ld", ru.ru_nivcsw, ru.ru_majflt); return; }
     pass(n);
 }

@@ -557,6 +557,8 @@ pub mod sys {
         pub fn kapi_fence_wait(ids: *const u64, n: usize, deadline_ns: u64) -> i32;
         pub fn kapi_syncobj_install(handle: u32, open_id: u32, point: u64, fence: u64) -> i32;
         pub fn kapi_syncobj_exists(handle: u32, open_id: u32) -> bool;
+        pub fn kapi_syncobj_create(open_id: u32, signaled: bool) -> u32;
+        pub fn kapi_uapi_active() -> bool;
         pub fn kapi_syncobj_in_fences(handle: u32, open_id: u32, point: u64, out: *mut u64, cap: usize) -> i64;
         pub fn kapi_fence_irq_hint();
         pub fn kapi_kms_event_complete(cookie: u32, seq: u32, ts_ns: u64);
