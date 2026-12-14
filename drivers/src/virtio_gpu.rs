@@ -4341,7 +4341,6 @@ impl GpuSync for VirtioGpuDevice {
 pub struct GpuLocked {
     guard: Option<GpuGuard>,
 }
-}
 
 /// Lock the device for a caller that may issue synchronous commands; see
 /// `GpuLocked`.
