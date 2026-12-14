@@ -125,13 +125,16 @@ pub fn sleep_until(deadline: u64) {
         }
         return;
     }
+    // IRQs stay masked across the park, but the per-CPU save depth must not: the
+    // task resumes on any CPU and the next task here must start from depth 0.
     let f = crate::ksync::irq_save();
+    let pf = crate::ksync::irq_detach(f);
     while crate::monotonic_ns() < deadline {
         crate::kwait_prepare(deadline);
         if crate::monotonic_ns() >= deadline { crate::kwait_cancel(); break; }
         crate::kwait_commit();
     }
-    crate::ksync::irq_restore(f);
+    crate::ksync::irq_reattach(pf);
 }
 
 /// Sleep for `ns` nanoseconds (at least; wakes on the next one-shot timer

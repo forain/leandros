@@ -50,7 +50,7 @@
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use crate::irqctx;
 use crate::task::Pid;
 
@@ -62,22 +62,153 @@ extern "C" {
 /// IRQ-state cookie returned by [`irq_save`].
 pub type IrqFlags = usize;
 
-/// Mask interrupts on this CPU and return the previous state.
+/// Per-CPU `irq_save` nesting depth. The outermost save records the hardware
+/// IRQ state in `IRQ_SAVED`; only the depth reaching zero restores it, so the
+/// restore order of several sections (non-nested pairs, e.g. an `IoMutex`
+/// path interleaving a spinlock section) can never turn IRQs back on while
+/// another section on the CPU is still active. Only the owning CPU touches
+/// its slots, with IRQs masked (same shape as the run-queue depth in `cpuq`).
+/// One cache line per CPU holds the save depth, the saved IRQ state and the
+/// run-queue lock count (`cpuq`), so an irq_save + RQ lock touches one line.
+pub(crate) struct IrqCpu { pub(crate) depth: AtomicU32, pub(crate) rq_held: AtomicU32, pub(crate) saved: AtomicUsize }
+pub(crate) static IRQ_CPU: [crate::Pad<IrqCpu>; crate::MAX_CPUS] = [const { crate::Pad(IrqCpu { depth: AtomicU32::new(0), rq_held: AtomicU32::new(0), saved: AtomicUsize::new(0) }) }; crate::MAX_CPUS];
+
+const _: () = assert!(crate::MAX_CPUS.is_power_of_two());
+#[inline(always)]
+pub(crate) fn me() -> usize { (unsafe { crate::cpu_id() }) & (crate::MAX_CPUS - 1) }
+
+/// Mask interrupts on this CPU and return the previous state (the cookie is
+/// kept for API compatibility; restore is by depth).
 #[inline(always)]
 #[track_caller]
-pub fn irq_save() -> IrqFlags {
+pub fn irq_save() -> IrqFlags { irq_save_cpu().0 }
+
+/// [`irq_save`] that also returns the CPU id (read once, after the mask, so it
+/// cannot be stale); pass it to [`irq_restore_cpu`]. The depth slots are only
+/// touched by their own CPU with IRQs masked, so plain load+store suffice.
+#[inline(always)]
+#[track_caller]
+pub fn irq_save_cpu() -> (IrqFlags, usize) {
     let f = unsafe { arch_interrupt_save() };
-    if crate::lockdep::on() { crate::lockdep::note_save(f, core::panic::Location::caller()); }
+    let cpu = me();
+    let d = &IRQ_CPU[cpu].0.depth;
+    let n = d.load(Ordering::Relaxed);
+    d.store(n.wrapping_add(1), Ordering::Relaxed);
+    if n == 0 {
+        IRQ_CPU[cpu].0.saved.store(f, Ordering::Relaxed);
+        if crate::lockdep::on() { crate::lockdep::note_save(f, core::panic::Location::caller()); }
+    }
+    (f, cpu)
+}
+
+/// Leave one `irq_save` section; the outermost one restores the IRQ state.
+/// A restore with no section open (unpaired) falls back to the cookie and is
+/// reported once.
+#[inline(always)]
+#[track_caller]
+pub fn irq_restore(f: IrqFlags) { irq_restore_cpu(f, me()) }
+
+#[inline(always)]
+#[track_caller]
+pub fn irq_restore_cpu(f: IrqFlags, cpu: usize) {
+    let d = &IRQ_CPU[cpu].0.depth;
+    let n = d.load(Ordering::Relaxed);
+    if n == 0 {
+        irq_unbalanced(core::panic::Location::caller());
+        unsafe { arch_interrupt_restore(f) }
+        return;
+    }
+    if n == 1 {
+        // Read the saved state BEFORE the depth reaches 0: an NMI/FIQ handler
+        // taking an irq_save section in between would overwrite it.
+        let s = IRQ_CPU[cpu].0.saved.load(Ordering::Relaxed);
+        d.store(0, Ordering::Relaxed);
+        if crate::lockdep::on() { crate::lockdep::note_restore(s, core::panic::Location::caller()); }
+        unsafe { arch_interrupt_restore(s) }
+    } else {
+        d.store(n - 1, Ordering::Relaxed);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn irq_unbalanced(loc: &'static core::panic::Location<'static>) {
+    static WARNED: AtomicUsize = AtomicUsize::new(0);
+    if WARNED.swap(1, Ordering::Relaxed) == 0 {
+        crate::irqctx::raw_log("[KSYNC] irq_restore with no irq_save open at ");
+        crate::irqctx::raw_log(loc.file());
+        crate::irqctx::raw_log(":");
+        crate::irqctx::raw_dec(loc.line() as u64);
+        crate::irqctx::raw_log("\n");
+    }
+}
+
+/// The calling CPU's `irq_save` depth.
+#[inline(always)]
+pub fn irq_save_depth() -> u32 { IRQ_CPU[me()].0.depth.load(Ordering::Relaxed) }
+
+/// Report (once per call site) and clear a leaked nonzero depth; used where
+/// the CPU hands over to another task.
+#[cold]
+#[inline(never)]
+pub(crate) fn irq_depth_leak(site: &'static str) {
+    let cpu = me();
+    let d = &IRQ_CPU[cpu].0.depth;
+    let n = d.load(Ordering::Relaxed);
+    if n == 0 { return; }
+    static SITES: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+    let key = site.as_ptr() as usize;
+    for s in SITES.iter() {
+        let v = s.load(Ordering::Relaxed);
+        if v == key { break; }
+        if v == 0 && s.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            crate::irqctx::raw_log("[KSYNC] irq_save depth leaked across ");
+            crate::irqctx::raw_log(site);
+            crate::irqctx::raw_log(" (depth ");
+            crate::irqctx::raw_dec(n as u64);
+            crate::irqctx::raw_log("), reset\n");
+            break;
+        }
+    }
+    d.store(0, Ordering::Relaxed);
+}
+
+/// Leave one `irq_save` section WITHOUT restoring the IRQ state: the caller
+/// is about to park and keeps IRQs masked until it resumes (possibly on
+/// another CPU, where this CPU's depth means nothing); it then calls
+/// [`irq_reattach`] with the cookie.
+#[inline(always)]
+#[track_caller]
+pub fn irq_detach(f: IrqFlags) -> IrqFlags {
+    let cpu = me();
+    let d = &IRQ_CPU[cpu].0.depth;
+    let n = d.load(Ordering::Relaxed);
+    if n == 0 { return f; }
+    if n > 1 { irq_detach_nested(n); }
+    // Saved state is read before the depth reaches 0 (NMI/FIQ race).
+    let s = IRQ_CPU[cpu].0.saved.load(Ordering::Relaxed);
+    d.store(n - 1, Ordering::Relaxed);
+    if n == 1 {
+        if crate::lockdep::on() { crate::lockdep::note_restore(s, core::panic::Location::caller()); }
+        return s;
+    }
     f
 }
 
-/// Restore the interrupt state saved by [`irq_save`].
-#[inline(always)]
-#[track_caller]
-pub fn irq_restore(f: IrqFlags) {
-    if crate::lockdep::on() { crate::lockdep::note_restore(f, core::panic::Location::caller()); }
-    unsafe { arch_interrupt_restore(f) }
+#[cold]
+#[inline(never)]
+fn irq_detach_nested(n: u32) {
+    static WARNED: AtomicUsize = AtomicUsize::new(0);
+    if WARNED.swap(1, Ordering::Relaxed) == 0 {
+        crate::irqctx::raw_log("[KSYNC] irq_detach with nested irq_save depth ");
+        crate::irqctx::raw_dec(n as u64);
+        crate::irqctx::raw_log(" (park with an outer section open)\n");
+    }
 }
+
+/// Put back the IRQ state from [`irq_detach`] after the park.
+#[inline(always)]
+pub fn irq_reattach(f: IrqFlags) { unsafe { arch_interrupt_restore(f) } }
 
 // ── RawSpinLock / KSpinLock ──────────────────────────────────────────────────
 
@@ -112,6 +243,17 @@ impl RawSpinLock {
         if crate::lockdep::on() { crate::lockdep::release(self as *const _ as usize); }
         irqctx::atomic_dec();
         irq_restore(f);
+    }
+
+    /// Drop the lock (and its lockdep/atomic accounting) but keep IRQs masked
+    /// for a park sequence. Returns the cookie for [`irq_reattach`].
+    #[inline]
+    #[track_caller]
+    pub fn unlock_for_park(&self, f: IrqFlags) -> IrqFlags {
+        self.unlock_raw();
+        if crate::lockdep::on() { crate::lockdep::release(self as *const _ as usize); }
+        irqctx::atomic_dec();
+        irq_detach(f)
     }
 
     /// Try to acquire (IRQs masked on success; on failure the IRQ state is
@@ -463,10 +605,9 @@ impl KSemaphore {
         let np: *mut WaitNode = &mut node;
         unsafe { (*self.waiters.get()).push_back(np); }
         // Drop the lock but keep IRQs masked until the park sequence is over.
-        self.lock.unlock_raw();
-        irqctx::atomic_dec();
+        let pf = self.lock.unlock_for_park(f);
         let ok = park_until_granted(&self.lock, self.waiters.get(), np, deadline, core::ptr::null_mut());
-        irq_restore(f);
+        irq_reattach(pf);
         ok
     }
 
@@ -600,11 +741,10 @@ impl KRawMutex {
         // the count as the owner; a timed-out one gives it back below.
         klock_inc(node.pid);
         unsafe { (*self.waiters.get()).push_back(np); }
-        self.lock.unlock_raw();
-        irqctx::atomic_dec();
+        let pf = self.lock.unlock_for_park(f);
         let ok = park_until_granted(&self.lock, self.waiters.get(), np, deadline, self.handoff.get());
         if !ok { klock_dec(node.pid); }
-        irq_restore(f);
+        irq_reattach(pf);
         ok
     }
 
@@ -745,11 +885,10 @@ impl KRawMutex {
         klock_inc(unsafe { (*np).pid });
         unsafe { (*self.waiters.get()).insert_classed(np, max_bypass); }
         if sleep {
-            self.lock.unlock_raw();
-            irqctx::atomic_dec();
+            let pf = self.lock.unlock_for_park(f);
             let ok = park_until_granted(&self.lock, self.waiters.get(), np, deadline, self.handoff.get());
             if !ok { klock_dec(unsafe { (*np).pid }); }
-            irq_restore(f);
+            irq_reattach(pf);
             return ok;
         }
         self.lock.unlock_irqrestore(f);
@@ -888,10 +1027,9 @@ impl KRawRwLock {
         let np: *mut WaitNode = &mut node;
         klock_inc(node.pid);
         unsafe { (*self.waiters.get()).push_back(np); }
-        self.lock.unlock_raw();
-        irqctx::atomic_dec();
+        let pf = self.lock.unlock_for_park(f);
         let _ = park_until_granted(&self.lock, self.waiters.get(), np, u64::MAX, core::ptr::null_mut());
-        irq_restore(f);
+        irq_reattach(pf);
     }
 
     pub fn read_unlock(&self) {
@@ -1051,7 +1189,9 @@ impl KWaitQueue {
                 relax();
             }
         }
+        // IRQs stay masked across the park; the save depth is dropped (see `irq_detach`).
         let f = irq_save();
+        let pf = irq_detach(f);
         let mut node = WaitNode::new(KIND_PLAIN);
         let np: *mut WaitNode = &mut node;
         let list = self.waiters.get();
@@ -1077,7 +1217,7 @@ impl KWaitQueue {
         self.lock.lock_raw();
         unsafe { (*list).remove(np); }
         self.lock.unlock_raw();
-        irq_restore(f);
+        irq_reattach(pf);
         result
     }
 

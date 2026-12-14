@@ -32,7 +32,7 @@
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::runqueue::MAX_TASKS;
 use crate::slot::{self, SCHED};
 use crate::task::TaskState;
@@ -54,13 +54,13 @@ const VT_PULL_THRESH: u64 = 2 * crate::task::VT_PER_TICK;
 /// queue then ran ahead of every incumbent for up to 320 ms (lane starvefix).
 const LAG_MAX: u64 = 4 * crate::task::VT_PER_TICK;
 
-extern "C" { fn arch_monotonic_ns() -> u64; fn arch_interrupt_save() -> usize; fn arch_interrupt_restore(flags: usize); }
+extern "C" { fn arch_monotonic_ns() -> u64; }
 
 #[inline(always)]
 fn now() -> u64 { unsafe { arch_monotonic_ns() } }
 
 #[inline(always)]
-fn me() -> usize { unsafe { crate::cpu_id() }.min(MAX_CPUS - 1) }
+fn me() -> usize { crate::ksync::me() }
 
 /// One CPU's ready set: the queued slots (bitmap), their count, the
 /// queue's monotonic minimum vruntime, and the slot running there (+1).
@@ -110,42 +110,33 @@ pub static GVT: AtomicU64 = AtomicU64::new(0);
 /// Set by each CPU's tick: its next pick runs the balance.
 pub static BALANCE_DUE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// RQ locks each CPU holds (lock-order assertions).
-static HELD: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
-/// IRQ state saved when a CPU's `HELD` went 0 -> 1, restored at 1 -> 0 (an RQ
-/// lock is taken from IRQ context by the wake path, so every holder masks
-/// IRQs; the depth makes the drop order of several guards irrelevant). Only
-/// the owning CPU touches its slot, with IRQs masked. A guard forgotten on a
-/// parked CPU (kexec exec_aarch64) leaves the depth raised and IRQs masked,
-/// which is what that CPU wants.
-static RQ_SAVED: [crate::Pad<AtomicUsize>; MAX_CPUS] = [const { crate::Pad(AtomicUsize::new(0)) }; MAX_CPUS];
-
-/// Mask IRQs and count one more RQ lock held on `cpu`; the outermost one
-/// records the previous IRQ state. 
+/// (Lives in the per-CPU `ksync::IRQ_CPU` line next to the irq_save depth.)
+/// Mask IRQs and count one more RQ lock held on the calling CPU (returned; the
+/// CPU id is read only after the mask, so a migrating IRQ cannot make it stale).
+/// The IRQ state is saved by the shared per-CPU `ksync::irq_save` depth, so the
+/// drop order of RQ guards and of IRQ-saving locks taken inside them is
+/// irrelevant to when IRQs come back on (an RQ lock is taken from IRQ context by
+/// the wake path, so every holder masks IRQs). A guard forgotten on a parked CPU
+/// (kexec exec_aarch64) leaves the depth raised and IRQs masked, which is what
+/// that CPU wants.
+///
+/// An RQ taken IRQs-on must be dropped after any IRQ-saving lock taken inside it.
 #[inline(always)]
 #[track_caller]
-fn rq_enter(cpu: usize) {
-    let f = unsafe { arch_interrupt_save() };
-    if HELD[cpu].fetch_add(1, Ordering::Relaxed) == 0 {
-        RQ_SAVED[cpu].store(f, Ordering::Relaxed);
-        if crate::lockdep::on() { crate::lockdep::note_save(f, core::panic::Location::caller()); }
-    }
-}
-
-/// Restore the IRQ state the outermost `rq_enter` saved.
-#[inline(always)]
-#[track_caller]
-fn rq_leave(f: usize) {
-    if crate::lockdep::on() { crate::lockdep::note_restore(f, core::panic::Location::caller()); }
-    unsafe { arch_interrupt_restore(f) }
+fn rq_enter() -> (usize, usize) {
+    let (f, cpu) = crate::ksync::irq_save_cpu();
+    let h = &crate::ksync::IRQ_CPU[cpu].0.rq_held;
+    h.store(h.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+    (cpu, f)
 }
 
 /// Undo `rq_enter` after a failed try-lock.
 #[inline(always)]
 #[track_caller]
-fn rq_abort(cpu: usize) {
-    if HELD[cpu].fetch_sub(1, Ordering::Relaxed) == 1 {
-        rq_leave(RQ_SAVED[cpu].load(Ordering::Relaxed));
-    }
+fn rq_abort(cpu: usize, f: usize) {
+    let h = &crate::ksync::IRQ_CPU[cpu].0.rq_held;
+    h.store(h.load(Ordering::Relaxed).wrapping_sub(1), Ordering::Relaxed);
+    crate::ksync::irq_restore_cpu(f, cpu);
 }
 
 pub static STEALS: AtomicU64 = AtomicU64::new(0);
@@ -167,10 +158,10 @@ pub static TRY_FAIL: AtomicU64 = AtomicU64::new(0);
 
 /// RQ locks the calling CPU holds.
 #[inline]
-pub fn held_here() -> u32 { HELD[me()].load(Ordering::Relaxed) }
+pub fn held_here() -> u32 { crate::ksync::IRQ_CPU[me()].0.rq_held.load(Ordering::Relaxed) }
 
 /// A held `RQ[c]`.
-pub struct RqGuard { c: usize, t0: u64 }
+pub struct RqGuard { c: usize, t0: u64, cpu: usize, f: usize }
 
 impl Deref for RqGuard {
     type Target = CpuQueue;
@@ -187,12 +178,12 @@ impl Drop for RqGuard {
     #[inline]
     fn drop(&mut self) {
         crate::lockwatch::row_note_hold(crate::lockwatch::row_rq(self.c), now().saturating_sub(self.t0));
-        let cpu = me();
-        let last = HELD[cpu].fetch_sub(1, Ordering::Relaxed) == 1;
-        let f = RQ_SAVED[cpu].load(Ordering::Relaxed);
+        let cpu = self.cpu;
+        let h = &crate::ksync::IRQ_CPU[cpu].0.rq_held;
+        h.store(h.load(Ordering::Relaxed).wrapping_sub(1), Ordering::Relaxed);
         if crate::lockdep::on() { crate::lockdep::release(&RQ[self.c].owner as *const _ as usize); }
         RQ[self.c].owner.store(0, Ordering::Release);
-        if last { rq_leave(f); }
+        crate::ksync::irq_restore_cpu(self.f, cpu);
     }
 }
 
@@ -200,10 +191,9 @@ impl Drop for RqGuard {
 #[inline]
 #[track_caller]
 pub fn lock(c: usize) -> RqGuard {
-    let cpu = me();
+    let (cpu, f) = rq_enter();
     let mine = cpu as u32 + 1;
     let l = &RQ[c];
-    rq_enter(cpu);
     if crate::lockdep::on() { crate::lockdep::acquire_irqsafe(&l.owner as *const _ as usize, true); }
     if l.owner.compare_exchange(0, mine, Ordering::Acquire, Ordering::Relaxed).is_err() {
         if l.owner.load(Ordering::Relaxed) == mine {
@@ -223,20 +213,19 @@ pub fn lock(c: usize) -> RqGuard {
         crate::lockwatch::note_wait(0);
         crate::lockwatch::row_note_spin(crate::lockwatch::row_rq(c), now().saturating_sub(w0));
     }
-    RqGuard { c, t0: now() }
+    RqGuard { c, t0: now(), cpu, f }
 }
 
 #[inline]
 #[track_caller]
 pub fn try_lock(c: usize) -> Option<RqGuard> {
-    let cpu = me();
-    rq_enter(cpu);
+    let (cpu, f) = rq_enter();
     if RQ[c].owner.compare_exchange(0, cpu as u32 + 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        rq_abort(cpu);
+        rq_abort(cpu, f);
         return None;
     }
     if crate::lockdep::on() { crate::lockdep::acquire_irqsafe(&RQ[c].owner as *const _ as usize, false); }
-    Some(RqGuard { c, t0: now() })
+    Some(RqGuard { c, t0: now(), cpu, f })
 }
 
 /// Lock the queue slot `idx` belongs to (`SCHED[idx].cpu`, rechecked under
