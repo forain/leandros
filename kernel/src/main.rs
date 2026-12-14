@@ -2193,6 +2193,10 @@ pub(crate) fn console_attach_fb(phys: u64, virt: usize, width: u32, height: u32,
             pitch_bytes as usize,
         );
     }
+    // A late attach (the virtio-gpu module, after `vt::init` ran): `init_kernel_fb` cleared the new surface,
+    // so put the active VT's text back. False (and nothing painted) while the VT layer is not up yet,
+    // which is the boot-time case.
+    tty_server::vt::console_reattached();
 }
 
 /// Lane-kfacil kernel facilities that must exist before any user address

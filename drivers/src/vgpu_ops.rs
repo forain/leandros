@@ -234,10 +234,11 @@ pub fn unmark_host_rendered(res_id: u32) { if let Some(o) = ops() { (o.unmark_ho
 pub fn fence_hold_set(mode: u32) { if let Some(o) = ops() { (o.fence_hold_set)(mode) } }
 pub fn primary_edid() -> Option<Vec<u8>> {
     let o = ops()?;
-    let mut v = alloc::vec![0u8; 512];
+    // 255 extension blocks + base block is the EDID ceiling (32 KiB - 128).
+    let mut v = alloc::vec![0u8; 32 * 1024];
     let n = (o.primary_edid)(v.as_mut_ptr(), v.len());
     if n < 0 { return None; }
-    v.truncate(n as usize);
+    v.truncate((n as usize).min(v.len()));
     Some(v)
 }
 pub fn cursor_update(pixels: &[u8], hot_x: u32, hot_y: u32, x: u32, y: u32) -> bool {
@@ -280,5 +281,6 @@ pub fn fence_stats_text(s: &mut String) {
     let mut v = alloc::vec![0u8; 8192];
     let n = (o.fence_stats_text)(v.as_mut_ptr(), v.len()).min(v.len());
     if let Ok(t) = core::str::from_utf8(&v[..n]) { s.push_str(t); }
+    crate::drm_device_interface::v3d_va_stats_text(s);
 }
 #[inline] pub fn ctrlq_msix_vector() -> u8 { 0 }

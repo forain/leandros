@@ -110,6 +110,11 @@ pub const LOCK_SYNC: u32 = 0;
 /// `KVirtioGpuOps::lock` mode: the lock is held across waits.
 pub const LOCK_HELD: u32 = 1;
 /// Inline guard storage the kernel provides to the module (per acquisition).
+///
+/// The kernel's `SyncGuard` / `HeldGuard` wrappers MOVE by value (returned from `lock_sync`/`lock_held`,
+/// passed into callees), so whatever `lock` stores here must stay valid when the buffer is copied to a new
+/// address: plain data and pointers to heap/static objects only, never a pointer to the buffer itself and
+/// never a type whose address matters. `unlock` receives the buffer at its final address.
 pub type GuardBuf = [u64; 4];
 pub const GUARD_BUF_SIZE: usize = core::mem::size_of::<GuardBuf>();
 pub const KVIRTIO_GPU_ABI_VERSION: u32 = 1;

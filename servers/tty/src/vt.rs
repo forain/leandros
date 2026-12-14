@@ -1207,6 +1207,16 @@ pub extern "C" fn vt_console_reclaim() -> bool {
     true
 }
 
+/// The framebuffer console was replaced after boot (the virtio-gpu module attaches its surface late):
+/// re-read the grid (a changed geometry blanks the screens, see [`refresh_grid`]) and repaint the active
+/// VT onto the new surface. Nothing when the VT layer is not up yet (boot-time attach). Task context.
+pub fn console_reattached() {
+    if !READY.load(Ordering::Acquire) { return; }
+    refresh_grid();
+    apply_gate();
+    if is_text_console() { repaint(ACTIVE.load(Ordering::Relaxed)); }
+}
+
 // ── Switching ─────────────────────────────────────────────────────────────────
 
 /// Ask for a switch to VT `n` (1-based) from a context that cannot block.

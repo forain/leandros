@@ -91,6 +91,9 @@ pub mod ipi {
     extern "C" { fn arch_send_resched_ipi(cpu: usize); }
     pub fn cpu_id() -> usize { unsafe { ::sched::cpu_id() } }
     pub fn cpu_count() -> usize { ::sched::active_cpu_count() }
+    /// Reschedule-IPI one CPU (the caller has already excluded itself).
+    #[inline(always)]
+    pub fn kick_cpu(cpu: usize) { unsafe { arch_send_resched_ipi(cpu); } }
     /// Reschedule-IPI every CPU in `mask` except the caller's.
     pub fn kick_cpus(mut mask: u64) {
         let me = cpu_id();
@@ -125,6 +128,15 @@ pub mod drm {
 /// Boot framebuffer seam (the virtio-gpu console takes over the firmware FB).
 pub mod fb {
     pub use crate::framebuffer::{get_hardware_fb_info, init_kernel_fb, set_boot_framebuffer};
+    extern "C" { fn vfs_set_framebuffer(base: u64, width: u32, height: u32, pitch: u32); }
+    /// Point the kernel console, the boot-framebuffer record and the VFS at the RAM surface at `phys`/`virt`
+    /// (`width` x `height`, 32 bpp). The module build does the same through `kapi_console_fb_attach`.
+    #[inline(always)]
+    pub fn attach_console(phys: u64, virt: usize, width: u32, height: u32) {
+        set_boot_framebuffer(phys, width, height, width * 4);
+        unsafe { init_kernel_fb(virt as *mut u32, width as usize, height as usize, (width * 4) as usize); }
+        unsafe { vfs_set_framebuffer(phys, width, height, width * 4); }
+    }
 }
 
 /// KMS backend registration seam.

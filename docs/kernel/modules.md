@@ -117,6 +117,7 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 | `VIRTIO_RNG` | `virtio-rng` | PCI 1af4:1044/1005, `hwrng_register` |
 | `VIRTIO_NET` | `virtio-net` | netdev; MSI-X on x86, INTx on AArch64 |
 | `VIRTIO_SND` | `virtio-snd` | sound kapi |
+| `VIRTIO_GPU` | `virtio-gpu` | PCI 1af4:1050, in BOOT; default `y`, `=m` only via `configs/vgpumod.config`. The kernel keeps DRM/KMS and the console behind `drivers::vgpu` and reaches the device through the `KVirtioGpuOps` table the module registers (`kapi_vgpu_register`, before it probes the device; `kapi_vgpu_ready` after). x86 reuses the GOP surface (RAM-backed, `kapi_console_fb_attach`); aarch64 programs its own scanout and attaches it (`[VGPU] console attached WxH`). No `exit`: `rmmod` is EBUSY. Under `=m` the loader-side guard is `kapi_vgpu_register` returning null in a kernel that has the driver built in |
 | `HDA` | `hda` | Intel HD Audio, playback + capture + jack |
 | `E1000E` | `e1000e` | netdev, irq, wait, pm |
 | `ENA` | `ena` | netdev, MSI-X, pm; PCI 1d0f:ec20/ec21/0ec2/1ec2 |
@@ -134,7 +135,7 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 | `BT` | `bt` | HCI over USB (Intel), `usb_bt_*` pipes |
 | `SDHCI` | `sdhci` | SD/eMMC host, block kapi, `of:` aliases `brcm,bcm2712-sdhci` and `brcm,bcm2711-emmc2`, in BOOT; fixed 256 GiB capacity (no C_SIZE) |
 
-**Y-only (bool) drivers:** `VIRTIO_GPU` and the platform pieces (RP1, bcm2712 blocks, PSMOUSE, I2C-HID, ...). `VIRTIO_GPU` has a reserved SLOTS entry but no module crate; `RPI_HEVC` is tristate and defaults to `n` (see the next paragraph).
+**Y-only (bool) drivers:** the platform pieces (RP1, bcm2712 blocks, PSMOUSE, I2C-HID, ...). `RPI_HEVC` is tristate and defaults to `n` (see the next paragraph).
 
 **`I915` (tristate).** `modules/i915` compiles the same `drivers/src/i915/mod.rs` as the built-in over a module-side `kenv`. The KMS and DRM uapi tables the driver registers are handed to the kernel as `extern "C"` tables (`kapi_kms_register`, `kapi_drm_register`), the backlight and power hooks go through `kapi_backlight_register` and `kapi_pm_register2`, and the DRM/KMS shims live in the shared `lib/kmod-gpu` crate (driver-specific uapi calls behind `set_hooks`), which `nvidia` reuses. Those tables cannot be unregistered, so the module is permanent once anything is registered: `init` returns -19 only before the first registration (`i915.off=1`, no Intel display function, a function the driver does not know), then always 0. It autoloads by the PCI alias `8086:* class 030000`.
 
