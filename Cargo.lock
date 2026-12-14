@@ -717,6 +717,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-wifi-stack"
+version = "0.1.0"
+dependencies = [
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
+ "netctl-abi",
+ "spin",
+]
+
+[[package]]
 name = "kmod-xfs"
 version = "0.1.0"
 dependencies = [

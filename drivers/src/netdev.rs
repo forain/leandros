@@ -228,7 +228,7 @@ pub fn unregister(id: usize) {
         crate::netshape::forget(id as u8);
         (s >> 1, nif)
     };
-    #[cfg(feature = "wifi-stack")]
+    #[cfg(any(feature = "wifi-stack", feature = "wifi-stack-api"))]
     if let Some(n) = nif { if n.kind == Kind::Wifi { crate::wifi_class::detach(n.ifindex()); } }
     if !DAEMON_UP.load(Ordering::Acquire) { ack_reaped(id, gen); return; }
     kick();

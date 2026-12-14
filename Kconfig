@@ -90,9 +90,11 @@ config DRM
 	def_bool y
 
 config WIFI_STACK
-	bool
+	tristate "Shared Wi-Fi stack (wifi_mgr, WPA2/SAE)"
 	help
-	  Shared wifi_* stack (selected by Wi-Fi drivers).
+	  Shared wifi_* stack (selected by the Wi-Fi drivers: any built-in driver or WIFI_SIM forces =y). =m builds
+	  modules/wifi-stack (connection manager, radio class, netctl backends); the Wi-Fi driver modules declare it as
+	  a soft dependency so it loads first. Permanent once loaded.
 
 config NVIDIA
 	tristate "NVIDIA GPUs via OpenRM (needs ports/openrm build; ./build-all.sh --nvidia = y)"

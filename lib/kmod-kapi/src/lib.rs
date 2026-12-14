@@ -769,6 +769,12 @@ pub mod wifi {
     pub fn register(ops: *const u8, ctx: usize, legacy: *const u8) -> i32 {
         unsafe { sys::kapi_wifi_register(owner(), ops, ctx, legacy) }
     }
+    /// The `wifi_stack` module: hand over the `KWifiClassOps` table (permanent).
+    pub fn class_register(ops: *const u8, size: usize) -> i32 { unsafe { sys::kapi_wifi_class_register(owner(), ops, size) } }
+    pub fn backend_register(ifindex: u32, ops: *const u8) -> i32 { unsafe { sys::kapi_wifi_backend_register(owner(), ifindex, ops) } }
+    pub fn backend_unregister(ifindex: u32) -> bool { unsafe { sys::kapi_wifi_backend_unregister(owner(), ifindex) } }
+    pub fn emit(ifindex: u32, kind: u32, rec: *const u8) { unsafe { sys::kapi_wifi_emit(ifindex, kind, rec) } }
+    pub fn profiles(gen: *mut u32, buf: *mut u8, cap: usize) -> usize { unsafe { sys::kapi_wifi_profiles(gen, buf, cap) } }
 }
 
 pub mod pm {

@@ -13,3 +13,6 @@ kmod-rt = { path = "../../lib/kmod-rt" }
 kmod-kapi = { path = "../../lib/kmod-kapi" }
 leandros-lib = { path = "../../lib" }
 spin = { workspace = true }
+
+[package.metadata.kmod]
+softdep = ["wifi_stack"]

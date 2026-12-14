@@ -3,6 +3,6 @@
 use alloc::string::String;
 pub fn kexec_stop() -> Option<String> { None }
 pub fn scan_lines(_out: &mut String) {
-    #[cfg(feature = "wifi-stack")]
+    #[cfg(any(feature = "wifi-stack", feature = "wifi-stack-api"))]
     crate::wifi_class::scan_lines(_out);
 }

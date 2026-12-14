@@ -22,3 +22,6 @@ netctl-abi = { path = "../../lib/netctl-abi" }
 # (off the Pi 5, init returns -19 before touching anything).
 default = ["rpi5"]
 rpi5 = []
+
+[package.metadata.kmod]
+softdep = ["wifi_stack"]
