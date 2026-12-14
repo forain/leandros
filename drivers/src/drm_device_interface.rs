@@ -8,7 +8,6 @@ use ::core::ptr;
 use super::drm::*;
 use super::drm_driver::*;
 use super::{Driver, DriverError};
-use crate::virtio_gpu::GpuSync;
 use crate::syncobj_core::{Fence, FenceId, Lookup, Payload, WaitState};
 
 // ── Standard Linux DRM IOCTL Constants ───────────────────────────────────────
@@ -916,7 +915,7 @@ pub struct SysConn {
 /// The primary connector's EDID: the internal panel's (read over eDP AUX) when
 /// the KMS backend has one, else the virtio-gpu host's.
 fn primary_edid_bytes() -> Option<Vec<u8>> {
-    crate::gpu_kms::panel_edid().or_else(crate::virtio_gpu::primary_edid)
+    crate::gpu_kms::panel_edid().or_else(crate::vgpu::primary_edid)
 }
 
 /// Is there a DRM device whose GETCONNECTOR works?
@@ -2130,7 +2129,7 @@ fn hostvis_reap() {
     let ready = HOSTVIS_SPANS.lock().take_ready();
     if ready.is_empty() { return; }
     {
-        let mut guard = crate::virtio_gpu::lock_gpu();
+        let mut guard = crate::vgpu::lock_sync();
         if let Some(gpu) = guard.as_mut() {
             for &(_, res) in ready.iter() {
                 gpu.resource_unmap_blob(res);
@@ -2236,7 +2235,7 @@ fn ctx_ensure(open_id: u32) -> u32 {
     // capset 0 = "host default". Deliberately not VIRTIO_GPU_CAPSET_VIRGL: the
     // host may prefer virgl2, and letting it choose is what upstream does.
     let ctx = {
-        let mut guard = crate::virtio_gpu::lock_gpu();
+        let mut guard = crate::vgpu::lock_sync();
         match guard.as_mut() {
             Some(gpu) => match gpu.ctx_create(0, "leandros-virgl") {
                 Ok(c) => c,
@@ -2250,12 +2249,12 @@ fn ctx_ensure(open_id: u32) -> u32 {
         // Lost a race: another thread on this open bound first. Its context is
         // as good as ours, so adopt it and drop the one we just made.
         Err(winner) if winner != CTX_BIND_NO_SLOT => {
-            let mut guard = crate::virtio_gpu::lock_gpu();
+            let mut guard = crate::vgpu::lock_sync();
             if let Some(gpu) = guard.as_mut() { gpu.ctx_destroy(ctx); }
             winner
         }
         Err(_) => {
-            let mut guard = crate::virtio_gpu::lock_gpu();
+            let mut guard = crate::vgpu::lock_sync();
             if let Some(gpu) = guard.as_mut() { gpu.ctx_destroy(ctx); }
             0
         }
@@ -2394,7 +2393,7 @@ pub fn drm_release_open(open_id: u32) {
     // with the device lock released between looks.
     let t0 = crate::snd::monotonic_us();
     loop {
-        let left = match crate::virtio_gpu::lock_gpu() {
+        let left = match crate::vgpu::lock_sync() {
             Some(mut g) => g.ctx_fences_outstanding_now(ctx),
             None => 0,
         };
@@ -2404,7 +2403,7 @@ pub fn drm_release_open(open_id: u32) {
         sched::yield_now("gpu-ctx-drain");
     }
 
-    let mut guard = crate::virtio_gpu::lock_gpu();
+    let mut guard = crate::vgpu::lock_sync();
     if let Some(gpu) = guard.as_mut() {
         // Whatever did not retire in time stays pending (orphaned) until the
         // host answers it; ctx_destroy marks the orphans.
@@ -2445,7 +2444,7 @@ pub fn open_last_fence(open_id: u32) -> u64 {
 /// counts and per-open DRM state. try_lock only; never blocks.
 pub fn pollfds_text(s: &mut alloc::string::String) {
     use ::core::fmt::Write;
-    let floor = crate::virtio_gpu::GPU_FENCE_FLOOR.load(Ordering::Acquire);
+    let floor = crate::vgpu::gpu_fence_floor().load(Ordering::Acquire);
     let mut last = 0u64;
     let ctxs: Option<[(u32, u32, u64); MAX_GPU_CTXS]> = VIRTGPU_CTXS.try_lock().map(|t| {
         let mut a = [(0u32, 0u32, 0u64); MAX_GPU_CTXS];
@@ -2455,11 +2454,11 @@ pub fn pollfds_text(s: &mut alloc::string::String) {
     if let Some(a) = &ctxs { for e in a { if e.2 > last { last = e.2; } } }
     let _ = writeln!(s, "gpu floor={} last_submitted={} out_fences={} fence_waiters={} fence_event_pending={} syncobj_waiters={} out_fence_rearms={}",
         floor, last, OUT_FENCES_N.load(Ordering::Relaxed), FENCE_WAITERS.load(Ordering::Relaxed),
-        crate::virtio_gpu::FENCE_EVENT_PENDING.load(Ordering::Relaxed) as u64, SYNCOBJ_WAITERS.load(Ordering::Relaxed),
+        crate::vgpu::fence_event_pending().load(Ordering::Relaxed) as u64, SYNCOBJ_WAITERS.load(Ordering::Relaxed),
         OUT_FENCE_REARMS.load(Ordering::Relaxed));
     match OUT_FENCES.try_lock() {
         Some(q) => for &(f, tok) in q.iter() {
-            let _ = writeln!(s, "  out fence={} slot={} retired={}", f, tok, crate::virtio_gpu::fence_done_lockfree(f) as u8);
+            let _ = writeln!(s, "  out fence={} slot={} retired={}", f, tok, crate::vgpu::fence_done(f) as u8);
         },
         None => { let _ = writeln!(s, "  out_fences busy"); }
     }
@@ -2467,7 +2466,7 @@ pub fn pollfds_text(s: &mut alloc::string::String) {
         Some(a) => for &(oid, cid, lf) in a.iter() {
             if oid == 0 { continue; }
             let _ = writeln!(s, "drm open={} ctx={} last_fence={} retired={} evtag_bit={}", oid, cid, lf,
-                crate::virtio_gpu::fence_done_lockfree(lf) as u8, drm_event_poll_tag(oid).trailing_zeros());
+                crate::vgpu::fence_done(lf) as u8, drm_event_poll_tag(oid).trailing_zeros());
         },
         None => { let _ = writeln!(s, "drm ctxs busy"); }
     }
@@ -2518,7 +2517,7 @@ pub fn set_out_fence_signaller(f: fn(u64) -> bool) {
 pub fn out_fence_register(fence: u64, token: u64) -> bool {
     if fence == 0 { return false; }
     let mut q = OUT_FENCES.lock();
-    if crate::virtio_gpu::fence_done_lockfree(fence) { return false; }
+    if crate::vgpu::fence_done(fence) { return false; }
     if q.len() >= MAX_OUT_FENCES { return false; }
     q.push_back((fence, token));
     OUT_FENCES_N.store(q.len(), Ordering::SeqCst);
@@ -2534,9 +2533,9 @@ pub fn out_fence_register(fence: u64, token: u64) -> bool {
     // behind a SeqCst fence, so at least one of us sees the other. If it is
     // us, re-arm the fence event so the next tick pays the entry.
     ::core::sync::atomic::fence(Ordering::SeqCst);
-    if crate::virtio_gpu::fence_done_lockfree(fence) {
+    if crate::vgpu::fence_done(fence) {
         OUT_FENCE_REARMS.fetch_add(1, Ordering::Relaxed);
-        crate::virtio_gpu::FENCE_EVENT_PENDING.store(true, Ordering::Release);
+        crate::vgpu::fence_event_pending().store(true, Ordering::Release);
     }
     true
 }
@@ -2564,7 +2563,7 @@ fn out_fence_service() -> bool {
     let mut i = 0;
     while i < q.len() {
         let (fence, token) = q[i];
-        if crate::virtio_gpu::fence_done_lockfree(fence) {
+        if crate::vgpu::fence_done(fence) {
             if signal(token) {
                 q.remove(i);
                 continue;
@@ -2834,7 +2833,7 @@ fn fb_detach_scanout(device: &mut DrmDevice, fb: &DrmFramebuffer, why: &str) {
     let res = if fb.blob_res != 0 { fb.blob_res } else { fb.handles[0] };
     // Resource 1 is the console's own surface, never a client framebuffer's.
     if res == 0 || res == 1 { return; }
-    if let Some(gpu) = &mut crate::virtio_gpu::lock_gpu() {
+    if let Some(gpu) = &mut crate::vgpu::lock_sync() {
         if gpu.current_scanout() == res {
             gpu.disable_scanout();
             FB_SCANOUT_DISABLES.fetch_add(1, Ordering::Relaxed);
@@ -2935,7 +2934,7 @@ fn dumb_obj_refs(obj: u32) -> u32 {
 /// the fallback because it is the only format the plane advertised before
 /// blob framebuffers existed, so it is what every existing client sends.
 fn virtio_format_for(fourcc: u32) -> u32 {
-    use crate::virtio_gpu as vg;
+    use crate::vgpu as vg;
     match fourcc {
         0x34325241 /* AR24 ARGB8888 */ => vg::VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM,
         0x34324258 /* XB24 XBGR8888 */ => vg::VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM,
@@ -2989,7 +2988,7 @@ fn v3d_framebuffer(
     let mut fb = DrmFramebuffer::new(width, height, DrmFormat::Xrgb8888, handle, pitch);
     fb.physical_addresses[0] = b.phys as u64;
     let existing = V3D_SCANOUT_RES.lock().get(&b.obj).copied();
-    if let Some(gpu) = &mut crate::virtio_gpu::lock_gpu() {
+    if let Some(gpu) = &mut crate::vgpu::lock_sync() {
         let res = match existing {
             Some(r) => r,
             None => {
@@ -3070,7 +3069,7 @@ fn present_blob_fb(
     // RESOURCE_FLUSH; so do we.
     let (res, w, h, format, stride, offset, virgl) = {
         let fb = device.get_framebuffer(fb_id)?;
-        let virgl = fb.blob_res == 0 && crate::virtio_gpu::is_host_rendered(fb.handles[0]);
+        let virgl = fb.blob_res == 0 && crate::vgpu::is_host_rendered(fb.handles[0]);
         if !virgl && (fb.blob_res == 0 || fb.physical_addresses[0] != 0) { return None; }
         let res = if virgl { fb.handles[0] } else { fb.blob_res };
         (res, fb.width, fb.height, fb.virtio_format, fb.pitches[0], fb.offsets[0], virgl)
@@ -3112,7 +3111,7 @@ fn present_blob_fb(
     }
 
     let r = {
-        let mut guard = crate::virtio_gpu::VIRTIO_GPU.lock();
+        let mut guard = crate::vgpu::lock_held();
         let gpu = match guard.as_mut() {
             Some(g) => g,
             None => return Some(Err(DriverError::NotFound)),
@@ -3874,7 +3873,7 @@ fn blob_unref(obj: u32, detach_ctx: u32) -> bool {
     // non-zero `res_handle` (`alloc_resource_id()` starts at 16), so this
     // changes nothing on that path.
     if res_handle != 0 && (detach_ctx != 0 || dead.is_some()) {
-        let mut guard = crate::virtio_gpu::lock_gpu();
+        let mut guard = crate::vgpu::lock_sync();
         if let Some(gpu) = guard.as_mut() {
             // UNMAP before UNREF: the host holds the window sub-region on behalf
             // of a live resource, and unreferencing it first leaves the
@@ -3914,7 +3913,7 @@ fn blob_unref(obj: u32, detach_ctx: u32) -> bool {
             // backing that is about to be reused.
             let res = V3D_SCANOUT_RES.lock().remove(&obj);
             if let Some(r) = res {
-                if let Some(gpu) = &mut crate::virtio_gpu::lock_gpu() {
+                if let Some(gpu) = &mut crate::vgpu::lock_sync() {
                     gpu.resource_unref(r);
                 }
             }
@@ -3968,8 +3967,8 @@ fn dumb_unref_by_obj(obj: u32) -> bool {
 /// surface back to the console right after the sweep that gets here.
 fn dumb_release_host_resource(res_id: u32) {
     if res_id == 0 { return; }
-    crate::virtio_gpu::unmark_host_rendered(res_id);
-    if let Some(gpu) = &mut crate::virtio_gpu::lock_gpu() {
+    crate::vgpu::unmark_host_rendered(res_id);
+    if let Some(gpu) = &mut crate::vgpu::lock_sync() {
         gpu.resource_unref(res_id);
     }
 }
@@ -4053,10 +4052,10 @@ fn blob_obj_count() -> u32 {
 pub const MMAP_RET_UNCACHED: usize = 1;
 
 pub fn blob_map_cache_type(phys: u64) -> u32 {
-    if phys == 0 { return crate::virtio_gpu::VIRTIO_GPU_MAP_CACHE_CACHED; }
+    if phys == 0 { return crate::vgpu::VIRTIO_GPU_MAP_CACHE_CACHED; }
     // A GPU backend's PCI aperture (VRAM through BAR1) is never write-back.
     if crate::gpu_uapi::in_wc_range(phys) {
-        return crate::virtio_gpu::VIRTIO_GPU_MAP_CACHE_WC;
+        return crate::vgpu::VIRTIO_GPU_MAP_CACHE_WC;
     }
     // Over the OBJECTS, not the handles: `map_phys`/`size`/`map_info` describe
     // the host mapping, which belongs to the buffer rather than to any one gem
@@ -4065,7 +4064,7 @@ pub fn blob_map_cache_type(phys: u64) -> u32 {
     let blobs = BLOB_OBJS.lock();
     for b in blobs.values() {
         if b.map_phys != 0 && phys >= b.map_phys && phys - b.map_phys < b.size {
-            return b.map_info & crate::virtio_gpu::VIRTIO_GPU_MAP_CACHE_MASK;
+            return b.map_info & crate::vgpu::VIRTIO_GPU_MAP_CACHE_MASK;
         }
         // A v3d BO is guest RAM, so the paragraph above would call it CACHED —
         // and that is exactly the wrong answer. On real V3D the GPU is not
@@ -4085,10 +4084,10 @@ pub fn blob_map_cache_type(phys: u64) -> u32 {
             && phys >= (b.phys as u64)
             && phys - (b.phys as u64) < b.size
         {
-            return crate::virtio_gpu::VIRTIO_GPU_MAP_CACHE_WC;
+            return crate::vgpu::VIRTIO_GPU_MAP_CACHE_WC;
         }
     }
-    crate::virtio_gpu::VIRTIO_GPU_MAP_CACHE_CACHED
+    crate::vgpu::VIRTIO_GPU_MAP_CACHE_CACHED
 }
 
 // ── Property blobs ───────────────────────────────────────────────────────────
@@ -4470,7 +4469,7 @@ pub fn prime_import_blob(obj: u32, open_id: u32) -> Option<u32> {
     };
     let ctx = ctx_lookup(open_id);
     if ctx != 0 && res_handle != 0 {
-        let mut guard = crate::virtio_gpu::VIRTIO_GPU.lock();
+        let mut guard = crate::vgpu::lock_held();
         if let Some(gpu) = guard.as_mut() {
             // Logged, not propagated — same contract as RESOURCE_CREATE_BLOB's
             // attach: upstream issues it for effect and returns 0 regardless.
@@ -4615,7 +4614,7 @@ pub fn fence_is_done(f: FenceId) -> bool {
     // A virtio-gpu fence (EXECBUFFER out-syncobj, FENCE_FD_IN): retired once
     // the device's in-order floor has passed it, the same test the out-fence
     // eventfds use. The v3d stub has its own id space.
-    !v3d_active() && crate::virtio_gpu::fence_done_lockfree(f)
+    !v3d_active() && crate::vgpu::fence_done(f)
 }
 
 /// Wake syncobj waiters, if there are any. Task context (the ioctl paths).
@@ -4897,9 +4896,9 @@ pub fn syncobj_retire_fence(fence: u64) {
 fn syncobj_tick() {
     if SYNCOBJ_WAITERS.load(Ordering::Relaxed) == 0 { return; }
     let done = SYNCOBJ_FENCE_DONE.load(Ordering::Relaxed)
-        ^ crate::virtio_gpu::GPU_FENCE_FLOOR.load(Ordering::Relaxed).rotate_left(32)
-        ^ crate::virtio_gpu::FENCE_FLOOR_EPOCH.load(Ordering::Relaxed).rotate_left(48)
-        ^ crate::virtio_gpu::fences_retired_ahead().rotate_left(16);
+        ^ crate::vgpu::gpu_fence_floor().load(Ordering::Relaxed).rotate_left(32)
+        ^ crate::vgpu::fence_floor_epoch().load(Ordering::Relaxed).rotate_left(48)
+        ^ crate::vgpu::fences_retired_ahead().rotate_left(16);
     if SYNCOBJ_WAKE_SEEN.load(Ordering::Relaxed) != done {
         SYNCOBJ_WAKE_SEEN.store(done, Ordering::Relaxed);
         syncobj_try_wake();
@@ -5891,7 +5890,7 @@ fn flip_is_silent(blob: &[u8; 32]) -> bool { blob[4] == 0 }
 
 /// Queue a FLIP_COMPLETE event for delivery. Called from the PAGE_FLIP and
 /// ATOMIC ioctls (syscall context — a normal lock is fine; `drm_tick` uses
-/// try_lock). `fence` is the present's (`virtio_gpu::LAST_PRESENT_FENCE`,
+/// try_lock). `fence` is the present's (`vgpu::last_present_fence()`,
 /// read by the caller right after the present it issued) or 0 for a commit
 /// that presented nothing, which the tick delivers.
 fn queue_flip_event(open_id: u32, crtc_id: u32, user_data: u64, fence: u64) {
@@ -6349,7 +6348,7 @@ pub fn ext_frame_stats_take() -> ExtFrameStats {
 /// when a lock was busy and the fence hook should be called again.
 fn flip_fence_service() -> bool {
     let mut pend = match PENDING_FLIPS.try_lock() { Some(g) => g, None => return false };
-    let due = pend.front().map(|&(_, f, _, _, _)| f != 0 && crate::virtio_gpu::fence_done_lockfree(f)).unwrap_or(false);
+    let due = pend.front().map(|&(_, f, _, _, _)| f != 0 && crate::vgpu::fence_done(f)).unwrap_or(false);
     if !due { return true; }
     let mut ready = match READY_EVENTS.try_lock() { Some(g) => g, None => return false };
     let mut n = 0u64;
@@ -6359,7 +6358,7 @@ fn flip_fence_service() -> bool {
     let mut nopens = 0usize;
     let mut tags = 0u64;
     while let Some(&(_, f, _, _, _)) = pend.front() {
-        if f == 0 || !crate::virtio_gpu::fence_done_lockfree(f) { break; }
+        if f == 0 || !crate::vgpu::fence_done(f) { break; }
         if let Some((blob, _, _, o, out)) = pend.pop_front() {
             if !flip_is_silent(&blob) { ready.push_back((o, blob)); }
             out_flip_signal(out);
@@ -6479,9 +6478,9 @@ pub fn drm_tick() {
     // hook that lets `ctrlq_tick` call back into this layer is installed on
     // the first tick, which is also the first moment either side runs.
     if !FENCE_HOOK_INSTALLED.swap(true, Ordering::AcqRel) {
-        crate::virtio_gpu::set_fence_event_hook(gpu_fence_event);
+        crate::vgpu::set_fence_event_hook(gpu_fence_event);
     }
-    crate::virtio_gpu::ctrlq_tick();
+    crate::vgpu::ctrlq_tick();
     // Backend-completed events whose IRQ-time delivery lost a try_lock.
     let _ = hw_events_drain();
     // A fence that retired while `gpu_fence_event` lost a try_lock, or that a
@@ -6564,16 +6563,16 @@ pub fn drm_tick() {
             // ctrlq_us/ctrlq_n; ctrlq_max is the outlier a mean hides.
             crate::pci::serial_debug(" ctrlq_n=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_CMDS.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqCmds));
             crate::pci::serial_debug(" ctrlq_us=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_SPIN_US.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqSpinUs));
             crate::pci::serial_debug(" ctrlq_max=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_SPIN_MAX_US.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqSpinMaxUs));
             crate::pci::serial_debug(" ctrlq_to=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_TIMEOUTS.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqTimeouts));
             // Asynchronous-submission census (END of line, per the rule above).
             // `ctrlq_us` above is now vCPU time actually spent waiting;
             // `ctrlq_lat_us` is how long the host took over the async commands
@@ -6584,48 +6583,48 @@ pub fn drm_tick() {
             // 7950X).
             crate::pci::serial_debug(" ctrlq_async=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_ASYNC.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqAsync));
             crate::pci::serial_debug(" ctrlq_sync=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_SYNC.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqSync));
             crate::pci::serial_debug(" ctrlq_lat_us=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_ASYNC_LAT_US.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqAsyncLatUs));
             crate::pci::serial_debug(" ctrlq_lat_max=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_ASYNC_LAT_MAX_US.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqAsyncLatMaxUs));
             crate::pci::serial_debug(" ctrlq_room=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_ROOM_WAITS.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqRoomWaits));
             crate::pci::serial_debug(" ctrlq_refused=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_ASYNC_REFUSED.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqAsyncRefused));
             crate::pci::serial_debug(" outfence_n=");
             crate::pci::serial_debug_hex_64(OUT_FENCES_N.load(Ordering::Relaxed) as u64);
             crate::pci::serial_debug(" now_us=");
             crate::pci::serial_debug_hex_64(crate::snd::monotonic_us());
             crate::pci::serial_debug(" ctrlq_irqs=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_IRQS.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqIrqs));
             crate::pci::serial_debug(" flips_irq=");
             crate::pci::serial_debug_hex_64(FLIPS_IRQ_DELIVERED.load(Ordering::Relaxed));
             crate::pci::serial_debug(" ctrlq_parked=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_PARKED.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqParked));
             crate::pci::serial_debug(" intx_spurious=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::INTX_SPURIOUS.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::IntxSpurious));
             crate::pci::serial_debug(" park_kicks=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_PARK_KICKS.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqParkKicks));
             // Since 2026-09-24 `ctrlq_parked` itself counts waits that really
             // parked, so `park_phase` repeats it (kept for the field layout).
             crate::pci::serial_debug(" park_phase=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_PARKED.load(Ordering::Relaxed));
-            for (i, h) in crate::virtio_gpu::CTRLQ_WAIT_HIST.iter().enumerate() {
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqParked));
+            for (i, h) in (0..crate::vgpu::WAIT_HIST_LEN).map(|i| (i, crate::vgpu::wait_hist(i))) {
                 crate::pci::serial_debug([" wh0=", " wh1=", " wh2=", " wh3=", " wh4="][i]);
-                crate::pci::serial_debug_hex_64(h.load(Ordering::Relaxed));
+                crate::pci::serial_debug_hex_64(h);
             }
             // Synchronous waits run with VIRTIO_GPU released, and the wake
             // census: parked waits that found their answer unreaped on waking
@@ -6633,13 +6632,13 @@ pub fn drm_tick() {
             // (`lost_wake`, woken by their own tick, not the completion).
             crate::pci::serial_debug(" unlocked_waits=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_UNLOCKED_WAITS.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqUnlockedWaits));
             crate::pci::serial_debug(" stranded=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_PARK_STRANDED.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqParkStranded));
             crate::pci::serial_debug(" lost_wake=");
             crate::pci::serial_debug_hex_64(
-                crate::virtio_gpu::CTRLQ_LOST_WAKES.load(Ordering::Relaxed));
+                crate::vgpu::stat(crate::vgpu::VgStat::CtrlqLostWakes));
             crate::pci::serial_debug("\n");
         }
     }
@@ -7501,7 +7500,7 @@ impl DrmDeviceInterface {
         // Looked up BEFORE taking the device lock so the two are never nested.
         let existing_res = fb_resource_id(buffer.handle);
         let mut bound_res: Option<u32> = None;
-        if let Some(gpu) = &mut crate::virtio_gpu::lock_gpu() {
+        if let Some(gpu) = &mut crate::vgpu::lock_sync() {
             let res_id = match existing_res {
                 // Already has a host resource (a VIRTGPU_RESOURCE_CREATE 3D BO,
                 // or a second ADDFB on the same buffer) — reuse it.
@@ -7697,16 +7696,16 @@ impl DrmDeviceInterface {
     fn handle_gpu_irq_stats(arg: usize) -> Result<usize, DriverError> {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         // No virtio-gpu (Pi 5 v3d/pi_kms): there is no census to read; drmsmoke SKIPs.
-        if !crate::virtio_gpu::present() { return Err(DriverError::Unsupported); }
+        if !crate::vgpu::present() { return Err(DriverError::Unsupported); }
         let out = unsafe { slice::from_raw_parts_mut(arg as *mut u64, 8) };
-        out[0] = crate::virtio_gpu::irq_armed() as u64;
-        out[1] = crate::virtio_gpu::CTRLQ_IRQS.load(Ordering::Relaxed);
+        out[0] = crate::vgpu::irq_armed() as u64;
+        out[1] = crate::vgpu::stat(crate::vgpu::VgStat::CtrlqIrqs);
         out[2] = FLIPS_IRQ_DELIVERED.load(Ordering::Relaxed);
-        out[3] = crate::virtio_gpu::CTRLQ_PARKED.load(Ordering::Relaxed);
-        out[4] = crate::virtio_gpu::INTX_SPURIOUS.load(Ordering::Relaxed);
+        out[3] = crate::vgpu::stat(crate::vgpu::VgStat::CtrlqParked);
+        out[4] = crate::vgpu::stat(crate::vgpu::VgStat::IntxSpurious);
         out[5] = DELIVERED_SEQ.load(Ordering::Relaxed);
-        out[6] = crate::virtio_gpu::CTRLQ_SYNC.load(Ordering::Relaxed);
-        out[7] = crate::virtio_gpu::CTRLQ_TIMEOUTS.load(Ordering::Relaxed);
+        out[6] = crate::vgpu::stat(crate::vgpu::VgStat::CtrlqSync);
+        out[7] = crate::vgpu::stat(crate::vgpu::VgStat::CtrlqTimeouts);
         Ok(0)
     }
 
@@ -7719,7 +7718,7 @@ impl DrmDeviceInterface {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         if !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return Err(DriverError::Access); }
         let p = arg as *mut u64;
-        let old = crate::virtio_gpu::set_park_spin_us(unsafe { p.read_volatile() });
+        let old = crate::vgpu::set_park_spin_us(unsafe { p.read_volatile() });
         unsafe { p.write_volatile(old); }
         Ok(0)
     }
@@ -7825,7 +7824,7 @@ impl DrmDeviceInterface {
         }
 
         // The identity FOLLOWS the device we actually got — see the note below.
-        let virgl = crate::virtio_gpu::virgl_negotiated();
+        let virgl = crate::vgpu::virgl_negotiated();
         if virgl {
             // Upstream virtio_gpu's DRIVER_MAJOR/MINOR/PATCHLEVEL, matching the
             // render node (servers/drm/src/lib.rs `render_node_version`).
@@ -8150,7 +8149,7 @@ impl DrmDeviceInterface {
         // inside VIRTIO_GPU.
         let existing_res = fb_resource_id(add.handle);
         let mut bound_res: Option<u32> = None;
-        if let Some(gpu) = &mut crate::virtio_gpu::lock_gpu() {
+        if let Some(gpu) = &mut crate::vgpu::lock_sync() {
             let res_id = match existing_res {
                 // A BO that already owns a host resource — a
                 // VIRTGPU_RESOURCE_CREATE 3D buffer, or a re-ADDFB — keeps it.
@@ -8350,7 +8349,7 @@ impl DrmDeviceInterface {
         if r.is_ok() { FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed); }
         if r.is_ok() && (flags & DRM_MODE_PAGE_FLIP_EVENT != 0) {
             queue_flip_event(open_id, crtc_id, user_data,
-                crate::virtio_gpu::LAST_PRESENT_FENCE.load(Ordering::Acquire));
+                crate::vgpu::last_present_fence().load(Ordering::Acquire));
         }
         r
         })
@@ -9606,7 +9605,7 @@ impl DrmDeviceInterface {
             // A backend present completed inside this ioctl: unfenced, the
             // tick delivers it (the synthetic vblank).
             let fence = if presented && !ext_presented {
-                crate::virtio_gpu::LAST_PRESENT_FENCE.load(Ordering::Acquire)
+                crate::vgpu::last_present_fence().load(Ordering::Acquire)
             } else {
                 0
             };
@@ -9635,7 +9634,7 @@ impl DrmDeviceInterface {
         let unbound = req.crtc_id == Some(0) || req.fb_id == Some(0);
         if unbound {
             LAST_CURSOR_FB.store(0, Ordering::Relaxed);
-            crate::virtio_gpu::cursor_hide();
+            crate::vgpu::cursor_hide();
             return;
         }
 
@@ -9668,11 +9667,11 @@ impl DrmDeviceInterface {
                 let bytes = (w as usize)
                     .saturating_mul(h as usize)
                     .saturating_mul(4)
-                    .min((crate::virtio_gpu::CURSOR_W * crate::virtio_gpu::CURSOR_H * 4) as usize);
+                    .min((crate::vgpu::CURSOR_W * crate::vgpu::CURSOR_H * 4) as usize);
                 let src = unsafe {
                     slice::from_raw_parts(mm::phys_to_virt(phys as usize) as *const u8, bytes)
                 };
-                if crate::virtio_gpu::cursor_update(src, 0, 0, x, y) {
+                if crate::vgpu::cursor_update(src, 0, 0, x, y) {
                     LAST_CURSOR_FB.store(fb_id, Ordering::Relaxed);
                     if DRM_STATS { CURSOR_UPDATES.fetch_add(1, Ordering::Relaxed); }
                 }
@@ -9680,7 +9679,7 @@ impl DrmDeviceInterface {
             // Same framebuffer, or none named: position only. No pixel traffic.
             _ => {
                 if req.crtc_x.is_some() || req.crtc_y.is_some() {
-                    if crate::virtio_gpu::cursor_move(x, y) {
+                    if crate::vgpu::cursor_move(x, y) {
                         if DRM_STATS { CURSOR_MOVES.fetch_add(1, Ordering::Relaxed); }
                     }
                 }
@@ -10020,7 +10019,7 @@ impl DrmDeviceInterface {
         // See fb_resource_id for why this is no longer `handle + 10`.
         let existing_res = fb_resource_id(handle);
         let mut bound_res: Option<u32> = None;
-        if let Some(gpu) = &mut crate::virtio_gpu::lock_gpu() {
+        if let Some(gpu) = &mut crate::vgpu::lock_sync() {
             let res_id = match existing_res {
                 Some(r) => r,
                 None => {
@@ -10096,7 +10095,7 @@ impl DrmDeviceInterface {
                 .map(|fb| (fb.handles[0], fb.width, fb.height, fb.blob_res != 0 && fb.physical_addresses[0] == 0))
         };
         if let Some((res_id, w, h, host_blob)) = flush_args {
-            if let Some(gpu) = &mut *crate::virtio_gpu::VIRTIO_GPU.lock() {
+            if let Some(gpu) = &mut crate::vgpu::lock_held() {
                 if host_blob {
                     // Nothing to transfer: the host already holds the pixels.
                     gpu.resource_flush(res_id, 0, 0, w, h);
@@ -10384,7 +10383,7 @@ impl DrmDeviceInterface {
         };
 
         let res_handle = {
-            let mut guard = crate::virtio_gpu::lock_gpu();
+            let mut guard = crate::vgpu::lock_sync();
             let gpu = match guard.as_mut() {
                 Some(g) => g,
                 None => { free_all(&frames); return Err(DriverError::NotFound); }
@@ -10428,7 +10427,7 @@ impl DrmDeviceInterface {
             rid
         };
         // The host renders into it; presents must not 2D-transfer over it.
-        crate::virtio_gpu::mark_host_rendered(res_handle);
+        crate::vgpu::mark_host_rendered(res_handle);
 
         // Register in the dumb registry so PRIME export / MAP / ADDFB2 and the
         // refcounted BO lifetime resolve this handle exactly like any other BO.
@@ -10756,15 +10755,15 @@ impl DrmDeviceInterface {
         }
 
         let fence = {
-            let mut guard = crate::virtio_gpu::VIRTIO_GPU.lock();
+            let mut guard = crate::vgpu::lock_held();
             let gpu = guard.as_mut().ok_or(DriverError::NotFound)?;
             match gpu.submit_3d(ctx, &cmds, ring_idx) {
                 Ok(f) => f,
                 Err(e) => {
-                    let busy = e == crate::virtio_gpu::Submit3dErr::Busy;
+                    let busy = e == crate::vgpu::Submit3dErr::Busy;
                     drop(guard);
                     if busy { sched::yield_now("gpu-fence-ceiling"); }
-                    return Err(if busy { DriverError::Errno(11) } else if e == crate::virtio_gpu::Submit3dErr::BadRing { DriverError::Errno(22) } else if e == crate::virtio_gpu::Submit3dErr::Canceled { DriverError::Errno(125) } else { DriverError::Io });
+                    return Err(if busy { DriverError::Errno(11) } else if e == crate::vgpu::Submit3dErr::BadRing { DriverError::Errno(22) } else if e == crate::vgpu::Submit3dErr::Canceled { DriverError::Errno(125) } else { DriverError::Io });
                 }
             }
         };
@@ -10798,7 +10797,7 @@ impl DrmDeviceInterface {
 
         // Fetch into a kernel buffer under the device lock …
         let blob = {
-            let mut guard = crate::virtio_gpu::lock_gpu();
+            let mut guard = crate::vgpu::lock_sync();
             let gpu = guard.as_mut().ok_or(DriverError::NotFound)?;
 
             // Like Linux: resolve the capset id against the host's table first.
@@ -10919,22 +10918,22 @@ impl DrmDeviceInterface {
         }
         if req.param == VIRTGPU_PARAM_LEANDROS_CTRLQ_STAT {
             use ::core::sync::atomic::Ordering::Relaxed;
-            use crate::virtio_gpu as vg;
+            use crate::vgpu as vg;
             if req.value == 0 { return Err(DriverError::InvalidParameter); }
             let sel = uread_user::<u32>(req.value as usize)?;
             let n: u64 = match sel {
-                0 => vg::CTX_CHAINS_PARKED.load(Relaxed) + vg::CTX_ORPHANS_NOW.load(Relaxed),
-                1 => vg::CTX_CHAINS_RECLAIMED.load(Relaxed),
-                2 => vg::CTX_FENCES_ABANDONED.load(Relaxed),
-                7 => vg::CTX_ORPHANS_NOW.load(Relaxed),
-                8 => vg::FENCES_WRITTEN_OFF.load(Relaxed),
-                9 => vg::CTXS_LOST_TOTAL.load(Relaxed),
+                0 => vg::stat(vg::VgStat::CtxChainsParked) + vg::stat(vg::VgStat::CtxOrphansNow),
+                1 => vg::stat(vg::VgStat::CtxChainsReclaimed),
+                2 => vg::stat(vg::VgStat::CtxFencesAbandoned),
+                7 => vg::stat(vg::VgStat::CtxOrphansNow),
+                8 => vg::stat(vg::VgStat::FencesWrittenOff),
+                9 => vg::stat(vg::VgStat::CtxsLostTotal),
                 3 | 4 => {
-                    let g = crate::virtio_gpu::VIRTIO_GPU.lock();
+                    let g = crate::vgpu::lock_held();
                     g.as_ref().map(|d| d.inflight_census().0 as u64 * (sel == 3) as u64
                         + d.inflight_census().1 as u64 * (sel == 4) as u64).unwrap_or(0)
                 }
-                5 => vg::CTRLQ_ROOM_WAITS.load(Relaxed),
+                5 => vg::stat(vg::VgStat::CtrlqRoomWaits),
                 6 => EXEC_IN_FENCE_WAITS.load(Relaxed),
                 _ => return Err(DriverError::InvalidParameter),
             };
@@ -10978,9 +10977,9 @@ impl DrmDeviceInterface {
         }
 
         let value: u64 = {
-            let mut guard = crate::virtio_gpu::lock_gpu();
+            let mut guard = crate::vgpu::lock_sync();
             let gpu = guard.as_mut().ok_or(DriverError::NotFound)?;
-            use crate::virtio_gpu as vg;
+            use crate::vgpu as vg;
             match req.param {
                 VIRTGPU_PARAM_3D_FEATURES => gpu.has_feature(vg::VIRTIO_GPU_F_VIRGL) as u64,
                 // We implement GET_CAPSET_INFO as a distinct command with a real
@@ -11091,7 +11090,7 @@ impl DrmDeviceInterface {
         }
 
         let ctx = {
-            let mut guard = crate::virtio_gpu::lock_gpu();
+            let mut guard = crate::vgpu::lock_sync();
             let gpu = guard.as_mut().ok_or(DriverError::NotFound)?;
             gpu.ctx_create(capset_id, "leandros-venus")
                 .map_err(|_| DriverError::Io)?
@@ -11099,7 +11098,7 @@ impl DrmDeviceInterface {
         if let Err(winner) = ctx_bind(open_id, ctx, capset_id, num_rings) {
             // Nothing else may reach this context, so drop it either way.
             {
-                let mut guard = crate::virtio_gpu::lock_gpu();
+                let mut guard = crate::vgpu::lock_sync();
                 if let Some(gpu) = guard.as_mut() { gpu.ctx_destroy(ctx); }
             }
             if winner != CTX_BIND_NO_SLOT {
@@ -11128,7 +11127,7 @@ impl DrmDeviceInterface {
             return Err(DriverError::InvalidParameter);
         }
 
-        use crate::virtio_gpu as vg;
+        use crate::vgpu as vg;
         // GUEST and HOST3D_GUEST blobs are backed by guest pages we allocate and
         // hand over as mem entries; a pure HOST3D blob lives host-side and the
         // guest owns no pages for it.
@@ -11163,12 +11162,12 @@ impl DrmDeviceInterface {
             let mut cmds = vec![0u8; req.cmd_size as usize];
             unsafe { ucp_in(cmds.as_mut_ptr(), req.cmd, cmds.len()); }
             let sub = {
-                let mut guard = crate::virtio_gpu::VIRTIO_GPU.lock();
-                match guard.as_mut() { Some(gpu) => gpu.submit_3d(ctx, &cmds, None), None => Err(crate::virtio_gpu::Submit3dErr::Other) }
+                let mut guard = crate::vgpu::lock_held();
+                match guard.as_mut() { Some(gpu) => gpu.submit_3d(ctx, &cmds, None), None => Err(crate::vgpu::Submit3dErr::Other) }
             };
             if let Err(e) = sub {
                 if phys != 0 { mm::buddy::free(phys, order); }
-                if e == crate::virtio_gpu::Submit3dErr::Busy {
+                if e == crate::vgpu::Submit3dErr::Busy {
                     sched::yield_now("gpu-fence-ceiling");
                     return Err(DriverError::Errno(11));
                 }
@@ -11177,7 +11176,7 @@ impl DrmDeviceInterface {
         }
 
         let res_handle = {
-            let mut guard = crate::virtio_gpu::lock_gpu();
+            let mut guard = crate::vgpu::lock_sync();
             let gpu = match guard.as_mut() {
                 Some(g) => g,
                 None => {
@@ -11324,7 +11323,7 @@ impl DrmDeviceInterface {
 
         let (token, size): (u64, u64) = match blob {
             // ── Host-side blob memory ────────────────────────────────────────
-            Some(b) if b.blob_mem == crate::virtio_gpu::VIRTIO_GPU_BLOB_MEM_HOST3D => {
+            Some(b) if b.blob_mem == crate::vgpu::VIRTIO_GPU_BLOB_MEM_HOST3D => {
                 if b.map_phys != 0 {
                     (b.map_phys, b.size) // already mapped — idempotent
                 } else {
@@ -11368,7 +11367,7 @@ impl DrmDeviceInterface {
         // anywhere yet — it is gigabytes wide; only the sub-range this blob lands
         // in ever becomes a mapping, and only in the calling process.
         let window = {
-            let guard = crate::virtio_gpu::VIRTIO_GPU.lock();
+            let guard = crate::vgpu::lock_held();
             match guard.as_ref().and_then(|g| g.shared_mem_region()) {
                 Some(r) if r.phys != 0 && r.len != 0 => r,
                 _ => {
@@ -11396,7 +11395,7 @@ impl DrmDeviceInterface {
         };
 
         let map_info = {
-            let mut guard = crate::virtio_gpu::lock_gpu();
+            let mut guard = crate::vgpu::lock_sync();
             match guard.as_mut() {
                 Some(gpu) => gpu.resource_map_blob(b.res_handle, off),
                 None => Err(()),
@@ -11439,7 +11438,7 @@ impl DrmDeviceInterface {
         };
         if !recorded {
             {
-                let mut guard = crate::virtio_gpu::lock_gpu();
+                let mut guard = crate::vgpu::lock_sync();
                 if let Some(gpu) = guard.as_mut() { gpu.resource_unmap_blob(b.res_handle); }
             }
             hostvis_free(off);
@@ -11458,8 +11457,8 @@ impl DrmDeviceInterface {
         crate::pci::serial_debug(" map_info=");
         crate::pci::serial_debug_hex(map_info);
         crate::pci::serial_debug("\n");
-        if map_info & crate::virtio_gpu::VIRTIO_GPU_MAP_CACHE_MASK
-            > crate::virtio_gpu::VIRTIO_GPU_MAP_CACHE_CACHED
+        if map_info & crate::vgpu::VIRTIO_GPU_MAP_CACHE_MASK
+            > crate::vgpu::VIRTIO_GPU_MAP_CACHE_CACHED
         {
             // WC (3) or UNCACHED (2). Recorded above and honoured by sys_mmap
             // through `blob_map_cache_type`; still logged, because a non-cached
@@ -11528,11 +11527,11 @@ impl DrmDeviceInterface {
         // refuses commands naming a resource its context was never given.
         if blob_lookup(req.bo_handle, open_id).is_none() {
             if let Some(d) = dumb_lookup(req.bo_handle).filter(|d| {
-                d.res_id != 0 && crate::virtio_gpu::is_host_rendered(d.res_id)
+                d.res_id != 0 && crate::vgpu::is_host_rendered(d.res_id)
             }) {
                 let ctx = ctx_ensure(open_id);
                 if ctx != 0 {
-                    if let Some(gpu) = crate::virtio_gpu::VIRTIO_GPU.lock().as_mut() {
+                    if let Some(gpu) = crate::vgpu::lock_held().as_mut() {
                         let _ = gpu.ctx_attach_resource(ctx, d.res_id);
                     }
                 }
@@ -11615,7 +11614,7 @@ impl DrmDeviceInterface {
         // as it is, not as of the last tick. No lock is held across the park.
         const VIRTGPU_WAIT_NOWAIT: u32 = 1;
         let probe = |fence: u64| -> Result<bool, DriverError> {
-            let mut guard = crate::virtio_gpu::VIRTIO_GPU.lock();
+            let mut guard = crate::vgpu::lock_held();
             let gpu = guard.as_mut().ok_or(DriverError::NotFound)?;
             Ok(gpu.fence_retired_now(fence))
         };
@@ -12735,7 +12734,7 @@ impl DrmDeviceInterface {
         let ctx = ctx_ensure(open_id);
         if ctx == 0 { return Err(DriverError::InvalidParameter); }
         let fence = {
-            let mut guard = crate::virtio_gpu::VIRTIO_GPU.lock();
+            let mut guard = crate::vgpu::lock_held();
             let gpu = guard.as_mut().ok_or(DriverError::NotFound)?;
             gpu.transfer_3d(to_host, ctx, res,
                             [t.box_x, t.box_y, t.box_z, t.box_w, t.box_h, t.box_d],

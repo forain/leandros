@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""vgbench.py A_TREE B_TREE [--boots 2] [--runs 3] [--iters 20000] [--out DIR] [--labels A B]
+"""vgbench.py A_TREE B_TREE [--boots 4] [--warmup 1] [--runs 3] [--iters 20000] [--out DIR] [--labels A B]
 
 Interleaved A/B perf gate for the DRM/virtio-gpu path (modsplit-vg.md). A_TREE and B_TREE are built
 checkouts (each holding the x86_64 images, e.g. a farm tree /data/lrf-rw/rw-<sha8>-x86_64, or the same
@@ -40,7 +40,9 @@ def boot(tree, tag, out, runs, iters):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("a"); ap.add_argument("b")
-    ap.add_argument("--boots", type=int, default=2, help="boots per side (default 2: A B A B)")
+    ap.add_argument("--boots", type=int, default=4, help="measured boots per side (default 4: A B A B ...)")
+    ap.add_argument("--warmup", type=int, default=1,
+                    help="warm-up boots per side, run first and discarded (first boot of a side is biased; default 1)")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--iters", type=int, default=20000)
     ap.add_argument("--out", default=None)
@@ -49,12 +51,14 @@ def main():
     out = a.out or tempfile.mkdtemp(prefix=f"vgbench-{os.getpid()}-")
     os.makedirs(out, exist_ok=True)
     got = {0: [], 1: []}
-    for i in range(a.boots):
+    for i in range(-a.warmup, a.boots):
         for side, tree in ((0, a.a), (1, a.b)):
-            tag = f"vgb{os.getpid()}{'AB'[side]}{i}"
+            tag = f"vgb{os.getpid()}{'AB'[side]}{i if i >= 0 else 'w' + str(-i)}"
             r = boot(tree, tag, out, a.runs, a.iters)
-            print(f"vgbench: boot {tag}: " + " ".join(f"{k}={int(v[0])}" for k, v in r.items()), file=sys.stderr)
-            got[side].append(r)
+            print(f"vgbench: boot {tag}{' (warm-up, discarded)' if i < 0 else ''}: "
+                  + " ".join(f"{k}={int(v[0])}" for k, v in r.items()), file=sys.stderr)
+            if i >= 0:
+                got[side].append(r)
     la, lb = a.labels
     print(f"{'metric':<14}{la + ' ns':>14}{lb + ' ns':>14}{'delta %':>10}{'spreadA %':>11}{'spreadB %':>11}  errs")
     bad = 0
