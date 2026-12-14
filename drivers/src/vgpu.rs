@@ -137,10 +137,10 @@ sync_methods! {
 
 // ---- hot shared atomics (same statics the driver uses) ----
 
-#[inline(always)] pub fn fence_event_pending() -> &'static AtomicBool { &vg::FENCE_EVENT_PENDING }
-#[inline(always)] pub fn last_present_fence() -> &'static AtomicU64 { &vg::LAST_PRESENT_FENCE }
-#[inline(always)] pub fn gpu_fence_floor() -> &'static AtomicU64 { &vg::GPU_FENCE_FLOOR }
-#[inline(always)] pub fn fence_floor_epoch() -> &'static AtomicU64 { &vg::FENCE_FLOOR_EPOCH }
+#[inline(always)] pub fn fence_event_pending() -> &'static AtomicBool { &crate::vgpu_shared::SHARED.fence_event_pending }
+#[inline(always)] pub fn last_present_fence() -> &'static AtomicU64 { &crate::vgpu_shared::SHARED.last_present_fence }
+#[inline(always)] pub fn gpu_fence_floor() -> &'static AtomicU64 { &crate::vgpu_shared::SHARED.gpu_fence_floor }
+#[inline(always)] pub fn fence_floor_epoch() -> &'static AtomicU64 { &crate::vgpu_shared::SHARED.fence_floor_epoch }
 
 // ---- statistics (read for /proc text and DRM getparam debug slots) ----
 

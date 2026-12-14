@@ -115,6 +115,8 @@ impl RegKind {
     pub const HEVC: RegKind = RegKind(27);
     /// The `wifi_stack` module's `KWifiClassOps` table (`kapi_wifi_class_register`), permanent.
     pub const WIFI_STACK: RegKind = RegKind(28);
+    /// The `virtio_gpu` module's `KVirtioGpuOps` table (`kapi_vgpu_register`), permanent.
+    pub const VIRTIO_GPU: RegKind = RegKind(29);
 }
 
 /// Device-id table entry (`.kmod.ids`), 16 bytes. PCI: a=vendor, b=device (0xffff = any).
@@ -540,6 +542,21 @@ pub mod sys {
         pub fn kapi_preempt_disable();
         pub fn kapi_preempt_enable();
         pub fn kapi_random_fill(buf: *mut u8, len: usize);
+        pub fn kapi_vgpu_register(owner: super::KmodId, ops: *const u8, size: usize) -> *const u8;
+        pub fn kapi_vgpu_fence_event() -> bool;
+        pub fn kapi_console_fb_attach(owner: super::KmodId, phys: u64, virt: usize, width: u32, height: u32, pitch: u32) -> i32;
+        pub fn kapi_irq_alloc_vector() -> i32;
+        pub fn kapi_irq_free_vector(v: u32);
+        pub fn kapi_irq_msi_message(vector: u32, addr: *mut u64, data: *mut u32) -> bool;
+        pub fn kapi_irq_line_masked(id: u32) -> bool;
+        pub fn kapi_irq_dispatch_line(id: u32) -> bool;
+        pub fn kapi_irq_request_vector(owner: super::KmodId, vector: u32, handler: super::KIrqHandler, ctx: usize) -> i64;
+        pub fn kapi_atomic_owns(p: *const u8) -> bool;
+        pub fn kapi_lockwatch_note_hold(id: u32);
+        pub fn kapi_lockwatch_note_wait(id: u32, wait_ns: u64);
+        pub fn kapi_lockwatch_note_release(id: u32);
+        pub fn kapi_lockwatch_vgpu_id() -> u32;
+        pub fn kapi_lockwatch_held_here(id: u32) -> bool;
         pub fn kapi_wifi_register(owner: super::KmodId, ops: *const u8, ctx: usize, legacy: *const u8) -> i32;
         pub fn kapi_wifi_class_register(owner: super::KmodId, ops: *const u8, size: usize) -> i32;
         pub fn kapi_wifi_backend_register(owner: super::KmodId, ifindex: u32, ops: *const u8) -> i32;

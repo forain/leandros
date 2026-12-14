@@ -2181,7 +2181,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
 /// Hand a console framebuffer (from the GPU driver) to the VFS, the boot
 /// framebuffer record and the kernel console. Shared tail of the no-bootloader
 /// framebuffer path; the driver module attaches through the same sequence.
-fn console_attach_fb(phys: u64, virt: usize, width: u32, height: u32, pitch_bytes: u32) {
+pub(crate) fn console_attach_fb(phys: u64, virt: usize, width: u32, height: u32, pitch_bytes: u32) {
     vfs_server::set_framebuffer(phys, width, height, pitch_bytes);
     drivers::framebuffer::set_boot_framebuffer(phys, width, height, pitch_bytes);
     // SAFETY: `virt` is the mapped framebuffer the driver just programmed.

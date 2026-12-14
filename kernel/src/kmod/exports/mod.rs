@@ -43,6 +43,7 @@ mod rp1;
 mod pi5pins;
 mod v3d;
 mod nvrm;
+mod vgpu;
 
 pub use pci::*;
 pub use usbfn::{usb_class_teardown, usb_class_reopened};
@@ -63,6 +64,7 @@ pub use rp1::*;
 pub use pi5pins::*;
 pub use v3d::*;
 pub use nvrm::*;
+pub use vgpu::*;
 pub use v4l2::*;
 pub use usbfn::*;
 pub use hci::*;
@@ -402,6 +404,21 @@ ksymtab! {
     sym!("kapi_fb_hw_held", kapi_fb_hw_held),
     sym!("kapi_fb_scanout_claim", kapi_fb_scanout_claim),
     sym!("kapi_fb_scanout_release", kapi_fb_scanout_release),
+    sym!("kapi_vgpu_register", kapi_vgpu_register),
+    sym!("kapi_vgpu_fence_event", kapi_vgpu_fence_event),
+    sym!("kapi_console_fb_attach", kapi_console_fb_attach),
+    sym!("kapi_irq_alloc_vector", kapi_irq_alloc_vector),
+    sym!("kapi_irq_free_vector", kapi_irq_free_vector),
+    sym!("kapi_irq_msi_message", kapi_irq_msi_message),
+    sym!("kapi_irq_line_masked", kapi_irq_line_masked),
+    sym!("kapi_irq_dispatch_line", kapi_irq_dispatch_line),
+    sym!("kapi_irq_request_vector", kapi_irq_request_vector),
+    sym!("kapi_atomic_owns", kapi_atomic_owns),
+    sym!("kapi_lockwatch_note_hold", kapi_lockwatch_note_hold),
+    sym!("kapi_lockwatch_note_wait", kapi_lockwatch_note_wait),
+    sym!("kapi_lockwatch_note_release", kapi_lockwatch_note_release),
+    sym!("kapi_lockwatch_vgpu_id", kapi_lockwatch_vgpu_id),
+    sym!("kapi_lockwatch_held_here", kapi_lockwatch_held_here),
     sym!("kapi_nvrm_state_set", kapi_nvrm_state_set),
     sym!("kapi_nvrm_state_finish_probing", kapi_nvrm_state_finish_probing),
     sym!("kapi_late_start_register", kapi_late_start_register),

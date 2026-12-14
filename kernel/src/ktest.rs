@@ -99,6 +99,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "pci" => t_pci(),
             "msi" => t_msi(),
             "firmware" => t_firmware(fw.as_deref()),
+            #[cfg(feature = "drv-virtio-gpu")]
             "gpulock" => t_gpulock(),
             "kvmmem" => t_kvmmem(),
             "pinrace" => t_pinrace(),
@@ -2340,6 +2341,7 @@ impl Cksum {
 /// needs `VIRTIO_GPU`. Before the fix this spun forever (`[WDOG] ... spinning
 /// for VIRTIO_GPU held by` this CPU) and the test never finished; now the
 /// flush is put back and sent once the lock is free.
+#[cfg(feature = "drv-virtio-gpu")]
 fn t_gpulock() -> T {
     let mut t = T::new("gpulock");
     let before = drivers::framebuffer::FLUSH_DEFERRED_REENTRY.load(Ordering::Relaxed);
