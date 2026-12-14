@@ -630,7 +630,8 @@ fn reap_delayed_leader(rq: &mut RunQueue, tgid: Pid) -> Option<alloc::boxed::Box
         (ExitStatus { code: l.exit_code, term_signal: l.term_signal }, l.ppid, l.pgid, l.wait_reported)
     };
     let parent_tgid = rq.find_pid(ppid).map(|p| p.tgid).unwrap_or(ppid);
-    log_exit(rq, tgid, status, parent_tgid, pgid, true, reported);
+    // Quiet: every caller follows with its own wake / group notice.
+    log_exit_q(rq, tgid, status, parent_tgid, pgid, true, reported, true);
     release_quiesce_if_owner(tgid, tgid);
     rq.remove(idx)
 }
@@ -731,6 +732,25 @@ fn exit_logged_parent(tgid: Pid) -> Option<Pid> {
         if e.pid == tgid && e.is_process { hit = Some(e.parent_tgid); true } else { false }
     });
     hit
+}
+
+/// Lane waitreap: the deferred task is gone (or no drop will run): make its
+/// held exit record reportable, wake the waiters and send the notice. The
+/// parent comes from the record; when no pending record is left (auto-reaped)
+/// the logged parent, then the one captured at exit.
+fn release_deferred_report(d: (Pid, Option<(Pid, ExitStatus, u32, u8)>, Pid)) {
+    let (dtgid, dn, dparent) = d;
+    let parent = release_exit_hold(dtgid)
+        .or_else(|| exit_logged_parent(dtgid))
+        .unwrap_or(dn.map_or(dparent, |n| n.0));
+    wake_poll_key_soon(poll_key(poll_class::WAIT, parent));
+    wake_poll_key_soon(poll_key(poll_class::PIDFD, dtgid));
+    if let Some(mut n) = dn {
+        n.0 = parent;
+        if let Some(wq) = workqueue::system() {
+            let _ = wq.queue_fn(move || send_group_exit_notice(dtgid, n));
+        }
+    }
 }
 
 /// Send a settled process's SIGCHLD and wake its waiters (no locks held).
@@ -8945,17 +8965,7 @@ fn scheduler_run_loop() -> ! {
                 }
                 // Lane waitreap: the task is gone, its stack freed and any
                 // lateleader mark cleared; only now may wait4/SIGCHLD see it.
-                if let Some((dtgid, dn, dparent)) = reap_deferred.take() {
-                    let parent = release_exit_hold(dtgid).unwrap_or(dn.map_or(dparent, |n| n.0));
-                    wake_poll_key_soon(poll_key(poll_class::WAIT, parent));
-                    wake_poll_key_soon(poll_key(poll_class::PIDFD, dtgid));
-                    if let Some(mut n) = dn {
-                        n.0 = parent;
-                        if let Some(wq) = workqueue::system() {
-                            let _ = wq.queue_fn(move || send_group_exit_notice(dtgid, n));
-                        }
-                    }
-                }
+                if let Some(d) = reap_deferred.take() { release_deferred_report(d); }
                 if let Some((parent, tgid)) = wake.take() {
                     // The parent may have changed since it was captured
                     // (reparenting): the exit record has the current one.
@@ -8983,6 +8993,9 @@ fn scheduler_run_loop() -> ! {
                 AS_DROP_TGID[id].store(0, Ordering::Release);
                 klog_line(format_args!("[sched] AS_DROP mark cleared without a removed task (cpu {})\n", id));
             }
+            // `rq.remove` returned nothing (defensive): still release the held
+            // record, or the zombie would never be reportable.
+            if let Some(d) = reap_deferred.take() { release_deferred_report(d); }
         } else {
             // Always-on per-CPU idle time (/proc/stat idle jiffies).
             let t_idle = unsafe { arch_monotonic_ns() };
