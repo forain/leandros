@@ -3101,6 +3101,135 @@ unsafe fn multi_mode(sel: u32) -> i32 {
     failures
 }
 
+// ── `--bench [N]`: DRM ioctl micro-benchmarks (modsplit VG0 perf gate) ─────────
+//
+// One line per metric: `BENCH <name> ns_per_op=<n> iters=<N> errs=<k>`. Metrics that need virgl are
+// `BENCH <name> SKIP` without it. Fence fd close and fd setup are outside the timed section.
+unsafe fn bench_line(name: &[u8], ns: u64, iters: u64, errs: u64) {
+    let mut b = [0u8; 160];
+    let mut n = 0usize;
+    let put = |b: &mut [u8; 160], n: &mut usize, s: &[u8]| { for &c in s { b[*n] = c; *n += 1; } };
+    let num = |b: &mut [u8; 160], n: &mut usize, mut v: u64| {
+        let mut t = [0u8; 20]; let mut k = 0usize;
+        if v == 0 { t[0] = b'0'; k = 1; }
+        while v > 0 { t[k] = b'0' + (v % 10) as u8; k += 1; v /= 10; }
+        while k > 0 { k -= 1; b[*n] = t[k]; *n += 1; }
+    };
+    put(&mut b, &mut n, b"BENCH ");
+    put(&mut b, &mut n, name);
+    put(&mut b, &mut n, b" ns_per_op=");
+    num(&mut b, &mut n, ns);
+    put(&mut b, &mut n, b" iters=");
+    num(&mut b, &mut n, iters);
+    put(&mut b, &mut n, b" errs=");
+    num(&mut b, &mut n, errs);
+    put(&mut b, &mut n, b"\n");
+    write(1, b.as_ptr() as *const c_void, n);
+}
+
+unsafe fn bench_skip(name: &[u8]) {
+    write(1, b"BENCH ".as_ptr() as *const c_void, 6);
+    write(1, name.as_ptr() as *const c_void, name.len());
+    write(1, b" SKIP\n".as_ptr() as *const c_void, 6);
+}
+
+unsafe fn bench_run(argc: isize, argv: *mut *mut u8) -> i32 {
+    let mut iters: u64 = 20000;
+    if argc > 2 {
+        let p = *argv.add(2) as *const u8;
+        let (mut i, mut v) = (0usize, 0u64);
+        while *p.add(i) >= b'0' && *p.add(i) <= b'9' { v = v * 10 + (*p.add(i) - b'0') as u64; i += 1; }
+        if v > 0 { iters = v; }
+    }
+    let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    if fd < 0 { puts(b"BENCH open FAIL\0".as_ptr()); return 1; }
+    let virgl = gp(fd, VIRTGPU_PARAM_3D_FEATURES).unwrap_or(0) != 0;
+
+    // (1) GETPARAM 3D_FEATURES
+    let t0 = monotonic_ns();
+    let mut errs = 0u64;
+    for _ in 0..iters { if gp(fd, VIRTGPU_PARAM_3D_FEATURES).is_none() { errs += 1; } }
+    bench_line(b"getparam", (monotonic_ns() - t0) / iters, iters, errs);
+
+    // Dumb BO + FB (also the RESOURCE_INFO fallback handle).
+    let mut cd = DrmModeCreateDumb { height: 64, width: 64, bpp: 32, ..Default::default() };
+    let have_dumb = ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut cd as *mut _) == 0;
+    let mut fb = DrmModeFbCmd2::default();
+    let mut have_fb = false;
+    if have_dumb {
+        fb.width = 64; fb.height = 64; fb.pixel_format = DRM_FORMAT_XRGB8888;
+        fb.handles[0] = cd.handle; fb.pitches[0] = cd.pitch;
+        have_fb = ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut fb as *mut _) == 0 && fb.fb_id != 0;
+    }
+
+    // (2) RESOURCE_INFO on a virgl resource (dumb handle without virgl)
+    let mut rc = VirtgpuResourceCreate {
+        target: 0, format: 64, bind: 1 << 4, width: 4096, height: 1, depth: 1, array_size: 1, size: 4096,
+        ..Default::default()
+    };
+    let mut bo = 0u32;
+    if virgl && ioctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut rc as *mut _) == 0 { bo = rc.bo_handle; }
+    if bo == 0 && have_dumb { bo = cd.handle; }
+    if bo == 0 { bench_skip(b"resource_info"); } else {
+        let mut ri = [0u32; 4];
+        let t0 = monotonic_ns();
+        let mut errs = 0u64;
+        for _ in 0..iters {
+            ri[0] = bo;
+            if ioctl(fd, 0xC010_6445 as c_ulong, ri.as_mut_ptr()) != 0 { errs += 1; }
+        }
+        bench_line(b"resource_info", (monotonic_ns() - t0) / iters, iters, errs);
+    }
+
+    // (3) EXECBUFFER 1-dword NOP + out fence (submit only), (6) poll on that fence (round trip)
+    if !virgl { bench_skip(b"execbuffer"); bench_skip(b"fence_wait"); } else {
+        let nop: [u32; 1] = [0];
+        let (mut sub, mut wt, mut errs) = (0u64, 0u64, 0u64);
+        for _ in 0..iters {
+            let a = monotonic_ns();
+            let (r, _, ffd) = exec_out_fence(fd, &nop);
+            let b = monotonic_ns();
+            sub += b - a;
+            if r != 0 || ffd < 0 { errs += 1; continue; }
+            let mut p = pollfd { fd: ffd, events: POLLIN, revents: 0 };
+            let c = monotonic_ns();
+            let pr = poll(&mut p as *mut _, 1, 5000);
+            wt += monotonic_ns() - c;
+            if pr != 1 { errs += 1; }
+            close(ffd);
+        }
+        bench_line(b"execbuffer", sub / iters, iters, errs);
+        bench_line(b"fence_wait", wt / iters, iters, errs);
+    }
+
+    // (4) DIRTYFB 1x1 on the dumb FB
+    if !have_fb { bench_skip(b"dirtyfb"); } else {
+        let mut clip = [0u16; 4]; // drm_clip_rect x1 y1 x2 y2
+        clip[2] = 1; clip[3] = 1;
+        let mut d = DrmModeFbDirtyCmd { fb_id: fb.fb_id, flags: 0, color: 0, num_clips: 1, clips_ptr: clip.as_ptr() as u64 };
+        let t0 = monotonic_ns();
+        let mut errs = 0u64;
+        for _ in 0..iters { if ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &mut d as *mut _) != 0 { errs += 1; } }
+        bench_line(b"dirtyfb", (monotonic_ns() - t0) / iters, iters, errs);
+    }
+
+    // (5) SYNCOBJ_WAIT on a signalled syncobj
+    let mut sc = DrmSyncobjCreate { handle: 0, flags: DRM_SYNCOBJ_CREATE_SIGNALED };
+    if ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &mut sc as *mut _) != 0 { bench_skip(b"syncobj_wait"); } else {
+        let hs: [u32; 1] = [sc.handle];
+        let mut w = DrmSyncobjWait { handles: hs.as_ptr() as u64, timeout_nsec: 0, count_handles: 1, flags: 0, first_signaled: 0, pad: 0 };
+        let t0 = monotonic_ns();
+        let mut errs = 0u64;
+        for _ in 0..iters { if ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &mut w as *mut _) != 0 { errs += 1; } }
+        bench_line(b"syncobj_wait", (monotonic_ns() - t0) / iters, iters, errs);
+        let mut sd = DrmSyncobjDestroy { handle: sc.handle, pad: 0 };
+        ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &mut sd as *mut _);
+    }
+    puts(b"--- drmsmoke done ---\n\0".as_ptr());
+    close(fd);
+    0
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let argc = argc_c as isize;
@@ -3108,6 +3237,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     let mut skips = 0i32;
 
     let hold_mode = argc > 1 && arg_is(*argv.add(1) as *const u8, b"--hold");
+
+    if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--bench") {
+        return bench_run(argc, argv);
+    }
 
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--crtc2") {
         return crtc2_mode();
