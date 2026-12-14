@@ -32,6 +32,7 @@ Options:
                              xfsrecov host:xfsrecov.py alone (XFS ro mount of DIRTY logs: in-memory replay, tree vs the Linux-recovered oracle, image hashes unchanged, write fence)
                              rpi5check host:rpi5checktest.py (cargo check of the --features rpi5 kernel)
                              hdmiaud   host:hdmiaudtest.py (cargo test of drivers/hdmi-audio-tests, host only)
+                             wifimod  host:wifimodtest.py (private CONFIG_WIFI_STACK=m build: softdep load, self-test radio + netctl attach, permanent)
                              kmodsuite host:kmodsuitetest.py (private =m build; real kmodctl load/unload of virtio_net, nvme, iwlwifi, brcmf, ena, r8169, sdhci)
                              fsabi    host:fsabitest.py (private =m build; hellofs file-system module: load, mount, serve files, EBUSY while mounted, device sector read, unload/reload x3)
                              fusemod  host:fusemodtest.py (private FUSE_FS=m build: fuse.ko autoload via char 10:229 and mount, EBUSY mounted/open, fusemini daemon, whole fusetest, reload x3, 100x mount/umount/rmmod race, blacklist)
@@ -756,6 +757,8 @@ SUITES = {
     # lane xfsmod: xfs as a loadable module (private XFS_FS=m variant): autoload, EBUSY x3 kinds, reload x3, blacklist, 200x mount/rmmod race, xfsro + xfsrecov.
     "fsmod": ["host:fsmodtest.py"],
     # lane fusemod6b: FUSE as a loadable module (private FUSE_FS=m variant): autoload via char alias + mount, EBUSY, fusemini daemon, whole fusetest, reload x3, race, blacklist.
+    # lane modW12: CONFIG_WIFI_STACK=m private build; wifi_stack loads by softdep, self-test radio + netctl attach, permanent.
+    "wifimod": ["host:wifimodtest.py"],
     "fusemod": ["host:fusemodtest.py"],
     # lane ovlmod: overlay as a loadable module (private OVERLAY_FS=m variant): autoload on mount, copy-up through the module, EBUSY, ovltest, reload x3, race, blacklist.
     "ovlmod": ["host:ovlmodtest.py"],
@@ -974,7 +977,7 @@ SUITES = {
 # their timeout (seconds, before scaling) when it exceeds --timeout.
 HOST_TIMEOUTS = {"xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "wdttest.py": 900,
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "portalshottest.py": 900,
-                 "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
+                 "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 
 
 def find_fails(out):
