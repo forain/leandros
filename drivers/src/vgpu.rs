@@ -29,6 +29,10 @@ pub fn lock_sync() -> Option<SyncGuard> { vg::lock_gpu() }
 #[track_caller]
 pub fn lock_held() -> HeldGuard { HeldGuard(vg::VIRTIO_GPU.lock()) }
 
+/// `lock_held()` that never blocks (panic path).
+#[inline(always)]
+pub fn try_lock_held() -> Option<HeldGuard> { vg::VIRTIO_GPU.try_lock().map(HeldGuard) }
+
 impl HeldGuard {
     #[inline(always)]
     pub fn dev(&mut self) -> Option<HeldDev<'_>> { self.0.as_mut().map(HeldDev) }
