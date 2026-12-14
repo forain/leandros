@@ -423,6 +423,7 @@ SUITES = {
     "cdev": ["/bin/cdevtest"],
     # lane jobrepro: terminal job control alone (also part of regress).
     "job": ["/bin/jobtest"],
+    "waitreap": ["/bin/sigchldtest", "/bin/waittest", "/bin/jobtest", "/bin/pthreadtest churn 500"],
     # lane futexpoll: futex + poll lost-wake guard alone.
     "futex": ["/bin/futextest"],
     # lane x86exit: sysretq syscall exit (x86_64; fine on aarch64 too, the sysret-edge case is x86-only). Run once with
