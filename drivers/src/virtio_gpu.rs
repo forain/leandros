@@ -4341,12 +4341,6 @@ impl GpuSync for VirtioGpuDevice {
 pub struct GpuLocked {
     guard: Option<GpuGuard>,
 }
-
-impl GpuLocked {
-    /// Wrap an already-taken guard in place (facade `lock_sync`; avoids the
-    /// `Option::map` copy of the 48-byte guard).
-    #[inline(always)]
-    pub(crate) fn from_guard(g: GpuGuard) -> GpuLocked { GpuLocked { guard: Some(g) } }
 }
 
 /// Lock the device for a caller that may issue synchronous commands; see

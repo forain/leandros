@@ -21,9 +21,9 @@ pub struct HeldGuard(GpuGuard);
 #[inline(always)]
 #[track_caller]
 pub fn lock_sync() -> Option<SyncGuard> {
-    let g = vg::VIRTIO_GPU.lock();
-    if g.is_none() { return None; }
-    Some(SyncGuard(vg::GpuLocked::from_guard(g)))
+    // `SyncGuard` is `repr(transparent)` over `GpuLocked`: reinterpret the
+    // returned Option in place (`.map` copied the 48-byte guard).
+    unsafe { core::mem::transmute::<Option<GpuLocked>, Option<SyncGuard>>(vg::lock_gpu()) }
 }
 
 #[inline(always)]
