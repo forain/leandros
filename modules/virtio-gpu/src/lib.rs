@@ -223,12 +223,17 @@ fn init() -> i32 {
     if DONE.swap(true, Ordering::SeqCst) { return -16; }
     // 1. Hand the table over BEFORE touching the device: a refusal (built-in driver owns it, bad table) must
     //    leave the device exactly as found.
-    let sh = kmod_kapi::vgpu::register(&OPS as *const KVirtioGpuOps as *const u8, size_of::<KVirtioGpuOps>());
+    //    The VgShared pointer is stored FIRST: once the table is published the 100 Hz tick may enter us.
+    let sh = kmod_kapi::vgpu::shared();
     if sh.is_null() {
-        kmod_rt::kerr!("virtio_gpu: kernel refused the ops table (CONFIG_VIRTIO_GPU is not =m, or a driver is registered)");
+        kmod_rt::kerr!("virtio_gpu: kernel refused the shared block (CONFIG_VIRTIO_GPU is not =m)");
         return -16;
     }
     SHARED.store(sh as *mut VgShared, Ordering::Release);
+    if kmod_kapi::vgpu::register(&OPS as *const KVirtioGpuOps as *const u8, size_of::<KVirtioGpuOps>()).is_null() {
+        kmod_rt::kerr!("virtio_gpu: kernel refused the ops table (CONFIG_VIRTIO_GPU is not =m, or a driver is registered)");
+        return -16;
+    }
     virtio_gpu::set_fence_event_hook(fence_hook);
     // 2. Probe and reset. A failed probe leaves the table answering "no device" (the kernel holds the
     //    pointer, the module stays resident).

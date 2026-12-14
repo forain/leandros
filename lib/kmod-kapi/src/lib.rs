@@ -781,6 +781,7 @@ pub mod wifi {
 pub mod vgpu {
     use super::*;
     /// Hand over the ops table; returns the kernel-owned `VgShared`, null on error (permanent).
+    pub fn shared() -> *const u8 { unsafe { sys::kapi_vgpu_shared(owner()) } }
     pub fn register(ops: *const u8, size: usize) -> *const u8 { unsafe { sys::kapi_vgpu_register(owner(), ops, size) } }
     pub fn fence_event() -> bool { unsafe { sys::kapi_vgpu_fence_event() } }
     pub fn console_fb_attach(phys: u64, virt: usize, w: u32, h: u32, pitch: u32) -> i32 { unsafe { sys::kapi_console_fb_attach(owner(), phys, virt, w, h, pitch) } }
@@ -804,9 +805,9 @@ pub mod vgpu {
     pub fn dispatch_line(id: u32) -> bool { unsafe { sys::kapi_irq_dispatch_line(owner(), id) } }
     pub fn request_vector(vector: u8, handler: kmod_abi::KIrqHandler, ctx: usize) -> i64 { unsafe { sys::kapi_irq_request_vector(owner(), vector as u32, handler, ctx) } }
     pub fn atomic_owns(p: *const u8) -> bool { unsafe { sys::kapi_atomic_owns(p) } }
-    pub fn lock_note_hold(id: u32) { unsafe { sys::kapi_lockwatch_note_hold(id) } }
-    pub fn lock_note_wait(id: u32, ns: u64) { unsafe { sys::kapi_lockwatch_note_wait(id, ns) } }
-    pub fn lock_note_release(id: u32) { unsafe { sys::kapi_lockwatch_note_release(id) } }
+    pub fn lock_note_hold(id: u32) { unsafe { sys::kapi_lockwatch_note_hold(owner(), id) } }
+    pub fn lock_note_wait(id: u32, ns: u64) { unsafe { sys::kapi_lockwatch_note_wait(owner(), id, ns) } }
+    pub fn lock_note_release(id: u32) { unsafe { sys::kapi_lockwatch_note_release(owner(), id) } }
     pub fn lock_vgpu_id() -> u32 { unsafe { sys::kapi_lockwatch_vgpu_id() } }
     pub fn lock_held_here(id: u32) -> bool { unsafe { sys::kapi_lockwatch_held_here(id) } }
 }

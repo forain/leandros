@@ -404,6 +404,7 @@ ksymtab! {
     sym!("kapi_fb_hw_held", kapi_fb_hw_held),
     sym!("kapi_fb_scanout_claim", kapi_fb_scanout_claim),
     sym!("kapi_fb_scanout_release", kapi_fb_scanout_release),
+    sym!("kapi_vgpu_shared", kapi_vgpu_shared),
     sym!("kapi_vgpu_register", kapi_vgpu_register),
     sym!("kapi_vgpu_fence_event", kapi_vgpu_fence_event),
     sym!("kapi_vgpu_ready", kapi_vgpu_ready),
