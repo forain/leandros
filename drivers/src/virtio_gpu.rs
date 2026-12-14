@@ -1266,7 +1266,6 @@ fn ctrlq_unreaped() -> bool {
 /// every CPU with a parked waiter so it re-checks for itself.
 #[inline]
 fn kick_waiting_cpus() {
-    extern "C" { fn arch_send_resched_ipi(cpu: usize); }
     let me = unsafe { crate::kenv::sched::cpu_id() };
     let mut m = SYNC_WAITING_CPUS.load(core::sync::atomic::Ordering::SeqCst);
     if me < 64 { m &= !(1u64 << me); }
@@ -1274,7 +1273,7 @@ fn kick_waiting_cpus() {
         let c = m.trailing_zeros() as usize;
         m &= m - 1;
         CTRLQ_PARK_KICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        unsafe { arch_send_resched_ipi(c); }
+        crate::kenv::ipi::kick_cpu(c);
     }
 }
 
@@ -1282,7 +1281,6 @@ fn kick_waiting_cpus() {
 /// its waiter if that is parked on another CPU.
 #[inline]
 fn sync_chain_done(head: usize) {
-    extern "C" { fn arch_send_resched_ipi(cpu: usize); }
     use core::sync::atomic::Ordering::SeqCst;
     if head >= CTRLQ_MAX { return; }
     if crate::kenv::drm::DRM_STATS {
@@ -1293,7 +1291,7 @@ fn sync_chain_done(head: usize) {
     let c = SYNC_WAITER[head].load(SeqCst);
     if c != NO_PARKED_CPU && c != unsafe { crate::kenv::sched::cpu_id() } {
         CTRLQ_PARK_KICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        unsafe { arch_send_resched_ipi(c); }
+        crate::kenv::ipi::kick_cpu(c);
     }
 }
 
@@ -4541,7 +4539,7 @@ pub fn present() -> bool {
 pub fn init() {
     // CONFIG_VIRTIO_GPU=n: never probe; VIRTIO_GPU stays None and the DRM /
     // KMS layers fall back as on a machine without the device.
-    if !cfg!(feature = "virtio-gpu") { return; }
+    if !(cfg!(feature = "virtio-gpu") || crate::kenv::IN_KMOD) { return; }
     let mut gpu = VIRTIO_GPU.lock();
     // Idempotent: only probe/reset the device the first time.  A second
     // `VirtioGpuDevice::new()` would write `device_status = 0` (a full device
@@ -4727,21 +4725,11 @@ pub fn console_bind(out_w: &mut u32, out_h: &mut u32) -> bool {
                 // Redirect BOOT_FB and the kernel console to the RAM buffer so that
                 // perform_software_scaling() and fb_flush() both target the same surface
                 // that VirtIO GPU is reading.
-                crate::kenv::fb::set_boot_framebuffer(
-                    ram_phys as u64, width, height, width * 4);
-                unsafe {
-                    crate::kenv::fb::init_kernel_fb(
-                        ram_virt as *mut u32,
-                        width as usize, height as usize, (width * 4) as usize);
-                }
                 // And the VFS with it, or /dev/fb0 and the DRM mmap token keep
                 // naming the bootloader's framebuffer — the surface nothing
                 // writes to any more. On x86_64 that made reads of /dev/fb0
                 // return a frozen snapshot of the boot console forever.
-                extern "C" {
-                    fn vfs_set_framebuffer(base: u64, width: u32, height: u32, pitch: u32);
-                }
-                unsafe { vfs_set_framebuffer(ram_phys as u64, width, height, width * 4); }
+                crate::kenv::fb::attach_console(ram_phys as u64, ram_virt as usize, width, height);
 
                 *out_w = width;
                 *out_h = height;

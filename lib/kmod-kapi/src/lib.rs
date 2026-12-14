@@ -781,22 +781,33 @@ pub mod wifi {
 pub mod vgpu {
     use super::*;
     /// Hand over the ops table; returns the kernel-owned `VgShared`, null on error (permanent).
+    pub fn shared() -> *const u8 { unsafe { sys::kapi_vgpu_shared(owner()) } }
     pub fn register(ops: *const u8, size: usize) -> *const u8 { unsafe { sys::kapi_vgpu_register(owner(), ops, size) } }
     pub fn fence_event() -> bool { unsafe { sys::kapi_vgpu_fence_event() } }
     pub fn console_fb_attach(phys: u64, virt: usize, w: u32, h: u32, pitch: u32) -> i32 { unsafe { sys::kapi_console_fb_attach(owner(), phys, virt, w, h, pitch) } }
-    pub fn alloc_vector() -> Option<u8> { let v = unsafe { sys::kapi_irq_alloc_vector() }; if v < 0 { None } else { Some(v as u8) } }
-    pub fn free_vector(v: u8) { unsafe { sys::kapi_irq_free_vector(v as u32) } }
+    /// The kernel-side bring-up after the module probed the device: KMS re-detect + DRM hotplug.
+    pub fn ready() -> i32 { unsafe { sys::kapi_vgpu_ready(owner()) } }
+    /// The framebuffer the kernel console draws on right now (the module's RAM surface after an attach).
+    pub fn console_fb() -> Option<kmod_abi::KBootFb> {
+        let mut f = kmod_abi::KBootFb::default();
+        if unsafe { sys::kapi_console_fb_info(&mut f) } { Some(f) } else { None }
+    }
+    pub fn ticks() -> u64 { unsafe { sys::kapi_sched_ticks() } }
+    pub fn in_interrupt() -> bool { unsafe { sys::kapi_in_interrupt() } }
+    pub fn tlb_service_pending() { unsafe { sys::kapi_tlb_service_pending() } }
+    pub fn alloc_vector() -> Option<u8> { let v = unsafe { sys::kapi_irq_alloc_vector(owner()) }; if v < 0 { None } else { Some(v as u8) } }
+    pub fn free_vector(v: u8) { unsafe { sys::kapi_irq_free_vector(owner(), v as u32) } }
     pub fn msi_message(vector: u8) -> Option<(u64, u32)> {
         let (mut a, mut d) = (0u64, 0u32);
-        if unsafe { sys::kapi_irq_msi_message(vector as u32, &mut a, &mut d) } { Some((a, d)) } else { None }
+        if unsafe { sys::kapi_irq_msi_message(owner(), vector as u32, &mut a, &mut d) } { Some((a, d)) } else { None }
     }
     pub fn line_masked(id: u32) -> bool { unsafe { sys::kapi_irq_line_masked(id) } }
-    pub fn dispatch_line(id: u32) -> bool { unsafe { sys::kapi_irq_dispatch_line(id) } }
+    pub fn dispatch_line(id: u32) -> bool { unsafe { sys::kapi_irq_dispatch_line(owner(), id) } }
     pub fn request_vector(vector: u8, handler: kmod_abi::KIrqHandler, ctx: usize) -> i64 { unsafe { sys::kapi_irq_request_vector(owner(), vector as u32, handler, ctx) } }
     pub fn atomic_owns(p: *const u8) -> bool { unsafe { sys::kapi_atomic_owns(p) } }
-    pub fn lock_note_hold(id: u32) { unsafe { sys::kapi_lockwatch_note_hold(id) } }
-    pub fn lock_note_wait(id: u32, ns: u64) { unsafe { sys::kapi_lockwatch_note_wait(id, ns) } }
-    pub fn lock_note_release(id: u32) { unsafe { sys::kapi_lockwatch_note_release(id) } }
+    pub fn lock_note_hold(id: u32) { unsafe { sys::kapi_lockwatch_note_hold(owner(), id) } }
+    pub fn lock_note_wait(id: u32, ns: u64) { unsafe { sys::kapi_lockwatch_note_wait(owner(), id, ns) } }
+    pub fn lock_note_release(id: u32) { unsafe { sys::kapi_lockwatch_note_release(owner(), id) } }
     pub fn lock_vgpu_id() -> u32 { unsafe { sys::kapi_lockwatch_vgpu_id() } }
     pub fn lock_held_here(id: u32) -> bool { unsafe { sys::kapi_lockwatch_held_here(id) } }
 }

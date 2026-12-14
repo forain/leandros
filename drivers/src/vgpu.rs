@@ -92,7 +92,7 @@ macro_rules! sync_methods {
     ($( fn $name:ident(&mut self $(, $a:ident : $t:ty)*) -> $r:ty; )*) => {
         impl SyncGuard { $(
             #[inline(always)]
-            pub fn $name(&mut self $(, $a: $t)*) -> $r { GpuSync::$name(&mut **self $(, $a)*) }
+            pub fn $name(&mut self $(, $a: $t)*) -> $r { GpuSync::$name(&mut *self $(, $a)*) }
         )* }
         impl HeldDev<'_> { $(
             #[inline(always)]

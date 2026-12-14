@@ -90,6 +90,12 @@ pub fn load_image(img: &[u8], src: Source) -> Result<KmodId, KmodErr> {
         log(&alloc::format!("[kmod] {} Blacklisted\n", super::name_str(&hdr.name)));
         return Err(KmodErr::Blacklisted);
     }
+    // CONFIG_VIRTIO_GPU=y: the built-in driver owns the device (and its DRM state); a module image of the same
+    // driver must never reach `init`, which would probe and reset it.
+    if cfg!(feature = "drv-virtio-gpu") && super::name_str(&hdr.name) == "virtio_gpu" {
+        log("[kmod] refused: virtio_gpu is built in (CONFIG_VIRTIO_GPU=y)\n");
+        return Err(KmodErr::Exists);
+    }
     if let Some(m) = registry::find_by_name(&hdr.name) {
         if matches!(m.state, State::Zombie | State::Going) {
             log("[kmod] refused: previous generation is a zombie / unloading\n");
