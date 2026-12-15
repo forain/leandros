@@ -156,6 +156,7 @@ const PULL_HOLD_TICKS: u64 = 4;
 
 pub static TRY_FAIL: AtomicU64 = AtomicU64::new(0);
 /// Tasks pulled off a queue whose CPU their affinity excludes.
+pub static STRAND_SETS: AtomicU64 = AtomicU64::new(0);
 pub static STRAND_PULLS: AtomicU64 = AtomicU64::new(0);
 /// Queue `c` may hold a task its affinity excludes (set by the switch-back
 /// fallback under `RQ[c]`; cleared only by a scan holding `RQ[c]`).
@@ -507,6 +508,7 @@ fn strand_pull(g: &mut RqGuard, me: usize) -> bool {
             while bits != 0 {
                 let i = w * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
+                if !pickable(i) { continue; }
                 if slot::allowed(i, c) { continue; }
                 if slot::allowed(i, me) && !filtered(i) {
                     migrate(&mut v, g, i);
@@ -643,6 +645,33 @@ pub fn pick_next(g: &mut RqGuard, me: usize) -> Option<usize> {
     pick
 }
 
+/// Cold path of `switch_back`: the task's affinity excludes this CPU.
+#[cold]
+#[inline(never)]
+fn switch_back_foreign(g: &mut RqGuard, me: usize, idx: usize) {
+    // Affinity excludes this CPU: hand the task to an allowed one
+    // (try_lock only). Failing that it stays queued here, unpicked by
+    // us, and the allowed CPUs steal it (they are kicked).
+    let n = crate::active_cpus();
+    for c in 0..n {
+        if c == me || !slot::allowed(idx, c) { continue; }
+        if STRAND_INJ.load(Ordering::Relaxed) { continue; }
+        if let Some(mut d) = try_lock(c) {
+            rebase_to(idx, g.own_ref(), &d);
+            d.insert(idx);
+            drop(d);
+            if crate::cpu_is_idle(c) { crate::trigger_preempt(c); }
+            return;
+        }
+    }
+    STRAND_SETS.fetch_add(1, Ordering::Relaxed);
+    MISPLACED[me].store(true, Ordering::SeqCst);
+    ANY_MISPLACED.store(true, Ordering::SeqCst);
+    g.insert(idx);
+    for c in 0..n { if c != me && slot::allowed(idx, c) && crate::cpu_is_idle(c) { crate::trigger_preempt(c); } }
+    return;
+}
+
 /// Switch-back of slot `idx` on CPU `me` (after its run guard is
 /// released): no longer current here; queued here if `requeue` (it is
 /// Ready), waiting since `now_ns` (the hung-ready watchdog's clock: a
@@ -656,25 +685,7 @@ pub fn switch_back(g: &mut RqGuard, me: usize, idx: usize, requeue: bool, now_ns
     if requeue {
         SCHED[idx].ready_since.store(now_ns, Ordering::Relaxed);
         if !slot::allowed(idx, me) {
-            // Affinity excludes this CPU: hand the task to an allowed one
-            // (try_lock only). Failing that it stays queued here, unpicked by
-            // us, and the allowed CPUs steal it (they are kicked).
-            let n = crate::active_cpus();
-            for c in 0..n {
-                if c == me || !slot::allowed(idx, c) { continue; }
-                if STRAND_INJ.load(Ordering::Relaxed) { continue; }
-                if let Some(mut d) = try_lock(c) {
-                    rebase_to(idx, g.own_ref(), &d);
-                    d.insert(idx);
-                    drop(d);
-                    if crate::cpu_is_idle(c) { crate::trigger_preempt(c); }
-                    return;
-                }
-            }
-            MISPLACED[me].store(true, Ordering::SeqCst);
-            ANY_MISPLACED.store(true, Ordering::SeqCst);
-            g.insert(idx);
-            for c in 0..n { if c != me && slot::allowed(idx, c) && crate::cpu_is_idle(c) { crate::trigger_preempt(c); } }
+            switch_back_foreign(g, me, idx);
             return;
         }
         g.insert(idx);
@@ -701,8 +712,8 @@ pub fn stealable_work(me: usize) -> bool {
 
 pub fn fmt_stats(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let l = |c: &AtomicU64| c.load(Ordering::Relaxed);
-    write!(f, " steals {} cnt_pulls {} vt_pulls {} try_fail {} strand_pulls {}",
-        l(&STEALS), l(&CNT_PULLS), l(&VT_PULLS), l(&TRY_FAIL), l(&STRAND_PULLS))?;
+    write!(f, " steals {} cnt_pulls {} vt_pulls {} try_fail {} strand_pulls {} strand_sets {} any_misplaced {}",
+        l(&STEALS), l(&CNT_PULLS), l(&VT_PULLS), l(&TRY_FAIL), l(&STRAND_PULLS), l(&STRAND_SETS), ANY_MISPLACED.load(Ordering::Relaxed) as u8)?;
     write!(f, "\n# cq gvt {} credit_max {} credit_big {} ready_wait_max_ms {}", GVT.load(Ordering::Relaxed),
         MIG_CREDIT_MAX.swap(0, Ordering::Relaxed), MIG_CREDIT_BIG.swap(0, Ordering::Relaxed),
         READY_WAIT_MAX_NS.swap(0, Ordering::Relaxed) / 1_000_000)?;
