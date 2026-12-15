@@ -15,6 +15,15 @@ CRC32c per newly bound data block and the mount verifies the LAST record only.
      must have counted rf_seal >= 1.
   C  overflow: an fsync of 4 MiB fresh data does not fit the entries: rf_flushed_mode >= 1,
      and the file is whole after a crash.
+  R2 eviction of an unsealed block (lane f2fsr2), cases R2-D1..R2-D4:
+     D1 `f2fs.evictu=1 f2fs.rfaudit=1`: f gets 8 KiB and a completed fsync, block 0 is overwritten
+        (O_DIRECT, no fsync), new blocks are written (take_slot evicts the unsealed dirty block, sealing the
+        last record first), power cut. f is whole after mount (rf_drop 0, rf_evict_seal >= 1, rf_audit 0).
+     D2 control `f2fs.eseal=0`: the old in-place write; f is empty again, rf_drop >= 1 (D1 is not vacuous).
+     D3 `f2fs.evictu_disarm=1`: no seal possible, the mount goes read-only: the next fsync fails
+        and f still holds P1 after a reboot.
+     D4 soak with `f2fs.growfail=1` and a small cache: a log append and a bulk writer; no write in
+        place of an unsealed block, rf_audit 0, fsck clean.
 Exit 0 iff everything passes.
 """
 import hashlib
@@ -277,6 +286,85 @@ def main(argv):
         acked = max([int(x) for x in re.findall(r"ACK (\d+)", txt)] or [0])
         print(f"B iter {it}: crashpt {cp}, {acked} acknowledged", flush=True)
         prev = (name, acked)
+    # ── R2-D1..D3: eviction of an unsealed dirty block ──────────────────────────────
+    def fresh_img():
+        if os.path.exists(img):
+            os.unlink(img)
+        subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img, "--size", "64M"],
+                       check=True, stdout=subprocess.DEVNULL)
+        ct.relabel(img)
+
+    def blk_md5(path, n):
+        o = run(f"dd if={path} bs=4096 count=1 skip={n} 2>/dev/null | md5sum")["output"]
+        m = re.search(r"\b([0-9a-f]{32})\b", o)
+        return m.group(1) if m else None
+
+    def r2_case(tag, cmdline, mode):
+        fresh_img()
+        boot(cmdline)
+        if not mount():
+            hard_kill(); return
+        # One command line (a timer checkpoint between the steps would empty U). The patch is an O_DIRECT write: it dirties the block in the f2fs cache at once (a buffered one waits in the page cache).
+        h = lambda f, n: f"$(dd if={f} bs=4096 count=1 skip={n} 2>/dev/null | md5sum | cut -c1-32)"
+        o = run(": > /mnt/cr/f; sync; dd if=/dev/urandom of=/mnt/cr/f bs=4k count=2 conv=notrunc,fsync 2>/dev/null; echo P1_ACK; "
+                f"M1=$(md5sum /mnt/cr/f | cut -c1-32); B0={h('/mnt/cr/f', 0)}; B1={h('/mnt/cr/f', 1)}; "
+                "dd if=/dev/zero of=/mnt/cr/f bs=4096 count=1 oflag=direct conv=notrunc 2>/dev/null; "
+                f"BP={h('/mnt/cr/f', 0)}; dd if=/dev/zero of=/mnt/cr/w bs=4096 count=4 oflag=direct 2>/dev/null; echo CAT_DONE; echo MD:$M1:$B0:$B1:$BP:; "
+                "dd if=/dev/zero of=/mnt/cr/w bs=100 count=1 conv=notrunc,fsync 2>&1; echo FSYNC_RC=$?", 180)["output"]
+        md = re.search(r"MD:([0-9a-f]{32}):([0-9a-f]{32}):([0-9a-f]{32}):([0-9a-f]{32}):", o)
+        if not md:
+            fails.append(f"R2-{mode}: setup failed: {o[-200:]}")
+            hard_kill(); return
+        m1s, b0, b1, bp = md.groups()
+        es, au = stat(run, "rf_evict_seal"), stat(run, "rf_audit")
+        eio = not re.search(r"FSYNC_RC=0", o)
+        hard_kill()
+        boot("")
+        if not mount():
+            hard_kill(); return
+        m2 = md5_of("/mnt/cr/f")
+        c0, c1 = blk_md5("/mnt/cr/f", 0), blk_md5("/mnt/cr/f", 1)
+        drop = stat(run, "rf_drop")
+        if mode == "D1":
+            # The unsynced zero write after the cat may have reached block 0 too: only P1 or a patch is allowed.
+            ok = m2[1] == 8192 and c1 == b1 and c0 in (b0, bp) and drop == 0 and es >= 1 and au == 0
+            fl = f"size {m2[1]} b1 {'==' if c1 == b1 else '!='} b0 {'P1' if c0 == b0 else 'patched' if c0 == bp else 'OTHER'} rf_drop {drop} rf_evict_seal {es} rf_audit {au}"
+        elif mode == "D2":
+            ok = m2[1] == 0 and drop >= 1
+            fl = f"size {m2[1]} rf_drop {drop}"
+        else:
+            ok = eio and m2[0] == m1s
+            fl = f"fsync {'EIO' if eio else 'OK'}, f {'==' if m2[0] == m1s else '!='} P1"
+        print(f"R2-{mode}: {'PASS' if ok else 'FAIL'} ({fl})", flush=True)
+        if not ok:
+            fails.append(f"R2-{mode}: {fl}")
+        run("umount /mnt/cr; echo U")
+        hard_kill()
+
+    r2_case("D1", "f2fs.evictu=1 f2fs.rfaudit=1", "D1")
+    r2_case("D2", "f2fs.evictu=1 f2fs.eseal=0 f2fs.rfaudit=1", "D2")
+    r2_case("D3", "f2fs.evictu=1 f2fs.evictu_disarm=1", "D3")
+
+    # ── R2-D4: soak, the cache cannot grow ─────────────────────────────────────────────
+    fresh_img()
+    boot("f2fs.growfail=1 f2fs.cache_kib=4096 f2fs.cachemax=1024 f2fs.nostall=0 f2fs.rfaudit=1")
+    if mount():
+        cmd = ("dd if=/dev/zero of=/mnt/cr/w bs=1M count=40 2>/dev/null & " + app.replace("LOGF", "soak") +
+               "; wait; sync; echo SOAK_DONE")
+        t = run(cmd, 600)["output"]
+        n = len(re.findall(r"ACK \d+", t))
+        au = stat(run, "rf_audit")
+        inplace = run("dmesg | grep -c 'written in plac[e]'")["output"].strip().splitlines()[-1:]
+        inplace = int(inplace[0]) if inplace and inplace[0].isdigit() else -1
+        run("umount /mnt/cr; echo U")
+        hard_kill()
+        fk, ftxt = ct.fsck(img, False)
+        ok = au == 0 and inplace == 0 and fk and n >= NLINE - 5
+        print(f"R2-D4: {'PASS' if ok else 'FAIL'} (acks {n}, rf_audit {au}, in-place msgs {inplace}, fsck {'ok' if fk else 'FAIL'})", flush=True)
+        if not ok:
+            fails.append(f"R2-D4: acks {n} rf_audit {au} in-place {inplace} fsck {ftxt}")
+    hard_kill()
+
     if os.path.exists(boot_copy):
         os.unlink(boot_copy)
     print(f"f2fsrfdroptest: {'PASS' if not fails else 'FAIL'} {fails}")
