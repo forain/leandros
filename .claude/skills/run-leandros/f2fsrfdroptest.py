@@ -354,8 +354,8 @@ def main(argv):
         t = run(cmd, 600)["output"]
         n = len(re.findall(r"ACK \d+", t))
         au = stat(run, "rf_audit")
-        inplace = run("dmesg | grep -c 'written in plac[e]'")["output"].strip().splitlines()[-1:]
-        inplace = int(inplace[0]) if inplace and inplace[0].isdigit() else -1
+        nums = re.findall(r"(?m)^(\d+)\s*$", run("dmesg | grep -c 'written in plac[e]'")["output"])
+        inplace = int(nums[-1]) if nums else -1
         run("umount /mnt/cr; echo U")
         hard_kill()
         fk, ftxt = ct.fsck(img, False)

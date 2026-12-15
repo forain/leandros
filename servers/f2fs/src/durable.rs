@@ -1479,6 +1479,8 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         let mut mounts = lock_mounts();
         let ms = mounts.iter_mut().flatten().find(|m| m.port == port)?;
         if ms.read_only { return Some(Ok(())); }
+        // R2: after a fail-stop (I/O-error state) no record is written and the fsync fails.
+        if io_err(ms.dev) { return Some(Err(())); }
         settle(ms);
         // R2: an eviction sealed the last record in place: its 2 blocks and sequence number are taken.
         if ms.cache.eseal.used {
