@@ -498,7 +498,7 @@ fn strand_pull(g: &mut RqGuard, me: usize) -> bool {
     ANY_MISPLACED.store(false, Ordering::SeqCst);
     for c in 0..n {
         if !MISPLACED[c].load(Ordering::SeqCst) { continue; }
-        if c == me { MISPLACED[c].store(false, Ordering::SeqCst); continue; }
+        if c == me { continue; } // our own queue: another CPU scans it
         let Some(mut v) = try_lock(c) else { TRY_FAIL.fetch_add(1, Ordering::Relaxed); continue; };
         MISPLACED[c].store(false, Ordering::SeqCst);
         let mut left = false;
