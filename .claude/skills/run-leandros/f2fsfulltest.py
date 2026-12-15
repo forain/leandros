@@ -103,7 +103,7 @@ def main(argv):
         return "MOUNT_OK" in run(f"mkdir -p /mnt/cr && mount -t f2fs LABEL={cr.LABEL} /mnt/cr && echo MOUNT_OK", 120)
 
     def bad_lines(log):
-        return [l for l in log.splitlines() if "F2FS" in l and ("in place" in l or "refused" in l or "emergency" in l)]
+        return [l for l in log.splitlines() if "F2FS" in l and ("in place" in l or "refused" in l or "emergency" in l or "read-only" in l or "impossible" in l)]
 
     prev = None
     pre_img = ""
@@ -203,8 +203,8 @@ def main(argv):
                 if l.startswith("FAIL") or l.startswith("FILLED"): print("   ", l[:120], flush=True)
             if not m or m.group(3) != "PASS" or int(m.group(1)) < 20:
                 fails.append("no-crash fullchurn failed")
-            lg = run("dmesg 2>/dev/null | grep -E 'F2FS' | grep -E 'in place|refused|emergency' | tail -5", 30)
-            for l in bad_lines(lg): print("  log:", l.strip()[:160], flush=True)
+            lg = run("dmesg 2>/dev/null | grep -E 'F2FS' | grep -vE 'long hold|checkpoint ver|Linux node|roll-forward|fsync:' | tail -8", 30)
+            for l in lg.splitlines(): print("  log:", l.strip()[:160], flush=True)
             run("umount /mnt/cr && sync && echo UMOUNT_OK", 120)
             ok, detail = cr.fsck(img, strict_leaks=True)
             print(f"iter {it}: fsck: {'PASS' if ok else 'FAIL'} {detail}", flush=True)
