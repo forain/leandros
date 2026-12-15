@@ -28,6 +28,7 @@ if [ "$cmd" = start ]; then
 fi
 STATE="/tmp/leandros-$NAME-ssh"; PIDF="$DIR/$NAME.pid"; LOG="$DIR/$NAME.console.log"
 export LEANDROS_REMOTE="qemu:$NAME"
+export LEANDROS_KNOWN_HOSTS="$DIR/known_hosts"   # per-VM host keys (accept-new); reset at every boot
 R() { python3 "$ROOT/scripts/remote.py" "$@"; }
 gr() { R run "$@" 2>&1 | tr -d '\r'; }
 case "$cmd" in
@@ -45,7 +46,8 @@ start)
     fi
     if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then echo "farmvm: already running (pid $(cat "$PIDF"))" >&2; exit 1; fi
     [ -n "$PORT" ] || PORT=$((2700 + $(printf '%s' "$NAME" | cksum | cut -d' ' -f1) % 100))
-    echo "127.0.0.1 $PORT" > "$STATE"
+    rm -f "$LEANDROS_KNOWN_HOSTS"   # new boot = new host key
+    echo "127.0.0.1 $PORT $LEANDROS_KNOWN_HOSTS" > "$STATE"
     t0=$(date +%s)
     LEANDROS_NET=user LEANDROS_SSH_PORT=$PORT LEANDROS_QEMU_MEM="${MEM}G" \
       setsid scripts/run-qemu.sh x86_64 --uefi --no-gpu -display none \
@@ -58,6 +60,8 @@ start)
         R run true >/dev/null 2>&1 && break; sleep 2
     done
     R run true >/dev/null 2>&1 || { echo "farmvm: ssh not up after 600 s, see $LOG" >&2; exit 1; }
+    gr 'mkdir -p /farm; grep -q " /farm " /proc/mounts || mount -t f2fs /dev/vdd /farm' >/dev/null
+    gr 'grep -q " /farm " /proc/mounts && echo mounted' | grep -q mounted || { echo "farmvm: /farm (vdd) is not mounted in the guest" >&2; exit 1; }
     echo "ssh up after $(( $(date +%s) - t0 )) s on 127.0.0.1:$PORT (state $STATE, console log $LOG)"
     ;;
 ssh|run) R run "$@" ;;
