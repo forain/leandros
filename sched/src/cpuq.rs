@@ -492,6 +492,8 @@ fn note_credit(idx: usize, c: u64) {
 /// Pull every task queued on a CPU its affinity excludes (stranded by the
 /// switch-back fallback) that may run here. Returns true if any moved.
 /// `try_lock` only; a queue we could not lock keeps its flag.
+#[cold]
+#[inline(never)]
 fn strand_pull(g: &mut RqGuard, me: usize) -> bool {
     let n = crate::active_cpus();
     let mut moved = false;
