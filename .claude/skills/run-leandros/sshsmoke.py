@@ -1619,8 +1619,8 @@ def sshdcfg2(ssh, user, pw, tmp):
         step("cfg2_streamlocal_direct_no_listener_closed", alive and b"x" not in got, f"alive={alive} got={got!r} err={err!r}")
         # a session that exits late must not unlink the socket a NEWER session bound at the same path
         def sshd_pids():
-            o = sudo_sh(ssh, user, pw, "for d in /proc/[0-9]*; do tr '\\0' ' ' < $d/cmdline 2>/dev/null | grep -q '[s]shdcfg.conf' && echo ${d#/proc/}; done")[1]
-            return {int(x) for x in o.split() if x.isdigit()}
+            o = sudo_sh(ssh, user, pw, "grep -la '[s]shdcfg.conf' /proc/[0-9]*/cmdline 2>/dev/null")[1]
+            return {int(m) for m in re.findall(r"/proc/(\d+)/cmdline", o)}
 
         clean("sa", "hsa")
         before = sshd_pids()
