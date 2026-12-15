@@ -177,8 +177,13 @@ class Target:
         if self.key:
             o += ["-i", self.key, "-o", "IdentitiesOnly=yes"]
         if self.qemu:
-            # A VM's host key changes with every image; it is local anyway.
-            o += ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"]
+            # A VM's host key changes with every image. LEANDROS_KNOWN_HOSTS names a dedicated per-VM
+            # file (farmvm.sh resets it at every boot); never ~/.ssh/known_hosts.
+            kh = os.environ.get("LEANDROS_KNOWN_HOSTS")
+            if kh:
+                o += ["-o", f"UserKnownHostsFile={kh}", "-o", "StrictHostKeyChecking=accept-new", "-o", "LogLevel=ERROR"]
+            else:
+                o += ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"]
         else:
             o += ["-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-o", "StrictHostKeyChecking=accept-new"]
         if master:
