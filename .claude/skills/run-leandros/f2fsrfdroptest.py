@@ -354,7 +354,7 @@ def main(argv):
         t = run(cmd, 600)["output"]
         n = len(re.findall(r"ACK \d+", t))
         au = stat(run, "rf_audit")
-        nums = re.findall(r"(?m)^(\d+)\s*$", run("dmesg | grep -c 'written in plac[e]'")["output"])
+        nums = re.findall(r"IPC=(\d+)", run("echo IPC=$(dmesg | grep -c 'written in plac[e]')")["output"])
         inplace = int(nums[-1]) if nums else -1
         run("umount /mnt/cr; echo U")
         hard_kill()
