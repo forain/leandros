@@ -97,6 +97,15 @@ pub extern "C" fn arch_monotonic_ns() -> u64 {
     timer::monotonic_ns()
 }
 
+/// KVM steal time is an x86 paravirtual feature here: nothing is stolen as far
+/// as the aarch64 accounting is concerned.
+#[no_mangle]
+pub extern "C" fn arch_steal_ns_self(_cpu: usize) -> u64 { 0 }
+
+/// See `arch_steal_ns_self`.
+#[no_mangle]
+pub extern "C" fn arch_steal_ns(_cpu: usize) -> u64 { 0 }
+
 pub fn init(boot_info: &boot::BootInfo) {
     unsafe {
         // Initialize MMU features and memory attributes (MAIR_EL1)

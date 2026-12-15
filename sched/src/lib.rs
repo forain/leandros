@@ -1205,6 +1205,10 @@ extern "C" {
     fn arch_timer_arm_deadline(deadline_ns: u64);
     /// Monotonic nanoseconds since boot (sub-tick), for CPU-time accounting.
     fn arch_monotonic_ns() -> u64;
+    /// Cumulative hypervisor steal ns of a CPU (x86 KVM; 0 elsewhere); the
+    /// `_self` form is called by the CPU itself and registers it on first use.
+    fn arch_steal_ns_self(cpu: usize) -> u64;
+    fn arch_steal_ns(cpu: usize) -> u64;
     pub fn arch_alloc_page_table_root() -> usize;
     /// Send a reschedule IPI to `cpu` (x86-64: LAPIC vector 0x40; AArch64: SGI 1).
     fn arch_send_resched_ipi(cpu: usize);
@@ -6171,8 +6175,16 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
 
 /// CPU nanoseconds consumed by one task (`Task::cpu_ns`), 0 if unknown.
 pub fn thread_cpu_ns(pid: Pid) -> u64 {
-    RUN_QUEUE.lock().find_pid(pid).map(|t| t.cpu_ns()).unwrap_or(0)
+    let slot = match RUN_QUEUE.lock().find_pid(pid) {
+        Some(t) if t.slot != slot::NO_SLOT => t.slot as usize,
+        _ => return 0,
+    };
+    // Includes the dispatch in flight, like CLOCK_THREAD_CPUTIME_ID.
+    slot::cpu_ns_live(slot, unsafe { arch_monotonic_ns() }, |c| unsafe { arch_steal_ns(c) })
 }
+
+/// Cumulative hypervisor steal time of `cpu` in ns (0 without KVM steal time).
+pub fn cpu_steal_ns(cpu: usize) -> u64 { unsafe { arch_steal_ns(cpu) } }
 
 /// `(cpu_ns, sys_ns)` of every live task of a thread group, summed (see
 /// `process_cpu_ns`; `sys_ns` is the in-syscall part, `sysacct`).
@@ -8642,6 +8654,8 @@ fn scheduler_run_loop() -> ! {
             IDLE_SINCE[id].store(0, Ordering::Relaxed);
             let dispatched_ns = unsafe { arch_monotonic_ns() };
             DISPATCH_NS[id].store(dispatched_ns, Ordering::Relaxed);
+            let steal0 = unsafe { arch_steal_ns_self(id) };
+            slot::mark_dispatch(idx, dispatched_ns, steal0, id);
             // Reopen the syscall the task was switched out in (if any): the
             // per-CPU syscall number follows the task, so the watchdog, the
             // PC sampler and the syscall-time census name the right one.
@@ -8715,7 +8729,10 @@ fn scheduler_run_loop() -> ! {
 
             // Charge CPU time (the run guard owns the slot's accounting).
             let out_ns = unsafe { arch_monotonic_ns() };
-            let run_ns = out_ns.saturating_sub(dispatched_ns);
+            // Steal (the vCPU was runnable but not running) is not the task's
+            // time: Linux takes it out of the rq clock too.
+            let stolen = unsafe { arch_steal_ns_self(id) }.saturating_sub(steal0);
+            let run_ns = out_ns.saturating_sub(dispatched_ns).saturating_sub(stolen);
             let cur_sc = CUR_SYSCALL[id].swap(NO_SYSCALL, Ordering::Relaxed);
             let (sys, nr, acc, t0) = sysacct::on_switch_back(id, cur_sc, out_ns);
             slot::account(idx, run_ns, sys, nr, acc, t0);

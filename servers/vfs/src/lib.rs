@@ -9334,25 +9334,35 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
         let up_j = uptime_sec * 100 + (ticks % 100);
         let mut idle_tot = 0u64;
         let mut busy_tot = 0u64;
+        let mut steal_tot = 0u64;
+        // Hypervisor steal (KVM steal time) in jiffies; it is not busy time.
+        let steal_j = |c: usize, idle: u64| (sched::cpu_steal_ns(c) / 10_000_000).min(up_j - idle);
         for c in 0..ncpu {
             let idle = (sched::cpu_idle_ns(c) / 10_000_000).min(up_j);
+            let st = steal_j(c, idle);
             idle_tot += idle;
-            busy_tot += up_j - idle;
+            steal_tot += st;
+            busy_tot += up_j - idle - st;
         }
         p = write_lit(buf, p, b"cpu  ");
         p = write_u64(buf, p, busy_tot);
         p = write_lit(buf, p, b" 0 0 ");
         p = write_u64(buf, p, idle_tot);
+        p = write_lit(buf, p, b" 0 0 0 ");
+        p = write_u64(buf, p, steal_tot);
         for c in 0..ncpu {
             let idle = (sched::cpu_idle_ns(c) / 10_000_000).min(up_j);
-            p = write_lit(buf, p, b" 0 0 0 0 0 0\ncpu");
+            let st = steal_j(c, idle);
+            p = write_lit(buf, p, b" 0 0\ncpu");
             p = write_u32(buf, p, c as u32);
             p = write_lit(buf, p, b" ");
-            p = write_u64(buf, p, up_j - idle);
+            p = write_u64(buf, p, up_j - idle - st);
             p = write_lit(buf, p, b" 0 0 ");
             p = write_u64(buf, p, idle);
+            p = write_lit(buf, p, b" 0 0 0 ");
+            p = write_u64(buf, p, st);
         }
-        p = write_lit(buf, p, b" 0 0 0 0 0 0\nbtime ");
+        p = write_lit(buf, p, b" 0 0\nbtime ");
         // Boot time = now − uptime (fake: use 0)
         p = write_lit(buf, p, b"0\nctxt ");
         p = write_u64(buf, p, sched::slot::DISPATCHES.load(core::sync::atomic::Ordering::Relaxed));

@@ -37,6 +37,7 @@ pub mod syscall;
 #[cfg(target_arch = "x86_64")]
 pub mod timer;
 pub mod pvclock;
+pub mod steal;
 
 #[no_mangle]
 pub unsafe extern "C" fn arch_flush_cache_range(_addr: usize, _len: usize) {
@@ -568,6 +569,17 @@ pub extern "C" fn arch_irqs_enabled() -> bool {
 pub extern "C" fn arch_monotonic_ns() -> u64 {
     timer::monotonic_ns()
 }
+
+/// Cumulative KVM steal nanoseconds of `cpu` (see `steal`); the calling CPU
+/// registers its record on first use. 0 without the feature.
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "C" fn arch_steal_ns_self(cpu: usize) -> u64 { steal::steal_ns_self(cpu) }
+
+/// Cumulative KVM steal nanoseconds of `cpu`, readable from any CPU.
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "C" fn arch_steal_ns(cpu: usize) -> u64 { steal::steal_ns(cpu) }
 
 /// The TSC frequency `timer::init` resolved, in kHz, for crates below this one
 /// (`/proc/cpuinfo` in the VFS server reports it as `cpu MHz`, which is how a
