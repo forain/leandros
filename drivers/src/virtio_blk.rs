@@ -534,8 +534,21 @@ extern "C" fn virtio_blk_irq(ctx: usize) -> crate::kenv::irq::IrqReturn {
         }
         if !ours { return crate::kenv::irq::IrqReturn::None; }
     }
-    if BLK_IRQS.fetch_add(1, Relaxed) == 0 {
+    let nirq = BLK_IRQS.fetch_add(1, Relaxed);
+    if nirq == 0 {
         crate::kenv::pci::serial_debug("[VIRTIO-BLK] first completion interrupt\n");
+    }
+    // Debug knob `dbg.irqprint=N` (default off): print a short line from this ISR every N IRQs.
+    {
+        static DBG_N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+        let mut n = DBG_N.load(Relaxed);
+        if n == u64::MAX && crate::kenv::cmdline_known() {
+            n = crate::kenv::cmdline_opt("dbg.irqprint").unwrap_or(0);
+            DBG_N.store(n, Relaxed);
+        }
+        if n != 0 && n != u64::MAX && nirq % n == 0 {
+            crate::kenv::pci::serial_line(format_args!("[dbg.irqprint] blk irq #{}", nirq));
+        }
     }
     let m = WAITING_CPUS.load(SeqCst);
     if m != 0 { crate::kenv::ipi::kick_cpus(m); }

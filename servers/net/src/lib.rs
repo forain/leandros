@@ -4284,7 +4284,7 @@ pub fn net_daemon() -> ! {
 
         let mut readiness_changed = false;
         let mut wake_mask = 0u64;
-        let mut wake_keys = sched::WakeKeys::new();
+        let mut wake_keys = sched::WakeKeys::spilling();
         let mut next_poll: Option<smoltcp::time::Duration> = None;
         let mut pass_rx = 0u64;
         for nif in drivers::netdev::iter() {
@@ -4467,7 +4467,10 @@ pub fn net_daemon() -> ! {
         } else if wake_mask != 0 {
             procnet::NETD_TAG_WAKES.fetch_add(1, Ordering::Relaxed);
             match wake_keys.exact() {
-                Some(ks) => for &k in ks { sched::wake_poll_key(k); },
+                Some(ks) => {
+                    for &k in ks { sched::wake_poll_key(k); }
+                    for &k in wake_keys.spilled() { sched::wake_poll_key(k); }
+                }
                 None => sched::wake_poll_tagged(wake_mask),
             }
         }

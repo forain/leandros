@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 14] = ["kstackguard", "stackoverflow", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace"];
+const EXTRA: [&str; 15] = ["kstackguard", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -105,6 +105,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "gpulock" => t_gpulock(),
             "kvmmem" => t_kvmmem(),
             "pinrace" => t_pinrace(),
+            "irqpanic" => t_irqpanic(),
             "spinfw" => t_spinfw(fw.as_deref()),
             "elcheck" => t_elcheck(),
             "kvmswitch" => t_kvmswitch(),
@@ -2962,6 +2963,23 @@ fn kmodkapi_nv(t: &mut T) {
     t.check(exports::kapi_tsc_khz() > 100_000, "nv: kapi_tsc_khz reports the calibrated TSC rate");
     t.check(exports::kapi_msi_set_masked(a, 0x77, 1) == -1 && exports::kapi_msi_set_masked(b, 0x77, 0) == -1,
             "nv: msi_set_masked on a vector the caller does not hold = -1");
+}
+
+// ── irqpanic ────────────────────────────────────────────────────────────────
+
+extern "C" fn irqpanic_cb(_c: usize) { panic!("ktest irqpanic: panic from IRQ context"); }
+
+/// Opt-in, never returns: panics from an hrtimer IRQ callback so the panic text
+/// can be checked on the framebuffer without the console kick ever running.
+fn t_irqpanic() -> T {
+    let t = T::new("irqpanic");
+    // Let userspace finish booting so the panic text is the last thing drawn.
+    kthread::msleep(60_000);
+    say!("irqpanic: arming");
+    let tm = HrTimer::new(irqpanic_cb, 0, TimerMode::Irq);
+    tm.start(5_000_000, 0);
+    kthread::msleep(2000);
+    t
 }
 
 // ── pinrace: pin/unpin vs sharers ────────────────────────────────────────────

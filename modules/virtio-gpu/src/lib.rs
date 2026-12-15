@@ -72,6 +72,12 @@ extern "C" fn lock(mode: u32, buf: *mut GuardBuf) -> bool {
             unsafe { core::ptr::write(buf as *mut Slot, Slot::Held(g)) };
             true
         }
+        LOCK_HELD_TRY => {
+            let Some(g) = VIRTIO_GPU.try_lock() else { return false };
+            if g.is_none() { return false; }
+            unsafe { core::ptr::write(buf as *mut Slot, Slot::Held(g)) };
+            true
+        }
         _ => false,
     }
 }

@@ -84,6 +84,14 @@ pub fn lock_held() -> HeldGuard {
     g
 }
 
+/// `lock_held()` that never blocks (panic path): `None` when the lock is busy or there is no device.
+#[inline]
+pub fn try_lock_held() -> Option<HeldGuard> {
+    let ops = ops()?;
+    let g = HeldGuard { ops: Some(ops), buf: UnsafeCell::new([0; 4]) };
+    if (ops.lock)(LOCK_HELD_TRY, g.buf.get()) { Some(g) } else { core::mem::forget(g); None }
+}
+
 impl HeldGuard {
     #[inline]
     pub fn dev(&mut self) -> Option<HeldDev<'_>> {
