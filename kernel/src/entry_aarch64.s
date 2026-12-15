@@ -836,6 +836,7 @@ setup_stack:
     adrp    x1, EARLY_STACK
     add     x1, x1, :lo12:EARLY_STACK
     mov     x2, #0x40000          // EARLY_STACK_SIZE (kernel/src/main.rs)
+    add     x2, x2, #0x1000       // + EARLY_STACK_GUARD = EARLY_STACK_TOTAL
     add     x1, x1, x2
     mov     sp, x1
 

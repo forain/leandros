@@ -75,6 +75,8 @@ extern "C" {
     /// Arch-provided: raw leaf PTE for `va` in the tables rooted at `root`,
     /// or 0 when any level is absent. A block/huge leaf is returned as is.
     fn arch_leaf_pte(root: usize, va: usize) -> u64;
+    fn arch_unmap_guard_page(root: usize, va: usize) -> bool;
+    fn arch_tlb_shootdown_kernel();
     /// Arch-provided: free every intermediate page-table node below the user
     /// root `page_table_root` (not the root itself, never the kernel's shared
     /// nodes). Returns the number of 4 KiB table pages released.
@@ -138,10 +140,20 @@ pub unsafe fn unmap_page(page_table_root: usize, virt: usize) {
     arch_unmap_page(page_table_root, virt);
 }
 
+/// Punch a stack guard page out of the kernel image's mapping (the page must
+/// be 4 KiB-mapped; false if it is inside a large page or unmapped already).
+pub fn unmap_image_guard(va: usize) -> bool {
+    unsafe { arch_unmap_guard_page(arch_get_kernel_root(), va) }
+}
+
 /// Raw leaf PTE for `va` (0 if unmapped). For diagnostics and self-tests.
 pub fn leaf_pte(root: usize, va: usize) -> u64 {
     unsafe { arch_leaf_pte(root, va) }
 }
+
+/// Invalidate after a KERNEL mapping change: reaches every online CPU (x86_64's
+/// `tlb_shootdown_all` skips CPUs on the kernel root).
+pub fn tlb_shootdown_kernel() { unsafe { arch_tlb_shootdown_kernel(); } }
 
 /// Invalidate all user-space TLB entries across all CPUs.
 pub fn tlb_shootdown_all() {

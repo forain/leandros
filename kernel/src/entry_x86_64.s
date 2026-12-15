@@ -278,7 +278,7 @@ _start_common:
 .Lbss_done:
 
     // ── Set up stack ─────────────────────────────────────────────────────────
-    lea rsp, [rip + EARLY_STACK + 0x40000]   // EARLY_STACK_SIZE (kernel/src/main.rs)
+    lea rsp, [rip + EARLY_STACK + 0x41000]   // EARLY_STACK_TOTAL (kernel/src/main.rs)
 
     // BSP per-CPU base: GS_BASE = LEANDROS_PERCPU[0] (cpu index 0 at gs:[16], zero
     // from the BSS clear), so arch_cpu_id() is valid from the first Rust call.
