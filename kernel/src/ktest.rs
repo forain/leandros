@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 15] = ["kstackguard", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace"];
+const EXTRA: [&str; 16] = ["kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -84,6 +84,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
         let t = match n {
             "irqctx" => t_irqctx(),
             "kstackguard" => t_kstackguard(),
+            "kstackrace" => t_kstackrace(),
             "stackoverflow" => t_stackoverflow(),
             "ksyncsleep" => t_ksyncsleep(),
             "lockdep" => t_lockdep(),
@@ -117,6 +118,64 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
         else { say!("{} FAIL ({} checks failed)", t.name, t.fails); fail += 1; }
     }
     say!("summary: {} pass, {} fail, {} skip; sleep-in-atomic detections {}", pass, fail, skip, irqctx::sleep_violations());
+}
+
+// ── kstackrace (lane kstackrace) ─────────────────────────────────────────────
+/// `ktest=kstackrace`: 4 kthreads allocate guarded task stacks in lockstep so
+/// the four 512 KiB slots of a fresh 2 MiB region are mapped concurrently
+/// (all four first-map the same page-table node). Every stack is then written
+/// end to end and checked for its canary; with a non-atomic `ensure_table`
+/// the loser's PTEs vanish and the zeroing faults (kernel #PF / data abort).
+fn t_kstackrace() -> T {
+    const STEPS: usize = 192;
+    const NT: usize = 4;
+    let mut t = T::new("kstackrace");
+    if !mm::kstack::ready() { t.skip("kstack region not ready"); return t; }
+    let barrier = Arc::new(AtomicUsize::new(0));
+    let bad = Arc::new(AtomicU64::new(0));
+    let got = Arc::new(AtomicU64::new(0));
+    let held: Arc<[AtomicUsize]> = (0..NT * STEPS).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>().into();
+    let mut ths = Vec::new();
+    for i in 0..NT {
+        let (barrier, bad, got, held) = (barrier.clone(), bad.clone(), got.clone(), held.clone());
+        let th = kthread::spawn("ktest-kstackrace", move || {
+            for step in 0..STEPS {
+                // Lockstep: wait (bounded) until all NT threads reached this step.
+                let target = (step + 1) * NT;
+                barrier.fetch_add(1, Ordering::AcqRel);
+                let t0 = now();
+                while barrier.load(Ordering::Acquire) < target && now() - t0 < 5_000_000 {
+                    core::hint::spin_loop();
+                }
+                match mm::kstack::alloc(mm::kstack::Kind::Task) {
+                    Some(b) => {
+                        // Touch every page: alloc already zeroed it, so a lost PTE faulted there.
+                        let mut ok = unsafe { *(b as *const u64) } == mm::kstack::CANARY;
+                        let mut a = b;
+                        while a < b + mm::kstack::TASK_SIZE {
+                            unsafe { (a as *mut u64).add(1).write_volatile(a as u64); }
+                            ok &= unsafe { (a as *const u64).add(1).read_volatile() } == a as u64;
+                            a += 4096;
+                        }
+                        if !ok { bad.fetch_add(1, Ordering::Relaxed); }
+                        held[i * STEPS + step].store(b, Ordering::Relaxed);
+                        got.fetch_add(1, Ordering::Relaxed);
+                    }
+                    None => {}
+                }
+            }
+        });
+        match th { Some(th) => ths.push(th), None => t.check(false, "spawn") }
+    }
+    for th in &ths { t.check(th.join_timeout(20_000_000_000), "join"); }
+    for h in held.iter() {
+        let b = h.load(Ordering::Relaxed);
+        if b != 0 { mm::kstack::free(b); }
+    }
+    t.check(bad.load(Ordering::Relaxed) == 0, &format!("{} bad stacks of {}", bad.load(Ordering::Relaxed), got.load(Ordering::Relaxed)));
+    t.check(got.load(Ordering::Relaxed) > (NT * STEPS / 2) as u64, "most allocations succeeded");
+    say!("kstackrace: {} stacks allocated concurrently", got.load(Ordering::Relaxed));
+    t
 }
 
 // ── kstackguard / stackoverflow (lane stackguard) ───────────────────────────

@@ -348,23 +348,36 @@ unsafe fn ensure_table(parent: *mut u64, idx: usize, flags: PageTableFlags) -> O
         | PageTableFlags::WRITABLE
         | PageTableFlags::USER);
 
-    let entry = parent.add(idx).read();
-    if entry & PageTableFlags::PRESENT.bits() != 0 {
-        // If this is a huge page, we cannot traverse deeper into it.
-        if entry & PageTableFlags::HUGE.bits() != 0 {
-            return None;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    let slot = AtomicU64::from_ptr(parent.add(idx));
+    let mut new_phys: Option<usize> = None;
+    loop {
+        let entry = slot.load(Ordering::Acquire);
+        if entry & PageTableFlags::PRESENT.bits() != 0 {
+            if let Some(p) = new_phys {
+                // Lost the install race: release our unused table.
+                mm::buddy::free(p, 0);
+            }
+            // If this is a huge page, we cannot traverse deeper into it.
+            if entry & PageTableFlags::HUGE.bits() != 0 {
+                return None;
+            }
+            // Upgrade the existing entry with any newly required W/U bits.
+            if entry | intermediate_flags.bits() != entry {
+                slot.fetch_or(intermediate_flags.bits(), Ordering::AcqRel);
+            }
+            let next_phys = (entry & PHYS_ADDR_MASK) as usize;
+            return Some(mm::phys_to_virt(next_phys) as *mut u64);
         }
-        // Upgrade the existing entry with any newly required W/U bits.
-        let upgraded = entry | intermediate_flags.bits();
-        if upgraded != entry {
-            parent.add(idx).write(upgraded);
+        let table_phys = match new_phys {
+            Some(p) => p,
+            None => { let p = alloc_zeroed_page()?; new_phys = Some(p); p }
+        };
+        let new = (table_phys as u64 & PHYS_ADDR_MASK) | intermediate_flags.bits();
+        if slot.compare_exchange(entry, new, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            return Some(mm::phys_to_virt(table_phys) as *mut u64);
         }
-        let next_phys = (entry & PHYS_ADDR_MASK) as usize;
-        return Some(mm::phys_to_virt(next_phys) as *mut u64);
     }
-    let table_phys = alloc_zeroed_page()?;
-    parent.add(idx).write((table_phys as u64 & PHYS_ADDR_MASK) | intermediate_flags.bits());
-    Some(mm::phys_to_virt(table_phys) as *mut u64)
 }
 
 /// Allocate and zero a 4 KiB page for an intermediate page-table node.
