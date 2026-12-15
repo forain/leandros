@@ -303,6 +303,7 @@ socket-icmp = ["socket"]
 socket-mdns = ["socket-dns"]
 socket-raw = ["socket"]
 socket-tcp = ["socket"]
+tcp-loan = ["socket-tcp", "alloc"]
 socket-udp = ["socket"]
 std = [
     "managed/std",
