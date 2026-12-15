@@ -109,6 +109,8 @@ impl VgShared {
 pub const LOCK_SYNC: u32 = 0;
 /// `KVirtioGpuOps::lock` mode: the lock is held across waits.
 pub const LOCK_HELD: u32 = 1;
+/// `KVirtioGpuOps::lock` mode: like `LOCK_HELD` but never blocks (returns false when busy). Panic path.
+pub const LOCK_HELD_TRY: u32 = 2;
 /// Inline guard storage the kernel provides to the module (per acquisition).
 ///
 /// The kernel's `SyncGuard` / `HeldGuard` wrappers MOVE by value (returned from `lock_sync`/`lock_held`,

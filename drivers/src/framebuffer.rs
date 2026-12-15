@@ -1709,6 +1709,21 @@ fn fb_putc_locked(fb: &mut Framebuffer, c: u8) {
 
 /// Output a character to the global kernel framebuffer.
 ///
+/// `KERNEL_FB` for console paths once a panic has taken the scanout: the
+/// panicking context (or the one it interrupted) may hold the lock, so never
+/// block on it. Bounded retry, then `None` (serial and klog keep the text).
+fn fb_lock_panic() -> Option<spin::MutexGuard<'static, Framebuffer>> {
+    // After one bounded failure the holder is presumed dead: one try per call.
+    let spins = if PANIC_FB_GAVE_UP.load(core::sync::atomic::Ordering::Relaxed) { 1 } else { 20_000 };
+    for _ in 0..spins {
+        if let Some(g) = KERNEL_FB.try_lock() { return Some(g); }
+        core::hint::spin_loop();
+    }
+    PANIC_FB_GAVE_UP.store(true, core::sync::atomic::Ordering::Relaxed);
+    None
+}
+static PANIC_FB_GAVE_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// From IRQ context this never blocks: `KERNEL_FB` is held with IRQs on by
 /// task-context output, so a blocking take would spin forever. A failed
 /// `try_lock` parks the byte in `IRQ_RING`; the next holder draws it first.
@@ -1725,7 +1740,10 @@ pub fn fb_putc(c: u8) {
         }
         return;
     }
-    let mut fb = KERNEL_FB.lock();
+    let mut fb = if PANIC_FORCED.load(core::sync::atomic::Ordering::Relaxed) {
+        let Some(g) = fb_lock_panic() else { return };
+        g
+    } else { KERNEL_FB.lock() };
     irq_ring_drain(&mut fb);
     fb_putc_locked(&mut fb, c);
 }
@@ -1931,8 +1949,12 @@ pub fn fb_flush() {
     }
     // Pull (and clear) the changed region under the KERNEL_FB lock, then release
     // it before taking the VIRTIO_GPU lock to preserve lock ordering.
+    let panicking = PANIC_FORCED.load(core::sync::atomic::Ordering::Relaxed);
     let rect = {
-        let mut fb = KERNEL_FB.lock();
+        let mut fb = if panicking {
+            let Some(g) = fb_lock_panic() else { return };
+            g
+        } else { KERNEL_FB.lock() };
         if fb.width == 0 || fb.height == 0 { return; }
         let visible = tty_server::vt::is_text_console() && scanout_owner() == SCANOUT_UNOWNED;
         irq_ring_drain(&mut fb);
@@ -1960,6 +1982,22 @@ pub fn fb_flush() {
         // this CPU" means "held by this context or the one it interrupted":
         // put the rectangle back and let the next flush, or the periodic
         // `fb_flush_deferred` kick, send it.
+        if panicking {
+            // Never block on the device lock in a panic: the holder may be the
+            // context that died.
+            match crate::vgpu::try_lock_held() {
+                Some(mut g) => {
+                    if let Some(mut gpu) = g.dev() {
+                        gpu.flush(1, x as u32, y as u32, w as u32, h as u32);
+                    }
+                }
+                None => {
+                    // Keep the rectangle for the next panic flush.
+                    if let Some(mut fb) = fb_lock_panic() { fb.mark_dirty(x, y, w, h); }
+                }
+            }
+            return;
+        }
         if gpu_held_here() {
             KERNEL_FB.lock().mark_dirty(x, y, w, h);
             FLUSH_DEFERRED_REENTRY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
