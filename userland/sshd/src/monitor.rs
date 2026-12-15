@@ -90,7 +90,7 @@ struct Mon {
     sessions: HashMap<u32, Sess>,
     helpers: Vec<Helper>,
     /// Socket files bound for remote unix forwards, unlinked when the forward ends.
-    unix_binds: Vec<String>,
+    unix_binds: Vec<(String, u64, u64)>,
     started: Instant,
 }
 
@@ -535,8 +535,8 @@ impl Mon {
                 libc::waitpid(h.pid, std::ptr::null_mut(), 0);
             }
         }
-        for p in std::mem::take(&mut self.unix_binds) {
-            self.unlink_socket_as_user(&p);
+        for (p, dev, ino) in std::mem::take(&mut self.unix_binds) {
+            self.unlink_socket_as_user(&p, dev, ino);
         }
         std::process::exit(code)
     }
@@ -695,12 +695,19 @@ impl Mon {
             unsafe { libc::waitpid(hpid, &mut wst, 0) };
             match res {
                 Ok(Some((Ok(f), fds))) if matches!(f.ty, rpc::FWD_FD | rpc::FWD_LISTEN | rpc::ERR) && fds.len() <= 1 => {
+                    let mut body = f.body.clone();
                     if f.ty == rpc::FWD_LISTEN {
-                        if let Some(p) = hbind {
-                            self.unix_binds.push(p);
+                        // The helper appends dev+ino of the socket it bound (after the 4 byte reply body).
+                        if body.len() == 20 {
+                            let dev = u64::from_be_bytes(body[4..12].try_into().unwrap());
+                            let ino = u64::from_be_bytes(body[12..20].try_into().unwrap());
+                            body.truncate(4);
+                            if let Some(p) = hbind {
+                                self.unix_binds.push((p, dev, ino));
+                            }
                         }
                     }
-                    self.send_ctl(f.ty, hreq, &f.body, &fds);
+                    self.send_ctl(f.ty, hreq, &body, &fds);
                     for fd in fds {
                         unsafe { libc::close(fd) };
                     }
@@ -813,9 +820,9 @@ impl Mon {
                     let p = String::from_utf8_lossy(p).into_owned();
                     let home = self.user.as_ref().map(|u| u.home.clone()).unwrap_or_default();
                     let p = if let Some(rest) = p.strip_prefix("~/") { format!("{home}/{rest}") } else { p };
-                    if let Some(i) = self.unix_binds.iter().position(|b| *b == p) {
-                        let p = self.unix_binds.remove(i);
-                        self.unlink_socket_as_user(&p);
+                    if let Some(i) = self.unix_binds.iter().position(|b| b.0 == p) {
+                        let (p, dev, ino) = self.unix_binds.remove(i);
+                        self.unlink_socket_as_user(&p, dev, ino);
                     }
                 }
             }
@@ -1248,13 +1255,15 @@ impl Mon {
     }
 
     /// Remove the socket file a remote unix forward created (as the user, never a non-socket).
-    fn unlink_socket_as_user(&self, path: &str) {
+    /// Only when the path still names the very socket this session bound (dev+ino): a later session may
+    /// have re-bound the same path.
+    fn unlink_socket_as_user(&self, path: &str, dev: u64, ino: u64) {
         let Some(user) = self.user.clone() else { return };
         let path = path.to_string();
         self.as_user_child(&user, move |_| {
-            use std::os::unix::fs::FileTypeExt;
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
             if let Ok(md) = std::fs::symlink_metadata(&path) {
-                if md.file_type().is_socket() {
+                if md.file_type().is_socket() && md.dev() as u64 == dev && md.ino() as u64 == ino {
                     let _ = std::fs::remove_file(&path);
                 }
             }
@@ -1332,7 +1341,12 @@ impl Mon {
                     }
                     match std::os::unix::net::UnixListener::bind(&path) {
                         Ok(l) => {
-                            if let Err(e) = rpc::send(b, rpc::FWD_LISTEN, 0, &0u32.to_be_bytes(), &[l.as_raw_fd()]) {
+                            use std::os::unix::fs::MetadataExt;
+                            let (dev, ino) = std::fs::symlink_metadata(&path).map(|m| (m.dev() as u64, m.ino() as u64)).unwrap_or((0, 0));
+                            let mut body = 0u32.to_be_bytes().to_vec();
+                            body.extend_from_slice(&dev.to_be_bytes());
+                            body.extend_from_slice(&ino.to_be_bytes());
+                            if let Err(e) = rpc::send(b, rpc::FWD_LISTEN, 0, &body, &[l.as_raw_fd()]) {
                                 fail(&format!("send failed: {e}"));
                             }
                         }

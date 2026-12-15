@@ -976,6 +976,8 @@ SUITES = {
     # sshfull adds key auth, root refusal, window change, sftp/scp, and git
     # over ssh and https.
     "ssh": PARTS["host:sshsmoke.py"],
+    "sshstream": [SSHP + "sshdcfg2 --sections stream"],  # the streamlocal section alone
+    "sshstream10": [SSHP + "sshdcfg2 --sections stream"] * 10,
     "sshwhole": ["host:sshsmoke.py"],  # the unsplit run (all phases, one boot)
     "straysweep": ["host:straysweeptest.py"],
     "sshfull": ["host:sshsmoke.py --full"],
