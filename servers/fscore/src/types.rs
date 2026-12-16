@@ -82,8 +82,8 @@ pub const ATTR_APPEND: u64 = 1 << 58;
 pub enum ModGate {
     /// No chattr check (set-id kill only).
     None,
-    /// A write: EPERM on immutable, and on append-only unless the write is an append.
-    Write { append: bool },
+    /// A write at `pos`: EPERM on immutable, and on append-only unless the write is an append or starts at EOF.
+    Write { append: bool, pos: u64 },
     /// A change an append-only inode does not take either (truncate, punch, zero, collapse, insert).
     Resize,
     /// A change append-only allows (fallocate extension): immutable only.

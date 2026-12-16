@@ -279,7 +279,7 @@ impl ServeFast {
         if flags & 3 == 0 { return -9; }
         let cx = Self::remote_cx(pid);
         if len > 0 {
-            if let Err(e) = sv.kill_priv_at_w(ino, &vfs_server::cred_of(pid), &cx, sched::monotonic_ns(), append || flags & 0o2000 != 0) { return e.neg() as isize; }
+            if let Err(e) = sv.kill_priv_at_w(ino, &vfs_server::cred_of(pid), &cx, sched::monotonic_ns(), append || flags & 0o2000 != 0, pos) { return e.neg() as isize; }
         }
         let r = if append { sv.append_write(ino, fh, src, len, &cx).map(|x| x.0) }
                 else { sv.fs.write_file(fscore::Ino(ino), fh, pos, src, len, &cx) };

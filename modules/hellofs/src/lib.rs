@@ -284,6 +284,8 @@ fn selftest() -> String {
         step!(ar, "serve append_write refused", ar < 0 && ar != -19);
         let kr = sys_fsk::kapi_serve_kill_priv_at(sb, F_HELLO, c.as_ptr(), &cx, 0);
         step!(kr, "serve kill_priv_at", kr != -19);
+        let kw = sys_fsk::kapi_serve_kill_priv_at_w(sb, F_HELLO, c.as_ptr(), &cx, 0, 1, 0);
+        step!(kw, "serve kill_priv_at_w", kw != -19);
     }
     String::from("ok serve")
 }

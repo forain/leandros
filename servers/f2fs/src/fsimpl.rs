@@ -777,7 +777,7 @@ pub(crate) fn fast_pwrite(port: u32, file_id: u64, src: *const u8, len: usize, p
     if len > 0 {
         let mut cx = Cx { pid, fsuid: c.euid, fsgid: c.egid, caps: c.caps, userns: c.view.ns as u32, ..Cx::default() };
         cx.set_groups(c.groups());
-        if let Err(e) = sv.kill_priv_at_w(ino, &c, &cx, sched::monotonic_ns(), append || flags & 0o2000 != 0) { return Some(e.neg() as isize); }
+        if let Err(e) = sv.kill_priv_at_w(ino, &c, &cx, sched::monotonic_ns(), append || flags & 0o2000 != 0, pos) { return Some(e.neg() as isize); }
     }
     let at = if append { WritePos::Append } else { WritePos::At(pos) };
     let (r, _) = write_slot(port, fh, src, len, at, pid);

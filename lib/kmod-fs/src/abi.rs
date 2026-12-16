@@ -449,5 +449,8 @@ pub mod sys_fsk {
         pub fn kapi_serve_append_write(sb: usize, ino: u64, fh: u64, src: *const u8, len: usize, cx: *const Cx, n: *mut usize, off: *mut u64) -> i32;
         /// (sb, ino, cred, cx, now_ns) -> 0 or -errno.
         pub fn kapi_serve_kill_priv_at(sb: usize, ino: u64, cred: *const xattr::Cred, cx: *const Cx, now_ns: u64) -> i32;
+        /// (sb, ino, cred, cx, now_ns, append, pos) -> 0 or -errno: `kill_priv_at` plus the chattr +i/+a gate of a write
+        /// (every module's write path must use this one).
+        pub fn kapi_serve_kill_priv_at_w(sb: usize, ino: u64, cred: *const xattr::Cred, cx: *const Cx, now_ns: u64, append: u32, pos: u64) -> i32;
     }
 }

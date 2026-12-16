@@ -4674,13 +4674,15 @@ unsafe fn test_chattr_openfd_append() -> bool {
     let a = open(F2D.as_ptr(), O_WRONLY | O_APPEND, 0);
     ok = ok && a >= 0 && set_iflags(fd, FS_APPEND_FL);
     ok = ok && raw_pwrite(fd, b"x".as_ptr(), 1, 0) == -1 && eperm();
-    ok = ok && write(fd, b"x".as_ptr(), 1) == -1 && eperm();
+    ok = ok && raw_pwrite(fd, b"x".as_ptr(), 1, 100) == -1 && eperm(); // not at EOF
     ok = ok && raw_ftruncate(fd, 0) == -1 && eperm();
     ok = ok && raw_ftruncate(a, 0) == -1 && eperm();
     ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -1 && eperm();
     ok = ok && raw_fallocate(fd, FALLOC_FL_ZERO_RANGE, 0, 4096) == -1 && eperm();
     ok = ok && a >= 0 && write(a, b"yz".as_ptr(), 2) == 2;
     ok = ok && raw_fsize(fd).map_or(false, |(sz, _)| sz == 8194);
+    // A descriptor opened before +a keeps appending at EOF (Linux checks O_APPEND at open only); open-time rule unchanged.
+    ok = ok && raw_pwrite(fd, b"w".as_ptr(), 1, 8194) == 1 && denied_open(F2D, O_WRONLY);
     ok = ok && set_iflags(fd, 0) && raw_pwrite(fd, b"x".as_ptr(), 1, 0) == 1;
     if a >= 0 { close(a); }
     close(fd);
@@ -4708,24 +4710,44 @@ unsafe fn test_setflags_ro() -> bool {
     report(name, ok)
 }
 
-/// A mode-0 fallocate larger than the free space fails with ENOSPC and leaves the size alone. Skipped (passes) when
-/// the volume is so big that filling it would take long.
+/// A mode-0 fallocate larger than the free space fails with ENOSPC and leaves the size alone: on a 1 MiB tmpfs
+/// instance, and on /home when it is small enough to fill quickly (else a SKIP line for that half).
 unsafe fn test_falloc_enospc_size() -> bool {
     let name = b"falloc_enospc_size\0";
+    let mut ok = true;
+    // tmpfs with a 1 MiB budget.
+    let d = b"/mnt/vt_fesz\0";
+    mkdir(b"/mnt\0".as_ptr(), 0o755);
+    rmdir(d.as_ptr());
+    ok = ok && mkdir(d.as_ptr(), 0o755) == 0;
+    ok = ok && mount(b"tmpfs\0".as_ptr(), d.as_ptr(), b"tmpfs\0".as_ptr(), 0, b"size=1m\0".as_ptr()) == 0;
+    if ok {
+        let f = b"/mnt/vt_fesz/f\0";
+        let fd = fresh(f);
+        ok = fd >= 0 && write(fd, b"x".as_ptr(), 1) == 1;
+        ok = ok && raw_fallocate(fd, 0, 1, 4 << 20) == -1 && get_errno() == 28;
+        ok = ok && raw_fsize(fd).map_or(false, |(sz, _)| sz == 1);
+        ok = ok && raw_fallocate(fd, 0, 1, 64 << 10) == 0; // what fits still works
+        if fd >= 0 { close(fd); }
+        unlink(f.as_ptr());
+        umount2(d.as_ptr(), 0);
+    }
+    rmdir(d.as_ptr());
+    // The f2fs volume, when filling it is cheap.
     let mut buf = [0u8; 128];
     if syscall2(SYS_STATFS, b"/home\0".as_ptr() as usize, buf.as_mut_ptr() as usize) < 0 { return report(name, false); }
     let bfree = core::ptr::read_unaligned(buf.as_ptr().add(24) as *const u64) as usize;
-    if bfree > (1usize << 19) { return report(name, true); } // > 2 GiB free
-    let fd = fresh(F2D);
-    if fd < 0 { return report(name, false); }
-    let mut ok = fill_pat(fd, 0, 4096, 4096);
-    let r = raw_fallocate(fd, 0, 4096, (bfree + 1024) * 4096);
-    ok = ok && r == -1 && get_errno() == 28;
-    ok = ok && raw_fsize(fd).map_or(false, |(sz, _)| sz == 4096);
-    // The failed reservation gave its blocks back: a small write still fits.
-    ok = ok && raw_pwrite(fd, b"x".as_ptr(), 1, 4096) == 1;
-    close(fd);
-    unlink(F2D.as_ptr());
+    if bfree > (1usize << 19) {
+        write(1, b"falloc_enospc_size: SKIP f2fs half (/home has > 2 GiB free)\n".as_ptr(), 59);
+    } else {
+        let fd = fresh(F2D);
+        ok = ok && fd >= 0 && fill_pat(fd, 0, 4096, 4096);
+        ok = ok && raw_fallocate(fd, 0, 4096, (bfree + 1024) * 4096) == -1 && get_errno() == 28;
+        ok = ok && raw_fsize(fd).map_or(false, |(sz, _)| sz == 4096);
+        ok = ok && raw_pwrite(fd, b"x".as_ptr(), 1, 4096) == 1;
+        if fd >= 0 { close(fd); }
+        unlink(F2D.as_ptr());
+    }
     report(name, ok)
 }
 

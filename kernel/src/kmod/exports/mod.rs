@@ -478,6 +478,7 @@ ksymtab! {
     sym!("kapi_ovl_stage_layer", kapi_ovl_stage_layer),
     sym!("kapi_serve_append_write", kapi_serve_append_write),
     sym!("kapi_serve_kill_priv_at", kapi_serve_kill_priv_at),
+    sym!("kapi_serve_kill_priv_at_w", kapi_serve_kill_priv_at_w),
     sym!("kapi_input_register", kapi_input_register),
     sym!("kapi_input_event", kapi_input_event),
     sym!("kapi_input_set_caps", kapi_input_set_caps),

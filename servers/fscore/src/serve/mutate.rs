@@ -65,7 +65,7 @@ impl Serve {
         let at = v.attr.attributes;
         if at & (ATTR_IMMUTABLE | ATTR_APPEND) != 0 {
             let bad = at & ATTR_IMMUTABLE != 0 && gate != ModGate::None
-                || at & ATTR_APPEND != 0 && match gate { ModGate::Write { append } => !append, ModGate::Resize => true, _ => false };
+                || at & ATTR_APPEND != 0 && match gate { ModGate::Write { append, pos } => !append && pos != v.attr.size, ModGate::Resize => true, _ => false };
             if bad { return Err(EPERM); }
         }
         let k = xattr::setid_kill_bits_c(&fm(&v), c) as u32;
@@ -80,8 +80,8 @@ impl Serve {
         self.kill_priv(&ClockHost(now_ns), ino, c, cx)
     }
     /// [`kill_priv_at`](Self::kill_priv_at) for a write: the chattr check with the write's `append` fact.
-    pub fn kill_priv_at_w(&self, ino: u64, c: &xattr::Cred, cx: &Cx, now_ns: u64, append: bool) -> R<()> {
-        self.kill_priv_g(&ClockHost(now_ns), ino, c, cx, ModGate::Write { append })
+    pub fn kill_priv_at_w(&self, ino: u64, c: &xattr::Cred, cx: &Cx, now_ns: u64, append: bool, pos: u64) -> R<()> {
+        self.kill_priv_g(&ClockHost(now_ns), ino, c, cx, ModGate::Write { append, pos })
     }
     /// `FS_IMMUTABLE_FL | FS_APPEND_FL` bits (0x10 / 0x20) of the inode behind open file `fid`; 0 when unknown.
     pub fn iflags_of_file(&self, fid: u64, now_ns: u64) -> u32 {
@@ -419,7 +419,7 @@ impl Serve {
         if flags & O_ACCMODE_ == 0 { return er(EBADF); }
         let count = (a(2) as usize).min(1 << 24);
         if count > 0 {
-            let g = ModGate::Write { append: a(3) != 0 || flags & 0o2000 != 0 };
+            let g = ModGate::Write { append: a(3) != 0 || flags & 0o2000 != 0, pos };
             if let Err(e) = self.kill_priv_g(host, ino, c, cx, g) { return er(e); }
         }
         let r = if a(3) != 0 {
