@@ -2656,9 +2656,12 @@ pub fn mount_fsid_by_port(port: u32) -> Option<[u32; 2]> { reg().by_port(port).m
 /// `(mem_align, offset_align)` for STATX_DIOALIGN of a regular file on `st_dev` `dev`, if the
 /// filesystem there supports O_DIRECT (f2fs, xfs).
 pub fn dio_align_of_dev(dev: u64) -> Option<(u32, u32)> {
-    let m = MOUNTS.lock();
-    m.iter().find(|e| e.in_use && e.dev == dev && (e.fstype == "f2fs" || e.fstype == "xfs"))
-        .map(|_| (fscore::dio::DIO_MEM_ALIGN as u32, fscore::dio::DIO_OFFSET_ALIGN as u32))
+    let ok = { let m = MOUNTS.lock(); m.iter().any(|e| e.in_use && e.dev == dev && (e.fstype == "f2fs" || e.fstype == "xfs")) };
+    if !ok { return None; }
+    // Linux: max(512, the backing device's logical block size) for both fields.
+    let (ma, mi) = dev_major_minor(dev);
+    let lbs = block::lbs_of_rdev(ma, mi).unwrap_or(512).max(512);
+    Some((lbs.max(fscore::dio::DIO_MEM_ALIGN as u32), lbs.max(fscore::dio::DIO_OFFSET_ALIGN as u32)))
 }
 
 /// True when the mount served on `port` is a filesystem that honours O_DIRECT (f2fs, xfs).

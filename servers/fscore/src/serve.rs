@@ -1049,6 +1049,11 @@ impl Serve {
         }
         let direct = self.files.lock(fid).get(fid as usize).and_then(|f| f.as_ref()).map_or(false, |f| f.flags & 0o40000 != 0);
         if direct && (dst as usize) < 0xffff_8000_0000_0000 { if let Err(e) = crate::dio::check_align(off, len as u64, dst as u64) { return e.neg() as isize; } }
+        #[cfg(feature = "kstore")]
+        if direct && (dst as usize) < 0xffff_8000_0000_0000 && self.pcread && len > 0
+            && !(self.nocache_any.load(Relaxed) && self.nocache.lock().contains(&ino)) {
+            return self.pc_read_direct(ino, off, dst, len);
+        }
         self.read_at(ino, off, dst, len)
     }
     /// Positional read of `len` bytes of inode `ino` into `dst` (no descriptor involved).
@@ -1082,6 +1087,35 @@ impl Serve {
         crate::filemap::read(&fm, Ino(ino), size.0, pos, dst, len)
     }
 
+    #[cfg(feature = "kstore")]
+    fn read_at_direct(&self, ino: u64, pos: u64, dst: *mut u8, len: usize) -> isize {
+        if self.nocache_any.load(Relaxed) && self.nocache.lock().contains(&ino) { return self.read_at(ino, pos, dst, len); }
+        self.pc_read_direct(ino, pos, dst, len)
+    }
+    #[cfg(not(feature = "kstore"))]
+    fn read_at_direct(&self, ino: u64, pos: u64, dst: *mut u8, len: usize) -> isize { self.read_at(ino, pos, dst, len) }
+    /// O_DIRECT read of a `PCREAD` filesystem: dirty cached pages of the file are written back first
+    /// (Linux `filemap_write_and_wait_range`), then the data comes straight from the filesystem, neither
+    /// hitting nor populating the page cache.
+    #[cfg(feature = "kstore")]
+    fn pc_read_direct(&self, ino: u64, pos: u64, dst: *mut u8, len: usize) -> isize {
+        let a = match self.iview_forever(ino) {
+            Some(a) => a,
+            None => match self.fs.getattr(Ino(ino)) { Ok(a) => a, Err(e) => return e.neg() as isize },
+        };
+        if pos >= a.size { return 0; }
+        if a.mode & S_IFMT != S_IFREG { return self.pc_read(ino, pos, dst, len); }
+        let mut sb = self.sb.load(Relaxed);
+        if sb == u32::MAX {
+            if let Some(s) = crate::fast::sb_bound(self.port.load(Relaxed)) { sb = s.0; self.sb.store(sb, Relaxed); }
+        }
+        if sb == u32::MAX { return self.pc_read(ino, pos, dst, len); }
+        let aops: &dyn AddressSpaceOps = &*self.fs;
+        let fm = crate::filemap::Fm { store: &crate::kstore::KSTORE, aops, maps: &self.maps, sb: SbId(sb), policy: self.info.wpolicy };
+        if let Some(key) = fm.key(Ino(ino)) { let _ = crate::filemap::writeback(&fm, key, key, usize::MAX, true); }
+        crate::filemap::read_uncached_pub(&fm, Ino(ino), a.size, pos, dst, len)
+    }
+
     // ── handlers ────────────────────────────────────────────────────────────────────────────
     /// Answer one VFS message. `caller` is the calling pid.
     /// `VFS_READ`: a read through the open descriptor at its position.
@@ -1092,7 +1126,7 @@ impl Serve {
         };
         if dir { return er(EISDIR); }
         if direct && (buf as usize) < 0xffff_8000_0000_0000 { if let Err(e) = crate::dio::check_align(pos, count as u64, buf as u64) { return er(e); } }
-        let r = if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
+        let r = if self.pcread && direct && cfg!(feature = "kstore") && (buf as usize) < 0xffff_8000_0000_0000 && count > 0 { self.read_at_direct(ino, pos, buf as *mut u8, count) } else if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
         if r < 0 { return reply(r as i64); }
         if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = pos + r as u64; }
         reply(r as i64)
