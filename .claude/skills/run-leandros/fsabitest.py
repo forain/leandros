@@ -126,6 +126,8 @@ def main():
         o = run("kmodctl load hellofs; echo LD_RC=$?; grep hellofs /proc/filesystems; echo LD_END")
         check("kmodctl load hellofs", "LD_RC=0" in o, o.strip()[-160:])
         check("type listed in /proc/filesystems as nodev", re.search(r"nodev\s+hellofs", o) is not None, o.strip()[-160:])
+        o = run("cat /sys/module/hellofs/initstate; ls /sys/module | grep -cx hellofs; ls /sys/module/hellofs/parameters >/dev/null; echo SM_RC=$?; echo SM_END")
+        check("/sys/module/hellofs is live with a parameters dir while loaded", "live" in o and "SM_RC=0" in o, o.strip()[-160:])
         o = run("mkdir -p /mnt/h; mount -t hellofs -o rw none /mnt/h; echo RWMNT_RC=$?; mount -t hellofs -o ro,bogus none /mnt/h; echo BADOPT_RC=$?; grep -c ' /mnt/h ' /proc/mounts; echo REF_END")
         check("read-write mount is refused", re.search(r"RWMNT_RC=[1-9]", o) is not None, o.strip()[-200:])
         check("module refuses an unknown option", re.search(r"BADOPT_RC=[1-9]", o) is not None, o.strip()[-200:])
@@ -162,6 +164,8 @@ def main():
         check("device mount: rmmod refused", re.search(r"BUSY2_RC=[1-9]", o) is not None, o.strip()[-300:])
         check("umount then rmmod", "UM2_RC=0" in o and "RM_RC=0" in o, o.strip()[-300:])
         check("type gone and module unlisted after rmmod", re.search(r"RM_RC=0\s*\n?\s*0\s*\n?\s*0", o.replace("\r", "")) is not None, o.strip()[-200:])
+        o = run("ls /sys/module | grep -cx hellofs; test -e /sys/module/hellofs; echo SM_RC=$?; echo SMG_END")
+        check("/sys/module/hellofs is gone after rmmod", re.search(r"^0\s*$", o, re.M) is not None and "SM_RC=1" in o, o.strip()[-160:])
         o = run("mount -t hellofs -o ro none /mnt/h; echo GONE_MNT_RC=$?; umount /mnt/h; kmodctl rmmod hellofs; echo GONE_RM_RC=$?; echo G_END")
         check("mount after unload autoloads the type again (fs alias)", "GONE_MNT_RC=0" in o and "GONE_RM_RC=0" in o, o.strip()[-200:])
         for i in range(1, 4):

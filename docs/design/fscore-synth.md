@@ -23,9 +23,11 @@ reuses it unchanged, so nothing sysfs-specific is in `synth`.
   EPERM (`create/link/unlink/rename`). `setattr(SIZE)` is ignored (O_TRUNC redirects work, as in Linux kernfs). A write longer
   than 4096 is cut to 4096 (the count returned is what was taken). The sysfs `store`s require the initial userns and
   CAP_DAC_OVERRIDE (`uevent_helper`, legacy class attributes), not just uid 0.
-* **poll/notify**: `notify(ino)` bumps the node version; a handle that has read an older version polls
-  `POLLPRI|POLLERR` (`sysfs_notify`); a read at offset 0 or a store re-arms it. NOT wired to `VFS_POLL`: fscore's serve does
-  not answer `VFS_POLL` for synth nodes, so a poll() on a sysfs fd is not woken by `notify` (open item below).
+* **poll/notify**: `notify(ino)` bumps the node version and calls the tree's waker (`set_waker`); a handle that has read an older
+  version polls `POLLPRI|POLLERR` (`sysfs_notify`); a read at offset 0 re-arms it. Wired for the sysfs mount: the VFS poll probe of
+  a `MountedFile` whose port is `fscore::serve::poll_port()` asks `Serve::poll_file` (`FileOps::poll_info` gives the wake index and
+  the version as edge seq) and reports the exact key `poll_key(poll_class::SYSFS, ino)`, which the waker wakes (`wake_poll_key_soon`).
+  Every other mounted file keeps the static always-ready probe (one atomic compare). Test attribute: `/sys/kernel/notify_test`.
 * **Copying** to/from the caller goes through two function pointers (`Synth::with_copy`); the kernel passes the faulting-safe
   `sched::uaccess::copy_raw` (returns bytes NOT copied), host tests use memcpy.
 
@@ -80,7 +82,7 @@ mount) are from this lane.
 
 ## Not done (open)
 * `/sys/fs/f2fs/<dev>/` attributes (needs a per-mount hook in the f2fs server), `/sys/kernel/mm/transparent_hugepage` (no consumer).
-* Poll: `VFS_POLL` is not wired for synth nodes (no per-node wake key, no waker from `emit`/`notify`), so `POLLPRI|POLLERR`
-  from `Synth::poll` is only seen by a direct caller; TODO (lane kernfs3 left it: needs a serve VFS_POLL handler plus a kernel
-  wake key per node).
+* Module parameters: `/sys/module/<m>/parameters/<p>` are read-only and come from `module.param=value` tokens of the kernel
+  command line plus `module.sig_enforce` (`arch_kmod_params`); a built-in module with parameters has only `parameters/`. No writable
+  parameters, and an =m module cannot register its own yet.
 * Attribute `show` snapshots are kept per handle; only the requested window is copied out of the lock.

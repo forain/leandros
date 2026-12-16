@@ -186,3 +186,28 @@ pub extern "C" fn arch_kmod_report(buf: *mut u8, cap: usize) -> usize {
     unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); }
     n
 }
+
+/// `/sys/module/<m>/parameters/<p>` source: one `<module>\t<param>\t<value>\n` line per `module.param=value` token of the
+/// kernel command line (what Linux shows for built-in modules and for a module's parameters given at boot; last one wins),
+/// plus the kernel's own built-in parameters. Read-only.
+#[no_mangle]
+pub extern "C" fn arch_kmod_params(buf: *mut u8, cap: usize) -> usize {
+    if buf.is_null() || cap == 0 { return 0; }
+    let mut rows: Vec<(alloc::string::String, alloc::string::String, alloc::string::String)> = Vec::new();
+    rows.push(("module".into(), "sig_enforce".into(), "N".into()));
+    for tok in super::autoload::cmdline().split_ascii_whitespace() {
+        let Some((k, v)) = tok.split_once('=') else { continue };
+        let Some((m, p)) = k.split_once('.') else { continue };
+        if m.is_empty() || p.is_empty() || p.contains('.') || m.contains('/') || v.contains('\t') { continue; }
+        let m = m.replace('-', "_");
+        match rows.iter_mut().find(|r| r.0 == m && r.1 == p) {
+            Some(r) => r.2 = v.into(),
+            None => rows.push((m, p.into(), v.into())),
+        }
+    }
+    let mut s = alloc::string::String::new();
+    for r in rows { s.push_str(&r.0); s.push('\t'); s.push_str(&r.1); s.push('\t'); s.push_str(&r.2); s.push('\n'); }
+    let n = s.len().min(cap);
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); }
+    n
+}
