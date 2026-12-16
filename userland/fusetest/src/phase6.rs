@@ -6,16 +6,17 @@
 use super::*;
 use leandros_libc::syscall::syscall3;
 
-#[cfg(target_arch = "x86_64")] mod nr6 { pub const PREAD64: usize = 17; pub const FTRUNCATE: usize = 77; pub const FSTAT: usize = 5; pub const IOCTL: usize = 16; pub const PPOLL: usize = 271; pub const CFR: usize = 326; }
-#[cfg(target_arch = "aarch64")] mod nr6 { pub const PREAD64: usize = 67; pub const FTRUNCATE: usize = 46; pub const FSTAT: usize = 80; pub const IOCTL: usize = 29; pub const PPOLL: usize = 73; pub const CFR: usize = 285; }
+#[cfg(target_arch = "x86_64")] mod nr6 { pub const PREAD64: usize = 17; pub const FTRUNCATE: usize = 77; pub const FSTAT: usize = 5; pub const IOCTL: usize = 16; pub const PPOLL: usize = 271; pub const CFR: usize = 326; pub const UTIMENSAT: usize = 280; }
+#[cfg(target_arch = "aarch64")] mod nr6 { pub const PREAD64: usize = 67; pub const FTRUNCATE: usize = 46; pub const FSTAT: usize = 80; pub const IOCTL: usize = 29; pub const PPOLL: usize = 73; pub const CFR: usize = 285; pub const UTIMENSAT: usize = 88; }
 
 const M6: &[u8] = b"/tmp/fusemnt6";
 const N6: usize = 10;
 const N_F: u64 = 2; const N_S: u64 = 3; const N_P: u64 = 4; const N_I: u64 = 5; const N_N: u64 = 6; const N_C1: u64 = 7; const N_C2: u64 = 8; const N_CTL: u64 = 9;
 static mut BUF6: [[u8; 256]; N6] = [[0; 256]; N6];
 static mut SZ6: [usize; N6] = [0; N6];
-// 0 GA_FH, 1 SA_FH, 2 POLL_FLAGS, 3 IOCTL_N, 4 IOCTL_ENOSYS, 5 COPY_N, 6 COPY_ENOSYS, 7 POLL_N
-static mut ST6: [u64; 8] = [0; 8];
+// 0 GA_FH, 1 SA_FH, 2 POLL_FLAGS, 3 IOCTL_N, 4 IOCTL_ENOSYS, 5 COPY_N, 6 COPY_ENOSYS, 7 POLL_N,
+// 8 SA_FH of a mode change, 9 of a uid/gid change, 10 of a time change (0xdeadbeef: SETATTR without FATTR_FH)
+static mut ST6: [u64; 11] = [0; 11];
 static mut READY6: bool = false;
 static mut NOCOPY6: bool = false;
 
@@ -65,7 +66,13 @@ unsafe fn daemon6(fd: i32) -> ! {
             }
             4 => {
                 let valid = u32at(body, 0);
-                if node == N_F { ST6[1] = if valid & 64 != 0 { u64at(body, 8) } else { 0xdead_beef }; }
+                if node == N_F {
+                    let fh = if valid & 64 != 0 { u64at(body, 8) } else { 0xdead_beef };
+                    ST6[1] = fh;
+                    if valid & 1 != 0 { ST6[8] = fh; }
+                    if valid & 6 != 0 { ST6[9] = fh; }
+                    if valid & 48 != 0 { ST6[10] = fh; }
+                }
                 if valid & 8 != 0 && node >= 2 {
                     let s = (u64at(body, 16) as usize).min(256);
                     let w = node as usize;
@@ -79,7 +86,7 @@ unsafe fn daemon6(fd: i32) -> ! {
             15 => {
                 let (off, sz) = (u64at(body, 8) as usize, u32at(body, 16) as usize);
                 if node == N_CTL {
-                    if off == 0 { for i in 0..8 { p64(&mut out[16..], i * 8, ST6[i]); } blen = 64.min(sz); }
+                    if off == 0 { for i in 0..11 { p64(&mut out[16..], i * 8, ST6[i]); } blen = 88.min(sz); }
                 } else if node >= 2 && (node as usize) < N6 {
                     let e = SZ6[node as usize].min(off + sz);
                     if off < e { out[16..16 + e - off].copy_from_slice(&BUF6[node as usize][off..e]); blen = e - off; }
@@ -151,12 +158,12 @@ unsafe fn path6(buf: &mut [u8; 80], name: &[u8]) -> *const u8 {
 unsafe fn open6(name: &[u8], fl: i32) -> i32 { let mut p = [0u8; 80]; open(path6(&mut p, name), fl, 0) }
 unsafe fn ctl6(c: u8) { let f = open6(b"ctl", O_WRONLY); if f >= 0 { write(f, &c as *const u8, 1); close(f); } }
 /// The daemon's counters (see `ST6`).
-unsafe fn stats6() -> [u64; 8] {
-    let mut b = [0u8; 64];
+unsafe fn stats6() -> [u64; 11] {
+    let mut b = [0u8; 88];
     let f = open6(b"ctl", O_RDONLY);
-    if f >= 0 { syscall4(nr6::PREAD64, f as usize, b.as_mut_ptr() as usize, 64, 0); close(f); }
-    let mut s = [0u64; 8];
-    for i in 0..8 { s[i] = u64at(&b, i * 8); }
+    if f >= 0 { syscall4(nr6::PREAD64, f as usize, b.as_mut_ptr() as usize, 88, 0); close(f); }
+    let mut s = [0u64; 11];
+    for i in 0..11 { s[i] = u64at(&b, i * 8); }
     s
 }
 unsafe fn fstat_size(fd: i32) -> i64 {
@@ -200,6 +207,14 @@ pub unsafe fn phase6() {
         let t = syscall2(nr6::FTRUNCATE, f as usize, 100);
         let s = stats6();
         verdict(b"fuse6_ftruncate_passes_fh", t == 0 && s[1] == 100 + N_F && fstat_size(f) == 100);
+        // fchmod, fchown and futimens carry it too.
+        let m = fchmod(f, 0o600);
+        verdict(b"fuse6_fchmod_passes_fh", m == 0 && stats6()[8] == 100 + N_F);
+        let o = fchown(f, 0, 0);
+        verdict(b"fuse6_fchown_passes_fh", o == 0 && stats6()[9] == 100 + N_F);
+        let ts: [i64; 4] = [1_000_000, 0, 2_000_000, 0];
+        let u = syscall4(nr6::UTIMENSAT, f as usize, 0, ts.as_ptr() as usize, 0);
+        verdict(b"fuse6_futimens_passes_fh", u == 0 && stats6()[10] == 100 + N_F);
         close(f);
     }
 
