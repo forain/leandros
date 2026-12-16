@@ -3768,6 +3768,10 @@ fn make_reply(v: i64) -> Message {
 // ── NAT operations ────────────────────────────────────────────────────────────
 
 fn nat_lookup(ms: &mut MountState, ino: u32) -> u32 {
+    // A nid past the NAT (a scan that took a plain data block's bytes for a node footer) has no entry:
+    // reading its NAT block would fail the device read and put the mount into the I/O-error state.
+    let max_nid = (ms.sb.seg_cnt_nat / 2) as u64 * ms.sb.blocks_per_seg as u64 * NAT_ENTRY_PER_BLK as u64;
+    if ino as u64 >= max_nid { return 0; }
     let nat_blk = ms.sb.nat_addr(ino / NAT_ENTRY_PER_BLK as u32);
     let idx     = (ino % NAT_ENTRY_PER_BLK as u32) as usize;
     let blk     = ms.cache.read(ms.dev, nat_blk as u64);
