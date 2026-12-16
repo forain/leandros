@@ -70,7 +70,7 @@ struct Want { blk: bool, rdev: u64, mode: u32, uid: u32, gid: u32, ino: Option<u
 fn builtin_meta(b: cdev::Bi) -> (u32, u32, u32) {
     use cdev::Bi::*;
     match b {
-        Mem => (0o640, 0, 0), Watchdog => (0o600, 0, 0), Vt(_) => (0o620, 0, 0), Fb0 => (0o660, 0, GID_VIDEO),
+        Mem => (0o640, 0, 0), Watchdog => (0o600, 0, 0), Vt(_) => (0o620, 0, GID_TTY), Console => (0o600, 0, 0), Fb0 => (0o660, 0, GID_VIDEO),
         LoopControl => (0o660, 0, 6),
         _ => (0o666, 0, 0),
     }
