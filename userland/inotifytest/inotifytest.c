@@ -1580,6 +1580,7 @@ static void t_fhandle_follow(void)
 {
     char d[128]; snprintf(d, sizeof d, "%s", base);
     report("t_fhandle_follow_base", fh_follow_in(d, "base"));
+    (void)!system("rm -rf /root/fhtest");   /* leftovers of older runs */
     mkdir("/root/fhtest", 0755);
     struct statfs sf; int isf2 = statfs("/root/fhtest", &sf) == 0 && (unsigned long)sf.f_type == 0xF2F52010UL;
     if (isf2) report("t_fhandle_follow_f2fs", fh_follow_in("/root/fhtest", "f2fs"));
@@ -1590,7 +1591,7 @@ static void t_fhandle_follow(void)
     if (isf2) report("t_fhandle_f2fs_gen", r == 0 && h.gen != 0);
     unlink(p);
     if (isf2) t_fhandle_remount();
-    rmdir("/root/fhtest");
+    (void)!system("rm -rf /root/fhtest");
 }
 
 /* Per-filesystem handle classes (Linux exportfs): no-export filesystems answer

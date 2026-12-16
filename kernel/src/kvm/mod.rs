@@ -76,6 +76,9 @@ pub fn obj_get(id: u32) {
     if let Some(e) = OBJS.lock().get_mut(&id) { e.refs += 1; }
 }
 
+/// vfs hook: live KVM objects (for /proc/kobjcount).
+pub fn obj_count() -> usize { OBJS.lock().len() }
+
 /// vfs hook: an fd for `id` closed. The last one drops the object (outside the lock).
 pub fn obj_put(id: u32) {
     let gone = {
@@ -115,7 +118,7 @@ pub(crate) fn init() {
     if !ipc::port::register_kernel_handler(port, dev::handle) { return; }
     KVM_PORT.store(port, Ordering::Release);
     archm::install_backends();
-    vfs::set_kvm_hooks(obj_get, obj_put);
+    vfs::set_kvm_hooks(obj_get, obj_put, obj_count);
     mm::vmm::set_range_invalidate_hook(memslot::invalidate);
     vfs::register_device("/dev/kvm", port, 0, 10, 232);
     serial_print_str("[KVM] /dev/kvm registered (EL2/VHE host)\n");
