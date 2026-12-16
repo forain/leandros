@@ -3634,6 +3634,10 @@ fn make_reply(v: i64) -> Message {
 // ── NAT operations ────────────────────────────────────────────────────────────
 
 fn nat_lookup(ms: &mut MountState, ino: u32) -> u32 {
+    // A nid past the NAT (a scan that took a plain data block's bytes for a node footer) has no entry:
+    // reading its NAT block would fail the device read and put the mount into the I/O-error state.
+    let max_nid = (ms.sb.seg_cnt_nat / 2) as u64 * ms.sb.blocks_per_seg as u64 * NAT_ENTRY_PER_BLK as u64;
+    if ino as u64 >= max_nid { return 0; }
     let nat_blk = ms.sb.nat_addr(ino / NAT_ENTRY_PER_BLK as u32);
     let idx     = (ino % NAT_ENTRY_PER_BLK as u32) as usize;
     let blk     = ms.cache.read(ms.dev, nat_blk as u64);
@@ -4500,6 +4504,31 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
     }
     if !ro && !virtio_blk::flush(dev) { bail!("flush"); }
     Some(n)
+}
+
+/// `blk` lies in a node-log segment (SIT type). `last` caches the previous
+/// segment's answer for scans over many slots; pass a fresh `(u32::MAX, false)`.
+/// Never loads or evicts a cache slot: None when the SIT block is not cached.
+pub(crate) fn blk_in_node_seg(ms: &mut MountState, blk: u64, last: &mut (u32, bool)) -> Option<bool> {
+    let Some((seg, _)) = blkaddr_to_seg(ms, blk as u32) else { return Some(false) };
+    if seg >= ms.sb.seg_cnt_main { return Some(false); }
+    if last.0 == seg { return Some(last.1); }
+    if seg == ms.cp.cur_node_segno { *last = (seg, true); return Some(true); }
+    let (blkno, off) = sit_entry_loc(ms, seg);
+    let i = ms.cache.find(blkno)?;
+    let v = r16(ms.cache.data(i), off);
+    *last = (seg, sit_is_node(v));
+    Some(last.1)
+}
+
+/// `nat_lookup` without a cache load: None when the NAT block is not cached.
+pub(crate) fn nat_lookup_nl(ms: &MountState, ino: u32) -> Option<u32> {
+    let max_nid = (ms.sb.seg_cnt_nat / 2) as u64 * ms.sb.blocks_per_seg as u64 * NAT_ENTRY_PER_BLK as u64;
+    if ino as u64 >= max_nid { return Some(0); }
+    let nat_blk = ms.sb.nat_addr(ino / NAT_ENTRY_PER_BLK as u32);
+    let idx = (ino % NAT_ENTRY_PER_BLK as u32) as usize;
+    let i = ms.cache.find(nat_blk as u64)?;
+    Some(r32(ms.cache.data(i), idx * NAT_ENTRY_SIZE + 5))
 }
 
 pub(crate) fn sit_entry_loc(ms: &MountState, seg: u32) -> (u64, usize) {
