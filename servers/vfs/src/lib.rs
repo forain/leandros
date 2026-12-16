@@ -2661,6 +2661,31 @@ pub fn dio_align_of_dev(dev: u64) -> Option<(u32, u32)> {
         .map(|_| (fscore::dio::DIO_MEM_ALIGN as u32, fscore::dio::DIO_OFFSET_ALIGN as u32))
 }
 
+/// True when the mount served on `port` is a FUSE filesystem (poll, ioctl and copy_file_range go to the daemon).
+pub fn fuse_port(port: u32) -> bool {
+    MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && (e.fstype == "fuse" || e.fstype.starts_with("fuse.") || e.fstype == "fuseblk"))
+}
+
+/// `copy_file_range(2)` between two files of one FUSE mount: the daemon copies (FUSE_COPY_FILE_RANGE). `None`: not applicable
+/// (not both on one FUSE mount); `Some(-EOPNOTSUPP)`: the daemon has no such request, the caller uses its read/write loop.
+pub fn copy_range_fs(pid: u32, fd_in: usize, off_in: u64, fd_out: usize, off_out: u64, len: u64) -> Option<i64> {
+    let pid = sched::tgid_of(pid);
+    let (a, b) = {
+        let mut tbls = TblSlot::new();
+        let tbl = find_tbl(pid, &mut tbls)?;
+        if !tbl.fds.used(fd_in) || !tbl.fds.used(fd_out) { return None; }
+        (tbl.fds[fd_in].kind, tbl.fds[fd_out].kind)
+    };
+    let (VnodeKind::MountedFile { port: p1, file_id: f1 }, VnodeKind::MountedFile { port: p2, file_id: f2 }) = (a, b) else { return None };
+    if p1 != p2 || !fuse_port(p1) { return None; }
+    let mut m = Message::empty();
+    m.tag = VFS_COPY_RANGE;
+    for (i, v) in [f1 as u64, off_in, f2 as u64, off_out, len].iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes()); }
+    m.data[40..48].copy_from_slice(&(pid as u64).to_le_bytes());
+    let r = call_port(p1, m);
+    Some(i64::from_le_bytes(r.data[0..8].try_into().unwrap_or([0u8; 8])))
+}
+
 /// True when the mount served on `port` is a filesystem that honours O_DIRECT (f2fs, xfs).
 fn dio_fs_port(port: u32) -> bool {
     MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && (e.fstype == "f2fs" || e.fstype == "xfs"))
@@ -16090,6 +16115,19 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
         }
     }
 
+    // A FUSE file: every other command is the daemon's (FUSE_IOCTL; ENOTTY when it has none).
+    if let VnodeKind::MountedFile { port, file_id } = tbl.fds[fd].kind {
+        if fuse_port(port) && cmd != FIONREAD {
+            drop(tbls);
+            let mut proxy = Message::empty();
+            proxy.tag = VFS_IOCTL;
+            proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+            proxy.data[8..16].copy_from_slice(&(cmd as u64).to_le_bytes());
+            proxy.data[16..24].copy_from_slice(&(arg as u64).to_le_bytes());
+            proxy.data[24..32].copy_from_slice(&(pid as u64).to_le_bytes());
+            return call_port(port, proxy);
+        }
+    }
     if cmd != FIONREAD { return err_reply(-25); }
     if arg == 0 { return err_reply(-14); }
 
@@ -16285,6 +16323,18 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
             let (p, m) = (*pair as usize, *is_master);
             (tty_server::pty::poll_mask(p, m), tty_server::pty::seq(p),
              sched::poll_tag(sched::poll_class::PTY, p as u32))
+        }
+        // A FUSE file: the daemon answers (FUSE_POLL); FUSE_NOTIFY_POLL wakes the pollers (broadcast tag).
+        VnodeKind::MountedFile { port, file_id } if fuse_port(*port) => {
+            let mut proxy = Message::empty();
+            proxy.tag = VFS_POLL;
+            proxy.data[0..8].copy_from_slice(&(*file_id as u64).to_le_bytes());
+            proxy.data[8..16].copy_from_slice(&(pid as u64).to_le_bytes());
+            let reply = call_port(*port, proxy);
+            let raw = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
+            if raw < 0 { (POLLERR, 0, sched::POLL_TAG_ALL) } else {
+                (raw as u32, u64::from_le_bytes(reply.data[8..16].try_into().unwrap_or([0u8; 8])), sched::POLL_TAG_ALL)
+            }
         }
         VnodeKind::RamFile { .. } | VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }
         | VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom | VnodeKind::DevFb { .. } | VnodeKind::DevMem { .. } | VnodeKind::DevWatchdog

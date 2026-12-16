@@ -124,8 +124,11 @@ impl Serve {
     }
 
     fn setattr_node(&self, host: &dyn Host, n: &Node, sa: &SetAttr, cx: &Cx) -> Result<i64, Wr> {
+        self.setattr_node_fh(host, n, None, sa, cx)
+    }
+    fn setattr_node_fh(&self, host: &dyn Host, n: &Node, fh: Option<Fh>, sa: &SetAttr, cx: &Cx) -> Result<i64, Wr> {
         let _ = host;
-        let r = self.fs.setattr(Ino(n.ino), sa, cx);
+        let r = match fh { Some(h) => self.fs.setattr_fh(Ino(n.ino), h, sa, cx), None => self.fs.setattr(Ino(n.ino), sa, cx) };
         self.drop_inode(n.ino);
         r?;
         Ok(0)
@@ -141,12 +144,12 @@ impl Serve {
                 Ok(0)
             })(),
             VFS_FTRUNCATE => (|| {
-                let (ino, dir, _, _, flags) = self.file_info(a(0)).ok_or(Wr::E(EBADF))?;
+                let (ino, dir, fh, _, flags) = self.file_info(a(0)).ok_or(Wr::E(EBADF))?;
                 if dir { return Err(Wr::E(EISDIR)); }
                 if flags & O_ACCMODE_ == 0 { return Err(Wr::E(EINVAL)); }
                 let n = Node { ino, v: self.iview(host, ino, None, None)? };
                 self.kill_priv_g(host, ino, c, cx, ModGate::Resize)?;
-                self.setattr_node(host, &n, &SetAttr { mask: sa::SIZE, size: a(1), ..SetAttr::default() }, cx)
+                self.setattr_node_fh(host, &n, Some(fh), &SetAttr { mask: sa::SIZE, size: a(1), ..SetAttr::default() }, cx)
             })(),
             VFS_FALLOCATE => (|| {
                 let (ino, dir, fh, _, flags) = self.file_info(a(0)).ok_or(Wr::E(EBADF))?;
@@ -158,6 +161,16 @@ impl Serve {
                 self.drop_inode(ino);
                 r?;
                 Ok(0)
+            })(),
+            VFS_COPY_RANGE => (|| {
+                let (ino_i, dir_i, fh_i, _, fl_i) = self.file_info(a(0)).ok_or(Wr::E(EBADF))?;
+                let (ino_o, dir_o, fh_o, _, fl_o) = self.file_info(a(2)).ok_or(Wr::E(EBADF))?;
+                if dir_i || dir_o { return Err(Wr::E(EISDIR)); }
+                if fl_i & 3 == 1 || fl_o & O_ACCMODE_ == 0 { return Err(Wr::E(EBADF)); }
+                self.kill_priv_g(host, ino_o, c, cx, ModGate::Write { append: false, pos: a(3) })?;
+                let r = self.fs.copy_file_range(Ino(ino_i), fh_i, a(1), Ino(ino_o), fh_o, a(3), a(4), cx);
+                self.drop_inode(ino_o);
+                Ok(r? as i64)
             })(),
             VFS_MKDIR => (|| {
                 let full = host.cstr(a(0));

@@ -176,6 +176,9 @@ pub const VFS_INO_PATH:        u64 = 0x7B;
 /// fcntl(F_SETFL) changed O_DIRECT on an open file: `VFS_SETDIRECT(file_id, on)` -> 0 or -errno.
 /// Filesystems that honour O_DIRECT (f2fs, xfs) update the per-open-file state; others never get it.
 pub const VFS_SETDIRECT:       u64 = 0x7C;
+/// `VFS_COPY_RANGE(file_in, off_in, file_out, off_out, len)` -> bytes copied or -errno (EOPNOTSUPP: use the read/write loop).
+/// Sent only to filesystems that copy on their own (FUSE).
+pub const VFS_COPY_RANGE:      u64 = 0x7D;
 
 /// A strict-links filesystem answers this for a symlink raced during resolution.
 pub const VFS_ELINKRACE: i32 = -4100;

@@ -383,7 +383,7 @@ pub fn is_mutating(tag: u64) -> bool {
         | VFS_FALLOCATE | VFS_SYMLINK | VFS_LINK | VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD
         | VFS_CHOWN | VFS_LCHOWN | VFS_FCHOWN | VFS_SETXATTR | VFS_LSETXATTR
         | VFS_FSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR | VFS_FREMOVEXATTR
-        | VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS)
+        | VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS | VFS_COPY_RANGE)
 }
 
 impl Serve {
@@ -584,10 +584,14 @@ impl Serve {
 
     /// Cached attributes + ACL of `ino` (`seed`: attributes the filesystem just returned).
     pub fn iview(&self, host: &dyn Host, ino: u64, seed: Option<&Entry>, hint: Option<(u64, &[u8])>) -> R<IView> {
-        self.iview_x(host, ino, seed, hint, &mut 0)
+        self.iview_x(host, ino, seed, hint, &mut 0, None)
+    }
+    /// `iview` for fstat through open handle `fh`.
+    pub fn iview_fh(&self, host: &dyn Host, ino: u64, fh: Fh) -> R<IView> {
+        self.iview_x(host, ino, None, None, &mut 0, Some(fh))
     }
     /// `iview`, also reporting the expiry of the cache entry it answered from (0: it did not come from the cache).
-    fn iview_x(&self, host: &dyn Host, ino: u64, seed: Option<&Entry>, hint: Option<(u64, &[u8])>, exp_out: &mut u64) -> R<IView> {
+    fn iview_x(&self, host: &dyn Host, ino: u64, seed: Option<&Entry>, hint: Option<(u64, &[u8])>, exp_out: &mut u64, fh: Option<Fh>) -> R<IView> {
         let ep = self.epoch();
         if seed.is_none() {
             let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
@@ -605,7 +609,7 @@ impl Serve {
         let (attr, ttl, acl) = match both {
             Some(r) => { let (a, t, acl) = r?; let acl = if a.kind() == S_IFLNK { None } else { acl.filter(|v| !v.is_empty()).map(Arc::new) }; (a, t, acl) }
             None => {
-                let (attr, ttl) = match seed { Some(s) => (s.attr, s.attr_ttl_ns), None => self.fs.getattr_ttl(Ino(ino))? };
+                let (attr, ttl) = match seed { Some(s) => (s.attr, s.attr_ttl_ns), None => match fh { Some(h) => self.fs.getattr_fh(Ino(ino), h)?, None => self.fs.getattr_ttl(Ino(ino))? } };
                 let acl = self.load_acl(ino, &attr)?;
                 (attr, ttl, acl)
             }
@@ -639,7 +643,7 @@ impl Serve {
             if neg { self.stats.dneg.fetch_add(1, Relaxed); return Err(ENOENT); }
             let mut iexp = 0u64;
             let ig0 = self.igen[gi_ino(ino)].load(SeqCst);
-            if let Ok(v) = self.iview_x(host, ino, None, Some((dir, name)), &mut iexp) {
+            if let Ok(v) = self.iview_x(host, ino, None, Some((dir, name)), &mut iexp, None) {
                 self.stats.dhit.fetch_add(1, Relaxed);
                 let n = Node { ino, v };
                 // Only entries that can never expire (local filesystems) are kept per CPU.
@@ -822,7 +826,7 @@ impl Serve {
         *clean = false;
         let (cg0, ep0) = (self.cgen.load(SeqCst), self.epoch());
         let mut iexp = 0u64;
-        let v = self.iview_x(host, self.root, None, None, &mut iexp)?;
+        let v = self.iview_x(host, self.root, None, None, &mut iexp, None)?;
         let n = Node { ino: self.root, v };
         if iexp == TTL_FOREVER { self.lc_put(ROOT_KEY, b"", &n, cg0, ep0, (0, 0)); }
         Ok(n)
@@ -1139,6 +1143,14 @@ impl Serve {
                     None => er(EBADF),
                 }
             }
+            VFS_POLL => {
+                // The VFS asks a remote filesystem (FUSE) for the readiness of open file a(0): (revents, edge seq).
+                let Some((ino, _dir, fh, ..)) = self.file_info(a(0)) else { return er(EBADF) };
+                match self.fs.poll(Ino(ino), fh, 0x1 | 0x4 | 0x2 | 0x40 | 0x100) {
+                    Ok(ev) => { let mut m = reply(ev as i64); m.data[8..16].copy_from_slice(&self.fs.poll_seq().to_le_bytes()); m }
+                    Err(e) => er(e),
+                }
+            }
             VFS_IOCTL if self.fs.has_ioctl() => {
                 let Some((ino, _dir, fh, ..)) = self.file_info(a(0)) else { return er(EBADF) };
                 let mut arg = IoctlArg { data: Vec::new(), user: a(2), pid: caller };
@@ -1154,8 +1166,8 @@ impl Serve {
                 }
             }
             VFS_FSTAT => {
-                let Some((ino, _)) = self.file(a(0)) else { return er(EBADF) };
-                match self.iview(host, ino, None, None) {
+                let Some((ino, _, fh, ..)) = self.file_info(a(0)) else { return er(EBADF) };
+                match self.iview_fh(host, ino, fh) {
                     Ok(v) => { host.write_stat(a(1), ino, &v.attr); reply(0) }
                     Err(e) => er(e),
                 }

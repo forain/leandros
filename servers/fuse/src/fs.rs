@@ -5,15 +5,15 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use fscore::*;
 use spin::Mutex;
 
 use crate::Cr;
 use crate::kenv;
 use crate::proto::{self as px, u32_at, u64_at, ATTR_SZ, ENTRY_SZ};
-use crate::proto::{ACCESS, BATCH_FORGET, CREATE, FALLOCATE, FLUSH, FORGET, FSYNC, FSYNCDIR, GETATTR, GETXATTR, LINK, LISTXATTR, LOOKUP, MKDIR, MKNOD, OPEN, OPENDIR, READ, READDIR, READDIRPLUS, READLINK, RELEASE, RELEASEDIR, REMOVEXATTR, RENAME, RENAME2, RMDIR, SETATTR, SETXATTR, STATFS, SYMLINK, UNLINK, WRITE};
-use crate::proto::{F_ATOMIC_O_TRUNC, F_DO_READDIRPLUS, F_SETXATTR_EXT, NOTIFY_DELETE, NOTIFY_INVAL_ENTRY, NOTIFY_INVAL_INODE, NOTIFY_RETRIEVE, NOTIFY_STORE};
+use crate::proto::{ACCESS, BATCH_FORGET, COPY_FILE_RANGE, CREATE, IOCTL, POLL, FALLOCATE, FLUSH, FORGET, FSYNC, FSYNCDIR, GETATTR, GETXATTR, LINK, LISTXATTR, LOOKUP, MKDIR, MKNOD, OPEN, OPENDIR, READ, READDIR, READDIRPLUS, READLINK, RELEASE, RELEASEDIR, REMOVEXATTR, RENAME, RENAME2, RMDIR, SETATTR, SETXATTR, STATFS, SYMLINK, UNLINK, WRITE};
+use crate::proto::{F_ATOMIC_O_TRUNC, F_DO_READDIRPLUS, F_SETXATTR_EXT, NOTIFY_DELETE, NOTIFY_INVAL_ENTRY, NOTIFY_INVAL_INODE, NOTIFY_POLL, NOTIFY_RETRIEVE, NOTIFY_STORE};
 mod cache;
 use cache::Pc;
 use fscore::filemap::PageStore;
@@ -58,6 +58,10 @@ pub struct FuseFs {
     pub(crate) sv: kenv::ServeBind,
     pub ctr: Counters,
     pc: Pc,
+    /// The daemon answered ENOSYS: POLL / IOCTL / COPY_FILE_RANGE are not asked again.
+    no_poll: AtomicBool, no_ioctl: AtomicBool, no_copy: AtomicBool,
+    /// Bumped by FUSE_NOTIFY_POLL (the poll edge counter).
+    poll_gen: AtomicU64,
 }
 
 fn eno(e: i32) -> Errno { Errno(if e < 0 { -e } else { e }) }
@@ -92,6 +96,7 @@ impl FuseFs {
         nodes.insert(1, Node { nlookup: 1, kind: S_IFDIR, gen: 0, tick: 0 });
         FuseFs {
             tr, cfg, sv: kenv::ServeBind::new(), ctr: Counters::default(), pc: Pc::new(),
+            no_poll: AtomicBool::new(false), no_ioctl: AtomicBool::new(false), no_copy: AtomicBool::new(false), poll_gen: AtomicU64::new(0),
             st: Mutex::new(St { nodes, handles: BTreeMap::new(), clock: 0, no_access: false, no_create: false, no_open: false, no_opendir: false }),
         }
     }
@@ -243,6 +248,7 @@ impl FuseFs {
     /// Handle one decoded notification message body (`code`, payload after the 16 byte header).
     pub fn notify(&self, code: i32, p: &[u8]) {
         match code {
+            NOTIFY_POLL => { self.poll_gen.fetch_add(1, Relaxed); kenv::wake_poll(); }
             NOTIFY_STORE => self.notify_store(p),
             NOTIFY_RETRIEVE => self.notify_retrieve(p),
             NOTIFY_INVAL_INODE if p.len() >= 24 => self.notify_inval_inode(u64_at(p, 0), u64_at(p, 8) as i64, u64_at(p, 16) as i64),
@@ -307,6 +313,7 @@ impl SuperOps for FuseFs {
         Ok(a)
     }
     fn trait_mutations(&self) -> bool { true }
+    fn has_ioctl(&self) -> bool { true }
     fn atomic_trunc(&self) -> bool { self.init().flags & F_ATOMIC_O_TRUNC != 0 }
     /// drop_caches: the generic layer forgot every dentry/inode, so every node the server was told
     /// about (except the root and nodes held by open handles) is FORGOTten with its exact count.
@@ -360,28 +367,17 @@ impl InodeOps for FuseFs {
         let r = self.call(GETATTR, ino.0, &Self::cr(&Self::cx_now()), &[&[0u8; 16]])?;
         self.attr_out(ino, &r)
     }
-    fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> {
+    /// fstat: GETATTR with FUSE_GETATTR_FH and the open handle.
+    fn getattr_fh(&self, ino: Ino, fh: Fh) -> R<(Attr, u64)> {
         self.known(ino)?;
-        let _ = self.flush_inode(ino, None);
-        let mut b = [0u8; 88];
-        let mut v = 0u32;
-        let m = sa.mask;
-        if m & sa::MODE != 0 { v |= 1; p32(&mut b, 68, sa.mode & 0o7777); }
-        if m & sa::UID != 0 { v |= 2; p32(&mut b, 76, sa.uid); }
-        if m & sa::GID != 0 { v |= 4; p32(&mut b, 80, sa.gid); }
-        if m & sa::SIZE != 0 { v |= 8; p64(&mut b, 16, sa.size); }
-        let split = |t: i64| (t.div_euclid(1_000_000_000) as u64, t.rem_euclid(1_000_000_000) as u32);
-        if m & sa::ATIME != 0 { v |= 16; let (s, n) = split(sa.atime_ns); p64(&mut b, 32, s); p32(&mut b, 56, n); }
-        if m & sa::MTIME != 0 { v |= 32; let (s, n) = split(sa.mtime_ns); p64(&mut b, 40, s); p32(&mut b, 60, n); }
-        if m & sa::CTIME != 0 { v |= 1 << 10; let (s, n) = split(sa.ctime_ns); p64(&mut b, 48, s); p32(&mut b, 64, n); }
-        if m & sa::ATIME_NOW != 0 { v |= 128; }
-        if m & sa::MTIME_NOW != 0 { v |= 256; }
-        p32(&mut b, 0, v);
-        let r = self.call(SETATTR, ino.0, &Self::cr(cx), &[&b])?;
-        let out = self.attr_out(ino, &r).map(|x| x.0)?;
-        if m & sa::SIZE != 0 { self.pc_truncated(ino, out.size); }
-        Ok(out)
+        let mut b = [0u8; 16];
+        p32(&mut b, 0, 1); p64(&mut b, 8, fh.0);
+        let r = self.call(GETATTR, ino.0, &Self::cr(&Self::cx_now()), &[&b])?;
+        self.attr_out(ino, &r)
     }
+    fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.setattr_x(ino, None, sa, cx) }
+    fn setattr_fh(&self, ino: Ino, fh: Fh, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.setattr_x(ino, Some(fh), sa, cx) }
+
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         self.known(dir)?;
         let cx = Self::cx_now();
@@ -690,6 +686,69 @@ impl FileOps for FuseFs {
         Ok(())
     }
     fn write_append(&self, ino: Ino, fh: Fh, src: *const u8, len: usize, cx: &Cx) -> R<(usize, u64)> { self.append(ino, fh, src, len, cx) }
+    /// FUSE_POLL with the wakeup request (FUSE_POLL_SCHEDULE_NOTIFY): the daemon sends FUSE_NOTIFY_POLL(kh) when readiness changes.
+    fn poll(&self, ino: Ino, fh: Fh, ev: u32) -> R<u32> {
+        let dflt = ev & (POLLIN | POLLOUT);
+        if self.no_poll.load(Relaxed) { return Ok(dflt); }
+        self.known(ino)?;
+        let mut b = [0u8; 24];
+        p64(&mut b, 0, fh.0); p64(&mut b, 8, fh.0); p32(&mut b, 16, 1); p32(&mut b, 20, ev);
+        match self.call(POLL, ino.0, &Self::cr(&Self::cx_now()), &[&b]) {
+            Ok(r) if r.len() >= 4 => Ok(u32_at(&r, 0)),
+            Ok(_) => Err(EIO),
+            Err(e) if e == ENOSYS => { self.no_poll.store(true, Relaxed); Ok(dflt) }
+            Err(e) => Err(e),
+        }
+    }
+    fn poll_seq(&self) -> u64 { self.poll_gen.load(Relaxed) }
+    /// Restricted ioctl: the in/out sizes come from the command's size field and direction bits.
+    fn ioctl(&self, ino: Ino, fh: Fh, cmd: u32, arg: &mut IoctlArg) -> R<i64> {
+        if self.no_ioctl.load(Relaxed) { return Err(ENOTTY); }
+        self.known(ino)?;
+        let (dir, size) = (cmd >> 30, ((cmd >> 16) & 0x3fff) as usize);
+        let in_sz = if dir & 1 != 0 { size } else { 0 };
+        let out_sz = if dir & 2 != 0 { size } else { 0 };
+        let mut b = alloc::vec![0u8; 32 + in_sz];
+        p64(&mut b, 0, fh.0);
+        p32(&mut b, 8, if self.is_dir(ino) { 16 } else { 0 });
+        p32(&mut b, 12, cmd); p64(&mut b, 16, arg.user); p32(&mut b, 24, in_sz as u32); p32(&mut b, 28, out_sz as u32);
+        if in_sz > 0 && unsafe { kenv::copy_raw(b.as_mut_ptr().add(32), arg.user as *const u8, in_sz) } != 0 { return Err(EFAULT); }
+        let cr = Cr { uid: kenv::cred_of(arg.pid).euid, gid: kenv::cred_of(arg.pid).egid, pid: arg.pid };
+        match self.call(IOCTL, ino.0, &cr, &[&b]) {
+            Ok(r) => {
+                if r.len() < 16 { return Err(EIO); }
+                let res = u32_at(&r, 0) as i32;
+                let out = &r[16..];
+                let n = out.len().min(out_sz);
+                if n > 0 && unsafe { kenv::copy_raw(arg.user as *mut u8, out.as_ptr(), n) } != 0 { return Err(EFAULT); }
+                Ok(res as i64)
+            }
+            Err(e) if e == ENOSYS => { self.no_ioctl.store(true, Relaxed); Err(ENOTTY) }
+            Err(e) => Err(e),
+        }
+    }
+    fn copy_file_range(&self, s: Ino, sfh: Fh, so: u64, d: Ino, dfh: Fh, doff: u64, len: u64, cx: &Cx) -> R<u64> {
+        if self.no_copy.load(Relaxed) { return Err(EOPNOTSUPP); }
+        self.known(s)?; self.known(d)?;
+        if self.cfg.rdonly { return Err(EROFS); }
+        let _ = self.flush_inode(s, None);
+        let _ = self.flush_inode(d, None);
+        let len = len.min(u32::MAX as u64 & !0xfff);
+        let mut b = [0u8; 56];
+        p64(&mut b, 0, sfh.0); p64(&mut b, 8, so); p64(&mut b, 16, d.0); p64(&mut b, 24, dfh.0); p64(&mut b, 32, doff); p64(&mut b, 40, len);
+        match self.call(COPY_FILE_RANGE, s.0, &Self::cr(cx), &[&b]) {
+            Ok(r) if r.len() >= 4 => {
+                let n = u32_at(&r, 0) as u64;
+                if n > len { return Err(EIO); }
+                self.pc_invalidate(d, doff, n);
+                self.sv.drop_inode(d.0);
+                Ok(n)
+            }
+            Ok(_) => Err(EIO),
+            Err(e) if e == ENOSYS => { self.no_copy.store(true, Relaxed); Err(EOPNOTSUPP) }
+            Err(e) => Err(e),
+        }
+    }
     fn seek_data_hole(&self, ino: Ino, fh: Fh, off: u64, whence: u32, size: u64, cx: &Cx) -> R<u64> { self.lseek_dh(ino, fh, off, whence, size, cx) }
     fn read_file(&self, ino: Ino, fh: Fh, mut off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         self.known(ino)?;
@@ -719,6 +778,29 @@ impl FileOps for FuseFs {
 }
 
 impl FuseFs {
+    fn setattr_x(&self, ino: Ino, fh: Option<Fh>, sa: &SetAttr, cx: &Cx) -> R<Attr> {
+        self.known(ino)?;
+        let _ = self.flush_inode(ino, None);
+        let mut b = [0u8; 88];
+        let mut v = 0u32;
+        if let Some(h) = fh { v |= 64; p64(&mut b, 8, h.0); }
+        let m = sa.mask;
+        if m & sa::MODE != 0 { v |= 1; p32(&mut b, 68, sa.mode & 0o7777); }
+        if m & sa::UID != 0 { v |= 2; p32(&mut b, 76, sa.uid); }
+        if m & sa::GID != 0 { v |= 4; p32(&mut b, 80, sa.gid); }
+        if m & sa::SIZE != 0 { v |= 8; p64(&mut b, 16, sa.size); }
+        let split = |t: i64| (t.div_euclid(1_000_000_000) as u64, t.rem_euclid(1_000_000_000) as u32);
+        if m & sa::ATIME != 0 { v |= 16; let (s, n) = split(sa.atime_ns); p64(&mut b, 32, s); p32(&mut b, 56, n); }
+        if m & sa::MTIME != 0 { v |= 32; let (s, n) = split(sa.mtime_ns); p64(&mut b, 40, s); p32(&mut b, 60, n); }
+        if m & sa::CTIME != 0 { v |= 1 << 10; let (s, n) = split(sa.ctime_ns); p64(&mut b, 48, s); p32(&mut b, 64, n); }
+        if m & sa::ATIME_NOW != 0 { v |= 128; }
+        if m & sa::MTIME_NOW != 0 { v |= 256; }
+        p32(&mut b, 0, v);
+        let r = self.call(SETATTR, ino.0, &Self::cr(cx), &[&b])?;
+        let out = self.attr_out(ino, &r).map(|x| x.0)?;
+        if m & sa::SIZE != 0 { self.pc_truncated(ino, out.size); }
+        Ok(out)
+    }
     /// Write at `off` of a file `size` bytes long: through the page cache when the handle allows it,
     /// else straight to the daemon (DIRECT_IO; the cached range is dropped).
     fn write_at(&self, ino: Ino, fh: Fh, mut off: u64, src: *const u8, len: usize, cx: &Cx, size: u64) -> R<usize> {

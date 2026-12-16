@@ -353,8 +353,13 @@ impl FuseFs {
         if self.st.lock().nodes.get(&id).map(|n| n.kind) != Some(S_IFREG) { return; }
         let Some(size) = self.peek_size(ino, key) else { return };
         if KSTORE.file_size(key).is_none() { self.pc.keys.lock().insert(key); KSTORE.set_size(key, size); }
-        let end = (off + sz as u64).min(size);
-        if end <= off { return; }
+        let end = off + sz as u64;
+        // Linux fuse_notify_store: data past the end of the file extends i_size (until the next attribute refresh).
+        if end > size {
+            self.pc.local.lock().insert(id, Local { size: end, mtime_ns: kenv::realtime_ns() as i64 });
+            KSTORE.note_size(key, end);
+            self.sv.drop_inode(id);
+        }
         KSTORE.update_cached(key, off, &data[..(end - off) as usize]);
         let first = off.div_ceil(PG as u64);
         let last = end / PG as u64;

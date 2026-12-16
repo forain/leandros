@@ -14712,6 +14712,16 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     let is_evdev = ioctl_type == 0x45;
     let is_drm = ioctl_type == 0x64;
 
+    // A file of a FUSE mount: the command is the daemon's (restricted FUSE_IOCTL; ENOTTY when it has none).
+    if !is_evdev && !is_drm && fd < net_server::SOCK_FD_BASE && cmd != 0x541B {
+        if let Some(vfs::VnodeKind::MountedFile { port, .. }) = vfs::vfs_get_node_kind(pid, fd) {
+            if vfs::fuse_port(port) {
+                let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);
+                return vfs_reply_val(&vfs::handle(&msg, pid));
+            }
+        }
+    }
+
     // ── i915 legacy GEM_MMAP (lane i915ddb) ──────────────────────────────────
     // Linux i915_gem_mmap_ioctl returns a CPU address: vm_mmap of the object
     // (MAP_SHARED, RW) at `offset`, write-combined with I915_MMAP_WC. The DRM
@@ -19619,6 +19629,20 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
             Err(e) => return e,
         }
     };
+    // Two files of one FUSE mount: the daemon copies; ENOSYS (EOPNOTSUPP here) = the read/write loop below.
+    if want > 0 {
+        if let Some(r) = vfs::copy_range_fs(pid, fd_in, off_in as u64, fd_out, off_out as u64, want) {
+            if r != -95 {
+                if r > 0 {
+                    if off_in_ptr != 0 { let _ = sched::uaccess::write_user::<i64>(off_in_ptr, off_in + r); }
+                    else { let m = make_vfs_msg(vfs::VFS_LSEEK, &[fd_in as u64, (off_in + r) as u64, 0]); let _ = vfs::handle(&m, pid); }
+                    if off_out_ptr != 0 { let _ = sched::uaccess::write_user::<i64>(off_out_ptr, off_out + r); }
+                    else { let m = make_vfs_msg(vfs::VFS_LSEEK, &[fd_out as u64, (off_out + r) as u64, 0]); let _ = vfs::handle(&m, pid); }
+                }
+                return r as isize;
+            }
+        }
+    }
     let plan = rg::cfr_plan(&si, off_in as u64, &so, off_out as u64, want, 4096, false, false);
     debug_assert!(plan == rg::CopyPlan::Generic);
     let _ = plan;
