@@ -26,6 +26,9 @@ impl PageStore for KStore {
     fn make_room(&self, n: usize, over_cap_ok: bool) -> bool { pc::make_room(n, over_cap_ok) }
     fn begin_fill(&self, key: u64, pg: u64, want: usize) -> Option<(u32, usize)> { pc::begin_fill(key, pg, want) }
     fn alloc_run(&self, n: usize) -> (usize, usize) {
+        // User-class gate: a read/fault/write fill never drains the reserve (refused -> uncached / NoRoom).
+        let n = mm::buddy::user_budget(n);
+        if n == 0 { return (0, 0); }
         let mut order = 0usize;
         while (1usize << order) < n { order += 1; }
         loop {

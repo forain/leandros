@@ -454,14 +454,6 @@ const F_SEAL_FUTURE_WRITE: u32 = 0x0010;
 const F_SEAL_EXEC:   u32   = 0x0020;
 const F_SEAL_KNOWN:  u32   = 0x003f;
 
-/// Allocate one zeroed 4 KiB buddy frame for a VMO. Zeroing touches HHDM
-/// (kernel) memory only, never user memory.
-fn vmo_alloc_zeroed_frame() -> Option<usize> {
-    let phys = mm::buddy::alloc(0)?;
-    unsafe { (mm::phys_to_virt(phys) as *mut u8).write_bytes(0, 4096); }
-    Some(phys)
-}
-
 /// Frames currently owned by non-borrowed tmpfs VMOs (see the accounting note
 /// above `TmpVmo`).
 static TMP_PAGES_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -484,7 +476,9 @@ fn tmp_page_alloc(check_budget: bool) -> Result<usize, i64> {
     if check_budget && TMP_PAGES_USED.load(Ordering::Relaxed) >= tmpfs_budget_pages() {
         return Err(-28); // ENOSPC
     }
-    let phys = vmo_alloc_zeroed_frame().ok_or(-12i64)?; // ENOMEM
+    // Userspace-driven pages stop at the reserve (ENOMEM); kernel snapshots may dip into it.
+    let phys = if check_budget { mm::buddy::alloc_user(0) } else { mm::buddy::alloc(0) }.ok_or(-12i64)?; // ENOMEM
+    unsafe { (mm::phys_to_virt(phys) as *mut u8).write_bytes(0, 4096); }
     TMP_PAGES_USED.fetch_add(1, Ordering::Relaxed);
     Ok(phys)
 }
