@@ -233,6 +233,8 @@ fn final_bsp() -> ! {
         let dst = mm::phys_to_virt(p.root as usize) as *mut u64;
         for i in 256..512 { dst.add(i).write_volatile(src.add(i).read_volatile()); }
         super::prevlog::seal();
+        // Last of all: the host must not write the pv records into the next kernel's memory.
+        arch_x86_64::pv_disable_self();
         core::arch::asm!(
             "mov cr3, {root}",
             "jmp {target}",

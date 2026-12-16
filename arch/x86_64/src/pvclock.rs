@@ -178,3 +178,11 @@ pub unsafe fn sync_ap(idx: usize, has_adjust: bool, khz: u64) -> bool {
     super::cpus::log(" ns\n");
     true
 }
+
+/// Stop the host updating this CPU's kvmclock record (call on the CPU itself
+/// on every path that leaves this kernel for good: kexec, reboot, panic
+/// halt). The record is ordinary RAM the next kernel may reuse.
+pub fn disable_self() {
+    if PHYS.load(Ordering::Acquire) == 0 { return; }
+    unsafe { apic::wrmsr(MSR_KVM_SYSTEM_TIME_NEW, 0); }
+}

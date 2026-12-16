@@ -10,7 +10,7 @@
 //! reports it in the steal column. Absent the feature (TCG, bare metal) every
 //! function reports 0 and nothing is registered.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const MSR_KVM_STEAL_TIME: u32 = 0x4b56_4d03;
 /// `kvm_steal_time` is 64 bytes; one cache line per vCPU.
@@ -24,6 +24,8 @@ static ALLOWED: AtomicBool = AtomicBool::new(true);
 static PHYS: AtomicUsize = AtomicUsize::new(0);
 static REGISTERED: [AtomicBool; MAX] = [const { AtomicBool::new(false) }; MAX];
 static NREG: AtomicU32 = AtomicU32::new(0);
+/// The last consistent value read per CPU (returned when the retries run out).
+static LAST: [AtomicU64; MAX] = [const { AtomicU64::new(0) }; MAX];
 
 pub fn set_allowed(on: bool) { ALLOWED.store(on, Ordering::Relaxed); }
 
@@ -34,7 +36,8 @@ fn available() -> bool {
         if __cpuid(1).ecx & (1 << 31) == 0 { return false; }
         let hv = __cpuid(0x4000_0000);
         if hv.ebx != 0x4b4d_564b || hv.ecx != 0x564b_4d56 || hv.edx != 0x4d { return false; }
-        if hv.eax < 0x4000_0001 { return false; }
+        // Old KVM reports 0 as the top leaf and still has the features leaf (Linux does the same).
+        if hv.eax != 0 && hv.eax < 0x4000_0001 { return false; }
         __cpuid(0x4000_0001).eax & (1 << 5) != 0
     }
 }
@@ -102,10 +105,21 @@ fn read(cpu: usize) -> u64 {
             core::sync::atomic::fence(Ordering::Acquire);
             let s = core::ptr::read_volatile(rec as *const u64);
             core::sync::atomic::fence(Ordering::Acquire);
-            if core::ptr::read_volatile(rec.add(8) as *const u32) == v0 { return s; }
+            if core::ptr::read_volatile(rec.add(8) as *const u32) == v0 {
+                LAST[cpu].store(s, Ordering::Relaxed);
+                return s;
+            }
         }
     }
-    0
+    LAST[cpu].load(Ordering::Relaxed)
+}
+
+/// Stop the host writing this CPU's record (call on the CPU itself, on every
+/// path that leaves this kernel for good: kexec, reboot, panic halt). The
+/// record is ordinary RAM the next kernel may reuse.
+pub fn disable_self() {
+    if NREG.load(Ordering::Relaxed) == 0 { return; }
+    unsafe { super::apic::wrmsr(MSR_KVM_STEAL_TIME, 0); }
 }
 
 /// The feature is in use (some vCPU registered).

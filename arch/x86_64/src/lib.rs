@@ -39,6 +39,14 @@ pub mod timer;
 pub mod pvclock;
 pub mod steal;
 
+/// A CPU leaving this kernel for good (kexec, reboot, panic halt): stop the
+/// host writing the kvmclock and steal-time records into RAM the next kernel
+/// may reuse. The MSRs are per vCPU, so every CPU clears its own.
+pub fn pv_disable_self() {
+    steal::disable_self();
+    pvclock::disable_self();
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn arch_flush_cache_range(_addr: usize, _len: usize) {
     // x86-64 is coherent for framebuffer writes usually, or we use NO_CACHE.

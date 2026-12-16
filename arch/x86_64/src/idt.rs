@@ -315,6 +315,7 @@ fn fatal_ist(frame: &InterruptStackFrame, vector: u64, error_code: u64) -> ! {
     if overflow {
         extern "C" { fn kernel_fatal_halt() -> !; } // board reset policy, as a panic
         super::kvm::svm::emergency_disable(); // like the panic handler: leave SVM before the halt/reset
+        super::pv_disable_self();
         unsafe { kernel_fatal_halt() }
     }
     loop { unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)); } }
@@ -403,6 +404,7 @@ extern "x86-interrupt" fn exc_nmi(frame: InterruptStackFrame) {
     if divert != 0 {
         // A CPU leaving for good (kexec, reboot, panic stop) must not keep SVM on or GIF clear.
         super::kvm::svm::emergency_disable();
+        super::pv_disable_self();
         // SAFETY: only ever set from a `fn() -> !`.
         let f: fn() -> ! = unsafe { core::mem::transmute::<usize, fn() -> !>(divert) };
         f();

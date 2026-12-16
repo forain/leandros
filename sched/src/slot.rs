@@ -45,6 +45,20 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::runqueue::MAX_TASKS;
 use crate::task::{Task, TaskState};
 
+/// The dispatch in flight: `monotonic_ns()` at its start (0 = not on a CPU),
+/// the CPU's cumulative steal ns then, and the CPU. Written by the run-guard
+/// owner; `thread_cpu_ns` reads them (with `cpu_ns`, seqlock style) to include
+/// the running stretch, as CLOCK_THREAD_CPUTIME_ID does. `hw` is the largest
+/// value `thread_cpu_ns` has returned for the slot (a reader can see a stale
+/// steal figure and compute a smaller one; the clock must not go backwards).
+#[repr(C, align(64))]
+pub struct RunAcct {
+    pub run_t0: AtomicU64,
+    pub run_steal0: AtomicU64,
+    pub run_cpu: AtomicU32,
+    pub hw: AtomicU64,
+}
+
 #[repr(C, align(64))]
 pub struct SchedSlot {
     // ── line 1: queue / pick state ──
@@ -88,13 +102,8 @@ pub struct SchedSlot {
     /// `monotonic_ns()` at that syscall's entry (lane procfix `sc_saved_t0`).
     pub sc_t0: AtomicU64,
     pub sc_nr: AtomicU32,
-    /// The dispatch in flight: `monotonic_ns()` at its start (0 = not on a
-    /// CPU), the CPU's cumulative steal ns then, and the CPU. Written by the
-    /// run-guard owner; `thread_cpu_ns` reads them (with `cpu_ns`, seqlock
-    /// style) to include the running stretch, as CLOCK_THREAD_CPUTIME_ID does.
-    pub run_t0: AtomicU64,
-    pub run_steal0: AtomicU64,
-    pub run_cpu: AtomicU32,
+    /// Dispatch-in-flight state, on its own cache line (see `RunAcct`).
+    pub run: RunAcct,
     // ── line 4: per-thread rusage (lane procfs) ──
     /// Voluntary / involuntary context switches: switch-backs that found the
     /// task Blocked or Stopped / still Ready (`ru_nvcsw`, `ru_nivcsw`).
@@ -153,7 +162,7 @@ impl SchedSlot {
             m_rseq_addr: AtomicUsize::new(0), m_rseq_sig: AtomicU32::new(0), m_reply: AtomicU32::new(0),
             ready_since: AtomicU64::new(0), cpu_ns: AtomicU64::new(0), sys_ns: AtomicU64::new(0),
             sc_ns: AtomicU64::new(0), sc_t0: AtomicU64::new(0), sc_nr: AtomicU32::new(0),
-            run_t0: AtomicU64::new(0), run_steal0: AtomicU64::new(0), run_cpu: AtomicU32::new(0),
+            run: RunAcct { run_t0: AtomicU64::new(0), run_steal0: AtomicU64::new(0), run_cpu: AtomicU32::new(0), hw: AtomicU64::new(0) },
             nvcsw: AtomicU64::new(0), nivcsw: AtomicU64::new(0), minflt: AtomicU64::new(0),
             majflt: AtomicU64::new(0), mm_borrowed: core::sync::atomic::AtomicBool::new(false), io_rd: AtomicU64::new(0), aff: AtomicU64::new(0),
             ep_cache: core::cell::UnsafeCell::new(None),
@@ -164,6 +173,8 @@ impl SchedSlot {
 }
 
 /// All zero: lands in .bss (`on_insert` sets the non-zero defaults).
+const _: () = assert!(core::mem::offset_of!(SchedSlot, nvcsw) % 64 == 0);
+
 pub static SCHED: [SchedSlot; MAX_TASKS] = [const { SchedSlot::new() }; MAX_TASKS];
 
 /// `Task::slot` of a task not (yet) in the table.
@@ -391,7 +402,7 @@ pub(crate) fn account(idx: usize, run_ns: u64, sys: u64, nr: u32, acc: u64, t0: 
     s.cpu_ns.store(c, Ordering::Relaxed);
     // After cpu_ns: a reader that saw the old run_t0 and the new cpu_ns sees
     // run_t0 change on its re-read and retries (`running_elapsed`).
-    s.run_t0.store(0, Ordering::Release);
+    s.run.run_t0.store(0, Ordering::Release);
     s.sys_ns.store((s.sys_ns.load(Ordering::Relaxed) + sys).min(c), Ordering::Relaxed);
     s.sc_nr.store(nr, Ordering::Relaxed);
     s.sc_ns.store(acc, Ordering::Relaxed);
@@ -526,7 +537,8 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.vr.store(0, Ordering::Relaxed);
     s.vd.store(0, Ordering::Relaxed);
     s.cpu_ns.store(0, Ordering::Relaxed);
-    s.run_t0.store(0, Ordering::Release);
+    s.run.hw.store(0, Ordering::Relaxed);
+    s.run.run_t0.store(0, Ordering::Release);
     s.sys_ns.store(0, Ordering::Relaxed);
     s.sc_ns.store(0, Ordering::Relaxed);
     s.sc_t0.store(0, Ordering::Relaxed);
@@ -706,13 +718,13 @@ pub(crate) fn allowed(idx: usize, c: usize) -> bool {
 /// First CPU of `aff` below `n` (0 = any: `None`).
 pub(crate) fn mask_allows(aff: u64, c: usize) -> bool { aff == 0 || c >= 64 || aff & (1u64 << c) != 0 }
 
-/// The dispatch start of slot `idx` (see `SchedSlot::run_t0`).
+/// The dispatch start of slot `idx` (see `RunAcct`).
 #[inline]
 pub(crate) fn mark_dispatch(idx: usize, t0: u64, steal0: u64, cpu: usize) {
     let s = &SCHED[idx];
-    s.run_steal0.store(steal0, Ordering::Relaxed);
-    s.run_cpu.store(cpu as u32, Ordering::Relaxed);
-    s.run_t0.store(t0, Ordering::Release);
+    s.run.run_steal0.store(steal0, Ordering::Relaxed);
+    s.run.run_cpu.store(cpu as u32, Ordering::Relaxed);
+    s.run.run_t0.store(t0, Ordering::Release);
 }
 
 /// Consistent `(cpu_ns, in-flight dispatch ns)` of slot `idx`, in-flight
@@ -721,20 +733,24 @@ pub(crate) fn mark_dispatch(idx: usize, t0: u64, steal0: u64, cpu: usize) {
 pub(crate) fn cpu_ns_live(idx: usize, now: u64, steal_now: impl Fn(usize) -> u64) -> u64 {
     let s = &SCHED[idx];
     for _ in 0..64 {
-        let t0 = s.run_t0.load(Ordering::Acquire);
+        let t0 = s.run.run_t0.load(Ordering::Acquire);
         let c = s.cpu_ns.load(Ordering::Relaxed);
         if t0 == 0 { 
             core::sync::atomic::fence(Ordering::Acquire);
-            if s.run_t0.load(Ordering::Relaxed) == 0 && s.cpu_ns.load(Ordering::Relaxed) == c { return c; }
+            if s.run.run_t0.load(Ordering::Relaxed) == 0 && s.cpu_ns.load(Ordering::Relaxed) == c {
+                return s.run.hw.fetch_max(c, Ordering::Relaxed).max(c);
+            }
             continue;
         }
-        let st0 = s.run_steal0.load(Ordering::Relaxed);
-        let cpu = s.run_cpu.load(Ordering::Relaxed) as usize;
+        let st0 = s.run.run_steal0.load(Ordering::Relaxed);
+        let cpu = s.run.run_cpu.load(Ordering::Relaxed) as usize;
         let stolen = steal_now(cpu).saturating_sub(st0);
         core::sync::atomic::fence(Ordering::Acquire);
-        if s.run_t0.load(Ordering::Relaxed) == t0 {
-            return c + now.saturating_sub(t0).saturating_sub(stolen);
+        if s.run.run_t0.load(Ordering::Relaxed) == t0 {
+            let v = c + now.saturating_sub(t0).saturating_sub(stolen);
+            return s.run.hw.fetch_max(v, Ordering::Relaxed).max(v);
         }
     }
-    s.cpu_ns.load(Ordering::Relaxed)
+    let c = s.cpu_ns.load(Ordering::Relaxed);
+    s.run.hw.fetch_max(c, Ordering::Relaxed).max(c)
 }
