@@ -71,6 +71,24 @@ pub const ATTR_GATED: u64 = 1 << 61;
 /// `Attr::attributes` bit (internal, never reported): the open gate alone decides write access, the owner/mode check is skipped
 /// for write opens (the reported mode is still the Linux one; /proc/sys writers depend on the caller's namespaces).
 pub const ATTR_GATE_WR: u64 = 1 << 60;
+/// `Attr::attributes` bit (internal, never reported): the inode is immutable (chattr +i). The generic write, truncate and
+/// fallocate paths refuse every modification through an already-open descriptor (Linux `IS_IMMUTABLE`).
+pub const ATTR_IMMUTABLE: u64 = 1 << 59;
+/// `Attr::attributes` bit (internal, never reported): the inode is append-only (chattr +a): writes only through an `O_APPEND`
+/// description, no truncate, no punch/zero/collapse/insert.
+pub const ATTR_APPEND: u64 = 1 << 58;
+/// What a descriptor-based modification asks of `Serve::kill_priv_g`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModGate {
+    /// No chattr check (set-id kill only).
+    None,
+    /// A write: EPERM on immutable, and on append-only unless the write is an append.
+    Write { append: bool },
+    /// A change an append-only inode does not take either (truncate, punch, zero, collapse, insert).
+    Resize,
+    /// A change append-only allows (fallocate extension): immutable only.
+    Extend,
+}
 /// Why a gate is asked: an `open` (with its flags), a path walk through a gated directory (`Search`), `readlink` of a gated
 /// link (`Readlink`), or a walk following it (`Follow`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

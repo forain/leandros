@@ -1140,10 +1140,10 @@ impl fscore::fast::FastFs for MemFast {
             None => -9,
             Some((_, true, ..)) => -21,
             Some((_, _, _, _, flags)) if flags & 3 == 0 => -9,
-            Some((ino, _, fh, ..)) => {
+            Some((ino, _, fh, _, fl)) => {
                 let cx = fast_cx(pid);
                 if len > 0 {
-                    if let Err(e) = m.serve.kill_priv_at(ino, &vfs_server::cred_of(pid), &cx, sched::monotonic_ns()) { return Some(e.neg() as isize); }
+                    if let Err(e) = m.serve.kill_priv_at_w(ino, &vfs_server::cred_of(pid), &cx, sched::monotonic_ns(), append || fl & 0o2000 != 0) { return Some(e.neg() as isize); }
                 }
                 let r = if append { m.serve.append_write(ino, fh, src, len, &cx).map(|x| x.0) }
                         else { m.fs.write_file(Ino(ino), fh, pos, src, len, &cx) };
