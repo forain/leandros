@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""f2fsckpttest.py [aarch64|x86_64] [--n N] [--count-only|--cut-only] [--cut-mode plain|cfg]
+"""f2fsckpttest.py [aarch64|x86_64] [--n N] [--count-only|--cut-only] [--cut-mode plain|cfg] [--cpfsync [--cpfail 1|2]]
 
 Atomic small writes on f2fs (lane f2fsckpt3), on a fresh 64 MiB volume attached as
 an extra disk (run id `<caller>-f2fsckpt`).
@@ -22,6 +22,10 @@ count, cut plain and cut cfg as three commands (lane slowsplit), each on its own
 --rfnid (lane rfnat) roll-forward NAT owner: create f (1 block), sync; a 2000-block fsync'ed dd allocates
          an indirect node after the last checkpoint; the host SIGKILLs right after the ACK. After recovery
          (serial shows the roll-forward line) mount, umount; our fsck and Linux fsck.f2fs --dry-run must be clean.
+--cpfail N (with --cpfsync, lane cpfail) boots with `f2fs.cpfail=N` (1: every 3rd checkpoint snapshot fails, 2: all fail,
+         so every checkpoint goes through the emergency zero-copy commit); each iteration's serial log must show the
+         armed knob and the fallback path (mode 1: `writing back under the lock`, mode 2: `emergency (zero-copy) commit`
+         and no `checkpoint refused`). Same kill / fsck / remount / acked-files-whole checks.
 Exit 0 iff everything passes."""
 import os
 import hostclean
@@ -43,6 +47,7 @@ os.environ["LEANDROS_RUN_ID"] = f"{caller}-f2fsckpt" if caller else "f2fsckpt"
 os.environ.pop("LEANDROS_USB_STICK", None)
 sys.path.insert(0, HERE)
 import driver  # noqa: E402
+import imgclone  # noqa: E402
 
 
 def relabel(img):
@@ -84,6 +89,7 @@ def main(argv):
 def _main(argv):
     arch = os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
     n, do_count, do_cut, do_cpf, do_rfn = 100, True, True, False, False
+    cpfail = 0
     cut_modes = ("plain", "cfg")
     i = 0
     while i < len(argv):
@@ -100,6 +106,10 @@ def _main(argv):
             do_cpf = True; do_count = False; do_cut = False
         elif a == "--rfnid":
             do_rfn = True; do_count = False; do_cut = False
+        elif a == "--cpfail":
+            cpfail = int(argv[i + 1]); i += 1
+            if cpfail not in (1, 2):
+                sys.exit(__doc__)
         elif a == "--cut-mode":
             cut_modes = (argv[i + 1],); do_count = False; i += 1
         else:
@@ -145,6 +155,16 @@ def _main(argv):
             return False
         return True
 
+    if cpfail and do_cpf:
+        src = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
+        bimg = os.path.join(out, f"boot-{arch}.img")
+        if os.path.exists(bimg):
+            os.unlink(bimg)
+        if subprocess.run([*imgclone.CPC, src, bimg], stderr=subprocess.DEVNULL).returncode != 0:
+            shutil.copyfile(src, bimg)
+        subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), bimg, f"f2fs.cpfail={cpfail}"],
+                       check=True, stdout=subprocess.DEVNULL)
+        os.environ["LEANDROS_DISK_IMAGE"] = bimg
     driver.cmd_stop()
     if do_count:
         boot()
@@ -265,6 +285,22 @@ def _main(argv):
                 text = bytes(ser.buf[start:]).decode("latin1")
             finally:
                 ser.close()
+            slog = ""
+            if cpfail:
+                try:
+                    slog = open(driver.SERIAL_FULL_LOG, errors="replace").read()
+                except OSError:
+                    pass
+                gates = [(f"cpfail test armed: mode {cpfail}", True)]
+                gates.append(("writing back under the lock", True) if cpfail == 1 else
+                             ("emergency (zero-copy) commit", True))
+                if cpfail == 2:
+                    gates.append(("checkpoint refused", False))
+                for pat, want in gates:
+                    got = pat in slog
+                    print(f"cpfsync iter {it}: serial {'has' if want else 'lacks'} {pat!r}: {'PASS' if got == want else 'FAIL'}", flush=True)
+                    if got != want:
+                        fails.append(f"cpfsync iter {it}: serial {'lacks' if want else 'has'} {pat!r}")
             hard_kill()
             for m in re.finditer(r"ACK (\d) (\d+)\r?\n", text):
                 acked[m.group(1)] = max(acked.get(m.group(1), 0), int(m.group(2)))

@@ -408,17 +408,20 @@ fn rf_full_note() {
 
 /// `f2fs.cpfail=1` (test only): on the volume mounted under /mnt every third
 /// `cp_prepare` fails as if memory or journal space had run out, which forces
-/// the emergency (zero-copy) commit path.
+/// the emergency (zero-copy) commit path. `f2fs.cpfail=2`: every `cp_prepare` fails.
 pub(crate) static EVICT_UNFLUSHED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static CPFAIL_DEV: atomic::AtomicUsize = atomic::AtomicUsize::new(usize::MAX);
 static CPFAIL_N: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static CPFAIL_MODE: atomic::AtomicU8 = atomic::AtomicU8::new(1);
 
 pub(crate) fn crash_arm(dev: usize, mount_point: &str) {
     if !mount_point.starts_with("/mnt/") { return; }
     RFDROP_DEV.store(dev, atomic::Ordering::SeqCst);
-    if drivers::nvidia_probe::cmdline_opt("f2fs.cpfail") == Some(1) {
+    if let Some(m @ (1 | 2)) = drivers::nvidia_probe::cmdline_opt("f2fs.cpfail") {
+        CPFAIL_MODE.store(m as u8, atomic::Ordering::SeqCst);
         CPFAIL_DEV.store(dev, atomic::Ordering::SeqCst);
-        dbg_str("[F2FS] cpfail test armed: every 3rd checkpoint snapshot fails\n");
+        dbg_str(if m == 1 { "[F2FS] cpfail test armed: mode 1 (every 3rd checkpoint snapshot fails)\n" }
+                else { "[F2FS] cpfail test armed: mode 2 (every checkpoint snapshot fails)\n" });
     }
     if let Some(k) = drivers::nvidia_probe::cmdline_opt("f2fs.cpunk") {
         CPUNK_LEFT.store(k, atomic::Ordering::SeqCst);
@@ -1047,7 +1050,8 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     settle(ms);
     crate::lx_cp_prep(ms);
     if CPFAIL_DEV.load(atomic::Ordering::Relaxed) == ms.dev
-        && CPFAIL_N.fetch_add(1, atomic::Ordering::Relaxed) % 3 == 2 { return Err(()); }
+        && (CPFAIL_MODE.load(atomic::Ordering::Relaxed) == 2
+            || CPFAIL_N.fetch_add(1, atomic::Ordering::Relaxed) % 3 == 2) { return Err(()); }
     let c = &ms.cache;
     let mut idx: Vec<usize> = Vec::new();
     idx.try_reserve_exact(c.npinned).map_err(|_| ())?;
