@@ -2662,7 +2662,24 @@ pub fn dio_align_of_dev(dev: u64) -> Option<(u32, u32)> {
 }
 
 /// True when the mount served on `port` is a FUSE filesystem (poll, ioctl and copy_file_range go to the daemon).
+/// The user buffer a restricted FUSE ioctl reads or writes (size and direction from the command) lies in user space:
+/// the daemon-facing copy is unchecked, so a kernel address must never get there.
+fn fuse_ioctl_arg_ok(cmd: usize, arg: usize) -> bool {
+    let (dir, size) = (cmd >> 30, (cmd >> 16) & 0x3fff);
+    dir == 0 || size == 0 || sched::uaccess::user_range_ok(arg, size)
+}
 pub fn fuse_port(port: u32) -> bool {
+    // Per-port answer cache (slot = port % 64, value = port << 1 | is_fuse, 0 = empty); cleared on every mount / unmount.
+    let slot = &FUSE_PC[port as usize % 64];
+    let v = slot.load(atomic::Ordering::Relaxed);
+    if v != 0 && v >> 1 == port { return v & 1 != 0; }
+    let r = fuse_port_slow(port);
+    if port < 0x7fff_ffff { slot.store(port << 1 | r as u32, atomic::Ordering::Relaxed); }
+    r
+}
+static FUSE_PC: [core::sync::atomic::AtomicU32; 64] = [const { core::sync::atomic::AtomicU32::new(0) }; 64];
+fn fuse_pc_clear() { for s in FUSE_PC.iter() { s.store(0, atomic::Ordering::Relaxed); } }
+fn fuse_port_slow(port: u32) -> bool {
     MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && (e.fstype == "fuse" || e.fstype.starts_with("fuse.") || e.fstype == "fuseblk"))
 }
 
@@ -2746,6 +2763,7 @@ pub fn register_mount_dev(prefix: &'static str, port: u32, device: &'static str,
     // `cp -a /a/f /b/f` refuse "are the same file" and broke -xdev walks.
     let bdev = block::lookup_dev_node(device.as_bytes())
         .map(block::dev_rdev).filter(|&d| d != 0).or(dev);
+    fuse_pc_clear();
     let mut m = MOUNTS.lock();
     let slot = match m.iter().position(|e| !e.in_use) {
         Some(i) => Some(i),
@@ -3317,6 +3335,7 @@ pub fn list_mounts() -> alloc::vec::Vec<MountEntry> {
 
 /// Unregister a mounted filesystem at `prefix` (e.g. "/mnt").
 pub fn unregister_mount(prefix: &str) -> bool {
+    fuse_pc_clear();
     let mut m = MOUNTS.lock();
     if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) {
         fscore::fast::detach(slot.port);
@@ -16005,6 +16024,7 @@ fn fs_range_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<Message
     };
     if matches!(cmd, GETFLAGS | SETFLAGS | FIEMAP) {
         return match kind {
+            VnodeKind::MountedFile { port, .. } if fuse_port(port) && !fuse_ioctl_arg_ok(cmd, arg) => Some(err_reply(-14)),
             VnodeKind::MountedFile { port, file_id } => {
                 let mut proxy = Message::empty();
                 proxy.tag = VFS_IOCTL;
@@ -16117,8 +16137,9 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
 
     // A FUSE file: every other command is the daemon's (FUSE_IOCTL; ENOTTY when it has none).
     if let VnodeKind::MountedFile { port, file_id } = tbl.fds[fd].kind {
-        if fuse_port(port) && cmd != FIONREAD {
+        if fuse_port(port) && cmd != FIONREAD && cmd != 0x5450 && cmd != 0x5451 {
             drop(tbls);
+            if !fuse_ioctl_arg_ok(cmd, arg) { return err_reply(-14); }
             let mut proxy = Message::empty();
             proxy.tag = VFS_IOCTL;
             proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());

@@ -166,7 +166,7 @@ impl Serve {
                 let (ino_i, dir_i, fh_i, _, fl_i) = self.file_info(a(0)).ok_or(Wr::E(EBADF))?;
                 let (ino_o, dir_o, fh_o, _, fl_o) = self.file_info(a(2)).ok_or(Wr::E(EBADF))?;
                 if dir_i || dir_o { return Err(Wr::E(EISDIR)); }
-                if fl_i & 3 == 1 || fl_o & O_ACCMODE_ == 0 { return Err(Wr::E(EBADF)); }
+                if fl_i & 3 == 1 || fl_o & O_ACCMODE_ == 0 || fl_o & 0o2000 != 0 { return Err(Wr::E(EBADF)); }
                 self.kill_priv_g(host, ino_o, c, cx, ModGate::Write { append: false, pos: a(3) })?;
                 let r = self.fs.copy_file_range(Ino(ino_i), fh_i, a(1), Ino(ino_o), fh_o, a(3), a(4), cx);
                 self.drop_inode(ino_o);

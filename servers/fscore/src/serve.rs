@@ -1146,8 +1146,9 @@ impl Serve {
             VFS_POLL => {
                 // The VFS asks a remote filesystem (FUSE) for the readiness of open file a(0): (revents, edge seq).
                 let Some((ino, _dir, fh, ..)) = self.file_info(a(0)) else { return er(EBADF) };
+                let seq = self.fs.poll_seq(); // before the probe: a notify in between must read as newer than this answer
                 match self.fs.poll(Ino(ino), fh, 0x1 | 0x4 | 0x2 | 0x40 | 0x100) {
-                    Ok(ev) => { let mut m = reply(ev as i64); m.data[8..16].copy_from_slice(&self.fs.poll_seq().to_le_bytes()); m }
+                    Ok(ev) => { let mut m = reply(ev as i64); m.data[8..16].copy_from_slice(&seq.to_le_bytes()); m }
                     Err(e) => er(e),
                 }
             }

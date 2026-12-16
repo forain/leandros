@@ -14713,7 +14713,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     let is_drm = ioctl_type == 0x64;
 
     // A file of a FUSE mount: the command is the daemon's (restricted FUSE_IOCTL; ENOTTY when it has none).
-    if !is_evdev && !is_drm && fd < net_server::SOCK_FD_BASE && cmd != 0x541B {
+    if !is_evdev && !is_drm && fd < net_server::SOCK_FD_BASE && cmd != 0x541B && cmd != 0x5450 && cmd != 0x5451 {
         if let Some(vfs::VnodeKind::MountedFile { port, .. }) = vfs::vfs_get_node_kind(pid, fd) {
             if vfs::fuse_port(port) {
                 let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);

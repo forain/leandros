@@ -347,7 +347,7 @@ impl FuseFs {
         let (id, off, sz) = (u64_at(p, 0), u64_at(p, 8), u32_at(p, 16) as usize);
         let data = &p[24..];
         let sz = sz.min(data.len());
-        if sz == 0 || off.checked_add(sz as u64).is_none() || !self.st.lock().nodes.contains_key(&id) { return; }
+        if sz == 0 || off.checked_add(sz as u64).map_or(true, |e| e > i64::MAX as u64) || !self.st.lock().nodes.contains_key(&id) { return; }
         let ino = Ino(id);
         let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, id)) else { return };
         if self.st.lock().nodes.get(&id).map(|n| n.kind) != Some(S_IFREG) { return; }

@@ -216,7 +216,7 @@ pub unsafe fn phase6() {
         verdict(b"fuse6_poll_blocks_until_notify", r1 == 1 && ev & 1 != 0 && dt >= 250 && dt < 3000);
         let mut st = 0i32; wait4(cp, &mut st, 0, core::ptr::null_mut());
         let s = stats6();
-        verdict(b"fuse6_poll_asks_for_notify", s[2] & 1 == 1 && s[7] >= 2);
+        verdict(b"fuse6_poll_asks_for_notify", s[2] & 1 == 1 && s[7] >= 2 && s[7] <= 4); // few POLL requests over the block: no self-wake spin
         let (r2, _) = poll_in(p, 0);
         verdict(b"fuse6_poll_ready_after", r2 == 1);
         close(p);
@@ -229,6 +229,10 @@ pub unsafe fn phase6() {
         let mut buf = [1u8, 2, 3, 4, 5, 6, 7, 8];
         let r = syscall3(nr6::IOCTL, i as usize, cmd, buf.as_mut_ptr() as usize);
         verdict(b"fuse6_ioctl_roundtrip", r == 42 && buf == [2, 3, 4, 5, 6, 7, 8, 9] && stats6()[3] == 1);
+        // A kernel address as the argument buffer: EFAULT before the daemon is asked, and the kernel is still here.
+        let rk = syscall3(nr6::IOCTL, i as usize, cmd, 0xffff_8000_0000_0000usize);
+        let rk2 = syscall3(nr6::IOCTL, i as usize, cmd, 0xffff_ffff_8000_0000usize);
+        verdict(b"fuse6_ioctl_kernel_addr_efault", rk == -14 && rk2 == -14 && stats6()[3] == 1);
         close(i);
         let n = open6(b"n", O_RDWR);
         let r1 = syscall3(nr6::IOCTL, n as usize, cmd, buf.as_mut_ptr() as usize);
