@@ -209,6 +209,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     if procfs_server::mount() != 0 { serial_print_str("[procfs] mount failed\n"); }
     // sysfs: the synthetic tree (fscore::synth) at /sys, replacing the staged-on-disk skeleton.
     {
+        sysfs_server::kern::TEST_ATTR.store(crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|w| w == "sysfs.test=1")), core::sync::atomic::Ordering::Relaxed);
         let r = sysfs_server::mount(cfg!(feature = "rpi5"));
         if r != 0 { serial_print_str("[sysfs] mount failed\n"); }
     }

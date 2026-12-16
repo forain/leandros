@@ -1829,6 +1829,8 @@ def main(argv):
         cmdline = "drm.vrrsim=1"
     if "drmfmts" in suites and cmdline is None:
         cmdline = "drm.testfmts=1"
+    if "sysfs" in suites and "sysfs.test" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "sysfs.test=1") if x)
     if "cdev" in suites and cmdline is None:
         cmdline = "cdev.selftest=1"
     if "i915fake" in suites and cmdline is None:
