@@ -1189,6 +1189,7 @@ def save_evidence(out, idx, cmd, r, snap, arch, shared_vm):
 
 
 _LAST_HOST = {"name": None}
+_OWN_OUT = [None]   # this runtests' private output dir (tests-<tag>); set in main
 
 
 def reap_leaked_qemu(paths, label):
@@ -1196,9 +1197,15 @@ def reap_leaked_qemu(paths, label):
     (a host test killed by its timeout leaves its VM holding the image's write lock,
     and every later test booting that image fails with 'Failed to get "write" lock').
     Only processes whose cmdline contains one of `paths` are touched. TERM, KILL after 5 s."""
-    paths = [p for p in paths if p]
+    roots = [os.path.realpath(r) + os.sep for r in (_OWN_OUT[0], driver.REPO_ROOT) if r]
+    # only absolute paths under this run's own output dir or a private .hsimg-* clone dir
+    paths = [p for p in paths if p and os.path.isabs(p) and (
+        os.path.realpath(p).startswith(roots[0] if _OWN_OUT[0] else "\0") or
+        (os.path.realpath(p).startswith(roots[-1]) and "/.hsimg-" in p))]
     if not paths:
         return []
+    pats = [re.compile(re.escape(p) + r"(?=[, ]|$)") for p in paths]
+    uid = os.getuid()
     me = os.getpid()
     hit = []
     for d in glob.glob("/proc/[0-9]*"):
@@ -1207,10 +1214,13 @@ def reap_leaked_qemu(paths, label):
             if pid == me:
                 continue
             with open(d + "/cmdline", "rb") as f:
-                cl = f.read().replace(b"\0", b" ").decode(errors="replace")
-        except (OSError, ValueError):
+                cl = f.read().replace(b"\0", b" ").decode(errors="replace").rstrip()
+            with open(d + "/status") as f:
+                if int(re.search(r"^Uid:\s+(\d+)", f.read(), re.M).group(1)) != uid:
+                    continue
+        except (OSError, ValueError, AttributeError):
             continue
-        if "qemu-system" in cl and any(p in cl for p in paths):
+        if "qemu-system" in cl and any(rx.search(cl) for rx in pats):
             hit.append(pid)
     for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
         left = []
@@ -1273,7 +1283,7 @@ def host_run(c, timeout, arch=None, scale=1.0):
             raise subprocess.TimeoutExpired(argv, timeout, output=part)
         finally:
             if own:
-                reap_leaked_qemu(held + [priv], c)
+                reap_leaked_qemu(held, c)
         r = subprocess.CompletedProcess(argv, pr.returncode, out, "")
         st = "skip" if SKIP_ALLOWED and script in HOST_NEEDS_GL and r.returncode == 0 and re.search(r"^\S+: SKIP \(", out, re.M) else "ok"
         # A podman suite with no OCI image in the build (no LEANDROS_IMAGE_ARCHIVE) is a
@@ -1851,6 +1861,7 @@ def main(argv):
     timeout = base_timeout * scale
     out = os.path.join(os.environ.get("FFSESSION_OUT", "/tmp/ffsession"), f"tests-{tag}")
     os.makedirs(out, exist_ok=True)
+    _OWN_OUT[0] = out
     if shards > 1 and len(cmds) > 1:
         print(f"runtests: arch={arch} accel={accel} gpu={gpu} scale={scale} "
               f"timeout={timeout:.0f}s repeat={repeat} shards={shards} out={out}", flush=True)
