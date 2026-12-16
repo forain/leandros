@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """appstreamtest.py -- libflatpak's appstream refresh in the guest (lane appstream).
 
-Against the ALREADY-RUNNING guest (serial shell, root): `apk add flatpak ostree` (needs network, like
+Against the ALREADY-RUNNING guest (serial shell, root): `apk add flatpak ostree` only when the image lacks them (the port ships both; a live apk add upgrades libxml2/xz under the port libs) (like
 pk-test), build a local archive ostree repo with an `appstream2/<arch>` branch (one component),
 `flatpak build-update-repo` it (summary + appstream branch), add it as a --user file:// remote and run
 `flatpak --user update --appstream -v`. Pass = rc 0, the `active` symlink and the extracted
@@ -18,7 +18,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import driver  # noqa: E402
 
-GUEST = 'A=$(uname -m)\napk add flatpak ostree > /dev/null 2>&1\nR=/tmp/lrepo\nrm -rf $R $R-src\nmkdir -p $R-src/icons\ncat > $R-src/appstream.xml <<XML\n<?xml version="1.0" encoding="UTF-8"?>\n<components version="0.16" origin="lrepo"><component type="desktop-application"><id>org.example.Local</id><name>Local App</name><summary>local appstream test</summary></component></components>\nXML\nostree init --repo=$R --mode=archive\nostree commit --repo=$R --branch=appstream2/$A --tree=dir=$R-src -s appstream\nflatpak build-update-repo $R\nchmod -R a+rX $R\nsu leandro -c "flatpak --user remote-add --if-not-exists --no-gpg-verify lrepo file://$R; flatpak --user update --appstream -v lrepo; echo UPDATE_RC=\\$?"\nls -l /home/leandro/.local/share/flatpak/appstream/lrepo/$A/active/\ntest -f /home/leandro/.local/share/flatpak/appstream/lrepo/$A/active/appstream.xml.gz && echo APPSTREAM_XML_OK || echo APPSTREAM_XML_MISSING\necho APPSTREAM_DONE\n'
+GUEST = 'A=$(uname -m)\ncommand -v flatpak >/dev/null && command -v ostree >/dev/null || apk add flatpak ostree > /dev/null 2>&1\nR=/tmp/lrepo\nrm -rf $R $R-src\nmkdir -p $R-src/icons\ncat > $R-src/appstream.xml <<XML\n<?xml version="1.0" encoding="UTF-8"?>\n<components version="0.16" origin="lrepo"><component type="desktop-application"><id>org.example.Local</id><name>Local App</name><summary>local appstream test</summary></component></components>\nXML\nostree init --repo=$R --mode=archive\nostree commit --repo=$R --branch=appstream2/$A --tree=dir=$R-src -s appstream\nflatpak build-update-repo $R\nchmod -R a+rX $R\nsu leandro -c "flatpak --user remote-add --if-not-exists --no-gpg-verify lrepo file://$R; flatpak --user update --appstream -v lrepo; echo UPDATE_RC=\\$?"\nls -l /home/leandro/.local/share/flatpak/appstream/lrepo/$A/active/\ntest -f /home/leandro/.local/share/flatpak/appstream/lrepo/$A/active/appstream.xml.gz && echo APPSTREAM_XML_OK || echo APPSTREAM_XML_MISSING\necho APPSTREAM_DONE\n'
 
 
 def main():
