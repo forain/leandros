@@ -126,7 +126,7 @@ All are read once, from the kernel command line (`/proc/cmdline`, the stick's `l
 | `f2fs.ssr=0` | on | the pre-f2fsgc allocator: a dirty segment is never reused (`f2fsgctest.py --cmdline f2fs.ssr=0` must fail with `ENOSPC`) |
 | `fscore.fs=` | all on | `none` or `-f2fs`, `-xfs`, `-fuse` keeps that filesystem on its previous server path ([fscore.md](fscore.md#kernel-command-line-knobs)) |
 | `fscore.pcache=` | `1` | per-CPU path cache: `0` off, `verify` compares every hit with a fresh walk |
-| `devtmpfs.memfs=`, `tmpfs.memfs=`, `procfs.synth=` | `1` | `0` restores the previous VFS-served `/dev`, tmpfs, `/proc` arms |
+| `tmpfs.memfs=`, `procfs.synth=` | `1` | `0` restores the previous VFS-served tmpfs, `/proc` arms |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, `recover`, `8` | see [xfs](#xfs) |
 | `pcache=0` | on | no page cache for `read(2)`; mappings cache only for their lifetime. See [memory.md](../kernel/memory.md#the-unified-page-cache) |
 | `pcache.max_mb=N` | half of RAM | page-cache cap |
@@ -158,7 +158,7 @@ Since December 2026 f2fs requests are answered by the generic [fscore](fscore.md
 
 ## /dev on memfs
 
-`/dev` is a devtmpfs: one memfs instance mounted at `/dev` at boot, whose device nodes are created and removed by the kernel as devices register (`devtmpfs.memfs=1`, default; `0` restores the VFS-served `/dev`; boot prints `[INIT] devtmpfs on memfs`). Nodes carry Linux's default names and modes, a user's `chmod`/`mknod`/`mkdir`/`unlink` persist, `/dev/stdin|stdout|stderr|fd|core` are symlinks, `pts`, `shm` and `mqueue` stay VFS-served. Devices are found by number in one table ([`cdev.rs`](../../servers/vfs/src/cdev.rs)): built-in, port-backed, and *pending* entries whose driver module loads on first open. Open and stat of `/dev` nodes are within 1.0 to 1.2 times of the old path (stat is faster). Loop devices and their partitions use their own major with partition minors.
+`/dev` is a devtmpfs: one memfs instance mounted at `/dev` at boot, whose device nodes are created and removed by the kernel as devices register (boot prints `[INIT] devtmpfs on memfs`). Nodes carry Linux's default names and modes, a user's `chmod`/`mknod`/`mkdir`/`unlink` persist, `/dev/stdin|stdout|stderr|fd|core` are symlinks, `pts`, `shm` and `mqueue` stay VFS-served. Devices are found by number in one table ([`cdev.rs`](../../servers/vfs/src/cdev.rs)): built-in, port-backed, and *pending* entries whose driver module loads on first open. Open and stat of `/dev` nodes are within 1.0 to 1.2 times of the old path (stat is faster). Loop devices and their partitions use their own major with partition minors.
 
 ## Extended attributes and POSIX ACLs
 
