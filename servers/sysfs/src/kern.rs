@@ -95,6 +95,17 @@ pub fn build(s: &Arc<Synth>) {
         Ok(d.len())
     });
     let _ = s.add_path("kernel/uevent_helper", Spec::attr_rw(show, store));
+    // Test-only attribute (mnttest sysfspoll): a write bumps the counter and `notify`s the node, like sysfs_notify().
+    let sh: Show = Arc::new(|o: &mut Vec<u8>| o.extend_from_slice(format!("{}\n", NOTIFY_TEST.load(core::sync::atomic::Ordering::Relaxed)).as_bytes()));
+    let me = s.clone();
+    let st: fscore::synth::Store = Arc::new(move |d: &[u8], _cx: &fscore::Cx| {
+        NOTIFY_TEST.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if let Some(ino) = me.resolve("kernel/notify_test") { me.notify(ino); }
+        Ok(d.len())
+    });
+    let _ = s.add_path("kernel/notify_test", Spec::attr_rw(sh, st));
 }
+
+static NOTIFY_TEST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 static HELPER: spin::Mutex<Vec<u8>> = spin::Mutex::new(Vec::new());

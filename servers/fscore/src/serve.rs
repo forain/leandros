@@ -1720,4 +1720,21 @@ pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
 }
 /// Is `port` a served mount that takes the direct (message-free) calls?
 pub fn port_direct(port: u32) -> bool { SERVES.read().iter().find(|e| e.0 == port).map_or(false, |e| e.1.is_direct()) }
+/// The one mount whose files report readiness through `Serve::poll_file` (sysfs); 0 = none. Every other mounted file stays
+/// "always ready" in the VFS poll probe, which only compares its port with this number.
+static POLL_PORT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub fn set_poll_port(port: u32) { POLL_PORT.store(port, Relaxed); }
+#[inline] pub fn poll_port() -> u32 { POLL_PORT.load(Relaxed) }
+
+impl Serve {
+    /// Readiness of open file `fid` (revents, wake index, change seq); None when the filesystem has no poll source for it.
+    pub fn poll_file(&self, fid: u64) -> Option<(u32, u32, u64)> {
+        let (ino, dir, fh, ..) = self.file_info(fid)?;
+        if dir { return None; }
+        let (idx, seq) = self.fs.poll_info(Ino(ino), fh)?;
+        let ev = self.fs.poll(Ino(ino), fh, crate::proto::POLLIN | crate::proto::POLLOUT).ok()?;
+        Some((ev, idx, seq))
+    }
+}
+
 pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.read().iter().find(|e| e.0 == port).map(|e| e.1.clone()) }

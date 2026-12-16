@@ -972,7 +972,7 @@ SUITES = {
     "uvc": ["/bin/camtest --probe", "/bin/camtest 8"],
     # Synthetic sysfs: /sys/class/{drm,input} and the /sys/dev/char node
     # identity libdrm/udev consumers read (lane sysfs).
-    "sysfs": [SYSFS_CHECK, "/bin/mnttest sysfsbind"],
+    "sysfs": [SYSFS_CHECK, "/bin/mnttest sysfsbind", "/bin/mnttest sysfspoll"],
     "systree": [SYSTREE_CHECK, "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug"],
     "syncfile": [SYNCFILE_CHECK],
     "cfgwrite": [CFGWRITE_CHECK],

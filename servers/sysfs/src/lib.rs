@@ -65,12 +65,14 @@ pub fn mount(rpi5: bool) -> isize {
     let mut g = MOUNT.lock();
     if g.is_some() { return 0; }
     let fs = Synth::with_copy("sysfs", copy, copy);
+    fs.set_waker(|ino| sched::wake_poll_key_soon(sched::poll_key(sched::poll_class::SYSFS, ino as u32)));
     tree::build(&fs, rpi5);
     kern::build(&fs);
     let Some(p) = port::create(0) else { return -12 };
     let sv = fscore::serve::Serve::new(fs.clone(), "/sys");
     sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);
     fscore::serve::register(p, sv.clone());
+    fscore::serve::set_poll_port(p);
     port::register_kernel_handler(p, dispatch);
     let (sb, _) = vfs_server::mnt::sb_create("sysfs", None);
     vfs_server::mnt::sb_get(sb);

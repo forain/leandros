@@ -4207,6 +4207,8 @@ pub mod poll_class {
     /// A datagram sender's own wmem budget (`unixdg::snd_key`, indexed by its
     /// ofd): a datagram it queued in some inbox was consumed or dropped.
     pub const UNIX_DGS: u32 = 30;
+    /// A synthetic-fs attribute (sysfs), indexed by its inode number: `Synth::notify` (sysfs_notify) wakes it.
+    pub const SYSFS: u32 = 32;
 }
 
 /// Bumped by every producer whose object's poll tag itself changes (a

@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sched.h>
+#include <poll.h>
+#include <sys/epoll.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <time.h>
@@ -5159,6 +5161,41 @@ static long sysfs_seq(void) {
     close(fd);
     return atol(b);
 }
+/* sysfs_notify: poll() on an attribute fd is woken by the attribute's notify (POLLPRI|POLLERR), re-armed by lseek(0)+read. */
+static long msnow(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+static void sysfspoll_suite(void) {
+    const char *P = "/sys/kernel/notify_test";
+    char b[64];
+    int fd = open(P, O_RDONLY), i;
+    struct pollfd pf;
+    if (fd < 0) { printf("sysfspoll: SKIP (no %s)\n", P); return; }
+    report("sysfspoll_read", read(fd, b, sizeof b) > 0);
+    pf.fd = fd; pf.events = POLLPRI | POLLERR; pf.revents = 0;
+    long t0 = msnow(); int r = poll(&pf, 1, 300); long dt = msnow() - t0;
+    report("sysfspoll_timeout_without_notify", r == 0 && dt >= 250);
+    pid_t c = fork();
+    if (c == 0) { usleep(200000); int w = open(P, O_WRONLY); if (w >= 0) { if (write(w, "1\n", 2) < 0) _exit(1); close(w); } _exit(0); }
+    pf.revents = 0; t0 = msnow(); r = poll(&pf, 1, 3000); dt = msnow() - t0;
+    report("sysfspoll_woken_by_notify", r == 1 && (pf.revents & (POLLPRI | POLLERR)) == (POLLPRI | POLLERR) && dt < 1000);
+    { int st = 0; waitpid(c, &st, 0); }
+    /* Still pending until the reader seeks to 0 and re-reads. */
+    pf.revents = 0; r = poll(&pf, 1, 0);
+    report("sysfspoll_stays_pending", r == 1 && (pf.revents & POLLPRI));
+    lseek(fd, 0, SEEK_SET); i = read(fd, b, sizeof b - 1);
+    report("sysfspoll_reread_value", i > 0 && (b[i] = 0, atoi(b) >= 1));
+    pf.revents = 0; r = poll(&pf, 1, 100);
+    report("sysfspoll_rearmed_by_reread", r == 0);
+    /* epoll: the same wake. */
+    int ep = epoll_create1(0); struct epoll_event ev = { .events = EPOLLPRI | EPOLLERR, .data.fd = fd }, out;
+    report("sysfspoll_epoll_add", ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev) == 0);
+    c = fork();
+    if (c == 0) { usleep(200000); int w = open(P, O_WRONLY); if (w >= 0) { if (write(w, "1\n", 2) < 0) _exit(1); close(w); } _exit(0); }
+    t0 = msnow(); r = epoll_wait(ep, &out, 1, 3000); dt = msnow() - t0;
+    report("sysfspoll_epoll_woken", r == 1 && dt < 1000);
+    { int st = 0; waitpid(c, &st, 0); }
+    close(ep); close(fd);
+}
+
 static void sysfshotplug_suite(void) {
     struct { unsigned short bus, vendor, product, version; char name[80]; unsigned ff; } su;
     int ufd = open("/dev/uinput", O_RDWR), i, n0, n1, n2 = -1;
@@ -5189,6 +5226,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "nscd")) { nscd_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "nsrun")) { nsrun_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "sysfshotplug")) { sysfshotplug_suite(); return fails ? 1 : 0; }
+    if (argc > 1 && !strcmp(argv[1], "sysfspoll")) { sysfspoll_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "sysfsmount")) { sysfsmount_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "sysfsbind")) { sysfsbind_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "filebind")) { filebind_suite(); return fails ? 1 : 0; }
