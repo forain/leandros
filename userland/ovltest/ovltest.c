@@ -625,7 +625,7 @@ static void group_S(const char *tag)
     char c[NAME_N], p[256], q[256], b[64];
     OPQ = UX ? "user.overlay.opaque" : "trusted.overlay.opaque";
     const char *t = UX ? "ux" : "tx";
-    int tmpl = !strcmp(tag, "tmproot");   /* a legacy-tmpfs layer has no redirect target: a shared write is ENODEV */
+    int tmpl = !strcmp(tag, "tmproot") || getenv("OVL_MODULE");   /* OVL_MODULE (set by ovlmodtest.py, overlay =m): no redirect target either; */ /* a legacy-tmpfs layer has no redirect target: a shared write is ENODEV */
 #define T(what, expr) do { snprintf(c, sizeof c, "%s_S%s_%s", tag, t, what); errno = 0; check(c, (expr)); } while (0)
     build_rw_tree();
     T("mount", rw_mount(0) == 0);
