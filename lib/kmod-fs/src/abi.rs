@@ -221,6 +221,16 @@ kfs_ops! {
     lookup2: fn(usize, u64, *const u8, usize, *const Cx, *mut Entry, *mut KNegTtl) -> i32;
     /// The kernel's `Serve` of this superblock exists: the `kapi_serve_*` callbacks now take `sb`.
     serve_bound: fn(usize);
+
+    // ---- ABI v4: calls through an open handle, copy_file_range, poll edge (lane fusegaps) ----
+    /// (sb, ino, fh, sa, cx, attr out) -> 0 or -errno: `setattr` through open handle `fh` (ftruncate).
+    setattr_fh: fn(usize, u64, u64, *const SetAttr, *const Cx, *mut Attr) -> i32;
+    /// (sb, ino, fh, attr out, ttl ns out) -> 0 or -errno: `getattr_ttl` through open handle `fh` (fstat).
+    getattr_fh: fn(usize, u64, u64, *mut Attr, *mut u64) -> i32;
+    /// (sb, src ino, src fh, src off, dst ino, dst fh, dst off, len, cx) -> bytes or -errno.
+    copy_file_range: fn(usize, u64, u64, u64, u64, u64, u64, u64, *const Cx) -> i64;
+    /// (sb) -> the edge counter of the readiness `poll` reports.
+    poll_seq: fn(usize) -> u64;
 }
 
 /// `create_open` answer: `has_open` says whether the filesystem opened the file as part of the create.
@@ -407,6 +417,8 @@ pub mod sys_fsk {
         pub fn kapi_copy_raw(dst: *mut u8, src: *const u8, len: usize) -> usize;
         /// Wake every poller (`sched::wake_poll`).
         pub fn kapi_poll_wake();
+        /// Wake the pollers whose interest names poll object (class, index) (`sched::wake_poll_tagged(poll_tag(..))`).
+        pub fn kapi_poll_wake_class(class: u32, index: u32);
         /// `block_on_poll_*`: prepare (deadline in `kapi_monotonic_ns` units, 0 = none), then commit
         /// (sleep until woken or the deadline) or cancel. Only from a thread that may sleep.
         pub fn kapi_poll_prepare_until(deadline_ns: u64);

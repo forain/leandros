@@ -77,6 +77,10 @@ pub trait InodeOps {
         match self.lookup(dir, name, cx) { Ok(e) => Ok(Lookup::Pos(e)), Err(e) if e == ENOENT => Ok(Lookup::Neg(None)), Err(e) => Err(e) }
     }
     fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr>;
+    /// `setattr` called through open handle `fh` (ftruncate): remote filesystems pass the handle (FUSE FATTR_FH). Default: `setattr`.
+    fn setattr_fh(&self, ino: Ino, _fh: Fh, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.setattr(ino, sa, cx) }
+    /// `getattr_ttl` called through open handle `fh` (fstat; FUSE GETATTR_FH). Default: `getattr_ttl`.
+    fn getattr_fh(&self, ino: Ino, _fh: Fh) -> R<(Attr, u64)> { self.getattr_ttl(ino) }
     /// `cookie` 0 starts; each `push` carries the cookie to resume after it.
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()>;
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()>;
@@ -126,6 +130,11 @@ pub trait FileOps {
     /// Filesystem-private ioctls only.
     fn ioctl(&self, _ino: Ino, _fh: Fh, _cmd: u32, _arg: &mut IoctlArg) -> R<i64> { Err(ENOTTY) }
     fn poll(&self, _ino: Ino, _fh: Fh, ev: u32) -> R<u32> { Ok(ev & (POLLIN | POLLOUT)) }
+    /// Edge counter of the readiness `poll` reports (remote filesystems bump it on a poll notification). Default 0.
+    fn poll_seq(&self) -> u64 { 0 }
+    /// `copy_file_range(2)` between two open files of this filesystem (FUSE_COPY_FILE_RANGE): bytes copied. EOPNOTSUPP: the
+    /// caller falls back to its read/write loop.
+    fn copy_file_range(&self, _s: Ino, _sfh: Fh, _so: u64, _d: Ino, _dfh: Fh, _doff: u64, _len: u64, _cx: &Cx) -> R<u64> { Err(EOPNOTSUPP) }
     /// NO_CACHE / DIRECT_IO / proc.
     fn read_direct(&self, _ino: Ino, _fh: Fh, _off: u64, _dst: &mut [u8]) -> R<usize> { Err(EOPNOTSUPP) }
     /// Read through an open handle with the caller's credentials (remote filesystems). Default: `read_user`.

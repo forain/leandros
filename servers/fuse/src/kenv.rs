@@ -22,6 +22,7 @@ mod imp {
     #[inline] pub fn monotonic_ns() -> u64 { sched::monotonic_ns() }
     #[inline] pub fn realtime_ns() -> u64 { sched::realtime_ns() }
     #[inline] pub fn wake_poll() { sched::wake_poll() }
+    #[inline] pub fn wake_class(class: u32, index: u32) { sched::wake_poll_tagged(sched::poll_tag(class, index)) }
     #[inline] pub fn has_signal() -> bool { sched::has_deliverable_signal() }
     #[inline] pub fn poll_prepare_until(ns: u64) { sched::block_on_poll_prepare_until(ns) }
     #[inline] pub fn poll_commit() { sched::block_on_poll_commit() }
@@ -88,6 +89,7 @@ mod imp {
     #[inline] pub fn monotonic_ns() -> u64 { unsafe { ks::kapi_monotonic_ns() } }
     #[inline] pub fn realtime_ns() -> u64 { unsafe { ks::kapi_realtime_ns() } }
     #[inline] pub fn wake_poll() { unsafe { k::kapi_poll_wake() } }
+    #[inline] pub fn wake_class(class: u32, index: u32) { unsafe { k::kapi_poll_wake_class(class, index) } }
     #[inline] pub fn has_signal() -> bool { unsafe { k::kapi_has_signal() != 0 } }
     #[inline] pub fn poll_prepare_until(ns: u64) { unsafe { k::kapi_poll_prepare_until(ns) } }
     #[inline] pub fn poll_commit() { unsafe { k::kapi_poll_commit() } }

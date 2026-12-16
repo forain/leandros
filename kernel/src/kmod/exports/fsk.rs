@@ -90,6 +90,8 @@ pub extern "C" fn kapi_kstore_ops() -> *const KStoreOps { &KSTORE_OPS }
 #[no_mangle]
 pub extern "C" fn kapi_copy_raw(dst: *mut u8, src: *const u8, len: usize) -> usize { unsafe { sched::uaccess::copy_raw(dst, src, len) } }
 #[no_mangle]
+pub extern "C" fn kapi_poll_wake_class(class: u32, index: u32) { sched::wake_poll_tagged(sched::poll_tag(class, index)) }
+#[no_mangle]
 pub extern "C" fn kapi_poll_wake() { sched::wake_poll() }
 #[no_mangle]
 pub extern "C" fn kapi_poll_prepare_until(deadline_ns: u64) { sched::block_on_poll_prepare_until(deadline_ns) }

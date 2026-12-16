@@ -144,6 +144,16 @@ extern "C" fn t_create_open(sb: usize, dir: u64, name: *const u8, nlen: usize, m
         *ret = match o { Some((h, f)) => KCreateOpen { fh: h.0, open_flags: f.0, has_open: 1 }, None => KCreateOpen::default() };
     })
 }
+extern "C" fn t_setattr_fh(sb: usize, ino: u64, fh: u64, sa: *const SetAttr, cx: *const Cx, out: *mut Attr) -> i32 {
+    rv(fs(sb).setattr_fh(Ino(ino), Fh(fh), unsafe { &*sa }, unsafe { &*cx }), |a| unsafe { *out = a })
+}
+extern "C" fn t_getattr_fh(sb: usize, ino: u64, fh: u64, out: *mut Attr, ttl: *mut u64) -> i32 {
+    rv(fs(sb).getattr_fh(Ino(ino), Fh(fh)), |(a, t)| unsafe { *out = a; *ttl = t })
+}
+extern "C" fn t_copy_file_range(sb: usize, s: u64, sfh: u64, so: u64, d: u64, dfh: u64, doff: u64, len: u64, cx: *const Cx) -> i64 {
+    match fs(sb).copy_file_range(Ino(s), Fh(sfh), so, Ino(d), Fh(dfh), doff, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
+}
+extern "C" fn t_poll_seq(sb: usize) -> u64 { fs(sb).poll_seq() }
 extern "C" fn t_poll(sb: usize, ino: u64, fh: u64, ev: u32) -> i64 { match fs(sb).poll(Ino(ino), Fh(fh), ev) { Ok(m) => m as i64, Err(e) => -(e.0 as i64) } }
 extern "C" fn t_ioctl(sb: usize, ino: u64, fh: u64, cmd: u32, a: *mut KIoctlArg) -> i64 {
     let k = unsafe { &mut *a };
@@ -196,6 +206,7 @@ pub static OPS: KFsOps = KFsOps {
     create_open: Some(t_create_open), poll: Some(t_poll), ioctl: Some(t_ioctl), seek_data_hole: Some(t_seek_data_hole),
     read_direct: Some(t_read_direct), write_direct: Some(t_write_direct), writepages: Some(t_writepages),
     getattr_ttl: Some(t_getattr_ttl), lookup2: Some(t_lookup2), serve_bound: Some(t_serve_bound),
+    setattr_fh: Some(t_setattr_fh), getattr_fh: Some(t_getattr_fh), copy_file_range: Some(t_copy_file_range), poll_seq: Some(t_poll_seq),
     ..KFsOps::EMPTY
 };
 

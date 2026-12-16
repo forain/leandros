@@ -213,10 +213,13 @@ pub(crate) fn post_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, 
         cn.pending.push_back(build(op, u, nodeid, c, parts));
         cn.seq += 1;
     }
-    kenv::wake_poll();
+    kenv::wake_class(POLL_CLASS, 1);
 }
 
 /// Queue a request that wants a reply; returns its unique id.
+/// Poll class of FUSE (`sched::poll_class::FUSE`): index 0 pollers of FUSE files, index 1 FUSE's own POLL traffic.
+pub const POLL_CLASS: u32 = 31;
+
 pub(crate) fn push(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<u64, i32> { push_g(ci, None, op, nodeid, c, parts) }
 
 pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<u64, i32> {
@@ -230,7 +233,9 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, 
         cn.pending.push_back(build(op, unique, nodeid, c, parts));
         cn.seq += 1;
     }
-    kenv::wake_poll();
+    // FUSE's own traffic wakes the daemon and the waiters (broadcast-mask sleepers), not the pollers of FUSE files: each of
+    // those wakes would make a poller send FUSE_POLL again (a spin). Those are woken by NOTIFY_POLL and by connection death.
+    kenv::wake_class(POLL_CLASS, 1);
     Ok(unique)
 }
 
@@ -273,7 +278,7 @@ pub(crate) fn notify_reply_g(ci: usize, gen: Option<u32>, unique: u64, nodeid: u
         cn.pending.push_back(build(proto::NOTIFY_REPLY, unique, nodeid, &Cr { uid: 0, gid: 0, pid: 0 }, parts));
         cn.seq += 1;
     }
-    kenv::wake_poll();
+    kenv::wake_class(POLL_CLASS, 1);
 }
 
 /// Send a request and park until the daemon answers. `Ok(body)` or `Err(-errno)`.
@@ -363,7 +368,7 @@ pub fn dev_write(open_id: u32, buf: *const u8, count: usize) -> i64 {
     let fsx = cn.fsx.clone();
     drop(g);
     if let Some(f) = fsx { for (code, body) in &notes { f.notify(*code, body); } }
-    if woke { kenv::wake_poll(); }
+    if woke { kenv::wake_class(POLL_CLASS, 1); }
     count as i64
 }
 

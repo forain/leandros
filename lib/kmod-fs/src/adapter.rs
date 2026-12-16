@@ -168,6 +168,16 @@ impl InodeOps for ModFs {
         let mut a = Attr::default();
         match f(self.sb, ino.0, sa, cx, &mut a) { 0 => Ok(a), r => Err(e(r)) }
     }
+    fn setattr_fh(&self, ino: Ino, fh: Fh, sa: &SetAttr, cx: &Cx) -> R<Attr> {
+        let Some(f) = self.ops.setattr_fh else { return self.setattr(ino, sa, cx) };
+        let mut a = Attr::default();
+        match f(self.sb, ino.0, fh.0, sa, cx, &mut a) { 0 => Ok(a), r => Err(e(r)) }
+    }
+    fn getattr_fh(&self, ino: Ino, fh: Fh) -> R<(Attr, u64)> {
+        let Some(f) = self.ops.getattr_fh else { return self.getattr_ttl(ino) };
+        let (mut a, mut t) = (Attr::default(), 0u64);
+        match f(self.sb, ino.0, fh.0, &mut a, &mut t) { 0 => Ok((a, t)), r => Err(e(r)) }
+    }
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let f = self.ops.readdir.ok_or(ENOTDIR)?;
         let mut s: &mut dyn DirSink = sink;
@@ -264,6 +274,11 @@ impl FileOps for ModFs {
         let r = f(self.sb, ino.0, fh.0, cmd, &mut k);
         arg.data.truncate(k.len.min(cap));
         if r >= 0 { Ok(r) } else { Err(Errno((-r) as i32)) }
+    }
+    fn poll_seq(&self) -> u64 { self.ops.poll_seq.map_or(0, |f| f(self.sb)) }
+    fn copy_file_range(&self, s: Ino, sfh: Fh, so: u64, d: Ino, dfh: Fh, doff: u64, len: u64, cx: &Cx) -> R<u64> {
+        let f = self.ops.copy_file_range.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, s.0, sfh.0, so, d.0, dfh.0, doff, len, cx) { r if r >= 0 => Ok(r as u64), r => Err(Errno((-r) as i32)) }
     }
     fn poll(&self, ino: Ino, fh: Fh, ev: u32) -> R<u32> {
         match self.ops.poll {

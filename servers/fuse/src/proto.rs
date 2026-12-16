@@ -34,6 +34,9 @@ pub const OPENDIR: u32 = 27;
 pub const READDIR: u32 = 28;
 pub const RELEASEDIR: u32 = 29;
 pub const FSYNCDIR: u32 = 30;
+pub const IOCTL: u32 = 39;
+pub const POLL: u32 = 40;
+pub const COPY_FILE_RANGE: u32 = 47;
 pub const ACCESS: u32 = 34;
 pub const CREATE: u32 = 35;
 pub const INTERRUPT: u32 = 36;
@@ -65,6 +68,7 @@ pub const WANT_FLAGS: u32 = F_ASYNC_READ | F_ATOMIC_O_TRUNC | F_EXPORT_SUPPORT |
     | F_DO_READDIRPLUS | F_READDIRPLUS_AUTO | F_PARALLEL_DIROPS | F_ABORT_ERROR | F_MAX_PAGES | F_SETXATTR_EXT | F_WRITEBACK_CACHE;
 // Notifications (reply with unique 0; `error` carries the code).
 pub const NOTIFY_INVAL_INODE: i32 = 2;
+pub const NOTIFY_POLL: i32 = 1;
 pub const NOTIFY_STORE: i32 = 4;
 pub const NOTIFY_RETRIEVE: i32 = 5;
 pub const NOTIFY_INVAL_ENTRY: i32 = 3;
