@@ -2274,7 +2274,7 @@ static int ns_kuid0_comm_eacces(void)
     pid_t t = spawn_sleeper(1000, &sg);
     CHECK(t > 0);
     char p[64]; snprintf(p, sizeof p, "/proc/%d/comm", (int)t);
-    CHECK(wr(p, "ok\n") == 0);                                    /* host root can */
+    CHECK(wr(p, "ok\n") == -EINVAL);                             /* host root passes the open; Linux comm_write: other group is EINVAL */
     int tt = (int)t;
     pid_t c = spawn(-1, c_comm_other, &tt, &ng);
     CHECK(c > 0);
