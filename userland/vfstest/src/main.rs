@@ -4642,7 +4642,7 @@ unsafe fn test_pathsem_on(root: &[u8], name: &[u8]) -> bool {
         chk!(b"openat2 size 0", o2(fp, 0, 0, 0, 0), -22);
         chk!(b"openat2 size 8192", o2(fp, 0, 0, 0, 8192), -7);
         chk!(b"openat2 plain", (cl(o2(fp, 0, 0, 0, 24)) >= 0) as isize, 1);
-        chk!(b"openat2 xdev", (cl(o2(fp, 0, 0, 0x01, 24)) >= 0) as isize, 1);
+        chk!(b"openat2 xdev (path crosses a mount)", o2(fp, 0, 0, 0x01, 24), -18);
         chk!(b"openat2 cached", (cl(o2(fp, 0, 0, 0x20, 24)) >= 0) as isize, 1);
         chk!(b"openat2 cached+creat", o2(fp, O_CREAT as u64, 0, 0x20, 24), -22);
         chk!(b"openat2 nosymlinks ls", o2(ps_p(&mut b[2], base, b"/ls"), 0, 0, 0x04, 24), -40);
