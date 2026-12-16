@@ -43,6 +43,9 @@ pub trait FastFs: Sync {
     fn fsync_file(&self, _port: u32, _file_id: u64, _datasync: bool) -> isize { -38 }
     /// Close an open-file slot (callable where sleeping is not allowed).
     fn close(&self, _port: u32, _file_id: u64) {}
+    /// A stacking fs (overlay): the real file behind open-file slot `file_id` for a mapping. None: not stacking
+    /// (map the slot's own inode). `shared`: MAP_SHARED of a writable descriptor.
+    fn real_target(&self, _port: u32, _file_id: u64, _shared: bool) -> Option<Result<Option<crate::stack::RealTarget>, isize>> { None }
     /// Keep inode `ino` alive for a mapping / drop that pin.
     fn pin(&self, _port: u32, _ino: u64) {}
     fn unpin(&self, _port: u32, _ino: u64) {}

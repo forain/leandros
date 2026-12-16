@@ -48,7 +48,7 @@ fn import(token: u64, idx: u32, seen: &mut Vec<(usize, Arc<dyn Fs>)>) -> R<Layer
         Some(n) => nt(c2.0, i, n.as_ptr(), n.len(), 1),
         None => nt(c2.0, i, core::ptr::null(), 0, 0),
     });
-    Ok(Layer { fs, root: Ino(k.root), read: Some(read), port: k.port, notify: Some(notify) })
+    Ok(Layer { fs, root: Ino(k.root), read: Some(read), port: k.port, notify: Some(notify), real: None })
 }
 
 impl FsType for OvlType {

@@ -443,6 +443,9 @@ static void build_rw_tree(void)
     { int fd = open(p, O_WRONLY | O_CREAT, 0644);
       if (fd >= 0) { char blk[4096]; memset(blk, 'A', sizeof blk); pwrite(fd, blk, sizeof blk, 0); memset(blk, 'Z', sizeof blk);
                      pwrite(fd, blk, sizeof blk, 200 * 1024); ftruncate(fd, 300 * 1024); close(fd); } }
+    { static char a8[8192]; memset(a8, 'a', sizeof a8);
+      const char *nm[] = { "L1/sm", "L1/sm2", "L1/sm3", "L1/sm4", "L1/sm5" };
+      for (int i = 0; i < 5; i++) { P(p, sizeof p, nm[i]); int fd = open(p, O_WRONLY | O_CREAT, 0644); if (fd >= 0) { write(fd, a8, sizeof a8); close(fd); } } }
     P(p, sizeof p, "L1/x"); setxattr(p, "user.keep", "kv", 2, 0);
     P(p, sizeof p, "L1/times"); { struct timespec ts[2] = {{1000000, 0}, {2000000, 0}}; utimensat(AT_FDCWD, p, ts, 0); }
 }
@@ -500,7 +503,8 @@ static void group_C(const char *tag)
     P(p, sizeof p, "M/mv");
     { int fd = open(p, O_RDWR); T("mmap_open", fd >= 0);
       if (fd >= 0) { char b[8] = {0}; T("mmap_pwrite", pwrite(fd, "MMAPPED", 7, 0) == 7);
-        char *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0); T("mmap_ok", m != MAP_FAILED);
+        int rofd = open(p, O_RDONLY);   /* (an O_RDWR fd's shared map is mprotect-upgradable: ENODEV on a layer with no redirect) */
+        char *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, rofd, 0); T("mmap_ok", m != MAP_FAILED); if (rofd >= 0) close(rofd);
         if (m != MAP_FAILED) { T("mmap_read_new_data", memcmp(m, "MMAPPED", 7) == 0); munmap(m, 4096); }
         T("mmap_coherent_read", pread(fd, b, 7, 0) == 7 && !memcmp(b, "MMAPPED", 7)); close(fd); }
       T("mmap_lower_intact", rawcontent("L1/mv", "mv-data")); }
@@ -601,10 +605,137 @@ static void group_N(const char *tag)
 #undef T
 }
 
+/* ---- shared writable mmap of overlay files (lane ovlmmap): the mapping maps the REAL layer file ---- */
+static int has_at(const char *rel, off_t off, const char *want)
+{
+    char p[256], b[64]; size_t n = strlen(want); P(p, sizeof p, rel);
+    int fd = open(p, O_RDONLY); if (fd < 0) return 0;
+    ssize_t r = pread(fd, b, n, off); close(fd);
+    return r == (ssize_t)n && !memcmp(b, want, n);
+}
+static long pcnt(const char *name)
+{
+    char buf[2048]; int fd = open("/proc/pcache", O_RDONLY); if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, sizeof buf - 1); close(fd); if (n <= 0) return -1; buf[n] = 0;
+    char *k = strstr(buf, name); return k ? atol(k + strlen(name)) : -1;
+}
+static void group_S(const char *tag)
+{
+    char c[NAME_N], p[256], q[256], b[64];
+    OPQ = UX ? "user.overlay.opaque" : "trusted.overlay.opaque";
+    const char *t = UX ? "ux" : "tx";
+    int tmpl = !strcmp(tag, "tmproot");   /* a legacy-tmpfs layer has no redirect target: a shared write is ENODEV */
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_S%s_%s", tag, t, what); errno = 0; check(c, (expr)); } while (0)
+    build_rw_tree();
+    T("mount", rw_mount(0) == 0);
+    if (tmpl) {
+        P(p, sizeof p, "M/sm"); int fd = open(p, O_RDWR); T("enodev_open", fd >= 0);
+        if (fd >= 0) {
+            char *m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); int e1 = errno;
+            T("enodev_shared_rw", m == MAP_FAILED && e1 == ENODEV);
+            if (m != MAP_FAILED) munmap(m, 8192);
+            m = mmap(NULL, 8192, PROT_READ, MAP_SHARED, fd, 0); int e2 = errno;
+            T("enodev_shared_ro_on_rdwr", m == MAP_FAILED && e2 == ENODEV);   /* mprotect-upgradable: refused too */
+            if (m != MAP_FAILED) munmap(m, 8192);
+            close(fd);
+            fd = open(p, O_RDONLY);
+            m = fd >= 0 ? mmap(NULL, 8192, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+            T("enodev_shared_ro_fallback_ok", m != MAP_FAILED && m[0] == 'a');
+            if (m != MAP_FAILED) munmap(m, 8192);
+            if (fd >= 0) close(fd);
+        }
+        um(); return;
+    }
+    long red0 = pcnt("ovl_map_redirect ");
+    /* 1: store through a shared mapping of an O_RDWR fd; read(2) sees it at once */
+    P(p, sizeof p, "M/sm"); int fd = open(p, O_RDWR); T("smap_open", fd >= 0);
+    char *m = fd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    T("smap_mmap", m != MAP_FAILED);
+    if (m == MAP_FAILED) { if (fd >= 0) close(fd); um(); return; }
+    memcpy(m, "SHARED", 6); memcpy(m + 4096, "PAGE2", 5);
+    T("smap_write_fd", pread(fd, b, 6, 0) == 6 && !memcmp(b, "SHARED", 6) && pread(fd, b, 5, 4096) == 5 && !memcmp(b, "PAGE2", 5));
+    T("smap_write_second_open", has_at("M/sm", 0, "SHARED") && has_at("M/sm", 4096, "PAGE2"));
+    /* 2: the upper path is the same cache */
+    T("smap_upper_path", has_at("U/sm", 0, "SHARED") && has_at("U/sm", 4096, "PAGE2"));
+    { P(q, sizeof q, "U/sm"); int ufd = open(q, O_RDWR); char *um2 = ufd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, ufd, 0) : MAP_FAILED;
+      T("smap_upper_map", um2 != MAP_FAILED && !memcmp(um2, "SHARED", 6));
+      if (um2 != MAP_FAILED) { memcpy(um2 + 100, "UPPERX", 6); T("smap_upper_store_seen", !memcmp(m + 100, "UPPERX", 6)); munmap(um2, 8192); }
+      /* 3: writes reach the mapping */
+      T("smap_pwrite_ovl", pwrite(fd, "WRITTEN", 7, 0) == 7 && !memcmp(m, "WRITTEN", 7));
+      if (ufd >= 0) { T("smap_pwrite_upper", pwrite(ufd, "UPWRIT", 6, 0) == 6 && !memcmp(m, "UPWRIT", 6)); close(ufd); } }
+    memcpy(m, "SHARED", 6);
+    /* 4: msync, remount: persisted, lower intact */
+    { int mr = msync(m, 8192, MS_SYNC); int me = errno; /* msync of a tmpfs-instance mapping is ENOSPC even for a direct mapping (memfs has no write-back): not an overlay property */
+      T("smap_msync", mr == 0 || (!strcmp(tag, "tmpfs") && me == ENOSPC)); }
+    munmap(m, 8192); close(fd);
+    um();
+    T("smap_remount", rw_mount(0) == 0);
+    T("smap_persisted", has_at("M/sm", 0, "SHARED") && has_at("M/sm", 4096, "PAGE2") && has_at("U/sm", 0, "SHARED") && has_at("U/sm", 100, "UPPERX"));
+    T("smap_lower_intact", has_at("L1/sm", 0, "aaaaaaaa") && has_at("L1/sm", 100, "aaaaaa"));
+    T("smap_counter_redirect", red0 >= 0 && pcnt("ovl_map_redirect ") > red0);
+    /* 5: munmap with no msync: write-back through the real fs */
+    P(p, sizeof p, "M/sm5"); fd = open(p, O_RDWR); m = fd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    T("smap_munmap_map", m != MAP_FAILED);
+    if (m != MAP_FAILED) { memcpy(m + 5000, "NOSYNC", 6); munmap(m, 8192); }
+    if (fd >= 0) close(fd);
+    sync(); um();
+    T("smap_munmap_remount", rw_mount(0) == 0);
+    T("smap_munmap_wb", has_at("M/sm5", 5000, "NOSYNC") && has_at("U/sm5", 5000, "NOSYNC"));
+    /* mprotect upgrade: PROT_READ MAP_SHARED on an O_RDWR fd, then PROT_WRITE (the store must land on the real file) */
+    P(p, sizeof p, "M/sm4"); fd = open(p, O_RDWR); m = fd >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    T("smap_upg_map", m != MAP_FAILED && m[0] == 'a');
+    if (m != MAP_FAILED) {
+        T("smap_upg_mprotect", mprotect(m, 4096, PROT_READ | PROT_WRITE) == 0);
+        memcpy(m + 10, "UPGRADE", 7);
+        T("smap_upg_read", pread(fd, b, 7, 10) == 7 && !memcmp(b, "UPGRADE", 7) && has_at("U/sm4", 10, "UPGRADE"));
+        msync(m, 4096, MS_SYNC); munmap(m, 4096);
+    }
+    if (fd >= 0) close(fd);
+    um();
+    T("smap_upg_remount", rw_mount(0) == 0);
+    T("smap_upg_persisted", has_at("M/sm4", 10, "UPGRADE") && has_at("U/sm4", 10, "UPGRADE") && has_at("L1/sm4", 10, "aaaaaaa"));
+    /* 6: RO shared map of a lower file, then a copy-up write: the old mapping keeps the lower frames (Linux) */
+    P(p, sizeof p, "M/sm2"); int rfd = open(p, O_RDONLY);
+    char *rm = rfd >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_SHARED, rfd, 0) : MAP_FAILED;
+    T("smap_ro_map", rm != MAP_FAILED && rm[0] == 'a');
+    { int wfd = open(p, O_RDWR); T("smap_ro_copyup", wfd >= 0 && pwrite(wfd, "NEWDATA", 7, 0) == 7); if (wfd >= 0) close(wfd); }
+    T("smap_ro_old_map_lower", rm != MAP_FAILED && rm[0] == 'a');
+    T("smap_ro_pread_new", rfd >= 0 && pread(rfd, b, 7, 0) == 7 && !memcmp(b, "NEWDATA", 7));
+    T("smap_ro_lower_intact", has_at("L1/sm2", 0, "aaaaaaa"));
+    if (rm != MAP_FAILED) munmap(rm, 4096);
+    if (rfd >= 0) close(rfd);
+    /* 7: an O_RDONLY fd cannot take a writable shared map, nor an mprotect upgrade */
+    P(p, sizeof p, "M/sm3"); rfd = open(p, O_RDONLY);
+    m = rfd >= 0 ? mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, rfd, 0) : MAP_FAILED; int ea = errno;
+    T("smap_wronly_eacces", m == MAP_FAILED && ea == EACCES);
+    m = rfd >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_SHARED, rfd, 0) : MAP_FAILED;
+    if (m != MAP_FAILED) { int mr = mprotect(m, 4096, PROT_READ | PROT_WRITE); int eb = errno; T("smap_mprotect_eacces", mr != 0 && eb == EACCES); munmap(m, 4096); }
+    else T("smap_mprotect_eacces", 0);
+    if (rfd >= 0) close(rfd);
+    /* 11: a private writable map never reaches the file */
+    P(p, sizeof p, "M/sm3"); fd = open(p, O_RDWR);
+    m = fd >= 0 ? mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    T("smap_private_map", m != MAP_FAILED);
+    if (m != MAP_FAILED) { memcpy(m, "PRIV", 4); T("smap_private_iso", pread(fd, b, 4, 0) == 4 && !memcmp(b, "aaaa", 4) && has_at("U/sm3", 0, "aaaa")); munmap(m, 4096); }
+    if (fd >= 0) close(fd);
+    /* 9: read-only overlay (no upper): PROT_READ MAP_SHARED maps the lower; an O_RDWR open is EROFS */
+    um();
+    { char o[600], l1[256]; P(l1, sizeof l1, "L1"); snprintf(o, sizeof o, "lowerdir=%s", l1);
+      T("smap_ro_mount", mount("overlay", MPT, "overlay", 0, o) == 0);
+      P(p, sizeof p, "M/sm3"); rfd = open(p, O_RDONLY);
+      m = rfd >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_SHARED, rfd, 0) : MAP_FAILED;
+      T("smap_romnt_map", m != MAP_FAILED && m[0] == 'a');
+      if (m != MAP_FAILED) munmap(m, 4096);
+      if (rfd >= 0) close(rfd);
+      { int ofd = open(p, O_RDWR); int er = errno; T("smap_romnt_erofs", ofd < 0 && er == EROFS); if (ofd >= 0) close(ofd); }
+      um(); }
+#undef T
+}
+
 static void rw_groups(const char *base, const char *tag)
 {
     snprintf(B, sizeof B, "%s/.ovl2", base);
-    for (UX = 0; UX < 2; UX++) { group_C(tag); group_N(tag); }
+    for (UX = 0; UX < 2; UX++) { group_C(tag); group_N(tag); group_S(tag); }
     char c[256]; rmtree(B);
 }
 

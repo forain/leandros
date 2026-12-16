@@ -170,6 +170,10 @@ pub fn ino_of(port: u32, file_id: u64) -> Option<(SbId, u64)> {
     key_of(sb, ino)?;
     Some((sb, ino))
 }
+/// See `FastFs::real_target`.
+pub fn real_target(port: u32, file_id: u64, shared: bool) -> Option<Result<Option<crate::stack::RealTarget>, isize>> {
+    find(port)?.1.real_target(port, file_id, shared)
+}
 pub fn fault_page(port: u32, ino: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
     match find(port) { Some((_, f)) => f.fault_page(port, ino, dst, len, pos), None => EBADF }
 }

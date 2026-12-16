@@ -30,6 +30,9 @@ pub struct VfsFs {
     t: Mutex<T>,
 }
 
+impl VfsFs { /// The pseudo-pid whose fd table holds this adapter's open files.
+    pub fn pid(&self) -> u32 { self.pid } }
+
 fn en(e: i32) -> Errno { Errno(e) }
 
 fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {

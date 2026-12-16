@@ -262,6 +262,10 @@ pub struct Serve {
     pub stats: Stats,
     /// `FsFeatures::PCREAD`: reads of regular files take the generic page-cache path.
     pcread: bool,
+    /// Inodes a stacking fs redirected a shared mapping of (their mapped stores live under the REAL key): reads of them
+    /// skip this mount's own page cache (`any` is the one relaxed load every other read pays).
+    nocache: Mutex<alloc::collections::BTreeSet<u64>>,
+    nocache_any: core::sync::atomic::AtomicBool,
     /// The mount's port (set by `register`) and its superblock id once bound (`u32::MAX`: not yet);
     /// the page-cache key needs both.
     port: core::sync::atomic::AtomicU32,
@@ -394,7 +398,7 @@ impl Serve {
             lc: (0..LC_CPUS).map(|_| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }).collect::<Vec<_>>().into_boxed_slice(),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
             files: Files::new(), stats: Stats::default(),
-            pcread: info.features.has(FsFeatures::PCREAD),
+            pcread: info.features.has(FsFeatures::PCREAD), nocache: Mutex::new(alloc::collections::BTreeSet::new()), nocache_any: core::sync::atomic::AtomicBool::new(false),
             port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
             owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "kstore")]
@@ -960,6 +964,20 @@ impl Serve {
             None => { self.fs.release(Ino(ino), fh); None }
         }
     }
+    /// A stacking fs: the real file a mapping of open file `fid` must map (see `FileOps::map_target`). A redirected
+    /// shared mapping puts the inode in `nocache` and drops its pages from this mount's own cache, so read(2) keeps
+    /// seeing the mapped stores (they live under the real key).
+    pub fn map_target(&self, fid: u64, shared: bool) -> R<Option<crate::stack::RealTarget>> {
+        let (ino, dir, fh, ..) = self.file_info(fid).ok_or(EBADF)?;
+        if dir { return Err(EBADF); }
+        let t = self.fs.map_target(Ino(ino), fh, shared)?;
+        if shared && t.is_some() {
+            self.nocache.lock().insert(ino);
+            self.nocache_any.store(true, SeqCst);
+            self.fs.invalidate(Ino(ino), 0, 1 << 50);
+        }
+        Ok(t)
+    }
     /// The `OpenFlags` (DIRECT_IO, KEEP_CACHE, ...) the file system answered when open file `fid` was opened.
     pub fn file_oflags(&self, fid: u64) -> u32 {
         self.files.lock(fid).get(fid as usize).and_then(|f| f.as_ref()).map_or(0, |f| f.oflags)
@@ -1036,7 +1054,7 @@ impl Serve {
     /// Positional read of `len` bytes of inode `ino` into `dst` (no descriptor involved).
     pub fn read_at(&self, ino: u64, off: u64, dst: *mut u8, len: usize) -> isize {
         #[cfg(feature = "kstore")]
-        if self.pcread { return self.pc_read(ino, off, dst, len); }
+        if self.pcread && !(self.nocache_any.load(Relaxed) && self.nocache.lock().contains(&ino)) { return self.pc_read(ino, off, dst, len); }
         match self.fs.read_user(Ino(ino), off, dst, len) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
     }
 

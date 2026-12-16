@@ -17,6 +17,14 @@ pub type ReadFn = Arc<dyn Fn(Ino, u64, *mut u8, usize) -> R<usize> + Send + Sync
 /// drops a dentry, `(ino, None)` the cached attributes of an inode.
 pub type NotifyFn = Arc<dyn Fn(u64, Option<&[u8]>) + Send + Sync>;
 
+/// What a mapping of a stacked file really maps: an inode of the fscore mount on `port` (Serve layers).
+#[derive(Clone, Copy, Debug)]
+pub enum RealTarget { Ino { port: u32, ino: u64 } }
+
+/// `(real ino, layer fh or Fh(0))` -> the real file a mapping must map; None = not redirectable through the layer.
+/// The closure resolves everything it needs while the caller still holds the open file (no use-after-close).
+pub type RealFn = Arc<dyn Fn(Ino, crate::types::Fh) -> Option<RealTarget> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Layer {
     pub fs: Arc<dyn Fs>,
@@ -26,10 +34,11 @@ pub struct Layer {
     /// Port of the mount the layer lives on (0 = not a kernel mount, host tests); it is pinned while `pin_port` holds.
     pub port: u32,
     pub notify: Option<NotifyFn>,
+    pub real: Option<RealFn>,
 }
 
 impl Layer {
-    pub fn new(fs: Arc<dyn Fs>, root: Ino) -> Layer { Layer { fs, root, read: None, port: 0, notify: None } }
+    pub fn new(fs: Arc<dyn Fs>, root: Ino) -> Layer { Layer { fs, root, read: None, port: 0, notify: None, real: None } }
     /// Read `len` bytes of `ino` at `off` into kernel-or-user memory `dst`.
     pub fn read_at(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
         match &self.read { Some(f) => f(ino, off, dst, len), None => self.fs.read_user(ino, off, dst, len) }

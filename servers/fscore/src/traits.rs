@@ -109,6 +109,10 @@ pub trait InodeOps {
 }
 
 pub trait FileOps {
+    /// A stacking fs: the real file a mapping of (`ino`, open handle `fh`) must map. `shared`: a MAP_SHARED of a
+    /// writable descriptor. Ok(None): map this fs's own inode (every non-stacking fs, or a read-only/private map
+    /// the layer cannot redirect). Err(ENODEV): a shared writable map that cannot be redirected.
+    fn map_target(&self, _ino: Ino, _fh: Fh, _shared: bool) -> R<Option<crate::stack::RealTarget>> { Ok(None) }
     fn open(&self, _ino: Ino, _flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> { Ok(Default::default()) }
     /// Open of directory `ino` that needs neither the caller's credentials nor a handle (no gate): `Some` skips building the `Cx`.
     /// `None`: take the regular `open`.
