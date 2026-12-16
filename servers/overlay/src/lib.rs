@@ -395,6 +395,14 @@ impl FileOps for OvlFs {
     fn seek_data_hole(&self, ino: Ino, fh: Fh, off: u64, whence: u32, size: u64, cx: &Cx) -> R<u64> {
         match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.seek_data_hole(f.1, f.2, off, whence, size, cx), None => { let _ = ino; Err(EBADF) } }
     }
+    fn map_target(&self, ino: Ino, fh: Fh, shared: bool) -> R<Option<fscore::stack::RealTarget>> {
+        let n = self.node(ino.0)?;
+        let (li, r) = self.top(&n);
+        // The held file's layer handle only when it is on the current top.
+        let lfh = match self.ofile(fh) { Some((l, ri, h)) if l as usize == li && ri == r => h, _ => Fh(0) };
+        let t = self.layers[li].real.as_ref().and_then(|f| f(r, lfh));
+        match t { Some(t) => Ok(Some(t)), None if shared => Err(ENODEV), None => Ok(None) }
+    }
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
         let n = self.node(ino.0)?;
         let (li, r) = self.top(&n);
@@ -439,4 +447,6 @@ impl OvlFs {
 
 impl AddressSpaceOps for OvlFs {
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { self.read_user(ino, off, buf.as_mut_ptr(), buf.len()) }
+    /// Serve calls this when it redirects a shared mapping: drop the overlay-key pages.
+    fn invalidate(&self, ino: Ino, off: u64, len: u64) { self.do_inval(ino.0, off, len); }
 }

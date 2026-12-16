@@ -217,6 +217,15 @@ impl fscore::fast::FastFs for ServeFast {
     fn ino_of(&self, port: u32, file_id: u64) -> Option<u64> {
         match fscore::serve::get(port)?.file(file_id) { Some((ino, false)) => Some(ino), _ => None }
     }
+    fn real_target(&self, port: u32, file_id: u64, shared: bool) -> Option<Result<Option<fscore::stack::RealTarget>, isize>> {
+        let sv = fscore::serve::get(port)?;
+        if sv.info.name != "overlay" { return None; }
+        // `=m` overlay (no `real` ABI yet): a shared write cannot be redirected and must not be silently lost.
+        Some(match sv.map_target(file_id, shared) {
+            Ok(None) if shared => Err(-19),
+            r => r.map_err(|e| e.neg() as isize),
+        })
+    }
     fn fault_page(&self, port: u32, ino: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
         match fscore::serve::get(port) { Some(sv) => sv.read_at(ino, pos, dst, len), None => -9 }
     }

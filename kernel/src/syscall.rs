@@ -3615,8 +3615,24 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     let shared_cached = flags & MAP_SHARED != 0 && acc_rdwr && mm::pagecache::read_cache_enabled();
     if (flags & MAP_SHARED == 0 || prot & PROT_WRITE == 0 || shared_cached) && off % page == 0 && !remote_dio {
         if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
-            if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
-                .and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
+            // A stacking fs (overlay): map the REAL layer file (Linux `ovl_mmap`), so mapped stores reach the real fs's
+            // write-back and every reader of that file. `shared` is MAP_SHARED on an O_RDWR fd, not `prot & PROT_WRITE`
+            // (an mprotect upgrade must land on the real key too). An error is returned, never an eager copy.
+            let mut tgt: Option<(u32, fscore::SbId, u64)> = None;
+            match fscore::fast::real_target(port, file_id as u64, shared_cached) {
+                Some(Ok(Some(fscore::stack::RealTarget::Ino { port: rp, ino }))) => match fscore::fast::sb_of(rp) {
+                    Some(sb) => { vfs::OVL_MAP_REDIRECT.fetch_add(1, core::sync::atomic::Ordering::Relaxed); tgt = Some((rp, sb, ino)); }
+                    None => return -19,
+                },
+                Some(Ok(None)) => { vfs::OVL_MAP_FALLBACK.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
+                Some(Err(e)) => return e,
+                None => {}
+            }
+            let (port, cap_src) = match tgt {
+                Some((rp, sb, ino)) => (rp, Some((sb, ino))),
+                None => (port, fscore::fast::ino_of(port, file_id as u64)),
+            };
+            if let Some(cap) = cap_src.and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
             {
                 // A remote file's mapping keeps a handle of its own: faults read through it and write-back
                 // finds it after the descriptor is closed (Linux keeps the struct file in the VMA).
@@ -10653,7 +10669,21 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
                     continue;
                 }
                 if !a.is_dir() { return Err(-20); }
-                let layer = fscore::stack::Layer { fs: ad.clone() as alloc::sync::Arc<dyn fscore::Fs>, root: ino, read: None, port, notify: None };
+                // A VfsFs layer: the real file is whatever the layer's VFS fd is. Resolved HERE, while the overlay holds that
+                // fd open (an fd 0 / non-fscore file / a legacy tmpfs file is not redirectable).
+                let adc = ad.clone();
+                let real: fscore::stack::RealFn = alloc::sync::Arc::new(move |_i, fh| {
+                    if fh.0 == 0 { return None; }
+                    let pid = adc.pid();
+                    match vfs::vfs_get_node_kind(pid, fh.0 as usize - 1) {
+                        Some(vfs::VnodeKind::MountedFile { port, file_id }) if !fscore::fast::remote(port) => {
+                            let (_, ino) = fscore::fast::ino_of(port, file_id as u64)?;
+                            Some(fscore::stack::RealTarget::Ino { port, ino })
+                        }
+                        _ => None,
+                    }
+                });
+                let layer = fscore::stack::Layer { fs: ad.clone() as alloc::sync::Arc<dyn fscore::Fs>, root: ino, read: None, port, notify: None, real: Some(real) };
                 return Ok((layer, cur));
             }
         };
@@ -10693,7 +10723,11 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
         });
         let sv3 = sv.clone();
         let notify: fscore::stack::NotifyFn = alloc::sync::Arc::new(move |i, n| match n { Some(n) => sv3.inval_entry(i, n), None => sv3.drop_inode(i) });
-        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify) }, bp));
+        // A FUSE layer (remote) keeps its own mapping handle: no redirect.
+        let real: Option<fscore::stack::RealFn> = if fscore::fast::remote(port) { None } else {
+            Some(alloc::sync::Arc::new(move |i, _fh| Some(fscore::stack::RealTarget::Ino { port, ino: i.0 })))
+        };
+        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify), real }, bp));
     }
 }
 

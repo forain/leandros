@@ -8976,6 +8976,9 @@ fn gen_kmod_initrd() -> Option<VnodeKind> {
 /// f2fs no-I/O request reruns / requests that gave up (cumulative), and the
 /// request to drop the clean block cache (`/proc/f2fsdropcache`, test knob).
 /// O_DIRECT counters of the f2fs server (lane odirect): requests, and bytes DMA'd into pinned user pages vs bounced.
+/// Overlay mappings: redirected to the real layer file / an overlay mapping that stayed on the overlay key.
+pub static OVL_MAP_REDIRECT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static OVL_MAP_FALLBACK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_DIO_READS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_DIO_WRITES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_DIO_ZC_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -9076,6 +9079,8 @@ fn gen_pcache() -> Option<VnodeKind> {
     put("cache_lock_acq", mm::pagecache::LOCK_ACQ.load(core::sync::atomic::Ordering::Relaxed));
     put("cache_lock_contended", mm::pagecache::LOCK_CONTENDED.load(core::sync::atomic::Ordering::Relaxed));
     put("uncached_reads", st.bypass);
+    put("ovl_map_redirect", OVL_MAP_REDIRECT.load(core::sync::atomic::Ordering::Relaxed) as usize);
+    put("ovl_map_fallback", OVL_MAP_FALLBACK.load(core::sync::atomic::Ordering::Relaxed) as usize);
     put("free_pages", mm::buddy::free_pages());
     let (low, high) = mm::pagecache::watermarks();
     put("low_watermark_pages", low);

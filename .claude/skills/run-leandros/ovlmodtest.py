@@ -123,7 +123,7 @@ def main():
         check("mount -t overlay autoloads overlay.ko; /proc/filesystems lists overlay", "MNT_RC=0" in o and re.search(r"^overlay Live", o, re.M) is not None and "lowerdata" in o, o.strip()[-300:])
         check("copy-up, create and whiteout work through the module", re.search(r"^up\s*\nnewfile\s*\nlowerdata", o, re.M) is not None and re.search(r"^n\s*$", o, re.M) is not None, o.strip()[-300:])
         check("rmmod is EBUSY while mounted; after umount rmmod works, module gone", re.search(r"EB_RC=[1-9]", o) is not None and "UM_RC=0" in o and re.search(r"RM_RC=0\s*\n0", o) is not None, o.strip()[-260:])
-        o = run("kmodctl load overlay; /bin/ovltest > /tmp/ot.out 2>&1; echo OT_RC=$?; echo PASSES=$(grep -c '^PASS' /tmp/ot.out); grep '^FAIL' /tmp/ot.out; tail -n 3 /tmp/ot.out; echo OT_END", 580)
+        o = run("kmodctl load overlay; OVL_MODULE=1 /bin/ovltest > /tmp/ot.out 2>&1; echo OT_RC=$?; echo PASSES=$(grep -c '^PASS' /tmp/ot.out); grep '^FAIL' /tmp/ot.out; tail -n 3 /tmp/ot.out; echo OT_END", 580)
         mp = re.search(r"PASSES=(\d+)", o)
         check("ovltest: every check passes with OVERLAY_FS=m", "OT_RC=0" in o and mp is not None and int(mp.group(1)) >= 20 and "FAIL " not in o.split("PASSES=", 1)[-1], o.strip()[-300:])
         o = run("kmodctl rmmod overlay; echo OTRM_RC=$?; grep -c '^overlay ' /proc/modules")

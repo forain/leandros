@@ -68,15 +68,19 @@ generic layer adapter (section "Write side" at the end).
   as Linux) are honoured on the read side (lookup, readdir, "does a lower have it", write-side whiteout detection);
   they are never created (whiteouts are chr 0:0). `xino=on`, `metacopy`, `redirect_dir`, `index`, `volatile` semantics
   are not implemented.
-* NOT DONE (open): mapping the REAL layer file's pages (Linux: `ovl_mmap` maps the real file, so a shared mapping made
-  after copy-up is coherent with writes through any path, and a mapping made before copy-up of a lower file does not
-  see later upper writes, which Linux documents as unspecified). Our mmap faults go through the overlay's own page
-  cache (keyed by the overlay inode), which needs the fault path to alias the overlay inode onto the real file's cache
-  key (`fscore::fast` key of the top layer's port/ino); the earlier in-place page patch hook hung and was dropped.
-  Until then: shared writable `mmap` of an overlay file is not supported (a read-only shared mapping sees data written through the
-  overlay: the pages are dropped from the overlay's page cache after each write); a descriptor opened read-only
-  before a copy-up keeps reading the new upper data once the page cache is invalidated (Linux documents this as
-  unspecified).
+* mmap of an overlay file maps the REAL layer file (lane ovlmmap, Linux `ovl_mmap`): `sys_mmap_inner` asks
+  `fscore::fast::real_target` (overlay `FileOps::map_target` -> `Layer.real`) for the real `(port, ino)` of the open file
+  and registers THAT inode in the mmap registry, so faults, `page_mkwrite`, write-back and msync run on the real fs's
+  key: mapped stores are one cache with read(2)/write(2) through the upper path. `shared` = MAP_SHARED on an O_RDWR fd
+  (not `prot & PROT_WRITE`: an `mprotect` upgrade must land on the real key too). The Serve layer's closure returns
+  `Ino{port, ino}` (FUSE layers: none); a VfsFs layer resolves its held VFS fd to `MountedFile` -> `ino_of` inside the
+  closure while the OFile is held. The overlay `Serve` keeps a `nocache` set: an inode with a redirected shared map is
+  read through `read_user` (the real key) instead of the overlay's own `pc_read` copy, and its overlay-key pages are
+  dropped. A shared map with no target (legacy-tmpfs layer, `=m` overlay until the KLayer `real` ABI lands) is ENODEV,
+  never a silent copy; other errors never fall through to the eager private copy. Counters `ovl_map_redirect` /
+  `ovl_map_fallback` in `/proc/pcache`. Known limit (Linux documents the same): a read-only mapping made before a
+  copy-up keeps the LOWER frames and does not see later upper writes. Still open (TODO.md): exec/interp images keep
+  the overlay key, overlay reads still use `PCREAD` (lane 2); the `=m` module has no `real` (lane 3).
 * `VfsFs` layers: chr/blk copy-up goes through `VFS_MKNOD` with the real rdev; the inode numbers of a `VfsFs` layer are
   synthetic (bound to the backing path, moved on rename), so hard links of one file under two names have two inos in
   the lower layer.
