@@ -105,6 +105,24 @@ const SYS_NANOSLEEP: usize = 35;
 /// unlink it while open, sync (a checkpoint is cut with the inode orphaned),
 /// print HELD and keep it open forever. The host test powers the machine off
 /// and expects the next mount to reap the inode.
+#[cfg(target_arch = "aarch64")]
+const SYS_IOCTL: usize = 29;
+#[cfg(target_arch = "x86_64")]
+const SYS_IOCTL: usize = 16;
+
+/// `f2fstest getflags DIR`: FS_IOC_GETFLAGS on DIR itself; must succeed even on a read-only mount.
+pub unsafe fn getflags(dir: &[u8]) -> i32 {
+    let mut db = [0u8; 256];
+    for (i, &c) in dir.iter().enumerate().take(200) { db[i] = c; }
+    let fd = open(db.as_ptr(), 0, 0);
+    if fd < 0 { out(b"FAIL getflags open\n"); return 1; }
+    let mut fl: u32 = 0;
+    let r = leandros_libc::syscall::syscall3(SYS_IOCTL, fd as usize, 0x8008_6601, &mut fl as *mut u32 as usize) as isize;
+    if r != 0 { out(b"FAIL getflags ioctl\n"); return 1; }
+    out(b"GETFLAGS_OK\n");
+    0
+}
+
 pub unsafe fn holdorphan(dir: &[u8]) -> i32 {
     let mut pb = [0u8; 256];
     let p = path(&mut pb, dir, b"ho", None);

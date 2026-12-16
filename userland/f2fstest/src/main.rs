@@ -90,6 +90,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 return stress::stress(dir, n(3, 60), n(4, 8));
             }
             b"mmaporphan" => return orphan::mmaporphan(dir),
+            b"getflags" => return orphan::getflags(dir),
             b"holdorphan" => return orphan::holdorphan(dir),
             b"fsyncdur_write" => return orphan::fsyncdur_write(dir, true),
             b"fsyncdur_bfree" => return orphan::fsyncdur_write(dir, false),

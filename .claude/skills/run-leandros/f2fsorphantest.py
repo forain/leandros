@@ -159,6 +159,8 @@ def main(argv):
     r = run("umount /mnt/op && echo UMOUNT_OK", 120)
     check("ro phase: umount ro", "UMOUNT_OK" in r)
     check("ro phase: mount -o ro again", "MOUNT_OK" in mount("-o ro "))
+    r = run("/bin/f2fstest getflags /mnt/op", 30)
+    check("ro phase: FS_IOC_GETFLAGS works on a ro mount", "GETFLAGS_OK" in r, r.strip()[-160:])
     r = run("mount -o remount,rw /mnt/op && echo RW_OK; dd if=/dev/zero of=/mnt/op/after bs=4096 count=8 && sync && echo W_OK", 120)
     check("ro phase: remount rw + write", "RW_OK" in r and "W_OK" in r, r.strip()[-160:])
     log = dmesg()

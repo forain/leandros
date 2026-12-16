@@ -580,6 +580,30 @@ struct SlotMeta {
     owner: u32,
 }
 
+/// The unsealed set U (lane f2fsr2): a fixed sorted array, so inserting never allocates. A record
+/// binds at most `RF_MAX_NODES` (504) blocks, and U holds at most the old and the new record's.
+struct USet { n: usize, a: Box<[u32]> }
+
+impl USet {
+    const CAP: usize = 1024;
+    fn new() -> Self { USet { n: 0, a: alloc::vec![0u32; Self::CAP].into_boxed_slice() } }
+    #[inline] fn is_empty(&self) -> bool { self.n == 0 }
+    #[inline] fn contains(&self, v: &u32) -> bool { self.a[..self.n].binary_search(v).is_ok() }
+    #[inline] fn clear(&mut self) { self.n = 0; }
+    /// False when the set is full: the value was NOT recorded.
+    fn insert(&mut self, v: u32) -> bool {
+        if let Err(p) = self.a[..self.n].binary_search(&v) {
+            if self.n == Self::CAP { return false; }
+            self.a.copy_within(p..self.n, p + 1);
+            self.a[p] = v;
+            self.n += 1;
+        }
+        true
+    }
+    #[inline] fn has_room(&self, k: usize) -> bool { self.n + k <= Self::CAP }
+}
+const _: () = assert!(2 * durable::RF_MAX_NODES <= USet::CAP);
+
 struct BlockCache {
     meta: alloc::vec::Vec<SlotMeta>,
     chunks: alloc::vec::Vec<Box<[u8]>>,
@@ -599,7 +623,22 @@ struct BlockCache {
     npinned: usize,
     /// Data blocks the last roll-forward record bound that no newer record has sealed (U, lane
     /// f2fs1fl): never written in place by eviction or a checkpoint before that record is durable.
-    unsealed: alloc::collections::BTreeSet<u32>,
+    unsealed: USet,
+    /// The emergency seal for the last record (see `durable::ESeal`); `f2fs.eseal=0` turns it off.
+    eseal: durable::ESeal,
+    eseal_on: bool,
+    /// One spare 1 MiB chunk (taken at mount) for the backstop when the cache cannot grow; refilled
+    /// after the next checkpoint. `f2fs.growfail=1` (tests): growth and the refill always fail.
+    spare: Option<alloc::vec::Vec<u8>>,
+    spare_refill: bool,
+    growfail: bool,
+    /// `f2fs.evictu=K` (tests): the K-th take_slot with a dirty unsealed slot evicts it, then the
+    /// power is cut. `f2fs.evictu_disarm=1`: that eviction finds the emergency seal disarmed.
+    evictu: u32,
+    evictu_n: u32,
+    /// Bumped on every slot reuse (take_slot): a held slot index is stale once it changes.
+    pub(crate) evict_gen: u64,
+    evictu_disarm: bool,
     exhausted: u32,
     /// Most slots the cache may grow to when everything is pinned
     /// (`2 * CACHE_MAX_SLOTS`; `f2fs.cachemax=N` lowers it for tests).
@@ -720,7 +759,16 @@ impl BlockCache {
             tail: NIL,
             ndirty: 0,
             npinned: 0,
-            unsealed: alloc::collections::BTreeSet::new(),
+            unsealed: USet::new(),
+            eseal: durable::ESeal::new(),
+            eseal_on: drivers::nvidia_probe::cmdline_opt("f2fs.eseal").map_or(true, |v| v != 0),
+            spare: None,
+            spare_refill: false,
+            growfail: drivers::nvidia_probe::cmdline_opt("f2fs.growfail").map_or(false, |v| v != 0),
+            evictu: drivers::nvidia_probe::cmdline_opt("f2fs.evictu").unwrap_or(0) as u32,
+            evictu_n: 0,
+            evict_gen: 0,
+            evictu_disarm: drivers::nvidia_probe::cmdline_opt("f2fs.evictu_disarm").map_or(false, |v| v != 0),
             exhausted: 0,
             grow_max: match drivers::nvidia_probe::cmdline_opt("f2fs.cachemax") {
                 Some(n) if n > 0 => (n as usize).clamp(cap, 2 * CACHE_MAX_SLOTS),
@@ -947,6 +995,7 @@ impl BlockCache {
     }
 
     fn hash_remove(&mut self, i: usize) {
+        self.evict_gen = self.evict_gen.wrapping_add(1);
         let b = self.bucket(self.meta[i].blk_no);
         let mut p = self.buckets[b];
         if p == i as u32 {
@@ -1024,12 +1073,42 @@ impl BlockCache {
     /// Add one 1 MiB chunk of never-used slots at the LRU tail. Fallible:
     /// an allocation failure leaves the cache as it was.
     fn grow(&mut self) -> bool {
+        if self.growfail && self.meta.len() >= self.cap { return false; }
         let bytes = CACHE_CHUNK * BLOCK_SIZE;
         let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         if v.try_reserve_exact(bytes).is_err() { return false; }
+        v.resize(bytes, 0);
+        self.grow_with(v)
+    }
+
+    /// Backstop only (R2): grow by the spare chunk taken at mount, past the cap and `grow_max`.
+    /// Asks for a checkpoint and a refill afterwards.
+    fn grow_spare(&mut self) -> bool {
+        if self.growfail { return false; }
+        let Some(v) = self.spare.take() else { return false };
+        if self.meta.try_reserve(CACHE_CHUNK).is_err() || self.chunks.try_reserve(1).is_err() {
+            self.spare = Some(v);
+            return false;
+        }
+        dbg_str("[F2FS] block cache: growing by the emergency spare chunk\n");
+        self.spare_refill = true;
+        self.cp_wanted = true;
+        self.grow_with(v)
+    }
+
+    /// Replace the spare chunk (after a checkpoint); fallible, retried at the next take_slot.
+    fn spare_refill_try(&mut self) {
+        if self.growfail || self.spare.is_some() { if self.spare.is_some() { self.spare_refill = false; } return; }
+        let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        if v.try_reserve_exact(CACHE_CHUNK * BLOCK_SIZE).is_err() { return; }
+        v.resize(CACHE_CHUNK * BLOCK_SIZE, 0);
+        self.spare = Some(v);
+        self.spare_refill = false;
+    }
+
+    fn grow_with(&mut self, v: alloc::vec::Vec<u8>) -> bool {
         if self.meta.try_reserve(CACHE_CHUNK).is_err() { return false; }
         if self.chunks.try_reserve(1).is_err() { return false; }
-        v.resize(bytes, 0);
         self.chunks.push(v.into_boxed_slice());
         self.account_pages();
         for _ in 0..CACHE_CHUNK {
@@ -1081,6 +1160,17 @@ impl BlockCache {
             && BACKSTOP_FORCE_TICK.fetch_add(1, atomic::Ordering::Relaxed) % force == force - 1 {
             return self.backstop_doom();
         }
+        if self.spare_refill { self.spare_refill_try(); }
+        if self.evictu > 0 && !self.unsealed.is_empty() && dev == durable::RFDROP_DEV.load(atomic::Ordering::SeqCst)
+            && (0..self.meta.len()).any(|i| self.meta[i].dirty && !self.meta[i].wb && self.is_unsealed_slot(i)) {
+            self.evictu_n += 1;
+            if self.evictu_n == self.evictu {
+                dbg_str("[F2FS] evictu hit\n");
+                self.probe_abandon();
+                wait_wb_idle();
+                return self.evict_unsealed(dev, true);
+            }
+        }
         let tail_used = self.tail == NIL || self.meta[self.tail as usize].blk_no != NULL_BLK;
         if tail_used && self.meta.len() < self.cap { let _ = self.grow(); }
         if self.tail == NIL && self.meta.len() < self.grow_max && self.grow() {
@@ -1112,7 +1202,7 @@ impl BlockCache {
         // past its cap (the unsealed set is a few hundred blocks at most).
         let data_victim = pick(self, true);
         if data_victim.is_none() && !self.unsealed.is_empty() && pick(self, false).is_none()
-            && self.meta.len() < self.grow_max && self.grow() {
+            && ((self.meta.len() < self.grow_max && self.grow()) || self.grow_spare()) {
             let i = self.tail as usize;
             if self.meta[i].blk_no != NULL_BLK { self.hash_remove(i); self.meta[i].blk_no = NULL_BLK; }
             self.meta[i].uep = 0;
@@ -1136,12 +1226,9 @@ impl BlockCache {
             Some(i) => i,
             None => {
                 wait_wb_idle();
-                // Only unsealed slots are left and the cache cannot grow: the last resort writes
-                // one in place (logged; it can cost the last fsync record after a crash).
-                if !self.unsealed.is_empty() {
-                    dbg_str("[F2FS] block cache exhausted: unsealed block written in place\n");
-                    (0..self.meta.len()).find(|&i| self.meta[i].dirty && !self.meta[i].wb).unwrap_or(0)
-                } else { 0 }
+                // Only unsealed slots are left and the cache cannot grow (R2): seal the last
+                // record first, or stop the writer; never write an unsealed block unsealed.
+                return self.evict_unsealed(dev, false);
             }
         };
         if self.meta[i].dirty && !self.meta[i].udata {
@@ -1150,9 +1237,19 @@ impl BlockCache {
                 dbg_str("[F2FS] block cache exhausted: metadata block written in place (not crash-atomic)\n");
             }
         }
+        self.write_victim(dev, i, "take_slot victim")
+    }
+
+    /// Write slot `i` in place and detach it (the backstop). `site` is for `f2fs.rfaudit`.
+    fn write_victim(&mut self, dev: usize, i: usize, site: &str) -> usize {
         let blk = self.meta[i].blk_no;
+        if durable::rf_audit_on() && self.is_unsealed_slot(i) { durable::rf_audit_hit(site, blk); }
         self.icsum_stamp(dev, i);
-        io_write_block(dev, blk, self.data(i));
+        if !io_write_block(dev, blk, self.data(i)) {
+            // Keep the block dirty (never mark a failed write clean) and stop the mount.
+            io_err_mark_why(dev, "block write-back failed: mount read-only");
+            return usize::MAX;
+        }
         // A later roll-forward record must not outrun this write.
         durable::EVICT_UNFLUSHED.store(true, atomic::Ordering::Release);
         self.set_flags(i, false, false);
@@ -1160,6 +1257,50 @@ impl BlockCache {
         self.meta[i].blk_no = NULL_BLK;
         self.meta[i].uep = 0;
         i
+    }
+
+    /// Only unsealed dirty slots can be written back. Seal the last roll-forward record with the
+    /// preallocated emergency seal, then write the victim in place. Without a seal (disarmed, no
+    /// roll-forward room, or the seal write failed) the mount stops taking writes (I/O-error
+    /// state) and the victim is dropped unwritten: its data was never acknowledged durable by
+    /// anything but the last record, which stays valid. `forced`: the `f2fs.evictu` test hook.
+    fn evict_unsealed(&mut self, dev: usize, forced: bool) -> usize {
+        let victim = (0..self.meta.len())
+            .find(|&i| self.meta[i].dirty && !self.meta[i].wb && (!forced || self.is_unsealed_slot(i)));
+        let Some(i) = victim else {
+            // Write-back finished meanwhile: a clean slot may be free again.
+            if self.tail != NIL {
+                let t = self.tail as usize;
+                if self.meta[t].blk_no != NULL_BLK { self.hash_remove(t); self.meta[t].blk_no = NULL_BLK; }
+                self.meta[t].uep = 0;
+                return t;
+            }
+            io_err_mark_why(dev, "no block can be evicted: mount read-only");
+            return usize::MAX;
+        };
+        if !self.eseal_on {
+            dbg_str("[F2FS] block cache exhausted: unsealed block written in place\n");
+        } else if self.is_unsealed_slot(i) {
+            let armed = self.eseal.armed && !(forced && self.evictu_disarm);
+            // (`take_slot` abandoned the no-I/O probe before calling here, so there is no doom path:
+            // without a seal the mount fail-stops and the victim is dropped unwritten.)
+            if !(armed && durable::eseal_write(dev, &mut self.eseal)) {
+                io_err_mark_why(dev, "unsealed eviction impossible: mount read-only");
+                self.set_flags(i, false, false);
+                self.hash_remove(i);
+                self.meta[i].blk_no = NULL_BLK;
+                self.meta[i].uep = 0;
+                return i;
+            }
+            self.unsealed.clear();
+            self.eseal.armed = false;
+            self.eseal.used = true;
+            durable::RF_SEAL.fetch_add(1, atomic::Ordering::Relaxed);
+            durable::RF_EVICT_SEAL.fetch_add(1, atomic::Ordering::Relaxed);
+        }
+        let r = self.write_victim(dev, i, "take_slot unsealed victim");
+        if forced { durable::crash_kill(dev); }
+        r
     }
 
     /// The backstop would write a metadata block in place: doom the current
@@ -1218,6 +1359,12 @@ impl BlockCache {
             return None;
         }
         let i = self.take_slot(dev);
+        if i == usize::MAX {
+            // No slot (write-back failed or nothing evictable): EIO for this request, never a panic.
+            self.read_failed = true;
+            self.scratch_r.fill(0);
+            return None;
+        }
         if !io_read_block(IO_READ_MISS, dev, blk, self.data_mut(i)) {
             // Never cache a failed read as valid zeros: the request reports
             // EIO, and the device refuses writes from now on (the mount is
@@ -1312,7 +1459,12 @@ impl BlockCache {
             Some(i) => { self.log_slot(i, false); i }
             None => {
                 let i = self.take_slot(dev);
-                if i == usize::MAX { return; }
+                if i == usize::MAX {
+                    // Doomed (probe missed): the request is redone. Otherwise the write cannot be
+                    // taken: report EIO instead of dropping it silently.
+                    if self.probe != PROBE_MISSED { self.read_failed = true; }
+                    return;
+                }
                 self.install(i, blk);
                 self.log_slot(i, true);
                 i
@@ -1930,6 +2082,13 @@ static IO_ERR_DEVS: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 fn io_err_mark(dev: usize) {
     if dev < 32 && IO_ERR_DEVS.fetch_or(1 << dev, atomic::Ordering::Relaxed) & (1 << dev) == 0 {
         dbg_str("[F2FS] device read failed: mount is now read-only (I/O error)\n");
+    }
+}
+fn io_err_mark_why(dev: usize, why: &str) {
+    if dev < 32 && IO_ERR_DEVS.fetch_or(1 << dev, atomic::Ordering::Relaxed) & (1 << dev) == 0 {
+        dbg_str("[F2FS] ");
+        dbg_str(why);
+        dbg_str("\n");
     }
 }
 fn io_err(dev: usize) -> bool { dev < 32 && IO_ERR_DEVS.load(atomic::Ordering::Relaxed) & (1 << dev) != 0 }
@@ -3161,6 +3320,7 @@ fn write_at(port: u32, slot: usize, buf: u64, total: usize, at: WritePos, caller
             act_code(VFS_WRITE);
             ms.cred = vfs_server::cred_of(caller_pid);
             if ms.read_only { return Err(-30); } // EROFS
+            if io_err(ms.dev) { return Err(-5); } // fail-stop: EIO
             if slot >= ms.open_files.len() || !ms.open_files[slot].in_use { return Err(-9); }
             if !ms.open_files[slot].writable { return Err(-13); } // EACCES
             let ino = ms.open_files[slot].inode;
@@ -4726,6 +4886,7 @@ fn flush_checkpoint(ms: &mut MountState) -> bool {
     // A read-only mount has nothing dirty (the switch flushed it) and must
     // not replace its clean-unmount checkpoint with an ordinary one.
     if ms.read_only { return true; }
+    if io_err(ms.dev) { return false; }
     // Nothing changed since the last checkpoint (an fsync after an fsync,
     // the periodic tick): the volume is already committed, and on the PC's
     // stick the checkpoint block alone is a ~0.5 s write (lane fsio).
@@ -4748,6 +4909,7 @@ fn cp_pos(ms: &MountState) -> [u32; 6] {
 /// reports as a clean shutdown. Synchronous, with the lock held: unmount,
 /// remount-ro, shutdown and contexts that may not sleep only.
 fn write_checkpoint(ms: &mut MountState, umount: bool) -> bool {
+    if io_err(ms.dev) && !ms.read_only { return false; }
     act_code(ACT_CHECKPOINT);
     vfs_server::F2FS_CP_TOTAL.fetch_add(1, atomic::Ordering::Relaxed);
     let seq = cp_seq_begin(ms.port);
@@ -5260,6 +5422,7 @@ fn checkpoint_mutex_held(port: u32, need: Option<u64>, why: CpWhy, out: &mut CpO
         let mut mounts = lock_mounts();
         let ms = match mounts.iter_mut().flatten().find(|m| m.port == port) { Some(m) => m, None => return Ok(()) };
         if ms.read_only { return Ok(()); }
+        if io_err(ms.dev) { return Err(()); }
         let seq = cp_seq_begin(port);
         if ms.dirty_writes == 0 && cp_pos(ms) == ms.last_cp_pos && ms.cache.ndirty == 0 {
             // Nothing new since the last checkpoint: committed already.
@@ -5686,12 +5849,15 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
     let mut ino = 0u32;
     let mut path = [0u8; FS_PATH];
     let mut plen = 0usize;
+    let mut dead = false;
     // The checkpoint this call must see completed. No device I/O here.
     let need = {
         let mounts = lock_mounts();
         let next = next_cp_seq(port);
         let mut need = next;
         if let Some(ms) = mounts.iter().flatten().find(|m| m.port == port) {
+            // Fail-stop: after an I/O-error drop an acked write may be gone; never report success.
+            if io_err(ms.dev) && !ms.read_only { dead = true; }
             let fid = file_id as usize;
             if per_file && fid < ms.open_files.len() && ms.open_files[fid].in_use {
                 let f = &ms.open_files[fid];
@@ -5709,6 +5875,7 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
         }
         need
     };
+    if dead { return err_reply(-5); }
     let s = cp_seq(port);
     let mut x = FsSample { pid: caller_pid, ino, path: &path[..plen], full: !per_file, clean: false,
                            lazy: false, ran: false, rf: false, lat: 0, wait: 0, delay: 0 };
@@ -9414,6 +9581,7 @@ fn handle_ioctl(ms: &mut MountState, file_id: u64, cmd: u64, arg: u64, cred: &xa
         FS_IOC_SETFLAGS => {
             let want = match sched::uaccess::read_user::<u32>(arg as usize) { Some(v) => v, None => return err_reply(-14) };
             if ms.read_only { return err_reply(-30); } // EROFS
+            if io_err(ms.dev) { return err_reply(-5); } // fail-stop: EIO
             let (owner, cur) = {
                 let b = ms.cache.read(ms.dev, iblkaddr as u64);
                 (inode_uid(b), r32(b, INO_FLAGS))
@@ -10383,6 +10551,10 @@ fn dispatch_msg(ms: &mut MountState, msg: &Message, caller_pid: u32) -> Message 
     if ms.read_only && is_mutating(msg.tag) {
         return err_reply(-30); // EROFS
     }
+    // Fail-stop (I/O-error state): a block may have been dropped, so nothing may be acknowledged.
+    if io_err(ms.dev) && is_mutating(msg.tag) {
+        return err_reply(-5); // EIO
+    }
     match msg.tag {
         VFS_OPEN       => handle_open(ms, arg(msg,0), arg(msg,1), arg(msg,2), &cred),
         VFS_CLOSE      => handle_close(ms, arg(msg,0)),
@@ -10762,6 +10934,16 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // fields are filled element-wise for the same reason: `BlockCache::new()`
     // alone is a ~16 KB temporary and `[OpenFile::empty(); MAX_OPEN_FILES]`
     // is ~55 KB.
+    // R2: the emergency spare chunk, taken now so the backstop never depends on a late allocation.
+    let spare = {
+        let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        if v.try_reserve_exact(CACHE_CHUNK * BLOCK_SIZE).is_err() {
+            dbg_str("[F2FS] cannot allocate the emergency cache chunk; not mounting\n");
+            return None;
+        }
+        v.resize(CACHE_CHUNK * BLOCK_SIZE, 0);
+        v
+    };
     let mut uninit: Box<core::mem::MaybeUninit<MountState>> = Box::new_uninit();
     let state: Box<MountState> = unsafe {
         let p = uninit.as_mut_ptr();
@@ -10795,6 +10977,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).open_files).write(alloc::vec::Vec::new());
         core::ptr::addr_of_mut!((*p).open_paths).write(alloc::vec::Vec::new());
         core::ptr::addr_of_mut!((*p).cache).write(BlockCache::new(cache_cap()));
+        (*p).cache.spare = Some(spare);
         (*p).cache.dev_blocks = sb.block_count;
         if sb.feat & SB_FEAT_INODE_CHKSUM != 0 { (*p).cache.icsum = Some((sb.icsum_seed, sb.nat_blkaddr)); }
         // The emergency checkpoint's index arrays (never allocated later).
