@@ -65,6 +65,9 @@ def main():
         mt = re.search(r"^cpu +(\d+) +\d+ +\d+ +\d+ +\d+ +\d+ +\d+ +(\d+)", st, re.M)
         check(f"gen{gen} /proc/stat steal column", mt is not None, (mt.group(2) if mt else st.strip()[-60:]))
         lg = log_from(m)
+        pv = re.search(r"\[KEXEC\] pv disarmed cpus=0x([0-9a-fA-F]+) of 0x([0-9a-fA-F]+)", lg)
+        check(f"gen{gen - 1} disarmed every CPU before the jump", pv is not None and int(pv.group(1), 16) == int(pv.group(2), 16)
+              and bin(int(pv.group(2), 16)).count("1") >= 2, pv.group(0) if pv else "no line")
         check(f"gen{gen} no panic/fault", "panic" not in lg.lower() and "[NMI]" not in lg)
     print("RESULT:", "PASS" if not fails else "FAIL " + ", ".join(fails))
     return 1 if fails else 0

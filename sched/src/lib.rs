@@ -6175,7 +6175,10 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
 
 /// CPU nanoseconds consumed by one task (`Task::cpu_ns`), 0 if unknown.
 pub fn thread_cpu_ns(pid: Pid) -> u64 {
-    let slot = match RUN_QUEUE.lock().find_pid(pid) {
+    // cpu_ns_live runs under the RUN_QUEUE guard: its high-water update must
+    // not land after `on_insert` reset the slot for a new thread.
+    let rq = RUN_QUEUE.lock();
+    let slot = match rq.find_pid(pid) {
         Some(t) if t.slot != slot::NO_SLOT => t.slot as usize,
         _ => return 0,
     };
