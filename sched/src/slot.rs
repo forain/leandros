@@ -654,6 +654,14 @@ pub(crate) fn scan_check(idx: usize, t: &Task, now_ns: u64, idle_cpu: bool, filt
                 serial_print(m.as_ptr(), m.len());
                 print_number(t.pid);
                 let m2 = b" Ready >1 s with a CPU idle\n";
+                let qc = s.cpu.load(Ordering::Relaxed) as usize;
+                if !allowed(idx, qc) {
+                    let m3 = b" (stranded on cpu";
+                    serial_print(m3.as_ptr(), m3.len());
+                    print_number(qc as u32);
+                    let m4 = b")";
+                    serial_print(m4.as_ptr(), m4.len());
+                }
                 serial_print(m2.as_ptr(), m2.len());
             }
         }

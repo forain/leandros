@@ -155,6 +155,18 @@ pub(crate) static LAST_PULL: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0)
 const PULL_HOLD_TICKS: u64 = 4;
 
 pub static TRY_FAIL: AtomicU64 = AtomicU64::new(0);
+/// Tasks pulled off a queue whose CPU their affinity excludes.
+pub static STRAND_SETS: AtomicU64 = AtomicU64::new(0);
+pub static STRAND_PULLS: AtomicU64 = AtomicU64::new(0);
+/// Queue `c` may hold a task its affinity excludes (set by the switch-back
+/// fallback under `RQ[c]`; cleared only by a scan holding `RQ[c]`).
+static MISPLACED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Summary of `MISPLACED` (one relaxed load on the hot paths).
+static ANY_MISPLACED: AtomicBool = AtomicBool::new(false);
+/// Cmdline `sched.strandinj=1`: the switch-back fallback's try_locks fail.
+pub static STRAND_INJ: AtomicBool = AtomicBool::new(false);
+/// Cmdline `sched.strandpull=0`: disable the strand pulls (to show the bug).
+pub static STRAND_OFF: AtomicBool = AtomicBool::new(false);
 
 /// RQ locks the calling CPU holds.
 #[inline]
@@ -477,6 +489,43 @@ fn note_credit(idx: usize, c: u64) {
     if c > 4 * crate::task::VT_PER_TICK * crate::task::NICE0_WEIGHT / (slot::weight(idx) as u64).max(1) { MIG_CREDIT_BIG.fetch_add(1, Ordering::Relaxed); }
 }
 
+/// Pull every task queued on a CPU its affinity excludes (stranded by the
+/// switch-back fallback) that may run here. Returns true if any moved.
+/// `try_lock` only; a queue we could not lock keeps its flag.
+#[cold]
+#[inline(never)]
+fn strand_pull(g: &mut RqGuard, me: usize) -> bool {
+    let n = crate::active_cpus();
+    let mut moved = false;
+    if STRAND_OFF.load(Ordering::Relaxed) { return false; }
+    ANY_MISPLACED.store(false, Ordering::SeqCst);
+    for c in 0..n {
+        if !MISPLACED[c].load(Ordering::SeqCst) { continue; }
+        if c == me { continue; } // our own queue: another CPU scans it
+        let Some(mut v) = try_lock(c) else { TRY_FAIL.fetch_add(1, Ordering::Relaxed); continue; };
+        MISPLACED[c].store(false, Ordering::SeqCst);
+        let mut left = false;
+        for w in 0..v.queued.len() {
+            let mut bits = v.queued[w];
+            while bits != 0 {
+                let i = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if !pickable(i) { continue; }
+                if slot::allowed(i, c) { continue; }
+                if slot::allowed(i, me) && !filtered(i) {
+                    migrate(&mut v, g, i);
+                    LAST_PULL[i].store(crate::ticks(), Ordering::Relaxed);
+                    STRAND_PULLS.fetch_add(1, Ordering::Relaxed);
+                    moved = true;
+                } else { left = true; }
+            }
+        }
+        if left { MISPLACED[c].store(true, Ordering::SeqCst); }
+    }
+    if (0..n).any(|c| MISPLACED[c].load(Ordering::SeqCst)) { ANY_MISPLACED.store(true, Ordering::SeqCst); }
+    moved
+}
+
 /// Tick balance (once per tick per CPU, at its first pick after the tick):
 /// - count: some CPU's load (queued + running) is ≥ 2 above our queue
 ///   length (our previous task is already requeued) → take its most
@@ -489,6 +538,7 @@ fn note_credit(idx: usize, c: u64) {
 fn tick_balance(g: &mut RqGuard, me: usize) {
     let n = crate::active_cpus();
     if n <= 1 { return; }
+    if ANY_MISPLACED.load(Ordering::Relaxed) { strand_pull(g, me); }
     let my_nr = g.nr;
     let my_load = my_nr + (CURR[me].load(Ordering::Relaxed) != 0) as u32;
     let my_vt = match g.most_lagging(me) { Some(i) => slot::vr(i), None => return };
@@ -536,6 +586,7 @@ fn tick_balance(g: &mut RqGuard, me: usize) {
 /// not send this CPU idle.
 fn newidle_steal(g: &mut RqGuard, me: usize) -> bool {
     let n = crate::active_cpus();
+    if ANY_MISPLACED.load(Ordering::Relaxed) && strand_pull(g, me) { return true; }
     for _round in 0..8 {
         let mut any = false;
         let mut order = [0u8; MAX_CPUS];
@@ -596,6 +647,33 @@ pub fn pick_next(g: &mut RqGuard, me: usize) -> Option<usize> {
     pick
 }
 
+/// Cold path of `switch_back`: the task's affinity excludes this CPU.
+#[cold]
+#[inline(never)]
+fn switch_back_foreign(g: &mut RqGuard, me: usize, idx: usize) {
+    // Affinity excludes this CPU: hand the task to an allowed one
+    // (try_lock only). Failing that it stays queued here, unpicked by
+    // us, and the allowed CPUs steal it (they are kicked).
+    let n = crate::active_cpus();
+    for c in 0..n {
+        if c == me || !slot::allowed(idx, c) { continue; }
+        if STRAND_INJ.load(Ordering::Relaxed) { continue; }
+        if let Some(mut d) = try_lock(c) {
+            rebase_to(idx, g.own_ref(), &d);
+            d.insert(idx);
+            drop(d);
+            if crate::cpu_is_idle(c) { crate::trigger_preempt(c); }
+            return;
+        }
+    }
+    STRAND_SETS.fetch_add(1, Ordering::Relaxed);
+    MISPLACED[me].store(true, Ordering::SeqCst);
+    ANY_MISPLACED.store(true, Ordering::SeqCst);
+    g.insert(idx);
+    for c in 0..n { if c != me && slot::allowed(idx, c) && crate::cpu_is_idle(c) { crate::trigger_preempt(c); } }
+    return;
+}
+
 /// Switch-back of slot `idx` on CPU `me` (after its run guard is
 /// released): no longer current here; queued here if `requeue` (it is
 /// Ready), waiting since `now_ns` (the hung-ready watchdog's clock: a
@@ -609,22 +687,7 @@ pub fn switch_back(g: &mut RqGuard, me: usize, idx: usize, requeue: bool, now_ns
     if requeue {
         SCHED[idx].ready_since.store(now_ns, Ordering::Relaxed);
         if !slot::allowed(idx, me) {
-            // Affinity excludes this CPU: hand the task to an allowed one
-            // (try_lock only). Failing that it stays queued here, unpicked by
-            // us, and the allowed CPUs steal it (they are kicked).
-            let n = crate::active_cpus();
-            for c in 0..n {
-                if c == me || !slot::allowed(idx, c) { continue; }
-                if let Some(mut d) = try_lock(c) {
-                    rebase_to(idx, g.own_ref(), &d);
-                    d.insert(idx);
-                    drop(d);
-                    if crate::cpu_is_idle(c) { crate::trigger_preempt(c); }
-                    return;
-                }
-            }
-            g.insert(idx);
-            for c in 0..n { if c != me && slot::allowed(idx, c) && crate::cpu_is_idle(c) { crate::trigger_preempt(c); } }
+            switch_back_foreign(g, me, idx);
             return;
         }
         g.insert(idx);
@@ -644,14 +707,15 @@ pub fn kick_idle_with_work() {
 /// Some CPU that is busy (or is the caller's) has queued work another CPU
 /// could steal.
 pub fn stealable_work(me: usize) -> bool {
+    if ANY_MISPLACED.load(Ordering::Relaxed) { return true; }
     (0..crate::active_cpus()).any(|c| NR_QUEUED[c].load(Ordering::Relaxed) != 0
         && (c == me || !crate::cpu_is_idle(c)))
 }
 
 pub fn fmt_stats(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let l = |c: &AtomicU64| c.load(Ordering::Relaxed);
-    write!(f, " steals {} cnt_pulls {} vt_pulls {} try_fail {}",
-        l(&STEALS), l(&CNT_PULLS), l(&VT_PULLS), l(&TRY_FAIL))?;
+    write!(f, " steals {} cnt_pulls {} vt_pulls {} try_fail {} strand_pulls {} strand_sets {} any_misplaced {}",
+        l(&STEALS), l(&CNT_PULLS), l(&VT_PULLS), l(&TRY_FAIL), l(&STRAND_PULLS), l(&STRAND_SETS), ANY_MISPLACED.load(Ordering::Relaxed) as u8)?;
     write!(f, "\n# cq gvt {} credit_max {} credit_big {} ready_wait_max_ms {}", GVT.load(Ordering::Relaxed),
         MIG_CREDIT_MAX.swap(0, Ordering::Relaxed), MIG_CREDIT_BIG.swap(0, Ordering::Relaxed),
         READY_WAIT_MAX_NS.swap(0, Ordering::Relaxed) / 1_000_000)?;
