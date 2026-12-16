@@ -7999,6 +7999,22 @@ fn gen_proc_system_file(buf: &[u8; TMP_BUF_SIZE], len: usize) -> Option<VnodeKin
     Some(VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 })
 }
 
+/// `/proc/kobjcount`: live kernel objects behind fds, one `name count` line per kind. Counted
+/// from the owning tables (no hot-path counters), so a kind-specific release arm that forgets
+/// its `put` shows up as a count that does not return to baseline.
+fn gen_kobjcount() -> Option<VnodeKind> {
+    let pipes = PIPE_RINGS.lock().iter().filter(|r| r.readers > 0 || r.writers > 0).count();
+    let evfd = EVENTFD_REFS.lock().iter().filter(|&&r| r > 0).count();
+    let tmfd = TIMERFD_REFS.lock().iter().filter(|&&r| r > 0).count();
+    let kvm = {
+        let f = KVM_OBJ_COUNT.load(atomic::Ordering::Acquire);
+        if f == 0 { 0 } else { let f: fn() -> usize = unsafe { core::mem::transmute(f) }; f() }
+    };
+    let text = alloc::format!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\n",
+        pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm);
+    proc_snapshot(b"/tmp/.kobjcount", text.as_bytes(), false)
+}
+
 /// `/proc/kmemstat`: where the kernel's pages are, for leak hunting.
 ///
 /// Three tables, all read without locks: buddy pages live per allocation
@@ -10219,7 +10235,7 @@ fn gen_proc_self(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
 /// and what a `/proc/<pid>` directory lists. `/proc/<pid>/fd` is served too
 /// (`proc_pid_fd_dir`); the rest of `/proc/<pid>/` is still `/proc/self/`-only.
 /// Synthesized at open (see handle_open) and not in RAMFS: stat must know them.
-const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
+const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
                                      b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/cpufreq", b"/proc/thermal",
                                      b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
@@ -11140,6 +11156,11 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             }
         } else if let Some(v) = proc_net_open(lookup_path) {
             v
+        } else if lookup_path == b"/proc/kobjcount" {
+            match gen_kobjcount() {
+                Some(v) => v,
+                None    => return err_reply(-2),
+            }
         } else if lookup_path == b"/proc/kmemstat" {
             match gen_kmemstat() {
                 Some(v) => v,
@@ -14930,8 +14951,10 @@ pub fn install_bpf_prog(pid: u32, id: u32) -> isize {
 /// KVM object reference hooks (set once by the kernel's kvm module; unset = no-ops).
 static KVM_OBJ_GET: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 static KVM_OBJ_PUT: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+static KVM_OBJ_COUNT: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 
-pub fn set_kvm_hooks(get: fn(u32), put: fn(u32)) {
+pub fn set_kvm_hooks(get: fn(u32), put: fn(u32), count: fn() -> usize) {
+    KVM_OBJ_COUNT.store(count as usize, atomic::Ordering::Release);
     KVM_OBJ_GET.store(get as usize, atomic::Ordering::Release);
     KVM_OBJ_PUT.store(put as usize, atomic::Ordering::Release);
 }
