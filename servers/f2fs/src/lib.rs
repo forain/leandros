@@ -7979,9 +7979,9 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
     let writable = (flags & (O_WRONLY | O_RDWR)) != 0;
     let create   = (flags & O_CREAT) != 0;
     let nofollow = (flags & O_NOFOLLOW) != 0;
-    if ms.read_only && (writable || (flags & O_TRUNC) != 0) {
-        return err_reply(-30); // EROFS
-    }
+    // EROFS is decided once the inode type is known: a FIFO or device node is not file data (Linux
+    // may_open/inode_permission checks IS_RDONLY only for regular files, directories and symlinks).
+    // Creating an entry on a read-only volume is refused here.
 
     // With O_NOFOLLOW the final component must not be traversed, so that a
     // symlink resolves to *itself* and can then be rejected below. Resolving
@@ -8000,6 +8000,7 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
 
     let ino = if ino == 0 {
         if !create || !writable { return err_reply(-2); } // ENOENT
+        if ms.read_only { return err_reply(-30); } // EROFS
         // Create the file
         let (parent_path, name) = path_split(rel);
         let parent_ino = match resolve_parent(ms, parent_path) {
@@ -8071,6 +8072,10 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
         {
             let a = nat_lookup(ms, ino);
             let fmt = inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT;
+            if ms.read_only && (writable || (flags & O_TRUNC) != 0)
+                && fmt != S_IFIFO && fmt != S_IFCHR && fmt != S_IFBLK {
+                return err_reply(-30); // EROFS
+            }
             // Linux order: type (EISDIR above) -> permission (above) -> IS_IMMUTABLE/IS_APPEND, which
             // concern regular files only (FIFOs and device nodes are unaffected for open). Root is not exempt.
             if fmt == S_IFREG {

@@ -3543,6 +3543,8 @@ struct PipeRing {
     /// waits until the counter of the opposite end moves or that end is held.
     r_opens:     u32,
     w_opens:     u32,
+    /// Absolute path the named FIFO was first opened through (NUL-terminated); empty for an anonymous pipe.
+    fifo_path:   alloc::vec::Vec<u8>,
 }
 
 impl PipeRing {
@@ -3553,7 +3555,7 @@ impl PipeRing {
             readers: 0, writers: 0,
             seq: 0,
             reserved: 0,
-            fifo: 0, fifo_port: 0, r_opens: 0, w_opens: 0,
+            fifo: 0, fifo_port: 0, r_opens: 0, w_opens: 0, fifo_path: alloc::vec::Vec::new(),
         }
     }
 
@@ -3681,6 +3683,7 @@ fn pipe_drop_ref(ring: usize, is_write: bool, rdwr: bool) {
             rings[ring].write_pos = 0;
             rings[ring].count     = 0;
             rings[ring].fifo      = 0;
+            rings[ring].fifo_path = alloc::vec::Vec::new();
             rings[ring].r_opens   = 0;
             rings[ring].w_opens   = 0;
             // The buffer goes with the last end; a new pipe allocates its own.
@@ -11391,7 +11394,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                 if let Some(port) = find_mount_port(path) {
                     let file_id_raw = mount_open(port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode);
                     if file_id_raw <= -FIFO_BASE {
-                        match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags) {
+                        match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags, path) {
                             Ok((k, w)) => { found = Some(k); fifo_pending = w; }
                             Err(e) => return err_reply(e),
                         }
@@ -11417,7 +11420,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
         };
         if let Some((port, file_id_raw)) = routed {
             if file_id_raw <= -FIFO_BASE {
-                match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags) {
+                match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags, path) {
                     Ok((k, w)) => { fifo_pending = w; k }
                     Err(e) => return err_reply(e),
                 }
@@ -11448,7 +11451,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     }
 
     let kind = match fifo_ino {
-        Some(ino) => match fifo_open(TMPFS_SB, ino, flags) { Ok((k, w)) => { fifo_pending = w; k } Err(e) => return err_reply(e) },
+        Some(ino) => match fifo_open(TMPFS_SB, ino, flags, path) { Ok((k, w)) => { fifo_pending = w; k } Err(e) => return err_reply(e) },
         None => kind,
     };
     if let Some(id) = trunc_zap { sched::zap_backing_all(0, id, 0, u64::MAX); }
@@ -11489,6 +11492,16 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     // same ring: it takes the reference a dup would.
     let mut aliased = matches!(kind, VnodeKind::Pipe { .. })
         && (proc_self_fd_number(path).is_some() || proc_pid_fd_number(path).is_some());
+    // A blocking FIFO open installs no descriptor yet: the reply carries the pending wait (and no fd); the
+    // kernel parks, then calls `fifo_wait_install` (or `fifo_wait_abort` when interrupted), so an fd number
+    // is never visible, and never closed again, for an open that did not complete.
+    if let Some(w) = fifo_pending {
+        if !aliased {
+            let mut m = val_reply(0);
+            fifo_wait_encode(&mut m, w);
+            return m;
+        }
+    }
     let installed = {
         let mut tbls = TblSlot::new();
         match get_or_create(pid, &mut tbls) {
@@ -17157,7 +17170,7 @@ const O_NONBLOCK_FLAG: u32 = 0o4000;
 /// wait never open a FIFO (chdir/truncate stat first and refuse it).
 pub type FifoWait = (usize, bool, u32);
 
-fn fifo_open(sb: u32, id: u64, flags: u32) -> Result<(VnodeKind, Option<FifoWait>), i32> {
+fn fifo_open(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKind, Option<FifoWait>), i32> {
     // `id` = inode generation << 32 | inode: a reused inode number is a different FIFO.
     let acc = flags & 3;
     let nonblock = flags & O_NONBLOCK_FLAG != 0;
@@ -17191,6 +17204,9 @@ fn fifo_open(sb: u32, id: u64, flags: u32) -> Result<(VnodeKind, Option<FifoWait
         rings[i].buf = b;
         rings[i].fifo = key;
         rings[i].fifo_port = sb;
+        let mut fp = alloc::vec::Vec::new();
+        if fp.try_reserve_exact(path.len() + 1).is_ok() { fp.extend_from_slice(path); fp.push(0); }
+        rings[i].fifo_path = fp;
         rings[i].r_opens = 0;
         rings[i].w_opens = 0;
         break i;
@@ -17224,6 +17240,13 @@ fn fifo_open(sb: u32, id: u64, flags: u32) -> Result<(VnodeKind, Option<FifoWait
     Ok((VnodeKind::Pipe { ring, is_write, rdwr: acc == 2, wsnap }, wait))
 }
 
+/// The path a named-FIFO ring was opened through (NUL-terminated copy), if `ring` is a named FIFO.
+fn fifo_ring_path(ring: usize) -> Option<alloc::vec::Vec<u8>> {
+    let rings = PIPE_RINGS.lock();
+    let r = rings.get(ring)?;
+    if r.fifo == 0 || r.fifo_path.is_empty() { None } else { Some(r.fifo_path.clone()) }
+}
+
 /// Pack a pending FIFO open into an open reply's spare words: `data[8..16]` = 1 (waiting for a reader) or
 /// 2 (waiting for a writer), `data[16..24]` = ring, `data[24..32]` = the opposite-end counter.
 fn fifo_wait_encode(m: &mut Message, w: FifoWait) {
@@ -17231,6 +17254,25 @@ fn fifo_wait_encode(m: &mut Message, w: FifoWait) {
     m.data[16..24].copy_from_slice(&(w.0 as u64).to_le_bytes());
     m.data[24..32].copy_from_slice(&(w.2 as u64).to_le_bytes());
 }
+
+/// A blocking FIFO open completed: install its descriptor now (EMFILE/ENFILE drop the end it registered).
+pub fn fifo_wait_install(pid: u32, w: FifoWait, flags: u32) -> Result<usize, i32> {
+    let kind = VnodeKind::Pipe { ring: w.0, is_write: w.1, rdwr: false, wsnap: 0 };
+    let mut tbls = TblSlot::new();
+    let r = match get_or_create(pid, &mut tbls) {
+        None => Err(-23),
+        Some(tbl) => match tbl.alloc_fd() {
+            None => Err(-24),
+            Some(fd) => { tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd::alloc() }); Ok(fd) }
+        },
+    };
+    drop(tbls);
+    if r.is_err() { pipe_drop_ref(w.0, w.1, false); }
+    r
+}
+
+/// A blocking FIFO open was interrupted: release the end it registered.
+pub fn fifo_wait_abort(w: FifoWait) { pipe_drop_ref(w.0, w.1, false); }
 
 /// The blocking FIFO open an open reply carries, if any.
 pub fn fifo_wait_decode(m: &Message) -> Option<FifoWait> {
@@ -17953,6 +17995,14 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32) -> Message {
         VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair as usize) == 0 => {
             drop(tbls);
             pts_chmod(pid, pair as usize, mode)
+        }
+        // A named-FIFO descriptor changes the FIFO inode's mode, not the anonymous ring's.
+        VnodeKind::Pipe { ring, .. } => {
+            drop(tbls);
+            match fifo_ring_path(ring) {
+                Some(p) => handle_chmod(pid, p.as_ptr() as usize, mode, true),
+                None => err_reply(-1),
+            }
         }
         _ => err_reply(-1), // EPERM — devices/RAMFS have fixed, root-owned modes
     }
@@ -19448,6 +19498,14 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
         }
     }
 
+    // A named-FIFO descriptor describes the FIFO inode (as stat of its path does), not the anonymous ring.
+    if let VnodeKind::Pipe { ring, .. } = kind {
+        if let Some(p) = fifo_ring_path(ring) {
+            let r = handle_stat(p.as_ptr() as usize, stat_ptr);
+            if reply_val(&r) == 0 { return r; }
+        }
+    }
+
     // (mode, size, ino)
     let (mode, size, ino): (u32, u64, u64) = match kind {
         VnodeKind::Pipe { ring, .. } => {
@@ -20078,6 +20136,13 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize) -> Messag
         }
         FdInfo::Static(p) => {
             let c = p.len().min(buf_len);
+            unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, p.as_ptr(), c); }
+            val_reply(c as u64)
+        }
+        FdInfo::Pipe(r) if fifo_ring_path(r).is_some() => {
+            let p = fifo_ring_path(r).unwrap_or_default();
+            let n = p.len().saturating_sub(1);
+            let c = n.min(buf_len);
             unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, p.as_ptr(), c); }
             val_reply(c as u64)
         }

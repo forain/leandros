@@ -9339,22 +9339,16 @@ fn vfs_open_resolved(path_ptr: usize, flags: usize, mode: usize) -> isize {
     // ERESTARTSYS lets SA_RESTART re-run the open (stop signals are not turned into EINTR).
     if fd >= 0 {
         if let Some(w) = vfs::fifo_wait_decode(&reply) {
-            if let Some(vfs::VnodeKind::Pipe { ring, is_write, .. }) = vfs::vfs_get_node_kind(pid, fd as usize) {
-                if ring == w.0 && is_write == w.1 {
-                    while !vfs::fifo_wait_ready(w) {
-                        if interrupted() {
-                            // Only the descriptor this open installed, not a reused number.
-                            if let Some(vfs::VnodeKind::Pipe { ring: r2, is_write: w2, .. }) = vfs::vfs_get_node_kind(pid, fd as usize) {
-                                if r2 == ring && w2 == is_write { sys_close(fd as usize); }
-                            }
-                            return ERESTARTSYS;
-                        }
-                        sched::block_on_poll_prepare_masked(u64::MAX, vfs::fifo_wait_mask(w));
-                        if vfs::fifo_wait_ready(w) || interrupted() { sched::block_on_poll_cancel(); }
-                        else { sched::block_on_poll_commit(); }
-                    }
+            while !vfs::fifo_wait_ready(w) {
+                if interrupted() {
+                    vfs::fifo_wait_abort(w);
+                    return ERESTARTSYS;
                 }
+                sched::block_on_poll_prepare_masked(u64::MAX, vfs::fifo_wait_mask(w));
+                if vfs::fifo_wait_ready(w) || interrupted() { sched::block_on_poll_cancel(); }
+                else { sched::block_on_poll_commit(); }
             }
+            return match vfs::fifo_wait_install(pid, w, flags as u32) { Ok(n) => n as isize, Err(e) => e as isize };
         }
     }
     // open(O_TRUNC) of a mapped f2fs file empties it like ftruncate(0), so
