@@ -44,6 +44,12 @@ pub struct RingBuffer<'a, T: 'a> {
     storage: ManagedSlice<'a, T>,
     read_at: usize,
     length: usize,
+    /// LEANDROS: `retained` already-dequeued elements directly behind
+    /// `read_at` (physically `read_at - retained .. read_at`, wrapping) that
+    /// are still occupied: a borrower reads them in place. They are not part
+    /// of `len()` but they are not free either (`window()`).
+    #[cfg(feature = "tcp-loan")]
+    retained: usize,
 }
 
 impl<'a, T: 'a> RingBuffer<'a, T> {
@@ -58,6 +64,8 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             storage: storage.into(),
             read_at: 0,
             length: 0,
+            #[cfg(feature = "tcp-loan")]
+            retained: 0,
         }
     }
 
@@ -69,10 +77,18 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// reserve and commit is harmless; only another writer may not run.
     #[allow(unsafe_code)]
     pub fn reserve_tail(&mut self, max: usize) -> (RingSpan<T>, RingSpan<T>) {
+        #[cfg(feature = "tcp-loan")]
+        if self.length == 0 && self.retained == 0 {
+            self.read_at = 0;
+        }
+        #[cfg(not(feature = "tcp-loan"))]
         if self.length == 0 {
             self.read_at = 0;
         }
         let cap = self.capacity();
+        #[cfg(feature = "tcp-loan")]
+        let n = core::cmp::min(max, self.window());
+        #[cfg(not(feature = "tcp-loan"))]
         let n = core::cmp::min(max, cap - self.length);
         if n == 0 {
             return (RingSpan::empty(), RingSpan::empty());
@@ -132,6 +148,87 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     pub fn clear(&mut self) {
         self.read_at = 0;
         self.length = 0;
+        #[cfg(feature = "tcp-loan")]
+        {
+            self.retained = 0;
+        }
+    }
+
+    /// LEANDROS: number of dequeued elements still held behind `read_at`.
+    #[cfg(feature = "tcp-loan")]
+    pub fn retained(&self) -> usize {
+        self.retained
+    }
+
+    /// LEANDROS: `dequeue_allocated(count)`, but the `count` elements move
+    /// into the retained prefix instead of becoming free.
+    ///
+    /// # Panics
+    /// Panics if `count` exceeds the allocated elements.
+    #[cfg(feature = "tcp-loan")]
+    pub fn dequeue_allocated_retain(&mut self, count: usize) {
+        assert!(count <= self.len());
+        self.length -= count;
+        self.read_at = self.get_idx(count);
+        self.retained += count;
+    }
+
+    /// LEANDROS: free the `n` oldest retained elements.
+    ///
+    /// # Panics
+    /// Panics if `n` exceeds the retained elements.
+    #[cfg(feature = "tcp-loan")]
+    pub fn release_retained(&mut self, n: usize) {
+        assert!(n <= self.retained);
+        self.retained -= n;
+    }
+
+    /// LEANDROS: drop all allocated elements (`length = 0`) but leave
+    /// `read_at` and the retained prefix in place, so a borrower still reads
+    /// valid bytes and new writes land behind them.
+    #[cfg(feature = "tcp-loan")]
+    pub fn reset_keep_retained(&mut self) {
+        self.length = 0;
+        if self.retained == 0 {
+            self.read_at = 0;
+        }
+    }
+
+    /// LEANDROS: raw spans (at most two) of `len` elements that start
+    /// `offset` elements after the start of the retained prefix; the region
+    /// that can be addressed is retained prefix + allocated elements. Returns
+    /// `None` if `offset + len` exceeds that region.
+    #[cfg(feature = "tcp-loan")]
+    #[allow(unsafe_code)]
+    pub fn held_spans(&mut self, offset: usize, len: usize) -> Option<(RingSpan<T>, RingSpan<T>)> {
+        if offset.checked_add(len)? > self.retained + self.length {
+            return None;
+        }
+        let cap = self.capacity();
+        if len == 0 {
+            return Some((RingSpan::empty(), RingSpan::empty()));
+        }
+        let start = (self.read_at + cap - self.retained + offset) % cap;
+        let first = core::cmp::min(len, cap - start);
+        let base = self.storage.as_mut_ptr();
+        // SAFETY: start < cap, first <= cap - start, second <= start.
+        unsafe {
+            let a = RingSpan { ptr: base.add(start), len: first };
+            let b = if len > first {
+                RingSpan { ptr: base, len: len - first }
+            } else {
+                RingSpan::empty()
+            };
+            Some((a, b))
+        }
+    }
+
+    /// LEANDROS: raw spans of `len` allocated elements starting `offset`
+    /// elements after `read_at` (`None` if past the allocated region).
+    #[cfg(feature = "tcp-loan")]
+    pub fn allocated_spans(&mut self, offset: usize, len: usize) -> Option<(RingSpan<T>, RingSpan<T>)> {
+        let r = self.retained;
+        self.held_spans(r.checked_add(offset)?, len)
     }
 
     /// Return the maximum number of elements in the ring buffer.
@@ -156,6 +253,13 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     }
 
     /// Return the number of elements that can be added to the ring buffer.
+    #[cfg(feature = "tcp-loan")]
+    pub fn window(&self) -> usize {
+        self.capacity() - self.len() - self.retained
+    }
+
+    /// Return the number of elements that can be added to the ring buffer.
+    #[cfg(not(feature = "tcp-loan"))]
     pub fn window(&self) -> usize {
         self.capacity() - self.len()
     }
@@ -233,6 +337,8 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             return Err(Empty);
         }
 
+        #[cfg(feature = "tcp-loan")]
+        debug_assert!(self.retained == 0, "dequeue_one on a ring with retained elements");
         let next_at = self.get_idx_unchecked(1);
         let res = f(&mut self.storage[self.read_at]);
 
@@ -265,7 +371,11 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     where
         F: FnOnce(&'b mut [T]) -> (usize, R),
     {
-        if self.length == 0 {
+        #[cfg(feature = "tcp-loan")]
+        let empty = self.length == 0 && self.retained == 0;
+        #[cfg(not(feature = "tcp-loan"))]
+        let empty = self.length == 0;
+        if empty {
             // Ring is currently empty. Reset `read_at` to optimize
             // for contiguous space.
             self.read_at = 0;
@@ -323,6 +433,8 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     where
         F: FnOnce(&'b mut [T]) -> (usize, R),
     {
+        #[cfg(feature = "tcp-loan")]
+        debug_assert!(self.retained == 0, "dequeue_many on a ring with retained elements");
         let capacity = self.capacity();
         let max_size = cmp::min(self.len(), capacity - self.read_at);
         let (size, result) = f(&mut self.storage[self.read_at..self.read_at + max_size]);
@@ -499,6 +611,13 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         assert!(count <= self.len());
         self.length -= count;
         self.read_at = self.get_idx(count);
+        // LEANDROS: freed elements cannot sit between the retained prefix and
+        // `read_at` (the prefix must stay contiguous), so with a retained
+        // prefix they join it.
+        #[cfg(feature = "tcp-loan")]
+        if self.retained > 0 {
+            self.retained += count;
+        }
     }
 }
 
@@ -972,5 +1091,146 @@ mod test {
         ring.enqueue_slice(&[1, 2, 3, 4]);
         let (a, b) = ring.reserve_tail(4);
         assert_eq!((a.len, b.len), (0, 0));
+    }
+
+#[cfg(feature = "tcp-loan")]
+    mod retained_tests {
+        use super::*;
+
+
+    fn fill(ring: &mut RingBuffer<'_, u8>, data: &[u8]) {
+        assert_eq!(ring.enqueue_slice(data), data.len());
+    }
+
+    #[allow(unsafe_code)]
+    fn spans_bytes(sp: (RingSpan<u8>, RingSpan<u8>)) -> Vec<u8> {
+        let mut v = Vec::new();
+        for s in [sp.0, sp.1] {
+            if s.len > 0 {
+                v.extend_from_slice(unsafe { core::slice::from_raw_parts(s.ptr, s.len) });
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn test_retained_window_accounting() {
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        fill(&mut ring, b"abcdef");
+        ring.dequeue_allocated_retain(4);
+        assert_eq!((ring.len(), ring.retained()), (2, 4));
+        assert_eq!(ring.window(), 2);
+        assert!(!ring.is_full());
+        assert_eq!(ring.enqueue_slice(b"xyz"), 2);
+        assert!(ring.is_full());
+        ring.release_retained(1);
+        assert_eq!(ring.window(), 1);
+        ring.release_retained(3);
+        assert_eq!(ring.window(), 4); // 8 - 4 allocated
+        assert_eq!(ring.retained(), 0);
+    }
+
+    #[test]
+    fn test_retained_empty_ring_keeps_read_at() {
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        fill(&mut ring, b"abcde");
+        ring.dequeue_allocated_retain(5);
+        assert_eq!(ring.len(), 0);
+        // retained bytes sit at 0..5, so a new write must land behind them.
+        let (a, b) = ring.reserve_tail(8);
+        assert_eq!((a.len, b.len), (3, 0));
+        assert_eq!(spans_bytes(ring.held_spans(0, 5).unwrap()), b"abcde");
+        fill(&mut ring, b"xyz");
+        assert_eq!(spans_bytes(ring.held_spans(0, 5).unwrap()), b"abcde");
+        assert_eq!(spans_bytes(ring.held_spans(5, 3).unwrap()), b"xyz");
+        // nothing retained: the empty-ring reset applies again
+        ring.dequeue_allocated(3); // joins the retained prefix
+        assert_eq!(ring.retained(), 8);
+        ring.release_retained(8);
+        let (a, _) = ring.reserve_tail(8);
+        assert_eq!(a.len, 8);
+    }
+
+    #[test]
+    fn test_retained_wraparound() {
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        fill(&mut ring, b"1234567");
+        ring.dequeue_allocated(7); // plain; empty ring resets read_at on the next write
+        fill(&mut ring, b"1234567");
+        ring.dequeue_allocated(6); // read_at = 6, '7' left
+        fill(&mut ring, b"abcdef"); // wraps: 7,0..4
+        ring.dequeue_allocated(1); // read_at = 7, "abcdef"
+        assert_eq!(ring.len(), 6);
+        ring.dequeue_allocated_retain(5); // retained 7,0,1,2,3; read_at = 4
+        assert_eq!((ring.len(), ring.retained(), ring.window()), (1, 5, 2));
+        let (a, b) = ring.held_spans(0, 6).unwrap();
+        assert_eq!((a.len, b.len), (1, 5));
+        assert_eq!(spans_bytes(ring.held_spans(0, 6).unwrap()), b"abcdef");
+        let (a, b) = ring.reserve_tail(8);
+        assert_eq!((a.len, b.len), (2, 0));
+        assert_eq!(ring.contiguous_window(), 2);
+        fill(&mut ring, b"gh");
+        assert!(ring.is_full());
+        assert_eq!(spans_bytes(ring.held_spans(0, 8).unwrap()), b"abcdefgh");
+        // partial return of the front, then the free room wraps
+        ring.release_retained(3); // frees 7,0,1
+        assert_eq!(ring.window(), 3);
+        let (a, b) = ring.reserve_tail(8);
+        assert_eq!((a.len, b.len), (1, 2));
+        assert_eq!(spans_bytes(ring.held_spans(0, 5).unwrap()), b"defgh");
+        fill(&mut ring, b"xyz");
+        assert_eq!(spans_bytes(ring.held_spans(0, 8).unwrap()), b"defghxyz"[..8].to_vec());
+    }
+
+    #[test]
+    fn test_retained_plain_dequeue_joins_prefix() {
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        fill(&mut ring, b"abcdefg");
+        ring.dequeue_allocated_retain(2);
+        ring.dequeue_allocated(3); // would leave a hole: joins the prefix
+        assert_eq!((ring.len(), ring.retained()), (2, 5));
+        ring.release_retained(5);
+        assert_eq!(ring.window(), 6);
+    }
+
+    #[test]
+    fn test_reset_keep_retained() {
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        fill(&mut ring, b"abcdef");
+        ring.dequeue_allocated_retain(3);
+        ring.reset_keep_retained();
+        assert_eq!((ring.len(), ring.retained()), (0, 3));
+        assert_eq!(spans_bytes(ring.held_spans(0, 3).unwrap()), b"abc");
+        assert_eq!(ring.window(), 5);
+        fill(&mut ring, b"XYZ12");
+        assert!(ring.is_full());
+        assert_eq!(spans_bytes(ring.held_spans(0, 3).unwrap()), b"abc");
+        // with nothing retained it behaves like clear()
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        fill(&mut ring, b"abcdef");
+        ring.dequeue_allocated(2);
+        ring.reset_keep_retained();
+        assert_eq!(ring.reserve_tail(8).0.len, 8);
+        // clear() drops the prefix too
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        fill(&mut ring, b"abc");
+        ring.dequeue_allocated_retain(3);
+        ring.clear();
+        assert_eq!((ring.retained(), ring.window()), (0, 8));
+    }
+
+    #[test]
+    fn test_held_spans_bounds() {
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        fill(&mut ring, b"abcd");
+        ring.dequeue_allocated_retain(2);
+        assert!(ring.held_spans(0, 4).is_some());
+        assert!(ring.held_spans(1, 4).is_none());
+        assert!(ring.held_spans(usize::MAX, 2).is_none());
+        let (a, b) = ring.held_spans(2, 0).unwrap();
+        assert_eq!((a.len, b.len), (0, 0));
+        assert_eq!(spans_bytes(ring.allocated_spans(0, 2).unwrap()), b"cd");
+        assert!(ring.allocated_spans(1, 2).is_none());
+    }
     }
 }
