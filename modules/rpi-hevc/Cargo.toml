@@ -14,6 +14,7 @@ default = ["rpi5", "rpi-hevc", "rpi-hevc-api"]
 rpi5 = []
 rpi-hevc = []
 rpi-hevc-api = []
+rpi-hevc-stress = []
 
 [dependencies]
 kmod-rt = { path = "../../lib/kmod-rt" }

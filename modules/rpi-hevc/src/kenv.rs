@@ -22,6 +22,7 @@ pub mod hevc {
             impl<T> KMutex<T> {
                 pub const fn new(v: T) -> Self { KMutex(kmod_kapi::ksync::KMutex::new("rpi_hevc", v)) }
                 pub fn lock(&self) -> KMutexGuard<'_, T> { self.0.lock() }
+                pub fn try_lock(&self) -> Option<KMutexGuard<'_, T>> { self.0.try_lock() }
             }
             /// Wake-all wait queue over one semaphore: every wake adds a permit, waiters re-check their condition.
             pub struct KWaitQueue(KSemaphore);
@@ -76,4 +77,19 @@ pub mod hevc {
             e => Err(MboxError::Err(e)),
         }
     }
+}
+
+static QUIESCE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+extern "C" fn quiesce_tramp(_ctx: usize) -> bool {
+    let f = QUIESCE.load(core::sync::atomic::Ordering::Acquire);
+    if f == 0 { return true; }
+    // SAFETY: stored from a `fn() -> bool` below.
+    let f: fn() -> bool = unsafe { core::mem::transmute(f) };
+    f()
+}
+/// Register the kexec bus-master stop hook (device stage) through `kapi_dma_quiesce_register`.
+pub fn dma_quiesce_register(name: &'static str, f: fn() -> bool) {
+    use kmod_kapi::plat;
+    QUIESCE.store(f as usize, core::sync::atomic::Ordering::Release);
+    let _ = plat::dma_quiesce_register(name, plat::quiesce_stage::DEVICE, quiesce_tramp, 0);
 }
