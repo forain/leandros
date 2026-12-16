@@ -161,26 +161,39 @@ enum Ensure {
 
 /// Resolve `parent[idx]` to its next-level table, allocating one if absent.
 unsafe fn ensure_table(parent: *mut u64, idx: usize) -> Ensure {
-    let entry = parent.add(idx).read();
-    if entry & PageDescFlags::VALID.bits() != 0 {
-        // Bit 1 is 1 for a table (L0-L2) or page (L3); 0 marks a block.
-        if entry & 0b10 == 0 {
-            return Ensure::Block;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    let slot = AtomicU64::from_ptr(parent.add(idx));
+    let mut new_phys: Option<usize> = None;
+    loop {
+        let entry = slot.load(Ordering::Acquire);
+        if entry & PageDescFlags::VALID.bits() != 0 {
+            if let Some(p) = new_phys {
+                // Lost the install race: release our unused table.
+                mm::buddy::free(p, 0);
+            }
+            // Bit 1 is 1 for a table (L0-L2) or page (L3); 0 marks a block.
+            if entry & 0b10 == 0 {
+                return Ensure::Block;
+            }
+            return Ensure::Table((entry & 0x0000_FFFF_FFFF_F000) as *mut u64);
         }
-        // Table is already present; extract the physical address.
-        return Ensure::Table((entry & 0x0000_FFFF_FFFF_F000) as *mut u64);
+        let table_phys = match new_phys {
+            Some(p) => p,
+            None => {
+                let p = match mm::buddy::alloc_user(0) {
+                    Some(p) => p,
+                    None => return Ensure::Oom,
+                };
+                (mm::phys_to_virt(p) as *mut u8).write_bytes(0, mm::buddy::PAGE_SIZE);
+                new_phys = Some(p);
+                p
+            }
+        };
+        let new = table_phys as u64 | PageDescFlags::TABLE.bits() | PageDescFlags::VALID.bits();
+        if slot.compare_exchange(entry, new, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            return Ensure::Table(table_phys as *mut u64);
+        }
     }
-    let table_phys = match mm::buddy::alloc_user(0) {
-        Some(p) => p as *mut u64,
-        None => return Ensure::Oom,
-    };
-    let table_virt = mm::phys_to_virt(table_phys as usize) as *mut u8;
-    table_virt.write_bytes(0, mm::buddy::PAGE_SIZE);
-
-    parent.add(idx).write(
-        table_phys as u64 | PageDescFlags::TABLE.bits() | PageDescFlags::VALID.bits()
-    );
-    Ensure::Table(table_phys)
 }
 
 // ── arch_map_page / arch_unmap_page ──────────────────────────────────────────
