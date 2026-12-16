@@ -620,6 +620,15 @@ pub(crate) fn note_alloc(ms: &mut MountState, seg: u32, b: u32) {
     e[b as usize / 64] |= 1u64 << (b % 64);
 }
 
+/// `sit_valid` without a cache load: None when the SIT block is not cached.
+fn sit_valid_nl(ms: &MountState, blk: u64) -> Option<bool> {
+    let Some((seg, b)) = blkaddr_to_seg(ms, blk as u32) else { return Some(true) };
+    if seg >= ms.sb.seg_cnt_main { return Some(true); }
+    let (blkno, off) = sit_entry_loc(ms, seg);
+    let i = ms.cache.find(blkno)?;
+    Some(ms.cache.data(i)[off + SIT_VMAP_OFF + b as usize / 8] & sit_vbit(b as usize) != 0)
+}
+
 /// Does the SIT (as cached now) mark main-area block `blk` valid?
 fn sit_valid(ms: &mut MountState, blk: u64) -> bool {
     let Some((seg, b)) = blkaddr_to_seg(ms, blk as u32) else { return true };
@@ -1414,12 +1423,21 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
             if !m.dirty || m.blk_no < main || m.blk_no == NULL_BLK { continue; }
             // Classify by segment type: only node-log slots carry a footer (a directory
             // block's filename bytes can mimic one); data slots are tagged by owner.
-            if !crate::blk_in_node_seg(ms, m.blk_no, &mut seg_last) {
-                if m.udata && m.owner == ino && sit_valid(ms, m.blk_no) { data_idx.push(i); }
+            // No cache load or eviction in this loop (a miss could evict a slot already in
+            // data_idx/node_idx): any miss falls back to a full checkpoint.
+            let Some(is_node) = crate::blk_in_node_seg(ms, m.blk_no, &mut seg_last) else { return None };
+            if !is_node {
+                if m.udata && m.owner == ino {
+                    let Some(v) = sit_valid_nl(ms, m.blk_no) else { return None };
+                    if v { data_idx.push(i); }
+                }
                 continue;
             }
             let (nid, own) = { let d = ms.cache.data(i); (footer_nid(d), footer_ino(d)) };
-            if own == ino && nid != 0 && nat_lookup(ms, nid) as u64 == m.blk_no { node_idx.push((i, nid)); }
+            if own == ino && nid != 0 {
+                let Some(na) = crate::nat_lookup_nl(ms, nid) else { return None };
+                if na as u64 == m.blk_no { node_idx.push((i, nid)); }
+            }
         }
         if node_idx.is_empty() && data_idx.is_empty() && !dentry { return Some(Ok(())); }
         if dentry && node_idx.is_empty() { return None; }

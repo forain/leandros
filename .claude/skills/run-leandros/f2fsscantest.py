@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""f2fsscantest.py [aarch64|x86_64] [--iters N] [--seed S]
+"""f2fsscantest.py [aarch64|x86_64] [--seed S]
 
 Roll-forward fsync node scan (lane f2fsscan): dirty slots are classified by segment type, not by bytes.
 
@@ -10,26 +10,9 @@ Roll-forward fsync node scan (lane f2fsscan): dirty slots are classified by segm
      a node footer), fsync of a file whose ino is in the 48..57 range while the dentry blocks are
      dirty: dmesg must show no "read-only" / "device read failed".
 Exit 0 iff everything passes.
-
-Roll-forward fsync without the pre-record flush (lane f2fs1fl). The LRF1 record carries a
-CRC32c per newly bound data block and the mount verifies the LAST record only.
-
-  A  stale revert: file f gets P1 and a completed fsync, then P2 appended with `f2fs.rfdrop=2`
-     (the 2nd record with data CRCs is written WITHOUT its data, as a volatile cache that
-     reordered the writes, then every write is dropped). Reboot: f must equal P1 (size and md5),
-     an unrelated file h is unchanged, rf_drop is 1 and dmesg says "last record dropped". The
-     control boot (`f2fs.rfverify=0`) must show the stale P2 (size 64 KiB): the test is not vacuous.
-  B  seal: a small-append+fsync log (100 B lines) across block boundaries, the fresh tail
-     rewritten without fsync, a checkpoint forced by `sync`, a crash at a random block. Every
-     acknowledged line must survive (no false discard of a completed fsync). A clean run
-     must have counted rf_seal >= 1.
-  C  overflow: an fsync of 4 MiB fresh data does not fit the entries: rf_flushed_mode >= 1,
-     and the file is whole after a crash.
-Exit 0 iff everything passes.
 """
 import hashlib
 import os
-import random
 import re
 import signal
 import subprocess
@@ -59,21 +42,18 @@ def line(i):
 
 def main(argv):
     arch = os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
-    iters, seed = 6, None
+    seed = None
     i = 0
     while i < len(argv):
         a = argv[i]
         if a in ("aarch64", "x86_64"):
             arch = a
-        elif a == "--iters":
-            iters = int(argv[i + 1]); i += 1
         elif a == "--seed":
             seed = int(argv[i + 1]); i += 1
         else:
             sys.exit(__doc__)
         i += 1
     seed = seed if seed is not None else int(time.time())
-    rnd = random.Random(seed)
     print(f"f2fsscantest: seed {seed}", flush=True)
     out = os.environ.get("F2FSSC_OUT", f"/tmp/f2fssc-{arch}")
     os.makedirs(out, exist_ok=True)
@@ -141,7 +121,6 @@ def main(argv):
         s = re.search(r"\s(\d+)\s+\w{3}\s+\d+\s+[\d:]+\s+" + re.escape(path), o)
         return (m.group(1) if m else None, int(s.group(1)) if s else None)
 
-    SIZE_CMD = "mkfs"
     def fresh():
         if os.path.exists(img):
             os.unlink(img)
@@ -154,10 +133,14 @@ def main(argv):
     boot("")
     if mount():
         run(": > /mnt/cr/fa; sync; echo S")
+        rc0 = stat(run, "rf_count")
         r = run("f2fstest falloc /mnt/cr/fa 8388608 | grep -q FALLOC_OK && echo FA_OK; "
                 "dd if=/dev/urandom of=/mnt/cr/fa bs=4k count=64 seek=1280 conv=notrunc,fsync 2>&1 | tail -1; echo W_OK", 180)["output"]
         if "FA_OK" not in r:
             fails.append(f"A: fallocate failed: {r.strip()[-200:]}")
+        rc1 = stat(run, "rf_count")
+        if rc0 < 0 or rc1 <= rc0:
+            fails.append(f"A: no roll-forward record written (rf_count {rc0} -> {rc1}): checkpoint fallback")
         m1 = run("dd if=/mnt/cr/fa bs=4k skip=1280 count=64 2>/dev/null | md5sum; ls -l /mnt/cr/fa")["output"]
         h1 = re.search(r"([0-9a-f]{32})", m1)
         hard_kill()

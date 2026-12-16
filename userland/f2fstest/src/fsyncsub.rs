@@ -34,7 +34,12 @@ pub unsafe fn falloc(argc: i32, argv: *const *const u8) -> i32 {
     let p = *argv.add(2);
     let mut len = 0usize;
     let mut q = *argv.add(3);
-    while *q != 0 { len = len * 10 + (*q - b'0') as usize; q = q.add(1); }
+    if *q == 0 { return 2; }
+    while *q != 0 {
+        if !(*q).is_ascii_digit() { return 2; }
+        len = len * 10 + (*q - b'0') as usize;
+        q = q.add(1);
+    }
     let fd = open(p, O_WRONLY, 0);
     if fd < 0 || leandros_libc::syscall::syscall4(SYS_FALLOC, fd as usize, 0, 0, len) != 0 {
         say(b"FALLOC_FAIL\n");
