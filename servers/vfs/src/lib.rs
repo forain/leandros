@@ -2673,12 +2673,16 @@ pub fn fuse_port(port: u32) -> bool {
     let slot = &FUSE_PC[port as usize % 64];
     let v = slot.load(atomic::Ordering::Relaxed);
     if v != 0 && v >> 1 == port { return v & 1 != 0; }
+    let g0 = FUSE_PC_GEN.load(atomic::Ordering::Acquire);
     let r = fuse_port_slow(port);
-    if port < 0x7fff_ffff { slot.store(port << 1 | r as u32, atomic::Ordering::Relaxed); }
+    if port < 0x7fff_ffff && FUSE_PC_GEN.load(atomic::Ordering::Acquire) == g0 { slot.store(port << 1 | r as u32, atomic::Ordering::Relaxed); }
     r
 }
 static FUSE_PC: [core::sync::atomic::AtomicU32; 64] = [const { core::sync::atomic::AtomicU32::new(0) }; 64];
-fn fuse_pc_clear() { for s in FUSE_PC.iter() { s.store(0, atomic::Ordering::Relaxed); } }
+static FUSE_PC_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Called with the mount table lock held, after the change: a slow answer computed before it cannot be stored.
+fn fuse_pc_clear() { FUSE_PC_GEN.fetch_add(1, atomic::Ordering::Release); fuse_pc_clear_slots(); }
+fn fuse_pc_clear_slots() { for s in FUSE_PC.iter() { s.store(0, atomic::Ordering::Relaxed); } }
 fn fuse_port_slow(port: u32) -> bool {
     MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && (e.fstype == "fuse" || e.fstype.starts_with("fuse.") || e.fstype == "fuseblk"))
 }
@@ -2763,7 +2767,6 @@ pub fn register_mount_dev(prefix: &'static str, port: u32, device: &'static str,
     // `cp -a /a/f /b/f` refuse "are the same file" and broke -xdev walks.
     let bdev = block::lookup_dev_node(device.as_bytes())
         .map(block::dev_rdev).filter(|&d| d != 0).or(dev);
-    fuse_pc_clear();
     let mut m = MOUNTS.lock();
     let slot = match m.iter().position(|e| !e.in_use) {
         Some(i) => Some(i),
@@ -2774,6 +2777,7 @@ pub fn register_mount_dev(prefix: &'static str, port: u32, device: &'static str,
         let r = reg().add(prefix.as_bytes(), port, fstype, bdev, 0);
         fscore::fast::bind(port, r.id);
         m[i] = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, rdonly: false, dev: r.dev, mnt_id: r.mnt_id };
+        fuse_pc_clear();
         recount_tmp_nested(&*m);
     }
 }
@@ -3335,12 +3339,12 @@ pub fn list_mounts() -> alloc::vec::Vec<MountEntry> {
 
 /// Unregister a mounted filesystem at `prefix` (e.g. "/mnt").
 pub fn unregister_mount(prefix: &str) -> bool {
-    fuse_pc_clear();
     let mut m = MOUNTS.lock();
     if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) {
         fscore::fast::detach(slot.port);
         reg().remove(slot.prefix.as_bytes(), slot.port);
         *slot = MountEntry::empty();
+        fuse_pc_clear();
         while m.last().map_or(false, |e| !e.in_use) { m.pop(); }
         recount_tmp_nested(&*m);
         true
@@ -16354,7 +16358,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
             let reply = call_port(*port, proxy);
             let raw = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
             if raw < 0 { (POLLERR, 0, sched::POLL_TAG_ALL) } else {
-                (raw as u32, u64::from_le_bytes(reply.data[8..16].try_into().unwrap_or([0u8; 8])), sched::POLL_TAG_ALL)
+                (raw as u32, u64::from_le_bytes(reply.data[8..16].try_into().unwrap_or([0u8; 8])), sched::poll_tag(sched::poll_class::FUSE, 0))
             }
         }
         VnodeKind::RamFile { .. } | VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }

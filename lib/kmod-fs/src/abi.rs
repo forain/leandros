@@ -417,6 +417,8 @@ pub mod sys_fsk {
         pub fn kapi_copy_raw(dst: *mut u8, src: *const u8, len: usize) -> usize;
         /// Wake every poller (`sched::wake_poll`).
         pub fn kapi_poll_wake();
+        /// Wake the pollers whose interest names poll object (class, index) (`sched::wake_poll_tagged(poll_tag(..))`).
+        pub fn kapi_poll_wake_class(class: u32, index: u32);
         /// `block_on_poll_*`: prepare (deadline in `kapi_monotonic_ns` units, 0 = none), then commit
         /// (sleep until woken or the deadline) or cancel. Only from a thread that may sleep.
         pub fn kapi_poll_prepare_until(deadline_ns: u64);

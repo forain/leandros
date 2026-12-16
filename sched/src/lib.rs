@@ -4159,6 +4159,8 @@ pub mod poll_class {
     /// GPU fence / syncobj waiters (DRM_IOCTL_SYNCOBJ_*WAIT, the backends'
     /// `wait_fences`, v3d BO waits): one object, index 0 — see
     /// `POLL_TAG_SYNCOBJ`.
+    /// FUSE: index 0 = pollers of FUSE files (NOTIFY_POLL wakes them), index 1 = FUSE's own request/POLL-reply traffic.
+    pub const FUSE: u32 = 31;
     pub const SYNCOBJ: u32 = 18;
     /// A signalfd, indexed by the polling thread group. No producer wakes it
     /// by tag: every signal post (`deliver_signal*`, `try_deliver_signal*`)

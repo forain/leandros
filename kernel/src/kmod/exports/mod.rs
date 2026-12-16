@@ -456,6 +456,7 @@ ksymtab! {
     sym!("kapi_kstore_ops", kapi_kstore_ops),
     sym!("kapi_copy_raw", kapi_copy_raw),
     sym!("kapi_poll_wake", kapi_poll_wake),
+    sym!("kapi_poll_wake_class", kapi_poll_wake_class),
     sym!("kapi_poll_prepare_until", kapi_poll_prepare_until),
     sym!("kapi_poll_commit", kapi_poll_commit),
     sym!("kapi_poll_cancel", kapi_poll_cancel),

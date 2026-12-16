@@ -62,9 +62,6 @@ pub struct FuseFs {
     no_poll: AtomicBool, no_ioctl: AtomicBool, no_copy: AtomicBool,
     /// Bumped by FUSE_NOTIFY_POLL (the poll edge counter).
     poll_gen: AtomicU64,
-    /// (ino, fh) -> notify generation of its last not-ready POLL answer: until a NOTIFY_POLL the daemon is not asked again
-    /// (it promised the notification; asking on every wakeup would wake the pollers again: a spin).
-    poll_idle: Mutex<BTreeMap<(u64, u64), u64>>,
 }
 
 fn eno(e: i32) -> Errno { Errno(if e < 0 { -e } else { e }) }
@@ -99,7 +96,7 @@ impl FuseFs {
         nodes.insert(1, Node { nlookup: 1, kind: S_IFDIR, gen: 0, tick: 0 });
         FuseFs {
             tr, cfg, sv: kenv::ServeBind::new(), ctr: Counters::default(), pc: Pc::new(),
-            no_poll: AtomicBool::new(false), no_ioctl: AtomicBool::new(false), no_copy: AtomicBool::new(false), poll_gen: AtomicU64::new(0), poll_idle: Mutex::new(BTreeMap::new()),
+            no_poll: AtomicBool::new(false), no_ioctl: AtomicBool::new(false), no_copy: AtomicBool::new(false), poll_gen: AtomicU64::new(0),
             st: Mutex::new(St { nodes, handles: BTreeMap::new(), clock: 0, no_access: false, no_create: false, no_open: false, no_opendir: false }),
         }
     }
@@ -251,7 +248,7 @@ impl FuseFs {
     /// Handle one decoded notification message body (`code`, payload after the 16 byte header).
     pub fn notify(&self, code: i32, p: &[u8]) {
         match code {
-            NOTIFY_POLL => { self.poll_gen.fetch_add(1, Relaxed); kenv::wake_poll(); }
+            NOTIFY_POLL => { self.poll_gen.fetch_add(1, Relaxed); kenv::wake_class(crate::POLL_CLASS, 0); }
             NOTIFY_STORE => self.notify_store(p),
             NOTIFY_RETRIEVE => self.notify_retrieve(p),
             NOTIFY_INVAL_INODE if p.len() >= 24 => self.notify_inval_inode(u64_at(p, 0), u64_at(p, 8) as i64, u64_at(p, 16) as i64),
@@ -588,7 +585,6 @@ impl FuseFs {
     }
 
     fn do_release(&self, ino: Ino, fh: Fh, _cx: &Cx) {
-        self.poll_idle.lock().remove(&(ino.0, fh.0));
         // Dirty pages go to the daemon while a writable handle (their credentials) still exists.
         if let Some(h) = self.hd_of(ino, fh) { if !h.dir && !h.noop { let _ = self.flush_inode(ino, Some(fh)); } }
         let hd = {
@@ -695,16 +691,10 @@ impl FileOps for FuseFs {
         let dflt = ev & (POLLIN | POLLOUT);
         if self.no_poll.load(Relaxed) { return Ok(dflt); }
         self.known(ino)?;
-        let g = self.poll_gen.load(Relaxed);
-        if self.poll_idle.lock().get(&(ino.0, fh.0)) == Some(&g) { return Ok(0); }
         let mut b = [0u8; 24];
         p64(&mut b, 0, fh.0); p64(&mut b, 8, fh.0); p32(&mut b, 16, 1); p32(&mut b, 20, ev);
         match self.call(POLL, ino.0, &Self::cr(&Self::cx_now()), &[&b]) {
-            Ok(r) if r.len() >= 4 => {
-                let rev = u32_at(&r, 0);
-                if rev & ev == 0 { self.poll_idle.lock().insert((ino.0, fh.0), g); } else { self.poll_idle.lock().remove(&(ino.0, fh.0)); }
-                Ok(rev)
-            }
+            Ok(r) if r.len() >= 4 => Ok(u32_at(&r, 0)),
             Ok(_) => Err(EIO),
             Err(e) if e == ENOSYS => { self.no_poll.store(true, Relaxed); Ok(dflt) }
             Err(e) => Err(e),

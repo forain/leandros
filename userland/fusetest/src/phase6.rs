@@ -92,6 +92,7 @@ unsafe fn daemon6(fd: i32) -> ! {
                     match data.first() {
                         Some(b'R') => { READY6 = true; let mut h = [0u8; 8]; p64(&mut h, 0, 100 + N_P); notify6(fd, 1, &h); }
                         Some(b'N') => { NOCOPY6 = true; }
+                        Some(b'U') => { READY6 = false; }
                         Some(b'S') => {
                             let mut h = [0u8; 44]; p64(&mut h, 0, N_S); p64(&mut h, 8, 100); p32(&mut h, 16, 20);
                             for i in 0..20 { h[24 + i] = b'a' + i as u8; }
@@ -216,6 +217,7 @@ pub unsafe fn phase6() {
         verdict(b"fuse6_poll_blocks_until_notify", r1 == 1 && ev & 1 != 0 && dt >= 250 && dt < 3000);
         let mut st = 0i32; wait4(cp, &mut st, 0, core::ptr::null_mut());
         let s = stats6();
+        
         verdict(b"fuse6_poll_asks_for_notify", s[2] & 1 == 1 && s[7] >= 2 && s[7] <= 4); // few POLL requests over the block: no self-wake spin
         let (r2, _) = poll_in(p, 0);
         verdict(b"fuse6_poll_ready_after", r2 == 1);
@@ -270,6 +272,26 @@ pub unsafe fn phase6() {
         ctl6(b'S');
         let after = stat_mode_size(b"/tmp/fusemnt6/s\0").map(|x| x.1);
         verdict(b"fuse6_notify_store_extends_size", before == Some(0) && after == Some(120));
+    }
+
+    // poll(fd, 0) of a file that answered not-ready asks the daemon again; a daemon that dies under a parked ppoll gives POLLERR.
+    {
+        ctl6(b'U');
+        let p = open6(b"p", O_RDONLY);
+        let n0 = stats6()[7];
+        let (r0, _) = poll_in(p, 0);
+        let (r1, _) = poll_in(p, 0);
+        let n1 = stats6()[7];
+        verdict(b"fuse6_poll_zero_reasks_daemon", r0 == 0 && r1 == 0 && n1 >= n0 + 2);
+        let cp = fork();
+        if cp == 0 { usleep(300_000); syscall2(SYS_KILL, dpid as usize, 9); exit(0); }
+        let t0 = now_ms();
+        let (r2, ev) = poll_in(p, 5000);
+        let dt = now_ms() - t0;
+        if !(dt < 1500) { say(b"  deathpoll r="); num(r2 as i64); say(b" dt="); num(dt); say(b"\n"); }
+        verdict(b"fuse6_daemon_death_wakes_poller", dt < 1500 && (r2 < 0 || (r2 == 1 && ev & 8 != 0)));
+        let mut st = 0i32; wait4(cp, &mut st, 0, core::ptr::null_mut());
+        close(p);
     }
 
     let mut um = -1;
