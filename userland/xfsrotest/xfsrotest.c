@@ -23,6 +23,7 @@
 #include <sys/types.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#include <sys/syscall.h>
 
 static int fails;
 static void rep(const char *n, int ok) { printf("%s: %s\n", n, ok ? "PASS" : "FAIL"); fflush(stdout); if (!ok) fails++; }
@@ -346,6 +347,15 @@ static void mmap_tests(void) {
 #ifndef O_DIRECT
 #define O_DIRECT 040000
 #endif
+static long meminfo_cached(void) {
+	char b[2048]; int fd = open("/proc/meminfo", O_RDONLY);
+	if (fd < 0) return -1;
+	ssize_t n = read(fd, b, sizeof b - 1); close(fd);
+	if (n <= 0) return -1;
+	b[n] = 0;
+	char *c = strstr(b, "Cached:");
+	return c ? atol(c + 7) : -1;
+}
 static void odirect_tests(void) {
 	int tried = 0, ok = 0, einval = 0, tried_e = 0, tail_ok = 0, tried_t = 0;
 	static uint8_t raw[(1 << 16) + 4096];
@@ -384,6 +394,45 @@ static void odirect_tests(void) {
 	rep("odirect_read_hash", tried > 0 && ok == tried);
 	rep("odirect_misaligned_einval", tried_e > 0 && einval == tried_e);
 	rep("odirect_short_read_eof", tail_ok == tried_t);
+
+	/* statx STATX_DIOALIGN: max(512, device logical block size), a power of two. */
+	{
+		struct { uint32_t mask; uint32_t pad[63]; } sx;
+		memset(&sx, 0, sizeof sx);
+		char sp[600] = ""; int rc = -1;
+		for (size_t i = 0; i < g_hash.n; i++) {
+			struct stat st; snprintf(sp, sizeof sp, "%s/%s", g_root, g_hash.v[i] + 66);
+			if (stat(sp, &st) == 0 && S_ISREG(st.st_mode)) break;
+			sp[0] = 0;
+		}
+		if (sp[0]) rc = syscall(SYS_statx, AT_FDCWD, sp, 0, 0x2000, &sx);
+		uint32_t ma = sx.pad[37], oa = sx.pad[38]; /* stx_dio_mem_align@152, stx_dio_offset_align@156 */
+		rep("statx_dioalign", rc == 0 && (sx.mask & 0x2000) && ma >= 512 && oa >= 512 && ma <= 4096 && oa <= 4096
+		    && !(ma & (ma - 1)) && !(oa & (oa - 1)));
+	}
+	/* A direct read of a large file leaves /proc/meminfo Cached alone (buffered would add its size). */
+	{
+		long best = -1; char bp[600] = "";
+		for (size_t i = 0; i < g_hash.n; i++) {
+			char fp[600]; snprintf(fp, sizeof fp, "%s/%s", g_root, g_hash.v[i] + 66);
+			struct stat st;
+			if (stat(fp, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > best) { best = st.st_size; strcpy(bp, fp); }
+		}
+		if (best >= 4 << 20) {
+			long c0 = meminfo_cached(), c1 = -1;
+			int fd = open(bp, O_RDONLY | O_DIRECT);
+			long tot = 0;
+			if (fd >= 0) {
+				ssize_t n; off_t off = 0;
+				while (tot < (4 << 20) && (n = pread(fd, buf, 1 << 16, off)) > 0) { tot += n; off += n; }
+				c1 = meminfo_cached();
+				close(fd);
+			}
+			rep("odirect_bypasses_pagecache", c0 >= 0 && c1 >= 0 && tot >= (4 << 20) && c1 - c0 < 2048);
+		} else {
+			printf("odirect_bypasses_pagecache: SKIP (no file >= 4 MiB)\n");
+		}
+	}
 }
 
 /* exec: run an ELF executable stored on the xfs image (when the image has one), then 50 exec's of it. */

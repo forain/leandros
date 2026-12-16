@@ -556,6 +556,12 @@ pub fn dev_for_rdev(major: u32, minor: u32) -> Option<u16> {
     b.iter().position(|e| e.in_use && e.major == major && e.minor == minor).map(|i| i as u16)
 }
 
+/// Logical block size of the block device numbered `major:minor` (None if not registered).
+pub fn lbs_of_rdev(major: u32, minor: u32) -> Option<u32> {
+    let b = synced();
+    b.iter().find(|e| e.in_use && e.major == major && e.minor == minor).map(|e| e.lbs)
+}
+
 /// The `idx`-th visible device's `(major, minor)`, in `/sys/class/block` order
 /// (the entries of `/sys/dev/block`).
 pub fn rdev_at(idx: usize) -> Option<(u32, u32)> {
