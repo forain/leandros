@@ -107,13 +107,15 @@ config NVIDIA
 	  Both need NVIDIA's libnvrm.a (ports/openrm/build.sh).
 
 config KVM
-	bool "KVM host support (/dev/kvm, Linux KVM ioctl ABI)"
+	tristate "KVM host support (/dev/kvm, Linux KVM ioctl ABI)"
 	depends on ARCH_ARM64 || ARCH_X86_64
 	default n
 	help
 	  Keep the kernel at EL2 with VHE (HCR_EL2.E2H=TGE=1) instead of
 	  dropping to EL1 at boot. Off: every entry path drops to EL1 exactly
 	  as before. Cargo feature drv-kvm.
+	  =m is reserved for the loadable /dev/kvm module (modsplit2 K5): until it lands the kernel still
+	  boots at EL2/VHE (KVM_HOST) but has no /dev/kvm. Default n.
 	  On x86_64 the AMD SVM backend is used: /dev/kvm exists on a host with
 	  nested page tables, nothing else changes at boot.
 
@@ -130,3 +132,9 @@ config KVM
 	  measured cost of the default.
 
 source "drivers/Kconfig"
+
+config KVM_HOST
+	def_bool KVM != n
+	help
+	  Hidden. Set when KVM is y or m: the EL2/VHE host substrate (aarch64 entry, hyp, CNTHP tick, kexec
+	  stub hooks) stays built in. Cargo feature drv-kvm-host.

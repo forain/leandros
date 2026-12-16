@@ -64,10 +64,10 @@ core::arch::global_asm!(
 );
 // KVM_VHE selects the entry behaviour at EL2 (entry_aarch64.s): 0 = drop to EL1
 // (the only behaviour of a default build), 1 = stay at EL2 with VHE when the
-// CPU has it (Kconfig KVM / feature drv-kvm).
-#[cfg(all(target_arch = "aarch64", feature = "drv-kvm"))]
+// CPU has it (Kconfig KVM_HOST / feature drv-kvm-host).
+#[cfg(all(target_arch = "aarch64", feature = "drv-kvm-host"))]
 core::arch::global_asm!(".equ KVM_VHE, 1");
-#[cfg(all(target_arch = "aarch64", not(feature = "drv-kvm")))]
+#[cfg(all(target_arch = "aarch64", not(feature = "drv-kvm-host")))]
 core::arch::global_asm!(".equ KVM_VHE, 0");
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(include_str!("entry_aarch64.s"));
