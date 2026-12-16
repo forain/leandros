@@ -4501,6 +4501,7 @@ unsafe fn test_pathsem_on(root: &[u8], name: &[u8]) -> bool {
     syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/ls"), 0);
     syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/ls2"), 0);
     syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f"), 0);
+    syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/ldang"), 0);
     syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/d/sub"), 0x200);
     syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/d"), 0x200);
     syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, rp, 0x200);
@@ -4565,11 +4566,96 @@ unsafe fn test_pathsem_on(root: &[u8], name: &[u8]) -> bool {
     chk!(b"readlink f/", syscall4(SYS_READLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/f/"), st.as_mut_ptr() as usize, 64) as isize, -20);
     chk!(b"readlink ls/", syscall4(SYS_READLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/ls/"), st.as_mut_ptr() as usize, 64) as isize, -22);
     chk!(b"readlink ls", (syscall4(SYS_READLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/ls"), st.as_mut_ptr() as usize, 64) as isize > 0) as isize, 1);
+    // Linux-derived (host Linux reference run): O_CREAT / write modes with a trailing slash, `link/` of a symlink
+    syscall3(SYS_SYMLINKAT, b"nonex\0".as_ptr() as usize, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/ldang"));
+    {
+        let op = |p: usize, fl: i32| syscall4(leandros_libc::syscall::nr::OPENAT, AT_FDCWD as usize, p, fl as usize, 0o644) as isize;
+        let (cw, cr) = (O_CREAT | O_WRONLY, O_CREAT | O_RDONLY);
+        chk!(b"open new/ creat wr", op(ps_p(&mut b[1], base, b"/new/"), cw), -21);
+        chk!(b"open new/ creat rd", op(ps_p(&mut b[1], base, b"/new/"), cr), -21);
+        chk!(b"new/ not created", ps_stat(ps_p(&mut b[1], base, b"/new"), 0x100, &mut st), -2);
+        chk!(b"open new/ creat dir", op(ps_p(&mut b[1], base, b"/new/"), cr | O_DIRECTORY_X), -22);
+        chk!(b"open d/ wr", op(ps_p(&mut b[1], base, b"/d/"), O_WRONLY), -21);
+        chk!(b"open d/ rdwr", op(ps_p(&mut b[1], base, b"/d/"), O_RDWR), -21);
+        chk!(b"open d/ creat rd", op(ps_p(&mut b[1], base, b"/d/"), cr), -21);
+        chk!(b"open f/ creat wr", op(ps_p(&mut b[1], base, b"/f/"), cw), -21);
+        chk!(b"open f/ creat rd", op(ps_p(&mut b[1], base, b"/f/"), cr), -21);
+        chk!(b"open ls/ wr", op(ps_p(&mut b[1], base, b"/ls/"), O_WRONLY), -21);
+        chk!(b"open ls/ creat rd", op(ps_p(&mut b[1], base, b"/ls/"), cr), -21);
+        chk!(b"open ls/ creat wr", op(ps_p(&mut b[1], base, b"/ls/"), cw), -21);
+        chk!(b"open lf/ creat rd", op(ps_p(&mut b[1], base, b"/lf/"), cr), -21);
+        chk!(b"open lf/ rd", op(ps_p(&mut b[1], base, b"/lf/"), O_RDONLY), -20);
+        chk!(b"open ldang/ creat wr", op(ps_p(&mut b[1], base, b"/ldang/"), cw), -21);
+        chk!(b"open ldang/ rd", op(ps_p(&mut b[1], base, b"/ldang/"), O_RDONLY), -2);
+        chk!(b"open missing/ rd", op(ps_p(&mut b[1], base, b"/missing/"), O_RDONLY), -2);
+        chk!(b"open new/. creat", op(ps_p(&mut b[1], base, b"/new/."), cw), -2);
+    }
+    // unlink / rmdir / rename / create of `link/` and `dir/`: Linux answers ENOTDIR for a symlink (not EISDIR)
+    {
+        let ul = |p: usize, fl: usize| syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, p, fl) as isize;
+        let rn = |a: usize, c: usize| syscall4(SYS_RENAMEAT_PS, AT_FDCWD as usize, a, AT_FDCWD as usize, c) as isize;
+        chk!(b"unlink ls/", ul(ps_p(&mut b[1], base, b"/ls/"), 0), -20);
+        chk!(b"unlink lf/", ul(ps_p(&mut b[1], base, b"/lf/"), 0), -20);
+        chk!(b"unlink d/", ul(ps_p(&mut b[1], base, b"/d/"), 0), -21);
+        chk!(b"unlink ldang/", ul(ps_p(&mut b[1], base, b"/ldang/"), 0), -20);
+        chk!(b"unlink missing/", ul(ps_p(&mut b[1], base, b"/missing/"), 0), -2);
+        chk!(b"rmdir ldang/", ul(ps_p(&mut b[1], base, b"/ldang/"), 0x200), -20);
+        chk!(b"rmdir lf/", ul(ps_p(&mut b[1], base, b"/lf/"), 0x200), -20);
+        chk!(b"rename ls/ x", rn(ps_p(&mut b[1], base, b"/ls/"), ps_p(&mut b[2], base, b"/x1")), -20);
+        chk!(b"rename lf/ x", rn(ps_p(&mut b[1], base, b"/lf/"), ps_p(&mut b[2], base, b"/x1")), -20);
+        chk!(b"rename d/ ls/", rn(ps_p(&mut b[1], base, b"/d/"), ps_p(&mut b[2], base, b"/ls/")), -20);
+        chk!(b"rename ls d/", rn(ps_p(&mut b[1], base, b"/ls"), ps_p(&mut b[2], base, b"/d/")), -20);
+        chk!(b"rename f x/", rn(ps_p(&mut b[1], base, b"/f"), ps_p(&mut b[2], base, b"/x/")), -20);
+        chk!(b"rename f f2/", rn(ps_p(&mut b[1], base, b"/f"), ps_p(&mut b[2], base, b"/f2/")), -20);
+        chk!(b"rename ldang/ zz", rn(ps_p(&mut b[1], base, b"/ldang/"), ps_p(&mut b[2], base, b"/zz")), -20);
+        chk!(b"rename missing/ zz", rn(ps_p(&mut b[1], base, b"/missing/"), ps_p(&mut b[2], base, b"/zz")), -2);
+        let mk = |p: usize| syscall3(SYS_MKDIRAT_PS, AT_FDCWD as usize, p, 0o755) as isize;
+        chk!(b"mkdir ls/", mk(ps_p(&mut b[1], base, b"/ls/")), -17);
+        chk!(b"mkdir ldang/", mk(ps_p(&mut b[1], base, b"/ldang/")), -17);
+        chk!(b"symlink ls/", syscall3(SYS_SYMLINKAT, b"a\0".as_ptr() as usize, AT_FDCWD as usize, ps_p(&mut b[1], base, b"/ls/")) as isize, -17);
+        // callers that resolved with the old textual rule: chdir / truncate (and so mount, chroot, statfs, setxattr)
+        chk!(b"chdir f/", syscall1(SYS_CHDIR_, ps_p(&mut b[1], base, b"/f/")) as isize, -20);
+        chk!(b"chdir lf/", syscall1(SYS_CHDIR_, ps_p(&mut b[1], base, b"/lf/")) as isize, -20);
+        chk!(b"truncate f/", syscall2(SYS_TRUNCATE_, ps_p(&mut b[1], base, b"/f/"), 0) as isize, -20);
+        chk!(b"truncate lf/", syscall2(SYS_TRUNCATE_, ps_p(&mut b[1], base, b"/lf/"), 0) as isize, -20);
+        chk!(b"truncate missing/", syscall2(SYS_TRUNCATE_, ps_p(&mut b[1], base, b"/missing/"), 0) as isize, -2);
+    }
+    // openat2: flag / size / resolve validation and RESOLVE_* (Linux reference values)
+    {
+        // struct open_how { flags, mode, resolve }
+        let o2 = |p: usize, fl: u64, mode: u64, res: u64, sz: usize| -> isize {
+            let how = [fl, mode, res, 0u64];
+            syscall4(437, AT_FDCWD as usize, p, how.as_ptr() as usize, sz) as isize
+        };
+        let fp = ps_p(&mut b[1], base, b"/f");
+        let cl = |r: isize| { if r >= 0 { close(r as i32); } r };
+        chk!(b"openat2 new3/ creat", o2(ps_p(&mut b[2], base, b"/new3/"), (O_CREAT | O_WRONLY) as u64, 0, 0, 24), -21);
+        chk!(b"openat2 flag bit40", o2(fp, 1u64 << 40, 0, 0, 24), -22);
+        chk!(b"openat2 flag bit31", o2(fp, 0x8000_0000, 0, 0, 24), -22);
+        chk!(b"openat2 resolve bad", o2(fp, 0, 0, 1u64 << 20, 24), -22);
+        chk!(b"openat2 resolve 0x40", o2(fp, 0, 0, 0x40, 24), -22);
+        chk!(b"openat2 beneath+inroot", o2(fp, 0, 0, 0x08 | 0x10, 24), -22);
+        chk!(b"openat2 mode w/o creat", o2(fp, 0, 0o644, 0, 24), -22);
+        chk!(b"openat2 mode bad", o2(ps_p(&mut b[2], base, b"/new4"), O_CREAT as u64, 0xffff, 0, 24), -22);
+        chk!(b"openat2 tmpfile rdonly", o2(rp, 0o20000000 | O_DIRECTORY_X as u64, 0, 0, 24), -22);
+        chk!(b"openat2 size 23", o2(fp, 0, 0, 0, 23), -22);
+        chk!(b"openat2 size 0", o2(fp, 0, 0, 0, 0), -22);
+        chk!(b"openat2 size 8192", o2(fp, 0, 0, 0, 8192), -7);
+        chk!(b"openat2 plain", (cl(o2(fp, 0, 0, 0, 24)) >= 0) as isize, 1);
+        chk!(b"openat2 xdev (path crosses a mount)", o2(fp, 0, 0, 0x01, 24), -18);
+        chk!(b"openat2 cached", (cl(o2(fp, 0, 0, 0x20, 24)) >= 0) as isize, 1);
+        chk!(b"openat2 cached+creat", o2(fp, O_CREAT as u64, 0, 0x20, 24), -22);
+        chk!(b"openat2 nosymlinks ls", o2(ps_p(&mut b[2], base, b"/ls"), 0, 0, 0x04, 24), -40);
+        chk!(b"openat2 nosymlinks nofollow", o2(ps_p(&mut b[2], base, b"/ls"), O_NOFOLLOW_X as u64, 0, 0x04, 24), -40);
+        chk!(b"openat2 beneath ..", o2(ps_p(&mut b[2], base, b"/../f"), 0, 0, 0x08, 24), -18);
+        chk!(b"openat2 beneath abs", o2(fp, 0, 0, 0x08, 24), -18);
+        chk!(b"openat2 nomagic exe", o2(b"/proc/self/exe\0".as_ptr() as usize, 0, 0, 0x02, 24), -40);
+    }
     // still intact after the refusals
     chk!(b"f survives", ps_stat(ps_p(&mut b[1], base, b"/f"), 0, &mut st), 0);
     chk!(b"ls survives", ps_stat(ps_p(&mut b[1], base, b"/ls"), 0x100, &mut st), 0);
     // clean up
-    for s in [&b"/lf"[..], b"/ls", b"/ls2", b"/f"] { syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, s), 0); }
+    for s in [&b"/lf"[..], b"/ls", b"/ls2", b"/ldang", b"/f"] { syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, s), 0); }
     for s in [&b"/d/sub"[..], b"/d"] { syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, ps_p(&mut b[1], base, s), 0x200); }
     syscall3(SYS_UNLINKAT_PS, AT_FDCWD as usize, rp, 0x200);
     let _ = (&mut st, &mut st2);

@@ -9530,6 +9530,10 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize
             return r;
         }
     }
+    if open_creat_dir_invalid(uflags) { return -22; }
+    if uflags & OPEN_O_CREAT != 0 {
+        if let Some(e) = creat_slash_check(dirfd, path_ptr) { return e; }
+    }
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     let flags = uflags;
     let path = if flags & OPEN_O_NOFOLLOW == 0 {
@@ -9575,6 +9579,32 @@ fn lstat_magic_link(ns: &[u8], statbuf_ptr: usize) -> Option<isize> {
     let (u, g) = sched::cred::ids_of(pid).map(|(u, g)| (u[1], g[1])).unwrap_or((0, 0));
     vfs::write_stat_full(statbuf_ptr, mode, 1, 0, ino, u, g);
     Some(0)
+}
+
+/// O_CREAT in the VFS (x86_64) open-flag layout.
+const OPEN_O_CREAT: usize = 0o100;
+
+/// open(O_CREAT) of a name with a trailing slash ("new/", "f/", "link/"): Linux checks the way to the name (every
+/// component before it must exist and be a directory) and then answers EISDIR whatever the name is, without looking
+/// it up. `Some(errno)` when the open ends here; `None` for any other path (no trailing slash, or a final `.`/`..`).
+/// build_open_flags(): O_CREAT|O_DIRECTORY (not O_TMPFILE) and a read-only O_TMPFILE are EINVAL.
+fn open_creat_dir_invalid(flags: usize) -> bool {
+    const O_DIRECTORY: usize = 0o200000;
+    const O_TMPFILE: usize = 0o20000000 | O_DIRECTORY;
+    if flags & O_TMPFILE == O_TMPFILE { return flags & 3 == 0; }
+    flags & OPEN_O_CREAT != 0 && flags & O_DIRECTORY != 0
+}
+
+fn creat_slash_check(dirfd: usize, path_ptr: usize) -> Option<isize> {
+    let raw = match copy_user_path(path_ptr) { Ok(r) => r, Err(e) => return Some(e) };
+    let mut t: &[u8] = &raw;
+    while t.len() > 1 && t.last() == Some(&b'/') { t = &t[..t.len() - 1]; }
+    if t.len() == raw.len() || t == b"/" { return None; }
+    let at = t.iter().rposition(|&b| b == b'/');
+    let name = &t[at.map_or(0, |i| i + 1)..];
+    if name == b"." || name == b".." { return None; }
+    let parent: &[u8] = match at { Some(i) => &t[..=i], None => b"./" };
+    Some(match resolve_at_ns_ex(dirfd, parent, PathMode::Follow) { Ok(_) => -21, Err(e) => e })
 }
 
 /// O_NOFOLLOW in the VFS (x86_64) open-flag layout.
@@ -9809,6 +9839,10 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
     if resolve & RESOLVE_BENEATH != 0 && resolve & RESOLVE_IN_ROOT != 0 { return -22; }
     if resolve & RESOLVE_CACHED != 0 && flags & (O_CREAT | O_TRUNC | O_TMPFILE) != 0 { return -22; }
 
+    if open_creat_dir_invalid(flags) { return -22; }
+    if flags & O_CREAT != 0 {
+        if let Some(e) = creat_slash_check(dirfd, path_ptr) { return e; }
+    }
     let resolve = resolve & !RESOLVE_CACHED;
     if resolve == 0 {
         let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
@@ -9822,6 +9856,9 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
     // O_NOFOLLOW (and O_PATH|O_NOFOLLOW) acts on a final symlink itself.
     let follow_final = flags & O_NOFOLLOW == 0;
     let ns = match resolve_scoped(dirfd, &raw, resolve, follow_final) { Ok(p) => p, Err(e) => return e };
+    if !follow_final && resolve & RESOLVE_NO_SYMLINKS != 0 && flags & O_PATH == 0 {
+        if let Ok((m, _)) = ns_lstat(&ns) { if m & 0o170000 == 0o120000 { return -40; } }
+    }
     let kp = match KPath::from_ns(ns) { Ok(k) => k, Err(e) => return e };
     let kp = if follow_final {
         match follow_magic_final(kp) { Ok(k) => k, Err(e) => return e }
@@ -14081,7 +14118,8 @@ fn resolve_user_path(path_ptr: usize) -> Result<KPath, isize> {
     // An empty path is ENOENT, never "the cwd" — resolve_ns() would happily
     // hand back the cwd for it, silently turning stat("") into stat(".").
     if raw.is_empty() { return Err(-2); }
-    let ns = resolve_ns(&raw)?;
+    // A trailing slash / `..` after a name goes through the same component walk as the *at() family.
+    let ns = resolve_at_ns_ex(AT_FDCWD, &raw, PathMode::Follow)?;
     // The hidden superblock roots (memfs instances are mounts at them) are never nameable from user space.
     // (Only a path the caller spelled: a chroot into a tmpfs mount keeps the hidden root as its own root.)
     if raw.first() == Some(&b'/') && vfs::mnt::is_sb_path(&raw) { return Err(-2); }
@@ -14205,6 +14243,8 @@ fn path_walk(dirfd: usize, raw: &[u8], mode: PathMode, dir: bool) -> Result<Vec<
     let res = resolve_scoped(dirfd, raw, 0, dir && mode == PathMode::Follow)?;
     if dir && mode != PathMode::Create {
         if let Ok((m, _)) = ns_lstat(&res) {
+            // Followed to the end, a symlink still standing is a dangling one: ENOENT.
+            if mode == PathMode::Follow && m & S_IFMT == 0o120000 { return Err(-2); }
             if m & S_IFMT != S_IFDIR { return Err(-20); }
         }
     }
@@ -19463,6 +19503,15 @@ fn sys_renameat(olddirfd: usize, old_path_ptr: usize,
     const RENAME_NOREPLACE: usize = 1;
     let old = match resolve_at_path_ex(olddirfd, old_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
     let new = match resolve_at_path_ex(newdirfd, new_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
+    // A destination spelled with a trailing slash names a directory: a source that is not one (a symlink included,
+    // it is not followed) is ENOTDIR, before anything is renamed (the slash is gone from the resolved path).
+    if let Ok(nraw) = copy_user_path(new_path_ptr) {
+        if nraw.len() > 1 && nraw.last() == Some(&b'/') {
+            if let Ok((m, _)) = ns_lstat(old.ns_bytes()) {
+                if m & 0o170000 != 0o040000 { return -20; }
+            }
+        }
+    }
     // EXCHANGE (2) / WHITEOUT (4) only where the filesystem implements them (memfs); EINVAL elsewhere.
     let extra_ok = flags & !(RENAME_NOREPLACE | 6) == 0 && memfs_server::covers(old.bytes()) && memfs_server::covers(new.bytes());
     if flags & !RENAME_NOREPLACE != 0 && !extra_ok { return -22; } // EINVAL
