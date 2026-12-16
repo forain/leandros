@@ -22,3 +22,25 @@ pub unsafe fn fsync_paths(argc: i32, argv: *const *const u8) -> i32 {
     }
     0
 }
+
+#[cfg(target_arch = "aarch64")]
+const SYS_FALLOC: usize = 47;
+#[cfg(target_arch = "x86_64")]
+const SYS_FALLOC: usize = 285;
+
+/// `f2fstest falloc PATH LEN`: fallocate(fd, 0, 0, LEN) (the guest has no fallocate(1)).
+pub unsafe fn falloc(argc: i32, argv: *const *const u8) -> i32 {
+    if argc < 4 { return 2; }
+    let p = *argv.add(2);
+    let mut len = 0usize;
+    let mut q = *argv.add(3);
+    while *q != 0 { len = len * 10 + (*q - b'0') as usize; q = q.add(1); }
+    let fd = open(p, O_WRONLY, 0);
+    if fd < 0 || leandros_libc::syscall::syscall4(SYS_FALLOC, fd as usize, 0, 0, len) != 0 {
+        say(b"FALLOC_FAIL\n");
+        return 1;
+    }
+    close(fd);
+    say(b"FALLOC_OK\n");
+    0
+}

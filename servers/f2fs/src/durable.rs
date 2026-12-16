@@ -1408,11 +1408,14 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         let main = ms.sb.main_blkaddr as u64;
         let mut data_idx: Vec<usize> = Vec::new();
         let mut node_idx: Vec<(usize, u32)> = Vec::new();
+        let mut seg_last = (u32::MAX, false);
         for i in 0..ms.cache.meta.len() {
             let m = ms.cache.meta[i];
             if !m.dirty || m.blk_no < main || m.blk_no == NULL_BLK { continue; }
-            if m.udata {
-                if m.owner == ino && sit_valid(ms, m.blk_no) { data_idx.push(i); }
+            // Classify by segment type: only node-log slots carry a footer (a directory
+            // block's filename bytes can mimic one); data slots are tagged by owner.
+            if !crate::blk_in_node_seg(ms, m.blk_no, &mut seg_last) {
+                if m.udata && m.owner == ino && sit_valid(ms, m.blk_no) { data_idx.push(i); }
                 continue;
             }
             let (nid, own) = { let d = ms.cache.data(i); (footer_nid(d), footer_ino(d)) };
