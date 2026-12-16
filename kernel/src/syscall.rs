@@ -14081,7 +14081,8 @@ fn resolve_user_path(path_ptr: usize) -> Result<KPath, isize> {
     // An empty path is ENOENT, never "the cwd" — resolve_ns() would happily
     // hand back the cwd for it, silently turning stat("") into stat(".").
     if raw.is_empty() { return Err(-2); }
-    let ns = resolve_ns(&raw)?;
+    // A trailing slash / `..` after a name goes through the same component walk as the *at() family.
+    let ns = resolve_at_ns_ex(AT_FDCWD, &raw, PathMode::Follow)?;
     // The hidden superblock roots (memfs instances are mounts at them) are never nameable from user space.
     // (Only a path the caller spelled: a chroot into a tmpfs mount keeps the hidden root as its own root.)
     if raw.first() == Some(&b'/') && vfs::mnt::is_sb_path(&raw) { return Err(-2); }
