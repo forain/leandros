@@ -1278,12 +1278,8 @@ impl BlockCache {
             dbg_str("[F2FS] block cache exhausted: unsealed block written in place\n");
         } else if self.is_unsealed_slot(i) {
             let armed = self.eseal.armed && !(forced && self.evictu_disarm);
-            if !armed && !forced && self.probe == PROBE_ON
-                && CP_MUTEX.owner_raw() != sched::current_pid() as u32 + 1 {
-                // No seal to write: doom the request and let `with_mount` checkpoint (clears U)
-                // instead of dropping a block.
-                return self.backstop_doom();
-            }
+            // (`take_slot` abandoned the no-I/O probe before calling here, so there is no doom path:
+            // without a seal the mount fail-stops and the victim is dropped unwritten.)
             if !(armed && durable::eseal_write(dev, &mut self.eseal)) {
                 io_err_mark_why(dev, "unsealed eviction impossible: mount read-only");
                 self.set_flags(i, false, false);
@@ -1359,6 +1355,12 @@ impl BlockCache {
             return None;
         }
         let i = self.take_slot(dev);
+        if i == usize::MAX {
+            // No slot (write-back failed or nothing evictable): EIO for this request, never a panic.
+            self.read_failed = true;
+            self.scratch_r.fill(0);
+            return None;
+        }
         if !io_read_block(IO_READ_MISS, dev, blk, self.data_mut(i)) {
             // Never cache a failed read as valid zeros: the request reports
             // EIO, and the device refuses writes from now on (the mount is
@@ -1453,7 +1455,12 @@ impl BlockCache {
             Some(i) => { self.log_slot(i, false); i }
             None => {
                 let i = self.take_slot(dev);
-                if i == usize::MAX { return; }
+                if i == usize::MAX {
+                    // Doomed (probe missed): the request is redone. Otherwise the write cannot be
+                    // taken: report EIO instead of dropping it silently.
+                    if self.probe != PROBE_MISSED { self.read_failed = true; }
+                    return;
+                }
                 self.install(i, blk);
                 self.log_slot(i, true);
                 i
@@ -3309,6 +3316,7 @@ fn write_at(port: u32, slot: usize, buf: u64, total: usize, at: WritePos, caller
             act_code(VFS_WRITE);
             ms.cred = vfs_server::cred_of(caller_pid);
             if ms.read_only { return Err(-30); } // EROFS
+            if io_err(ms.dev) { return Err(-5); } // fail-stop: EIO
             if slot >= ms.open_files.len() || !ms.open_files[slot].in_use { return Err(-9); }
             if !ms.open_files[slot].writable { return Err(-13); } // EACCES
             let ino = ms.open_files[slot].inode;
@@ -9569,6 +9577,7 @@ fn handle_ioctl(ms: &mut MountState, file_id: u64, cmd: u64, arg: u64, cred: &xa
         FS_IOC_SETFLAGS => {
             let want = match sched::uaccess::read_user::<u32>(arg as usize) { Some(v) => v, None => return err_reply(-14) };
             if ms.read_only { return err_reply(-30); } // EROFS
+            if io_err(ms.dev) { return err_reply(-5); } // fail-stop: EIO
             let (owner, cur) = {
                 let b = ms.cache.read(ms.dev, iblkaddr as u64);
                 (inode_uid(b), r32(b, INO_FLAGS))
@@ -10634,7 +10643,7 @@ fn dispatch_msg(ms: &mut MountState, msg: &Message, caller_pid: u32) -> Message 
 fn is_mutating(tag: u64) -> bool {
     matches!(tag,
         VFS_WRITE | VFS_MKDIR | VFS_MKNOD | VFS_UNLINK | VFS_RMDIR | VFS_RENAME | VFS_FTRUNCATE
-        | VFS_FALLOCATE | VFS_SYMLINK | VFS_LINK | VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD
+        | VFS_IOCTL | VFS_FALLOCATE | VFS_SYMLINK | VFS_LINK | VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD
         | VFS_CHOWN | VFS_LCHOWN | VFS_FCHOWN | VFS_SETXATTR | VFS_LSETXATTR
         | VFS_FSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR | VFS_FREMOVEXATTR
         | VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS)

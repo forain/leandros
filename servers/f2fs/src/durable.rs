@@ -300,6 +300,19 @@ impl ESeal {
     }
 }
 
+/// R2: an eviction sealed the last record in place: its 2 blocks and sequence number are taken.
+fn p1_settle_used(ms: &mut MountState) {
+    if ms.cache.eseal.used {
+        ms.cache.eseal.used = false;
+        ms.dur.rf_next += 2;
+        ms.dur.rf_seq += 1;
+    }
+}
+
+/// Phase 1 leaves without a record: account a consumed seal and re-arm.
+fn p1_bail(ms: &mut MountState) -> Option<Result<(), ()>> { p1_settle_used(ms); eseal_arm(ms); None }
+fn p1_ok(ms: &mut MountState) -> Option<Result<(), ()>> { p1_settle_used(ms); eseal_arm(ms); Some(Ok(())) }
+
 /// Arm the emergency seal for the last record (needs its tail image and room for 2 more blocks).
 fn eseal_arm(ms: &mut MountState) {
     if !ms.cache.eseal_on || ms.dur.rf_end == 0 || ms.dur.rf_next + 2 > ms.dur.rf_end || ms.cache.unsealed.is_empty() { return; }
@@ -1494,26 +1507,23 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         // R2: after a fail-stop (I/O-error state) no record is written and the fsync fails.
         if io_err(ms.dev) { return Some(Err(())); }
         settle(ms);
-        // R2: an eviction sealed the last record in place: its 2 blocks and sequence number are taken.
-        if ms.cache.eseal.used {
-            ms.cache.eseal.used = false;
-            ms.dur.rf_next += 2;
-            ms.dur.rf_seq += 1;
-        }
-        if ms.dur.rf_end == 0 { rf_full_note(); return None; }
+        // N1: Phase 1's cache reads may evict, and an eviction may seal at rf_next. Disarm the seal
+        // now and account a seal already consumed only after the last such read (p1_settle_used).
+        ms.cache.eseal.armed = false;
+        if ms.dur.rf_end == 0 { rf_full_note(); return p1_bail(ms); }
         let done = cp_seq(port).map_or(0, |s| s.done.load(atomic::Ordering::SeqCst));
         let dentry = match ms.dur.ns.get(&ino) {
-            Some(&(seq, created)) if seq > done => { if created { true } else { return None; } }
+            Some(&(seq, created)) if seq > done => { if created { true } else { return p1_bail(ms); } }
             _ => false,
         };
         let ia = nat_lookup(ms, ino);
-        if ia == 0 { return None; }
+        if ia == 0 { return p1_bail(ms); }
         let (mode, links, pino) = { let b = ms.cache.read(ms.dev, ia as u64); (inode_mode(b), inode_links(b), r32(b, 84)) };
-        if mode & S_IFMT != S_IFREG || links == 0 { return None; }
+        if mode & S_IFMT != S_IFREG || links == 0 { return p1_bail(ms); }
         if dentry {
-            if links != 1 || pino == 0 { return None; }
-            if let Some(&(seq, _)) = ms.dur.ns.get(&pino) { if seq > done { return None; } }
-            if nat_lookup(ms, pino) == 0 { return None; }
+            if links != 1 || pino == 0 { return p1_bail(ms); }
+            if let Some(&(seq, _)) = ms.dur.ns.get(&pino) { if seq > done { return p1_bail(ms); } }
+            if nat_lookup(ms, pino) == 0 { return p1_bail(ms); }
         }
         // The file's dirty blocks: data tagged with its inode, node blocks
         // whose footer names it (and whose NAT entry points at them).
@@ -1528,28 +1538,28 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
             // block's filename bytes can mimic one); data slots are tagged by owner.
             // No cache load or eviction in this loop (a miss could evict a slot already in
             // data_idx/node_idx): any miss falls back to a full checkpoint.
-            let Some(is_node) = crate::blk_in_node_seg(ms, m.blk_no, &mut seg_last) else { return None };
+            let Some(is_node) = crate::blk_in_node_seg(ms, m.blk_no, &mut seg_last) else { return p1_bail(ms) };
             if !is_node {
                 if m.udata && m.owner == ino {
-                    let Some(v) = sit_valid_nl(ms, m.blk_no) else { return None };
+                    let Some(v) = sit_valid_nl(ms, m.blk_no) else { return p1_bail(ms) };
                     if v { data_idx.push(i); }
                 }
                 continue;
             }
             let (nid, own) = { let d = ms.cache.data(i); (footer_nid(d), footer_ino(d)) };
             if own == ino && nid != 0 {
-                let Some(na) = crate::nat_lookup_nl(ms, nid) else { return None };
+                let Some(na) = crate::nat_lookup_nl(ms, nid) else { return p1_bail(ms) };
                 if na as u64 == m.blk_no { node_idx.push((i, nid)); }
             }
         }
-        if node_idx.is_empty() && data_idx.is_empty() && !dentry { return Some(Ok(())); }
-        if dentry && node_idx.is_empty() { return None; }
-        if node_idx.len() > RF_MAX_NODES { return None; }
+        if node_idx.is_empty() && data_idx.is_empty() && !dentry { return p1_ok(ms); }
+        if dentry && node_idx.is_empty() { return p1_bail(ms); }
+        if node_idx.len() > RF_MAX_NODES { return p1_bail(ms); }
         // lxchain: the chain for the non-indirect nodes; any refusal means a checkpoint.
         let (chain, chain_at, chain_n) = if lx_enabled() && !node_idx.is_empty() {
             match lx_build_chain(ms, ino, dentry, ia, pino, &node_idx) {
                 Some(c) => c,
-                None => { LX_FALLBACK.fetch_add(1, atomic::Ordering::Relaxed); return None; }
+                None => { LX_FALLBACK.fetch_add(1, atomic::Ordering::Relaxed); return p1_bail(ms); }
             }
         } else { (Vec::new(), 0, 0) };
         let need = if node_idx.is_empty() { 0 } else { 1 + node_idx.len() as u32 };
@@ -1610,20 +1620,21 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
                 }
             }
         }
+        p1_settle_used(ms);
         // V3: an in-place write of a block the last record left unsealed needs a seal first.
         let seal = !ms.cache.unsealed.is_empty()
             && data_idx.iter().any(|&i| ms.cache.unsealed.contains(&(ms.cache.meta[i].blk_no as u32)));
         let spare = if dcrc && need > 0 { 2 } else { 0 };
         let seal_blocks = if seal { 2 } else { 0 };
-        if seal && ms.dur.rf_tail.is_none() { rf_full_note(); return None; }
+        if seal && ms.dur.rf_tail.is_none() { rf_full_note(); return p1_bail(ms); }
         // U is a fixed array: a record that would not fit falls back to a checkpoint (never a silent drop).
-        if !ms.cache.unsealed.has_room(nb.len()) { rf_full_note(); return None; }
-        if ms.dur.rf_next + need + seal_blocks + spare > ms.dur.rf_end && (need > 0 || seal) { rf_full_note(); return None; }
+        if !ms.cache.unsealed.has_room(nb.len()) { rf_full_note(); return p1_bail(ms); }
+        if ms.dur.rf_next + need + seal_blocks + spare > ms.dur.rf_end && (need > 0 || seal) { rf_full_note(); return p1_bail(ms); }
         let mut seal_rec: Vec<u8> = Vec::new();
         let mut seal_at = 0u64;
         if seal {
-            let Some(t) = ms.dur.rf_tail.as_ref() else { return None };
-            if seal_rec.try_reserve_exact(2 * BLOCK_SIZE).is_err() { return None; }
+            let Some(t) = ms.dur.rf_tail.as_ref() else { return p1_bail(ms) };
+            if seal_rec.try_reserve_exact(2 * BLOCK_SIZE).is_err() { return p1_bail(ms); }
             seal_rec.resize(BLOCK_SIZE, 0);
             w32(&mut seal_rec, 0, RF_MAGIC);
             w32(&mut seal_rec, 4, RF_FLAG_SEAL);
@@ -1640,7 +1651,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         }
         // The record.
         let mut rec: Vec<u8> = Vec::new();
-        if rec.try_reserve_exact(need as usize * BLOCK_SIZE).is_err() { return None; }
+        if rec.try_reserve_exact(need as usize * BLOCK_SIZE).is_err() { return p1_bail(ms); }
         if need > 0 {
             rec.resize(BLOCK_SIZE, 0);
             w32(&mut rec, 0, RF_MAGIC);
@@ -1668,7 +1679,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
             // The same nodes as this file's last record, no new data: on
             // the medium already.
             let body = crc32_upd(0, &rec[RF_HDR..]);
-            if data_idx.is_empty() && ms.dur.rf_last.get(&ino) == Some(&body) { return Some(Ok(())); }
+            if data_idx.is_empty() && ms.dur.rf_last.get(&ino) == Some(&body) { return p1_ok(ms); }
             ms.dur.rf_last.insert(ino, body);
         }
         data_idx.sort_unstable_by_key(|&i| ms.cache.meta[i].blk_no);
@@ -1679,7 +1690,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
             while k + n < data_idx.len() && n < data_run_max(ms.dev)
                 && ms.cache.meta[data_idx[k + n]].blk_no == ms.cache.meta[data_idx[k]].blk_no + n as u64 { n += 1; }
             let mut v: Vec<u8> = Vec::new();
-            if v.try_reserve_exact(n * BLOCK_SIZE).is_err() { return None; }
+            if v.try_reserve_exact(n * BLOCK_SIZE).is_err() { return p1_bail(ms); }
             for q in 0..n { v.extend_from_slice(ms.cache.data(data_idx[k + q])); }
             runs.push((ms.cache.meta[data_idx[k]].blk_no, v));
             k += n;
@@ -1801,8 +1812,9 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
             if p1.flushed_mode && p1.need > 0 { RF_FLUSHED_MODE.fetch_add(1, atomic::Ordering::Relaxed); }
         }
         if ms.dur.durable_ver == p1.era && ms.cache.eseal_on && !ms.cache.unsealed.is_empty() && !ms.cache.eseal.armed {
-            // U without an armed seal: ask for a checkpoint (clears U) before eviction needs one.
-            ms.cache.cp_wanted = true;
+            // U without an armed seal: ask the background write-back for a checkpoint (clears U)
+            // before eviction needs one (`with_mount` clears cp_wanted, so use the kick).
+            RF_KICK.store(true, atomic::Ordering::Relaxed);
         }
         if ms.dur.durable_ver == p1.era && has_chain {
             if ok { ms.dur.lx_flushed = true; } else { ms.dur.lx_open = false; }

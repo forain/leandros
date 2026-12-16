@@ -853,11 +853,13 @@ impl fscore::AddressSpaceOps for F2fsAs {
             let r = run_mutating(self.port, |ms| {
                 act_code(VFS_WRITE);
                 if ms.read_only || nat_lookup(ms, i) == 0 { return len; }
+                if crate::io_err(ms.dev) { return usize::MAX; } // fail-stop: EIO
                 ms.req_ino = i;
                 write_file_data(ms, i, start, p.frame_va as *const u8, len)
             });
             // The write-back changed size/blocks/mtime behind `Serve`'s cached attributes.
             inode_changed(self.port, i);
+            if r == Some(usize::MAX) { return Err(X_EIO); }
             if r != Some(len) { return Err(X_ENOSPC); }
         }
         Ok(())
