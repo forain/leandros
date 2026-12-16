@@ -13482,7 +13482,7 @@ fn mounted_stat(port: u32, file_id: u32) -> Option<(u64, u64)> {
 
 /// What `copy_file_range(2)` needs to know about an open descriptor (see `fscore::range`).
 pub struct CopyFacts { pub regular: bool, pub readable: bool, pub writable: bool, pub append: bool,
-                       pub sb: u64, pub ino: u64, pub size: u64 }
+                       pub sb: u64, pub ino: u64, pub size: u64, pub iflags: u32 }
 
 /// `None` when `fd` is not open. Anything but a tmpfs or mounted-volume file is `regular: false`.
 pub fn copy_facts(pid: u32, fd: usize) -> Option<CopyFacts> {
@@ -13496,7 +13496,7 @@ pub fn copy_facts(pid: u32, fd: usize) -> Option<CopyFacts> {
     let acc = flags & 3;
     let mut f = CopyFacts { regular: false, readable: acc != 1 && flags & 0o10000000 == 0,
                             writable: acc != 0 && flags & 0o10000000 == 0, append: flags & 0o2000 != 0,
-                            sb: 0, ino: 0, size: 0 };
+                            sb: 0, ino: 0, size: 0, iflags: 0 };
     match kind {
         VnodeKind::TmpFile { idx, .. } => {
             let tmp = TMP_FILES.lock();
@@ -13511,10 +13511,17 @@ pub fn copy_facts(pid: u32, fd: usize) -> Option<CopyFacts> {
             f.sb = port as u64;
             f.ino = ino;
             f.size = size;
+            f.iflags = mounted_iflags(port, file_id);
         }
         _ => {}
     }
     Some(f)
+}
+
+/// chattr bits (`FS_IMMUTABLE_FL` 0x10 | `FS_APPEND_FL` 0x20) of the inode behind a mounted volume's open file; 0 when the
+/// volume is not on `fscore::serve` or reports none.
+fn mounted_iflags(port: u32, file_id: u32) -> u32 {
+    match fscore::serve::get(port) { Some(sv) => sv.iflags_of_file(file_id as u64, sched::monotonic_ns()), None => 0 }
 }
 
 fn mounted_ino(port: u32, file_id: u32) -> Option<u64> {
@@ -16501,9 +16508,9 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64) -> Me
         _ => return err_reply(-19), // ENODEV — not a regular file
     };
     let writable = match kind { VnodeKind::MountedFile { .. } => true, _ => acc != 0 };
-    // iflags stay 0 here: tmpfs has no chattr flags and a mounted volume answers EPERM for
-    // immutable / append-only itself (its fallocate handler, handle_open, setattr, ...).
-    let t = rg::Target { writable, is_dir, is_regular: is_reg, iflags: 0, swapfile: false };
+    // tmpfs has no chattr flags; a mounted volume's come from its inode (it checks again itself).
+    let iflags = match kind { VnodeKind::MountedFile { port, file_id } => mounted_iflags(port, file_id), _ => 0 };
+    let t = rg::Target { writable, is_dir, is_regular: is_reg, iflags, swapfile: false };
     if let Err(e) = rg::falloc_validate(mode, offset, len, &t, supported) { return make_reply(e.neg()); }
     let end = (offset as u64 + len as u64) as usize; // validated: no overflow, <= i64::MAX
     let offset = offset as usize;

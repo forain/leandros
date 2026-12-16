@@ -1267,6 +1267,11 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_seek_data_hole_f2fs() { failures += 1; }
     if !test_chattr_immutable_f2fs() { failures += 1; }
     if !test_chattr_append_f2fs() { failures += 1; }
+    if !test_chattr_openfd_immutable() { failures += 1; }
+    if !test_chattr_openfd_append() { failures += 1; }
+    if !test_setflags_ro() { failures += 1; }
+    if !test_falloc_enospc_size() { failures += 1; }
+    if !test_cfr_sigkill() { failures += 1; }
     if !test_fiemap_count_cap() { failures += 1; }
     if !test_seek_sparse_1t() { failures += 1; }
     if !test_dev_zero_big_read() { failures += 1; }
@@ -4630,6 +4635,156 @@ unsafe fn test_chattr_append_f2fs() -> bool {
     if a >= 0 { close(a); }
     close(fd); if dfd >= 0 { close(dfd); }
     unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+
+/// chattr +i set AFTER the descriptor was opened: write, pwrite, ftruncate, every fallocate mode and a
+/// copy_file_range destination are all EPERM through it; -i restores them.
+unsafe fn test_chattr_openfd_immutable() -> bool {
+    let name = b"chattr_openfd_immutable\0";
+    let fd = fresh(F2D);
+    let src = fresh(F2D_B);
+    if fd < 0 || src < 0 { return report(name, false); }
+    let mut ok = fill_pat(fd, 0, 8192, 4096) && fill_pat(src, 0, 4096, 4096);
+    ok = ok && set_iflags(fd, FS_IMMUTABLE_FL);
+    ok = ok && write(fd, b"x".as_ptr(), 1) == -1 && eperm();
+    ok = ok && raw_pwrite(fd, b"x".as_ptr(), 1, 0) == -1 && eperm();
+    ok = ok && raw_ftruncate(fd, 0) == -1 && eperm();
+    ok = ok && raw_fallocate(fd, 0, 0, 4096) == -1 && eperm();
+    ok = ok && raw_fallocate(fd, FALLOC_FL_KEEP_SIZE, 8192, 4096) == -1 && eperm();
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -1 && eperm();
+    ok = ok && raw_fallocate(fd, FALLOC_FL_ZERO_RANGE, 0, 4096) == -1 && eperm();
+    let (mut oi, mut oo) = (0i64, 0i64);
+    ok = ok && raw_cfr(src, &mut oi, fd, &mut oo, 4096, 0) == -1 && eperm();
+    ok = ok && set_iflags(fd, 0);
+    ok = ok && raw_pwrite(fd, b"x".as_ptr(), 1, 0) == 1 && raw_ftruncate(fd, 4096) == 0;
+    close(fd); close(src);
+    unlink(F2D.as_ptr()); unlink(F2D_B.as_ptr());
+    report(name, ok)
+}
+
+/// chattr +a set after open: a descriptor without O_APPEND cannot write (pwrite at 0, write) or resize
+/// (ftruncate, punch, zero); one opened O_APPEND still appends but cannot truncate or punch.
+unsafe fn test_chattr_openfd_append() -> bool {
+    let name = b"chattr_openfd_append\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = fill_pat(fd, 0, 8192, 4096);
+    let a = open(F2D.as_ptr(), O_WRONLY | O_APPEND, 0);
+    ok = ok && a >= 0 && set_iflags(fd, FS_APPEND_FL);
+    ok = ok && raw_pwrite(fd, b"x".as_ptr(), 1, 0) == -1 && eperm();
+    ok = ok && raw_pwrite(fd, b"x".as_ptr(), 1, 100) == -1 && eperm(); // not at EOF
+    ok = ok && raw_ftruncate(fd, 0) == -1 && eperm();
+    ok = ok && raw_ftruncate(a, 0) == -1 && eperm();
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -1 && eperm();
+    ok = ok && raw_fallocate(fd, FALLOC_FL_ZERO_RANGE, 0, 4096) == -1 && eperm();
+    ok = ok && a >= 0 && write(a, b"yz".as_ptr(), 2) == 2;
+    ok = ok && raw_fsize(fd).map_or(false, |(sz, _)| sz == 8194);
+    // A descriptor opened before +a keeps appending at EOF (Linux checks O_APPEND at open only); open-time rule unchanged.
+    ok = ok && raw_pwrite(fd, b"w".as_ptr(), 1, 8194) == 1 && denied_open(F2D, O_WRONLY);
+    ok = ok && set_iflags(fd, 0) && raw_pwrite(fd, b"x".as_ptr(), 1, 0) == 1;
+    if a >= 0 { close(a); }
+    close(fd);
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+/// FS_IOC_SETFLAGS through an O_RDONLY descriptor is allowed (Linux asks for ownership, not for write access) and
+/// takes effect; the read-only descriptor itself still cannot write or fallocate (EBADF before anything else).
+unsafe fn test_setflags_ro() -> bool {
+    let name = b"setflags_ro\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = fill_pat(fd, 0, 4096, 4096);
+    let ro = open(F2D.as_ptr(), O_RDONLY, 0);
+    ok = ok && ro >= 0 && set_iflags(ro, FS_IMMUTABLE_FL);
+    let mut got = 0u64;
+    ok = ok && raw_ioctl_x(ro, FS_IOC_GETFLAGS, &mut got as *mut u64 as usize) == 0 && (got as u32 & 0x30) == FS_IMMUTABLE_FL;
+    ok = ok && write(ro, b"x".as_ptr(), 1) == -1 && get_errno() == EBADF;
+    ok = ok && write(fd, b"x".as_ptr(), 1) == -1 && eperm();
+    ok = ok && set_iflags(ro, 0) && write(fd, b"x".as_ptr(), 1) == 1;
+    if ro >= 0 { close(ro); }
+    close(fd);
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+/// A mode-0 fallocate larger than the free space fails with ENOSPC and leaves the size alone: on a 1 MiB tmpfs
+/// instance, and on /home when it is small enough to fill quickly (else a SKIP line for that half).
+unsafe fn test_falloc_enospc_size() -> bool {
+    let name = b"falloc_enospc_size\0";
+    let mut ok = true;
+    // tmpfs with a 1 MiB budget.
+    let d = b"/mnt/vt_fesz\0";
+    mkdir(b"/mnt\0".as_ptr(), 0o755);
+    rmdir(d.as_ptr());
+    ok = ok && mkdir(d.as_ptr(), 0o755) == 0;
+    ok = ok && mount(b"tmpfs\0".as_ptr(), d.as_ptr(), b"tmpfs\0".as_ptr(), 0, b"size=1m\0".as_ptr()) == 0;
+    if ok {
+        let f = b"/mnt/vt_fesz/f\0";
+        let fd = fresh(f);
+        ok = fd >= 0 && write(fd, b"x".as_ptr(), 1) == 1;
+        ok = ok && raw_fallocate(fd, 0, 1, 4 << 20) == -1 && get_errno() == 28;
+        ok = ok && raw_fsize(fd).map_or(false, |(sz, _)| sz == 1);
+        ok = ok && raw_fallocate(fd, 0, 1, 64 << 10) == 0; // what fits still works
+        if fd >= 0 { close(fd); }
+        unlink(f.as_ptr());
+        umount2(d.as_ptr(), 0);
+    }
+    rmdir(d.as_ptr());
+    // The f2fs volume, when filling it is cheap.
+    let mut buf = [0u8; 128];
+    if syscall2(SYS_STATFS, b"/home\0".as_ptr() as usize, buf.as_mut_ptr() as usize) < 0 { return report(name, false); }
+    let bfree = core::ptr::read_unaligned(buf.as_ptr().add(24) as *const u64) as usize;
+    if bfree > (1usize << 19) {
+        write(1, b"falloc_enospc_size: SKIP f2fs half (/home has > 2 GiB free)\n".as_ptr(), 59);
+    } else {
+        let fd = fresh(F2D);
+        ok = ok && fd >= 0 && fill_pat(fd, 0, 4096, 4096);
+        ok = ok && raw_fallocate(fd, 0, 4096, (bfree + 1024) * 4096) == -1 && get_errno() == 28;
+        ok = ok && raw_fsize(fd).map_or(false, |(sz, _)| sz == 4096);
+        ok = ok && raw_pwrite(fd, b"x".as_ptr(), 1, 4096) == 1;
+        if fd >= 0 { close(fd); }
+        unlink(F2D.as_ptr());
+    }
+    report(name, ok)
+}
+
+/// SIGKILL of a process in the middle of a big copy_file_range: what reached the destination is a clean prefix of the
+/// source, the volume stays usable and the files unlink (the host fsck at shutdown checks the volume itself).
+unsafe fn test_cfr_sigkill() -> bool {
+    let name = b"cfr_sigkill\0";
+    const TOTAL: usize = 32 << 20;
+    let src = fresh(F2D);
+    if src < 0 { return report(name, false); }
+    let mut ok = fill_pat(src, 0, TOTAL, 1 << 20);
+    close(src);
+    let pid = fork();
+    if pid == 0 {
+        let i = open(F2D.as_ptr(), O_RDONLY, 0);
+        let o = open(F2D_B.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+        if i < 0 || o < 0 { exit(1); }
+        let r = raw_cfr(i, core::ptr::null_mut(), o, core::ptr::null_mut(), TOTAL, 0);
+        exit(if r == TOTAL as isize { 0 } else { 3 });
+    }
+    usleep(30_000);
+    syscall2(SYS_KILL_, pid as usize, 9);
+    let mut st: i32 = -1;
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    // Killed mid-copy (signal 9) or, on a fast host, already finished.
+    ok = ok && (st & 0x7f == 9 || st == 0);
+    let d = open(F2D_B.as_ptr(), O_RDONLY, 0);
+    ok = ok && d >= 0;
+    if d >= 0 {
+        let sz = raw_fsize(d).map_or(usize::MAX, |(s, _)| s as usize);
+        ok = ok && sz <= TOTAL && check_range(d, 0, sz, &|i| pat(i));
+        close(d);
+    }
+    let again = fresh(F2D_B);
+    ok = ok && again >= 0 && write(again, b"ok".as_ptr(), 2) == 2;
+    if again >= 0 { close(again); }
+    ok = ok && unlink(F2D_B.as_ptr()) == 0 && unlink(F2D.as_ptr()) == 0;
     report(name, ok)
 }
 

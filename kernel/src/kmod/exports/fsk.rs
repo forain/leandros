@@ -192,6 +192,12 @@ pub extern "C" fn kapi_serve_append_write(sb: usize, ino: u64, fh: u64, src: *co
         Err(e) => eno(e),
     }
 }
+/// A write's set-id kill plus the chattr gate: `append` = the write lands at EOF (O_APPEND description).
+#[no_mangle]
+pub extern "C" fn kapi_serve_kill_priv_at_w(sb: usize, ino: u64, cred: *const xattr::Cred, cx: *const fscore::Cx, now_ns: u64, append: u32, pos: u64) -> i32 {
+    let Some(s) = serve_of(sb) else { return -19 };
+    match s.kill_priv_at_w(ino, unsafe { &*cred }, unsafe { &*cx }, now_ns, append != 0, pos) { Ok(()) => 0, Err(e) => eno(e) }
+}
 #[no_mangle]
 pub extern "C" fn kapi_serve_kill_priv_at(sb: usize, ino: u64, cred: *const xattr::Cred, cx: *const fscore::Cx, now_ns: u64) -> i32 {
     let Some(s) = serve_of(sb) else { return -19 };

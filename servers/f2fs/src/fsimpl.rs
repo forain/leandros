@@ -107,7 +107,9 @@ fn attr_of(ms: &mut MountState, ino: u32) -> R<Attr> {
         mode: mode as u32, nlink: inode_links(b), uid: inode_uid(b), gid: inode_gid(b), rdev,
         size: inode_size(b), blocks: inode_stat_blocks(b), blksize: BLOCK_SIZE as u32,
         atime_ns: ns_of(at), mtime_ns: ns_of(mt), ctime_ns: ns_of(ct), btime_ns: ns_of(ct),
-        attributes: if r32(b, I_XATTR_NID) == 0 && inline_xattr_bytes(b) == 0 { fscore::ATTR_NO_ACL } else { 0 }, gen: r32(b, 68),
+        attributes: (if r32(b, I_XATTR_NID) == 0 && inline_xattr_bytes(b) == 0 { fscore::ATTR_NO_ACL } else { 0 })
+            | (if r32(b, INO_FLAGS) & FS_IMMUTABLE_FL != 0 { fscore::ATTR_IMMUTABLE } else { 0 })
+            | (if r32(b, INO_FLAGS) & FS_APPEND_FL != 0 { fscore::ATTR_APPEND } else { 0 }), gen: r32(b, 68),
     })
 }
 
@@ -775,7 +777,7 @@ pub(crate) fn fast_pwrite(port: u32, file_id: u64, src: *const u8, len: usize, p
     if len > 0 {
         let mut cx = Cx { pid, fsuid: c.euid, fsgid: c.egid, caps: c.caps, userns: c.view.ns as u32, ..Cx::default() };
         cx.set_groups(c.groups());
-        if let Err(e) = sv.kill_priv_at(ino, &c, &cx, sched::monotonic_ns()) { return Some(e.neg() as isize); }
+        if let Err(e) = sv.kill_priv_at_w(ino, &c, &cx, sched::monotonic_ns(), append || flags & 0o2000 != 0, pos) { return Some(e.neg() as isize); }
     }
     let at = if append { WritePos::Append } else { WritePos::At(pos) };
     let (r, _) = write_slot(port, fh, src, len, at, pid);

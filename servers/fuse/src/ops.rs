@@ -645,7 +645,7 @@ pub fn fast_pwrite(port: u32, fid: u64, buf: u64, count: usize, mut pos: u64, ap
         // A write drops the set-id bits (before the data goes).
         if count > 0 {
             let cx = fast_cx(&c);
-            if let Err(e) = sv.kill_priv_at(ino, &vfs_server::cred_of(pid), &cx, sched::monotonic_ns()) { return e.neg() as isize; }
+            if let Err(e) = sv.kill_priv_at_w(ino, &vfs_server::cred_of(pid), &cx, sched::monotonic_ns(), append || flags & 0o2000 != 0, pos) { return e.neg() as isize; }
         }
         let cx = fast_cx(&c);
         let r = if append { sv.append_write(ino, fh, buf as *const u8, count, &cx).map(|x| x.0) }

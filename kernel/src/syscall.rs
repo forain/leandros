@@ -19591,7 +19591,7 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
     };
     let side = |f: &vfs::CopyFacts| rg::CopySide {
         is_regular: f.regular, is_dir: !f.regular && f.sb == u64::MAX, readable: f.readable, writable: f.writable,
-        append: f.append, iflags: 0 /* chattr flags are enforced by the volume on open/write, not here */, swapfile: false, size: f.size, sb: f.sb, ino: f.ino,
+        append: f.append, iflags: f.iflags, swapfile: false, size: f.size, sb: f.sb, ino: f.ino,
     };
     let (si, so) = (side(&fi), side(&fo));
     let cur = |fd: usize| -> Result<i64, isize> {
