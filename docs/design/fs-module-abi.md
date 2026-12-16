@@ -137,11 +137,9 @@ kernel feature `drv-xfs-fs` out (so no xfs code is linked), sets `mod-xfs-fs` an
 - ABI: v1 is enough. xfs is read-only by construction (the server answers EROFS to every mutation and the kernel raises the block
   write fence for `RDONLY_ONLY` types), so no mutation slot and no block-device claim (`kapi_bdev_claim`, `RegKind::BDEV`)
   was needed and none was added; the first read-write module (f2fs) adds them as appended slots.
-- Differences from `=y`: the `xfs.mountro=`, `xfs.dirty=` and `xfs.cache_mb=` kernel command-line knobs do not reach the module
-  (defaults: recover a dirty log in memory, 8 MiB metadata cache; `-o norecovery` still works), and the legacy `fscore.fs=` path
-  does not exist.
-- Unmount semantics are the kernel's, not the module's: a host-namespace `umount(2)` of a Serve mount tears it down even with open
-  files or mappings (same as `=y`); the holders then see errors (EIO / SIGBUS), never a crash, and the module can be removed.
+- Differences from `=y`: the legacy `fscore.fs=` path does not exist (the `xfs.mountro=`, `xfs.dirty=` and `xfs.cache_mb=` knobs are read from the kernel command line at `get_tree`, as for `=y`).
+- Unmount semantics are the kernel's, not the module's (`fstype::umount_serve`): a plain host-namespace `umount(2)` of a busy Serve mount (open file, mapping, a task's cwd inside) is EBUSY; MNT_DETACH removes the mount from the path tree and `/proc/mounts` at once and keeps the server, block fence and the type (module) pin until the last open file closes, then tears it down (`reap_detached`); so rmmod is EBUSY until then.
+  Known gap (differs from Linux): a task whose only reference is its cwd does not keep a lazily detached mount alive; the mount is torn down once the last open file or mapping is gone, and that cwd then sees errors. Plain umount still returns EBUSY for a cwd inside (host namespace tasks only; other mount namespaces are not compared).
 - Test: suite `fsmod` (`host:fsmodtest.py`): private `XFS_FS=m` variant; autoload, rw refused, rmmod EBUSY while mounted and
   with an fd / mapping held, unmount under the holders and touch before and after rmmod, reload x3 with tree hash, 200x
   mount/umount memory check, 50x load/rmmod memory check, 200x mount/umount against a concurrent rmmod loop (twice), blacklist,

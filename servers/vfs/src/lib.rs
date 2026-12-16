@@ -3294,10 +3294,16 @@ pub fn list_mounts() -> alloc::vec::Vec<MountEntry> {
 }
 
 /// Unregister a mounted filesystem at `prefix` (e.g. "/mnt").
-pub fn unregister_mount(prefix: &str) -> bool {
+pub fn unregister_mount(prefix: &str) -> bool { unregister_mount_impl(prefix, true) }
+
+/// Like `unregister_mount`, but leaves the fast-path table alone: the lazily unmounted (MNT_DETACH) mount's open files
+/// and mappings keep their fast path (no window where a close is dropped) until its final teardown detaches it.
+pub fn unregister_mount_keep_fast(prefix: &str) -> bool { unregister_mount_impl(prefix, false) }
+
+fn unregister_mount_impl(prefix: &str, detach_fast: bool) -> bool {
     let mut m = MOUNTS.lock();
     if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) {
-        fscore::fast::detach(slot.port);
+        if detach_fast { fscore::fast::detach(slot.port); }
         reg().remove(slot.prefix.as_bytes(), slot.port);
         *slot = MountEntry::empty();
         while m.last().map_or(false, |e| !e.in_use) { m.pop(); }

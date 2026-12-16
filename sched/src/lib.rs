@@ -3288,6 +3288,16 @@ pub fn any_cwd_under(prefix: &[u8]) -> bool {
     r
 }
 
+/// Like [`any_cwd_under`], restricted to tasks in mount namespace `mntns` (cwd strings of other namespaces are not comparable).
+pub fn any_cwd_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
+    let rq = RUN_QUEUE.lock();
+    let r = rq.iter_tasks().any(|t| t.mntns.id() == mntns && match &t.cwd {
+        Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
+        None => false,
+    });
+    r
+}
+
 /// The calling task's `(root, cwd, mntns)` under ONE run-queue lock: a path
 /// operation in a mount namespace needs all three consistently, and every
 /// extra RUN_QUEUE acquisition costs on the path-lookup hot path.

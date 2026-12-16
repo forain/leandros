@@ -440,6 +440,11 @@ fn exec_file_wfault_around(cap: usize) -> bool {
     fscore::fast::wfault_around(e.port)
 }
 
+/// True when a live mapping (or one being set up) still names a file of the mount on `port`.
+pub(crate) fn mmap_files_on_port(port: u32) -> bool {
+    MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port)
+}
+
 fn mmap_file_ref(cap: usize, inc: bool) {
     let i = cap - MMAP_CAP_BASE;
     if i >= MAX_MMAP_FILES { return; }
@@ -458,6 +463,7 @@ fn mmap_file_ref(cap: usize, inc: bool) {
                 if hold != 0 { MAP_HOLD_DROP.lock().push((port, hold - 1)); }
                 file_name_forget(cap);
                 mm::pagecache::key_put(key);
+                crate::fstype::kick_reap(); // the last mapping of a lazily unmounted mount may have gone; teardown sleeps, so it is deferred
                 return;
             }
         }
