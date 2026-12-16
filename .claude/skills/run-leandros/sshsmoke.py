@@ -1617,6 +1617,32 @@ def sshdcfg2(ssh, user, pw, tmp):
         err = "" if alive else errtxt(p)[-300:]
         stop(p)
         step("cfg2_streamlocal_direct_no_listener_closed", alive and b"x" not in got, f"alive={alive} got={got!r} err={err!r}")
+        # a session that exits late must not unlink the socket a NEWER session bound at the same path
+        def sshd_pids():
+            o = sudo_sh(ssh, user, pw, "grep -la '[s]shdcfg.conf' /proc/[0-9]*/cmdline 2>/dev/null")[1]
+            return {int(m) for m in re.findall(r"/proc/(\d+)/cmdline", o)}
+
+        clean("sa", "hsa")
+        before = sshd_pids()
+        pa = fwd_client(ssh2, user, "-R", f"{gs('sa')}:127.0.0.1:{echo_port}")
+        made_a = wait_sock(pa, gs("sa"), 20)
+        a_pids = sorted(sshd_pids() - before)
+        pl = " ".join(map(str, a_pids))
+        sudo_sh(ssh, user, pw, f"kill -STOP {pl}")
+        ssh.run(user, f"rm -f {gs('sa')}", key=True)
+        pb = fwd_client(ssh2, user, "-R", f"{gs('sa')}:127.0.0.1:{echo_port}")
+        made_b = wait_sock(pb, gs("sa"), 20)
+        stop(pa)
+        sudo_sh(ssh, user, pw, f"kill -CONT {pl}")
+        time.sleep(4)  # session A's monitor now runs its exit cleanup
+        keeps = ssh.run(user, f"test -S {gs('sa')}", key=True)[0] == 0
+        pc = errwatch(fwd_client(ssh2, user, "-L", f"{hs('hsa')}:{gs('sa')}"))
+        got = unix_exchange(hs("hsa"), payload=b"stale\n", want=b"stale", wait=20, abort=lambda: pc.poll() is not None) if keeps else b""
+        stop(pc)
+        stop(pb)
+        step("cfg2_streamlocal_stale_session_keeps_new_socket", made_a and made_b and bool(a_pids) and keeps and b"stale" in got,
+             f"made_a={made_a} made_b={made_b} a_pids={a_pids} keeps={keeps} got={got!r}")
+        clean("sa", "hsa")
         srv.close()
         clean("a", "b", "ha", "hb", "m", "u", "n", "ho")
     set_keys(ssh, user, pw, pub)
