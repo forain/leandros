@@ -1528,6 +1528,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         // The file's dirty blocks: data tagged with its inode, node blocks
         // whose footer names it (and whose NAT entry points at them).
         let main = ms.sb.main_blkaddr as u64;
+        let evict_gen0 = ms.cache.evict_gen;
         let mut data_idx: Vec<usize> = Vec::new();
         let mut node_idx: Vec<(usize, u32)> = Vec::new();
         let mut seg_last = (u32::MAX, false);
@@ -1562,6 +1563,8 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
                 None => { LX_FALLBACK.fetch_add(1, atomic::Ordering::Relaxed); return p1_bail(ms); }
             }
         } else { (Vec::new(), 0, 0) };
+        // A cache load above may have reused a slot a collected index points at.
+        if ms.cache.evict_gen != evict_gen0 { return p1_bail(ms); }
         let need = if node_idx.is_empty() { 0 } else { 1 + node_idx.len() as u32 };
         let dcrc = rf_dcrc_enabled();
         // V2: the newly bound data blocks of this record get a CRC32c entry (NB).
@@ -1620,6 +1623,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
                 }
             }
         }
+        if ms.cache.evict_gen != evict_gen0 || io_err(ms.dev) { p1_settle_used(ms); return if io_err(ms.dev) { Some(Err(())) } else { p1_bail(ms) }; }
         p1_settle_used(ms);
         // V3: an in-place write of a block the last record left unsealed needs a seal first.
         let seal = !ms.cache.unsealed.is_empty()

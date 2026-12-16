@@ -636,6 +636,8 @@ struct BlockCache {
     /// power is cut. `f2fs.evictu_disarm=1`: that eviction finds the emergency seal disarmed.
     evictu: u32,
     evictu_n: u32,
+    /// Bumped on every slot reuse (take_slot): a held slot index is stale once it changes.
+    pub(crate) evict_gen: u64,
     evictu_disarm: bool,
     exhausted: u32,
     /// Most slots the cache may grow to when everything is pinned
@@ -765,6 +767,7 @@ impl BlockCache {
             growfail: drivers::nvidia_probe::cmdline_opt("f2fs.growfail").map_or(false, |v| v != 0),
             evictu: drivers::nvidia_probe::cmdline_opt("f2fs.evictu").unwrap_or(0) as u32,
             evictu_n: 0,
+            evict_gen: 0,
             evictu_disarm: drivers::nvidia_probe::cmdline_opt("f2fs.evictu_disarm").map_or(false, |v| v != 0),
             exhausted: 0,
             grow_max: match drivers::nvidia_probe::cmdline_opt("f2fs.cachemax") {
@@ -992,6 +995,7 @@ impl BlockCache {
     }
 
     fn hash_remove(&mut self, i: usize) {
+        self.evict_gen = self.evict_gen.wrapping_add(1);
         let b = self.bucket(self.meta[i].blk_no);
         let mut p = self.buckets[b];
         if p == i as u32 {
@@ -10643,7 +10647,7 @@ fn dispatch_msg(ms: &mut MountState, msg: &Message, caller_pid: u32) -> Message 
 fn is_mutating(tag: u64) -> bool {
     matches!(tag,
         VFS_WRITE | VFS_MKDIR | VFS_MKNOD | VFS_UNLINK | VFS_RMDIR | VFS_RENAME | VFS_FTRUNCATE
-        | VFS_IOCTL | VFS_FALLOCATE | VFS_SYMLINK | VFS_LINK | VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD
+        | VFS_FALLOCATE | VFS_SYMLINK | VFS_LINK | VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD
         | VFS_CHOWN | VFS_LCHOWN | VFS_FCHOWN | VFS_SETXATTR | VFS_LSETXATTR
         | VFS_FSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR | VFS_FREMOVEXATTR
         | VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS)
