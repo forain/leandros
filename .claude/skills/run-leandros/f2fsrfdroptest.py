@@ -310,7 +310,8 @@ def main(argv):
                 f"M1=$(md5sum /mnt/cr/f | cut -c1-32); B0={h('/mnt/cr/f', 0)}; B1={h('/mnt/cr/f', 1)}; "
                 "dd if=/dev/zero of=/mnt/cr/f bs=4096 count=1 oflag=direct conv=notrunc 2>/dev/null; "
                 f"BP={h('/mnt/cr/f', 0)}; dd if=/dev/zero of=/mnt/cr/w bs=4096 count=4 oflag=direct 2>/dev/null; echo CAT_DONE; echo MD:$M1:$B0:$B1:$BP:; "
-                "dd if=/dev/zero of=/mnt/cr/w bs=100 count=1 conv=notrunc,fsync 2>&1; echo FSYNC_RC=$?", 180)["output"]
+                "dd if=/dev/zero of=/mnt/cr/w bs=100 count=1 conv=notrunc,fsync 2>&1; echo FSYNC_RC=$?; "
+                "mkdir /mnt/cr/d3 2>&1; echo MK_RC=$?; sync -f /mnt/cr 2>&1; echo SYNCF_RC=$?", 180)["output"]
         md = re.search(r"MD:([0-9a-f]{32}):([0-9a-f]{32}):([0-9a-f]{32}):([0-9a-f]{32}):", o)
         if not md:
             fails.append(f"R2-{mode}: setup failed: {o[-200:]}")
@@ -318,6 +319,8 @@ def main(argv):
         m1s, b0, b1, bp = md.groups()
         es, au = stat(run, "rf_evict_seal"), stat(run, "rf_audit")
         eio = not re.search(r"FSYNC_RC=0", o)
+        mk_eio = not re.search(r"MK_RC=0", o) and "MK_RC=" in o
+        syncf = re.search(r"SYNCF_RC=(\d+)", o)
         hard_kill()
         boot("")
         if not mount():
@@ -333,8 +336,11 @@ def main(argv):
             ok = m2[1] == 0 and drop >= 1
             fl = f"size {m2[1]} rf_drop {drop}"
         else:
-            ok = eio and m2[0] == m1s
-            fl = f"fsync {'EIO' if eio else 'OK'}, f {'==' if m2[0] == m1s else '!='} P1"
+            # After the drop the mount is fail-stop: fsync AND a later mutating request return EIO
+            # (never success), and the acked P1 survives.
+            ok = eio and mk_eio and m2[0] == m1s
+            fl = (f"fsync {'EIO' if eio else 'OK'}, mkdir {'EIO' if mk_eio else 'OK'}, syncfs rc {syncf.group(1) if syncf else '?'}, "
+                  f"f {'==' if m2[0] == m1s else '!='} P1")
         print(f"R2-{mode}: {'PASS' if ok else 'FAIL'} ({fl})", flush=True)
         if not ok:
             fails.append(f"R2-{mode}: {fl}")

@@ -86,7 +86,9 @@ pub(crate) const CPJ_INCOMPAT_RF: u32 = 1;
 pub(crate) const CPJ_INCOMPAT_KNOWN: u32 = CPJ_INCOMPAT_RF;
 // Every dirty/write-back slot fits: the cache holds at most 2 * CACHE_MAX_SLOTS
 // slots, the pack at least 511 journal blocks, an extension 512 (lane f2fsfu).
-const _: () = assert!(2 * crate::CACHE_MAX_SLOTS + (2 * crate::CACHE_MAX_SLOTS + JIX_PER_BLK - 1) / JIX_PER_BLK
+// The emergency spare chunk (`grow_spare`) may exceed `grow_max` by one chunk.
+const _: () = assert!(2 * crate::CACHE_MAX_SLOTS + crate::CACHE_CHUNK
+                      + (2 * crate::CACHE_MAX_SLOTS + crate::CACHE_CHUNK + JIX_PER_BLK - 1) / JIX_PER_BLK
                       <= 511 + CPJ_EXT_MAX * 512);
 pub(crate) const CP_CRC_OFF: usize = 4092;
 /// Linux layout (lane f2fscrc, L12 #46): `checksum_offset` holds
@@ -163,7 +165,7 @@ const RF_FLAG_FLUSHED: u32 = 4;
 const RF_FLAG_SEAL: u32 = 8;
 const RF_DCNT_OFF: usize = 36;
 const RF_HDR: usize = 64;
-const RF_MAX_NODES: usize = (BLOCK_SIZE - RF_HDR) / 8;
+pub(crate) const RF_MAX_NODES: usize = (BLOCK_SIZE - RF_HDR) / 8;
 
 // ── CRC32 (IEEE, as Python's zlib.crc32) ─────────────────────────────────────
 
@@ -1019,6 +1021,7 @@ pub(crate) fn journal_room(ms: &MountState) -> usize {
 /// slot in write-back) into a job and mark them clean-but-pinned. Err if
 /// memory or journal space ran out (nothing changed then).
 pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Result<CpJob, ()> {
+    if crate::io_err(ms.dev) { return Err(()); }
     settle(ms);
     crate::lx_cp_prep(ms);
     if CPFAIL_DEV.load(atomic::Ordering::Relaxed) == ms.dev
@@ -1592,6 +1595,8 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         let spare = if dcrc && need > 0 { 2 } else { 0 };
         let seal_blocks = if seal { 2 } else { 0 };
         if seal && ms.dur.rf_tail.is_none() { rf_full_note(); return None; }
+        // U is a fixed array: a record that would not fit falls back to a checkpoint (never a silent drop).
+        if !ms.cache.unsealed.has_room(nb.len()) { rf_full_note(); return None; }
         if ms.dur.rf_next + need + seal_blocks + spare > ms.dur.rf_end && (need > 0 || seal) { rf_full_note(); return None; }
         let mut seal_rec: Vec<u8> = Vec::new();
         let mut seal_at = 0u64;
@@ -1769,8 +1774,14 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
             } else if sealed {
                 ms.cache.unsealed.clear();
             }
+            // A data-only fsync disarmed the seal: re-arm on every durable same-era exit.
+            eseal_arm(ms);
             if !p1.nb.is_empty() { RF_DCRC_BLOCKS.fetch_add(p1.nb.len() as u64, atomic::Ordering::Relaxed); }
             if p1.flushed_mode && p1.need > 0 { RF_FLUSHED_MODE.fetch_add(1, atomic::Ordering::Relaxed); }
+        }
+        if ms.dur.durable_ver == p1.era && ms.cache.eseal_on && !ms.cache.unsealed.is_empty() && !ms.cache.eseal.armed {
+            // U without an armed seal: ask for a checkpoint (clears U) before eviction needs one.
+            ms.cache.cp_wanted = true;
         }
         if ms.dur.durable_ver == p1.era && has_chain {
             if ok { ms.dur.lx_flushed = true; } else { ms.dur.lx_open = false; }
@@ -2181,6 +2192,7 @@ pub(crate) fn cp_emergency(ms: &mut MountState, umount: bool) -> bool {
 }
 
 fn cp_emergency_in(ms: &mut MountState, umount: bool, a: &mut Vec<u32>, b: &mut Vec<u32>) -> bool {
+    if crate::io_err(ms.dev) { return false; }
     a.clear();
     b.clear();
     let dev = ms.dev;

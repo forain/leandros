@@ -590,15 +590,19 @@ impl USet {
     #[inline] fn is_empty(&self) -> bool { self.n == 0 }
     #[inline] fn contains(&self, v: &u32) -> bool { self.a[..self.n].binary_search(v).is_ok() }
     #[inline] fn clear(&mut self) { self.n = 0; }
-    fn insert(&mut self, v: u32) {
+    /// False when the set is full: the value was NOT recorded.
+    fn insert(&mut self, v: u32) -> bool {
         if let Err(p) = self.a[..self.n].binary_search(&v) {
-            if self.n == Self::CAP { return; }
+            if self.n == Self::CAP { return false; }
             self.a.copy_within(p..self.n, p + 1);
             self.a[p] = v;
             self.n += 1;
         }
+        true
     }
+    #[inline] fn has_room(&self, k: usize) -> bool { self.n + k <= Self::CAP }
 }
+const _: () = assert!(2 * durable::RF_MAX_NODES <= USet::CAP);
 
 struct BlockCache {
     meta: alloc::vec::Vec<SlotMeta>,
@@ -1237,7 +1241,11 @@ impl BlockCache {
         let blk = self.meta[i].blk_no;
         if durable::rf_audit_on() && self.is_unsealed_slot(i) { durable::rf_audit_hit(site, blk); }
         self.icsum_stamp(dev, i);
-        io_write_block(dev, blk, self.data(i));
+        if !io_write_block(dev, blk, self.data(i)) {
+            // Keep the block dirty (never mark a failed write clean) and stop the mount.
+            io_err_mark_why(dev, "block write-back failed: mount read-only");
+            return usize::MAX;
+        }
         // A later roll-forward record must not outrun this write.
         durable::EVICT_UNFLUSHED.store(true, atomic::Ordering::Release);
         self.set_flags(i, false, false);
@@ -1270,6 +1278,12 @@ impl BlockCache {
             dbg_str("[F2FS] block cache exhausted: unsealed block written in place\n");
         } else if self.is_unsealed_slot(i) {
             let armed = self.eseal.armed && !(forced && self.evictu_disarm);
+            if !armed && !forced && self.probe == PROBE_ON
+                && CP_MUTEX.owner_raw() != sched::current_pid() as u32 + 1 {
+                // No seal to write: doom the request and let `with_mount` checkpoint (clears U)
+                // instead of dropping a block.
+                return self.backstop_doom();
+            }
             if !(armed && durable::eseal_write(dev, &mut self.eseal)) {
                 io_err_mark_why(dev, "unsealed eviction impossible: mount read-only");
                 self.set_flags(i, false, false);
@@ -4835,6 +4849,7 @@ fn flush_checkpoint(ms: &mut MountState) -> bool {
     // A read-only mount has nothing dirty (the switch flushed it) and must
     // not replace its clean-unmount checkpoint with an ordinary one.
     if ms.read_only { return true; }
+    if io_err(ms.dev) { return false; }
     // Nothing changed since the last checkpoint (an fsync after an fsync,
     // the periodic tick): the volume is already committed, and on the PC's
     // stick the checkpoint block alone is a ~0.5 s write (lane fsio).
@@ -4857,6 +4872,7 @@ fn cp_pos(ms: &MountState) -> [u32; 6] {
 /// reports as a clean shutdown. Synchronous, with the lock held: unmount,
 /// remount-ro, shutdown and contexts that may not sleep only.
 fn write_checkpoint(ms: &mut MountState, umount: bool) -> bool {
+    if io_err(ms.dev) && !ms.read_only { return false; }
     act_code(ACT_CHECKPOINT);
     vfs_server::F2FS_CP_TOTAL.fetch_add(1, atomic::Ordering::Relaxed);
     let seq = cp_seq_begin(ms.port);
@@ -5369,6 +5385,7 @@ fn checkpoint_mutex_held(port: u32, need: Option<u64>, why: CpWhy, out: &mut CpO
         let mut mounts = lock_mounts();
         let ms = match mounts.iter_mut().flatten().find(|m| m.port == port) { Some(m) => m, None => return Ok(()) };
         if ms.read_only { return Ok(()); }
+        if io_err(ms.dev) { return Err(()); }
         let seq = cp_seq_begin(port);
         if ms.dirty_writes == 0 && cp_pos(ms) == ms.last_cp_pos && ms.cache.ndirty == 0 {
             // Nothing new since the last checkpoint: committed already.
@@ -5795,12 +5812,15 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
     let mut ino = 0u32;
     let mut path = [0u8; FS_PATH];
     let mut plen = 0usize;
+    let mut dead = false;
     // The checkpoint this call must see completed. No device I/O here.
     let need = {
         let mounts = lock_mounts();
         let next = next_cp_seq(port);
         let mut need = next;
         if let Some(ms) = mounts.iter().flatten().find(|m| m.port == port) {
+            // Fail-stop: after an I/O-error drop an acked write may be gone; never report success.
+            if io_err(ms.dev) && !ms.read_only { dead = true; }
             let fid = file_id as usize;
             if per_file && fid < ms.open_files.len() && ms.open_files[fid].in_use {
                 let f = &ms.open_files[fid];
@@ -5818,6 +5838,7 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
         }
         need
     };
+    if dead { return err_reply(-5); }
     let s = cp_seq(port);
     let mut x = FsSample { pid: caller_pid, ino, path: &path[..plen], full: !per_file, clean: false,
                            lazy: false, ran: false, rf: false, lat: 0, wait: 0, delay: 0 };
@@ -10491,6 +10512,10 @@ fn dispatch_msg(ms: &mut MountState, msg: &Message, caller_pid: u32) -> Message 
     let cred = ms.cred;
     if ms.read_only && is_mutating(msg.tag) {
         return err_reply(-30); // EROFS
+    }
+    // Fail-stop (I/O-error state): a block may have been dropped, so nothing may be acknowledged.
+    if io_err(ms.dev) && is_mutating(msg.tag) {
+        return err_reply(-5); // EIO
     }
     match msg.tag {
         VFS_OPEN       => handle_open(ms, arg(msg,0), arg(msg,1), arg(msg,2), &cred),

@@ -66,6 +66,7 @@ impl F2fsFs {
             ms.cred = vfs_server::cred_of(pid);
             ms.req_ino = 0;
             if ms.read_only { return Err(X_EROFS); }
+            if crate::io_err(ms.dev) { return Err(X_EIO); } // fail-stop
             f(ms)
         }).unwrap_or(Err(X_EIO))
     }
@@ -838,6 +839,7 @@ impl fscore::AddressSpaceOps for F2fsAs {
         run_mutating(self.port, |ms| {
             act_code(VFS_WRITE);
             if ms.read_only { return Err(X_EROFS); }
+            if crate::io_err(ms.dev) { return Err(X_EIO); } // fail-stop
             ms.req_ino = i;
             Ok(write_file_data(ms, i, off, src.as_ptr(), src.len()))
         }).unwrap_or(Err(X_EIO))
@@ -945,6 +947,7 @@ fn open_slot(ms: &mut MountState, i: u32, fl: u64) -> R<usize> {
     let writable = fl & (O_WRONLY | O_RDWR) != 0;
     let trunc = fl & O_TRUNC != 0;
     if ms.read_only && (writable || trunc) { return Err(X_EROFS); }
+    if crate::io_err(ms.dev) && (writable || trunc) { return Err(X_EIO); } // fail-stop
     let a = nat_lookup(ms, i);
     if a == 0 { return Err(X_ESTALE); }
     let fmt = inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT;
