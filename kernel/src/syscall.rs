@@ -3620,10 +3620,19 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
             // (an mprotect upgrade must land on the real key too). An error is returned, never an eager copy.
             let mut tgt: Option<(u32, fscore::SbId, u64)> = None;
             match fscore::fast::real_target(port, file_id as u64, shared_cached) {
-                Some(Ok(Some(fscore::stack::RealTarget::Ino { port: rp, ino }))) => match fscore::fast::sb_of(rp) {
-                    Some(sb) => { vfs::OVL_MAP_REDIRECT.fetch_add(1, core::sync::atomic::Ordering::Relaxed); tgt = Some((rp, sb, ino)); }
-                    None => return -19,
-                },
+                // The target must be an inode of the superblock the port is bound to NOW (ports are rebound after an umount)
+                // and of a layer port pinned by THIS overlay mount; otherwise ENODEV, never a foreign inode.
+                Some(Ok(Some(fscore::stack::RealTarget::Ino { port: rp, sb, ino }))) => {
+                    if fscore::fast::sb_of(rp) != Some(sb) || !ovl_layer_port_ok(port, rp) {
+                        vfs::OVL_MAP_FALLBACK.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        // Only a shared mapping must not fall back (its stores would land on the overlay key); a read-only or
+                        // private one maps the overlay file itself, as before the redirect existed.
+                        if shared_cached { return -19; }
+                    } else {
+                        vfs::OVL_MAP_REDIRECT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        tgt = Some((rp, sb, ino));
+                    }
+                }
                 Some(Ok(None)) => { vfs::OVL_MAP_FALLBACK.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
                 Some(Err(e)) => return e,
                 None => {}
@@ -10615,7 +10624,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
 
 /// Mounted overlays: mount point -> ports of the layer mounts they pin, and the mount id of the credential
 /// registered for the generic (VFS path) layer adapter.
-static OVL_MOUNTS: spin::Mutex<Vec<(&'static str, Vec<u32>, u32)>> = spin::Mutex::new(Vec::new());
+static OVL_MOUNTS: spin::Mutex<Vec<(&'static str, u32, Vec<u32>, u32)>> = spin::Mutex::new(Vec::new());
 static OVL_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x100);
 
 /// Lexically normalise an absolute path (`.`, `..`, `//`).
@@ -10677,8 +10686,8 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
                     let pid = adc.pid();
                     match vfs::vfs_get_node_kind(pid, fh.0 as usize - 1) {
                         Some(vfs::VnodeKind::MountedFile { port, file_id }) if !fscore::fast::remote(port) => {
-                            let (_, ino) = fscore::fast::ino_of(port, file_id as u64)?;
-                            Some(fscore::stack::RealTarget::Ino { port, ino })
+                            let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
+                            Some(fscore::stack::RealTarget::Ino { port, sb, ino })
                         }
                         _ => None,
                     }
@@ -10725,7 +10734,8 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
         let notify: fscore::stack::NotifyFn = alloc::sync::Arc::new(move |i, n| match n { Some(n) => sv3.inval_entry(i, n), None => sv3.drop_inode(i) });
         // A FUSE layer (remote) keeps its own mapping handle: no redirect.
         let real: Option<fscore::stack::RealFn> = if fscore::fast::remote(port) { None } else {
-            Some(alloc::sync::Arc::new(move |i, _fh| Some(fscore::stack::RealTarget::Ino { port, ino: i.0 })))
+            let sv4 = sv.clone();
+            Some(alloc::sync::Arc::new(move |i, _fh| sv4.sb_id().map(|s| fscore::stack::RealTarget::Ino { port, sb: fscore::SbId(s), ino: i.0 })))
         };
         return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify), real }, bp));
     }
@@ -10808,7 +10818,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
                 }
             }));
             for p in &ports { fscore::stack::pin_port(*p); }
-            OVL_MOUNTS.lock().push((mp, ports, mid));
+            OVL_MOUNTS.lock().push((mp, port, ports, mid));
             vfs::set_mount_nosuid(mp, c.flags & MS_NOSUID_BIT != 0);
             0
         }
@@ -10837,8 +10847,12 @@ fn ovl_stage_drop(t: u64) { OVL_STAGE.lock().retain(|e| e.0 != t); }
 pub(crate) fn ovl_stage_info(t: u64, out: &mut kmod_fs::abi::KOvlStage) -> i32 {
     let g = OVL_STAGE.lock();
     let Some((_, st)) = g.iter().find(|e| e.0 == t) else { return -2 };
-    *out = kmod_fs::abi::KOvlStage { size: core::mem::size_of::<kmod_fs::abi::KOvlStage>() as u32, nlayers: st.layers.len() as u32,
+    let full = kmod_fs::abi::KOvlStage { size: core::mem::size_of::<kmod_fs::abi::KOvlStage>() as u32, nlayers: st.layers.len() as u32,
         has_upper: st.has_upper as u32, has_work: st.work.is_some() as u32, userxattr: st.userxattr as u32, want_ro: st.want_ro as u32, cx: st.cx };
+    // Size handshake: write only what the module's struct holds (`size` 0 = the v4 layout, which is the whole struct today).
+    let n = (out.size as usize).min(core::mem::size_of::<kmod_fs::abi::KOvlStage>());
+    let n = if n == 0 { core::mem::size_of::<kmod_fs::abi::KOvlStage>() } else { n };
+    unsafe { core::ptr::copy_nonoverlapping(&full as *const _ as *const u8, out as *mut _ as *mut u8, n); }
     0
 }
 
@@ -10858,6 +10872,7 @@ pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) 
     } else { (&kmod_fs::shim::OPS as *const kmod_fs::abi::KFsOps, 0) };
     let root = l.root.0;
     let port = l.port;
+    let l_real = l.real.is_some();
     let ctx = Box::into_raw(Box::new(l)) as usize;
     extern "C" fn rd(ctx: usize, ino: u64, off: u64, dst: *mut u8, len: usize) -> i64 {
         let l = unsafe { &*(ctx as *const fscore::stack::Layer) };
@@ -10870,9 +10885,36 @@ pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) 
         }
     }
     extern "C" fn rel(ctx: usize) { drop(unsafe { alloc::boxed::Box::from_raw(ctx as *mut fscore::stack::Layer) }); }
-    *out = kmod_fs::abi::KLayer { size: core::mem::size_of::<kmod_fs::abi::KLayer>() as u32, port, ops, sb, fs_id, root, ctx,
-        read: Some(rd), notify: Some(nt), release: Some(rel) };
+    extern "C" fn rl(ctx: usize, ino: u64, fh: u64, out: *mut kmod_fs::abi::KRealTarget) -> i32 {
+        let l = unsafe { &*(ctx as *const fscore::stack::Layer) };
+        match l.real.as_ref().and_then(|f| f(fscore::Ino(ino), fscore::Fh(fh))) {
+            Some(fscore::stack::RealTarget::Ino { port, sb, ino }) => {
+                // Size handshake: write only the caller's declared size.
+                let full = kmod_fs::abi::KRealTarget { size: 0, kind: kmod_fs::abi::KRT_INO, port, sb: sb.0, ino };
+                let n = unsafe { (*out).size } as usize;
+                let n = if n == 0 { core::mem::size_of::<kmod_fs::abi::KRealTarget>() } else { n.min(core::mem::size_of::<kmod_fs::abi::KRealTarget>()) };
+                let mut full = full; full.size = n as u32;
+                unsafe { core::ptr::copy_nonoverlapping(&full as *const _ as *const u8, out as *mut u8, n); }
+                0
+            }
+            None => 1,
+        }
+    }
+    let real = l_real.then_some(rl as extern "C" fn(usize, u64, u64, *mut kmod_fs::abi::KRealTarget) -> i32);
+    let full = kmod_fs::abi::KLayer { size: core::mem::size_of::<kmod_fs::abi::KLayer>() as u32, port, ops, sb, fs_id, root, ctx,
+        read: Some(rd), notify: Some(nt), release: Some(rel), real };
+    // Size handshake: the kernel never writes more than the module's declared size (`size` 0 = the v4 length, up to `real`).
+    let v4 = core::mem::offset_of!(kmod_fs::abi::KLayer, real);
+    let n = match out.size as usize { 0 => v4, s => s.min(core::mem::size_of::<kmod_fs::abi::KLayer>()) };
+    let mut full = full;
+    full.size = n as u32;
+    unsafe { core::ptr::copy_nonoverlapping(&full as *const _ as *const u8, out as *mut _ as *mut u8, n); }
     0
+}
+
+/// `rp` is a pinned layer port of the overlay mount served on `ovl_port`.
+fn ovl_layer_port_ok(ovl_port: u32, rp: u32) -> bool {
+    OVL_MOUNTS.lock().iter().any(|m| m.1 == ovl_port && m.2.contains(&rp))
 }
 
 pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
@@ -10880,7 +10922,7 @@ pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
     let i = OVL_MOUNTS.lock().iter().position(|m| m.0 == t)?;
     let r = crate::fstype::umount_serve(target, flags)?;
     if r == 0 {
-        let (_, ports, mid) = OVL_MOUNTS.lock().remove(i);
+        let (_, _, ports, mid) = OVL_MOUNTS.lock().remove(i);
         for p in ports { fscore::stack::unpin_port(p); }
         vfs::ovl::unregister(mid);
     }

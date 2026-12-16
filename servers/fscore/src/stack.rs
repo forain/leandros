@@ -17,9 +17,9 @@ pub type ReadFn = Arc<dyn Fn(Ino, u64, *mut u8, usize) -> R<usize> + Send + Sync
 /// drops a dentry, `(ino, None)` the cached attributes of an inode.
 pub type NotifyFn = Arc<dyn Fn(u64, Option<&[u8]>) + Send + Sync>;
 
-/// What a mapping of a stacked file really maps: an inode of the fscore mount on `port` (Serve layers).
+/// What a mapping of a stacked file really maps: inode `ino` of superblock `sb` of the fscore mount on `port` (Serve layers).
 #[derive(Clone, Copy, Debug)]
-pub enum RealTarget { Ino { port: u32, ino: u64 } }
+pub enum RealTarget { Ino { port: u32, sb: crate::types::SbId, ino: u64 } }
 
 /// `(real ino, layer fh or Fh(0))` -> the real file a mapping must map; None = not redirectable through the layer.
 /// The closure resolves everything it needs while the caller still holds the open file (no use-after-close).

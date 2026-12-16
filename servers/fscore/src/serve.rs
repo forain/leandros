@@ -978,6 +978,12 @@ impl Serve {
         if shared && t.is_some() {
             self.nocache.lock().insert(ino);
             self.nocache_any.store(true, SeqCst);
+            // The overlay-key pages must go for `=y` and `=m` alike (the module adapter has no `invalidate` slot), so drop
+            // them here; the type's own bookkeeping (`=y` OvlFs) still runs.
+            #[cfg(feature = "kstore")]
+            if let Some(sb) = self.sb_id() {
+                if let Some(k) = crate::fast::key_of(SbId(sb), ino) { mm::pagecache::invalidate_range(k, 0, u64::MAX >> 12); }
+            }
             self.fs.invalidate(Ino(ino), 0, 1 << 50);
         }
         Ok(t)

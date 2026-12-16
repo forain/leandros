@@ -280,6 +280,23 @@ impl FileOps for ModFs {
         let f = self.ops.copy_file_range.ok_or(EOPNOTSUPP)?;
         match f(self.sb, s.0, sfh.0, so, d.0, dfh.0, doff, len, cx) { r if r >= 0 => Ok(r as u64), r => Err(Errno((-r) as i32)) }
     }
+    /// A stacking fs's uncached read (a redirected shared mapping makes the overlay read through the real layer):
+    /// the module's `read_run` fills `dst` (which may be user memory; the module runs in the caller's context).
+    fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        let f = self.ops.read_run.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, ino.0, off, dst, len) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
+    }
+    fn map_target(&self, ino: Ino, fh: Fh, shared: bool) -> R<Option<stack::RealTarget>> {
+        // A v4 module has no slot: no target, and the kernel keeps its old answer (ENODEV for a shared map).
+        let Some(f) = self.ops.map_target else { return Ok(None) };
+        let mut t = KRealTarget { size: core::mem::size_of::<KRealTarget>() as u32, ..Default::default() };
+        match f(self.sb, ino.0, fh.0, shared as u32, &mut t) {
+            0 if t.kind == KRT_INO => Ok(Some(stack::RealTarget::Ino { port: t.port, sb: SbId(t.sb), ino: t.ino })),
+            0 => Err(EIO),
+            1 => Ok(None),
+            r => Err(Errno((-r) as i32)),
+        }
+    }
     fn poll(&self, ino: Ino, fh: Fh, ev: u32) -> R<u32> {
         match self.ops.poll {
             None => Ok(ev & (POLLIN | POLLOUT)),

@@ -220,7 +220,7 @@ impl fscore::fast::FastFs for ServeFast {
     fn real_target(&self, port: u32, file_id: u64, shared: bool) -> Option<Result<Option<fscore::stack::RealTarget>, isize>> {
         let sv = fscore::serve::get(port)?;
         if sv.info.name != "overlay" { return None; }
-        // `=m` overlay (no `real` ABI yet): a shared write cannot be redirected and must not be silently lost.
+        // A layer with no redirect target (legacy tmpfs, no fscore inode): a shared write cannot be redirected and must not be silently lost.
         Some(match sv.map_target(file_id, shared) {
             Ok(None) if shared => Err(-19),
             r => r.map_err(|e| e.neg() as isize),
