@@ -188,6 +188,7 @@ pub fn remote(port: u32) -> bool { find(port).map_or(false, |x| x.1.remote()) }
 pub fn hold_open(port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> { find(port)?.1.hold_open(port, file_id, flags, pid) }
 pub fn open_flags(port: u32, file_id: u64) -> u32 { find(port).map_or(0, |x| x.1.open_flags(port, file_id)) }
 pub fn fsync_file(port: u32, file_id: u64, datasync: bool) -> isize { find(port).map_or(-9, |x| x.1.fsync_file(port, file_id, datasync)) }
+pub fn flush_file(port: u32, file_id: u64) -> isize { find(port).map_or(-9, |x| x.1.flush_file(port, file_id)) }
 pub fn close(port: u32, file_id: u64) {
     if let Some((_, f)) = find(port) { f.close(port, file_id); }
 }

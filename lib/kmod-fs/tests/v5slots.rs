@@ -53,3 +53,25 @@ fn klayer_v4_prefix_leaves_the_tail() {
     assert!(canary[v4..core::mem::size_of::<KLayer>()].iter().all(|&b| b == 0xA5));
     assert!(v4 + core::mem::size_of::<usize>() == core::mem::size_of::<KLayer>());
 }
+
+extern "C" fn rf(_sb: usize, ino: u64, fh: u64, off: u64, _dst: *mut u8, len: usize, _cx: *const Cx) -> i64 {
+    if ino == 9 { -5 } else { (fh + off + len as u64) as i64 }
+}
+extern "C" fn rfile(_sb: usize, _ino: u64, _fh: u64, _off: u64, _dst: *mut u8, _len: usize, _cx: *const Cx) -> i64 { 7 }
+
+#[test]
+fn read_fault_slot_and_fallback() {
+    let cx = Cx::default();
+    let mut t = table();
+    t.read_file = Some(rfile); t.read_fault = Some(rf);
+    let ops = Box::leak(Box::new(t));
+    let fs = ModFs::new("v5rf", KSb { ops, sb: 0x5200 }, None).unwrap();
+    assert_eq!(fs.read_fault(Ino(1), Fh(10), 20, core::ptr::null_mut(), 3, &cx).unwrap(), 33);
+    assert_eq!(fs.read_fault(Ino(9), Fh(0), 0, core::ptr::null_mut(), 1, &cx).unwrap_err(), Errno(5));
+    // an empty slot (older module) falls back to read_file
+    let mut t = table();
+    t.read_file = Some(rfile);
+    let ops = Box::leak(Box::new(t));
+    let fs = ModFs::new("v5rf2", KSb { ops, sb: 0x5300 }, None).unwrap();
+    assert_eq!(fs.read_fault(Ino(1), Fh(0), 0, core::ptr::null_mut(), 1, &cx).unwrap(), 7);
+}

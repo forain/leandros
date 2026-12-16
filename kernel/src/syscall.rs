@@ -401,6 +401,17 @@ fn mmap_msync_remote(key: u64) -> isize {
     match hold { Some((port, fid)) => fscore::fast::fsync_file(port, fid, false), None => 0 }
 }
 
+/// msync(MS_ASYNC) of the shared mappings of cache key `key` on a REMOTE mount: start write-back through the held handle.
+fn mmap_msync_remote_async(key: u64) -> isize {
+    let hold = {
+        let tbl = MMAP_FILES.lock();
+        tbl.v.iter().flatten().find(|e| e.key == key && e.hold != 0).map(|e| (e.port, e.hold - 1))
+    };
+    // MS_ASYNC only starts write-back; a write error is not reported here (it stays for fsync/close).
+    if let Some((port, fid)) = hold { let _ = fscore::fast::flush_file(port, fid); }
+    0
+}
+
 /// mm file-key hook: inode-backed caps share pages through the page cache;
 /// per-open exec caps (the fallback) do not.
 fn exec_file_key(cap: usize) -> u64 {
@@ -3596,14 +3607,15 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     if mounted && flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && !acc_rdwr {
         return -13; // EACCES
     }
-    // A REMOTE file system (FUSE): a DIRECT_IO file cannot be shared-mapped (Linux: ENODEV, we do not negotiate
-    // FUSE_DIRECT_IO_ALLOW_MMAP) and a private map of one stays an eager copy (its reads bypass the cache).
+    // A REMOTE file system (FUSE): a DIRECT_IO file cannot be shared-mapped (Linux: ENODEV, unless the daemon negotiated
+    // FUSE_DIRECT_IO_ALLOW_MMAP, which sets DIO_MMAP) and a private map of one stays an eager copy (its reads bypass the cache).
     let mut remote_port = None;
     let mut remote_dio = false;
     if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
         if fscore::fast::remote(port) {
             remote_port = Some(port);
-            remote_dio = fscore::fast::open_flags(port, file_id as u64) & fscore::OpenFlags::DIRECT_IO != 0;
+            let of = fscore::fast::open_flags(port, file_id as u64);
+            remote_dio = of & fscore::OpenFlags::DIRECT_IO != 0 && of & fscore::OpenFlags::DIO_MMAP == 0;
             if remote_dio && flags & MAP_SHARED != 0 { return -19; } // ENODEV
         }
     }
@@ -3858,7 +3870,7 @@ fn sys_msync(addr: usize, len: usize, flags: usize) -> isize {
     for key in keys {
         let (port, _) = fscore::fast::port_ino_of_key(key);
         let r = if port != 0 && fscore::fast::remote(port) {
-            if flags & MS_SYNC != 0 { mmap_msync_remote(key) } else { 0 }
+            if flags & MS_SYNC != 0 { mmap_msync_remote(key) } else { mmap_msync_remote_async(key) }
         } else {
             f2fs_server::pcache_msync(key, flags & MS_SYNC != 0)
         };

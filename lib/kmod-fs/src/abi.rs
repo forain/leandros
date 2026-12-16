@@ -235,6 +235,9 @@ kfs_ops! {
     // ---- ABI v5: mapping redirect (lane ovlmmap3) ----
     /// (sb, ino, fh, shared, out) -> 0 (`out` set), 1 (no target) or -errno: the real file a mapping of open file `fh` must map.
     map_target: fn(usize, u64, u64, u32, *mut KRealTarget) -> i32;
+    // (lane fusemmap2, same ABI v5)
+    /// (sb, ino, fh, off, dst, len, cx) -> bytes or -errno: `FileOps::read_fault` (a page fault fills the page cache even for DIRECT_IO).
+    read_fault: fn(usize, u64, u64, u64, *mut u8, usize, *const Cx) -> i64;
 }
 
 /// Target of a mapping redirect (`map_target`, `KLayer.real`). `kind` `KRT_INO`: inode `ino` of superblock `sb` on `port`.

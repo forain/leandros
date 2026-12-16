@@ -598,6 +598,9 @@ pub struct AddressSpace {
     /// `/proc/<pid>/status` can report `VmStk` and keep the stack out of
     /// `VmData`, as Linux's VM_STACK does. Set by whoever maps the stack.
     pub stack_top: usize,
+    /// Set by `install_file_fault` when a shared mapping's page was not left in the page cache by the read (the caller
+    /// retries the read a bounded number of times and then SIGBUSes: a file system that bypasses the cache must not livelock).
+    pub nocache_miss: bool,
     /// Peak resident pages (`VmHWM`) and peak mapped pages (`VmPeak`), as of
     /// the last time either could have gone down. Linux's `hiwater_rss` /
     /// `hiwater_vm` scheme: resident and mapped totals only ever drop in
@@ -795,6 +798,7 @@ impl AddressSpace {
             busy: core::sync::atomic::AtomicBool::new(false),
             closed: core::sync::atomic::AtomicBool::new(false),
             contents_released: false,
+            nocache_miss: false,
             lock_epoch: core::sync::atomic::AtomicU64::new(0),
             stack_top: 0,
             hiwater_rss: 0,
@@ -1767,6 +1771,7 @@ impl AddressSpace {
     /// access simply retries against the new state. Pages a concurrent fault
     /// populated meanwhile are left alone.
     pub fn install_file_fault(&mut self, p: &FileFault, data: &[u8], got: isize) -> Fault {
+        self.nocache_miss = false;
         let page_table_root = self.page_table_root;
         let region = match self.regions.iter_mut().filter_map(|r| r.as_mut()).find(
             |r| p.page_va >= r.start && p.page_va < r.end
@@ -1849,7 +1854,14 @@ impl AddressSpace {
             // A shared mapping maps nothing but the cached frame: a page the
             // read did not leave in the cache (evicted meanwhile, or changed
             // under it) is read again by the retried access.
-            if shared && p.key != 0 { if i == 0 { return Fault::Handled; } continue; }
+            if shared && p.key != 0 {
+                if i == 0 {
+                    // The caller re-reads a bounded number of times, then SIGBUS (see `nocache_miss`).
+                    self.nocache_miss = true;
+                    return Fault::Handled;
+                }
+                continue;
+            }
             let phys = match buddy_alloc_user(0) {
                 Some(p) => p,
                 // OOM on a fault-around page is not a failure as long as the

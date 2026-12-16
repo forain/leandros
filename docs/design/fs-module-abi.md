@@ -262,3 +262,5 @@ overlay's own cached pages are dropped at Serve level (the module adapter has no
 `(port, sb, ino)` and pinned on the real fs, so it holds no reference to the overlay module: `umount` of the overlay and `rmmod overlay` succeed
 while a redirected mapping lives (ovlmodtest `maphold`). Residual, as `=y`: after the overlay umount the layer ports are unpinned, so a later umount
 of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers) keep the overlay key and hold the overlay `Serve`, so rmmod stays EBUSY for them.
+
+**Mapping fault read (lane fusemmap2, same ABI v5).** `read_fault(sb, ino, fh, off, dst, len, cx)` is appended after `map_target` and is `FileOps::read_fault`: the read a mapping's page fault issues. A file system whose plain `read_file` bypasses the page cache (FUSE DIRECT_IO) must fill the cache here, or a shared mapping never gets its frame. An empty slot (older module) falls back to `read_file` in the adapter.
