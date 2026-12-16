@@ -62,6 +62,11 @@ def cleanup(ok):
 
 def run(main, *args):
     rc = 1
+    import signal
+    try:
+        signal.signal(signal.SIGTERM, lambda *a: sys.exit(143))  # runtests' timeout TERM: run the finally blocks
+    except ValueError:
+        pass
     try:
         rc = main(*args)
         return rc

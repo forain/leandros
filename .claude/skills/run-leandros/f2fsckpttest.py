@@ -57,6 +57,16 @@ def fsck(img, strict_leaks):
 
 
 def main(argv):
+    try:
+        return _main(argv)
+    finally:
+        try:
+            driver.cmd_stop()   # never leave the VM (and its image write locks) behind
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _main(argv):
     arch = os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
     n, do_count, do_cut = 100, True, True
     cut_modes = ("plain", "cfg")
@@ -95,6 +105,8 @@ def main(argv):
 
     def boot():
         driver.cmd_start(arch)
+        if os.environ.get("F2FSCKPT_LEAK"):   # test knob: die hard with the VM running (runtests must reap it)
+            os._exit(3)
         driver.cmd_login("root", "root", timeout=int(90 * driver.wait_scale(arch)))
 
     def run(c, t=180):
