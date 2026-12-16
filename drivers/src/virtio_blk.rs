@@ -973,22 +973,29 @@ impl VirtioDisk {
         if self.capacity_sectors != 0 && lba + (len / SECTOR) as u64 > self.capacity_sectors {
             return Err(BlkErr::OutOfRange);
         }
-        let g = if try_only {
-            match self.dev.try_lock_nowait() { Some(g) => g, None => return Err(BlkErr::Io) }
-        } else {
-            match self.dev.lock_bounded() { Some(g) => g, None => return Err(BlkErr::Io) }
-        };
+        // Panic path: a single hold, never waits. Normal path: the lock is dropped and
+        // re-taken between MAX_IO_BYTES chunks (FIFO IoMutex hands it to the next
+        // waiter), so a long request never starves a queued reader. Nothing is kept
+        // across chunks: do_io uses the per-device DMA page only within one call, and a
+        // flush is a separate lock hold that orders after completed requests.
         // The holder must not be preempted while it owns the device lock: on -smp 1 a
         // preempted holder leaves every non-sleeping waiter spinning with no handoff to
-        // steal. The preempt-off lasts the whole hold, including the long completion
+        // steal. The preempt-off lasts one chunk hold, including the long completion
         // park (`park_until_irq` restarts the soft-lockup section per park, so a slow
         // device is not reported as a lockup). Waiters still sleep and IRQs stay open.
-        let mut dev = HeldNoPreempt { g, _p: PreemptOff::new() };
         let mut done = 0usize;
+        let mut held = if try_only {
+            match self.dev.try_lock_nowait() { Some(g) => Some(HeldNoPreempt { g, _p: PreemptOff::new() }), None => return Err(BlkErr::Io) }
+        } else { None };
         while done < len {
             let n = (len - done).min(MAX_IO_BYTES);
-            let ok = dev.do_io(type_, lba + (done / SECTOR) as u64,
-                               unsafe { buf.add(done) }, n);
+            let ok = if let Some(dev) = held.as_mut() {
+                dev.do_io(type_, lba + (done / SECTOR) as u64, unsafe { buf.add(done) }, n)
+            } else {
+                let g = match self.dev.lock_bounded() { Some(g) => g, None => return Err(BlkErr::Io) };
+                let mut dev = HeldNoPreempt { g, _p: PreemptOff::new() };
+                dev.do_io(type_, lba + (done / SECTOR) as u64, unsafe { buf.add(done) }, n)
+            };
             if !ok { return Err(BlkErr::Io); }
             done += n;
         }

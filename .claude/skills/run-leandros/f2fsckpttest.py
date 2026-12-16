@@ -16,6 +16,9 @@ an extra disk (run id `<caller>-f2fsckpt`).
          generation 1 or 2 (stage 3: generation 2) and fsck must pass again.
 --cut-mode M runs the cut cases of that pattern only (implies --cut-only); runtests schedules
 count, cut plain and cut cfg as three commands (lane slowsplit), each on its own VM.
+--cpfsync [--n N] (lane vblkchunk) concurrent fsyncs during checkpoints: a guest 40 MiB writer loop (pressure
+         checkpoints) plus 4 loops that create file cpf/f<k>.<n> (content n), fsync it and print `ACK k n`; the
+         host SIGKILLs the machine a few seconds in, fsck, and after recovery every acked file must exist whole.
 Exit 0 iff everything passes."""
 import os
 import hostclean
@@ -68,7 +71,7 @@ def main(argv):
 
 def _main(argv):
     arch = os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
-    n, do_count, do_cut = 100, True, True
+    n, do_count, do_cut, do_cpf = 100, True, True, False
     cut_modes = ("plain", "cfg")
     i = 0
     while i < len(argv):
@@ -81,6 +84,8 @@ def _main(argv):
             do_cut = False
         elif a == "--cut-only":
             do_count = False
+        elif a == "--cpfsync":
+            do_cpf = True; do_count = False; do_cut = False
         elif a == "--cut-mode":
             cut_modes = (argv[i + 1],); do_count = False; i += 1
         else:
@@ -203,6 +208,50 @@ def _main(argv):
             if not ok:
                 fails.append(f"cut {mode} stage {stage}: fsck of the crashed image")
             prev = (mode, stage, d)
+    if do_cpf:
+        iters = n if n != 100 else 8
+        guest = ("mkdir -p /mnt/ck/cpf; "
+                 "(while :; do dd if=/dev/zero of=/mnt/ck/cpf/big bs=1M count=40 conv=fsync status=none 2>/dev/null; done) & "
+                 "for k in 1 2 3 4; do (n=0; while :; do n=$((n+1)); echo $n > /mnt/ck/cpf/f$k.$n && sync /mnt/ck/cpf/f$k.$n "
+                 "&& echo ACK $k $n; done) & done; wait")
+        acked = {}
+        for it in range(iters + 1):
+            boot()
+            if not mount():
+                hard_kill(); break
+            bad = []
+            for k, nn in acked.items():
+                o = run(f"ls -l /mnt/ck/cpf/f{k}.{nn} 2>&1; echo CHK $(cat /mnt/ck/cpf/f{k}.{nn}) ENDCHK", 60)
+                if not re.search(rf"CHK {nn} ENDCHK", o):
+                    bad.append(f"f{k}.{nn}: {o[-400:]!r}")
+            print(f"cpfsync iter {it}: verify {len(acked)} acked files: {'PASS' if not bad else 'FAIL'} {bad}", flush=True)
+            fails += [f"cpfsync iter {it}: {b}" for b in bad]
+            if it == iters:
+                run("umount /mnt/ck && echo UMOUNT_OK", 120)
+                ok, detail = fsck(img, strict_leaks=False)
+                print(f"cpfsync final fsck: {'PASS' if ok else 'FAIL'}\n    {detail}", flush=True)
+                if not ok: fails.append("cpfsync final fsck")
+                driver.cmd_stop(); break
+            run("rm -rf /mnt/ck/cpf; sync; echo RM_OK", 240)
+            acked = {}
+            ser = driver._Serial()
+            try:
+                ser.pump(0.2)
+                start = len(ser.buf)
+                driver._type_line(ser, guest, 10.0 * driver.wait_scale(arch))
+                ser.pump(60, until=lambda b: len(re.findall(rb"ACK \d+ \d+", bytes(b[start:]))) >= 8)
+                ser.pump(2.0 + 1.5 * (it % 4))
+                text = bytes(ser.buf[start:]).decode("latin1")
+            finally:
+                ser.close()
+            hard_kill()
+            for m in re.finditer(r"ACK (\d) (\d+)\r?\n", text):
+                acked[m.group(1)] = max(acked.get(m.group(1), 0), int(m.group(2)))
+            if not acked:
+                fails.append(f"cpfsync iter {it}: no ACK before the kill: {text[-300:]!r}"); break
+            ok, detail = fsck(img, strict_leaks=False)
+            print(f"cpfsync iter {it}: killed after {sum(acked.values())} acked fsyncs; fsck of the crashed image: {'PASS' if ok else 'FAIL'}\n    {detail}", flush=True)
+            if not ok: fails.append(f"cpfsync iter {it}: fsck of the crashed image")
     print(f"f2fsckpttest: {'PASS' if not fails else 'FAIL'} {fails}")
     return 0 if not fails else 1
 
