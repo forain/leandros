@@ -5,7 +5,7 @@ spin lock and reads /etc/brcmf.ctl through request_firmware (-> VFS_OPEN from at
 The root disk's writes are throttled (LEANDROS_ROOTFS_BPS_WRITE, default 600000 B/s) and a
 bulk write (F2FSATOMIC_MB MiB, default 100) runs while a probe loop times `cat`/`ls`.
 Before the fix every such open counted as a writer, hit cp_throttle and ran a locked
-checkpoint (56-200 s F2FS_MOUNTS holds). Gates: worst probe < 2 s, no `[F2FS] long hold`
+checkpoint (56-200 s F2FS_MOUNTS holds). Gates: worst probe < 500 ms, no VIRTIO_BLK [LOCKHOLD] >= 1 s, no `[F2FS] long hold`
 >= 1000 ms in the serial log, no `[WDOG]` line.
 Usage: LEANDROS_RUN_ID=<id> python3 f2fsatomictest.py [aarch64|x86_64]
 """
@@ -17,7 +17,7 @@ DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 RUN_ID = os.environ.get("LEANDROS_RUN_ID", "")
 LOG = f"/tmp/leandros{'-' + RUN_ID if RUN_ID else ''}-serial-full.log"
 MB = int(os.environ.get("F2FSATOMIC_MB", "100"))
-GATE_CS = int(os.environ.get("F2FSATOMIC_GATE_CS", "200"))
+GATE_CS = int(os.environ.get("F2FSATOMIC_GATE_CS", "50"))
 CMDLINE = "ktest=spinfw"
 
 GUEST = (
@@ -75,6 +75,12 @@ def main():
         print(f"long holds: {sorted(holds)[-5:]}  spinfw polls: {len(re.findall(r'spinfw: \d+ polls', log))}")
         if any(h >= 1000 for h in holds):
             ok = False; print("FAIL: a long hold >= 1 s")
+        # The virtio-blk disk lock is dropped between 256 KiB chunks (lane vblkchunk): no hold may
+        # approach the old 4 MiB-at-600 KB/s 7 s; one chunk is ~440 ms at the throttle.
+        lh = [int(x) for x in re.findall(r"\[LOCKHOLD\] VIRTIO_BLK: .*?held it (\d+) ms", log)]
+        print(f"VIRTIO_BLK lock holds: {sorted(lh)[-3:]}")
+        if any(h >= 1000 for h in lh):
+            ok = False; print("FAIL: a VIRTIO_BLK hold >= 1 s")
         if "[WDOG]" in log:
             ok = False; print("FAIL: watchdog line in the serial log")
             wl = [l for l in log.splitlines() if "[WDOG]" in l]
