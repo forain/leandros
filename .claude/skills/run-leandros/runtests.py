@@ -972,7 +972,7 @@ SUITES = {
     "uvc": ["/bin/camtest --probe", "/bin/camtest 8"],
     # Synthetic sysfs: /sys/class/{drm,input} and the /sys/dev/char node
     # identity libdrm/udev consumers read (lane sysfs).
-    "sysfs": [SYSFS_CHECK, "/bin/mnttest sysfsbind"],
+    "sysfs": [SYSFS_CHECK, "/bin/mnttest sysfsbind", "/bin/mnttest sysfspoll", "/bin/mnttest sysfsmodparam"],
     "systree": [SYSTREE_CHECK, "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug"],
     "syncfile": [SYNCFILE_CHECK],
     "cfgwrite": [CFGWRITE_CHECK],
@@ -1829,6 +1829,8 @@ def main(argv):
         cmdline = "drm.vrrsim=1"
     if "drmfmts" in suites and cmdline is None:
         cmdline = "drm.testfmts=1"
+    if "sysfs" in suites and "sysfs.test" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "sysfs.test=1") if x)
     if "cdev" in suites and cmdline is None:
         cmdline = "cdev.selftest=1"
     if "i915fake" in suites and cmdline is None:

@@ -261,6 +261,7 @@ pub struct Synth {
     /// Lock-free revalidation memo: the table of published stamps and the key function (see [`Synth::set_memo_key`]).
     memo: MemoTab,
     memo_key: spin::Once<fn() -> Option<u64>>,
+    waker: spin::Once<fn(u64)>,
 }
 
 fn memcpy(dst: *mut u8, src: *const u8, len: usize) -> usize {
@@ -280,7 +281,7 @@ impl Synth {
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
             kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None, stamp: None });
         Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: BTreeMap::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC),
-            memo: MemoTab { slot: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; MEMO_SLOTS] }, memo_key: spin::Once::new() })
+            memo: MemoTab { slot: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; MEMO_SLOTS] }, memo_key: spin::Once::new(), waker: spin::Once::new() })
     }
 
     /// Supply the current task's context for readers that carry none (positional reads through `read_user`).
@@ -410,7 +411,14 @@ impl Synth {
     }
 
     /// An attribute changed: pollers that already read the old value get `POLLPRI|POLLERR`.
-    pub fn notify(&self, ino: u64) { if let Some(n) = self.st.lock().nodes.get_mut(&ino) { n.ver += 1; } }
+    pub fn notify(&self, ino: u64) {
+        let hit = { let mut st = self.st.lock(); match st.nodes.get_mut(&ino) { Some(n) => { n.ver += 1; true } None => false } };
+        // After the version moved and outside the lock: a poller that probed the old version is woken, one that probes now sees the new.
+        if hit { if let Some(w) = self.waker.get() { w(ino); } }
+    }
+
+    /// The function `notify` calls (after the bump) to wake pollers parked on the node; the kernel wiring supplies it.
+    pub fn set_waker(&self, f: fn(u64)) { self.waker.call_once(|| f); }
 
     /// A registry behind `path`'s subtree changed (push, not poll): every provider-made node below it is revalidated
     /// (vanished ones are forgotten, so the next lookup answers ENOENT) and an attribute whose text changed is
@@ -800,6 +808,13 @@ impl FileOps for Synth {
     fn release(&self, _ino: Ino, fh: Fh) { if fh.0 != 0 { self.st.lock().handles.remove(&fh.0); } }
     fn flush(&self, _ino: Ino, _fh: Fh) -> R<()> { Ok(()) }
     fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { Ok(()) }
+    fn poll_info(&self, ino: Ino, fh: Fh) -> Option<(u32, u64)> {
+        let st = self.st.lock();
+        let n = st.nodes.get(&ino.0)?;
+        if !matches!(n.spec.kind, Kind::Attr { .. } | Kind::AttrCx { .. } | Kind::AttrTok { .. } | Kind::Bin(_)) { return None; }
+        st.handles.get(&fh.0)?;
+        Some((ino.0 as u32, n.ver))
+    }
     fn poll(&self, ino: Ino, fh: Fh, ev: u32) -> R<u32> {
         let st = self.st.lock();
         let base = ev & (POLLIN | POLLOUT);

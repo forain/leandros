@@ -8,7 +8,7 @@ use kmod_abi::{KmodId, BUS_USB};
 
 fn log(s: &str) { drivers::pci::serial_debug(s); }
 
-fn cmdline() -> &'static str { crate::boot_cmdline().unwrap_or("") }
+pub(super) fn cmdline() -> &'static str { crate::boot_cmdline().unwrap_or("") }
 
 /// The value of `key=` on the command line (last occurrence wins).
 pub(super) fn opt(key: &str) -> Option<&'static str> {

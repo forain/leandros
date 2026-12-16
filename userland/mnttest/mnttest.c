@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sched.h>
+#include <poll.h>
+#include <sys/epoll.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <time.h>
@@ -5159,6 +5161,76 @@ static long sysfs_seq(void) {
     close(fd);
     return atol(b);
 }
+/* sysfs_notify: poll() on an attribute fd is woken by the attribute's notify (POLLPRI|POLLERR), re-armed by lseek(0)+read. */
+static long msnow(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+static void sysfspoll_suite(void) {
+    const char *P = "/sys/kernel/notify_test";
+    char b[64];
+    int fd = open(P, O_RDONLY), i;
+    struct pollfd pf;
+    if (fd < 0) { printf("sysfspoll: SKIP (no %s)\n", P); return; }
+    report("sysfspoll_read", read(fd, b, sizeof b) > 0);
+    pf.fd = fd; pf.events = POLLPRI | POLLERR; pf.revents = 0;
+    long t0 = msnow(); int r = poll(&pf, 1, 300); long dt = msnow() - t0;
+    report("sysfspoll_timeout_without_notify", r == 0 && dt >= 250);
+    pid_t c = fork();
+    if (c == 0) { usleep(200000); int w = open(P, O_WRONLY); if (w >= 0) { if (write(w, "1\n", 2) < 0) _exit(1); close(w); } _exit(0); }
+    pf.revents = 0; t0 = msnow(); r = poll(&pf, 1, 3000); dt = msnow() - t0;
+    report("sysfspoll_woken_by_notify", r == 1 && (pf.revents & (POLLPRI | POLLERR)) == (POLLPRI | POLLERR) && dt < 1000);
+    { int st = 0; waitpid(c, &st, 0); }
+    /* Still pending until the reader seeks to 0 and re-reads. */
+    pf.revents = 0; r = poll(&pf, 1, 0);
+    report("sysfspoll_stays_pending", r == 1 && (pf.revents & POLLPRI));
+    lseek(fd, 0, SEEK_SET); i = read(fd, b, sizeof b - 1);
+    report("sysfspoll_reread_value", i > 0 && (b[i] = 0, atoi(b) >= 1));
+    pf.revents = 0; r = poll(&pf, 1, 100);
+    report("sysfspoll_rearmed_by_reread", r == 0);
+    /* epoll: the same wake. */
+    int ep = epoll_create1(0); struct epoll_event ev = { .events = EPOLLPRI | EPOLLERR, .data.fd = fd }, out;
+    report("sysfspoll_epoll_add", ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev) == 0);
+    c = fork();
+    if (c == 0) { usleep(200000); int w = open(P, O_WRONLY); if (w >= 0) { if (write(w, "1\n", 2) < 0) _exit(1); close(w); } _exit(0); }
+    t0 = msnow(); r = epoll_wait(ep, &out, 1, 3000); dt = msnow() - t0;
+    report("sysfspoll_epoll_woken", r == 1 && dt < 1000);
+    { int st = 0; waitpid(c, &st, 0); }
+    close(ep); close(fd);
+}
+
+/* /sys/module/<m>/parameters/<p>: built-in `module.sig_enforce` plus every `module.param=value` of the kernel command line, read-only. */
+static void sysfsmodparam_suite(void) {
+    char b[256], path[320];
+    int fd = open("/sys/module/module/parameters/sig_enforce", O_RDONLY), n = 0, ok = 1, seen = 0, found = 0;
+    struct stat st;
+    report("sysfsmodparam_sig_enforce", fd >= 0 && (n = read(fd, b, sizeof b - 1)) == 2 && b[0] == 'N' && b[1] == '\n');
+    if (fd >= 0) close(fd);
+    report("sysfsmodparam_readonly", stat("/sys/module/module/parameters/sig_enforce", &st) == 0 && !(st.st_mode & 0222)
+           && open("/sys/module/module/parameters/sig_enforce", O_WRONLY) < 0);
+    { DIR *d = opendir("/sys/module"); struct dirent *e; while (d && (e = readdir(d))) if (!strcmp(e->d_name, "module")) found = 1; if (d) closedir(d); }
+    report("sysfsmodparam_module_listed", found);
+    found = 0;
+    { DIR *d = opendir("/sys/module/module/parameters"); struct dirent *e; while (d && (e = readdir(d))) if (!strcmp(e->d_name, "sig_enforce")) found = 1; if (d) closedir(d); }
+    report("sysfsmodparam_param_listed", found);
+    /* Every dotted cmdline token shows up with its value. */
+    fd = open("/proc/cmdline", O_RDONLY); n = fd >= 0 ? read(fd, b, sizeof b - 1) : 0; if (fd >= 0) close(fd); if (n < 0) n = 0; b[n] = 0;
+    for (char *tok = strtok(b, " \n"); tok; tok = strtok(NULL, " \n")) {
+        char *eq = strchr(tok, '='), *dot = strchr(tok, '.');
+        if (!eq || !dot || dot > eq || strchr(dot + 1, '.') < eq && strchr(dot + 1, '.') ) continue;
+        if (dot == tok || strchr(tok, '/') && strchr(tok, '/') < eq) continue;
+        char m[64], p[64], v[128], got[160];
+        if ((size_t)(dot - tok) >= sizeof m || (size_t)(eq - dot - 1) >= sizeof p || strlen(eq + 1) >= sizeof v) continue;
+        memcpy(m, tok, dot - tok); m[dot - tok] = 0; for (char *c = m; *c; c++) if (*c == '-') *c = '_';
+        memcpy(p, dot + 1, eq - dot - 1); p[eq - dot - 1] = 0; strcpy(v, eq + 1);
+        snprintf(path, sizeof path, "/sys/module/%s/parameters/%s", m, p);
+        fd = open(path, O_RDONLY); int g = fd >= 0 ? read(fd, got, sizeof got - 1) : -1; if (fd >= 0) close(fd);
+        if (g < 0) { printf("  modparam %s: unreadable\n", path); ok = 0; continue; }
+        got[g] = 0; if (g && got[g - 1] == '\n') got[g - 1] = 0;
+        seen++;
+        if (strcmp(got, v)) { printf("  modparam %s = '%s' want '%s'\n", path, got, v); ok = 0; }
+    }
+    report("sysfsmodparam_cmdline_params", ok);
+    printf("sysfsmodparam: %d cmdline params checked\n", seen);
+}
+
 static void sysfshotplug_suite(void) {
     struct { unsigned short bus, vendor, product, version; char name[80]; unsigned ff; } su;
     int ufd = open("/dev/uinput", O_RDWR), i, n0, n1, n2 = -1;
@@ -5189,6 +5261,8 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "nscd")) { nscd_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "nsrun")) { nsrun_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "sysfshotplug")) { sysfshotplug_suite(); return fails ? 1 : 0; }
+    if (argc > 1 && !strcmp(argv[1], "sysfspoll")) { sysfspoll_suite(); return fails ? 1 : 0; }
+    if (argc > 1 && !strcmp(argv[1], "sysfsmodparam")) { sysfsmodparam_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "sysfsmount")) { sysfsmount_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "sysfsbind")) { sysfsbind_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "filebind")) { filebind_suite(); return fails ? 1 : 0; }
