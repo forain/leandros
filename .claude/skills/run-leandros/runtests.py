@@ -137,6 +137,8 @@ import platform
 import os
 import re
 import shutil
+import glob
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1186,6 +1188,49 @@ def save_evidence(out, idx, cmd, r, snap, arch, shared_vm):
         return None
 
 
+_LAST_HOST = {"name": None}
+
+
+def reap_leaked_qemu(paths, label):
+    """Kill QEMU processes whose cmdline names one of this shard's own image paths
+    (a host test killed by its timeout leaves its VM holding the image's write lock,
+    and every later test booting that image fails with 'Failed to get "write" lock').
+    Only processes whose cmdline contains one of `paths` are touched. TERM, KILL after 5 s."""
+    paths = [p for p in paths if p]
+    if not paths:
+        return []
+    me = os.getpid()
+    hit = []
+    for d in glob.glob("/proc/[0-9]*"):
+        try:
+            pid = int(os.path.basename(d))
+            if pid == me:
+                continue
+            with open(d + "/cmdline", "rb") as f:
+                cl = f.read().replace(b"\0", b" ").decode(errors="replace")
+        except (OSError, ValueError):
+            continue
+        if "qemu-system" in cl and any(p in cl for p in paths):
+            hit.append(pid)
+    for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+        left = []
+        for pid in hit:
+            try:
+                os.kill(pid, sig)
+                left.append(pid)
+            except ProcessLookupError:
+                pass
+        end = time.time() + wait
+        while left and time.time() < end:
+            left = [q for q in left if os.path.exists(f"/proc/{q}")]
+            time.sleep(0.1)
+        if not left:
+            break
+    for pid in hit:
+        print(f"runtests: killed leaked qemu pid {pid} from {label}", flush=True)
+    return hit
+
+
 def host_run(c, timeout, arch=None, scale=1.0):
     """`host:<script> [args]`: run a script of this directory ON THE HOST
     (same LEANDROS_RUN_ID, so it finds this VM), in serial_run's result shape.
@@ -1206,10 +1251,30 @@ def host_run(c, timeout, arch=None, scale=1.0):
     if arch:
         env["LEANDROS_TEST_ARCH"] = arch
     priv = private_images(env, arch) if self_boots(c) else None
+    own = self_boots(c)
+    held = [env.get(v) for v in ("LEANDROS_DISK_IMAGE", "LEANDROS_ROOT_IMAGE", "LEANDROS_VARS_FD")]
+    if own:
+        reap_leaked_qemu(held, _LAST_HOST["name"] or "an earlier test")
+    _LAST_HOST["name"] = c
     t0 = time.time()
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, env=env)
-        out = r.stdout + r.stderr
+        # Popen + TERM-before-KILL on timeout so the script's finally blocks stop its VM
+        pr = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                              errors="replace", env=env)
+        try:
+            out, _ = pr.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pr.terminate()
+            try:
+                part, _ = pr.communicate(timeout=20)
+            except subprocess.TimeoutExpired:
+                pr.kill()
+                part, _ = pr.communicate()
+            raise subprocess.TimeoutExpired(argv, timeout, output=part)
+        finally:
+            if own:
+                reap_leaked_qemu(held + [priv], c)
+        r = subprocess.CompletedProcess(argv, pr.returncode, out, "")
         st = "skip" if SKIP_ALLOWED and script in HOST_NEEDS_GL and r.returncode == 0 and re.search(r"^\S+: SKIP \(", out, re.M) else "ok"
         # A podman suite with no OCI image in the build (no LEANDROS_IMAGE_ARCHIVE) is a
         # visible skip on every arch, never a silent 4 s "ok" that proves nothing.
