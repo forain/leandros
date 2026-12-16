@@ -50,8 +50,11 @@ def main():
         if not ok:
             fails.append(name)
 
-    for gen in (1, 2, 3):
-        rc, out = guest(f"{KX} --reuse-cmdline --append='kexec.gen={gen}'")
+    _, nc = guest("grep -c ^processor /proc/cpuinfo")
+    smp = (re.findall(r"^\d+$", nc, re.M) or ["0"])[-1]
+    for gen in (1, 2):
+        extra = " kexec.pvack_drop=1" if gen == 2 else ""
+        rc, out = guest(f"{KX} --reuse-cmdline --append='kexec.gen={gen}{extra}'")
         check(f"gen{gen - 1} load", rc == 0, out.strip()[-80:])
         m = os.path.getsize(driver.SERIAL_FULL_LOG)
         check(f"gen{gen - 1} -> gen{gen}", kexec_exec(f"kexec.gen={gen}") == 0)
@@ -67,8 +70,17 @@ def main():
         lg = log_from(m)
         pv = re.search(r"\[KEXEC\] pv disarmed cpus=0x([0-9a-fA-F]+) of 0x([0-9a-fA-F]+)", lg)
         check(f"gen{gen - 1} disarmed every CPU before the jump", pv is not None and int(pv.group(1), 16) == int(pv.group(2), 16)
-              and bin(int(pv.group(2), 16)).count("1") >= 2, pv.group(0) if pv else "no line")
+              and int(pv.group(2), 16) == (1 << int(smp)) - 1, pv.group(0) if pv else "no line")
         check(f"gen{gen} no panic/fault", "panic" not in lg.lower() and "[NMI]" not in lg)
+    # gen2 carries kexec.pvack_drop=1: CPU 1 drops its ack, so the leave must end in a reset, not gen3.
+    rc, out = guest(f"{KX} --reuse-cmdline --append='kexec.gen=3'")
+    check("gen2 load (ack drop)", rc == 0, out.strip()[-80:])
+    m = os.path.getsize(driver.SERIAL_FULL_LOG)
+    kexec_exec("kexec.gen=3")
+    lg = log_from(m)
+    check("incomplete disarm resets instead of jumping", "pv disarm incomplete under KVM" in lg)
+    _, cl = guest("cat /proc/cmdline")
+    check("machine came back as the first kernel, not gen3", "kexec.gen=" not in cl, cl.strip()[-80:])
     print("RESULT:", "PASS" if not fails else "FAIL " + ", ".join(fails))
     return 1 if fails else 0
 

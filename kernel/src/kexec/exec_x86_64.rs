@@ -177,13 +177,16 @@ pub fn stop_and_jump() -> ! {
 }
 
 /// CPUs that disarmed their kvmclock/steal-time records for the kexec (bit = cpu).
+static PV_DROP: AtomicBool = AtomicBool::new(false);
+const _: () = assert!(arch_x86_64::cpus::MAX_CPUS <= 64);
 static PV_ACK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// NMI_DIVERT target for the other CPUs: the NMI handler already ran
 /// `pv_disable_self` on this CPU (the MSRs are per vCPU); report and halt.
 fn pv_stub() -> ! {
     let cpu = unsafe { arch_x86_64::smp::arch_cpu_id() };
-    PV_ACK.fetch_or(1u64 << (cpu & 63), Ordering::AcqRel);
+    // Test knob `kexec.pvack_drop=1`: CPU 1 reports nothing (simulates a lost ack).
+    if !(PV_DROP.load(Ordering::Relaxed) && cpu == 1) { PV_ACK.fetch_or(1u64 << (cpu & 63), Ordering::AcqRel); }
     park()
 }
 
@@ -205,6 +208,7 @@ fn final_bsp() -> ! {
         if i != me && i < 64 && arch_x86_64::cpus::apic_id_of(i) != arch_x86_64::cpus::NO_APIC { want |= 1 << i; }
     }
     PV_ACK.store(0, Ordering::Release);
+    PV_DROP.store(crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "kexec.pvack_drop=1")), Ordering::Relaxed);
     arch_x86_64::idt::NMI_DIVERT.store(pv_stub as fn() -> ! as usize, Ordering::Release);
     for i in 0..64 { if want & (1 << i) != 0 { unsafe { arch_x86_64::smp::arch_send_nmi(i); } } }
     let ta = arch_x86_64::timer::monotonic_ns();
@@ -217,6 +221,13 @@ fn final_bsp() -> ! {
     log(" of ");
     hex(want | (1u64 << (me & 63)));
     log("\n");
+    if got != want && (arch_x86_64::steal::active() || arch_x86_64::pvclock::active()) {
+        // A CPU still has its pv records armed and KVM keeps them across INIT:
+        // jumping would let the host write into the next kernel's RAM. A full
+        // reset clears the vCPU's MSRs.
+        log("[KEXEC] pv disarm incomplete under KVM; resetting the machine instead of jumping\n");
+        unsafe { arch_x86_64::power::restart(None, arch_x86_64::power::Method::Auto) }
+    }
     let mut sent = 0;
     for i in 0..n {
         if i == me { continue; }
