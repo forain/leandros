@@ -29,6 +29,7 @@
 #include <sys/types.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#include <time.h>
 #include <sys/wait.h>
 #include <sys/wait.h>
 
@@ -750,9 +751,29 @@ static void ovl_groups(const char *base, const char *tag)
     char c[256]; rmtree(B);
 }
 
+/* OVLBENCH=1: ns per 4 KiB pread of a warm overlay file (perf A/B of the overlay read path) */
+static int ovlbench(void)
+{
+    mkdir("/mnt/ovlt", 0755);
+    if (mount("tmpfs", "/mnt/ovlt", "tmpfs", 0, "")) return 1;
+    snprintf(B, sizeof B, "/mnt/ovlt/.ovlb"); UX = 0;
+    build_rw_tree();
+    if (rw_mount(0)) return 1;
+    char p[256], buf[4096]; P(p, sizeof p, "M/big");
+    int fd = open(p, O_RDONLY); if (fd < 0) return 1;
+    for (int i = 0; i < 20000; i++) pread(fd, buf, sizeof buf, 0);
+    struct timespec t0, t1; const int N = 400000;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int i = 0; i < N; i++) pread(fd, buf, sizeof buf, (i & 31) * 4096L % (200 * 1024));
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    printf("ovlbench ns_per_read %ld\n", ((t1.tv_sec - t0.tv_sec) * 1000000000L + (t1.tv_nsec - t0.tv_nsec)) / N);
+    close(fd); um(); umount("/mnt/ovlt"); return 0;
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (getenv("OVLBENCH")) return ovlbench();
     if (geteuid() != 0) { printf("SKIP: not root\n"); return 0; }
     kernel_selftest();
 
