@@ -171,6 +171,22 @@ pub fn stop_and_jump() -> ! {
         }
         core::hint::spin_loop();
     }
+    // Not the NMI path: disarm this CPU's pv records after the last clock read.
+    arch_x86_64::pv_disable_self();
+    park()
+}
+
+/// CPUs that disarmed their kvmclock/steal-time records for the kexec (bit = cpu).
+static PV_DROP: AtomicBool = AtomicBool::new(false);
+const _: () = assert!(arch_x86_64::cpus::MAX_CPUS <= 64);
+static PV_ACK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// NMI_DIVERT target for the other CPUs: the NMI handler already ran
+/// `pv_disable_self` on this CPU (the MSRs are per vCPU); report and halt.
+fn pv_stub() -> ! {
+    let cpu = unsafe { arch_x86_64::smp::arch_cpu_id() };
+    // Test knob `kexec.pvack_drop=1`: CPU 1 reports nothing (simulates a lost ack).
+    if !(PV_DROP.load(Ordering::Relaxed) && cpu == 1) { PV_ACK.fetch_or(1u64 << (cpu & 63), Ordering::AcqRel); }
     park()
 }
 
@@ -184,6 +200,34 @@ fn final_bsp() -> ! {
     TAKEN.store(true, Ordering::Release);
     let me = unsafe { arch_x86_64::smp::arch_cpu_id() };
     let n = arch_x86_64::cpus::assigned();
+    // KVM keeps the per-vCPU pv MSRs across INIT: every other CPU must write 0
+    // to its own before it is INITed, or the host writes the old records into
+    // the next kernel's RAM. NMI them through a stub and wait for the acks.
+    let mut want = 0u64;
+    for i in 0..n {
+        if i != me && i < 64 && arch_x86_64::cpus::apic_id_of(i) != arch_x86_64::cpus::NO_APIC { want |= 1 << i; }
+    }
+    PV_ACK.store(0, Ordering::Release);
+    PV_DROP.store(crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "kexec.pvack_drop=1")), Ordering::Relaxed);
+    arch_x86_64::idt::NMI_DIVERT.store(pv_stub as fn() -> ! as usize, Ordering::Release);
+    for i in 0..64 { if want & (1 << i) != 0 { unsafe { arch_x86_64::smp::arch_send_nmi(i); } } }
+    let ta = arch_x86_64::timer::monotonic_ns();
+    while PV_ACK.load(Ordering::Acquire) & want != want
+        && arch_x86_64::timer::monotonic_ns().wrapping_sub(ta) < 500_000_000 { core::hint::spin_loop(); }
+    let got = PV_ACK.load(Ordering::Acquire) & want;
+    arch_x86_64::idt::NMI_DIVERT.store(0, Ordering::Release);
+    log("[KEXEC] pv disarmed cpus=");
+    hex(got | (1u64 << (me & 63)));
+    log(" of ");
+    hex(want | (1u64 << (me & 63)));
+    log("\n");
+    if got != want && (arch_x86_64::steal::active() || arch_x86_64::pvclock::active()) {
+        // A CPU still has its pv records armed and KVM keeps them across INIT:
+        // jumping would let the host write into the next kernel's RAM. A full
+        // reset clears the vCPU's MSRs.
+        log("[KEXEC] pv disarm incomplete under KVM; resetting the machine instead of jumping\n");
+        unsafe { arch_x86_64::power::restart(None, arch_x86_64::power::Method::Auto) }
+    }
     let mut sent = 0;
     for i in 0..n {
         if i == me { continue; }
@@ -233,6 +277,8 @@ fn final_bsp() -> ! {
         let dst = mm::phys_to_virt(p.root as usize) as *mut u64;
         for i in 256..512 { dst.add(i).write_volatile(src.add(i).read_volatile()); }
         super::prevlog::seal();
+        // Last of all: the host must not write the pv records into the next kernel's memory.
+        arch_x86_64::pv_disable_self();
         core::arch::asm!(
             "mov cr3, {root}",
             "jmp {target}",

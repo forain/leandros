@@ -55,6 +55,7 @@ Options:
                              kvmx86   kvmtest all on x86_64 (CONFIG_KVM=y, AMD SVM: nested `-cpu host,+svm` or TCG `-cpu max`; own VMM, userspace irqchip)
                              kvmgate  meta: kvm + kvmv2 + kvmmte + kvmvhe, each in its own runtests process (they set process-wide env), up to
                                       --shards at once; needs a CONFIG_KVM=y build (farm: RG_KCFG=kvm regress3.sh <ref> aarch64)
+                             kexecsteal host:kexecstealtest.py alone (x86_64 KVM: pv steal/kvmclock records disarmed across a 3-hop kexec chain)
                              kexectryboot host:kexectrybootest.py alone (a kexec'd kernel ignores an inherited leandros.tryboot=1; --reuse-cmdline drops it)
                              kexecacpi host:kexecacpitest.py alone (x86_64: ACPI tables in Reserved RAM > 2 GiB after kexec, own boot)
                              autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|minimize|notifpanel|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
@@ -644,7 +645,7 @@ SUITES = {
     "wakelat": ["/bin/wakelat"],
     # Scheduler fairness / latency across CPUs (lane starvefix): relative-lag migration must keep CPU hogs fair
     # (schedstress fair), wakes prompt, and no spinner starved.
-    "starve": ["/bin/schedstress short fair", "/bin/schedstress short pinstarve", "/bin/schedstress short nicemig", "/bin/schedstress short pullchurn", "/bin/schedstress short pullchurn2", "/bin/schedstress short twowake", "/bin/schedstress short heavylone", "/bin/schedstress short pingpong", "/bin/wakelat", "/bin/polltest", "/bin/smpwaketest"],
+    "starve": ["/bin/schedstress short fair", "/bin/schedstress short pinstarve", "/bin/schedstress short nicemig", "/bin/schedstress short pullchurn", "/bin/schedstress short pullchurn2", "/bin/schedstress short twowake", "/bin/schedstress short heavylone", "/bin/schedstress short cputime", "/bin/schedstress short pingpong", "/bin/wakelat", "/bin/polltest", "/bin/smpwaketest"],
     # Narrow poll parks of blocked /dev/netctl and console readers.
     "pollnarrow": ["host:pollnarrowtest.py"],
     # Narrow poll parks of TCP listeners, and their accept latency.
@@ -714,6 +715,8 @@ SUITES = {
     "kexecacpi": ["host:kexecacpitest.py"],
     # lane trybootkexec: a kexec'd kernel ignores an inherited leandros.tryboot=1 (no deadline reset); kexec --reuse-cmdline drops it (leaves the VM kexec'd).
     "kexectryboot": ["host:kexectrybootest.py"],
+    # lane stealtime: pv steal/kvmclock records disarmed across a 3-hop kexec chain (x86_64 KVM; leaves the VM kexec'd).
+    "kexecsteal": ["host:kexecstealtest.py"],
     # lane vkwltest: Venus Vulkan swapchain -> cosmic-comp over Wayland, frame callbacks counted (x86_64 only, own boot).
     "vkwl": ["host:vkwltest.py"],
     "vkwlload": ["host:vkwlload.py"],  # vkwl 900 frames + /proc/drm/fence_stats before/after
@@ -1010,7 +1013,7 @@ def find_fails(out):
 
 # Host scripts that only make sense on one arch (they boot their own VM of that
 # arch). A run of the other arch reports them as a skip, not a failure.
-HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvmqemutest.py": "aarch64", "kvmqemux86test.py": "x86_64", "kexecacpitest.py": "x86_64", "nvmemsixtest.py": "x86_64", "zen4boottest.py": "x86_64",
+HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvmqemutest.py": "aarch64", "kvmqemux86test.py": "x86_64", "kexecacpitest.py": "x86_64", "kexecstealtest.py": "x86_64", "nvmemsixtest.py": "x86_64", "zen4boottest.py": "x86_64",
                   "nitrotest.py": "x86_64", "nitrolevel.py": "x86_64", "a64itstest.py": "aarch64", "vkwltest.py": "x86_64", "vkwlload.py": "x86_64",
                   "a64acpitest.py": "aarch64", "deadtimertest.py": "x86_64", "mcfgsegtest.py": "x86_64"}
 

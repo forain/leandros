@@ -1783,6 +1783,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         let v = cmdline_knob("apic.x2apic");
         arch_x86_64::apic::set_force_x2apic(v.map_or(false, |v| v != "0"));
         arch_x86_64::apic::set_disable_x2apic(v.map_or(false, |v| v == "0"));
+        arch_x86_64::steal::set_allowed(cmdline_knob("stealtime").map_or(true, |v| v != "0"));
         arch_x86_64::pvclock::set_allowed(cmdline_knob("pvclock").map_or(true, |v| v != "0"));
         arch_x86_64::timer::set_tscdeadline_allowed(cmdline_knob("timer.tscdeadline").map_or(true, |v| v != "0"));
     }
@@ -2318,7 +2319,10 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     fatal_begin();
     // A panic inside a guest-entry window must not leave GIF clear / SVME on (STGI + SVME off).
     #[cfg(target_arch = "x86_64")]
-    arch_x86_64::kvm::svm::emergency_disable();
+    {
+        arch_x86_64::kvm::svm::emergency_disable();
+        arch_x86_64::pv_disable_self();
+    }
     // Before the console exists the only way out is the early framebuffer
     // text (boot/src/earlyfb.rs): paint the message there, knob or not. This
     // path allocates nothing and takes no lock it could deadlock on.
