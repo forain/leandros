@@ -212,8 +212,8 @@ def _main(argv):
         iters = n if n != 100 else 8
         guest = ("mkdir -p /mnt/ck/cpf; "
                  "(while :; do dd if=/dev/zero of=/mnt/ck/cpf/big bs=1M count=40 conv=fsync status=none 2>/dev/null; done) & "
-                 "for k in 1 2 3 4; do (n=0; while :; do n=$((n+1)); echo $n | dd of=/mnt/ck/cpf/f$k.$n conv=fsync status=none "
-                 "2>/dev/null && echo ACK $k $n; done) & done; wait")
+                 "for k in 1 2 3 4; do (n=0; while :; do n=$((n+1)); echo $n > /mnt/ck/cpf/f$k.$n && sync /mnt/ck/cpf/f$k.$n "
+                 "&& echo ACK $k $n; done) & done; wait")
         acked = {}
         for it in range(iters + 1):
             boot()
@@ -221,9 +221,9 @@ def _main(argv):
                 hard_kill(); break
             bad = []
             for k, nn in acked.items():
-                o = run(f"cat /mnt/ck/cpf/f{k}.{nn}; echo END", 60)
-                if not re.search(rf"(?m)^{nn}\r?$", o):
-                    bad.append(f"f{k}.{nn}: {o[-80:]!r}")
+                o = run(f"ls -l /mnt/ck/cpf/f{k}.{nn} 2>&1; echo CHK $(cat /mnt/ck/cpf/f{k}.{nn}) ENDCHK", 60)
+                if not re.search(rf"CHK {nn} ENDCHK", o):
+                    bad.append(f"f{k}.{nn}: {o[-400:]!r}")
             print(f"cpfsync iter {it}: verify {len(acked)} acked files: {'PASS' if not bad else 'FAIL'} {bad}", flush=True)
             fails += [f"cpfsync iter {it}: {b}" for b in bad]
             if it == iters:
