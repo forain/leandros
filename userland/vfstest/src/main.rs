@@ -1121,6 +1121,24 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_hup\0", 4) { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_rdwrpoll\0", 5) { failures += 1; }
     if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_rdwrpoll\0", 5) { failures += 1; }
+    if !test_fifo_more(b"/home/.vfstest", b"fifo_f2fs_m_meta\0", 0) { failures += 1; }
+    if !test_fifo_more(b"/home/.vfstest", b"fifo_f2fs_m_rdwrref\0", 1) { failures += 1; }
+    if !test_fifo_more(b"/home/.vfstest", b"fifo_f2fs_m_emfile\0", 2) { failures += 1; }
+    if !test_fifo_more(b"/home/.vfstest", b"fifo_f2fs_m_restart\0", 3) { failures += 1; }
+    if !test_fifo_more(b"/home/.vfstest", b"fifo_f2fs_m_stop\0", 4) { failures += 1; }
+    if !test_fifo_more(b"/home/.vfstest", b"fifo_f2fs_m_eintr\0", 5) { failures += 1; }
+    if !test_fifo_more(b"/home/.vfstest", b"fifo_f2fs_m_stat\0", 6) { failures += 1; }
+    if !test_fifo_more(b"/home/.vfstest", b"fifo_f2fs_m_churn\0", 7) { failures += 1; }
+    if !test_fifo_more(b"/tmp", b"fifo_tmpfs_m_meta\0", 0) { failures += 1; }
+    if !test_fifo_more(b"/tmp", b"fifo_tmpfs_m_rdwrref\0", 1) { failures += 1; }
+    if !test_fifo_more(b"/tmp", b"fifo_tmpfs_m_emfile\0", 2) { failures += 1; }
+    if !test_fifo_more(b"/tmp", b"fifo_tmpfs_m_restart\0", 3) { failures += 1; }
+    if !test_fifo_more(b"/tmp", b"fifo_tmpfs_m_stop\0", 4) { failures += 1; }
+    if !test_fifo_more(b"/tmp", b"fifo_tmpfs_m_eintr\0", 5) { failures += 1; }
+    if !test_fifo_more(b"/tmp", b"fifo_tmpfs_m_stat\0", 6) { failures += 1; }
+    if !test_fifo_more(b"/tmp", b"fifo_tmpfs_m_churn\0", 7) { failures += 1; }
+    if !test_fifo_more(b"/tmp", b"fifo_tmpfs_m_ro\0", 8) { failures += 1; }
+    if !test_fifo_more(b"/home/.vfstest", b"fifo_f2fs_m_ro\0", 9) { failures += 1; }
     if !test_unix_rename_on(b"/home/.vfstest", b"unix_rename_f2fs\0") { failures += 1; }
     if !test_unix_rename_on(b"/tmp", b"unix_rename_tmpfs\0") { failures += 1; }
     if !test_unix_bind_on(b"/home/.vfstest", b"unix_bind_f2fs\0") { failures += 1; }
@@ -2464,6 +2482,235 @@ unsafe fn test_fifo_on(root: &[u8], name: &[u8], which: u32) -> bool {
     }
     unlink(a); unlink(b);
     report(name, ok)
+}
+
+
+// ── Named-FIFO leftovers (lane fifo2) ───────────────────────────────────────
+
+#[cfg(target_arch = "aarch64")] const SYS_KILL_: usize = 129;
+#[cfg(target_arch = "x86_64")]  const SYS_KILL_: usize = 62;
+#[cfg(target_arch = "aarch64")] const SYS_FSTAT_: usize = 80;
+#[cfg(target_arch = "x86_64")]  const SYS_FSTAT_: usize = 5;
+#[cfg(target_arch = "aarch64")] const SYS_NEWFSTATAT_: usize = 79;
+#[cfg(target_arch = "x86_64")]  const SYS_NEWFSTATAT_: usize = 262;
+#[cfg(target_arch = "aarch64")] const SYS_READLINKAT_: usize = 78;
+#[cfg(target_arch = "x86_64")]  const SYS_READLINKAT_: usize = 267;
+#[cfg(target_arch = "aarch64")] const SYS_RT_SIGACTION_: usize = 134;
+#[cfg(target_arch = "x86_64")]  const SYS_RT_SIGACTION_: usize = 13;
+const EINTR_F: i32 = 4;
+const EMFILE_F: i32 = 24;
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(".globl vt_fifo_sigrestore\nvt_fifo_sigrestore:\n mov rax, 15\n syscall");
+#[cfg(target_arch = "x86_64")]
+extern "C" { fn vt_fifo_sigrestore(); }
+
+extern "C" fn fifo_sig_handler(_s: i32) {}
+
+/// SIGUSR1 handler with or without SA_RESTART.
+unsafe fn fifo_sigusr1(restart: bool) {
+    let mut act = [0u64; 4];
+    act[0] = fifo_sig_handler as usize as u64;
+    act[1] = if restart { 0x1000_0000 } else { 0 };
+    #[cfg(target_arch = "x86_64")]
+    { act[1] |= 0x0400_0000; act[2] = vt_fifo_sigrestore as usize as u64; }
+    syscall4(SYS_RT_SIGACTION_, 10, act.as_ptr() as usize, 0, 8);
+}
+
+/// `(mode, ino, dev)` of fd (`path == null`) or path, via raw fstat/newfstatat.
+unsafe fn fifo_stat(fd: i32, path: *const u8) -> Option<(u32, u64, u64)> {
+    let mut st = [0u64; 24];
+    let r = if path.is_null() { syscall2(SYS_FSTAT_, fd as usize, st.as_mut_ptr() as usize) }
+            else { syscall4(SYS_NEWFSTATAT_, AT_FDCWD as usize, path as usize, st.as_mut_ptr() as usize, 0) };
+    if r < 0 { return None; }
+    #[cfg(target_arch = "x86_64")] let mode = (st[3] & 0xffff_ffff) as u32;
+    #[cfg(target_arch = "aarch64")] let mode = (st[2] & 0xffff_ffff) as u32;
+    Some((mode, st[1], st[0]))
+}
+
+unsafe fn fifo_wait_child(pid: i32) -> bool {
+    let mut st = -1i32;
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    st == 0
+}
+
+/// `which`: 0 fstat/fchmod//proc/self/fd describe the FIFO inode, 1 O_RDWR writer ref goes with its own fd,
+/// 2 EMFILE during a FIFO open leaks nothing, 3 SA_RESTART restarts a blocked open, 4 stop+cont restarts it,
+/// 5 an EINTR'd blocking open installs and leaves no fd, 6 stat registers no end, 7 create/unlink churn never
+/// shares a ring, 8 writable open on a read-only mount (tmpfs only).
+unsafe fn test_fifo_more(root: &[u8], name: &[u8], which: u32) -> bool {
+    let mut ab = [0u8; 96]; let a = mkpath(&mut ab, root, b"/fm_a");
+    unlink(a);
+    let mut ok = true;
+    macro_rules! chk { ($c:expr) => { if !$c { ok = false; } } }
+    let mut buf = [0u8; 8];
+    chk!(mkfifo_(a) == 0);
+    match which {
+        0 => {
+            let rw = open(a, O_RDWR, 0);
+            chk!(rw >= 0);
+            let want = fifo_stat(-1, a);
+            let got = fifo_stat(rw, core::ptr::null());
+            chk!(want.is_some() && got.is_some());
+            if let (Some(w), Some(g)) = (want, got) {
+                chk!(g.0 & 0o170000 == 0o010000 && g.0 == w.0 && g.1 == w.1 && g.2 == w.2);
+            }
+            chk!(fchmod(rw, 0o600) == 0);
+            let m2 = fifo_stat(-1, a).map(|x| x.0 & 0o7777);
+            chk!(m2 == Some(0o600));
+            chk!(fifo_stat(rw, core::ptr::null()).map(|x| x.0 & 0o7777) == Some(0o600));
+            let mut pb = [0u8; 40];
+            let n = fmt_fd_path(&mut pb, rw);
+            let mut lb = [0u8; 160];
+            let r = syscall4(SYS_READLINKAT_, AT_FDCWD as usize, pb.as_ptr() as usize, lb.as_mut_ptr() as usize, 160);
+            let mut want_len = 0; while *a.add(want_len) != 0 { want_len += 1; }
+            chk!(n > 0 && r == want_len as isize && lb[..want_len] == *core::slice::from_raw_parts(a, want_len));
+            close(rw);
+        }
+        1 => {
+            // The O_RDWR writer reference goes with the O_RDWR fd: closing it gives the other reader EOF
+            // even though that reader is still open.
+            let rw = open(a, O_RDWR, 0);
+            let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+            chk!(rw >= 0 && r >= 0);
+            chk!(read(r, buf.as_mut_ptr(), 8) == -1 && get_errno() == EAGAIN_F); // a writer (rw) exists
+            close(rw);
+            chk!(read(r, buf.as_mut_ptr(), 8) == 0); // writer gone: EOF
+            close(r);
+            chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+        }
+        2 => {
+            let rw = open(a, O_RDWR, 0);
+            chk!(rw >= 0);
+            let mut held = [0i32; 1200];
+            let mut n = 0;
+            while n < held.len() { let f = dup(0); if f < 0 { break; } held[n] = f; n += 1; }
+            chk!(n > 0 && n < held.len());
+            // A writer exists, so this blocking open would complete at once: it must fail EMFILE, not leak an end.
+            chk!(open(a, O_RDONLY, 0) == -1 && get_errno() == EMFILE_F);
+            chk!(open(a, O_WRONLY, 0) == -1 && get_errno() == EMFILE_F);
+            for &f in &held[..n] { close(f); }
+            close(rw);
+            // Neither failed open left a reader or writer behind.
+            chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+            let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+            chk!(r >= 0 && read(r, buf.as_mut_ptr(), 8) == 0); // no writer left behind: EOF
+            if r >= 0 { close(r); }
+        }
+        3 | 4 => {
+            let pid = fork();
+            if pid == 0 {
+                if which == 3 { fifo_sigusr1(true); }
+                let r = open(a, O_RDONLY, 0);
+                if r < 0 { exit(1); }
+                let n = read(r, buf.as_mut_ptr(), 8);
+                exit(if n == 3 { 0 } else { 2 });
+            }
+            usleep(250_000);
+            if which == 3 { syscall2(SYS_KILL_, pid as usize, 10); }
+            else { syscall2(SYS_KILL_, pid as usize, 19); usleep(150_000); syscall2(SYS_KILL_, pid as usize, 18); }
+            usleep(250_000);
+            let w = open(a, O_WRONLY, 0);
+            chk!(w >= 0);
+            if w >= 0 { chk!(write(w, b"abc".as_ptr(), 3) == 3); close(w); }
+            chk!(fifo_wait_child(pid));
+        }
+        5 => {
+            let pid = fork();
+            if pid == 0 {
+                fifo_sigusr1(false);
+                let first = dup(0); close(first);
+                let r = open(a, O_RDONLY, 0);
+                if r != -1 || get_errno() != EINTR_F { exit(1); }
+                let again = dup(0); close(again);
+                exit(if again == first { 0 } else { 2 });
+            }
+            usleep(250_000);
+            syscall2(SYS_KILL_, pid as usize, 10);
+            chk!(fifo_wait_child(pid));
+            // The interrupted reader released its end.
+            chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+        }
+        6 => {
+            chk!(fifo_stat(-1, a).is_some());
+            chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+            let mut pb = [0u8; 8]; let _ = &mut pb;
+        }
+        7 => {
+            let r0 = open(a, O_RDONLY | O_NONBLOCK, 0);
+            chk!(r0 >= 0);
+            unlink(a);
+            for _ in 0..80 {
+                chk!(mkfifo_(a) == 0);
+                chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+                unlink(a);
+            }
+            chk!(mkfifo_(a) == 0);
+            if r0 >= 0 { close(r0); }
+        }
+        8 => {
+            let mut db = [0u8; 96]; let d = mkpath(&mut db, root, b"/fm_ro");
+            rmdir(d);
+            chk!(mkdir(d, 0o755) == 0);
+            chk!(mount(b"tmpfs\0".as_ptr(), d, b"tmpfs\0".as_ptr(), 0, core::ptr::null()) == 0);
+            let mut fb = [0u8; 96]; let f = mkpath(&mut fb, root, b"/fm_ro/f");
+            chk!(mkfifo_(f) == 0);
+            chk!(mount(core::ptr::null(), d, core::ptr::null(), 1 | 32, core::ptr::null()) == 0); // remount ro
+            let rw = open(f, O_RDWR, 0);
+            chk!(rw >= 0);
+            if rw >= 0 {
+                let w = open(f, O_WRONLY | O_NONBLOCK, 0);
+                chk!(w >= 0); // not EROFS: the FIFO is not file data
+                if w >= 0 { chk!(write(w, b"ro".as_ptr(), 2) == 2); close(w); }
+                chk!(read(rw, buf.as_mut_ptr(), 8) == 2);
+                close(rw);
+            }
+            umount2(d, 0);
+            rmdir(d);
+        }
+        9 => {
+            // f2fs directory bind-mounted read-only: a writable open of a FIFO inside works (not EROFS), a regular file
+            // still gives EROFS.
+            let mut db = [0u8; 96]; let d = mkpath(&mut db, root, b"/fm_bind");
+            let mut fb = [0u8; 96]; let f = mkpath(&mut fb, root, b"/fm_bind/f");
+            let mut gb = [0u8; 96]; let g = mkpath(&mut gb, root, b"/fm_bind/g");
+            rmdir(d);
+            chk!(mkdir(d, 0o755) == 0);
+            chk!(mkfifo_(f) == 0);
+            let fdd = open(d, O_RDONLY, 0);
+            chk!(syscall5(SYS_MOUNT_RAW, d as usize, d as usize, 0, 0x1000, 0) == 0); // MS_BIND
+            chk!(syscall5(SYS_MOUNT_RAW, 0, d as usize, 0, 0x1000 | 0x20 | 1, 0) == 0); // remount ro
+            let rw = open(f, O_RDWR, 0);
+            chk!(rw >= 0);
+            if rw >= 0 {
+                let w = open(f, O_WRONLY | O_NONBLOCK, 0);
+                chk!(w >= 0);
+                if w >= 0 { chk!(write(w, b"ro".as_ptr(), 2) == 2); close(w); }
+                chk!(read(rw, buf.as_mut_ptr(), 8) == 2);
+                close(rw);
+            }
+            chk!(open(g, O_WRONLY | O_CREAT, 0o644) == -1 && get_errno() == 30);
+            umount2(d, 0);
+            if fdd >= 0 { close(fdd); }
+            unlink(f); rmdir(d);
+        }
+        _ => {}
+    }
+    unlink(a);
+    report(name, ok)
+}
+
+const EAGAIN_F: i32 = 11;
+/// `/proc/self/fd/<fd>` NUL-terminated into `b`; returns its length.
+unsafe fn fmt_fd_path(b: &mut [u8; 40], fd: i32) -> usize {
+    let pre = b"/proc/self/fd/";
+    b[..pre.len()].copy_from_slice(pre);
+    let mut n = pre.len();
+    let mut d = [0u8; 10]; let mut di = 0; let mut v = fd as u32;
+    if v == 0 { d[0] = b'0'; di = 1; }
+    while v > 0 { d[di] = b'0' + (v % 10) as u8; di += 1; v /= 10; }
+    for i in (0..di).rev() { b[n] = d[i]; n += 1; }
+    b[n] = 0;
+    n
 }
 
 #[cfg(target_arch = "aarch64")] const SYS_CHDIR_: usize = 49;
