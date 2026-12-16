@@ -85,6 +85,55 @@ static FREES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static EVICTIONS: AtomicUsize = AtomicUsize::new(0);
 static LEAKED_SLOTS: AtomicUsize = AtomicUsize::new(0);
 static FALLBACKS: AtomicUsize = AtomicUsize::new(0);
+/// Freed task stacks by depth, 4 KiB buckets (bucket 32 = the whole 128 KiB).
+static HIST: [AtomicUsize; 33] = [const { AtomicUsize::new(0) }; 33];
+
+// ---- `kstack.trace=1`: deepest kernel stack per call site (syscall number) ----
+static TRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Per-slot high-water mark already recorded, in 512 B units (the stack is never
+/// re-zeroed while live, so the mark only grows; reset at allocation).
+static MARK: [core::sync::atomic::AtomicU16; MAX_SLOTS] = [const { core::sync::atomic::AtomicU16::new(0) }; MAX_SLOTS];
+pub const TOP_N: usize = 32;
+#[derive(Clone, Copy)]
+struct TopEnt { depth: usize, nr: usize, pid: u32, comm: [u8; 15] }
+static TOP: Mutex<[TopEnt; TOP_N]> = Mutex::new([TopEnt { depth: 0, nr: 0, pid: 0, comm: [0; 15] }; TOP_N]);
+
+/// Switch the trace on (boot cmdline `kstack.trace=1`).
+pub fn set_trace(on: bool) { TRACE.store(on, Relaxed); }
+/// One relaxed load: the whole cost of the knob when it is off.
+#[inline(always)]
+pub fn trace_on() -> bool { TRACE.load(Relaxed) }
+
+/// Trace hook for a syscall exit on stack pointer `sp`: `Some(depth)` when the
+/// running task's stack grew past its recorded mark since the last call (the
+/// common case is one probe word, O(1)), else `None`.
+pub fn trace_grew(sp: usize) -> Option<usize> {
+    if !in_region(sp) { return None; }
+    let off = (sp - BASE) % SLOT;
+    if off < SLOT_HALF { return None; }
+    let idx = (sp - BASE) / SLOT;
+    let base = stack_base(idx);
+    let mark = MARK[idx].load(Relaxed) as usize * 512;
+    if mark + 512 >= TASK_SIZE - 8 { return None; }
+    if unsafe { core::ptr::read_volatile((base + TASK_SIZE - mark - 512) as *const u64) } == 0 { return None; }
+    let d = depth_of(base, TASK_SIZE);
+    MARK[idx].store((d / 512) as u16, Relaxed);
+    Some(d)
+}
+
+/// Record a growth reported by [`trace_grew`] into the top table (one entry per
+/// syscall number and comm, deepest first).
+pub fn trace_record(depth: usize, nr: usize, pid: u32, comm: [u8; 15]) {
+    let mut t = TOP.lock();
+    let mut slot = 0;
+    for i in 0..TOP_N {
+        if t[i].depth != 0 && t[i].nr == nr && t[i].comm == comm { slot = i; break; }
+        if t[i].depth < t[slot].depth { slot = i; }
+    }
+    if depth > t[slot].depth || (t[slot].nr == nr && t[slot].comm == comm && depth > t[slot].depth) {
+        t[slot] = TopEnt { depth, nr, pid, comm };
+    }
+}
 
 /// Lowest address of the stack in slot `idx`.
 #[inline]
@@ -197,6 +246,7 @@ pub fn alloc(kind: Kind) -> Option<usize> {
     let base = stack_base(idx);
     unsafe { (base as *mut u64).write(CANARY); }
     ALLOCS[kind as usize].fetch_add(1, Relaxed);
+    MARK[idx].store(0, Relaxed);
     Some(base)
 }
 
@@ -220,6 +270,7 @@ pub fn free(base: usize) -> bool {
     }
     let d = depth_of(base, kind.size());
     MAX_DEPTH[kind as usize].fetch_max(d, Relaxed);
+    if kind == Kind::Task { HIST[(d >> 12).min(32)].fetch_add(1, Relaxed); }
     // Keep the zeroed-stack invariant by clearing only what was used (the
     // depth probe has a 512 B stride, so add margin); the canary word at the
     // base stays.
@@ -382,6 +433,19 @@ pub fn render(out: &mut alloc::string::String) {
     let _ = writeln!(out, "evictions {}", EVICTIONS.load(Relaxed));
     let _ = writeln!(out, "leaked_slots {}", LEAKED_SLOTS.load(Relaxed));
     let _ = writeln!(out, "unguarded_fallbacks {}", FALLBACKS.load(Relaxed));
+    let _ = writeln!(out, "trace {}", TRACE.load(Relaxed) as u8);
+    let _ = write!(out, "depth_hist_4k");
+    for b in HIST.iter() { let _ = write!(out, " {}", b.load(Relaxed)); }
+    let _ = writeln!(out);
+    if TRACE.load(Relaxed) {
+        let mut v = *TOP.lock();
+        v.sort_unstable_by(|a, b| b.depth.cmp(&a.depth));
+        for e in v.iter().filter(|e| e.depth != 0) {
+            let n = e.comm.iter().position(|&c| c == 0).unwrap_or(15);
+            let _ = writeln!(out, "top depth={} syscall={} pid={} comm={}", e.depth, e.nr, e.pid,
+                core::str::from_utf8(&e.comm[..n]).unwrap_or("?"));
+        }
+    }
     let f = EXTRA.load(Relaxed);
     if f != 0 { let f: fn(&mut alloc::string::String) = unsafe { core::mem::transmute(f) }; f(out); }
 }

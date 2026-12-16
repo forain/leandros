@@ -1822,6 +1822,16 @@ pub fn dispatch(
         sched::report_stack_overflow(current_pid(), number);
         sched::exit_group(-1);
     }
+    // kstack.trace=1: remember the deepest stack per syscall (off = one relaxed load).
+    if mm::kstack::trace_on() {
+        let probe = 0u64;
+        if let Some(d) = mm::kstack::trace_grew(&probe as *const u64 as usize) {
+            let pid = current_pid();
+            let mut comm = [0u8; 15];
+            sched::comm_of(pid, &mut comm);
+            mm::kstack::trace_record(d, number, pid, comm);
+        }
+    }
     if ((SYSCALL_TRACE_EINVAL && ret == -22) || (SYSCALL_TRACE_EACCES && ret == -13)) && current_pid() >= 3 {
         let _g = TRACE_LOCK.lock();
         #[cfg(target_arch = "aarch64")]
