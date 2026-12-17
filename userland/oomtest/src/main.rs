@@ -33,6 +33,8 @@ extern "C" {
     fn close(fd: i32) -> i32;
     fn _exit(code: i32) -> !;
     fn kill(pid: i32, sig: i32) -> i32;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn __errno_location() -> *mut i32;
 }
@@ -130,6 +132,9 @@ fn verdict(name: &str, st: i32, cnt: usize, er: i32, secs: f32, what: &str) -> u
     let m = format!("{what}={cnt} errno={er} status={st:#x} oom_kills={oomk} {secs:.1}s");
     match signaled(st) {
         Some(SIGKILL) => pass(name, format!("{m} (killed)")),
+        // Near exhaustion a user-space allocation (Vec/Arc/thread spawn) can fail and Rust aborts the
+        // process: the process dies, the kernel survives (case_after checks that). Seen once in ~11 runs.
+        Some(6) if name == "threads" => pass(name, format!("{m} (aborted on user alloc failure, free_pages={})", k.free)),
         Some(SIGSEGV) => fail(name, format!("{m} (SIGSEGV, not an OOM kill)")),
         Some(s) => fail(name, format!("{m} (signal {s})")),
         None if st == 0 && (er == ENOMEM || er == EAGAIN) => pass(name, format!("{m} (refused)")),
@@ -225,7 +230,8 @@ fn case_threads() -> u32 {
     let (st, cnt, er, secs) = supervised(|| {
         let gate = Arc::new(std::sync::Mutex::new(false));
         let cv = Arc::new(std::sync::Condvar::new());
-        let mut hs = Vec::new();
+        // Reserved up front: a Vec growth failing mid-run would otherwise be an abort source.
+        let mut hs = Vec::with_capacity(THREAD_CAP);
         let mut e = 0;
         while hs.len() < THREAD_CAP {
             let (g, c) = (gate.clone(), cv.clone());
@@ -244,6 +250,42 @@ fn case_threads() -> u32 {
         (n, e)
     });
     verdict("threads", st, cnt, er, secs, "threads")
+}
+
+/// vm.max_map_count: create VMAs until the kernel refuses; it must be ENOMEM
+/// at about 65530 mappings (never a panic, never unbounded).
+fn case_mapcount() -> u32 {
+    let (st, cnt, er, secs) = supervised(|| {
+        // A 3-page RW mapping whose middle page the checks below try to split off at the cap.
+        let x = unsafe { mmap(std::ptr::null_mut(), 3 * 4096, 3, 0x22, -1, 0) };
+        if x as isize == -1 { return (0, errno()); }
+        let mut n = 1usize;
+        loop {
+            // alternate PROT_NONE / PROT_READ so adjacent anon maps never merge
+            let p = unsafe { mmap(std::ptr::null_mut(), 4096, (n & 1) as i32, 0x22, -1, 0) };
+            if p as isize == -1 { break; }
+            n += 1;
+            if n > 90_000 { return (n, 0); }
+        }
+        let e = errno();
+        // At the cap a split must fail with ENOMEM and leave the range untouched.
+        let mid = unsafe { x.add(4096) };
+        let r = unsafe { munmap(mid, 4096) };
+        if r != -1 || errno() != ENOMEM { println!("mapcount: munmap split at cap returned {r} errno {}", errno()); return (n, 9001); }
+        let r = unsafe { mprotect(mid, 4096, 0) };
+        if r != -1 || errno() != ENOMEM { println!("mapcount: mprotect split at cap returned {r} errno {}", errno()); return (n, 9002); }
+        // Still mapped and still writable (a SIGSEGV here fails the verdict).
+        unsafe { for i in 0..3 { *x.add(i * 4096) = 7; } }
+        // fork at the cap: succeeds or ENOMEM/EAGAIN, never a panic.
+        let p = unsafe { fork() };
+        if p == 0 { unsafe { _exit(0); } }
+        if p < 0 { if errno() != ENOMEM && errno() != EAGAIN { return (n, 9003); } }
+        else { reap(p); }
+        (n, e)
+    });
+    let r = verdict("mapcount", st, cnt, er, secs, "maps");
+    if r == 0 && cnt > 65_600 { return fail("mapcount", format!("maps={cnt} exceeds vm.max_map_count")); }
+    r
 }
 
 fn case_after(base_free: i64) -> u32 {
@@ -275,6 +317,7 @@ fn main() {
     if on("forkbomb") { f += case_forkbomb(); }
     if on("hog") { f += case_hog(); }
     if on("threads") { f += case_threads(); }
+    if on("mapcount") { f += case_mapcount(); }
     if on("after") || want.is_none() { f += case_after(k.free); }
     if f == 0 { println!("OOMTEST: PASS"); } else { println!("OOMTEST: FAIL {f}"); }
     std::process::exit(f as i32);

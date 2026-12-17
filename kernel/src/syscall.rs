@@ -3031,15 +3031,15 @@ fn sys_mmap(addr: usize, len: usize, prot: usize,
     let mut r = sys_mmap_inner(addr, len, prot, flags, fd, off, &mut tr);
     if r > 0 && flags & 0x20 == 0 && fd != usize::MAX && len != 0
         && vfs::fd_on_noexec_mount(current_pid(), fd) {
-        with_current_address_space_mut(|as_| as_.mark_noexec_mount(r as usize, len));
+        // The new VMA is exactly [r, r+len): marking never needs a split, so this holds.
+        if with_current_address_space_mut(|as_| as_.mark_noexec_mount(r as usize, len)) != Some(true) { r = -12; }
     }
     // A MAP_SHARED mapping of a file that was not opened for writing can never become writable (Linux clears
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
     if r > 0 && flags & 0x20 == 0 && flags & 0x01 != 0 && fd != usize::MAX && len != 0
         && vfs::fd_flags(current_pid(), fd).map_or(false, |f| f & 3 == 0) {
-        with_current_address_space_mut(|as_| as_.mark_nomaywrite(r as usize, len));
+        if with_current_address_space_mut(|as_| as_.mark_nomaywrite(r as usize, len)) != Some(true) { r = -12; }
     }
-    let _ = &mut r;
     let dt = monotonic_ns().wrapping_sub(t0);
     if CHURN_STATS { churn_note(0, tr.kind, len, (flags as u32) | ((prot as u32) << 24), dt, 0); }
     // Every big file mapping, however fast: the per-mmap latency of the
@@ -3872,13 +3872,13 @@ fn sys_unmap_mem(virt: usize, size: usize) -> isize {
                     else if !r.lazy { 3 } else { 1 };
                 (kind, r.lazy_count as u64)
             }).unwrap_or((0, 0));
-            as_.unmap(virt, size);
-            k
-        }).unwrap_or((0, 0));
+            if !as_.unmap(virt, size) { return None; }
+            Some(k)
+        }).flatten().unwrap_or((0, 0));
         churn_note(1, kind, size, 0, monotonic_ns().wrapping_sub(t0), pres);
         return 0;
     }
-    unmap_chunked(virt, size);
+    if !unmap_chunked(virt, size) { return -12; }
     0
 }
 
@@ -3892,7 +3892,7 @@ const UNMAP_CHUNK_PAGES: usize = 2048;
 /// now nearly empty VMAs go in one short final `unmap`. A sibling thread
 /// touching the range between holds sees the same thing as touching it just
 /// before munmap began; nothing outside the range is affected.
-fn unmap_chunked(virt: usize, size: usize) { unmap_chunked_inner(virt, size, false); }
+fn unmap_chunked(virt: usize, size: usize) -> bool { unmap_chunked_inner(virt, size, false) }
 
 /// [`unmap_chunked`] for MAP_FIXED / MREMAP_FIXED destinations: the final hold
 /// leaves a PROT_NONE placeholder VMA instead of a hole, so a sibling thread's
@@ -3900,15 +3900,20 @@ fn unmap_chunked(virt: usize, size: usize) { unmap_chunked_inner(virt, size, fal
 /// `unmap_range` + map (which replaces the placeholder atomically). Every
 /// caller goes straight from here to that hold, and a failed map there leaves
 /// the range unmapped, as on Linux.
-fn unmap_chunked_reserve(virt: usize, size: usize) { unmap_chunked_inner(virt, size, true); }
+fn unmap_chunked_reserve(virt: usize, size: usize) { let _ = unmap_chunked_inner(virt, size, true); }
 
-fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
+fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) -> bool {
     let page = mm::buddy::PAGE_SIZE;
     let chunk = UNMAP_CHUNK_PAGES * page;
     // The caller's address-space root, noted inside the holds it already takes (no extra lock round).
     let mut root = 0usize;
     if size > chunk {
         let end = virt.saturating_add(size);
+        // The final unmap may need up to two VMA slots for its edge splits. Reserve them
+        // before the strip loop drops any page, so ENOMEM happens before any change.
+        if with_current_address_space_mut(|as_| as_.reserve_vma_slots(virt & !(page - 1), end)) == Some(false) {
+            return false;
+        }
         let mut at = virt & !(page - 1);
         while at < end {
             let n = (end - at).min(chunk);
@@ -3925,20 +3930,22 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
             at += n;
         }
     }
-    with_current_address_space_mut(|as_| {
+    let ok = with_current_address_space_mut(|as_| {
         root = as_.root();
         let t0 = sched::monotonic_ns();
-        as_.unmap(virt, size);
-        if reserve {
+        let ok = as_.unmap(virt, size);
+        if ok && reserve {
             let pf = PageFlags::PRESENT | PageFlags::USER;
             if as_.map_lazy(virt, size, pf, false) { as_.set_prot(virt, 0); }
         }
         sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
         if sched::prof::on() { sched::prof::asc(5, sched::monotonic_ns().wrapping_sub(t0)); sched::prof::asc(6, 1); }
-    });
+        ok
+    }).unwrap_or(true);
     let td = if sched::prof::on() { sched::monotonic_ns() } else { 0 };
     mm::vmm::drain_deferred_own(root);
     if td != 0 { sched::prof::asc(7, sched::monotonic_ns().wrapping_sub(td)); }
+    ok
 }
 
 /// mremap(2), Linux semantics.
@@ -4002,7 +4009,7 @@ fn sys_mremap(
 
     // Shrink: the tail goes, and without MREMAP_FIXED that is all.
     if new_len < old_len {
-        unmap_chunked(old_addr + new_len, old_len - new_len);
+        if !unmap_chunked(old_addr + new_len, old_len - new_len) { return -12; }
         if !fixed { return old_addr as isize; }
     }
     let cur_len = old_len.min(new_len);
@@ -6244,9 +6251,16 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
         && with_current_address_space_mut(|as_| as_.range_nomaywrite(addr, len)) == Some(true) {
         return -13; // EACCES
     }
+    // A split that cannot get a VMA slot (table full / heap exhausted) is ENOMEM,
+    // reported before the protection changes.
+    let a0 = addr & !(4096 - 1);
+    let e0 = a0.saturating_add((len + 4095) & !4095);
+    if with_current_address_space_mut(|as_| as_.reserve_vma_slots(a0, e0)) == Some(false) { return -12; }
     let ok = with_current_address_space_mut(|as_| as_.mprotect(addr, len, prot as u32));
     match ok {
         Some(true)  =>  0,
+        // A false return is EINVAL unless the slots it needed vanished since the check above (race): ENOMEM.
+        Some(false) if with_current_address_space_mut(|as_| as_.reserve_vma_slots(a0, e0)) == Some(false) => -12,
         Some(false) => -22, // EINVAL
         None        => -1,
     }

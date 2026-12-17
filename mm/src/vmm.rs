@@ -847,13 +847,9 @@ impl AddressSpace {
     pub fn map_prefilled(&mut self, virt: usize, size: usize, flags: PageFlags, phys: usize) -> bool {
         if size == 0 { return note_fail(FAIL_ZERO_SIZE); }
 
-        // Find a free VMA slot.
-        let slot = match self.regions.iter().position(|r| r.is_none()) {
+        let slot = match self.alloc_vma_slot() {
             Some(i) => i,
-            None    => {
-                self.regions.push(None);
-                self.regions.len() - 1
-            }
+            None    => return note_fail(FAIL_NO_VMA_SLOT),
         };
 
         // Align virt down and size up to page granularity.
@@ -919,13 +915,9 @@ impl AddressSpace {
         pub fn map_device(&mut self, virt: usize, phys: usize, size: usize, flags: PageFlags) -> bool {
         if size == 0 { return note_fail(FAIL_ZERO_SIZE); }
 
-        // Find a free VMA slot.
-        let slot = match self.regions.iter().position(|r| r.is_none()) {
+        let slot = match self.alloc_vma_slot() {
             Some(i) => i,
-            None    => {
-                self.regions.push(None);
-                self.regions.len() - 1
-            }
+            None    => return note_fail(FAIL_NO_VMA_SLOT),
         };
 
         // Align virt/phys down and size up to page granularity.
@@ -994,12 +986,9 @@ impl AddressSpace {
     pub fn map_lazy(&mut self, virt: usize, size: usize, flags: PageFlags, is_shared: bool) -> bool {
         if size == 0 { return note_fail(FAIL_ZERO_SIZE); }
 
-        let slot = match self.regions.iter().position(|r| r.is_none()) {
+        let slot = match self.alloc_vma_slot() {
             Some(i) => i,
-            None    => {
-                self.regions.push(None);
-                self.regions.len() - 1
-            }
+            None    => return note_fail(FAIL_NO_VMA_SLOT),
         };
 
         let virt  = virt & !(PAGE_SIZE - 1);
@@ -1083,12 +1072,9 @@ impl AddressSpace {
             }
         };
 
-        let slot = match self.regions.iter().position(|r| r.is_none()) {
+        let slot = match self.alloc_vma_slot() {
             Some(i) => i,
-            None    => {
-                self.regions.push(None);
-                self.regions.len() - 1
-            }
+            None    => return note_fail(FAIL_NO_VMA_SLOT),
         };
 
         let virt = virt & !(PAGE_SIZE - 1);
@@ -1220,12 +1206,9 @@ impl AddressSpace {
         if size == 0 { return note_fail(FAIL_ZERO_SIZE); }
         if !is_file_backed(file_cap) { return note_fail(FAIL_BAD_FILECAP); }
 
-        let slot = match self.regions.iter().position(|r| r.is_none()) {
+        let slot = match self.alloc_vma_slot() {
             Some(i) => i,
-            None    => {
-                self.regions.push(None);
-                self.regions.len() - 1
-            }
+            None    => return note_fail(FAIL_NO_VMA_SLOT),
         };
 
         let virt  = virt & !(PAGE_SIZE - 1);
@@ -2052,6 +2035,34 @@ impl AddressSpace {
         !shared || self.handle_user_page_fault(va, true)
     }
 
+    /// Pick a free VMA slot, growing the table fallibly. Fails (no panic) when
+    /// the table would exceed `MAX_MAP_COUNT` entries or the heap cannot grow
+    /// it; holes are always reused first so `regions.len()` bounds the count.
+    fn alloc_vma_slot(&mut self) -> Option<usize> {
+        if let Some(i) = self.regions.iter().position(|r| r.is_none()) { return Some(i); }
+        if self.regions.len() >= MAX_MAP_COUNT { return None; }
+        self.regions.try_reserve(1).ok()?;
+        self.regions.push(None);
+        Some(self.regions.len() - 1)
+    }
+
+    /// Make sure `split_at(addr)` and `split_at(end)` cannot fail: count the
+    /// boundaries that fall strictly inside a splittable VMA, check the table
+    /// stays within `MAX_MAP_COUNT` (Linux: ENOMEM when a split would exceed
+    /// vm.max_map_count) and reserve the slots. Call BEFORE any mutation and
+    /// fail the syscall with ENOMEM on `false`.
+    pub fn reserve_vma_slots(&mut self, addr: usize, end: usize) -> bool {
+        let inside = |b: usize| self.regions.iter().any(
+            |r| matches!(r, Some(r) if r.start < b && b < r.end && r.file_cap != usize::MAX));
+        let need = inside(addr & !(PAGE_SIZE - 1)) as usize + inside(end & !(PAGE_SIZE - 1)) as usize;
+        if need == 0 { return true; }
+        let holes = self.regions.iter().filter(|r| r.is_none()).count();
+        if need <= holes { return true; }
+        let grow = need - holes;
+        if self.regions.len() + grow > MAX_MAP_COUNT { return false; }
+        self.regions.try_reserve(grow).is_ok()
+    }
+
     /// Split the VMA that *strictly* contains the page-aligned `boundary` into
     /// two adjacent VMAs `[start, boundary)` (kept in the original slot) and
     /// `[boundary, end)` (moved to a fresh slot).  Returns `true` if a split
@@ -2087,6 +2098,8 @@ impl AddressSpace {
         if matches!(self.regions[idx], Some(ref r) if r.file_cap == usize::MAX) {
             return false;
         }
+        // `reserve_vma_slots` was called by the caller, so the tail's slot exists.
+        debug_assert!(self.regions.iter().any(|r| r.is_none()) || self.regions.len() < self.regions.capacity());
 
         // Convert eager → per-page lazy in place, then peel the tail pages off.
         let (r_end, tail_pages, flags, prot, map_flags,
@@ -2177,11 +2190,14 @@ impl AddressSpace {
     /// its `MAP_FIXED` segment overlays.
     ///
     /// [`split_at`]: Self::split_at
-    pub fn unmap_range(&mut self, virt: usize, len: usize) {
-        if len == 0 { return; }
+    pub fn unmap_range(&mut self, virt: usize, len: usize) -> bool {
+        if len == 0 { return true; }
         let virt = virt & !(PAGE_SIZE - 1);
         let len  = (len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let end  = match virt.checked_add(len) { Some(e) => e, None => return };
+        let end  = match virt.checked_add(len) { Some(e) => e, None => return true };
+        // A split that cannot get a VMA slot fails the whole call (ENOMEM)
+        // before anything is unmapped.
+        if !self.reserve_vma_slots(virt, end) { return false; }
 
         // Resident and mapped totals are about to drop: record the peaks.
         let q0 = crate::lockprof::t();
@@ -2272,6 +2288,7 @@ impl AddressSpace {
         let q4 = crate::lockprof::t();
         free_after_flush(Deferred { owner: pt, tickets, frames: released, blocks: released_blocks, dev: released_dev, tables });
         crate::lockprof::seg(4, q4);
+        true
     }
 
     /// True if `[start, start+len)` overlaps no VMA and no arch-reserved range.
@@ -2306,13 +2323,16 @@ impl AddressSpace {
         // past every span it overlaps until none does (the same first fit as
         // the sorted walk below). A few passes cover the usual small map;
         // a heavily fragmented one falls through to the sort.
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         {
             let heap = if self.heap_start != 0 {
                 let brk = self.heap_end.max(self.heap_start);
                 Some((self.heap_start, brk.saturating_add(BRK_ROOM)))
             } else { None };
             let mut cur = MMAP_BASE;
-            for _ in 0..4 {
+            let mut passes = 0usize;
+            loop {
+                passes += 1;
                 let end = cur + len;
                 let mut bumped = false;
                 let mut bump = |s: usize, e: usize| {
@@ -2328,9 +2348,16 @@ impl AddressSpace {
                     return if end <= MMAP_TOP && end > cur { Some(cur) } else { None };
                 }
                 if cur >= MMAP_TOP || MMAP_TOP - cur < len { return None; }
+                // After a few passes switch to the sorted walk, but only if
+                // its scratch table can be allocated; under memory pressure
+                // keep bumping (always converges, just O(n) per pass) rather
+                // than abort the kernel on a failed allocation.
+                if passes >= 4 && spans.try_reserve_exact(self.regions.len() + 16).is_ok() { break; }
+                // Fallback walk is O(n) per pass under the address-space lock:
+                // give up (ENOMEM) rather than spin for ever.
+                if passes >= 64 { return None; }
             }
         }
-        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(self.regions.len() + 4);
         for r in self.regions.iter().filter_map(|r| r.as_ref()) {
             if r.end > MMAP_BASE && r.start < MMAP_TOP { spans.push((r.start, r.end)); }
         }
@@ -2468,8 +2495,8 @@ impl AddressSpace {
     /// Unmap `size` bytes starting at `virt` and free the backing pages.
     ///
     /// Delegates to [`unmap_range`]; kept for compatibility with existing call sites.
-    pub fn unmap(&mut self, virt: usize, size: usize) {
-        self.unmap_range(virt, size);
+    pub fn unmap(&mut self, virt: usize, size: usize) -> bool {
+        self.unmap_range(virt, size)
     }
 
     /// Page-cache keys of the shared file mappings overlapping
@@ -2719,6 +2746,7 @@ impl AddressSpace {
             let whole = self.find(addr).map_or(false, |r| r.start == addr && r.end == old_end);
             if grow_pages != 0 || !whole { return -14; }
         } else {
+            if !self.reserve_vma_slots(addr, old_end) { return -12; }
             self.split_at(addr);
             self.split_at(old_end);
         }
@@ -3068,25 +3096,29 @@ impl AddressSpace {
 
     /// Tag the VMAs overlapping `[addr, addr+len)` as mapping a file from a
     /// noexec mount ([`MAP_NOEXEC_MOUNT`]); mprotect then refuses PROT_EXEC.
-    pub fn mark_noexec_mount(&mut self, addr: usize, len: usize) {
+    pub fn mark_noexec_mount(&mut self, addr: usize, len: usize) -> bool {
         let addr = addr & !(PAGE_SIZE - 1);
         let end = addr.saturating_add((len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1));
+        if !self.reserve_vma_slots(addr, end) { return false; }
         self.split_at(addr);
         self.split_at(end);
         for r in self.regions.iter_mut().flatten() {
             if r.start >= addr && r.end <= end && r.start < r.end { r.map_flags |= MAP_NOEXEC_MOUNT; }
         }
+        true
     }
 
     /// Tag the VMAs overlapping `[addr, addr+len)` [`MAP_NOMAYWRITE`].
-    pub fn mark_nomaywrite(&mut self, addr: usize, len: usize) {
+    pub fn mark_nomaywrite(&mut self, addr: usize, len: usize) -> bool {
         let addr = addr & !(PAGE_SIZE - 1);
         let end = addr.saturating_add((len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1));
+        if !self.reserve_vma_slots(addr, end) { return false; }
         self.split_at(addr);
         self.split_at(end);
         for r in self.regions.iter_mut().flatten() {
             if r.start >= addr && r.end <= end && r.start < r.end { r.map_flags |= MAP_NOMAYWRITE; }
         }
+        true
     }
 
     /// Does any VMA overlapping `[addr, addr+len)` carry [`MAP_NOMAYWRITE`]?
@@ -3129,6 +3161,9 @@ impl AddressSpace {
         // segment) correct: without the split the whole segment's recorded
         // flags would flip read-only and a later fault would re-install live
         // `.data` pages read-only.
+        // Reserve first: a split that cannot get a slot fails with ENOMEM
+        // before anything changes.
+        if !self.reserve_vma_slots(addr, end) { return false; }
         self.split_at(addr);
         self.split_at(end);
         notify_range_invalidate(self.page_table_root, addr, end - addr);
@@ -3288,8 +3323,7 @@ impl AddressSpace {
         let end = match addr.checked_add((len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)) {
             Some(e) => e, None => return -12 };
         if end == addr { return 0; }
-        // split_at is false both for "boundary already on an edge" and for a failure;
-        // a failure shows below as a region that sticks out of the range.
+        if !self.reserve_vma_slots(addr, end) { return -12; }
         self.split_at(addr);
         self.split_at(end);
         let mut covered = 0usize;
@@ -3405,6 +3439,8 @@ impl AddressSpace {
 
 static LAST_MAP_FAIL: AtomicUsize = AtomicUsize::new(0);
 
+/// Linux-style vm.max_map_count: most VMAs one address space may hold.
+pub const MAX_MAP_COUNT: usize = 65530;
 const FAIL_NONE:        usize = 0;
 const FAIL_ZERO_SIZE:   usize = 1;
 const FAIL_VMA_OVERLAP: usize = 2;
@@ -3413,6 +3449,7 @@ const FAIL_BUDDY:       usize = 4;
 const FAIL_PTE_INSTALL: usize = 5;
 const FAIL_NO_HEAP:     usize = 6;
 const FAIL_BAD_FILECAP: usize = 7;
+const FAIL_NO_VMA_SLOT: usize = 8;
 
 fn note_fail(code: usize) -> bool {
     LAST_MAP_FAIL.store(code, Ordering::Relaxed);
