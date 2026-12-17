@@ -330,6 +330,7 @@ pub mod v3d;
 
 /// Block-device trait and types every backend implements (always built).
 pub mod blockdev;
+pub mod batch;
 /// Pure MBR/GPT parser (host-tested in drivers/partscan-tests).
 pub mod partscan;
 /// `/proc/diskstats` counters shared by both blkdev backends (host-tested in drivers/iostats-tests).

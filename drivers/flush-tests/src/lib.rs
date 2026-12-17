@@ -3,6 +3,8 @@ extern crate alloc;
 pub mod logic;
 #[path = "../../src/blockdev.rs"]
 pub mod blockdev;
+#[path = "../../src/batch.rs"]
+pub mod batch;
 
 #[cfg(test)]
 mod tests {
@@ -147,5 +149,240 @@ mod tests {
         for i in 0..5 { d.write_sectors(i, &[0; 512]).unwrap(); }
         d.flush().unwrap();
         assert_eq!(d.crash(), vec![0, 1, 2, 3, 4]);
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::batch::*;
+    use super::blockdev::*;
+    use std::sync::Mutex;
+
+    const SS: usize = 512;
+
+    #[derive(Debug, PartialEq, Clone)]
+    enum Ev { W(u64, usize), Batch(Vec<(u64, usize, usize)>), Flush }
+
+    struct Mock {
+        queued: bool,
+        vwc: bool,
+        max: usize,
+        log: Mutex<Vec<Ev>>,
+        /// Fail requests whose range contains this lba.
+        fail_lba: Option<u64>,
+        media: Mutex<Vec<u8>>,
+    }
+    impl Mock {
+        fn new(queued: bool, vwc: bool, max: usize) -> Self {
+            Mock { queued, vwc, max, log: Mutex::new(vec![]), fail_lba: None, media: Mutex::new(vec![0; 1 << 20]) }
+        }
+        fn put(&self, lba: u64, b: &[u8]) -> Result<(), BlkErr> {
+            let n = b.len() / SS;
+            if let Some(f) = self.fail_lba { if f >= lba && f < lba + n as u64 { return Err(BlkErr::Io); } }
+            let o = lba as usize * SS;
+            self.media.lock().unwrap()[o..o + b.len()].copy_from_slice(b);
+            Ok(())
+        }
+    }
+    impl BlockDevice for Mock {
+        fn sector_size(&self) -> u32 { SS as u32 }
+        fn capacity_sectors(&self) -> u64 { 2048 }
+        fn read_sectors(&self, _l: u64, _b: &mut [u8]) -> Result<(), BlkErr> { Ok(()) }
+        fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlkErr> {
+            self.log.lock().unwrap().push(Ev::W(lba, buf.len()));
+            self.put(lba, buf)
+        }
+        fn submit_batch(&self, reqs: &mut [BlkReq<'_>]) -> Vec<Result<(), BlkErr>> {
+            let mut ev = vec![];
+            let mut out = vec![];
+            for r in reqs.iter() {
+                let (nseg, len) = match &r.buf { BlkBuf::WriteV(v) => (v.len(), r.buf.len()), _ => (1, r.buf.len()) };
+                ev.push((r.lba, len, nseg));
+                out.push(match &r.buf {
+                    BlkBuf::Write(b) => self.put(r.lba, b),
+                    BlkBuf::WriteV(v) => {
+                        let all: Vec<u8> = v.iter().flat_map(|s| s.iter().copied()).collect();
+                        self.put(r.lba, &all)
+                    }
+                    BlkBuf::Read(_) => Ok(()),
+                });
+            }
+            self.log.lock().unwrap().push(Ev::Batch(ev));
+            out
+        }
+        fn flush(&self) -> Result<(), BlkErr> { self.log.lock().unwrap().push(Ev::Flush); Ok(()) }
+        fn has_volatile_cache(&self) -> bool { self.vwc }
+        fn max_transfer(&self) -> usize { self.max }
+        fn queued(&self) -> bool { self.queued }
+        fn removable(&self) -> bool { false }
+        fn name_class(&self) -> &'static str { "nvme" }
+    }
+
+    fn blk(n: u8) -> Vec<u8> { vec![n; 4096] }
+
+    #[test]
+    fn merger_back_front_and_boundaries() {
+        let mut m: Merger<u8> = Merger::new(SS, 64 * 1024, 16 << 20, 1024);
+        assert_eq!(m.add(100, 8, 0, 0), Add::New);
+        assert_eq!(m.add(108, 8, 1, 1), Add::Merged); // back
+        assert_eq!(m.add(92, 8, 2, 2), Add::Merged); // front
+        assert_eq!(m.reqs.len(), 1);
+        assert_eq!((m.reqs[0].lba, m.reqs[0].nsec), (92, 24));
+        let order: Vec<usize> = m.reqs[0].segs.iter().map(|s| s.0).collect();
+        assert_eq!(order, vec![2, 0, 1]); // LBA order
+        // A gap of one sector does not merge.
+        assert_eq!(m.add(117, 8, 3, 3), Add::New);
+        assert_eq!(m.reqs.len(), 2);
+    }
+
+    #[test]
+    fn merger_caps_at_max_transfer() {
+        let mut m: Merger<u8> = Merger::new(SS, 16 * 1024, 16 << 20, 1024); // 32 sectors
+        for i in 0..4u64 { assert_eq!(m.add(i * 8, 8, i as usize, 0), if i == 0 { Add::New } else { Add::Merged }); }
+        assert_eq!(m.reqs[0].nsec, 32);
+        assert_eq!(m.add(32, 8, 4, 0), Add::New); // would exceed: new request
+        assert_eq!(m.reqs.len(), 2);
+    }
+
+    #[test]
+    fn merger_overlap_is_full() {
+        let mut m: Merger<u8> = Merger::new(SS, 64 * 1024, 16 << 20, 1024);
+        m.add(100, 8, 0, 0);
+        assert_eq!(m.add(104, 8, 1, 0), Add::Full); // partial overlap
+        assert_eq!(m.add(100, 8, 1, 0), Add::Full); // same range
+        assert_eq!(m.add(96, 8, 1, 0), Add::Full); // overlaps the front
+        assert_eq!(m.add(90, 100, 1, 0), Add::Full); // covers
+    }
+
+    #[test]
+    fn merger_bounds() {
+        let mut m: Merger<u8> = Merger::new(SS, 4096, 8192, 2);
+        assert_eq!(m.add(0, 8, 0, 0), Add::New);
+        assert_eq!(m.add(100, 8, 1, 0), Add::New);
+        assert_eq!(m.add(200, 8, 2, 0), Add::Full); // byte bound (3*4096 > 8192)
+        let mut m: Merger<u8> = Merger::new(SS, 4096, 1 << 20, 2);
+        m.add(0, 8, 0, 0);
+        m.add(100, 8, 1, 0);
+        assert_eq!(m.add(200, 8, 2, 0), Add::Full); // request-count bound
+        assert_eq!(m.take().len(), 2);
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn merged_write_lands_in_order_one_command() {
+        let d = Mock::new(true, true, 64 * 1024);
+        let bufs: Vec<Vec<u8>> = (1..=4).map(blk).collect();
+        let mut b = Core::new(&d, 16 << 20);
+        // Out of order adds: 2, 0, 1, 3 (blocks of 8 sectors).
+        for &i in &[2usize, 0, 1, 3] { b.write(i as u64 * 8, &bufs[i]); }
+        assert!(b.finish().is_ok());
+        let log = d.log.lock().unwrap().clone();
+        assert_eq!(log, vec![Ev::Batch(vec![(0, 4 * 4096, 4)])]);
+        let m = d.media.lock().unwrap();
+        for i in 0..4 { assert!(m[i * 4096..(i + 1) * 4096].iter().all(|&x| x == i as u8 + 1)); }
+        assert_eq!(b.counts, Counts { ios: 1, bytes: 4 * 4096, merges: 3 });
+    }
+
+    #[test]
+    fn flush_barrier_batch_never_spans_flush() {
+        // The caller pattern: batch, finish, flush, batch, finish. The flush must see the whole
+        // first batch complete before it, and nothing of the second before it.
+        let d = Mock::new(true, true, 64 * 1024);
+        let a = blk(1); let c = blk(2);
+        let mut b1 = Core::new(&d, 16 << 20);
+        b1.write(0, &a);
+        b1.write(1000, &a);
+        b1.finish().unwrap();
+        d.flush().unwrap();
+        let mut b2 = Core::new(&d, 16 << 20);
+        b2.write(16, &c);
+        b2.finish().unwrap();
+        let log = d.log.lock().unwrap().clone();
+        let fi = log.iter().position(|e| *e == Ev::Flush).unwrap();
+        assert!(matches!(&log[fi - 1], Ev::Batch(v) if v.len() == 2));
+        assert!(matches!(&log[fi + 1], Ev::Batch(v) if v == &vec![(16, 4096, 1)]));
+    }
+
+    #[test]
+    fn no_vwc_stays_serial_in_order() {
+        let d = Mock::new(true, false, 64 * 1024);
+        let bufs: Vec<Vec<u8>> = (1..=3).map(blk).collect();
+        let mut b = Core::new(&d, 16 << 20);
+        assert!(b.is_serial());
+        for (i, x) in [2usize, 0, 1].iter().enumerate() { let _ = i; b.write(*x as u64 * 8, &bufs[*x]); }
+        // Each already completed before the next write was issued.
+        assert_eq!(d.log.lock().unwrap().clone(), vec![Ev::W(16, 4096), Ev::W(0, 4096), Ev::W(8, 4096)]);
+        assert!(b.finish().is_ok());
+        assert_eq!(b.submits(), 0);
+    }
+
+    #[test]
+    fn unqueued_device_stays_serial() {
+        let d = Mock::new(false, true, 64 * 1024);
+        let a = blk(1);
+        let mut b = Core::new(&d, 16 << 20);
+        assert!(b.is_serial());
+        b.write(0, &a); b.write(8, &a);
+        assert_eq!(d.log.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn overlap_auto_finishes_before_the_later_write() {
+        let d = Mock::new(true, true, 64 * 1024);
+        let a = blk(1); let c = blk(9);
+        let mut b = Core::new(&d, 16 << 20);
+        b.write(0, &a);
+        b.write(0, &c); // same block: first goes out before the second is queued
+        b.finish().unwrap();
+        let log = d.log.lock().unwrap().clone();
+        assert_eq!(log.len(), 2, "two batches, never one with the overlap");
+        assert!(d.media.lock().unwrap()[..4096].iter().all(|&x| x == 9), "later write wins");
+    }
+
+    #[test]
+    fn error_fans_out_to_every_merged_origin() {
+        let mut d = Mock::new(true, true, 64 * 1024);
+        d.fail_lba = Some(9); // inside the second block of the merged request
+        let bufs: Vec<Vec<u8>> = (1..=3).map(blk).collect();
+        let ok = blk(7);
+        let mut b = Core::new(&d, 16 << 20);
+        for i in 0..3 { b.write(i as u64 * 8, &bufs[i]); }
+        // A separate non-adjacent request that succeeds.
+        b.write(500, &ok);
+        let r = b.finish();
+        assert_eq!(r, Err((0, 3)));
+        let mut f = b.failed.clone(); f.sort();
+        assert_eq!(f, vec![0, 1, 2], "all three merged writes fail, the separate one does not");
+        assert_eq!(b.counts.ios, 1);
+    }
+
+    #[test]
+    fn drop_finishes() {
+        let d = Mock::new(true, true, 64 * 1024);
+        let a = blk(5);
+        { let mut b = Core::new(&d, 16 << 20); b.write(64, &a); }
+        assert_eq!(d.log.lock().unwrap().clone(), vec![Ev::Batch(vec![(64, 4096, 1)])]);
+        assert!(d.media.lock().unwrap()[64 * SS..64 * SS + 4096].iter().all(|&x| x == 5));
+    }
+
+    #[test]
+    fn bad_buffer_refused_and_max_transfer_respected() {
+        let d = Mock::new(true, true, 8192); // two blocks per command
+        let a = blk(1);
+        let mut b = Core::new(&d, 16 << 20);
+        assert!(b.write(0, &[]).is_none());
+        assert!(b.write(0, &a[..100]).is_none());
+        for i in 0..4u64 { b.write(i * 8, &a); }
+        b.finish().unwrap();
+        let log = d.log.lock().unwrap().clone();
+        assert_eq!(log, vec![Ev::Batch(vec![(0, 8192, 2), (16, 8192, 2)])]);
+    }
+
+    #[test]
+    fn fan_out_counts_missing_result_as_failure() {
+        let m = vec![Merged { lba: 0, nsec: 8, segs: vec![(0usize, 8u64, ())] }, Merged { lba: 9, nsec: 8, segs: vec![(1, 8, ())] }];
+        let mut f = vec![];
+        fan_out(&m, &[Ok(())], &mut f);
+        assert_eq!(f, vec![1]);
     }
 }

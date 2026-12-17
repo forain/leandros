@@ -39,8 +39,27 @@ pub trait BlockDevice: Send + Sync {
     /// themselves is unspecified (like a Linux block plug); the default runs them one by
     /// one. One result per request.
     fn submit_batch(&self, reqs: &mut [BlkReq<'_>]) -> alloc::vec::Vec<Result<(), BlkErr>> {
-        reqs.iter_mut().map(|r| if r.write { self.write_sectors(r.lba, r.buf) } else { self.read_sectors(r.lba, r.buf) }).collect()
+        reqs.iter_mut().map(|r| match &mut r.buf {
+            BlkBuf::Read(b) => self.read_sectors(r.lba, b),
+            BlkBuf::Write(b) => self.write_sectors(r.lba, b),
+            // Segments in order, each at the next sector; the first failure ends the request.
+            BlkBuf::WriteV(v) => {
+                let ss = self.sector_size() as usize;
+                let mut lba = r.lba;
+                for seg in v.iter() {
+                    self.write_sectors(lba, seg)?;
+                    lba += (seg.len() / ss) as u64;
+                }
+                Ok(())
+            }
+        }).collect()
     }
+    /// Largest transfer, in bytes, the device runs as ONE command (NVMe: MDTS-bounded `max_xfer`).
+    /// The block-layer batch caps a merged request here, so it grows when the driver's limit does.
+    fn max_transfer(&self) -> usize { 128 * 1024 }
+    /// True when `submit_batch` really overlaps its requests (NVMe). Others run them one by one,
+    /// so the batch plug keeps today's serial order there.
+    fn queued(&self) -> bool { false }
     /// Zero-copy transfer straight to/from pinned 4096-byte pages (`pages` holds their physical
     /// addresses, `pages.len() * 4096` bytes from `lba`). `None`: this device cannot (bounce
     /// through `read_sectors`/`write_sectors` instead). `Some(Err)` is a real failure; the pages
@@ -101,12 +120,30 @@ pub trait BlockDevice: Send + Sync {
 pub const WRITE_FUA: u32 = 1;
 /// `write_sectors_flags`: all previously completed writes are durable first.
 pub const WRITE_PREFLUSH: u32 = 2;
-/// One request of [`BlockDevice::submit_batch`]: `buf` is read into (`write == false`) or
-/// written from; its length is a non-zero multiple of the sector size.
+/// The data of one [`BlkReq`].
+pub enum BlkBuf<'a> {
+    /// Read into the buffer.
+    Read(&'a mut [u8]),
+    /// Write from the buffer.
+    Write(&'a [u8]),
+    /// A merged write: the segments, in order, are one contiguous run starting at the request's
+    /// `lba` (each a non-zero multiple of the sector size).
+    WriteV(&'a [&'a [u8]]),
+}
+
+impl BlkBuf<'_> {
+    pub fn is_write(&self) -> bool { !matches!(self, BlkBuf::Read(_)) }
+    /// Total bytes.
+    pub fn len(&self) -> usize {
+        match self { BlkBuf::Read(b) => b.len(), BlkBuf::Write(b) => b.len(), BlkBuf::WriteV(v) => v.iter().map(|s| s.len()).sum() }
+    }
+}
+
+/// One request of [`BlockDevice::submit_batch`]: its length is a non-zero multiple of the sector
+/// size. Plain `FUA`/`PREFLUSH` writes are never submitted here (they stay lone requests).
 pub struct BlkReq<'a> {
-    pub write: bool,
     pub lba: u64,
-    pub buf: &'a mut [u8],
+    pub buf: BlkBuf<'a>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
