@@ -29,10 +29,16 @@ mod imp {
 
     static TABLE: AtomicPtr<KKvmOps> = AtomicPtr::new(core::ptr::null_mut());
 
-    /// Publish the table (once). false = already registered.
-    pub fn publish(t: &'static KKvmOps) -> bool {
-        TABLE.compare_exchange(core::ptr::null_mut(), t as *const KKvmOps as *mut KKvmOps, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    static BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    /// Start a registration: false = one is running or the table is already published.
+    pub fn begin() -> bool {
+        if !TABLE.load(Ordering::Acquire).is_null() { return false; }
+        BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
+    /// The registration failed: nothing is published.
+    pub fn abort() { BUSY.store(false, Ordering::Release); }
+    /// Publish the table (init succeeded). Permanent: never cleared.
+    pub fn publish(t: &'static KKvmOps) { TABLE.store(t as *const KKvmOps as *mut KKvmOps, Ordering::Release); BUSY.store(false, Ordering::Release); }
     #[inline(always)] fn table() -> Option<&'static KKvmOps> { unsafe { TABLE.load(Ordering::Acquire).as_ref() } }
 
     /// Boot: nothing to do; the module's `init` (run by `kapi_kvm_register`) brings /dev/kvm up.

@@ -7,8 +7,12 @@
 use super::*;
 use crate::kmod::registry;
 
+#[cfg(feature = "mod-kvm")]
 static KVM_OWNER: registry::OwnerCache = registry::OwnerCache::new("kvm");
+#[cfg(feature = "mod-kvm")]
 pub(super) fn unbind_owner(id: KmodId) { KVM_OWNER.unbind(id); }
+#[cfg(not(feature = "mod-kvm"))]
+pub(super) fn unbind_owner(_id: KmodId) {}
 
 #[cfg(feature = "mod-kvm")]
 mod imp {
@@ -23,7 +27,7 @@ mod imp {
     // ---- registration ----
 
     /// Hand over the ops table and run its `init`. 0/`init`'s result, -1 not the module `kvm`, -22 bad table
-    /// (size/version/null entry), -16 already registered.
+    /// (size/version/null entry), -16 already registered or registering; a failed `init` leaves nothing published.
     #[no_mangle]
     pub extern "C" fn kapi_kvm_register(owner: KmodId, ops: *const u8, size: usize) -> i32 {
         let want = core::mem::size_of::<KKvmOps>();
@@ -36,9 +40,15 @@ mod imp {
         let words = ops as *const usize;
         for i in 2..want / core::mem::size_of::<usize>() { if unsafe { *words.add(i) } == 0 { return -22; } }
         let t: &'static KKvmOps = unsafe { &*(ops as *const KKvmOps) };
-        if !crate::kvm_slot::publish(t) { return -16; }
+        // Publish only after `init` succeeded: a failed init leaves the table null (every trampoline, ioctl and
+        // mmap answers like KVM=n) and nothing of the module registered, so its pages may be freed. Hooks `init`
+        // already installed are kernel trampolines that read the (null) table: inert.
+        if !crate::kvm_slot::begin() { return -16; }
+        let r = (t.init)();
+        if r != 0 { crate::kvm_slot::abort(); return if r < 0 { r } else { -5 }; }
+        crate::kvm_slot::publish(t);
         registry::note_registration(gate::owner(owner), RegKind::KVM, 0);
-        (t.init)()
+        0
     }
 
     /// Install a kernel hook that calls back into the module's table (or, `which` 4, the in-kernel host IRQ

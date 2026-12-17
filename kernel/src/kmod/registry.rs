@@ -177,7 +177,7 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         RegKind::V3D => { drivers::v3d_class::unregister(); true }
         RegKind::HEVC => true, // permanent: the table is never withdrawn
         RegKind::VIRTIO_GPU => true, // permanent: the ops table is never withdrawn
-        RegKind::KVM => true, // permanent: the ops table is never withdrawn
+        RegKind::KVM => false, // permanent: never released; the slot is leaked and the module stays Failed
         RegKind::WIFI_STACK => true, // permanent: the class table is never withdrawn
         RegKind::WORKQ => { super::exports::wq_release(handle); true }
         RegKind::FBHOLD => { super::exports::fbhold_release(owner, handle); true }
