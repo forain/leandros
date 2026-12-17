@@ -2127,6 +2127,35 @@ static void mountinfo_dead_ns(void) {
     pass(n);
 }
 
+/* procsyn10b: a long-lived mountinfo fd of a live namespace keeps working while an unrelated mount namespace is created and dies
+ * (the slot generation is per namespace slot, never global). Own namespace: a private one, so the generation check is exercised. */
+static void mountinfo_unrelated_ns(void) {
+    const char *n = "mountinfo_unrelated_ns";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        if (unshare(CLONE_NEWNS)) _exit(10);
+        int fd = open("/proc/self/mountinfo", O_RDONLY);
+        if (fd < 0) _exit(11);
+        static char a[65536], b[65536];
+        ssize_t ra = pread(fd, a, sizeof a - 1, 0);
+        if (ra <= 0) _exit(12);
+        pid_t k = fork();
+        if (k == 0) { _exit(unshare(CLONE_NEWNS) ? 13 : 0); }
+        int st = 0; waitpid(k, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st)) _exit(14);
+        pid_t k2 = fork();
+        if (k2 == 0) { _exit(unshare(CLONE_NEWNS) ? 13 : 0); }
+        waitpid(k2, &st, 0);
+        if (lseek(fd, 0, SEEK_SET) != 0) _exit(15);
+        ssize_t rb = read(fd, b, sizeof b - 1);
+        _exit(rb == ra && !memcmp(a, b, (size_t)ra) ? 0 : 16);
+    }
+    int st = 0; waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x", st); return; }
+    pass(n);
+}
+
 static void environ_after_exec(void) {
     const char *n = "environ_after_exec";
     int sync[2], pv[2];
@@ -2504,6 +2533,7 @@ int main(int argc, char **argv) {
     maps_other_uid();
     syscall_wchan_gate();
     mountinfo_dead_ns();
+    mountinfo_unrelated_ns();
     environ_after_exec();
     self_fork_dirfd();
     openat2_self_nosymlinks();
