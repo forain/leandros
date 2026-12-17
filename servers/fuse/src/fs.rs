@@ -608,6 +608,7 @@ impl FuseFs {
         let plus = self.cfg.readdirplus && self.init().flags & F_DO_READDIRPLUS != 0;
         let mut ri = [0u8; 40];
         p64(&mut ri, 0, fh); p64(&mut ri, 8, cookie); p32(&mut ri, 16, 65536);
+        let fseq = self.sv.fill_seq(); // before the request: the listing is a fill
         let r = self.call(if plus { READDIRPLUS } else { READDIR }, dir.0, cr, &[&ri])?;
         if r.len() > 65536 { return Err(EIO); }
         // Parse and account the whole reply first: every entry the server sent counts, even those the
@@ -635,7 +636,7 @@ impl FuseFs {
             out.push(E { name: name.to_vec(), ino, kind, next: off, ent });
             o += hdr + ((24 + nl + 7) & !7);
         }
-        for e in &out { if let Some(x) = &e.ent { self.sv.seed(dir.0, &e.name, x); } }
+        for e in &out { if let Some(x) = &e.ent { self.sv.seed_fill(dir.0, &e.name, x, fseq); } }
         for e in &out {
             if !sink.push(&e.name, Ino(e.ino), e.kind, e.next, e.ent) { return Ok(()); }
         }

@@ -1084,8 +1084,18 @@ unsafe fn test_f2fs_chroot_abs_symlink(name: &[u8]) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const *const u8) -> i32 {
+pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, envp: *const *const u8) -> i32 {
     let mut failures = 0;
+    init_knobs(envp);
+    if KNOB_ONLY_LEN != 0 {
+        // Debug filter (VFSTEST_ONLY=<substring>, or vfstest.only= on the kernel command line):
+        // run only the listed cases that match, then stop.
+        mkdir(F2FS_DIR.as_ptr(), 0o755);
+        if knob_only_matches(b"vfast_storm_f2fs") && !test_vfast_storm(b"/home/.vfstest", b"vfast_storm_f2fs\0") { failures += 1; }
+        if knob_only_matches(b"vfast_storm_mnt") && !test_vfast_storm(b"/mnt", b"vfast_storm_mnt\0") { failures += 1; }
+        if knob_only_matches(b"fallocate_tmpfs") && !test_fallocate_tmpfs() { failures += 1; }
+        return failures;
+    }
 
     // The f2fs cases run on the /home volume (its own mount, like /data was),
     // in a directory of their own that is removed again at the end. With no
@@ -3571,6 +3581,81 @@ unsafe fn test_tmpfs_enospc() -> bool {
     report(name, ok)
 }
 
+
+// ── debug knobs: environment first, kernel command line as the fallback ─────
+static mut KNOB_ONLY: [u8; 64] = [0; 64];
+static mut KNOB_ONLY_LEN: usize = 0;
+static mut KNOB_STORM_ROUNDS: usize = 80;
+static mut KNOB_STORM_FORK: bool = true;
+
+fn parse_usize(v: &[u8]) -> Option<usize> {
+    if v.is_empty() { return None; }
+    let mut r = 0usize;
+    for &c in v { if !c.is_ascii_digit() { return None; } r = r * 10 + (c - b'0') as usize; }
+    Some(r)
+}
+
+unsafe fn knob_set(key: &[u8], val: &[u8]) {
+    if key == b"ONLY" || key == b"only" {
+        let n = val.len().min(63);
+        KNOB_ONLY[..n].copy_from_slice(&val[..n]);
+        KNOB_ONLY_LEN = n;
+    } else if key == b"STORM_ROUNDS" || key == b"storm_rounds" {
+        if let Some(v) = parse_usize(val) { KNOB_STORM_ROUNDS = v; }
+    } else if key == b"STORM_FORK" || key == b"storm_fork" {
+        KNOB_STORM_FORK = val != b"0";
+    }
+}
+
+unsafe fn init_knobs(envp: *const *const u8) {
+    if !envp.is_null() {
+        let mut i = 0;
+        while !(*envp.add(i)).is_null() {
+            let e = *envp.add(i);
+            let mut l = 0;
+            while *e.add(l) != 0 { l += 1; }
+            let ent = core::slice::from_raw_parts(e, l);
+            if ent.starts_with(b"VFSTEST_") {
+                if let Some(eq) = ent.iter().position(|&c| c == b'=') {
+                    knob_set(&ent[8..eq], &ent[eq + 1..]);
+                }
+            }
+            i += 1;
+        }
+    }
+    let fd = open(b"/proc/cmdline\0".as_ptr(), O_RDONLY, 0);
+    if fd < 0 { return; }
+    let mut buf = [0u8; 2048];
+    let n = read(fd, buf.as_mut_ptr(), 2047);
+    close(fd);
+    if n <= 0 { return; }
+    for tok in buf[..n as usize].split(|&c| c == b' ' || c == b'\n') {
+        if let Some(rest) = tok.strip_prefix(b"vfstest.") {
+            if let Some(eq) = rest.iter().position(|&c| c == b'=') {
+                knob_set(&rest[..eq], &rest[eq + 1..]);
+            }
+        }
+    }
+}
+
+unsafe fn knob_only_matches(name: &[u8]) -> bool {
+    let pat = &KNOB_ONLY[..KNOB_ONLY_LEN];
+    if pat.is_empty() || name.len() < pat.len() { return false; }
+    name.windows(pat.len()).any(|w| w == pat)
+}
+
+unsafe fn print_str_num(s: &[u8], v: isize) {
+    write(STDOUT_FILENO, s.as_ptr(), s.len());
+    let mut d = [0u8; 24];
+    let mut n = 23;
+    d[23] = b'\n';
+    let neg = v < 0;
+    let mut u = v.unsigned_abs();
+    loop { n -= 1; d[n] = b'0' + (u % 10) as u8; u /= 10; if u == 0 { break; } }
+    if neg { n -= 1; d[n] = b'-'; }
+    write(STDOUT_FILENO, d.as_ptr().add(n), 24 - n);
+}
+
 unsafe fn print_num(mut v: u64) {
     let mut d = [0u8; 21];
     let mut n = 20;
@@ -3629,13 +3714,24 @@ unsafe fn raw_fallocate(fd: i32, mode: usize, off: usize, len: usize) -> isize {
 unsafe fn test_fallocate_tmpfs() -> bool {
     let name = b"fallocate_tmpfs\0";
     let path = b"/tmp/vt_falloc\0".as_ptr();
+    // /tmp is shared: other processes write it, so global free-block numbers are only
+    // judged with slack (256 pages, like tmpfs_enospc); the allocation itself is judged
+    // by the file's own st_blocks. Let bfree settle (two equal reads) before the baseline.
+    let mut free0 = tmp_bfree().unwrap_or(0);
+    for _ in 0..40 {
+        usleep(100_000);
+        let f = tmp_bfree().unwrap_or(0);
+        if f == free0 { break; }
+        free0 = f;
+    }
     let fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
     if fd < 0 { return report(name, false); }
-    let free0 = tmp_bfree().unwrap_or(0);
-    let mut ok = raw_fallocate(fd, 0, 0, 100_000) == 0;
-    ok = ok && raw_fsize(fd) == Some((100_000, 25 * 8));
+    let mut ok = true;
+    macro_rules! chk { ($what:expr, $c:expr) => { if ok && !($c) { ok = false; puts(concat!("  fallocate_tmpfs FAIL ", $what, "\0").as_ptr()); } } }
+    chk!("fallocate 100000", raw_fallocate(fd, 0, 0, 100_000) == 0);
+    chk!("size/blocks after fallocate", raw_fsize(fd) == Some((100_000, 25 * 8)));
     let free1 = tmp_bfree().unwrap_or(0);
-    ok = ok && free0 >= free1 + 25;
+    chk!("bfree dropped by the allocation (+256 slack)", free0 + 256 >= free1 + 25);
     // KEEP_SIZE: two pages past EOF, size unchanged.
     ok = ok && raw_fallocate(fd, FALLOC_FL_KEEP_SIZE, 102_400, 8192) == 0;
     ok = ok && raw_fsize(fd) == Some((100_000, 27 * 8));
@@ -3661,7 +3757,14 @@ unsafe fn test_fallocate_tmpfs() -> bool {
     ok = ok && raw_fallocate(fd, 0, 0, 0) == -1 && get_errno() == EINVAL;
     close(fd);
     unlink(path);
-    ok = ok && tmp_bfree() == Some(free0);
+    let mut free2 = tmp_bfree().unwrap_or(0);
+    for _ in 0..20 {
+        if free2 + 256 >= free0 { break; }
+        usleep(250_000);
+        free2 = tmp_bfree().unwrap_or(0);
+    }
+    chk!("bfree restored after unlink (+256 slack)", free2 + 256 >= free0);
+    if !ok { puts(b"fallocate_tmpfs detail (bfree free0/free1/free2) follows\0".as_ptr()); print_num(free0); print_num(free1); print_num(free2); }
     report(name, ok)
 }
 
@@ -5325,9 +5428,9 @@ unsafe fn test_vfast_storm(root: &[u8], name: &[u8]) -> bool {
     let dir = ps_p(&mut b[0], base, b"");
     let x = ps_p(&mut b[1], base, b"/x");
     mkdir(dir as *const u8, 0o755);
-    let pid = fork();
+    let pid = if KNOB_STORM_FORK { fork() } else { 0 };
     if pid < 0 { return report(name, false); }
-    if pid == 0 {
+    if pid == 0 && KNOB_STORM_FORK {
         let mut bad = 0u32;
         let mut st = [0u8; 256];
         for _ in 0..30000 {
@@ -5336,20 +5439,51 @@ unsafe fn test_vfast_storm(root: &[u8], name: &[u8]) -> bool {
         }
         exit(if bad == 0 { 0 } else { 1 });
     }
-    for round in 0..80 {
+    for round in 0..KNOB_STORM_ROUNDS as isize {
         for _ in 0..3 { if ps_stat(x, 0, &mut st) != -2 { ok = false; ps_fail(b"storm", b"x before mount", round); } }
         if syscall5(SYS_MOUNT_RAW, b"tmpfs\0".as_ptr() as usize, dir, b"tmpfs\0".as_ptr() as usize, 0, 0) != 0 { ok = false; ps_fail(b"storm", b"mount", round); break; }
         let fd = open(x as *const u8, O_CREAT | O_WRONLY, 0o644);
+        let cerr = if fd < 0 { get_errno() as isize } else { 0 };
         if fd >= 0 { close(fd); }
-        for _ in 0..3 { if ps_stat(x, 0, &mut st) != 0 { ok = false; ps_fail(b"storm", b"x on mount", round); } }
+        for _ in 0..3 {
+            let r = ps_stat(x, 0, &mut st);
+            if r != 0 {
+                ok = false;
+                ps_fail(b"storm", b"x on mount", round);
+                print_str_num(b"  storm detail: stat result (-errno) ", r);
+                print_str_num(b"  storm detail: create fd ", fd as isize);
+                print_str_num(b"  storm detail: create errno ", cerr);
+                print_str_num(b"  storm detail: stat dev (st_dev) ", core::ptr::read_unaligned(st.as_ptr() as *const u64) as isize);
+                storm_dump_mountinfo();
+            }
+        }
         if syscall2(SYS_UMOUNT2, dir, 0) != 0 { ok = false; ps_fail(b"storm", b"umount", round); break; }
         for _ in 0..3 { if ps_stat(x, 0, &mut st) != -2 { ok = false; ps_fail(b"storm", b"x after umount", round); } }
     }
-    let mut stt = -1i32;
-    wait4(pid, &mut stt as *mut i32, 0, core::ptr::null_mut());
-    if stt != 0 { ok = false; ps_fail(b"storm", b"child saw a bad stat", stt as isize); }
+    if KNOB_STORM_FORK {
+        let mut stt = -1i32;
+        wait4(pid, &mut stt as *mut i32, 0, core::ptr::null_mut());
+        if stt != 0 { ok = false; ps_fail(b"storm", b"child saw a bad stat", stt as isize); }
+    }
     rmdir(dir as *const u8);
     report(name, ok)
+}
+
+/// Print the /vfm lines of /proc/self/mountinfo (mount id + fs) for the storm's failure detail.
+unsafe fn storm_dump_mountinfo() {
+    let fd = open(b"/proc/self/mountinfo\0".as_ptr(), O_RDONLY, 0);
+    if fd < 0 { puts(b"  storm detail: no mountinfo\0".as_ptr()); return; }
+    let mut buf = [0u8; 4096];
+    let n = read(fd, buf.as_mut_ptr(), 4096);
+    close(fd);
+    if n <= 0 { return; }
+    for line in buf[..n as usize].split(|&c| c == b'\n') {
+        if line.windows(4).any(|w| w == b"/vfm") {
+            write(STDOUT_FILENO, b"  storm detail: ".as_ptr(), 16);
+            write(STDOUT_FILENO, line.as_ptr(), line.len().min(100));
+            write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+        }
+    }
 }
 
 unsafe fn ps_access(p: usize, mode: usize) -> isize { syscall4(SYS_FACCESSAT2, AT_FDCWD as usize, p, mode, 0) as isize }
