@@ -395,3 +395,24 @@ pub static EXCMTE_VEC: [u32; 10] = [
     0xd518402f, // msr elr_el1, x15
     0xd69f03e0, // eret
 ];
+
+/// exitbench HVC: 100000 x PSCI_VERSION over HVC (handled in the kernel, no userspace exit), then one MMIO write to end
+pub static HVCBENCH: [u32; 9] = [
+    0xd2a12001, // movz x1, #0x900, lsl #16
+    0x5290d404, // movz w4, #0x86a0
+    0x72a00024, // movk w4, #1, lsl #16
+    0xd2b08000, // movz x0, #0x8400, lsl #16
+    0xd4000002, // hvc #0
+    0xf1000484, // subs x4, x4, #1
+    0x54ffffa1, // b.ne #-12
+    0xb9000022, // str w2, [x1]
+    0x14000000, // b .
+];
+
+/// exitbench MMIO: store to an unbacked IPA forever (every KVM_RUN returns one MMIO write exit)
+pub static MMIOBENCH: [u32; 3] = [
+    0xd2a12001, // movz x1, #0x900, lsl #16
+    0xb9000022, // str w2, [x1]
+    0x17ffffff, // b #-4
+];
+

@@ -1,7 +1,9 @@
 //! Per-vCPU hardware context shared by the world switch (arch/aarch64/src/kvm)
 //! and the pure helpers (ESR decode, MMIO completion). Plain data, no hardware
-//! access: the asm in `switch.s` hard-codes these offsets and `ctx.rs` asserts
-//! them at compile time.
+//! access: the asm in `switch.s` hard-codes these offsets and the const asserts at the end of this file pin them
+//! at compile time.
+use core::mem::offset_of;
+
 
 /// Host ID-register snapshot, read once at KVM init. `id[crm][op2]` holds the
 /// raw host value of the ID register op0=3 op1=0 crn=0 crm=`crm` op2=`op2`.
@@ -208,3 +210,23 @@ impl VcpuHw {
         h
     }
 }
+
+// switch.s hard-codes these offsets (arch/aarch64/src/kvm/switch.s: HW_* / EL1 base / RawExit fields).
+const _: () = {
+    assert!(offset_of!(VcpuHw, sp_el0) == 248);
+    assert!(offset_of!(VcpuHw, sp_el1) == 256);
+    assert!(offset_of!(VcpuHw, pc) == 264);
+    assert!(offset_of!(VcpuHw, pstate) == 272);
+    assert!(offset_of!(VcpuHw, el1) == 288);
+    assert!(offset_of!(VcpuHw, hcr) == 1056);
+    assert!(offset_of!(VcpuHw, vttbr) == 1064);
+    assert!(offset_of!(VcpuHw, vmpidr) == 1072);
+    assert!(offset_of!(VcpuHw, cntvoff) == 1080);
+    assert!(offset_of!(VcpuHw, vtcr) == 1088);
+    assert!(offset_of!(VcpuHw, mte) == 1096);
+    // switched EL1 file: indices used by switch.s (G_SAVE/G_LOAD n)
+    assert!(offset_of!(El1Regs, sctlr) == 0 && offset_of!(El1Regs, tpidr_el1) == 13 * 8);
+    assert!(offset_of!(El1Regs, par) == 16 * 8 && offset_of!(El1Regs, mdscr) == 19 * 8);
+    assert!(offset_of!(El1Regs, elr_el1) == 20 * 8 && offset_of!(El1Regs, spsr) == 21 * 8);
+    assert!(offset_of!(RawExit, esr) == 8 && offset_of!(RawExit, far) == 16 && offset_of!(RawExit, hpfar) == 24);
+};
