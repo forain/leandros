@@ -11646,7 +11646,11 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
             if local == 1 && (memfs_server::sb_busy(sb) || sched::any_cwd_under(target.ns_bytes())) { return -16; }
         }
     }
-    match vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0) { Ok(()) => 0, Err(e) => e as isize }
+    match vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0) {
+        Ok(()) => 0,
+        Err(e) if e as isize == -22 && flags & UMOUNT_NOFOLLOW == 0 && mns == sched::current_mntns() => follow_exists(&target).err().unwrap_or(-22),
+        Err(e) => e as isize,
+    }
 }
 
 /// mount(2) of a FUSE filesystem: `data` names the daemon's /dev/fuse fd.
@@ -11710,7 +11714,9 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     crate::fstype::for_each(&mut |d| {
         if r.is_none() { if let Some(u) = d.umount { r = u(target_str, umount_flags); } }
     });
-    r.unwrap_or(-22) // EINVAL: nothing mounted there
+    // EINVAL: nothing mounted there -- unless the name does not exist at all (ENOENT, a dangling link).
+    // Only asked on this failure path: a stat of a live mount point could call into its own server.
+    r.unwrap_or_else(|| if umount_flags & 8 == 0 { follow_exists(&target_path).err().unwrap_or(-22) } else { -22 })
 }
 
 pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isize> {
@@ -13507,12 +13513,23 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
 ///
 /// The path is now resolved against the cwd like every other path syscall and
 /// handed to the VFS, which forwards it to the owning mount server.
+/// stat(2) of an already-resolved path, for the callers whose VFS handler answers for a missing name
+/// (statfs, umount): ENOENT / ENOTDIR / ELOOP are the caller's error, anything else is not ours to judge.
+fn follow_exists(p: &KPath) -> Result<(), isize> {
+    let mut st = [0u8; STAT_SIZE];
+    let m = make_vfs_msg(vfs::VFS_STAT, &[p.ptr() as u64, st.as_mut_ptr() as u64]);
+    match vfs_reply_val(&vfs::handle(&m, current_pid())) { e @ (-2 | -20 | -40) => Err(e), _ => Ok(()) }
+}
+
 fn sys_statfs(path_ptr: usize, buf_ptr: usize) -> isize {
     if !validate_user_buf(buf_ptr, vfs::STATFS_SIZE) { return -14; }
     let path = match resolve_user_path(path_ptr) {
         Ok(p)  => p,
         Err(e) => return e,
     };
+    // Only a name the component walk touched (`link/`, `link/..`) can resolve to nothing; a plain
+    // path is left to the VFS (whose statfs answers for a dangling final link).
+    if copy_user_path(path_ptr).map_or(false, |r| path_needs_walk(&r).0) { if let Err(e) = follow_exists(&path) { return e; } }
     prefault_user(buf_ptr, vfs::STATFS_SIZE);
     let msg = make_vfs_msg(vfs::VFS_STATFS, &[path.ptr() as u64, buf_ptr as u64]);
     vfs_reply_val(&vfs::handle(&msg, current_pid()))
