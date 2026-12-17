@@ -21,9 +21,9 @@ impl DirtyRing {
     pub fn new(bytes: usize) -> Option<DirtyRing> {
         let mut pages = Vec::new();
         for _ in 0..bytes / 4096 {
-            match mm::buddy::alloc(0) {
-                Some(pa) => { unsafe { core::ptr::write_bytes(mm::phys_to_virt(pa) as *mut u8, 0, 4096); } pages.push(pa); }
-                None => { for pa in pages { mm::pageref::unref_or_free(pa, 0); } return None; }
+            match kenv::buddy_alloc(0) {
+                Some(pa) => { unsafe { core::ptr::write_bytes(kenv::phys_to_virt(pa) as *mut u8, 0, 4096); } pages.push(pa); }
+                None => { for pa in pages { kenv::pageref_unref_or_free(pa); } return None; }
             }
         }
         Some(DirtyRing { pages, entries: (bytes / 16) as u32, dirty: AtomicU32::new(0), reset: AtomicU32::new(0), lock: Mutex::new(()) })
@@ -34,7 +34,7 @@ impl DirtyRing {
     fn entry(&self, idx: u32) -> *mut KvmDirtyGfn {
         let i = (idx & (self.entries - 1)) as usize;
         let pa = self.pages[i * 16 / 4096];
-        (mm::phys_to_virt(pa) + (i * 16) % 4096) as *mut KvmDirtyGfn
+        (kenv::phys_to_virt(pa) + (i * 16) % 4096) as *mut KvmDirtyGfn
     }
 
     fn flags(&self, idx: u32) -> &AtomicU32 { unsafe { AtomicU32::from_ptr(self.entry(idx) as *mut u32) } }
@@ -85,6 +85,6 @@ impl DirtyRing {
 impl Drop for DirtyRing {
     fn drop(&mut self) {
         // A user mapping holds its own reference on every frame.
-        for &pa in &self.pages { mm::pageref::unref_or_free(pa, 0); }
+        for &pa in &self.pages { kenv::pageref_unref_or_free(pa); }
     }
 }

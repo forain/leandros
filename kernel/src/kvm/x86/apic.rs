@@ -41,7 +41,7 @@ pub fn with<R>(vm: &Vm, id: usize, f: impl FnOnce(&mut Lapic) -> R) -> Option<R>
     Some(f(l))
 }
 
-pub fn now(tsc_offset: u64) -> Now { Now { ns: sched::monotonic_ns(), tsc: state::rdtsc().wrapping_add(tsc_offset) } }
+pub fn now(tsc_offset: u64) -> Now { Now { ns: kenv::monotonic_ns(), tsc: state::rdtsc().wrapping_add(tsc_offset) } }
 
 /// Absolute monotonic ns of a LAPIC timer deadline (TSC-deadline values converted at the host rate).
 pub fn deadline_ns(d: la::TimerDeadline, n: Now) -> u64 {

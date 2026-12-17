@@ -48,14 +48,14 @@ pub(super) const HAS_VM: bool = true;
 /// the BSP and the per-CPU enable self-test result. Silent without SVM (Intel, TCG).
 pub(super) fn early() {
     use ::kvm::x86::caps::{SvmCaps, SvmRaw, SvmUnavail};
-    let r = arch_x86_64::svm::raw();
+    let r = kenv::x86::svm_raw();
     if r.ext1_ecx & (1 << 2) == 0 { return; }
     let raw = SvmRaw { max_ext_leaf: r.max_ext_leaf, ext1_ecx: r.ext1_ecx, eax: r.eax, ebx: r.ebx, edx: r.edx, vm_cr: r.vm_cr };
     match SvmCaps::parse(&raw) {
         Ok(c) => {
             let mut s = alloc::string::String::new();
             for n in c.names() { s.push(' '); s.push_str(n); }
-            let (ok, bad) = arch_x86_64::svm::selftest_counts();
+            let (ok, bad) = kenv::x86::svm_selftest_counts();
             serial_print_str(&alloc::format!(
                 "[KVM] SVM rev {} asids {} (guest 1..{}) features {:#010x}:{}\n[KVM] SVM per-CPU enable: {} ok, {} failed\n",
                 c.revision, c.nasid, c.max_guest_asid(), c.features, s, ok, bad));
@@ -68,15 +68,15 @@ pub(super) fn early() {
 
 /// /dev/kvm exists on a host whose SVM probe found NPT. Without NRIP save (TCG) the run loop decodes instruction lengths itself.
 pub(super) fn host_ready() -> bool {
-    arch_x86_64::kvm::svm::caps().map_or(false, |c| c.npt)
+    kenv::x86::caps().map_or(false, |c| c.npt)
 }
 /// `kvm.srso=ibpb_exit|off` (default ibpb_exit): IBPB on every #VMEXIT. `off` is for hosts that only run trusted guests.
 fn srso_knob() {
     let v = crate::boot_cmdline().and_then(|l| l.split_ascii_whitespace().filter_map(|t| t.strip_prefix("kvm.srso=")).last());
     let on = match v { None | Some("ibpb_exit") => true, Some("off") => false, Some(_) => {
         serial_print_str("[KVM] kvm.srso: unknown value, using ibpb_exit (valid: ibpb_exit, off)\n"); true } };
-    arch_x86_64::kvm::svm::set_ibpb_exit(on);
-    if arch_x86_64::kvm::svm::caps().map_or(false, |c| !c.ibpb) && on {
+    kenv::x86::set_ibpb_exit(on);
+    if kenv::x86::caps().map_or(false, |c| !c.ibpb) && on {
         serial_print_str("[KVM] kvm.srso=ibpb_exit but the CPU has no IBPB: nothing to issue\n");
     } else {
         serial_print_str(if on { "[KVM] kvm.srso=ibpb_exit: IBPB on every VM exit (guests are untrusted)\n" }
@@ -87,7 +87,7 @@ pub(super) fn install_backends() {
     srso_knob();
     set_run_fn(run::run);
     set_kick_fn(run::kick);
-    sched::set_kvm_kick_hook(run::kick_cpu);
+    kenv::set_kick_hook(run::kick_cpu);
 }
 pub(super) fn post_init() {}
 pub(super) fn ipa_max_bits() -> u32 { 48 }
@@ -118,8 +118,8 @@ pub(super) fn check_extension(c: u32) -> Option<i32> {
         KVM_CAP_VM_TYPES => 1,
         KVM_CAP_TSC_CONTROL => 0,
         // LeandrOS private, read-only: 1 = IBPB on every exit (kvm.srso=ibpb_exit), 0 = off; and the exit-IBPB count (low 31 bits).
-        CAP_LEANDROS_SRSO => arch_x86_64::kvm::svm::ibpb_exit() as i32,
-        CAP_LEANDROS_IBPB_EXITS => (arch_x86_64::kvm::svm::ibpb_exit_count() & 0x7fff_ffff) as i32,
+        CAP_LEANDROS_SRSO => kenv::x86::ibpb_exit() as i32,
+        CAP_LEANDROS_IBPB_EXITS => (kenv::x86::ibpb_exit_count() & 0x7fff_ffff) as i32,
         _ => 0,
     })
 }

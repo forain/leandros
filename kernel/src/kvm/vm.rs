@@ -8,20 +8,20 @@ use ::kvm::memslot::SlotTable;
 pub struct KFrames;
 
 fn zero_frames(pa: usize, order: usize) {
-    unsafe { core::ptr::write_bytes(mm::phys_to_virt(pa) as *mut u8, 0, 4096usize << order); }
+    unsafe { core::ptr::write_bytes(kenv::phys_to_virt(pa) as *mut u8, 0, 4096usize << order); }
 }
 
 impl FrameAlloc for KFrames {
     fn alloc_zeroed(&mut self) -> Option<(u64, *mut u64)> { self.alloc_zeroed_pages(1) }
-    fn free(&mut self, pa: u64) { mm::buddy::free(pa as usize, 0); }
-    fn ptr(&self, pa: u64) -> *mut u64 { mm::phys_to_virt(pa as usize) as *mut u64 }
+    fn free(&mut self, pa: u64) { kenv::buddy_free(pa as usize, 0); }
+    fn ptr(&self, pa: u64) -> *mut u64 { kenv::phys_to_virt(pa as usize) as *mut u64 }
     fn alloc_zeroed_pages(&mut self, n: usize) -> Option<(u64, *mut u64)> {
         let order = n.trailing_zeros() as usize;
-        let pa = mm::buddy::alloc(order)?;
+        let pa = kenv::buddy_alloc(order)?;
         zero_frames(pa, order);
-        Some((pa as u64, mm::phys_to_virt(pa) as *mut u64))
+        Some((pa as u64, kenv::phys_to_virt(pa) as *mut u64))
     }
-    fn free_pages(&mut self, pa: u64, n: usize) { mm::buddy::free(pa as usize, n.trailing_zeros() as usize); }
+    fn free_pages(&mut self, pa: u64, n: usize) { kenv::buddy_free(pa as usize, n.trailing_zeros() as usize); }
 }
 
 pub struct Vm {
@@ -71,7 +71,7 @@ impl Vm {
         self.s2.lock().unmap(ipa, len, |pa| pas.push(pa));
         if pas.is_empty() { return; }
         self.tlb_range(ipa, len);
-        for pa in pas { if !archm::is_gicv_pa(pa) { mm::vmm::unpin_user_page(pa as usize); } }
+        for pa in pas { if !archm::is_gicv_pa(pa) { kenv::unpin_user_page(pa as usize); } }
     }
 }
 
@@ -82,7 +82,7 @@ impl Drop for Vm {
         let mut pas: Vec<u64> = Vec::new();
         self.s2.get_mut().unmap_all(|pa| pas.push(pa));
         self.arch_release();
-        for pa in pas { if !archm::is_gicv_pa(pa) { mm::vmm::unpin_user_page(pa as usize); } }
+        for pa in pas { if !archm::is_gicv_pa(pa) { kenv::unpin_user_page(pa as usize); } }
         self.drop_ioevents();
         self.drop_irqfds();
         NVMS.fetch_sub(1, Ordering::AcqRel);
@@ -99,12 +99,12 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
     let max = archm::ipa_max_bits();
     let want = match (arg & 0xff) as u32 { 0 => 40u32.min(max), b => b };
     if want < 32 || want > max { return -22; }
-    let Some(as_root) = sched::with_current_address_space(|a| a.root()) else { return -22 };
+    let Some(as_root) = kenv::as_root() else { return -22 };
     let s2 = match Stage2::new(KFrames, want) { Ok(s) => s, Err((_, _)) => return -12 };
     let arch = archm::VmArch::new(&s2);
     let id = next_serial();
     let vm = Arc::new(Vm {
-        id, tgid: sched::tgid_of(pid), as_root, ipa_bits: want,
+        id, tgid: kenv::tgid_of(pid), as_root, ipa_bits: want,
         slots: Mutex::new(SlotTable::new()), slots_lock: Mutex::new(()), dirty: Mutex::new([const { None }; KVM_NR_MEMSLOTS as usize]), manual_protect: AtomicBool::new(false), ring_bytes: AtomicU32::new(0), ring_bitmap: AtomicBool::new(false), dstats: dirty::Stats::default(), mte: AtomicBool::new(false), s2: Mutex::new(s2),
         arch, vcpus: Mutex::new([const { None }; KVM_MAX_VCPUS as usize]),
         ioevents: Mutex::new(Vec::new()), irqfds: super::irqfd::new_table(), routes: Mutex::new(::kvm::irqfd::Routes::new()), vgic_dev: AtomicU32::new(0), vgic: Mutex::new(None),
@@ -116,7 +116,7 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
 
 pub(super) fn ioctl(vm: &Arc<Vm>, pid: u32, cmd: usize, arg: usize) -> isize {
     use ::kvm::abi::ioctl::*;
-    if sched::tgid_of(pid) != vm.tgid { return -5; } // EIO, as on Linux
+    if kenv::tgid_of(pid) != vm.tgid { return -5; } // EIO, as on Linux
     #[cfg(target_arch = "x86_64")]
     if let Some(r) = archm::vm_ioctl(vm, cmd, arg) { return r; }
     match cmd {

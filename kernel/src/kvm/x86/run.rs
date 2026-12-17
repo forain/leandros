@@ -17,7 +17,7 @@ const SUBERR_EMULATION: u32 = 1;
 enum Flow { Resume, User(isize) }
 
 fn run_ptr(v: &Vcpu) -> *mut KvmRun { v.run_ptr() }
-fn pio_page(v: &Vcpu) -> *mut u8 { mm::phys_to_virt(v.pio_pa) as *mut u8 }
+fn pio_page(v: &Vcpu) -> *mut u8 { kenv::phys_to_virt(v.pio_pa) as *mut u8 }
 
 unsafe fn set_exit(run: *mut KvmRun, reason: u32) { (*run).exit_reason = reason; }
 unsafe fn exit_u8(run: *mut KvmRun, off: usize, v: u8) { ((run as *mut u8).add(32 + off)).write_volatile(v); }
@@ -268,8 +268,8 @@ fn prepare_entry(vm: &Vm, st: &mut XState, run: *mut KvmRun) {
 
 fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, total: &mut u64) -> isize {
     loop {
-        sched::preempt_check();
-        if unsafe { (*run).immediate_exit } != 0 || sched::signal::has_deliverable_signal() {
+        kenv::preempt_check();
+        if unsafe { (*run).immediate_exit } != 0 || kenv::has_deliverable_signal() {
             unsafe { set_exit(run, kx::KVM_EXIT_INTR); }
             return -EINTR;
         }
@@ -283,23 +283,23 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, tota
         }
         super::time::pv_update(vm, v, st);
         prepare_entry(vm, st, run);
-        v.guest_cpu.store(unsafe { sched::cpu_id() }, Ordering::Relaxed);
+        v.guest_cpu.store(unsafe { kenv::cpu_id() }, Ordering::Relaxed);
         v.in_guest.store(true, Ordering::SeqCst);
-        sched::set_current_vcpu_mode(sched::task::VCPU_IN_GUEST);
+        kenv::set_vcpu_in_guest(true);
         core::sync::atomic::fence(Ordering::SeqCst);
-        let abort_now = || v.req.load(Ordering::SeqCst) != 0 || unsafe { (*run).immediate_exit } != 0 || sched::signal::has_deliverable_signal();
+        let abort_now = || v.req.load(Ordering::SeqCst) != 0 || unsafe { (*run).immediate_exit } != 0 || kenv::has_deliverable_signal();
         let mut ran = false;
         let mut err = None;
         if !abort_now() {
             if vm.flush_enter(v.id as usize) { st.hw.0.flush = true; }
             // LAPIC timer: a host one-shot at the guest deadline forces the VMEXIT (INTR) that lets the loop deliver it.
-            if let Some(d) = deadline { arch_x86_64::timer::arm_deadline(d); }
+            if let Some(d) = deadline { kenv::x86::arm_deadline(d); }
             // The same check runs again inside svm::run after CLGI: a kick IPI landing after the check above is either seen
             // there or stays pending behind GIF and exits the guest at once (no wait for the next host tick).
-            match unsafe { svm::run(&mut st.hw.0, false, Some(&abort_now)) } { Ok(o) => ran = !o.aborted, Err(e) => err = Some(e) }
+            match unsafe { kenv::x86::run(&mut st.hw.0, false, Some(&abort_now)) } { Ok(o) => ran = !o.aborted, Err(e) => err = Some(e) }
             vm.flush_exit(v.id as usize);
         }
-        sched::set_current_vcpu_mode(sched::task::VCPU_OUTSIDE);
+        kenv::set_vcpu_in_guest(false);
         v.in_guest.store(false, Ordering::SeqCst);
         if let Some(e) = err {
             let _ = e;
@@ -375,13 +375,13 @@ fn apic_prepare(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState) -> Prep {
 
 /// Sleep this vCPU's thread until `deadline_ns` (monotonic, u64::MAX = none), a kick, a signal or immediate_exit.
 fn block_until(v: &Vcpu, deadline_ns: u64, run: *mut KvmRun) {
-    sched::block_on_poll_prepare_masked(deadline_ns, v.wait_tag);
+    kenv::block_on_poll_prepare_masked(deadline_ns, v.wait_tag);
     // Re-check after publishing "blocked": a kick that raced us is not lost.
-    if v.req.load(Ordering::SeqCst) != 0 || sched::signal::has_deliverable_signal() || unsafe { (*run).immediate_exit } != 0 {
-        sched::block_on_poll_cancel();
+    if v.req.load(Ordering::SeqCst) != 0 || kenv::has_deliverable_signal() || unsafe { (*run).immediate_exit } != 0 {
+        kenv::block_on_poll_cancel();
         return;
     }
-    sched::block_on_poll_commit();
+    kenv::block_on_poll_commit();
 }
 
 fn internal_error_ret(run: *mut KvmRun, d: &[u64]) -> isize { match internal_error(run, 0, d) { Flow::User(r) => r, Flow::Resume => 0 } }
@@ -492,8 +492,8 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -
         xc::VMMCALL => { st.set_gpr(0, 0u64.wrapping_sub(KVM_ENOSYS)); advance(st); Flow::Resume }
         xc::PAUSE => {
             advance(st);
-            if svm::caps().map_or(false, |k| k.pause_filter) { st.vmcb().control.pause_filter_count = PAUSE_FILTER_COUNT; }
-            sched::yield_now("kvm_pause");
+            if kenv::x86::caps().map_or(false, |k| k.pause_filter) { st.vmcb().control.pause_filter_count = PAUSE_FILTER_COUNT; }
+            kenv::yield_now("kvm_pause");
             Flow::Resume
         }
         xc::WBINVD | xc::INVD => { advance(st); Flow::Resume }
@@ -508,7 +508,7 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -
                 let chk = *st.vmcb();
                 serial_print_str(&alloc::format!("[KVM] VMEXIT_INVALID: {:?}\n", vmcb::check(&chk, st.maxphys() as u32, 8)));
             }
-            unsafe { exit_u64(run, 0, 0xffff_ffff); exit_u32(run, 8, unsafe { sched::cpu_id() } as u32); set_exit(run, kx::KVM_EXIT_FAIL_ENTRY); }
+            unsafe { exit_u64(run, 0, 0xffff_ffff); exit_u32(run, 8, unsafe { kenv::cpu_id() } as u32); set_exit(run, kx::KVM_EXIT_FAIL_ENTRY); }
             Flow::User(0)
         }
         _ => internal_error(run, SUBERR_EMULATION, &[code, i1, i2, st.vmcb().save.rip]),
@@ -553,7 +553,7 @@ fn emulate(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -> Fl
     let mut mem = VmMem { vm, v };
     let assist: Option<[u8; 15]> = {
         let c = &st.vmcb().control;
-        if c.insn_len > 0 && c.insn_len <= 15 && svm::caps().map_or(false, |c| c.decode_assists) { Some(c.insn_bytes) } else { None }
+        if c.insn_len > 0 && c.insn_len <= 15 && kenv::x86::caps().map_or(false, |c| c.decode_assists) { Some(c.insn_bytes) } else { None }
     };
     let n = st.vmcb().control.insn_len as usize;
     let mut em = match emul::fetch_decode(&mut mem, &cfg, &regs, assist.as_ref().map(|a| &a[..n.min(15)])) {
@@ -580,7 +580,7 @@ fn emulate(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -> Fl
 /// Kick: wake a blocked vCPU, or knock a running one out of the guest (IPI vector 0xFC).
 pub fn kick(v: &Arc<Vcpu>) {
     v.req.fetch_or(1, Ordering::SeqCst);
-    if v.in_guest.load(Ordering::SeqCst) { svm::kick(v.guest_cpu.load(Ordering::Relaxed)); }
-    sched::wake_poll_tagged(v.wait_tag);
+    if v.in_guest.load(Ordering::SeqCst) { kenv::x86::kick(v.guest_cpu.load(Ordering::Relaxed)); }
+    kenv::wake_poll_tagged(v.wait_tag);
 }
-pub fn kick_cpu(cpu: usize) { svm::kick(cpu); }
+pub fn kick_cpu(cpu: usize) { kenv::x86::kick(cpu); }
