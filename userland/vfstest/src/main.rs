@@ -869,6 +869,7 @@ unsafe fn test_proc_diskstats() -> bool {
     // summed write sectors (field 7 after the name; whole disks include their
     // partitions, so only whole-disk-and-partition sums are compared as a total).
     let before = diskstats_wsectors();
+    let b_cols = diskstats_cols();
     let mut pb = [0u8; 96];
     let path = mkpath(&mut pb, b"/home/.vfstest/dstat", b"");
     unlink(path);
@@ -881,7 +882,33 @@ unsafe fn test_proc_diskstats() -> bool {
     syscall1(leandros_libc::syscall::nr::SYNC, 0);
     unlink(path);
     let after = diskstats_wsectors();
+    let a_cols = diskstats_cols();
+    // Counter columns (0-based after the name): 0 reads, 3 read ms, 4 writes, 7 write ms,
+    // 9 io ms, 15 flushes. Since boot there were reads, writes, flushes and time; none went
+    // backwards across the write+sync. Discards (11..14) stay 0: the block layer has no
+    // discard path, and merges (1, 5) stay 0: it never merges.
+    for c in [0usize, 4, 15] { if a_cols[c] == 0 { ok = false; } }
+    if a_cols[3] == 0 && a_cols[7] == 0 { ok = false; }
+    if a_cols[9] == 0 { ok = false; }
+    for c in [0usize, 2, 3, 4, 6, 7, 9, 10, 15, 16] { if a_cols[c] < b_cols[c] { ok = false; } }
+    if a_cols[4] <= b_cols[4] { ok = false; }
     report(name, ok && after > before)
+}
+
+/// Per-column sums of the 17 counters over every /proc/diskstats line.
+unsafe fn diskstats_cols() -> [u64; 17] {
+    let dn = read_proc(b"/proc/diskstats\0", core::ptr::addr_of_mut!(DS_BUF) as *mut u8, 4096);
+    let stats = core::slice::from_raw_parts(core::ptr::addr_of!(DS_BUF) as *const u8, dn);
+    let mut t = [0u64; 17];
+    for sl in stats.split(|&c| c == b'\n') {
+        let g = sl.split(|&c| c == b' ').filter(|x| !x.is_empty()).skip(3);
+        for (i, v) in g.take(17).enumerate() {
+            let mut n = 0u64;
+            for &d in v { if d.is_ascii_digit() { n = n * 10 + (d - b'0') as u64; } }
+            t[i] += n;
+        }
+    }
+    t
 }
 
 /// Sum of the "sectors written" column (7th counter) over /proc/diskstats.
