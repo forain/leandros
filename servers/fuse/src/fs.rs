@@ -456,7 +456,7 @@ impl InodeOps for FuseFs {
                 // The handle belongs to this open: returned directly, never parked by node id.
                 self.st.lock().handles.entry((e.ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid, dir: false, noop: false, oflags: fl, wr: flags & O_ACCMODE != 0, since: self.pc.maps.get(e.ino).err.sample() });
                 if fl & 3 == 0 { self.pc_drop_all(e.ino); }
-                Ok((e, Some((Fh(fh), open_flags(fl)))))
+                Ok((e, Some((Fh(fh), open_flags(fl, self.init().flags2 & px::F2_DIRECT_IO_ALLOW_MMAP != 0)))))
             }
             Err(e) if e == ENOSYS => {
                 self.st.lock().no_create = true;
@@ -581,7 +581,7 @@ impl FuseFs {
         // written first); an atomic O_TRUNC open leaves an empty file.
         if !isdir && !noop && fl & 3 == 0 { self.pc_drop_all(ino); }
         if !isdir && flags & O_TRUNC != 0 && self.init().flags & F_ATOMIC_O_TRUNC != 0 { self.pc_truncated(ino, 0); }
-        Ok((Fh(fh), open_flags(fl)))
+        Ok((Fh(fh), open_flags(fl, self.init().flags2 & px::F2_DIRECT_IO_ALLOW_MMAP != 0)))
     }
 
     fn do_release(&self, ino: Ino, fh: Fh, _cx: &Cx) {
@@ -643,9 +643,9 @@ impl FuseFs {
     }
 }
 
-fn open_flags(fl: u32) -> OpenFlags {
+fn open_flags(fl: u32, dio_mmap: bool) -> OpenFlags {
     let mut f = 0;
-    if fl & 1 != 0 { f |= OpenFlags::DIRECT_IO; }
+    if fl & 1 != 0 { f |= OpenFlags::DIRECT_IO; if dio_mmap { f |= OpenFlags::DIO_MMAP; } }
     if fl & 2 != 0 { f |= OpenFlags::KEEP_CACHE; }
     if fl & 4 != 0 { f |= OpenFlags::NONSEEKABLE; }
     OpenFlags(f)
@@ -754,6 +754,11 @@ impl FileOps for FuseFs {
         self.known(ino)?;
         let len = len.min(1 << 20);
         if let Some(r) = self.cached_read(ino, fh, off, dst, len, cx) { return r; }
+        // A DIRECT_IO read of a file that may be shared-mapped sees the mapping's stores (Linux:
+        // filemap_write_and_wait_range before a direct read).
+        if self.init().flags2 & px::F2_DIRECT_IO_ALLOW_MMAP != 0 && self.hd_of(ino, fh).map_or(false, |h| h.oflags & 1 != 0) {
+            self.flush_inode(ino, None)?;
+        }
         let cr = Self::cr(cx);
         let mut done = 0usize;
         while done < len {
@@ -766,6 +771,11 @@ impl FileOps for FuseFs {
             if r.len() < n { break; }
         }
         Ok(done)
+    }
+    fn read_fault(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
+        self.known(ino)?;
+        if let Some(r) = self.cached_read_x(ino, fh, off, dst, len.min(1 << 20), cx, true) { return r; }
+        self.read_file(ino, fh, off, dst, len, cx)
     }
     fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
         self.known(ino)?;

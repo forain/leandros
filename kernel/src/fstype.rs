@@ -307,7 +307,13 @@ impl fscore::fast::FastFs for ServeFast {
         match fscore::serve::get(port) { Some(sv) => sv.read_at(ino, pos, dst, len), None => -9 }
     }
     fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
-        if self.remote { return Self::remote_pread(port, file_id, dst, len, pos, sched::current_pid() as u32); }
+        if self.remote {
+            // A mapping's page fault (FUSE module, =m): a DIRECT_IO file still fills the page cache (read_fault).
+            let Some(sv) = fscore::serve::get(port) else { return -9 };
+            let Some((ino, false, fh, ..)) = sv.file_info(file_id) else { return -9 };
+            let cx = Self::remote_cx(sched::current_pid() as u32);
+            return match sv.fs.read_fault(fscore::Ino(ino), fh, pos, dst, len, &cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize };
+        }
         Self::read_fid(port, file_id, dst, len, pos, sched::current_pid() as u32)
     }
     fn can_map(&self) -> bool { self.map }
@@ -322,6 +328,13 @@ impl fscore::fast::FastFs for ServeFast {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
         match sv.file_info(file_id) {
             Some((ino, false, fh, ..)) => match sv.fs.fsync(fscore::Ino(ino), fh, datasync) { Ok(()) => 0, Err(e) => e.neg() as isize },
+            _ => -9,
+        }
+    }
+    fn flush_file(&self, port: u32, file_id: u64) -> isize {
+        let Some(sv) = fscore::serve::get(port) else { return -9 };
+        match sv.file_info(file_id) {
+            Some((ino, false, fh, ..)) => match sv.fs.flush(fscore::Ino(ino), fh) { Ok(()) => 0, Err(e) => e.neg() as isize },
             _ => -9,
         }
     }

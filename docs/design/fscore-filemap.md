@@ -96,9 +96,10 @@ hole punch) now also unmap the invalidated pages from every mapping of the file 
 file has registry users and the context can sleep): a mapping must not keep a frame the cache dropped, or two mappers would
 diverge. A private mapping keeps the pages it already copied. ftruncate zaps through the registry (SIGBUS past EOF) as for f2fs.
 
-Open flags: a `FOPEN_DIRECT_IO` file is `ENODEV` for `MAP_SHARED` (Linux: only with `FUSE_DIRECT_IO_ALLOW_MMAP`, which INIT
-does not negotiate: flags2 / INIT_EXT are not offered) and a `MAP_PRIVATE` map of it stays the eager copy (its reads bypass the
-cache). `keep_cache`: an open without it drops the cached pages first (dirty ones written), which now also unmaps them, so the
+Open flags: a `FOPEN_DIRECT_IO` file is `ENODEV` for `MAP_SHARED` (Linux: only with `FUSE_DIRECT_IO_ALLOW_MMAP`; INIT offers INIT_EXT + flags2, and when the daemon accepts it
+`OpenFlags::DIO_MMAP` is set on such files and they map through the page cache like any other) and a `MAP_PRIVATE` map of a
+DIRECT_IO file without it stays the eager copy (its reads bypass the cache). msync(MS_ASYNC) writes the dirty mapped pages back
+(`fast::flush_file`, no FUSE_FSYNC). `keep_cache`: an open without it drops the cached pages first (dirty ones written), which now also unmaps them, so the
 second opener sees the first mapper's stores. Executables on FUSE are still not demand-paged (`can_exec` false).
 
 Read-only descriptors (every file system): a `MAP_SHARED` mapping of a descriptor opened `O_RDONLY` carries
