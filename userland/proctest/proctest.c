@@ -76,6 +76,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mount.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -2079,6 +2080,53 @@ static void syscall_wchan_gate(void) {
     pass(n);
 }
 
+/* procsyn10b: mountinfo captured at open names the target's mount namespace; once that namespace is gone (and its slot reused by
+ * another one) the open file must read empty, never the host's table or the new namespace's mounts. */
+static void mountinfo_dead_ns(void) {
+    const char *n = "mountinfo_dead_ns";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int rdy[2], go[2];
+    if (pipe(rdy) || pipe(go)) { fail(n, "pipe"); return; }
+    pid_t c1 = fork();
+    if (c1 == 0) {
+        char b;
+        if (unshare(CLONE_NEWNS)) _exit(10);
+        (void)write(rdy[1], "x", 1);
+        (void)read(go[0], &b, 1);
+        _exit(0);
+    }
+    char b; (void)read(rdy[0], &b, 1);
+    char p[64]; snprintf(p, sizeof p, "/proc/%d/mountinfo", (int)c1);
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) { fail(n, "open %s: %s", p, strerror(errno)); (void)write(go[1], "x", 1); waitpid(c1, NULL, 0); return; }
+    (void)write(go[1], "x", 1);
+    waitpid(c1, NULL, 0);
+    /* another namespace with a recognisable mount takes the freed slot */
+    int rdy2[2], go2[2];
+    if (pipe(rdy2) || pipe(go2)) { fail(n, "pipe2"); close(fd); return; }
+    pid_t c2 = fork();
+    if (c2 == 0) {
+        char x;
+        if (unshare(CLONE_NEWNS)) _exit(10);
+        mkdir("/tmp/psm_unique_dir", 0755);
+        if (mount("tmpfs", "/tmp/psm_unique_dir", "tmpfs", 0, "")) _exit(11);
+        (void)write(rdy2[1], "x", 1);
+        (void)read(go2[0], &x, 1);
+        _exit(0);
+    }
+    (void)read(rdy2[0], &b, 1);
+    static char buf[65536];
+    ssize_t r = pread(fd, buf, sizeof buf - 1, 0);
+    if (r < 0) r = 0;
+    buf[r] = 0;
+    int bad = strstr(buf, "psm_unique_dir") != NULL;
+    (void)write(go2[1], "x", 1);
+    waitpid(c2, NULL, 0);
+    close(fd);
+    if (bad) { fail(n, "dead namespace's file shows another namespace's mounts"); return; }
+    pass(n);
+}
+
 static void environ_after_exec(void) {
     const char *n = "environ_after_exec";
     int sync[2], pv[2];
@@ -2455,6 +2503,7 @@ int main(int argc, char **argv) {
     environ_fdpass();
     maps_other_uid();
     syscall_wchan_gate();
+    mountinfo_dead_ns();
     environ_after_exec();
     self_fork_dirfd();
     openat2_self_nosymlinks();

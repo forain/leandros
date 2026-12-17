@@ -3125,19 +3125,26 @@ fn proc_limits_text(pid: u32, out: &mut alloc::vec::Vec<u8>) {
     out.extend_from_slice(s.as_bytes());
 }
 
-/// Open-time capture for `mountinfo` / `mounts` of `/proc/<vname>[/task/<tname>]`: the target's mount namespace (+1, never 0).
-/// No permission gate (Linux `mounts_open_common` has none beyond the task existing).
+/// Open-time capture for `mountinfo` / `mounts` of `/proc/<vname>[/task/<tname>]`: the target's mount namespace and its slot
+/// generation (`1 | ns << 16 | gen << 32`, never 0). No permission gate (Linux `mounts_open_common` has none beyond the task existing).
 pub fn proc_mnt_open(vname: &[u8], tname: Option<&[u8]>) -> Result<u64, i32> {
     let t = proc_family_tid(vname, tname).ok_or(-2)?;
-    Ok(sched::ns::mntns_of(t) as u64 + 1)
+    let ns = sched::ns::mntns_of(t);
+    let gen = if ns != 0 { sched::ns::mntns_gen(ns) } else { 0 };
+    Ok(1 | (ns as u64) << 16 | (gen as u64) << 32)
 }
 
-/// Text of `mountinfo` (`info`) or `mounts` for the namespace token `tok` of [`proc_mnt_open`].
+/// Text of `mountinfo` (`info`) or `mounts` for the token of [`proc_mnt_open`]. A namespace that died since the open (slot
+/// generation moved, possibly reused by another container's) reads empty, never the host's or another namespace's table.
 pub fn proc_mnt_show(info: bool, tok: u64, out: &mut alloc::vec::Vec<u8>) {
-    let ns = tok.wrapping_sub(1) as sched::ns::NsId;
+    let ns = ((tok >> 16) & 0xffff) as sched::ns::NsId;
     if ns != 0 {
+        if sched::ns::mntns_gen(ns) != (tok >> 32) as u32 { return; }
         // A mount namespace's table is not bounded by the 2 KiB scratch buffer.
-        if let Some(v) = mnt::render_tree(ns, info) { out.extend_from_slice(&v); return; }
+        if let Some(v) = mnt::render_tree(ns, info) {
+            if sched::ns::mntns_gen(ns) == (tok >> 32) as u32 { out.extend_from_slice(&v); }
+        }
+        return;
     }
     let mut buf = [0u8; TMP_BUF_SIZE];
     let n = gen_mount_view(0, info, &mut buf);
