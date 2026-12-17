@@ -783,6 +783,7 @@ pub(crate) fn ns_note(ms: &mut MountState, ino: u32, created: bool) {
 /// Clear `nid`'s NAT entry (the node is gone) and queue the id for reuse.
 pub(crate) fn node_freed(ms: &mut MountState, nid: u32) {
     if nid == 0 || nid <= ms.sb.root_ino { return; }
+    crate::fsimpl::forget_map(ms.port, nid);
     if lx_enabled() {
         // M4: remember whose node this was (footer ino) before the NAT entry goes.
         let a = nat_lookup(ms, nid);
