@@ -25,11 +25,16 @@ macro_rules! clip {
 }
 /// `hevc.test=all` runs the first three; `stress` the 1080p/2160p x265 clips (ctb 16/32/64, one
 /// high-bitrate); `full` both; or a clip name.
+/// The stress clips (3.3 MiB) are only embedded with the `rpi-hevc-stress` feature (on for CONFIG_RPI_HEVC=y,
+/// off in the loadable module).
+#[cfg(feature = "rpi-hevc-stress")]
 const CLIPS: [Clip; 9] = [
     clip!("intra"), clip!("ipp"), clip!("bpyr"),
     clip!(stress "s1080c64"), clip!(stress "s1080c32"), clip!(stress "s1080c16"), clip!(stress "s1080hi"),
     clip!(stress "s2160c64"), clip!(stress "s2160c32"),
 ];
+#[cfg(not(feature = "rpi-hevc-stress"))]
+const CLIPS: [Clip; 3] = [clip!("intra"), clip!("ipp"), clip!("bpyr")];
 
 pub fn adler32(parts: &[&[u8]]) -> u32 {
     let (mut a, mut b) = (0u32, 0u32); // FFmpeg av_adler32_update(0, ..)
@@ -305,6 +310,11 @@ fn run_clip(core: &Core, serror: SerrorCheck, clip: &Clip) -> (usize, usize) {
 pub fn run(which: &str, serror: SerrorCheck) {
     let Some(core) = Core::map() else { serial_debug("[hevc] test: map failed\n"); return };
     core.reset_irq();
+    #[cfg(not(feature = "rpi-hevc-stress"))]
+    if matches!(which, "stress" | "full") {
+        serial_debug("[hevc] test: stress clips not built in\n");
+        if which == "stress" { return; }
+    }
     for clip in CLIPS.iter() {
         let sel = match which { "all" | "1" => !clip.stress, "stress" => clip.stress, "full" => true, n => n == clip.name };
         if !sel { continue; }
