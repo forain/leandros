@@ -2938,7 +2938,8 @@ fn proc_root_legacy_at(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'st
 }
 
 /// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry).
-pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup"];
+pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup",
+    b"cmdline", b"limits", b"cgroup", b"mountinfo", b"mounts", b"wchan", b"syscall"];
 /// Of those, the ones behind an open-time `proc_ptrace_gate` (token = the target's address space).
 pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup"];
 fn proc_moved_file(f: &[u8]) -> bool { PROC_PID_SYNTH_FILES.contains(&f) }
@@ -3072,8 +3073,26 @@ pub fn proc_family_fresh(vname: &[u8], tname: Option<&[u8]>, tok: u64, uid: u32,
 pub fn proc_family_live(vname: &[u8], tname: Option<&[u8]>) -> bool { proc_family_tid(vname, tname).is_some() }
 
 /// Text of `/proc/<vname>[/task/<tname>]/<file>` (a [`PROC_PID_SYNTH_FILES`] name) appended to `out`; empty when the task is gone.
-pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, out: &mut alloc::vec::Vec<u8>) {
+pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, reader: u32, out: &mut alloc::vec::Vec<u8>) {
     let Some(tpid) = proc_family_tid(vname, tname) else { return };
+    match file {
+        // Same generator as the legacy arm (`gen_proc_args`).
+        b"cmdline" => { proc_args_text(tpid, false, out); return; }
+        b"limits" => { proc_limits_text(tpid, out); return; }
+        // Paths relative to the READER's cgroup namespace root (Linux proc_cgroup_show).
+        b"cgroup" => { out.extend_from_slice(&cgroupfs::proc_cgroup(tpid, reader)); return; }
+        // Linux proc_pid_wchan: "0" unless ptrace_may_access(READ_FSCREDS), checked at show.
+        b"wchan" => {
+            let t = if sched::cred::ptrace_read_check(reader, tpid) == 0 { sched::proc_wchan(tpid).unwrap_or("0") } else { "0" };
+            out.extend_from_slice(t.as_bytes()); return;
+        }
+        // Linux proc_pid_syscall (lock_trace): the access check is at show.
+        b"syscall" => {
+            if sched::cred::ptrace_read_check(reader, tpid) == 0 { if let Some(t) = sched::proc_syscall(tpid) { out.extend_from_slice(t.as_bytes()); } }
+            return;
+        }
+        _ => {}
+    }
     // The path only selects the file inside the generator: built on the stack (a pid is at most 9 digits).
     let mut path = [0u8; 80];
     let mut l = 0;
@@ -3083,6 +3102,46 @@ pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, out: &mut 
     }
     let mut buf = [0u8; TMP_BUF_SIZE];
     if let Some(n) = gen_proc_self_content(tpid, &path[..l], &mut buf) { out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]); }
+}
+
+/// Linux `/proc/<pid>/limits` text of `pid`'s thread group.
+fn proc_limits_text(pid: u32, out: &mut alloc::vec::Vec<u8>) {
+    use core::fmt::Write;
+    const ROWS: [(&str, &str); 16] = [("Max cpu time", "seconds"), ("Max file size", "bytes"), ("Max data size", "bytes"), ("Max stack size", "bytes"),
+        ("Max core file size", "bytes"), ("Max resident set", "bytes"), ("Max processes", "processes"), ("Max open files", "files"),
+        ("Max locked memory", "bytes"), ("Max address space", "bytes"), ("Max file locks", "locks"), ("Max pending signals", "signals"),
+        ("Max msgqueue size", "bytes"), ("Max nice priority", ""), ("Max realtime priority", ""), ("Max realtime timeout", "us")];
+    let Some(l) = sched::cred::rlimits_of(pid) else { return };
+    let mut s = alloc::string::String::new();
+    let _ = writeln!(s, "{:<25} {:<20} {:<20} {:<10}", "Limit", "Soft Limit", "Hard Limit", "Units");
+    for (i, (n, u)) in ROWS.iter().enumerate() {
+        let _ = write!(s, "{:<25} ", n);
+        for k in 0..2 {
+            let v = l[i][k];
+            let _ = if v == u64::MAX { write!(s, "{:<20} ", "unlimited") } else { write!(s, "{:<20} ", v) };
+        }
+        let _ = writeln!(s, "{:<10}", u);
+    }
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// Open-time capture for `mountinfo` / `mounts` of `/proc/<vname>[/task/<tname>]`: the target's mount namespace (+1, never 0).
+/// No permission gate (Linux `mounts_open_common` has none beyond the task existing).
+pub fn proc_mnt_open(vname: &[u8], tname: Option<&[u8]>) -> Result<u64, i32> {
+    let t = proc_family_tid(vname, tname).ok_or(-2)?;
+    Ok(sched::ns::mntns_of(t) as u64 + 1)
+}
+
+/// Text of `mountinfo` (`info`) or `mounts` for the namespace token `tok` of [`proc_mnt_open`].
+pub fn proc_mnt_show(info: bool, tok: u64, out: &mut alloc::vec::Vec<u8>) {
+    let ns = tok.wrapping_sub(1) as sched::ns::NsId;
+    if ns != 0 {
+        // A mount namespace's table is not bounded by the 2 KiB scratch buffer.
+        if let Some(v) = mnt::render_tree(ns, info) { out.extend_from_slice(&v); return; }
+    }
+    let mut buf = [0u8; TMP_BUF_SIZE];
+    let n = gen_mount_view(0, info, &mut buf);
+    out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]);
 }
 
 /// Open-time gate of a [`PROC_PID_GATED_FILES`] file of `/proc/<vname>[/task/<tname>]` for `caller`: the token of
@@ -9921,7 +9980,7 @@ fn proc_stat_kind(path: &[u8]) -> Option<Option<(bool, u32, &[u8])>> {
 /// in [`PROC_PID_SYNTH_FILES`] (or `task`) are served by the synth tree, the rest are placeholders there.
 pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
     (b"fd", 4, 0o500, true), (b"fdinfo", 4, 0o500, true), (b"ns", 4, 0o511, true), (b"task", 4, 0o555, false),
-    (b"environ", 8, 0o400, true), (b"status", 8, 0o444, true), (b"cmdline", 8, 0o444, true), (b"comm", 8, 0o644, true),
+    (b"environ", 8, 0o400, true), (b"status", 8, 0o444, true), (b"cmdline", 8, 0o444, true), (b"limits", 8, 0o444, true), (b"comm", 8, 0o644, true),
     (b"stat", 8, 0o444, true), (b"statm", 8, 0o444, true), (b"maps", 8, 0o444, true), (b"smaps", 8, 0o444, true),
     (b"smaps_rollup", 8, 0o444, true), (b"mountinfo", 8, 0o444, true), (b"mounts", 8, 0o444, true), (b"cgroup", 8, 0o444, true),
     (b"wchan", 8, 0o444, true), (b"syscall", 8, 0o400, true), (b"uid_map", 8, 0o644, true), (b"gid_map", 8, 0o644, true),

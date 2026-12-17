@@ -296,6 +296,13 @@ fn same_owner(c: &Caller, t: &Task) -> bool {
     c.euid == t.uid || c.euid == t.euid || cap_over(c, t, CAP_SYS_NICE)
 }
 
+/// All `[soft, hard]` limits of the process (thread) `pid` (the thread group leader's), for `/proc/<pid>/limits`.
+pub fn rlimits_of(pid: Pid) -> Option<[[u64; 2]; task::RLIM_NLIMITS]> {
+    let rq = RUN_QUEUE.lock();
+    let tgid = rq.find_pid(pid)?.tgid;
+    rq.find_pid(tgid).map(|l| l.rlimits)
+}
+
 fn leader_rlimit(rq: &runqueue::RunQueue, tgid: Pid, res: usize) -> u64 {
     rq.find_pid(tgid).map(|l| l.rlimits[res][0]).unwrap_or(task::RLIM_INFINITY)
 }

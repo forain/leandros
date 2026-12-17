@@ -107,6 +107,17 @@ impl fscore::synth::DirProvider for PidProv {
         let tn = self.tname.as_deref();
         if !vfs_server::proc_family_live(&self.vname, tn) { return None; }
         let (v, t) = (self.vname.clone(), self.tname.clone());
+        if file == b"mountinfo" || file == b"mounts" {
+            // The target's mount namespace is captured at open (token); reads format that namespace.
+            let info = file == b"mountinfo";
+            let show: ShowTok = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| { vfs_server::proc_mnt_show(info, tok, o); });
+            let gate: Gate = Arc::new(move |a, _cx: &fscore::types::Cx| match a {
+                fscore::types::Access::Open(_) => vfs_server::proc_mnt_open(&v, t.as_deref()).map_err(errno),
+                _ => Ok(0),
+            });
+            let (u, g) = vfs_server::proc_pid_owner(&self.vname, tn);
+            return Some(Spec::attr_tok(show).gated(gate).with_mode(0o444).owned(u, g));
+        }
         if vfs_server::PROC_PID_GATED_FILES.contains(&file) {
             // environ, maps, smaps, smaps_rollup: `ptrace_may_access(READ_FSCREDS)` decided once at open; the handle keeps the
             // token (the target's address space) for every read.
@@ -118,7 +129,7 @@ impl fscore::synth::DirProvider for PidProv {
             let (u, g) = vfs_server::proc_pid_owner(&self.vname, tn);
             return Some(Spec::attr_tok(show).gated(gate).with_mode(if file == b"environ" { 0o400 } else { 0o444 }).owned(u, g));
         }
-        let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx| { vfs_server::proc_pid_show(file, &v, t.as_deref(), o); });
+        let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_pid_show(file, &v, t.as_deref(), cx.pid, o); });
         let (u, g) = vfs_server::proc_pid_owner(&self.vname, tn);
         let mut sp = if file == b"comm" {
             let (v, t) = (self.vname.clone(), self.tname.clone());
@@ -126,6 +137,7 @@ impl fscore::synth::DirProvider for PidProv {
             Spec::attr_cx_rw(show, store)
         } else { Spec::attr_cx(show) };
         if let fscore::synth::Kind::AttrCx { size, .. } = &mut sp.kind { *size = 0; }
+        if file == b"syscall" { sp.mode = 0o400; }
         Some(sp.owned(u, g))
     }
     fn entry(&self, idx: usize) -> Option<(alloc::vec::Vec<u8>, Spec)> {
