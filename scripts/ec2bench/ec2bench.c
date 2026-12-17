@@ -712,8 +712,8 @@ static void *fs_worker(void *x) {
             else {
                 snprintf(f, sizeof f, "%s/c%u", w->p, n & 63);
                 int fd = open(f, O_CREAT | O_WRONLY | O_TRUNC, 0644);
-                if (fd < 0) w->err = errno; else close(fd);
-                if (unlink(f)) w->err = errno;
+                if (fd < 0) w->err = errno + 1000; else close(fd);
+                if (unlink(f)) w->err = errno + 2000;
             }
             w->ops++;
         }
