@@ -261,3 +261,56 @@ fn seed_fill_dropped_after_unlink() {
     sv.seed_fill(&h, root.0, b"w", &e, seq); // the stale listing arrives
     for _ in 0..3 { assert!(matches!(walk("/w"), Err(Wr::E(en)) if en == ENOENT), "stale listing re-cached an unlinked name"); }
 }
+
+/// A create whose seed loses the race against an unrelated invalidation must still retire the stale negative
+/// dentry an earlier lookup left for the name (ostree "opendir staging-N: ENOENT").
+#[test]
+fn lost_create_seed_retires_stale_negative() {
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let root = fs.root();
+    let sv = Serve::new(fs.clone(), "/");
+    let h = FakeHost::new("");
+    let walk = |p: &str| sv.walk(&h, p.as_bytes(), p.as_bytes(), true, &xattr::Cred::ROOT, &cx).map(|n| n.ino);
+    assert!(walk("/s").is_err()); // caches a negative dentry
+    let sq = sv.__test_inval_seq();
+    let e = fs.create(root, b"s", NewNode::Reg, 0o644, &cx).unwrap();
+    sv.drop_inode(root.0);
+    sv.drop_inode(12345); // unrelated concurrent invalidation
+    sv.seed_at(&h, root.0, b"s", &e, sq + 1);
+    assert!(matches!(walk("/s"), Ok(i) if i == e.ino.0), "stale negative dentry survived a lost seed");
+}
+
+/// N parallel creates in one directory after negative lookups: no ENOENT for any created name, and lost seeds do not
+/// cascade (retiring does not move inval_seq).
+#[test]
+fn parallel_creates_never_enoent() {
+    let fs = RamFs::new();
+    let root = fs.root();
+    let sv = std::sync::Arc::new(Serve::new(fs.clone(), "/"));
+    let names: Vec<String> = (0..64).map(|i| format!("n{i}")).collect();
+    {
+        let h = FakeHost::new("");
+        let cx = Cx::root();
+        for n in &names { let p = format!("/{n}"); assert!(sv.walk(&h, p.as_bytes(), p.as_bytes(), true, &xattr::Cred::ROOT, &cx).is_err()); }
+    }
+    let mut th = vec![];
+    for t in 0..4 {
+        let (fs, sv, names) = (fs.clone(), sv.clone(), names.clone());
+        th.push(std::thread::spawn(move || {
+            let (h, cx) = (FakeHost::new(""), Cx::root());
+            for n in names.iter().skip(t).step_by(4) {
+                let sq = sv.__test_inval_seq();
+                let e = fs.create(root, n.as_bytes(), NewNode::Reg, 0o644, &cx).unwrap();
+                sv.drop_inode(root.0);
+                sv.seed_at(&h, root.0, n.as_bytes(), &e, sq + 1);
+                let p = format!("/{n}");
+                let r = sv.walk(&h, p.as_bytes(), p.as_bytes(), true, &xattr::Cred::ROOT, &cx).map(|x| x.ino);
+                assert!(matches!(r, Ok(i) if i == e.ino.0), "ENOENT/stale for {n}");
+            }
+        }));
+    }
+    for t in th { t.join().unwrap(); }
+    // inval_seq moved only by the creators' own drop_inode calls (one each): retiring added nothing.
+    assert_eq!(sv.__test_inval_seq(), 64);
+}

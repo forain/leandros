@@ -423,6 +423,17 @@ impl Serve {
     /// A legacy (not yet migrated) message may have changed the namespace: all entries miss.
     pub fn bump_ns_gen(&self) { self.ns_gen.fetch_add(1, SeqCst); self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst); }
 
+    /// Drop the dentry `(parent, name)` WITHOUT moving `inval_seq`: a mutator whose seed lost the race retires what
+    /// the name held. Racing fills already see the mutator's own `drop_inode` bump, and not bumping the global counter
+    /// keeps parallel creates from making each other's seeds (and fills) fail in a cascade.
+    fn retire_entry(&self, parent: u64, name: &[u8]) {
+        self.cgen.fetch_add(1, SeqCst);
+        let g = &self.ngen[fnv(parent, name) % GSH];
+        g.fetch_add(1, SeqCst);
+        self.dc[fnv(parent, name) % DBUCKETS].lock().v.retain(|e| !(e.parent == parent && &*e.name == name));
+        g.fetch_add(1, SeqCst);
+        self.cgen.fetch_add(1, SeqCst);
+    }
     /// Remote invalidation: drop the dentry `(parent, name)`.
     pub fn inval_entry(&self, parent: u64, name: &[u8]) {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
@@ -562,7 +573,12 @@ impl Serve {
         {
             let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
             if let Some((q, now, keep)) = seq {
-                if self.inval_seq.load(SeqCst) != q { return; }
+                if self.inval_seq.load(SeqCst) != q {
+                    // A mutator's seed that lost the race must still retire whatever the name held (a negative
+                    // dentry from before the create): dropping the seed alone would leave it stale forever.
+                    if !keep { b.v.retain(|x| !(x.parent == parent && &*x.name == name)); }
+                    return;
+                }
                 if keep && b.v.iter().any(|x| x.parent == parent && &*x.name == name && x.epoch == epoch && (x.expires == TTL_FOREVER || now < x.expires)) { return; }
             }
             b.put(e, |x| x.parent == parent && &*x.name == name);
@@ -1072,7 +1088,10 @@ impl Serve {
     }
     fn seed_gated(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, expected: u64, keep: bool) {
         let ep = self.epoch();
-        if self.inval_seq.load(SeqCst) != expected { return; }
+        if self.inval_seq.load(SeqCst) != expected {
+            if !keep { self.retire_entry(dir, name); }
+            return;
+        }
         let now = if keep { host.now_ns() } else { 0 };
         // On an ACL-capable filesystem the entry carries no ACL: do not cache the inode view as
         // "no ACL" (the next iview loads it).
