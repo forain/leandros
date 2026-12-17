@@ -755,7 +755,7 @@ static void hardening_suite(void) {
              * visible under /oldroot: the mount must land on the path the fd was opened by. */
             static char mib[32768];
             char fp[64], l[64], b[256];
-            /* devtmpfs.memfs=1: the old root's /dev/stdin is a real symlink to begin with. */
+            /* the old root's /dev/stdin is a real symlink to begin with. */
             struct stat sb0; int stdin_was_lnk = lstat("/oldroot/dev/stdin", &sb0) == 0 && S_ISLNK(sb0.st_mode);
             int fd = open("/newroot/dev", O_PATH | O_CLOEXEC);
             if (fd < 0) _exit(100);

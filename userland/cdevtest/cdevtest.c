@@ -103,16 +103,8 @@ static void cdev_many(void) {
     printf("cdevtest: cdev_many done (%d listed)\n", listed);
 }
 
-static int knob_on(void) {
-    char b[4096] = {0}; int f = open("/proc/cmdline", O_RDONLY);
-    if (f < 0) return 0;
-    int n = read(f, b, sizeof b - 1); close(f);
-    return n > 0 && !strstr(b, "devtmpfs.memfs=0") && !strstr(b, "devtmpfs.memfs=off");
-}
-
-/* S2 (devtmpfs.memfs=1): /dev is a memfs instance, nodes are ordinary inodes. */
+/* /dev is a memfs instance, nodes are ordinary inodes. */
 static void devtmpfs_memfs(void) {
-    if (!knob_on()) { printf("cdevtest: devtmpfs_memfs skipped (devtmpfs.memfs=0)\n"); return; }
     struct stat st, a, b; char buf[64];
     /* dev_mounts_line */
     FILE *m = fopen("/proc/mounts", "r"); int seen = 0;
@@ -163,7 +155,7 @@ static int selfctl(const char *cmd) {
 }
 
 static void devtmpfs_dynamic(void) {
-    if (!knob_on() || !has_selftest()) { printf("cdevtest: devtmpfs_dynamic skipped (needs devtmpfs.memfs=1 + cdev.selftest=1)\n"); return; }
+    if (!has_selftest()) { printf("cdevtest: devtmpfs_dynamic skipped (needs cdev.selftest=1)\n"); return; }
     struct stat st;
     /* dev_hotplug_settle: the node is there the moment the registration returns (not ENOENT on open) */
     CHECK(selfctl("+/dev/cdevdyn0 200") == 0);
@@ -257,13 +249,31 @@ static int user_open(const char *p, int fl, unsigned uid, unsigned gid, const gi
 static void open_cache_cases(void) {
     struct stat st;
     /* dev_chmod_next_open: a chmod is seen by the very next open, no sleep in between */
-    if (!knob_on()) { printf("cdevtest: open_cache dev cases skipped (devtmpfs.memfs=0)\n"); }
-    else {
+    {
         CHECK(user_open("/dev/null", O_RDWR, 65534, 65534, NULL, 0, NULL) == 0);
         CHECK(chmod("/dev/null", 0600) == 0);
         CHECK(user_open("/dev/null", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
         CHECK(chmod("/dev/null", 0666) == 0);
         CHECK(user_open("/dev/null", O_RDWR, 65534, 65534, NULL, 0, NULL) == 0);
+        /* dev_node_owner: the node's own mode/uid/gid decide the open (chmod/chown on /dev take effect) */
+        CHECK(mknod("/dev/cdevtest-own", S_IFCHR | 0600, makedev(1, 3)) == 0);
+        CHECK(chmod("/dev/cdevtest-own", 0600) == 0);
+        CHECK(user_open("/dev/cdevtest-own", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
+        CHECK(chown("/dev/cdevtest-own", 65534, 65534) == 0);
+        CHECK(user_open("/dev/cdevtest-own", O_RDWR, 65534, 65534, NULL, 0, NULL) == 0);
+        CHECK(chown("/dev/cdevtest-own", 0, 0) == 0);
+        CHECK(user_open("/dev/cdevtest-own", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
+        unlink("/dev/cdevtest-own");
+        /* dev_dyn_chmod: a registered device (evdev: root:input 0660 by default) follows chmod/chown of its node */
+        struct stat ds;
+        if (stat("/dev/input/event0", &ds) == 0) {
+            mode_t om = ds.st_mode & 07777; uid_t ou = ds.st_uid; gid_t og = ds.st_gid;
+            CHECK(chmod("/dev/input/event0", 0600) == 0);
+            CHECK(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
+            CHECK(chmod("/dev/input/event0", 0666) == 0);
+            CHECK(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL) == 0);
+            CHECK(chown("/dev/input/event0", ou, og) == 0 && chmod("/dev/input/event0", om) == 0);
+        }
         /* dev_cred_change: setgroups drops the group that grants the open (cred is never cached) */
         unlink("/dev/cdt_g");
         CHECK(mknod("/dev/cdt_g", S_IFCHR | 0660, makedev(1, 3)) == 0);

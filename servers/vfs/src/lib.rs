@@ -2621,7 +2621,7 @@ fn reg() -> &'static fscore::Registry {
         for (i, root) in TMPFS_ROOTS.iter().enumerate() {
             REG.add(root, 0, "tmpfs", Some(tmpfs_root_dev(i)), 0);
         }
-        for (p, ty) in PSEUDO_MOUNTS { if *p == b"/dev" && devtmpfs::enabled() { continue; } REG.add(p, 0, ty, None, 0); }
+        for (p, ty) in PSEUDO_MOUNTS { if *p == b"/dev" { continue; } REG.add(p, 0, ty, None, 0); }
     });
     &REG
 }
@@ -5072,43 +5072,6 @@ fn pty_ino(pair: u16, is_master: bool) -> u64 {
 struct RamEntry { path: &'static [u8], data: &'static [u8] }
 
 static RAMFS: &[RamEntry] = &[
-    // /dev virtual devices (zero-length placeholder; open is intercepted above)
-    RamEntry { path: b"/dev/null",    data: b"" },
-    RamEntry { path: b"/dev/zero",    data: b"" },
-    RamEntry { path: b"/dev/full",    data: b"" },
-    RamEntry { path: b"/dev/mem",     data: b"" },
-    RamEntry { path: b"/dev/urandom", data: b"" },
-    RamEntry { path: b"/dev/random",  data: b"" },
-    RamEntry { path: b"/dev/watchdog", data: b"" },
-    RamEntry { path: b"/dev/watchdog0", data: b"" },
-    RamEntry { path: b"/dev/stdin",   data: b"" },
-    RamEntry { path: b"/dev/stdout",  data: b"" },
-    RamEntry { path: b"/dev/stderr",  data: b"" },
-    RamEntry { path: b"/dev/tty",     data: b"" },
-    // The controlling terminal under its other conventional name. `open` has
-    // always accepted it (it maps to the same console proxy as /dev/tty), but
-    // without a table entry it did not exist for `access`, `ls /dev` or the
-    // RamFS half of `stat` — and it is the path `ttyname()` now reports.
-    RamEntry { path: b"/dev/console", data: b"" },
-    // The virtual consoles. `open` is intercepted below (each maps to a
-    // `DevVt` vnode); the entries are what make `ls /dev`, `access` and
-    // `stat` agree they exist — logind/libseat shims stat /dev/tty0 before
-    // they will admit the system has VTs at all, and a missing node reads as
-    // "seatd is the only option".
-    RamEntry { path: b"/dev/tty0",    data: b"" },
-    RamEntry { path: b"/dev/tty1",    data: b"" },
-    RamEntry { path: b"/dev/tty2",    data: b"" },
-    RamEntry { path: b"/dev/tty3",    data: b"" },
-    RamEntry { path: b"/dev/tty4",    data: b"" },
-    RamEntry { path: b"/dev/tty5",    data: b"" },
-    RamEntry { path: b"/dev/tty6",    data: b"" },
-    RamEntry { path: b"/dev/fb0",     data: b"" },
-    // The pty multiplexor. `open` is intercepted (it allocates a pair); the
-    // entry is what makes `access("/dev/ptmx", W_OK)`, `stat` and `ls /dev`
-    // agree that it exists — openpty(3) and posix_openpt(3) both stat it
-    // first, and a missing node is how a terminal emulator concludes the
-    // system has no ptys at all.
-    RamEntry { path: b"/dev/ptmx",    data: b"" },
     // /etc
     RamEntry { path: b"/etc/motd",
                data: b"Welcome to Leandros!\nType 'help' for available commands.\n" },
@@ -5758,16 +5721,6 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
     let ptr = arg(msg, idx) as usize;
     let (raw, rlen) = match read_cstr_raw(ptr) { Some(r) => r, None => return Ok(()) };
     let path = strip_trailing_slash(&raw[..rlen]);
-    // devfs: a renamed/linked/removed static /dev node is addressed by its
-    // canonical name from here on (rename/unlink/link see the raw names).
-    if !matches!(msg.tag, VFS_RENAME | VFS_UNLINK | VFS_LINK) && path.starts_with(b"/dev/") && !devtmpfs::on() {
-        if let Some(c) = devfs_canon(path) {
-            *buf = c;
-            buf.push(0);
-            msg.data[idx * 8..idx * 8 + 8].copy_from_slice(&(buf.as_ptr() as u64).to_le_bytes());
-            return Ok(());
-        }
-    }
     // Mount-namespace tasks: symlinks resolve in namespace space (an absolute
     // target is anchored at the pivoted root, not at the backing volume root).
     let pid = sched::current_pid();
@@ -8444,7 +8397,7 @@ pub(crate) fn ns0_snapshot() -> Vec<mnt::Mnt> {
     if !have_root { raw.insert(0, (b"/".to_vec(), b"/".to_vec(), "rootfs", b"rootfs".to_vec(), mnt::MNT_RELATIME)); }
     for r in TMPFS_ROOTS.iter() { raw.push((r.to_vec(), r.to_vec(), "tmpfs", b"tmpfs".to_vec(), mnt::MNT_RELATIME)); }
     for (p, fs) in [(&b"/proc"[..], "proc"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts")] {
-        if p == b"/dev" && devtmpfs::enabled() { continue; }
+        if p == b"/dev" { continue; }
         raw.push((p.to_vec(), p.to_vec(), fs, fs.as_bytes().to_vec(), mnt::MNT_RELATIME));
     }
     let mut nssb: Vec<(Vec<u8>, mnt::SbId)> = Vec::new();
@@ -16764,118 +16717,11 @@ fn handle_sync() -> Message {
 // See the comment on `tmpfs_path` for why the reverse order silently routed
 // all of /tmp's mutating operations at the pivoted-root F2FS mount.
 
-// ── devfs name table ─────────────────────────────────────────────────────────
-//
-// /dev's built-in nodes (RAMFS entries directly under /dev) are static. Linux
-// devtmpfs lets root rename, hard-link and unlink them, so a small mutable
-// name table sits in front: `alias` maps a name to the static node's
-// canonical path, `gone` lists static names that were renamed away or removed.
-// `rewrite_one` swaps an aliased name for its canonical path (a removed name
-// for a path that does not exist) before any handler runs. Only host root may
-// change it (Linux: /dev is root:root 0755, no write for anyone else).
-
-struct DevfsNames { alias: Vec<(Vec<u8>, Vec<u8>)>, gone: Vec<Vec<u8>> }
-static DEVFS_NAMES: Mutex<DevfsNames> = Mutex::new(DevfsNames { alias: Vec::new(), gone: Vec::new() });
-static DEVFS_MUTATED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// `/dev/<name>` with a single component.
-fn devfs_leaf(path: &[u8]) -> bool {
-    match path.strip_prefix(b"/dev/".as_slice()) {
-        Some(r) => !r.is_empty() && !r.contains(&b'/'),
-        None => false,
-    }
-}
-
-fn devfs_static(path: &[u8]) -> bool {
-    devfs_leaf(path) && RAMFS.iter().any(|e| e.path == path)
-}
-
-/// Canonical path for `path` when the table changes its meaning: the static
-/// node an alias points at, or a never-existing path for a removed name.
-fn devfs_canon(path: &[u8]) -> Option<Vec<u8>> {
-    if !DEVFS_MUTATED.load(core::sync::atomic::Ordering::Acquire) || !devfs_leaf(path) { return None; }
-    let t = DEVFS_NAMES.lock();
-    if let Some((_, c)) = t.alias.iter().find(|(n, _)| n.as_slice() == path) { return Some(c.clone()); }
-    if t.gone.iter().any(|n| n.as_slice() == path) { return Some(b"/dev/.gone".to_vec()); }
-    None
-}
-
-/// The static node `path` currently names (None if it names nothing).
-fn devfs_target(t: &DevfsNames, path: &[u8]) -> Option<Vec<u8>> {
-    if let Some((_, c)) = t.alias.iter().find(|(n, _)| n.as_slice() == path) { return Some(c.clone()); }
-    if devfs_static(path) && !t.gone.iter().any(|n| n.as_slice() == path) { return Some(path.to_vec()); }
-    None
-}
-
-/// Drop the name `path` (alias entry, and a tombstone if it is a static name).
-fn devfs_drop(t: &mut DevfsNames, path: &[u8]) {
-    t.alias.retain(|(n, _)| n.as_slice() != path);
-    if devfs_static(path) && !t.gone.iter().any(|n| n.as_slice() == path) { t.gone.push(path.to_vec()); }
-    DEVFS_MUTATED.store(true, core::sync::atomic::Ordering::Release);
-}
-
-/// Names a devfs rename/link/unlink concerns: a single-component /dev name
-/// that is a built-in node or an alias. `None` when the path is not devfs's.
-fn devfs_owns(path: &[u8]) -> bool {
-    if devtmpfs::on() || !devfs_leaf(path) { return false; }
-    let t = DEVFS_NAMES.lock();
-    devfs_target(&t, path).is_some() || t.gone.iter().any(|n| n.as_slice() == path)
-}
-
-fn devfs_dest_ok(path: &[u8]) -> Option<i32> {
-    if !devfs_leaf(path) { return Some(-18); }                    // EXDEV: not a plain /dev name
-    if path.len() - 5 > 255 { return Some(-36); }
-    if DEVFS_DIRS.iter().any(|d| *d == path) || is_tmpfs_root(path) { return Some(-21); } // EISDIR
-    None
-}
-
-const DEVFS_DIRS: &[&[u8]] = &[b"/dev/shm", b"/dev/dri", b"/dev/input", b"/dev/pts", b"/dev/.devpts", b"/dev/mqueue"];
-
-fn devfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
-    const RENAME_NOREPLACE: usize = 1;
-    if flags & !RENAME_NOREPLACE != 0 { return err_reply(-22); }
-    if !host_root_of(pid) { return err_reply(-13); } // EACCES: /dev is root-writable only
-    if let Some(e) = devfs_dest_ok(new) { return err_reply(e); }
-    let mut t = DEVFS_NAMES.lock();
-    let target = match devfs_target(&t, old) { Some(c) => c, None => return err_reply(-2) };
-    if old == new { return ok_reply(); }
-    if flags & RENAME_NOREPLACE != 0 && devfs_target(&t, new).is_some() { return err_reply(-17); }
-    devfs_drop(&mut t, old);
-    t.alias.retain(|(n, _)| n.as_slice() != new);
-    t.alias.push((new.to_vec(), target));
-    ok_reply()
-}
-
-fn devfs_link(pid: u32, old: &[u8], new: &[u8]) -> Message {
-    if !host_root_of(pid) { return err_reply(-13); }
-    if let Some(e) = devfs_dest_ok(new) { return err_reply(e); }
-    let mut t = DEVFS_NAMES.lock();
-    let target = match devfs_target(&t, old) { Some(c) => c, None => return err_reply(-2) };
-    if devfs_target(&t, new).is_some() { return err_reply(-17); }
-    t.alias.push((new.to_vec(), target));
-    DEVFS_MUTATED.store(true, core::sync::atomic::Ordering::Release);
-    ok_reply()
-}
-
-fn devfs_unlink(pid: u32, path: &[u8]) -> Message {
-    if !host_root_of(pid) { return err_reply(-13); }
-    let mut t = DEVFS_NAMES.lock();
-    if devfs_target(&t, path).is_none() { return err_reply(-2); }
-    devfs_drop(&mut t, path);
-    ok_reply()
-}
-
 fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Message {
     mnt::name_gen_bump(); // mntiso-bindpin: bind pins re-verify after this
     let (obuf, olen) = match read_cstr_raw(old_ptr) { Some(r) => r, None => return err_reply(-14) };
     let (nbuf, nlen) = match read_cstr_raw(new_ptr) { Some(r) => r, None => return err_reply(-14) };
 
-    {
-        let (o, n) = (strip_trailing_slash(&obuf[..olen]), strip_trailing_slash(&nbuf[..nlen]));
-        if o.starts_with(b"/dev/") && n.starts_with(b"/dev/") && devfs_owns(o) {
-            return devfs_rename(pid, o, n, flags);
-        }
-    }
     match (tmpfs_path(&obuf[..olen]), tmpfs_path(&nbuf[..nlen])) {
         (Some(old), Some(new)) => tmpfs_rename(pid, old, new, flags),
         // One side in tmpfs, the other not: a real cross-filesystem move,
@@ -17073,7 +16919,6 @@ fn handle_unlink(pid: u32, path_ptr: usize) -> Message {
     if let Some(r) = bindpin_orphan_unlink(pid, strip_trailing_slash(raw)) { return r; }
 
     if cgroupfs::is_path(strip_trailing_slash(raw)) { return err_reply(-1); } // EPERM
-    if devfs_owns(strip_trailing_slash(raw)) { return devfs_unlink(pid, strip_trailing_slash(raw)); }
     if let Some(name) = mqueue::path_name(strip_trailing_slash(raw)) {
         let r = mqueue::unlink(pid, name);
         return if r < 0 { err_reply(r as i32) } else { ok_reply() };
@@ -17890,9 +17735,6 @@ fn handle_link(pid: u32, old_ptr: usize, new_ptr: usize) -> Message {
     let (obuf, olen) = match read_cstr_raw(old_ptr) { Some(r) => r, None => return err_reply(-14) };
     let (nbuf, nlen) = match read_cstr_raw(new_ptr) { Some(r) => r, None => return err_reply(-14) };
     let (oraw, nraw) = (&obuf[..olen], &nbuf[..nlen]);
-    if devfs_owns(strip_trailing_slash(oraw)) {
-        return devfs_link(pid, strip_trailing_slash(oraw), strip_trailing_slash(nraw));
-    }
 
     let (otmp, ntmp) = (tmpfs_path(oraw), tmpfs_path(nraw));
     match (otmp, ntmp) {
@@ -18891,7 +18733,6 @@ fn handle_access(pid: u32, path_ptr: usize, amode: u32, eaccess: bool) -> Messag
     // root volume: proxying answered its ENOENT, so access("/dev/dri", F_OK)
     // failed (glib g_file_test EXISTS) and flatpak never emitted its /dev/dri
     // bind for a --device=dri app. The kernel's stat-based fallback answers.
-    if raw.starts_with(b"/dev/") && !devtmpfs::on() && RAMFS_DIRS.iter().any(|&d| d == raw) { return err_reply(-38); }
     if let Some(port) = find_mount_port(raw) {
         return xattr_proxy(port, VFS_ACCESS, path_ptr as u64, amode as u64, eaccess as u64, 0, 0);
     }
