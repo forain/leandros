@@ -14,15 +14,24 @@
 //! 4. Writes inside one batch are unordered; therefore two writes whose sector ranges overlap are
 //!    never in one batch (the later one forces a `finish` first), so content is deterministic.
 //! 5. Merging joins only exactly adjacent ranges, in LBA order, and never beyond the device's
-//!    advertised `max_transfer`, so a merged request is one command-sized unit of failure.
+//!    advertised `max_transfer`, so a merged request is one command-sized unit of failure. A
+//!    single write larger than `max_transfer` is passed through unmerged and split by the driver.
 //! 6. A failed merged request fails EVERY originating write (error fan-out); no write is
 //!    reported done that did not complete.
 //! 7. The batch is bounded (`MAX_BATCH_BYTES` / `MAX_BATCH_REQS`): at the bound it auto-finishes
 //!    first, so the memory and the lock-hold time stay bounded.
-//! 8. `Drop` without `finish` finishes: a queued write is never lost.
+//! 8. `Drop` without `finish` still submits (a queued write is never lost) but is a caller bug: it
+//!    is counted (`DROPPED_UNFINISHED`), and a failure it hides is counted (`DROPPED_ERRORS`).
+//!    Callers must call `finish` and check it before any flush/commit that depends on the writes.
 
 use crate::blockdev::{BlkBuf, BlkErr, BlkReq, BlockDevice};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Batches dropped without `finish` (a safety net, a caller bug).
+pub static DROPPED_UNFINISHED: AtomicU64 = AtomicU64::new(0);
+/// Writes that failed while a batch was dropped without `finish`: nobody saw the error.
+pub static DROPPED_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 pub const MAX_BATCH_REQS: usize = 1024;
 pub const MAX_BATCH_BYTES: usize = 16 << 20;
@@ -149,6 +158,7 @@ pub struct Core<'a> {
     pub failed: Vec<usize>,
     pub counts: Counts,
     submits: u64,
+    finished: bool,
 }
 
 impl<'a> Core<'a> {
@@ -159,7 +169,7 @@ impl<'a> Core<'a> {
         let serial = !(dev.queued() && dev.has_volatile_cache());
         let mx = dev.max_transfer().max(ss);
         Self { dev, ss, serial, m: Merger::new(ss, mx, limit_bytes.min(MAX_BATCH_BYTES), MAX_BATCH_REQS), next: 0,
-               failed: Vec::new(), counts: Counts::default(), submits: 0 }
+               failed: Vec::new(), counts: Counts::default(), submits: 0, finished: false }
     }
     pub fn is_serial(&self) -> bool { self.serial }
     /// How many `submit_batch` calls reached the device.
@@ -211,6 +221,7 @@ impl<'a> Core<'a> {
     /// Finish: every queued write completed (or failed) when this returns.
     /// `Err(first failed origin, number failed)`.
     pub fn finish(&mut self) -> Result<(), (usize, usize)> {
+        self.finished = true;
         self.submit();
         if self.failed.is_empty() { return Ok(()); }
         let first = *self.failed.iter().min().unwrap();
@@ -219,5 +230,10 @@ impl<'a> Core<'a> {
 }
 
 impl Drop for Core<'_> {
-    fn drop(&mut self) { self.submit(); }
+    fn drop(&mut self) {
+        if self.finished { return; }
+        DROPPED_UNFINISHED.fetch_add(1, Ordering::Relaxed);
+        self.submit();
+        if !self.failed.is_empty() { DROPPED_ERRORS.fetch_add(self.failed.len() as u64, Ordering::Relaxed); }
+    }
 }

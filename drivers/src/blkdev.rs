@@ -707,6 +707,12 @@ pub fn write_blocks_flags(dev_idx: usize, blk: u64, buf: &[u8], flags: u32) -> b
 /// request, all go out with one `submit_batch` at `finish` (or earlier at a bound / overlap).
 /// Flagged (FUA/PREFLUSH) writes are not accepted: `finish`, then `write_blocks_flags`. On a
 /// device without a volatile cache or without real queueing every write runs serially, as before.
+///
+/// **Call `finish` and check it** before any flush/commit that depends on the writes: `Drop` only
+/// submits as a safety net and cannot report an error (it logs, counts, and trips a debug assert).
+/// A batch holds the registry I/O guard for its whole life, which stalls `pm_freeze` (up to 10 s):
+/// keep batches short-lived (a checkpoint interval, not a mount). One living over ~1 s logs a warning.
+#[must_use = "call finish() and check its result"]
 pub struct Batch<'a> {
     idx: usize,
     e: Entry,
@@ -714,6 +720,8 @@ pub struct Batch<'a> {
     /// Accepted-write origins that were refused up front (read-only, out of range, bad buffer).
     refused: usize,
     accounted: crate::batch::Counts,
+    t0: u64,
+    done: bool,
     _io: IoGuard,
 }
 
@@ -724,7 +732,7 @@ impl<'a> Batch<'a> {
         let io = io_enter();
         let e = get(dev_idx)?;
         Some(Batch { idx: dev_idx, e, core: crate::batch::Core::new(e.dev, limit_bytes), refused: 0,
-                     accounted: crate::batch::Counts::default(), _io: io })
+                     accounted: crate::batch::Counts::default(), t0: sched::monotonic_ns(), done: false, _io: io })
     }
     /// True when writes really overlap (else every `write` completes before it returns).
     pub fn is_queued(&self) -> bool { !self.core.is_serial() }
@@ -755,6 +763,8 @@ impl<'a> Batch<'a> {
     fn finish_ref(&mut self) -> Result<(), (usize, usize)> {
         let r = self.core.finish();
         self.account();
+        let live = sched::monotonic_ns().saturating_sub(self.t0);
+        if live > 1_000_000_000 { log("[blk] batch lived >1 s (holds the I/O guard, stalls pm_freeze)\n"); }
         r
     }
     /// How many `submit_batch` calls this batch made (tests, perf counters).
@@ -762,7 +772,19 @@ impl<'a> Batch<'a> {
 }
 
 impl Drop for Batch<'_> {
-    fn drop(&mut self) { let _ = self.finish_ref(); }
+    fn drop(&mut self) {
+        if self.done { return; }
+        let r = self.finish_ref();
+        log("[blk] BUG: Batch dropped without finish()\n");
+        if let Err((first, n)) = r {
+            log("[blk] BUG: dropped Batch lost write errors, first index ");
+            log_dec(first as u64);
+            log(", count ");
+            log_dec(n as u64);
+            log("\n");
+        }
+        debug_assert!(false, "blkdev::Batch dropped without finish()");
+    }
 }
 
 /// Commit `dev_idx`'s (or its disk's) volatile write cache: every write that

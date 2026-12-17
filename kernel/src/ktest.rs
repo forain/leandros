@@ -3241,8 +3241,8 @@ fn t_blkbatch() -> T {
     }
     t.check(blkdev::flush(idx), "flush after finish");
     t.check(blkdev::write_blocks_flags(idx, 6001, &fu, drivers::blockdev::WRITE_PREFLUSH | drivers::blockdev::WRITE_FUA), "PREFLUSH|FUA lone write");
-    { let mut b = blkdev::Batch::new(idx).unwrap(); b.write(6002, &e2); drop(b); }
-    verify(&mut t, 6000, 3, 4, "flush/FUA pattern (Drop finishes)");
+    { let mut b = blkdev::Batch::new(idx).unwrap(); b.write(6002, &e2); t.check(b.finish().is_ok(), "post-FUA batch"); }
+    verify(&mut t, 6000, 3, 4, "flush/FUA pattern");
     // 5. speed: 16 MiB of 4 KiB writes, serial vs batch (info + not slower than 0.8x).
     let n = 4096u64;
     let big: Vec<Vec<u8>> = (0..n).map(|i| fill(20000 + i, 5)).collect();

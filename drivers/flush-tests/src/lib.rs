@@ -366,6 +366,22 @@ mod batch_tests {
     }
 
     #[test]
+    fn drop_with_failure_is_counted_not_silent() {
+        use std::sync::atomic::Ordering;
+        let mut d = Mock::new(true, true, 64 * 1024);
+        d.fail_lba = Some(0);
+        let a = blk(1);
+        let (u0, e0) = (DROPPED_UNFINISHED.load(Ordering::Relaxed), DROPPED_ERRORS.load(Ordering::Relaxed));
+        { let mut b = Core::new(&d, 16 << 20); b.write(0, &a); }
+        assert!(DROPPED_UNFINISHED.load(Ordering::Relaxed) > u0);
+        assert!(DROPPED_ERRORS.load(Ordering::Relaxed) > e0);
+        // An explicit finish is not counted as a drop.
+        let (u1, e1) = (DROPPED_UNFINISHED.load(Ordering::Relaxed), DROPPED_ERRORS.load(Ordering::Relaxed));
+        { let mut b = Core::new(&d, 16 << 20); b.write(0, &a); assert!(b.finish().is_err()); }
+        assert_eq!((DROPPED_UNFINISHED.load(Ordering::Relaxed), DROPPED_ERRORS.load(Ordering::Relaxed)), (u1, e1));
+    }
+
+    #[test]
     fn bad_buffer_refused_and_max_transfer_respected() {
         let d = Mock::new(true, true, 8192); // two blocks per command
         let a = blk(1);
