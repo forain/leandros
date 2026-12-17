@@ -29,11 +29,11 @@ pub enum Pending {
 pub struct Page { pub pa: usize }
 impl Page {
     pub fn new(order: usize, fill: u8) -> Option<Page> {
-        let pa = mm::buddy::alloc(order)?;
-        unsafe { core::ptr::write_bytes(mm::phys_to_virt(pa) as *mut u8, fill, 4096usize << order); }
+        let pa = kenv::buddy_alloc(order)?;
+        unsafe { core::ptr::write_bytes(kenv::phys_to_virt(pa) as *mut u8, fill, 4096usize << order); }
         Some(Page { pa })
     }
-    pub fn va(&self) -> *mut u8 { mm::phys_to_virt(self.pa) as *mut u8 }
+    pub fn va(&self) -> *mut u8 { kenv::phys_to_virt(self.pa) as *mut u8 }
 }
 
 pub struct Hw(pub svm::HwVcpu);
@@ -139,7 +139,7 @@ impl XState {
             pending: Pending::None, mce_cap: msr::MCG_CTL_P | msr::DEFAULT_MCE_BANKS, unknown_msr_logged: 0,
             mp_state: KVM_MP_STATE_RUNNABLE, fault_once: false, nrips: true, id, halted: false, eoi_exit: None,
         });
-        if let Some(c) = svm::caps() {
+        if let Some(c) = kenv::x86::caps() {
             st.nrips = c.nrips;
             st.hw.0.switch_tsc_aux = c.rdtscp;
             st.hw.0.xcr0 = if c.xsave && host_osxsave() { 1 } else { 0 };
@@ -184,7 +184,7 @@ impl XState {
             | w3::INVD | w3::PAUSE;
         c.intercepts[vmcb::W4] = w4::VMRUN | w4::VMMCALL | w4::VMLOAD | w4::VMSAVE | w4::STGI | w4::CLGI | w4::SKINIT
             | w4::XSETBV | w4::WBINVD | w4::MONITOR | w4::MWAIT | w4::MWAIT_COND | w4::RDPRU;
-        if svm::caps().map_or(false, |k| k.pause_filter) { c.pause_filter_count = PAUSE_FILTER_COUNT; }
+        if kenv::x86::caps().map_or(false, |k| k.pause_filter) { c.pause_filter_count = PAUSE_FILTER_COUNT; }
         c.iopm_base_pa = iopm;
         c.msrpm_base_pa = msrpm;
         c.int_ctl = int_ctl::V_INTR_MASKING;
@@ -385,7 +385,7 @@ impl XState {
                     self.hw.0.spec_ctrl = val;
                     // After the guest's first non-zero write it owns the MSR: no more exits for it (the world switch
                     // saves and restores it around VMRUN).
-                    if val != 0 && !host && !self.hw.0.spec_pass && svm::caps().map_or(false, |c| c.spec_ctrl) { self.spec_passthrough(true); }
+                    if val != 0 && !host && !self.hw.0.spec_pass && kenv::x86::caps().map_or(false, |c| c.spec_ctrl) { self.spec_passthrough(true); }
                 } else if idx == msr::MSR_VIRT_SPEC_CTRL {
                     self.hw.0.virt_ssbd = val & 4 != 0;
                 }

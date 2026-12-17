@@ -99,41 +99,47 @@ impl Vm {
             self.unmap_ipa(page, 4096);
         }
         for attempt in 0..2 {
-            let done = sched::with_current_address_space_mut(|as_| {
-                if self.mte() && as_.vma_mte_allowed(hva as usize) == Some(false) { return Some(Err(FaultErr::Bad)); }
-                let pa = as_.pin_user_page(hva as usize, write)?;
-                // MTE VM: strip stale allocation tags before the guest can see the frame (`mte.rs`).
-                if self.mte() && !self.mte_prepare(pa as u64) {
-                    mm::vmm::unpin_user_page(pa);
-                    return Some(Err(FaultErr::Bad));
-                }
-                let mut s2 = self.s2.lock();
-                if let Some((old, operm)) = s2.walk(page) {
-                    // Another vCPU mapped it between our walk and the pin: keep one pin only.
-                    mm::vmm::unpin_user_page(pa);
-                    if old == pa as u64 {
-                        let np = Perm { read: true, write: operm.write || write, exec: operm.exec || exec };
-                        if np != operm && s2.protect(page, np) {
-                            self.tlb_ipa(page);
-                        }
-                    }
-                    return Some(Ok(()));
-                }
-                archm::clean_to_poc(pa);
-                match s2.map(page, pa as u64, Perm { read: true, write, exec }, Attr::Normal) {
-                    Ok(()) => Some(Ok(())),
-                    Err(S2Err::Exists) => { mm::vmm::unpin_user_page(pa); Some(Ok(())) }
-                    Err(_) => { mm::vmm::unpin_user_page(pa); Some(Err(FaultErr::Bad)) }
-                }
-            });
+            let mut c = PinCtx { vm: self, page, write, exec };
+            let done = kenv::pin_user_page_with(hva as usize, write, self.mte(), pin_map_cb, &mut c as *mut PinCtx as *mut u8);
             match done {
-                Some(Some(r)) => { if r.is_ok() && exec { archm::sync_icache(); } return r; }
+                Some(r) => { let r = if r == kenv::PIN_OK { Ok(()) } else { Err(FaultErr::Bad) }; if r.is_ok() && exec { archm::sync_icache(); } return r; }
                 _ => {}
             }
             // Absent page (file-backed): fault it in with the AS unlocked, then retry once.
-            if attempt == 0 { sched::prefault_user_page(hva as usize); }
+            if attempt == 0 { kenv::prefault_user_page(hva as usize); }
         }
         Err(FaultErr::Bad)
+    }
+}
+
+struct PinCtx<'a> { vm: &'a Vm, page: u64, write: bool, exec: bool }
+
+/// Runs under the address-space lock with the page pinned (`kenv::pin_user_page_with`): map it into stage 2.
+unsafe fn pin_map_cb(ctx: *mut u8, pa: usize) -> u8 {
+    let c = unsafe { &*(ctx as *const PinCtx) };
+    let (this, page, write, exec) = (c.vm, c.page, c.write, c.exec);
+    // MTE VM: strip stale allocation tags before the guest can see the frame (`mte.rs`).
+    if this.mte() && !this.mte_prepare(pa as u64) {
+        kenv::unpin_user_page(pa);
+        return kenv::PIN_BAD;
+    }
+    let mut s2 = this.s2.lock();
+    if let Some((old, operm)) = s2.walk(page) {
+        // Another vCPU mapped it between our walk and the pin: keep one pin only.
+        kenv::unpin_user_page(pa);
+        if old == pa as u64 {
+            let np = Perm { read: true, write: operm.write || write, exec: operm.exec || exec };
+            if np != operm && s2.protect(page, np) {
+                this.tlb_ipa(page);
+            }
+        }
+        return kenv::PIN_OK;
+    }
+    archm::clean_to_poc(pa);
+    match s2.map(page, pa as u64, Perm { read: true, write, exec }, Attr::Normal) {
+        Ok(()) => kenv::PIN_OK,
+        Err(S2Err::Exists) => { kenv::unpin_user_page(pa); kenv::PIN_OK }
+        Err(_) => { kenv::unpin_user_page(pa); kenv::PIN_BAD }
     }
 }
 

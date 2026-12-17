@@ -33,15 +33,15 @@ pub struct Vcpu {
 }
 
 impl Vcpu {
-    pub fn run_ptr(&self) -> *mut KvmRun { mm::phys_to_virt(self.run_pa) as *mut KvmRun }
+    pub fn run_ptr(&self) -> *mut KvmRun { kenv::phys_to_virt(self.run_pa) as *mut KvmRun }
     pub fn initialized(&self) -> bool { self.init.lock().is_some() }
 }
 
 impl Drop for Vcpu {
     fn drop(&mut self) {
         // The frame may still back a user mapping (the VMA holds its own reference).
-        mm::pageref::unref_or_free(self.run_pa, 0);
-        if self.pio_pa != 0 { mm::pageref::unref_or_free(self.pio_pa, 0); }
+        kenv::pageref_unref_or_free(self.run_pa);
+        if self.pio_pa != 0 { kenv::pageref_unref_or_free(self.pio_pa); }
     }
 }
 
@@ -49,11 +49,11 @@ pub(super) fn create(vm: &Arc<Vm>, pid: u32, id: usize) -> isize {
     if id >= KVM_MAX_VCPUS as usize { return -22; }
     let arch = match arch().new_vcpu(vm, id as u32) { Ok(a) => a, Err(e) => return -(e as isize) };
     let ring = match vm.ring_bytes.load(Ordering::Acquire) { 0 => None, b => match ring::DirtyRing::new(b as usize) { Some(r) => Some(r), None => return -12 } };
-    let Some(run_pa) = mm::buddy::alloc(0) else { return -12 };
-    unsafe { core::ptr::write(mm::phys_to_virt(run_pa) as *mut KvmRun, KvmRun::zeroed()); }
+    let Some(run_pa) = kenv::buddy_alloc(0) else { return -12 };
+    unsafe { core::ptr::write(kenv::phys_to_virt(run_pa) as *mut KvmRun, KvmRun::zeroed()); }
     let pio_pa = if cfg!(target_arch = "x86_64") {
-        let Some(p) = mm::buddy::alloc(0) else { mm::buddy::free(run_pa, 0); return -12 };
-        unsafe { core::ptr::write_bytes(mm::phys_to_virt(p) as *mut u8, 0, 4096); }
+        let Some(p) = kenv::buddy_alloc(0) else { kenv::buddy_free(run_pa, 0); return -12 };
+        unsafe { core::ptr::write_bytes(kenv::phys_to_virt(p) as *mut u8, 0, 4096); }
         p
     } else { 0 };
     let v = Arc::new(Vcpu {
@@ -75,7 +75,7 @@ pub(super) fn create(vm: &Arc<Vm>, pid: u32, id: usize) -> isize {
 
 pub(super) fn ioctl(v: &Arc<Vcpu>, pid: u32, cmd: usize, arg: usize) -> isize {
     use ::kvm::abi::ioctl::*;
-    if sched::tgid_of(pid) != v.vm.tgid { return -5; }
+    if kenv::tgid_of(pid) != v.vm.tgid { return -5; }
     #[cfg(target_arch = "x86_64")]
     if cmd != KVM_RUN { if let Some(r) = archm::vcpu_ioctl(v, cmd, arg) { return r; } }
     match cmd {

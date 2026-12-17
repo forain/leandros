@@ -81,6 +81,8 @@ def main():
             if "mod-" + name in declared:
                 feats.append("mod-" + name)  # =m: leave the built-in driver out of the kernel
             mod = KMOD_NAME_MAP.get(name, name)
+            if sym.name == "KVM" and not os.path.isfile(os.path.join(ROOT, "modules", mod, "Cargo.toml")):
+                continue  # KVM=m before modsplit2 K5: host substrate only (mod-kvm), no module to build yet
             if not os.path.isfile(os.path.join(ROOT, "modules", mod, "Cargo.toml")):
                 sys.exit("to-cargo.py: CONFIG_%s=m but there is no module crate modules/%s/Cargo.toml"
                          % (sym.name, mod))

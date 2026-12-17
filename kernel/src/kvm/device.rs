@@ -26,7 +26,7 @@ pub(super) fn create(vm: &Arc<Vm>, pid: u32, arg: usize) -> isize {
 
 pub(super) fn ioctl(d: &Arc<Device>, pid: u32, cmd: usize, arg: usize) -> isize {
     use ::kvm::abi::ioctl::*;
-    if sched::tgid_of(pid) != d.vm.tgid { return -5; }
+    if kenv::tgid_of(pid) != d.vm.tgid { return -5; }
     let op = match cmd {
         KVM_SET_DEVICE_ATTR => AttrOp::Set,
         KVM_GET_DEVICE_ATTR => AttrOp::Get,

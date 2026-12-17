@@ -247,8 +247,8 @@ fn t_elcheck() -> T {
         say!("elcheck: CurrentEL={} at_el2={} vhe={} hcr={:#x}", el, hyp::at_el2(), hyp::vhe(), hyp::host_hcr());
         t.check(el == 1 || el == 2, "CurrentEL is EL1 or EL2");
         t.check(hyp::at_el2() == (el == 2), "hyp::at_el2() agrees with CurrentEL");
-        if cfg!(not(feature = "drv-kvm")) {
-            t.check(el == 1, "default build (no drv-kvm) runs at EL1");
+        if cfg!(not(feature = "drv-kvm-host")) {
+            t.check(el == 1, "default build (no drv-kvm-host) runs at EL1");
         } else if el == 2 {
             t.check(hyp::vhe(), "EL2 host has HCR_EL2.E2H set");
             t.check(hyp::host_hcr() & hyp::HCR_TGE != 0, "EL2 host has HCR_EL2.TGE set");
