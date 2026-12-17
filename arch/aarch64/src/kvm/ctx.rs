@@ -14,7 +14,6 @@
 //! KVM_RUN (`fpsimd_save_live`/load) and the guest runs with CPTR FPEN=11.
 //! The Spectre-BHB word is chosen per CPU (`bhb::current_word`) and passed in x2.
 
-use core::mem::offset_of;
 pub use kvm_hw::hw::*;
 
 extern "C" {
@@ -39,23 +38,4 @@ pub unsafe fn enter(hw: &mut VcpuHw) -> RawExit {
     }
     out
 }
-
-// switch.s hard-codes these offsets (HW_* / EL1 base / RawExit fields).
-const _: () = {
-    assert!(offset_of!(VcpuHw, sp_el0) == 248);
-    assert!(offset_of!(VcpuHw, sp_el1) == 256);
-    assert!(offset_of!(VcpuHw, pc) == 264);
-    assert!(offset_of!(VcpuHw, pstate) == 272);
-        assert!(offset_of!(VcpuHw, el1) == 288);
-    assert!(offset_of!(VcpuHw, hcr) == 1056);
-    assert!(offset_of!(VcpuHw, vttbr) == 1064);
-    assert!(offset_of!(VcpuHw, vmpidr) == 1072);
-    assert!(offset_of!(VcpuHw, cntvoff) == 1080);
-    assert!(offset_of!(VcpuHw, vtcr) == 1088);
-    assert!(offset_of!(VcpuHw, mte) == 1096);
-    // switched EL1 file: indices used by switch.s (G_SAVE/G_LOAD n)
-    assert!(offset_of!(El1Regs, sctlr) == 0 && offset_of!(El1Regs, tpidr_el1) == 13 * 8);
-    assert!(offset_of!(El1Regs, par) == 16 * 8 && offset_of!(El1Regs, mdscr) == 19 * 8);
-    assert!(offset_of!(El1Regs, elr_el1) == 20 * 8 && offset_of!(El1Regs, spsr) == 21 * 8);
-    assert!(offset_of!(RawExit, esr) == 8 && offset_of!(RawExit, far) == 16 && offset_of!(RawExit, hpfar) == 24);
-};
+// The layout asserts of switch.s's hard-coded offsets live beside the definitions (kvm::hw).

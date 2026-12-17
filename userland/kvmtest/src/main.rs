@@ -476,6 +476,31 @@ unsafe fn ph_mmio() -> bool {
     pass(n, b"write 0x42, read -> 0x1234 completed into x3")
 }
 
+/// Exit round-trip microbenchmark (modsplit2 K3 gate): median of 5 of ns per in-kernel HVC exit and per
+/// userspace MMIO exit. Always passes; the numbers are in the detail for A/B runs.
+unsafe fn ph_exitbench() -> bool {
+    let n = b"exitbench";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let mut hv = [0u64; 5];
+    let mut mm = [0u64; 5];
+    for r in 0..5 {
+        let Some(c) = setup(n, kvm, &blob::HVCBENCH) else { return false; };
+        let t0 = now_ns();
+        if expect_mmio(n, &c, b"hvc loop end", MMIO_GPA, true, 4).is_none() { return false; }
+        hv[r] = (now_ns() - t0) / 100_000;
+        let Some(c) = setup(n, kvm, &blob::MMIOBENCH) else { return false; };
+        let t0 = now_ns();
+        for _ in 0..20_000 { if expect_mmio(n, &c, b"mmio loop", MMIO_GPA, true, 4).is_none() { return false; } }
+        mm[r] = (now_ns() - t0) / 20_000;
+    }
+    hv.sort_unstable();
+    mm.sort_unstable();
+    let mut l = Line::new();
+    l.s(b"hvc exit ns=").d(hv[2]).s(b" mmio exit ns=").d(mm[2]).s(b" (median of 5)");
+    pass(n, &l.b[..l.n])
+}
+
 unsafe fn ph_psci() -> bool {
     let n = b"psci";
     let kvm = open_kvm();
@@ -2328,7 +2353,7 @@ unsafe fn ph_excmte() -> bool {
 }
 
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 35] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 36] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
@@ -2337,6 +2362,7 @@ const PHASES: [(&[u8], unsafe fn() -> bool); 35] = [
     (b"dirtylog", ph_dirtylog), (b"dirtyupg", ph_dirtyupg), (b"dirtyring", ph_dirtyring), (b"dirtyringits", ph_dirtyringits),
     (b"vtimerimask", ph_vtimerimask), (b"vtimerrun", ph_vtimerrun), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r), (b"s1ptwaf", ph_s1ptwaf), (b"s1ptwro", ph_s1ptwro),
     (b"excmte", ph_excmte),
+    (b"exitbench", ph_exitbench),
 ];
 
 unsafe fn cstr_eq(p: *const u8, s: &[u8]) -> bool {
