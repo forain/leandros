@@ -1729,6 +1729,8 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         unsafe { arch_set_sysret(cmdline_knob("x86.sysret").map_or(true, |v| v != "0")); }
     }
     if let Some(c) = cmdline_knob("sched.errtrace") { sched::set_errtrace(c); }
+    // `fs.cfrpin=0|1`: copy_file_range streams the cached source straight from pinned page-cache frames (syscall.rs).
+    syscall::CFR_PINNED.store(cmdline_knob("fs.cfrpin").map_or(false, |v| v != "0"), Ordering::Relaxed);
     // `mm.prefarr=1`: dense per-frame reference counts instead of the PAGE_REFS tree (mm/src/pageref.rs).
     // `mm.refaudit=1`: /proc/lockstat recounts PTE references against them.
     if cmdline_knob("mm.prefarr").map_or(false, |v| v != "0") {

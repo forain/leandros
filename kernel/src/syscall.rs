@@ -19590,6 +19590,9 @@ fn sys_truncate(path_ptr: usize, length: usize) -> isize {
     r
 }
 
+/// `fs.cfrpin=1`: the pinned-frame source path of copy_file_range (off = the bounce loop only).
+pub static CFR_PINNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// copy_file_range(fd_in, off_in, fd_out, off_out, len, flags) — Linux semantics (fscommon.md sec. 4):
 /// `fscore::range::cfr_validate` does the `generic_copy_file_checks` (flags, EBADF on a missing
 /// access mode or an O_APPEND destination, EISDIR, EINVAL for non-regular files and for an
@@ -19662,7 +19665,7 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
     // (already EBADF above), RLIMIT_FSIZE, times, quotas and durability are those of write(2). A short or failed
     // chunk ends the copy: bytes done, the error only when nothing was.
     let mut fast_used = false;
-    if want > 0 {
+    if want > 0 && CFR_PINNED.load(core::sync::atomic::Ordering::Relaxed) {
         const O_DIRECT_X86: u32 = 0o40000;
         if let Some((port, fid, fl)) = vfs::mounted_file_of(pid, fd_in) {
             let dfl = vfs::fd_regular_flags(pid, fd_out).unwrap_or(0);
