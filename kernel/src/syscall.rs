@@ -47,7 +47,7 @@ static MMAP_HINT_MOVED: AtomicUsize = AtomicUsize::new(0);
 
 /// What a non-MAP_FIXED candidate address is, for [`mmap_place`].
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MmapCand {
+pub(crate) enum MmapCand {
     /// No usable hint: the lowest free range of the address space.
     Any,
     /// The caller's hint: used if free, else placed like `Any`.
@@ -73,7 +73,7 @@ enum MmapCand {
 /// into a range another mapping of the same process held (lane ffpaint,
 /// 2026-10-14: those mmaps used to fail ENOMEM; Linux never fails a
 /// non-fixed mmap because its candidate is taken).
-fn mmap_place(as_: &mm::vmm::AddressSpace, cand: usize, len: usize, kind: MmapCand) -> Option<usize> {
+pub(crate) fn mmap_place(as_: &mm::vmm::AddressSpace, cand: usize, len: usize, kind: MmapCand) -> Option<usize> {
     match kind {
         MmapCand::Exact => Some(cand),
         MmapCand::Hint if as_.range_is_free(cand, len) => Some(cand),
@@ -2968,7 +2968,7 @@ const ANON_MAP_MAX_BYTES: usize = 64 * 1024 * 1024 * 1024;
 const FILE_LAZY_MAP_MAX_BYTES: usize = 64 * 1024 * 1024 * 1024;
 
 /// Translate Linux `mmap(2)` `prot` bits to kernel `PageFlags`.
-fn prot_to_page_flags(prot: usize) -> PageFlags {
+pub(crate) fn prot_to_page_flags(prot: usize) -> PageFlags {
     const PROT_WRITE: usize = 2;
     const PROT_EXEC:  usize = 4;
     let mut f = PageFlags::PRESENT | PageFlags::USER;
@@ -3202,10 +3202,10 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         return -17; // EEXIST
     }
 
-    // KVM vCPU fd: the kvm_run page (drv-kvm; inert for every other fd).
-    #[cfg(feature = "drv-kvm")]
+    // KVM vCPU fd: the kvm_run page (drv-kvm / mod-kvm; inert for every other fd).
+    #[cfg(any(feature = "drv-kvm", feature = "mod-kvm"))]
     if flags & MAP_ANONYMOUS == 0 {
-        if let Some(r) = kvm_dev::mmap_vcpu(sched::current_pid(), fd, len, off, flags, prot, virt, place) { return r; }
+        if let Some(r) = crate::kvm_slot::mmap_vcpu(sched::current_pid(), fd, len, off, flags, prot, virt, place) { return r; }
     }
 
     let end = match virt.checked_add(len) {
@@ -14775,8 +14775,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // gate in drivers::sync_file is open and the fd/flags are ones it handles.
     if let Some(r) = syncfile_ioctl::intercept(pid, fd, cmd, arg) { return r; }
     if let Some(r) = v4l2::intercept(pid, fd, cmd, arg) { return r; }
-    #[cfg(feature = "drv-kvm")]
-    if let Some(r) = kvm_dev::intercept(pid, fd, cmd, arg) { return r; }
+    if let Some(r) = crate::kvm_slot::intercept(pid, fd, cmd, arg) { return r; }
 
     // ── PRIME / dmabuf export+import (intercepted here, not in the DRM server) ──
     // The DRM server (drivers crate) has no fd-table access; building a dmabuf fd

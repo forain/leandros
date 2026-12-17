@@ -139,9 +139,8 @@ pub mod a64 {
     #[inline(always)] pub fn iounmap(va: usize) { mm::kva::iounmap(va); }
     #[inline(always)] pub fn mtetag_is_marked(pa: usize) -> bool { mm::mtetag::is_marked(pa) }
     #[inline(always)] pub fn mtetag_set_copy_hook(f: fn(usize, usize) -> bool) { mm::mtetag::set_copy_hook(f) }
-    /// Run `write` serialized with `mtetag_prepare` and mark the frame tagged when it succeeded. (The closure is
-    /// flattened to a fn pointer + context when K4 crosses it.)
-    #[inline(always)] pub fn mtetag_set_tagged(pa: usize, write: impl FnOnce() -> bool) -> bool { mm::mtetag::set_tagged(pa, write) }
+    /// Run `write(ctx)` serialized with `mtetag_prepare` and mark the frame tagged when it succeeded.
+    #[inline(always)] pub fn mtetag_set_tagged(pa: usize, write: fn(*mut u8) -> bool, ctx: *mut u8) -> bool { mm::mtetag::set_tagged(pa, || write(ctx)) }
     /// Run `clear(pa)` once for a frame not yet marked and mark it.
     #[inline(always)] pub fn mtetag_prepare(pa: usize, clear: fn(usize) -> bool) -> bool { mm::mtetag::prepare(pa, || clear(pa)) }
     /// Pin the page at `hva` in the current address space; `None` = no address space or page not present.
