@@ -2040,6 +2040,45 @@ static void maps_other_uid(void) {
     pass(n);
 }
 
+/* procsyn10b: /proc/<pid>/syscall is gated by PTRACE_MODE_ATTACH_FSCREDS at read (Linux lock_trace); wchan reads "0" instead
+ * (proc_pid_wchan, READ_FSCREDS). A same-uid reader of a non-dumpable target gets EACCES on syscall and "0" on wchan. */
+static void syscall_wchan_gate(void) {
+    const char *n = "syscall_wchan_gate";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int up[2];
+    if (pipe(up)) { fail(n, "pipe"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        if (setgid(1000) || setuid(1000)) _exit(10);
+        int sync[2], rdy[2];
+        if (pipe(sync) || pipe(rdy)) _exit(11);
+        pid_t t = fork();
+        if (t == 0) {
+            char b;
+            prctl(PR_SET_DUMPABLE, 0);
+            if (write(rdy[1], "x", 1) != 1) _exit(1);
+            (void)read(sync[0], &b, 1);
+            _exit(0);
+        }
+        char b; (void)read(rdy[0], &b, 1);
+        char p[64]; int rc = 0;
+        snprintf(p, sizeof p, "/proc/%d/syscall", (int)t);
+        int fd = open(p, O_RDONLY);
+        if (fd >= 0) { char x[128]; ssize_t r = read(fd, x, sizeof x); if (r >= 0 || errno != EACCES) rc = 12; close(fd); }
+        else if (errno != EACCES) rc = 13;
+        snprintf(p, sizeof p, "/proc/%d/wchan", (int)t);
+        fd = open(p, O_RDONLY);
+        if (fd < 0) rc = 14;
+        else { char x[64]; ssize_t r = read(fd, x, sizeof x - 1); if (r != 1 || x[0] != '0') rc = 15; close(fd); }
+        (void)write(sync[1], "x", 1);
+        waitpid(t, NULL, 0);
+        _exit(rc);
+    }
+    int st = 0; waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x", st); return; }
+    pass(n);
+}
+
 static void environ_after_exec(void) {
     const char *n = "environ_after_exec";
     int sync[2], pv[2];
@@ -2415,6 +2454,7 @@ int main(int argc, char **argv) {
     proc_seq_short();
     environ_fdpass();
     maps_other_uid();
+    syscall_wchan_gate();
     environ_after_exec();
     self_fork_dirfd();
     openat2_self_nosymlinks();

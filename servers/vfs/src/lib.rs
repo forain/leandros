@@ -3088,7 +3088,7 @@ pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, reader: u3
         }
         // Linux proc_pid_syscall (lock_trace): the access check is at show.
         b"syscall" => {
-            if sched::cred::ptrace_read_check(reader, tpid) == 0 { if let Some(t) = sched::proc_syscall(tpid) { out.extend_from_slice(t.as_bytes()); } }
+            if sched::cred::ptrace_attach_fscreds_check(reader, tpid) == 0 { if let Some(t) = sched::proc_syscall(tpid) { out.extend_from_slice(t.as_bytes()); } }
             return;
         }
         _ => {}
@@ -9989,7 +9989,9 @@ pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
 ];
 /// The `i`-th row of [`PROC_PID_ENTRIES`] visible in a process directory (`with_task`) or a thread directory.
 pub fn proc_pid_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8, u32)> {
-    PROC_PID_ENTRIES.iter().filter(|e| e.3 || with_task).nth(i).map(|e| (e.0, e.1, e.2))
+    // `limits` is served by the synth mount only: not listed where the legacy path would answer ENOENT.
+    let synth = PROC_SYNTH_ON.load(atomic::Ordering::Acquire);
+    PROC_PID_ENTRIES.iter().filter(|e| (e.3 || with_task) && (synth || e.0 != b"limits")).nth(i).map(|e| (e.0, e.1, e.2))
 }
 fn proc_dir_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8)> {
     proc_pid_entry(i, with_task).map(|e| (e.0, e.1))

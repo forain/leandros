@@ -536,6 +536,10 @@ pub fn ptrace_attach_check(target: Pid) -> isize {
     if ptrace_gate(&rq, c, t, ids_ok) { 0 } else { EPERM }
 }
 
+/// Linux `ptrace_may_access(target, PTRACE_MODE_ATTACH_FSCREDS)` (what `lock_trace`, i.e. /proc/<pid>/syscall, asks). Same id and
+/// dumpability rule as the READ mode; the kernel has no Yama, so the two modes differ only in name. 0 = allowed, -EACCES, -ESRCH.
+pub fn ptrace_attach_fscreds_check(caller_pid: Pid, target: Pid) -> isize { ptrace_read_check(caller_pid, target) }
+
 /// True when the calling thread is privileged (euid 0) — the gate for the
 /// Leandros-private debug/bring-up syscalls (SYS_SPAWN, SYS_DBG_SERIAL_WRITE).
 pub fn current_is_root() -> bool {
