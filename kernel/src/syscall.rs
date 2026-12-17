@@ -19656,13 +19656,56 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
     let plan = rg::cfr_plan(&si, off_in as u64, &so, off_out as u64, want, 4096, false, false);
     debug_assert!(plan == rg::CopyPlan::Generic);
     let _ = plan;
-    let mut buf = alloc::vec![0u8; 64 * 1024];
-    let bp = buf.as_mut_ptr() as usize;
     let mut done: u64 = 0;
-    while done < want {
+    // Cached source on f2fs/tmpfs/xfs (no O_DIRECT on either side): the pinned page-cache frames go straight to
+    // pwrite (no bounce copy of the source); the write half is the ordinary pwrite path, so set-id kill, chattr, O_APPEND
+    // (already EBADF above), RLIMIT_FSIZE, times, quotas and durability are those of write(2). A short or failed
+    // chunk ends the copy: bytes done, the error only when nothing was.
+    let mut fast_used = false;
+    if want > 0 {
+        const O_DIRECT_X86: u32 = 0o40000;
+        if let Some((port, fid, fl)) = vfs::mounted_file_of(pid, fd_in) {
+            let dfl = vfs::fd_regular_flags(pid, fd_out).unwrap_or(0);
+            if fl & O_DIRECT_X86 == 0 && dfl & O_DIRECT_X86 == 0 {
+                while done < want {
+                    if sched::signal::fatal_signal_pending() { if done == 0 { return -4; } fast_used = true; break; }
+                    let n = (want - done).min(1 << 20);
+                    let base = done;
+                    let mut sunk = 0u64;
+                    let r = fscore::kstore::copy_src(port, fid as u64, (off_in as u64) + base, n, pid, &mut |p, l| {
+                        let mut put = 0usize;
+                        while put < l {
+                            let w = pwrite_at(pid, fd_out, p as usize + put, l - put,
+                                              (off_out as u64 + base + sunk + put as u64) as usize, 0);
+                            if w <= 0 {
+                                if put == 0 && sunk == 0 { return if w < 0 { w } else { -5 }; }
+                                break;
+                            }
+                            put += w as usize;
+                        }
+                        sunk += put as u64;
+                        put as isize
+                    });
+                    match r {
+                        None => break,
+                        Some(r) if r < 0 => { if done == 0 { return r; } fast_used = true; break; }
+                        Some(r) => {
+                            fast_used = true;
+                            done += r as u64;
+                            if (r as u64) < n { break; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    if !fast_used && buf.try_reserve_exact(256 * 1024).is_err() { return -12; }
+    let bp = buf.as_mut_ptr() as usize;
+    while !fast_used && done < want {
         // A SIGKILL ends a long copy between chunks; what was copied is reported.
         if sched::signal::fatal_signal_pending() { if done == 0 { return -4; } break; }
-        let n = ((want - done) as usize).min(buf.len());
+        let n = ((want - done) as usize).min(256 * 1024);
         let r = pread_at(pid, fd_in, bp, n, (off_in as u64 + done) as usize);
         if r < 0 { if done == 0 { return r; } else { break; } }
         if r == 0 { break; }

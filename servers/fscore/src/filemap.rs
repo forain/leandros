@@ -373,21 +373,30 @@ fn write_through(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *con
     let st = fm.store;
     if pos > old_size { st.extend(key, old_size, pos); }
     let mut done = 0usize;
+    // A kernel source (copy_file_range from pinned cache frames) cannot fault: it is its own stable buffer, no bounce.
+    let kern = src as usize >= 0xffff_8000_0000_0000;
     let mut bounce: Vec<u8> = Vec::new();
-    if bounce.try_reserve_exact(len.min(WT_CHUNK)).is_err() { return neg(ENOMEM); }
-    bounce.resize(len.min(WT_CHUNK), 0);
+    if !kern {
+        if bounce.try_reserve_exact(len.min(WT_CHUNK)).is_err() { return neg(ENOMEM); }
+        bounce.resize(len.min(WT_CHUNK), 0);
+    }
     while done < len {
         let n = (len - done).min(WT_CHUNK);
-        let left = st.copy_from(bounce.as_mut_ptr(), unsafe { src.add(done) }, n);
-        if left != 0 && n == left { return if done > 0 { done as isize } else { neg(EFAULT) }; }
+        let mut left = 0usize;
+        if !kern {
+            left = st.copy_from(bounce.as_mut_ptr(), unsafe { src.add(done) }, n);
+            if left != 0 && n == left { return if done > 0 { done as isize } else { neg(EFAULT) }; }
+        }
         let n = n - left;
+        // SAFETY: a kernel source is valid for `len` bytes for the whole call (the caller holds it pinned).
+        let chunk: &[u8] = if kern { unsafe { core::slice::from_raw_parts(src.add(done), n) } } else { &bounce[..n] };
         let cur = pos + done as u64;
-        let w = match fm.aops.write_through(ino, cur, &bounce[..n]) {
+        let w = match fm.aops.write_through(ino, cur, chunk) {
             Ok(w) => w.min(n),
             Err(e) => return if done > 0 { done as isize } else { neg(e) },
         };
         if w == 0 { break; }
-        st.update_cached(key, cur, &bounce[..w]);
+        st.update_cached(key, cur, &chunk[..w]);
         st.note_size(key, old_size.max(cur + w as u64));
         done += w;
         if w < n || left != 0 { break; }
