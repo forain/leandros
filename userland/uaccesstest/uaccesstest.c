@@ -16,6 +16,7 @@
  *   sock_read      read(2) from an AF_UNIX socketpair
  *   pty_read       read(2) from a pty slave
  *   anon_read      read(2) into a fresh MAP_ANONYMOUS page
+ *   copy_edge      memfd pread/pwrite at every alignment/length, buffer ending at an unmapped page
  *
  * Builds for the host too: cc uaccesstest.c
  */
@@ -130,11 +131,70 @@ static void anon_read(void) {
     close(p[0]); close(p[1]); munmap(a, 2 * PG);
 }
 
+/* copy_edge: kernel<->user copies at every alignment and length with the user
+ * buffer ending at an unmapped page. pread/pwrite on a memfd must report
+ * exactly the bytes up to the boundary (EFAULT when none), move the right
+ * bytes, and leave the bytes past the count untouched. */
+static unsigned char pat[512];
+static int ce_bad;
+static char ce_why[160];
+static void ce_fail(const char *what, int off, int len, int inside, long r) {
+    if (!ce_bad++)
+        snprintf(ce_why, sizeof ce_why, "%s off=%d len=%d inside=%d ret=%ld errno=%d", what, off, len, inside, r, errno);
+}
+static void copy_edge(void) {
+    for (int i = 0; i < (int)sizeof pat; i++) pat[i] = (unsigned char)(i * 7 + 3);
+    unsigned char *a = mmap(NULL, 3 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (a == MAP_FAILED) { result("copy_edge", 0, "mmap"); return; }
+    memset(a, 0, 3 * PG);
+    if (mprotect(a + 2 * PG, PG, PROT_NONE) < 0) { result("copy_edge", 0, "mprotect"); return; }
+    unsigned char *edge = a + 2 * PG;   /* first unmapped byte */
+    int fd = memfd_create("copyedge", 0);
+    if (fd < 0) { result("copy_edge", 0, "memfd_create"); return; }
+    unsigned char tmp[512];
+    /* 1: fully mapped, every start alignment 0..15 x length 0..300; guards intact. */
+    for (int off = 0; off < 16; off++) for (int len = 0; len <= 300; len++) {
+        unsigned char *d = a + PG + off + 5;
+        memset(a + PG, 0xA5, 400);
+        if (len && pwrite(fd, pat, len, 0) != len) { ce_fail("seed", off, len, len, -1); continue; }
+        ssize_t r = len ? pread(fd, d, len, 0) : 0;
+        if (r != len) { ce_fail("rd", off, len, len, r); continue; }
+        if (memcmp(d, pat, len) || d[-1] != 0xA5 || d[len] != 0xA5) ce_fail("rdbytes", off, len, len, r);
+        memcpy(d, pat, len);
+        r = len ? pwrite(fd, d, len, 0) : 0;
+        if (r != len) { ce_fail("wr", off, len, len, r); continue; }
+        if (len && (pread(fd, tmp, len, 0) != len || memcmp(tmp, pat, len))) ce_fail("wrbytes", off, len, len, r);
+    }
+    /* 2: buffer crosses into the unmapped page after `inside` bytes. */
+    for (int len = 1; len <= 300; len++) for (int inside = 0; inside < len; inside++) {
+        unsigned char *d = edge - inside;
+        ssize_t r;
+        if (inside) memset(d, 0xA5, inside);
+        if (pwrite(fd, pat, len, 0) != len) { ce_fail("seed2", 0, len, inside, -1); continue; }
+        errno = 0;
+        r = pread(fd, d, len, 0);
+        if (inside == 0) { if (r != -1 || errno != EFAULT) ce_fail("rd0", 0, len, inside, r); }
+        else if (r != inside) ce_fail("rdshort", 0, len, inside, r);
+        else if (memcmp(d, pat, inside)) ce_fail("rdbytes2", 0, len, inside, r);
+        if (inside) memcpy(d, pat, inside);
+        errno = 0;
+        r = pwrite(fd, d, len, 0);
+        if (inside == 0) { if (r != -1 || errno != EFAULT) ce_fail("wr0", 0, len, inside, r); }
+        else if (r != inside) ce_fail("wrshort", 0, len, inside, r);
+        else {
+            ssize_t g = pread(fd, tmp, inside, 0);
+            if (g != inside || memcmp(tmp, pat, inside)) ce_fail("wrbytes2", 0, len, inside, g);
+        }
+    }
+    result("copy_edge", ce_bad == 0, ce_bad ? ce_why : NULL);
+    close(fd); munmap(a, 3 * PG);
+}
+
 int main(int argc, char **argv) {
     int only_console = argc > 1 && strcmp(argv[1], "console") == 0;
     console_read("console_read", b_console);
     console_read("console_read_data", d_console);
-    if (!only_console) { pipe_cases(); file_read(); sock_read(); pty_read(); anon_read(); }
+    if (!only_console) { pipe_cases(); file_read(); sock_read(); pty_read(); anon_read(); copy_edge(); }
     printf("uaccesstest: %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;
 }
