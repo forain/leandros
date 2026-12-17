@@ -360,6 +360,8 @@ unsafe fn ph_caps() -> bool {
     ];
     for (id, nm) in zero.iter() {
         let v = ioctl(kvm, KVM_CHECK_EXTENSION, *id);
+        // ARM_MTE is 1 exactly when the host has MTE (Linux: system_supports_mte()); the excmte phase covers it
+        if *id == 205 && (v == 0 || v == 1) { continue; }
         if v != 0 { Line::new().s(b"KVMTEST caps FAIL ").s(nm).s(b" must be 0, got ").d(v as u64).flush(); FAIL += 1; ok = false; }
     }
     if ioctl(kvm, KVM_CHECK_EXTENSION, 9999usize) != 0 { ok = fail(n, b"unknown cap 9999 must be 0", 0) && ok; }
@@ -1396,7 +1398,9 @@ unsafe fn ph_excifetch() -> bool {
     let kvm = open_kvm();
     if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
     let Some((ps, spsr, esr, elr, far)) = exc_case(n, kvm, &blob::EXC_IFETCH) else { return false; };
-    if !want(n, b"SPSR_EL1 (want the guest's 0x3c5)", spsr, 0x3c5) { return false; }
+    // the guest's `br` leaves PSTATE.BTYPE (SPSR bits 11:10) nonzero on a BTI host and the abort saves it, as on hardware;
+    // the handler's own PSTATE below has BTYPE cleared
+    if !want(n, b"SPSR_EL1 (want the guest's 0x3c5, BTYPE aside)", spsr & !0xc00, 0x3c5) { return false; }
     if !want(n, b"ESR_EL1 (want EC=0x21 IL=1 IFSC=0x10 external abort)", esr, 0x8600_0010) { return false; }
     if !want(n, b"ELR_EL1 (want the faulting fetch address)", elr, MMIO_GPA) { return false; }
     if !want(n, b"FAR_EL1 (want the faulting fetch address)", far, MMIO_GPA) { return false; }
