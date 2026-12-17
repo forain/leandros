@@ -94,7 +94,7 @@ fn desired() -> BTreeMap<Vec<u8>, Want> {
             w.insert(b"watchdog0".to_vec(), Want { blk: false, rdev, mode, uid, gid, ino: None });
         }
     }
-    for (name, maj, min, private) in block::visible_nodes() {
+    for (name, maj, min, private) in block::devtmpfs_nodes() {
         let (mode, gid) = if private { (0o600, 0) } else { (0o660, 6) };
         w.insert(name, Want { blk: true, rdev: makedev(maj, min), mode, uid: 0, gid, ino: None });
     }

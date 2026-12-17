@@ -605,6 +605,13 @@ pub fn visible_nodes() -> alloc::vec::Vec<(alloc::vec::Vec<u8>, u32, u32, bool)>
     b.iter().filter(|e| e.in_use && !e.special).map(|e| (e.name().to_vec(), e.major, e.minor, e.private)).collect()
 }
 
+/// Nodes devtmpfs creates: every registered device, including the hidden/special boot-FAT
+/// `/dev/vdc` (hidden only from `/sys/class/block` and listings of the registry, not from `/dev`).
+pub fn devtmpfs_nodes() -> alloc::vec::Vec<(alloc::vec::Vec<u8>, u32, u32, bool)> {
+    let b = synced();
+    b.iter().filter(|e| e.in_use).map(|e| (e.name().to_vec(), e.major, e.minor, e.private)).collect()
+}
+
 /// True when the disk backend has devices the registry has not seen yet (or lost some).
 pub fn stale() -> bool {
     use core::sync::atomic::Ordering;
