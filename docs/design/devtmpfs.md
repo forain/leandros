@@ -214,3 +214,17 @@ Findings:
 - What is left (~3 %): `walk_fast` hit (hash, per-CPU cache CAS, 120-byte `Node` copies), the `SERVES` read lock in
   `with_direct`. A per-CPU /dev node memo validated by `cgen`/epoch would remove both.
 
+
+## Default node modes (lane devmodes)
+
+Defaults follow udev/Linux: `/dev/console` root:root 0600, `/dev/tty0..6` root:tty (gid 5) 0620, media
+controller nodes (major 239: `media*`, `media-request`) root:video 0660. `/dev/input/hotplug` (10,240) stays 0666:
+it is a read-only uevent stream read by the libudev stand-in in processes outside the `input` group. Non-root
+openers of the tightened nodes were checked: the libseat shim runs as root, greetd/COSMIC sessions inherit their
+stdio, and Firefox/ffmpeg decode users are in `video`.
+
+`fstat` on a dynamic-device fd and `dyn_dev_may_write` (pipewire's legacy IPC gate) report/check the devtmpfs
+node's own mode and owner (`dyn_dev_node_meta`: the node is looked up by its registered path on the /dev mount), so
+chmod/chown of `/dev/pipewire` etc. take effect; the by-number table is only the fallback. A failing
+`devtmpfs_init` now panics at boot instead of leaving a degraded /dev.
+Tests: `cdevtest` `dev_default_modes`.

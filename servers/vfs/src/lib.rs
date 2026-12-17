@@ -17418,6 +17418,33 @@ fn mounted_lstat(port: u32, path: &[u8]) -> Result<(u32, u32, u32, u64), i32> {
     mounted_lstat_n(port, path).map(|(m, u, g, i, _)| (m, u, g, i))
 }
 
+/// st_rdev of `path` (lstat), alongside mode/uid/gid.
+fn mounted_lstat_rdev(port: u32, path: &[u8]) -> Result<(u32, u32, u32, u64), i32> {
+    let mut pb: Vec<u8> = Vec::new();
+    if pb.try_reserve_exact(path.len() + 1).is_err() { return Err(-12); }
+    pb.extend_from_slice(path);
+    pb.push(0);
+    let mut st = [0u64; 24];
+    let mut m = Message::empty();
+    m.tag = VFS_LSTAT;
+    m.data[0..8].copy_from_slice(&(pb.as_ptr() as u64).to_le_bytes());
+    m.data[8..16].copy_from_slice(&(st.as_mut_ptr() as u64).to_le_bytes());
+    let r = reply_val(&call_port(port, m));
+    if r < 0 { return Err(r as i32); }
+    let p = st.as_ptr() as *const u8;
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        let (mode, uid, gid, rdev) = ((p.add(24) as *const u32).read_unaligned(),
+            (p.add(28) as *const u32).read_unaligned(), (p.add(32) as *const u32).read_unaligned(),
+            (p.add(40) as *const u64).read_unaligned());
+        #[cfg(not(target_arch = "x86_64"))]
+        let (mode, uid, gid, rdev) = ((p.add(16) as *const u32).read_unaligned(),
+            (p.add(24) as *const u32).read_unaligned(), (p.add(28) as *const u32).read_unaligned(),
+            (p.add(32) as *const u64).read_unaligned());
+        Ok((mode, uid, gid, rdev))
+    }
+}
+
 /// [`mounted_lstat`] plus st_nlink.
 fn mounted_lstat_n(port: u32, path: &[u8]) -> Result<(u32, u32, u32, u64, u64), i32> {
     let mut pb: Vec<u8> = Vec::new();
@@ -18613,6 +18640,12 @@ fn dyn_dev_meta(major: u32, minor: u32) -> xattr::FileMeta {
         (226, m) if m < 128 => xattr::FileMeta { mode: S_IFCHR | 0o660, uid: 0, gid: GID_VIDEO },
         // /dev/video* (V4L2 capture): root:video 0660, as udev does.
         (81, _) => xattr::FileMeta { mode: S_IFCHR | 0o660, uid: 0, gid: GID_VIDEO },
+        // /dev/media-request stays 0666: on Linux a request fd is an anonymous inode and
+        // access is granted by the /dev/mediaN fd; MEDIA_IOC_REQUEST_ALLOC opens it with
+        // the caller's creds, so 0660 would break sandboxed holders of a passed media fd.
+        (239, 255) => xattr::FileMeta { mode: S_IFCHR | 0o666, uid: 0, gid: 0 },
+        // /dev/media* (major 239): root:video 0660, as udev does.
+        (239, _) => xattr::FileMeta { mode: S_IFCHR | 0o660, uid: 0, gid: GID_VIDEO },
         // /dev/netctl: everyone reads state, root and netdev may manage. The
         // net server records per open whether it was opened for writing and
         // refuses mutating ioctls on a read-only open (EPERM).
@@ -18627,7 +18660,24 @@ fn dyn_dev_meta(major: u32, minor: u32) -> xattr::FileMeta {
 /// with this major/minor — the check open(2) makes, for a server whose
 /// clients reach it without an open (the audio server's legacy IPC port).
 pub fn dyn_dev_may_write(major: u32, minor: u32, pid: u32) -> bool {
-    xattr::may_access(&dyn_dev_meta(major, minor), &cred_of(pid), None, xattr::MAY_WRITE)
+    xattr::may_access(&dyn_dev_node_meta(major, minor), &cred_of(pid), None, xattr::MAY_WRITE)
+}
+
+/// Owner/mode of a dynamic device: the devtmpfs node's own (what chmod/chown
+/// changed), else the by-number default of [`dyn_dev_meta`].
+fn dyn_dev_node_meta(major: u32, minor: u32) -> xattr::FileMeta {
+    if devtmpfs::on() {
+        if let (Some(path), Some(port)) = (cdev::path_of(major, minor), dev_route_port()) {
+            // Only a character-device node with this very number counts: a symlink or
+            // regular file planted at the canonical path must not supply the meta.
+            if let Ok((mode, uid, gid, rdev)) = mounted_lstat_rdev(port, path.as_bytes()) {
+                if mode & 0o170000 == 0o020000 && rdev == makedev(major, minor) {
+                    return xattr::FileMeta { mode: (mode & 0o177777) as u16, uid, gid };
+                }
+            }
+        }
+    }
+    dyn_dev_meta(major, minor)
 }
 
 /// [`dyn_dev_meta`] from a dev_t in [`makedev`]'s encoding.
@@ -19463,7 +19513,7 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
     // and libudev keys on it. The rdev comes from the registry (port, dev_id).
     if let VnodeKind::DynamicDevice { port, dev_id, .. } = kind {
         let rdev = lookup_device_rdev(port, dev_id);
-        let m = dyn_dev_meta_rdev(rdev);
+        let m = dyn_dev_node_meta(((rdev >> 8) & 0xfff) as u32, ((rdev & 0xff) | ((rdev >> 12) & !0xff)) as u32);
         write_stat_full_rdev(stat_ptr, m.mode as u32, 1, 0, 0, m.uid, m.gid, rdev);
         return ok_reply();
     }

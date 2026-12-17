@@ -147,6 +147,11 @@ pub fn port_by_path(path: &[u8]) -> Option<(u32, u32, bool)> {
     })
 }
 
+/// The canonical /dev path a port-backed device is registered under.
+pub fn path_of(major: u32, minor: u32) -> Option<&'static str> {
+    tab().by_num.get(&(major, minor)).and_then(|e| match e.ops { Ops::Port { .. } | Ops::Pending => Some(e.path), _ => None })
+}
+
 /// Paths of every port-backed device in registration order (enumerating `/dev`).
 pub fn port_paths() -> Vec<&'static str> {
     let t = tab();

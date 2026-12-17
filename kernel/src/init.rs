@@ -108,7 +108,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     vfs_server::devtmpfs::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     {
         let r = memfs_server::devtmpfs_init();
-        serial_print_str(if r == 0 { "[INIT] devtmpfs on memfs\n" } else { "[INIT] ERROR: devtmpfs mount failed\n" });
+        if r != 0 { panic!("devtmpfs: mounting /dev on memfs failed (rc={}); refusing to boot with a degraded /dev", r); }
+        serial_print_str("[INIT] devtmpfs on memfs\n");
     }
     #[cfg(feature = "drv-fuse-fs")]
     if let Some(p) = fuse_server::init(0) {
