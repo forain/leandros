@@ -88,6 +88,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -1942,15 +1943,62 @@ static void deleted_fd(const char *dir) {
     }
     int fd2 = open(lp, O_RDONLY);
     char buf[8] = {0};
-    if (fd2 < 0 && errno == ENOENT && strncmp(dir, "/tmp", 4)) {
-        /* known gap: an unlinked file of a mounted filesystem cannot be reopened by its dead path yet */
-        close(fd);
-        skip(nm, "reopen of an unlinked mounted file through /proc/self/fd (open by handle)");
-        return;
-    }
     if (fd2 < 0 || read(fd2, buf, 8) != 3 || memcmp(buf, "abc", 3)) { fail(nm, "reopen through the deleted link: %s", strerror(errno)); if (fd2 >= 0) close(fd2); close(fd); return; }
-    close(fd2); close(fd);
+    close(fd2);
+    /* Linux re-runs may_open on the inode: a reopen may ask a different access mode than the fd had, and O_TRUNC works. */
+    int ro = open(lp, O_RDONLY);
+    int rw = ro >= 0 ? open(lp, O_WRONLY) : -1;
+    if (rw < 0 || write(rw, "Z", 1) != 1 || pread(fd, buf, 3, 0) != 3 || memcmp(buf, "Zbc", 3)) {
+        fail(nm, "write reopen of the deleted file: %s", strerror(errno)); if (ro >= 0) close(ro); if (rw >= 0) close(rw); close(fd); return;
+    }
+    close(ro); close(rw);
+    int tr = open(lp, O_WRONLY | O_TRUNC);
+    if (tr < 0 || fstat(fd, &a) || a.st_size != 0 || a.st_nlink != 0) {
+        fail(nm, "O_TRUNC reopen: %s size %ld", strerror(errno), (long)a.st_size); if (tr >= 0) close(tr); close(fd); return;
+    }
+    close(tr); close(fd);
     pass(nm);
+}
+
+/* A descriptor keeps its mount: a write or truncating reopen through /proc/self/fd/N of a file opened via a
+ * read-only bind mount is EROFS even when the file is unlinked; a read-only reopen still works. */
+static void fd_reopen_romount(const char *dir) {
+    char nm[64];
+    snprintf(nm, sizeof nm, "fd_reopen_romount[%s]", dir);
+    char src[256], bnd[256], f[300], g[300], lp[64];
+    snprintf(src, sizeof src, "%s/psl6ro.%d", dir, (int)getpid());
+    snprintf(bnd, sizeof bnd, "%s/psl6rb.%d", dir, (int)getpid());
+    snprintf(f, sizeof f, "%s/f", src);
+    snprintf(g, sizeof g, "%s/f", bnd);
+    if (mkdir(src, 0755) || mkdir(bnd, 0755)) { skip(nm, "(cannot make dirs)"); return; }
+    int fd = -1, w = open(f, O_CREAT | O_WRONLY, 0644);
+    if (w < 0 || write(w, "abc", 3) != 3) { skip(nm, "(cannot create file)"); goto out; }
+    close(w);
+    if (mount(src, bnd, NULL, MS_BIND, NULL) || mount(NULL, bnd, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL)) {
+        skip(nm, "(no ro bind mount)"); goto out;
+    }
+    fd = open(g, O_RDONLY);
+    if (fd < 0) { fail(nm, "open via bind: %s", strerror(errno)); goto umnt; }
+    if (unlink(f)) { fail(nm, "unlink: %s", strerror(errno)); goto umnt; }
+    snprintf(lp, sizeof lp, "/proc/self/fd/%d", fd);
+    int a = open(lp, O_RDWR), ae = errno;
+    int b = open(lp, O_RDONLY | O_TRUNC), be = errno;
+    if (a >= 0 || ae != EROFS) { fail(nm, "O_RDWR reopen via ro mount: fd %d %s (want EROFS)", a, strerror(ae)); if (a >= 0) close(a); }
+    else if (b >= 0 || be != EROFS) { fail(nm, "O_TRUNC reopen via ro mount: fd %d %s (want EROFS)", b, strerror(be)); if (b >= 0) close(b); }
+    else {
+        char buf[8] = {0};
+        int c = open(lp, O_RDONLY);
+        if (c < 0 || read(c, buf, 8) != 3) fail(nm, "O_RDONLY reopen: %s", strerror(errno));
+        else if (fchmod(c, 0600) == 0 || errno != EROFS) fail(nm, "fchmod on the reopened fd of a ro mount: %s (want EROFS)", strerror(errno));
+        else pass(nm);
+        if (c >= 0) close(c);
+    }
+umnt:
+    if (fd >= 0) close(fd);
+    umount(bnd);
+out:
+    unlink(f);
+    rmdir(src); rmdir(bnd);
 }
 
 /* Inode numbers of /proc nodes do not change between lookups, and stat == fstat. */
@@ -2411,6 +2459,7 @@ int main(int argc, char **argv) {
     dead_pid();
     zombie();
     for (int i = 0; i < ndirs; i++) deleted_fd(dirs[i]);
+    for (int i = 0; i < ndirs; i++) fd_reopen_romount(dirs[i]);
     proc_stable_ino();
     proc_seq_short();
     environ_fdpass();

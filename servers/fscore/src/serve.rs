@@ -976,6 +976,27 @@ impl Serve {
             None => { self.fs.release(Ino(ino), fh); None }
         }
     }
+    /// Open-by-handle (`open("/proc/self/fd/N")`): a fresh open of the inode behind regular open file `fid`, even when its
+    /// last name is gone. As on Linux the permission check is the inode's, for the new access mode and the caller `pid`
+    /// (not the original descriptor's mode); EROFS, O_TRUNC and the set-id kill follow `open_finish_v`. `None`: not a
+    /// regular open file of this mount (the caller falls back to the path). `Some(v)`: the new open file, or `-errno`.
+    pub fn reopen_fid(&self, host: &dyn Host, fid: u64, flags: u64, pid: u32) -> Option<i64> {
+        let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
+        let flags = flags & !(O_CREAT | O_EXCL);
+        let lc = LazyCred::new(host, pid);
+        let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return Some(e.neg()) };
+        Some(self.open_finish_v(host, Node { ino, v }, &path, flags, &lc, false, &[]))
+    }
+    /// `O_TRUNC` of regular open file `fid` (set-id bits dropped first), for a reopen by handle that checked its target first.
+    pub fn truncate_fid(&self, host: &dyn Host, fid: u64, pid: u32) -> i64 {
+        let Some((ino, dir, ..)) = self.file_info(fid) else { return erv(EBADF) };
+        if dir || !self.fs.trait_mutations() { return 0; }
+        let lc = LazyCred::new(host, pid);
+        if let Err(e) = self.kill_priv(host, ino, lc.cred(), lc.cx()) { return erv(e); }
+        let r = self.fs.setattr(Ino(ino), &SetAttr { mask: sa::SIZE, size: 0, ..SetAttr::default() }, lc.cx());
+        self.drop_inode(ino);
+        match r { Ok(_) => 0, Err(e) => erv(e) }
+    }
     /// A stacking fs: the real file a mapping of open file `fid` must map (see `FileOps::map_target`). A redirected
     /// shared mapping puts the inode in `nocache` and drops its pages from this mount's own cache, so read(2) keeps
     /// seeing the mapped stores (they live under the real key).
