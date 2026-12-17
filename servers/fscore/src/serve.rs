@@ -325,6 +325,14 @@ const ROOT_KEY: u64 = u64::MAX;
 const PC_KEY: u64 = u64::MAX - 1;
 /// `ino` of a negative path-cache entry (a walk that ended in ENOENT).
 const PC_NEG: u64 = u64::MAX - 2;
+/// Called after every open file is released (close, close_flush, close_direct), possibly under the SERVES read guard:
+/// the hook may only touch atomics and wake a waiter (used to reap lazily unmounted mounts).
+static RELEASE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn set_release_hook(f: fn()) { RELEASE_HOOK.store(f as usize, SeqCst); }
+fn release_hook() {
+    let p = RELEASE_HOOK.load(SeqCst);
+    if p != 0 { let f: fn() = unsafe { core::mem::transmute(p) }; f(); }
+}
 /// `fscore.pcache=`: 0 off, 1 on (default), 2 verify (every hit is re-walked and compared; mismatches counted, the fresh result used).
 static PCACHE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
 static PC_MISMATCH: AtomicU64 = AtomicU64::new(0);
@@ -1033,6 +1041,7 @@ impl Serve {
     pub fn close(&self, fid: u64) {
         let f = self.files.lock(fid).remove(fid);
         if let Some(f) = f { self.fs.release(Ino(f.ino), f.fh); }
+        release_hook();
     }
     /// close(2): flush (its error is the close's), then release.
     pub fn close_flush(&self, fid: u64) -> R<()> {
@@ -1040,6 +1049,7 @@ impl Serve {
         let Some(f) = f else { return Ok(()) };
         let r = if f.dir { Ok(()) } else { self.fs.flush(Ino(f.ino), f.fh) };
         self.fs.release(Ino(f.ino), f.fh);
+        release_hook();
         r
     }
     /// `read_at` for open file `fid`: an O_DIRECT descriptor (x86_64 value 0o40000, the syscall layer
@@ -1365,6 +1375,7 @@ impl Serve {
         let Some(f) = self.files.lock(fid).remove(fid) else { return EBADF.neg() };
         let r = if f.dir { Ok(()) } else { self.fs.flush(Ino(f.ino), f.fh) };
         self.fs.release(Ino(f.ino), f.fh);
+        release_hook();
         match r { Ok(()) => 0, Err(e) => e.neg() }
     }
 
