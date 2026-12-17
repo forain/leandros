@@ -552,6 +552,11 @@ class Fsck:
         # (sum_blk_addr): umount pack: data at total-7, node at total-4;
         # any other pack: data at total-4, node from the SSA area.
         tot, umount = r32(cp, 136), r32(cp, 132) & 1
+        foot = v.raw(v.cp_addr + tot - 1) if 2 < tot <= bps else None
+        if foot is None or r64(foot, 0) != r64(cp, 0):
+            # torn pack: Linux validate_checkpoint rejects it, its tail is stale
+            print("note: cp footer version != header: torn pack, cp tail summary checks skipped")
+            cur = []
         for t, seg in enumerate(cur):
             if seg >= v.seg_cnt_main or (t >= 3 and not umount):
                 continue
