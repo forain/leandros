@@ -904,7 +904,7 @@ impl Serve {
                 if host.strict_links() {
                     let mut t = Vec::new();
                     let same = self.strict_samedir.load(core::sync::atomic::Ordering::Relaxed) && self.fs.readlink(Ino(node.ino), &mut t).is_ok()
-                        && !t.is_empty() && t != b"." && t != b".." && !t.contains(&b'/');
+                        && !t.is_empty() && t != b"." && t != b".." && (!t.contains(&b'/') || strict_thread_link(&t));
                     if !same { return Err(Wr::E(Errno(4100))); }
                 }
                 if node.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(node.ino), Access::Follow, cx)?; }
@@ -1772,3 +1772,11 @@ impl Serve {
 }
 
 pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.read().iter().find(|e| e.0 == port).map(|e| e.1.clone()) }
+
+/// The synth-owned `thread-self` link text `<digits>/task/<digits>` (exactly that grammar: no `.`/`..`, not absolute).
+fn strict_thread_link(t: &[u8]) -> bool {
+    let mut it = t.split(|&b| b == b'/');
+    let (Some(a), Some(m), Some(b), None) = (it.next(), it.next(), it.next(), it.next()) else { return false };
+    let num = |x: &[u8]| !x.is_empty() && x.len() <= 10 && x.iter().all(|c| c.is_ascii_digit());
+    num(a) && m == b"task" && num(b)
+}

@@ -2813,12 +2813,10 @@ fn proc_synth_owned(path: &[u8]) -> bool {
         && path.strip_prefix(b"/proc").map_or(false, |rem| rem.len() > 1 && proc_claim(rem))
 }
 
-/// An `open` of `path` that skips the VFS intercept chain and reaches the synth mount. Not yet: a write open of `comm` (the
-/// intercept's owner-or-CAP_DAC_OVERRIDE rule ignores `dumpable`; the synth node's owner is the dump owner, as Linux's, and pstest
-/// has a setresuid'd child rename itself) and the `thread-self/...` spellings (the strict-links resolver re-walks them textually).
-fn proc_open_on_synth(path: &[u8], flags: u32) -> bool {
-    proc_synth_owned(path) && !(flags & 3 != 0 && path.ends_with(b"/comm")) && !path.starts_with(b"/proc/thread-self/")
-}
+/// An `open` of `path` that skips the VFS intercept chain and reaches the synth mount (write opens of `comm` and the
+/// `thread-self/...` spellings included: the node owner is the dump owner and the strict-links resolver accepts the synth
+/// `<tgid>/task/<tid>` link text).
+fn proc_open_on_synth(path: &[u8], _flags: u32) -> bool { proc_synth_owned(path) }
 
 /// Which remainders (`/name`, relative to `/proc`) the synth mount claims: the root, `/sys/**`, the global names, `self` and
 /// `thread-self` (links the Serve walk follows), `<pid>[/task/<tid>]/<moved file>` of a live process and
@@ -2836,6 +2834,7 @@ pub fn proc_claim(rem: &[u8]) -> bool {
     let r = r.strip_suffix(b"/").unwrap_or(r);
     if r.first().map_or(false, |c| c.is_ascii_digit()) { return proc_pid_file_claim(rem); }
     if r == b"self" || r == b"thread-self" || PROC_SYNTH_NAMES.contains(&r) { return true; }
+    if let Some(f) = r.strip_prefix(b"thread-self/") { return proc_moved_file(f); }
     match r.strip_prefix(b"self/") { Some(f) => proc_moved_file(f) || (pid_dirs_on_synth() && proc_moved_dir(f, None)), None => false }
 }
 
@@ -3110,10 +3109,27 @@ pub fn proc_pid_owner(vname: &[u8], tname: Option<&[u8]>) -> (u32, u32) {
     proc_family_tid(vname, tname).map_or((0, 0), sched::cred::proc_dump_owner)
 }
 
-/// Write to `/proc/<vname>[/task/<tname>]/comm` by `reader`: the owner or CAP_DAC_OVERRIDE; sets the thread's name. Errno (negative) on failure.
+/// Open gate of `/proc/<vname>/task/<tname>/comm` for a write open by `caller` (Linux `proc_tid_comm_permission`): a caller in the
+/// same thread group as the thread may open it with any mask, bypassing DAC (even when non-dumpable and root-owned); anyone else
+/// gets plain DAC against the dump owner (mode 0644: the owner or CAP_DAC_OVERRIDE may write).
+pub fn proc_comm_open_gate(vname: &[u8], tname: &[u8], caller: u32) -> Result<(), i32> {
+    let tid = proc_family_tid(vname, Some(tname)).ok_or(-2)?;
+    if sched::tgid_of(caller) == sched::tgid_of(tid) { return Ok(()); }
+    let (owner, _) = sched::cred::proc_dump_owner(tid);
+    if sched::fsuid_of(caller) == owner || sched::caps::host_capable_of(caller, sched::caps::CAP_DAC_OVERRIDE) { Ok(()) } else { Err(-13) }
+}
+
+/// Write to `/proc/<vname>[/task/<tname>]/comm` by `reader`: the open already passed the DAC gate (see [`proc_comm_open_gate`]); only
+/// the caller's own thread group may rename, EINVAL for any other process (root included). Sets the thread's name. Errno (negative) on failure.
 pub fn proc_comm_store(vname: &[u8], tname: Option<&[u8]>, data: &[u8], reader: u32) -> Result<usize, i32> {
     let Some(tid) = proc_family_tid(vname, tname) else { return Err(-3) };
-    if !sched::caps::host_capable_of(reader, sched::caps::CAP_DAC_OVERRIDE) && sched::euid_of(reader) != sched::euid_of(tid) { return Err(-13); }
+    // Linux `comm_write`: open is plain DAC against the dump owner (done by the synth node); the rename itself is only
+    // for the caller's own thread group, EINVAL for any other process (root included).
+    if sched::tgid_of(reader) != sched::tgid_of(tid) {
+        // The synth open admits a userns-root (kuid 0 without host caps); the DAC answer comes before the group check.
+        if !sched::caps::host_capable_of(reader, sched::caps::CAP_DAC_OVERRIDE) && sched::euid_of(reader) != sched::euid_of(tid) { return Err(-13); }
+        return Err(-22);
+    }
     let n = data.len().min(15);
     let mut l = n;
     if l > 0 && data[l - 1] == b'\n' { l -= 1; }
