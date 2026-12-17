@@ -52,12 +52,14 @@ def main(argv):
         return selftest()
     arch, iters, seed = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), 4, int(time.time())
     keep_dir = None
+    wberr_only = False
     i = 0
     while i < len(argv):
         a = argv[i]
         if a in ("aarch64", "x86_64"): arch = a
         elif a == "--iters": iters = int(argv[i + 1]); i += 1
         elif a == "--seed": seed = int(argv[i + 1]); i += 1
+        elif a == "--wberr-only": wberr_only = True
         elif a == "--keep-fail": keep_dir = os.path.abspath(argv[i + 1]); i += 1
         else: sys.exit(__doc__)
         i += 1
@@ -107,7 +109,7 @@ def main(argv):
 
     prev = None
     pre_img = ""
-    for it in range(iters + 2):
+    for it in range(0 if wberr_only else iters + 2):
         crash = it > 0 and it <= iters
         cmdline = f"f2fs.crashpt={rnd.randint(200, 30000)} f2fs.crashpt_mount=2" if crash else None
         boot(cmdline)
@@ -233,6 +235,26 @@ def main(argv):
         print(f"iter {it}: fsck of crashed image: {'PASS' if ok else 'FAIL'} {detail}", flush=True)
         if not ok: fails.append(f"iter {it}: fsck of crashed image")
         prev = (d, acked, dels, kmax, rens, enos, text)
+    if not fails and "fscore.fs=" in os.environ.get("F2FSFULL_CMDLINE", ""):
+        print("wberr: skipped (old-path boot: errseq lives in the served path)", flush=True)
+    elif not fails:
+        # lane f2fswb: a background writeback failure (ENOSPC) reaches fsync (per inode) and syncfs (per mount) once.
+        boot(None)
+        if not mount():
+            fails.append("wberr: mount failed")
+        else:
+            wb = run("/bin/f2fstest wberr /mnt/cr/wb", 300)
+            ok = "WBERR_PASS" in wb
+            print(f"wberr: {'PASS' if ok else 'FAIL'}", flush=True)
+            if not ok:
+                fails.append("wberr")
+                for l in wb.splitlines():
+                    if "FAIL" in l: print("   ", l[:120], flush=True)
+            run("umount /mnt/cr && sync && echo UMOUNT_OK", 120)
+        driver.cmd_stop()
+        ok, detail = cr.fsck(img, strict_leaks=True)
+        print(f"wberr: fsck: {'PASS' if ok else 'FAIL'} {detail}", flush=True)
+        if not ok: fails.append("wberr fsck")
     if os.path.exists(boot_copy): os.unlink(boot_copy)
     print(f"f2fsfulltest: {'PASS' if not fails else 'FAIL'} {fails}")
     return 0 if not fails else 1

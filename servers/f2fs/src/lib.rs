@@ -3400,42 +3400,6 @@ fn pc_mkclean(batch: &[mm::pagecache::DirtyPage]) {
     }
 }
 
-/// Write back dirty pages of the mount at `port` (all mounts: None).
-/// `mapped`: also pages a shared mapping still holds (msync/fsync/sync),
-/// write-protected before they are copied, in one pass; otherwise only pages
-/// no mapping holds, until none is left.
-fn pc_flush_dirty(port: Option<u32>, mapped: bool) -> usize {
-    if mm::pagecache::dirty_pages() == 0 { return 0; }
-    // Only this file system's own keys: other mounts (FUSE) write their dirty pages back themselves, and a
-    // page taken here for a write-back that cannot happen would hide it from them while it is in flight.
-    let ranges: alloc::vec::Vec<(u64, u64)> = match port {
-        Some(p) => fscore::fast::key_range_of_port(p).into_iter().collect(),
-        None => {
-            let ports: alloc::vec::Vec<u32> = lock_mounts().iter().flatten().map(|m| m.port).collect();
-            ports.into_iter().filter_map(fscore::fast::key_range_of_port).collect()
-        }
-    };
-    let mut written = 0usize;
-    let mut batch: alloc::vec::Vec<mm::pagecache::DirtyPage> = alloc::vec::Vec::new();
-    let passes = if mapped { 1 } else { 64 };
-    for (lo, hi) in ranges {
-        for _ in 0..passes {
-            batch.clear();
-            mm::pagecache::take_dirty(lo, hi, mapped, if mapped { usize::MAX } else { 64 }, &mut batch);
-            if batch.is_empty() { break; }
-            pc_mkclean(&batch);
-            let mut progress = false;
-            for d in batch.iter() {
-                let ok = pc_writeback_page(d);
-                if ok { written += 1; progress = true; }
-                mm::pagecache::writeback_done(d, ok);
-            }
-            if !progress { break; }
-        }
-    }
-    written
-}
-
 /// msync(2) of a shared mapping of the file `key`: write its dirty pages
 /// back; with `sync`, also commit them (a checkpoint).
 pub fn pcache_msync(key: u64, sync: bool) -> isize {
@@ -3480,16 +3444,21 @@ fn pcache_thread() -> ! {
         mm::pagecache::maybe_reclaim();
         if tick % 10 == 0 {
             mm::pagecache::purge();
-            pc_flush_dirty(None, false);
-            // Dirty pages a shared mapping holds never become unmapped in a
-            // long-lived process: write them back too (write-protected
-            // first), every 10 s as Linux's periodic flusher would.
-            if tick % 100 == 0 { pc_flush_dirty(None, true); }
+            // Linux's flusher: the filemap writeback of every mount. Pages a shared mapping holds never become
+            // unmapped in a long-lived process: write them back too (write-protected first), every 10 s.
+            bg_flush_all(tick % 100 == 0, 4096);
             reap_orphans();
         }
         if tick % 300 == 0 { pc_sweep_orphans(); }
         sched::ksync::irq_restore(f);
     }
+}
+
+/// Background writeback of every mounted volume through fscore (errors land in the mapping/superblock errseqs).
+fn bg_flush_all(mapped: bool, max: usize) {
+    if mm::pagecache::dirty_pages() == 0 { return; }
+    let ports: alloc::vec::Vec<u32> = lock_mounts().iter().flatten().map(|m| m.port).collect();
+    for p in ports { fsimpl::flush_bg(p, mapped, max); }
 }
 
 fn start_pcache_thread() {
@@ -10462,14 +10431,9 @@ fn f2fs_dispatch(msg: &Message, caller_pid: u32, target_port: u32) -> Message {
             };
         }
         VFS_FSYNC => {
-            // fsync(2) and sync(2): dirty pages of shared mappings first, then
-            // a checkpoint whose device writes run without the filesystem lock
-            // (`checkpoint_unlocked`, lane loginhang), shared by concurrent
-            // callers (group commit, lane f2fsperf).
-            // The page cache's dirty pages must reach this server as normal
-            // writes BEFORE fsync_port decides from its per-file records
-            // whether a checkpoint is needed (lane fsyncbatch): a file whose
-            // only change is still in the page cache looks clean to it.
+            // Mounts not on `Serve` (fscore.fs=-f2fs / fscore=0, the old path): fsync(2) and sync(2). Dirty pages
+            // of the page cache must reach this server as writes BEFORE fsync_port decides from its per-file
+            // records whether a checkpoint is needed (lane fsyncbatch); route() handles every served mount.
             // data[0] = file id, data[1] = kind (FSYNC_KIND_*; 0 = sync(2)).
             let (fid, kind) = (arg(msg, 0), arg(msg, 1));
             let ino = if kind == FSYNC_KIND_FILE || kind == FSYNC_KIND_DATA {
@@ -10479,7 +10443,7 @@ fn f2fs_dispatch(msg: &Message, caller_pid: u32, target_port: u32) -> Message {
                 let key = page_cache_key(port, ino);
                 pc_flush_dirty_keys(key, key);
             } else {
-                pc_flush_dirty(Some(port), true);
+                fsimpl::flush_bg(port, true, usize::MAX);
             }
             return fsync_port(port, caller_pid, fid, kind);
         }
@@ -11282,7 +11246,7 @@ pub fn remount_by_port(port: u32, ro: bool) -> bool {
 /// many volumes this call checkpointed.
 pub fn shutdown_all() -> usize {
     // Pages stored through shared mappings reach the volume first.
-    if sched::irqctx::can_sleep() && sched::current_pid() != 0 { pc_flush_dirty(None, true); }
+    if sched::irqctx::can_sleep() && sched::current_pid() != 0 { bg_flush_all(true, usize::MAX); }
     let mut mounts = lock_mounts();
     let mut n = 0;
     for slot in mounts.iter_mut() {

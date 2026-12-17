@@ -247,6 +247,24 @@ fn writeback_error_is_reported_once_per_open_file_errseq() {
 }
 
 #[test]
+fn writeback_error_reaches_the_superblock_errseq_once_per_open_file() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    e.fs.put(INO, pattern(2 * P));
+    let mut a = fm.maps.sb.sample();
+    assert_eq!(wr(&fm, 2 * P as u64, 0, b"abc"), 3);
+    e.fs.fail.store(true, Relaxed);
+    assert_eq!(writeback_sb(&fm, 10), (0, 1));
+    assert_eq!(fm.maps.sb.check(&mut a), Err(EIO), "syncfs sees the background error");
+    assert_eq!(fm.maps.sb.check(&mut a), Ok(()), "once");
+    let mut b = fm.maps.sb.sample();
+    assert_eq!(fm.maps.sb.check(&mut b), Ok(()), "an opener after the error sees nothing new");
+    let mut c = 0u32;
+    e.fs.fail.store(false, Relaxed);
+    assert_eq!(fm.maps.sb.check(&mut c), Err(EIO), "an fd that never sampled still sees the seen error once (sample 0)");
+}
+
+#[test]
 fn dirty_throttle_bounds_dirty_pages_and_cannot_deadlock() {
     let e = env(4096);
     let fm = e.fm(WritePolicy::Back);

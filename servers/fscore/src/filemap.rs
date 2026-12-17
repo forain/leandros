@@ -152,9 +152,14 @@ impl ErrSeq {
 pub struct Mapping { pub err: ErrSeq }
 
 /// The inodes of one mount that have a [`Mapping`].
-pub struct Mappings { m: Mutex<BTreeMap<u64, Arc<Mapping>>> }
+pub struct Mappings {
+    m: Mutex<BTreeMap<u64, Arc<Mapping>>>,
+    /// Per-superblock writeback error sequence (Linux `s_wb_err`): every error recorded on any inode of the mount
+    /// is recorded here too; `syncfs(2)` reports it once per open file.
+    pub sb: ErrSeq,
+}
 impl Mappings {
-    pub const fn new() -> Self { Mappings { m: Mutex::new(BTreeMap::new()) } }
+    pub const fn new() -> Self { Mappings { m: Mutex::new(BTreeMap::new()), sb: ErrSeq::new() } }
     pub fn get(&self, ino: Ino) -> Arc<Mapping> {
         self.m.lock().entry(ino.0).or_insert_with(|| Arc::new(Mapping { err: ErrSeq::new() })).clone()
     }
@@ -585,6 +590,7 @@ pub fn writeback(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> (usize,
                     Err(e) if was_live && *e == EAGAIN => { st.writeback_done(d, false); }
                     Err(e) if was_live => {
                         fm.maps.get(ino).err.set(*e);
+                        fm.maps.sb.set(*e);
                         st.writeback_done(d, true);
                         failed += 1;
                     }
