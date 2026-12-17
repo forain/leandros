@@ -85,7 +85,27 @@ pub struct VmaRegion {
     /// mapping (`mremap`), and to name it in `/proc/<pid>/maps`. An absent
     /// page of such a VMA (zapped by truncation) raises SIGBUS.
     pub vmo:       u64,
+    /// Adaptive fault-around state (page-cache hit path only), see [`FaState`].
+    pub fa:        FaState,
 }
+
+/// Per-VMA fault-around history, mutated under the address-space lock the fault holds.
+#[derive(Clone, Copy, Default)]
+pub struct FaState {
+    /// Page index just past the last run a cache-hit fault mapped.
+    pub next: u32,
+    /// Window (pages) of that run; 0 = no history.
+    pub win: u8,
+    /// 0 normal, `FA_RANDOM`, `FA_SEQ` (madvise).
+    pub adv: u8,
+}
+pub const FA_RANDOM: u8 = 1;
+pub const FA_SEQ: u8 = 2;
+/// Largest adaptive window (pages).
+const FA_MAX: usize = 64;
+static FAADAPT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// `mm.faadapt=0` turns adaptive fault-around off (fixed `mm.fawin` window).
+pub fn set_fault_adapt(on: bool) { FAADAPT.store(on, core::sync::atomic::Ordering::Relaxed); }
 
 // ── File-backed VMA hooks ─────────────────────────────────────────────────────
 //
@@ -907,6 +927,7 @@ impl AddressSpace {
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
+            fa: FaState::default(),
         });
 
         true
@@ -974,6 +995,7 @@ impl AddressSpace {
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
+            fa: FaState::default(),
         });
 
         true
@@ -1035,6 +1057,7 @@ impl AddressSpace {
             shm:       if is_shared { Some(crate::shmem::ShmObj::new()) } else { None },
             shm_pgoff: 0,
             vmo: 0,
+            fa: FaState::default(),
         });
         true
     }
@@ -1140,6 +1163,7 @@ impl AddressSpace {
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
+            fa: FaState::default(),
         });
         true
     }
@@ -1264,6 +1288,7 @@ impl AddressSpace {
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
+            fa: FaState::default(),
         });
         true
     }
@@ -1568,7 +1593,14 @@ impl AddressSpace {
                         // Read-only neighbours: batched cache lookups. `faalign=1` maps the
                         // whole file-offset-aligned window around the fault (pages before it
                         // too); otherwise the window starts at the fault and runs forward.
-                        let win = FAWIN.load(Ordering::Relaxed);
+                        let base = FAWIN.load(Ordering::Relaxed);
+                        let (win, grown) = if !FAADAPT.load(Ordering::Relaxed) { (base, false) }
+                            else if region.fa.adv == FA_RANDOM { (1, false) }
+                            else if region.fa.adv == FA_SEQ { (FA_MAX.max(base), true) }
+                            else if region.fa.win != 0 && region.fa.next as usize == page_idx {
+                                let w = (region.fa.win as usize * 2).min(FA_MAX).max(base);
+                                (w, w > base)
+                            } else { (base, false) };
                         // Default window (<=16) stays a small stack array; the big
                         // one is only zero-filled when a larger window is asked for.
                         let mut small = [0usize; 16];
@@ -1577,7 +1609,7 @@ impl AddressSpace {
                             big = [0usize; FAWIN_MAX];
                             &mut big
                         };
-                        let (lo, hi) = if FAALIGN.load(Ordering::Relaxed) {
+                        let (lo, hi) = if FAALIGN.load(Ordering::Relaxed) && !grown {
                             let back = (pg0 as usize & (win - 1)).min(page_idx);
                             (page_idx - back, (page_idx - back + win).min(region_pages))
                         } else { (page_idx, (page_idx + win).min(region_pages)) };
@@ -1609,6 +1641,8 @@ impl AddressSpace {
                             k += 1;
                         }
                         for &ph in &run[k..got] { crate::pageref::unref_or_free(ph, 0); }
+                        region.fa.next = (page_idx + 1 + m) as u32;
+                        region.fa.win = win as u8;
                         // The run is done: skip the per-page loop.
                         i = FAULT_AROUND_PAGES;
                     }
@@ -2159,6 +2193,7 @@ impl AddressSpace {
             shm: tail_shm,
             shm_pgoff: tail_shm_pgoff,
             vmo: tail_vmo,
+            fa: FaState::default(),
         };
 
         match self.regions.iter().position(|r| r.is_none()) {
@@ -3306,6 +3341,26 @@ impl AddressSpace {
             }
         }
         if err != 0 { return err; }
+        if covered != end - addr { -12 } else { 0 }
+    }
+
+    /// `madvise(MADV_NORMAL/RANDOM/SEQUENTIAL)` over `[addr, addr+len)`: sets the fault-around
+    /// hint of the file-backed VMAs it covers (whole VMAs only after splitting). 0 or -ENOMEM.
+    pub fn set_fa_advice(&mut self, addr: usize, len: usize, adv: u8) -> isize {
+        let addr = addr & !(PAGE_SIZE - 1);
+        let end = match addr.checked_add((len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)) {
+            Some(e) => e, None => return -12 };
+        if end == addr { return 0; }
+        self.split_at(addr);
+        self.split_at(end);
+        let mut covered = 0usize;
+        for r in self.regions.iter_mut().filter_map(|r| r.as_mut()) {
+            if r.end <= addr || r.start >= end { continue; }
+            if r.start >= addr && r.end <= end {
+                covered += r.end - r.start;
+                r.fa = FaState { next: 0, win: 0, adv };
+            }
+        }
         if covered != end - addr { -12 } else { 0 }
     }
 
