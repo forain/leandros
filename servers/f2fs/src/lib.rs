@@ -3059,6 +3059,9 @@ fn pc_uncached(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize) -> isize
 /// `n` physically contiguous frames for a fill, or fewer when RAM is
 /// fragmented (down to one). `(first frame, pages)`; pages 0 if none at all.
 fn pc_alloc_run(n: usize) -> (usize, usize) {
+    // User-class gate (as kstore alloc_run): a fill never drains the reserve.
+    let n = mm::buddy::user_budget(n);
+    if n == 0 { return (0, 0); }
     let mut order = 0usize;
     while (1usize << order) < n { order += 1; }
     loop {
