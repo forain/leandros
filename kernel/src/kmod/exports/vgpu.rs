@@ -10,13 +10,26 @@ use crate::kmod::{gate, registry};
 #[cfg(feature = "mod-virtio-gpu")]
 const VG_MODULE: &str = "virtio_gpu";
 
+/// Owner cache: `name_of` takes the registry lock, which IRQ/tick context (fence IRQ, lockwatch notes) must not.
 #[cfg(feature = "mod-virtio-gpu")]
-fn is_vg(owner: KmodId) -> bool {
-    let name = registry::name_of(gate::owner(owner));
-    crate::kmod::name_str(&name) == VG_MODULE
-}
+static VG_CACHE: registry::OwnerCache = registry::OwnerCache::new(VG_MODULE);
+
+/// Lock-free; true only after `vg_bind` succeeded (the module's first kapi, `kapi_vgpu_shared`).
+#[cfg(feature = "mod-virtio-gpu")]
+fn is_vg(owner: KmodId) -> bool { VG_CACHE.is(owner) }
 #[cfg(not(feature = "mod-virtio-gpu"))]
 fn is_vg(_owner: KmodId) -> bool { false }
+
+/// Process-context check that also binds the cache (shared / register).
+#[cfg(feature = "mod-virtio-gpu")]
+fn vg_bind(owner: KmodId) -> bool { VG_CACHE.bind(owner) }
+#[cfg(not(feature = "mod-virtio-gpu"))]
+fn vg_bind(_owner: KmodId) -> bool { false }
+
+pub(super) fn unbind_owner(_id: KmodId) {
+    #[cfg(feature = "mod-virtio-gpu")]
+    VG_CACHE.unbind(_id);
+}
 
 /// IDT vectors the module obtained through `kapi_irq_alloc_vector` (256 bits). It may only attach a handler
 /// to, read the MSI message of, and free vectors it allocated itself: never the timer / IPI / device vectors.
@@ -31,7 +44,7 @@ fn vec_clear(v: u32) -> bool { if v >= 256 { return false; } VG_VECS[(v >> 6) as
 #[cfg(feature = "mod-virtio-gpu")]
 #[no_mangle]
 pub extern "C" fn kapi_vgpu_shared(owner: KmodId) -> *const drivers::vgpu_abi::VgShared {
-    if !is_vg(owner) { return core::ptr::null(); }
+    if !vg_bind(owner) { return core::ptr::null(); }
     &drivers::vgpu_shared::SHARED
 }
 
@@ -49,7 +62,7 @@ pub extern "C" fn kapi_vgpu_shared(_owner: KmodId) -> *const u8 { core::ptr::nul
 pub extern "C" fn kapi_vgpu_register(owner: KmodId, ops: *const u8, size: usize) -> *const drivers::vgpu_abi::VgShared {
     use drivers::vgpu_abi::*;
     let want = core::mem::size_of::<KVirtioGpuOps>();
-    if ops.is_null() || !is_vg(owner) || size < want || (ops as usize) % core::mem::align_of::<KVirtioGpuOps>() != 0 { return core::ptr::null(); }
+    if ops.is_null() || !vg_bind(owner) || size < want || (ops as usize) % core::mem::align_of::<KVirtioGpuOps>() != 0 { return core::ptr::null(); }
     // Header first, as raw words: a fn-pointer field must not be formed from null.
     let hdr = ops as *const u32;
     let (t_size, t_ver, t_guard) = unsafe { (*hdr, *hdr.add(1), *hdr.add(2)) };
