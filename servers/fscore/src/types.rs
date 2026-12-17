@@ -31,6 +31,8 @@ impl OpenFlags {
     pub const DIRECT_IO: u32 = 1;
     pub const KEEP_CACHE: u32 = 2;
     pub const NONSEEKABLE: u32 = 4;
+    /// A DIRECT_IO file whose mmap is allowed anyway (FUSE_DIRECT_IO_ALLOW_MMAP): the mapping uses the page cache.
+    pub const DIO_MMAP: u32 = 8;
     pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
 }
 

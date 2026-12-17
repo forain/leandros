@@ -250,3 +250,17 @@ adapter, and pins the layer ports. For `=m` it then **stages** the resolved laye
 superblock count, like xfs/fuse). Suite `ovlmod` (`ovlmodtest.py`, private `OVERLAY_FS=m` kernel): no overlay at boot, autoload on mount,
 copy-up/create/whiteout through the module, EBUSY while mounted, whole `/bin/ovltest`, reload x3, 100x mount/umount against an rmmod loop,
 `modules.blacklist=overlay`. Farm: `RG_KCFG=ovlmod regress3.sh <ref> x86_64 --suite ovlmod --suite ovl`.
+
+**mmap redirects to the real layer; rmmod with live redirected mappings works (lane ovlmmap3, ABI v5).** `KFsOps` gained the slot
+`map_target(sb, ino, fh, shared, *KRealTarget) -> 0 (out set) | 1 (none) | -errno` (add-only; a v4 module has no slot and the adapter answers
+`Ok(None)`, so a shared map stays ENODEV). `KRealTarget {size, kind = KRT_INO, port, sb, ino}` names the real inode; `fscore::stack::RealTarget::Ino`
+carries the superblock id too. `KLayer` gained `real(ctx, ino, fh, *KRealTarget) -> 0 | 1`, the kernel `Layer.real` closure behind a callback (None for
+FUSE layers). Size handshake: the module sets `KLayer.size` / `KOvlStage.size` to its own struct size before `kapi_ovl_stage_layer` / `_info`; the
+kernel writes only `min(that, its size)` bytes (0 = the v4 length, up to `real`), and the module reads `real` only when the returned `size` covers it.
+The module's `OvlFs::map_target` picks the top layer file, its `real` closure asks the kernel, and `Serve::map_target` returns the target; the
+overlay's own cached pages are dropped at Serve level (the module adapter has no `invalidate` slot). The mapping is registered under the REAL
+`(port, sb, ino)` and pinned on the real fs, so it holds no reference to the overlay module: `umount` of the overlay and `rmmod overlay` succeed
+while a redirected mapping lives (ovlmodtest `maphold`). Residual, as `=y`: after the overlay umount the layer ports are unpinned, so a later umount
+of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers) keep the overlay key and hold the overlay `Serve`, so rmmod stays EBUSY for them.
+
+**Mapping fault read (lane fusemmap2, same ABI v5).** `read_fault(sb, ino, fh, off, dst, len, cx)` is appended after `map_target` and is `FileOps::read_fault`: the read a mapping's page fault issues. A file system whose plain `read_file` bypasses the page cache (FUSE DIRECT_IO) must fill the cache here, or a shared mapping never gets its frame. An empty slot (older module) falls back to `read_file` in the adapter.

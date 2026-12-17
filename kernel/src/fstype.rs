@@ -220,7 +220,7 @@ impl fscore::fast::FastFs for ServeFast {
     fn real_target(&self, port: u32, file_id: u64, shared: bool) -> Option<Result<Option<fscore::stack::RealTarget>, isize>> {
         let sv = fscore::serve::get(port)?;
         if sv.info.name != "overlay" { return None; }
-        // `=m` overlay (no `real` ABI yet): a shared write cannot be redirected and must not be silently lost.
+        // A layer with no redirect target (legacy tmpfs, no fscore inode): a shared write cannot be redirected and must not be silently lost.
         Some(match sv.map_target(file_id, shared) {
             Ok(None) if shared => Err(-19),
             r => r.map_err(|e| e.neg() as isize),
@@ -230,7 +230,13 @@ impl fscore::fast::FastFs for ServeFast {
         match fscore::serve::get(port) { Some(sv) => sv.read_at(ino, pos, dst, len), None => -9 }
     }
     fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
-        if self.remote { return Self::remote_pread(port, file_id, dst, len, pos, sched::current_pid() as u32); }
+        if self.remote {
+            // A mapping's page fault (FUSE module, =m): a DIRECT_IO file still fills the page cache (read_fault).
+            let Some(sv) = fscore::serve::get(port) else { return -9 };
+            let Some((ino, false, fh, ..)) = sv.file_info(file_id) else { return -9 };
+            let cx = Self::remote_cx(sched::current_pid() as u32);
+            return match sv.fs.read_fault(fscore::Ino(ino), fh, pos, dst, len, &cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize };
+        }
         Self::read_fid(port, file_id, dst, len, pos, sched::current_pid() as u32)
     }
     fn can_map(&self) -> bool { self.map }
@@ -245,6 +251,13 @@ impl fscore::fast::FastFs for ServeFast {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
         match sv.file_info(file_id) {
             Some((ino, false, fh, ..)) => match sv.fs.fsync(fscore::Ino(ino), fh, datasync) { Ok(()) => 0, Err(e) => e.neg() as isize },
+            _ => -9,
+        }
+    }
+    fn flush_file(&self, port: u32, file_id: u64) -> isize {
+        let Some(sv) = fscore::serve::get(port) else { return -9 };
+        match sv.file_info(file_id) {
+            Some((ino, false, fh, ..)) => match sv.fs.flush(fscore::Ino(ino), fh) { Ok(()) => 0, Err(e) => e.neg() as isize },
             _ => -9,
         }
     }

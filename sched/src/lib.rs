@@ -7659,6 +7659,8 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             let mut bounce: alloc::vec::Vec<u8> = alloc::vec![0u8; p.len];
             // Major only if the read reached a device: a page-cache hit (or
             // a memory-backed file) is a minor fault, as on Linux.
+            let mut attempt = 0u32;
+            let f = loop {
             let io0 = current_block_reads();
             let got = if p.len == 0 { 0 } else if pagein_eio_injected(pid) {
                 -5 // EIO, injected (mm.pagein_eio=<comm>)
@@ -7666,7 +7668,7 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
                 mm::vmm::file_read(p.cap, p.pos, bounce.as_mut_ptr(), p.len)
             };
             let major = current_block_reads() != io0;
-            let f = match lock_leader_address_space(pid) {
+            let (f, miss) = match lock_leader_address_space(pid) {
                 Some(a) => {
                     let f = unsafe { (*a).install_file_fault(&p, &bounce, got) };
                     if matches!(f, mm::vmm::Fault::Handled) {
@@ -7682,12 +7684,19 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
                             });
                         }
                     }
+                    let miss = unsafe { (*a).nocache_miss };
                     unsafe { unlock_address_space(a); }
-                    f
+                    (f, miss)
                 }
                 // Exiting meanwhile: retrying the access lands in the dying
                 // path above.
-                None => mm::vmm::Fault::Handled,
+                None => (mm::vmm::Fault::Handled, false),
+            };
+            // A shared page the read left out of the page cache: re-read a few times, then SIGBUS.
+            if !miss { break f; }
+            attempt += 1;
+            if attempt >= 8 { break mm::vmm::Fault::Bus; }
+            yield_now("nocache_retry");
             };
             drop(bounce);
             mm::vmm::file_release(p.cap);

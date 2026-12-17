@@ -41,6 +41,8 @@ pub trait FastFs: Sync {
     fn open_flags(&self, _port: u32, _file_id: u64) -> u32 { 0 }
     /// fsync(2) of the inode through open-file slot `file_id`: 0 or a negative errno.
     fn fsync_file(&self, _port: u32, _file_id: u64, _datasync: bool) -> isize { -38 }
+    /// msync(MS_ASYNC) on a remote file: start write-back of its dirty pages (no fsync to the server).
+    fn flush_file(&self, _port: u32, _file_id: u64) -> isize { 0 }
     /// Close an open-file slot (callable where sleeping is not allowed).
     fn close(&self, _port: u32, _file_id: u64) {}
     /// A stacking fs (overlay): the real file behind open-file slot `file_id` for a mapping. None: not stacking
