@@ -19670,32 +19670,63 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
         if let Some((port, fid, fl)) = vfs::mounted_file_of(pid, fd_in) {
             let dfl = vfs::fd_regular_flags(pid, fd_out).unwrap_or(0);
             if fl & O_DIRECT_X86 == 0 && dfl & O_DIRECT_X86 == 0 {
-                while done < want {
+                // Small page-sized segments (the cache holds single frames) are gathered into one 256 KiB write
+                // (one copy instead of a pwrite per page); runs of >= 64 KiB go straight from the frames.
+                const GATHER: usize = 256 * 1024;
+                let mut gb: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                let gok = gb.try_reserve_exact(GATHER).is_ok();
+                let gp = gb.as_mut_ptr();
+                while gok && done < want {
                     if sched::signal::fatal_signal_pending() { if done == 0 { return -4; } fast_used = true; break; }
                     let n = (want - done).min(1 << 20);
                     let base = done;
-                    let mut sunk = 0u64;
-                    let r = fscore::kstore::copy_src(port, fid as u64, (off_in as u64) + base, n, pid, &mut |p, l| {
+                    let mut sunk = 0u64;      // bytes written for this chunk
+                    let mut glen = 0usize;    // bytes waiting in the gather buffer
+                    let mut werr: isize = 0;
+                    let mut bad = false;
+                    let put_out = |p: *const u8, l: usize, sunk: &mut u64, werr: &mut isize, bad: &mut bool| {
                         let mut put = 0usize;
                         while put < l {
                             let w = pwrite_at(pid, fd_out, p as usize + put, l - put,
-                                              (off_out as u64 + base + sunk + put as u64) as usize, 0);
+                                              (off_out as u64 + base + *sunk) as usize, 0);
                             if w <= 0 {
-                                if put == 0 && sunk == 0 { return if w < 0 { w } else { -5 }; }
+                                if *sunk == 0 && put == 0 { *werr = if w < 0 { w } else { -5 }; }
+                                *bad = true;
                                 break;
                             }
                             put += w as usize;
+                            *sunk += w as u64;
                         }
-                        sunk += put as u64;
-                        put as isize
+                    };
+                    let r = fscore::kstore::copy_src(port, fid as u64, (off_in as u64) + base, n, pid, &mut |p, l| {
+                        if bad { return 0; }
+                        if l >= 64 * 1024 {
+                            if glen != 0 { put_out(gp, glen, &mut sunk, &mut werr, &mut bad); glen = 0; if bad { return 0; } }
+                            put_out(p, l, &mut sunk, &mut werr, &mut bad);
+                            return if bad { 0 } else { l as isize };
+                        }
+                        let mut off = 0usize;
+                        while off < l {
+                            let c = (GATHER - glen).min(l - off);
+                            // SAFETY: `gp` holds GATHER bytes; `p` is pinned kernel memory for `l`.
+                            unsafe { core::ptr::copy_nonoverlapping(p.add(off), gp.add(glen), c); }
+                            glen += c; off += c;
+                            if glen == GATHER {
+                                put_out(gp, glen, &mut sunk, &mut werr, &mut bad); glen = 0;
+                                if bad { return off as isize; }
+                            }
+                        }
+                        l as isize
                     });
+                    if glen != 0 && !bad { put_out(gp, glen, &mut sunk, &mut werr, &mut bad); }
                     match r {
                         None => break,
-                        Some(r) if r < 0 => { if done == 0 { return r; } fast_used = true; break; }
-                        Some(r) => {
+                        Some(r) if r < 0 && sunk == 0 => { if done == 0 { return if werr != 0 { werr } else { r }; } fast_used = true; break; }
+                        Some(_) => {
                             fast_used = true;
-                            done += r as u64;
-                            if (r as u64) < n { break; }
+                            if sunk == 0 && werr != 0 && done == 0 { return werr; }
+                            done += sunk;
+                            if bad || sunk < n { break; }
                         }
                     }
                 }
