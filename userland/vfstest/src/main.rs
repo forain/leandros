@@ -5162,6 +5162,33 @@ unsafe fn test_pathsem_on(root: &[u8], name: &[u8]) -> bool {
         chk!(b"truncate f/", syscall2(SYS_TRUNCATE_, ps_p(&mut b[1], base, b"/f/"), 0) as isize, -20);
         chk!(b"truncate lf/", syscall2(SYS_TRUNCATE_, ps_p(&mut b[1], base, b"/lf/"), 0) as isize, -20);
         chk!(b"truncate missing/", syscall2(SYS_TRUNCATE_, ps_p(&mut b[1], base, b"/missing/"), 0) as isize, -2);
+        // pathsem3: statfs / chroot / umount2 / mount target / inotify_add_watch take the same component walk
+        let mut sfb = [0u8; 256];
+        let mut sf = |p: usize| syscall2(SYS_STATFS, p, sfb.as_mut_ptr() as usize) as isize;
+        chk!(b"statfs f/", sf(ps_p(&mut b[1], base, b"/f/")), -20);
+        chk!(b"statfs lf/", sf(ps_p(&mut b[1], base, b"/lf/")), -20);
+        chk!(b"statfs ldang/", sf(ps_p(&mut b[1], base, b"/ldang/")), -2);
+        chk!(b"statfs ls2/../f (dotdot after a symlink is physical)", sf(ps_p(&mut b[1], base, b"/ls2/../f")), -2);
+        chk!(b"statfs ls/", sf(ps_p(&mut b[1], base, b"/ls/")), 0);
+        chk!(b"statfs d/sub/../../f", sf(ps_p(&mut b[1], base, b"/d/sub/../../f")), 0);
+        chk!(b"statfs missing/../f", sf(ps_p(&mut b[1], base, b"/missing/../f")), -2);
+        chk!(b"chroot f/", syscall1(SYS_CHROOT, ps_p(&mut b[1], base, b"/f/")) as isize, -20);
+        chk!(b"chroot lf/", syscall1(SYS_CHROOT, ps_p(&mut b[1], base, b"/lf/")) as isize, -20);
+        chk!(b"chroot ldang/", syscall1(SYS_CHROOT, ps_p(&mut b[1], base, b"/ldang/")) as isize, -2);
+        chk!(b"umount2 f/", syscall2(SYS_UMOUNT2, ps_p(&mut b[1], base, b"/f/"), 0) as isize, -20);
+        chk!(b"umount2 ldang/", syscall2(SYS_UMOUNT2, ps_p(&mut b[1], base, b"/ldang/"), 0) as isize, -2);
+        chk!(b"mount tmpfs on f/", syscall5(SYS_MOUNT_PS, b"none\0".as_ptr() as usize, ps_p(&mut b[1], base, b"/f/"),
+            b"tmpfs\0".as_ptr() as usize, 0, 0) as isize, -20);
+        chk!(b"mount tmpfs on ldang/", syscall5(SYS_MOUNT_PS, b"none\0".as_ptr() as usize, ps_p(&mut b[1], base, b"/ldang/"),
+            b"tmpfs\0".as_ptr() as usize, 0, 0) as isize, -2);
+        let ifd = syscall1(SYS_INOTIFY_INIT1_PS, 0) as isize;
+        if ifd >= 0 {
+            let iw = |p: usize| syscall3(SYS_INOTIFY_ADD_WATCH_PS, ifd as usize, p, 0x100) as isize;
+            chk!(b"inotify f/", iw(ps_p(&mut b[1], base, b"/f/")), -20);
+            chk!(b"inotify lf/", iw(ps_p(&mut b[1], base, b"/lf/")), -20);
+            chk!(b"inotify ldang/", iw(ps_p(&mut b[1], base, b"/ldang/")), -2);
+            close(ifd as i32);
+        }
     }
     // openat2: flag / size / resolve validation and RESOLVE_* (Linux reference values)
     {
@@ -5208,6 +5235,12 @@ unsafe fn test_pathsem_on(root: &[u8], name: &[u8]) -> bool {
 #[cfg(target_arch = "x86_64")]  const SYS_UNLINKAT_PS: usize = 263;
 #[cfg(target_arch = "aarch64")] const SYS_MKDIRAT_PS: usize = 34;
 #[cfg(target_arch = "x86_64")]  const SYS_MKDIRAT_PS: usize = 258;
+#[cfg(target_arch = "aarch64")] const SYS_MOUNT_PS: usize = 40;
+#[cfg(target_arch = "x86_64")]  const SYS_MOUNT_PS: usize = 165;
+#[cfg(target_arch = "aarch64")] const SYS_INOTIFY_INIT1_PS: usize = 26;
+#[cfg(target_arch = "x86_64")]  const SYS_INOTIFY_INIT1_PS: usize = 294;
+#[cfg(target_arch = "aarch64")] const SYS_INOTIFY_ADD_WATCH_PS: usize = 27;
+#[cfg(target_arch = "x86_64")]  const SYS_INOTIFY_ADD_WATCH_PS: usize = 254;
 #[cfg(target_arch = "aarch64")] const SYS_RENAMEAT_PS: usize = 38;
 #[cfg(target_arch = "x86_64")]  const SYS_RENAMEAT_PS: usize = 264;
 
