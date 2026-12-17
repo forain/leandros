@@ -3325,7 +3325,7 @@ fn pcache_thread() -> ! {
             bg_flush_all(tick % 100 == 0, 4096);
             reap_orphans();
         }
-        if tick % 300 == 0 { pc_sweep_orphans(); }
+        if tick % 300 == 0 { pc_sweep_orphans(); sweep_maps_all(); }
         sched::ksync::irq_restore(f);
     }
 }
@@ -3355,6 +3355,12 @@ fn pc_sweep_orphans() {
         let open = with_mount(port, |ms| ino_is_open(ms, ino)).unwrap_or(false);
         if !open { mm::pagecache::drop_file(key); }
     }
+}
+
+/// Forget the idle filemap error sequences of every mount (lane f2fsmap).
+fn sweep_maps_all() {
+    let ports: alloc::vec::Vec<u32> = lock_mounts().iter().flatten().map(|m| m.port).collect();
+    for p in ports { fsimpl::sweep_maps(p); }
 }
 
 /// Reclaim orphans whose last holder was a mapping (lane f2fsfu): a munmap

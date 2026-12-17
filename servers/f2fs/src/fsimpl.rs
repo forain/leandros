@@ -674,8 +674,10 @@ impl fscore::FileOps for F2fsFs {
     fn release(&self, ino: Ino, fh: Fh) {
         if self.since_used.load(core::sync::atomic::Ordering::Acquire) { self.since.lock().remove(&fh.0); }
         if SB_SINCE_USED.load(atomic::Ordering::Acquire) { SB_SINCE.lock().remove(&(self.port, fh.0)); }
-        // A mapping that never saw an error is dropped with its last open file's release.
-        if let Some(m) = maps_of(self.port).peek(ino) { if m.err.sample() == 0 { maps_of(self.port).forget(ino); } }
+        // A mapping that never recorded an error is dropped with a release (an errored one is kept until the sweeper
+        // sees it reported, with no opener and no dirty pages; or until the inode is freed).
+        // `forget_if` checks under the map lock that no writeback holds the mapping, so no error is lost in between.
+        maps_of(self.port).forget_if(ino, |m| m.err.raw() == 0);
         if crate::fast_close(self.port, fh.0 as usize) {
         } else if sched::irqctx::can_sleep() {
             let _ = with_mount(self.port, |ms| handle_close(ms, fh.0));
@@ -781,11 +783,52 @@ impl fscore::FileOps for Commit {
 }
 
 /// Per-mount error sequences (one `Mappings` per port, leaked: a mount's lifetime is the boot's).
+static MAPS: Mutex<alloc::collections::BTreeMap<u32, &'static fscore::filemap::Mappings>> = Mutex::new(alloc::collections::BTreeMap::new());
+// One-entry lock-free cache: the read hot path asks for the same mount over and over.
+static LAST_PORT: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+static LAST_MAP: atomic::AtomicPtr<fscore::filemap::Mappings> = atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Drop the mapping of a freed inode (its errseq dies with it, as Linux's with the inode).
+pub(crate) fn forget_map(port: u32, ino: u32) {
+    if LAST_PORT.load(atomic::Ordering::Acquire) == port && port != 0 {
+        let p = LAST_MAP.load(atomic::Ordering::Acquire);
+        if !p.is_null() && LAST_PORT.load(atomic::Ordering::Acquire) == port { unsafe { &*p }.forget(Ino(ino as u64)); return; }
+    }
+    let m = MAPS.lock().get(&port).copied();
+    if let Some(m) = m { m.forget(Ino(ino as u64)); }
+}
+
+/// Periodic sweep (the `pc_sweep_orphans` cadence), one mount lock for the whole pass: forget the mappings whose error
+/// (if any) was reported, that have no opener and no dirty pages; then enforce the cap on unreported errors by
+/// dropping the lowest not-open inodes' (Linux loses them with the evicted inode; the sb errseq stays).
+/// Unreported errors of open or recent files stay for the next fsync.
+pub(crate) fn sweep_maps(port: u32) {
+    let m = MAPS.lock().get(&port).copied();
+    let Some(m) = m else { return };
+    if m.len() == 0 { return; }
+    let capped = crate::with_mount(port, |ms| {
+        let mut pending = 0usize;
+        for ino in m.inos() {
+            if crate::ino_is_open(ms, ino as u32) { if m.peek(Ino(ino)).map_or(false, |x| x.err.pending()) { pending += 1; } continue; }
+            let key = crate::page_cache_key(port, ino as u32);
+            if key != 0 && mm::pagecache::dirty_in(key, key) != 0 { if m.peek(Ino(ino)).map_or(false, |x| x.err.pending()) { pending += 1; } continue; }
+            if m.forget_if(Ino(ino), |x| !x.err.pending()) { continue; }
+            if m.peek(Ino(ino)).map_or(false, |x| x.err.pending()) { pending += 1; }
+        }
+        let mut dropped = false;
+        if pending > fscore::filemap::MAP_CAP {
+            for ino in m.inos() {
+                if pending <= fscore::filemap::MAP_CAP { break; }
+                if crate::ino_is_open(ms, ino as u32) { continue; }
+                if m.forget_if(Ino(ino), |x| x.err.pending()) { pending -= 1; dropped = true; }
+            }
+        }
+        dropped
+    }).unwrap_or(false);
+    if capped { crate::dbg_str("[f2fs] errseq: mapping cap hit, oldest unreported error dropped\n"); }
+}
+
 fn maps_of(port: u32) -> &'static fscore::filemap::Mappings {
-    static MAPS: Mutex<alloc::collections::BTreeMap<u32, &'static fscore::filemap::Mappings>> = Mutex::new(alloc::collections::BTreeMap::new());
-    // One-entry lock-free cache: the read hot path asks for the same mount over and over.
-    static LAST_PORT: atomic::AtomicU32 = atomic::AtomicU32::new(0);
-    static LAST_MAP: atomic::AtomicPtr<fscore::filemap::Mappings> = atomic::AtomicPtr::new(core::ptr::null_mut());
     if port != 0 && LAST_PORT.load(atomic::Ordering::Acquire) == port {
         let p = LAST_MAP.load(atomic::Ordering::Acquire);
         // Re-check the port: a writer zeroes it before swapping the map.
@@ -953,6 +996,13 @@ pub(crate) fn detach(port: u32) {
     }
     // The open files of the mount are gone: drop their syncfs samples (a reused (port, fh) must not inherit one).
     SB_SINCE.lock().retain(|k, _| k.0 != port);
+    // The mount's error sequences go with it: a reused port must not inherit them. Invalidate the cache first.
+    let mut g = MAPS.lock();
+    if LAST_PORT.load(atomic::Ordering::Acquire) == port {
+        LAST_PORT.store(0, atomic::Ordering::Release);
+        LAST_MAP.store(core::ptr::null_mut(), atomic::Ordering::Release);
+    }
+    g.remove(&port);
 }
 
 /// The open-file slot (`Fh`) behind a `Serve` descriptor id; the id itself when the mount is not on `Serve`.

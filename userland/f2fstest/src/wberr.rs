@@ -19,6 +19,18 @@ mod nr { pub const FSYNC: usize = 82; pub const SYNC: usize = 81; pub const SYNC
 #[cfg(target_arch = "x86_64")]
 mod nr { pub const FSYNC: usize = 74; pub const SYNC: usize = 162; pub const SYNCFS: usize = 306; pub const FTRUNCATE: usize = 77; }
 
+/// `f2fstest wberr2 DIR`: syncfs on a fresh open of the (re)mounted volume reports no stale error.
+pub unsafe fn wberr2(dir: &[u8]) -> i32 {
+    let mut db = [0u8; 256];
+    for (i, &c) in dir.iter().enumerate().take(200) { db[i] = c; }
+    let fd = open(db.as_ptr(), O_RDONLY, 0);
+    if fd < 0 { out(b"FAIL open\n"); return 1; }
+    let r = rc(leandros_libc::syscall::syscall1(nr::SYNCFS, fd as usize));
+    close(fd);
+    if r != 0 { out(b"FAIL syncfs-after-remount got="); out_dec(r); out(b"\n"); return 1; }
+    out(b"WBERR2_PASS\n"); 0
+}
+
 /// 0 or the errno.
 unsafe fn rc(r: isize) -> u64 { if r >= 0 { 0 } else { (-r) as u64 } }
 
@@ -75,7 +87,13 @@ pub unsafe fn wberr(dir: &[u8]) -> i32 {
     let fd_d = open(pa, O_RDWR, 0);
     chk(b"syncfs-new-opener", rc(leandros_libc::syscall::syscall1(nr::SYNCFS, fd_d as usize)), 0);
     leandros_libc::syscall::syscall0(nr::SYNC);
+    // lane f2fsmap: the error was reported on every open file; with all of them closed the sweeper (30 s) drops the
+    // mapping, and a reopen sees no stale error. An errored file that is unlinked leaves nothing behind either.
     close(fd_a); close(fd_b); close(fd_c); close(fd_d);
+    usleep(32_000_000);
+    let fd_e = open(pbig, O_RDWR, 0);
+    chk(b"fsync-after-sweep", rc(leandros_libc::syscall::syscall1(nr::FSYNC, fd_e as usize)), 0);
+    close(fd_e);
     unlink(pbig);
     let mut k = 0;
     while k < n { unlink(path(&mut pb, dir, b"f", Some(k))); k += 1; }

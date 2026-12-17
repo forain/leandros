@@ -243,7 +243,7 @@ def main(argv):
         if not mount():
             fails.append("wberr: mount failed")
         else:
-            wb = run("/bin/f2fstest wberr /mnt/cr/wb", 300)
+            wb = run("/bin/f2fstest wberr /mnt/cr/wb", 420)
             ok = "WBERR_PASS" in wb
             print(f"wberr: {'PASS' if ok else 'FAIL'}", flush=True)
             if not ok:
@@ -251,6 +251,15 @@ def main(argv):
                 for l in wb.splitlines():
                     if "FAIL" in l: print("   ", l[:120], flush=True)
             run("umount /mnt/cr && sync && echo UMOUNT_OK", 120)
+            # lane f2fsmap: unmount + mount again gives a clean syncfs (no error sequence survives the mount).
+            if not mount():
+                fails.append("wberr: remount failed")
+            else:
+                w2 = run("/bin/f2fstest wberr2 /mnt/cr", 120)
+                ok2 = "WBERR2_PASS" in w2
+                print(f"wberr remount syncfs: {'PASS' if ok2 else 'FAIL'}", flush=True)
+                if not ok2: fails.append("wberr remount syncfs")
+                run("umount /mnt/cr && sync && echo UMOUNT_OK", 120)
         driver.cmd_stop()
         ok, detail = cr.fsck(img, strict_leaks=True)
         print(f"wberr: fsck: {'PASS' if ok else 'FAIL'} {detail}", flush=True)
