@@ -890,13 +890,7 @@ int main(int argc, char **argv)
         if (!strstr(cl, "ovl.vfsfs=0")) { rw_groups("/tmp", "tmproot"); rw_groups("/home", "f2fsleg"); }
         else printf("SKIP legacy-mount layers: ovl.vfsfs=0\n");
     }
-    {   /* f2fs layers need the volume served by fscore (kernel command line fscore.fs=f2fs) */
-        char cl[4096] = ""; int fd = open("/proc/cmdline", O_RDONLY);
-        if (fd >= 0) { ssize_t n = read(fd, cl, sizeof cl - 1); if (n > 0) cl[n] = 0; close(fd); }
-        { char *k = strstr(cl, "fscore.fs="); char *e = k ? strchr(k, ' ') : NULL; char *f = k ? strstr(k, "f2fs") : NULL;
-          if (f && (!e || f < e)) ovl_groups("/home", "f2fs");
-          else printf("SKIP f2fs layers: fscore.fs=f2fs not on the command line\n"); }
-    }
+    ovl_groups("/home", "f2fs");   /* f2fs is always served by fscore */
     port_reuse();
     submount_ro_map();
     printf("ovltest: %d passed, %d failed\n", npass, nfail);

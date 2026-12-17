@@ -33,8 +33,6 @@ const X_EOPNOTSUPP: E = fscore::EOPNOTSUPP;
 const X_ENAMETOOLONG: E = fscore::ENAMETOOLONG;
 const X_EOVERFLOW: E = fscore::EOVERFLOW;
 
-/// Per-mount switch: Serve registered for this port (any mount at all, for the cheap first test).
-pub(crate) static SERVE_ANY: atomic::AtomicBool = atomic::AtomicBool::new(false);
 
 pub(crate) struct F2fsFs {
     port: u32,
@@ -377,15 +375,6 @@ impl fscore::SuperOps for F2fsFs {
     /// Messages `Serve` does not route to the traits (ioctls, FS_IOC_*, INO_PATH, ...): the old handlers,
     /// with descriptor ids translated to open-file slots.
     fn has_ioctl(&self) -> bool { true }
-    /// Nothing is expected here any more (ioctls, INO_PATH and SETDIRECT are routed through the traits);
-    /// a message that still arrives is named once on the console and answered by the old handlers.
-    fn legacy(&self, m: &Message, cx: &Cx) -> Option<Message> {
-        static SEEN: atomic::AtomicBool = atomic::AtomicBool::new(false);
-        if !SEEN.swap(true, atomic::Ordering::Relaxed) {
-            dbg_str("[f2fs] fscore legacy() message tag "); dbg_dec(m.tag as usize); dbg_str("\n");
-        }
-        dispatch_locked(m, cx.pid, self.port)
-    }
 }
 
 impl fscore::InodeOps for F2fsFs {
@@ -755,20 +744,17 @@ impl F2fsFs {
 
 /// remount(2) ro<->rw: `Serve`'s cached read-only state follows the volume's.
 pub(crate) fn remounted(port: u32, ro: bool) {
-    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return; }
     if let Some(sv) = fscore::serve::get(port) { sv.set_ro(ro); }
 }
 
 /// An inode changed behind `Serve`'s back (atime on read): its cached attributes are dropped.
 pub(crate) fn inode_changed(port: u32, ino: u32) {
-    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return; }
     if let Some(sv) = fscore::serve::get(port) { sv.drop_inode(ino as u64); }
 }
 
 /// pwrite(2) of the `fscore::fast` path on a `Serve` descriptor: set-id bits dropped first, the
 /// cached attributes (size, mtime) dropped after. None = the mount is not on `Serve`.
 pub(crate) fn fast_pwrite(port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> Option<isize> {
-    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return None; }
     let sv = fscore::serve::get(port)?;
     let Some((ino, dir, fh, _, flags)) = sv.file_info(file_id) else { return Some(-9) };
     if dir { return Some(-21); }
@@ -886,7 +872,6 @@ impl fscore::AddressSpaceOps for F2fsFs {
 
 /// Read through the shared filemap when the mount is on `Serve` (None = the old `pc_read`).
 pub(crate) fn fm_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize, fault: bool) -> Option<isize> {
-    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return None; }
     if !fscore::serve::has(port) { return None; }
     let key = page_cache_key(port, ino);
     let size = match mm::pagecache::file_size(key) {
@@ -905,7 +890,6 @@ pub(crate) fn fm_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize, f
 /// msync(MS_SYNC) of one file's shared mappings: pages written through `writepages`, an error recorded
 /// during this call returned. None = not on `Serve`.
 pub(crate) fn fm_msync(port: u32, ino: u32) -> Option<isize> {
-    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return None; }
     fscore::serve::get(port)?;
     let aops = F2fsAs { port };
     let fm = fm_of(port, &aops, WritePolicy::Back);
@@ -960,7 +944,6 @@ pub(crate) fn attach(port: u32, mount_point: &'static str, ro: bool) {
     // Plain `Serve::handle` behind the port (`route` only special-cases fsync/setdirect): the VFS may open/close directly.
     s.set_direct(true);
     fscore::serve::register(port, s);
-    SERVE_ANY.store(true, atomic::Ordering::Release);
 }
 
 pub(crate) fn detach(port: u32) {
@@ -974,7 +957,6 @@ pub(crate) fn detach(port: u32) {
 
 /// The open-file slot (`Fh`) behind a `Serve` descriptor id; the id itself when the mount is not on `Serve`.
 pub(crate) fn xl(port: u32, id: u64) -> Option<u64> {
-    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return Some(id); }
     match fscore::serve::get(port) {
         Some(sv) => sv.file_info(id).map(|f| f.2 .0),
         None => Some(id),
@@ -983,7 +965,6 @@ pub(crate) fn xl(port: u32, id: u64) -> Option<u64> {
 
 /// Route one request through `Serve` when the mount is on it; None = the old path handles it.
 pub(crate) fn route(msg: &Message, caller_pid: u32, port: u32) -> Option<Message> {
-    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return None; }
     let sv = fscore::serve::get(port)?;
     match msg.tag {
         // sync(2) / syncfs(2): writeback of the whole mount, the commit, and (syncfs) the per-mount errseq.
