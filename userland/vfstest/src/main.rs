@@ -1273,6 +1273,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_setflags_ro() { failures += 1; }
     if !test_falloc_enospc_size() { failures += 1; }
     if !test_cfr_sigkill() { failures += 1; }
+    if !test_cfr_pinned() { failures += 1; }
     if !test_fiemap_count_cap() { failures += 1; }
     if !test_seek_sparse_1t() { failures += 1; }
     if !test_dev_zero_big_read() { failures += 1; }
@@ -4862,6 +4863,53 @@ unsafe fn test_falloc_enospc_size() -> bool {
         if fd >= 0 { close(fd); }
         unlink(F2D.as_ptr());
     }
+    report(name, ok)
+}
+
+/// The pinned-frame copy (cached source): unaligned offsets over several MiB, two disjoint ranges of ONE file that share
+/// a page, an O_APPEND destination (EBADF), and a source truncated shorter than the request (short count, not an error).
+unsafe fn cfr_pinned_on(a: &[u8], b: &[u8]) -> bool {
+    let (src, dst) = (fresh(a), fresh(b));
+    if src < 0 || dst < 0 { return false; }
+    let n = 5 << 20;
+    let mut ok = fill_pat(src, 0, n, 65536);
+    // Warm source, unaligned in/out offsets, whole range in one call.
+    let (mut oi, mut oo) = (77i64, 123i64);
+    let want = n - 100_000;
+    ok = ok && raw_cfr(src, &mut oi, dst, &mut oo, want, 0) == want as isize && oi == 77 + want as i64 && oo == 123 + want as i64;
+    ok = ok && check_range(dst, 123, want, &|i| pat(i - 123 + 77));
+    ok = ok && check_range(dst, 0, 123, &|_| 0);
+    // Disjoint ranges of one file inside the same page.
+    let (mut oi, mut oo) = (0i64, 2048i64);
+    ok = ok && raw_cfr(src, &mut oi, src, &mut oo, 1024, 0) == 1024;
+    ok = ok && check_range(src, 2048, 1024, &|i| pat(i - 2048));
+    ok = ok && check_range(src, 0, 2048, &|i| pat(i));
+    close(src);
+    // O_APPEND destination is EBADF.
+    let ap = open(b.as_ptr(), O_WRONLY | O_APPEND, 0);
+    let rd = open(a.as_ptr(), O_RDONLY, 0);
+    ok = ok && ap >= 0 && rd >= 0;
+    if ap >= 0 && rd >= 0 {
+        let (mut oi, mut oo) = (0i64, 0i64);
+        ok = ok && raw_cfr(rd, &mut oi, ap, &mut oo, 4096, 0) == -1 && get_errno() == EBADF_X;
+    }
+    if ap >= 0 { close(ap); }
+    if rd >= 0 { close(rd); }
+    // Source shrunk below the request: the short count, then 0 at the end.
+    let t = fresh(a);
+    ok = ok && t >= 0 && fill_pat(t, 0, 100_000, 4096) && raw_ftruncate(t, 50_000) == 0;
+    let (mut oi, mut oo) = (0i64, 0i64);
+    ok = ok && raw_cfr(t, &mut oi, dst, &mut oo, 100_000, 0) == 50_000 && oi == 50_000;
+    ok = ok && raw_cfr(t, &mut oi, dst, &mut oo, 100_000, 0) == 0;
+    ok = ok && check_range(dst, 0, 50_000, &|i| pat(i));
+    if t >= 0 { close(t); }
+    close(dst);
+    unlink(a.as_ptr()); unlink(b.as_ptr());
+    ok
+}
+unsafe fn test_cfr_pinned() -> bool {
+    let name = b"cfr_pinned\0";
+    let ok = cfr_pinned_on(F2D, F2D_B) && cfr_pinned_on(TMP_A, TMP_B);
     report(name, ok)
 }
 
