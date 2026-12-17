@@ -1,0 +1,84 @@
+//! `f2fstest wberr DIR` (lane f2fswb): a background writeback failure (ENOSPC) is reported once per open file
+//! by fsync (per-inode errseq) and by syncfs (per-mount errseq), and never wedges the flusher.
+//!
+//! Fill the volume to ~98%, open a syncfs fd (`fd_a`) and an fsync fd (`fd_b`), dirty a sparse file larger than the
+//! free space through a shared mapping, unmap and close it, wait out the 1 s / 10 s flusher, then:
+//! syncfs(fd_a) = ENOSPC then 0; fsync(fd_b) = ENOSPC then 0; a file opened after that sees nothing; sync() returns.
+//! Prints `WBERR_PASS` or `FAIL ...`.
+
+use leandros_libc::*;
+use crate::churn::{out, out_dec, path};
+
+const PROT_RW: i32 = 3;
+const MAP_SHARED: i32 = 1;
+const ENOSPC: u64 = 28;
+const BIG: usize = 6 << 20;
+
+#[cfg(target_arch = "aarch64")]
+mod nr { pub const FSYNC: usize = 82; pub const SYNC: usize = 81; pub const SYNCFS: usize = 267; pub const FTRUNCATE: usize = 46; }
+#[cfg(target_arch = "x86_64")]
+mod nr { pub const FSYNC: usize = 74; pub const SYNC: usize = 162; pub const SYNCFS: usize = 306; pub const FTRUNCATE: usize = 77; }
+
+/// 0 or the errno.
+unsafe fn rc(r: isize) -> u64 { if r >= 0 { 0 } else { (-r) as u64 } }
+
+unsafe fn fill_one(p: *const u8) -> bool {
+    let fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if fd < 0 { return false; }
+    let b = [0x33u8; 4096];
+    let mut ok = true;
+    for _ in 0..256 { if write(fd, b.as_ptr(), 4096) != 4096 { ok = false; break; } }
+    leandros_libc::syscall::syscall1(nr::FSYNC, fd as usize);
+    close(fd);
+    ok
+}
+
+pub unsafe fn wberr(dir: &[u8]) -> i32 {
+    let mut db = [0u8; 256];
+    let (mut pb, mut pb2) = ([0u8; 256], [0u8; 256]);
+    for (i, &c) in dir.iter().enumerate().take(200) { db[i] = c; }
+    mkdir(db.as_ptr(), 0o755);
+    let b0 = match crate::statfs_bfree(db.as_ptr()) { Some(v) => v, None => { out(b"FAIL statfs\n"); return 1; } };
+    let mut n = 0u64;
+    loop {
+        let free = crate::statfs_bfree(db.as_ptr()).unwrap_or(0);
+        if free * 100 <= b0 * 2 { break; }
+        if !fill_one(path(&mut pb, dir, b"f", Some(n))) { break; }
+        n += 1;
+    }
+    let free = crate::statfs_bfree(db.as_ptr()).unwrap_or(0);
+    out(b"FILLED "); out_dec(n); out(b" free="); out_dec(free); out(b"\n");
+    let pa = path(&mut pb, dir, b"f", Some(0));
+    let fd_a = open(pa, O_RDWR, 0);
+    let pbig = path(&mut pb2, dir, b"big", None);
+    let fd_m = open(pbig, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    let fd_b = open(pbig, O_RDWR, 0);
+    if fd_a < 0 || fd_m < 0 || fd_b < 0 { out(b"FAIL open\n"); return 1; }
+    if rc(leandros_libc::syscall::syscall2(nr::FTRUNCATE, fd_m as usize, BIG)) != 0 { out(b"FAIL ftruncate\n"); return 1; }
+    let m = mmap(core::ptr::null_mut(), BIG, PROT_RW, MAP_SHARED, fd_m, 0);
+    if m.is_null() || m as isize == -1 { out(b"FAIL mmap\n"); return 1; }
+    let mut off = 0;
+    while off < BIG { core::ptr::write_volatile(m.add(off), 0xA5); off += 4096; }
+    munmap(m, BIG);
+    close(fd_m);
+    usleep(12_000_000);
+    let mut bad = 0;
+    let mut chk = |what: &[u8], got: u64, want: u64| {
+        if got != want { out(b"FAIL "); out(what); out(b" got="); out_dec(got); out(b" want="); out_dec(want); out(b"\n"); bad += 1; }
+    };
+    chk(b"syncfs#1", rc(leandros_libc::syscall::syscall1(nr::SYNCFS, fd_a as usize)), ENOSPC);
+    chk(b"syncfs#2", rc(leandros_libc::syscall::syscall1(nr::SYNCFS, fd_a as usize)), 0);
+    chk(b"fsync-other-fd#1", rc(leandros_libc::syscall::syscall1(nr::FSYNC, fd_b as usize)), ENOSPC);
+    chk(b"fsync-other-fd#2", rc(leandros_libc::syscall::syscall1(nr::FSYNC, fd_b as usize)), 0);
+    let fd_c = open(pbig, O_RDWR, 0);
+    chk(b"fsync-new-opener", rc(leandros_libc::syscall::syscall1(nr::FSYNC, fd_c as usize)), 0);
+    let fd_d = open(pa, O_RDWR, 0);
+    chk(b"syncfs-new-opener", rc(leandros_libc::syscall::syscall1(nr::SYNCFS, fd_d as usize)), 0);
+    leandros_libc::syscall::syscall0(nr::SYNC);
+    close(fd_a); close(fd_b); close(fd_c); close(fd_d);
+    unlink(pbig);
+    let mut k = 0;
+    while k < n { unlink(path(&mut pb, dir, b"f", Some(k))); k += 1; }
+    leandros_libc::syscall::syscall0(nr::SYNC);
+    if bad == 0 { out(b"WBERR_PASS\n"); 0 } else { 1 }
+}
