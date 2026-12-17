@@ -123,8 +123,10 @@ impl Serve {
         if self.noperm || c.euid == n.v.attr.uid || c.cap_inode(xattr::CAP_FOWNER, n.v.attr.uid, n.v.attr.gid) { Ok(()) } else { Err(Wr::E(EPERM)) }
     }
 
-    fn setattr_node(&self, host: &dyn Host, n: &Node, sa: &SetAttr, cx: &Cx) -> Result<i64, Wr> {
-        self.setattr_node_fh(host, n, None, sa, cx)
+    /// `setattr_node` for a path (`pth`) or open-descriptor argument: the descriptor's handle goes along (FUSE FATTR_FH).
+    fn setattr_node_arg(&self, host: &dyn Host, msg: &Message, pth: bool, n: &Node, sa: &SetAttr, cx: &Cx) -> Result<i64, Wr> {
+        let fh = if pth { None } else { self.file_info(arg(msg, 0)).map(|t| t.2) };
+        self.setattr_node_fh(host, n, fh, sa, cx)
     }
     fn setattr_node_fh(&self, host: &dyn Host, n: &Node, fh: Option<Fh>, sa: &SetAttr, cx: &Cx) -> Result<i64, Wr> {
         let _ = host;
@@ -338,7 +340,7 @@ impl Serve {
                 self.owner_or_root(c, &n)?;
                 // S_ISGID needs membership of the file's group (or CAP_FSETID).
                 let mode = xattr::chmod_filter_mode_c(c, &fm(&n.v), a(1) as u32 & 0o7777);
-                self.setattr_node(host, &n, &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, cx)
+                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHMOD, &n, &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, cx)
             })(),
             VFS_CHOWN | VFS_LCHOWN | VFS_FCHOWN => (|| {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FCHOWN, msg.tag == VFS_CHOWN)?;
@@ -360,7 +362,7 @@ impl Serve {
                     if cur & 0o2010 == 0o2010 { k |= 0o2000; }
                     if k != 0 { m |= sa::MODE; mode = cur & !k; }
                 }
-                self.setattr_node(host, &n, &SetAttr { mask: m, mode, uid: u, gid: g, ..SetAttr::default() }, cx)
+                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHOWN, &n, &SetAttr { mask: m, mode, uid: u, gid: g, ..SetAttr::default() }, cx)
             })(),
             VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS => (|| {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FUTIMENS, msg.tag == VFS_UTIMENS)?;
@@ -379,7 +381,7 @@ impl Serve {
                 if s.mask == 0 { return Ok(0); }
                 if set_explicit { self.owner_or_root(c, &n)?; }
                 else if !self.noperm && c.euid != n.v.attr.uid && !c.cap_inode(xattr::CAP_FOWNER, n.v.attr.uid, n.v.attr.gid) && !Self::may(c, &n.v, xattr::MAY_WRITE) { return Err(Wr::E(EACCES)); }
-                self.setattr_node(host, &n, &s, cx)
+                self.setattr_node_arg(host, msg, msg.tag != VFS_FUTIMENS, &n, &s, cx)
             })(),
             VFS_SETXATTR | VFS_LSETXATTR | VFS_FSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR | VFS_FREMOVEXATTR => (|| {
                 let set = matches!(msg.tag, VFS_SETXATTR | VFS_LSETXATTR | VFS_FSETXATTR);

@@ -2664,13 +2664,13 @@ pub fn dio_align_of_dev(dev: u64) -> Option<(u32, u32)> {
     Some((lbs.max(fscore::dio::DIO_MEM_ALIGN as u32), lbs.max(fscore::dio::DIO_OFFSET_ALIGN as u32)))
 }
 
-/// True when the mount served on `port` is a FUSE filesystem (poll, ioctl and copy_file_range go to the daemon).
 /// The user buffer a restricted FUSE ioctl reads or writes (size and direction from the command) lies in user space:
 /// the daemon-facing copy is unchecked, so a kernel address must never get there.
 fn fuse_ioctl_arg_ok(cmd: usize, arg: usize) -> bool {
     let (dir, size) = (cmd >> 30, (cmd >> 16) & 0x3fff);
     dir == 0 || size == 0 || sched::uaccess::user_range_ok(arg, size)
 }
+/// True when the mount served on `port` is a FUSE filesystem (poll, ioctl and copy_file_range go to the daemon).
 pub fn fuse_port(port: u32) -> bool {
     // Per-port answer cache (slot = port % 64, value = port << 1 | is_fuse, 0 = empty); cleared on every mount / unmount.
     let slot = &FUSE_PC[port as usize % 64];
@@ -2678,7 +2678,14 @@ pub fn fuse_port(port: u32) -> bool {
     if v != 0 && v >> 1 == port { return v & 1 != 0; }
     let g0 = FUSE_PC_GEN.load(atomic::Ordering::Acquire);
     let r = fuse_port_slow(port);
-    if port < 0x7fff_ffff && FUSE_PC_GEN.load(atomic::Ordering::Acquire) == g0 { slot.store(port << 1 | r as u32, atomic::Ordering::Relaxed); }
+    if port < 0x7fff_ffff && FUSE_PC_GEN.load(atomic::Ordering::Acquire) == g0 {
+        let nv = port << 1 | r as u32;
+        // Compare-exchange from the value read above, then re-check the generation: an invalidation racing the store is not lost.
+        if slot.compare_exchange(v, nv, atomic::Ordering::Relaxed, atomic::Ordering::Relaxed).is_ok()
+            && FUSE_PC_GEN.load(atomic::Ordering::Acquire) != g0 {
+            let _ = slot.compare_exchange(nv, 0, atomic::Ordering::Relaxed, atomic::Ordering::Relaxed);
+        }
+    }
     r
 }
 static FUSE_PC: [core::sync::atomic::AtomicU32; 64] = [const { core::sync::atomic::AtomicU32::new(0) }; 64];
