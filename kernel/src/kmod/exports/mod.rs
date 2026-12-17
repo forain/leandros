@@ -49,6 +49,9 @@ mod kvm;
 /// Registry hook: forget cached owner ids of a module that is being removed.
 pub(crate) fn owner_caches_unbind(id: KmodId) { kvm::unbind_owner(id); }
 
+/// Registry hook: forget cached owner ids of a module that is being removed.
+pub(crate) fn owner_caches_unbind(id: KmodId) { vgpu::unbind_owner(id); }
+
 pub use pci::*;
 pub use usbfn::{usb_class_teardown, usb_class_reopened};
 pub use irq::*;
