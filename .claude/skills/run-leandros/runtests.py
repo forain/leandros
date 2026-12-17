@@ -1584,6 +1584,41 @@ def make_shard_tree(dest):
             os.symlink(src, dst)
 
 
+def clean_out_dir(out):
+    """Drop a previous run's results so a stale results.txt/fail evidence never sits next to a new verdict.
+    Touches only the named entries directly inside out."""
+    import glob
+    import shutil
+    ap = os.path.abspath(out) if out else ""
+    if not ap or ap == "/" or os.path.dirname(ap) == ap:
+        raise SystemExit(f"runtests: refusing to clean out dir {out!r}")
+    for n in ("results.txt", "summary.json"):
+        try:
+            os.unlink(os.path.join(ap, n))
+        except OSError:
+            pass
+    shutil.rmtree(os.path.join(ap, "fail"), ignore_errors=True)
+    for d in glob.glob(os.path.join(glob.escape(ap), "s[0-9]*")):
+        if os.path.isdir(d) and not os.path.islink(d):
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def merge_shard_results(out, tag, nshards):
+    import glob
+    """One current top-level results.txt: every shard's results.txt in shard order under a '## shard j' header."""
+    with open(os.path.join(out, "results.txt"), "w") as f:
+        for j in range(nshards):
+            f.write(f"## shard {j}\n")
+            sd = os.path.join(out, f"s{j}", f"tests-{tag}")
+            for rp in [os.path.join(sd, "results.txt")] + sorted(glob.glob(os.path.join(glob.escape(sd), "run-*", "results.txt"))):
+                try:
+                    with open(rp) as r:
+                        t = r.read()
+                except OSError:
+                    continue
+                f.write(t if t.endswith("\n") or not t else t + "\n")
+
+
 def run_sharded(arch, tag, cmds, k, gpu, mode, base_timeout, cmdline, keep, repeat, out):
     import shutil
     import threading
@@ -1663,6 +1698,7 @@ def run_sharded(arch, tag, cmds, k, gpu, mode, base_timeout, cmdline, keep, repe
                 print(f"=== {c}: RC=? [not-run, 0.0s] fails=? rc-only", flush=True)  # a shard that died mid-list
                 all_ok = False
     record_durations(arch, allrows)
+    merge_shard_results(out, tag, len(bins))
     summary = {"arch": arch, "gpu": gpu, "shards": k, "runs": [{"cmd": c, "rows": r} for c, r in rows_by_cmd.items()]}
     with open(os.path.join(out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
@@ -1875,6 +1911,7 @@ def main(argv):
     timeout = base_timeout * scale
     out = os.path.join(os.environ.get("FFSESSION_OUT", "/tmp/ffsession"), f"tests-{tag}")
     os.makedirs(out, exist_ok=True)
+    clean_out_dir(out)
     _OWN_OUT[0] = out
     if shards > 1 and len(cmds) > 1:
         print(f"runtests: arch={arch} accel={accel} gpu={gpu} scale={scale} "
