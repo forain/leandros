@@ -414,7 +414,8 @@ SPLIT_PARTS = [
         ("host:f2fsckpttest.py --count-only", 0.12),
         ("host:f2fsckpttest.py --cut-mode plain", 0.46),
         ("host:f2fsckpttest.py --cut-mode cfg", 0.46),
-        ("host:f2fsckpttest.py --cpfsync", 0.3)]),
+        ("host:f2fsckpttest.py --cpfsync", 0.27),
+        ("host:f2fsckpttest.py --rfnid", 0.03)]),
 ]
 PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
 

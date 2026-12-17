@@ -1985,7 +1985,7 @@ pub(crate) fn recover(ms: &mut MountState, rf_start: u32, tail: u32) -> u32 {
                 let img: &[u8; BLOCK_SIZE] = r.imgs[q * BLOCK_SIZE..(q + 1) * BLOCK_SIZE].try_into().unwrap();
                 if addr < ms.sb.main_blkaddr || nid == 0 { continue; }
                 ms.cache.write(ms.dev, addr as u64, img);
-                nat_update(ms, nid, addr);
+                crate::nat_update_owned(ms, nid, Some(r.ino), addr);
                 if nid >= ms.cp.next_free_nid { ms.cp.next_free_nid = nid + 1; }
             }
             if r.dentry { dentry = Some(r.pino); }
