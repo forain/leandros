@@ -1094,6 +1094,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, envp: *const 
         if knob_only_matches(b"vfast_storm_f2fs") && !test_vfast_storm(b"/home/.vfstest", b"vfast_storm_f2fs\0") { failures += 1; }
         if knob_only_matches(b"vfast_storm_mnt") && !test_vfast_storm(b"/mnt", b"vfast_storm_mnt\0") { failures += 1; }
         if knob_only_matches(b"fallocate_tmpfs") && !test_fallocate_tmpfs() { failures += 1; }
+        if knob_only_matches(b"create_unlink_race") && !test_create_unlink_race(b"/tmp", b"create_unlink_race_tmpfs\0") { failures += 1; }
+        if knob_only_matches(b"create_unlink_race") && !test_create_unlink_race(b"/home/.vfstest", b"create_unlink_race_f2fs\0") { failures += 1; }
         return failures;
     }
 
@@ -1262,6 +1264,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, envp: *const 
     if !test_tmpfs_shared_offset() { failures += 1; }
     if !test_tmpfs_enospc() { failures += 1; }
     if !test_fallocate_tmpfs() { failures += 1; }
+    if !test_create_unlink_race(b"/tmp", b"create_unlink_race_tmpfs\0") { failures += 1; }
+    if !test_create_unlink_race(b"/home/.vfstest", b"create_unlink_race_f2fs\0") { failures += 1; }
     if !test_fallocate_f2fs() { failures += 1; }
     // Range operations (lane fsrange): fallocate modes and validation, copy_file_range,
     // reflink ioctls, SEEK_DATA/SEEK_HOLE.
@@ -3705,6 +3709,40 @@ const FALLOC_FL_ZERO_RANGE: usize = 0x10;
 
 unsafe fn raw_fallocate(fd: i32, mode: usize, off: usize, len: usize) -> isize {
     xret(syscall4(SYS_FALLOCATE, fd as usize, mode, off, len))
+}
+
+/// 4 processes run a tight create/close/unlink loop on their own names in ONE directory (the ec2bench
+/// create_unlink4 shape); every call must succeed. Regression for lane tmpstorm2: a mutator's lost dentry seed left
+/// a stale negative dentry, so unlink right after a successful create returned ENOENT.
+unsafe fn test_create_unlink_race(dir: &[u8], name: &[u8]) -> bool {
+    const N: usize = 1500;
+    let mut pids = [0i32; 4];
+    for k in 0..4usize {
+        let pid = fork();
+        if pid == 0 {
+            let mut p = [0u8; 96];
+            let l = dir.len();
+            p[..l].copy_from_slice(dir);
+            let sfx = b"/vt_cu_race_";
+            p[l..l + sfx.len()].copy_from_slice(sfx);
+            p[l + sfx.len()] = b'0' + k as u8;
+            for _ in 0..N {
+                let fd = open(p.as_ptr(), O_CREAT | O_RDWR, 0o644);
+                if fd < 0 { exit(10 + get_errno()); }
+                close(fd);
+                if unlink(p.as_ptr()) != 0 { exit(100 + get_errno()); }
+            }
+            exit(0);
+        }
+        pids[k] = pid;
+    }
+    let mut ok = true;
+    for k in 0..4usize {
+        let mut st: i32 = -1;
+        wait4(pids[k], &mut st as *mut i32, 0, core::ptr::null_mut());
+        if st != 0 { ok = false; puts(b"  create_unlink_race child failed\0".as_ptr()); }
+    }
+    report(name, ok)
 }
 
 /// fallocate on tmpfs: mode 0 extends EOF and really allocates (st_blocks,
