@@ -780,6 +780,10 @@ pub mod thermal {
     }
     pub fn hwmon_unregister(id: u32) -> i32 { unsafe { sys::kapi_hwmon_unregister(owner(), id) } }
     pub fn update(id: u32) { unsafe { sys::kapi_thermal_update(id) } }
+    /// Allow-listed MSR (0x19C, 0x1B1, 0x1A2) of `cpu`: the value (>= 0) or -errno (-1 not allowed, -11 not reachable).
+    pub fn rdmsr_allowed(cpu: u32, msr: u32) -> i64 { unsafe { sys::kapi_rdmsr_allowed(cpu, msr) } }
+    /// APIC id of dense CPU index `cpu`, or -ENODEV.
+    pub fn cpu_topo(cpu: u32) -> i64 { unsafe { sys::kapi_cpu_topo(cpu) } }
     pub fn trips_changed(id: u32) { unsafe { sys::kapi_thermal_trips_changed(id) } }
 }
 

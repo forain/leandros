@@ -336,3 +336,28 @@ pub mod v3d {
     pub fn bo_fence(h: u32, open_id: u32, f: u64) { crate::drm_device_interface::v3d_bo_fence(h, open_id, f) }
     pub fn queue_wait(deadline: u64) -> bool { crate::drm_device_interface::v3d_queue_wait(deadline) }
 }
+
+/// coretemp (`hwmon/coretemp.rs`): thermal provider registration and the allow-listed MSR read, through the
+/// same `kapi_*` entry points the module build imports (the kernel defines them as `extern "C"`).
+#[cfg(all(target_arch = "x86_64", feature = "drv-coretemp"))]
+pub mod coretemp {
+    use kmod_abi::thermal::{KHwmonOps, KTzOps};
+    use kmod_abi::KmodId;
+    extern "C" {
+        fn kapi_thermal_zone_register(owner: KmodId, ops: *const u8, size: usize) -> i32;
+        fn kapi_thermal_zone_unregister(owner: KmodId, id: u32) -> i32;
+        fn kapi_hwmon_register(owner: KmodId, ops: *const u8, size: usize) -> i32;
+        fn kapi_hwmon_unregister(owner: KmodId, id: u32) -> i32;
+        fn kapi_rdmsr_allowed(cpu: u32, msr: u32) -> i64;
+        fn kapi_cpu_topo(cpu: u32) -> i64;
+    }
+    const KERNEL: KmodId = KmodId(0);
+    pub fn zone_register(o: &KTzOps) -> i32 { unsafe { kapi_thermal_zone_register(KERNEL, o as *const _ as *const u8, core::mem::size_of::<KTzOps>()) } }
+    pub fn zone_unregister(id: u32) -> i32 { unsafe { kapi_thermal_zone_unregister(KERNEL, id) } }
+    pub fn hwmon_register(o: &KHwmonOps) -> i32 { unsafe { kapi_hwmon_register(KERNEL, o as *const _ as *const u8, core::mem::size_of::<KHwmonOps>()) } }
+    pub fn hwmon_unregister(id: u32) -> i32 { unsafe { kapi_hwmon_unregister(KERNEL, id) } }
+    pub fn rdmsr_on(cpu: u32, msr: u32) -> i64 { unsafe { kapi_rdmsr_allowed(cpu, msr) } }
+    pub fn cpu_topo(cpu: u32) -> i64 { unsafe { kapi_cpu_topo(cpu) } }
+    pub fn cpu_count() -> u32 { ::sched::active_cpu_count() as u32 }
+    pub fn log(s: &str) { super::serial_raw("[coretemp] "); super::serial_raw(s); super::serial_raw("\n"); }
+}

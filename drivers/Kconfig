@@ -175,6 +175,15 @@ config THERMAL
 	depends on ARCH_X86_64
 	default y
 
+config SENSORS_CORETEMP
+	tristate "Intel Core/package temperature sensors (coretemp, x86_pkg_temp)"
+	depends on ARCH_X86_64 && THERMAL
+	default y
+	help
+	  Per-core and package digital thermal sensors (MSRs 0x19C/0x1B1/0x1A2) as hwmon chip
+	  "coretemp" and zone "x86_pkg_temp". =m builds coretemp.ko (needs MODULES=y), autoloaded
+	  on Intel CPUs with CPUID.06H:EAX[0]. Read-only.
+
 config PCI_PM
 	bool "PCI power management"
 	depends on PCI

@@ -583,6 +583,8 @@ pub mod sys {
         pub fn kapi_hwmon_register(owner: super::KmodId, ops: *const u8, size: usize) -> i32;
         pub fn kapi_hwmon_unregister(owner: super::KmodId, id: u32) -> i32;
         pub fn kapi_thermal_update(id: u32);
+        pub fn kapi_rdmsr_allowed(cpu: u32, msr: u32) -> i64;
+        pub fn kapi_cpu_topo(cpu: u32) -> i64;
         pub fn kapi_thermal_trips_changed(id: u32);
         pub fn kapi_drm_register(owner: super::KmodId, ops: *const u8, ctx: usize) -> i32;
         pub fn kapi_kms_register(owner: super::KmodId, kind: u32, ops: *const u8, ctx: usize) -> i32;

@@ -39,6 +39,8 @@ drv-lapinv = []
 drv-i2c-hid = []
 drv-nvme = []
 drv-sdhci = []
+# CONFIG_SENSORS_CORETEMP=y gates drivers/src/hwmon/coretemp.rs (=m: modules/coretemp includes the same file).
+drv-coretemp = []
 drv-virtio-blk = []
 drv-virtio-keyboard = []
 
@@ -65,6 +67,7 @@ mt7921 = ["wifi-stack"]
 [dependencies]
 hevcparse = { path = "../lib/hevcparse", optional = true }
 leandros-lib = { path = "../lib" }
+kmod-abi = { path = "../lib/kmod-abi" }
 ipc = { path = "../ipc" }
 mm = { path = "../mm" }
 boot = { path = "../boot" }
