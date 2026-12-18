@@ -642,7 +642,7 @@ fn hpd_thread_start(m: &Mmio, fake: bool) {
 }
 
 /// Force a re-probe of every connector on the DDIs in `ddis` (bit per DDI index).
-/// Returns whether any `(connected, modes)` changed.
+/// Returns whether any connector's state, EDID or mode list changed.
 fn reprobe_ports(ddis: u32) -> bool {
     let n = CONNS.lock().len();
     let mut changed = false;
@@ -657,7 +657,7 @@ fn reprobe_ports(ddis: u32) -> bool {
         };
         HPD_REPROBES.fetch_add(1, Ordering::Relaxed);
         if let Some(after) = reprobe(i) {
-            if after.connected != before.connected || after.nmodes != before.nmodes { changed = true; }
+            if after.differs(&before) { changed = true; }
         }
     }
     changed

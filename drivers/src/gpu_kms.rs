@@ -333,6 +333,16 @@ pub struct KmsConnInfo {
 }
 
 impl KmsConnInfo {
+    /// Whether anything a compositor reads from GETCONNECTOR differs: state, size, EDID bytes or the
+    /// mode list (Linux bumps `epoch_counter` on any of these, so swapping two monitors with the same
+    /// mode count still sends a uevent).
+    pub fn differs(&self, o: &KmsConnInfo) -> bool {
+        if self.connected != o.connected || self.nmodes != o.nmodes || self.mm_w != o.mm_w || self.mm_h != o.mm_h
+            || self.edid_len != o.edid_len || self.edid_ext_len != o.edid_ext_len || self.edid != o.edid
+            || self.edid_ext[..] != o.edid_ext[..] { return true; }
+        self.modes[..self.nmodes].iter().zip(&o.modes[..o.nmodes]).any(|(a, b)|
+            a.clock_khz != b.clock_khz || a.h != b.h || a.v != b.v || a.flags != b.flags)
+    }
     /// The raw EDID bytes (block 0 then any extension blocks), empty when the
     /// sink gave no valid one.
     pub fn edid_vec(&self) -> alloc::vec::Vec<u8> {

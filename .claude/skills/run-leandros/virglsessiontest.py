@@ -113,6 +113,8 @@ elif name == "bttest":
     ok = run([py, f"{HERE}/bttest.py", arch, f"bttest-{arch}"]).returncode == 0
 elif name == "udevhot":
     ok = run([py, f"{HERE}/udevhottest.py"]).returncode == 0
+elif name == "hpdudev":
+    ok = run([py, f"{HERE}/hpdudevtest.py", arch, f"hpdudev-{arch}"]).returncode == 0
 elif name == "minimize":
     ok = run([py, f"{HERE}/minimizetest.py"]).returncode == 0
 elif name == "notifpanel":
