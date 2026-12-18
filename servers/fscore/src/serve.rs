@@ -1498,8 +1498,10 @@ impl Serve {
         if flags & 0o10000 != 0 { return None; }
         let len = len.min(1 << 24);
         let cx = mkcx(pid, c);
-        let append = append || flags & 0o2000 != 0;
-        if let Err(e) = self.kill_priv_at_w(ino, c, &cx, now_ns, append, pos) { return Some(e.neg() as isize); }
+        // `append` is the caller's decision (O_APPEND at the time of the call, or RWF_APPEND/NOAPPEND); only the chattr +a gate also honours
+        // the open-time O_APPEND, as `m_write` does.
+        let gate_append = append || flags & 0o2000 != 0;
+        if let Err(e) = self.kill_priv_at_w(ino, c, &cx, now_ns, gate_append, pos) { return Some(e.neg() as isize); }
         let r = if append { self.append_write(ino, fh, src, len, &cx).map(|x| x.0) } else { self.fs.write_file(Ino(ino), fh, pos, src, len, &cx) };
         self.drop_inode(ino);
         Some(match r { Ok(n) => n as isize, Err(e) => e.neg() as isize })

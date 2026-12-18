@@ -6077,7 +6077,7 @@ fn inotify_note(ofd: u32, path: &[u8], writable: bool, isdir: bool) {
 }
 
 /// An inode event on the file behind `fd` (writes, reads, fchmod ...).
-fn inotify_fd_event(pid: u32, fd: usize, mask: u32) {
+pub fn inotify_fd_event(pid: u32, fd: usize, mask: u32) {
     let Some((o, w)) = inotify_fd_ofd(pid, fd) else { return };
     if inotify::note_event(o, mask) { return; }
     // Opened before any watch asked for inode events: learn its path now.

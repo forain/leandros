@@ -1233,6 +1233,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, envp: *const 
     if !test_append_across_opens(b"/home/.vfstest", b"append_across_opens_f2fs\0") { failures += 1; }
     if !test_append_across_opens(b"/tmp", b"append_across_opens_tmpfs\0") { failures += 1; }
     if !test_append_after_lseek(b"/home/.vfstest", b"append_after_lseek_f2fs\0") { failures += 1; }
+    if !test_pwrite_setfl_append(b"/home/.vfstest", b"pwrite_setfl_append_f2fs\0") { failures += 1; }
+    if !test_pwrite_setfl_append(b"/tmp", b"pwrite_setfl_append_tmpfs\0") { failures += 1; }
     // pread on an O_WRONLY descriptor and pwrite on an O_RDONLY one are EBADF (Linux), per filesystem.
     if !test_pio_accmode(b"/home/.vfstest", b"pio_accmode_f2fs\0") { failures += 1; }
     if !test_pio_accmode(b"/tmp", b"pio_accmode_tmpfs\0") { failures += 1; }
@@ -2300,6 +2302,30 @@ unsafe fn test_append_after_lseek(dir: &[u8], name: &[u8]) -> bool {
     unlink(path);
     // "HEADTAIL", not "TAIL" (overwritten in place) and not "TAILHEAD".
     report(name, got == 8 && &buf[..8] == b"HEADTAIL")
+}
+
+/// The fast pwrite path takes the append decision from the call, not the open-time flag: pwrite at 0 on an O_APPEND
+/// descriptor lands at EOF, but after F_SETFL clears O_APPEND it lands at 0 (and again at EOF once set again).
+unsafe fn test_pwrite_setfl_append(dir: &[u8], name: &[u8]) -> bool {
+    let mut pb = [0u8; 96];
+    let path = mkpath(&mut pb, dir, b"/vt_pw_setfl");
+    let fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o644);
+    if fd < 0 { return report(name, false); }
+    write(fd, b"0123456789".as_ptr(), 10);
+    close(fd);
+    let fd = open(path, O_RDWR | O_APPEND, 0);
+    if fd < 0 { unlink(path); return report(name, false); }
+    let mut ok = true;
+    ok = ok && raw_pwrite(fd, b"xy".as_ptr(), 2, 0) == 2 && lseek(fd, 0, SEEK_END) == 12;
+    ok = ok && syscall3(SYS_FCNTL_X, fd as usize, 4 /* F_SETFL */, 0) as isize == 0;
+    ok = ok && raw_pwrite(fd, b"AB".as_ptr(), 2, 0) == 2 && lseek(fd, 0, SEEK_END) == 12;
+    let mut b = [0u8; 4];
+    ok = ok && syscall4(SYS_PREAD64_, fd as usize, b.as_mut_ptr() as usize, 4, 0) as isize == 4 && &b == b"AB23";
+    ok = ok && syscall3(SYS_FCNTL_X, fd as usize, 4, 0o2000) as isize == 0;
+    ok = ok && raw_pwrite(fd, b"Z".as_ptr(), 1, 0) == 1 && lseek(fd, 0, SEEK_END) == 13;
+    close(fd);
+    unlink(path);
+    report(name, ok)
 }
 
 #[cfg(target_arch = "aarch64")] const SYS_PREAD64_: usize = 67;
