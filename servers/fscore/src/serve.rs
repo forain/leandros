@@ -354,6 +354,9 @@ pub fn set_pattr_mode(m: u8) { PATTR.store(m, Relaxed); }
 /// dentry, `igen[h(ino)]` for attributes), so a mutation of an unrelated name or inode cannot cancel them; 0 restores the
 /// mount-wide `inval_seq` guard. READDIRPLUS-style `seed_fill` (remote filesystems) always uses `inval_seq`.
 static FILLG: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
+/// Attribute guard of a seed: `Auto` reads the shard now, `Pre(g)` is the shard generation read before the call,
+/// `Seq(q)` seeds only while `inval_seq == q` (creates).
+#[derive(Clone, Copy)] pub(crate) enum Ia { Auto, Pre(u64), Seq(u64) }
 pub fn set_fillg_mode(m: u8) { FILLG.store(m, Relaxed); }
 #[inline] fn fillg() -> bool { FILLG.load(Relaxed) != 0 }
 /// (attribute sets published in place, dropped instead because the inode's generation moved, compared in verify mode, mismatches).
@@ -1204,18 +1207,29 @@ impl Serve {
     /// `inval_entry`/`retire_entry` move it: unlink 2).
     #[inline] pub fn seed_exp(&self, tk: u64, glob: u64, shard: u64) -> u64 { if fillg() { tk + shard } else { tk + glob } }
     pub fn seed_at(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, expected: u64) {
-        self.seed_gated(host, dir, name, ent, expected, false);
+        self.seed_gated(host, dir, name, ent, expected, false, self.epoch(), Ia::Auto);
     }
+    /// What a creating mutator reads BEFORE its filesystem call: the name's guard token, `inval_seq` (for the attribute
+    /// guard of `Ia::Seq`) and the namespace epoch (`bump_ns_gen` moves neither `ngen` nor `igen`).
+    #[inline] pub(crate) fn seed_pre(&self, dir: u64, name: &[u8]) -> (u64, u64, u64) {
+        (self.seed_tk(dir, name), self.inval_seq.load(SeqCst), self.epoch())
+    }
+    /// `seed_at` with the epoch read before the filesystem call and the attribute guard `ia`.
+    pub(crate) fn seed_x(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, expected: u64, ep: u64, ia: Ia) {
+        self.seed_gated(host, dir, name, ent, expected, false, ep, ia);
+    }
+    /// The attribute shard generation a LINK's seed expects: the pre-call `gs` plus `post_inode(src)`'s two bumps
+    /// (four when the parent's `post_inode` hit the same shard first).
+    #[inline] pub(crate) fn link_ig(&self, gs: u64, parent: u64, src: u64) -> u64 { gs + if gi_ino(parent) == gi_ino(src) { 4 } else { 2 } }
     /// Current `inval_seq`: read it BEFORE asking the filesystem for entries that `seed_fill` will cache.
     pub fn fill_seq(&self) -> u64 { self.inval_seq.load(SeqCst) }
     /// Seed from a filesystem reply that was read-only (READDIRPLUS): a FILL, not a mutation. `seq` is `fill_seq()`
     /// from before the request; the insert is dropped when any invalidation ran since (checked under the bucket
     /// lock) and never replaces a live entry, so a stale listing cannot resurrect a name that was just unlinked.
     pub fn seed_fill(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, seq: u64) {
-        self.seed_gated(host, dir, name, ent, seq, true);
+        self.seed_gated(host, dir, name, ent, seq, true, self.epoch(), Ia::Auto);
     }
-    fn seed_gated(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, expected: u64, keep: bool) {
-        let ep = self.epoch();
+    fn seed_gated(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, expected: u64, keep: bool, ep: u64, ia: Ia) {
         // A FILL (`keep`, READDIRPLUS) is guarded by the mount-wide counter; a mutator's seed by the name's shard.
         let sh = fillg() && !keep;
         if (if sh { self.ngen[fnv(dir, name) % GSH].load(SeqCst) } else { self.inval_seq.load(SeqCst) }) != expected {
@@ -1225,11 +1239,15 @@ impl Serve {
         // The new inode's attribute shard, read now: bumps from here on (a link, an unlink, a write through the new
         // name) kill the attribute insert; one in the instant between the filesystem call and this read is covered by
         // the name shard only (the name is not yet known to anyone who could link it).
-        let ig = if sh { self.igen[gi_ino(ent.ino.0)].load(SeqCst) } else { expected };
+        let ig = if !sh { expected } else if let Ia::Pre(g) = ia { g } else { self.igen[gi_ino(ent.ino.0)].load(SeqCst) };
+        // A create cannot know the new inode before the call, so its attribute guard is `inval_seq`: read AFTER `ig`
+        // above, moved only by the create's own bumps or the attribute is not seeded (a concurrent setattr/drop_inode
+        // of the new name bumps `inval_seq` before its `igen`).
+        let attr_ok = match ia { Ia::Seq(q) if sh => self.inval_seq.load(SeqCst) == q, _ => true };
         let now = if keep { host.now_ns() } else { 0 };
         // On an ACL-capable filesystem the entry carries no ACL: do not cache the inode view as
         // "no ACL" (the next iview loads it).
-        if !self.info.features.has(FsFeatures::ACL) || ent.attr.kind() == S_IFLNK || ent.attr.attributes & ATTR_NO_ACL != 0 {
+        if attr_ok && (!self.info.features.has(FsFeatures::ACL) || ent.attr.kind() == S_IFLNK || ent.attr.attributes & ATTR_NO_ACL != 0) {
             self.iput_if(ent.ino.0, ent.attr, None, Self::exp(host, ent.attr_ttl_ns), ep, Some((dir, name)), Some((ig, now, keep, sh)));
         }
         self.dput_if(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep, Some((expected, now, keep, sh)));
