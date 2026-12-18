@@ -7150,7 +7150,15 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         return enomem_site("execve/page-table-root");
     }
     sched::prof::stamp(57);
-    let mut new_as = alloc::boxed::Box::new(mm::vmm::AddressSpace::new(pt_root));
+    let mut new_as = match mm::vmm::AddressSpace::try_new_boxed(pt_root) {
+        Some(b) => b,
+        None => {
+            // try_new_boxed released the page-table root.
+            if exec_cap != 0 { exec_file_release(exec_cap); }
+            if let Some((fd, _)) = tmp_img { let _ = sys_close(fd); }
+            return enomem_site("execve/address-space");
+        }
+    };
     sched::prof::stamp(58);
 
     // Header bytes for inspection: the full image (eager) or just the ELF +

@@ -8130,7 +8130,16 @@ fn gen_kmemstat() -> Option<VnodeKind> {
             for k in n..d.len() { if self.p < self.buf.len() { self.buf[self.p] = d[k]; self.p += 1; } }
         }
     }
-    let mut w = W { buf: alloc::vec![0u8; KMEMSTAT_MAX], p: 0 };
+    // Fallible, shrinking: this file is read exactly when memory is short and
+    // fragmented, and a failed infallible 128 KiB allocation panics the kernel.
+    let mut buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut cap = KMEMSTAT_MAX;
+    while buf.try_reserve_exact(cap).is_err() {
+        cap /= 4;
+        if cap < 2048 { return None; }
+    }
+    buf.resize(cap, 0);
+    let mut w = W { buf, p: 0 };
     w.s("total_pages "); w.i(mm::buddy::total_pages() as isize);
     w.s("\nfree_pages "); w.i(mm::buddy::free_pages() as isize);
     w.s("\nrefused_frees "); w.i(mm::buddy::bad_frees() as isize);

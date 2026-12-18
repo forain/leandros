@@ -59,7 +59,10 @@ fn fail(c: &str, m: String) -> u32 { println!("{c}: FAIL {m}"); 1 }
 /// `/proc/kmemstat`: (free_pages, total_pages, sites, counters).
 struct Kmem { reserve: i64, heap: HashMap<i64, i64>, free: i64, total: i64, sites: HashMap<String, i64>, ctr: HashMap<String, i64> }
 fn kmem() -> Kmem {
-    let s = std::fs::read_to_string("/proc/kmemstat").unwrap_or_default();
+    let s = match std::fs::read_to_string("/proc/kmemstat") {
+        Ok(s) => s,
+        Err(e) => { eprintln!("oomtest: /proc/kmemstat read failed: {e}"); String::new() }
+    };
     let mut k = Kmem { reserve: 0, heap: HashMap::new(), free: 0, total: 0, sites: HashMap::new(), ctr: HashMap::new() };
     for l in s.lines() {
         let f: Vec<&str> = l.split_whitespace().collect();
@@ -347,7 +350,10 @@ fn case_tmpfs_fill() -> u32 {
         let (mut n, mut e) = (0usize, 0);
         let cap = (base.total as usize * 4 / 1024) * 3 / 4 + 64;
         while n < cap {
-            if unsafe { write(fd, buf.as_ptr(), buf.len()) } < (buf.len() as isize) { e = errno(); break; }
+            let w = unsafe { write(fd, buf.as_ptr(), buf.len()) };
+            // A short write is how a full tmpfs reports ENOMEM once part of the buffer fit: errno is only
+            // meaningful for -1, and is stale (from any earlier failed call) otherwise.
+            if w < (buf.len() as isize) { e = if w < 0 { errno() } else { ENOMEM }; break; }
             n += 1;
         }
         unsafe { close(fd); }
