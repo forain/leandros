@@ -1669,11 +1669,13 @@ struct OpenFile {
     inode:    u32,
     writable: bool,
     in_use:   bool,
+    /// Reserved slot of the fast-open magazine: `inode` is 0, the owner is `SLOT_FAST[slot].ino` (see `of_ino`).
+    parked:   bool,
 }
 
 impl OpenFile {
     const fn empty() -> Self {
-        Self { inode: 0, writable: false, in_use: false }
+        Self { inode: 0, writable: false, in_use: false, parked: false }
     }
 }
 
@@ -2066,12 +2068,48 @@ static PENDING_CLOSE_FD: Mutex<alloc::vec::Vec<(u32, u64)>> = Mutex::new(alloc::
 static PENDING_CLOSE_FD_N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 const PENDING_CLOSE_FD_MAX: u32 = 64;
 
+/// Per-mount bitmap (indexed like `CP_SEQ`) of hashed inodes that are in `ms.orphans`. A close of a slot whose inode
+/// hits it takes the locked path; a miss is queued (an orphan that races is reaped within 1 s by `reap_orphans`).
+/// Extra set bits are harmless (they only cost a locked close).
+const ORPH_WORDS: usize = 16;
+static ORPH_BITS: [[atomic::AtomicU64; ORPH_WORDS]; MAX_MOUNTS] =
+    [const { [const { atomic::AtomicU64::new(0) }; ORPH_WORDS] }; MAX_MOUNTS];
+
+fn orph_hash(ino: u32) -> usize { (ino.wrapping_mul(0x9E37_79B1) >> 22) as usize }
+
+fn orph_mount(port: u32) -> Option<usize> {
+    CP_SEQ.iter().position(|s| s.port.load(atomic::Ordering::Acquire) == port)
+}
+
+fn orph_hit(port: u32, ino: u32) -> bool {
+    let Some(m) = orph_mount(port) else { return false };
+    let h = orph_hash(ino);
+    ORPH_BITS[m][h / 64].load(atomic::Ordering::Acquire) & (1 << (h % 64)) != 0
+}
+
+/// Under the lock, right after `ino` is pushed on `ms.orphans`.
+fn orphan_note(ms: &MountState, ino: u32) {
+    if let Some(m) = orph_mount(ms.port) {
+        let h = orph_hash(ino);
+        ORPH_BITS[m][h / 64].fetch_or(1 << (h % 64), atomic::Ordering::AcqRel);
+    }
+}
+
+/// Under the lock, after `ms.orphans` shrank: rebuild the mount's bitmap from it.
+fn orphan_rebuild(ms: &MountState) {
+    let Some(m) = orph_mount(ms.port) else { return };
+    let mut w = [0u64; ORPH_WORDS];
+    for &i in ms.orphans.iter() { let h = orph_hash(i); w[h / 64] |= 1 << (h % 64); }
+    for (k, v) in w.iter().enumerate() { ORPH_BITS[m][k].store(*v, atomic::Ordering::Release); }
+}
+
 /// Queue the close of `slot` without the mount lock (see `ORPHAN_HINT`); false = take the locked path.
 pub(crate) fn fast_close(port: u32, slot: usize) -> bool {
     if ORPHAN_HINT.load(atomic::Ordering::Acquire) || PENDING_CLOSE_FD_N.load(atomic::Ordering::Acquire) >= PENDING_CLOSE_FD_MAX {
         return false;
     }
     let Some(s) = slot_fast(port, slot) else { return false };
+    if orph_hit(port, s.ino.load(atomic::Ordering::Acquire)) { return false; }
     if s.ino.swap(0, atomic::Ordering::AcqRel) == 0 { return false; }
     let mut q = PENDING_CLOSE_FD.lock();
     // Unmount purges the port's entries under this lock after clearing its CP_SEQ port: a mount that
@@ -2803,12 +2841,15 @@ struct SlotFast {
     pos: atomic::AtomicU64,
     /// Opened with O_DIRECT: read/write bypass the page cache (lane odirect).
     dio: atomic::AtomicBool,
+    /// In the fast-open magazine (reserved, not owned by an open file).
+    parked: atomic::AtomicBool,
 }
 
 impl SlotFast {
     const fn new() -> Self {
         SlotFast { lock: sched::ksync::KRawMutex::new(), ino: atomic::AtomicU32::new(0),
-                   pos: atomic::AtomicU64::new(0), dio: atomic::AtomicBool::new(false) }
+                   pos: atomic::AtomicU64::new(0), dio: atomic::AtomicBool::new(false),
+                   parked: atomic::AtomicBool::new(false) }
     }
 }
 
@@ -3018,9 +3059,8 @@ fn write_at(port: u32, slot: usize, buf: u64, total: usize, at: WritePos, caller
             ms.cred = vfs_server::cred_of(caller_pid);
             if ms.read_only { return Err(-30); } // EROFS
             if io_err(ms.dev) { return Err(-5); } // fail-stop: EIO
-            if slot >= ms.open_files.len() || !ms.open_files[slot].in_use { return Err(-9); }
-            if !ms.open_files[slot].writable { return Err(-13); } // EACCES
-            let ino = ms.open_files[slot].inode;
+            let (ino, wr) = match of_ino(ms, slot) { Some(x) => x, None => return Err(-9) };
+            if !wr { return Err(-13); } // EACCES
             // Per-file fsync (lane fsyncbatch): this change is `ino`'s.
             ms.req_ino = ino;
             if done == 0 { kill_setid(ms, ino); }
@@ -3141,7 +3181,7 @@ fn reap_orphans() {
             list.into_iter().filter(|&ino| reclaim_orphan(ms, ino, false)).collect::<alloc::vec::Vec<u32>>()
         }).unwrap_or_default();
         if !done.is_empty() {
-            with_mount(port, |ms| ms.orphans.retain(|i| !done.contains(i)));
+            with_mount(port, |ms| { ms.orphans.retain(|i| !done.contains(i)); orphan_rebuild(ms); });
         }
     }
 }
@@ -5437,9 +5477,8 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
             // Fail-stop: after an I/O-error drop an acked write may be gone; never report success.
             if io_err(ms.dev) && !ms.read_only { dead = true; }
             let fid = file_id as usize;
-            if per_file && fid < ms.open_files.len() && ms.open_files[fid].in_use {
-                let f = &ms.open_files[fid];
-                ino = f.inode;
+            if let Some((fi, _)) = of_ino(ms, fid).filter(|_| per_file) {
+                ino = fi;
                 if let Some(Some(fp)) = ms.open_paths.get(fid) {
                     let pl = fp.len();
                     let st = pl.saturating_sub(FS_PATH);
@@ -7142,7 +7181,7 @@ fn handle_close(ms: &mut MountState, file_id: u64) -> Message {
     let slot = file_id as usize;
     if slot < ms.open_files.len() && of_log(ms, slot) {
         let was_open = ms.open_files[slot].in_use;
-        let ino = ms.open_files[slot].inode;
+        let ino = of_ino(ms, slot).map_or(0, |x| x.0);
         ms.open_files[slot].in_use = false;
         if !ms.cache.poisoned() {
             slot_closed(ms.port, slot);
@@ -7165,6 +7204,7 @@ fn handle_close(ms: &mut MountState, file_id: u64) -> Message {
             // undone and the inode lives on).
             if reclaim_orphan(ms, ino, false) && !ms.cache.poisoned() {
                 ms.orphans.retain(|&i| i != ino);
+                orphan_rebuild(ms);
             }
         }
     }
@@ -7173,10 +7213,34 @@ fn handle_close(ms: &mut MountState, file_id: u64) -> Message {
 
 /// True if any open descriptor on this mount still names `ino`.
 ///
+/// Owner inode of a parked slot (0 = free in the magazine).
+fn parked_ino(port: u32, slot: usize) -> u32 {
+    slot_fast(port, slot).map_or(0, |s| s.ino.load(atomic::Ordering::Acquire))
+}
+
+/// `(inode, writable)` of open slot `slot`, `None` when it is out of range, free or an unowned parked slot.
+/// A parked slot is owned by `SLOT_FAST` and is never writable.
+fn of_ino(ms: &MountState, slot: usize) -> Option<(u32, bool)> {
+    let f = ms.open_files.get(slot)?;
+    if !f.in_use { return None; }
+    if f.parked {
+        let i = parked_ino(ms.port, slot);
+        return if i != 0 { Some((i, false)) } else { None };
+    }
+    Some((f.inode, f.writable))
+}
+
+/// The free decision of inode `ino` under the lock: true = it is held open, so it must be orphaned, not freed.
+/// The fast open path will kill its open-cache entry here (lane f2fsfopen); today this is `ino_is_open`. Not for the
+/// error-map sweep, which only reads open state.
+fn open_for_free(ms: &MountState, ino: u32) -> bool {
+    ino_is_open(ms, ino)
+}
+
 /// Reclaim must skip an inode that is open — see the unlink path. Cheap linear
 /// scan over the slots this mount has grown to.
 fn ino_is_open(ms: &MountState, ino: u32) -> bool {
-    ms.open_files.iter().any(|f| f.in_use && f.inode == ino)
+    ms.open_files.iter().enumerate().any(|(s, f)| f.in_use && if f.parked { parked_ino(ms.port, s) == ino } else { f.inode == ino })
         || MMAP_PINS.lock().iter().any(|&(port, i)| port == ms.port && i == ino)
 }
 
@@ -7185,8 +7249,8 @@ fn ino_is_open(ms: &MountState, ino: u32) -> bool {
 /// True when the inode needs no more tracking: reclaimed now, already freed,
 /// or linked again. False while it is still held.
 fn reclaim_orphan(ms: &mut MountState, ino: u32, ignore_pins: bool) -> bool {
-    let held = if ignore_pins { ms.open_files.iter().any(|f| f.in_use && f.inode == ino) }
-               else { ino_is_open(ms, ino) };
+    let held = if ignore_pins { ms.open_files.iter().enumerate().any(|(s, f)| f.in_use && if f.parked { parked_ino(ms.port, s) == ino } else { f.inode == ino }) }
+               else { open_for_free(ms, ino) };
     if held { return false; }
     let a = nat_lookup(ms, ino);
     if a == 0 { return true; }
@@ -7466,11 +7530,11 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
     const PUNCH_HOLE: u64 = 0x02;
     const ZERO_RANGE: u64 = 0x10;
     let slot = file_id as usize;
-    if slot >= ms.open_files.len() || !ms.open_files[slot].in_use { return err_reply(-9); }
-    if !ms.open_files[slot].writable { return err_reply(-9); } // EBADF, as Linux
+    let (ino, wr) = match of_ino(ms, slot) { Some(x) => x, None => return err_reply(-9) };
+    if !wr { return err_reply(-9); } // EBADF, as Linux
     {
         // Linux vfs_fallocate: immutable accepts nothing, append-only only a pure extension.
-        let ia = nat_lookup(ms, ms.open_files[slot].inode);
+        let ia = nat_lookup(ms, ino);
         let fl = if ia == 0 { 0 } else { r32(ms.cache.read(ms.dev, ia as u64), INO_FLAGS) };
         if fl & 0x10 != 0 || (fl & 0x20 != 0 && mode & !KEEP_SIZE != 0) { return err_reply(-1); } // EPERM
     }
@@ -7478,7 +7542,6 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
     if mode & PUNCH_HOLE != 0 && (mode & KEEP_SIZE == 0 || mode & ZERO_RANGE != 0) { return err_reply(-95); }
     if len == 0 { return err_reply(-22); }
     let end = match offset.checked_add(len) { Some(e) if e <= i64::MAX as u64 => e, _ => return err_reply(-27) };
-    let ino = ms.open_files[slot].inode;
     let bs = BLOCK_SIZE as u64;
     let key = page_cache_key(ms.port, ino);
     data_changed(ms, ino);
@@ -7575,8 +7638,7 @@ fn handle_ioctl(ms: &mut MountState, file_id: u64, cmd: u64, arg: u64, cred: &xa
     const FS_IOC_SETFLAGS: u64 = 0x4008_6602;
     const FS_IOC_FIEMAP: u64 = 0xc020_660b;
     let slot = file_id as usize;
-    if slot >= ms.open_files.len() || !ms.open_files[slot].in_use { return err_reply(-9); }
-    let ino = ms.open_files[slot].inode;
+    let ino = match of_ino(ms, slot) { Some(x) => x.0, None => return err_reply(-9) };
     let iblkaddr = nat_lookup(ms, ino);
     if iblkaddr == 0 { return err_reply(-9); }
     match cmd {
@@ -8424,10 +8486,10 @@ pub fn pread_by_port(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64
     }
     let resolve = |ms: &MountState| -> Result<(u32, u64), isize> {
         let idx = file_id as usize;
-        if idx >= ms.open_files.len() || !ms.open_files[idx].in_use {
-            return Err(-9); // EBADF
+        match of_ino(ms, idx) {
+            Some((i, _)) => Ok((i, pos)),
+            None => Err(-9), // EBADF
         }
-        Ok((ms.open_files[idx].inode, pos))
     };
     read_unlocked(port, dst, len, &resolve, None)
 }
@@ -8463,8 +8525,7 @@ pub fn inode_by_port(port: u32, file_id: u64) -> Option<u32> {
         if let Some(ref ms) = slot {
             if ms.port == port {
                 let idx = file_id as usize;
-                if idx >= ms.open_files.len() || !ms.open_files[idx].in_use { return None; }
-                return Some(ms.open_files[idx].inode);
+                return of_ino(ms, idx).map(|x| x.0);
             }
         }
     }
@@ -8530,6 +8591,7 @@ pub fn unmount(mount_point: &str) -> bool {
             // Orphans still held by a mapping go first (lane f2fsfu).
             if !ms.read_only {
                 for ino in core::mem::take(&mut ms.orphans) { reclaim_orphan(&mut ms, ino, true); }
+                orphan_rebuild(&ms);
                 write_checkpoint(&mut ms, true);
             }
             if ms.cache.icsum.is_some() {
@@ -8628,6 +8690,7 @@ pub fn shutdown_all() -> usize {
         if let Some(ref mut ms) = slot {
             if !ms.read_only {
                 for ino in core::mem::take(&mut ms.orphans) { reclaim_orphan(ms, ino, true); }
+                orphan_rebuild(ms);
                 write_checkpoint(ms, true);
                 ms.read_only = true;
                 n += 1;

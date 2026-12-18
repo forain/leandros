@@ -127,12 +127,13 @@ fn drop_name(ms: &mut MountState, ino: u32, iblkaddr: u32) {
         let iblk = ms.cache.get_mut(ms.dev, iblkaddr as u64);
         w32(iblk, INO_LINKS, links - 1);
         nat_update(ms, ino, iblkaddr);
-    } else if ino_is_open(ms, ino) {
+    } else if open_for_free(ms, ino) {
         let iblk = ms.cache.get_mut(ms.dev, iblkaddr as u64);
         w32(iblk, INO_LINKS, 0);
         nat_update(ms, ino, iblkaddr);
         mm::pagecache::set_orphan(page_cache_key(ms.port, ino));
         if !ms.orphans.contains(&ino) { ms.orphans.push(ino); }
+        crate::orphan_note(ms, ino);
     } else {
         free_inode_data_and_nodes(ms, ino);
         free_block(ms, iblkaddr);
@@ -220,7 +221,7 @@ fn unlink_core(ms: &mut MountState, parent: u32, name: &[u8], rmdir: bool) -> R<
     durable::ns_note(ms, ino, false);
     if rmdir {
         dir_links_adj(ms, parent, -1);
-        if !ino_is_open(ms, ino) {
+        if !open_for_free(ms, ino) {
             free_inode_data_and_nodes(ms, ino);
             free_block(ms, iblkaddr);
             durable::node_freed(ms, ino);
@@ -228,6 +229,7 @@ fn unlink_core(ms: &mut MountState, parent: u32, name: &[u8], rmdir: bool) -> R<
             let b = ms.cache.get_mut(ms.dev, iblkaddr as u64);
             w32(b, INO_LINKS, 0);
             if !ms.orphans.contains(&ino) { ms.orphans.push(ino); }
+        crate::orphan_note(ms, ino);
         }
     } else {
         drop_name(ms, ino, iblkaddr);
@@ -259,7 +261,7 @@ fn rename_core(ms: &mut MountState, op: u32, on: &[u8], np: u32, nn: &[u8]) -> R
         durable::ns_note(ms, dst_ino, false);
         if dd {
             dir_links_adj(ms, np, -1);
-            if !ino_is_open(ms, dst_ino) {
+            if !open_for_free(ms, dst_ino) {
                 free_inode_data_and_nodes(ms, dst_ino);
                 free_block(ms, dia);
                 durable::node_freed(ms, dst_ino);
@@ -669,7 +671,7 @@ impl fscore::FileOps for F2fsFs {
             ms.cred = vfs_server::cred_of(pid);
             let cred = ms.cred;
             let slot = fh.0 as usize;
-            ms.req_ino = if slot < ms.open_files.len() && ms.open_files[slot].in_use { ms.open_files[slot].inode } else { 0 };
+            ms.req_ino = of_ino(ms, slot).map_or(0, |x| x.0);
             handle_ioctl(ms, fh.0, cmd as u64, user, &cred)
         }).ok_or(X_EIO)?;
         mret(&m).map(|v| v as i64)
@@ -1104,7 +1106,7 @@ fn open_slot(ms: &mut MountState, i: u32, fl: u64) -> R<usize> {
         }
     };
     if !of_log(ms, slot) { return Err(X_EIO); }
-    ms.open_files[slot] = OpenFile { inode: i, writable, in_use: true };
+    ms.open_files[slot] = OpenFile { inode: i, writable, in_use: true, parked: false };
     if slot < ms.open_paths.len() { ms.open_paths[slot] = None; }
     if !ms.cache.poisoned() { slot_opened(ms.port, slot, i, fl & O_DIRECT != 0); }
     Ok(slot)
