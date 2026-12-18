@@ -72,6 +72,9 @@ pub struct Mb2Input<'a> {
     /// [`crate::multiboot2::TAG_LEANDROS_PREVLOG`]; not reserved in the map
     /// (the next kernel keeps it out of its allocator until read).
     pub prevlog: Option<(u64, u64)>,
+    /// Encoded SMBIOS identity ([`crate::dmi::Dmi::encode`]), private tag
+    /// [`crate::multiboot2::TAG_LEANDROS_DMI`]; empty = none.
+    pub dmi: &'a [u8],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,6 +287,11 @@ pub fn build_mbi(input: &Mb2Input, scratch: &mut Mb2Scratch, buf: &mut [u8])
         let t = w.tag(crate::multiboot2::TAG_LEANDROS_PREVLOG);
         w.u64(p);
         w.u64(l);
+        w.end_tag(t);
+    }
+    if !input.dmi.is_empty() {
+        let t = w.tag(crate::multiboot2::TAG_LEANDROS_DMI);
+        w.bytes(input.dmi);
         w.end_tag(t);
     }
     let t = w.tag(0);

@@ -92,3 +92,19 @@ fn entry_points() {
     assert_eq!(entry(&e2), Some((0x0208, 0x1000, 0x100)));
     assert_eq!(entry(&[0u8; 32]), None);
 }
+
+#[test]
+fn blob_roundtrip_and_malformed() {
+    let d = parse(0x0308, &table());
+    let mut buf = [0u8; BLOB_MAX];
+    let n = d.encode(&mut buf);
+    let r = Dmi::decode(&buf[..n]).expect("decodes");
+    assert_eq!(r.ver, d.ver);
+    assert_eq!(r.uuid, d.uuid);
+    assert_eq!(r.chassis_type, d.chassis_type);
+    assert_eq!(r.bios_rel, d.bios_rel);
+    assert_eq!(r.ec_rel, d.ec_rel);
+    for f in 0..NFIELDS { assert_eq!(r.field(f), d.field(f)); }
+    // Truncated at every length: never panics, never half-decodes.
+    for k in 0..n { assert!(Dmi::decode(&buf[..k]).is_none(), "len {k}"); }
+}

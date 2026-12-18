@@ -180,6 +180,65 @@ pub fn entry(ep: &[u8]) -> Option<(u16, u64, usize)> {
     None
 }
 
+/// Upper bound of [`Dmi::encode`] output.
+pub const BLOB_MAX: usize = 3 + 16 + 1 + 4 + NFIELDS * (1 + MAXS);
+
+impl Dmi {
+    /// Compact form carried across kexec (private multiboot2 tag / FDT property):
+    /// `ver u16le, flags u8 (1 uuid, 2 chassis, 4 bios_rel, 8 ec_rel)`, the flagged values in that order,
+    /// then per field a length byte (0xFF = absent) and the bytes. Returns the length written.
+    pub fn encode(&self, out: &mut [u8; BLOB_MAX]) -> usize {
+        out[..2].copy_from_slice(&self.ver.to_le_bytes());
+        let mut fl = 0u8;
+        let mut o = 3;
+        if let Some(u) = self.uuid { fl |= 1; out[o..o + 16].copy_from_slice(&u); o += 16; }
+        if let Some(c) = self.chassis_type { fl |= 2; out[o] = c; o += 1; }
+        if let Some((a, b)) = self.bios_rel { fl |= 4; out[o] = a; out[o + 1] = b; o += 2; }
+        if let Some((a, b)) = self.ec_rel { fl |= 8; out[o] = a; out[o + 1] = b; o += 2; }
+        out[2] = fl;
+        for f in 0..NFIELDS {
+            match self.field(f) {
+                Some(v) => { out[o] = v.len() as u8; out[o + 1..o + 1 + v.len()].copy_from_slice(v); o += 1 + v.len(); }
+                None => { out[o] = 0xFF; o += 1; }
+            }
+        }
+        o
+    }
+
+    /// Inverse of [`Dmi::encode`]; `None` for anything malformed or truncated.
+    pub fn decode(b: &[u8]) -> Option<Dmi> {
+        let mut d = Dmi::EMPTY;
+        if b.len() < 3 { return None; }
+        d.ver = u16::from_le_bytes([b[0], b[1]]);
+        let fl = b[2];
+        let mut o = 3;
+        let mut take = |n: usize| -> Option<&[u8]> { let r = b.get(o..o + n)?; o += n; Some(r) };
+        if fl & 1 != 0 { let mut u = [0u8; 16]; u.copy_from_slice(take(16)?); d.uuid = Some(u); }
+        if fl & 2 != 0 { d.chassis_type = Some(take(1)?[0]); }
+        if fl & 4 != 0 { let t = take(2)?; d.bios_rel = Some((t[0], t[1])); }
+        if fl & 8 != 0 { let t = take(2)?; d.ec_rel = Some((t[0], t[1])); }
+        for f in 0..NFIELDS {
+            let n = take(1)?[0] as usize;
+            if n == 0xFF { continue; }
+            if n > MAXS { return None; }
+            let v = take(n)?;
+            d.s[f][..n].copy_from_slice(v);
+            d.len[f] = n as u8;
+            d.have[f] = true;
+        }
+        Some(d)
+    }
+}
+
+/// Adopt the identity a previous kernel handed over through kexec (boot CPU, once, early). A blob
+/// that does not decode is ignored: the nodes are then absent, as on a loader without SMBIOS.
+pub fn set_carried(blob: &[u8]) {
+    if let Some(d) = Dmi::decode(blob) {
+        unsafe { *core::ptr::addr_of_mut!(DMI) = d; }
+        READY.store(true, Ordering::Release);
+    }
+}
+
 static mut DMI: Dmi = Dmi::EMPTY;
 static READY: AtomicBool = AtomicBool::new(false);
 
