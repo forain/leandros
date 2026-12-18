@@ -477,12 +477,16 @@ impl Serve {
         self.cgen.fetch_add(1, SeqCst);
     }
     /// Remote invalidation: drop the cached attributes/ACL of `ino` and tell the filesystem.
-    pub fn inval_inode(&self, ino: u64, off: u64, len: u64) {
+    pub fn inval_inode(&self, ino: u64, off: u64, len: u64) { self.inval_inode_cb(ino, off, len, true); }
+    /// `inval_inode` for a caller that already dropped the filesystem's own cache (a module's `KINV_NOCB`): the generic
+    /// caches and generations move as usual, `FsOps::invalidate` is not called back.
+    pub fn inval_inode_nocb(&self, ino: u64, off: u64, len: u64) { self.inval_inode_cb(ino, off, len, false); }
+    fn inval_inode_cb(&self, ino: u64, off: u64, len: u64, cb: bool) {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
         let g = &self.igen[gi_ino(ino)];
         g.fetch_add(1, SeqCst);
         self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
-        self.fs.invalidate(Ino(ino), off, len);
+        if cb { self.fs.invalidate(Ino(ino), off, len); }
         g.fetch_add(1, SeqCst);
         self.cgen.fetch_add(1, SeqCst);
     }

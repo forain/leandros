@@ -140,6 +140,61 @@ pub extern "C" fn kapi_serve_inval_entry(sb: usize, parent: u64, name: *const u8
 pub extern "C" fn kapi_serve_inval_inode(sb: usize, ino: u64, off: u64, len: u64) -> i32 {
     match serve_of(sb) { Some(s) => { s.inval_inode(ino, off, len); 0 } None => -19 }
 }
+/// `kapi_serve_inval_inode` with flags; `KINV_NOCB` skips the module's own `invalidate` slot (U3: the caller already dropped its cache).
+#[no_mangle]
+pub extern "C" fn kapi_serve_inval_inode2(sb: usize, ino: u64, off: u64, len: u64, flags: u32) -> i32 {
+    if flags & !kmod_fs::abi::KINV_NOCB != 0 { return -22; }
+    match serve_of(sb) {
+        Some(s) => { if flags & kmod_fs::abi::KINV_NOCB != 0 { s.inval_inode_nocb(ino, off, len) } else { s.inval_inode(ino, off, len) } 0 }
+        None => -19,
+    }
+}
+/// Fill token: (mount generation, `fill_seq`, namespace epoch), read before the request. The module never sees the arithmetic.
+#[no_mangle]
+pub extern "C" fn kapi_serve_fill_begin(sb: usize, tok: *mut kmod_fs::abi::KFillTok) -> i32 {
+    if tok.is_null() || unsafe { (*tok).size } as usize != core::mem::size_of::<kmod_fs::abi::KFillTok>() { return -22; }
+    let Some(s) = serve_of(sb) else { return -19 };
+    let Some(id) = s.sb_id() else { return -19 };
+    // Counters first, then nothing else can make them older than the request that follows.
+    let (seq, ep) = (s.fill_seq(), s.fill_epoch());
+    unsafe { *tok = kmod_fs::abi::KFillTok { size: core::mem::size_of::<kmod_fs::abi::KFillTok>() as u32, _pad: 0, sbid: id as u64, seq, ep, _rsvd: [0; 2] }; }
+    0
+}
+fn fill_tok_ok(s: &fscore::serve::Serve, tok: *const kmod_fs::abi::KFillTok) -> Result<(u64, u64), i32> {
+    if tok.is_null() { return Err(-22); }
+    let t = unsafe { *tok };
+    if t.size as usize != core::mem::size_of::<kmod_fs::abi::KFillTok>() { return Err(-22); }
+    // A token of another mount generation (the module reused `sb` after umount + mount, or the request straddled a remount).
+    if s.sb_id().map(|i| i as u64) != Some(t.sbid) { return Err(1); }
+    Ok((t.seq, t.ep))
+}
+#[no_mangle]
+pub extern "C" fn kapi_serve_seed_fill(sb: usize, dir: u64, name: *const u8, nlen: usize, ent: *const fscore::Entry, tok: *const kmod_fs::abi::KFillTok) -> i32 {
+    if ent.is_null() || (name.is_null() && nlen != 0) { return -22; }
+    let n: &[u8] = if nlen == 0 { &[] } else { unsafe { core::slice::from_raw_parts(name, nlen) } };
+    let mut e = unsafe { *ent };
+    kmod_fs::adapter::scrub_entry(sb, &mut e);
+    let Some(s) = serve_of(sb) else { return -19 };
+    match fill_tok_ok(&s, tok) {
+        Ok((seq, ep)) => { s.seed_fill_ep(&vfs_server::FSCORE_HOST, dir, n, &e, seq, ep); 0 }
+        Err(r) => r,
+    }
+}
+#[no_mangle]
+pub extern "C" fn kapi_serve_seed_fill_v(sb: usize, dir: u64, ents: *const kmod_fs::abi::KSeedEnt, n: usize, tok: *const kmod_fs::abi::KFillTok) -> i32 {
+    if n != 0 && ents.is_null() { return -22; }
+    let Some(s) = serve_of(sb) else { return -19 };
+    let (seq, ep) = match fill_tok_ok(&s, tok) { Ok(v) => v, Err(r) => return r };
+    let list = if n == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(ents, n) } };
+    for k in list {
+        if k.ent.is_null() || (k.name.is_null() && k.nlen != 0) { return -22; }
+        let nm: &[u8] = if k.nlen == 0 { &[] } else { unsafe { core::slice::from_raw_parts(k.name, k.nlen) } };
+        let mut e = unsafe { *k.ent };
+        kmod_fs::adapter::scrub_entry(sb, &mut e);
+        s.seed_fill_ep(&vfs_server::FSCORE_HOST, dir, nm, &e, seq, ep);
+    }
+    0
+}
 #[no_mangle]
 pub extern "C" fn kapi_serve_drop_inode(sb: usize, ino: u64) -> i32 { match serve_of(sb) { Some(s) => { s.drop_inode(ino); 0 } None => -19 } }
 #[no_mangle]
