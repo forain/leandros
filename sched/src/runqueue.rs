@@ -417,7 +417,12 @@ impl RunQueue {
     fn free_slot(&self) -> Option<usize> {
         for w in 0..OCC_WORDS {
             let free = !self.occupied[w];
-            if free != 0 { return Some(w * 64 + free.trailing_zeros() as usize); }
+            if free != 0 {
+                let i = w * 64 + free.trailing_zeros() as usize;
+                // A slot beyond the mapped window cannot be used (the grow
+                // lost a race or failed): the caller sees "full".
+                return if i < mm::tasktab::cap() { Some(i) } else { None };
+            }
         }
         None
     }

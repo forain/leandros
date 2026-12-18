@@ -64,7 +64,8 @@ impl Cell {
     fn unlock(&self) { self.lock.store(0, Ordering::Release); }
 }
 
-static CELLS: [Cell; MAX_TASKS] = [const { Cell::new() }; MAX_TASKS];
+static CELLS: mm::tasktab::TaskArray<Cell, 1, MAX_TASKS> = mm::tasktab::TaskArray::new();
+pub(crate) fn tasktab_register() { CELLS.register(); }
 static ENABLED: AtomicBool = AtomicBool::new(true);
 /// Cells found out of date by the tick checker (a write site without `publish`).
 pub static MISS: AtomicU64 = AtomicU64::new(0);

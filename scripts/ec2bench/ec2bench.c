@@ -189,6 +189,18 @@ static void b_fork(double d, int doexec) {
     emit(doexec ? "fork_exec_wait" : "fork_exit_wait", "\"us_per_op\":%.1f", (double)(now_ns() - t0) / (double)n / 1000.0);
 }
 
+static void *thr_nop(void *a) { return a; }
+static void b_thread(double d) {
+    uint64_t t0 = now_ns(), n = 0;
+    while (now_ns() - t0 < (uint64_t)(d * 1e9)) {
+        pthread_t t;
+        if (pthread_create(&t, 0, thr_nop, 0)) { emit("pthread_create_join", "\"error\":\"create failed\""); return; }
+        pthread_join(t, 0);
+        n++;
+    }
+    emit("pthread_create_join", "\"us_per_op\":%.1f", (double)(now_ns() - t0) / (double)n / 1000.0);
+}
+
 static void b_mmap(double d) {
     double ns;
     LOOP(d, ns, { void *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); munmap(p, 4096); });
@@ -1023,6 +1035,8 @@ int main(int argc, char **argv) {
     else if (IS("ctxsw_pinned")) ctxsw(dur_arg(argc > 2 ? argv[2] : 0), 1);
     else if (IS("futex")) b_futex(dur_arg(argc > 2 ? argv[2] : 0));
     else if (IS("fork")) { b_fork(dur_arg(argc > 2 ? argv[2] : 0), 0); b_fork(dur_arg(argc > 2 ? argv[2] : 0), 1); }
+    else if (IS("forkx")) b_fork(dur_arg(argc > 2 ? argv[2] : 0), 0);
+    else if (IS("thread")) b_thread(dur_arg(argc > 2 ? argv[2] : 0));
     else if (IS("mmap")) b_mmap(dur_arg(argc > 2 ? argv[2] : 0));
     else if (IS("mmapmt")) b_mmapmt(dur_arg(argc > 2 ? argv[2] : 0), argc > 3 ? atoi(argv[3]) : 0);
     else if (IS("fault")) b_fault();

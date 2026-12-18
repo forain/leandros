@@ -11,6 +11,9 @@
 //!   mounts   -- 64 tmpfs mounts at once (old filesystem mount table: 8)
 //!   ptys     -- 64 pty pairs open at once, data crosses each
 //!   devpts   -- 40 devpts instances (old MAX_INST: 16)
+//!   tasktab  -- the growing task-table window: 1500 parked threads cross grow
+//!               boundaries (/proc/lockstat `tasktab cap N grows G`), then a
+//!               4-thread fork storm recycles the same slots (cap must not grow)
 //!
 //! Prints `<case>: PASS|FAIL ...` and `TASKMAXTEST: PASS` or `TASKMAXTEST: FAIL n`;
 //! the exit status is the failure count. Needs root and ~16 GiB of guest RAM (a forked process costs ~2.5 MiB).
@@ -256,11 +259,69 @@ fn case_devpts() -> u32 {
     if mounted.len() == DEVPTS && ptmx_bad == 0 && um_bad == 0 { pass("devpts", m) } else { fail("devpts", m) }
 }
 
+/// `/proc/lockstat` line `tasktab cap N grows G grow_fails F`.
+fn tasktab_stat() -> Option<(u64, u64, u64)> {
+    let s = std::fs::read_to_string("/proc/lockstat").ok()?;
+    let l = s.lines().find(|l| l.starts_with("tasktab "))?;
+    let v: Vec<&str> = l.split_whitespace().collect();
+    Some((v.get(2)?.parse().ok()?, v.get(4)?.parse().ok()?, v.get(6)?.parse().ok()?))
+}
+
+fn fork_storm(threads: usize, iters: usize) -> usize {
+    let hs: Vec<_> = (0..threads).map(|_| thread::Builder::new().stack_size(64 * 1024).spawn(move || {
+        let mut bad = 0usize;
+        for _ in 0..iters {
+            let p = unsafe { fork() };
+            if p == 0 { unsafe { _exit(0) } }
+            let mut st = 0;
+            if p < 0 || unsafe { waitpid(p, &mut st, 0) } != p || st != 0 { bad += 1; }
+        }
+        bad
+    }).unwrap()).collect();
+    hs.into_iter().map(|h| h.join().unwrap_or(1)).sum()
+}
+
+fn case_tasktab() -> u32 {
+    const N: usize = 1500;
+    let Some((cap0, g0, _)) = tasktab_stat() else { return fail("tasktab", "no tasktab line in /proc/lockstat".into()) };
+    let gate = Arc::new(std::sync::Mutex::new(false));
+    let cv = Arc::new(std::sync::Condvar::new());
+    let mut hs = Vec::with_capacity(N);
+    let mut err = 0;
+    while hs.len() < N {
+        let (g, c) = (gate.clone(), cv.clone());
+        match thread::Builder::new().stack_size(64 * 1024).spawn(move || {
+            let mut open = g.lock().unwrap();
+            while !*open { open = c.wait(open).unwrap(); }
+        }) {
+            Ok(h) => hs.push(h),
+            Err(e) => { err = e.raw_os_error().unwrap_or(-1); break; }
+        }
+    }
+    let n = hs.len();
+    let (cap1, g1, f1) = tasktab_stat().unwrap_or((0, 0, 0));
+    // A storm while the table is at its peak, across any remaining grow boundary.
+    let bad_hot = fork_storm(4, 300);
+    *gate.lock().unwrap() = true;
+    cv.notify_all();
+    let joined = hs.into_iter().filter_map(|h| h.join().ok()).count();
+    let (cap2, g2, _) = tasktab_stat().unwrap_or((0, 0, 0));
+    // Everything reaped: the slots are recycled, so more forks must not grow it.
+    let bad_cold = fork_storm(4, 1500);
+    let (cap3, g3, f3) = tasktab_stat().unwrap_or((0, 0, 0));
+    let m = format!("threads={n} errno={err} joined={joined} cap {cap0}->{cap1}->{cap2}->{cap3} grows {g0}->{g1}->{g2}->{g3} fails {f1}/{f3} storm_bad={bad_hot}+{bad_cold}");
+    let grew_ok = n < N || (cap1 >= n as u64 && (cap0 as usize >= n || g1 > g0));
+    if n == N && joined == n && grew_ok && bad_hot == 0 && bad_cold == 0 && cap3 == cap2 && g3 == g2 && f3 == 0 {
+        pass("tasktab", m)
+    } else { fail("tasktab", m) }
+}
+
 fn main() {
     let want = std::env::args().nth(1);
-    let cases: [(&str, fn() -> u32); 7] = [
+    let cases: [(&str, fn() -> u32); 8] = [
         ("limits", case_limits), ("loops", case_loops), ("mounts", case_mounts), ("ptys", case_ptys),
         ("devpts", case_devpts), ("threads", case_threads), ("procs", case_procs),
+        ("tasktab", case_tasktab),
     ];
     let mut fails = 0;
     for (n, f) in cases {

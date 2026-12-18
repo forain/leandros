@@ -786,6 +786,7 @@ extern "C" fn fault_common(frame: *mut sched::context::UserFrame, vector: u64, e
         };
         print_exception(&isf, vector, error_code);
         if vector == 14 { serial_str(b"CR2=0x"); serial_hex64(cr2); serial_str(b"\r\n"); }
+        if vector == 14 && mm::tasktab::in_window(cr2 as usize) { serial_str(b"[KERN] tasktab idx beyond cap (slot index never published)\r\n"); }
         // The rest of the machine state a kernel-mode fault needs to be
         // diagnosed from one serial dump: which CPU and task, which page
         // table, the general registers (a corrupt pointer is usually still
