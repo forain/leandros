@@ -220,6 +220,28 @@ def main(argv):
     run("umount /mnt/op", 120)
     driver.cmd_stop()
 
+    # Phase 5 (lane f2fsrange): a fallocate reservation (NEW_ADDR slots) is durable across a power cut
+    # after fsync, counts against free space after the remount, and the volume stays fsck-clean.
+    boot()
+    check("fallocdur: mount", "MOUNT_OK" in mount())
+    run("( /bin/f2fstest fallocdur_write /mnt/op > /tmp/fa.log 2>&1 & )", 20)
+    r = ""
+    for _ in range(12):
+        r = run("sleep 3; cat /tmp/fa.log", 30)
+        if "SYNCED" in r or "FAIL" in r:
+            break
+    check("fallocdur: reserve + write + fsync, bfree dropped", "SYNCED" in r, r.strip()[-200:])
+    driver.cmd_stop()  # power cut right after fsync, no sync/umount
+    boot()
+    check("fallocdur: remount", "MOUNT_OK" in mount())
+    r = run("/bin/f2fstest fallocdur_verify /mnt/op; echo RC=$?", 120)
+    check("fallocdur: reservation durable after power cut", "fallocdur verify: PASS" in r, r.strip()[-200:])
+    r = run("umount /mnt/op && echo UMOUNT_OK", 120)
+    check("fallocdur: umount", "UMOUNT_OK" in r)
+    driver.cmd_stop()
+    rc, o = fsck_out(img, strict=True)
+    check("fallocdur: fsck --strict-leaks", rc == 0, o.strip()[-300:])
+
     print("f2fsorphantest:", "PASS" if not fails else f"FAIL ({', '.join(fails)})", flush=True)
     return 0 if not fails else 1
 

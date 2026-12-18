@@ -355,7 +355,7 @@ impl fscore::SuperOps for F2fsFs {
             let user_blocks = (ms.sb.seg_cnt_main as u64).saturating_sub(lx_ovp_segs(ms) as u64 + LX_RESERVE_SEGS as u64) * bps;
             let total = ms.sb.block_count.saturating_sub(ms.sb.segment0_blkaddr as u64);
             let total = if total == 0 { (ms.sb.seg_cnt_main as u64 * bps).max(1) } else { total };
-            let free = user_blocks.saturating_sub(ms.valid_blocks);
+            let free = user_blocks.saturating_sub(ms.valid_blocks + ms.reserved_blocks);
             let nodes = (ms.sb.seg_cnt_nat as u64 / 2) * bps * NAT_ENTRY_PER_BLK as u64;
             Ok(StatFs {
                 magic: vfs_server::F2FS_MAGIC as u32, bsize: BLOCK_SIZE as u32, blocks: total, bfree: free, bavail: free,

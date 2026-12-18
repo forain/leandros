@@ -264,6 +264,9 @@ def inode_addrs(ib, L=None):
     return [r32(ib, base + 4 * i) for i in range(n)]
 
 
+NEW_ADDR = 0xFFFFFFFF
+
+
 class Fsck:
     def __init__(self, v):
         self.v = v
@@ -278,6 +281,7 @@ class Fsck:
         self.nodes_seen = 0
         self.lx_ftypes = []      # lx dentries: (dir, name, child, ft) checked against i_mode
         self.lx_checked = 0
+        self.reserved = 0        # NEW_ADDR slots (fallocate reservations): in i_blocks and valid_block_count, in no SIT
         self.exp = {}            # blkaddr -> (nid, ofs_in_node, is_node): the SSA owner it needs
 
     def err(self, m):
@@ -388,6 +392,10 @@ class Fsck:
                                     out.extend([0] * PER * PER)
                                     own.extend([(0, 0)] * PER * PER)
         for i, a in enumerate(out):
+            if a == NEW_ADDR:
+                self.reserved += 1
+                out[i] = a
+                continue
             if a and self.ref(a, f"ino {ino} data[{i}]"):
                 self.exp[a] = (own[i][0], own[i][1], False)
         return out
@@ -569,7 +577,7 @@ class Fsck:
         for name, got, want in (("valid_node_count", r32(cp, 144), nnodes),
                                 ("SIT node blocks", node_valid, nnodes),
                                 ("valid_inode_count", r32(cp, 148), ninodes),
-                                ("valid_block_count", r64(cp, 16), self.valid_total)):
+                                ("valid_block_count", r64(cp, 16), self.valid_total + self.reserved)):
             if got != want:
                 e(f"{name} {got} != {want}")
         nfree = sum(1 for s_ in range(v.seg_cnt_main) if s_ not in cur and (r16(v.sit_raw(s_), 0) & 0x3FF) == 0)
@@ -603,7 +611,7 @@ class Fsck:
         data = bytearray()
         for i in range((size + BLOCK - 1) // BLOCK):
             a = blocks[i] if i < len(blocks) else 0
-            data += self.v.blk(a) if a else bytes(BLOCK)
+            data += self.v.blk(a) if a and a != NEW_ADDR else bytes(BLOCK)
         return bytes(data[:size])
 
     def churn(self, d):
