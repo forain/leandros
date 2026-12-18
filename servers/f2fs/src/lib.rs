@@ -8273,6 +8273,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
 
     // Allocate a slot in the global mount table
     let mut mounts = lock_mounts();
+    // Atomic twin of the kernel's EBUSY check: never two instances on one device.
+    if mounts.iter().any(|s| s.as_ref().map_or(false, |m| m.dev == dev_idx)) { dbg_str("[F2FS] device already mounted; not mounting a second instance\n"); return None; }
     let slot_idx = mounts.iter().position(|s| s.is_none())?;
 
     let port = port::create(owner_pid)?;

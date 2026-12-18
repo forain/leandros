@@ -11,6 +11,7 @@ Rules for editing:
 
 
 ## Critical — data loss, corruption, security
+- **f2fs double mount (data corruption)** — FIXED by lane f2fsdblmnt (2026-12-18): a second mount of an already mounted f2fs device returned 0 and started a second independent instance (own cache and checkpoint) on the same blocks. `mount_f2fs` now returns EBUSY when `f2fs_server::dev_mounted`, and `mount_with_pinned` refuses atomically under the mount-table lock. Test: `stdevtest.py` (second mount EBUSY, data intact, fsck clean).
 
 ## High — crashes, hangs, panics, boot failures, wrong results
 

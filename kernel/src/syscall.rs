@@ -11059,6 +11059,9 @@ pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
+    // One volume, one server: a second mount of a mounted device would be a second, independent writer (own cache and
+    // checkpoint) on the same blocks. Linux shares the superblock; we refuse.
+    if f2fs_server::dev_mounted(dev_idx) { return -16; } // EBUSY
     if let Some(_port) = f2fs_server::mount_with_opts(dev_idx, mount_point, 0, read_only, core::str::from_utf8(&f2fs_data).unwrap_or("")) {
         vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0);
         0

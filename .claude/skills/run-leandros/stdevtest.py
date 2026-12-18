@@ -8,6 +8,7 @@ both, and checks:
   * `cp -a /mnt/sda/f /mnt/sdb/f` works (both files get the same inode
     number; with a shared st_dev coreutils refused "are the same file");
   * the tmpfs roots /tmp and /dev/shm differ from each other and from /.
+A second mount of an already mounted device must be EBUSY (data intact, fsck clean).
 Until 2026-10-26 the VFS hardcoded st_dev = 1 for every filesystem.
 
 Usage: LEANDROS_RUN_ID=<lane> python3 stdevtest.py [aarch64|x86_64]
@@ -109,6 +110,17 @@ def main():
                 want[mp] = (str((d >> 8) & 0xfff), str((d & 0xff) | ((d >> 12) & ~0xff)))
         got = {mp: (a, b) for a, b, mp in mi}
         check("mountinfo_agrees", len(got) == 2 and got == want, f"{got} vs {want}")
+        # Double mount (lane f2fsdblmnt): a second mount of a mounted device is EBUSY, never a second instance.
+        rc, out2 = drv("run", f"mkdir -p /mnt/sda /mnt/dup && mount -t f2fs /dev/{da} /mnt/sda && echo first > /mnt/sda/dm && sync; "
+                       f"mount -t f2fs /dev/{da} /mnt/dup 2>&1; echo SECOND_RC=$?; mount -t f2fs /dev/{da} /mnt/sda 2>&1; echo SAMEMP_RC=$?; "
+                       "echo more >> /mnt/sda/dm; echo DM $(cat /mnt/sda/dm); grep -c /mnt/dup /proc/mounts; "
+                       "umount /mnt/sda; echo UMNT_RC=$?; echo DONE2", "120", timeout=200)
+        check("double_mount_ebusy", re.search(r"SECOND_RC=[1-9]", out2) is not None and re.search(r"SAMEMP_RC=[1-9]", out2) is not None, out2.strip()[-200:])
+        check("double_mount_data_intact", "DM first more" in out2 and "UMNT_RC=0" in out2, out2.strip()[-200:])
+        drv("stop", timeout=60)
+        fr = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), os.path.join(tmp, "d0.img"), "--strict-links"],
+                            capture_output=True, text=True, timeout=300, cwd=REPO)
+        check("double_mount_fsck_clean", fr.returncode == 0, (fr.stdout + fr.stderr).strip()[-200:])
         if fails: print(out.strip()[-900:])
     finally:
         try: drv("stop", timeout=60)
