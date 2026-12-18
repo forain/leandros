@@ -6932,8 +6932,12 @@ fn read_file_from_vfs(path: &str) -> Option<alloc::vec::Vec<u8>> {
     if fd < 0 {
         return None;
     }
-    let fd_usize = fd as usize;
-    
+    read_fd_whole(fd as usize)
+}
+
+/// Read all of an open fd (closed on return). The eager exec image comes from
+/// here so set-id stays bound to the inode the fd names.
+fn read_fd_whole(fd_usize: usize) -> Option<alloc::vec::Vec<u8>> {
     let size = sys_lseek(fd_usize, 0, 2 /* SEEK_END */);
     if size < 0 {
         let _ = sys_close(fd_usize);
@@ -7192,6 +7196,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     let mut exec_cap: usize = 0;
     let mut header_data: Option<alloc::vec::Vec<u8>> = None;
     let probe_id = probe.as_ref().map(|p| p.id);
+    let probe_st: Option<[u8; STAT_SIZE]> = probe.as_ref().map(|p| p.st);
 
     let probe_kind = probe.as_ref().and_then(|p| vfs::vfs_get_node_kind(pid, p.fd));
     let mounted = matches!(probe_kind, Some(vfs::VnodeKind::MountedFile { .. }));
@@ -7248,17 +7253,32 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     }
     drop(probe); // an eager-loaded binary's probe fd: closed before the load
     let lazy_hdr = exec_cap != 0 || tmp_img.is_some();
-    // Set-id applies only to an image loaded from the very file that was
-    // checked (the probe fd); the eager fallback re-reads by path, so it gets
-    // no privilege.
-    let (setid_uid, setid_gid) = if lazy_hdr { (setid_uid0, setid_gid0) } else { (None, None) };
+    // Eager fallback (overlay, xfs, FUSE, devtmpfs, ...): reopen by path, then
+    // read the image THROUGH that fd, and keep set-id only if the fd's inode
+    // (dev, ino, mode, owner) is the one checked at the probe. A different
+    // file swapped in between gets no privilege (and is refused).
+    let mut eager_data: Option<alloc::vec::Vec<u8>> = None;
+    let mut eager_ok = false;
+    if !lazy_hdr {
+        let efd = open_kernel_path(path, 0 /* O_RDONLY */, 0);
+        if efd >= 0 {
+            let efd = efd as usize;
+            if let Some(st0) = probe_st.as_ref() {
+                let mut st = [0u8; STAT_SIZE];
+                eager_ok = fstat_into(efd, st.as_mut_ptr() as usize, false) >= 0
+                    && stat_ident(&st) == stat_ident(st0);
+            }
+            eager_data = read_fd_whole(efd);
+        }
+    }
+    let (setid_uid, setid_gid) = if lazy_hdr || eager_ok { (setid_uid0, setid_gid0) } else { (None, None) };
     let new_euid = setid_uid.unwrap_or_else(sched::current_euid);
     let new_egid = setid_gid.unwrap_or_else(sched::current_egid);
     // AT_SECURE: the new image runs with ids its invoker does not have, so
     // the dynamic loader and libc must distrust the environment (LD_*).
     let at_secure = new_euid != cur_uid || new_egid != cur_gid;
 
-    let vfs_elf_data = if !lazy_hdr { read_file_from_vfs(path) } else { None };
+    let vfs_elf_data = eager_data;
 
     let (elf_ptr, elf_len) = if lazy_hdr {
         (0usize, 0usize) // unused on the demand-paged path

@@ -92,6 +92,11 @@ extern "C" {
     pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     pub fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     pub fn unlink(path: *const u8) -> c_int;
+    pub fn mount(src: *const u8, tgt: *const u8, fs: *const u8, flags: u64, data: *const u8) -> c_int;
+    pub fn umount(tgt: *const u8) -> c_int;
+    pub fn mkdir(path: *const u8, mode: u32) -> c_int;
+    pub fn rmdir(path: *const u8) -> c_int;
+    pub fn geteuid() -> u32;
     pub fn chmod(path: *const u8, mode: u32) -> c_int;
     pub fn mkfifo(path: *const u8, mode: u32) -> c_int;
     pub fn setuid(uid: u32) -> c_int;
@@ -130,6 +135,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     let argc = argc_c as isize;
     // Re-exec target for test 10: exit at once, touching nothing.
     if argc > 1 && cstr_is(*argv.add(1), b"--exit0\0") { return 0; }
+    if argc > 1 && cstr_is(*argv.add(1), b"--euid0\0") { return if geteuid() == 0 { 0 } else { 1 }; }
     // Re-exec targets for test 11.
     if argc > 2 && cstr_is(*argv.add(1), b"--bgfd\0") { bgfd_stage(*argv.add(2)); }
     if argc > 2 && cstr_is(*argv.add(1), b"--tmpimg\0") { return tmpimg_stage(*argv.add(2)); }
@@ -158,6 +164,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_tmpfs_image() { failures += 1; }
     if !test_fifo_eacces() { failures += 1; }
     if !test_setuid_unexec_eacces() { failures += 1; }
+    for (i, p) in [b"/tmp/.exectest-suidtmp\0".as_slice(), b"/home/.exectest-suidhome\0".as_slice()].iter().enumerate() {
+        if !test_setuid_runs(p, b"setuid_euid0\0", i as i32 + 1, false) { failures += 1; }
+    }
+    if !test_setuid_runs(b"/mnt/ovlm/suid\0", b"setuid_overlay_euid0\0", 0, true) { failures += 1; }
     for base in [b"/tmp/.exectest-redir\0".as_slice(), b"/home/.exectest-redir\0".as_slice()] {
         for (i, c) in REDIR_CASES.iter().enumerate() {
             if !test_redir(base, c, i) { failures += 1; }
@@ -419,6 +429,54 @@ unsafe fn test_setuid_unexec_eacces() -> bool {
     if wexitstatus(st) != EACCES { return fail_at(name, 6); }
     report(name, true)
 }
+
+/// A 04755 root copy of this binary at `path` (or, for `overlay`, in a lower layer mounted at /mnt/ovlm), run by
+/// uid 1000 with `--euid0`: it must come up with euid 0 whichever loader path (lazy f2fs/tmpfs, eager overlay) took it.
+unsafe fn test_setuid_runs(path: &[u8], name: &[u8], _n: i32, overlay: bool) -> bool {
+    let layer = b"/tmp/.exectest-ovl\0";
+    let lpath = b"/tmp/.exectest-ovl/suid\0";
+    let real: &[u8] = if overlay { lpath } else { path };
+    let src = open(b"/bin/exectest\0".as_ptr(), O_RDONLY);
+    if src < 0 { puts(b"setuid_runs: SKIP (no /bin/exectest)\0".as_ptr()); return true; }
+    if overlay { rmdir_layer(layer, lpath); mkdir(layer.as_ptr(), 0o755); }
+    unlink(real.as_ptr());
+    let dst = open(real.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o755);
+    if dst < 0 { close(src); return fail_at(name, 1); }
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = read(src, buf.as_mut_ptr(), buf.len());
+        if n <= 0 { break; }
+        if write(dst, buf.as_ptr(), n as usize) != n { close(src); close(dst); return fail_at(name, 2); }
+    }
+    close(src); close(dst);
+    if chmod(real.as_ptr(), 0o4755) != 0 { return fail_at(name, 3); }
+    let mut mounted = false;
+    if overlay {
+        if mount(b"overlay\0".as_ptr(), b"/mnt/ovlm\0".as_ptr(), b"overlay\0".as_ptr(), 0,
+                 b"lowerdir=/tmp/.exectest-ovl\0".as_ptr()) != 0 {
+            rmdir_layer(layer, lpath);
+            puts(b"setuid_overlay_euid0: SKIP (no overlay mount)\0".as_ptr());
+            return true;
+        }
+        mounted = true;
+    }
+    let child = fork();
+    if child < 0 { return fail_at(name, 4); }
+    if child == 0 {
+        if setgid(1000) != 0 || setuid(1000) != 0 { _exit(250); }
+        let argv: [*const u8; 3] = [path.as_ptr(), b"--euid0\0".as_ptr(), core::ptr::null()];
+        execve(path.as_ptr(), argv.as_ptr(), ENVP.as_ptr());
+        _exit(251);
+    }
+    let mut st: c_int = 0;
+    let w = waitpid(child, &mut st, 0);
+    if mounted { umount(b"/mnt/ovlm\0".as_ptr()); }
+    if overlay { rmdir_layer(layer, lpath); } else { unlink(path.as_ptr()); }
+    if w != child || !wifexited(st) { return fail_at(name, 5); }
+    if wexitstatus(st) != 0 { return fail_at(name, 6); }
+    report(name, true)
+}
+unsafe fn rmdir_layer(layer: &[u8], f: &[u8]) { unlink(f.as_ptr()); rmdir(layer.as_ptr()); }
 
 // ── 9. the session launcher is directly executable ─────────────────────────
 
