@@ -19552,6 +19552,11 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
     // exactly what made musl `fdopendir` (issued before every `readdir`) return
     // ENOTDIR and broke fd-based traversal — `rm -r`, `du`, GNU fts.
     if let VnodeKind::MountedFile { port, file_id } = kind {
+        // Serve mounts with `serve.fastw`: answered from the inode view without the message round trip.
+        if let Some(Some(0)) = fscore::serve::with_fastw(port, |sv| sv.fstat_fid(&FSCORE_HOST, file_id as u64, stat_ptr as u64)) {
+            *dev_out = Some(mount_dev_by_port(port));
+            return ok_reply();
+        }
         let mut proxy = Message::empty();
         proxy.tag = VFS_FSTAT;
         proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());

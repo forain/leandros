@@ -341,11 +341,17 @@ impl fscore::fast::FastFs for ServeFast {
     fn close(&self, port: u32, file_id: u64) {
         if let Some(sv) = fscore::serve::get(port) { sv.close(file_id); } // Serve::close runs the release hook (kick_reap)
     }
-    // A writable type goes through the message path (the Serve handler: setid kill, O_APPEND, quotas); read-only keeps EBADF.
+    // A writable type writes through `Serve::pwrite_fid` (the message handler's sequence: chattr gate, setid kill, O_APPEND); read-only keeps EBADF.
     // A REMOTE one (FUSE) writes through the file system's `write_file` with the caller's credentials, as the built-in FUSE backend did.
     fn pwrite(&self, port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> Option<isize> {
         if self.remote { return Some(Self::remote_pwrite(port, file_id, src, len, pos, append, pid)); }
-        match fscore::serve::get(port) { Some(sv) if !sv.info.features.has(fscore::FsFeatures::RDONLY) => None, _ => Some(-9) }
+        match fscore::serve::get(port) {
+            Some(sv) if !sv.info.features.has(fscore::FsFeatures::RDONLY) => {
+                // `serve.fastw` (on by default): the Serve write path without the message round trip; None = message path.
+                sv.pwrite_fid(pid, &vfs_server::cred_of(pid), file_id, src, len, pos, append, sched::monotonic_ns())
+            }
+            _ => Some(-9),
+        }
     }
 }
 
@@ -422,6 +428,8 @@ fn serve_mount_pinned(
     let sv = fscore::serve::Serve::new(fs, mp);
     fs_for_bind.bind_serve(Arc::downgrade(&sv) as alloc::sync::Weak<dyn core::any::Any + Send + Sync>);
     // xfs: the port handler is plain `Serve::handle`, so the VFS may open/stat/close without a message (knob `xfs.direct=0` = old path).
+    // serve.fastw=0: pwrite/fstat of this mount's files take the message path again (A/B knob).
+    if !remote && !crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "serve.fastw=0") { sv.set_fastw(true); }
     if ty.name() == "xfs" && !crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "xfs.direct=0") { sv.set_direct(true); }
     fscore::serve::register(port, sv.clone());
     // The fence goes up before the port is reachable: from here on nobody else can write the device.
