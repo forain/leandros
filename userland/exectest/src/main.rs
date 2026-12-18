@@ -165,9 +165,11 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_fifo_eacces() { failures += 1; }
     if !test_setuid_unexec_eacces() { failures += 1; }
     for (i, p) in [b"/tmp/.exectest-suidtmp\0".as_slice(), b"/home/.exectest-suidhome\0".as_slice()].iter().enumerate() {
-        if !test_setuid_runs(p, b"setuid_euid0\0", i as i32 + 1, false) { failures += 1; }
+        if !test_setuid_runs(p, b"setuid_euid0\0", i as i32 + 1, false, 0o4755) { failures += 1; }
+        // Execute-only set-id (04711, caller cannot read it): still runs as the owner, as on Linux.
+        if !test_setuid_runs(p, b"setuid_execonly_euid0\0", i as i32 + 1, false, 0o4711) { failures += 1; }
     }
-    if !test_setuid_runs(b"/mnt/ovlm/suid\0", b"setuid_overlay_euid0\0", 0, true) { failures += 1; }
+    if !test_setuid_runs(b"/mnt/ovlm/suid\0", b"setuid_overlay_euid0\0", 0, true, 0o4755) { failures += 1; }
     for base in [b"/tmp/.exectest-redir\0".as_slice(), b"/home/.exectest-redir\0".as_slice()] {
         for (i, c) in REDIR_CASES.iter().enumerate() {
             if !test_redir(base, c, i) { failures += 1; }
@@ -432,7 +434,7 @@ unsafe fn test_setuid_unexec_eacces() -> bool {
 
 /// A 04755 root copy of this binary at `path` (or, for `overlay`, in a lower layer mounted at /mnt/ovlm), run by
 /// uid 1000 with `--euid0`: it must come up with euid 0 whichever loader path (lazy f2fs/tmpfs, eager overlay) took it.
-unsafe fn test_setuid_runs(path: &[u8], name: &[u8], _n: i32, overlay: bool) -> bool {
+unsafe fn test_setuid_runs(path: &[u8], name: &[u8], _n: i32, overlay: bool, mode: u32) -> bool {
     let layer = b"/tmp/.exectest-ovl\0";
     let lpath = b"/tmp/.exectest-ovl/suid\0";
     let real: &[u8] = if overlay { lpath } else { path };
@@ -449,7 +451,7 @@ unsafe fn test_setuid_runs(path: &[u8], name: &[u8], _n: i32, overlay: bool) -> 
         if write(dst, buf.as_ptr(), n as usize) != n { close(src); close(dst); return fail_at(name, 2); }
     }
     close(src); close(dst);
-    if chmod(real.as_ptr(), 0o4755) != 0 { return fail_at(name, 3); }
+    if chmod(real.as_ptr(), mode) != 0 { return fail_at(name, 3); }
     let mut mounted = false;
     if overlay {
         if mount(b"overlay\0".as_ptr(), b"/mnt/ovlm\0".as_ptr(), b"overlay\0".as_ptr(), 0,

@@ -18363,6 +18363,10 @@ fn tmp_kill_setid(tmp: &mut [TmpFileEntry], idx: usize, cred: &xattr::Cred) {
     }
 }
 
+/// Window in which the calling thread's VFS calls run as host root: the kernel's own open of an exec target
+/// (Linux `open_exec` needs only execute permission). Callers have already checked the path and the inode.
+pub fn root_cred_guard() -> ovl::Guard { ovl::enter_cred(xattr::Cred::ROOT) }
+
 /// The caller's credentials as every permission gate consumes them: the
 /// FILESYSTEM uid/gid (Linux fsuid/fsgid, equal to the effective ids unless
 /// setfsuid/setfsgid moved them) plus the supplementary groups. `Cred::euid`
