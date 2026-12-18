@@ -6598,19 +6598,32 @@ const SHEBANG_BUF: usize = 256;
 /// interpreter this many times; one more is ELOOP.
 const SHEBANG_MAX_DEPTH: usize = 4;
 
-/// The first `n` bytes of `path` (fewer if the file is shorter), or None when
-/// it cannot be opened or read at all — in which case the caller lets the ELF
-/// path report the failure it always has.
-fn read_file_prefix(path: &str, n: usize) -> Option<alloc::vec::Vec<u8>> {
-    let fd = open_kernel_path(path, 0 /* O_RDONLY */, 0);
-    if fd < 0 { return None; }
-    let fd = fd as usize;
-    let mut buf = alloc::vec![0u8; n];
-    let got = read_fd_upto(fd, &mut buf);
-    let _ = sys_close(fd);
-    if got < 0 { return None; }
-    buf.truncate(got as usize);
-    Some(buf)
+/// The one open of an exec target: the fd and the first bytes of the file
+/// (up to `EXEC_PROBE_BUF`). The `#!` probe, the kind check, the ELF header and
+/// the demand-paging steal / VMO prepare all work from this fd, so a binary is
+/// opened once per exec. Closes the fd on drop unless `take`n.
+const EXEC_PROBE_BUF: usize = 4096;
+struct ExecProbe { fd: usize, buf: alloc::vec::Vec<u8> }
+impl ExecProbe {
+    fn open(path: &str) -> Option<ExecProbe> {
+        let fd = open_kernel_path(path, 0 /* O_RDONLY */, 0);
+        if fd < 0 { return None; }
+        let fd = fd as usize;
+        let mut buf = alloc::vec![0u8; EXEC_PROBE_BUF];
+        let got = read_fd_upto(fd, &mut buf);
+        if got < 0 { let _ = sys_close(fd); return None; }
+        buf.truncate(got as usize);
+        Some(ExecProbe { fd, buf })
+    }
+    /// Hand the fd and the bytes to the caller; nothing is closed here.
+    fn take(mut self) -> (usize, alloc::vec::Vec<u8>) {
+        let fd = self.fd;
+        self.fd = usize::MAX;
+        (fd, core::mem::take(&mut self.buf))
+    }
+}
+impl Drop for ExecProbe {
+    fn drop(&mut self) { if self.fd != usize::MAX { let _ = sys_close(self.fd); } }
 }
 
 /// Parse a `#!` line the way `binfmt_script.c` does. `buf` is the file's
@@ -6694,7 +6707,7 @@ fn exec_permitted(kp: &KPath, pid: u32) -> isize {
 /// privileges". The setuid launcher of the Claude Code CLI (/bin/claude,
 /// 04755 root) relies on the bit: before this the kernel ignored it, so a
 /// setuid program simply ran with its caller's ids.
-fn exec_setid(kp: &KPath, pid: u32) -> (Option<u32>, Option<u32>) {
+fn exec_setid(kp: &KPath, pid: u32, fd: Option<usize>) -> (Option<u32>, Option<u32>) {
     const S_ISUID: u32 = 0o4000;
     const S_ISGID: u32 = 0o2000;
     const S_IXGRP: u32 = 0o010;
@@ -6707,9 +6720,17 @@ fn exec_setid(kp: &KPath, pid: u32) -> (Option<u32>, Option<u32>) {
     let mut crossed = false;
     let _ = backing_walk(kp.ns_bytes(), &mut crossed);
     if crossed || vfs::path_on_nosuid_mount(kp.bytes()) { return (None, None); }
+    // The mode and owner come from the very inode the loader reads (fstat of the
+    // exec fd), not from a second path lookup that could name another file.
     let mut stat_buf = [0u8; STAT_SIZE];
-    let msg = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, stat_buf.as_mut_ptr() as u64]);
-    if vfs_reply_val(&vfs::handle(&msg, pid)) < 0 { return (None, None); }
+    let sr = match fd {
+        Some(fd) => fstat_into(fd, stat_buf.as_mut_ptr() as usize, false),
+        None => {
+            let msg = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, stat_buf.as_mut_ptr() as u64]);
+            vfs_reply_val(&vfs::handle(&msg, pid))
+        }
+    };
+    if sr < 0 { return (None, None); }
     let mode = vfs::read_stat_mode(stat_buf.as_ptr() as usize);
     let (uid, gid) = vfs::read_stat_owner(stat_buf.as_ptr() as usize);
     let su = if mode & S_ISUID != 0 { Some(uid) } else { None };
@@ -6787,7 +6808,13 @@ fn open_exec_header_k(path: &str, pid: u32, tmp: bool) -> Option<(usize, alloc::
     // memory, so it must bypass sys_open's user-pointer validation.
     let fd = open_kernel_path(path, 0 /* O_RDONLY */, 0);
     if fd < 0 { return None; }
-    let fd = fd as usize;
+    exec_header_fd(fd as usize, pid, tmp, None)
+}
+
+/// The body of `open_exec_header_k` on an fd that is already open. Takes
+/// ownership of `fd` (closed on every failure). `first`: the bytes the caller
+/// already read from offset 0 (the exec probe), reused instead of a seek + read.
+fn exec_header_fd(fd: usize, pid: u32, tmp: bool, first: Option<alloc::vec::Vec<u8>>) -> Option<(usize, alloc::vec::Vec<u8>)> {
 
     // Demand paging needs a filesystem-backed file (positional reads via the
     // mount port); anything else (ramfs, devices) uses the eager path.
@@ -6799,9 +6826,15 @@ fn open_exec_header_k(path: &str, pid: u32, tmp: bool) -> Option<(usize, alloc::
         return None;
     }
 
-    let mut hdr = alloc::vec![0u8; 4096];
-    let _ = sys_lseek(fd, 0, 0 /* SEEK_SET */);
-    let got = read_fd_upto(fd, &mut hdr);
+    let (mut hdr, got) = match first {
+        Some(h) => { let n = h.len() as isize; (h, n) }
+        None => {
+            let mut hdr = alloc::vec![0u8; 4096];
+            let _ = sys_lseek(fd, 0, 0 /* SEEK_SET */);
+            let got = read_fd_upto(fd, &mut hdr);
+            (hdr, got)
+        }
+    };
     if got < 64 || hdr[0..4] != [0x7F, b'E', b'L', b'F'] {
         let _ = sys_close(fd);
         return None;
@@ -7032,23 +7065,27 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // SHEBANG_MAX_DEPTH levels.
     let mut head_args: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
     let mut depth = 0usize;
+    // The open of the final binary (or the last interpreter), kept for the loaders.
+    let mut probe: Option<ExecProbe> = None;
     loop {
         let cur = match core::str::from_utf8(kpath.bytes()) {
             Ok(s) => s,
             Err(_) => return -2,
         };
-        let head = match read_file_prefix(cur, SHEBANG_BUF) {
-            Some(h) => h,
+        let p = match ExecProbe::open(cur) {
+            Some(p) => p,
             None => break, // unreadable: the ELF path below reports it
         };
-        if head.len() < 2 || &head[..2] != b"#!" { break; }
+        if p.buf.len() < 2 || &p.buf[..2] != b"#!" { probe = Some(p); break; }
+        // A script: its fd is not needed again, only its first line.
+        let head = &p.buf[..p.buf.len().min(SHEBANG_BUF)];
         if fd_cloexec && depth == 0 { return -2; } // ENOENT, as Linux
         if depth >= SHEBANG_MAX_DEPTH { return -40; } // ELOOP
         let perm = exec_permitted(&kpath, pid);
         if perm != 0 { return perm; }
         // ...and a `#!` interpreter on a noexec mount is refused too.
         if vfs::path_on_noexec_mount(kpath.bytes()) { return -13; } // EACCES
-        let (interp, iarg) = match parse_shebang(&head) {
+        let (interp, iarg) = match parse_shebang(head) {
             Some(x) => x,
             None => return -8, // ENOEXEC
         };
@@ -7084,7 +7121,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // Set-user-ID / set-group-ID (Linux `bprm_fill_uid`): taken from the
     // file actually loaded, the interpreter of a `#!` script, never the
     // script itself. Applied past the point of no return below.
-    let (setid_uid, setid_gid) = exec_setid(&kpath, pid);
+    let (setid_uid, setid_gid) = exec_setid(&kpath, pid, probe.as_ref().map(|p| p.fd));
     let (cur_uid, cur_gid) = (sched::current_uid(), sched::current_gid());
     let new_euid = setid_uid.unwrap_or_else(sched::current_euid);
     let new_egid = setid_gid.unwrap_or_else(sched::current_egid);
@@ -7110,7 +7147,13 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     let mut exec_cap: usize = 0;
     let mut header_data: Option<alloc::vec::Vec<u8>> = None;
 
-    if let Some((fd, hdr)) = open_exec_header(path, pid) {
+    let probe_kind = probe.as_ref().and_then(|p| vfs::vfs_get_node_kind(pid, p.fd));
+    let mounted = matches!(probe_kind, Some(vfs::VnodeKind::MountedFile { .. }));
+    let tmpkind = matches!(probe_kind, Some(vfs::VnodeKind::TmpFile { .. }));
+    let main_hdr = if mounted {
+        probe.take().and_then(|p| { let (fd, b) = p.take(); exec_header_fd(fd, pid, false, Some(b)) })
+    } else { None };
+    if let Some((fd, hdr)) = main_hdr {
         // fd tables are per-process (TGID): execve from a non-leader thread must
         // resolve the fd in the process table, matching the cloexec sweep's
         // sched::tgid_of below (else steal returns None → demand-paging fast path
@@ -7136,8 +7179,9 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     sched::prof::stamp(35);
     // tmpfs image: map the object's own pages lazily (no whole-image read or copy); .data/.bss are copied.
     let mut tmp_img: Option<(usize, u64)> = None; // (fd, vmo)
-    if exec_cap == 0 {
-        if let Some((fd, hdr)) = open_exec_header_k(path, pid, true) {
+    if exec_cap == 0 && tmpkind {
+        let tmp_hdr = probe.take().and_then(|p| { let (fd, b) = p.take(); exec_header_fd(fd, pid, true, Some(b)) });
+        if let Some((fd, hdr)) = tmp_hdr {
             let size = sys_lseek(fd, 0, 2 /* SEEK_END */);
             let vmo = if size > 0 && elf::lazy_vmo_ok(&hdr) && elf::fits_in(&hdr, size as usize) {
                 vfs::vmo_lazy_prepare(pid, fd, 0, size as usize)
@@ -7148,6 +7192,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
             }
         }
     }
+    drop(probe); // an eager-loaded binary's probe fd: closed before the load
     let lazy_hdr = exec_cap != 0 || tmp_img.is_some();
 
     let vfs_elf_data = if !lazy_hdr { read_file_from_vfs(path) } else { None };
