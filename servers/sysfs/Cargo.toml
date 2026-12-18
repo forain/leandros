@@ -13,4 +13,5 @@ ipc        = { path = "../../ipc" }
 sched      = { path = "../../sched" }
 spin       = "0.9"
 vfs-server = { path = "../vfs" }
+f2fs-server = { path = "../f2fs" }
 fscore     = { path = "../fscore", features = ["kernel"] }

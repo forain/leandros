@@ -8406,6 +8406,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // The block registry's `/dev/<name>` (vdb, sda2, …), for /proc/mounts.
     let device_str = virtio_blk::dev_path(dev_idx);
     fsimpl::attach(port, mount_point, read_only);
+    vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::F2FS);
     vfs_server::register_mount(mount_point, port, device_str, "f2fs");
     vfs_server::set_mount_rdonly_by_port(port, read_only);
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &F2FS_FAST); }
@@ -8522,6 +8523,42 @@ fn close_slot_raw(port: u32, file_id: u64) {
     }
 }
 
+/// One mounted volume as `/sys/fs/f2fs/<dev>` shows it (servers/sysfs).
+pub struct SysfsMount {
+    /// Device node name without `/dev/` (`vda`, `nvme0n1p2`).
+    pub dev: alloc::string::String,
+    pub main_blkaddr: u32,
+    pub segment_count_main: u32,
+    /// Approximate (full segments' worth of valid blocks subtracted from the main area).
+    pub free_segments: u32,
+    pub valid_blocks: u64,
+    pub valid_nodes: u64,
+    pub features: u32,
+    pub cp_version: u64,
+    pub read_only: bool,
+}
+
+/// Snapshot of every mounted f2fs volume for `/sys/fs/f2fs` (process context: takes the mount table).
+pub fn sysfs_mounts() -> alloc::vec::Vec<SysfsMount> {
+    let mounts = lock_mounts();
+    mounts.iter().flatten().map(|m| {
+        let p = virtio_blk::dev_path(m.dev);
+        let bps = m.sb.blocks_per_seg.max(1) as u64;
+        let used = (m.valid_blocks + bps - 1) / bps;
+        SysfsMount {
+            dev: alloc::string::String::from(p.rsplit('/').next().unwrap_or(p)),
+            main_blkaddr: m.sb.main_blkaddr,
+            segment_count_main: m.sb.seg_cnt_main,
+            free_segments: (m.sb.seg_cnt_main as u64).saturating_sub(used) as u32,
+            valid_blocks: m.valid_blocks,
+            valid_nodes: m.valid_nodes,
+            features: m.sb.feat,
+            cp_version: m.cp.ver,
+            read_only: m.read_only,
+        }
+    }).collect()
+}
+
 /// True when an F2FS volume is mounted on block device `dev_idx`.
 pub fn dev_mounted(dev_idx: usize) -> bool {
     lock_mounts().iter().any(|s| s.as_ref().map_or(false, |m| m.dev == dev_idx))
@@ -8534,6 +8571,7 @@ pub fn unmount(mount_point: &str) -> bool {
     if let Some(slot_idx) = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point)) {
         if let Some(mut ms) = mounts[slot_idx].take() {
             fsimpl::detach(ms.port);
+            vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::F2FS);
             // Flush cache and checkpoint, marked as a clean unmount.
             // Orphans still held by a mapping go first (lane f2fsfu).
             if !ms.read_only {
