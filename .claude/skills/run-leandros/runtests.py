@@ -466,6 +466,7 @@ SUITES = {
                 "/bin/f2fstest ostree /home/ostreetest 1 2 1500",
                 "/bin/f2fstest orphanreuse /home/orphanreuse",
                 "/bin/f2fstest odirect /home",
+                "/bin/f2fstest umountbusy /home",
                 SYNCFILE_CHECK, CFGWRITE_CHECK, LONGLINE_CHECK,
                 # Nested epoll sets on the ready list: LT/ET/ONESHOT/close/dup
                 # cases, and probes per call of a cosmic-comp-shaped set.
