@@ -826,3 +826,32 @@ impl ExtPipes {
 }
 
 fn range_of(v: u32) -> (u32, u32) { if v == 0 { (0, 0) } else { (v & 0x7FF, ((v >> 16) & 0x7FF) + 1) } }
+
+// ---------------------------------------------------------------------------
+// Lane hpdpipe: policy for lit extra pipes whose sink went away, and for
+// suspend/resume. Pure: the kernel shell (`pipeb.rs`) feeds it the cached
+// connector state. Connector ids are opaque (`usize`).
+
+/// Last close of the DRM master / nobody holds the display: which lit pipes to
+/// turn off. A pipe whose connector is gone goes (Linux lastclose -> fbdev restore);
+/// a pipe with a live sink stays lit.
+pub fn dead_pipes(lit: [Option<usize>; 2], connected: &dyn Fn(usize) -> bool) -> [bool; 2] {
+    [lit[0].map_or(false, |c| !connected(c)), lit[1].map_or(false, |c| !connected(c))]
+}
+
+/// Resume: which saved pipes (connector, EDID signature at suspend) come back.
+/// `now(conn)` gives the connector's present `(connected, signature)`. A pipe
+/// returns only when the same sink is still there (Linux `intel_display_resume`
+/// recommits the duplicated state; a changed or removed sink is left to the
+/// compositor, which learns of it through the uevent).
+pub fn restore_pipes(saved: [Option<(usize, u64)>; 2], now: &dyn Fn(usize) -> Option<(bool, u64)>) -> [bool; 2] {
+    let ok = |s: Option<(usize, u64)>| s.map_or(false, |(c, sig)| now(c) == Some((true, sig)));
+    [ok(saved[0]), ok(saved[1])]
+}
+
+/// FNV-1a 64: the EDID signature of a connector.
+pub fn sig_of(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes { h ^= b as u64; h = h.wrapping_mul(0x0000_0100_0000_01b3); }
+    h
+}

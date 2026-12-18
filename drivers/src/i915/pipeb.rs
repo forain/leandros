@@ -131,6 +131,13 @@ static EXT: spin::Mutex<ExtPipes> = spin::Mutex::new(ExtPipes::new());
 /// resumed one must not inherit a lit DDI-B/C pipe with a live fb scanout.
 /// Never blocks (a modeset holding `EXT` is reported, not waited for).
 pub(super) fn disable_all_real(why: &str) -> Option<String> {
+    if let Some(st) = SIM.try_lock().as_mut().and_then(|g| g.as_mut()) {
+        if st.cur.iter().all(|c| c.is_none()) { return None; }
+        let g = Guard::new(&st.hw);
+        st.x.disable_all(&g);
+        st.cur = [None, None];
+        return Some(alloc::format!("extpipe: all extra pipes off for {} (sim)", why));
+    }
     let m = super::kms::mmio();
     if m.va == 0 || super::kms::fake() { return None; }
     let Some(mut x) = EXT.try_lock() else { return Some(alloc::format!("extpipe: busy, not disabled for {}", why)) };
@@ -141,9 +148,78 @@ pub(super) fn disable_all_real(why: &str) -> Option<String> {
     Some(alloc::format!("extpipe: all extra pipes off for {}", why))
 }
 
+/// What the compositor last committed (hardware config of pipe B / C), kept so
+/// suspend can restore it. Written by `pipes_apply` after a successful commit.
+static LAST_CFG: spin::Mutex<crate::kenv::kms::KmsPipeCfg> = spin::Mutex::new([None, None]);
+/// Pipes lit at suspend: (connector, timing, EDID signature).
+static SAVED: spin::Mutex<[Option<(usize, crate::kenv::kms::KmsTiming, u64)>; 2]> = spin::Mutex::new([None, None]);
+
+pub(super) fn note_applied(cfg: &crate::kenv::kms::KmsPipeCfg) { *LAST_CFG.lock() = *cfg; }
+
+/// Connector index lit on each extra pipe (simulator or hardware).
+fn lit_conns() -> [Option<usize>; 2] {
+    if let Some(st) = SIM.lock().as_ref() { return [st.cur[0].map(|c| c.0), st.cur[1].map(|c| c.0)]; }
+    let c = REAL_CUR.lock();
+    [c[0].map(|c| c.0), c[1].map(|c| c.0)]
+}
+
+/// Suspend: remember the lit pipes (Linux duplicates the atomic state), then turn them off.
+pub(super) fn pm_suspend_pipes() -> Option<String> {
+    let lit = lit_conns();
+    let cfg = *LAST_CFG.lock();
+    let mut s = [None, None];
+    for p in 0..2 {
+        if let (Some(c), Some((cc, t))) = (lit[p], cfg[p]) {
+            if c == cc { s[p] = Some((c, t, super::outputs::conn_sig(c).map_or(0, |x| x.1))); }
+        }
+    }
+    *SAVED.lock() = s;
+    disable_all_real("suspend")
+}
+
+/// Resume: re-enable each saved pipe whose connector shows the same sink; drop the rest
+/// (the compositor learns of a change through the hotplug uevent).
+pub(super) fn pm_resume_pipes() -> Option<String> {
+    let saved = core::mem::replace(&mut *SAVED.lock(), [None, None]);
+    if saved.iter().all(|s| s.is_none()) { return None; }
+    let keep = extpipe::restore_pipes([saved[0].map(|s| (s.0, s.2)), saved[1].map(|s| (s.0, s.2))], &|c| super::outputs::conn_sig(c));
+    let mut cfg: crate::kenv::kms::KmsPipeCfg = [None, None];
+    for p in 0..2 { if keep[p] { cfg[p] = saved[p].map(|s| (s.0, s.1)); } }
+    if cfg.iter().all(|c| c.is_none()) { return Some(String::from("extpipe: no saved pipe restored (sink changed)")); }
+    let r = if sim_active() { sim_apply(&cfg) } else { real_apply(&cfg) };
+    Some(alloc::format!("extpipe: restored {}{} -> {}", if cfg[0].is_some() { "B " } else { "" }, if cfg[1].is_some() { "C" } else { "" },
+        match r { Some(Ok(())) => "ok", Some(Err(_)) => "failed", None => "not active" }))
+}
+
+/// Last close of the DRM node by the extra-pipe owner (compositor exit or crash, Linux
+/// lastclose -> fbdev restore) and every `i915-hpd` wake with no master: lit pipes whose
+/// connector is disconnected go off (their sink is gone and nobody will ever commit them off).
+/// Pipes with a live sink stay lit.
+pub(super) fn sweep_dead_pipes(why: &str) -> Option<String> {
+    let connected = |c: usize| super::outputs::conn_sig(c).map_or(false, |s| s.0);
+    let dead = extpipe::dead_pipes(lit_conns(), &connected);
+    if !dead[0] && !dead[1] { return None; }
+    if let Some(st) = SIM.try_lock().as_mut().and_then(|g| g.as_mut()) {
+        let g = Guard::new(&st.hw);
+        for p in 0..2 { if dead[p] { st.x.disable_pipe(&g, p as u32 + 1); st.cur[p] = None; } }
+        return Some(alloc::format!("extpipe: pipes without a sink off for {} (sim)", why));
+    }
+    let m = super::kms::mmio();
+    if m.va == 0 || super::kms::fake() { return None; }
+    let (mut x, mut cur) = (EXT.try_lock()?, REAL_CUR.try_lock()?);
+    let hw = KHw { m };
+    let g = Guard::new(&hw);
+    for p in 0..2 {
+        if dead[p] { x.disable_pipe(&g, p as u32 + 1); cur[p] = None; ON_TOKEN[p].store(0, core::sync::atomic::Ordering::Release); }
+    }
+    Some(alloc::format!("extpipe: pipes without a sink off for {}", why))
+}
+
 /// Pipe-A underrun watcher (the `i915-hpd` thread, every wake): the breaker
 /// trips once extra pipes are lit and pipe A keeps underrunning.
 pub(super) fn watch_underruns() {
+    // Unplug with nobody to turn the pipe off (no DRM master): sweep it here.
+    if crate::framebuffer::scanout_owner() == 0 { if let Some(l) = sweep_dead_pipes("unplug, no master") { ilog!("{}", l); } }
     let m = super::kms::mmio();
     if m.va == 0 || super::kms::fake() { return; }
     let Some(mut x) = EXT.try_lock() else { return };

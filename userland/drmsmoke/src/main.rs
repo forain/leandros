@@ -52,6 +52,7 @@ type size_t = usize;
 
 const O_RDONLY: c_int = 0o0;
 const O_RDWR: c_int = 0o2;
+const O_WRONLY: c_int = 1;
 const O_CREAT: c_int = 0o100;
 const LOCK_EX: c_int = 2;
 
@@ -2714,6 +2715,52 @@ unsafe fn hotplug_sim() -> i32 {
     o.off(0x101, 3).plane(34, 3, 0, 0, 0);
     let ok = o.go(fd, MS) == 0;
     if !report(b"HP_ALL_OFF", ok && hs_proc_has(b"B off C off") && hs_proc_has(b"PW2 0 ")) { failures += 1; }
+
+    // lane hpdpipe: a compositor that dies (last close) with a lit pipe whose sink was unplugged:
+    // the kernel turns the orphan pipes off (Linux lastclose -> fbdev restore).
+    hp_drain(hp);
+    let plugged = fake(1, 1) && hp_wait(hp);
+    hp_drain(hp);
+    let plugged2 = fake(2, 1) && hp_wait(hp);
+    let fd2 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    let blob2 = mc_blob(fd2, 74250, 1280, 720);
+    let (_ha, fa) = dumb_fb(fd2, 1280, 720);
+    let (_hb, fb2) = dumb_fb(fd2, 1280, 720);
+    let mut a2 = Ab::new();
+    a2.light(0x101, 2, blob2).plane(32, 2, fa, 1280, 720).light(0x102, 3, blob2).plane(34, 3, fb2, 1280, 720);
+    let lit = fd2 >= 0 && blob2 != 0 && a2.go(fd2, MS | FL) == 0 && hs_proc_has(b"B DDI1/DPLL") && hs_proc_has(b"C DDI2/DPLL");
+    mc_events(fd2, 2);
+    hp_drain(hp);
+    let un = fake(1, 0) && hp_wait(hp);
+    hp_drain(hp);
+    let un2 = fake(2, 0) && hp_wait(hp);
+    let still = hs_proc_has(b"B DDI1/DPLL") && hs_proc_has(b"C DDI2/DPLL"); // no auto-disable on unplug while the master lives
+    close(fd2);
+    usleep(200_000);
+    if !report(b"HP_LASTCLOSE_FREES_ORPHANS", plugged && plugged2 && lit && un && un2 && still && hs_proc_has(b"B off C off") && hs_proc_has(b"PW2 0 ")) { failures += 1; }
+
+    // lane hpdpipe: suspend with a lit external pipe: off for the sleep, restored on resume (same sink).
+    hp_drain(hp);
+    let plugged = fake(1, 1) && hp_wait(hp);
+    let fd3 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    let blob3 = mc_blob(fd3, 74250, 1280, 720);
+    let (_hc, fc) = dumb_fb(fd3, 1280, 720);
+    let mut a3 = Ab::new();
+    a3.light(0x101, 2, blob3).plane(32, 2, fc, 1280, 720);
+    let lit = fd3 >= 0 && blob3 != 0 && a3.go(fd3, MS | FL) == 0 && hs_proc_has(b"B DDI1/DPLL");
+    mc_events(fd3, 1);
+    let st = open(b"/sys/power/state\0".as_ptr(), O_WRONLY);
+    let slept = st >= 0 && write(st, b"freeze".as_ptr() as *const c_void, 6) == 6;
+    if st >= 0 { close(st); }
+    usleep(300_000);
+    let back = hs_proc_has(b"B DDI1/DPLL") && hs_proc_has(b"C off");
+    if !report(b"HP_SUSPEND_RESTORES_PIPE", plugged && lit && slept && back) { failures += 1; }
+    let mut o3 = Ab::new();
+    o3.off(0x101, 2).plane(32, 2, 0, 0, 0);
+    o3.go(fd3, MS);
+    close(fd3);
+    hp_drain(hp);
+    fake(1, 0);
 
     print_dec(b"drmsmoke: failed=", failures as u64);
     puts(b"--- drmsmoke done ---\n\0".as_ptr());

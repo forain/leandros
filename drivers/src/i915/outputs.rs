@@ -188,6 +188,12 @@ pub(super) fn conn_ddi(idx: usize) -> Option<(u8, bool)> {
     PORTS.lock().get(c.port).map(|p| (p.ddi, c.is_dp))
 }
 
+/// Present state of extra connector `idx`: (connected, EDID signature). Cache only.
+pub(super) fn conn_sig(idx: usize) -> Option<(bool, u64)> {
+    let c = CONNS.lock().get(idx).map(|c| c.info)?;
+    Some((c.connected, super::extpipe::sig_of(&c.edid_vec())))
+}
+
 /// From the ISR: remember the latched pulse status and wake the thread. No locks.
 pub(super) fn hpd_irq(status: u32) {
     HPD_IRQS.fetch_add(1, Ordering::Relaxed);

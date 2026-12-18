@@ -7456,6 +7456,7 @@ impl DrmDeviceInterface {
         if crate::framebuffer::scanout_owner() == 0 && crate::gpu_kms::extra_crtcs() > 0
             && (open_id == 0 || EXT_OWNER.load(Ordering::Relaxed) == open_id) {
             ext_extras_off();
+            crate::i915::lastclose();
         }
     }
 

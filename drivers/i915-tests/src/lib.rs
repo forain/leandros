@@ -69,6 +69,7 @@ mod extpipe_tests;
 
 #[cfg(test)]
 mod dp_tests;
+mod hpdpipe_tests;
 
 #[cfg(test)]
 mod g3_tests {
