@@ -2390,7 +2390,7 @@ pub fn kexec_disable() -> Vec<alloc::string::String> {
 /// `/proc/nvme` body: per controller one line, per queue one line, then (with `nvme.lat=1`) the histograms.
 /// `irq_wakes`/`timer_wakes` are the I/O waiters' parks woken by a completion interrupt or by the 2 ms slice.
 pub fn proc_text() -> Option<String> {
-    let ctrls: Vec<&'static Ctrl> = CTRLS.try_lock()?.clone();
+    let ctrls: Vec<&'static Ctrl> = CTRLS.lock().clone();
     if ctrls.is_empty() { return None; }
     let mut s = String::new();
     for c in ctrls {
