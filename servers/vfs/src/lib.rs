@@ -3172,6 +3172,7 @@ pub fn proc_gated_show(file: &[u8], tok: u64, out: &mut alloc::vec::Vec<u8>) {
 }
 
 /// Owner a stat of a file of `/proc/<vname>[/task/<tname>]` reports (the task's dump owner).
+pub fn proc_tid_owner(tid: u32) -> (u32, u32) { sched::cred::proc_dump_owner(tid) }
 pub fn proc_pid_owner(vname: &[u8], tname: Option<&[u8]>) -> (u32, u32) {
     proc_family_tid(vname, tname).map_or((0, 0), sched::cred::proc_dump_owner)
 }
