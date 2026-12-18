@@ -398,7 +398,9 @@ unsafe fn block_bytewise(io: u16, sla: u8, read: bool, cmd: u8, size: u32, d: &m
 
 /// Block transfers through the 32-byte buffer (E32B) or, without it, byte by byte. I2C block is read only.
 unsafe fn block_xfer(io: u16, sla: u8, read: bool, cmd: u8, size: u32, d: &mut [u8; 34]) -> i32 {
-    if !USE_BUF.load(Ordering::Relaxed) { return block_bytewise(io, sla, read, cmd, size, d); }
+    // Like Linux i801: the 32-byte buffer serves SMBus block transfers only; I2C block reads go byte by byte
+    // (on Sunrise Point the buffered I2C block read never completes and leaves the host busy).
+    if !USE_BUF.load(Ordering::Relaxed) || size != S_BLOCK_DATA { return block_bytewise(io, sla, read, cmd, size, d); }
     if !block_mode(io, true) { block_mode(io, false); return block_bytewise(io, sla, read, cmd, size, d); }
     let i2c = size != S_BLOCK_DATA;
     outb(io + XMIT_SLVA, sla);
