@@ -204,8 +204,8 @@ deleted by lane f2fsold1 (2026-12-17): `Serve` is the only path.
 * **Routed through traits**: `VFS_IOCTL` is a `Serve` message now (`SuperOps::has_ioctl`, `FileOps::ioctl(ino, fh, cmd,
   &mut IoctlArg{ user, pid })`: FS_IOC_GETFLAGS/SETFLAGS/FIEMAP read and write the caller's user pointer as before);
   `VFS_INO_PATH` is not sent to an f2fs mount with a `Serve` (the VFS uses `Serve::ino_path` for every fscore mount);
-  `VFS_SETDIRECT` is `Serve`'s latch plus the slot's; fallocate is `fallocate_fh`. `F2fsFs::legacy()` stays as a safety
-  net and names the first message it ever sees on the console (`[f2fs] fscore legacy() message tag N`): none in any run.
+  `VFS_SETDIRECT` is `Serve`'s latch plus the slot's; fallocate is `fallocate_fh`. `F2fsFs::legacy()` is gone (f2fs removed it
+  with the old path); an unrouted tag gets EINVAL from `Serve::legacy`.
   There is no FICLONE/copy_file_range on f2fs (never was; ENOTTY/handled by the kernel as read+write).
 * **Lane-18 leftovers fixed**: `Serve::set_ro` (remount ro->rw clears the cached RDONLY, ns_gen bumped; `remount_by_port`
   calls `fsimpl::remounted`); mmap writeback (`writepages`) drops `Serve`'s attribute cache for the inode.

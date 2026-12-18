@@ -1,6 +1,5 @@
-//! `F2fsFs`: the f2fs volume as an `fscore` filesystem (lane f2fs1). With the knob on
-//! (`fscore.fs=f2fs` / mount option `fscore=1`) the mount's requests go through
-//! `fscore::serve::Serve` instead of the path walker in `lib.rs`; this file maps trait calls onto
+//! `F2fsFs`: the f2fs volume as an `fscore` filesystem (lane f2fs1). Every mount's requests go through
+//! `fscore::serve::Serve` (the old path walker in `lib.rs` is gone); this file maps trait calls onto
 //! the existing inode-level code. Permission checks are `Serve`'s (the trait never re-checks);
 //! what stays here are the f2fs-specific gates (chattr +i/+a, EOVERFLOW, orphans).
 //!
@@ -782,22 +781,22 @@ pub(crate) fn inode_changed(port: u32, ino: u32) {
 }
 
 /// pwrite(2) of the `fscore::fast` path on a `Serve` descriptor: set-id bits dropped first, the
-/// cached attributes (size, mtime) dropped after. None = the mount is not on `Serve`.
-pub(crate) fn fast_pwrite(port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> Option<isize> {
-    let sv = fscore::serve::get(port)?;
-    let Some((ino, dir, fh, _, flags)) = sv.file_info(file_id) else { return Some(-9) };
-    if dir { return Some(-21); }
-    if flags & 3 == 0 { return Some(-9); }
+/// cached attributes (size, mtime) dropped after. -EBADF if the mount is not on `Serve`.
+pub(crate) fn fast_pwrite(port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> isize {
+    let Some(sv) = fscore::serve::get(port) else { return -9 };
+    let Some((ino, dir, fh, _, flags)) = sv.file_info(file_id) else { return -9 };
+    if dir { return -21; }
+    if flags & 3 == 0 { return -9; }
     let c = vfs_server::cred_of(pid);
     if len > 0 {
         let mut cx = Cx { pid, fsuid: c.euid, fsgid: c.egid, caps: c.caps, userns: c.view.ns as u32, ..Cx::default() };
         cx.set_groups(c.groups());
-        if let Err(e) = sv.kill_priv_at_w(ino, &c, &cx, sched::monotonic_ns(), append || flags & 0o2000 != 0, pos) { return Some(e.neg() as isize); }
+        if let Err(e) = sv.kill_priv_at_w(ino, &c, &cx, sched::monotonic_ns(), append || flags & 0o2000 != 0, pos) { return e.neg() as isize; }
     }
     let at = if append { WritePos::Append } else { WritePos::At(pos) };
     let (r, _) = write_slot(port, fh, src, len, at, pid);
     sv.drop_inode(ino);
-    Some(r)
+    r
 }
 
 /// The commit half of fsync: what `FileOps::fsync` of `F2fsFs` runs after the filemap wrote the pages.
@@ -940,31 +939,38 @@ impl fscore::AddressSpaceOps for F2fsFs {
     fn writepages(&self, ino: Ino, pages: &[fscore::DirtyPage]) -> R<()> { F2fsAs { port: self.port }.writepages(ino, pages) }
 }
 
-/// Read through the shared filemap when the mount is on `Serve` (None = the old `pc_read`).
-pub(crate) fn fm_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize, fault: bool) -> Option<isize> {
-    if !fscore::serve::has(port) { return None; }
+/// Read through the shared filemap (every mount is on `Serve`; -EBADF if it is not attached).
+pub(crate) fn fm_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize, fault: bool) -> isize {
+    if !fscore::serve::has(port) { return -9; }
     let key = page_cache_key(port, ino);
     let size = match mm::pagecache::file_size(key) {
         Some(s) => s,
         None => match pc_learn(port, ino, key) {
             Some((true, s)) => s,
-            Some((false, _)) => return Some(pc_uncached(port, ino, pos, dst, len)),
-            None => return Some(-9),
+            Some((false, _)) => return pc_uncached(port, ino, pos, dst, len),
+            None => return -9,
         },
     };
     let aops = F2fsAs { port };
     let fm = fm_of(port, &aops, WritePolicy::Through);
-    Some(fscore::filemap::read_ex(&fm, Ino(ino as u64), size, pos, dst, len, fault))
+    fscore::filemap::read_ex(&fm, Ino(ino as u64), size, pos, dst, len, fault)
 }
 
 /// msync(MS_SYNC) of one file's shared mappings: pages written through `writepages`, an error recorded
-/// during this call returned. None = not on `Serve`.
-pub(crate) fn fm_msync(port: u32, ino: u32) -> Option<isize> {
-    fscore::serve::get(port)?;
+/// during this call returned. -EBADF if the mount is not on `Serve`.
+pub(crate) fn fm_msync(port: u32, ino: u32) -> isize {
+    if !fscore::serve::has(port) { return -9; }
     let aops = F2fsAs { port };
     let fm = fm_of(port, &aops, WritePolicy::Back);
     let mut since = maps_of(port).get(Ino(ino as u64)).err.sample();
-    Some(match fscore::filemap::msync(&fm, Ino(ino as u64), &mut since) { Ok(()) => 0, Err(e) => e.neg() as isize })
+    match fscore::filemap::msync(&fm, Ino(ino as u64), &mut since) { Ok(()) => 0, Err(e) => e.neg() as isize }
+}
+
+/// Write back every dirty page of the file with cache key `key` (mapped too) through `writepages`; true if none failed.
+pub(crate) fn fm_writeback_key(port: u32, key: u64) -> bool {
+    let aops = F2fsAs { port };
+    let fm = fm_of(port, &aops, WritePolicy::Back);
+    fscore::filemap::writeback(&fm, key, key, usize::MAX, true).1 == 0
 }
 
 /// Per open file (port, `Fh`): the superblock errseq sample (sample 0 = the absent entry).
@@ -1008,7 +1014,7 @@ fn sync_volume(port: u32, pid: u32, kind: u64, fh: Option<u64>) -> R<Message> {
     Ok(rep)
 }
 
-/// Build the `Serve` of a mount (knob on) and register it for its port.
+/// Build the `Serve` of a mount and register it for its port.
 pub(crate) fn attach(port: u32, mount_point: &'static str, ro: bool) {
     let s = fscore::serve::Serve::new(Arc::new(F2fsFs::new(port, ro)), mount_point);
     // Plain `Serve::handle` behind the port (`route` only special-cases fsync/setdirect): the VFS may open/close directly.
