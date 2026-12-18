@@ -1458,18 +1458,43 @@ def sshdcfg2(ssh, user, pw, tmp):
                 time.sleep(0.25)
             return False
 
+        def start_R(cl, spec, *opts, path, tries=4):
+            """A -R client that is up (its guest socket exists) or refused with evidence. A client that exits with no refusal
+            message died at the connection stage (the ProxyCommand/slirp hop reset under load): that says nothing about the
+            forwarding policy under test, so start it again instead of reporting 'neither'."""
+            for k in range(tries):
+                p = errwatch(fwd_client(cl, user, *opts, "-R", spec))
+                wait_fwd(p, path)
+                if p.poll() is None or refused_by(p, R_REFUSED, grace=3):
+                    return p
+                diag.append(f"-R client exited without a refusal (try {k + 1}): rc={p.returncode} {errtxt(p)[-200:]!r}")
+            return p
+
+        def start_L(cl, spec, *opts, path, payload, want, abort_extra=lambda p: False, tries=4, wait=40):
+            """-L client plus an exchange over its socket; restart the client when it exits without refusal evidence."""
+            for k in range(tries):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                p = errwatch(fwd_client(cl, user, *opts, "-L", spec))
+                got = unix_exchange(path, payload=payload, want=want, wait=wait, abort=lambda: abort_extra(p) or client_gone(p, "-L"))
+                if want in got or p.poll() is None or refused_by(p, L_REFUSED, grace=3):
+                    return p, got
+                diag.append(f"-L client exited without a refusal (try {k + 1}): rc={p.returncode} {errtxt(p)[-200:]!r}")
+            return p, got
+
         def can_local():  # ssh2 -L host-socket:guest-socket, the guest socket made by -R on the first sshd; True / False (refused) / None
             clean("a", "ha")
-            g = errwatch(fwd_client(ssh, user, "-R", f"{gs('a')}:127.0.0.1:{echo_port}"))
-            wait_fwd(g, gs("a"))
-            p = errwatch(fwd_client(ssh2, user, "-L", f"{hs('ha')}:{gs('a')}"))
-            def refused_now():  # the client's message AND sshd's own refusal line (a failed open for another reason, e.g.
+            g = start_R(ssh, f"{gs('a')}:127.0.0.1:{echo_port}", path=gs("a"))
+            def refused_now(p):  # the client's message AND sshd's own refusal line (a failed open for another reason, e.g.
                 # "send failed: Bad file descriptor", is also reported to the client as "administratively prohibited")
                 return nref(p, L_REFUSED) >= 1 and sudo_sh(ssh, user, pw, "grep -c 'forwarding disabled' /tmp/sshdcfg.log")[1].strip() not in ("", "0")
 
-            got = unix_exchange(hs("ha"), payload=b"ping-L\n", want=b"ping-L", wait=40, abort=lambda: refused_now() or client_gone(p, "-L"))
+            p, got = start_L(ssh2, f"{hs('ha')}:{gs('a')}", path=hs("ha"), payload=b"ping-L\n", want=b"ping-L",
+                             abort_extra=refused_now)
             ok = b"ping-L" in got
-            ref = not ok and g.poll() is None and refused_now()  # the guest socket is there: only ssh2 can have refused
+            ref = not ok and g.poll() is None and refused_now(p)  # the guest socket is there: only ssh2 can have refused
             stop(p)
             stop(g)
             diag.append(f"L:{got!r} p={errtxt(p)[-150:]!r} g={errtxt(g)[-150:]!r}")
@@ -1477,10 +1502,9 @@ def sshdcfg2(ssh, user, pw, tmp):
 
         def can_remote():  # ssh2 -R guest-socket, read back through a -L on the first sshd; True / False (refused) / None
             clean("b", "hb")
-            p = errwatch(fwd_client(ssh2, user, "-o", "LogLevel=DEBUG1", "-R", f"{gs('b')}:127.0.0.1:{echo_port}"))
-            wait_fwd(p, gs("b"))
-            p2 = errwatch(fwd_client(ssh, user, "-o", "LogLevel=DEBUG1", "-L", f"{hs('hb')}:{gs('b')}"))
-            got = unix_exchange(hs("hb"), payload=b"ping-R\n", want=b"ping-R", wait=40, abort=lambda: p.poll() is not None or client_gone(p2, "-L"))
+            p = start_R(ssh2, f"{gs('b')}:127.0.0.1:{echo_port}", "-o", "LogLevel=DEBUG1", path=gs("b"))
+            p2, got = start_L(ssh, f"{hs('hb')}:{gs('b')}", "-o", "LogLevel=DEBUG1", path=hs("hb"), payload=b"ping-R\n", want=b"ping-R",
+                              abort_extra=lambda q: p.poll() is not None)
             ok = b"ping-R" in got
             ref = not ok and p.poll() is not None and refused_by(p, R_REFUSED)  # ExitOnForwardFailure ended the client
             diag.append("first sshd: " + sudo_sh(ssh, user, pw, "tail -n 6 /var/log/sshd.log")[1].replace("\n", "|"))
@@ -1509,7 +1533,7 @@ def sshdcfg2(ssh, user, pw, tmp):
             lg = sudo_sh(ssh, user, pw, "grep -c . /dev/null; tail -n 12 /tmp/sshdcfg.log")[1].replace("\n", "|") if got != want else ""
             _l = sudo_sh(ssh, user, pw, "cat /tmp/sshdcfg.log")[1]
             rt = f"retry={_l.count('fdpass-retry')} ebadf={_l.count('Bad file descriptor')}"
-            step(f"cfg2_streamlocal_{mode}", got == want, f"got={got} want={want} fdpass-retry/EBADF={rt} {lg}")
+            step(f"cfg2_streamlocal_{mode}", got == want, f"got={got} want={want} fdpass-retry/EBADF={rt} {lg}" + (" " + " ".join(diag[-2:]) if got != want else ""))
         conf("AllowTcpForwarding no\nAllowStreamLocalForwarding yes\n")
         got = both()
         lg = sudo_sh(ssh, user, pw, "tail -c 1500 /tmp/sshdcfg.log")[1].replace("\n", "|") + " ".join(diag[-3:]) if got != (True, True) else ""
@@ -1556,10 +1580,14 @@ def sshdcfg2(ssh, user, pw, tmp):
             conf("AllowStreamLocalForwarding yes\n" + extra)
             clean("u")
             ssh.run(user, f"touch {gs('u')}", key=True)  # a stale file in the way
-            p = fwd_client(ssh2, user, "-R", f"{gs('u')}:127.0.0.1:{echo_port}")
-            wait_sock(p, gs("u"), 15)  # until the listener is bound (socket replaced the stale file) or the client gave up
-            alive = p.poll() is None
-            stop(p)
+            for _ in range(4):
+                p = errwatch(fwd_client(ssh2, user, "-R", f"{gs('u')}:127.0.0.1:{echo_port}"))
+                wait_sock(p, gs("u"), 15)  # until the listener is bound (socket replaced the stale file) or the client gave up
+                alive = p.poll() is None
+                refused = not alive and refused_by(p, R_REFUSED, grace=3)
+                stop(p)
+                if alive or refused:  # an exit with no refusal message died at the connection stage: start it again
+                    return alive
             return alive
 
         step("cfg2_streamlocal_bindunlink_default_refuses_stale", not stale_forward(""), "forward succeeded over a stale file")
