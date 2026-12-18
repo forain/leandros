@@ -8041,6 +8041,15 @@ fn gen_proc_system_file(buf: &[u8; TMP_BUF_SIZE], len: usize) -> Option<VnodeKin
     Some(VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 })
 }
 
+/// A zero-filled byte buffer of `n` bytes, or `None` when the heap cannot supply it (a syscall path must answer
+/// ENOMEM, never abort on a failed allocation).
+fn try_zeroed(n: usize) -> Option<alloc::vec::Vec<u8>> {
+    let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, 0);
+    Some(v)
+}
+
 /// `/proc/kobjcount`: live kernel objects behind fds, one `name count` line per kind. Counted
 /// from the owning tables (no hot-path counters), so a kind-specific release arm that forgets
 /// its `put` shows up as a count that does not return to baseline.
@@ -8082,7 +8091,7 @@ fn gen_kmemstat() -> Option<VnodeKind> {
             for k in n..d.len() { if self.p < self.buf.len() { self.buf[self.p] = d[k]; self.p += 1; } }
         }
     }
-    let mut w = W { buf: alloc::vec![0u8; KMEMSTAT_MAX], p: 0 };
+    let mut w = W { buf: try_zeroed(KMEMSTAT_MAX)?, p: 0 };
     w.s("total_pages "); w.i(mm::buddy::total_pages() as isize);
     w.s("\nfree_pages "); w.i(mm::buddy::free_pages() as isize);
     w.s("\nrefused_frees "); w.i(mm::buddy::bad_frees() as isize);
@@ -9714,7 +9723,7 @@ fn proc_maps_text(pid: u32, kind: MapsKind, out: &mut alloc::vec::Vec<u8>) -> bo
     let mut w = W { buf: core::mem::take(out), full: false };
     let mut tot = mm::vmm::VmaStat::default();
     let mut lo = usize::MAX; let mut hi = 0usize;
-    let mut name = alloc::vec![0u8; HOST_PATH_MAX];
+    let Some(mut name) = try_zeroed(HOST_PATH_MAX) else { return false };
     for v in &stats {
         lo = lo.min(v.start); hi = hi.max(v.end);
         tot.rss += v.rss; tot.anon += v.anon; tot.shared_pages += v.shared_pages;
@@ -10036,7 +10045,7 @@ fn proc_args_text(pid: u32, environ: bool, v: &mut alloc::vec::Vec<u8>) {
     match sched::read_proc_args(pid, environ, PROC_ARGS_MAX, v) {
         Some(true) | None => {}
         Some(false) => if !environ {
-            let mut exe = alloc::vec![0u8; PATH_MAX];
+            let Some(mut exe) = try_zeroed(PATH_MAX) else { return };
             let n = sched::exe_path(sched::tgid_of(pid), &mut exe).unwrap_or(0);
             let p: &[u8] = if n > 0 { &exe[..n] } else { b"/bin/init" };
             v.extend_from_slice(p);
@@ -10799,7 +10808,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
     let mut root_buf: Vec<u8> = Vec::new();
     let mut fwd_ptr = path_ptr;
     if let Some(rest) = proc_pid_root_rest(path) {
-        root_buf = alloc::vec![0u8; HOST_PATH_MAX];
+        root_buf = match try_zeroed(HOST_PATH_MAX) { Some(b) => b, None => return err_reply(-12) };
         fwd_ptr = root_buf.as_ptr() as usize;
         root_buf[0] = b'/';
         let rest = rest.strip_prefix(b"/").unwrap_or(rest);
@@ -19897,7 +19906,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
 
     // `/proc/<pid>/root[/...]` stats what it names under "/" (see handle_open).
     if let Some(rest) = proc_pid_root_rest(path) {
-        let mut buf = alloc::vec![0u8; HOST_PATH_MAX];
+        let mut buf = match try_zeroed(HOST_PATH_MAX) { Some(b) => b, None => return err_reply(-12) };
         buf[0] = b'/';
         let rest = rest.strip_prefix(b"/").unwrap_or(rest);
         let n = rest.len().min(buf.len() - 2);
@@ -20365,7 +20374,7 @@ impl fscore::serve::Host for FscoreHost {
         unsafe { sched::uaccess::copy_raw(ptr as *mut u8, kb.as_ptr(), STAT_SIZE); }
     }
     fn get(&self, src: u64, n: usize) -> Option<Vec<u8>> {
-        let mut v = alloc::vec![0u8; n];
+        let mut v = try_zeroed(n)?;
         if n == 0 || unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), src as *const u8, n) } == 0 { Some(v) } else { None }
     }
     fn write_statfs(&self, ptr: u64, s: &fscore::StatFs) {

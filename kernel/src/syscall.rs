@@ -10,6 +10,15 @@
 
 use core::sync::atomic::{AtomicUsize, AtomicU32, AtomicU64, AtomicBool, Ordering};
 use alloc::vec::Vec;
+
+/// A zero-filled byte buffer of `n` bytes, or `None` when the heap cannot supply it: a syscall answers ENOMEM, it
+/// never aborts on a failed allocation.
+fn try_zeroed(n: usize) -> Option<Vec<u8>> {
+    let mut v: Vec<u8> = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, 0);
+    Some(v)
+}
 use crate::{serial_print_str, serial_write_raw, BOOT_INFO_PTR, init};
 use ipc::{Message, port};
 use sched::{
@@ -525,7 +534,7 @@ fn exec_file_name(cap: usize, out: &mut [u8]) -> usize {
 /// Record the path of `fd` as the name of `cap` (first mapping of a file).
 fn file_name_from_fd(cap: usize, pid: u32, fd: usize) {
     if file_name_known(cap) { return; }
-    let mut kb: Vec<u8> = alloc::vec![0u8; HOST_PATH_MAX];
+    let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return };
     let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[fd as u64, kb.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
     let n = vfs_reply_val(&vfs::handle(&msg, pid));
     if n > 0 { file_name_note(cap, &kb[..(n as usize).min(HOST_PATH_MAX)]); }
@@ -6562,7 +6571,7 @@ fn read_file_prefix(path: &str, n: usize) -> Option<alloc::vec::Vec<u8>> {
     let fd = open_kernel_path(path, 0 /* O_RDONLY */, 0);
     if fd < 0 { return None; }
     let fd = fd as usize;
-    let mut buf = alloc::vec![0u8; n];
+    let Some(mut buf) = try_zeroed(n) else { let _ = sys_close(fd); return None; };
     let got = read_fd_upto(fd, &mut buf);
     let _ = sys_close(fd);
     if got < 0 { return None; }
@@ -8316,6 +8325,7 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
             if !validate_user_buf(base, len) { return -14; }
             prefault_user(base, len);
             let off = kbuf.len();
+            if kbuf.try_reserve(len).is_err() { return -12; }
             kbuf.resize(off + len, 0);
             let ok = with_current_address_space(|as_| {
                 as_.read_user_buf(base, &mut kbuf[off..])
@@ -8369,7 +8379,7 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
             ok = total > 0 && total <= vfs::PIPE_BUF;
         }
         if ok {
-            let mut kbuf: Vec<u8> = alloc::vec![0u8; total];
+            let Some(mut kbuf) = try_zeroed(total) else { return -12 };
             let mut off = 0usize;
             for i in 0..iovcnt {
                 let [base, len] = match ua::read_user::<[usize; 2]>(iov_ptr + i * 16) { Some(v) => v, None => return -14 };
@@ -9764,7 +9774,7 @@ fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
         if rest.is_empty() {
             if sched::exists_probe(pid) != 0 { return Err(-2); }
             if !proc_link_allowed(pid) { return Err(-13); }
-            let mut kb: Vec<u8> = alloc::vec![0u8; HOST_PATH_MAX];
+            let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return Err(-12) };
             return Ok(match sched::exe_path(sched::tgid_of(pid), &mut kb) {
                 Some(n) if kb[..n].starts_with(b"/memfd:") =>
                     KPath::raw(alloc::format!("/proc/.memfd-exe/{}", sched::tgid_of(pid)).as_bytes()),
@@ -9989,7 +9999,7 @@ fn ns_lstat(ns: &[u8]) -> Result<(u32, u64), isize> {
 /// The body of symlink `ns` (namespace path).
 fn ns_readlink(ns: &[u8]) -> Result<Vec<u8>, isize> {
     let kp = KPath::from_ns(ns.to_vec())?;
-    let mut buf: Vec<u8> = alloc::vec![0u8; KPATH_MAX];
+    let Some(mut buf) = try_zeroed(KPATH_MAX) else { return Err(-12) };
     let m = make_vfs_msg(vfs::VFS_READLINK, &[kp.ptr() as u64, buf.as_mut_ptr() as u64, KPATH_MAX as u64]);
     let r = vfs_reply_val(&vfs::handle(&m, current_pid()));
     if r < 0 { return Err(r); }
@@ -13520,7 +13530,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
             if !proc_link_allowed(pid) { return -13; }
             // A leaderless group (leader pthread_exited) has no exe, as on Linux.
             if sched::leaderless(sched::tgid_of(pid)) { return -2; }
-            let mut kb: Vec<u8> = alloc::vec![0u8; HOST_PATH_MAX];
+            let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return -12 };
             return match sched::exe_path(sched::tgid_of(pid), &mut kb) {
                 Some(len) => reply(&host_to_view(&kb[..len])),
                 None      => reply(b"/bin/init"),
@@ -13596,7 +13606,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
                 b[n] = b']'; n += 1;
                 return reply(&b[..n]);
             }
-            let mut kb: Vec<u8> = alloc::vec![0u8; HOST_PATH_MAX];
+            let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return -12 };
             let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[fd as u64, kb.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
             let n = vfs_reply_val(&vfs::handle(&msg, me));
             if n < 0 { return n; }
@@ -14250,9 +14260,11 @@ fn copy_user_str(ptr: usize, max: usize) -> Result<Vec<u8>, isize> {
             return Err(-14);
         }
         if let Some(z) = chunk[..n].iter().position(|&b| b == 0) {
+            if out.try_reserve(z).is_err() { return Err(-12); }
             out.extend_from_slice(&chunk[..z]);
             return Ok(out);
         }
+        if out.try_reserve(n).is_err() { return Err(-12); }
         out.extend_from_slice(&chunk[..n]);
         p += n;
     }
@@ -14749,7 +14761,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
             (Some(i), Some(l)) => (i, l as usize), _ => return -14,
         };
         if len == 0 || len > 1600 || idx < 2 || !validate_user_buf(arg + 8, len) { return -22; }
-        let mut f = alloc::vec![0u8; len];
+        let Some(mut f) = try_zeroed(len) else { return -12 };
         if unsafe { sched::uaccess::copy_raw(f.as_mut_ptr(), (arg + 8) as *const u8, len) } != 0 { return -14; }
         return if net_server::inject_test_frame((idx - 2) as u8, f) { 0 } else { -19 };
     }
@@ -20048,7 +20060,7 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
             // the ring even when another writer races into the same pipe
             // while the source read blocks.
             let nonblock = pipe_nonblock(fd_out);
-            let mut kbuf: Vec<u8> = alloc::vec![0u8; len];
+            let Some(mut kbuf) = try_zeroed(len) else { return -12 };
             loop {
                 let want = match vfs::pipe_reserve(rout, len) { Ok(s) => s, Err(e) => break e as isize };
                 if want == 0 {
@@ -20076,7 +20088,7 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
             // pipe -> file/socket/console: peek, write, then consume what the
             // destination took, so a short or failed write loses nothing.
             let nonblock = pipe_nonblock(fd_in);
-            let mut kbuf: Vec<u8> = alloc::vec![0u8; len];
+            let Some(mut kbuf) = try_zeroed(len) else { return -12 };
             loop {
                 let n = match vfs::pipe_peek(rin, kbuf.as_mut_ptr(), len) {
                     Ok(0) => break 0,
@@ -20827,7 +20839,7 @@ fn sys_mq_unlink(name_ptr: usize) -> isize {
 fn sys_mq_timedsend(fd: usize, msg_ptr: usize, len: usize, prio: usize, ts_ptr: usize) -> isize {
     let (slot, fl) = match vfs::mqueue::lookup_fd(current_pid(), fd) { Ok(v) => v, Err(e) => return e };
     if len > (1 << 20) { return -90; }
-    let mut data = alloc::vec![0u8; len];
+    let Some(mut data) = try_zeroed(len) else { return -12 };
     if len > 0 {
         if !validate_user_buf(msg_ptr, len) { return -14; }
         if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), msg_ptr as *const u8, len) } != 0 { return -14; }

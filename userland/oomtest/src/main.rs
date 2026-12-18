@@ -502,13 +502,13 @@ fn main() {
     if on("meas") { f += case_meas("meas"); }
     // the taskmax shape: fork from a process that has churned thousands of threads
     if on("meas2") { churn_threads(1500); f += case_meas("meas2"); }
-    // before the cases that fragment memory for good: see TODO.md (open() panics after them)
-    if on("trunc_big") { f += case_trunc_big(); }
-    if on("write_pressure") { f += case_write_pressure(); }
     if on("forkbomb") { f += case_forkbomb(); }
     if on("hog") { f += case_hog(); }
     if on("threads") { f += case_threads(); }
     if on("mapcount") { f += case_mapcount(); }
+    // after the destructive cases on purpose: open() must survive the memory they fragment
+    if on("trunc_big") { f += case_trunc_big(); }
+    if on("write_pressure") { f += case_write_pressure(); }
     if on("tmpfs_fill") { f += case_tmpfs_fill(); }
     if on("pagecache_fill") { f += case_pagecache_fill(); }
     if on("after") || want.is_none() { f += case_after(k.free); }
