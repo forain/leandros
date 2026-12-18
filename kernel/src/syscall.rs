@@ -579,12 +579,6 @@ fn user_prefix_len(ptr: usize, len: usize, write: bool) -> usize {
     with_current_address_space(|as_| as_.user_prefix(ptr, len, write)).unwrap_or(0)
 }
 
-/// `user_buf_writable` for a buffer the kernel fills (`!write`); for one it
-/// only reads (`write`) everything mapped and not PROT_NONE counts.
-fn user_buf_writable_or_readable(ptr: usize, len: usize, write: bool) -> bool {
-    if write { user_prefix_len(ptr, len, false) == len } else { user_buf_writable(ptr, len) }
-}
-
 /// Copy `src` to the current task's user address `dst` through the user
 /// mapping, faulting absent pages in (demand-zero, file-backed, CoW) like the
 /// task's own store would. False for a range no access can make valid
@@ -4917,9 +4911,14 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize
     if !validate_user_buf(buf_ptr, count) { return -14; }
     // As for write(2): see sys_pread64. A source with an unreadable tail
     // writes the readable prefix; EFAULT only for 0 bytes.
-    let count = match user_prefix_len(buf_ptr, count, false) { 0 => return -14, n => n };
     prefault_user_ro(buf_ptr, count);
-    pwrite_at(current_pid(), fd, buf_ptr, count, offset, 0)
+    let r = pwrite_at(current_pid(), fd, buf_ptr, count, offset, 0);
+    if (r == -14 || r == 0) && count > 1 {
+        let p = user_prefix_len(buf_ptr, count, false);
+        if p > 0 && p < count { return pwrite_at(current_pid(), fd, buf_ptr, p, offset, 0); }
+        if p == 0 { return -14; }
+    }
+    r
 }
 
 /// The positional write behind pwrite64(2), on an already validated (user or
@@ -5071,22 +5070,30 @@ fn rw_vectored(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usiz
             let full = len;
             let mut len = len;
             let mut bad = !validate_user_buf(base, len);
-            if !bad && !user_buf_writable_or_readable(base, len, write) {
-                len = user_prefix_len(base, len, !write);
+            if !bad && !write && !user_buf_writable(base, len) {
+                len = user_prefix_len(base, len, true);
                 bad = len == 0;
             }
             if bad { return if total > 0 { total } else { -14 }; }
             if write { prefault_user_ro(base, len); } else { prefault_user(base, len); }
-            let n = if pos == -1 {
+            let total0 = total;
+            let xfer = |len: usize| -> isize { if pos == -1 {
                 rw_nowait(fd, base, len, write)
             } else {
                 // A positional transfer never waits on readiness, only on the
                 // disk, which RWF_NOWAIT tolerates: it is a promise not to
                 // block on locks or data that is not there yet, not one of
                 // zero I/O.
-                let at = (pos as usize).saturating_add(total as usize);
+                let at = (pos as usize).saturating_add(total0 as usize);
                 if write { pwrite_at(pid, fd, base, len, at, ap) } else { pread_at(pid, fd, base, len, at) }
-            };
+            } };
+            let mut n = xfer(len);
+            if write && (n == -14 || n == 0) {
+                // Unreadable tail: retry with the readable prefix (slow path only).
+                let p = user_prefix_len(base, len, false);
+                if p > 0 && p < len { len = p; n = xfer(len); }
+                if p == 0 && n == 0 { n = -14; }
+            }
             if n < 0 { return if total > 0 { total } else { n }; }
             total = total.saturating_add(n);
             if (n as usize) < full { break; } // a short transfer ends the vector
@@ -8055,13 +8062,6 @@ fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, append_held: bool) ->
 
         _ => {
             trace_fd_route(fd, "vfs");
-            // Linux copies up to the fault: a source with an unmapped or
-            // PROT_NONE tail writes the readable prefix (short count), EFAULT
-            // only when not a single byte is readable.
-            let count = match user_prefix_len(buf_ptr, count, false) {
-                0 => return -14,
-                n => n.min(count),
-            };
             let _append = if append_held { None } else { append_lock_for(pid, fd).map(|m| m.lock()) };
             let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, count as u64]);
             // A full pipe answers EAGAIN. Blocking fds must wait for the reader
@@ -8079,18 +8079,44 @@ fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, append_held: bool) ->
                     let rem = count - done;
                     prefault_user(buf_ptr + done, rem.min(vfs::PIPE_RING_SIZE));
                     let m = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, (buf_ptr + done) as u64, rem as u64]);
-                    let n = block_until_ready(false,
+                    let mut n = block_until_ready(false,
                         || vfs_reply_val(&vfs::handle(&m, pid)),
                         || vfs_block_hint(pid, fd, true));
+                    if n == -14 || n == 0 {
+                        // Unreadable tail: write the readable prefix (slow path only).
+                        let p = user_prefix_len(buf_ptr + done, rem, false);
+                        if p > 0 && p < rem {
+                            let m2 = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, (buf_ptr + done) as u64, p as u64]);
+                            n = block_until_ready(false,
+                                || vfs_reply_val(&vfs::handle(&m2, pid)),
+                                || vfs_block_hint(pid, fd, true));
+                            if n >= 0 { done += n as usize; return done as isize; }
+                        }
+                        if p == 0 && n == 0 { n = -14; }
+                    }
                     if n < 0 { return if done > 0 { done as isize } else { n }; }
                     if n == 0 { break; }
                     done += n as usize;
                 }
                 return done as isize;
             }
-            block_until_ready(nonblock,
+            let r = block_until_ready(nonblock,
                 || vfs_reply_val(&vfs::handle(&msg, pid)),
-                || vfs_block_hint(pid, fd, true))
+                || vfs_block_hint(pid, fd, true));
+            if (r == -14 || r == 0) && count > 1 {
+                // Linux copies up to the fault: a source with an unmapped or
+                // PROT_NONE tail writes the readable prefix (short count),
+                // EFAULT only for 0 bytes. Computed only after the copy failed.
+                let p = user_prefix_len(buf_ptr, count, false);
+                if p > 0 && p < count {
+                    let m2 = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, p as u64]);
+                    return block_until_ready(nonblock,
+                        || vfs_reply_val(&vfs::handle(&m2, pid)),
+                        || vfs_block_hint(pid, fd, true));
+                }
+                if p == 0 { return -14; }
+            }
+            r
         }
     }
 }
