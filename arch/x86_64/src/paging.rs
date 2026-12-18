@@ -493,6 +493,59 @@ pub extern "C" fn arch_tlb_service_pending() {
 /// `flush_remote` pseudo-root: every online CPU, whatever root it runs on.
 const KERNEL_ALL: usize = usize::MAX - 1;
 
+/// `tlb.ipicast=0` sends one IPI per target CPU (the old behaviour).
+pub static IPICAST_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Send the shootdown IPI to every CPU in `mask` (dense indexes, never `me`).
+/// All online CPUs but self: one all-but-self shorthand write. Otherwise, on
+/// x2APIC, one logical-mode write per 16-ID cluster. Extra receivers (CPUs
+/// started but not yet counted online) only reload CR3 and bump their gen;
+/// CPUs parked with IRQs masked or in wait-for-SIPI ignore the vector, and
+/// their `LOADED_ROOT` never matches so nobody waits for them.
+/// Returns the number of IPIs (ICR writes) actually sent.
+unsafe fn send_shootdown(mask: u64, me: usize, ncpus: usize) -> u64 {
+    use super::{apic, smp};
+    if IPICAST_OFF.load(Ordering::Relaxed) || mask.count_ones() < 2 {
+        let mut m = mask;
+        while m != 0 { let c = m.trailing_zeros() as usize; m &= m - 1; smp::send_tlb_shootdown_ipi(c); }
+        return mask.count_ones() as u64;
+    }
+    let all = if ncpus >= 64 { !0u64 } else { (1u64 << ncpus) - 1 } & !(1u64 << me);
+    if mask == all {
+        smp::send_tlb_shootdown_broadcast();
+        return 1;
+    }
+    if !apic::is_x2apic() {
+        let mut m = mask;
+        while m != 0 { let c = m.trailing_zeros() as usize; m &= m - 1; smp::send_tlb_shootdown_ipi(c); }
+        return mask.count_ones() as u64;
+    }
+    let mut sent = 0u64;
+    // Group by x2APIC cluster (id >> 4); logical dest = cluster << 16 | bitmap.
+    let mut m = mask;
+    while m != 0 {
+        let c = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let id = super::cpus::apic_id_of(c);
+        if id == super::cpus::NO_APIC { continue; }
+        let cluster = id >> 4;
+        let mut bits = 1u32 << (id & 15);
+        let mut rest = m;
+        while rest != 0 {
+            let d = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let did = super::cpus::apic_id_of(d);
+            if did != super::cpus::NO_APIC && did >> 4 == cluster {
+                bits |= 1 << (did & 15);
+                m &= !(1u64 << d);
+            }
+        }
+        apic::send_ipi((cluster << 16) | bits, apic::ICR_LOGICAL | apic::ICR_ASSERT | smp::TLB_SHOOTDOWN_VECTOR);
+        sent += 1;
+    }
+    sent
+}
+
 /// Send the shootdown IPIs for `root` (`usize::MAX`: every CPU that ever
 /// loaded a user root) and record whom to wait for in `t`. Does not wait.
 unsafe fn flush_remote_start(root: usize, t: &mut mm::paging::FlushTicket) {
@@ -506,12 +559,12 @@ unsafe fn flush_remote_start(root: usize, t: &mut mm::paging::FlushTicket) {
     core::sync::atomic::fence(Ordering::SeqCst);
     if me >= TRACK || ncpus > TRACK {
         ts::REMOTE_FLUSHES.fetch_add(1, Ordering::Relaxed);
-        ts::IPIS.fetch_add((ncpus - 1) as u64, Ordering::Relaxed);
+        ts::IPIS.fetch_add(1, Ordering::Relaxed);
         super::smp::send_tlb_shootdown_broadcast();
         return;
     }
     let mut mask: u64 = 0;
-    for c in 0..TRACK {
+    for c in 0..ncpus {
         if c == me { continue; }
         let loaded = LOADED_ROOT[c].load(Ordering::SeqCst);
         let hit = if root == KERNEL_ALL {
@@ -522,12 +575,13 @@ unsafe fn flush_remote_start(root: usize, t: &mut mm::paging::FlushTicket) {
         if !hit { continue; }
         t.gens[c] = FLUSH_GEN[c].load(Ordering::SeqCst);
         FLUSH_REQ[c].store(true, Ordering::SeqCst);
-        super::smp::send_tlb_shootdown_ipi(c);
         mask |= 1 << c;
     }
     if mask == 0 { return; }
+    // Every FLUSH_REQ / gens write above precedes the send (send_ipi fences).
+    let sent = send_shootdown(mask, me, ncpus);
     ts::REMOTE_FLUSHES.fetch_add(1, Ordering::Relaxed);
-    ts::IPIS.fetch_add(mask.count_ones() as u64, Ordering::Relaxed);
+    ts::IPIS.fetch_add(sent, Ordering::Relaxed);
     t.mask = mask;
 }
 
