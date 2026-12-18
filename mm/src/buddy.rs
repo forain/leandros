@@ -1045,6 +1045,8 @@ pub fn free(addr: usize, order: usize) {
     debug_assert!(!(0..1usize << order).any(|i| track_is_set(addr + i * PAGE_SIZE)), "buddy::free of a pageref-tracked frame");
     debug_assert!(!crate::pageref::any_pinned(addr, PAGE_SIZE << order), "buddy::free of a pinned frame");
     debug_assert!(!crate::pageref::array_nonzero(addr, PAGE_SIZE << order), "buddy::free of a frame with live references");
+    // Release-mode check (one slot load per frame when the array is on): refuse and count, like the other bad frees.
+    if crate::pageref::array_nonzero(addr, PAGE_SIZE << order) { report_bad_free(addr, order, b"live references", loc); return; }
     if CHECKS {
         let size = PAGE_SIZE << order;
         let end = PHYS_END.load(Ordering::Relaxed);
