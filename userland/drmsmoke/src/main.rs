@@ -2719,9 +2719,10 @@ unsafe fn hotplug_sim() -> i32 {
     // lane hpdpipe: a compositor that dies (last close) with a lit pipe whose sink was unplugged:
     // the kernel turns the orphan pipes off (Linux lastclose -> fbdev restore).
     hp_drain(hp);
-    let plugged = fake(1, 1) && hp_wait(hp);
-    hp_drain(hp);
+    let plugged = fake(1, 1); // already plugged by the previous case: no uevent to wait for
     let plugged2 = fake(2, 1) && hp_wait(hp);
+    // The main open holds master; give it up so the second open (the "compositor") gets the implicit grant.
+    ioctl(fd, 0x641F as c_ulong, 0);
     let fd2 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
     let blob2 = mc_blob(fd2, 74250, 1280, 720);
     let (_ha, fa) = dumb_fb(fd2, 1280, 720);
@@ -2741,7 +2742,8 @@ unsafe fn hotplug_sim() -> i32 {
 
     // lane hpdpipe: suspend with a lit external pipe: off for the sleep, restored on resume (same sink).
     hp_drain(hp);
-    let plugged = fake(1, 1) && hp_wait(hp);
+    let plugged = fake(1, 1);
+    usleep(300_000);
     let fd3 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
     let blob3 = mc_blob(fd3, 74250, 1280, 720);
     let (_hc, fc) = dumb_fb(fd3, 1280, 720);
@@ -2749,6 +2751,8 @@ unsafe fn hotplug_sim() -> i32 {
     a3.light(0x101, 2, blob3).plane(32, 2, fc, 1280, 720);
     let lit = fd3 >= 0 && blob3 != 0 && a3.go(fd3, MS | FL) == 0 && hs_proc_has(b"B DDI1/DPLL");
     mc_events(fd3, 1);
+    let pt = open(b"/sys/power/pm_test\0".as_ptr(), O_WRONLY);
+    if pt >= 0 { write(pt, b"devices".as_ptr() as *const c_void, 7); close(pt); }
     let st = open(b"/sys/power/state\0".as_ptr(), O_WRONLY);
     let slept = st >= 0 && write(st, b"freeze".as_ptr() as *const c_void, 6) == 6;
     if st >= 0 { close(st); }

@@ -6952,6 +6952,9 @@ fn master_release(open_id: u32) -> bool {
     any
 }
 
+/// True while any open holds DRM master on any VT.
+pub fn any_master() -> bool { MASTER_BY_VT.iter().any(|s| s.load(Ordering::SeqCst) != 0) }
+
 /// Diagnostic klog line for master hand-over (lane lapgreet). dmesg only;
 /// rate-limited to 8 lines per boot so a spinning client cannot flood it.
 fn master_trace(msg: alloc::string::String) {
