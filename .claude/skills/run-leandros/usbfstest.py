@@ -9,7 +9,8 @@ enumerate and the catch-all claims the QEMU usb-storage stick and usb-kbd.
            claim rules, timeout, DISCARDURB, CLEAR_HALT
   kbd      interrupt IN URB completes on a QMP key press
   unplug   QMP device_del: POLLHUP|POLLERR, ENODEV, pending URB reaped with -ENODEV, node gone
-  module   rmmod is EBUSY while a node is open, ok after close; reload claims again
+  module   URBs held pending: idle host CPU stays low; rmmod EBUSY while the node is open (URBs running),
+           ok after close (cancelled workers drained); reload claims again
 
 Usage: LEANDROS_RUN_ID=<lane> python3 usbfstest.py [x86_64|aarch64] [storage|kbd|unplug|module|all]
 """
@@ -77,6 +78,7 @@ def verdict(name, out, need):
 
 
 def run(arch, which, run_id):
+    import driver
     stick = os.path.join(REPO, f"usbfs-stick-{run_id}.img"); make_stick(stick)
     extra = ("-device qemu-xhci,id=xhs "
              f"-drive if=none,id=stk,format=raw,file={stick} -device usb-storage,bus=xhs.0,drive=stk,id=stick0 "
@@ -110,10 +112,36 @@ def run(arch, which, run_id):
             while time.time() - t0 < 15 and "KBD_DONE" not in sh("cat /tmp/kbd.out", 20): time.sleep(1)
             ok &= verdict("kbd", sh("cat /tmp/kbd.out", 20), [r"KBD_DONE fails=0"])
         if which in ("module", "all"):
-            sh(f"sh -c 'sleep 60 < {kb} > /dev/null 2>&1 &' ; true", 20)
-            sh(f"sh -c 'exec 7<{kb}; kmodctl rmmod usbfs > /tmp/rm1.out 2>&1; echo RM1=$? >> /tmp/rm1.out'", 30)
-            o = sh("cat /tmp/rm1.out", 20); print(o.strip())
-            if "RM1=1" not in o: ok = False; print("FAIL: rmmod usbfs must be refused (EBUSY) while a node is open")
+            def qcpu():
+                pid = driver._qemu_pid()
+                if pid is None: return None
+                f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+                return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+            def window(sec):
+                c0, t0 = qcpu(), time.time(); time.sleep(sec)
+                c1, t1 = qcpu(), time.time()
+                return None if c0 is None or c1 is None else (c1 - c0) / (t1 - t0)
+            base = window(5)
+            sh(f"sh -c 'usbfstest hold {kb} > /tmp/hold.out 2>&1 & echo $! > /tmp/hold.pid' ; true", 20)
+            t0 = time.time()
+            while time.time() - t0 < 30 and "HOLD_READY" not in sh("cat /tmp/hold.out", 20): time.sleep(1)
+            busy = window(5)
+            print(f"host CPU of the QEMU process: idle {base} cores, with a pending IN URB {busy} cores")
+            if base is not None and busy is not None and busy > base + 0.15:
+                ok = False; print("FAIL: an idle pending IN URB costs more than 0.15 core")
+            o = sh("kmodctl rmmod usbfs; echo RM1=$?", 30)
+            print(o.strip()[-120:])
+            if "RM1=0" in o: ok = False; print("FAIL: rmmod usbfs must be refused (EBUSY) while a node is open with a URB pending")
+            sh("kill $(cat /tmp/hold.pid); sleep 2; true", 30)
+            o = sh("kmodctl rmmod usbfs; echo RM2=$?", 30)
+            print(o.strip()[-120:])
+            if "RM2=0" not in o: ok = False; print("FAIL: rmmod usbfs must succeed after the node closed")
+            o = sh("dmesg | grep -a -i 'workers still live\\|panic\\|oops\\|zombie' | tail -5; echo END", 30)
+            if re.search(r"still live|panic|oops|zombie", "\n".join(l for l in o.splitlines() if "grep" not in l and "brush" not in l)): ok = False; print("FAIL: dmesg after unload:\n" + o)
+            sh("kmodctl load usbfs", 30); time.sleep(3)
+            n3, _ = nodes()
+            if kb not in n3 or st not in n3: ok = False; print("FAIL: reloaded usbfs did not claim the devices again", n3)
+            print("module: " + ("PASS" if ok else "FAIL"))
         if which in ("unplug", "all"):
             sh(f"sh -c 'usbfstest unplug {kb} > /tmp/unplug.out 2>&1 &' ; true", 20)
             t0 = time.time()

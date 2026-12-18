@@ -26,6 +26,15 @@ const ENOTTY: i64 = -25;
 const ENODATA: i64 = -61;
 const EOPNOTSUPP: i64 = -95;
 const MAX_XFER: usize = 1 << 20;
+/// Per-description cap on URB memory (Linux usbfs_memory_mb = 16): data plus a fixed overhead per URB.
+const MEM_CAP: usize = 16 << 20;
+const URB_OVERHEAD: usize = 256;
+/// Most endpoint workers alive at once (one per active endpoint queue).
+const MAX_WORKERS: usize = 32;
+/// OUT transfers go in pieces of this many bytes (a multiple of every bulk max packet size).
+const OUT_CHUNK: usize = 16 * 1024;
+/// Longest wait for one piece once data flows, and the bound on an unbounded OUT piece.
+const PIECE_MS: u32 = 10_000;
 
 // ioctl numbers (linux/usbdevice_fs.h, LP64)
 const U_CONTROL: u32 = 0xC018_5500;
@@ -51,8 +60,6 @@ const U_DISCONNECT_CLAIM: u32 = 0x8108_551B;
 const U_DROP_PRIVILEGES: u32 = 0x4004_551E;
 const U_GET_SPEED: u32 = 0x0000_551F;
 
-const CAP_ZERO_PACKET: u32 = 0x01;
-const CAP_BULK_CONTINUATION: u32 = 0x04;
 const CAP_NO_PACKET_SIZE_LIM: u32 = 0x08;
 const CAP_REAP_AFTER_DISCONNECT: u32 = 0x20;
 
@@ -76,6 +83,15 @@ struct Urb {
     done: AtomicBool,
     status: AtomicI32,
     actual: AtomicUsize,
+    /// Memory charged to the description until the URB is reaped.
+    cost: usize,
+}
+
+/// FIFO of URBs for one endpoint (control URBs share endpoint 0), run in submission order by one worker.
+struct EpQ {
+    ep: u8,
+    q: Mutex<VecDeque<(Arc<Open>, Arc<Urb>)>>,
+    running: AtomicBool,
 }
 
 struct OpenState {
@@ -83,6 +99,8 @@ struct OpenState {
     claimed: Vec<(u8, u8)>, // (interface, current alternate setting)
     pending: Vec<Arc<Urb>>,
     completed: VecDeque<Arc<Urb>>,
+    /// Bytes charged by pending + completed-unreaped URBs.
+    mem: usize,
 }
 
 struct Open { id: u32, st: Mutex<OpenState> }
@@ -98,10 +116,13 @@ struct Dev {
     opens: Mutex<Vec<Arc<Open>>>,
     /// Endpoints with a transfer in flight (bit = number | 16 for IN): one transfer per endpoint.
     ep_busy: Mutex<u32>,
+    epq: Mutex<Vec<Arc<EpQ>>>,
 }
 
 static DEVS: Mutex<Vec<Arc<Dev>>> = Mutex::new(Vec::new());
 static REG: AtomicBool = AtomicBool::new(false);
+/// Endpoint workers alive; unload waits for zero so no thread runs in freed module code.
+static LIVE: AtomicUsize = AtomicUsize::new(0);
 
 fn dev_of(ctx: usize) -> &'static Dev { unsafe { &*(ctx as *const Dev) } }
 
@@ -180,7 +201,7 @@ extern "C" fn probe(intf: *const KUsbIf, _ctx: usize) -> i32 {
     let info = KUsbDevInfo { devnum, ..info };
     let dev = Arc::new(Dev {
         handle: h, chr: AtomicI64::new(0), info, desc, cfg, gone: AtomicBool::new(false),
-        opens: Mutex::new(Vec::new()), ep_busy: Mutex::new(0),
+        opens: Mutex::new(Vec::new()), ep_busy: Mutex::new(0), epq: Mutex::new(Vec::new()),
     });
     let name = format!("bus/usb/{:03}/{:03}", info.bus, devnum);
     let minor = (info.bus.max(1) as u32 - 1) * 128 + (devnum.max(1) as u32 - 1);
@@ -201,10 +222,18 @@ extern "C" fn detach(handle: u64, _ctx: usize) {
     let Some(d) = DEVS.lock().iter().find(|d| d.handle == handle).cloned() else { return };
     d.gone.store(true, Ordering::Release);
     let chr = d.chr.load(Ordering::Acquire);
+    cancel_all(&d);
     for o in d.opens.lock().iter() { wake(o); }
     if chr > 0 {
         unsafe { sys_fsk::kapi_chrdev_hide(chr); }
         retire(&d);
+    }
+}
+
+/// Mark every pending URB of every description cancelled (workers notice within a slice).
+fn cancel_all(d: &Dev) {
+    for o in d.opens.lock().iter() {
+        for u in o.st.lock().pending.iter() { u.cancelled.store(true, Ordering::Release); }
     }
 }
 
@@ -230,9 +259,17 @@ pub fn exit() {
     // teardown has already detached every claimed function; drop what is left of their nodes.
     let devs: Vec<Arc<Dev>> = core::mem::take(&mut *DEVS.lock());
     for d in devs {
+        d.gone.store(true, Ordering::Release);
+        cancel_all(&d);
         let chr = d.chr.swap(0, Ordering::AcqRel);
         if chr > 0 { unsafe { sys_fsk::kapi_chrdev_unregister(chr); } }
     }
+    // URB workers of descriptions closed earlier may still be unwinding: wait for every one to leave
+    // this code before the module is freed (they all end within a slice once cancelled or gone).
+    let mut waited = 0u32;
+    while LIVE.load(Ordering::Acquire) != 0 && waited < 6000 { kthread::msleep(5); waited += 5; }
+    if LIVE.load(Ordering::Acquire) != 0 { ulog!("usbfs: {} URB workers still live at unload", LIVE.load(Ordering::Acquire)); }
+    kthread::msleep(20); // let the last worker return through its trampoline
 }
 
 // ── file operations ─────────────────────────────────────────────────────────────────────────
@@ -241,7 +278,7 @@ extern "C" fn c_open(ctx: usize, id: u32, _pid: u32) -> i32 {
     let d = dev_of(ctx);
     if d.gone.load(Ordering::Acquire) { return ENODEV as i32; }
     d.opens.lock().push(Arc::new(Open { id, st: Mutex::new(OpenState {
-        pos: 0, claimed: Vec::new(), pending: Vec::new(), completed: VecDeque::new() }) }));
+        pos: 0, claimed: Vec::new(), pending: Vec::new(), completed: VecDeque::new(), mem: 0 }) }));
     0
 }
 
@@ -249,8 +286,9 @@ extern "C" fn c_close(ctx: usize, id: u32) {
     let d = dev_of(ctx);
     let o = { let mut v = d.opens.lock(); v.iter().position(|o| o.id == id).map(|i| v.remove(i)) };
     if let Some(o) = o {
-        let st = o.st.lock();
+        let mut st = o.st.lock();
         for u in st.pending.iter() { u.cancelled.store(true, Ordering::Release); }
+        st.completed.clear();
     }
     let me = DEVS.lock().iter().find(|x| core::ptr::eq(Arc::as_ptr(x), d)).cloned();
     if let Some(me) = me { retire(&me); }
@@ -307,7 +345,7 @@ extern "C" fn c_ioctl(ctx: usize, id: u32, cmd: u32, arg: usize, _pid: u32) -> i
         return ENODEV;
     }
     match cmd {
-        U_GET_CAPABILITIES => put(arg, &(CAP_ZERO_PACKET | CAP_BULK_CONTINUATION | CAP_NO_PACKET_SIZE_LIM | CAP_REAP_AFTER_DISCONNECT).to_le_bytes()),
+        U_GET_CAPABILITIES => put(arg, &(CAP_NO_PACKET_SIZE_LIM | CAP_REAP_AFTER_DISCONNECT).to_le_bytes()),
         U_GET_SPEED => linux_speed(d.info.speed),
         U_CONNECTINFO => {
             let mut b = [0u8; 8];
@@ -392,7 +430,10 @@ fn ioctl_control(d: &Dev, _o: &Open, arg: usize) -> i64 {
     let mut buf = vec![0u8; len];
     if rt & 0x80 == 0 && len != 0 { if let Err(e) = sc::copy_from_user(&mut buf, data) { return e as i64; } }
     let setup = KUsbSetup { request_type: rt, request: rq, value: v, index: ix, length: len as u16 };
-    match usb::ctrl(d.handle, &setup, &mut buf, if to == 0 { 5000 } else { to }) {
+    if !ep_lock(d, 0) { return ENODEV; }
+    let r = usb::ctrl(d.handle, &setup, &mut buf, if to == 0 { 5000 } else { to.min(PIECE_MS * 3) });
+    ep_unlock(d, 0);
+    match r {
         Ok(n) => {
             if rt & 0x80 != 0 && n != 0 { let r = put(data, &buf[..n.min(len)]); if r != 0 { return r; } }
             n as i64
@@ -419,27 +460,66 @@ fn ioctl_bulk(d: &Dev, o: &Open, arg: usize) -> i64 {
     }
 }
 
-/// One transfer with a total timeout (`u32::MAX` = none) in short slices, so a cancelled URB, an
-/// unplug or a module unload ends it promptly. IN transfers are sliced; OUT ones run in one piece.
-fn run_xfer(d: &Dev, ep: u8, buf: &mut [u8], total_ms: u32, cancel: Option<&AtomicBool>) -> Result<usize, i32> {
-    if ep & 0x80 == 0 {
-        let to = if total_ms == u32::MAX { 30_000 } else { total_ms };
-        return usb::xfer(d.handle, ep, buf, to);
+/// Max packet size of endpoint `ep` from the configuration descriptor (64 when unknown).
+fn ep_mps(cfg: &[u8], ep: u8) -> usize {
+    let mut i = 0usize;
+    while i + 2 <= cfg.len() {
+        let len = cfg[i] as usize;
+        if len < 2 || i + len > cfg.len() { break; }
+        if cfg[i + 1] == 5 && len >= 7 && cfg[i + 2] == ep {
+            let m = (g16(cfg, i + 4) & 0x7ff) as usize;
+            return if m == 0 { 64 } else { m };
+        }
+        i += len;
     }
-    let mut left = total_ms as u64;
+    64
+}
+
+fn xfer_stop(d: &Dev, cancel: Option<&AtomicBool>) -> Option<i32> {
+    if d.gone.load(Ordering::Acquire) { return Some(-19); }
+    if cancel.map_or(false, |c| c.load(Ordering::Acquire)) { return Some(-2); }
+    if kthread::should_stop() { return Some(-108); }
+    None
+}
+
+/// One transfer with a total timeout in ms (`u32::MAX` = none). An unplug, a cancel or a module unload
+/// ends it promptly. IN: the controller code waits by spinning, so the wait for the first packet is
+/// 1 ms slices with a growing sleep between (a pending IN is NAKed by the device meanwhile; one packet
+/// is atomic, so nothing is lost across slices); once a packet arrives the rest is read in larger
+/// pieces into the same buffer, so partial data is kept. OUT goes in `OUT_CHUNK` pieces.
+fn run_xfer(d: &Dev, ep: u8, buf: &mut [u8], total_ms: u32, cancel: Option<&AtomicBool>) -> Result<usize, i32> {
+    let len = buf.len();
+    let mut done = 0usize;
+    if ep & 0x80 == 0 {
+        loop {
+            if let Some(e) = xfer_stop(d, cancel) { return Err(e); }
+            let n = (len - done).min(OUT_CHUNK);
+            let to = if total_ms == u32::MAX { PIECE_MS } else { total_ms.max(1) };
+            let k = usb::xfer(d.handle, ep, &mut buf[done..done + n], to)?;
+            done += k;
+            if k < n || done >= len { return Ok(done); }
+        }
+    }
+    let mps = ep_mps(&d.cfg, ep);
+    let mut waited = 0u64; // ms spent waiting without data
+    let mut nap = 2u64;
     loop {
-        if d.gone.load(Ordering::Acquire) { return Err(-19); }
-        if cancel.map_or(false, |c| c.load(Ordering::Acquire)) { return Err(-2); }
-        if kthread::should_stop() { return Err(-108); }
-        // The controller code waits by spinning, so keep each wait short and sleep in between (a pending
-        // IN transfer is NAKed by the device meanwhile; nothing is lost).
-        let slice = if total_ms == u32::MAX { 20 } else { left.min(20) as u32 };
-        match usb::xfer(d.handle, ep, buf, slice.max(1)) {
-            Err(-110) => {
-                if total_ms != u32::MAX { left = left.saturating_sub(slice as u64 + 20); if left == 0 { return Err(-110); } }
-                kthread::msleep(20);
+        if let Some(e) = xfer_stop(d, cancel) { return Err(e); }
+        let flowing = done > 0;
+        let want = if flowing { (len - done).min(OUT_CHUNK) } else { len.min(mps) };
+        let slice = if flowing { if total_ms == u32::MAX { PIECE_MS } else { total_ms.max(1) } } else { 1 };
+        match usb::xfer(d.handle, ep, &mut buf[done..done + want], slice) {
+            Ok(n) => {
+                done += n; waited = 0; nap = 2;
+                if n < want || done >= len { return Ok(done); }
             }
-            r => return r,
+            Err(-110) if !flowing => {
+                if total_ms != u32::MAX && waited >= total_ms as u64 { return Err(-110); }
+                kthread::msleep(nap);
+                waited += 1 + nap;
+                nap = (nap * 2).min(40);
+            }
+            Err(e) => return Err(e),
         }
     }
 }
@@ -464,46 +544,92 @@ fn submit(d: &Dev, o: &Arc<Open>, arg: usize) -> i64 {
         }
         _ => return EINVAL, // isochronous: not supported here
     }
+    let cost = blen + URB_OVERHEAD;
     let u = Arc::new(Urb { uptr: arg, kind, ep, buf: Mutex::new(buf), cancelled: AtomicBool::new(false),
-                           done: AtomicBool::new(false), status: AtomicI32::new(0), actual: AtomicUsize::new(0) });
+                           done: AtomicBool::new(false), status: AtomicI32::new(0), actual: AtomicUsize::new(0), cost });
+    let Some(dd) = find_dev(d) else { return ENODEV };
     {
         let mut st = o.st.lock();
         if st.pending.iter().any(|p| p.uptr == arg) || st.completed.iter().any(|p| p.uptr == arg) { return EINVAL; }
+        if st.mem + cost > MEM_CAP { return ENOMEM; }
+        st.mem += cost;
         st.pending.push(u.clone());
     }
-    let (dd, oo, uu) = (find_dev(d), o.clone(), u.clone());
-    let Some(dd) = dd else { o.st.lock().pending.retain(|p| !Arc::ptr_eq(p, &u)); return ENODEV };
-    if kthread::spawn("usbfs-urb", move || urb_thread(dd, oo, uu)).is_none() {
-        o.st.lock().pending.retain(|p| !Arc::ptr_eq(p, &u));
-        return ENOMEM;
+    let key = if kind == URB_CONTROL { 0 } else { ep };
+    let q = {
+        let mut v = dd.epq.lock();
+        match v.iter().find(|q| q.ep == key) {
+            Some(q) => q.clone(),
+            None => { let q = Arc::new(EpQ { ep: key, q: Mutex::new(VecDeque::new()), running: AtomicBool::new(false) }); v.push(q.clone()); q }
+        }
+    };
+    q.q.lock().push_back((o.clone(), u.clone()));
+    if q.running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        let ok = LIVE.fetch_add(1, Ordering::AcqRel) < MAX_WORKERS && {
+            let (d2, q2) = (dd.clone(), q.clone());
+            kthread::spawn("usbfs-urb", move || worker(d2, q2)).is_some()
+        };
+        if !ok {
+            LIVE.fetch_sub(1, Ordering::AcqRel);
+            q.running.store(false, Ordering::Release);
+            q.q.lock().retain(|(_, x)| !Arc::ptr_eq(x, &u));
+            let mut st = o.st.lock();
+            st.pending.retain(|p| !Arc::ptr_eq(p, &u));
+            st.mem -= cost;
+            return ENOMEM;
+        }
     }
     0
 }
 
 fn find_dev(d: &Dev) -> Option<Arc<Dev>> { DEVS.lock().iter().find(|x| core::ptr::eq(Arc::as_ptr(x), d)).cloned() }
 
-fn urb_thread(d: Arc<Dev>, o: Arc<Open>, u: Arc<Urb>) {
-    let (status, actual) = run_urb(&d, &u);
+/// The endpoint's worker: runs its queue front to back (completion order = submission order), exits
+/// when the queue is empty. Drops its references before the `LIVE` count falls, so unload sees it gone.
+fn worker(d: Arc<Dev>, q: Arc<EpQ>) {
+    loop {
+        let item = q.q.lock().pop_front();
+        match item {
+            Some((o, u)) => finish(&d, &o, &u),
+            None => {
+                q.running.store(false, Ordering::SeqCst);
+                if q.q.lock().is_empty() { break; }
+                if q.running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() { break; }
+            }
+        }
+    }
+    drop(q);
+    drop(d);
+    LIVE.fetch_sub(1, Ordering::AcqRel);
+}
+
+fn finish(d: &Arc<Dev>, o: &Arc<Open>, u: &Arc<Urb>) {
+    let (status, actual) = run_urb(d, u);
     u.status.store(status, Ordering::Release);
     u.actual.store(actual, Ordering::Release);
     u.done.store(true, Ordering::Release);
     {
         let mut st = o.st.lock();
-        if let Some(i) = st.pending.iter().position(|p| Arc::ptr_eq(p, &u)) {
+        if let Some(i) = st.pending.iter().position(|p| Arc::ptr_eq(p, u)) {
             let p = st.pending.remove(i);
             st.completed.push_back(p);
         }
     }
-    wake(&o);
+    wake(o);
 }
 
 fn run_urb(d: &Dev, u: &Urb) -> (i32, usize) {
+    if d.gone.load(Ordering::Acquire) { return (-19, 0); }
     if u.cancelled.load(Ordering::Acquire) { return (-2, 0); }
     let mut buf = core::mem::take(&mut *u.buf.lock());
     let r: Result<usize, i32> = if u.kind == URB_CONTROL {
         let (rt, rq, v, ix, l) = (buf[0], buf[1], g16(&buf, 2), g16(&buf, 4), g16(&buf, 6));
         let setup = KUsbSetup { request_type: rt, request: rq, value: v, index: ix, length: l };
-        usb::ctrl(d.handle, &setup, &mut buf[8..], 5000)
+        if !ep_lock(d, 0) { Err(-19) } else {
+            let r = usb::ctrl(d.handle, &setup, &mut buf[8..], 5000);
+            ep_unlock(d, 0);
+            r
+        }
     } else if !ep_lock(d, u.ep) {
         Err(-19)
     } else {
@@ -525,6 +651,7 @@ fn reap(d: &Dev, o: &Arc<Open>, arg: usize, block: bool) -> i64 {
     loop {
         let u = o.st.lock().completed.pop_front();
         if let Some(u) = u {
+            { let mut st = o.st.lock(); st.mem = st.mem.saturating_sub(u.cost); }
             let status = u.status.load(Ordering::Acquire);
             let actual = u.actual.load(Ordering::Acquire);
             let b = u.buf.lock();

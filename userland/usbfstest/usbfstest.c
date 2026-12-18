@@ -2,6 +2,7 @@
 //   usbfstest storage <node> <pattern>   BOT INQUIRY + READ(10) through URBs and sync BULK, discard, claim errors
 //   usbfstest kbd <node>                 interrupt IN URB completes on a key press (host sends it)
 //   usbfstest unplug <node>              pending interrupt URB, POLLHUP/ENODEV after device_del, reap after disconnect
+//   usbfstest hold <node>                claim, leave an interrupt IN URB pending, sleep (rmmod EBUSY / idle CPU / unload after close)
 //   usbfstest list                       print every node with vid:pid
 #include <errno.h>
 #include <fcntl.h>
@@ -104,7 +105,7 @@ static int t_storage(const char *path, const char *pat) {
     struct dev d; if (opendev(&d, path)) return 1;
     int fd = d.fd; struct ifc f;
     CHECK(find_if(&d, 8, &f) == 0 && f.ep_in > 0 && f.ep_out > 0, "descriptors: mass storage iface %d bulk in %02x out %02x (vid:pid %04x:%04x)", f.num, f.ep_in, f.ep_out, d.vid, d.pid);
-    uint32_t caps = 0; CHECK(ioctl(fd, U_CAPS, &caps) == 0 && (caps & 0x04), "GET_CAPABILITIES %#x", caps);
+    uint32_t caps = 0; CHECK(ioctl(fd, U_CAPS, &caps) == 0 && (caps & 0x08) && !(caps & 0x05), "GET_CAPABILITIES %#x (no ZERO_PACKET / BULK_CONTINUATION)", caps);
     struct conninfo ci; CHECK(ioctl(fd, U_CONNECTINFO, &ci) == 0 && ci.devnum != 0, "CONNECTINFO devnum %u", ci.devnum);
     CHECK(ioctl(fd, U_GETSPEED) > 0, "GET_SPEED");
     char drv[260] = {0}; errno = 0; CHECK(ioctl(fd, U_GETDRIVER, drv) < 0 && errno == ENODATA, "GETDRIVER -> ENODATA");
@@ -143,6 +144,40 @@ static int t_storage(const char *path, const char *pat) {
     CHECK(ioctl(fd, U_CLEAR_HALT, &(unsigned){ (unsigned)f.ep_in }) == 0, "CLEAR_HALT");
     rc = bot(fd, &f, inq, 6, idata, 36, 1, &st);
     CHECK(rc == 0 && st == 0, "endpoint usable after the error (rc=%d)", rc);
+    // per-endpoint ordering: READ(10) of 64 sectors; 32 queued 1 KiB IN URBs and then the CSW complete in submission order
+    {
+        enum { N = 32 };
+        static uint8_t big[N][1024], ref[N * 1024]; static struct urb us[N + 1]; uint8_t cs[13], cs2[13];
+        uint8_t cbwq[31] = { 'U', 'S', 'B', 'C', 7, 0, 0, 0, 0, 0x80, 0, 0, 0x80, 0, 10, 0x28, 0, 0, 0, 0, 0, 0, 0, 64, 0 };
+        struct bulk bo = { (unsigned)f.ep_out, 31, 2000, cbwq };
+        int okq = ioctl(fd, U_BULK, &bo) == 31;
+        for (int k = 0; okq && k < N; k++) okq = submit(fd, &us[k], 3, f.ep_in, big[k], 1024) == 0;
+        okq = okq && submit(fd, &us[N], 3, f.ep_in, cs, 13) == 0;
+        int inorder = okq, got = 0;
+        for (int k = 0; okq && k <= N; k++) {
+            struct urb *q = reap(fd, 8000); got++;
+            if (q != &us[k] || q->status || q->actual_length != (k < N ? 1024 : 13)) { inorder = 0; printf("# order: reap %d got %p status %d len %d\n", k, (void *)q, q ? q->status : 99, q ? q->actual_length : -1); break; }
+        }
+        CHECK(okq && inorder && got == N + 1 && !memcmp(cs, "USBS", 4), "32 queued bulk IN URBs + CSW complete in submission order");
+        cbwq[4] = 8; struct bulk bo2 = { (unsigned)f.ep_out, 31, 2000, cbwq };
+        struct bulk bi2 = { (unsigned)f.ep_in, N * 1024, 4000, ref }, bc2 = { (unsigned)f.ep_in, 13, 2000, cs2 };
+        int m1 = ioctl(fd, U_BULK, &bo2), m2 = ioctl(fd, U_BULK, &bi2), m3 = ioctl(fd, U_BULK, &bc2);
+        int same = m2 == N * 1024; for (int k = 0; same && k < N; k++) same = !memcmp(big[k], ref + k * 1024, 1024);
+        CHECK(m1 == 31 && m3 == 13 && same, "ordered URB data equals one sync 32 KiB read (%d %d %d)", m1, m2, m3);
+    }
+    // memory cap: 1 MiB URBs queued behind an idle endpoint stop with ENOMEM before 16 MiB
+    {
+        enum { M = 20 }; static struct urb um[M]; uint8_t *mb = malloc(1 << 20); int sub = 0, nomem = 0;
+        for (int k = 0; k < M; k++) { errno = 0; if (submit(fd, &um[k], 3, f.ep_in, mb, 1 << 20) == 0) sub++; else { nomem = errno == ENOMEM; break; } }
+        CHECK(nomem && sub >= 8 && sub <= 16, "16 MiB per-description URB memory cap: %d URBs accepted, then ENOMEM (errno %d)", sub, errno);
+        for (int k = 0; k < sub; k++) ioctl(fd, U_DISCARDURB, &um[k]);
+        int back = 0; while (back < sub && reap(fd, 5000)) back++;
+        CHECK(back == sub, "all %d queued URBs come back after DISCARDURB (%d)", sub, back);
+        free(mb);
+        CHECK(ioctl(fd, U_CLEAR_HALT, &(unsigned){ (unsigned)f.ep_in }) == 0, "CLEAR_HALT after the cap test");
+        int rc2 = bot(fd, &f, inq, 6, idata, 36, 1, &st);
+        CHECK(rc2 == 0 && st == 0, "endpoint usable after the cap test (rc=%d)", rc2);
+    }
     CHECK(ioctl(fd, U_RELEASE, &ifn) == 0, "RELEASEINTERFACE");
     printf("STORAGE_DONE fails=%d\n", fails);
     return fails != 0;
@@ -194,6 +229,22 @@ static int t_unplug(const char *path) {
     return fails != 0;
 }
 
+static int t_hold(const char *path) {
+    struct dev d; if (opendev(&d, path)) return 1;
+    struct ifc f; CHECK(find_if(&d, 3, &f) == 0 && f.ep_intr_in > 0, "descriptors");
+    unsigned ifn = f.num; CHECK(ioctl(d.fd, U_CLAIM, &ifn) == 0, "CLAIMINTERFACE");
+    static uint8_t rep[8]; static struct urb u;
+    for (int k = 0; k < 8; k++) { // drain a report an earlier key press left in the device
+        if (submit(d.fd, &u, 1, f.ep_intr_in, rep, 8)) break;
+        if (reap(d.fd, 400)) continue;
+        ioctl(d.fd, U_DISCARDURB, &u); reap(d.fd, 2000); break;
+    }
+    CHECK(submit(d.fd, &u, 1, f.ep_intr_in, rep, 8) == 0, "SUBMITURB pending interrupt IN");
+    printf("HOLD_READY\n"); fflush(stdout);
+    sleep(600);
+    return 0;
+}
+
 static int t_list(void) {
     char p[64];
     for (int b = 1; b < 10; b++) for (int a = 1; a < 128; a++) {
@@ -208,6 +259,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "list")) return t_list();
     if (argc >= 4 && !strcmp(argv[1], "storage")) return t_storage(argv[2], argv[3]);
     if (argc >= 3 && !strcmp(argv[1], "kbd")) return t_kbd(argv[2]);
+    if (argc >= 3 && !strcmp(argv[1], "hold")) return t_hold(argv[2]);
     if (argc >= 3 && !strcmp(argv[1], "unplug")) return t_unplug(argv[2]);
     fprintf(stderr, "usage: usbfstest list | storage <node> <pattern> | kbd <node> | unplug <node>\n");
     return 2;
