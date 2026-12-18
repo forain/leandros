@@ -3363,6 +3363,15 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         return hotplug_sim();
     }
 
+    if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--fire") {
+        // `--fire`: queue one DRM `change` uevent with the root test ioctl 0x100B (no wait, no
+        // connector listing); the compositor under test reacts, this only fires it (hpdudevtest).
+        let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+        let ok = fd >= 0 && ioctl(fd, 0x100B as c_ulong, 0usize) == 0;
+        report(b"FIRE_HPD", ok);
+        return if ok { 0 } else { 1 };
+    }
+
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--hotplug") {
         // `--hotplug [--fake]`: wait up to 60 s for a DRM `change` record on
         // /dev/input/hotplug, then list the connectors. `--fake` fires it with the
