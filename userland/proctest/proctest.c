@@ -1899,7 +1899,9 @@ static void zombie(void) {
     }
     if (!ok) { fail(n, "/proc/%d/stat never showed state Z: '%.60s'", (int)c, b); goto reap; }
     snprintf(p, sizeof p, "/proc/%d/status", (int)c);
-    if (pt_slurp(p, b, sizeof b) <= 0 || !strstr(b, "State:\tZ")) { fail(n, "status lacks State:\\tZ"); goto reap; }
+    errno = 0;
+    ssize_t sr = pt_slurp(p, b, sizeof b);
+    if (sr <= 0 || !strstr(b, "State:\tZ")) { int e = errno; char st[64]; st[0] = 0; if (sr > 0) { const char *q = strstr(b, "State:"); snprintf(st, sizeof st, "%.20s", q ? q : "?"); for (char *c = st; *c; c++) if (*c == '\n') *c = '|'; } fail(n, "status lacks State:\\tZ (read %zd errno %d '%s')", sr, e, st); goto reap; }
     snprintf(p, sizeof p, "/proc/%d/cmdline", (int)c);
     int fd = open(p, O_RDONLY);
     if (fd < 0) { fail(n, "open cmdline of zombie: %s", strerror(errno)); goto reap; }
