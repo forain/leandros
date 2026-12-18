@@ -203,6 +203,8 @@ struct Stamp { ino: core::sync::atomic::AtomicU64, v: core::sync::atomic::Atomic
 const MEMO_SLOTS: usize = 64;
 struct MemoTab { slot: [core::sync::atomic::AtomicPtr<Stamp>; MEMO_SLOTS] }
 #[inline] fn memo_idx(ino: u64) -> usize { ((ino ^ (ino >> 17) ^ (ino >> 31)) as usize) & (MEMO_SLOTS - 1) }
+/// Bumped whenever a provider node is retired (any synth mount): a handle opened at the current value knows its node was not retired since.
+static RETIRE_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 #[inline] fn stamp_reset(n: &Node) { if let Some(s) = n.stamp { s.v.store(0, core::sync::atomic::Ordering::Release); } }
 
 /// The shared empty snapshot of a handle that has not read yet (one allocation, ever).
@@ -211,7 +213,7 @@ fn empty_snap() -> Arc<Vec<u8>> {
     E.call_once(|| Arc::new(Vec::new())).clone()
 }
 
-struct Handle { snap: Arc<Vec<u8>>, have: bool, seen: u64, wr: bool, tok: u64, ino: u64, gen: u32 }
+struct Handle { snap: Arc<Vec<u8>>, have: bool, seen: u64, wr: bool, tok: u64, ino: u64, gen: u32, parent: u64, epoch: u64 }
 
 /// Open handles: a slab (no allocation per open once warm). A handle number is `generation << 32 | slot + 1`, so a stale number
 /// never reaches a handle that reused its slot.
@@ -603,11 +605,12 @@ impl Synth {
     /// A provider node vanished but stays interned (its inode number is never reused): bump the generation of it and
     /// of every provider child, so handles taken before the removal stay ESTALE after the node is re-added.
     fn retire_dyn(st: &mut St, ino: u64) {
+        RETIRE_EPOCH.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         let mut stack = alloc::vec![ino];
         while let Some(i) = stack.pop() {
             if let Some(n) = st.nodes.get_mut(&i) {
                 stamp_reset(n);
-                if !n.dead { n.gen += 1; n.dead = true; }
+                if !n.dead { n.gen += 1; n.dead = true; n.opens = st.handles.slots.iter().filter(|e| e.1.as_ref().map_or(false, |h| h.ino == i)).count() as u32; }
                 if let Some(k) = n.kids.as_mut() { k.listing = None; }
                 if let Some(k) = &n.kids { stack.extend(k.dyn_ids.values().copied()); }
             }
@@ -677,7 +680,10 @@ impl Synth {
 
     /// A handle names the node generation it was opened on: ESRCH once the object behind it was retired (the process exited and its
     /// pid may have come back as another one), never the new object's data. Only a handle's first read of a snapshot asks.
-    fn handle_current(&self, ino: u64, hgen: u32) -> R<()> {
+    fn handle_current(&self, ino: u64, hgen: u32, hpar: u64, hep: u64) -> R<()> {
+        // Fast path, no lock: nothing was retired anywhere since the open, and the directory is still stamped current.
+        let ep = core::sync::atomic::Ordering::Acquire;
+        if RETIRE_EPOCH.load(ep) == hep && matches!(self.revalidate_ev(hpar, false), Ok(true)) && RETIRE_EPOCH.load(ep) == hep { return Ok(()); }
         let (parent, dynamic, gen) = { let st = self.st.lock(); let n = st.nodes.get(&ino).ok_or(ESTALE)?; (n.parent, n.dynamic, n.gen) };
         if gen != hgen { return Err(ESRCH); }
         if !dynamic { return Ok(()); }
@@ -917,8 +923,10 @@ impl FileOps for Synth {
         } else if let Kind::AttrTok { store, .. } = &n.spec.kind {
             if wr && store.is_none() { return Err(EACCES); }
         } else if wr { return Err(EACCES); }
-            n.opens += 1;
-            break stm.handles.insert(Handle { snap: empty_snap(), have: false, seen: n.ver, wr, tok, ino: ino.0, gen: n.gen });
+            // `opens` counts the handles of a retired node only (`retire_dyn` counts the ones open at that moment): a handle opened on a
+            // live node whose epoch is still current at release needs no node lookup there. Epoch 0 = opened on a retired node (counted).
+            let epoch = if n.dead { n.opens += 1; 0 } else { RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) };
+            break stm.handles.insert(Handle { snap: empty_snap(), have: false, seen: n.ver, wr, tok, ino: ino.0, gen: n.gen, parent: n.parent, epoch });
         };
         let due = st.dyn_new >= 16;
         drop(st);
@@ -929,8 +937,9 @@ impl FileOps for Synth {
         if fh.0 == 0 { return; }
         let mut st = self.st.lock();
         let Some(h) = st.handles.take(&fh.0) else { return };
+        if h.epoch == RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) { return; }
         let ino = h.ino;
-        let gone = match st.nodes.get_mut(&ino) { Some(n) => { n.opens = n.opens.saturating_sub(1); n.opens == 0 && n.dead } None => false };
+        let gone = match st.nodes.get_mut(&ino) { Some(n) if n.dead => { n.opens = n.opens.saturating_sub(1); n.opens == 0 } _ => false };
         if gone { Self::reap_chain(&mut st, ino); }
     }
     fn flush(&self, _ino: Ino, _fh: Fh) -> R<()> { Ok(()) }
@@ -955,13 +964,14 @@ impl FileOps for Synth {
         // One lock for the common case (snapshot already taken); the snapshot is shared, never cloned.
         let mut tok = 0u64;
         let mut hgen = 0u32;
+        let (mut hpar, mut hep) = (0u64, 0u64);
         let cached = { let st = self.st.lock(); match st.handles.get(&fh.0) {
-            Some(h) => { tok = h.tok; hgen = h.gen; if off == 0 || !h.have { None } else { Some(h.snap.clone()) } },
+            Some(h) => { tok = h.tok; hgen = h.gen; hpar = h.parent; hep = h.epoch; if off == 0 || !h.have { None } else { Some(h.snap.clone()) } },
             None => { drop(st); return self.read_user(ino, off, dst, len) } } };
         let snap = match cached {
             Some(s) => s,
             None => {
-                self.handle_current(ino.0, hgen)?;
+                self.handle_current(ino.0, hgen, hpar, hep)?;
                 let (snap, ver) = self.snapshot(ino.0, cx, tok)?;
                 let snap = Arc::new(snap);
                 let mut st = self.st.lock();
