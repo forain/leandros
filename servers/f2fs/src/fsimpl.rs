@@ -11,7 +11,7 @@ use super::*;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use fscore::{
-    sa, Attr, Cx, DirKind, DirSink, Entry, Errno, Fh, FsFeatures, FsInfo, Gen, Ino, NewNode, OpenFlags,
+    sa, Attr, PostAttrs, Cx, DirKind, DirSink, Entry, Errno, Fh, FsFeatures, FsInfo, Gen, Ino, NewNode, OpenFlags,
     RenameFlags, SetAttr, StatFs, WritePolicy, XattrNs, R, TTL_FOREVER,
 };
 
