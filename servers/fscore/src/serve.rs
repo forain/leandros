@@ -231,6 +231,9 @@ pub struct Serve {
     noperm: bool,
     /// `nodev` mount: device nodes cannot be opened (EACCES).
     pub nodev: core::sync::atomic::AtomicBool,
+    /// FIFO inodes whose node id is >= 2^31 (a FUSE daemon picks any 64-bit id): (ino, gen) -> compact ring id >= 2^31,
+    /// so the open reply's `gen24 << 32 | ino32` key stays unique. Entries live as long as the mount.
+    fifo_ids: Mutex<alloc::collections::BTreeMap<(u64, u64), u32>>,
     /// Record the symlink-resolved path in open files (`/proc/self/fd` shows where a link led, as Linux d_path).
     pub canon: core::sync::atomic::AtomicBool,
     /// Under strict links, still follow a symlink whose target is one plain name of its own directory (`/proc/self` -> `<tgid>`):
@@ -413,7 +416,7 @@ impl Serve {
         let info = fs.info();
         let root = fs.root().0;
         Arc::new(Serve {
-            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
+            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(alloc::collections::BTreeMap::new()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             igen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
@@ -1645,8 +1648,13 @@ impl Serve {
                 if !self.mayl(lc, &node.v, want) { return erv(EACCES); }
                 if kind != S_IFIFO && self.nodev.load(core::sync::atomic::Ordering::Relaxed) { return erv(EACCES); }
                 if kind == S_IFIFO {
-                    if node.ino >> 32 != 0 { return erv(ENXIO); }
-                    return rv(-(FIFO_BASE + (((node.v.attr.gen & 0xff_ffff) as i64) << 32 | node.ino as i64)));
+                    let id = if node.ino < 0x8000_0000 { node.ino as u32 } else {
+                        let mut t = self.fifo_ids.lock();
+                        let next = 0x8000_0000u64 + t.len() as u64;
+                        if next > u32::MAX as u64 && !t.contains_key(&(node.ino, node.v.attr.gen as u64)) { return erv(ENXIO); }
+                        *t.entry((node.ino, node.v.attr.gen as u64)).or_insert(next as u32)
+                    };
+                    return rv(-(FIFO_BASE + (((node.v.attr.gen & 0xff_ffff) as i64) << 32 | id as i64)));
                 }
                 let rd = node.v.attr.rdev;
                 if kind == S_IFCHR && rd as u32 == 0 { return erv(ENXIO); } // whiteout
