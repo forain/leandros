@@ -27,7 +27,8 @@
 //! process that exits without ever owning the name.
 //!
 //! Both modes read the bus address the same way: `$DBUS_SESSION_BUS_ADDRESS`
-//! (the `path=` component), falling back to `unix:path=/run/user/0/bus`.
+//! (the `path=` component), then `$DBUS_SYSTEM_BUS_ADDRESS` / `$DBUS_STARTER_ADDRESS` (the system bus), falling
+//! back to `unix:path=/run/user/0/bus`. `--serve` exits 2 when RequestName is refused (e.g. bus policy).
 //!
 //! Exit code: steps 3-7 (see `main`) each need only *some* reply — a D-Bus
 //! error reply is just as much evidence the wire protocol works as a
@@ -327,6 +328,30 @@ unsafe fn wait_for_reply(fd: i32, expected: u32, buf: &mut [u8]) -> Option<RecvM
     None
 }
 
+/// `wait_for_reply`, but a method call that arrives meanwhile is answered instead of dropped: dbus-daemon
+/// delivers the message that activated us right after the name is granted, possibly before the RequestName reply.
+unsafe fn wait_for_reply_serving(fd: i32, expected: u32, buf: &mut [u8]) -> Option<RecvMsg> {
+    let mut serial: u32 = 500;
+    for _ in 0..16 {
+        match recv_message(fd, buf) {
+            None => return None,
+            Some(m) => {
+                if m.mtype == MSG_SIGNAL { continue; }
+                if m.mtype == MSG_METHOD_CALL {
+                    let dest = m.sender.map(|(s, l)| &buf[s..s + l]);
+                    let mut rbuf = [0u8; 256];
+                    let n = build_reply(&mut rbuf, serial, m.msg_serial, dest);
+                    serial = serial.wrapping_add(1);
+                    let _ = write(fd, rbuf.as_ptr(), n);
+                    continue;
+                }
+                if m.reply_serial == Some(expected) { return Some(m); }
+            }
+        }
+    }
+    None
+}
+
 // ── SASL handshake helpers ──────────────────────────────────────────────────
 
 /// uid -> ASCII-hex of its decimal digits, e.g. uid 0 -> "0" -> "30".
@@ -440,6 +465,15 @@ unsafe fn resolve_bus_path(envp: *const *const u8, out: &mut [u8; 108]) -> usize
             if n > 0 { return n; }
         }
     }
+    // The system bus: a client given DBUS_SYSTEM_BUS_ADDRESS, or a service the dbus-daemon launch helper
+    // activated (its environment is cleared, only DBUS_STARTER_ADDRESS survives).
+    for key in [&b"DBUS_SYSTEM_BUS_ADDRESS"[..], &b"DBUS_STARTER_ADDRESS"[..]] {
+        if let Some(val) = env_lookup(envp, key) {
+            if let Some(n) = find_and_copy_path(val, out) {
+                if n > 0 { return n; }
+            }
+        }
+    }
     out[..DEFAULT_BUS_PATH.len()].copy_from_slice(DEFAULT_BUS_PATH);
     DEFAULT_BUS_PATH.len()
 }
@@ -546,11 +580,23 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
             None => { dbg0(b"dbusprobe: --serve: handshake failed\n\0"); return 1; }
         };
 
+        // Hello first: dbus-daemon refuses every other call from an unregistered connection (busd does not care).
+        {
+            let mut hbuf = [0u8; 512];
+            let n = build_call(&mut hbuf, 1, b"/org/freedesktop/DBus", b"org.freedesktop.DBus", b"Hello",
+                Some(b"org.freedesktop.DBus"), &[], None);
+            let mut hrbuf = [0u8; 4096];
+            if write(fd, hbuf.as_ptr(), n) != n as isize || wait_for_reply(fd, 1, &mut hrbuf).is_none() {
+                dbg0(b"dbusprobe: --serve: Hello failed\n\0");
+                return 1;
+            }
+        }
+
         let mut bodybuf = [0u8; 64];
         let blen = encode_su(&mut bodybuf, name, 0u32);
         let mut msgbuf = [0u8; 512];
         let n = build_call(
-            &mut msgbuf, 1,
+            &mut msgbuf, 2,
             b"/org/freedesktop/DBus", b"org.freedesktop.DBus", b"RequestName",
             Some(b"org.freedesktop.DBus"), &bodybuf[..blen], Some(b"su"),
         );
@@ -560,17 +606,19 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         }
 
         let mut rbuf = [0u8; 4096];
-        match wait_for_reply(fd, 1, &mut rbuf) {
+        match wait_for_reply_serving(fd, 2, &mut rbuf) {
             Some(m) if m.mtype == MSG_METHOD_RETURN => {
                 let p = align_to(m.body_start, 4);
                 let code = read_u32_at(&rbuf, p);
                 dbg_pu(b"dbusprobe: SERVING: %s reply=%u\n\0", name_ptr, code);
+                if code != 1 && code != 4 { exit(2); }  // not the owner (queued / exists): nothing to serve
             }
             Some(m) => {
                 match m.error_name {
                     Some((s, _)) => dbg_pp(b"dbusprobe: SERVING: %s reply=ERR:%s\n\0", name_ptr, rbuf.as_ptr().add(s)),
                     None => dbg_p(b"dbusprobe: SERVING: %s reply=ERR:unknown\n\0", name_ptr),
                 }
+                exit(2);  // RequestName refused (e.g. AccessDenied by the bus policy)
             }
             None => dbg_p(b"dbusprobe: SERVING: %s reply=TIMEOUT\n\0", name_ptr),
         }

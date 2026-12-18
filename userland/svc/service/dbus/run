@@ -1,0 +1,21 @@
+#!/bin/sh
+# The system message bus (Alpine dbus-daemon, ports/alpine/world), supervised by runit.
+# Socket /run/dbus/system_bus_socket; the daemon drops to `messagebus`, applies /usr/share/dbus-1/system.d policy
+# and starts system services as their `User=` through the setuid dbus-daemon-launch-helper.
+# Opt-out: kernel command line `dbus=0`, or a /etc/service/dbus/down file.
+exec 2>&1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if grep -qw 'dbus=0' /proc/cmdline; then
+    sv once .
+    exit 0
+fi
+if [ ! -x /usr/bin/dbus-daemon ]; then
+    echo "svc: dbus: /usr/bin/dbus-daemon is not installed, staying down"
+    sv once .
+    exit 0
+fi
+mkdir -p /run/dbus /var/lib/dbus
+[ -s /etc/machine-id ] || dbus-uuidgen --ensure=/etc/machine-id
+[ -s /var/lib/dbus/machine-id ] || cp /etc/machine-id /var/lib/dbus/machine-id
+rm -f /run/dbus/system_bus_socket /run/dbus/pid
+exec dbus-daemon --system --nofork --nopidfile

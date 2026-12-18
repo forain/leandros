@@ -12,6 +12,9 @@
 //! challenge. A challenge would need polkit-agent-helper-1 to verify a
 //! password, and LeandrOS does not ship one. So no caller is ever granted
 //! more than its uid already has.
+//!
+//! On the system bus (lane fp-bus) the caller is usually a `system-bus-name`; its uid comes from the
+//! broker. fprintd's verify/enroll actions are granted to any local uid, see `authorize`.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -51,6 +54,28 @@ fn subject_uid(subject: &Subject) -> Option<u32> {
         // SAFETY: plain libc getter.
         "unix-session" => Some(unsafe { libc::getuid() }),
         _ => None,
+    }
+}
+
+/// The uid of a `system-bus-name` subject (fprintd and most system services name their caller this way),
+/// asked of the bus itself: the broker's answer comes from the socket credentials, not from the caller.
+async fn bus_name_uid(conn: &zbus::Connection, subject: &Subject) -> Option<u32> {
+    if subject.0 != "system-bus-name" {
+        return None;
+    }
+    let name: String = subject.1.get("name").and_then(|v| String::try_from(v.clone()).ok())?;
+    let name = zbus::names::BusName::try_from(name).ok()?;
+    zbus::fdo::DBusProxy::new(conn).await.ok()?.get_connection_unix_user(name).await.ok()
+}
+
+/// Static rule table. polkit always authorizes root. fprintd's actions (its own upstream defaults): verifying
+/// and enrolling are open to any local caller (fprintd itself requires `setusername` before it acts on
+/// another user's prints), `setusername` is root-only. Everything else: root only.
+fn authorize(action_id: &str, uid: Option<u32>) -> bool {
+    match (action_id, uid) {
+        (_, Some(0)) => true,
+        ("net.reactivated.fprint.device.verify" | "net.reactivated.fprint.device.enroll", Some(_)) => true,
+        _ => false,
     }
 }
 
@@ -98,16 +123,20 @@ impl Authority {
             .retain(|a| !(a.1 == object_path && a.2 == sender));
     }
 
-    fn check_authorization(
+    async fn check_authorization(
         &self,
+        #[zbus(connection)] conn: &zbus::Connection,
         subject: Subject,
         action_id: String,
         _details: HashMap<String, String>,
         _flags: u32,
         _cancellation_id: String,
     ) -> (bool, bool, HashMap<String, String>) {
-        let uid = subject_uid(&subject);
-        let authorized = uid == Some(0);
+        let uid = match subject_uid(&subject) {
+            Some(u) => Some(u),
+            None => bus_name_uid(conn, &subject).await,
+        };
+        let authorized = authorize(&action_id, uid);
         log(format_args!(
             "CheckAuthorization {action_id} subject={} uid={uid:?} -> {}",
             subject.0,
@@ -156,4 +185,29 @@ pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus:
         .name(NAME)?
         .build()
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::authorize;
+
+    #[test]
+    fn root_is_always_authorized() {
+        assert!(authorize("net.reactivated.fprint.device.setusername", Some(0)));
+        assert!(authorize("org.example.anything", Some(0)));
+    }
+
+    #[test]
+    fn fprint_verify_and_enroll_open_to_local_users() {
+        assert!(authorize("net.reactivated.fprint.device.verify", Some(1000)));
+        assert!(authorize("net.reactivated.fprint.device.enroll", Some(1000)));
+    }
+
+    #[test]
+    fn everything_else_is_root_only_or_unknown_caller_denied() {
+        assert!(!authorize("net.reactivated.fprint.device.setusername", Some(1000)));
+        assert!(!authorize("org.freedesktop.login1.reboot", Some(1000)));
+        assert!(!authorize("net.reactivated.fprint.device.verify", None));
+        assert!(!authorize("org.example.anything", None));
+    }
 }

@@ -661,6 +661,9 @@ def main():
         b"leandro:x:1000:1000:leandro:/home/leandro:/bin/brush\n"
         b"sshd:x:22:22:sshd privsep:/var/empty:/sbin/nologin\n"
         b"nobody:x:65534:65534:nobody:/:/bin/false\n"
+        # The system bus (dbus-daemon drops to this user; the launch helper is root:messagebus). Alpine's dbus
+        # pre-install would create it with adduser; mkfs does not run maintainer scripts.
+        b"messagebus:x:106:106:messagebus:/dev/null:/sbin/nologin\n"
     )
     etc_files.append(("passwd", passwd_bytes, 0o100644))
     # Subordinate id ranges for containers, read by newuidmap/newgidmap
@@ -713,6 +716,7 @@ def main():
         b"leandro:x:1000:\n"
         b"nobody:x:65534:\n"
         b"nogroup:x:65533:\n"
+        b"messagebus:x:106:\n"
     ), 0o100644))
 
     # /etc/shadow — /bin/login's only source of password hashes. Salts are
@@ -728,6 +732,7 @@ def main():
         # useradd/pwconv: PAM's unix_chkpwd says "no such user" for an account without one.
         "cosmic-greeter:!:20000:0:99999:7:::\n"
         "nobody:!:20000:0:99999:7:::\n"
+        "messagebus:!:20000:0:99999:7:::\n"
     )
     etc_files.append(("shadow", shadow_lines.encode('ascii'), 0o100600))
 
@@ -1876,6 +1881,16 @@ def main():
                 else:
                     m4_share_files.append(("/etc/service/" + _svc, _fn, os.path.join(_sd, _fn)))
 
+    # System bus (lane fp-bus, ports/dbus/system-pkg): activation services + policy for the self-test names and the
+    # leandros-sysbus PolicyKit1 facade, and the guest self-test script (runtests suite `sysbus`).
+    _sb_root = "ports/dbus/system-pkg"
+    if os.path.isdir(_sb_root):
+        for _sub, _dest in (("system-services", "/usr/share/dbus-1/system-services"), ("system.d", "/usr/share/dbus-1/system.d")):
+            m4_share_dirs.update(("/usr/share/dbus-1", _dest))
+            for _fn in sorted(os.listdir(os.path.join(_sb_root, _sub))):
+                m4_share_files.append((_dest, _fn, os.path.join(_sb_root, _sub, _fn)))
+        m5_exec_files.append(("/bin", "systembus-test", os.path.join(_sb_root, "systembus-test")))
+
     # espctl: the EFI system partition from the running system (userland/
     # espctl): kernel slots in limine.conf for remote kernel updates, and the
     # once-per-boot hook init runs (one-shot trial kernels, key import).
@@ -2817,6 +2832,16 @@ def main():
             if e["path"] == "/usr/share/dbus-1/services/org.a11y.Bus.service" and e["kind"] == "file":
                 e["host"] = _a11y
                 e["size"] = os.path.getsize(_a11y)
+    # Alpine's dbus package (the system bus, lane fp-bus) also ships a dbus-run-session and a session.conf; the
+    # session bus is busd's (ports/dbus/session-pkg, staged by ports/busd/build.sh), so ours must be the only ones.
+    # (Not dropped: the apk-shadow step above would then keep the staged copy out of the image; the package keeps
+    # owning the path and the file's bytes are ours, like org.a11y.Bus.service below.)
+    _sp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "dbus", "session-pkg")
+    for e in _ap_entries:
+        for _p, _f in (("/usr/bin/dbus-run-session", "dbus-run-session"), ("/usr/share/dbus-1/session.conf", "session.conf")):
+            if e["path"] == _p and e["kind"] == "file" and os.path.isfile(os.path.join(_sp, _f)):
+                e["host"] = os.path.join(_sp, _f)
+                e["size"] = os.path.getsize(e["host"])
     # Alpine gives newuidmap/newgidmap file capabilities (security.capability xattr), which the image does not
     # carry; setuid root is the equivalent until file caps exist (see podtrace-findings).
     for e in _ap_entries:
@@ -3106,6 +3131,12 @@ def main():
     GID_NETDEV = 108
     dir_owner[_path_to_ino["/etc/leandros/network"]] = (0o040770, 0, GID_NETDEV)
     m4_tree_files_by_ino = {}
+    # The system bus's setuid launch helper is root:messagebus 04750 in Alpine's package (only the bus user, after
+    # dropping privileges, may run it). alpine_files carries no owner, so it is packed here with its group.
+    for _e in [e for e in alpine_files if e[:2] == ("/usr/libexec", "dbus-daemon-launch-helper")]:
+        alpine_files.remove(_e)
+        m4_tree_files_by_ino.setdefault(_path_to_ino["/usr/libexec"], []).append(
+            (_e[1], _e[2], 0o104750, (0, 106)))
     for _slot in ("profiles.a", "profiles.b"):
         m4_tree_files_by_ino.setdefault(_path_to_ino["/etc/leandros/network"], []).append(
             (_slot, b"", 0o100660, (0, GID_NETDEV)))

@@ -88,6 +88,7 @@ Options:
                              udppeer  host:udppeertest.py alone (udptest peer vs a raw-frame host peer on a 2nd NIC)
                              v6inject host:v6injecttest.py alone (host-injected RA MTU option + DAD claims on a 2nd NIC)
                              svc      runit service tree: sshd under runsvdir restarts within 6 s of SIGKILL, a crash-looping service is rate-limited
+                             sysbus   system D-Bus (dbus-daemon under runit): dbus-send round-trips, activation as a non-root user, policy denials
                              ssh      host:sshsmoke.py (the guest sshd from the host's ssh client)
                              sshfull  host:sshsmoke.py --full (keys, sftp/scp, git over ssh/https)
                              straysweep host:straysweeptest.py (greetd exit spares detached ssh jobs, own boot)
@@ -257,6 +258,11 @@ SVC_CHECK = (
     "test $__f = 0"
 )
 
+# lane fp-bus: the system D-Bus (Alpine dbus-daemon under runit, /run/dbus/system_bus_socket): dbus-send round-trips,
+# activation of a service as a non-root user through the setuid launch helper, and the policy denials.
+# The checks live in the image (/bin/systembus-test, ports/dbus/system-pkg/systembus-test).
+SYSBUS_CHECK = "/bin/sh /bin/systembus-test"
+
 SYSFS_CHECK = (
     "__f=0; "
     "t() { eval \"$2\" >/dev/null 2>&1 && echo \"sysfs: $1: PASS\" || { echo \"sysfs: $1: FAIL\"; __f=1; }; }; "
@@ -425,6 +431,7 @@ PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
 SUITES = {
     "ffreq": [FFREQ_CHECK],
     "svc": [SVC_CHECK],
+    "sysbus": [SYSBUS_CHECK],
     "e2fs": [E2FS_CHECK],
     "memtest5": ["/bin/memtest"] * 5,
     "memtest25": ["/bin/memtest"] * 25,
