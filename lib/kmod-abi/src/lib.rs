@@ -584,6 +584,7 @@ pub mod sys {
         pub fn kapi_hwmon_unregister(owner: super::KmodId, id: u32) -> i32;
         pub fn kapi_thermal_update(id: u32);
         pub fn kapi_thermal_trips_changed(id: u32);
+        pub fn kapi_amd_smn_read(node: u32, addr: u32, out: *mut u32) -> i32;
         pub fn kapi_drm_register(owner: super::KmodId, ops: *const u8, ctx: usize) -> i32;
         pub fn kapi_kms_register(owner: super::KmodId, kind: u32, ops: *const u8, ctx: usize) -> i32;
         pub fn kapi_kms_set_internal_panel(v: bool);

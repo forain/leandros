@@ -129,6 +129,7 @@ dependencies = [
  "evdev-server",
  "hevcparse",
  "ipc",
+ "kmod-abi",
  "leandros-lib",
  "mm",
  "netctl-abi",
@@ -469,6 +470,17 @@ dependencies = [
  "kmod-rt",
  "leandros-lib",
  "netctl-abi",
+ "spin",
+]
+
+[[package]]
+name = "kmod-k10temp"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
  "spin",
 ]
 

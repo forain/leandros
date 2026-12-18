@@ -45,6 +45,8 @@ drv-virtio-keyboard = []
 # Kconfig-gated NIC drivers (CONFIG_FOO -> kernel feature drv-foo -> drivers/foo).
 # Off: the module is replaced by a small stub under src/stubs/ or compiled out.
 e1000e = []
+# CONFIG_SENSORS_K10TEMP=y (kernel feature drv-sensors-k10temp): AMD Zen hwmon provider, drivers/src/hwmon/k10temp.rs.
+k10temp = []
 r8169 = []
 ena = []
 macb = []
@@ -67,6 +69,7 @@ hevcparse = { path = "../lib/hevcparse", optional = true }
 leandros-lib = { path = "../lib" }
 ipc = { path = "../ipc" }
 mm = { path = "../mm" }
+kmod-abi = { path = "../lib/kmod-abi" }
 boot = { path = "../boot" }
 evdev-server = { path = "../servers/evdev" }
 # For `vt::active()` only: DRM master is scoped to the VT it was granted on, so

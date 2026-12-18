@@ -336,3 +336,23 @@ pub mod v3d {
     pub fn bo_fence(h: u32, open_id: u32, f: u64) { crate::drm_device_interface::v3d_bo_fence(h, open_id, f) }
     pub fn queue_wait(deadline: u64) -> bool { crate::drm_device_interface::v3d_queue_wait(deadline) }
 }
+
+/// Read-only AMD SMN register read (k10temp); `None` when the platform has no AMD root complex or the address is not allowed.
+#[cfg(target_arch = "x86_64")]
+pub fn smn_read(node: u32, addr: u32) -> Option<u32> { crate::amd_smn::read(node, addr) }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn smn_read(_node: u32, _addr: u32) -> Option<u32> { None }
+
+/// Thermal / hwmon provider registration, forwarded to the kernel's thermal seam (the module build calls kapi directly).
+pub mod thermal {
+    use kmod_abi::thermal::KHwmonOps;
+    extern "C" {
+        fn kapi_hwmon_register(owner: kmod_abi::KmodId, ops: *const u8, size: usize) -> i32;
+        fn kapi_hwmon_unregister(owner: kmod_abi::KmodId, id: u32) -> i32;
+    }
+    /// The chip's id, or -errno (-19 until the thermal core is up).
+    pub fn hwmon_register(ops: &KHwmonOps) -> i32 {
+        unsafe { kapi_hwmon_register(kmod_abi::KmodId(0), ops as *const _ as *const u8, core::mem::size_of::<KHwmonOps>()) }
+    }
+    pub fn hwmon_unregister(id: u32) -> i32 { unsafe { kapi_hwmon_unregister(kmod_abi::KmodId(0), id) } }
+}
