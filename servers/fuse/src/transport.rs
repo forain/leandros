@@ -10,6 +10,8 @@ pub struct InitInfo {
     pub minor: u32,
     /// Offered flags the server accepted.
     pub flags: u32,
+    /// Offered flags2 bits the server accepted (only with INIT_EXT).
+    pub flags2: u32,
     pub max_write: u32,
     pub max_pages: u32,
     pub time_gran: u32,

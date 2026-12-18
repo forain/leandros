@@ -45,6 +45,22 @@ unsafe fn check(b: *const u8, n: usize, seed: u8) -> bool {
 }
 unsafe fn zeros(b: *const u8, n: usize) -> bool { for i in 0..n { if *b.add(i) != 0 { return false; } } true }
 
+/// `Cached:` of /proc/meminfo in kB, or -1.
+unsafe fn cached_kb() -> isize {
+    let fd = open(b"/proc/meminfo\0".as_ptr(), O_RDONLY, 0);
+    if fd < 0 { return -1; }
+    let mut b = [0u8; 2048];
+    let n = read(fd, b.as_mut_ptr(), b.len());
+    close(fd);
+    if n <= 0 { return -1; }
+    let b = &b[..n as usize];
+    let key = b"Cached:";
+    let Some(i) = b.windows(key.len()).position(|w| w == key) else { return -1 };
+    let mut v = 0isize;
+    for &c in &b[i + key.len()..] { if c.is_ascii_digit() { v = v * 10 + (c - b'0') as isize; } else if v > 0 { break; } }
+    v
+}
+
 pub unsafe fn odirect(dir: &[u8]) -> i32 {
     let mut pb = [0u8; 256];
     let p = path(&mut pb, dir, b"odirect", None);
@@ -163,6 +179,32 @@ pub unsafe fn odirect(dir: &[u8]) -> i32 {
     let mut sx = [0u32; 64];
     let rc = syscall5(nr::STATX, AT_FDCWD, p as usize, 0, 0x2000 | 0x7ff, sx.as_mut_ptr() as usize);
     if rc != 0 || sx[0] & 0x2000 == 0 || sx[38] == 0 || sx[39] == 0 || sx[38] & (sx[38] - 1) != 0 { ok &= fail(b"statx dioalign", rc); }
+    // The device's logical block size bounds it from below (512 on virtio/NVMe here; 4096 devices report 4096).
+    if rc == 0 && (sx[38] < 512 || sx[39] < 512 || sx[38] > 4096 || sx[39] > 4096) { ok &= fail(b"statx dioalign range", sx[38] as isize); }
+    // tmpfs and other non-block filesystems report no direct-I/O alignment (mask bit clear, or zeros).
+    {
+        let mut tx = [0u32; 64];
+        let tp = b"/dev/shm\0".as_ptr();
+        let rc = syscall5(nr::STATX, AT_FDCWD, tp as usize, 0, 0x2000 | 0x7ff, tx.as_mut_ptr() as usize);
+        if rc == 0 && tx[0] & 0x2000 != 0 && (tx[38] != 0 || tx[39] != 0) { ok &= fail(b"statx dioalign tmpfs not zero", tx[38] as isize); }
+    }
+    // A direct read neither hits nor populates the page cache: /proc/meminfo Cached stays put while a
+    // 1 MiB direct read of a file the buffered path never touched runs.
+    {
+        let cfd = open(p, O_RDWR | O_TRUNC | O_DIRECT, 0o644);
+        let n = pwrite(cfd, w, big, 0);
+        fsync(cfd);
+        close(cfd);
+        if n != big as isize { ok &= fail(b"pcache fill write", n); }
+        let rfd = open(p, O_RDONLY | O_DIRECT, 0);
+        let c0 = cached_kb();
+        let n = pread(rfd, r, big, 0);
+        let c1 = cached_kb();
+        close(rfd);
+        if n != big as isize { ok &= fail(b"pcache direct read", n); }
+        // buffered would add ~1024 kB; allow noise from the rest of the system.
+        if c0 >= 0 && c1 >= 0 && c1 - c0 >= 512 { ok &= fail(b"direct read raised Cached", c1 - c0); }
+    }
 
     // 11b. fcntl F_SETFL toggles O_DIRECT on the open description (GNU dd clears it before its
     // last short block): F_GETFL reports it, and the I/O rule follows it, both ways.

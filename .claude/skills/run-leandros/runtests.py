@@ -23,10 +23,11 @@ Options:
                              pcibridge host:pcibridgetest.py alone (root port -> PCI bridge -> virtio-rng, own boot)
                              mcfgseg  host:mcfgsegtest.py alone (x86_64 pxb-pcie expander: MCFG records logged, rng on bus 0x41 enumerated)
                              usbisoch host:usbisochtest.py alone (xHCI isoch OUT: 2 s 1 kHz sine to usb-audio, WAV checked)
+                             blkbatch host:blkbatchtest.py alone (ktest=blkbatch: merged + batched writes on a scratch NVMe, verified)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
-                             blkflush host:blkflushtest.py (virtio-blk cache=writeback + nvme VWC=1: F_FLUSH / Flush+FUA used, fsync claim survives a SIGKILL x3)
+                             blkflush host:blkflushtest.py + usbflushtest.py (usb-storage FUA/fsync; virtio-blk cache=writeback + nvme VWC=1: F_FLUSH / Flush+FUA used, fsync claim survives a SIGKILL x3)
                              blkpgreg host:blkpgregtest.py alone (runtime GPT + BLKRRPART/BLKPG: new partition mounts, EBUSY, delete -> ENXIO)
                              xfsro    host:xfsrotest.py alone (XFS read-only server, gate G1: factory images xs/xr/xsp mounted ro, tree vs the Linux oracle manifest, write fence)
                              xfsrecov host:xfsrecov.py alone (XFS ro mount of DIRTY logs: in-memory replay, tree vs the Linux-recovered oracle, image hashes unchanged, write fence)
@@ -413,7 +414,11 @@ SPLIT_PARTS = [
     ("host:f2fsckpttest.py", [
         ("host:f2fsckpttest.py --count-only", 0.12),
         ("host:f2fsckpttest.py --cut-mode plain", 0.46),
-        ("host:f2fsckpttest.py --cut-mode cfg", 0.46)]),
+        ("host:f2fsckpttest.py --cut-mode cfg", 0.46),
+        ("host:f2fsckpttest.py --cpfsync", 0.2),
+        ("host:f2fsckpttest.py --cpfsync --cpfail 1", 0.1),
+        ("host:f2fsckpttest.py --cpfsync --cpfail 2", 0.1),
+        ("host:f2fsckpttest.py --rfnid", 0.03)]),
 ]
 PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
 
@@ -582,7 +587,7 @@ SUITES = {
                 "host:f2fsnidtest.py",
                 # Unknown-outcome checkpoint commit: acked fsyncs survive (own boot, stops this VM).
                 "host:f2fscommittest.py",
-                "host:blkflushtest.py", "host:blkflushtest.py --dev nvme",
+                "host:blkflushtest.py", "host:blkflushtest.py --dev nvme", "host:usbflushtest.py",
                 # Atomic small writes: checkpoints per write (plain 1, cosmic-config 2) and power cuts
                 # between fsync / rename / dir fsync (lane f2fsckpt3; own boots, stops this VM).
                 *PARTS["host:f2fsckpttest.py"], "host:f2fsfulltest.py",
@@ -746,6 +751,7 @@ SUITES = {
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
     "nvmeq": ["host:nvmeqtest.py"],
+    "blkbatch": ["host:blkbatchtest.py"],  # lane blkbatch: ktest=blkbatch (merged/batched writes on a scratch NVMe)
     "blkzc": ["host:blkzctest.py"],
     "pinmem": ["host:pinmemtest.py"],  # lane blkzc: ktest=kvmmem (pin_user_page/unpin, eager VMA pins survive unmap)
     "pinrace": ["host:pinracetest.py"],  # lane prefarr2: ktest=pinrace, pin/unpin vs sharers() (array mode)
@@ -781,7 +787,7 @@ SUITES = {
     "f2fsnid": ["host:f2fsnidtest.py"],
     "f2fsatomic": ["host:f2fsatomictest.py"],  # probe stall while f2fs atomic commits run (own boot, ~4 min)
     "f2fscommit": ["host:f2fscommittest.py"],
-    "blkflush": ["host:blkflushtest.py", "host:blkflushtest.py --dev nvme"],
+    "blkflush": ["host:blkflushtest.py", "host:blkflushtest.py --dev nvme", "host:usbflushtest.py"],
     "f2fsckpt": PARTS["host:f2fsckpttest.py"],
     "trialwatch": PARTS["host:trialwatchtest.py"],
     "f2fsgc": ["host:f2fsgctest.py"],
@@ -817,6 +823,7 @@ SUITES = {
     "evclock": ["host:evclocktest.py"],
     "f2fscp": ["host:f2fscptest.py"],
     "f2fscrash": ["host:f2fscrashtest.py"],
+    "f2fsogen": ["host:f2fsogentest.py"],  # f2fs open must not return a nid-reused file (opendelay_us knob)
     "f2fsrfdrop": ["host:f2fsrfdroptest.py"],  # LRF1 data CRC: dropped data blocks (rfdrop hook), seal, overflow
     "f2fsscan": ["host:f2fsscantest.py"],  # lane f2fsscan: fsync roll-forward scan classifies by segment type (dentry bytes vs node footer, fallocate dnodes)
     "f2fscrashlx": ["host:f2fscrashtest.py --linux --iters 6"],  # needs the box (F2FSINTEROP_LOCK); opt-in, not in regress
@@ -971,7 +978,7 @@ SUITES = {
     "uvc": ["/bin/camtest --probe", "/bin/camtest 8"],
     # Synthetic sysfs: /sys/class/{drm,input} and the /sys/dev/char node
     # identity libdrm/udev consumers read (lane sysfs).
-    "sysfs": [SYSFS_CHECK, "/bin/mnttest sysfsbind"],
+    "sysfs": [SYSFS_CHECK, "/bin/mnttest sysfsbind", "/bin/mnttest sysfspoll", "/bin/mnttest sysfsmodparam"],
     "systree": [SYSTREE_CHECK, "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug"],
     "syncfile": [SYNCFILE_CHECK],
     "cfgwrite": [CFGWRITE_CHECK],
@@ -1580,6 +1587,41 @@ def make_shard_tree(dest):
             os.symlink(src, dst)
 
 
+def clean_out_dir(out):
+    """Drop a previous run's results so a stale results.txt/fail evidence never sits next to a new verdict.
+    Touches only the named entries directly inside out."""
+    import glob
+    import shutil
+    ap = os.path.abspath(out) if out else ""
+    if not ap or ap == "/" or os.path.dirname(ap) == ap:
+        raise SystemExit(f"runtests: refusing to clean out dir {out!r}")
+    for n in ("results.txt", "summary.json"):
+        try:
+            os.unlink(os.path.join(ap, n))
+        except OSError:
+            pass
+    shutil.rmtree(os.path.join(ap, "fail"), ignore_errors=True)
+    for d in glob.glob(os.path.join(glob.escape(ap), "s[0-9]*")):
+        if os.path.isdir(d) and not os.path.islink(d):
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def merge_shard_results(out, tag, nshards):
+    import glob
+    """One current top-level results.txt: every shard's results.txt in shard order under a '## shard j' header."""
+    with open(os.path.join(out, "results.txt"), "w") as f:
+        for j in range(nshards):
+            f.write(f"## shard {j}\n")
+            sd = os.path.join(out, f"s{j}", f"tests-{tag}")
+            for rp in [os.path.join(sd, "results.txt")] + sorted(glob.glob(os.path.join(glob.escape(sd), "run-*", "results.txt"))):
+                try:
+                    with open(rp) as r:
+                        t = r.read()
+                except OSError:
+                    continue
+                f.write(t if t.endswith("\n") or not t else t + "\n")
+
+
 def run_sharded(arch, tag, cmds, k, gpu, mode, base_timeout, cmdline, keep, repeat, out):
     import shutil
     import threading
@@ -1659,6 +1701,7 @@ def run_sharded(arch, tag, cmds, k, gpu, mode, base_timeout, cmdline, keep, repe
                 print(f"=== {c}: RC=? [not-run, 0.0s] fails=? rc-only", flush=True)  # a shard that died mid-list
                 all_ok = False
     record_durations(arch, allrows)
+    merge_shard_results(out, tag, len(bins))
     summary = {"arch": arch, "gpu": gpu, "shards": k, "runs": [{"cmd": c, "rows": r} for c, r in rows_by_cmd.items()]}
     with open(os.path.join(out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
@@ -1828,6 +1871,8 @@ def main(argv):
         cmdline = "drm.vrrsim=1"
     if "drmfmts" in suites and cmdline is None:
         cmdline = "drm.testfmts=1"
+    if "sysfs" in suites and "sysfs.test" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "sysfs.test=1") if x)
     if "cdev" in suites and cmdline is None:
         cmdline = "cdev.selftest=1"
     if "i915fake" in suites and cmdline is None:
@@ -1864,12 +1909,22 @@ def main(argv):
     if "ksync.atomic_sleep" not in (cmdline or "") and os.environ.get("LEANDROS_ATOMIC_SLEEP", "strict") != "warn":
         cmdline = " ".join(x for x in (cmdline, "ksync.atomic_sleep=strict") if x)
 
+    # virglsessiontest boots its own desktop-session VMs and strips nvrm.desktop=0 from this line (the
+    # drmsmoke-only knob above must not turn the graphical login off for them).
+    if cmdline is not None:
+        os.environ["LEANDROS_RUN_CMDLINE"] = cmdline
+
     scale = driver.wait_scale(arch, mode)
     accel = driver.accel_kind(arch, mode)
     timeout = base_timeout * scale
     out = os.path.join(os.environ.get("FFSESSION_OUT", "/tmp/ffsession"), f"tests-{tag}")
     os.makedirs(out, exist_ok=True)
+    clean_out_dir(out)
     _OWN_OUT[0] = out
+    # mm.refaudit=1 gate (lane prefarflip): the last command of every guest-booted run recounts PTE references against
+    # the dense refcounts; "under"/"owner_missing" must be 0 and the array must be on (a leak or a missed inc fails the run).
+    if "mm.refaudit=1" in (cmdline or "") and not (shards > 1 and len(cmds) > 1) and not all(self_boots(c) for c in cmds):
+        cmds = cmds + ["/bin/sh -c 'grep -E \"^refaudit array [01] under 0 owner_missing 0 \" /proc/lockstat'"]
     if shards > 1 and len(cmds) > 1:
         print(f"runtests: arch={arch} accel={accel} gpu={gpu} scale={scale} "
               f"timeout={timeout:.0f}s repeat={repeat} shards={shards} out={out}", flush=True)

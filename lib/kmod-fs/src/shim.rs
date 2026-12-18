@@ -131,6 +131,9 @@ extern "C" fn t_remote_access(sb: usize, ino: u64, mask: u32, cx: *const Cx) -> 
 extern "C" fn t_read_file(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8, len: usize, cx: *const Cx) -> i64 {
     match fs(sb).read_file(Ino(ino), Fh(fh), off, dst, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
 }
+extern "C" fn t_read_fault(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8, len: usize, cx: *const Cx) -> i64 {
+    match fs(sb).read_fault(Ino(ino), Fh(fh), off, dst, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
+}
 extern "C" fn t_write_file(sb: usize, ino: u64, fh: u64, off: u64, src: *const u8, len: usize, cx: *const Cx) -> i64 {
     match fs(sb).write_file(Ino(ino), Fh(fh), off, src, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
 }
@@ -144,6 +147,30 @@ extern "C" fn t_create_open(sb: usize, dir: u64, name: *const u8, nlen: usize, m
         *ret = match o { Some((h, f)) => KCreateOpen { fh: h.0, open_flags: f.0, has_open: 1 }, None => KCreateOpen::default() };
     })
 }
+extern "C" fn t_setattr_fh(sb: usize, ino: u64, fh: u64, sa: *const SetAttr, cx: *const Cx, out: *mut Attr) -> i32 {
+    rv(fs(sb).setattr_fh(Ino(ino), Fh(fh), unsafe { &*sa }, unsafe { &*cx }), |a| unsafe { *out = a })
+}
+extern "C" fn t_getattr_fh(sb: usize, ino: u64, fh: u64, out: *mut Attr, ttl: *mut u64) -> i32 {
+    rv(fs(sb).getattr_fh(Ino(ino), Fh(fh)), |(a, t)| unsafe { *out = a; *ttl = t })
+}
+extern "C" fn t_copy_file_range(sb: usize, s: u64, sfh: u64, so: u64, d: u64, dfh: u64, doff: u64, len: u64, cx: *const Cx) -> i64 {
+    match fs(sb).copy_file_range(Ino(s), Fh(sfh), so, Ino(d), Fh(dfh), doff, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
+}
+extern "C" fn t_map_target(sb: usize, ino: u64, fh: u64, shared: u32, out: *mut KRealTarget) -> i32 {
+    match fs(sb).map_target(Ino(ino), Fh(fh), shared != 0) {
+        Ok(Some(stack::RealTarget::Ino { port, sb, ino })) => {
+            // Size handshake: write only the caller's declared size.
+            let n = unsafe { (*out).size } as usize;
+            let n = if n == 0 { core::mem::size_of::<KRealTarget>() } else { n.min(core::mem::size_of::<KRealTarget>()) };
+            let full = KRealTarget { size: n as u32, kind: KRT_INO, port, sb: sb.0, ino };
+            unsafe { core::ptr::copy_nonoverlapping(&full as *const _ as *const u8, out as *mut u8, n); }
+            0
+        }
+        Ok(None) => 1,
+        Err(e) => -e.0,
+    }
+}
+extern "C" fn t_poll_seq(sb: usize) -> u64 { fs(sb).poll_seq() }
 extern "C" fn t_poll(sb: usize, ino: u64, fh: u64, ev: u32) -> i64 { match fs(sb).poll(Ino(ino), Fh(fh), ev) { Ok(m) => m as i64, Err(e) => -(e.0 as i64) } }
 extern "C" fn t_ioctl(sb: usize, ino: u64, fh: u64, cmd: u32, a: *mut KIoctlArg) -> i64 {
     let k = unsafe { &mut *a };
@@ -196,6 +223,8 @@ pub static OPS: KFsOps = KFsOps {
     create_open: Some(t_create_open), poll: Some(t_poll), ioctl: Some(t_ioctl), seek_data_hole: Some(t_seek_data_hole),
     read_direct: Some(t_read_direct), write_direct: Some(t_write_direct), writepages: Some(t_writepages),
     getattr_ttl: Some(t_getattr_ttl), lookup2: Some(t_lookup2), serve_bound: Some(t_serve_bound),
+    setattr_fh: Some(t_setattr_fh), getattr_fh: Some(t_getattr_fh), copy_file_range: Some(t_copy_file_range), poll_seq: Some(t_poll_seq),
+    map_target: Some(t_map_target), read_fault: Some(t_read_fault),
     ..KFsOps::EMPTY
 };
 

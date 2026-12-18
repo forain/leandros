@@ -6,7 +6,7 @@
 //! the fixed virtio-style naming the SD driver already mirrors (the card is
 //! index 1, i.e. `vdb` — see `sdhci::init`).
 
-pub use crate::sdhci::{device_count, flush, has_f2fs, info, init, read_only};
+pub use crate::sdhci::{device_count, has_f2fs, info, init, read_only};
 
 const SD_BLOCK: usize = 4096;
 /// SD I/O lights the Pi 5 ACT LED (DTB `led-act` trigger `mmc0`).
@@ -19,25 +19,29 @@ fn act() {
 /// `blkdev` (counted on success, 512-byte sectors).
 static IO_STATS: crate::iostats::IoStats<8> = crate::iostats::IoStats::new();
 #[inline]
-fn counted(dev_idx: usize, write: bool, bytes: usize, ok: bool) -> bool {
-    if ok { IO_STATS.account(dev_idx, write, bytes); }
-    ok
+fn counted(dev_idx: usize, write: bool, bytes: usize, f: impl FnOnce() -> bool) -> bool {
+    let k = if write { crate::iostats::Kind::Write } else { crate::iostats::Kind::Read };
+    IO_STATS.timed(dev_idx, k, bytes, f)
+}
+/// Commit the card's write cache, counted as a flush.
+pub fn flush(dev_idx: usize) -> bool {
+    IO_STATS.timed(dev_idx, crate::iostats::Kind::Flush, 0, || crate::sdhci::flush(dev_idx))
 }
 pub fn read_block(dev_idx: usize, blk: u64, buf: &mut [u8; SD_BLOCK]) -> bool {
     act();
-    counted(dev_idx, false, SD_BLOCK, crate::sdhci::read_block(dev_idx, blk, buf))
+    counted(dev_idx, false, SD_BLOCK, || crate::sdhci::read_block(dev_idx, blk, buf))
 }
 pub fn read_blocks(dev_idx: usize, blk: u64, buf: &mut [u8]) -> bool {
     act();
     let n = buf.len();
-    counted(dev_idx, false, n, crate::sdhci::read_blocks(dev_idx, blk, buf))
+    counted(dev_idx, false, n, || crate::sdhci::read_blocks(dev_idx, blk, buf))
 }
 pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; SD_BLOCK]) -> bool {
     act();
-    counted(dev_idx, true, SD_BLOCK, crate::sdhci::write_block(dev_idx, blk, buf))
+    counted(dev_idx, true, SD_BLOCK, || crate::sdhci::write_block(dev_idx, blk, buf))
 }
 pub use crate::blockdev::{
-    is_f2fs_block0, parse_root_arg, BlkErr, BlkReq, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
+    is_f2fs_block0, parse_root_arg, BlkBuf, BlkErr, BlkReq, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
 };
 
 const PATHS: [&str; 8] = [
@@ -172,7 +176,7 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
     const BS: usize = 4096;
     if buf.is_empty() || buf.len() % BS != 0 { return false; }
     act();
-    counted(dev_idx, true, buf.len(), crate::sdhci::write_blocks(dev_idx, blk, buf))
+    counted(dev_idx, true, buf.len(), || crate::sdhci::write_blocks(dev_idx, blk, buf))
 }
 
 /// Nothing is ever unplugged on this build (see `remove_disk`).
@@ -246,8 +250,11 @@ pub fn part_del(_disk: usize, _pno: u32) -> bool { false }
 pub fn rescan(_idx: usize) -> Result<(), BlkErr> { Err(BlkErr::Unsupported) }
 pub fn part_indices(_disk: usize) -> alloc::vec::Vec<usize> { alloc::vec::Vec::new() }
 
-/// `[read ios, read sectors, write ios, write sectors]` of device `dev_idx`.
-pub fn io_stats(dev_idx: usize) -> [u64; 4] { IO_STATS.get(dev_idx) }
+/// See [`crate::iostats::NSTAT`] for the layout; device `dev_idx`.
+pub fn io_stats(dev_idx: usize) -> [u64; crate::iostats::NSTAT] { IO_STATS.get(dev_idx) }
+
+/// Writes absorbed into another request; the SD path never merges.
+pub fn io_write_merges(_dev_idx: usize) -> u64 { 0 }
 
 /// Outcome of [`rw_pages`] (mirrors `blkdev::ZcRes`; the SD path has no zero-copy transfer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,3 +270,35 @@ pub fn dma_epoch(_dev_idx: usize) -> u64 { 0 }
 pub fn has_xfs(_dev_idx: usize) -> bool { false }
 pub fn fence_ro(_idx: usize) {}
 pub fn unfence(_idx: usize) {}
+
+/// Write plug with the same API as the registry-backed `blkdev::Batch`. The SD card is driven
+/// by PIO one block at a time and has no queueing, so every write completes before `write`
+/// returns and `finish` only reports what failed.
+#[must_use = "call finish() and check its result"]
+pub struct Batch<'a> {
+    idx: usize,
+    accepted: usize,
+    failed: usize,
+    first_failed: usize,
+    _buf: core::marker::PhantomData<&'a [u8]>,
+}
+
+impl<'a> Batch<'a> {
+    pub fn new(dev_idx: usize) -> Option<Batch<'a>> { Some(Batch { idx: dev_idx, accepted: 0, failed: 0, first_failed: 0, _buf: core::marker::PhantomData }) }
+    pub fn with_limit(dev_idx: usize, _limit_bytes: usize) -> Option<Batch<'a>> { Self::new(dev_idx) }
+    pub fn is_queued(&self) -> bool { false }
+    pub fn write(&mut self, blk: u64, buf: &'a [u8]) -> bool {
+        if buf.is_empty() || buf.len() % 4096 != 0 { return false; }
+        let n = self.accepted;
+        self.accepted += 1;
+        if !write_blocks(self.idx, blk, buf) {
+            if self.failed == 0 { self.first_failed = n; }
+            self.failed += 1;
+        }
+        true
+    }
+    pub fn finish(self) -> Result<(), (usize, usize)> {
+        if self.failed == 0 { Ok(()) } else { Err((self.first_failed, self.failed)) }
+    }
+    pub fn submits(&self) -> u64 { self.accepted as u64 }
+}

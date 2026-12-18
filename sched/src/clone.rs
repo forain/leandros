@@ -291,7 +291,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         let mut vanished = false;
         let cloned = 'outer: loop {
             let budget = if restarts >= 2 { usize::MAX } else { CLONE_CHUNK_PAGES };
-            let mut cur = unsafe { mm::cow::clone_as_begin(&*as_raw_ptr, root) };
+            let mut cur = match unsafe { mm::cow::clone_as_begin(&*as_raw_ptr, root) } { Some(c) => c, None => break 'outer None };
             loop {
                 match unsafe { mm::cow::clone_as_step(&mut *as_raw_ptr, &mut cur, budget) } {
                     Ok(true) => {

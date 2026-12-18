@@ -152,11 +152,18 @@ impl fscore::fast::FastFs for FuseFast {
             _ => -9,
         }
     }
+    fn flush_file(&self, port: u32, file_id: u64) -> isize {
+        let Some(sv) = fscore::serve::get(port) else { return -9 };
+        match sv.file_info(file_id) {
+            Some((ino, false, fh, ..)) => match sv.fs.flush(fscore::Ino(ino), fh) { Ok(()) => 0, Err(e) => e.neg() as isize },
+            _ => -9,
+        }
+    }
     /// A fault reads through the open handle the mapping holds (`hold_open`), with the faulting process's credentials.
     fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
         match sv.file_info(file_id) {
-            Some((ino, false, fh, ..)) => match sv.fs.read_file(fscore::Ino(ino), fh, pos, dst, len, &remote_cx(kenv::current_pid())) {
+            Some((ino, false, fh, ..)) => match sv.fs.read_fault(fscore::Ino(ino), fh, pos, dst, len, &remote_cx(kenv::current_pid())) {
                 Ok(n) => n as isize, Err(e) => e.neg() as isize },
             _ => -9,
         }
@@ -213,10 +220,13 @@ pub(crate) fn post_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, 
         cn.pending.push_back(build(op, u, nodeid, c, parts));
         cn.seq += 1;
     }
-    kenv::wake_poll();
+    kenv::wake_class(POLL_CLASS, 1);
 }
 
 /// Queue a request that wants a reply; returns its unique id.
+/// Poll class of FUSE (`sched::poll_class::FUSE`): index 0 pollers of FUSE files, index 1 FUSE's own POLL traffic.
+pub const POLL_CLASS: u32 = 31;
+
 pub(crate) fn push(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<u64, i32> { push_g(ci, None, op, nodeid, c, parts) }
 
 pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<u64, i32> {
@@ -230,7 +240,9 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, 
         cn.pending.push_back(build(op, unique, nodeid, c, parts));
         cn.seq += 1;
     }
-    kenv::wake_poll();
+    // FUSE's own traffic wakes the daemon and the waiters (broadcast-mask sleepers), not the pollers of FUSE files: each of
+    // those wakes would make a poller send FUSE_POLL again (a spin). Those are woken by NOTIFY_POLL and by connection death.
+    kenv::wake_class(POLL_CLASS, 1);
     Ok(unique)
 }
 
@@ -273,7 +285,7 @@ pub(crate) fn notify_reply_g(ci: usize, gen: Option<u32>, unique: u64, nodeid: u
         cn.pending.push_back(build(proto::NOTIFY_REPLY, unique, nodeid, &Cr { uid: 0, gid: 0, pid: 0 }, parts));
         cn.seq += 1;
     }
-    kenv::wake_poll();
+    kenv::wake_class(POLL_CLASS, 1);
 }
 
 /// Send a request and park until the daemon answers. `Ok(body)` or `Err(-errno)`.
@@ -363,7 +375,7 @@ pub fn dev_write(open_id: u32, buf: *const u8, count: usize) -> i64 {
     let fsx = cn.fsx.clone();
     drop(g);
     if let Some(f) = fsx { for (code, body) in &notes { f.notify(*code, body); } }
-    if woke { kenv::wake_poll(); }
+    if woke { kenv::wake_class(POLL_CLASS, 1); }
     count as i64
 }
 
@@ -413,11 +425,12 @@ fn process_reply(cn: &mut Conn, m: &[u8]) -> bool {
         let body = &m[OUT_HDR..];
         let minor = u32_at(body, 4);
         let flags = if body.len() >= 16 { u32_at(body, 12) & WANT_FLAGS } else { 0 };
+        let flags2 = if flags & F_INIT_EXT != 0 && body.len() >= 36 { u32_at(body, 32) & WANT_FLAGS2 } else { 0 };
         let mw = if body.len() >= 24 { u32_at(body, 20) } else { 0 };
         let mp = if body.len() >= 30 && flags & F_MAX_PAGES != 0 { u16::from_le_bytes([body[28], body[29]]) as u32 } else { 0 };
         let cap = if mp >= 256 { 1u32 << 20 } else { 1 << 17 };
         cn.max_write = if mw == 0 { 4096 } else { mw.min(cap) };
-        cn.init = transport::InitInfo { done: true, minor, flags, max_write: cn.max_write, max_pages: mp,
+        cn.init = transport::InitInfo { done: true, minor, flags, flags2, max_write: cn.max_write, max_pages: mp,
                                         time_gran: if body.len() >= 28 { u32_at(body, 24) } else { 0 } };
         cn.init_done = true;
         return true;
@@ -479,7 +492,8 @@ fn attach(open_id: u32, prefix: &'static str, port: u32, o: &MountOpts, rdonly: 
     init.extend_from_slice(&KERNEL_MINOR.to_le_bytes());
     init.extend_from_slice(&(128u32 * 1024).to_le_bytes());
     init.extend_from_slice(&WANT_FLAGS.to_le_bytes());
-    init.extend_from_slice(&[0u8; 48]);
+    init.extend_from_slice(&WANT_FLAGS2.to_le_bytes());
+    init.extend_from_slice(&[0u8; 44]);
     let u = cn.next_unique; cn.next_unique += 1;
     cn.inflight.push((u, INIT, false));
     cn.pending.push_back(build(INIT, u, 0, &Cr { uid: 0, gid: 0, pid: 0 }, &[&init]));

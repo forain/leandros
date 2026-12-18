@@ -22,6 +22,7 @@ mod device;
 mod dirty;
 mod eventfd;
 mod iface;
+mod kenv;
 mod irqfd;
 mod memslot;
 mod ring;
@@ -76,6 +77,9 @@ pub fn obj_get(id: u32) {
     if let Some(e) = OBJS.lock().get_mut(&id) { e.refs += 1; }
 }
 
+/// vfs hook: live KVM objects (for /proc/kobjcount).
+pub fn obj_count() -> usize { OBJS.lock().len() }
+
 /// vfs hook: an fd for `id` closed. The last one drops the object (outside the lock).
 pub fn obj_put(id: u32) {
     let gone = {
@@ -111,12 +115,12 @@ pub(crate) fn check_extension(c: u32, vgic: bool) -> i32 {
 pub(crate) fn init() {
     archm::early();
     if !archm::host_ready() { return; }
-    let Some(port) = ipc::port::create(0) else { return };
-    if !ipc::port::register_kernel_handler(port, dev::handle) { return; }
+    let Some(port) = kenv::port_create() else { return };
+    if !kenv::port_register_handler(port, dev::handle) { return; }
     KVM_PORT.store(port, Ordering::Release);
     archm::install_backends();
-    vfs::set_kvm_hooks(obj_get, obj_put);
-    mm::vmm::set_range_invalidate_hook(memslot::invalidate);
+    vfs::set_kvm_hooks(obj_get, obj_put, obj_count);
+    kenv::set_range_invalidate_hook(memslot::invalidate);
     vfs::register_device("/dev/kvm", port, 0, 10, 232);
     serial_print_str("[KVM] /dev/kvm registered (EL2/VHE host)\n");
     archm::post_init();
@@ -124,7 +128,7 @@ pub(crate) fn init() {
 
 /// sys_ioctl hook (next to `syncfile_ioctl::intercept`): every `0xAE` ioctl on
 /// /dev/kvm or a KVM object fd. `None` leaves everything else to the VFS.
-pub(super) fn intercept(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<isize> {
+pub(crate) fn intercept(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<isize> {
     if (cmd >> 8) & 0xff != ::kvm::abi::ioctl::KVMIO { return None; }
     match vfs::vfs_get_node_kind(pid, fd)? {
         vfs::VnodeKind::KvmObj { id } => Some(match lookup(id)? {
@@ -139,7 +143,7 @@ pub(super) fn intercept(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<i
 
 /// sys_mmap hook: mapping a vCPU fd gives the `kvm_run` page (MAP_SHARED, RW, NX).
 /// `None` = not a KVM fd (the normal mmap path continues).
-pub(super) fn mmap_vcpu(pid: u32, fd: usize, len: usize, off: usize, flags: usize, prot: usize,
+pub(crate) fn mmap_vcpu(pid: u32, fd: usize, len: usize, off: usize, flags: usize, prot: usize,
                         virt: usize, place: MmapCand) -> Option<isize> {
     const MAP_SHARED: usize = 1;
     const MAP_FIXED: usize = 0x10;
@@ -148,7 +152,7 @@ pub(super) fn mmap_vcpu(pid: u32, fd: usize, len: usize, off: usize, flags: usiz
     if vm::NVMS.load(Ordering::Acquire) == 0 { return None; }
     let id = vfs::kvm_obj_of_fd(pid, fd)?;
     let Some(Obj::Vcpu(v)) = lookup(id) else { return Some(-19) }; // ENODEV: only vCPU fds map
-    if sched::tgid_of(pid) != v.vm.tgid { return Some(-5); }
+    if kenv::tgid_of(pid) != v.vm.tgid { return Some(-5); }
     if flags & MAP_SHARED == 0 || prot & 4 != 0 { return Some(-22); }
     // Offset 0: the kvm_run page. Offset KVM_DIRTY_LOG_PAGE_OFFSET pages: the dirty ring (needs the
     // ring enabled before the vCPU was created; writable, userspace sets the RESET flags).
@@ -161,15 +165,10 @@ pub(super) fn mmap_vcpu(pid: u32, fd: usize, len: usize, off: usize, flags: usiz
         r.pages()[..(len + 4095) / 4096].to_vec()
     } else { return Some(-22) };
     let pf = prot_to_page_flags(prot);
-    for &pa in &frames { mm::pageref::inc(pa); } // the VMA's references (moved into map_shared_frames)
-    let mut consumed = false;
-    let r = sched::with_current_address_space_mut(|as_| {
-        let at = if flags & MAP_FIXED != 0 { as_.unmap_range(virt, len); virt } else { mmap_place(as_, virt, len, place)? };
-        consumed = true;
-        Some((as_.map_shared_frames(at, &frames, pf), at))
-    });
-    Some(match r {
-        Some(Some((true, at))) => at as isize,
-        _ => { if !consumed { for &pa in &frames { mm::pageref::unref_or_free(pa, 0); } } -12 }
+    for &pa in &frames { kenv::pageref_inc(pa); } // the VMA's references (moved into map_shared_frames)
+    let (consumed, mapped) = kenv::map_shared_frames(virt, len, flags & MAP_FIXED != 0, place, &frames, pf);
+    Some(match mapped {
+        Some(at) => at as isize,
+        None => { if !consumed { for &pa in &frames { kenv::pageref_unref_or_free(pa); } } -12 }
     })
 }

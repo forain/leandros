@@ -1,4 +1,4 @@
-//! devtmpfs: /dev as a memfs instance (docs/design/devtmpfs.md S2, knob `devtmpfs.memfs=`, default on since S3).
+//! devtmpfs: /dev as a memfs instance (docs/design/devtmpfs.md).
 //!
 //! The memfs crate owns the instance and hands this module two node functions ([`start`]); the device
 //! tables ([`cdev`], [`block`]) stay the source of truth. [`settle`] diffs the tables against what it made
@@ -20,7 +20,6 @@ type Mk = fn(&[u8], K<'_>, u64, u32, u32, u32, Option<u64>) -> i32;
 /// `remove(path below /dev, is_block, rdev)`: remove only a kernel-made node of that kind and rdev.
 type Rm = fn(&[u8], bool, u64) -> bool;
 
-static KNOB: AtomicBool = AtomicBool::new(true);
 static ON: AtomicBool = AtomicBool::new(false);
 static DIRTY: AtomicBool = AtomicBool::new(true);
 static BACK: spin::Once<(Mk, Rm)> = spin::Once::new();
@@ -28,16 +27,16 @@ static DRAIN: Mutex<()> = Mutex::new(());
 /// Nodes this module made: name -> (is_block, rdev).
 static TRACK: Mutex<BTreeMap<Vec<u8>, (bool, u64)>> = Mutex::new(BTreeMap::new());
 
-/// Parse `devtmpfs.memfs=` from the kernel command line (default on since S3; =0/off restores the old VFS-served /dev).
+/// Parse the VFS-related kernel command line knobs.
 pub fn set_cmdline(cmdline: &str) {
     for t in cmdline.split_ascii_whitespace() {
         if let Some(v) = t.strip_prefix("fscore.pcache=") { fscore::serve::set_pcache_mode(match v { "0" | "off" => 0, "verify" => 2, _ => 1 }); }
+        if let Some(v) = t.strip_prefix("fscore.pattr=") { fscore::serve::set_pattr_mode(match v { "0" | "off" => 0, "2" | "verify" => 2, _ => 1 }); }
+        if let Some(v) = t.strip_prefix("fscore.fillg=") { fscore::serve::set_fillg_mode(match v { "0" | "off" => 0, _ => 1 }); }
         if let Some(v) = t.strip_prefix("vfs.fastopen=") { crate::op::set_fastopen(v != "0" && v != "off"); }
         if let Some(v) = t.strip_prefix("vfs.fast=") { fscore::vfast::set_mode(match v { "1" | "on" => 1, "2" | "verify" => 2, _ => 0 }); }
-        if let Some(v) = t.strip_prefix("devtmpfs.memfs=") { KNOB.store(!(v == "0" || v == "off"), Ordering::Relaxed); }
     }
 }
-pub fn enabled() -> bool { KNOB.load(Ordering::Relaxed) }
 /// True once /dev is the memfs instance.
 #[inline] pub fn on() -> bool { ON.load(Ordering::Relaxed) }
 
@@ -73,7 +72,7 @@ struct Want { blk: bool, rdev: u64, mode: u32, uid: u32, gid: u32, ino: Option<u
 fn builtin_meta(b: cdev::Bi) -> (u32, u32, u32) {
     use cdev::Bi::*;
     match b {
-        Mem => (0o640, 0, 0), Watchdog => (0o600, 0, 0), Vt(_) => (0o620, 0, 0), Fb0 => (0o660, 0, GID_VIDEO),
+        Mem => (0o640, 0, 0), Watchdog => (0o600, 0, 0), Vt(_) => (0o620, 0, GID_TTY), Console => (0o600, 0, 0), Fb0 => (0o660, 0, GID_VIDEO),
         LoopControl => (0o660, 0, 6),
         _ => (0o666, 0, 0),
     }
@@ -97,7 +96,7 @@ fn desired() -> BTreeMap<Vec<u8>, Want> {
             w.insert(b"watchdog0".to_vec(), Want { blk: false, rdev, mode, uid, gid, ino: None });
         }
     }
-    for (name, maj, min, private) in block::visible_nodes() {
+    for (name, maj, min, private) in block::devtmpfs_nodes() {
         let (mode, gid) = if private { (0o600, 0) } else { (0o660, 6) };
         w.insert(name, Want { blk: true, rdev: makedev(maj, min), mode, uid: 0, gid, ino: None });
     }

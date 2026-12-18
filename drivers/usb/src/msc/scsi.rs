@@ -63,6 +63,17 @@ impl From<Sense> for MscErr {
     }
 }
 
+/// USB bridges that accept the FUA bit and ignore it (Linux `US_FL_BROKEN_FUA`; mainline
+/// drivers/usb/storage/unusual_devs.h and unusual_uas.h). VID:PID only, bcdDevice ranges are
+/// ignored on purpose: a superfluous SYNCHRONIZE CACHE is safe, a missed quirk is not.
+pub const BROKEN_FUA: &[(u16, u16)] = &[
+    (0x152d, 0x0567), (0x152d, 0x0578), (0x152d, 0x2566), (0x152d, 0x2567), (0x357d, 0x7788),
+];
+
+pub fn broken_fua(vid: u16, pid: u16) -> bool {
+    BROKEN_FUA.iter().any(|&(v, p)| v == vid && p == pid)
+}
+
 pub struct ScsiDisk<T: BulkTransport> {
     bot: Bot<T>,
     delay_ms: fn(u32),
@@ -75,6 +86,12 @@ pub struct ScsiDisk<T: BulkTransport> {
     /// Set once the device answered SYNCHRONIZE CACHE with ILLEGAL REQUEST,
     /// NO SENSE or RECOVERED ERROR; the command is not issued again.
     sync_cache_unsupported: bool,
+    /// MODE SENSE(6) device-specific parameter DPOFUA (bit 4): the device
+    /// honours the FUA bit of READ/WRITE (Linux `sdkp->DPOFUA`). Cleared when
+    /// a FUA write is refused with ILLEGAL REQUEST.
+    dpofua: bool,
+    /// Never use FUA on this device (bridge quirk or `usb-storage.fua=0`).
+    no_fua: bool,
     /// How long `wait_ready` polls a LUN that reports "becoming ready"
     /// (lane usbunplug: a short boot probe, the rest in the background).
     ready_timeout_ms: u32,
@@ -90,7 +107,7 @@ impl<T: BulkTransport> ScsiDisk<T> {
 
     /// `delay_ms` blocks the caller for at least the given milliseconds.
     pub fn new(transport: T, delay_ms: fn(u32)) -> Self {
-        ScsiDisk { bot: Bot::new(transport), delay_ms, atomic: || false, lun: 0, sector_size: 0, sectors: 0, read_only: false, sync_cache_unsupported: false,
+        ScsiDisk { bot: Bot::new(transport), delay_ms, atomic: || false, lun: 0, sector_size: 0, sectors: 0, read_only: false, sync_cache_unsupported: false, dpofua: false, no_fua: false,
                    ready_timeout_ms: READY_TIMEOUT_MS, fault_not_ready_until_ns: 0 }
     }
 
@@ -113,6 +130,16 @@ impl<T: BulkTransport> ScsiDisk<T> {
     /// True once SYNCHRONIZE CACHE has been found unusable on this device.
     pub fn sync_cache_unsupported(&self) -> bool {
         self.sync_cache_unsupported
+    }
+    /// True when WRITE commands may carry the FUA bit (device reported DPOFUA
+    /// and has not refused it since).
+    pub fn supports_fua(&self) -> bool {
+        self.dpofua
+    }
+    /// Forbid FUA on this device (Linux `US_FL_BROKEN_FUA`); call before `init`.
+    pub fn set_no_fua(&mut self, v: bool) {
+        self.no_fua = v;
+        if v { self.dpofua = false; }
     }
     pub fn lun(&self) -> u8 {
         self.lun
@@ -338,7 +365,10 @@ impl<T: BulkTransport> ScsiDisk<T> {
         // MODE SENSE(6), all pages, allocation length 4. Single attempt:
         // any failure means "assume writable".
         match self.once(&[0x1A, 0, 0x3F, 0, 4, 0], Data::In(&mut r)) {
-            Ok(c) if c.transferred >= 3 => r[2] & 0x80 != 0,
+            Ok(c) if c.transferred >= 3 => {
+                self.dpofua = r[2] & 0x10 != 0 && !self.no_fua;
+                r[2] & 0x80 != 0
+            }
             Ok(_) => false,
             Err(MscErr::Transport(_)) | Err(MscErr::Protocol) => {
                 // The failure may have left the pipes unusable; BOT already
@@ -394,6 +424,15 @@ impl<T: BulkTransport> ScsiDisk<T> {
     }
 
     pub fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), MscErr> {
+        self.write_sectors_fua(lba, buf, false)
+    }
+
+    /// Write; with `fua` and DPOFUA the WRITE commands carry the FUA bit
+    /// (byte 1 bit 3), so the data is on the medium when the command
+    /// completes. A device that refuses the bit (ILLEGAL REQUEST) loses
+    /// `supports_fua` and the write is redone plain: the caller (which sees
+    /// `supports_fua` false afterwards) flushes instead.
+    pub fn write_sectors_fua(&mut self, lba: u64, buf: &[u8], fua: bool) -> Result<(), MscErr> {
         if self.read_only {
             return Err(MscErr::WriteProtected);
         }
@@ -403,10 +442,30 @@ impl<T: BulkTransport> ScsiDisk<T> {
         let mut done = 0u64;
         while done < total {
             let n = per.min(total - done);
-            let (cdb, len) = Self::rw_cdb(true, lba + done, n as u32);
+            let (mut cdb, len) = Self::rw_cdb(true, lba + done, n as u32);
             let off = done as usize * ss;
             let chunk = &buf[off..off + n as usize * ss];
-            self.run(&cdb[..len], Data::Out(chunk), true)?;
+            if fua && self.dpofua {
+                cdb[1] |= 0x08;
+                match self.run(&cdb[..len], Data::Out(chunk), true) {
+                    // Invalid field in CDB: the device refuses the FUA bit.
+                    Err(MscErr::CheckCondition { key: SK_ILLEGAL_REQUEST, asc: 0x24, .. }) => {
+                        self.dpofua = false;
+                        cdb[1] &= !0x08;
+                        self.run(&cdb[..len], Data::Out(chunk), true)?;
+                    }
+                    // The whole error ladder failed on a FUA write: stop using FUA on
+                    // this device and redo the chunk plain once (the caller flushes).
+                    Err(_) => {
+                        self.dpofua = false;
+                        cdb[1] &= !0x08;
+                        self.run(&cdb[..len], Data::Out(chunk), true)?;
+                    }
+                    Ok(_) => {}
+                }
+            } else {
+                self.run(&cdb[..len], Data::Out(chunk), true)?;
+            }
             done += n;
         }
         Ok(())

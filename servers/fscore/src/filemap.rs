@@ -117,13 +117,19 @@ pub trait PageStore: Sync {
 /// Writeback error sequence of one inode (Linux `errseq_t`, simplified: a counter bumped by
 /// every recorded error plus the latest errno). An open file samples the counter when it is
 /// opened and sees each later error once.
-pub struct ErrSeq { v: AtomicU32, err: AtomicI32 }
+pub struct ErrSeq { v: AtomicU32, err: AtomicI32, errored: core::sync::atomic::AtomicBool }
 impl ErrSeq {
     // v = (count << 1) | SEEN. count 0: no error ever. A new error bumps the count only when the previous one
     // was seen (Linux errseq_set); an unseen error stays reportable to a later opener (sample returns 0).
-    pub const fn new() -> Self { ErrSeq { v: AtomicU32::new(0), err: AtomicI32::new(0) } }
+    pub const fn new() -> Self { ErrSeq { v: AtomicU32::new(0), err: AtomicI32::new(0), errored: core::sync::atomic::AtomicBool::new(false) } }
+    /// A sequence that starts SEEN at count `base` (> 0): an open file's sample of an earlier, dropped sequence
+    /// of the same inode can never equal any value this one passes through (see `Mappings::get`).
+    pub const fn with_base(base: u32) -> Self { ErrSeq { v: AtomicU32::new((base << 1) | 1), err: AtomicI32::new(0), errored: core::sync::atomic::AtomicBool::new(false) } }
+    /// The count (including the base) of this sequence.
+    pub fn count(&self) -> u32 { self.v.load(Ordering::Acquire) >> 1 }
     pub fn set(&self, e: Errno) {
         self.err.store(e.0, Ordering::Relaxed);
+        self.errored.store(true, Ordering::Release);
         let mut old = self.v.load(Ordering::Acquire);
         loop {
             let new = if old >> 1 == 0 { 2 } else if old & 1 != 0 { ((old >> 1) + 1) << 1 } else { old };
@@ -131,6 +137,10 @@ impl ErrSeq {
             match self.v.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire) { Ok(_) => return, Err(c) => old = c }
         }
     }
+    /// 0 = no error was ever recorded, else the sequence word.
+    pub fn raw(&self) -> u32 { if self.errored.load(Ordering::Acquire) { self.v.load(Ordering::Acquire) } else { 0 } }
+    /// An error was recorded and nobody has seen it yet.
+    pub fn pending(&self) -> bool { let v = self.v.load(Ordering::Acquire); v & 1 == 0 && v >> 1 != 0 }
     /// The sequence to remember in a new open file (0 when an error nobody has seen is pending).
     pub fn sample(&self) -> u32 {
         let v = self.v.load(Ordering::Acquire);
@@ -151,15 +161,42 @@ impl ErrSeq {
 /// Per-inode filemap state.
 pub struct Mapping { pub err: ErrSeq }
 
+/// At most this many mappings per mount hold an unreported error (enforced by the sweeper, never by `get`).
+pub const MAP_CAP: usize = 4096;
+
 /// The inodes of one mount that have a [`Mapping`].
-pub struct Mappings { m: Mutex<BTreeMap<u64, Arc<Mapping>>> }
+pub struct Mappings {
+    m: Mutex<BTreeMap<u64, Arc<Mapping>>>,
+    /// Per-superblock writeback error sequence (Linux `s_wb_err`): every error recorded on any inode of the mount
+    /// is recorded here too; `syncfs(2)` reports it once per open file.
+    pub sb: ErrSeq,
+    /// Next base of a new mapping's sequence: above every count any dropped mapping reached, so an open file's
+    /// sample of an old mapping never equals a value of its successor.
+    gen: AtomicU32,
+}
 impl Mappings {
-    pub const fn new() -> Self { Mappings { m: Mutex::new(BTreeMap::new()) } }
+    pub const fn new() -> Self { Mappings { m: Mutex::new(BTreeMap::new()), sb: ErrSeq::new(), gen: AtomicU32::new(1) } }
     pub fn get(&self, ino: Ino) -> Arc<Mapping> {
-        self.m.lock().entry(ino.0).or_insert_with(|| Arc::new(Mapping { err: ErrSeq::new() })).clone()
+        let mut g = self.m.lock();
+        let base = self.gen.load(Ordering::Acquire);
+        g.entry(ino.0).or_insert_with(|| Arc::new(Mapping { err: ErrSeq::with_base(base) })).clone()
     }
     pub fn peek(&self, ino: Ino) -> Option<Arc<Mapping>> { self.m.lock().get(&ino.0).cloned() }
-    pub fn forget(&self, ino: Ino) { self.m.lock().remove(&ino.0); }
+    fn dropped(&self, m: &Mapping) { self.gen.fetch_max((m.err.count().wrapping_add(1)) & 0x7fff_ffff, Ordering::AcqRel); }
+    pub fn forget(&self, ino: Ino) {
+        if let Some(m) = self.m.lock().remove(&ino.0) { self.dropped(&m); }
+    }
+    /// Forget `ino`'s mapping if `pred` holds, atomically: nobody else holds the mapping (an in-flight writeback or
+    /// fsync keeps its `Arc`, so an error it is about to record is never lost), and `pred` is evaluated under the map lock.
+    pub fn forget_if(&self, ino: Ino, pred: impl FnOnce(&Mapping) -> bool) -> bool {
+        let mut g = self.m.lock();
+        let ok = match g.get(&ino.0) { Some(m) => Arc::strong_count(m) == 1 && pred(m), None => false };
+        if ok { if let Some(m) = g.remove(&ino.0) { self.dropped(&m); } }
+        ok
+    }
+    pub fn len(&self) -> usize { self.m.lock().len() }
+    /// The inodes that have a mapping, ascending.
+    pub fn inos(&self) -> alloc::vec::Vec<u64> { self.m.lock().keys().copied().collect() }
 }
 
 // ── context ───────────────────────────────────────────────────────────────────────────────────
@@ -585,6 +622,7 @@ pub fn writeback(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> (usize,
                     Err(e) if was_live && *e == EAGAIN => { st.writeback_done(d, false); }
                     Err(e) if was_live => {
                         fm.maps.get(ino).err.set(*e);
+                        fm.maps.sb.set(*e);
                         st.writeback_done(d, true);
                         failed += 1;
                     }

@@ -38,7 +38,7 @@ pub fn init_vcpu(vm: &Vm, st: &mut XState) {
 
 /// WRMSR / KVM_SET_MSRS of IA32_TSC. Writes that agree with the previous write of any vCPU within a second share its offset.
 pub fn tsc_write(vm: &Vm, st: &mut XState, val: u64, host: bool) {
-    let now = sched::monotonic_ns();
+    let now = kenv::monotonic_ns();
     let host_tsc = rdtsc();
     let khz = host_tsc_khz();
     let (off, _) = vm.arch.time.lock().sync.write(val, now, host_tsc, khz);
@@ -109,7 +109,7 @@ fn write_wall_clock(vm: &Arc<Vm>, v: &Vcpu, st: &mut XState) {
     let gpa = st.wall_gpa;
     if gpa == 0 || (gpa & 0xfff) as usize + WALL_CLOCK_SIZE > 4096 { return; }
     let master = vm.arch.time.lock().master;
-    let boot = sched::realtime_ns().wrapping_sub(master.ns_at(rdtsc()));
+    let boot = kenv::realtime_ns().wrapping_sub(master.ns_at(rdtsc()));
     let mut mem = VmMem { vm, v };
     let mut vb = [0u8; 4];
     let ver = if mem.read(gpa, &mut vb) { u32::from_le_bytes(vb) } else { 0 };
@@ -123,7 +123,7 @@ pub fn get_clock(vm: &Vm) -> KvmClockData {
     let host_tsc = rdtsc();
     let ns = vm.arch.time.lock().master.ns_at(host_tsc);
     KvmClockData { clock: ns, flags: KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC, pad0: 0,
-                   realtime: sched::realtime_ns(), host_tsc, pad: [0; 4] }
+                   realtime: kenv::realtime_ns(), host_tsc, pad: [0; 4] }
 }
 
 /// KVM_SET_CLOCK: the clock reads `c.clock` now; every vCPU republishes on its next entry.

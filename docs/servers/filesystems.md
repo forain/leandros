@@ -124,9 +124,9 @@ All are read once, from the kernel command line (`/proc/cmdline`, the stick's `l
 | `f2fs.crashpt=N`, `f2fs.crashpt_mount=K` | off; K = 1 | crash test only: on the K-th volume mounted under `/mnt`, every write after the N-th block is dropped and fails (as at a power cut), and so is every flush |
 | `f2fs.nid_max=N` | NAT size | test only: treat the NAT of a volume mounted under `/mnt` as N entries, to exercise node-id reuse (`f2fsgctest.py --cmdline f2fs.nid_max=64`) |
 | `f2fs.ssr=0` | on | the pre-f2fsgc allocator: a dirty segment is never reused (`f2fsgctest.py --cmdline f2fs.ssr=0` must fail with `ENOSPC`) |
-| `fscore.fs=` | all on | `none` or `-f2fs`, `-xfs`, `-fuse` keeps that filesystem on its previous server path ([fscore.md](fscore.md#kernel-command-line-knobs)) |
+| `fscore.fs=` | all on | `none` or `-xfs`, `-fuse` keeps that filesystem on its previous server path (f2fs ignores it) ([fscore.md](fscore.md#kernel-command-line-knobs)) |
 | `fscore.pcache=` | `1` | per-CPU path cache: `0` off, `verify` compares every hit with a fresh walk |
-| `devtmpfs.memfs=`, `tmpfs.memfs=`, `procfs.synth=` | `1` | `0` restores the previous VFS-served `/dev`, tmpfs, `/proc` arms |
+| `tmpfs.memfs=`, `procfs.synth=` | `1` | `0` restores the previous VFS-served tmpfs, `/proc` arms |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, `recover`, `8` | see [xfs](#xfs) |
 | `pcache=0` | on | no page cache for `read(2)`; mappings cache only for their lifetime. See [memory.md](../kernel/memory.md#the-unified-page-cache) |
 | `pcache.max_mb=N` | half of RAM | page-cache cap |
@@ -146,7 +146,7 @@ All are read once, from the kernel command line (`/proc/cmdline`, the stick's `l
 
 ## F2FS on fscore
 
-Since December 2026 f2fs requests are answered by the generic [fscore](fscore.md) `Serve` (name and inode caches, the per-CPU path cache, the shared page cache, `O_DIRECT`, range operations) with `F2fsFs` bridging the traits to the unchanged on-disk code. It is the default. `fscore.fs=-f2fs` (or `none`) on the kernel command line, or the mount option `fscore=0`, selects the previous server path; `fscore=1` forces fscore for one mount. What changed for users: `stat`/`open` of a cached path is 2.5 to 3 times faster; a creating or removing a directory entry updates the directory's `mtime`/`ctime` (runit watches that); `setgid` directories pass their group to new entries; a symlink that leaves a non-root volume restarts the lookup in the VFS from the task's root; `O_TMPFILE` and a read-only `open` (which is not a throttled writer, so firmware loading does not trigger a checkpoint) work as on Linux; the close path reclaims only orphan-list inodes; `getdents` stops at the caller's buffer. Read misses use a readahead window (a random small read is fetched as is, as Linux does), which halved the cold random-read sector count.
+Since December 2026 f2fs requests are answered by the generic [fscore](fscore.md) `Serve` (name and inode caches, the per-CPU path cache, the shared page cache, `O_DIRECT`, range operations) with `F2fsFs` bridging the traits to the unchanged on-disk code. It is the only path: `fscore.fs=-f2fs`/`none` and the mount option `fscore=0|1` are ignored with a log line (lane f2fsold1 deleted the previous server path). What changed for users: `stat`/`open` of a cached path is 2.5 to 3 times faster; a creating or removing a directory entry updates the directory's `mtime`/`ctime` (runit watches that); `setgid` directories pass their group to new entries; a symlink that leaves a non-root volume restarts the lookup in the VFS from the task's root; `O_TMPFILE` and a read-only `open` (which is not a throttled writer, so firmware loading does not trigger a checkpoint) work as on Linux; the close path reclaims only orphan-list inodes; `getdents` stops at the caller's buffer. Read misses use a readahead window (a random small read is fetched as is, as Linux does), which halved the cold random-read sector count.
 
 ## xfs
 
@@ -158,7 +158,7 @@ Since December 2026 f2fs requests are answered by the generic [fscore](fscore.md
 
 ## /dev on memfs
 
-`/dev` is a devtmpfs: one memfs instance mounted at `/dev` at boot, whose device nodes are created and removed by the kernel as devices register (`devtmpfs.memfs=1`, default; `0` restores the VFS-served `/dev`; boot prints `[INIT] devtmpfs on memfs`). Nodes carry Linux's default names and modes, a user's `chmod`/`mknod`/`mkdir`/`unlink` persist, `/dev/stdin|stdout|stderr|fd|core` are symlinks, `pts`, `shm` and `mqueue` stay VFS-served. Devices are found by number in one table ([`cdev.rs`](../../servers/vfs/src/cdev.rs)): built-in, port-backed, and *pending* entries whose driver module loads on first open. Open and stat of `/dev` nodes are within 1.0 to 1.2 times of the old path (stat is faster). Loop devices and their partitions use their own major with partition minors.
+`/dev` is a devtmpfs: one memfs instance mounted at `/dev` at boot, whose device nodes are created and removed by the kernel as devices register (boot prints `[INIT] devtmpfs on memfs`). Nodes carry Linux's default names and modes, a user's `chmod`/`mknod`/`mkdir`/`unlink` persist, `/dev/stdin|stdout|stderr|fd|core` are symlinks, `pts`, `shm` and `mqueue` stay VFS-served. Devices are found by number in one table ([`cdev.rs`](../../servers/vfs/src/cdev.rs)): built-in, port-backed, and *pending* entries whose driver module loads on first open. Open and stat of `/dev` nodes are within 1.0 to 1.2 times of the old path (stat is faster). Loop devices and their partitions use their own major with partition minors.
 
 ## Extended attributes and POSIX ACLs
 

@@ -57,7 +57,11 @@ drv-lapinv = ["drivers/drv-lapinv"]
 drv-i2c-hid = ["drivers/drv-i2c-hid"]
 # kmodW2: gates for drivers that become tristate in later lanes (declared now so
 # every lane edits only its own driver). Y-only: the features do not gate code yet.
-drv-kvm = ["arch-aarch64/kvm", "dep:kvm"]
+# KVM (modsplit2 K1): drv-kvm-host is the substrate that stays built in whenever KVM != n (aarch64 EL2/VHE
+# entry, hyp, host timer); drv-kvm adds the /dev/kvm body; mod-kvm (KVM=m) is the substrate alone until K5.
+drv-kvm-host = ["arch-aarch64/kvm"]
+drv-kvm = ["drv-kvm-host", "dep:kvm"]
+mod-kvm = ["drv-kvm-host"]
 drv-nvme = ["drivers/drv-nvme"]
 drv-sdhci = ["drivers/drv-sdhci"]
 mod-sdhci = []

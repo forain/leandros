@@ -408,17 +408,20 @@ fn rf_full_note() {
 
 /// `f2fs.cpfail=1` (test only): on the volume mounted under /mnt every third
 /// `cp_prepare` fails as if memory or journal space had run out, which forces
-/// the emergency (zero-copy) commit path.
+/// the emergency (zero-copy) commit path. `f2fs.cpfail=2`: every `cp_prepare` fails.
 pub(crate) static EVICT_UNFLUSHED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static CPFAIL_DEV: atomic::AtomicUsize = atomic::AtomicUsize::new(usize::MAX);
 static CPFAIL_N: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static CPFAIL_MODE: atomic::AtomicU8 = atomic::AtomicU8::new(1);
 
 pub(crate) fn crash_arm(dev: usize, mount_point: &str) {
     if !mount_point.starts_with("/mnt/") { return; }
     RFDROP_DEV.store(dev, atomic::Ordering::SeqCst);
-    if drivers::nvidia_probe::cmdline_opt("f2fs.cpfail") == Some(1) {
+    if let Some(m @ (1 | 2)) = drivers::nvidia_probe::cmdline_opt("f2fs.cpfail") {
+        CPFAIL_MODE.store(m as u8, atomic::Ordering::SeqCst);
         CPFAIL_DEV.store(dev, atomic::Ordering::SeqCst);
-        dbg_str("[F2FS] cpfail test armed: every 3rd checkpoint snapshot fails\n");
+        dbg_str(if m == 1 { "[F2FS] cpfail test armed: mode 1 (every 3rd checkpoint snapshot fails)\n" }
+                else { "[F2FS] cpfail test armed: mode 2 (every checkpoint snapshot fails)\n" });
     }
     if let Some(k) = drivers::nvidia_probe::cmdline_opt("f2fs.cpunk") {
         CPUNK_LEFT.store(k, atomic::Ordering::SeqCst);
@@ -515,10 +518,11 @@ fn write_tail(dev: usize, at: u64, cp: &[u8; BLOCK_SIZE], zero: bool, sums: Opti
 /// is flushed, then the commit block, with the area zeroed (= every SIT/NAT
 /// block is in copy 0) and resealed. The commit block stays the atomic step.
 fn commit_pack(dev: usize, big: bool, cp_blkno: u64, payload: u32, cp_buf: &[u8; BLOCK_SIZE], tail_at: u64, zero: bool,
-                sums: Option<&[u8]>, cmds: &mut u32) -> (bool, bool) {
+                sums: Option<&[u8]>, pre_tail: bool, cmds: &mut u32) -> (bool, bool) {
     if !big {
-        let c = dw_commit(dev, cp_blkno, cp_buf);
-        return (c, write_tail(dev, tail_at, cp_buf, zero, sums, cmds));
+        // The tail and footer went out with the journal, before its flush
+        // (`pre_tail_write`), so the commit block never lands on a stale tail.
+        return (dw_commit(dev, cp_blkno, cp_buf), pre_tail);
     }
     // cp_payload blocks hold Linux's SIT version bitmap: all zero = every SIT
     // block is in copy 0 (rewritten each time: the other pack may hold the
@@ -530,6 +534,16 @@ fn commit_pack(dev: usize, big: bool, cp_blkno: u64, payload: u32, cp_buf: &[u8;
     if !(write_tail(dev, tail_at, cp_buf, zero, sums, cmds) && dflush(dev)) { return (false, false); }
     let real = crate::lxchain::head_block(cp_buf, true);
     (dw_commit(dev, cp_blkno, &real), true)
+}
+
+/// Non-big_cp volumes: seal the commit block and write the pack's tail and
+/// footer in the batch of the journal writes, ahead of the flush that precedes
+/// the commit block. (A big_cp volume writes its own tail inside `commit_pack`.)
+fn pre_tail_write(dev: usize, big: bool, crc: u32, cp_buf: &mut [u8; BLOCK_SIZE], tail_at: u64, zero: bool,
+                  sums: Option<&[u8]>, cmds: &mut u32) -> bool {
+    w32(cp_buf, CPJ_CRC_OFF, crc);
+    cp_seal(cp_buf);
+    big || write_tail(dev, tail_at, cp_buf, zero, sums, cmds)
 }
 
 /// Blocks per write request of a checkpoint's write phase. The 120 KiB of
@@ -783,6 +797,7 @@ pub(crate) fn ns_note(ms: &mut MountState, ino: u32, created: bool) {
 /// Clear `nid`'s NAT entry (the node is gone) and queue the id for reuse.
 pub(crate) fn node_freed(ms: &mut MountState, nid: u32) {
     if nid == 0 || nid <= ms.sb.root_ino { return; }
+    crate::fsimpl::forget_map(ms.port, nid);
     if lx_enabled() {
         // M4: remember whose node this was (footer ino) before the NAT entry goes.
         let a = nat_lookup(ms, nid);
@@ -1047,7 +1062,8 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     settle(ms);
     crate::lx_cp_prep(ms);
     if CPFAIL_DEV.load(atomic::Ordering::Relaxed) == ms.dev
-        && CPFAIL_N.fetch_add(1, atomic::Ordering::Relaxed) % 3 == 2 { return Err(()); }
+        && (CPFAIL_MODE.load(atomic::Ordering::Relaxed) == 2
+            || CPFAIL_N.fetch_add(1, atomic::Ordering::Relaxed) % 3 == 2) { return Err(()); }
     let c = &ms.cache;
     let mut idx: Vec<usize> = Vec::new();
     idx.try_reserve_exact(c.npinned).map_err(|_| ())?;
@@ -1227,20 +1243,20 @@ pub(crate) fn cp_write(job: &mut CpJob, port: u32) -> CpIo {
         crc = crc32_upd(crc, &job.jimg);
         io.ok &= jwrite(job, k, &job.jimg, &mut io.reg_cmds[REG_CP]);
     }
+    let pre_t = pre_tail_write(dev, job.big, crc, &mut job.cp_buf, job.pack_base + 1 + job.pack_cap as u64,
+                               job.zero_tail, job.tail_sums.as_deref(), &mut io.reg_cmds[REG_CP]);
     io.reg_ns[REG_CP] += sched::monotonic_ns().saturating_sub(t);
     let tf = sched::monotonic_ns();
     io.ok &= dflush(dev);
     io.flush_ns += sched::monotonic_ns().saturating_sub(tf);
     if !io.ok { io.home_ok = false; return io; }
-    w32(&mut job.cp_buf, CPJ_CRC_OFF, crc);
-    cp_seal(&mut job.cp_buf);
     let t = sched::monotonic_ns();
     io.reg_cmds[REG_CP] += 1;
     io.commit_sent = true;
     // Linux's view of the pack, in the same flush as the commit block. Only a
     // big_cp volume reads it back, so elsewhere a failed write does not fail the commit.
     let (c_ok, t_ok) = commit_pack(dev, job.big, job.cp_blkno, job.payload, &job.cp_buf, job.pack_base + 1 + job.pack_cap as u64,
-                                   job.zero_tail, job.tail_sums.as_deref(), &mut io.reg_cmds[REG_CP]);
+                                   job.zero_tail, job.tail_sums.as_deref(), pre_t, &mut io.reg_cmds[REG_CP]);
     io.ok &= c_ok;
     io.home_ok &= t_ok;
     let tf = sched::monotonic_ns();
@@ -1985,7 +2001,7 @@ pub(crate) fn recover(ms: &mut MountState, rf_start: u32, tail: u32) -> u32 {
                 let img: &[u8; BLOCK_SIZE] = r.imgs[q * BLOCK_SIZE..(q + 1) * BLOCK_SIZE].try_into().unwrap();
                 if addr < ms.sb.main_blkaddr || nid == 0 { continue; }
                 ms.cache.write(ms.dev, addr as u64, img);
-                nat_update(ms, nid, addr);
+                crate::nat_update_owned(ms, nid, Some(r.ino), addr);
                 if nid >= ms.cp.next_free_nid { ms.cp.next_free_nid = nid + 1; }
             }
             if r.dentry { dentry = Some(r.pino); }
@@ -2339,17 +2355,17 @@ fn cp_emergency_in(ms: &mut MountState, umount: bool, a: &mut Vec<u32>, b: &mut 
             k += 1;
         }
     }
+    let zero = ok && core::mem::replace(&mut ms.dur.tail_dirty[pack as usize], false);
+    let mut cmds = 0;
+    let pre_t = ok && pre_tail_write(dev, ms.sb.big_cp(), crc, &mut cp_buf, pbase + pack_room(ms) as u64, zero, sums.as_deref(), &mut cmds);
     ok &= dflush(dev);
+    if !ok && zero { ms.dur.tail_dirty[pack as usize] = true; }
     let mut sent = false;
     if ok {
         // Phase 2: the commit block.
         sent = true;
-        w32(&mut cp_buf, CPJ_CRC_OFF, crc);
-        cp_seal(&mut cp_buf);
-        let zero = core::mem::replace(&mut ms.dur.tail_dirty[pack as usize], false);
-        let mut cmds = 0;
         let (c_ok, t_ok) = commit_pack(dev, ms.sb.big_cp(), cp_blkno, ms.sb.cp_payload, &cp_buf, pbase + pack_room(ms) as u64, zero,
-                                       sums.as_deref(), &mut cmds);
+                                       sums.as_deref(), pre_t, &mut cmds);
         ok &= c_ok;
         if !t_ok { ms.dur.tail_dirty[pack as usize] = true; }
         ok &= dflush(dev);

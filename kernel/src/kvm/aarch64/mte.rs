@@ -26,8 +26,7 @@ pub(in super::super) fn host_has_mte() -> bool {
 
 /// Set every tag of the frame `pa` to zero (STGM over the page through a Tagged alias).
 fn clear_page_tags(pa: u64) -> bool {
-    use mm::kva::{iounmap, vmap, CacheMode};
-    let Some(va) = vmap(&[pa & !0xfff], CacheMode::Tagged) else { return false };
+    let Some(va) = kenv::a64::vmap_tagged(pa & !0xfff) else { return false };
     let gmid: u64;
     unsafe { core::arch::asm!("mrs {}, S3_1_C0_C0_4", out(reg) gmid, options(nomem, nostack)); }
     let bs = 4u64 << (gmid & 0xf); // GMID_EL1.BS: log2 of the STGM block in words
@@ -55,7 +54,7 @@ fn clear_page_tags(pa: u64) -> bool {
             out("x9") _, out("x10") _,
         );
     }
-    iounmap(va);
+    kenv::a64::iounmap(va);
     true
 }
 
@@ -63,8 +62,7 @@ const GRANULES: usize = MTE_GRANULES_PER_PAGE;
 
 /// Run `body` on the page `pa` mapped Tagged with SCTLR_EL2.ATA set and interrupts masked (as `clear_page_tags`).
 fn with_tagged_page(pa: u64, body: impl FnOnce(u64)) -> bool {
-    use mm::kva::{iounmap, vmap, CacheMode};
-    let Some(va) = vmap(&[pa & !0xfff], CacheMode::Tagged) else { return false };
+    let Some(va) = kenv::a64::vmap_tagged(pa & !0xfff) else { return false };
     let (dsave, ssave): (u64, u64);
     unsafe {
         core::arch::asm!("mrs {}, daif", "msr daifset, #0xf", "mrs {}, sctlr_el2", out(reg) dsave, out(reg) ssave, options(nomem, nostack));
@@ -74,7 +72,7 @@ fn with_tagged_page(pa: u64, body: impl FnOnce(u64)) -> bool {
     unsafe {
         core::arch::asm!("dsb ish", "msr sctlr_el2, {}", "isb", "msr daif, {}", in(reg) ssave, in(reg) dsave, options(nomem, nostack));
     }
-    iounmap(va);
+    kenv::a64::iounmap(va);
     true
 }
 
@@ -97,6 +95,10 @@ fn read_page_tags(pa: u64, out: &mut [u8; GRANULES]) -> bool {
 }
 
 /// Set the allocation tags of frame `pa` from `tags` (low 4 bits of each byte).
+/// Context of the flattened `mtetag_set_tagged` closure.
+struct TagWrite<'a> { pa: u64, tags: &'a [u8; GRANULES] }
+fn write_tags_cb(ctx: *mut u8) -> bool { let w = unsafe { &*(ctx as *const TagWrite) }; write_page_tags(w.pa, w.tags) }
+fn clear_tags_cb(pa: usize) -> bool { clear_page_tags(pa as u64) }
 fn write_page_tags(pa: u64, tags: &[u8; GRANULES]) -> bool {
     with_tagged_page(pa, |va| unsafe {
         core::arch::asm!(
@@ -134,23 +136,24 @@ impl Vm {
         let mut tags = [0u8; GRANULES];
         while left > 0 {
             let Some((hva, _)) = self.slots.lock().gpa_to_hva(ipa) else { ret = -14; break };
-            let pin = || sched::with_current_address_space_mut(|as_| as_.pin_user_page(hva as usize, !from_guest)).flatten();
+            let pin = || kenv::a64::pin_user_page(hva as usize, !from_guest);
             let pa = match pin() {
                 Some(pa) => pa,
                 None => {
-                    sched::prefault_user_page(hva as usize);
+                    kenv::prefault_user_page(hva as usize);
                     match pin() { Some(pa) => pa, None => { ret = -14; break } }
                 }
             };
             let ok = if from_guest {
-                let ok = if mm::mtetag::is_marked(pa) { read_page_tags(pa as u64, &mut tags) } else { tags = [0; GRANULES]; true };
+                let ok = if kenv::a64::mtetag_is_marked(pa) { read_page_tags(pa as u64, &mut tags) } else { tags = [0; GRANULES]; true };
                 ok && unsafe { ua::copy_to_user(user, tags.as_ptr(), GRANULES) } == 0
             } else if unsafe { ua::copy_from_user(tags.as_mut_ptr(), user, GRANULES) } != 0 {
                 false
             } else {
-                mm::mtetag::set_tagged(pa, || write_page_tags(pa as u64, &tags))
+                let mut w = TagWrite { pa: pa as u64, tags: &tags };
+                kenv::a64::mtetag_set_tagged(pa, write_tags_cb, &mut w as *mut TagWrite as *mut u8)
             };
-            mm::vmm::unpin_user_page(pa);
+            kenv::unpin_user_page(pa);
             if !ok { ret = -14; break; }
             ipa += 4096;
             user += GRANULES;
@@ -173,7 +176,7 @@ impl Vm {
         if t.iter().any(|w| w.as_ref().map_or(false, |w| w.strong_count() > 0)) { return -22; }
         // Slots made earlier must already be MTE-capable.
         if !self.slots_mte_ok() { return -22; }
-        mm::mtetag::set_copy_hook(copy_frame_tags);
+        kenv::a64::mtetag_set_copy_hook(copy_frame_tags);
         self.mte.store(true, Ordering::Release);
         drop(t);
         0
@@ -190,25 +193,13 @@ impl Vm {
 
     /// Linux `kvm_vma_mte_allowed` over `[hva, hva+len)`: anonymous and shmem VMAs only (holes are not checked).
     pub(in super::super) fn range_mte_ok(hva: u64, len: u64) -> bool {
-        let end = hva.saturating_add(len);
-        sched::with_current_address_space_mut(|as_| {
-            let mut p = hva as usize;
-            while (p as u64) < end {
-                match as_.vma_mte_allowed(p) {
-                    Some(true) => {}
-                    Some(false) => return false,
-                    None => return true,
-                }
-                p = as_.vma_end(p).unwrap_or(usize::MAX);
-            }
-            true
-        }).unwrap_or(true)
+        kenv::a64::vma_range_mte_allowed(hva, len)
     }
 
     /// Before stage 2 maps frame `pa`: clear its allocation tags once (`mm::mtetag`, Linux `PG_mte_tagged`). The
     /// mark belongs to the physical frame, so unmapping and re-pinning the same frame keeps the guest's tags;
     /// it is dropped only when the frame is freed. A racing vCPU cannot map a half-cleared page (`PREP` lock).
     pub(in super::super) fn mte_prepare(&self, pa: u64) -> bool {
-        mm::mtetag::prepare(pa as usize, || clear_page_tags(pa))
+        kenv::a64::mtetag_prepare(pa as usize, clear_tags_cb)
     }
 }

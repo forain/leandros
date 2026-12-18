@@ -88,6 +88,9 @@ pub fn prog_get(id: u32) -> bool {
 /// Drop one reference (fd close).
 pub fn prog_put(id: u32) { let mut st = STATE.lock(); drop_ref(&mut st, id); }
 
+/// Live programs (for /proc/kobjcount).
+pub fn prog_count() -> usize { STATE.lock().progs.len() }
+
 pub fn prog_exists(id: u32) -> bool { STATE.lock().progs.contains_key(&id) }
 
 /// PROG_ATTACH. `prog` and `replace` are program ids resolved from fds.

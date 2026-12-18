@@ -28,7 +28,7 @@ struct Inner {
     clock: i64,
 }
 
-pub struct RamFs { inner: Mutex<Inner> }
+pub struct RamFs { inner: Mutex<Inner>, /** test knob: unlink_x reports this inode (nonzero) as its victim, as if a rename raced the unlink */ pub fake_victim: core::sync::atomic::AtomicU64, /** test knob: run with the new inode number inside create_x/link_x, after the mutation and before it returns */ pub after_create: Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>> }
 
 fn ns_idx(ns: XattrNs) -> u8 { match ns { XattrNs::User => 0, XattrNs::Trusted => 1, XattrNs::Security => 2, XattrNs::System => 3 } }
 fn ns_prefix(i: u8) -> &'static [u8] {
@@ -102,15 +102,17 @@ fn check_name(name: &[u8]) -> R<()> {
 }
 
 impl RamFs {
+    fn run_after_create(&self, ino: u64) { let h = self.after_create.lock().clone(); if let Some(h) = h { h(ino); } }
     pub fn new() -> Arc<RamFs> {
         let mut i = Inner { nodes: BTreeMap::new(), next_ino: 1, next_gen: 0, clock: 1_000_000 };
         let r = i.mk(S_IFDIR | 0o755, 1, &Cx::root(), 0);
         debug_assert_eq!(r, 1);
-        Arc::new(RamFs { inner: Mutex::new(i) })
+        Arc::new(RamFs { inner: Mutex::new(i), fake_victim: core::sync::atomic::AtomicU64::new(0), after_create: Mutex::new(None) })
     }
 }
 
 impl SuperOps for RamFs {
+    fn trait_mutations(&self) -> bool { true }
     fn info(&self) -> FsInfo {
         FsInfo { magic: 0x8584_58f6, name: "ramfs", features: FsFeatures(FsFeatures::XATTR),
                  wpolicy: WritePolicy::Memory, blksize: 4096, max_file: u64::MAX >> 1,
@@ -208,6 +210,27 @@ impl InodeOps for RamFs {
             i.touch_dir(dir.0);
         }
         Ok(i.entry(ino))
+    }
+    // `PostAttrs` hooks (fscore.pattr): the post-op attributes, read right after the mutation (RamFs is test-only).
+    fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
+        let tmp = matches!(n, NewNode::Tmpfile);
+        let e = self.create(dir, name, n, mode, cx)?;
+        self.run_after_create(e.ino.0);
+        Ok((e, PostAttrs { dir: if tmp { None } else { self.getattr(dir).ok() }, ..PostAttrs::NONE }))
+    }
+    fn link_x(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<(Entry, PostAttrs)> {
+        let e = self.link(ino, dir, name, cx)?;
+        self.run_after_create(e.ino.0);
+        Ok((e, PostAttrs { dir: self.getattr(dir).ok(), ..PostAttrs::NONE }))
+    }
+    fn unlink_x(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<PostAttrs> {
+        let v = self.lookup(dir, name, cx).map(|e| e.ino).ok();
+        self.unlink(dir, name, rmdir, cx)?;
+        Ok(PostAttrs { dir: self.getattr(dir).ok(), dir2: None, victim: v.and_then(|v| { let v = match self.fake_victim.load(core::sync::atomic::Ordering::Relaxed) { 0 => v.0, f => f }; self.getattr(Ino(v)).ok().map(|a| (v, a)) }) })
+    }
+    fn rename_x(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<PostAttrs> {
+        self.rename(od, on, nd, nn, f, cx)?;
+        Ok(PostAttrs { dir: self.getattr(od).ok(), dir2: if nd != od { self.getattr(nd).ok() } else { None }, victim: None })
     }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
         check_name(name)?;

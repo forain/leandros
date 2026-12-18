@@ -95,7 +95,7 @@ use crate::kenv::sched::ksync::KMutex;
 use crate::kenv::irq::{IrqHandler, IrqReturn, MsixTable};
 use crate::kenv::IrqWait;
 
-use crate::blkdev::{self, BlkErr, BlkReq, BlockDevice};
+use crate::blkdev::{self, BlkBuf, BlkErr, BlkReq, BlockDevice};
 use crate::partscan;
 use crate::kenv::pci::{serial_debug, PciDevice, PciFunction};
 
@@ -1251,7 +1251,23 @@ impl CtrlState {
 
 /// One request: a read, write or flush of `len` bytes at `lba` through `ptr`.
 /// `pages` (non-null) names `len / 4096` pinned pages by physical address: the data goes there with no bounce copy.
-struct Req { op: u8, lba: u64, ptr: *mut u8, len: usize, fua: bool, pages: *const u64, err: Option<CmdErr> }
+struct Req { op: u8, lba: u64, ptr: *mut u8, len: usize, fua: bool, pages: *const u64, err: Option<CmdErr>,
+             /// Merged write: `nsegs` `(ptr, len)` pairs in order replace `ptr` (null/0 otherwise).
+             segs: *const (*const u8, usize), nsegs: usize }
+
+/// Copy `len` bytes at byte offset `off` of a merged write's segments to `dst`.
+unsafe fn copy_segs(segs: *const (*const u8, usize), nsegs: usize, mut off: usize, mut dst: *mut u8, mut len: usize) {
+    for i in 0..nsegs {
+        let (p, l) = *segs.add(i);
+        if off >= l { off -= l; continue; }
+        let n = (l - off).min(len);
+        core::ptr::copy_nonoverlapping(p.add(off), dst, n);
+        dst = dst.add(n);
+        len -= n;
+        off = 0;
+        if len == 0 { return; }
+    }
+}
 
 /// One command's worth of a request.
 struct Chunk { r: usize, off: usize, len: usize, slot: usize, gen: u32, tries: u32, t0: u64, limit: u64, aborted: bool, done: bool }
@@ -1421,7 +1437,7 @@ impl Ctrl {
                     } else {
                         let (prp1, p2) = if r.pages.is_null() {
                             if r.op == IO_WRITE {
-                                unsafe { core::ptr::copy_nonoverlapping(r.ptr.add(c.off), slot.data, c.len); }
+                                unsafe { if r.nsegs != 0 { copy_segs(r.segs, r.nsegs, c.off, slot.data, c.len); } else { core::ptr::copy_nonoverlapping(r.ptr.add(c.off), slot.data, c.len); } }
                             }
                             (slot.data_phys as u64, match c.len.div_ceil(page) {
                                 0 | 1 => 0,
@@ -1577,7 +1593,7 @@ impl Ns {
     fn rw(&self, write: bool, fua: bool, lba: u64, ptr: *mut u8, len: usize, nowait: bool) -> Result<(), BlkErr> {
         self.check(lba, len)?;
         let c = self.ctrl;
-        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr, len, fua, pages: core::ptr::null(), err: None }];
+        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr, len, fua, pages: core::ptr::null(), err: None, segs: core::ptr::null(), nsegs: 0 }];
         c.exec_reqs(self.nsid, self.ss(), &mut r, nowait);
         if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
         Ok(())
@@ -1614,7 +1630,7 @@ impl BlockDevice for Ns {
         if write && c.read_only.load(Ordering::Relaxed) { return Some(Err(self.refuse_write())); }
         let len = pages.len() * 4096;
         if let Err(e) = self.check(lba, len) { return Some(Err(e)); }
-        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr: core::ptr::null_mut(), len, fua: false, pages: pages.as_ptr(), err: None }];
+        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr: core::ptr::null_mut(), len, fua: false, pages: pages.as_ptr(), err: None, segs: core::ptr::null(), nsegs: 0 }];
         let epoch = c.core.disabled.load(Ordering::SeqCst);
         c.exec_reqs(self.nsid, self.ss(), &mut r, false);
         if let Some(e) = r[0].err {
@@ -1657,12 +1673,25 @@ impl BlockDevice for Ns {
         let mut out: alloc::vec::Vec<Result<(), BlkErr>> = alloc::vec::Vec::with_capacity(reqs.len());
         let mut rq: alloc::vec::Vec<Req> = alloc::vec::Vec::with_capacity(reqs.len());
         let mut idx: alloc::vec::Vec<usize> = alloc::vec::Vec::with_capacity(reqs.len());
+        // Segment tables of merged writes; they must outlive `exec_reqs` (Vec heap buffers do not move).
+        let mut tabs: alloc::vec::Vec<alloc::vec::Vec<(*const u8, usize)>> = alloc::vec::Vec::new();
         for (i, r) in reqs.iter_mut().enumerate() {
             let ro = self.ctrl.read_only.load(Ordering::Relaxed);
-            let pre = if r.write && ro { Err(self.refuse_write()) } else { self.check(r.lba, r.buf.len()) };
+            let write = r.buf.is_write();
+            let len = r.buf.len();
+            let pre = if write && ro { Err(self.refuse_write()) } else { self.check(r.lba, len) };
             out.push(pre);
             if pre.is_ok() {
-                rq.push(Req { op: if r.write { IO_WRITE } else { IO_READ }, lba: r.lba, ptr: r.buf.as_mut_ptr(), len: r.buf.len(), fua: false, pages: core::ptr::null(), err: None });
+                let (ptr, segs, nsegs) = match &mut r.buf {
+                    BlkBuf::Read(b) => (b.as_mut_ptr(), core::ptr::null(), 0),
+                    BlkBuf::Write(b) => (b.as_ptr() as *mut u8, core::ptr::null(), 0),
+                    BlkBuf::WriteV(v) => {
+                        tabs.push(v.iter().map(|s| (s.as_ptr(), s.len())).collect());
+                        let t = tabs.last().unwrap();
+                        (core::ptr::null_mut(), t.as_ptr(), t.len())
+                    }
+                };
+                rq.push(Req { op: if write { IO_WRITE } else { IO_READ }, lba: r.lba, ptr, len, fua: false, pages: core::ptr::null(), err: None, segs, nsegs });
                 idx.push(i);
             }
         }
@@ -1674,6 +1703,9 @@ impl BlockDevice for Ns {
         }
         out
     }
+    /// The controller's per-command limit (MDTS-bounded; grows with PRP lists).
+    fn max_transfer(&self) -> usize { self.ctrl.max_xfer }
+    fn queued(&self) -> bool { true }
     fn flush(&self) -> Result<(), BlkErr> {
         // Read-only: nothing was written, and Flush is on the never-send list.
         let c = self.ctrl;
@@ -1683,7 +1715,7 @@ impl BlockDevice for Ns {
             _ => return Ok(()),
         }
         if !c.flush_logged.swap(true, Ordering::Relaxed) { nlog!("{}: first Flush command sent (VWC=1)", self.name); }
-        let mut r = [Req { op: IO_FLUSH, lba: 0, ptr: core::ptr::null_mut(), len: 0, fua: false, pages: core::ptr::null(), err: None }];
+        let mut r = [Req { op: IO_FLUSH, lba: 0, ptr: core::ptr::null_mut(), len: 0, fua: false, pages: core::ptr::null(), err: None, segs: core::ptr::null(), nsegs: 0 }];
         c.exec_reqs(self.nsid, self.ss(), &mut r, false);
         if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
         Ok(())

@@ -104,11 +104,12 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     fuse_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     f2fs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     memfs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
-    // /dev as a memfs instance (docs/design/devtmpfs.md S2): knob devtmpfs.memfs=, default on (=0 restores).
+    // /dev is a memfs instance (docs/design/devtmpfs.md).
     vfs_server::devtmpfs::set_cmdline(crate::boot_cmdline().unwrap_or(""));
-    if vfs_server::devtmpfs::enabled() {
+    {
         let r = memfs_server::devtmpfs_init();
-        serial_print_str(if r == 0 { "[INIT] devtmpfs on memfs\n" } else { "[INIT] ERROR: devtmpfs mount failed\n" });
+        if r != 0 { panic!("devtmpfs: mounting /dev on memfs failed (rc={}); refusing to boot with a degraded /dev", r); }
+        serial_print_str("[INIT] devtmpfs on memfs\n");
     }
     #[cfg(feature = "drv-fuse-fs")]
     if let Some(p) = fuse_server::init(0) {
@@ -129,8 +130,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
 
     // /dev/video0: V4L2 capture over UVC cameras (ENODEV until one enumerates).
     crate::syscall::v4l2::init();
-    #[cfg(feature = "drv-kvm")]
-    crate::syscall::kvm_dev::init();
+    crate::kvm_slot::init();
 
     // Initialize PipeWire server
     match pipewire_server::init(crate::boot_cmdline().unwrap_or("")) {
@@ -207,8 +207,10 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // procfs: partial synth mount at /proc (families moved off the VFS intercepts; procfs.synth=0 leaves it all to the old path).
     procfs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     if procfs_server::mount() != 0 { serial_print_str("[procfs] mount failed\n"); }
+    mm::kstack::set_trace(crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|w| w == "kstack.trace=1")));
     // sysfs: the synthetic tree (fscore::synth) at /sys, replacing the staged-on-disk skeleton.
     {
+        sysfs_server::kern::TEST_ATTR.store(crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|w| w == "sysfs.test=1")), core::sync::atomic::Ordering::Relaxed);
         let r = sysfs_server::mount(cfg!(feature = "rpi5"));
         if r != 0 { serial_print_str("[sysfs] mount failed\n"); }
     }
@@ -302,6 +304,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         dma_epoch: |i| drivers::blkdev::dma_epoch(i),
         flush: |i| drivers::blkdev::flush(i),
         io_stats: |i| drivers::blkdev::io_stats(i),
+        io_merges: |i| drivers::blkdev::io_write_merges(i),
         set_rw: |i| match drivers::blkdev::describe(i) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>
                 core::str::from_utf8(&d.name[..d.nlen as usize])

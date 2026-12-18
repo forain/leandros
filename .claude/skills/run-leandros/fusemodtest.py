@@ -139,7 +139,7 @@ def main():
         check("rmmod is EBUSY while mounted, module Live", re.search(r"EBM_RC=[1-9]", o) is not None and "fuse Live" in o, o.strip()[-200:])
         check("umount with an open file is EBUSY; after close umount works, mount gone, rmmod works", re.search(r"UMBUSY_RC=[1-9]", o) is not None and "DOWN_RC=0" in o and re.search(r"DOWN_RC=0\s*\n0\s*\n(?:[^\n]*\n)?RM_RC=0", o) is not None, o.strip()[-260:])
         # the whole fuse suite under =m
-        o = run("kmodctl load fuse; /bin/fusetest > /tmp/ft.out 2>&1; echo FT_RC=$?; echo PASSES=$(grep -c ': PASS' /tmp/ft.out); grep ': FAIL' /tmp/ft.out; echo FT_END", 580)
+        o = run("kmodctl load fuse; /bin/fusetest > /tmp/ft.out 2>&1; echo FT_RC=$?; echo PASSES=$(grep -c ': PASS' /tmp/ft.out); grep ': FAIL' /tmp/ft.out; grep -E ': (PASS|FAIL)' /tmp/ft.out | tail -n 2; echo FT_END", 580)
         mp = re.search(r"PASSES=(\d+)", o)
         check("fusetest: every check passes with FUSE_FS=m", "FT_RC=0" in o and mp is not None and int(mp.group(1)) >= 80 and ": FAIL" not in o.split("PASSES=", 1)[-1], o.strip()[-300:])
         o = run("kmodctl rmmod fuse; echo FTRM_RC=$?; grep -c '^fuse ' /proc/modules")

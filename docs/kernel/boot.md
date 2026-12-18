@@ -161,9 +161,9 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 
 | Knob | Default | Effect | Page |
 |---|---|---|---|
-| `fscore.fs=` | all on | `none`, `-f2fs`, `-xfs`, `-fuse`: keep that filesystem on its previous path | [fscore](../servers/fscore.md) |
+| `fscore.fs=` | all on | `none`, `-xfs`, `-fuse`: keep that filesystem on its previous path (ignored for f2fs, which has no legacy path) | [fscore](../servers/fscore.md) |
 | `fscore.pcache=` | `1` | per-CPU path cache: `0` off, `verify` compare | [fscore](../servers/fscore.md) |
-| `procfs.synth=`, `devtmpfs.memfs=`, `tmpfs.memfs=` | `1` | `0` restores the previous VFS-served `/proc` arms, `/dev`, tmpfs | [fscore](../servers/fscore.md) |
+| `procfs.synth=`, `tmpfs.memfs=` | `1` | `0` restores the previous VFS-served `/proc` arms, tmpfs | [fscore](../servers/fscore.md) |
 | `memfd.memfs=` | `0` | `1` puts `memfd_create` on memfs | [fscore](../servers/fscore.md) |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, `recover`, `8` | xfs mount policy and cache | [filesystems](../servers/filesystems.md#xfs) |
 | `f2fs.mra=` | `8` | f2fs metadata readahead batch | [filesystems](../servers/filesystems.md) |

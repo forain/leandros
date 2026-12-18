@@ -83,6 +83,7 @@ pub fn set_state(id: KmodId, s: State) {
 
 /// Drop an entry and its (empty) registration set.
 pub fn remove(id: KmodId) {
+    super::exports::owner_caches_unbind(id);
     vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::MODULE);
     ENTRIES.lock().retain(|m| m.id != id);
     REGS.lock().retain(|r| r.0 != id);
@@ -99,6 +100,32 @@ pub fn reg_count(id: KmodId) -> usize { REGS.lock().iter().filter(|r| r.0 == id)
 
 pub fn name_of(id: KmodId) -> [u8; 32] {
     ENTRIES.lock().iter().find(|m| m.id == id).map_or([0; 32], |m| m.name)
+}
+
+/// Lock-free "is this caller module X" check for kapis that run in IRQ / tick context, where `name_of`
+/// (a plain `ENTRIES` lock) is not allowed. `bind` runs in process context (name check, once); `is` is one
+/// atomic load. `registry::remove` calls `unbind` before the entry goes away; KmodIds are never reused (gate D1),
+/// so a cleared cache cannot match a later, different module.
+pub struct OwnerCache { id: AtomicU16, name: &'static str }
+
+impl OwnerCache {
+    pub const fn new(name: &'static str) -> Self { Self { id: AtomicU16::new(0), name } }
+    /// Process context only. True when `owner` (normalised through the running generation) is the module `name`.
+    pub fn bind(&self, owner: KmodId) -> bool {
+        let id = super::gate::owner(owner);
+        if id.0 == 0 { return false; }
+        if self.id.load(Ordering::Acquire) == id.0 { return true; }
+        let nm = name_of(id);
+        if super::name_str(&nm) != self.name { return false; }
+        let _ = self.id.compare_exchange(0, id.0, Ordering::AcqRel, Ordering::Acquire);
+        self.id.load(Ordering::Acquire) == id.0
+    }
+    /// Lock-free, IRQ-safe: false until `bind` succeeded for this module.
+    pub fn is(&self, owner: KmodId) -> bool {
+        let c = self.id.load(Ordering::Acquire);
+        c != 0 && super::gate::owner(owner).0 == c
+    }
+    pub fn unbind(&self, id: KmodId) { let _ = self.id.compare_exchange(id.0, 0, Ordering::AcqRel, Ordering::Acquire); }
 }
 
 pub fn for_each(f: &mut dyn FnMut(&ModInfo)) {
@@ -150,6 +177,7 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         RegKind::V3D => { drivers::v3d_class::unregister(); true }
         RegKind::HEVC => true, // permanent: the table is never withdrawn
         RegKind::VIRTIO_GPU => true, // permanent: the ops table is never withdrawn
+        RegKind::KVM => false, // permanent: never released; the slot is leaked and the module stays Failed
         RegKind::WIFI_STACK => true, // permanent: the class table is never withdrawn
         RegKind::WORKQ => { super::exports::wq_release(handle); true }
         RegKind::FBHOLD => { super::exports::fbhold_release(owner, handle); true }
@@ -184,6 +212,7 @@ pub fn busy_reason(id: KmodId) -> Option<&'static str> {
             RegKind::HEVC => return Some("video decoder registered"),
             RegKind::WIFI_STACK => return Some("wifi stack registered"),
             RegKind::VIRTIO_GPU => return Some("virtio-gpu in use"),
+            RegKind::KVM => return Some("kvm in use"),
             RegKind::BRINGUP => return Some("gpu bring-up in progress"),
             RegKind::FSTYPE => { if super::exports::fs_busy(id, h) { return Some("filesystem in use"); } }
             RegKind::CHRDEV => { if super::exports::chrdev_busy(h) { return Some("device in use"); } }

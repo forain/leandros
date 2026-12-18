@@ -751,8 +751,20 @@ unsafe fn t_big_evict() -> bool {
         if want > 0 {
             pressure = mmap(core::ptr::null_mut(), want, PROT_READ | PROT_WRITE, 0x22, -1, 0);
             if pressure as isize != -1 {
+                // Touch in steps and stop once the cache has given pages back
+                // (plus a margin): the goal is to force eviction, not to take
+                // every last frame; other consumers make the free count at
+                // sampling time an overestimate, which let the OOM killer fire.
+                let mut i = 0;
+                let mut after = 0usize;
+                while i < want {
+                    *pressure.add(i) = 1; i += PS;
+                    if i % (16 << 20) == 0 {
+                        let e = pcache_val(b"evicted").unwrap_or(0) + pcache_val(b"emergency_evicted").unwrap_or(0);
+                        if e > ev0 + em0 { after += 16 << 20; if after >= (64 << 20) { break; } }
+                    }
+                }
                 plen = want;
-                let mut i = 0; while i < want { *pressure.add(i) = 1; i += PS; }
             } else { pressure = core::ptr::null_mut(); }
         }
     }

@@ -221,7 +221,30 @@ kfs_ops! {
     lookup2: fn(usize, u64, *const u8, usize, *const Cx, *mut Entry, *mut KNegTtl) -> i32;
     /// The kernel's `Serve` of this superblock exists: the `kapi_serve_*` callbacks now take `sb`.
     serve_bound: fn(usize);
+
+    // ---- ABI v4: calls through an open handle, copy_file_range, poll edge (lane fusegaps) ----
+    /// (sb, ino, fh, sa, cx, attr out) -> 0 or -errno: `setattr` through open handle `fh` (ftruncate).
+    setattr_fh: fn(usize, u64, u64, *const SetAttr, *const Cx, *mut Attr) -> i32;
+    /// (sb, ino, fh, attr out, ttl ns out) -> 0 or -errno: `getattr_ttl` through open handle `fh` (fstat).
+    getattr_fh: fn(usize, u64, u64, *mut Attr, *mut u64) -> i32;
+    /// (sb, src ino, src fh, src off, dst ino, dst fh, dst off, len, cx) -> bytes or -errno.
+    copy_file_range: fn(usize, u64, u64, u64, u64, u64, u64, u64, *const Cx) -> i64;
+    /// (sb) -> the edge counter of the readiness `poll` reports.
+    poll_seq: fn(usize) -> u64;
+
+    // ---- ABI v5: mapping redirect (lane ovlmmap3) ----
+    /// (sb, ino, fh, shared, out) -> 0 (`out` set), 1 (no target) or -errno: the real file a mapping of open file `fh` must map.
+    map_target: fn(usize, u64, u64, u32, *mut KRealTarget) -> i32;
+    // (lane fusemmap2, same ABI v5)
+    /// (sb, ino, fh, off, dst, len, cx) -> bytes or -errno: `FileOps::read_fault` (a page fault fills the page cache even for DIRECT_IO).
+    read_fault: fn(usize, u64, u64, u64, *mut u8, usize, *const Cx) -> i64;
 }
+
+/// Target of a mapping redirect (`map_target`, `KLayer.real`). `kind` `KRT_INO`: inode `ino` of superblock `sb` on `port`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KRealTarget { pub size: u32, pub kind: u32, pub port: u32, pub sb: u32, pub ino: u64 }
+pub const KRT_INO: u32 = 1;
 
 /// `create_open` answer: `has_open` says whether the filesystem opened the file as part of the create.
 #[repr(C)]
@@ -373,6 +396,9 @@ pub struct KLayer {
     /// (ctx, ino, name or null, nlen, has_name): `has_name` 1 = invalidate the entry, 0 = drop the inode.
     pub notify: Option<extern "C" fn(usize, u64, *const u8, usize, u32)>,
     pub release: Option<extern "C" fn(usize)>,
+    // ---- ABI v5 (size handshake: the kernel writes only `min(size the module set, its own size)` bytes) ----
+    /// (ctx, ino, fh, out) -> 0 (`out` set) or 1 (no redirect target for this layer file).
+    pub real: Option<extern "C" fn(usize, u64, u64, *mut KRealTarget) -> i32>,
 }
 
 /// `kapi_ovl_stage_info`: the staged mount a module's `get_tree` builds its overlay from.
@@ -407,6 +433,8 @@ pub mod sys_fsk {
         pub fn kapi_copy_raw(dst: *mut u8, src: *const u8, len: usize) -> usize;
         /// Wake every poller (`sched::wake_poll`).
         pub fn kapi_poll_wake();
+        /// Wake the pollers whose interest names poll object (class, index) (`sched::wake_poll_tagged(poll_tag(..))`).
+        pub fn kapi_poll_wake_class(class: u32, index: u32);
         /// `block_on_poll_*`: prepare (deadline in `kapi_monotonic_ns` units, 0 = none), then commit
         /// (sleep until woken or the deadline) or cancel. Only from a thread that may sleep.
         pub fn kapi_poll_prepare_until(deadline_ns: u64);

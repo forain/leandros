@@ -34,6 +34,9 @@ pub const OPENDIR: u32 = 27;
 pub const READDIR: u32 = 28;
 pub const RELEASEDIR: u32 = 29;
 pub const FSYNCDIR: u32 = 30;
+pub const IOCTL: u32 = 39;
+pub const POLL: u32 = 40;
+pub const COPY_FILE_RANGE: u32 = 47;
 pub const ACCESS: u32 = 34;
 pub const CREATE: u32 = 35;
 pub const INTERRUPT: u32 = 36;
@@ -60,11 +63,18 @@ pub const F_ABORT_ERROR: u32 = 1 << 21;
 pub const F_MAX_PAGES: u32 = 1 << 22;
 pub const F_WRITEBACK_CACHE: u32 = 1 << 16;
 pub const F_SETXATTR_EXT: u32 = 1 << 29;
+/// INIT carries `flags2` (high 32 flag bits) in both directions.
+pub const F_INIT_EXT: u32 = 1 << 30;
+/// flags2 bit 4 (FUSE_DIRECT_IO_ALLOW_MMAP): mmap of a FOPEN_DIRECT_IO file is allowed and goes through the page cache.
+pub const F2_DIRECT_IO_ALLOW_MMAP: u32 = 1 << 4;
+/// flags2 bits offered in INIT.
+pub const WANT_FLAGS2: u32 = F2_DIRECT_IO_ALLOW_MMAP;
 /// What this kernel side offers in INIT; the reply's flags are the intersection actually used.
 pub const WANT_FLAGS: u32 = F_ASYNC_READ | F_ATOMIC_O_TRUNC | F_EXPORT_SUPPORT | F_BIG_WRITES | F_AUTO_INVAL_DATA
-    | F_DO_READDIRPLUS | F_READDIRPLUS_AUTO | F_PARALLEL_DIROPS | F_ABORT_ERROR | F_MAX_PAGES | F_SETXATTR_EXT | F_WRITEBACK_CACHE;
+    | F_DO_READDIRPLUS | F_READDIRPLUS_AUTO | F_PARALLEL_DIROPS | F_ABORT_ERROR | F_MAX_PAGES | F_SETXATTR_EXT | F_WRITEBACK_CACHE | F_INIT_EXT;
 // Notifications (reply with unique 0; `error` carries the code).
 pub const NOTIFY_INVAL_INODE: i32 = 2;
+pub const NOTIFY_POLL: i32 = 1;
 pub const NOTIFY_STORE: i32 = 4;
 pub const NOTIFY_RETRIEVE: i32 = 5;
 pub const NOTIFY_INVAL_ENTRY: i32 = 3;

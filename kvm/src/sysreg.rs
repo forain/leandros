@@ -106,7 +106,7 @@ const fn build() -> [u64; N_STATIC] {
     l[n] = abi::KVM_REG_ARM_PSCI_VERSION;
     l
 }
-static LIST: [u64; N_STATIC] = build();
+static LIST: [u64; N_STATIC] = build(); // kvm-static-ok: const-built, immutable
 
 /// The registers a VM that enabled `KVM_CAP_ARM_MTE` adds (Linux `mte_visibility`).
 pub const MTE_REGS: [u64; 4] = [abi::sys::RGSR_EL1, abi::sys::GCR_EL1, abi::sys::TFSR_EL1, abi::sys::TFSRE0_EL1];
@@ -127,7 +127,7 @@ const fn build_mte() -> [u64; N_STATIC_MTE] {
     l[N_STATIC_MTE - 1] = LIST[N_STATIC - 1];
     l
 }
-static LIST_MTE: [u64; N_STATIC_MTE] = build_mte();
+static LIST_MTE: [u64; N_STATIC_MTE] = build_mte(); // kvm-static-ok: const-built, immutable
 
 /// [`reg_list`] for a vCPU of a VM with `KVM_CAP_ARM_MTE` enabled (`mte`): adds RGSR/GCR/TFSR/TFSRE0.
 pub fn reg_list_for(mte: bool) -> &'static [u64] {

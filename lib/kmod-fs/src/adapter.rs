@@ -168,6 +168,16 @@ impl InodeOps for ModFs {
         let mut a = Attr::default();
         match f(self.sb, ino.0, sa, cx, &mut a) { 0 => Ok(a), r => Err(e(r)) }
     }
+    fn setattr_fh(&self, ino: Ino, fh: Fh, sa: &SetAttr, cx: &Cx) -> R<Attr> {
+        let Some(f) = self.ops.setattr_fh else { return self.setattr(ino, sa, cx) };
+        let mut a = Attr::default();
+        match f(self.sb, ino.0, fh.0, sa, cx, &mut a) { 0 => Ok(a), r => Err(e(r)) }
+    }
+    fn getattr_fh(&self, ino: Ino, fh: Fh) -> R<(Attr, u64)> {
+        let Some(f) = self.ops.getattr_fh else { return self.getattr_ttl(ino) };
+        let (mut a, mut t) = (Attr::default(), 0u64);
+        match f(self.sb, ino.0, fh.0, &mut a, &mut t) { 0 => Ok((a, t)), r => Err(e(r)) }
+    }
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let f = self.ops.readdir.ok_or(ENOTDIR)?;
         let mut s: &mut dyn DirSink = sink;
@@ -251,6 +261,12 @@ impl FileOps for ModFs {
         let f = self.ops.read_file.ok_or(EOPNOTSUPP)?;
         match f(self.sb, ino.0, fh.0, off, dst, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
     }
+    fn read_fault(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
+        match self.ops.read_fault {
+            None => self.read_file(ino, fh, off, dst, len, cx),
+            Some(f) => match f(self.sb, ino.0, fh.0, off, dst, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) },
+        }
+    }
     fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
         let f = self.ops.write_file.ok_or(EROFS)?;
         match f(self.sb, ino.0, fh.0, off, src, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
@@ -264,6 +280,28 @@ impl FileOps for ModFs {
         let r = f(self.sb, ino.0, fh.0, cmd, &mut k);
         arg.data.truncate(k.len.min(cap));
         if r >= 0 { Ok(r) } else { Err(Errno((-r) as i32)) }
+    }
+    fn poll_seq(&self) -> u64 { self.ops.poll_seq.map_or(0, |f| f(self.sb)) }
+    fn copy_file_range(&self, s: Ino, sfh: Fh, so: u64, d: Ino, dfh: Fh, doff: u64, len: u64, cx: &Cx) -> R<u64> {
+        let f = self.ops.copy_file_range.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, s.0, sfh.0, so, d.0, dfh.0, doff, len, cx) { r if r >= 0 => Ok(r as u64), r => Err(Errno((-r) as i32)) }
+    }
+    /// A stacking fs's uncached read (a redirected shared mapping makes the overlay read through the real layer):
+    /// the module's `read_run` fills `dst` (which may be user memory; the module runs in the caller's context).
+    fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        let f = self.ops.read_run.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, ino.0, off, dst, len) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
+    }
+    fn map_target(&self, ino: Ino, fh: Fh, shared: bool) -> R<Option<stack::RealTarget>> {
+        // A v4 module has no slot: no target, and the kernel keeps its old answer (ENODEV for a shared map).
+        let Some(f) = self.ops.map_target else { return Ok(None) };
+        let mut t = KRealTarget { size: core::mem::size_of::<KRealTarget>() as u32, ..Default::default() };
+        match f(self.sb, ino.0, fh.0, shared as u32, &mut t) {
+            0 if t.kind == KRT_INO => Ok(Some(stack::RealTarget::Ino { port: t.port, sb: SbId(t.sb), ino: t.ino })),
+            0 => Err(EIO),
+            1 => Ok(None),
+            r => Err(Errno((-r) as i32)),
+        }
     }
     fn poll(&self, ino: Ino, fh: Fh, ev: u32) -> R<u32> {
         match self.ops.poll {

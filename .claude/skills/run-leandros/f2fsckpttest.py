@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""f2fsckpttest.py [aarch64|x86_64] [--n N] [--count-only|--cut-only] [--cut-mode plain|cfg]
+"""f2fsckpttest.py [aarch64|x86_64] [--n N] [--count-only|--cut-only] [--cut-mode plain|cfg] [--cpfsync [--cpfail 1|2]]
 
 Atomic small writes on f2fs (lane f2fsckpt3), on a fresh 64 MiB volume attached as
 an extra disk (run id `<caller>-f2fsckpt`).
@@ -16,6 +16,16 @@ an extra disk (run id `<caller>-f2fsckpt`).
          generation 1 or 2 (stage 3: generation 2) and fsck must pass again.
 --cut-mode M runs the cut cases of that pattern only (implies --cut-only); runtests schedules
 count, cut plain and cut cfg as three commands (lane slowsplit), each on its own VM.
+--cpfsync [--n N] (lane vblkchunk) concurrent fsyncs during checkpoints: a guest 40 MiB writer loop (pressure
+         checkpoints) plus 4 loops that create file cpf/f<k>.<n> (content n), fsync it and print `ACK k n`; the
+         host SIGKILLs the machine a few seconds in, fsck, and after recovery every acked file must exist whole.
+--rfnid (lane rfnat) roll-forward NAT owner: create f (1 block), sync; a 2000-block fsync'ed dd allocates
+         an indirect node after the last checkpoint; the host SIGKILLs right after the ACK. After recovery
+         (serial shows the roll-forward line) mount, umount; our fsck and Linux fsck.f2fs --dry-run must be clean.
+--cpfail N (with --cpfsync, lane cpfail) boots with `f2fs.cpfail=N` (1: every 3rd checkpoint snapshot fails, 2: all fail,
+         so every checkpoint goes through the emergency zero-copy commit); each iteration's serial log must show the
+         armed knob and the fallback path (mode 1: `writing back under the lock`, mode 2: `emergency (zero-copy) commit`
+         and no `checkpoint refused`). Same kill / fsck / remount / acked-files-whole checks.
 Exit 0 iff everything passes."""
 import os
 import hostclean
@@ -37,6 +47,7 @@ os.environ["LEANDROS_RUN_ID"] = f"{caller}-f2fsckpt" if caller else "f2fsckpt"
 os.environ.pop("LEANDROS_USB_STICK", None)
 sys.path.insert(0, HERE)
 import driver  # noqa: E402
+import imgclone  # noqa: E402
 
 
 def relabel(img):
@@ -56,6 +67,15 @@ def fsck(img, strict_leaks):
     return r.returncode == 0, "\n    ".join(tail[-8:])
 
 
+def linux_fsck(img):
+    """Read-only Linux fsck.f2fs on the image: (clean, summary). Skipped (clean) if the tool is missing."""
+    if not shutil.which("fsck.f2fs"):
+        return True, "fsck.f2fs not installed (skipped)"
+    r = subprocess.run(["fsck.f2fs", "--dry-run", img], capture_output=True, text=True, timeout=600)
+    bad = [l for l in (r.stdout + r.stderr).splitlines() if "[ASSERT]" in l or "[Fail]" in l or "unreachable" in l]
+    return r.returncode == 0 and not bad, "; ".join(bad[:6])
+
+
 def main(argv):
     try:
         return _main(argv)
@@ -68,7 +88,8 @@ def main(argv):
 
 def _main(argv):
     arch = os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
-    n, do_count, do_cut = 100, True, True
+    n, do_count, do_cut, do_cpf, do_rfn = 100, True, True, False, False
+    cpfail = 0
     cut_modes = ("plain", "cfg")
     i = 0
     while i < len(argv):
@@ -81,6 +102,14 @@ def _main(argv):
             do_cut = False
         elif a == "--cut-only":
             do_count = False
+        elif a == "--cpfsync":
+            do_cpf = True; do_count = False; do_cut = False
+        elif a == "--rfnid":
+            do_rfn = True; do_count = False; do_cut = False
+        elif a == "--cpfail":
+            cpfail = int(argv[i + 1]); i += 1
+            if cpfail not in (1, 2):
+                sys.exit(__doc__)
         elif a == "--cut-mode":
             cut_modes = (argv[i + 1],); do_count = False; i += 1
         else:
@@ -126,6 +155,16 @@ def _main(argv):
             return False
         return True
 
+    if cpfail and do_cpf:
+        src = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
+        bimg = os.path.join(out, f"boot-{arch}.img")
+        if os.path.exists(bimg):
+            os.unlink(bimg)
+        if subprocess.run([*imgclone.CPC, src, bimg], stderr=subprocess.DEVNULL).returncode != 0:
+            shutil.copyfile(src, bimg)
+        subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), bimg, f"f2fs.cpfail={cpfail}"],
+                       check=True, stdout=subprocess.DEVNULL)
+        os.environ["LEANDROS_DISK_IMAGE"] = bimg
     driver.cmd_stop()
     if do_count:
         boot()
@@ -203,6 +242,105 @@ def _main(argv):
             if not ok:
                 fails.append(f"cut {mode} stage {stage}: fsck of the crashed image")
             prev = (mode, stage, d)
+    if do_cpf:
+        iters = n if n != 100 else 8
+        guest = ("mkdir -p /mnt/ck/cpf; "
+                 "(while :; do dd if=/dev/zero of=/mnt/ck/cpf/big bs=1M count=40 conv=fsync status=none 2>/dev/null; done) & "
+                 "for k in 1 2 3 4; do (n=0; while :; do n=$((n+1)); echo $n > /mnt/ck/cpf/f$k.$n && sync /mnt/ck/cpf/f$k.$n "
+                 "&& echo ACK $k $n; done) & done; wait")
+        acked = {}
+        for it in range(iters + 1):
+            boot()
+            if not mount():
+                hard_kill(); break
+            bad = []
+            for k, nn in acked.items():
+                o = run(f"ls -l /mnt/ck/cpf/f{k}.{nn} 2>&1; echo CHK $(cat /mnt/ck/cpf/f{k}.{nn}) ENDCHK", 60)
+                if not re.search(rf"CHK {nn} ENDCHK", o):
+                    bad.append(f"f{k}.{nn}: {o[-400:]!r}")
+            print(f"cpfsync iter {it}: verify {len(acked)} acked files: {'PASS' if not bad else 'FAIL'} {bad}", flush=True)
+            fails += [f"cpfsync iter {it}: {b}" for b in bad]
+            if it < iters:
+                run("umount /mnt/ck && echo UMOUNT_OK", 120)
+                ok, detail = fsck(img, strict_leaks=False)
+                print(f"cpfsync iter {it}: fsck after recovery: {'PASS' if ok else 'FAIL'}\n    {detail}", flush=True)
+                if not ok: fails.append(f"cpfsync iter {it}: fsck after recovery")
+                if not mount():
+                    hard_kill(); break
+            if it == iters:
+                run("umount /mnt/ck && echo UMOUNT_OK", 120)
+                ok, detail = fsck(img, strict_leaks=False)
+                print(f"cpfsync final fsck: {'PASS' if ok else 'FAIL'}\n    {detail}", flush=True)
+                if not ok: fails.append("cpfsync final fsck")
+                driver.cmd_stop(); break
+            run("rm -rf /mnt/ck/cpf; sync; echo RM_OK", 240)
+            acked = {}
+            ser = driver._Serial()
+            try:
+                ser.pump(0.2)
+                start = len(ser.buf)
+                driver._type_line(ser, guest, 10.0 * driver.wait_scale(arch))
+                ser.pump(60, until=lambda b: len(re.findall(rb"ACK \d+ \d+", bytes(b[start:]))) >= 8)
+                ser.pump(2.0 + 1.5 * (it % 4))
+                text = bytes(ser.buf[start:]).decode("latin1")
+            finally:
+                ser.close()
+            slog = ""
+            if cpfail:
+                try:
+                    slog = open(driver.SERIAL_FULL_LOG, errors="replace").read()
+                except OSError:
+                    pass
+                gates = [(f"cpfail test armed: mode {cpfail}", True)]
+                gates.append(("writing back under the lock", True) if cpfail == 1 else
+                             ("emergency (zero-copy) commit", True))
+                if cpfail == 2:
+                    gates.append(("checkpoint refused", False))
+                for pat, want in gates:
+                    got = pat in slog
+                    print(f"cpfsync iter {it}: serial {'has' if want else 'lacks'} {pat!r}: {'PASS' if got == want else 'FAIL'}", flush=True)
+                    if got != want:
+                        fails.append(f"cpfsync iter {it}: serial {'lacks' if want else 'has'} {pat!r}")
+            hard_kill()
+            for m in re.finditer(r"ACK (\d) (\d+)\r?\n", text):
+                acked[m.group(1)] = max(acked.get(m.group(1), 0), int(m.group(2)))
+            if not acked:
+                fails.append(f"cpfsync iter {it}: no ACK before the kill: {text[-300:]!r}"); break
+            ok, detail = fsck(img, strict_leaks=False)
+            print(f"cpfsync iter {it}: killed after {sum(acked.values())} acked fsyncs; fsck of the crashed image: {'PASS' if ok else 'FAIL'}\n    {detail}", flush=True)
+            if not ok: fails.append(f"cpfsync iter {it}: fsck of the crashed image")
+    if do_rfn:
+        boot()
+        if mount():
+            run("rm -rf /mnt/ck/*; dd if=/dev/zero of=/mnt/ck/f bs=4k count=1 conv=fsync status=none; sync; echo SEED_OK", 120)
+            ser = driver._Serial()
+            try:
+                ser.pump(0.2)
+                start = len(ser.buf)
+                driver._type_line(ser, "dd if=/dev/urandom of=/mnt/ck/f bs=4k count=2000 conv=notrunc,fsync status=none; echo RFACK_$((1+1))", 10.0 * driver.wait_scale(arch))
+                ser.pump(60, until=lambda b: b"RFACK_2" in bytes(b[start:]))
+                got = b"RFACK_2" in bytes(ser.buf[start:])
+            finally:
+                ser.close()
+            hard_kill()
+            if not got:
+                fails.append("rfnid: no ACK before the kill")
+            else:
+                boot()
+                if mount():
+                    dm = run("dmesg | grep -c 'roll-forward'; echo DM_END", 60)
+                    rf = re.search(r"(\d+)\s+DM_END", dm.replace("\r", ""))
+                    print(f"rfnid: roll-forward lines in dmesg: {rf.group(1) if rf else '?'}", flush=True)
+                    if not rf or rf.group(1) == "0":
+                        fails.append("rfnid: no roll-forward on the remount (the cut missed the fsync window)")
+                    run("umount /mnt/ck && echo UMOUNT_OK", 120)
+                driver.cmd_stop()
+                ok, detail = fsck(img, strict_leaks=False)
+                print(f"rfnid: our fsck: {'PASS' if ok else 'FAIL'}\n    {detail}", flush=True)
+                if not ok: fails.append("rfnid: our fsck")
+                ok, detail = linux_fsck(img)
+                print(f"rfnid: Linux fsck.f2fs: {'PASS' if ok else 'FAIL'}\n    {detail}", flush=True)
+                if not ok: fails.append("rfnid: Linux fsck.f2fs")
     print(f"f2fsckpttest: {'PASS' if not fails else 'FAIL'} {fails}")
     return 0 if not fails else 1
 

@@ -247,6 +247,24 @@ fn writeback_error_is_reported_once_per_open_file_errseq() {
 }
 
 #[test]
+fn writeback_error_reaches_the_superblock_errseq_once_per_open_file() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    e.fs.put(INO, pattern(2 * P));
+    let mut a = fm.maps.sb.sample();
+    assert_eq!(wr(&fm, 2 * P as u64, 0, b"abc"), 3);
+    e.fs.fail.store(true, Relaxed);
+    assert_eq!(writeback_sb(&fm, 10), (0, 1));
+    assert_eq!(fm.maps.sb.check(&mut a), Err(EIO), "syncfs sees the background error");
+    assert_eq!(fm.maps.sb.check(&mut a), Ok(()), "once");
+    let mut b = fm.maps.sb.sample();
+    assert_eq!(fm.maps.sb.check(&mut b), Ok(()), "an opener after the error sees nothing new");
+    let mut c = 0u32;
+    e.fs.fail.store(false, Relaxed);
+    assert_eq!(fm.maps.sb.check(&mut c), Err(EIO), "an fd that never sampled still sees the seen error once (sample 0)");
+}
+
+#[test]
 fn dirty_throttle_bounds_dirty_pages_and_cannot_deadlock() {
     let e = env(4096);
     let fm = e.fm(WritePolicy::Back);
@@ -467,4 +485,81 @@ fn stale_cache_size_is_refreshed_not_treated_as_busy() {
     e.st.set_size(key(&fm), P as u64); // the cache believes the file is one page long
     assert_eq!(rd(&fm, d.len() as u64, 0, d.len()), d);
     assert!(e.st.is_cached(key(&fm), 15), "served from the cache, not the uncached fallback");
+}
+
+#[test]
+fn mapping_lifecycle_raw_pending_and_forget_if() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    e.fs.put(INO, pattern(2 * P));
+    let m = fm.maps.get(INO);
+    assert_eq!(m.err.raw(), 0);
+    assert!(!m.err.pending());
+    let mut fd1 = m.err.sample();
+    assert_eq!(wr(&fm, 2 * P as u64, 0, b"abc"), 3);
+    e.fs.fail.store(true, Relaxed);
+    let _ = fsync(&fm, INO, None, &mut fd1, true);
+    assert!(m.err.raw() != 0 && !m.err.pending());
+    drop(m);
+    // reported error: sweepable (not pending)
+    assert!(fm.maps.forget_if(INO, |x| !x.err.pending()));
+    assert!(fm.maps.peek(INO).is_none());
+    // an unseen error is pending: the sweep predicate keeps it
+    let m2 = fm.maps.get(Ino(9001));
+    m2.err.set(EIO);
+    assert!(m2.err.pending());
+    drop(m2);
+    assert!(!fm.maps.forget_if(Ino(9001), |x| !x.err.pending()));
+    let mut late = 0u32;
+    assert_eq!(fm.maps.get(Ino(9001)).err.check(&mut late), Err(EIO));
+}
+
+// Fix 1: get() never evicts: any number of errored mappings stay (the cap is the sweeper's).
+#[test]
+fn get_never_evicts_errored_mappings() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    for i in 100..(100 + fscore::filemap::MAP_CAP as u64 + 10) { fm.maps.get(Ino(i)).err.set(EIO); }
+    assert_eq!(fm.maps.len(), fscore::filemap::MAP_CAP + 10);
+    let mut s = 0u32;
+    assert_eq!(fm.maps.get(Ino(100)).err.check(&mut s), Err(EIO));
+}
+
+// Fix 2: forget_if refuses while another holder (an in-flight writeback/fsync) has the mapping.
+#[test]
+fn forget_if_refuses_a_held_mapping_so_its_error_is_not_lost() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let mut fd = fm.maps.get(Ino(5000)).err.sample();
+    let held = fm.maps.get(Ino(5000)); // writeback in flight
+    assert!(!fm.maps.forget_if(Ino(5000), |x| x.err.raw() == 0), "held: kept");
+    held.err.set(EIO); // the error lands on the live mapping
+    drop(held);
+    assert_eq!(fm.maps.get(Ino(5000)).err.check(&mut fd), Err(EIO), "the open file still sees it");
+}
+
+// Fix 3: a sample of a dropped mapping never matches its successor, however many errors climb.
+#[test]
+fn old_sample_never_equals_a_later_mappings_sequence() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let ino = Ino(6000);
+    let m = fm.maps.get(ino);
+    for _ in 0..3 { m.err.set(EIO); let mut x = 0; let _ = m.err.check(&mut x); } // count climbs, each SEEN
+    let mut fd_old = m.err.sample();
+    drop(m);
+    assert!(fm.maps.forget_if(ino, |_| true));
+    for _ in 0..8 {
+        let m2 = fm.maps.get(ino);
+        assert_ne!(m2.err.sample(), fd_old, "a fresh sequence must not collide with the old sample");
+        m2.err.set(EIO);
+        let mut x = 0; let _ = m2.err.check(&mut x);
+        assert_ne!(m2.err.sample(), fd_old);
+        drop(m2);
+        fm.maps.forget(ino);
+    }
+    // and an old fd sees the successor's first error
+    let m3 = fm.maps.get(ino);
+    m3.err.set(EIO);
+    assert_eq!(m3.err.check(&mut fd_old), Err(EIO));
 }

@@ -249,8 +249,12 @@ impl FuseFs {
 
     /// Cached read of an open regular file; `None` = not cacheable here (DIRECT_IO, no key, ...).
     pub(super) fn cached_read(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> Option<R<usize>> {
+        self.cached_read_x(ino, fh, off, dst, len, cx, false)
+    }
+    /// `fault`: the read is a mapping's page fault, which fills the page cache even for a DIRECT_IO file.
+    pub(super) fn cached_read_x(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx, fault: bool) -> Option<R<usize>> {
         let hd = self.hd_of(ino, fh)?;
-        if hd.dir || hd.oflags & 1 != 0 { return None; }
+        if hd.dir || (hd.oflags & 1 != 0 && !fault) { return None; }
         if self.st.lock().nodes.get(&ino.0).map(|n| n.kind) != Some(S_IFREG) { return None; }
         let size = match self.cur_size(ino) { Ok(s) => s, Err(e) => return Some(Err(e)) };
         let r = self.with_fm(ino, fh, Self::cr(cx), WritePolicy::Through, |fm, key| {
@@ -347,14 +351,19 @@ impl FuseFs {
         let (id, off, sz) = (u64_at(p, 0), u64_at(p, 8), u32_at(p, 16) as usize);
         let data = &p[24..];
         let sz = sz.min(data.len());
-        if sz == 0 || off.checked_add(sz as u64).is_none() || !self.st.lock().nodes.contains_key(&id) { return; }
+        if sz == 0 || off.checked_add(sz as u64).map_or(true, |e| e > i64::MAX as u64) || !self.st.lock().nodes.contains_key(&id) { return; }
         let ino = Ino(id);
         let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, id)) else { return };
         if self.st.lock().nodes.get(&id).map(|n| n.kind) != Some(S_IFREG) { return; }
         let Some(size) = self.peek_size(ino, key) else { return };
         if KSTORE.file_size(key).is_none() { self.pc.keys.lock().insert(key); KSTORE.set_size(key, size); }
-        let end = (off + sz as u64).min(size);
-        if end <= off { return; }
+        let end = off + sz as u64;
+        // Linux fuse_notify_store: data past the end of the file extends i_size (until the next attribute refresh).
+        if end > size {
+            self.pc.local.lock().insert(id, Local { size: end, mtime_ns: kenv::realtime_ns() as i64 });
+            KSTORE.note_size(key, end);
+            self.sv.drop_inode(id);
+        }
         KSTORE.update_cached(key, off, &data[..(end - off) as usize]);
         let first = off.div_ceil(PG as u64);
         let last = end / PG as u64;

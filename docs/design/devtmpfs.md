@@ -173,10 +173,11 @@ real laptop (USB hid hotplug, Wi-Fi, i915) and Pi (V3D, brcmf) via device-update
 goal): `open+close /dev/null` and `stat /dev/dri/card0` loops (devtest `bench`) ≤1.3x of S1, else add a
 `/dev` negative/positive dcache in `Serve` before merge.
 
-**S4 `devtmpfs-rm`** — delete the `=0` path: RAMFS /dev rows, RAMFS_DIRS /dev rows, `devfs_*`, `dev_node_rdev`,
-/dev stat/access/getdents specials (~19150-19190, 18983), `lookup_device_rdev` path users, `block::lookup_dev_node`
-path users, PSEUDO_MOUNTS /dev row; knob becomes accepted-and-ignored. Gate: `grep -c '"/dev' lib.rs` down from
-~320 to the special-mount + fd-path report sites; full regress both arches.
+**S4 `devtmpfs-rm`** — DONE (lane devts4): the `devtmpfs.memfs=` knob, the PSEUDO_MOUNTS /dev row, the RAMFS /dev rows,
+the `devfs_*` name table (alias/gone, rename/link/unlink of static nodes) and the `!devtmpfs::on()` branches are gone; /dev is
+served only by the memfs devtmpfs. The mode/owner of every /dev node is the node's own (memfs inode), so `chmod`/`chown`
+decide the open for registered devices too (cdevtest `dev_node_owner`, `dev_dyn_chmod`); `dyn_dev_meta` is only the
+creation-time default (`desired()`) plus the legacy non-/dev and pipewire-IPC checks.
 
 **S5 (optional) `devorigin`** — record the opening node (dev, ino, path) in the OFD for device fds; fstat and
 /proc/self/fd readlink use it (removes the fixed_ino trick and the mknod'd-console deviation).
@@ -213,3 +214,17 @@ Findings:
 - What is left (~3 %): `walk_fast` hit (hash, per-CPU cache CAS, 120-byte `Node` copies), the `SERVES` read lock in
   `with_direct`. A per-CPU /dev node memo validated by `cgen`/epoch would remove both.
 
+
+## Default node modes (lane devmodes)
+
+Defaults follow udev/Linux: `/dev/console` root:root 0600, `/dev/tty0..6` root:tty (gid 5) 0620, media
+controller nodes (major 239: `media*`, `media-request`) root:video 0660. `/dev/input/hotplug` (10,240) stays 0666:
+it is a read-only uevent stream read by the libudev stand-in in processes outside the `input` group. Non-root
+openers of the tightened nodes were checked: the libseat shim runs as root, greetd/COSMIC sessions inherit their
+stdio, and Firefox/ffmpeg decode users are in `video`.
+
+`fstat` on a dynamic-device fd and `dyn_dev_may_write` (pipewire's legacy IPC gate) report/check the devtmpfs
+node's own mode and owner (`dyn_dev_node_meta`: the node is looked up by its registered path on the /dev mount), so
+chmod/chown of `/dev/pipewire` etc. take effect; the by-number table is only the fallback. A failing
+`devtmpfs_init` now panics at boot instead of leaving a degraded /dev.
+Tests: `cdevtest` `dev_default_modes`.

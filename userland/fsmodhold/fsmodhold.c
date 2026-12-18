@@ -1,6 +1,7 @@
 /* fsmodhold fd|mmap <file>: hold a file open (fd) or mapped (mmap, descriptor closed) until killed.
  * Prints "READY" once held; on SIGUSR1 it touches the file again (fd: pread 64 bytes at 1 MiB; mmap: read a
  * page it has not touched yet) and prints "READ n=<n> errno=<e>" / "TOUCH ok" / "SIGBUS".
+ * fsmodhold fdclose <file>: like fd, but SIGUSR1 close(2)s the descriptor (printing "CLOSED", then "REAPED" once delete_module(xfs) succeeds within 2 s, else "NOT_REAPED") and the process stays alive.
  * fsmodhold umountl <dir>: lazy umount (MNT_DETACH), then exit.
  * Used by fsmodtest (lane xfsmod): a file system module must survive an unmount under live holders. */
 #define _GNU_SOURCE
@@ -10,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -22,7 +24,7 @@ int main(int argc, char **argv)
 {
 	if (argc < 3) { fprintf(stderr, "usage: fsmodhold fd|mmap|umountl <file|dir>\n"); return 2; }
 	if (!strcmp(argv[1], "umountl")) { if (umount2(argv[2], MNT_DETACH)) { perror("umount2"); return 1; } return 0; }
-	int map = !strcmp(argv[1], "mmap");
+	int map = !strcmp(argv[1], "mmap"), fdclose = !strcmp(argv[1], "fdclose");
 	int fd = open(argv[2], O_RDONLY);
 	if (fd < 0) { perror("open"); return 1; }
 	volatile char *p = NULL;
@@ -40,7 +42,17 @@ int main(int argc, char **argv)
 		pause();
 		if (!got) continue;
 		got = 0;
-		if (map) { char c = p[32768]; (void)c; printf("TOUCH ok\n"); }
+		if (fdclose) {
+			int r = close(fd); printf("CLOSED rc=%d\n", r);
+			/* No exec, mmap or exit in between: this process itself retries delete_module(xfs) for 2 s. With the release hook the
+			 * reaper tears the detached mount down at once and the module goes; without it nothing reaps it (EBUSY forever). */
+			int reaped = 0;
+			for (int i = 0; i < 40 && !reaped; i++) {
+				if (syscall(SYS_delete_module, "xfs", 0) == 0 || errno == ENOENT) reaped = 1; else usleep(50000);
+			}
+			printf(reaped ? "REAPED\n" : "NOT_REAPED\n");
+		}
+		else if (map) { char c = p[32768]; (void)c; printf("TOUCH ok\n"); }
 		else { char b[64]; ssize_t n = pread(fd, b, sizeof b, 1 << 20); printf("READ n=%zd errno=%d\n", n, n < 0 ? errno : 0); }
 		fflush(stdout);
 	}

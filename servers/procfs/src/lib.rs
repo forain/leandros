@@ -123,7 +123,17 @@ impl fscore::synth::DirProvider for PidProv {
         let mut sp = if file == b"comm" {
             let (v, t) = (self.vname.clone(), self.tname.clone());
             let store: fscore::synth::Store = Arc::new(move |d: &[u8], cx: &fscore::types::Cx| vfs_server::proc_comm_store(&v, t.as_deref(), d, cx.pid).map_err(errno));
-            Spec::attr_cx_rw(show, store)
+            let mut sp = Spec::attr_cx_rw(show, store);
+            if let Some(tn) = self.tname.clone() {
+                // Thread comm: same-thread-group callers bypass DAC (Linux `proc_tid_comm_permission`); the gate decides write opens.
+                let v = self.vname.clone();
+                let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
+                    fscore::types::Access::Open(fl) if fl & 3 != 0 => vfs_server::proc_comm_open_gate(&v, &tn, cx.pid).map(|_| 0).map_err(errno),
+                    _ => Ok(0),
+                });
+                sp = sp.gated(gate).gate_decides_write();
+            }
+            sp
         } else { Spec::attr_cx(show) };
         if let fscore::synth::Kind::AttrCx { size, .. } = &mut sp.kind { *size = 0; }
         Some(sp.owned(u, g))

@@ -39,9 +39,9 @@ pub(super) fn check_extension(c: u32) -> Option<i32> {
 /// GIC node's `reg` entries 3/4 and `interrupts`), map GICH and publish it to the vGIC code.
 /// Leaves the v2 vGIC unoffered (`gich_va() == 0`) when anything is missing.
 fn gicv2_discover() {
-    use arch_aarch64::gic;
-    if gic::is_v3() { return; }
-    if gic::gich_base() == 0 {
+    use kenv::a64 as gic;
+    if gic::gic_is_v3() { return; }
+    if gic::gic_gich_base() == 0 {
         let mut found: Option<(usize, usize, u32)> = None;
         unsafe {
             boot::device_tree::for_each_compatible(&mut |n| {
@@ -57,28 +57,28 @@ fn gicv2_discover() {
             });
         }
         if let Some((h, v, m)) = found {
-            gic::set_platform(&gic::PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich: h, gicv: v, maint: m });
+            gic::gic_set_v2_frames(h, v, m);
         } else if cfg!(feature = "rpi5") {
             // Standard GIC-400 layout when the firmware DT omits the virtualization frames.
-            let d = gic::gicd_base();
-            gic::set_platform(&gic::PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich: d + 0x3000, gicv: d + 0x5000, maint: 25 });
+            let d = gic::gic_gicd_base();
+            gic::gic_set_v2_frames(d + 0x3000, d + 0x5000, 25);
         }
     }
-    let (h, v, m) = (gic::gich_base(), gic::gicv_base(), gic::maint_intid());
+    let (h, v, m) = (gic::gic_gich_base(), gic::gic_gicv_base(), gic::gic_maint_intid());
     if h == 0 || v == 0 { return; }
-    if m != 0 && m != gic::PPI_KVM_MAINT {
+    if m != 0 && m != gic::PPI_KVM_MAINT as u32 {
         serial_print_str("[KVM] GICv2: unexpected maintenance INTID, v2 vGIC off\n");
         return;
     }
-    let Some(va) = mm::kva::ioremap(h as u64, 0x1000, mm::kva::CacheMode::Uncached) else { return };
-    arch_aarch64::kvm::vgic_hw::set_gich_va(va);
+    let Some(va) = kenv::a64::ioremap_uncached(h as u64, 0x1000) else { return };
+    kenv::a64::set_gich_va(va);
     serial_print_str(&alloc::format!("[KVM] GICv2 vGIC: GICH={:#x} GICV={:#x} maint={}\n", h, v, m));
 }
 
 /// /dev/kvm exists only on a VHE host (kernel at EL2, E2H=1).
 /// Nothing to report before the host check on arm64.
 pub(super) fn early() {}
-pub(super) fn host_ready() -> bool { arch_aarch64::hyp::vhe() }
+pub(super) fn host_ready() -> bool { kenv::a64::hyp_vhe() }
 
 pub(super) fn install_backends() {
     set_arch_backend(&arch::BACKEND);
@@ -89,7 +89,7 @@ pub(super) fn install_backends() {
     kick::init();
 }
 
-pub(super) fn post_init() { log_bhb(arch_aarch64::kvm::bhb::init()); }
+pub(super) fn post_init() { log_bhb(kenv::a64::bhb_init()); }
 
 /// Clean+invalidate a frame to the PoC: a guest with its MMU off reads non-cacheable.
 pub(super) fn clean_to_poc(pa: usize) {
@@ -98,7 +98,7 @@ pub(super) fn clean_to_poc(pa: usize) {
         unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)); }
         4usize << ((ctr >> 16) & 0xf)
     }
-    let (va, line) = (mm::phys_to_virt(pa), dcache_line());
+    let (va, line) = (kenv::phys_to_virt(pa), dcache_line());
     let mut p = va;
     while p < va + 4096 {
         unsafe { core::arch::asm!("dc civac, {}", in(reg) p, options(nostack)); }
@@ -113,7 +113,7 @@ pub(super) fn sync_icache() {
 
 /// A frame of the host's GICV (GICv2 vGIC CPU interface) that stage 2 maps as Device memory: not a pinned page.
 pub(super) fn is_gicv_pa(pa: u64) -> bool {
-    let b = arch_aarch64::gic::gicv_base() as u64;
+    let b = kenv::a64::gic_gicv_base() as u64;
     b != 0 && pa >= b && pa < b + vm::GICV_SIZE
 }
 

@@ -11,8 +11,8 @@
 | tmpfs (memfd opt-in) | [`servers/memfs`](../../servers/memfs) | default on | one hidden superblock per tmpfs mount |
 | sysfs | `fscore::synth` | default | the path intercepts in the VFS are gone |
 | `/proc` | `fscore::synth` through `servers/procfs` | default (`procfs.synth=1`) | per-family migration, see below |
-| `/dev` | `memfs` (devtmpfs) | default (`devtmpfs.memfs=1`) | see [filesystems.md](filesystems.md#dev-on-memfs) |
-| f2fs | [`servers/f2fs`](../../servers/f2fs) | default (`fscore.fs`) | the old server path remains as a fallback |
+| `/dev` | `memfs` (devtmpfs) | always | see [filesystems.md](filesystems.md#dev-on-memfs) |
+| f2fs | [`servers/f2fs`](../../servers/f2fs) | only path | the old server path was deleted (`fscore.fs=-f2fs` and `fscore=0` are ignored with a log line) |
 | overlay | [`servers/overlay`](../../servers/overlay) | default | stacks other mounts; optional module |
 
 Design records with the measurements behind each row are under [`docs/design/`](../design/): `fscore-serve`, `fscore-mount`, `fscore-memfs`, `fscore-synth`, `fscore-procfs`, `fscore-filemap`, `fscore-odirect`, `fs-range-ops`, `fs-module-abi`, `devtmpfs`, `overlay`, `colddrop`.
@@ -61,10 +61,9 @@ A filesystem can be a loadable module (`XFS_FS`, `FUSE_FS`, `OVERLAY_FS` are `tr
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `fscore.fs=` | all on | comma list; `none` or `-f2fs`, `-xfs`, `-fuse` keep that filesystem on its old server path (f2fs also takes `fscore=0\|1` as a mount option) |
+| `fscore.fs=` | all on | comma list; `none` or `-xfs`, `-fuse` keep that filesystem on its old server path (f2fs ignores the knob and `fscore=0\|1`: its old path was deleted) |
 | `fscore.pcache=` | `1` | `0` off, `1` on, `verify` compare every hit with a fresh walk |
 | `procfs.synth=` | `1` | `0` or `off` restores the legacy `/proc` intercepts |
-| `devtmpfs.memfs=` | `1` | `0` or `off` restores the VFS-served `/dev` |
 | `tmpfs.memfs=` | `1` | `0` restores the old tmpfs in the VFS |
 | `memfd.memfs=` | `0` | `1` puts `memfd_create` on an anonymous-file memfs instance (seals, exe pin); off because it measured slower than the VMO pool |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, recover, `8` | force read-only; `norecovery` or `refuse` for a dirty log; block cache size (1 to 256 MiB) |

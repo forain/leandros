@@ -27,7 +27,8 @@ impl FsType for XfsType {
     fn get_tree(&self, ctx: &FsContext) -> R<Arc<dyn Fs>> {
         let dev = ctx.dev.ok_or(ENODEV)?;
         if !xfs_server::probe(dev) { return Err(EINVAL); }
-        let mut knobs = xfs_server::Knobs::DEFAULT;
+        // The `xfs.mountro=` / `xfs.dirty=` / `xfs.cache_mb=` boot knobs, as for `=y`; mount options fold in below.
+        let mut knobs = xfs_server::Knobs::from_cmdline(kmod_kapi::cmdline());
         for (k, _) in &ctx.params {
             match k.as_str() {
                 "ro" | "rw" | "nosuid" | "noexec" | "nodev" | "noatime" | "relatime" | "nofail" | "defaults" => {}

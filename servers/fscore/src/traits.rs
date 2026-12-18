@@ -57,10 +57,25 @@ pub trait SuperOps {
     /// The filesystem answers `VFS_IOCTL` itself through `FileOps::ioctl` (else the message goes to `legacy`).
     fn has_ioctl(&self) -> bool { false }
     /// TRANSITIONAL: a message not yet served by the traits (migration knob
-    /// `fscore.fs=<list>`); deleted when the last filesystem is migrated.
+    /// `fscore.fs=<list>`; xfs/fuse only, f2fs no longer uses it); deleted when the last filesystem is migrated.
     #[cfg(feature = "kernel")]
     fn legacy(&self, _m: &ipc::Message, _cx: &Cx) -> Option<ipc::Message> { None }
 }
+
+/// Post-operation attributes a filesystem computed inside the same lock hold as a namespace mutation (`fscore.pattr`):
+/// the generic layer replaces its cached copy instead of dropping it and re-fetching through `getattr`. Only ever
+/// consulted for an `Ok` result. `None` = the filesystem did not compute it (the cache entry is dropped as before).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct PostAttrs {
+    /// The directory the name was added to / removed from (`dir`; rename: the old parent).
+    pub dir: Option<Attr>,
+    /// rename only: the new parent (when it differs from the old one).
+    pub dir2: Option<Attr>,
+    /// The victim of unlink/rmdir as (inode number, attributes), only while the inode survives (a remaining link or an
+    /// open file). The generic layer publishes it only when the number is the inode it resolved before the call.
+    pub victim: Option<(u64, Attr)>,
+}
+impl PostAttrs { pub const NONE: PostAttrs = PostAttrs { dir: None, dir2: None, victim: None }; }
 
 pub trait InodeOps {
     /// ENOENT => negative dentry.
@@ -77,6 +92,10 @@ pub trait InodeOps {
         match self.lookup(dir, name, cx) { Ok(e) => Ok(Lookup::Pos(e)), Err(e) if e == ENOENT => Ok(Lookup::Neg(None)), Err(e) => Err(e) }
     }
     fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr>;
+    /// `setattr` called through open handle `fh` (ftruncate): remote filesystems pass the handle (FUSE FATTR_FH). Default: `setattr`.
+    fn setattr_fh(&self, ino: Ino, _fh: Fh, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.setattr(ino, sa, cx) }
+    /// `getattr_ttl` called through open handle `fh` (fstat; FUSE GETATTR_FH). Default: `getattr_ttl`.
+    fn getattr_fh(&self, ino: Ino, _fh: Fh) -> R<(Attr, u64)> { self.getattr_ttl(ino) }
     /// `cookie` 0 starts; each `push` carries the cookie to resume after it.
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()>;
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()>;
@@ -87,6 +106,26 @@ pub trait InodeOps {
     /// generic layer drop its negative dentry and open the existing file. Default: `create` only.
     fn create_open(&self, dir: Ino, name: &[u8], mode: u32, _flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
         self.create(dir, name, NewNode::Reg, mode, cx).map(|e| (e, None))
+    }
+    /// `create` that also reports the parent's post-op attributes (see `PostAttrs`). Default: `create`, no attributes.
+    fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
+        self.create(dir, name, n, mode, cx).map(|e| (e, PostAttrs::NONE))
+    }
+    /// `create_open` with the parent's post-op attributes. Default: `create_open`, no attributes.
+    fn create_open_x(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>, PostAttrs)> {
+        self.create_open(dir, name, mode, flags, cx).map(|(e, h)| (e, h, PostAttrs::NONE))
+    }
+    /// `link` with the parent's post-op attributes (the source's are in the returned `Entry`). Default: `link`.
+    fn link_x(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<(Entry, PostAttrs)> {
+        self.link(ino, dir, name, cx).map(|e| (e, PostAttrs::NONE))
+    }
+    /// `unlink`/`rmdir` with the parent's (and a surviving victim's) post-op attributes. Default: `unlink`.
+    fn unlink_x(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<PostAttrs> {
+        self.unlink(dir, name, rmdir, cx).map(|_| PostAttrs::NONE)
+    }
+    /// `rename` with both parents' post-op attributes. Default: `rename`.
+    fn rename_x(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<PostAttrs> {
+        self.rename(od, on, nd, nn, f, cx).map(|_| PostAttrs::NONE)
     }
     /// Server-side permission check (FUSE_ACCESS) for filesystems that do their own permission
     /// checking (`FsFeatures::NOPERM`): `mask` is `MAY_*` (R_OK|W_OK|X_OK bits). A filesystem without
@@ -114,6 +153,12 @@ pub trait FileOps {
     /// the layer cannot redirect). Err(ENODEV): a shared writable map that cannot be redirected.
     fn map_target(&self, _ino: Ino, _fh: Fh, _shared: bool) -> R<Option<crate::stack::RealTarget>> { Ok(None) }
     fn open(&self, _ino: Ino, _flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> { Ok(Default::default()) }
+    /// `open` that also checks the inode generation the generic layer resolved (`Some`): ESTALE when the inode
+    /// number now names another file (freed and reused between the lookup and the open). `None`: unknown, no check.
+    /// Default: ignore the generation.
+    fn open_gen(&self, ino: Ino, flags: u32, _gen: Option<u32>, cx: &Cx) -> R<(Fh, OpenFlags)> { self.open(ino, flags, cx) }
+    /// Test hook: called by fscore after the lookup and permission check of an open, before anything else touches the inode.
+    fn open_window(&self) {}
     /// Open of directory `ino` that needs neither the caller's credentials nor a handle (no gate): `Some` skips building the `Cx`.
     /// `None`: take the regular `open`.
     fn open_dir_fast(&self, _ino: Ino) -> Option<(Fh, OpenFlags)> { None }
@@ -126,10 +171,21 @@ pub trait FileOps {
     /// Filesystem-private ioctls only.
     fn ioctl(&self, _ino: Ino, _fh: Fh, _cmd: u32, _arg: &mut IoctlArg) -> R<i64> { Err(ENOTTY) }
     fn poll(&self, _ino: Ino, _fh: Fh, ev: u32) -> R<u32> { Ok(ev & (POLLIN | POLLOUT)) }
+    /// Edge counter of the readiness `poll` reports (remote filesystems bump it on a poll notification). Default 0.
+    fn poll_seq(&self) -> u64 { 0 }
+    /// `copy_file_range(2)` between two open files of this filesystem (FUSE_COPY_FILE_RANGE): bytes copied. EOPNOTSUPP: the
+    /// caller falls back to its read/write loop.
+    fn copy_file_range(&self, _s: Ino, _sfh: Fh, _so: u64, _d: Ino, _dfh: Fh, _doff: u64, _len: u64, _cx: &Cx) -> R<u64> { Err(EOPNOTSUPP) }
+    /// A file whose readiness changes (sysfs attribute): `(wake index, change seq)`; the kernel parks pollers on a key built
+    /// from the index and the filesystem wakes it on every change. None (default): always ready, never woken.
+    fn poll_info(&self, _ino: Ino, _fh: Fh) -> Option<(u32, u64)> { None }
     /// NO_CACHE / DIRECT_IO / proc.
     fn read_direct(&self, _ino: Ino, _fh: Fh, _off: u64, _dst: &mut [u8]) -> R<usize> { Err(EOPNOTSUPP) }
     /// Read through an open handle with the caller's credentials (remote filesystems). Default: `read_user`.
     fn read_file(&self, ino: Ino, _fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> { self.read_user(ino, off, dst, len) }
+    /// A page fault of a mapping reading through a held handle: like `read_file`, but a DIRECT_IO file (FUSE_DIRECT_IO_ALLOW_MMAP)
+    /// must leave the bytes in the page cache, which is all a shared mapping maps.
+    fn read_fault(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> { self.read_file(ino, fh, off, dst, len, cx) }
     /// Write through an open handle (`src` is kernel or user memory). Only with `trait_mutations`.
     fn write_file(&self, _ino: Ino, _fh: Fh, _off: u64, _src: *const u8, _len: usize, _cx: &Cx) -> R<usize> { Err(EROFS) }
     /// `fallocate` through an open handle; default: `fallocate`.

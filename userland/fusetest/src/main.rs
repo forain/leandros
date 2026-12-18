@@ -11,6 +11,7 @@ use leandros_libc::*;
 use leandros_libc::syscall::{syscall1, syscall2, syscall4};
 mod phase4;
 mod phase5;
+mod phase6;
 
 #[cfg(target_arch = "aarch64")] const SYS_NEWFSTATAT: usize = 79;
 #[cfg(target_arch = "x86_64")]  const SYS_NEWFSTATAT: usize = 262;
@@ -297,6 +298,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     phase3();
     phase4::phase4();
     phase5::phase5();
+    phase5::phase5_dio_mmap();
+    phase6::phase6();
     if unsafe { FAILS } != 0 { 1 } else { 0 }
 }
 

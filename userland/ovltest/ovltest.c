@@ -625,7 +625,7 @@ static void group_S(const char *tag)
     char c[NAME_N], p[256], q[256], b[64];
     OPQ = UX ? "user.overlay.opaque" : "trusted.overlay.opaque";
     const char *t = UX ? "ux" : "tx";
-    int tmpl = !strcmp(tag, "tmproot") || getenv("OVL_MODULE");   /* OVL_MODULE (set by ovlmodtest.py, overlay =m): no redirect target either; */ /* a legacy-tmpfs layer has no redirect target: a shared write is ENODEV */
+    int tmpl = !strcmp(tag, "tmproot");   /* a legacy-tmpfs layer has no redirect target: a shared write is ENODEV */
 #define T(what, expr) do { snprintf(c, sizeof c, "%s_S%s_%s", tag, t, what); errno = 0; check(c, (expr)); } while (0)
     build_rw_tree();
     T("mount", rw_mount(0) == 0);
@@ -770,9 +770,97 @@ static int ovlbench(void)
     close(fd); um(); umount("/mnt/ovlt"); return 0;
 }
 
-int main(void)
+/* maphold FILE: map a file shared RW, close the fd, keep the mapping across a umount/rmmod done by the caller. */
+static int maphold(const char *path)
+{
+    int fd = open(path, O_RDWR); if (fd < 0) { printf("maphold: open: %d\n", errno); return 1; }
+    if (ftruncate(fd, 8192) != 0) { printf("maphold: ftruncate: %d\n", errno); return 1; } /* a page past EOF would SIGBUS */
+    char *m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) { printf("maphold: mmap: %d\n", errno); return 1; }
+    close(fd);
+    memcpy(m, "BEFORE", 6);
+    printf("READY\n"); fflush(stdout);
+    for (int i = 0; i < 600 && access("/tmp/mh.go", F_OK) != 0; i++) usleep(100000);
+    memcpy(m + 4096, "AFTER", 5);
+    if (msync(m, 8192, MS_SYNC) != 0) { printf("maphold: msync: %d\n", errno); return 2; }
+    return 0;
+}
+
+/* A redirected mapping must never reach another filesystem's inode after its layer is unmounted and the port reused. */
+static void port_reuse(void)
+{
+    const char *B = "/mnt/ovpr", *U = "/mnt/ovpu"; char p[128];
+    mkdir(B, 0755); mkdir(U, 0755);
+    if (mount("tmpfs", B, "tmpfs", 0, "") != 0 || mount("tmpfs", U, "tmpfs", 0, "") != 0) { check("portreuse_setup", 0); return; }
+    snprintf(p, sizeof p, "%s/l", B); mkdir(p, 0755); snprintf(p, sizeof p, "%s/m", B); mkdir(p, 0755);
+    snprintf(p, sizeof p, "%s/u", U); mkdir(p, 0755); snprintf(p, sizeof p, "%s/w", U); mkdir(p, 0755);
+    snprintf(p, sizeof p, "%s/l/f", B); int lf = open(p, O_CREAT | O_WRONLY, 0644); char pg[8192]; memset(pg, 'L', sizeof pg); if (lf >= 0) { write(lf, pg, sizeof pg); close(lf); }
+    char o[256]; snprintf(o, sizeof o, "lowerdir=%s/l,upperdir=%s/u,workdir=%s/w", B, U, U);
+    char mp[128]; snprintf(mp, sizeof mp, "%s/m", B);
+    check("portreuse_mount", mount("overlay", mp, "overlay", 0, o) == 0);
+    snprintf(p, sizeof p, "%s/m/f", B); int fd = open(p, O_RDWR); check("portreuse_open", fd >= 0);
+    char *m = fd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    check("portreuse_mmap", m != MAP_FAILED);
+    if (m != MAP_FAILED) memcpy(m, "MINE", 4);
+    umount(mp); umount(U);
+    int ru = mount("tmpfs", U, "tmpfs", 0, "");
+    if (ru == 0) { snprintf(p, sizeof p, "%s/g", U); int g = open(p, O_CREAT | O_WRONLY, 0644); char o2[8192]; memset(o2, 'G', sizeof o2); if (g >= 0) { write(g, o2, sizeof o2); close(g); } }
+    if (m != MAP_FAILED) {
+        pid_t c = fork();
+        if (c == 0) { _exit(m[0] == 'G' || m[4096] == 'G' ? 7 : 0); }
+        int st = 0; waitpid(c, &st, 0);
+        check("portreuse_old_mapping_never_foreign", !(WIFEXITED(st) && WEXITSTATUS(st) == 7));
+    }
+    if (fd >= 0) {
+        char *m2 = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        int stale_ok = m2 == MAP_FAILED;
+        if (m2 != MAP_FAILED) { pid_t c = fork(); if (c == 0) _exit(m2[0] == 'G' ? 7 : 0); int st = 0; waitpid(c, &st, 0); stale_ok = !(WIFEXITED(st) && WEXITSTATUS(st) == 7); munmap(m2, 8192); }
+        check("portreuse_stale_fd_mmap", stale_ok);
+        close(fd);
+    }
+    if (m != MAP_FAILED) munmap(m, 8192);
+    umount(U); umount(B); rmdir(U); rmdir(B);
+}
+
+/* A layer file on a SUBMOUNT of the lower dir resolves to a port this overlay does not pin: a read-only / private map must
+ * still work on the overlay file itself (only a shared writable map is refused). */
+static void submount_ro_map(void)
+{
+    const char *B = "/mnt/ovsb", *U = "/mnt/ovsu"; char p[160];
+    mkdir(B, 0755); mkdir(U, 0755);
+    if (mount("tmpfs", B, "tmpfs", 0, "") != 0 || mount("tmpfs", U, "tmpfs", 0, "") != 0) { check("submap_setup", 0); return; }
+    snprintf(p, sizeof p, "%s/l", B); mkdir(p, 0755); snprintf(p, sizeof p, "%s/l/sub", B); mkdir(p, 0755);
+    int sm = mount("tmpfs", p, "tmpfs", 0, "") == 0;
+    snprintf(p, sizeof p, "%s/m", B); mkdir(p, 0755);
+    snprintf(p, sizeof p, "%s/u", U); mkdir(p, 0755); snprintf(p, sizeof p, "%s/w", U); mkdir(p, 0755);
+    snprintf(p, sizeof p, "%s/l/sub/g", B); int g = open(p, O_CREAT | O_WRONLY, 0644);
+    char pg[8192]; memset(pg, 'S', sizeof pg); if (g >= 0) { write(g, pg, sizeof pg); close(g); }
+    snprintf(p, sizeof p, "%s/l/f", B); g = open(p, O_CREAT | O_WRONLY, 0644); if (g >= 0) { write(g, pg, sizeof pg); close(g); }
+    char o[256]; snprintf(o, sizeof o, "lowerdir=%s/l,upperdir=%s/u,workdir=%s/w", B, U, U);
+    char mp[128]; snprintf(mp, sizeof mp, "%s/m", B);
+    int mounted = sm && mount("overlay", mp, "overlay", 0, o) == 0;
+    check("submap_mount", mounted);
+    if (mounted) {
+        const char *names[2] = { "sub/g", "f" };
+        for (int i = 0; i < 2; i++) {
+            snprintf(p, sizeof p, "%s/m/%s", B, names[i]); int fd = open(p, O_RDONLY);
+            if (fd < 0) { if (i == 0) printf("submap: %s not visible through the overlay (%d)\n", names[i], errno); continue; }
+            char *m = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0);
+            char nm[48]; snprintf(nm, sizeof nm, "submap_private_ro_%d", i);
+            check(nm, m != MAP_FAILED && m[0] == 'S' && m[8191] == 'S');
+            if (m != MAP_FAILED) munmap(m, 8192);
+            close(fd);
+        }
+        umount(mp);
+    }
+    snprintf(p, sizeof p, "%s/l/sub", B); umount(p);
+    umount(U); umount(B); rmdir(U); rmdir(B);
+}
+
+int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc >= 3 && !strcmp(argv[1], "maphold")) return maphold(argv[2]);
     if (getenv("OVLBENCH")) return ovlbench();
     if (geteuid() != 0) { printf("SKIP: not root\n"); return 0; }
     kernel_selftest();
@@ -802,13 +890,9 @@ int main(void)
         if (!strstr(cl, "ovl.vfsfs=0")) { rw_groups("/tmp", "tmproot"); rw_groups("/home", "f2fsleg"); }
         else printf("SKIP legacy-mount layers: ovl.vfsfs=0\n");
     }
-    {   /* f2fs layers need the volume served by fscore (kernel command line fscore.fs=f2fs) */
-        char cl[4096] = ""; int fd = open("/proc/cmdline", O_RDONLY);
-        if (fd >= 0) { ssize_t n = read(fd, cl, sizeof cl - 1); if (n > 0) cl[n] = 0; close(fd); }
-        { char *k = strstr(cl, "fscore.fs="); char *e = k ? strchr(k, ' ') : NULL; char *f = k ? strstr(k, "f2fs") : NULL;
-          if (f && (!e || f < e)) ovl_groups("/home", "f2fs");
-          else printf("SKIP f2fs layers: fscore.fs=f2fs not on the command line\n"); }
-    }
+    ovl_groups("/home", "f2fs");   /* f2fs is always served by fscore */
+    port_reuse();
+    submount_ro_map();
     printf("ovltest: %d passed, %d failed\n", npass, nfail);
     return nfail != 0;
 }

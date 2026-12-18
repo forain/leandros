@@ -103,16 +103,8 @@ static void cdev_many(void) {
     printf("cdevtest: cdev_many done (%d listed)\n", listed);
 }
 
-static int knob_on(void) {
-    char b[4096] = {0}; int f = open("/proc/cmdline", O_RDONLY);
-    if (f < 0) return 0;
-    int n = read(f, b, sizeof b - 1); close(f);
-    return n > 0 && !strstr(b, "devtmpfs.memfs=0") && !strstr(b, "devtmpfs.memfs=off");
-}
-
-/* S2 (devtmpfs.memfs=1): /dev is a memfs instance, nodes are ordinary inodes. */
+/* /dev is a memfs instance, nodes are ordinary inodes. */
 static void devtmpfs_memfs(void) {
-    if (!knob_on()) { printf("cdevtest: devtmpfs_memfs skipped (devtmpfs.memfs=0)\n"); return; }
     struct stat st, a, b; char buf[64];
     /* dev_mounts_line */
     FILE *m = fopen("/proc/mounts", "r"); int seen = 0;
@@ -162,8 +154,42 @@ static int selfctl(const char *cmd) {
     return n == (ssize_t)strlen(cmd) ? 0 : -e;
 }
 
+/* Default owner/mode (udev/Linux): console root 0600, ttyN root:tty 0620, media nodes root:video 0660;
+ * fstat on an open dynamic-device fd follows chmod (it used to report the by-number default). */
+static void dev_default_modes(void) {
+    struct stat st;
+    CHECK(stat("/dev/console", &st) == 0 && (st.st_mode & 07777) == 0600 && st.st_uid == 0 && st.st_gid == 0);
+    for (int i = 0; i <= 6; i++) {
+        char p[24]; snprintf(p, sizeof p, "/dev/tty%d", i);
+        CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 0620 && st.st_uid == 0 && st.st_gid == 5);
+    }
+    const char *media[] = { "/dev/media0", "/dev/media1", "/dev/media2" };
+    for (int i = 0; i < 3; i++)
+        if (stat(media[i], &st) == 0) CHECK((st.st_mode & 07777) == 0660 && st.st_uid == 0 && st.st_gid == 44);
+    /* the request node stays 0666: access is granted by the /dev/mediaN fd, the ioctl opens it with the caller's creds */
+    if (stat("/dev/media-request", &st) == 0) CHECK((st.st_mode & 07777) == 0666 && st.st_uid == 0 && st.st_gid == 0);
+    const char *dyn[] = { "/dev/pipewire", "/dev/netctl", "/dev/input/hotplug" };
+    for (int i = 0; i < 3; i++) {
+        int f = open(dyn[i], O_RDONLY);
+        if (f < 0) continue;
+        struct stat a, b;
+        CHECK(fstat(f, &a) == 0 && stat(dyn[i], &b) == 0 && a.st_mode == b.st_mode && a.st_gid == b.st_gid);
+        mode_t old = b.st_mode & 07777;
+        mode_t nm = old == 0600 ? 0640 : 0600;
+        CHECK(chmod(dyn[i], nm) == 0);
+        CHECK(fstat(f, &a) == 0 && (a.st_mode & 07777) == nm);
+        CHECK(chmod(dyn[i], old) == 0);
+        CHECK(fstat(f, &a) == 0 && (a.st_mode & 07777) == old);
+        close(f);
+        printf("cdevtest: fstat_after_chmod checked on %s\n", dyn[i]);
+        return;
+    }
+    /* pipewire legacy-port denial after chmod 0600 /dev/pipewire needs a pipewire client harness: not covered here */
+    printf("cdevtest: fstat_after_chmod skipped (no openable dynamic device)\n");
+}
+
 static void devtmpfs_dynamic(void) {
-    if (!knob_on() || !has_selftest()) { printf("cdevtest: devtmpfs_dynamic skipped (needs devtmpfs.memfs=1 + cdev.selftest=1)\n"); return; }
+    if (!has_selftest()) { printf("cdevtest: devtmpfs_dynamic skipped (needs cdev.selftest=1)\n"); return; }
     struct stat st;
     /* dev_hotplug_settle: the node is there the moment the registration returns (not ENOENT on open) */
     CHECK(selfctl("+/dev/cdevdyn0 200") == 0);
@@ -257,13 +283,31 @@ static int user_open(const char *p, int fl, unsigned uid, unsigned gid, const gi
 static void open_cache_cases(void) {
     struct stat st;
     /* dev_chmod_next_open: a chmod is seen by the very next open, no sleep in between */
-    if (!knob_on()) { printf("cdevtest: open_cache dev cases skipped (devtmpfs.memfs=0)\n"); }
-    else {
+    {
         CHECK(user_open("/dev/null", O_RDWR, 65534, 65534, NULL, 0, NULL) == 0);
         CHECK(chmod("/dev/null", 0600) == 0);
         CHECK(user_open("/dev/null", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
         CHECK(chmod("/dev/null", 0666) == 0);
         CHECK(user_open("/dev/null", O_RDWR, 65534, 65534, NULL, 0, NULL) == 0);
+        /* dev_node_owner: the node's own mode/uid/gid decide the open (chmod/chown on /dev take effect) */
+        CHECK(mknod("/dev/cdevtest-own", S_IFCHR | 0600, makedev(1, 3)) == 0);
+        CHECK(chmod("/dev/cdevtest-own", 0600) == 0);
+        CHECK(user_open("/dev/cdevtest-own", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
+        CHECK(chown("/dev/cdevtest-own", 65534, 65534) == 0);
+        CHECK(user_open("/dev/cdevtest-own", O_RDWR, 65534, 65534, NULL, 0, NULL) == 0);
+        CHECK(chown("/dev/cdevtest-own", 0, 0) == 0);
+        CHECK(user_open("/dev/cdevtest-own", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
+        unlink("/dev/cdevtest-own");
+        /* dev_dyn_chmod: a registered device (evdev: root:input 0660 by default) follows chmod/chown of its node */
+        struct stat ds;
+        if (stat("/dev/input/event0", &ds) == 0) {
+            mode_t om = ds.st_mode & 07777; uid_t ou = ds.st_uid; gid_t og = ds.st_gid;
+            CHECK(chmod("/dev/input/event0", 0600) == 0);
+            CHECK(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
+            CHECK(chmod("/dev/input/event0", 0666) == 0);
+            CHECK(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL) == 0);
+            CHECK(chown("/dev/input/event0", ou, og) == 0 && chmod("/dev/input/event0", om) == 0);
+        }
         /* dev_cred_change: setgroups drops the group that grants the open (cred is never cached) */
         unlink("/dev/cdt_g");
         CHECK(mknod("/dev/cdt_g", S_IFCHR | 0660, makedev(1, 3)) == 0);
@@ -339,6 +383,7 @@ int main(int argc, char **argv) {
     mknod_any_fs("/home", "f2fs");
     cdev_many();
     devtmpfs_memfs();
+    dev_default_modes();
     devtmpfs_dynamic();
     open_cache_cases();
     printf("cdevtest: %s\n", fails ? "FAIL" : "PASS");

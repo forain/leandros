@@ -64,6 +64,8 @@ pub fn create(ty: &'static TypeEntry, name: &[u8], phase: Phase, target: Vec<u8>
     t.insert(id, Ctx { cx, ty, name: name.to_vec(), phase, target, mflags: 0, refs: 1, at_ns: 0, at_id: 0, owner, pins: Vec::new() });
     Ok(id)
 }
+/// Live contexts (for /proc/kobjcount).
+pub fn live_count() -> usize { CTX.lock().len() }
 pub fn get(id: u32) { if let Some(c) = CTX.lock().get_mut(&id) { c.refs += 1; } }
 pub fn put(id: u32) {
     let dead = {
