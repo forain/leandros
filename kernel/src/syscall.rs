@@ -6605,7 +6605,7 @@ const SHEBANG_MAX_DEPTH: usize = 4;
 /// the demand-paging steal / VMO prepare all work from this one handle, so the
 /// file that was checked is the file that is loaded. Dropping it closes it.
 const EXEC_PROBE_BUF: usize = 4096;
-struct ExecProbe { pid: u32, key: u32, fd: usize, buf: alloc::vec::Vec<u8>, st: [u8; STAT_SIZE] }
+struct ExecProbe { pid: u32, key: u32, fd: usize, buf: alloc::vec::Vec<u8>, st: [u8; STAT_SIZE], honoured: bool }
 
 /// Operations on a held (private-table) descriptor: the VFS handler is called
 /// with the table key as the caller id.
@@ -6671,14 +6671,36 @@ impl ExecProbe {
     /// path's execute permission, and checks the held inode's once more.
     fn open(path: &str, pid: u32) -> Result<ExecProbe, isize> {
         const O_NONBLOCK: usize = 0o4000;
+        let mut fallback_ident: Option<(u64, u64, u32, u32, u32)> = None;
         // The open itself is the exec open: MAY_EXEC on the inode (ACL aware), no read
         // check, no credential change, and anything but a regular file is EACCES.
-        let ufd = {
-            let _g = vfs::exec_open_guard();
-            open_kernel_path(path, O_NONBLOCK, 0)
+        let mut honoured = true;
+        let mut ufd = {
+            let g = vfs::exec_open_guard();
+            let r = open_kernel_path(path, O_NONBLOCK, 0);
+            honoured = g.finish();
+            r
         };
-        if ufd == -13 { return Err(-13); }
-        if ufd < 0 { return Err(0); }
+        if ufd == -13 {
+            // Only a filesystem that applied the exec semantics makes a refusal final. One that
+            // ignores the exec open (FUSE, xfs=m, initrd) applied a READ check, which an
+            // execute-only file fails: reopen with kernel rights, but only a regular file (the
+            // VFS refuses FIFOs and devices before any open), and only the inode the path names.
+            if honoured { return Err(-13); }
+            let kp = KPath::raw(path.as_bytes());
+            let mut pst = [0u8; STAT_SIZE];
+            let m = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, pst.as_mut_ptr() as u64]);
+            if vfs_reply_val(&vfs::handle(&m, pid)) < 0 { return Err(0); }
+            if stat_ident(&pst).2 & S_IFMT_X != S_IFREG_X { return Err(-13); }
+            let _g = vfs::exec_open_guard();
+            let _r = vfs::root_cred_guard();
+            ufd = open_kernel_path(path, O_NONBLOCK, 0);
+            drop(_r);
+            let _ = _g.finish();
+            if ufd < 0 { return Err(if ufd == -13 { -13 } else { 0 }); }
+            honoured = false;
+            fallback_ident = Some(stat_ident(&pst));
+        } else if ufd < 0 { return Err(0); }
         let ufd = ufd as usize;
         // Lift the description out of the process table at once. Anything a
         // sibling swapped in before this is simply what we hold and judge.
@@ -6690,9 +6712,10 @@ impl ExecProbe {
         let fd = vfs::import_fd(key, tf, false);
         let _ = sys_close(ufd);
         if fd < 0 { vfs::drop_transfer(tf); return Err(0); }
-        let mut p = ExecProbe { pid, key, fd: fd as usize, buf: alloc::vec::Vec::new(), st: [0u8; STAT_SIZE] };
+        let mut p = ExecProbe { pid, key, fd: fd as usize, buf: alloc::vec::Vec::new(), st: [0u8; STAT_SIZE], honoured };
         if held_stat(key, p.fd, &mut p.st) < 0 { return Err(0); }
         if stat_ident(&p.st).2 & S_IFMT_X != S_IFREG_X { return Err(-13); }
+        if let Some(id) = fallback_ident { if stat_ident(&p.st) != id { return Err(-13); } }
         let mut buf = alloc::vec![0u8; EXEC_PROBE_BUF];
         let got = held_read(key, p.fd, &mut buf);
         if got < 0 { return Err(0); }
@@ -6717,8 +6740,18 @@ fn exec_inode_permits(st: &[u8; STAT_SIZE], pid: u32, acl: Option<&[u8]>) -> isi
     let meta = xattr::FileMeta { mode: mode as u16, uid, gid };
     if xattr::access_check(&meta, &vfs::cred_of(pid), acl, false, false, true) { 0 } else { -13 }
 }
+/// Execute permission on the held inode: already decided by the open (with its ACL) when a filesystem honoured it.
+fn held_exec_perm(p: &ExecProbe, pid: u32) -> isize {
+    if p.honoured { return 0; }
+    exec_inode_permits(&p.st, pid, held_acl(p).as_deref())
+}
 /// The access ACL of the held inode (system.posix_acl_access via the private fd), if it has one.
-fn held_acl(key: u32, fd: usize) -> Option<alloc::vec::Vec<u8>> {
+fn held_acl(p: &ExecProbe) -> Option<alloc::vec::Vec<u8>> {
+    // The owner class and root never consult a named-entry ACL: the mode bits decide alone.
+    let (_, _, _, uid, _) = stat_ident(&p.st);
+    let euid = vfs::cred_of(p.pid).euid;
+    if euid == uid || euid == 0 { return None; }
+    let (key, fd) = (p.key, p.fd);
     let name = b"system.posix_acl_access\0";
     let mut v = alloc::vec![0u8; 4096];
     let msg = make_vfs_msg(vfs::VFS_FGETXATTR, &[fd as u64, name.as_ptr() as u64, v.as_mut_ptr() as u64, v.len() as u64]);
@@ -7223,7 +7256,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         let head = &p.buf[..p.buf.len().min(SHEBANG_BUF)];
         if fd_cloexec && depth == 0 { return -2; } // ENOENT, as Linux
         if depth >= SHEBANG_MAX_DEPTH { return -40; } // ELOOP
-        let perm = exec_inode_permits(&p.st, pid, held_acl(p.key, p.fd).as_deref());
+        let perm = held_exec_perm(&p, pid);
         if perm != 0 { return perm; }
         // ...and a `#!` interpreter on a noexec mount is refused too.
         if vfs::path_on_noexec_mount(kpath.bytes()) { return -13; } // EACCES
@@ -7258,7 +7291,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     {
         if vfs::path_on_noexec_mount(kpath.bytes()) { return -13; } // EACCES
         if let Some(p) = probe.as_ref() {
-            let perm = exec_inode_permits(&p.st, pid, held_acl(p.key, p.fd).as_deref());
+            let perm = held_exec_perm(&p, pid);
             if perm != 0 { return perm; }
         }
     }
@@ -7289,7 +7322,10 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     let probe_kind = probe.as_ref().and_then(|p| vfs::vfs_get_node_kind(p.key, p.fd));
     let mounted = matches!(probe_kind, Some(vfs::VnodeKind::MountedFile { .. }));
     let tmpkind = matches!(probe_kind, Some(vfs::VnodeKind::TmpFile { .. }));
-    let main_hdr = if mounted {
+    // A mount that cannot back a demand-paged image (FUSE) keeps its held handle for the eager read.
+    let can_lazy = match probe_kind { Some(vfs::VnodeKind::MountedFile { port, .. }) => fscore::fast::can_exec(port), _ => false };
+    let mut stolen_lost = false;
+    let main_hdr = if mounted && can_lazy {
         probe.as_ref().and_then(|p| exec_header_held(p.key, p.fd, false, &p.buf).map(|h| (p.key, p.fd, h)))
     } else { None };
     if let Some((key, fd, hdr)) = main_hdr {
@@ -7304,6 +7340,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
                 None => {
                     // Registry full — close the stolen mount file, fall back.
                     fscore::fast::close(port, file_id as u64);
+                    stolen_lost = true; // the held handle is gone: the eager read reopens the path
                 }
             },
             None => {}
@@ -7335,7 +7372,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     let mut eager_data: Option<alloc::vec::Vec<u8>> = None;
     let mut eager_ok = false;
     if !lazy_hdr {
-        if let Some(p) = probe.as_ref() {
+        if let Some(p) = probe.as_ref().filter(|_| !stolen_lost) {
             eager_data = held_whole(p.key, p.fd);
             eager_ok = eager_data.is_some();
         } else {

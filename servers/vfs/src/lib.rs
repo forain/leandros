@@ -17292,6 +17292,7 @@ pub static FIFO_YIELD: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomi
 fn fifo_open_ring(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKind, Option<FifoWait>), i32> {
     for _ in 0..FIFO_YIELD.load(atomic::Ordering::Relaxed) { sched::yield_now("fifoyield"); }
     // `id` = inode generation << 32 | inode: a reused inode number is a different FIFO.
+    if exec_regular_only() { return Err(-13); } // kernel exec open: regular files only, no open side effect
     let acc = flags & 3;
     let nonblock = flags & O_NONBLOCK_FLAG != 0;
     let is_write = acc == 1;
@@ -17414,6 +17415,7 @@ pub fn fifo_wait_ready(w: FifoWait) -> bool {
 pub fn fifo_wait_mask(w: FifoWait) -> u64 { sched::poll_key_bit(pipe_rkey(w.0)) }
 
 fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, _mode: u32) -> Message {
+    if exec_regular_only() { return err_reply(-13); } // kernel exec open: regular files only, no driver open
     let (major, minor) = dev_major_minor(rdev as u64);
     // devpts slaves (majors 136..143) are served by the pty pool, not the char table.
     let kind = if !is_blk && (136..=143).contains(&major) {
@@ -18378,26 +18380,28 @@ pub fn root_cred_guard() -> ovl::Guard { ovl::enter_cred(xattr::Cred::ROOT) }
 /// Threads inside the kernel's own exec open (Linux `open_exec`, FMODE_EXEC). Such an open of a regular file needs
 /// MAY_EXEC on the inode instead of read permission and changes no credential. It is per-thread kernel state, never an
 /// open flag, so no user open(2) can reach it.
-static EXEC_OPEN_N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
-static EXEC_OPEN_TIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-pub struct ExecOpenGuard { tid: u32 }
+pub struct ExecOpenGuard;
 pub fn exec_open_guard() -> ExecOpenGuard {
-    let tid = sched::current_pid();
-    EXEC_OPEN_TIDS.lock().push(tid);
-    EXEC_OPEN_N.fetch_add(1, atomic::Ordering::Release);
-    ExecOpenGuard { tid }
+    sched::exec_open_enter();
+    ExecOpenGuard
 }
-impl Drop for ExecOpenGuard {
-    fn drop(&mut self) {
-        let mut v = EXEC_OPEN_TIDS.lock();
-        if let Some(i) = v.iter().position(|&t| t == self.tid) { v.swap_remove(i); }
-        EXEC_OPEN_N.fetch_sub(1, atomic::Ordering::Release);
+impl ExecOpenGuard {
+    /// End the window; true when a filesystem applied exec semantics (its refusal is final).
+    pub fn finish(self) -> bool {
+        let h = sched::exec_open_leave();
+        core::mem::forget(self);
+        h
     }
 }
-#[inline]
-pub fn exec_open_active() -> bool {
-    EXEC_OPEN_N.load(atomic::Ordering::Acquire) != 0 && EXEC_OPEN_TIDS.lock().contains(&sched::current_pid())
+impl Drop for ExecOpenGuard {
+    fn drop(&mut self) { sched::exec_open_leave(); }
 }
+/// A filesystem asks: is this an exec open? Asking marks the open as honoured.
+#[inline]
+pub fn exec_open_active() -> bool { sched::exec_open_query(true) }
+/// The VFS asks (before any FIFO / device open): regular files only.
+#[inline]
+pub fn exec_regular_only() -> bool { sched::exec_open_query(false) }
 
 /// The caller's credentials as every permission gate consumes them: the
 /// FILESYSTEM uid/gid (Linux fsuid/fsgid, equal to the effective ids unless

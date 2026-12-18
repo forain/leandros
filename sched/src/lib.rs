@@ -3342,6 +3342,44 @@ pub fn strict_links() -> bool {
     RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.strict_links)
 }
 
+
+/// Tasks inside the kernel's own exec open (a cheap "anyone at all" gate for the per-task flag).
+pub static EXEC_OPEN_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Mark the calling task as inside a kernel exec open (state 1).
+pub fn exec_open_enter() {
+    let pid = current_pid();
+    let mut rq = RUN_QUEUE.lock();
+    if let Some(t) = rq.find_pid_mut(pid) {
+        if t.exec_open == 0 { EXEC_OPEN_N.fetch_add(1, Ordering::Release); }
+        t.exec_open = 1;
+    }
+}
+/// Leave the exec open; true when a filesystem consulted the flag (so its answer, a refusal included, is final).
+pub fn exec_open_leave() -> bool {
+    let pid = current_pid();
+    let mut rq = RUN_QUEUE.lock();
+    match rq.find_pid_mut(pid) {
+        Some(t) if t.exec_open != 0 => {
+            let honoured = t.exec_open == 2;
+            t.exec_open = 0;
+            EXEC_OPEN_N.fetch_sub(1, Ordering::Release);
+            honoured
+        }
+        _ => false,
+    }
+}
+/// The calling task is in a kernel exec open. `honour`: the caller applies exec semantics (records it).
+pub fn exec_open_query(honour: bool) -> bool {
+    if EXEC_OPEN_N.load(Ordering::Acquire) == 0 { return false; }
+    let pid = current_pid();
+    let mut rq = RUN_QUEUE.lock();
+    match rq.find_pid_mut(pid) {
+        Some(t) if t.exec_open != 0 => { if honour { t.exec_open = 2; } true }
+        _ => false,
+    }
+}
+
 /// Sticky: set by the first `set_strict_links(true)`, never cleared.
 static ANY_STRICT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 

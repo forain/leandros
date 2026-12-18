@@ -601,6 +601,8 @@ pub struct Task {
     /// Set by the VFS around a dispatch whose paths were resolved in mount-namespace
     /// space: filesystems must not follow symlinks themselves (they fail closed).
     pub strict_links: bool,
+    /// Kernel exec open in progress on this task: 0 none, 1 active, 2 active and a filesystem consulted it.
+    pub exec_open: u8,
     /// File-creation mask (POSIX umask).
     pub umask:   u32,
 
@@ -975,6 +977,7 @@ impl Task {
             cwd: None,  // "/"
             root: None, // not chrooted
             strict_links: false,
+            exec_open: 0,
             umask: 0o022,
             altstack_sp: 0,
             altstack_size: 0,
@@ -1433,6 +1436,7 @@ impl Task {
             cwd: None,  // "/"
             root: None, // not chrooted
             strict_links: false,
+            exec_open: 0,
             umask: 0o022,
             altstack_sp: 0,
             altstack_size: 0,
