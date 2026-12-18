@@ -1724,9 +1724,12 @@ static void syscall_path_trace(void) {
     int kf = open("/proc/klog", O_RDONLY);
     int hits = 0;
     if (kf >= 0) {
-        static char big[1 << 20];
+        /* mapped and unmapped again: a 1 MiB static buffer would stay resident and make every later fork copy its page tables */
+        const size_t bigsz = 1 << 20;
+        char *big = mmap(NULL, bigsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (big == MAP_FAILED) { close(kf); fail("syscall_path_trace", "mmap: %s", strerror(errno)); return; }
         size_t have = 0; ssize_t n;
-        while (have < sizeof big - 1 && (n = read(kf, big + have, sizeof big - 1 - have)) > 0) have += n;
+        while (have < bigsz - 1 && (n = read(kf, big + have, bigsz - 1 - have)) > 0) have += n;
         big[have] = 0;
         close(kf);
         for (char *q = big; (q = strstr(q, "[SCTRACE]")); q++) {
@@ -1736,6 +1739,7 @@ static void syscall_path_trace(void) {
             if (!e) break;
             *e = '\n';
         }
+        munmap(big, bigsz);
     }
     if (readback && hits == 2) pass("syscall_path_trace");
     else fail("syscall_path_trace", "readback %d, [SCTRACE] lines for the marker %d (want 2: stat + access, none after off)", readback, hits);

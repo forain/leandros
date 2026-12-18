@@ -265,6 +265,9 @@ struct ExitRecord {
     /// Lane waitreap: not reportable yet (the dying task's kernel stack and
     /// Task are still being freed by its CPU); `release_exit_hold` clears it.
     hold: bool,
+    /// The process's start time: `/proc/<pid>` identity (`process_start_ns`) must not change when the task leaves the run queue,
+    /// or its synth directory is taken for a reused pid's and retired while the zombie is still there.
+    start_ns: u64,
 }
 
 /// A process's lifetime totals as its parent's `wait` collects them: CPU time
@@ -527,10 +530,10 @@ fn log_exit(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_tg
 fn log_exit_q(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_tgid: Pid, pgid: Pid,
             is_process: bool, consumed: bool, quiet: bool) {
     let acct = exit_acct(rq, pid, is_process);
-    let (exit_signal, sid) = rq.find_pid(pid).map_or((17, 0), |t| (t.exit_signal, t.sid));
+    let (exit_signal, sid, start_ns) = rq.find_pid(pid).map_or((17, 0, 0), |t| (t.exit_signal, t.sid, t.start_ns));
     // Linux do_notify_parent: only a SIGCHLD child is auto-reaped.
     let consumed = consumed || (is_process && exit_signal == 17 && parent_autoreaps(rq, parent_tgid));
-    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal, hold: false });
+    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal, hold: false, start_ns });
     // /proc visibility of an exited process (a zombie until waited for) follows this record: the name-resolution memo must see it.
     runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
     // A parent parked in wait4 on this child: every exit passes through here
@@ -6487,7 +6490,13 @@ pub fn process_cpu_ns(tgid: Pid) -> u64 {
 /// thread-group leader's `start_ns` (Linux `task->group_leader->start_time`).
 /// None when no task of that pid exists.
 pub fn process_start_ns(tgid: Pid) -> Option<u64> {
-    RUN_QUEUE.lock().find_pid(tgid).map(|t| t.start_ns)
+    let rq = RUN_QUEUE.lock();
+    if let Some(t) = rq.find_pid(tgid) { return Some(t.start_ns); }
+    drop(rq);
+    // An exited, unreaped process (a zombie) keeps the identity it had.
+    let mut hit = None;
+    EXIT_LOG.lock().any_pending(|e| { if e.pid == tgid && e.is_process && !e.consumed && e.start_ns != 0 { hit = Some(e.start_ns); true } else { false } });
+    hit
 }
 
 /// The calling task's blocked-signal mask.
