@@ -64,3 +64,19 @@ pub fn reap() {
     };
     for e in done { e.finalize(); finalizing_end(e.dev()); }
 }
+
+static KICK: AtomicUsize = AtomicUsize::new(0);
+/// Install the hook that wakes the kernel's reaper task (`kernel/src/fsdetach.rs`).
+pub fn set_kick_hook(f: fn()) { KICK.store(f as usize, Ordering::Release); }
+/// Ask the reaper task to run `reap` in its own context. Safe under any lock and from non-sleeping contexts: hot
+/// paths of a filesystem (close, unpin) only kick, they never finalize (possibly another filesystem's) mount.
+pub fn kick() {
+    if count() == 0 { return; }
+    let f = KICK.load(Ordering::Acquire);
+    if f != 0 { let f: fn() = unsafe { core::mem::transmute(f) }; f(); }
+}
+
+/// Ports of every detached mount (sync(2) walks them too: their dirty data is still live).
+pub fn ports() -> Vec<u32> { if count() == 0 { return Vec::new(); } LIST.lock().iter().map(|e| e.port()).collect() }
+/// One line per detached mount, for the leak dump.
+pub fn dump() -> Vec<(u32, bool)> { LIST.lock().iter().map(|e| (e.port(), e.busy())).collect() }

@@ -224,7 +224,7 @@ fn serve_dispatch(msg: &ipc::Message, caller: u32, port: u32) -> ipc::Message {
         Some(sv) => sv.handle(&vfs_server::FSCORE_HOST, msg, caller),
         None => { let mut m = ipc::Message::empty(); m.data[0..8].copy_from_slice(&((-5i64) as u64).to_le_bytes()); m }
     };
-    reap_detached();
+    fscore::detach::kick(); // never finalize inline: dispatch may sit under a lock
     r
 }
 
@@ -432,6 +432,11 @@ pub fn start_remote_flusher() {
     if sched::spawn(remote_flusher, 0).map(|p| sched::set_comm(p, b"fuse-flush")).is_none() {
         STARTED.store(false, Ordering::Release);
     }
+}
+
+/// True while a Serve mount (live or lazily detached) is served on `port`.
+pub fn serve_port_live(port: u32) -> bool {
+    MOUNTS.lock().iter().any(|m| m.port == port) || fscore::detach::ports().contains(&port)
 }
 
 /// Unmount the Serve mount at `mp`; false when none is mounted there.

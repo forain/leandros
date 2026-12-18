@@ -1002,8 +1002,9 @@ impl fscore::detach::Detached for MemDetached {
     }
 }
 
-/// Finish the detached mounts (every filesystem) whose last handle and mapping are gone.
-fn reap_detached() { fscore::detach::reap(); }
+/// Ask the kernel reaper to finish the detached mounts whose last handle and mapping are gone. Never finalizes inline:
+/// this runs under locks (unpin under MMAP_FILES) and must not run another filesystem's finalize.
+fn reap_detached() { fscore::detach::kick(); }
 
 fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
     let r = match fscore::serve::get(port) {

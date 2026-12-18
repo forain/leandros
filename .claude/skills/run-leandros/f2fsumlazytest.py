@@ -36,6 +36,7 @@ def main(argv):
     os.environ["LEANDROS_QEMU_EXTRA"] = f" -drive if=none,id=uddisk,format=raw,file={img} -device {pci}".strip()
     sc = driver.wait_scale(arch)
     fails = []
+    synced = False
 
     def run(c, t=120):
         return driver.serial_run(c, timeout=int(t * sc), arch=arch)["output"]
@@ -56,8 +57,25 @@ def main(argv):
             o = run("/bin/f2fstest umlazy /mnt/ud; echo UL_RC=$?", 240)
             check("umlazy", "PASS umlazy" in o and "UL_RC=0" in o, "" if "PASS umlazy" in o else o[-400:])
             check("clean-umount", "UM_OK" in run("sync; umount /mnt/ud && echo UM_OK", 120))
+            # Deadlock path: detached volume with an mmap holder while a tmpfs mapping is munmapped.
+            if mount():
+                o = run("/bin/f2fstest umlazydl /mnt/ud; echo DL_RC=$?", 240)
+                check("umlazydl", "PASS umlazydl" in o and "DL_RC=0" in o, "" if "PASS umlazydl" in o else o[-400:])
+                check("clean-umount-2", "UM_OK" in run("sync; umount /mnt/ud && echo UM_OK", 120))
+            # sync(2) while detached: marker must be on the image after the VM is killed.
+            if mount():
+                run("(/bin/f2fstest umlazysync /mnt/ud > /tmp/sy.log 2>&1 &) ; echo BG", 30)
+                ok = False
+                for _ in range(40):
+                    if "SYNCED" in run("cat /tmp/sy.log", 20): ok = True; break
+                    run("sleep 1", 10)
+                check("umlazysync-started", ok)
+                synced = ok
     finally:
         driver.cmd_stop()
+        if os.path.exists(img) and synced:
+            with open(img, "rb") as fh: data = fh.read()
+            check("sync-marker-on-disk", b"LAZYSYNCMARKER-0123456789abcdef-" in data)
         # Offline fsck of the volume the lazy teardown wrote (after QEMU is gone, so the image is quiescent).
         if shutil.which("fsck.f2fs") and os.path.exists(img):
             r = subprocess.run(["fsck.f2fs", "-f", img], capture_output=True, text=True)

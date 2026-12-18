@@ -838,7 +838,9 @@ SUITES = {
     "f2fsfull": ["host:f2fsfulltest.py"],
     "f2fsorphan": ["host:f2fsorphantest.py"],
     "f2fsumdl": ["host:f2fsumdltest.py"],  # lane f2fsumdl: unmount while 3 processes spin on opens (ABBA deadlock), remount
-    "f2fsumlazy": ["host:f2fsumlazytest.py"],  # lane umountlazy: umount -l with fd/mmap holders keeps the f2fs volume alive, last release tears it down
+    "f2fsumlazy": ["host:f2fsumlazytest.py"],
+    # lane umountlazy: umountbusy after ovltest + mnttest in one boot (detach registry must not leak).
+    "umlazyleak": ["/bin/ovltest", "/bin/mnttest", "/bin/f2fstest umountbusy /home", "/bin/f2fstest umountbusy /home", "/bin/f2fstest umountbusy /home", "/bin/f2fstest umountbusy /home", "/bin/f2fstest umountbusy /home"],  # lane umountlazy: umount -l with fd/mmap holders keeps the f2fs volume alive, last release tears it down
     "hidkey": ["host:hidkeytest.py"],
     "netwatch": ["host:netwatchtest.py"],
     "nvmemsix": ["host:nvmemsixtest.py"],

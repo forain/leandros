@@ -40,6 +40,7 @@ fn reaper() -> ! {
 pub(crate) fn start_reaper() {
     if REAPER_STARTED.swap(true, Ordering::AcqRel) { return; }
     fscore::serve::set_release_hook(kick_reap);
+    fscore::detach::set_kick_hook(kick_reap);
     if sched::spawn(reaper, 0).map(|p| sched::set_comm(p, b"serve-reap")).is_none() {
         REAPER_STARTED.store(false, Ordering::Release);
     }
@@ -70,8 +71,8 @@ impl fscore::detach::Detached for F2fsDetached {
 pub(crate) fn detach_f2fs(target: &str, port: u32) -> bool {
     let range = fscore::fast::key_range_of_port(port);
     let Some(key) = f2fs_server::detach_rekey(target) else { return false };
-    fscore::detach::register(Arc::new(F2fsDetached { port, key, range }));
     vfs_server::unregister_mount_keep_fast(target);
+    fscore::detach::register(Arc::new(F2fsDetached { port, key, range }));
     start_reaper();
     true
 }
