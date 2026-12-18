@@ -287,6 +287,9 @@ pub fn unmap_and_free(va: usize, frames: &[(usize, usize)]) -> bool {
     true
 }
 
+/// Put the older `keep` entries in front of `cur` (entries pushed meanwhile) so `cur.last()` stays the newest.
+pub fn restore_order<T>(mut keep: Vec<T>, cur: &mut Vec<T>) { keep.append(cur); *cur = keep; }
+
 /// Release parked unmaps whose flush has completed. `wait`: bounded wait for the others (no lock held;
 /// the buddy calls it before refusing memory). Cheap when nothing is parked.
 pub fn drain(wait: bool) {
@@ -295,15 +298,18 @@ pub fn drain(wait: bool) {
     let mut keep = Vec::new();
     let mut done = Vec::new();
     let mut late: Vec<(usize, usize, FreeFn)> = Vec::new();
+    let mut timed_out = false;
     for mut p in list {
-        let ok = if wait { crate::paging::flush_wait(&mut p.t) } else { crate::paging::flush_poll(&mut p.t) };
-        if ok { done.push(p); } else { keep.push(p); }
+        // After the first timeout only poll the rest: a wedged CPU must not stall every ticket.
+        let ok = if wait && !timed_out { crate::paging::flush_wait(&mut p.t) } else { crate::paging::flush_poll(&mut p.t) };
+        if ok { done.push(p); } else { timed_out = true; keep.push(p); }
     }
     PARKED_LEN.fetch_sub(done.len(), core::sync::atomic::Ordering::Relaxed);
     {
         let mut st = STATE.lock();
         for p in &done { for &(off, n) in &p.ranges { release_ready(&mut st.reuse, off, n); } }
-        st.parked.extend(keep);
+        // Older kept entries go BEFORE anything pushed during the drain: last_mut() must stay the newest ticket.
+        restore_order(keep, &mut st.parked);
         let orph = core::mem::take(&mut st.orphans);
         match st.parked.last_mut() { Some(p) => { p.frames.extend(orph); } None => { late = orph; } }
     }

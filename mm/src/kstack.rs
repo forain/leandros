@@ -320,16 +320,19 @@ pub fn drain(wait: bool) {
     let list = core::mem::take(&mut *PARKED.lock());
     PARKED_LEN.fetch_sub(list.len(), Relaxed);
     let mut keep = Vec::new();
+    let mut timed_out = false;
     for mut p in list {
-        let done = if wait { crate::paging::flush_wait(&mut p.t) } else { crate::paging::flush_poll(&mut p.t) };
+        let done = if wait && !timed_out { crate::paging::flush_wait(&mut p.t) } else { crate::paging::flush_poll(&mut p.t) };
         if done {
             for &(idx, phys, order) in &p.slots { crate::buddy::free(phys, order); give_back_idx(idx as usize); }
             PARKED_SLOTS.fetch_sub(p.slots.len(), Relaxed);
-        } else { keep.push(p); }
+        } else { timed_out = true; keep.push(p); }
     }
     if !keep.is_empty() {
         PARKED_LEN.fetch_add(keep.len(), Relaxed);
-        PARKED.lock().extend(keep);
+        let mut g = PARKED.lock();
+        keep.append(&mut g);
+        *g = keep;
     }
 }
 

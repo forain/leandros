@@ -2151,11 +2151,19 @@ fn t_kva() -> T {
         let probe = mm::buddy::alloc(0).unwrap();
         let w = kva::vmap(&[probe as u64], CacheMode::WriteBack);
         t.check(w.map_or(false, |w| kva::unmap_and_free(w, &[(probe, 0)])), "acked unmap_and_free");
+        kva::drain(true); // the earlier unacked ticket may still wait for a slow vCPU's ack: bounded wait
         t.check(kva::parked_frames() == base_parked, "acked shootdown drains the parked frames");
         // Freed again: an unmapped frame can be freed straight away now.
         let q = mm::buddy::alloc(0).unwrap();
         kva::free_frames(q, 0, kva::buddy_free);
         t.check(kva::parked_frames() == base_parked, "free_frames frees at once when acked");
+    }
+    // Drain ordering: entries kept by a drain go BEFORE those pushed meanwhile, so the newest ticket stays last
+    // (frames attached via last_mut() must belong to the newest ticket).
+    {
+        let mut cur = alloc::vec![3u32, 4];
+        kva::restore_order(alloc::vec![1u32, 2], &mut cur);
+        t.check(cur == [1, 2, 3, 4] && cur.last() == Some(&4), "drain keeps the newest parked ticket last");
     }
     let (live1, pages1, _) = kva::stats();
     t.check(live1 == live0 && pages1 == pages0, &format!("no mappings leaked ({} -> {} live)", live0, live1));
