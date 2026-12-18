@@ -13,25 +13,71 @@ use crate::abi::*;
 
 /// Superblock handle -> the kernel's `Serve` of the mount (a `fscore::serve::Serve` behind `Any`):
 /// what the `kapi_serve_*` callbacks of a module resolve.
-static BOUND: spin::Mutex<Vec<(usize, alloc::sync::Weak<dyn Any + Send + Sync>)>> = spin::Mutex::new(Vec::new());
+static BOUND: spin::Mutex<Vec<(usize, alloc::sync::Weak<dyn Any + Send + Sync>, bool)>> = spin::Mutex::new(Vec::new());
 
 /// The live mount's `Serve` for module superblock `sb` (downcast it to `fscore::serve::Serve`).
 pub fn bound_serve(sb: usize) -> Option<Arc<dyn Any + Send + Sync>> {
     BOUND.lock().iter().find(|b| b.0 == sb).and_then(|b| b.1.upgrade())
 }
 
-/// Final references of a `Serve` that a module's own `kapi_serve_*` call held when the mount went away (rule U7): dropping
-/// them on the module's stack would run its `kill_sb` under the very call that is still using the superblock state.
-/// They are dropped by `reap_deferred`, which only kernel-side callers (mount, unload check) run.
-static DEFERRED: spin::Mutex<Vec<Arc<dyn Any + Send + Sync>>> = spin::Mutex::new(Vec::new());
-
-/// Release a reference obtained from `bound_serve` inside a module-initiated call. When it is the last one the drop is deferred.
-pub fn release_bound(a: Arc<dyn Any + Send + Sync>) {
-    if Arc::strong_count(&a) == 1 { DEFERRED.lock().push(a); } else { drop(a); }
+/// Drop the gate bits an `Entry` a module hands the kernel (`kapi_serve_seed`/`iview`) carries unless the module declared
+/// `KFSI_GATE` (same rule as everything else it returns).
+pub fn scrub_entry(sb: usize, e: &mut Entry) {
+    if !BOUND.lock().iter().find(|b| b.0 == sb).map_or(false, |b| b.2) { e.attr.attributes &= !(ATTR_GATED | ATTR_GATE_WR); }
 }
 
-/// Drop the deferred last references (`kill_sb` of the superblocks they held). Never from a module-initiated call.
+/// Task identity for the per-task callback depth (the kernel registers `sched::current_pid`; unset, every caller is task 0).
+static TASK_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Called (never sleeping) when a `kill_sb` was deferred, so the kernel can reap it promptly from a worker.
+static DEFER_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn set_task_hook(f: fn() -> usize) { TASK_HOOK.store(f as usize, core::sync::atomic::Ordering::Release); }
+pub fn set_defer_hook(f: fn()) { DEFER_HOOK.store(f as usize, core::sync::atomic::Ordering::Release); }
+fn task_id() -> usize {
+    let h = TASK_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if h == 0 { 0 } else { (unsafe { core::mem::transmute::<usize, fn() -> usize>(h) })() }
+}
+
+/// Tasks currently inside a module-initiated `kapi_serve_*` call, with their nesting depth (rule U7).
+static IN_CALLBACK: spin::Mutex<Vec<(usize, u32)>> = spin::Mutex::new(Vec::new());
+
+/// Raised for the duration of a module-initiated callback on this task; while it lives, `ModFs::drop` defers `kill_sb`.
+pub struct CallbackGuard(usize);
+/// Mark this task as inside a module's own call into the kernel.
+pub fn enter_callback() -> CallbackGuard {
+    let t = task_id();
+    let mut g = IN_CALLBACK.lock();
+    match g.iter_mut().find(|e| e.0 == t) { Some(e) => e.1 += 1, None => g.push((t, 1)) }
+    CallbackGuard(t)
+}
+impl Drop for CallbackGuard {
+    fn drop(&mut self) {
+        let mut g = IN_CALLBACK.lock();
+        if let Some(i) = g.iter().position(|e| e.0 == self.0) {
+            if g[i].1 <= 1 { g.swap_remove(i); } else { g[i].1 -= 1; }
+        }
+    }
+}
+/// This task is inside a module-initiated callback.
+pub fn in_callback() -> bool { let t = task_id(); IN_CALLBACK.lock().iter().any(|e| e.0 == t) }
+
+/// A `kill_sb` that a module-initiated callback could not run on its own stack (the mount went away while the module's
+/// `kapi_serve_*` call used it): the module would keep using freed superblock state. Run by `reap_deferred`.
+struct Deferred { kill: Option<extern "C" fn(usize)>, sb: usize, pin: Option<Box<dyn Any + Send + Sync>> }
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        if let Some(f) = self.kill { f(self.sb); }
+        drop(self.pin.take());
+    }
+}
+static DEFERRED: spin::Mutex<Vec<Deferred>> = spin::Mutex::new(Vec::new());
+
+/// Number of deferred `kill_sb` calls waiting for `reap_deferred`.
+pub fn deferred_pending() -> usize { DEFERRED.lock().len() }
+
+/// Run the deferred `kill_sb` calls. Kernel-side callers only (end of umount, the reaper worker, mount, unload check);
+/// does nothing inside a module-initiated callback.
 pub fn reap_deferred() {
+    if in_callback() { return; }
     let v = core::mem::take(&mut *DEFERRED.lock());
     drop(v);
 }
@@ -65,7 +111,7 @@ impl ModFs {
         if ksb.ops.is_null() { return Err(EIO); }
         let ops = copy_ops(ksb.ops);
         let mut fs = ModFs {
-            has_gate: ops.gate.is_some(), ops, sb: ksb.sb, flags: 0, _pin: pin,
+            has_gate: false, ops, sb: ksb.sb, flags: 0, _pin: pin,
             info: FsInfo { magic: 0, name, features: FsFeatures(0), wpolicy: WritePolicy::Through, blksize: 4096, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255 },
         };
         // Dropping `fs` on the early return calls kill_sb.
@@ -73,6 +119,7 @@ impl ModFs {
         let mut k = KFsInfo::default();
         f(fs.sb, &mut k);
         fs.flags = k.flags;
+        fs.has_gate = fs.ops.gate.is_some() && k.flags & KFSI_GATE != 0;
         fs.info = FsInfo {
             magic: k.magic, name, features: FsFeatures(k.features),
             wpolicy: match k.wpolicy { 1 => WritePolicy::Back, 2 => WritePolicy::Memory, _ => WritePolicy::Through },
@@ -125,6 +172,12 @@ impl DirSink for ScrubSink<'_> {
 impl Drop for ModFs {
     fn drop(&mut self) {
         BOUND.lock().retain(|b| b.0 != self.sb);
+        if in_callback() {
+            DEFERRED.lock().push(Deferred { kill: self.ops.kill_sb, sb: self.sb, pin: self._pin.take() });
+            let h = DEFER_HOOK.load(core::sync::atomic::Ordering::Acquire);
+            if h != 0 { (unsafe { core::mem::transmute::<usize, fn()>(h) })(); }
+            return;
+        }
         if let Some(f) = self.ops.kill_sb { f(self.sb); }
     }
 }
@@ -180,11 +233,12 @@ impl SuperOps for ModFs {
     fn trait_mutations(&self) -> bool { self.flags & KFSI_TRAIT_MUT != 0 }
     fn atomic_trunc(&self) -> bool { self.flags & KFSI_ATOMIC_TRUNC != 0 }
     fn has_ioctl(&self) -> bool { self.flags & KFSI_HAS_IOCTL != 0 }
+    fn has_gate(&self) -> bool { self.has_gate }
     fn shutdown(&self) { if let Some(f) = self.ops.shutdown { f(self.sb) } }
     fn bind_serve(&self, serve: alloc::sync::Weak<dyn Any + Send + Sync>) {
         let mut g = BOUND.lock();
         g.retain(|b| b.0 != self.sb);
-        g.push((self.sb, serve));
+        g.push((self.sb, serve, self.has_gate));
         drop(g);
         if let Some(f) = self.ops.serve_bound { f(self.sb) }
     }
@@ -205,6 +259,7 @@ impl InodeOps for ModFs {
     }
     fn gate(&self, ino: Ino, a: Access, cx: &Cx) -> R<()> {
         let Some(f) = self.ops.gate else { return Ok(()) };
+        if !self.has_gate { return Ok(()); }
         let (k, fl) = match a { Access::Open(fl) => (KACC_OPEN, fl), Access::Search => (KACC_SEARCH, 0), Access::Readlink => (KACC_READLINK, 0), Access::Follow => (KACC_FOLLOW, 0) };
         match f(self.sb, ino.0, k, fl, cx) { 0 => Ok(()), r => Err(e(r)) }
     }
