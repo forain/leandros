@@ -97,9 +97,11 @@ pub extern "C" fn kapi_fs_register(owner: KmodId, ops: *const KFsTypeOps, tctx: 
     // A table written before the `abi` field has a shorter `size` (it reads as 1.0): copy only what it declares.
     let min = core::mem::offset_of!(KFsTypeOps, get_tree) + core::mem::size_of::<KGetTreeFn>();
     if ops.is_null() || (unsafe { (*ops).size } as usize) < min { return -22; }
-    let mut t: KFsTypeOps = unsafe { core::mem::zeroed() };
+    // `get_tree` (a non-null fn pointer) lies inside the `min` bytes checked above, so the zero-filled rest is a valid value.
+    let mut m = core::mem::MaybeUninit::<KFsTypeOps>::zeroed();
     let n = (unsafe { (*ops).size } as usize).min(core::mem::size_of::<KFsTypeOps>());
-    unsafe { core::ptr::copy_nonoverlapping(ops as *const u8, &mut t as *mut KFsTypeOps as *mut u8, n); }
+    unsafe { core::ptr::copy_nonoverlapping(ops as *const u8, m.as_mut_ptr() as *mut u8, n); }
+    let mut t = unsafe { m.assume_init() };
     t.size = n as u32;
     let abi = kfs_abi_of(&t);
     if abi >> 16 != KFS_ABI_MAJOR {
