@@ -162,7 +162,7 @@ mod imp {
         if !ok(owner) { return false; }
         match mm::buddy::alloc(order) { Some(p) => { unsafe { out(pa, p) }; true } None => false }
     }
-    #[no_mangle] pub extern "C" fn kapi_kvm_buddy_free(owner: KmodId, pa: usize, order: usize) { if ok(owner) { mm::buddy::free(pa, order) } }
+    #[no_mangle] pub extern "C" fn kapi_kvm_buddy_free(owner: KmodId, pa: usize, order: usize) { if ok(owner) { mm::kva::free_frames(pa, order, mm::kva::buddy_free) } }
     #[no_mangle] pub extern "C" fn kapi_kvm_pageref_inc(owner: KmodId, pa: usize) { if ok(owner) { mm::pageref::inc(pa) } }
     #[no_mangle] pub extern "C" fn kapi_kvm_pageref_unref(owner: KmodId, pa: usize) { if ok(owner) { mm::pageref::unref_or_free(pa, 0); } }
     #[no_mangle] pub extern "C" fn kapi_kvm_unpin_user_page(owner: KmodId, pa: usize) { if ok(owner) { mm::vmm::unpin_user_page(pa) } }

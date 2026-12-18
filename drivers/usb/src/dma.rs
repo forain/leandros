@@ -161,7 +161,7 @@ impl DmaBuf {
 
 impl Drop for DmaBuf {
     fn drop(&mut self) {
-        if self.nc { mm::kva::iounmap(self.virt); }
+        if self.nc && mm::kva::unmap_and_free(self.virt, &[(self.phys, self.order)]) { return; }
         buddy::free(self.phys, self.order);
     }
 }

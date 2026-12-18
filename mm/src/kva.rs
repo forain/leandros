@@ -89,10 +89,36 @@ struct State {
     /// Freed ranges (offset, pages incl. guard) whose flush was acked everywhere: reused first.
     reuse: Vec<(usize, usize)>,
     mapped_pages: usize,
+    /// Unmaps whose shootdown not every CPU acknowledged in time. Each waits on its OWN ticket (acks
+    /// latch); its VA range and frames are reused/freed only after the ticket completes.
+    parked: Vec<Parked>,
+    /// Frames freed by `free_frames` while a drain had every parked entry taken out.
+    orphans: Vec<(usize, usize, FreeFn)>,
 }
 
+/// How a parked buddy block is finally released.
+pub type FreeFn = fn(usize, usize);
+pub fn buddy_free(p: usize, o: usize) { crate::buddy::free(p, o); }
+
+struct Parked {
+    t: crate::paging::FlushTicket,
+    /// (offset from KVA_BASE, pages incl. guard)
+    ranges: Vec<(usize, usize)>,
+    /// (phys, order, free fn)
+    frames: Vec<(usize, usize, FreeFn)>,
+}
+static PARKED_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Test knob: treat every kva unmap shootdown as unacked (it is parked until a later drain polls it).
+static FORCE_UNACKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn set_force_unacked(on: bool) { FORCE_UNACKED.store(on, core::sync::atomic::Ordering::Relaxed); }
+/// Frames currently parked behind an unacked shootdown.
+pub fn parked_frames() -> usize { STATE.lock().parked.iter().flat_map(|p| p.frames.iter()).map(|&(_, o, _)| 1usize << o).sum() }
+/// VA ranges currently parked behind an unacked shootdown.
+pub fn parked() -> usize { STATE.lock().parked.iter().map(|p| p.ranges.len()).sum() }
+
 static STATE: Mutex<State> = Mutex::new(State {
-    ready: false, cursor: 0, live: Vec::new(), free: Vec::new(), reuse: Vec::new(), mapped_pages: 0,
+    ready: false, cursor: 0, live: Vec::new(), free: Vec::new(), reuse: Vec::new(), mapped_pages: 0, parked: Vec::new(), orphans: Vec::new(),
 });
 
 /// Create the window's top-level table entry in the kernel root. Call once,
@@ -148,6 +174,14 @@ fn flush_kernel_range(va: usize, pages: usize) {
     { crate::paging::tlb_flush_range(crate::paging::get_kernel_root(), va, pages); }
 }
 
+/// Start the kernel-mapping flush for `[va, va+pages)`; the ticket tracks this flush's own acks.
+fn flush_kernel_start(va: usize, pages: usize) -> crate::paging::FlushTicket {
+    #[cfg(target_arch = "x86_64")]
+    { let _ = (va, pages); crate::paging::tlb_shootdown_kernel_start() }
+    #[cfg(not(target_arch = "x86_64"))]
+    { crate::paging::tlb_flush_range(crate::paging::get_kernel_root(), va, pages); crate::paging::FlushTicket::EMPTY }
+}
+
 fn unmap_pages(va: usize, pages: usize) {
     let root = crate::paging::get_kernel_root();
     for i in 0..pages {
@@ -171,6 +205,7 @@ fn release_ready(list: &mut Vec<(usize, usize)>, mut off: usize, mut n: usize) {
 /// Map `pages` physical frames (each 4 KiB-aligned) contiguously.
 fn map_frames(frames: &mut dyn Iterator<Item = u64>, pages: usize, mode: CacheMode) -> Option<usize> {
     if pages == 0 { return None; }
+    drain(false);
     let mut st = STATE.lock();
     if !st.ready { return None; }
     let va = alloc_range(&mut st, pages)?;
@@ -211,23 +246,88 @@ pub fn vmap(pages: &[u64], mode: CacheMode) -> Option<usize> {
 
 /// Remove the mapping that contains `va` (any address inside it, e.g. what
 /// `ioremap` returned). Returns false if `va` is not a live mapping.
-pub fn iounmap(va: usize) -> bool {
-    let mut st = STATE.lock();
-    let idx = match st.live.iter().position(|r| va >= r.va && va < r.va + r.pages * PAGE) {
-        Some(i) => i,
-        None => return false,
+pub fn iounmap(va: usize) -> bool { unmap_and_free(va, &[]) }
+
+/// [`iounmap`] / [`vunmap`] for a mapping over frames the caller owns: the single place that decides when
+/// those buddy blocks `(phys, order)` may be freed. The caller must NOT free them itself. If the unmap's
+/// shootdown was acked by every CPU they are freed now (together with any frames parked earlier);
+/// otherwise they are parked and freed after the next acked unmap, because a CPU that missed the ack may
+/// still hold a stale translation of them. Returns false (nothing freed) if `va` is not a live mapping.
+pub fn unmap_and_free(va: usize, frames: &[(usize, usize)]) -> bool {
+    let r = {
+        let mut st = STATE.lock();
+        let idx = match st.live.iter().position(|r| va >= r.va && va < r.va + r.pages * PAGE) {
+            Some(i) => i,
+            None => return false,
+        };
+        st.live.swap_remove(idx)
     };
-    let r = st.live.swap_remove(idx);
-    let to0 = crate::paging::tlbstat::TIMEOUTS.load(core::sync::atomic::Ordering::Relaxed);
-    unmap_pages(r.va, r.pages);
-    st.mapped_pages -= r.pages;
-    let acked = crate::paging::tlbstat::TIMEOUTS.load(core::sync::atomic::Ordering::Relaxed) == to0;
-    if acked { release_ready(&mut st.reuse, r.va - KVA_BASE, r.pages + 1); } else { st.free.push((r.va - KVA_BASE, r.pages + 1)); }
+    // The range is on neither the live nor a free list now, so nobody can be handed it while the
+    // shootdown wait runs outside the lock. "Acked" comes from THIS flush's own ticket.
+    let root = crate::paging::get_kernel_root();
+    for i in 0..r.pages { unsafe { crate::paging::unmap_page(root, r.va + i * PAGE); } }
+    let mut t = flush_kernel_start(r.va, r.pages);
+    let acked = !FORCE_UNACKED.load(core::sync::atomic::Ordering::Relaxed) && crate::paging::flush_wait(&mut t);
+    {
+        let mut st = STATE.lock();
+        st.mapped_pages -= r.pages;
+        if acked { release_ready(&mut st.reuse, r.va - KVA_BASE, r.pages + 1); }
+        else {
+            st.parked.push(Parked {
+                t, ranges: alloc::vec![(r.va - KVA_BASE, r.pages + 1)],
+                frames: frames.iter().map(|&(p, o)| (p, o, buddy_free as FreeFn)).collect(),
+            });
+            PARKED_LEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    if acked {
+        for &(p, o) in frames { buddy_free(p, o); }
+        drain(false);
+    }
     true
+}
+
+/// Release parked unmaps whose flush has completed. `wait`: bounded wait for the others (no lock held;
+/// the buddy calls it before refusing memory). Cheap when nothing is parked.
+pub fn drain(wait: bool) {
+    if PARKED_LEN.load(core::sync::atomic::Ordering::Relaxed) == 0 || FORCE_UNACKED.load(core::sync::atomic::Ordering::Relaxed) { return; }
+    let list = core::mem::take(&mut STATE.lock().parked);
+    let mut keep = Vec::new();
+    let mut done = Vec::new();
+    let mut late: Vec<(usize, usize, FreeFn)> = Vec::new();
+    for mut p in list {
+        let ok = if wait { crate::paging::flush_wait(&mut p.t) } else { crate::paging::flush_poll(&mut p.t) };
+        if ok { done.push(p); } else { keep.push(p); }
+    }
+    PARKED_LEN.fetch_sub(done.len(), core::sync::atomic::Ordering::Relaxed);
+    {
+        let mut st = STATE.lock();
+        for p in &done { for &(off, n) in &p.ranges { release_ready(&mut st.reuse, off, n); } }
+        st.parked.extend(keep);
+        let orph = core::mem::take(&mut st.orphans);
+        match st.parked.last_mut() { Some(p) => { p.frames.extend(orph); } None => { late = orph; } }
+    }
+    for p in done { for &(ph, o, f) in &p.frames { f(ph, o); } }
+    for &(ph, o, f) in &late { f(ph, o); }
+}
+
+/// For owners whose frames are released apart from the unmap (mapping and pages have separate
+/// lifetimes): free the block with `f` now, unless an unmap is still parked behind an unacked
+/// shootdown, in which case it joins the newest parked entry and is freed with it (that ticket was
+/// started after every earlier unmap). Conservative: while anything is parked, blocks wait.
+pub fn free_frames(phys: usize, order: usize, f: FreeFn) {
+    {
+        let mut st = STATE.lock();
+        if let Some(p) = st.parked.last_mut() { p.frames.push((phys, order, f)); return; }
+        if PARKED_LEN.load(core::sync::atomic::Ordering::Relaxed) != 0 { st.orphans.push((phys, order, f)); return; }
+    }
+    f(phys, order);
 }
 
 /// Same as [`iounmap`].
 pub fn vunmap(va: usize) -> bool { iounmap(va) }
+/// Same as [`unmap_and_free`].
+pub fn vunmap_and_free(va: usize, frames: &[(usize, usize)]) -> bool { unmap_and_free(va, frames) }
 
 /// True if `va` lies inside the KVA window.
 pub fn in_window(va: usize) -> bool { va >= KVA_BASE && va < KVA_BASE + KVA_SIZE }

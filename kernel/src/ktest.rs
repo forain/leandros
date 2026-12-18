@@ -2113,16 +2113,49 @@ fn t_kva() -> T {
             unsafe { (mm::phys_to_virt(blk + off) as *mut u64).write_volatile(0xFEED_F00D_1234_5678); }
             t.check(unsafe { ((b + off) as *const u64).read_volatile() } == 0xFEED_F00D_1234_5678,
                 "big mapping translates correctly near its end");
-            let to0 = mm::paging::tlbstat::TIMEOUTS.load(core::sync::atomic::Ordering::Relaxed);
             kva::iounmap(b);
             let again = kva::ioremap(blk as u64, 4096, CacheMode::Uncached).unwrap_or(0);
-            // A range whose unmap flush every CPU acked is reused first (its page tables are already there);
-            // one whose flush timed out is held back until the cursor wraps.
-            let acked = mm::paging::tlbstat::TIMEOUTS.load(core::sync::atomic::Ordering::Relaxed) == to0;
-            t.check(again != 0 && if acked { again == b } else { again > b }, "freed range reused when acked, held back when not");
+            // A range whose own unmap flush every CPU acked is reused first (its page tables are already
+            // there); one whose flush is still outstanding is parked until its ticket completes.
+            t.check(again != 0 && kva::in_window(again), "map after a big unmap succeeds (range reused, or parked until its flush completes)");
             kva::iounmap(again);
         }
         mm::buddy::free(blk, order);
+    }
+    // Unacked shootdown: the frames are parked (never reused), then freed after the next acked unmap.
+    {
+        let base_parked = kva::parked_frames();
+        let mut fr = Vec::new();
+        for _ in 0..4 { fr.push(mm::buddy::alloc(0).unwrap()); }
+        let blocks: Vec<(usize, usize)> = fr.iter().map(|&p| (p, 0usize)).collect();
+        let pgs: Vec<u64> = fr.iter().map(|&p| p as u64).collect();
+        let v = kva::vmap(&pgs, CacheMode::WriteBack);
+        t.check(v.is_some(), "vmap 4 frames for the parking test");
+        kva::set_force_unacked(true);
+        let ok = v.map_or(false, |v| kva::unmap_and_free(v, &blocks));
+        t.check(ok, "unmap_and_free (unacked)");
+        t.check(kva::parked_frames() == base_parked + 4, &format!("unacked: 4 frames parked ({} -> {})", base_parked, kva::parked_frames()));
+        // While parked none of them may be handed out again.
+        let mut grabbed = Vec::new();
+        let mut reused = false;
+        for _ in 0..2048 {
+            match mm::buddy::alloc(0) { Some(p) => { if fr.contains(&p) { reused = true; } grabbed.push(p); } None => break }
+        }
+        t.check(!reused, "no parked frame reallocated while parked");
+        for p in grabbed { mm::buddy::free(p, 0); }
+        // A decoupled free while unacked also parks.
+        let extra = mm::buddy::alloc(0).unwrap();
+        kva::free_frames(extra, 0, kva::buddy_free);
+        t.check(kva::parked_frames() == base_parked + 5, "free_frames joins the parked entry while unacked");
+        kva::set_force_unacked(false);
+        let probe = mm::buddy::alloc(0).unwrap();
+        let w = kva::vmap(&[probe as u64], CacheMode::WriteBack);
+        t.check(w.map_or(false, |w| kva::unmap_and_free(w, &[(probe, 0)])), "acked unmap_and_free");
+        t.check(kva::parked_frames() == base_parked, "acked shootdown drains the parked frames");
+        // Freed again: an unmapped frame can be freed straight away now.
+        let q = mm::buddy::alloc(0).unwrap();
+        kva::free_frames(q, 0, kva::buddy_free);
+        t.check(kva::parked_frames() == base_parked, "free_frames frees at once when acked");
     }
     let (live1, pages1, _) = kva::stats();
     t.check(live1 == live0 && pages1 == pages0, &format!("no mappings leaked ({} -> {} live)", live0, live1));
