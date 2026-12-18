@@ -7,6 +7,7 @@ extern crate alloc;
 
 mod init;
 mod kmod;
+mod kvm_slot;
 mod klog;
 mod iostat;
 mod hungtask;

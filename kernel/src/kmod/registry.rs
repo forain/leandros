@@ -177,6 +177,7 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         RegKind::V3D => { drivers::v3d_class::unregister(); true }
         RegKind::HEVC => true, // permanent: the table is never withdrawn
         RegKind::VIRTIO_GPU => true, // permanent: the ops table is never withdrawn
+        RegKind::KVM => false, // permanent: never released; the slot is leaked and the module stays Failed
         RegKind::WIFI_STACK => true, // permanent: the class table is never withdrawn
         RegKind::WORKQ => { super::exports::wq_release(handle); true }
         RegKind::FBHOLD => { super::exports::fbhold_release(owner, handle); true }
@@ -211,6 +212,7 @@ pub fn busy_reason(id: KmodId) -> Option<&'static str> {
             RegKind::HEVC => return Some("video decoder registered"),
             RegKind::WIFI_STACK => return Some("wifi stack registered"),
             RegKind::VIRTIO_GPU => return Some("virtio-gpu in use"),
+            RegKind::KVM => return Some("kvm in use"),
             RegKind::BRINGUP => return Some("gpu bring-up in progress"),
             RegKind::FSTYPE => { if super::exports::fs_busy(id, h) { return Some("filesystem in use"); } }
             RegKind::CHRDEV => { if super::exports::chrdev_busy(h) { return Some("device in use"); } }
