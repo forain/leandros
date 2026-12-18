@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 16] = ["kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace"];
+const EXTRA: [&str; 17] = ["blkbatch", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -105,6 +105,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             #[cfg(feature = "drv-virtio-gpu")]
             "gpulock" => t_gpulock(),
             "kvmmem" => t_kvmmem(),
+            "blkbatch" => t_blkbatch(),
             "pinrace" => t_pinrace(),
             "irqpanic" => t_irqpanic(),
             "spinfw" => t_spinfw(fw.as_deref()),
@@ -3167,5 +3168,96 @@ fn t_kvmmem() -> T {
 
     KVMMEM_AS.store(0, Ordering::Relaxed);
     drop(as_);
+    t
+}
+
+// ── blkbatch (lane blkbatch) ─────────────────────────────────────────────────
+/// `ktest=blkbatch ktest.blkdev=<disk>` (a SCRATCH disk, e.g. nvme1n1 with `nvme.rw=1`): the
+/// block-layer write plug against a real queueing device. Merged segmented writes land in LBA
+/// order, overlap is ordered, out-of-range is refused, a flush after `finish` and FUA between
+/// batches work, and a batch is not slower than the same writes issued serially.
+fn t_blkbatch() -> T {
+    use drivers::blkdev;
+    let mut t = T::new("blkbatch");
+    let want = match crate::boot_cmdline().and_then(|c| opt(c, "ktest.blkdev")) { Some(n) => n, None => { t.skip("no ktest.blkdev="); return t; } };
+    let mut idx = None;
+    for _ in 0..200 { idx = blkdev::lookup_name(want); if idx.is_some() { break; } kthread::msleep(100); }
+    let Some(idx) = idx else { t.check(false, &format!("disk {} appears", want)); return t; };
+    const B: usize = 4096;
+    let tag = |blk: u64, gen: u8| -> u8 { (blk as u8).wrapping_mul(31).wrapping_add(gen) };
+    let fill = |blk: u64, gen: u8| -> Vec<u8> { alloc::vec![tag(blk, gen); B] };
+    let verify = |t: &mut T, first: u64, n: u64, gen: u8, what: &str| {
+        let mut buf = alloc::vec![0u8; B * 64];
+        let mut bad = 0u64;
+        let mut b = first;
+        while b < first + n {
+            let c = (first + n - b).min(64);
+            if !blkdev::read_blocks(idx, b, &mut buf[..c as usize * B]) { bad += c; b += c; continue; }
+            for k in 0..c { if buf[k as usize * B..(k as usize + 1) * B].iter().any(|&x| x != tag(b + k, gen)) { bad += 1; } }
+            b += c;
+        }
+        t.check(bad == 0, &format!("{}: {} bad blocks of {}", what, bad, n));
+    };
+    // 1. 256 contiguous blocks in a scrambled order merge into few segmented commands.
+    let base = 1000u64;
+    let bufs: Vec<Vec<u8>> = (0..256u64).map(|i| fill(base + i, 1)).collect();
+    let merges0 = blkdev::io_write_merges(idx);
+    let mut order: Vec<usize> = (0..256).collect();
+    let mut x = 12345u32;
+    for i in (1..order.len()).rev() { x = x.wrapping_mul(1664525).wrapping_add(1013904223); order.swap(i, (x >> 8) as usize % (i + 1)); }
+    {
+        let Some(mut b) = blkdev::Batch::new(idx) else { t.check(false, "Batch::new"); return t; };
+        t.check(b.is_queued(), "device queues (VWC=1 NVMe)");
+        let mut refused = 0; for &i in &order { if !b.write(base + i as u64, &bufs[i]) { refused += 1; } }
+        t.check(refused == 0, "all writes accepted");
+        t.check(b.finish().is_ok(), "finish ok (scrambled contiguous)");
+    }
+    verify(&mut t, base, 256, 1, "scrambled contiguous");
+    let merged = blkdev::io_write_merges(idx) - merges0;
+    say!("blkbatch: {} merges for 256 scrambled adjacent writes", merged);
+    t.check(merged >= 128, "adjacent writes merged");
+    // 2. overlap in one batch: the later write wins.
+    let (a, c) = (fill(5000, 2), fill(5000, 3));
+    {
+        let mut b = blkdev::Batch::new(idx).unwrap();
+        b.write(5000, &a); b.write(5000, &c);
+        t.check(b.finish().is_ok(), "overlap finish ok");
+    }
+    verify(&mut t, 5000, 1, 3, "overlap later write wins");
+    // 3. refused: out of range / bad length; nothing queued.
+    {
+        let mut b = blkdev::Batch::new(idx).unwrap();
+        t.check(!b.write(u64::MAX / 16, &a), "out of range refused");
+        t.check(!b.write(5001, &a[..100]), "bad length refused");
+        t.check(b.finish().is_ok(), "finish after refusals ok");
+    }
+    // 4. batch, flush, FUA write, batch: the barrier pattern.
+    let (d, e2) = (fill(6000, 4), fill(6002, 4));
+    let fu = fill(6001, 4);
+    {
+        let mut b = blkdev::Batch::new(idx).unwrap();
+        b.write(6000, &d);
+        t.check(b.finish().is_ok(), "pre-flush batch");
+    }
+    t.check(blkdev::flush(idx), "flush after finish");
+    t.check(blkdev::write_blocks_flags(idx, 6001, &fu, drivers::blockdev::WRITE_PREFLUSH | drivers::blockdev::WRITE_FUA), "PREFLUSH|FUA lone write");
+    { let mut b = blkdev::Batch::new(idx).unwrap(); b.write(6002, &e2); t.check(b.finish().is_ok(), "post-FUA batch"); }
+    verify(&mut t, 6000, 3, 4, "flush/FUA pattern");
+    // 5. speed: 16 MiB of 4 KiB writes, serial vs batch (info + not slower than 0.8x).
+    let n = 4096u64;
+    let big: Vec<Vec<u8>> = (0..n).map(|i| fill(20000 + i, 5)).collect();
+    let t0 = sched::monotonic_ns();
+    for i in 0..n { let _ = blkdev::write_blocks(idx, 20000 + i, &big[i as usize]); }
+    let t1 = sched::monotonic_ns();
+    {
+        let mut b = blkdev::Batch::new(idx).unwrap();
+        for i in 0..n { b.write(20000 + i, &big[i as usize]); }
+        t.check(b.finish().is_ok(), "16 MiB batch ok");
+    }
+    let t2 = sched::monotonic_ns();
+    verify(&mut t, 20000, n, 5, "16 MiB batch");
+    let (ser, bat) = (t1 - t0, t2 - t1);
+    say!("blkbatch: 16 MiB as 4 KiB writes: serial {} ms, batch {} ms", ser / 1_000_000, bat / 1_000_000);
+    t.check(bat <= ser, "batch not slower than serial");
     t
 }
