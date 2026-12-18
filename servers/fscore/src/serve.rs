@@ -99,8 +99,19 @@ const FIFO_SWEEP_MIN: usize = 64;
 #[derive(Default)]
 struct FifoIds { map: alloc::collections::BTreeMap<(u64, u64), (u32, Vec<u32>)>, by_id: alloc::collections::BTreeMap<u32, (u64, u64)>, free: Vec<u32>, next: u32 }
 impl Drop for FifoIds { fn drop(&mut self) { FIFO_IDS_TOTAL.fetch_sub(self.map.len(), Relaxed); } }
+/// What `FifoIds` needs from the host (a trait so a host unit test can stub it).
+trait FifoEnv {
+    fn cur_tid(&self) -> u32;
+    fn task_alive(&self, tid: u32) -> bool;
+    fn fifo_busy(&self, port: u32, payload: u64) -> bool;
+}
+impl<T: Host + ?Sized> FifoEnv for T {
+    fn cur_tid(&self) -> u32 { Host::cur_tid(self) }
+    fn task_alive(&self, tid: u32) -> bool { Host::task_alive(self, tid) }
+    fn fifo_busy(&self, port: u32, payload: u64) -> bool { Host::fifo_busy(self, port, payload) }
+}
 impl FifoIds {
-    fn id(&mut self, host: &dyn Host, port: u32, ino: u64, gen: u64) -> Option<u32> {
+    fn id<H: FifoEnv + ?Sized>(&mut self, host: &H, port: u32, ino: u64, gen: u64) -> Option<u32> {
         let tid = host.cur_tid();
         if let Some(e) = self.map.get_mut(&(ino, gen)) { e.1.push(tid); return Some(e.0); }
         if self.map.len() >= FIFO_SWEEP_MIN {
@@ -120,7 +131,7 @@ impl FifoIds {
         Some(id)
     }
     /// The open that was handed `id` is over (see the type docs).
-    fn ack(&mut self, host: &dyn Host, id: u32) {
+    fn ack<H: FifoEnv + ?Sized>(&mut self, host: &H, id: u32) {
         let Some(k) = self.by_id.get(&id) else { return };
         let Some(e) = self.map.get_mut(k) else { return };
         let tid = host.cur_tid();
@@ -2022,4 +2033,87 @@ fn strict_thread_link(t: &[u8]) -> bool {
     let (Some(a), Some(m), Some(b), None) = (it.next(), it.next(), it.next(), it.next()) else { return false };
     let num = |x: &[u8]| !x.is_empty() && x.len() <= 10 && x.iter().all(|c| c.is_ascii_digit());
     num(a) && m == b"task" && num(b)
+}
+
+#[cfg(test)]
+mod fifo_ids_tests {
+    use super::*;
+    use core::cell::{Cell, RefCell};
+    struct Env { tid: Cell<u32>, dead: RefCell<Vec<u32>>, busy: Cell<bool> }
+    impl Env { fn new() -> Self { Env { tid: Cell::new(1), dead: RefCell::new(Vec::new()), busy: Cell::new(false) } } }
+    impl FifoEnv for Env {
+        fn cur_tid(&self) -> u32 { self.tid.get() }
+        fn task_alive(&self, t: u32) -> bool { !self.dead.borrow().contains(&t) }
+        fn fifo_busy(&self, _p: u32, _pl: u64) -> bool { self.busy.get() }
+    }
+    /// 63 acked, busy filler entries (tid 99) so the next `id` for a new key sees 64 and sweeps.
+    fn filled(env: &Env) -> FifoIds {
+        let mut f = FifoIds::default();
+        env.tid.set(99); env.busy.set(true);
+        for i in 0..(FIFO_SWEEP_MIN as u64 - 1) { let id = f.id(env, 0, 1000 + i, 1).unwrap(); f.ack(env, id); }
+        f
+    }
+    /// Entry (ino 1) for tid `t`, pending; leaves the map at exactly FIFO_SWEEP_MIN entries.
+    fn open(f: &mut FifoIds, env: &Env, t: u32) -> u32 { env.tid.set(t); f.id(env, 0, 1, 1).unwrap() }
+    /// Run a sweep (a new key's `id`), with the given busy flag; true when ino 1's entry survived.
+    fn sweep(f: &mut FifoIds, env: &Env, busy: bool) -> bool {
+        env.busy.set(busy); env.tid.set(50);
+        // fillers are busy only while `busy`; with busy=false they go too, which is fine
+        let n = env.tid.get(); env.tid.set(50); let _ = f.id(env, 0, 9000 + f.next as u64 + f.map.len() as u64, 1); let _ = n;
+        f.map.contains_key(&(1, 1))
+    }
+    #[test] fn pending_survives_sweep() {
+        let env = Env::new(); let mut f = filled(&env);
+        open(&mut f, &env, 1);
+        assert!(sweep(&mut f, &env, false));
+    }
+    #[test] fn active_freed_only_when_idle() {
+        let env = Env::new(); let mut f = filled(&env);
+        let id = open(&mut f, &env, 1);
+        env.tid.set(1); f.ack(&env, id);
+        assert!(sweep(&mut f, &env, true));
+        assert!(!sweep(&mut f, &env, false));
+        assert!(f.free.contains(&id) || f.by_id.get(&id) != Some(&(1, 1)));
+        assert!(f.by_id.get(&id) != Some(&(1, 1)));
+    }
+    #[test] fn mismatched_ack_is_noop() {
+        let env = Env::new(); let mut f = filled(&env);
+        let id = open(&mut f, &env, 1);
+        env.tid.set(2); f.ack(&env, id);
+        assert_eq!(f.map[&(1, 1)].1, alloc::vec![1]);
+        assert!(sweep(&mut f, &env, false));
+    }
+    #[test] fn orphan_pending_dropped() {
+        let env = Env::new(); let mut f = filled(&env);
+        open(&mut f, &env, 1);
+        env.dead.borrow_mut().push(1);
+        assert!(!sweep(&mut f, &env, false));
+    }
+    #[test] fn two_openers_one_ack_kept() {
+        let env = Env::new(); let mut f = filled(&env);
+        let id = open(&mut f, &env, 1);
+        assert_eq!(open(&mut f, &env, 2), id);
+        env.tid.set(1); f.ack(&env, id);
+        assert_eq!(f.map[&(1, 1)].1, alloc::vec![2]);
+        assert!(sweep(&mut f, &env, false));
+    }
+    #[test] fn id_reused_only_after_free() {
+        let env = Env::new(); let mut f = filled(&env);
+        let id = open(&mut f, &env, 1);
+        // pending: a sweep never frees it, so a new key gets a different id
+        env.busy.set(true);
+        env.tid.set(50);
+        let other = f.id(&env, 0, 7777, 1).unwrap();
+        assert_ne!(other, id);
+        // acked but busy: still not reusable
+        env.tid.set(1); f.ack(&env, id);
+        env.tid.set(50);
+        let other2 = f.id(&env, 0, 7778, 1).unwrap();
+        assert_ne!(other2, id);
+        // idle: freed by the sweep, then handed out again
+        env.busy.set(false);
+        let reused = f.id(&env, 0, 7779, 1).unwrap();
+        assert!(reused == id || f.free.contains(&id));
+        assert!(!f.map.contains_key(&(1, 1)));
+    }
 }
