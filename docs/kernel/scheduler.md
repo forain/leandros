@@ -175,7 +175,11 @@ It once wrote a mask with only bit 0 set. Rust's `available_parallelism()` count
 
 ### A 128 KiB kernel stack with a canary, and a build-time frame budget
 
-There is no guard page under a kernel stack: it is buddy memory reached through the HHDM, so an overflow silently overwrites a neighbouring allocation. `f2fs::mount` once built a 155,880-byte `MountState` as a stack temporary on a 64 KiB stack; it corrupted memory on every host but killed only one, and was first mis-bisected to image size. The stack is now 128 KiB, defined once; `scripts/check-stack-frames.py` fails the build for any frame above 48 KiB; and a canary in the lowest word is checked on every syscall return. See [invariants.md](invariants.md#kernel-stacks-are-128-kib-unguarded-and-policed).
+A kernel stack now has an unmapped guard region below it (December 2026, `mm/src/kstack.rs`); before that it was buddy memory reached through the HHDM, so an overflow silently overwrote a neighbouring allocation. `f2fs::mount` once built a 155,880-byte `MountState` as a stack temporary on a 64 KiB stack; it corrupted memory on every host but killed only one, and was first mis-bisected to image size. The stack is now 128 KiB, defined once; `scripts/check-stack-frames.py` fails the build for any frame above 48 KiB; and a canary in the lowest word is checked on every syscall return. See [invariants.md](invariants.md#kernel-stacks-are-128-kib-guarded-and-policed).
+
+### Stranded tasks and steal time (December 2026)
+
+A task left `Ready` on a CPU its affinity forbids while another CPU idles is pulled by the idle CPU (a `MISPLACED` check plus a cold fallback); the counters are in `/proc/rqhold`. Run-queue locks mask IRQs through the per-CPU held counter (lockdep-lite rules 1 to 3 now boot clean under `lockdep=strict` on x86-64). Under an x86 KVM host the steal time a guest sees is excluded from task run time and `vruntime` and shows in `/proc/stat`; thread CPU clocks are monotonic, including the running dispatch.
 
 ## Limitations and open work
 
