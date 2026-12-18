@@ -22,7 +22,11 @@ mod device;
 mod dirty;
 mod eventfd;
 mod iface;
-mod kenv;
+#[cfg(not(feature = "kmod-body"))]
+pub(crate) mod kenv;
+#[cfg(feature = "kmod-body")]
+#[path = "../../../modules/kvm/src/kenv.rs"]
+pub(crate) mod kenv;
 mod irqfd;
 mod memslot;
 mod ring;

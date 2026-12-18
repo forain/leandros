@@ -46,28 +46,7 @@ const TLB_FLUSH_ASID: u8 = 3;
 
 // ── Host capabilities ────────────────────────────────────────────────────────
 
-/// What this host CPU (the BSP's CPUID, all CPUs are assumed alike) offers the world switch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HostCaps {
-    pub nasid: u32,
-    pub npt: bool,
-    pub nrips: bool,
-    pub vmcb_clean: bool,
-    pub flush_by_asid: bool,
-    pub decode_assists: bool,
-    pub pause_filter: bool,
-    /// TSC_RATIO MSR present AND accepts a write: false under nesting (L1 #GPs), so TscRate is off.
-    pub tsc_rate: bool,
-    /// Hardware swaps SPEC_CTRL through the VMCB save area (V_SPEC_CTRL); else it is swapped by MSR.
-    pub v_spec_ctrl: bool,
-    pub spec_ctrl: bool,
-    pub ibpb: bool,
-    /// SPEC_CTRL.SSBD exists on the host (Fn8000_0008 EBX[24]): VIRT_SSBD is emulated through it.
-    pub ssbd: bool,
-    pub auto_ibrs: bool,
-    pub rdtscp: bool,
-    pub xsave: bool,
-}
+pub use kvm_hw::x86::svmabi::HostCaps;
 
 static CAPS_STATE: AtomicU32 = AtomicU32::new(0); // 0 = not probed, 1 = probing, 2 = done
 static CAPS_BITS: AtomicU32 = AtomicU32::new(0);
@@ -250,9 +229,7 @@ pub struct AsidCpu { gen: AtomicU64, next: AtomicU32 }
 impl AsidCpu { pub const fn new() -> AsidCpu { AsidCpu { gen: AtomicU64::new(1), next: AtomicU32::new(1) } } }
 static ASIDS: [AsidCpu; MAX_CPUS] = [const { AsidCpu::new() }; MAX_CPUS];
 
-/// What a vCPU needs: (asid, generation, cpu it belongs to).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AsidSlot { pub asid: u32, pub gen: u64, pub cpu: usize }
+pub use kvm_hw::x86::svmabi::AsidSlot;
 
 /// Pure allocation step on one CPU's state. Returns the slot to use and the TLB_CTL value:
 /// 0 nothing, 1 flush all ASIDs (new generation), `flush_asid` when `force_flush` asks for just this one.
@@ -292,34 +269,7 @@ pub struct VmrunCtx {
 const _: () = assert!(core::mem::offset_of!(VmrunCtx, spec_swap) == 128 && core::mem::offset_of!(VmrunCtx, host_spec) == 144
     && core::mem::offset_of!(VmrunCtx, ibpb_exit) == 152);
 
-/// One vCPU's hardware-facing state for `run`.
-pub struct HwVcpu {
-    /// Kernel virtual address of the VMCB page and its physical address.
-    pub vmcb: *mut u8,
-    pub vmcb_pa: u64,
-    /// VM identity for the IBPB-on-switch rule (nonzero).
-    pub vm_id: u64,
-    pub gpr: [u64; 14],
-    /// Guest XCR0 (0 = leave the host's).
-    pub xcr0: u64,
-    pub switch_tsc_aux: bool,
-    pub tsc_aux: u64,
-    /// Guest SPEC_CTRL for the MSR-swap mode (with V_SPEC_CTRL it lives in the VMCB save area).
-    pub spec_ctrl: u64,
-    /// The guest owns SPEC_CTRL directly (MSRPM bit clear): its value is live in the MSR / VMCB and read back after each exit.
-    pub spec_pass: bool,
-    /// Guest VIRT_SPEC_CTRL.SSBD: ORed into the SPEC_CTRL the guest runs with (never visible in `spec_ctrl`).
-    pub virt_ssbd: bool,
-    /// Ask for a TLB flush of this vCPU's ASID on the next entry (NPT change, flush protocol).
-    pub flush: bool,
-    pub asid: AsidSlot,
-}
-impl HwVcpu {
-    pub fn new(vmcb: *mut u8, vmcb_pa: u64, vm_id: u64) -> HwVcpu {
-        HwVcpu { vmcb, vmcb_pa, vm_id, gpr: [0; 14], xcr0: 0, switch_tsc_aux: false, tsc_aux: 0, spec_ctrl: 0, spec_pass: false, virt_ssbd: false, flush: false,
-                 asid: AsidSlot::default() }
-    }
-}
+pub use kvm_hw::x86::svmabi::HwVcpu;
 
 /// Host state that must survive a guest entry unchanged on the same CPU.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -367,20 +317,7 @@ pub fn host_snapshot(c: &HostCaps) -> HostSnap {
     s
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RunErr { Enable(crate::svm::EnableErr), NoSvm }
-
-#[derive(Clone, Copy, Debug)]
-pub struct RunOut {
-    /// CPU the entry ran on.
-    pub cpu: usize,
-    /// check mode: bit0 caller-saved register leaked a guest value, bits1..6 callee-saved clobbered.
-    pub abi_bad: u64,
-    /// check mode: host state differed after the exit.
-    pub state_changed: bool,
-    /// The abort check inside the CLGI window fired: no guest code ran, the VMCB is untouched.
-    pub aborted: bool,
-}
+pub use kvm_hw::x86::svmabi::{RunErr, RunOut};
 
 /// kvm.srso: IBPB on every #VMEXIT (default; protects the host from guest-trained predictors, SRSO included).
 /// Off assumes trusted guests. Set once at boot by the kernel from the command line.
