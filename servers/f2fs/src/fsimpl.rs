@@ -648,9 +648,9 @@ impl fscore::FileOps for F2fsFs {
         }).ok_or(X_EIO)?;
         mret(&m).map(|v| v as i64)
     }
+    fn open_window(&self) { open_delay(); }
     fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> { self.open_gen(ino, flags, None, cx) }
     fn open_gen(&self, ino: Ino, flags: u32, gen: Option<u32>, _cx: &Cx) -> R<(Fh, OpenFlags)> {
-        open_delay();
         let i = i32_of(ino)?;
         let fl = flags as u64;
         let port = self.port;

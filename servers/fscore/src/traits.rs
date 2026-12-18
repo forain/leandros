@@ -122,6 +122,8 @@ pub trait FileOps {
     /// number now names another file (freed and reused between the lookup and the open). `None`: unknown, no check.
     /// Default: ignore the generation.
     fn open_gen(&self, ino: Ino, flags: u32, _gen: Option<u32>, cx: &Cx) -> R<(Fh, OpenFlags)> { self.open(ino, flags, cx) }
+    /// Test hook: called by fscore after the lookup and permission check of an open, before anything else touches the inode.
+    fn open_window(&self) {}
     /// Open of directory `ino` that needs neither the caller's credentials nor a handle (no gate): `Some` skips building the `Cx`.
     /// `None`: take the regular `open`.
     fn open_dir_fast(&self, _ino: Ino) -> Option<(Fh, OpenFlags)> { None }
