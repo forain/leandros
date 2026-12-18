@@ -49,7 +49,9 @@ mod imp {
         /// `inval_seq` to read before a request whose reply `seed_fill` will cache.
         pub fn fill_seq(&self) -> u64 { self.sv().map_or(0, |s| s.fill_seq()) }
         /// Cache a read-only reply's entry as a fill (dropped if an invalidation ran since `seq`).
-        pub fn seed_fill(&self, dir: u64, name: &[u8], e: &Entry, seq: u64) { if let Some(s) = self.sv() { s.seed_fill(&vfs_server::FSCORE_HOST, dir, name, e, seq); } }
+        /// Namespace epoch to read before the same request.
+        pub fn fill_epoch(&self) -> u64 { self.sv().map_or(0, |s| s.fill_epoch()) }
+        pub fn seed_fill(&self, dir: u64, name: &[u8], e: &Entry, seq: u64, ep: u64) { if let Some(s) = self.sv() { s.seed_fill_ep(&vfs_server::FSCORE_HOST, dir, name, e, seq, ep); } }
         /// Attributes of `ino` (cached, else asked of the filesystem).
         pub fn attr(&self, ino: u64) -> R<Attr> {
             let s = self.sv().ok_or(EIO)?;
@@ -118,7 +120,8 @@ mod imp {
         pub fn seed(&self, dir: u64, name: &[u8], e: &Entry) { if let Some(sb) = self.sb() { unsafe { k::kapi_serve_seed(sb, dir, name.as_ptr(), name.len(), e); } } }
         // The module ABI has no fill entry point (a stable-ABI change): a loadable fuse keeps the plain seed.
         pub fn fill_seq(&self) -> u64 { 0 }
-        pub fn seed_fill(&self, dir: u64, name: &[u8], e: &Entry, _seq: u64) { self.seed(dir, name, e); }
+        pub fn fill_epoch(&self) -> u64 { 0 }
+        pub fn seed_fill(&self, dir: u64, name: &[u8], e: &Entry, _seq: u64, _ep: u64) { self.seed(dir, name, e); }
         pub fn attr(&self, ino: u64) -> R<Attr> {
             let sb = self.sb().ok_or(EIO)?;
             let (mut a, mut g) = (Attr::default(), 0u32);

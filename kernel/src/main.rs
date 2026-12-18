@@ -1729,9 +1729,9 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         unsafe { arch_set_sysret(cmdline_knob("x86.sysret").map_or(true, |v| v != "0")); }
     }
     if let Some(c) = cmdline_knob("sched.errtrace") { sched::set_errtrace(c); }
-    // `mm.prefarr=1`: dense per-frame reference counts instead of the PAGE_REFS tree (mm/src/pageref.rs).
+    // `mm.prefarr=0` (default 1): fall back to the PAGE_REFS tree instead of dense per-frame reference counts (mm/src/pageref.rs).
     // `mm.refaudit=1`: /proc/lockstat recounts PTE references against them.
-    if cmdline_knob("mm.prefarr").map_or(false, |v| v != "0") {
+    if cmdline_knob("mm.prefarr").map_or(true, |v| v != "0") {
         mm::pageref::enable_array(unsafe { (*core::ptr::addr_of!(BOOT_INFO)).memory_regions() });
     }
     mm::vmm::set_fault_around(

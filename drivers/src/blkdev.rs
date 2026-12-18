@@ -36,7 +36,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use spin::Mutex;
 
 pub use crate::blockdev::{
-    is_f2fs_block0, parse_root_arg, BlkErr, BlkReq, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
+    is_f2fs_block0, parse_root_arg, BlkBuf, BlkErr, BlkReq, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
 };
 use crate::partscan::{self, PartType, PartUuid, Table};
 use crate::pci::{serial_debug as log, serial_debug_dec as log_dec};
@@ -97,6 +97,9 @@ fn timed(dev_idx: usize, write: bool, bytes: usize, f: impl FnOnce() -> bool) ->
     let k = if write { crate::iostats::Kind::Write } else { crate::iostats::Kind::Read };
     IO_STATS.timed(dev_idx, k, bytes, f)
 }
+
+/// Writes of entry `dev_idx` absorbed into another request by [`Batch`].
+pub fn io_write_merges(dev_idx: usize) -> u64 { IO_STATS.merges(dev_idx) }
 
 /// See [`crate::iostats::NSTAT`] for the layout; entry `dev_idx`.
 pub fn io_stats(dev_idx: usize) -> [u64; crate::iostats::NSTAT] { IO_STATS.get(dev_idx) }
@@ -704,6 +707,96 @@ pub fn write_blocks_flags(dev_idx: usize, blk: u64, buf: &[u8], flags: u32) -> b
     }
 }
 
+/// Block-layer write plug over registry entry `dev_idx` (see `batch.rs` for the ordering rules).
+///
+/// `write` queues a plain 4096-block-aligned write; contiguous ones merge into one segmented
+/// request, all go out with one `submit_batch` at `finish` (or earlier at a bound / overlap).
+/// Flagged (FUA/PREFLUSH) writes are not accepted: `finish`, then `write_blocks_flags`. On a
+/// device without a volatile cache or without real queueing every write runs serially, as before.
+///
+/// **Call `finish` and check it** before any flush/commit that depends on the writes: `Drop` only
+/// submits as a safety net and cannot report an error (it logs, counts, and trips a debug assert).
+/// A batch holds the registry I/O guard for its whole life, which stalls `pm_freeze` (up to 10 s):
+/// keep batches short-lived (a checkpoint interval, not a mount). One living over ~1 s logs a warning.
+#[must_use = "call finish() and check its result"]
+pub struct Batch<'a> {
+    idx: usize,
+    e: Entry,
+    core: crate::batch::Core<'a>,
+    /// Accepted-write origins that were refused up front (read-only, out of range, bad buffer).
+    refused: usize,
+    accounted: crate::batch::Counts,
+    t0: u64,
+    done: bool,
+    _io: IoGuard,
+}
+
+impl<'a> Batch<'a> {
+    pub fn new(dev_idx: usize) -> Option<Batch<'a>> { Self::with_limit(dev_idx, crate::batch::MAX_BATCH_BYTES) }
+    /// Like `new`, bounded to `limit_bytes` queued bytes (use under a lock held across the batch).
+    pub fn with_limit(dev_idx: usize, limit_bytes: usize) -> Option<Batch<'a>> {
+        let io = io_enter();
+        let e = get(dev_idx)?;
+        Some(Batch { idx: dev_idx, e, core: crate::batch::Core::new(e.dev, limit_bytes), refused: 0,
+                     accounted: crate::batch::Counts::default(), t0: sched::monotonic_ns(), done: false, _io: io })
+    }
+    /// True when writes really overlap (else every `write` completes before it returns).
+    pub fn is_queued(&self) -> bool { !self.core.is_serial() }
+    /// Queue `buf` (a non-zero multiple of 4096 bytes) at logical block `blk`. False: refused
+    /// (read-only, out of range, bad length) and nothing was queued. A queued write that later
+    /// fails shows up in `finish`.
+    pub fn write(&mut self, blk: u64, buf: &'a [u8]) -> bool {
+        if buf.is_empty() || buf.len() % BLOCK != 0 || entry_ro(self.idx, &self.e) { self.refused += 1; return false; }
+        match locate(&self.e, blk, buf.len()) {
+            Some(lba) => { let ok = self.core.write(lba, buf).is_some(); self.account(); ok }
+            None => { self.refused += 1; false }
+        }
+    }
+    fn account(&mut self) {
+        let c = self.core.counts;
+        let (n, b, m) = (c.ios - self.accounted.ios, c.bytes - self.accounted.bytes, c.merges - self.accounted.merges);
+        if n != 0 {
+            // One request = one io; sectors counted in total.
+            // One io per request, the bytes summed into the first (the batch is timed as a whole by
+            // the caller; per-request latency is not tracked here).
+            let k = crate::iostats::Kind::Write;
+            let t = IO_STATS.begin(self.idx);
+            IO_STATS.end(self.idx, k, b as usize, t, true);
+            for _ in 1..n { let t = IO_STATS.begin(self.idx); IO_STATS.end(self.idx, k, 0, t, true); }
+        }
+        if m != 0 { IO_STATS.account_merges(self.idx, m); }
+        self.accounted = c;
+    }
+    /// Submit what is queued and wait for all of it (a flush issued after this covers it).
+    /// `Err((first failed write index, failed count))`; write indexes count accepted writes from 0.
+    pub fn finish(mut self) -> Result<(), (usize, usize)> { self.finish_ref() }
+    fn finish_ref(&mut self) -> Result<(), (usize, usize)> {
+        let r = self.core.finish();
+        self.account();
+        let live = sched::monotonic_ns().saturating_sub(self.t0);
+        if live > 1_000_000_000 { log("[blk] batch lived >1 s (holds the I/O guard, stalls pm_freeze)\n"); }
+        r
+    }
+    /// How many `submit_batch` calls this batch made (tests, perf counters).
+    pub fn submits(&self) -> u64 { self.core.submits() }
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        if self.done { return; }
+        let r = self.finish_ref();
+        log("[blk] BUG: Batch dropped without finish()\n");
+        if let Err((first, n)) = r {
+            log("[blk] BUG: dropped Batch lost write errors, first index ");
+            log_dec(first as u64);
+            log(", count ");
+            log_dec(n as u64);
+            log("\n");
+        }
+        debug_assert!(false, "blkdev::Batch dropped without finish()");
+    }
+}
+
 /// Commit `dev_idx`'s (or its disk's) volatile write cache: every write that
 /// completed before this call is durable when it returns true.
 pub fn flush(dev_idx: usize) -> bool {
@@ -877,7 +970,7 @@ pub fn raw_read_batch(idx: usize, reqs: &mut [(u64, &mut [u8])]) -> bool {
     let mut b: alloc::vec::Vec<BlkReq<'_>> = alloc::vec::Vec::with_capacity(reqs.len());
     for (off, buf) in reqs.iter_mut() {
         match raw_locate(&e, *off, buf.len()) {
-            Some(lba) => b.push(BlkReq { write: false, lba, buf: &mut **buf }),
+            Some(lba) => b.push(BlkReq { lba, buf: BlkBuf::Read(&mut **buf) }),
             None => return false,
         }
     }
