@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 17] = ["blkbatch", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace"];
+const EXTRA: [&str; 18] = ["msrcall", "blkbatch", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -110,6 +110,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "irqpanic" => t_irqpanic(),
             "spinfw" => t_spinfw(fw.as_deref()),
             "elcheck" => t_elcheck(),
+            "msrcall" => t_msrcall(),
             "kvmswitch" => t_kvmswitch(),
             "svmswitch" => t_svmswitch(),
             _ => continue,
@@ -255,6 +256,48 @@ fn t_elcheck() -> T {
             t.check(hyp::host_hcr() & hyp::HCR_TGE != 0, "EL2 host has HCR_EL2.TGE set");
             t.check(arch_aarch64::gic::ppi_virt_timer() == 26, "host tick is CNTHP (INTID 26), not CNTV (27)");
         }
+    }
+    t
+}
+
+// ── msrcall (lane msrcall) ───────────────────────────────────────────────────
+
+/// `ktest=msrcall`: read the TSC (MSR 0x10) on every CPU through the cross-CPU call (from a
+/// kthread that migrates freely), refuse a non-allowlisted MSR, an absent CPU, and cross-check topology.
+fn t_msrcall() -> T {
+    let mut t = T::new("msrcall");
+    #[cfg(not(target_arch = "x86_64"))]
+    { t.skip("x86_64 only"); }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::kmod::exports::{kapi_rdmsr_allowed, kapi_cpu_topo, kapi_cpu_count};
+        let n = kapi_cpu_count() as i32;
+        say!("msrcall: {} cpus", n);
+        t.check(n >= 1, "at least one cpu");
+        let mut tsc = 0u64;
+        for _round in 0..200 {
+            for c in 0..n {
+                tsc = 0;
+                let r = kapi_rdmsr_allowed(c, 0x10, &mut tsc);
+                if r != 0 || tsc == 0 { t.check(false, &alloc::format!("rdmsr 0x10 on cpu {} -> {} ({:#x})", c, r, tsc)); return t; }
+            }
+        }
+        t.check(true, "TSC read on every cpu, 200 rounds");
+        let mut a = 0u64; let mut b = 0u64;
+        t.check(kapi_rdmsr_allowed(0, 0x10, &mut a) == 0 && kapi_rdmsr_allowed(n - 1, 0x10, &mut b) == 0, "first and last cpu read");
+        t.check(kapi_rdmsr_allowed(-1, 0x10, &mut a) == 0, "package scope (-1) read");
+        let mut v = 0u64;
+        t.check(kapi_rdmsr_allowed(0, 0xC000_0080, &mut v) == -1, "EFER refused with -EPERM (cpu 0)");
+        t.check(kapi_rdmsr_allowed(n - 1, 0x1B, &mut v) == -1, "APIC_BASE refused with -EPERM (remote)");
+        t.check(kapi_rdmsr_allowed(n, 0x10, &mut v) == -19, "absent cpu -> -ENODEV");
+        t.check(kapi_rdmsr_allowed(0, 0x10, core::ptr::null_mut()) == -22, "null out -> -EINVAL");
+        // An allowlisted MSR the machine may lack: ok or -EIO, never a hang or a crash.
+        let r = kapi_rdmsr_allowed(n - 1, 0x611, &mut v);
+        t.check(r == 0 || r == -5, "RAPL energy: value or -EIO");
+        let mut topo = [0u32; 4];
+        t.check(kapi_cpu_topo(0, topo.as_mut_ptr()) == 0, "topology of cpu 0");
+        say!("msrcall: cpu0 topo apic/smt/core/pkg = {:?}; last tsc {:#x}", topo, tsc);
+        t.check(kapi_cpu_topo(n as u32, topo.as_mut_ptr()) == -19, "topology of absent cpu -> -ENODEV");
     }
     t
 }

@@ -45,6 +45,7 @@ mod v3d;
 mod nvrm;
 mod vgpu;
 mod kvm;
+mod msr;
 
 /// Registry hook: forget cached owner ids of a module that is being removed.
 pub(crate) fn owner_caches_unbind(id: KmodId) { vgpu::unbind_owner(id); kvm::unbind_owner(id); }
@@ -71,6 +72,7 @@ pub use nvrm::*;
 pub use vgpu::*;
 pub use v4l2::*;
 pub use usbfn::*;
+pub use msr::*;
 pub use hci::*;
 pub use core_::*;
 pub use common::*;
