@@ -353,7 +353,12 @@ fn case_tmpfs_fill() -> u32 {
         let (mut n, mut e) = (0usize, 0);
         let cap = (base.total as usize * 4 / 1024) * 3 / 4 + 64;
         while n < cap {
-            if unsafe { write(fd, buf.as_ptr(), buf.len()) } < (buf.len() as isize) { e = errno(); break; }
+            let w = unsafe { write(fd, buf.as_ptr(), buf.len()) };
+            if w < (buf.len() as isize) {
+                // a short write leaves errno stale: the retry of the rest reports the real error
+                e = if w < 0 { errno() } else if unsafe { write(fd, buf.as_ptr(), buf.len() - w as usize) } < 0 { errno() } else { 0 };
+                break;
+            }
             n += 1;
         }
         unsafe { close(fd); }
