@@ -111,8 +111,20 @@ pub extern "C" fn kapi_cred_of(pid: u32, out: *mut xattr::Cred, size: usize) -> 
 
 // ── Serve callbacks ──────────────────────────────────────────────────────────────────────────
 
-fn serve_of(sb: usize) -> Option<Arc<fscore::serve::Serve>> {
-    kmod_fs::adapter::bound_serve(sb).and_then(|a| a.downcast::<fscore::serve::Serve>().ok())
+/// A mount's `Serve` held for one module-initiated callback. When it is the last reference at the end of the call (the
+/// mount went away meanwhile), the drop, which runs the module's `kill_sb`, is deferred out of the module's own stack (U7).
+struct ServeRef(Option<Arc<fscore::serve::Serve>>);
+impl core::ops::Deref for ServeRef {
+    type Target = fscore::serve::Serve;
+    fn deref(&self) -> &fscore::serve::Serve { self.0.as_deref().unwrap() }
+}
+impl Drop for ServeRef {
+    fn drop(&mut self) {
+        if let Some(a) = self.0.take() { kmod_fs::adapter::release_bound(a); }
+    }
+}
+fn serve_of(sb: usize) -> Option<ServeRef> {
+    kmod_fs::adapter::bound_serve(sb).and_then(|a| a.downcast::<fscore::serve::Serve>().ok()).map(|a| ServeRef(Some(a)))
 }
 fn eno(e: fscore::Errno) -> i32 { -e.0 }
 
