@@ -3197,10 +3197,11 @@ fn proc_root_on_synth(dir: &[u8]) -> bool { dir == b"/proc" && PROC_SYNTH_ON.loa
 /// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
 /// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
 #[derive(Clone, Copy)]
-enum SysK { Net(usize), NsLim(usize), Inot(usize), DropCaches, Duid, CdevSelf }
+enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), DropCaches, Duid, CdevSelf }
 fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
     match path {
         b"/proc/sys/vm/drop_caches" => return Some(SysK::DropCaches),
+        b"/proc/sys/kernel/pid_max" => return Some(SysK::PidMax),
         b"/proc/sys/net/ipv6/dhcp6_duid" => return Some(SysK::Duid),
         b"/proc/sys/kernel/cdev_selftest" if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) => return Some(SysK::CdevSelf),
         _ => {}
@@ -3213,6 +3214,7 @@ fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
 pub fn proc_sys_files() -> alloc::vec::Vec<alloc::string::String> {
     let mut v = alloc::vec::Vec::new();
     v.push(alloc::string::String::from("sys/vm/drop_caches"));
+    v.push(alloc::string::String::from("sys/kernel/pid_max"));
     v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
     if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) { v.push(alloc::string::String::from("sys/kernel/cdev_selftest")); }
     for c in 1..sched::ns::LIMIT_N { v.push(alloc::format!("sys/user/{}", core::str::from_utf8(sched::ns::LIMIT_NAMES[c]).unwrap_or(""))); }
@@ -3241,6 +3243,7 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
         SysK::Net(k) => { let mut b = [0u8; 32]; let l = sched::ns::netctl_text(sched::ns::netns_of(pid), k, &mut b); out.extend_from_slice(&b[..l]); }
         SysK::NsLim(c) => { let l = oom_text(sched::ns::limit_in(sched::ns::userns_of(pid), c) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
+        SysK::PidMax => { let l = oom_text(sched::pid_max() as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
         SysK::CdevSelf => out.extend_from_slice(b"+<path> <minor> | -<minor>\n"),
         SysK::Duid => {
@@ -3296,6 +3299,9 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
         SysK::Inot(k) => {
             let v = num(trim_nl(&data[..count.min(15)]))? as usize;
             inotify::limit_set(k, v).map(|_| count)
+        }
+        SysK::PidMax => {
+            sched::set_pid_max(num(trim_nl(&data[..count.min(15)]))?).map(|_| count).map_err(|e| e as i32)
         }
         SysK::DropCaches => {
             let t = trim_nl(&data[..count.min(15)]);
@@ -5222,10 +5228,8 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/kernel/domainname", data: b"(none)\n" },
     RamEntry { path: b"/proc/sys/kernel/ostype",     data: b"Linux\n" },
     RamEntry { path: b"/proc/sys/kernel/osrelease",  data: b"6.0.0-leandros\n" },
-    // pids are never reused here (a monotonic u32), so pid_max reports
-    // Linux's ceiling; threads-max is the task table (`runqueue::MAX_TASKS`,
-    // asserted below).
-    RamEntry { path: b"/proc/sys/kernel/pid_max",    data: b"4194304\n" },
+    // pid_max is the writable synth sysctl (`SysK::PidMax`); threads-max is
+    // the task table (`runqueue::MAX_TASKS`, asserted below).
     RamEntry { path: b"/proc/sys/fs/mqueue/msg_max", data: b"10\n" },
     RamEntry { path: b"/proc/sys/fs/mqueue/msgsize_max", data: b"8192\n" },
     RamEntry { path: b"/proc/sys/fs/mqueue/queues_max", data: b"256\n" },

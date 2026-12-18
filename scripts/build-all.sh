@@ -1000,6 +1000,13 @@ build_taskmaxtest() {
     "$ROOT_DIR/userland/taskmaxtest/build.sh" "$arch"
 }
 
+# Function to build pidwraptest -- kernel.pid_max wrap (userland/pidwraptest).
+build_pidwraptest() {
+    local arch="$1"
+    echo "Building $arch pidwraptest..."
+    "$ROOT_DIR/userland/pidwraptest/build.sh" "$arch"
+}
+
 # Function to build oomtest -- memory exhaustion must not panic the kernel
 # (userland/oomtest). Same shape as taskmaxtest.
 build_oomtest() {
@@ -1340,6 +1347,7 @@ for arch in "${ARCHS[@]}"; do
     phase build_nmtest build_nmtest "$arch"
     phase build_procmax build_procmax "$arch"
     phase build_taskmaxtest build_taskmaxtest "$arch"
+    phase build_pidwraptest build_pidwraptest "$arch"
     phase build_oomtest build_oomtest "$arch"
     phase build_blanktest build_blanktest "$arch"
     phase build_mintest build_mintest "$arch"

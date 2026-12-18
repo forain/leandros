@@ -208,6 +208,8 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // Task, process and RLIMIT_NPROC limits: EAGAIN before any work.
         let adm = super::fork_admission(true);
         if adm != 0 { if adm != -12 { report_limit_hit(); } return adm; }
+        // Every pid below pid_max in use: EAGAIN before any work.
+        let child_pid = match opts.set_tid { Some(p) => p, None => match super::try_alloc_pid() { Some(p) => p, None => return -11 } };
 
         // ── Step 1: allocate child kernel stack ───────────────────────────────
         let stack_base_virt = match super::alloc_kstack() {
@@ -480,7 +482,6 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
 
         crate::prof::stamp(48);
         // ── Step 7: build and enqueue child task ──────────────────────────────
-        let child_pid = opts.set_tid.unwrap_or_else(super::alloc_pid);
 
         let mut child = task::Task::new_kernel(
             child_pid, 0, stack_base_virt, stack_size, child_pt,
@@ -709,6 +710,7 @@ pub fn clone_thread(
         // Task, process and RLIMIT_NPROC limits: EAGAIN before any work.
         let adm = super::fork_admission(flags & CLONE_THREAD == 0);
         if adm != 0 { if adm != -12 { report_limit_hit(); } return adm; }
+        let child_pid = match set_tid { Some(p) => p, None => match super::try_alloc_pid() { Some(p) => p, None => return -11 } };
 
         // ── Allocate child kernel stack ───────────────────────────────────────
         let stack_base_virt = match super::alloc_kstack() {
@@ -839,7 +841,6 @@ pub fn clone_thread(
             }
         };
 
-        let child_pid = set_tid.unwrap_or_else(super::alloc_pid);
 
         // Write child PID to ctid (CLONE_CHILD_SETTID) and ptid
         // (CLONE_PARENT_SETTID). Both land before the child is enqueued, so

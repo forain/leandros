@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "pidwraptest"
+version = "0.1.0"
+edition = "2021"
+description = "pid_max wrap: pid reuse safety, EAGAIN when full, set_tid"
+
+# Standalone, outside the userland workspace, like userland/procmax.
+[[bin]]
+name = "pidwraptest"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
