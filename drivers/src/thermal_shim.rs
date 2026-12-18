@@ -83,6 +83,10 @@ pub fn show(kind: u32, id: u32, name: &str, out: &mut [u8]) -> Result<usize, i32
 pub fn store(kind: u32, id: u32, name: &str, data: &[u8]) -> i32 {
     match ops() { Some(o) => (o.store)(o.ctx, kind, id, name.as_ptr(), name.len(), data.as_ptr(), data.len()), None => -19 }
 }
+/// Registration generation of an object (0 = gone).
+pub fn gen(kind: u32, id: u32) -> u64 {
+    match ops() { Some(o) => (o.gen)(o.ctx, kind, id), None => 0 }
+}
 /// Extra `/proc/thermal` lines.
 pub fn proc_report(out: &mut [u8]) -> usize {
     match ops() { Some(o) => (o.proc_report)(o.ctx, out.as_mut_ptr(), out.len()).min(out.len()), None => 0 }

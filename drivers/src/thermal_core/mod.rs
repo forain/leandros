@@ -11,7 +11,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use kmod_abi::thermal::*;
 use spin::Mutex;
 
@@ -44,6 +44,7 @@ impl Cache {
 
 struct Zone {
     id: u32,
+    gen: u64,
     owner: u32,
     ops: KTzOps,
     trips: Vec<KTrip>,
@@ -58,7 +59,11 @@ enum ChipKind {
     /// thermal_hwmon bridge: one chip per zone type; channel k = the k-th bridged zone of that type.
     Bridge { name: String },
 }
-struct Chip { id: u32, owner: u32, kind: ChipKind }
+struct Chip { id: u32, gen: u64, owner: u32, kind: ChipKind }
+
+static GEN: AtomicU64 = AtomicU64::new(1);
+/// A fresh registration generation (never 0, never reused): the sysfs identity token of a zone / chip.
+fn next_gen() -> u64 { GEN.fetch_add(1, Ordering::Relaxed) }
 
 struct Registry { zones: Vec<Zone>, chips: Vec<Chip> }
 static REG: Mutex<Registry> = Mutex::new(Registry { zones: Vec::new(), chips: Vec::new() });
@@ -97,17 +102,24 @@ impl Registry {
             let have = self.chips.iter().any(|c| matches!(&c.kind, ChipKind::Bridge { name } if *name == n));
             if have { continue; }
             if let Some(id) = lowest_free(self.chips.iter().map(|c| c.id), MAX_CHIPS) {
-                self.chips.push(Chip { id, owner: 0, kind: ChipKind::Bridge { name: n } });
+                self.chips.push(Chip { id, gen: next_gen(), owner: 0, kind: ChipKind::Bridge { name: n } });
             }
         }
         self.chips.sort_by_key(|c| c.id);
     }
 }
 
+/// Wait until no provider callback is running. Unbounded: success is never reported while `inflight > 0`
+/// (the caller unmaps the provider's code right after).
 fn wait_idle(a: &Arc<AtomicU32>) {
-    let mut n = 0;
-    while a.load(Ordering::Acquire) != 0 && n < 2000 { kenv::sched::kthread::msleep(1); n += 1; }
+    while a.load(Ordering::Acquire) != 0 { kenv::sched::kthread::msleep(1); }
 }
+
+/// Decrements an inflight counter on drop.
+struct Guard(Arc<AtomicU32>);
+impl Drop for Guard { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); } }
+/// Take an inflight reference; call with `REG` still held so an unregister cannot slip in between.
+fn enter(a: &Arc<AtomicU32>) -> Guard { a.fetch_add(1, Ordering::AcqRel); Guard(a.clone()) }
 
 fn load_trips(ops: &KTzOps) -> Vec<KTrip> {
     let mut buf = [KTrip::default(); MAX_TRIPS];
@@ -125,7 +137,7 @@ extern "C" fn c_zone_register(_c: usize, owner: u32, ops: *const KTzOps) -> i32 
     let trips = load_trips(&ops);
     let mut r = REG.lock();
     let Some(id) = lowest_free(r.zones.iter().map(|z| z.id), MAX_ZONES) else { return -28 };
-    r.zones.push(Zone { id, owner, ops, trips, enabled: true, emul: 0, cache: Cache::default(), inflight: Arc::new(AtomicU32::new(0)) });
+    r.zones.push(Zone { id, gen: next_gen(), owner, ops, trips, enabled: true, emul: 0, cache: Cache::default(), inflight: Arc::new(AtomicU32::new(0)) });
     r.zones.sort_by_key(|z| z.id);
     r.sync_bridges();
     drop(r);
@@ -150,7 +162,7 @@ extern "C" fn c_hwmon_register(_c: usize, owner: u32, ops: *const KHwmonOps) -> 
     if name.is_empty() || name.contains('-') || ops.nchan == 0 { return -EINVAL; }
     let mut r = REG.lock();
     let Some(id) = lowest_free(r.chips.iter().map(|c| c.id), MAX_CHIPS) else { return -28 };
-    r.chips.push(Chip { id, owner, kind: ChipKind::Prov { ops, inflight: Arc::new(AtomicU32::new(0)), cache: Vec::new() } });
+    r.chips.push(Chip { id, gen: next_gen(), owner, kind: ChipKind::Prov { ops, inflight: Arc::new(AtomicU32::new(0)), cache: Vec::new() } });
     r.chips.sort_by_key(|c| c.id);
     drop(r);
     log(&alloc::format!("[thermal] hwmon{} {} registered\n", id, name));
@@ -180,18 +192,18 @@ extern "C" fn c_trips_changed(_c: usize, id: u32) {
 
 /// Zone temperature in m°C (emul_temp wins), through the cache.
 fn read_zone(id: u32) -> Result<i32, i32> {
-    let (ops, infl) = {
+    let (ops, guard) = {
         let r = REG.lock();
         let z = r.zone(id).ok_or(-ENOENT)?;
         if z.emul != 0 { return Ok(z.emul); }
         let ttl = if z.ops.flags & TZ_SLOW != 0 { TTL_SLOW_MS } else { TTL_MS };
         if let Some(c) = z.cache.fresh(ttl) { return c.map(|v| v as i32); }
-        (z.ops, z.inflight.clone())
+        (z.ops, enter(&z.inflight))
     };
-    infl.fetch_add(1, Ordering::AcqRel);
+    let infl = guard.0.clone();
     let mut v = 0i32;
     let rc = (ops.get_temp)(ops.ctx, &mut v);
-    infl.fetch_sub(1, Ordering::AcqRel);
+    drop(guard);
     let res = if rc == 0 { Ok(v) } else { Err(if rc < 0 { rc } else { -EAGAIN }) };
     if let Some(z) = REG.lock().zone_mut(id) {
         if Arc::ptr_eq(&z.inflight, &infl) { z.cache.put(res.map(|v| v as i64)); }
@@ -201,17 +213,17 @@ fn read_zone(id: u32) -> Result<i32, i32> {
 
 /// One attribute of a provider chip, through its per-(channel, attr) cache.
 fn read_chip(id: u32, chan: u32, attr: u32) -> Result<i64, i32> {
-    let (ops, infl) = {
+    let (ops, guard) = {
         let r = REG.lock();
         let c = r.chip(id).ok_or(-ENOENT)?;
         let ChipKind::Prov { ops, inflight, cache } = &c.kind else { return Err(-ENOENT) };
         if let Some(e) = cache.iter().find(|e| e.0 == chan && e.1 == attr) { if let Some(v) = e.2.fresh(TTL_MS) { return v; } }
-        (*ops, inflight.clone())
+        (*ops, enter(inflight))
     };
-    infl.fetch_add(1, Ordering::AcqRel);
+    let infl = guard.0.clone();
     let mut v = 0i64;
     let rc = (ops.read)(ops.ctx, chan, attr, &mut v);
-    infl.fetch_sub(1, Ordering::AcqRel);
+    drop(guard);
     let res = if rc == 0 { Ok(v) } else { Err(if rc < 0 { rc } else { -EAGAIN }) };
     let mut r = REG.lock();
     if let Some(Chip { kind: ChipKind::Prov { inflight, cache, .. }, .. }) = r.chips.iter_mut().find(|c| c.id == id) {
@@ -231,12 +243,12 @@ fn chip_attrs(id: u32, chan: u32) -> Option<(u32, u32)> {
         let r = REG.lock();
         let c = r.chip(id)?;
         match &c.kind {
-            ChipKind::Prov { ops, .. } => (Some(*ops), Vec::new()),
+            ChipKind::Prov { ops, inflight, .. } => (Some((*ops, enter(inflight))), Vec::new()),
             ChipKind::Bridge { name } => (None, r.bridged(name).iter().filter_map(|z| r.zone(*z).map(|z| z.trips.iter().any(|t| t.kind == TRIP_CRITICAL))).collect()),
         }
     };
     match ops {
-        Some(o) => Some((o.nchan, if chan < o.nchan { (o.attrs)(o.ctx, chan) } else { 0 })),
+        Some((o, _g)) => Some((o.nchan, if chan < o.nchan { (o.attrs)(o.ctx, chan) } else { 0 })),
         None => Some((bridged.len() as u32, bridged.get(chan as usize).map_or(0, |crit| HW_INPUT | if *crit { HW_CRIT } else { 0 }))),
     }
 }
@@ -340,21 +352,23 @@ fn show_chip(id: u32, name: &str) -> Result<String, i32> {
     let (_, mask) = chip_attrs(id, chan).ok_or(-ENOENT)?;
     let bit = match suffix { "input" => HW_INPUT, "label" => HW_LABEL, "crit" => HW_CRIT, "max" => HW_MAX, "crit_alarm" => HW_CRIT_ALARM, _ => return Err(-ENOENT) };
     if mask & bit == 0 { return Err(-ENOENT); }
-    enum K { Prov(KHwmonOps), Bridge(Option<u32>) }
+    enum K { Prov(KHwmonOps, Guard), Bridge(Option<u32>) }
     let k = {
         let r = REG.lock();
         match &r.chip(id).ok_or(-ENOENT)?.kind {
-            ChipKind::Prov { ops, .. } => K::Prov(*ops),
+            ChipKind::Prov { ops, inflight, .. } => K::Prov(*ops, enter(inflight)),
             ChipKind::Bridge { name } => K::Bridge(r.bridged(name).get(chan as usize).copied()),
         }
     };
     match k {
-        K::Prov(ops) => {
+        K::Prov(ops, guard) => {
             if bit == HW_LABEL {
                 let mut b = [0u8; 48];
                 let n = (ops.label)(ops.ctx, chan, b.as_mut_ptr(), b.len()).min(b.len());
+                drop(guard);
                 return Ok(alloc::format!("{}\n", core::str::from_utf8(&b[..n]).unwrap_or("")));
             }
+            drop(guard);
             read_chip(id, chan, bit).map(|v| alloc::format!("{}\n", v))
         }
         K::Bridge(zid) => {
@@ -393,6 +407,11 @@ extern "C" fn c_store(_c: usize, kind: u32, id: u32, name: *const u8, len: usize
     }
 }
 
+extern "C" fn c_gen(_c: usize, kind: u32, id: u32) -> u64 {
+    let r = REG.lock();
+    if kind == KIND_ZONE { r.zone(id).map_or(0, |z| z.gen) } else { r.chip(id).map_or(0, |c| c.gen) }
+}
+
 extern "C" fn c_proc_report(_c: usize, buf: *mut u8, cap: usize) -> usize {
     let ids: Vec<(u32, String)> = REG.lock().zones.iter().map(|z| (z.id, String::from(cstr(&z.ops.type_name)))).collect();
     let mut s = String::new();
@@ -422,6 +441,7 @@ static CLASS: KThermalClassOps = KThermalClassOps {
     show: c_show,
     store: c_store,
     proc_report: c_proc_report,
+    gen: c_gen,
 };
 
 /// Register the core with the kernel seam (built-in: called from kernel init; module: the module's `init`).

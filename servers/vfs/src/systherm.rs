@@ -19,6 +19,8 @@ pub struct Ops {
     pub show: fn(kind: u32, id: u32, name: &str, out: &mut [u8]) -> Result<usize, i32>,
     /// Write an attribute: 0 or a negative errno.
     pub store: fn(kind: u32, id: u32, name: &str, data: &[u8]) -> i32,
+    /// Registration generation of an object (unique per registration, 0 = gone).
+    pub gen: fn(kind: u32, id: u32) -> u64,
 }
 
 static OPS: AtomicUsize = AtomicUsize::new(0);

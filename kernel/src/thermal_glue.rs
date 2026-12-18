@@ -5,7 +5,7 @@ use vfs_server::systherm::{self, Ops, NAME_LEN};
 
 fn attr_name(kind: u32, id: u32, idx: u32, out: &mut [u8; NAME_LEN]) -> Option<usize> { shim::attr_name(kind, id, idx, &mut out[..]) }
 
-static OPS: Ops = Ops { list: shim::list, attr_name, attr_mode: shim::attr_mode, show: shim::show, store: shim::store };
+static OPS: Ops = Ops { list: shim::list, attr_name, attr_mode: shim::attr_mode, show: shim::show, store: shim::store, gen: shim::gen };
 
 fn changed() { vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::THERMAL); }
 

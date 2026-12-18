@@ -14,8 +14,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use fscore::synth::{DirProvider, Gate, Show, Spec, Store, Synth};
-use fscore::{Access, Errno, EAGAIN, EACCES, EINVAL};
+use fscore::synth::{DirProvider, Gate, ShowTok, Spec, StoreTok, Synth};
+use fscore::{Access, Errno, EAGAIN, EACCES, EINVAL, ESTALE};
 use vfs_server::systherm::{self, HWMON, NAME_LEN, ZONE};
 
 fn prefix(kind: u32) -> &'static str { if kind == ZONE { "thermal_zone" } else { "hwmon" } }
@@ -27,6 +27,10 @@ fn ids(kind: u32) -> Vec<u32> {
     let n = (o.list)(kind, &mut v);
     v.truncate(n);
     v
+}
+
+fn gen_of(kind: u32, name: &[u8]) -> u64 {
+    match (parse_id(kind, name), systherm::ops()) { (Some(id), Some(o)) => (o.gen)(kind, id), _ => 0 }
 }
 
 fn parse_id(kind: u32, name: &[u8]) -> Option<u32> {
@@ -42,6 +46,7 @@ impl ClassDir {
 }
 impl DirProvider for ClassDir {
     fn lookup(&self, name: &[u8]) -> Option<Spec> { parse_id(self.0, name).map(|id| self.spec(id)) }
+    fn token(&self, name: &[u8]) -> u64 { gen_of(self.0, name) }
     fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> {
         let id = *ids(self.0).get(idx)?;
         Some((format!("{}{}", prefix(self.0), id).into_bytes(), self.spec(id)))
@@ -54,6 +59,7 @@ impl DirProvider for VirtDir {
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
         parse_id(self.0, name).map(|id| Spec::dir_with(Arc::new(ObjDir { kind: self.0, id })))
     }
+    fn token(&self, name: &[u8]) -> u64 { gen_of(self.0, name) }
     fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> {
         let id = *ids(self.0).get(idx)?;
         Some((format!("{}{}", prefix(self.0), id).into_bytes(), Spec::dir_with(Arc::new(ObjDir { kind: self.0, id }))))
@@ -70,35 +76,44 @@ fn text(kind: u32, id: u32, name: &str) -> Result<Vec<u8>, i32> {
 
 fn is_root(cx: &fscore::Cx) -> bool { cx.userns == 0 && cx.caps & (1u64 << 1) != 0 } // CAP_DAC_OVERRIDE
 
-/// One attribute file of a zone or chip.
+fn live_gen(kind: u32, id: u32) -> u64 { systherm::ops().map_or(0, |o| (o.gen)(kind, id)) }
+
+/// One attribute file of a zone or chip. The open-time gate token is the registration generation of the object: a handle
+/// opened before an unregister + re-register (same id, new object) reads as EOF and fails writes with ESTALE.
 fn attr(kind: u32, id: u32, name: &str, mode: u32) -> Spec {
     let n: String = name.into();
-    let show: Show = Arc::new({
+    let show: ShowTok = Arc::new({
         let n = n.clone();
-        move |out: &mut Vec<u8>| { if let Ok(t) = text(kind, id, &n) { out.extend_from_slice(&t); } }
+        move |out: &mut Vec<u8>, _cx: &fscore::Cx, tok: u64| {
+            if tok != live_gen(kind, id) { return; }
+            if let Ok(t) = text(kind, id, &n) { out.extend_from_slice(&t); }
+        }
     });
     let mut spec = if mode & 0o200 != 0 {
         let n2 = n.clone();
-        let store: Store = Arc::new(move |data: &[u8], cx: &fscore::Cx| {
+        let store: StoreTok = Arc::new(move |data: &[u8], cx: &fscore::Cx, tok: u64| {
             if !is_root(cx) { return Err(EACCES); }
+            if tok != live_gen(kind, id) { return Err(ESTALE); }
             let Some(o) = systherm::ops() else { return Err(Errno(19)) };
             let r = (o.store)(kind, id, &n2, data);
             if r < 0 { Err(Errno((-r) as i32)) } else { Ok(data.len()) }
         });
-        Spec::attr_rw(show, store).with_mode(mode)
+        Spec::attr_tok_rw(show, store).with_mode(mode)
     } else {
-        Spec::attr(show)
+        Spec::attr_tok(show).with_mode(mode)
     };
-    // Reading a sensor that reports "invalid" fails with EAGAIN at open, as Linux (libsensors prints N/A).
-    if n == "temp" || (n.starts_with("temp") && n.ends_with("_input")) {
-        let g: Gate = Arc::new(move |acc: Access, _cx: &fscore::Cx| {
-            if let Access::Open(_) = acc {
-                if let Err(e) = text(kind, id, &n) { if e == -11 { return Err(EAGAIN); } }
-            }
-            Ok(0)
-        });
-        spec = spec.gated(g);
-    }
+    // An attribute whose show fails (sensor "invalid" = EAGAIN, as Linux so libsensors prints N/A; a removed object = ENOENT)
+    // fails at open with that errno instead of reading as an empty file.
+    let g: Gate = Arc::new(move |acc: Access, _cx: &fscore::Cx| {
+        if let Access::Open(_) = acc {
+            let gen = live_gen(kind, id);
+            if gen == 0 { return Err(Errno(2)); }
+            if let Err(e) = text(kind, id, &n) { return Err(if e == -11 { EAGAIN } else { Errno((-e) as i32) }); }
+            return Ok(gen);
+        }
+        Ok(0)
+    });
+    spec = spec.gated(g);
     let _ = EINVAL;
     spec
 }
@@ -114,9 +129,13 @@ impl ObjDir {
     }
 }
 impl DirProvider for ObjDir {
+    /// Every child carries the live registration generation of its zone / chip: a file opened before an unregister + re-register
+    /// (same id, new object) revalidates to a different token and its handles turn ESTALE.
+    fn token(&self, _name: &[u8]) -> u64 { systherm::ops().map_or(0, |o| (o.gen)(self.kind, self.id)) }
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
         let n = core::str::from_utf8(name).ok()?;
         if n == "subsystem" { return Some(Spec::link(format!("../../../../class/{}", class_dir(self.kind)).as_bytes())); }
+        if (systherm::ops()?.gen)(self.kind, self.id) == 0 { return None; }
         let mode = (systherm::ops()?.attr_mode)(self.kind, self.id, n);
         if mode == 0 { return None; }
         Some(attr(self.kind, self.id, n, mode))

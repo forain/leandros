@@ -103,6 +103,8 @@ pub struct KThermalClassOps {
     pub store: extern "C" fn(ctx: usize, kind: u32, id: u32, name: *const u8, len: usize, data: *const u8, dlen: usize) -> i32,
     /// Extra `/proc/thermal` lines (one `zone<N> <type>: <mC>` per zone); returns the length.
     pub proc_report: extern "C" fn(ctx: usize, buf: *mut u8, cap: usize) -> usize,
+    /// Registration generation of a zone / chip (never 0, unique per registration; 0 = unknown id): the sysfs identity token.
+    pub gen: extern "C" fn(ctx: usize, kind: u32, id: u32) -> u64,
 }
 
 /// Fixed-size NUL padded name to `&str` (up to the first NUL).
