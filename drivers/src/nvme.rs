@@ -201,9 +201,9 @@ static AFFINITY: AtomicBool = AtomicBool::new(false);
 /// `nvme.lat=1`: log2 latency histograms (submit to CQE reaped, CQE reaped to waiter running) in `/proc/nvme`. Off by
 /// default: the hot path then pays one relaxed load per command.
 static LAT_ON: AtomicBool = AtomicBool::new(false);
-/// `nvme.park=timed`: I/O waiters on MSI-X queues park with the 2 ms slice again (the pre-watchdog behaviour). Default:
-/// untimed park, the per-controller watchdog (`wd_thread`) recovers a lost interrupt.
-static PARK_TIMED: AtomicBool = AtomicBool::new(false);
+/// `nvme.park=timed` (default): I/O waiters on MSI-X queues park with the 2 ms slice and no watchdog thread is started.
+/// `nvme.park=untimed` (opt-in): untimed park, the per-controller watchdog (`wd_thread`) recovers a lost interrupt.
+static PARK_TIMED: AtomicBool = AtomicBool::new(true);
 /// `nvme.dropirq=N` (test only): the I/O MSI-X handler skips its reap on every Nth interrupt, as if it were lost.
 static DROP_IRQ_N: AtomicU64 = AtomicU64::new(0);
 static DROP_IRQ_CNT: AtomicU64 = AtomicU64::new(0);
@@ -2294,7 +2294,7 @@ fn probe(dev: &PciDevice, index: usize) {
         errors: AtomicU64::new(0),
     }));
     CTRLS.lock().push(ctrl);
-    if msix_on && ctrl.ioqs.iter().any(|q| q.is_irq()) {
+    if msix_on && !PARK_TIMED.load(Ordering::Relaxed) && ctrl.ioqs.iter().any(|q| q.is_irq()) {
         WD_ON[index].store(true, Ordering::SeqCst);
         WD_STOP[index].store(false, Ordering::SeqCst);
         WD_DONE[index].store(false, Ordering::SeqCst);

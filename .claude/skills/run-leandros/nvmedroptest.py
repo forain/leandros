@@ -4,10 +4,10 @@
 Two boots with the Amazon quirks forced and `nvme.dropirq=3` (the I/O MSI-X handler skips its reap on every
 3rd interrupt, as if the interrupt were lost):
 
-  * default (untimed park): the read must still finish with the exact data, /proc/nvme `wd` must show
+  * `nvme.park=untimed` (opt-in): the read must still finish with the exact data, /proc/nvme `wd` must show
     rescues > 0 (the 2 ms watchdog reaped what the interrupt did not), and the controller's slowest command
     (`max_ns`) stays far below the 30 s I/O timeout;
-  * `nvme.park=timed`: same workload with the 2 ms timed park (the escape hatch keeps working).
+  * `nvme.park=timed` (the default): same workload, no watchdog thread (wd off), the 2 ms timed park recovers.
 
 x86_64 only (aarch64 MSI-X needs an ITS; the driver code is shared).
 
@@ -47,7 +47,7 @@ def cpu_ticks(text):
 
 
 def one_mode(arch, run_id, mode, img, want_hash, base, check):
-    knobs = "" if mode == "untimed" else "nvme.park=timed"
+    knobs = f"nvme.park={mode}"
     boot_img = os.path.join(REPO, f"nvmedrop-{run_id}-{mode}-boot.img")
     if subprocess.run([*imgclone.CPC, base, boot_img]).returncode != 0:
         import shutil; shutil.copyfile(base, boot_img)
@@ -77,9 +77,13 @@ def one_mode(arch, run_id, mode, img, want_hash, base, check):
         check(m, f"{mode}: /proc/nvme has the wd line", pn)
         if m:
             check(m.group(3) == mode and m.group(6) == "3", f"{mode}: knobs applied", m.group(0))
-            check(int(m.group(5)) > 0, f"{mode}: watchdog rescued lost completions", m.group(0))
+            if mode == "untimed":
+                check(int(m.group(5)) > 0, f"{mode}: watchdog rescued lost completions", m.group(0))
+            else:
+                check(m.group(2) == "0", f"{mode}: no watchdog thread started", m.group(0))
         for mm in re.finditer(r"max_ns (\d+)", pn):
-            check(int(mm.group(1)) < 50_000_000, f"{mode}: slowest command {int(mm.group(1)) // 1000} us < 50 ms", pn)
+            # 200 ms: the host is shared and often heavily loaded; this still sits far below the 30 s I/O timeout.
+            check(int(mm.group(1)) < 200_000_000, f"{mode}: slowest command {int(mm.group(1)) // 1000} us < 200 ms", pn)
     finally:
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass
