@@ -1,0 +1,246 @@
+abi 1.63
+slot 0 kill_sb fn(usize) offset 8
+slot 1 info fn(usize, *mut KFsInfo) offset 16
+slot 2 root fn(usize) -> u64 offset 24
+slot 3 statfs fn(usize, *mut StatFs) -> i32 offset 32
+slot 4 sync_fs fn(usize, u32) -> i32 offset 40
+slot 5 reconfigure fn(usize, *const KFsCtx) -> i32 offset 48
+slot 6 iget fn(usize, u64, u32, *mut Attr) -> i32 offset 56
+slot 7 evict fn(usize, u64, u64) offset 64
+slot 8 drop_caches fn(usize, u32) offset 72
+slot 9 drop_block_caches fn(usize) offset 80
+slot 10 lookup fn(usize, u64, *const u8, usize, *const Cx, *mut Entry) -> i32 offset 88
+slot 11 getattr fn(usize, u64, *mut Attr) -> i32 offset 96
+slot 12 readdir fn(usize, u64, u64, u32, *const KDirSink) -> i32 offset 104
+slot 13 readlink fn(usize, u64, *const KSink) -> i32 offset 112
+slot 14 xattr_get fn(usize, u64, u32, *const u8, usize, *const KSink) -> i64 offset 120
+slot 15 xattr_list fn(usize, u64, *const KSink) -> i32 offset 128
+slot 16 acl_codec fn(usize) -> u32 offset 136
+slot 17 open fn(usize, u64, u32, *const Cx, *mut u64, *mut u32) -> i32 offset 144
+slot 18 flush fn(usize, u64, u64) -> i32 offset 152
+slot 19 release fn(usize, u64, u64) offset 160
+slot 20 fsync fn(usize, u64, u64, u32) -> i32 offset 168
+slot 21 read_run fn(usize, u64, u64, *mut u8, usize) -> i64 offset 176
+slot 22 shutdown fn(usize) offset 184
+slot 23 setattr fn(usize, u64, *const SetAttr, *const Cx, *mut Attr) -> i32 offset 192
+slot 24 create fn(usize, u64, *const u8, usize, *const KNewNode, u32, *const Cx, *mut Entry)
+-> i32 offset 200
+slot 25 link fn(usize, u64, u64, *const u8, usize, *const Cx, *mut Entry) -> i32 offset 208
+slot 26 unlink fn(usize, u64, *const u8, usize, u32, *const Cx) -> i32 offset 216
+slot 27 rename fn(usize, u64, *const u8, usize, u64, *const u8, usize, u32, *const Cx) -> i32 offset 224
+slot 28 xattr_set fn(usize, u64, u32, *const u8, usize, *const u8, usize, u32) -> i32 offset 232
+slot 29 xattr_remove fn(usize, u64, u32, *const u8, usize) -> i32 offset 240
+slot 30 fallocate fn(usize, u64, u32, u64, u64) -> i32 offset 248
+slot 31 remote_access fn(usize, u64, u32, *const Cx) -> i32 offset 256
+slot 32 read_file fn(usize, u64, u64, u64, *mut u8, usize, *const Cx) -> i64 offset 264
+slot 33 write_file fn(usize, u64, u64, u64, *const u8, usize, *const Cx) -> i64 offset 272
+slot 34 write_append fn(usize, u64, u64, *const u8, usize, *const Cx, *mut u64) -> i64 offset 280
+slot 35 create_open fn(usize, u64, *const u8, usize, u32, u32, *const Cx, *mut Entry,
+*mut KCreateOpen) -> i32 offset 288
+slot 36 poll fn(usize, u64, u64, u32) -> i64 offset 296
+slot 37 ioctl fn(usize, u64, u64, u32, *mut KIoctlArg) -> i64 offset 304
+slot 38 seek_data_hole fn(usize, u64, u64, u64, u32, u64, *const Cx, *mut u64) -> i32 offset 312
+slot 39 read_direct fn(usize, u64, u64, u64, *mut u8, usize) -> i64 offset 320
+slot 40 write_direct fn(usize, u64, u64, u64, *const u8, usize) -> i64 offset 328
+slot 41 writepages fn(usize, u64, *const KDirtyPage, usize) -> i32 offset 336
+slot 42 getattr_ttl fn(usize, u64, *mut Attr, *mut u64) -> i32 offset 344
+slot 43 lookup2 fn(usize, u64, *const u8, usize, *const Cx, *mut Entry, *mut KNegTtl) -> i32 offset 352
+slot 44 serve_bound fn(usize) offset 360
+slot 45 setattr_fh fn(usize, u64, u64, *const SetAttr, *const Cx, *mut Attr) -> i32 offset 368
+slot 46 getattr_fh fn(usize, u64, u64, *mut Attr, *mut u64) -> i32 offset 376
+slot 47 copy_file_range fn(usize, u64, u64, u64, u64, u64, u64, u64, *const Cx) -> i64 offset 384
+slot 48 poll_seq fn(usize) -> u64 offset 392
+slot 49 map_target fn(usize, u64, u64, u32, *mut KRealTarget) -> i32 offset 400
+slot 50 read_fault fn(usize, u64, u64, u64, *mut u8, usize, *const Cx) -> i64 offset 408
+slot 51 create_x fn(usize, u64, *const u8, usize, *const KNewNode, u32, *const Cx, *mut Entry,
+*mut KPostAttrs) -> i32 offset 416
+slot 52 create_open_x fn(usize, u64, *const u8, usize, u32, u32, *const Cx, *mut Entry,
+*mut KCreateOpen, *mut KPostAttrs) -> i32 offset 424
+slot 53 link_x fn(usize, u64, u64, *const u8, usize, *const Cx, *mut Entry, *mut KPostAttrs)
+-> i32 offset 432
+slot 54 unlink_x fn(usize, u64, *const u8, usize, u32, *const Cx, *mut KPostAttrs) -> i32 offset 440
+slot 55 rename_x fn(usize, u64, *const u8, usize, u64, *const u8, usize, u32, *const Cx,
+*mut KPostAttrs) -> i32 offset 448
+slot 56 fallocate_fh fn(usize, u64, u64, u32, u64, u64, *const Cx) -> i32 offset 456
+slot 57 invalidate fn(usize, u64, u64, u64) offset 464
+slot 58 getattr_acl fn(usize, u64, *mut Attr, *mut u64, *const KSink) -> i32 offset 472
+slot 59 gate fn(usize, u64, u32, u32, *const Cx) -> i32 offset 480
+slot 60 drop_block_caches_counted fn(usize, *mut u64, *mut u64) offset 488
+slot 61 writeback fn(usize, u64, u32) -> i64 offset 496
+slot 62 flush_pages fn(usize, u64) offset 504
+KFsOps size 512
+fscore Attr size 88
+fscore SetAttr size 48
+fscore Entry size 120
+fscore StatFs size 64
+fscore Cx size 160
+KFsInfo size 40
+KFsInfo.magic 0
+KFsInfo.features 4
+KFsInfo.wpolicy 8
+KFsInfo.blksize 12
+KFsInfo.max_file 16
+KFsInfo.time_gran_ns 24
+KFsInfo.name_max 28
+KFsInfo.flags 32
+KFsInfo._rsvd 36
+KFsKv size 40
+KFsKv.key 0
+KFsKv.klen 8
+KFsKv.val 16
+KFsKv.vlen 24
+KFsKv.has_val 32
+KFsKv._pad 36
+KFsCtx size 72
+KFsCtx.size 0
+KFsCtx.rdonly 4
+KFsCtx.ro_req 8
+KFsCtx._pad 12
+KFsCtx.dev 16
+KFsCtx.source 24
+KFsCtx.source_len 32
+KFsCtx.params 40
+KFsCtx.nparams 48
+KFsCtx.log_ctx 56
+KFsCtx.log 64
+KSb size 16
+KSb.ops 0
+KSb.sb 8
+KNewNode size 32
+KNewNode.kind 0
+KNewNode._pad 4
+KNewNode.rdev 8
+KNewNode.target 16
+KNewNode.tlen 24
+KSink size 16
+KSink.ctx 0
+KSink.push 8
+KDirSink size 16
+KDirSink.ctx 0
+KDirSink.push 8
+KFsParam size 32
+KFsParam.name 0
+KFsParam.kind 24
+KFsParam._pad 28
+KFsTypeOps size 56
+KFsTypeOps.size 0
+KFsTypeOps.flags 4
+KFsTypeOps.name 8
+KFsTypeOps.params 24
+KFsTypeOps.nparams 32
+KFsTypeOps.get_tree 40
+KFsTypeOps.abi 48
+KFsTypeOps._pad 52
+KRealTarget size 24
+KRealTarget.size 0
+KRealTarget.kind 4
+KRealTarget.port 8
+KRealTarget.sb 12
+KRealTarget.ino 16
+KCreateOpen size 16
+KCreateOpen.fh 0
+KCreateOpen.open_flags 8
+KCreateOpen.has_open 12
+KIoctlArg size 40
+KIoctlArg.data 0
+KIoctlArg.len 8
+KIoctlArg.cap 16
+KIoctlArg.user 24
+KIoctlArg.pid 32
+KIoctlArg._pad 36
+KDirtyPage size 24
+KDirtyPage.pgoff 0
+KDirtyPage.frame_va 8
+KDirtyPage.len 16
+KDirtyPage._pad 20
+KNegTtl size 16
+KNegTtl.ttl_ns 0
+KNegTtl.has_ttl 8
+KNegTtl._pad 12
+KBlkInfo size 24
+KBlkInfo.sector_size 0
+KBlkInfo.read_only 4
+KBlkInfo.removable 8
+KBlkInfo._pad 12
+KBlkInfo.bytes 16
+KWbPage size 32
+KWbPage.key 0
+KWbPage.pgoff 8
+KWbPage.phys 16
+KWbPage.seq 24
+KWbPage.mapped 28
+KStoreOps size 272
+KStoreOps.size 0
+KStoreOps._pad 4
+KStoreOps.read_cache_enabled 8
+KStoreOps.file_size 16
+KStoreOps.set_size 24
+KStoreOps.pin_run 32
+KStoreOps.unpin 40
+KStoreOps.page_ptr 48
+KStoreOps.ra_window 56
+KStoreOps.ra_window_read 64
+KStoreOps.make_room 72
+KStoreOps.begin_fill 80
+KStoreOps.alloc_run 88
+KStoreOps.free_run 96
+KStoreOps.end_fill 104
+KStoreOps.abort_fill 112
+KStoreOps.truncate 120
+KStoreOps.extend 128
+KStoreOps.note_size 136
+KStoreOps.update_cached 144
+KStoreOps.mark_dirty 152
+KStoreOps.take_dirty 160
+KStoreOps.still_dirty 168
+KStoreOps.mkclean 176
+KStoreOps.writeback_done 184
+KStoreOps.dirty_pages 192
+KStoreOps.dirty_in 200
+KStoreOps.invalidate_range 208
+KStoreOps.invalidate_clean_range 216
+KStoreOps.dirty_limit 224
+KStoreOps.drop_file 232
+KStoreOps.wait 240
+KStoreOps.copy_raw 248
+KStoreOps.flush 256
+KStoreOps.critical 264
+KChrOps size 48
+KChrOps.size 0
+KChrOps._pad 4
+KChrOps.open 8
+KChrOps.read 16
+KChrOps.write 24
+KChrOps.poll 32
+KChrOps.close 40
+KChrFd size 16
+KChrFd.open_id 0
+KChrFd._pad 4
+KChrFd.ctx 8
+KLayer size 80
+KLayer.size 0
+KLayer.port 4
+KLayer.ops 8
+KLayer.sb 16
+KLayer.fs_id 24
+KLayer.root 32
+KLayer.ctx 40
+KLayer.read 48
+KLayer.notify 56
+KLayer.release 64
+KLayer.real 72
+KOvlStage size 184
+KOvlStage.size 0
+KOvlStage.nlayers 4
+KOvlStage.has_upper 8
+KOvlStage.has_work 12
+KOvlStage.userxattr 16
+KOvlStage.want_ro 20
+KOvlStage.cx 24
+KPostAttrs size 280
+KPostAttrs.size 0
+KPostAttrs.valid 4
+KPostAttrs.victim_ino 8
+KPostAttrs.dir 16
+KPostAttrs.dir2 104
+KPostAttrs.victim 192
