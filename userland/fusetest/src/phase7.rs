@@ -227,7 +227,7 @@ pub unsafe fn phase7() {
         if h >= 0 { close(h); }
         unlink7(hold);
         usleep(100_000);
-        // One more allocation (idle FIFOs older than the grace window are swept on the next new id).
+        // One more allocation (idle FIFOs with no open in flight are swept on the next new id).
         let l = name_b(&mut nb, 10000); let last = &nb[..l];
         let mr = mkfifo7(last); let f = if mr == 0 { open7(last, O_RDWR) } else { -99 }; say(b"  last mk="); num(mr as i64); say(b" open="); num(f as i64); say(b"\n"); if f >= 0 { close(f); } if mr == 0 { unlink7(last); }
         let end = fifoids();
@@ -268,7 +268,14 @@ pub unsafe fn phase7() {
             let l = name_b(&mut b, i); let nm = &b[..l];
             if mkfifo7(nm) != 0 { ok = false; break; }
             let f = open7(nm, O_RDWR | 0o4000);
-            if f >= 0 { close(f); } else { ok = false; }
+            if f >= 0 {
+                let tag = 0x80u8 | (i & 0x7f) as u8;
+                write(f, &tag as *const u8, 1);
+                let mut rb = [0u8; 1];
+                let n = read(f, rb.as_mut_ptr(), 1);
+                if n == 1 && rb[0] != tag { ok = false; }
+                close(f);
+            } else { ok = false; }
             unlink7(nm);
         }
         let mut codes = [0i32; 2];

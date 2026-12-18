@@ -124,7 +124,7 @@ impl FifoIds {
         let Some(k) = self.by_id.get(&id) else { return };
         let Some(e) = self.map.get_mut(k) else { return };
         let tid = host.cur_tid();
-        match e.1.iter().position(|t| *t == tid) { Some(i) => { e.1.swap_remove(i); } None if !e.1.is_empty() => { e.1.swap_remove(0); } None => {} }
+        match e.1.iter().position(|t| *t == tid) { Some(i) => { e.1.swap_remove(i); } None => {} }
     }
 }
 
