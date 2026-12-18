@@ -572,6 +572,19 @@ fn user_buf_writable(ptr: usize, len: usize) -> bool {
     with_current_address_space(|as_| as_.range_writable(ptr, len)).unwrap_or(false)
 }
 
+/// Bytes of `[ptr, ptr+len)` the caller's address space lets a user access
+/// reach from `ptr` on (see `AddressSpace::user_prefix`): read(2) and write(2)
+/// transfer that many and return the short count, EFAULT only when it is 0.
+fn user_prefix_len(ptr: usize, len: usize, write: bool) -> usize {
+    with_current_address_space(|as_| as_.user_prefix(ptr, len, write)).unwrap_or(0)
+}
+
+/// `user_buf_writable` for a buffer the kernel fills (`!write`); for one it
+/// only reads (`write`) everything mapped and not PROT_NONE counts.
+fn user_buf_writable_or_readable(ptr: usize, len: usize, write: bool) -> bool {
+    if write { user_prefix_len(ptr, len, false) == len } else { user_buf_writable(ptr, len) }
+}
+
 /// Copy `src` to the current task's user address `dst` through the user
 /// mapping, faulting absent pages in (demand-zero, file-backed, CoW) like the
 /// task's own store would. False for a range no access can make valid
@@ -4843,7 +4856,11 @@ fn sys_clock_getres(_clkid: usize, res_ptr: usize) -> isize {
 fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize {
     if count == 0 { return 0; }
     if !validate_user_buf(buf_ptr, count) { return -14; }
-    if !user_buf_writable(buf_ptr, count) { return -14; }
+    let mut count = count;
+    if !user_buf_writable(buf_ptr, count) {
+        count = user_prefix_len(buf_ptr, count, true);
+        if count == 0 { return -14; }
+    }
     // As for read(2): the destination must be resident and private before it
     // reaches f2fs (F2FS_MOUNTS held), a pipe ring or a pty — a fault there on
     // a lazy private-file page would re-enter the filesystem and deadlock.
@@ -4898,7 +4915,9 @@ fn pread_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize) ->
 fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize {
     if count == 0 { return 0; }
     if !validate_user_buf(buf_ptr, count) { return -14; }
-    // As for write(2): see sys_pread64.
+    // As for write(2): see sys_pread64. A source with an unreadable tail
+    // writes the readable prefix; EFAULT only for 0 bytes.
+    let count = match user_prefix_len(buf_ptr, count, false) { 0 => return -14, n => n };
     prefault_user_ro(buf_ptr, count);
     pwrite_at(current_pid(), fd, buf_ptr, count, offset, 0)
 }
@@ -5049,7 +5068,13 @@ fn rw_vectored(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usiz
         for i in 0..iovcnt {
             let (base, len) = iov_at(iov_ptr, i);
             if len == 0 { continue; }
-            let bad = !validate_user_buf(base, len) || (!write && !user_buf_writable(base, len));
+            let full = len;
+            let mut len = len;
+            let mut bad = !validate_user_buf(base, len);
+            if !bad && !user_buf_writable_or_readable(base, len, write) {
+                len = user_prefix_len(base, len, !write);
+                bad = len == 0;
+            }
             if bad { return if total > 0 { total } else { -14 }; }
             if write { prefault_user_ro(base, len); } else { prefault_user(base, len); }
             let n = if pos == -1 {
@@ -5064,7 +5089,7 @@ fn rw_vectored(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usiz
             };
             if n < 0 { return if total > 0 { total } else { n }; }
             total = total.saturating_add(n);
-            if (n as usize) < len { break; } // a short transfer ends the vector
+            if (n as usize) < full { break; } // a short transfer ends the vector
         }
     }
     if write && total > 0 && flags & (RWF_DSYNC | RWF_SYNC) != 0 {
@@ -8030,6 +8055,13 @@ fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, append_held: bool) ->
 
         _ => {
             trace_fd_route(fd, "vfs");
+            // Linux copies up to the fault: a source with an unmapped or
+            // PROT_NONE tail writes the readable prefix (short count), EFAULT
+            // only when not a single byte is readable.
+            let count = match user_prefix_len(buf_ptr, count, false) {
+                0 => return -14,
+                n => n.min(count),
+            };
             let _append = if append_held { None } else { append_lock_for(pid, fd).map(|m| m.lock()) };
             let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, count as u64]);
             // A full pipe answers EAGAIN. Blocking fds must wait for the reader
@@ -8255,9 +8287,14 @@ fn sys_read_impl(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> is
                 || net_reply_val(&net_server::handle(&msg, pid)))
         }
         _ => {
+            let mut count = count;
             if !is_kernel {
                 if count != 0 && !validate_user_buf(buf_ptr, count) { return -14; }
-                if count != 0 && !user_buf_writable(buf_ptr, count) { return -14; }
+                if count != 0 && !user_buf_writable(buf_ptr, count) {
+                    // Linux copies up to the fault: a short count, EFAULT only for 0 bytes.
+                    count = user_prefix_len(buf_ptr, count, true);
+                    if count == 0 { return -14; }
+                }
                 // Demand-page any not-yet-faulted pages in the destination buffer
                 // so the VFS can copy directly without taking a kernel-mode fault.
                 if count != 0 {
@@ -8477,6 +8514,12 @@ fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
                 let [base, len] = match ua::read_user::<[usize; 2]>(iov_addr) { Some(v) => v, None => return -14 };
                 if len == 0 { continue; }
                 if !validate_user_buf(base, len) { return -14; }
+                let full = len;
+                let mut len = len;
+                if !user_buf_writable(base, len) {
+                    len = user_prefix_len(base, len, true);
+                    if len == 0 { return if total > 0 { total } else { -14 }; }
+                }
                 prefault_user(base, pipe_prefault_len(pid, fd, len, false));
                 let msg = make_vfs_msg(vfs::VFS_READ, &[fd as u64, base as u64, len as u64]);
                 // Blocking pipe: park on EAGAIN (EINTR = short read if partial).
@@ -8486,7 +8529,7 @@ fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
                     || vfs_block_hint(pid, fd, false));
                 if n < 0 { return if total > 0 { total } else { n }; }
                 total = total.saturating_add(n);
-                if (n as usize) < len { break; } // short read
+                if (n as usize) < full { break; } // short read
             }
             total
         }
