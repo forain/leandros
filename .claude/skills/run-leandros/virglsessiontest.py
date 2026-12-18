@@ -29,6 +29,18 @@ arch = os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
 rid = os.environ.get("LEANDROS_RUN_ID", "virglsess")
 out = os.path.join(os.environ.get("FFSESSION_OUT", "/tmp/ffsession"), f"virgl-{name}-{arch}")
 os.makedirs(out, exist_ok=True)
+# The run-wide cmdline may carry nvrm.desktop=0 (added for drmsmoke/venustest in the same invocation); the
+# session VMs need the desktop on, so boot a private image copy without that knob.
+_rc = os.environ.get("LEANDROS_RUN_CMDLINE", "")
+if "nvrm.desktop=0" in _rc.split():
+    import shutil
+    _src = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
+    _img = os.path.join(out, f"session-{arch}.img")
+    shutil.copyfile(_src, _img)
+    subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), _img,
+                    " ".join(t for t in _rc.split() if t != "nvrm.desktop=0")],
+                   check=True, stdout=subprocess.DEVNULL)
+    os.environ["LEANDROS_DISK_IMAGE"] = _img
 env = dict(os.environ, CS_REPO=REPO, CS_OUT=out, AV_REPO=REPO, AV_OUT=out, AV_ARCH=arch,
            LEANDROS_RUN_ID=f"{rid}-{name}", LEANDROS_TEST_ARCH=arch)
 py = sys.executable
