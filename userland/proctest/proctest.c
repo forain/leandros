@@ -2503,6 +2503,44 @@ static void cred_dirfd_exec(void) {
     pass(n);
 }
 
+/* Dead pids must not keep their synth nodes: spawn and reap many processes whose per-pid files were read, MemFree must not grow. */
+static long memfree_kb(void) {
+    char b[4096]; ssize_t n = read_whole("/proc/meminfo", b, sizeof b - 1);
+    if (n <= 0) return -1;
+    b[n] = 0;
+    char *p = strstr(b, "MemFree:");
+    return p ? atol(p + 8) : -1;
+}
+static void synth_reap_round(int rounds) {
+    static const char *files[] = { "mountinfo", "limits", "cmdline", "mounts", "status", "stat" };
+    for (int i = 0; i < rounds; i++) {
+        int pp[2];
+        if (pipe(pp) != 0) return;
+        pid_t c = fork();
+        if (c == 0) { char x; close(pp[1]); (void)!read(pp[0], &x, 1); _exit(0); }
+        close(pp[0]);
+        for (unsigned f = 0; f < sizeof files / sizeof *files; f++) {
+            char path[64], buf[4096];
+            snprintf(path, sizeof path, "/proc/%d/%s", (int)c, files[f]);
+            int fd = open(path, O_RDONLY);
+            if (fd >= 0) { (void)!read(fd, buf, sizeof buf); close(fd); }
+        }
+        close(pp[1]);
+        waitpid(c, NULL, 0);
+    }
+}
+static void synth_reap(void) {
+    const char *n = "synth_reap";
+    synth_reap_round(200); /* warm up allocator and caches */
+    long a = memfree_kb();
+    synth_reap_round(2000);
+    long b = memfree_kb();
+    printf("synth_reap: MemFree %ld -> %ld kB (growth %ld kB over 2000 reaped pids)\n", a, b, a - b);
+    if (a < 0 || b < 0) { skip(n, "no MemFree"); return; }
+    if (a - b > 3072) fail(n, "MemFree grew %ld kB over 2000 dead pids (synth nodes not reaped)", a - b);
+    else pass(n);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(argc > 2 ? atoi(argv[2]) : 20000); return 0; }
     if (argc == 2 && strcmp(argv[1], "--print-faults") == 0) {
@@ -2590,6 +2628,7 @@ int main(int argc, char **argv) {
     cred_dirfd_gen();
     cred_dirfd_exec();
     pid_dir_names();
+    synth_reap();
 
     printf("proctest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
     return nfail;
