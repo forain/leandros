@@ -8089,6 +8089,15 @@ fn gen_proc_system_file(buf: &[u8; TMP_BUF_SIZE], len: usize) -> Option<VnodeKin
     Some(VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 })
 }
 
+/// A zero-filled byte buffer of `n` bytes, or `None` when the heap cannot supply it (a syscall path must answer
+/// ENOMEM, never abort on a failed allocation).
+fn try_zeroed(n: usize) -> Option<alloc::vec::Vec<u8>> {
+    let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, 0);
+    Some(v)
+}
+
 /// `/proc/kobjcount`: live kernel objects behind fds, one `name count` line per kind. Counted
 /// from the owning tables (no hot-path counters), so a kind-specific release arm that forgets
 /// its `put` shows up as a count that does not return to baseline.
@@ -8100,9 +8109,21 @@ fn gen_kobjcount() -> Option<VnodeKind> {
         let f = KVM_OBJ_COUNT.load(atomic::Ordering::Acquire);
         if f == 0 { 0 } else { let f: fn() -> usize = unsafe { core::mem::transmute(f) }; f() }
     };
-    let text = alloc::format!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\n",
-        pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm);
-    proc_snapshot(b"/tmp/.kobjcount", text.as_bytes(), false)
+    // A stack buffer: this file is read under memory pressure, where `format!` would abort the kernel.
+    struct Sb { b: [u8; 192], n: usize }
+    impl core::fmt::Write for Sb {
+        fn write_str(&mut self, t: &str) -> core::fmt::Result {
+            let k = t.len().min(self.b.len() - self.n);
+            self.b[self.n..self.n + k].copy_from_slice(&t.as_bytes()[..k]);
+            self.n += k;
+            Ok(())
+        }
+    }
+    let mut sb = Sb { b: [0; 192], n: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut sb, format_args!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\nfifoids {}\n",
+        pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm,
+        fscore::serve::FIFO_IDS_TOTAL.load(atomic::Ordering::Relaxed)));
+    proc_snapshot(b"/tmp/.kobjcount", &sb.b[..sb.n], false)
 }
 
 /// `/proc/kmemstat`: where the kernel's pages are, for leak hunting.
@@ -8130,16 +8151,7 @@ fn gen_kmemstat() -> Option<VnodeKind> {
             for k in n..d.len() { if self.p < self.buf.len() { self.buf[self.p] = d[k]; self.p += 1; } }
         }
     }
-    // Fallible, shrinking: this file is read exactly when memory is short and
-    // fragmented, and a failed infallible 128 KiB allocation panics the kernel.
-    let mut buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    let mut cap = KMEMSTAT_MAX;
-    while buf.try_reserve_exact(cap).is_err() {
-        cap /= 4;
-        if cap < 2048 { return None; }
-    }
-    buf.resize(cap, 0);
-    let mut w = W { buf, p: 0 };
+    let mut w = W { buf: try_zeroed(KMEMSTAT_MAX)?, p: 0 };
     w.s("total_pages "); w.i(mm::buddy::total_pages() as isize);
     w.s("\nfree_pages "); w.i(mm::buddy::free_pages() as isize);
     w.s("\nrefused_frees "); w.i(mm::buddy::bad_frees() as isize);
@@ -9772,7 +9784,7 @@ fn proc_maps_text(pid: u32, kind: MapsKind, out: &mut alloc::vec::Vec<u8>) -> bo
     let mut w = W { buf: core::mem::take(out), full: false };
     let mut tot = mm::vmm::VmaStat::default();
     let mut lo = usize::MAX; let mut hi = 0usize;
-    let mut name = alloc::vec![0u8; HOST_PATH_MAX];
+    let Some(mut name) = try_zeroed(HOST_PATH_MAX) else { return false };
     for v in &stats {
         lo = lo.min(v.start); hi = hi.max(v.end);
         tot.rss += v.rss; tot.anon += v.anon; tot.shared_pages += v.shared_pages;
@@ -10094,7 +10106,7 @@ fn proc_args_text(pid: u32, environ: bool, v: &mut alloc::vec::Vec<u8>) {
     match sched::read_proc_args(pid, environ, PROC_ARGS_MAX, v) {
         Some(true) | None => {}
         Some(false) => if !environ {
-            let mut exe = alloc::vec![0u8; PATH_MAX];
+            let Some(mut exe) = try_zeroed(PATH_MAX) else { return };
             let n = sched::exe_path(sched::tgid_of(pid), &mut exe).unwrap_or(0);
             let p: &[u8] = if n > 0 { &exe[..n] } else { b"/bin/init" };
             v.extend_from_slice(p);
@@ -10857,7 +10869,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
     let mut root_buf: Vec<u8> = Vec::new();
     let mut fwd_ptr = path_ptr;
     if let Some(rest) = proc_pid_root_rest(path) {
-        root_buf = alloc::vec![0u8; HOST_PATH_MAX];
+        root_buf = match try_zeroed(HOST_PATH_MAX) { Some(b) => b, None => return err_reply(-12) };
         fwd_ptr = root_buf.as_ptr() as usize;
         root_buf[0] = b'/';
         let rest = rest.strip_prefix(b"/").unwrap_or(rest);
@@ -11268,7 +11280,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         } else if lookup_path == b"/proc/kmemstat" {
             match gen_kmemstat() {
                 Some(v) => v,
-                None    => return err_reply(-2),
+                None    => return err_reply(-12),
             }
         } else if lookup_path == b"/proc/leandros_timer" {
             match gen_leandros_timer() {
@@ -17300,7 +17312,23 @@ const O_NONBLOCK_FLAG: u32 = 0o4000;
 /// wait never open a FIFO (chdir/truncate stat first and refuse it).
 pub type FifoWait = (usize, bool, u32);
 
+/// The FIFO open answered with `payload` is over (ring registered, failed, or the reply dropped): its id is no longer PENDING.
+fn fifo_ack(sb: u32, payload: u64) {
+    if let Some(sv) = fscore::serve::get(sb) { sv.fifo_ack(&FSCORE_HOST, payload); }
+}
+
 fn fifo_open(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKind, Option<FifoWait>), i32> {
+    let r = fifo_open_ring(sb, id, flags, path);
+    fifo_ack(sb, id);
+    r
+}
+
+/// `fscore.fifoyield=N` (test knob): yield N times between a FIFO open's reply and its ring registration, so a concurrent
+/// sweep or churn can run in that window (fusetest phase7 stress).
+pub static FIFO_YIELD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn fifo_open_ring(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKind, Option<FifoWait>), i32> {
+    for _ in 0..FIFO_YIELD.load(atomic::Ordering::Relaxed) { sched::yield_now("fifoyield"); }
     // `id` = inode generation << 32 | inode: a reused inode number is a different FIFO.
     let acc = flags & 3;
     let nonblock = flags & O_NONBLOCK_FLAG != 0;
@@ -19955,7 +19983,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
 
     // `/proc/<pid>/root[/...]` stats what it names under "/" (see handle_open).
     if let Some(rest) = proc_pid_root_rest(path) {
-        let mut buf = alloc::vec![0u8; HOST_PATH_MAX];
+        let mut buf = match try_zeroed(HOST_PATH_MAX) { Some(b) => b, None => return err_reply(-12) };
         buf[0] = b'/';
         let rest = rest.strip_prefix(b"/").unwrap_or(rest);
         let n = rest.len().min(buf.len() - 2);
@@ -20400,6 +20428,12 @@ pub struct FscoreHost;
 pub static FSCORE_HOST: FscoreHost = FscoreHost;
 
 impl fscore::serve::Host for FscoreHost {
+    fn cur_tid(&self) -> u32 { sched::current_pid() as u32 }
+    fn task_alive(&self, tid: u32) -> bool { sched::futex_task_exists(tid) }
+    fn fifo_busy(&self, port: u32, payload: u64) -> bool {
+        let key = payload | (1u64 << 63);
+        PIPE_RINGS.lock().iter().any(|r| r.fifo == key && r.fifo_port == port && (r.readers > 0 || r.writers > 0 || r.count > 0 || r.reserved > 0))
+    }
     fn cred(&self, pid: u32) -> xattr::Cred { cred_of(pid) }
     fn real_cred(&self, pid: u32) -> xattr::Cred { real_cred_of(pid) }
     fn cstr<'a>(&self, p: u64) -> &'a [u8] {
@@ -20423,8 +20457,12 @@ impl fscore::serve::Host for FscoreHost {
         unsafe { sched::uaccess::copy_raw(ptr as *mut u8, kb.as_ptr(), STAT_SIZE); }
     }
     fn get(&self, src: u64, n: usize) -> Option<Vec<u8>> {
-        let mut v = alloc::vec![0u8; n];
+        let mut v = try_zeroed(n)?;
         if n == 0 || unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), src as *const u8, n) } == 0 { Some(v) } else { None }
+    }
+    fn get_errno(&self, src: u64, n: usize) -> Result<Vec<u8>, fscore::Errno> {
+        let mut v = try_zeroed(n).ok_or(fscore::ENOMEM)?;
+        if n == 0 || unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), src as *const u8, n) } == 0 { Ok(v) } else { Err(fscore::EFAULT) }
     }
     fn write_statfs(&self, ptr: u64, s: &fscore::StatFs) {
         let v = StatfsVals {
@@ -20542,7 +20580,11 @@ pub mod op {
         };
         // A plain errno (ENOENT, EACCES, ENOTDIR ...) is the final answer, as for `stat`. FIFOs, device nodes
         // (`-FIFO_BASE`/`-DEVNODE_BASE` codes), link redirects (-4101) and ELINKRACE (-4100) have no effect here: the chain redoes them.
-        if v < 0 { return if v >= -4095 { OpenRes::Done(v as isize) } else { OpenRes::Slow }; }
+        if v < 0 {
+            // The FIFO code is dropped here (the chain redoes the open): its id is not left pending.
+            if v <= -FIFO_BASE { fifo_ack(rt.port, (-v - FIFO_BASE) as u64); }
+            return if v >= -4095 { OpenRes::Done(v as isize) } else { OpenRes::Slow };
+        }
         let kind = VnodeKind::MountedFile { port: rt.port, file_id: v as u32 };
         let ofd_id = match mnt { Some(m) => ofd::alloc_mnt(m.max(1), 0), None => ofd::alloc() };
         tmp_fdref_inc(&kind);

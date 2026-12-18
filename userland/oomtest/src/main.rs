@@ -32,6 +32,7 @@ extern "C" {
     fn write(fd: i32, buf: *const u8, n: usize) -> isize;
     fn close(fd: i32) -> i32;
     fn _exit(code: i32) -> !;
+    fn ftruncate(fd: i32, len: i64) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn munmap(addr: *mut u8, len: usize) -> i32;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
@@ -39,9 +40,14 @@ extern "C" {
     fn unlink(path: *const std::ffi::c_char) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn __errno_location() -> *mut i32;
+    fn mount(src: *const std::ffi::c_char, tgt: *const std::ffi::c_char, fs: *const std::ffi::c_char, flags: u64, data: *const std::ffi::c_void) -> i32;
+    fn umount(tgt: *const std::ffi::c_char) -> i32;
+    fn mkdir(p: *const std::ffi::c_char, m: u32) -> i32;
+    fn rmdir(p: *const std::ffi::c_char) -> i32;
 }
 
 const ENOMEM: i32 = 12;
+const WP_MIB: usize = 384;
 const EAGAIN: i32 = 11;
 const SIGKILL: i32 = 9;
 const SIGSEGV: i32 = 11;
@@ -395,6 +401,41 @@ fn case_tmpfs_fill() -> u32 {
     }
 }
 
+/// A write that hits a tmpfs size cap must answer ENOMEM/ENOSPC promptly (no long OOM stall under the
+/// inode lock), and the next write must too.
+fn case_tmpfs_cap() -> u32 {
+    let c = |s: &str| std::ffi::CString::new(s).unwrap();
+    let (dir, fsn, opt) = (c("/tmp/oomcap"), c("tmpfs"), c("size=8m"));
+    unsafe { mkdir(dir.as_ptr(), 0o755); }
+    if unsafe { mount(fsn.as_ptr(), dir.as_ptr(), fsn.as_ptr(), 0, opt.as_ptr() as *const _) } != 0 {
+        let e = errno(); unsafe { rmdir(dir.as_ptr()); }
+        return fail("tmpfs_cap", format!("mount size=8m failed errno={e}"));
+    }
+    let path = c("/tmp/oomcap/f");
+    let fd = unsafe { open(path.as_ptr(), 0o102, 0o600) };
+    let r = if fd < 0 { fail("tmpfs_cap", format!("open errno={}", errno())) } else {
+        let buf = vec![0xA5u8; 1 << 20];
+        let (mut worst, mut hit, mut er) = (Duration::ZERO, 0u32, 0);
+        for _ in 0..24 {
+            let t0 = Instant::now();
+            let w = unsafe { write(fd, buf.as_ptr(), buf.len()) };
+            let e = if w < 0 { errno() } else { 0 };
+            worst = worst.max(t0.elapsed());
+            if w < buf.len() as isize {
+                hit += 1; er = e; // a short write (no error yet) is fine; the next write reports the cap
+                if w < 0 || hit >= 2 { break; }
+            }
+        }
+        unsafe { close(fd); }
+        if hit == 0 { fail("tmpfs_cap", "the 8 MiB cap was never hit".into()) }
+        else if worst > Duration::from_secs(2) { fail("tmpfs_cap", format!("a write took {} ms", worst.as_millis())) }
+        else if er != ENOMEM && er != 28 { fail("tmpfs_cap", format!("cap hit with errno {er}")) }
+        else { pass("tmpfs_cap", format!("errno {er}, slowest write {} ms", worst.as_millis())) }
+    };
+    unsafe { unlink(path.as_ptr()); umount(dir.as_ptr()); rmdir(dir.as_ptr()); }
+    r
+}
+
 /// Write a large file on the disk root, drop to cold, then read it through the
 /// page cache twice; the cache fill must not drain the reserve.
 fn case_pagecache_fill() -> u32 {
@@ -420,6 +461,93 @@ fn case_pagecache_fill() -> u32 {
     let _ = std::fs::remove_file(path);
     if read_mib == 0 { return fail("pagecache_fill", format!("could not create/read {path} errno={er}")); }
     gate_verdict("pagecache_fill", "read", &base, minfree, read_mib, er)
+}
+
+/// Truncate a large cached file to 0 while the buddy allocator is fragmented: the page cache must
+/// drop its page map in bounded chunks (no Vec sized by the file, so no order-8 allocation).
+fn case_trunc_big() -> u32 {
+    use std::io::Write;
+    let base = kmem();
+    let path = "/root/oomtrunc.bin";
+    // as much cached file as the VM allows, up to 2 GiB, leaving room for the fragmenting pins
+    let mib = ((base.total as usize * 4 / 1024) / 3).clamp(64, 2048);
+    let (st, cnt, er, secs) = supervised(|| {
+        // fragment: touch 4 KiB pages of an anonymous map, give every other page back
+        let frag = 128usize << 20;
+        let p = unsafe { mmap(std::ptr::null_mut(), frag, 3, 0x22, -1, 0) };
+        if p as isize != -1 {
+            let mut o = 0; while o < frag { unsafe { *p.add(o) = 1; } o += 4096; }
+            let mut o = 0; while o < frag { unsafe { munmap(p.add(o), 4096); } o += 8192; }
+        }
+        let buf = vec![0x3Cu8; 1 << 20];
+        let mut done = 0usize;
+        match std::fs::File::create(path) {
+            Ok(mut f) => {
+                for _ in 0..mib { if f.write_all(&buf).is_err() { break; } done += 1; }
+                let fd = std::os::unix::io::AsRawFd::as_raw_fd(&f);
+                let r = unsafe { ftruncate(fd, 0) };
+                if r != 0 { return (done, errno()); }
+                let len = f.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+                if len != 0 { return (done, -1000); }
+            }
+            Err(e) => return (0, e.raw_os_error().unwrap_or(-1)),
+        }
+        (done, 0)
+    });
+    let _ = std::fs::remove_file(path);
+    let m = format!("cached={cnt} MiB errno={er} status={st:#x} {secs:.1}s");
+    if st == 0 && er == 0 && cnt > 0 { pass("trunc_big", m) } else { fail("trunc_big", m) }
+}
+
+/// A buffered write while a sibling holds nearly all memory: the writer must complete (the OOM killer
+/// takes the hog) or be killed itself, never see ENOMEM.
+fn case_write_pressure() -> u32 {
+    use std::io::Write;
+    let base = kmem();
+    let path = "/root/oomwrite.bin";
+    let mut fds = [0i32; 2];
+    unsafe { pipe(fds.as_mut_ptr()); }
+    let pinner = unsafe { fork() };
+    if pinner == 0 {
+        unsafe { close(fds[0]); }
+        let _ = std::fs::write("/proc/self/oom_score_adj", "1000"); // the preferred victim
+        let keep = base.reserve + 24 * 256;
+        let mut step = 0usize;
+        while kmem().free > keep + 8 * 256 {
+            let p = unsafe { mmap(std::ptr::null_mut(), 8 << 20, 3, 0x22, -1, 0) };
+            if p as isize == -1 { break; }
+            let mut o = 0; while o < (8 << 20) { unsafe { *p.add(o) = 1; } o += 4096; }
+            step += 1;
+            if step > 1 << 16 { break; }
+        }
+        unsafe { write(fds[1], b"r".as_ptr(), 1); }
+        std::thread::sleep(Duration::from_secs(120));
+        unsafe { _exit(0); }
+    }
+    unsafe { close(fds[1]); }
+    let mut b = [0u8; 1];
+    unsafe { read(fds[0], b.as_mut_ptr(), 1); } // ready (or the pinner was killed)
+    let (st, cnt, er, secs) = supervised(|| {
+        let buf = vec![0x77u8; 1 << 20];
+        let mut done = 0usize;
+        match std::fs::File::create(path) {
+            Ok(mut f) => {
+                for _ in 0..WP_MIB {
+                    if let Err(e) = f.write_all(&buf) { return (done, e.raw_os_error().unwrap_or(-1)); }
+                    done += 1;
+                }
+                (done, 0)
+            }
+            Err(e) => (0, e.raw_os_error().unwrap_or(-1)),
+        }
+    });
+    unsafe { kill(pinner, SIGKILL); }
+    let _ = reap(pinner);
+    unsafe { close(fds[0]); }
+    let _ = std::fs::remove_file(path);
+    let m = format!("written={cnt} MiB errno={er} status={st:#x} oom_kills={:?} {secs:.1}s", kmem().ctr.get("oom_kills"));
+    if signaled(st) == Some(SIGKILL) { return pass("write_pressure", format!("{m} (writer killed)")); }
+    if st == 0 && er == 0 && cnt == WP_MIB { pass("write_pressure", m) } else { fail("write_pressure", m) }
 }
 
 fn case_after(base_free: i64) -> u32 {
@@ -452,6 +580,10 @@ fn main() {
     if on("hog") { f += case_hog(); }
     if on("threads") { f += case_threads(); }
     if on("mapcount") { f += case_mapcount(); }
+    // after the destructive cases on purpose: open() must survive the memory they fragment
+    if on("trunc_big") { f += case_trunc_big(); }
+    if on("write_pressure") { f += case_write_pressure(); }
+    if on("tmpfs_cap") { f += case_tmpfs_cap(); }
     if on("tmpfs_fill") { f += case_tmpfs_fill(); }
     if on("pagecache_fill") { f += case_pagecache_fill(); }
     if on("after") || want.is_none() { f += case_after(k.free); }
