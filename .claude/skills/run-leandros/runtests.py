@@ -2061,6 +2061,13 @@ def main(argv):
             if re.search(rb"sshd exited \(status 9\)", full):
                 all_ok = False
                 print("=== kernel-log: sshd was SIGKILLed (init stray sweep?)", flush=True)
+            if "oomtest" in suites:
+                # the OOM report must carry the victim's size from before teardown (lane oomreport)
+                for m in re.finditer(rb"Out of memory: Killed process \d+ \([^)]*\) total-vm:(\d+)kB", full):
+                    if int(m.group(1)) == 0:
+                        all_ok = False
+                        print("=== kernel-log: OOM kill report with total-vm:0kB", flush=True)
+                        break
             if storms:
                 all_ok = False
                 print(f"=== kernel-log: {len(storms)} IRQ line(s) masked by the storm guard: "
