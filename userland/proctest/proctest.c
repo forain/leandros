@@ -2349,6 +2349,7 @@ static void bench_one(const char *name, int kind, const char *path, int iters) {
             else if (kind == 1) { int f = open(path, O_RDONLY | O_DIRECTORY); if (f >= 0) { while (syscall(SYS_getdents64, f, buf, sizeof buf) > 0) {} close(f); } }
             else if (kind == 2) { struct stat st; if (stat(path, &st)) {} }
             else if (kind == 4) { int f = open(path, O_RDONLY | O_DIRECTORY); if (f >= 0) close(f); }
+            else if (kind == 6) { pid_t c = fork(); if (c == 0) _exit(0); if (c > 0) waitpid(c, NULL, 0); }
             else if (kind == 5) { if (hold < 0) hold = open(path, O_RDONLY | O_DIRECTORY); if (hold >= 0) { lseek(hold, 0, SEEK_SET); if (syscall(SYS_getdents64, hold, buf, sizeof buf) < 0) {} } }
             else { if (readlink(path, buf, sizeof buf) < 0) {} }
         }
@@ -2362,6 +2363,8 @@ static void bench_one(const char *name, int kind, const char *path, int iters) {
 static void bench(int iters) {
     char p[64];
     bench_one("open+read /proc/self/status", 0, "/proc/self/status", iters);
+    snprintf(p, sizeof p, "/proc/%d/status", (int)getpid());
+    bench_one("open+read /proc/<pid>/status", 0, p, iters);
     snprintf(p, sizeof p, "/proc/%d/stat", (int)getpid());
     bench_one("open+read /proc/<pid>/stat", 0, p, iters);
     bench_one("getdents /proc/self/fd", 1, "/proc/self/fd", iters);
@@ -2375,6 +2378,7 @@ static void bench(int iters) {
     bench_one("readlink /proc/self/fd/0", 3, "/proc/self/fd/0", iters);
     bench_one("stat /proc/self", 2, "/proc/self", iters);
     bench_one("open+read /proc/self/cmdline", 0, "/proc/self/cmdline", iters);
+    bench_one("fork_exit_wait", 6, "", iters / 10 > 0 ? iters / 10 : 1);
 }
 
 /* credgen: the owner of /proc/<pid> follows euid/dumpable/exec; a held directory fd and a fresh open both see every change at once
@@ -2529,6 +2533,53 @@ static void synth_reap_round(int rounds) {
         waitpid(c, NULL, 0);
     }
 }
+/* An fd opened on /proc/<pid>/status of a process that died must never show the process that got the same pid number later:
+ * ESRCH (or an empty read), as Linux; the new process's text is a bug. */
+static void synth_pid_reuse_fd(void) {
+    const char *n = "synth_pid_reuse_fd";
+    int pp[2];
+    if (pipe(pp) != 0) { fail(n, "pipe"); return; }
+    pid_t c = fork();
+    if (c == 0) { char x; close(pp[1]); (void)!read(pp[0], &x, 1); _exit(0); }
+    close(pp[0]);
+    char path[64], buf[4096];
+    snprintf(path, sizeof path, "/proc/%d/status", (int)c);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { fail(n, "open %s: %s", path, strerror(errno)); close(pp[1]); waitpid(c, NULL, 0); return; }
+    close(pp[1]);
+    waitpid(c, NULL, 0);
+    /* Hand the number to a new process: set_tid when allowed, otherwise fork until the counter wraps to it. */
+    pid_t np = 0;
+    int reused = 0;
+    if (geteuid() == 0) {
+        struct clone_args_v2 a;
+        memset(&a, 0, sizeof a);
+        a.exit_signal = SIGCHLD;
+        pid_t tid[2] = { c, 1 };
+        a.set_tid = (uint64_t)(uintptr_t)tid;
+        a.set_tid_size = 1;
+        long r = clone3_fork(&a);
+        if (r == 0) { sleep(30); _exit(0); }
+        if (r > 0) { np = (pid_t)r; reused = (np == c); }
+    }
+    for (int i = 0; !reused && i < 70000; i++) {
+        pid_t q = fork();
+        if (q == 0) { sleep(30); _exit(0); }
+        if (q < 0) break;
+        if (q == c) { np = q; reused = 1; break; }
+        kill(q, SIGKILL); waitpid(q, NULL, 0);
+    }
+    if (!reused) { close(fd); skip(n, "pid never reused within the bound"); return; }
+    errno = 0;
+    ssize_t r = read(fd, buf, sizeof buf - 1);
+    int e = errno;
+    kill(np, SIGKILL); waitpid(np, NULL, 0);
+    close(fd);
+    if (r > 0) { buf[r] = 0; fail(n, "old fd of pid %d read %zd bytes of the new process (want ESRCH or 0)", (int)c, r); return; }
+    if (r < 0 && e != ESRCH && e != ESTALE) { fail(n, "old fd read errno %d (want ESRCH)", e); return; }
+    pass(n);
+}
+
 static void synth_reap(void) {
     const char *n = "synth_reap";
     synth_reap_round(200); /* warm up allocator and caches */
@@ -2629,6 +2680,7 @@ int main(int argc, char **argv) {
     cred_dirfd_exec();
     pid_dir_names();
     synth_reap();
+    synth_pid_reuse_fd();
 
     printf("proctest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
     return nfail;

@@ -199,7 +199,7 @@ struct Node {
 /// Writers (publish and reset) hold the tree lock and store with Release; the hit path does one Acquire load of the table
 /// slot and one of `v` and trusts nothing else, so there is no multi-word state to tear. A stamp is leaked (nodes are never
 /// freed either), so a reader's pointer never dangles.
-struct Stamp { ino: u64, v: core::sync::atomic::AtomicU64 }
+struct Stamp { ino: core::sync::atomic::AtomicU64, v: core::sync::atomic::AtomicU64 }
 const MEMO_SLOTS: usize = 64;
 struct MemoTab { slot: [core::sync::atomic::AtomicPtr<Stamp>; MEMO_SLOTS] }
 #[inline] fn memo_idx(ino: u64) -> usize { ((ino ^ (ino >> 17) ^ (ino >> 31)) as usize) & (MEMO_SLOTS - 1) }
@@ -211,7 +211,7 @@ fn empty_snap() -> Arc<Vec<u8>> {
     E.call_once(|| Arc::new(Vec::new())).clone()
 }
 
-struct Handle { snap: Arc<Vec<u8>>, have: bool, seen: u64, wr: bool, tok: u64, ino: u64 }
+struct Handle { snap: Arc<Vec<u8>>, have: bool, seen: u64, wr: bool, tok: u64, ino: u64, gen: u32 }
 
 /// Open handles: a slab (no allocation per open once warm). A handle number is `generation << 32 | slot + 1`, so a stale number
 /// never reaches a handle that reused its slot.
@@ -231,11 +231,13 @@ impl HTab {
     }
     fn get(&self, fh: &u64) -> Option<&Handle> { let i = self.slot(*fh)?; self.slots[i].1.as_ref() }
     fn get_mut(&mut self, fh: &u64) -> Option<&mut Handle> { let i = self.slot(*fh)?; self.slots[i].1.as_mut() }
-    fn remove(&mut self, fh: &u64) {
-        if let Some(i) = self.slot(*fh) {
-            let e = &mut self.slots[i];
-            if e.1.take().is_some() { e.0 = e.0.wrapping_add(1).max(1); self.free.push(i as u32); }
-        }
+    fn take(&mut self, fh: &u64) -> Option<Handle> {
+        let i = self.slot(*fh)?;
+        let e = &mut self.slots[i];
+        let h = e.1.take()?;
+        e.0 = e.0.wrapping_add(1).max(1);
+        self.free.push(i as u32);
+        Some(h)
     }
 }
 
@@ -251,6 +253,10 @@ struct St {
     gen_floor: u32,
     /// Provider nodes interned since the last sweep for vanished ones.
     dyn_new: u32,
+    /// Next node number the incremental sweep looks at (0 = from the start).
+    sweep_cursor: u64,
+    /// Stamps of reaped nodes, recycled for the next published one (see the hit path of `revalidate_ev`).
+    stamp_pool: Vec<&'static Stamp>,
 }
 
 pub struct Synth {
@@ -287,7 +293,7 @@ impl Synth {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
             kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0 });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: BTreeMap::new(), gen_floor: 0, dyn_new: 0 }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC),
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: BTreeMap::new(), gen_floor: 0, dyn_new: 0, sweep_cursor: 0, stamp_pool: Vec::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC),
             memo: MemoTab { slot: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; MEMO_SLOTS] }, memo_key: spin::Once::new(), waker: spin::Once::new() })
     }
 
@@ -509,7 +515,7 @@ impl Synth {
             }
         }
         let (ino, gen) = Self::alloc_ino(st, dir, name, want);
-        let gen = gen.max(st.gen_floor + 1);
+        let gen = gen.max(st.gen_floor.wrapping_add(1).max(1));
         st.dyn_new += 1;
         st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok, dead: false, dynamic: true,
             kids: if is_dir { Some(Kids::new()) } else { None }, ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0 });
@@ -529,7 +535,10 @@ impl Synth {
         if let Some(k) = key {
             let sp = self.memo.slot[memo_idx(ino)].load(core::sync::atomic::Ordering::Acquire);
             // SAFETY: a published stamp is leaked and immutable apart from its atomic.
-            if !sp.is_null() { let s = unsafe { &*sp }; if s.ino == ino && s.v.load(core::sync::atomic::Ordering::Acquire) == k { return Ok(true); } }
+            // A reaped node's stamp is recycled (`St::stamp_pool`): `ino` is read again after `v`, so a stamp that changed owner in
+            // between (its `ino` store happens before the new `v`) never answers for the old node.
+            if !sp.is_null() { let s = unsafe { &*sp }; let o = core::sync::atomic::Ordering::Acquire;
+                if s.ino.load(o) == ino && s.v.load(o) == k && s.ino.load(o) == ino { return Ok(true); } }
         }
         let mut nb = [0u8; 32];
         let (parent, name, p, otok, plain, is_dir, ouid, ogid) = {
@@ -537,18 +546,29 @@ impl Synth {
             let n = st.nodes.get(&ino).ok_or(ESTALE)?;
             if !n.dynamic { return Ok(false); }
             let plain = n.spec.gate.is_none() && !n.dead && n.name.len() <= nb.len();
+            let is_dir = matches!(n.spec.kind, Kind::Dir(_));
+            // A file is as fresh as its directory: the directory's stamp (valid at the current key) says the task is alive and its
+            // owner is what the directory shows, so a file owned by the same ids needs no task lookup of its own.
+            let pfresh = match key { Some(k) if plain && !is_dir => st.nodes.get(&n.parent).map_or(false, |pn| !pn.dead && pn.spec.uid == n.spec.uid && pn.spec.gid == n.spec.gid
+                && pn.stamp.map_or(false, |s| s.v.load(core::sync::atomic::Ordering::Acquire) == k)), _ => false };
+            if pfresh { return Ok(false); }
             if plain { nb[..n.name.len()].copy_from_slice(&n.name); }
-            (n.parent, if plain { Vec::new() } else { n.name.clone() }, Self::provider(&st, n.parent), n.tok, if plain { n.name.len() } else { 0 }, matches!(n.spec.kind, Kind::Dir(_)), n.spec.uid, n.spec.gid)
+            (n.parent, if plain { Vec::new() } else { n.name.clone() }, Self::provider(&st, n.parent), n.tok, if plain { n.name.len() } else { 0 }, is_dir, n.spec.uid, n.spec.gid)
         };
-        let p = p.ok_or(ESTALE)?;
+                let p = p.ok_or(ESTALE)?;
         let name = if plain != 0 {
             if is_dir { if p.fresh(&nb[..plain], otok, ouid, ogid) == Some(true) {
                 // The key was read before the check: whatever changed after that moves the key and the stamp stops matching.
                 if let Some(k) = key { self.publish_stamp(ino, k, otok, ouid, ogid); }
                 return Ok(true);
             } }
-            else if p.fresh(&nb[..plain], otok, ouid, ogid) == Some(true) { return Ok(false); }
-            else if p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok && p.fresh(&nb[..plain], otok, ouid, ogid).is_none() { return Ok(false); }
+            else {
+                match p.fresh(&nb[..plain], otok, ouid, ogid) {
+                    Some(true) => return Ok(false),
+                    Some(false) => {}
+                    None => if p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok { return Ok(false); },
+                }
+            }
             nb[..plain].to_vec()
         } else { name };
         match p.lookup(&name) {
@@ -566,9 +586,16 @@ impl Synth {
     /// this against every writer of the node, which resets the stamp).
     fn publish_stamp(&self, ino: u64, k: u64, tok: u64, uid: u32, gid: u32) {
         let mut st = self.st.lock();
-        let Some(n) = st.nodes.get_mut(&ino) else { return };
+        let st = &mut *st;
+        let pool = if st.nodes.get(&ino).map_or(false, |n| n.stamp.is_none()) { st.stamp_pool.pop() } else { None };
+        let Some(n) = st.nodes.get_mut(&ino) else { if let Some(s) = pool { st.stamp_pool.push(s); } return };
         if !n.dynamic || n.dead || n.tok != tok || n.spec.uid != uid || n.spec.gid != gid || n.spec.gate.is_some() { return; }
-        let s: &'static Stamp = match n.stamp { Some(s) => s, None => { let s: &'static Stamp = alloc::boxed::Box::leak(alloc::boxed::Box::new(Stamp { ino, v: core::sync::atomic::AtomicU64::new(0) })); n.stamp = Some(s); s } };
+        let s: &'static Stamp = match n.stamp { Some(s) => s, None => {
+            let s: &'static Stamp = match pool {
+                Some(s) => { s.v.store(0, core::sync::atomic::Ordering::Release); s.ino.store(ino, core::sync::atomic::Ordering::Release); s }
+                None => alloc::boxed::Box::leak(alloc::boxed::Box::new(Stamp { ino: core::sync::atomic::AtomicU64::new(ino), v: core::sync::atomic::AtomicU64::new(0) })),
+            };
+            n.stamp = Some(s); s } };
         s.v.store(k, core::sync::atomic::Ordering::Release);
         self.memo.slot[memo_idx(ino)].store(s as *const Stamp as *mut Stamp, core::sync::atomic::Ordering::Release);
     }
@@ -604,22 +631,60 @@ impl Synth {
         let Some(n) = st.nodes.get(&ino) else { return false };
         if !n.dead || n.opens != 0 || !n.dynamic || n.kids.as_ref().map_or(false, |k| !k.dyn_ids.is_empty() || !k.by_name.is_empty()) { return false; }
         stamp_reset(n);
-        let (parent, name, gen) = (n.parent, n.name.clone(), n.gen);
+        let (parent, name, gen, stamp) = (n.parent, n.name.clone(), n.gen, n.stamp);
         st.gen_floor = st.gen_floor.max(gen);
         st.nodes.remove(&ino);
+        if let Some(s) = stamp { st.stamp_pool.push(s); }
         if let Some(k) = st.nodes.get_mut(&parent).and_then(|n| n.kids.as_mut()) { if k.dyn_ids.get(&name) == Some(&ino) { k.dyn_ids.remove(&name); } k.listing = None; }
         true
     }
 
-    /// Revalidate every provider directory (a vanished one is retired and, with no open handle, dropped with its subtree), so
-    /// processes nobody looks at again do not keep nodes. Runs after a batch of new provider nodes.
-    fn sweep(&self) {
-        let dirs: Vec<u64> = {
+    /// Drop `ino` if it is a retired node nothing holds, then its parent while that one is retired and empty too (the last
+    /// handle of a process that died long ago closes: its directory goes with it).
+    fn reap_chain(st: &mut St, ino: u64) {
+        let mut cur = ino;
+        loop {
+            let Some(parent) = st.nodes.get(&cur).map(|n| n.parent) else { return };
+            if !Self::reap_dead(st, cur, true) || parent == cur { return; }
+            cur = parent;
+        }
+    }
+
+    /// One bounded step of the sweep for vanished provider nodes: looks at a few nodes after the cursor (two per node created since
+    /// the last step), revalidates the live provider directories among them (a vanished one is retired and, with no open handle,
+    /// dropped with its subtree) and drops retired nodes nothing holds. The cost stays O(1) per created node; the cursor wraps.
+    fn sweep_step(&self) {
+        let mut dirs: Vec<u64> = Vec::new();
+        let mut dead: Vec<u64> = Vec::new();
+        {
             let mut st = self.st.lock();
+            let budget = (st.dyn_new as usize * 2).clamp(32, 256);
             st.dyn_new = 0;
-            st.nodes.iter().filter(|(_, n)| n.dynamic && !n.dead && matches!(n.spec.kind, Kind::Dir(_))).map(|(i, _)| *i).collect()
-        };
+            let (mut seen, mut last) = (0usize, st.sweep_cursor);
+            for (i, n) in st.nodes.range(last + 1..) {
+                seen += 1; last = *i;
+                if n.dynamic {
+                    if n.dead { if n.opens == 0 { dead.push(*i); } }
+                    else if matches!(n.spec.kind, Kind::Dir(_)) { dirs.push(*i); }
+                }
+                if seen >= budget { break; }
+            }
+            st.sweep_cursor = if seen < budget { 0 } else { last };
+        }
+        if !dead.is_empty() { let mut st = self.st.lock(); for i in dead { Self::reap_chain(&mut st, i); } }
         for ino in dirs { let _ = self.revalidate_ev(ino, true); }
+    }
+
+    /// A handle names the node generation it was opened on: ESRCH once the object behind it was retired (the process exited and its
+    /// pid may have come back as another one), never the new object's data. Only a handle's first read of a snapshot asks.
+    fn handle_current(&self, ino: u64, hgen: u32) -> R<()> {
+        let (parent, dynamic, gen) = { let st = self.st.lock(); let n = st.nodes.get(&ino).ok_or(ESTALE)?; (n.parent, n.dynamic, n.gen) };
+        if gen != hgen { return Err(ESRCH); }
+        if !dynamic { return Ok(()); }
+        // The directory's own revalidation (token = start identity of the task) retires a replaced or vanished process's files.
+        if matches!(self.revalidate_ev(parent, false), Ok(true)) { return Ok(()); }
+        let st = self.st.lock();
+        match st.nodes.get(&ino) { Some(n) if n.gen == hgen => Ok(()), Some(_) => Err(ESRCH), None => Err(ESTALE) }
     }
 
     fn snapshot(&self, ino: u64, cx: &Cx, tok: u64) -> R<(Vec<u8>, u64)> {
@@ -830,14 +895,19 @@ impl FileOps for Synth {
         if self.revalidate_ev(ino.0, false)? { return Ok((Fh(0), OpenFlags::default())); }
         // The gate runs outside the lock; its token lives in the handle.
         let mut st = self.st.lock();
-        let gate = st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.gate.clone();
-        let tok = match gate {
-            // The gate runs outside the lock.
-            Some(g) => { drop(st); let t = g(Access::Open(flags), cx)?; st = self.st.lock(); t }
-            None => 0,
-        };
-        let n = st.nodes.get(&ino.0).ok_or(ESTALE)?;
-        if matches!(n.spec.kind, Kind::Dir(_)) { return Ok((Fh(0), OpenFlags::default())); }
+        let mut tok = 0u64;
+        let mut gated = false;
+        let fh = loop {
+            let stm = &mut *st;
+            let n = stm.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
+            if !gated {
+                if let Some(g) = n.spec.gate.clone() {
+                    // The gate runs outside the lock.
+                    drop(st); tok = g(Access::Open(flags), cx)?; st = self.st.lock(); gated = true;
+                    continue;
+                }
+            }
+            if matches!(n.spec.kind, Kind::Dir(_)) { return Ok((Fh(0), OpenFlags::default())); }
         let wr = flags & 3 != 0;
         if let Kind::Attr { store, show, .. } = &n.spec.kind {
             if wr && store.is_none() { return Err(EACCES); }
@@ -847,21 +917,21 @@ impl FileOps for Synth {
         } else if let Kind::AttrTok { store, .. } = &n.spec.kind {
             if wr && store.is_none() { return Err(EACCES); }
         } else if wr { return Err(EACCES); }
-        let seen = n.ver;
-        let fh = st.handles.insert(Handle { snap: empty_snap(), have: false, seen, wr, tok, ino: ino.0 });
-        if let Some(n) = st.nodes.get_mut(&ino.0) { n.opens += 1; }
-        let due = st.dyn_new >= 256;
+            n.opens += 1;
+            break stm.handles.insert(Handle { snap: empty_snap(), have: false, seen: n.ver, wr, tok, ino: ino.0, gen: n.gen });
+        };
+        let due = st.dyn_new >= 16;
         drop(st);
-        if due { self.sweep(); }
+        if due { self.sweep_step(); }
         Ok((Fh(fh), OpenFlags(OpenFlags::DIRECT_IO)))
     }
     fn release(&self, _ino: Ino, fh: Fh) {
         if fh.0 == 0 { return; }
         let mut st = self.st.lock();
-        let Some(ino) = st.handles.get(&fh.0).map(|h| h.ino) else { return };
-        st.handles.remove(&fh.0);
+        let Some(h) = st.handles.take(&fh.0) else { return };
+        let ino = h.ino;
         let gone = match st.nodes.get_mut(&ino) { Some(n) => { n.opens = n.opens.saturating_sub(1); n.opens == 0 && n.dead } None => false };
-        if gone { Self::reap_dead(&mut st, ino, true); }
+        if gone { Self::reap_chain(&mut st, ino); }
     }
     fn flush(&self, _ino: Ino, _fh: Fh) -> R<()> { Ok(()) }
     fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { Ok(()) }
@@ -884,12 +954,14 @@ impl FileOps for Synth {
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         // One lock for the common case (snapshot already taken); the snapshot is shared, never cloned.
         let mut tok = 0u64;
+        let mut hgen = 0u32;
         let cached = { let st = self.st.lock(); match st.handles.get(&fh.0) {
-            Some(h) => { tok = h.tok; if off == 0 || !h.have { None } else { Some(h.snap.clone()) } },
+            Some(h) => { tok = h.tok; hgen = h.gen; if off == 0 || !h.have { None } else { Some(h.snap.clone()) } },
             None => { drop(st); return self.read_user(ino, off, dst, len) } } };
         let snap = match cached {
             Some(s) => s,
             None => {
+                self.handle_current(ino.0, hgen)?;
                 let (snap, ver) = self.snapshot(ino.0, cx, tok)?;
                 let snap = Arc::new(snap);
                 let mut st = self.st.lock();
