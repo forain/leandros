@@ -39,6 +39,66 @@ const fn make_tables() -> [[u32; 256]; 8] {
 }
 static TABLES: [[u32; 256]; 8] = make_tables();
 
+// 3-way interleave: three streams of STRIDE bytes are folded in parallel (crc32 has 3 cycle latency and
+// 1/cycle throughput) and combined by multiplying with x^(8*STRIDE) / x^(16*STRIDE).
+const STRIDE: usize = 1024;
+
+const fn shift_zero(mut c: u32, n: usize) -> u32 {
+    let t = &make_table();
+    let mut i = 0;
+    while i < n {
+        c = t[(c & 0xff) as usize] ^ (c >> 8);
+        i += 1;
+    }
+    c
+}
+
+const fn make_shift(n: usize) -> [[u32; 256]; 4] {
+    let mut basis = [0u32; 32];
+    let mut i = 0;
+    while i < 32 {
+        basis[i] = shift_zero(1u32 << i, n);
+        i += 1;
+    }
+    let mut out = [[0u32; 256]; 4];
+    let mut k = 0;
+    while k < 4 {
+        let mut b = 0;
+        while b < 256 {
+            let mut v = 0u32;
+            let mut bit = 0;
+            while bit < 8 {
+                if b & (1 << bit) != 0 {
+                    v ^= basis[8 * k + bit];
+                }
+                bit += 1;
+            }
+            out[k][b] = v;
+            b += 1;
+        }
+        k += 1;
+    }
+    out
+}
+
+#[allow(dead_code)]
+static SHIFT1: [[u32; 256]; 4] = make_shift(STRIDE);
+#[allow(dead_code)]
+static SHIFT2: [[u32; 256]; 4] = make_shift(2 * STRIDE);
+
+#[allow(dead_code)]
+#[inline(always)]
+fn shift(t: &[[u32; 256]; 4], c: u32) -> u32 {
+    t[0][(c & 0xff) as usize] ^ t[1][((c >> 8) & 0xff) as usize] ^ t[2][((c >> 16) & 0xff) as usize] ^ t[3][(c >> 24) as usize]
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+fn rd64(d: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3], d[o + 4], d[o + 5], d[o + 6], d[o + 7]])
+}
+
+
 /// Software slicing-by-8 raw update.
 pub fn crc32c_sw(mut c: u32, data: &[u8]) -> u32 {
     let t = &TABLES;
@@ -59,6 +119,19 @@ pub fn crc32c_sw(mut c: u32, data: &[u8]) -> u32 {
 #[target_feature(enable = "sse4.2")]
 unsafe fn crc32c_hw_impl(mut c: u32, data: &[u8]) -> u32 {
     use core::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+    let mut data = data;
+    while data.len() >= 3 * STRIDE {
+        let (mut a, mut b, mut d) = (c as u64, 0u64, 0u64);
+        let mut o = 0;
+        while o < STRIDE {
+            a = _mm_crc32_u64(a, rd64(data, o));
+            b = _mm_crc32_u64(b, rd64(data, STRIDE + o));
+            d = _mm_crc32_u64(d, rd64(data, 2 * STRIDE + o));
+            o += 8;
+        }
+        c = shift(&SHIFT2, a as u32) ^ shift(&SHIFT1, b as u32) ^ d as u32;
+        data = &data[3 * STRIDE..];
+    }
     let mut chunks = data.chunks_exact(8);
     let mut c64 = c as u64;
     for ch in &mut chunks {
@@ -76,6 +149,19 @@ unsafe fn crc32c_hw_impl(mut c: u32, data: &[u8]) -> u32 {
 #[target_feature(enable = "crc")]
 unsafe fn crc32c_hw_impl(mut c: u32, data: &[u8]) -> u32 {
     use core::arch::aarch64::{__crc32cb, __crc32cd};
+    let mut data = data;
+    while data.len() >= 3 * STRIDE {
+        let (mut a, mut b, mut d) = (c, 0u32, 0u32);
+        let mut o = 0;
+        while o < STRIDE {
+            a = __crc32cd(a, rd64(data, o));
+            b = __crc32cd(b, rd64(data, STRIDE + o));
+            d = __crc32cd(d, rd64(data, 2 * STRIDE + o));
+            o += 8;
+        }
+        c = shift(&SHIFT2, a) ^ shift(&SHIFT1, b) ^ d;
+        data = &data[3 * STRIDE..];
+    }
     let mut chunks = data.chunks_exact(8);
     for ch in &mut chunks {
         let v = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
