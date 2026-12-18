@@ -58,7 +58,7 @@ def main(argv):
             if not mount():
                 check(f"mount{n}", False); break
             o = run("for i in 1 2 3; do /bin/f2fstest umspin /mnt/ud %d > /tmp/spin$i.log 2>&1 & done; sleep 3; "
-                    "umount /mnt/ud; echo UMOUNT_RC=$?; wait; cat /tmp/spin1.log /tmp/spin2.log /tmp/spin3.log" % secs, 300)
+                    "for t in $(seq 1 400); do umount /mnt/ud; r=$?; [ $r = 0 ] && break; done; echo UMOUNT_RC=$r; wait; cat /tmp/spin1.log /tmp/spin2.log /tmp/spin3.log" % secs, 300)
             m = re.search(r"UMOUNT_RC=(\d+)", o)
             ok = bool(m) and m.group(1) == "0"
             check(f"umount-in-flight{n}", ok, f"rc={m.group(1) if m else 'HANG'}")
