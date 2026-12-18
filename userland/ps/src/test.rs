@@ -134,6 +134,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     check(write_comm(b"/proc/self/comm", b"viaself").is_ok(), "write via /proc/self/comm");
     let n = read_comm(mine.bytes(), &mut b);
     check(&b[..n] == b"viaself\n", "no-newline write stores the bare name");
+    check(write_comm(b"/proc/thread-self/comm", b"viathread").is_ok(), "write via /proc/thread-self/comm");
+    let n = read_comm(mine.bytes(), &mut b);
+    check(&b[..n] == b"viathread\n", "thread-self/comm is this thread");
 
     // 4. prctl(PR_SET_NAME) shares the storage
     set_name_prctl(b"a-very-long-thread-name");
@@ -146,6 +149,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if child == 0 {
         let _ = l::setresgid(1000, 1000, 1000);
         let _ = l::setresuid(1000, 1000, 1000);
+        prctl(4, 1); // PR_SET_DUMPABLE 1: owner-owned /proc/self/*
         let parent = l::getppid();
         let pp = comm_path(parent);
         let mut code = 0;
@@ -166,6 +170,32 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     check(st & 0x7f == 0 && code == 0, "non-owner write is EACCES, owner write works");
     if code != 0 { sayln!("  (child failed at step {})", code); }
 
+    // a non-dumpable child (root-owned /proc/self/*): its own thread's comm opens without DAC (Linux
+    // proc_tid_comm_permission), /proc/<pid>/comm and /proc/self/comm stay plain DAC (EACCES)
+    let child = l::fork();
+    if child == 0 {
+        let _ = l::setresgid(1000, 1000, 1000);
+        let _ = l::setresuid(1000, 1000, 1000);
+        prctl(4, 0); // PR_SET_DUMPABLE 0
+        let tid = unsafe { syscall3(SYS_GETTID, 0, 0, 0) } as i32;
+        let mut tp = Buf::<64>::new();
+        let _ = write!(tp, "/proc/{}/task/{}/comm", l::getpid(), tid);
+        let mut code = 0;
+        if write_comm(tp.bytes(), b"ndtask\n").is_err() { code = 1; }
+        let mut rb = [0u8; 32];
+        let n = read_comm(tp.bytes(), &mut rb);
+        if &rb[..n] != b"ndtask\n" { code = 2; }
+        if write_comm(b"/proc/thread-self/comm", b"ndthr\n").is_err() { code = 3; }
+        if sys_open(b"/proc/self/comm", O_WRONLY) != Err(13) { code = 4; }
+        if sys_open(comm_path(l::getpid()).bytes(), O_WRONLY) != Err(13) { code = 5; }
+        l::exit(code);
+    }
+    let mut st = 0i32;
+    l::wait4(child, &mut st, 0, core::ptr::null_mut());
+    let code = (st >> 8) & 0xff;
+    check(st & 0x7f == 0 && code == 0, "non-dumpable: own task/<tid>/comm writable, /proc/<pid>/comm EACCES");
+    if code != 0 { sayln!("  (nondumpable child failed at step {})", code); }
+
     // root may rename another user's process
     let mut fds = [0i32; 2];
     l::pipe(fds.as_mut_ptr());
@@ -180,9 +210,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     }
     l::close(fds[0]);
     let kp = comm_path(kid);
-    check(write_comm(kp.bytes(), b"renamed\n").is_ok(), "root renames another user's process");
+    // Linux comm_write: the open passes DAC for root, the rename of another thread group is EINVAL.
+    check(write_comm(kp.bytes(), b"renamed\n") == Err(22), "root renaming another process is EINVAL");
     let n = read_comm(kp.bytes(), &mut b);
-    check(&b[..n] == b"renamed\n", "the rename is visible");
+    check(&b[..n] != b"renamed\n", "the foreign rename did not happen");
     l::close(fds[1]);
     l::wait4(kid, &mut st, 0, core::ptr::null_mut());
     check(sys_open(kp.bytes(), O_RDONLY).is_err(), "comm of an exited process is gone");
@@ -296,6 +327,8 @@ struct Stack([u8; 65536]);
 static mut STACKS: [Stack; NTHREADS] = [const { Stack([0; 65536]) }; NTHREADS];
 static TIDS: [AtomicU32; NTHREADS] = [const { AtomicU32::new(0) }; NTHREADS];
 static READY: AtomicU32 = AtomicU32::new(0);
+static TSELF_GO: AtomicU32 = AtomicU32::new(0);
+static TSELF_RES: AtomicU32 = AtomicU32::new(0);
 static STOP: AtomicU32 = AtomicU32::new(0);
 static BUSY_DONE: AtomicU32 = AtomicU32::new(0);
 
@@ -319,6 +352,11 @@ extern "C" fn thread_main(i: usize) -> ! {
     b[..THREAD_NAMES[i].len()].copy_from_slice(THREAD_NAMES[i]);
     prctl(15, b.as_ptr() as usize);
     READY.fetch_add(1, Ordering::SeqCst);
+    if i == 1 {
+        // a non-leader thread renames itself through /proc/thread-self/comm
+        while TSELF_GO.load(Ordering::SeqCst) == 0 { msleep(5); }
+        TSELF_RES.store(if write_comm(b"/proc/thread-self/comm", b"pst-tself\n").is_ok() { 1 } else { 2 }, Ordering::SeqCst);
+    }
     if i == NTHREADS - 1 {
         // ~400 ms of spinning: per-thread utime must show it.
         let t0 = mono_ms();
@@ -475,6 +513,21 @@ unsafe fn test_threads(me: i32) {
     let mut pd = Buf::<48>::new();
     let _ = write!(pd, "/proc/{}", me);
     check(dir_has(pd.bytes(), b"task"), "/proc/<pid>/ lists task");
+
+    // a non-leader thread writes thread-self/comm: its own name changes, the leader's and the others' do not
+    TSELF_GO.store(1, Ordering::SeqCst);
+    let t1 = mono_ms();
+    while TSELF_RES.load(Ordering::SeqCst) == 0 && mono_ms() - t1 < 3000 { msleep(5); }
+    check(TSELF_RES.load(Ordering::SeqCst) == 1, "non-leader thread writes /proc/thread-self/comm");
+    let mut t1p = Buf::<64>::new();
+    let _ = write!(t1p, "/proc/{}/task/{}/comm", me, tids[1]);
+    let k = read_file(t1p.bytes(), &mut b).unwrap_or(0);
+    check(&b[..k] == b"pst-tself\n", "thread-self/comm renamed that thread");
+    let k = read_file(comm_path(me).bytes(), &mut b).unwrap_or(0);
+    check(&b[..k] == b"pstest\n", "thread-self/comm write leaves the leader's name");
+    let t0p = comm_path(tids[0] as i32);
+    let k = read_file(t0p.bytes(), &mut b).unwrap_or(0);
+    check(&b[..k] == b"pst-w0\n", "thread-self/comm write leaves other threads' names");
 
     // writing a thread's comm through the task path
     let mut wp = Buf::<64>::new();

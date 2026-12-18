@@ -178,10 +178,11 @@ impl Serve {
                 let full = host.cstr(a(0));
                 let Pw { p, name, .. } = self.parent_walk(host, full, c, cx, true)?;
                 self.create_gate(host, c, cx, &p, &name)?;
+                let sq = self.inval_seq.load(SeqCst);
                 let e = self.fs.create(Ino(p.ino), &name, NewNode::Dir, a(1) as u32, cx);
                 self.drop_inode(p.ino);
                 let e = e?;
-                self.seed(host, p.ino, &name, &e);
+                self.seed_at(host, p.ino, &name, &e, sq + 1);
                 Ok(0)
             })(),
             VFS_MKNOD => (|| {
@@ -199,10 +200,11 @@ impl Serve {
                 };
                 // Device nodes need CAP_MKNOD (27); the whiteout 0:0 is exempt (Linux vfs_mknod).
                 if matches!(nn, NewNode::Chr(_) | NewNode::Blk(_)) && !self.noperm && c.caps >> 27 & 1 == 0 { return Err(Wr::E(EPERM)); }
+                let sq = self.inval_seq.load(SeqCst);
                 let e = self.fs.create(Ino(p.ino), &name, nn, a(1) as u32, cx);
                 self.drop_inode(p.ino);
                 let e = e?;
-                self.seed(host, p.ino, &name, &e);
+                self.seed_at(host, p.ino, &name, &e, sq + 1);
                 Ok(0)
             })(),
             VFS_SYMLINK => (|| {
@@ -212,10 +214,11 @@ impl Serve {
                 let Pw { p, name, trailing, .. } = self.parent_walk(host, full, c, cx, true)?;
                 if trailing { return Err(Wr::E(ENOENT)); }
                 self.create_gate(host, c, cx, &p, &name)?;
+                let sq = self.inval_seq.load(SeqCst);
                 let e = self.fs.create(Ino(p.ino), &name, NewNode::Symlink(target), 0o777, cx);
                 self.drop_inode(p.ino);
                 let e = e?;
-                self.seed(host, p.ino, &name, &e);
+                self.seed_at(host, p.ino, &name, &e, sq + 1);
                 Ok(0)
             })(),
             VFS_LINK => (|| {
@@ -233,11 +236,12 @@ impl Serve {
                 // permission checks the caller is taken to be allowed to open the source read-write.
                 let rw = self.noperm || (Self::may(c, &src.v, xattr::MAY_READ) && Self::may(c, &src.v, xattr::MAY_WRITE));
                 if xattr::hardlink_denied_c(&fm(&src.v), c, rw) { return Err(Wr::E(EPERM)); }
+                let sq = self.inval_seq.load(SeqCst);
                 let e = self.fs.link(Ino(src.ino), Ino(p.ino), &name, cx);
                 self.drop_inode(p.ino);
                 self.drop_inode(src.ino);
                 let e = e?;
-                self.seed(host, p.ino, &name, &e);
+                self.seed_at(host, p.ino, &name, &e, sq + 2);
                 if let Some((_, tp)) = &tmpf {
                     // The descriptor now names the file.
                     let nfull = normalize(nf);
@@ -266,9 +270,9 @@ impl Serve {
                 self.drop_inode(child.ino);
                 // The name is gone: leave a negative dentry (the next lookup of it, a create's own, needs no
                 // filesystem call), unless any other invalidation ran meanwhile (our three moved the counter by 3).
-                if r.is_ok() && self.inval_seq.load(SeqCst) == seq0 + 3 {
-                    self.dput(p.ino, &name, 0, true, Self::exp(host, self.neg_ttl()), ep);
-                }
+                // The check is made under the bucket lock (dput_if), so a create of the name that seeded between
+                // our check and our insert cannot be overwritten by the negative.
+                if r.is_ok() { self.dput_if(p.ino, &name, 0, true, Self::exp(host, self.neg_ttl()), ep, Some((seq0 + 3, host.now_ns(), true))); }
                 r?;
                 self.files_deleted(full);
                 Ok(0)
@@ -512,6 +516,7 @@ impl Serve {
             let Pw { p, name, trailing, .. } = self.parent_walk(host, full, c, cx, true)?;
             if trailing { return Err(Wr::E(EISDIR)); }
             self.dir_wx(c, &p)?;
+            let sq = self.inval_seq.load(SeqCst);
             let res = self.fs.create_open(Ino(p.ino), &name, a(2) as u32, flags as u32, cx);
             self.drop_inode(p.ino);
             let (e, h) = match res {
@@ -522,7 +527,7 @@ impl Serve {
                 }
                 x => x?,
             };
-            self.seed(host, p.ino, &name, &e);
+            self.seed_at(host, p.ino, &name, &e, sq + 1);
             let (fh, ofl) = match h {
                 Some(h) => h,
                 None => self.fs.open(e.ino, flags as u32 & !(O_CREAT as u32 | O_EXCL as u32), cx)?,

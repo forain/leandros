@@ -401,6 +401,17 @@ fn mmap_msync_remote(key: u64) -> isize {
     match hold { Some((port, fid)) => fscore::fast::fsync_file(port, fid, false), None => 0 }
 }
 
+/// msync(MS_ASYNC) of the shared mappings of cache key `key` on a REMOTE mount: start write-back through the held handle.
+fn mmap_msync_remote_async(key: u64) -> isize {
+    let hold = {
+        let tbl = MMAP_FILES.lock();
+        tbl.v.iter().flatten().find(|e| e.key == key && e.hold != 0).map(|e| (e.port, e.hold - 1))
+    };
+    // MS_ASYNC only starts write-back; a write error is not reported here (it stays for fsync/close).
+    if let Some((port, fid)) = hold { let _ = fscore::fast::flush_file(port, fid); }
+    0
+}
+
 /// mm file-key hook: inode-backed caps share pages through the page cache;
 /// per-open exec caps (the fallback) do not.
 fn exec_file_key(cap: usize) -> u64 {
@@ -440,6 +451,11 @@ fn exec_file_wfault_around(cap: usize) -> bool {
     fscore::fast::wfault_around(e.port)
 }
 
+/// True when a live mapping (or one being set up) still names a file of the mount on `port`.
+pub(crate) fn mmap_files_on_port(port: u32) -> bool {
+    MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port)
+}
+
 fn mmap_file_ref(cap: usize, inc: bool) {
     let i = cap - MMAP_CAP_BASE;
     if i >= MAX_MMAP_FILES { return; }
@@ -458,6 +474,7 @@ fn mmap_file_ref(cap: usize, inc: bool) {
                 if hold != 0 { MAP_HOLD_DROP.lock().push((port, hold - 1)); }
                 file_name_forget(cap);
                 mm::pagecache::key_put(key);
+                crate::fstype::kick_reap(); // the last mapping of a lazily unmounted mount may have gone; teardown sleeps, so it is deferred
                 return;
             }
         }
@@ -1822,6 +1839,16 @@ pub fn dispatch(
         sched::report_stack_overflow(current_pid(), number);
         sched::exit_group(-1);
     }
+    // kstack.trace=1: remember the deepest stack per syscall (off = one relaxed load).
+    if mm::kstack::trace_on() {
+        let probe = 0u64;
+        if let Some(d) = mm::kstack::trace_grew(&probe as *const u64 as usize) {
+            let pid = current_pid();
+            let mut comm = [0u8; 15];
+            sched::comm_of(pid, &mut comm);
+            mm::kstack::trace_record(d, number, pid, comm);
+        }
+    }
     if ((SYSCALL_TRACE_EINVAL && ret == -22) || (SYSCALL_TRACE_EACCES && ret == -13)) && current_pid() >= 3 {
         let _g = TRACE_LOCK.lock();
         #[cfg(target_arch = "aarch64")]
@@ -3031,15 +3058,15 @@ fn sys_mmap(addr: usize, len: usize, prot: usize,
     let mut r = sys_mmap_inner(addr, len, prot, flags, fd, off, &mut tr);
     if r > 0 && flags & 0x20 == 0 && fd != usize::MAX && len != 0
         && vfs::fd_on_noexec_mount(current_pid(), fd) {
-        with_current_address_space_mut(|as_| as_.mark_noexec_mount(r as usize, len));
+        // The new VMA is exactly [r, r+len): marking never needs a split, so this holds.
+        if with_current_address_space_mut(|as_| as_.mark_noexec_mount(r as usize, len)) != Some(true) { r = -12; }
     }
     // A MAP_SHARED mapping of a file that was not opened for writing can never become writable (Linux clears
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
     if r > 0 && flags & 0x20 == 0 && flags & 0x01 != 0 && fd != usize::MAX && len != 0
         && vfs::fd_flags(current_pid(), fd).map_or(false, |f| f & 3 == 0) {
-        with_current_address_space_mut(|as_| as_.mark_nomaywrite(r as usize, len));
+        if with_current_address_space_mut(|as_| as_.mark_nomaywrite(r as usize, len)) != Some(true) { r = -12; }
     }
-    let _ = &mut r;
     let dt = monotonic_ns().wrapping_sub(t0);
     if CHURN_STATS { churn_note(0, tr.kind, len, (flags as u32) | ((prot as u32) << 24), dt, 0); }
     // Every big file mapping, however fast: the per-mmap latency of the
@@ -3596,14 +3623,15 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     if mounted && flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && !acc_rdwr {
         return -13; // EACCES
     }
-    // A REMOTE file system (FUSE): a DIRECT_IO file cannot be shared-mapped (Linux: ENODEV, we do not negotiate
-    // FUSE_DIRECT_IO_ALLOW_MMAP) and a private map of one stays an eager copy (its reads bypass the cache).
+    // A REMOTE file system (FUSE): a DIRECT_IO file cannot be shared-mapped (Linux: ENODEV, unless the daemon negotiated
+    // FUSE_DIRECT_IO_ALLOW_MMAP, which sets DIO_MMAP) and a private map of one stays an eager copy (its reads bypass the cache).
     let mut remote_port = None;
     let mut remote_dio = false;
     if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
         if fscore::fast::remote(port) {
             remote_port = Some(port);
-            remote_dio = fscore::fast::open_flags(port, file_id as u64) & fscore::OpenFlags::DIRECT_IO != 0;
+            let of = fscore::fast::open_flags(port, file_id as u64);
+            remote_dio = of & fscore::OpenFlags::DIRECT_IO != 0 && of & fscore::OpenFlags::DIO_MMAP == 0;
             if remote_dio && flags & MAP_SHARED != 0 { return -19; } // ENODEV
         }
     }
@@ -3620,10 +3648,19 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
             // (an mprotect upgrade must land on the real key too). An error is returned, never an eager copy.
             let mut tgt: Option<(u32, fscore::SbId, u64)> = None;
             match fscore::fast::real_target(port, file_id as u64, shared_cached) {
-                Some(Ok(Some(fscore::stack::RealTarget::Ino { port: rp, ino }))) => match fscore::fast::sb_of(rp) {
-                    Some(sb) => { vfs::OVL_MAP_REDIRECT.fetch_add(1, core::sync::atomic::Ordering::Relaxed); tgt = Some((rp, sb, ino)); }
-                    None => return -19,
-                },
+                // The target must be an inode of the superblock the port is bound to NOW (ports are rebound after an umount)
+                // and of a layer port pinned by THIS overlay mount; otherwise ENODEV, never a foreign inode.
+                Some(Ok(Some(fscore::stack::RealTarget::Ino { port: rp, sb, ino }))) => {
+                    if fscore::fast::sb_of(rp) != Some(sb) || !ovl_layer_port_ok(port, rp) {
+                        vfs::OVL_MAP_FALLBACK.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        // Only a shared mapping must not fall back (its stores would land on the overlay key); a read-only or
+                        // private one maps the overlay file itself, as before the redirect existed.
+                        if shared_cached { return -19; }
+                    } else {
+                        vfs::OVL_MAP_REDIRECT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        tgt = Some((rp, sb, ino));
+                    }
+                }
                 Some(Ok(None)) => { vfs::OVL_MAP_FALLBACK.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
                 Some(Err(e)) => return e,
                 None => {}
@@ -3849,7 +3886,7 @@ fn sys_msync(addr: usize, len: usize, flags: usize) -> isize {
     for key in keys {
         let (port, _) = fscore::fast::port_ino_of_key(key);
         let r = if port != 0 && fscore::fast::remote(port) {
-            if flags & MS_SYNC != 0 { mmap_msync_remote(key) } else { 0 }
+            if flags & MS_SYNC != 0 { mmap_msync_remote(key) } else { mmap_msync_remote_async(key) }
         } else {
             f2fs_server::pcache_msync(key, flags & MS_SYNC != 0)
         };
@@ -3872,13 +3909,13 @@ fn sys_unmap_mem(virt: usize, size: usize) -> isize {
                     else if !r.lazy { 3 } else { 1 };
                 (kind, r.lazy_count as u64)
             }).unwrap_or((0, 0));
-            as_.unmap(virt, size);
-            k
-        }).unwrap_or((0, 0));
+            if !as_.unmap(virt, size) { return None; }
+            Some(k)
+        }).flatten().unwrap_or((0, 0));
         churn_note(1, kind, size, 0, monotonic_ns().wrapping_sub(t0), pres);
         return 0;
     }
-    unmap_chunked(virt, size);
+    if !unmap_chunked(virt, size) { return -12; }
     0
 }
 
@@ -3892,7 +3929,7 @@ const UNMAP_CHUNK_PAGES: usize = 2048;
 /// now nearly empty VMAs go in one short final `unmap`. A sibling thread
 /// touching the range between holds sees the same thing as touching it just
 /// before munmap began; nothing outside the range is affected.
-fn unmap_chunked(virt: usize, size: usize) { unmap_chunked_inner(virt, size, false); }
+fn unmap_chunked(virt: usize, size: usize) -> bool { unmap_chunked_inner(virt, size, false) }
 
 /// [`unmap_chunked`] for MAP_FIXED / MREMAP_FIXED destinations: the final hold
 /// leaves a PROT_NONE placeholder VMA instead of a hole, so a sibling thread's
@@ -3900,15 +3937,20 @@ fn unmap_chunked(virt: usize, size: usize) { unmap_chunked_inner(virt, size, fal
 /// `unmap_range` + map (which replaces the placeholder atomically). Every
 /// caller goes straight from here to that hold, and a failed map there leaves
 /// the range unmapped, as on Linux.
-fn unmap_chunked_reserve(virt: usize, size: usize) { unmap_chunked_inner(virt, size, true); }
+fn unmap_chunked_reserve(virt: usize, size: usize) { let _ = unmap_chunked_inner(virt, size, true); }
 
-fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
+fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) -> bool {
     let page = mm::buddy::PAGE_SIZE;
     let chunk = UNMAP_CHUNK_PAGES * page;
     // The caller's address-space root, noted inside the holds it already takes (no extra lock round).
     let mut root = 0usize;
     if size > chunk {
         let end = virt.saturating_add(size);
+        // The final unmap may need up to two VMA slots for its edge splits. Reserve them
+        // before the strip loop drops any page, so ENOMEM happens before any change.
+        if with_current_address_space_mut(|as_| as_.reserve_vma_slots(virt & !(page - 1), end)) == Some(false) {
+            return false;
+        }
         let mut at = virt & !(page - 1);
         while at < end {
             let n = (end - at).min(chunk);
@@ -3925,20 +3967,22 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
             at += n;
         }
     }
-    with_current_address_space_mut(|as_| {
+    let ok = with_current_address_space_mut(|as_| {
         root = as_.root();
         let t0 = sched::monotonic_ns();
-        as_.unmap(virt, size);
-        if reserve {
+        let ok = as_.unmap(virt, size);
+        if ok && reserve {
             let pf = PageFlags::PRESENT | PageFlags::USER;
             if as_.map_lazy(virt, size, pf, false) { as_.set_prot(virt, 0); }
         }
         sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
         if sched::prof::on() { sched::prof::asc(5, sched::monotonic_ns().wrapping_sub(t0)); sched::prof::asc(6, 1); }
-    });
+        ok
+    }).unwrap_or(true);
     let td = if sched::prof::on() { sched::monotonic_ns() } else { 0 };
     mm::vmm::drain_deferred_own(root);
     if td != 0 { sched::prof::asc(7, sched::monotonic_ns().wrapping_sub(td)); }
+    ok
 }
 
 /// mremap(2), Linux semantics.
@@ -4002,7 +4046,7 @@ fn sys_mremap(
 
     // Shrink: the tail goes, and without MREMAP_FIXED that is all.
     if new_len < old_len {
-        unmap_chunked(old_addr + new_len, old_len - new_len);
+        if !unmap_chunked(old_addr + new_len, old_len - new_len) { return -12; }
         if !fixed { return old_addr as isize; }
     }
     let cur_len = old_len.min(new_len);
@@ -6244,9 +6288,16 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
         && with_current_address_space_mut(|as_| as_.range_nomaywrite(addr, len)) == Some(true) {
         return -13; // EACCES
     }
+    // A split that cannot get a VMA slot (table full / heap exhausted) is ENOMEM,
+    // reported before the protection changes.
+    let a0 = addr & !(4096 - 1);
+    let e0 = a0.saturating_add((len + 4095) & !4095);
+    if with_current_address_space_mut(|as_| as_.reserve_vma_slots(a0, e0)) == Some(false) { return -12; }
     let ok = with_current_address_space_mut(|as_| as_.mprotect(addr, len, prot as u32));
     match ok {
         Some(true)  =>  0,
+        // A false return is EINVAL unless the slots it needed vanished since the check above (race): ENOMEM.
+        Some(false) if with_current_address_space_mut(|as_| as_.reserve_vma_slots(a0, e0)) == Some(false) => -12,
         Some(false) => -22, // EINVAL
         None        => -1,
     }
@@ -9501,7 +9552,7 @@ fn open_verify(fd1: isize, dirfd: usize, path_ptr: usize, flags: usize, mode: us
     let pid = current_pid();
     let tg = sched::tgid_of(pid);
     let fd2 = match resolve_at_path(dirfd, path_ptr) {
-        Ok(p) => match follow_magic_final(p) { Ok(p) => vfs_open_resolved(p.ptr(), flags, mode), Err(e) => e },
+        Ok(p) => match follow_magic_final_open(p) { Ok(p) => vfs_open_resolved(p.ptr(), flags, mode), Err(e) => e },
         Err(e) => e,
     };
     // The fast fd took the last slot: the general open fails EMFILE only because of it (no compare).
@@ -9547,7 +9598,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     let flags = uflags;
     let path = if flags & OPEN_O_NOFOLLOW == 0 {
-        match follow_magic_final(path) { Ok(p) => p, Err(e) => return e }
+        match follow_magic_final_open(path) { Ok(p) => p, Err(e) => return e }
     } else { path };
     vfs_open_resolved(path.ptr(), flags, mode)
 }
@@ -9692,7 +9743,14 @@ fn fd_dir_host_path(fd: usize) -> Option<Vec<u8>> {
 /// do on Linux: `open("/proc/self/exe")` opens the running binary,
 /// `stat("/proc/self/cwd")` the working directory. Anything else (including
 /// `/proc/<pid>/fd/N`, which the VFS reopens itself) is returned unchanged.
-fn follow_magic_final(kp: KPath) -> Result<KPath, isize> {
+fn follow_magic_final(kp: KPath) -> Result<KPath, isize> { follow_magic_final_x(kp, false) }
+
+/// `follow_magic_final` for an open: an fd link whose file lost its name reopens by handle
+/// (`/proc/self/fd/N` passed through to the VFS). Never for exec or path operations: those must
+/// apply the mount's noexec/nosuid flags, which a by-handle reopen cannot see.
+fn follow_magic_final_open(kp: KPath) -> Result<KPath, isize> { follow_magic_final_x(kp, true) }
+
+fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
     let b = kp.bytes();
     if let Some((pid, rest)) = proc_magic(b, b"exe") {
         if rest.is_empty() {
@@ -9755,13 +9813,31 @@ fn follow_magic_final(kp: KPath) -> Result<KPath, isize> {
                         let m1 = make_vfs_msg(vfs::VFS_FSTAT, &[fd as u64, a.as_mut_ptr() as u64]);
                         let m2 = make_vfs_msg(vfs::VFS_STAT, &[kp2.ptr() as u64, b2.as_mut_ptr() as u64]);
                         if vfs_reply_val(&vfs::handle(&m1, current_pid())) < 0 { return Err(-2); }
+                        // The dead name (unlinked or replaced) no longer reaches the file: the VFS reopens it by
+                        // handle (same inode, the caller's access checked against it) through /proc/self/fd/N.
+                        let by_handle = || if by_handle_ok { Ok(KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes())) } else { Err(-2) };
                         let r = vfs_reply_val(&vfs::handle(&m2, current_pid()));
+                        if r == -2 { return by_handle(); }
                         if r < 0 { return Err(r); }
-                        if vfs::read_stat_id(a.as_ptr() as usize) != vfs::read_stat_id(b2.as_ptr() as usize) { return Err(-2); }
+                        if vfs::read_stat_id(a.as_ptr() as usize) != vfs::read_stat_id(b2.as_ptr() as usize) { return by_handle(); }
                         return Ok(kp2);
                     }
                 }
-                if let Some(host) = fd_host_path(fd) { return Ok(KPath::raw(&host)); }
+                if let Some(host) = fd_host_path(fd) {
+                    // Unlinked or replaced: its dead path no longer names the file, the VFS reopens by handle.
+                    let hk = KPath::raw(&host);
+                    let (mut a, mut b2) = ([0u8; STAT_SIZE], [0u8; STAT_SIZE]);
+                    let m1 = make_vfs_msg(vfs::VFS_FSTAT, &[fd as u64, a.as_mut_ptr() as u64]);
+                    let m2 = make_vfs_msg(vfs::VFS_STAT, &[hk.ptr() as u64, b2.as_mut_ptr() as u64]);
+                    if vfs_reply_val(&vfs::handle(&m1, current_pid())) >= 0 {
+                        let r = vfs_reply_val(&vfs::handle(&m2, current_pid()));
+                        if r == -2 || (r >= 0 && vfs::read_stat_id(a.as_ptr() as usize) != vfs::read_stat_id(b2.as_ptr() as usize)) {
+                            if !by_handle_ok { return Err(-2); }
+                            return Ok(KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes()));
+                        }
+                    }
+                    return Ok(hk);
+                }
             } else if let Some(dir) = fd_dir_host_path(fd) {
                 // A directory descriptor on a non-mounted filesystem (tmpfs,
                 // RamFS): stat/chmod/bind below the magic link act on the
@@ -9857,7 +9933,7 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
     if resolve == 0 {
         let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
         let path = if flags & O_NOFOLLOW == 0 {
-            match follow_magic_final(path) { Ok(p) => p, Err(e) => return e }
+            match follow_magic_final_open(path) { Ok(p) => p, Err(e) => return e }
         } else { path };
         return vfs_open_resolved(path.ptr(), flags, mode as usize);
     }
@@ -9871,7 +9947,7 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
     }
     let kp = match KPath::from_ns(ns) { Ok(k) => k, Err(e) => return e };
     let kp = if follow_final {
-        match follow_magic_final(kp) { Ok(k) => k, Err(e) => return e }
+        match follow_magic_final_open(kp) { Ok(k) => k, Err(e) => return e }
     } else { kp };
     // Every symlink on the way was resolved above; a final one that appeared
     // since must not be followed behind the walk's back.
@@ -10615,7 +10691,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
 
 /// Mounted overlays: mount point -> ports of the layer mounts they pin, and the mount id of the credential
 /// registered for the generic (VFS path) layer adapter.
-static OVL_MOUNTS: spin::Mutex<Vec<(&'static str, Vec<u32>, u32)>> = spin::Mutex::new(Vec::new());
+static OVL_MOUNTS: spin::Mutex<Vec<(&'static str, u32, Vec<u32>, u32)>> = spin::Mutex::new(Vec::new());
 static OVL_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x100);
 
 /// Lexically normalise an absolute path (`.`, `..`, `//`).
@@ -10677,8 +10753,8 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
                     let pid = adc.pid();
                     match vfs::vfs_get_node_kind(pid, fh.0 as usize - 1) {
                         Some(vfs::VnodeKind::MountedFile { port, file_id }) if !fscore::fast::remote(port) => {
-                            let (_, ino) = fscore::fast::ino_of(port, file_id as u64)?;
-                            Some(fscore::stack::RealTarget::Ino { port, ino })
+                            let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
+                            Some(fscore::stack::RealTarget::Ino { port, sb, ino })
                         }
                         _ => None,
                     }
@@ -10725,7 +10801,8 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
         let notify: fscore::stack::NotifyFn = alloc::sync::Arc::new(move |i, n| match n { Some(n) => sv3.inval_entry(i, n), None => sv3.drop_inode(i) });
         // A FUSE layer (remote) keeps its own mapping handle: no redirect.
         let real: Option<fscore::stack::RealFn> = if fscore::fast::remote(port) { None } else {
-            Some(alloc::sync::Arc::new(move |i, _fh| Some(fscore::stack::RealTarget::Ino { port, ino: i.0 })))
+            let sv4 = sv.clone();
+            Some(alloc::sync::Arc::new(move |i, _fh| sv4.sb_id().map(|s| fscore::stack::RealTarget::Ino { port, sb: fscore::SbId(s), ino: i.0 })))
         };
         return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify), real }, bp));
     }
@@ -10808,7 +10885,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
                 }
             }));
             for p in &ports { fscore::stack::pin_port(*p); }
-            OVL_MOUNTS.lock().push((mp, ports, mid));
+            OVL_MOUNTS.lock().push((mp, port, ports, mid));
             vfs::set_mount_nosuid(mp, c.flags & MS_NOSUID_BIT != 0);
             0
         }
@@ -10837,8 +10914,12 @@ fn ovl_stage_drop(t: u64) { OVL_STAGE.lock().retain(|e| e.0 != t); }
 pub(crate) fn ovl_stage_info(t: u64, out: &mut kmod_fs::abi::KOvlStage) -> i32 {
     let g = OVL_STAGE.lock();
     let Some((_, st)) = g.iter().find(|e| e.0 == t) else { return -2 };
-    *out = kmod_fs::abi::KOvlStage { size: core::mem::size_of::<kmod_fs::abi::KOvlStage>() as u32, nlayers: st.layers.len() as u32,
+    let full = kmod_fs::abi::KOvlStage { size: core::mem::size_of::<kmod_fs::abi::KOvlStage>() as u32, nlayers: st.layers.len() as u32,
         has_upper: st.has_upper as u32, has_work: st.work.is_some() as u32, userxattr: st.userxattr as u32, want_ro: st.want_ro as u32, cx: st.cx };
+    // Size handshake: write only what the module's struct holds (`size` 0 = the v4 layout, which is the whole struct today).
+    let n = (out.size as usize).min(core::mem::size_of::<kmod_fs::abi::KOvlStage>());
+    let n = if n == 0 { core::mem::size_of::<kmod_fs::abi::KOvlStage>() } else { n };
+    unsafe { core::ptr::copy_nonoverlapping(&full as *const _ as *const u8, out as *mut _ as *mut u8, n); }
     0
 }
 
@@ -10858,6 +10939,7 @@ pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) 
     } else { (&kmod_fs::shim::OPS as *const kmod_fs::abi::KFsOps, 0) };
     let root = l.root.0;
     let port = l.port;
+    let l_real = l.real.is_some();
     let ctx = Box::into_raw(Box::new(l)) as usize;
     extern "C" fn rd(ctx: usize, ino: u64, off: u64, dst: *mut u8, len: usize) -> i64 {
         let l = unsafe { &*(ctx as *const fscore::stack::Layer) };
@@ -10870,9 +10952,36 @@ pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) 
         }
     }
     extern "C" fn rel(ctx: usize) { drop(unsafe { alloc::boxed::Box::from_raw(ctx as *mut fscore::stack::Layer) }); }
-    *out = kmod_fs::abi::KLayer { size: core::mem::size_of::<kmod_fs::abi::KLayer>() as u32, port, ops, sb, fs_id, root, ctx,
-        read: Some(rd), notify: Some(nt), release: Some(rel) };
+    extern "C" fn rl(ctx: usize, ino: u64, fh: u64, out: *mut kmod_fs::abi::KRealTarget) -> i32 {
+        let l = unsafe { &*(ctx as *const fscore::stack::Layer) };
+        match l.real.as_ref().and_then(|f| f(fscore::Ino(ino), fscore::Fh(fh))) {
+            Some(fscore::stack::RealTarget::Ino { port, sb, ino }) => {
+                // Size handshake: write only the caller's declared size.
+                let full = kmod_fs::abi::KRealTarget { size: 0, kind: kmod_fs::abi::KRT_INO, port, sb: sb.0, ino };
+                let n = unsafe { (*out).size } as usize;
+                let n = if n == 0 { core::mem::size_of::<kmod_fs::abi::KRealTarget>() } else { n.min(core::mem::size_of::<kmod_fs::abi::KRealTarget>()) };
+                let mut full = full; full.size = n as u32;
+                unsafe { core::ptr::copy_nonoverlapping(&full as *const _ as *const u8, out as *mut u8, n); }
+                0
+            }
+            None => 1,
+        }
+    }
+    let real = l_real.then_some(rl as extern "C" fn(usize, u64, u64, *mut kmod_fs::abi::KRealTarget) -> i32);
+    let full = kmod_fs::abi::KLayer { size: core::mem::size_of::<kmod_fs::abi::KLayer>() as u32, port, ops, sb, fs_id, root, ctx,
+        read: Some(rd), notify: Some(nt), release: Some(rel), real };
+    // Size handshake: the kernel never writes more than the module's declared size (`size` 0 = the v4 length, up to `real`).
+    let v4 = core::mem::offset_of!(kmod_fs::abi::KLayer, real);
+    let n = match out.size as usize { 0 => v4, s => s.min(core::mem::size_of::<kmod_fs::abi::KLayer>()) };
+    let mut full = full;
+    full.size = n as u32;
+    unsafe { core::ptr::copy_nonoverlapping(&full as *const _ as *const u8, out as *mut _ as *mut u8, n); }
     0
+}
+
+/// `rp` is a pinned layer port of the overlay mount served on `ovl_port`.
+fn ovl_layer_port_ok(ovl_port: u32, rp: u32) -> bool {
+    OVL_MOUNTS.lock().iter().any(|m| m.1 == ovl_port && m.2.contains(&rp))
 }
 
 pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
@@ -10880,7 +10989,7 @@ pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
     let i = OVL_MOUNTS.lock().iter().position(|m| m.0 == t)?;
     let r = crate::fstype::umount_serve(target, flags)?;
     if r == 0 {
-        let (_, ports, mid) = OVL_MOUNTS.lock().remove(i);
+        let (_, _, ports, mid) = OVL_MOUNTS.lock().remove(i);
         for p in ports { fscore::stack::unpin_port(p); }
         vfs::ovl::unregister(mid);
     }
@@ -11646,7 +11755,11 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
             if local == 1 && (memfs_server::sb_busy(sb) || sched::any_cwd_under(target.ns_bytes())) { return -16; }
         }
     }
-    match vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0) { Ok(()) => 0, Err(e) => e as isize }
+    match vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0) {
+        Ok(()) => 0,
+        Err(e) if e as isize == -22 && flags & UMOUNT_NOFOLLOW == 0 && mns == sched::current_mntns() => follow_exists(&target).err().unwrap_or(-22),
+        Err(e) => e as isize,
+    }
 }
 
 /// mount(2) of a FUSE filesystem: `data` names the daemon's /dev/fuse fd.
@@ -11710,7 +11823,9 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     crate::fstype::for_each(&mut |d| {
         if r.is_none() { if let Some(u) = d.umount { r = u(target_str, umount_flags); } }
     });
-    r.unwrap_or(-22) // EINVAL: nothing mounted there
+    // EINVAL: nothing mounted there -- unless the name does not exist at all (ENOENT, a dangling link).
+    // Only asked on this failure path: a stat of a live mount point could call into its own server.
+    r.unwrap_or_else(|| if umount_flags & 8 == 0 { follow_exists(&target_path).err().unwrap_or(-22) } else { -22 })
 }
 
 pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isize> {
@@ -13507,12 +13622,23 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
 ///
 /// The path is now resolved against the cwd like every other path syscall and
 /// handed to the VFS, which forwards it to the owning mount server.
+/// stat(2) of an already-resolved path, for the callers whose VFS handler answers for a missing name
+/// (statfs, umount): ENOENT / ENOTDIR / ELOOP are the caller's error, anything else is not ours to judge.
+fn follow_exists(p: &KPath) -> Result<(), isize> {
+    let mut st = [0u8; STAT_SIZE];
+    let m = make_vfs_msg(vfs::VFS_STAT, &[p.ptr() as u64, st.as_mut_ptr() as u64]);
+    match vfs_reply_val(&vfs::handle(&m, current_pid())) { e @ (-2 | -20 | -40) => Err(e), _ => Ok(()) }
+}
+
 fn sys_statfs(path_ptr: usize, buf_ptr: usize) -> isize {
     if !validate_user_buf(buf_ptr, vfs::STATFS_SIZE) { return -14; }
     let path = match resolve_user_path(path_ptr) {
         Ok(p)  => p,
         Err(e) => return e,
     };
+    // Only a name the component walk touched (`link/`, `link/..`) can resolve to nothing; a plain
+    // path is left to the VFS (whose statfs answers for a dangling final link).
+    if copy_user_path(path_ptr).map_or(false, |r| path_needs_walk(&r).0) { if let Err(e) = follow_exists(&path) { return e; } }
     prefault_user(buf_ptr, vfs::STATFS_SIZE);
     let msg = make_vfs_msg(vfs::VFS_STATFS, &[path.ptr() as u64, buf_ptr as u64]);
     vfs_reply_val(&vfs::handle(&msg, current_pid()))

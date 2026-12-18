@@ -41,7 +41,7 @@
 //! taker holds with interrupts masked.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use spin::Mutex;
+use sched::ksync::KSpinLock as Mutex;
 
 use crate::defkeymap::{DEFAULT_ACCENTS, DEFAULT_FUNC, DEFAULT_KEYMAP};
 

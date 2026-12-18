@@ -454,14 +454,6 @@ const F_SEAL_FUTURE_WRITE: u32 = 0x0010;
 const F_SEAL_EXEC:   u32   = 0x0020;
 const F_SEAL_KNOWN:  u32   = 0x003f;
 
-/// Allocate one zeroed 4 KiB buddy frame for a VMO. Zeroing touches HHDM
-/// (kernel) memory only, never user memory.
-fn vmo_alloc_zeroed_frame() -> Option<usize> {
-    let phys = mm::buddy::alloc(0)?;
-    unsafe { (mm::phys_to_virt(phys) as *mut u8).write_bytes(0, 4096); }
-    Some(phys)
-}
-
 /// Frames currently owned by non-borrowed tmpfs VMOs (see the accounting note
 /// above `TmpVmo`).
 static TMP_PAGES_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -484,7 +476,9 @@ fn tmp_page_alloc(check_budget: bool) -> Result<usize, i64> {
     if check_budget && TMP_PAGES_USED.load(Ordering::Relaxed) >= tmpfs_budget_pages() {
         return Err(-28); // ENOSPC
     }
-    let phys = vmo_alloc_zeroed_frame().ok_or(-12i64)?; // ENOMEM
+    // Userspace-driven pages stop at the reserve (ENOMEM); kernel snapshots may dip into it.
+    let phys = if check_budget { mm::buddy::alloc_user(0) } else { mm::buddy::alloc(0) }.ok_or(-12i64)?; // ENOMEM
+    unsafe { (mm::phys_to_virt(phys) as *mut u8).write_bytes(0, 4096); }
     TMP_PAGES_USED.fetch_add(1, Ordering::Relaxed);
     Ok(phys)
 }
@@ -2411,17 +2405,43 @@ fn proc_pid_fd_number(path: &[u8]) -> Option<(u32, usize)> {
 /// open. Kinds with no such identity to reopen (a file on a mounted
 /// filesystem, a pipe, a device) stay ENOENT as before; a socket alias is
 /// ENXIO, as on Linux.
-fn reopen_fd_kind(pid: u32, fd: usize, flags: u32) -> Result<VnodeKind, i32> {
-    reopen_fd_kind_of(pid, pid, fd, flags)
+fn reopen_fd_kind(pid: u32, fd: usize, flags: u32, rm: &mut ReopenMnt) -> Result<VnodeKind, i32> {
+    reopen_fd_kind_of(pid, pid, fd, flags, rm)
 }
 
 /// As `reopen_fd_kind`, but fd `fd` is looked up in `target`'s table (the
 /// owner's fd table, per process) while `pid` is the opener whose
 /// credentials are checked.
-fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32) -> Result<VnodeKind, i32> {
+/// The mount tag a successful reopen hands to the new descriptor: (mount ns, mount id, mount flags).
+/// Carried per request through `handle_open_m`'s out-parameter; `dispatch_inner` applies it once the fd is installed.
+type ReopenMnt = Option<(u16, u32, u8)>;
+
+fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut ReopenMnt) -> Result<VnodeKind, i32> {
+    *rm = None;
+    let r = reopen_fd_kind_of_inner(pid, target, fd, flags);
+    // The reopened description keeps the mount of the descriptor it came from: ro/noexec/nosuid still apply to it.
+    if matches!(r, Ok(VnodeKind::TmpFile { .. }) | Ok(VnodeKind::MountedFile { .. })) {
+        if let (Some((ns, mid)), Some(mfl)) = (fd_mnt(target, fd), fd_mnt_flags(target, fd)) {
+            *rm = Some((ns, mid, mfl));
+        }
+    }
+    r
+}
+
+fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Result<VnodeKind, i32> {
     let kind = match vfs_get_node_kind(target, fd) { Some(k) => k, None => return Err(-2) };
+    // Linux: open(O_CREAT|O_EXCL) of an existing name (a magic link is one) is EEXIST.
+    if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) && matches!(kind, VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }) { return Err(-17); }
+    // The descriptor keeps its mount: a write or truncating reopen through a read-only mount (bind, alias,
+    // namespace remount) is EROFS, as for a path open through that mount.
+    if matches!(kind, VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. })
+        && (flags & 0x3 != 0 || flags & O_TRUNC != 0) && fd_mnt_ro(target, fd) { return Err(-30); }
     match kind {
-        VnodeKind::TmpFile { idx, .. } => reopen_tmp_idx(pid, idx, flags),
+        VnodeKind::TmpFile { idx, .. } => {
+            // The target may have closed `fd` since we looked (slot reuse): never truncate another file.
+            if !matches!(vfs_get_node_kind(target, fd), Some(VnodeKind::TmpFile { idx: i2, .. }) if i2 == idx) { return Err(-2); }
+            reopen_tmp_idx(pid, idx, flags)
+        }
         VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom => Ok(kind),
         // A pipe: a new description on the same pipe, whose end follows the
         // access mode asked for (O_RDONLY reads, O_WRONLY writes) whichever
@@ -2435,7 +2455,26 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32) -> Result<Vno
         // A file on a mounted filesystem: reopen by the path the owning
         // server reports for it, through the ordinary forwarded open, so the
         // new description has a fresh offset and the new flags.
-        VnodeKind::MountedFile { port, .. } => {
+        VnodeKind::MountedFile { port, file_id } => {
+            // A served mount reopens the inode by handle: an unlinked file has no path to walk, and the access
+            // check is the inode's for the new mode (Linux re-runs may_open), not the descriptor's.
+            if let Some(sv) = fscore::serve::get(port) {
+                // O_TRUNC runs only after the check that `fd` still names this file (see below).
+                if let Some(v) = sv.reopen_fid(&FSCORE_HOST, file_id as u64, (flags & !O_TRUNC) as u64, pid) {
+                    if v < 0 { return Err(v as i32); }
+                    // The target may have closed `fd` (and the slot been reused) while we reopened: the new open must
+                    // still be of the file `fd` named when we looked.
+                    if !matches!(vfs_get_node_kind(target, fd), Some(VnodeKind::MountedFile { port: p2, file_id: f2 }) if p2 == port && f2 == file_id) {
+                        sv.close(v as u64);
+                        return Err(-2);
+                    }
+                    if flags & O_TRUNC != 0 && flags & 0x3 != 0 {
+                        let t = sv.truncate_fid(&FSCORE_HOST, v as u64, pid);
+                        if t < 0 { sv.close(v as u64); return Err(t as i32); }
+                    }
+                    return Ok(VnodeKind::MountedFile { port, file_id: v as u32 });
+                }
+            }
             let mut buf = [0u8; 512];
             let r = reply_val(&handle_fd_path(target, fd, buf.as_mut_ptr() as usize, buf.len() - 1));
             if r <= 0 { return Err(-2); }
@@ -2460,13 +2499,27 @@ fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
     let want_read = accmode != O_WRONLY;
     let want_write = accmode == O_WRONLY || accmode == O_RDWR;
     let cred = cred_of(pid);
-    let tmp = TMP_FILES.lock();
+    let mut tmp = TMP_FILES.lock();
     let (e, xa) = (&tmp[idx], tmp.xattr(idx));
     if !e.in_use() || e.is_dir { return Err(-2); }
     let meta = tmp_meta(e);
     let acl = xattr::find(&xa[..], xattr::IDX_ACL_ACCESS, b"");
     if !xattr::access_check(&meta, &cred, acl, want_read, want_write, false) {
         return Err(-13); // EACCES
+    }
+    // O_TRUNC of the reopened inode (a write open, as on a path open).
+    if flags & O_TRUNC != 0 && want_write && !tmp[idx].is_link {
+        tmp_kill_setid(&mut tmp, idx, &cred);
+        if tmp[idx].len != 0 {
+            let mut vmos = TMP_VMOS.lock();
+            let zap = vmos[idx].as_ref().filter(|v| v.id != 0).map(|v| v.id);
+            let r = tmp_set_size(&mut tmp, &mut vmos[..], idx, 0);
+            drop(vmos);
+            if r != 0 { return Err(r as i32); }
+            tmp_touch_mtime(&mut tmp[idx]);
+            drop(tmp);
+            if let Some(id) = zap { sched::zap_backing_all(0, id, 0, u64::MAX); }
+        }
     }
     Ok(VnodeKind::TmpFile { idx, pos: 0, writable: want_write, ofd: 0 })
 }
@@ -2813,12 +2866,10 @@ fn proc_synth_owned(path: &[u8]) -> bool {
         && path.strip_prefix(b"/proc").map_or(false, |rem| rem.len() > 1 && proc_claim(rem))
 }
 
-/// An `open` of `path` that skips the VFS intercept chain and reaches the synth mount. Not yet: a write open of `comm` (the
-/// intercept's owner-or-CAP_DAC_OVERRIDE rule ignores `dumpable`; the synth node's owner is the dump owner, as Linux's, and pstest
-/// has a setresuid'd child rename itself) and the `thread-self/...` spellings (the strict-links resolver re-walks them textually).
-fn proc_open_on_synth(path: &[u8], flags: u32) -> bool {
-    proc_synth_owned(path) && !(flags & 3 != 0 && path.ends_with(b"/comm")) && !path.starts_with(b"/proc/thread-self/")
-}
+/// An `open` of `path` that skips the VFS intercept chain and reaches the synth mount (write opens of `comm` and the
+/// `thread-self/...` spellings included: the node owner is the dump owner and the strict-links resolver accepts the synth
+/// `<tgid>/task/<tid>` link text).
+fn proc_open_on_synth(path: &[u8], _flags: u32) -> bool { proc_synth_owned(path) }
 
 /// Which remainders (`/name`, relative to `/proc`) the synth mount claims: the root, `/sys/**`, the global names, `self` and
 /// `thread-self` (links the Serve walk follows), `<pid>[/task/<tid>]/<moved file>` of a live process and
@@ -2836,6 +2887,7 @@ pub fn proc_claim(rem: &[u8]) -> bool {
     let r = r.strip_suffix(b"/").unwrap_or(r);
     if r.first().map_or(false, |c| c.is_ascii_digit()) { return proc_pid_file_claim(rem); }
     if r == b"self" || r == b"thread-self" || PROC_SYNTH_NAMES.contains(&r) { return true; }
+    if let Some(f) = r.strip_prefix(b"thread-self/") { return proc_moved_file(f); }
     match r.strip_prefix(b"self/") { Some(f) => proc_moved_file(f) || (pid_dirs_on_synth() && proc_moved_dir(f, None)), None => false }
 }
 
@@ -3177,10 +3229,27 @@ pub fn proc_pid_owner(vname: &[u8], tname: Option<&[u8]>) -> (u32, u32) {
     proc_family_tid(vname, tname).map_or((0, 0), sched::cred::proc_dump_owner)
 }
 
-/// Write to `/proc/<vname>[/task/<tname>]/comm` by `reader`: the owner or CAP_DAC_OVERRIDE; sets the thread's name. Errno (negative) on failure.
+/// Open gate of `/proc/<vname>/task/<tname>/comm` for a write open by `caller` (Linux `proc_tid_comm_permission`): a caller in the
+/// same thread group as the thread may open it with any mask, bypassing DAC (even when non-dumpable and root-owned); anyone else
+/// gets plain DAC against the dump owner (mode 0644: the owner or CAP_DAC_OVERRIDE may write).
+pub fn proc_comm_open_gate(vname: &[u8], tname: &[u8], caller: u32) -> Result<(), i32> {
+    let tid = proc_family_tid(vname, Some(tname)).ok_or(-2)?;
+    if sched::tgid_of(caller) == sched::tgid_of(tid) { return Ok(()); }
+    let (owner, _) = sched::cred::proc_dump_owner(tid);
+    if sched::fsuid_of(caller) == owner || sched::caps::host_capable_of(caller, sched::caps::CAP_DAC_OVERRIDE) { Ok(()) } else { Err(-13) }
+}
+
+/// Write to `/proc/<vname>[/task/<tname>]/comm` by `reader`: the open already passed the DAC gate (see [`proc_comm_open_gate`]); only
+/// the caller's own thread group may rename, EINVAL for any other process (root included). Sets the thread's name. Errno (negative) on failure.
 pub fn proc_comm_store(vname: &[u8], tname: Option<&[u8]>, data: &[u8], reader: u32) -> Result<usize, i32> {
     let Some(tid) = proc_family_tid(vname, tname) else { return Err(-3) };
-    if !sched::caps::host_capable_of(reader, sched::caps::CAP_DAC_OVERRIDE) && sched::euid_of(reader) != sched::euid_of(tid) { return Err(-13); }
+    // Linux `comm_write`: open is plain DAC against the dump owner (done by the synth node); the rename itself is only
+    // for the caller's own thread group, EINVAL for any other process (root included).
+    if sched::tgid_of(reader) != sched::tgid_of(tid) {
+        // The synth open admits a userns-root (kuid 0 without host caps); the DAC answer comes before the group check.
+        if !sched::caps::host_capable_of(reader, sched::caps::CAP_DAC_OVERRIDE) && sched::euid_of(reader) != sched::euid_of(tid) { return Err(-13); }
+        return Err(-22);
+    }
     let n = data.len().min(15);
     let mut l = n;
     if l > 0 && data[l - 1] == b'\n' { l -= 1; }
@@ -3415,10 +3484,16 @@ pub fn list_mounts() -> alloc::vec::Vec<MountEntry> {
 }
 
 /// Unregister a mounted filesystem at `prefix` (e.g. "/mnt").
-pub fn unregister_mount(prefix: &str) -> bool {
+pub fn unregister_mount(prefix: &str) -> bool { unregister_mount_impl(prefix, true) }
+
+/// Like `unregister_mount`, but leaves the fast-path table alone: the lazily unmounted (MNT_DETACH) mount's open files
+/// and mappings keep their fast path (no window where a close is dropped) until its final teardown detaches it.
+pub fn unregister_mount_keep_fast(prefix: &str) -> bool { unregister_mount_impl(prefix, false) }
+
+fn unregister_mount_impl(prefix: &str, detach_fast: bool) -> bool {
     let mut m = MOUNTS.lock();
     if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) {
-        fscore::fast::detach(slot.port);
+        if detach_fast { fscore::fast::detach(slot.port); }
         reg().remove(slot.prefix.as_bytes(), slot.port);
         *slot = MountEntry::empty();
         fuse_pc_clear();
@@ -5226,6 +5301,7 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/kernel/threads-max", data: b"32768\n" },
     RamEntry { path: b"/proc/sys/fs/mount-max", data: b"100000\n" },
     RamEntry { path: b"/proc/sys/vm/overcommit_memory", data: b"0\n" },
+    RamEntry { path: b"/proc/sys/vm/max_map_count", data: b"65530\n" },
     // Id the kernel shows for an unmapped uid/gid (ns::OVERFLOW_ID), and the
     // user-namespace limit (ns::NS_MAX - 1 usable). Read-only.
     RamEntry { path: b"/proc/sys/kernel/overflowuid", data: b"65534\n" },
@@ -6296,7 +6372,8 @@ fn dispatch_inner(msg: &Message, caller_pid: u32) -> Message {
             // Remember the mount a mount-namespace task opened through, so a
             // later fchmod/fchown/futimens can answer EROFS on a read-only one.
             let cx = mnt::callctx_get(sched::current_pid(), arg(msg,0) as usize);
-            let r = handle_open(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32);
+            let mut rm: ReopenMnt = None;
+            let r = handle_open_m(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32, &mut rm);
             if let Some(cx) = cx {
                 let fd = reply_val(&r);
                 if fd >= 0 {
@@ -6307,6 +6384,11 @@ fn dispatch_inner(msg: &Message, caller_pid: u32) -> Message {
                                   fd_note_mnt(caller_pid, fd as usize, n, cx.mnt_id, mnt::flags_of(n, cx.mnt_id)) }
                     }
                 }
+            }
+            // A reopen through /proc/<pid>/fd/N keeps the mount of the descriptor it reopened.
+            if let Some((ns, mid, mfl)) = rm {
+                let fd = reply_val(&r);
+                if fd >= 0 { fd_note_mnt(caller_pid, fd as usize, ns, mid, mfl); }
             }
             r
         }
@@ -10715,6 +10797,10 @@ fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, fla
 }
 
 fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
+    handle_open_m(pid, path_ptr, flags, mode, &mut None)
+}
+
+fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut ReopenMnt) -> Message {
     let (pbuf, plen) = match read_cstr_raw(path_ptr) {
         Some(r) => r,
         None    => return err_reply(-14),
@@ -11041,7 +11127,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             // Firefox makes the read-only half of every shared-memory region
             // this way (a memfd reopened O_RDONLY); with ENOENT it fell back
             // to /dev/shm files whose handles its IPC then lost.
-            match reopen_fd_kind(pid, n, flags) {
+            match reopen_fd_kind(pid, n, flags, rm) {
                 Ok(k) => k,
                 Err(e) => return err_reply(e),
             }
@@ -11052,7 +11138,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             if sched::tgid_of(tpid) != sched::tgid_of(pid) && !proc_environ_allowed(pid, tpid) {
                 return err_reply(-13);
             }
-            match reopen_fd_kind_of(pid, tpid, n, flags) {
+            match reopen_fd_kind_of(pid, tpid, n, flags, rm) {
                 Ok(k) => k,
                 Err(e) => return err_reply(e),
             }

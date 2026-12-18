@@ -9,9 +9,9 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use fscore::stack::{Layer, NotifyFn, ReadFn};
+use fscore::stack::{Layer, NotifyFn, ReadFn, RealFn, RealTarget};
 use fscore::*;
-use kmod_fs::abi::{sys_fsk, KLayer, KOvlStage, KSb};
+use kmod_fs::abi::{sys_fsk, KLayer, KOvlStage, KRealTarget, KSb, KRT_INO};
 use kmod_fs::{shim, ModFs};
 use kmod_rt::{kerr, kinfo};
 
@@ -26,6 +26,7 @@ impl Drop for Ctx { fn drop(&mut self) { (self.1)(self.0); } }
 
 fn import(token: u64, idx: u32, seen: &mut Vec<(usize, Arc<dyn Fs>)>) -> R<Layer> {
     let mut k: KLayer = unsafe { core::mem::zeroed() };
+    k.size = core::mem::size_of::<KLayer>() as u32;
     let r = unsafe { sys_fsk::kapi_ovl_stage_layer(token, idx, &mut k) };
     if r != 0 { return Err(Errno(-r)); }
     let rel = k.release.ok_or(EIO)?;
@@ -43,12 +44,22 @@ fn import(token: u64, idx: u32, seen: &mut Vec<(usize, Arc<dyn Fs>)>) -> R<Layer
         let r = rd(c1.0, i.0, off, dst, len);
         if r < 0 { Err(Errno(-r as i32)) } else { Ok(r as usize) }
     });
+    let c3 = ctx.clone();
     let c2 = ctx;
     let notify: NotifyFn = Arc::new(move |i, n| match n {
         Some(n) => nt(c2.0, i, n.as_ptr(), n.len(), 1),
         None => nt(c2.0, i, core::ptr::null(), 0, 0),
     });
-    Ok(Layer { fs, root: Ino(k.root), read: Some(read), port: k.port, notify: Some(notify), real: None })
+    // `real` exists only when the kernel's KLayer reaches it (size handshake) and offers it for this layer.
+    let has_real = k.size as usize >= core::mem::offset_of!(KLayer, real) + core::mem::size_of::<usize>();
+    let real: Option<RealFn> = match k.real {
+        Some(rl) if has_real => Some(Arc::new(move |i, fh| {
+            let mut t = KRealTarget { size: core::mem::size_of::<KRealTarget>() as u32, ..Default::default() };
+            (rl(c3.0, i.0, fh.0, &mut t) == 0 && t.kind == KRT_INO).then(|| RealTarget::Ino { port: t.port, sb: SbId(t.sb), ino: t.ino })
+        })),
+        _ => None,
+    };
+    Ok(Layer { fs, root: Ino(k.root), read: Some(read), port: k.port, notify: Some(notify), real })
 }
 
 impl FsType for OvlType {
@@ -58,6 +69,7 @@ impl FsType for OvlType {
     fn get_tree(&self, ctx: &FsContext) -> R<Arc<dyn Fs>> {
         let token: u64 = ctx.params.iter().find(|(k, _)| k == "ovl.stage").and_then(|(_, v)| v.as_deref()).and_then(|v| v.parse().ok()).ok_or(EINVAL)?;
         let mut st: KOvlStage = unsafe { core::mem::zeroed() };
+        st.size = core::mem::size_of::<KOvlStage>() as u32;
         let r = unsafe { sys_fsk::kapi_ovl_stage_info(token, &mut st) };
         if r != 0 { return Err(Errno(-r)); }
         let mut seen = Vec::new();

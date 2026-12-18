@@ -249,8 +249,12 @@ impl FuseFs {
 
     /// Cached read of an open regular file; `None` = not cacheable here (DIRECT_IO, no key, ...).
     pub(super) fn cached_read(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> Option<R<usize>> {
+        self.cached_read_x(ino, fh, off, dst, len, cx, false)
+    }
+    /// `fault`: the read is a mapping's page fault, which fills the page cache even for a DIRECT_IO file.
+    pub(super) fn cached_read_x(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx, fault: bool) -> Option<R<usize>> {
         let hd = self.hd_of(ino, fh)?;
-        if hd.dir || hd.oflags & 1 != 0 { return None; }
+        if hd.dir || (hd.oflags & 1 != 0 && !fault) { return None; }
         if self.st.lock().nodes.get(&ino.0).map(|n| n.kind) != Some(S_IFREG) { return None; }
         let size = match self.cur_size(ino) { Ok(s) => s, Err(e) => return Some(Err(e)) };
         let r = self.with_fm(ino, fh, Self::cr(cx), WritePolicy::Through, |fm, key| {

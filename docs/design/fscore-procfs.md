@@ -157,9 +157,10 @@ Design: `~/code/leandros-artifacts/orch/designs/procsyn7.md` (procsyn7..9). Base
   this lane only the global names did; `/proc/<pid>/status` still opened a /tmp snapshot). `self/<moved file>` is claimed and the
   Serve walk follows the synth `self` link (walk_fast now follows a single-name link). `Serve::canon` is on for /proc, so a
   directory fd opened through `/proc/self` records `/proc/<tgid>` (proctest `self_fork_dirfd`).
-  Not yet: `thread-self/<file>` (the strict-links resolver re-walks it textually and fails ELOOP; procdirfdtest
-  `*_thread_self`) and write opens of `comm` (the synth owner is the dump owner as on Linux, pstest renames from a setresuid'd
-  child through the legacy owner-or-root rule).
+  procsyn10a: `thread-self/<moved file>` and write opens of `comm` are on the synth mount too. `Serve::strict_samedir` also
+  accepts the exact link text `<digits>/task/<digits>`; `proc_claim` claims `thread-self/<moved file>`. `comm` open is DAC against
+  the dump owner; the store follows Linux `comm_write` (renames only the caller's own thread group, EINVAL otherwise, root
+  included: host-checked). pstest changed accordingly (child sets PR_SET_DUMPABLE after setresuid; foreign rename is EINVAL).
 * **Root listing.** The legacy names are static synth children added once at mount (`proc_root_legacy_all`); the root provider
   only enumerates pids and `lookup` is digits only. Linux order (names, then pids). The O(n^2) scan per listing is gone.
 * **caller_cx** (`procfs`) carries the real fsuid/fsgid/groups/caps of the reading task (was `caps = u64::MAX`).
@@ -329,7 +330,7 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   orchestrator's call (two constants: `PID_DIRS` in servers/vfs, `PIDDIRS` in servers/procfs).
 * **`Serve::strict_samedir` review**: it only matters when `host.strict_links()` (a task in a mount namespace; the namespace walker
   re-resolves links textually) and is set on the /proc Serve only. It allows exactly the links whose target text is one plain name
-  (no `/`, not `.`/`..`): `/proc/self` -> `<tgid>`. `thread-self` (`<tgid>/task/<tid>`) and anything absolute still fail closed. The
+  (no `/`, not `.`/`..`): `/proc/self` -> `<tgid>`, plus exactly `<digits>/task/<digits>` (`thread-self`, procsyn10a); anything absolute still fails closed. The
   synth tree holds only these two links (fd/exe magic links are on the intercepts), so the loosening applies to nothing else.
   RESOLVE_NO_SYMLINKS / NO_MAGICLINKS are decided before the Serve walk (openat2 flags in the VFS), unrelated to strict links:
   `openat2_self_nosymlinks` (ELOOP on `/proc/self`) passes; `/proc/self` is a plain symlink in Linux too, so NO_MAGICLINKS follows it.

@@ -147,20 +147,30 @@ def main():
         check("tree hash computed (xs: ls -lR of files/attr/link + sha256 of files/frag)", len(h0) == 1, o.strip()[-120:])
         o = run("kmodctl rmmod xfs; echo BUSY_RC=$?; grep '^xfs ' /proc/modules | cut -d' ' -f1,5; echo B_END")
         check("rmmod is EBUSY while mounted, module stays Live", re.search(r"BUSY_RC=[1-9]", o) is not None and "xfs Live" in o, o.strip()[-160:])
-        # Holders (open fd / mapping): the module is EBUSY while the volume is mounted. A host-namespace umount(2) tears a
-        # Serve mount down whatever holds it (same as xfs=y), so afterwards the holder only sees errors: it must neither crash the
-        # kernel nor pin the module forever, and a touch AFTER rmmod must not crash either.
+        # Holders (open fd / mapping): the module is EBUSY while the volume is mounted. A plain umount(2) of a busy mount is EBUSY;
+        # a lazy one (MNT_DETACH) takes the path and /proc/mounts entry away at once but the holder keeps working and the module stays
+        # pinned until the last reference (fd / mapping) is gone, then the mount is torn down and the module can go.
         run("umount /mnt/x")
         for kind in ("fd", "mmap"):
             o = run(f"mount -t xfs -o ro {dev} /mnt/x; echo M_RC=$?; /bin/fsmodhold {kind} {bigf} > /tmp/hold-{kind} 2>&1 & HK=$!; sleep 2; cat /tmp/hold-{kind}; "
                     "kmodctl rmmod xfs; echo EB_RC=$?; grep '^xfs ' /proc/modules | cut -d' ' -f1,5; echo EB_END")
             check(f"{kind} held on a mounted volume: rmmod EBUSY, module Live", "M_RC=0" in o and "READY" in o and re.search(r"EB_RC=[1-9]", o) is not None and "xfs Live" in o, o.strip()[-260:])
-            o = run(f"umount /mnt/x; echo UM_RC=$?; kill -USR1 $HK; sleep 2; cat /tmp/hold-{kind}; kmodctl rmmod xfs; echo RM_RC=$?; "
-                    f"kill -USR1 $HK; sleep 2; cat /tmp/hold-{kind}; echo H_END")
-            check(f"{kind}: unmount under the holder, touch before and after rmmod: errors only, no crash", "UM_RC=0" in o and "H_END" in o
-                  and len(re.findall(r"READ n=|TOUCH ok|SIGBUS", o)) >= 1, o.strip()[-300:])
-            o = run("kill $HK; sleep 1; kmodctl rmmod xfs; echo RM2_RC=$?; grep -c '^xfs ' /proc/modules; grep -c xfs /proc/filesystems; echo RM2_END")
-            check(f"{kind} holder gone: module and type gone (or rmmod ENOENT because it already unloaded)", re.search(r"RM2_RC=[01]", o) is not None and re.search(r"RM2_RC=\d+\s*\n0\s*\n0", o) is not None, o.strip()[-200:])
+            o = run(f"umount /mnt/x; echo UM_RC=$?; grep -c ' /mnt/x ' /proc/mounts; echo PU_END")
+            check(f"{kind}: plain umount of the busy mount is EBUSY, still listed", re.search(r"UM_RC=[1-9]", o) is not None and re.search(r"UM_RC=\d+\s*\n1\s*\nPU_END", o) is not None, o.strip()[-160:])
+            o = run(f"/bin/fsmodhold umountl /mnt/x; echo UL_RC=$?; grep -c ' /mnt/x ' /proc/mounts; ls /mnt/x | wc -l; echo UL_END")
+            check(f"{kind}: umount -l succeeds, mount gone from /proc/mounts, path empty", re.search(r"UL_RC=0\s*\n0\s*\n0\s*\nUL_END", o) is not None, o.strip()[-160:])
+            o = run(f"kill -USR1 $HK; sleep 2; cat /tmp/hold-{kind}; kmodctl rmmod xfs; echo LZ_RC=$?; grep '^xfs ' /proc/modules | cut -d' ' -f1,5; echo LZ_END")
+            check(f"{kind}: holder still reads/touches after umount -l; detached mount pins the module (rmmod EBUSY)", ("READ n=64 errno=0" in o or "TOUCH ok" in o)
+                  and re.search(r"LZ_RC=[1-9]", o) is not None and "xfs Live" in o, o.strip()[-300:])
+            o = run("kill $HK; sleep 2; kmodctl rmmod xfs; echo RM2_RC=$?; grep -c '^xfs ' /proc/modules; grep -c xfs /proc/filesystems; echo RM2_END")
+            check(f"{kind} holder gone: the detached mount is torn down, rmmod works, module and type gone", re.search(r"RM2_RC=0", o) is not None and re.search(r"RM2_RC=\d+\s*\n0\s*\n0", o) is not None, o.strip()[-200:])
+        # explicit close(2) of the last fd of a detached mount (direct-mode xfs: no server dispatch afterwards): the release hook
+        # kicks the reaper, so within 2 s the module can go with no other fs activity in between.
+        o = run(f"mount -t xfs -o ro {dev} /mnt/x; echo M_RC=$?; /bin/fsmodhold fdclose {bigf} > /tmp/hold-fc 2>&1 & HK=$!; sleep 2; cat /tmp/hold-fc; "
+                "/bin/fsmodhold umountl /mnt/x; echo UL_RC=$?; kill -USR1 $HK; sleep 2; cat /tmp/hold-fc; kmodctl rmmod xfs; echo FC_RC=$?; "
+                "grep -c '^xfs ' /proc/modules; echo FC_END")
+        check("fd closed with close(2) after umount -l: reaped with no other activity, rmmod works", "M_RC=0" in o and "CLOSED rc=0" in o and "REAPED" in o and "NOT_REAPED" not in o and re.search(r"FC_RC=[01]\s*\n0\s*\nFC_END", o) is not None, o.strip()[-260:])
+        run("kill $HK")
         # reload x3
         for i in range(3):
             o = run("kmodctl load xfs; echo LD_RC=$?; mount -t xfs -o ro %s /mnt/x; echo MNT_RC=$?; "

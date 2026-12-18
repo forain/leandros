@@ -84,6 +84,7 @@ use sched::ksync::{KMutex, KMutexGuard, KSpinLock, LockClass};
 use usb::msc::{MscErr, ScsiDisk};
 
 use crate::blkdev::{self, BlkErr, BlockDevice};
+use crate::blockdev::{WRITE_FUA, WRITE_PREFLUSH};
 use crate::pci::{serial_debug, serial_debug_dec as log_dec};
 use crate::usb_hcd::{BulkTransport, XhciBulk};
 
@@ -275,6 +276,8 @@ struct UsbDisk {
     read_only: bool,
     /// One "write refused" log line per disk, not one per block.
     warned_ro: AtomicBool,
+    /// WRITE commands may carry FUA (MODE SENSE DPOFUA, not refused since).
+    fua_ok: AtomicBool,
     index: usize,
     rd: DirStats,
     wr: DirStats,
@@ -324,6 +327,12 @@ struct UsbDisk {
     bus: u8,
     /// xHCI slot id (unique per device, also behind hubs).
     slot: u8,
+}
+
+/// `usb-storage.fua=0` on the kernel command line disables FUA on every stick (write +
+/// SYNCHRONIZE CACHE instead). Read once per probe.
+fn fua_disabled() -> bool {
+    crate::nvidia_probe::cmdline_opt("usb-storage.fua").map_or(false, |v| v == 0)
 }
 
 /// `usbms.wryield=0` on the kernel command line turns reads-first off (one
@@ -721,6 +730,67 @@ fn log_err(what: &str, e: MscErr) {
     serial_debug(&s);
 }
 
+impl UsbDisk {
+    fn write_inner(&self, lba: u64, buf: &[u8], fua: bool) -> Result<(), BlkErr> {
+        self.alive()?;
+        if buf.is_empty() || buf.len() % self.sector_size as usize != 0 {
+            return Err(BlkErr::BadBuffer);
+        }
+        if self.read_only {
+            if !self.warned_ro.swap(true, Ordering::Relaxed) {
+                serial_debug("[USB-MSC] write refused: medium is write-protected\n");
+            }
+            return Err(BlkErr::Io);
+        }
+        let ss = self.sector_size as usize;
+        let slot = self.pending_add(lba, (buf.len() / ss) as u64);
+        // A sleepable writer goes one SCSI command at a time and lets the
+        // reads queued meanwhile in between (module comment); a writer that
+        // may not sleep keeps the disk for the whole request, as before.
+        let split = reads_first_enabled() && sched::irqctx::can_sleep() && sched::current_pid() != 0;
+        let step = if split { (usb::msc::scsi::MAX_CHUNK_BYTES / ss).max(1) * ss } else { buf.len() };
+        let (mut g, mut note) = self.lock(OP_WRITE, lba, buf.len(), LockClass::Fifo);
+        let mut off = 0usize;
+        let mut res = Ok(());
+        loop {
+            let end = (off + step).min(buf.len());
+            let clba = lba + (off / ss) as u64;
+            let w = IoWindow::new();
+            if w.open { self.nosleep.fetch_add(1, Ordering::Relaxed); }
+            let cmds = self.cmds_for(end - off);
+            let t0 = sched::monotonic_ns();
+            self.begin(OP_WRITE, clba, end - off);
+            let r = g.write_sectors_fua(clba, &buf[off..end], fua);
+            if fua && !g.supports_fua() { self.fua_ok.store(false, Ordering::Relaxed); }
+            let us = WDELAY_US.load(Ordering::Relaxed) * cmds + self.au_cost_us(clba, ((end - off) / ss) as u64);
+            emulate_latency(us, w.sleepable);
+            self.end();
+            self.wr.record(cmds, (end - off) as u64, sched::monotonic_ns().saturating_sub(t0));
+            drop(w);
+            if let Err(e) = r { res = Err(e); break; }
+            off = end;
+            if off >= buf.len() { break; }
+            if self.readers_waiting.load(Ordering::Acquire) != 0 {
+                // Hand the disk to the waiting reads, then continue ahead of
+                // the writes queued meanwhile.
+                drop(g);
+                self.report_wait(note.take());
+                self.handoffs.fetch_add(1, Ordering::Relaxed);
+                let (g2, n2) = self.lock(OP_WRITE, lba + (off / ss) as u64, buf.len() - off, LockClass::Resume);
+                g = g2;
+                note = n2;
+            }
+        }
+        drop(g);
+        self.pending_del(slot);
+        self.report_wait(note);
+        res.map_err(|e| {
+            log_err("write failed", e);
+            map_err(e)
+        })
+    }
+}
+
 impl BlockDevice for UsbDisk {
     fn sector_size(&self) -> u32 { self.sector_size }
     fn capacity_sectors(&self) -> u64 { self.sectors }
@@ -757,61 +827,21 @@ impl BlockDevice for UsbDisk {
     }
 
     fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlkErr> {
-        self.alive()?;
-        if buf.is_empty() || buf.len() % self.sector_size as usize != 0 {
-            return Err(BlkErr::BadBuffer);
-        }
-        if self.read_only {
-            if !self.warned_ro.swap(true, Ordering::Relaxed) {
-                serial_debug("[USB-MSC] write refused: medium is write-protected\n");
-            }
-            return Err(BlkErr::Io);
-        }
-        let ss = self.sector_size as usize;
-        let slot = self.pending_add(lba, (buf.len() / ss) as u64);
-        // A sleepable writer goes one SCSI command at a time and lets the
-        // reads queued meanwhile in between (module comment); a writer that
-        // may not sleep keeps the disk for the whole request, as before.
-        let split = reads_first_enabled() && sched::irqctx::can_sleep() && sched::current_pid() != 0;
-        let step = if split { (usb::msc::scsi::MAX_CHUNK_BYTES / ss).max(1) * ss } else { buf.len() };
-        let (mut g, mut note) = self.lock(OP_WRITE, lba, buf.len(), LockClass::Fifo);
-        let mut off = 0usize;
-        let mut res = Ok(());
-        loop {
-            let end = (off + step).min(buf.len());
-            let clba = lba + (off / ss) as u64;
-            let w = IoWindow::new();
-            if w.open { self.nosleep.fetch_add(1, Ordering::Relaxed); }
-            let cmds = self.cmds_for(end - off);
-            let t0 = sched::monotonic_ns();
-            self.begin(OP_WRITE, clba, end - off);
-            let r = g.write_sectors(clba, &buf[off..end]);
-            let us = WDELAY_US.load(Ordering::Relaxed) * cmds + self.au_cost_us(clba, ((end - off) / ss) as u64);
-            emulate_latency(us, w.sleepable);
-            self.end();
-            self.wr.record(cmds, (end - off) as u64, sched::monotonic_ns().saturating_sub(t0));
-            drop(w);
-            if let Err(e) = r { res = Err(e); break; }
-            off = end;
-            if off >= buf.len() { break; }
-            if self.readers_waiting.load(Ordering::Acquire) != 0 {
-                // Hand the disk to the waiting reads, then continue ahead of
-                // the writes queued meanwhile.
-                drop(g);
-                self.report_wait(note.take());
-                self.handoffs.fetch_add(1, Ordering::Relaxed);
-                let (g2, n2) = self.lock(OP_WRITE, lba + (off / ss) as u64, buf.len() - off, LockClass::Resume);
-                g = g2;
-                note = n2;
-            }
-        }
-        drop(g);
-        self.pending_del(slot);
-        self.report_wait(note);
-        res.map_err(|e| {
-            log_err("write failed", e);
-            map_err(e)
-        })
+        self.write_inner(lba, buf, false)
+    }
+
+    fn supports_fua(&self) -> bool { self.fua_ok.load(Ordering::Relaxed) }
+
+    /// FUA rides on the WRITE command when the device reported DPOFUA (no
+    /// extra command); PREFLUSH is SYNCHRONIZE CACHE before the write, a
+    /// no-op once the device refused it. A device that refuses the FUA bit
+    /// drops back to write + SYNCHRONIZE CACHE. Plain writes are untouched.
+    fn write_sectors_flags(&self, lba: u64, buf: &[u8], flags: u32) -> Result<(), BlkErr> {
+        if flags & WRITE_PREFLUSH != 0 { self.flush()?; }
+        let fua = flags & WRITE_FUA != 0;
+        self.write_inner(lba, buf, fua && self.supports_fua())?;
+        if fua && !self.supports_fua() { self.flush()?; }
+        Ok(())
     }
 
     /// Panic path: take the disk only if it is free right now, never spin on
@@ -977,7 +1007,9 @@ struct Waiting {
 }
 
 fn new_scsi(t: XhciBulk) -> ScsiDisk<XhciBulk> {
+    let (vid, pid) = t.vid_pid();
     let mut disk = ScsiDisk::new(t, delay_ms);
+    disk.set_no_fua(fua_disabled() || usb::msc::scsi::broken_fua(vid, pid));
     disk.set_atomic_probe(|| !sched::irqctx::can_sleep());
     disk.set_ready_timeout_ms(PROBE_READY_MS);
     let f = NOTREADY_UNTIL_NS.load(Ordering::Relaxed);
@@ -1097,6 +1129,7 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
     let iface = disk.transport_mut().interface_number();
     {
 
+        let fua_ok = disk.supports_fua();
         let (ss, sectors, ro, lun) = (disk.sector_size(), disk.capacity_sectors(), disk.read_only(), disk.lun());
         serial_debug("[USB-MSC] interface ");
         log_dec(iface as u64);
@@ -1106,7 +1139,8 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
         log_dec(sectors);
         serial_debug(" x ");
         log_dec(ss as u64);
-        serial_debug(if ro { "-byte sectors, write-protected\n" } else { "-byte sectors\n" });
+        serial_debug(if ro { "-byte sectors, write-protected" } else { "-byte sectors" });
+        serial_debug(if fua_ok { ", FUA\n" } else { "\n" });
         let index = DISKS.lock().len();
         let dev: &'static UsbDisk = Box::leak(Box::new(UsbDisk {
             disk: KMutex::new(disk),
@@ -1114,6 +1148,7 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
             sectors,
             read_only: ro,
             warned_ro: AtomicBool::new(false),
+            fua_ok: AtomicBool::new(fua_ok),
             index,
             rd: DirStats::new(),
             wr: DirStats::new(),

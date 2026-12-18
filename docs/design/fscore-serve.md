@@ -158,12 +158,12 @@ mount option `fscore=0|1` per mount.
 ## f2fs on fscore::serve (lane f2fs1, 2026-12-09)
 
 `servers/f2fs/src/fsimpl.rs` (`F2fsFs`) implements the fscore traits over inode numbers and is wrapped in a `Serve`.
-The old path walker (`resolve_path_ex`, `handle_*`) stays the default and is not touched: the knob is **off** until
-the lane suites are green with it on.
+The old path walker (`resolve_path_ex`, `handle_*`, old xattr/utimens functions, `dispatch_locked`/`dispatch_msg`) was
+deleted by lane f2fsold1 (2026-12-17): `Serve` is the only path.
 
-* **Gate**: kernel command line `fscore.fs=f2fs` (on unless the list has `none` or `-f2fs`) and mount option
-  `fscore=0|1` per mount (`f2fs_server::mount_with_opts`, the mount(2) data string). `f2fs_dispatch` first offers every
-  message to `fsimpl::route`; no `Serve` registered for the port (the default) = one atomic load and the old path.
+* **Gate**: none. `f2fs_dispatch` is `fsimpl::route(..)` or EIO. The kernel command line `fscore.fs=none|-f2fs` and the
+  mount option `fscore=0|1` are accepted and ignored with one log line each (`f2fs_server::set_cmdline`,
+  `mount_with_opts`); the token is shared with xfs/fuse, where it still selects their legacy paths.
 * **Traits**: `SuperOps` (statfs, iget by (ino, i_generation), `sync_fs`, `trait_mutations() = true`), `InodeOps`
   (lookup, getattr, setattr = chown/chmod/truncate/utimens through the existing inode-level cores, readdir with the
   dentry-slot position as cookie, readlink, create/mkdir/mknod/symlink in one `mk_node`, link, unlink/rmdir, rename

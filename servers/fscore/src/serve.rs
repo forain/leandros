@@ -325,6 +325,14 @@ const ROOT_KEY: u64 = u64::MAX;
 const PC_KEY: u64 = u64::MAX - 1;
 /// `ino` of a negative path-cache entry (a walk that ended in ENOENT).
 const PC_NEG: u64 = u64::MAX - 2;
+/// Called after every open file is released (close, close_flush, close_direct), possibly under the SERVES read guard:
+/// the hook may only touch atomics and wake a waiter (used to reap lazily unmounted mounts).
+static RELEASE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn set_release_hook(f: fn()) { RELEASE_HOOK.store(f as usize, SeqCst); }
+fn release_hook() {
+    let p = RELEASE_HOOK.load(SeqCst);
+    if p != 0 { let f: fn() = unsafe { core::mem::transmute(p) }; f(); }
+}
 /// `fscore.pcache=`: 0 off, 1 on (default), 2 verify (every hit is re-walked and compared; mismatches counted, the fresh result used).
 static PCACHE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
 static PC_MISMATCH: AtomicU64 = AtomicU64::new(0);
@@ -423,6 +431,17 @@ impl Serve {
     /// A legacy (not yet migrated) message may have changed the namespace: all entries miss.
     pub fn bump_ns_gen(&self) { self.ns_gen.fetch_add(1, SeqCst); self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst); }
 
+    /// Drop the dentry `(parent, name)` WITHOUT moving `inval_seq`: a mutator whose seed lost the race retires what
+    /// the name held. Racing fills already see the mutator's own `drop_inode` bump, and not bumping the global counter
+    /// keeps parallel creates from making each other's seeds (and fills) fail in a cascade.
+    fn retire_entry(&self, parent: u64, name: &[u8]) {
+        self.cgen.fetch_add(1, SeqCst);
+        let g = &self.ngen[fnv(parent, name) % GSH];
+        g.fetch_add(1, SeqCst);
+        self.dc[fnv(parent, name) % DBUCKETS].lock().v.retain(|e| !(e.parent == parent && &*e.name == name));
+        g.fetch_add(1, SeqCst);
+        self.cgen.fetch_add(1, SeqCst);
+    }
     /// Remote invalidation: drop the dentry `(parent, name)`.
     pub fn inval_entry(&self, parent: u64, name: &[u8]) {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
@@ -547,9 +566,31 @@ impl Serve {
         b.v.iter().any(|e| e.parent == parent && &*e.name == name && e.expires == TTL_FOREVER)
     }
     fn dput(&self, parent: u64, name: &[u8], ino: u64, neg: bool, expires: u64, epoch: u64) {
+        self.dput_if(parent, name, ino, neg, expires, epoch, None);
+    }
+    /// `dput`, optionally conditional on `inval_seq` still being `seq`, checked UNDER the bucket lock.
+    /// Invariant: `inval_entry` bumps `inval_seq` before it takes the bucket lock to drop the dentry, so a
+    /// fill whose check passes under the lock is either before the bump (and the invalidation then removes
+    /// what we inserted, after we release the lock) or after it (and the check fails). A check made outside
+    /// the lock left a window in which a stale negative dentry was inserted after a create had invalidated it.
+    /// A conditional (fill) insert also never overwrites a live entry for the key: whatever is there was put
+    /// by a mutator (create, unlink, invalidation + seed) or a newer fill, and is at least as fresh as ours.
+    fn dput_if(&self, parent: u64, name: &[u8], ino: u64, neg: bool, expires: u64, epoch: u64, seq: Option<(u64, u64, bool)>) {
         self.cgen.fetch_add(1, SeqCst);
         let e = DEnt { parent, name: name.into(), ino, neg, expires, epoch };
-        self.dc[fnv(parent, name) % DBUCKETS].lock().put(e, |x| x.parent == parent && &*x.name == name);
+        {
+            let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+            if let Some((q, now, keep)) = seq {
+                if self.inval_seq.load(SeqCst) != q {
+                    // A mutator's seed that lost the race must still retire whatever the name held (a negative
+                    // dentry from before the create): dropping the seed alone would leave it stale forever.
+                    if !keep { b.v.retain(|x| !(x.parent == parent && &*x.name == name)); }
+                    return;
+                }
+                if keep && b.v.iter().any(|x| x.parent == parent && &*x.name == name && x.epoch == epoch && (x.expires == TTL_FOREVER || now < x.expires)) { return; }
+            }
+            b.put(e, |x| x.parent == parent && &*x.name == name);
+        }
         // And after: a path-cache fill that read the generation between the bump above and the insert saw the old
         // dentry (e.g. a negative one a create just replaced) and must not survive it.
         self.cgen.fetch_add(1, SeqCst);
@@ -557,8 +598,17 @@ impl Serve {
 
     // ── icache ──────────────────────────────────────────────────────────────────────────────
     fn iput(&self, ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64, hint: Option<(u64, &[u8])>) {
+        self.iput_if(ino, attr, acl, expires, epoch, hint, None);
+    }
+    /// `iput`; with `fill = Some((seq, now))` the insert is dropped when `inval_seq` moved or a live entry exists
+    /// (both checked under the bucket lock, like `dput_if`).
+    fn iput_if(&self, ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64, hint: Option<(u64, &[u8])>, fill: Option<(u64, u64, bool)>) {
         self.cgen.fetch_add(1, SeqCst);
         let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        if let Some((q, now, keep)) = fill {
+            if self.inval_seq.load(SeqCst) != q { return; }
+            if keep && b.v.iter().any(|e| e.ino == ino && e.epoch == epoch && (e.expires == TTL_FOREVER || now < e.expires)) { return; }
+        }
         let (parent, name): (u64, Box<[u8]>) = match hint {
             Some((p, n)) => (p, n.into()),
             None => match b.v.iter().find(|e| e.ino == ino) { Some(o) => (o.parent, o.name.clone()), None => (0, Box::new([])) },
@@ -614,9 +664,7 @@ impl Serve {
                 (attr, ttl, acl)
             }
         };
-        if self.inval_seq.load(SeqCst) == seq {
-            self.iput(ino, attr, acl.clone(), Self::exp(host, ttl), ep, hint);
-        }
+        self.iput_if(ino, attr, acl.clone(), Self::exp(host, ttl), ep, hint, Some((seq, host.now_ns(), true)));
         Ok(IView { attr, gen: attr.gen, acl })
     }
 
@@ -633,6 +681,18 @@ impl Serve {
         let ep = self.epoch();
         let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
         b.v.iter().find(|e| e.ino == ino && e.epoch == ep && (e.expires == TTL_FOREVER || host.now_ns() < e.expires)).map(|e| e.attr)
+    }
+
+    /// Test hook: the current `inval_seq` and a lookup-style negative fill of `(dir, name)` against a given `seq`
+    /// (what `lookup_child` does after its filesystem call returned Neg).
+    #[doc(hidden)] pub fn __test_inval_seq(&self) -> u64 { self.inval_seq.load(SeqCst) }
+    #[doc(hidden)] pub fn __test_fill_neg(&self, host: &dyn Host, dir: u64, name: &[u8], seq: u64) {
+        self.dput_if(dir, name, 0, true, TTL_FOREVER, self.epoch(), Some((seq, host.now_ns(), true)));
+    }
+
+    /// Test hook: unlink's trailing negative dentry insert (`seq0 + 3`, checked under the bucket lock).
+    #[doc(hidden)] pub fn __test_unlink_neg(&self, host: &dyn Host, dir: u64, name: &[u8], seq0: u64) {
+        self.dput_if(dir, name, 0, true, TTL_FOREVER, self.epoch(), Some((seq0 + 3, host.now_ns(), true)));
     }
 
     fn lookup_child(&self, host: &dyn Host, dir: u64, name: &[u8], cx: &Cx) -> R<Node> {
@@ -657,15 +717,11 @@ impl Serve {
         match self.fs.lookup2(Ino(dir), name, cx) {
             Ok(Lookup::Pos(ent)) => {
                 let v = self.iview(host, ent.ino.0, Some(&ent), Some((dir, name)))?;
-                if self.inval_seq.load(SeqCst) == seq {
-                    self.dput(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep);
-                }
+                self.dput_if(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep, Some((seq, host.now_ns(), true)));
                 Ok(Node { ino: ent.ino.0, v })
             }
             Ok(Lookup::Neg(t)) => {
-                if self.inval_seq.load(SeqCst) == seq {
-                    self.dput(dir, name, 0, true, Self::exp(host, t.unwrap_or_else(|| self.neg_ttl())), ep);
-                }
+                self.dput_if(dir, name, 0, true, Self::exp(host, t.unwrap_or_else(|| self.neg_ttl())), ep, Some((seq, host.now_ns(), true)));
                 Err(ENOENT)
             }
             Err(e) => Err(e),
@@ -904,7 +960,7 @@ impl Serve {
                 if host.strict_links() {
                     let mut t = Vec::new();
                     let same = self.strict_samedir.load(core::sync::atomic::Ordering::Relaxed) && self.fs.readlink(Ino(node.ino), &mut t).is_ok()
-                        && !t.is_empty() && t != b"." && t != b".." && !t.contains(&b'/');
+                        && !t.is_empty() && t != b"." && t != b".." && (!t.contains(&b'/') || strict_thread_link(&t));
                     if !same { return Err(Wr::E(Errno(4100))); }
                 }
                 if node.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(node.ino), Access::Follow, cx)?; }
@@ -968,6 +1024,27 @@ impl Serve {
             None => { self.fs.release(Ino(ino), fh); None }
         }
     }
+    /// Open-by-handle (`open("/proc/self/fd/N")`): a fresh open of the inode behind regular open file `fid`, even when its
+    /// last name is gone. As on Linux the permission check is the inode's, for the new access mode and the caller `pid`
+    /// (not the original descriptor's mode); EROFS, O_TRUNC and the set-id kill follow `open_finish_v`. `None`: not a
+    /// regular open file of this mount (the caller falls back to the path). `Some(v)`: the new open file, or `-errno`.
+    pub fn reopen_fid(&self, host: &dyn Host, fid: u64, flags: u64, pid: u32) -> Option<i64> {
+        let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
+        let flags = flags & !(O_CREAT | O_EXCL);
+        let lc = LazyCred::new(host, pid);
+        let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return Some(e.neg()) };
+        Some(self.open_finish_v(host, Node { ino, v }, &path, flags, &lc, false, &[]))
+    }
+    /// `O_TRUNC` of regular open file `fid` (set-id bits dropped first), for a reopen by handle that checked its target first.
+    pub fn truncate_fid(&self, host: &dyn Host, fid: u64, pid: u32) -> i64 {
+        let Some((ino, dir, ..)) = self.file_info(fid) else { return erv(EBADF) };
+        if dir || !self.fs.trait_mutations() { return 0; }
+        let lc = LazyCred::new(host, pid);
+        if let Err(e) = self.kill_priv(host, ino, lc.cred(), lc.cx()) { return erv(e); }
+        let r = self.fs.setattr(Ino(ino), &SetAttr { mask: sa::SIZE, size: 0, ..SetAttr::default() }, lc.cx());
+        self.drop_inode(ino);
+        match r { Ok(_) => 0, Err(e) => erv(e) }
+    }
     /// A stacking fs: the real file a mapping of open file `fid` must map (see `FileOps::map_target`). A redirected
     /// shared mapping puts the inode in `nocache` and drops its pages from this mount's own cache, so read(2) keeps
     /// seeing the mapped stores (they live under the real key).
@@ -978,6 +1055,12 @@ impl Serve {
         if shared && t.is_some() {
             self.nocache.lock().insert(ino);
             self.nocache_any.store(true, SeqCst);
+            // The overlay-key pages must go for `=y` and `=m` alike (the module adapter has no `invalidate` slot), so drop
+            // them here; the type's own bookkeeping (`=y` OvlFs) still runs.
+            #[cfg(feature = "kstore")]
+            if let Some(sb) = self.sb_id() {
+                if let Some(k) = crate::fast::key_of(SbId(sb), ino) { mm::pagecache::invalidate_range(k, 0, u64::MAX >> 12); }
+            }
             self.fs.invalidate(Ino(ino), 0, 1 << 50);
         }
         Ok(t)
@@ -1021,18 +1104,41 @@ impl Serve {
     /// Seed the caches with an entry the filesystem produced on its own (READDIRPLUS, create).
     pub fn seed(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry) {
         let seq = self.inval_seq.load(SeqCst);
+        self.seed_at(host, dir, name, ent, seq);
+    }
+    /// Seed the caches with an entry a mutator just created. `expected` is the `inval_seq` the mutator read before
+    /// its filesystem call plus the bumps its own invalidations made: if the counter moved further, another
+    /// mutation (an unlink of the new name, a rename) ran in between and may already have retired the entry, so
+    /// nothing is cached. The check is made under the bucket lock; a mutator's seed overwrites what is there.
+    pub fn seed_at(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, expected: u64) {
+        self.seed_gated(host, dir, name, ent, expected, false);
+    }
+    /// Current `inval_seq`: read it BEFORE asking the filesystem for entries that `seed_fill` will cache.
+    pub fn fill_seq(&self) -> u64 { self.inval_seq.load(SeqCst) }
+    /// Seed from a filesystem reply that was read-only (READDIRPLUS): a FILL, not a mutation. `seq` is `fill_seq()`
+    /// from before the request; the insert is dropped when any invalidation ran since (checked under the bucket
+    /// lock) and never replaces a live entry, so a stale listing cannot resurrect a name that was just unlinked.
+    pub fn seed_fill(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, seq: u64) {
+        self.seed_gated(host, dir, name, ent, seq, true);
+    }
+    fn seed_gated(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, expected: u64, keep: bool) {
         let ep = self.epoch();
-        if self.inval_seq.load(SeqCst) != seq { return; }
+        if self.inval_seq.load(SeqCst) != expected {
+            if !keep { self.retire_entry(dir, name); }
+            return;
+        }
+        let now = if keep { host.now_ns() } else { 0 };
         // On an ACL-capable filesystem the entry carries no ACL: do not cache the inode view as
         // "no ACL" (the next iview loads it).
         if !self.info.features.has(FsFeatures::ACL) || ent.attr.kind() == S_IFLNK || ent.attr.attributes & ATTR_NO_ACL != 0 {
-            self.iput(ent.ino.0, ent.attr, None, Self::exp(host, ent.attr_ttl_ns), ep, Some((dir, name)));
+            self.iput_if(ent.ino.0, ent.attr, None, Self::exp(host, ent.attr_ttl_ns), ep, Some((dir, name)), Some((expected, now, keep)));
         }
-        self.dput(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep);
+        self.dput_if(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep, Some((expected, now, keep)));
     }
     pub fn close(&self, fid: u64) {
         let f = self.files.lock(fid).remove(fid);
         if let Some(f) = f { self.fs.release(Ino(f.ino), f.fh); }
+        release_hook();
     }
     /// close(2): flush (its error is the close's), then release.
     pub fn close_flush(&self, fid: u64) -> R<()> {
@@ -1040,6 +1146,7 @@ impl Serve {
         let Some(f) = f else { return Ok(()) };
         let r = if f.dir { Ok(()) } else { self.fs.flush(Ino(f.ino), f.fh) };
         self.fs.release(Ino(f.ino), f.fh);
+        release_hook();
         r
     }
     /// `read_at` for open file `fid`: an O_DIRECT descriptor (x86_64 value 0o40000, the syscall layer
@@ -1365,6 +1472,7 @@ impl Serve {
         let Some(f) = self.files.lock(fid).remove(fid) else { return EBADF.neg() };
         let r = if f.dir { Ok(()) } else { self.fs.flush(Ino(f.ino), f.fh) };
         self.fs.release(Ino(f.ino), f.fh);
+        release_hook();
         match r { Ok(()) => 0, Err(e) => e.neg() }
     }
 
@@ -1772,3 +1880,11 @@ impl Serve {
 }
 
 pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.read().iter().find(|e| e.0 == port).map(|e| e.1.clone()) }
+
+/// The synth-owned `thread-self` link text `<digits>/task/<digits>` (exactly that grammar: no `.`/`..`, not absolute).
+fn strict_thread_link(t: &[u8]) -> bool {
+    let mut it = t.split(|&b| b == b'/');
+    let (Some(a), Some(m), Some(b), None) = (it.next(), it.next(), it.next(), it.next()) else { return false };
+    let num = |x: &[u8]| !x.is_empty() && x.len() <= 10 && x.iter().all(|c| c.is_ascii_digit());
+    num(a) && m == b"task" && num(b)
+}

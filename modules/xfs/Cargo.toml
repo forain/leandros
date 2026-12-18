@@ -11,6 +11,7 @@ crate-type = ["staticlib"]
 [dependencies]
 kmod-rt    = { path = "../../lib/kmod-rt" }
 kmod-fs    = { path = "../../lib/kmod-fs" }
+kmod-kapi  = { path = "../../lib/kmod-kapi" }
 fscore     = { path = "../../servers/fscore", default-features = false }
 xfs-server = { path = "../../servers/xfs", default-features = false, features = ["module"] }
 spin       = { workspace = true }
