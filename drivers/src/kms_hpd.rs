@@ -45,7 +45,7 @@ pub struct Params {
 
 impl Params {
     pub const DEFAULT: Params = Params {
-        debounce_ms: 100, settle_ms: 300, modeset_recent_ms: 10_000,
+        debounce_ms: 100, settle_ms: 200, modeset_recent_ms: 10_000,
         storm_max: 50, storm_window_ms: 1000, storm_rearm_ms: 120_000, poll_ms: 10_000,
     };
 }

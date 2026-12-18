@@ -826,7 +826,7 @@ fn hpd_thread(debounce_ms: u64) {
     let m = mmio();
     let mut pol = Hpd::new(Params {
         debounce_ms,
-        settle_ms: opt("i915.hpd_settle_ms").unwrap_or(300).min(10000),
+        settle_ms: opt("i915.hpd_settle_ms").unwrap_or(200).min(10000),
         ..Params::DEFAULT
     });
     let mut last_live = live_bits(&m);

@@ -31,7 +31,7 @@ fn unplug_is_immediate_without_own_modeset() {
 fn settle_only_after_own_modeset() {
     let mut h = Hpd::new(Params::DEFAULT);
     h.note_modeset(1, 1000);
-    assert_eq!(h.verdict(1, false, true, 3600, false), Verdict::Settle { ms: 300 });
+    assert_eq!(h.verdict(1, false, true, 3600, false), Verdict::Settle { ms: 200 });
     // another port is unaffected
     assert_eq!(h.verdict(2, false, true, 3600, false), Verdict::Reprobe);
     // old modeset (> 10 s) no longer counts
