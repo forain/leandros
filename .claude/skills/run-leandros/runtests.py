@@ -23,6 +23,7 @@ Options:
                              pcibridge host:pcibridgetest.py alone (root port -> PCI bridge -> virtio-rng, own boot)
                              mcfgseg  host:mcfgsegtest.py alone (x86_64 pxb-pcie expander: MCFG records logged, rng on bus 0x41 enumerated)
                              usbisoch host:usbisochtest.py alone (xHCI isoch OUT: 2 s 1 kHz sine to usb-audio, WAV checked)
+                             blkbatch host:blkbatchtest.py alone (ktest=blkbatch: merged + batched writes on a scratch NVMe, verified)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
@@ -750,6 +751,7 @@ SUITES = {
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
     "nvmeq": ["host:nvmeqtest.py"],
+    "blkbatch": ["host:blkbatchtest.py"],  # lane blkbatch: ktest=blkbatch (merged/batched writes on a scratch NVMe)
     "blkzc": ["host:blkzctest.py"],
     "pinmem": ["host:pinmemtest.py"],  # lane blkzc: ktest=kvmmem (pin_user_page/unpin, eager VMA pins survive unmap)
     "pinrace": ["host:pinracetest.py"],  # lane prefarr2: ktest=pinrace, pin/unpin vs sharers() (array mode)
@@ -1918,6 +1920,10 @@ def main(argv):
     os.makedirs(out, exist_ok=True)
     clean_out_dir(out)
     _OWN_OUT[0] = out
+    # mm.refaudit=1 gate (lane prefarflip): the last command of every guest-booted run recounts PTE references against
+    # the dense refcounts; "under"/"owner_missing" must be 0 and the array must be on (a leak or a missed inc fails the run).
+    if "mm.refaudit=1" in (cmdline or "") and not (shards > 1 and len(cmds) > 1) and not all(self_boots(c) for c in cmds):
+        cmds = cmds + ["/bin/sh -c 'grep -E \"^refaudit array [01] under 0 owner_missing 0 \" /proc/lockstat'"]
     if shards > 1 and len(cmds) > 1:
         print(f"runtests: arch={arch} accel={accel} gpu={gpu} scale={scale} "
               f"timeout={timeout:.0f}s repeat={repeat} shards={shards} out={out}", flush=True)
