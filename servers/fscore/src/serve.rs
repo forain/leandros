@@ -1146,11 +1146,22 @@ impl Serve {
         self.cgen.fetch_add(1, SeqCst);
         PA_PUBLISHED.fetch_add(1, Relaxed);
         if mode == 2 && g.load(SeqCst) == g1 {
-            if let Ok(f) = self.fs.getattr(Ino(ino)) {
-                let same = f.mode == at.mode && f.nlink == at.nlink && f.uid == at.uid && f.gid == at.gid && f.size == at.size
-                    && f.mtime_ns == at.mtime_ns && f.ctime_ns == at.ctime_ns;
+            let s0 = self.inval_seq.load(SeqCst);
+            let same = |f: &Attr| f.mode == at.mode && f.nlink == at.nlink && f.uid == at.uid && f.gid == at.gid && f.size == at.size
+                && f.mtime_ns == at.mtime_ns && f.ctime_ns == at.ctime_ns;
+            // A concurrent mutation changes the filesystem before it bumps `inval_seq`: a difference only counts when
+            // it persists across a few reads with `inval_seq` unmoved (any bump means another mutation raced us: skipped).
+            let mut verdict: Option<bool> = None; // Some(true) = match, Some(false) = mismatch
+            for _ in 0..4 {
+                let Ok(f) = self.fs.getattr(Ino(ino)) else { break };
+                if self.inval_seq.load(SeqCst) != s0 { verdict = None; break; }
+                if same(&f) { verdict = Some(true); break; }
+                verdict = Some(false);
+                for _ in 0..20_000 { core::hint::spin_loop(); }
+            }
+            if let Some(ok) = verdict {
                 let n = PA_VERIFIED.fetch_add(1, Relaxed) + 1;
-                if !same {
+                if !ok {
                     PA_MISMATCH.fetch_add(1, Relaxed);
                     host.log("[pattr] MISMATCH: post-op attributes differ from getattr\n");
                     self.drop_inode(ino);
