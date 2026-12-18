@@ -452,6 +452,8 @@ SUITES = {
     "orphanreuse": ["/bin/f2fstest orphanreuse /home/orphanreuse"],
     # lane odirect: O_DIRECT on f2fs /home (alignment, holes, coherency, EFAULT, fork, statx DIOALIGN).
     "odirect": ["/bin/f2fstest odirect /home"],
+    # lane f2fsbusy: f2fs plain umount is EBUSY with an open fd / live mapping / cwd inside; dirty mmap data survives umount+remount.
+    "umountbusy": ["/bin/f2fstest umountbusy /home"],
     # lane fsquick: 8 processes open/close/stat/create/unlink on f2fs /home for 60 s, watchdog on a hang.
     "f2fsstress": ["/bin/f2fstest stress /home 60 8"],
     "regress": ["/bin/vttest", "host:failevidtest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
@@ -465,6 +467,7 @@ SUITES = {
                 "/bin/f2fstest ostree /home/ostreetest 1 2 1500",
                 "/bin/f2fstest orphanreuse /home/orphanreuse",
                 "/bin/f2fstest odirect /home",
+                "/bin/f2fstest umountbusy /home",
                 SYNCFILE_CHECK, CFGWRITE_CHECK, LONGLINE_CHECK,
                 # Nested epoll sets on the ready list: LT/ET/ONESHOT/close/dup
                 # cases, and probes per call of a cosmic-comp-shaped set.
@@ -644,7 +647,7 @@ SUITES = {
     "tcpstream": ["/bin/tcpstream 4"],
     "tcpstream0": ["/bin/tcpstream 0"],
     "loshardtest": ["/bin/loshardtest 4"],
-    "vfs": ["/bin/vfstest", "/bin/f2fstest odirect /home"],
+    "vfs": ["/bin/vfstest", "/bin/f2fstest odirect /home", "/bin/f2fstest umountbusy /home"],
     # Wakeup latency of every blocking path (lane wakeup): fork+wait, pipe/socket/poll/epoll RTT,
     # futex, signal, nanosleep, affinity. Fails on tick-quantised (>= ~2 ms) wakes.
     "wakelat": ["/bin/wakelat"],

@@ -996,10 +996,9 @@ pub(crate) fn flush_bg(port: u32, mapped: bool, max: usize) {
     fscore::filemap::writeback(&fm, lo, hi, max, mapped);
 }
 
-/// sync(2) / syncfs(2) of one mount: every dirty page (mapped too) through `writepages`, the commit, then for syncfs
-/// the superblock errseq of the open file `fh` (an error is reported once per open file). Err carries the errno; Ok
-/// the commit's reply.
-fn sync_volume(port: u32, pid: u32, kind: u64, fh: Option<u64>) -> R<Message> {
+/// Write back every dirty page of the mount (mapped ones too) through `writepages`. Takes `run_mutating`, so it must
+/// never run under `lock_mounts()` (umount calls it before taking the lock).
+pub(crate) fn flush_all(port: u32) {
     if let Some((lo, hi)) = fscore::fast::key_range_of_port(port) {
         let aops = F2fsAs { port };
         let fm = fm_of(port, &aops, WritePolicy::Back);
@@ -1012,6 +1011,13 @@ fn sync_volume(port: u32, pid: u32, kind: u64, fh: Option<u64>) -> R<Message> {
             budget = budget.saturating_sub(w + f);
         }
     }
+}
+
+/// sync(2) / syncfs(2) of one mount: every dirty page (mapped too) through `writepages`, the commit, then for syncfs
+/// the superblock errseq of the open file `fh` (an error is reported once per open file). Err carries the errno; Ok
+/// the commit's reply.
+fn sync_volume(port: u32, pid: u32, kind: u64, fh: Option<u64>) -> R<Message> {
+    flush_all(port);
     let rep = fsync_port(port, pid, 0, kind);
     let commit = mret(&rep).map(|_| ());
     if kind != FSYNC_KIND_SYNCFS { commit?; return Ok(rep); }
