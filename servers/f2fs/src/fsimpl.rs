@@ -523,7 +523,7 @@ impl fscore::InodeOps for F2fsFs {
         let (e, slot, pa) = self.wr(pid, |ms| {
             let ino = mk_node(ms, d, name, &NewNode::Reg, mode)?;
             let e = entry_of(ms, ino)?;
-            let slot = open_slot(ms, ino, fl, None)?;
+            let slot = open_slot(ms, ino, fl, None, false)?;
             Ok((e, slot, PostAttrs { dir: attr_of(ms, d).ok(), ..PostAttrs::NONE }))
         })?;
         let sample = maps_of(self.port).peek(e.ino).map_or(0, |m| m.err.sample());
@@ -685,7 +685,9 @@ impl fscore::FileOps for F2fsFs {
         // Only an open that can write is throttled (the old path's `open_w`): a reader, above all a no-sleep caller
         // such as request_firmware under a spin lock, must never run or wait out a checkpoint.
         let can_write = fl & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0;
-        let r = if can_write { run_mutating(port, |ms| open_slot(ms, i, fl, gen)) } else { with_mount(port, |ms| open_slot(ms, i, fl, gen)) }
+        // Only a plain read-only open may take a slot from the magazine (lane f2fsmag, `f2fs.fastopen=3`).
+        let mag = !can_write && fl & O_DIRECT == 0 && crate::mag_enabled();
+        let r = if can_write { run_mutating(port, |ms| open_slot(ms, i, fl, gen, false)) } else { with_mount(port, |ms| open_slot(ms, i, fl, gen, mag)) }
             .unwrap_or(Err(X_EIO))?;
         let sample = maps_of(self.port).peek(ino).map_or(0, |m| m.err.sample());
         self.note_since(r as u64, sample);
@@ -708,7 +710,9 @@ impl fscore::FileOps for F2fsFs {
         // sees it reported, with no opener and no dirty pages; or until the inode is freed).
         // `forget_if` checks under the map lock that no writeback holds the mapping, so no error is lost in between.
         maps_of(self.port).forget_if(ino, |m| m.err.raw() == 0);
-        if crate::fast_close(self.port, fh.0 as usize) {
+        if let Some(ino) = crate::mag_release(self.port, fh.0 as usize) {
+            crate::mag_closed(self.port, ino);
+        } else if crate::fast_close(self.port, fh.0 as usize) {
         } else if sched::irqctx::can_sleep() {
             let _ = with_mount(self.port, |ms| handle_close(ms, fh.0));
         } else {
@@ -1026,9 +1030,19 @@ pub(crate) fn attach(port: u32, mount_point: &'static str, ro: bool) {
     fscore::serve::register(port, s);
 }
 
-pub(crate) fn detach(port: u32) {
-    if let Some(sv) = fscore::serve::get(port) {
-        fscore::serve::unregister(port);
+/// First half of the unmount's detach, run BEFORE F2FS_MOUNTS is taken: the mount leaves the fscore registry.
+/// `unregister` takes the registry's write lock, which an open in flight holds for reading while it waits for
+/// F2FS_MOUNTS (`with_direct_open` -> `Serve::open_direct` -> `FileOps::open` -> `with_mount`): calling it under
+/// F2FS_MOUNTS deadlocked an unmount against any concurrent open (lane f2fsmag, the unmount-in-flight test).
+pub(crate) fn unregister_early(port: u32) -> Option<Arc<fscore::serve::Serve>> {
+    let sv = fscore::serve::get(port)?;
+    fscore::serve::unregister(port);
+    Some(sv)
+}
+
+/// Second half, under F2FS_MOUNTS: `sv` is what `unregister_early` returned.
+pub(crate) fn detach(port: u32, sv: Option<Arc<fscore::serve::Serve>>) {
+    if let Some(sv) = sv {
         sv.shutdown();
     }
     // The open files of the mount are gone: drop their syncfs samples (a reused (port, fh) must not inherit one).
@@ -1086,7 +1100,7 @@ fn open_delay() {
     if us != 0 { nap(us as u64 * 1000); }
 }
 
-fn open_slot(ms: &mut MountState, i: u32, fl: u64, gen: Option<u32>) -> R<usize> {
+fn open_slot(ms: &mut MountState, i: u32, fl: u64, gen: Option<u32>, mag: bool) -> R<usize> {
     let writable = fl & (O_WRONLY | O_RDWR) != 0;
     let trunc = fl & O_TRUNC != 0;
     if ms.read_only && (writable || trunc) { return Err(X_EROFS); }
@@ -1102,29 +1116,55 @@ fn open_slot(ms: &mut MountState, i: u32, fl: u64, gen: Option<u32>) -> R<usize>
         if f & FS_APPEND_FL != 0 && (trunc || (writable && fl & O_APPEND == 0)) { return Err(X_EPERM); }
         if (writable || trunc) && !lx_convert_inline(ms, i) { return Err(X_ENOSPC); }
     }
+    if mag && fmt == S_IFREG {
+        // The magazine's slot is already `in_use, parked` in `open_files`: only SLOT_FAST changes, and only when the
+        // run is kept (`mag_post`), so a doomed round has nothing to undo.
+        ms.mag_want = true; // topped up after the run is kept, when the magazine is short
+        if let Some(s) = crate::mag_peek(ms) {
+            if slot_fast_ensure(ms.port, s) {
+                if s < ms.open_paths.len() { ms.open_paths[s] = None; }
+                ms.mag_claim = crate::MagClaim { slot: s as u32 + 1, ino: i, dio: false, convert: false };
+                return Ok(s);
+            }
+        }
+    }
+    let mut convert = false;
     let slot = match ms.open_files.iter().position(|f| !f.in_use) {
         Some(s) => s,
         None => {
             let n = ms.open_files.len();
-            if n >= MAX_OPEN_FILES || !slot_fast_ensure(ms.port, n)
-                || ms.open_files.try_reserve_exact(OF_CHUNK).is_err()
-            {
-                report_open_files_full();
-                return Err(fscore::Errno(23));
+            if n >= MAX_OPEN_FILES {
+                // The table cannot grow: a parked slot of the magazine is an open slot nobody uses, so it is
+                // converted instead of reporting ENFILE (taken out of the magazine when the run is kept).
+                match crate::mag_peek(ms) {
+                    Some(s) => { convert = true; s }
+                    None => { report_open_files_full(); return Err(fscore::Errno(23)); }
+                }
+            } else {
+                if !slot_fast_ensure(ms.port, n)
+                    || ms.open_files.try_reserve_exact(OF_CHUNK).is_err()
+                {
+                    report_open_files_full();
+                    return Err(fscore::Errno(23));
+                }
+                if ms.open_paths.try_reserve_exact(OF_CHUNK).is_err() {
+                    report_open_files_full();
+                    return Err(fscore::Errno(23));
+                }
+                ms.open_files.resize(n + OF_CHUNK, OpenFile::empty());
+                ms.open_paths.resize_with(n + OF_CHUNK, || None);
+                n
             }
-            if ms.open_paths.try_reserve_exact(OF_CHUNK).is_err() {
-                report_open_files_full();
-                return Err(fscore::Errno(23));
-            }
-            ms.open_files.resize(n + OF_CHUNK, OpenFile::empty());
-            ms.open_paths.resize_with(n + OF_CHUNK, || None);
-            n
         }
     };
     if !of_log(ms, slot) { return Err(X_EIO); }
     ms.open_files[slot] = OpenFile { inode: i, writable, in_use: true, parked: false };
     if slot < ms.open_paths.len() { ms.open_paths[slot] = None; }
-    if !ms.cache.poisoned() { slot_opened(ms.port, slot, i, fl & O_DIRECT != 0); }
+    if convert {
+        ms.mag_claim = crate::MagClaim { slot: slot as u32 + 1, ino: i, dio: fl & O_DIRECT != 0, convert: true };
+    } else if !ms.cache.poisoned() {
+        slot_opened(ms.port, slot, i, fl & O_DIRECT != 0);
+    }
     Ok(slot)
 }
 

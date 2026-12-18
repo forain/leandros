@@ -21,6 +21,7 @@ use drivers::blkdev as virtio_blk;
 
 mod cpflags;
 mod lxchain;
+mod slotmag;
 mod durable;
 mod fsimpl;
 
@@ -1748,6 +1749,10 @@ struct MountState {
     /// contents (`of_log`; a request touches one slot, rarely two).
     of_undo:      [(usize, OpenFile); OF_UNDO_MAX],
     of_undo_n:    usize,
+    /// The magazine slot the current run's open took (applied only when the run is kept: `mag_post`).
+    mag_claim:    MagClaim,
+    /// The current run was a plain open that found the magazine short: refill it when the run is kept.
+    mag_want:     bool,
     /// Per-file fsync tracking (lane fsyncbatch): for each inode (hashed,
     /// `INO_MOD_SLOTS`; a collision only makes an fsync wait for a
     /// checkpoint it did not need), the number of the first checkpoint that
@@ -1830,6 +1835,9 @@ fn tracked<R>(ms: &mut MountState, f: &mut impl FnMut(&mut MountState) -> R) -> 
     let before = (ms.dirty_writes, ms.cache.dirtied, cp_pos(ms));
     ms.req_marked = false;
     let r = f(ms);
+    // A run that is not in no-I/O mode (or left it) is final: its magazine claim stands. A no-I/O run is judged by
+    // `probe_end`.
+    if ms.cache.probe == PROBE_OFF { mag_post(ms); }
     if !ms.req_marked && (ms.dirty_writes, ms.cache.dirtied, cp_pos(ms)) != before {
         mark_changed_global(ms);
     }
@@ -2111,6 +2119,8 @@ pub(crate) fn fast_close(port: u32, slot: usize) -> bool {
         return false;
     }
     let Some(s) = slot_fast(port, slot) else { return false };
+    // A parked slot is closed through the magazine (`mag_release`), never queued as an ordinary close.
+    if s.state.load(atomic::Ordering::Relaxed) != slotmag::ST_NONE { return false; }
     if orph_hit(port, s.ino.load(atomic::Ordering::Acquire)) { return false; }
     if s.ino.swap(0, atomic::Ordering::AcqRel) == 0 { return false; }
     let mut q = PENDING_CLOSE_FD.lock();
@@ -2277,8 +2287,13 @@ fn apply_pending_closes(g: &mut MountsGuard) {
         for slot in g.iter_mut() {
             if let Some(ref mut ms) = slot {
                 if ms.port == port && (file_id as usize) < ms.open_files.len() {
-                    ms.open_files[file_id as usize].in_use = false;
-                    slot_closed(port, file_id as usize);
+                    if ms.open_files[file_id as usize].parked {
+                        mag_bad();
+                        if let Some(ino) = mag_release(port, file_id as usize) { close_tail(ms, ino, true); }
+                    } else {
+                        ms.open_files[file_id as usize].in_use = false;
+                        slot_closed(port, file_id as usize);
+                    }
                 }
             }
         }
@@ -2357,6 +2372,7 @@ fn probe_begin(ms: &mut MountState) -> ProbeSnap {
 /// the block run it missed, with everything it changed undone.
 fn probe_end(ms: &mut MountState, snap: &ProbeSnap) -> Option<MissList> {
     let miss = ms.cache.probe_stop();
+    if miss.is_none() { mag_post(ms); } else { mag_drop(ms); }
     if miss.is_some() {
         for k in (0..ms.of_undo_n).rev() {
             let (slot, f) = ms.of_undo[k];
@@ -2843,15 +2859,15 @@ struct SlotFast {
     pos: atomic::AtomicU64,
     /// Opened with O_DIRECT: read/write bypass the page cache (lane odirect).
     dio: atomic::AtomicBool,
-    /// In the fast-open magazine (reserved, not owned by an open file).
-    parked: atomic::AtomicBool,
+    /// Magazine state of the slot (`slotmag::ST_*`): NONE for an ordinary slot.
+    state: atomic::AtomicU8,
 }
 
 impl SlotFast {
     const fn new() -> Self {
         SlotFast { lock: sched::ksync::KRawMutex::new(), ino: atomic::AtomicU32::new(0),
                    pos: atomic::AtomicU64::new(0), dio: atomic::AtomicBool::new(false),
-                   parked: atomic::AtomicBool::new(false) }
+                   state: atomic::AtomicU8::new(slotmag::ST_NONE) }
     }
 }
 
@@ -2898,6 +2914,195 @@ fn slot_opened(port: u32, slot: usize, ino: u32, dio: bool) {
 fn slot_closed(port: u32, slot: usize) {
     if let Some(s) = slot_fast(port, slot) { s.ino.store(0, atomic::Ordering::Release); }
 }
+
+// ── Open-slot magazine (lane f2fsmag; design fsmeta-f2fsmlock.md 2.1 and 7) ───────────────────────────────────────────
+//
+// Knob `f2fs.fastopen=3`: the locked open of a plain O_RDONLY regular file takes its slot from a per-mount magazine of
+// reserved ("parked") slots instead of scanning for a free one. The magazine is filled and drained only under
+// F2FS_MOUNTS, in a run that is KEPT; a probe round that is undone never touches it (a claim is a note in
+// `MountState.mag_claim`, applied by `mag_post` when `probe_end`/`tracked` keep the run, dropped by `mag_drop`
+// otherwise). Slot states and transitions: `slotmag.rs`. The magazine's spinlock also orders every transition against
+// the unmount/mount reset of the per-index tables, so a close that resolved the mount before it went away cannot
+// touch the next mount at the same index.
+
+static MAG: [sched::ksync::KSpinLock<slotmag::Mag>; MAX_MOUNTS] =
+    [const { sched::ksync::KSpinLock::new(slotmag::Mag::new()) }; MAX_MOUNTS];
+static MAG_CLAIMS: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+static MAG_CONVERTS: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+static MAG_REFILLS: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+static MAG_CLOSES: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+/// A transition that cannot happen in correct code (double close, double push, wrong state, a parked slot reaching
+/// an ordinary close path). The guest tests assert it stays 0.
+static MAG_BAD: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+
+fn mag_bad() { MAG_BAD.fetch_add(1, atomic::Ordering::Relaxed); }
+
+/// `f2fs.fastopen=N` (default 0). 3 = the locked open takes its slots from the magazine; 1 and 2 are the fast
+/// open and its verify mode (lane f2fsfopen, not in this lane).
+fn fopen_mode() -> u32 {
+    static MODE: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
+    let mut m = MODE.load(atomic::Ordering::Relaxed);
+    if m == u32::MAX {
+        m = drivers::nvidia_probe::cmdline_opt("f2fs.fastopen").unwrap_or(0).min(3) as u32;
+        MODE.store(m, atomic::Ordering::Relaxed);
+    }
+    m
+}
+fn mag_enabled() -> bool { fopen_mode() == 3 }
+
+/// A magazine slot the current run's open took: applied by `mag_post` only if the run is kept.
+#[derive(Clone, Copy)]
+struct MagClaim {
+    /// slot + 1; 0 = no claim.
+    slot: u32,
+    ino: u32,
+    dio: bool,
+    /// The slot leaves the magazine for good (the table is full): `open_files[slot]` was rewritten as an ordinary
+    /// slot in the run (logged, so a doomed run undoes it).
+    convert: bool,
+}
+impl MagClaim {
+    const NONE: Self = MagClaim { slot: 0, ino: 0, dio: false, convert: false };
+}
+
+/// The slot an open of this mount would take from the magazine, without taking it.
+fn mag_peek(ms: &MountState) -> Option<usize> {
+    let m = orph_mount(ms.port)?;
+    let s = { let g = MAG[m].lock(); if g.port != ms.port { return None; } g.peek()? as usize };
+    match ms.open_files.get(s) {
+        Some(f) if f.in_use && f.parked => Some(s),
+        _ => { mag_bad(); None }
+    }
+}
+
+/// The run was kept (under F2FS_MOUNTS): apply its magazine claim, then refill when it asked.
+fn mag_post(ms: &mut MountState) {
+    let c = core::mem::replace(&mut ms.mag_claim, MagClaim::NONE);
+    if c.slot != 0 { mag_take_claim(ms, c); }
+    if core::mem::take(&mut ms.mag_want) { mag_refill(ms); }
+}
+
+/// The run is undone: forget its claim (the magazine was never touched).
+fn mag_drop(ms: &mut MountState) {
+    ms.mag_claim = MagClaim::NONE;
+    ms.mag_want = false;
+}
+
+/// IN_MAG -> TRANSIT -> OWNED (or NONE when `convert`), and the slot's open-file view is published.
+fn mag_take_claim(ms: &mut MountState, c: MagClaim) {
+    let s = c.slot as usize - 1;
+    let (Some(m), Some(sf)) = (orph_mount(ms.port), slot_fast(ms.port, s)) else { mag_bad(); return };
+    let ok = {
+        let mut g = MAG[m].lock();
+        let ok = g.port == ms.port && g.remove(s as u16) && slotmag::take(&sf.state);
+        if ok && c.convert { g.forget_one(); }
+        ok
+    };
+    if !ok { mag_bad(); }
+    sf.pos.store(0, atomic::Ordering::Relaxed);
+    sf.dio.store(c.dio, atomic::Ordering::Relaxed);
+    if c.convert {
+        sf.state.store(slotmag::ST_NONE, atomic::Ordering::Release);
+        sf.ino.store(c.ino, atomic::Ordering::Release);
+        MAG_CONVERTS.fetch_add(1, atomic::Ordering::Relaxed);
+    } else {
+        if !slotmag::publish(&sf.state, &sf.ino, c.ino) {
+            mag_bad();
+            sf.ino.store(c.ino, atomic::Ordering::Release);
+            sf.state.store(slotmag::ST_OWNED, atomic::Ordering::Release);
+        }
+        MAG_CLAIMS.fetch_add(1, atomic::Ordering::Relaxed);
+    }
+}
+
+/// Park free slots until the magazine is topped up. Only in a kept run, as the last thing it does; never grows the
+/// table and never exceeds `PARKED_MAX` parked slots in total.
+fn mag_refill(ms: &mut MountState) {
+    let Some(m) = orph_mount(ms.port) else { return };
+    let mut want = {
+        let g = MAG[m].lock();
+        if g.port != ms.port || g.len() >= slotmag::REFILL_LOW || !g.can_park() { return; }
+        slotmag::REFILL_BATCH.min(slotmag::PARKED_MAX - g.parked())
+    };
+    for s in 0..ms.open_files.len() {
+        if want == 0 { break; }
+        if ms.open_files[s].in_use { continue; }
+        let Some(sf) = slot_fast(ms.port, s) else { continue };
+        if !slotmag::park(&sf.state, &sf.ino) { mag_bad(); continue; }
+        ms.open_files[s] = OpenFile { inode: 0, writable: false, in_use: true, parked: true };
+        if s < ms.open_paths.len() { ms.open_paths[s] = None; }
+        if !MAG[m].lock().park(ms.port, s as u16) {
+            mag_bad();
+            ms.open_files[s].in_use = false;
+            ms.open_files[s].parked = false;
+            sf.state.store(slotmag::ST_NONE, atomic::Ordering::Release);
+            break;
+        }
+        MAG_REFILLS.fetch_add(1, atomic::Ordering::Relaxed);
+        want -= 1;
+    }
+}
+
+/// Close of an open file that sits on a parked slot, in any context, with no mount lock: OWNED -> TRANSIT ->
+/// IN_MAG and the slot goes back on the magazine. `Some(ino)` = it was such a slot and this call closed it;
+/// `None` = not a parked slot (or not owned: a double close, or the mount is gone), nothing touched.
+fn mag_release(port: u32, slot: usize) -> Option<u32> {
+    if !mag_enabled() { return None; }
+    let m = orph_mount(port)?;
+    let sf = slot_fast(port, slot)?;
+    if sf.state.load(atomic::Ordering::Acquire) == slotmag::ST_NONE { return None; }
+    let mut g = MAG[m].lock();
+    if g.port != port { return None; }
+    let ino = slotmag::release(&sf.state, &sf.ino)?;
+    if !(slotmag::give_back(&sf.state) && g.give_back(port, slot as u16)) { mag_bad(); }
+    drop(g);
+    MAG_CLOSES.fetch_add(1, atomic::Ordering::Relaxed);
+    Some(ino)
+}
+
+/// What the close of a parked slot owes after `mag_release`: the last close of an inode whose last name is gone.
+/// Only an orphan needs the mount; a close that cannot sleep leaves it to `reap_orphans` (<= 1 s, now that the slot
+/// reads as free).
+fn mag_closed(port: u32, ino: u32) {
+    if ino != 0 && orph_hit(port, ino) && sched::irqctx::can_sleep() {
+        let _ = with_mount(port, |ms| close_tail(ms, ino, true));
+    }
+}
+
+/// Unmount, after the mount's `CP_SEQ` port is cleared: the magazine and every per-index slot state of mount index
+/// `m` are reset, so a close that resolved the mount earlier finds nothing, and the next mount at this index starts
+/// clean. Returns how many slots were owned by open files.
+fn mag_teardown(m: usize) -> usize {
+    let mut g = MAG[m].lock();
+    g.reset(0);
+    mag_clear_tables(m).0
+}
+
+/// Mount, before the mount's port is published at index `m`: the tables must already be clear (counted if not).
+fn mag_setup(m: usize, port: u32) {
+    let mut g = MAG[m].lock();
+    if mag_clear_tables(m) != (0, 0) { mag_bad(); }
+    g.reset(port);
+}
+
+/// Reset every `SLOT_FAST` of index `m` to the unparked, unowned state; the number of owned parked slots found.
+fn mag_clear_tables(m: usize) -> (usize, usize) {
+    let (mut owned, mut other) = (0, 0);
+    for c in SLOT_FAST[m].iter() {
+        let p = c.load(atomic::Ordering::Acquire);
+        if p.is_null() { continue; }
+        for sf in unsafe { (*p).iter() } {
+            match sf.state.load(atomic::Ordering::Relaxed) {
+                slotmag::ST_NONE => {}
+                slotmag::ST_OWNED => owned += 1,
+                _ => other += 1,
+            }
+            slotmag::reset(&sf.state, &sf.ino);
+        }
+    }
+    (owned, other)
+}
+
 
 
 /// `(mount port, inode)` back from a page-cache key.
@@ -7186,36 +7391,49 @@ impl MountState {
 
 fn handle_close(ms: &mut MountState, file_id: u64) -> Message {
     let slot = file_id as usize;
+    if slot < ms.open_files.len() && ms.open_files[slot].parked {
+        // A parked slot is closed through the magazine before any ordinary close path (`release`,
+        // `close_slot_raw`); arriving here is a bug. Count it and close it the parked way, never as an ordinary
+        // slot: `in_use` stays set and the magazine owns the slot.
+        mag_bad();
+        if let Some(ino) = mag_release(ms.port, slot) { close_tail(ms, ino, true); }
+        return ok_reply();
+    }
     if slot < ms.open_files.len() && of_log(ms, slot) {
         let was_open = ms.open_files[slot].in_use;
         let ino = of_ino(ms, slot).map_or(0, |x| x.0);
         ms.open_files[slot].in_use = false;
-        if !ms.cache.poisoned() {
-            slot_closed(ms.port, slot);
-            // The last close of a file whose last name is gone: its pages
-            // will never be read again.
-            let key = page_cache_key(ms.port, ino);
-            if was_open && mm::pagecache::is_orphan(key) && !ino_is_open(ms, ino) {
-                mm::pagecache::drop_file(key);
-            }
-        }
-        // The last close of an inode whose last name is gone (unlink or
-        // rmdir while open): reclaim it now (lane f2fsync; it used to leak,
-        // e.g. every directory `rm -rf` removed through an open descriptor).
-        // A mapping that outlives the last close is handled by `reap_orphans`.
-        // Only an inode unlinked while open is in `ms.orphans` (every such path pushes it); the others used to
-        // pay an open-file scan, the MMAP_PINS lock and an inode-block read per close.
-        if was_open && ino != 0 && ms.orphans.contains(&ino) && !ino_is_open(ms, ino) {
-            // Done with it: drop the id so a stale entry cannot outlive the
-            // inode (skipped when the cache is poisoned: a doomed run is
-            // undone and the inode lives on).
-            if reclaim_orphan(ms, ino, false) && !ms.cache.poisoned() {
-                ms.orphans.retain(|&i| i != ino);
-                orphan_rebuild(ms);
-            }
-        }
+        if !ms.cache.poisoned() { slot_closed(ms.port, slot); }
+        close_tail(ms, ino, was_open);
     }
     ok_reply()
+}
+
+/// What the last close of `ino` owes once its slot reads as closed.
+fn close_tail(ms: &mut MountState, ino: u32, was_open: bool) {
+    if !ms.cache.poisoned() {
+        // The last close of a file whose last name is gone: its pages
+        // will never be read again.
+        let key = page_cache_key(ms.port, ino);
+        if was_open && mm::pagecache::is_orphan(key) && !ino_is_open(ms, ino) {
+            mm::pagecache::drop_file(key);
+        }
+    }
+    // The last close of an inode whose last name is gone (unlink or
+    // rmdir while open): reclaim it now (lane f2fsync; it used to leak,
+    // e.g. every directory `rm -rf` removed through an open descriptor).
+    // A mapping that outlives the last close is handled by `reap_orphans`.
+    // Only an inode unlinked while open is in `ms.orphans` (every such path pushes it); the others used to
+    // pay an open-file scan, the MMAP_PINS lock and an inode-block read per close.
+    if was_open && ino != 0 && ms.orphans.contains(&ino) && !ino_is_open(ms, ino) {
+        // Done with it: drop the id so a stale entry cannot outlive the
+        // inode (skipped when the cache is poisoned: a doomed run is
+        // undone and the inode lives on).
+        if reclaim_orphan(ms, ino, false) && !ms.cache.poisoned() {
+            ms.orphans.retain(|&i| i != ino);
+            orphan_rebuild(ms);
+        }
+    }
 }
 
 /// True if any open descriptor on this mount still names `ino`.
@@ -8385,6 +8603,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).read_only).write(read_only);
         core::ptr::addr_of_mut!((*p).of_undo).write([(0, OpenFile::empty()); OF_UNDO_MAX]);
         core::ptr::addr_of_mut!((*p).of_undo_n).write(0);
+        core::ptr::addr_of_mut!((*p).mag_claim).write(MagClaim::NONE);
+        core::ptr::addr_of_mut!((*p).mag_want).write(false);
         core::ptr::addr_of_mut!((*p).ino_mod).write(alloc::vec![0u64; INO_MOD_SLOTS]);
         core::ptr::addr_of_mut!((*p).mod_global).write(0);
         core::ptr::addr_of_mut!((*p).req_ino).write(0);
@@ -8409,6 +8629,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let s = &CP_SEQ[slot_idx];
     s.done.store(s.started.load(atomic::Ordering::SeqCst), atomic::Ordering::SeqCst);
     durable::committed_init(slot_idx, cp.ver);
+    mag_setup(slot_idx, port);
     s.port.store(port, atomic::Ordering::Release);
     durable::crash_arm(dev_idx, mount_point);
     if let Some(ms) = mounts[slot_idx].as_deref_mut() {
@@ -8561,6 +8782,8 @@ pub fn close_by_port(port: u32, file_id: u64) {
 
 /// Close open-file slot `file_id` of the mount at `port` (no descriptor translation).
 fn close_slot_raw(port: u32, file_id: u64) {
+    // A parked slot is closed lock-free through the magazine (this context may not sleep).
+    if let Some(ino) = mag_release(port, file_id as usize) { mag_closed(port, ino); return; }
     let mut mounts = if sched::irqctx::can_sleep() {
         lock_mounts()
     } else {
@@ -8574,8 +8797,13 @@ fn close_slot_raw(port: u32, file_id: u64) {
             if ms.port == port {
                 let idx = file_id as usize;
                 if idx < ms.open_files.len() {
-                    ms.open_files[idx].in_use = false;
-                    slot_closed(port, idx);
+                    if ms.open_files[idx].parked {
+                        mag_bad();
+                        if let Some(ino) = mag_release(port, idx) { close_tail(ms, ino, true); }
+                    } else {
+                        ms.open_files[idx].in_use = false;
+                        slot_closed(port, idx);
+                    }
                 }
                 return;
             }
@@ -8591,10 +8819,13 @@ pub fn dev_mounted(dev_idx: usize) -> bool {
 /// Unmount the F2FS volume mounted at `mount_point`.
 /// Returns true on success, false if no volume was mounted at that point.
 pub fn unmount(mount_point: &str) -> bool {
+    // The mount leaves the fscore registry before F2FS_MOUNTS is taken (see `fsimpl::unregister_early`).
+    let early_port = lock_mounts().iter().flatten().find(|m| m.mount_prefix == mount_point).map(|m| m.port);
+    let early_sv = early_port.and_then(fsimpl::unregister_early);
     let mut mounts = lock_mounts();
     if let Some(slot_idx) = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point)) {
         if let Some(mut ms) = mounts[slot_idx].take() {
-            fsimpl::detach(ms.port);
+            fsimpl::detach(ms.port, early_sv);
             // Flush cache and checkpoint, marked as a clean unmount.
             // Orphans still held by a mapping go first (lane f2fsfu).
             if !ms.read_only {
@@ -8618,6 +8849,18 @@ pub fn unmount(mount_point: &str) -> bool {
                 dbg_str("\n");
             }
             CP_SEQ[slot_idx].port.store(0, atomic::Ordering::Release);
+            // The magazine and the per-index slot tables are reset for the next mount at this index (a close that
+            // resolved this mount earlier now finds the magazine owned by no one).
+            let busy = mag_teardown(slot_idx);
+            if MAG_CLAIMS.load(atomic::Ordering::Relaxed) + MAG_CONVERTS.load(atomic::Ordering::Relaxed) != 0 || MAG_BAD.load(atomic::Ordering::Relaxed) != 0 {
+                dbg_str("[F2FS] slotmag: claims "); dbg_dec(MAG_CLAIMS.load(atomic::Ordering::Relaxed) as usize);
+                dbg_str(" converts "); dbg_dec(MAG_CONVERTS.load(atomic::Ordering::Relaxed) as usize);
+                dbg_str(" refills "); dbg_dec(MAG_REFILLS.load(atomic::Ordering::Relaxed) as usize);
+                dbg_str(" closes "); dbg_dec(MAG_CLOSES.load(atomic::Ordering::Relaxed) as usize);
+                dbg_str(" busy-at-unmount "); dbg_dec(busy);
+                dbg_str(" bad "); dbg_dec(MAG_BAD.load(atomic::Ordering::Relaxed) as usize);
+                dbg_str("\n");
+            }
             // Queued fast closes and deferred closes of this port die with the mount.
             {
                 let mut q = PENDING_CLOSE_FD.lock();
