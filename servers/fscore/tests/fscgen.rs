@@ -1,0 +1,106 @@
+//! `fscore.fillg` seed guards: the attribute and dentry a create/link seeds must not outlive a mutation that reached
+//! the new name between the filesystem call and the seed, nor a `bump_ns_gen` made during the call.
+use fscore::proto::*;
+use fscore::serve::{set_fillg_mode, Host, Serve};
+use fscore::testfs::RamFs;
+use fscore::*;
+use ipc::Message;
+use std::sync::{Arc, Mutex};
+
+struct H { paths: Mutex<Vec<Vec<u8>>>, last: Mutex<Option<Attr>> }
+impl H {
+    fn new() -> H { H { paths: Mutex::new(vec![]), last: Mutex::new(None) } }
+    fn p(&self, s: &str) -> u64 { let mut v = self.paths.lock().unwrap(); v.push(s.as_bytes().to_vec()); v.len() as u64 }
+}
+impl Host for H {
+    fn cred(&self, _: u32) -> xattr::Cred { xattr::Cred::ROOT }
+    fn cstr<'a>(&self, p: u64) -> &'a [u8] { let v = self.paths.lock().unwrap()[p as usize - 1].clone(); Box::leak(v.into_boxed_slice()) }
+    fn put(&self, _: u64, _: &[u8]) -> bool { true }
+    fn write_stat(&self, _: u64, _: u64, a: &Attr) { *self.last.lock().unwrap() = Some(*a); }
+    fn write_statfs(&self, _: u64, _: &StatFs) {}
+    fn now_ns(&self) -> u64 { 0 }
+    fn strict_links(&self) -> bool { false }
+    fn redirect(&self, _: &[u8], _: &[u8]) {}
+}
+
+struct T { sv: Arc<Serve>, fs: Arc<RamFs>, h: H }
+impl T {
+    fn new() -> T { set_fillg_mode(1); let fs = RamFs::new(); T { sv: Serve::new(fs.clone(), "/"), fs, h: H::new() } }
+    fn op(&self, tag: u64, paths: &[&str], extra: &[u64]) -> i64 {
+        let mut a: Vec<u64> = paths.iter().map(|p| self.h.p(p)).collect();
+        a.extend_from_slice(extra);
+        let mut m = Message::empty();
+        m.tag = tag;
+        for (i, x) in a.iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes()); }
+        let r = self.sv.handle(&self.h, &m, 1);
+        i64::from_le_bytes(r.data[0..8].try_into().unwrap())
+    }
+    fn stat(&self, path: &str) -> Result<Attr, i64> {
+        let r = self.op(VFS_STAT, &[path], &[0]);
+        if r != 0 { return Err(r); }
+        Ok(self.h.last.lock().unwrap().take().unwrap())
+    }
+    fn hook(&self, f: impl Fn(u64) + Send + Sync + 'static) { *self.fs.after_create.lock() = Some(Arc::new(f)); }
+    fn unhook(&self) { *self.fs.after_create.lock() = None; }
+}
+
+fn grow(fs: &RamFs, sv: &Serve, ino: u64) {
+    let sa = SetAttr { mask: sa::SIZE, size: 4096, ..Default::default() };
+    fs.setattr(Ino(ino), &sa, &Cx::root()).unwrap();
+    sv.drop_inode(ino);
+}
+
+/// A setattr + drop_inode of the new inode lands between create_x and the seed: the attribute seed must be skipped.
+#[test]
+fn create_seed_skips_attr_after_concurrent_setattr() {
+    let t = T::new();
+    let (fs, sv) = (t.fs.clone(), t.sv.clone());
+    t.hook(move |ino| grow(&fs, &sv, ino));
+    assert_eq!(t.op(VFS_MKNOD, &["/f"], &[0o644, (S_IFREG >> 12) as u64, 0]), 0);
+    t.unhook();
+    assert_eq!(t.stat("/f").unwrap().size, 4096, "stale size=0 attribute seeded by the create");
+}
+
+/// The source of a LINK is reachable before the call: a setattr + drop_inode during link_x must kill the attribute seed.
+#[test]
+fn link_seed_skips_attr_after_concurrent_setattr() {
+    let t = T::new();
+    assert_eq!(t.op(VFS_MKNOD, &["/s"], &[0o644, (S_IFREG >> 12) as u64, 0]), 0);
+    assert_eq!(t.stat("/s").unwrap().size, 0);
+    let (fs, sv) = (t.fs.clone(), t.sv.clone());
+    t.hook(move |ino| grow(&fs, &sv, ino));
+    assert_eq!(t.op(VFS_LINK, &["/s", "/d"], &[]), 0);
+    t.unhook();
+    assert_eq!(t.stat("/d").unwrap().size, 4096, "stale attribute seeded by the link");
+    assert_eq!(t.stat("/s").unwrap().size, 4096);
+}
+
+/// bump_ns_gen moves only inval_seq and the epoch: a seed made after it must carry the epoch read before the call,
+/// so the dentry of a name the filesystem has since lost is not served.
+#[test]
+fn seed_epoch_read_before_the_call() {
+    let t = T::new();
+    let (fs, sv) = (t.fs.clone(), t.sv.clone());
+    t.hook(move |_| {
+        fs.unlink(fs.root(), b"g", false, &Cx::root()).unwrap();
+        sv.bump_ns_gen();
+    });
+    assert_eq!(t.op(VFS_MKNOD, &["/g"], &[0o644, (S_IFREG >> 12) as u64, 0]), 0);
+    t.unhook();
+    for _ in 0..3 { assert!(t.stat("/g").is_err(), "dentry seeded under a stale epoch was served"); }
+}
+
+/// A fill (READDIRPLUS reply) carries the epoch read before its request: a bump_ns_gen that ran meanwhile makes the
+/// seeded dentry a miss even when the caller's `seq` was refreshed, so a name the filesystem lost is not served.
+#[test]
+fn seed_fill_uses_epoch_from_before_the_request() {
+    let t = T::new();
+    let root = t.fs.root();
+    let e = t.fs.create(root, b"h", NewNode::Reg, 0o644, &Cx::root()).unwrap();
+    let ep = t.sv.fill_epoch();
+    t.fs.unlink(root, b"h", false, &Cx::root()).unwrap();
+    t.sv.bump_ns_gen();
+    let seq = t.sv.fill_seq();
+    t.sv.seed_fill_ep(&t.h, root.0, b"h", &e, seq, ep);
+    for _ in 0..3 { assert!(t.stat("/h").is_err(), "fill seeded under the epoch read after the request"); }
+}

@@ -523,7 +523,7 @@ impl fscore::InodeOps for F2fsFs {
         let (e, slot, pa) = self.wr(pid, |ms| {
             let ino = mk_node(ms, d, name, &NewNode::Reg, mode)?;
             let e = entry_of(ms, ino)?;
-            let slot = open_slot(ms, ino, fl)?;
+            let slot = open_slot(ms, ino, fl, None)?;
             Ok((e, slot, PostAttrs { dir: attr_of(ms, d).ok(), ..PostAttrs::NONE }))
         })?;
         let sample = maps_of(self.port).peek(e.ino).map_or(0, |m| m.err.sample());
@@ -676,14 +676,16 @@ impl fscore::FileOps for F2fsFs {
         }).ok_or(X_EIO)?;
         mret(&m).map(|v| v as i64)
     }
-    fn open(&self, ino: Ino, flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
+    fn open_window(&self) { open_delay(); }
+    fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> { self.open_gen(ino, flags, None, cx) }
+    fn open_gen(&self, ino: Ino, flags: u32, gen: Option<u32>, _cx: &Cx) -> R<(Fh, OpenFlags)> {
         let i = i32_of(ino)?;
         let fl = flags as u64;
         let port = self.port;
         // Only an open that can write is throttled (the old path's `open_w`): a reader, above all a no-sleep caller
         // such as request_firmware under a spin lock, must never run or wait out a checkpoint.
         let can_write = fl & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0;
-        let r = if can_write { run_mutating(port, |ms| open_slot(ms, i, fl)) } else { with_mount(port, |ms| open_slot(ms, i, fl)) }
+        let r = if can_write { run_mutating(port, |ms| open_slot(ms, i, fl, gen)) } else { with_mount(port, |ms| open_slot(ms, i, fl, gen)) }
             .unwrap_or(Err(X_EIO))?;
         let sample = maps_of(self.port).peek(ino).map_or(0, |m| m.err.sample());
         self.note_since(r as u64, sample);
@@ -1072,13 +1074,27 @@ pub(crate) fn route(msg: &Message, caller_pid: u32, port: u32) -> Option<Message
 }
 
 /// The open of `i` with flags `fl` under the mount lock: slot allocation, log, fast slot.
-fn open_slot(ms: &mut MountState, i: u32, fl: u64) -> R<usize> {
+/// `f2fs.opendelay_us=N` (test only, default off): every open parks N microseconds before it takes the mount, widening
+/// the window between fscore's lookup and the locked open so a test can race an unlink + reuse into it.
+fn open_delay() {
+    static US: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
+    let mut us = US.load(atomic::Ordering::Relaxed);
+    if us == u32::MAX {
+        us = drivers::nvidia_probe::cmdline_opt("f2fs.opendelay_us").unwrap_or(0).min(10_000_000) as u32;
+        US.store(us, atomic::Ordering::Relaxed);
+    }
+    if us != 0 { nap(us as u64 * 1000); }
+}
+
+fn open_slot(ms: &mut MountState, i: u32, fl: u64, gen: Option<u32>) -> R<usize> {
     let writable = fl & (O_WRONLY | O_RDWR) != 0;
     let trunc = fl & O_TRUNC != 0;
     if ms.read_only && (writable || trunc) { return Err(X_EROFS); }
     if crate::io_err(ms.dev) && (writable || trunc) { return Err(X_EIO); } // fail-stop
     let a = nat_lookup(ms, i);
     if a == 0 { return Err(X_ESTALE); }
+    // The generic layer resolved (ino, gen); the nid may since have been freed and reused by another file.
+    if let Some(g) = gen { if attr_of(ms, i)?.gen != g { return Err(X_ESTALE); } }
     let fmt = inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT;
     if fmt == S_IFREG {
         let f = iflags_of(ms, i);

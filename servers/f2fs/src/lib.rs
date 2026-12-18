@@ -1682,6 +1682,8 @@ impl OpenFile {
 // ── Per-mount state ───────────────────────────────────────────────────────────
 
 struct MountState {
+    /// Last i_generation handed out on this mount (24 bits, see `create_inode`).
+    igen:         u32,
     dev:          usize,
     port:         u32,
     mount_prefix: &'static str,
@@ -5829,9 +5831,14 @@ fn create_inode(ms: &mut MountState, mode: u16, uid: u32, gid: u32,
     inode_set_mtime(&mut buf, now);
     inode_set_ctime(&mut buf, now);
     w32(&mut buf, 84, parent_ino); // i_pino
-    // i_generation (@68): a fresh nonzero value per inode so a reused inode
-    // number never answers a stale file handle.
-    w32(&mut buf, 68, ((now.1 as u32 ^ (now.0 as u32).wrapping_mul(0x9E37_79B1)) & 0x00FF_FFFF) | 1); // 24 bits: the FIFO open reply and the VFS_INO_PATH reply carry it whole above bit 32 (a longer one would be truncated and could alias a reused inode's FIFO ring)
+    // i_generation (@68): a per-mount counter, so a reused inode number never repeats a generation a stale
+    // reference (lookup before the free) still holds: values are distinct for 2^24-1 creations. Nonzero. 24 bits: the
+    // FIFO open reply and the VFS_INO_PATH reply carry it whole above bit 32 (a longer one would be truncated and could
+    // alias a reused inode's FIFO ring). Persisted in the inode block; the counter is re-seeded from the checkpoint
+    // version at mount, which only grows over a crash or remount, and no reference survives a mount.
+    ms.igen = ms.igen.wrapping_add(1) & 0x00FF_FFFF;
+    if ms.igen == 0 { ms.igen = 1; }
+    w32(&mut buf, 68, ms.igen);
     let namelen = name.len().min(255) as u32;
     w32(&mut buf, INO_NAMELEN, namelen);
     buf[INO_NAME..INO_NAME + namelen as usize].copy_from_slice(&name[..namelen as usize]);
@@ -8359,6 +8366,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let state: Box<MountState> = unsafe {
         let p = uninit.as_mut_ptr();
         core::ptr::addr_of_mut!((*p).dev).write(dev_idx);
+        core::ptr::addr_of_mut!((*p).igen).write((cp.ver as u32).wrapping_mul(0x9E37_79B1) & 0x00FF_FFFF);
         core::ptr::addr_of_mut!((*p).port).write(port);
         core::ptr::addr_of_mut!((*p).mount_prefix).write(mount_point);
         core::ptr::addr_of_mut!((*p).rel_prefixed).write(core::sync::atomic::AtomicBool::new(false));
