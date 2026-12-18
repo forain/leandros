@@ -507,8 +507,19 @@ impl Synth {
     fn intern(st: &mut St, dir: u64, name: &[u8], spec: Spec, tok: u64, want: u64) -> u64 {
         let is_dir = matches!(spec.kind, Kind::Dir(_));
         if let Some(ino) = st.nodes.get(&dir).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(name)).copied() {
-            let renewed = is_dir && st.nodes.get(&ino).map_or(false, |n| n.tok != tok && !n.dead);
-            if renewed { Self::retire_dyn(st, ino); Self::reap_dead(st, ino, false); }
+            let renewed = is_dir && st.nodes.get(&ino).map_or(false, |n| n.tok != tok);
+            if renewed {
+                // A different object under the same name (a reused pid): it gets a node, and so an inode number, of its own. A directory
+                // handle taken on the old one then names a retired node and never reaches the new object's files.
+                Self::retire_dyn(st, ino);
+                if let Some(k) = st.nodes.get_mut(&dir).and_then(|n| n.kids.as_mut()) { k.dyn_ids.remove(name); k.listing = None; }
+                if !Self::reap_dead(st, ino, true) {
+                    // Still held (open handles or a child that is): it leaves the name map; the sweep and the last release drop it.
+                    if let Some(n) = st.nodes.get_mut(&ino) { n.name = Vec::new(); n.parent = dir; }
+                }
+                st.rtombs.remove(&(dir, name.to_vec()));
+                return Self::intern(st, dir, name, spec, tok, 0);
+            }
             if let Some(k) = st.nodes.get_mut(&ino).and_then(|n| n.kids.as_mut()) { if renewed || !is_dir { k.listing = None; } }
             if let Some(n) = st.nodes.get_mut(&ino) {
                 let same = core::mem::discriminant(&n.spec.kind) == core::mem::discriminant(&spec.kind);
@@ -759,6 +770,8 @@ impl InodeOps for Synth {
         let prov = {
             let st = self.st.lock();
             let d = st.nodes.get(&dir.0).ok_or(ESTALE)?;
+            // A directory handle on a retired node (the process is gone, or its pid went to another one) finds nothing.
+            if d.dead { return Err(ENOENT); }
             let k = d.kids.as_ref().ok_or(ENOTDIR)?;
             if let Some(&i) = k.by_name.get(name) { return self.entry_of(&st, i); }
             Self::provider(&st, dir.0)
