@@ -32,6 +32,8 @@ struct NlSock {
     passcred: bool,
     /// Bumped on every enqueue: the poll edge sequence.
     gen: u64,
+    /// A uevent was dropped on queue overflow: the next recv fails once with ENOBUFS.
+    overrun: bool,
 }
 
 /// RTMGRP_* bits a NETLINK_ROUTE socket can bind (or NETLINK_ADD_MEMBERSHIP
@@ -63,7 +65,7 @@ pub fn create(ofd: u32, tgid: u32, netns: u16, proto: usize) {
     // bwrap checks nlmsg_pid == getpid() inside its new pid namespace.
     let vn = sched::pidns::pidns_of(tgid);
     let portid = if vn != 0 { sched::pidns::to_v(vn, tgid) } else { tgid };
-    m.insert(ofd, NlSock { pid: portid, ns: sched::ns::NsRef::get(netns), groups: 0, proto, peer: None, q: VecDeque::new(), passcred: false, gen: 0 });
+    m.insert(ofd, NlSock { pid: portid, ns: sched::ns::NsRef::get(netns), groups: 0, proto, peer: None, q: VecDeque::new(), passcred: false, gen: 0, overrun: false });
     NL_EVER.store(1, Ordering::Release);
 }
 
@@ -90,7 +92,7 @@ pub fn of(pid: u32, fd: usize) -> Option<u32> {
 
 /// (readable, edge sequence) for poll.
 pub fn poll_state(ofd: u32) -> (bool, u64) {
-    NL.lock().get(&ofd).map_or((false, 0), |s| (!s.q.is_empty(), s.gen))
+    NL.lock().get(&ofd).map_or((false, 0), |s| (!s.q.is_empty() || s.overrun, s.gen))
 }
 
 pub fn bind(ofd: u32, addr_ptr: usize, addrlen: usize) -> Message {
@@ -288,6 +290,7 @@ pub fn send_msg(ofd: u32, msghdr_ptr: usize) -> Message {
 fn next(ofd: u32, peek: bool) -> Result<Vec<u8>, i32> {
     let mut m = NL.lock();
     let s = m.get_mut(&ofd).ok_or(-9)?;
+    if s.overrun { s.overrun = false; return Err(-105); }
     if peek { s.q.front().cloned().ok_or(-11) } else { s.q.pop_front().ok_or(-11) }
 }
 
@@ -326,6 +329,7 @@ pub fn recv_msg(ofd: u32, msghdr_ptr: usize, flags: usize) -> Message {
     }
     let truncated = off < d.len();
     let mut ctl = 0usize;
+    let mut ctrunc = false;
     if NL.lock().get(&ofd).map_or(false, |s| s.passcred) {
         // struct cmsghdr { len=CMSG_LEN(12), SOL_SOCKET, SCM_CREDENTIALS } + struct ucred { pid 0, uid 0, gid 0 }: sent by the kernel.
         let (cptr, ccap) = (rd(32).unwrap_or(0), rd(40).unwrap_or(0));
@@ -335,9 +339,9 @@ pub fn recv_msg(ofd: u32, msghdr_ptr: usize, flags: usize) -> Message {
             c[8..12].copy_from_slice(&1i32.to_ne_bytes());
             c[12..16].copy_from_slice(&2i32.to_ne_bytes());
             if ucopy_out(cptr, &c) { ctl = if ccap >= 32 { 32 } else { 28 }; }
-        }
+        } else { ctrunc = true; }
     }
-    unsafe { write_msg_tail(msghdr_ptr, ctl, if truncated { MSG_TRUNC } else { 0 }); }
+    unsafe { write_msg_tail(msghdr_ptr, ctl, (if truncated { MSG_TRUNC } else { 0 }) | if ctrunc { 8 } else { 0 }); }
     val_reply(if flags & MSG_TRUNC_F != 0 { d.len() } else { off } as u64)
 }
 
@@ -357,8 +361,12 @@ pub fn uevent_deliver(msg: &[u8]) {
     {
         let mut m = NL.lock();
         for (&ofd, s) in m.iter_mut() {
-            if s.proto != NETLINK_KOBJECT_UEVENT || s.groups & 1 == 0 || s.ns.id() != 0 { continue; }
-            if s.q.len() < MAX_QUEUED { s.q.push_back(msg.to_vec()); s.gen += 1; keys.push(sock_state_key(ofd)); }
+            if s.proto != NETLINK_KOBJECT_UEVENT || s.groups & 1 == 0 { continue; }
+            // init netns and netns owned by the init userns (rootful containers); rootless ones get none.
+            let id = s.ns.id();
+            if id != 0 && sched::ns::owner_userns(2, id) != 0 { continue; }
+            if s.q.len() < MAX_QUEUED { s.q.push_back(msg.to_vec()); } else { s.overrun = true; }
+            s.gen += 1; keys.push(sock_state_key(ofd));
         }
     }
     if !keys.is_empty() { sock_state_moved(&keys); }

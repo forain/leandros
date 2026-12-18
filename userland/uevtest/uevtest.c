@@ -1,5 +1,7 @@
 // uevtest: NETLINK_KOBJECT_UEVENT receiver, libusb-style (SOCK_RAW|NONBLOCK|CLOEXEC, SO_PASSCRED, bind group 1).
 // uevtest init           : open+bind like libusb's hotplug init; exit 0 when that works.
+// uevtest ctrunc [secs] : one event with a too-short control buffer must set MSG_CTRUNC.
+// uevtest overflow [secs]: queue overflow reports ENOBUFS once (the host floods hotplug events, then touches /tmp/uevgo).
 // uevtest wait [secs]    : print kernel uevents until `secs` (default 60) pass or both a USB "add" and a
 //                          "remove" arrived from the kernel (pid 0, group 1, uid-0 credentials); exit 0 then.
 #define _GNU_SOURCE
@@ -23,6 +25,50 @@ static int open_uevent(void) {
     return fd;
 }
 
+// ctrunc [secs]: wait for one uevent, receiving with a control buffer shorter than the credentials cmsg;
+// the datagram must arrive with MSG_CTRUNC set (Linux: the cmsg does not fit).
+static int do_ctrunc(int secs) {
+    int fd = open_uevent();
+    if (fd < 0) return 1;
+    printf("uevtest: listening\n"); fflush(stdout);
+    for (time_t end = time(NULL) + secs; time(NULL) < end;) {
+        struct pollfd p = { fd, POLLIN, 0 };
+        if (poll(&p, 1, 1000) <= 0) continue;
+        char buf[4096], ctl[8];
+        struct iovec iov = { buf, sizeof buf };
+        struct msghdr mh = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof ctl };
+        ssize_t n = recvmsg(fd, &mh, 0);
+        if (n <= 0) continue;
+        int ok = (mh.msg_flags & MSG_CTRUNC) != 0;
+        printf("uevtest ctrunc: n=%zd flags=%#x: %s\n", n, mh.msg_flags, ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
+    puts("uevtest ctrunc: FAIL (no event)");
+    return 1;
+}
+
+// overflow [secs]: do not read until /tmp/uevgo exists (the host floods the queue meanwhile), then the first
+// recv must fail with ENOBUFS exactly once, after which queued events (and then EAGAIN) follow.
+static int do_overflow(int secs) {
+    int fd = open_uevent();
+    if (fd < 0) return 1;
+    printf("uevtest: listening\n"); fflush(stdout);
+    for (time_t end = time(NULL) + secs; time(NULL) < end && access("/tmp/uevgo", F_OK) != 0;) usleep(200000);
+    char buf[4096];
+    ssize_t n = recv(fd, buf, sizeof buf, 0);
+    int e1 = n < 0 ? errno : 0;
+    int got = 0, again = 0, nobufs2 = 0;
+    for (;;) {
+        n = recv(fd, buf, sizeof buf, 0);
+        if (n > 0) got++;
+        else if (n < 0 && errno == ENOBUFS) { nobufs2++; break; }
+        else { again = n < 0 && errno == EAGAIN; break; }
+    }
+    int ok = e1 == ENOBUFS && got > 0 && again && !nobufs2;
+    printf("uevtest overflow: first_errno=%d queued=%d eagain=%d extra_enobufs=%d: %s\n", e1, got, again, nobufs2, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 static const char *val(const char *m, size_t n, const char *key) {
     size_t kl = strlen(key);
     for (size_t i = 0; i < n; i += strlen(m + i) + 1)
@@ -37,6 +83,8 @@ int main(int argc, char **argv) {
         puts("uevtest init: PASS");
         return 0;
     }
+    if (argc >= 2 && !strcmp(argv[1], "ctrunc")) return do_ctrunc(argc >= 3 ? atoi(argv[2]) : 60);
+    if (argc >= 2 && !strcmp(argv[1], "overflow")) return do_overflow(argc >= 3 ? atoi(argv[2]) : 300);
     int secs = argc >= 3 ? atoi(argv[2]) : 60;
     int fd = open_uevent();
     if (fd < 0) return 1;
