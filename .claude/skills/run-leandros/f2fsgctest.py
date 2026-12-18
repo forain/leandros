@@ -102,7 +102,7 @@ def main(argv):
         print(f"{name}: {'PASS' if ok else 'FAIL'} {detail}".rstrip(), flush=True)
 
     def drv(*args, timeout=600):
-        return subprocess.run([sys.executable, DRV, *args], env=env, capture_output=True, text=True,
+        return subprocess.run([sys.executable, DRV, *args], env=env, capture_output=True, text=True, errors="replace",
                               timeout=timeout)
 
     def run(cmd, timeout):
@@ -140,7 +140,7 @@ def main(argv):
             drv("stop", timeout=120)
     if not keep:
         fk = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), img,
-                             "--churn", "/t", "--strict-leaks"], capture_output=True, text=True, timeout=600)
+                             "--churn", "/t", "--strict-leaks"], capture_output=True, text=True, errors="replace", timeout=600)
         print(fk.stdout[-3000:].rstrip())
         verdict("fsck", fk.returncode == 0)
         if boot_copy and os.path.exists(boot_copy):
