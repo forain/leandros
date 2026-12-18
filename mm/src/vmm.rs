@@ -4038,8 +4038,11 @@ pub fn unpin_user_page(phys: usize) {
     // holds COW_LOCK while its range-invalidate notification makes KVM drop its stage-2 pins
     // (kvmtest forkvm hung with IRQs masked).
     //
-    // Why that is safe: `pageref::unpin` drops the pin count (e.1) and its reference (e.0) in ONE
-    // PAGE_REFS critical section, and every reader takes the same lock, so no one sees them apart.
+    // Why that is safe: in tree mode `pageref::unpin` drops the pin count (e.1) and its reference (e.0) in ONE
+    // PAGE_REFS critical section, so no reader sees them apart. In array mode (the default) the two
+    // counters are separate atomics and `unpin` is not atomic: it is conservative instead. A reader may see
+    // the pin already gone with the reference still held, or the reverse, and every such view only
+    // over-estimates sharing/pinning, which costs an extra copy but never frees or shares wrongly.
     // - `sharers()` is `e.0 - e.1`: an unpin lowers both, the difference is unchanged, so a CoW
     //   promotion or a fork share decision gets the same answer before and after it.
     // - `copy_if_pinned()` (fork) reads `e.1` once under that lock. Seeing the pin means an extra

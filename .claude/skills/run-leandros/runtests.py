@@ -1920,6 +1920,10 @@ def main(argv):
     os.makedirs(out, exist_ok=True)
     clean_out_dir(out)
     _OWN_OUT[0] = out
+    # mm.refaudit=1 gate (lane prefarflip): the last command of every guest-booted run recounts PTE references against
+    # the dense refcounts; "under"/"owner_missing" must be 0 and the array must be on (a leak or a missed inc fails the run).
+    if "mm.refaudit=1" in (cmdline or "") and not (shards > 1 and len(cmds) > 1) and not all(self_boots(c) for c in cmds):
+        cmds = cmds + ["/bin/sh -c 'grep -E \"^refaudit array [01] under 0 owner_missing 0 \" /proc/lockstat'"]
     if shards > 1 and len(cmds) > 1:
         print(f"runtests: arch={arch} accel={accel} gpu={gpu} scale={scale} "
               f"timeout={timeout:.0f}s repeat={repeat} shards={shards} out={out}", flush=True)
