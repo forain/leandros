@@ -1550,7 +1550,10 @@ impl Serve {
             Err(Wr::E(e)) => return Some(e.neg()),
             Err(Wr::Redirect) => return None,
         };
-        Some(self.open_finish_v(host, node, full, flags, &lc, false, &[]))
+        let v = self.open_finish_v(host, node, full, flags, &lc, false, &[]);
+        // Generation mismatch (inode number reused since the lookup): nothing observable happened; the message path retries.
+        if v == ESTALE.neg() { return None; }
+        Some(v)
     }
     /// `open_direct` on a canonical-path mount: only a hit of the remembered walk (`walk_memo`) is answered here, exactly as
     /// `open_x` would after it; a miss, a truncating open and an `ESTALE` (the caller maps it) take the message path, with
@@ -1670,12 +1673,29 @@ impl Serve {
         };
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 { return er(EEXIST); }
         let lc = LazyCred::built(host, cx.pid, c, cx);
-        self.open_finish(host, node, full, flags, &lc, want_canon, &canon_path)
+        self.open_finish(host, msg, node, full, flags, &lc, want_canon, &canon_path, budget)
     }
 
     /// The part of `open(2)` after the walk, shared by `open_x` and `open_direct`.
-    fn open_finish(&self, host: &dyn Host, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8]) -> Message {
-        reply(self.open_finish_v(host, node, full, flags, lc, want_canon, canon_path))
+    fn open_finish(&self, host: &dyn Host, msg: &Message, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8], budget: u32) -> Message {
+        let ino = node.ino;
+        let r = self.open_finish_v(host, node, full, flags, lc, want_canon, canon_path);
+        if r != ESTALE.neg() { return reply(r); }
+        // The inode number was freed and reused between the lookup and the open (generation mismatch): drop the
+        // stale cached view and look the name up once more (Linux LOOKUP_REVAL).
+        self.drop_inode(ino);
+        let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
+        let cred = lc.cred();
+        let mut fresh: Vec<u8> = Vec::new();
+        let walked = if want_canon { self.walk_inner(host, rel(self.pfx(), full), full, follow, cred, lc.cx(), None, Some(&mut fresh)) }
+                     else { self.walk(host, rel(self.pfx(), full), full, follow, cred, lc.cx()) };
+        match walked {
+            Ok(n) => reply(self.open_finish_v(host, n, full, flags, lc, want_canon, &fresh)),
+            // The name vanished with the old inode: an O_CREAT open creates it (Linux does).
+            Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 && !self.is_ro() && self.fs.trait_mutations() =>
+                self.open_create(host, msg, full, cred, lc.cx(), budget),
+            Err(r) => self.wr(host, r),
+        }
     }
 
     fn open_finish_v(&self, host: &dyn Host, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8]) -> i64 {
@@ -1719,14 +1739,15 @@ impl Serve {
         let chk = if node.v.attr.attributes & ATTR_GATE_WR != 0 { want & !xattr::MAY_WRITE } else { want };
         if !self.mayl(lc, &node.v, chk) { return erv(EACCES); }
         let trunc = !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations();
-        // Truncating drops set-id bits (like any write) before the data goes.
-        if trunc { if let Err(e) = self.kill_priv(host, node.ino, lc.cred(), lc.cx()) { return erv(e); } }
-       
+        self.fs.open_window();
         let fast = if dir { self.fs.open_dir_fast(Ino(node.ino)) } else { None };
         let (fh, ofl) = match fast {
             Some(x) => x,
-            None => match self.fs.open(Ino(node.ino), flags as u32, lc.cx()) { Ok(x) => x, Err(e) => return erv(e) },
+            None => match self.fs.open_gen(Ino(node.ino), flags as u32, Some(node.v.attr.gen), lc.cx()) { Ok(x) => x, Err(e) => return erv(e) },
         };
+        // Truncating drops set-id bits (like any write) before the data goes. After the open: its generation check
+        // (ESTALE) must come before anything touches the inode, or a reused nid's new owner would be modified.
+        if trunc { if let Err(e) = self.kill_priv(host, node.ino, lc.cred(), lc.cx()) { self.fs.release(Ino(node.ino), fh); return erv(e); } }
         if trunc {
             if self.fs.atomic_trunc() { self.drop_inode(node.ino); }
             else {
