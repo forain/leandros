@@ -1190,6 +1190,9 @@ impl Serve {
         }
     }
     /// Seed the caches with an entry the filesystem produced on its own (READDIRPLUS, create).
+    /// No "before" point exists here: the module ABI (`kapi_serve_seed`) and unsolicited notifies hand over an entry
+    /// the filesystem produced earlier, so the token and epoch are read now (a seed can only be as fresh as its caller);
+    /// callers with a request to bracket use `seed_x` / `seed_fill_ep` with values read before the request.
     pub fn seed(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry) {
         let seq = self.seed_tk(dir, name);
         self.seed_at(host, dir, name, ent, seq);
@@ -1228,6 +1231,12 @@ impl Serve {
     /// lock) and never replaces a live entry, so a stale listing cannot resurrect a name that was just unlinked.
     pub fn seed_fill(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, seq: u64) {
         self.seed_gated(host, dir, name, ent, seq, true, self.epoch(), Ia::Auto);
+    }
+    /// The namespace epoch to read, with `fill_seq()`, BEFORE the request whose reply `seed_fill_ep` caches.
+    pub fn fill_epoch(&self) -> u64 { self.epoch() }
+    /// `seed_fill` with the epoch captured before the request (`fill_epoch()`).
+    pub fn seed_fill_ep(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, seq: u64, ep: u64) {
+        self.seed_gated(host, dir, name, ent, seq, true, ep, Ia::Auto);
     }
     fn seed_gated(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, expected: u64, keep: bool, ep: u64, ia: Ia) {
         // A FILL (`keep`, READDIRPLUS) is guarded by the mount-wide counter; a mutator's seed by the name's shard.

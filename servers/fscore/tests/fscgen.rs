@@ -89,3 +89,18 @@ fn seed_epoch_read_before_the_call() {
     t.unhook();
     for _ in 0..3 { assert!(t.stat("/g").is_err(), "dentry seeded under a stale epoch was served"); }
 }
+
+/// A fill (READDIRPLUS reply) carries the epoch read before its request: a bump_ns_gen that ran meanwhile makes the
+/// seeded dentry a miss even when the caller's `seq` was refreshed, so a name the filesystem lost is not served.
+#[test]
+fn seed_fill_uses_epoch_from_before_the_request() {
+    let t = T::new();
+    let root = t.fs.root();
+    let e = t.fs.create(root, b"h", NewNode::Reg, 0o644, &Cx::root()).unwrap();
+    let ep = t.sv.fill_epoch();
+    t.fs.unlink(root, b"h", false, &Cx::root()).unwrap();
+    t.sv.bump_ns_gen();
+    let seq = t.sv.fill_seq();
+    t.sv.seed_fill_ep(&t.h, root.0, b"h", &e, seq, ep);
+    for _ in 0..3 { assert!(t.stat("/h").is_err(), "fill seeded under the epoch read after the request"); }
+}
