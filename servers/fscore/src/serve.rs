@@ -1549,7 +1549,18 @@ impl Serve {
 
     /// The part of `open(2)` after the walk, shared by `open_x` and `open_direct`.
     fn open_finish(&self, host: &dyn Host, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8]) -> Message {
-        reply(self.open_finish_v(host, node, full, flags, lc, want_canon, canon_path))
+        let ino = node.ino;
+        let r = self.open_finish_v(host, node, full, flags, lc, want_canon, canon_path);
+        if r != ESTALE.neg() { return reply(r); }
+        // The inode number was freed and reused between the lookup and the open (generation mismatch): drop the
+        // stale cached view and look the name up once more (Linux LOOKUP_REVAL).
+        self.drop_inode(ino);
+        let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
+        let cred = lc.cred();
+        match self.walk(host, rel(self.pfx(), full), full, follow, cred, lc.cx()) {
+            Ok(n) => reply(self.open_finish_v(host, n, full, flags, lc, want_canon, canon_path)),
+            Err(r) => self.wr(host, r),
+        }
     }
 
     fn open_finish_v(&self, host: &dyn Host, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8]) -> i64 {
@@ -1599,7 +1610,7 @@ impl Serve {
         let fast = if dir { self.fs.open_dir_fast(Ino(node.ino)) } else { None };
         let (fh, ofl) = match fast {
             Some(x) => x,
-            None => match self.fs.open(Ino(node.ino), flags as u32, lc.cx()) { Ok(x) => x, Err(e) => return erv(e) },
+            None => match self.fs.open_gen(Ino(node.ino), flags as u32, Some(node.v.attr.gen), lc.cx()) { Ok(x) => x, Err(e) => return erv(e) },
         };
         if trunc {
             if self.fs.atomic_trunc() { self.drop_inode(node.ino); }
