@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""NVMe lost-interrupt watchdog (lane nvmepark), QEMU x86_64 `-device nvme` over MSI-X.
+
+Two boots with the Amazon quirks forced and `nvme.dropirq=3` (the I/O MSI-X handler skips its reap on every
+3rd interrupt, as if the interrupt were lost):
+
+  * default (untimed park): the read must still finish with the exact data, /proc/nvme `wd` must show
+    rescues > 0 (the 2 ms watchdog reaped what the interrupt did not), and the controller's slowest command
+    (`max_ns`) stays far below the 30 s I/O timeout;
+  * `nvme.park=timed`: same workload with the 2 ms timed park (the escape hatch keeps working).
+
+x86_64 only (aarch64 MSI-X needs an ITS; the driver code is shared).
+
+Usage: LEANDROS_RUN_ID=<lane> python3 nvmedroptest.py
+"""
+import imgclone
+import hashlib, os, re, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+DRV = [sys.executable, os.path.join(HERE, "driver.py")]
+MIB = 1024 * 1024
+BLOCKS = 2048
+# NVMEMSIX_IOPS=<n>: throttle the disk to n IOPS (EBS-like latency) for the CPU comparison.
+THROTTLE = f",throttling.iops-total={os.environ['NVMEMSIX_IOPS']}" if os.environ.get("NVMEMSIX_IOPS") else ""
+WORKLOAD = f"dd if=/dev/nvme1n1 bs=4k count={BLOCKS} 2>/dev/null | sha256sum"
+
+
+def drv(*args, timeout=200, env=None):
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True,
+                       timeout=timeout, env=env, cwd=REPO)
+    return p.returncode, p.stdout + p.stderr
+
+
+def serial_log(run_id):
+    _, log = drv("log", timeout=30)
+    try: log += open(f"/tmp/leandros-{run_id}-serial-full.log", errors="replace").read()
+    except OSError: pass
+    return log
+
+
+def cpu_ticks(text):
+    m = re.search(r"cpu\s+([\d ]+)", text)
+    if not m: return None
+    v = [int(x) for x in m.group(1).split()]
+    return sum(v) - v[3] - (v[4] if len(v) > 4 else 0)   # all but idle / iowait
+
+
+def one_mode(arch, run_id, mode, img, want_hash, base, check):
+    knobs = "" if mode == "untimed" else "nvme.park=timed"
+    boot_img = os.path.join(REPO, f"nvmedrop-{run_id}-{mode}-boot.img")
+    if subprocess.run([*imgclone.CPC, base, boot_img]).returncode != 0:
+        import shutil; shutil.copyfile(base, boot_img)
+    subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), boot_img,
+                    f"nvme.quirks=amzn nvme.msix=1 nvme.dropirq=3 {knobs}"], check=True, stdout=subprocess.DEVNULL)
+    env = dict(os.environ)
+    env["LEANDROS_DISK_IMAGE"] = boot_img
+    env["LEANDROS_ROOTFS_BUS"] = "nvme"
+    env["LEANDROS_QEMU_EXTRA"] = (
+        f"-drive if=none,id=nv,format=raw,file={img}{THROTTLE} -device nvme,id=nvc,serial=droptest "
+        "-device nvme-ns,bus=nvc,drive=nv,nsid=1")
+    try:
+        drv("stop", timeout=60)
+        rc, out = drv("start", arch, timeout=300, env=env)
+        if rc != 0:
+            check(False, f"{mode}: boot", out); return None
+        rc, out = drv("login", "root", "root", "180", timeout=400, env=env)
+        if rc != 0:
+            check(False, f"{mode}: login", out); return None
+        t_start = time.time()
+        out = drv("run", WORKLOAD, "120", timeout=200)[1]
+        el = time.time() - t_start
+        check(want_hash in out, f"{mode}: data correct with every 3rd interrupt lost", out)
+        check(el < 90, f"{mode}: workload finished in {el:.0f} s (no hang)", el)
+        pn = drv("run", "cat /proc/nvme", "30", timeout=90)[1]
+        m = re.search(r"nvme(\d+) wd on (\d) park (\w+) ticks (\d+) rescues (\d+) dropirq (\d+)", pn)
+        check(m, f"{mode}: /proc/nvme has the wd line", pn)
+        if m:
+            check(m.group(3) == mode and m.group(6) == "3", f"{mode}: knobs applied", m.group(0))
+            check(int(m.group(5)) > 0, f"{mode}: watchdog rescued lost completions", m.group(0))
+        for mm in re.finditer(r"max_ns (\d+)", pn):
+            check(int(mm.group(1)) < 50_000_000, f"{mode}: slowest command {int(mm.group(1)) // 1000} us < 50 ms", pn)
+    finally:
+        try: drv("stop", timeout=60)
+        except subprocess.TimeoutExpired: pass
+        try: os.unlink(boot_img)
+        except OSError: pass
+
+
+def main():
+    arch = "x86_64"
+    if os.environ.get("LEANDROS_TEST_ARCH") == "aarch64":
+        print("SKIP nvmedrop: x86_64-only test (own QEMU x86_64 guest); aarch64 has no MSI-X yet")
+        return 0
+    run_id = os.environ.get("LEANDROS_RUN_ID", "x")
+    img = os.path.join(REPO, f"nvmedrop-{run_id}.img")
+    data = os.urandom(8 * MIB)
+    open(img, "wb").write(data)
+    want = hashlib.sha256(data[:BLOCKS * 4096]).hexdigest()
+    base = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
+    ok = True
+
+    def check(cond, what, detail=""):
+        nonlocal ok
+        print(("ok   " if cond else "FAIL ") + what + ("" if cond else "  " + str(detail).strip()[-200:]))
+        ok = ok and bool(cond)
+
+    try:
+        one_mode(arch, run_id, "untimed", img, want, base, check)
+        one_mode(arch, run_id, "timed", img, want, base, check)
+    finally:
+        try: os.unlink(img)
+        except OSError: pass
+    print("PASS nvmedrop" if ok else "FAIL nvmedrop")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

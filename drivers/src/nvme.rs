@@ -201,6 +201,22 @@ static AFFINITY: AtomicBool = AtomicBool::new(false);
 /// `nvme.lat=1`: log2 latency histograms (submit to CQE reaped, CQE reaped to waiter running) in `/proc/nvme`. Off by
 /// default: the hot path then pays one relaxed load per command.
 static LAT_ON: AtomicBool = AtomicBool::new(false);
+/// `nvme.park=timed`: I/O waiters on MSI-X queues park with the 2 ms slice again (the pre-watchdog behaviour). Default:
+/// untimed park, the per-controller watchdog (`wd_thread`) recovers a lost interrupt.
+static PARK_TIMED: AtomicBool = AtomicBool::new(false);
+/// `nvme.dropirq=N` (test only): the I/O MSI-X handler skips its reap on every Nth interrupt, as if it were lost.
+static DROP_IRQ_N: AtomicU64 = AtomicU64::new(0);
+static DROP_IRQ_CNT: AtomicU64 = AtomicU64::new(0);
+/// Watchdog state per controller: parked (no I/O in flight, thread asleep untimed) and its wake source.
+static WD_PARKED: [AtomicBool; MAX_CTRLS] = [const { AtomicBool::new(false) }; MAX_CTRLS];
+static WD_EV: [IrqWait; MAX_CTRLS] = [const { IrqWait::new() }; MAX_CTRLS];
+static WD_ON: [AtomicBool; MAX_CTRLS] = [const { AtomicBool::new(false) }; MAX_CTRLS];
+/// Completions the watchdog found that the interrupt had not delivered, and ticks run.
+static WD_RESCUES: AtomicU64 = AtomicU64::new(0);
+static WD_TICKS: AtomicU64 = AtomicU64::new(0);
+/// Watchdog period, and the tick count after which it also wakes every parked waiter to re-check timeouts/CSTS.
+const WD_PERIOD_NS: u64 = 2_000_000;
+const WD_SWEEP_TICKS: u64 = 64;
 /// Buckets: 0 = under 1 us, b = [2^(b-1), 2^b) us, the last one is 32 ms and up.
 const LAT_B: usize = 17;
 /// [0] submit to reaped, [1] reaped to the waiter running.
@@ -238,6 +254,9 @@ fn parse_cmdline(cmdline: &str) {
             "nvme.irqaff=1" => AFFINITY.store(true, Ordering::Relaxed),
             "nvme.irqaff=0" => AFFINITY.store(false, Ordering::Relaxed),
             "nvme.lat=1" => LAT_ON.store(true, Ordering::Relaxed),
+            "nvme.park=timed" => PARK_TIMED.store(true, Ordering::Relaxed),
+            "nvme.park=untimed" => PARK_TIMED.store(false, Ordering::Relaxed),
+            w if w.starts_with("nvme.dropirq=") => { if let Ok(v) = w[13..].parse::<u64>() { DROP_IRQ_N.store(v, Ordering::Relaxed); } }
             "nvme.zc=0" => ZC_OK.store(false, Ordering::Relaxed),
             "nvme.dbbuf=0" => DBBUF_OK.store(false, Ordering::Relaxed),
             "nvme.serial=1" => SERIAL.store(true, Ordering::Relaxed),
@@ -362,7 +381,12 @@ extern "C" fn nvme_irq(ctx: usize) -> IrqReturn {
         let p = QTAB[ci][qi].load(Ordering::Acquire);
         if p == 0 { continue; }
         let q = unsafe { &*(p as *const IoQ) };
-        if q.iv as usize == vec { q.irqs.fetch_add(1, Ordering::Relaxed); q.reap(); }
+        if q.iv as usize == vec {
+            q.irqs.fetch_add(1, Ordering::Relaxed);
+            let n = DROP_IRQ_N.load(Ordering::Relaxed);
+            if n != 0 && DROP_IRQ_CNT.fetch_add(1, Ordering::Relaxed) % n == n - 1 { continue; }
+            q.reap();
+        }
     }
     if vec == 0 { IRQ_WAIT[ci].notify(); }
     IrqReturn::Handled
@@ -784,7 +808,7 @@ impl IoQ {
             if f == 0 { return None; }
             let s = f.trailing_zeros() as usize;
             match self.free.compare_exchange_weak(f, f & !(1u64 << s), Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => { self.inflight.fetch_add(1, Ordering::Relaxed); return Some(s); }
+                Ok(_) => { self.inflight.fetch_add(1, Ordering::SeqCst); return Some(s); }
                 Err(x) => f = x,
             }
         }
@@ -1337,7 +1361,12 @@ impl Ctrl {
                     }
                 }
                 if q.is_irq() {
-                    slot.wait.wait(&mut seen, IRQ_SLICE_MS);
+                    if PARK_TIMED.load(Ordering::Relaxed) || !WD_ON[self.index].load(Ordering::Relaxed) {
+                        slot.wait.wait(&mut seen, IRQ_SLICE_MS);
+                    } else {
+                        // No timer per park: the interrupt or the controller watchdog (`wd_thread`) wakes this slot.
+                        slot.wait.wait_untimed(&mut seen);
+                    }
                 } else {
                     crate::kenv::sleep_until(now + (waited / 8).clamp(50_000, 1_000_000));
                 }
@@ -1354,6 +1383,53 @@ impl Ctrl {
                 }
             }
             core::hint::spin_loop();
+        }
+    }
+
+    /// Wake the watchdog if it is parked idle. Called after the slot was claimed (`inflight` > 0, SeqCst) and
+    /// before the doorbell: the watchdog parks, then re-checks `inflight`, so one side always sees the other.
+    #[inline]
+    fn wd_arm(&self) {
+        if WD_PARKED[self.index].load(Ordering::SeqCst) { WD_EV[self.index].notify(); }
+    }
+
+    fn any_inflight(&self) -> bool { self.ioqs.iter().any(|q| q.inflight.load(Ordering::SeqCst) != 0) }
+
+    /// The controller watchdog: while any command is in flight, every 2 ms reap every queue (a lost MSI-X costs at most
+    /// one period) and notify the slots that are DONE (their waiter may be parked untimed). Every `WD_SWEEP_TICKS` it
+    /// also wakes every non-free slot so waiters re-check the I/O timeout and CSTS. Idle: parks untimed until `wd_arm`.
+    fn wd_thread(&'static self) {
+        let ix = self.index;
+        let mut seen = WD_EV[ix].seen();
+        let mut idle_ticks = 0u32;
+        let mut tick = 0u64;
+        loop {
+            if !self.any_inflight() {
+                idle_ticks += 1;
+                if idle_ticks > 2 {
+                    WD_PARKED[ix].store(true, Ordering::SeqCst);
+                    if !self.any_inflight() { WD_EV[ix].wait_untimed(&mut seen); }
+                    WD_PARKED[ix].store(false, Ordering::SeqCst);
+                    idle_ticks = 0;
+                    continue;
+                }
+            } else {
+                idle_ticks = 0;
+            }
+            crate::kenv::sleep_until(sched::monotonic_ns() + WD_PERIOD_NS);
+            WD_TICKS.fetch_add(1, Ordering::Relaxed);
+            tick += 1;
+            let sweep = tick % WD_SWEEP_TICKS == 0;
+            for q in self.ioqs {
+                if !q.is_irq() { continue; }
+                let mut n = 0;
+                for _ in 0..8 { let k = q.reap_once(); n += k; if k == 0 && !q.pending() { break; } }
+                if n != 0 { WD_RESCUES.fetch_add(n as u64, Ordering::Relaxed); }
+                for sl in &q.slots {
+                    let st = sl.state.load(Ordering::Acquire);
+                    if st == SLOT_DONE || (sweep && st != SLOT_FREE) { sl.wait.notify(); }
+                }
+            }
         }
     }
 
@@ -1497,6 +1573,7 @@ impl Ctrl {
                     }
                 }
                 if queued {
+                    self.wd_arm();
                     q.ring(nowait);
                     self.max_inflight.fetch_max(q.inflight.load(Ordering::Relaxed) as u64, Ordering::Relaxed);
                 }
@@ -2210,6 +2287,13 @@ fn probe(dev: &PciDevice, index: usize) {
         errors: AtomicU64::new(0),
     }));
     CTRLS.lock().push(ctrl);
+    if msix_on && ctrl.ioqs.iter().any(|q| q.is_irq()) {
+        WD_ON[index].store(true, Ordering::SeqCst);
+        match sched::kthread::spawn("nvme-wd", move || ctrl.wd_thread()) {
+            Some(t) => core::mem::forget(t),
+            None => { WD_ON[index].store(false, Ordering::SeqCst); nlog!("nvme{}: watchdog thread failed; timed park", index); }
+        }
+    }
     nlog!("nvme{}: ready in {} ms, {} namespace(s), {}", index, us_since(t_all) / 1000, found.len(),
         if read_only { "READ-ONLY (no write/flush/format commands are ever sent; nvme.rw=1 allows writes)" }
         else { "READ-WRITE (nvme.rw=1)" });
@@ -2405,6 +2489,9 @@ pub fn proc_text() -> Option<String> {
             IRQ_COUNT[c.index].load(Ordering::Relaxed), c.msix_on.load(Ordering::Relaxed) as u8,
             DBBUF_OK.load(Ordering::Relaxed) as u8, AFFINITY.load(Ordering::Relaxed) as u8, LAT_ON.load(Ordering::Relaxed) as u8,
             iw, tw, c.core.gen.load(Ordering::Relaxed));
+        let _ = writeln!(s, "nvme{} wd on {} park {} ticks {} rescues {} dropirq {}", c.index, WD_ON[c.index].load(Ordering::Relaxed) as u8,
+            if PARK_TIMED.load(Ordering::Relaxed) { "timed" } else { "untimed" }, WD_TICKS.load(Ordering::Relaxed),
+            WD_RESCUES.load(Ordering::Relaxed), DROP_IRQ_N.load(Ordering::Relaxed));
         for q in c.ioqs {
             let _ = writeln!(s, "nvme{} q{} cmds {} inflight {} stale {} {}", c.index, q.qid, q.cmds.load(Ordering::Relaxed),
                 q.inflight.load(Ordering::Relaxed), q.stale.load(Ordering::Relaxed), q.db_line());
