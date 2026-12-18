@@ -4990,7 +4990,7 @@ pub fn wake_poll_tagged(tag: u64) {
     };
     let (woken, allmask) = woken;
     wakestat::note(core::panic::Location::caller(), tag != POLL_TAG_ALL, woken, allmask as usize);
-    if idlestat::ENABLED {
+    if idlestat::enabled() {
         idlestat::note_wake(core::panic::Location::caller(), tag == POLL_TAG_ALL, woken);
     }
     if woken == 1 { wake_up_an_idle_cpu_sync(); } else if woken > 1 { wake_up_an_idle_cpu(); }
@@ -5017,7 +5017,7 @@ pub fn wake_poll_key(key: u64) {
     let (woken, allmask) = woken;
     wakestat::note(core::panic::Location::caller(), true, woken, allmask as usize);
     prof::stamp(20);
-    if idlestat::ENABLED {
+    if idlestat::enabled() {
         idlestat::note_wake(core::panic::Location::caller(), false, woken);
     }
     if woken == 1 { wake_up_an_idle_cpu_sync(); } else if woken > 1 { wake_up_an_idle_cpu(); }
@@ -5215,7 +5215,7 @@ pub fn try_wake_poll_tagged(tag: u64) -> bool {
             let allmask = wakestat::LAST_ALLMASK.load(Ordering::Relaxed);
             drop(rq);
             wakestat::note(core::panic::Location::caller(), tag != POLL_TAG_ALL, woken, allmask as usize);
-            if idlestat::ENABLED {
+            if idlestat::enabled() {
                 idlestat::note_wake(core::panic::Location::caller(), tag == POLL_TAG_ALL, woken);
             }
             if woken > 0 { wake_up_an_idle_cpu(); }
@@ -5347,7 +5347,7 @@ pub fn service_poll_deadlines_keyed(now: u64, timerfd_tags: u64, keys: &WakeKeys
             if woken > 0 {
                 wakestat::note(core::panic::Location::caller(), timerfd_tags != POLL_TAG_ALL, woken, 0);
             }
-            if idlestat::ENABLED && woken > 0 {
+            if idlestat::enabled() && woken > 0 {
                 idlestat::note_wake(core::panic::Location::caller(), timerfd_tags == POLL_TAG_ALL, woken);
             }
             if woken > 0 { wake_up_an_idle_cpu(); }
@@ -8687,7 +8687,7 @@ fn scheduler_run_loop() -> ! {
             // PC sampler and the syscall-time census name the right one.
             CUR_SYSCALL[id].store(sc_saved.0, Ordering::Relaxed);
             sysacct::on_dispatch(id, sc_saved.0, sc_saved.1, sc_saved.2, dispatched_ns);
-            if idlestat::ENABLED {
+            if idlestat::enabled() {
                 let l = LAST_SYSCALL[(dispatched_pid as usize) & 1023].load(Ordering::Relaxed);
                 let sc = if (l >> 32) as u32 == dispatched_pid && l & 1 != 0 {
                     ((l >> 1) & 0x7FFF_FFFF) as u32
@@ -9099,7 +9099,7 @@ fn scheduler_run_loop() -> ! {
             unsafe { arch_timer_check_alive(); }
             let idle_ns = unsafe { arch_monotonic_ns() }.saturating_sub(t_idle);
             CPU_IDLE_NS[id.min(MAX_CPUS - 1)].fetch_add(idle_ns, Ordering::Relaxed);
-            if idlestat::ENABLED {
+            if idlestat::enabled() {
                 idlestat::on_idle(id, idle_ns);
             }
         }

@@ -1766,6 +1766,9 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     // loop instead of a wake listener (A/B runs, lane epollabi).
     syscall::POLL_READY.store(cmdline_knob("poll.ready").map_or(true, |v| v != "0"), Ordering::Relaxed);
 
+    // `idlestat=1`: per-10 s idle census ([IDLESTAT]/[WAKE] lines) for power work.
+    sched::idlestat::set_enabled(cmdline_knob("idlestat").map_or(false, |v| v == "1"));
+
     // P-state knobs (cpu.pstate / cpu.hwp / cpu.turbo / cpu.perf / cpu.epp),
     // applied per CPU inside arch init.
     #[cfg(target_arch = "x86_64")]

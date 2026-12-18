@@ -10,12 +10,19 @@
 //! Output: every `PERIOD_NS` the BSP tick prints one `[IDLESTAT]` line (per-CPU
 //! busy permille over the window) and up to `TOP` `[WAKE]` lines, busiest
 //! first: `pid tgid disp=<dispatches/window> sc=<syscall it resumed in, most
-//! recent> cpu_us=<CPU time over the window>`. Compile-time gated (`ENABLED`),
-//! like `pcsample`: off, every hook is a constant-false branch.
+//! recent> cpu_us=<CPU time over the window>`. Runtime gated (`idlestat=1` on the
+//! kernel command line): off, every hook is a relaxed load and a not-taken branch.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
-pub const ENABLED: bool = false;
+/// Runtime switch (kernel command line `idlestat=1`, set once before the scheduler runs). Off, every hook is
+/// one relaxed load and a not-taken branch.
+static ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+pub fn enabled() -> bool { ON.load(Relaxed) }
+
+pub fn set_enabled(on: bool) { ON.store(on, Relaxed); }
 
 const SLOTS: usize = 1024;
 const TOP: usize = 16;
@@ -49,7 +56,7 @@ static SITE_TAGGED: [AtomicU32; SITES] = [const { AtomicU32::new(0) }; SITES];
 /// Record a poll-channel wake from `loc` that made `woken` tasks Ready.
 #[inline]
 pub fn note_wake(loc: &'static core::panic::Location<'static>, broadcast: bool, woken: usize) {
-    if !ENABLED { return; }
+    if !enabled() { return; }
     let f = loc.file().as_ptr() as u64;
     let l = loc.line();
     let h = ((f >> 3) as usize ^ (l as usize).wrapping_mul(31)) % SITES;
@@ -81,7 +88,7 @@ static DL_TFD_NARROW: AtomicU32 = AtomicU32::new(0);
 
 #[inline]
 pub fn note_deadline_wake(own_deadline: bool, broadcast_mask: bool) {
-    if !ENABLED { return; }
+    if !enabled() { return; }
     if own_deadline { DL_OWN.fetch_add(1, Relaxed); }
     else if broadcast_mask { DL_TFD_ALL.fetch_add(1, Relaxed); }
     else { DL_TFD_NARROW.fetch_add(1, Relaxed); }
@@ -90,7 +97,7 @@ pub fn note_deadline_wake(own_deadline: bool, broadcast_mask: bool) {
 /// Dispatcher hook: `pid` (thread group `tgid`) is about to run.
 #[inline]
 pub fn on_dispatch(pid: u32, tgid: u32, resume_sc: u32) {
-    if !ENABLED { return; }
+    if !enabled() { return; }
     let i = pid as usize & (SLOTS - 1);
     if PID[i].load(Relaxed) != pid {
         PID[i].store(pid, Relaxed);
@@ -105,13 +112,13 @@ pub fn on_dispatch(pid: u32, tgid: u32, resume_sc: u32) {
 /// Idle-loop hook: this CPU was parked for `ns`.
 #[inline]
 pub fn on_idle(cpu: usize, ns: u64) {
-    if !ENABLED { return; }
+    if !enabled() { return; }
     IDLE_NS[cpu.min(crate::MAX_CPUS - 1)].fetch_add(ns, Relaxed);
 }
 
 /// BSP tick hook (IRQ context: try-lock only, raw UART output).
 pub fn tick(now: u64) {
-    if !ENABLED { return; }
+    if !enabled() { return; }
     let start = WIN_START.load(Relaxed);
     if start == 0 { WIN_START.store(now, Relaxed); return; }
     let win = now.saturating_sub(start);
