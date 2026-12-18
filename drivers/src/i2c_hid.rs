@@ -395,7 +395,13 @@ pub fn init(cmdline: &str) -> bool {
     let mut l = LISTEN.lock();
     for s in sc.slaves.iter().filter(|s| s.sta & 0xB == 0xB && s.hid_desc_reg.is_some()) {
         match dw_i2c::bus_for_adr(s.ctrl_adr) {
-            Some(bus) => { if let Some(p) = probe_slave(s, bus, mode == "probe+reset", tp_i2c) { l.push(p); } }
+            Some(bus) => {
+                if let Some(p) = probe_slave(s, bus, mode == "probe+reset", tp_i2c) {
+                    // Own the address in the core so I2C_SLAVE on /dev/i2c-N answers EBUSY (no behaviour change here).
+                    if let Some(a) = dw_i2c::adapter(bus) { let _ = a.client_register(s.addr, 0, "i2c-hid", None); }
+                    l.push(p);
+                }
+            }
             None => log(&format!("i2c-hid: {} controller {:#x} not up", s.path, s.ctrl_adr)),
         }
     }

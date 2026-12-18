@@ -15431,6 +15431,20 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         }
     }
 
+    // /dev/i2c-N (include/uapi/linux/i2c-dev.h, 0x07xx): every ioctl on the i2c-dev port is answered by `i2c_dev`.
+    #[cfg(feature = "drv-i2c-chardev")]
+    {
+        let ip = crate::i2c_dev::port();
+        if ip != 0 {
+            if let Some(vfs::VnodeKind::DynamicDevice { port, .. }) = vfs::vfs_get_node_kind(pid, fd) {
+                if port == ip {
+                    let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);
+                    return vfs_reply_val(&vfs::handle(&msg, pid));
+                }
+            }
+        }
+    }
+
     // /dev/watchdog ('W', include/uapi/linux/watchdog.h): answered by the VFS, only on its own fd kind.
     if ioctl_type == 0x57 && matches!(vfs::vfs_get_node_kind(pid, fd), Some(vfs::VnodeKind::DevWatchdog)) {
         let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);

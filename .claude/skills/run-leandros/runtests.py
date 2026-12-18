@@ -431,6 +431,8 @@ SUITES = {
     "timertest5": ["/bin/timertest"] * 5,
     "schedstress3": ["/bin/schedstress short"] * 3,
     "devmem": ["/bin/devmemtest"],
+    # /dev/i2c-N against the test adapter: boot with i2c.stub=1 (otherwise the test prints SKIP).
+    "smbus": ["/bin/i2ctest"],
     # device open by (type, major, minor) through the cdev table (lane cdevtab); implies cdev.selftest=1.
     "cdev": ["/bin/cdevtest"],
     # lane jobrepro: terminal job control alone (also part of regress).

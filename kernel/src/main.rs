@@ -6,6 +6,8 @@
 extern crate alloc;
 
 mod init;
+#[cfg(feature = "drv-i2c-chardev")]
+mod i2c_dev;
 mod kmod;
 mod kvm_slot;
 mod klog;

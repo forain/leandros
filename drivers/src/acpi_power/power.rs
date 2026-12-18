@@ -201,7 +201,8 @@ impl Host for KHost {
             aml::SPACE_IO => {
                 let p = addr as u16;
                 let rd = || match width { 8 => pio::inb(p) as u64, 16 => pio::inw(p) as u64, 32 => pio::inl(p) as u64, _ => pio::inl(p) as u64 | (pio::inl(p + 4) as u64) << 32 };
-                if is_cmos_io(addr, width) { super::cmos_locked(rd) } else { rd() }
+                // An SMBus host's I/O window claimed by the OS driver: AML takes the adapter mutex around the access.
+                crate::i2c::bus::io_access(p, || if is_cmos_io(addr, width) { super::cmos_locked(rd) } else { rd() })
             }
             aml::SPACE_PCI => {
                 let off = (addr & 0xFFF) as u16;
@@ -253,7 +254,7 @@ impl Host for KHost {
                     if smi_drop_val() == Some(val) { cnt(32 + space as usize); log(&format!("[S3] aml: SMI_CMD write {:#x} DROPPED (pm.aml_smi_drop)\n", val)); return; }
                 }
                 let wr = || match width { 8 => pio::outb(p, val as u8), 16 => pio::outw(p, val as u16), _ => pio::outl(p, val as u32) };
-                if is_cmos_io(addr, width) { super::cmos_locked(wr) } else { wr() }
+                crate::i2c::bus::io_access(p, || if is_cmos_io(addr, width) { super::cmos_locked(wr) } else { wr() })
             }
             aml::SPACE_PCI => {
                 let off = (addr & 0xFFF) as u16;
