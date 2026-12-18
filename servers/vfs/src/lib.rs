@@ -2989,9 +2989,10 @@ fn proc_root_legacy_at(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'st
     None
 }
 
-/// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry).
+/// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry). `cmdline` stays on the legacy
+/// path (the synth open/read overhead made it slower than the old one).
 pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup",
-    b"cmdline", b"limits", b"cgroup", b"mountinfo", b"mounts", b"wchan", b"syscall"];
+    b"limits", b"cgroup", b"mountinfo", b"mounts", b"wchan", b"syscall"];
 /// Of those, the ones behind an open-time `proc_ptrace_gate` (token = the target's address space).
 pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup"];
 fn proc_moved_file(f: &[u8]) -> bool { PROC_PID_SYNTH_FILES.contains(&f) }
