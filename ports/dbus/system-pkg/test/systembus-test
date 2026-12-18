@@ -1,6 +1,6 @@
 #!/bin/sh
 # System D-Bus self-test (lane fp-bus; runtests suite `sysbus`). Run as root in the guest:
-#   /bin/sh /bin/systembus-test
+#   /bin/sh /usr/share/leandros-tests/sysbus/systembus-test
 # The runit-supervised dbus-daemon is up, dbus-send round-trips on it as root and as a normal user, a service is
 # activated as a NON-ROOT user by the setuid launch helper, and the bus policy refuses what it must.
 # One "sysbus: <check>: PASS|FAIL" line per check; "SYSBUS_TEST pass=N fail=M" last.
@@ -14,6 +14,13 @@ uid_of() { while read -r k v _; do [ "$k" = "Uid:" ] && { echo "$v"; return; }; 
 
 # wait for the supervised daemon (runsvdir starts it at boot)
 i=0; while [ $i -lt 30 ] && ! { [ -S /run/dbus/system_bus_socket ] && $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId >/dev/null 2>&1; }; do sleep 1; i=$((i+1)); done
+# install the test fixtures (inert in /usr/share/leandros-tests) into the dbus dirs and reload; removed again at the end
+T=/usr/share/leandros-tests/sysbus; SB=/usr/share/dbus-1
+cleanup() { for f in $(ls $T/system-services); do rm -f $SB/system-services/$f; done; for f in $(ls $T/system.d); do rm -f $SB/system.d/$f; done
+  $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1; }
+trap cleanup EXIT
+cp $T/system-services/* $SB/system-services/ && cp $T/system.d/* $SB/system.d/
+$DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1
 t daemon_supervised 'sv status /etc/service/dbus | grep -q "^run:"'
 t socket_exists 'test -S /run/dbus/system_bus_socket'
 pid=$(cat /etc/service/dbus/supervise/pid 2>/dev/null)
@@ -48,5 +55,8 @@ while [ $i -lt 15 ]; do sleep 1; i=$((i+1)); new=$(cat /etc/service/dbus/supervi
 t restart_after_kill 'test -n "$new" && test "$new" != "$old" && $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId | grep -q "string \""'
 
 rm -f $O
+cleanup; trap - EXIT
+t fixtures_removed '! test -e $SB/system.d/org.leandros.SysbusProbe.conf && ! test -e $SB/system-services/org.leandros.SysbusProbe.service'
+t probe_not_activatable_after '! $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListActivatableNames | grep -q "org.leandros.SysbusProbe"'
 echo "SYSBUS_TEST pass=$P fail=$F"
 test $F = 0
