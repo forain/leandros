@@ -3738,6 +3738,10 @@ impl VmaRegion {
     /// or a page-cache page, never a private copy (`written`), never DMA-pinned, and never a frame
     /// the object/cache no longer co-owns (sharers <= 1: truncated away, so detached from the file).
     /// The caller has checked: private, not WRITABLE, knob on.
+    ///
+    /// INVARIANT: any forced-write path into a private page (ptrace POKE, /proc/pid/mem,
+    /// process_vm_writev) must set `written` for it, or fork would skip a modified private page
+    /// and the child would refault the file's data instead of the parent's.
     pub(crate) fn fork_skippable(&self, idx: usize, phys: usize) -> bool {
         if !self.lazy || self.is_written(idx) { return false; }
         let backed = if self.vmo != 0 { self.tracks_cow_vmo() }
