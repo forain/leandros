@@ -647,6 +647,12 @@ impl InodeOps for MemFs {
         Ok(())
     }
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
+        self.create_x(dir, name, n, mode, cx).map(|r| r.0)
+    }
+    fn create_open_x(&self, dir: Ino, name: &[u8], mode: u32, _flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>, PostAttrs)> {
+        self.create_x(dir, name, NewNode::Reg, mode, cx).map(|(e, pa)| (e, None, pa))
+    }
+    fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
         self.rw()?;
         if !matches!(n, NewNode::Tmpfile) { check_name(name)?; }
         let mut s = self.st.lock();
@@ -692,16 +698,21 @@ impl InodeOps for MemFs {
             nd.attr.size = t.len() as u64;
             s.icharge(ino, t.len() as i64);
         }
+        let mut pa = PostAttrs::NONE;
         if matches!(n, NewNode::Tmpfile) {
             s.nodes.get_mut(&ino).unwrap().attr.nlink = 0;
         } else {
             s.add(dir.0, name, ino);
             if is_dir { s.nodes.get_mut(&dir.0).unwrap().attr.nlink += 1; }
             s.touch_dir(dir.0);
+            pa.dir = s.attr_of(dir.0);
         }
-        Ok(s.entry(ino))
+        Ok((s.entry(ino), pa))
     }
-    fn link(&self, ino: Ino, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
+    fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
+        self.link_x(ino, dir, name, cx).map(|r| r.0)
+    }
+    fn link_x(&self, ino: Ino, dir: Ino, name: &[u8], _cx: &Cx) -> R<(Entry, PostAttrs)> {
         self.rw()?;
         check_name(name)?;
         let mut s = self.st.lock();
@@ -715,11 +726,15 @@ impl InodeOps for MemFs {
         n.attr.ctime_ns = t;
         s.add(dir.0, name, ino.0);
         s.touch_dir(dir.0);
-        Ok(s.entry(ino.0))
+        let pa = PostAttrs { dir: s.attr_of(dir.0), ..PostAttrs::NONE };
+        Ok((s.entry(ino.0), pa))
     }
-    fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, _cx: &Cx) -> R<()> {
+    fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()> {
+        self.unlink_x(dir, name, rmdir, cx).map(|_| ())
+    }
+    fn unlink_x(&self, dir: Ino, name: &[u8], rmdir: bool, _cx: &Cx) -> R<PostAttrs> {
         self.rw()?;
-        let key = {
+        let (key, pa) = {
             let mut s = self.st.lock();
             let (_, ino) = *s.dir(dir)?.names.get(name).ok_or(ENOENT)?;
             let tgt = &s.nodes[&ino];
@@ -733,25 +748,31 @@ impl InodeOps for MemFs {
             s.del(dir.0, name);
             if is_dir { let d = &mut s.nodes.get_mut(&dir.0).unwrap().attr; d.nlink = d.nlink.saturating_sub(1); }
             s.touch_dir(dir.0);
-            s.drop_link(ino, is_dir)
+            let key = s.drop_link(ino, is_dir);
+            // The victim's attributes only while the inode survives (a remaining link or an open file).
+            (key, PostAttrs { dir: s.attr_of(dir.0), dir2: None, victim: s.attr_of(ino) })
         };
         if let Some(k) = key { self.drop_keys(&[k]); }
-        Ok(())
+        Ok(pa)
     }
     fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> {
+        self.rename_x(od, on, nd, nn, f, cx).map(|_| ())
+    }
+    fn rename_x(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<PostAttrs> {
         self.rw()?;
         check_name(nn)?;
         if f.0 & !(RenameFlags::NOREPLACE | RenameFlags::EXCHANGE | RenameFlags::WHITEOUT) != 0 { return Err(EINVAL); }
         if f.has(RenameFlags::NOREPLACE) && f.has(RenameFlags::EXCHANGE) { return Err(EINVAL); }
         if f.has(RenameFlags::WHITEOUT) && f.has(RenameFlags::EXCHANGE) { return Err(EINVAL); }
         let mut freed: Option<u64> = None;
+        let mut pa = PostAttrs::NONE;
         {
             let mut s = self.st.lock();
             let (_, src) = *s.dir(od)?.names.get(on).ok_or(ENOENT)?;
             s.dir(nd)?;
             let dst = s.nodes[&nd.0].dir.as_ref().unwrap().names.get(nn).map(|x| x.1);
             let s_dir = s.nodes[&src].dir.is_some();
-            if dst == Some(src) { return Ok(()); }
+            if dst == Some(src) { return Ok(PostAttrs::NONE); }
             if s_dir && s.is_ancestor(src, nd.0) { return Err(EINVAL); }
             if f.has(RenameFlags::EXCHANGE) {
                 let d = dst.ok_or(ENOENT)?;
@@ -797,9 +818,11 @@ impl InodeOps for MemFs {
             s.nodes.get_mut(&src).unwrap().attr.ctime_ns = t;
             s.touch_dir(od.0);
             s.touch_dir(nd.0);
+            pa.dir = s.attr_of(od.0);
+            if nd != od { pa.dir2 = s.attr_of(nd.0); }
         }
         if let Some(k) = freed { self.drop_keys(&[k]); }
-        Ok(())
+        Ok(pa)
     }
     fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
         let s = self.st.lock();

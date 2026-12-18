@@ -179,9 +179,10 @@ impl Serve {
                 let Pw { p, name, .. } = self.parent_walk(host, full, c, cx, true)?;
                 self.create_gate(host, c, cx, &p, &name)?;
                 let sq = self.inval_seq.load(SeqCst);
-                let e = self.fs.create(Ino(p.ino), &name, NewNode::Dir, a(1) as u32, cx);
-                self.drop_inode(p.ino);
-                let e = e?;
+                let g0 = self.ig_now(p.ino);
+                let e = self.fs.create_x(Ino(p.ino), &name, NewNode::Dir, a(1) as u32, cx);
+                self.post_inode(host, p.ino, g0, e.as_ref().ok().and_then(|r| r.1.dir));
+                let e = e?.0;
                 self.seed_at(host, p.ino, &name, &e, sq + 1);
                 Ok(0)
             })(),
@@ -201,9 +202,10 @@ impl Serve {
                 // Device nodes need CAP_MKNOD (27); the whiteout 0:0 is exempt (Linux vfs_mknod).
                 if matches!(nn, NewNode::Chr(_) | NewNode::Blk(_)) && !self.noperm && c.caps >> 27 & 1 == 0 { return Err(Wr::E(EPERM)); }
                 let sq = self.inval_seq.load(SeqCst);
-                let e = self.fs.create(Ino(p.ino), &name, nn, a(1) as u32, cx);
-                self.drop_inode(p.ino);
-                let e = e?;
+                let g0 = self.ig_now(p.ino);
+                let e = self.fs.create_x(Ino(p.ino), &name, nn, a(1) as u32, cx);
+                self.post_inode(host, p.ino, g0, e.as_ref().ok().and_then(|r| r.1.dir));
+                let e = e?.0;
                 self.seed_at(host, p.ino, &name, &e, sq + 1);
                 Ok(0)
             })(),
@@ -215,9 +217,10 @@ impl Serve {
                 if trailing { return Err(Wr::E(ENOENT)); }
                 self.create_gate(host, c, cx, &p, &name)?;
                 let sq = self.inval_seq.load(SeqCst);
-                let e = self.fs.create(Ino(p.ino), &name, NewNode::Symlink(target), 0o777, cx);
-                self.drop_inode(p.ino);
-                let e = e?;
+                let g0 = self.ig_now(p.ino);
+                let e = self.fs.create_x(Ino(p.ino), &name, NewNode::Symlink(target), 0o777, cx);
+                self.post_inode(host, p.ino, g0, e.as_ref().ok().and_then(|r| r.1.dir));
+                let e = e?.0;
                 self.seed_at(host, p.ino, &name, &e, sq + 1);
                 Ok(0)
             })(),
@@ -237,10 +240,11 @@ impl Serve {
                 let rw = self.noperm || (Self::may(c, &src.v, xattr::MAY_READ) && Self::may(c, &src.v, xattr::MAY_WRITE));
                 if xattr::hardlink_denied_c(&fm(&src.v), c, rw) { return Err(Wr::E(EPERM)); }
                 let sq = self.inval_seq.load(SeqCst);
-                let e = self.fs.link(Ino(src.ino), Ino(p.ino), &name, cx);
-                self.drop_inode(p.ino);
-                self.drop_inode(src.ino);
-                let e = e?;
+                let (g0, gs) = (self.ig_now(p.ino), self.ig_now(src.ino));
+                let e = self.fs.link_x(Ino(src.ino), Ino(p.ino), &name, cx);
+                self.post_inode(host, p.ino, g0, e.as_ref().ok().and_then(|r| r.1.dir));
+                self.post_inode(host, src.ino, gs, e.as_ref().ok().filter(|r| r.1.dir.is_some()).map(|r| r.0.attr));
+                let e = e?.0;
                 self.seed_at(host, p.ino, &name, &e, sq + 2);
                 if let Some((_, tp)) = &tmpf {
                     // The descriptor now names the file.
@@ -264,14 +268,16 @@ impl Serve {
                 if trailing && !isdir { return Err(Wr::E(ENOTDIR)); }
                 if xattr::sticky_denies_c(&fm(&p.v), &fm(&child.v), c) { return Err(Wr::E(EPERM)); }
                 let (seq0, ep) = (self.inval_seq.load(SeqCst), self.epoch());
-                let r = self.fs.unlink(Ino(p.ino), &name, rmdir, cx);
+                let (g0, gc) = (self.ig_now(p.ino), self.ig_now(child.ino));
+                let r = self.fs.unlink_x(Ino(p.ino), &name, rmdir, cx);
                 self.inval_entry(p.ino, &name);
-                self.drop_inode(p.ino);
-                self.drop_inode(child.ino);
+                self.post_inode(host, p.ino, g0, r.as_ref().ok().and_then(|x| x.dir));
+                self.post_inode(host, child.ino, gc, r.as_ref().ok().and_then(|x| x.victim));
                 // The name is gone: leave a negative dentry (the next lookup of it, a create's own, needs no
                 // filesystem call), unless any other invalidation ran meanwhile (our three moved the counter by 3).
                 // The check is made under the bucket lock (dput_if), so a create of the name that seeded between
                 // our check and our insert cannot be overwritten by the negative.
+                let r = r.map(|_| ());
                 if r.is_ok() { self.dput_if(p.ino, &name, 0, true, Self::exp(host, self.neg_ttl()), ep, Some((seq0 + 3, host.now_ns(), true))); }
                 r?;
                 self.files_deleted(full);
@@ -328,10 +334,14 @@ impl Serve {
                     if sdir && !self.mayf(c, &src.v, xattr::MAY_WRITE) { return Err(Wr::E(EACCES)); }
                     if ex { if let Some(d) = &dst { if d.v.attr.is_dir() && !self.mayf(c, &d.v, xattr::MAY_WRITE) { return Err(Wr::E(EACCES)); } } }
                 }
-                let r = self.fs.rename(Ino(op.ino), on, Ino(np.ino), nn, RenameFlags(flags), cx);
+                let (go, gn) = (self.ig_now(op.ino), self.ig_now(np.ino));
+                let r = self.fs.rename_x(Ino(op.ino), on, Ino(np.ino), nn, RenameFlags(flags), cx);
                 self.inval_entry(op.ino, on);
                 self.inval_entry(np.ino, nn);
-                for i in [op.ino, np.ino, src.ino] { self.drop_inode(i); }
+                let pa = r.as_ref().ok().copied().unwrap_or(crate::PostAttrs::NONE);
+                self.post_inode(host, op.ino, go, pa.dir);
+                if np.ino != op.ino { self.post_inode(host, np.ino, gn, pa.dir2); }
+                self.drop_inode(src.ino);
                 if let Some(d) = &dst { self.drop_inode(d.ino); }
                 r?;
                 if !ex && dst.is_some() { self.files_deleted(nf); }
@@ -517,9 +527,10 @@ impl Serve {
             if trailing { return Err(Wr::E(EISDIR)); }
             self.dir_wx(c, &p)?;
             let sq = self.inval_seq.load(SeqCst);
-            let res = self.fs.create_open(Ino(p.ino), &name, a(2) as u32, flags as u32, cx);
-            self.drop_inode(p.ino);
-            let (e, h) = match res {
+            let g0 = self.ig_now(p.ino);
+            let res = self.fs.create_open_x(Ino(p.ino), &name, a(2) as u32, flags as u32, cx);
+            self.post_inode(host, p.ino, g0, res.as_ref().ok().and_then(|r| r.2.dir));
+            let (e, h) = match res.map(|(e, h, _)| (e, h)) {
                 Err(er) if er == EEXIST => {
                     self.inval_entry(p.ino, &name);
                     if flags & O_EXCL == 0 && budget > 0 { return Ok(None); }

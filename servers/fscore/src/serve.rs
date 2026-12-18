@@ -338,6 +338,17 @@ static PCACHE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(
 static PC_MISMATCH: AtomicU64 = AtomicU64::new(0);
 static PC_VERIFIED: AtomicU64 = AtomicU64::new(0);
 pub fn set_pcache_mode(m: u8) { PCACHE.store(m, Relaxed); }
+/// `fscore.pattr=`: 0 off (drop the parent's cached attributes and re-fetch), 1 on (default: replace them in place with
+/// the attributes the filesystem computed inside the mutation's own lock hold), 2 verify (replace, then `getattr` and
+/// compare; mismatches counted and logged, the fresh attributes used).
+static PATTR: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
+static PA_VERIFIED: AtomicU64 = AtomicU64::new(0);
+static PA_MISMATCH: AtomicU64 = AtomicU64::new(0);
+static PA_PUBLISHED: AtomicU64 = AtomicU64::new(0);
+static PA_RACED: AtomicU64 = AtomicU64::new(0);
+pub fn set_pattr_mode(m: u8) { PATTR.store(m, Relaxed); }
+/// (attribute sets published in place, dropped instead because the inode's generation moved, compared in verify mode, mismatches).
+pub fn pattr_stats() -> (u64, u64, u64, u64) { (PA_PUBLISHED.load(Relaxed), PA_RACED.load(Relaxed), PA_VERIFIED.load(Relaxed), PA_MISMATCH.load(Relaxed)) }
 /// (hits compared in verify mode, mismatches found).
 pub fn pcache_verify_stats() -> (u64, u64) { (PC_VERIFIED.load(Relaxed), PC_MISMATCH.load(Relaxed)) }
 
@@ -1100,6 +1111,54 @@ impl Serve {
         g.fetch_add(1, SeqCst);
         self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
         g.fetch_add(1, SeqCst);
+    }
+    /// The generation of `ino`'s attribute shard: read it BEFORE the filesystem call whose `PostAttrs` `post_inode` publishes.
+    #[inline] pub(crate) fn ig_now(&self, ino: u64) -> u64 { self.igen[gi_ino(ino)].load(SeqCst) }
+    /// After a successful mutation of (or in) `ino`: with `fscore.pattr` on and the filesystem's post-op attributes `at`,
+    /// replace the cached copy in place; otherwise (and whenever the shard generation moved since `g0`, i.e. another
+    /// mutation of a colliding inode finished meanwhile and ours may be the older answer) `drop_inode`. Counts the
+    /// same `inval_seq` bump as `drop_inode`, so callers' seed arithmetic is unchanged.
+    pub(crate) fn post_inode(&self, host: &dyn Host, ino: u64, g0: u64, at: Option<Attr>) {
+        let mode = PATTR.load(Relaxed);
+        let Some(at) = at.filter(|_| mode != 0) else { return self.drop_inode(ino) };
+        self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
+        let g = &self.igen[gi_ino(ino)];
+        let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        if g.load(SeqCst) != g0 {
+            // Someone else bumped the shard: drop (always safe), exactly as drop_inode does.
+            g.fetch_add(1, SeqCst);
+            b.v.retain(|e| e.ino != ino);
+            g.fetch_add(1, SeqCst);
+            drop(b);
+            PA_RACED.fetch_add(1, Relaxed);
+            return;
+        }
+        g.fetch_add(1, SeqCst);
+        let ep = self.epoch();
+        let now = host.now_ns();
+        match b.v.iter().position(|e| e.ino == ino) {
+            Some(i) if b.v[i].epoch == ep && (b.v[i].expires == TTL_FOREVER || now < b.v[i].expires) => b.v[i].attr = at,
+            Some(i) => { b.v.swap_remove(i); }
+            None => {}
+        }
+        let g1 = g.fetch_add(1, SeqCst) + 1;
+        drop(b);
+        self.cgen.fetch_add(1, SeqCst);
+        PA_PUBLISHED.fetch_add(1, Relaxed);
+        if mode == 2 && g.load(SeqCst) == g1 {
+            if let Ok(f) = self.fs.getattr(Ino(ino)) {
+                let same = f.mode == at.mode && f.nlink == at.nlink && f.uid == at.uid && f.gid == at.gid && f.size == at.size
+                    && f.mtime_ns == at.mtime_ns && f.ctime_ns == at.ctime_ns;
+                let n = PA_VERIFIED.fetch_add(1, Relaxed) + 1;
+                if !same {
+                    PA_MISMATCH.fetch_add(1, Relaxed);
+                    host.log("[pattr] MISMATCH: post-op attributes differ from getattr\n");
+                    self.drop_inode(ino);
+                }
+                if n == 1 { host.log("[pattr] verify mode: first post-op attribute set compared\n"); }
+                if n & 0x3ff == 0 { host.log(&alloc::format!("[pattr] verified={} mismatch={}\n", n, PA_MISMATCH.load(Relaxed))); }
+            }
+        }
     }
     /// Seed the caches with an entry the filesystem produced on its own (READDIRPLUS, create).
     pub fn seed(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry) {

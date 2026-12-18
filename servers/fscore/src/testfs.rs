@@ -111,6 +111,7 @@ impl RamFs {
 }
 
 impl SuperOps for RamFs {
+    fn trait_mutations(&self) -> bool { true }
     fn info(&self) -> FsInfo {
         FsInfo { magic: 0x8584_58f6, name: "ramfs", features: FsFeatures(FsFeatures::XATTR),
                  wpolicy: WritePolicy::Memory, blksize: 4096, max_file: u64::MAX >> 1,
@@ -208,6 +209,25 @@ impl InodeOps for RamFs {
             i.touch_dir(dir.0);
         }
         Ok(i.entry(ino))
+    }
+    // `PostAttrs` hooks (fscore.pattr): the post-op attributes, read right after the mutation (RamFs is test-only).
+    fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
+        let tmp = matches!(n, NewNode::Tmpfile);
+        let e = self.create(dir, name, n, mode, cx)?;
+        Ok((e, PostAttrs { dir: if tmp { None } else { self.getattr(dir).ok() }, ..PostAttrs::NONE }))
+    }
+    fn link_x(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<(Entry, PostAttrs)> {
+        let e = self.link(ino, dir, name, cx)?;
+        Ok((e, PostAttrs { dir: self.getattr(dir).ok(), ..PostAttrs::NONE }))
+    }
+    fn unlink_x(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<PostAttrs> {
+        let v = self.lookup(dir, name, cx).map(|e| e.ino).ok();
+        self.unlink(dir, name, rmdir, cx)?;
+        Ok(PostAttrs { dir: self.getattr(dir).ok(), dir2: None, victim: v.and_then(|v| self.getattr(v).ok()) })
+    }
+    fn rename_x(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<PostAttrs> {
+        self.rename(od, on, nd, nn, f, cx)?;
+        Ok(PostAttrs { dir: self.getattr(od).ok(), dir2: if nd != od { self.getattr(nd).ok() } else { None }, victim: None })
     }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
         check_name(name)?;
