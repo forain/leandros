@@ -446,6 +446,9 @@ SUITES = {
     "x86exitnull": ["/bin/syscalltest --null-bench 200000 5"],
     # MAP_FIXED / MREMAP_FIXED over >8 MiB vs a sibling thread's mmap (lane mmapfixrace).
     "mmapfixrace": ["/bin/mmapfixrace"],
+    # lane tlbreuse: use-after-unmap / reused-frame detector for TLB shootdown. Negative controls: --cmdline mm.pendcheck=2 or 4
+    # (the run then passes only when the bug is detected; self-skips on kernels without the knob).
+    "tlbreuse": ["/bin/tlbreuse 15"],
     # lane faultvma: an unhandled user fault's kill line names pid/comm/VMA (dmesg).
     "faultvma": ["/bin/sigtest faultvma"],
     "ostree": ["/bin/f2fstest ostree /home/ostreetest 1 2 1500"],
@@ -455,7 +458,7 @@ SUITES = {
     # lane fsquick: 8 processes open/close/stat/create/unlink on f2fs /home for 60 s, watchdog on a hang.
     "f2fsstress": ["/bin/f2fstest stress /home 60 8"],
     "regress": ["/bin/vttest", "host:failevidtest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
-                "/bin/polltest", "/bin/fdmaxtest", "/bin/mqtest", "/bin/pipebw", "/bin/forktest", "/bin/shmtest", "/bin/exectest", "/bin/execdev", "/bin/memfdtest", "/bin/conmontest", "/bin/exitracetest", "/bin/pthreadtest", "/bin/futextest", "/bin/mmapfixrace",
+                "/bin/polltest", "/bin/fdmaxtest", "/bin/mqtest", "/bin/pipebw", "/bin/forktest", "/bin/shmtest", "/bin/exectest", "/bin/execdev", "/bin/memfdtest", "/bin/conmontest", "/bin/exitracetest", "/bin/pthreadtest", "/bin/futextest", "/bin/mmapfixrace", "/bin/tlbreuse 15",
                 "/bin/epolltest", "/bin/strtest", "/bin/floattest", "/bin/uinputtest", RAWLINE_CHECK, SYSFS_CHECK, "/bin/mnttest sysfsbind",
                 # Unlinked file held only by a mapping is reclaimed (lane f2fsfu).
                 "/bin/f2fstest mmaporphan /root",

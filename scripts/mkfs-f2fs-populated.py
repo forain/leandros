@@ -1770,6 +1770,11 @@ def main():
     if os.path.exists(p):
         bin_files.append(("mmapfixrace", p, 0o100755))
 
+    # tlbreuse: use-after-unmap / TLB shootdown reuse test (lane tlbreuse).
+    p = f"userland/tlbreuse/target/{_musl_triple}/release/tlbreuse"
+    if os.path.exists(p):
+        bin_files.append(("tlbreuse", p, 0o100755))
+
     # futextest: futex keying, robust lists, PI hand-off (lane futex).
     p = f"userland/futextest/target/{_musl_triple}/release/futextest"
     if os.path.exists(p):

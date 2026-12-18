@@ -954,6 +954,14 @@ build_mmapfixrace() {
     "$ROOT_DIR/userland/mmapfixrace/build.sh" "$arch"
 }
 
+# Function to build tlbreuse -- adversarial use-after-unmap test for deferred TLB
+# shootdown (userland/tlbreuse, plain C).
+build_tlbreuse() {
+    local arch="$1"
+    echo "🧱 Building $arch tlbreuse..."
+    "$ROOT_DIR/userland/tlbreuse/build.sh" "$arch"
+}
+
 # Function to build futextest -- futex keying, robust lists, PI hand-off,
 # CLOCK_REALTIME restarts (userland/futextest, lane futex). Same shape as
 # killmt: it needs musl's robust/pshared/PI mutexes.
@@ -1336,6 +1344,7 @@ for arch in "${ARCHS[@]}"; do
     phase build_killmt build_killmt "$arch"
     phase build_futextest build_futextest "$arch"
     phase build_mmapfixrace build_mmapfixrace "$arch"
+    phase build_tlbreuse build_tlbreuse "$arch"
     phase build_schedstress build_schedstress "$arch"
     phase build_nmtest build_nmtest "$arch"
     phase build_procmax build_procmax "$arch"
