@@ -162,6 +162,8 @@ pub fn build(bi: &boot::BootInfo, map: &[Raw], inp: &Inputs, _a: &mut Alloc) -> 
         })
     } else { None };
 
+    let mut dmi_blob = [0u8; boot::dmi::BLOB_MAX];
+    let dmi_len = boot::dmi::get().map_or(0, |d| d.encode(&mut dmi_blob));
     let input = Mb2Input {
         cmdline: inp.cmdline,
         loader_name: b"LeandrOS kexec",
@@ -172,6 +174,7 @@ pub fn build(bi: &boot::BootInfo, map: &[Raw], inp: &Inputs, _a: &mut Alloc) -> 
         rsdp: if rsdp_len != 0 { Some(&rsdp[..rsdp_len]) } else { None },
         efi64: bi.efi_system_table,
         prevlog: Some(inp.prevlog),
+        dmi: &dmi_blob[..dmi_len],
     };
 
     let mut scratch = unsafe {
@@ -276,6 +279,8 @@ pub fn build(bi: &boot::BootInfo, map: &[Raw], inp: &Inputs, a: &mut Alloc) -> R
     let mut seed = [0u8; 64];
     sched::random::fill(&mut seed);
 
+    let mut dmi_blob = [0u8; boot::dmi::BLOB_MAX];
+    let dmi_len = boot::dmi::get().map_or(0, |d| d.encode(&mut dmi_blob));
     let input = FdtInput {
         bootargs: inp.cmdline,
         initrd: inp.initrd,
@@ -290,6 +295,7 @@ pub fn build(bi: &boot::BootInfo, map: &[Raw], inp: &Inputs, a: &mut Alloc) -> R
         kexec_ap_mailbox: dtb as u64 + AP_PARK_OFF + AP_MAILBOX_OFF,
         dma_noncoherent: !mm::dma_cache::coherent(),
         kexec_prevlog: Some(inp.prevlog),
+        dmi: &dmi_blob[..dmi_len],
     };
     let mut buf = alloc::vec![0u8; AP_PARK_OFF as usize];
     let len = build_fdt(&input, &mut buf).map_err(|e| { crate::serial_print_str(&alloc::format!("[KEXEC] FDT build failed: {:?}\n", e)); EINVAL })?;

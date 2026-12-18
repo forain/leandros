@@ -991,6 +991,7 @@ name = "sysfs-server"
 version = "0.1.0"
 dependencies = [
  "f2fs-server",
+ "boot",
  "fscore",
  "ipc",
  "sched",

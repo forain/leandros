@@ -82,6 +82,8 @@ pub struct FdtInput<'a> {
     /// leandros,kexec-prevlog`, two u64), None = none. Must lie in `memory`
     /// (the next kernel keeps it out of its allocator until read).
     pub kexec_prevlog: Option<(u64, u64)>,
+    /// Encoded SMBIOS identity (`/chosen/leandros,dmi`, [`crate::dmi::Dmi::encode`]); empty = none.
+    pub dmi: &'a [u8],
 }
 
 /// Pick up to [`FDT_MAX_MEMORY`] ranges from a map: Available only, clipped
@@ -228,6 +230,9 @@ pub fn build_fdt(input: &FdtInput, buf: &mut [u8]) -> Result<usize, FdtError> {
         v[..8].copy_from_slice(&p.to_be_bytes());
         v[8..].copy_from_slice(&l.to_be_bytes());
         f.prop(b"leandros,kexec-prevlog", &v);
+    }
+    if !input.dmi.is_empty() {
+        f.prop(b"leandros,dmi", input.dmi);
     }
     // Firmware RAM incl. reserved holes (the `memory` nodes list Available only).
     {
