@@ -131,6 +131,7 @@ extern "C" fn t_remote_access(sb: usize, ino: u64, mask: u32, cx: *const Cx) -> 
 extern "C" fn t_read_file(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8, len: usize, cx: *const Cx) -> i64 {
     match fs(sb).read_file(Ino(ino), Fh(fh), off, dst, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
 }
+extern "C" fn t_flush_pages(sb: usize, ino: u64) { fs(sb).flush_pages(Ino(ino)) }
 extern "C" fn t_read_fault(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8, len: usize, cx: *const Cx) -> i64 {
     match fs(sb).read_fault(Ino(ino), Fh(fh), off, dst, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
 }
@@ -224,7 +225,7 @@ pub static OPS: KFsOps = KFsOps {
     read_direct: Some(t_read_direct), write_direct: Some(t_write_direct), writepages: Some(t_writepages),
     getattr_ttl: Some(t_getattr_ttl), lookup2: Some(t_lookup2), serve_bound: Some(t_serve_bound),
     setattr_fh: Some(t_setattr_fh), getattr_fh: Some(t_getattr_fh), copy_file_range: Some(t_copy_file_range), poll_seq: Some(t_poll_seq),
-    map_target: Some(t_map_target), read_fault: Some(t_read_fault),
+    map_target: Some(t_map_target), read_fault: Some(t_read_fault), flush_pages: Some(t_flush_pages),
     ..KFsOps::EMPTY
 };
 

@@ -262,3 +262,5 @@ while a redirected mapping lives (ovlmodtest `maphold`). Residual, as `=y`: afte
 of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers) keep the overlay key and hold the overlay `Serve`, so rmmod stays EBUSY for them.
 
 **Mapping fault read (lane fusemmap2, same ABI v5).** `read_fault(sb, ino, fh, off, dst, len, cx)` is appended after `map_target` and is `FileOps::read_fault`: the read a mapping's page fault issues. A file system whose plain `read_file` bypasses the page cache (FUSE DIRECT_IO) must fill the cache here, or a shared mapping never gets its frame. An empty slot (older module) falls back to `read_file` in the adapter.
+
+**msync(MS_ASYNC) write-back (lane fusemsync, same ABI v5).** `flush_pages(sb, ino)` is appended after `read_fault` and is `FileOps::flush_pages`: start write-back of the inode's dirty mapped pages, with no error result and without consuming any open handle's writeback-error sample (the error stays for a later fsync / MS_SYNC / close). An empty slot does nothing.

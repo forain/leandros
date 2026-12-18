@@ -186,6 +186,9 @@ pub trait FileOps {
     /// A page fault of a mapping reading through a held handle: like `read_file`, but a DIRECT_IO file (FUSE_DIRECT_IO_ALLOW_MMAP)
     /// must leave the bytes in the page cache, which is all a shared mapping maps.
     fn read_fault(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> { self.read_file(ino, fh, off, dst, len, cx) }
+    /// msync(MS_ASYNC): start write-back of the dirty mapped pages of `ino`. Reports no error and consumes no handle's
+    /// writeback-error sample (the error stays for a later fsync / MS_SYNC / close). Default: nothing to start.
+    fn flush_pages(&self, _ino: Ino) {}
     /// Write through an open handle (`src` is kernel or user memory). Only with `trait_mutations`.
     fn write_file(&self, _ino: Ino, _fh: Fh, _off: u64, _src: *const u8, _len: usize, _cx: &Cx) -> R<usize> { Err(EROFS) }
     /// `fallocate` through an open handle; default: `fallocate`.

@@ -238,6 +238,9 @@ kfs_ops! {
     // (lane fusemmap2, same ABI v5)
     /// (sb, ino, fh, off, dst, len, cx) -> bytes or -errno: `FileOps::read_fault` (a page fault fills the page cache even for DIRECT_IO).
     read_fault: fn(usize, u64, u64, u64, *mut u8, usize, *const Cx) -> i64;
+    // (lane fusemsync, same ABI v5)
+    /// (sb, ino) -> (): `FileOps::flush_pages` (msync(MS_ASYNC) starts write-back; no error, no handle sample consumed).
+    flush_pages: fn(usize, u64);
 }
 
 /// Target of a mapping redirect (`map_target`, `KLayer.real`). `kind` `KRT_INO`: inode `ino` of superblock `sb` on `port`.

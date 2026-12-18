@@ -334,7 +334,7 @@ impl fscore::fast::FastFs for ServeFast {
     fn flush_file(&self, port: u32, file_id: u64) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
         match sv.file_info(file_id) {
-            Some((ino, false, fh, ..)) => match sv.fs.flush(fscore::Ino(ino), fh) { Ok(()) => 0, Err(e) => e.neg() as isize },
+            Some((ino, false, ..)) => { sv.fs.flush_pages(fscore::Ino(ino)); 0 }
             _ => -9,
         }
     }
