@@ -3372,6 +3372,18 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         return if ok { 0 } else { 1 };
     }
 
+    if argc > 3 && arg_is(*argv.add(1) as *const u8, b"--hpd") {
+        // `--hpd DDI EV` (single digits): the root ioctl 0x100B with `ddi | ev << 8`. On real
+        // hardware ev 5 = force the HPD line off, 6 = force on, 7 = release, 8 = inject a pulse
+        // (laptop hotplug loop, lane hpdlaptop).
+        let d = *(*argv.add(2) as *const u8) as usize - b'0' as usize;
+        let e = *(*argv.add(3) as *const u8) as usize - b'0' as usize;
+        let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+        let ok = fd >= 0 && ioctl(fd, 0x100B as c_ulong, d | e << 8) == 0;
+        report(b"HPD_FORCE", ok);
+        return if ok { 0 } else { 1 };
+    }
+
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--hotplug") {
         // `--hotplug [--fake]`: wait up to 60 s for a DRM `change` record on
         // /dev/input/hotplug, then list the connectors. `--fake` fires it with the
