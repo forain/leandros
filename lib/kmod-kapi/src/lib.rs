@@ -696,6 +696,9 @@ pub mod netdev {
             match self.h.compare_exchange(0, n, Ordering::AcqRel, Ordering::Acquire) { Ok(_) => n, Err(cur) => cur }
         }
 
+        /// The kernel tracks what each waiter has seen; kept for signature parity with the Y `LinkMon`.
+        pub fn seen(&self) -> u64 { 0 }
+
         pub fn line(&self) -> alloc::string::String {
             alloc::format!("linkmon: irq_wakes {} timer_wakes {}",
                            self.irq_wakes.load(Ordering::Relaxed), self.timer_wakes.load(Ordering::Relaxed))

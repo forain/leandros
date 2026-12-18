@@ -8972,6 +8972,24 @@ fn gen_pcipm() -> Option<VnodeKind> {
     proc_snapshot(b"/tmp/.pcipm", s.as_bytes(), false)
 }
 
+/// `/proc/nvme`: the NVMe driver's per-queue counters (`drivers::nvme::proc_text`, registered by the kernel when a
+/// controller probed), then the scheduler's `kwake` line (calls, woke a parked task, deferred to the tick, deferred paid).
+static PROC_NVME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_proc_nvme(f: fn() -> Option<alloc::string::String>) {
+    PROC_NVME.store(f as usize, core::sync::atomic::Ordering::Release);
+}
+
+fn gen_nvme() -> Option<VnodeKind> {
+    let f = PROC_NVME.load(core::sync::atomic::Ordering::Acquire);
+    if f == 0 { return None; }
+    let f: fn() -> Option<alloc::string::String> = unsafe { core::mem::transmute(f) };
+    let mut s = f()?;
+    let (c, w, d, dw) = sched::kwake_stats();
+    s.push_str(&alloc::format!("kwake calls {} woke {} deferred {} deferred_woke {}\n", c, w, d, dw));
+    proc_snapshot(b"/tmp/.nvme", s.as_bytes(), false)
+}
+
 fn gen_i915() -> Option<VnodeKind> {
     let f = PROC_I915.load(core::sync::atomic::Ordering::Acquire);
     if f == 0 { return None; }
@@ -10279,7 +10297,7 @@ fn gen_proc_self(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
 /// Synthesized at open (see handle_open) and not in RAMFS: stat must know them.
 const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
-                                     b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/cpufreq", b"/proc/thermal",
+                                     b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/nvme", b"/proc/cpufreq", b"/proc/thermal",
                                      b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
 /// The regular files `handle_open` generates through `gen_proc_system` (and
 /// the `/proc/sys/fs` ones), none of which is a RAMFS entry: stat must answer
@@ -11299,6 +11317,11 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             let mut s = alloc::string::String::new();
             sched::lockdep::render(&mut s);
             match proc_snapshot(b"/tmp/.lockdep", s.as_bytes(), false) {
+                Some(v) => v,
+                None    => return err_reply(-2),
+            }
+        } else if lookup_path == b"/proc/nvme" {
+            match gen_nvme() {
                 Some(v) => v,
                 None    => return err_reply(-2),
             }
