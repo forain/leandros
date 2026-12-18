@@ -11951,12 +11951,6 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
         if let Some((port, plen)) = vfs::route_port_of(target_path.bytes()) {
             if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) { ovl_prune_stale(); }
             if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) {
-                crate::serial_print_str("umount-ebusy: stack-pinned port="); crate::serial_print_hex(port as usize);
-                crate::serial_print_str(" detached="); crate::serial_print_hex(fscore::detach::count() as usize);
-                for (p, b) in fscore::detach::dump() { crate::serial_print_str(" ["); crate::serial_print_hex(p as usize); crate::serial_print_str(if b { " busy]" } else { " idle]" }); }
-                crate::serial_print_str(" ovl="); crate::serial_print_hex(OVL_MOUNTS.lock().len());
-                for m in OVL_MOUNTS.lock().iter() { crate::serial_print_str(" "); crate::serial_print_str(m.0); }
-                crate::serial_print_str("\n");
                 return -16;
             }
         }
@@ -12035,16 +12029,7 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
         fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port) || fscore::stack::pinned(port)
             || sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns)
     };
-    if plain && busy() {
-        // Diagnostic for a leaked holder: which condition holds and what the detach registry still lists.
-        crate::serial_print_str("umount-ebusy: open="); crate::serial_print_hex(fscore::serve::get(port).map_or(0, |s| s.open_files()) as usize);
-        crate::serial_print_str(" mmap="); crate::serial_print_hex(mmap_files_on_port(port) as usize);
-        crate::serial_print_str(" stack="); crate::serial_print_hex(fscore::stack::pinned(port) as usize);
-        crate::serial_print_str(" detached="); crate::serial_print_hex(fscore::detach::count() as usize);
-        for (p, b) in fscore::detach::dump() { crate::serial_print_str(" ["); crate::serial_print_hex(p as usize); crate::serial_print_str(if b { " busy]" } else { " idle]" }); }
-        crate::serial_print_str("\n");
-        return Some(-16);
-    }
+    if plain && busy() { return Some(-16); }
     // MNT_DETACH with a holder (open file or mapping): the volume leaves the path tree now and stays fully live until
     // the last holder goes (fscore::detach); only then flush, checkpoint, unfence. "/" is torn down at once as before.
     if detach && !force && target_str != "/" {
