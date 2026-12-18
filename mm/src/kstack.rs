@@ -300,15 +300,6 @@ pub fn free(base: usize) -> bool {
     true
 }
 
-/// Slots whose flush was not acknowledged in time (a CPU descheduled under heavy load): their frames
-/// and VA slots are parked here instead of leaked, and released by the next shootdown that every CPU
-/// acknowledges and that started after they were unmapped (see `seq`).
-const QUAR_CAP: usize = 1024;
-struct Quar { n: usize, seq: u64, e: [(usize, u16, u8, u64); QUAR_CAP] }
-static QUAR: Mutex<Quar> = Mutex::new(Quar { n: 0, seq: 0, e: [(0, 0, 0, 0); QUAR_CAP] });
-
-fn kind_order(k: u8) -> usize { if k == Kind::Cpu as u8 { Kind::Cpu.order() } else { Kind::Task.order() } }
-
 fn evict_batch(idxs: &[u16]) {
     let mut phys = [(0usize, 0usize); EVICT];
     {
@@ -319,8 +310,6 @@ fn evict_batch(idxs: &[u16]) {
             st.phys[i] = 0;
         }
     }
-    // Entries parked before this point were unmapped before the flush below starts.
-    let snap = QUAR.lock().seq;
     let to0 = crate::paging::tlbstat::TIMEOUTS.load(Relaxed);
     for (k, &i) in idxs.iter().enumerate() {
         let kind = if phys[k].1 == Kind::Cpu as usize { Kind::Cpu } else { Kind::Task };
@@ -332,50 +321,12 @@ fn evict_batch(idxs: &[u16]) {
     let acked = crate::paging::tlbstat::TIMEOUTS.load(Relaxed) == to0;
     EVICTIONS.fetch_add(idxs.len(), Relaxed);
     for (k, &i) in idxs.iter().enumerate() {
+        // Unacked flush: a remote TLB may still hold the stack, so neither
+        // the frames nor the VA slot are reused (leaked instead).
         if acked {
-            crate::buddy::free(phys[k].0, kind_order(phys[k].1 as u8));
+            crate::buddy::free(phys[k].0, if phys[k].1 == Kind::Cpu as usize { Kind::Cpu.order() } else { Kind::Task.order() });
             give_back_idx(i as usize);
-        } else {
-            // Unacked flush: a remote TLB may still hold the stack, so the frames and the VA slot
-            // wait for a later fully acknowledged shootdown (leaked only if the parking lot is full).
-            let mut q = QUAR.lock();
-            if q.n < QUAR_CAP {
-                let (n, sq) = (q.n, q.seq);
-                q.e[n] = (phys[k].0, i, phys[k].1 as u8, sq);
-                q.n = n + 1;
-            } else { LEAKED_SLOTS.fetch_add(1, Relaxed); }
-        }
-    }
-    {
-        let mut q = QUAR.lock();
-        q.seq += 1;
-    }
-    if acked { release_quarantined(snap); }
-}
-
-/// Free parked slots that were unmapped before a fully acknowledged shootdown began (`seq < snap`).
-fn release_quarantined(snap: u64) {
-    let mut out = [(0usize, 0u16, 0u8); 64];
-    loop {
-        let mut m = 0usize;
-        {
-            let mut q = QUAR.lock();
-            let mut i = 0;
-            while i < q.n && m < out.len() {
-                if q.e[i].3 < snap {
-                    out[m] = (q.e[i].0, q.e[i].1, q.e[i].2);
-                    m += 1;
-                    let last = q.n - 1;
-                    q.e[i] = q.e[last];
-                    q.n = last;
-                } else { i += 1; }
-            }
-        }
-        for &(ph, i, k) in &out[..m] {
-            crate::buddy::free(ph, kind_order(k));
-            give_back_idx(i as usize);
-        }
-        if m < out.len() { break; }
+        } else { LEAKED_SLOTS.fetch_add(1, Relaxed); }
     }
 }
 
