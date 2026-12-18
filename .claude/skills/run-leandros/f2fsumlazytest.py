@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""f2fsumlazytest.py [aarch64|x86_64]
+
+Lazy umount (MNT_DETACH) of an f2fs volume with holders (lane umountlazy). Boots with a scratch 64 MiB f2fs volume on
+/mnt/ud and runs `f2fstest umlazy /mnt/ud`: an open-fd holder and a mapping holder each keep the detached volume alive
+(reads/writes keep working, path free, device fenced), the last release tears it down, data written through the holder is
+on disk after the remount; then a host fsck.f2fs of the image (when installed). Exit 0 iff all pass.
+"""
+import os, re, shutil, subprocess, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+caller = os.environ.get("LEANDROS_RUN_ID", "")
+os.environ["LEANDROS_RUN_ID"] = f"{caller}-f2fsumlazy" if caller else "f2fsumlazy"
+os.environ.pop("LEANDROS_USB_STICK", None)
+sys.path.insert(0, HERE)
+import driver  # noqa: E402
+import f2fscrashtest as cr  # noqa: E402  (relabel, LABEL)
+
+
+def main(argv):
+    arch = os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("aarch64", "x86_64"): arch = argv[i]
+        else: sys.exit(__doc__)
+        i += 1
+    out = f"/tmp/f2fsumlazy-{arch}"
+    os.makedirs(out, exist_ok=True)
+    img = os.path.join(out, "ud.img")
+    if os.path.exists(img): os.unlink(img)
+    subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img, "--size", "64M"],
+                   check=True, stdout=subprocess.DEVNULL)
+    cr.relabel(img)
+    pci = "virtio-blk-pci,drive=uddisk" + (",disable-legacy=on" if arch == "aarch64" else "")
+    os.environ["LEANDROS_QEMU_EXTRA"] = f" -drive if=none,id=uddisk,format=raw,file={img} -device {pci}".strip()
+    sc = driver.wait_scale(arch)
+    fails = []
+
+    def run(c, t=120):
+        return driver.serial_run(c, timeout=int(t * sc), arch=arch)["output"]
+
+    def check(name, ok, detail=""):
+        print(f"  {name}: {'PASS' if ok else 'FAIL'} {detail}".rstrip(), flush=True)
+        if not ok: fails.append(name)
+
+    def mount():
+        return "MOUNT_OK" in run(f"mkdir -p /mnt/ud && mount -t f2fs LABEL={cr.LABEL} /mnt/ud && echo MOUNT_OK", 120)
+
+    try:
+        driver.cmd_start(arch)
+        driver.cmd_login("root", "root", timeout=int(90 * sc))
+        if not mount():
+            check("mount", False)
+        else:
+            o = run("/bin/f2fstest umlazy /mnt/ud; echo UL_RC=$?", 240)
+            check("umlazy", "PASS umlazy" in o and "UL_RC=0" in o, "" if "PASS umlazy" in o else o[-400:])
+            check("clean-umount", "UM_OK" in run("sync; umount /mnt/ud && echo UM_OK", 120))
+    finally:
+        driver.cmd_stop()
+        # Offline fsck of the volume the lazy teardown wrote (after QEMU is gone, so the image is quiescent).
+        if shutil.which("fsck.f2fs") and os.path.exists(img):
+            r = subprocess.run(["fsck.f2fs", "-f", img], capture_output=True, text=True)
+            check("fsck", r.returncode == 0, (r.stdout + r.stderr)[-300:])
+        else:
+            print("  fsck: SKIP (no fsck.f2fs)")
+        shutil.rmtree(out, ignore_errors=True)
+    print("f2fsumlazytest:", "PASS" if not fails else "FAIL " + ", ".join(fails))
+    return 0 if not fails else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

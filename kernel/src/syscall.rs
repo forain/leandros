@@ -483,7 +483,7 @@ fn mmap_file_ref(cap: usize, inc: bool) {
                 if hold != 0 { MAP_HOLD_DROP.lock().push((port, hold - 1)); }
                 file_name_forget(cap);
                 mm::pagecache::key_put(key);
-                crate::fstype::kick_reap(); // the last mapping of a lazily unmounted mount may have gone; teardown sleeps, so it is deferred
+                crate::fsdetach::kick_reap(); // the last mapping of a lazily unmounted mount may have gone; teardown sleeps, so it is deferred
                 return;
             }
         }
@@ -11163,6 +11163,7 @@ pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
+    if f2fs_server::dev_detached(dev_idx) { return -16; } // a lazily unmounted volume still holds the device
     // One volume, one instance (Linux get_tree_bdev reuses the superblock): a second mount of a mounted device with the
     // same read-only state shows the same instance at the new mount point; the opposite state is EBUSY. The decision
     // and the attachment are made under the f2fs mount-table lock.
@@ -11961,7 +11962,10 @@ pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isiz
     let t = target_str.trim_end_matches('/');
     if !memfs_server::is_mounted(t) { return None; }
     let r = memfs_server::unmount(t, umount_flags & 1 != 0, umount_flags & 2 != 0);
-    if r == 0 { vfs::set_mount_noexec(t, false); vfs::inotify_unmounted(target_str.as_bytes()); }
+    if r == 0 {
+        vfs::set_mount_noexec(t, false); vfs::inotify_unmounted(target_str.as_bytes());
+        if fscore::detach::count() != 0 { crate::fsdetach::start_reaper(); } // a detached memfs is reaped by the shared reaper too
+    }
     Some(r)
 }
 
@@ -12005,6 +12009,18 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
             || sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns)
     };
     if plain && busy() { return Some(-16); }
+    // MNT_DETACH with a holder (open file or mapping): the volume leaves the path tree now and stays fully live until
+    // the last holder goes (fscore::detach); only then flush, checkpoint, unfence. "/" is torn down at once as before.
+    if detach && !force && target_str != "/" {
+        drain_map_holds();
+        if (fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port))
+            && crate::fsdetach::detach_f2fs(target_str, port) {
+            vfs::set_mount_noexec(target_str.trim_end_matches('/'), false);
+            vfs::inotify_unmounted(target_str.as_bytes());
+            crate::fstype::reap_detached(); // the last holder may have gone in the meantime
+            return Some(0);
+        }
+    }
     let range = fscore::fast::key_range_of_port(port);
     f2fs_server::flush_all(port);
     // A holder that appeared during the (sleeping) flush: still EBUSY, nothing torn down.

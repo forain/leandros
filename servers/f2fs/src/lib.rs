@@ -8913,6 +8913,24 @@ pub fn port_of_prefix(prefix: &str) -> Option<u32> {
 /// Is the volume mounted at `prefix` also shown at another mount point (`mount_shared`)?
 pub fn has_other_mounts(prefix: &str) -> bool { !vfs_server::alias::f2fs_mounts_of(prefix.as_bytes()).is_empty() }
 
+/// True when a lazily unmounted (detached) volume still holds block device `dev_idx`: a second mount of it would run two
+/// independent instances over one device, so the mount is refused (EBUSY).
+pub fn dev_detached(dev_idx: usize) -> bool {
+    lock_mounts().iter().any(|s| s.as_ref().map_or(false, |m| m.dev == dev_idx && m.mount_prefix.contains("/.leandros-detached/")))
+}
+
+/// MNT_DETACH: re-key the mount at `prefix` to a private hidden key (it stays mounted, fenced and fully live) so the
+/// path is free for a new mount. Returns the key, which `unmount` takes at the final teardown.
+pub fn detach_rekey(prefix: &str) -> Option<&'static str> {
+    let mut g = lock_mounts();
+    let ms = g.iter_mut().flatten().find(|m| m.mount_prefix == prefix)?;
+    // Keep the "/mnt/" family (it selects the test nid cap) when re-keying.
+    let key = alloc::format!("{}/.leandros-detached/p{}", if prefix.starts_with("/mnt/") { "/mnt" } else { "" }, ms.port);
+    let key: &'static str = alloc::boxed::Box::leak(key.into_boxed_str());
+    ms.mount_prefix = key;
+    Some(key)
+}
+
 /// Write back every dirty page (mapped ones too) of the volume on `port`, before `unmount` takes the mount lock.
 pub fn flush_all(port: u32) { fsimpl::flush_all(port); }
 
