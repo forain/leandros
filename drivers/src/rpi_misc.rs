@@ -226,6 +226,12 @@ fn thermal_init() {
         Some(t) => line(|b| { b.s("[thermal] soc ").mc(t).s(" C (").s(src).s(")"); }),
         None => serial_debug("[thermal] fail no sensor\n"),
     }
+    // CONFIG_BCM2711_THERMAL=y: publish the zone on the thermal core (=m: the module maps the AVS itself).
+    #[cfg(feature = "drv-bcm2711-thermal")]
+    {
+        let id = crate::thermal::bcm2711::register(soc_millicelsius);
+        line(|b| { b.s("[thermal] cpu-thermal zone ").i(id as i64); });
+    }
 }
 
 // ── cpufreq ──────────────────────────────────────────────────────────────────

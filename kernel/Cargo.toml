@@ -52,6 +52,7 @@ drv-brcmf = ["drivers/brcmf"]
 mod-brcmf = []
 # kmod L1c misc driver gates.
 drv-virtio-rng = ["drivers/drv-virtio-rng"]
+drv-bcm2711-thermal = ["drivers/drv-bcm2711-thermal"]
 drv-hda = ["drivers/drv-hda"]
 drv-lapinv = ["drivers/drv-lapinv"]
 drv-i2c-hid = ["drivers/drv-i2c-hid"]

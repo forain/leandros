@@ -129,6 +129,7 @@ dependencies = [
  "evdev-server",
  "hevcparse",
  "ipc",
+ "kmod-abi",
  "leandros-lib",
  "mm",
  "netctl-abi",
@@ -328,6 +329,17 @@ name = "kmod-badsym"
 version = "0.1.0"
 dependencies = [
  "kmod-rt",
+]
+
+[[package]]
+name = "kmod-bcm2711-thermal"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
+ "spin",
 ]
 
 [[package]]

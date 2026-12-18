@@ -336,3 +336,18 @@ pub mod v3d {
     pub fn bo_fence(h: u32, open_id: u32, f: u64) { crate::drm_device_interface::v3d_bo_fence(h, open_id, f) }
     pub fn queue_wait(deadline: u64) -> bool { crate::drm_device_interface::v3d_queue_wait(deadline) }
 }
+
+/// Thermal-core provider registration. The built-in build calls the kernel's `kapi_thermal_*` exports directly
+/// (owner 0 = BUILTIN); the module build's `kenv` re-exports `kmod_kapi::thermal`, same signatures.
+pub mod thermal {
+    use kmod_abi::thermal::KTzOps;
+    use kmod_abi::KmodId;
+    pub fn zone_register(ops: &KTzOps) -> i32 {
+        unsafe { kapi_thermal_zone_register(KmodId(0), ops as *const _ as *const u8, core::mem::size_of::<KTzOps>()) }
+    }
+    pub fn zone_unregister(id: u32) -> i32 { unsafe { kapi_thermal_zone_unregister(KmodId(0), id) } }
+    extern "C" {
+        fn kapi_thermal_zone_register(owner: KmodId, ops: *const u8, size: usize) -> i32;
+        fn kapi_thermal_zone_unregister(owner: KmodId, id: u32) -> i32;
+    }
+}
