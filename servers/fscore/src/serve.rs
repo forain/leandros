@@ -1424,7 +1424,10 @@ impl Serve {
             Err(Wr::E(e)) => return Some(e.neg()),
             Err(Wr::Redirect) => return None,
         };
-        Some(self.open_finish_v(host, node, full, flags, &lc, false, &[]))
+        let v = self.open_finish_v(host, node, full, flags, &lc, false, &[]);
+        // Generation mismatch (inode number reused since the lookup): nothing observable happened; the message path retries.
+        if v == ESTALE.neg() { return None; }
+        Some(v)
     }
     /// `open_direct` on a canonical-path mount: only a hit of the remembered walk (`walk_memo`) is answered here, exactly as
     /// `open_x` would after it; a miss, a truncating open and an `ESTALE` (the caller maps it) take the message path, with
@@ -1544,11 +1547,11 @@ impl Serve {
         };
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 { return er(EEXIST); }
         let lc = LazyCred::built(host, cx.pid, c, cx);
-        self.open_finish(host, node, full, flags, &lc, want_canon, &canon_path)
+        self.open_finish(host, msg, node, full, flags, &lc, want_canon, &canon_path, budget)
     }
 
     /// The part of `open(2)` after the walk, shared by `open_x` and `open_direct`.
-    fn open_finish(&self, host: &dyn Host, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8]) -> Message {
+    fn open_finish(&self, host: &dyn Host, msg: &Message, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8], budget: u32) -> Message {
         let ino = node.ino;
         let r = self.open_finish_v(host, node, full, flags, lc, want_canon, canon_path);
         if r != ESTALE.neg() { return reply(r); }
@@ -1557,8 +1560,14 @@ impl Serve {
         self.drop_inode(ino);
         let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
         let cred = lc.cred();
-        match self.walk(host, rel(self.pfx(), full), full, follow, cred, lc.cx()) {
-            Ok(n) => reply(self.open_finish_v(host, n, full, flags, lc, want_canon, canon_path)),
+        let mut fresh: Vec<u8> = Vec::new();
+        let walked = if want_canon { self.walk_inner(host, rel(self.pfx(), full), full, follow, cred, lc.cx(), None, Some(&mut fresh)) }
+                     else { self.walk(host, rel(self.pfx(), full), full, follow, cred, lc.cx()) };
+        match walked {
+            Ok(n) => reply(self.open_finish_v(host, n, full, flags, lc, want_canon, &fresh)),
+            // The name vanished with the old inode: an O_CREAT open creates it (Linux does).
+            Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 && !self.is_ro() && self.fs.trait_mutations() =>
+                self.open_create(host, msg, full, cred, lc.cx(), budget),
             Err(r) => self.wr(host, r),
         }
     }

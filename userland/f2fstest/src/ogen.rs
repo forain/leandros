@@ -4,8 +4,10 @@
 //! fscore resolves the name and checks the permission, then f2fs opens by inode number. With
 //! `f2fs.opendelay_us=N` on the kernel command line the open parks N us in between. Meanwhile this test
 //! unlinks the file, checkpoints (sync) and creates files until one takes the freed inode number, as a
-//! private 0600 file. The unprivileged opener must not get that file: ESTALE retried into ENOENT (or the
-//! original data) is right, the secret is a leak. Without the knob the test prints SKIP.
+//! private 0600 file. The unprivileged opener must not get that file: it must see ENOENT (the retry happened; ESTALE
+//! escaping to the caller fails), the secret is a leak. Without the knob the test prints SKIP.
+//! A third round opens with `O_CREAT` the same way: the retry must end in a newly created file named like the
+//! old one, and the file that reused the number must keep its data.
 //! A second round does the same with `O_WRONLY|O_TRUNC` on a setuid file: the opener's set-id strip and truncation
 //! must never reach the file that reused the number (its mode and size must be untouched).
 //! Prints `ogen: PASS`, `ogen: SKIP ...` or `ogen: FAIL <what>`.
@@ -57,6 +59,8 @@ pub unsafe fn ogen(dir: &[u8]) -> i32 {
     let r = ogen_round(dir, false);
     if r != 0 { return r; }
     let r = ogen_round(dir, true);
+    if r != 0 { return r; }
+    let r = ogen_round_mode(dir, 2);
     if r == 0 { out(b"ogen: PASS\n"); }
     r
 }
@@ -72,19 +76,25 @@ unsafe fn mode_size(p: *const u8) -> Option<(u32, u64)> {
     Some((m, z))
 }
 
-unsafe fn ogen_round(dir: &[u8], trunc: bool) -> i32 {
+unsafe fn ogen_round(dir: &[u8], trunc: bool) -> i32 { ogen_round_mode(dir, trunc as u8) }
+
+/// `mode`: 0 plain read open, 1 O_WRONLY|O_TRUNC on a setuid file, 2 O_CREAT|O_WRONLY.
+unsafe fn ogen_round_mode(dir: &[u8], mode: u8) -> i32 {
+    let trunc = mode == 1;
+    let creat = mode == 2;
     let us = knob();
     if us == 0 { out(b"ogen: SKIP (needs f2fs.opendelay_us=N on the kernel command line)\n"); return 0; }
     let (mut pd, mut pv, mut pf) = ([0u8; 256], [0u8; 256], [0u8; 256]);
     let d = path(&mut pd, dir, b"ogen", None);
     mkdir(d, 0o755);
     chmod_dir(d);
+    if creat { syscall4(nr::FCHMODAT, (-100isize) as usize, d as usize, 0o777, 0); }
     let mut sub = [0u8; 200]; let mut k = 0;
     for &c in dir.iter().chain(b"/ogen".iter()) { sub[k] = c; k += 1; }
     let sub = &sub[..k];
     let v = path(&mut pv, sub, b"v", None);
     unlink(v);
-    if !mkfile(v, if trunc { 0o4755 } else { 0o644 }, b"PUBLIC-DATA\n") { return fail(b"create v"); }
+    if !mkfile(v, if trunc { 0o4755 } else if creat { 0o666 } else { 0o644 }, b"PUBLIC-DATA\n") { return fail(b"create v"); }
     if trunc { syscall5(nr::FCHOWNAT, (-100isize) as usize, v as usize, 1001, 1001, 0); syscall4(nr::FCHMODAT, (-100isize) as usize, v as usize, 0o4755, 0); }
     sync_();
     let target = ino_of(v);
@@ -94,9 +104,17 @@ unsafe fn ogen_round(dir: &[u8], trunc: bool) -> i32 {
     if pid < 0 { return fail(b"fork"); }
     if pid == 0 {
         if setuid(1001) != 0 { exit(10); }
-        let fd = open(v, if trunc { 0o1 | 0o1000 } else { 0 }, 0);
+        let fd = open(v, if trunc { 0o1 | 0o1000 } else if creat { 0o1 | 0o100 } else { 0 }, 0o644);
         if trunc && fd >= 0 { exit(3); }
-        if fd < 0 { let e = errno(); exit(if e == 2 || e == 116 { 0 } else { 100 + (e as i32 & 0x7f) }); }
+        if creat {
+            if fd < 0 { let e = errno(); exit(100 + (e as i32 & 0x7f)); }
+            let ok = write(fd, b"NEWFILE\n".as_ptr(), 8) == 8;
+            close(fd);
+            exit(if ok { 0 } else { 13 });
+        }
+        // The retry must turn the stale open into ENOENT; ESTALE (116) reaching here is the bug.
+        if fd < 0 { let e = errno(); exit(if e == 2 { 0 } else { 100 + (e as i32 & 0x7f) }); }
+        if !trunc { close(fd); exit(14); }
         let mut b = [0u8; 16];
         let n = read(fd, b.as_mut_ptr(), b.len());
         exit(if n >= 6 && &b[..6] == b"PUBLIC" { 0 } else if n >= 6 && &b[..6] == b"SECRET" { 2 } else { 12 });
@@ -119,10 +137,20 @@ unsafe fn ogen_round(dir: &[u8], trunc: bool) -> i32 {
     let mut st = 0i32;
     wait4(pid, &mut st, 0, core::ptr::null_mut());
     let code = (st >> 8) & 0xff;
-    let vic = if got && trunc { mode_size(path(&mut pf, sub, b"x", Some(victim))) } else { None };
+    let newv = if creat { mode_size(v) } else { None };
+    let vic = if got && (trunc || creat) { mode_size(path(&mut pf, sub, b"x", Some(victim))) } else { None };
     for i in 0..made { unlink(path(&mut pf, sub, b"x", Some(i))); }
+    if creat { unlink(v); }
     rmdir(d);
     if !got { out(b"ogen: FAIL inode number never reused (test inconclusive)\n"); return 1; }
+    if creat {
+        return match (code, newv, vic) {
+            (0, Some((_, 8)), Some((0o600, 12))) => 0,
+            (0, _, Some((0o600, 12))) => { out(b"ogen: FAIL O_CREAT retry did not leave the new file\n"); 1 }
+            (0, _, _) => { out(b"ogen: FAIL O_CREAT open touched the reused inode\n"); 1 }
+            (c, _, _) => { out(b"ogen: FAIL O_CREAT opener exit "); out_dec(c as u64); out(b"\n"); 1 }
+        };
+    }
     match code {
         0 | 3 if trunc => match vic {
             Some((0o4755, 12)) => 0,
