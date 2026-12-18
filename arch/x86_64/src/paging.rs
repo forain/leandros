@@ -502,23 +502,25 @@ pub static IPICAST_OFF: AtomicBool = AtomicBool::new(false);
 /// started but not yet counted online) only reload CR3 and bump their gen;
 /// CPUs parked with IRQs masked or in wait-for-SIPI ignore the vector, and
 /// their `LOADED_ROOT` never matches so nobody waits for them.
-unsafe fn send_shootdown(mask: u64, me: usize, ncpus: usize) {
+/// Returns the number of IPIs (ICR writes) actually sent.
+unsafe fn send_shootdown(mask: u64, me: usize, ncpus: usize) -> u64 {
     use super::{apic, smp};
     if IPICAST_OFF.load(Ordering::Relaxed) || mask.count_ones() < 2 {
         let mut m = mask;
         while m != 0 { let c = m.trailing_zeros() as usize; m &= m - 1; smp::send_tlb_shootdown_ipi(c); }
-        return;
+        return mask.count_ones() as u64;
     }
     let all = if ncpus >= 64 { !0u64 } else { (1u64 << ncpus) - 1 } & !(1u64 << me);
     if mask == all {
         smp::send_tlb_shootdown_broadcast();
-        return;
+        return 1;
     }
     if !apic::is_x2apic() {
         let mut m = mask;
         while m != 0 { let c = m.trailing_zeros() as usize; m &= m - 1; smp::send_tlb_shootdown_ipi(c); }
-        return;
+        return mask.count_ones() as u64;
     }
+    let mut sent = 0u64;
     // Group by x2APIC cluster (id >> 4); logical dest = cluster << 16 | bitmap.
     let mut m = mask;
     while m != 0 {
@@ -539,7 +541,9 @@ unsafe fn send_shootdown(mask: u64, me: usize, ncpus: usize) {
             }
         }
         apic::send_ipi((cluster << 16) | bits, apic::ICR_LOGICAL | apic::ICR_ASSERT | smp::TLB_SHOOTDOWN_VECTOR);
+        sent += 1;
     }
+    sent
 }
 
 /// Send the shootdown IPIs for `root` (`usize::MAX`: every CPU that ever
@@ -555,7 +559,7 @@ unsafe fn flush_remote_start(root: usize, t: &mut mm::paging::FlushTicket) {
     core::sync::atomic::fence(Ordering::SeqCst);
     if me >= TRACK || ncpus > TRACK {
         ts::REMOTE_FLUSHES.fetch_add(1, Ordering::Relaxed);
-        ts::IPIS.fetch_add((ncpus - 1) as u64, Ordering::Relaxed);
+        ts::IPIS.fetch_add(1, Ordering::Relaxed);
         super::smp::send_tlb_shootdown_broadcast();
         return;
     }
@@ -575,9 +579,9 @@ unsafe fn flush_remote_start(root: usize, t: &mut mm::paging::FlushTicket) {
     }
     if mask == 0 { return; }
     // Every FLUSH_REQ / gens write above precedes the send (send_ipi fences).
-    send_shootdown(mask, me, ncpus);
+    let sent = send_shootdown(mask, me, ncpus);
     ts::REMOTE_FLUSHES.fetch_add(1, Ordering::Relaxed);
-    ts::IPIS.fetch_add(mask.count_ones() as u64, Ordering::Relaxed);
+    ts::IPIS.fetch_add(sent, Ordering::Relaxed);
     t.mask = mask;
 }
 
