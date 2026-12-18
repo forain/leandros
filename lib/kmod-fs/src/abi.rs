@@ -19,6 +19,8 @@ pub const KFSI_HAS_IOCTL: u32 = 4;
 pub const KFSI_DIRECT: u32 = 8;
 /// ABI v6: the generic flusher writes this mount's dirty pages back (`WritePolicy::Back`, non-REMOTE; see the `writeback` slot).
 pub const KFSI_FLUSH_BACK: u32 = 16;
+/// ABI v6: the module vouches for `ATTR_GATED` / `ATTR_GATE_WR` (opt-in): without it the bits are scrubbed from everything it returns.
+pub const KFSI_GATE: u32 = 32;
 
 /// Plain-data mirror of `fscore::FsInfo` (the name is the type's, copied into kernel memory at register).
 #[repr(C)]

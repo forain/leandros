@@ -4,7 +4,7 @@
 use fscore::testfs::RamFs;
 use fscore::*;
 use kmod_fs::abi::*;
-use kmod_fs::adapter::{copy_ops, release_bound, reap_deferred, ModFs};
+use kmod_fs::adapter::{copy_ops, enter_callback, reap_deferred, set_task_hook, ModFs};
 use kmod_fs::shim::{export_type, OPS};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::Arc;
@@ -70,6 +70,7 @@ fn kpostattrs_size_handshake() {
 }
 
 extern "C" fn info(_sb: usize, out: *mut KFsInfo) { unsafe { *out = KFsInfo::default(); } }
+extern "C" fn info_gate(_sb: usize, out: *mut KFsInfo) { unsafe { *out = KFsInfo { flags: KFSI_GATE, ..KFsInfo::default() }; } }
 extern "C" fn kill(_sb: usize) {}
 extern "C" fn getattr_gated(_sb: usize, _i: u64, a: *mut Attr) -> i32 { unsafe { (*a).attributes = ATTR_GATED | ATTR_GATE_WR | ATTR_NO_ACL; } 0 }
 extern "C" fn lookup_gated(_sb: usize, _d: u64, _n: *const u8, _l: usize, _cx: *const Cx, out: *mut Entry) -> i32 {
@@ -88,7 +89,7 @@ extern "C" fn dbcc(_sb: usize, d: *mut u64, k: *mut u64) { unsafe { *d = 3; *k =
 
 fn table(gate_slot: bool) -> KFsOps {
     let mut o = KFsOps::EMPTY;
-    o.info = Some(info); o.kill_sb = Some(kill); o.getattr = Some(getattr_gated); o.lookup = Some(lookup_gated);
+    o.info = Some(if gate_slot { info_gate } else { info }); o.kill_sb = Some(kill); o.getattr = Some(getattr_gated); o.lookup = Some(lookup_gated);
     o.fallocate = Some(falloc);
     if gate_slot { o.gate = Some(gate); }
     o
@@ -171,20 +172,49 @@ fn version_word() {
 struct KfsSlots;
 impl KfsSlots { fn count() -> u32 { KFsOps::SLOT_NAMES.len() as u32 } }
 
-struct Gone(Arc<AtomicU32>);
-impl Drop for Gone { fn drop(&mut self) { self.0.fetch_add(1, SeqCst); } }
+thread_local! { static TID: std::cell::Cell<usize> = std::cell::Cell::new(0); }
+static NEXT_TID: AtomicU32 = AtomicU32::new(1);
+fn tid() -> usize {
+    TID.with(|t| { if t.get() == 0 { t.set(NEXT_TID.fetch_add(1, SeqCst) as usize); } t.get() })
+}
+static KILLS: AtomicU32 = AtomicU32::new(0);
+static KILLED_IN_CB: AtomicU32 = AtomicU32::new(0);
+extern "C" fn kill_counting(_sb: usize) {
+    KILLS.fetch_add(1, SeqCst);
+    if kmod_fs::adapter::in_callback() { KILLED_IN_CB.fetch_add(1, SeqCst); }
+}
 
+/// U7: another thread unmounts (drops its reference) while a module callback holds the last-but-one; the callback's own
+/// release is the last one. `kill_sb` must not run inside the callback; it runs from `reap_deferred`.
 #[test]
-fn last_bound_reference_is_deferred() {
-    let n = Arc::new(AtomicU32::new(0));
-    let a: Arc<dyn std::any::Any + Send + Sync> = Arc::new(Gone(n.clone()));
-    let b = a.clone();
-    release_bound(a);          // not the last: plain drop of a clone
-    assert_eq!(n.load(SeqCst), 0);
-    release_bound(b);          // the last one: parked, kill_sb-equivalent has NOT run on this stack
-    assert_eq!(n.load(SeqCst), 0);
+fn kill_sb_never_runs_inside_a_module_callback() {
+    set_task_hook(tid);
+    KILLS.store(0, SeqCst); KILLED_IN_CB.store(0, SeqCst);
+    let mut t = table(false);
+    t.kill_sb = Some(kill_counting);
+    let ops = Box::leak(Box::new(t));
+    let fs = ModFs::new("v6u7", KSb { ops, sb: 0x6700 }, None).unwrap();
+    let holder: Arc<dyn Fs> = Arc::new(fs);
+    let cb_ref = holder.clone();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let t1 = std::thread::spawn(move || {
+        let _g = enter_callback();   // the module is inside kapi_serve_*
+        held_tx.send(()).unwrap();
+        go_rx.recv().unwrap();       // the unmount happens now
+        drop(cb_ref);                // last reference, dropped under the callback
+        assert_eq!(KILLS.load(SeqCst), 0, "kill_sb ran nested in the module callback");
+    });
+    held_rx.recv().unwrap();
+    std::thread::spawn(move || drop(holder)).join().unwrap(); // umount's reference
+    assert_eq!(KILLS.load(SeqCst), 0);
+    go_tx.send(()).unwrap();
+    t1.join().unwrap();
+    assert_eq!(KILLS.load(SeqCst), 0, "still deferred after the callback returned");
+    assert_eq!(kmod_fs::adapter::deferred_pending(), 1);
     reap_deferred();
-    assert_eq!(n.load(SeqCst), 1);
+    assert_eq!(KILLS.load(SeqCst), 1);
+    assert_eq!(KILLED_IN_CB.load(SeqCst), 0);
 }
 
 #[test]
@@ -202,4 +232,31 @@ fn bound_entry_removed_when_the_superblock_goes() {
     let fs2 = ModFs::new("v6b2", KSb { ops, sb: 0x6100 }, None).unwrap();
     assert!(bound_serve(0x6100).is_none());
     drop(fs2);
+}
+
+extern "C" fn getattr_gate_wr(_sb: usize, _i: u64, a: *mut Attr) -> i32 { unsafe { (*a).attributes = ATTR_GATE_WR; } 0 }
+
+/// A shim module that does not declare KFSI_GATE cannot make the kernel skip the write-mode check via ATTR_GATE_WR.
+#[test]
+fn gate_is_opt_in_through_the_shim() {
+    // Shim over RamFs: has_gate() is false, so the flag is absent and gate bits are scrubbed.
+    let fs = ram_modfs("v6optin");
+    let mut k = KFsInfo::default();
+    (OPS.info.unwrap())(Box::into_raw(Box::new(RamFs::new() as Arc<dyn Fs>)) as usize, &mut k);
+    assert_eq!(k.flags & KFSI_GATE, 0);
+    // A table with a gate slot but no KFSI_GATE returns ATTR_GATE_WR: scrubbed, so the check applies.
+    let mut t = table(true);
+    t.info = Some(info);
+    t.getattr = Some(getattr_gate_wr);
+    let ops = Box::leak(Box::new(t));
+    let g = ModFs::new("v6optin2", KSb { ops, sb: 0x6800 }, None).unwrap();
+    assert_eq!(g.getattr(Ino(1)).unwrap().attributes & (ATTR_GATED | ATTR_GATE_WR), 0);
+    assert!(g.gate(Ino(9), Access::Search, &Cx::root()).is_ok(), "no flag: the gate slot is not consulted");
+    // With the flag the bit survives.
+    let mut t = table(true);
+    t.getattr = Some(getattr_gate_wr);
+    let ops = Box::leak(Box::new(t));
+    let g = ModFs::new("v6optin3", KSb { ops, sb: 0x6801 }, None).unwrap();
+    assert_eq!(g.getattr(Ino(1)).unwrap().attributes, ATTR_GATE_WR);
+    drop(fs);
 }

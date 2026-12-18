@@ -35,6 +35,7 @@ extern "C" fn t_info(sb: usize, out: *mut KFsInfo) {
     if f.trait_mutations() { flags |= KFSI_TRAIT_MUT; }
     if f.atomic_trunc() { flags |= KFSI_ATOMIC_TRUNC; }
     if f.has_ioctl() { flags |= KFSI_HAS_IOCTL; }
+    if f.has_gate() { flags |= KFSI_GATE; }
     unsafe {
         *out = KFsInfo {
             magic: i.magic, features: i.features.0,
