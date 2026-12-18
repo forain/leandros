@@ -1200,6 +1200,11 @@ extern "C" {
     fn arch_set_user_gs(base: u64);
     fn arch_cpu_id() -> usize;
     fn arch_timer_check_alive() -> bool;
+    /// Park this CPU until an interrupt (or a monitored-line write); IRQs masked on entry and exit.
+    fn arch_cpu_idle(cpu: usize);
+    /// x86_64: touch the target's MWAIT line after `PREEMPT_NEEDED` (no-op unless MWAIT idle is on).
+    #[cfg(target_arch = "x86_64")]
+    fn arch_cpuidle_kick(cpu: usize);
     /// Arm this CPU's one-shot timer for the absolute `monotonic_ns()` instant
     /// `deadline_ns` if it is sooner than whatever is armed already.
     fn arch_timer_arm_deadline(deadline_ns: u64);
@@ -1244,6 +1249,12 @@ pub fn active_cpu_count() -> usize {
     n.clamp(1, MAX_CPUS)
 }
 
+/// `PREEMPT_NEEDED[cpu]` is set (the idle path re-checks it after MONITOR).
+#[inline]
+pub fn preempt_pending(cpu: usize) -> bool {
+    cpu < MAX_CPUS && PREEMPT_NEEDED[cpu].load(Ordering::Acquire)
+}
+
 /// Mark `cpu` as needing a reschedule and, if it is a remote CPU, kick it
 /// with a reschedule IPI so it acts on the flag promptly (an idle CPU is
 /// sitting in `hlt`/`wfi`; a busy one preempts at the IPI return path).
@@ -1252,6 +1263,9 @@ pub fn trigger_preempt(cpu: usize) {
     if cpu >= MAX_CPUS { return; }
     PREEMPT_NEEDED[cpu].store(true, Ordering::Release);
     if cpu != unsafe { cpu_id() } {
+        // After the flag, before the IPI (the IPI is always sent): wakes a CPU parked in MWAIT early.
+        #[cfg(target_arch = "x86_64")]
+        unsafe { arch_cpuidle_kick(cpu); }
         ipi_note(core::panic::Location::caller());
         unsafe { arch_send_resched_ipi(cpu); }
     }
@@ -9087,12 +9101,9 @@ fn scheduler_run_loop() -> ! {
             if IDLE_SINCE[id].load(Ordering::Relaxed) == 0 {
                 IDLE_SINCE[id].store(monotonic_ns().max(1), Ordering::Relaxed);
             }
-            unsafe {
-                #[cfg(target_arch = "x86_64")]
-                core::arch::asm!("sti; hlt; cli");
-                #[cfg(target_arch = "aarch64")]
-                core::arch::asm!("msr daifclr, #2; wfi; msr daifset, #2");
-            }
+            // x86_64: HLT by default, POLL/MWAIT by knob (arch cpuidle);
+            // aarch64: wfi. Entered and left with IRQs masked.
+            unsafe { arch_cpu_idle(id); }
             // Woken from idle (any interrupt): cheap dead-local-tick check (one
             // rdtsc on the live path, see timer::check_alive).
             #[cfg(target_arch = "x86_64")]

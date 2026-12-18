@@ -505,6 +505,13 @@ pub unsafe extern "C" fn arch_send_resched_ipi(cpu: usize) {
     super::gic::send_sgi(cpu, super::gic::SGI_RESCHED);
 }
 
+/// Idle the CPU until an interrupt: `wfi`, IRQs masked on entry and exit
+/// (the x86_64 counterpart picks HLT/POLL/MWAIT).
+#[no_mangle]
+pub unsafe extern "C" fn arch_cpu_idle(_cpu: usize) {
+    core::arch::asm!("msr daifclr, #2; wfi; msr daifset, #2");
+}
+
 // ── AP-side Rust wrappers ─────────────────────────────────────────────────────
 
 /// Called from the AP entry assembly stub to enter the scheduler.

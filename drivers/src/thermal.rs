@@ -33,6 +33,16 @@ pub extern "C" fn arch_thermal_report(buf: *mut u8, cap: usize) -> usize {
     b.n
 }
 
+/// `/proc/cpuidle` on aarch64: idle is `wfi` only.
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+pub extern "C" fn arch_cpuidle_report(buf: *mut u8, cap: usize) -> usize {
+    let m = b"driver: wfi\n";
+    if buf.is_null() || cap < m.len() { return 0; }
+    unsafe { core::ptr::copy_nonoverlapping(m.as_ptr(), buf, m.len()); }
+    m.len()
+}
+
 /// `/proc/cpufreq` on aarch64 (x86_64 has its own in `arch_x86_64::cpufreq`).
 #[cfg(target_arch = "aarch64")]
 #[no_mangle]

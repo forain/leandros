@@ -1772,6 +1772,9 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     {
         let k = |n: &str| cmdline_knob(n).and_then(parse_num);
         arch_x86_64::cpufreq::configure(k("cpu.pstate"), k("cpu.hwp"), k("cpu.turbo"), k("cpu.perf"), k("cpu.epp"));
+        arch_x86_64::cpuidle::configure(cmdline_knob("idle"), cmdline_knob("cpuidle.off"), cmdline_knob("cpuidle.max"),
+            k("intel_idle.max_cstate"), k("idle.max_latency_us"), cmdline_knob("cpuidle.governor"));
+        arch_x86_64::cpuidle::set_force(k("cpuidle.force").unwrap_or(0) != 0);
         arch_x86_64::cpufreq::set_msrtest(k("cpu.msrtest").unwrap_or(0) != 0);
         // `svm.probe=0`: skip the AMD SVM probe and per-CPU enable self-test.
         arch_x86_64::svm::configure(k("svm.probe"));
