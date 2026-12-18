@@ -242,6 +242,53 @@ def main(argv):
     rc, o = fsck_out(img, strict=True)
     check("fallocdur: fsck --strict-leaks", rc == 0, o.strip()[-300:])
 
+    # Phase 6 (lane f2fsrange): a reservation must survive read-only mount -> remount rw -> checkpoint:
+    # the mount-time count (fast path, f2fs.reservecheck=1 cross-checks it against the NAT walk) is the
+    # same on a ro mount, and the refunded count after the cycle is exact.
+    import imgclone, shutil
+    src = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
+    cimg = os.path.join(out, f"reservecheck-{arch}.img")
+    if os.path.exists(cimg):
+        os.unlink(cimg)
+    if subprocess.run([*imgclone.CPC, src, cimg]).returncode != 0:
+        shutil.copyfile(src, cimg)
+    subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), cimg, "f2fs.reservecheck=1"],
+                   check=True, stdout=subprocess.DEVNULL)
+    saved_img = os.environ.get("LEANDROS_DISK_IMAGE")
+    os.environ["LEANDROS_DISK_IMAGE"] = cimg
+    boot()
+    check("rsv: mount", "MOUNT_OK" in mount())
+    run("( /bin/f2fstest fallocdur_write /mnt/op > /tmp/fa.log 2>&1 & )", 20)
+    r = ""
+    for _ in range(12):
+        r = run("sleep 3; cat /tmp/fa.log", 30)
+        if "SYNCED" in r or "FAIL" in r:
+            break
+    check("rsv: reserve + fsync", "SYNCED" in r, r.strip()[-200:])
+    run("kill $(pidof f2fstest) 2>/dev/null; sleep 1", 20)
+    r = run("umount /mnt/op && echo UMOUNT_OK", 120)
+    check("rsv: umount", "UMOUNT_OK" in r)
+    check("rsv: mount -o ro", "MOUNT_OK" in mount("-o ro "))
+    r = run("mount -o remount,rw /mnt/op && echo RW_OK; dd if=/dev/zero of=/mnt/op/after bs=4096 count=8 && sync && echo W_OK", 120)
+    check("rsv: remount rw + write", "RW_OK" in r and "W_OK" in r, r.strip()[-160:])
+    r = run("umount /mnt/op && echo UMOUNT_OK", 120)
+    check("rsv: umount after rw", "UMOUNT_OK" in r)
+    check("rsv: mount again", "MOUNT_OK" in mount())
+    r = run("/bin/f2fstest fallocdur_verify /mnt/op; echo RC=$?", 120)
+    check("rsv: reservation count exact after ro->rw cycle", "fallocdur verify: PASS" in r, r.strip()[-200:])
+    r = run("umount /mnt/op && echo UMOUNT_OK", 120)
+    check("rsv: final umount", "UMOUNT_OK" in r)
+    log = dmesg()
+    chk = [l for l in log.splitlines() if "reserved recount check" in l]
+    check("rsv: fast path agrees with the walk", chk and all("check: ok" in l for l in chk), "\n".join(chk)[-300:])
+    driver.cmd_stop()
+    if saved_img is None:
+        os.environ.pop("LEANDROS_DISK_IMAGE", None)
+    else:
+        os.environ["LEANDROS_DISK_IMAGE"] = saved_img
+    rc, o = fsck_out(img, strict=True)
+    check("rsv: fsck --strict-leaks", rc == 0, o.strip()[-300:])
+
     print("f2fsorphantest:", "PASS" if not fails else f"FAIL ({', '.join(fails)})", flush=True)
     return 0 if not fails else 1
 

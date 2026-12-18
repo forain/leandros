@@ -11135,8 +11135,22 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         }
         // Fallocate reservations (`NEW_ADDR` slots) are in no SIT: the checkpoint's block count
         // carries them. A disagreement or a roll-forward means the count is stale: recount.
-        if !ms.read_only && (ms.cp.valid_blocks != ms.valid_blocks || recovered > 0 || reaped > 0) {
+        // Read-only mounts need it too (a later remount rw would checkpoint the count). Without
+        // a roll-forward or a reaped orphan the checkpoint's surplus over the SIT is exactly the
+        // reservations; otherwise walk the NAT.
+        if recovered > 0 || reaped > 0 || ms.sb.native {
             ms.reserved_blocks = count_reserved_blocks(ms);
+        } else {
+            ms.reserved_blocks = ms.cp.valid_blocks.saturating_sub(ms.valid_blocks);
+            // Debug cross-check (f2fs.reservecheck=1): the fast count must equal the NAT walk.
+            if drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
+                let walked = count_reserved_blocks(ms);
+                dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
+                dbg_dec(ms.reserved_blocks as usize);
+                dbg_str(" ");
+                dbg_dec(walked as usize);
+                dbg_str("\n");
+            }
         }
         // lxchain (H1/B): with the knob on, or after a CP that carries the
         // chain flag, commit a non-umount CP before accepting writes, so a
@@ -11368,6 +11382,7 @@ pub fn remount_by_port(port: u32, ro: bool) -> bool {
                         dbg_dec(reaped);
                         dbg_str("\n");
                     }
+                    if reaped > 0 { ms.reserved_blocks = count_reserved_blocks(ms); }
                     if !list.is_empty() { write_checkpoint(ms, false); }
                 }
                 found = true;
