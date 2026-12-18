@@ -2886,25 +2886,10 @@ enum PcMode {
     Fault,
 }
 
-/// Pages copied out per pin batch.
-const PC_BATCH: usize = 16;
-/// Largest readahead window (2 MiB): one fill, a few large commands on the
-/// stick.
-const PC_RA_MAX: usize = 512;
 /// How long a relatime "no update needed" answer is trusted for a cached
 /// file whose mtime/ctime did not change (atime is lazytime anyway).
 const PC_ATIME_PERIOD_NS: u64 = 3_600_000_000_000;
 
-/// Wait a little for another task's fill.
-fn pc_wait() {
-    mm::pagecache::COUNTERS.waits.fetch_add(1, atomic::Ordering::Relaxed);
-    if sched::irqctx::can_sleep() && sched::current_pid() != 0 {
-        nap(200_000);
-    } else {
-        let t = sched::monotonic_ns() + 50_000;
-        while sched::monotonic_ns() < t { core::hint::spin_loop(); }
-    }
-}
 
 /// Is `ino` a regular file, and how big? Teaches the cache its size (from a
 /// completed round only: a doomed round's inode block may be a scratch copy).
@@ -2929,179 +2914,15 @@ fn pc_uncached(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize) -> isize
     read_unlocked(port, dst, len, &|_| Ok((ino, pos)), None)
 }
 
-/// `n` physically contiguous frames for a fill, or fewer when RAM is
-/// fragmented (down to one). `(first frame, pages)`; pages 0 if none at all.
-fn pc_alloc_run(n: usize) -> (usize, usize) {
-    // User-class gate (as kstore alloc_run): a fill never drains the reserve.
-    let n = mm::buddy::user_budget(n);
-    if n == 0 { return (0, 0); }
-    let mut order = 0usize;
-    while (1usize << order) < n { order += 1; }
-    loop {
-        let got = if order == 0 { mm::buddy::alloc(0) } else { mm::buddy::try_alloc(order) };
-        if let Some(base) = got {
-            let pages = n.min(1usize << order);
-            for i in pages..(1usize << order) { mm::buddy::free(base + i * BLOCK_SIZE, 0); }
-            return (base, pages);
-        }
-        if order == 0 { return (0, 0); }
-        order -= 1;
-    }
-}
 
-enum FillErr {
-    /// Cache full and nothing to evict: serve the rest uncached.
-    NoRoom,
-    /// The page is cached or being filled by someone else now, or the file
-    /// left the cache: look again.
-    Retry,
-    Io(isize),
-}
 
-/// Fill a miss at page `pg` of a request with `req` pages left: readahead
-/// window, placeholders, one read of the whole run into fresh frames,
-/// publish. Ok(pages published).
-fn pc_fill(port: u32, ino: u32, key: u64, pg: u64, req: usize, mode: PcMode) -> Result<usize, FillErr> {
-    // read(2) misses use the read-path window (small random reads are fetched as is, like Linux and the shared filemap);
-    // faults keep the mmap window.
-    let want = if mode == PcMode::Fault { mm::pagecache::ra_window(key, pg, req.min(PC_RA_MAX), PC_RA_MAX) }
-               else { mm::pagecache::ra_window_read(key, pg, req.min(PC_RA_MAX), PC_RA_MAX) };
-    if !mm::pagecache::make_room(want, mode == PcMode::Fault) {
-        mm::pagecache::COUNTERS.bypass.fetch_add(1, atomic::Ordering::Relaxed);
-        return Err(FillErr::NoRoom);
-    }
-    let (token, n) = match mm::pagecache::begin_fill(key, pg, want) {
-        Some(t) => t,
-        None => return Err(FillErr::Retry),
-    };
-    let (base, got_pages) = pc_alloc_run(n);
-    if got_pages == 0 {
-        mm::pagecache::abort_fill(key, token, pg, n);
-        return Err(if mode == PcMode::Fault { FillErr::Io(-12) } else { FillErr::NoRoom });
-    }
-    if got_pages < n { mm::pagecache::abort_fill(key, token, pg + got_pages as u64, n - got_pages); }
-    let n = got_pages;
-    // Others wait on these placeholders: finish before a group kill reaps us.
-    sched::ksync::must_finish_begin();
-    let virt = mm::phys_to_virt(base);
-    let got = read_unlocked(port, virt as *mut u8, n * BLOCK_SIZE,
-                            &|_| Ok((ino, pg * BLOCK_SIZE as u64)), None);
-    let mut frames: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
-    if got < 0 || frames.try_reserve_exact(n).is_err() {
-        mm::pagecache::abort_fill(key, token, pg, n);
-        sched::ksync::must_finish_end();
-        for i in 0..n { mm::buddy::free(base + i * BLOCK_SIZE, 0); }
-        return Err(FillErr::Io(if got < 0 { got } else { -12 }));
-    }
-    let got = (got as usize).min(n * BLOCK_SIZE);
-    // Past EOF the frame reads as zeros (the cache's invariant).
-    unsafe { core::ptr::write_bytes((virt + got) as *mut u8, 0, n * BLOCK_SIZE - got); }
-    mm::pagecache::clean_dcache(virt, n * BLOCK_SIZE);
-    for i in 0..n { frames.push(base + i * BLOCK_SIZE); }
-    let published = mm::pagecache::end_fill(key, token, pg, &frames, got);
-    sched::ksync::must_finish_end();
-    let c = &mm::pagecache::COUNTERS;
-    c.misses.fetch_add(n.min(req), atomic::Ordering::Relaxed);
-    c.readahead.fetch_add(n.saturating_sub(req), atomic::Ordering::Relaxed);
-    if got == 0 { return Err(FillErr::Io(0)); } // end of file moved under us
-    Ok(published)
-}
 
 /// Read `len` bytes at `pos` of regular file `ino` on the mount at `port`
 /// into `dst` (a user or kernel pointer) through the page cache. Bytes read
 /// (short only at end of file or on a fault), or a negative errno.
 fn pc_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize, mode: PcMode) -> isize {
     if len == 0 { return 0; }
-    // Knob on (`fscore.fs=f2fs` / `fscore=1`): the shared filemap over `F2fsFs`'s address-space ops.
-    if let Some(r) = fsimpl::fm_read(port, ino, pos, dst, len, mode == PcMode::Fault) { return r; }
-    if mode == PcMode::Read && !mm::pagecache::read_cache_enabled() {
-        return pc_uncached(port, ino, pos, dst, len);
-    }
-    let key = page_cache_key(port, ino);
-    let mut size = match mm::pagecache::file_size(key) {
-        Some(s) => s,
-        None => match pc_learn(port, ino, key) {
-            Some((true, s)) => s,
-            Some((false, _)) => return pc_uncached(port, ino, pos, dst, len),
-            None => return -9,
-        },
-    };
-    if pos >= size { return 0; }
-    let mut end = pos.saturating_add(len as u64).min(size);
-    let mut cur = pos;
-    let mut frames = [0usize; PC_BATCH];
-    let mut retries = 0u32;
-    let ps = BLOCK_SIZE as u64;
-    while cur < end {
-        let pg = cur / ps;
-        match mm::pagecache::pin_run(key, pg, &mut frames) {
-            mm::pagecache::Run::Hit(n) => {
-                retries = 0;
-                let mut short = false;
-                for (i, &phys) in frames[..n].iter().enumerate() {
-                    let pstart = (pg + i as u64) * ps;
-                    if pstart >= end { break; }
-                    let lo = cur.max(pstart);
-                    let hi = end.min(pstart + ps);
-                    let src = (mm::phys_to_virt(phys) + (lo - pstart) as usize) as *const u8;
-                    let d = unsafe { dst.add((lo - pos) as usize) };
-                    let left = unsafe { sched::uaccess::copy_raw(d, src, (hi - lo) as usize) };
-                    if left != 0 {
-                        cur = hi - left as u64;
-                        short = true;
-                        break;
-                    }
-                    cur = hi;
-                }
-                mm::pagecache::unpin(&frames[..n]);
-                if short {
-                    return if cur > pos { (cur - pos) as isize } else { -14 }; // EFAULT
-                }
-            }
-            mm::pagecache::Run::Busy => pc_wait(),
-            mm::pagecache::Run::Miss => {
-                let req = ((end - pg * ps + ps - 1) / ps) as usize;
-                match pc_fill(port, ino, key, pg, req, mode) {
-                    Ok(_) => {}
-                    Err(FillErr::Retry) => {
-                        retries += 1;
-                        // The file may have shrunk (no page to fill there)
-                        // or left the cache (its size must be learnt again).
-                        match mm::pagecache::file_size(key) {
-                            Some(s) => end = end.min(s.max(cur)),
-                            None => match pc_learn(port, ino, key) {
-                                Some((true, s)) => { size = s; end = end.min(size.max(cur)); }
-                                _ => break,
-                            },
-                        }
-                        if cur >= end {
-                            break;
-                        } else if retries > 64 {
-                            // Keeps losing to writers or eviction: the rest
-                            // straight from the filesystem.
-                            let r = pc_uncached(port, ino, cur, unsafe { dst.add((cur - pos) as usize) },
-                                                (end - cur) as usize);
-                            return if r < 0 { if cur > pos { (cur - pos) as isize } else { r } }
-                                   else { (cur - pos) as isize + r };
-                        } else {
-                            pc_wait();
-                        }
-                    }
-                    Err(FillErr::NoRoom) => {
-                        let r = pc_uncached(port, ino, cur, unsafe { dst.add((cur - pos) as usize) },
-                                            (end - cur) as usize);
-                        return if r < 0 { if cur > pos { (cur - pos) as isize } else { r } }
-                               else { (cur - pos) as isize + r };
-                    }
-                    Err(FillErr::Io(0)) => break, // the file shrank under us
-                    Err(FillErr::Io(e)) => {
-                        return if cur > pos { (cur - pos) as isize } else { e };
-                    }
-                }
-            }
-        }
-    }
-    (cur - pos) as isize
+    fsimpl::fm_read(port, ino, pos, dst, len, mode == PcMode::Fault)
 }
 
 /// relatime for a read served (partly) from the cache: ask the filesystem
@@ -3234,76 +3055,17 @@ fn write_at(port: u32, slot: usize, buf: u64, total: usize, at: WritePos, caller
     (done as isize, end_pos)
 }
 
-/// Write one dirty page back (page-cache write-back: msync, fsync, the
-/// background task). True if the filesystem took it.
-fn pc_writeback_page(d: &mm::pagecache::DirtyPage) -> bool {
-    let (port, ino) = key_port_ino(d.key);
-    let size = match mm::pagecache::file_size(d.key) { Some(s) => s, None => return false };
-    let start = d.pgoff * BLOCK_SIZE as u64;
-    if start >= size { return true; } // past EOF: nothing of it belongs to the file
-    let len = ((size - start) as usize).min(BLOCK_SIZE);
-    let src = mm::phys_to_virt(d.phys) as *const u8;
-    let r = run_mutating(port, |ms| {
-        act_code(VFS_WRITE);
-        if ms.read_only { return 0; }
-        // The page must still be this file's dirty cached page: an inode
-        // freed meanwhile dropped it (under this lock) and must not be
-        // written.
-        if !mm::pagecache::still_dirty(d.key, d.pgoff, d.phys) { return len; }
-        ms.req_ino = ino; // per-file fsync must see this write
-        write_file_data(ms, ino, start, src, len)
-    });
-    r == Some(len)
-}
 
-/// Write-back of `batch` is about to copy its pages: write-protect the ones
-/// a mapping held in every address space first, per file (see
-/// `pagecache::writeback_done`). No filesystem lock may be held.
-fn pc_mkclean(batch: &[mm::pagecache::DirtyPage]) {
-    let mut pgs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    let mut i = 0usize;
-    while i < batch.len() {
-        let key = batch[i].key;
-        pgs.clear();
-        while i < batch.len() && batch[i].key == key {
-            if batch[i].mapped { pgs.push(batch[i].pgoff); }
-            i += 1;
-        }
-        if pgs.is_empty() { continue; }
-        pgs.sort_unstable();
-        let n = sched::wrprotect_cache_all(key, &pgs);
-        mm::pagecache::MKCLEAN_PTES.fetch_add(n, atomic::Ordering::Relaxed);
-    }
-}
 
 /// msync(2) of a shared mapping of the file `key`: write its dirty pages
 /// back; with `sync`, also commit them (a checkpoint).
 pub fn pcache_msync(key: u64, sync: bool) -> isize {
     let (port, ino) = key_port_ino(key);
-    let mut rc = match fsimpl::fm_msync(port, ino) {
-        Some(r) => r,
-        None => if pc_flush_dirty_keys(key, key) { 0isize } else { -5 },
-    };
+    let mut rc = fsimpl::fm_msync(port, ino);
     if sync && checkpoint_unlocked(port, None, CpWhy::Fsync).is_err() { rc = -5; }
     rc
 }
 
-/// Every dirty page of the files with keys in `lo..=hi`, mapped or not, in
-/// one pass, as ordinary write requests (fsync of one file, msync). False
-/// if a page could not be written.
-fn pc_flush_dirty_keys(lo: u64, hi: u64) -> bool {
-    if mm::pagecache::dirty_pages() == 0 { return true; }
-    let mut batch: alloc::vec::Vec<mm::pagecache::DirtyPage> = alloc::vec::Vec::new();
-    mm::pagecache::take_dirty(lo, hi, true, usize::MAX, &mut batch);
-    pc_mkclean(&batch);
-    let mut all = true;
-    for d in batch.iter() {
-        let ok = pc_writeback_page(d);
-        all &= ok;
-        mm::pagecache::writeback_done(d, ok);
-    }
-    all
-}
 
 /// Background page-cache task: keeps free memory above the watermark,
 /// writes back dirty pages no mapping holds any more, purges, and frees the
@@ -3492,7 +3254,7 @@ pub fn iomap_by_port(port: u32, ino: u32, off: u64, len: u64) -> Option<fscore::
 /// Write back the dirty page-cache pages of `ino` (shared mappings) so the filesystem has them.
 fn dio_sync_cache(port: u32, ino: u32) -> bool {
     let key = page_cache_key(port, ino);
-    pc_flush_dirty_keys(key, key)
+    fsimpl::fm_writeback_key(port, key)
 }
 
 /// True for a kernel-half address (both architectures use the upper canonical half for the kernel).
@@ -3570,11 +3332,7 @@ pub fn pread_fd(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> 
 /// Linux does for an O_APPEND descriptor); the offset is untouched.
 pub fn pwrite_fd(port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool,
                  caller_pid: u32) -> isize {
-    if let Some(r) = fsimpl::fast_pwrite(port, file_id, src, len, pos, append, caller_pid) { return r; }
-    let file_id = match fsimpl::xl(port, file_id) { Some(f) => f, None => return -9 };
-    let at = if append { WritePos::Append } else { WritePos::At(pos) };
-    if slot_is_dio(port, file_id as usize) { return dio_write(port, file_id as usize, src as u64, len, at, caller_pid).0; }
-    write_at(port, file_id as usize, src as u64, len, at, caller_pid).0
+    fsimpl::fast_pwrite(port, file_id, src, len, pos, append, caller_pid)
 }
 
 
@@ -3688,7 +3446,7 @@ fn nat_update_owned(ms: &mut MountState, nid: u32, owner: Option<u32>, blk_addr:
 /// lxchain (M2/L3): is `seg` the chain segment S or a filler head of the
 /// durable or the prepared checkpoint (warm/cold data, warm/cold node)? Such a
 /// segment must stay empty and unallocated while a Linux mount of that
-/// checkpoint may read its curseg. Always false with the knob off.
+/// checkpoint may read its curseg. 
 pub(crate) fn lx_reserved(ms: &MountState, seg: u32) -> bool {
     if !durable::lx_enabled() { return false; }
     [1usize, 2, 4, 5].iter().any(|&t| ms.dur.lx_heads[t].0 == seg || ms.cp.logs[t].0 == seg)
@@ -8253,11 +8011,6 @@ pub fn mount(dev_idx: usize, mount_point: &'static str, owner_pid: u32) -> Optio
     mount_with(dev_idx, mount_point, owner_pid, false)
 }
 
-/// [`mount`], read-only when `read_only` (`mount -o ro`, MS_RDONLY): the
-/// volume is never written — no checkpoint at mount, unmount or shutdown, and
-/// every mutating request answers EROFS. The only way to look at an f2fs
-/// volume on a disk the block layer refuses to write (an NVMe disk without
-/// `nvme.rw=1`).
 /// Read the `fscore.fs=` knob from the kernel command line. f2fs is always served by fscore; a list that
 /// would have selected the removed legacy path only logs once.
 pub fn set_cmdline(cmdline: &str) {
@@ -8279,6 +8032,11 @@ pub fn mount_with_opts(dev_idx: usize, mount_point: &'static str, owner_pid: u32
     mount_with(dev_idx, mount_point, owner_pid, read_only)
 }
 
+/// [`mount`], read-only when `read_only` (`mount -o ro`, MS_RDONLY): the
+/// volume is never written — no checkpoint at mount, unmount or shutdown, and
+/// every mutating request answers EROFS. The only way to look at an f2fs
+/// volume on a disk the block layer refuses to write (an NVMe disk without
+/// `nvme.rw=1`).
 pub fn mount_with(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_only: bool) -> Option<u32> {
     if !F2FS_SHRINKER_REG.swap(true, atomic::Ordering::Relaxed) { mm::shrink::register(&F2FS_SHRINKER); }
     // Pin the device from the first I/O (superblock) until the mount is registered: an rmmod of the
@@ -8618,11 +8376,11 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             dbg_dec(reaped);
             dbg_str("\n");
         }
-        // lxchain (H1/B): with the knob on, or after a CP that carries the
+        // lxchain (H1/B): on a Linux-format volume, or after a CP that carries the
         // chain flag, commit a non-umount CP before accepting writes, so a
         // stale chain stamped against the old CP is dead and the first fsync
         // of the session can chain. A failed commit leaves `lx_open` false.
-        // With the knob on, the era opens at the session's first checkpoint
+        // The era opens at the session's first checkpoint
         // (the first fsync takes one while `lx_open` is false), so a mount
         // that recovered nothing writes nothing: like Linux, a read-only
         // workload (mmap read faults) must not touch the medium at mount.

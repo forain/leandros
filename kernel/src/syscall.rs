@@ -6318,6 +6318,14 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
             None    => -22,
         };
     }
+    // Fault-around hints: MADV_NORMAL 0, RANDOM 1, SEQUENTIAL 2.
+    if advice <= 2 && len != 0 {
+        let adv = match advice { 1 => mm::vmm::FA_RANDOM, 2 => mm::vmm::FA_SEQ, _ => 0 };
+        return match with_current_address_space_mut(|as_| as_.set_fa_advice(addr, len, adv)) {
+            Some(e) => e,
+            None    => -22,
+        };
+    }
     if advice != MADV_DONTNEED || len == 0 { return 0; }
     match with_current_address_space_mut(|as_| as_.discard_range(addr, len)) {
         Some(true)  => 0,

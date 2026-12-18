@@ -1906,6 +1906,11 @@ def main(argv):
     if "ksync.atomic_sleep" not in (cmdline or "") and os.environ.get("LEANDROS_ATOMIC_SLEEP", "strict") != "warn":
         cmdline = " ".join(x for x in (cmdline, "ksync.atomic_sleep=strict") if x)
 
+    # virglsessiontest boots its own desktop-session VMs and strips nvrm.desktop=0 from this line (the
+    # drmsmoke-only knob above must not turn the graphical login off for them).
+    if cmdline is not None:
+        os.environ["LEANDROS_RUN_CMDLINE"] = cmdline
+
     scale = driver.wait_scale(arch, mode)
     accel = driver.accel_kind(arch, mode)
     timeout = base_timeout * scale
