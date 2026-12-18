@@ -423,11 +423,28 @@ static MMAP_TOKENS: spin::Mutex<crate::mmap_tokens::Tokens> = spin::Mutex::new(c
 // would refuse). The argument layouts are plain integers, so a struct that
 // cannot be read is all zeros (handle 0 / null pointers / count 0 — each
 // rejected by its caller), and a store to an unwritable address is dropped.
+#[path = "../../src/uapi_window.rs"]
+mod uwin;
+
 fn read_user<T: Copy + Default>(addr: u64) -> T {
+    let n = core::mem::size_of::<T>();
+    let k = uwin::avail(sched::current_pid, addr, n);
+    if k < n {
+        // Struct longer than the caller's: copy what it owns, zero the rest (drm_ioctl()).
+        let mut v = T::default();
+        if k != 0 { let _ = unsafe { sched::uaccess::copy_from_user(&mut v as *mut T as *mut u8, addr as usize, k) }; }
+        return v;
+    }
     sched::uaccess::read_user::<T>(addr as usize).unwrap_or_default()
 }
 
 fn write_user<T: Copy>(addr: u64, v: T) {
+    let n = core::mem::size_of::<T>();
+    let k = uwin::avail(sched::current_pid, addr, n);
+    if k < n {
+        if k != 0 { let _ = unsafe { sched::uaccess::copy_to_user(addr as usize, &v as *const T as *const u8, k) }; }
+        return;
+    }
     let _ = sched::uaccess::write_user(addr as usize, v);
 }
 
@@ -720,8 +737,19 @@ fn ioctl(cmd: u32, arg: usize, open_id: u32) -> Option<Result<usize, DriverError
     let nr = cmd & 0xff;
     let size = (cmd >> 16) & 0x3fff;
     let arg = arg as u64;
+    uwin::reset(sched::current_pid);
+    // Linux drm_ioctl(): a struct shorter than ours is zero-extended on the way
+    // in and truncated on the way out, never refused.
+    let held: core::cell::Cell<Option<uwin::Guard>> = core::cell::Cell::new(None);
     let need = |n: usize| -> Result<(), DriverError> {
-        if arg == 0 || (size as usize) < n { Err(err(EINVAL)) } else { Ok(()) }
+        if arg == 0 { return Err(err(EINVAL)); }
+        if (size as usize) < n {
+            match uwin::enter(sched::current_pid(), arg, size as usize, n) {
+                Some(g) => held.set(Some(g)),
+                None => return Err(err(EINVAL)),
+            }
+        }
+        Ok(())
     };
     IOCTLS.fetch_add(1, Ordering::Relaxed);
     let r = match nr {
