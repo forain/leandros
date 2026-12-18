@@ -27,6 +27,7 @@ use crate::kenv::sched::ksync::KSemaphore;
 use crate::kenv::kms::{KmsConnInfo, KmsOutputs, KmsTiming};
 
 use super::{delay_us, ilog, now_ns, opt, Device, Mmio};
+use crate::kms_hpd::{self, Hpd, Params, Pulse, Storm, Verdict};
 
 const SFUSE_STRAP: u32 = 0xC2014;
 const SDEISR: u32 = 0xC4000;
@@ -101,6 +102,10 @@ struct Conn {
     next_ns: u64,
     /// DP only: sink max link rate (kHz symbol clock) x lanes, from DPCD 0x001/0x002.
     dp_khz: u32,
+    /// fnv1a of the EDID bytes at the last probe (0 = none).
+    edid_hash: u32,
+    /// Bumped when presence, EDID, mode list or DP rate changed (Linux `epoch_counter`).
+    epoch: u32,
 }
 
 static MMIO: AtomicUsize = AtomicUsize::new(0);
@@ -352,7 +357,7 @@ pub(super) fn init(d: &Device) {
 
 fn conn(port: usize, is_dp: bool, type_id: u32) -> Conn {
     let info = KmsConnInfo { conn_type: if is_dp { 10 } else { 11 }, type_id, enc_type: 2, ..Default::default() };
-    Conn { port, is_dp, type_id, info, hpd: u8::MAX, fail: 0, next_ns: 0, dp_khz: 0 }
+    Conn { port, is_dp, type_id, info, hpd: u8::MAX, fail: 0, next_ns: 0, dp_khz: 0, edid_hash: 0, epoch: 0 }
 }
 
 /// Enable PCH hotplug detection for DDI B/C/D (Linux spt_hpd_detection_setup).
@@ -425,6 +430,7 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
     let mut dp_khz = 0u32;
     let mut clean = true;
     let mut over = 0;
+    let mut edid_hash = 0u32;
     if hpd {
         let mut edid: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         let ok = if FAKE.load(Ordering::Relaxed) {
@@ -449,6 +455,7 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
         if ok {
             inf.connected = true;
             if valid {
+                edid_hash = kms_hpd::fnv1a(&edid);
                 inf.mm_w = edid[21] as u32 * 10;
                 inf.mm_h = edid[22] as u32 * 10;
                 inf.set_edid_blocks(&edid);
@@ -471,8 +478,12 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
     {
         let mut l = CONNS.lock();
         if let Some(e) = l.get_mut(i) {
+            let old = kms_hpd::ConnSig { connected: c.info.connected, edid_hash: c.edid_hash, nmodes: c.info.nmodes as u32, dp_khz: c.dp_khz };
+            let new = kms_hpd::ConnSig { connected: inf.connected, edid_hash, nmodes: inf.nmodes as u32, dp_khz };
+            if kms_hpd::epoch_changed(&old, &new) { e.epoch = e.epoch.wrapping_add(1); }
             e.info = inf;
             e.dp_khz = dp_khz;
+            e.edid_hash = edid_hash;
             if clean || c.fail + 1 >= 5 {
                 e.hpd = hpd as u8;
                 e.fail = 0;
@@ -706,18 +717,54 @@ fn reprobe_ports(ddis: u32) -> bool {
             let Some(p) = PORTS.lock().get(c.port).copied() else { continue };
             if ddis & (1 << p.ddi) == 0 { continue }
             c.hpd = u8::MAX; c.fail = 0; c.next_ns = 0;
-            c.info
+            c.epoch
         };
         HPD_REPROBES.fetch_add(1, Ordering::Relaxed);
-        if let Some(after) = reprobe(i) {
-            if after.connected != before.connected || after.nmodes != before.nmodes { changed = true; }
-        }
+        reprobe(i);
+        if CONNS.lock().get(i).map_or(false, |c| c.epoch != before) { changed = true; }
     }
     changed
 }
 
+/// Own modeset times (ms + 1, 0 = never) per DDI index, set by `note_modeset`.
+/// Resume from sleep: SHOTPLUG_CTL and the SDE mask are lost in S3, so re-arm them and force a
+/// reprobe of every port (Linux `intel_hpd_init` + `drm_helper_hpd_irq_event`).
+pub(super) fn resume() {
+    if !HPD_THREAD.load(Ordering::Acquire) { return; }
+    let m = mmio();
+    if !FAKE.load(Ordering::Relaxed) { hpd_enable(&m); super::vblank::hpd_irq_enable(&m); }
+    HPD_PENDING.fetch_or(0x0002_0202 | 1 << 31, Ordering::AcqRel);
+    HPD_WAKE.up();
+    ilog!("outputs: hpd re-armed after resume, forced reprobe of all ports");
+}
+
+static LAST_MODESET_MS: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static STORMS: AtomicU32 = AtomicU32::new(0);
+
+fn now_ms() -> u64 { now_ns() / 1_000_000 }
+
+/// `pipeb::real_apply` lit extra connector `conn`: its port may drop HPD for a few seconds.
+pub(super) fn note_modeset(conn: usize) {
+    if let Some((ddi, _)) = conn_ddi(conn) { LAST_MODESET_MS[ddi as usize & 3].store(now_ms() + 1, Ordering::Release); }
+}
+
+/// `/proc/i915` lines: per-connector epochs and storm count.
+pub(super) fn proc_lines(s: &mut alloc::string::String) {
+    use core::fmt::Write;
+    let l = CONNS.lock();
+    if l.is_empty() { return; }
+    let _ = write!(s, "hpd: gen {} storms {} epochs", HPD_GEN.load(Ordering::Relaxed), STORMS.load(Ordering::Relaxed));
+    for (i, c) in l.iter().enumerate() { let _ = write!(s, " {}:{}", i, c.epoch); }
+    let _ = writeln!(s);
+}
+
 fn hpd_thread(debounce_ms: u64) {
     let m = mmio();
+    let mut pol = Hpd::new(Params {
+        debounce_ms,
+        settle_ms: opt("i915.hpd_settle_ms").unwrap_or(4000).min(10000),
+        ..Params::DEFAULT
+    });
     let mut last_live = live_bits(&m);
     let mut next_report = now_ns() + 300_000_000_000;
     while !crate::kenv::sched::kthread::should_stop() {
@@ -726,57 +773,86 @@ fn hpd_thread(debounce_ms: u64) {
         super::pipeb::watch_underruns();
         let pend = HPD_PENDING.swap(0, Ordering::AcqRel);
         let live = live_bits(&m);
-        let mut ddis = 0u32;
+        let t = now_ms();
+        for ddi in 1..4u32 {
+            let ms = LAST_MODESET_MS[ddi as usize].load(Ordering::Acquire);
+            if ms != 0 { pol.note_modeset(ddi, ms - 1); }
+        }
+        let rearm = pol.rearm_due(t);
+        if rearm != 0 { super::vblank::hpd_irq_mask(rearm, false); ilog!("outputs: hpd storm: pins 0x{:x} re-armed", rearm); }
+        let mut ddis = pol.poll_due(t);
         let mut shorts = 0u32;
-        // Per port: B=[1:0], C=[9:8], D=[17:16]; 10 = long pulse, 01 = short pulse.
-        for (ddi, shift) in [(1u32, 0u32), (2, 8), (3, 16)] {
-            let v = (pend >> shift) & 3;
+        let pulses = kms_hpd::decode(pend);
+        for ddi in 1..4u32 {
             let name = (b'A' + ddi as u8) as char;
-            if v & 2 != 0 {
-                ilog!("outputs: hpd DDI-{} long pulse (PCH_PORT_HOTPLUG status 0x{:08x}) -> reprobe", name, pend & !(1 << 31));
-                ddis |= 1 << ddi;
-            } else if v & 1 != 0 {
-                ilog!("outputs: hpd DDI-{} short pulse (DP IRQ_HPD): link check", name);
-                shorts |= 1 << ddi;
+            let pu = pulses[ddi as usize - 1];
+            if pu != Pulse::None {
+                if pol.pulse(ddi, t) == Storm::Masked {
+                    STORMS.fetch_add(1, Ordering::Relaxed);
+                    super::vblank::hpd_irq_mask(1 << ddi, true);
+                    ilog!("outputs: hpd storm on DDI-{}: pin masked, polled every 10 s", name);
+                }
+            }
+            match pu {
+                Pulse::Long => {
+                    ilog!("outputs: hpd DDI-{} long pulse (PCH_PORT_HOTPLUG status 0x{:08x}) -> reprobe", name, pend & !(1 << 31));
+                    ddis |= 1 << ddi;
+                }
+                Pulse::Short => {
+                    ilog!("outputs: hpd DDI-{} short pulse (DP IRQ_HPD): link check", name);
+                    shorts |= 1 << ddi;
+                }
+                Pulse::None => {}
             }
             if (live ^ last_live) & (1 << (20 + ddi)) != 0 {
-                if v == 0 { ilog!("outputs: hpd DDI-{} live bit changed without a pulse (poll backstop) -> reprobe", name); }
+                if pu == Pulse::None { ilog!("outputs: hpd DDI-{} live bit changed without a pulse (poll backstop) -> reprobe", name); }
                 ddis |= 1 << ddi;
             }
         }
-        last_live = live;
+        let mut live_now = live;
         if ddis != 0 {
             crate::kenv::sched::kthread::msleep(debounce_ms);
-            // A sink that drops HPD for a moment (an HDMI monitor resyncing after our modeset)
-            // is not an unplug: when the line is low, wait out the settle time and only treat
-            // the port as changed if it is still low or its state differs.
-            if !FAKE.load(Ordering::Relaxed) {
-                let low = (1..4u32).filter(|d| ddis & (1 << d) != 0 && live_bits(&m) & (1 << (20 + d)) == 0).fold(0u32, |a, d| a | 1 << d);
-                if low != 0 {
-                    let settle = opt("i915.hpd_settle_ms").unwrap_or(4000).min(10000);
-                    crate::kenv::sched::kthread::msleep(settle);
-                    let now = live_bits(&m);
-                    for d in 1..4u32 {
-                        if low & (1 << d) != 0 && now & (1 << (20 + d)) != 0 {
-                            ilog!("outputs: hpd drop absorbed: DDI-{} dropped and came back within {} ms, not an unplug", (b'A' + d as u8) as char, settle + debounce_ms);
-                            ddis &= !(1 << d);
-                        }
-                    }
-                    if ddis == 0 { last_live = now; continue; }
-                }
+            let t = now_ms();
+            // Only a line that drops right after our own modeset of that port is given the settle
+            // time (the sink resyncs); any other low line is a real unplug and is reported now.
+            let sampled = live_bits(&m);
+            let mut settle = 0u64;
+            for d in 1..4u32 {
+                if ddis & (1 << d) == 0 { continue; }
+                let bit = 1 << (20 + d);
+                if let Verdict::Settle { ms } = pol.verdict(d, sampled & bit != 0, last_live & bit != 0, t, false) { settle = settle.max(ms); }
             }
+            if FAKE.load(Ordering::Relaxed) { settle = 0; }
+            if settle != 0 {
+                crate::kenv::sched::kthread::msleep(settle);
+                let now = live_bits(&m);
+                let t2 = now_ms();
+                for d in 1..4u32 {
+                    let bit = 1 << (20 + d);
+                    if ddis & (1 << d) == 0 { continue; }
+                    let was_low = sampled & bit == 0;
+                    if was_low && pol.verdict(d, now & bit != 0, last_live & bit != 0, t2, true) == Verdict::Absorbed {
+                        ilog!("outputs: hpd drop absorbed: DDI-{} dropped and came back within {} ms of our modeset, not an unplug", (b'A' + d as u8) as char, settle + debounce_ms);
+                        ddis &= !(1 << d);
+                    }
+                }
+                live_now = now;
+            } else { live_now = sampled; }
+        }
+        last_live = live_now;
+        if ddis != 0 {
             let changed = reprobe_ports(ddis);
             for ddi in 1..4u32 {
-                if ddis & (1 << ddi) != 0 { super::extpipe::hpd_event(ddi, true, live & (1 << (20 + ddi)) != 0); }
+                if ddis & (1 << ddi) != 0 { super::extpipe::hpd_event(ddi, true, live_now & (1 << (20 + ddi)) != 0); }
             }
             if changed {
                 let g = HPD_GEN.fetch_add(1, Ordering::AcqRel) + 1;
                 ilog!("outputs: uevent drm change card0 (gen {})", g);
-                crate::kenv::hotplug(0);
+                crate::kenv::drm_hotplug(0, 0);
             }
         }
         for ddi in 1..4u32 {
-            if shorts & (1 << ddi) != 0 { super::extpipe::hpd_event(ddi, false, live & (1 << (20 + ddi)) != 0); }
+            if shorts & (1 << ddi) != 0 { super::extpipe::hpd_event(ddi, false, live_now & (1 << (20 + ddi)) != 0); }
         }
         if !woke && now_ns() >= next_report {
             next_report = now_ns() + 300_000_000_000;

@@ -291,7 +291,7 @@ pub fn pm_suspend() -> Result<String, String> {
     let x = pipeb::disable_all_real("suspend");
     kms::pm_plane_off().map(|s| match x { Some(x) => alloc::format!("{}; {}", x, s), None => s })
 }
-pub fn pm_resume() -> Result<String, String> { kms::pm_plane_on() }
+pub fn pm_resume() -> Result<String, String> { let r = kms::pm_plane_on(); outputs::resume(); r }
 
 /// Run the probe and, when asked, the engine bring-up. Called once from
 /// kernel init (task context, before userspace), after `nvidia_probe::set_cmdline`.
