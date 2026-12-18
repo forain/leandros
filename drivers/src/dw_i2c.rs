@@ -179,7 +179,14 @@ pub fn bring_up(d: &PciDevice, tm: Option<&Timing>) -> Option<usize> {
     g.push(b);
     log(&format!("dw-i2c: {} up comp={:#x} caps={:#x} fifo={}/{} fs={:#x}/{:#x}/{:#x} ({})", name, ty, caps, tx, rx, fh, fl, fsh, src));
     let _ = (dev, func);
-    Some(g.len() - 1)
+    let idx = g.len() - 1;
+    drop(g);
+    // The controller is also /dev/i2c-N (raw I2C, SMBus emulated); i2c_hid keeps calling `xfer` directly.
+    match crate::i2c::bus::register("Synopsys DesignWare I2C adapter", false, 0, alloc::boxed::Box::new(DwAdapter { bus: idx })) {
+        Ok(nr) => { NRS.lock().push((idx, nr)); log(&format!("dw-i2c: {} is i2c-{}", name, nr)); }
+        Err(e) => log(&format!("dw-i2c: {} adapter registration failed ({})", name, e)),
+    }
+    Some(idx)
 }
 
 /// Bus index for a controller `_ADR` (0x00150001 = dev 0x15 fn 1).
@@ -199,6 +206,15 @@ fn hex(b: &[u8]) -> String {
 /// One write-then-read transaction (repeated start between the phases).
 /// `Err` carries TX_ABRT_SOURCE or `ETIMEDOUT`.
 pub fn xfer(bus: usize, addr: u16, w: &[u8], r: &mut [u8]) -> Result<(), u32> {
+    // Serialised against /dev/i2c-N users of the same controller by the adapter mutex.
+    let nr = NRS.lock().iter().find(|x| x.0 == bus).map(|x| x.1);
+    match nr.and_then(crate::i2c::bus::get) {
+        Some(a) => a.locked(|| xfer_raw(bus, addr, w, r)),
+        None => xfer_raw(bus, addr, w, r),
+    }
+}
+
+fn xfer_raw(bus: usize, addr: u16, w: &[u8], r: &mut [u8]) -> Result<(), u32> {
     if w.len() + r.len() > 4096 { return Err(22); }
     let g = BUSES.lock();
     let b = g.get(bus).ok_or(19u32)?;
@@ -208,4 +224,27 @@ pub fn xfer(bus: usize, addr: u16, w: &[u8], r: &mut [u8]) -> Result<(), u32> {
         log(&format!("dw-i2c: bus{} @{:#x} w[{}]={} r[{}]={}-> {:?}", bus, addr, w.len(), hex(&w[..w.len().min(32)]), r.len(), hex(&r[..n]), res));
     }
     res
+}
+
+/// Bus index -> core adapter number.
+static NRS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+
+struct DwAdapter { bus: usize }
+
+impl crate::i2c::bus::Ops for DwAdapter {
+    fn functionality(&self) -> u32 { crate::i2c::bus::func::I2C | (crate::i2c::bus::func::SMBUS_EMUL & !crate::i2c::bus::func::SMBUS_QUICK) }
+    /// One write, one read, or a write then a read at the same address (repeated start). The core already holds
+    /// the adapter mutex, so this goes to the raw path.
+    fn master_xfer(&self, msgs: &mut [crate::i2c::bus::Msg]) -> i32 {
+        use crate::i2c::bus::M_RD;
+        let res = match msgs {
+            [m] if m.buf.is_empty() => return crate::i2c::bus::EOPNOTSUPP,
+            [m] if m.flags & M_RD != 0 => xfer_raw(self.bus, m.addr, &[], &mut m.buf),
+            [m] => xfer_raw(self.bus, m.addr, &m.buf, &mut []),
+            [w, r] if w.flags & M_RD == 0 && r.flags & M_RD != 0 && w.addr == r.addr && !w.buf.is_empty() && !r.buf.is_empty() =>
+                xfer_raw(self.bus, w.addr, &w.buf, &mut r.buf),
+            _ => return crate::i2c::bus::EOPNOTSUPP,
+        };
+        match res { Ok(()) => msgs.len() as i32, Err(ETIMEDOUT) => -110, Err(_) => crate::i2c::bus::ENXIO }
+    }
 }
