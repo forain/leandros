@@ -1,0 +1,23 @@
+[package]
+name = "kmod-kvm"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+kmod-rt = { path = "../../lib/kmod-rt" }
+kmod-kapi = { path = "../../lib/kmod-kapi" }
+kmod-abi = { path = "../../lib/kmod-abi" }
+leandros-lib = { path = "../../lib" }
+# The pure KVM crate (UAPI, VMCB/vGIC logic, the shared host-side types): the same source the kernel's arch crates use.
+kvm = { path = "../../kvm" }
+spin = { workspace = true }
+
+[features]
+default = ["kmod-body"]
+# Compile the body's `kenv` seam from this crate (kernel/src/kvm/mod.rs picks `modules/kvm/src/kenv.rs`).
+kmod-body = []

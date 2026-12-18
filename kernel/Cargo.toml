@@ -62,6 +62,8 @@ drv-i2c-hid = ["drivers/drv-i2c-hid"]
 drv-kvm-host = ["arch-aarch64/kvm"]
 drv-kvm = ["drv-kvm-host", "dep:kvm"]
 mod-kvm = ["drv-kvm-host"]
+# Never enabled in the kernel: the loadable kvm module (modules/kvm) sets it to swap the body's kenv seam.
+kmod-body = []
 drv-nvme = ["drivers/drv-nvme"]
 drv-sdhci = ["drivers/drv-sdhci"]
 mod-sdhci = []
