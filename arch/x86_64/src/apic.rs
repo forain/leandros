@@ -109,6 +109,8 @@ pub const ICR_STARTUP:      u32 = 6 << 8;
 pub const ICR_ASSERT:       u32 = 1 << 14;
 pub const ICR_LEVEL_TRIG:   u32 = 1 << 15;
 /// Destination shorthand "all excluding self".
+/// Destination mode: logical (x2APIC cluster addressing).
+pub const ICR_LOGICAL:      u32 = 1 << 11;
 pub const ICR_ALL_BUT_SELF: u32 = 3 << 18;
 
 /// Send an IPI. `low` is the ICR low word (vector, delivery mode, level,
