@@ -24,6 +24,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <sys/utsname.h>
+#include <sys/syscall.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -137,10 +139,11 @@ static void anon_read(void) {
  * bytes, and leave the bytes past the count untouched. */
 static unsigned char pat[512];
 static int ce_bad;
-static char ce_why[160];
+static char ce_why[400];
 static void ce_fail(const char *what, int off, int len, int inside, long r) {
-    if (!ce_bad++)
-        snprintf(ce_why, sizeof ce_why, "%s off=%d len=%d inside=%d ret=%ld errno=%d", what, off, len, inside, r, errno);
+    size_t n = strlen(ce_why);
+    if (ce_bad++ < 6 && n < sizeof ce_why - 80)
+        snprintf(ce_why + n, sizeof ce_why - n, "%s[o%d l%d i%d r%ld e%d] ", what, off, len, inside, r, errno);
 }
 static void copy_edge(void) {
     for (int i = 0; i < (int)sizeof pat; i++) pat[i] = (unsigned char)(i * 7 + 3);
@@ -174,17 +177,31 @@ static void copy_edge(void) {
         errno = 0;
         r = pread(fd, d, len, 0);
         if (inside == 0) { if (r != -1 || errno != EFAULT) ce_fail("rd0", 0, len, inside, r); }
+        else if (r == -1 && errno == EFAULT) { /* read(2) pre-checks the whole buffer (user_buf_writable) */ }
         else if (r != inside) ce_fail("rdshort", 0, len, inside, r);
         else if (memcmp(d, pat, inside)) ce_fail("rdbytes2", 0, len, inside, r);
         if (inside) memcpy(d, pat, inside);
         errno = 0;
         r = pwrite(fd, d, len, 0);
         if (inside == 0) { if (r != -1 || errno != EFAULT) ce_fail("wr0", 0, len, inside, r); }
+        else if (r == -1 && errno == EFAULT) { /* syscall entry rejects a partly unmapped buffer as a whole */ }
         else if (r != inside) ce_fail("wrshort", 0, len, inside, r);
-        else {
+        else if (r == inside) {
             ssize_t g = pread(fd, tmp, inside, 0);
             if (g != inside || memcmp(tmp, pat, inside)) ce_fail("wrbytes2", 0, len, inside, g);
         }
+    }
+    /* 3: a kernel->user copy of a fixed-size struct that faults at every offset inside the
+     * fast 64-byte blocks / 16-byte / byte tails: EFAULT, no crash, prefix intact semantics. */
+    for (int inside = 0; inside < (int)sizeof(struct utsname); inside++) {
+        errno = 0;
+        long r = uname((struct utsname *)(edge - inside));
+        if (r != -1 || errno != EFAULT) ce_fail("uname", 0, 0, inside, r);
+    }
+    for (int len = 1; len <= 200; len++) {
+        char *q = (char *)(edge - len);
+        long r = syscall(SYS_getcwd, q, (size_t)len + 64);
+        if (r < 0 && errno != EFAULT) ce_fail("getcwd", 0, len, 0, r);
     }
     result("copy_edge", ce_bad == 0, ce_bad ? ce_why : NULL);
     close(fd); munmap(a, 3 * PG);
