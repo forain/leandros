@@ -321,6 +321,7 @@ ksymtab! {
     sym!("kapi_hwmon_register", kapi_hwmon_register),
     sym!("kapi_hwmon_unregister", kapi_hwmon_unregister),
     sym!("kapi_thermal_update", kapi_thermal_update),
+    sym!("kapi_hw_protection_poweroff", kapi_hw_protection_poweroff),
     sym!("kapi_thermal_trips_changed", kapi_thermal_trips_changed),
     sym!("kapi_drm_register", kapi_drm_register),
     sym!("kapi_drm_offset_alloc", kapi_drm_offset_alloc),

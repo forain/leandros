@@ -13,6 +13,15 @@ static CHANGED: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_change_hook(f: fn()) { CHANGED.store(f as usize, Ordering::Release); }
 
+/// The kernel's `power::hw_protection_poweroff` (drivers cannot reach `kernel/src/power.rs`).
+static HWPROT: AtomicUsize = AtomicUsize::new(0);
+pub fn set_hwprot_hook(f: fn(&str)) { HWPROT.store(f as usize, Ordering::Release); }
+/// Emergency power-off for a critical temperature (`kapi_hw_protection_poweroff`); no-op without the hook.
+pub fn hw_protection_poweroff(reason: &str) {
+    let p = HWPROT.load(Ordering::Acquire);
+    if p != 0 { let f: fn(&str) = unsafe { core::mem::transmute(p) }; f(reason); }
+}
+
 /// The core tells the world the registry changed.
 pub fn changed() {
     let p = CHANGED.load(Ordering::Acquire);

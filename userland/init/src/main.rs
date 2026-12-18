@@ -313,6 +313,29 @@ unsafe fn wait_all_gone(ms: u64) -> bool {
     }
 }
 
+/// SIGUSR2 is the kernel's "power off now" request to init (critical temperature, `hw_protection_poweroff`;
+/// sysvinit/busybox use it the same way). Init has no signal handlers: the signal is blocked from the start
+/// (a blocked signal is never dropped for a namespace init) and the main loop polls `rt_sigpending`.
+const SIGUSR2_BIT: u64 = 1 << 11;
+
+unsafe fn sigusr2_block() {
+    const SIG_BLOCK: usize = 0;
+    let set: u64 = SIGUSR2_BIT;
+    syscall4(nr::RT_SIGPROCMASK, SIG_BLOCK, &set as *const u64 as usize, 0, 8);
+}
+
+unsafe fn sigusr2_unblock() {
+    const SIG_UNBLOCK: usize = 1;
+    let set: u64 = SIGUSR2_BIT;
+    syscall4(nr::RT_SIGPROCMASK, SIG_UNBLOCK, &set as *const u64 as usize, 0, 8);
+}
+
+unsafe fn sigusr2_pending() -> bool {
+    let mut set: u64 = 0;
+    syscall2(nr::RT_SIGPENDING, &mut set as *mut u64 as usize, 8);
+    set & SIGUSR2_BIT != 0
+}
+
 /// The orderly shutdown. Never returns.
 unsafe fn shutdown_system(action: PowerAction, ctl: i32) -> ! {
     const SIGHUP: usize = 1;
@@ -528,6 +551,7 @@ const DM_EXIT_NO_GPU: i32 = 78;
 
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const *const u8) -> i32 {
+    sigusr2_block();
     sched_yield();
     write_str("LeandrOS Init (PID 1) starting...\n");
 
@@ -663,7 +687,14 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     // Alt-Del goes to init as SIGINT from now on, as every Linux init asks.
     let ctl = initctl_listen();
     syscall4(nr::REBOOT, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_CAD_OFF, 0);
+    // `thermal.test_noinit=1` (test knob): init ignores SIGUSR2 so the kernel's fallback power-off is exercised.
+    let usr2_ignored = cmdline_has(b"thermal.test_noinit=1");
+    if usr2_ignored { write_str("[init] thermal.test_noinit=1: ignoring SIGUSR2\n"); }
     loop {
+        if !usr2_ignored && sigusr2_pending() {
+            write_str("[init] SIGUSR2 from the kernel (critical temperature): power-off\n");
+            shutdown_system(PowerAction::PowerOff, ctl);
+        }
         if ctl >= 0 {
             if let Some(action) = initctl_poll(ctl, dm_pid, login_pid) {
                 shutdown_system(action, ctl);
@@ -2619,7 +2650,9 @@ unsafe fn out_flush() {
 
 unsafe fn fork() -> i32 {
     out_flush();
-    libc_fork()
+    let pid = libc_fork();
+    if pid == 0 { sigusr2_unblock(); } // children must not inherit init's SIGUSR2 block
+    pid
 }
 
 unsafe fn out_bytes(b: &[u8]) {

@@ -780,6 +780,8 @@ pub mod thermal {
     }
     pub fn hwmon_unregister(id: u32) -> i32 { unsafe { sys::kapi_hwmon_unregister(owner(), id) } }
     pub fn update(id: u32) { unsafe { sys::kapi_thermal_update(id) } }
+    /// Critical temperature: orderly power-off (SIGUSR2 to init) with a kernel fallback.
+    pub fn hw_protection_poweroff(reason: &str) { unsafe { sys::kapi_hw_protection_poweroff(reason.as_ptr(), reason.len()) } }
     pub fn trips_changed(id: u32) { unsafe { sys::kapi_thermal_trips_changed(id) } }
 }
 
