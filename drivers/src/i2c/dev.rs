@@ -63,7 +63,6 @@ fn rdwr(a: &Arc<Adapter>, arg: usize, m: &dyn UserMem) -> i64 {
     let Some(h) = rd_arr::<16>(m, arg) else { return EFAULT as i64 };
     let (ptr, n) = (u64le(&h, 0) as usize, u32le(&h, 8) as usize);
     if n == 0 || n > RDWR_MAX_MSGS { return EINVAL as i64; }
-    if a.functionality() & func::I2C == 0 { return EOPNOTSUPP as i64; }
     let mut raw = vec![0u8; n * 16];
     if !m.read(ptr, &mut raw) { return EFAULT as i64; }
     let mut msgs: Vec<Msg> = Vec::with_capacity(n);
@@ -72,8 +71,10 @@ fn rdwr(a: &Arc<Adapter>, arg: usize, m: &dyn UserMem) -> i64 {
     for i in 0..n {
         let r = &raw[i * 16..i * 16 + 16];
         let (addr, flags, len, buf) = (u16le(r, 0), u16le(r, 2), u16le(r, 4) as usize, u64le(r, 8) as usize);
-        if flags & (M_TEN | M_RECV_LEN | M_NOSTART) != 0 { return EOPNOTSUPP as i64; }
+        if flags & !M_ALLOWED != 0 { return EINVAL as i64; }
         if addr > 0x7f { return EINVAL as i64; }
+        // A write message to an address a kernel client owns is refused whatever I2C_SLAVE_FORCE / dev_write say.
+        if flags & M_RD == 0 && a.addr_owned(addr) { return EBUSY as i64; }
         total += len;
         if total > RDWR_MAX_BYTES { return EINVAL as i64; }
         let mut b = vec![0u8; len];
@@ -81,6 +82,7 @@ fn rdwr(a: &Arc<Adapter>, arg: usize, m: &dyn UserMem) -> i64 {
         msgs.push(Msg { addr, flags, buf: b });
         bufs.push(buf);
     }
+    if a.functionality() & func::I2C == 0 { return EOPNOTSUPP as i64; }
     let r = a.master(Origin::User, &mut msgs);
     if r < 0 { return r as i64; }
     for (i, mm) in msgs.iter().enumerate() {
@@ -96,21 +98,29 @@ fn smbus_ioctl(a: &Arc<Adapter>, st: &OpenState, arg: usize, m: &dyn UserMem) ->
     if rw != SMBUS_READ && rw != SMBUS_WRITE { return EINVAL as i64; }
     if !matches!(sz, size::QUICK | size::BYTE | size::BYTE_DATA | size::WORD_DATA | size::PROC_CALL | size::BLOCK_DATA
         | size::I2C_BLOCK_BROKEN | size::BLOCK_PROC_CALL | size::I2C_BLOCK_DATA) { return EINVAL as i64; }
+    let is_write = rw == SMBUS_WRITE || sz == size::PROC_CALL || sz == size::BLOCK_PROC_CALL;
+    // Force is for reads only: a write to a kernel-owned address is EBUSY.
+    if is_write && a.addr_owned(st.addr) { return EBUSY as i64; }
     let needs_data = !(sz == size::QUICK || (sz == size::BYTE && rw == SMBUS_WRITE));
+    // Bytes of `union i2c_smbus_data` that cross the user boundary (Linux i2cdev_ioctl_smbus): 1, 2 or 34.
+    let dlen = match sz {
+        size::BYTE | size::BYTE_DATA => 1,
+        size::WORD_DATA | size::PROC_CALL => 2,
+        _ => 34,
+    };
+    // Copy in only what the transfer consumes: write payloads, and the length/argument of block reads and calls.
+    let copy_in = needs_data && (rw == SMBUS_WRITE
+        || matches!(sz, size::PROC_CALL | size::BLOCK_PROC_CALL | size::I2C_BLOCK_DATA | size::I2C_BLOCK_BROKEN));
     let mut data: SmbusData = [0; 34];
-    if needs_data {
-        if dp == 0 { return EINVAL as i64; }
-        if !m.read(dp, &mut data) { return EFAULT as i64; }
-        if matches!(sz, size::BLOCK_DATA | size::I2C_BLOCK_BROKEN | size::BLOCK_PROC_CALL | size::I2C_BLOCK_DATA) && data[0] > 32 {
-            return EINVAL as i64;
-        }
-    }
+    if needs_data && dp == 0 { return EINVAL as i64; }
+    if copy_in && !m.read(dp, &mut data[..dlen]) { return EFAULT as i64; }
+    if matches!(sz, size::BLOCK_DATA | size::I2C_BLOCK_BROKEN | size::BLOCK_PROC_CALL | size::I2C_BLOCK_DATA)
+        && copy_in && data[0] > 32 { return EINVAL as i64; }
     let flags = if st.pec { CLIENT_PEC } else { 0 };
     let r = a.smbus(Origin::User, st.addr, flags, rw, cmd, sz, &mut data);
     if r < 0 { return r as i64; }
-    if rw == SMBUS_READ || sz == size::PROC_CALL || sz == size::BLOCK_PROC_CALL {
-        if needs_data && !m.write(dp, &data) { return EFAULT as i64; }
-    }
+    if needs_data && (rw == SMBUS_READ || sz == size::PROC_CALL || sz == size::BLOCK_PROC_CALL)
+        && !m.write(dp, &data[..dlen]) { return EFAULT as i64; }
     0
 }
 
@@ -129,6 +139,7 @@ pub fn read(a: &Arc<Adapter>, st: &OpenState, buf: usize, count: usize, m: &dyn 
 pub fn write(a: &Arc<Adapter>, st: &OpenState, buf: usize, count: usize, m: &dyn UserMem) -> i64 {
     if count > RDWR_MAX_BYTES { return EINVAL as i64; }
     if a.functionality() & func::I2C == 0 { return EOPNOTSUPP as i64; }
+    if a.addr_owned(st.addr) { return EBUSY as i64; }
     let mut b = vec![0u8; count];
     if count != 0 && !m.read(buf, &mut b) { return EFAULT as i64; }
     let mut msgs = [Msg { addr: st.addr, flags: 0, buf: b }];

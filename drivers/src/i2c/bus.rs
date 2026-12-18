@@ -62,7 +62,11 @@ pub const SMBUS_WRITE: u8 = 0;
 pub const SMBUS_READ: u8 = 1;
 pub const M_RD: u16 = 0x1;
 pub const M_TEN: u16 = 0x10;
+pub const M_DMA_SAFE: u16 = 0x200;
 pub const M_RECV_LEN: u16 = 0x400;
+pub const M_STOP: u16 = 0x8000;
+/// The only message flags any caller may pass; everything else (M_REV_DIR_ADDR would turn a read into a write on the wire) is EINVAL.
+pub const M_ALLOWED: u16 = M_RD | M_STOP | M_DMA_SAFE;
 pub const M_NOSTART: u16 = 0x4000;
 pub const CLIENT_PEC: u16 = 0x04;
 
@@ -182,6 +186,7 @@ impl Adapter {
     pub fn master(&self, origin: Origin, msgs: &mut [Msg]) -> i32 {
         if self.is_dead() { return ENODEV; }
         if self.functionality() & func::I2C == 0 { return EOPNOTSUPP; }
+        if msgs.iter().any(|m| m.flags & !M_ALLOWED != 0) { return EINVAL; }
         let p = msgs_policy(self.protect, origin, DEV_WRITE.load(Ordering::Relaxed), msgs);
         if p != 0 { return p; }
         let _g = self.lock.lock();

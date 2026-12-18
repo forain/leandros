@@ -76,9 +76,34 @@ int main(void)
 	CHECK(xfer(fd, RD, 0, 2, &d) == -1 && errno == ENXIO);
 	CHECK(ioctl(fd, I2C_SLAVE, 0x80) == -1 && errno == EINVAL);
 	CHECK(ioctl(fd, 0x7777, 0) == -1 && errno == ENOTTY);
-	struct rdwr r = { NULL, 1 };
+	/* I2C_RDWR: unknown flags are EINVAL (M_REV_DIR_ADDR 0x2000, M_TEN, M_RECV_LEN, M_NOSTART), valid ones reach the func check */
+	char rb[4];
+	struct i2cmsg { uint16_t addr, flags, len; uint16_t pad; void *buf; } mg = { 0x20, 0, 2, 0, rb };
+	struct rdwr r = { &mg, 1 };
+	uint16_t bad[] = { 0x2000, 0x2001, 0x10, 0x400, 0x4000, 0x0002 };
+	for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+		mg.flags = bad[i];
+		CHECK(ioctl(fd, I2C_RDWR, &r) == -1 && errno == EINVAL);
+	}
+	mg.flags = 1;
 	CHECK(ioctl(fd, I2C_RDWR, &r) == -1 && errno == EOPNOTSUPP);
+	/* a kernel client owns 0x21: I2C_SLAVE is EBUSY; FORCE is read-only, writes are EBUSY */
+	CHECK(ioctl(fd, I2C_SLAVE, 0x21) == -1 && errno == EBUSY);
+	CHECK(slave(fd, 0x21) == 0);
+	d.byte = 0x11;
+	CHECK(xfer(fd, WR, 3, 2, &d) == -1 && errno == EBUSY);
+	CHECK(xfer(fd, WR, 0, 0, NULL) == -1 && errno == EBUSY);
+	CHECK(xfer(fd, RD, 3, 2, &d) == -1 && errno == ENXIO);
+	mg.addr = 0x21; mg.flags = 0;
+	CHECK(ioctl(fd, I2C_RDWR, &r) == -1 && errno == EBUSY);
+	/* copy sizes: a byte read stores exactly 1 byte, a word read 2 */
+	CHECK(slave(fd, 0x50) == 0);
+	memset(&d, 0xEE, sizeof d);
+	CHECK(xfer(fd, RD, 5, 2, &d) == 0 && d.block[0] == 5 && d.block[1] == 0xEE);
+	memset(&d, 0xEE, sizeof d);
+	CHECK(xfer(fd, RD, 6, 3, &d) == 0 && d.block[0] == 6 && d.block[1] == 7 && d.block[2] == 0xEE);
 	char b[4];
+	CHECK(slave(fd, 0x20) == 0);
 	CHECK(read(fd, b, 4) == -1 && errno == EOPNOTSUPP);
 	close(fd);
 	CHECK(open("/dev/i2c-9", O_RDWR) < 0);
