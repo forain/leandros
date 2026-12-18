@@ -76,6 +76,9 @@ pub trait Host: Sync {
     /// A named-FIFO pipe ring keyed `(port, payload)` (the open reply's `gen24 << 32 | ino32`) is still in use (open end or
     /// buffered data). Default: always, so nothing is ever pruned.
     fn fifo_busy(&self, _port: u32, _payload: u64) -> bool { true }
+    /// The calling task (thread) and whether a task still exists: pending FIFO ids of an exited opener are dropped.
+    fn cur_tid(&self) -> u32 { 0 }
+    fn task_alive(&self, _tid: u32) -> bool { true }
     /// Copy `n` bytes of user memory at `src`.
     fn get(&self, _src: u64, _n: usize) -> Option<Vec<u8>> { None }
 }
@@ -83,32 +86,45 @@ pub trait Host: Sync {
 /// Total live `FifoIds` entries over every mount (`/proc/kobjcount` `fifoids`).
 pub static FIFO_IDS_TOTAL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 const FIFO_ID_BASE: u32 = 0x8000_0000;
-/// Entries touched within this window are never swept: the ring of a just-answered open is not registered yet.
-const FIFO_ID_GRACE_NS: u64 = 10_000_000;
 const FIFO_SWEEP_MIN: usize = 64;
-/// Compact ring ids for FIFO inodes with big node ids. An entry is swept (and its id recycled) only when the VFS
-/// reports its ring idle (no open end, no buffered data) and it was not handed out within the grace window, so an
-/// id never names two live rings. An idle FIFO simply gets an id again on its next open.
+/// Compact ring ids for FIFO inodes with big node ids, with an explicit life cycle:
+/// * `id` hands an id out PENDING: it records the opening task (`pend`), one record per open in flight.
+/// * The open path ends with `ack` (its ring is registered, or the open failed, or the reply was discarded and the open
+///   redone): that record goes and, with none left, the entry is ACTIVE.
+/// * A sweep never frees an entry with a PENDING record whose task is still alive (a record of a dead task is orphaned
+///   by that task's exit and dropped), and frees an ACTIVE one only when the VFS reports its ring idle (`fifo_busy`).
+///
+/// An id therefore never names two FIFOs while an open of either is in flight or a pipe on it is open. An idle FIFO simply
+/// gets an id again on its next open.
 #[derive(Default)]
-struct FifoIds { map: alloc::collections::BTreeMap<(u64, u64), (u32, u64)>, free: Vec<u32>, next: u32 }
+struct FifoIds { map: alloc::collections::BTreeMap<(u64, u64), (u32, Vec<u32>)>, by_id: alloc::collections::BTreeMap<u32, (u64, u64)>, free: Vec<u32>, next: u32 }
 impl Drop for FifoIds { fn drop(&mut self) { FIFO_IDS_TOTAL.fetch_sub(self.map.len(), Relaxed); } }
 impl FifoIds {
     fn id(&mut self, host: &dyn Host, port: u32, ino: u64, gen: u64) -> Option<u32> {
-        let now = host.now_ns();
-        if let Some(e) = self.map.get_mut(&(ino, gen)) { e.1 = now; return Some(e.0); }
+        let tid = host.cur_tid();
+        if let Some(e) = self.map.get_mut(&(ino, gen)) { e.1.push(tid); return Some(e.0); }
         if self.map.len() >= FIFO_SWEEP_MIN {
-            let dead: Vec<(u64, u64)> = self.map.iter()
-                .filter(|(k, e)| now.saturating_sub(e.1) > FIFO_ID_GRACE_NS && !host.fifo_busy(port, ((k.1 & 0xff_ffff) << 32) | e.0 as u64))
-                .map(|(k, _)| *k).collect();
-            for k in dead { if let Some(e) = self.map.remove(&k) { self.free.push(e.0); FIFO_IDS_TOTAL.fetch_sub(1, Relaxed); } }
+            let dead: Vec<(u64, u64)> = self.map.iter_mut().filter_map(|(k, e)| {
+                e.1.retain(|t| host.task_alive(*t));
+                if e.1.is_empty() && !host.fifo_busy(port, ((k.1 & 0xff_ffff) << 32) | e.0 as u64) { Some(*k) } else { None }
+            }).collect();
+            for k in dead { if let Some(e) = self.map.remove(&k) { self.by_id.remove(&e.0); self.free.push(e.0); FIFO_IDS_TOTAL.fetch_sub(1, Relaxed); } }
         }
         let id = match self.free.pop() {
             Some(i) => i,
             None => { let n = FIFO_ID_BASE.checked_add(self.next)?; self.next += 1; n }
         };
-        self.map.insert((ino, gen), (id, now));
+        self.map.insert((ino, gen), (id, alloc::vec![tid]));
+        self.by_id.insert(id, (ino, gen));
         FIFO_IDS_TOTAL.fetch_add(1, Relaxed);
         Some(id)
+    }
+    /// The open that was handed `id` is over (see the type docs).
+    fn ack(&mut self, host: &dyn Host, id: u32) {
+        let Some(k) = self.by_id.get(&id) else { return };
+        let Some(e) = self.map.get_mut(k) else { return };
+        let tid = host.cur_tid();
+        match e.1.iter().position(|t| *t == tid) { Some(i) => { e.1.swap_remove(i); } None if !e.1.is_empty() => { e.1.swap_remove(0); } None => {} }
     }
 }
 
@@ -1144,6 +1160,11 @@ impl Serve {
     pub fn open_files(&self) -> usize { self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
     /// Forget the cached attributes of `ino` (it changed through us): no filesystem callback, and an
     /// insert racing this is dropped.
+    /// The VFS finished (or abandoned) the FIFO open that `open_finish_v` answered with `payload` (`gen24 << 32 | id`).
+    pub fn fifo_ack(&self, host: &dyn Host, payload: u64) {
+        let id = payload as u32;
+        if id >= FIFO_ID_BASE { self.fifo_ids.lock().ack(host, id); }
+    }
     pub fn drop_inode(&self, ino: u64) {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
         // The shard moves before and after the removal: a component fill that read the old attributes before it

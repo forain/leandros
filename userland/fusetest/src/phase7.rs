@@ -13,6 +13,10 @@ static mut MADE: [bool; 2] = [false; 2];
 /// Requests that reached the daemon for a FIFO node: OPEN, READ, WRITE.
 static mut FIFO_IO: u64 = 0;
 static mut MKNODS: u64 = 0;
+const NS: usize = 8;
+/// Stress FIFOs "s<j>": node id 2^33 + j.
+static mut MADES: [bool; NS] = [false; NS];
+fn snum(name: &[u8]) -> Option<usize> { if name.len() == 2 && name[0] == b's' && name[1] >= b'0' && name[1] < b'0' + NS as u8 { Some((name[1] - b'0') as usize) } else { None } }
 const NB: usize = 10001;
 /// Churn FIFOs "b<n>" have node id 2^32 + 16 + n.
 static mut MADEB: [bool; NB] = [false; NB];
@@ -28,7 +32,7 @@ fn node7(name: &[u8]) -> u64 {
             b"ctl" => N_CTL7,
             b"pf" if MADE[0] => N_PF,
             b"pbig" if MADE[1] => N_PBIG,
-            _ => match bnum(name) { Some(n) if MADEB[n] => (1 << 32) + 16 + n as u64, _ => 0 },
+            _ => match (bnum(name), snum(name)) { (Some(n), _) if MADEB[n] => (1 << 32) + 16 + n as u64, (_, Some(j)) if MADES[j] => (1 << 33) + j as u64, _ => 0 },
         }
     }
 }
@@ -65,7 +69,7 @@ unsafe fn daemon7(fd: i32) -> ! {
                 MKNODS += 1;
                 if node != 1 || mode & 0o170000 != 0o010000 { err = -22; } else {
                     let t = match name { b"pf" => { MADE[0] = true; N_PF } b"pbig" => { MADE[1] = true; N_PBIG }
-                        _ => match bnum(name) { Some(n) => { MADEB[n] = true; (1 << 32) + 16 + n as u64 } None => 0 } };
+                        _ => match (bnum(name), snum(name)) { (Some(n), _) => { MADEB[n] = true; (1 << 32) + 16 + n as u64 } (_, Some(j)) => { MADES[j] = true; (1 << 33) + j as u64 } _ => 0 } };
                     if t == 0 { err = -22; } else {
                         for x in out[16..16 + 128].iter_mut() { *x = 0; }
                         p64(&mut out[16..], 0, t); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000);
@@ -229,6 +233,48 @@ pub unsafe fn phase7() {
         let end = fifoids();
         say(b"  fifoids final="); num(end); say(b" pipes="); num(kobj(b"pipe ")); say(b"\n");
         verdict(b"fuse7_fifo_ids_swept_when_idle", end >= 0 && end < 130);
+    }
+
+    // Stress: two openers hammer eight big-id FIFOs (open, write its tag, read back, close) while this process churns
+    // thousands of other big-id FIFOs, so id sweeps run against opens in flight. A byte of another FIFO's tag is cross talk.
+    // `--cmdline fscore.fifoyield=8` yields between each open's reply and its ring registration to widen that window.
+    {
+        let mut nm = [0u8; 2];
+        for j in 0..NS { nm[0] = b's'; nm[1] = b'0' + j as u8; mkfifo7(&nm); }
+        let mut kids = [0i32; 2];
+        for k in 0..2 {
+            let pid = fork();
+            if pid == 0 {
+                let mut code = 0;
+                for it in 0..600usize {
+                    let j = (it * 3 + k) % NS;
+                    let nm = [b's', b'0' + j as u8];
+                    let f = open7(&nm, O_RDWR | 0o4000);
+                    if f < 0 { code = 2; break; }
+                    let tag = b'0' + j as u8;
+                    write(f, &tag as *const u8, 1);
+                    let mut rb = [0u8; 1];
+                    let n = read(f, rb.as_mut_ptr(), 1);
+                    close(f);
+                    if n == 1 && rb[0] != tag { code = 3; break; }
+                }
+                exit(code);
+            }
+            kids[k] = pid;
+        }
+        let mut ok = true;
+        for i in 1..3000usize {
+            let mut b = [0u8; 8];
+            let l = name_b(&mut b, i); let nm = &b[..l];
+            if mkfifo7(nm) != 0 { ok = false; break; }
+            let f = open7(nm, O_RDWR | 0o4000);
+            if f >= 0 { close(f); } else { ok = false; }
+            unlink7(nm);
+        }
+        let mut codes = [0i32; 2];
+        for k in 0..2 { let mut ws = 0i32; wait4(kids[k], &mut ws, 0, core::ptr::null_mut()); codes[k] = (ws >> 8) & 0xff; }
+        if codes != [0, 0] { say(b"  stress codes="); num(codes[0] as i64); say(b","); num(codes[1] as i64); say(b"\n"); }
+        verdict(b"fuse7_stress_openers_vs_churn_no_cross_talk", ok && codes == [0, 0]);
     }
 
     let mut um = -1;
