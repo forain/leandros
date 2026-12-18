@@ -128,6 +128,12 @@ static HPD_GEN: AtomicU32 = AtomicU32::new(0);
 /// with a simulated sink plugged. DDI-B carries a 1080p HDMI sink, DDI-C a DP 1.2 sink
 /// (4 x HBR2). `i915.sim_plug=<mask>` plugs at boot; DRM_DEBUG_FAKE_HPD toggles.
 static SIM_PLUG: AtomicU32 = AtomicU32::new(0);
+/// QEMU simulator: bit per DDI whose DP sink is a branch device (dongle), and bit per DDI
+/// with a sink behind it (SINK_COUNT 1). Toggled by fake HPD event 3.
+static SIM_BRANCH: AtomicU32 = AtomicU32::new(0);
+static SIM_SINKS: AtomicU32 = AtomicU32::new(0);
+/// SINK_COUNT seen at the last DP detect, per DDI (u32::MAX = never probed).
+static SINK_PREV: [AtomicU32; 4] = [AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX)];
 
 fn sim_on() -> bool { FAKE.load(Ordering::Relaxed) && matches!(opt("i915.pipeb_stub"), Some(2) | Some(4)) }
 
@@ -169,19 +175,25 @@ fn sim_edid(ddi: u8) -> alloc::vec::Vec<u8> {
 }
 
 /// DRM_DEBUG_FAKE_HPD with an argument: `ev` 0 unplug, 1 plug, 2 DP short pulse (link
-/// loss on the lit sink). Sets the simulated sink state and raises the same pulse bits
+/// loss on the lit sink), 3 dongle: the DDI's DP sink becomes a branch device and the sink
+/// behind it toggles (SINK_COUNT 1 <-> 0) with a short pulse only. Sets the simulated sink state and raises the same pulse bits
 /// the PCH ISR would, so `i915-hpd` runs reprobe -> hpd_event -> uevent as on hardware.
 fn sim_hpd(ddi: u32, ev: u32) {
     if (5..=8).contains(&ev) { return force_hpd(ddi, ev); }
     if !sim_on() || !(1..=2).contains(&ddi) { return; }
     let shift = (ddi - 1) * 8;
     match ev {
-        0 => { SIM_PLUG.fetch_and(!(1 << ddi), Ordering::AcqRel); HPD_PENDING.fetch_or(2 << shift | 1 << 31, Ordering::AcqRel); }
-        1 => { SIM_PLUG.fetch_or(1 << ddi, Ordering::AcqRel); HPD_PENDING.fetch_or(2 << shift | 1 << 31, Ordering::AcqRel); }
+        0 => { SIM_BRANCH.fetch_and(!(1 << ddi), Ordering::AcqRel); SIM_PLUG.fetch_and(!(1 << ddi), Ordering::AcqRel); HPD_PENDING.fetch_or(2 << shift | 1 << 31, Ordering::AcqRel); }
+        1 => { SIM_BRANCH.fetch_and(!(1 << ddi), Ordering::AcqRel); SIM_PLUG.fetch_or(1 << ddi, Ordering::AcqRel); HPD_PENDING.fetch_or(2 << shift | 1 << 31, Ordering::AcqRel); }
+        3 => {
+            if SIM_BRANCH.fetch_or(1 << ddi, Ordering::AcqRel) & (1 << ddi) == 0 { SIM_SINKS.fetch_or(1 << ddi, Ordering::AcqRel); }
+            SIM_SINKS.fetch_xor(1 << ddi, Ordering::AcqRel);
+            HPD_PENDING.fetch_or(1 << shift | 1 << 31, Ordering::AcqRel);
+        }
         _ => { super::pipeb::sim_lose_link(ddi); HPD_PENDING.fetch_or(1 << shift | 1 << 31, Ordering::AcqRel); }
     }
     ilog!("outputs: simulated HPD DDI-{} {} (plug mask 0x{:x})", (b'A' + ddi as u8) as char,
-        match ev { 0 => "unplug", 1 => "plug", _ => "short pulse" }, SIM_PLUG.load(Ordering::Relaxed));
+        match ev { 0 => "unplug", 1 => "plug", 3 => "dongle sink toggle (short pulse)", _ => "short pulse" }, SIM_PLUG.load(Ordering::Relaxed));
     HPD_WAKE.up();
 }
 
@@ -437,17 +449,27 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
     let mut clean = true;
     let mut over = 0;
     let mut edid_hash = 0u32;
+    let mut gone = false;
     if hpd {
         let mut edid: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         let ok = if FAKE.load(Ordering::Relaxed) {
             edid = sim_edid(p.ddi);
-            if c.is_dp { dp_khz = 540_000 * 4; }
+            if c.is_dp {
+                dp_khz = 540_000 * 4;
+                let n = if SIM_BRANCH.load(Ordering::Acquire) & (1 << p.ddi) != 0 { (SIM_SINKS.load(Ordering::Acquire) >> p.ddi) & 1 } else { 1 };
+                SINK_PREV[p.ddi as usize & 3].store(n, Ordering::Release);
+                gone = n == 0;
+            }
             true
         } else if c.is_dp {
             let mut dpcd = [0u8; 16];
             with_pw2(|| {
                 aux_native_read(&m, p.aux, 0, &mut dpcd).and_then(|_| {
                     dp_khz = match dpcd[1] { 0x06 => 162_000, 0x0a => 270_000, 0x14 => 540_000, _ => 0 } * (dpcd[2] & 0x1f) as u32;
+                    let mut sc = [0u8; 1];
+                    aux_native_read(&m, p.aux, super::dp_irq::SERVICE_ADDR, &mut sc)?;
+                    SINK_PREV[p.ddi as usize & 3].store(super::dp_irq::sink_count(sc[0]) as u32, Ordering::Release);
+                    if super::dp_irq::branch_disconnected(dpcd[5], sc[0]) { gone = true; return Ok(()); }
                     super::edid::read_all(|blk, out| aux_i2c_read_block(&m, p.aux, blk, out)).map(|e| edid = e)
                 })
             }).is_ok()
@@ -458,7 +480,9 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
         };
         let valid = edid.len() >= 128 && edid[..8] == [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]
             && super::edid::checksum_ok(&edid);
-        if ok {
+        if ok && gone {
+            ilog!("outputs: DP-{} branch device with SINK_COUNT 0: disconnected", c.type_id);
+        } else if ok {
             inf.connected = true;
             if valid {
                 edid_hash = kms_hpd::fnv1a(&edid);
@@ -591,6 +615,11 @@ fn aux_req(m: &Mmio, ch: u8, cmd: u8, addr: u32, data: &[u8], rlen: usize, out: 
         }
     }
     Err("deferred too long")
+}
+
+/// Native AUX write of up to 16 bytes.
+fn aux_native_write(m: &Mmio, ch: u8, addr: u32, data: &[u8]) -> Result<(), &'static str> {
+    aux_req(m, ch, 0x8, addr, data, 0, &mut []).map(|_| ())
 }
 
 fn aux_native_read(m: &Mmio, ch: u8, addr: u32, out: &mut [u8]) -> Result<(), &'static str> {
@@ -764,6 +793,32 @@ pub(super) fn proc_lines(s: &mut alloc::string::String) {
     let _ = writeln!(s);
 }
 
+/// DP IRQ_HPD on `ddi`: read DPCD 0x200..0x205, ack the service vector, decide (Linux
+/// `intel_dp_short_pulse`). Updates the stored SINK_COUNT. HDMI-only ports (no DP sink) ignore it.
+fn short_pulse(m: &Mmio, ddi: u32) -> super::dp_irq::Pulse {
+    use super::dp_irq::*;
+    let prev = SINK_PREV[ddi as usize & 3].load(Ordering::Acquire);
+    let prev = if prev == u32::MAX { None } else { Some(prev as u8) };
+    let mut st = [0u8; SERVICE_LEN];
+    let mut lanes = 0;
+    if FAKE.load(Ordering::Relaxed) {
+        let n = if SIM_BRANCH.load(Ordering::Acquire) & (1 << ddi) != 0 { ((SIM_SINKS.load(Ordering::Acquire) >> ddi) & 1) as u8 } else { 1 };
+        st = [n, 0, 0x77, 0x77, 1, 0];
+    } else {
+        let Some(ch) = PORTS.lock().iter().find(|p| p.ddi as u32 == ddi && p.dp).map(|p| p.aux) else { return Pulse::Ignore };
+        if with_pw2(|| aux_native_read(m, ch, SERVICE_ADDR, &mut st)).is_err() { return Pulse::Retrain; }
+        lanes = super::pipeb::dp_lit_lanes(ddi);
+    }
+    let d = super::dp_irq::short_pulse(prev, &st, lanes);
+    SINK_PREV[ddi as usize & 3].store(d.sink_count as u32, Ordering::Release);
+    if d.ack != 0 && !FAKE.load(Ordering::Relaxed) {
+        if let Some(ch) = PORTS.lock().iter().find(|p| p.ddi as u32 == ddi && p.dp).map(|p| p.aux) {
+            let _ = with_pw2(|| aux_native_write(m, ch, IRQ_VECTOR_ADDR, &[d.ack]));
+        }
+    }
+    d.pulse
+}
+
 fn hpd_thread(debounce_ms: u64) {
     let m = mmio();
     let mut pol = Hpd::new(Params {
@@ -804,10 +859,16 @@ fn hpd_thread(debounce_ms: u64) {
                     ilog!("outputs: hpd DDI-{} long pulse (PCH_PORT_HOTPLUG status 0x{:08x}) -> reprobe", name, pend & !(1 << 31));
                     ddis |= 1 << ddi;
                 }
-                Pulse::Short => {
-                    ilog!("outputs: hpd DDI-{} short pulse (DP IRQ_HPD): link check", name);
-                    shorts |= 1 << ddi;
-                }
+                Pulse::Short => match short_pulse(&m, ddi) {
+                    super::dp_irq::Pulse::FullDetect => {
+                        ilog!("outputs: hpd DDI-{} short pulse with SINK_COUNT change: counted as a long pulse -> reprobe", name);
+                        ddis |= 1 << ddi;
+                    }
+                    d => {
+                        ilog!("outputs: hpd DDI-{} short pulse (DP IRQ_HPD): link check{}", name, if d == super::dp_irq::Pulse::Retrain { " (link status bad)" } else { "" });
+                        shorts |= 1 << ddi;
+                    }
+                },
                 Pulse::None => {}
             }
             if (live ^ last_live) & (1 << (20 + ddi)) != 0 {

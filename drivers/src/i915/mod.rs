@@ -77,6 +77,7 @@ pub mod sim;
 pub mod sim_sink;
 pub mod dp_train;
 pub mod dp;
+pub mod dp_irq;
 pub mod dpll;
 pub mod hdmi;
 pub mod edid;
