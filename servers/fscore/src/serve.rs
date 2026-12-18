@@ -73,8 +73,43 @@ pub trait Host: Sync {
     /// The caller is chrooted (`jail_root` longer than "/"), without building the path.
     fn jailed(&self) -> bool { self.jail_root().len() > 1 }
     fn log(&self, _s: &str) {}
+    /// A named-FIFO pipe ring keyed `(port, payload)` (the open reply's `gen24 << 32 | ino32`) is still in use (open end or
+    /// buffered data). Default: always, so nothing is ever pruned.
+    fn fifo_busy(&self, _port: u32, _payload: u64) -> bool { true }
     /// Copy `n` bytes of user memory at `src`.
     fn get(&self, _src: u64, _n: usize) -> Option<Vec<u8>> { None }
+}
+
+/// Total live `FifoIds` entries over every mount (`/proc/kobjcount` `fifoids`).
+pub static FIFO_IDS_TOTAL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+const FIFO_ID_BASE: u32 = 0x8000_0000;
+/// Entries touched within this window are never swept: the ring of a just-answered open is not registered yet.
+const FIFO_ID_GRACE_NS: u64 = 10_000_000;
+const FIFO_SWEEP_MIN: usize = 64;
+/// Compact ring ids for FIFO inodes with big node ids. An entry is swept (and its id recycled) only when the VFS
+/// reports its ring idle (no open end, no buffered data) and it was not handed out within the grace window, so an
+/// id never names two live rings. An idle FIFO simply gets an id again on its next open.
+#[derive(Default)]
+struct FifoIds { map: alloc::collections::BTreeMap<(u64, u64), (u32, u64)>, free: Vec<u32>, next: u32 }
+impl Drop for FifoIds { fn drop(&mut self) { FIFO_IDS_TOTAL.fetch_sub(self.map.len(), Relaxed); } }
+impl FifoIds {
+    fn id(&mut self, host: &dyn Host, port: u32, ino: u64, gen: u64) -> Option<u32> {
+        let now = host.now_ns();
+        if let Some(e) = self.map.get_mut(&(ino, gen)) { e.1 = now; return Some(e.0); }
+        if self.map.len() >= FIFO_SWEEP_MIN {
+            let dead: Vec<(u64, u64)> = self.map.iter()
+                .filter(|(k, e)| now.saturating_sub(e.1) > FIFO_ID_GRACE_NS && !host.fifo_busy(port, ((k.1 & 0xff_ffff) << 32) | e.0 as u64))
+                .map(|(k, _)| *k).collect();
+            for k in dead { if let Some(e) = self.map.remove(&k) { self.free.push(e.0); FIFO_IDS_TOTAL.fetch_sub(1, Relaxed); } }
+        }
+        let id = match self.free.pop() {
+            Some(i) => i,
+            None => { let n = FIFO_ID_BASE.checked_add(self.next)?; self.next += 1; n }
+        };
+        self.map.insert((ino, gen), (id, now));
+        FIFO_IDS_TOTAL.fetch_add(1, Relaxed);
+        Some(id)
+    }
 }
 
 /// `root` (a host path) lies within the volume mounted at `prefix`: its volume-relative form.
@@ -232,8 +267,8 @@ pub struct Serve {
     /// `nodev` mount: device nodes cannot be opened (EACCES).
     pub nodev: core::sync::atomic::AtomicBool,
     /// FIFO inodes whose node id is >= 2^31 (a FUSE daemon picks any 64-bit id): (ino, gen) -> compact ring id >= 2^31,
-    /// so the open reply's `gen24 << 32 | ino32` key stays unique. Entries live as long as the mount.
-    fifo_ids: Mutex<alloc::collections::BTreeMap<(u64, u64), u32>>,
+    /// so the open reply's `gen24 << 32 | ino32` key stays unique. An id is recycled only once its ring is idle (see `FifoIds`).
+    fifo_ids: Mutex<FifoIds>,
     /// Record the symlink-resolved path in open files (`/proc/self/fd` shows where a link led, as Linux d_path).
     pub canon: core::sync::atomic::AtomicBool,
     /// Under strict links, still follow a symlink whose target is one plain name of its own directory (`/proc/self` -> `<tgid>`):
@@ -416,7 +451,7 @@ impl Serve {
         let info = fs.info();
         let root = fs.root().0;
         Arc::new(Serve {
-            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(alloc::collections::BTreeMap::new()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
+            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             igen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
@@ -1649,10 +1684,8 @@ impl Serve {
                 if kind != S_IFIFO && self.nodev.load(core::sync::atomic::Ordering::Relaxed) { return erv(EACCES); }
                 if kind == S_IFIFO {
                     let id = if node.ino < 0x8000_0000 { node.ino as u32 } else {
-                        let mut t = self.fifo_ids.lock();
-                        let next = 0x8000_0000u64 + t.len() as u64;
-                        if next > u32::MAX as u64 && !t.contains_key(&(node.ino, node.v.attr.gen as u64)) { return erv(ENXIO); }
-                        *t.entry((node.ino, node.v.attr.gen as u64)).or_insert(next as u32)
+                        let port = self.port.load(Relaxed);
+                        match self.fifo_ids.lock().id(host, port, node.ino, node.v.attr.gen as u64) { Some(i) => i, None => return erv(ENXIO) }
                     };
                     return rv(-(FIFO_BASE + (((node.v.attr.gen & 0xff_ffff) as i64) << 32 | id as i64)));
                 }

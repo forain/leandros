@@ -13,6 +13,14 @@ static mut MADE: [bool; 2] = [false; 2];
 /// Requests that reached the daemon for a FIFO node: OPEN, READ, WRITE.
 static mut FIFO_IO: u64 = 0;
 static mut MKNODS: u64 = 0;
+const NB: usize = 10001;
+/// Churn FIFOs "b<n>" have node id 2^32 + 16 + n.
+static mut MADEB: [bool; NB] = [false; NB];
+fn bnum(name: &[u8]) -> Option<usize> {
+    if name.len() < 2 || name[0] != b'b' || !name[1..].iter().all(|c| c.is_ascii_digit()) { return None; }
+    let mut v = 0usize; for c in &name[1..] { v = v * 10 + (c - b'0') as usize; }
+    if v < NB { Some(v) } else { None }
+}
 
 fn node7(name: &[u8]) -> u64 {
     unsafe {
@@ -20,7 +28,7 @@ fn node7(name: &[u8]) -> u64 {
             b"ctl" => N_CTL7,
             b"pf" if MADE[0] => N_PF,
             b"pbig" if MADE[1] => N_PBIG,
-            _ => 0,
+            _ => match bnum(name) { Some(n) if MADEB[n] => (1 << 32) + 16 + n as u64, _ => 0 },
         }
     }
 }
@@ -56,7 +64,8 @@ unsafe fn daemon7(fd: i32) -> ! {
                 let (mode, name) = (u32at(body, 0), &body[16..body.len() - 1]);
                 MKNODS += 1;
                 if node != 1 || mode & 0o170000 != 0o010000 { err = -22; } else {
-                    let t = match name { b"pf" => { MADE[0] = true; N_PF } b"pbig" => { MADE[1] = true; N_PBIG } _ => 0 };
+                    let t = match name { b"pf" => { MADE[0] = true; N_PF } b"pbig" => { MADE[1] = true; N_PBIG }
+                        _ => match bnum(name) { Some(n) => { MADEB[n] = true; (1 << 32) + 16 + n as u64 } None => 0 } };
                     if t == 0 { err = -22; } else {
                         for x in out[16..16 + 128].iter_mut() { *x = 0; }
                         p64(&mut out[16..], 0, t); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000);
@@ -64,16 +73,17 @@ unsafe fn daemon7(fd: i32) -> ! {
                     }
                 }
             }
+            10 => { if let Some(n) = bnum(&body[..body.len() - 1]) { MADEB[n] = false; } }
             3 => { p64(&mut out[16..], 0, 1000); attr7(&mut out[32..], node); blen = 16 + 88; }
             14 | 27 => {
-                if node == N_PF || node == N_PBIG { FIFO_IO += 1; }
+                if node == N_PF || node == N_PBIG || node >= (1 << 32) { FIFO_IO += 1; }
                 p64(&mut out[16..], 0, 100 + node); blen = 16;
             }
             15 => {
-                if node == N_PF || node == N_PBIG { FIFO_IO += 1; }
+                if node == N_PF || node == N_PBIG || node >= (1 << 32) { FIFO_IO += 1; }
                 if node == N_CTL7 && u64at(body, 8) == 0 { p64(&mut out[16..], 0, FIFO_IO); p64(&mut out[16..], 8, MKNODS); blen = 16; }
             }
-            16 => { if node == N_PF || node == N_PBIG { FIFO_IO += 1; } err = -22; }
+            16 => { if node == N_PF || node == N_PBIG || node >= (1 << 32) { FIFO_IO += 1; } err = -22; }
             17 => { p64(&mut out[16..], 0, 100); p64(&mut out[16..], 8, 50); p64(&mut out[16..], 16, 50); p32(&mut out[16..], 40, 4096); p32(&mut out[16..], 44, 255); blen = 80; }
             28 | 25 | 18 | 29 | 38 => {}
             _ => err = -38,
@@ -99,6 +109,27 @@ unsafe fn ctl7() -> (u64, u64) {
     let f = open7(b"ctl", O_RDONLY);
     if f >= 0 { read(f, b.as_mut_ptr(), 16); close(f); }
     (u64at(&b, 0), u64at(&b, 8))
+}
+
+/// The `fifoids` line of /proc/kobjcount: FIFO ring ids held by every mount.
+unsafe fn fifoids() -> i64 { kobj(b"fifoids ") }
+unsafe fn kobj(key: &[u8]) -> i64 {
+    let fd = open(b"/proc/kobjcount\0".as_ptr(), O_RDONLY, 0);
+    if fd < 0 { return -1; }
+    let mut buf = [0u8; 256];
+    let n = read(fd, buf.as_mut_ptr(), buf.len()); close(fd);
+    if n <= 0 { return -1; }
+    for line in buf[..n as usize].split(|&c| c == b'\n') {
+        if line.starts_with(key) { let mut v = 0i64; for &c in &line[key.len()..] { if c.is_ascii_digit() { v = v * 10 + (c - b'0') as i64; } } return v; }
+    }
+    -1
+}
+unsafe fn unlink7(name: &[u8]) { let mut p = [0u8; 80]; unlink(path7(&mut p, name)); }
+unsafe fn name_b(out: &mut [u8; 8], n: usize) -> usize {
+    out[0] = b'b'; let mut l = 1; let mut d = [0u8; 6]; let mut k = 0; let mut v = n;
+    loop { d[k] = b'0' + (v % 10) as u8; k += 1; v /= 10; if v == 0 { break; } }
+    while k > 0 { k -= 1; out[l] = d[k]; l += 1; }
+    l
 }
 
 unsafe fn one_fifo(name: &[u8], tag: [&[u8]; 6]) {
@@ -160,6 +191,45 @@ pub unsafe fn phase7() {
     one_fifo(b"pf", [b"fuse7_mkfifo", b"fuse7_stat_is_fifo", b"fuse7_wronly_nonblock_enxio", b"fuse7_writer_reader_exchange", b"fuse7_nonblock_with_reader", b"fuse7_daemon_sees_no_fifo_io"]);
     one_fifo(b"pbig", [b"fuse7_big_mkfifo", b"fuse7_big_stat_is_fifo", b"fuse7_big_wronly_nonblock_enxio", b"fuse7_big_writer_reader_exchange", b"fuse7_big_nonblock_with_reader", b"fuse7_big_daemon_sees_no_fifo_io"]);
     verdict(b"fuse7_both_mknods_reached_daemon", ctl7().1 == 2);
+
+    // 10k big-id FIFOs, each created, opened, closed and removed: the ring-id table stays bounded, and a FIFO that
+    // is held open meanwhile keeps its ring (its data survives, no new FIFO sees it).
+    {
+        let mut nb = [0u8; 8];
+        let hl = name_b(&mut nb, 0); let hold = &nb[..hl];
+        let ok0 = mkfifo7(hold) == 0;
+        let h = open7(hold, O_RDWR);
+        let wr = if h >= 0 { write(h, b"keep".as_ptr(), 4) } else { -1 };
+        let (mut ok, mut maxids) = (ok0 && h >= 0 && wr == 4, 0i64);
+        for i in 1..NB - 1 {
+            let mut b = [0u8; 8];
+            let l = name_b(&mut b, i); let nm = &b[..l];
+            if mkfifo7(nm) != 0 { ok = false; break; }
+            let f = open7(nm, O_RDWR | 0o4000);
+            let mut rb = [0u8; 4];
+            let n = if f >= 0 { read(f, rb.as_mut_ptr(), 4) } else { -1 };
+            if f < 0 || n != -1 { ok = false; }
+            if f >= 0 { close(f); }
+            unlink7(nm);
+            if i % 500 == 0 { let c = fifoids(); if c > maxids { maxids = c; } }
+            if !ok { say(b"  churn failed at "); num(i as i64); say(b"\n"); break; }
+        }
+        verdict(b"fuse7_churn_10k_fifos", ok);
+        say(b"  fifoids max="); num(maxids); say(b" end="); num(fifoids()); say(b"\n");
+        verdict(b"fuse7_fifo_ids_bounded", maxids > 0 && maxids < 2000);
+        let mut rb = [0u8; 8];
+        let n = if h >= 0 { read(h, rb.as_mut_ptr(), 8) } else { -1 };
+        verdict(b"fuse7_held_fifo_keeps_data", n == 4 && &rb[..4] == b"keep");
+        if h >= 0 { close(h); }
+        unlink7(hold);
+        usleep(100_000);
+        // One more allocation (idle FIFOs older than the grace window are swept on the next new id).
+        let l = name_b(&mut nb, 10000); let last = &nb[..l];
+        let mr = mkfifo7(last); let f = if mr == 0 { open7(last, O_RDWR) } else { -99 }; say(b"  last mk="); num(mr as i64); say(b" open="); num(f as i64); say(b"\n"); if f >= 0 { close(f); } if mr == 0 { unlink7(last); }
+        let end = fifoids();
+        say(b"  fifoids final="); num(end); say(b" pipes="); num(kobj(b"pipe ")); say(b"\n");
+        verdict(b"fuse7_fifo_ids_swept_when_idle", end >= 0 && end < 130);
+    }
 
     let mut um = -1;
     for _ in 0..40 { um = umount2(mp.as_ptr(), 0); if um == 0 { break; } usleep(100_000); }
