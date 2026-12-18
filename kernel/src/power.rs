@@ -262,6 +262,8 @@ fn phase(n: u8) {
 }
 
 static PARKED: AtomicUsize = AtomicUsize::new(0);
+/// CPU running the panic report (usize::MAX = none): never parks itself.
+static PANIC_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 #[cfg(target_arch = "aarch64")]
 fn stop_park() -> ! {
@@ -270,7 +272,10 @@ fn stop_park() -> ! {
     arch_aarch64::power::halt_forever()
 }
 #[cfg(target_arch = "aarch64")]
-fn stop_park_hook() { stop_park() }
+fn stop_park_hook() {
+    if unsafe { arch_aarch64::smp::arch_cpu_id() } == PANIC_CPU.load(Ordering::Acquire) { return; }
+    stop_park()
+}
 #[cfg(target_arch = "x86_64")]
 fn stop_park() -> ! {
     unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
@@ -321,6 +326,14 @@ pub fn panic_stop_other_cpus() {
     let (me, n) = (unsafe { arch_aarch64::smp::arch_cpu_id() }, arch_aarch64::smp::assigned());
     #[cfg(target_arch = "x86_64")]
     let (me, n) = (unsafe { arch_x86_64::smp::arch_cpu_id() }, arch_x86_64::cpus::assigned());
+    PANIC_CPU.store(me, Ordering::Release);
+    // Mask IRQs here (as power-off does) so a timer IRQ cannot divert the panicking CPU into the park.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("cli", options(nomem, nostack));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
+    }
     if n <= 1 || n >= 64 { return; }
     #[cfg(target_arch = "aarch64")]
     {

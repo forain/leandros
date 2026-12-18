@@ -331,39 +331,68 @@ fn gate_verdict(name: &str, what: &str, base: &Kmem, minfree: i64, filled_mib: u
 fn case_tmpfs_fill() -> u32 {
     let base = kmem();
     let path = std::ffi::CString::new("/dev/shm/oomfill").unwrap();
-    let ((mib, er), minfree) = min_free_during(|| {
-        let fd = unsafe { open(path.as_ptr(), 0o102, 0o600) }; // O_RDWR|O_CREAT
-        if fd < 0 { return (0usize, errno()); }
-        // The tmpfs budget (RAM/2) trips before the reserve on an idle box, so first pin anonymous
-        // memory until only reserve + 128 MiB remain: the fill then hits the reserve gate (ENOMEM).
-        let keep = base.reserve + 128 * 256;
-        let mut pins: Vec<(*mut u8, usize)> = Vec::new();
-        let mut step = 0usize;
-        while kmem().free > keep + 8 * 256 {
-            let p = unsafe { mmap(std::ptr::null_mut(), 8 << 20, 3, 0x22, -1, 0) };
-            if p as isize == -1 { break; }
-            let mut o = 0; while o < (8 << 20) { unsafe { *p.add(o) = 1; } o += 4096; }
-            pins.push((p, 8 << 20)); step += 1;
-            if step > 1 << 16 { break; }
-        }
-        let buf = vec![0xA5u8; 1 << 20];
-        let (mut n, mut e) = (0usize, 0);
-        let cap = (base.total as usize * 4 / 1024) * 3 / 4 + 64;
-        while n < cap {
-            let w = unsafe { write(fd, buf.as_ptr(), buf.len()) };
-            // A short write is how a full tmpfs reports ENOMEM once part of the buffer fit: errno is only
-            // meaningful for -1, and is stale (from any earlier failed call) otherwise.
-            if w < (buf.len() as isize) { e = if w < 0 { errno() } else { ENOMEM }; break; }
-            n += 1;
-        }
-        unsafe { close(fd); }
-        if e != ENOMEM && e != 28 { e = -1000 - e; } // must stop on ENOMEM/ENOSPC, not the RAM cap
-        for (p, l) in pins { unsafe { munmap(p, l); } }
-        (n, e)
-    });
-    let r = gate_verdict("tmpfs_fill", "written", &base, minfree, mib, er);
+    // The pins and the fill run in a forked child: the OOM killer may take it without ending the test.
+    let mut fds = [0i32; 2];
+    unsafe { pipe(fds.as_mut_ptr()); }
+    let p = unsafe { fork() };
+    if p == 0 {
+        unsafe { close(fds[0]); }
+        let ((mib, er), minfree) = min_free_during(|| {
+            let fd = unsafe { open(path.as_ptr(), 0o102, 0o600) }; // O_RDWR|O_CREAT
+            if fd < 0 { return (0usize, errno()); }
+            // The tmpfs budget (RAM/2) trips before the reserve on an idle box, so first pin anonymous
+            // memory until only reserve + 128 MiB remain: the fill then hits the reserve gate (ENOMEM).
+            let keep = base.reserve + 128 * 256;
+            let mut pins: Vec<(*mut u8, usize)> = Vec::new();
+            let mut step = 0usize;
+            while kmem().free > keep + 8 * 256 {
+                let p = unsafe { mmap(std::ptr::null_mut(), 8 << 20, 3, 0x22, -1, 0) };
+                if p as isize == -1 { break; }
+                let mut o = 0; while o < (8 << 20) { unsafe { *p.add(o) = 1; } o += 4096; }
+                pins.push((p, 8 << 20)); step += 1;
+                if step > 1 << 16 { break; }
+            }
+            let buf = vec![0xA5u8; 1 << 20];
+            let (mut n, mut e) = (0usize, 0);
+            let cap = (base.total as usize * 4 / 1024) * 3 / 4 + 64;
+            while n < cap {
+                let w = unsafe { write(fd, buf.as_ptr(), buf.len()) };
+                // A short write is how a full tmpfs reports ENOMEM once part of the buffer fit: errno is only
+                // meaningful for -1, and is stale (from any earlier failed call) otherwise.
+                if w < (buf.len() as isize) { e = if w < 0 { errno() } else { ENOMEM }; break; }
+                n += 1;
+            }
+            unsafe { close(fd); }
+            if e != ENOMEM && e != 28 { e = -1000 - e; } // must stop on ENOMEM/ENOSPC, not the RAM cap
+            for (p, l) in pins { unsafe { munmap(p, l); } }
+            (n, e)
+        });
+        let s = format!("{mib} {er} {minfree}");
+        unsafe { write(fds[1], s.as_ptr(), s.len()); _exit(0); }
+    }
+    unsafe { close(fds[1]); }
+    let st = reap(p);
+    let mut buf = [0u8; 96];
+    let n = unsafe { read(fds[0], buf.as_mut_ptr(), 96) };
+    unsafe { close(fds[0]); }
+    let txt = String::from_utf8_lossy(&buf[..n.max(0) as usize]).to_string();
+    let mut it = txt.split_whitespace();
+    let mib: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let er: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let minfree: i64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(i64::MAX);
     unsafe { unlink(path.as_ptr()); }
-    r
+    match signaled(st) {
+        // Killed by the OOM killer: the system must have survived (echo works) and that is the verdict.
+        Some(SIGKILL) => {
+            let alive = matches!(std::process::Command::new("/bin/echo").arg("alive").output(),
+                Ok(o) if o.status.success() && o.stdout.starts_with(b"alive"));
+            if alive { pass("tmpfs_fill", "killed by the OOM killer, system alive".to_string()) }
+            else { fail("tmpfs_fill", "killed, then fork+exec echo failed".to_string()) }
+        }
+        Some(s) => fail("tmpfs_fill", format!("child died with signal {s}")),
+        None if st == 0 && txt.is_empty() => fail("tmpfs_fill", "child reported nothing".to_string()),
+        None => gate_verdict("tmpfs_fill", "written", &base, minfree, mib, er),
+    }
 }
 
 /// Write a large file on the disk root, drop to cold, then read it through the

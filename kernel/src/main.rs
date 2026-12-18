@@ -1747,6 +1747,9 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     if cmdline_knob("sched.fsctx").map_or(false, |v| v == "0") { sched::fsctx::set_enabled(false); }
     if let Some(c) = cmdline_knob("mm.pagein_eio") { sched::set_pagein_eio(c); }
     sched::gdwake::set_log(cmdline_knob("sched.wakelog").map_or(false, |v| v != "0"));
+    if let Some(ms) = cmdline_knob("panic.test").and_then(|v| v.parse::<usize>().ok()) {
+        let _ = sched::spawn_with_arg(panic_test_thread, ms);
+    }
     if cmdline_knob("sched.keyselftest").map_or(false, |v| v != "0") { sched::gdwake::key_selftest_start(); }
     if let Some(v) = cmdline_knob("tlb.off") { mm::paging::TLB_OFF.store(v.parse().unwrap_or(0), Ordering::Relaxed); }
     sched::prof::set_enabled(cmdline_knob("sched.prof").map_or(false, |v| v != "0"));
@@ -2295,6 +2298,13 @@ fn kfacil_init(hhdm_offset: u64) {
 /// Board hook at the start of every fatal stop (panic, EL1 fault halt):
 /// rpi5 stops feeding the PM watchdog and re-arms its full timeout.
 #[inline(always)]
+/// `panic.test=<ms>` (test knob): panic from a kernel thread after `ms`, to
+/// check the report reaches serial with other CPUs running and IRQs live.
+extern "C" fn panic_test_thread(ms: usize) -> ! {
+    sched::kthread::msleep(ms as u64);
+    panic!("panic.test: deliberate late panic");
+}
+
 fn fatal_begin() {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     drivers::rpi_misc::panic_begin();
@@ -2326,6 +2336,13 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     if PANICKING.swap(true, core::sync::atomic::Ordering::AcqRel) {
         serial_print_str("\n--- NESTED KERNEL PANIC ---\n");
         loop { core::hint::spin_loop(); }
+    }
+    // Mask IRQs first: a timer IRQ on this CPU must not park it before the report is out.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("cli", options(nomem, nostack));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
     }
     fatal_begin();
     // A panic inside a guest-entry window must not leave GIF clear / SVME on (STGI + SVME off).
