@@ -23,7 +23,19 @@ pub fn bound_serve(sb: usize) -> Option<Arc<dyn Any + Send + Sync>> {
 /// Drop the gate bits an `Entry` a module hands the kernel (`kapi_serve_seed`/`iview`) carries unless the module declared
 /// `KFSI_GATE` (same rule as everything else it returns).
 pub fn scrub_entry(sb: usize, e: &mut Entry) {
-    if !BOUND.lock().iter().find(|b| b.0 == sb).map_or(false, |b| b.2) { e.attr.attributes &= !(ATTR_GATED | ATTR_GATE_WR); }
+    if !gate_declared(sb) { e.attr.attributes &= !(ATTR_GATED | ATTR_GATE_WR); }
+}
+/// Whether the module bound to `sb` declared `KFSI_GATE` (one BOUND lock; batches read it once).
+pub fn gate_declared(sb: usize) -> bool { BOUND.lock().iter().find(|b| b.0 == sb).map_or(false, |b| b.2) }
+/// A `kapi_serve_seed_fill_v` batch is well formed: every entry has the right size word and no null `ent`/`name`.
+/// Checked for ALL entries before the first one is seeded (a bad entry mid-batch seeds nothing).
+pub fn seed_batch_valid(list: &[crate::abi::KSeedEnt]) -> bool {
+    let want = core::mem::size_of::<crate::abi::KSeedEnt>();
+    list.iter().all(|k| k.size as usize == want && !k.ent.is_null() && !(k.name.is_null() && k.nlen != 0))
+}
+/// `scrub_entry` with the gate flag already read.
+pub fn scrub_entry_with(gate: bool, e: &mut Entry) {
+    if !gate { e.attr.attributes &= !(ATTR_GATED | ATTR_GATE_WR); }
 }
 
 /// Task identity for the per-task callback depth (the kernel registers `sched::current_pid`; unset, every caller is task 0).

@@ -186,11 +186,13 @@ pub extern "C" fn kapi_serve_seed_fill_v(sb: usize, dir: u64, ents: *const kmod_
     let Some(s) = serve_of(sb) else { return -19 };
     let (seq, ep) = match fill_tok_ok(&s, tok) { Ok(v) => v, Err(r) => return r };
     let list = if n == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(ents, n) } };
+    // Validate every entry (size word, null pointers) before seeding any: a bad entry mid-batch seeds nothing.
+    if !kmod_fs::adapter::seed_batch_valid(list) { return -22; }
+    let gate = kmod_fs::adapter::gate_declared(sb);
     for k in list {
-        if k.ent.is_null() || (k.name.is_null() && k.nlen != 0) { return -22; }
         let nm: &[u8] = if k.nlen == 0 { &[] } else { unsafe { core::slice::from_raw_parts(k.name, k.nlen) } };
         let mut e = unsafe { *k.ent };
-        kmod_fs::adapter::scrub_entry(sb, &mut e);
+        kmod_fs::adapter::scrub_entry_with(gate, &mut e);
         s.seed_fill_ep(&vfs_server::FSCORE_HOST, dir, nm, &e, seq, ep);
     }
     0
