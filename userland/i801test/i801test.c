@@ -92,7 +92,10 @@ int main(void)
 	/* errors */
 	CHECK(slave(fd, 0x41) == 0);
 	CHECK(xfer(fd, RD, 0, 2, &d) == -1 && errno == ENXIO);       /* nothing there: NAK */
-	struct rdwr r = { NULL, 1 };
+	/* raw I2C is not offered: a well-formed one-byte read message answers EOPNOTSUPP */
+	uint8_t rb[1];
+	struct { uint16_t addr, flags, len, pad; void *buf; } m = { 0x50, RD, 1, 0, rb };
+	struct rdwr r = { &m, 1 };
 	CHECK(ioctl(fd, I2C_RDWR, &r) == -1 && errno == EOPNOTSUPP);
 	/* repeat many times: the semaphore must come back every time */
 	CHECK(slave(fd, 0x50) == 0);
