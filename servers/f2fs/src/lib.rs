@@ -1749,10 +1749,6 @@ struct MountState {
     /// contents (`of_log`; a request touches one slot, rarely two).
     of_undo:      [(usize, OpenFile); OF_UNDO_MAX],
     of_undo_n:    usize,
-    /// The magazine slot the current run's open took (applied only when the run is kept: `mag_post`).
-    mag_claim:    MagClaim,
-    /// The current run was a plain open that found the magazine short: refill it when the run is kept.
-    mag_want:     bool,
     /// Per-file fsync tracking (lane fsyncbatch): for each inode (hashed,
     /// `INO_MOD_SLOTS`; a collision only makes an fsync wait for a
     /// checkpoint it did not need), the number of the first checkpoint that
@@ -1787,6 +1783,10 @@ struct MountState {
     space_short:  bool,
     /// Atomic checkpoints, roll-forward fsync, node-id reuse (lane f2fsync).
     dur:          durable::Durable,
+    /// The magazine slot the current run's open took (applied only when the run is kept: `mag_post`).
+    mag_claim:    MagClaim,
+    /// The current run was a plain open that found the magazine short: refill it when the run is kept.
+    mag_want:     bool,
 }
 
 /// One bit per block of a segment (f2fs segments are 512 blocks).
@@ -1837,7 +1837,7 @@ fn tracked<R>(ms: &mut MountState, f: &mut impl FnMut(&mut MountState) -> R) -> 
     let r = f(ms);
     // A run that is not in no-I/O mode (or left it) is final: its magazine claim stands. A no-I/O run is judged by
     // `probe_end`.
-    if ms.cache.probe == PROBE_OFF { mag_post(ms); }
+    if ms.cache.probe == PROBE_OFF && mag_hot(ms) { mag_post(ms); }
     if !ms.req_marked && (ms.dirty_writes, ms.cache.dirtied, cp_pos(ms)) != before {
         mark_changed_global(ms);
     }
@@ -2372,7 +2372,7 @@ fn probe_begin(ms: &mut MountState) -> ProbeSnap {
 /// the block run it missed, with everything it changed undone.
 fn probe_end(ms: &mut MountState, snap: &ProbeSnap) -> Option<MissList> {
     let miss = ms.cache.probe_stop();
-    if miss.is_none() { mag_post(ms); } else { mag_drop(ms); }
+    if mag_hot(ms) { if miss.is_none() { mag_post(ms); } else { mag_drop(ms); } }
     if miss.is_some() {
         for k in (0..ms.of_undo_n).rev() {
             let (slot, f) = ms.of_undo[k];
@@ -2648,6 +2648,7 @@ fn with_mount<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Option<R
             // it. Run it for real; the backstop writes in place (last resort).
             ms.cache.cp_wanted = false;
             drop(r);
+            mag_drop(ms);
             let _ = probe_end(ms, &snap);
             return Some(tracked(ms, &mut f));
         }
@@ -2656,6 +2657,7 @@ fn with_mount<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Option<R
             // once more for real (`space_exhausted` lets it answer ENOSPC).
             ms.space_short = false;
             drop(r);
+            mag_drop(ms);
             let _ = probe_end(ms, &snap);
             return Some(tracked(ms, &mut f));
         }
@@ -2948,7 +2950,18 @@ fn fopen_mode() -> u32 {
     }
     m
 }
-fn mag_enabled() -> bool { fopen_mode() == 3 }
+fn mag_enabled() -> bool {
+    let on = fopen_mode() == 3;
+    MAG_ON.store(on, atomic::Ordering::Relaxed);
+    on
+}
+/// Mirror of `mag_enabled()` for the hot paths (set when a mount is created, before any request runs).
+static MAG_ON: atomic::AtomicBool = atomic::AtomicBool::new(false);
+/// Does this run have magazine work? One relaxed load when the knob is off.
+#[inline(always)]
+fn mag_hot(ms: &MountState) -> bool {
+    MAG_ON.load(atomic::Ordering::Relaxed) && (ms.mag_claim.slot != 0 || ms.mag_want)
+}
 
 /// A magazine slot the current run's open took: applied by `mag_post` only if the run is kept.
 #[derive(Clone, Copy)]
@@ -2976,6 +2989,8 @@ fn mag_peek(ms: &MountState) -> Option<usize> {
 }
 
 /// The run was kept (under F2FS_MOUNTS): apply its magazine claim, then refill when it asked.
+#[cold]
+#[inline(never)]
 fn mag_post(ms: &mut MountState) {
     let c = core::mem::replace(&mut ms.mag_claim, MagClaim::NONE);
     if c.slot != 0 { mag_take_claim(ms, c); }
@@ -2989,6 +3004,8 @@ fn mag_drop(ms: &mut MountState) {
 }
 
 /// IN_MAG -> TRANSIT -> OWNED (or NONE when `convert`), and the slot's open-file view is published.
+#[cold]
+#[inline(never)]
 fn mag_take_claim(ms: &mut MountState, c: MagClaim) {
     let s = c.slot as usize - 1;
     let (Some(m), Some(sf)) = (orph_mount(ms.port), slot_fast(ms.port, s)) else { mag_bad(); return };
@@ -3017,6 +3034,8 @@ fn mag_take_claim(ms: &mut MountState, c: MagClaim) {
 
 /// Park free slots until the magazine is topped up. Only in a kept run, as the last thing it does; never grows the
 /// table and never exceeds `PARKED_MAX` parked slots in total.
+#[cold]
+#[inline(never)]
 fn mag_refill(ms: &mut MountState) {
     let Some(m) = orph_mount(ms.port) else { return };
     let mut want = {
@@ -8605,6 +8624,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).of_undo_n).write(0);
         core::ptr::addr_of_mut!((*p).mag_claim).write(MagClaim::NONE);
         core::ptr::addr_of_mut!((*p).mag_want).write(false);
+        let _ = mag_enabled();
         core::ptr::addr_of_mut!((*p).ino_mod).write(alloc::vec![0u64; INO_MOD_SLOTS]);
         core::ptr::addr_of_mut!((*p).mod_global).write(0);
         core::ptr::addr_of_mut!((*p).req_ino).write(0);
