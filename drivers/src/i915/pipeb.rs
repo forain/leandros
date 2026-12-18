@@ -365,6 +365,11 @@ fn sim_selftest_dp(ddi: u8) {
     for l in hw.trace() { ilog!("pipeb: trace {}", l); }
 }
 
+/// Lane count of the lit DP link on `ddi`, 0 when none is up.
+pub(super) fn dp_lit_lanes(ddi: u32) -> u32 {
+    EXT.lock().ports.get(ddi as usize - 1).and_then(|p| p.as_ref()).and_then(|p| p.dp.as_ref()).map_or(0, |d| d.link.lanes as u32)
+}
+
 /// From `extpipe::hpd_event` (the HPD thread): DP short pulses and long pulses
 /// check the lit port's link; BAD shows as `link-status`.
 fn hpd_hook(ddi: u32, long_pulse: bool, connected: bool) {

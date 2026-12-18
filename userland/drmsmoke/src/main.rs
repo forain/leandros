@@ -2715,6 +2715,23 @@ unsafe fn hotplug_sim() -> i32 {
     let ok = o.go(fd, MS) == 0;
     if !report(b"HP_ALL_OFF", ok && hs_proc_has(b"B off C off") && hs_proc_has(b"PW2 0 ")) { failures += 1; }
 
+    // lane hpddp: a DP-to-HDMI dongle keeps HPD high and only reports the monitor behind it with
+    // a short pulse (SINK_COUNT 1 -> 0 -> 1): each change is a full detect + uevent, and a branch
+    // device with no sink reads disconnected.
+    hp_drain(hp);
+    let plug = fake(2, 1) && hp_wait(hp);
+    let up = hs_conn(fd, 0x102).0 == 1;
+    hp_drain(hp);
+    let gone = fake(2, 3) && hp_wait(hp);
+    let gone_ok = hs_conn(fd, 0x102).0 == 2;
+    hp_drain(hp);
+    let back = fake(2, 3) && hp_wait(hp);
+    let back_ok = hs_conn(fd, 0x102).0 == 1;
+    if !report(b"HP_DONGLE_SINK_COUNT", plug && up && gone && gone_ok && back && back_ok) { failures += 1; }
+    hp_drain(hp);
+    let ok = fake(2, 0) && hp_wait(hp);
+    if !report(b"HP_DONGLE_UNPLUG", ok && hs_conn(fd, 0x102).0 == 2) { failures += 1; }
+
     print_dec(b"drmsmoke: failed=", failures as u64);
     puts(b"--- drmsmoke done ---\n\0".as_ptr());
     failures
