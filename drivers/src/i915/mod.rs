@@ -292,7 +292,9 @@ pub fn pm_suspend() -> Result<String, String> {
     kms::pm_plane_off().map(|s| match x { Some(x) => alloc::format!("{}; {}", x, s), None => s })
 }
 pub fn pm_resume() -> Result<String, String> {
-    let s = kms::pm_plane_on()?;
+    let s = kms::pm_plane_on();
+    outputs::resume();
+    let s = s?;
     Ok(match pipeb::pm_resume_pipes() { Some(x) => alloc::format!("{}; {}", s, x), None => s })
 }
 

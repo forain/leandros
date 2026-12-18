@@ -156,6 +156,11 @@ pub mod uapi {
 /// HPD uevent to userspace (evdev hotplug node).
 pub fn hotplug(minor: u8) { ::evdev_server::hp_drm_change(minor) }
 
+/// DRM connector-change uevent for card `minor`, `conn` = connector id (0 = unspecified). One entry point
+/// for every transport: today the `/dev/input/hotplug` record; the NETLINK_KOBJECT_UEVENT message joins
+/// here once the kernel uevent socket lands.
+pub fn drm_hotplug(minor: u8, _conn: u32) { hotplug(minor) }
+
 /// Pi 5 board services of the Wi-Fi chip (SDIO2 pin mux, WL_REG_ON, factory MAC). The module build
 /// answers the same functions through `kapi_pi5_pins` and `kapi_board_mac`.
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]

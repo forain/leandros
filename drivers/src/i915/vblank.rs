@@ -630,6 +630,16 @@ pub(super) fn hpd_irq_enable(m: &super::Mmio) -> Option<(u32, u32)> {
     Some((m.r(SDEIMR), m.r(SDEIER)))
 }
 
+/// Mask (`true`) or unmask the PCH hotplug IRQ of the DDIs in `ddis` (bit per DDI index, B = 1):
+/// a storming pin is masked and polled instead. No-op when the IRQ path is off.
+pub(super) fn hpd_irq_mask(ddis: u32, mask: bool) {
+    if !IRQ_ON.load(Ordering::Acquire) || KEXEC_OFF.load(Ordering::Acquire) { return; }
+    let m = kms::mmio();
+    if m.va == 0 { return; }
+    let bits = (ddis << 20) & SDE_HPD_BITS;
+    if mask { m.w(SDEIMR, m.r(SDEIMR) | bits); } else { m.w(SDEIIR, bits); m.w(SDEIMR, m.r(SDEIMR) & !bits); }
+}
+
 /// Set by [`kexec_irq_off`]: the ISR must not turn the master back on.
 static KEXEC_OFF: AtomicBool = AtomicBool::new(false);
 

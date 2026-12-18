@@ -823,7 +823,7 @@ pub(super) fn real_apply(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<()
         let Some((req, dp)) = real_req(&g, pipe, conn, &t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
         let r = match dp { Some(c) => x.enable_dp(&g, req, c), None => x.enable_hdmi(&g, req) };
         match r {
-            Ok(()) => { cur[pipe] = Some((conn, t.clock_khz, t.h[0], t.v[0])); ON_TOKEN[pipe].store(0, core::sync::atomic::Ordering::Release); }
+            Ok(()) => { super::outputs::note_modeset(conn); cur[pipe] = Some((conn, t.clock_khz, t.h[0], t.v[0])); ON_TOKEN[pipe].store(0, core::sync::atomic::Ordering::Release); }
             Err(e) => { ilog!("drm: extpipe: enable pipe {} failed: {:?}", pipe + 1, e); return Some(Err(crate::DriverError::Io)); }
         }
     }

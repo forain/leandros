@@ -4,6 +4,12 @@
 
 extern crate alloc;
 
+#[path = "../../src/kms_hpd.rs"]
+pub mod kms_hpd;
+
+#[cfg(test)]
+mod hpd_tests;
+
 #[path = "../../src/i915/hw.rs"]
 pub mod hw;
 
