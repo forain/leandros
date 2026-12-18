@@ -8522,10 +8522,21 @@ pub fn dev_mounted(dev_idx: usize) -> bool {
 /// Unmount the F2FS volume mounted at `mount_point`.
 /// Returns true on success, false if no volume was mounted at that point.
 pub fn unmount(mount_point: &str) -> bool {
-    let mut mounts = lock_mounts();
+    // The mount leaves the fscore registry before F2FS_MOUNTS is taken (see `fsimpl::unregister_early`). Once the lock
+    // is held the mount at the prefix must still be the one that was unregistered; if it changed meanwhile (another
+    // unmount, or an unmount + remount), the Serve we took belongs to a dead mount: shut it down outside the lock and retry.
+    let (mut mounts, early_sv) = loop {
+        let early_port = lock_mounts().iter().flatten().find(|m| m.mount_prefix == mount_point).map(|m| m.port);
+        let early_sv = early_port.and_then(fsimpl::unregister_early);
+        let g = lock_mounts();
+        let cur = g.iter().flatten().find(|m| m.mount_prefix == mount_point).map(|m| m.port);
+        if cur == early_port { break (g, early_sv); }
+        drop(g);
+        if let Some(sv) = early_sv { sv.shutdown(); }
+    };
     if let Some(slot_idx) = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point)) {
         if let Some(mut ms) = mounts[slot_idx].take() {
-            fsimpl::detach(ms.port);
+            fsimpl::detach(ms.port, early_sv);
             // Flush cache and checkpoint, marked as a clean unmount.
             // Orphans still held by a mapping go first (lane f2fsfu).
             if !ms.read_only {

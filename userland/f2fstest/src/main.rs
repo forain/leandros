@@ -25,6 +25,7 @@ mod orphanreuse;
 mod ostree;
 mod trunc;
 mod wberr;
+mod umdl;
 
 /// argv[i] as a byte slice (no NUL).
 unsafe fn arg(argv: *const *const u8, i: usize) -> &'static [u8] {
@@ -48,6 +49,11 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 return churn::churn(dir, factor.max(1));
             }
             b"verify" => return churn::verify(dir),
+            b"umspin" => {
+                let mut v = 30u64;
+                if argc >= 4 { v = 0; for &c in arg(argv, 3) { if c.is_ascii_digit() { v = v * 10 + (c - b'0') as u64; } } }
+                return umdl::umspin(dir, v);
+            }
             b"fsyncbench" => {
                 let n = if argc >= 4 {
                     arg(argv, 3).iter().fold(0u64, |a, &c| a * 10 + (c.wrapping_sub(b'0')) as u64)
