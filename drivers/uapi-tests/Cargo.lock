@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "boot"
+version = "0.0.0"
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -28,5 +32,6 @@ dependencies = [
 name = "uapi-tests"
 version = "0.1.0"
 dependencies = [
+ "boot",
  "spin",
 ]
