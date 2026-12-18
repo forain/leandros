@@ -164,6 +164,10 @@ impl fscore::synth::DirProvider for PidProv {
     }
     fn listing_key(&self) -> Option<u64> { Some(sched::task_gen() << 20) }
     fn fresh(&self, name: &[u8], _tok: u64, uid: u32, gid: u32) -> Option<bool> {
+        // A synthesized file: still the same task and the owner a fresh lookup would give (the dump owner changes with setuid / exec).
+        if let Some(_) = vfs_server::PROC_PID_SYNTH_FILES.iter().find(|f| **f == name) {
+            return Some(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref()).map_or(false, |t| sched::cred::proc_fresh(t, 0, uid, gid)));
+        }
         // The `task` directory of a process directory (the only directory child; token 0).
         if name != b"task" || self.tname.is_some() { return None; }
         Some(vfs_server::proc_family_fresh(&self.vname, None, 0, uid, gid))

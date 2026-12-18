@@ -190,6 +190,8 @@ struct Node {
     gid: Option<u32>,
     /// Revalidation stamp of a provider directory (see [`Stamp`]); set once, then only reset to 0 when the node changes.
     stamp: Option<&'static Stamp>,
+    /// Open handles on this node: a retired node with open handles stays until the last one is released.
+    opens: u32,
 }
 
 /// "This provider directory was found current" memo, read without any lock. `ino` never changes after the stamp is
@@ -209,7 +211,7 @@ fn empty_snap() -> Arc<Vec<u8>> {
     E.call_once(|| Arc::new(Vec::new())).clone()
 }
 
-struct Handle { snap: Arc<Vec<u8>>, have: bool, seen: u64, wr: bool, tok: u64 }
+struct Handle { snap: Arc<Vec<u8>>, have: bool, seen: u64, wr: bool, tok: u64, ino: u64 }
 
 /// Open handles: a slab (no allocation per open once warm). A handle number is `generation << 32 | slot + 1`, so a stale number
 /// never reaches a handle that reused its slot.
@@ -244,6 +246,11 @@ struct St {
     /// (parent, name) of removed nodes -> (inode number, generation): a re-added node keeps its number with a
     /// higher generation, so handles from before the removal stay ESTALE and a number is never given to another name.
     tombs: BTreeMap<(u64, Vec<u8>), (u64, u32)>,
+    /// Highest generation of any reaped provider node: a node interned afterwards starts above it, so a number that comes back
+    /// (a reused pid, an ino the provider wants again) never matches a handle or dentry of the reaped node.
+    gen_floor: u32,
+    /// Provider nodes interned since the last sweep for vanished ones.
+    dyn_new: u32,
 }
 
 pub struct Synth {
@@ -279,8 +286,8 @@ impl Synth {
                      copy_in: fn(*mut u8, *const u8, usize) -> usize) -> Arc<Synth> {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
-            kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None, stamp: None });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: BTreeMap::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC),
+            kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0 });
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: BTreeMap::new(), gen_floor: 0, dyn_new: 0 }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC),
             memo: MemoTab { slot: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; MEMO_SLOTS] }, memo_key: spin::Once::new(), waker: spin::Once::new() })
     }
 
@@ -343,7 +350,7 @@ impl Synth {
         }
         let (ino, gen) = Self::alloc_ino(&mut st, dir, name, want);
         let kids = if is_dir { Some(Kids::new()) } else { None };
-        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok: 0, dead: false, dynamic: false, kids, ver: 0, mode: None, uid: None, gid: None, stamp: None });
+        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok: 0, dead: false, dynamic: false, kids, ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0 });
         let k = st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap();
         let seq = k.next_seq; k.next_seq += 1;
         k.by_name.insert(name.to_vec(), ino);
@@ -488,7 +495,7 @@ impl Synth {
         let is_dir = matches!(spec.kind, Kind::Dir(_));
         if let Some(ino) = st.nodes.get(&dir).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(name)).copied() {
             let renewed = is_dir && st.nodes.get(&ino).map_or(false, |n| n.tok != tok && !n.dead);
-            if renewed { Self::retire_dyn(st, ino); }
+            if renewed { Self::retire_dyn(st, ino); Self::reap_dead(st, ino, false); }
             if let Some(k) = st.nodes.get_mut(&ino).and_then(|n| n.kids.as_mut()) { if renewed || !is_dir { k.listing = None; } }
             if let Some(n) = st.nodes.get_mut(&ino) {
                 let same = core::mem::discriminant(&n.spec.kind) == core::mem::discriminant(&spec.kind);
@@ -502,8 +509,10 @@ impl Synth {
             }
         }
         let (ino, gen) = Self::alloc_ino(st, dir, name, want);
+        let gen = gen.max(st.gen_floor + 1);
+        st.dyn_new += 1;
         st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok, dead: false, dynamic: true,
-            kids: if is_dir { Some(Kids::new()) } else { None }, ver: 0, mode: None, uid: None, gid: None, stamp: None });
+            kids: if is_dir { Some(Kids::new()) } else { None }, ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0 });
         st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap().dyn_ids.insert(name.to_vec(), ino);
         ino
     }
@@ -538,7 +547,8 @@ impl Synth {
                 if let Some(k) = key { self.publish_stamp(ino, k, otok, ouid, ogid); }
                 return Ok(true);
             } }
-            else if p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok { return Ok(false); }
+            else if p.fresh(&nb[..plain], otok, ouid, ogid) == Some(true) { return Ok(false); }
+            else if p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok && p.fresh(&nb[..plain], otok, ouid, ogid).is_none() { return Ok(false); }
             nb[..plain].to_vec()
         } else { name };
         match p.lookup(&name) {
@@ -546,6 +556,7 @@ impl Synth {
             None => {
                 let mut st = self.st.lock();
                 Self::retire_dyn(&mut st, ino);
+                Self::reap_dead(&mut st, ino, true);
                 Err(ESTALE)
             }
         }
@@ -574,6 +585,41 @@ impl Synth {
                 if let Some(k) = &n.kids { stack.extend(k.dyn_ids.values().copied()); }
             }
         }
+    }
+
+    /// Drop the retired nodes of the subtree at `ino` (itself too when `self_too`) that have no open handle. Inode numbers are
+    /// never handed out twice (see `gen_floor`), so a handle or dentry that still names a dropped node gets ESTALE.
+    /// Returns true when `ino` itself was dropped.
+    fn reap_dead(st: &mut St, ino: u64, self_too: bool) -> bool {
+        let kids: Vec<(Vec<u8>, u64)> = match st.nodes.get(&ino).and_then(|n| n.kids.as_ref()) {
+            Some(k) => k.dyn_ids.iter().map(|(a, b)| (a.clone(), *b)).collect(),
+            None => Vec::new(),
+        };
+        for (name, c) in kids {
+            if Self::reap_dead(st, c, true) {
+                if let Some(k) = st.nodes.get_mut(&ino).and_then(|n| n.kids.as_mut()) { if k.dyn_ids.get(&name) == Some(&c) { k.dyn_ids.remove(&name); } k.listing = None; }
+            }
+        }
+        if !self_too { return false; }
+        let Some(n) = st.nodes.get(&ino) else { return false };
+        if !n.dead || n.opens != 0 || !n.dynamic || n.kids.as_ref().map_or(false, |k| !k.dyn_ids.is_empty() || !k.by_name.is_empty()) { return false; }
+        stamp_reset(n);
+        let (parent, name, gen) = (n.parent, n.name.clone(), n.gen);
+        st.gen_floor = st.gen_floor.max(gen);
+        st.nodes.remove(&ino);
+        if let Some(k) = st.nodes.get_mut(&parent).and_then(|n| n.kids.as_mut()) { if k.dyn_ids.get(&name) == Some(&ino) { k.dyn_ids.remove(&name); } k.listing = None; }
+        true
+    }
+
+    /// Revalidate every provider directory (a vanished one is retired and, with no open handle, dropped with its subtree), so
+    /// processes nobody looks at again do not keep nodes. Runs after a batch of new provider nodes.
+    fn sweep(&self) {
+        let dirs: Vec<u64> = {
+            let mut st = self.st.lock();
+            st.dyn_new = 0;
+            st.nodes.iter().filter(|(_, n)| n.dynamic && !n.dead && matches!(n.spec.kind, Kind::Dir(_))).map(|(i, _)| *i).collect()
+        };
+        for ino in dirs { let _ = self.revalidate_ev(ino, true); }
     }
 
     fn snapshot(&self, ino: u64, cx: &Cx, tok: u64) -> R<(Vec<u8>, u64)> {
@@ -802,10 +848,21 @@ impl FileOps for Synth {
             if wr && store.is_none() { return Err(EACCES); }
         } else if wr { return Err(EACCES); }
         let seen = n.ver;
-        let fh = st.handles.insert(Handle { snap: empty_snap(), have: false, seen, wr, tok });
+        let fh = st.handles.insert(Handle { snap: empty_snap(), have: false, seen, wr, tok, ino: ino.0 });
+        if let Some(n) = st.nodes.get_mut(&ino.0) { n.opens += 1; }
+        let due = st.dyn_new >= 256;
+        drop(st);
+        if due { self.sweep(); }
         Ok((Fh(fh), OpenFlags(OpenFlags::DIRECT_IO)))
     }
-    fn release(&self, _ino: Ino, fh: Fh) { if fh.0 != 0 { self.st.lock().handles.remove(&fh.0); } }
+    fn release(&self, _ino: Ino, fh: Fh) {
+        if fh.0 == 0 { return; }
+        let mut st = self.st.lock();
+        let Some(ino) = st.handles.get(&fh.0).map(|h| h.ino) else { return };
+        st.handles.remove(&fh.0);
+        let gone = match st.nodes.get_mut(&ino) { Some(n) => { n.opens = n.opens.saturating_sub(1); n.opens == 0 && n.dead } None => false };
+        if gone { Self::reap_dead(&mut st, ino, true); }
+    }
     fn flush(&self, _ino: Ino, _fh: Fh) -> R<()> { Ok(()) }
     fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { Ok(()) }
     fn poll_info(&self, ino: Ino, fh: Fh) -> Option<(u32, u64)> {
