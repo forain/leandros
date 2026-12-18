@@ -73,7 +73,7 @@ pub struct CloneCursor {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CloneErr { Shape, Oom }
 
-pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> CloneCursor {
+pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> Option<CloneCursor> {
     let mut dst = AddressSpace::new(new_page_table_root);
     dst.heap_start = src.heap_start;
     dst.heap_end   = src.heap_end;
@@ -84,10 +84,12 @@ pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> CloneCu
     // 128 slots of 320 bytes (40 KiB) that a typical child never fills.
     let used = src.regions.iter().rposition(|r| r.is_some()).map_or(0, |i| i + 1);
     dst.regions = alloc::vec::Vec::new();
-    dst.regions.reserve_exact(used);
+    // Fallible: with a huge table (vm.max_map_count) this is one big contiguous
+    // block; fork fails with ENOMEM rather than panicking.
+    dst.regions.try_reserve_exact(used).ok()?;
     dst.regions.resize(used, None);
-    CloneCursor { dst, region: 0, page: 0, started: false, shared_pages: 0, copied_pinned: 0,
-                  private_rw_pages: 0, new_root: new_page_table_root, steps: 0 }
+    Some(CloneCursor { dst, region: 0, page: 0, started: false, shared_pages: 0, copied_pinned: 0,
+                  private_rw_pages: 0, new_root: new_page_table_root, steps: 0 })
 }
 
 /// Finish: flush the parent's TLB entries and publish the stats.
@@ -140,7 +142,7 @@ fn copy_if_pinned(phys: usize) -> Result<Option<usize>, ()> {
 }
 
 pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<AddressSpace> {
-    let mut c = clone_as_begin(src, new_page_table_root);
+    let mut c = clone_as_begin(src, new_page_table_root)?;
     loop {
         match clone_as_step(src, &mut c, usize::MAX) {
             Ok(true) => break,
@@ -174,7 +176,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             if src.regions[r].is_some() { if w != r { src.regions.swap(w, r); } w += 1; }
         }
         src.regions.truncate(w);
-        src.regions.shrink_to_fit();
+        // (no shrink_to_fit: a shrinking realloc can allocate and must not panic)
         c.dst.regions.truncate(w);
         c.dst.regions.resize(w, None);
     }

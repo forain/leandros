@@ -10,6 +10,7 @@ After the guest stops the host re-hashes every image: not one byte may have chan
 
 Usage: LEANDROS_RUN_ID=<lane> python3 xfsrotest.py [aarch64|x86_64]
 """
+import re
 import hashlib, os, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -109,6 +110,36 @@ def main():
         # lane filemap: cached-read numbers (informational, noisy host)
         rc, out = drv("run", "/bin/walktest xfsread", "300", timeout=400)
         print([l for l in out.splitlines() if "xfsread" in l][-1:] or out.strip()[-300:])
+        # lane lazyumount: umount -l (MNT_DETACH) of a busy Serve mount: plain umount is EBUSY, the lazy one drops the path and the
+        # /proc/mounts line at once, the open fd keeps reading, and the last close tears the mount down (the device can be mounted again).
+        lz = ("mkdir -p /mnt/lz /mnt/lz2; F=; for x in /dev/vd?; do head -c4 $x 2>/dev/null | grep -q XFSB || continue; D=$x; "
+              "mount -t xfs -o ro $D /mnt/lz || continue; for q in files/sparse files/frag; do [ -f /mnt/lz/$q ] && F=/mnt/lz/$q && break; done; "
+              "[ -n \"$F\" ] && break; umount /mnt/lz; done; echo DEV=$D F=$F; echo M_RC=$([ -n \"$F\" ] && echo 0 || echo 1); "
+              "/bin/fsmodhold fd $F > /tmp/lzhold 2>&1 & HK=$!; sleep 2; cat /tmp/lzhold; "
+              "umount /mnt/lz; echo PU_RC=$?; grep -c ' /mnt/lz ' /proc/mounts; "
+              "/bin/fsmodhold umountl /mnt/lz; echo UL_RC=$?; grep -c ' /mnt/lz ' /proc/mounts; ls /mnt/lz | wc -l; "
+              "kill -USR1 $HK; sleep 2; cat /tmp/lzhold; "
+              "mount -t xfs -o ro $D /mnt/lz2 2>/dev/null; echo BUSYDEV_RC=$?; "
+              "kill $HK; sleep 2; mkdir -p /mnt/lz2; mount -t xfs -o ro $D /mnt/lz2; echo REMNT_RC=$?; ls /mnt/lz2 | wc -l; umount /mnt/lz2; echo LZ_END")
+        rc, out = drv("run", lz, "300", timeout=400)
+        out = "\n".join(l for l in out.replace("\r", "").splitlines() if not re.match(r"^\[\s*\d+\.\d+\]", l))
+        print(out[-1500:])
+        good = bool(re.search(r"M_RC=0", out) and "READY" in out and re.search(r"PU_RC=[1-9]", out) and re.search(r"PU_RC=\d+\s*\n1\s*\n", out)
+                and re.search(r"UL_RC=0\s*\n0\s*\n0\s*\n", out) and "READ n=64 errno=0" in out and re.search(r"REMNT_RC=0", out))
+        print(f"{'PASS' if good else 'FAIL'} xfsro lazy umount (EBUSY, detach, fd reads, teardown at last close)")
+        allpass &= good
+        # explicit close(2) of the last fd (direct mode): the reaper runs without any other fs activity.
+        fc = ("mkdir -p /mnt/lz /mnt/lz2; F=; for x in /dev/vd?; do head -c4 $x 2>/dev/null | grep -q XFSB || continue; D=$x; "
+              "mount -t xfs -o ro $D /mnt/lz || continue; for q in files/sparse files/frag; do [ -f /mnt/lz/$q ] && F=/mnt/lz/$q && break; done; "
+              "[ -n \"$F\" ] && break; umount /mnt/lz; done; echo M_RC=$([ -n \"$F\" ] && echo 0 || echo 1); "
+              "/bin/fsmodhold fdclose $F > /tmp/fchold 2>&1 & HK=$!; sleep 2; /bin/fsmodhold umountl /mnt/lz; echo UL_RC=$?; "
+              "kill -USR1 $HK; sleep 2; cat /tmp/fchold; mount -t xfs -o ro $D /mnt/lz2; echo FCREMNT_RC=$?; umount /mnt/lz2; kill $HK; echo FC_END")
+        rc, out = drv("run", fc, "300", timeout=400)
+        out = "\n".join(l for l in out.replace("\r", "").splitlines() if not re.match(r"^\[\s*\d+\.\d+\]", l))
+        print(out[-600:])
+        good = bool(re.search(r"M_RC=0", out) and re.search(r"UL_RC=0", out) and "CLOSED rc=0" in out and re.search(r"FCREMNT_RC=0", out))
+        print(f"{'PASS' if good else 'FAIL'} xfsro lazy umount reaped by close(2) alone")
+        allpass &= good
         # ... the same matrix on the f2fs root (legacy server), created at run time
         rc, out = drv("run", "mkdir -p /var/walkfix && /bin/walktest create /var/walkfix /var/walkfix && /bin/walktest check /var/walkfix rw subdir f2fs", "600", timeout=700)
         print(out.strip()[-3500:])

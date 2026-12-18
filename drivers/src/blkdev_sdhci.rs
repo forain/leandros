@@ -6,7 +6,7 @@
 //! the fixed virtio-style naming the SD driver already mirrors (the card is
 //! index 1, i.e. `vdb` — see `sdhci::init`).
 
-pub use crate::sdhci::{device_count, flush, has_f2fs, info, init, read_only};
+pub use crate::sdhci::{device_count, has_f2fs, info, init, read_only};
 
 const SD_BLOCK: usize = 4096;
 /// SD I/O lights the Pi 5 ACT LED (DTB `led-act` trigger `mmc0`).
@@ -19,22 +19,26 @@ fn act() {
 /// `blkdev` (counted on success, 512-byte sectors).
 static IO_STATS: crate::iostats::IoStats<8> = crate::iostats::IoStats::new();
 #[inline]
-fn counted(dev_idx: usize, write: bool, bytes: usize, ok: bool) -> bool {
-    if ok { IO_STATS.account(dev_idx, write, bytes); }
-    ok
+fn counted(dev_idx: usize, write: bool, bytes: usize, f: impl FnOnce() -> bool) -> bool {
+    let k = if write { crate::iostats::Kind::Write } else { crate::iostats::Kind::Read };
+    IO_STATS.timed(dev_idx, k, bytes, f)
+}
+/// Commit the card's write cache, counted as a flush.
+pub fn flush(dev_idx: usize) -> bool {
+    IO_STATS.timed(dev_idx, crate::iostats::Kind::Flush, 0, || crate::sdhci::flush(dev_idx))
 }
 pub fn read_block(dev_idx: usize, blk: u64, buf: &mut [u8; SD_BLOCK]) -> bool {
     act();
-    counted(dev_idx, false, SD_BLOCK, crate::sdhci::read_block(dev_idx, blk, buf))
+    counted(dev_idx, false, SD_BLOCK, || crate::sdhci::read_block(dev_idx, blk, buf))
 }
 pub fn read_blocks(dev_idx: usize, blk: u64, buf: &mut [u8]) -> bool {
     act();
     let n = buf.len();
-    counted(dev_idx, false, n, crate::sdhci::read_blocks(dev_idx, blk, buf))
+    counted(dev_idx, false, n, || crate::sdhci::read_blocks(dev_idx, blk, buf))
 }
 pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; SD_BLOCK]) -> bool {
     act();
-    counted(dev_idx, true, SD_BLOCK, crate::sdhci::write_block(dev_idx, blk, buf))
+    counted(dev_idx, true, SD_BLOCK, || crate::sdhci::write_block(dev_idx, blk, buf))
 }
 pub use crate::blockdev::{
     is_f2fs_block0, parse_root_arg, BlkBuf, BlkErr, BlkReq, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
@@ -172,7 +176,7 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
     const BS: usize = 4096;
     if buf.is_empty() || buf.len() % BS != 0 { return false; }
     act();
-    counted(dev_idx, true, buf.len(), crate::sdhci::write_blocks(dev_idx, blk, buf))
+    counted(dev_idx, true, buf.len(), || crate::sdhci::write_blocks(dev_idx, blk, buf))
 }
 
 /// Nothing is ever unplugged on this build (see `remove_disk`).
@@ -246,8 +250,8 @@ pub fn part_del(_disk: usize, _pno: u32) -> bool { false }
 pub fn rescan(_idx: usize) -> Result<(), BlkErr> { Err(BlkErr::Unsupported) }
 pub fn part_indices(_disk: usize) -> alloc::vec::Vec<usize> { alloc::vec::Vec::new() }
 
-/// `[read ios, read sectors, write ios, write sectors]` of device `dev_idx`.
-pub fn io_stats(dev_idx: usize) -> [u64; 4] { IO_STATS.get(dev_idx) }
+/// See [`crate::iostats::NSTAT`] for the layout; device `dev_idx`.
+pub fn io_stats(dev_idx: usize) -> [u64; crate::iostats::NSTAT] { IO_STATS.get(dev_idx) }
 
 /// Outcome of [`rw_pages`] (mirrors `blkdev::ZcRes`; the SD path has no zero-copy transfer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

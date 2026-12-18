@@ -91,13 +91,18 @@ static COUNT: AtomicUsize = AtomicUsize::new(0);
 /// write ios, write sectors], sectors in 512-byte units. Counted on success.
 static IO_STATS: crate::iostats::IoStats<MAX_ENTRIES> = crate::iostats::IoStats::new();
 
-fn io_account(dev_idx: usize, write: bool, bytes: usize) { IO_STATS.account(dev_idx, write, bytes); }
+/// Run one device request under the entry's `/proc/diskstats` accounting.
+#[inline]
+fn timed(dev_idx: usize, write: bool, bytes: usize, f: impl FnOnce() -> bool) -> bool {
+    let k = if write { crate::iostats::Kind::Write } else { crate::iostats::Kind::Read };
+    IO_STATS.timed(dev_idx, k, bytes, f)
+}
 
 /// Writes of entry `dev_idx` absorbed into another request by [`Batch`].
 pub fn io_write_merges(dev_idx: usize) -> u64 { IO_STATS.merges(dev_idx) }
 
-/// `[read ios, read sectors, write ios, write sectors]` of entry `dev_idx`.
-pub fn io_stats(dev_idx: usize) -> [u64; 4] { IO_STATS.get(dev_idx) }
+/// See [`crate::iostats::NSTAT`] for the layout; entry `dev_idx`.
+pub fn io_stats(dev_idx: usize) -> [u64; crate::iostats::NSTAT] { IO_STATS.get(dev_idx) }
 /// Serializes whole registrations (a disk plus its partition scan). `REG`
 /// alone only makes each `push` atomic: two disks registering at once (an
 /// NVMe namespace and a USB stick, each from its own probe thread) used to
@@ -485,8 +490,7 @@ pub fn read_blocks(dev_idx: usize, blk: u64, buf: &mut [u8]) -> bool {
     sched::note_block_read();
     match locate(&e, blk, buf.len()) {
         Some(lba) => {
-            let ok = e.dev.read_sectors(lba, buf).is_ok();
-            if ok { io_account(dev_idx, false, buf.len()); }
+            let ok = timed(dev_idx, false, buf.len(), || e.dev.read_sectors(lba, buf).is_ok());
             ok
         }
         None => false,
@@ -619,8 +623,7 @@ pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; BLOCK]) -> bool {
     if entry_ro(dev_idx, &e) { return false; }
     match locate(&e, blk, BLOCK) {
         Some(lba) => {
-            let ok = e.dev.write_sectors(lba, buf).is_ok();
-            if ok { io_account(dev_idx, true, buf.len()); }
+            let ok = timed(dev_idx, true, buf.len(), || e.dev.write_sectors(lba, buf).is_ok());
             ok
         }
         None => false,
@@ -638,8 +641,7 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
     if entry_ro(dev_idx, &e) { return false; }
     match locate(&e, blk, buf.len()) {
         Some(lba) => {
-            let ok = e.dev.write_sectors(lba, buf).is_ok();
-            if ok { io_account(dev_idx, true, buf.len()); }
+            let ok = timed(dev_idx, true, buf.len(), || e.dev.write_sectors(lba, buf).is_ok());
             ok
         }
         None => false,
@@ -658,9 +660,14 @@ pub fn rw_pages(dev_idx: usize, write: bool, blk: u64, pages: &[u64]) -> ZcRes {
     let Some(lba) = locate(&e, blk, len) else { return ZcRes::Failed };
     if !write { sched::note_block_read(); }
     let epoch = e.dev.dma_epoch();
-    match e.dev.rw_pages(write, lba, pages) {
+    let k = if write { crate::iostats::Kind::Write } else { crate::iostats::Kind::Read };
+    let t0 = IO_STATS.begin(dev_idx);
+    let r = e.dev.rw_pages(write, lba, pages);
+    // NoZc: nothing was submitted, so it is not a request.
+    IO_STATS.end(dev_idx, k, len, t0, matches!(r, Some(Ok(()))));
+    match r {
         None => ZcRes::NoZc,
-        Some(Ok(())) => { io_account(dev_idx, write, len); ZcRes::Done }
+        Some(Ok(())) => ZcRes::Done,
         Some(Err(BlkErr::Hung)) => ZcRes::Hung(epoch),
         Some(Err(_)) => ZcRes::Failed,
     }
@@ -693,8 +700,7 @@ pub fn write_blocks_flags(dev_idx: usize, blk: u64, buf: &[u8], flags: u32) -> b
     if entry_ro(dev_idx, &e) { return false; }
     match locate(&e, blk, buf.len()) {
         Some(lba) => {
-            let ok = e.dev.write_sectors_flags(lba, buf, flags).is_ok();
-            if ok { io_account(dev_idx, true, buf.len()); }
+            let ok = timed(dev_idx, true, buf.len(), || e.dev.write_sectors_flags(lba, buf, flags).is_ok());
             ok
         }
         None => false,
@@ -751,8 +757,12 @@ impl<'a> Batch<'a> {
         let (n, b, m) = (c.ios - self.accounted.ios, c.bytes - self.accounted.bytes, c.merges - self.accounted.merges);
         if n != 0 {
             // One request = one io; sectors counted in total.
-            IO_STATS.account(self.idx, true, b as usize);
-            if n > 1 { for _ in 1..n { IO_STATS.account(self.idx, true, 0); } }
+            // One io per request, the bytes summed into the first (the batch is timed as a whole by
+            // the caller; per-request latency is not tracked here).
+            let k = crate::iostats::Kind::Write;
+            let t = IO_STATS.begin(self.idx);
+            IO_STATS.end(self.idx, k, b as usize, t, true);
+            for _ in 1..n { let t = IO_STATS.begin(self.idx); IO_STATS.end(self.idx, k, 0, t, true); }
         }
         if m != 0 { IO_STATS.account_merges(self.idx, m); }
         self.accounted = c;
@@ -791,7 +801,10 @@ impl Drop for Batch<'_> {
 /// completed before this call is durable when it returns true.
 pub fn flush(dev_idx: usize) -> bool {
     let _io = io_enter();
-    get(dev_idx).map_or(false, |e| e.dev.flush().is_ok())
+    match get(dev_idx) {
+        Some(e) => IO_STATS.timed(dev_idx, crate::iostats::Kind::Flush, 0, || e.dev.flush().is_ok()),
+        None => false,
+    }
 }
 
 /// True if entry `dev_idx` starts with an XFS superblock (magic "XFSB", big endian 0x58465342).
@@ -942,8 +955,7 @@ pub fn raw_read(idx: usize, byte_off: u64, buf: &mut [u8]) -> bool {
     sched::note_block_read();
     match raw_locate(&e, byte_off, buf.len()) {
         Some(lba) => {
-            let ok = e.dev.read_sectors(lba, buf).is_ok();
-            if ok { io_account(idx, false, buf.len()); }
+            let ok = timed(idx, false, buf.len(), || e.dev.read_sectors(lba, buf).is_ok());
             ok
         }
         None => false,
@@ -962,11 +974,17 @@ pub fn raw_read_batch(idx: usize, reqs: &mut [(u64, &mut [u8])]) -> bool {
             None => return false,
         }
     }
+    let t0 = IO_STATS.begin(idx);
     let res = e.dev.submit_batch(&mut b);
     let mut all = true;
-    for (r, (_, buf)) in res.iter().zip(reqs.iter()) {
-        if r.is_ok() { io_account(idx, false, buf.len()); } else { all = false; }
+    for (i, (r, (_, buf))) in res.iter().zip(reqs.iter()).enumerate() {
+        // The batch is in flight as a whole: the first completion closes the
+        // begin, the rest are begun and ended in place (zero-width).
+        if i > 0 { IO_STATS.begin(idx); }
+        IO_STATS.end(idx, crate::iostats::Kind::Read, buf.len(), t0, r.is_ok());
+        if !r.is_ok() { all = false; }
     }
+    if res.is_empty() { IO_STATS.end(idx, crate::iostats::Kind::Read, 0, t0, false); }
     all && res.len() == reqs.len()
 }
 
@@ -986,9 +1004,9 @@ pub fn raw_write(idx: usize, byte_off: u64, buf: &[u8], panic_path: bool) -> boo
     if !panic_path && fence_hits(idx, byte_off, buf.len()) { return false; }
     match raw_locate(&e, byte_off, buf.len()) {
         Some(lba) => {
-            let ok = if panic_path { e.dev.try_write_sectors(lba, buf).is_ok() } else { e.dev.write_sectors(lba, buf).is_ok() };
-            if ok && !panic_path { io_account(idx, true, buf.len()); }
-            ok
+            // The panic path skips the accounting (no clock or atomics while dying).
+            if panic_path { e.dev.try_write_sectors(lba, buf).is_ok() }
+            else { timed(idx, true, buf.len(), || e.dev.write_sectors(lba, buf).is_ok()) }
         }
         None => false,
     }

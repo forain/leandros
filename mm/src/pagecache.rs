@@ -427,22 +427,22 @@ pub fn drop_range(lo: u64, hi: u64) {
 /// discard what they read.
 pub fn drop_file(key: u64) {
     if key == 0 { return; }
-    let gone = {
+    // No allocation proportional to the file size here: the owned page map is taken under the
+    // lock and walked after it is released.
+    let pages = {
         let mut c = cache_lock();
         match c.files.remove(&key) {
             Some(mut fe) => {
                 let pages = core::mem::take(&mut fe.pages);
-                let mut v: Vec<usize> = Vec::new();
-                for (_, p) in pages.iter() {
-                    note_gone(p, &mut fe);
-                    if p.state == ST_UPTODATE && p.phys != 0 { v.push(p.phys); }
-                }
-                v
+                for (_, p) in pages.iter() { note_gone(p, &mut fe); }
+                pages
             }
             None => return,
         }
     };
-    for phys in gone { crate::pageref::unref_or_free(phys, 0); }
+    for (_, p) in pages.iter() {
+        if p.state == ST_UPTODATE && p.phys != 0 { crate::pageref::unref_or_free(p.phys, 0); }
+    }
 }
 
 /// A mapping registry entry for `key` was created.

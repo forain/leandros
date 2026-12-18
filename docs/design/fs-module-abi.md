@@ -137,11 +137,9 @@ kernel feature `drv-xfs-fs` out (so no xfs code is linked), sets `mod-xfs-fs` an
 - ABI: v1 is enough. xfs is read-only by construction (the server answers EROFS to every mutation and the kernel raises the block
   write fence for `RDONLY_ONLY` types), so no mutation slot and no block-device claim (`kapi_bdev_claim`, `RegKind::BDEV`)
   was needed and none was added; the first read-write module (f2fs) adds them as appended slots.
-- Differences from `=y`: the `xfs.mountro=`, `xfs.dirty=` and `xfs.cache_mb=` kernel command-line knobs do not reach the module
-  (defaults: recover a dirty log in memory, 8 MiB metadata cache; `-o norecovery` still works), and the legacy `fscore.fs=` path
-  does not exist.
-- Unmount semantics are the kernel's, not the module's: a host-namespace `umount(2)` of a Serve mount tears it down even with open
-  files or mappings (same as `=y`); the holders then see errors (EIO / SIGBUS), never a crash, and the module can be removed.
+- Differences from `=y`: the legacy `fscore.fs=` path does not exist (the `xfs.mountro=`, `xfs.dirty=` and `xfs.cache_mb=` knobs are read from the kernel command line at `get_tree`, as for `=y`).
+- Unmount semantics are the kernel's, not the module's (`fstype::umount_serve`): a plain host-namespace `umount(2)` of a busy Serve mount (open file, mapping, a task's cwd inside) is EBUSY; MNT_DETACH removes the mount from the path tree and `/proc/mounts` at once and keeps the server, block fence and the type (module) pin until the last open file closes, then tears it down (`reap_detached`); so rmmod is EBUSY until then.
+  Known gap (differs from Linux): a task whose only reference is its cwd does not keep a lazily detached mount alive; the mount is torn down once the last open file or mapping is gone, and that cwd then sees errors. Plain umount still returns EBUSY for a cwd inside (host namespace tasks only; other mount namespaces are not compared).
 - Test: suite `fsmod` (`host:fsmodtest.py`): private `XFS_FS=m` variant; autoload, rw refused, rmmod EBUSY while mounted and
   with an fd / mapping held, unmount under the holders and touch before and after rmmod, reload x3 with tree hash, 200x
   mount/umount memory check, 50x load/rmmod memory check, 200x mount/umount against a concurrent rmmod loop (twice), blacklist,
@@ -250,3 +248,17 @@ adapter, and pins the layer ports. For `=m` it then **stages** the resolved laye
 superblock count, like xfs/fuse). Suite `ovlmod` (`ovlmodtest.py`, private `OVERLAY_FS=m` kernel): no overlay at boot, autoload on mount,
 copy-up/create/whiteout through the module, EBUSY while mounted, whole `/bin/ovltest`, reload x3, 100x mount/umount against an rmmod loop,
 `modules.blacklist=overlay`. Farm: `RG_KCFG=ovlmod regress3.sh <ref> x86_64 --suite ovlmod --suite ovl`.
+
+**mmap redirects to the real layer; rmmod with live redirected mappings works (lane ovlmmap3, ABI v5).** `KFsOps` gained the slot
+`map_target(sb, ino, fh, shared, *KRealTarget) -> 0 (out set) | 1 (none) | -errno` (add-only; a v4 module has no slot and the adapter answers
+`Ok(None)`, so a shared map stays ENODEV). `KRealTarget {size, kind = KRT_INO, port, sb, ino}` names the real inode; `fscore::stack::RealTarget::Ino`
+carries the superblock id too. `KLayer` gained `real(ctx, ino, fh, *KRealTarget) -> 0 | 1`, the kernel `Layer.real` closure behind a callback (None for
+FUSE layers). Size handshake: the module sets `KLayer.size` / `KOvlStage.size` to its own struct size before `kapi_ovl_stage_layer` / `_info`; the
+kernel writes only `min(that, its size)` bytes (0 = the v4 length, up to `real`), and the module reads `real` only when the returned `size` covers it.
+The module's `OvlFs::map_target` picks the top layer file, its `real` closure asks the kernel, and `Serve::map_target` returns the target; the
+overlay's own cached pages are dropped at Serve level (the module adapter has no `invalidate` slot). The mapping is registered under the REAL
+`(port, sb, ino)` and pinned on the real fs, so it holds no reference to the overlay module: `umount` of the overlay and `rmmod overlay` succeed
+while a redirected mapping lives (ovlmodtest `maphold`). Residual, as `=y`: after the overlay umount the layer ports are unpinned, so a later umount
+of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers) keep the overlay key and hold the overlay `Serve`, so rmmod stays EBUSY for them.
+
+**Mapping fault read (lane fusemmap2, same ABI v5).** `read_fault(sb, ino, fh, off, dst, len, cx)` is appended after `map_target` and is `FileOps::read_fault`: the read a mapping's page fault issues. A file system whose plain `read_file` bypasses the page cache (FUSE DIRECT_IO) must fill the cache here, or a shared mapping never gets its frame. An empty slot (older module) falls back to `read_file` in the adapter.

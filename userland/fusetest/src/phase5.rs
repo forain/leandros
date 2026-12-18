@@ -12,7 +12,7 @@ use leandros_libc::syscall::syscall3;
 
 const M5: &[u8] = b"/tmp/fusemnt5";
 const SZ5: usize = 16384;
-const N_MM: u64 = 2; const N_KEEP: u64 = 3; const N_DIO: u64 = 4; const N_PEEK: u64 = 5; const N_CTL5: u64 = 6; const N_PEEKK: u64 = 7;
+const N_MM: u64 = 2; const N_KEEP: u64 = 3; const N_DIO: u64 = 4; const N_PEEK: u64 = 5; const N_CTL5: u64 = 6; const N_PEEKK: u64 = 7; const N_PEEKD: u64 = 8;
 
 static mut BUF5: [[u8; SZ5]; 3] = [[0; SZ5]; 3];
 static mut SIZE5: [usize; 3] = [SZ5; 3];
@@ -20,10 +20,10 @@ static mut SIZE5: [usize; 3] = [SZ5; 3];
 fn pat5(i: usize, which: usize) -> u8 { (((i * 5 + 3) & 0xff) as u8) ^ (which as u8 * 0x11) }
 
 fn size5(n: u64) -> u64 {
-    unsafe { match n { 1 => 4096, N_MM => SIZE5[0] as u64, N_KEEP => SIZE5[1] as u64, N_DIO => SIZE5[2] as u64, N_PEEK => SIZE5[0] as u64, N_PEEKK => SIZE5[1] as u64, _ => 0 } }
+    unsafe { match n { 1 => 4096, N_MM => SIZE5[0] as u64, N_KEEP => SIZE5[1] as u64, N_DIO => SIZE5[2] as u64, N_PEEK => SIZE5[0] as u64, N_PEEKK => SIZE5[1] as u64, N_PEEKD => SIZE5[2] as u64, _ => 0 } }
 }
 fn node5(name: &[u8]) -> u64 {
-    match name { b"mm" => N_MM, b"keep" => N_KEEP, b"dio" => N_DIO, b"peek" => N_PEEK, b"ctl" => N_CTL5, b"peekk" => N_PEEKK, _ => 0 }
+    match name { b"mm" => N_MM, b"keep" => N_KEEP, b"dio" => N_DIO, b"peek" => N_PEEK, b"ctl" => N_CTL5, b"peekk" => N_PEEKK, b"peekd" => N_PEEKD, _ => 0 }
 }
 fn mode5(n: u64) -> u32 { if n == 1 { 0o040755 } else { 0o100666 } }
 /// Attribute validity: the windows must always show the daemon's current size.
@@ -33,7 +33,7 @@ unsafe fn attr5(b: &mut [u8], n: u64) {
     p32(b, 60, mode5(n)); p32(b, 64, if n == 1 { 2 } else { 1 }); p32(b, 80, 4096);
 }
 unsafe fn buf_of(n: u64) -> Option<usize> {
-    match n { N_MM | N_PEEK => Some(0), N_KEEP | N_PEEKK => Some(1), N_DIO => Some(2), _ => None }
+    match n { N_MM | N_PEEK => Some(0), N_KEEP | N_PEEKK => Some(1), N_DIO | N_PEEKD => Some(2), _ => None }
 }
 unsafe fn notify5(fd: i32, code: i32, payload: &[u8]) {
     let mut m = [0u8; 64];
@@ -43,7 +43,7 @@ unsafe fn notify5(fd: i32, code: i32, payload: &[u8]) {
     write(fd, m.as_ptr(), n);
 }
 
-unsafe fn daemon5(fd: i32) -> ! {
+unsafe fn daemon5(fd: i32, allow_mmap: bool) -> ! {
     static mut REQ: [u8; 70000] = [0; 70000];
     static mut OUT: [u8; 70000] = [0; 70000];
     for w in 0..3 { for i in 0..SZ5 { BUF5[w][i] = pat5(i, w); } }
@@ -56,7 +56,7 @@ unsafe fn daemon5(fd: i32) -> ! {
         let out = &mut OUT;
         let mut err: i32 = 0; let mut blen = 0usize;
         match op {
-            26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 40); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 12, 0); p32(&mut out[16..], 20, 65536); blen = 64; }
+            26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 40); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 12, if allow_mmap { 1 << 30 } else { 0 }); p32(&mut out[16..], 20, 65536); if allow_mmap { p32(&mut out[16..], 32, 1 << 4); } blen = 64; }
             2 | 36 | 42 => continue,
             1 => {
                 let nm = &body[..body.len() - 1];
@@ -81,7 +81,7 @@ unsafe fn daemon5(fd: i32) -> ! {
             }
             14 => {
                 p64(&mut out[16..], 0, 50 + node);
-                p32(&mut out[16..], 8, match node { N_KEEP => 2, N_DIO | N_PEEK | N_PEEKK | N_CTL5 => 1, _ => 0 });
+                p32(&mut out[16..], 8, match node { N_KEEP => 2, N_DIO | N_PEEK | N_PEEKK | N_PEEKD | N_CTL5 => 1, _ => 0 });
                 blen = 16;
             }
             27 => { p64(&mut out[16..], 0, 1); blen = 16; }
@@ -158,7 +158,7 @@ pub unsafe fn phase5() {
     let mut mp = [0u8; 80]; mp[..M5.len()].copy_from_slice(M5);
     mkdir(mp.as_ptr(), 0o755);
     let dpid = fork();
-    if dpid == 0 { daemon5(fd); }
+    if dpid == 0 { daemon5(fd, false); }
     let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
     opts[3] = b'0' + (fd / 100 % 10) as u8; opts[4] = b'0' + (fd / 10 % 10) as u8; opts[5] = b'0' + (fd % 10) as u8;
     let r = mount(b"fuse5fs\0".as_ptr(), mp.as_ptr(), b"fuse.fuse5fs\0".as_ptr(), 2, opts.as_ptr());
@@ -340,9 +340,85 @@ pub unsafe fn phase5() {
         verdict(b"fuse5_notify_inval_replaces_mapped_page", ok);
     }
 
+    // msync(MS_ASYNC) starts write-back: the daemon sees the WRITE with no fsync/MS_SYNC
+    {
+        let f = open5(b"mm", O_RDWR);
+        let p = mmap(core::ptr::null_mut(), 4096, 3, 1, f, 0);
+        let mut ok = ok_map(p);
+        if ok {
+            let old = peek(b"peek", 100);
+            *p.add(100) = (old as u8) ^ 0x5a;
+            ok = old >= 0 && msync5(p, 4096, 1) == 0 && peek(b"peek", 100) == (old as u8 ^ 0x5a) as i32;
+            munmap(p, 4096);
+        }
+        close(f);
+        verdict(b"fuse5_msync_async_starts_writeback", ok);
+    }
+
     // every mapping gone: the mount can go (the handles the mappings kept are released)
     let mut um = -1;
     for _ in 0..40 { um = umount2(mp.as_ptr(), 0); if um == 0 { break; } usleep(100_000); }
     verdict(b"fuse5_umount_after_unmap", um == 0);
+    kill_child(dpid);
+}
+
+#[cfg(target_arch = "aarch64")] const SYS_GETPPID5: usize = 173;
+#[cfg(target_arch = "x86_64")]  const SYS_GETPPID5: usize = 110;
+
+/// A watchdog child: kills its parent after `secs` seconds, so a hang (a fault that never completes) fails fast
+/// instead of running into the harness timeout. Stop it with `kill_child`.
+unsafe fn watchdog5(secs: u32) -> i32 {
+    let w = fork();
+    if w == 0 {
+        for _ in 0..secs * 10 { usleep(100_000); }
+        let pp = syscall1(SYS_GETPPID5, 0);
+        syscall2(crate::SYS_KILL, pp as usize, 9);
+        exit(0);
+    }
+    w
+}
+
+/// A second mount whose daemon negotiates FUSE_DIRECT_IO_ALLOW_MMAP: a DIRECT_IO file may be shared-mapped.
+pub unsafe fn phase5_dio_mmap() {
+    let fd = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
+    if fd < 0 { verdict(b"fuse5_dio_open_dev", false); return; }
+    let mut mp = [0u8; 80]; mp[..M5.len()].copy_from_slice(M5);
+    let dpid = fork();
+    if dpid == 0 { daemon5(fd, true); }
+    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
+    opts[3] = b'0' + (fd / 100 % 10) as u8; opts[4] = b'0' + (fd / 10 % 10) as u8; opts[5] = b'0' + (fd % 10) as u8;
+    let r = mount(b"fuse5fs\0".as_ptr(), mp.as_ptr(), b"fuse.fuse5fs\0".as_ptr(), 2, opts.as_ptr());
+    close(fd);
+    verdict(b"fuse5_dio_mount", r == 0);
+    if r != 0 { kill_child(dpid); return; }
+    {
+        let wd = watchdog5(30);
+        let f = open5(b"dio", O_RDWR);
+        let p = mmap(core::ptr::null_mut(), 4096, 3, 1, f, 0);
+        let mut ok = ok_map(p) && pat_ok5(p, 0, 64, 2) && pat_ok5(p, 4000, 90, 2);
+        verdict(b"fuse5_dio_allow_mmap_shared_reads", ok);
+        if ok_map(p) {
+            let old = peek(b"peekd", 7);
+            *p.add(7) = (old as u8) ^ 0x33;
+            ok = old >= 0 && msync5(p, 4096, 4) == 0 && peek(b"peekd", 7) == (old as u8 ^ 0x33) as i32;
+            munmap(p, 4096);
+        } else { ok = false; }
+        verdict(b"fuse5_dio_allow_mmap_store_msync", ok);
+        // A store through a shared mapping, no msync: a direct pread of the same fd sees it.
+        let p = mmap(core::ptr::null_mut(), 4096, 3, 1, f, 0);
+        let mut ok2 = false;
+        if ok_map(p) {
+            let old = pread1(f, 11);
+            *p.add(11) = (old as u8) ^ 0x5a;
+            ok2 = old >= 0 && pread1(f, 11) == (old as u8 ^ 0x5a) as i32;
+            munmap(p, 4096);
+        }
+        verdict(b"fuse5_dio_pread_sees_mmap_store", ok2);
+        close(f);
+        if wd > 0 { kill_child(wd); }
+    }
+    let mut um = -1;
+    for _ in 0..40 { um = umount2(mp.as_ptr(), 0); if um == 0 { break; } usleep(100_000); }
+    verdict(b"fuse5_dio_umount", um == 0);
     kill_child(dpid);
 }

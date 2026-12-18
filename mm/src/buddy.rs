@@ -217,6 +217,24 @@ pub fn alloc_user(order: usize) -> Option<usize> {
     alloc(order)
 }
 
+/// How many of `want` frames a user-driven bulk fill (page-cache run) may take
+/// without dipping into the reserve: `want` when `free >= reserve + want` (one
+/// load and compare), otherwise after one reclaim attempt whatever surplus
+/// remains, 0 (counted in `user_refused`) when there is none.
+/// Invariant: user-driven frame sources (anon/COW faults, page tables, page
+/// cache fills, tmpfs/memfd/shmem pages) never take free memory below
+/// `reserve_pages()`; only kernel-internal and exit paths may.
+pub fn user_budget(want: usize) -> usize {
+    let res = reserve_pages();
+    let free = free_pages();
+    if free >= res + want { return want; }
+    crate::pagecache::emergency_reclaim((res + want).min(4096));
+    let free = free_pages();
+    if free > res { return (free - res).min(want); }
+    USER_REFUSED.fetch_add(1, Ordering::Relaxed);
+    0
+}
+
 /// A free list for one order level.
 ///
 /// Doubly-linked: each free block stores its own `next` pointer at byte

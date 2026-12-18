@@ -39,6 +39,8 @@ $R run 'chmod 755 /tmp/espctl; head -c 300000 /dev/urandom > /tmp/k.bin; head -c
 G() { $R run "$1" 2>&1; }
 DEV=/dev/vd$(python3 -c "print(chr(97+$ORD))")
 echo "dev=$DEV"
+G "ls -l $DEV" | tee "$W/lsdev" | head -n 1
+grep -q "^brw-rw----" "$W/lsdev" && ok "$DEV node exists without mknod (0660)" || bad "$DEV node missing (hidden boot-FAT must still get a devtmpfs node)"
 G "/tmp/espctl pi status --dev $DEV" | tee "$W/status0" | head -n 6
 grep -q "not the boot-FAT" "$W/status0" && bad "node not seen as boot FAT"
 G "/tmp/espctl pi setup --dry-run --dev $DEV" | tail -n 2
