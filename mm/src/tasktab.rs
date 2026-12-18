@@ -50,6 +50,9 @@ static ELEM: [AtomicUsize; NARR] = [const { AtomicUsize::new(0) }; NARR];
 static GROW: Mutex<()> = Mutex::new(());
 static GROWS: AtomicUsize = AtomicUsize::new(0);
 static GROW_FAILS: AtomicUsize = AtomicUsize::new(0);
+/// Fault injection (cmdline `tasktab.failgrow=N`): the next N grow attempts
+/// fail on their second page allocation, so the rollback has pages to undo.
+pub static INJECT_FAIL: AtomicUsize = AtomicUsize::new(0);
 
 /// A per-slot array living in the window. `IDX` picks the sub-range, `N` is
 /// the bound an index must stay under (the old array length).
@@ -134,6 +137,7 @@ fn map_range(old: usize, new: usize) -> bool {
     let root = crate::paging::get_kernel_root();
     let flags = PageFlags::PRESENT | PageFlags::WRITABLE;
     let mut done: Vec<(usize, usize)> = Vec::new();
+    let mut nalloc = 0usize;
     for a in 0..NARR {
         let sz = ELEM[a].load(Acquire);
         if sz == 0 { continue; }
@@ -141,7 +145,10 @@ fn map_range(old: usize, new: usize) -> bool {
         let last = (new * sz + PAGE - 1) / PAGE;
         for pg in first..last {
             let va = BASE + a * STRIDE + pg * PAGE;
-            let ok = match crate::buddy::alloc(0) {
+            nalloc += 1;
+            let inject = old != 0 && nalloc == 2 && INJECT_FAIL.load(Relaxed) != 0
+                && INJECT_FAIL.fetch_sub(1, Relaxed) != 0;
+            let ok = match if inject { None } else { crate::buddy::alloc(0) } {
                 Some(phys) => {
                     if done.try_reserve(1).is_err() { crate::buddy::free(phys, 0); false }
                     else if unsafe { crate::paging::map_page(root, va, phys, flags) } {
@@ -153,13 +160,16 @@ fn map_range(old: usize, new: usize) -> bool {
                 None => false,
             };
             if !ok {
-                // T6: nothing was published; the pages are unreachable by any
-                // CPU, so no shootdown is needed.
-                for &(v, p) in &done {
+                // Nothing was published, but another CPU can still hold a stale
+                // TLB entry (a speculative walk, or a stray read through a
+                // task-table pointer): the frames must not be reused until
+                // every CPU has dropped the translation.
+                for &(v, _) in &done {
                     unsafe { crate::paging::unmap_page(root, v); }
                     crate::paging::tlb_flush_local_page(v);
-                    crate::buddy::free(p, 0);
                 }
+                crate::paging::tlb_shootdown_kernel();
+                for &(_, p) in &done { crate::buddy::free(p, 0); }
                 return false;
             }
         }

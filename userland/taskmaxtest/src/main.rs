@@ -281,7 +281,44 @@ fn fork_storm(threads: usize, iters: usize) -> usize {
     hs.into_iter().map(|h| h.join().unwrap_or(1)).sum()
 }
 
+fn inject_on() -> bool {
+    std::fs::read_to_string("/proc/cmdline").map_or(false, |c| c.contains("tasktab.failgrow="))
+}
+
+/// Fault injection (cmdline `tasktab.failgrow=N`): grows fail mid-way, the
+/// rollback runs, fork/clone return EAGAIN, and the table grows again.
+fn case_tasktab_inject() -> u32 {
+    if !inject_on() { return pass("tasktabinj", "skipped (no tasktab.failgrow knob)".into()); }
+    const N: usize = 1500;
+    let gate = Arc::new(std::sync::Mutex::new(false));
+    let cv = Arc::new(std::sync::Condvar::new());
+    let mut hs = Vec::with_capacity(N);
+    let mut eagain = 0usize;
+    let mut other = 0usize;
+    let mut tries = 0usize;
+    while hs.len() < N && tries < 4000 {
+        tries += 1;
+        let (g, c) = (gate.clone(), cv.clone());
+        match thread::Builder::new().stack_size(64 * 1024).spawn(move || {
+            let mut open = g.lock().unwrap();
+            while !*open { open = c.wait(open).unwrap(); }
+        }) {
+            Ok(h) => hs.push(h),
+            Err(e) => { if e.raw_os_error() == Some(11) { eagain += 1; } else { other += 1; break; } }
+        }
+    }
+    let n = hs.len();
+    let (cap1, g1, f1) = tasktab_stat().unwrap_or((0, 0, 0));
+    *gate.lock().unwrap() = true;
+    cv.notify_all();
+    let joined = hs.into_iter().filter_map(|h| h.join().ok()).count();
+    let bad = fork_storm(4, 200);
+    let m = format!("threads={n} eagain={eagain} other={other} cap={cap1} grows={g1} fails={f1} joined={joined} storm_bad={bad}");
+    if n == N && joined == n && eagain >= 1 && other == 0 && f1 >= 1 && g1 >= 1 && bad == 0 { pass("tasktabinj", m) } else { fail("tasktabinj", m) }
+}
+
 fn case_tasktab() -> u32 {
+    if inject_on() { return pass("tasktab", "skipped (fault injection on)".into()); }
     const N: usize = 1500;
     let Some((cap0, g0, _)) = tasktab_stat() else { return fail("tasktab", "no tasktab line in /proc/lockstat".into()) };
     let gate = Arc::new(std::sync::Mutex::new(false));
@@ -318,10 +355,10 @@ fn case_tasktab() -> u32 {
 
 fn main() {
     let want = std::env::args().nth(1);
-    let cases: [(&str, fn() -> u32); 8] = [
+    let cases: [(&str, fn() -> u32); 9] = [
         ("limits", case_limits), ("loops", case_loops), ("mounts", case_mounts), ("ptys", case_ptys),
         ("devpts", case_devpts), ("threads", case_threads), ("procs", case_procs),
-        ("tasktab", case_tasktab),
+        ("tasktab", case_tasktab), ("tasktabinj", case_tasktab_inject),
     ];
     let mut fails = 0;
     for (n, f) in cases {
