@@ -440,8 +440,8 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
     let m = mmio();
     let hpd = hpd_live(&m, p.ddi) && sim_kind_ok(c.is_dp, p.ddi);
     if c.hpd == hpd as u8 || PROBING.swap(true, Ordering::Acquire) { return Some(c.info); }
-    // A previous probe failed with HPD high: retry at most 5 times, 500 ms apart.
-    if c.hpd == u8::MAX && c.fail > 0 && (c.fail >= 5 || now_ns() < c.next_ns) {
+    // A previous probe failed with HPD high: retried by the i915-hpd thread with 100/200/400/800 ms backoff.
+    if c.hpd == u8::MAX && c.fail > 0 && (c.fail >= kms_hpd::PROBE_ATTEMPTS || now_ns() < c.next_ns) {
         PROBING.store(false, Ordering::Release);
         return Some(c.info);
     }
@@ -508,6 +508,15 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
             clean = false;
         }
     }
+    // Linux i915: HPD still high but the EDID/DDC read failed on a connected connector (a sink
+    // that is busy after our modeset): keep the previous state, report nothing, retry later.
+    let keep = kms_hpd::keep_previous(hpd, clean, c.info.connected, c.fail + 1);
+    if keep {
+        inf = c.info;
+        edid_hash = c.edid_hash;
+        dp_khz = c.dp_khz;
+        over = 0;
+    }
     {
         let mut l = CONNS.lock();
         if let Some(e) = l.get_mut(i) {
@@ -517,13 +526,13 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
             e.info = inf;
             e.dp_khz = dp_khz;
             e.edid_hash = edid_hash;
-            if clean || c.fail + 1 >= 5 {
+            if clean || c.fail + 1 >= kms_hpd::PROBE_ATTEMPTS {
                 e.hpd = hpd as u8;
                 e.fail = 0;
             } else {
                 e.hpd = u8::MAX; // re-probe on a later call
                 e.fail = c.fail + 1;
-                e.next_ns = now_ns() + 500_000_000;
+                e.next_ns = now_ns() + kms_hpd::edid_retry_delay_ms(c.fail + 1) * 1_000_000;
             }
         }
     }
@@ -532,7 +541,7 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
         if inf.connected { "connected" } else { "disconnected" }, inf.nmodes,
         if inf.nmodes > 0 { alloc::format!(", preferred {}x{}", inf.modes[0].h[0], inf.modes[0].v[0]) } else { alloc::string::String::new() },
         if over > 0 { alloc::format!("; {} over limit dropped", over) } else { alloc::string::String::new() },
-        if !clean && hpd { "; probe unclean, will retry" } else { "" });
+        if keep { "; EDID read failed with HPD high, kept previous state, will retry" } else if !clean && hpd { "; probe unclean" } else { "" });
     Some(inf)
 }
 
@@ -743,6 +752,38 @@ fn hpd_thread_start(m: &Mmio, fake: bool) {
     }
 }
 
+/// Connectors whose last probe was unclean with HPD high and whose backoff elapsed: re-probe them.
+/// Returns (DDI mask of the retried connectors, whether any changed) and the ms until the next due retry.
+fn retry_due() -> (u32, bool, Option<u64>) {
+    let now = now_ns();
+    let mut due = alloc::vec::Vec::new();
+    let mut next: Option<u64> = None;
+    {
+        let l = CONNS.lock();
+        let ports = PORTS.lock();
+        for (i, c) in l.iter().enumerate() {
+            if c.hpd != u8::MAX || c.fail == 0 || c.fail >= kms_hpd::PROBE_ATTEMPTS { continue; }
+            if c.next_ns <= now { if let Some(p) = ports.get(c.port) { due.push((i, p.ddi as u32)); } }
+            else { let w = (c.next_ns - now) / 1_000_000 + 1; next = Some(next.map_or(w, |n| n.min(w))); }
+        }
+    }
+    let (mut ddis, mut changed) = (0u32, false);
+    for (i, ddi) in due {
+        let before = CONNS.lock().get(i).map_or(0, |c| c.epoch);
+        HPD_REPROBES.fetch_add(1, Ordering::Relaxed);
+        reprobe(i);
+        let l = CONNS.lock();
+        if let Some(c) = l.get(i) {
+            if c.epoch != before { changed = true; ddis |= 1 << ddi; }
+            if c.hpd == u8::MAX && c.fail > 0 && c.fail < kms_hpd::PROBE_ATTEMPTS {
+                let w = c.next_ns.saturating_sub(now_ns()) / 1_000_000 + 1;
+                next = Some(next.map_or(w, |n| n.min(w)));
+            }
+        }
+    }
+    (ddis, changed, next)
+}
+
 /// Force a re-probe of every connector on the DDIs in `ddis` (bit per DDI index).
 /// Returns whether any connector's state, EDID or mode list changed.
 fn reprobe_ports(ddis: u32) -> bool {
@@ -831,8 +872,9 @@ fn hpd_thread(debounce_ms: u64) {
     });
     let mut last_live = live_bits(&m);
     let mut next_report = now_ns() + 300_000_000_000;
+    let mut retry_wait_ns = 2_000_000_000u64;
     while !crate::kenv::sched::kthread::should_stop() {
-        let woke = HPD_WAKE.down_timeout(2_000_000_000);
+        let woke = HPD_WAKE.down_timeout(retry_wait_ns.min(2_000_000_000));
         HPD_WAKES.fetch_add(1, Ordering::Relaxed);
         super::pipeb::watch_underruns();
         let pend = HPD_PENDING.swap(0, Ordering::AcqRel);
@@ -921,6 +963,17 @@ fn hpd_thread(debounce_ms: u64) {
                 ilog!("outputs: uevent drm change card0 (gen {})", g);
                 crate::kenv::drm_hotplug(0, 0);
             }
+        }
+        // EDID retries (100/200/400/800 ms) for connectors kept in their previous state.
+        let (rd, rchanged, rnext) = retry_due();
+        retry_wait_ns = rnext.map_or(2_000_000_000, |ms| ms.max(1) * 1_000_000);
+        if rchanged {
+            for ddi in 1..4u32 {
+                if rd & (1 << ddi) != 0 { super::extpipe::hpd_event(ddi, true, live_now & (1 << (20 + ddi)) != 0); }
+            }
+            let g = HPD_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+            ilog!("outputs: uevent drm change card0 (gen {}, EDID retry)", g);
+            crate::kenv::drm_hotplug(0, 0);
         }
         for ddi in 1..4u32 {
             if shorts & (1 << ddi) != 0 { super::extpipe::hpd_event(ddi, false, live_now & (1 << (20 + ddi)) != 0); }

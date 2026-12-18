@@ -111,3 +111,33 @@ fn flap_window_is_short_and_persisting_low_is_an_unplug() {
     // A monitor flap that returns high within the window is absorbed.
     assert_eq!(h.verdict(1, true, true, 4000 + ms, true), Verdict::Absorbed);
 }
+
+#[test]
+fn edid_retry_backoff_is_100_200_400_800() {
+    let d: Vec<u64> = (1..=4).map(edid_retry_delay_ms).collect();
+    assert_eq!(d, [100, 200, 400, 800]);
+    assert_eq!(edid_retry_delay_ms(9), 800);
+}
+
+#[test]
+fn failed_edid_with_hpd_high_keeps_previous_state_until_retries_run_out() {
+    for f in 1..PROBE_ATTEMPTS { assert!(keep_previous(true, false, true, f), "fail {f}"); }
+    // Last attempt fails too: believe it.
+    assert!(!keep_previous(true, false, true, PROBE_ATTEMPTS));
+    // Clean read, HPD low, or never connected: report normally.
+    assert!(!keep_previous(true, true, true, 1));
+    assert!(!keep_previous(false, false, true, 1));
+    assert!(!keep_previous(true, false, false, 1));
+}
+
+#[test]
+fn kept_state_raises_no_epoch_and_a_new_edid_or_hpd_low_does() {
+    let prev = ConnSig { connected: true, edid_hash: 0xabcd, nmodes: 12, dp_khz: 0 };
+    // Kept: the signature is the previous one, so no uevent.
+    assert!(!epoch_changed(&prev, &prev));
+    // Retry succeeds with the same EDID: still nothing to report.
+    assert!(!epoch_changed(&prev, &ConnSig { ..prev }));
+    // Different EDID, or HPD low (disconnected), is reported.
+    assert!(epoch_changed(&prev, &ConnSig { edid_hash: 0x1234, ..prev }));
+    assert!(epoch_changed(&prev, &ConnSig { connected: false, edid_hash: 0, nmodes: 0, dp_khz: 0 }));
+}

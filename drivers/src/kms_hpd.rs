@@ -166,6 +166,19 @@ pub struct ConnSig { pub connected: bool, pub edid_hash: u32, pub nmodes: u32, p
 
 pub fn epoch_changed(old: &ConnSig, new: &ConnSig) -> bool { old != new }
 
+/// Probe attempts per connector (the first plus four retries) before a failed EDID read is believed.
+pub const PROBE_ATTEMPTS: u8 = 5;
+
+/// Delay before the next EDID retry after `fails` consecutive unclean probes (1-based): 100/200/400/800 ms.
+pub fn edid_retry_delay_ms(fails: u8) -> u64 { 100u64 << (fails.clamp(1, 4) - 1) }
+
+/// Linux i915 behaviour: HPD still high but the EDID/DDC read failed, on a connector that was
+/// connected. Keep the previous state (no epoch change, no uevent) while retries remain.
+/// `fails` counts this failed probe too.
+pub fn keep_previous(hpd: bool, clean: bool, was_connected: bool, fails: u8) -> bool {
+    hpd && !clean && was_connected && fails < PROBE_ATTEMPTS
+}
+
 /// FNV-1a over the EDID bytes (0 for no EDID).
 pub fn fnv1a(data: &[u8]) -> u32 {
     if data.is_empty() { return 0; }
