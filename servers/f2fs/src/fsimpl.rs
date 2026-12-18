@@ -10,7 +10,7 @@ use super::*;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use fscore::{
-    sa, Attr, Cx, DirKind, DirSink, Entry, Errno, Fh, FsFeatures, FsInfo, Gen, Ino, NewNode, OpenFlags,
+    sa, Attr, PostAttrs, Cx, DirKind, DirSink, Entry, Errno, Fh, FsFeatures, FsInfo, Gen, Ino, NewNode, OpenFlags,
     RenameFlags, SetAttr, StatFs, WritePolicy, XattrNs, R, TTL_FOREVER,
 };
 
@@ -500,28 +500,38 @@ impl fscore::InodeOps for F2fsFs {
         Ok(())
     }
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
+        self.create_x(dir, name, n, mode, cx).map(|r| r.0)
+    }
+    fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
         let d = i32_of(dir)?;
         self.wr(cx.pid, |ms| {
             let ino = mk_node(ms, d, name, &n, mode)?;
-            entry_of(ms, ino)
+            let e = entry_of(ms, ino)?;
+            Ok((e, PostAttrs { dir: attr_of(ms, d).ok(), ..PostAttrs::NONE }))
         })
     }
     /// create + open under one mount-lock hold (O_CREAT opens).
     fn create_open(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
+        self.create_open_x(dir, name, mode, flags, cx).map(|(e, h, _)| (e, h))
+    }
+    fn create_open_x(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>, PostAttrs)> {
         let d = i32_of(dir)?;
         let fl = (flags & !(O_CREAT as u32 | O_EXCL as u32)) as u64;
         let pid = cx.pid;
-        let (e, slot) = self.wr(pid, |ms| {
+        let (e, slot, pa) = self.wr(pid, |ms| {
             let ino = mk_node(ms, d, name, &NewNode::Reg, mode)?;
             let e = entry_of(ms, ino)?;
             let slot = open_slot(ms, ino, fl)?;
-            Ok((e, slot))
+            Ok((e, slot, PostAttrs { dir: attr_of(ms, d).ok(), ..PostAttrs::NONE }))
         })?;
         let sample = maps_of(self.port).peek(e.ino).map_or(0, |m| m.err.sample());
         self.note_since(slot as u64, sample);
-        Ok((e, Some((Fh(slot as u64), OpenFlags(0)))))
+        Ok((e, Some((Fh(slot as u64), OpenFlags(0))), pa))
     }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
+        self.link_x(ino, dir, name, cx).map(|r| r.0)
+    }
+    fn link_x(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<(Entry, PostAttrs)> {
         let (s, d) = (i32_of(ino)?, i32_of(dir)?);
         self.wr(cx.pid, |ms| {
             if name.len() > NAME_MAX { return Err(X_ENAMETOOLONG); }
@@ -540,12 +550,20 @@ impl fscore::InodeOps for F2fsFs {
             nat_update(ms, s, addr);
             durable::ns_note(ms, s, false);
             namespace_changed(ms);
-            entry_of(ms, s)
+            let e = entry_of(ms, s)?;
+            Ok((e, PostAttrs { dir: attr_of(ms, d).ok(), ..PostAttrs::NONE }))
         })
     }
     fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()> {
         let d = i32_of(dir)?;
         self.wr(cx.pid, |ms| unlink_core(ms, d, name, rmdir))
+    }
+    fn unlink_x(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<PostAttrs> {
+        let d = i32_of(dir)?;
+        self.wr(cx.pid, |ms| {
+            unlink_core(ms, d, name, rmdir)?;
+            Ok(PostAttrs { dir: attr_of(ms, d).ok(), ..PostAttrs::NONE })
+        })
     }
     fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> {
         if f.0 & !RenameFlags::NOREPLACE != 0 { return Err(X_EINVAL); }
@@ -553,6 +571,15 @@ impl fscore::InodeOps for F2fsFs {
         self.wr(cx.pid, |ms| {
             if f.has(RenameFlags::NOREPLACE) && dir_lookup(ms, n, nn) != 0 { return Err(X_EEXIST); }
             rename_core(ms, o, on, n, nn)
+        })
+    }
+    fn rename_x(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<PostAttrs> {
+        if f.0 & !RenameFlags::NOREPLACE != 0 { return Err(X_EINVAL); }
+        let (o, n) = (i32_of(od)?, i32_of(nd)?);
+        self.wr(cx.pid, |ms| {
+            if f.has(RenameFlags::NOREPLACE) && dir_lookup(ms, n, nn) != 0 { return Err(X_EEXIST); }
+            rename_core(ms, o, on, n, nn)?;
+            Ok(PostAttrs { dir: attr_of(ms, o).ok(), dir2: if n != o { attr_of(ms, n).ok() } else { None }, victim: None })
         })
     }
     fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
