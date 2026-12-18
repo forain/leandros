@@ -6671,18 +6671,13 @@ impl ExecProbe {
     /// path's execute permission, and checks the held inode's once more.
     fn open(path: &str, pid: u32) -> Result<ExecProbe, isize> {
         const O_NONBLOCK: usize = 0o4000;
-        let mut ufd = open_kernel_path(path, O_NONBLOCK, 0);
-        if ufd == -13 {
-            // Unreadable for the caller: retry as root, but only for a regular file
-            // (never open a device or FIFO the caller may not read).
-            let kp = KPath::raw(path.as_bytes());
-            let mut sb = [0u8; STAT_SIZE];
-            let msg = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, sb.as_mut_ptr() as u64]);
-            if vfs_reply_val(&vfs::handle(&msg, pid)) < 0 { return Err(0); }
-            if stat_ident(&sb).2 & S_IFMT_X != S_IFREG_X { return Err(-13); }
-            let _g = vfs::root_cred_guard();
-            ufd = open_kernel_path(path, O_NONBLOCK, 0);
-        }
+        // The open itself is the exec open: MAY_EXEC on the inode (ACL aware), no read
+        // check, no credential change, and anything but a regular file is EACCES.
+        let ufd = {
+            let _g = vfs::exec_open_guard();
+            open_kernel_path(path, O_NONBLOCK, 0)
+        };
+        if ufd == -13 { return Err(-13); }
         if ufd < 0 { return Err(0); }
         let ufd = ufd as usize;
         // Lift the description out of the process table at once. Anything a
@@ -6717,10 +6712,20 @@ impl Drop for ExecProbe {
 /// caller's fsids and groups; root still needs an x bit). The path-based
 /// `exec_permitted` runs first for ACLs and path search, but a swap through a
 /// symlink could make it answer for another file than the one loaded.
-fn exec_inode_permits(st: &[u8; STAT_SIZE], pid: u32) -> isize {
+fn exec_inode_permits(st: &[u8; STAT_SIZE], pid: u32, acl: Option<&[u8]>) -> isize {
     let (_, _, mode, uid, gid) = stat_ident(st);
     let meta = xattr::FileMeta { mode: mode as u16, uid, gid };
-    if xattr::access_check(&meta, &vfs::cred_of(pid), None, false, false, true) { 0 } else { -13 }
+    if xattr::access_check(&meta, &vfs::cred_of(pid), acl, false, false, true) { 0 } else { -13 }
+}
+/// The access ACL of the held inode (system.posix_acl_access via the private fd), if it has one.
+fn held_acl(key: u32, fd: usize) -> Option<alloc::vec::Vec<u8>> {
+    let name = b"system.posix_acl_access\0";
+    let mut v = alloc::vec![0u8; 4096];
+    let msg = make_vfs_msg(vfs::VFS_FGETXATTR, &[fd as u64, name.as_ptr() as u64, v.as_mut_ptr() as u64, v.len() as u64]);
+    let r = vfs_reply_val(&vfs::handle(&msg, key));
+    if r <= 0 { return None; }
+    v.truncate(r as usize);
+    Some(v)
 }
 
 /// Parse a `#!` line the way `binfmt_script.c` does. `buf` is the file's
@@ -7218,7 +7223,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         let head = &p.buf[..p.buf.len().min(SHEBANG_BUF)];
         if fd_cloexec && depth == 0 { return -2; } // ENOENT, as Linux
         if depth >= SHEBANG_MAX_DEPTH { return -40; } // ELOOP
-        let perm = exec_inode_permits(&p.st, pid);
+        let perm = exec_inode_permits(&p.st, pid, held_acl(p.key, p.fd).as_deref());
         if perm != 0 { return perm; }
         // ...and a `#!` interpreter on a noexec mount is refused too.
         if vfs::path_on_noexec_mount(kpath.bytes()) { return -13; } // EACCES
@@ -7253,7 +7258,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     {
         if vfs::path_on_noexec_mount(kpath.bytes()) { return -13; } // EACCES
         if let Some(p) = probe.as_ref() {
-            let perm = exec_inode_permits(&p.st, pid);
+            let perm = exec_inode_permits(&p.st, pid, held_acl(p.key, p.fd).as_deref());
             if perm != 0 { return perm; }
         }
     }

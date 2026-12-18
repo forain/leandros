@@ -10955,6 +10955,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             // O_CREAT on it would have shadowed the directory with a file.
             if let Some(idx) = tmp_find(&tmp, path).filter(|&i| tmp[i].is_dir) {
                 if excl { return err_reply(-17); } // EEXIST — beats EISDIR, as on Linux
+                if exec_open_active() { return err_reply(-13); } // exec of a directory
                 if flags & (O_WRONLY | O_RDWR) != 0 { return err_reply(-21); } // EISDIR
                 {
                     let (e, xa) = (&tmp[idx], tmp.xattr(idx));
@@ -10981,6 +10982,13 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                         let (e, xa) = (&tmp[idx], tmp.xattr(idx));
                         let meta = tmp_meta(e);
                         let acl = xattr::find(&xa[..], xattr::IDX_ACL_ACCESS, b"");
+                        if exec_open_active() {
+                            // Linux open_exec: a regular file, MAY_EXEC on the inode, no read needed.
+                            if e.is_dir || e.is_link || e.is_fifo || e.devtype != 0 || accmode != 0
+                                || !xattr::access_check(&meta, &cred, acl, false, false, true) {
+                                return err_reply(-13);
+                            }
+                        } else
                         if !xattr::access_check(&meta, &cred, acl, want_read, want_write, false) {
                             return err_reply(-13); // EACCES
                         }
@@ -18367,6 +18375,30 @@ fn tmp_kill_setid(tmp: &mut [TmpFileEntry], idx: usize, cred: &xattr::Cred) {
 /// (Linux `open_exec` needs only execute permission). Callers have already checked the path and the inode.
 pub fn root_cred_guard() -> ovl::Guard { ovl::enter_cred(xattr::Cred::ROOT) }
 
+/// Threads inside the kernel's own exec open (Linux `open_exec`, FMODE_EXEC). Such an open of a regular file needs
+/// MAY_EXEC on the inode instead of read permission and changes no credential. It is per-thread kernel state, never an
+/// open flag, so no user open(2) can reach it.
+static EXEC_OPEN_N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+static EXEC_OPEN_TIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+pub struct ExecOpenGuard { tid: u32 }
+pub fn exec_open_guard() -> ExecOpenGuard {
+    let tid = sched::current_pid();
+    EXEC_OPEN_TIDS.lock().push(tid);
+    EXEC_OPEN_N.fetch_add(1, atomic::Ordering::Release);
+    ExecOpenGuard { tid }
+}
+impl Drop for ExecOpenGuard {
+    fn drop(&mut self) {
+        let mut v = EXEC_OPEN_TIDS.lock();
+        if let Some(i) = v.iter().position(|&t| t == self.tid) { v.swap_remove(i); }
+        EXEC_OPEN_N.fetch_sub(1, atomic::Ordering::Release);
+    }
+}
+#[inline]
+pub fn exec_open_active() -> bool {
+    EXEC_OPEN_N.load(atomic::Ordering::Acquire) != 0 && EXEC_OPEN_TIDS.lock().contains(&sched::current_pid())
+}
+
 /// The caller's credentials as every permission gate consumes them: the
 /// FILESYSTEM uid/gid (Linux fsuid/fsgid, equal to the effective ids unless
 /// setfsuid/setfsgid moved them) plus the supplementary groups. `Cred::euid`
@@ -20436,6 +20468,7 @@ impl fscore::serve::Host for FscoreHost {
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
     fn jailed(&self) -> bool { sched::current_rooted() }
+    fn exec_open(&self) -> bool { exec_open_active() }
     fn log(&self, s: &str) { dbg_str(s); }
 }
 

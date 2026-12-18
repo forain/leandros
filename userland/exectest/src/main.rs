@@ -98,6 +98,7 @@ extern "C" {
     pub fn rmdir(path: *const u8) -> c_int;
     pub fn geteuid() -> u32;
     pub fn chmod(path: *const u8, mode: u32) -> c_int;
+    pub fn setxattr(path: *const u8, name: *const u8, value: *const u8, size: usize, flags: c_int) -> c_int;
     pub fn mkfifo(path: *const u8, mode: u32) -> c_int;
     pub fn setuid(uid: u32) -> c_int;
     pub fn setgid(gid: u32) -> c_int;
@@ -168,6 +169,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         if !test_setuid_runs(p, b"setuid_euid0\0", i as i32 + 1, false, 0o4755) { failures += 1; }
         // Execute-only set-id (04711, caller cannot read it): still runs as the owner, as on Linux.
         if !test_setuid_runs(p, b"setuid_execonly_euid0\0", i as i32 + 1, false, 0o4711) { failures += 1; }
+    }
+    for (i, p) in [b"/tmp/.exectest-acl\0".as_slice(), b"/home/.exectest-acl\0".as_slice()].iter().enumerate() {
+        if !test_acl_exec(p, b"acl_rx_runs\0", i as i32, 5, true) { failures += 1; }
+        if !test_acl_exec(p, b"acl_r_eacces\0", i as i32, 4, false) { failures += 1; }
     }
     if !test_setuid_runs(b"/mnt/ovlm/suid\0", b"setuid_overlay_euid0\0", 0, true, 0o4755) { failures += 1; }
     for base in [b"/tmp/.exectest-redir\0".as_slice(), b"/home/.exectest-redir\0".as_slice()] {
@@ -429,6 +434,54 @@ unsafe fn test_setuid_unexec_eacces() -> bool {
     unlink(path.as_ptr());
     if w != child || !wifexited(st) { return fail_at(name, 5); }
     if wexitstatus(st) != EACCES { return fail_at(name, 6); }
+    report(name, true)
+}
+
+/// A 0700 root copy of this binary with an access ACL `user:1000:<perm>`: uid 1000 may exec it only through the ACL
+/// (perm 5 = r-x: runs; perm 4 = r--: EACCES).
+unsafe fn test_acl_exec(path: &[u8], name: &[u8], _n: i32, perm: u16, ok: bool) -> bool {
+    let src = open(b"/bin/exectest\0".as_ptr(), O_RDONLY);
+    if src < 0 { puts(b"acl_exec: SKIP (no /bin/exectest)\0".as_ptr()); return true; }
+    unlink(path.as_ptr());
+    let dst = open(path.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o700);
+    if dst < 0 { close(src); return fail_at(name, 1); }
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = read(src, buf.as_mut_ptr(), buf.len());
+        if n <= 0 { break; }
+        if write(dst, buf.as_ptr(), n as usize) != n { close(src); close(dst); return fail_at(name, 2); }
+    }
+    close(src); close(dst);
+    if chmod(path.as_ptr(), 0o700) != 0 { return fail_at(name, 3); }
+    // posix_acl_xattr v2: user::rwx user:1000:<perm> group::--- mask::<perm|rwx> other::---
+    let mut acl = [0u8; 4 + 6 * 8];
+    acl[0..4].copy_from_slice(&2u32.to_le_bytes());
+    let ents: [(u16, u16, u32); 6] = [(1, 7, !0), (2, perm, 1000), (4, 0, !0), (8, 0, 1000 + 1), (0x10, 7, !0), (0x20, 0, !0)];
+    for (i, (tag, pm, id)) in ents.iter().enumerate() {
+        let o = 4 + i * 8;
+        acl[o..o + 2].copy_from_slice(&tag.to_le_bytes());
+        acl[o + 2..o + 4].copy_from_slice(&pm.to_le_bytes());
+        acl[o + 4..o + 8].copy_from_slice(&id.to_le_bytes());
+    }
+    // (the group:1001 entry keeps the ACL non-trivial for filesystems that fold a minimal one into the mode)
+    if setxattr(path.as_ptr(), b"system.posix_acl_access\0".as_ptr(), acl.as_ptr(), acl.len(), 0) != 0 {
+        unlink(path.as_ptr());
+        return fail_at(name, 4);
+    }
+    let child = fork();
+    if child < 0 { unlink(path.as_ptr()); return fail_at(name, 5); }
+    if child == 0 {
+        if setgid(1000) != 0 || setuid(1000) != 0 { _exit(250); }
+        let argv: [*const u8; 3] = [path.as_ptr(), b"--exit0\0".as_ptr(), core::ptr::null()];
+        execve(path.as_ptr(), argv.as_ptr(), ENVP.as_ptr());
+        _exit(*__errno_location());
+    }
+    let mut st: c_int = 0;
+    let w = waitpid(child, &mut st, 0);
+    unlink(path.as_ptr());
+    if w != child || !wifexited(st) { return fail_at(name, 6); }
+    let code = wexitstatus(st);
+    if ok { if code != 0 { return fail_at(name, 7); } } else if code != EACCES { return fail_at(name, 8); }
     report(name, true)
 }
 
