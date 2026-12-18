@@ -35,6 +35,7 @@ pub mod context;
 pub mod regs;
 pub mod ring;
 pub mod intr;
+pub mod ep;
 pub mod isoch;
 pub mod btusb;
 pub mod pm;

@@ -359,7 +359,8 @@ pub struct KStoreOps {
 #[derive(Clone, Copy)]
 pub struct KChrOps {
     pub size: u32,
-    pub _pad: u32,
+    /// `CHR_KEYED_POLL`: the poll answer carries the open's poll key (`kapi_chrdev_wake` wakes it).
+    pub flags: u32,
     /// (ctx, open_id, pid) -> 0 or -errno.
     pub open: Option<extern "C" fn(usize, u32, u32) -> i32>,
     /// (ctx, open_id, user buf, count) -> bytes or -errno (-EAGAIN = nothing yet).
@@ -370,7 +371,10 @@ pub struct KChrOps {
     pub poll: Option<extern "C" fn(usize, u32, *mut u64) -> u32>,
     /// (ctx, open_id)
     pub close: Option<extern "C" fn(usize, u32)>,
+    /// (ctx, open_id, cmd, arg, pid) -> result or -errno (-ENOTTY when None). `arg` is a user address.
+    pub ioctl: Option<extern "C" fn(usize, u32, u32, usize, u32) -> i64>,
 }
+pub const CHR_KEYED_POLL: u32 = 1;
 
 /// `kapi_fd_chrdev` answer: the module that serves the descriptor's device.
 #[repr(C)]
@@ -422,6 +426,8 @@ pub type HasSignalFn = unsafe extern "C" fn() -> u32;
 pub type CredOfFn = unsafe extern "C" fn(u32, *mut xattr::Cred, usize) -> i32;
 pub type ChrdevRegisterFn = unsafe extern "C" fn(kmod_abi::KmodId, u32, u32, *const u8, usize, *const KChrOps, usize) -> i64;
 pub type ChrdevUnregisterFn = unsafe extern "C" fn(i64) -> i32;
+pub type ChrdevHideFn = unsafe extern "C" fn(i64) -> i32;
+pub type ChrdevWakeFn = unsafe extern "C" fn(u32);
 pub type FdChrdevFn = unsafe extern "C" fn(i32, i64, *mut KChrFd) -> i32;
 
 pub mod sys_fsk {
@@ -450,6 +456,11 @@ pub mod sys_fsk {
         pub fn kapi_chrdev_register(owner: kmod_abi::KmodId, major: u32, minor: u32, name: *const u8, nlen: usize, ops: *const KChrOps, ctx: usize) -> i64;
         /// 0, or -16 (EBUSY) while an open file description of the device is live, -2 unknown handle.
         pub fn kapi_chrdev_unregister(handle: i64) -> i32;
+        /// Take the node out of /dev (device unplugged) but keep the device state until its open
+        /// descriptions close: later opens fail with ENOENT, the module unregisters at the last close.
+        pub fn kapi_chrdev_hide(handle: i64) -> i32;
+        /// Wake the pollers of open `open_id` of a `CHR_KEYED_POLL` device.
+        pub fn kapi_chrdev_wake(open_id: u32);
         /// Resolve descriptor `fd` of the calling task: -9 not an fd, -22 not a device of `handle`.
         pub fn kapi_fd_chrdev(fd: i32, handle: i64, out: *mut KChrFd) -> i32;
         /// Serve-side callbacks (`fscore::serve::Serve` of the mount whose superblock handle is `sb`).

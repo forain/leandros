@@ -4219,6 +4219,8 @@ pub mod poll_class {
     pub const UNIX_DGS: u32 = 30;
     /// A synthetic-fs attribute (sysfs), indexed by its inode number: `Synth::notify` (sysfs_notify) wakes it.
     pub const SYSFS: u32 = 32;
+    /// A module-served character device with keyed polls (`kapi_chrdev_wake`), indexed by the VFS open id.
+    pub const CHRDEV: u32 = 33;
 }
 
 /// Bumped by every producer whose object's poll tag itself changes (a

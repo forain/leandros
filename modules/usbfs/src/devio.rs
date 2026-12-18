@@ -1,0 +1,552 @@
+//! usbfs core (docs/design lapfprint 4.1): one `/dev/bus/usb/BBB/DDD` node per device the class
+//! registry hands to this catch-all driver, the USBDEVFS ioctls over `kapi_usb_*`, URBs run on a
+//! kernel thread each. Shared by modules/usbfs (=m) and the kernel (=y); `crate::kenv` and
+//! `crate::ulog!` are the seam.
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use kmod_abi::{KUsbDevInfo, KUsbIf, KUsbSetup, KmodDevId, BUS_USB};
+use kmod_fs::abi::{KChrOps, CHR_KEYED_POLL};
+use spin::Mutex;
+
+use super::kenv::{sched::kthread, sys_common as sc, sys_fsk, usb};
+
+const USB_MAJOR: u32 = 189;
+const EPERM: i64 = -1;
+const ENOENT: i64 = -2;
+const ENODEV: i64 = -19;
+const EINVAL: i64 = -22;
+const EBUSY: i64 = -16;
+const EAGAIN: i64 = -11;
+const ENOMEM: i64 = -12;
+const ENOTTY: i64 = -25;
+const ENODATA: i64 = -61;
+const EOPNOTSUPP: i64 = -95;
+const MAX_XFER: usize = 1 << 20;
+
+// ioctl numbers (linux/usbdevice_fs.h, LP64)
+const U_CONTROL: u32 = 0xC018_5500;
+const U_BULK: u32 = 0xC018_5502;
+const U_RESETEP: u32 = 0x8004_5503;
+const U_SETINTERFACE: u32 = 0x8008_5504;
+const U_SETCONFIGURATION: u32 = 0x8004_5505;
+const U_GETDRIVER: u32 = 0x4104_5508;
+const U_SUBMITURB: u32 = 0x8038_550A;
+const U_DISCARDURB: u32 = 0x0000_550B;
+const U_REAPURB: u32 = 0x4008_550C;
+const U_REAPURBNDELAY: u32 = 0x4008_550D;
+const U_CLAIMINTERFACE: u32 = 0x8004_550F;
+const U_RELEASEINTERFACE: u32 = 0x8004_5510;
+const U_CONNECTINFO: u32 = 0x4008_5511;
+const U_IOCTL: u32 = 0xC010_5512;
+const U_RESET: u32 = 0x0000_5514;
+const U_CLEAR_HALT: u32 = 0x8004_5515;
+const U_DISCONNECT: u32 = 0x0000_5516;
+const U_CONNECT: u32 = 0x0000_5517;
+const U_GET_CAPABILITIES: u32 = 0x8004_551A;
+const U_DISCONNECT_CLAIM: u32 = 0x8108_551B;
+const U_DROP_PRIVILEGES: u32 = 0x4004_551E;
+const U_GET_SPEED: u32 = 0x0000_551F;
+
+const CAP_ZERO_PACKET: u32 = 0x01;
+const CAP_BULK_CONTINUATION: u32 = 0x04;
+const CAP_NO_PACKET_SIZE_LIM: u32 = 0x08;
+const CAP_REAP_AFTER_DISCONNECT: u32 = 0x20;
+
+const URB_INTERRUPT: u8 = 1;
+const URB_CONTROL: u8 = 2;
+const URB_BULK: u8 = 3;
+
+const POLLOUT: u32 = 0x4;
+const POLLERR: u32 = 0x8;
+const POLLHUP: u32 = 0x10;
+const POLLWRNORM: u32 = 0x100;
+
+/// One URB: submitted by SUBMITURB, run by its own kernel thread, handed back by REAPURB.
+struct Urb {
+    uptr: usize,
+    kind: u8,
+    ep: u8,
+    /// Control: 8 setup bytes then the data stage. Others: the data.
+    buf: Mutex<Vec<u8>>,
+    cancelled: AtomicBool,
+    done: AtomicBool,
+    status: AtomicI32,
+    actual: AtomicUsize,
+}
+
+struct OpenState {
+    pos: usize,
+    claimed: Vec<(u8, u8)>, // (interface, current alternate setting)
+    pending: Vec<Arc<Urb>>,
+    completed: VecDeque<Arc<Urb>>,
+}
+
+struct Open { id: u32, st: Mutex<OpenState> }
+
+struct Dev {
+    handle: u64,
+    chr: AtomicI64,
+    info: KUsbDevInfo,
+    /// Device descriptor followed by the active configuration descriptor (what `read()` returns).
+    desc: Vec<u8>,
+    cfg: Vec<u8>,
+    gone: AtomicBool,
+    opens: Mutex<Vec<Arc<Open>>>,
+    /// Endpoints with a transfer in flight (bit = number | 16 for IN): one transfer per endpoint.
+    ep_busy: Mutex<u32>,
+}
+
+static DEVS: Mutex<Vec<Arc<Dev>>> = Mutex::new(Vec::new());
+static REG: AtomicBool = AtomicBool::new(false);
+
+fn dev_of(ctx: usize) -> &'static Dev { unsafe { &*(ctx as *const Dev) } }
+
+fn open_of(d: &Dev, id: u32) -> Option<Arc<Open>> { d.opens.lock().iter().find(|o| o.id == id).cloned() }
+
+fn ep_bit(ep: u8) -> u32 { 1 << ((ep & 0x0f) as u32 | if ep & 0x80 != 0 { 16 } else { 0 }) }
+
+fn ep_lock(d: &Dev, ep: u8) -> bool {
+    let b = ep_bit(ep);
+    loop {
+        if d.gone.load(Ordering::Acquire) { return false; }
+        { let mut m = d.ep_busy.lock(); if *m & b == 0 { *m |= b; return true; } }
+        kthread::msleep(1);
+    }
+}
+fn ep_unlock(d: &Dev, ep: u8) { *d.ep_busy.lock() &= !ep_bit(ep); }
+
+/// Whether `ep` belongs to an interface `o` claimed (in its current alternate setting).
+fn ep_claimed(d: &Dev, o: &Open, ep: u8) -> bool {
+    let st = o.st.lock();
+    st.claimed.iter().any(|&(i, a)| eps_of(&d.cfg, i, a).iter().any(|&(e, _)| e == ep))
+}
+
+/// (address, attributes) of every endpoint of interface `iface` alternate `alt`.
+fn eps_of(cfg: &[u8], iface: u8, alt: u8) -> Vec<(u8, u8)> {
+    let mut out = Vec::new();
+    let (mut i, mut inside) = (0usize, false);
+    while i + 2 <= cfg.len() {
+        let len = cfg[i] as usize;
+        if len < 2 || i + len > cfg.len() { break; }
+        let b = &cfg[i..i + len];
+        match b[1] {
+            0x04 if len >= 9 => inside = b[2] == iface && b[3] == alt,
+            0x05 if inside && len >= 7 => out.push((b[2], b[3])),
+            _ => {}
+        }
+        i += len;
+    }
+    out
+}
+
+fn has_iface(cfg: &[u8], iface: u8) -> bool {
+    let mut i = 0usize;
+    while i + 2 <= cfg.len() {
+        let len = cfg[i] as usize;
+        if len < 2 || i + len > cfg.len() { break; }
+        if cfg[i + 1] == 4 && len >= 9 && cfg[i + 2] == iface { return true; }
+        i += len;
+    }
+    false
+}
+
+fn wake(o: &Open) { unsafe { sys_fsk::kapi_chrdev_wake(o.id) } }
+
+// ── class driver ────────────────────────────────────────────────────────────────────────────
+
+const IDS: [KmodDevId; 1] = [KmodDevId { bus: BUS_USB, a: 0xffff, b: 0xffff, c: 0, class: 0, class_mask: 0 }];
+
+static CHR_OPS: KChrOps = KChrOps {
+    size: core::mem::size_of::<KChrOps>() as u32, flags: CHR_KEYED_POLL,
+    open: Some(c_open), read: Some(c_read), write: None, poll: Some(c_poll), close: Some(c_close),
+    ioctl: Some(c_ioctl),
+};
+
+extern "C" fn probe(intf: *const KUsbIf, _ctx: usize) -> i32 {
+    let i = unsafe { &*intf };
+    let h = i.handle;
+    let Ok(info) = usb::dev_info(h) else { return -19 };
+    let mut dd = [0u8; 18];
+    let setup = KUsbSetup { request_type: 0x80, request: 6, value: 0x0100, index: 0, length: 18 };
+    match usb::ctrl(h, &setup, &mut dd, 1000) { Ok(18) => {} _ => return -5 }
+    let Ok(cfg) = usb::config_descriptor(h) else { return -5 };
+    let mut desc = dd.to_vec();
+    desc[17] = 1; // only the active configuration is exposed
+    let devnum = if info.devnum != 0 { info.devnum } else { info.slot };
+    let info = KUsbDevInfo { devnum, ..info };
+    let dev = Arc::new(Dev {
+        handle: h, chr: AtomicI64::new(0), info, desc, cfg, gone: AtomicBool::new(false),
+        opens: Mutex::new(Vec::new()), ep_busy: Mutex::new(0),
+    });
+    let name = format!("bus/usb/{:03}/{:03}", info.bus, devnum);
+    let minor = (info.bus.max(1) as u32 - 1) * 128 + (devnum.max(1) as u32 - 1);
+    let ctx = Arc::as_ptr(&dev) as usize;
+    DEVS.lock().push(dev.clone());
+    let r = unsafe { sys_fsk::kapi_chrdev_register(super::kenv::owner(), USB_MAJOR, minor, name.as_ptr(), name.len(), &CHR_OPS, ctx) };
+    if r <= 0 {
+        DEVS.lock().retain(|d| !Arc::ptr_eq(d, &dev));
+        ulog!("usbfs: /dev/{} register failed {}", name, r);
+        return if r < 0 { r as i32 } else { -5 };
+    }
+    dev.chr.store(r, Ordering::Release);
+    ulog!("usbfs: {:04x}:{:04x} at /dev/{}", i.vid, i.pid, name);
+    0
+}
+
+extern "C" fn detach(handle: u64, _ctx: usize) {
+    let Some(d) = DEVS.lock().iter().find(|d| d.handle == handle).cloned() else { return };
+    d.gone.store(true, Ordering::Release);
+    let chr = d.chr.load(Ordering::Acquire);
+    for o in d.opens.lock().iter() { wake(o); }
+    if chr > 0 {
+        unsafe { sys_fsk::kapi_chrdev_hide(chr); }
+        retire(&d);
+    }
+}
+
+/// Unregister a gone device once no description is open; the last close calls it again.
+fn retire(d: &Arc<Dev>) {
+    if !d.gone.load(Ordering::Acquire) || !d.opens.lock().is_empty() { return; }
+    let chr = d.chr.swap(0, Ordering::AcqRel);
+    if chr > 0 && unsafe { sys_fsk::kapi_chrdev_unregister(chr) } == 0 {
+        DEVS.lock().retain(|x| !Arc::ptr_eq(x, d));
+    } else if chr > 0 {
+        d.chr.store(chr, Ordering::Release);
+    }
+}
+
+pub fn init() -> i32 {
+    if let Err(e) = usb::class_register(&IDS, probe, Some(detach), 0) { return e; }
+    REG.store(true, Ordering::Release);
+    0
+}
+
+pub fn exit() {
+    // Unload runs with no open description (the character devices keep the module busy). The class
+    // teardown has already detached every claimed function; drop what is left of their nodes.
+    let devs: Vec<Arc<Dev>> = core::mem::take(&mut *DEVS.lock());
+    for d in devs {
+        let chr = d.chr.swap(0, Ordering::AcqRel);
+        if chr > 0 { unsafe { sys_fsk::kapi_chrdev_unregister(chr); } }
+    }
+}
+
+// ── file operations ─────────────────────────────────────────────────────────────────────────
+
+extern "C" fn c_open(ctx: usize, id: u32, _pid: u32) -> i32 {
+    let d = dev_of(ctx);
+    if d.gone.load(Ordering::Acquire) { return ENODEV as i32; }
+    d.opens.lock().push(Arc::new(Open { id, st: Mutex::new(OpenState {
+        pos: 0, claimed: Vec::new(), pending: Vec::new(), completed: VecDeque::new() }) }));
+    0
+}
+
+extern "C" fn c_close(ctx: usize, id: u32) {
+    let d = dev_of(ctx);
+    let o = { let mut v = d.opens.lock(); v.iter().position(|o| o.id == id).map(|i| v.remove(i)) };
+    if let Some(o) = o {
+        let st = o.st.lock();
+        for u in st.pending.iter() { u.cancelled.store(true, Ordering::Release); }
+    }
+    let me = DEVS.lock().iter().find(|x| core::ptr::eq(Arc::as_ptr(x), d)).cloned();
+    if let Some(me) = me { retire(&me); }
+}
+
+extern "C" fn c_read(ctx: usize, id: u32, buf: *mut u8, count: usize) -> i64 {
+    let d = dev_of(ctx);
+    let Some(o) = open_of(d, id) else { return ENODEV };
+    let mut st = o.st.lock();
+    let total = d.desc.len() + d.cfg.len();
+    if st.pos >= total { return 0; }
+    let n = count.min(total - st.pos);
+    let mut tmp = Vec::with_capacity(n);
+    for k in st.pos..st.pos + n { tmp.push(if k < d.desc.len() { d.desc[k] } else { d.cfg[k - d.desc.len()] }); }
+    if sc::copy_to_user(buf as usize, &tmp).is_err() { return -14; }
+    st.pos += n;
+    n as i64
+}
+
+extern "C" fn c_poll(ctx: usize, id: u32, seq: *mut u64) -> u32 {
+    let d = dev_of(ctx);
+    let mut ev = 0;
+    if let Some(o) = open_of(d, id) {
+        let st = o.st.lock();
+        if !st.completed.is_empty() { ev |= POLLOUT | POLLWRNORM; }
+        unsafe { *seq = (st.completed.len() as u64) << 1 | d.gone.load(Ordering::Acquire) as u64; }
+    }
+    if d.gone.load(Ordering::Acquire) { ev |= POLLERR | POLLHUP; }
+    ev
+}
+
+fn user_u32(a: usize) -> Result<u32, i64> {
+    let mut b = [0u8; 4];
+    sc::copy_from_user(&mut b, a).map_err(|e| e as i64)?;
+    Ok(u32::from_le_bytes(b))
+}
+fn rd<const N: usize>(a: usize) -> Result<[u8; N], i64> {
+    let mut b = [0u8; N];
+    sc::copy_from_user(&mut b, a).map_err(|e| e as i64)?;
+    Ok(b)
+}
+fn g32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }
+fn g16(b: &[u8], o: usize) -> u16 { u16::from_le_bytes([b[o], b[o + 1]]) }
+fn g64(b: &[u8], o: usize) -> u64 { u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) }
+fn put(a: usize, b: &[u8]) -> i64 { if sc::copy_to_user(a, b).is_err() { -14 } else { 0 } }
+
+fn linux_speed(x: u8) -> i64 { match x { 1 => 2, 2 => 1, 3 => 3, 4 => 5, 5 => 6, _ => 0 } }
+
+extern "C" fn c_ioctl(ctx: usize, id: u32, cmd: u32, arg: usize, _pid: u32) -> i64 {
+    let d = dev_of(ctx);
+    let Some(o) = open_of(d, id) else { return ENODEV };
+    // Capabilities and connect info answer even after unplug (libusb asks late); everything else is ENODEV.
+    if d.gone.load(Ordering::Acquire) && !matches!(cmd, U_GET_CAPABILITIES | U_REAPURB | U_REAPURBNDELAY | U_DISCARDURB) {
+        return ENODEV;
+    }
+    match cmd {
+        U_GET_CAPABILITIES => put(arg, &(CAP_ZERO_PACKET | CAP_BULK_CONTINUATION | CAP_NO_PACKET_SIZE_LIM | CAP_REAP_AFTER_DISCONNECT).to_le_bytes()),
+        U_GET_SPEED => linux_speed(d.info.speed),
+        U_CONNECTINFO => {
+            let mut b = [0u8; 8];
+            b[..4].copy_from_slice(&(d.info.devnum as u32).to_le_bytes());
+            b[4] = (d.info.speed == 2) as u8;
+            put(arg, &b)
+        }
+        U_CLAIMINTERFACE => match user_u32(arg) { Ok(i) => claim(d, &o, i as u8), Err(e) => e },
+        U_DISCONNECT_CLAIM => match rd::<8>(arg) { Ok(b) => claim(d, &o, g32(&b, 0) as u8), Err(e) => e },
+        U_RELEASEINTERFACE => match user_u32(arg) {
+            Ok(i) => { let mut st = o.st.lock(); let n = st.claimed.len(); st.claimed.retain(|c| c.0 != i as u8); if st.claimed.len() == n { -22 } else { 0 } }
+            Err(e) => e,
+        },
+        U_SETINTERFACE => match rd::<8>(arg) {
+            Ok(b) => {
+                let (i, a) = (g32(&b, 0) as u8, g32(&b, 4) as u8);
+                if !o.st.lock().claimed.iter().any(|c| c.0 == i) { return EINVAL; }
+                if eps_of(&d.cfg, i, a).is_empty() && !alt_exists(&d.cfg, i, a) { return EINVAL; }
+                if let Err(e) = usb::ep_config(d.handle, i, a, true) { return e as i64; }
+                for c in o.st.lock().claimed.iter_mut() { if c.0 == i { c.1 = a; } }
+                0
+            }
+            Err(e) => e,
+        },
+        U_SETCONFIGURATION => match user_u32(arg) { Ok(v) => if v as u8 == d.info.config_value { 0 } else { EINVAL }, Err(e) => e },
+        U_GETDRIVER => ENODATA,
+        U_IOCTL => match rd::<16>(arg) {
+            Ok(b) => match g32(&b, 4) { U_DISCONNECT => ENODATA, U_CONNECT => ENODATA, _ => ENOTTY },
+            Err(e) => e,
+        },
+        U_RESET => EOPNOTSUPP,
+        U_DROP_PRIVILEGES => 0,
+        U_RESETEP | U_CLEAR_HALT => match user_u32(arg) {
+            Ok(e) => {
+                let ep = e as u8;
+                if !ep_claimed(d, &o, ep) { return EINVAL; }
+                match usb::ep_clear_halt(d.handle, ep) { Ok(()) => 0, Err(e) => e as i64 }
+            }
+            Err(e) => e,
+        },
+        U_CONTROL => ioctl_control(d, &o, arg),
+        U_BULK => ioctl_bulk(d, &o, arg),
+        U_SUBMITURB => submit(d, &o, arg),
+        U_DISCARDURB => {
+            let st = o.st.lock();
+            match st.pending.iter().find(|u| u.uptr == arg) {
+                Some(u) => { u.cancelled.store(true, Ordering::Release); 0 }
+                None => EINVAL,
+            }
+        }
+        U_REAPURB | U_REAPURBNDELAY => reap(d, &o, arg, cmd == U_REAPURB),
+        _ => ENOTTY,
+    }
+}
+
+fn alt_exists(cfg: &[u8], iface: u8, alt: u8) -> bool {
+    let mut i = 0usize;
+    while i + 2 <= cfg.len() {
+        let len = cfg[i] as usize;
+        if len < 2 || i + len > cfg.len() { break; }
+        if cfg[i + 1] == 4 && len >= 9 && cfg[i + 2] == iface && cfg[i + 3] == alt { return true; }
+        i += len;
+    }
+    false
+}
+
+fn claim(d: &Dev, o: &Open, iface: u8) -> i64 {
+    if !has_iface(&d.cfg, iface) { return ENOENT; }
+    for p in d.opens.lock().iter() {
+        if p.st.lock().claimed.iter().any(|c| c.0 == iface) { return if p.id == o.id { 0 } else { EBUSY }; }
+    }
+    if let Err(e) = usb::ep_config(d.handle, iface, 0, false) { return e as i64; }
+    o.st.lock().claimed.push((iface, 0));
+    0
+}
+
+fn errno_of(e: i32) -> i64 { e as i64 }
+
+fn ioctl_control(d: &Dev, _o: &Open, arg: usize) -> i64 {
+    let Ok(b) = rd::<24>(arg) else { return -14 };
+    let (rt, rq, v, ix, len, to, data) = (b[0], b[1], g16(&b, 2), g16(&b, 4), g16(&b, 6) as usize, g32(&b, 8), g64(&b, 16) as usize);
+    let mut buf = vec![0u8; len];
+    if rt & 0x80 == 0 && len != 0 { if let Err(e) = sc::copy_from_user(&mut buf, data) { return e as i64; } }
+    let setup = KUsbSetup { request_type: rt, request: rq, value: v, index: ix, length: len as u16 };
+    match usb::ctrl(d.handle, &setup, &mut buf, if to == 0 { 5000 } else { to }) {
+        Ok(n) => {
+            if rt & 0x80 != 0 && n != 0 { let r = put(data, &buf[..n.min(len)]); if r != 0 { return r; } }
+            n as i64
+        }
+        Err(e) => errno_of(e),
+    }
+}
+
+fn ioctl_bulk(d: &Dev, o: &Open, arg: usize) -> i64 {
+    let Ok(b) = rd::<24>(arg) else { return -14 };
+    let (ep, len, to, data) = (g32(&b, 0) as u8, g32(&b, 4) as usize, g32(&b, 8), g64(&b, 16) as usize);
+    if len > MAX_XFER || !ep_claimed(d, o, ep) { return EINVAL; }
+    let mut buf = vec![0u8; len];
+    if ep & 0x80 == 0 && len != 0 { if let Err(e) = sc::copy_from_user(&mut buf, data) { return e as i64; } }
+    if !ep_lock(d, ep) { return ENODEV; }
+    let r = run_xfer(d, ep, &mut buf, if to == 0 { u32::MAX } else { to }, None);
+    ep_unlock(d, ep);
+    match r {
+        Ok(n) => {
+            if ep & 0x80 != 0 && n != 0 { let r = put(data, &buf[..n]); if r != 0 { return r; } }
+            n as i64
+        }
+        Err(e) => e as i64,
+    }
+}
+
+/// One transfer with a total timeout (`u32::MAX` = none) in short slices, so a cancelled URB, an
+/// unplug or a module unload ends it promptly. IN transfers are sliced; OUT ones run in one piece.
+fn run_xfer(d: &Dev, ep: u8, buf: &mut [u8], total_ms: u32, cancel: Option<&AtomicBool>) -> Result<usize, i32> {
+    if ep & 0x80 == 0 {
+        let to = if total_ms == u32::MAX { 30_000 } else { total_ms };
+        return usb::xfer(d.handle, ep, buf, to);
+    }
+    let mut left = total_ms as u64;
+    loop {
+        if d.gone.load(Ordering::Acquire) { return Err(-19); }
+        if cancel.map_or(false, |c| c.load(Ordering::Acquire)) { return Err(-2); }
+        if kthread::should_stop() { return Err(-108); }
+        // The controller code waits by spinning, so keep each wait short and sleep in between (a pending
+        // IN transfer is NAKed by the device meanwhile; nothing is lost).
+        let slice = if total_ms == u32::MAX { 20 } else { left.min(20) as u32 };
+        match usb::xfer(d.handle, ep, buf, slice.max(1)) {
+            Err(-110) => {
+                if total_ms != u32::MAX { left = left.saturating_sub(slice as u64 + 20); if left == 0 { return Err(-110); } }
+                kthread::msleep(20);
+            }
+            r => return r,
+        }
+    }
+}
+
+// ── URBs ────────────────────────────────────────────────────────────────────────────────────
+
+fn submit(d: &Dev, o: &Arc<Open>, arg: usize) -> i64 {
+    let Ok(b) = rd::<56>(arg) else { return -14 };
+    let (kind, ep, blen, ubuf) = (b[0], b[1], g32(&b, 24) as usize, g64(&b, 16) as usize);
+    if blen > MAX_XFER { return EINVAL; }
+    let mut buf = vec![0u8; blen];
+    match kind {
+        URB_CONTROL => {
+            if blen < 8 { return EINVAL; }
+            if let Err(e) = sc::copy_from_user(&mut buf, ubuf) { return e as i64; }
+            let l = g16(&buf, 6) as usize;
+            if l != blen - 8 { return EINVAL; }
+        }
+        URB_BULK | URB_INTERRUPT => {
+            if !ep_claimed(d, o, ep) { return ENOENT; }
+            if ep & 0x80 == 0 && blen != 0 { if let Err(e) = sc::copy_from_user(&mut buf, ubuf) { return e as i64; } }
+        }
+        _ => return EINVAL, // isochronous: not supported here
+    }
+    let u = Arc::new(Urb { uptr: arg, kind, ep, buf: Mutex::new(buf), cancelled: AtomicBool::new(false),
+                           done: AtomicBool::new(false), status: AtomicI32::new(0), actual: AtomicUsize::new(0) });
+    {
+        let mut st = o.st.lock();
+        if st.pending.iter().any(|p| p.uptr == arg) || st.completed.iter().any(|p| p.uptr == arg) { return EINVAL; }
+        st.pending.push(u.clone());
+    }
+    let (dd, oo, uu) = (find_dev(d), o.clone(), u.clone());
+    let Some(dd) = dd else { o.st.lock().pending.retain(|p| !Arc::ptr_eq(p, &u)); return ENODEV };
+    if kthread::spawn("usbfs-urb", move || urb_thread(dd, oo, uu)).is_none() {
+        o.st.lock().pending.retain(|p| !Arc::ptr_eq(p, &u));
+        return ENOMEM;
+    }
+    0
+}
+
+fn find_dev(d: &Dev) -> Option<Arc<Dev>> { DEVS.lock().iter().find(|x| core::ptr::eq(Arc::as_ptr(x), d)).cloned() }
+
+fn urb_thread(d: Arc<Dev>, o: Arc<Open>, u: Arc<Urb>) {
+    let (status, actual) = run_urb(&d, &u);
+    u.status.store(status, Ordering::Release);
+    u.actual.store(actual, Ordering::Release);
+    u.done.store(true, Ordering::Release);
+    {
+        let mut st = o.st.lock();
+        if let Some(i) = st.pending.iter().position(|p| Arc::ptr_eq(p, &u)) {
+            let p = st.pending.remove(i);
+            st.completed.push_back(p);
+        }
+    }
+    wake(&o);
+}
+
+fn run_urb(d: &Dev, u: &Urb) -> (i32, usize) {
+    if u.cancelled.load(Ordering::Acquire) { return (-2, 0); }
+    let mut buf = core::mem::take(&mut *u.buf.lock());
+    let r: Result<usize, i32> = if u.kind == URB_CONTROL {
+        let (rt, rq, v, ix, l) = (buf[0], buf[1], g16(&buf, 2), g16(&buf, 4), g16(&buf, 6));
+        let setup = KUsbSetup { request_type: rt, request: rq, value: v, index: ix, length: l };
+        usb::ctrl(d.handle, &setup, &mut buf[8..], 5000)
+    } else if !ep_lock(d, u.ep) {
+        Err(-19)
+    } else {
+        let r = run_xfer(d, u.ep, &mut buf, u32::MAX, Some(&u.cancelled));
+        ep_unlock(d, u.ep);
+        r
+    };
+    let out = match r {
+        Ok(n) => (0, n),
+        Err(-32) => (-32, 0),
+        Err(-110) => (-110, 0),
+        Err(e) => (e, 0),
+    };
+    *u.buf.lock() = buf;
+    out
+}
+
+fn reap(d: &Dev, o: &Arc<Open>, arg: usize, block: bool) -> i64 {
+    loop {
+        let u = o.st.lock().completed.pop_front();
+        if let Some(u) = u {
+            let status = u.status.load(Ordering::Acquire);
+            let actual = u.actual.load(Ordering::Acquire);
+            let b = u.buf.lock();
+            let mut hdr = [0u8; 56];
+            if let Ok(h) = rd::<56>(u.uptr) { hdr = h; }
+            let ubuf = g64(&hdr, 16) as usize;
+            if status == 0 && (u.ep & 0x80 != 0 || u.kind == URB_CONTROL) && actual != 0 {
+                // IN data (control: after the 8 setup bytes) goes back to the caller's buffer now
+                let (off, k) = if u.kind == URB_CONTROL { (8, actual.min(b.len().saturating_sub(8))) } else { (0, actual.min(b.len())) };
+                let dst = ubuf + off;
+                let r = put(dst, &b[off..off + k]);
+                if r != 0 { return r; }
+            }
+            // status @4, actual_length @28 (data bytes only, also for control)
+            let r1 = put(u.uptr + 4, &status.to_le_bytes());
+            let r2 = put(u.uptr + 28, &(actual as i32).to_le_bytes());
+            if r1 != 0 || r2 != 0 { return -14; }
+            return put(arg, &(u.uptr as u64).to_le_bytes());
+        }
+        if !block { return if d.gone.load(Ordering::Acquire) { ENODEV } else { EAGAIN }; }
+        if d.gone.load(Ordering::Acquire) { return ENODEV; }
+        if unsafe { sys_fsk::kapi_has_signal() } != 0 { return -4; }
+        kthread::msleep(2);
+    }
+}

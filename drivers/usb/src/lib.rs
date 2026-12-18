@@ -407,3 +407,8 @@ pub fn pm_resume_all() -> Result<String, String> {
     PM_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
     match err { Some(e) => Err(e), None => Ok(out) }
 }
+
+/// USB device address of the device on (`bus`, `slot`) (usbfs node numbering), if it is enumerated.
+pub fn device_address(bus: u8, slot: u8) -> Option<u8> {
+    DEVICES.lock().iter().find(|d| d.bus == bus && d.slot == slot).map(|d| d.address)
+}

@@ -363,6 +363,21 @@ pub struct KUsbIf {
     pub _pad: [u8; 7],
 }
 
+/// `kapi_usb_dev_info` answer: where the function's device sits (usbfs node numbering).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KUsbDevInfo {
+    /// Controller (bus) number, as in `Bus 001`.
+    pub bus: u8,
+    /// USB device address (the DDD of /dev/bus/usb/BBB/DDD).
+    pub devnum: u8,
+    /// xHCI speed id (1 FS, 2 LS, 3 HS, 4 SS, 5 SS+).
+    pub speed: u8,
+    pub slot: u8,
+    pub config_value: u8,
+    pub _pad: [u8; 3],
+}
+
 /// Class-driver probe: 0 = claimed, non-zero = not mine (the kernel keeps the interface for later drivers).
 pub type KUsbProbeFn = extern "C" fn(intf: *const KUsbIf, ctx: usize) -> i32;
 /// The device behind `handle` left the bus. The kernel drops the handle (and closes any isochronous
@@ -491,6 +506,10 @@ pub mod sys {
     pub type UsbBulkOpenFn = unsafe extern "C" fn(u64, u8) -> i64;
     pub type UsbBulkFn = unsafe extern "C" fn(u64, u32, u64, *mut u8, usize, u64) -> isize;
     pub type UsbBulkCloseFn = unsafe extern "C" fn(u64);
+    pub type UsbDevInfoFn = unsafe extern "C" fn(u64, *mut super::KUsbDevInfo) -> i32;
+    pub type UsbEpConfigFn = unsafe extern "C" fn(u64, u8, u8, bool) -> i32;
+    pub type UsbXferFn = unsafe extern "C" fn(u64, u8, *mut u8, usize, u32) -> isize;
+    pub type UsbEpClearHaltFn = unsafe extern "C" fn(u64, u8) -> i32;
     pub type HciRegisterFn = unsafe extern "C" fn(super::KmodId) -> i64;
     pub type HciRxFn = unsafe extern "C" fn(u64, *const u8, usize) -> i32;
     pub type HciTxPopFn = unsafe extern "C" fn(u64, *mut u8, usize) -> isize;
@@ -757,6 +776,10 @@ pub mod sys {
         pub fn kapi_usb_bulk_open(handle: u64, iface: u8) -> i64;
         pub fn kapi_usb_bulk(pipe: u64, op: u32, arg: u64, buf: *mut u8, len: usize, timeout_ns: u64) -> isize;
         pub fn kapi_usb_bulk_close(pipe: u64);
+        pub fn kapi_usb_dev_info(handle: u64, out: *mut super::KUsbDevInfo) -> i32;
+        pub fn kapi_usb_ep_config(handle: u64, iface: u8, alt: u8, set_alt: bool) -> i32;
+        pub fn kapi_usb_xfer(handle: u64, ep: u8, buf: *mut u8, len: usize, timeout_ms: u32) -> isize;
+        pub fn kapi_usb_ep_clear_halt(handle: u64, ep: u8) -> i32;
         pub fn kapi_hci_register(owner: super::KmodId) -> i64;
         pub fn kapi_hci_rx(h: u64, pkt: *const u8, len: usize) -> i32;
         pub fn kapi_hci_tx_pop(h: u64, buf: *mut u8, cap: usize) -> isize;

@@ -7,6 +7,8 @@ extern crate alloc;
 
 mod init;
 mod kmod;
+#[cfg(feature = "drv-usb-devio")]
+mod usbfs_builtin;
 mod kvm_slot;
 mod klog;
 mod iostat;

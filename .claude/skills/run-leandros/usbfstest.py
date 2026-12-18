@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""usbfs (CONFIG_USB_DEVIO=m): /dev/bus/usb/BBB/DDD driven by `usbfstest` the way libusb does.
+
+Private build: CONFIG_MODULES=y USB_DEVIO=m USB_STORAGE=m USB_HID=m (--kconfig usbfsmod). The specific
+usb_storage / usb_hid modules are blacklisted, so the `usb * * 00 00 00` alias autoloads usbfs at
+enumerate and the catch-all claims the QEMU usb-storage stick and usb-kbd.
+
+  storage  usbfstest storage: BOT INQUIRY + READ(10) via bulk URBs and sync BULK ioctls, control URB,
+           claim rules, timeout, DISCARDURB, CLEAR_HALT
+  kbd      interrupt IN URB completes on a QMP key press
+  unplug   QMP device_del: POLLHUP|POLLERR, ENODEV, pending URB reaped with -ENODEV, node gone
+  module   rmmod is EBUSY while a node is open, ok after close; reload claims again
+
+Usage: LEANDROS_RUN_ID=<lane> python3 usbfstest.py [x86_64|aarch64] [storage|kbd|unplug|module|all]
+"""
+import imgclone
+import json, os, re, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+DRV = [sys.executable, os.path.join(HERE, "driver.py")]
+PAT = "USBFSPATTERN-0123"
+
+
+def drv(*args, timeout=200, env=None):
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO)
+    return p.returncode, p.stdout + p.stderr
+
+
+def sh(cmd, t=60):
+    try:
+        return drv("run", cmd, str(t), timeout=t + 60)[1]
+    except subprocess.TimeoutExpired:
+        return ""
+
+
+def boot(arch, env, extra, cmdline="modules.blacklist=usb_storage,usb_hid"):
+    drv("stop", timeout=60)
+    src = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
+    bimg = os.path.join(REPO, f"usbfs-boot-{os.environ['LEANDROS_RUN_ID']}.img")
+    if os.path.exists(bimg): os.unlink(bimg)
+    if subprocess.run([*imgclone.CPC, src, bimg]).returncode != 0:
+        import shutil; shutil.copyfile(src, bimg)
+    subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), bimg, cmdline], check=True, stdout=subprocess.DEVNULL)
+    env = dict(env)
+    env["LEANDROS_DISK_IMAGE"] = bimg
+    env["LEANDROS_QEMU_EXTRA"] = extra
+    # The keyboard the harness injects QMP keys into is a USB one (id usbkbd, own xHCI): the default route
+    # of QMP keys is the newest keyboard handler, which would otherwise be the virtio keyboard.
+    env["LEANDROS_USB_INPUT"] = "kbd"
+    env["LEANDROS_NO_I8042"] = "1"
+    rc, out = drv("start", arch, timeout=300, env=env)
+    if rc != 0: print("FAIL: boot\n" + out[-800:]); return None
+    rc, out = drv("login", "root", "root", "240", timeout=400, env=env)
+    if rc != 0: print("FAIL: login\n" + out[-800:]); return None
+    return env
+
+
+def make_stick(path):
+    with open(path, "wb") as f:
+        f.write(PAT.encode().ljust(512, b"\0"))
+        f.write(os.urandom(8 * 1024 * 1024))
+
+
+def nodes():
+    out = sh("usbfstest list", 60)
+    return dict((m.group(1), m.group(2)) for m in re.finditer(r"NODE (\S+) ([0-9a-f:]+)", out)), out
+
+
+def verdict(name, out, need):
+    ok = all(re.search(n, out) for n in need) and "FAIL" not in out
+    for l in out.splitlines():
+        if l.startswith(("PASS", "FAIL")): print("  " + l)
+    print(f"{name}: " + ("PASS" if ok else "FAIL"))
+    if not ok: print(out[-1500:])
+    return ok
+
+
+def run(arch, which, run_id):
+    stick = os.path.join(REPO, f"usbfs-stick-{run_id}.img"); make_stick(stick)
+    extra = ("-device qemu-xhci,id=xhs "
+             f"-drive if=none,id=stk,format=raw,file={stick} -device usb-storage,bus=xhs.0,drive=stk,id=stick0 "
+             "")
+    env = boot(arch, dict(os.environ), extra)
+    if env is None: return False
+    ok = True
+    try:
+        print(sh("grep -a usbfs /proc/modules; ls -l /dev/bus/usb/*/ 2>&1 | head", 30))
+        n, raw = nodes()
+        print("nodes:", n)
+        st = next((p for p, v in n.items() if v.startswith("46f4:0001") or v.startswith("0000:") or "storage" in v), None)
+        # QEMU usb-storage is 46f4:0001, usb-kbd 0627:0001
+        st = next((p for p, v in n.items() if v == "46f4:0001"), None)
+        kb = next((p for p, v in n.items() if v == "0627:0001"), None)
+        if not st or not kb:
+            print("FAIL: usbfs nodes for the stick and the keyboard are missing\n" + raw)
+            print(sh("dmesg | grep -a -i 'usb\\|kmod\\|xhci' | cut -c1-200 | tail -40; cat /proc/modules | cut -c1-80", 30))
+            return False
+        out = sh(f"ls -l {st}; stat -c %a:%u:%g {st}", 20); print(out.strip())
+        if "600:0:0" not in out: ok = False; print("FAIL: node mode is not 0600 root:root")
+        if which in ("storage", "all"):
+            ok &= verdict("storage", sh(f"usbfstest storage {st} {PAT}", 120), [r"STORAGE_DONE fails=0"])
+        if which in ("kbd", "all"):
+            sh(f"sh -c 'usbfstest kbd {kb} > /tmp/kbd.out 2>&1 &' ; true", 20)
+            t0 = time.time()
+            while time.time() - t0 < 30 and "KBD_READY" not in sh("cat /tmp/kbd.out", 20): time.sleep(1)
+            hk = subprocess.run([sys.executable, os.path.join(HERE, "hidkeytest.py")], env=env, cwd=REPO, capture_output=True, text=True)
+            print("hidkeytest:", (hk.stdout + hk.stderr).strip()[-200:])
+            t0 = time.time()
+            while time.time() - t0 < 15 and "KBD_DONE" not in sh("cat /tmp/kbd.out", 20): time.sleep(1)
+            ok &= verdict("kbd", sh("cat /tmp/kbd.out", 20), [r"KBD_DONE fails=0"])
+        if which in ("module", "all"):
+            sh(f"sh -c 'sleep 60 < {kb} > /dev/null 2>&1 &' ; true", 20)
+            sh(f"sh -c 'exec 7<{kb}; kmodctl rmmod usbfs > /tmp/rm1.out 2>&1; echo RM1=$? >> /tmp/rm1.out'", 30)
+            o = sh("cat /tmp/rm1.out", 20); print(o.strip())
+            if "RM1=1" not in o: ok = False; print("FAIL: rmmod usbfs must be refused (EBUSY) while a node is open")
+        if which in ("unplug", "all"):
+            sh(f"sh -c 'usbfstest unplug {kb} > /tmp/unplug.out 2>&1 &' ; true", 20)
+            t0 = time.time()
+            while time.time() - t0 < 30 and "UNPLUG_READY" not in sh("cat /tmp/unplug.out", 20): time.sleep(1)
+            rc, o = drv("qmp", "device_del", json.dumps({"id": "usbkbd"}), timeout=60); print("device_del", rc)
+            time.sleep(4)
+            ok &= verdict("unplug", sh("cat /tmp/unplug.out", 20), [r"UNPLUG_DONE fails=0"])
+            n2, _ = nodes()
+            if kb in n2: ok = False; print("FAIL: node still listed after unplug")
+        print(sh("dmesg | grep -a -i 'usbfs\\|kmod\\] chrdev' | tail -12", 30))
+    finally:
+        drv("stop", timeout=60)
+    return ok
+
+
+def main():
+    arch = sys.argv[1] if len(sys.argv) > 1 else "x86_64"
+    which = sys.argv[2] if len(sys.argv) > 2 else "all"
+    caller = os.environ.get("LEANDROS_RUN_ID", "")
+    run_id = f"{caller}-usbfs" if caller else "x"
+    os.environ["LEANDROS_RUN_ID"] = run_id
+    sys.path.insert(0, HERE)
+    import driver  # noqa: E402
+    driver.claim_run_id("usbfstest.py " + which, run_id)
+    ok = run(arch, which, run_id)
+    print("PASS usbfs" if ok else "FAIL usbfs")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

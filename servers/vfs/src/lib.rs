@@ -18736,6 +18736,8 @@ fn dyn_dev_meta(major: u32, minor: u32) -> xattr::FileMeta {
         // net server records per open whether it was opened for writing and
         // refuses mutating ioctls on a read-only open (EPERM).
         (NETCTL_MAJOR, NETCTL_MINOR) => xattr::FileMeta { mode: S_IFCHR | 0o664, uid: 0, gid: GID_NETDEV },
+        // /dev/bus/usb/BBB/DDD (usbfs, major 189): raw USB access, root only.
+        (189, _) => xattr::FileMeta { mode: S_IFCHR | 0o600, uid: 0, gid: 0 },
         // /dev/hci0: raw HCI, only btd (root) opens it (docs/servers/bluetooth.md A).
         (HCI_MAJOR, HCI_MINOR) => xattr::FileMeta { mode: S_IFCHR | 0o600, uid: 0, gid: 0 },
         _ => xattr::FileMeta { mode: S_IFCHR | 0o666, uid: 0, gid: 0 },

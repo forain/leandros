@@ -203,6 +203,8 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     echo "[userland] Building wdtd + wdttest..."
     "$CCT" -O2 -s -Wall -o "${OUT}/wdtd" userland/wdtd/wdtd.c
     "$CCT" -O2 -s -Wall -o "${OUT}/wdttest" userland/wdttest/wdttest.c
+    echo "[userland] Building usbfstest..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/usbfstest" userland/usbfstest/usbfstest.c
     echo "[userland] Building cdevtest..."
     "$CCT" -O2 -s -Wall -o "${OUT}/cdevtest" userland/cdevtest/cdevtest.c
     echo "[userland] Building droptest..."

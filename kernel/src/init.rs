@@ -332,6 +332,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         usb::uvc::register_fake();
     }
     usb::class::set_autoload(crate::kmod::autoload::usb_hook);
+    #[cfg(feature = "drv-usb-devio")]
+    crate::usbfs_builtin::init(); // before enumeration: the class registry decides which devices get configured
     drivers::usb_hcd::init();
     // USB Bluetooth (btusb + Intel firmware): a kthread that registers
     // /dev/hci0 once the controller is set up ([btusb] lines).
