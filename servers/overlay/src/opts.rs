@@ -14,6 +14,12 @@ pub struct OvlOpts {
     pub work: Option<String>,
     pub userxattr: bool,
     pub volatile_: bool,
+    /// `redirect_dir=on`: a rename of a merged or lower directory is allowed and records `overlay.redirect`.
+    pub redirect_on: bool,
+    /// Follow `overlay.redirect` found on upper directories (everything but `off`/`nofollow`; Linux default without REDIRECT_DIR).
+    pub redirect_follow: bool,
+    /// `xino=on` was given (inode numbers already carry the layer index in the high bits when the layers are on different filesystems).
+    pub xino_on: bool,
 }
 
 /// Split at unescaped `sep`, keeping the backslash pairs (unescaped later).
@@ -40,7 +46,7 @@ fn unescape(s: &str) -> String {
 
 /// Parse the `data` string of mount(2) / the rendered fsconfig parameters.
 pub fn parse(data: &str) -> R<OvlOpts> {
-    let mut o = OvlOpts::default();
+    let mut o = OvlOpts { redirect_follow: true, ..OvlOpts::default() };
     let mut have_lower = false;
     for opt in split_esc(data, b',') {
         if opt.is_empty() { continue; }
@@ -66,9 +72,14 @@ pub fn parse(data: &str) -> R<OvlOpts> {
             "userxattr" => o.userxattr = true,
             "volatile" => o.volatile_ = true,
             "default_permissions" | "ro" | "rw" => {}
-            "redirect_dir" => match v { Some("off") | Some("nofollow") | Some("follow") => {} _ => return Err(EINVAL) },
+            "redirect_dir" => match v {
+                Some("on") => { o.redirect_on = true; o.redirect_follow = true; }
+                Some("follow") => { o.redirect_on = false; o.redirect_follow = true; }
+                Some("off") | Some("nofollow") => { o.redirect_on = false; o.redirect_follow = false; }
+                _ => return Err(EINVAL),
+            },
             "index" | "metacopy" | "nfs_export" => match v { Some("off") => {} _ => return Err(EINVAL) },
-            "xino" => match v { Some("off") | Some("auto") => {} _ => return Err(EINVAL) },
+            "xino" => match v { Some("off") | Some("auto") => {} Some("on") => o.xino_on = true, _ => return Err(EINVAL) },
             "uuid" => match v { Some("on") | Some("off") | Some("null") | Some("auto") => {} _ => return Err(EINVAL) },
             _ => return Err(EINVAL),
         }
@@ -87,6 +98,8 @@ pub fn render(o: &OvlOpts) -> String {
     if let Some(w) = &o.work { s.push_str(",workdir="); s.push_str(&esc(w)); }
     if o.userxattr { s.push_str(",userxattr"); }
     if o.volatile_ { s.push_str(",volatile"); }
+    if o.redirect_on { s.push_str(",redirect_dir=on"); } else if !o.redirect_follow { s.push_str(",redirect_dir=nofollow"); }
+    if o.xino_on { s.push_str(",xino=on"); }
     s
 }
 
@@ -100,14 +113,20 @@ mod tests {
         assert_eq!(o.upper.as_deref(), Some("/u"));
         assert!(o.userxattr);
         assert_eq!(parse("lowerdir=/a").unwrap().upper, None);
+        let d = parse("lowerdir=/a").unwrap();
+        assert!(!d.redirect_on && d.redirect_follow);
+        let r = parse("lowerdir=/a,redirect_dir=on").unwrap();
+        assert!(r.redirect_on && r.redirect_follow && render(&r).contains("redirect_dir=on"));
+        let n = parse("lowerdir=/a,redirect_dir=nofollow").unwrap();
+        assert!(!n.redirect_on && !n.redirect_follow);
     }
     #[test]
     fn errors() {
         for bad in ["", "upperdir=/u,workdir=/w", "lowerdir=/a,upperdir=/u", "lowerdir=/a,metacopy=on", "lowerdir=/a,index=on",
-                    "lowerdir=/a,redirect_dir=on", "lowerdir=/a,bogus", "lowerdir=/a::/b", "lowerdir=/a,context=x", "lowerdir=/a,datadir+=/b"] {
+                    "lowerdir=/a,redirect_dir=maybe", "lowerdir=/a,xino=bogus", "lowerdir=/a,bogus", "lowerdir=/a::/b", "lowerdir=/a,context=x", "lowerdir=/a,datadir+=/b"] {
             assert_eq!(parse(bad), Err(EINVAL), "{bad}");
         }
-        for ok in ["lowerdir=/a,volatile", "lowerdir=/a,redirect_dir=off,index=off,xino=auto,metacopy=off,nfs_export=off"] {
+        for ok in ["lowerdir=/a,volatile", "lowerdir=/a,redirect_dir=off,index=off,xino=auto,metacopy=off,nfs_export=off", "lowerdir=/a,redirect_dir=on,xino=on"] {
             assert!(parse(ok).is_ok(), "{ok}");
         }
         let many: Vec<String> = (0..501).map(|i| alloc::format!("/l{i}")).collect();

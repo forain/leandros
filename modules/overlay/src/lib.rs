@@ -77,9 +77,11 @@ impl FsType for OvlType {
         for i in 0..st.nlayers { layers.push(import(token, i, &mut seen)?); }
         let work = if st.has_work != 0 { Some(import(token, st.nlayers, &mut seen)?) } else { None };
         let built = match work {
-            Some(w) if st.want_ro == 0 => overlay_server::OvlFs::new_rw(layers, st.userxattr != 0, st.cx, w),
-            _ => overlay_server::OvlFs::new(layers, st.has_upper != 0, st.userxattr != 0, st.cx),
+            Some(w) if st.want_ro == 0 => overlay_server::OvlFs::new_rw(layers, st.userxattr & 1 != 0, st.cx, w),
+            _ => overlay_server::OvlFs::new(layers, st.has_upper != 0, st.userxattr & 1 != 0, st.cx),
         }?;
+        // `userxattr` bit 0 = userxattr; bits 1/2 = redirect_dir create/follow, valid when bit 4 is set (an older kernel leaves the default: follow, never create).
+        if st.userxattr & 16 != 0 { built.set_redirect(st.userxattr & 2 != 0, st.userxattr & 4 != 0); }
         built.set_inval_sb(Arc::new(|sb, ino, off, len| { unsafe { sys_fsk::kapi_serve_pc_inval(sb, ino, off, len); } }));
         Ok(built)
     }
