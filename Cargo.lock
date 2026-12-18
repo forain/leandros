@@ -990,6 +990,7 @@ dependencies = [
 name = "sysfs-server"
 version = "0.1.0"
 dependencies = [
+ "boot",
  "fscore",
  "ipc",
  "sched",

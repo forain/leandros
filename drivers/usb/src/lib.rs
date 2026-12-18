@@ -87,6 +87,17 @@ static CONTROLLERS: Mutex<Vec<Controller>> = Mutex::new(Vec::new());
 static DEVICES: Mutex<Vec<UsbDeviceInfo>> = Mutex::new(Vec::new());
 static MASS_STORAGE: Mutex<Vec<XhciBulk>> = Mutex::new(Vec::new());
 
+/// Called (task context) whenever the device list changed: a device was enumerated or went away.
+static CHANGE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Register the device-list change callback (last registration wins).
+pub fn set_change_hook(f: fn()) { CHANGE_HOOK.store(f as usize, core::sync::atomic::Ordering::Release); }
+
+fn devices_changed() {
+    let p = CHANGE_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if p != 0 { (unsafe { core::mem::transmute::<usize, fn()>(p) })(); }
+}
+
 /// Bring up the xHCI controller whose BAR is mapped at `base` (`len`
 /// bytes), enumerate its root ports, print one lsusb-style line per device,
 /// run the BOT self-test if enabled, and register the results. Returns the
@@ -159,6 +170,7 @@ fn adopt(bus: u8, e: xhci::Enumerated, hot: bool) -> Option<XhciBulk> {
     let is_bt = i.class == 0xE0;
     let (vid, pid) = (i.vendor, i.product);
     DEVICES.lock().push(i);
+    devices_changed();
     let audio = match audio {
         Some(f) if is_bt && !cfg!(feature = "bt-module") => {
             usb_log!("[USB] bus {} slot {}: Bluetooth HCI function\n", bus, f.slot);
@@ -227,6 +239,7 @@ fn detach(bus: u8, hc: &Controller, port: u8, route: u32, ev: &mut Vec<HotEvent>
         g
     };
     HUBS.lock().retain(|(b, h)| !(*b == bus && h.root_port == port && under(h.route, route)));
+    if !gone.is_empty() { devices_changed(); }
     for i in &gone {
         xhci::mark_slot_gone(hc, i.slot);
         usb_log!("[USB] Bus {:03} Device {:03}: disconnected from {}\n", bus, i.address, loc_name(port, i.route));
