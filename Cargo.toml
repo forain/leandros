@@ -48,6 +48,7 @@ members = [
     "modules/fuse",
     "modules/overlay",
     "modules/rpi-hevc",
+    "modules/acpi-thermal",
     "modules/kmbad-hang",
     "modules/kmbad-reload",
     "modules/kmbad-thread",

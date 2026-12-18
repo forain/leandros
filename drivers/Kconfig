@@ -175,6 +175,15 @@ config THERMAL
 	depends on ARCH_X86_64
 	default y
 
+config ACPI_THERMAL
+	tristate "ACPI thermal zones (acpitz)"
+	depends on ARCH_X86_64 && ACPI_POWER && THERMAL
+	default y
+	help
+	  One zone per ThermalZone object of the DSDT/SSDTs: _TMP, the _CRT/_HOT/_PSV/_ACx trips, _TZP, Notify 0x80/0x81
+	  (Linux drivers/acpi/thermal.c). Read only: no fan control and no OS passive throttling. =m builds
+	  modules/acpi-thermal, autoloaded by the platform announcement `leandros,acpi-thermal`; it needs the thermal core.
+
 config PCI_PM
 	bool "PCI power management"
 	depends on PCI

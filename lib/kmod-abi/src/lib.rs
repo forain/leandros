@@ -123,6 +123,8 @@ impl RegKind {
     pub const THERMAL: RegKind = RegKind(31);
     /// The thermal core's `KThermalClassOps` table (`kapi_thermal_class_register`), permanent.
     pub const THERMAL_CLASS: RegKind = RegKind(32);
+    /// An ACPI Notify() callback (`kapi_acpi_notify_register`, handle = registration id); dropped on unload.
+    pub const ACPI_NOTIFY: RegKind = RegKind(33);
 }
 
 /// Device-id table entry (`.kmod.ids`), 16 bytes. PCI: a=vendor, b=device (0xffff = any).
@@ -584,6 +586,11 @@ pub mod sys {
         pub fn kapi_hwmon_unregister(owner: super::KmodId, id: u32) -> i32;
         pub fn kapi_thermal_update(id: u32);
         pub fn kapi_thermal_trips_changed(id: u32);
+        pub fn kapi_acpi_find_kind(kind: u32, idx: u32) -> i64;
+        pub fn kapi_acpi_path(handle: i64, buf: *mut u8, cap: usize) -> isize;
+        pub fn kapi_acpi_eval_int(handle: i64, name4: *const u8, out: *mut u64) -> i32;
+        pub fn kapi_acpi_notify_register(owner: super::KmodId, handle: i64, cb: extern "C" fn(usize, u32), ctx: usize) -> i64;
+        pub fn kapi_acpi_notify_unregister(owner: super::KmodId, id: i64) -> i32;
         pub fn kapi_drm_register(owner: super::KmodId, ops: *const u8, ctx: usize) -> i32;
         pub fn kapi_kms_register(owner: super::KmodId, kind: u32, ops: *const u8, ctx: usize) -> i32;
         pub fn kapi_kms_set_internal_panel(v: bool);

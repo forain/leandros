@@ -783,6 +783,25 @@ pub mod thermal {
     pub fn trips_changed(id: u32) { unsafe { sys::kapi_thermal_trips_changed(id) } }
 }
 
+/// Read-only ACPI namespace access (thermal zones, lane acpitz): handles are > 0, errors negative errnos.
+pub mod acpi {
+    use super::*;
+    pub const KIND_THERMAL: u32 = 0;
+    /// The `idx`-th ThermalZone: handle, -2 past the end, -11 interpreter not usable now.
+    pub fn find_kind(kind: u32, idx: u32) -> i64 { unsafe { sys::kapi_acpi_find_kind(kind, idx) } }
+    pub fn path(handle: i64, buf: &mut [u8]) -> isize { unsafe { sys::kapi_acpi_path(handle, buf.as_mut_ptr(), buf.len()) } }
+    /// Integer method `name` (4 bytes) of `handle`: Ok(value), Err(-ENOENT / -EIO / -EAGAIN).
+    pub fn eval_int(handle: i64, name: &[u8; 4]) -> Result<u64, i32> {
+        let mut v = 0u64;
+        match unsafe { sys::kapi_acpi_eval_int(handle, name.as_ptr(), &mut v) } { 0 => Ok(v), e => Err(e) }
+    }
+    /// `cb(ctx, code)` on every Notify() of `handle` (must not block). Registration id or -errno.
+    pub fn notify_register(handle: i64, cb: extern "C" fn(usize, u32), ctx: usize) -> i64 {
+        unsafe { sys::kapi_acpi_notify_register(owner(), handle, cb, ctx) }
+    }
+    pub fn notify_unregister(id: i64) -> i32 { unsafe { sys::kapi_acpi_notify_unregister(owner(), id) } }
+}
+
 pub mod wifi {
     use super::*;
     /// Hand a radio table (`drivers::wifi_radio::KWifiRadioOps`) and the optional legacy credential

@@ -298,6 +298,16 @@ name = "kmod-abi"
 version = "0.1.0"
 
 [[package]]
+name = "kmod-acpi-thermal"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "spin",
+]
+
+[[package]]
 name = "kmod-amdgpu"
 version = "0.1.0"
 dependencies = [

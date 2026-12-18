@@ -5,6 +5,9 @@
 //! `/proc/thermal` and the aarch64 `/proc/cpufreq` are built by the VFS server
 //! through the `arch_thermal_report` / `arch_cpufreq_report` hooks below.
 
+/// ACPI thermal zone decode (pure; also `#[path]`-included by `modules/acpi-thermal`).
+pub mod acpi;
+
 /// SoC temperature in millidegrees Celsius, if the board has a sensor.
 pub fn soc_millicelsius() -> Option<i32> {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
