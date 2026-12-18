@@ -260,7 +260,7 @@ SVC_CHECK = (
 
 # lane fp-bus: the system D-Bus (Alpine dbus-daemon under runit, /run/dbus/system_bus_socket): dbus-send round-trips,
 # activation of a service as a non-root user through the setuid launch helper, and the policy denials.
-# The checks live in the image (/bin/systembus-test, ports/dbus/system-pkg/systembus-test).
+# The checks live in the image (/bin/systembus-test, ports/dbus/system-pkg/test/systembus-test).
 SYSBUS_CHECK = "/bin/sh /bin/systembus-test"
 
 SYSFS_CHECK = (

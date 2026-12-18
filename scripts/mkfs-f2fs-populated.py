@@ -1889,7 +1889,14 @@ def main():
             m4_share_dirs.update(("/usr/share/dbus-1", _dest))
             for _fn in sorted(os.listdir(os.path.join(_sb_root, _sub))):
                 m4_share_files.append((_dest, _fn, os.path.join(_sb_root, _sub, _fn)))
-        m5_exec_files.append(("/bin", "systembus-test", os.path.join(_sb_root, "systembus-test")))
+        # Test-only fixtures (Probe services, the "leandro" test policy, the self-test script): never in a normal
+        # image. Opt in with LEANDROS_TEST_FIXTURES=1 (needed by runtests suite `sysbus`).
+        _sbt = os.path.join(_sb_root, "test")
+        if os.environ.get("LEANDROS_TEST_FIXTURES") == "1" and os.path.isdir(_sbt):
+            for _sub, _dest in (("system-services", "/usr/share/dbus-1/system-services"), ("system.d", "/usr/share/dbus-1/system.d")):
+                for _fn in sorted(os.listdir(os.path.join(_sbt, _sub))):
+                    m4_share_files.append((_dest, _fn, os.path.join(_sbt, _sub, _fn)))
+            m5_exec_files.append(("/bin", "systembus-test", os.path.join(_sbt, "systembus-test")))
 
     # espctl: the EFI system partition from the running system (userland/
     # espctl): kernel slots in limine.conf for remote kernel updates, and the
