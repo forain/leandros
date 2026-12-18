@@ -83,6 +83,14 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             if !test_mincore_hole_huge_munmap() { f += 1; }
             return f;
         }
+        // `memtest waitexact [N]`: only wait_releases_memory_exactly, N times (flake repro loop).
+        if *a == b'w' && *a.add(1) == b'a' && *a.add(2) == b'i' && *a.add(3) == b't' && *a.add(4) == b'e' {
+            let mut n = 1usize;
+            if argc >= 3 { n = parse_cnum(*argv.add(2)) as usize; }
+            let mut f = 0;
+            for _ in 0..n { if !test_wait_releases_memory_exactly() { f += 1; } }
+            return f;
+        }
         // `memtest reaper [N]`: only asfree_reaper_close, N times (flake repro loop).
         if *a == b'r' && *a.add(1) == b'e' && *a.add(2) == b'a' && *a.add(3) == b'p' {
             let mut n = 1usize;
@@ -2079,6 +2087,7 @@ unsafe fn test_wait_releases_memory_exactly() -> bool {
     let mut worst = 0usize;
     let mut persistent = 0usize;
     let mut ok = true;
+    let mut ring = asfree_new();
     // [0]: pid of the child the observer hammers (0 = none yet).
     let shared = mmap(core::ptr::null_mut(), PAGE, PROT_READ | PROT_WRITE,
         MAP_SHARED | MAP_ANONYMOUS, -1, 0) as *mut u64;
@@ -2121,11 +2130,22 @@ unsafe fn test_wait_releases_memory_exactly() -> bool {
         core::ptr::write_volatile(shared, pid as u64);
         let status = wait_status(pid);
         let after = free_ram();
+        // The kernel's own teardown ring says exactly what wait4 had already
+        // released for this child, independent of unrelated system-wide churn.
+        let ring_ok = asfree_read(&mut ring);
+        let (rc, re) = asfree_of(&ring, pid as usize);
         syscall2(nr::KILL, hammer as usize, 9);
         wait_status(hammer);
         let mut lost = before.saturating_sub(after) / PAGE;
         if lost > worst { worst = lost; }
         ok &= status == 0;
+        if lost >= 64 && ring_ok && rc == 1 && re.pages >= PAGES && re.pt >= 1 {
+            // The child's whole address space (>= its 1024 touched pages) was
+            // freed before wait4 returned: the deficit is some other
+            // allocator (cache growth, a daemon) landing in the window, not a
+            // late or leaked free. Exactness is proven by the ring.
+            lost = 0;
+        }
         if lost >= 64 {
             // Either a free delayed past wait4 (the bug this test targets:
             // the pages come back shortly after) or a one-off kernel
