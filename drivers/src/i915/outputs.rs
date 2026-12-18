@@ -118,6 +118,8 @@ static VBT_PORTS: spin::Mutex<Vec<Port>> = spin::Mutex::new(Vec::new());
 /// PCH_PORT_HOTPLUG pulse status bits latched by the ISR, consumed by `i915-hpd`.
 static HPD_PENDING: AtomicU32 = AtomicU32::new(0);
 static HPD_WAKE: KSemaphore = KSemaphore::new(0);
+/// Raw pulses per port (B, C, D) since the thread last looked: the storm gate counts these.
+static HPD_RAW: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 static HPD_IRQS: AtomicU64 = AtomicU64::new(0);
 static HPD_WAKES: AtomicU64 = AtomicU64::new(0);
 static HPD_REPROBES: AtomicU64 = AtomicU64::new(0);
@@ -262,6 +264,7 @@ pub(super) fn conn_sig(idx: usize) -> Option<(bool, u64)> {
 /// From the ISR: remember the latched pulse status and wake the thread. No locks.
 pub(super) fn hpd_irq(status: u32) {
     HPD_IRQS.fetch_add(1, Ordering::Relaxed);
+    for (i, p) in kms_hpd::decode(status).iter().enumerate() { if *p != Pulse::None { HPD_RAW[i].fetch_add(1, Ordering::Relaxed); } }
     HPD_PENDING.fetch_or(status | 1 << 31, Ordering::AcqRel);
     HPD_WAKE.up();
 }
@@ -823,7 +826,7 @@ fn hpd_thread(debounce_ms: u64) {
     let m = mmio();
     let mut pol = Hpd::new(Params {
         debounce_ms,
-        settle_ms: opt("i915.hpd_settle_ms").unwrap_or(4000).min(10000),
+        settle_ms: opt("i915.hpd_settle_ms").unwrap_or(300).min(10000),
         ..Params::DEFAULT
     });
     let mut last_live = live_bits(&m);
@@ -847,8 +850,9 @@ fn hpd_thread(debounce_ms: u64) {
         for ddi in 1..4u32 {
             let name = (b'A' + ddi as u8) as char;
             let pu = pulses[ddi as usize - 1];
-            if pu != Pulse::None {
-                if pol.pulse(ddi, t) == Storm::Masked {
+            let raw = HPD_RAW[ddi as usize - 1].swap(0, Ordering::AcqRel);
+            if pu != Pulse::None || raw != 0 {
+                if pol.pulse_n(ddi, raw.max(1), t) == Storm::Masked {
                     STORMS.fetch_add(1, Ordering::Relaxed);
                     super::vblank::hpd_irq_mask(1 << ddi, true);
                     ilog!("outputs: hpd storm on DDI-{}: pin masked, polled every 10 s", name);

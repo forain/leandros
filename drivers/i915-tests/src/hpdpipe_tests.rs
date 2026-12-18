@@ -76,3 +76,18 @@ fn dp_disable_with_the_sink_gone_is_bounded() {
     assert!(tries <= 2, "SET_POWER D3 tried {} times", tries);
     assert!(dead <= live + 5000, "dead sink added {} us (live {} us)", dead.saturating_sub(live), live);
 }
+
+#[test]
+fn sweep_decides_from_the_state_under_the_lock() {
+    let up = |c: usize| c == 0x101;
+    // Stale view (pipe B on a dead sink) vs. the state after a new master relit it on the live one.
+    let mut cur: [Option<(usize, u32)>; 2] = [Some((0x100, 1)), None];
+    assert_eq!(dead_pipes([Some(0x100), None], &up), [true, false], "the pre-lock snapshot says dead");
+    cur[0] = Some((0x101, 2)); // relit in between
+    assert_eq!(sweep_cur(&mut cur, &|c| c.0, &up), [false, false]);
+    assert_eq!(cur[0], Some((0x101, 2)), "the relit pipe stays on");
+    let mut cur = [Some((0x100, 1)), Some((0x101, 1))];
+    assert_eq!(sweep_cur(&mut cur, &|c| c.0, &up), [true, false]);
+    assert_eq!(cur[0], None);
+    assert!(cur[1].is_some());
+}

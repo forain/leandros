@@ -197,20 +197,25 @@ pub(super) fn pm_resume_pipes() -> Option<String> {
 /// Pipes with a live sink stay lit.
 pub(super) fn sweep_dead_pipes(why: &str) -> Option<String> {
     let connected = |c: usize| super::outputs::conn_sig(c).map_or(false, |s| s.0);
-    let dead = extpipe::dead_pipes(lit_conns(), &connected);
-    if !dead[0] && !dead[1] { return None; }
     if let Some(st) = SIM.try_lock().as_mut().and_then(|g| g.as_mut()) {
+        // `dead` is computed under the lock: a relight cannot slip in between.
+        let dead = extpipe::sweep_cur(&mut st.cur, &|c| c.0, &connected);
+        if !dead[0] && !dead[1] { return None; }
         let g = Guard::new(&st.hw);
-        for p in 0..2 { if dead[p] { st.x.disable_pipe(&g, p as u32 + 1); st.cur[p] = None; } }
+        for p in 0..2 { if dead[p] { st.x.disable_pipe(&g, p as u32 + 1); } }
         return Some(alloc::format!("extpipe: pipes without a sink off for {} (sim)", why));
     }
     let m = super::kms::mmio();
     if m.va == 0 || super::kms::fake() { return None; }
     let (mut x, mut cur) = (EXT.try_lock()?, REAL_CUR.try_lock()?);
+    // Decide only now that EXT and REAL_CUR are held: a new master's real_apply may have relit
+    // a pipe since the caller last looked, and turning that one off would black the screen.
+    let dead = extpipe::sweep_cur(&mut *cur, &|c| c.0, &connected);
+    if !dead[0] && !dead[1] { return None; }
     let hw = KHw { m };
     let g = Guard::new(&hw);
     for p in 0..2 {
-        if dead[p] { x.disable_pipe(&g, p as u32 + 1); cur[p] = None; ON_TOKEN[p].store(0, core::sync::atomic::Ordering::Release); }
+        if dead[p] { x.disable_pipe(&g, p as u32 + 1); ON_TOKEN[p].store(0, core::sync::atomic::Ordering::Release); }
     }
     Some(alloc::format!("extpipe: pipes without a sink off for {}", why))
 }

@@ -839,6 +839,15 @@ pub fn dead_pipes(lit: [Option<usize>; 2], connected: &dyn Fn(usize) -> bool) ->
     [lit[0].map_or(false, |c| !connected(c)), lit[1].map_or(false, |c| !connected(c))]
 }
 
+/// The sweep, run with the pipe locks held: take the connector of every lit slot of `cur` (the
+/// live state, read after the locks were taken, so a concurrent relight is seen), clear the slots
+/// whose sink is gone and return which they were.
+pub fn sweep_cur<T>(cur: &mut [Option<T>; 2], conn: &dyn Fn(&T) -> usize, connected: &dyn Fn(usize) -> bool) -> [bool; 2] {
+    let dead = dead_pipes([cur[0].as_ref().map(conn), cur[1].as_ref().map(conn)], connected);
+    for p in 0..2 { if dead[p] { cur[p] = None; } }
+    dead
+}
+
 /// Resume: which saved pipes (connector, EDID signature at suspend) come back.
 /// `now(conn)` gives the connector's present `(connected, signature)`. A pipe
 /// returns only when the same sink is still there (Linux `intel_display_resume`

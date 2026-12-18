@@ -29,7 +29,9 @@ pub fn decode_e(status2: u32) -> Pulse { decode(status2)[0] }
 #[derive(Clone, Copy, Debug)]
 pub struct Params {
     pub debounce_ms: u64,
-    /// Absorb window after our own modeset of that port.
+    /// Flap window after our own modeset of that port: a low that returns high within it is the
+    /// sink resyncing (absorbed); a low that persists past it is a real unplug, reported at once.
+    /// Kept short so an unplug is still reported within ~500 ms of the debounce.
     pub settle_ms: u64,
     /// A modeset counts as "recent" for this long.
     pub modeset_recent_ms: u64,
@@ -43,7 +45,7 @@ pub struct Params {
 
 impl Params {
     pub const DEFAULT: Params = Params {
-        debounce_ms: 100, settle_ms: 4000, modeset_recent_ms: 10_000,
+        debounce_ms: 100, settle_ms: 300, modeset_recent_ms: 10_000,
         storm_max: 50, storm_window_ms: 1000, storm_rearm_ms: 120_000, poll_ms: 10_000,
     };
 }
@@ -92,7 +94,11 @@ impl Hpd {
     }
 
     /// Count a pulse on `ddi`; returns whether the pin must be masked (storm).
-    pub fn pulse(&mut self, ddi: u32, now_ms: u64) -> Storm {
+    pub fn pulse(&mut self, ddi: u32, now_ms: u64) -> Storm { self.pulse_n(ddi, 1, now_ms) }
+
+    /// Count `n` raw IRQ pulses seen on `ddi` since the last call (the thread wakes once per
+    /// debounce, so merged status words would hide a storm).
+    pub fn pulse_n(&mut self, ddi: u32, n: u32, now_ms: u64) -> Storm {
         let (max, win, poll) = (self.p.storm_max, self.p.storm_window_ms, self.p.poll_ms);
         let Some(p) = self.pin(ddi) else { return Storm::No };
         if p.masked_since_ms.is_some() { return Storm::Ignored; }
@@ -100,7 +106,7 @@ impl Hpd {
             p.win_start_ms = now_ms;
             p.win_count = 0;
         }
-        p.win_count += 1;
+        p.win_count = p.win_count.saturating_add(n);
         if p.win_count > max {
             p.masked_since_ms = Some(now_ms);
             p.next_poll_ms = now_ms + poll;

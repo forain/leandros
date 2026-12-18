@@ -31,7 +31,7 @@ fn unplug_is_immediate_without_own_modeset() {
 fn settle_only_after_own_modeset() {
     let mut h = Hpd::new(Params::DEFAULT);
     h.note_modeset(1, 1000);
-    assert_eq!(h.verdict(1, false, true, 3600, false), Verdict::Settle { ms: 4000 });
+    assert_eq!(h.verdict(1, false, true, 3600, false), Verdict::Settle { ms: 300 });
     // another port is unaffected
     assert_eq!(h.verdict(2, false, true, 3600, false), Verdict::Reprobe);
     // old modeset (> 10 s) no longer counts
@@ -83,4 +83,31 @@ fn epoch_moves_on_edid_swap_with_same_mode_count() {
     assert!(epoch_changed(&a, &ConnSig { nmodes: 6, ..a }));
     assert!(epoch_changed(&a, &ConnSig { dp_khz: 540_000, ..a }));
     assert_eq!(fnv1a(&[]), 0);
+}
+
+#[test]
+fn storm_counts_raw_pulses_merged_into_one_wake() {
+    // The thread wakes once per 100 ms debounce; 8 raw pulses per wake is 80/s, over the 50/s gate.
+    let mut h = Hpd::new(Params::DEFAULT);
+    let mut masked = false;
+    for w in 0..10u64 { if h.pulse_n(2, 8, 100 + w * 100) == Storm::Masked { masked = true; break; } }
+    assert!(masked, "a storm of merged pulses must reach the gate");
+    // One merged pulse per wake (the old count) at 10 wakes/s never would.
+    let mut h = Hpd::new(Params::DEFAULT);
+    for w in 0..100u64 { assert_eq!(h.pulse_n(2, 1, 100 + w * 100), Storm::No); }
+}
+
+#[test]
+fn flap_window_is_short_and_persisting_low_is_an_unplug() {
+    let p = Params::DEFAULT;
+    assert!(p.settle_ms + p.debounce_ms <= 500, "unplug latency inside the post-modeset window");
+    let mut h = Hpd::new(p);
+    h.note_modeset(1, 1000);
+    // Unplug 3 s after the plug: low inside the post-modeset window waits only the flap window.
+    let Verdict::Settle { ms } = h.verdict(1, false, true, 4000, false) else { panic!("settle") };
+    assert_eq!(ms, p.settle_ms);
+    // Still low after it: real unplug, reported at once.
+    assert_eq!(h.verdict(1, false, true, 4000 + ms, true), Verdict::Reprobe);
+    // A monitor flap that returns high within the window is absorbed.
+    assert_eq!(h.verdict(1, true, true, 4000 + ms, true), Verdict::Absorbed);
 }
