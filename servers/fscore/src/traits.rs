@@ -62,6 +62,21 @@ pub trait SuperOps {
     fn legacy(&self, _m: &ipc::Message, _cx: &Cx) -> Option<ipc::Message> { None }
 }
 
+/// Post-operation attributes a filesystem computed inside the same lock hold as a namespace mutation (`fscore.pattr`):
+/// the generic layer replaces its cached copy instead of dropping it and re-fetching through `getattr`. Only ever
+/// consulted for an `Ok` result. `None` = the filesystem did not compute it (the cache entry is dropped as before).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct PostAttrs {
+    /// The directory the name was added to / removed from (`dir`; rename: the old parent).
+    pub dir: Option<Attr>,
+    /// rename only: the new parent (when it differs from the old one).
+    pub dir2: Option<Attr>,
+    /// The victim of unlink/rmdir as (inode number, attributes), only while the inode survives (a remaining link or an
+    /// open file). The generic layer publishes it only when the number is the inode it resolved before the call.
+    pub victim: Option<(u64, Attr)>,
+}
+impl PostAttrs { pub const NONE: PostAttrs = PostAttrs { dir: None, dir2: None, victim: None }; }
+
 pub trait InodeOps {
     /// ENOENT => negative dentry.
     fn lookup(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry>;
@@ -91,6 +106,26 @@ pub trait InodeOps {
     /// generic layer drop its negative dentry and open the existing file. Default: `create` only.
     fn create_open(&self, dir: Ino, name: &[u8], mode: u32, _flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
         self.create(dir, name, NewNode::Reg, mode, cx).map(|e| (e, None))
+    }
+    /// `create` that also reports the parent's post-op attributes (see `PostAttrs`). Default: `create`, no attributes.
+    fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
+        self.create(dir, name, n, mode, cx).map(|e| (e, PostAttrs::NONE))
+    }
+    /// `create_open` with the parent's post-op attributes. Default: `create_open`, no attributes.
+    fn create_open_x(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>, PostAttrs)> {
+        self.create_open(dir, name, mode, flags, cx).map(|(e, h)| (e, h, PostAttrs::NONE))
+    }
+    /// `link` with the parent's post-op attributes (the source's are in the returned `Entry`). Default: `link`.
+    fn link_x(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<(Entry, PostAttrs)> {
+        self.link(ino, dir, name, cx).map(|e| (e, PostAttrs::NONE))
+    }
+    /// `unlink`/`rmdir` with the parent's (and a surviving victim's) post-op attributes. Default: `unlink`.
+    fn unlink_x(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<PostAttrs> {
+        self.unlink(dir, name, rmdir, cx).map(|_| PostAttrs::NONE)
+    }
+    /// `rename` with both parents' post-op attributes. Default: `rename`.
+    fn rename_x(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<PostAttrs> {
+        self.rename(od, on, nd, nn, f, cx).map(|_| PostAttrs::NONE)
     }
     /// Server-side permission check (FUSE_ACCESS) for filesystems that do their own permission
     /// checking (`FsFeatures::NOPERM`): `mask` is `MAY_*` (R_OK|W_OK|X_OK bits). A filesystem without
