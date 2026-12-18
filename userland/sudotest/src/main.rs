@@ -417,6 +417,7 @@ fn main() {
     }
 
     pam_checks(&mut t);
+    fprint_slot_checks(&mut t);
     shadow_migration_checks(&mut t);
     shadow_repair_checks(&mut t);
     chkpwd_checks(&mut t);
@@ -965,4 +966,50 @@ fn login_checks(t: &mut T) {
     let ms = t1.elapsed().as_millis();
     t.check("login: wrong then right password logs in", ok.all().contains("Login incorrect") && ok.stdout.lines().any(|l| l.trim() == "leandro"), &ok);
     t.check(&format!("login: delay applied before the retry, took {ms} ms"), ms >= 900, &ok);
+}
+
+/// The pluggable fingerprint slot, `/etc/pam.d/leandros-fprint`, included at the
+/// top of the auth stack of greetd, sudo, sudo-i, su and su-l. Shipped empty;
+/// the password path must be exactly as without it, and whatever is plugged in
+/// must fail closed: a failing or missing module may fall through to the
+/// password but never grants access, a `required` deny blocks even the right
+/// password. The original file is restored at the end.
+fn fprint_slot_checks(t: &mut T) {
+    const SLOT: &str = "/etc/pam.d/leandros-fprint";
+    let none = Out { code: 0, stdout: String::new(), stderr: String::new() };
+    let orig = std::fs::read_to_string(SLOT);
+    t.check("fprint slot: /etc/pam.d/leandros-fprint exists", orig.is_ok(), &none);
+    let orig = orig.unwrap_or_default();
+    let active = orig.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).count();
+    t.check("fprint slot: shipped with no active module line", active == 0, &none);
+    for svc in ["greetd", "sudo", "sudo-i", "su", "su-l"] {
+        let c = std::fs::read_to_string(format!("/etc/pam.d/{svc}")).unwrap_or_default();
+        let (i, b) = (c.find("leandros-fprint"), c.find("base-auth"));
+        t.check(&format!("fprint slot: /etc/pam.d/{svc} includes it before base-auth"), i.is_some() && b.is_some() && i < b, &none);
+    }
+    let sudo = |pw: &str| run(LEANDRO, &[SUDO, "-k", "-S", "id"], &[], pw);
+    let set = |body: &str| { let _ = std::fs::write(SLOT, body); };
+    set(&orig);
+    let o = sudo("leandro\n");
+    t.check("fprint slot (empty): right password works", o.code == 0 && o.stdout.contains("uid=0(root)"), &o);
+    let o = sudo("wrong\n");
+    t.check("fprint slot (empty): wrong password denied", o.code != 0 && !o.stdout.contains("uid=0"), &o);
+    set("-auth sufficient pam_fprintd_absent.so\n");
+    let o = sudo("leandro\n");
+    t.check("fprint slot (module absent): right password works", o.code == 0 && o.stdout.contains("uid=0(root)"), &o);
+    let o = sudo("wrong\n");
+    t.check("fprint slot (module absent): wrong password denied", o.code != 0 && !o.stdout.contains("uid=0"), &o);
+    set("auth sufficient pam_deny.so\n");
+    let o = sudo("leandro\n");
+    t.check("fprint slot (module fails): right password still works", o.code == 0 && o.stdout.contains("uid=0(root)"), &o);
+    let o = sudo("wrong\n");
+    t.check("fprint slot (module fails): wrong password denied", o.code != 0 && !o.stdout.contains("uid=0"), &o);
+    set("auth required pam_deny.so\n");
+    let o = sudo("leandro\n");
+    t.check("fprint slot (required module fails): right password denied", o.code != 0 && !o.stdout.contains("uid=0"), &o);
+    let o = run(LEANDRO, &[SU, "root", "-c", "id"], &[], "root\n");
+    t.check("fprint slot (required module fails): su denied too", o.code != 0 && !o.stdout.contains("uid=0"), &o);
+    set(&orig);
+    let o = run(LEANDRO, &[SU, "root", "-c", "id"], &[], "root\n");
+    t.check("fprint slot restored: su with the password works", o.code == 0 && o.stdout.contains("uid=0(root)"), &o);
 }

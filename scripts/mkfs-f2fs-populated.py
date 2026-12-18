@@ -1620,6 +1620,7 @@ def main():
                                       # defaults it ships live in /usr/lib/pam.d (base-auth,
                                       # login, other ...), these override/extend them.
                                       ("/etc/pam.d",  "greetd",      "pam.d-greetd"),
+                                      ("/etc/pam.d",  "leandros-fprint", "../../pam-rundir/data/leandros-fprint"),
                                       ("/etc/pam.d",  "sudo",        "../../pam-rundir/data/sudo"),
                                       ("/etc/pam.d",  "sudo-i",      "../../pam-rundir/data/sudo-i"),
                                       ("/etc/pam.d",  "su",          "../../pam-rundir/data/su"),
