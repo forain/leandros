@@ -90,6 +90,15 @@ impl DirProvider for Devices {
         let d = devices().into_iter().nth(i)?;
         Some((name(&d).into_bytes(), Spec::dir_with(Arc::new(DevDir(attrs(&d))))))
     }
+    /// One device-list snapshot per batch (not one per entry): a batch never skips or repeats a device.
+    fn entries_from(&self, cursor: u64, max: usize, out: &mut Vec<(u64, Vec<u8>, Spec)>) {
+        let mut c = cursor;
+        for d in devices().into_iter().skip(cursor as usize) {
+            if out.len() >= max { break; }
+            c += 1;
+            out.push((c, name(&d).into_bytes(), Spec::dir_with(Arc::new(DevDir(attrs(&d))))));
+        }
+    }
 }
 
 pub fn build(t: &Arc<Synth>) {

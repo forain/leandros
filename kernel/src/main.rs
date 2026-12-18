@@ -350,7 +350,18 @@ fn capture_dmi() {
         entries.iter().any(|e| e.type_ != 1 && e.type_ != 4 && p >= e.base && end <= e.base.saturating_add(e.length))
     };
     let to_virt = |p: u64, len: usize| -> Option<u64> {
-        if p == e32 || p == e64 || mapped(p, len) { Some(hhdm + p) } else { None }
+        if p == 0 || len == 0 || !mapped(p, len) { return None; }
+        // x86: confirm every page is present in the live tables (a fault here is a silent reset).
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut a = (hhdm + p) & !0xFFF;
+            let end = hhdm + p + len as u64;
+            while a < end {
+                if arch_x86_64::early_idt::walk(a).page == 0 { return None; }
+                a += 4096;
+            }
+        }
+        Some(hhdm + p)
     };
     unsafe { boot::dmi::init(e32, e64, &to_virt); }
     match boot::dmi::get() {
@@ -360,7 +371,6 @@ fn capture_dmi() {
 }
 
 fn capture_boot_identity() {
-    capture_dmi();
     if let Some(r) = CMDLINE_REQUEST.response() {
         let c = r.cmdline().as_bytes();
         if !c.is_empty() { store_scrubbed_cmdline(c); }
@@ -1216,6 +1226,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
                 arch_x86_64::early_idt::set_walk_context(h.offset, hhdm_table_ok);
             }
         }
+        capture_dmi();
         early_mark(1);
         early_selftest();
         unsafe {

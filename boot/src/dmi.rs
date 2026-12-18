@@ -165,13 +165,18 @@ pub fn parse(ver: u16, table: &[u8]) -> Dmi {
 /// Locate the structure table from an SMBIOS entry point (`_SM3_` 64-bit or `_SM_` 32-bit).
 /// Returns `(version, table physical address, table length)`.
 pub fn entry(ep: &[u8]) -> Option<(u16, u64, usize)> {
+    let sum = |b: &[u8]| b.iter().fold(0u8, |a, x| a.wrapping_add(*x));
     if ep.len() >= 24 && &ep[..5] == b"_SM3_" {
+        let l = ep[6] as usize;
+        if l < 24 || l > ep.len() || sum(&ep[..l]) != 0 { return None; }
         let ver = (ep[7] as u16) << 8 | ep[8] as u16;
         let len = u32::from_le_bytes(ep[12..16].try_into().ok()?) as usize;
         let addr = u64::from_le_bytes(ep[16..24].try_into().ok()?);
         return Some((ver, addr, len));
     }
     if ep.len() >= 31 && &ep[..4] == b"_SM_" && &ep[16..21] == b"_DMI_" {
+        let l = ep[5] as usize;
+        if l < 31 || l > ep.len() || sum(&ep[..l]) != 0 || sum(&ep[16..31]) != 0 { return None; }
         let ver = (ep[6] as u16) << 8 | ep[7] as u16;
         let len = u16::from_le_bytes(ep[22..24].try_into().ok()?) as usize;
         let addr = u32::from_le_bytes(ep[24..28].try_into().ok()?) as u64;
