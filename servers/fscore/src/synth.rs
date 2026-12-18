@@ -201,6 +201,7 @@ struct Node {
 /// freed either), so a reader's pointer never dangles.
 struct Stamp { ino: core::sync::atomic::AtomicU64, v: core::sync::atomic::AtomicU64 }
 const MEMO_SLOTS: usize = 64;
+const RTOMBS_MAX: usize = 512;
 struct MemoTab { slot: [core::sync::atomic::AtomicPtr<Stamp>; MEMO_SLOTS] }
 #[inline] fn memo_idx(ino: u64) -> usize { ((ino ^ (ino >> 17) ^ (ino >> 31)) as usize) & (MEMO_SLOTS - 1) }
 /// Bumped whenever a provider node is retired (any synth mount): a handle opened at the current value knows its node was not retired since.
@@ -253,6 +254,9 @@ struct St {
     /// Highest generation of any reaped provider node: a node interned afterwards starts above it, so a number that comes back
     /// (a reused pid, an ino the provider wants again) never matches a handle or dentry of the reaped node.
     gen_floor: u32,
+    /// Number and generation of recently reaped provider nodes by (parent, name): a name that comes back keeps its inode number
+    /// (stable ids across a remove and re-add) with a higher generation. Bounded: cleared when it grows past `RTOMBS_MAX`.
+    rtombs: BTreeMap<(u64, Vec<u8>), (u64, u32)>,
     /// Provider nodes interned since the last sweep for vanished ones.
     dyn_new: u32,
     /// Next node number the incremental sweep looks at (0 = from the start).
@@ -295,7 +299,7 @@ impl Synth {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
             kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0 });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: BTreeMap::new(), gen_floor: 0, dyn_new: 0, sweep_cursor: 0, stamp_pool: Vec::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC),
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: BTreeMap::new(), gen_floor: 0, rtombs: BTreeMap::new(), dyn_new: 0, sweep_cursor: 0, stamp_pool: Vec::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC),
             memo: MemoTab { slot: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; MEMO_SLOTS] }, memo_key: spin::Once::new(), waker: spin::Once::new() })
     }
 
@@ -337,6 +341,7 @@ impl Synth {
             if want >= 2 && !st.nodes.contains_key(&want) { return (want, gen); }
         }
         if let Some((ino, gen)) = st.tombs.remove(&(dir, name.to_vec())) { return (ino, gen + 1); }
+        if let Some((ino, gen)) = st.rtombs.remove(&(dir, name.to_vec())) { if !st.nodes.contains_key(&ino) { return (ino, gen + 1); } }
         let ino = st.next_ino; st.next_ino += 1;
         (ino, 1)
     }
@@ -636,6 +641,8 @@ impl Synth {
         stamp_reset(n);
         let (parent, name, gen, stamp) = (n.parent, n.name.clone(), n.gen, n.stamp);
         st.gen_floor = st.gen_floor.max(gen);
+        if st.rtombs.len() >= RTOMBS_MAX { st.rtombs.clear(); }
+        st.rtombs.insert((parent, name.clone()), (ino, gen));
         st.nodes.remove(&ino);
         if let Some(s) = stamp { st.stamp_pool.push(s); }
         if let Some(k) = st.nodes.get_mut(&parent).and_then(|n| n.kids.as_mut()) { if k.dyn_ids.get(&name) == Some(&ino) { k.dyn_ids.remove(&name); } k.listing = None; }
