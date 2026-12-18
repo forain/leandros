@@ -29,6 +29,8 @@
 //! 12. an executable on tmpfs is mapped from the file's own pages (lazy, CoW): a copy of this binary in /tmp runs,
 //!     keeps initialised .data and zeroed .bss, survives being unlinked while running, and a forked child's store
 //!     to .data never reaches the parent or the file.
+//! 13. exec of a FIFO → EACCES (never opened for exec, no hang); a 04754 root file the (unprivileged) caller can read
+//!     but not execute → EACCES, never run with the owner's ids.
 //!
 //! Shape as sigtest2: musl crt1 -> main entry, "<name>: PASS"/"<name>: FAIL at
 //! step N" per check, "EXECTEST: PASS"/"EXECTEST: FAIL <n>" summary, exit
@@ -90,6 +92,10 @@ extern "C" {
     pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     pub fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     pub fn unlink(path: *const u8) -> c_int;
+    pub fn chmod(path: *const u8, mode: u32) -> c_int;
+    pub fn mkfifo(path: *const u8, mode: u32) -> c_int;
+    pub fn setuid(uid: u32) -> c_int;
+    pub fn setgid(gid: u32) -> c_int;
     pub fn exit(status: i32) -> !;
     pub fn _exit(status: i32) -> !;
     pub fn __errno_location() -> *mut c_int;
@@ -150,6 +156,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_exec_hides_cloexec_from_siblings() { failures += 1; }
     failures += test_bgfd_all();
     if !test_tmpfs_image() { failures += 1; }
+    if !test_fifo_eacces() { failures += 1; }
+    if !test_setuid_unexec_eacces() { failures += 1; }
     for base in [b"/tmp/.exectest-redir\0".as_slice(), b"/home/.exectest-redir\0".as_slice()] {
         for (i, c) in REDIR_CASES.iter().enumerate() {
             if !test_redir(base, c, i) { failures += 1; }
@@ -366,6 +374,50 @@ unsafe fn test_missing_interpreter_enoent() -> bool {
 
 unsafe fn test_self_interpreter_eloop() -> bool {
     exec_errno_is(b"self_interpreter_eloop\0", b"/bin/exectest-loop.sh\0", ELOOP)
+}
+
+// ── 13. exec opens the file once and checks that very file ─────────────────
+
+unsafe fn test_fifo_eacces() -> bool {
+    let path = b"/tmp/.exectest-fifo ";
+    unlink(path.as_ptr());
+    if mkfifo(path.as_ptr(), 0o755) != 0 { return fail_at(b"fifo_eacces\0", 1); }
+    let ok = exec_errno_is(b"fifo_eacces\0", path, EACCES);
+    unlink(path.as_ptr());
+    ok
+}
+
+unsafe fn test_setuid_unexec_eacces() -> bool {
+    let name = b"setuid_unexec_eacces\0";
+    let path = b"/tmp/.exectest-suid\0";
+    let src = open(b"/bin/exectest\0".as_ptr(), O_RDONLY);
+    if src < 0 { puts(b"setuid_unexec_eacces: SKIP (no /bin/exectest)\0".as_ptr()); return true; }
+    unlink(path.as_ptr());
+    let dst = open(path.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o755);
+    if dst < 0 { close(src); return fail_at(name, 1); }
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = read(src, buf.as_mut_ptr(), buf.len());
+        if n <= 0 { break; }
+        if write(dst, buf.as_ptr(), n as usize) != n { close(src); close(dst); return fail_at(name, 2); }
+    }
+    close(src); close(dst);
+    // root-owned, setuid, others may read but not execute
+    if chmod(path.as_ptr(), 0o4754) != 0 { unlink(path.as_ptr()); return fail_at(name, 3); }
+    let child = fork();
+    if child < 0 { unlink(path.as_ptr()); return fail_at(name, 4); }
+    if child == 0 {
+        if setgid(1000) != 0 || setuid(1000) != 0 { _exit(250); }
+        let argv: [*const u8; 3] = [path.as_ptr(), b"--exit0\0".as_ptr(), core::ptr::null()];
+        execve(path.as_ptr(), argv.as_ptr(), ENVP.as_ptr());
+        _exit(*__errno_location());
+    }
+    let mut st: c_int = 0;
+    let w = waitpid(child, &mut st, 0);
+    unlink(path.as_ptr());
+    if w != child || !wifexited(st) { return fail_at(name, 5); }
+    if wexitstatus(st) != EACCES { return fail_at(name, 6); }
+    report(name, true)
 }
 
 // ── 9. the session launcher is directly executable ─────────────────────────

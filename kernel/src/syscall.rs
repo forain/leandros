@@ -6603,18 +6603,51 @@ const SHEBANG_MAX_DEPTH: usize = 4;
 /// the demand-paging steal / VMO prepare all work from this fd, so a binary is
 /// opened once per exec. Closes the fd on drop unless `take`n.
 const EXEC_PROBE_BUF: usize = 4096;
-struct ExecProbe { fd: usize, buf: alloc::vec::Vec<u8> }
+struct ExecProbe { fd: usize, buf: alloc::vec::Vec<u8>, st: [u8; STAT_SIZE], id: (u8, u64, u64) }
+
+/// Identity of the open file behind `fd` (not its offset): what must stay the
+/// same from the probe to the load. Another thread of the process shares the fd
+/// table and could `dup2` a different file over the probe fd, so every use of
+/// the fd is bracketed by a comparison of this value.
+fn exec_ident(pid: u32, fd: usize) -> (u8, u64, u64) {
+    match vfs::vfs_get_node_kind(pid, fd) {
+        Some(vfs::VnodeKind::MountedFile { port, file_id }) => (1, port as u64, file_id as u64),
+        Some(vfs::VnodeKind::TmpFile { idx, ofd, .. }) => (2, idx as u64, ofd as u64),
+        Some(_) => (3, 0, 0),
+        None => (0, 0, 0),
+    }
+}
+/// (st_dev, st_ino, st_mode, st_uid, st_gid) of a stat buffer: `st_dev` and
+/// `st_ino` are the first two u64 on both ABIs.
+fn stat_ident(b: &[u8; STAT_SIZE]) -> (u64, u64, u32, u32, u32) {
+    let p = b.as_ptr() as usize;
+    let (u, g) = vfs::read_stat_owner(p);
+    unsafe { (((p) as *const u64).read_unaligned(), ((p + 8) as *const u64).read_unaligned(), vfs::read_stat_mode(p), u, g) }
+}
+const S_IFMT_X: u32 = 0o170000;
+const S_IFREG_X: u32 = 0o100000;
+
 impl ExecProbe {
-    fn open(path: &str) -> Option<ExecProbe> {
-        let fd = open_kernel_path(path, 0 /* O_RDONLY */, 0);
-        if fd < 0 { return None; }
+    /// Open `path` for exec: Ok(probe) with the first bytes read; Err(-13)
+    /// when it is not a regular file (FIFO, device, directory: never opened
+    /// for exec, and O_NONBLOCK so a FIFO cannot hang the open); Err(0) for
+    /// any other failure (the caller falls through to the old error path).
+    fn open(path: &str, pid: u32) -> Result<ExecProbe, isize> {
+        const O_NONBLOCK: usize = 0o4000;
+        let fd = open_kernel_path(path, O_NONBLOCK, 0);
+        if fd < 0 { return Err(0); }
         let fd = fd as usize;
+        let id = exec_ident(pid, fd);
+        let mut st = [0u8; STAT_SIZE];
+        if fstat_into(fd, st.as_mut_ptr() as usize, false) < 0 { let _ = sys_close(fd); return Err(0); }
+        if stat_ident(&st).2 & S_IFMT_X != S_IFREG_X { let _ = sys_close(fd); return Err(-13); }
         let mut buf = alloc::vec![0u8; EXEC_PROBE_BUF];
         let got = read_fd_upto(fd, &mut buf);
-        if got < 0 { let _ = sys_close(fd); return None; }
+        if got < 0 || exec_ident(pid, fd) != id { let _ = sys_close(fd); return Err(0); }
         buf.truncate(got as usize);
-        Some(ExecProbe { fd, buf })
+        Ok(ExecProbe { fd, buf, st, id })
     }
+    fn intact(&self, pid: u32) -> bool { exec_ident(pid, self.fd) == self.id }
     /// Hand the fd and the bytes to the caller; nothing is closed here.
     fn take(mut self) -> (usize, alloc::vec::Vec<u8>) {
         let fd = self.fd;
@@ -6707,7 +6740,7 @@ fn exec_permitted(kp: &KPath, pid: u32) -> isize {
 /// privileges". The setuid launcher of the Claude Code CLI (/bin/claude,
 /// 04755 root) relies on the bit: before this the kernel ignored it, so a
 /// setuid program simply ran with its caller's ids.
-fn exec_setid(kp: &KPath, pid: u32, fd: Option<usize>) -> (Option<u32>, Option<u32>) {
+fn exec_setid(kp: &KPath, pid: u32, fst: Option<&[u8; STAT_SIZE]>) -> (Option<u32>, Option<u32>) {
     const S_ISUID: u32 = 0o4000;
     const S_ISGID: u32 = 0o2000;
     const S_IXGRP: u32 = 0o010;
@@ -6723,8 +6756,8 @@ fn exec_setid(kp: &KPath, pid: u32, fd: Option<usize>) -> (Option<u32>, Option<u
     // The mode and owner come from the very inode the loader reads (fstat of the
     // exec fd), not from a second path lookup that could name another file.
     let mut stat_buf = [0u8; STAT_SIZE];
-    let sr = match fd {
-        Some(fd) => fstat_into(fd, stat_buf.as_mut_ptr() as usize, false),
+    let sr = match fst {
+        Some(b) => { stat_buf.copy_from_slice(b); 0 }
         None => {
             let msg = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, stat_buf.as_mut_ptr() as u64]);
             vfs_reply_val(&vfs::handle(&msg, pid))
@@ -7072,9 +7105,10 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
             Ok(s) => s,
             Err(_) => return -2,
         };
-        let p = match ExecProbe::open(cur) {
-            Some(p) => p,
-            None => break, // unreadable: the ELF path below reports it
+        let p = match ExecProbe::open(cur, pid) {
+            Ok(p) => p,
+            Err(0) => break, // unreadable: the ELF path below reports it
+            Err(e) => return e, // not a regular file
         };
         if p.buf.len() < 2 || &p.buf[..2] != b"#!" { probe = Some(p); break; }
         // A script: its fd is not needed again, only its first line.
@@ -7121,13 +7155,24 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // Set-user-ID / set-group-ID (Linux `bprm_fill_uid`): taken from the
     // file actually loaded, the interpreter of a `#!` script, never the
     // script itself. Applied past the point of no return below.
-    let (setid_uid, setid_gid) = exec_setid(&kpath, pid, probe.as_ref().map(|p| p.fd));
-    let (cur_uid, cur_gid) = (sched::current_uid(), sched::current_gid());
-    let new_euid = setid_uid.unwrap_or_else(sched::current_euid);
-    let new_egid = setid_gid.unwrap_or_else(sched::current_egid);
-    // AT_SECURE: the new image runs with ids its invoker does not have, so
-    // the dynamic loader and libc must distrust the environment (LD_*).
-    let at_secure = new_euid != cur_uid || new_egid != cur_gid;
+    //
+    // The permission answer above is about the file the PATH names; the file
+    // opened (and loaded, and whose set-id bits count) is the probe's. They
+    // must be the same inode, or a rename between the two could run a file the
+    // caller may not execute, with its owner's ids.
+    if let Some(p) = probe.as_ref() {
+        let mut sb = [0u8; STAT_SIZE];
+        let msg = make_vfs_msg(vfs::VFS_STAT, &[kpath.ptr() as u64, sb.as_mut_ptr() as u64]);
+        if vfs_reply_val(&vfs::handle(&msg, pid)) >= 0 {
+            if stat_ident(&sb) != stat_ident(&p.st) { return -13; }
+        } else if p.id.0 == 1 || p.id.0 == 2 {
+            return -13; // the named file vanished or changed: not the one opened
+        }
+        if !p.intact(pid) { return -13; }
+    }
+    let (setid_uid0, setid_gid0) = exec_setid(&kpath, pid, probe.as_ref().map(|p| &p.st));
+    let cur_uid = sched::current_uid();
+    let cur_gid = sched::current_gid();
 
     let path = match core::str::from_utf8(kpath.bytes()) {
         Ok(s) => s,
@@ -7146,6 +7191,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // for anything the header probe rejects.
     let mut exec_cap: usize = 0;
     let mut header_data: Option<alloc::vec::Vec<u8>> = None;
+    let probe_id = probe.as_ref().map(|p| p.id);
 
     let probe_kind = probe.as_ref().and_then(|p| vfs::vfs_get_node_kind(pid, p.fd));
     let mounted = matches!(probe_kind, Some(vfs::VnodeKind::MountedFile { .. }));
@@ -7159,6 +7205,11 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         // sched::tgid_of below (else steal returns None → demand-paging fast path
         // is silently skipped).
         match vfs::steal_mounted_file(sched::tgid_of(pid), fd) {
+            Some((port, file_id)) if probe_id != Some((1, port as u64, file_id as u64)) => {
+                // Another file was swapped under the probe fd: not what was checked.
+                fscore::fast::close(port, file_id as u64);
+                return -13;
+            }
             Some((port, file_id)) => match exec_file_register(port, file_id) {
                 Some(cap) => {
                     file_name_note(cap, kpath.bytes());
@@ -7181,6 +7232,9 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     let mut tmp_img: Option<(usize, u64)> = None; // (fd, vmo)
     if exec_cap == 0 && tmpkind {
         let tmp_hdr = probe.take().and_then(|p| { let (fd, b) = p.take(); exec_header_fd(fd, pid, true, Some(b)) });
+        if let Some((fd, _)) = tmp_hdr {
+            if probe_id != Some(exec_ident(pid, fd)) { let _ = sys_close(fd); return -13; }
+        }
         if let Some((fd, hdr)) = tmp_hdr {
             let size = sys_lseek(fd, 0, 2 /* SEEK_END */);
             let vmo = if size > 0 && elf::lazy_vmo_ok(&hdr) && elf::fits_in(&hdr, size as usize) {
@@ -7194,6 +7248,15 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     }
     drop(probe); // an eager-loaded binary's probe fd: closed before the load
     let lazy_hdr = exec_cap != 0 || tmp_img.is_some();
+    // Set-id applies only to an image loaded from the very file that was
+    // checked (the probe fd); the eager fallback re-reads by path, so it gets
+    // no privilege.
+    let (setid_uid, setid_gid) = if lazy_hdr { (setid_uid0, setid_gid0) } else { (None, None) };
+    let new_euid = setid_uid.unwrap_or_else(sched::current_euid);
+    let new_egid = setid_gid.unwrap_or_else(sched::current_egid);
+    // AT_SECURE: the new image runs with ids its invoker does not have, so
+    // the dynamic loader and libc must distrust the environment (LD_*).
+    let at_secure = new_euid != cur_uid || new_egid != cur_gid;
 
     let vfs_elf_data = if !lazy_hdr { read_file_from_vfs(path) } else { None };
 
