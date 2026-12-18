@@ -103,8 +103,11 @@ pub const FA_RANDOM: u8 = 1;
 pub const FA_SEQ: u8 = 2;
 /// Largest adaptive window (pages).
 const FA_MAX: usize = 64;
-static FAADAPT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
-/// `mm.faadapt=0` turns adaptive fault-around off (fixed `mm.fawin` window).
+static FAADAPT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Fault-around runs mapped with a grown (above `mm.fawin`) window; /proc/lockstat `prof_fagrow`.
+pub static FA_GROWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// `mm.faadapt=1` enables auto-growth of the window on sequential faults (default off);
+/// madvise RANDOM/SEQUENTIAL/NORMAL hints are always honoured.
 pub fn set_fault_adapt(on: bool) { FAADAPT.store(on, core::sync::atomic::Ordering::Relaxed); }
 
 // ── File-backed VMA hooks ─────────────────────────────────────────────────────
@@ -1594,9 +1597,9 @@ impl AddressSpace {
                         // whole file-offset-aligned window around the fault (pages before it
                         // too); otherwise the window starts at the fault and runs forward.
                         let base = FAWIN.load(Ordering::Relaxed);
-                        let (win, grown) = if !FAADAPT.load(Ordering::Relaxed) { (base, false) }
-                            else if region.fa.adv == FA_RANDOM { (1, false) }
+                        let (win, grown) = if region.fa.adv == FA_RANDOM { (1, false) }
                             else if region.fa.adv == FA_SEQ { (FA_MAX.max(base), true) }
+                            else if !FAADAPT.load(Ordering::Relaxed) { (base, false) }
                             else if region.fa.win != 0 && region.fa.next as usize == page_idx {
                                 let w = (region.fa.win as usize * 2).min(FA_MAX).max(base);
                                 (w, w > base)
@@ -1641,7 +1644,8 @@ impl AddressSpace {
                             k += 1;
                         }
                         for &ph in &run[k..got] { crate::pageref::unref_or_free(ph, 0); }
-                        region.fa.next = (page_idx + 1 + m) as u32;
+                        region.fa.next = (page_idx + 1 + k) as u32;
+                        if grown { FA_GROWN.fetch_add(1, Ordering::Relaxed); }
                         region.fa.win = win as u8;
                         // The run is done: skip the per-page loop.
                         i = FAULT_AROUND_PAGES;
@@ -2123,6 +2127,7 @@ impl AddressSpace {
         }
 
         // Convert eager → per-page lazy in place, then peel the tail pages off.
+        let head_adv = self.regions[idx].as_ref().map_or(0, |r| r.fa.adv);
         let (r_end, tail_pages, flags, prot, map_flags,
              file_cap, right_off, right_len, cow, tail_written,
              tail_shm, tail_shm_pgoff, tail_vmo) = {
@@ -2193,7 +2198,7 @@ impl AddressSpace {
             shm: tail_shm,
             shm_pgoff: tail_shm_pgoff,
             vmo: tail_vmo,
-            fa: FaState::default(),
+            fa: FaState { adv: head_adv, ..Default::default() },
         };
 
         match self.regions.iter().position(|r| r.is_none()) {
@@ -3351,14 +3356,18 @@ impl AddressSpace {
         let end = match addr.checked_add((len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)) {
             Some(e) => e, None => return -12 };
         if end == addr { return 0; }
-        self.split_at(addr);
-        self.split_at(end);
+        let is_file = |r: &VmaRegion| r.file_cap != 0 && r.file_cap != usize::MAX;
+        for b in [addr, end] {
+            let file = self.regions.iter().flatten()
+                .any(|r| r.start < b && b < r.end && is_file(r));
+            if file { self.split_at(b); }
+        }
         let mut covered = 0usize;
         for r in self.regions.iter_mut().filter_map(|r| r.as_mut()) {
             if r.end <= addr || r.start >= end { continue; }
             if r.start >= addr && r.end <= end {
                 covered += r.end - r.start;
-                r.fa = FaState { next: 0, win: 0, adv };
+                if is_file(r) { r.fa = FaState { next: 0, win: 0, adv }; }
             }
         }
         if covered != end - addr { -12 } else { 0 }

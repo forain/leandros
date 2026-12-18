@@ -1737,7 +1737,9 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     mm::vmm::set_fault_around(
         cmdline_knob("mm.fawin").and_then(|v| v.parse().ok()).unwrap_or(16),
         cmdline_knob("mm.faalign").map_or(false, |v| v != "0"));
-    mm::vmm::set_fault_adapt(cmdline_knob("mm.faadapt").map_or(true, |v| v != "0"));
+    let faadapt = cmdline_knob("mm.faadapt").map_or(false, |v| v != "0");
+    mm::vmm::set_fault_adapt(faadapt);
+    serial_print_str(if faadapt { "[mm] fault-around: adaptive growth on\n" } else { "[mm] fault-around: adaptive growth off\n" });
     mm::pageref::REFAUDIT.store(cmdline_knob("mm.refaudit").map_or(false, |v| v != "0"), Ordering::Relaxed);
     if cmdline_knob("mm.pcp").map_or(false, |v| v == "0") { mm::buddy::pcp_disable(); }
     if cmdline_knob("mm.mag").map_or(false, |v| v == "0") { mm::slab::mag_disable(); }
