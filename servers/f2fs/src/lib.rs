@@ -8519,6 +8519,14 @@ pub fn dev_mounted(dev_idx: usize) -> bool {
     lock_mounts().iter().any(|s| s.as_ref().map_or(false, |m| m.dev == dev_idx))
 }
 
+/// IPC port of the volume mounted at `prefix`.
+pub fn port_of_prefix(prefix: &str) -> Option<u32> {
+    lock_mounts().iter().find_map(|s| s.as_ref().filter(|m| m.mount_prefix == prefix).map(|m| m.port))
+}
+
+/// Write back every dirty page (mapped ones too) of the volume on `port`, before `unmount` takes the mount lock.
+pub fn flush_all(port: u32) { fsimpl::flush_all(port); }
+
 /// Unmount the F2FS volume mounted at `mount_point`.
 /// Returns true on success, false if no volume was mounted at that point.
 pub fn unmount(mount_point: &str) -> bool {
@@ -8541,7 +8549,8 @@ pub fn unmount(mount_point: &str) -> bool {
             // Orphans still held by a mapping go first (lane f2fsfu).
             if !ms.read_only {
                 for ino in core::mem::take(&mut ms.orphans) { reclaim_orphan(&mut ms, ino, true); }
-                write_checkpoint(&mut ms, true);
+                // A failed checkpoint (I/O error) still tears down, like Linux; report it once.
+                if !write_checkpoint(&mut ms, true) { dbg_str("[F2FS] unmount: umount checkpoint failed\n"); }
             }
             if ms.cache.icsum.is_some() {
                 dbg_str("[F2FS] inode checksums at unmount: ok ");

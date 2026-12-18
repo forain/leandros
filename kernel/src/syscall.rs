@@ -11856,8 +11856,28 @@ pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize
     Some(r)
 }
 
-pub(crate) fn umount_f2fs(target_str: &str, _umount_flags: usize) -> Option<isize> {
+/// umount of an f2fs volume. Without MNT_FORCE / MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
+/// inside, or an overlay stacked on it is EBUSY (what xfs/serve do). Every dirty page, mapped ones included, is written
+/// back BEFORE the mount lock is taken (writepages takes it); the TOCTOU between check and teardown is accepted.
+pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize> {
+    let port = f2fs_server::port_of_prefix(target_str)?;
+    let (force, detach) = (umount_flags & 1 != 0, umount_flags & 2 != 0);
+    let plain = !force && !detach;
+    let busy = || {
+        drain_map_holds();
+        let t = target_str.trim_end_matches('/'); // "/" -> "": every cwd/root is below it
+        let mns = sched::current_mntns();
+        fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port) || fscore::stack::pinned(port)
+            || sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns)
+    };
+    if plain && busy() { return Some(-16); }
+    let range = fscore::fast::key_range_of_port(port);
+    f2fs_server::flush_all(port);
+    // A holder that appeared during the (sleeping) flush: still EBUSY, nothing torn down.
+    if plain && busy() { return Some(-16); }
     if f2fs_server::unmount(target_str) {
+        // The old superblock's cached pages are dead; drop_file detaches frames a mapping still holds.
+        if let Some((lo, hi)) = range { mm::pagecache::drop_range(lo, hi); }
         if target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
         Some(0)
     } else { None }

@@ -24,6 +24,7 @@ mod orphan;
 mod orphanreuse;
 mod ostree;
 mod trunc;
+mod umountbusy;
 mod wberr;
 mod umdl;
 
@@ -98,6 +99,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 let n = |i: usize, d: u64| if argc as usize > i { let mut v = 0u64; for &c in arg(argv, i) { if c.is_ascii_digit() { v = v * 10 + (c - b'0') as u64; } } v } else { d };
                 return stress::stress(dir, n(3, 60), n(4, 8));
             }
+            b"umountbusy" => return umountbusy::umountbusy(dir),
             b"mmaporphan" => return orphan::mmaporphan(dir),
             b"getflags" => return orphan::getflags(dir),
             b"holdorphan" => return orphan::holdorphan(dir),
