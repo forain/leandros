@@ -80,10 +80,12 @@ core::arch::global_asm!(
     ".global __uaccess_copy",
     ".global __uaccess_start",
     ".global __uaccess_end",
+    ".global __uaccess_slow",
     // x0 = dst, x1 = src, x2 = len  ->  x0 = bytes not copied. Every
-    // faulting instruction lies in [__uaccess_start, __uaccess_end); x2 is
-    // only decremented after a chunk was stored, so at a fault it is the
-    // count not yet copied (the 8-byte loop may over-report by up to 7).
+    // faulting instruction lies in [__uaccess_start, __uaccess_end); x0-x2
+    // only advance after a block was stored, so at a fault they describe
+    // the block start; the fixup resumes at __uaccess_slow (byte loop, exact
+    // count). GPR-only (ldp/stp x): the kernel must not touch FP/SIMD.
     "__uaccess_copy:",
     "    adrp x5, {pan}",
     "    ldrb w5, [x5, :lo12:{pan}]",
@@ -92,22 +94,65 @@ core::arch::global_asm!(
     "    .inst 0xd500409f",        // msr pan, #0
     "0:",
     "__uaccess_start:",
-    "1:  cmp x2, #8",
-    "    b.lo 2f",
-    "    ldr x3, [x1], #8",
-    "    str x3, [x0], #8",
-    "    sub x2, x2, #8",
-    "    b 1b",
-    "2:  cbz x2, 3f",
-    "    ldrb w3, [x1], #1",
-    "    strb w3, [x0], #1",
-    "    sub x2, x2, #1",
-    "    b 2b",
-    "3:",
+    // Fast path. Pointers and x2 are only advanced after a block was fully
+    // stored, so at any fault they describe the start of that block.
+    "    cmp  x2, #64",
+    "    b.lo 3f",
+    "    neg  x6, x0",
+    "    ands x6, x6, #15",      // bytes to 16-align the destination
+    "    b.eq 2f",
+    "1:  ldrb w3, [x1]",
+    "    strb w3, [x0]",
+    "    add  x1, x1, #1",
+    "    add  x0, x0, #1",
+    "    sub  x2, x2, #1",
+    "    subs x6, x6, #1",
+    "    b.ne 1b",
+    "    cmp  x2, #64",
+    "    b.lo 3f",
+    "2:  ldp  x6, x7, [x1]",
+    "    ldp  x8, x9, [x1, #16]",
+    "    ldp  x10, x11, [x1, #32]",
+    "    ldp  x12, x13, [x1, #48]",
+    "    stp  x6, x7, [x0]",
+    "    stp  x8, x9, [x0, #16]",
+    "    stp  x10, x11, [x0, #32]",
+    "    stp  x12, x13, [x0, #48]",
+    "    add  x1, x1, #64",
+    "    add  x0, x0, #64",
+    "    sub  x2, x2, #64",
+    "    cmp  x2, #64",
+    "    b.hs 2b",
+    "3:  cmp  x2, #16",
+    "    b.lo 4f",
+    "    ldp  x6, x7, [x1]",
+    "    stp  x6, x7, [x0]",
+    "    add  x1, x1, #16",
+    "    add  x0, x0, #16",
+    "    sub  x2, x2, #16",
+    "    b    3b",
+    "4:  cbz  x2, __uaccess_end",
+    "    ldrb w3, [x1]",
+    "    strb w3, [x0]",
+    "    add  x1, x1, #1",
+    "    add  x0, x0, #1",
+    "    sub  x2, x2, #1",
+    "    b    4b",
+    // Unresolved fault in the fast path lands here: finish byte by byte so
+    // the count not copied is exact. A fault in this loop lands at
+    // __uaccess_end with x2 = bytes left.
+    "__uaccess_slow:",
+    "5:  cbz  x2, __uaccess_end",
+    "    ldrb w3, [x1]",
+    "    strb w3, [x0]",
+    "    add  x1, x1, #1",
+    "    add  x0, x0, #1",
+    "    sub  x2, x2, #1",
+    "    b    5b",
     "__uaccess_end:",
-    "    cbz  w5, 4f",
+    "    cbz  w5, 6f",
     "    msr  S3_0_C4_C2_3, x4",   // restore the caller's PAN
-    "4:  mov x0, x2",
+    "6:  mov x0, x2",
     "    ret",
     pan = sym PAN_MODE,
 );
@@ -324,6 +369,8 @@ extern "C" {
     fn __uaccess_cmpxchg32(addr: usize, old: u32, new: u32, observed: *mut u32) -> u32;
     static __uaccess_start: u8;
     static __uaccess_end: u8;
+    #[cfg(target_arch = "aarch64")]
+    static __uaccess_slow: u8;
     static __uaccess_cx_start: u8;
     static __uaccess_cx_end: u8;
     static __uaccess_cx_fault: u8;
@@ -340,6 +387,11 @@ extern "C" {
 pub fn fixup(pc: usize) -> Option<usize> {
     let start = core::ptr::addr_of!(__uaccess_start) as usize;
     let end = core::ptr::addr_of!(__uaccess_end) as usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let slow = core::ptr::addr_of!(__uaccess_slow) as usize;
+        if pc >= start && pc < slow { return Some(slow); }
+    }
     if pc >= start && pc < end { return Some(end); }
     let start = core::ptr::addr_of!(__uaccess_cx_start) as usize;
     let end = core::ptr::addr_of!(__uaccess_cx_end) as usize;

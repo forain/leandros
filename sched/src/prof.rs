@@ -157,6 +157,7 @@ pub static AS_T0: [AtomicU64; MC] = [const { AtomicU64::new(0) }; MC];
 /// Append the profile lines to `s` (empty when never enabled).
 pub fn fmt(s: &mut alloc::string::String) {
     if mm::pageref::REFAUDIT.load(Relaxed) { refaudit(s); }
+    let _ = writeln!(s, "prof_fagrow {}", mm::vmm::FA_GROWN.load(Relaxed));
     for i in 0..16 { let v = ASC[i].load(Relaxed); if v != 0 { let _ = writeln!(s, "prof_asc {} {}", i, v); } }
     for i in 0..16 { let v = mm::lockprof::SEG[i].load(Relaxed); if v != 0 { let _ = writeln!(s, "prof_seg {} {}", i, v); } }
     let _ = writeln!(s, "prof {}", if on() { "on" } else { "off" });
