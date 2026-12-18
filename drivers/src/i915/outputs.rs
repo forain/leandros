@@ -167,6 +167,7 @@ fn sim_edid(ddi: u8) -> alloc::vec::Vec<u8> {
 /// loss on the lit sink). Sets the simulated sink state and raises the same pulse bits
 /// the PCH ISR would, so `i915-hpd` runs reprobe -> hpd_event -> uevent as on hardware.
 fn sim_hpd(ddi: u32, ev: u32) {
+    if (5..=8).contains(&ev) { return force_hpd(ddi, ev); }
     if !sim_on() || !(1..=2).contains(&ddi) { return; }
     let shift = (ddi - 1) * 8;
     match ev {
@@ -176,6 +177,53 @@ fn sim_hpd(ddi: u32, ev: u32) {
     }
     ilog!("outputs: simulated HPD DDI-{} {} (plug mask 0x{:x})", (b'A' + ddi as u8) as char,
         match ev { 0 => "unplug", 1 => "plug", _ => "short pulse" }, SIM_PLUG.load(Ordering::Relaxed));
+    HPD_WAKE.up();
+}
+
+/// Forced HPD line (real or fake hardware), like Linux `/sys/class/drm/cardN-*/status`
+/// `off|on|detect`: bit `ddi` forces the live bit low, bit `8 + ddi` forces it high.
+/// Set by `i915.hpd_force=B:off,C:on` (DDI letters B/C/D) or the root ioctl 0x100B
+/// events 5 (force off), 6 (force on), 7 (release), 8 (inject a long pulse, no force).
+static HPD_FORCE: AtomicU32 = AtomicU32::new(0);
+
+/// Apply the forced HPD state to a raw live mask (SDEISR bits 21..23).
+fn apply_force(raw: u32) -> u32 {
+    let f = HPD_FORCE.load(Ordering::Relaxed);
+    let mut v = raw;
+    for d in 1..4u32 {
+        let bit = 1 << (20 + d);
+        if f & (1 << d) != 0 { v &= !bit; }
+        if f & (1 << (8 + d)) != 0 { v |= bit; }
+    }
+    v
+}
+
+/// Parse `i915.hpd_force` (`B:off`, `C:on`, comma separated) into the force mask.
+fn parse_force(s: &str) -> u32 {
+    let mut f = 0u32;
+    for t in s.split(',') {
+        let mut it = t.splitn(2, ':');
+        let (Some(p), Some(a)) = (it.next(), it.next()) else { continue };
+        let ddi = match p { "B" | "b" => 1u32, "C" | "c" => 2, "D" | "d" => 3, _ => continue };
+        match a { "off" => f |= 1 << ddi, "on" => f |= 1 << (8 + ddi), _ => {} }
+    }
+    f
+}
+
+/// Events 5..8 of 0x100B on any device: force off / on / release / inject a pulse.
+fn force_hpd(ddi: u32, ev: u32) {
+    if !(1..=3).contains(&ddi) { return; }
+    let shift = (ddi - 1) * 8;
+    let bits = (1 << ddi) | (1 << (8 + ddi));
+    match ev {
+        5 => { HPD_FORCE.fetch_and(!bits, Ordering::AcqRel); HPD_FORCE.fetch_or(1 << ddi, Ordering::AcqRel); }
+        6 => { HPD_FORCE.fetch_and(!bits, Ordering::AcqRel); HPD_FORCE.fetch_or(1 << (8 + ddi), Ordering::AcqRel); }
+        7 => { HPD_FORCE.fetch_and(!bits, Ordering::AcqRel); }
+        _ => {}
+    }
+    HPD_PENDING.fetch_or(2 << shift | 1 << 31, Ordering::AcqRel);
+    ilog!("outputs: hpd force DDI-{} {} (force mask 0x{:x})", (b'A' + ddi as u8) as char,
+        match ev { 5 => "off", 6 => "on", 7 => "release", _ => "inject" }, HPD_FORCE.load(Ordering::Relaxed));
     HPD_WAKE.up();
 }
 
@@ -246,8 +294,13 @@ pub(super) fn init(d: &Device) {
     FAKE.store(d.fake, Ordering::Release);
     if sim_on() {
         SIM_PLUG.store(opt("i915.sim_plug").unwrap_or(0) as u32 & 6, Ordering::Release);
-        crate::kenv::kms::register_fake_hpd(sim_hpd);
     }
+    if let Some(w) = super::word("i915.hpd_force") {
+        let f = parse_force(w);
+        HPD_FORCE.store(f, Ordering::Release);
+        ilog!("outputs: i915.hpd_force={} -> force mask 0x{:x}", w, f);
+    }
+    crate::kenv::kms::register_fake_hpd(sim_hpd);
     let m = d.mmio;
     let mut ports = VBT_PORTS.lock().clone();
     let src = if !ports.is_empty() { "VBT" } else {
@@ -334,8 +387,7 @@ fn mode_ok(m: &Mmio, c: &Conn, t: &KmsTiming) -> bool {
 }
 
 fn hpd_live(m: &Mmio, ddi: u8) -> bool {
-    if FAKE.load(Ordering::Relaxed) { return sim_plugged(ddi as u32); }
-    m.r(SDEISR) & (1 << (20 + ddi as u32)) != 0
+    live_bits(m) & (1 << (20 + ddi as u32)) != 0
 }
 
 /// Possible-CRTC mask of extra `i`: 0 until a second pipe can drive the port.
@@ -621,7 +673,8 @@ fn gmbus_read_edid_inner(m: &Mmio, pin: u8, blk: usize, edid: &mut [u8; 128]) ->
 
 /// Live DDI B/C/D bits of SDEISR (SPT: 21..23).
 fn live_bits(m: &Mmio) -> u32 {
-    if FAKE.load(Ordering::Relaxed) { (SIM_PLUG.load(Ordering::Relaxed) & 6) << 20 } else { m.r(SDEISR) & (7 << 21) }
+    let raw = if FAKE.load(Ordering::Relaxed) { (SIM_PLUG.load(Ordering::Relaxed) & 6) << 20 } else { m.r(SDEISR) & (7 << 21) };
+    apply_force(raw)
 }
 
 /// Enable the HPD interrupt (unless `i915.hpd=0`) and start `i915-hpd`.
