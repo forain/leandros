@@ -175,3 +175,142 @@ fn component_cache_follows_unlink_and_create() {
     for _ in 0..3 { assert_eq!(ok("/d/a"), a2.ino.0); }
     assert_ne!(a2.ino.0, a.0);
 }
+
+/// A lookup's negative fill (made from a pre-create filesystem answer) must never replace the positive dentry a
+/// create seeded, nor land after the create's invalidation: the stale-negative-forever race of the mount storm.
+#[test]
+fn negative_fill_never_overwrites_a_create() {
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let root = fs.root();
+    let sv = Serve::new(fs.clone(), "/");
+    let h = FakeHost::new("");
+    let walk = |p: &str| sv.walk(&h, p.as_bytes(), p.as_bytes(), true, &xattr::Cred::ROOT, &cx).map(|n| n.ino);
+    // Case 1: the fill read its seq before the create; the create invalidates, the fill arrives after.
+    let seq = sv.__test_inval_seq();
+    let x = fs.create(root, b"x", NewNode::Reg, 0o644, &cx).unwrap();
+    sv.inval_entry(root.0, b"x");
+    sv.drop_inode(root.0);
+    sv.__test_fill_neg(&h, root.0, b"x", seq);
+    assert!(matches!(walk("/x"), Ok(i) if i == x.ino.0), "stale negative fill survived an invalidation");
+    // Case 2 (tests the overwrite POLICY of fills, not a linearizable interleaving): seq unchanged since the fill read it, but a seeded positive dentry is already there.
+    let y = fs.create(root, b"y", NewNode::Reg, 0o644, &cx).unwrap();
+    let seq = sv.__test_inval_seq();
+    sv.seed(&h, root.0, b"y", &y);
+    sv.__test_fill_neg(&h, root.0, b"y", seq);
+    for _ in 0..3 { assert!(matches!(walk("/y"), Ok(i) if i == y.ino.0), "negative fill overwrote a seeded dentry"); }
+}
+
+/// unlink vs create of the same name: unlink's negative dentry (checked at seq0 + 3 under the bucket lock) must not
+/// replace the positive dentry a concurrent create seeded after unlink's own three invalidations.
+#[test]
+fn unlink_negative_never_overwrites_a_create() {
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let root = fs.root();
+    let sv = Serve::new(fs.clone(), "/");
+    let h = FakeHost::new("");
+    let walk = |p: &str| sv.walk(&h, p.as_bytes(), p.as_bytes(), true, &xattr::Cred::ROOT, &cx).map(|n| n.ino);
+    let a = fs.create(root, b"u", NewNode::Reg, 0o644, &cx).unwrap();
+    let seq0 = sv.__test_inval_seq();
+    fs.unlink(root, b"u", false, &cx).unwrap();
+    sv.inval_entry(root.0, b"u"); sv.drop_inode(root.0); sv.drop_inode(a.ino.0); // seq0 + 3
+    // the create of the same name runs now: fs.create, drop_inode, seed
+    let sq = sv.__test_inval_seq();
+    let b = fs.create(root, b"u", NewNode::Reg, 0o644, &cx).unwrap();
+    sv.drop_inode(root.0);
+    sv.seed_at(&h, root.0, b"u", &b, sq + 1);
+    // unlink resumes: its negative insert must be refused (seq moved past seq0 + 3)
+    sv.__test_unlink_neg(&h, root.0, b"u", seq0);
+    for _ in 0..3 { assert!(matches!(walk("/u"), Ok(i) if i == b.ino.0), "unlink's negative dentry overwrote a create"); }
+}
+
+/// create vs unlink of the new name: the create's seed (carrying the seq it expected) must not cache a positive
+/// dentry for an inode a complete unlink retired in between.
+#[test]
+fn create_seed_skipped_after_unlink() {
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let root = fs.root();
+    let sv = Serve::new(fs.clone(), "/");
+    let h = FakeHost::new("");
+    let walk = |p: &str| sv.walk(&h, p.as_bytes(), p.as_bytes(), true, &xattr::Cred::ROOT, &cx).map(|n| n.ino);
+    let sq = sv.__test_inval_seq();
+    let e = fs.create(root, b"z", NewNode::Reg, 0o644, &cx).unwrap();
+    sv.drop_inode(root.0); // create's own bump: sq + 1
+    // a whole unlink of the new name completes before the create's seed
+    fs.unlink(root, b"z", false, &cx).unwrap();
+    sv.inval_entry(root.0, b"z"); sv.drop_inode(root.0); sv.drop_inode(e.ino.0);
+    sv.seed_at(&h, root.0, b"z", &e, sq + 1);
+    for _ in 0..3 { assert!(matches!(walk("/z"), Err(Wr::E(en)) if en == ENOENT), "seed cached an unlinked inode"); }
+}
+
+/// READDIRPLUS-style fill: a listing read before an unlink must not re-cache the unlinked name afterwards.
+#[test]
+fn seed_fill_dropped_after_unlink() {
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let root = fs.root();
+    let sv = Serve::new(fs.clone(), "/");
+    let h = FakeHost::new("");
+    let walk = |p: &str| sv.walk(&h, p.as_bytes(), p.as_bytes(), true, &xattr::Cred::ROOT, &cx).map(|n| n.ino);
+    let e = fs.create(root, b"w", NewNode::Reg, 0o644, &cx).unwrap();
+    let seq = sv.fill_seq(); // before the listing request
+    fs.unlink(root, b"w", false, &cx).unwrap();
+    sv.inval_entry(root.0, b"w"); sv.drop_inode(root.0); sv.drop_inode(e.ino.0);
+    sv.seed_fill(&h, root.0, b"w", &e, seq); // the stale listing arrives
+    for _ in 0..3 { assert!(matches!(walk("/w"), Err(Wr::E(en)) if en == ENOENT), "stale listing re-cached an unlinked name"); }
+}
+
+/// A create whose seed loses the race against an unrelated invalidation must still retire the stale negative
+/// dentry an earlier lookup left for the name (ostree "opendir staging-N: ENOENT").
+#[test]
+fn lost_create_seed_retires_stale_negative() {
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let root = fs.root();
+    let sv = Serve::new(fs.clone(), "/");
+    let h = FakeHost::new("");
+    let walk = |p: &str| sv.walk(&h, p.as_bytes(), p.as_bytes(), true, &xattr::Cred::ROOT, &cx).map(|n| n.ino);
+    assert!(walk("/s").is_err()); // caches a negative dentry
+    let sq = sv.__test_inval_seq();
+    let e = fs.create(root, b"s", NewNode::Reg, 0o644, &cx).unwrap();
+    sv.drop_inode(root.0);
+    sv.drop_inode(12345); // unrelated concurrent invalidation
+    sv.seed_at(&h, root.0, b"s", &e, sq + 1);
+    assert!(matches!(walk("/s"), Ok(i) if i == e.ino.0), "stale negative dentry survived a lost seed");
+}
+
+/// N parallel creates in one directory after negative lookups: no ENOENT for any created name, and lost seeds do not
+/// cascade (retiring does not move inval_seq).
+#[test]
+fn parallel_creates_never_enoent() {
+    let fs = RamFs::new();
+    let root = fs.root();
+    let sv = std::sync::Arc::new(Serve::new(fs.clone(), "/"));
+    let names: Vec<String> = (0..64).map(|i| format!("n{i}")).collect();
+    {
+        let h = FakeHost::new("");
+        let cx = Cx::root();
+        for n in &names { let p = format!("/{n}"); assert!(sv.walk(&h, p.as_bytes(), p.as_bytes(), true, &xattr::Cred::ROOT, &cx).is_err()); }
+    }
+    let mut th = vec![];
+    for t in 0..4 {
+        let (fs, sv, names) = (fs.clone(), sv.clone(), names.clone());
+        th.push(std::thread::spawn(move || {
+            let (h, cx) = (FakeHost::new(""), Cx::root());
+            for n in names.iter().skip(t).step_by(4) {
+                let sq = sv.__test_inval_seq();
+                let e = fs.create(root, n.as_bytes(), NewNode::Reg, 0o644, &cx).unwrap();
+                sv.drop_inode(root.0);
+                sv.seed_at(&h, root.0, n.as_bytes(), &e, sq + 1);
+                let p = format!("/{n}");
+                let r = sv.walk(&h, p.as_bytes(), p.as_bytes(), true, &xattr::Cred::ROOT, &cx).map(|x| x.ino);
+                assert!(matches!(r, Ok(i) if i == e.ino.0), "ENOENT/stale for {n}");
+            }
+        }));
+    }
+    for t in th { t.join().unwrap(); }
+    // inval_seq moved only by the creators' own drop_inode calls (one each): retiring added nothing.
+    assert_eq!(sv.__test_inval_seq(), 64);
+}

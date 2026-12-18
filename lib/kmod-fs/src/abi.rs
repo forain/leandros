@@ -231,7 +231,20 @@ kfs_ops! {
     copy_file_range: fn(usize, u64, u64, u64, u64, u64, u64, u64, *const Cx) -> i64;
     /// (sb) -> the edge counter of the readiness `poll` reports.
     poll_seq: fn(usize) -> u64;
+
+    // ---- ABI v5: mapping redirect (lane ovlmmap3) ----
+    /// (sb, ino, fh, shared, out) -> 0 (`out` set), 1 (no target) or -errno: the real file a mapping of open file `fh` must map.
+    map_target: fn(usize, u64, u64, u32, *mut KRealTarget) -> i32;
+    // (lane fusemmap2, same ABI v5)
+    /// (sb, ino, fh, off, dst, len, cx) -> bytes or -errno: `FileOps::read_fault` (a page fault fills the page cache even for DIRECT_IO).
+    read_fault: fn(usize, u64, u64, u64, *mut u8, usize, *const Cx) -> i64;
 }
+
+/// Target of a mapping redirect (`map_target`, `KLayer.real`). `kind` `KRT_INO`: inode `ino` of superblock `sb` on `port`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KRealTarget { pub size: u32, pub kind: u32, pub port: u32, pub sb: u32, pub ino: u64 }
+pub const KRT_INO: u32 = 1;
 
 /// `create_open` answer: `has_open` says whether the filesystem opened the file as part of the create.
 #[repr(C)]
@@ -383,6 +396,9 @@ pub struct KLayer {
     /// (ctx, ino, name or null, nlen, has_name): `has_name` 1 = invalidate the entry, 0 = drop the inode.
     pub notify: Option<extern "C" fn(usize, u64, *const u8, usize, u32)>,
     pub release: Option<extern "C" fn(usize)>,
+    // ---- ABI v5 (size handshake: the kernel writes only `min(size the module set, its own size)` bytes) ----
+    /// (ctx, ino, fh, out) -> 0 (`out` set) or 1 (no redirect target for this layer file).
+    pub real: Option<extern "C" fn(usize, u64, u64, *mut KRealTarget) -> i32>,
 }
 
 /// `kapi_ovl_stage_info`: the staged mount a module's `get_tree` builds its overlay from.

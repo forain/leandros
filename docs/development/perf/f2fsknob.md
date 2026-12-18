@@ -96,3 +96,5 @@ Not flipped: create_unlink, untar and getdents still lose. Remaining steps: refr
 op result instead of `drop_inode` (needs a trait return and an ordering rule so two creators cannot install an older
 parent attr: TTL is forever), streaming readdir into the sink.
 Farm (flip on a throwaway branch, same 17 suites): x86_64 overall PASS (19 commands, 0 boots failed).
+
+Old path deleted 2026-12 (lane f2fsold1); these numbers are the last A/B.

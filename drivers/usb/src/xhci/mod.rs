@@ -1325,6 +1325,7 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, speed: u8, route: u32, tt: u
         bulk: Some(XhciBulk {
             hc: hc.clone(), slot, iface: bot.iface,
             ep_in: bot.ep_in.addr, ep_out: bot.ep_out.addr, dci_in, dci_out,
+            vid_pid: (vendor, product),
         }),
     })
 }
@@ -1357,7 +1358,12 @@ pub fn open_bulk_on(f: &isoch::UsbFunction, iface: u8) -> Result<XhciBulk, &'sta
         control(hc, slot, 0x01, 11, bot.alt as u16, bot.iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
             .map_err(|_| "SET_INTERFACE failed")?;
     }
-    Ok(XhciBulk { hc: hc.clone(), slot, iface: bot.iface, ep_in: bot.ep_in.addr, ep_out: bot.ep_out.addr, dci_in, dci_out })
+    let mut dd = [0u8; 18];
+    let vid_pid = match control(hc, slot, 0x80, 6, 0x0100, 0, CtrlData::In(&mut dd), ENUM_CTRL_TIMEOUT_MS) {
+        Ok(n) if n >= 12 => (u16::from_le_bytes([dd[8], dd[9]]), u16::from_le_bytes([dd[10], dd[11]])),
+        _ => (0, 0),
+    };
+    Ok(XhciBulk { hc: hc.clone(), slot, iface: bot.iface, ep_in: bot.ep_in.addr, ep_out: bot.ep_out.addr, dci_in, dci_out, vid_pid })
 }
 
 /// Bring up one controller and enumerate its root ports (hubs are not
@@ -1616,9 +1622,11 @@ pub struct XhciBulk {
     ep_out: u8,
     dci_in: usize,
     dci_out: usize,
+    vid_pid: (u16, u16),
 }
 
 impl XhciBulk {
+    pub fn vid_pid(&self) -> (u16, u16) { self.vid_pid }
     pub fn slot(&self) -> u8 { self.slot }
     /// (controller bus number, slot id) of this interface's device: unique
     /// per device, also behind hubs.

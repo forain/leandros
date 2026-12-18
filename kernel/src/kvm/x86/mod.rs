@@ -72,7 +72,7 @@ pub(super) fn host_ready() -> bool {
 }
 /// `kvm.srso=ibpb_exit|off` (default ibpb_exit): IBPB on every #VMEXIT. `off` is for hosts that only run trusted guests.
 fn srso_knob() {
-    let v = crate::boot_cmdline().and_then(|l| l.split_ascii_whitespace().filter_map(|t| t.strip_prefix("kvm.srso=")).last());
+    let v = kenv::boot_cmdline().and_then(|l| l.split_ascii_whitespace().filter_map(|t| t.strip_prefix("kvm.srso=")).last());
     let on = match v { None | Some("ibpb_exit") => true, Some("off") => false, Some(_) => {
         serial_print_str("[KVM] kvm.srso: unknown value, using ibpb_exit (valid: ibpb_exit, off)\n"); true } };
     kenv::x86::set_ibpb_exit(on);

@@ -112,9 +112,10 @@ pub struct DiskOps {
     pub dma_epoch: fn(usize) -> u64,
     /// Commit the device's volatile write cache.
     pub flush: fn(usize) -> bool,
-    /// `[read ios, read sectors, write ios, write sectors]` of backend entry
+    /// `[read ios, read sectors, write ios, write sectors, read ms, write ms,
+    /// flush ios, flush ms, in flight, io ms, weighted ms]` of backend entry
     /// `idx` (512-byte sectors), for `/proc/diskstats`.
-    pub io_stats: fn(usize) -> [u64; 4],
+    pub io_stats: fn(usize) -> [u64; 11],
     /// Changes whenever a backend entry is removed (an unplugged USB disk).
     pub removed_gen: fn() -> usize,
     /// Enable writes on whole disk `idx` (an NVMe disk) until the next boot.
@@ -603,6 +604,13 @@ pub fn loop_bound_on(fam: &[(u16, alloc::string::String)]) -> bool {
 pub fn visible_nodes() -> alloc::vec::Vec<(alloc::vec::Vec<u8>, u32, u32, bool)> {
     let b = synced();
     b.iter().filter(|e| e.in_use && !e.special).map(|e| (e.name().to_vec(), e.major, e.minor, e.private)).collect()
+}
+
+/// Nodes devtmpfs creates: every registered device, including the hidden/special boot-FAT
+/// `/dev/vdc` (hidden only from `/sys/class/block` and listings of the registry, not from `/dev`).
+pub fn devtmpfs_nodes() -> alloc::vec::Vec<(alloc::vec::Vec<u8>, u32, u32, bool)> {
+    let b = synced();
+    b.iter().filter(|e| e.in_use).map(|e| (e.name().to_vec(), e.major, e.minor, e.private)).collect()
 }
 
 /// True when the disk backend has devices the registry has not seen yet (or lost some).
@@ -2196,8 +2204,10 @@ pub fn proc_partitions(buf: &mut [u8]) -> usize {
 /// (reads, writes, discards, flushes: ios, merges, sectors, ticks; in flight,
 /// io ticks, weighted ticks). Read/write ios and sectors are real counts of
 /// completed backend requests (raw nodes and the mounted filesystems alike); a
-/// whole disk also includes the I/O of its partitions, as on Linux. Merges,
-/// ticks, discards and flushes read 0. Stops at a line boundary when `buf` is full.
+/// whole disk also includes the I/O of its partitions, as on Linux. Read/write/flush
+/// ms, in-flight, io_ticks and time_in_queue come from the shared block layer's
+/// accounting. Merges (the layer never merges) and discards (it has no discard
+/// path) read 0. Stops at a line boundary when `buf` is full.
 pub fn proc_diskstats(buf: &mut [u8]) -> usize {
     use core::fmt::Write;
     struct W<'a> { b: &'a mut [u8], n: usize }
@@ -2214,7 +2224,7 @@ pub fn proc_diskstats(buf: &mut [u8]) -> usize {
     let o = ops();
     for e in b.iter() {
         if !e.in_use || e.special || e.size == 0 { continue; }
-        let mut st = [0u64; 4];
+        let mut st = [0u64; 11];
         if let Some(o) = o {
             let n = (o.disk_count)();
             for k in 0..n {
@@ -2228,12 +2238,15 @@ pub fn proc_diskstats(buf: &mut [u8]) -> usize {
                 };
                 if !mine { continue; }
                 let q = (o.io_stats)(k);
-                for j in 0..4 { st[j] += q[j]; }
+                for j in 0..11 { st[j] += q[j]; }
             }
         }
         let mark = w.n;
-        if write!(w, "{:4} {:7} {} {} 0 {} 0 {} 0 {} 0 0 0 0 0 0 0 0 0 0 0\n", e.major, e.minor,
-                  core::str::from_utf8(e.name()).unwrap_or("?"), st[0], st[1], st[2], st[3]).is_err() { w.n = mark; break; }
+        // reads: ios merges sectors ms; writes: same; in flight, io ticks, time in queue;
+        // discards: ios merges sectors ms; flushes: ios ms.
+        if write!(w, "{:4} {:7} {} {} 0 {} {} {} 0 {} {} {} {} {} 0 0 0 0 {} {}\n", e.major, e.minor,
+                  core::str::from_utf8(e.name()).unwrap_or("?"), st[0], st[1], st[4], st[2], st[3], st[5],
+                  st[8], st[9], st[10], st[6], st[7]).is_err() { w.n = mark; break; }
     }
     w.n
 }

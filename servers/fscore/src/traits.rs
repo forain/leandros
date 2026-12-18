@@ -57,7 +57,7 @@ pub trait SuperOps {
     /// The filesystem answers `VFS_IOCTL` itself through `FileOps::ioctl` (else the message goes to `legacy`).
     fn has_ioctl(&self) -> bool { false }
     /// TRANSITIONAL: a message not yet served by the traits (migration knob
-    /// `fscore.fs=<list>`); deleted when the last filesystem is migrated.
+    /// `fscore.fs=<list>`; xfs/fuse only, f2fs no longer uses it); deleted when the last filesystem is migrated.
     #[cfg(feature = "kernel")]
     fn legacy(&self, _m: &ipc::Message, _cx: &Cx) -> Option<ipc::Message> { None }
 }
@@ -142,6 +142,9 @@ pub trait FileOps {
     fn read_direct(&self, _ino: Ino, _fh: Fh, _off: u64, _dst: &mut [u8]) -> R<usize> { Err(EOPNOTSUPP) }
     /// Read through an open handle with the caller's credentials (remote filesystems). Default: `read_user`.
     fn read_file(&self, ino: Ino, _fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> { self.read_user(ino, off, dst, len) }
+    /// A page fault of a mapping reading through a held handle: like `read_file`, but a DIRECT_IO file (FUSE_DIRECT_IO_ALLOW_MMAP)
+    /// must leave the bytes in the page cache, which is all a shared mapping maps.
+    fn read_fault(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> { self.read_file(ino, fh, off, dst, len, cx) }
     /// Write through an open handle (`src` is kernel or user memory). Only with `trait_mutations`.
     fn write_file(&self, _ino: Ino, _fh: Fh, _off: u64, _src: *const u8, _len: usize, _cx: &Cx) -> R<usize> { Err(EROFS) }
     /// `fallocate` through an open handle; default: `fallocate`.

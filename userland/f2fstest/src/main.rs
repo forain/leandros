@@ -24,6 +24,7 @@ mod orphan;
 mod orphanreuse;
 mod ostree;
 mod trunc;
+mod wberr;
 
 /// argv[i] as a byte slice (no NUL).
 unsafe fn arg(argv: *const *const u8, i: usize) -> &'static [u8] {
@@ -60,6 +61,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 return crash::crash(dir, seed);
             }
             b"crashscan" => return crash::crashscan(dir),
+            b"wberr" => return wberr::wberr(dir),
+            b"wberr2" => return wberr::wberr2(dir),
             b"commitunk" => return commit::commitunk(dir),
             b"commitscan" => return commit::commitscan(dir),
             b"fullchurn" | b"fullscan" => {

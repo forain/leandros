@@ -102,7 +102,7 @@ impl Dev {
             let mut arch = vcpu.arch.lock();
             let hw = arch.hw_mut().ok_or(22)?;
             if v3 {
-                ::kvm::vgic::cpuif::v3_sysreg(&mut hw.ich, arch_aarch64::kvm::vgic_hw::v3_vtr(), a.attr & 0xffff, write, &mut val)?;
+                ::kvm::vgic::cpuif::v3_sysreg(&mut hw.ich, kenv::a64::v3_vtr(), a.attr & 0xffff, write, &mut val)?;
             } else {
                 ::kvm::vgic::cpuif::v2_cpu(&mut hw.ich, a.attr & 0xffff_ffff, write, &mut val)?;
             }
@@ -154,7 +154,7 @@ impl DeviceOps for Dev {
 /// maps `vgic_v2_cpu_base` at KVM_VGIC_V2_ADDR_TYPE_CPU. Idempotent.
 fn map_gicv(vm: &Arc<Vm>, cpu: u64) -> Result<(), i32> {
     use ::kvm::s2::{Attr, Perm};
-    let v = arch_aarch64::gic::gicv_base() as u64;
+    let v = kenv::a64::gic_gicv_base() as u64;
     if v == 0 || cpu & 0xfff != 0 { return Err(22); }
     let mut s2 = vm.s2.lock();
     for off in (0..super::super::vm::GICV_SIZE).step_by(4096) {
@@ -170,9 +170,9 @@ pub struct Backend;
 impl VgicBackend for Backend {
     fn supports(&self, ty: u32) -> bool {
         match ty {
-            KVM_DEV_TYPE_ARM_VGIC_V3 => arch_aarch64::gic::is_v3(),
-            KVM_DEV_TYPE_ARM_VGIC_ITS => arch_aarch64::gic::is_v3(),
-            KVM_DEV_TYPE_ARM_VGIC_V2 => !arch_aarch64::gic::is_v3() && arch_aarch64::kvm::vgic_hw::gich_va() != 0,
+            KVM_DEV_TYPE_ARM_VGIC_V3 => kenv::a64::gic_is_v3(),
+            KVM_DEV_TYPE_ARM_VGIC_ITS => kenv::a64::gic_is_v3(),
+            KVM_DEV_TYPE_ARM_VGIC_V2 => !kenv::a64::gic_is_v3() && kenv::a64::gich_va() != 0,
             _ => false,
         }
     }
