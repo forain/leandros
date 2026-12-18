@@ -60,6 +60,8 @@ pub static mut S3_CTX: S3Ctx = S3Ctx {
     fs_base: 0, gs_base: 0, kgs_base: 0, misc_enable: 0,
 };
 
+// NOTE: the `hlt` park loop below (label 9) must stay `cli; hlt`, never
+// MWAIT (see cpuidle.rs): memory may be overwritten while a CPU is parked.
 // Real-mode wake stub. Position dependent (absolute physical addresses), like
 // the AP trampoline; `.org` (not `.balign`) so an overgrown stage is a hard
 // assembler error.

@@ -243,6 +243,7 @@ fn select(sleep_ns: u64) -> usize {
     if lat == 0 { return 0; }
     let usable = USABLE.load(Ordering::Relaxed) & !DISABLED.load(Ordering::Relaxed);
     let max = MAX_IDX.load(Ordering::Relaxed) as usize;
+    if lat < 2 { return 0; } // C1 exits in ~2 us: below that only POLL fits
     let mut pick = 1; // C1 is always usable (checked in probe)
     for i in 1..NS.min(max + 1) {
         if usable & (1 << i) == 0 { continue; }
@@ -290,14 +291,18 @@ pub unsafe extern "C" fn arch_cpu_idle(cpu: usize) {
     }
     let dt = rdtsc().wrapping_sub(t0);
     let s = &STAT[c];
-    s.usage[idx].fetch_add(1, Ordering::Relaxed);
-    s.tsc[idx].fetch_add(dt, Ordering::Relaxed);
+    // Per-CPU, only this CPU writes: plain load+store, no `lock xadd`.
+    s.usage[idx].store(s.usage[idx].load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    s.tsc[idx].store(s.tsc[idx].load(Ordering::Relaxed).wrapping_add(dt), Ordering::Relaxed);
 }
 
 unsafe fn poll(cpu: usize, t0: u64) {
     let end = timer::next_event_tsc().unwrap_or(t0.wrapping_add(timer::tsc_khz() * 10));
+    // An IRQ's preempt_check() consumes PREEMPT_NEEDED while we still poll, so
+    // leave on any IRQ taken here (like HLT returning), not only on the flag.
+    let irq0 = sched::irqctx::irq_count(cpu);
     core::arch::asm!("sti", options(nomem, nostack));
-    while !sched::preempt_pending(cpu) && rdtsc() < end { core::arch::asm!("pause", options(nomem, nostack)); }
+    while !sched::preempt_pending(cpu) && sched::irqctx::irq_count(cpu) == irq0 && rdtsc() < end { core::arch::asm!("pause", options(nomem, nostack)); }
     core::arch::asm!("cli", options(nomem, nostack));
 }
 
