@@ -52,6 +52,9 @@ virtio-net = []
 virtio-snd = []
 # CONFIG_HDMI_AUDIO (Pi 5): gates drivers/src/hdmi_audio/ hardware code; off = stub (probe() = Err).
 hdmi-audio = []
+# CONFIG_THERMAL=y / CONFIG_THERMAL_SIM=y (lane thermcore): the thermal core and the test provider built in.
+thermal-core = []
+thermal-sim = ["thermal-core"]
 # Hidden CONFIG_WIFI_STACK: shared 802.11 code (frames, crypto, HT, manager).
 wifi-stack = []
 # CONFIG_WIFI_STACK=m: only the kernel half (ops tables, class slot, backend adapter); the manager is modules/wifi-stack.
@@ -65,6 +68,7 @@ mt7921 = ["wifi-stack"]
 [dependencies]
 hevcparse = { path = "../lib/hevcparse", optional = true }
 leandros-lib = { path = "../lib" }
+kmod-abi = { path = "../lib/kmod-abi" }
 ipc = { path = "../ipc" }
 mm = { path = "../mm" }
 boot = { path = "../boot" }

@@ -52,6 +52,7 @@ pub mod fsctx;
 pub mod block;
 pub mod sysfs_ev;
 pub mod sysclass;
+pub mod systherm;
 pub mod sysinput;
 pub mod sysdrm;
 pub mod sysv4l;

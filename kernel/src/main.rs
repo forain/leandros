@@ -15,6 +15,7 @@ mod hb;
 mod softdog;
 #[cfg(target_arch = "x86_64")]
 mod lappower;
+mod thermal_glue;
 mod power;
 mod pm;
 mod pm2;

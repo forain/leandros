@@ -37,3 +37,5 @@ nvidia 384 64
 rpi_hevc 360 16
 amdgpu 488 16
 wifi_stack 464 16
+thermal 504 2
+thermal_sim 506 1

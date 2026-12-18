@@ -149,6 +149,7 @@ pub fn build(s: &Arc<Synth>, rpi5: bool) {
     attach(s, "devices/system/cpu", "/sys/devices/system/cpu", &[]);
     attach(s, "firmware/acpi/tables", "/sys/firmware/acpi/tables", &[]);
     attach(s, &card, &format!("/sys/{card}"), &["uevent", "dev", "device", "subsystem"]);
+    crate::thermal::build(s); // class/{thermal,hwmon}, devices/virtual/{thermal,hwmon} (thermal core registry)
 }
 
 /// Make directory `rel` a provider directory (replacing the plain one `build` may have made).

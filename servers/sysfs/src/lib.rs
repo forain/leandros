@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod kern;
 pub mod legacy;
+pub mod thermal;
 pub mod tree;
 
 use alloc::sync::Arc;
@@ -32,6 +33,7 @@ const AREAS: &[(u32, &[&str])] = &[
     (vfs_server::sysfs_ev::CPU, &["devices/system/cpu", "devices/cpu"]),
     (vfs_server::sysfs_ev::ACPI, &["firmware/acpi/tables"]),
     (vfs_server::sysfs_ev::MODULE, &["module"]),
+    (vfs_server::sysfs_ev::THERMAL, &["class/thermal", "class/hwmon", "devices/virtual/thermal", "devices/virtual/hwmon"]),
 ];
 
 /// Apply the registries' change events (process context, before the request they precede).

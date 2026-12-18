@@ -5,6 +5,9 @@
 //! `/proc/thermal` and the aarch64 `/proc/cpufreq` are built by the VFS server
 //! through the `arch_thermal_report` / `arch_cpufreq_report` hooks below.
 
+#[cfg(feature = "thermal-sim")]
+pub mod sim;
+
 /// SoC temperature in millidegrees Celsius, if the board has a sensor.
 pub fn soc_millicelsius() -> Option<i32> {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
@@ -19,9 +22,15 @@ pub extern "C" fn arch_thermal_report(buf: *mut u8, cap: usize) -> usize {
     if buf.is_null() || cap == 0 { return 0; }
     let out = unsafe { core::slice::from_raw_parts_mut(buf, cap) };
     let mut b = crate::rpi_misc_logic::Buf::new(out);
+    let mut zones = [0u8; 1024];
+    let nz = crate::thermal_shim::proc_report(&mut zones);
     match soc_millicelsius() {
         Some(t) => { b.s("soc: ").i(t as i64).s(" (").mc(t).s(" C)\n"); }
-        None => { b.s("thermal: no sensor\n"); }
+        None => { if nz == 0 { b.s("thermal: no sensor\n"); } }
+    }
+    // Zones registered with the thermal core (one `zone<N> <type>: <mC>` line each).
+    {
+        for &c in &zones[..nz] { if b.n < b.b.len() { b.b[b.n] = c; b.n += 1; } }
     }
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     if let Some(st) = crate::rp1_fan::state() {

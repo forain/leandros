@@ -171,9 +171,20 @@ config ACPI_POWER
 	default y
 
 config THERMAL
-	bool "Thermal"
-	depends on ARCH_X86_64
+	tristate "Thermal / hwmon core (/sys/class/thermal, /sys/class/hwmon)"
 	default y
+	help
+	  Zone and hwmon registry that the sensor drivers register with (Linux sysfs ABI, so lm-sensors works).
+	  =y builds the core into the kernel; =m builds modules/thermal (permanent once loaded; providers
+	  load it first through softdep). The seam (thermal_shim, sysfs) is always built in.
+
+config THERMAL_SIM
+	tristate "Simulated thermal zone + hwmon chip (tests only)"
+	depends on THERMAL
+	default n
+	help
+	  thermal_sim: zone `thermal-sim` and chip `simtemp` without hardware. =m is announced by the
+	  kernel parameter thermal.sim=1 (configs/thermsim.config builds it in).
 
 config PCI_PM
 	bool "PCI power management"
