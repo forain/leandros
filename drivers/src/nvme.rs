@@ -211,6 +211,9 @@ static DROP_IRQ_CNT: AtomicU64 = AtomicU64::new(0);
 static WD_PARKED: [AtomicBool; MAX_CTRLS] = [const { AtomicBool::new(false) }; MAX_CTRLS];
 static WD_EV: [IrqWait; MAX_CTRLS] = [const { IrqWait::new() }; MAX_CTRLS];
 static WD_ON: [AtomicBool; MAX_CTRLS] = [const { AtomicBool::new(false) }; MAX_CTRLS];
+/// Watchdog thread lifetime (module unload): `WD_STOP` asks it to exit, `WD_DONE` is set as its last act.
+static WD_STOP: [AtomicBool; MAX_CTRLS] = [const { AtomicBool::new(false) }; MAX_CTRLS];
+static WD_DONE: [AtomicBool; MAX_CTRLS] = [const { AtomicBool::new(true) }; MAX_CTRLS];
 /// Completions the watchdog found that the interrupt had not delivered, and ticks run.
 static WD_RESCUES: AtomicU64 = AtomicU64::new(0);
 static WD_TICKS: AtomicU64 = AtomicU64::new(0);
@@ -1404,6 +1407,7 @@ impl Ctrl {
         let mut idle_ticks = 0u32;
         let mut tick = 0u64;
         loop {
+            if WD_STOP[ix].load(Ordering::SeqCst) || sched::kthread::should_stop() { break; }
             if !self.any_inflight() {
                 idle_ticks += 1;
                 if idle_ticks > 2 {
@@ -1411,12 +1415,14 @@ impl Ctrl {
                     if !self.any_inflight() { WD_EV[ix].wait_untimed(&mut seen); }
                     WD_PARKED[ix].store(false, Ordering::SeqCst);
                     idle_ticks = 0;
+                    if WD_STOP[ix].load(Ordering::SeqCst) { break; }
                     continue;
                 }
             } else {
                 idle_ticks = 0;
             }
             crate::kenv::sleep_until(sched::monotonic_ns() + WD_PERIOD_NS);
+            if WD_STOP[ix].load(Ordering::SeqCst) { break; }
             WD_TICKS.fetch_add(1, Ordering::Relaxed);
             tick += 1;
             let sweep = tick % WD_SWEEP_TICKS == 0;
@@ -1431,6 +1437,7 @@ impl Ctrl {
                 }
             }
         }
+        WD_DONE[ix].store(true, Ordering::SeqCst);
     }
 
     /// No slot to claim (all in use by other threads) or a reset is running:
@@ -2289,9 +2296,11 @@ fn probe(dev: &PciDevice, index: usize) {
     CTRLS.lock().push(ctrl);
     if msix_on && ctrl.ioqs.iter().any(|q| q.is_irq()) {
         WD_ON[index].store(true, Ordering::SeqCst);
+        WD_STOP[index].store(false, Ordering::SeqCst);
+        WD_DONE[index].store(false, Ordering::SeqCst);
         match sched::kthread::spawn("nvme-wd", move || ctrl.wd_thread()) {
             Some(t) => core::mem::forget(t),
-            None => { WD_ON[index].store(false, Ordering::SeqCst); nlog!("nvme{}: watchdog thread failed; timed park", index); }
+            None => { WD_ON[index].store(false, Ordering::SeqCst); WD_DONE[index].store(true, Ordering::SeqCst); nlog!("nvme{}: watchdog thread failed; timed park", index); }
         }
     }
     nlog!("nvme{}: ready in {} ms, {} namespace(s), {}", index, us_since(t_all) / 1000, found.len(),
@@ -2574,6 +2583,26 @@ pub fn shutdown_all() {
     }
 }
 
+/// Stop every controller's watchdog thread (bounded wait, 3 s each) so none runs, or sits inside a kernel call, once the
+/// module text goes away. Called by the module's unload quiesce (before the lower gate drains) and again by `unload`.
+pub fn stop_watchdogs() {
+    for ix in 0..MAX_CTRLS {
+        WD_STOP[ix].store(true, Ordering::SeqCst);
+        WD_EV[ix].notify();
+    }
+    for ix in 0..MAX_CTRLS {
+        let mut waited = 0u32;
+        while !WD_DONE[ix].load(Ordering::SeqCst) && waited < 3000 {
+            WD_EV[ix].notify();
+            sched::kthread::msleep(1);
+            waited += 1;
+        }
+        if !WD_DONE[ix].load(Ordering::SeqCst) { nlog!("nvme{}: watchdog thread still running after 3 s", ix); }
+        WD_ON[ix].store(false, Ordering::SeqCst);
+        WD_PARKED[ix].store(false, Ordering::SeqCst);
+    }
+}
+
 /// Module unload: shut every controller down (queues deleted, CC.SHN, then CC.EN = 0 so no DMA
 /// is left pointing at memory the module owned) and forget them, so a reload probes from scratch.
 /// The disks themselves were already taken back by the registry (`remove_disk`) before this runs.
@@ -2581,6 +2610,7 @@ pub fn shutdown_all() {
 pub fn unload() {
     NS_REGISTERED.store(0, Ordering::Relaxed);
     shutdown_all();
+    stop_watchdogs();
     let ctrls: Vec<&'static Ctrl> = CTRLS.lock().drain(..).collect();
     for c in ctrls {
         let st = c.st.lock();

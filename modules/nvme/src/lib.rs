@@ -45,7 +45,7 @@ extern "C" fn pm_shutdown(_: usize, _buf: *mut u8, _cap: usize) -> i32 { nvme::s
 /// rmmod: delete the queues and complete CC.SHN while bus mastering is still on. Left to exit(), the
 /// admin commands run after quiesce_pci() cleared BME and MSI: no completion can be written, so each waits
 /// out its 10 s timeout and the 5 s exit() budget ends in a Zombie (EBUSY on the next rmmod).
-extern "C" fn pm_unload(_: usize, _buf: *mut u8, _cap: usize) -> i32 { nvme::shutdown_all(); 0 }
+extern "C" fn pm_unload(_: usize, _buf: *mut u8, _cap: usize) -> i32 { nvme::shutdown_all(); nvme::stop_watchdogs(); 0 }
 extern "C" fn pm_kexec(_: usize, buf: *mut u8, cap: usize) -> i32 {
     let mut s = String::new();
     for l in nvme::kexec_disable() { s.push_str(&l); s.push('\n'); }
