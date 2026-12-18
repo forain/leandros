@@ -63,13 +63,21 @@ fn pass(c: &str, m: String) -> u32 { println!("{c}: PASS {m}"); 0 }
 fn fail(c: &str, m: String) -> u32 { println!("{c}: FAIL {m}"); 1 }
 
 /// `/proc/kmemstat`: (free_pages, total_pages, sites, counters).
-struct Kmem { reserve: i64, heap: HashMap<i64, i64>, free: i64, total: i64, sites: HashMap<String, i64>, ctr: HashMap<String, i64> }
+struct Kmem { ok: bool, reserve: i64, heap: HashMap<i64, i64>, free: i64, total: i64, sites: HashMap<String, i64>, ctr: HashMap<String, i64> }
 fn kmem() -> Kmem {
-    let s = match std::fs::read_to_string("/proc/kmemstat") {
-        Ok(s) => s,
-        Err(e) => { eprintln!("oomtest: /proc/kmemstat read failed: {e}"); String::new() }
-    };
-    let mut k = Kmem { reserve: 0, heap: HashMap::new(), free: 0, total: 0, sites: HashMap::new(), ctr: HashMap::new() };
+    // /proc/kmemstat builds its text in a fallible buffer, so under deliberate memory pressure the
+    // read can fail with ENOMEM. That is not "free is 0": retry, and flag the sample as unusable if it
+    // still fails so the min-free sampler skips it instead of recording a bogus dip to 0.
+    let mut s = String::new();
+    let mut ok = false;
+    for _ in 0..5 {
+        match std::fs::read_to_string("/proc/kmemstat") {
+            Ok(v) => { s = v; ok = true; break; }
+            Err(_) => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    if !ok { eprintln!("oomtest: /proc/kmemstat read failed"); }
+    let mut k = Kmem { ok, reserve: 0, heap: HashMap::new(), free: 0, total: 0, sites: HashMap::new(), ctr: HashMap::new() };
     for l in s.lines() {
         let f: Vec<&str> = l.split_whitespace().collect();
         match f.as_slice() {
@@ -307,14 +315,16 @@ fn min_free_during<T>(f: impl FnOnce() -> T) -> (T, i64) {
     let (s2, l2) = (stop.clone(), lo.clone());
     let h = thread::spawn(move || {
         while !s2.load(std::sync::atomic::Ordering::Relaxed) {
-            l2.fetch_min(kmem().free, std::sync::atomic::Ordering::Relaxed);
+            let k = kmem();
+            if k.ok { l2.fetch_min(k.free, std::sync::atomic::Ordering::Relaxed); }
             thread::sleep(Duration::from_millis(10));
         }
     });
     let r = f();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = h.join();
-    let m = lo.load(std::sync::atomic::Ordering::Relaxed).min(kmem().free);
+    let k = kmem();
+    let m = lo.load(std::sync::atomic::Ordering::Relaxed).min(if k.ok { k.free } else { i64::MAX });
     (r, m)
 }
 
