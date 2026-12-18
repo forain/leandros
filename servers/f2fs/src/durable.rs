@@ -615,6 +615,7 @@ impl<'a> WB<'a> {
     }
     /// Queue `data` (whole blocks) at `blk`, in the same `wb_io_blocks` pieces `dws` uses.
     fn add(&mut self, blk: u64, data: &'a [u8]) {
+        if !self.ok { return; }
         if !self.q {
             let mut c = 0;
             self.ok &= dws(self.dev, blk, data, &mut c);
@@ -1925,7 +1926,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         if ok { RF_FLUSH.fetch_add(1, atomic::Ordering::Relaxed); ok &= dflush(p1.dev); }
     }
     let mut torn = false;
-    if ok && has_chain {
+    if ok && wb.ok && has_chain {
         wb.add(p1.chain_at, &p1.chain);
         if lx_torn_hit(p1.dev) {
             ok &= wb.finish();
@@ -1935,7 +1936,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
             ok = false;
         }
     }
-    if ok && !p1.rec.is_empty() {
+    if ok && wb.ok && !p1.rec.is_empty() {
         wb.add(p1.at, &p1.rec);
     }
     let (wok, wcmds) = wb.done();
