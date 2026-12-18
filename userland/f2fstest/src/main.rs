@@ -19,6 +19,7 @@ mod fsbench;
 mod fsx;
 mod fsyncsub;
 mod odirect;
+mod ogen;
 mod stress;
 mod orphan;
 mod orphanreuse;
@@ -88,6 +89,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             }
             b"trunc_cold" => return trunc::trunc_cold(dir),
             b"odirect" => return odirect::odirect(dir),
+            b"ogen" => return ogen::ogen(dir),
             b"stress" => {
                 let n = |i: usize, d: u64| if argc as usize > i { let mut v = 0u64; for &c in arg(argv, i) { if c.is_ascii_digit() { v = v * 10 + (c - b'0') as u64; } } v } else { d };
                 return stress::stress(dir, n(3, 60), n(4, 8));

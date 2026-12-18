@@ -153,6 +153,12 @@ pub trait FileOps {
     /// the layer cannot redirect). Err(ENODEV): a shared writable map that cannot be redirected.
     fn map_target(&self, _ino: Ino, _fh: Fh, _shared: bool) -> R<Option<crate::stack::RealTarget>> { Ok(None) }
     fn open(&self, _ino: Ino, _flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> { Ok(Default::default()) }
+    /// `open` that also checks the inode generation the generic layer resolved (`Some`): ESTALE when the inode
+    /// number now names another file (freed and reused between the lookup and the open). `None`: unknown, no check.
+    /// Default: ignore the generation.
+    fn open_gen(&self, ino: Ino, flags: u32, _gen: Option<u32>, cx: &Cx) -> R<(Fh, OpenFlags)> { self.open(ino, flags, cx) }
+    /// Test hook: called by fscore after the lookup and permission check of an open, before anything else touches the inode.
+    fn open_window(&self) {}
     /// Open of directory `ino` that needs neither the caller's credentials nor a handle (no gate): `Some` skips building the `Cx`.
     /// `None`: take the regular `open`.
     fn open_dir_fast(&self, _ino: Ino) -> Option<(Fh, OpenFlags)> { None }
