@@ -71,8 +71,9 @@ pub struct PostAttrs {
     pub dir: Option<Attr>,
     /// rename only: the new parent (when it differs from the old one).
     pub dir2: Option<Attr>,
-    /// The victim of unlink/rmdir (only while the inode survives, e.g. a remaining link or an open file).
-    pub victim: Option<Attr>,
+    /// The victim of unlink/rmdir as (inode number, attributes), only while the inode survives (a remaining link or an
+    /// open file). The generic layer publishes it only when the number is the inode it resolved before the call.
+    pub victim: Option<(u64, Attr)>,
 }
 impl PostAttrs { pub const NONE: PostAttrs = PostAttrs { dir: None, dir2: None, victim: None }; }
 

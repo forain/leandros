@@ -750,7 +750,7 @@ impl InodeOps for MemFs {
             s.touch_dir(dir.0);
             let key = s.drop_link(ino, is_dir);
             // The victim's attributes only while the inode survives (a remaining link or an open file).
-            (key, PostAttrs { dir: s.attr_of(dir.0), dir2: None, victim: s.attr_of(ino) })
+            (key, PostAttrs { dir: s.attr_of(dir.0), dir2: None, victim: s.attr_of(ino).map(|a| (ino, a)) })
         };
         if let Some(k) = key { self.drop_keys(&[k]); }
         Ok(pa)

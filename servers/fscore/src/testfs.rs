@@ -28,7 +28,7 @@ struct Inner {
     clock: i64,
 }
 
-pub struct RamFs { inner: Mutex<Inner> }
+pub struct RamFs { inner: Mutex<Inner>, /** test knob: unlink_x reports this inode (nonzero) as its victim, as if a rename raced the unlink */ pub fake_victim: core::sync::atomic::AtomicU64 }
 
 fn ns_idx(ns: XattrNs) -> u8 { match ns { XattrNs::User => 0, XattrNs::Trusted => 1, XattrNs::Security => 2, XattrNs::System => 3 } }
 fn ns_prefix(i: u8) -> &'static [u8] {
@@ -106,7 +106,7 @@ impl RamFs {
         let mut i = Inner { nodes: BTreeMap::new(), next_ino: 1, next_gen: 0, clock: 1_000_000 };
         let r = i.mk(S_IFDIR | 0o755, 1, &Cx::root(), 0);
         debug_assert_eq!(r, 1);
-        Arc::new(RamFs { inner: Mutex::new(i) })
+        Arc::new(RamFs { inner: Mutex::new(i), fake_victim: core::sync::atomic::AtomicU64::new(0) })
     }
 }
 
@@ -223,7 +223,7 @@ impl InodeOps for RamFs {
     fn unlink_x(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<PostAttrs> {
         let v = self.lookup(dir, name, cx).map(|e| e.ino).ok();
         self.unlink(dir, name, rmdir, cx)?;
-        Ok(PostAttrs { dir: self.getattr(dir).ok(), dir2: None, victim: v.and_then(|v| self.getattr(v).ok()) })
+        Ok(PostAttrs { dir: self.getattr(dir).ok(), dir2: None, victim: v.and_then(|v| { let v = match self.fake_victim.load(core::sync::atomic::Ordering::Relaxed) { 0 => v.0, f => f }; self.getattr(Ino(v)).ok().map(|a| (v, a)) }) })
     }
     fn rename_x(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<PostAttrs> {
         self.rename(od, on, nd, nn, f, cx)?;

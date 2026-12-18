@@ -272,7 +272,10 @@ impl Serve {
                 let r = self.fs.unlink_x(Ino(p.ino), &name, rmdir, cx);
                 self.inval_entry(p.ino, &name);
                 self.post_inode(host, p.ino, g0, r.as_ref().ok().and_then(|x| x.dir));
-                self.post_inode(host, child.ino, gc, r.as_ref().ok().and_then(|x| x.victim));
+                // The filesystem unlinked by name, without our lookup's lock: a concurrent rename may have put another inode
+                // there. Its attributes belong to that inode, never to `child`: publish only a matching number.
+                let vic = r.as_ref().ok().and_then(|x| x.victim).filter(|(i, _)| *i == child.ino).map(|(_, a)| a);
+                self.post_inode(host, child.ino, gc, vic);
                 // The name is gone: leave a negative dentry (the next lookup of it, a create's own, needs no
                 // filesystem call), unless any other invalidation ran meanwhile (our three moved the counter by 3).
                 // The check is made under the bucket lock (dput_if), so a create of the name that seeded between

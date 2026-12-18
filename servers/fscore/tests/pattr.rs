@@ -126,6 +126,33 @@ fn parent_attrs_follow_every_namespace_op() {
     set_pattr_mode(1);
 }
 
+/// The unlink hook reports a different inode than the one fscore resolved (a rename put it over the name before the
+/// unlink): its attributes must not replace the cached entry of `child`; the entry is dropped and re-read instead.
+#[test]
+fn unlink_victim_of_another_inode_is_not_published() {
+    for mode in [1u8, 2] {
+        set_pattr_mode(mode);
+        let t = T::new();
+        assert_eq!(t.op(VFS_MKDIR, &["/d"], &[0o755]), 0);
+        assert!(t.op(VFS_OPEN, &["/d/f"], &[0o102, 0o644]) >= 0);
+        assert!(t.op(VFS_OPEN, &["/d/g"], &[0o102, 0o644]) >= 0);
+        assert_eq!(t.op(VFS_LINK, &["/d/f", "/d/f2"], &[]), 0);
+        assert_eq!(t.op(VFS_LINK, &["/d/g", "/d/g2"], &[]), 0);
+        assert_eq!(t.op(VFS_LINK, &["/d/g", "/d/g3"], &[]), 0);
+        let gi = t.stat("/d/g").ino_or(&t, "/d/g");
+        assert_eq!(t.stat("/d/f").nlink, 2);
+        assert_eq!(t.stat("/d/g").nlink, 3);
+        t.fs.fake_victim.store(gi, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(t.op(VFS_UNLINK, &["/d/f2"], &[]), 0);
+        t.fs.fake_victim.store(0, std::sync::atomic::Ordering::Relaxed);
+        let f = Ino(t.stat("/d/f").ino_or(&t, "/d/f"));
+        assert_eq!(t.fs.getattr(f).unwrap().nlink, 1);
+        assert_eq!(t.stat("/d/f").nlink, 1, "cached entry of the unlinked name's inode was replaced by another inode's attributes (mode {mode})");
+        assert_eq!(t.stat("/d/g").nlink, 3);
+    }
+    set_pattr_mode(1);
+}
+
 trait InoOr { fn ino_or(&self, t: &T, path: &str) -> u64; }
 impl InoOr for Attr {
     // Attr carries no inode number; resolve it through the filesystem's own lookup.

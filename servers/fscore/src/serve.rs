@@ -346,6 +346,9 @@ static PA_VERIFIED: AtomicU64 = AtomicU64::new(0);
 static PA_MISMATCH: AtomicU64 = AtomicU64::new(0);
 static PA_PUBLISHED: AtomicU64 = AtomicU64::new(0);
 static PA_RACED: AtomicU64 = AtomicU64::new(0);
+static PA_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Verify-mode compares skipped because `inval_seq` moved (another mutation raced the compare).
+pub fn pattr_skipped() -> u64 { PA_SKIPPED.load(Relaxed) }
 pub fn set_pattr_mode(m: u8) { PATTR.store(m, Relaxed); }
 /// (attribute sets published in place, dropped instead because the inode's generation moved, compared in verify mode, mismatches).
 pub fn pattr_stats() -> (u64, u64, u64, u64) { (PA_PUBLISHED.load(Relaxed), PA_RACED.load(Relaxed), PA_VERIFIED.load(Relaxed), PA_MISMATCH.load(Relaxed)) }
@@ -1154,7 +1157,7 @@ impl Serve {
             let mut verdict: Option<bool> = None; // Some(true) = match, Some(false) = mismatch
             for _ in 0..4 {
                 let Ok(f) = self.fs.getattr(Ino(ino)) else { break };
-                if self.inval_seq.load(SeqCst) != s0 { verdict = None; break; }
+                if self.inval_seq.load(SeqCst) != s0 { verdict = None; PA_SKIPPED.fetch_add(1, Relaxed); break; }
                 if same(&f) { verdict = Some(true); break; }
                 verdict = Some(false);
                 for _ in 0..20_000 { core::hint::spin_loop(); }
@@ -1167,7 +1170,7 @@ impl Serve {
                     self.drop_inode(ino);
                 }
                 if n == 1 { host.log("[pattr] verify mode: first post-op attribute set compared\n"); }
-                if n & 0x3ff == 0 { host.log(&alloc::format!("[pattr] verified={} mismatch={}\n", n, PA_MISMATCH.load(Relaxed))); }
+                if n & 0x3ff == 0 { host.log(&alloc::format!("[pattr] verified={} mismatch={} skipped={}\n", n, PA_MISMATCH.load(Relaxed), PA_SKIPPED.load(Relaxed))); }
             }
         }
     }
