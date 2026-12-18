@@ -19656,20 +19656,16 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
     let plan = rg::cfr_plan(&si, off_in as u64, &so, off_out as u64, want, 4096, false, false);
     debug_assert!(plan == rg::CopyPlan::Generic);
     let _ = plan;
-    // Uninitialised 256 KiB bounce buffer: only the prefix pread filled (`r` bytes, clamped to the request) is ever written out.
-    const CFR_BUF: usize = 256 * 1024;
-    let mut buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    if buf.try_reserve_exact(CFR_BUF).is_err() { return -12; }
+    let mut buf = alloc::vec![0u8; 64 * 1024];
     let bp = buf.as_mut_ptr() as usize;
     let mut done: u64 = 0;
     while done < want {
         // A SIGKILL ends a long copy between chunks; what was copied is reported.
         if sched::signal::fatal_signal_pending() { if done == 0 { return -4; } break; }
-        let n = ((want - done) as usize).min(CFR_BUF);
+        let n = ((want - done) as usize).min(buf.len());
         let r = pread_at(pid, fd_in, bp, n, (off_in as u64 + done) as usize);
         if r < 0 { if done == 0 { return r; } else { break; } }
         if r == 0 { break; }
-        let r = r.min(n as isize);
         let mut put = 0usize;
         while put < r as usize {
             let w = pwrite_at(pid, fd_out, bp + put, r as usize - put, (off_out as u64 + done + put as u64) as usize, 0);
