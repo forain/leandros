@@ -18,6 +18,7 @@ impl PageStore for KStore {
     fn pin_run(&self, key: u64, pg: u64, out: &mut [usize]) -> Run {
         match pc::pin_run(key, pg, out) { pc::Run::Hit(n) => Run::Hit(n), pc::Run::Miss => Run::Miss, pc::Run::Busy => Run::Busy }
     }
+    fn pins_cheap(&self) -> bool { mm::pageref::array_on() }
     fn unpin(&self, frames: &[usize]) { pc::unpin(frames) }
     fn read_copy(&self, key: u64, pos: u64, out: &mut [u8]) -> Option<usize> { Some(pc::read_copy(key, pos, out)) }
     fn page_ptr(&self, phys: usize) -> *mut u8 { mm::phys_to_virt(phys) as *mut u8 }
