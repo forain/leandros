@@ -192,3 +192,83 @@ fn raw_write_policy() {
     let w = Msg { addr: 0x2c, flags: 0, buf: vec![1] };
     assert_eq!(msgs_policy(false, Origin::User, false, &[w]), EPERM);
 }
+
+struct RawOps;
+impl Ops for RawOps {
+    fn functionality(&self) -> u32 { func::I2C | func::SMBUS_QUICK }
+    fn master_xfer(&self, msgs: &mut [Msg]) -> i32 { msgs.len() as i32 }
+}
+
+fn rdwr_msg(m: &Mem, addr: u16, flags: u16, len: u16) {
+    let mut h = [0u8; 16];
+    h[0..8].copy_from_slice(&0x3000u64.to_le_bytes());
+    h[8..12].copy_from_slice(&1u32.to_le_bytes());
+    m.put(0x2800, &h);
+    let mut r = [0u8; 16];
+    r[0..2].copy_from_slice(&addr.to_le_bytes());
+    r[2..4].copy_from_slice(&flags.to_le_bytes());
+    r[4..6].copy_from_slice(&len.to_le_bytes());
+    r[8..16].copy_from_slice(&0x4000u64.to_le_bytes());
+    m.put(0x3000, &r);
+}
+
+#[test]
+fn rdwr_flag_whitelist() {
+    let nr = register("raw", false, 0, Box::new(RawOps)).unwrap();
+    let a = get(nr).unwrap();
+    let m = Mem::new();
+    let mut st = OpenState::default();
+    // REV_DIR_ADDR, TEN, RECV_LEN, NOSTART and any unknown bit: EINVAL, even with dev_write
+    DEV_WRITE.store(true, std::sync::atomic::Ordering::Relaxed);
+    for f in [0x2000u16, 0x10, 0x400, 0x4000, 0x1 | 0x2000, 0x0002, 0x0100] {
+        rdwr_msg(&m, 0x20, f, 2);
+        assert_eq!(dev::ioctl(&a, &mut st, dev::I2C_RDWR, 0x2800, &m), EINVAL as i64, "flags {:#x}", f);
+    }
+    // allowed flags pass
+    for f in [M_RD, M_RD | M_STOP, M_RD | M_DMA_SAFE, M_STOP] {
+        rdwr_msg(&m, 0x20, f, 2);
+        assert_eq!(dev::ioctl(&a, &mut st, dev::I2C_RDWR, 0x2800, &m), 0, "flags {:#x}", f);
+    }
+    // the core refuses them too (in-kernel callers)
+    let mut msgs = [Msg { addr: 0x20, flags: M_RD | 0x2000, buf: vec![0; 1] }];
+    assert_eq!(a.master(Origin::Kernel, &mut msgs), EINVAL);
+    // a write to a kernel-owned address is EBUSY, forced or not, dev_write or not
+    assert_eq!(a.client_register(0x30, 7, "hid", None), 0);
+    dev::ioctl(&a, &mut st, dev::I2C_SLAVE_FORCE, 0x30, &m);
+    rdwr_msg(&m, 0x30, 0, 2);
+    assert_eq!(dev::ioctl(&a, &mut st, dev::I2C_RDWR, 0x2800, &m), EBUSY as i64);
+    rdwr_msg(&m, 0x30, M_RD, 2);
+    assert_eq!(dev::ioctl(&a, &mut st, dev::I2C_RDWR, 0x2800, &m), 0);
+    assert_eq!(dev::write(&a, &st, 0x4000, 2, &m), EBUSY as i64);
+    assert_eq!(dev::read(&a, &st, 0x4000, 2, &m), 2);
+    DEV_WRITE.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[test]
+fn smbus_owned_write_busy_and_copy_sizes() {
+    let a = stub();
+    let m = Mem::new();
+    let mut st = OpenState::default();
+    assert_eq!(a.client_register(0x21, 7, "client", None), 0);
+    dev::ioctl(&a, &mut st, dev::I2C_SLAVE_FORCE, 0x21, &m);
+    DEV_WRITE.store(true, std::sync::atomic::Ordering::Relaxed);
+    smbus_arg(&m, 0x2000, SMBUS_WRITE, 3, size::BYTE_DATA, &[0; 34]);
+    assert_eq!(dev::ioctl(&a, &mut st, dev::I2C_SMBUS, 0x2000, &m), EBUSY as i64);
+    smbus_arg(&m, 0x2000, SMBUS_WRITE, 0, size::QUICK, &[0; 34]);
+    assert_eq!(dev::ioctl(&a, &mut st, dev::I2C_SMBUS, 0x2000, &m), EBUSY as i64);
+    // forced read is still a read (ENXIO: nothing there)
+    smbus_arg(&m, 0x2000, SMBUS_READ, 0, size::BYTE_DATA, &[0; 34]);
+    assert_eq!(dev::ioctl(&a, &mut st, dev::I2C_SMBUS, 0x2000, &m), ENXIO as i64);
+    DEV_WRITE.store(false, std::sync::atomic::Ordering::Relaxed);
+    // copy sizes: a byte read touches 1 byte of user memory, a word read 2, nothing is read in for them
+    dev::ioctl(&a, &mut st, dev::I2C_SLAVE, 0x50, &m);
+    m.put(0x2040, &[0xEE; 34]);
+    smbus_arg(&m, 0x2000, SMBUS_READ, 5, size::BYTE_DATA, &[0xEE; 34]);
+    m.put(0x2040, &[0xEE; 34]);
+    assert_eq!(dev::ioctl(&a, &mut st, dev::I2C_SMBUS, 0x2000, &m), 0);
+    assert_eq!(m.get(0x2040, 3), vec![5, 0xEE, 0xEE]);
+    smbus_arg(&m, 0x2000, SMBUS_READ, 6, size::WORD_DATA, &[0; 34]);
+    m.put(0x2040, &[0xEE; 34]);
+    assert_eq!(dev::ioctl(&a, &mut st, dev::I2C_SMBUS, 0x2000, &m), 0);
+    assert_eq!(m.get(0x2040, 4), vec![6, 7, 0xEE, 0xEE]);
+}

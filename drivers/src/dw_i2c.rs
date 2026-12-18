@@ -226,6 +226,12 @@ fn xfer_raw(bus: usize, addr: u16, w: &[u8], r: &mut [u8]) -> Result<(), u32> {
     res
 }
 
+/// The core adapter of bus index `bus`.
+pub fn adapter(bus: usize) -> Option<alloc::sync::Arc<crate::i2c::bus::Adapter>> {
+    let nr = NRS.lock().iter().find(|x| x.0 == bus).map(|x| x.1)?;
+    crate::i2c::bus::get(nr)
+}
+
 /// Bus index -> core adapter number.
 static NRS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 

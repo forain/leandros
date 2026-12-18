@@ -82,7 +82,11 @@ pub(crate) fn init() {
     bus::set_node_hook(node_hook);
     if has("i2c.stub=1") {
         match bus::register("SMBus stub adapter", true, 0, Box::new(drivers::i2c::stub::Stub::new())) {
-            Ok(nr) => crate::serial_print_str(&alloc::format!("[I2C] stub adapter is i2c-{}\n", nr)),
+            Ok(nr) => {
+                // A kernel-owned address for i2ctest's EBUSY cases (owner 0 = built-in).
+                if let Some(a) = bus::get(nr) { let _ = a.client_register(0x21, 0, "stub-client", None); }
+                crate::serial_print_str(&alloc::format!("[I2C] stub adapter is i2c-{}\n", nr))
+            }
             Err(e) => crate::serial_print_str(&alloc::format!("[I2C] stub adapter failed {}\n", e)),
         }
     }
