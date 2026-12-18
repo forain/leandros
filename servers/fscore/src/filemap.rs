@@ -107,6 +107,10 @@ pub trait PageStore: Sync {
     /// let the OOM policy act. True: retry; false: give up with ENOMEM (this task is being killed,
     /// or nothing can be killed).
     fn oom_stall(&self) -> bool { false }
+    /// Monotonic nanoseconds (bounds the OOM stall); 0 = no clock, the stall then gives up at once.
+    fn now_ns(&self) -> u64 { 0 }
+    /// Free memory is below the reserve: a refused fill is a real shortage, not a cache policy limit.
+    fn mem_short(&self) -> bool { true }
     /// Copy kernel -> user-or-kernel `dst` / user-or-kernel `src` -> kernel `dst`; bytes NOT copied.
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize;
     fn copy_from(&self, dst: *mut u8, src: *const u8, len: usize) -> usize;
@@ -509,6 +513,7 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
         }
         let mut attempts = 0u32;
         let mut stalls = 0u32;
+        let mut stall_end = 0u64;
         let mut prefilled: Option<usize> = None;
         let copied = loop {
             attempts += 1;
@@ -529,7 +534,15 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
                             balance_dirty(fm, Some(key));
                             st.wait();
                             stalls += 1;
-                            if stalls > 8 && (stalls > 20_000 || !st.oom_stall()) { break Err(ENOMEM); }
+                            if stalls > 8 {
+                                // A refusal by policy (cap / floor) or with memory above the reserve
+                                // gives the old answer; a real shortage waits for the OOM killer, but
+                                // only ~5 s: a victim blocked on this io_lock cannot exit.
+                                if mem || !st.mem_short() { break Err(ENOMEM); }
+                                let now = st.now_ns();
+                                if stall_end == 0 { stall_end = now + 5_000_000_000; }
+                                if now == 0 || now > stall_end || !st.oom_stall() { break Err(ENOMEM); }
+                            }
                             continue;
                         }
                         Err(FillErr::Io(e)) => break Err(e),

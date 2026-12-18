@@ -40,6 +40,10 @@ extern "C" {
     fn unlink(path: *const std::ffi::c_char) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn __errno_location() -> *mut i32;
+    fn mount(src: *const std::ffi::c_char, tgt: *const std::ffi::c_char, fs: *const std::ffi::c_char, flags: u64, data: *const std::ffi::c_void) -> i32;
+    fn umount(tgt: *const std::ffi::c_char) -> i32;
+    fn mkdir(p: *const std::ffi::c_char, m: u32) -> i32;
+    fn rmdir(p: *const std::ffi::c_char) -> i32;
 }
 
 const ENOMEM: i32 = 12;
@@ -362,6 +366,41 @@ fn case_tmpfs_fill() -> u32 {
     r
 }
 
+/// A write that hits a tmpfs size cap must answer ENOMEM/ENOSPC promptly (no long OOM stall under the
+/// inode lock), and the next write must too.
+fn case_tmpfs_cap() -> u32 {
+    let c = |s: &str| std::ffi::CString::new(s).unwrap();
+    let (dir, fsn, opt) = (c("/tmp/oomcap"), c("tmpfs"), c("size=8m"));
+    unsafe { mkdir(dir.as_ptr(), 0o755); }
+    if unsafe { mount(fsn.as_ptr(), dir.as_ptr(), fsn.as_ptr(), 0, opt.as_ptr() as *const _) } != 0 {
+        let e = errno(); unsafe { rmdir(dir.as_ptr()); }
+        return fail("tmpfs_cap", format!("mount size=8m failed errno={e}"));
+    }
+    let path = c("/tmp/oomcap/f");
+    let fd = unsafe { open(path.as_ptr(), 0o102, 0o600) };
+    let r = if fd < 0 { fail("tmpfs_cap", format!("open errno={}", errno())) } else {
+        let buf = vec![0xA5u8; 1 << 20];
+        let (mut worst, mut hit, mut er) = (Duration::ZERO, 0u32, 0);
+        for _ in 0..24 {
+            let t0 = Instant::now();
+            let w = unsafe { write(fd, buf.as_ptr(), buf.len()) };
+            let e = if w < 0 { errno() } else { 0 };
+            worst = worst.max(t0.elapsed());
+            if w < buf.len() as isize {
+                hit += 1; er = e; // a short write (no error yet) is fine; the next write reports the cap
+                if w < 0 || hit >= 2 { break; }
+            }
+        }
+        unsafe { close(fd); }
+        if hit == 0 { fail("tmpfs_cap", "the 8 MiB cap was never hit".into()) }
+        else if worst > Duration::from_secs(2) { fail("tmpfs_cap", format!("a write took {} ms", worst.as_millis())) }
+        else if er != ENOMEM && er != 28 { fail("tmpfs_cap", format!("cap hit with errno {er}")) }
+        else { pass("tmpfs_cap", format!("errno {er}, slowest write {} ms", worst.as_millis())) }
+    };
+    unsafe { unlink(path.as_ptr()); umount(dir.as_ptr()); rmdir(dir.as_ptr()); }
+    r
+}
+
 /// Write a large file on the disk root, drop to cold, then read it through the
 /// page cache twice; the cache fill must not drain the reserve.
 fn case_pagecache_fill() -> u32 {
@@ -509,6 +548,7 @@ fn main() {
     // after the destructive cases on purpose: open() must survive the memory they fragment
     if on("trunc_big") { f += case_trunc_big(); }
     if on("write_pressure") { f += case_write_pressure(); }
+    if on("tmpfs_cap") { f += case_tmpfs_cap(); }
     if on("tmpfs_fill") { f += case_tmpfs_fill(); }
     if on("pagecache_fill") { f += case_pagecache_fill(); }
     if on("after") || want.is_none() { f += case_after(k.free); }

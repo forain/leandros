@@ -75,6 +75,8 @@ pub trait Host: Sync {
     fn log(&self, _s: &str) {}
     /// Copy `n` bytes of user memory at `src`.
     fn get(&self, _src: u64, _n: usize) -> Option<Vec<u8>> { None }
+    /// `get` telling a refused allocation (ENOMEM) from a faulting source (EFAULT).
+    fn get_errno(&self, src: u64, n: usize) -> Result<Vec<u8>, Errno> { self.get(src, n).ok_or(EFAULT) }
 }
 
 /// `root` (a host path) lies within the volume mounted at `prefix`: its volume-relative form.

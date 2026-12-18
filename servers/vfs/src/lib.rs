@@ -8061,9 +8061,20 @@ fn gen_kobjcount() -> Option<VnodeKind> {
         let f = KVM_OBJ_COUNT.load(atomic::Ordering::Acquire);
         if f == 0 { 0 } else { let f: fn() -> usize = unsafe { core::mem::transmute(f) }; f() }
     };
-    let text = alloc::format!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\n",
-        pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm);
-    proc_snapshot(b"/tmp/.kobjcount", text.as_bytes(), false)
+    // A stack buffer: this file is read under memory pressure, where `format!` would abort the kernel.
+    struct Sb { b: [u8; 160], n: usize }
+    impl core::fmt::Write for Sb {
+        fn write_str(&mut self, t: &str) -> core::fmt::Result {
+            let k = t.len().min(self.b.len() - self.n);
+            self.b[self.n..self.n + k].copy_from_slice(&t.as_bytes()[..k]);
+            self.n += k;
+            Ok(())
+        }
+    }
+    let mut sb = Sb { b: [0; 160], n: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut sb, format_args!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\n",
+        pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm));
+    proc_snapshot(b"/tmp/.kobjcount", &sb.b[..sb.n], false)
 }
 
 /// `/proc/kmemstat`: where the kernel's pages are, for leak hunting.
@@ -11219,7 +11230,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         } else if lookup_path == b"/proc/kmemstat" {
             match gen_kmemstat() {
                 Some(v) => v,
-                None    => return err_reply(-2),
+                None    => return err_reply(-12),
             }
         } else if lookup_path == b"/proc/leandros_timer" {
             match gen_leandros_timer() {
@@ -20376,6 +20387,10 @@ impl fscore::serve::Host for FscoreHost {
     fn get(&self, src: u64, n: usize) -> Option<Vec<u8>> {
         let mut v = try_zeroed(n)?;
         if n == 0 || unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), src as *const u8, n) } == 0 { Some(v) } else { None }
+    }
+    fn get_errno(&self, src: u64, n: usize) -> Result<Vec<u8>, fscore::Errno> {
+        let mut v = try_zeroed(n).ok_or(fscore::ENOMEM)?;
+        if n == 0 || unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), src as *const u8, n) } == 0 { Ok(v) } else { Err(fscore::EFAULT) }
     }
     fn write_statfs(&self, ptr: u64, s: &fscore::StatFs) {
         let v = StatfsVals {

@@ -102,6 +102,8 @@ impl PageStore for KStore {
         if sched::irqctx::can_sleep() && sched::current_pid() != 0 { sched::kthread::msleep(1); }
         else { let t = sched::monotonic_ns() + 50_000; while sched::monotonic_ns() < t { core::hint::spin_loop(); } }
     }
+    fn now_ns(&self) -> u64 { sched::monotonic_ns().max(1) }
+    fn mem_short(&self) -> bool { mm::buddy::below_reserve(64) }
     fn oom_stall(&self) -> bool {
         if sched::signal::fatal_signal_pending() { return false; }
         sched::oom::on_fault_oom()
