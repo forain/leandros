@@ -10924,7 +10924,7 @@ pub(crate) fn ovl_stage_info(t: u64, out: &mut kmod_fs::abi::KOvlStage) -> i32 {
     let g = OVL_STAGE.lock();
     let Some((_, st)) = g.iter().find(|e| e.0 == t) else { return -2 };
     let full = kmod_fs::abi::KOvlStage { size: core::mem::size_of::<kmod_fs::abi::KOvlStage>() as u32, nlayers: st.layers.len() as u32,
-        has_upper: st.has_upper as u32, has_work: st.work.is_some() as u32, userxattr: st.userxattr as u32 | (st.redir << 1), want_ro: st.want_ro as u32, cx: st.cx };
+        has_upper: st.has_upper as u32, has_work: st.work.is_some() as u32, userxattr: st.userxattr as u32, want_ro: st.want_ro as u32, cx: st.cx, redir: st.redir };
     // Size handshake: write only what the module's struct holds (`size` 0 = the v4 layout, which is the whole struct today).
     let n = (out.size as usize).min(core::mem::size_of::<kmod_fs::abi::KOvlStage>());
     let n = if n == 0 { core::mem::size_of::<kmod_fs::abi::KOvlStage>() } else { n };

@@ -125,8 +125,8 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   redirect, never from the lower entry at its new name.
 * Lookup of an upper directory with a redirect builds the stack from the redirect path (directories only, a whiteout or an
   opaque directory ends it; relative values name an entry in the lower layers of the parent). `redirect_dir=follow` (and the
-  default) reads redirects but never creates one; `off`/`nofollow` ignore them. Under `=m` the options travel in bits 1..4 of
-  `KOvlStage.userxattr` (bit 4 = valid; an older kernel leaves follow-only).
+  default) reads redirects but never creates one; `off`/`nofollow` ignore them. Under `=m` the options travel in the appended `KOvlStage.redir` field (size-handshake safe: an old side never sees it; bit 3 = valid)
+  (layout in lib/kmod-fs/src/abi.rs; without it the module follows redirects and never creates them).
 * `xino=on` is accepted (already effective: inode numbers carry the layer index when the layers are on different filesystems).
 * ovltest group `_D*_` (redirect off/on/follow/nofollow, nested lower dir, move to another parent, re-rename keeps the original
   path, rename back onto the whiteout, persistence across remount) plus the host test `redirect_dir_rename_of_lower_dir`.
