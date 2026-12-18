@@ -44,6 +44,7 @@ pub fn rdmsr_allowed(msr: u32) -> bool {
         | 0x1A2                                // MSR_TEMPERATURE_TARGET
         | 0x1B1                                // IA32_PACKAGE_THERM_STATUS
         | 0x1FC                                // MSR_POWER_CTL
+        | 0xC000_0103                          // IA32_TSC_AUX (per-CPU id; the msrcall ktest tags CPUs with it)
         | 0x3F8..=0x3FA | 0x3FC..=0x3FE        // package C3/C6/C7, core C3/C6/C7 residency
         | 0x60D                                // package C2 residency
         | 0x630..=0x632                        // package C8/C9/C10 residency
@@ -54,8 +55,10 @@ pub fn rdmsr_allowed(msr: u32) -> bool {
 /// IPI target handler body (vector 0xFB), runs on the CPU being asked.
 pub fn call_irq_body() {
     let me = unsafe { crate::smp::arch_cpu_id() } as u32;
-    if TARGET.load(Ordering::Acquire) != me { return; }
+    if TARGET.load(Ordering::Acquire) != me { return; } // cheap pre-check: do not disturb a request for another CPU
+    // Claim first, then re-check the target: a late IPI must not answer a request meant for another CPU.
     if STATE.compare_exchange(PENDING, BUSY, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
+    if TARGET.load(Ordering::Acquire) != me { STATE.store(PENDING, Ordering::Release); return; }
     match cpufreq::rdmsr_safe(MSR.load(Ordering::Relaxed)) {
         Some(v) => { VALUE.store(v, Ordering::Relaxed); STATE.store(OK, Ordering::Release); }
         None => STATE.store(FAULT, Ordering::Release),
@@ -76,13 +79,23 @@ fn rdmsr_on_pinned(cpu: usize, dest: u32, msr: u32, out: &mut u64) -> i64 {
     if unsafe { crate::smp::arch_cpu_id() } == cpu {
         return match cpufreq::rdmsr_safe(msr) { Some(v) => { *out = v; 0 } None => EIO };
     }
-    while LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { core::hint::spin_loop(); }
+    // Syscalls run with IF=0: while spinning, serve the holder's IPI work (and TLB shootdowns) by hand.
+    if sched::irqctx::in_irq() {
+        if LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { return EAGAIN; }
+    } else {
+        while LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            call_irq_body();
+            super::paging::arch_tlb_service_pending();
+            core::hint::spin_loop();
+        }
+    }
     TARGET.store(cpu as u32, Ordering::Relaxed);
     MSR.store(msr, Ordering::Relaxed);
     STATE.store(PENDING, Ordering::Release);
     unsafe { apic::send_ipi(dest, apic::ICR_ASSERT | MSR_CALL_VECTOR); }
     let start = unsafe { core::arch::x86_64::_rdtsc() };
     let mut r = EAGAIN;
+    let mut last = start;
     loop {
         let s = STATE.load(Ordering::Acquire);
         if s == OK { *out = VALUE.load(Ordering::Relaxed); r = 0; break; }
@@ -92,6 +105,14 @@ fn rdmsr_on_pinned(cpu: usize, dest: u32, msr: u32, out: &mut u64) -> i64 {
             if STATE.compare_exchange(PENDING, IDLE, Ordering::AcqRel, Ordering::Relaxed).is_ok() { break; }
             continue;
         }
+        // Re-send the IPI every ~1 ms (about 4M cycles) while still unclaimed: it is idempotent (CAS), and it
+        // repairs an IPI swallowed by a late handler that claimed and restored the slot.
+        if s == PENDING && unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(last) > 4_000_000 {
+            last = unsafe { core::arch::x86_64::_rdtsc() };
+            unsafe { apic::send_ipi(dest, apic::ICR_ASSERT | MSR_CALL_VECTOR); }
+        }
+        // We hold LOCK, so nobody targets us: only the TLB side needs serving here.
+        super::paging::arch_tlb_service_pending();
         core::hint::spin_loop();
     }
     STATE.store(IDLE, Ordering::Release);

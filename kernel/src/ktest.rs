@@ -273,6 +273,8 @@ fn t_msrcall() -> T {
         use crate::kmod::exports::{kapi_rdmsr_allowed, kapi_cpu_topo, kapi_cpu_count};
         let n = kapi_cpu_count() as i32;
         say!("msrcall: {} cpus", n);
+        // Let the boot-time userspace burst settle: syscalls run with IF=0, so a CPU inside a long one cannot take the IPI.
+        while now() < 5_000_000_000 { kthread::msleep(50); }
         t.check(n >= 1, "at least one cpu");
         let mut tsc = 0u64;
         for _round in 0..200 {
@@ -294,6 +296,48 @@ fn t_msrcall() -> T {
         // An allowlisted MSR the machine may lack: ok or -EIO, never a hang or a crash.
         let r = kapi_rdmsr_allowed(n - 1, 0x611, &mut v);
         t.check(r == 0 || r == -5, "RAPL energy: value or -EIO");
+        // Concurrent all-to-all: every CPU tags itself via TSC_AUX, then 4 threads call each other
+        // 10k times each. No -EAGAIN under no load, and no answer from the wrong CPU.
+        if n >= 2 {
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut tag = Vec::new();
+            for _ in 0..n {
+                let stop = stop.clone();
+                if let Some(h) = kthread::spawn("msrtag", move || {
+                    let t0 = now();
+                    while !stop.load(Ordering::Relaxed) && now() - t0 < 300_000_000 {
+                        sched::preempt_disable();
+                        let me = unsafe { arch_x86_64::smp::arch_cpu_id() } as u64;
+                        arch_x86_64::cpufreq::wrmsr_safe(0xC000_0103, me);
+                        sched::preempt_enable();
+                        core::hint::spin_loop();
+                    }
+                }) { tag.push(h); }
+            }
+            for h in &tag { h.join_timeout(5_000_000_000); }
+            let (eagain, wrong, errs, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+            let mut ths = Vec::new();
+            for w in 0..n.max(4) {
+                let (eagain, wrong, errs, done) = (eagain.clone(), wrong.clone(), errs.clone(), done.clone());
+                if let Some(h) = kthread::spawn("msrstress", move || {
+                    for i in 0..10_000i32 {
+                        let c = (w + 1 + i) % n;
+                        let mut v = 0u64;
+                        match kapi_rdmsr_allowed(c, 0xC000_0103, &mut v) {
+                            0 => { if v != c as u64 { wrong.fetch_add(1, Ordering::Relaxed); } }
+                            -11 => { eagain.fetch_add(1, Ordering::Relaxed); }
+                            _ => { errs.fetch_add(1, Ordering::Relaxed); }
+                        }
+                    }
+                    done.fetch_add(1, Ordering::Relaxed);
+                }) { ths.push(h); }
+            }
+            for h in &ths { t.check(h.join_timeout(60_000_000_000), "msrstress join"); }
+            say!("msrcall: stress done={} eagain={} wrong={} errs={}", done.load(Ordering::Relaxed), eagain.load(Ordering::Relaxed), wrong.load(Ordering::Relaxed), errs.load(Ordering::Relaxed));
+            t.check(wrong.load(Ordering::Relaxed) == 0, "no wrong-CPU answer");
+            t.check(eagain.load(Ordering::Relaxed) == 0, "no -EAGAIN under no load");
+            t.check(errs.load(Ordering::Relaxed) == 0, "no other errors");
+        }
         let mut topo = [0u32; 4];
         t.check(kapi_cpu_topo(0, topo.as_mut_ptr()) == 0, "topology of cpu 0");
         say!("msrcall: cpu0 topo apic/smt/core/pkg = {:?}; last tsc {:#x}", topo, tsc);
