@@ -797,6 +797,7 @@ fn ioctl(cmd: u32, arg: usize, open_id: u32) -> Option<Result<usize, DriverError
     let nr = nr - DRM_COMMAND_BASE;
     let size = ioc_size(cmd) as usize;
     let a = arg as u64;
+    uwin::reset(crate::kenv::sched::current_pid);
     // Linux drm_ioctl(): a struct shorter than ours is zero-extended on the way
     // in and truncated on the way out, never refused.
     let held: core::cell::Cell<Option<uwin::Guard>> = core::cell::Cell::new(None);

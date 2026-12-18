@@ -72,3 +72,16 @@ fn guard_closes_window_and_slots_recycle() {
     }
     assert!(enter(0, 0, 0, 0).is_none());
 }
+
+#[test]
+fn second_window_refused_and_reset_clears_dead_owner() {
+    let g = enter(21, 0x5000, 4, 16).unwrap();
+    assert!(enter(21, 0x6000, 4, 16).is_none());
+    // Access outside the window is not clamped by it.
+    assert_eq!(avail(|| 21, 0x6000, 16), 16);
+    // A dead owner's window (guard never ran) is closed by the next owner of the tid.
+    core::mem::forget(g);
+    crate::uapi_window::reset(|| 21);
+    assert_eq!(avail(|| 21, 0x5000, 16), 16);
+    assert!(enter(21, 0x5000, 4, 16).is_some());
+}

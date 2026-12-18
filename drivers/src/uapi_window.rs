@@ -11,6 +11,17 @@
 //! window and are unaffected. With no window open every access costs one
 //! relaxed load.
 //!
+//! A nested pointer that lands in the gap between the caller's size and ours
+//! (inside `[base + user_len, base + kern_len)`) reads as zero and its writes
+//! are dropped, like the struct's own tail.
+//!
+//! One window per thread: `enter` refuses a second one. A thread killed inside
+//! a handler never runs its guard, so its slot stays open; the backends call
+//! `reset(tid)` on entry to every ioctl, which closes whatever a previous
+//! (dead) owner of that tid left, so a reused tid never inherits a window. A
+//! slot whose tid is never reused is lost for good (32 slots; the fallback
+//! when none is free is the old EINVAL).
+//!
 //! Lock-free: a slot is only ever read by the thread that owns it.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -33,11 +44,26 @@ impl Drop for Guard {
     }
 }
 
+/// Close any window `tid` still holds: a live thread entering a top-level
+/// ioctl has none, so one found is a dead owner's. The guard of such a
+/// window must not run afterwards (it cannot: its thread is gone).
+pub fn reset(tid: impl FnOnce() -> u32) {
+    if OPEN.load(Ordering::Relaxed) == 0 { return; }
+    let tid = tid();
+    for s in TABLE.iter() {
+        if s.tid.load(Ordering::Acquire) == tid && tid != 0 {
+            s.tid.store(0, Ordering::Release);
+            OPEN.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Open a window for thread `tid` (non-zero): the struct at `base` is
 /// `kern_len` bytes for the handler, `user_len` of them the caller's. None
-/// when `tid` is 0 or every slot is taken.
+/// when `tid` is 0, already holds a window, or every slot is taken.
 pub fn enter(tid: u32, base: u64, user_len: usize, kern_len: usize) -> Option<Guard> {
     if tid == 0 { return None; }
+    if TABLE.iter().any(|s| s.tid.load(Ordering::Acquire) == tid) { return None; }
     for (i, s) in TABLE.iter().enumerate() {
         if s.tid.compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             s.base.store(base, Ordering::Relaxed);
@@ -60,7 +86,7 @@ pub fn avail(tid: impl FnOnce() -> u32, addr: u64, n: usize) -> usize {
     for s in TABLE.iter() {
         if s.tid.load(Ordering::Acquire) != tid { continue; }
         let base = s.base.load(Ordering::Relaxed);
-        if addr < base || addr - base >= s.kern_len.load(Ordering::Relaxed) { return n; }
+        if addr < base || addr - base >= s.kern_len.load(Ordering::Relaxed) { continue; }
         let left = s.user_len.load(Ordering::Relaxed).saturating_sub(addr - base);
         return core::cmp::min(n as u64, left) as usize;
     }

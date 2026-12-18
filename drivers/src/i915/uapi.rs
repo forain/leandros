@@ -723,6 +723,7 @@ fn ioctl(cmd: u32, arg: usize, open_id: u32) -> Option<Result<usize, DriverError
     IOCTLS.fetch_add(1, Ordering::Relaxed);
     stat_tick();
     why_clear();
+    uwin::reset(crate::kenv::sched::current_pid);
     // Linux drm_ioctl(): a struct shorter than ours is zero-extended on the way
     // in and truncated on the way out, never refused.
     let held: core::cell::Cell<Option<uwin::Guard>> = core::cell::Cell::new(None);

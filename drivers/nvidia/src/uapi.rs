@@ -737,6 +737,7 @@ fn ioctl(cmd: u32, arg: usize, open_id: u32) -> Option<Result<usize, DriverError
     let nr = cmd & 0xff;
     let size = (cmd >> 16) & 0x3fff;
     let arg = arg as u64;
+    uwin::reset(sched::current_pid);
     // Linux drm_ioctl(): a struct shorter than ours is zero-extended on the way
     // in and truncated on the way out, never refused.
     let held: core::cell::Cell<Option<uwin::Guard>> = core::cell::Cell::new(None);
