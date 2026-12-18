@@ -1968,6 +1968,53 @@ unsafe fn fbtoken_cases(fd: c_int) -> i32 {
     fails
 }
 
+/// Linux `drm_ioctl()` size semantics: the NR picks the handler, min(user,
+/// kernel) bytes go in (rest zero) and come out, and a size that differs from
+/// ours is never refused. GETPARAM (16 bytes: param, value pointer) with a
+/// larger struct leaves the trailing bytes alone; RESOURCE_CREATE_BLOB (48)
+/// with a short struct still fills bo_handle (offset 8) and zero-fills the
+/// missing tail; a GETPARAM short of its value pointer fails like a null
+/// pointer, not as an unknown ioctl.
+unsafe fn sizetol_cases(fd: c_int) -> i32 {
+    let mut fails = 0;
+    // Larger: _IOWR(0x64, 0x43, 24-byte struct); canary after the 16 real bytes.
+    {
+        let mut out: u32 = 0;
+        let mut g = [0u64; 3];
+        g[0] = VIRTGPU_PARAM_3D_FEATURES;
+        g[1] = &mut out as *mut u32 as u64;
+        g[2] = 0xDEAD_BEEF_CAFE_F00D;
+        let rc = ioctl(fd, 0xC0186443, g.as_mut_ptr());
+        let want = gp(fd, VIRTGPU_PARAM_3D_FEATURES);
+        let ok = rc == 0 && Some(out) == want && g[2] == 0xDEAD_BEEF_CAFE_F00D;
+        if !report(b"SIZETOL_GETPARAM_LARGER", ok) { fails += 1; }
+    }
+    // Smaller: only `param` is the caller's; value reads as 0.
+    {
+        let mut g = [VIRTGPU_PARAM_3D_FEATURES, 0x1122_3344_5566_7788u64];
+        let rc = ioctl(fd, 0xC0086443, g.as_mut_ptr());
+        let e = *__errno_location();
+        // Dispatched (the handler's own EINVAL for a null value is fine, ENOTTY is not); and the byte past the caller's struct untouched.
+        let ok = (rc == 0 || e != 25) && g[1] == 0x1122_3344_5566_7788;
+        if !report_errno(b"SIZETOL_GETPARAM_SMALLER", ok, e) { fails += 1; }
+    }
+    // Smaller blob: 40 bytes cover bo_handle; blob_id (offset 40) reads as 0.
+    if gp(fd, 3).unwrap_or(0) == 0 {
+        puts(b"SIZETOL_BLOB_SMALLER: SKIP (no RESOURCE_BLOB)\n\0".as_ptr());
+    } else {
+        let mut b = [VgCreateBlob { blob_mem: 1, blob_flags: 1, size: 4096, ..Default::default() }, VgCreateBlob::default()];
+        b[1].blob_mem = 0x7777_7777; // canary just past the 48-byte struct
+        let rc = ioctl(fd, 0xC028644A, b.as_mut_ptr());
+        let ok = rc == 0 && b[0].bo_handle != 0 && b[0].blob_id == 0 && b[1].blob_mem == 0x7777_7777;
+        if !report(b"SIZETOL_BLOB_SMALLER", ok) { fails += 1; }
+        if rc == 0 {
+            let mut h = [b[0].bo_handle, 0u32];
+            ioctl(fd, DRM_IOCTL_GEM_CLOSE_FF, h.as_mut_ptr());
+        }
+    }
+    fails
+}
+
 unsafe fn hostvis_cases(fd: c_int) -> i32 {
     const SIZE: usize = 65536;
     let mut fails = 0;
@@ -5111,6 +5158,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     {
         let (f, sk) = maplife_cases(fd);
         failures += f; skips += sk;
+    }
+    // Lane drmsize: ioctl struct sizes differ from ours (Linux drm_ioctl()).
+    {
+        failures += sizetol_cases(fd);
     }
     if force_scatter {
         gp_in(fd, VIRTGPU_PARAM_LEANDROS_SCATTER, 4);
