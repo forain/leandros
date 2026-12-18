@@ -189,15 +189,92 @@ struct ServeMnt {
 }
 
 static MOUNTS: Mutex<Vec<Arc<ServeMnt>>> = Mutex::new(Vec::new());
+/// Lazily unmounted (MNT_DETACH) Serve mounts: gone from the path tree and /proc/mounts, alive (port, server, device fence,
+/// type/module pin) until the last open file and mapping goes. The page-cache key range is saved at detach time.
+static DETACHED: Mutex<Vec<(Arc<ServeMnt>, Option<(u64, u64)>)>> = Mutex::new(Vec::new());
+static DETACHED_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// True when a Serve-mounted volume sits on block-device entry `dev`.
-pub fn dev_mounted(dev: usize) -> bool { MOUNTS.lock().iter().any(|m| m.dev == Some(dev)) }
+pub fn dev_mounted(dev: usize) -> bool {
+    MOUNTS.lock().iter().any(|m| m.dev == Some(dev)) || DETACHED.lock().iter().any(|m| m.0.dev == Some(dev)) || FINALIZING.lock().contains(&dev)
+}
+/// Devices whose mount left MOUNTS/DETACHED but whose server still syncs and holds the fence. Lock order: MOUNTS -> DETACHED -> FINALIZING.
+static FINALIZING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+fn finalizing_end(dev: Option<usize>) {
+    if let Some(d) = dev { let mut f = FINALIZING.lock(); if let Some(i) = f.iter().position(|x| *x == d) { f.remove(i); } }
+}
+
+/// Final teardown of a Serve mount: server shutdown (sync), pages dropped, port closed, fence lifted. Dropping the
+/// `ServeMnt` afterwards releases the type (module) pin.
+fn serve_finalize(m: &ServeMnt, range: Option<(u64, u64)>) {
+    fscore::fast::detach(m.port);
+    fscore::serve::unregister(m.port);
+    m.serve.shutdown();
+    if let Some((lo, hi)) = range { mm::pagecache::drop_range(lo, hi); }
+    ipc::port::close(m.port);
+    if m.fenced { if let Some(d) = m.dev { drivers::blkdev::unfence(d); } }
+}
+
+/// Set by the paths that cannot sleep (munmap / exec teardown under the address-space spin, fast-path close); the
+/// reaper task (or the next sleepable `reap_detached`) does the actual teardown.
+static REAP_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static REAP_WQ: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
+static REAPER_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Ask for a deferred `reap_detached` from a context that must not sleep.
+pub(crate) fn kick_reap() {
+    if DETACHED_N.load(Ordering::Relaxed) != 0 {
+        REAP_PENDING.store(true, Ordering::Release);
+        REAP_WQ.wake_one();
+    }
+}
+
+fn reaper() -> ! {
+    extern "C" {
+        fn arch_interrupt_save() -> usize;
+        fn arch_interrupt_restore(flags: usize);
+    }
+    loop {
+        REAP_WQ.wait_event(|| REAP_PENDING.load(Ordering::Acquire));
+        if REAP_PENDING.swap(false, Ordering::AcqRel) {
+            let f = unsafe { arch_interrupt_save() };
+            reap_detached();
+            unsafe { arch_interrupt_restore(f) };
+        }
+    }
+}
+
+fn start_reaper() {
+    if REAPER_STARTED.swap(true, Ordering::AcqRel) { return; }
+    fscore::serve::set_release_hook(kick_reap);
+    if sched::spawn(reaper, 0).map(|p| sched::set_comm(p, b"serve-reap")).is_none() {
+        REAPER_STARTED.store(false, Ordering::Release);
+    }
+}
+
+/// Finish the detached mounts whose last open file and mapping are gone. Sleeps (sync, port close): sleepable callers only.
+pub(crate) fn reap_detached() {
+    if DETACHED_N.load(Ordering::Relaxed) == 0 { return; }
+    let done: Vec<(Arc<ServeMnt>, Option<(u64, u64)>)> = {
+        let mut g = DETACHED.lock();
+        let mut out = Vec::new();
+        let mut fin = FINALIZING.lock();
+        g.retain(|m| if m.0.serve.open_files() == 0 && !crate::syscall::mmap_files_on_port(m.0.port) {
+            if let Some(d) = m.0.dev { fin.push(d); }
+            out.push(m.clone()); false } else { true });
+        DETACHED_N.store(g.len(), Ordering::Relaxed);
+        out
+    };
+    for (m, r) in done { serve_finalize(&m, r); finalizing_end(m.dev); }
+}
 
 fn serve_dispatch(msg: &ipc::Message, caller: u32, port: u32) -> ipc::Message {
-    match fscore::serve::get(port) {
+    let r = match fscore::serve::get(port) {
         Some(sv) => sv.handle(&vfs_server::FSCORE_HOST, msg, caller),
         None => { let mut m = ipc::Message::empty(); m.data[0..8].copy_from_slice(&((-5i64) as u64).to_le_bytes()); m }
-    }
+    };
+    reap_detached();
+    r
 }
 
 /// Fast path of every Serve mount: reads go to the file system's `read_user` (page cache in the
@@ -220,7 +297,7 @@ impl fscore::fast::FastFs for ServeFast {
     fn real_target(&self, port: u32, file_id: u64, shared: bool) -> Option<Result<Option<fscore::stack::RealTarget>, isize>> {
         let sv = fscore::serve::get(port)?;
         if sv.info.name != "overlay" { return None; }
-        // `=m` overlay (no `real` ABI yet): a shared write cannot be redirected and must not be silently lost.
+        // A layer with no redirect target (legacy tmpfs, no fscore inode): a shared write cannot be redirected and must not be silently lost.
         Some(match sv.map_target(file_id, shared) {
             Ok(None) if shared => Err(-19),
             r => r.map_err(|e| e.neg() as isize),
@@ -230,7 +307,13 @@ impl fscore::fast::FastFs for ServeFast {
         match fscore::serve::get(port) { Some(sv) => sv.read_at(ino, pos, dst, len), None => -9 }
     }
     fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
-        if self.remote { return Self::remote_pread(port, file_id, dst, len, pos, sched::current_pid() as u32); }
+        if self.remote {
+            // A mapping's page fault (FUSE module, =m): a DIRECT_IO file still fills the page cache (read_fault).
+            let Some(sv) = fscore::serve::get(port) else { return -9 };
+            let Some((ino, false, fh, ..)) = sv.file_info(file_id) else { return -9 };
+            let cx = Self::remote_cx(sched::current_pid() as u32);
+            return match sv.fs.read_fault(fscore::Ino(ino), fh, pos, dst, len, &cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize };
+        }
         Self::read_fid(port, file_id, dst, len, pos, sched::current_pid() as u32)
     }
     fn can_map(&self) -> bool { self.map }
@@ -248,8 +331,15 @@ impl fscore::fast::FastFs for ServeFast {
             _ => -9,
         }
     }
+    fn flush_file(&self, port: u32, file_id: u64) -> isize {
+        let Some(sv) = fscore::serve::get(port) else { return -9 };
+        match sv.file_info(file_id) {
+            Some((ino, false, fh, ..)) => match sv.fs.flush(fscore::Ino(ino), fh) { Ok(()) => 0, Err(e) => e.neg() as isize },
+            _ => -9,
+        }
+    }
     fn close(&self, port: u32, file_id: u64) {
-        if let Some(sv) = fscore::serve::get(port) { sv.close(file_id); }
+        if let Some(sv) = fscore::serve::get(port) { sv.close(file_id); } // Serve::close runs the release hook (kick_reap)
     }
     // A writable type goes through the message path (the Serve handler: setid kill, O_APPEND, quotas); read-only keeps EBADF.
     // A REMOTE one (FUSE) writes through the file system's `write_file` with the caller's credentials, as the built-in FUSE backend did.
@@ -389,7 +479,10 @@ pub fn start_remote_flusher() {
 pub fn serve_unmount(mp: &str) -> bool {
     let m = {
         let mut g = MOUNTS.lock();
-        match g.iter().position(|m| m.mp == mp) { Some(i) => g.remove(i), None => return false }
+        match g.iter().position(|m| m.mp == mp) {
+            Some(i) => { let m = g.remove(i); if let Some(d) = m.dev { FINALIZING.lock().push(d); } m }
+            None => return false,
+        }
     };
     fscore::serve::unregister(m.port);
     m.serve.shutdown();
@@ -397,16 +490,43 @@ pub fn serve_unmount(mp: &str) -> bool {
     vfs_server::unregister_mount(mp);
     ipc::port::close(m.port);
     if m.fenced { if let Some(d) = m.dev { drivers::blkdev::unfence(d); } }
+    finalizing_end(m.dev);
     true
 }
 
-/// `UmountFn` of every Serve-based type.
+/// `UmountFn` of every Serve-based type. A mount with an open file, a mapping or a task's cwd inside is EBUSY (FUSE and
+/// xfs; overlay keeps its own rule) unless MNT_FORCE/MNT_DETACH; MNT_DETACH removes the mount from the path tree now and
+/// keeps the server, device fence and type pin until the last reference drops (`reap_detached`).
 pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
-    // FUSE (a module type): open files make umount EBUSY unless MNT_FORCE/MNT_DETACH, as the built-in server does.
-    if flags & 3 == 0 {
+    let (force, detach) = (flags & 1 != 0, flags & 2 != 0);
+    let check = !force && !detach;
+    let mut held = false;
+    if check || detach {
         crate::syscall::drain_map_holds();
-        let busy = MOUNTS.lock().iter().find(|m| m.mp == target).map_or(false, |m| m._ty.name() == "fuse" && m.serve.open_files() > 0);
-        if busy { return Some(-16); }
+        let found = MOUNTS.lock().iter().find(|m| m.mp == target).map(|m| (m._ty.name(), m.serve.open_files() > 0 || crate::syscall::mmap_files_on_port(m.port)));
+        if let Some((name, open)) = found {
+            held = open && name != "overlay" && name != "fuse"; // FUSE tears down at once (its daemon owns the handles)
+            if check && name != "overlay" && (open || (name != "fuse" && sched::any_cwd_under_ns(target.as_bytes(), sched::current_mntns()))) { return Some(-16); }
+        }
+    }
+    if detach && !force && held {
+        let range;
+        {
+            // Move MOUNTS -> DETACHED under one MOUNTS lock (dev_mounted takes MOUNTS then DETACHED): the device never looks free.
+            let mut g = MOUNTS.lock();
+            let m = match g.iter().position(|m| m.mp == target) { Some(i) => g.remove(i), None => return None };
+            range = fscore::fast::key_range_of_port(m.port);
+            let mut d = DETACHED.lock();
+            d.push((m, range));
+            DETACHED_N.store(d.len(), Ordering::Relaxed);
+        }
+        // Path and /proc/mounts gone, but the fast-path table keeps serving open files and mappings until the final teardown.
+        vfs_server::unregister_mount_keep_fast(target);
+        start_reaper();
+        vfs::set_mount_noexec(target.trim_end_matches('/'), false);
+        if target != "/" { vfs::inotify_unmounted(target.as_bytes()); }
+        reap_detached(); // the last file may have closed in the meantime
+        return Some(0);
     }
     if serve_unmount(target) {
         vfs::set_mount_noexec(target.trim_end_matches('/'), false);

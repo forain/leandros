@@ -20,7 +20,7 @@ use ::kvm::psci::{self, CpuState, PsciOut, PsciVm};
 use ::kvm::sysreg::{self, TrapResult};
 use ::kvm::vgic::lr::{VgicHw, V2Codec, V3Codec, HCR_EN};
 use ::kvm::vgic::Version;
-use arch_aarch64::kvm::vgic_hw::{self, V2Hw, V3Hw};
+use kenv::a64::{self as vgic_hw, V2Hw, V3Hw};
 
 const EINTR: isize = 4;
 const ENOSYS_: isize = 38;
@@ -62,7 +62,7 @@ fn knob(key: &str) -> u64 {
     let i = if key == "kvm.debug_dump" { 0 } else { 1 };
     let c = CACHE[i].load(core::sync::atomic::Ordering::Relaxed);
     if c != u64::MAX { return c; }
-    let v = crate::boot_cmdline().and_then(|l| l.split_ascii_whitespace()
+    let v = kenv::boot_cmdline().and_then(|l| l.split_ascii_whitespace()
         .filter_map(|t| t.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
         .last().and_then(|r| r.parse::<u64>().ok())).unwrap_or(0);
     CACHE[i].store(v, core::sync::atomic::Ordering::Relaxed);
@@ -89,7 +89,7 @@ fn dump_state(vm: &Vm, v: &Vcpu, hw: &VcpuHw, why: &str) {
 /// Dump every `DUMP_NS` of this vCPU's run loop.
 fn maybe_dump(vm: &Vm, v: &Vcpu, hw: &VcpuHw, why: &str) {
     if knob("kvm.debug_dump") == 0 { return; }
-    let now = sched::monotonic_ns();
+    let now = kenv::monotonic_ns();
     let due = { let mut rs = v.run.lock(); if rs.next_dump_ns == 0 { rs.next_dump_ns = now + DUMP_NS; false } else if now >= rs.next_dump_ns { rs.next_dump_ns = now + DUMP_NS; true } else { false } };
     if due { dump_state(vm, v, hw, why); v.run.lock().exits = 0; }
 }
@@ -167,8 +167,8 @@ fn vcpu_irq_pending(vm: &Vm, v: &Vcpu) -> bool {
 
 fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isize {
     loop {
-        sched::preempt_check();
-        if unsafe { (*run).immediate_exit } != 0 || sched::signal::has_deliverable_signal() {
+        kenv::preempt_check();
+        if unsafe { (*run).immediate_exit } != 0 || kenv::has_deliverable_signal() {
             set_exit(run, KVM_EXIT_INTR);
             return -EINTR;
         }
@@ -229,7 +229,7 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
             if !vcpu_irq_pending(vm, v) && !vt && !pt {
                 let mut dl = super::timer::wfi_deadline_ns(hw);
                 let cap = knob("kvm.wfi_cap_ms");
-                if cap != 0 { dl = dl.min(sched::monotonic_ns().saturating_add(cap.saturating_mul(1_000_000))); }
+                if cap != 0 { dl = dl.min(kenv::monotonic_ns().saturating_add(cap.saturating_mul(1_000_000))); }
                 drop(g);
                 v.block_until(dl);
                 continue;
@@ -258,30 +258,30 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
         // Per-CPU guest state (list registers, timer) is loaded with IRQs off, so a
         // preemption cannot move the vCPU between the load and the entry. An abort
         // below still runs timer::save and vgic_leave, which undo both loads.
-        let flags = sched::ksync::irq_save();
+        let flags = kenv::irq_save();
         vgic_enter(vm, v, hw);
         super::timer::load(hw, forced);
-        v.guest_cpu.store(unsafe { sched::cpu_id() }, Ordering::Relaxed);
+        v.guest_cpu.store(unsafe { kenv::cpu_id() }, Ordering::Relaxed);
         v.in_guest.store(true, Ordering::SeqCst);
-        sched::set_current_vcpu_mode(sched::task::VCPU_IN_GUEST);
+        kenv::set_vcpu_in_guest(true);
         // Pairs with the fence in post_signal_thread: a signal posted after this store
         // sees IN_GUEST (and kicks); one posted before is seen by the check below.
         core::sync::atomic::fence(Ordering::SeqCst);
         let abort = v.req.load(Ordering::SeqCst) != 0
             || unsafe { (*run).immediate_exit } != 0
-            || sched::signal::has_deliverable_signal();
-        let raw = if abort { None } else { Some(unsafe { arch_aarch64::kvm::enter(hw) }) };
+            || kenv::has_deliverable_signal();
+        let raw = if abort { None } else { Some(unsafe { kenv::a64::enter(hw) }) };
         vm.vmid_exit(vmid);
         // A virtual SError stays pending until the guest takes it (hardware clears HCR.VSE
         // then), as Linux KVM: an aborted entry or a still-set VSE re-arms it.
         if if raw.is_some() { hw.hcr & HCR_VSE != 0 } else { vse } { v.run.lock().vse = true; }
-        sched::set_current_vcpu_mode(sched::task::VCPU_OUTSIDE);
+        kenv::set_vcpu_in_guest(false);
         v.in_guest.store(false, Ordering::SeqCst);
         super::timer::save(hw, forced);
         let (k, eoi) = vgic_leave(vm, v, hw);
         // Let a pending host interrupt in before the exit is handled.
         unsafe { core::arch::asm!("msr daifclr, #2", "isb", "msr daifset, #2", options(nomem, nostack)); }
-        sched::ksync::irq_restore(flags);
+        kenv::irq_restore(flags);
         if k != 0 { super::kick::kick_mask(vm, k & !(1u64 << v.id)); }
         // Guest EOI of level SPIs: de-assert and signal the irqfd resamplefds.
         if !eoi.is_empty() { vm.resample(&eoi); }
@@ -415,7 +415,7 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
         Exit::SError => { v.run.lock().vse = true; Flow::Resume }
         Exit::Wfx { is_wfe } => {
             advance(hw, raw.esr);
-            if is_wfe { sched::yield_now("kvm_wfe"); } else { v.run.lock().wfi = true; }
+            if is_wfe { kenv::yield_now("kvm_wfe"); } else { v.run.lock().wfi = true; }
             Flow::Resume
         }
         Exit::Hvc { .. } | Exit::Smc { .. } => {

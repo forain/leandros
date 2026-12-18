@@ -59,7 +59,7 @@ impl ShmObj {
         let phys = match pages.get(&pgoff) {
             Some(&f) => f,
             None => {
-                let f = crate::buddy::alloc(0)?;
+                let f = crate::buddy::alloc_user(0)?;
                 unsafe { (crate::phys_to_virt(f) as *mut u8).write_bytes(0, PAGE_SIZE); }
                 pages.insert(pgoff, f);
                 LIVE_PAGES.fetch_add(1, Ordering::Relaxed);

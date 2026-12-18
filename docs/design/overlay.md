@@ -76,11 +76,11 @@ generic layer adapter (section "Write side" at the end).
   `Ino{port, ino}` (FUSE layers: none); a VfsFs layer resolves its held VFS fd to `MountedFile` -> `ino_of` inside the
   closure while the OFile is held. The overlay `Serve` keeps a `nocache` set: an inode with a redirected shared map is
   read through `read_user` (the real key) instead of the overlay's own `pc_read` copy, and its overlay-key pages are
-  dropped. A shared map with no target (legacy-tmpfs layer, `=m` overlay until the KLayer `real` ABI lands) is ENODEV,
+  dropped. A shared map with no target (legacy-tmpfs layer) is ENODEV on `=y` and `=m` alike,
   never a silent copy; other errors never fall through to the eager private copy. Counters `ovl_map_redirect` /
   `ovl_map_fallback` in `/proc/pcache`. Known limit (Linux documents the same): a read-only mapping made before a
   copy-up keeps the LOWER frames and does not see later upper writes. Still open (TODO.md): exec/interp images keep
-  the overlay key, overlay reads still use `PCREAD` (lane 2); the `=m` module has no `real` (lane 3).
+  the overlay key, overlay reads still use `PCREAD` (lane 2). The `=m` module redirects like `=y` (ABI v5, see fs-module-abi.md); sys_mmap also checks that the target port is still bound to the target's superblock and is a pinned layer port of that overlay mount (ENODEV otherwise).
 * `VfsFs` layers: chr/blk copy-up goes through `VFS_MKNOD` with the real rdev; the inode numbers of a `VfsFs` layer are
   synthetic (bound to the backing path, moved on rename), so hard links of one file under two names have two inos in
   the lower layer.

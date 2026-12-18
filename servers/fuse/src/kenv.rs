@@ -46,6 +46,10 @@ mod imp {
         pub fn inval_entry(&self, parent: u64, name: &[u8]) { if let Some(s) = self.sv() { s.inval_entry(parent, name); } }
         pub fn drop_inode(&self, ino: u64) { if let Some(s) = self.sv() { s.drop_inode(ino); } }
         pub fn seed(&self, dir: u64, name: &[u8], e: &Entry) { if let Some(s) = self.sv() { s.seed(&vfs_server::FSCORE_HOST, dir, name, e); } }
+        /// `inval_seq` to read before a request whose reply `seed_fill` will cache.
+        pub fn fill_seq(&self) -> u64 { self.sv().map_or(0, |s| s.fill_seq()) }
+        /// Cache a read-only reply's entry as a fill (dropped if an invalidation ran since `seq`).
+        pub fn seed_fill(&self, dir: u64, name: &[u8], e: &Entry, seq: u64) { if let Some(s) = self.sv() { s.seed_fill(&vfs_server::FSCORE_HOST, dir, name, e, seq); } }
         /// Attributes of `ino` (cached, else asked of the filesystem).
         pub fn attr(&self, ino: u64) -> R<Attr> {
             let s = self.sv().ok_or(EIO)?;
@@ -112,6 +116,9 @@ mod imp {
         pub fn inval_entry(&self, parent: u64, name: &[u8]) { if let Some(sb) = self.sb() { unsafe { k::kapi_serve_inval_entry(sb, parent, name.as_ptr(), name.len()); } } }
         pub fn drop_inode(&self, ino: u64) { if let Some(sb) = self.sb() { unsafe { k::kapi_serve_drop_inode(sb, ino); } } }
         pub fn seed(&self, dir: u64, name: &[u8], e: &Entry) { if let Some(sb) = self.sb() { unsafe { k::kapi_serve_seed(sb, dir, name.as_ptr(), name.len(), e); } } }
+        // The module ABI has no fill entry point (a stable-ABI change): a loadable fuse keeps the plain seed.
+        pub fn fill_seq(&self) -> u64 { 0 }
+        pub fn seed_fill(&self, dir: u64, name: &[u8], e: &Entry, _seq: u64) { self.seed(dir, name, e); }
         pub fn attr(&self, ino: u64) -> R<Attr> {
             let sb = self.sb().ok_or(EIO)?;
             let (mut a, mut g) = (Attr::default(), 0u32);

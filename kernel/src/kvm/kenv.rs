@@ -22,6 +22,10 @@ use super::*;
 #[inline(always)] pub fn yield_now(reason: &str) { sched::yield_now(reason) }
 #[inline(always)] pub fn prefault_user_page(hva: usize) { sched::prefault_user_page(hva); }
 #[inline(always)] pub fn set_kick_hook(f: fn(usize)) { sched::set_kvm_kick_hook(f) }
+#[inline(always)] pub fn irq_save() -> usize { sched::ksync::irq_save() }
+#[inline(always)] pub fn irq_restore(flags: usize) { sched::ksync::irq_restore(flags) }
+/// The `kvm.*=N` boot-cmdline line, if any.
+#[inline(always)] pub fn boot_cmdline() -> Option<&'static str> { crate::boot_cmdline() }
 
 // ---- address space (closures flattened) ----
 /// Page-table root of the current address space (`None` = no address space).
@@ -83,5 +87,83 @@ pub mod x86 {
     #[inline(always)]
     pub unsafe fn run(hw: &mut svm::HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>) -> Result<svm::RunOut, svm::RunErr> {
         unsafe { svm::run(hw, check, abort) }
+    }
+}
+
+// ---- aarch64 arch ----
+#[cfg(target_arch = "aarch64")]
+pub mod a64 {
+    use arch_aarch64::{gic, hyp, kvm as akvm};
+    pub use arch_aarch64::kvm::vgic_hw::{V2Hw, V3Hw};
+    pub const SGI_KVM_KICK: u32 = gic::SGI_KVM_KICK;
+    pub const PPI_KVM_MAINT: u32 = gic::PPI_KVM_MAINT;
+
+    // gic
+    #[inline(always)] pub fn gic_is_v3() -> bool { gic::is_v3() }
+    #[inline(always)] pub fn gic_register_handler(id: u32, f: fn()) { gic::register_handler(id, f) }
+    #[inline(always)] pub fn gic_send_sgi(cpu: usize, id: u32) { gic::send_sgi(cpu, id) }
+    #[inline(always)] pub fn gic_ppi_virt_timer_guest() -> u32 { gic::ppi_virt_timer_guest() }
+    #[inline(always)] pub fn gic_ppi_set_enabled(id: u32, on: bool) { gic::ppi_set_enabled(id, on) }
+    #[inline(always)] pub fn gic_gicd_base() -> usize { gic::gicd_base() }
+    #[inline(always)] pub fn gic_gich_base() -> usize { gic::gich_base() }
+    #[inline(always)] pub fn gic_gicv_base() -> usize { gic::gicv_base() }
+    #[inline(always)] pub fn gic_maint_intid() -> u32 { gic::maint_intid() }
+    /// Publish the GICv2 virtualization frames (GICH/GICV/maintenance INTID) found by discovery.
+    #[inline(always)]
+    pub fn gic_set_v2_frames(gich: usize, gicv: usize, maint: u32) {
+        gic::set_platform(&gic::PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich, gicv, maint })
+    }
+    // timer / hyp
+    #[inline(always)] pub fn timer_freq() -> u64 { arch_aarch64::timer::freq() }
+    #[inline(always)] pub fn timer_arm_deadline(ns: u64) { arch_aarch64::timer::arm_deadline(ns) }
+    #[inline(always)] pub fn hyp_vhe() -> bool { hyp::vhe() }
+    // world switch, tlb, bhb, vgic hardware
+    #[inline(always)] pub unsafe fn enter(hw: &mut akvm::VcpuHw) -> akvm::RawExit { unsafe { akvm::enter(hw) } }
+    #[inline(always)] pub unsafe fn tlbi_all() { unsafe { akvm::tlb::tlbi_all() } }
+    #[inline(always)] pub unsafe fn tlbi_ipa(vttbr: u64, ipa: u64) { unsafe { akvm::tlb::tlbi_ipa(vttbr, ipa) } }
+    #[inline(always)] pub unsafe fn tlbi_range(vttbr: u64, ipa: u64, len: u64) { unsafe { akvm::tlb::tlbi_range(vttbr, ipa, len) } }
+    #[inline(always)] pub unsafe fn tlbi_vmid(vttbr: u64) { unsafe { akvm::tlb::tlbi_vmid(vttbr) } }
+    #[inline(always)] pub fn bhb_init() -> ::kvm::bhb::Mitigation { akvm::bhb::init() }
+    #[inline(always)] pub fn gich_va() -> usize { akvm::vgic_hw::gich_va() }
+    #[inline(always)] pub fn set_gich_va(va: usize) { akvm::vgic_hw::set_gich_va(va) }
+    #[inline(always)] pub fn v3_vtr() -> u64 { akvm::vgic_hw::v3_vtr() }
+    #[inline(always)] pub fn enable_v3_guest_access() { akvm::vgic_hw::enable_v3_guest_access() }
+    #[inline(always)] pub fn restore_v3(st: &::kvm::hw::IchState) { akvm::vgic_hw::restore_v3(st) }
+    #[inline(always)] pub fn save_v3(st: &mut ::kvm::hw::IchState) { akvm::vgic_hw::save_v3(st) }
+
+    // mm / address space
+    /// Map the GICH frame uncached.
+    #[inline(always)] pub fn ioremap_uncached(pa: u64, len: usize) -> Option<usize> { mm::kva::ioremap(pa, len, mm::kva::CacheMode::Uncached) }
+    /// Map the frame `pa` with the Tagged attribute (`None` = out of VA space).
+    #[inline(always)] pub fn vmap_tagged(pa: u64) -> Option<usize> { mm::kva::vmap(&[pa], mm::kva::CacheMode::Tagged) }
+    #[inline(always)] pub fn iounmap(va: usize) { mm::kva::iounmap(va); }
+    #[inline(always)] pub fn mtetag_is_marked(pa: usize) -> bool { mm::mtetag::is_marked(pa) }
+    #[inline(always)] pub fn mtetag_set_copy_hook(f: fn(usize, usize) -> bool) { mm::mtetag::set_copy_hook(f) }
+    /// Run `write` serialized with `mtetag_prepare` and mark the frame tagged when it succeeded. (The closure is
+    /// flattened to a fn pointer + context when K4 crosses it.)
+    #[inline(always)] pub fn mtetag_set_tagged(pa: usize, write: impl FnOnce() -> bool) -> bool { mm::mtetag::set_tagged(pa, write) }
+    /// Run `clear(pa)` once for a frame not yet marked and mark it.
+    #[inline(always)] pub fn mtetag_prepare(pa: usize, clear: fn(usize) -> bool) -> bool { mm::mtetag::prepare(pa, || clear(pa)) }
+    /// Pin the page at `hva` in the current address space; `None` = no address space or page not present.
+    #[inline(always)]
+    pub fn pin_user_page(hva: usize, write: bool) -> Option<usize> {
+        sched::with_current_address_space_mut(|as_| as_.pin_user_page(hva, write)).flatten()
+    }
+    /// Linux `kvm_vma_mte_allowed` over `[hva, hva+len)` in the current address space (holes not checked).
+    #[inline(always)]
+    pub fn vma_range_mte_allowed(hva: u64, len: u64) -> bool {
+        let end = hva.saturating_add(len);
+        sched::with_current_address_space_mut(|as_| {
+            let mut p = hva as usize;
+            while (p as u64) < end {
+                match as_.vma_mte_allowed(p) {
+                    Some(true) => {}
+                    Some(false) => return false,
+                    None => return true,
+                }
+                p = as_.vma_end(p).unwrap_or(usize::MAX);
+            }
+            true
+        }).unwrap_or(true)
     }
 }

@@ -123,11 +123,21 @@ def main():
         check("mount -t overlay autoloads overlay.ko; /proc/filesystems lists overlay", "MNT_RC=0" in o and re.search(r"^overlay Live", o, re.M) is not None and "lowerdata" in o, o.strip()[-300:])
         check("copy-up, create and whiteout work through the module", re.search(r"^up\s*\nnewfile\s*\nlowerdata", o, re.M) is not None and re.search(r"^n\s*$", o, re.M) is not None, o.strip()[-300:])
         check("rmmod is EBUSY while mounted; after umount rmmod works, module gone", re.search(r"EB_RC=[1-9]", o) is not None and "UM_RC=0" in o and re.search(r"RM_RC=0\s*\n0", o) is not None, o.strip()[-260:])
-        o = run("kmodctl load overlay; OVL_MODULE=1 /bin/ovltest > /tmp/ot.out 2>&1; echo OT_RC=$?; echo PASSES=$(grep -c '^PASS' /tmp/ot.out); grep '^FAIL' /tmp/ot.out; tail -n 3 /tmp/ot.out; echo OT_END", 580)
+        o = run("kmodctl load overlay; echo PCR0=$(grep -ao 'ovl_map_redirect [0-9]*' /proc/pcache | cut -d' ' -f2) PCF0=$(grep -ao 'ovl_map_fallback [0-9]*' /proc/pcache | cut -d' ' -f2); "
+                "/bin/ovltest > /tmp/ot.out 2>&1; echo OT_RC=$?; echo PCR1=$(grep -ao 'ovl_map_redirect [0-9]*' /proc/pcache | cut -d' ' -f2) PCF1=$(grep -ao 'ovl_map_fallback [0-9]*' /proc/pcache | cut -d' ' -f2); echo PASSES=$(grep -c '^PASS' /tmp/ot.out); grep '^FAIL' /tmp/ot.out; tail -n 3 /tmp/ot.out; echo OT_END", 580)
         mp = re.search(r"PASSES=(\d+)", o)
         check("ovltest: every check passes with OVERLAY_FS=m", "OT_RC=0" in o and mp is not None and int(mp.group(1)) >= 20 and "FAIL " not in o.split("PASSES=", 1)[-1], o.strip()[-300:])
+        pc = re.search(r"PCR0=(\d+) PCF0=(\d+)", o); pd = re.search(r"PCR1=(\d+) PCF1=(\d+)", o)
+        check("overlay=m: mappings were redirected to the real layer (ovl_map_redirect grew)", pc is not None and pd is not None and int(pd.group(1)) > int(pc.group(1)), o.strip()[-300:])
+        check("overlay=m: ovl_map_fallback grew only for the tmproot layers (bounded)", pc is not None and pd is not None and 0 < int(pd.group(2)) - int(pc.group(2)) < int(pd.group(1)) - int(pc.group(1)), o.strip()[-300:])
         o = run("kmodctl rmmod overlay; echo OTRM_RC=$?; grep -c '^overlay ' /proc/modules")
         check("rmmod after the suite (no overlay left mounted)", "OTRM_RC=0" in o, o.strip()[-120:])
+        # Layers on a tmpfs INSTANCE (fscore inodes): the legacy /tmp root has no redirect target.
+        o = run("mkdir -p /mnt/mhb /mnt/ovm; mount -t tmpfs tmpfs /mnt/mhb; mkdir /mnt/mhb/l /mnt/mhb/u /mnt/mhb/w; echo lowerdata > /mnt/mhb/l/f; kmodctl load overlay; "
+                "mount -t overlay overlay -o lowerdir=/mnt/mhb/l,upperdir=/mnt/mhb/u,workdir=/mnt/mhb/w /mnt/ovm; echo MNT=$?; rm -f /tmp/mh.go; "
+                "/bin/ovltest maphold /mnt/ovm/f > /tmp/mh.out 2>&1 & sleep 2; cat /tmp/mh.out; umount /mnt/ovm; echo UM=$?; kmodctl rmmod overlay; echo RM=$?; "
+                "touch /tmp/mh.go; wait; echo W=$?; dd if=/mnt/mhb/u/f bs=1 count=6 2>/dev/null; echo; dd if=/mnt/mhb/u/f bs=1 skip=4096 count=5 2>/dev/null; echo; umount /mnt/mhb; echo MH_END", 200)
+        check("overlay=m: a redirected mapping outlives umount and rmmod (module holds no ref)", "READY" in o and "UM=0" in o and "RM=0" in o and "W=0" in o and re.search(r"^BEFORE\s*$", o, re.M) is not None and re.search(r"^AFTER\s*$", o, re.M) is not None, o.strip()[-300:])
         for i in range(3):
             o = run(SETUP + "; kmodctl load overlay; echo LD_RC=$?; ovmount; cat /mnt/ovm/f; kmodctl rmmod overlay; echo BUSY_RC=$?; umount /mnt/ovm; echo UM_RC=$?; kmodctl rmmod overlay; echo RM_RC=$?; "
                     "grep -c overlay /proc/filesystems; echo CY_END", 200)

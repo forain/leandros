@@ -1,5 +1,5 @@
 use crate::msc::bot::{Bot, BotErr, Data, CSW_SIG};
-use crate::msc::scsi::{MscErr, ScsiDisk};
+use crate::msc::scsi::{broken_fua, MscErr, ScsiDisk};
 use crate::msc::transport::{BulkTransport, UsbErr};
 use std::collections::HashMap;
 
@@ -36,6 +36,12 @@ struct Mock {
     sectors: u64,
     store: HashMap<u64, Vec<u8>>,
     wp: bool,
+    /// MODE SENSE reports DPOFUA; `fua_reject`: WRITE with FUA gets ILLEGAL REQUEST.
+    dpofua: bool,
+    fua_reject: bool,
+    fua_asc: u8,
+    fua_writes: u32,
+    plain_writes: u32,
     max_lun: u8,
     /// LUN 0 has no medium when `max_lun > 0`.
     lun0_empty: bool,
@@ -60,7 +66,7 @@ struct Mock {
 impl Mock {
     fn new(ss: usize, sectors: u64) -> Self {
         Mock {
-            ss, sectors, store: HashMap::new(), wp: false, max_lun: 0, lun0_empty: false,
+            ss, sectors, store: HashMap::new(), wp: false, dpofua: false, fua_reject: false, fua_asc: 0x24, fua_writes: 0, plain_writes: 0, max_lun: 0, lun0_empty: false,
             cap10_saturates: false, f: Faults::default(), stage: Stage::Idle, sense: [0; 3],
             tag: 0, lun: 0, resets: 0, clears_in: 0, clears_out: 0, halted_in: false,
             halted_out: false, cmds: vec![], max_rw_bytes: 0, skip_data: None,
@@ -144,7 +150,7 @@ impl Mock {
                 Stage::DataIn(d)
             }
             0x1A => {
-                let d = vec![3, 0, if self.wp { 0x80 } else { 0 }, 0];
+                let d = vec![3, 0, (if self.wp { 0x80 } else { 0 }) | (if self.dpofua { 0x10 } else { 0 }), 0];
                 Stage::DataIn(d)
             }
             0x28 | 0x88 => {
@@ -169,6 +175,11 @@ impl Mock {
             }
             0x2A | 0x8A => {
                 assert_eq!(flags, 0);
+                let fua = cdb[1] & 0x08 != 0;
+                let rej = fua && self.fua_reject;
+                if !rej {
+                    if fua { self.fua_writes += 1 } else { self.plain_writes += 1 }
+                }
                 let (lba, n) = if op == 0x2A {
                     (lba10(), u16::from_be_bytes(cdb[7..9].try_into().unwrap()) as u64)
                 } else {
@@ -176,7 +187,9 @@ impl Mock {
                 };
                 assert_eq!(dlen as u64, n * self.ss as u64);
                 self.max_rw_bytes = self.max_rw_bytes.max(dlen);
-                if self.f.check_once {
+                if rej {
+                    self.check(5, self.fua_asc, 0)
+                } else if self.f.check_once {
                     self.f.check_once = false;
                     self.check(3, 0x0C, 0)
                 } else {
@@ -720,4 +733,79 @@ fn dead_stick_atomic_caller_gives_up_after_one_attempt() {
     assert!(s <= 5, "{s} s");
     let (cbws, s) = dead_ladder(false);
     assert!(cbws >= 3 && s <= 35, "sleepable caller: {cbws} attempts, {s} s");
+}
+
+#[test]
+fn fua_bit_set_when_dpofua() {
+    let mut m = Mock::new(512, 64);
+    m.dpofua = true;
+    let mut d = ready(m);
+    assert!(d.supports_fua());
+    d.write_sectors_fua(3, &[7u8; 512], true).unwrap();
+    d.write_sectors_fua(4, &[8u8; 512], false).unwrap();
+    let m = d.transport_mut();
+    assert_eq!((m.fua_writes, m.plain_writes), (1, 1));
+}
+
+#[test]
+fn fua_not_used_without_dpofua() {
+    let mut d = ready(Mock::new(512, 64));
+    assert!(!d.supports_fua());
+    d.write_sectors_fua(3, &[7u8; 512], true).unwrap();
+    let m = d.transport_mut();
+    assert_eq!((m.fua_writes, m.plain_writes), (0, 1));
+}
+
+#[test]
+fn fua_refused_falls_back_to_plain_write() {
+    let mut m = Mock::new(512, 64);
+    m.dpofua = true;
+    m.fua_reject = true;
+    let mut d = ready(m);
+    d.write_sectors_fua(3, &[7u8; 512], true).unwrap();
+    assert!(!d.supports_fua());
+    d.write_sectors_fua(4, &[7u8; 512], true).unwrap();
+    let m = d.transport_mut();
+    assert_eq!((m.fua_writes, m.plain_writes), (0, 2));
+}
+
+#[test]
+fn quirk_device_gets_no_fua_bit_and_flush_is_used() {
+    for (v, p) in [(0x152d, 0x0567), (0x152d, 0x0578), (0x152d, 0x2566), (0x152d, 0x2567), (0x357d, 0x7788)] {
+        assert!(broken_fua(v, p));
+    }
+    assert!(broken_fua(0x152d, 0x0578) && !broken_fua(0x0781, 0x5581));
+    let mut m = Mock::new(512, 64);
+    m.dpofua = true;
+    let mut d = ScsiDisk::new(m, no_delay);
+    d.set_no_fua(true);
+    d.init().unwrap();
+    assert!(!d.supports_fua());
+    d.write_sectors_fua(3, &[7u8; 512], true).unwrap();
+    d.flush().unwrap();
+    let m = d.transport_mut();
+    assert_eq!((m.fua_writes, m.plain_writes), (0, 1));
+    assert!(m.cmds.contains(&0x35));
+}
+
+#[test]
+fn fua_on_write16_beyond_32bit_lba() {
+    let mut m = Mock::new(512, 0x1_0000_0100);
+    m.dpofua = true;
+    m.cap10_saturates = true;
+    let mut d = ready(m);
+    d.write_sectors_fua(0x1_0000_0010, &[1u8; 512], true).unwrap();
+    let m = d.transport_mut();
+    assert!(m.cmds.contains(&0x8A));
+    assert_eq!((m.fua_writes, m.plain_writes), (1, 0));
+}
+
+#[test]
+fn fua_other_illegal_request_is_not_a_fua_refusal() {
+    let mut m = Mock::new(512, 64);
+    m.dpofua = true;
+    m.fua_reject = true;
+    m.fua_asc = 0x21; // LBA out of range style error, not "invalid field in CDB"
+    let mut d = ready(m);
+    assert!(d.write_sectors_fua(3, &[7u8; 512], true).is_err() || !d.supports_fua());
 }

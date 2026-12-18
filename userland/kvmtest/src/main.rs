@@ -360,6 +360,8 @@ unsafe fn ph_caps() -> bool {
     ];
     for (id, nm) in zero.iter() {
         let v = ioctl(kvm, KVM_CHECK_EXTENSION, *id);
+        // ARM_MTE is 1 exactly when the host has MTE (Linux: system_supports_mte()); the excmte phase covers it
+        if *id == 205 && (v == 0 || v == 1) { continue; }
         if v != 0 { Line::new().s(b"KVMTEST caps FAIL ").s(nm).s(b" must be 0, got ").d(v as u64).flush(); FAIL += 1; ok = false; }
     }
     if ioctl(kvm, KVM_CHECK_EXTENSION, 9999usize) != 0 { ok = fail(n, b"unknown cap 9999 must be 0", 0) && ok; }
@@ -474,6 +476,31 @@ unsafe fn ph_mmio() -> bool {
     let Some(v) = expect_mmio(n, &c, b"echo", MMIO_GPA + 8, true, 4) else { return false; };
     if !want(n, b"read completion not delivered to x3 (got)", v, 0x1234) { return false; }
     pass(n, b"write 0x42, read -> 0x1234 completed into x3")
+}
+
+/// Exit round-trip microbenchmark (modsplit2 K3 gate): median of 5 of ns per in-kernel HVC exit and per
+/// userspace MMIO exit. Always passes; the numbers are in the detail for A/B runs.
+unsafe fn ph_exitbench() -> bool {
+    let n = b"exitbench";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let mut hv = [0u64; 5];
+    let mut mm = [0u64; 5];
+    for r in 0..5 {
+        let Some(c) = setup(n, kvm, &blob::HVCBENCH) else { return false; };
+        let t0 = now_ns();
+        if expect_mmio(n, &c, b"hvc loop end", MMIO_GPA, true, 4).is_none() { return false; }
+        hv[r] = (now_ns() - t0) / 100_000;
+        let Some(c) = setup(n, kvm, &blob::MMIOBENCH) else { return false; };
+        let t0 = now_ns();
+        for _ in 0..20_000 { if expect_mmio(n, &c, b"mmio loop", MMIO_GPA, true, 4).is_none() { return false; } }
+        mm[r] = (now_ns() - t0) / 20_000;
+    }
+    hv.sort_unstable();
+    mm.sort_unstable();
+    let mut l = Line::new();
+    l.s(b"hvc exit ns=").d(hv[2]).s(b" mmio exit ns=").d(mm[2]).s(b" (median of 5)");
+    pass(n, &l.b[..l.n])
 }
 
 unsafe fn ph_psci() -> bool {
@@ -1371,7 +1398,9 @@ unsafe fn ph_excifetch() -> bool {
     let kvm = open_kvm();
     if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
     let Some((ps, spsr, esr, elr, far)) = exc_case(n, kvm, &blob::EXC_IFETCH) else { return false; };
-    if !want(n, b"SPSR_EL1 (want the guest's 0x3c5)", spsr, 0x3c5) { return false; }
+    // the guest's `br` leaves PSTATE.BTYPE (SPSR bits 11:10) nonzero on a BTI host and the abort saves it, as on hardware;
+    // the handler's own PSTATE below has BTYPE cleared
+    if !want(n, b"SPSR_EL1 (want the guest's 0x3c5, BTYPE aside)", spsr & !0xc00, 0x3c5) { return false; }
     if !want(n, b"ESR_EL1 (want EC=0x21 IL=1 IFSC=0x10 external abort)", esr, 0x8600_0010) { return false; }
     if !want(n, b"ELR_EL1 (want the faulting fetch address)", elr, MMIO_GPA) { return false; }
     if !want(n, b"FAR_EL1 (want the faulting fetch address)", far, MMIO_GPA) { return false; }
@@ -2328,7 +2357,7 @@ unsafe fn ph_excmte() -> bool {
 }
 
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 35] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 36] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
@@ -2337,6 +2366,7 @@ const PHASES: [(&[u8], unsafe fn() -> bool); 35] = [
     (b"dirtylog", ph_dirtylog), (b"dirtyupg", ph_dirtyupg), (b"dirtyring", ph_dirtyring), (b"dirtyringits", ph_dirtyringits),
     (b"vtimerimask", ph_vtimerimask), (b"vtimerrun", ph_vtimerrun), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r), (b"s1ptwaf", ph_s1ptwaf), (b"s1ptwro", ph_s1ptwro),
     (b"excmte", ph_excmte),
+    (b"exitbench", ph_exitbench),
 ];
 
 unsafe fn cstr_eq(p: *const u8, s: &[u8]) -> bool {

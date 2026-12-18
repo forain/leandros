@@ -298,6 +298,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     phase3();
     phase4::phase4();
     phase5::phase5();
+    phase5::phase5_dio_mmap();
     phase6::phase6();
     if unsafe { FAILS } != 0 { 1 } else { 0 }
 }

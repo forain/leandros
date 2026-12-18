@@ -40,7 +40,7 @@ impl Vm {
         let (vmid, flush) = al.get(&mut slot).expect("kvm: every VMID is running");
         al.enter(vmid);
         // The flush runs under the allocator lock: no vCPU can use a new VMID before it.
-        if flush { unsafe { arch_aarch64::kvm::tlb::tlbi_all(); } }
+        if flush { unsafe { kenv::a64::tlbi_all(); } }
         let vt = (self.arch.vttbr.load(Ordering::Relaxed) & !(0xffffu64 << 48)) | (vmid as u64) << 48;
         self.arch.vttbr.store(vt, Ordering::Release);
         (vmid, vt)
@@ -50,14 +50,14 @@ impl Vm {
 
     /// Stage-2 TLB invalidation of one page / a range after table writes.
     pub(in super::super) fn tlb_ipa(&self, page: u64) {
-        unsafe { arch_aarch64::kvm::tlb::tlbi_ipa(self.vttbr_fenced(), page); }
+        unsafe { kenv::a64::tlbi_ipa(self.vttbr_fenced(), page); }
     }
     pub(in super::super) fn tlb_range(&self, ipa: u64, len: u64) {
-        unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr_fenced(), ipa, len); }
+        unsafe { kenv::a64::tlbi_range(self.vttbr_fenced(), ipa, len); }
     }
     /// Last step of `Drop for Vm`: invalidate the whole VMID and give it back.
     pub(in super::super) fn arch_release(&mut self) {
-        unsafe { arch_aarch64::kvm::tlb::tlbi_vmid(self.arch.vttbr.load(Ordering::Relaxed)); }
+        unsafe { kenv::a64::tlbi_vmid(self.arch.vttbr.load(Ordering::Relaxed)); }
         VMIDS.lock().release(self.arch.vmid.get_mut());
     }
 }

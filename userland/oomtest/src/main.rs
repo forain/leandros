@@ -33,6 +33,10 @@ extern "C" {
     fn close(fd: i32) -> i32;
     fn _exit(code: i32) -> !;
     fn kill(pid: i32, sig: i32) -> i32;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+    fn open(path: *const std::ffi::c_char, flags: i32, mode: u32) -> i32;
+    fn unlink(path: *const std::ffi::c_char) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn __errno_location() -> *mut i32;
 }
@@ -53,14 +57,15 @@ fn pass(c: &str, m: String) -> u32 { println!("{c}: PASS {m}"); 0 }
 fn fail(c: &str, m: String) -> u32 { println!("{c}: FAIL {m}"); 1 }
 
 /// `/proc/kmemstat`: (free_pages, total_pages, sites, counters).
-struct Kmem { heap: HashMap<i64, i64>, free: i64, total: i64, sites: HashMap<String, i64>, ctr: HashMap<String, i64> }
+struct Kmem { reserve: i64, heap: HashMap<i64, i64>, free: i64, total: i64, sites: HashMap<String, i64>, ctr: HashMap<String, i64> }
 fn kmem() -> Kmem {
     let s = std::fs::read_to_string("/proc/kmemstat").unwrap_or_default();
-    let mut k = Kmem { heap: HashMap::new(), free: 0, total: 0, sites: HashMap::new(), ctr: HashMap::new() };
+    let mut k = Kmem { reserve: 0, heap: HashMap::new(), free: 0, total: 0, sites: HashMap::new(), ctr: HashMap::new() };
     for l in s.lines() {
         let f: Vec<&str> = l.split_whitespace().collect();
         match f.as_slice() {
             ["free_pages", v] => k.free = v.parse().unwrap_or(0),
+            ["reserve_pages", v] => k.reserve = v.parse().unwrap_or(0),
             ["total_pages", v] => k.total = v.parse().unwrap_or(0),
             ["heap", sz, n] => { k.heap.insert(sz.parse().unwrap_or(0), n.parse().unwrap_or(0)); }
             ["site", n, live, _] => { k.sites.insert(n.to_string(), live.parse().unwrap_or(0)); }
@@ -130,6 +135,9 @@ fn verdict(name: &str, st: i32, cnt: usize, er: i32, secs: f32, what: &str) -> u
     let m = format!("{what}={cnt} errno={er} status={st:#x} oom_kills={oomk} {secs:.1}s");
     match signaled(st) {
         Some(SIGKILL) => pass(name, format!("{m} (killed)")),
+        // Near exhaustion a user-space allocation (Vec/Arc/thread spawn) can fail and Rust aborts the
+        // process: the process dies, the kernel survives (case_after checks that). Seen once in ~11 runs.
+        Some(6) if name == "threads" => pass(name, format!("{m} (aborted on user alloc failure, free_pages={})", k.free)),
         Some(SIGSEGV) => fail(name, format!("{m} (SIGSEGV, not an OOM kill)")),
         Some(s) => fail(name, format!("{m} (signal {s})")),
         None if st == 0 && (er == ENOMEM || er == EAGAIN) => pass(name, format!("{m} (refused)")),
@@ -225,7 +233,8 @@ fn case_threads() -> u32 {
     let (st, cnt, er, secs) = supervised(|| {
         let gate = Arc::new(std::sync::Mutex::new(false));
         let cv = Arc::new(std::sync::Condvar::new());
-        let mut hs = Vec::new();
+        // Reserved up front: a Vec growth failing mid-run would otherwise be an abort source.
+        let mut hs = Vec::with_capacity(THREAD_CAP);
         let mut e = 0;
         while hs.len() < THREAD_CAP {
             let (g, c) = (gate.clone(), cv.clone());
@@ -244,6 +253,138 @@ fn case_threads() -> u32 {
         (n, e)
     });
     verdict("threads", st, cnt, er, secs, "threads")
+}
+
+/// vm.max_map_count: create VMAs until the kernel refuses; it must be ENOMEM
+/// at about 65530 mappings (never a panic, never unbounded).
+fn case_mapcount() -> u32 {
+    let (st, cnt, er, secs) = supervised(|| {
+        // A 3-page RW mapping whose middle page the checks below try to split off at the cap.
+        let x = unsafe { mmap(std::ptr::null_mut(), 3 * 4096, 3, 0x22, -1, 0) };
+        if x as isize == -1 { return (0, errno()); }
+        let mut n = 1usize;
+        loop {
+            // alternate PROT_NONE / PROT_READ so adjacent anon maps never merge
+            let p = unsafe { mmap(std::ptr::null_mut(), 4096, (n & 1) as i32, 0x22, -1, 0) };
+            if p as isize == -1 { break; }
+            n += 1;
+            if n > 90_000 { return (n, 0); }
+        }
+        let e = errno();
+        // At the cap a split must fail with ENOMEM and leave the range untouched.
+        let mid = unsafe { x.add(4096) };
+        let r = unsafe { munmap(mid, 4096) };
+        if r != -1 || errno() != ENOMEM { println!("mapcount: munmap split at cap returned {r} errno {}", errno()); return (n, 9001); }
+        let r = unsafe { mprotect(mid, 4096, 0) };
+        if r != -1 || errno() != ENOMEM { println!("mapcount: mprotect split at cap returned {r} errno {}", errno()); return (n, 9002); }
+        // Still mapped and still writable (a SIGSEGV here fails the verdict).
+        unsafe { for i in 0..3 { *x.add(i * 4096) = 7; } }
+        // fork at the cap: succeeds or ENOMEM/EAGAIN, never a panic.
+        let p = unsafe { fork() };
+        if p == 0 { unsafe { _exit(0); } }
+        if p < 0 { if errno() != ENOMEM && errno() != EAGAIN { return (n, 9003); } }
+        else { reap(p); }
+        (n, e)
+    });
+    let r = verdict("mapcount", st, cnt, er, secs, "maps");
+    if r == 0 && cnt > 65_600 { return fail("mapcount", format!("maps={cnt} exceeds vm.max_map_count")); }
+    r
+}
+
+/// Sample the lowest free_pages seen while `f` runs (a 10 ms poller thread).
+fn min_free_during<T>(f: impl FnOnce() -> T) -> (T, i64) {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lo = Arc::new(std::sync::atomic::AtomicI64::new(i64::MAX));
+    let (s2, l2) = (stop.clone(), lo.clone());
+    let h = thread::spawn(move || {
+        while !s2.load(std::sync::atomic::Ordering::Relaxed) {
+            l2.fetch_min(kmem().free, std::sync::atomic::Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let r = f();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = h.join();
+    let m = lo.load(std::sync::atomic::Ordering::Relaxed).min(kmem().free);
+    (r, m)
+}
+
+/// The reserve must hold and the system must stay usable: fork+exec still works.
+fn gate_verdict(name: &str, what: &str, base: &Kmem, minfree: i64, filled_mib: usize, er: i32) -> u32 {
+    let mut bad = Vec::new();
+    // 0.9 x reserve: the gate may overshoot by a few in-flight frames, never drain it.
+    if minfree < base.reserve * 9 / 10 { bad.push(format!("free dipped to {} pages < 0.9 x reserve {}", minfree, base.reserve)); }
+    if er < 0 { bad.push(format!("stopped on unexpected errno {}", -1000 - er)); }
+    match std::process::Command::new("/bin/echo").arg("alive").output() {
+        Ok(o) if o.status.success() && o.stdout.starts_with(b"alive") => {}
+        r => bad.push(format!("fork+exec echo: {:?}", r.map(|o| o.status))),
+    }
+    let m = format!("{what}={filled_mib} MiB errno={er} min_free={} reserve={} {}", minfree, base.reserve, bad.join("; "));
+    if bad.is_empty() { pass(name, m) } else { fail(name, m) }
+}
+
+/// Fill /dev/shm (tmpfs) with writes until the kernel refuses (ENOSPC/ENOMEM)
+/// or a RAM-sized cap; the reserve must stay intact.
+fn case_tmpfs_fill() -> u32 {
+    let base = kmem();
+    let path = std::ffi::CString::new("/dev/shm/oomfill").unwrap();
+    let ((mib, er), minfree) = min_free_during(|| {
+        let fd = unsafe { open(path.as_ptr(), 0o102, 0o600) }; // O_RDWR|O_CREAT
+        if fd < 0 { return (0usize, errno()); }
+        // The tmpfs budget (RAM/2) trips before the reserve on an idle box, so first pin anonymous
+        // memory until only reserve + 128 MiB remain: the fill then hits the reserve gate (ENOMEM).
+        let keep = base.reserve + 128 * 256;
+        let mut pins: Vec<(*mut u8, usize)> = Vec::new();
+        let mut step = 0usize;
+        while kmem().free > keep + 8 * 256 {
+            let p = unsafe { mmap(std::ptr::null_mut(), 8 << 20, 3, 0x22, -1, 0) };
+            if p as isize == -1 { break; }
+            let mut o = 0; while o < (8 << 20) { unsafe { *p.add(o) = 1; } o += 4096; }
+            pins.push((p, 8 << 20)); step += 1;
+            if step > 1 << 16 { break; }
+        }
+        let buf = vec![0xA5u8; 1 << 20];
+        let (mut n, mut e) = (0usize, 0);
+        let cap = (base.total as usize * 4 / 1024) * 3 / 4 + 64;
+        while n < cap {
+            if unsafe { write(fd, buf.as_ptr(), buf.len()) } < (buf.len() as isize) { e = errno(); break; }
+            n += 1;
+        }
+        unsafe { close(fd); }
+        if e != ENOMEM && e != 28 { e = -1000 - e; } // must stop on ENOMEM/ENOSPC, not the RAM cap
+        for (p, l) in pins { unsafe { munmap(p, l); } }
+        (n, e)
+    });
+    let r = gate_verdict("tmpfs_fill", "written", &base, minfree, mib, er);
+    unsafe { unlink(path.as_ptr()); }
+    r
+}
+
+/// Write a large file on the disk root, drop to cold, then read it through the
+/// page cache twice; the cache fill must not drain the reserve.
+fn case_pagecache_fill() -> u32 {
+    use std::io::{Read, Write};
+    let base = kmem();
+    let path = "/root/oomfill.bin";
+    let mib = ((base.total as usize * 4 / 1024) / 2).clamp(64, 512);
+    let ((read_mib, er), minfree) = min_free_during(|| {
+        let buf = vec![0x5Au8; 1 << 20];
+        match std::fs::File::create(path) {
+            Ok(mut f) => { for _ in 0..mib { if f.write_all(&buf).is_err() { break; } } let _ = f.sync_all(); }
+            Err(e) => return (0usize, e.raw_os_error().unwrap_or(-1)),
+        }
+        let mut tot = 0usize;
+        let mut chunk = vec![0u8; 1 << 20];
+        for _ in 0..2 {
+            if let Ok(mut f) = std::fs::File::open(path) {
+                while let Ok(n) = f.read(&mut chunk) { if n == 0 { break; } tot += n; }
+            }
+        }
+        (tot >> 20, 0)
+    });
+    let _ = std::fs::remove_file(path);
+    if read_mib == 0 { return fail("pagecache_fill", format!("could not create/read {path} errno={er}")); }
+    gate_verdict("pagecache_fill", "read", &base, minfree, read_mib, er)
 }
 
 fn case_after(base_free: i64) -> u32 {
@@ -275,6 +416,9 @@ fn main() {
     if on("forkbomb") { f += case_forkbomb(); }
     if on("hog") { f += case_hog(); }
     if on("threads") { f += case_threads(); }
+    if on("mapcount") { f += case_mapcount(); }
+    if on("tmpfs_fill") { f += case_tmpfs_fill(); }
+    if on("pagecache_fill") { f += case_pagecache_fill(); }
     if on("after") || want.is_none() { f += case_after(k.free); }
     if f == 0 { println!("OOMTEST: PASS"); } else { println!("OOMTEST: FAIL {f}"); }
     std::process::exit(f as i32);
