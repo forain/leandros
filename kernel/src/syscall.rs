@@ -19590,9 +19590,6 @@ fn sys_truncate(path_ptr: usize, length: usize) -> isize {
     r
 }
 
-/// `fs.cfrpin=1`: the pinned-frame source path of copy_file_range (off = the bounce loop only).
-pub static CFR_PINNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
 /// copy_file_range(fd_in, off_in, fd_out, off_out, len, flags) — Linux semantics (fscommon.md sec. 4):
 /// `fscore::range::cfr_validate` does the `generic_copy_file_checks` (flags, EBADF on a missing
 /// access mode or an O_APPEND destination, EISDIR, EINVAL for non-regular files and for an
@@ -19659,90 +19656,20 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
     let plan = rg::cfr_plan(&si, off_in as u64, &so, off_out as u64, want, 4096, false, false);
     debug_assert!(plan == rg::CopyPlan::Generic);
     let _ = plan;
-    let mut done: u64 = 0;
-    // Cached source on f2fs/tmpfs/xfs (no O_DIRECT on either side): the pinned page-cache frames go straight to
-    // pwrite (no bounce copy of the source); the write half is the ordinary pwrite path, so set-id kill, chattr, O_APPEND
-    // (already EBADF above), RLIMIT_FSIZE, times, quotas and durability are those of write(2). A short or failed
-    // chunk ends the copy: bytes done, the error only when nothing was.
-    let mut fast_used = false;
-    if want > 0 && CFR_PINNED.load(core::sync::atomic::Ordering::Relaxed) {
-        const O_DIRECT_X86: u32 = 0o40000;
-        if let Some((port, fid, fl)) = vfs::mounted_file_of(pid, fd_in) {
-            let dfl = vfs::fd_regular_flags(pid, fd_out).unwrap_or(0);
-            if fl & O_DIRECT_X86 == 0 && dfl & O_DIRECT_X86 == 0 {
-                // Small page-sized segments (the cache holds single frames) are gathered into one 256 KiB write
-                // (one copy instead of a pwrite per page); runs of >= 64 KiB go straight from the frames.
-                const GATHER: usize = 256 * 1024;
-                let mut gb: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-                let gok = gb.try_reserve_exact(GATHER).is_ok();
-                let gp = gb.as_mut_ptr();
-                while gok && done < want {
-                    if sched::signal::fatal_signal_pending() { if done == 0 { return -4; } fast_used = true; break; }
-                    let n = (want - done).min(1 << 20);
-                    let base = done;
-                    let mut sunk = 0u64;      // bytes written for this chunk
-                    let mut glen = 0usize;    // bytes waiting in the gather buffer
-                    let mut werr: isize = 0;
-                    let mut bad = false;
-                    let put_out = |p: *const u8, l: usize, sunk: &mut u64, werr: &mut isize, bad: &mut bool| {
-                        let mut put = 0usize;
-                        while put < l {
-                            let w = pwrite_at(pid, fd_out, p as usize + put, l - put,
-                                              (off_out as u64 + base + *sunk) as usize, 0);
-                            if w <= 0 {
-                                if *sunk == 0 && put == 0 { *werr = if w < 0 { w } else { -5 }; }
-                                *bad = true;
-                                break;
-                            }
-                            put += w as usize;
-                            *sunk += w as u64;
-                        }
-                    };
-                    let r = fscore::kstore::copy_src(port, fid as u64, (off_in as u64) + base, n, pid, &mut |p, l| {
-                        if bad { return 0; }
-                        if l >= 64 * 1024 {
-                            if glen != 0 { put_out(gp, glen, &mut sunk, &mut werr, &mut bad); glen = 0; if bad { return 0; } }
-                            put_out(p, l, &mut sunk, &mut werr, &mut bad);
-                            return if bad { 0 } else { l as isize };
-                        }
-                        let mut off = 0usize;
-                        while off < l {
-                            let c = (GATHER - glen).min(l - off);
-                            // SAFETY: `gp` holds GATHER bytes; `p` is pinned kernel memory for `l`.
-                            unsafe { core::ptr::copy_nonoverlapping(p.add(off), gp.add(glen), c); }
-                            glen += c; off += c;
-                            if glen == GATHER {
-                                put_out(gp, glen, &mut sunk, &mut werr, &mut bad); glen = 0;
-                                if bad { return off as isize; }
-                            }
-                        }
-                        l as isize
-                    });
-                    if glen != 0 && !bad { put_out(gp, glen, &mut sunk, &mut werr, &mut bad); }
-                    match r {
-                        None => break,
-                        Some(r) if r < 0 && sunk == 0 => { if done == 0 { return if werr != 0 { werr } else { r }; } fast_used = true; break; }
-                        Some(_) => {
-                            fast_used = true;
-                            if sunk == 0 && werr != 0 && done == 0 { return werr; }
-                            done += sunk;
-                            if bad || sunk < n { break; }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // Uninitialised 256 KiB bounce buffer: only the prefix pread filled (`r` bytes, clamped to the request) is ever written out.
+    const CFR_BUF: usize = 256 * 1024;
     let mut buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    if !fast_used && buf.try_reserve_exact(256 * 1024).is_err() { return -12; }
+    if buf.try_reserve_exact(CFR_BUF).is_err() { return -12; }
     let bp = buf.as_mut_ptr() as usize;
-    while !fast_used && done < want {
+    let mut done: u64 = 0;
+    while done < want {
         // A SIGKILL ends a long copy between chunks; what was copied is reported.
         if sched::signal::fatal_signal_pending() { if done == 0 { return -4; } break; }
-        let n = ((want - done) as usize).min(256 * 1024);
+        let n = ((want - done) as usize).min(CFR_BUF);
         let r = pread_at(pid, fd_in, bp, n, (off_in as u64 + done) as usize);
         if r < 0 { if done == 0 { return r; } else { break; } }
         if r == 0 { break; }
+        let r = r.min(n as isize);
         let mut put = 0usize;
         while put < r as usize {
             let w = pwrite_at(pid, fd_out, bp + put, r as usize - put, (off_out as u64 + done + put as u64) as usize, 0);

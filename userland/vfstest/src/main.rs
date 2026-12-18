@@ -1273,7 +1273,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_setflags_ro() { failures += 1; }
     if !test_falloc_enospc_size() { failures += 1; }
     if !test_cfr_sigkill() { failures += 1; }
-    if !test_cfr_pinned() { failures += 1; }
+    if !test_cfr_edge() { failures += 1; }
     if !test_fiemap_count_cap() { failures += 1; }
     if !test_seek_sparse_1t() { failures += 1; }
     if !test_dev_zero_big_read() { failures += 1; }
@@ -4868,7 +4868,7 @@ unsafe fn test_falloc_enospc_size() -> bool {
 
 /// The pinned-frame copy (cached source): unaligned offsets over several MiB, two disjoint ranges of ONE file that share
 /// a page, an O_APPEND destination (EBADF), and a source truncated shorter than the request (short count, not an error).
-unsafe fn cfr_pinned_on(a: &[u8], b: &[u8]) -> bool {
+unsafe fn cfr_edge_on(a: &[u8], b: &[u8]) -> bool {
     let (src, dst) = (fresh(a), fresh(b));
     if src < 0 || dst < 0 { return false; }
     let n = 5 << 20;
@@ -4907,9 +4907,9 @@ unsafe fn cfr_pinned_on(a: &[u8], b: &[u8]) -> bool {
     unlink(a.as_ptr()); unlink(b.as_ptr());
     ok
 }
-unsafe fn test_cfr_pinned() -> bool {
-    let name = b"cfr_pinned\0";
-    let ok = cfr_pinned_on(F2D, F2D_B) && cfr_pinned_on(TMP_A, TMP_B);
+unsafe fn test_cfr_edge() -> bool {
+    let name = b"cfr_edge\0";
+    let ok = cfr_edge_on(F2D, F2D_B) && cfr_edge_on(TMP_A, TMP_B);
     report(name, ok)
 }
 
