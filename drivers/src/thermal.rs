@@ -5,6 +5,11 @@
 //! `/proc/thermal` and the aarch64 `/proc/cpufreq` are built by the VFS server
 //! through the `arch_thermal_report` / `arch_cpufreq_report` hooks below.
 
+/// PCH thermal sensor (CONFIG_INTEL_PCH_THERMAL): register decode (always built, pure) and the driver.
+pub mod pch_hw;
+#[cfg(feature = "intel-pch-thermal")]
+pub mod pch;
+
 /// SoC temperature in millidegrees Celsius, if the board has a sensor.
 pub fn soc_millicelsius() -> Option<i32> {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
