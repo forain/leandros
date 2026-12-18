@@ -20,7 +20,7 @@ REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 
 
 def main():
-    arch = sys.argv[1] if len(sys.argv) > 1 else "x86_64"
+    arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
     out = f"/tmp/f2fsogen-{arch}"
     os.makedirs(out, exist_ok=True)
     boot = os.path.join(out, f"boot-{arch}.img")
