@@ -23,6 +23,7 @@ Options:
                              pcibridge host:pcibridgetest.py alone (root port -> PCI bridge -> virtio-rng, own boot)
                              mcfgseg  host:mcfgsegtest.py alone (x86_64 pxb-pcie expander: MCFG records logged, rng on bus 0x41 enumerated)
                              usbisoch host:usbisochtest.py alone (xHCI isoch OUT: 2 s 1 kHz sine to usb-audio, WAV checked)
+                             blkbatch host:blkbatchtest.py alone (ktest=blkbatch: merged + batched writes on a scratch NVMe, verified)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
@@ -750,6 +751,7 @@ SUITES = {
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
     "nvmeq": ["host:nvmeqtest.py"],
+    "blkbatch": ["host:blkbatchtest.py"],  # lane blkbatch: ktest=blkbatch (merged/batched writes on a scratch NVMe)
     "blkzc": ["host:blkzctest.py"],
     "pinmem": ["host:pinmemtest.py"],  # lane blkzc: ktest=kvmmem (pin_user_page/unpin, eager VMA pins survive unmap)
     "pinrace": ["host:pinracetest.py"],  # lane prefarr2: ktest=pinrace, pin/unpin vs sharers() (array mode)
@@ -832,6 +834,7 @@ SUITES = {
     "f2fscrashlxv": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxext", "host:f2fscrashtest.py --linux --iters 4 --mkfs lx2g", "host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir"],
     "f2fsfull": ["host:f2fsfulltest.py"],
     "f2fsorphan": ["host:f2fsorphantest.py"],
+    "f2fsumdl": ["host:f2fsumdltest.py"],  # lane f2fsumdl: unmount while 3 processes spin on opens (ABBA deadlock), remount
     "hidkey": ["host:hidkeytest.py"],
     "netwatch": ["host:netwatchtest.py"],
     "nvmemsix": ["host:nvmemsixtest.py"],
@@ -1001,7 +1004,7 @@ SUITES = {
 # Host scripts that boot their own VM and take longer than one command:
 # their timeout (seconds, before scaling) when it exceeds --timeout.
 HOST_TIMEOUTS = {"xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "wdttest.py": 900,
-                 "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
+                 "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
                  "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 
 
@@ -1908,6 +1911,11 @@ def main(argv):
     if "ksync.atomic_sleep" not in (cmdline or "") and os.environ.get("LEANDROS_ATOMIC_SLEEP", "strict") != "warn":
         cmdline = " ".join(x for x in (cmdline, "ksync.atomic_sleep=strict") if x)
 
+    # virglsessiontest boots its own desktop-session VMs and strips nvrm.desktop=0 from this line (the
+    # drmsmoke-only knob above must not turn the graphical login off for them).
+    if cmdline is not None:
+        os.environ["LEANDROS_RUN_CMDLINE"] = cmdline
+
     scale = driver.wait_scale(arch, mode)
     accel = driver.accel_kind(arch, mode)
     timeout = base_timeout * scale
@@ -1915,6 +1923,10 @@ def main(argv):
     os.makedirs(out, exist_ok=True)
     clean_out_dir(out)
     _OWN_OUT[0] = out
+    # mm.refaudit=1 gate (lane prefarflip): the last command of every guest-booted run recounts PTE references against
+    # the dense refcounts; "under"/"owner_missing" must be 0 and the array must be on (a leak or a missed inc fails the run).
+    if "mm.refaudit=1" in (cmdline or "") and not (shards > 1 and len(cmds) > 1) and not all(self_boots(c) for c in cmds):
+        cmds = cmds + ["/bin/sh -c 'grep -E \"^refaudit array [01] under 0 owner_missing 0 \" /proc/lockstat'"]
     if shards > 1 and len(cmds) > 1:
         print(f"runtests: arch={arch} accel={accel} gpu={gpu} scale={scale} "
               f"timeout={timeout:.0f}s repeat={repeat} shards={shards} out={out}", flush=True)

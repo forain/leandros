@@ -41,7 +41,7 @@ pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; SD_BLOCK]) -> bool {
     counted(dev_idx, true, SD_BLOCK, || crate::sdhci::write_block(dev_idx, blk, buf))
 }
 pub use crate::blockdev::{
-    is_f2fs_block0, parse_root_arg, BlkErr, BlkReq, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
+    is_f2fs_block0, parse_root_arg, BlkBuf, BlkErr, BlkReq, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
 };
 
 const PATHS: [&str; 8] = [
@@ -253,6 +253,9 @@ pub fn part_indices(_disk: usize) -> alloc::vec::Vec<usize> { alloc::vec::Vec::n
 /// See [`crate::iostats::NSTAT`] for the layout; device `dev_idx`.
 pub fn io_stats(dev_idx: usize) -> [u64; crate::iostats::NSTAT] { IO_STATS.get(dev_idx) }
 
+/// Writes absorbed into another request; the SD path never merges.
+pub fn io_write_merges(_dev_idx: usize) -> u64 { 0 }
+
 /// Outcome of [`rw_pages`] (mirrors `blkdev::ZcRes`; the SD path has no zero-copy transfer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZcRes { Done, NoZc, Failed, Hung(u64) }
@@ -267,3 +270,35 @@ pub fn dma_epoch(_dev_idx: usize) -> u64 { 0 }
 pub fn has_xfs(_dev_idx: usize) -> bool { false }
 pub fn fence_ro(_idx: usize) {}
 pub fn unfence(_idx: usize) {}
+
+/// Write plug with the same API as the registry-backed `blkdev::Batch`. The SD card is driven
+/// by PIO one block at a time and has no queueing, so every write completes before `write`
+/// returns and `finish` only reports what failed.
+#[must_use = "call finish() and check its result"]
+pub struct Batch<'a> {
+    idx: usize,
+    accepted: usize,
+    failed: usize,
+    first_failed: usize,
+    _buf: core::marker::PhantomData<&'a [u8]>,
+}
+
+impl<'a> Batch<'a> {
+    pub fn new(dev_idx: usize) -> Option<Batch<'a>> { Some(Batch { idx: dev_idx, accepted: 0, failed: 0, first_failed: 0, _buf: core::marker::PhantomData }) }
+    pub fn with_limit(dev_idx: usize, _limit_bytes: usize) -> Option<Batch<'a>> { Self::new(dev_idx) }
+    pub fn is_queued(&self) -> bool { false }
+    pub fn write(&mut self, blk: u64, buf: &'a [u8]) -> bool {
+        if buf.is_empty() || buf.len() % 4096 != 0 { return false; }
+        let n = self.accepted;
+        self.accepted += 1;
+        if !write_blocks(self.idx, blk, buf) {
+            if self.failed == 0 { self.first_failed = n; }
+            self.failed += 1;
+        }
+        true
+    }
+    pub fn finish(self) -> Result<(), (usize, usize)> {
+        if self.failed == 0 { Ok(()) } else { Err((self.first_failed, self.failed)) }
+    }
+    pub fn submits(&self) -> u64 { self.accepted as u64 }
+}

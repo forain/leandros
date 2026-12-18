@@ -4,7 +4,8 @@
 A 64 MiB raw image filled with a random pattern is attached as an NVMe disk.
 The guest reads 16 MiB of it while QEMU throttles the drive to 4 KiB/s
 (`block_set_io_throttle`), so a read command stalls past the driver's 30 s
-I/O timeout. The driver must log "controller reset (attempt n/..)", re-create
+I/O timeout. The driver must log "controller reset (attempt n/..)" (admin path) or
+"controller reset (n since boot) with I/O in flight" (I/O path), re-create
 its queues and re-submit; once the reset is seen the throttle is lifted. The
 read must then finish with exactly the pattern, and a later read of another
 region must work too. On a driver without reset the controller is marked dead
@@ -72,7 +73,7 @@ def main():
         reset = None
         while time.time() - t0 < 90 and not reset:
             time.sleep(3)
-            reset = [l for l in serial_log(run_id).splitlines() if "[NVME]" in l and "controller reset (attempt" in l]
+            reset = [l for l in serial_log(run_id).splitlines() if "[NVME]" in l and re.search(r"controller reset \((attempt|\d+ since boot\) with I/O in flight)", l)]
         print(f"after {time.time() - t0:.0f} s:", reset[-1] if reset else "no controller reset logged")
         if not reset:
             ok = False

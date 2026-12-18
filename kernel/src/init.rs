@@ -305,6 +305,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         dma_epoch: |i| drivers::blkdev::dma_epoch(i),
         flush: |i| drivers::blkdev::flush(i),
         io_stats: |i| drivers::blkdev::io_stats(i),
+        io_merges: |i| drivers::blkdev::io_write_merges(i),
         set_rw: |i| match drivers::blkdev::describe(i) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>
                 core::str::from_utf8(&d.name[..d.nlen as usize])
