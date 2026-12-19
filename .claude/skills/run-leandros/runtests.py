@@ -428,7 +428,87 @@ SPLIT_PARTS = [
 ]
 PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
 
+# lane alonesuites 2026-12-19: tests that had no suite in the queue's regress run; each passed alone on x86_64.
+# One entry per line, alphabetical (merge-conflict hygiene). Not here on purpose: timing/perf (wakelat, starve, memfdbench, rawwrite,
+# usbisoch load-flaky), own kernel cmdline (taskmax, oomtest, nitro*, vrr, drm*, i915*, amdfake, cdev, x86exit), private =m builds (wifimod,
+# mt7921sim, nvmod, kexecblk), GPU/KVM/fixture/Pi-only suites, and failing ones (see TODO.md).
+ALONENEW = [
+                "/bin/leakns 16",
+                "/bin/loshardtest 4",
+                "/bin/memfstest",
+                "/bin/procdirfdtest",
+                "/bin/tcpstream 0",
+                "/bin/tcpstream 4",
+                "/bin/vdectest",
+                "host:blkbatchtest.py",
+                "host:blkmanytest.py",
+                "host:blkpgregtest.py",
+                "host:blkslowtest.py",
+                "host:blkzctest.py",
+                "host:droptest.py",
+                "host:ec2inittest.py",
+                "host:irqpanictest.py",
+                "host:kexecacpitest.py",
+                "host:kexectrybootest.py",
+                "host:kstackguardtest.py",
+                "host:kstackracetest.py",
+                "host:ksyncsleeptest.py",
+                "host:ksynctest.py",
+                "host:linkmontest.py",
+                "host:mcfgsegtest.py",
+                "host:netidletest.py",
+                "host:netmetrictest.py",
+                "host:nettxtest.py --shape eth0:20000:20000:64:256:2",
+                "host:nettxtest.py --tx --shape eth0:20000:20000:64:256:2",
+                "host:nvmeebstest.py",
+                "host:nvmefaulttest.py",
+                "host:pcibridgetest.py",
+                "host:pinmemtest.py",
+                "host:pinracetest.py",
+                "host:psklogtest.py",
+                "host:rootpicktest.py",
+                "host:rpi5checktest.py",
+                "host:sleepstresstest.py",
+                "host:stackoverflowtest.py",
+                "host:stdevtest.py",
+                "host:udppeertest.py",
+                "host:xfsrotest.py",
+
+]
+
+# Slow (100-950 s each; ~2850 s together): own suite for a nightly run, not in regress (lane alonesuites).
+ALONENIGHT = [
+                "host:autologintest.py",
+                "host:f2fscrashtest.py",
+                "host:f2fsogentest.py",
+                "host:f2fsorphantest.py",
+                "host:f2fsrfdroptest.py",
+                "host:f2fsscantest.py",
+                "host:kexecstealtest.py",
+                "host:netroamtest.py",
+                "host:nvmeqtest.py",
+                "host:pagecache-crashtest.py",
+                "host:xfsrecov.py",
+]
+
+# Fail on aarch64 (x86_64 green): kexecfdt (gen3 kexec -l "destination not usable RAM", straggler path, FDT block count 3), v6inject (harness UnicodeDecodeError in v6injecttest.py main()).
+ALONEARM = [
+                "host:kexecfdttest.py",
+                "host:v6injecttest.py",
+]
+
+# Pass alone, fail in parallel runs (kmodkapi k2b free-page count on x86_64 only, rootstrict b/e/g/h on both arches): out of every gate until fixed (TODO.md).
+ALONEFLAKY = [
+                "host:kmodkapitest.py",
+                "host:rootstricttest.py",
+]
+
 SUITES = {
+    "alonefast": ALONENEW,  # = the alonesuites commands inside regress
+    "alonenew": ALONENEW + ALONENIGHT + ALONEFLAKY,
+    "alonenight": ALONENIGHT,
+    "alonearm": ALONEARM,
+    "aloneflaky": ALONEFLAKY,  # the commands regress gained in lane alonesuites, as a suite of their own (per-arch triage)
     "ffreq": [FFREQ_CHECK],
     "svc": [SVC_CHECK],
     "sysbus": [SYSBUS_CHECK],
@@ -632,6 +712,7 @@ SUITES = {
                 "host:pidnszaptest.py",
                 # Dead local LAPIC tick, 4 boots (fixmask 7/1/2/0), ~4-5 min on x86_64/KVM (lane deadtimer2).
                 "host:deadtimertest.py",
+                *ALONENEW,
                 # Must stay last: it stops this VM and boots its own (wifi_sim
                 # self-test on a second NIC, see wifisimtest.py).
                 "host:wifisimtest.py"],
