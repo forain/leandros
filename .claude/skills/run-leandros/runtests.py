@@ -135,6 +135,8 @@ Output: $FFSESSION_OUT (default /tmp/ffsession)/tests-<tag>/
   A failed command is retried once at once (RUNTESTS_RETRY_FAILED=N, default 1, 0 = off). A pass on retry is a
   FLAKE: the line reads `RC=0 [ok, <s>s] fails=0 flake=1/2`, the verdict stays PASS, and a row is appended to the
   ledger RUNTESTS_FLAKE_LEDGER (default /data/bq-logs/flake-ledger.tsv: date, suite, arch, ref, tries).
+  A failed attempt leaves no fail/ evidence of its own: a pass on retry leaves only the ledger row; if the last attempt
+  fails too, its single fail/<NN>-<name>/ dir holds attempts-tail.txt (the earlier attempts' last 60 lines).
   RUNTESTS_FORCE_FAIL_ONCE=<regex> (tests only) fails the first attempt of matching commands.
 Exit status 0 iff every command returned 0 with a known status.
 LEANDROS_RUN_ID defaults to "runtests" (scopes driver.py's sockets/logs).
@@ -2041,12 +2043,14 @@ def main(argv):
                 if _forced and ok and re.search(_forced, c):
                     ok = False; r["rc"] = 1; fails = ["forced-first-fail"]
                 tries = 1
+                prev_tails = []
                 while not ok and tries <= _nretry and r["status"] != "skip":
-                    # inline retry (lane qflake): same image, fresh boot when the suite needs it; the first failure is kept as evidence
+                    # inline retry (lane qflake): same image, fresh boot when the suite needs it. No evidence dir for a
+                    # failed attempt: a pass on retry leaves only the flake ledger line; if the last attempt fails too,
+                    # its single evidence dir carries the earlier attempts' output tails (attempts-tail.txt).
                     print(f"=== {c}: attempt {tries}/{_nretry + 1} failed (rc={r['rc']} {r['status']} fails={fails}), retrying", flush=True)
-                    evd = save_evidence(out, 0, c, r, snap, arch, not self_boots(c))
-                    if evd:
-                        print(f"    evidence: {evd}", flush=True)
+                    _tail = "".join(r["output"].splitlines(True)[-60:])
+                    prev_tails.append(f"--- attempt {tries} (rc={r['rc']} {r['status']} fails={fails}), last 60 lines ---\n{_tail}\n")
                     if not self_boots(c) and not c.startswith(("host:", "rawline:")) and driver._qemu_pid() is not None:
                         try:  # a fresh boot: a failed guest command may have left the VM unusable
                             subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
@@ -2072,6 +2076,12 @@ def main(argv):
                     evd = save_evidence(out, 0, c, r, snap, arch, not self_boots(c))
                     if evd:
                         print(f"    evidence: {evd}", flush=True)
+                        if prev_tails:
+                            try:
+                                with open(os.path.join(evd, "attempts-tail.txt"), "w") as af:
+                                    af.write("".join(prev_tails))
+                            except Exception:  # noqa: BLE001
+                                pass
                 if c.startswith("host:"):
                     # every host suite's stdout+stderr, so a failure that dies in its first second is diagnosable
                     lname = re.sub(r"[^A-Za-z0-9_.-]+", "_", c[len("host:"):]).strip("_")
