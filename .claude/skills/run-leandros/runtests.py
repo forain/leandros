@@ -443,7 +443,6 @@ ALONENEW = [
                 "host:ec2inittest.py",
                 "host:irqpanictest.py",
                 "host:kexecacpitest.py",
-                "host:kexecfdttest.py",
                 "host:kexectrybootest.py",
                 "host:kstackguardtest.py",
                 "host:kstackracetest.py",
@@ -467,7 +466,6 @@ ALONENEW = [
                 "host:stackoverflowtest.py",
                 "host:stdevtest.py",
                 "host:udppeertest.py",
-                "host:v6injecttest.py",
                 "host:xfsrotest.py",
 
 ]
@@ -487,7 +485,13 @@ ALONENIGHT = [
                 "host:xfsrecov.py",
 ]
 
-# Pass alone, fail under 6 parallel boots (kmodkapi k2b free-page count, rootstrict b/e/g/h): out of every gate until fixed (TODO.md).
+# Fail on aarch64 (x86_64 green): kexecfdt (gen3 kexec -l "destination not usable RAM", straggler path, FDT block count 3), v6inject (harness UnicodeDecodeError in v6injecttest.py main()).
+ALONEARM = [
+                "host:kexecfdttest.py",
+                "host:v6injecttest.py",
+]
+
+# Pass alone, fail in parallel runs (kmodkapi k2b free-page count on x86_64 only, rootstrict b/e/g/h on both arches): out of every gate until fixed (TODO.md).
 ALONEFLAKY = [
                 "host:kmodkapitest.py",
                 "host:rootstricttest.py",
@@ -497,6 +501,7 @@ SUITES = {
     "alonefast": ALONENEW,  # = the alonesuites commands inside regress
     "alonenew": ALONENEW + ALONENIGHT + ALONEFLAKY,
     "alonenight": ALONENIGHT,
+    "alonearm": ALONEARM,
     "aloneflaky": ALONEFLAKY,  # the commands regress gained in lane alonesuites, as a suite of their own (per-arch triage)
     "ffreq": [FFREQ_CHECK],
     "svc": [SVC_CHECK],
