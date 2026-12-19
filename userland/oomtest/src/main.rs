@@ -862,7 +862,26 @@ fn case_failinj() -> u32 {
     if status == 0 && er == 0 { pass("failinj", m) } else { fail("failinj", m) }
 }
 
+/// Perf gate for the kfail knob (disarmed cost): best-of-5 ns per op of open+close, stat and a pipe write+read
+/// (each allocates on the kernel heap). `oomtest bench` prints `BENCH open_close=<ns> stat=<ns> pipe=<ns>`.
+fn case_bench() {
+    extern "C" { fn stat(p: *const std::ffi::c_char, b: *mut u8) -> i32; }
+    let _ = std::fs::write("/tmp/oomtest-bench", b"x");
+    let best = |f: &dyn Fn()| -> u64 {
+        const N: u32 = 100_000;
+        (0..5).map(|_| { let t = Instant::now(); for _ in 0..N { f(); } (t.elapsed().as_nanos() / N as u128) as u64 }).min().unwrap()
+    };
+    let oc = best(&|| unsafe { let fd = open(c"/tmp/oomtest-bench".as_ptr(), 0, 0); close(fd); });
+    let st = best(&|| unsafe { let mut b = [0u8; 256]; stat(c"/tmp/oomtest-bench".as_ptr(), b.as_mut_ptr()); });
+    let mut p = [0i32; 2];
+    unsafe { pipe(p.as_mut_ptr()); }
+    let pi = best(&|| unsafe { let mut b = [0u8; 8]; write(p[1], b"abcdefgh".as_ptr(), 8); read(p[0], b.as_mut_ptr(), 8); });
+    unsafe { unlink(c"/tmp/oomtest-bench".as_ptr()); }
+    println!("BENCH open_close={oc} stat={st} pipe={pi}");
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("bench") { case_bench(); return; }
     if std::env::args().nth(1).as_deref() == Some("kfail-leaf") { kfail::leaf(&std::env::args().skip(2).collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("kfail") {
         let f = kfail::run(std::env::args().nth(2).as_deref());
