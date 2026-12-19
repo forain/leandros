@@ -452,6 +452,8 @@ SUITES = {
     "orphanreuse": ["/bin/f2fstest orphanreuse /home/orphanreuse"],
     # lane odirect: O_DIRECT on f2fs /home (alignment, holes, coherency, EFAULT, fork, statx DIOALIGN).
     "odirect": ["/bin/f2fstest odirect /home"],
+    # lane f2fsbusy: f2fs plain umount is EBUSY with an open fd / live mapping / cwd inside; dirty mmap data survives umount+remount.
+    "umountbusy": ["/bin/f2fstest umountbusy /home"],
     # lane fsquick: 8 processes open/close/stat/create/unlink on f2fs /home for 60 s, watchdog on a hang.
     "f2fsstress": ["/bin/f2fstest stress /home 60 8"],
     "regress": ["/bin/vttest", "host:failevidtest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
@@ -465,6 +467,7 @@ SUITES = {
                 "/bin/f2fstest ostree /home/ostreetest 1 2 1500",
                 "/bin/f2fstest orphanreuse /home/orphanreuse",
                 "/bin/f2fstest odirect /home",
+                "/bin/f2fstest umountbusy /home",
                 SYNCFILE_CHECK, CFGWRITE_CHECK, LONGLINE_CHECK,
                 # Nested epoll sets on the ready list: LT/ET/ONESHOT/close/dup
                 # cases, and probes per call of a cosmic-comp-shaped set.
@@ -644,7 +647,7 @@ SUITES = {
     "tcpstream": ["/bin/tcpstream 4"],
     "tcpstream0": ["/bin/tcpstream 0"],
     "loshardtest": ["/bin/loshardtest 4"],
-    "vfs": ["/bin/vfstest", "/bin/f2fstest odirect /home"],
+    "vfs": ["/bin/vfstest", "/bin/f2fstest odirect /home", "/bin/f2fstest umountbusy /home"],
     # Wakeup latency of every blocking path (lane wakeup): fork+wait, pipe/socket/poll/epoll RTT,
     # futex, signal, nanosleep, affinity. Fails on tick-quantised (>= ~2 ms) wakes.
     "wakelat": ["/bin/wakelat"],
@@ -833,6 +836,7 @@ SUITES = {
     "f2fscrashlxv": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxext", "host:f2fscrashtest.py --linux --iters 4 --mkfs lx2g", "host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir"],
     "f2fsfull": ["host:f2fsfulltest.py"],
     "f2fsorphan": ["host:f2fsorphantest.py"],
+    "f2fsumdl": ["host:f2fsumdltest.py"],  # lane f2fsumdl: unmount while 3 processes spin on opens (ABBA deadlock), remount
     "hidkey": ["host:hidkeytest.py"],
     "netwatch": ["host:netwatchtest.py"],
     "nvmemsix": ["host:nvmemsixtest.py"],
@@ -1002,7 +1006,7 @@ SUITES = {
 # Host scripts that boot their own VM and take longer than one command:
 # their timeout (seconds, before scaling) when it exceeds --timeout.
 HOST_TIMEOUTS = {"xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "wdttest.py": 900,
-                 "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
+                 "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
                  "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 
 

@@ -990,10 +990,9 @@ pub(crate) fn flush_bg(port: u32, mapped: bool, max: usize) {
     fscore::filemap::writeback(&fm, lo, hi, max, mapped);
 }
 
-/// sync(2) / syncfs(2) of one mount: every dirty page (mapped too) through `writepages`, the commit, then for syncfs
-/// the superblock errseq of the open file `fh` (an error is reported once per open file). Err carries the errno; Ok
-/// the commit's reply.
-fn sync_volume(port: u32, pid: u32, kind: u64, fh: Option<u64>) -> R<Message> {
+/// Write back every dirty page of the mount (mapped ones too) through `writepages`. Takes `run_mutating`, so it must
+/// never run under `lock_mounts()` (umount calls it before taking the lock).
+pub(crate) fn flush_all(port: u32) {
     if let Some((lo, hi)) = fscore::fast::key_range_of_port(port) {
         let aops = F2fsAs { port };
         let fm = fm_of(port, &aops, WritePolicy::Back);
@@ -1006,6 +1005,13 @@ fn sync_volume(port: u32, pid: u32, kind: u64, fh: Option<u64>) -> R<Message> {
             budget = budget.saturating_sub(w + f);
         }
     }
+}
+
+/// sync(2) / syncfs(2) of one mount: every dirty page (mapped too) through `writepages`, the commit, then for syncfs
+/// the superblock errseq of the open file `fh` (an error is reported once per open file). Err carries the errno; Ok
+/// the commit's reply.
+fn sync_volume(port: u32, pid: u32, kind: u64, fh: Option<u64>) -> R<Message> {
+    flush_all(port);
     let rep = fsync_port(port, pid, 0, kind);
     let commit = mret(&rep).map(|_| ());
     if kind != FSYNC_KIND_SYNCFS { commit?; return Ok(rep); }
@@ -1024,9 +1030,19 @@ pub(crate) fn attach(port: u32, mount_point: &'static str, ro: bool) {
     fscore::serve::register(port, s);
 }
 
-pub(crate) fn detach(port: u32) {
-    if let Some(sv) = fscore::serve::get(port) {
-        fscore::serve::unregister(port);
+/// First half of the unmount's detach, run BEFORE F2FS_MOUNTS is taken: the mount leaves the fscore registry.
+/// `unregister` takes the registry's write lock, which an open in flight holds for reading while it waits for
+/// F2FS_MOUNTS (`with_direct_open` -> `Serve::open_direct` -> `FileOps::open` -> `with_mount`): calling it under
+/// F2FS_MOUNTS deadlocked an unmount against any concurrent open.
+pub(crate) fn unregister_early(port: u32) -> Option<Arc<fscore::serve::Serve>> {
+    let sv = fscore::serve::get(port)?;
+    fscore::serve::unregister(port);
+    Some(sv)
+}
+
+/// Second half, under F2FS_MOUNTS: `sv` is what `unregister_early` returned.
+pub(crate) fn detach(port: u32, sv: Option<Arc<fscore::serve::Serve>>) {
+    if let Some(sv) = sv {
         sv.shutdown();
     }
     // The open files of the mount are gone: drop their syncfs samples (a reused (port, fh) must not inherit one).

@@ -8591,45 +8591,80 @@ pub fn dev_mounted(dev_idx: usize) -> bool {
     lock_mounts().iter().any(|s| s.as_ref().map_or(false, |m| m.dev == dev_idx))
 }
 
+/// IPC port of the volume mounted at `prefix`.
+pub fn port_of_prefix(prefix: &str) -> Option<u32> {
+    lock_mounts().iter().find_map(|s| s.as_ref().filter(|m| m.mount_prefix == prefix).map(|m| m.port))
+}
+
+/// Is the volume mounted at `prefix` also shown at another mount point (`mount_shared`)?
+pub fn has_other_mounts(prefix: &str) -> bool { !vfs_server::alias::f2fs_mounts_of(prefix.as_bytes()).is_empty() }
+
+/// Write back every dirty page (mapped ones too) of the volume on `port`, before `unmount` takes the mount lock.
+pub fn flush_all(port: u32) { fsimpl::flush_all(port); }
+
 /// Unmount the F2FS volume mounted at `mount_point`.
 /// Returns true on success, false if no volume was mounted at that point.
 pub fn unmount(mount_point: &str) -> bool { unmount_ex(mount_point) == Some(0) }
 
-/// [`unmount`] with the errno: None = no volume is mounted at `mount_point`; Some(0) = unmounted; Some(-16) = busy.
-/// A volume that other mounts (`mount_shared`) still show is not torn down: the first of those takes over the instance
-/// (the registration moves to its mount point), so the last umount of any of them stops the volume.
-pub fn unmount_ex(mount_point: &str) -> Option<isize> {
+/// Another mount of the volume at `mount_point` is still there (`mount_shared`), so the volume must outlive this one.
+/// Under the mount-table lock: the first of those takes over the instance (the registration moves to its mount point), so
+/// the last umount of any of them stops the volume. None = no other mount remains (the caller unmounts the volume
+/// as usual); Some(0) = this mount is gone, the volume lives on; Some(-16) = busy (the volume's root, a mount nested in it).
+pub fn leave_shared(mount_point: &str) -> Option<isize> {
     let mut mounts = lock_mounts();
+    let slot_idx = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point))?;
+    let others = vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes());
+    if others.is_empty() { return None; }
+    // The volume's root and a volume with mounts nested inside it cannot change place.
+    if mount_point == "/"
+        || vfs_server::list_mounts().iter().any(|e| e.in_use && e.prefix != mount_point && vfs_server::alias::under(e.prefix.as_bytes(), mount_point.as_bytes()))
+        || vfs_server::alias::any_mountpoint_below(mount_point.as_bytes()) {
+        return Some(-16);
+    }
+    for mp in others {
+        let ms = mounts[slot_idx].as_deref_mut()?;
+        let moved = vfs_server::alias::promote(mount_point.as_bytes(), &mp, |new| {
+            let Ok(n) = core::str::from_utf8(new) else { return false };
+            let n: &'static str = Box::leak(alloc::string::String::from(n).into_boxed_str());
+            if !vfs_server::rename_mount(mount_point, n) { return false; }
+            ms.mount_prefix = n;
+            true
+        });
+        if moved { return Some(0); }
+    }
+    // The other mounts are all gone or refused to take over: if one still stands, the volume stays.
+    if vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() { None } else { Some(-16) }
+}
+
+/// [`unmount`] with the errno: None = no volume is mounted at `mount_point`; Some(0) = unmounted; Some(-16) = another
+/// mount of the volume appeared since `leave_shared` (the volume stays mounted; use that first).
+pub fn unmount_ex(mount_point: &str) -> Option<isize> {
+    // The mount leaves the fscore registry before F2FS_MOUNTS is taken (see `fsimpl::unregister_early`). Once the lock
+    // is held the mount at the prefix must still be the one that was unregistered; if it changed meanwhile (another
+    // unmount, or an unmount + remount), the Serve we took belongs to a dead mount: shut it down outside the lock and retry.
+    let (mut mounts, early_sv) = loop {
+        let early_port = lock_mounts().iter().flatten().find(|m| m.mount_prefix == mount_point).map(|m| m.port);
+        let early_sv = early_port.and_then(fsimpl::unregister_early);
+        let g = lock_mounts();
+        let cur = g.iter().flatten().find(|m| m.mount_prefix == mount_point).map(|m| m.port);
+        if cur == early_port { break (g, early_sv); }
+        drop(g);
+        if let Some(sv) = early_sv { sv.shutdown(); }
+    };
     if let Some(slot_idx) = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point)) {
-        let others = vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes());
-        if !others.is_empty() {
-            // The volume's root and a volume with mounts nested inside it cannot change place.
-            if mount_point == "/"
-                || vfs_server::list_mounts().iter().any(|e| e.in_use && e.prefix != mount_point && vfs_server::alias::under(e.prefix.as_bytes(), mount_point.as_bytes()))
-                || vfs_server::alias::any_mountpoint_below(mount_point.as_bytes()) {
-                return Some(-16);
-            }
-            for mp in others {
-                let ms = mounts[slot_idx].as_deref_mut()?;
-                let moved = vfs_server::alias::promote(mount_point.as_bytes(), &mp, |new| {
-                    let Ok(n) = core::str::from_utf8(new) else { return false };
-                    let n: &'static str = Box::leak(alloc::string::String::from(n).into_boxed_str());
-                    if !vfs_server::rename_mount(mount_point, n) { return false; }
-                    ms.mount_prefix = n;
-                    true
-                });
-                if moved { return Some(0); }
-            }
-            // The other mounts are all gone or refused to take over: if one still stands, the volume stays.
-            if !vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() { return Some(-16); }
+        // A mount made after the caller's `leave_shared` keeps the volume: it stays registered.
+        if !vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() {
+            if let (Some(sv), Some(ms)) = (early_sv, mounts[slot_idx].as_ref()) { fscore::serve::register(ms.port, sv); }
+            return Some(-16);
         }
         if let Some(mut ms) = mounts[slot_idx].take() {
-            fsimpl::detach(ms.port);
+            fsimpl::detach(ms.port, early_sv);
             // Flush cache and checkpoint, marked as a clean unmount.
             // Orphans still held by a mapping go first (lane f2fsfu).
             if !ms.read_only {
                 for ino in core::mem::take(&mut ms.orphans) { reclaim_orphan(&mut ms, ino, true); }
-                write_checkpoint(&mut ms, true);
+                // A failed checkpoint (I/O error) still tears down, like Linux; report it once.
+                if !write_checkpoint(&mut ms, true) { dbg_str("[F2FS] unmount: umount checkpoint failed\n"); }
             }
             if ms.cache.icsum.is_some() {
                 dbg_str("[F2FS] inode checksums at unmount: ok ");
