@@ -640,10 +640,29 @@ fn unmap_range(pt: &mut Ppgtt, start: u64, len: u64) {
 // layouts are plain integers, so a struct that cannot be read is all zeros
 // (handle 0 / null pointers / length 0 — each rejected by its caller), and
 // a store to an unwritable address is dropped.
+#[path = "../uapi_window.rs"]
+mod uwin;
+
 fn read_user<T: Copy>(addr: u64) -> T {
+    let n = core::mem::size_of::<T>();
+    let k = uwin::avail(crate::kenv::sched::current_pid, addr, n);
+    if k < n {
+        // Struct longer than the caller's: copy what it owns, zero the rest (drm_ioctl()).
+        let mut v: T = unsafe { core::mem::zeroed() };
+        if k != 0 { let _ = unsafe { crate::kenv::sched::uaccess::copy_from_user(&mut v as *mut T as *mut u8, addr as usize, k) }; }
+        return v;
+    }
     crate::kenv::sched::uaccess::read_user::<T>(addr as usize).unwrap_or_else(|| unsafe { core::mem::zeroed() })
 }
-fn write_user<T: Copy>(addr: u64, v: T) { let _ = crate::kenv::sched::uaccess::write_user(addr as usize, v); }
+fn write_user<T: Copy>(addr: u64, v: T) {
+    let n = core::mem::size_of::<T>();
+    let k = uwin::avail(crate::kenv::sched::current_pid, addr, n);
+    if k < n {
+        if k != 0 { let _ = unsafe { crate::kenv::sched::uaccess::copy_to_user(addr as usize, &v as *const T as *const u8, k) }; }
+        return;
+    }
+    let _ = crate::kenv::sched::uaccess::write_user(addr as usize, v);
+}
 
 /// `n` user structs at `addr`, copied fault-tolerantly (EFAULT on a bad
 /// pointer instead of a kernel fault).
@@ -704,7 +723,20 @@ fn ioctl(cmd: u32, arg: usize, open_id: u32) -> Option<Result<usize, DriverError
     IOCTLS.fetch_add(1, Ordering::Relaxed);
     stat_tick();
     why_clear();
-    let need = |n: usize| if a == 0 || size < n { Err(why(EINVAL, "short or null argument", size as u64)) } else { Ok(()) };
+    uwin::reset(crate::kenv::sched::current_pid);
+    // Linux drm_ioctl(): a struct shorter than ours is zero-extended on the way
+    // in and truncated on the way out, never refused.
+    let held: core::cell::Cell<Option<uwin::Guard>> = core::cell::Cell::new(None);
+    let need = |n: usize| {
+        if a == 0 { return Err(why(EINVAL, "null argument", size as u64)); }
+        if size < n {
+            match uwin::enter(crate::kenv::sched::current_pid(), a, size, n) {
+                Some(g) => held.set(Some(g)),
+                None => return Err(why(EINVAL, "short argument, no window", size as u64)),
+            }
+        }
+        Ok(())
+    };
     let r: Result<usize, i32> = match nr {
         NR_GETPARAM => need(16).and_then(|_| getparam(a, open_id)),
         NR_SETPARAM => Err(why(EINVAL, "SETPARAM unsupported", 0)),

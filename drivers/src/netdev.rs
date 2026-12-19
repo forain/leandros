@@ -551,6 +551,9 @@ impl LinkMon {
         hit
     }
 
+    /// Events so far; a waiter starts its `seen` here so the first `wait` parks.
+    pub fn seen(&self) -> u64 { self.events.load(Ordering::Acquire) }
+
     pub fn line(&self) -> alloc::string::String {
         alloc::format!("linkmon: irq_wakes {} timer_wakes {}",
                        self.irq_wakes.load(Ordering::Relaxed), self.timer_wakes.load(Ordering::Relaxed))

@@ -94,10 +94,7 @@ fn maybe_dump(vm: &Vm, v: &Vcpu, hw: &VcpuHw, why: &str) {
     if due { dump_state(vm, v, hw, why); v.run.lock().exits = 0; }
 }
 
-extern "C" {
-    fn fpsimd_save_live(buf: *mut u8);
-    fn fpsimd_load_live(buf: *const u8);
-}
+use kenv::a64::{fpsimd_load_live, fpsimd_save_live};
 #[repr(C, align(16))]
 struct FpBuf([u8; 528]);
 
