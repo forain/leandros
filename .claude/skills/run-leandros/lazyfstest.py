@@ -85,7 +85,7 @@ def main():
                     "if [ $R -eq 0 ]; then echo RACE_OK; umount -l /mnt/lz2; else echo RACE_FAIL $(cat /tmp/mnt.err); fi; done > /tmp/race.out 2>&1 ) & ML=$!; "
                     "sleep 2; /bin/fsmodhold umountl /mnt/lz; echo R_UL=$?; sleep 6; "
                     "echo OKS=$(grep -c RACE_OK /tmp/race.out); echo FAILS=$(grep -c RACE_FAIL /tmp/race.out); "
-                    "echo BADS=$(awk '/RACE_FAIL/{f=1} /RACE_OK/&&f{b++} END{print b+0}' /tmp/race.out); echo RACE_DONE")
+                    "LO=$(grep -n RACE_OK /tmp/race.out | tail -n 1 | cut -d: -f1); FF=$(grep -n RACE_FAIL /tmp/race.out | head -n 1 | cut -d: -f1); if [ ${LO:-0} -gt ${FF:-999999} ]; then echo BADS=1; else echo BADS=0; fi; echo RACE_DONE")
             m = re.search(r"R_M=0[\s\S]*R_UL=0[\s\S]*OKS=(\d+)\s*\nFAILS=(\d+)\s*\nBADS=(\d+)[\s\S]*RACE_DONE", o)
             check(f"f2fs race {rnd}: umount -l vs repeated mounts: mounts succeed (shared) until the detach, then all fail (EBUSY)",
                   m is not None and int(m.group(3)) == 0 and int(m.group(1)) > 0 and int(m.group(2)) > 0, o.strip()[-260:])
