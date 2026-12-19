@@ -6576,6 +6576,13 @@ pub fn irq_window() {
     unsafe { arch_timer_check_alive(); }
 }
 
+/// `sched_yield(2)`: mark the running task's dispatch as ending in a yield (the tick
+/// balance then treats it as light, `slot::SchedSlot::yl`) and give up the CPU.
+pub fn sched_yield_hint() {
+    if let Some(i) = current_slot_idx() { slot::slot(i).yl.store(2, Ordering::Relaxed); }
+    yield_now("syscall_yield");
+}
+
 pub fn yield_now(reason: &str) {
     let id = unsafe { cpu_id() };
     unsafe {
