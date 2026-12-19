@@ -45,6 +45,7 @@ mod v3d;
 mod nvrm;
 mod vgpu;
 mod kvm;
+mod msr;
 mod i2c;
 
 /// Registry hook: forget cached owner ids of a module that is being removed.
@@ -73,6 +74,7 @@ pub use vgpu::*;
 pub use v4l2::*;
 pub use i2c::*;
 pub use usbfn::*;
+pub use msr::*;
 pub use hci::*;
 pub use core_::*;
 pub use common::*;
