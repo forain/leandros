@@ -1521,8 +1521,15 @@ static void root_tmpfs_flag_cases(void) {
     }
     check("tmpfs_noexec_listed", mounts_has_opt(mp, "noexec") && !mounts_has_opt(mp, "nosuid"),
           "/proc/mounts options wrong after mount -o noexec");
-    check("tmpfs_mount_elsewhere_einval", mount("tmpfs", "/var/tmp", "tmpfs", 0, NULL) != 0 && errno == EINVAL,
-          "tmpfs mount on a non-root path did not fail with EINVAL");
+    {   /* Linux: tmpfs mounts on any directory (an old LeandrOS limit made it EINVAL off the usual roots). */
+        char elsewhere[96]; snprintf(elsewhere, sizeof elsewhere, "/var/tmp/privtest-tm.%d", (int)getpid());
+        int e = 0, mk = mkdir(elsewhere, 0755), mo = mk == 0 ? mount("tmpfs", elsewhere, "tmpfs", 0, NULL) : -1;
+        if (mo != 0) e = errno;
+        check("tmpfs_mount_elsewhere_ok", mk == 0 && mo == 0, "tmpfs mount on an ordinary directory failed");
+        if (mo != 0 && mk == 0) printf("   tmpfs_mount_elsewhere errno %d\n", e);
+        if (mo == 0) umount(elsewhere);
+        if (mk == 0) rmdir(elsewhere);
+    }
     check("tmpfs_remount_clears_flags", mount(NULL, mp, NULL, MS_REMOUNT, NULL) == 0 && !mounts_has_opt(mp, "noexec"),
           "remount without flags kept noexec");
     {

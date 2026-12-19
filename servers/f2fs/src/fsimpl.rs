@@ -409,7 +409,8 @@ impl fscore::InodeOps for F2fsFs {
         let s = *s;
         self.wr(cx.pid, |ms| {
             if nat_lookup(ms, i) == 0 { return Err(X_ESTALE); }
-            let cred = ms.cred;
+            // The set-id kill of a write (`CX_KILLPRIV`) is the kernel's own chmod: the writer owns nothing here.
+            let cred = if cx._rsvd & fscore::types::CX_KILLPRIV != 0 && s.mask == sa::MODE { xattr::Cred::new(0, 0) } else { ms.cred };
             if s.mask & (sa::UID | sa::GID) != 0 {
                 let u = if s.mask & sa::UID != 0 { s.uid } else { u32::MAX };
                 let g = if s.mask & sa::GID != 0 { s.gid } else { u32::MAX };

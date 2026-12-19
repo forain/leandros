@@ -3437,9 +3437,18 @@ impl AddressSpace {
         let new_end = (new_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
 
         // Find the heap VMA (lazily created on first brk call after execve).
-        let idx = match self.regions.iter().position(|r| {
+        // The VMA that ends at the break: after `mprotect` splits the heap (musl's mallocng guard page) the
+        // first piece (`start == heap_start`) no longer reaches the break, and growing it would run into
+        // its own tail. Linux's brk expands the last heap VMA (do_brk_flags), whatever came before it.
+        let heap_start = self.heap_start;
+        let heap_end = self.heap_end;
+        let tail = if heap_end > heap_start {
+            self.regions.iter().position(|r| r.as_ref().map(|r| r.end == heap_end && r.start >= heap_start && r.lazy
+                && r.map_flags & MAP_SHARED == 0).unwrap_or(false))
+        } else { None };
+        let idx = match tail.or_else(|| self.regions.iter().position(|r| {
             r.as_ref().map(|r| r.start == self.heap_start).unwrap_or(false)
-        }) {
+        })) {
             Some(i) => i,
             None    => {
                 // No heap VMA yet — create one on the first upward brk call.
@@ -3475,8 +3484,9 @@ impl AddressSpace {
             // Shrink: unmap and free pages from new_end to old_end.
             self.update_hiwater();
             let region = self.regions[idx].as_mut().unwrap();
-            let heap_start = region.start; // = self.heap_start
+            let heap_start = region.start; // the heap piece being shrunk (= self.heap_start unless split)
             let old_end    = region.end;
+            if new_end < heap_start { return current_break as isize; } // below the tail piece: not shrunk across pieces
             region.end     = new_end;
 
             // Page indices are relative to the VMA start (heap_start).
