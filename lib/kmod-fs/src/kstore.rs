@@ -71,6 +71,7 @@ impl PageStore for ModKStore {
     fn dirty_limit(&self) -> usize { (self.ops.dirty_limit)() }
     fn drop_file(&self, key: u64) { (self.ops.drop_file)(key) }
     fn wait(&self) { (self.ops.wait)() }
+    fn oom_stall(&self) -> bool { (self.ops.oom_stall)() != 0 }
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize { (self.ops.copy_raw)(dst, src, len) }
     fn copy_from(&self, dst: *mut u8, src: *const u8, len: usize) -> usize { (self.ops.copy_raw)(dst, src, len) }
     fn flush(&self, ptr: *mut u8, len: usize) { (self.ops.flush)(ptr, len) }

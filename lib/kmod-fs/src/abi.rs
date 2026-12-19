@@ -421,6 +421,8 @@ pub struct KStoreOps {
     pub copy_raw: extern "C" fn(*mut u8, *const u8, usize) -> usize,
     pub flush: extern "C" fn(*mut u8, usize),
     pub critical: extern "C" fn(u32),
+    /// 1: retry a refused fill (the OOM policy acted or memory is back), 0: give up with ENOMEM.
+    pub oom_stall: extern "C" fn() -> u32,
 }
 
 /// Character-device operations a module serves (`kapi_chrdev_register`). `open_id` is the kernel's

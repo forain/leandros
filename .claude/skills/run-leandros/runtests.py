@@ -315,10 +315,10 @@ SYSTREE_CHECK = (
     "t read_offsets 'test \"$(dd if=/sys/class/drm/card0/uevent bs=1 skip=3 count=5 2>/dev/null)\" = \"$(head -c 8 /sys/class/drm/card0/uevent | tail -c 5)\"'; "
     "t ro_writes '! (echo x > /sys/class/drm/card0/uevent)'; "
     "t no_create '! touch /sys/class/drm/newfile && ! mkdir /sys/class/drm/newdir && ! rm /sys/class/drm/card0'; "
-    "t block_dev_list 'ls /sys/class/block | grep -q .  && for d in /sys/class/block/*; do test -f $d/dev || exit 1; done'; "
+    "t block_dev_list 'ls /sys/class/block | grep -q .  && r=0; for d in /sys/class/block/*; do test -f $d/dev || r=1; done; test $r = 0'; "
     "t input_hotplug_dir 'test -d /sys/class/input && ls /sys/class/input | grep -q event'; "
     "t kernel_uevent_seqnum 'grep -Eq \"^[0-9]+$\" /sys/kernel/uevent_seqnum'; "
-    "t module_dir 'test -d /sys/module && for m in /sys/module/*; do test \"$m\" = \"/sys/module/*\" || { test -d $m/parameters && test -f $m/initstate || exit 1; }; done'; "
+    "t module_dir 'test -d /sys/module && r=0; for m in /sys/module/*; do test \"$m\" = \"/sys/module/*\" || { test -d $m/parameters || r=1; test -f $m/initstate || test -z \"$(ls $m | grep -v ^parameters$)\" || r=1; }; done; test $r = 0'; "
     "t kernel_security_dir 'test -d /sys/kernel/security'; "
     "test $__f = 0"
 )
@@ -795,8 +795,11 @@ SUITES = {
     "blank": ["host:blanktest.py"],
     # lane taskmax: kernel limits sized for a 32-core farm host (5000 threads, 3000 processes, 32 loops, 64 mounts, 64 ptys).
     "taskmax": ["/bin/taskmaxtest"],
+    # lane pidwrap: kernel.pid_max sysctl, pid wrap to 300, no live pid/pgid/sid reuse, EAGAIN when full, clone3 set_tid.
+    "pidwrap": ["/bin/pidwraptest"],
     # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
     "oomtest": ["/bin/oomtest"],
+    "oomfail": ["/bin/oomtest failinj"],  # mm fault injection (mm.failinj=1, set below)
     "portalshot": ["host:portalshottest.py"],
     "appstream": ["host:appstreamtest.py"],
     "flatpak": ["host:flatpaktest.py"],
@@ -1865,6 +1868,8 @@ def main(argv):
         os.environ["LEANDROS_X86_KVM_LEVEL"] = "0xd"
     if "deadtimer" in suites and cmdline is None:
         cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
+    if "oomfail" in suites and cmdline is None:
+        cmdline = "mm.failinj=1"
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
     if "vrr" in suites and cmdline is None:

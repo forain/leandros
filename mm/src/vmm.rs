@@ -813,9 +813,42 @@ impl AddressSpace {
 impl AddressSpace {
     pub fn new(page_table_root: usize) -> Self {
         const NONE: Option<VmaRegion> = None;
+        Self::with_regions(page_table_root, alloc::vec![NONE; 24])
+    }
+
+    /// Like [`new`](Self::new) but the 24-slot region table is allocated
+    /// fallibly: `None` on OOM (the caller returns ENOMEM) instead of the
+    /// infallible-alloc panic.
+    pub fn try_new(page_table_root: usize) -> Option<Self> {
+        let mut v: alloc::vec::Vec<Option<VmaRegion>> = alloc::vec::Vec::new();
+        v.try_reserve_exact(24).ok()?;
+        v.resize(24, None);
+        Some(Self::with_regions(page_table_root, v))
+    }
+
+    /// Fallible `Box<AddressSpace>` for exec. On OOM the page-table root is
+    /// released through the normal drop path and `None` is returned, so the
+    /// caller must not free `page_table_root` itself.
+    pub fn try_new_boxed(page_table_root: usize) -> Option<alloc::boxed::Box<Self>> {
+        let me = match Self::try_new(page_table_root) {
+            Some(m) => m,
+            None => { drop(Self::new_empty(page_table_root)); return None; }
+        };
+        let layout = core::alloc::Layout::new::<Self>();
+        let p = unsafe { alloc::alloc::alloc(layout) } as *mut Self;
+        if p.is_null() { drop(me); return None; }
+        unsafe { p.write(me); Some(alloc::boxed::Box::from_raw(p)) }
+    }
+
+    /// Shell with an empty (unallocated) region table; the caller sizes it.
+    pub fn new_empty(page_table_root: usize) -> Self {
+        Self::with_regions(page_table_root, alloc::vec::Vec::new())
+    }
+
+    fn with_regions(page_table_root: usize, regions: alloc::vec::Vec<Option<VmaRegion>>) -> Self {
         Self {
             page_table_root,
-            regions: alloc::vec![NONE; 24],
+            regions,
             heap_start: 0,
             heap_end: 0,
             busy: core::sync::atomic::AtomicBool::new(false),
@@ -1118,6 +1151,11 @@ impl AddressSpace {
             if virt < r.end && end > r.start { release_all(); return note_fail(FAIL_VMA_OVERLAP); }
         }
 
+        // The frame table first (fallible), so no PTE needs undoing for it.
+        let mut lazy_tab = crate::pagevec::PageVec::new();
+        if !lazy_tab.try_prepare(0, pages) { release_all(); return note_fail(FAIL_NO_HEAP); }
+        for i in 0..pages { lazy_tab[i] = frames[i]; }
+
         // Install a PTE for each frame. On failure, roll back the PTEs already
         // installed, then release every pin.
         for i in 0..pages {
@@ -1139,7 +1177,7 @@ impl AddressSpace {
             phys: 0,
             flags,
             lazy: true,
-            lazy_pages: crate::pagevec::PageVec::from(frames.to_vec()),
+            lazy_pages: lazy_tab,
             lazy_count: pages,
             prot:      {
                 let mut p = PROT_READ;
@@ -1311,7 +1349,9 @@ impl AddressSpace {
         match self.plan_user_page_fault(fault_va, is_write) {
             FaultPlan::Done(f) => f,
             FaultPlan::Read(p) => {
-                let mut bounce: Vec<u8> = alloc::vec![0u8; p.len];
+                let mut bounce: Vec<u8> = Vec::new();
+                if (p.len != 0 && crate::failinj::fail(crate::failinj::BOUNCE)) || bounce.try_reserve_exact(p.len).is_err() { return Fault::Oom; }
+                bounce.resize(p.len, 0);
                 let got = if p.len == 0 { 0 } else {
                     file_read(p.cap, p.pos, bounce.as_mut_ptr(), p.len)
                 };
@@ -1358,8 +1398,9 @@ impl AddressSpace {
         // first store copies it.
         let install = if region.cow { region.flags & !PageFlags::WRITABLE } else { region.flags };
         let base_idx = (p.win_va - region.start) / PAGE_SIZE;
-        if region.lazy_pages.len() < base_idx + frames.len() {
-            region.lazy_pages.resize(base_idx + frames.len(), 0);
+        if !region.lazy_pages.try_prepare(base_idx, base_idx + frames.len()) {
+            release_all(0);
+            return Fault::Oom;
         }
         for (i, &phys) in frames.iter().enumerate() {
             let idx = base_idx + i;
@@ -1446,6 +1487,7 @@ impl AddressSpace {
             if is_write && region.map_flags & MAP_SHARED != 0 && is_file_backed(region.file_cap)
                 && region.flags.contains(PageFlags::WRITABLE) && region.clean_file_page(page_idx)
             {
+                if !region.reserve_written(page_idx) { return FaultPlan::Done(Fault::Oom); }
                 if let Some(pg) = region.cache_pgoff(page_idx) {
                     if !file_mkwrite_ok(region.file_cap, pg) { return FaultPlan::Done(Fault::Bus); }
                     crate::pagecache::mark_dirty(file_key(region.file_cap), pg, lazy_phys);
@@ -1488,6 +1530,7 @@ impl AddressSpace {
                 // permission upgrade needs no break-before-make and no remote
                 // flush (a stale read-only entry elsewhere only re-faults and
                 // lands here); drop this CPU's copy of the entry that faulted.
+                if !region.reserve_written(page_idx) { return FaultPlan::Done(Fault::Oom); }
                 if !unsafe { map_page(page_table_root, page_va, lazy_phys, region.flags) } {
                     return FaultPlan::Done(Fault::Segv);
                 }
@@ -1522,6 +1565,10 @@ impl AddressSpace {
             // meanwhile faults and waits for this address space's `busy`.
             // Until 2026-09-25 this did an all-CPU shootdown both before and
             // after the install.
+            if !region.reserve_written(page_idx) {
+                buddy_free(new_phys, 0);
+                return FaultPlan::Done(Fault::Oom);
+            }
             unsafe { unmap_page(page_table_root, page_va); }
             tlb_flush_range(page_table_root, page_va, 1);
             if !unsafe { map_page(page_table_root, page_va, new_phys, region.flags) } {
@@ -1574,8 +1621,9 @@ impl AddressSpace {
                         crate::pagecache::mark_dirty(key, pg0, phys);
                     }
                     if !region.install_cached(page_table_root, page_idx, phys, shared_w) {
+                        // No table slot, bitmap word or page table: out of memory.
                         crate::pageref::unref_or_free(phys, 0);
-                        return FaultPlan::Done(Fault::Segv);
+                        return FaultPlan::Done(Fault::Oom);
                     }
                     let wa = shared_w && file_wfault_around(region.file_cap);
                     let mut i = 1usize;
@@ -1715,12 +1763,13 @@ impl AddressSpace {
                 Some(p) => p,
                 None    => return FaultPlan::Done(Fault::Oom),
             };
+            if !region.lazy_pages.try_prepare(page_idx, page_idx + 1) {
+                crate::pageref::unref_or_free(phys, 0);
+                return FaultPlan::Done(Fault::Oom);
+            }
             if !unsafe { map_page(page_table_root, page_va, phys, region.flags) } {
                 crate::pageref::unref_or_free(phys, 0);
                 return FaultPlan::Done(Fault::Segv);
-            }
-            if region.lazy_pages.len() <= page_idx {
-                region.lazy_pages.resize(page_idx + 1, 0);
             }
             region.lazy_pages[page_idx] = phys;
             region.lazy_count += 1;
@@ -1770,12 +1819,13 @@ impl AddressSpace {
             None    => return FaultPlan::Done(Fault::Oom), // OOM
         };
         unsafe { (crate::phys_to_virt(phys) as *mut u8).write_bytes(0, PAGE_SIZE); }
-        if !unsafe { map_page(page_table_root, page_va, phys, region.flags) } {
+        if !region.lazy_pages.try_prepare(page_idx, page_idx + 1) {
             buddy_free(phys, 0);
             return FaultPlan::Done(Fault::Oom);
         }
-        if region.lazy_pages.len() <= page_idx {
-            region.lazy_pages.resize(page_idx + 1, 0);
+        if !unsafe { map_page(page_table_root, page_va, phys, region.flags) } {
+            buddy_free(phys, 0);
+            return FaultPlan::Done(Fault::Oom);
         }
         region.lazy_pages[page_idx] = phys;
         region.lazy_count += 1;
@@ -1832,8 +1882,8 @@ impl AddressSpace {
         };
 
         let region_pages = (region.end - region.start) / PAGE_SIZE;
-        if region.lazy_pages.len() < (page_idx + pages).min(region_pages) {
-            region.lazy_pages.resize((page_idx + pages).min(region_pages), 0);
+        if !region.lazy_pages.try_prepare(page_idx, (page_idx + pages).min(region_pages)) {
+            return Fault::Oom;
         }
 
         let shared = region.map_flags & MAP_SHARED != 0;
@@ -1867,7 +1917,7 @@ impl AddressSpace {
                     }
                     if !region.install_cached(page_table_root, idx, phys, shared_w) {
                         crate::pageref::unref_or_free(phys, 0);
-                        return if i > 0 { Fault::Handled } else { Fault::Segv };
+                        return if i > 0 { Fault::Handled } else { Fault::Oom };
                     }
                     continue;
                 }
@@ -2113,7 +2163,7 @@ impl AddressSpace {
     /// it; holes are always reused first so `regions.len()` bounds the count.
     fn alloc_vma_slot(&mut self) -> Option<usize> {
         if let Some(i) = self.regions.iter().position(|r| r.is_none()) { return Some(i); }
-        if self.regions.len() >= MAX_MAP_COUNT { return None; }
+        if self.regions.len() >= max_map_count() { return None; }
         self.regions.try_reserve(1).ok()?;
         self.regions.push(None);
         Some(self.regions.len() - 1)
@@ -2130,10 +2180,16 @@ impl AddressSpace {
         let need = inside(addr & !(PAGE_SIZE - 1)) as usize + inside(end & !(PAGE_SIZE - 1)) as usize;
         if need == 0 { return true; }
         let holes = self.regions.iter().filter(|r| r.is_none()).count();
-        if need <= holes { return true; }
-        let grow = need - holes;
-        if self.regions.len() + grow > MAX_MAP_COUNT { return false; }
-        self.regions.try_reserve(grow).is_ok()
+        if need > holes {
+            let grow = need - holes;
+            if self.regions.len() + grow > max_map_count() { return false; }
+            if crate::failinj::fail(crate::failinj::SPLIT) || self.regions.try_reserve(grow).is_err() { return false; }
+        }
+        // Do the splits now, while failing is still harmless: a split changes
+        // no mapping, so an ENOMEM half way leaves a valid (just more
+        // fragmented) table, as on Linux. The caller's `split_at` calls
+        // then find the boundaries on VMA edges and do nothing.
+        self.try_split_at(addr).is_ok() && self.try_split_at(end).is_ok()
     }
 
     /// Split the VMA that *strictly* contains the page-aligned `boundary` into
@@ -2158,6 +2214,15 @@ impl AddressSpace {
     /// `mprotect`'s sub-range: the dynamic loader (`ld.so`) relies on both when
     /// it `MAP_FIXED`-overlays library segments and applies RELRO.
     pub fn split_at(&mut self, boundary: usize) -> bool {
+        // Allocation failure leaves the table unchanged (no split): the
+        // callers reserve through `reserve_vma_slots`, which splits first.
+        self.try_split_at(boundary).unwrap_or(false)
+    }
+
+    /// `split_at` with every allocation done before any state changes
+    /// (the eager->lazy conversion excepted: it preserves the mapping).
+    /// `Err(())` = out of memory, nothing split.
+    pub fn try_split_at(&mut self, boundary: usize) -> Result<bool, ()> {
         let boundary = boundary & !(PAGE_SIZE - 1);
 
         // Locate the VMA whose interior the boundary lands in.
@@ -2165,14 +2230,17 @@ impl AddressSpace {
             |slot| matches!(slot, Some(r) if r.start < boundary && boundary < r.end)
         ) {
             Some(i) => i,
-            None    => return false,
+            None    => return Ok(false),
         };
         // Device mappings are never split.
         if matches!(self.regions[idx], Some(ref r) if r.file_cap == usize::MAX) {
-            return false;
+            return Ok(false);
         }
-        // `reserve_vma_slots` was called by the caller, so the tail's slot exists.
-        debug_assert!(self.regions.iter().any(|r| r.is_none()) || self.regions.len() < self.regions.capacity());
+        // The tail's slot must exist before anything is touched.
+        if !self.regions.iter().any(|r| r.is_none()) && self.regions.len() >= self.regions.capacity() {
+            if self.regions.len() >= max_map_count() || crate::failinj::fail(crate::failinj::SPLIT)
+                || self.regions.try_reserve(1).is_err() { return Err(()); }
+        }
 
         // Convert eager → per-page lazy in place, then peel the tail pages off.
         let head_adv = self.regions[idx].as_ref().map_or(0, |r| r.fa.adv);
@@ -2180,27 +2248,31 @@ impl AddressSpace {
              file_cap, right_off, right_len, cow, tail_written,
              tail_shm, tail_shm_pgoff, tail_vmo) = {
             let r = self.regions[idx].as_mut().unwrap();
-            r.make_lazy();
+            if !r.try_make_lazy() { return Err(()); }
 
             let split_idx   = (boundary - r.start) / PAGE_SIZE;
             let split_bytes = (split_idx * PAGE_SIZE) as u64;
             let orig_len    = r.file_len;
 
-            let tail = if split_idx < r.lazy_pages.len() {
-                r.lazy_pages.split_off(split_idx)
-            } else {
-                crate::pagevec::PageVec::new()
-            };
             // Same cut through the written bitmap: bit `split_idx + k` of
-            // the left half becomes bit `k` of the right one.
+            // the left half becomes bit `k` of the right one. Built before
+            // the (fallible) page-table cut so nothing is half done.
             let mut tail_w: Vec<u64> = Vec::new();
-            for i in split_idx..r.written.len() * 64 {
+            let w_bits = r.written.len() * 64;
+            if split_idx < w_bits
+                && (crate::failinj::fail(crate::failinj::SPLIT) || tail_w.try_reserve_exact((w_bits - split_idx + 63) / 64).is_err()) { return Err(()); }
+            for i in split_idx..w_bits {
                 if r.is_written(i) {
                     let k = i - split_idx;
                     if tail_w.len() <= k / 64 { tail_w.resize(k / 64 + 1, 0); }
                     tail_w[k / 64] |= 1u64 << (k % 64);
                 }
             }
+            let tail = if split_idx < r.lazy_pages.len() {
+                match r.lazy_pages.try_split_off(split_idx) { Some(t) => t, None => return Err(()) }
+            } else {
+                crate::pagevec::PageVec::new()
+            };
             if split_idx / 64 < r.written.len() {
                 r.written.truncate(split_idx / 64 + 1);
                 if split_idx % 64 == 0 { r.written.truncate(split_idx / 64); }
@@ -2253,7 +2325,7 @@ impl AddressSpace {
             Some(i) => self.regions[i] = Some(new_region),
             None    => self.regions.push(Some(new_region)),
         }
-        true
+        Ok(true)
     }
 
     /// Unmap a virtual address range `[virt, virt+len)`, freeing any backing pages.
@@ -2782,7 +2854,7 @@ impl AddressSpace {
         notify_range_invalidate(self.page_table_root, addr, old_len);
         let pt = self.page_table_root;
         let r = self.regions[idx].as_mut().unwrap();
-        r.make_lazy();
+        if !r.try_make_lazy() { return -12; }
         let old_pages = r.pages();
         r.end = new_end;
         r.extend_tail(pt, old_pages, tail);
@@ -2848,7 +2920,7 @@ impl AddressSpace {
             return dest as isize;
         }
 
-        r.make_lazy();
+        if !r.try_make_lazy() { self.regions[idx] = Some(r); return -12; }
         let access = r.prot & PROT_ACCESS != 0;
         let mut had_pte = false;
         if access {
@@ -3366,7 +3438,7 @@ impl AddressSpace {
         // munmap/exit, never looking at pins: convert it to per-page frames,
         // whose release goes through the reference counts.
         if let Some(r) = self.regions.iter_mut().flatten().find(|r| hva >= r.start && hva < r.end) {
-            r.make_lazy();
+            if !r.try_make_lazy() { return None; }
         }
         let phys = self.virt_to_phys(hva)? & !(PAGE_SIZE - 1);
         crate::pageref::pin(phys);
@@ -3539,7 +3611,12 @@ impl AddressSpace {
 static LAST_MAP_FAIL: AtomicUsize = AtomicUsize::new(0);
 
 /// Linux-style vm.max_map_count: most VMAs one address space may hold.
-pub const MAX_MAP_COUNT: usize = 65530;
+pub const DEFAULT_MAX_MAP_COUNT: usize = 65530;
+static MAP_COUNT_LIMIT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(DEFAULT_MAX_MAP_COUNT);
+/// Current `vm.max_map_count` (`/proc/sys/vm/max_map_count`, writable).
+#[inline]
+pub fn max_map_count() -> usize { MAP_COUNT_LIMIT.load(core::sync::atomic::Ordering::Relaxed) }
+pub fn set_max_map_count(v: usize) { MAP_COUNT_LIMIT.store(v, core::sync::atomic::Ordering::Relaxed); }
 const FAIL_NONE:        usize = 0;
 const FAIL_ZERO_SIZE:   usize = 1;
 const FAIL_VMA_OVERLAP: usize = 2;
@@ -3708,7 +3785,12 @@ impl VmaRegion {
         }
         if self.vmo == 0 || tail.is_empty() { return; }
         let need = old_pages + tail.len();
-        if self.lazy_pages.len() < need { self.lazy_pages.resize(need, 0); }
+        if !self.lazy_pages.try_prepare(old_pages, need) {
+            // Out of memory for the table: leave the new pages absent (they
+            // fault in later) and drop the caller's references.
+            for &phys in tail { crate::pageref::unref_or_free(phys, 0); }
+            return;
+        }
         let access = self.prot & PROT_ACCESS != 0;
         for (k, &phys) in tail.iter().enumerate() {
             let idx = old_pages + k;
@@ -3724,18 +3806,20 @@ impl VmaRegion {
 
     /// Convert an eager (one contiguous buddy block) VMA to the per-page
     /// lazy form in place, every page present. Not for device mappings.
-    fn make_lazy(&mut self) {
-        if self.lazy || self.file_cap == usize::MAX { return; }
+    fn try_make_lazy(&mut self) -> bool {
+        if self.lazy || self.file_cap == usize::MAX { return true; }
         let n = self.pages();
-        let mut v = Vec::with_capacity(n);
+        let mut pv = crate::pagevec::PageVec::new();
         if self.phys != 0 {
-            for i in 0..n { v.push(self.phys + i * PAGE_SIZE); }
+            // Allocate the whole table first: failing leaves the VMA eager.
+            if !pv.try_set_run(0, self.phys, n) { return false; }
             free_eager_tail(self.phys, n);
         }
         self.lazy = true;
+        self.lazy_count = if self.phys != 0 { n } else { 0 };
         self.phys = 0;
-        self.lazy_count = v.len();
-        self.lazy_pages = crate::pagevec::PageVec::from(v);
+        self.lazy_pages = pv;
+        true
     }
 
     /// Pages holding file data (the rest of a file VMA is BSS).
@@ -3756,6 +3840,22 @@ impl VmaRegion {
         self.lazy && self.cow && self.vmo != 0 && self.file_cap == 0
     }
 
+    /// May `fork` leave resident page `idx` (frame `phys`) out of the child, which then refaults it?
+    /// Only for a clean private page that is still the backing object's own frame: a tmpfs/VMO page
+    /// or a page-cache page, never a private copy (`written`), never DMA-pinned, and never a frame
+    /// the object/cache no longer co-owns (sharers <= 1: truncated away, so detached from the file).
+    /// The caller has checked: private, not WRITABLE, knob on.
+    ///
+    /// INVARIANT: any forced-write path into a private page (ptrace POKE, /proc/pid/mem,
+    /// process_vm_writev) must set `written` for it, or fork would skip a modified private page
+    /// and the child would refault the file's data instead of the parent's.
+    pub(crate) fn fork_skippable(&self, idx: usize, phys: usize) -> bool {
+        if !self.lazy || self.is_written(idx) { return false; }
+        let backed = if self.vmo != 0 { self.tracks_cow_vmo() }
+            else { self.tracks_written() && self.cache_pgoff(idx).is_some() };
+        backed && !crate::pageref::is_pinned(phys) && crate::pageref::sharers(phys) > 1
+    }
+
     pub fn is_written(&self, idx: usize) -> bool {
         self.written.get(idx / 64).map_or(false, |w| (w >> (idx % 64)) & 1 != 0)
     }
@@ -3763,14 +3863,29 @@ impl VmaRegion {
     /// Record that page `idx` was (`on`) or was not written. Only pages of
     /// the file extent of a tracking VMA are ever set, and only while
     /// present, so a popcount of `written` is the written-page total.
-    fn set_written(&mut self, idx: usize, on: bool) {
+    /// Grow `written` so that `set_written(idx, true)` cannot allocate.
+    /// Call before the state change it records; `false` = out of memory.
+    fn reserve_written(&mut self, idx: usize) -> bool {
+        if !self.written_applies(idx) { return true; }
+        let need = idx / 64 + 1;
+        if self.written.len() >= need { return true; }
+        if crate::failinj::fail(crate::failinj::WRITTEN) || self.written.try_reserve(need - self.written.len()).is_err() { return false; }
+        self.written.resize(need, 0);
+        true
+    }
+
+    fn written_applies(&self, idx: usize) -> bool {
+        if self.tracks_cow_vmo() {
+            // A private alias of a tmpfs object: `written` marks the
+            // pages the mapper CoW'd, which a truncate must leave alone.
+            idx < self.pages()
+        } else { self.tracks_written() && idx < self.file_pages() }
+    }
+
+    pub(crate) fn set_written(&mut self, idx: usize, on: bool) {
         if on {
-            if self.tracks_cow_vmo() {
-                // A private alias of a tmpfs object: `written` marks the
-                // pages the mapper CoW'd, which a truncate must leave alone.
-                if idx >= self.pages() { return; }
-            } else if !self.tracks_written() || idx >= self.file_pages() { return; }
-            if self.written.len() <= idx / 64 { self.written.resize(idx / 64 + 1, 0); }
+            if !self.written_applies(idx) { return; }
+            if self.written.len() <= idx / 64 && !self.reserve_written(idx) { return; }
             self.written[idx / 64] |= 1u64 << (idx % 64);
         } else if let Some(w) = self.written.get_mut(idx / 64) {
             *w &= !(1u64 << (idx % 64));
@@ -3807,9 +3922,8 @@ impl VmaRegion {
     fn install_cached(&mut self, root: usize, idx: usize, phys: usize, written: bool) -> bool {
         let t_ins = crate::lockprof::t0();
         let region_pages = self.pages();
-        if self.lazy_pages.len() < (idx + 1).min(region_pages) {
-            self.lazy_pages.resize((idx + 1).min(region_pages), 0);
-        }
+        if !self.lazy_pages.try_prepare(idx, (idx + 1).min(region_pages)) { return false; }
+        if written && !self.reserve_written(idx) { return false; }
         self.set_written(idx, written);
         let install = if written { self.flags } else {
             self.install_flags(idx, self.flags) & !PageFlags::WRITABLE

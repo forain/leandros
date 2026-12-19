@@ -1792,6 +1792,11 @@ def main():
     if os.path.exists(p):
         bin_files.append(("taskmaxtest", p, 0o100755))
 
+    # pidwraptest: kernel.pid_max wrap, pid/pgid/sid reuse safety, EAGAIN when full, set_tid.
+    p = f"userland/pidwraptest/target/{_musl_triple}/release/pidwraptest"
+    if os.path.exists(p):
+        bin_files.append(("pidwraptest", p, 0o100755))
+
     # oomtest: memory exhaustion (fork bomb, mmap hog, thread bomb) must not panic the kernel.
     p = f"userland/oomtest/target/{_musl_triple}/release/oomtest"
     if os.path.exists(p):

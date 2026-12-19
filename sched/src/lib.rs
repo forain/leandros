@@ -265,6 +265,9 @@ struct ExitRecord {
     /// Lane waitreap: not reportable yet (the dying task's kernel stack and
     /// Task are still being freed by its CPU); `release_exit_hold` clears it.
     hold: bool,
+    /// The process's start time: `/proc/<pid>` identity (`process_start_ns`) must not change when the task leaves the run queue,
+    /// or its synth directory is taken for a reused pid's and retired while the zombie is still there.
+    start_ns: u64,
 }
 
 /// A process's lifetime totals as its parent's `wait` collects them: CPU time
@@ -527,10 +530,10 @@ fn log_exit(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_tg
 fn log_exit_q(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_tgid: Pid, pgid: Pid,
             is_process: bool, consumed: bool, quiet: bool) {
     let acct = exit_acct(rq, pid, is_process);
-    let (exit_signal, sid) = rq.find_pid(pid).map_or((17, 0), |t| (t.exit_signal, t.sid));
+    let (exit_signal, sid, start_ns) = rq.find_pid(pid).map_or((17, 0, 0), |t| (t.exit_signal, t.sid, t.start_ns));
     // Linux do_notify_parent: only a SIGCHLD child is auto-reaped.
     let consumed = consumed || (is_process && exit_signal == 17 && parent_autoreaps(rq, parent_tgid));
-    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal, hold: false });
+    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal, hold: false, start_ns });
     // /proc visibility of an exited process (a zombie until waited for) follows this record: the name-resolution memo must see it.
     runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
     // A parent parked in wait4 on this child: every exit passes through here
@@ -1454,26 +1457,136 @@ fn alloc_kthread_pid() -> Pid {
         let mut g = NEXT_PID.lock();
         if *g == 1 && PID1_RESERVED.load(Ordering::Acquire) { *g = 2; }
     }
-    alloc_pid_inner(false)
+    alloc_pid_inner(false).unwrap_or(0)
 }
 
-pub fn alloc_pid() -> Pid { alloc_pid_inner(true) }
+pub fn alloc_pid() -> Pid { alloc_pid_inner(true).unwrap_or(0) }
 
-fn alloc_pid_inner(may_take_one: bool) -> Pid {
+/// Fork's allocator: None (EAGAIN) once every pid below `pid_max` is in use.
+pub fn try_alloc_pid() -> Option<Pid> { alloc_pid_inner(true) }
+
+/// Linux RESERVED_PIDS: a wrapped allocation restarts here.
+pub const RESERVED_PIDS: Pid = 300;
+/// Linux's default (and ceiling) `pid_max`.
+pub const PID_MAX: Pid = 4_194_304;
+static PID_MAX_RT: AtomicU32 = AtomicU32::new(PID_MAX);
+/// Runtime `kernel.pid_max` (exclusive upper bound of every pid).
+pub fn pid_max() -> Pid { PID_MAX_RT.load(Ordering::Relaxed) }
+/// Linux's lower bound: `max(RESERVED_PIDS + 1, 8 * cpus)`.
+pub fn pid_max_min() -> Pid { core::cmp::max(RESERVED_PIDS + 1, 8 * (active_cpu_count().max(1) as Pid)) }
+/// Write `kernel.pid_max`: EINVAL outside [`pid_max_min`, 4194304].
+pub fn set_pid_max(v: u64) -> Result<(), isize> {
+    if v < pid_max_min() as u64 || v > PID_MAX as u64 { return Err(-22); }
+    PID_MAX_RT.store(v as Pid, Ordering::Relaxed);
+    Ok(())
+}
+
+/// In-use bitmap, allocated at the first wrap only (before it pids are
+/// monotonic and nothing can collide). A bit is set for every pid, pgid, sid
+/// or zombie that exists when the map is rebuilt and for every pid handed out
+/// since; stale bits only make the allocator conservative until the next wrap
+/// rebuilds the map from the live state.
+struct PidMap { bits: alloc::vec::Vec<u64> }
+static PIDMAP: Mutex<PidMap> = Mutex::new(PidMap { bits: alloc::vec::Vec::new() });
+static PID_WRAPPED: AtomicBool = AtomicBool::new(false);
+/// The last few allocations: a pid is handed out before its task is enqueued,
+/// so a rebuild in that window must not see it as free.
+const PID_RECENT: usize = 32;
+static RECENT: [AtomicU32; PID_RECENT] = [const { AtomicU32::new(0) }; PID_RECENT];
+static RECENT_SEQ: AtomicU32 = AtomicU32::new(0);
+
+fn pidmap_set(m: &mut PidMap, pid: Pid) {
+    let w = (pid / 64) as usize;
+    if w < m.bits.len() { m.bits[w] |= 1u64 << (pid % 64); }
+}
+fn pidmap_test(m: &PidMap, pid: Pid) -> bool {
+    let w = (pid / 64) as usize;
+    w >= m.bits.len() || m.bits[w] >> (pid % 64) & 1 != 0
+}
+
+/// Rebuild the map from live tasks (pid, tgid, pgid, sid), unreaped zombies,
+/// pending set_tid claims and the recent allocations. Caller holds NEXT_PID
+/// and PID_SETS, in that order (the `reserve_pid` order).
+fn pidmap_rebuild(sets: &mut PidSets, max: Pid) {
+    let mut bits = alloc::vec::Vec::new();
+    let words = (max as usize + 63) / 64;
+    if bits.try_reserve_exact(words).is_err() { return; }
+    bits.resize(words, 0u64);
+    let mut m = PidMap { bits };
+    for p in 0..RESERVED_PIDS.min(max) { pidmap_set(&mut m, p); }
+    pidmap_set(&mut m, 0);
+    {
+        let rq = RUN_QUEUE.lock();
+        for i in rq.live_slots() {
+            if let Some(t) = rq.get(i) {
+                pidmap_set(&mut m, t.pid); pidmap_set(&mut m, t.tgid);
+                pidmap_set(&mut m, t.pgid); pidmap_set(&mut m, t.sid);
+            }
+        }
+        EXIT_LOG.lock().for_each_pending(|r| {
+            pidmap_set(&mut m, r.pid); pidmap_set(&mut m, r.pgid); pidmap_set(&mut m, r.sid);
+        });
+    }
+    // Claims ahead of the counter are live tasks (in the map now) or stale.
+    sets.ahead.clear();
+    PID_AHEAD.store(false, Ordering::Relaxed);
+    for &p in sets.inflight.iter() { pidmap_set(&mut m, p); }
+    for r in RECENT.iter() { pidmap_set(&mut m, r.load(Ordering::Relaxed)); }
+    *PIDMAP.lock() = m;
+}
+
+fn alloc_pid_inner(may_take_one: bool) -> Option<Pid> {
     let mut pid_guard = NEXT_PID.lock();
     // Pid 1 is /bin/init's: a kernel thread spawned before it (btusb, the boot
     // canary) must not take it (`alloc_kthread_pid`).
-    if may_take_one && PID1_RESERVED.swap(false, Ordering::AcqRel) && *pid_guard >= 2 { return 1; }
+    if may_take_one && PID1_RESERVED.swap(false, Ordering::AcqRel) && *pid_guard >= 2 { return Some(1); }
+    let max = pid_max();
+    let mut rebuilt = false;
     loop {
-        let pid = *pid_guard;
-        *pid_guard += 1;
-        // A pid clone3's set_tid chose ahead of the counter is skipped (pids
-        // are otherwise never reused, so nothing else checks).
+        let mut pid = *pid_guard;
+        if pid >= max || PID_WRAPPED.load(Ordering::Relaxed) && pid < RESERVED_PIDS {
+            // Wrap: restart at RESERVED_PIDS over a freshly built map. A second
+            // wrap inside one call means the whole range is in use.
+            if rebuilt { return None; }
+            let mut sets = PID_SETS.lock();
+            pidmap_rebuild(&mut sets, max);
+            drop(sets);
+            PID_WRAPPED.store(true, Ordering::Relaxed);
+            rebuilt = true;
+            pid = RESERVED_PIDS;
+            *pid_guard = pid;
+        }
+        *pid_guard = pid + 1;
+        if PID_WRAPPED.load(Ordering::Relaxed) {
+            let mut m = PIDMAP.lock();
+            if m.bits.is_empty() { return None; }
+            if (pid / 64) as usize >= m.bits.len() {
+                // pid_max was raised after the map was built: rebuild at its size.
+                drop(m);
+                if rebuilt { return None; }
+                let mut sets = PID_SETS.lock();
+                pidmap_rebuild(&mut sets, max);
+                drop(sets);
+                rebuilt = true;
+                *pid_guard = pid;
+                continue;
+            }
+            if pidmap_test(&m, pid) {
+                // Skip a full word of in-use pids at once.
+                let w = (pid / 64) as usize;
+                if m.bits[w] == !0u64 { *pid_guard = (w as Pid + 1) * 64; }
+                continue;
+            }
+            pidmap_set(&mut m, pid);
+        }
+        // A pid clone3's set_tid chose ahead of the counter is skipped.
         if PID_AHEAD.load(Ordering::Relaxed) && PID_SETS.lock().ahead.remove(&pid) {
             PID_AHEAD.store(!PID_SETS.lock().ahead.is_empty(), Ordering::Relaxed);
             continue;
         }
-        return pid;
+        let n = RECENT_SEQ.fetch_add(1, Ordering::Relaxed) as usize % PID_RECENT;
+        RECENT[n].store(pid, Ordering::Relaxed);
+        return Some(pid);
     }
 }
 
@@ -1487,15 +1600,13 @@ struct PidSets {
 static PID_SETS: Mutex<PidSets> = Mutex::new(PidSets {
     ahead: alloc::collections::BTreeSet::new(), inflight: alloc::vec::Vec::new() });
 static PID_AHEAD: AtomicBool = AtomicBool::new(false);
-/// Linux's default `pid_max` (what /proc/sys/kernel/pid_max reports).
-pub const PID_MAX: Pid = 4_194_304;
 
 /// clone3 `set_tid`: claim `want` as the next child's pid. EINVAL outside
 /// 1..=PID_MAX, EEXIST when a live task, process group, session or unreaped
 /// zombie uses it (Linux: the pid number is still allocated). The caller
 /// must `release_reserved_pid` once the child is enqueued or the clone failed.
 pub fn reserve_pid(want: Pid) -> Result<(), isize> {
-    if want == 0 || want > PID_MAX { return Err(-22); }
+    if want == 0 || want >= pid_max() { return Err(-22); }
     let next = NEXT_PID.lock();
     let mut sets = PID_SETS.lock();
     if sets.inflight.contains(&want) || sets.ahead.contains(&want) { return Err(-17); }
@@ -1510,7 +1621,9 @@ pub fn reserve_pid(want: Pid) -> Result<(), isize> {
         EXIT_LOG.lock().for_each_pending(|rec| if rec.pid == want { zombie = true; });
         if zombie { return Err(-17); }
     }
-    if want >= *next {
+    let wrapped = PID_WRAPPED.load(Ordering::Relaxed);
+    if wrapped { let mut m = PIDMAP.lock(); pidmap_set(&mut m, want); }
+    if want >= *next && !wrapped {
         sets.ahead.insert(want);
         PID_AHEAD.store(true, Ordering::Relaxed);
     }
@@ -6415,7 +6528,13 @@ pub fn process_cpu_ns(tgid: Pid) -> u64 {
 /// thread-group leader's `start_ns` (Linux `task->group_leader->start_time`).
 /// None when no task of that pid exists.
 pub fn process_start_ns(tgid: Pid) -> Option<u64> {
-    RUN_QUEUE.lock().find_pid(tgid).map(|t| t.start_ns)
+    let rq = RUN_QUEUE.lock();
+    if let Some(t) = rq.find_pid(tgid) { return Some(t.start_ns); }
+    drop(rq);
+    // An exited, unreaped process (a zombie) keeps the identity it had.
+    let mut hit = None;
+    EXIT_LOG.lock().any_pending(|e| { if e.pid == tgid && e.is_process && !e.consumed && e.start_ns != 0 { hit = Some(e.start_ns); true } else { false } });
+    hit
 }
 
 /// The calling task's blocked-signal mask.
@@ -7787,7 +7906,15 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             // No frame for a user page: OOM policy (sched/src/oom.rs), then retry
             // the access. Nothing left to kill: pid 1 waits for memory to come
             // back; anyone else dies of the fault, as before.
-            if oom::on_fault_oom() { return true; }
+            // A failed kernel-heap allocation (a multi-page PageVec directory or
+            // written bitmap: one buddy block of order > 0) is also Fault::Oom,
+            // but frames are not short, so the OOM policy says "retry" at once and
+            // the same fault would come back forever. Bound that: the same task at
+            // the same page failing again with frames available is retried a few
+            // times, then fails like an OOM with nothing to kill.
+            if !mm::buddy::below_reserve(64) {
+                if oom_heap_retry(pid, addr) { yield_now("oom: heap retry"); return true; }
+            } else if oom::on_fault_oom() { return true; }
             if current_tgid() == 1 { yield_now("oom: init waits"); return true; }
             if !quiet { report_segv(pid, addr, is_write); }
             false
@@ -7802,6 +7929,26 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             false
         }
     }
+}
+
+/// Per-CPU streak of Fault::Oom with frames available: (tid, page, count, last ns).
+static OOM_HEAP_STREAK: [[core::sync::atomic::AtomicU64; 4]; MAX_CPUS] =
+    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 4] }; MAX_CPUS];
+/// Retries of one (task, page) heap-OOM fault before it fails.
+const OOM_HEAP_RETRIES: u64 = 16;
+
+/// May the heap-OOM fault of `pid` at `addr` be retried? False after
+/// [`OOM_HEAP_RETRIES`] consecutive ones (within 1 s of each other) on this CPU.
+fn oom_heap_retry(pid: Pid, addr: usize) -> bool {
+    let s = &OOM_HEAP_STREAK[unsafe { cpu_id() } % MAX_CPUS];
+    let now = unsafe { arch_monotonic_ns() };
+    let (tid, page) = (pid as u64, (addr & !0xfff) as u64);
+    let same = s[0].load(Ordering::Relaxed) == tid && s[1].load(Ordering::Relaxed) == page
+        && now.saturating_sub(s[3].load(Ordering::Relaxed)) < 1_000_000_000;
+    let n = if same { s[2].load(Ordering::Relaxed) + 1 } else { 1 };
+    s[0].store(tid, Ordering::Relaxed); s[1].store(page, Ordering::Relaxed);
+    s[2].store(n, Ordering::Relaxed); s[3].store(now, Ordering::Relaxed);
+    n <= OOM_HEAP_RETRIES
 }
 
 /// The faulting PC, recorded by the arch fault handler just before it calls

@@ -244,6 +244,36 @@ static void bignop(void) {
 static void bignop(void) {}
 #endif
 
+// fork + exit + wait with a parent holding a 32 MiB read-only private file mapping, every page resident
+// (fork must not copy clean file pages one by one).
+static void b_forkmap(double d) {
+    const size_t len = 32u << 20;
+    char path[64]; snprintf(path, sizeof path, "/tmp/ec2bench-forkmap.%d", (int)getpid());
+    // f2fs /root on LeandrOS: a demand-paged page-cache mapping (a small tmpfs private map is an eager copy).
+    snprintf(path, sizeof path, "/root/ec2bench-forkmap.%d", (int)getpid());
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) { snprintf(path, sizeof path, "/tmp/ec2bench-forkmap.%d", (int)getpid()); fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600); }
+    if (fd < 0 || ftruncate(fd, (off_t)len) != 0) { emit("fork_filemap_wait", "\"error\":\"file setup failed\""); return; }
+    static char buf[1 << 16]; memset(buf, 0x5a, sizeof buf);
+    for (size_t o = 0; o < len; o += sizeof buf) if (pwrite(fd, buf, sizeof buf, (off_t)o) < 0) break;
+    unlink(path);
+    volatile char *m = mmap(0, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED) { emit("fork_filemap_wait", "\"error\":\"mmap failed\""); close(fd); return; }
+    unsigned sum = 0;
+    for (size_t o = 0; o < len; o += 4096) sum += m[o];
+    uint64_t t0 = now_ns(), n = 0;
+    while (now_ns() - t0 < (uint64_t)(d * 1e9)) {
+        pid_t p = fork();
+        if (p == 0) _exit(0);
+        if (p < 0) { emit("fork_filemap_wait", "\"error\":\"fork failed\""); break; }
+        int st;
+        waitpid(p, &st, 0);
+        n++;
+    }
+    if (n) emit("fork_filemap_wait", "\"us_per_op\":%.1f,\"sum\":%u", (double)(now_ns() - t0) / (double)n / 1000.0, sum);
+    munmap((void *)m, len); close(fd);
+}
+
 static void b_mmap(double d) {
     double ns;
     LOOP(d, ns, { void *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); munmap(p, 4096); });
@@ -1111,7 +1141,7 @@ int main(int argc, char **argv) {
     else if (IS("ctxsw_unpinned")) ctxsw(dur_arg(argc > 2 ? argv[2] : 0), 0);
     else if (IS("ctxsw_pinned")) ctxsw(dur_arg(argc > 2 ? argv[2] : 0), 1);
     else if (IS("futex")) b_futex(dur_arg(argc > 2 ? argv[2] : 0));
-    else if (IS("fork")) { b_fork(dur_arg(argc > 2 ? argv[2] : 0), 0); b_fork(dur_arg(argc > 2 ? argv[2] : 0), 1); }
+    else if (IS("fork")) { b_fork(dur_arg(argc > 2 ? argv[2] : 0), 0); b_fork(dur_arg(argc > 2 ? argv[2] : 0), 1); b_forkmap(dur_arg(argc > 2 ? argv[2] : 0)); }
     else if (IS("mmap")) b_mmap(dur_arg(argc > 2 ? argv[2] : 0));
     else if (IS("mmapmt")) b_mmapmt(dur_arg(argc > 2 ? argv[2] : 0), argc > 3 ? atoi(argv[3]) : 0);
     else if (IS("fault")) b_fault();

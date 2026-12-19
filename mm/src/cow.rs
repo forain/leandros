@@ -46,6 +46,12 @@ pub static LAST_COPIED_PAGES: core::sync::atomic::AtomicUsize = core::sync::atom
 /// eager-copy fork duplicated up front.
 pub static LAST_PRIVATE_RW_PAGES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// `mm.forkskip=0|1` (default 1): fork leaves out the pages of a clean private
+/// file/VMO mapping that are still the backing object's own frames; the child
+/// refaults them from the page cache / object (see `VmaRegion::fork_skippable`).
+static FORKSKIP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+pub fn set_forkskip(on: bool) { FORKSKIP.store(on, core::sync::atomic::Ordering::Relaxed); }
+
 /// Clone `src` into a fresh `AddressSpace` rooted at `new_page_table_root`.
 ///
 /// Takes `src` by mutable reference: sharing a page copy-on-write requires
@@ -74,7 +80,7 @@ pub struct CloneCursor {
 pub enum CloneErr { Shape, Oom }
 
 pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> Option<CloneCursor> {
-    let mut dst = AddressSpace::new(new_page_table_root);
+    let mut dst = AddressSpace::new_empty(new_page_table_root);
     dst.heap_start = src.heap_start;
     dst.heap_end   = src.heap_end;
     dst.stack_top  = src.stack_top;
@@ -83,7 +89,6 @@ pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> Option<
     // 1 MiB table, copied into every child), and `AddressSpace::new` starts at
     // 128 slots of 320 bytes (40 KiB) that a typical child never fills.
     let used = src.regions.iter().rposition(|r| r.is_some()).map_or(0, |i| i + 1);
-    dst.regions = alloc::vec::Vec::new();
     // Fallible: with a huge table (vm.max_map_count) this is one big contiguous
     // block; fork fails with ENOMEM rather than panicking.
     dst.regions.try_reserve_exact(used).ok()?;
@@ -309,13 +314,18 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             // promote individual pages independently of the other. An eager
             // region is processed whole (bounded by MAP_MAX_BYTES).
             let n_pages = (region.end - region.start) / PAGE_SIZE;
+            let pinned_before = c.copied_pinned;
             let mut dst_lazy_pages = crate::pagevec::PageVec::new();
             let mut dst_lazy_count = 0usize;
-            dst_lazy_pages.resize(n_pages, 0);
             // The parent keeps the original frame of every page; the child's copy of a
             // DMA-pinned page differs from it, so the two vectors can no longer be one.
             let mut src_lazy_pages = crate::pagevec::PageVec::new();
-            src_lazy_pages.resize(n_pages, 0);
+            // Every allocation of this block happens here, before the parent
+            // or the frames are touched: out of memory fails the fork.
+            let dst_written = match try_clone_words(&region.written) { Some(w) => w, None => return Err(CloneErr::Oom) };
+            if !dst_lazy_pages.try_prepare(0, n_pages) || !src_lazy_pages.try_prepare(0, n_pages) {
+                return Err(CloneErr::Oom);
+            }
             for i in 0..n_pages {
                 let phys = region.phys + i * PAGE_SIZE;
                 src_lazy_pages[i] = phys;
@@ -368,14 +378,24 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 prot: region.prot, map_flags: region.map_flags,
                 file_cap: region.file_cap, file_off: region.file_off,
                 file_len: region.file_len, cow: !is_shared,
-                written: region.written.clone(),
+                written: dst_written,
                 shm: region.shm.clone(), shm_pgoff: region.shm_pgoff, vmo: region.vmo, fa: region.fa,
             });
+            if c.copied_pinned != pinned_before {
+                // A DMA-pinned page's child copy is no longer the backing object's frame.
+                if let Some(d) = dst_slot.as_mut() {
+                    for i in 0..n_pages { if d.lazy_pages[i] != region.lazy_pages[i] { d.set_written(i, true); } }
+                }
+            }
             spent += n_pages;
         } else {
             // Already per-page tracked (ordinary lazy mmap/heap, or a region
             // that went through this same conversion in an earlier fork).
             if !c.started {
+                // Allocate first: a failure must not leave retains behind.
+                let mut dst_lazy_pages = crate::pagevec::PageVec::new();
+                if !dst_lazy_pages.try_resize(region.lazy_pages.len()) { return Err(CloneErr::Oom); }
+                let dst_written = match try_clone_words(&region.written) { Some(w) => w, None => return Err(CloneErr::Oom) };
                 // Per-region bookkeeping, once. The child VMA holds its own
                 // reference to any backing file: pages still absent after the
                 // fork are demand-read by whichever side touches them first,
@@ -385,8 +405,6 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 }
                 crate::vmm::vmo_retain(region.vmo);
                 if !is_shared { region.cow = true; }
-                let mut dst_lazy_pages = crate::pagevec::PageVec::new();
-                dst_lazy_pages.resize(region.lazy_pages.len(), 0);
                 *dst_slot = Some(VmaRegion {
                     start:      region.start,
                     end:        region.end,
@@ -401,7 +419,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                     file_off:   region.file_off,
                     file_len:   region.file_len,
                     cow:        !is_shared,
-                    written:    region.written.clone(),
+                    written:    dst_written,
                     // Shared anonymous memory: the child names the same object, so
                     // a page either side first touches after the fork is still one
                     // page (see `crate::shmem`).
@@ -413,8 +431,16 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 c.started = true;
             }
             let dst_region = dst_slot.as_mut().unwrap();
+            // Read-only private file/VMO mapping: its clean pages are the backing's own and the
+            // child refaults them, so they are neither counted, mapped nor downgraded.
+            let skip_clean = !is_shared && !region.flags.contains(PageFlags::WRITABLE)
+                && FORKSKIP.load(core::sync::atomic::Ordering::Relaxed);
             for (i, phys) in region.lazy_pages.present_from(c.page) {
                 if spent >= budget_pages { c.page = i; return Ok(false); }
+                if skip_clean && region.fork_skippable(i, phys) { continue; }
+                // The child's table slot first (its chunk may need memory):
+                // nothing is referenced or copied yet when this fails.
+                if !dst_region.lazy_pages.try_prepare(i, i + 1) { return Err(CloneErr::Oom); }
                 if !is_shared {
                     // DMA-pinned private page: the parent keeps the frame and
                     // its mapping untouched; the child gets an eager copy.
@@ -425,6 +451,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                     if let Some(cp) = pinned_copy {
                         dst_region.lazy_pages[i] = cp;
                         dst_region.lazy_count += 1;
+                        dst_region.set_written(i, true);
                         spent += 1;
                         c.copied_pinned += 1;
                                                 if !no_access { unsafe {
@@ -457,4 +484,13 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
         if spent >= budget_pages && c.region < src.regions.len() { return Ok(false); }
     }
     Ok(true)
+}
+
+/// `Vec::clone` for the written bitmap without the infallible allocation.
+fn try_clone_words(v: &Vec<u64>) -> Option<Vec<u64>> {
+    let mut out = Vec::new();
+    if !v.is_empty() && crate::failinj::fail(crate::failinj::FORK) { return None; }
+    out.try_reserve_exact(v.len()).ok()?;
+    out.extend_from_slice(v);
+    Some(out)
 }
