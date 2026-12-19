@@ -223,7 +223,7 @@ static REAPER_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 
 /// Ask for a deferred `reap_detached` from a context that must not sleep.
 pub(crate) fn kick_reap() {
-    if DETACHED_N.load(Ordering::Relaxed) != 0 {
+    if DETACHED_N.load(Ordering::Relaxed) != 0 || kmod_fs::adapter::deferred_pending() != 0 {
         REAP_PENDING.store(true, Ordering::Release);
         REAP_WQ.wake_one();
     }
@@ -240,11 +240,12 @@ fn reaper() -> ! {
             let f = unsafe { arch_interrupt_save() };
             reap_detached();
             unsafe { arch_interrupt_restore(f) };
+            kmod_fs::adapter::reap_deferred();
         }
     }
 }
 
-fn start_reaper() {
+pub(crate) fn start_reaper() {
     if REAPER_STARTED.swap(true, Ordering::AcqRel) { return; }
     fscore::serve::set_release_hook(kick_reap);
     if sched::spawn(reaper, 0).map(|p| sched::set_comm(p, b"serve-reap")).is_none() {
@@ -526,11 +527,13 @@ pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
         vfs::set_mount_noexec(target.trim_end_matches('/'), false);
         if target != "/" { vfs::inotify_unmounted(target.as_bytes()); }
         reap_detached(); // the last file may have closed in the meantime
+        kmod_fs::adapter::reap_deferred();
         return Some(0);
     }
     if serve_unmount(target) {
         vfs::set_mount_noexec(target.trim_end_matches('/'), false);
         if target != "/" { vfs::inotify_unmounted(target.as_bytes()); }
+        kmod_fs::adapter::reap_deferred(); // a module callback may have held the last reference (U7)
         Some(0)
     } else { None }
 }
