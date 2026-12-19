@@ -41,6 +41,13 @@ fn root_owned(n: &[u8]) -> bool { n == b"self" || n == b"thread-self" || n == b"
 /// `/proc/<pid>/{status,stat,statm,comm}`: the files of a process directory that live on the synth tree; the rest of the
 /// directory (fd, maps, task, ...) is still answered by the VFS intercepts. `vname` is the pid as the reader's pid namespace
 /// names it; every callback resolves it again for the caller, so one node serves every namespace.
+/// A pid / tid name (at most 10 ASCII digits) held inline: the per-open closures of a file spec own it without allocating.
+#[derive(Clone, Copy)]
+struct Nm { b: [u8; 10], n: u8 }
+impl Nm {
+    fn new(s: &[u8]) -> Option<Nm> { if s.len() > 10 { return None; } let mut b = [0u8; 10]; b[..s.len()].copy_from_slice(s); Some(Nm { b, n: s.len() as u8 }) }
+    fn s(&self) -> &[u8] { &self.b[..self.n as usize] }
+}
 struct PidProv { vname: alloc::vec::Vec<u8>, tname: Option<alloc::vec::Vec<u8>> }
 fn pid_dir_spec(vname: &[u8]) -> Spec {
     // Owner and start token are only needed once the directories themselves are claimed (`vfs_server::pid_dirs_on_synth()`): their
@@ -105,30 +112,39 @@ impl fscore::synth::DirProvider for PidProv {
         }
         let file: &'static [u8] = *vfs_server::PROC_PID_SYNTH_FILES.iter().find(|f| **f == name)?;
         let tn = self.tname.as_deref();
-        if !vfs_server::proc_family_live(&self.vname, tn) { return None; }
-        let (v, t) = (self.vname.clone(), self.tname.clone());
+        // One task resolution serves the liveness check and the owner; names are captured inline (no per-open String clones).
+        let tid = vfs_server::proc_family_tid(&self.vname, tn)?;
+        let (ou, og) = vfs_server::proc_tid_owner(tid);
+        let v = Nm::new(&self.vname)?;
+        let t = match tn { Some(n) => Some(Nm::new(n)?), None => None };
+        if file == b"mountinfo" || file == b"mounts" {
+            // The target's mount namespace is captured at open (token); reads format that namespace.
+            let info = file == b"mountinfo";
+            let show: ShowTok = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| { vfs_server::proc_mnt_show(info, tok, o); });
+            let gate: Gate = Arc::new(move |a, _cx: &fscore::types::Cx| match a {
+                fscore::types::Access::Open(_) => vfs_server::proc_mnt_open(v.s(), t.as_ref().map(Nm::s)).map_err(errno),
+                _ => Ok(0),
+            });
+            return Some(Spec::attr_tok(show).gated(gate).with_mode(0o444).owned(ou, og));
+        }
         if vfs_server::PROC_PID_GATED_FILES.contains(&file) {
             // environ, maps, smaps, smaps_rollup: `ptrace_may_access(READ_FSCREDS)` decided once at open; the handle keeps the
             // token (the target's address space) for every read.
             let show: ShowTok = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| { vfs_server::proc_gated_show(file, tok, o); });
             let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
-                fscore::types::Access::Open(_) => vfs_server::proc_gated_open(&v, t.as_deref(), cx.pid).map_err(errno),
+                fscore::types::Access::Open(_) => vfs_server::proc_gated_open(v.s(), t.as_ref().map(Nm::s), cx.pid).map_err(errno),
                 _ => Ok(0),
             });
-            let (u, g) = vfs_server::proc_pid_owner(&self.vname, tn);
-            return Some(Spec::attr_tok(show).gated(gate).with_mode(if file == b"environ" { 0o400 } else { 0o444 }).owned(u, g));
+            return Some(Spec::attr_tok(show).gated(gate).with_mode(if file == b"environ" { 0o400 } else { 0o444 }).owned(ou, og));
         }
-        let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx| { vfs_server::proc_pid_show(file, &v, t.as_deref(), o); });
-        let (u, g) = vfs_server::proc_pid_owner(&self.vname, tn);
+        let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_pid_show(file, v.s(), t.as_ref().map(Nm::s), cx.pid, o); });
         let mut sp = if file == b"comm" {
-            let (v, t) = (self.vname.clone(), self.tname.clone());
-            let store: fscore::synth::Store = Arc::new(move |d: &[u8], cx: &fscore::types::Cx| vfs_server::proc_comm_store(&v, t.as_deref(), d, cx.pid).map_err(errno));
+            let store: fscore::synth::Store = Arc::new(move |d: &[u8], cx: &fscore::types::Cx| vfs_server::proc_comm_store(v.s(), t.as_ref().map(Nm::s), d, cx.pid).map_err(errno));
             let mut sp = Spec::attr_cx_rw(show, store);
-            if let Some(tn) = self.tname.clone() {
+            if let Some(tn) = t {
                 // Thread comm: same-thread-group callers bypass DAC (Linux `proc_tid_comm_permission`); the gate decides write opens.
-                let v = self.vname.clone();
                 let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
-                    fscore::types::Access::Open(fl) if fl & 3 != 0 => vfs_server::proc_comm_open_gate(&v, &tn, cx.pid).map(|_| 0).map_err(errno),
+                    fscore::types::Access::Open(fl) if fl & 3 != 0 => vfs_server::proc_comm_open_gate(v.s(), tn.s(), cx.pid).map(|_| 0).map_err(errno),
                     _ => Ok(0),
                 });
                 sp = sp.gated(gate).gate_decides_write();
@@ -136,7 +152,8 @@ impl fscore::synth::DirProvider for PidProv {
             sp
         } else { Spec::attr_cx(show) };
         if let fscore::synth::Kind::AttrCx { size, .. } = &mut sp.kind { *size = 0; }
-        Some(sp.owned(u, g))
+        if file == b"syscall" { sp.mode = 0o400; }
+        Some(sp.owned(ou, og))
     }
     fn entry(&self, idx: usize) -> Option<(alloc::vec::Vec<u8>, Spec)> {
         let (n, dt, mode) = vfs_server::proc_pid_entry(idx, self.tname.is_none())?;
@@ -147,6 +164,10 @@ impl fscore::synth::DirProvider for PidProv {
     }
     fn listing_key(&self) -> Option<u64> { Some(sched::task_gen() << 20) }
     fn fresh(&self, name: &[u8], _tok: u64, uid: u32, gid: u32) -> Option<bool> {
+        // A synthesized file: still the same task and the owner a fresh lookup would give (the dump owner changes with setuid / exec).
+        if let Some(_) = vfs_server::PROC_PID_SYNTH_FILES.iter().find(|f| **f == name) {
+            return Some(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref()).map_or(false, |t| sched::cred::proc_fresh(t, 0, uid, gid)));
+        }
         // The `task` directory of a process directory (the only directory child; token 0).
         if name != b"task" || self.tname.is_some() { return None; }
         Some(vfs_server::proc_family_fresh(&self.vname, None, 0, uid, gid))

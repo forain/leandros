@@ -3037,8 +3037,10 @@ fn proc_root_legacy_at(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'st
     None
 }
 
-/// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry).
-pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup"];
+/// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry). `cmdline` stays on the legacy
+/// path (the synth open/read overhead made it slower than the old one).
+pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup",
+    b"limits", b"cgroup", b"mountinfo", b"mounts", b"wchan", b"syscall"];
 /// Of those, the ones behind an open-time `proc_ptrace_gate` (token = the target's address space).
 pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup"];
 fn proc_moved_file(f: &[u8]) -> bool { PROC_PID_SYNTH_FILES.contains(&f) }
@@ -3172,8 +3174,26 @@ pub fn proc_family_fresh(vname: &[u8], tname: Option<&[u8]>, tok: u64, uid: u32,
 pub fn proc_family_live(vname: &[u8], tname: Option<&[u8]>) -> bool { proc_family_tid(vname, tname).is_some() }
 
 /// Text of `/proc/<vname>[/task/<tname>]/<file>` (a [`PROC_PID_SYNTH_FILES`] name) appended to `out`; empty when the task is gone.
-pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, out: &mut alloc::vec::Vec<u8>) {
+pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, reader: u32, out: &mut alloc::vec::Vec<u8>) {
     let Some(tpid) = proc_family_tid(vname, tname) else { return };
+    match file {
+        // Same generator as the legacy arm (`gen_proc_args`).
+        b"cmdline" => { proc_args_text(tpid, false, out); return; }
+        b"limits" => { proc_limits_text(tpid, out); return; }
+        // Paths relative to the READER's cgroup namespace root (Linux proc_cgroup_show).
+        b"cgroup" => { out.extend_from_slice(&cgroupfs::proc_cgroup(tpid, reader)); return; }
+        // Linux proc_pid_wchan: "0" unless ptrace_may_access(READ_FSCREDS), checked at show.
+        b"wchan" => {
+            let t = if sched::cred::ptrace_read_check(reader, tpid) == 0 { sched::proc_wchan(tpid).unwrap_or("0") } else { "0" };
+            out.extend_from_slice(t.as_bytes()); return;
+        }
+        // Linux proc_pid_syscall (lock_trace): the access check is at show.
+        b"syscall" => {
+            if sched::cred::ptrace_attach_fscreds_check(reader, tpid) == 0 { if let Some(t) = sched::proc_syscall(tpid) { out.extend_from_slice(t.as_bytes()); } }
+            return;
+        }
+        _ => {}
+    }
     // The path only selects the file inside the generator: built on the stack (a pid is at most 9 digits).
     let mut path = [0u8; 80];
     let mut l = 0;
@@ -3183,6 +3203,53 @@ pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, out: &mut 
     }
     let mut buf = [0u8; TMP_BUF_SIZE];
     if let Some(n) = gen_proc_self_content(tpid, &path[..l], &mut buf) { out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]); }
+}
+
+/// Linux `/proc/<pid>/limits` text of `pid`'s thread group.
+fn proc_limits_text(pid: u32, out: &mut alloc::vec::Vec<u8>) {
+    use core::fmt::Write;
+    const ROWS: [(&str, &str); 16] = [("Max cpu time", "seconds"), ("Max file size", "bytes"), ("Max data size", "bytes"), ("Max stack size", "bytes"),
+        ("Max core file size", "bytes"), ("Max resident set", "bytes"), ("Max processes", "processes"), ("Max open files", "files"),
+        ("Max locked memory", "bytes"), ("Max address space", "bytes"), ("Max file locks", "locks"), ("Max pending signals", "signals"),
+        ("Max msgqueue size", "bytes"), ("Max nice priority", ""), ("Max realtime priority", ""), ("Max realtime timeout", "us")];
+    let Some(l) = sched::cred::rlimits_of(pid) else { return };
+    let mut s = alloc::string::String::new();
+    let _ = writeln!(s, "{:<25} {:<20} {:<20} {:<10}", "Limit", "Soft Limit", "Hard Limit", "Units");
+    for (i, (n, u)) in ROWS.iter().enumerate() {
+        let _ = write!(s, "{:<25} ", n);
+        for k in 0..2 {
+            let v = l[i][k];
+            let _ = if v == u64::MAX { write!(s, "{:<20} ", "unlimited") } else { write!(s, "{:<20} ", v) };
+        }
+        let _ = writeln!(s, "{:<10}", u);
+    }
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// Open-time capture for `mountinfo` / `mounts` of `/proc/<vname>[/task/<tname>]`: the target's mount namespace and its slot
+/// generation (`1 | ns << 16 | gen << 32`, never 0). No permission gate (Linux `mounts_open_common` has none beyond the task existing).
+pub fn proc_mnt_open(vname: &[u8], tname: Option<&[u8]>) -> Result<u64, i32> {
+    let t = proc_family_tid(vname, tname).ok_or(-2)?;
+    let ns = sched::ns::mntns_of(t);
+    let gen = if ns != 0 { sched::ns::mntns_gen(ns) } else { 0 };
+    Ok(1 | (ns as u64) << 16 | (gen as u64) << 32)
+}
+
+/// Text of `mountinfo` (`info`) or `mounts` for the token of [`proc_mnt_open`]. A namespace that died since the open (slot
+/// generation moved, possibly reused by another container's) reads empty, never the host's or another namespace's table.
+pub fn proc_mnt_show(info: bool, tok: u64, out: &mut alloc::vec::Vec<u8>) {
+    let ns = ((tok >> 16) & 0xffff) as sched::ns::NsId;
+    if ns != 0 {
+        if sched::ns::mntns_gen(ns) != (tok >> 32) as u32 { return; }
+        // A mount namespace's table is not bounded by the 2 KiB scratch buffer.
+        if let Some(v) = mnt::render_tree(ns, info) {
+            if sched::ns::mntns_gen(ns) == (tok >> 32) as u32 { out.extend_from_slice(&v); }
+        }
+        return;
+    }
+    let mut buf = [0u8; TMP_BUF_SIZE];
+    let n = gen_mount_view(0, info, &mut buf);
+    out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]);
 }
 
 /// Open-time gate of a [`PROC_PID_GATED_FILES`] file of `/proc/<vname>[/task/<tname>]` for `caller`: the token of
@@ -3206,6 +3273,7 @@ pub fn proc_gated_show(file: &[u8], tok: u64, out: &mut alloc::vec::Vec<u8>) {
 }
 
 /// Owner a stat of a file of `/proc/<vname>[/task/<tname>]` reports (the task's dump owner).
+pub fn proc_tid_owner(tid: u32) -> (u32, u32) { sched::cred::proc_dump_owner(tid) }
 pub fn proc_pid_owner(vname: &[u8], tname: Option<&[u8]>) -> (u32, u32) {
     proc_family_tid(vname, tname).map_or((0, 0), sched::cred::proc_dump_owner)
 }
@@ -3245,10 +3313,11 @@ fn proc_root_on_synth(dir: &[u8]) -> bool { dir == b"/proc" && PROC_SYNTH_ON.loa
 /// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
 /// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
 #[derive(Clone, Copy)]
-enum SysK { Net(usize), NsLim(usize), Inot(usize), DropCaches, Duid, CdevSelf }
+enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), DropCaches, Duid, CdevSelf }
 fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
     match path {
         b"/proc/sys/vm/drop_caches" => return Some(SysK::DropCaches),
+        b"/proc/sys/kernel/pid_max" => return Some(SysK::PidMax),
         b"/proc/sys/net/ipv6/dhcp6_duid" => return Some(SysK::Duid),
         b"/proc/sys/kernel/cdev_selftest" if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) => return Some(SysK::CdevSelf),
         _ => {}
@@ -3261,6 +3330,7 @@ fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
 pub fn proc_sys_files() -> alloc::vec::Vec<alloc::string::String> {
     let mut v = alloc::vec::Vec::new();
     v.push(alloc::string::String::from("sys/vm/drop_caches"));
+    v.push(alloc::string::String::from("sys/kernel/pid_max"));
     v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
     if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) { v.push(alloc::string::String::from("sys/kernel/cdev_selftest")); }
     for c in 1..sched::ns::LIMIT_N { v.push(alloc::format!("sys/user/{}", core::str::from_utf8(sched::ns::LIMIT_NAMES[c]).unwrap_or(""))); }
@@ -3289,6 +3359,7 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
         SysK::Net(k) => { let mut b = [0u8; 32]; let l = sched::ns::netctl_text(sched::ns::netns_of(pid), k, &mut b); out.extend_from_slice(&b[..l]); }
         SysK::NsLim(c) => { let l = oom_text(sched::ns::limit_in(sched::ns::userns_of(pid), c) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
+        SysK::PidMax => { let l = oom_text(sched::pid_max() as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
         SysK::CdevSelf => out.extend_from_slice(b"+<path> <minor> | -<minor>\n"),
         SysK::Duid => {
@@ -3344,6 +3415,9 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
         SysK::Inot(k) => {
             let v = num(trim_nl(&data[..count.min(15)]))? as usize;
             inotify::limit_set(k, v).map(|_| count)
+        }
+        SysK::PidMax => {
+            sched::set_pid_max(num(trim_nl(&data[..count.min(15)]))?).map(|_| count).map_err(|e| e as i32)
         }
         SysK::DropCaches => {
             let t = trim_nl(&data[..count.min(15)]);
@@ -5295,10 +5369,8 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/kernel/domainname", data: b"(none)\n" },
     RamEntry { path: b"/proc/sys/kernel/ostype",     data: b"Linux\n" },
     RamEntry { path: b"/proc/sys/kernel/osrelease",  data: b"6.0.0-leandros\n" },
-    // pids are never reused here (a monotonic u32), so pid_max reports
-    // Linux's ceiling; threads-max is the task table (`runqueue::MAX_TASKS`,
-    // asserted below).
-    RamEntry { path: b"/proc/sys/kernel/pid_max",    data: b"4194304\n" },
+    // pid_max is the writable synth sysctl (`SysK::PidMax`); threads-max is
+    // the task table (`runqueue::MAX_TASKS`, asserted below).
     RamEntry { path: b"/proc/sys/fs/mqueue/msg_max", data: b"10\n" },
     RamEntry { path: b"/proc/sys/fs/mqueue/msgsize_max", data: b"8192\n" },
     RamEntry { path: b"/proc/sys/fs/mqueue/queues_max", data: b"256\n" },
@@ -10118,7 +10190,7 @@ fn proc_stat_kind(path: &[u8]) -> Option<Option<(bool, u32, &[u8])>> {
 /// in [`PROC_PID_SYNTH_FILES`] (or `task`) are served by the synth tree, the rest are placeholders there.
 pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
     (b"fd", 4, 0o500, true), (b"fdinfo", 4, 0o500, true), (b"ns", 4, 0o511, true), (b"task", 4, 0o555, false),
-    (b"environ", 8, 0o400, true), (b"status", 8, 0o444, true), (b"cmdline", 8, 0o444, true), (b"comm", 8, 0o644, true),
+    (b"environ", 8, 0o400, true), (b"status", 8, 0o444, true), (b"cmdline", 8, 0o444, true), (b"limits", 8, 0o444, true), (b"comm", 8, 0o644, true),
     (b"stat", 8, 0o444, true), (b"statm", 8, 0o444, true), (b"maps", 8, 0o444, true), (b"smaps", 8, 0o444, true),
     (b"smaps_rollup", 8, 0o444, true), (b"mountinfo", 8, 0o444, true), (b"mounts", 8, 0o444, true), (b"cgroup", 8, 0o444, true),
     (b"wchan", 8, 0o444, true), (b"syscall", 8, 0o400, true), (b"uid_map", 8, 0o644, true), (b"gid_map", 8, 0o644, true),
@@ -10127,7 +10199,9 @@ pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
 ];
 /// The `i`-th row of [`PROC_PID_ENTRIES`] visible in a process directory (`with_task`) or a thread directory.
 pub fn proc_pid_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8, u32)> {
-    PROC_PID_ENTRIES.iter().filter(|e| e.3 || with_task).nth(i).map(|e| (e.0, e.1, e.2))
+    // `limits` is served by the synth mount only: not listed where the legacy path would answer ENOENT.
+    let synth = PROC_SYNTH_ON.load(atomic::Ordering::Acquire);
+    PROC_PID_ENTRIES.iter().filter(|e| (e.3 || with_task) && (synth || e.0 != b"limits")).nth(i).map(|e| (e.0, e.1, e.2))
 }
 fn proc_dir_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8)> {
     proc_pid_entry(i, with_task).map(|e| (e.0, e.1))
