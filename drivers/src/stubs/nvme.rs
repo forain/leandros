@@ -20,4 +20,3 @@ pub struct Ident {
 }
 pub fn ident(_name: &str) -> Option<(Ident, u32)> { None }
 pub fn amazon_root_writable(_is_boot: &dyn Fn(&str) -> bool) {}
-pub fn proc_text() -> Option<String> { None }
