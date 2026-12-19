@@ -66,9 +66,13 @@ def main(argv):
         check("mag", "mag: PASS" in run(f"/bin/f2fstest mag /mnt/mg {secs} 8", secs + 200))
         check("magfd", "magfd: PASS" in run("/bin/f2fstest magfd /mnt/mg", 200))
         check("magmax", "magmax: PASS" in run("/bin/f2fstest magmax /mnt/mg", 400), "(table full: parked slots are handed out before ENFILE)")
-        # unmount while opens are in flight
+        # Linux: a plain umount(2) of a mount with an open file is EBUSY (f2fsbusy), whatever else is going on.
+        o = run("exec 9</mnt/mg; umount /mnt/mg; echo PLAIN_RC=$?; exec 9<&-; grep -c ' /mnt/mg ' /proc/mounts", 120)
+        p = re.search(r"PLAIN_RC=(\d+)", o)
+        check("plain-umount-busy", bool(p) and p.group(1) != "0", f"rc={p.group(1) if p else '?'}")
+        # Teardown with opens in flight is MNT_FORCE (umount -f); the mount must be gone and the spinners must end.
         o = run("for i in 1 2 3; do /bin/f2fstest magspin /mnt/mg 40 > /tmp/spin$i.log 2>&1 & done; sleep 3; "
-                "umount /mnt/mg; echo UMOUNT_RC=$?; wait; cat /tmp/spin1.log /tmp/spin2.log /tmp/spin3.log", 300)
+                "umount -f /mnt/mg; echo UMOUNT_RC=$?; wait; cat /tmp/spin1.log /tmp/spin2.log /tmp/spin3.log", 300)
         m = re.search(r"UMOUNT_RC=(\d+)", o)
         check("umount-in-flight", bool(m) and m.group(1) == "0", f"rc={m.group(1) if m else '?'}")
         check("spinners-ended", len(re.findall(r"magspin: done", o)) == 3)
