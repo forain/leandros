@@ -18,7 +18,8 @@ pub const MODULE: u32 = 1 << 7;
 pub const USB: u32 = 1 << 8; // /sys/bus/usb/devices
 pub const THERMAL: u32 = 1 << 9; // class/thermal, class/hwmon, devices/virtual/{thermal,hwmon}
 pub const POWERCAP: u32 = 1 << 10; // class/powercap
-pub const ALL: u32 = 0x7ff;
+pub const F2FS: u32 = 1 << 11; // /sys/fs/f2fs (mount / unmount)
+pub const ALL: u32 = 0xfff;
 
 static DIRTY: AtomicU32 = AtomicU32::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);

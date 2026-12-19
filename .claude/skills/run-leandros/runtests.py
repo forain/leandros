@@ -326,6 +326,8 @@ SYSTREE_CHECK = (
     "t kernel_uevent_seqnum 'grep -Eq \"^[0-9]+$\" /sys/kernel/uevent_seqnum'; "
     "t module_dir 'test -d /sys/module && r=0; for m in /sys/module/*; do test \"$m\" = \"/sys/module/*\" || { test -d $m/parameters || r=1; test -f $m/initstate || test -z \"$(ls $m | grep -v ^parameters$)\" || r=1; }; done; test $r = 0'; "
     "t kernel_security_dir 'test -d /sys/kernel/security'; "
+    "t f2fs_dir 'test -d /sys/fs/f2fs && d=$(ls /sys/fs/f2fs | head -1) && test -n \"$d\" && grep -Eq \"^[0-9]+$\" /sys/fs/f2fs/$d/free_segments && test \"$(cat /sys/fs/f2fs/$d/valid_blocks)\" -gt 0 && test -f /sys/fs/f2fs/$d/features && test -f /sys/fs/f2fs/$d/main_blkaddr'; "
+    "t f2fs_ro '! (echo 1 > /sys/fs/f2fs/$(ls /sys/fs/f2fs | head -1)/free_segments)'; "
     "test $__f = 0"
 )
 

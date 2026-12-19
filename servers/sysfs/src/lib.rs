@@ -9,6 +9,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod f2fs;
 pub mod dmi;
 pub mod kern;
 pub mod legacy;
@@ -36,6 +37,7 @@ const AREAS: &[(u32, &[&str])] = &[
     (vfs_server::sysfs_ev::CPU, &["devices/system/cpu", "devices/cpu"]),
     (vfs_server::sysfs_ev::ACPI, &["firmware/acpi/tables"]),
     (vfs_server::sysfs_ev::MODULE, &["module"]),
+    (vfs_server::sysfs_ev::F2FS, &["fs/f2fs"]),
     (vfs_server::sysfs_ev::USB, &["bus/usb/devices"]),
     (vfs_server::sysfs_ev::POWERCAP, &["class/powercap"]),
     (vfs_server::sysfs_ev::THERMAL, &["class/thermal", "class/hwmon", "devices/virtual/thermal", "devices/virtual/hwmon"]),
@@ -75,6 +77,7 @@ pub fn mount(rpi5: bool) -> isize {
     fs.set_waker(|ino| sched::wake_poll_key_soon(sched::poll_key(sched::poll_class::SYSFS, ino as u32)));
     tree::build(&fs, rpi5);
     kern::build(&fs);
+    f2fs::build(&fs);
     dmi::build(&fs);
     usb::build(&fs);
     let Some(p) = port::create(0) else { return -12 };
