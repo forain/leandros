@@ -224,40 +224,56 @@ unsafe fn test_mount_flags_via_links() -> c_int {
     let mut f = 0;
     let layer = b"/tmp/.privexec-layer\0";
     let lbin = b"/tmp/.privexec-layer/suid\0";
-    let mnt = b"/mnt/ovlm\0";
-    let bin = b"/mnt/ovlm/suid\0";
     let flink = b"/tmp/.privexec-flink\0";
     let dlink = b"/tmp/.privexec-dlink\0";
-    let via_d = b"/tmp/.privexec-dlink/suid\0"; // dlink -> /mnt/ovlm
     mkdir(layer.as_ptr(), 0o755);
     if !stage_copy(lbin, 0o4755, false) { rmdir(layer.as_ptr()); return 1; }
     unlink(flink.as_ptr()); unlink(dlink.as_ptr());
-    symlink(bin.as_ptr(), flink.as_ptr());
-    symlink(mnt.as_ptr(), dlink.as_ptr());
+    // nosuid: an overlay of the staged set-uid copy at /mnt/ovlm. noexec: the flag of the built-in tmpfs root
+    // /dev/shm (a mount whose files a path under /tmp reaches only through a link), holding a plain copy.
     for (flags, nm) in [(MS_NOSUID, b"nosuid".as_slice()), (MS_NOEXEC, b"noexec".as_slice())] {
-        if mount(b"overlay\0".as_ptr(), mnt.as_ptr(), b"overlay\0".as_ptr(), flags,
-                 b"lowerdir=/tmp/.privexec-layer\0".as_ptr()) != 0 {
-            puts(b"privexec mount flags: SKIP (no overlay mount)\0".as_ptr());
-            break;
-        }
-        // nosuid: runs, euid stays 1000 (exit 1); noexec: EACCES.
-        let want = if flags == MS_NOSUID { 1 } else { EACCES };
-        if run_as_user(bin, b"--euid0\0", nothing) != Some(want) {
-            // The flag itself is not applied on this mount type: the link cases would prove nothing.
+        let tmpfs = flags == MS_NOEXEC;
+        let mnt: &[u8] = if tmpfs { b"/dev/shm\0" } else { b"/mnt/ovlm\0" };
+        let bin: &[u8] = if tmpfs { b"/dev/shm/.privexec-nx\0" } else { b"/mnt/ovlm/suid\0" };
+        let via_d: &[u8] = if tmpfs { b"/tmp/.privexec-dlink/.privexec-nx\0" } else { b"/tmp/.privexec-dlink/suid\0" };
+        unlink(flink.as_ptr()); unlink(dlink.as_ptr());
+        symlink(bin.as_ptr(), flink.as_ptr());
+        symlink(mnt.as_ptr(), dlink.as_ptr());
+        mkdir(mnt.as_ptr(), 0o755);
+        let mr = if tmpfs {
+            mount(b"tmpfs\0".as_ptr(), mnt.as_ptr(), b"tmpfs\0".as_ptr(), flags, core::ptr::null())
+        } else {
+            mount(b"overlay\0".as_ptr(), mnt.as_ptr(), b"overlay\0".as_ptr(), flags,
+                  b"lowerdir=/tmp/.privexec-layer\0".as_ptr())
+        };
+        if mr != 0 {
             write(1, nm.as_ptr(), nm.len());
-            puts(b": SKIP (flag not applied to the overlay mount)\0".as_ptr());
-            umount(mnt.as_ptr());
+            puts(b": SKIP (cannot mount)\0".as_ptr());
             continue;
         }
-        for (i, p) in [flink.as_slice(), via_d.as_slice()].iter().enumerate() {
-            let mut name = [0u8; 40];
-            let what: &[u8] = if i == 0 { b"_via_filelink" } else { b"_via_dirlink" };
-            let mut k = 0;
-            for &b in nm.iter().chain(what.iter()) { name[k] = b; k += 1; }
-            name[k] = 0;
-            if !expect(&name[..k + 1], run_as_user(p, b"--euid0\0", nothing), want) { f += 1; }
+        let staged = !tmpfs || stage_copy(bin, 0o755, false);
+        // nosuid: runs, euid stays 1000 (exit 1); noexec: EACCES.
+        let want = if flags == MS_NOSUID { 1 } else { EACCES };
+        if !staged { f += 1; }
+        else if run_as_user(bin, b"--euid0\0", nothing) != Some(want) {
+            // The flag itself is not applied on this mount: the link cases would prove nothing.
+            write(1, nm.as_ptr(), nm.len());
+            puts(b": SKIP (flag not applied to the mount)\0".as_ptr());
+        } else {
+            for (i, p) in [flink.as_slice(), via_d].iter().enumerate() {
+                let mut name = [0u8; 40];
+                let what: &[u8] = if i == 0 { b"_via_filelink" } else { b"_via_dirlink" };
+                let mut k = 0;
+                for &b in nm.iter().chain(what.iter()) { name[k] = b; k += 1; }
+                name[k] = 0;
+                if !expect(&name[..k + 1], run_as_user(p, b"--euid0\0", nothing), want) { f += 1; }
+            }
         }
-        umount(mnt.as_ptr());
+        if tmpfs {
+            unlink(bin.as_ptr());
+            // The flags only: back to none on the built-in root.
+            mount(b"tmpfs\0".as_ptr(), mnt.as_ptr(), b"tmpfs\0".as_ptr(), 0, core::ptr::null());
+        } else { umount(mnt.as_ptr()); }
     }
     unlink(flink.as_ptr()); unlink(dlink.as_ptr()); unlink(lbin.as_ptr()); rmdir(layer.as_ptr());
     f

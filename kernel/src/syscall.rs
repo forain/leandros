@@ -6781,6 +6781,10 @@ fn held_host_path(p: &ExecProbe) -> Option<alloc::vec::Vec<u8>> {
     out.truncate(n as usize);
     Some(out)
 }
+/// MS_NOEXEC of the mount the held file is on (symlinks resolved), as Linux `path_noexec` on the final file.
+fn held_on_noexec(p: &ExecProbe) -> bool {
+    held_host_path(p).map_or(false, |h| vfs::path_on_noexec_mount(&h))
+}
 /// The held inode is the one `kp` names now (st_dev + st_ino of a path stat as the caller).
 fn held_is_path(p: &ExecProbe, kp: &KPath, pid: u32) -> bool {
     let mut pst = [0u8; STAT_SIZE];
@@ -7296,6 +7300,8 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
             Err(0) => break, // unreadable: the ELF path below reports it
             Err(e) => return e, // not a regular file
         };
+        // MS_NOEXEC of the mount the held file is on (a file or directory symlink into one is not caught by the path).
+        if held_on_noexec(&p) { return -13; } // EACCES
         if p.buf.len() < 2 || &p.buf[..2] != b"#!" { probe = Some(p); break; }
         // A script: its fd is not needed again, only its first line.
         let perm = held_exec_perm(&mut p, pid);
