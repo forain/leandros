@@ -397,6 +397,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     sched::wdtdev::configure(!cl.split_ascii_whitespace().any(|t| t == "wdt.user=0"));
     #[cfg(target_arch = "x86_64")]
     drivers::lapinv::run(boot_info.rsdp_addr, boot_info.hhdm_offset, crate::boot_cmdline().unwrap_or(""));
+    #[cfg(all(target_arch = "x86_64", feature = "drv-i2c-i801"))]
+    drivers::i2c_i801::init(crate::boot_cmdline().unwrap_or(""));
     drivers::nvidia_probe::run(
         boot_info.rsdp_addr, boot_info.hhdm_offset,
         boot_info.framebuffer_base, boot_info.framebuffer_width,

@@ -453,6 +453,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-i2c-i801"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
+ "spin",
+]
+
+[[package]]
 name = "kmod-i915"
 version = "0.1.0"
 dependencies = [
