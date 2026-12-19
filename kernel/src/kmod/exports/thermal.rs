@@ -50,6 +50,12 @@ pub extern "C" fn kapi_hwmon_unregister(owner: KmodId, id: u32) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn kapi_thermal_update(id: u32) { shim::update(id) }
+/// Critical temperature in a zone: log, SIGUSR2 to init, kernel power-off after `thermal.emergency_ms`.
+#[no_mangle]
+pub extern "C" fn kapi_hw_protection_poweroff(reason: *const u8, len: usize) {
+    let s = if reason.is_null() { "" } else { core::str::from_utf8(unsafe { core::slice::from_raw_parts(reason, len.min(200)) }).unwrap_or("thermal") };
+    crate::power::hw_protection_poweroff(s);
+}
 #[no_mangle]
 pub extern "C" fn kapi_thermal_trips_changed(id: u32) { shim::trips_changed(id) }
 

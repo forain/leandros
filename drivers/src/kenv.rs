@@ -69,7 +69,7 @@ pub fn dma_quiesce_register(name: &'static str, f: fn() -> bool) {
     crate::dma_shutdown::register(name, crate::dma_shutdown::Stage::Device, f)
 }
 
-pub use crate::nvidia_probe::{cmdline_known, cmdline_opt, cmdline_word};
+pub use crate::nvidia_probe::{cmdline, cmdline_known, cmdline_opt, cmdline_word};
 
 /// Input seam: the built-in feeds the evdev server directly; the module build goes through the
 /// `kapi_input_*` exports. `register` claims the fixed evdev node of the same index.
@@ -346,5 +346,6 @@ pub mod thermal {
     pub fn hwmon_register(t: &KHwmonOps) -> i32 { crate::thermal_shim::hwmon_register(0, t) }
     pub fn hwmon_unregister(id: u32) -> i32 { crate::thermal_shim::hwmon_unregister(0, id) }
     pub fn update(id: u32) { crate::thermal_shim::update(id) }
+    pub fn hw_protection_poweroff(reason: &str) { crate::thermal_shim::hw_protection_poweroff(reason) }
     pub fn trips_changed(id: u32) { crate::thermal_shim::trips_changed(id) }
 }

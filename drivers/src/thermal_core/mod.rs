@@ -7,16 +7,17 @@
 //! attribute as text for `servers/sysfs`. The same source is built into the kernel (`thermal-core`
 //! feature) and into `modules/thermal`; the module build supplies its own `kenv`. Permanent: no unload.
 //!
-//! Policy (critical shutdown, polling thread) is lane thermcrit and lives in `policy.rs` later.
+//! Policy (critical shutdown, polling thread `kthermald`) is lane thermcrit: `policy.rs` has the rules, `kthermald` below applies them.
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kmod_abi::thermal::*;
 use spin::Mutex;
 
 use crate::kenv;
 
+pub mod policy;
 pub mod text;
 
 const TTL_MS: u64 = 250;
@@ -402,7 +403,7 @@ extern "C" fn c_store(_c: usize, kind: u32, id: u32, name: *const u8, len: usize
     let Some(z) = r.zone_mut(id) else { return -ENOENT };
     match name {
         "mode" => match s { "enabled" => { z.enabled = true; 0 } "disabled" => { z.enabled = false; 0 } _ => -EINVAL },
-        "emul_temp" => match text::parse_i32(s) { Some(v) => { z.emul = v; 0 } None => -EINVAL },
+        "emul_temp" => match text::parse_i32(s) { Some(v) => { z.emul = v; z.cache.valid = false; KICK.store(true, Ordering::Release); 0 } None => -EINVAL },
         _ => -EACCES,
     }
 }
@@ -444,10 +445,65 @@ static CLASS: KThermalClassOps = KThermalClassOps {
     gen: c_gen,
 };
 
+// ---- critical policy thread -------------------------------------------------------------------------
+
+/// Set by an `emul_temp` write: kthermald samples every zone at once instead of at its next due time.
+static KICK: AtomicBool = AtomicBool::new(false);
+
+struct ZState { id: u32, streak: u32, due: u64 }
+
+/// Zones with a valid critical trip: (id, crit, poll_ms, type name), skipping `mode = disabled` zones.
+fn crit_zones() -> Vec<(u32, i32, u32, String)> {
+    let r = REG.lock();
+    r.zones.iter().filter(|z| z.enabled).filter_map(|z| {
+        let c = z.trips.iter().find(|t| t.kind == TRIP_CRITICAL)?.temp_mc;
+        if policy::valid_crit(c) { Some((z.id, c, z.ops.poll_ms, String::from(cstr(&z.ops.type_name)))) } else { None }
+    }).collect()
+}
+
+/// A fresh reading (cache dropped) of zone `id`.
+fn sample(id: u32) -> Result<i32, i32> {
+    if let Some(z) = REG.lock().zone_mut(id) { z.cache.valid = false; }
+    read_zone(id)
+}
+
+fn kthermald() {
+    let action = policy::parse_action(kenv::cmdline());
+    let mut st: Vec<ZState> = Vec::new();
+    loop {
+        if kenv::sched::kthread::should_stop() { return; }
+        kenv::sched::kthread::msleep(100);
+        let kick = KICK.swap(false, Ordering::AcqRel);
+        let now = now_ms();
+        let zones = crit_zones();
+        st.retain(|s| zones.iter().any(|z| z.0 == s.id));
+        for (id, crit, poll_ms, ty) in zones {
+            let i = match st.iter().position(|s| s.id == id) {
+                Some(i) => i,
+                None => { st.push(ZState { id, streak: 0, due: 0 }); st.len() - 1 }
+            };
+            if kick { st[i].streak = 0; st[i].due = 0; }
+            if now < st[i].due { continue; }
+            let rd = sample(id);
+            let v = policy::judge(crit, rd, &mut st[i].streak);
+            st[i].due = now + policy::next_delay_ms(crit, rd, st[i].streak, poll_ms);
+            if v != policy::Verdict::Trip { continue; }
+            let t = rd.unwrap_or(0);
+            let reason = alloc::format!("thermal: {} zone{} {} C >= crit {} C", ty, id, t / 1000, crit / 1000);
+            match action {
+                policy::CritAction::Poweroff => { kenv::thermal::hw_protection_poweroff(&reason); }
+                policy::CritAction::Log => log(&alloc::format!("[thermal] {} (thermal.crit_action=log: no action)\n", reason)),
+            }
+            return; // once: the machine is going down (or the diagnosis line is out)
+        }
+    }
+}
+
 /// Register the core with the kernel seam (built-in: called from kernel init; module: the module's `init`).
 pub fn init() -> i32 {
     let r = kenv::thermal::class_register(&CLASS);
     if r != 0 { log(&alloc::format!("[thermal] class register failed: {}\n", r)); return r; }
+    if kenv::sched::kthread::spawn("kthermald", kthermald).is_none() { log("[thermal] kthermald failed to start\n"); }
     log("[thermal] core up\n");
     0
 }

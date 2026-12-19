@@ -11,5 +11,6 @@ fn changed() { vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::THERMAL); }
 
 pub fn init() {
     shim::set_change_hook(changed);
+    shim::set_hwprot_hook(crate::power::hw_protection_poweroff);
     systherm::set_ops(&OPS);
 }
