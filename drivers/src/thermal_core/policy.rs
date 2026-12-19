@@ -3,7 +3,7 @@
 //! Pure decision rules (host-testable) and the polling thread `kthermald` that applies them. A zone with a valid
 //! critical trip is sampled every `poll_ms` (default 5 s), every second once it is within 5 C of the trip or has
 //! a pending over-temperature sample. The reading must be valid and >= crit on two consecutive samples 1 s apart
-//! (one glitching EC read must not power the machine off); a single reading >= crit + 10 C acts at once. The
+//! (one glitching EC read must not power the machine off); a single reading >= crit + 10 C (and <= 200 C) acts at once. The
 //! action is `hw_protection_poweroff` (orderly SIGUSR2 to init plus a kernel fallback), once.
 //! Knobs: `thermal.crit_action=poweroff|log` (default poweroff).
 
@@ -23,6 +23,8 @@ pub enum Verdict { Ok, Pending, Trip }
 pub fn judge(crit: i32, reading: Result<i32, i32>, streak: &mut u32) -> Verdict {
     if !valid_crit(crit) { *streak = 0; return Verdict::Ok; }
     match reading {
+        // A reading above any plausible silicon temperature is a bus glitch (all-ones MMIO, EC garbage): invalid.
+        Ok(t) if t > MAX_CRIT_MC => { *streak = 0; Verdict::Ok }
         Ok(t) if t >= crit.saturating_add(IMMEDIATE_MARGIN_MC) => Verdict::Trip,
         Ok(t) if t >= crit => { *streak += 1; if *streak >= 2 { Verdict::Trip } else { Verdict::Pending } }
         _ => { *streak = 0; Verdict::Ok }
@@ -66,6 +68,14 @@ mod tests {
         let mut s = 0;
         assert_eq!(judge(95_000, Ok(94_999), &mut s), Verdict::Ok);
         assert_eq!(judge(95_000, Ok(105_000), &mut s), Verdict::Trip);
+    }
+    #[test]
+    fn implausible_reading_is_a_glitch() {
+        let mut s = 1;
+        assert_eq!(judge(95_000, Ok(205_500), &mut s), Verdict::Ok);
+        assert_eq!(s, 0);
+        assert_eq!(judge(95_000, Ok(i32::MAX), &mut s), Verdict::Ok);
+        assert_eq!(judge(95_000, Ok(200_000), &mut s), Verdict::Trip);
     }
     #[test]
     fn invalid_crit_ignored() {

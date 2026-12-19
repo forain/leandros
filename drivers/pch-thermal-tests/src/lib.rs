@@ -44,4 +44,11 @@ mod tests {
         assert_eq!(zone_name(0x1234), None);
         assert_eq!(DEVICES.len(), 9);
     }
+
+    #[test]
+    fn all_ones_and_saturated_reads_are_invalid() {
+        assert!(!valid_raw(0xffff));
+        assert!(!valid_raw(0x01ff));
+        assert!(valid_raw(0x00c8) && valid_raw(0));
+    }
 }

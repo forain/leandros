@@ -21,6 +21,7 @@ fn log(s: &str) { let mut l = String::from("intel_pch_thermal: "); l.push_str(s)
 
 extern "C" fn get_temp(ctx: usize, out: *mut i32) -> i32 {
     let raw = rd16(ctx, hw::TEMP);
+    if !hw::valid_raw(raw) { return -11; } // EAGAIN: never feed an all-ones read to the critical-trip policy
     unsafe { *out = hw::decode(raw); }
     0
 }

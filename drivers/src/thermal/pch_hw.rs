@@ -36,6 +36,9 @@ pub fn zone_name(device: u16) -> Option<&'static str> {
 /// `m°C = (raw & 0x1ff) * 500 - 50000` (half-degree steps, offset -50 C).
 pub fn decode(raw: u16) -> i32 { (raw & TEMP_MASK) as i32 * 500 - 50_000 }
 
+/// False for a read that cannot be a temperature: all-ones (master abort, device in D3 or gone) or TSR saturated.
+pub fn valid_raw(raw: u16) -> bool { raw != 0xffff && raw & TEMP_MASK != TEMP_MASK }
+
 /// Outcome of the BIOS-state check at init (Linux `pch_wpt_init`).
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Enable {
