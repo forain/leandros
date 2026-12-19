@@ -126,6 +126,10 @@ impl RegKind {
     pub const THERMAL: RegKind = RegKind(33);
     /// The thermal core's `KThermalClassOps` table (`kapi_thermal_class_register`), permanent.
     pub const THERMAL_CLASS: RegKind = RegKind(34);
+    /// An ACPI Notify() callback (`kapi_acpi_notify_register`, handle = registration id); dropped on unload.
+    pub const ACPI_NOTIFY: RegKind = RegKind(35);
+    /// The powercap provider's `KPowercapOps` table (`kapi_powercap_register`); withdrawn on unload.
+    pub const POWERCAP: RegKind = RegKind(36);
 }
 
 /// One raw I2C message of `KI2cAdapterOps::master_xfer`. `buf` is kernel memory of `len` bytes.
@@ -443,6 +447,7 @@ pub mod kvm;
 pub mod input;
 pub mod plat;
 pub mod thermal;
+pub mod powercap;
 pub use blk::{KBlkDesc, KBlkOps, KBlkPages, KBLK_NOZC, KBLK_OPS_V0_SIZE};
 pub use plat::{KDmaQuiesceFn, KHdmiSink, KPlatDev, KPlatProbeFn, KPlatReg};
 
@@ -625,10 +630,18 @@ pub mod sys {
         pub fn kapi_hwmon_register(owner: super::KmodId, ops: *const u8, size: usize) -> i32;
         pub fn kapi_hwmon_unregister(owner: super::KmodId, id: u32) -> i32;
         pub fn kapi_thermal_update(id: u32);
-        pub fn kapi_hw_protection_poweroff(reason: *const u8, len: usize);
         pub fn kapi_rdmsr_allowed(cpu: i32, msr: u32, out: *mut u64) -> i64;
-        pub fn kapi_cpu_topo(cpu: u32, out: *mut u32) -> i64;
+        pub fn kapi_wrmsr_allowed(cpu: i32, msr: u32, val: u64) -> i64;
+        pub fn kapi_powercap_register(owner: super::KmodId, ops: *const u8, size: usize) -> i32;
+        pub fn kapi_powercap_unregister(owner: super::KmodId) -> i32;
         pub fn kapi_thermal_trips_changed(id: u32);
+        pub fn kapi_acpi_find_kind(kind: u32, idx: u32) -> i64;
+        pub fn kapi_acpi_path(handle: i64, buf: *mut u8, cap: usize) -> isize;
+        pub fn kapi_acpi_eval_int(handle: i64, name4: *const u8, out: *mut u64) -> i32;
+        pub fn kapi_acpi_notify_register(owner: super::KmodId, handle: i64, cb: extern "C" fn(usize, u32), ctx: usize) -> i64;
+        pub fn kapi_acpi_notify_unregister(owner: super::KmodId, id: i64) -> i32;
+        pub fn kapi_hw_protection_poweroff(reason: *const u8, len: usize);
+        pub fn kapi_cpu_topo(cpu: u32, out: *mut u32) -> i64;
         pub fn kapi_amd_smn_read(node: u32, addr: u32, out: *mut u32) -> i32;
         pub fn kapi_drm_register(owner: super::KmodId, ops: *const u8, ctx: usize) -> i32;
         pub fn kapi_kms_register(owner: super::KmodId, kind: u32, ops: *const u8, ctx: usize) -> i32;

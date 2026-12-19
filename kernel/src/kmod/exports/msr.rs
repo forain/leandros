@@ -1,4 +1,4 @@
-//! kapi exports: allowlisted cross-CPU MSR read and CPU topology (lane msrcall). Read only, no wrmsr.
+//! kapi exports: allowlisted cross-CPU MSR read, RAPL-power-limit-only MSR write and CPU topology (lanes msrcall, thermdrv2).
 //! x86_64 only; other arches return -ENOSYS.
 use super::*;
 
@@ -17,6 +17,17 @@ pub extern "C" fn kapi_rdmsr_allowed(cpu: i32, msr: u32, out: *mut u64) -> i64 {
     }
     #[cfg(not(target_arch = "x86_64"))]
     { let _ = (cpu, msr); -38 }
+}
+
+/// Write `val` to `msr` on logical CPU `cpu` (`-1` = package scope). Only the RAPL power-limit MSRs (0x610 PKG, 0x618 DRAM,
+/// 0x638 PP0, 0x640 PP1, 0x65C PSYS) are writable, -1 (EPERM) otherwise; other errors as [`kapi_rdmsr_allowed`]. The callers
+/// (the powercap provider behind a CAP_SYS_ADMIN-checked sysfs store) are the only users.
+#[no_mangle]
+pub extern "C" fn kapi_wrmsr_allowed(cpu: i32, msr: u32, val: u64) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    { arch_x86_64::msr::wrmsr_allowed_on(cpu, msr, val) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = (cpu, msr, val); -38 }
 }
 
 /// `out[0..4] = [apic id, smt id, core id, package id]` of logical CPU `cpu`. 0 ok, -19 no such CPU.
@@ -44,8 +55,9 @@ pub extern "C" fn kapi_cpu_count() -> u32 {
 }
 
 macro_rules! ks { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as_ptr(), addr: $f as *const () } }; }
-#[used] #[link_section = ".ksymtab"] static MSR_KSYMS: [KSym; 3] = [
+#[used] #[link_section = ".ksymtab"] static MSR_KSYMS: [KSym; 4] = [
     ks!("kapi_rdmsr_allowed", kapi_rdmsr_allowed),
+    ks!("kapi_wrmsr_allowed", kapi_wrmsr_allowed),
     ks!("kapi_cpu_topo", kapi_cpu_topo),
     ks!("kapi_cpu_count", kapi_cpu_count),
 ];

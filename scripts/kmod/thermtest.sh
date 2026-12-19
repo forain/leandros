@@ -12,7 +12,7 @@ export FFSESSION_OUT="${FFSESSION_OUT:-/tmp/ffsession-$(basename "$PWD")}"
 if ps aux | grep "[b]uild-all.sh" | grep -q "$PWD" >/dev/null; then echo "build-all running in this worktree; wait" >&2; exit 2; fi
 img=leandros-limine-$arch.img
 for e in target/kmod/$arch/*.elf; do [ -e "$e" ] && [ "$e" -nt "$img" ] && { echo "image $img older than $e; rebuild" >&2; exit 2; }; done
-export LEANDROS_RUN_ID="thermtest-$arch"
+export LEANDROS_RUN_ID="${LEANDROS_RUN_ID:-thermtest-$arch-$(basename "$PWD")}"
 S=/sys/class/thermal/thermal_zone0
 python3 "$RT" "$arch" th1 --cmdline "kmod.stage=1" \
   "kmodctl load thermal; kmodctl load thermal_sim; echo BASE_TYPE=\$(cat $S/type) BASE_TEMP=\$(cat $S/temp); ls /sys/class/hwmon; cat /proc/modules | grep thermal" \

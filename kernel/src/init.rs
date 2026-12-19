@@ -479,6 +479,13 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     #[cfg(all(feature = "nvidia", target_arch = "x86_64"))] nvidia_rm::init(&nvidia_rm::BootEnv { cmdline: crate::boot_cmdline().unwrap_or(""), fb_phys: boot_info.framebuffer_base, fb_width: boot_info.framebuffer_width, fb_height: boot_info.framebuffer_height, fb_pitch: boot_info.framebuffer_pitch_bytes() as u32, log_flush: crate::klog::flush_now, rsdp_phys: boot_info.rsdp_addr }); // OpenRM; one line so the default kernel's panic line numbers (and bytes) stay unchanged
     // ── Network Stack ────────────────────────────────────────────────────────
     drivers::netdev::init(crate::boot_cmdline().unwrap_or(""));
+    // Thermal/hwmon framework (lane thermcore): the seam is always on; the core is built in with CONFIG_THERMAL=y
+    // (=m: modules/thermal), thermal_sim only with CONFIG_THERMAL_SIM=y (=m: thermal.sim=1 announces it below).
+    crate::thermal_glue::init();
+    #[cfg(feature = "drv-thermal")] { let r = drivers::thermal_core::init(); if r != 0 { serial_print_str("[thermal] built-in core failed\n"); } }
+    #[cfg(feature = "drv-thermal-sim")] { let _ = drivers::thermal::sim::init(); }
+    // This runs BEFORE every autoload route (platform announcements, PCI aliases, modules.load): a sensor module loaded earlier
+    // would find no core (-ENODEV). With the core =m the sensor modules pull it in through their softdep instead.
     // `plat.scan=0` (bisect knob): no DT compatible walk and no OF autoload hook.
     if crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "plat.scan=0")) {
         crate::serial_print_str("[plat] DT scan skipped (plat.scan=0)\n");
@@ -493,6 +500,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // THERMAL_SIM=m: `thermal.sim=1` announces the test provider so the alias autoloads thermal_sim (and its softdep, the core).
     #[cfg(all(feature = "mod-thermal-sim", not(feature = "drv-thermal-sim")))]
     if crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "thermal.sim=1")) { let _ = drivers::platform::announce_board("leandros,thermal-sim"); }
+    // BCM2711_THERMAL=m: the AVS monitor is a syscon child the DT walker does not announce; announce the compatible so the alias autoloads bcm2711_thermal.
+    #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "mod-bcm2711-thermal"))] { let d = drivers::platform::announce_board("brcm,bcm2711-thermal"); crate::serial_print_str(if d { "[plat] announced brcm,bcm2711-thermal\n" } else { "[plat] announced brcm,bcm2711-thermal (no consumer)\n" }); }
     // SENSORS_CORETEMP=m: announce the x86 DTS platform device (Intel with CPUID.06H:EAX[0]/[6]) so the alias autoloads coretemp.
     #[cfg(all(target_arch = "x86_64", feature = "mod-sensors-coretemp"))] { if coretemp_supported() { drivers::platform::announce_board("leandros,x86-coretemp"); crate::serial_print_str("[plat] announced leandros,x86-coretemp\n"); } }
     { let n = drivers::platform::scan_dt(); let (t, u) = drivers::platform::counts(); crate::serial_print_str(&alloc::format!("[plat] DT compatibles {} announced {} unclaimed {}\n", n, t, u)); }
@@ -504,11 +513,14 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     crate::tryboot::init();
     crate::softdog::init();
     #[cfg(target_arch = "x86_64")] crate::lappower::init(boot_info.rsdp_addr, boot_info.hhdm_offset, crate::boot_cmdline().unwrap_or("")); // ACPI power poll + /sys/class/{power_supply,backlight} + lid/power-button evdev
-    // Thermal/hwmon framework (lane thermcore): the seam is always on; the core is built in with CONFIG_THERMAL=y
-    // (=m: modules/thermal), thermal_sim only with CONFIG_THERMAL_SIM=y (=m: thermal.sim=1 announces it below).
-    crate::thermal_glue::init();
-    #[cfg(feature = "drv-thermal")] { let r = drivers::thermal_core::init(); if r != 0 { serial_print_str("[thermal] built-in core failed\n"); } }
-    #[cfg(feature = "drv-thermal-sim")] { let _ = drivers::thermal::sim::init(); }
+    // BCM2711_THERMAL=y: the Pi 5 AVS zone goes on the core only now (rpi_misc::boot ran before the core existed).
+    #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "drv-bcm2711-thermal"))] drivers::rpi_misc::thermal_publish();
+    // ACPI_THERMAL: =y registers one acpitz zone per ThermalZone now; =m announces `leandros,acpi-thermal` so the alias autoloads acpi_thermal.
+    #[cfg(all(target_arch = "x86_64", feature = "drv-acpi-thermal"))] { let r = crate::thermal_acpi::init(); crate::serial_print_str(&alloc::format!("[thermal] acpitz init {}\n", r)); }
+    #[cfg(all(target_arch = "x86_64", feature = "mod-acpi-thermal"))] if crate::thermal_acpi::has_zone() { let d = drivers::platform::announce_board("leandros,acpi-thermal"); crate::serial_print_str(if d { "[plat] announced leandros,acpi-thermal (in dtb)\n" } else { "[plat] announced leandros,acpi-thermal\n" }); }
+    // INTEL_RAPL: =y registers the RAPL domains the CPU has; =m announces `leandros,intel-rapl` so the alias autoloads intel_rapl.
+    #[cfg(all(target_arch = "x86_64", feature = "drv-intel-rapl"))] { let r = crate::powercap_rapl::init(); serial_print_str(&alloc::format!("[powercap] intel-rapl init {}\n", r)); }
+    #[cfg(all(target_arch = "x86_64", feature = "mod-intel-rapl"))] if crate::powercap_rapl::wanted() { let d = drivers::platform::announce_board("leandros,intel-rapl"); serial_print_str(if d { "[plat] announced leandros,intel-rapl\n" } else { "[plat] announced leandros,intel-rapl (no consumer)\n" }); }
     // Built-in hardware sensor providers (=y) register AFTER the core: each answers -19 where its device is absent.
     #[cfg(all(target_arch = "x86_64", feature = "drv-sensors-k10temp"))]
     { let _ = drivers::hwmon::k10temp::init(); }

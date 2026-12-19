@@ -34,6 +34,7 @@ rpi-hevc-stress = []
 rpi-hevc-api = ["dep:hevcparse"]
 # kmod L1c: misc driver gates (CONFIG_* -> drv-*). Off = stub module, same API.
 drv-virtio-rng = []
+drv-bcm2711-thermal = []
 drv-hda = []
 drv-lapinv = []
 drv-i2c-hid = []

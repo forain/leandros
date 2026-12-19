@@ -212,6 +212,24 @@ config THERMAL_SIM
 	  thermal_sim: zone `thermal-sim` and chip `simtemp` without hardware. =m is announced by the
 	  kernel parameter thermal.sim=1 (configs/thermsim.config builds it in).
 
+config ACPI_THERMAL
+	tristate "ACPI thermal zones (acpitz)"
+	depends on ARCH_X86_64 && ACPI_POWER && THERMAL
+	default y
+	help
+	  One zone per ThermalZone object of the DSDT/SSDTs: _TMP, the _CRT/_HOT/_PSV/_ACx trips, _TZP, Notify 0x80/0x81
+	  (Linux drivers/acpi/thermal.c). Read only: no fan control and no OS passive throttling. =m builds
+	  modules/acpi-thermal, autoloaded by the platform announcement `leandros,acpi-thermal`; it needs the thermal core.
+
+config INTEL_RAPL
+	tristate "Intel RAPL powercap (/sys/class/powercap/intel-rapl:*)"
+	depends on ARCH_X86_64
+	default y
+	help
+	  Energy counters and long-term power limits of the package, core, uncore and psys domains. All MSR access goes through
+	  the kernel's allowlist (reads of the RAPL MSRs, writes of the RAPL power limits only; limit writes need CAP_SYS_ADMIN).
+	  =m builds modules/intel-rapl, autoloaded by the platform announcement `leandros,intel-rapl` (Intel CPU, or `rapl.sim=1`
+	  for tests); the seam (powercap_shim, sysfs) is always built in. QEMU TCG and most VMs have no RAPL MSRs: no entries.
 config INTEL_PCH_THERMAL
 	tristate "Intel PCH thermal sensor"
 	depends on ARCH_X86_64 && PCI && THERMAL
@@ -274,6 +292,10 @@ config RPI_MAILBOX
 
 config RPI_MISC
 	bool "Pi misc (OTP, ids)"
+	default y
+
+config BCM2711_THERMAL
+	tristate "Pi 5 AVS thermal zone (cpu-thermal)"
 	default y
 
 config RPI_PM

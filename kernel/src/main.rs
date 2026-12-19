@@ -20,6 +20,10 @@ mod softdog;
 #[cfg(target_arch = "x86_64")]
 mod lappower;
 mod thermal_glue;
+#[cfg(all(target_arch = "x86_64", any(feature = "drv-acpi-thermal", feature = "mod-acpi-thermal")))]
+mod thermal_acpi;
+#[cfg(all(target_arch = "x86_64", any(feature = "drv-intel-rapl", feature = "mod-intel-rapl")))]
+mod powercap_rapl;
 mod power;
 mod pm;
 mod pm2;
@@ -1821,6 +1825,9 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     // `poll.ready=0`: poll()/ppoll() park with the old re-probe-everything
     // loop instead of a wake listener (A/B runs, lane epollabi).
     syscall::POLL_READY.store(cmdline_knob("poll.ready").map_or(true, |v| v != "0"), Ordering::Relaxed);
+
+    // `idlestat=1`: per-10 s idle census ([IDLESTAT]/[WAKE] lines) for power work.
+    sched::idlestat::set_enabled(cmdline_knob("idlestat").map_or(false, |v| v == "1"));
 
     // P-state knobs (cpu.pstate / cpu.hwp / cpu.turbo / cpu.perf / cpu.epp),
     // applied per CPU inside arch init.

@@ -17,7 +17,8 @@ pub const ACPI: u32 = 1 << 6;
 pub const MODULE: u32 = 1 << 7;
 pub const USB: u32 = 1 << 8; // /sys/bus/usb/devices
 pub const THERMAL: u32 = 1 << 9; // class/thermal, class/hwmon, devices/virtual/{thermal,hwmon}
-pub const ALL: u32 = 0x3ff;
+pub const POWERCAP: u32 = 1 << 10; // class/powercap
+pub const ALL: u32 = 0x7ff;
 
 static DIRTY: AtomicU32 = AtomicU32::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);

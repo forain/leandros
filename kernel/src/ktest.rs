@@ -293,6 +293,8 @@ fn t_msrcall() -> T {
         t.check(kapi_rdmsr_allowed(n - 1, 0x1B, &mut v) == -1, "APIC_BASE refused with -EPERM (remote)");
         t.check(kapi_rdmsr_allowed(n, 0x10, &mut v) == -19, "absent cpu -> -ENODEV");
         t.check(kapi_rdmsr_allowed(0, 0x10, core::ptr::null_mut()) == -22, "null out -> -EINVAL");
+        t.check(crate::kmod::exports::kapi_wrmsr_allowed(0, 0xC000_0080, 0) == -1, "wrmsr EFER refused with -EPERM");
+        t.check(crate::kmod::exports::kapi_wrmsr_allowed(0, 0x10, 0) == -1 && crate::kmod::exports::kapi_wrmsr_allowed(-1, 0x611, 0) == -1, "wrmsr TSC / RAPL energy refused (only the power limits are writable)");
         // An allowlisted MSR the machine may lack: ok or -EIO, never a hang or a crash.
         let r = kapi_rdmsr_allowed(n - 1, 0x611, &mut v);
         t.check(r == 0 || r == -5, "RAPL energy: value or -EIO");

@@ -2,9 +2,9 @@
 //!
 //! The caller on CPU A asks CPU B for an MSR through a single global request slot and IPI vector
 //! [`MSR_CALL_VECTOR`]; B's handler runs [`cpufreq::rdmsr_safe`] and publishes the result. The
-//! caller spins up to ~15 ms (TSC-bounded), then cancels the request and gives up (`-EAGAIN`). Read only: there is
-//! no wrmsr counterpart. Used by the thermal (coretemp) and powercap/PMC designs through the
-//! `kapi_rdmsr_allowed` export.
+//! caller spins up to ~15 ms (TSC-bounded), then cancels the request and gives up (`-EAGAIN`). Writes go through the
+//! same slot but only for the RAPL power-limit MSRs ([`wrmsr_allowed`]; the powercap provider is the one user).
+//! Used by the thermal (coretemp) and powercap/PMC drivers through the `kapi_rdmsr_allowed` / `kapi_wrmsr_allowed` exports.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -29,6 +29,9 @@ static STATE: AtomicU32 = AtomicU32::new(IDLE);
 static TARGET: AtomicU32 = AtomicU32::new(0);
 static MSR: AtomicU32 = AtomicU32::new(0);
 static VALUE: AtomicU64 = AtomicU64::new(0);
+/// 0 = read `MSR`, 1 = write `WVAL` to it.
+static OP: AtomicU32 = AtomicU32::new(0);
+static WVAL: AtomicU64 = AtomicU64::new(0);
 
 /// Timeout in TSC cycles (~15 ms at 4 GHz). A halted vCPU under KVM can take well over 1 ms to wake, so the
 /// 1 ms of the design measured as -EAGAIN on the first call; real answers come back in microseconds.
@@ -49,8 +52,12 @@ pub fn rdmsr_allowed(msr: u32) -> bool {
         | 0x60D                                // package C2 residency
         | 0x630..=0x632                        // package C8/C9/C10 residency
         | 0x606 | 0x610 | 0x611 | 0x614        // RAPL: unit, PKG limit, PKG energy, PKG info
-        | 0x619 | 0x639 | 0x641)               // RAPL: DRAM, PP0, PP1 energy
+        | 0x619 | 0x639 | 0x641               // RAPL: DRAM, PP0, PP1 energy
+        | 0x618 | 0x638 | 0x640 | 0x64D | 0x65C) // RAPL: DRAM / PP0 / PP1 / PSYS limit (read-modify-write), PSYS energy
 }
+
+/// The only MSRs a module may write: the RAPL power limits (PKG, DRAM, PP0, PP1, PSYS).
+pub fn wrmsr_allowed(msr: u32) -> bool { matches!(msr, 0x610 | 0x618 | 0x638 | 0x640 | 0x65C) }
 
 /// IPI target handler body (vector 0xFB), runs on the CPU being asked.
 pub fn call_irq_body() {
@@ -59,6 +66,11 @@ pub fn call_irq_body() {
     // Claim first, then re-check the target: a late IPI must not answer a request meant for another CPU.
     if STATE.compare_exchange(PENDING, BUSY, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
     if TARGET.load(Ordering::Acquire) != me { STATE.store(PENDING, Ordering::Release); return; }
+    if OP.load(Ordering::Relaxed) == 1 {
+        let ok = cpufreq::wrmsr_safe(MSR.load(Ordering::Relaxed), WVAL.load(Ordering::Relaxed));
+        STATE.store(if ok { OK } else { FAULT }, Ordering::Release);
+        return;
+    }
     match cpufreq::rdmsr_safe(MSR.load(Ordering::Relaxed)) {
         Some(v) => { VALUE.store(v, Ordering::Relaxed); STATE.store(OK, Ordering::Release); }
         None => STATE.store(FAULT, Ordering::Release),
@@ -66,17 +78,21 @@ pub fn call_irq_body() {
 }
 
 /// Read `msr` on logical CPU `cpu` (no allowlist check). 0 ok / negative errno.
-fn rdmsr_on(cpu: usize, msr: u32, out: &mut u64) -> i64 {
+fn rdmsr_on(cpu: usize, msr: u32, out: &mut u64) -> i64 { msr_on(cpu, 0, msr, 0, out) }
+
+/// `op` 0 = read, 1 = write `val`.
+fn msr_on(cpu: usize, op: u32, msr: u32, val: u64, out: &mut u64) -> i64 {
     let dest = cpus::apic_id_of(cpu);
     if dest == cpus::NO_APIC || cpu >= cpus::assigned() { return ENODEV; }
     sched::preempt_disable();
-    let r = rdmsr_on_pinned(cpu, dest, msr, out);
+    let r = rdmsr_on_pinned(cpu, dest, op, msr, val, out);
     sched::preempt_enable();
     r
 }
 
-fn rdmsr_on_pinned(cpu: usize, dest: u32, msr: u32, out: &mut u64) -> i64 {
+fn rdmsr_on_pinned(cpu: usize, dest: u32, op: u32, msr: u32, val: u64, out: &mut u64) -> i64 {
     if unsafe { crate::smp::arch_cpu_id() } == cpu {
+        if op == 1 { return if cpufreq::wrmsr_safe(msr, val) { 0 } else { EIO }; }
         return match cpufreq::rdmsr_safe(msr) { Some(v) => { *out = v; 0 } None => EIO };
     }
     // Syscalls run with IF=0: while spinning, serve the holder's IPI work (and TLB shootdowns) by hand.
@@ -91,6 +107,8 @@ fn rdmsr_on_pinned(cpu: usize, dest: u32, msr: u32, out: &mut u64) -> i64 {
     }
     TARGET.store(cpu as u32, Ordering::Relaxed);
     MSR.store(msr, Ordering::Relaxed);
+    OP.store(op, Ordering::Relaxed);
+    WVAL.store(val, Ordering::Relaxed);
     STATE.store(PENDING, Ordering::Release);
     unsafe { apic::send_ipi(dest, apic::ICR_ASSERT | MSR_CALL_VECTOR); }
     let start = unsafe { core::arch::x86_64::_rdtsc() };
@@ -98,7 +116,7 @@ fn rdmsr_on_pinned(cpu: usize, dest: u32, msr: u32, out: &mut u64) -> i64 {
     let mut last = start;
     loop {
         let s = STATE.load(Ordering::Acquire);
-        if s == OK { *out = VALUE.load(Ordering::Relaxed); r = 0; break; }
+        if s == OK { if op == 0 { *out = VALUE.load(Ordering::Relaxed); } r = 0; break; }
         if s == FAULT { r = EIO; break; }
         if s == PENDING && unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) > TIMEOUT_TSC {
             // Cancel; if the target claimed it meanwhile, wait for its (short) result.
@@ -125,6 +143,14 @@ fn rdmsr_on_pinned(cpu: usize, dest: u32, msr: u32, out: &mut u64) -> i64 {
 pub fn rdmsr_allowed_on(cpu: i32, msr: u32, out: &mut u64) -> i64 {
     if !rdmsr_allowed(msr) { return EPERM; }
     rdmsr_on(if cpu < 0 { 0 } else { cpu as usize }, msr, out)
+}
+
+/// Allowlisted cross-CPU write (RAPL power limits only). Same errors as [`rdmsr_allowed_on`]. Callers enforce
+/// CAP_SYS_ADMIN (the sysfs server checks the writer's caps before calling the powercap provider).
+pub fn wrmsr_allowed_on(cpu: i32, msr: u32, val: u64) -> i64 {
+    if !wrmsr_allowed(msr) { return EPERM; }
+    let mut dummy = 0u64;
+    msr_on(if cpu < 0 { 0 } else { cpu as usize }, 1, msr, val, &mut dummy)
 }
 
 /// (apic id, smt id, core id, package id) of logical CPU `cpu`, from CPUID leaf 0xB level shifts.
