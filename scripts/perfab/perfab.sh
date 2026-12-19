@@ -26,6 +26,7 @@ REPS=5; GROUPS_="micro net blk"; CASES=""; RUN=""; NO_L=0; NO_A=0
 export NETSECS="${NETSECS:-5}" DISKSECS="${DISKSECS:-5}" MICROSECS="${MICROSECS:-1}"
 die() { echo "perfab: $*" >&2; exit 1; }
 say() { echo "perfab: $*" >&2; }
+ORIG_ARGS=("$@")
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --reps) REPS="${2:?}"; shift 2 ;;
@@ -39,6 +40,14 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 CMD="${1:-}"
+# Timing runs need a quiet host: take the farm's `quiet` lock (queue and lane runs yield, running ones drain first).
+# PERFAB_QUIET=<quiet.sh> (default: the merge-queue box copy); PERFAB_QUIET= (empty) turns it off. QUIET_HELD=1 = already held (knobcheck.sh).
+PERFAB_QUIET="${PERFAB_QUIET-$HOME/code/leandros-artifacts/orch/box/quiet.sh}"
+case "$CMD" in up|run|all)
+    if [[ -z "${QUIET_HELD:-}" && -n "$PERFAB_QUIET" && -x "$PERFAB_QUIET" ]]; then
+        export QUIET_HELD=1; exec "$PERFAB_QUIET" hold perfab "$0" "${ORIG_ARGS[@]}"
+    fi ;;
+esac
 [[ "$W" == /tmp* ]] && die "PERFAB_DIR=$W is on tmpfs; the NVMe scratch images need a real disk"
 [[ -n "$RUN" ]] || RUN="$(cat "$W/current" 2>/dev/null || true)"
 HOSTPY=(python3 -I "$HERE/perfab-host.py")
