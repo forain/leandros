@@ -118,6 +118,9 @@ def main():
                        "echo viaB >> /mnt/dup/dm; echo W_A $(cat /mnt/sda/dm); echo viaA > /mnt/sda/w; echo W_B $(cat /mnt/dup/w); "
                        "echo DEVS $(stat -c %d /mnt/sda /mnt/dup | sort -u | wc -l); "
                        f"mount -t f2fs -o ro /dev/{da} /mnt/ro 2>&1; echo RO_RC=$?; "
+                       "mount -o remount,ro /mnt/dup; echo RMRO_RC=$?; echo z > /mnt/sda/ro_probe 2>/dev/null; echo RMRO_WRITE=$?; "
+                       "mount -o remount,rw /mnt/dup; echo RMRW_RC=$?; echo z > /mnt/sda/rw_probe; echo RMRW_WRITE=$?; rm -f /mnt/sda/rw_probe; "
+                       "mkdir /mnt/sda/nest; mount -t tmpfs tmpfs /mnt/sda/nest; umount /mnt/sda; echo NEST_RC=$?; umount /mnt/sda/nest; rmdir /mnt/sda/nest; "
                        "umount /mnt/sda; echo U1_RC=$?; echo AFTER_U1 $(cat /mnt/dup/dm); echo viaB2 > /mnt/dup/w2; echo LEAK $(ls /mnt/sda | wc -l); "
                        f"mount -t f2fs /dev/{da} /mnt/sda 2>&1; echo REMOUNT_RC=$?; echo BACK $(cat /mnt/sda/w2); "
                        "umount /mnt/dup; echo U2_RC=$?; echo AFTER_U2 $(cat /mnt/sda/w2) $(cat /mnt/sda/w); "
@@ -128,6 +131,9 @@ def main():
         check("double_mount_write_visible", g2("W_A") == "first viaB" and g2("W_B") == "viaA", f"{g2('W_A')!r} {g2('W_B')!r}")
         check("double_mount_same_dev", g2("DEVS") == "1", g2("DEVS"))
         check("double_mount_ro_of_rw_ebusy", re.search(r"^RO_RC=[1-9]", out2, re.M) is not None, g2("RO_RC"))
+        check("double_mount_remount_via_other", g2("RMRO_RC") == "0" and g2("RMRO_WRITE") != "0" and g2("RMRW_RC") == "0" and g2("RMRW_WRITE") == "0",
+              f"{g2('RMRO_RC')} {g2('RMRO_WRITE')} {g2('RMRW_RC')} {g2('RMRW_WRITE')}")
+        check("double_mount_nested_mount_ebusy", g2("NEST_RC") not in ("", "0"), g2("NEST_RC"))
         check("double_mount_umount_primary_keeps_other", g2("U1_RC") == "0" and g2("AFTER_U1") == "first viaB" and g2("LEAK") == "0",
               f"{g2('U1_RC')} {g2('AFTER_U1')!r} leak={g2('LEAK')}")
         check("double_mount_remount_after_promote", g2("REMOUNT_RC") == "0" and g2("BACK") == "viaB2", f"{g2('REMOUNT_RC')} {g2('BACK')!r}")
