@@ -14067,11 +14067,16 @@ fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, denied: &mut bool) -> Option<
             }
         } else {
             *crossed |= vfs::alias::crosses(&v);
-            vfs::alias::translate(&v).unwrap_or(v)
+            // A root/cwd on a tmpfs mount (a chroot into one) translates to its hidden superblock path:
+            // that is the mount's own backing, valid. Only a hop that names the pool by itself is hidden.
+            match vfs::alias::translate(&v) {
+                Some(x) => x,
+                None if vfs::mnt::is_sb_path(&v) => return Some(b"/.leandros-hidden".to_vec()),
+                None => v,
+            }
         };
-        // ns 0 has no "missing tree" None (None means identity), so hand the VFS a
-        // name that cannot exist: ENOENT.
-        if vfs::mnt::is_sb_path(&t) { return Some(b"/.leandros-hidden".to_vec()); }
+        // Another namespace's tree: a path into its hidden pool is never handed out (ENOENT).
+        if cross && vfs::mnt::is_sb_path(&t) { return Some(b"/.leandros-hidden".to_vec()); }
         cur = Some(t);
     }
     cur
@@ -14257,7 +14262,12 @@ fn host_to_view(p: &[u8]) -> Vec<u8> { host_to_view_hint(p, 0) }
 /// [`host_to_view`] preferring the mount `hint` (the open file's mount id):
 /// a file bind-mounted over another (bwrap's /dev/urandom, /proc/sys covers)
 /// is named by the mount it was opened through, as Linux d_path does.
-fn host_to_view_hint(p: &[u8], hint: u32) -> Vec<u8> {
+fn host_to_view_hint(p: &[u8], hint: u32) -> Vec<u8> { view_of(p, hint, false) }
+
+/// [`host_to_view_hint`]; `at_base`: the result is an `*at()` / fchdir base (fd_abs_path), so an ns-0 hidden
+/// superblock path no alias names (a lazily detached tmpfs) stays the backing path, which still names that
+/// directory: "/" there would resolve the call in the caller's root (openat(dirfd, "f", O_CREAT) made "/f").
+fn view_of(p: &[u8], hint: u32, at_base: bool) -> Vec<u8> {
     let root = sched::current_root_arc();
     let mns = sched::current_mntns();
     if mns != 0 {
@@ -14274,7 +14284,14 @@ fn host_to_view_hint(p: &[u8], hint: u32) -> Vec<u8> {
         }
         return p.to_vec();
     }
-    let ns = vfs::alias::reverse(p, root.as_deref());
+    let mut ns = vfs::alias::reverse(p, root.as_deref());
+    if ns.is_none() && vfs::mnt::is_sb_path(p) {
+        // A hidden superblock (a tmpfs the jail sits on) is named by the alias that mounts it, wherever
+        // that mount point lies: the jail root is then stripped below, as for any other path. A path
+        // no alias names never leaks the pool path.
+        ns = vfs::alias::reverse(p, None);
+        if ns.is_none() { return if at_base { p.to_vec() } else { b"/".to_vec() }; }
+    }
     let p: &[u8] = ns.as_deref().unwrap_or(p);
     if let Some(r) = root.as_deref() {
         if r.len() > 1 && vfs::alias::under(p, r) {
@@ -14404,7 +14421,7 @@ fn fd_abs_path(fd: usize) -> Option<Vec<u8>> {
         Some((n, m)) if n == sched::current_mntns() => m,
         _ => 0,
     };
-    Some(host_to_view_hint(&host, hint))
+    Some(view_of(&host, hint, true))
 }
 
 /// The host-absolute (backing) path `fd` was opened by; see [`fd_abs_path`].

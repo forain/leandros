@@ -18,6 +18,7 @@
 
 extern crate leandros_libc;
 use leandros_libc::*;
+mod chrootsb;
 use leandros_libc::syscall::{syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
 
 // chroot(2) and symlink(2) are not (yet) wrapped by leandros-libc, so this
@@ -1111,7 +1112,9 @@ unsafe fn test_f2fs_chroot_abs_symlink(name: &[u8]) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, envp: *const *const u8) -> i32 {
+pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *const u8) -> i32 {
+    if argc >= 3 && *(*argv.add(1)) == b'c' && *(*argv.add(1)).add(8) == b'-' { return chrootsb::exe_mode((*(*argv.add(2)) - b'0') as i32); }
+    if argc >= 2 && *(*argv.add(1)) == b'c' { return chrootsb::run(); }
     let mut failures = 0;
     init_knobs(envp);
     if KNOB_ONLY_LEN != 0 {
