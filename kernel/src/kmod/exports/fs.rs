@@ -38,6 +38,7 @@ impl FsType for ModType {
     fn params(&self) -> &'static [FsParam] { self.params }
     fn get_tree(&self, ctx: &FsContext) -> R<Arc<dyn Fs>> {
         use fscore::*;
+        kmod_fs::adapter::reap_deferred();
         self.live.fetch_add(1, Ordering::AcqRel);
         let pin = Pin(self.live.clone()); // released on every early return below
         let kv: Vec<KFsKv> = ctx.params.iter().map(|(k, v)| KFsKv {
@@ -86,11 +87,32 @@ fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 15 && n.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
 }
 
-/// Register a file-system type. Returns a handle (> 0) or -errno.
+/// The module file-system ABI version of this kernel (`major << 16 | minor`).
+#[no_mangle]
+pub extern "C" fn kapi_fs_abi() -> u32 { KFS_ABI }
+
+/// Register a file-system type. Returns a handle (> 0) or -errno (-71 ABI major mismatch).
 #[no_mangle]
 pub extern "C" fn kapi_fs_register(owner: KmodId, ops: *const KFsTypeOps, tctx: usize) -> i64 {
-    if ops.is_null() || (unsafe { (*ops).size } as usize) < core::mem::size_of::<KFsTypeOps>() { return -22; }
-    let mut t = unsafe { *ops };
+    // U7: callback depth is per task; a deferred `kill_sb` is reaped by the serve reaper worker.
+    kmod_fs::adapter::set_task_hook(|| sched::current_pid() as usize);
+    kmod_fs::adapter::set_defer_hook(crate::fstype::kick_reap);
+    crate::fstype::start_reaper();
+    // A table written before the `abi` field has a shorter `size` (it reads as 1.0): copy only what it declares.
+    let min = core::mem::offset_of!(KFsTypeOps, get_tree) + core::mem::size_of::<KGetTreeFn>();
+    if ops.is_null() || (unsafe { (*ops).size } as usize) < min { return -22; }
+    // `get_tree` (a non-null fn pointer) lies inside the `min` bytes checked above, so the zero-filled rest is a valid value.
+    let mut m = core::mem::MaybeUninit::<KFsTypeOps>::zeroed();
+    let n = (unsafe { (*ops).size } as usize).min(core::mem::size_of::<KFsTypeOps>());
+    unsafe { core::ptr::copy_nonoverlapping(ops as *const u8, m.as_mut_ptr() as *mut u8, n); }
+    let mut t = unsafe { m.assume_init() };
+    t.size = n as u32;
+    let abi = kfs_abi_of(&t);
+    if abi >> 16 != KFS_ABI_MAJOR {
+        crate::kmod::log(&alloc::format!("[kmod] fs abi major {} != {}\n", abi >> 16, KFS_ABI_MAJOR));
+        return -71;
+    }
+    t.abi = abi;
     let nb = &t.name[..t.name.iter().position(|&c| c == 0).unwrap_or(t.name.len())];
     let Ok(name) = core::str::from_utf8(nb) else { return -22 };
     if !valid_name(name) { return -22; }
@@ -155,6 +177,8 @@ pub extern "C" fn kapi_fs_unregister(handle: i64) -> i32 {
 /// Unload-time answer for `busy_reason`: some type of `owner` still has a superblock, mount or lookup.
 pub fn fs_busy(owner: KmodId, handle: u64) -> bool {
     let _ = owner;
+    // A last `Serve` reference a module's own kapi call held (U7) keeps the type live until it is reaped here, in kernel context.
+    kmod_fs::adapter::reap_deferred();
     TYPES.lock().iter().find(|e| e.handle == handle as i64).map_or(false, busy)
 }
 

@@ -658,6 +658,8 @@ pub mod sys {
         #[cfg(target_arch = "x86_64")]
         pub fn kapi_kvm_x86_arm_deadline(ns: u64);
         #[cfg(target_arch = "x86_64")]
+        pub fn kapi_kvm_x86_kick(cpu: usize);
+        #[cfg(target_arch = "x86_64")]
         pub fn kapi_kvm_x86_run(owner: super::KmodId, hw: *mut u8, check: bool, abort: Option<extern "C" fn(*mut u8) -> bool>, ctx: *mut u8, o: *mut u8) -> bool;
         #[cfg(target_arch = "aarch64")]
         pub fn kapi_kvm_a64_gic_info(o: *mut u64);
@@ -665,6 +667,10 @@ pub mod sys {
         pub fn kapi_kvm_a64_gic_ppi_enable(owner: super::KmodId, id: u32, on: bool);
         #[cfg(target_arch = "aarch64")]
         pub fn kapi_kvm_a64_gic_send_sgi(owner: super::KmodId, cpu: usize, id: u32);
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_gicv2_dt(o: *mut u64) -> bool;
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_fpsimd(owner: super::KmodId, op: u32, buf: *mut u8);
         #[cfg(target_arch = "aarch64")]
         pub fn kapi_kvm_a64_gic_v2_frames(owner: super::KmodId, gich: usize, gicv: usize, maint: u32);
         #[cfg(target_arch = "aarch64")]

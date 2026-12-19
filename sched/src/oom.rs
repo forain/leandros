@@ -81,7 +81,7 @@ fn kill(v: &Pick) {
     let nl = crate::exe_basename(v.pid, &mut name).unwrap_or(0).min(name.len());
     put(b"Out of memory: Killed process "); putn(v.pid as u64);
     put(b" ("); put(&name[..nl]);
-    put(b") total-vm:"); putn((v.vm / 1024) as u64);
+    put(b") total-vm:"); putn((v.vm * 4) as u64);
     put(b"kB, anon-rss:"); putn((v.anon * 4) as u64);
     put(b"kB, file-rss:"); putn((v.file * 4) as u64);
     put(b"kB, shmem-rss:"); putn((v.shmem * 4) as u64);

@@ -5,7 +5,7 @@ use ::kvm::x86::abi::*;
 use ::kvm::x86::cpuid::{self, Entry};
 use ::kvm::x86::msr::{self, HostMsrs, MsrFeatures, MsrFile};
 use ::kvm::x86::vmcb::{self, exit as xc, int_ctl, w3, w4, Vmcb, VmcbSeg};
-use arch_x86_64::kvm::svm;
+use super::super::kenv::x86::svm;
 
 pub const EINTR: isize = 4;
 pub const ENOMEM: isize = 12;

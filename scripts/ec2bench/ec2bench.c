@@ -1,6 +1,7 @@
 // ec2bench: one static, dependency-free benchmark binary that runs unchanged on
 // Amazon Linux 2023 and on LeandrOS (musl, Linux ABI), so the comparison is of
 // the OS and not of the libc or the tool. Output: one JSON object per line.
+//   forkx <secs> [dyn-helper] [big-helper]: pinned/dynamic/big-image fork+exec rows (minflt_per_op); bignop
 //   syscall | ctxsw | futex | fork | exec | mmap | fault | clock | sleepjitter
 //   memcpy | stream [threads]
 //   udprr-server P | udprr H P size secs | tcprr-server P | tcprr H P size secs
@@ -25,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -170,24 +172,77 @@ static void b_futex(double d) {
     emit("futex_pingpong", "\"ns_per_roundtrip\":%.1f", (double)e / (double)n);
 }
 
-static void b_fork(double d, int doexec) {
+// fork[+exec]+wait loop. mode: 0 fork+_exit, 1 fork+exec of self "nop". With target != NULL the child execs that
+// path with argv {target, arg}. pin >= 0 pins the parent (and so the children) to that CPU first.
+// Besides us_per_op it reports minor faults per op (getrusage(RUSAGE_CHILDREN) delta; includes the exec'd image).
+static void b_fork_x(const char *name, double d, int doexec, const char *target, const char *arg, int pin) {
+    cpu_set_t old, one;
+    int pinned = 0;
+    if (pin >= 0) {
+        sched_getaffinity(0, sizeof old, &old);
+        CPU_ZERO(&one); CPU_SET(pin, &one);
+        pinned = sched_setaffinity(0, sizeof one, &one) == 0;
+        if (!pinned) { emit(name, "\"error\":\"pin failed\""); return; }
+    }
+    struct rusage r0, r1;
+    getrusage(RUSAGE_CHILDREN, &r0);
     uint64_t t0 = now_ns(), n = 0;
+    int bad = 0;
     while (now_ns() - t0 < (uint64_t)(d * 1e9)) {
         pid_t p = fork();
         if (p == 0) {
             if (doexec) {
-                char *av[] = {self, "nop", 0};
-                execv(self, av);
+                char *av[] = {(char *)(target ? target : self), (char *)(arg ? arg : "nop"), 0};
+                execv(target ? target : self, av);
+                _exit(127);
             }
             _exit(0);
         }
-        if (p < 0) { emit(doexec ? "fork_exec" : "fork_exit", "\"error\":\"fork failed\""); return; }
+        if (p < 0) { emit(name, "\"error\":\"fork failed\""); goto out; }
         int st;
         waitpid(p, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { bad = 1; break; }
         n++;
     }
-    emit(doexec ? "fork_exec_wait" : "fork_exit_wait", "\"us_per_op\":%.1f", (double)(now_ns() - t0) / (double)n / 1000.0);
+    {
+        uint64_t e = now_ns() - t0;
+        getrusage(RUSAGE_CHILDREN, &r1);
+        if (bad || n == 0) emit(name, "\"error\":\"child failed\"");
+        else emit(name, "\"us_per_op\":%.1f,\"minflt_per_op\":%.1f,\"majflt_per_op\":%.2f", (double)e / (double)n / 1000.0,
+                  (double)(r1.ru_minflt - r0.ru_minflt) / (double)n, (double)(r1.ru_majflt - r0.ru_majflt) / (double)n);
+    }
+out:
+    if (pinned) sched_setaffinity(0, sizeof old, &old);
 }
+static void b_fork(double d, int doexec) {
+    b_fork_x(doexec ? "fork_exec_wait" : "fork_exit_wait", d, doexec, 0, 0, -1);
+}
+// forkx: the L1 fxmeasure rows. argv: forkx <secs> <dynamic-helper path or -> <big-helper path or ->
+//  fork_*_pin: parent pinned to CPU 0 (cross-vCPU wake cost = unpinned minus pinned); fork_exec_dyn: exec of a dynamically
+//  linked copy of this binary; fork_exec_big: exec of the -DBIGIMG build "bignop" (2 MiB initialised .data, every page touched).
+static void b_forkx(double d, const char *dyn, const char *big) {
+    b_fork_x("fork_exit_wait_pin", d, 0, 0, 0, 0);
+    b_fork_x("fork_exec_wait_pin", d, 1, 0, 0, 0);
+    b_fork_x("fork_exec_wait_static", d, 1, 0, 0, -1);
+    if (big && big[0] && strcmp(big, "-") != 0 && access(big, X_OK) == 0) {
+        b_fork_x("fork_exec_big_wait", d, 1, big, "bignop", -1);
+        b_fork_x("fork_exec_big_wait_pin", d, 1, big, "bignop", 0);
+    }
+    if (dyn && dyn[0] && strcmp(dyn, "-") != 0 && access(dyn, X_OK) == 0) {
+        b_fork_x("fork_exec_dyn_wait", d, 1, dyn, "nop", -1);
+        b_fork_x("fork_exec_dyn_wait_pin", d, 1, dyn, "nop", 0);
+    }
+}
+// bignop: 2 MiB of non-zero initialised .data (it is in the file image); touch one byte per page
+// only in the -DBIGIMG build (ec2bench-big), so the normal binary keeps its size
+#ifdef BIGIMG
+static volatile char bigdata[2u << 20] = {1};
+static void bignop(void) {
+    for (size_t o = 0; o < sizeof bigdata; o += 4096) bigdata[o] = (char)(bigdata[o] + 1);
+}
+#else
+static void bignop(void) {}
+#endif
 
 static void b_mmap(double d) {
     double ns;
@@ -816,6 +871,36 @@ static void fs_write_fsync(double secs) {
     close(fd); unlink(p);
     emit("write_fsync_4k", "\"iops\":%.0f,\"us_per_op\":%.1f,\"errno\":%d", (double)ops / e, e * 1e6 / (double)ops, err);
 }
+// Lane servefastw: 4 KiB pwrite over a 1 MiB window (no fsync) and fstat of an open descriptor, the two calls a Serve mount's
+// FastFs answers without a message round trip when `serve.fastw` is on.
+static void fs_pwrite4k(double secs) {
+    static char buf[4096];
+    char p[512]; fs_path(p, sizeof p, "work/pw");
+    memset(buf, 0x5a, sizeof buf);
+    int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0644), err = 0;
+    if (fd < 0) { emit("pwrite_4k", "\"errno\":%d", errno); return; }
+    uint64_t ops = 0, t0 = now_ns(), lim = (uint64_t)(secs * 1e9);
+    do {
+        for (int i = 0; i < 64; i++, ops++)
+            if (pwrite(fd, buf, sizeof buf, (off_t)((ops % 256) * 4096)) != (ssize_t)sizeof buf) err = errno ? errno : 5;
+    } while (now_ns() - t0 < lim && !err);
+    double e = (double)(now_ns() - t0) / 1e9;
+    close(fd); unlink(p);
+    emit("pwrite_4k", "\"iops\":%.0f,\"ns_per_op\":%.0f,\"errno\":%d", (double)ops / e, e * 1e9 / (double)ops, err);
+}
+static void fs_fstat_hot(double secs) {
+    char p[512]; fs_path(p, sizeof p, "mid");
+    int fd = open(p, O_RDONLY), err = 0;
+    if (fd < 0) { emit("fstat_hot", "\"errno\":%d", errno); return; }
+    struct stat st;
+    uint64_t ops = 0, t0 = now_ns(), lim = (uint64_t)(secs * 1e9);
+    do {
+        for (int i = 0; i < 64; i++, ops++) if (fstat(fd, &st)) err = errno ? errno : 5;
+    } while (now_ns() - t0 < lim && !err);
+    double e = (double)(now_ns() - t0) / 1e9;
+    close(fd);
+    emit("fstat_hot", "\"iops\":%.0f,\"ns_per_op\":%.0f,\"errno\":%d", (double)ops / e, e * 1e9 / (double)ops, err);
+}
 // Big-then-append (lane f2fs1fl): 3 MiB written and fsynced once, then 100-byte appends each followed by
 // fsync. After the first record the appends must stay on the 1-flush roll-forward path.
 static void fs_bigappend_fsync(double secs) {
@@ -998,6 +1083,8 @@ static void fs_bench(int argc, char **argv) {
     else if (FC("randread_cold")) fs_rand("randread_4k_cold", 1, secs);
     else if (FC("write_fsync")) fs_write_fsync(secs);
     else if (FC("bigappend")) fs_bigappend_fsync(secs);
+    else if (FC("pwrite4k")) fs_pwrite4k(secs);
+    else if (FC("fstat_hot")) fs_fstat_hot(secs);
     else if (FC("mmap_cached")) fs_mmap("mmap_fault_cached", 0);
     else if (FC("mmap_cold")) fs_mmap("mmap_fault_cold", 1);
     else if (FC("mmap_sparse")) fs_mmap_sparse("mmap_sparse", 65536);
@@ -1017,6 +1104,8 @@ int main(int argc, char **argv) {
 #define IS(x) (strcmp(c, x) == 0)
 #define A(i) (argc > (i) ? argv[i] : "")
     if (IS("nop")) return 0;
+    else if (IS("bignop")) { bignop(); return 0; }
+    else if (IS("forkx")) b_forkx(dur_arg(argc > 2 ? argv[2] : 0), argc > 3 ? argv[3] : 0, argc > 4 ? argv[4] : 0);
     else if (IS("syscall")) b_syscall(dur_arg(argc > 2 ? argv[2] : 0));
     else if (IS("ctxsw")) { double d = dur_arg(argc > 2 ? argv[2] : 0); ctxsw(d, 0); ctxsw(d, 1); }
     else if (IS("ctxsw_unpinned")) ctxsw(dur_arg(argc > 2 ? argv[2] : 0), 0);

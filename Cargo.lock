@@ -31,6 +31,7 @@ dependencies = [
  "boot",
  "drivers",
  "evdev-server",
+ "kvm",
  "leandros-lib",
  "mm",
  "sched",
@@ -522,6 +523,18 @@ version = "0.1.0"
 dependencies = [
  "kmod-kapi",
  "kmod-rt",
+ "spin",
+]
+
+[[package]]
+name = "kmod-kvm"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "kvm",
+ "leandros-lib",
  "spin",
 ]
 

@@ -285,7 +285,8 @@ pub mod tlbstat {
     pub static FLUSHES: AtomicU64 = AtomicU64::new(0);
     /// Flush requests that needed at least one remote CPU (x86: an IPI).
     pub static REMOTE_FLUSHES: AtomicU64 = AtomicU64::new(0);
-    /// Shootdown IPIs sent (a broadcast counts once per target CPU).
+    /// Shootdown IPIs sent (ICR writes: a shorthand broadcast or a logical-cluster
+    /// multicast counts once, whatever the number of target CPUs).
     pub static IPIS: AtomicU64 = AtomicU64::new(0);
     /// Time initiators spent waiting for remote acknowledgements.
     pub static WAIT_NS: AtomicU64 = AtomicU64::new(0);
