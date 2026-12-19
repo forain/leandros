@@ -25,6 +25,8 @@ REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
 rid = os.environ.get("LEANDROS_RUN_ID", "x").replace("/", "_")
 VAR = f"{REPO}-kmodvar-{arch}-{os.getpid()}"
+import vartree  # noqa: E402
+vartree.guard(VAR, REPO, arch, keep=False)
 MAGIC = b"KMODSUITE-NVME-BLOCK1-OK"
 fails = []
 

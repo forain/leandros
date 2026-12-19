@@ -28,6 +28,8 @@ arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH"
 rid = os.environ.get("LEANDROS_RUN_ID", "x").replace("/", "_")
 VAR = os.environ.get("FSMOD_VAR") or f"{REPO}-fsmodvar-{arch}-{os.getpid()}"
 KEEP = bool(os.environ.get("FSMOD_KEEP"))  # debugging: keep the variant tree; FSMOD_VAR=<dir> reuses a kept one
+import vartree  # noqa: E402
+vartree.guard(VAR, REPO, arch, keep=KEEP)
 fails = []
 
 
