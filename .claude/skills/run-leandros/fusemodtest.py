@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -83,8 +84,10 @@ def build():
 
 
 def main():
+    t_b = time.time()
     if not build():
         return 1
+    print(f"variant build+copy: {time.time() - t_b:.0f}s", flush=True)
     env = dict(os.environ, LEANDROS_RUN_ID=f"{rid}-var",
                LEANDROS_DISK_IMAGE=os.path.join(VAR, f"leandros-limine-{arch}.img"),
                LEANDROS_ROOT_IMAGE=os.path.join(VAR, f"f2fs-data0-{arch}.img"),
@@ -96,7 +99,9 @@ def main():
         return p.returncode, p.stdout + p.stderr
 
     def run(cmd, to=120):
+        t0 = time.time()
         o = d("run", cmd, str(to), timeout=to + 60)[1]
+        print(f"    [{time.time() - t0:.1f}s]", end="", flush=True)
         o = "\n".join(l for l in o.splitlines() if not re.match(r"^\[\s*\d+\.\d+\]", l))
         print("    | " + o.strip().replace("\n", " / ")[-500:], flush=True)
         return o.replace("\r", "")
@@ -176,9 +181,12 @@ def main():
                   and re.search(r"BN=\d+\s*\n0\s*\n0\s*\n", o) is not None and re.search(r"RACE_RM_DONE\s*\n0", o) is not None, o.strip()[-300:])
             dm = re.search(r"MEM_DELTA_KB=(-?\d+) FD0=(\d+) FD1=(\d+)", o)
             bn = re.search(r"BN=(\d+)", o)
-            c = run(f"{MEMFN}; m0=$(memfree); i=0; while [ $i -lt {bn.group(1) if bn else 1000} ]; do kmodctl rmmod fuse >/dev/null 2>&1; i=$((i+1)); done; m1=$(memfree); echo CTRL_DELTA_KB=$((m0-m1)); echo CT_END", 580)
-            cd = re.search(r"CTRL_DELTA_KB=(-?\d+)", c)
-            print(f"    race {rnd}: {dm.group(0) if dm else '?'} loop-B rounds {bn.group(1) if bn else '?'}; control: {cd.group(0) if cd else '?'}", flush=True)
+            # the control is only gated in round 2 (round 1 only warms the caches), so round 1 skips its ~50 s
+            cd = None
+            if rnd == 2:
+                c = run(f"{MEMFN}; m0=$(memfree); i=0; while [ $i -lt {bn.group(1) if bn else 1000} ]; do kmodctl rmmod fuse >/dev/null 2>&1; i=$((i+1)); done; m1=$(memfree); echo CTRL_DELTA_KB=$((m0-m1)); echo CT_END", 580)
+                cd = re.search(r"CTRL_DELTA_KB=(-?\d+)", c)
+            print(f"    race {rnd}: {dm.group(0) if dm else '?'} loop-B rounds {bn.group(1) if bn else '?'}; control: {cd.group(0) if cd else 'skipped (round 1)'}", flush=True)
             if rnd == 2:
                 check("race (second round): memory growth <= control + 4 MiB, no fd leak", dm is not None and cd is not None
                       and int(dm.group(1)) < int(cd.group(1)) + 4096 and dm.group(2) == dm.group(3), f"{dm.group(0) if dm else ''} control {cd.group(0) if cd else ''}")
