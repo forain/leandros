@@ -34,17 +34,25 @@ rpi-hevc-stress = []
 rpi-hevc-api = ["dep:hevcparse"]
 # kmod L1c: misc driver gates (CONFIG_* -> drv-*). Off = stub module, same API.
 drv-virtio-rng = []
+drv-bcm2711-thermal = []
 drv-hda = []
 drv-lapinv = []
 drv-i2c-hid = []
+drv-i2c-i801 = []
 drv-nvme = []
 drv-sdhci = []
+# CONFIG_SENSORS_CORETEMP=y gates drivers/src/hwmon/coretemp.rs (=m: modules/coretemp includes the same file).
+drv-coretemp = []
 drv-virtio-blk = []
 drv-virtio-keyboard = []
 
 # Kconfig-gated NIC drivers (CONFIG_FOO -> kernel feature drv-foo -> drivers/foo).
 # Off: the module is replaced by a small stub under src/stubs/ or compiled out.
 e1000e = []
+# CONFIG_INTEL_PCH_THERMAL (kernel feature drv-intel-pch-thermal): PCH thermal sensor zone.
+intel-pch-thermal = []
+# CONFIG_SENSORS_K10TEMP=y (kernel feature drv-sensors-k10temp): AMD Zen hwmon provider, drivers/src/hwmon/k10temp.rs.
+k10temp = []
 r8169 = []
 ena = []
 macb = []
@@ -52,6 +60,9 @@ virtio-net = []
 virtio-snd = []
 # CONFIG_HDMI_AUDIO (Pi 5): gates drivers/src/hdmi_audio/ hardware code; off = stub (probe() = Err).
 hdmi-audio = []
+# CONFIG_THERMAL=y / CONFIG_THERMAL_SIM=y (lane thermcore): the thermal core and the test provider built in.
+thermal-core = []
+thermal-sim = ["thermal-core"]
 # Hidden CONFIG_WIFI_STACK: shared 802.11 code (frames, crypto, HT, manager).
 wifi-stack = []
 # CONFIG_WIFI_STACK=m: only the kernel half (ops tables, class slot, backend adapter); the manager is modules/wifi-stack.
@@ -65,6 +76,7 @@ mt7921 = ["wifi-stack"]
 [dependencies]
 hevcparse = { path = "../lib/hevcparse", optional = true }
 leandros-lib = { path = "../lib" }
+kmod-abi = { path = "../lib/kmod-abi" }
 ipc = { path = "../ipc" }
 mm = { path = "../mm" }
 boot = { path = "../boot" }

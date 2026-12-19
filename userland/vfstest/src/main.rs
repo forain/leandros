@@ -18,6 +18,7 @@
 
 extern crate leandros_libc;
 use leandros_libc::*;
+mod chrootsb;
 use leandros_libc::syscall::{syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
 
 // chroot(2) and symlink(2) are not (yet) wrapped by leandros-libc, so this
@@ -1111,7 +1112,9 @@ unsafe fn test_f2fs_chroot_abs_symlink(name: &[u8]) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, envp: *const *const u8) -> i32 {
+pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *const u8) -> i32 {
+    if argc >= 3 && *(*argv.add(1)) == b'c' && *(*argv.add(1)).add(8) == b'-' { return chrootsb::exe_mode((*(*argv.add(2)) - b'0') as i32); }
+    if argc >= 2 && *(*argv.add(1)) == b'c' { return chrootsb::run(); }
     let mut failures = 0;
     init_knobs(envp);
     if KNOB_ONLY_LEN != 0 {
@@ -1319,6 +1322,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, envp: *const 
     if !test_chattr_openfd_append() { failures += 1; }
     if !test_setflags_ro() { failures += 1; }
     if !test_falloc_enospc_size() { failures += 1; }
+    if !test_falloc_reserve_f2fs() { failures += 1; }
     if !test_cfr_sigkill() { failures += 1; }
     if !test_cfr_edge() { failures += 1; }
     if !test_fiemap_count_cap() { failures += 1; }
@@ -5018,6 +5022,54 @@ unsafe fn test_setflags_ro() -> bool {
     ok = ok && write(fd, b"x".as_ptr(), 1) == -1 && eperm();
     ok = ok && set_iflags(ro, 0) && write(fd, b"x".as_ptr(), 1) == 1;
     if ro >= 0 { close(ro); }
+    close(fd);
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+/// statfs f_bfree of /home (the f2fs volume).
+unsafe fn home_bfree() -> Option<i64> {
+    let mut buf = [0u8; 128];
+    if syscall2(SYS_STATFS, b"/home\0".as_ptr() as usize, buf.as_mut_ptr() as usize) < 0 { return None; }
+    Some(core::ptr::read_unaligned(buf.as_ptr().add(24) as *const u64) as i64)
+}
+
+/// f2fs fallocate reserves blocks without writing them (NEW_ADDR slots): f_bfree and st_blocks drop at once,
+/// the range reads as zeros, a write into it consumes the reservation (f_bfree stays), a punch or truncate
+/// refunds it, and a second fallocate of the same range reserves nothing more.
+unsafe fn test_falloc_reserve_f2fs() -> bool {
+    let name = b"falloc_reserve_f2fs\0";
+    const N: i64 = 64; // blocks
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let b0 = match home_bfree() { Some(v) => v, None => return report(name, false) };
+    let mut ok = raw_fallocate(fd, 0, 0, (N * 4096) as usize) == 0;
+    let b1 = home_bfree().unwrap_or(0);
+    let (sz, st1) = raw_fsize(fd).unwrap_or((0, 0));
+    ok = ok && sz == (N * 4096) as u64 && st1 >= (N * 8) as u64;
+    ok = ok && b0 - b1 >= N && b0 - b1 <= N + 4;
+    ok = ok && check_range(fd, 0, (N * 4096) as usize, &|_| 0);
+    // Reserving the same range again costs nothing.
+    ok = ok && raw_fallocate(fd, 0, 0, (N * 4096) as usize) == 0;
+    let b2 = home_bfree().unwrap_or(0);
+    ok = ok && (b1 - b2).abs() <= 1;
+    // A write into the reservation consumes it: free space and st_blocks stay.
+    for i in 0..16 { BUF_A[i] = 0x5a; }
+    ok = ok && raw_pwrite(fd, BUF_A.as_ptr(), 16, 3 * 4096) == 16;
+    let b3 = home_bfree().unwrap_or(0);
+    ok = ok && (b2 - b3).abs() <= 1;
+    ok = ok && raw_fsize(fd).map_or(false, |(_, st)| st == st1);
+    ok = ok && check_range(fd, 3 * 4096, 4096, &|i| if i < 3 * 4096 + 16 { 0x5a } else { 0 });
+    // Punch a reserved block and a written one: both come back.
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 3 * 4096, 2 * 4096) == 0;
+    let b4 = home_bfree().unwrap_or(0);
+    ok = ok && b4 - b3 >= 1 && b4 - b3 <= 3; // 1 written block frees a device block, 1 reservation is refunded
+    ok = ok && raw_fsize(fd).map_or(false, |(_, st)| st + 2 * 8 <= st1);
+    ok = ok && check_range(fd, 3 * 4096, 2 * 4096, &|_| 0);
+    // Truncate gives the rest back.
+    ok = ok && raw_ftruncate(fd, 0) == 0;
+    let b5 = home_bfree().unwrap_or(0);
+    ok = ok && (b5 - b0).abs() <= 4;
     close(fd);
     unlink(F2D.as_ptr());
     report(name, ok)

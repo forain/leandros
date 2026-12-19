@@ -239,7 +239,8 @@ impl Firmware {
 
 impl Drop for Firmware {
     fn drop(&mut self) {
-        if self.map_va != 0 { mm::kva::vunmap(self.map_va); }
+        // kva decides when the frames may return to the buddy allocator (parked if a CPU missed the flush).
+        if self.map_va != 0 && mm::kva::unmap_and_free(self.map_va, &self.blocks) { return; }
         for &(p, o) in &self.blocks { mm::buddy::free(p, o); }
     }
 }

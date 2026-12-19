@@ -1,7 +1,7 @@
 # lane/tkipjoin — 2026-10-24 (L6.6 HW half) — FIXED: real TKIP-group join works on the laptop
 
 The laptop (EliteBook 840 G5, Intel 8265, good kernel `97ffd47688`, main 97ffd476, includes lane tkip
-5d42eeb8) joined the user's real WPA/WPA2 mixed-mode network LEANDRO2026 (14:23:33:fa:5b:e8, 2.4 GHz,
+5d42eeb8) joined the user's real WPA/WPA2 mixed-mode network LEANDRO2026 (02:00:00:00:10:16, 2.4 GHz,
 pairwise CCMP, group TKIP). Group-addressed traffic is received and delivered. No code changed.
 
 ## Method

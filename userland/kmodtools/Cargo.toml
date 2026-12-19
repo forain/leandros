@@ -1,0 +1,15 @@
+[package]
+name = "kmodtools"
+version.workspace = true
+edition.workspace = true
+
+# `kmod`: the Linux-compatible module tools in one multi-call binary (modprobe,
+# rmmod, insmod, lsmod, modinfo, depmod), picked by argv[0] like kmod and
+# busybox. They sit on init_module / finit_module / delete_module and
+# /proc/modules (docs/kernel/modules.md).
+[[bin]]
+name = "kmod"
+path = "src/main.rs"
+
+[dependencies]
+leandros-libc = { path = "../libc" }

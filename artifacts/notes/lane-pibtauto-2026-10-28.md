@@ -17,7 +17,7 @@ btd, bthid and `netctl watch --stamp`, whose pids init never recorded.
 - Trial 9c9810f4: `btctl show` ready with no manual start; btd + bthid + netctl alive after
   the NO GPU banner and >5 min; no `killing stray pid` lines in the console log;
   `kill -9 btd` -> `btd exited (status 9) after 88 s, restarting in 1 s`, bthid reconnected.
-- 8BitDo was off (`connection to E4:17:D8:82:A2:0A failed status 0x04` = page timeout), so
+- 8BitDo was off (`connection to 02:00:00:00:10:11 failed status 0x04` = page timeout), so
   auto-connect/event node not verified. Pi returned to good 1f82dbdc, not promoted.
 - Note: $SP/piirq/boot.log was not being written during this session; used `remote.py run dmesg`.
 

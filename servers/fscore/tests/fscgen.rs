@@ -104,3 +104,29 @@ fn seed_fill_uses_epoch_from_before_the_request() {
     t.sv.seed_fill_ep(&t.h, root.0, b"h", &e, seq, ep);
     for _ in 0..3 { assert!(t.stat("/h").is_err(), "fill seeded under the epoch read after the request"); }
 }
+
+/// A listing that raced an unlink (token read before the unlink, entries applied after it) must not put the name back:
+/// the unlink moves `inval_seq`, so the fill is dropped. The `fill_seq` + `fill_epoch` pair is the module token's content.
+#[test]
+fn fill_token_from_before_an_unlink_is_dropped() {
+    let t = T::new();
+    assert_eq!(t.op(VFS_MKNOD, &["/u"], &[0o644, (S_IFREG >> 12) as u64, 0]), 0);
+    let ent = t.fs.lookup(t.fs.root(), b"u", &Cx::root()).unwrap();
+    let (seq, ep) = (t.sv.fill_seq(), t.sv.fill_epoch());
+    assert_eq!(t.op(VFS_UNLINK, &["/u"], &[]), 0);
+    t.sv.seed_fill_ep(&t.h, t.fs.root().0, b"u", &ent, seq, ep);
+    for _ in 0..3 { assert!(t.stat("/u").is_err(), "unlinked name resurrected by a stale fill"); }
+}
+
+/// `inval_inode_nocb` drops the generic attribute cache like `inval_inode` (the module already dropped its own).
+#[test]
+fn inval_inode_nocb_drops_generic_caches() {
+    let t = T::new();
+    assert_eq!(t.op(VFS_MKNOD, &["/n"], &[0o644, (S_IFREG >> 12) as u64, 0]), 0);
+    let ino = t.fs.lookup(t.fs.root(), b"n", &Cx::root()).unwrap().ino;
+    assert_eq!(t.stat("/n").unwrap().size, 0);
+    let sa = SetAttr { mask: sa::SIZE, size: 4096, ..Default::default() };
+    t.fs.setattr(ino, &sa, &Cx::root()).unwrap();
+    t.sv.inval_inode_nocb(ino.0, 0, 0);
+    assert_eq!(t.stat("/n").unwrap().size, 4096);
+}

@@ -43,6 +43,12 @@ pub extern "C" fn kapi_page_ref_many(frames: *const usize, n: usize) {
 pub extern "C" fn kapi_page_free_pinned(phys: u64, order: u32) -> bool {
     // The owner gives the block up (a pin may keep pages alive, but they are no longer the module's DMA pages).
     crate::kmod::lower::note_page_free(phys, order);
+    // Untracked blocks go back to the buddy allocator through kva's gate (parked while a kernel unmap
+    // shootdown is unacked, since a module's vmap of these pages may be the one still in flight).
+    if !mm::pageref::any_tracked(phys as usize, mm::buddy::PAGE_SIZE << order) {
+        mm::kva::free_frames(phys as usize, order as usize, mm::kva::buddy_free);
+        return false;
+    }
     mm::pageref::free_block_pinned(phys as usize, order as usize)
 }
 

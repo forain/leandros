@@ -31,7 +31,7 @@ Status: DELIVERED (host-tested + rpi5/raspi4b compile + aarch64 virt regress; no
 
 ## Expected Pi lines
 - `[gpio] stepping=D0(Hw) gio=36 gio_aon=21 wl_on=out:0|in:0 bt_on=... uarta24-27=uart0,uart0,uart0,uart0 aon_gpio0=... l2=main_irq:spi244,bsc_irq:spi242,cpu_l2:spi238 ok`
-- `[otp] serial=<16 hex> mac=2c:cf:67:xx:xx:xx wifi=<mac+1>`
+- `[otp] serial=<16 hex> mac=02:00:00:00:00:1A wifi=<mac+1>`
 - `[sdio] ... pinmux=D0 sd2-fsel-before=... writes=N` unchanged; `[brcmf] mac ... dtb` (or `otp` if the DTB lacks it).
 - `[bt] uarta D0 mux24-27=4444 gpio29-fsel=0 ...` unchanged format.
 

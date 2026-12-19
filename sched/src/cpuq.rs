@@ -68,6 +68,9 @@ pub struct CpuQueue {
     queued: [u64; OCC_WORDS],
     /// Bit `w` set ⇔ `queued[w] != 0`: scans visit only non-empty words.
     summary: [u64; SUM_WORDS],
+    /// Queued slots that were light when queued (`SchedSlot::yl == 1`), and their count.
+    light: [u64; OCC_WORDS],
+    pub nlight: u32,
     pub nr: u32,
     pub min_vr: u64,
     pub curr: u32,
@@ -77,7 +80,7 @@ pub struct CpuQueue {
 }
 
 impl CpuQueue {
-    const fn new() -> Self { Self { queued: [0; OCC_WORDS], summary: [0; SUM_WORDS], nr: 0, min_vr: 0, curr: 0, last_pick_cands: 0 } }
+    const fn new() -> Self { Self { queued: [0; OCC_WORDS], summary: [0; SUM_WORDS], light: [0; OCC_WORDS], nlight: 0, nr: 0, min_vr: 0, curr: 0, last_pick_cands: 0 } }
 
     #[inline]
     pub fn is_queued(&self, idx: usize) -> bool { self.queued[idx / 64] & (1u64 << (idx % 64)) != 0 }
@@ -102,6 +105,8 @@ pub static RQ: [RqLock; MAX_CPUS] = [const { RqLock::new() }; MAX_CPUS];
 /// there (+1), the queue's monotonic minimum vruntime and its current
 /// minimum (`VT`, non-monotonic: what the tick balance compares).
 pub static NR_QUEUED: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
+/// Queued tasks that are yield-light (not counted as load by the tick balance).
+pub static NR_LIGHT: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 pub static CURR: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 pub static MIN_VR: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 pub static VT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -301,6 +306,11 @@ impl RqGuard {
         q.summary[idx / 4096] |= 1u64 << ((idx / 64) % 64);
         q.nr += 1;
         NR_QUEUED[c].store(q.nr, Ordering::Relaxed);
+        if s.yl.load(Ordering::Relaxed) == 1 {
+            q.light[idx / 64] |= 1u64 << (idx % 64);
+            q.nlight += 1;
+            NR_LIGHT[c].store(q.nlight, Ordering::Relaxed);
+        }
         s.cpu.store(c as u32, Ordering::Release);
         s.q_gen.store(s.gen.load(Ordering::Relaxed), Ordering::Relaxed);
         s.on_rq.store(c as u32 + 1, Ordering::Relaxed);
@@ -320,6 +330,11 @@ impl RqGuard {
             if q.queued[idx / 64] == 0 { q.summary[idx / 4096] &= !(1u64 << ((idx / 64) % 64)); }
             q.nr -= 1;
             NR_QUEUED[c].store(q.nr, Ordering::Relaxed);
+            if q.light[idx / 64] & b != 0 {
+                q.light[idx / 64] &= !b;
+                q.nlight -= 1;
+                NR_LIGHT[c].store(q.nlight, Ordering::Relaxed);
+            }
         } else {
             slot::RQ_BAD.fetch_add(1, Ordering::Relaxed);
         }
@@ -443,6 +458,8 @@ impl RqGuard {
                 bits &= bits - 1;
                 if !pickable(i) || filtered(i) || !slot::allowed(i, dst) { continue; }
                 if bal && tk.wrapping_sub(LAST_PULL[i].load(Ordering::Relaxed)) < PULL_HOLD_TICKS { continue; }
+                // A balance pull moves load: a yield-light task carries none.
+                if bal && self.light[w] & (1u64 << (i % 64)) != 0 { continue; }
                 let v = slot::vr(i);
                 if pick.map_or(true, |(_, b)| v < b) { pick = Some((i, v)); }
             }
@@ -526,6 +543,13 @@ fn strand_pull(g: &mut RqGuard, me: usize) -> bool {
     moved
 }
 
+/// 1 if CPU `c` is running a task that is not yield-light, else 0.
+#[inline]
+fn curr_heavy(c: usize) -> u32 {
+    let k = CURR[c].load(Ordering::Relaxed);
+    (k != 0 && SCHED[k as usize - 1].yl.load(Ordering::Relaxed) != 1) as u32
+}
+
 /// Tick balance (once per tick per CPU, at its first pick after the tick):
 /// - count: some CPU's load (queued + running) is ≥ 2 above our queue
 ///   length (our previous task is already requeued) → take its most
@@ -539,16 +563,20 @@ fn tick_balance(g: &mut RqGuard, me: usize) {
     let n = crate::active_cpus();
     if n <= 1 { return; }
     if ANY_MISPLACED.load(Ordering::Relaxed) { strand_pull(g, me); }
-    let my_nr = g.nr;
-    let my_load = my_nr + (CURR[me].load(Ordering::Relaxed) != 0) as u32;
+    // Load counts tasks that use CPU: yield-light ones (a `sched_yield` spinner
+    // runs for microseconds) are left out, else a queue of one compute task plus
+    // a few yielders looks as loaded as one of three compute tasks and the
+    // spinners behind it get a CPU each at the others' expense.
+    let my_nr = g.nr - g.nlight;
+    let my_load = my_nr + curr_heavy(me);
     let my_vt = match g.most_lagging(me) { Some(i) => slot::vr(i), None => return };
     let mut cnt: Option<(usize, u32)> = None;
     let mut lag: Option<(usize, u64)> = None;
     for c in 0..n {
         if c == me { continue; }
-        let nr = NR_QUEUED[c].load(Ordering::Relaxed);
+        let nr = NR_QUEUED[c].load(Ordering::Relaxed).saturating_sub(NR_LIGHT[c].load(Ordering::Relaxed));
         if nr == 0 { continue; }
-        let load = nr + (CURR[c].load(Ordering::Relaxed) != 0) as u32;
+        let load = nr + curr_heavy(c);
         if load >= my_nr + 2 && cnt.map_or(true, |(_, b)| load > b) { cnt = Some((c, load)); }
         let vt = VT[c].load(Ordering::Relaxed);
         if load > my_load && my_vt > vt.saturating_add(VT_PULL_THRESH) && lag.map_or(true, |(_, b)| my_vt - vt > b) {

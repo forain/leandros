@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 17] = ["blkbatch", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace"];
+const EXTRA: [&str; 18] = ["msrcall", "blkbatch", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -110,6 +110,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "irqpanic" => t_irqpanic(),
             "spinfw" => t_spinfw(fw.as_deref()),
             "elcheck" => t_elcheck(),
+            "msrcall" => t_msrcall(),
             "kvmswitch" => t_kvmswitch(),
             "svmswitch" => t_svmswitch(),
             _ => continue,
@@ -255,6 +256,94 @@ fn t_elcheck() -> T {
             t.check(hyp::host_hcr() & hyp::HCR_TGE != 0, "EL2 host has HCR_EL2.TGE set");
             t.check(arch_aarch64::gic::ppi_virt_timer() == 26, "host tick is CNTHP (INTID 26), not CNTV (27)");
         }
+    }
+    t
+}
+
+// ── msrcall (lane msrcall) ───────────────────────────────────────────────────
+
+/// `ktest=msrcall`: read the TSC (MSR 0x10) on every CPU through the cross-CPU call (from a
+/// kthread that migrates freely), refuse a non-allowlisted MSR, an absent CPU, and cross-check topology.
+fn t_msrcall() -> T {
+    let mut t = T::new("msrcall");
+    #[cfg(not(target_arch = "x86_64"))]
+    { t.skip("x86_64 only"); }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::kmod::exports::{kapi_rdmsr_allowed, kapi_cpu_topo, kapi_cpu_count};
+        let n = kapi_cpu_count() as i32;
+        say!("msrcall: {} cpus", n);
+        // Let the boot-time userspace burst settle: syscalls run with IF=0, so a CPU inside a long one cannot take the IPI.
+        while now() < 5_000_000_000 { kthread::msleep(50); }
+        t.check(n >= 1, "at least one cpu");
+        let mut tsc = 0u64;
+        for _round in 0..200 {
+            for c in 0..n {
+                tsc = 0;
+                let r = kapi_rdmsr_allowed(c, 0x10, &mut tsc);
+                if r != 0 || tsc == 0 { t.check(false, &alloc::format!("rdmsr 0x10 on cpu {} -> {} ({:#x})", c, r, tsc)); return t; }
+            }
+        }
+        t.check(true, "TSC read on every cpu, 200 rounds");
+        let mut a = 0u64; let mut b = 0u64;
+        t.check(kapi_rdmsr_allowed(0, 0x10, &mut a) == 0 && kapi_rdmsr_allowed(n - 1, 0x10, &mut b) == 0, "first and last cpu read");
+        t.check(kapi_rdmsr_allowed(-1, 0x10, &mut a) == 0, "package scope (-1) read");
+        let mut v = 0u64;
+        t.check(kapi_rdmsr_allowed(0, 0xC000_0080, &mut v) == -1, "EFER refused with -EPERM (cpu 0)");
+        t.check(kapi_rdmsr_allowed(n - 1, 0x1B, &mut v) == -1, "APIC_BASE refused with -EPERM (remote)");
+        t.check(kapi_rdmsr_allowed(n, 0x10, &mut v) == -19, "absent cpu -> -ENODEV");
+        t.check(kapi_rdmsr_allowed(0, 0x10, core::ptr::null_mut()) == -22, "null out -> -EINVAL");
+        t.check(crate::kmod::exports::kapi_wrmsr_allowed(0, 0xC000_0080, 0) == -1, "wrmsr EFER refused with -EPERM");
+        t.check(crate::kmod::exports::kapi_wrmsr_allowed(0, 0x10, 0) == -1 && crate::kmod::exports::kapi_wrmsr_allowed(-1, 0x611, 0) == -1, "wrmsr TSC / RAPL energy refused (only the power limits are writable)");
+        // An allowlisted MSR the machine may lack: ok or -EIO, never a hang or a crash.
+        let r = kapi_rdmsr_allowed(n - 1, 0x611, &mut v);
+        t.check(r == 0 || r == -5, "RAPL energy: value or -EIO");
+        // Concurrent all-to-all: every CPU tags itself via TSC_AUX, then 4 threads call each other
+        // 10k times each. No -EAGAIN under no load, and no answer from the wrong CPU.
+        if n >= 2 {
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut tag = Vec::new();
+            for _ in 0..n {
+                let stop = stop.clone();
+                if let Some(h) = kthread::spawn("msrtag", move || {
+                    let t0 = now();
+                    while !stop.load(Ordering::Relaxed) && now() - t0 < 300_000_000 {
+                        sched::preempt_disable();
+                        let me = unsafe { arch_x86_64::smp::arch_cpu_id() } as u64;
+                        arch_x86_64::cpufreq::wrmsr_safe(0xC000_0103, me);
+                        sched::preempt_enable();
+                        core::hint::spin_loop();
+                    }
+                }) { tag.push(h); }
+            }
+            for h in &tag { h.join_timeout(5_000_000_000); }
+            let (eagain, wrong, errs, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+            let mut ths = Vec::new();
+            for w in 0..n.max(4) {
+                let (eagain, wrong, errs, done) = (eagain.clone(), wrong.clone(), errs.clone(), done.clone());
+                if let Some(h) = kthread::spawn("msrstress", move || {
+                    for i in 0..10_000i32 {
+                        let c = (w + 1 + i) % n;
+                        let mut v = 0u64;
+                        match kapi_rdmsr_allowed(c, 0xC000_0103, &mut v) {
+                            0 => { if v != c as u64 { wrong.fetch_add(1, Ordering::Relaxed); } }
+                            -11 => { eagain.fetch_add(1, Ordering::Relaxed); }
+                            _ => { errs.fetch_add(1, Ordering::Relaxed); }
+                        }
+                    }
+                    done.fetch_add(1, Ordering::Relaxed);
+                }) { ths.push(h); }
+            }
+            for h in &ths { t.check(h.join_timeout(60_000_000_000), "msrstress join"); }
+            say!("msrcall: stress done={} eagain={} wrong={} errs={}", done.load(Ordering::Relaxed), eagain.load(Ordering::Relaxed), wrong.load(Ordering::Relaxed), errs.load(Ordering::Relaxed));
+            t.check(wrong.load(Ordering::Relaxed) == 0, "no wrong-CPU answer");
+            t.check(eagain.load(Ordering::Relaxed) == 0, "no -EAGAIN under no load");
+            t.check(errs.load(Ordering::Relaxed) == 0, "no other errors");
+        }
+        let mut topo = [0u32; 4];
+        t.check(kapi_cpu_topo(0, topo.as_mut_ptr()) == 0, "topology of cpu 0");
+        say!("msrcall: cpu0 topo apic/smt/core/pkg = {:?}; last tsc {:#x}", topo, tsc);
+        t.check(kapi_cpu_topo(n as u32, topo.as_mut_ptr()) == -19, "topology of absent cpu -> -ENODEV");
     }
     t
 }
@@ -2113,16 +2202,57 @@ fn t_kva() -> T {
             unsafe { (mm::phys_to_virt(blk + off) as *mut u64).write_volatile(0xFEED_F00D_1234_5678); }
             t.check(unsafe { ((b + off) as *const u64).read_volatile() } == 0xFEED_F00D_1234_5678,
                 "big mapping translates correctly near its end");
-            let to0 = mm::paging::tlbstat::TIMEOUTS.load(core::sync::atomic::Ordering::Relaxed);
             kva::iounmap(b);
             let again = kva::ioremap(blk as u64, 4096, CacheMode::Uncached).unwrap_or(0);
-            // A range whose unmap flush every CPU acked is reused first (its page tables are already there);
-            // one whose flush timed out is held back until the cursor wraps.
-            let acked = mm::paging::tlbstat::TIMEOUTS.load(core::sync::atomic::Ordering::Relaxed) == to0;
-            t.check(again != 0 && if acked { again == b } else { again > b }, "freed range reused when acked, held back when not");
+            // A range whose own unmap flush every CPU acked is reused first (its page tables are already
+            // there); one whose flush is still outstanding is parked until its ticket completes.
+            t.check(again != 0 && kva::in_window(again), "map after a big unmap succeeds (range reused, or parked until its flush completes)");
             kva::iounmap(again);
         }
         mm::buddy::free(blk, order);
+    }
+    // Unacked shootdown: the frames are parked (never reused), then freed after the next acked unmap.
+    {
+        let base_parked = kva::parked_frames();
+        let mut fr = Vec::new();
+        for _ in 0..4 { fr.push(mm::buddy::alloc(0).unwrap()); }
+        let blocks: Vec<(usize, usize)> = fr.iter().map(|&p| (p, 0usize)).collect();
+        let pgs: Vec<u64> = fr.iter().map(|&p| p as u64).collect();
+        let v = kva::vmap(&pgs, CacheMode::WriteBack);
+        t.check(v.is_some(), "vmap 4 frames for the parking test");
+        kva::set_force_unacked(true);
+        let ok = v.map_or(false, |v| kva::unmap_and_free(v, &blocks));
+        t.check(ok, "unmap_and_free (unacked)");
+        t.check(kva::parked_frames() == base_parked + 4, &format!("unacked: 4 frames parked ({} -> {})", base_parked, kva::parked_frames()));
+        // While parked none of them may be handed out again.
+        let mut grabbed = Vec::new();
+        let mut reused = false;
+        for _ in 0..2048 {
+            match mm::buddy::alloc(0) { Some(p) => { if fr.contains(&p) { reused = true; } grabbed.push(p); } None => break }
+        }
+        t.check(!reused, "no parked frame reallocated while parked");
+        for p in grabbed { mm::buddy::free(p, 0); }
+        // A decoupled free while unacked also parks.
+        let extra = mm::buddy::alloc(0).unwrap();
+        kva::free_frames(extra, 0, kva::buddy_free);
+        t.check(kva::parked_frames() == base_parked + 5, "free_frames joins the parked entry while unacked");
+        kva::set_force_unacked(false);
+        let probe = mm::buddy::alloc(0).unwrap();
+        let w = kva::vmap(&[probe as u64], CacheMode::WriteBack);
+        t.check(w.map_or(false, |w| kva::unmap_and_free(w, &[(probe, 0)])), "acked unmap_and_free");
+        kva::drain(true); // the earlier unacked ticket may still wait for a slow vCPU's ack: bounded wait
+        t.check(kva::parked_frames() == base_parked, "acked shootdown drains the parked frames");
+        // Freed again: an unmapped frame can be freed straight away now.
+        let q = mm::buddy::alloc(0).unwrap();
+        kva::free_frames(q, 0, kva::buddy_free);
+        t.check(kva::parked_frames() == base_parked, "free_frames frees at once when acked");
+    }
+    // Drain ordering: entries kept by a drain go BEFORE those pushed meanwhile, so the newest ticket stays last
+    // (frames attached via last_mut() must belong to the newest ticket).
+    {
+        let mut cur = alloc::vec![3u32, 4];
+        kva::restore_order(alloc::vec![1u32, 2], &mut cur);
+        t.check(cur == [1, 2, 3, 4] && cur.last() == Some(&4), "drain keeps the newest parked ticket last");
     }
     let (live1, pages1, _) = kva::stats();
     t.check(live1 == live0 && pages1 == pages0, &format!("no mappings leaked ({} -> {} live)", live0, live1));

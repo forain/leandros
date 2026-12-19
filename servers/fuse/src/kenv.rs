@@ -28,6 +28,10 @@ mod imp {
     #[inline] pub fn poll_commit() { sched::block_on_poll_commit() }
     #[inline] pub fn poll_cancel() { sched::block_on_poll_cancel() }
 
+    /// Fill guard read before a request (`ServeBind::fill_begin`).
+    #[derive(Clone, Copy)]
+    pub struct FillTok { pub seq: u64, pub ep: u64 }
+
     /// The kernel's `Serve` of this mount (direct calls).
     pub struct ServeBind { serve: Once<Weak<Serve>>, port: AtomicU32 }
     impl ServeBind {
@@ -46,12 +50,16 @@ mod imp {
         pub fn inval_entry(&self, parent: u64, name: &[u8]) { if let Some(s) = self.sv() { s.inval_entry(parent, name); } }
         pub fn drop_inode(&self, ino: u64) { if let Some(s) = self.sv() { s.drop_inode(ino); } }
         pub fn seed(&self, dir: u64, name: &[u8], e: &Entry) { if let Some(s) = self.sv() { s.seed(&vfs_server::FSCORE_HOST, dir, name, e); } }
-        /// `inval_seq` to read before a request whose reply `seed_fill` will cache.
-        pub fn fill_seq(&self) -> u64 { self.sv().map_or(0, |s| s.fill_seq()) }
-        /// Cache a read-only reply's entry as a fill (dropped if an invalidation ran since `seq`).
-        /// Namespace epoch to read before the same request.
-        pub fn fill_epoch(&self) -> u64 { self.sv().map_or(0, |s| s.fill_epoch()) }
-        pub fn seed_fill(&self, dir: u64, name: &[u8], e: &Entry, seq: u64, ep: u64) { if let Some(s) = self.sv() { s.seed_fill_ep(&vfs_server::FSCORE_HOST, dir, name, e, seq, ep); } }
+        /// The guard counters to read BEFORE a request whose reply `seed_fill(_v)` will cache (a fill, not a mutation).
+        pub fn fill_begin(&self) -> Option<FillTok> { self.sv().map(|s| FillTok { seq: s.fill_seq(), ep: s.fill_epoch() }) }
+        /// Cache a read-only reply's entry as a fill (dropped if an invalidation ran since the token).
+        pub fn seed_fill(&self, dir: u64, name: &[u8], e: &Entry, t: &FillTok) { if let Some(s) = self.sv() { s.seed_fill_ep(&vfs_server::FSCORE_HOST, dir, name, e, t.seq, t.ep); } }
+        /// `seed_fill` for the entries of one reply.
+        pub fn seed_fill_v(&self, dir: u64, ents: &[(&[u8], &Entry)], t: &FillTok) {
+            if let Some(s) = self.sv() { for (n, e) in ents { s.seed_fill_ep(&vfs_server::FSCORE_HOST, dir, n, e, t.seq, t.ep); } }
+        }
+        /// Drop the generic caches of `ino`; the file system's own cache is already dropped, `invalidate` is not called back.
+        pub fn inval_inode_nocb(&self, ino: u64, off: u64, len: u64) { if let Some(s) = self.sv() { s.inval_inode_nocb(ino, off, len); } }
         /// Attributes of `ino` (cached, else asked of the filesystem).
         pub fn attr(&self, ino: u64) -> R<Attr> {
             let s = self.sv().ok_or(EIO)?;
@@ -68,6 +76,7 @@ mod imp {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::{Acquire, Release, Relaxed}};
     use fscore::*;
     use kmod_fs::abi::sys_fsk as k;
+    pub use kmod_fs::abi::KFillTok as FillTok;
     use kmod_fs::kstore::ModKStore;
     use kmod_rt::kmod_abi::sys as ks;
 
@@ -118,10 +127,22 @@ mod imp {
         pub fn inval_entry(&self, parent: u64, name: &[u8]) { if let Some(sb) = self.sb() { unsafe { k::kapi_serve_inval_entry(sb, parent, name.as_ptr(), name.len()); } } }
         pub fn drop_inode(&self, ino: u64) { if let Some(sb) = self.sb() { unsafe { k::kapi_serve_drop_inode(sb, ino); } } }
         pub fn seed(&self, dir: u64, name: &[u8], e: &Entry) { if let Some(sb) = self.sb() { unsafe { k::kapi_serve_seed(sb, dir, name.as_ptr(), name.len(), e); } } }
-        // The module ABI has no fill entry point (a stable-ABI change): a loadable fuse keeps the plain seed.
-        pub fn fill_seq(&self) -> u64 { 0 }
-        pub fn fill_epoch(&self) -> u64 { 0 }
-        pub fn seed_fill(&self, dir: u64, name: &[u8], e: &Entry, _seq: u64, _ep: u64) { self.seed(dir, name, e); }
+        /// The opaque fill token of the kernel (`kapi_serve_fill_begin`), read before the request. None: no live mount.
+        pub fn fill_begin(&self) -> Option<FillTok> {
+            let mut t = FillTok { size: core::mem::size_of::<FillTok>() as u32, ..Default::default() };
+            if unsafe { k::kapi_serve_fill_begin(self.sb()?, &mut t) } == 0 { Some(t) } else { None }
+        }
+        pub fn seed_fill(&self, dir: u64, name: &[u8], e: &Entry, t: &FillTok) {
+            if let Some(sb) = self.sb() { unsafe { k::kapi_serve_seed_fill(sb, dir, name.as_ptr(), name.len(), e, t); } }
+        }
+        /// One kernel call (one mount lookup) for the whole reply.
+        pub fn seed_fill_v(&self, dir: u64, ents: &[(&[u8], &Entry)], t: &FillTok) {
+            let Some(sb) = self.sb() else { return };
+            let v: alloc::vec::Vec<kmod_fs::abi::KSeedEnt> = ents.iter().map(|(n, e)| kmod_fs::abi::KSeedEnt { size: core::mem::size_of::<kmod_fs::abi::KSeedEnt>() as u32, _pad: 0, name: n.as_ptr(), nlen: n.len(), ent: *e as *const Entry }).collect();
+            if !v.is_empty() { unsafe { k::kapi_serve_seed_fill_v(sb, dir, v.as_ptr(), v.len(), t); } }
+        }
+        /// The module dropped its own cache already (`KINV_NOCB`: the kernel does not enter the `invalidate` slot).
+        pub fn inval_inode_nocb(&self, ino: u64, off: u64, len: u64) { if let Some(sb) = self.sb() { unsafe { k::kapi_serve_inval_inode2(sb, ino, off, len, kmod_fs::abi::KINV_NOCB); } } }
         pub fn attr(&self, ino: u64) -> R<Attr> {
             let sb = self.sb().ok_or(EIO)?;
             let (mut a, mut g) = (Attr::default(), 0u32);

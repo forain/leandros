@@ -714,6 +714,10 @@ pub mod netdev {
             if hit { self.irq_wakes.fetch_add(1, Ordering::Relaxed); } else { self.timer_wakes.fetch_add(1, Ordering::Relaxed); }
             hit
         }
+
+        /// Park until an event (no deadline of its own; the caller has a watchdog). A module has no untimed kapi wait,
+        /// so this is a one-hour timed wait in a loop-free form: the wake source is `notify`.
+        pub fn wait_untimed(&self, seen: &mut u64) { self.wait(seen, 3_600_000); }
     }
 }
 
@@ -763,6 +767,91 @@ pub mod gfx {
     /// Register the panel backlight provider. 0, -22 no callbacks. Withdrawn if the module's init fails.
     pub fn backlight_register(get: Option<KBlGetFn>, set: Option<KBlSetFn>, ctx: usize) -> i32 {
         unsafe { sys::kapi_backlight_register(owner(), get, set, ctx) }
+    }
+}
+
+pub mod thermal {
+    use super::*;
+    use kmod_abi::thermal::{KHwmonOps, KThermalClassOps, KTzOps};
+    /// The `thermal` core module: hand over the class table (permanent).
+    pub fn class_register(ops: &KThermalClassOps) -> i32 {
+        unsafe { sys::kapi_thermal_class_register(owner(), ops as *const _ as *const u8, core::mem::size_of::<KThermalClassOps>()) }
+    }
+    /// A zone: its id, or -errno (-19 no thermal core loaded).
+    pub fn zone_register(ops: &KTzOps) -> i32 {
+        unsafe { sys::kapi_thermal_zone_register(owner(), ops as *const _ as *const u8, core::mem::size_of::<KTzOps>()) }
+    }
+    pub fn zone_unregister(id: u32) -> i32 { unsafe { sys::kapi_thermal_zone_unregister(owner(), id) } }
+    pub fn hwmon_register(ops: &KHwmonOps) -> i32 {
+        unsafe { sys::kapi_hwmon_register(owner(), ops as *const _ as *const u8, core::mem::size_of::<KHwmonOps>()) }
+    }
+    pub fn hwmon_unregister(id: u32) -> i32 { unsafe { sys::kapi_hwmon_unregister(owner(), id) } }
+    pub fn update(id: u32) { unsafe { sys::kapi_thermal_update(id) } }
+    /// Critical temperature: orderly power-off (SIGUSR2 to init) with a kernel fallback.
+    pub fn hw_protection_poweroff(reason: &str) { unsafe { sys::kapi_hw_protection_poweroff(reason.as_ptr(), reason.len()) } }
+    /// Allow-listed MSR (msrcall) of `cpu`: the value (>= 0, top bit dropped) or -errno (-1 not allowed, -11 not reachable).
+    pub fn rdmsr_allowed(cpu: u32, msr: u32) -> i64 {
+        let mut v = 0u64;
+        let r = unsafe { sys::kapi_rdmsr_allowed(cpu as i32, msr, &mut v) };
+        if r < 0 { r } else { (v & (i64::MAX as u64)) as i64 }
+    }
+    /// APIC id of dense CPU index `cpu`, or -errno.
+    pub fn cpu_topo(cpu: u32) -> i64 {
+        let mut t = [0u32; 4];
+        let r = unsafe { sys::kapi_cpu_topo(cpu, t.as_mut_ptr()) };
+        if r < 0 { r } else { t[0] as i64 }
+    }
+    pub fn trips_changed(id: u32) { unsafe { sys::kapi_thermal_trips_changed(id) } }
+}
+
+/// Allowlisted MSR access (x86_64; -38 elsewhere): reads of the thermal/residency/RAPL MSRs, writes of the RAPL power limits only.
+pub mod msr {
+    use super::*;
+    /// Read `msr` on logical CPU `cpu` (-1 = package scope): Ok(value) or Err(-errno).
+    pub fn read(cpu: i32, msr: u32) -> Result<u64, i64> {
+        let mut v = 0u64;
+        match unsafe { sys::kapi_rdmsr_allowed(cpu, msr, &mut v) } { 0 => Ok(v), e => Err(e) }
+    }
+    /// Write `val` (RAPL power-limit MSRs only, -1 otherwise). The caller has checked CAP_SYS_ADMIN.
+    pub fn write(cpu: i32, msr: u32, val: u64) -> Result<(), i64> {
+        match unsafe { sys::kapi_wrmsr_allowed(cpu, msr, val) } { 0 => Ok(()), e => Err(e) }
+    }
+}
+
+/// The powercap (RAPL) provider seam: one `KPowercapOps` table per module, withdrawn on unload.
+pub mod powercap {
+    use super::*;
+    use kmod_abi::powercap::KPowercapOps;
+    pub fn register(ops: &KPowercapOps) -> i32 {
+        unsafe { sys::kapi_powercap_register(owner(), ops as *const _ as *const u8, core::mem::size_of::<KPowercapOps>()) }
+    }
+    pub fn unregister() -> i32 { unsafe { sys::kapi_powercap_unregister(owner()) } }
+}
+
+/// Read-only ACPI namespace access (thermal zones, lane acpitz): handles are > 0, errors negative errnos.
+pub mod acpi {
+    use super::*;
+    pub const KIND_THERMAL: u32 = 0;
+    /// The `idx`-th ThermalZone: handle, -2 past the end, -11 interpreter not usable now.
+    pub fn find_kind(kind: u32, idx: u32) -> i64 { unsafe { sys::kapi_acpi_find_kind(kind, idx) } }
+    pub fn path(handle: i64, buf: &mut [u8]) -> isize { unsafe { sys::kapi_acpi_path(handle, buf.as_mut_ptr(), buf.len()) } }
+    /// Integer method `name` (4 bytes) of `handle`: Ok(value), Err(-ENOENT / -EIO / -EAGAIN).
+    pub fn eval_int(handle: i64, name: &[u8; 4]) -> Result<u64, i32> {
+        let mut v = 0u64;
+        match unsafe { sys::kapi_acpi_eval_int(handle, name.as_ptr(), &mut v) } { 0 => Ok(v), e => Err(e) }
+    }
+    /// `cb(ctx, code)` on every Notify() of `handle` (must not block). Registration id or -errno.
+    pub fn notify_register(handle: i64, cb: extern "C" fn(usize, u32), ctx: usize) -> i64 {
+        unsafe { sys::kapi_acpi_notify_register(owner(), handle, cb, ctx) }
+    }
+    pub fn notify_unregister(id: i64) -> i32 { unsafe { sys::kapi_acpi_notify_unregister(owner(), id) } }
+}
+
+pub mod smn {
+    /// Read-only AMD SMN register read (node 0 only). `None`: no AMD root complex or address not allowed.
+    pub fn read(node: u32, addr: u32) -> Option<u32> {
+        let mut v = 0u32;
+        if unsafe { kmod_abi::sys::kapi_amd_smn_read(node, addr, &mut v) } == 0 { Some(v) } else { None }
     }
 }
 

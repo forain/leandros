@@ -354,7 +354,7 @@ impl fscore::SuperOps for F2fsFs {
             let user_blocks = (ms.sb.seg_cnt_main as u64).saturating_sub(lx_ovp_segs(ms) as u64 + LX_RESERVE_SEGS as u64) * bps;
             let total = ms.sb.block_count.saturating_sub(ms.sb.segment0_blkaddr as u64);
             let total = if total == 0 { (ms.sb.seg_cnt_main as u64 * bps).max(1) } else { total };
-            let free = user_blocks.saturating_sub(ms.valid_blocks);
+            let free = user_blocks.saturating_sub(ms.valid_blocks + ms.reserved_blocks);
             let nodes = (ms.sb.seg_cnt_nat as u64 / 2) * bps * NAT_ENTRY_PER_BLK as u64;
             Ok(StatFs {
                 magic: vfs_server::F2FS_MAGIC as u32, bsize: BLOCK_SIZE as u32, blocks: total, bfree: free, bavail: free,
@@ -411,6 +411,12 @@ impl fscore::InodeOps for F2fsFs {
         let s = *s;
         self.wr(cx.pid, |ms| {
             if nat_lookup(ms, i) == 0 { return Err(X_ESTALE); }
+            // The set-id kill of a write (`CX_KILLPRIV`, only `Serve::kill_priv_g` sets it) is the kernel's own
+            // change: no owner check, and only S_ISUID/S_ISGID of the live mode are ever cleared.
+            if cx._rsvd & fscore::types::CX_KILLPRIV != 0 && s.mask == sa::MODE {
+                mret(&kill_setid_req(ms, i, s.mode))?;
+                return attr_of(ms, i);
+            }
             let cred = ms.cred;
             if s.mask & (sa::UID | sa::GID) != 0 {
                 let u = if s.mask & sa::UID != 0 { s.uid } else { u32::MAX };

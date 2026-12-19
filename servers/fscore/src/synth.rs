@@ -87,6 +87,8 @@ impl Spec {
     pub fn attr_cx_rw(show: ShowCx, store: Store) -> Spec { Spec { kind: Kind::AttrCx { show, store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false } }
     /// Read-only attribute whose text depends on the caller and on the token of its gate (see [`Spec::gated`]).
     pub fn attr_tok(show: ShowTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: None, size: 0 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    /// Writable [`Spec::attr_tok`]: show and store both get the open-time gate token of the handle.
+    pub fn attr_tok_rw(show: ShowTok, store: StoreTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: Some(store), size: 0 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false } }
     /// Attach a permission gate: asked at open (and, for directories and links, on every walk through the node).
     pub fn gated(mut self, g: Gate) -> Spec { self.gate = Some(g); self }
     /// With a gate: the gate alone decides write opens (the generic owner/mode check is skipped for them).

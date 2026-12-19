@@ -1203,6 +1203,11 @@ extern "C" {
     fn arch_set_user_gs(base: u64);
     fn arch_cpu_id() -> usize;
     fn arch_timer_check_alive() -> bool;
+    /// Park this CPU until an interrupt (or a monitored-line write); IRQs masked on entry and exit.
+    fn arch_cpu_idle(cpu: usize);
+    /// x86_64: touch the target's MWAIT line after `PREEMPT_NEEDED` (no-op unless MWAIT idle is on).
+    #[cfg(target_arch = "x86_64")]
+    fn arch_cpuidle_kick(cpu: usize);
     /// Arm this CPU's one-shot timer for the absolute `monotonic_ns()` instant
     /// `deadline_ns` if it is sooner than whatever is armed already.
     fn arch_timer_arm_deadline(deadline_ns: u64);
@@ -1247,6 +1252,12 @@ pub fn active_cpu_count() -> usize {
     n.clamp(1, MAX_CPUS)
 }
 
+/// `PREEMPT_NEEDED[cpu]` is set (the idle path re-checks it after MONITOR).
+#[inline]
+pub fn preempt_pending(cpu: usize) -> bool {
+    cpu < MAX_CPUS && PREEMPT_NEEDED[cpu].load(Ordering::Acquire)
+}
+
 /// Mark `cpu` as needing a reschedule and, if it is a remote CPU, kick it
 /// with a reschedule IPI so it acts on the flag promptly (an idle CPU is
 /// sitting in `hlt`/`wfi`; a busy one preempts at the IPI return path).
@@ -1255,6 +1266,9 @@ pub fn trigger_preempt(cpu: usize) {
     if cpu >= MAX_CPUS { return; }
     PREEMPT_NEEDED[cpu].store(true, Ordering::Release);
     if cpu != unsafe { cpu_id() } {
+        // After the flag, before the IPI (the IPI is always sent): wakes a CPU parked in MWAIT early.
+        #[cfg(target_arch = "x86_64")]
+        unsafe { arch_cpuidle_kick(cpu); }
         ipi_note(core::panic::Location::caller());
         unsafe { arch_send_resched_ipi(cpu); }
     }
@@ -3466,6 +3480,54 @@ pub fn strict_links() -> bool {
     RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.strict_links)
 }
 
+
+/// Tasks inside the kernel's own exec open (a cheap "anyone at all" gate for the per-task flag).
+pub static EXEC_OPEN_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Mark the calling task as inside a kernel exec open (state 1).
+pub fn exec_open_enter() {
+    let pid = current_pid();
+    let mut rq = RUN_QUEUE.lock();
+    if let Some(t) = rq.find_pid_mut(pid) {
+        if t.exec_open == 0 { EXEC_OPEN_N.fetch_add(1, Ordering::Release); }
+        t.exec_open = 1;
+    }
+}
+/// Leave the exec open; the state bits (2: a filesystem consulted the flag, so its answer, a refusal included, is
+/// final; 4: it found the file unreadable for the caller), 0 when no exec open was active.
+pub fn exec_open_leave() -> u8 {
+    let pid = current_pid();
+    let mut rq = RUN_QUEUE.lock();
+    match rq.find_pid_mut(pid) {
+        Some(t) if t.exec_open != 0 => {
+            let st = t.exec_open;
+            t.exec_open = 0;
+            EXEC_OPEN_N.fetch_sub(1, Ordering::Release);
+            st
+        }
+        _ => 0,
+    }
+}
+/// The calling task is in a kernel exec open. `honour`: the caller applies exec semantics (records it).
+pub fn exec_open_query(honour: bool) -> bool {
+    if EXEC_OPEN_N.load(Ordering::Acquire) == 0 { return false; }
+    let pid = current_pid();
+    let mut rq = RUN_QUEUE.lock();
+    match rq.find_pid_mut(pid) {
+        Some(t) if t.exec_open != 0 => { if honour { t.exec_open |= 2; } true }
+        _ => false,
+    }
+}
+
+/// The filesystem that applied the exec open found the file unreadable for the caller (Linux `would_dump`: the new
+/// image is not dumpable, so neither ptrace nor /proc/<pid>/mem of another process can read an execute-only binary).
+pub fn exec_open_unreadable() {
+    if EXEC_OPEN_N.load(Ordering::Acquire) == 0 { return; }
+    let pid = current_pid();
+    let mut rq = RUN_QUEUE.lock();
+    if let Some(t) = rq.find_pid_mut(pid) { if t.exec_open != 0 { t.exec_open |= 4; } }
+}
+
 /// Sticky: set by the first `set_strict_links(true)`, never cleared.
 static ANY_STRICT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -4031,7 +4093,7 @@ pub fn set_current_fsid(id: u32, gid: bool) -> u32 {
             let kind = if gid { 1 } else { 0 };
             let ok_ns = ns::from_k(kind, t.userns.id(), id).is_some();
             if id != u32::MAX && ok_ns && (id == r || id == e || id == s || id == f || setid_priv(t, gid)) {
-                if gid { t.fsgid = id; } else { t.fsuid = id; }
+                if gid { t.fsgid = id; } else { t.fsuid = id; caps::on_fsuid_change(t, f); }
             }
             (f, before)
         }
@@ -5114,7 +5176,7 @@ pub fn wake_poll_tagged(tag: u64) {
     };
     let (woken, allmask) = woken;
     wakestat::note(core::panic::Location::caller(), tag != POLL_TAG_ALL, woken, allmask as usize);
-    if idlestat::ENABLED {
+    if idlestat::enabled() {
         idlestat::note_wake(core::panic::Location::caller(), tag == POLL_TAG_ALL, woken);
     }
     if woken == 1 { wake_up_an_idle_cpu_sync(); } else if woken > 1 { wake_up_an_idle_cpu(); }
@@ -5141,7 +5203,7 @@ pub fn wake_poll_key(key: u64) {
     let (woken, allmask) = woken;
     wakestat::note(core::panic::Location::caller(), true, woken, allmask as usize);
     prof::stamp(20);
-    if idlestat::ENABLED {
+    if idlestat::enabled() {
         idlestat::note_wake(core::panic::Location::caller(), false, woken);
     }
     if woken == 1 { wake_up_an_idle_cpu_sync(); } else if woken > 1 { wake_up_an_idle_cpu(); }
@@ -5339,7 +5401,7 @@ pub fn try_wake_poll_tagged(tag: u64) -> bool {
             let allmask = wakestat::LAST_ALLMASK.load(Ordering::Relaxed);
             drop(rq);
             wakestat::note(core::panic::Location::caller(), tag != POLL_TAG_ALL, woken, allmask as usize);
-            if idlestat::ENABLED {
+            if idlestat::enabled() {
                 idlestat::note_wake(core::panic::Location::caller(), tag == POLL_TAG_ALL, woken);
             }
             if woken > 0 { wake_up_an_idle_cpu(); }
@@ -5471,7 +5533,7 @@ pub fn service_poll_deadlines_keyed(now: u64, timerfd_tags: u64, keys: &WakeKeys
             if woken > 0 {
                 wakestat::note(core::panic::Location::caller(), timerfd_tags != POLL_TAG_ALL, woken, 0);
             }
-            if idlestat::ENABLED && woken > 0 {
+            if idlestat::enabled() && woken > 0 {
                 idlestat::note_wake(core::panic::Location::caller(), timerfd_tags == POLL_TAG_ALL, woken);
             }
             if woken > 0 { wake_up_an_idle_cpu(); }
@@ -6574,6 +6636,13 @@ pub fn irq_window() {
     // timer, not a busy one; the arch hook re-arms it (one counter read
     // otherwise). Silent-wedge hardening, 2026-09-15.
     unsafe { arch_timer_check_alive(); }
+}
+
+/// `sched_yield(2)`: mark the running task's dispatch as ending in a yield (the tick
+/// balance then treats it as light, `slot::SchedSlot::yl`) and give up the CPU.
+pub fn sched_yield_hint() {
+    if let Some(i) = current_slot_idx() { slot::slot(i).yl.store(2, Ordering::Relaxed); }
+    yield_now("syscall_yield");
 }
 
 pub fn yield_now(reason: &str) {
@@ -7879,7 +7948,15 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             // No frame for a user page: OOM policy (sched/src/oom.rs), then retry
             // the access. Nothing left to kill: pid 1 waits for memory to come
             // back; anyone else dies of the fault, as before.
-            if oom::on_fault_oom() { return true; }
+            // A failed kernel-heap allocation (a multi-page PageVec directory or
+            // written bitmap: one buddy block of order > 0) is also Fault::Oom,
+            // but frames are not short, so the OOM policy says "retry" at once and
+            // the same fault would come back forever. Bound that: the same task at
+            // the same page failing again with frames available is retried a few
+            // times, then fails like an OOM with nothing to kill.
+            if !mm::buddy::below_reserve(64) {
+                if oom_heap_retry(pid, addr) { yield_now("oom: heap retry"); return true; }
+            } else if oom::on_fault_oom() { return true; }
             if current_tgid() == 1 { yield_now("oom: init waits"); return true; }
             if !quiet { report_segv(pid, addr, is_write); }
             false
@@ -7894,6 +7971,26 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             false
         }
     }
+}
+
+/// Per-CPU streak of Fault::Oom with frames available: (tid, page, count, last ns).
+static OOM_HEAP_STREAK: [[core::sync::atomic::AtomicU64; 4]; MAX_CPUS] =
+    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 4] }; MAX_CPUS];
+/// Retries of one (task, page) heap-OOM fault before it fails.
+const OOM_HEAP_RETRIES: u64 = 16;
+
+/// May the heap-OOM fault of `pid` at `addr` be retried? False after
+/// [`OOM_HEAP_RETRIES`] consecutive ones (within 1 s of each other) on this CPU.
+fn oom_heap_retry(pid: Pid, addr: usize) -> bool {
+    let s = &OOM_HEAP_STREAK[unsafe { cpu_id() } % MAX_CPUS];
+    let now = unsafe { arch_monotonic_ns() };
+    let (tid, page) = (pid as u64, (addr & !0xfff) as u64);
+    let same = s[0].load(Ordering::Relaxed) == tid && s[1].load(Ordering::Relaxed) == page
+        && now.saturating_sub(s[3].load(Ordering::Relaxed)) < 1_000_000_000;
+    let n = if same { s[2].load(Ordering::Relaxed) + 1 } else { 1 };
+    s[0].store(tid, Ordering::Relaxed); s[1].store(page, Ordering::Relaxed);
+    s[2].store(n, Ordering::Relaxed); s[3].store(now, Ordering::Relaxed);
+    n <= OOM_HEAP_RETRIES
 }
 
 /// The faulting PC, recorded by the arch fault handler just before it calls
@@ -8817,7 +8914,7 @@ fn scheduler_run_loop() -> ! {
             // PC sampler and the syscall-time census name the right one.
             CUR_SYSCALL[id].store(sc_saved.0, Ordering::Relaxed);
             sysacct::on_dispatch(id, sc_saved.0, sc_saved.1, sc_saved.2, dispatched_ns);
-            if idlestat::ENABLED {
+            if idlestat::enabled() {
                 let l = LAST_SYSCALL[(dispatched_pid as usize) & 1023].load(Ordering::Relaxed);
                 let sc = if (l >> 32) as u32 == dispatched_pid && l & 1 != 0 {
                     ((l >> 1) & 0x7FFF_FFFF) as u32
@@ -9217,19 +9314,16 @@ fn scheduler_run_loop() -> ! {
             if IDLE_SINCE[id].load(Ordering::Relaxed) == 0 {
                 IDLE_SINCE[id].store(monotonic_ns().max(1), Ordering::Relaxed);
             }
-            unsafe {
-                #[cfg(target_arch = "x86_64")]
-                core::arch::asm!("sti; hlt; cli");
-                #[cfg(target_arch = "aarch64")]
-                core::arch::asm!("msr daifclr, #2; wfi; msr daifset, #2");
-            }
+            // x86_64: HLT by default, POLL/MWAIT by knob (arch cpuidle);
+            // aarch64: wfi. Entered and left with IRQs masked.
+            unsafe { arch_cpu_idle(id); }
             // Woken from idle (any interrupt): cheap dead-local-tick check (one
             // rdtsc on the live path, see timer::check_alive).
             #[cfg(target_arch = "x86_64")]
             unsafe { arch_timer_check_alive(); }
             let idle_ns = unsafe { arch_monotonic_ns() }.saturating_sub(t_idle);
             CPU_IDLE_NS[id.min(MAX_CPUS - 1)].fetch_add(idle_ns, Ordering::Relaxed);
-            if idlestat::ENABLED {
+            if idlestat::enabled() {
                 idlestat::on_idle(id, idle_ns);
             }
         }

@@ -1,4 +1,4 @@
-# design piwifiap 2026-10-28: "BSS 84:78:48:d8:7e:79 rejects with reason 2 on every boot"
+# design piwifiap 2026-10-28: "BSS 02:00:00:00:10:12 rejects with reason 2 on every boot"
 
 ## Verdict
 
@@ -128,7 +128,7 @@ serial-only, and the log contains no sysbus or NM line at all.
 0. Baseline, current good kernel: after kexec, run `cat /proc/net/nic | grep rsn_`. Expect
    `rsn_assoc_fw: unavailable` and the first autoconnect to fail with reason 2.
 1. H1/H2 split, no code needed. Right after boot, and before autoconnect, run
-   `netctl connect Anvara --bssid 74:83:c2:b7:ec:19` as the first join.
+   `netctl connect Anvara --bssid 02:00:00:00:10:13` as the first join.
    - Failure (reason 2 or 17, after msg2) means H1 is confirmed.
    - Success, followed by a later 84:78 success, means H2 (the AP side).
 2. Trial kernel with 1a only (`wpaie=1` knob, so not late). On the first join, expect

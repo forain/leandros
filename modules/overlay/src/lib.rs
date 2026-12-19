@@ -80,6 +80,8 @@ impl FsType for OvlType {
             Some(w) if st.want_ro == 0 => overlay_server::OvlFs::new_rw(layers, st.userxattr != 0, st.cx, w),
             _ => overlay_server::OvlFs::new(layers, st.has_upper != 0, st.userxattr != 0, st.cx),
         }?;
+        // `st.redir` is 0 from an older kernel (its shorter struct never writes it): default follow, never create. See KOvlStage.
+        if st.redir & 8 != 0 { built.set_redirect(st.redir & 1 != 0, st.redir & 2 != 0); }
         built.set_inval_sb(Arc::new(|sb, ino, off, len| { unsafe { sys_fsk::kapi_serve_pc_inval(sb, ino, off, len); } }));
         Ok(built)
     }

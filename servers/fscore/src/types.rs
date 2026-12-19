@@ -290,13 +290,17 @@ pub struct Cx {
     pub fsgid: u32,
     pub userns: u32,
     pub ngroups: u32,
-    /// Reserved (zero).
+    /// Reserved, zero except for the `CX_*` flags below.
     pub _rsvd: u32,
     pub groups: [u32; CX_NGROUPS],
 }
 impl Default for Cx {
     fn default() -> Cx { Cx { caps: 0, pid: 0, fsuid: 0, fsgid: 0, userns: 0, ngroups: 0, _rsvd: 0, groups: [0; CX_NGROUPS] } }
 }
+/// `Cx::_rsvd` flag: the call is the filesystem layer's own (the set-id kill of a write, Linux
+/// `file_remove_privs` -> `notify_change` as the kernel): a `setattr` carrying it applies the mode without
+/// the caller's chmod permission checks (the writer is not the owner, and need not be).
+pub const CX_KILLPRIV: u32 = 1;
 const _: () = assert!(core::mem::size_of::<Cx>() == 160 && core::mem::align_of::<Cx>() == 8);
 impl Cx {
     pub fn root() -> Cx { Cx { caps: u64::MAX, ..Cx::default() } }

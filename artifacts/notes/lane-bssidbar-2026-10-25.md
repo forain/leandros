@@ -20,9 +20,9 @@ Commit 589d1889 (+ merges of main). Files: drivers/src/iwl_agg.rs, iwlwifi.rs, i
 - Guard: sim_bar_hole (recipient holds its window at a hole for 300 s and drops frames beyond it; ACK-clocked sender).
   RED with the old on_ba: resume None, 804 delivered, 0 BARs (stalled). GREEN: resumes after 2 ms with 1 BAR. Failing BARs -> teardown after 3.
   Host tests 166/166; wifisim `ba-hole-bar` + `ba-bar-fail-teardown` ok; aarch64 regress PASS (after main b8a9ef77 harness fix).
-- Laptop trial 9323598ad2 (main 9323598a), 3 tries: soft switch to 84:78:48:d8:7e:79 plus 3x 24 MiB pushes, switching back after 6 min:
+- Laptop trial 9323598ad2 (main 9323598a), 3 tries: soft switch to 02:00:00:00:10:12 plus 3x 24 MiB pushes, switching back after 6 min:
   every push rc=0 (47-123 s). Max ping gap 5 / 8 / 4 s, first reply 2 s after the switch, no outage, no deauth. BAR log lines present
-  (e.g. "BAR TID 0 SSN 39 (partial BAs 9, single failures 1)"). Back on 74:83:c2:ba:21:df. PROMOTED (good sha 74be66f3).
+  (e.g. "BAR TID 0 SSN 39 (partial BAs 9, single failures 1)"). Back on 02:00:00:00:10:15. PROMOTED (good sha 74be66f3).
 - Caveat: the old outage did not reproduce often (1 time out of several), so "fixed" means 3 of 3 clean tries.
 
 ## Open

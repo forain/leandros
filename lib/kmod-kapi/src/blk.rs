@@ -91,6 +91,8 @@ pub mod env {
             out
         }
         pub fn serial_debug_dec(v: u64) { serial_debug(&alloc::format!("{}", v)); }
+        /// One whole log line (the kernel's `pci::serial_line`; `kapi_log` adds the newline).
+        pub fn serial_line(args: core::fmt::Arguments) { serial_debug(&alloc::format!("{}", args)); }
     }
 
     pub use crate::irq;

@@ -72,6 +72,11 @@ pub trait Host: Sync {
     fn jail_root(&self) -> Vec<u8> { Vec::new() }
     /// The caller is chrooted (`jail_root` longer than "/"), without building the path.
     fn jailed(&self) -> bool { self.jail_root().len() > 1 }
+    /// The calling thread is inside the kernel's own exec open (Linux `open_exec`/FMODE_EXEC): the open of a regular
+    /// file needs MAY_EXEC on the inode, not read. Set only by the kernel, never by an open flag.
+    fn exec_open(&self) -> bool { false }
+    /// The exec open found the file unreadable for the caller (Linux `would_dump`: the image is not dumpable).
+    fn exec_unreadable(&self) {}
     fn log(&self, _s: &str) {}
     /// A named-FIFO pipe ring keyed `(port, payload)` (the open reply's `gen24 << 32 | ino32`) is still in use (open end or
     /// buffered data). Default: always, so nothing is ever pruned.
@@ -594,12 +599,16 @@ impl Serve {
         self.cgen.fetch_add(1, SeqCst);
     }
     /// Remote invalidation: drop the cached attributes/ACL of `ino` and tell the filesystem.
-    pub fn inval_inode(&self, ino: u64, off: u64, len: u64) {
+    pub fn inval_inode(&self, ino: u64, off: u64, len: u64) { self.inval_inode_cb(ino, off, len, true); }
+    /// `inval_inode` for a caller that already dropped the filesystem's own cache (a module's `KINV_NOCB`): the generic
+    /// caches and generations move as usual, `FsOps::invalidate` is not called back.
+    pub fn inval_inode_nocb(&self, ino: u64, off: u64, len: u64) { self.inval_inode_cb(ino, off, len, false); }
+    fn inval_inode_cb(&self, ino: u64, off: u64, len: u64, cb: bool) {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
         let g = &self.igen[gi_ino(ino)];
         g.fetch_add(1, SeqCst);
         self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
-        self.fs.invalidate(Ino(ino), off, len);
+        if cb { self.fs.invalidate(Ino(ino), off, len); }
         g.fetch_add(1, SeqCst);
         self.cgen.fetch_add(1, SeqCst);
     }
@@ -1859,6 +1868,8 @@ impl Serve {
         let acc = flags & O_ACCMODE;
         let kind = node.v.attr.kind();
         let dir = kind == S_IFDIR;
+        let exec_open = host.exec_open();
+        if exec_open && kind != S_IFREG { return erv(EACCES); }
         match kind {
             S_IFREG | S_IFDIR => {}
             // O_PATH names any kind (crun opens the device nodes it just made with it); no permission check.
@@ -1893,10 +1904,12 @@ impl Serve {
         let mut want = 0u8;
         if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
         if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
+        if exec_open { want = if acc == 0 { xattr::MAY_EXEC } else { return erv(EACCES) }; }
         if flags & O_PATH != 0 && kind != S_IFREG && kind != S_IFDIR { want = 0; }
         // A gate that decides write opens itself (/proc/sys) replaces the owner/mode check of the write bit; it runs in `open` below.
         let chk = if node.v.attr.attributes & ATTR_GATE_WR != 0 { want & !xattr::MAY_WRITE } else { want };
         if !self.mayl(lc, &node.v, chk) { return erv(EACCES); }
+        if exec_open && !self.mayl(lc, &node.v, xattr::MAY_READ) { host.exec_unreadable(); }
         let trunc = !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations();
         self.fs.open_window();
         let fast = if dir { self.fs.open_dir_fast(Ino(node.ino)) } else { None };

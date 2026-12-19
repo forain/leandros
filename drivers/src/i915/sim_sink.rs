@@ -59,6 +59,13 @@ impl SimSink {
     /// A link loss as a short HPD pulse would report it.
     pub fn lose_link(&mut self) { self.trained = false; self.dpcd[0x201] |= 0x02; }
 
+    /// Make the sink a branch device (dongle/hub, DOWNSTREAMPORT_PRESENT) with `n` sinks behind it.
+    pub fn set_branch(&mut self, n: u8) { self.dpcd[5] |= 1; self.dpcd[0x200] = (n & 0x3f) | (n & 0x40) << 1; }
+
+    /// A sink plugged into / unplugged from behind the branch device; the dongle reports it
+    /// with a short HPD pulse (the caller raises the pulse).
+    pub fn set_sink_count(&mut self, n: u8) { self.dpcd[0x200] = (n & 0x3f) | (n & 0x40) << 1; }
+
     fn lanes(&self) -> usize { (self.dpcd[0x101] & 0x1f) as usize }
 
     /// Status bytes 0x202..0x207 for the current DPCD/PHY state.
@@ -133,11 +140,11 @@ impl AuxSink for SimSink {
             9 => {
                 if len > 16 { return Err("sim sink: long read"); }
                 let mut out = [0u8; 16];
-                if addr >= 0x202 && addr < 0x208 {
+                for i in 0..len { out[i] = self.dpcd[addr + i]; }
+                // Link status 0x202..0x207 is live state, also when read as part of 0x200..0x205.
+                if addr < 0x208 && addr + len > 0x202 {
                     let st = self.status(regs);
-                    for i in 0..len { out[i] = *st.get(addr - 0x202 + i).unwrap_or(&0); }
-                } else {
-                    for i in 0..len { out[i] = self.dpcd[addr + i]; }
+                    for i in 0..len { let a = addr + i; if (0x202..0x208).contains(&a) { out[i] = st[a - 0x202]; } }
                 }
                 rx[0] = 0;
                 rx[1..1 + len].copy_from_slice(&out[..len]);

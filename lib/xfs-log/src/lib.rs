@@ -20,6 +20,7 @@ pub mod space;
 pub mod write;
 pub mod dir;
 pub mod ns;
+pub mod attr;
 
 pub use items::*;
 pub use log::*;
@@ -31,6 +32,7 @@ pub use bmap::*;
 pub use file::*;
 pub use dir::*;
 pub use ns::*;
+pub use attr::*;
 pub use write::*;
 
 use xfs_core::Error as CoreError;

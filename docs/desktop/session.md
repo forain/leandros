@@ -125,6 +125,22 @@ reaches the session busd, and the "system" services below are activated there, a
 session user. Without the alias, `Connection::system()` fails at `connect()` and
 cosmic-settings-daemon's theme watcher retries in a loop.
 
+### The real system bus (dbus-daemon)
+
+Since lane fp-bus a second, real system bus runs beside the session buses: Alpine's `dbus-daemon`
+(packages `dbus`, `dbus-daemon-launch-helper`, [ports/alpine/world](../../ports/alpine/world)) supervised by
+runit ([userland/svc/service/dbus](../../userland/svc/service/dbus/run); opt out with `dbus=0` on the kernel
+command line). It listens on `/run/dbus/system_bus_socket`, drops to the `messagebus` user (uid/gid 106), enforces
+`/usr/share/dbus-1/system.d` policy (default: nobody owns a name or calls a method unless a policy file says so) and
+starts services from `/usr/share/dbus-1/system-services` as their `User=` through the setuid
+`dbus-daemon-launch-helper` (root:messagebus 04750). This is the bus fprintd needs
+(see the fingerprint-reader notes in [pc.md](../hardware/pc.md)); the COSMIC session still aliases `DBUS_SYSTEM_BUS_ADDRESS` to its session
+busd, so the desktop facades above are unchanged. The `leandros-sysbus` PolicyKit1 facade is activatable here as root
+(`ports/dbus/system-pkg`): it grants fprintd's `net.reactivated.fprint.device.verify`/`enroll` to any local uid
+(resolved from the bus with `GetConnectionUnixUser` for `system-bus-name` subjects), everything else to root only.
+`/bin/systembus-test` (runtests suite `sysbus`) checks the round trips, activation as a non-root user and the policy
+denials. Alpine's own `dbus-run-session` and `session.conf` are dropped from the image: the session bus stays busd.
+
 The **greeter** is the opposite case: `/etc/profile` and `greeter-env` *unset*
 `DBUS_SYSTEM_BUS_ADDRESS`. cosmic-greeter calls `user_data_dbus()` against
 `com.system76.CosmicGreeter` before it builds any window; that name belongs to

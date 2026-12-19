@@ -2,6 +2,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 pub fn init(_cmdline: &str) -> usize { 0 }
+pub fn proc_text() -> Option<String> { None }
 pub fn shutdown_all() {}
 pub fn kexec_disable() -> Vec<String> { Vec::new() }
 pub fn set_writable(_name: &str) -> bool { false }
@@ -19,4 +20,3 @@ pub struct Ident {
 }
 pub fn ident(_name: &str) -> Option<(Ident, u32)> { None }
 pub fn amazon_root_writable(_is_boot: &dyn Fn(&str) -> bool) {}
-pub fn proc_text() -> Option<String> { None }

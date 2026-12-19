@@ -34,6 +34,8 @@
 //! the maximum per kind for `/proc/kstackstat`.
 
 use core::sync::atomic::{AtomicUsize, Ordering::*};
+extern crate alloc;
+use alloc::vec::Vec;
 use spin::Mutex;
 use crate::paging::PageFlags;
 use crate::kva::{KVA_BASE, KVA_SIZE, KSTACK_RESERVE};
@@ -83,7 +85,7 @@ static MAX_DEPTH: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static ALLOCS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static FREES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static EVICTIONS: AtomicUsize = AtomicUsize::new(0);
-static LEAKED_SLOTS: AtomicUsize = AtomicUsize::new(0);
+static LEAKED_SLOTS: AtomicUsize = AtomicUsize::new(0); // never incremented any more: unacked batches are parked
 static FALLBACKS: AtomicUsize = AtomicUsize::new(0);
 /// Freed task stacks by depth, 4 KiB buckets (bucket 32 = the whole 128 KiB).
 static HIST: [AtomicUsize; 33] = [const { AtomicUsize::new(0) }; 33];
@@ -201,6 +203,7 @@ fn depth_of(base: usize, size: usize) -> usize {
 /// is not up yet, out of slots, or out of memory (callers then fall back to a
 /// plain buddy stack).
 pub fn alloc(kind: Kind) -> Option<usize> {
+    drain(false);
     let mut mapped = None;
     let idx;
     {
@@ -300,6 +303,39 @@ pub fn free(base: usize) -> bool {
     true
 }
 
+/// Slots unmapped by a flush that not every CPU acknowledged in time: neither the frames nor the VA
+/// slots are reused until THIS flush's ticket completes (acks latch, so a later poll succeeds).
+struct Parked { t: crate::paging::FlushTicket, slots: Vec<(u16, usize, usize)> } // (idx, phys, order)
+static PARKED: Mutex<Vec<Parked>> = Mutex::new(Vec::new());
+static PARKED_LEN: AtomicUsize = AtomicUsize::new(0);
+static PARKED_SLOTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Stack slots currently parked behind an unacked shootdown.
+pub fn parked() -> usize { PARKED_SLOTS.load(Relaxed) }
+
+/// Release parked batches whose flush completed. `wait`: bounded wait for the others (call with no
+/// lock held; used before OOM). Cheap when nothing is parked.
+pub fn drain(wait: bool) {
+    if PARKED_LEN.load(Relaxed) == 0 { return; }
+    let list = core::mem::take(&mut *PARKED.lock());
+    PARKED_LEN.fetch_sub(list.len(), Relaxed);
+    let mut keep = Vec::new();
+    let mut timed_out = false;
+    for mut p in list {
+        let done = if wait && !timed_out { crate::paging::flush_wait(&mut p.t) } else { crate::paging::flush_poll(&mut p.t) };
+        if done {
+            for &(idx, phys, order) in &p.slots { crate::buddy::free(phys, order); give_back_idx(idx as usize); }
+            PARKED_SLOTS.fetch_sub(p.slots.len(), Relaxed);
+        } else { timed_out = true; keep.push(p); }
+    }
+    if !keep.is_empty() {
+        PARKED_LEN.fetch_add(keep.len(), Relaxed);
+        let mut g = PARKED.lock();
+        keep.append(&mut g);
+        *g = keep;
+    }
+}
+
 fn evict_batch(idxs: &[u16]) {
     let mut phys = [(0usize, 0usize); EVICT];
     {
@@ -310,23 +346,29 @@ fn evict_batch(idxs: &[u16]) {
             st.phys[i] = 0;
         }
     }
-    let to0 = crate::paging::tlbstat::TIMEOUTS.load(Relaxed);
     for (k, &i) in idxs.iter().enumerate() {
         let kind = if phys[k].1 == Kind::Cpu as usize { Kind::Cpu } else { Kind::Task };
         unmap_slot(i as usize, kind);
     }
     // One flush for the whole batch, reaching EVERY online CPU (a CPU idling
-    // or reaping on the kernel CR3 may have probed these stacks).
-    crate::paging::tlb_shootdown_kernel();
-    let acked = crate::paging::tlbstat::TIMEOUTS.load(Relaxed) == to0;
+    // or reaping on the kernel CR3 may have probed these stacks). Acked is decided from THIS flush's
+    // own ticket, never from a global counter.
+    let mut t = crate::paging::tlb_shootdown_kernel_start();
+    let acked = crate::paging::flush_wait(&mut t);
     EVICTIONS.fetch_add(idxs.len(), Relaxed);
-    for (k, &i) in idxs.iter().enumerate() {
-        // Unacked flush: a remote TLB may still hold the stack, so neither
-        // the frames nor the VA slot are reused (leaked instead).
-        if acked {
-            crate::buddy::free(phys[k].0, if phys[k].1 == Kind::Cpu as usize { Kind::Cpu.order() } else { Kind::Task.order() });
+    let order_of = |k: usize| if phys[k].1 == Kind::Cpu as usize { Kind::Cpu.order() } else { Kind::Task.order() };
+    if acked {
+        for (k, &i) in idxs.iter().enumerate() {
+            crate::buddy::free(phys[k].0, order_of(k));
             give_back_idx(i as usize);
-        } else { LEAKED_SLOTS.fetch_add(1, Relaxed); }
+        }
+        drain(false);
+    } else {
+        // A remote TLB may still hold the stacks: park them until this ticket completes.
+        let slots: Vec<(u16, usize, usize)> = idxs.iter().enumerate().map(|(k, &i)| (i, phys[k].0, order_of(k))).collect();
+        PARKED_SLOTS.fetch_add(slots.len(), Relaxed);
+        PARKED_LEN.fetch_add(1, Relaxed);
+        PARKED.lock().push(Parked { t, slots });
     }
 }
 
@@ -432,6 +474,7 @@ pub fn render(out: &mut alloc::string::String) {
     let _ = writeln!(out, "frees_task {}", FREES[0].load(Relaxed));
     let _ = writeln!(out, "evictions {}", EVICTIONS.load(Relaxed));
     let _ = writeln!(out, "leaked_slots {}", LEAKED_SLOTS.load(Relaxed));
+    let _ = writeln!(out, "parked_slots {}", PARKED_SLOTS.load(Relaxed));
     let _ = writeln!(out, "unguarded_fallbacks {}", FALLBACKS.load(Relaxed));
     let _ = writeln!(out, "trace {}", TRACE.load(Relaxed) as u8);
     let _ = write!(out, "depth_hist_4k");
@@ -449,5 +492,3 @@ pub fn render(out: &mut alloc::string::String) {
     let f = EXTRA.load(Relaxed);
     if f != 0 { let f: fn(&mut alloc::string::String) = unsafe { core::mem::transmute(f) }; f(out); }
 }
-
-extern crate alloc;

@@ -567,6 +567,7 @@ pub unsafe extern "C" fn sched_ap_entry() -> ! {
     if seed_cpu_id_fastpath().is_none() {
         // Not a CPU smp_init started (cannot happen with the claim protocol);
         // stay out of every per-CPU table.
+        // Park: cli;hlt only, never MWAIT (cpuidle.rs).
         loop { core::arch::asm!("cli", "hlt"); }
     }
     apic::init();

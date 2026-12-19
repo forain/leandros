@@ -22,6 +22,7 @@ pub fn run(_env: &BootEnv) {}
 pub fn kexec_quiesce() -> alloc::vec::Vec<String> { alloc::vec::Vec::new() }
 pub fn pm_suspend() -> Result<String, String> { Ok(String::new()) }
 pub fn pm_resume() -> Result<String, String> { Ok(String::new()) }
+pub fn lastclose() {}
 pub fn proc_text() -> Option<String> { crate::drm_class::proc_text() }
 pub fn set_tmpfs_census(f: fn() -> Option<[u64; 9]>) { crate::drm_class::set_tmpfs_census(f) }
 pub fn prime_dedup(obj: u32) -> bool { crate::drm_class::prime_dedup(obj) }

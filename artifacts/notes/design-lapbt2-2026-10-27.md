@@ -110,13 +110,13 @@ only where x86 differs.
    reboot; checks over SSH:
    - `dmesg | grep btusb` -> `/dev/hci0 ready`; `ls -l /dev/hci0` = crw------- 10,137.
    - `ps -e | grep -E 'btd|bthid'` -> both running (started by init).
-   - `btctl show` -> bdaddr `B4:69:21:8C:5A:7C`, manufacturer 2 (Intel), state ready.
+   - `btctl show` -> bdaddr `02:00:00:00:10:10`, manufacturer 2 (Intel), state ready.
    - `btctl scan 10` -> at least one BR/EDR or LE device; record count + RSSI.
    - Idle cost: `/proc` wake stats for the `btusb` thread before/after the pump-sleep fix
      (review item 5); target < 20 wakes/s with nobody holding /dev/hci0 open... note btd
      holds it, so measure with btd running too.
-5. Pairing (needs the user): ask the user to put the **8BitDo Lite 2 (E4:17:D8:82:A2:0A)** in
-   pairing mode (per the Pi procedure), then `btctl pair E4:17:D8:82:A2:0A`; expect RESULT 0,
+5. Pairing (needs the user): ask the user to put the **8BitDo Lite 2 (02:00:00:00:10:11)** in
+   pairing mode (per the Pi procedure), then `btctl pair 02:00:00:00:10:11`; expect RESULT 0,
    a line in `/var/lib/bluetooth/linkkeys`; bthid connects PSM 0x11/0x13; `/dev/input/event*`
    for the pad appears; `evtest`-style read shows button presses. Then power-cycle the pad:
    it reconnects with no commands (bthid). Then reboot the laptop: reconnects again (keys on

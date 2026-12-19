@@ -239,6 +239,26 @@ impl OvlFs {
         r
     }
 
+    /// The path (`/a/b`, root = empty) at which the lower layers hold directory `ino`: its own redirect when it has one,
+    /// else the parent's lower path plus its name.
+    fn lower_path(&self, ino: u64) -> R<Vec<u8>> {
+        let n = self.node(ino)?;
+        let (pino, name) = n.parent.lock().clone();
+        if pino == ino { return Ok(Vec::new()); }
+        let (li, r) = self.top(&n);
+        if self.has_upper && li == 0 {
+            if let Some(rd) = self.redirect_of(r) {
+                if rd[0] == b'/' { return Ok(rd); }
+                let mut p = self.lower_path(pino)?;
+                p.push(b'/'); p.extend_from_slice(&rd);
+                return Ok(p);
+            }
+        }
+        let mut p = self.lower_path(pino)?;
+        p.push(b'/'); p.extend_from_slice(&name);
+        Ok(p)
+    }
+
     fn dir_empty(&self, ino: u64) -> R<bool> { Ok(self.build_snapshot(ino)?.len() <= 2) }
 
     pub(crate) fn w_create(&self, dir: Ino, name: &[u8], nn: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
@@ -361,14 +381,19 @@ impl OvlFs {
                 if !self.dir_empty(d.ino.0)? { return Err(ENOTEMPTY); }
             } else if d.attr.is_dir() { return Err(EISDIR); }
         }
+        let mut redirect: Option<Vec<u8>> = None;
         if isdir {
-            // redirect_dir is off: only a directory that exists in the upper layer alone can move.
-            let st = sn.stack.lock();
-            if !(st.len() == 1 && st[0].0 == 0) { return Err(EXDEV); }
+            // Without redirect_dir=on only a directory that exists in the upper layer alone can move; a merged or lower
+            // one moves with an `overlay.redirect` naming where its lower layers hold it.
+            let upper_only = { let st = sn.stack.lock(); st.len() == 1 && st[0].0 == 0 };
+            if !upper_only {
+                if !self.redirect_on.load(Ordering::Relaxed) { return Err(EXDEV); }
+                redirect = Some(self.lower_path(se.ino.0)?);
+            }
         }
         let spup = self.copy_up(od.0, false)?;
         let dpup = self.copy_up(nd.0, false)?;
-        let up = if isdir { self.top(&sn).1 } else { self.copy_up(se.ino.0, true)? };
+        let up = if isdir { if redirect.is_some() { self.copy_up(se.ino.0, false)? } else { self.top(&sn).1 } } else { self.copy_up(se.ino.0, true)? };
         let sdstack: Vec<(u16, Ino)> = self.node(od.0)?.stack.lock().clone();
         let ddstack: Vec<(u16, Ino)> = self.node(nd.0)?.stack.lock().clone();
         let src_lower = self.lower_has(&sdstack, on)?;
@@ -383,7 +408,8 @@ impl OvlFs {
                 self.rm_rf(self.workd, &t);
             }
         }
-        if isdir && dst_lower { fs.xattr_set(up, self.opaque_ns(), b"overlay.opaque", b"y", 0)?; }
+        if let Some(r) = &redirect { fs.xattr_set(up, self.opaque_ns(), b"overlay.redirect", r, 0)?; }
+        else if isdir && dst_lower { fs.xattr_set(up, self.opaque_ns(), b"overlay.opaque", b"y", 0)?; }
         fs.rename(spup, on, dpup, nn, RenameFlags(0), &self.cx)?;
         if src_lower { self.place_whiteout(spup, on)?; }
         self.ne(spup, on); self.ne(dpup, nn); self.nt(spup); self.nt(dpup); self.nt(up);

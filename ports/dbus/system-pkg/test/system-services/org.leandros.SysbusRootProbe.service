@@ -1,0 +1,6 @@
+# System-bus activation self-test: a root-only service. Policy lets only root call it, so a non-root caller must be
+# refused before the launch helper ever runs it.
+[D-BUS Service]
+Name=org.leandros.SysbusRootProbe
+Exec=/bin/dbusprobe --serve org.leandros.SysbusRootProbe
+User=root

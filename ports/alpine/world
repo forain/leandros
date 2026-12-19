@@ -14,6 +14,9 @@ nano
 openssh-sftp-server
 ncurses-terminfo-base
 dbus-libs
+# System D-Bus (lane fp-bus): dbus-daemon + launch helper + dbus-send/monitor. userland/svc/service/dbus runs it under runit.
+dbus
+dbus-daemon-launch-helper
 libffi
 wayland-libs-client
 wayland-libs-server

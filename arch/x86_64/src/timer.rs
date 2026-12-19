@@ -146,6 +146,20 @@ pub fn tsc_invariant() -> bool {
     }
 }
 
+/// TSC of this CPU's next timer event: the earlier of the next global-grid
+/// tick and the armed one-shot deadline. Call with IRQs masked (idle path).
+/// `None` before the grid exists.
+pub fn next_event_tsc() -> Option<u64> {
+    let per = TSC_PER_TICK.load(Ordering::Relaxed);
+    let grid = GRID_TSC.load(Ordering::Relaxed);
+    if per == 0 || grid == 0 { return None; }
+    let now = rdtsc();
+    let tick = if now <= grid { grid } else { grid.wrapping_add(((now - grid) / per + 1) * per) };
+    let cpu = unsafe { super::smp::arch_cpu_id() }.min(TIMER_MAX_CPUS - 1);
+    let os = ONESHOT_TSC[cpu].load(Ordering::Relaxed);
+    Some(tick.min(os))
+}
+
 /// Ticks the BSP has had to account without their own interrupt (diagnostic).
 pub fn catch_up_ticks() -> u64 {
     CATCH_UP_TICKS.load(Ordering::Relaxed)

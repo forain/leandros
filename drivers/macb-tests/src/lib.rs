@@ -349,9 +349,9 @@ mod tests {
         assert_eq!(ncfgr_base(2 << 25) & NCFGR_DBW_MASK, 1 << NCFGR_DBW_SHIFT);
         assert_eq!(num_queues(0), 1);
         assert_eq!(num_queues(DCFG6_DAW64 | 0b1110), 4);
-        let mac = [0x2c, 0xcf, 0x67, 0x01, 0x02, 0x03];
+        let mac = [0x02, 0x00, 0x00, 0x01, 0x02, 0x03];
         let (b, t) = sa_from_mac(&mac);
-        assert_eq!((b, t), (0x0167_cf2c, 0x0302));
+        assert_eq!((b, t), (0x0100_0002, 0x0302));
         assert_eq!(mac_from_sa(b, t), mac);
         assert!(mac_valid(&mac));
         assert!(!mac_valid(&[0; 6]));
@@ -424,7 +424,7 @@ mod tests {
 
     #[test]
     fn dtb_gem_lookup() {
-        let mac = [0x2c, 0xcf, 0x67, 0xaa, 0xbb, 0xcc];
+        let mac = [0x02, 0x00, 0x00, 0xaa, 0xbb, 0xcc];
         let g = fdt_find_gem(&rp1_tree(mac, Some("okay\0")));
         assert_eq!(g, GemDt { found: true, mac: Some(mac), phy_mode: Some(PhyMode::RgmiiId), phy_addr: Some(1) });
         // Firmware did not fill the address in: no MAC, the rest still found.

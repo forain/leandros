@@ -550,6 +550,37 @@ fn kernel_power_off() -> ! {
     }
 }
 
+/// Critical-temperature protection (Linux `hw_protection_shutdown`, lane thermcrit). Once per boot: log the
+/// reason at emergency level (flushed into the persistent klog so the next boot can show it), send SIGUSR2
+/// to init (its orderly power-off request: stop the session, remount read-only, reboot(2) power-off) and arm
+/// a fallback thread that calls `kernel_power_off` after `thermal.emergency_ms` (default 20000) if no
+/// shutdown has begun by then. Without a running init the fallback alone does it.
+pub fn hw_protection_poweroff(reason: &str) {
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    if ARMED.swap(true, Ordering::AcqRel) { return; }
+    serial_print_str(&alloc::format!("[THERMAL] EMERGENCY: {}; powering off\n", reason));
+    crate::klog::flush_now();
+    let delay_ms = opt("thermal.emergency_ms").and_then(|v| v.parse::<u64>().ok()).unwrap_or(20_000);
+    let init = sched::init_pid();
+    if init != 0 {
+        const SIGUSR2: u32 = 12;
+        let r = sched::deliver_signal_process(init, SIGUSR2, sched::task::SigInfo::KERNEL);
+        serial_print_str(&alloc::format!("[THERMAL] SIGUSR2 to init (pid {}): {}\n", init, r));
+    } else {
+        serial_print_str("[THERMAL] init not running yet; kernel fallback only\n");
+    }
+    let spawned = sched::kthread::spawn("thermal-emerg", move || {
+        sched::kthread::msleep(delay_ms);
+        if shutting_down() {
+            serial_print_str("[THERMAL] shutdown in progress; fallback stands down\n");
+            return;
+        }
+        serial_print_str(&alloc::format!("[THERMAL] init did not power off within {} ms; kernel power-off\n", delay_ms));
+        kernel_power_off();
+    });
+    if spawned.is_none() { serial_print_str("[THERMAL] fallback thread failed to start\n"); }
+}
+
 /// Linux `device_shutdown()` for restart and power-off: every registered
 /// DMA engine (Device stage, as kexec runs them) is stopped before the
 /// firmware or the next OS takes over. Hooks are bounded spin loops; the Bus

@@ -90,6 +90,10 @@ extern "C" {
     pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     pub fn execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> c_int;
     pub fn close(fd: c_int) -> c_int;
+    pub fn mprotect(addr: *mut c_void, len: size_t, prot: c_int) -> c_int;
+    pub fn ftruncate(fd: c_int, len: i64) -> c_int;
+    pub fn pwrite(fd: c_int, buf: *const c_void, n: size_t, off: i64) -> isize;
+    pub fn unlink(path: *const u8) -> c_int;
     pub fn usleep(usec: u32) -> c_int;
     pub fn clock_gettime(clk: c_int, tp: *mut timespec) -> c_int;
     pub fn pthread_create(
@@ -129,6 +133,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_cow_socket_fork() { failures += 1; }
     if !test_cow_fork_cost() { failures += 1; }
     if !test_cow_leak() { failures += 1; }
+    if !test_forkskip_cases() { failures += 1; }
 
     if !test_clone_files_shared() { failures += 1; }
     if !test_clone_files_vfork_setns() { failures += 1; }
@@ -994,6 +999,138 @@ mod nr { pub const SOCKET: i64 = 41; pub const BIND: i64 = 49; pub const SENDTO:
          pub const SIGTIMEDWAIT: i64 = 128; pub const GETSOCKOPT: i64 = 55; }
 
 unsafe fn sys(n: i64, a: [i64; 6]) -> i64 { rt::raw_syscall(n, a) }
+
+// ── fork skips clean pages of read-only private file mappings (mm.forkskip) ─
+// Cases run on an f2fs file under /root (tmpfs copies eagerly). Same
+// expectations with mm.forkskip=0 (boot knob), where fork copies every page.
+
+const FS_PATH: &[u8] = b"/root/forkskip.tmp\0";
+const FS_ORIG: u8 = 0xA5;
+
+/// Create the file with 2 pages of FS_ORIG and map it MAP_PRIVATE with `prot`.
+unsafe fn fs_setup(prot: c_int) -> Option<(c_int, *mut u8)> {
+    let fd = open(FS_PATH.as_ptr(), 2 | 0x40 | 0x200, 0o644 as c_int);
+    if fd < 0 { return None; }
+    let buf = [FS_ORIG; PAGE * 2];
+    if pwrite(fd, buf.as_ptr() as *const c_void, PAGE * 2, 0) != (PAGE * 2) as isize { close(fd); return None; }
+    let m = mmap(core::ptr::null_mut(), PAGE * 2, prot, 0x02, fd, 0);
+    if m as isize == -1 { close(fd); return None; }
+    Some((fd, m as *mut u8))
+}
+
+unsafe fn fs_cleanup(fd: c_int, m: *mut u8) {
+    munmap(m as *mut c_void, PAGE * 2); close(fd); unlink(FS_PATH.as_ptr());
+}
+
+/// Fork; the child waits for a byte on a pipe, then runs `child(m)` whose
+/// return value is its exit code. `act` runs in the parent before the byte is
+/// sent. Returns the raw wait status.
+unsafe fn fs_fork(m: *mut u8, act: unsafe fn(c_int, *mut u8), fd: c_int,
+                  child: unsafe fn(*mut u8) -> c_int) -> c_int {
+    let mut p = [0 as c_int; 2];
+    if pipe(p.as_mut_ptr()) != 0 { return -1; }
+    let pid = fork();
+    if pid < 0 { return -1; }
+    if pid == 0 {
+        let mut b = 0u8;
+        read(p[0], &mut b as *mut u8 as *mut c_void, 1);
+        _exit(child(m));
+    }
+    act(fd, m);
+    write(p[1], b"x".as_ptr() as *const c_void, 1);
+    let mut st: c_int = -1;
+    waitpid(pid, &mut st, 0);
+    close(p[0]); close(p[1]);
+    st
+}
+
+unsafe fn fs_noact(_fd: c_int, _m: *mut u8) {}
+unsafe fn fs_child_orig(m: *mut u8) -> c_int {
+    for i in 0..2 { if core::ptr::read_volatile(m.add(i * PAGE + 17)) != FS_ORIG { return 1; } }
+    0
+}
+unsafe fn fs_child_pattern(m: *mut u8) -> c_int {
+    for i in 0..2 { if core::ptr::read_volatile(m.add(i * PAGE + 17)) != 0x3C { return 1; } }
+    0
+}
+unsafe fn fs_child_read0(m: *mut u8) -> c_int {
+    core::ptr::read_volatile(m) as c_int & 0 // SIGBUS expected
+}
+unsafe fn fs_child_new(m: *mut u8) -> c_int {
+    for i in 0..2 { if core::ptr::read_volatile(m.add(i * PAGE + 17)) != 0x5A { return 1; } }
+    0
+}
+unsafe fn fs_act_write(_fd: c_int, m: *mut u8) {
+    // parent: RO -> RW, write own data
+    if mprotect(m as *mut c_void, PAGE * 2, PROT_READ | PROT_WRITE) != 0 { return; }
+    for i in 0..2 { core::ptr::write_volatile(m.add(i * PAGE + 17), 0x77); }
+}
+unsafe fn fs_act_trunc(fd: c_int, _m: *mut u8) { ftruncate(fd, 0); }
+unsafe fn fs_act_pwrite(fd: c_int, _m: *mut u8) {
+    let buf = [0x5Au8; PAGE * 2];
+    pwrite(fd, buf.as_ptr() as *const c_void, PAGE * 2, 0);
+}
+
+unsafe fn test_forkskip_cases() -> bool {
+    let mut ok = true;
+    // a. private RW, write a pattern, mprotect RO, fork: child sees the written data.
+    {
+        let name = b"forkskip_written_ro\0";
+        let r = match fs_setup(PROT_READ | PROT_WRITE) {
+            None => false,
+            Some((fd, m)) => {
+                for i in 0..2 { core::ptr::write_volatile(m.add(i * PAGE + 17), 0x3C); }
+                mprotect(m as *mut c_void, PAGE * 2, PROT_READ);
+                let st = fs_fork(m, fs_noact, fd, fs_child_pattern);
+                fs_cleanup(fd, m);
+                wifexited(st) && wexitstatus(st) == 0
+            }
+        };
+        ok &= report(name, r);
+    }
+    // b. RO, fork, parent mprotect RW + write: child still sees file data; parent its own.
+    {
+        let name = b"forkskip_parent_cow\0";
+        let r = match fs_setup(PROT_READ) {
+            None => false,
+            Some((fd, m)) => {
+                let st = fs_fork(m, fs_act_write, fd, fs_child_orig);
+                let parent_ok = core::ptr::read_volatile(m.add(17)) == 0x77
+                    && core::ptr::read_volatile(m.add(PAGE + 17)) == 0x77;
+                fs_cleanup(fd, m);
+                parent_ok && wifexited(st) && wexitstatus(st) == 0
+            }
+        };
+        ok &= report(name, r);
+    }
+    // c. RO, fork, ftruncate(0): child read dies with SIGBUS.
+    {
+        let name = b"forkskip_truncate_sigbus\0";
+        let r = match fs_setup(PROT_READ) {
+            None => false,
+            Some((fd, m)) => {
+                let st = fs_fork(m, fs_act_trunc, fd, fs_child_read0);
+                fs_cleanup(fd, m);
+                !wifexited(st) && (st & 0x7f) == 7
+            }
+        };
+        ok &= report(name, r);
+    }
+    // d. RO, fork, pwrite new data: child (never COWed the page) sees the new data.
+    {
+        let name = b"forkskip_pwrite_visible\0";
+        let r = match fs_setup(PROT_READ) {
+            None => false,
+            Some((fd, m)) => {
+                let st = fs_fork(m, fs_act_pwrite, fd, fs_child_new);
+                fs_cleanup(fd, m);
+                wifexited(st) && wexitstatus(st) == 0
+            }
+        };
+        ok &= report(name, r);
+    }
+    ok
+}
 
 /// sockaddr_in 127.0.0.1:`port` (network order port).
 fn sin_loopback(port_be: u16) -> [u8; 16] {

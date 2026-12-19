@@ -6,7 +6,7 @@ the host image file after the guest is stopped.
 
 Usage: LEANDROS_RUN_ID=<lane> python3 usbflushtest.py [aarch64|x86_64]
 """
-import os, subprocess, sys
+import os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -38,8 +38,13 @@ def main():
         rc, out = drv("login", "root", "root", "240", timeout=400, env=env)
         if rc != 0:
             print("FAIL: login\n" + out[-600:]); return 1
-        _, out = drv("run", "dmesg | grep 'USB-MSC' | grep -v 'command line' | grep -c 'byte sectors, FUA'", "30", timeout=60)
-        if "1" not in out.split():
+        # Kernel log lines are interleaved on the console and can glue onto a bare "1" ("1[ 2.18] [FORK] ..."),
+        # so print one tagged token in a single write and match it by regex; poll for the boot line.
+        _, out = drv("run", "n=0; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do "
+                     "n=$(dmesg | grep 'USB-MSC' | grep -v 'command line' | grep -c 'byte sectors, FUA'); "
+                     "[ \"$n\" != 0 ] && break; sleep 1; done; printf 'FUAN=%s\\n' \"$n\"", "60", timeout=90)
+        m = re.search(r"FUAN=(\d+)", out)
+        if not (m and int(m.group(1)) >= 1):
             fails.append("no FUA advertised: " + out.strip()[-120:])
         _, out = drv("run", "yes A | head -c 1048576 | dd of=/dev/sda bs=64k seek=32 conv=fsync 2>&1; sync; echo DDDONE", "90", timeout=150)
         if "DDDONE" not in out:

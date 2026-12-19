@@ -12,6 +12,9 @@
 //! challenge. A challenge would need polkit-agent-helper-1 to verify a
 //! password, and LeandrOS does not ship one. So no caller is ever granted
 //! more than its uid already has.
+//!
+//! On the system bus (lane fp-bus) the caller is usually a `system-bus-name`; its uid comes from the
+//! broker. fprintd's verify/enroll actions are granted to any local uid, see `authorize`.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -27,6 +30,14 @@ fn log(msg: std::fmt::Arguments<'_>) {
     crate::log("polkit", msg)
 }
 
+/// Field 22 (starttime) of a /proc/<pid>/stat line; the comm field may contain spaces and parentheses,
+/// so fields are counted after the last `)`.
+fn stat_start_time(stat: &str) -> Option<u64> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    // rest starts at field 3 (state); starttime is field 22.
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
 /// The uid a polkit subject runs as, when it can be determined.
 fn subject_uid(subject: &Subject) -> Option<u32> {
     let get_u32 = |k: &str| -> Option<u32> {
@@ -36,10 +47,17 @@ fn subject_uid(subject: &Subject) -> Option<u32> {
     match subject.0.as_str() {
         "unix-user" => get_u32("uid"),
         "unix-process" => {
-            if let Some(uid) = get_u32("uid").filter(|u| *u != u32::MAX) {
-                return Some(uid);
-            }
+            // The caller-supplied uid is never trusted. The pid is only trusted together with its start time
+            // (guards against pid reuse); a missing or mismatching start time denies.
             let pid = get_u32("pid")?;
+            let want: u64 = {
+                let v = subject.1.get("start-time")?;
+                u64::try_from(v.clone()).ok().or_else(|| u32::try_from(v.clone()).ok().map(u64::from))?
+            };
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            if stat_start_time(&stat)? != want {
+                return None;
+            }
             let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
             status
                 .lines()
@@ -47,10 +65,38 @@ fn subject_uid(subject: &Subject) -> Option<u32> {
                 .and_then(|r| r.split_whitespace().next())
                 .and_then(|u| u.parse().ok())
         }
-        // Our single session (login1 c1) belongs to the user we run as.
-        // SAFETY: plain libc getter.
-        "unix-session" => Some(unsafe { libc::getuid() }),
+        // The session's owner is not resolvable here (no logind lookup): deny rather than guess. The facade runs
+        // as root, so answering with our own uid would authorize everything.
+        "unix-session" => None,
         _ => None,
+    }
+}
+
+/// The uid of a `system-bus-name` subject (fprintd and most system services name their caller this way),
+/// asked of the bus itself: the broker's answer comes from the socket credentials, not from the caller.
+async fn bus_name_uid(conn: &zbus::Connection, subject: &Subject) -> Option<u32> {
+    if subject.0 != "system-bus-name" {
+        return None;
+    }
+    let name: String = subject.1.get("name").and_then(|v| String::try_from(v.clone()).ok())?;
+    let name = zbus::names::BusName::try_from(name).ok()?;
+    zbus::fdo::DBusProxy::new(conn).await.ok()?.get_connection_unix_user(name).await.ok()
+}
+
+/// Regular login uids: not system accounts, not nobody (65534) or the invalid uid.
+fn is_user_uid(uid: u32) -> bool {
+    (1000..60000).contains(&uid)
+}
+
+/// Static rule table. polkit always authorizes root. fprintd's actions: verifying and enrolling are granted to
+/// root and regular user uids only (not nobody, greeter-style or system uids). Enroll acts on the caller's own
+/// prints: fprintd only acts on another user after `setusername`, which stays root-only, so a non-root caller can
+/// never enroll for someone else. Everything else: root only.
+fn authorize(action_id: &str, uid: Option<u32>) -> bool {
+    match (action_id, uid) {
+        (_, Some(0)) => true,
+        ("net.reactivated.fprint.device.verify" | "net.reactivated.fprint.device.enroll", Some(u)) => is_user_uid(u),
+        _ => false,
     }
 }
 
@@ -98,16 +144,20 @@ impl Authority {
             .retain(|a| !(a.1 == object_path && a.2 == sender));
     }
 
-    fn check_authorization(
+    async fn check_authorization(
         &self,
+        #[zbus(connection)] conn: &zbus::Connection,
         subject: Subject,
         action_id: String,
         _details: HashMap<String, String>,
         _flags: u32,
         _cancellation_id: String,
     ) -> (bool, bool, HashMap<String, String>) {
-        let uid = subject_uid(&subject);
-        let authorized = uid == Some(0);
+        let uid = match subject_uid(&subject) {
+            Some(u) => Some(u),
+            None => bus_name_uid(conn, &subject).await,
+        };
+        let authorized = authorize(&action_id, uid);
         log(format_args!(
             "CheckAuthorization {action_id} subject={} uid={uid:?} -> {}",
             subject.0,
@@ -156,4 +206,71 @@ pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus:
         .name(NAME)?
         .build()
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{authorize, stat_start_time, subject_uid, Subject};
+    use std::collections::HashMap;
+    use zbus::zvariant::Value;
+
+    fn proc_subject(pid: u32, start: Option<u64>) -> Subject {
+        let mut m = HashMap::new();
+        m.insert("pid".to_string(), Value::from(pid).try_into().unwrap());
+        m.insert("uid".to_string(), Value::from(0u32).try_into().unwrap());
+        if let Some(s) = start {
+            m.insert("start-time".to_string(), Value::from(s).try_into().unwrap());
+        }
+        ("unix-process".to_string(), m)
+    }
+
+    #[test]
+    fn unix_session_is_denied() {
+        let s: Subject = ("unix-session".to_string(), HashMap::new());
+        assert_eq!(subject_uid(&s), None);
+    }
+
+    #[test]
+    fn stat_parse_handles_odd_comm() {
+        let line = "42 (a) b (c)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 23 24";
+        assert_eq!(stat_start_time(line), Some(777));
+    }
+
+    #[test]
+    fn unix_process_needs_matching_start_time() {
+        let pid = std::process::id();
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let st = stat_start_time(&stat).unwrap();
+        assert!(subject_uid(&proc_subject(pid, Some(st))).is_some());
+        assert_eq!(subject_uid(&proc_subject(pid, Some(st + 1))), None);
+        assert_eq!(subject_uid(&proc_subject(pid, None)), None);
+    }
+
+    #[test]
+    fn system_and_nobody_uids_get_nothing() {
+        for u in [1u32, 999, 65534, u32::MAX] {
+            assert!(!authorize("net.reactivated.fprint.device.verify", Some(u)));
+            assert!(!authorize("net.reactivated.fprint.device.enroll", Some(u)));
+        }
+    }
+
+    #[test]
+    fn root_is_always_authorized() {
+        assert!(authorize("net.reactivated.fprint.device.setusername", Some(0)));
+        assert!(authorize("org.example.anything", Some(0)));
+    }
+
+    #[test]
+    fn fprint_verify_and_enroll_open_to_local_users() {
+        assert!(authorize("net.reactivated.fprint.device.verify", Some(1000)));
+        assert!(authorize("net.reactivated.fprint.device.enroll", Some(1000)));
+    }
+
+    #[test]
+    fn everything_else_is_root_only_or_unknown_caller_denied() {
+        assert!(!authorize("net.reactivated.fprint.device.setusername", Some(1000)));
+        assert!(!authorize("org.freedesktop.login1.reboot", Some(1000)));
+        assert!(!authorize("net.reactivated.fprint.device.verify", None));
+        assert!(!authorize("org.example.anything", None));
+    }
 }

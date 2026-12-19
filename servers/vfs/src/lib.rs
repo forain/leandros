@@ -52,6 +52,7 @@ pub mod fsctx;
 pub mod block;
 pub mod sysfs_ev;
 pub mod sysclass;
+pub mod systherm;
 pub mod sysinput;
 pub mod sysdrm;
 pub mod sysv4l;
@@ -3313,10 +3314,13 @@ fn proc_root_on_synth(dir: &[u8]) -> bool { dir == b"/proc" && PROC_SYNTH_ON.loa
 /// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
 /// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
 #[derive(Clone, Copy)]
-enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), DropCaches, Duid, CdevSelf }
+enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), DropCaches, MapCount, FailNth, Duid, CdevSelf }
 fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
     match path {
         b"/proc/sys/vm/drop_caches" => return Some(SysK::DropCaches),
+        b"/proc/sys/vm/max_map_count" => return Some(SysK::MapCount),
+        // Test-only (mm/src/failinj.rs): exists only when booted with mm.failinj=1.
+        b"/proc/sys/vm/failnth" if mm::failinj::ENABLED.load(core::sync::atomic::Ordering::Relaxed) => return Some(SysK::FailNth),
         b"/proc/sys/kernel/pid_max" => return Some(SysK::PidMax),
         b"/proc/sys/net/ipv6/dhcp6_duid" => return Some(SysK::Duid),
         b"/proc/sys/kernel/cdev_selftest" if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) => return Some(SysK::CdevSelf),
@@ -3330,6 +3334,8 @@ fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
 pub fn proc_sys_files() -> alloc::vec::Vec<alloc::string::String> {
     let mut v = alloc::vec::Vec::new();
     v.push(alloc::string::String::from("sys/vm/drop_caches"));
+    v.push(alloc::string::String::from("sys/vm/max_map_count"));
+    if mm::failinj::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/failnth")); }
     v.push(alloc::string::String::from("sys/kernel/pid_max"));
     v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
     if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) { v.push(alloc::string::String::from("sys/kernel/cdev_selftest")); }
@@ -3361,6 +3367,15 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
         SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::PidMax => { let l = oom_text(sched::pid_max() as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
+        SysK::FailNth => {
+            for (i, v) in mm::failinj::status().iter().enumerate() {
+                if i != 0 { out.push(b' '); }
+                let l = oom_text((*v).min(i32::MAX as usize) as i32, &mut d); out.extend_from_slice(&d[..l]);
+                if out.last() == Some(&b'\n') { out.pop(); }
+            }
+            out.push(b'\n');
+        }
+        SysK::MapCount => { let l = oom_text(mm::vmm::max_map_count().min(i32::MAX as usize) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::CdevSelf => out.extend_from_slice(b"+<path> <minor> | -<minor>\n"),
         SysK::Duid => {
             let (du, n) = sched::ns::dhcp6_duid();
@@ -3415,6 +3430,19 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
         SysK::Inot(k) => {
             let v = num(trim_nl(&data[..count.min(15)]))? as usize;
             inotify::limit_set(k, v).map(|_| count)
+        }
+        SysK::MapCount => {
+            // Linux: any non-negative int (proc_dointvec_minmax, min 0).
+            let v = num(trim_nl(&data[..count.min(15)]))?;
+            if v > i32::MAX as u64 { return Err(-22); }
+            mm::vmm::set_max_map_count(v as usize);
+            Ok(count)
+        }
+        SysK::FailNth => {
+            let n = num(trim_nl(&data[..count.min(15)]))? as usize;
+            let root = sched::with_address_space(pid, |a| a.root()).unwrap_or(0);
+            mm::failinj::arm(root, n);
+            Ok(count)
         }
         SysK::PidMax => {
             sched::set_pid_max(num(trim_nl(&data[..count.min(15)]))?).map(|_| count).map_err(|e| e as i32)
@@ -5379,7 +5407,6 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/kernel/threads-max", data: b"32768\n" },
     RamEntry { path: b"/proc/sys/fs/mount-max", data: b"100000\n" },
     RamEntry { path: b"/proc/sys/vm/overcommit_memory", data: b"0\n" },
-    RamEntry { path: b"/proc/sys/vm/max_map_count", data: b"65530\n" },
     // Id the kernel shows for an unmapped uid/gid (ns::OVERFLOW_ID), and the
     // user-namespace limit (ns::NS_MAX - 1 usable). Read-only.
     RamEntry { path: b"/proc/sys/kernel/overflowuid", data: b"65534\n" },
@@ -8253,6 +8280,8 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     let mut w = W { buf: try_zeroed(KMEMSTAT_MAX)?, p: 0 };
     w.s("total_pages "); w.i(mm::buddy::total_pages() as isize);
     w.s("\nfree_pages "); w.i(mm::buddy::free_pages() as isize);
+    w.s("\nkstack_parked "); w.i(mm::kstack::parked() as isize);
+    w.s("\nkva_parked "); w.i(mm::kva::parked() as isize);
     w.s("\nrefused_frees "); w.i(mm::buddy::bad_frees() as isize);
     w.s("\noom_kills "); w.i(sched::oom::kills() as isize);
     w.s("\noom_killed_pages "); w.i(sched::oom::killed_pages() as isize);
@@ -10468,7 +10497,7 @@ fn gen_proc_self(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
 /// Synthesized at open (see handle_open) and not in RAMFS: stat must know them.
 const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
-                                     b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/nvme", b"/proc/cpufreq", b"/proc/thermal",
+                                     b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/nvme", b"/proc/cpufreq", b"/proc/cpuidle", b"/proc/thermal",
                                      b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
 /// The regular files `handle_open` generates through `gen_proc_system` (and
 /// the `/proc/sys/fs` ones), none of which is a RAMFS entry: stat must answer
@@ -11125,6 +11154,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             // O_CREAT on it would have shadowed the directory with a file.
             if let Some(idx) = tmp_find(&tmp, path).filter(|&i| tmp[i].is_dir) {
                 if excl { return err_reply(-17); } // EEXIST — beats EISDIR, as on Linux
+                if exec_open_active() { return err_reply(-13); } // exec of a directory
                 if flags & (O_WRONLY | O_RDWR) != 0 { return err_reply(-21); } // EISDIR
                 {
                     let (e, xa) = (&tmp[idx], tmp.xattr(idx));
@@ -11151,6 +11181,14 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                         let (e, xa) = (&tmp[idx], tmp.xattr(idx));
                         let meta = tmp_meta(e);
                         let acl = xattr::find(&xa[..], xattr::IDX_ACL_ACCESS, b"");
+                        if exec_open_active() {
+                            // Linux open_exec: a regular file, MAY_EXEC on the inode, no read needed.
+                            if e.is_dir || e.is_link || e.is_fifo || e.devtype != 0 || accmode != 0
+                                || !xattr::access_check(&meta, &cred, acl, false, false, true) {
+                                return err_reply(-13);
+                            }
+                            if !xattr::access_check(&meta, &cred, acl, true, false, false) { exec_open_unreadable(); }
+                        } else
                         if !xattr::access_check(&meta, &cred, acl, want_read, want_write, false) {
                             return err_reply(-13); // EACCES
                         }
@@ -11523,6 +11561,14 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             }
         } else if lookup_path == b"/proc/cpufreq" {
             match gen_cpufreq() {
+                Some(v) => v,
+                None    => return err_reply(-2),
+            }
+        } else if lookup_path == b"/proc/cpuidle" {
+            extern "C" { fn arch_cpuidle_report(buf: *mut u8, cap: usize) -> usize; }
+            let mut g = alloc::vec![0u8; 8192];
+            let n = unsafe { arch_cpuidle_report(g.as_mut_ptr(), g.len()) };
+            match proc_snapshot(b"/tmp/.cpuidle", &g[..n], false) {
                 Some(v) => v,
                 None    => return err_reply(-2),
             }
@@ -17454,6 +17500,7 @@ pub static FIFO_YIELD: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomi
 fn fifo_open_ring(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKind, Option<FifoWait>), i32> {
     for _ in 0..FIFO_YIELD.load(atomic::Ordering::Relaxed) { sched::yield_now("fifoyield"); }
     // `id` = inode generation << 32 | inode: a reused inode number is a different FIFO.
+    if exec_regular_only() { return Err(-13); } // kernel exec open: regular files only, no open side effect
     let acc = flags & 3;
     let nonblock = flags & O_NONBLOCK_FLAG != 0;
     let is_write = acc == 1;
@@ -17576,6 +17623,7 @@ pub fn fifo_wait_ready(w: FifoWait) -> bool {
 pub fn fifo_wait_mask(w: FifoWait) -> u64 { sched::poll_key_bit(pipe_rkey(w.0)) }
 
 fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, _mode: u32) -> Message {
+    if exec_regular_only() { return err_reply(-13); } // kernel exec open: regular files only, no driver open
     let (major, minor) = dev_major_minor(rdev as u64);
     // devpts slaves (majors 136..143) are served by the pty pool, not the char table.
     let kind = if !is_blk && (136..=143).contains(&major) {
@@ -18533,6 +18581,41 @@ fn tmp_kill_setid(tmp: &mut [TmpFileEntry], idx: usize, cred: &xattr::Cred) {
     }
 }
 
+/// Window in which the calling thread's VFS calls run as host root: the kernel's own open of an exec target
+/// (Linux `open_exec` needs only execute permission). Callers have already checked the path and the inode.
+pub fn root_cred_guard() -> ovl::Guard { ovl::enter_cred(xattr::Cred::ROOT) }
+
+/// Threads inside the kernel's own exec open (Linux `open_exec`, FMODE_EXEC). Such an open of a regular file needs
+/// MAY_EXEC on the inode instead of read permission and changes no credential. It is per-thread kernel state, never an
+/// open flag, so no user open(2) can reach it.
+pub struct ExecOpenGuard;
+pub fn exec_open_guard() -> ExecOpenGuard {
+    sched::exec_open_enter();
+    ExecOpenGuard
+}
+impl ExecOpenGuard {
+    /// End the window; true when a filesystem applied exec semantics (its refusal is final).
+    pub fn finish(self) -> bool { self.finish_ex().0 }
+    /// End the window: (a filesystem applied exec semantics, it found the file unreadable for the caller).
+    pub fn finish_ex(self) -> (bool, bool) {
+        let st = sched::exec_open_leave();
+        core::mem::forget(self);
+        (st & 2 != 0, st & 4 != 0)
+    }
+}
+impl Drop for ExecOpenGuard {
+    fn drop(&mut self) { let _ = sched::exec_open_leave(); }
+}
+/// The filesystem applying an exec open found the file unreadable for the caller (the image will not be dumpable).
+#[inline]
+pub fn exec_open_unreadable() { sched::exec_open_unreadable() }
+/// A filesystem asks: is this an exec open? Asking marks the open as honoured.
+#[inline]
+pub fn exec_open_active() -> bool { sched::exec_open_query(true) }
+/// The VFS asks (before any FIFO / device open): regular files only.
+#[inline]
+pub fn exec_regular_only() -> bool { sched::exec_open_query(false) }
+
 /// The caller's credentials as every permission gate consumes them: the
 /// FILESYSTEM uid/gid (Linux fsuid/fsgid, equal to the effective ids unless
 /// setfsuid/setfsgid moved them) plus the supplementary groups. `Cred::euid`
@@ -18946,6 +19029,8 @@ fn dyn_dev_meta(major: u32, minor: u32) -> xattr::FileMeta {
         // net server records per open whether it was opened for writing and
         // refuses mutating ioctls on a read-only open (EPERM).
         (NETCTL_MAJOR, NETCTL_MINOR) => xattr::FileMeta { mode: S_IFCHR | 0o664, uid: 0, gid: GID_NETDEV },
+        // /dev/i2c-N (major 89): root only, as the SMBus/I2C buses carry DIMM SPDs, the EC and the battery.
+        (89, _) => xattr::FileMeta { mode: S_IFCHR | 0o600, uid: 0, gid: 0 },
         // /dev/hci0: raw HCI, only btd (root) opens it (docs/servers/bluetooth.md A).
         (HCI_MAJOR, HCI_MINOR) => xattr::FileMeta { mode: S_IFCHR | 0o600, uid: 0, gid: 0 },
         _ => xattr::FileMeta { mode: S_IFCHR | 0o666, uid: 0, gid: 0 },
@@ -20606,6 +20691,8 @@ impl fscore::serve::Host for FscoreHost {
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
     fn jailed(&self) -> bool { sched::current_rooted() }
+    fn exec_open(&self) -> bool { exec_open_active() }
+    fn exec_unreadable(&self) { exec_open_unreadable() }
     fn log(&self, s: &str) { dbg_str(s); }
 }
 

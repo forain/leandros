@@ -299,6 +299,12 @@ impl Ns {
     pub fn child(&self, n: usize, s: &str) -> Option<usize> { self.kids.get(&(n, seg(s))).copied() }
     pub fn is_device(&self, n: usize) -> bool { matches!(self.nodes[n].obj, Obj::Device | Obj::Processor | Obj::Thermal | Obj::PowerRes | Obj::Scope) }
     pub fn is_method(&self, n: usize) -> bool { matches!(self.nodes[n].obj, Obj::Method { .. }) }
+    pub fn is_thermal(&self, n: usize) -> bool { matches!(self.nodes[n].obj, Obj::Thermal) }
+    /// The `idx`-th ThermalZone object in namespace order.
+    pub fn nth_thermal(&self, idx: usize) -> Option<usize> {
+        (0..self.nodes.len()).filter(|&i| matches!(self.nodes[i].obj, Obj::Thermal)).nth(idx)
+    }
+    pub fn node_count(&self) -> usize { self.nodes.len() }
     pub fn is_real_device(&self, n: usize) -> bool { matches!(self.nodes[n].obj, Obj::Device) }
     /// Region space of node `n` if it is an operation region.
     pub fn region_space(&self, n: usize) -> Option<u8> {

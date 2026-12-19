@@ -1,0 +1,16 @@
+[package]
+name = "i2c-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Host-only test crate: compiles drivers/src/i2c/*.rs via #[path] (policy gate, SMBus emulation, i2c-dev ioctl decode).
+# Detached from the kernel workspace.
+# Run: cargo test --manifest-path drivers/i2c-tests/Cargo.toml --target <host-triple>
+[workspace]
+
+[dependencies]
+spin = "0.9"
+
+[lib]
+path = "src/lib.rs"

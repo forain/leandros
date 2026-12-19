@@ -28,7 +28,7 @@
 //!   SSN = failed SN + 1, from mac80211; a BAR that is not acked is kept
 //!   pending and re-sent after the next successful transmission
 //!   (ieee80211_set_bar_pending / ieee80211_check_pending_bar). A router
-//!   (84:78:48:d8:7e:79) held its reorder window at a hole after a burst of
+//!   (02:00:00:00:10:12) held its reorder window at a hole after a burst of
 //!   partially acked A-MPDUs and dropped everything above it until it
 //!   deauthenticated us 5 min later, with no single failure and no BAR. So we
 //!   also send a BAR after a partial BA, with SSN = the SN of the BA's

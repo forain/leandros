@@ -103,6 +103,9 @@ pub fn acpi_backlight_set(idx: u32) -> bool { power::acpi_backlight_set(idx) }
 /// a SYN_REPORT is the callee's job.
 pub fn set_input_sink(f: fn(u16, u16, i32)) { power::set_input_sink(f) }
 
+/// Install the dispatcher for Notify() on ThermalZone nodes (called outside the interpreter lock). `kernel/src/kmod/exports/acpi.rs`.
+pub fn set_notify_hook(f: fn(usize, u64)) { power::set_notify_hook(f) }
+
 /// Service ACPI events: fixed power/sleep button status, GPEs, EC queries
 /// (`_Qxx`), and the Notify()s they raise (lid, buttons, battery/AC changes,
 /// video brightness keys). Call every ~100–250 ms from a kernel thread.

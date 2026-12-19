@@ -43,6 +43,8 @@ unsafe fn notify5(fd: i32, code: i32, payload: &[u8]) {
     write(fd, m.as_ptr(), n);
 }
 
+static mut FAILW5: bool = false;
+
 unsafe fn daemon5(fd: i32, allow_mmap: bool) -> ! {
     static mut REQ: [u8; 70000] = [0; 70000];
     static mut OUT: [u8; 70000] = [0; 70000];
@@ -98,9 +100,12 @@ unsafe fn daemon5(fd: i32, allow_mmap: bool) -> ! {
                 if node == N_CTL5 {
                     match data.first() {
                         Some(b'M') => { for i in 0..SZ5 { BUF5[1][i] ^= 0x40; } }
+                        Some(b'F') => FAILW5 = true,
+                        Some(b'f') => FAILW5 = false,
                         Some(b'I') => { let mut h = [0u8; 24]; p64(&mut h, 0, N_KEEP); notify5(fd, 2, &h); }
                         _ => {}
                     }
+                } else if FAILW5 && node == N_MM { err = -5;
                 } else if let Some(w) = buf_of(node) {
                     if off + sz <= SZ5 {
                         BUF5[w][off..off + sz].copy_from_slice(data);
@@ -353,6 +358,26 @@ pub unsafe fn phase5() {
         }
         close(f);
         verdict(b"fuse5_msync_async_starts_writeback", ok);
+    }
+
+    // msync(MS_ASYNC) over a failing write-back reports nothing and leaves the error for the next MS_SYNC
+    {
+        let f = open5(b"mm", O_RDWR);
+        let p = mmap(core::ptr::null_mut(), 4096, 3, 1, f, 0);
+        let mut ok = ok_map(p);
+        if ok {
+            ctl5(b'F'); // before the store: the 5 s flusher must not write the page out first
+            *p.add(120) = b'E';
+            let a = msync5(p, 4096, 1);
+            ctl5(b'f');
+            let s = msync5(p, 4096, 4);
+            let s2 = msync5(p, 4096, 4);
+            // the failed page is clean (Linux): MS_ASYNC reports nothing, the first MS_SYNC reports the EIO once
+            ok = a == 0 && s == -5 && s2 == 0;
+            munmap(p, 4096);
+        }
+        close(f);
+        verdict(b"fuse5_msync_async_keeps_error_for_sync", ok);
     }
 
     // every mapping gone: the mount can go (the handles the mappings kept are released)

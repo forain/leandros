@@ -29,6 +29,11 @@
 //! 12. an executable on tmpfs is mapped from the file's own pages (lazy, CoW): a copy of this binary in /tmp runs,
 //!     keeps initialised .data and zeroed .bss, survives being unlinked while running, and a forked child's store
 //!     to .data never reaches the parent or the file.
+//! 13. exec of a FIFO → EACCES (never opened for exec, no hang); a 04754 root file the (unprivileged) caller can read
+//!     but not execute → EACCES, never run with the owner's ids.
+//! 14. privexec.rs (`exectest privexec` alone): an unprivileged caller's attacks on exec — execute-only images not
+//!     dumpable, AT_SECURE, nosuid through symlinks, no exec-open fd leak, symlink flips and sibling dup2 swaps never
+//!     lend set-id, errno cases.
 //!
 //! Shape as sigtest2: musl crt1 -> main entry, "<name>: PASS"/"<name>: FAIL at
 //! step N" per check, "EXECTEST: PASS"/"EXECTEST: FAIL <n>" summary, exit
@@ -45,6 +50,8 @@ mod rt;
 use rt::syscall;
 
 use core::ffi::c_void;
+
+mod privexec;
 
 type c_int = i32;
 type c_long = i64;
@@ -90,6 +97,16 @@ extern "C" {
     pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     pub fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     pub fn unlink(path: *const u8) -> c_int;
+    pub fn mount(src: *const u8, tgt: *const u8, fs: *const u8, flags: u64, data: *const u8) -> c_int;
+    pub fn umount(tgt: *const u8) -> c_int;
+    pub fn mkdir(path: *const u8, mode: u32) -> c_int;
+    pub fn rmdir(path: *const u8) -> c_int;
+    pub fn geteuid() -> u32;
+    pub fn chmod(path: *const u8, mode: u32) -> c_int;
+    pub fn setxattr(path: *const u8, name: *const u8, value: *const u8, size: usize, flags: c_int) -> c_int;
+    pub fn mkfifo(path: *const u8, mode: u32) -> c_int;
+    pub fn setuid(uid: u32) -> c_int;
+    pub fn setgid(gid: u32) -> c_int;
     pub fn exit(status: i32) -> !;
     pub fn _exit(status: i32) -> !;
     pub fn __errno_location() -> *mut c_int;
@@ -124,9 +141,17 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     let argc = argc_c as isize;
     // Re-exec target for test 10: exit at once, touching nothing.
     if argc > 1 && cstr_is(*argv.add(1), b"--exit0\0") { return 0; }
+    if argc > 1 && cstr_is(*argv.add(1), b"--euid0\0") { return if geteuid() == 0 { 0 } else { 1 }; }
     // Re-exec targets for test 11.
     if argc > 2 && cstr_is(*argv.add(1), b"--bgfd\0") { bgfd_stage(*argv.add(2)); }
     if argc > 2 && cstr_is(*argv.add(1), b"--tmpimg\0") { return tmpimg_stage(*argv.add(2)); }
+    if argc > 1 { if let Some(c) = privexec::stage(*argv.add(1)) { return c; } }
+    // `exectest privexec`: only the exec privilege/identity attack cases.
+    if argc > 1 && cstr_is(*argv.add(1), b"privexec\0") {
+        let f = privexec::run_all();
+        puts(if f == 0 { b"EXECTEST PRIVEXEC: PASS\0".as_ptr() } else { b"EXECTEST PRIVEXEC: FAIL\0".as_ptr() });
+        return f;
+    }
     if argc > 1 { redir_stage(*argv.add(1)); }
     // `exectest bgfd`: only the background-child fd survival cases (L5.6).
     if argc > 1 && cstr_is(*argv.add(1), b"bgfd\0") {
@@ -150,6 +175,19 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_exec_hides_cloexec_from_siblings() { failures += 1; }
     failures += test_bgfd_all();
     if !test_tmpfs_image() { failures += 1; }
+    if !test_fifo_eacces() { failures += 1; }
+    if !test_setuid_unexec_eacces() { failures += 1; }
+    for (i, p) in [b"/tmp/.exectest-suidtmp\0".as_slice(), b"/home/.exectest-suidhome\0".as_slice()].iter().enumerate() {
+        if !test_setuid_runs(p, b"setuid_euid0\0", i as i32 + 1, false, 0o4755) { failures += 1; }
+        // Execute-only set-id (04711, caller cannot read it): still runs as the owner, as on Linux.
+        if !test_setuid_runs(p, b"setuid_execonly_euid0\0", i as i32 + 1, false, 0o4711) { failures += 1; }
+    }
+    for (i, p) in [b"/tmp/.exectest-acl\0".as_slice(), b"/home/.exectest-acl\0".as_slice()].iter().enumerate() {
+        if !test_acl_exec(p, b"acl_rx_runs\0", i as i32, 5, true) { failures += 1; }
+        if !test_acl_exec(p, b"acl_r_eacces\0", i as i32, 4, false) { failures += 1; }
+    }
+    failures += privexec::run_all();
+    if !test_setuid_runs(b"/mnt/ovlm/suid\0", b"setuid_overlay_euid0\0", 0, true, 0o4755) { failures += 1; }
     for base in [b"/tmp/.exectest-redir\0".as_slice(), b"/home/.exectest-redir\0".as_slice()] {
         for (i, c) in REDIR_CASES.iter().enumerate() {
             if !test_redir(base, c, i) { failures += 1; }
@@ -367,6 +405,146 @@ unsafe fn test_missing_interpreter_enoent() -> bool {
 unsafe fn test_self_interpreter_eloop() -> bool {
     exec_errno_is(b"self_interpreter_eloop\0", b"/bin/exectest-loop.sh\0", ELOOP)
 }
+
+// ── 13. exec opens the file once and checks that very file ─────────────────
+
+unsafe fn test_fifo_eacces() -> bool {
+    let path = b"/tmp/.exectest-fifo ";
+    unlink(path.as_ptr());
+    if mkfifo(path.as_ptr(), 0o755) != 0 { return fail_at(b"fifo_eacces\0", 1); }
+    let ok = exec_errno_is(b"fifo_eacces\0", path, EACCES);
+    unlink(path.as_ptr());
+    ok
+}
+
+unsafe fn test_setuid_unexec_eacces() -> bool {
+    let name = b"setuid_unexec_eacces\0";
+    let path = b"/tmp/.exectest-suid\0";
+    let src = open(b"/bin/exectest\0".as_ptr(), O_RDONLY);
+    if src < 0 { puts(b"setuid_unexec_eacces: SKIP (no /bin/exectest)\0".as_ptr()); return true; }
+    unlink(path.as_ptr());
+    let dst = open(path.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o755);
+    if dst < 0 { close(src); return fail_at(name, 1); }
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = read(src, buf.as_mut_ptr(), buf.len());
+        if n <= 0 { break; }
+        if write(dst, buf.as_ptr(), n as usize) != n { close(src); close(dst); return fail_at(name, 2); }
+    }
+    close(src); close(dst);
+    // root-owned, setuid, others may read but not execute
+    if chmod(path.as_ptr(), 0o4754) != 0 { unlink(path.as_ptr()); return fail_at(name, 3); }
+    let child = fork();
+    if child < 0 { unlink(path.as_ptr()); return fail_at(name, 4); }
+    if child == 0 {
+        if setgid(1000) != 0 || setuid(1000) != 0 { _exit(250); }
+        let argv: [*const u8; 3] = [path.as_ptr(), b"--exit0\0".as_ptr(), core::ptr::null()];
+        execve(path.as_ptr(), argv.as_ptr(), ENVP.as_ptr());
+        _exit(*__errno_location());
+    }
+    let mut st: c_int = 0;
+    let w = waitpid(child, &mut st, 0);
+    unlink(path.as_ptr());
+    if w != child || !wifexited(st) { return fail_at(name, 5); }
+    if wexitstatus(st) != EACCES { return fail_at(name, 6); }
+    report(name, true)
+}
+
+/// A 0700 root copy of this binary with an access ACL `user:1000:<perm>`: uid 1000 may exec it only through the ACL
+/// (perm 5 = r-x: runs; perm 4 = r--: EACCES).
+unsafe fn test_acl_exec(path: &[u8], name: &[u8], _n: i32, perm: u16, ok: bool) -> bool {
+    let src = open(b"/bin/exectest\0".as_ptr(), O_RDONLY);
+    if src < 0 { puts(b"acl_exec: SKIP (no /bin/exectest)\0".as_ptr()); return true; }
+    unlink(path.as_ptr());
+    let dst = open(path.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o700);
+    if dst < 0 { close(src); return fail_at(name, 1); }
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = read(src, buf.as_mut_ptr(), buf.len());
+        if n <= 0 { break; }
+        if write(dst, buf.as_ptr(), n as usize) != n { close(src); close(dst); return fail_at(name, 2); }
+    }
+    close(src); close(dst);
+    if chmod(path.as_ptr(), 0o700) != 0 { return fail_at(name, 3); }
+    // posix_acl_xattr v2: user::rwx user:1000:<perm> group::--- mask::<perm|rwx> other::---
+    let mut acl = [0u8; 4 + 6 * 8];
+    acl[0..4].copy_from_slice(&2u32.to_le_bytes());
+    let ents: [(u16, u16, u32); 6] = [(1, 7, !0), (2, perm, 1000), (4, 0, !0), (8, 0, 1000 + 1), (0x10, 7, !0), (0x20, 0, !0)];
+    for (i, (tag, pm, id)) in ents.iter().enumerate() {
+        let o = 4 + i * 8;
+        acl[o..o + 2].copy_from_slice(&tag.to_le_bytes());
+        acl[o + 2..o + 4].copy_from_slice(&pm.to_le_bytes());
+        acl[o + 4..o + 8].copy_from_slice(&id.to_le_bytes());
+    }
+    // (the group:1001 entry keeps the ACL non-trivial for filesystems that fold a minimal one into the mode)
+    if setxattr(path.as_ptr(), b"system.posix_acl_access\0".as_ptr(), acl.as_ptr(), acl.len(), 0) != 0 {
+        unlink(path.as_ptr());
+        return fail_at(name, 4);
+    }
+    let child = fork();
+    if child < 0 { unlink(path.as_ptr()); return fail_at(name, 5); }
+    if child == 0 {
+        if setgid(1000) != 0 || setuid(1000) != 0 { _exit(250); }
+        let argv: [*const u8; 3] = [path.as_ptr(), b"--exit0\0".as_ptr(), core::ptr::null()];
+        execve(path.as_ptr(), argv.as_ptr(), ENVP.as_ptr());
+        _exit(*__errno_location());
+    }
+    let mut st: c_int = 0;
+    let w = waitpid(child, &mut st, 0);
+    unlink(path.as_ptr());
+    if w != child || !wifexited(st) { return fail_at(name, 6); }
+    let code = wexitstatus(st);
+    if ok { if code != 0 { return fail_at(name, 7); } } else if code != EACCES { return fail_at(name, 8); }
+    report(name, true)
+}
+
+/// A 04755 root copy of this binary at `path` (or, for `overlay`, in a lower layer mounted at /mnt/ovlm), run by
+/// uid 1000 with `--euid0`: it must come up with euid 0 whichever loader path (lazy f2fs/tmpfs, eager overlay) took it.
+unsafe fn test_setuid_runs(path: &[u8], name: &[u8], _n: i32, overlay: bool, mode: u32) -> bool {
+    let layer = b"/tmp/.exectest-ovl\0";
+    let lpath = b"/tmp/.exectest-ovl/suid\0";
+    let real: &[u8] = if overlay { lpath } else { path };
+    let src = open(b"/bin/exectest\0".as_ptr(), O_RDONLY);
+    if src < 0 { puts(b"setuid_runs: SKIP (no /bin/exectest)\0".as_ptr()); return true; }
+    if overlay { rmdir_layer(layer, lpath); mkdir(layer.as_ptr(), 0o755); }
+    unlink(real.as_ptr());
+    let dst = open(real.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o755);
+    if dst < 0 { close(src); return fail_at(name, 1); }
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = read(src, buf.as_mut_ptr(), buf.len());
+        if n <= 0 { break; }
+        if write(dst, buf.as_ptr(), n as usize) != n { close(src); close(dst); return fail_at(name, 2); }
+    }
+    close(src); close(dst);
+    if chmod(real.as_ptr(), mode) != 0 { return fail_at(name, 3); }
+    let mut mounted = false;
+    if overlay {
+        if mount(b"overlay\0".as_ptr(), b"/mnt/ovlm\0".as_ptr(), b"overlay\0".as_ptr(), 0,
+                 b"lowerdir=/tmp/.exectest-ovl\0".as_ptr()) != 0 {
+            rmdir_layer(layer, lpath);
+            puts(b"setuid_overlay_euid0: SKIP (no overlay mount)\0".as_ptr());
+            return true;
+        }
+        mounted = true;
+    }
+    let child = fork();
+    if child < 0 { return fail_at(name, 4); }
+    if child == 0 {
+        if setgid(1000) != 0 || setuid(1000) != 0 { _exit(250); }
+        let argv: [*const u8; 3] = [path.as_ptr(), b"--euid0\0".as_ptr(), core::ptr::null()];
+        execve(path.as_ptr(), argv.as_ptr(), ENVP.as_ptr());
+        _exit(251);
+    }
+    let mut st: c_int = 0;
+    let w = waitpid(child, &mut st, 0);
+    if mounted { umount(b"/mnt/ovlm\0".as_ptr()); }
+    if overlay { rmdir_layer(layer, lpath); } else { unlink(path.as_ptr()); }
+    if w != child || !wifexited(st) { return fail_at(name, 5); }
+    if wexitstatus(st) != 0 { return fail_at(name, 6); }
+    report(name, true)
+}
+unsafe fn rmdir_layer(layer: &[u8], f: &[u8]) { unlink(f.as_ptr()); rmdir(layer.as_ptr()); }
 
 // ── 9. the session launcher is directly executable ─────────────────────────
 
