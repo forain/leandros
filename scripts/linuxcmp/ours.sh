@@ -19,5 +19,5 @@ one() { B=$1; L=$2; N=$3; F=$4; SZ=$5
   done
   timeout 20 $S 'cat /proc/net/wifi; echo ==nic; cat /proc/net/nic' 2>/dev/null | filt > $O/$L.after.txt
 }
-one 74:83:c2:ba:21:df ap2 3 $D/blob6 6291456
-one 84:78:48:d8:7e:79 ctl 2 $D/blob24 25165824
+one "${AP2:-02:00:00:00:10:15}" ap2 3 $D/blob6 6291456
+one "${APC:-02:00:00:00:10:12}" ctl 2 $D/blob24 25165824

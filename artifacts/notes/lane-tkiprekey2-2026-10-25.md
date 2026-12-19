@@ -9,7 +9,7 @@
   line in the klog. Cause unknown (not reproduced during the later 25 min Anvara run).
 
 ## Anvara (router rekeys the group key every 60 s)
-- Run 06:01:31-~06:26 UTC (190 samples at ~8 s), connected to Anvara bssid 84:78:48:d8:7e:79 ch1,
+- Run 06:01:31-~06:26 UTC (190 samples at ~8 s), connected to Anvara bssid 02:00:00:00:10:12 ch1,
   -68..-71 dBm, group cipher CCMP.
 - Rekey count: ~22 over ~23 min (klog "group key N (CCMP) installed" alternates key index 1/2 about
   once a minute; windows of the 400-line klog tail overlap so the count is derived from cadence,

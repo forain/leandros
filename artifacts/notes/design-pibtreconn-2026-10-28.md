@@ -4,7 +4,7 @@ Scope: lib/bt-host/src/host.rs (btd core), userland/btd/src/main.rs (knobs),
 userland/bthid/src/main.rs. Line numbers are against main 32ef185a.
 
 ## Observed
-bthid start -> CONNECT(E4:17:D8:82:A2:0A, 0x11) -> `connect ... failed status 0x0b` ->
+bthid start -> CONNECT(02:00:00:00:10:11, 0x11) -> `connect ... failed status 0x0b` ->
 `incoming connection from E4:..` -> `connected E4:.. handle 0x00b` -> 5 s -> `idle, disconnecting`
 -> `disconnected reason 0x16`. No channel, no evdev node.
 
@@ -191,7 +191,7 @@ Pi 5 (pi-remote skill; userland only, so deploy /bin/btd + /bin/bthid, keep the 
 2. Pad on BEFORE power-up (the exact report), 3 times.
 3. Pad on long after boot (pure device-initiated reconnect), 3 times.
 4. With the pad on, `pkill bthid` and let init respawn it (outgoing to a live pad).
-5. Negative: `btctl remove E4:17:D8:82:A2:0A`, pad on -> no evdev node, log shows the
+5. Negative: `btctl remove 02:00:00:00:10:11`, pad on -> no evdev node, log shows the
    security block / IO-cap negative reply.
 Pass: every run ends with `/dev/input/eventN` whose name is the pad, and with
 `evtest`-style reads (or `cat /proc/bus/input/devices`) showing it. No `idle, disconnecting`
@@ -199,12 +199,12 @@ within 20 s of `connected`.
 
 Expected log (race case):
 ```
-btd: E4:17:D8:82:A2:0A: connect ...: status 0x0b, ACL exists, reusing the incoming link
-btd: incoming connection from E4:17:D8:82:A2:0A            (or "... crosses our page; adopting")
-btd: connected E4:17:D8:82:A2:0A handle 0x00b
-btd: E4:17:D8:82:A2:0A: encrypted
-bthid: E4:17:D8:82:A2:0A reconnecting      (device opened 0x11)  OR the CONNECT_RESULT path
-bthid: E4:17:D8:82:A2:0A "8BitDo Lite 2" connected: gamepad (..)
+btd: 02:00:00:00:10:11: connect ...: status 0x0b, ACL exists, reusing the incoming link
+btd: incoming connection from 02:00:00:00:10:11            (or "... crosses our page; adopting")
+btd: connected 02:00:00:00:10:11 handle 0x00b
+btd: 02:00:00:00:10:11: encrypted
+bthid: 02:00:00:00:10:11 reconnecting      (device opened 0x11)  OR the CONNECT_RESULT path
+bthid: 02:00:00:00:10:11 "8BitDo Lite 2" connected: gamepad (..)
 ```
 Device-initiated case with a silent pad: `btd: ... encrypted`, then after 3 s
 `bthid: connecting E4:..` (fallback over the existing ACL) and `... connected: gamepad`.

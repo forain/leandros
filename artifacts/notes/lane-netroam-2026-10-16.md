@@ -113,7 +113,7 @@ only FT-PSK (AKM 4); MFPR is set (no `PMF` cap); or the pairwise or the
 message printed `security_summary`, which calls all of PSK / PSK-SHA256 /
 FT-PSK "WPA2-PSK" — hence "offers WPA2-PSK which this interface cannot join".
 MFPC without MFPR was already joinable. The boot10 log has no RSN details,
-so which one 'LEANDRO2026' (14:23:33:fa:5b:e8, ch 4/8/10, dual-band with
+so which one 'LEANDRO2026' (02:00:00:00:10:16, ch 4/8/10, dual-band with
 LEANDRO20265G) uses is **not known yet**; the next laptop boot will say:
 
 - every non-JOINABLE BSS logs once (per BSSID, again only when it changes):
