@@ -64,6 +64,11 @@ pub mod i2c_hid {
     pub fn init(_cmdline: &str) -> bool { false }
     pub fn listen_once(_now_ns: u64) -> bool { false }
 }
+/// Intel i801 SMBus host (CONFIG_I2C_I801=y; =m builds modules/i2c-i801 over the same `i2c_i801_hw`).
+#[cfg(all(target_arch = "x86_64", feature = "drv-i2c-i801"))]
+pub mod i2c_i801_hw;
+#[cfg(all(target_arch = "x86_64", feature = "drv-i2c-i801"))]
+pub mod i2c_i801;
 pub mod power_sysfs;
 #[cfg(feature = "virtio-snd")]
 pub mod snd;

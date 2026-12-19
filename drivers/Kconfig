@@ -171,6 +171,17 @@ config I2C_CHARDEV
 	  Reads and QUICK probes work for root; other writes return EPERM unless the
 	  command line has i2c.dev_write=1. SPD (0x50-0x57) and 0x08-0x0B are never written.
 
+config I2C_I801
+	tristate "Intel i801 SMBus host (ICH/PCH)"
+	depends on I2C && PCI && ARCH_X86_64
+	default m
+	help
+	  The SMBus host of Intel chipsets (laptop PCH-LP 8086:9d23, QEMU q35 ICH9 8086:2930), polled, registered as
+	  /dev/i2c-N. Reads and QUICK probes work for root; no data write is ever sent to the SPD EEPROMs (0x50-0x57) or
+	  0x08-0x0B, and other writes need i2c.dev_write=1. Every transfer takes and gives back the INUSE semaphore
+	  shared with BIOS/SMM, and the driver stands down if AML touches the controller. Knobs: i2c_i801.disable=1,
+	  i2c_i801.block=0. =m builds modules/i2c-i801 (alias pci 8086:2930/9d23/...); with MODULES unset =m is built in.
+
 config I2C_HID
 	bool "I2C HID (+ DesignWare I2C, ACPI I2C, precision touchpad)"
 	depends on ARCH_X86_64

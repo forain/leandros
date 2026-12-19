@@ -57,6 +57,8 @@ drv-virtio-rng = ["drivers/drv-virtio-rng"]
 drv-hda = ["drivers/drv-hda"]
 drv-lapinv = ["drivers/drv-lapinv"]
 drv-i2c-hid = ["drivers/drv-i2c-hid"]
+# CONFIG_I2C_I801: =y is drivers/src/i2c_i801.rs; =m builds modules/i2c-i801 (same i2c_i801_hw.rs source).
+drv-i2c-i801 = ["drivers/drv-i2c-i801"]
 # CONFIG_I2C / CONFIG_I2C_CHARDEV: the core is always present; I2C_CHARDEV gates /dev/i2c-N (drv-i2c is declared for the symbol).
 drv-i2c = []
 drv-i2c-chardev = ["drv-i2c"]

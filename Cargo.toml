@@ -55,6 +55,7 @@ members = [
     "modules/kmbad-freectx",
     "modules/virtio-rng",
     "modules/coretemp",
+    "modules/i2c-i801",
     "modules/e1000e",
     "modules/intel-pch-thermal",
     "modules/ena",
