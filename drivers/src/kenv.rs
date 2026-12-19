@@ -341,3 +341,15 @@ pub mod v3d {
     pub fn bo_fence(h: u32, open_id: u32, f: u64) { crate::drm_device_interface::v3d_bo_fence(h, open_id, f) }
     pub fn queue_wait(deadline: u64) -> bool { crate::drm_device_interface::v3d_queue_wait(deadline) }
 }
+
+/// Thermal / hwmon framework seam (lane thermcore): the module build re-exports `kmod_kapi::thermal` instead.
+pub mod thermal {
+    use kmod_abi::thermal::*;
+    pub fn class_register(t: &KThermalClassOps) -> i32 { crate::thermal_shim::class_register(t) }
+    pub fn zone_register(t: &KTzOps) -> i32 { crate::thermal_shim::zone_register(0, t) }
+    pub fn zone_unregister(id: u32) -> i32 { crate::thermal_shim::zone_unregister(0, id) }
+    pub fn hwmon_register(t: &KHwmonOps) -> i32 { crate::thermal_shim::hwmon_register(0, t) }
+    pub fn hwmon_unregister(id: u32) -> i32 { crate::thermal_shim::hwmon_unregister(0, id) }
+    pub fn update(id: u32) { crate::thermal_shim::update(id) }
+    pub fn trips_changed(id: u32) { crate::thermal_shim::trips_changed(id) }
+}

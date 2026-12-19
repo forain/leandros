@@ -122,6 +122,10 @@ impl RegKind {
     /// An I2C/SMBus adapter (`kapi_i2c_adapter_register`; the handle is its number `N` of `/dev/i2c-N`) or a client bound to
     /// one (`kapi_i2c_client_register`; handle `1 << 32 | N << 16 | addr`). Unloadable: the core drains and removes them.
     pub const I2C: RegKind = RegKind(31);
+    /// A thermal zone (handle = id) or hwmon chip (handle = 1<<32 | id) a provider registered; released on unload.
+    pub const THERMAL: RegKind = RegKind(33);
+    /// The thermal core's `KThermalClassOps` table (`kapi_thermal_class_register`), permanent.
+    pub const THERMAL_CLASS: RegKind = RegKind(34);
 }
 
 /// One raw I2C message of `KI2cAdapterOps::master_xfer`. `buf` is kernel memory of `len` bytes.
@@ -438,6 +442,7 @@ pub mod blk;
 pub mod kvm;
 pub mod input;
 pub mod plat;
+pub mod thermal;
 pub use blk::{KBlkDesc, KBlkOps, KBlkPages, KBLK_NOZC, KBLK_OPS_V0_SIZE};
 pub use plat::{KDmaQuiesceFn, KHdmiSink, KPlatDev, KPlatProbeFn, KPlatReg};
 
@@ -614,6 +619,13 @@ pub mod sys {
         pub fn kapi_wifi_backend_unregister(owner: super::KmodId, ifindex: u32) -> bool;
         pub fn kapi_wifi_emit(ifindex: u32, kind: u32, rec: *const u8);
         pub fn kapi_wifi_profiles(gen: *mut u32, buf: *mut u8, cap: usize) -> usize;
+        pub fn kapi_thermal_class_register(owner: super::KmodId, ops: *const u8, size: usize) -> i32;
+        pub fn kapi_thermal_zone_register(owner: super::KmodId, ops: *const u8, size: usize) -> i32;
+        pub fn kapi_thermal_zone_unregister(owner: super::KmodId, id: u32) -> i32;
+        pub fn kapi_hwmon_register(owner: super::KmodId, ops: *const u8, size: usize) -> i32;
+        pub fn kapi_hwmon_unregister(owner: super::KmodId, id: u32) -> i32;
+        pub fn kapi_thermal_update(id: u32);
+        pub fn kapi_thermal_trips_changed(id: u32);
         pub fn kapi_drm_register(owner: super::KmodId, ops: *const u8, ctx: usize) -> i32;
         pub fn kapi_kms_register(owner: super::KmodId, kind: u32, ops: *const u8, ctx: usize) -> i32;
         pub fn kapi_kms_set_internal_panel(v: bool);

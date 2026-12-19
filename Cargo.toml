@@ -59,6 +59,8 @@ members = [
     "modules/r8169",
     "modules/iwlwifi",
     "modules/wifi-stack",
+    "modules/thermal",
+    "modules/thermal-sim",
     "modules/mt7921",
     "modules/i915",
     "modules/amdgpu",

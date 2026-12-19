@@ -188,7 +188,7 @@ mod builders {
             framebuffer: Some(Mb2Fb { addr: 0xfd00_0000, pitch: 4096, width: 1024, height: 768, bpp: 32 }),
             rsdp: Some(&rsdp),
             efi64: 0xabcd_0000,
-            prevlog: Some((0x7654_3000, 0x4000)),
+            prevlog: Some((0x7654_3000, 0x4000)), dmi: &[],
         };
         let mut scratch = Box::new(Mb2Scratch::new());
         let mut buf = abuf(8192);
@@ -255,7 +255,7 @@ mod builders {
         rsdp[..8].copy_from_slice(b"RSD PTR ");
         let input = Mb2Input {
             cmdline: b"", loader_name: b"", initrd: None, regions: &regions, reserve: &[],
-            framebuffer: None, rsdp: Some(&rsdp), efi64: 0, prevlog: None,
+            framebuffer: None, rsdp: Some(&rsdp), efi64: 0, prevlog: None, dmi: &[],
         };
         let mut scratch = Box::new(Mb2Scratch::new());
         let mut buf = abuf(4096);
@@ -282,7 +282,7 @@ mod builders {
         }
         let input = Mb2Input {
             cmdline: b"x", loader_name: b"", initrd: None, regions: &regions, reserve: &[],
-            framebuffer: None, rsdp: None, efi64: 0, prevlog: None,
+            framebuffer: None, rsdp: None, efi64: 0, prevlog: None, dmi: &[],
         };
         let mut scratch = Box::new(Mb2Scratch::new());
         let mut buf = abuf(16384);
@@ -332,7 +332,7 @@ mod builders {
             psci_method: b"hvc",
             kexec_ap_mailbox: 0,
             dma_noncoherent: true,
-            kexec_prevlog: Some((0x4900_0000, 0x4000)),
+            kexec_prevlog: Some((0x4900_0000, 0x4000)), dmi: &[],
         };
         let mut buf = abuf(8192);
         let n = build_fdt(&input, bytes(&mut buf)).unwrap();
@@ -367,7 +367,7 @@ mod builders {
         let input = FdtInput {
             bootargs: b"", initrd: None, rng_seed: &[], memory: &[(0x4000_0000, 0x1000_0000)],
             uart_base: 0, pci_ecam_base: 0, ecam_size: 0, framebuffer: None,
-            cpus: &[0x1_0000_0001], psci_method: b"", kexec_ap_mailbox: 0, kexec_prevlog: None, dma_noncoherent: false,
+            cpus: &[0x1_0000_0001], psci_method: b"", kexec_ap_mailbox: 0, kexec_prevlog: None, dmi: &[], dma_noncoherent: false,
         };
         let mut buf = abuf(2048);
         build_fdt(&input, bytes(&mut buf)).unwrap();
@@ -405,7 +405,7 @@ mod builders {
         let input = FdtInput {
             bootargs: b"a", initrd: None, rng_seed: &[], memory: &sel[..n],
             uart_base: 0x0900_0000, pci_ecam_base: 0, ecam_size: 0, framebuffer: None,
-            cpus: &[0], psci_method: b"hvc", kexec_ap_mailbox: 0, kexec_prevlog: None, dma_noncoherent: false,
+            cpus: &[0], psci_method: b"hvc", kexec_ap_mailbox: 0, kexec_prevlog: None, dmi: &[], dma_noncoherent: false,
         };
         let mut buf = abuf(8192);
         build_fdt(&input, bytes(&mut buf)).unwrap();

@@ -766,6 +766,26 @@ pub mod gfx {
     }
 }
 
+pub mod thermal {
+    use super::*;
+    use kmod_abi::thermal::{KHwmonOps, KThermalClassOps, KTzOps};
+    /// The `thermal` core module: hand over the class table (permanent).
+    pub fn class_register(ops: &KThermalClassOps) -> i32 {
+        unsafe { sys::kapi_thermal_class_register(owner(), ops as *const _ as *const u8, core::mem::size_of::<KThermalClassOps>()) }
+    }
+    /// A zone: its id, or -errno (-19 no thermal core loaded).
+    pub fn zone_register(ops: &KTzOps) -> i32 {
+        unsafe { sys::kapi_thermal_zone_register(owner(), ops as *const _ as *const u8, core::mem::size_of::<KTzOps>()) }
+    }
+    pub fn zone_unregister(id: u32) -> i32 { unsafe { sys::kapi_thermal_zone_unregister(owner(), id) } }
+    pub fn hwmon_register(ops: &KHwmonOps) -> i32 {
+        unsafe { sys::kapi_hwmon_register(owner(), ops as *const _ as *const u8, core::mem::size_of::<KHwmonOps>()) }
+    }
+    pub fn hwmon_unregister(id: u32) -> i32 { unsafe { sys::kapi_hwmon_unregister(owner(), id) } }
+    pub fn update(id: u32) { unsafe { sys::kapi_thermal_update(id) } }
+    pub fn trips_changed(id: u32) { unsafe { sys::kapi_thermal_trips_changed(id) } }
+}
+
 pub mod wifi {
     use super::*;
     /// Hand a radio table (`drivers::wifi_radio::KWifiRadioOps`) and the optional legacy credential

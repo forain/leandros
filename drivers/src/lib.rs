@@ -295,6 +295,10 @@ pub mod rpi_misc;
 pub mod rpi_pm;
 /// SoC temperature API (`thermal::soc_millicelsius`) and /proc hooks.
 pub mod thermal;
+/// Kernel seam of the thermal/hwmon framework (always built; the core registers into it).
+pub mod thermal_shim;
+/// The thermal core (CONFIG_THERMAL=y; =m builds modules/thermal from the same source).
+#[cfg(feature = "thermal-core")] pub mod thermal_core;
 /// BCM2712 PCIe root complex (pcie2) register math, RC bring-up, and the RP1
 /// south bridge behind it. On by default; `pcie.rpi5=0` turns it off.
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]

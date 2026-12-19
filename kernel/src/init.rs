@@ -334,6 +334,12 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         usb::uvc::register_fake();
     }
     usb::class::set_autoload(crate::kmod::autoload::usb_hook);
+    usb::set_change_hook(|| vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::USB));
+    sysfs_server::usb::set_source(|| usb::devices().into_iter().map(|d| sysfs_server::usb::Dev {
+        bus: d.bus, port: d.port, route: d.route, address: d.address, vendor: d.vendor, product: d.product,
+        speed_mbps: match d.speed { 2 => "1.5", 1 => "12", 3 => "480", 4 => "5000", 5 => "10000", _ => "unknown" },
+        class: d.class, manufacturer: d.manufacturer, product_name: d.product_name,
+    }).collect());
     drivers::usb_hcd::init();
     // USB Bluetooth (btusb + Intel firmware): a kthread that registers
     // /dev/hci0 once the controller is set up ([btusb] lines).
@@ -482,6 +488,9 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5", not(feature = "drv-brcmf")))] { let d = drivers::platform::announce_board("brcm,bcm4329-fmac"); crate::serial_print_str(if d { "[plat] announced brcm,bcm4329-fmac (dt)\n" } else { "[plat] announced brcm,bcm4329-fmac (board)\n" }); }
     // V3D=m: the node is disabled in the DT and a kexec FDT is synthetic; announce the board compatible so the alias autoloads v3d.
     #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "mod-v3d"))] { let d = drivers::platform::announce_board("brcm,2712-v3d"); crate::serial_print_str(if d { "[plat] announced brcm,2712-v3d (dt)\n" } else { "[plat] announced brcm,2712-v3d (board)\n" }); }
+    // THERMAL_SIM=m: `thermal.sim=1` announces the test provider so the alias autoloads thermal_sim (and its softdep, the core).
+    #[cfg(all(feature = "mod-thermal-sim", not(feature = "drv-thermal-sim")))]
+    if crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "thermal.sim=1")) { let _ = drivers::platform::announce_board("leandros,thermal-sim"); }
     { let n = drivers::platform::scan_dt(); let (t, u) = drivers::platform::counts(); crate::serial_print_str(&alloc::format!("[plat] DT compatibles {} announced {} unclaimed {}\n", n, t, u)); }
     }
     crate::kmod::autoload::boot(); // modules.load= / kmod=0
@@ -491,6 +500,11 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     crate::tryboot::init();
     crate::softdog::init();
     #[cfg(target_arch = "x86_64")] crate::lappower::init(boot_info.rsdp_addr, boot_info.hhdm_offset, crate::boot_cmdline().unwrap_or("")); // ACPI power poll + /sys/class/{power_supply,backlight} + lid/power-button evdev
+    // Thermal/hwmon framework (lane thermcore): the seam is always on; the core is built in with CONFIG_THERMAL=y
+    // (=m: modules/thermal), thermal_sim only with CONFIG_THERMAL_SIM=y (=m: thermal.sim=1 announces it below).
+    crate::thermal_glue::init();
+    #[cfg(feature = "drv-thermal")] { let r = drivers::thermal_core::init(); if r != 0 { serial_print_str("[thermal] built-in core failed\n"); } }
+    #[cfg(feature = "drv-thermal-sim")] { let _ = drivers::thermal::sim::init(); }
     crate::pm::init(); // /sys/power, /sys/class/rtc, pm.s3 knobs (inert by default); replaces lappower's ops table with a delegating one
     net_server::netctl::init(crate::boot_cmdline().unwrap_or("")); // /dev/netctl
     net_server::tundev::init(); // /dev/net/tun

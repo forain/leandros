@@ -89,6 +89,10 @@ mod-fuse-fs = []
 drv-overlay-fs = []
 mod-overlay-fs = []
 mod-hdmi-audio = []
+# Thermal/hwmon core (lane thermcore). CONFIG_THERMAL=y built in; =m builds modules/thermal. thermal_sim likewise.
+drv-thermal = ["drivers/thermal-core"]
+drv-thermal-sim = ["drivers/thermal-sim"]
+mod-thermal-sim = []
 
 [dependencies]
 mm         = { path = "../mm" }
