@@ -5962,6 +5962,24 @@ fn kill_setid(ms: &mut MountState, ino: u32) {
     inode_set_ctime(iblk, sched::clock_ts());
     nat_update(ms, ino, addr);
 }
+/// The set-id kill a `Serve::kill_priv` asked for (`CX_KILLPRIV` setattr, Linux `file_remove_privs` ->
+/// `notify_change` as the kernel): on the LIVE inode, clear only the S_ISUID/S_ISGID bits that
+/// `setid_kill_bits` selects now AND the request `req` drops. It never sets a bit and never writes back the
+/// rest of a (possibly stale) requested mode, so it cannot undo a concurrent chmod. No owner check (the
+/// writer need not own the file; Serve already decided CAP_FSETID); +i/+a stay EPERM as in notify_change.
+fn kill_setid_req(ms: &mut MountState, ino: u32, req: u32) -> Message {
+    if let Err(e) = check_not_frozen(ms, ino) { return err_reply(e); }
+    let addr = nat_lookup(ms, ino);
+    let mode = inode_mode(ms.cache.read(ms.dev, addr as u64));
+    let kill = xattr::setid_kill_bits(mode) & !(req as u16);
+    if kill == 0 { return ok_reply(); }
+    let iblk = ms.cache.get_mut(ms.dev, addr as u64);
+    w16(iblk, INO_MODE, mode & !kill);
+    inode_set_ctime(iblk, sched::clock_ts());
+    nat_update(ms, ino, addr);
+    maybe_flush(ms);
+    ok_reply()
+}
 /// Data changed: mtime and ctime = now.
 fn inode_touch_mtime(blk: &mut [u8]) { let n = sched::clock_ts(); inode_set_mtime(blk, n); inode_set_ctime(blk, n); }
 /// Linux's `relatime` mount default (the option `/proc/mounts` already claims

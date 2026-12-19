@@ -70,7 +70,8 @@ impl Serve {
         }
         let k = xattr::setid_kill_bits_c(&fm(&v), c) as u32;
         if k == 0 { return Ok(()); }
-        let r = self.fs.setattr(Ino(ino), &SetAttr { mask: sa::MODE, mode: (v.attr.mode & 0o7777) & !k, ..SetAttr::default() }, cx);
+        let kcx = Cx { _rsvd: cx._rsvd | crate::types::CX_KILLPRIV, ..*cx };
+        let r = self.fs.setattr(Ino(ino), &SetAttr { mask: sa::MODE, mode: (v.attr.mode & 0o7777) & !k, ..SetAttr::default() }, &kcx);
         self.drop_inode(ino);
         r.map(|_| ())
     }

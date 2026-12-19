@@ -4031,7 +4031,7 @@ pub fn set_current_fsid(id: u32, gid: bool) -> u32 {
             let kind = if gid { 1 } else { 0 };
             let ok_ns = ns::from_k(kind, t.userns.id(), id).is_some();
             if id != u32::MAX && ok_ns && (id == r || id == e || id == s || id == f || setid_priv(t, gid)) {
-                if gid { t.fsgid = id; } else { t.fsuid = id; }
+                if gid { t.fsgid = id; } else { t.fsuid = id; caps::on_fsuid_change(t, f); }
             }
             (f, before)
         }
