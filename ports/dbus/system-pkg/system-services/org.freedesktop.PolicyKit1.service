@@ -1,0 +1,5 @@
+# The leandros-sysbus PolicyKit1 facade on the SYSTEM bus (fprintd's CheckAuthorization), started as root on demand.
+[D-BUS Service]
+Name=org.freedesktop.PolicyKit1
+Exec=/usr/libexec/leandros-sysbus polkit
+User=root

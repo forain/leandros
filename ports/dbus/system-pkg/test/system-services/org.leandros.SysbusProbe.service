@@ -1,0 +1,6 @@
+# System-bus activation self-test (scripts/... systembus-test, runtests suite `sysbus`): a service started as a
+# NON-ROOT user by dbus-daemon's launch helper. Nothing in the system asks for this name; no spawn without a call.
+[D-BUS Service]
+Name=org.leandros.SysbusProbe
+Exec=/bin/dbusprobe --serve org.leandros.SysbusProbe
+User=nobody
