@@ -1429,12 +1429,25 @@ def _build_raspi4b_cmd():
     ]
 
 
+def _pid_alive(pid):
+    """True while pid is a live process; a zombie (killed, parent not yet reaped it) is gone for our purposes."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
+
+
 def _qemu_pid():
     try:
         with open(PID_FILE) as f:
             pid = int(f.read().strip())
         os.kill(pid, 0)
-        return pid
+        return pid if _pid_alive(pid) else None
     except (FileNotFoundError, ProcessLookupError, ValueError, PermissionError):
         return None
 
@@ -2494,11 +2507,7 @@ def cmd_stop():
     # until then, and the next boot of the same image fails with 'Failed to get
     # "write" lock'.
     def _gone():
-        try:
-            os.kill(pid, 0)
-            return False
-        except ProcessLookupError:
-            return True
+        return not _pid_alive(pid)
     for sig, wait in ((None, 10), (15, 10), (9, 10)):
         if sig:
             try:
