@@ -1573,6 +1573,8 @@ struct CpInfo {
     next_free_nid:    u32,
     /// Checkpoint `valid_inode_count` (lx volumes maintain it).
     valid_inodes:     u32,
+    /// Checkpoint `valid_block_count` (SIT blocks plus fallocate reservations).
+    valid_blocks:     u64,
     /// Linux's six log heads as last chosen (`linux_logs`); lx only.
     logs:             LinuxLogs,
     active_pack:      u8,  // 0 or 1
@@ -1593,6 +1595,7 @@ impl CpInfo {
             pack_total:      r32(blk, CP_PACK_TOTAL),
             next_free_nid:   r32(blk, CP_NEXT_FREE_NID),
             valid_inodes:    r32(blk, CP_VALID_INODE_CNT),
+            valid_blocks:    r64(blk, CP_VALID_BLOCK_CNT),
             logs:            [(u32::MAX, 0); 6],
             active_pack:     0,
             flags:           r32(blk, CP_CKPT_FLAGS),
@@ -1715,6 +1718,11 @@ struct MountState {
     /// `sit_mark_block_used` / `sit_mark_block_free`, the only writers of a
     /// vblocks field. `statfs` reads it instead of re-summing the whole SIT.
     valid_blocks: u64,
+    /// Blocks reserved by fallocate (`NEW_ADDR` slots): counted against free space like Linux's
+    /// `total_valid_block_count`, but they own no device block, so the SIT does not hold them.
+    /// Written to the checkpoint as `valid_blocks + reserved_blocks`; recounted at mount when
+    /// that disagrees with the SIT or a roll-forward ran.
+    reserved_blocks: u64,
     /// The part of `valid_blocks` in segments whose SIT type is a node type
     /// (Linux's valid_node_count must equal it, lane f2fscrc).
     valid_nodes: u64,
@@ -2356,6 +2364,7 @@ struct ProbeSnap {
     first_dirty_ns: u64,
     last_cp_pos: [u32; 6],
     valid_blocks: u64,
+    reserved_blocks: u64,
     valid_nodes: u64,
     walk_err: i32,
 }
@@ -2366,7 +2375,7 @@ fn probe_begin(ms: &mut MountState) -> ProbeSnap {
     ProbeSnap {
         cp: ms.cp, dirty_writes: ms.dirty_writes, last_cp_ns: ms.last_cp_ns,
         first_dirty_ns: ms.first_dirty_ns, last_cp_pos: ms.last_cp_pos,
-        valid_blocks: ms.valid_blocks, valid_nodes: ms.valid_nodes, walk_err: ms.walk_err,
+        valid_blocks: ms.valid_blocks, reserved_blocks: ms.reserved_blocks, valid_nodes: ms.valid_nodes, walk_err: ms.walk_err,
     }
 }
 
@@ -2386,6 +2395,7 @@ fn probe_end(ms: &mut MountState, snap: &ProbeSnap) -> Option<MissList> {
         ms.first_dirty_ns = snap.first_dirty_ns;
         ms.last_cp_pos = snap.last_cp_pos;
         ms.valid_blocks = snap.valid_blocks;
+        ms.reserved_blocks = snap.reserved_blocks;
         ms.valid_nodes = snap.valid_nodes;
         ms.walk_err = snap.walk_err;
     }
@@ -3875,6 +3885,11 @@ fn sit_mark_block_free(ms: &mut MountState, seg: u32, blk_in_seg: u32) {
 /// refund exactly that many against the inode's `i_blocks` — a hole costs
 /// nothing and must not be refunded, or a sparse file's count goes negative.
 fn free_block(ms: &mut MountState, phys: u32) -> bool {
+    if phys == NEW_ADDR {
+        // A reservation owns no device block; it is refunded against i_blocks like a real one.
+        ms.reserved_blocks = ms.reserved_blocks.saturating_sub(1);
+        return true;
+    }
     if let Some((seg, blk)) = blkaddr_to_seg(ms, phys) {
         if ms.cache.poisoned() {
             // A doomed run's changes are discarded: do not mark (and undo)
@@ -4976,7 +4991,7 @@ fn linux_cp_fields(ms: &mut MountState, buf: &mut [u8; BLOCK_SIZE], logs: &Linux
     let rsvd = 9u32.saturating_sub(meta).max(1);
     let ovp = rsvd;
     w64(buf, CP_USER_BLOCK_CNT,  main.saturating_sub(ovp) as u64 * bps as u64);
-    w64(buf, CP_VALID_BLOCK_CNT, ms.valid_blocks);
+    w64(buf, CP_VALID_BLOCK_CNT, ms.valid_blocks + ms.reserved_blocks);
     w32(buf, CP_RSVD_SEG_CNT,    rsvd);
     w32(buf, CP_OVP_SEG_CNT,     ovp);
     // The whole pack is the Linux pack: footer in its last block, the six
@@ -6112,6 +6127,44 @@ const NEW_ADDR: u32 = 0xFFFF_FFFF;
 #[inline]
 fn data_addr(a: u32) -> u32 { if a == NEW_ADDR { 0 } else { a } }
 
+/// What the allocator can fill: the overprovision and the lx reserve never hold user data.
+fn user_block_cap(ms: &MountState) -> u64 {
+    (ms.sb.seg_cnt_main as u64).saturating_sub(lx_ovp_segs(ms) as u64 + LX_RESERVE_SEGS as u64)
+        * ms.sb.blocks_per_seg as u64
+}
+
+/// One more block (written or reserved) fits: real plus reserved blocks stay under the cap.
+fn space_for_block(ms: &MountState) -> bool {
+    ms.valid_blocks + ms.reserved_blocks < user_block_cap(ms)
+}
+
+/// The slot value already maps something? `reserve` (fallocate) takes any non-hole slot, a write
+/// only a real block (it returns it); a `NEW_ADDR` slot is a hole to a write.
+#[inline]
+fn slot_have(raw: u32, reserve: bool) -> Option<u32> {
+    if reserve { if raw != 0 { Some(1) } else { None } }
+    else { let p = data_addr(raw); if p != 0 { Some(p) } else { None } }
+}
+
+/// Fill a hole (or `NEW_ADDR`) slot of node `nid` at `ofs`: reserve it (`NEW_ADDR`, no device block)
+/// or allocate its block. Returns the slot value to store and whether `i_blocks` grows (a write
+/// into a reservation consumes it, its `i_blocks` was counted at reservation).
+fn slot_fill(ms: &mut MountState, nid: u32, ofs: usize, raw: u32, reserve: bool) -> Option<(u32, bool)> {
+    if reserve {
+        if !space_for_block(ms) { return None; }
+        ms.reserved_blocks += 1;
+        return Some((NEW_ADDR, true));
+    }
+    if raw == NEW_ADDR {
+        let p = alloc_data_owned(ms, nid, ofs)?;
+        ms.reserved_blocks = ms.reserved_blocks.saturating_sub(1);
+        return Some((p, false));
+    }
+    if ms.reserved_blocks != 0 && !space_for_block(ms) { return None; }
+    let p = alloc_data_owned(ms, nid, ofs)?;
+    Some((p, true))
+}
+
 /// `inode_logical_to_phys` keeping `NEW_ADDR` visible.
 fn inode_logical_to_phys_raw(ms: &mut MountState, ino: u32, idx: u64) -> u32 {
     let iblkaddr = nat_lookup(ms, ino);
@@ -6789,15 +6842,28 @@ fn inode_logical_to_phys_for_write(
     iblkaddr: u32,
     idx: u64,
 ) -> u32 {
+    slot_for_write(ms, iblk, ino, iblkaddr, idx, false)
+}
+
+/// `inode_logical_to_phys_for_write`, or with `reserve` the fallocate flavour: a hole becomes a
+/// `NEW_ADDR` slot (returns 1), an existing slot is left alone (returns non-zero), 0 is ENOSPC.
+fn slot_for_write(
+    ms: &mut MountState,
+    iblk: &mut [u8; BLOCK_SIZE],
+    ino: u32,
+    iblkaddr: u32,
+    idx: u64,
+    reserve: bool,
+) -> u32 {
     let max_direct = inode_max_direct(iblk) as u64;
     if idx < max_direct {
-        let phys = data_addr(inode_get_blkaddr(iblk, idx as usize));
-        if phys != 0 { return phys; }
-        if let Some(new_phys) = alloc_data_owned(ms, ino, idx as usize) {
-            inode_add_blocks(iblk, 1);
-            inode_set_blkaddr(iblk, idx as usize, new_phys);
+        let raw = inode_get_blkaddr(iblk, idx as usize);
+        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some((v, add)) = slot_fill(ms, ino, idx as usize, raw, reserve) {
+            if add { inode_add_blocks(iblk, 1); }
+            inode_set_blkaddr(iblk, idx as usize, v);
             ms.cache.write(ms.dev, iblkaddr as u64, iblk);
-            return new_phys;
+            return if reserve { 1 } else { v };
         }
         return 0;
     }
@@ -6821,13 +6887,13 @@ fn inode_logical_to_phys_for_write(
         }
         let dnblkaddr = nat_lookup(ms, nid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
-        let phys = data_addr(dnode_get_blkaddr(&dnblk_copy, rem as usize));
-        if phys != 0 { return phys; }
-        if let Some(new_phys) = alloc_data_owned(ms, nid, rem as usize) {
-            inode_add_blocks(iblk, 1);
-            dnode_set_blkaddr(&mut dnblk_copy, rem as usize, new_phys);
+        let raw = dnode_get_blkaddr(&dnblk_copy, rem as usize);
+        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some((v, add)) = slot_fill(ms, nid, rem as usize, raw, reserve) {
+            if add { inode_add_blocks(iblk, 1); }
+            dnode_set_blkaddr(&mut dnblk_copy, rem as usize, v);
             set_footer_ino(&mut dnblk_copy, ino); ms.cache.write(ms.dev, dnblkaddr as u64, &dnblk_copy);
-            return new_phys;
+            return if reserve { 1 } else { v };
         }
         return 0;
     }
@@ -6848,13 +6914,13 @@ fn inode_logical_to_phys_for_write(
         }
         let dnblkaddr = nat_lookup(ms, nid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
-        let phys = data_addr(dnode_get_blkaddr(&dnblk_copy, rem as usize));
-        if phys != 0 { return phys; }
-        if let Some(new_phys) = alloc_data_owned(ms, nid, rem as usize) {
-            inode_add_blocks(iblk, 1);
-            dnode_set_blkaddr(&mut dnblk_copy, rem as usize, new_phys);
+        let raw = dnode_get_blkaddr(&dnblk_copy, rem as usize);
+        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some((v, add)) = slot_fill(ms, nid, rem as usize, raw, reserve) {
+            if add { inode_add_blocks(iblk, 1); }
+            dnode_set_blkaddr(&mut dnblk_copy, rem as usize, v);
             set_footer_ino(&mut dnblk_copy, ino); ms.cache.write(ms.dev, dnblkaddr as u64, &dnblk_copy);
-            return new_phys;
+            return if reserve { 1 } else { v };
         }
         return 0;
     }
@@ -6891,13 +6957,13 @@ fn inode_logical_to_phys_for_write(
         }
         let dnblkaddr = nat_lookup(ms, dnid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
-        let phys = data_addr(dnode_get_blkaddr(&dnblk_copy, dnode_off as usize));
-        if phys != 0 { return phys; }
-        if let Some(new_phys) = alloc_data_owned(ms, dnid, dnode_off as usize) {
-            inode_add_blocks(iblk, 1);
-            dnode_set_blkaddr(&mut dnblk_copy, dnode_off as usize, new_phys);
+        let raw = dnode_get_blkaddr(&dnblk_copy, dnode_off as usize);
+        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some((v, add)) = slot_fill(ms, dnid, dnode_off as usize, raw, reserve) {
+            if add { inode_add_blocks(iblk, 1); }
+            dnode_set_blkaddr(&mut dnblk_copy, dnode_off as usize, v);
             set_footer_ino(&mut dnblk_copy, ino); ms.cache.write(ms.dev, dnblkaddr as u64, &dnblk_copy);
-            return new_phys;
+            return if reserve { 1 } else { v };
         }
         return 0;
     }
@@ -6933,13 +6999,13 @@ fn inode_logical_to_phys_for_write(
         }
         let dnblkaddr = nat_lookup(ms, dnid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
-        let phys = data_addr(dnode_get_blkaddr(&dnblk_copy, dnode_off as usize));
-        if phys != 0 { return phys; }
-        if let Some(new_phys) = alloc_data_owned(ms, dnid, dnode_off as usize) {
-            inode_add_blocks(iblk, 1);
-            dnode_set_blkaddr(&mut dnblk_copy, dnode_off as usize, new_phys);
+        let raw = dnode_get_blkaddr(&dnblk_copy, dnode_off as usize);
+        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some((v, add)) = slot_fill(ms, dnid, dnode_off as usize, raw, reserve) {
+            if add { inode_add_blocks(iblk, 1); }
+            dnode_set_blkaddr(&mut dnblk_copy, dnode_off as usize, v);
             set_footer_ino(&mut dnblk_copy, ino); ms.cache.write(ms.dev, dnblkaddr as u64, &dnblk_copy);
-            return new_phys;
+            return if reserve { 1 } else { v };
         }
         return 0;
     }
@@ -6991,13 +7057,13 @@ fn inode_logical_to_phys_for_write(
         }
         let dnblkaddr = nat_lookup(ms, dnid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
-        let phys = data_addr(dnode_get_blkaddr(&dnblk_copy, dnode_off as usize));
-        if phys != 0 { return phys; }
-        if let Some(new_phys) = alloc_data_owned(ms, dnid, dnode_off as usize) {
-            inode_add_blocks(iblk, 1);
-            dnode_set_blkaddr(&mut dnblk_copy, dnode_off as usize, new_phys);
+        let raw = dnode_get_blkaddr(&dnblk_copy, dnode_off as usize);
+        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some((v, add)) = slot_fill(ms, dnid, dnode_off as usize, raw, reserve) {
+            if add { inode_add_blocks(iblk, 1); }
+            dnode_set_blkaddr(&mut dnblk_copy, dnode_off as usize, v);
             set_footer_ino(&mut dnblk_copy, ino); ms.cache.write(ms.dev, dnblkaddr as u64, &dnblk_copy);
-            return new_phys;
+            return if reserve { 1 } else { v };
         }
         return 0;
     }
@@ -7797,13 +7863,14 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
     let new_size = if mode & KEEP_SIZE == 0 { old_size.max(end) } else { old_size };
 
     if mode & (PUNCH_HOLE | ZERO_RANGE) == 0 {
-        // Reservation: a zero-filled block for every hole of the range.
+        // Reservation: a `NEW_ADDR` slot for every hole of the range (no device block, counted in
+        // `reserved_blocks`); a later write allocates the real block and consumes the reservation.
         let mut iblk = read_block_copy(ms, iblkaddr);
         let mut ok = true;
         let mut new_size = new_size;
         for idx in offset / bs..=(end - 1) / bs {
             ms.cache.wctx = ino;
-            let phys = inode_logical_to_phys_for_write(ms, &mut iblk, ino, iblkaddr, idx);
+            let phys = slot_for_write(ms, &mut iblk, ino, iblkaddr, idx, true);
             ms.cache.wctx = 0;
             if phys == 0 {
                 ok = false;
@@ -7967,6 +8034,39 @@ fn slot_span(ms: &mut MountState, ino: u32, idx: u64) -> (u32, u64) {
         return if dnid == 0 { (0, apd - off) } else { (slot(ms, dnid, off), 1) };
     }
     (0, u64::MAX / 2)
+}
+
+/// Number of `NEW_ADDR` slots of regular file `ino`.
+fn count_new_addr(ms: &mut MountState, ino: u32) -> u64 {
+    if inode_is_inline_data(ms, ino) { return 0; }
+    let mut n = 0u64;
+    let mut idx = 0u64;
+    loop {
+        let (raw, span) = slot_span(ms, ino, idx);
+        if span >= u64::MAX / 2 { break; }
+        if raw == NEW_ADDR { n += 1; }
+        idx += if raw != 0 { 1 } else { span };
+    }
+    n
+}
+
+/// Mount-time recount of every reservation of the volume (walks the NAT for regular files).
+fn count_reserved_blocks(ms: &mut MountState) -> u64 {
+    let last = ms.cp.next_free_nid.min(ms.sb.seg_cnt_nat / 2 * ms.sb.blocks_per_seg * NAT_ENTRY_PER_BLK as u32);
+    let mut total = 0u64;
+    let mut nid = ms.sb.root_ino;
+    while nid < last {
+        let ia = nat_lookup(ms, nid);
+        if ia != 0 {
+            let is_ino = r32(ms.cache.read(ms.dev, (ms.sb.nat_addr(nid / NAT_ENTRY_PER_BLK as u32)) as u64),
+                (nid % NAT_ENTRY_PER_BLK as u32) as usize * NAT_ENTRY_SIZE + 1) == nid;
+            if is_ino && inode_mode(ms.cache.read(ms.dev, ia as u64)) & S_IFMT == S_IFREG {
+                total += count_new_addr(ms, nid);
+            }
+        }
+        nid += 1;
+    }
+    total
 }
 
 fn inode_is_inline_data(ms: &mut MountState, ino: u32) -> bool {
@@ -8684,6 +8784,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).first_dirty_ns).write(0);
         core::ptr::addr_of_mut!((*p).last_cp_pos).write([u32::MAX; 6]);
         core::ptr::addr_of_mut!((*p).valid_blocks).write(0);
+        core::ptr::addr_of_mut!((*p).reserved_blocks).write(0);
         core::ptr::addr_of_mut!((*p).valid_nodes).write(0);
         core::ptr::addr_of_mut!((*p).cred).write(xattr::Cred::ROOT);
         core::ptr::addr_of_mut!((*p).walk_err).write(0);
@@ -8755,6 +8856,25 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             dbg_str("[F2FS] orphan inodes reaped at mount: ");
             dbg_dec(reaped);
             dbg_str("\n");
+        }
+        // Fallocate reservations (`NEW_ADDR` slots) are in no SIT: the checkpoint's block count
+        // carries them. A disagreement or a roll-forward means the count is stale: recount.
+        // Read-only mounts need it too (a later remount rw would checkpoint the count). Without
+        // a roll-forward or a reaped orphan the checkpoint's surplus over the SIT is exactly the
+        // reservations; otherwise walk the NAT.
+        if recovered > 0 || reaped > 0 || ms.sb.native {
+            ms.reserved_blocks = count_reserved_blocks(ms);
+        } else {
+            ms.reserved_blocks = ms.cp.valid_blocks.saturating_sub(ms.valid_blocks);
+            // Debug cross-check (f2fs.reservecheck=1): the fast count must equal the NAT walk.
+            if drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
+                let walked = count_reserved_blocks(ms);
+                dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
+                dbg_dec(ms.reserved_blocks as usize);
+                dbg_str(" ");
+                dbg_dec(walked as usize);
+                dbg_str("\n");
+            }
         }
         // lxchain (H1/B): on a Linux-format volume, or after a CP that carries the
         // chain flag, commit a non-umount CP before accepting writes, so a
@@ -9077,6 +9197,7 @@ pub fn remount_by_port(port: u32, ro: bool) -> bool {
                         dbg_dec(reaped);
                         dbg_str("\n");
                     }
+                    if reaped > 0 { ms.reserved_blocks = count_reserved_blocks(ms); }
                     if !list.is_empty() { write_checkpoint(ms, false); }
                 }
                 found = true;

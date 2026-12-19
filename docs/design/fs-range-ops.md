@@ -13,8 +13,14 @@ mixed with other bits, offset < 0, len <= 0), EISDIR/ENODEV, EFBIG (offset+len o
 fed 8 MiB chunks (`handle_fallocate` in servers/vfs) so it never holds its lock for long.
 
 f2fs (`servers/f2fs`, `handle_fallocate`):
-* mode 0 / KEEP_SIZE reserve real, zero-filled blocks (ENOSPC if none left; the placed blocks stay).
-  This volume has no unwritten-block state, so a reservation costs the blocks at once.
+* mode 0 / KEEP_SIZE reserve: every hole of the range becomes a `NEW_ADDR` slot (no device block, nothing
+  written), counted in `MountState::reserved_blocks` and in the inode's i_blocks. statfs free =
+  user_blocks - valid - reserved; reserving and ordinary writes (once any reservation exists) return ENOSPC
+  when valid + reserved reaches the cap. A write into a `NEW_ADDR` slot allocates the real (zeroed) block and
+  consumes the reservation (i_blocks unchanged); punch/truncate refund it (`free_block(NEW_ADDR)`).
+  The checkpoint's `valid_block_count` is valid + reserved (as Linux); at mount a mismatch with the SIT
+  sum, a roll-forward or an orphan reap triggers `count_reserved_blocks` (NAT walk with `slot_span`).
+  `scripts/fsck-f2fs.py` counts `NEW_ADDR` in i_blocks and valid_block_count, as owner of no block.
 * PUNCH_HOLE|KEEP_SIZE frees whole blocks and zeroes the partial edge blocks; ZERO_RANGE does the
   same (a hole reads as zeros) and, without KEEP_SIZE, moves EOF to the range end. COLLAPSE/INSERT: EOPNOTSUPP.
 * Crash safety: the free walk is the truncate walk generalised to `[lo, hi)` (`free_block_range`;
@@ -66,7 +72,7 @@ itself (its fallocate handler checks the bits), tmpfs has none.
 
 Tests: vfstest (`fallocate_*`, `falloc_*`, `cfr_*`, `seek_data_hole`, `chattr_immutable`,
 `chattr_append`, `fiemap_count_cap`, `seek_sparse_1t`). Crash: `f2fscrash` (Z ops).
-Not done: reservation via `NEW_ADDR` + a valid-block counter (the reservation still writes zero
-blocks), unaligned punches / indirect-node files in `f2fscrash`, tests for inline-data inodes and
+Tests also: vfstest `falloc_reserve_f2fs`; f2fsorphantest phase 5 (`f2fstest fallocdur_write/verify`, power cut after fsync).
+Not done: unaligned punches / indirect-node files in `f2fscrash`, tests for inline-data inodes and
 `NEW_ADDR` slots (only Linux-formatted images contain them), `fsck.f2fs` interop of punched files,
 remap_range implementors, tmpfs chattr flags, a per-write (not per-open) immutable check.
