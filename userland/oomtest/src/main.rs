@@ -579,6 +579,8 @@ fn case_bounds() -> u32 {
     if st != 0 { return fail("bounds", format!("supervisor status {st:#x} (killed or crashed)")); }
     if bad != 0 { return fail("bounds", format!("{bad} case(s) wrong")); }
     pass("bounds", format!("all refused/clamped {secs:.1}s"))
+}
+
 /// Truncate a large cached file to 0 while the buddy allocator is fragmented: the page cache must
 /// drop its page map in bounded chunks (no Vec sized by the file, so no order-8 allocation).
 fn case_trunc_big() -> u32 {
