@@ -31,6 +31,7 @@ Rules for editing:
   - **sockets** — `SockTables` iter deref in `sock_wake_set` (servers/net/src/lib.rs:3123, 8 B; udp N=2, tcpsock N=2) and a 16 B alloc in a `SockOpts` compare inside `net_server::handle` (udp N=3; frame attribution approximate, scan-based backtrace).
   - **tmpfs symlink resolve** — `unpin_mounting` / `tmp_resolve_links`, servers/vfs/src/lib.rs:3541/7639 (memfd N=3).
   - **pipe2 returns ENFILE (-23) when the ring allocation fails** (not a panic; Linux returns ENOMEM): kernel/src/syscall.rs:13334 and :17533 (`try_reserve_exact(PIPE_RING_SIZE)` then `-23`; pipe N=1).
+  - **epoll_create1/epoll_ctl ADD return ENFILE / ENOSPC when an allocation fails** (not a panic; Linux: ENOMEM): kernel/src/syscall.rs:17526 and :17539 (`ep.try_reserve(1)` failure falls to the "table full" `-23`), :17630 (`-28` for any failed interest insert; epoll N=1,2 on both arches).
   - fork passes all 24 N (ENOMEM every time); unix sendmsg/recvmsg and tcp socket()/pipe reach only the shared sites above.
 
 ## Medium — intermittent test failures, functional gaps in supported features (f2fs, xfs, tmpfs, proc, sysfs, devtmpfs, FUSE, overlay first)

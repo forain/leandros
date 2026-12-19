@@ -73,7 +73,7 @@ const HANG_SECS: u64 = 40;
 /// each is a TODO.md "kfail" entry and leaves this list when its site is fixed.
 const KNOWN: &[&str] = &[
     "open:3", "open:4", "creat:4", "creat:5", "stat:3", "stat:4", "getdents:3", "getdents:4", "xattr:5", "xattr:6",
-    "epoll:3", "epoll:4", "unixmsg:3", "unixmsg:4", "udp:2", "udp:3", "tcpsock:2", "tcpsock:3", "pipe:1", "pipe:2", "pipe:3",
+    "epoll:1", "epoll:2", "epoll:3", "epoll:4", "unixmsg:3", "unixmsg:4", "udp:2", "udp:3", "tcpsock:2", "tcpsock:3", "pipe:1", "pipe:2", "pipe:3",
     "mmap:4", "mmap:5", "memfd:2", "memfd:3", "rw:4", "rw:5", "proc:3", "proc:4", "exec:3", "exec:4",
 ];
 
