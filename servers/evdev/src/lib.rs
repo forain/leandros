@@ -178,7 +178,7 @@ const CLIENT_EVENTS: usize = 256;
 /// a compositor holds keyboard *and* tablet, and during a VT/session handover
 /// the outgoing and incoming sessions hold both at once. 16 covers that with
 /// headroom; the pool is ~6 KiB of BSS per slot (every field zero-initialised,
-/// so it costs nothing in the image — see TODO.md item 15).
+/// so it costs nothing in the image (former work-tracker item 15).
 ///
 /// 16 -> 64 (lane pools, 2026-10-19), and a full pool now refuses the new
 /// open instead of evicting the least recently used one: with 16 slots a
@@ -1746,7 +1746,7 @@ pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
                     unsafe { arch_interrupt_restore(f); }
                     val_reply(0)
                 }
-                0x90 => { // EVIOCGRAB — ENFORCED (TODO.md item 20)
+                0x90 => { // EVIOCGRAB — ENFORCED (former work-tracker item 20)
                     // `_IOW('E', 0x90, int)`, but the int is passed BY VALUE:
                     // userspace calls `ioctl(fd, EVIOCGRAB, 1)`, so `arg_ptr`
                     // holds 1 or 0 and is not a pointer to dereference.
@@ -1770,7 +1770,7 @@ pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
                 // int arrives BY VALUE; Linux insists it is 0 (EINVAL
                 // otherwise, reserved for future use). Implemented now that
                 // the grab, the VT gate and the escape hatch are each proven
-                // on their own (TODO.md items 14/20 ordered it last for that
+                // on their own (former work-tracker items 14/20 ordered it last for that
                 // reason): it is what seatd and logind use to take the input
                 // devices from a session they switch away from.
                 0x91 => {
@@ -2033,7 +2033,7 @@ fn push_event_ex(dev_id: u32, type_: u16, code: u16, value: i32, users: bool) {
             bump(&C_PUSHED, dev_id as usize);
             return;
         }
-        // Ctrl+Alt+Esc — the escape hatch (TODO.md item 20). Same position as
+        // Ctrl+Alt+Esc — the escape hatch (former work-tracker item 20). Same position as
         // the chord and for a stronger version of the same reason: it is the
         // route back from a client that has BOTH grabbed the keyboard and taken
         // it out of K_XLATE, which is the one combination the chord above

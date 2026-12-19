@@ -4853,7 +4853,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
         // ── SUBMIT_CL: the fence must NOT be retired when submit returns ─────
         //
-        // THE POINT OF THE WHOLE STUB. `TODO.md:3251` records virtgpu signalling
+        // THE POINT OF THE WHOLE STUB. former work-tracker line 3251 records virtgpu signalling
         // its out-fence at *creation*, which is only correct there because its
         // submit is a synchronous busy-spin. A stub that copied that would
         // expose a fence that is never once observably outstanding, and every

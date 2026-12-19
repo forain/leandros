@@ -867,7 +867,7 @@ pub fn get_exit_code(pid: Pid) -> Option<i32> {
 /// guard page: it is buddy-allocated physical memory reached through the HHDM,
 /// so the frames underneath belong to other allocations and a frame that
 /// outgrows the stack overwrites them without faulting. `f2fs::mount` did
-/// exactly that with a 155,880 B frame — see TODO.md item 15 — and even after
+/// exactly that with a 155,880 B frame (former work-tracker item 15) — and even after
 /// that was fixed the largest legitimate frame in the kernel was 33,824 B,
 /// i.e. 53 % of a 64 KiB stack consumed by a single frame with the whole call
 /// chain below it still to pay for. `scripts/check-stack-frames.py` enforces

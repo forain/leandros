@@ -139,7 +139,7 @@ command -v rustup >/dev/null 2>&1 || PINNED_TOOLCHAIN=""
 # the kernel stack. A frame larger than the 128 KiB stack does not fault — the
 # stack has no guard page — it overwrites the neighbouring buddy allocation, and
 # the resulting corruption surfaces somewhere else entirely. That is how
-# TODO.md item 15 spent a day looking like a host-dependent boot failure.
+# former work-tracker item 15 spent a day looking like a host-dependent boot failure.
 # The section is non-alloc: ~10 KB of file, nothing at runtime.
 STACK_SIZES_FLAG="-Z emit-stack-sizes"
 # Ceiling for a single frame. The largest legitimate frame in the tree is

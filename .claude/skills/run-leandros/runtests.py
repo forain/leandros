@@ -433,7 +433,7 @@ PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
 # lane alonesuites 2026-12-19: tests that had no suite in the queue's regress run; each passed alone on x86_64.
 # One entry per line, alphabetical (merge-conflict hygiene). Not here on purpose: timing/perf (wakelat, starve, memfdbench, rawwrite,
 # usbisoch load-flaky), own kernel cmdline (taskmax, oomtest, nitro*, vrr, drm*, i915*, amdfake, cdev, x86exit), private =m builds (wifimod,
-# mt7921sim, nvmod, kexecblk), GPU/KVM/fixture/Pi-only suites, and failing ones (see TODO.md).
+# mt7921sim, nvmod, kexecblk), GPU/KVM/fixture/Pi-only suites, and failing ones.
 ALONENEW = [
                 "/bin/leakns 16",
                 "/bin/loshardtest 4",
@@ -499,7 +499,7 @@ ALONEARM = [
                 "host:v6injecttest.py",
 ]
 
-# Pass alone, fail in parallel runs (kmodkapi k2b free-page count on x86_64 only, rootstrict b/e/g/h on both arches): out of every gate until fixed (TODO.md).
+# Pass alone, fail in parallel runs (kmodkapi k2b free-page count on x86_64 only, rootstrict b/e/g/h on both arches): out of every gate until fixed.
 ALONEFLAKY = [
                 "host:kmodkapitest.py",
                 "host:rootstricttest.py",

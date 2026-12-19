@@ -913,7 +913,7 @@ if [ -n "$USB_INPUT" ]; then
     echo "⌨️  USB input: $USB_INPUT on xHCI — no virtio-keyboard/virtio-tablet"
 fi
 
-# ── QMP socket (TODO.md item 18 gap 1) ──────────────────────────────────────
+# ── QMP socket (former work-tracker item 18 gap 1) ──────────────────────────────────────
 # HMP (this script's `-serial mon:stdio`) can't hold a chord — `sendkey`
 # presses and releases a scancode in one shot, so Ctrl+Alt+Fn (the VT-switch
 # combo) has no HMP equivalent — and HMP `mouse_move` is relative while our

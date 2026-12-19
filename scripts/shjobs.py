@@ -4,7 +4,7 @@
 Drives the shell the way a person at the console would — raw keystrokes,
 ^Z / ^C, `fg`, `bg`, `jobs`, `cmd &` — and after every scenario proves the
 shell is still alive by typing a probe command and requiring its output. The
-three bugs this guards (TODO.md "Open work", fixed on lane/brush):
+three bugs this guards (the former work tracker's "Open work", fixed on lane/brush):
 
   * a pipeline whose wait fails left the terminal's foreground group pointing
     at a dead group, so the next read from the console stopped/killed the
