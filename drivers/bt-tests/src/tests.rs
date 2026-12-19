@@ -649,7 +649,7 @@ fn bdaddr_from_otp_mac_is_lsb_first() {
 #[test]
 fn bdaddr_knob_selection() {
     let dt = Some(BdAddr([1, 2, 3, 4, 5, 6]));
-    let otp = Some(bringup::bdaddr_from_mac(&[0xd8, 0x3a, 0xdd, 0, 0, 2]));
+    let otp = Some(bringup::bdaddr_from_mac(&[0x02, 0x00, 0x00, 0x00, 0x10, 2]));
     assert_eq!(bringup::pick_bdaddr(None, None, otp), (otp, "set-from-otp"));
     assert_eq!(bringup::pick_bdaddr(Some("auto"), dt, otp), (dt, "set-from-dt"));
     assert_eq!(bringup::pick_bdaddr(Some("auto"), Some(BdAddr([0; 6])), otp), (otp, "set-from-otp"));

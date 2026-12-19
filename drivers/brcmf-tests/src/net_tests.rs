@@ -557,7 +557,7 @@ fn mac_from_cmdline_prefers_brcmf_mac_then_board_eth_plus_one() {
     let both = "smsc95xx.macaddr=02:00:00:00:00:1A brcmf.mac=02:11:22:33:44:55";
     assert_eq!(mac_from_cmdline(both).map(|m| m.1), Some("cmdline brcmf.mac"));
     // NIC part wraps within 24 bits; OUI untouched.
-    assert_eq!(wifi_from_eth(&[0xd8, 0x3a, 0xdd, 0xff, 0xff, 0xff]), [0xd8, 0x3a, 0xdd, 0, 0, 0]);
+    assert_eq!(wifi_from_eth(&[0x02, 0x00, 0x00, 0xff, 0xff, 0xff]), [0x02, 0x00, 0x00, 0, 0, 0]);
     assert_eq!(mac_from_cmdline("root=x"), None);
     assert_eq!(parse_mac("01:00:5e:00:00:01"), None, "multicast is not a station MAC");
     assert_eq!(parse_mac("00:00:00:00:00:00"), None);
