@@ -55,6 +55,7 @@ members = [
     "modules/kmbad-leak",
     "modules/kmbad-freectx",
     "modules/virtio-rng",
+    "modules/bcm2711-thermal",
     "modules/e1000e",
     "modules/ena",
     "modules/r8169",

@@ -9,6 +9,8 @@
 pub mod sim;
 /// ACPI thermal zone decode (pure; also `#[path]`-included by `modules/acpi-thermal`).
 pub mod acpi;
+/// Pi 5 AVS monitor as a thermal-core provider (`cpu-thermal`); one source for `=y` and the `bcm2711_thermal` module.
+pub mod bcm2711;
 
 /// SoC temperature in millidegrees Celsius, if the board has a sensor.
 pub fn soc_millicelsius() -> Option<i32> {

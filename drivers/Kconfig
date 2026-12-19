@@ -249,6 +249,10 @@ config RPI_MISC
 	bool "Pi misc (OTP, ids)"
 	default y
 
+config BCM2711_THERMAL
+	tristate "Pi 5 AVS thermal zone (cpu-thermal)"
+	default y
+
 config RPI_PM
 	bool "Pi power management"
 	default y

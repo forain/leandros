@@ -34,6 +34,7 @@ rpi-hevc-stress = []
 rpi-hevc-api = ["dep:hevcparse"]
 # kmod L1c: misc driver gates (CONFIG_* -> drv-*). Off = stub module, same API.
 drv-virtio-rng = []
+drv-bcm2711-thermal = []
 drv-hda = []
 drv-lapinv = []
 drv-i2c-hid = []
@@ -82,4 +83,6 @@ sched = { path = "../sched" }
 usb = { path = "usb" }
 # The /dev/netctl contract (types shared with servers/net and userland).
 netctl-abi = { path = "../lib/netctl-abi" }
+# Thermal/hwmon provider tables (the same crate the modules and the thermal core use).
+kmod-abi = { path = "../lib/kmod-abi" }
 spin.workspace = true

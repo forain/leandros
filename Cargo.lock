@@ -343,6 +343,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-bcm2711-thermal"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
+ "spin",
+]
+
+[[package]]
 name = "kmod-brcmf"
 version = "0.1.0"
 dependencies = [
