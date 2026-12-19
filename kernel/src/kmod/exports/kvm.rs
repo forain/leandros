@@ -236,6 +236,9 @@ mod imp {
     }
     #[cfg(target_arch = "x86_64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_x86_arm_deadline(ns: u64) { arch_x86_64::timer::arm_deadline(ns) }
+    /// Kick IPI to logical CPU `cpu` (a vCPU in a guest exits on it).
+    #[cfg(target_arch = "x86_64")]
+    #[no_mangle] pub extern "C" fn kapi_kvm_x86_kick(cpu: usize) { arch_x86_64::kvm::svm::kick(cpu) }
     /// VMRUN (`svm::run`): `hw` is the `svm::HwVcpu`, `abort(ctx)` (optional) polled before entry, the
     /// `Result<RunOut, RunErr>` is written to `o`. Per guest exit: owner check is one atomic load.
     #[cfg(target_arch = "x86_64")]
@@ -264,6 +267,21 @@ mod imp {
     #[no_mangle] pub extern "C" fn kapi_kvm_a64_gic_ppi_enable(owner: KmodId, id: u32, on: bool) { if ok(owner) { arch_aarch64::gic::ppi_set_enabled(id, on) } }
     #[cfg(target_arch = "aarch64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_a64_gic_send_sgi(owner: KmodId, cpu: usize, id: u32) { if ok(owner) { arch_aarch64::gic::send_sgi(cpu, id) } }
+    /// GICv2 virtualization frames from the device tree (or the Pi 5 fallback) into `o` = `[gich, gicv, maint]`.
+    #[cfg(target_arch = "aarch64")]
+    #[no_mangle] pub extern "C" fn kapi_kvm_a64_gicv2_dt(o: *mut u64) -> bool {
+        match crate::kvm_gicdt::gicv2_dt_frames() {
+            Some((h, v, m)) => { unsafe { out(o, h as u64); out(o.add(1), v as u64); out(o.add(2), m as u64) }; true }
+            None => false,
+        }
+    }
+    /// FP/SIMD register file of the CPU <-> `buf` (q0-q31, fpsr, fpcr): op 0 save, 1 load. Around every guest entry.
+    #[cfg(target_arch = "aarch64")]
+    #[no_mangle] pub extern "C" fn kapi_kvm_a64_fpsimd(owner: KmodId, op: u32, buf: *mut u8) {
+        extern "C" { fn fpsimd_save_live(buf: *mut u8); fn fpsimd_load_live(buf: *const u8); }
+        if !ok(owner) || buf.is_null() { return; }
+        unsafe { if op == 0 { fpsimd_save_live(buf) } else { fpsimd_load_live(buf) } }
+    }
     /// Publish the GICv2 virtualization frames found by discovery.
     #[cfg(target_arch = "aarch64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_a64_gic_v2_frames(owner: KmodId, gich: usize, gicv: usize, maint: u32) {
@@ -378,13 +396,15 @@ mod syms {
         ks!("kapi_kvm_obj_of_fd", kapi_kvm_obj_of_fd),
         ks!("kapi_kvm_eventfd", kapi_kvm_eventfd),
     ];
-    #[cfg(target_arch = "aarch64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_AARCH64: [KSym; 21] = [
+    #[cfg(target_arch = "aarch64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_AARCH64: [KSym; 23] = [
         ks!("kapi_kvm_pin_user_page", kapi_kvm_pin_user_page),
         ks!("kapi_kvm_vma_range_mte", kapi_kvm_vma_range_mte),
         ks!("kapi_kvm_a64_gic_info", kapi_kvm_a64_gic_info),
         ks!("kapi_kvm_a64_gic_ppi_enable", kapi_kvm_a64_gic_ppi_enable),
         ks!("kapi_kvm_a64_gic_send_sgi", kapi_kvm_a64_gic_send_sgi),
         ks!("kapi_kvm_a64_gic_v2_frames", kapi_kvm_a64_gic_v2_frames),
+        ks!("kapi_kvm_a64_gicv2_dt", kapi_kvm_a64_gicv2_dt),
+        ks!("kapi_kvm_a64_fpsimd", kapi_kvm_a64_fpsimd),
         ks!("kapi_kvm_a64_timer_freq", kapi_kvm_a64_timer_freq),
         ks!("kapi_kvm_a64_timer_arm_deadline", kapi_kvm_a64_timer_arm_deadline),
         ks!("kapi_kvm_a64_hyp_vhe", kapi_kvm_a64_hyp_vhe),
@@ -401,12 +421,13 @@ mod syms {
         ks!("kapi_kvm_a64_mtetag_set_tagged", kapi_kvm_a64_mtetag_set_tagged),
         ks!("kapi_kvm_a64_mtetag_prepare", kapi_kvm_a64_mtetag_prepare),
     ];
-    #[cfg(target_arch = "x86_64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_X86_64: [KSym; 6] = [
+    #[cfg(target_arch = "x86_64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_X86_64: [KSym; 7] = [
         ks!("kapi_kvm_x86_raw", kapi_kvm_x86_raw),
         ks!("kapi_kvm_x86_selftest_counts", kapi_kvm_x86_selftest_counts),
         ks!("kapi_kvm_x86_caps", kapi_kvm_x86_caps),
         ks!("kapi_kvm_x86_ibpb", kapi_kvm_x86_ibpb),
         ks!("kapi_kvm_x86_arm_deadline", kapi_kvm_x86_arm_deadline),
         ks!("kapi_kvm_x86_run", kapi_kvm_x86_run),
+        ks!("kapi_kvm_x86_kick", kapi_kvm_x86_kick),
     ];
 }

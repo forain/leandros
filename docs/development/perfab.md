@@ -126,3 +126,9 @@ EC2 (vDSO, ~17 ns here). Do not drop it: it would make LeandrOS look better than
   rows are loopback inside the guest, as in the EC2 baseline.
 * Disk numbers include the host's NVMe and the XFS file below the emulated controller, identical for both
   guests; compare L with A, not with the EC2 numbers.
+
+## Serve write/fstat group (`--groups fsw`, lane servefastw)
+
+`perfab.sh --no-a --groups fsw` runs `pwrite_4k`, `fstat_hot`, `open_close_t1` and `stat_hot_t1` on an overlay mount (tmpfs-backed layers)
+and the xfs image (read-only). Use `PERFAB_L_CMDLINE="serve.fastw=0"` against `=1` (the default) for a same-binary A/B of the writable
+`ServeFast` path (`Serve::pwrite_fid` / `fstat_fid`): overlay pwrite 4k 0.54x and fstat 0.71x of the message path (median of 9 pairs).

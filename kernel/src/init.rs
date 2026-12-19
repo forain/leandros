@@ -396,7 +396,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     );
     // NVMe SSDs (read-only unless nvme.rw=1): registered before klog::init so
     // the bring-up diagnostics reach the stick's log partition.
-    drivers::nvme::init(crate::boot_cmdline().unwrap_or(""));
+    if drivers::nvme::init(crate::boot_cmdline().unwrap_or("")) != 0 { vfs_server::set_proc_nvme(drivers::nvme::proc_text); }
     // Amazon (EBS) controller holding the booted root: writable without nvme.rw=1.
     {
         let boot = crate::boot_disk();

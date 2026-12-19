@@ -6,7 +6,7 @@ use ::kvm::x86::emul::{self, CpuMode, Emul, Outcome, WalkEnv};
 use ::kvm::x86::events;
 use ::kvm::x86::vmcb::{self, exit as xc, int_ctl, w3, VmcbSeg};
 use ::kvm::x86::walk::GuestPhys;
-use arch_x86_64::kvm::svm;
+use super::super::kenv::x86::svm;
 
 const KVM_EXIT_IO_IN: u8 = 0;
 const KVM_EXIT_IO_OUT: u8 = 1;

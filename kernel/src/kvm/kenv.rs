@@ -75,7 +75,7 @@ pub fn map_shared_frames(virt: usize, len: usize, fixed: bool, place: MmapCand, 
 // ---- x86 arch ----
 #[cfg(target_arch = "x86_64")]
 pub mod x86 {
-    use arch_x86_64::kvm::svm;
+    pub use arch_x86_64::kvm::svm;
     #[inline(always)] pub fn svm_raw() -> arch_x86_64::svm::Raw { arch_x86_64::svm::raw() }
     #[inline(always)] pub fn svm_selftest_counts() -> (u32, u32) { arch_x86_64::svm::selftest_counts() }
     #[inline(always)] pub fn caps() -> Option<svm::HostCaps> { svm::caps() }
@@ -113,6 +113,12 @@ pub mod a64 {
     pub fn gic_set_v2_frames(gich: usize, gicv: usize, maint: u32) {
         gic::set_platform(&gic::PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich, gicv, maint })
     }
+    /// GICv2 virtualization frames `(GICH, GICV, maintenance INTID)` from the device tree (shared with the module's kapi).
+    #[inline(always)] pub fn gicv2_dt_frames() -> Option<(usize, usize, u32)> { crate::kvm_gicdt::gicv2_dt_frames() }
+    // FP/SIMD register file <-> `buf` (q0-q31, fpsr, fpcr), asm in sched
+    mod raw { extern "C" { pub fn fpsimd_save_live(buf: *mut u8); pub fn fpsimd_load_live(buf: *const u8); } }
+    #[inline(always)] pub unsafe fn fpsimd_save_live(buf: *mut u8) { unsafe { raw::fpsimd_save_live(buf) } }
+    #[inline(always)] pub unsafe fn fpsimd_load_live(buf: *const u8) { unsafe { raw::fpsimd_load_live(buf) } }
     // timer / hyp
     #[inline(always)] pub fn timer_freq() -> u64 { arch_aarch64::timer::freq() }
     #[inline(always)] pub fn timer_arm_deadline(ns: u64) { arch_aarch64::timer::arm_deadline(ns) }

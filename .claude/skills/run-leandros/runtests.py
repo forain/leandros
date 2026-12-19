@@ -1834,12 +1834,12 @@ def main(argv):
             print("SKIP kvmx86/kvmqemux86: x86_64 only")
             return 0
         os.environ["LEANDROS_X86_SVM"] = "1"  # driver.py: -cpu host,+svm (nested under KVM; TCG max has SVM)
-        if not kernel_has(arch, "KVM"):
+        if kernel_cfg(arch, "KVM") not in ("y", "m"):  # =m: the loadable kvm module (RG_KCFG=kvmmod)
             print("=== kconfig preflight: RC=1 [fail, 0.0s] fails=1 ['kvmx86'] need CONFIG_KVM=y "
                   "(target/kconfig-x86_64/.config lacks it; farm: RG_KCFG=kvm regress3.sh <ref> x86_64 --suite kvmx86; local: build-all.sh --kconfig kvm)")
             print("boots failed: 0/0; overall: FAIL")
             return 1
-    if arch == "aarch64" and KVM_KERNEL_SUITES & set(suites) and not kernel_has(arch, "KVM"):
+    if arch == "aarch64" and KVM_KERNEL_SUITES & set(suites) and kernel_cfg(arch, "KVM") not in ("y", "m"):
         _fl = driver._accel_flags(arch, mode)
         if "-accel" in _fl and _fl[_fl.index("-accel") + 1].startswith("tcg"):
             print(f"=== kconfig preflight: RC=1 [fail, 0.0s] fails=1 {sorted(KVM_KERNEL_SUITES & set(suites))} need CONFIG_KVM=y "
@@ -2075,6 +2075,13 @@ def main(argv):
             if re.search(rb"sshd exited \(status 9\)", full):
                 all_ok = False
                 print("=== kernel-log: sshd was SIGKILLed (init stray sweep?)", flush=True)
+            if "oomtest" in suites:
+                # the OOM report must carry the victim's size from before teardown (lane oomreport)
+                for m in re.finditer(rb"Out of memory: Killed process \d+ \([^)]*\) total-vm:(\d+)kB", full):
+                    if int(m.group(1)) == 0:
+                        all_ok = False
+                        print("=== kernel-log: OOM kill report with total-vm:0kB", flush=True)
+                        break
             if storms:
                 all_ok = False
                 print(f"=== kernel-log: {len(storms)} IRQ line(s) masked by the storm guard: "
