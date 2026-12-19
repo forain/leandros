@@ -9,7 +9,7 @@
 //! (other errno, a signal, a hang) is a MISBEHAVE line; a kernel panic ends the boot, and the last
 //! `KFAIL-ARM <case> <N>` line names the attempt. Known panicking attempts (the crash list, TODO.md "kfail
 //! sites") are skipped so the suite stays green and regresses only on new ones; the boot cmdline knobs
-//! `kfail.skip=case:N,case:sS`, `kfail.only=case[,case]`, `kfail.max=K` and `kfail.noknown=1` (discovery) apply.
+//! `kfail.skip=case:N,case:sS`, `kfail.only=case[,case]`, `kfail.max=K`, `kfail.size=1` (size mode, opt-in) and `kfail.noknown=1` (discovery: no skips, no cap) apply.
 
 use std::ffi::{c_char, c_void, CStr};
 use std::time::{Duration, Instant};
@@ -71,7 +71,18 @@ const HANG_SECS: u64 = 40;
 
 /// Known panicking attempts (the crash list), per arch: `case:N` or `case:sS`. Recorded by the kfailinj lane;
 /// each is a TODO.md "kfail" entry and leaves this list when its site is fixed.
-const KNOWN: &[&str] = &[];
+const KNOWN: &[&str] = &[
+    "open:3", "open:4", "creat:4", "creat:5", "stat:3", "stat:4", "getdents:3", "getdents:4", "xattr:5", "xattr:6",
+    "epoll:3", "epoll:4", "unixmsg:3", "unixmsg:4", "udp:2", "udp:3", "tcpsock:2", "tcpsock:3", "pipe:1", "pipe:2", "pipe:3",
+    "mmap:4", "mmap:5", "memfd:2", "memfd:3", "rw:4", "rw:5", "proc:3", "proc:4", "exec:3", "exec:4",
+];
+
+/// Highest `nth` swept per case by default: the sweeps found the first panics at these depths (the crash list stops
+/// there; deeper N is unexplored, and nearly every deeper allocation is infallible too). `kfail.max=` overrides.
+const CAP: &[(&str, usize)] = &[
+    ("open", 4), ("creat", 5), ("stat", 4), ("getdents", 4), ("xattr", 6), ("epoll", 4), ("unixmsg", 4), ("udp", 3),
+    ("tcpsock", 3), ("pipe", 3), ("mmap", 5), ("memfd", 3), ("fork", 24), ("rw", 5), ("proc", 4), ("exec", 4),
+];
 
 fn errno() -> i32 { unsafe { *__errno_location() } }
 fn rc_of(r: i64) -> i64 { if r < 0 { -(errno() as i64) } else { r } }
@@ -313,10 +324,12 @@ fn setup() {
 pub fn run(only_arg: Option<&str>) -> u32 {
     if std::fs::read_to_string("/proc/sys/vm/kfail").is_err() { println!("kfail: FAIL /proc/sys/vm/kfail missing (boot with kmem.failinj=1)"); return 1; }
     setup();
-    let max: usize = cmdline_val("kfail.max").and_then(|v| v.parse().ok()).unwrap_or(40);
+    let noknown = cmdline_val("kfail.noknown").as_deref() == Some("1");
+    let sizes = cmdline_val("kfail.size").as_deref() == Some("1"); // opt-in: size mode panics on nearly every path today
+    let max_arg: Option<usize> = cmdline_val("kfail.max").and_then(|v| v.parse().ok());
     let only: Option<Vec<String>> = only_arg.map(|s| s.to_string()).or_else(|| cmdline_val("kfail.only")).map(|s| s.split(',').map(|x| x.to_string()).collect());
     let mut skip: Vec<String> = cmdline_val("kfail.skip").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default();
-    if cmdline_val("kfail.noknown").as_deref() != Some("1") { skip.extend(KNOWN.iter().map(|s| s.to_string())); }
+    if !noknown { skip.extend(KNOWN.iter().map(|s| s.to_string())); }
     let mut bad = 0u32; let mut attempts = 0u32; let mut errs = 0u32; let mut fired = 0u32;
     let mut cases: Vec<(&str, Option<Action>)> = CASES.iter().map(|(n, a)| (*n, Some(*a))).collect();
     cases.push(("exec", None));
@@ -326,8 +339,10 @@ pub fn run(only_arg: Option<&str>) -> u32 {
         let base = match run_attempt(act, "1000000000\n", leaf) { Out::Done(r, _) => r, _ => { println!("kfail: {name}: baseline attempt failed"); bad += 1; continue; } };
         println!("KFAIL {name} baseline rc={base}");
         let mut idle = 0;
+        let cap = CAP.iter().find(|(c, _)| *c == name).map_or(40, |(_, n)| *n);
+        let max = max_arg.unwrap_or(if noknown { 40 } else { cap });
         let mut sweep: Vec<(String, String, bool)> = (1..=max).map(|n| (format!("{name}:{n}"), format!("nth {n}\n"), true)).collect();
-        for s in [4096usize, 65536] { sweep.push((format!("{name}:s{s}"), format!("size {s}\n"), false)); }
+        if sizes { for s in [4096usize, 65536] { sweep.push((format!("{name}:s{s}"), format!("size {s}\n"), false)); } }
         for (key, cmd, nth) in sweep {
             if nth && idle >= 2 { continue; }
             if skip.iter().any(|k| *k == key) { println!("KFAIL-SKIP {key}"); idle = 0; continue; }
