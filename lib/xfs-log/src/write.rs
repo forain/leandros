@@ -248,6 +248,8 @@ pub struct XLog<D: LogDev> {
     held: BTreeMap<Key, u32>,
     /// Inodes whose data fork changed and is not home yet: every relog carries the extent list.
     fork_dirty: BTreeSet<u64>,
+    /// Inodes whose attribute fork changed and is not home yet (lane xfsattr1): every relog carries it.
+    afork_dirty: BTreeSet<u64>,
     intent_seq: u64,
     /// AGF locks (agno): at most one open transaction holds an AG.
     ag_locks: BTreeSet<u32>,
@@ -279,7 +281,20 @@ pub struct XLog<D: LogDev> {
     pub dir_break: u32,
     /// Tests: deliberately broken variants of the write-path fixes (`WR_BREAK_*` bits).
     pub wr_break: u32,
+    /// Tests: deliberately broken variants of the attribute writer (`ATTR_BREAK_*` bits), see `attr.rs`.
+    pub attr_brk: u32,
 }
+
+/// `attr_brk`: the attribute fork of an inode is never logged (only the core).
+pub const ATTR_BREAK_NO_AFORK: u32 = 1;
+/// `attr_brk`: leaf entries are not sorted by hash.
+pub const ATTR_BREAK_UNSORTED: u32 = 2;
+/// `attr_brk`: the leaf's usedbytes is one entry too big.
+pub const ATTR_BREAK_BAD_USED: u32 = 4;
+/// `attr_brk`: di_nblocks does not follow the attribute fork's blocks.
+pub const ATTR_BREAK_NO_NBLOCKS: u32 = 8;
+/// `attr_brk`: the offset field of every remote value block is 0.
+pub const ATTR_BREAK_RMT_OFFSET: u32 = 16;
 
 /// `wr_break`: the buffer cache keeps dead overlapping buffers (a reused cluster start aliases).
 pub const WR_BREAK_EVICT: u32 = 1;
@@ -391,6 +406,7 @@ impl<D: LogDev> XLog<D> {
             poison: Rc::new(Cell::new(false)),
             fault_trans_alloc: None,
             fork_dirty: BTreeSet::new(),
+            afork_dirty: BTreeSet::new(),
             bufs: BTreeMap::new(),
             inodes: BTreeMap::new(),
             rng: 0x9e37_79b9_7f4a_7c15 ^ u64::from_le_bytes([uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7]]),
@@ -403,6 +419,7 @@ impl<D: LogDev> XLog<D> {
             ino_break: 0,
             dir_break: 0,
             wr_break: 0,
+            attr_brk: 0,
         })
     }
 
@@ -802,6 +819,16 @@ impl<D: LogDev> XLog<D> {
         Ok(())
     }
 
+    /// Like `log_inode`, and also log the attribute fork (short form bytes or extent list; lane
+    /// xfsattr1). With no attribute fork (forkoff 0) only the core is logged.
+    pub fn log_inode_afork(&mut self, tp: &mut Txn, ino: u64) -> Result<()> {
+        self.log_inode(tp, ino)?;
+        if self.attr_brk & ATTR_BREAK_NO_AFORK == 0 {
+            self.afork_dirty.insert(ino);
+        }
+        Ok(())
+    }
+
     pub fn log_inode(&mut self, tp: &mut Txn, ino: u64) -> Result<()> {
         self.check()?;
         if !self.inodes.contains_key(&ino) {
@@ -897,6 +924,7 @@ impl<D: LogDev> XLog<D> {
         }
         self.inodes.remove(&ino);
         self.fork_dirty.remove(&ino);
+        self.afork_dirty.remove(&ino);
     }
 
     // ---- commit ----
@@ -956,7 +984,7 @@ impl<D: LogDev> XLog<D> {
         CilEntry { bytes: f.len(), regions: vec![f] }
     }
 
-    fn format_inode(&self, ino: u64, fork: bool) -> CilEntry {
+    fn format_inode(&self, ino: u64, fork: bool, afork: bool) -> CilEntry {
         let (daddr, len, off) = self.inode_cluster(ino);
         let mut f = vec![0u8; 56];
         f[0..2].copy_from_slice(&LI_INODE.to_le_bytes());
@@ -971,6 +999,8 @@ impl<D: LogDev> XLog<D> {
         disk_core_to_log(ip, &mut core);
         let nr64 = be64(ip, 120) & xfs_core::inode::DIFLAG2_NREXT64 != 0;
         let n = if nr64 { be64(ip, 24) } else { be32(ip, 76) as u64 } as usize;
+        let mut fields = ILOG_CORE;
+        let mut dreg: Option<Vec<u8>> = None;
         if fork && ip[5] == 3 {
             // btree format: the root is logged as an in-core block (long-format header with null
             // sibling/block fields, then the keys and pointers packed for the record count)
@@ -988,31 +1018,59 @@ impl<D: LogDev> XLog<D> {
             fb[56..64].copy_from_slice(&ino.to_be_bytes());
             fb[72..72 + nr * 8].copy_from_slice(&fk[4..4 + nr * 8]);
             fb[72 + nr * 8..].copy_from_slice(&fk[4 + maxr * 8..4 + maxr * 8 + nr * 8]);
-            f[2..4].copy_from_slice(&3u16.to_le_bytes());
-            f[4..8].copy_from_slice(&(ILOG_CORE | ILOG_DBROOT).to_le_bytes());
-            f[10..12].copy_from_slice(&(fb.len() as u16).to_le_bytes());
-            return CilEntry { bytes: f.len() + core.len() + fb.len(), regions: vec![f, core, fb] };
-        }
-        if fork && ip[5] == 1 {
+            fields |= ILOG_DBROOT;
+            dreg = Some(fb);
+        } else if fork && ip[5] == 1 {
             // local format (a short-form directory): the fork bytes in use (di_size of them)
             // padded to 4 bytes (the bytes after di_size are zero; the fork region of Linux's inode
             // item is rounded up as well)
-            let cap = ip.len() - DINODE_CORE_SIZE;
+            let forkoff = ip[82] as usize;
+            let cap = if forkoff != 0 { forkoff * 8 } else { ip.len() - DINODE_CORE_SIZE };
             let sz = (be64(ip, 56) as usize).min(cap);
-            let fb = ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + ((sz + 3) & !3).min(cap)].to_vec();
-            f[2..4].copy_from_slice(&3u16.to_le_bytes());
-            f[4..8].copy_from_slice(&(ILOG_CORE | ILOG_DDATA).to_le_bytes());
-            f[10..12].copy_from_slice(&(fb.len() as u16).to_le_bytes());
-            return CilEntry { bytes: f.len() + core.len() + fb.len(), regions: vec![f, core, fb] };
+            dreg = Some(ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + ((sz + 3) & !3).min(cap)].to_vec());
+            fields |= ILOG_DDATA;
+        } else if fork && n > 0 {
+            dreg = Some(ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + 16 * n].to_vec());
+            fields |= ILOG_DEXT;
         }
-        if fork && n > 0 {
-            let fb = ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + 16 * n].to_vec();
-            f[2..4].copy_from_slice(&3u16.to_le_bytes());
-            f[4..8].copy_from_slice(&(ILOG_CORE | ILOG_DEXT).to_le_bytes());
-            f[10..12].copy_from_slice(&(fb.len() as u16).to_le_bytes());
-            return CilEntry { bytes: f.len() + core.len() + fb.len(), regions: vec![f, core, fb] };
+        let mut areg: Option<Vec<u8>> = None;
+        if afork && ip[82] != 0 {
+            let a0 = DINODE_CORE_SIZE + ip[82] as usize * 8;
+            let acap = ip.len() - a0;
+            let an = if nr64 { be32(ip, 76) } else { be16(ip, 80) as u32 } as usize;
+            match ip[83] {
+                1 => {
+                    // short form attributes: totsize bytes padded to 4
+                    let sz = (be16(ip, a0) as usize).min(acap);
+                    areg = Some(ip[a0..a0 + ((sz + 3) & !3).min(acap)].to_vec());
+                    fields |= ILOG_ADATA;
+                }
+                2 if an > 0 && an * 16 <= acap => {
+                    areg = Some(ip[a0..a0 + 16 * an].to_vec());
+                    fields |= ILOG_AEXT;
+                }
+                _ => {}
+            }
         }
-        CilEntry { bytes: f.len() + core.len(), regions: vec![f, core] }
+        let mut regions = vec![f, core];
+        let mut size = 2u16;
+        let mut asize = 0u16;
+        let mut dsize = 0u16;
+        if let Some(r) = dreg {
+            dsize = r.len() as u16;
+            regions.push(r);
+            size += 1;
+        }
+        if let Some(r) = areg {
+            asize = r.len() as u16;
+            regions.push(r);
+            size += 1;
+        }
+        regions[0][2..4].copy_from_slice(&size.to_le_bytes());
+        regions[0][4..8].copy_from_slice(&fields.to_le_bytes());
+        regions[0][8..10].copy_from_slice(&asize.to_le_bytes());
+        regions[0][10..12].copy_from_slice(&dsize.to_le_bytes());
+        CilEntry { bytes: regions.iter().map(|r| r.len()).sum(), regions }
     }
 
     fn cil_put(&mut self, key: Key, e: CilEntry) {
@@ -1049,7 +1107,7 @@ impl<D: LogDev> XLog<D> {
             self.cil_put(Key::Buf(daddr), e);
         }
         for ino in core::mem::take(&mut tp.inodes) {
-            let e = self.format_inode(ino, self.fork_dirty.contains(&ino));
+            let e = self.format_inode(ino, self.fork_dirty.contains(&ino), self.afork_dirty.contains(&ino));
             self.cil_put(Key::Inode(ino), e);
         }
         for (k, regions) in core::mem::take(&mut tp.raw) {
@@ -1394,6 +1452,7 @@ impl<D: LogDev> XLog<D> {
             self.ail.remove(k);
             if let Key::Inode(i) = k {
                 self.fork_dirty.remove(i);
+                self.afork_dirty.remove(i);
             }
             if let Key::Buf(d) = k {
                 if self.bufs.get(d).map_or(false, |b| b.cancelled) {

@@ -73,7 +73,7 @@ fn lock_all<D: LogDev>(a: &mut Alloc<D>, mut ags: Vec<u32>) -> Result<()> {
 
 /// Set the given time fields (byte offsets of the inode core: 32 atime, 40 mtime, 48 ctime) and
 /// bump the change count, and log the inode core.
-fn stamp<D: LogDev>(a: &mut Alloc<D>, ino: u64, now: Now, fields: &[usize]) -> Result<()> {
+pub(crate) fn stamp<D: LogDev>(a: &mut Alloc<D>, ino: u64, now: Now, fields: &[usize]) -> Result<()> {
     let big = a.xl.sb.features_incompat & INCOMPAT_BIGTIME != 0;
     let ts = Timestamp { sec: now.0, nsec: now.1 }.encode(big).to_be_bytes();
     let ip = a.xl.inode_mut(a.tp, ino)?;
