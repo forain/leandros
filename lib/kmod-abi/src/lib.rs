@@ -119,6 +119,42 @@ impl RegKind {
     pub const VIRTIO_GPU: RegKind = RegKind(29);
     /// The `kvm` module's `KKvmOps` table (`kapi_kvm_register`), permanent.
     pub const KVM: RegKind = RegKind(30);
+    /// An I2C/SMBus adapter (`kapi_i2c_adapter_register`; the handle is its number `N` of `/dev/i2c-N`) or a client bound to
+    /// one (`kapi_i2c_client_register`; handle `1 << 32 | N << 16 | addr`). Unloadable: the core drains and removes them.
+    pub const I2C: RegKind = RegKind(31);
+}
+
+/// One raw I2C message of `KI2cAdapterOps::master_xfer`. `buf` is kernel memory of `len` bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KI2cMsg { pub addr: u16, pub flags: u16, pub len: u16, pub _pad: u16, pub buf: *mut u8 }
+
+/// An I2C/SMBus adapter driver (`kapi_i2c_adapter_register`). Called with the adapter mutex held, one transfer at a time.
+/// `data` of `smbus_xfer` is the 34-byte `union i2c_smbus_data` (byte / LE word / `[len, bytes...]`) in kernel memory.
+/// Return 0 / number of messages, or -errno; `smbus_xfer` -95 asks the core to emulate over `master_xfer`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KI2cAdapterOps {
+    pub size: u32,
+    pub _pad: u32,
+    /// `I2C_FUNC_*` bits.
+    pub functionality: extern "C" fn(usize) -> u32,
+    /// (ctx, addr, flags, rw, cmd, size, data) -> 0 or -errno.
+    pub smbus_xfer: Option<extern "C" fn(usize, u16, u16, u8, u8, u32, *mut u8) -> i32>,
+    /// (ctx, msgs, n) -> messages done or -errno.
+    pub master_xfer: Option<extern "C" fn(usize, *mut KI2cMsg, usize) -> i32>,
+    /// The adapter is being removed: stop using the hardware.
+    pub quiesce: Option<extern "C" fn(usize)>,
+}
+
+/// A kernel client of one I2C address (`kapi_i2c_client_register`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KI2cClientOps {
+    pub size: u32,
+    pub _pad: u32,
+    /// (ctx, offset, buf, len) -> 0 or -errno: the client's `eeprom` content.
+    pub eeprom_read: Option<extern "C" fn(usize, u32, *mut u8, usize) -> i32>,
 }
 
 /// Device-id table entry (`.kmod.ids`), 16 bytes. PCI: a=vendor, b=device (0xffff = any).
@@ -522,6 +558,12 @@ pub mod sys {
         pub fn kapi_netdev_kick_from_irq();
         pub fn kapi_v4l2_register(owner: KmodId, ops: *const super::KCameraOps, ctx: usize) -> i32;
         pub fn kapi_pm_register2(owner: KmodId, ops: *const super::KPmOps, ctx: usize) -> i32;
+        pub fn kapi_i2c_adapter_register(owner: KmodId, ops: *const super::KI2cAdapterOps, ctx: usize, name: *const u8, name_len: usize, protect: u32) -> i32;
+        pub fn kapi_i2c_adapter_unregister(owner: KmodId, nr: u32) -> i32;
+        pub fn kapi_i2c_smbus(owner: KmodId, nr: u32, addr: u16, rw: u8, cmd: u8, size: u32, data: *mut u8) -> i32;
+        pub fn kapi_i2c_client_register(owner: KmodId, nr: u32, addr: u16, name: *const u8, name_len: usize, ops: *const super::KI2cClientOps, ctx: usize) -> i32;
+        pub fn kapi_i2c_client_unregister(owner: KmodId, nr: u32, addr: u16) -> i32;
+        pub fn kapi_i2c_claim_io(owner: KmodId, nr: u32, base: u16, len: u16) -> i32;
         pub fn kapi_virt_to_phys(va: usize) -> u64;
         pub fn kapi_can_sleep() -> bool;
         pub fn kapi_sleep_until(ns: u64);
@@ -885,6 +927,7 @@ const _: () = {
     assert!(core::mem::size_of::<KCamDone>() == 32);
     assert!(core::mem::size_of::<KUsbIf>() == 24);
     assert!(core::mem::size_of::<KUsbSetup>() == 8);
+    assert!(core::mem::size_of::<KI2cMsg>() == 16);
     assert!(layout::TEST_SLOT_OFF == layout::SIZE - 2 * layout::SLOT_ALIGN);
     assert!(layout::TEST_SLOT_OFF == 0x0ff8_0000);
     assert!(layout::x86_64::BASE % layout::SLOT_ALIGN == 0);

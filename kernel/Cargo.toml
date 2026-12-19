@@ -55,6 +55,9 @@ drv-virtio-rng = ["drivers/drv-virtio-rng"]
 drv-hda = ["drivers/drv-hda"]
 drv-lapinv = ["drivers/drv-lapinv"]
 drv-i2c-hid = ["drivers/drv-i2c-hid"]
+# CONFIG_I2C / CONFIG_I2C_CHARDEV: the core is always present; I2C_CHARDEV gates /dev/i2c-N (drv-i2c is declared for the symbol).
+drv-i2c = []
+drv-i2c-chardev = ["drv-i2c"]
 # kmodW2: gates for drivers that become tristate in later lanes (declared now so
 # every lane edits only its own driver). Y-only: the features do not gate code yet.
 # KVM (modsplit2 K1): drv-kvm-host is the substrate that stays built in whenever KVM != n (aarch64 EL2/VHE

@@ -211,6 +211,8 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     "$CCT" -O2 -s -Wall -o "${OUT}/droptest" userland/droptest/droptest.c
     echo "[userland] Building devmemtest..."
     "$CCT" -O2 -s -Wall -o "${OUT}/devmemtest" userland/devmemtest/devmemtest.c
+    echo "[userland] Building i2ctest..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/i2ctest" userland/i2ctest/i2ctest.c
     echo "[userland] Building captest..."
     "$CCT" -O2 -s -Wall -o "${OUT}/captest" userland/captest/captest.c
     # bpftest: bpf(2) cgroup device programs (lane bpfsys).
