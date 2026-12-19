@@ -3,6 +3,8 @@
 pub mod cpflags;
 #[path = "../../f2fs/src/lxchain.rs"]
 pub mod lxchain;
+#[path = "../../f2fs/src/slotmag.rs"]
+pub mod slotmag;
 
 #[cfg(test)]
 mod tests {
@@ -133,5 +135,193 @@ mod tests {
             let mut z = cp; z[CP_OWN_VER..CP_CRC_OFF].fill(0); seal(&mut z);
             assert_eq!(head_crc(&z, true), head_crc(&z, false));
         }
+    }
+}
+
+/// Host tests of the open-slot magazine (lane f2fsmag): the state machine, the cap, the port guard, and a threaded
+/// model of the kernel's locked claim / lock-free close / unmount-reset protocol.
+#[cfg(test)]
+mod slotmag_tests {
+    use super::slotmag::*;
+    use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::*};
+    use std::sync::{Arc, Mutex};
+
+    struct Cell { st: AtomicU8, ino: AtomicU32 }
+    fn cells(n: usize) -> Vec<Cell> { (0..n).map(|_| Cell { st: AtomicU8::new(ST_NONE), ino: AtomicU32::new(0) }).collect() }
+
+    #[test]
+    fn full_cycle() {
+        let c = &cells(1)[0];
+        let mut g = Mag::new();
+        g.reset(7);
+        assert!(park(&c.st, &c.ino) && g.park(7, 0));
+        assert_eq!((g.len(), g.parked()), (1, 1));
+        assert_eq!(g.peek(), Some(0));
+        assert!(g.remove(0) && take(&c.st));
+        assert!(publish(&c.st, &c.ino, 42));
+        assert_eq!(c.st.load(SeqCst), ST_OWNED);
+        assert_eq!(release(&c.st, &c.ino), Some(42));
+        assert!(give_back(&c.st) && g.give_back(7, 0));
+        assert_eq!((g.len(), g.parked(), c.st.load(SeqCst)), (1, 1, ST_IN_MAG));
+    }
+
+    #[test]
+    fn double_close_and_double_park_fail() {
+        let c = &cells(1)[0];
+        let mut g = Mag::new();
+        g.reset(1);
+        assert!(park(&c.st, &c.ino));
+        assert!(!park(&c.st, &c.ino), "park of an IN_MAG slot");
+        assert!(g.park(1, 0) && take(&c.st) && g.remove(0));
+        assert!(publish(&c.st, &c.ino, 5));
+        assert!(!publish(&c.st, &c.ino, 6), "publish of an OWNED slot");
+        assert_eq!(release(&c.st, &c.ino), Some(5));
+        assert_eq!(release(&c.st, &c.ino), None, "second close");
+        assert!(!take(&c.st), "take of a TRANSIT slot");
+        assert!(give_back(&c.st));
+        assert!(!give_back(&c.st), "second give_back");
+        assert_eq!(release(&c.st, &c.ino), None, "close of an IN_MAG slot");
+    }
+
+    #[test]
+    fn cap_bounds_parks_and_a_push_never_overflows() {
+        let mut g = Mag::new();
+        g.reset(3);
+        for s in 0..PARKED_MAX as u16 { assert!(g.park(3, s)); }
+        assert!(!g.can_park() && !g.park(3, 999));
+        // pop all, give them back: capacity equals the cap, so no push fails
+        let mut held = vec![];
+        while let Some(s) = g.pop() { held.push(s); }
+        assert_eq!((g.len(), g.parked()), (0, PARKED_MAX));
+        for s in held { assert!(g.give_back(3, s)); }
+        assert_eq!(g.len(), PARKED_MAX);
+        assert!(!g.give_back(3, 1), "more pushes than parked slots");
+    }
+
+    #[test]
+    fn convert_frees_the_parked_count() {
+        let c = &cells(1)[0];
+        let mut g = Mag::new();
+        g.reset(2);
+        assert!(park(&c.st, &c.ino) && g.park(2, 0));
+        assert!(g.remove(0) && take(&c.st) && unpark(&c.st, &c.ino));
+        g.forget_one();
+        assert_eq!((g.len(), g.parked(), c.st.load(SeqCst)), (0, 0, ST_NONE));
+        assert!(g.can_park());
+    }
+
+    #[test]
+    fn port_guard_after_unmount_and_remount() {
+        let mut g = Mag::new();
+        g.reset(10);
+        assert!(g.park(10, 1));
+        g.reset(0); // unmount
+        assert!(!g.give_back(10, 1) && !g.park(10, 2), "stale port after unmount");
+        g.reset(11); // remount at the same index, new port
+        assert!(!g.give_back(10, 1), "a close that resolved the old port cannot push into the new mount");
+        assert_eq!((g.len(), g.parked()), (0, 0));
+        assert!(g.park(11, 1));
+    }
+
+    #[test]
+    fn remove_finds_a_slot_under_a_newer_push() {
+        let mut g = Mag::new();
+        g.reset(1);
+        for s in [4u16, 5, 6] { assert!(g.park(1, s)); }
+        assert_eq!(g.peek(), Some(6));
+        assert!(g.remove(5));
+        assert_eq!(g.len(), 2);
+        assert!(!g.remove(5));
+        assert!(g.listed().contains(&4) && g.listed().contains(&6));
+    }
+
+    /// Model of the kernel protocol. `lock` plays both F2FS_MOUNTS (claims and refills) and the magazine spinlock
+    /// (closes); holders[s] counts the open files that believe they own slot s and must never exceed 1.
+    #[test]
+    fn threaded_claim_close_unmount_model() {
+        const N: usize = 96;
+        struct World { cells: Vec<Cell>, mag: Mutex<Mag>, holders: Vec<AtomicU32>, bad: AtomicU32, port: AtomicU32 }
+        let w = Arc::new(World {
+            cells: cells(N), mag: Mutex::new(Mag::new()),
+            holders: (0..N).map(|_| AtomicU32::new(0)).collect(), bad: AtomicU32::new(0), port: AtomicU32::new(1),
+        });
+        w.mag.lock().unwrap().reset(1);
+        let mounts_lock = Arc::new(Mutex::new(())); // F2FS_MOUNTS
+        let stop = Arc::new(AtomicU32::new(0));
+        let mut ts = vec![];
+        for t in 0..4u32 {
+            let (w, ml, stop) = (w.clone(), mounts_lock.clone(), stop.clone());
+            ts.push(std::thread::spawn(move || {
+                let mut mine: Vec<(usize, u32)> = vec![]; // (slot, port it was opened on)
+                let mut x = 0x9e3779b9u32 ^ t;
+                let mut ops = 0u64;
+                while stop.load(Relaxed) == 0 {
+                    ops += 1;
+                    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+                    match x % 5 {
+                        0 | 1 => { // locked open: refill when short, claim the peeked slot
+                            let _g = ml.lock().unwrap();
+                            let port = w.port.load(SeqCst);
+                            let mut m = w.mag.lock().unwrap();
+                            if m.port != port { continue; }
+                            if m.len() < REFILL_LOW && m.can_park() {
+                                let mut want = REFILL_BATCH.min(PARKED_MAX - m.parked());
+                                for s in 0..N {
+                                    if want == 0 { break; }
+                                    if w.cells[s].st.load(SeqCst) != ST_NONE { continue; }
+                                    if park(&w.cells[s].st, &w.cells[s].ino) && m.park(port, s as u16) { want -= 1; }
+                                }
+                            }
+                            if let Some(s) = m.peek() {
+                                let s = s as usize;
+                                if m.remove(s as u16) && take(&w.cells[s].st) {
+                                    drop(m);
+                                    if publish(&w.cells[s].st, &w.cells[s].ino, 100 + s as u32) {
+                                        if w.holders[s].fetch_add(1, SeqCst) != 0 { w.bad.fetch_add(1, SeqCst); }
+                                        mine.push((s, port));
+                                    }
+                                }
+                            }
+                        }
+                        _ if !mine.is_empty() => { // lock-free close
+                            let i = (x as usize >> 8) % mine.len();
+                            let (s, port) = mine.swap_remove(i);
+                            let mut m = w.mag.lock().unwrap();
+                            if m.port != port { continue; } // the mount went away (and maybe came back)
+                            if release(&w.cells[s].st, &w.cells[s].ino).is_some() {
+                                w.holders[s].fetch_sub(1, SeqCst);
+                                if !(give_back(&w.cells[s].st) && m.give_back(port, s as u16)) { w.bad.fetch_add(1, SeqCst); }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ops
+            }));
+        }
+        // the "unmount/mount" thread: reset all tables under both locks, new port
+        let unm = {
+            let (w, ml, stop) = (w.clone(), mounts_lock.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for round in 0..200u32 {
+                    std::thread::sleep(std::time::Duration::from_micros(300));
+                    let _g = ml.lock().unwrap();
+                    w.port.store(0, SeqCst);
+                    let mut m = w.mag.lock().unwrap();
+                    m.reset(0);
+                    for (s, c) in w.cells.iter().enumerate() { reset(&c.st, &c.ino); w.holders[s].store(0, SeqCst); }
+                    let p = 2 + round;
+                    m.reset(p);
+                    w.port.store(p, SeqCst);
+                }
+                stop.store(1, SeqCst);
+            })
+        };
+        unm.join().unwrap();
+        let total: u64 = ts.into_iter().map(|t| t.join().unwrap()).sum();
+        assert!(total > 1000);
+        assert_eq!(w.bad.load(SeqCst), 0, "a slot was owned twice or a push failed");
+        let m = w.mag.lock().unwrap();
+        assert!(m.len() <= m.parked() && m.parked() <= PARKED_MAX);
     }
 }
