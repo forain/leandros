@@ -587,6 +587,95 @@ fn dws(dev: usize, blk: u64, data: &[u8], cmds: &mut u32) -> bool {
     ok
 }
 
+/// A flush-interval write batch (blkmerge lane 2). Writes added between two flushes are unordered
+/// anyway on a volatile-cache device, so on a queued device they go out together in one
+/// `blkdev::Batch` (one park, the queue kept full). `finish` returns only when every write
+/// completed, so the flush that follows covers all of them. On a device that does not queue (or has
+/// no volatile cache) every `add` is today's serial `dws`. `crash_pass` is evaluated per piece at
+/// add time in program order: once it trips, that piece and all later ones are dropped (exactly the
+/// writes the serial code would not have issued). Never put a flush, FUA or PREFLUSH write, or the
+/// commit block/footer, in a WB: `finish` first.
+struct WB<'a> {
+    dev: usize,
+    q: bool,
+    b: Option<drivers::blkdev::Batch<'a>>,
+    pieces: Vec<(u64, &'a [u8])>,
+    ok: bool,
+    cmds: u32,
+    t0: u64,
+}
+
+impl<'a> WB<'a> {
+    fn new(dev: usize) -> Self {
+        let q = batch_on() && match drivers::blkdev::Batch::new(dev) {
+            Some(x) => { let q = x.is_queued(); let _ = x.finish(); q }
+            None => false,
+        };
+        WB { dev, q, b: None, pieces: Vec::new(), ok: true, cmds: 0, t0: 0 }
+    }
+    /// Queue `data` (whole blocks) at `blk`, in the same `wb_io_blocks` pieces `dws` uses.
+    fn add(&mut self, blk: u64, data: &'a [u8]) {
+        if !self.ok { return; }
+        if !self.q {
+            let mut c = 0;
+            self.ok &= dws(self.dev, blk, data, &mut c);
+            self.cmds += c;
+            return;
+        }
+        if self.b.is_none() {
+            self.t0 = sched::monotonic_ns();
+            self.b = drivers::blkdev::Batch::new(self.dev);
+            if self.b.is_none() { self.ok = false; return; }
+        }
+        let wb = wb_io_blocks(self.dev);
+        for (p, piece) in data.chunks(wb * BLOCK_SIZE).enumerate() {
+            self.cmds += 1;
+            if !crash_pass(self.dev, (piece.len() / BLOCK_SIZE) as u64) { self.ok = false; continue; }
+            let at = blk + (p * wb) as u64;
+            if !self.b.as_mut().unwrap().write(at, piece) { self.ok = false; }
+            self.pieces.push((at, piece));
+        }
+    }
+    /// Submit and wait for everything queued; false if any write failed (earlier `add` failures
+    /// included). A failed batch is retried block by block like `dws` does, so a single bad
+    /// block is the only failure left.
+    fn finish(&mut self) -> bool {
+        if let Some(b) = self.b.take() {
+            if b.finish().is_err() {
+                let mut ok = true;
+                for &(at, piece) in &self.pieces {
+                    for (j, blk) in piece.chunks_exact(BLOCK_SIZE).enumerate() {
+                        ok &= virtio_blk::write_block(self.dev, at + j as u64, blk.try_into().unwrap());
+                    }
+                }
+                self.ok &= ok;
+            }
+            crate::io_charge(crate::IO_WRITE, self.t0);
+            self.pieces.clear();
+        }
+        self.ok
+    }
+    /// Final: finish and release the batch (no further `add`).
+    fn done(mut self) -> (bool, u32) {
+        let ok = self.finish();
+        (ok, self.cmds)
+    }
+}
+
+/// `f2fs.wbatch=0` turns the batching off (same-binary A/B); default on.
+fn batch_on() -> bool {
+    static S: atomic::AtomicU8 = atomic::AtomicU8::new(0);
+    match S.load(atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = drivers::nvidia_probe::cmdline_opt("f2fs.wbatch").map_or(true, |v| v != 0);
+            S.store(if on { 1 } else { 2 }, atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+
 fn dflush(dev: usize) -> bool {
     if crash_dead(dev) { return false; }
     let t0 = sched::monotonic_ns();
@@ -1211,6 +1300,31 @@ fn jwrite(job: &CpJob, k0: u32, data: &[u8], cmds: &mut u32) -> bool {
     ok
 }
 
+/// `jwrite` into a write batch.
+fn jwrite_wb<'a>(job: &CpJob, wb: &mut WB<'a>, k0: u32, data: &'a [u8]) {
+    let mut k = k0;
+    let mut off = 0usize;
+    let n = (data.len() / BLOCK_SIZE) as u32;
+    while k < k0 + n {
+        let room = if k < job.pack_cap { job.pack_cap - k } else { 512 - (k - job.pack_cap) % 512 };
+        let take = room.min(k0 + n - k);
+        let bytes = take as usize * BLOCK_SIZE;
+        wb.add(jaddr(job, k), &data[off..off + bytes]);
+        off += bytes;
+        k += take;
+    }
+}
+
+/// The image `write_tail` writes for `pre_tail_write`: (block, bytes); None on a big_cp volume.
+fn tail_image(big: bool, at: u64, cp: &[u8; BLOCK_SIZE], zero: bool, sums: Option<&[u8]>) -> Option<(u64, Vec<u8>)> {
+    if big { return None; }
+    if sums.is_none() && !zero { return Some((at + LINUX_TAIL as u64 - 1, cp.to_vec())); }
+    let mut t = alloc::vec![0u8; LINUX_TAIL as usize * BLOCK_SIZE];
+    if let Some(s) = sums { t[..s.len()].copy_from_slice(s); }
+    t[(LINUX_TAIL as usize - 1) * BLOCK_SIZE..].copy_from_slice(cp);
+    Some((at, t))
+}
+
 pub(crate) struct CpIo { pub ok: bool, pub home_ok: bool, pub commit_sent: bool, pub reg_ns: [u64; REGS], pub reg_cmds: [u32; REGS], pub flush_ns: u64 }
 
 /// Phase 2 (no filesystem lock needed): direct blocks and the journal, flush,
@@ -1218,18 +1332,15 @@ pub(crate) struct CpIo { pub ok: bool, pub home_ok: bool, pub commit_sent: bool,
 pub(crate) fn cp_write(job: &mut CpJob, port: u32) -> CpIo {
     let dev = job.dev;
     let mut io = CpIo { ok: true, home_ok: true, commit_sent: false, reg_ns: [0; REGS], reg_cmds: [0; REGS], flush_ns: 0 };
-    for (r, (start, data)) in job.direct.iter().enumerate() {
-        let reg = job.direct_reg.get(r).map_or(REG_DATA, |&g| g as usize);
-        let t = sched::monotonic_ns();
-        io.ok &= dws(dev, *start, data, &mut io.reg_cmds[reg]);
-        io.reg_ns[reg] += sched::monotonic_ns().saturating_sub(t);
-    }
+    // S1 (one write batch, no flush inside): data runs, journal index + images, tail and footer.
+    // Unordered among themselves today (the flush below covers them all), so they go out together.
     let j = job.jhome.len();
     let t = sched::monotonic_ns();
     let mut crc = 0u32;
+    // Journal index blocks, built up front (a batch borrows its buffers until `done`).
+    let mut ixs: Vec<u8> = Vec::new();
     if j > 0 {
         let mut ix = [0u8; BLOCK_SIZE];
-        let mut k = 0u32;
         for chunk in job.jhome.chunks(JIX_PER_BLK) {
             ix.fill(0);
             w32(&mut ix, 0, JIX_MAGIC);
@@ -1237,15 +1348,47 @@ pub(crate) fn cp_write(job: &mut CpJob, port: u32) -> CpIo {
             w64(&mut ix, 8, job.ver);
             for (q, &a) in chunk.iter().enumerate() { w32(&mut ix, JIX_HDR + 4 * q, a); }
             crc = crc32_upd(crc, &ix);
-            io.ok &= jwrite(job, k, &ix, &mut io.reg_cmds[REG_CP]);
-            k += 1;
+            ixs.extend_from_slice(&ix);
         }
         crc = crc32_upd(crc, &job.jimg);
-        io.ok &= jwrite(job, k, &job.jimg, &mut io.reg_cmds[REG_CP]);
     }
-    let pre_t = pre_tail_write(dev, job.big, crc, &mut job.cp_buf, job.pack_base + 1 + job.pack_cap as u64,
-                               job.zero_tail, job.tail_sums.as_deref(), &mut io.reg_cmds[REG_CP]);
-    io.reg_ns[REG_CP] += sched::monotonic_ns().saturating_sub(t);
+    w32(&mut job.cp_buf, CPJ_CRC_OFF, crc);
+    cp_seal(&mut job.cp_buf);
+    let tail = tail_image(job.big, job.pack_base + 1 + job.pack_cap as u64, &job.cp_buf, job.zero_tail, job.tail_sums.as_deref());
+    let pre_t;
+    {
+        let mut wb = WB::new(dev);
+        let t_data = sched::monotonic_ns();
+        let mut data_blocks = 0u64;
+        for (start, data) in job.direct.iter() { wb.add(*start, data); data_blocks += (data.len() / BLOCK_SIZE) as u64; }
+        let data_cmds = wb.cmds;
+        if j > 0 {
+            jwrite_wb(job, &mut wb, 0, &ixs);
+            jwrite_wb(job, &mut wb, (ixs.len() / BLOCK_SIZE) as u32, &job.jimg);
+        }
+        let cp_cmds = wb.cmds - data_cmds;
+        if let Some((at, t)) = &tail { wb.add(*at, t); }
+        let tail_cmds = wb.cmds - data_cmds - cp_cmds;
+        let (ok, _) = wb.done();
+        io.ok &= ok;
+        pre_t = job.big || tail.is_some() && ok;
+        // Stats: commands per region; the batch's time split by blocks (data) vs the rest.
+        let el = sched::monotonic_ns().saturating_sub(t_data);
+        let total_blocks = (data_blocks + ((ixs.len() + job.jimg.len()) / BLOCK_SIZE) as u64).max(1);
+        let mut left = data_cmds;
+        for (r, (_, data)) in job.direct.iter().enumerate() {
+            let reg = job.direct_reg.get(r).map_or(REG_DATA, |&g| g as usize);
+            let share = if data_blocks == 0 { 0 } else { (data.len() / BLOCK_SIZE) as u64 };
+            io.reg_ns[reg] += el * share / total_blocks;
+            let c = if left > 0 { 1 } else { 0 };
+            left -= c;
+            io.reg_cmds[reg] += c;
+        }
+        io.reg_cmds[REG_DATA] += left;
+        io.reg_cmds[REG_CP] += cp_cmds + tail_cmds;
+        io.reg_ns[REG_CP] += el * (total_blocks - data_blocks) / total_blocks;
+    }
+    let _ = t;
     let tf = sched::monotonic_ns();
     io.ok &= dflush(dev);
     io.flush_ns += sched::monotonic_ns().saturating_sub(tf);
@@ -1267,17 +1410,26 @@ pub(crate) fn cp_write(job: &mut CpJob, port: u32) -> CpIo {
     if !io.ok { io.home_ok = false; return io; }
     committed_lx_set(port, job.ver, &job.cp_buf, job.big);
     if let Some(c) = committed_slot(port) { c.fetch_max(job.ver, atomic::Ordering::SeqCst); }
-    // Home writes, adjacent homes merged (the images are in home order).
-    let mut q = 0;
-    while q < j {
-        let mut n = 1;
-        while q + n < j && n < MAX_RUN && job.jhome[q + n] == job.jhome[q] + n as u32 { n += 1; }
-        let reg = block_region_addr(job.jhome[q] as u64);
+    // Home writes, adjacent homes merged (the images are in home order). One batch: nothing
+    // between them is ordered, and a flush follows only on umount.
+    {
+        let mut wb = WB::new(dev);
         let t = sched::monotonic_ns();
-        io.home_ok &= dws(dev, job.jhome[q] as u64, &job.jimg[q * BLOCK_SIZE..(q + n) * BLOCK_SIZE],
-                          &mut io.reg_cmds[reg]);
+        let mut q = 0;
+        let mut runs = 0u32;
+        while q < j {
+            let mut n = 1;
+            while q + n < j && n < MAX_RUN && job.jhome[q + n] == job.jhome[q] + n as u32 { n += 1; }
+            wb.add(job.jhome[q] as u64, &job.jimg[q * BLOCK_SIZE..(q + n) * BLOCK_SIZE]);
+            runs += 1;
+            q += n;
+        }
+        let (ok, cmds) = wb.done();
+        io.home_ok &= ok;
+        let reg = block_region_addr(0);
+        io.reg_cmds[reg] += cmds;
         io.reg_ns[reg] += sched::monotonic_ns().saturating_sub(t);
-        q += n;
+        let _ = runs;
     }
     if job.umount {
         let tf = sched::monotonic_ns();
@@ -1761,26 +1913,35 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         if ok { RF_SEAL.fetch_add(1, atomic::Ordering::Relaxed); }
     }
     let dropped = ok && !p1.nb.is_empty() && rf_drop_hit(p1.dev);
-    // Gated on `ok`: after a failed write no later write may be issued (R3).
-    if !dropped { for (start, data) in &p1.runs { if ok { ok &= dws(p1.dev, *start, data, &mut cmds); } } }
+    // One write batch per flush interval: data runs [+ chain + record when no flush #1 separates
+    // them]. Writes between two flushes are unordered anyway; `finish` precedes every flush.
+    let mut wb = WB::new(p1.dev);
+    if !dropped { for (start, data) in &p1.runs { if ok { wb.add(*start, data); } } }
     let has_chain = !p1.chain.is_empty();
     let ev = EVICT_UNFLUSHED.swap(false, atomic::Ordering::AcqRel);
     // M6: the first chain write of an era is preceded by a flush, even with no data runs.
     let f1 = ev || (has_chain && p1.first) || (!p1.runs.is_empty() && p1.flushed_mode);
-    if ok && f1 { RF_FLUSH.fetch_add(1, atomic::Ordering::Relaxed); ok &= dflush(p1.dev); }
+    if ok && f1 {
+        ok &= wb.finish();
+        if ok { RF_FLUSH.fetch_add(1, atomic::Ordering::Relaxed); ok &= dflush(p1.dev); }
+    }
     let mut torn = false;
-    if ok && has_chain {
-        ok &= dws(p1.dev, p1.chain_at, &p1.chain, &mut cmds);
-        if ok && lx_torn_hit(p1.dev) {
+    if ok && wb.ok && has_chain {
+        wb.add(p1.chain_at, &p1.chain);
+        if lx_torn_hit(p1.dev) {
+            ok &= wb.finish();
             ok &= dflush(p1.dev);
             dbg_str("[F2FS] lxtorn hit\n");
             torn = true;
             ok = false;
         }
     }
-    if ok && !p1.rec.is_empty() {
-        ok &= dws(p1.dev, p1.at, &p1.rec, &mut cmds);
+    if ok && wb.ok && !p1.rec.is_empty() {
+        wb.add(p1.at, &p1.rec);
     }
+    let (wok, wcmds) = wb.done();
+    ok &= wok;
+    cmds += wcmds;
     if ok && (has_chain || !p1.rec.is_empty() || (!p1.runs.is_empty() && !p1.flushed_mode)) {
         RF_FLUSH.fetch_add(1, atomic::Ordering::Relaxed);
         ok &= dflush(p1.dev);

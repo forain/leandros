@@ -769,7 +769,7 @@ impl<'a> Batch<'a> {
     }
     /// Submit what is queued and wait for all of it (a flush issued after this covers it).
     /// `Err((first failed write index, failed count))`; write indexes count accepted writes from 0.
-    pub fn finish(mut self) -> Result<(), (usize, usize)> { self.finish_ref() }
+    pub fn finish(mut self) -> Result<(), (usize, usize)> { self.done = true; self.finish_ref() }
     fn finish_ref(&mut self) -> Result<(), (usize, usize)> {
         let r = self.core.finish();
         self.account();
