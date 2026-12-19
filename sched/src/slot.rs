@@ -65,7 +65,7 @@ pub struct SchedSlot {
     pub state: AtomicU8,
     pub sb_slow: AtomicU8,
     /// Yield class for the balancer: 0 normal, 1 light (its last dispatch ended in
-    /// `sched_yield`: a yield-spinner uses almost no CPU, so the tick balance does not
+    /// `sched_yield` within `YL_MAX_RUN_NS`: a yield-spinner uses almost no CPU, so the tick balance does not
     /// count it as load), 2 = a `sched_yield` is in progress (becomes 1 at switch-out).
     /// Written only by the running task / its switch-out, never while queued.
     pub yl: AtomicU8,
@@ -398,6 +398,10 @@ pub(crate) fn charge(idx: usize, run_ns: u64) {
 
 // ── Run-guard owner accounting ──────────────────────────────────────────────
 
+/// Longest dispatch that still counts as yield-light (1 ms: a tenth of a tick, a
+/// fortieth of a nice-0 slice; a `sched_yield` spinner's dispatch is microseconds).
+pub(crate) const YL_MAX_RUN_NS: u64 = 1_000_000;
+
 /// Switch-back accounting of a dispatch that ran `run_ns`, `sys` of it in
 /// syscalls; the syscall it was switched out in (`nr`, `acc` ns so far).
 #[inline]
@@ -412,8 +416,10 @@ pub(crate) fn account(idx: usize, run_ns: u64, sys: u64, nr: u32, acc: u64, t0: 
     s.sc_nr.store(nr, Ordering::Relaxed);
     s.sc_ns.store(acc, Ordering::Relaxed);
     s.sc_t0.store(t0, Ordering::Relaxed);
-    // The dispatch is over: light iff it ended in sched_yield (see `yl`).
-    s.yl.store((s.yl.load(Ordering::Relaxed) >= 2) as u8, Ordering::Relaxed);
+    // The dispatch is over: light iff it ended in sched_yield after a short run
+    // (see `yl`). A task that computes most of a slice and then yields is load:
+    // classing it light would hide it from the tick balance for good.
+    s.yl.store((s.yl.load(Ordering::Relaxed) >= 2 && run_ns < YL_MAX_RUN_NS) as u8, Ordering::Relaxed);
 }
 
 // ── Dispatch mirror ─────────────────────────────────────────────────────────
