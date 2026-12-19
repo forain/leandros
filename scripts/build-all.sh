@@ -672,6 +672,10 @@ build_portal() {
     local arch="$1"
     if [[ "$COSMIC_FROM_SOURCE" != 1 ]]; then
         echo "🚪 xdg-desktop-portal(-cosmic) come from the Alpine lock (xdg-desktop-portal-leandros, cosmic-leandros); skipping ports/portal"
+        # nothing of ports/portal ships in this mode: drop any staged/old tree (mkfs overlays ports/portal/out/<arch>) and
+        # leave a fresh empty stamp so the farm's portstage check does not read the skipped port as a stale tree
+        rm -rf "$ROOT_DIR/ports/portal/out/$arch"
+        mkdir -p "$ROOT_DIR/ports/portal/out/$arch" && touch "$ROOT_DIR/ports/portal/out/$arch/.stamp"
         return 0
     fi
     echo "🚪 Staging $arch xdg-desktop-portal..."
