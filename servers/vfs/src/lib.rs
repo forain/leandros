@@ -8078,8 +8078,8 @@ fn gen_kobjcount() -> Option<VnodeKind> {
         let f = KVM_OBJ_COUNT.load(atomic::Ordering::Acquire);
         if f == 0 { 0 } else { let f: fn() -> usize = unsafe { core::mem::transmute(f) }; f() }
     };
-    let text = alloc::format!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\n",
-        pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm);
+    let text = alloc::format!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\nfifoids {}\n",
+        pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm, fscore::serve::FIFO_IDS_TOTAL.load(atomic::Ordering::Relaxed));
     proc_snapshot(b"/tmp/.kobjcount", text.as_bytes(), false)
 }
 
@@ -17291,7 +17291,23 @@ const O_NONBLOCK_FLAG: u32 = 0o4000;
 /// wait never open a FIFO (chdir/truncate stat first and refuse it).
 pub type FifoWait = (usize, bool, u32);
 
+/// The FIFO open answered with `payload` is over (ring registered, failed, or the reply dropped): its id is no longer PENDING.
+fn fifo_ack(sb: u32, payload: u64) {
+    if let Some(sv) = fscore::serve::get(sb) { sv.fifo_ack(&FSCORE_HOST, payload); }
+}
+
 fn fifo_open(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKind, Option<FifoWait>), i32> {
+    let r = fifo_open_ring(sb, id, flags, path);
+    fifo_ack(sb, id);
+    r
+}
+
+/// `fscore.fifoyield=N` (test knob): yield N times between a FIFO open's reply and its ring registration, so a concurrent
+/// sweep or churn can run in that window (fusetest phase7 stress).
+pub static FIFO_YIELD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn fifo_open_ring(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKind, Option<FifoWait>), i32> {
+    for _ in 0..FIFO_YIELD.load(atomic::Ordering::Relaxed) { sched::yield_now("fifoyield"); }
     // `id` = inode generation << 32 | inode: a reused inode number is a different FIFO.
     let acc = flags & 3;
     let nonblock = flags & O_NONBLOCK_FLAG != 0;
@@ -20391,6 +20407,12 @@ pub struct FscoreHost;
 pub static FSCORE_HOST: FscoreHost = FscoreHost;
 
 impl fscore::serve::Host for FscoreHost {
+    fn cur_tid(&self) -> u32 { sched::current_pid() as u32 }
+    fn task_alive(&self, tid: u32) -> bool { sched::futex_task_exists(tid) }
+    fn fifo_busy(&self, port: u32, payload: u64) -> bool {
+        let key = payload | (1u64 << 63);
+        PIPE_RINGS.lock().iter().any(|r| r.fifo == key && r.fifo_port == port && (r.readers > 0 || r.writers > 0 || r.count > 0 || r.reserved > 0))
+    }
     fn cred(&self, pid: u32) -> xattr::Cred { cred_of(pid) }
     fn real_cred(&self, pid: u32) -> xattr::Cred { real_cred_of(pid) }
     fn cstr<'a>(&self, p: u64) -> &'a [u8] {
@@ -20533,7 +20555,11 @@ pub mod op {
         };
         // A plain errno (ENOENT, EACCES, ENOTDIR ...) is the final answer, as for `stat`. FIFOs, device nodes
         // (`-FIFO_BASE`/`-DEVNODE_BASE` codes), link redirects (-4101) and ELINKRACE (-4100) have no effect here: the chain redoes them.
-        if v < 0 { return if v >= -4095 { OpenRes::Done(v as isize) } else { OpenRes::Slow }; }
+        if v < 0 {
+            // The FIFO code is dropped here (the chain redoes the open): its id is not left pending.
+            if v <= -FIFO_BASE { fifo_ack(rt.port, (-v - FIFO_BASE) as u64); }
+            return if v >= -4095 { OpenRes::Done(v as isize) } else { OpenRes::Slow };
+        }
         let kind = VnodeKind::MountedFile { port: rt.port, file_id: v as u32 };
         let ofd_id = match mnt { Some(m) => ofd::alloc_mnt(m.max(1), 0), None => ofd::alloc() };
         tmp_fdref_inc(&kind);

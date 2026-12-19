@@ -73,8 +73,70 @@ pub trait Host: Sync {
     /// The caller is chrooted (`jail_root` longer than "/"), without building the path.
     fn jailed(&self) -> bool { self.jail_root().len() > 1 }
     fn log(&self, _s: &str) {}
+    /// A named-FIFO pipe ring keyed `(port, payload)` (the open reply's `gen24 << 32 | ino32`) is still in use (open end or
+    /// buffered data). Default: always, so nothing is ever pruned.
+    fn fifo_busy(&self, _port: u32, _payload: u64) -> bool { true }
+    /// The calling task (thread) and whether a task still exists: pending FIFO ids of an exited opener are dropped.
+    fn cur_tid(&self) -> u32 { 0 }
+    fn task_alive(&self, _tid: u32) -> bool { true }
     /// Copy `n` bytes of user memory at `src`.
     fn get(&self, _src: u64, _n: usize) -> Option<Vec<u8>> { None }
+}
+
+/// Total live `FifoIds` entries over every mount (`/proc/kobjcount` `fifoids`).
+pub static FIFO_IDS_TOTAL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+const FIFO_ID_BASE: u32 = 0x8000_0000;
+const FIFO_SWEEP_MIN: usize = 64;
+/// Compact ring ids for FIFO inodes with big node ids, with an explicit life cycle:
+/// * `id` hands an id out PENDING: it records the opening task (`pend`), one record per open in flight.
+/// * The open path ends with `ack` (its ring is registered, or the open failed, or the reply was discarded and the open
+///   redone): that record goes and, with none left, the entry is ACTIVE.
+/// * A sweep never frees an entry with a PENDING record whose task is still alive (a record of a dead task is orphaned
+///   by that task's exit and dropped), and frees an ACTIVE one only when the VFS reports its ring idle (`fifo_busy`).
+///
+/// An id therefore never names two FIFOs while an open of either is in flight or a pipe on it is open. An idle FIFO simply
+/// gets an id again on its next open.
+#[derive(Default)]
+struct FifoIds { map: alloc::collections::BTreeMap<(u64, u64), (u32, Vec<u32>)>, by_id: alloc::collections::BTreeMap<u32, (u64, u64)>, free: Vec<u32>, next: u32 }
+impl Drop for FifoIds { fn drop(&mut self) { FIFO_IDS_TOTAL.fetch_sub(self.map.len(), Relaxed); } }
+/// What `FifoIds` needs from the host (a trait so a host unit test can stub it).
+trait FifoEnv {
+    fn cur_tid(&self) -> u32;
+    fn task_alive(&self, tid: u32) -> bool;
+    fn fifo_busy(&self, port: u32, payload: u64) -> bool;
+}
+impl<T: Host + ?Sized> FifoEnv for T {
+    fn cur_tid(&self) -> u32 { Host::cur_tid(self) }
+    fn task_alive(&self, tid: u32) -> bool { Host::task_alive(self, tid) }
+    fn fifo_busy(&self, port: u32, payload: u64) -> bool { Host::fifo_busy(self, port, payload) }
+}
+impl FifoIds {
+    fn id<H: FifoEnv + ?Sized>(&mut self, host: &H, port: u32, ino: u64, gen: u64) -> Option<u32> {
+        let tid = host.cur_tid();
+        if let Some(e) = self.map.get_mut(&(ino, gen)) { e.1.push(tid); return Some(e.0); }
+        if self.map.len() >= FIFO_SWEEP_MIN {
+            let dead: Vec<(u64, u64)> = self.map.iter_mut().filter_map(|(k, e)| {
+                e.1.retain(|t| host.task_alive(*t));
+                if e.1.is_empty() && !host.fifo_busy(port, ((k.1 & 0xff_ffff) << 32) | e.0 as u64) { Some(*k) } else { None }
+            }).collect();
+            for k in dead { if let Some(e) = self.map.remove(&k) { self.by_id.remove(&e.0); self.free.push(e.0); FIFO_IDS_TOTAL.fetch_sub(1, Relaxed); } }
+        }
+        let id = match self.free.pop() {
+            Some(i) => i,
+            None => { let n = FIFO_ID_BASE.checked_add(self.next)?; self.next += 1; n }
+        };
+        self.map.insert((ino, gen), (id, alloc::vec![tid]));
+        self.by_id.insert(id, (ino, gen));
+        FIFO_IDS_TOTAL.fetch_add(1, Relaxed);
+        Some(id)
+    }
+    /// The open that was handed `id` is over (see the type docs).
+    fn ack<H: FifoEnv + ?Sized>(&mut self, host: &H, id: u32) {
+        let Some(k) = self.by_id.get(&id) else { return };
+        let Some(e) = self.map.get_mut(k) else { return };
+        let tid = host.cur_tid();
+        match e.1.iter().position(|t| *t == tid) { Some(i) => { e.1.swap_remove(i); } None => {} }
+    }
 }
 
 /// `root` (a host path) lies within the volume mounted at `prefix`: its volume-relative form.
@@ -234,6 +296,9 @@ pub struct Serve {
     noperm: bool,
     /// `nodev` mount: device nodes cannot be opened (EACCES).
     pub nodev: core::sync::atomic::AtomicBool,
+    /// FIFO inodes whose node id is >= 2^31 (a FUSE daemon picks any 64-bit id): (ino, gen) -> compact ring id >= 2^31,
+    /// so the open reply's `gen24 << 32 | ino32` key stays unique. An id is recycled only once its ring is idle (see `FifoIds`).
+    fifo_ids: Mutex<FifoIds>,
     /// Record the symlink-resolved path in open files (`/proc/self/fd` shows where a link led, as Linux d_path).
     pub canon: core::sync::atomic::AtomicBool,
     /// Under strict links, still follow a symlink whose target is one plain name of its own directory (`/proc/self` -> `<tgid>`):
@@ -437,8 +502,8 @@ impl Serve {
         let info = fs.info();
         let root = fs.root().0;
         Arc::new(Serve {
-            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))),
-            alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()), info, root,
+            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
+            alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             igen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
@@ -1169,6 +1234,11 @@ impl Serve {
     pub fn open_files(&self) -> usize { self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
     /// Forget the cached attributes of `ino` (it changed through us): no filesystem callback, and an
     /// insert racing this is dropped.
+    /// The VFS finished (or abandoned) the FIFO open that `open_finish_v` answered with `payload` (`gen24 << 32 | id`).
+    pub fn fifo_ack(&self, host: &dyn Host, payload: u64) {
+        let id = payload as u32;
+        if id >= FIFO_ID_BASE { self.fifo_ids.lock().ack(host, id); }
+    }
     pub fn drop_inode(&self, ino: u64) {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
         // The shard moves before and after the removal: a component fill that read the old attributes before it
@@ -1766,8 +1836,11 @@ impl Serve {
                 if !self.mayl(lc, &node.v, want) { return erv(EACCES); }
                 if kind != S_IFIFO && self.nodev.load(core::sync::atomic::Ordering::Relaxed) { return erv(EACCES); }
                 if kind == S_IFIFO {
-                    if node.ino >> 32 != 0 { return erv(ENXIO); }
-                    return rv(-(FIFO_BASE + (((node.v.attr.gen & 0xff_ffff) as i64) << 32 | node.ino as i64)));
+                    let id = if node.ino < 0x8000_0000 { node.ino as u32 } else {
+                        let port = self.port.load(Relaxed);
+                        match self.fifo_ids.lock().id(host, port, node.ino, node.v.attr.gen as u64) { Some(i) => i, None => return erv(ENXIO) }
+                    };
+                    return rv(-(FIFO_BASE + (((node.v.attr.gen & 0xff_ffff) as i64) << 32 | id as i64)));
                 }
                 let rd = node.v.attr.rdev;
                 if kind == S_IFCHR && rd as u32 == 0 { return erv(ENXIO); } // whiteout
@@ -2082,4 +2155,87 @@ fn strict_thread_link(t: &[u8]) -> bool {
     let (Some(a), Some(m), Some(b), None) = (it.next(), it.next(), it.next(), it.next()) else { return false };
     let num = |x: &[u8]| !x.is_empty() && x.len() <= 10 && x.iter().all(|c| c.is_ascii_digit());
     num(a) && m == b"task" && num(b)
+}
+
+#[cfg(test)]
+mod fifo_ids_tests {
+    use super::*;
+    use core::cell::{Cell, RefCell};
+    struct Env { tid: Cell<u32>, dead: RefCell<Vec<u32>>, busy: Cell<bool> }
+    impl Env { fn new() -> Self { Env { tid: Cell::new(1), dead: RefCell::new(Vec::new()), busy: Cell::new(false) } } }
+    impl FifoEnv for Env {
+        fn cur_tid(&self) -> u32 { self.tid.get() }
+        fn task_alive(&self, t: u32) -> bool { !self.dead.borrow().contains(&t) }
+        fn fifo_busy(&self, _p: u32, _pl: u64) -> bool { self.busy.get() }
+    }
+    /// 63 acked, busy filler entries (tid 99) so the next `id` for a new key sees 64 and sweeps.
+    fn filled(env: &Env) -> FifoIds {
+        let mut f = FifoIds::default();
+        env.tid.set(99); env.busy.set(true);
+        for i in 0..(FIFO_SWEEP_MIN as u64 - 1) { let id = f.id(env, 0, 1000 + i, 1).unwrap(); f.ack(env, id); }
+        f
+    }
+    /// Entry (ino 1) for tid `t`, pending; leaves the map at exactly FIFO_SWEEP_MIN entries.
+    fn open(f: &mut FifoIds, env: &Env, t: u32) -> u32 { env.tid.set(t); f.id(env, 0, 1, 1).unwrap() }
+    /// Run a sweep (a new key's `id`), with the given busy flag; true when ino 1's entry survived.
+    fn sweep(f: &mut FifoIds, env: &Env, busy: bool) -> bool {
+        env.busy.set(busy); env.tid.set(50);
+        // fillers are busy only while `busy`; with busy=false they go too, which is fine
+        let n = env.tid.get(); env.tid.set(50); let _ = f.id(env, 0, 9000 + f.next as u64 + f.map.len() as u64, 1); let _ = n;
+        f.map.contains_key(&(1, 1))
+    }
+    #[test] fn pending_survives_sweep() {
+        let env = Env::new(); let mut f = filled(&env);
+        open(&mut f, &env, 1);
+        assert!(sweep(&mut f, &env, false));
+    }
+    #[test] fn active_freed_only_when_idle() {
+        let env = Env::new(); let mut f = filled(&env);
+        let id = open(&mut f, &env, 1);
+        env.tid.set(1); f.ack(&env, id);
+        assert!(sweep(&mut f, &env, true));
+        assert!(!sweep(&mut f, &env, false));
+        assert!(f.free.contains(&id) || f.by_id.get(&id) != Some(&(1, 1)));
+        assert!(f.by_id.get(&id) != Some(&(1, 1)));
+    }
+    #[test] fn mismatched_ack_is_noop() {
+        let env = Env::new(); let mut f = filled(&env);
+        let id = open(&mut f, &env, 1);
+        env.tid.set(2); f.ack(&env, id);
+        assert_eq!(f.map[&(1, 1)].1, alloc::vec![1]);
+        assert!(sweep(&mut f, &env, false));
+    }
+    #[test] fn orphan_pending_dropped() {
+        let env = Env::new(); let mut f = filled(&env);
+        open(&mut f, &env, 1);
+        env.dead.borrow_mut().push(1);
+        assert!(!sweep(&mut f, &env, false));
+    }
+    #[test] fn two_openers_one_ack_kept() {
+        let env = Env::new(); let mut f = filled(&env);
+        let id = open(&mut f, &env, 1);
+        assert_eq!(open(&mut f, &env, 2), id);
+        env.tid.set(1); f.ack(&env, id);
+        assert_eq!(f.map[&(1, 1)].1, alloc::vec![2]);
+        assert!(sweep(&mut f, &env, false));
+    }
+    #[test] fn id_reused_only_after_free() {
+        let env = Env::new(); let mut f = filled(&env);
+        let id = open(&mut f, &env, 1);
+        // pending: a sweep never frees it, so a new key gets a different id
+        env.busy.set(true);
+        env.tid.set(50);
+        let other = f.id(&env, 0, 7777, 1).unwrap();
+        assert_ne!(other, id);
+        // acked but busy: still not reusable
+        env.tid.set(1); f.ack(&env, id);
+        env.tid.set(50);
+        let other2 = f.id(&env, 0, 7778, 1).unwrap();
+        assert_ne!(other2, id);
+        // idle: freed by the sweep, then handed out again
+        env.busy.set(false);
+        let reused = f.id(&env, 0, 7779, 1).unwrap();
+        assert!(reused == id || f.free.contains(&id));
+        assert!(!f.map.contains_key(&(1, 1)));
+    }
 }
