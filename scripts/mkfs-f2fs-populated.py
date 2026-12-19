@@ -2782,6 +2782,11 @@ def main():
                      "/usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service",
                      "/usr/share/xdg-desktop-portal/portals.conf",
                      "/usr/libexec/xdg-desktop-portal-launch"}
+        # busd + dbus-run-session + session.conf + the sysbus .service files (m5 session ship) are ours; the dbus package the
+        # cosmic closure pulls in owns some of the same paths (dbus-run-session would start dbus-daemon, which we do not run)
+        for _dp, _dn, _fns in os.walk(m5_arch_root):
+            for _fn in _fns:
+                _ours_win.add("/" + os.path.relpath(os.path.join(_dp, _fn), m5_arch_root))
         _ap_entries = [e for e in _ap_entries if e["path"] not in _ours_win]
         m4_share_dirs.update(("/usr/share/dbus-1", "/usr/share/dbus-1/services", "/usr/share/xdg-desktop-portal"))
         m4_share_files.append(("/usr/share/dbus-1/services", "org.freedesktop.portal.Desktop.service",
