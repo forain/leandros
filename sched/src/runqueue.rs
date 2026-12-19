@@ -1627,7 +1627,7 @@ impl RunQueue {
             }
         };
         if tfd_hit || task.poll_deadline <= now {
-            if crate::idlestat::ENABLED {
+            if crate::idlestat::enabled() {
                 crate::idlestat::note_deadline_wake(
                     task.poll_deadline <= now,
                     is_poll && task.poll_mask == crate::POLL_TAG_ALL);
@@ -1793,6 +1793,7 @@ impl RunQueue {
             g.remove(idx);
             crate::slot::clear_woken(idx);
             if task.state != TaskState::Zombie { crate::uidcount::dec(task.uid); }
+            if task.exec_open != 0 { crate::EXEC_OPEN_N.fetch_sub(1, Ordering::Release); }
             crate::cgroup::uncharge(task.cgroup, task.cpu_ns().saturating_sub(task.sys_ns()), task.sys_ns());
             crate::slot::on_remove(idx, task);
             drop(g);

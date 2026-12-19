@@ -54,6 +54,12 @@ scripts/perfab/perfab.sh down
   t3a.micro table of `docs/hardware/aws-ec2.md`; `**!**` marks a row where the local and EC2 scores differ by
   more than 3x.
 
+## Quiet host
+
+`up`, `run` and `all` (and `knobcheck.sh`) take the merge farm's `quiet` lock (`quiet.sh hold`): the merge queue and lane farm runs start nothing new
+while a timing run waits for or holds the host, and running farm runs finish first (up to 60 min, then perfab exits 75). `PERFAB_QUIET=<path>` picks
+another `quiet.sh`; `PERFAB_QUIET=` (empty) disables the lock (a timing run on a busy host is not a measurement).
+
 ## File-system group (`--groups fs`, lane fsperf)
 
 `scripts/perfab/perfab.sh --groups fs [--reps N] run` runs the file-system rows on both guests against the SAME
@@ -126,3 +132,9 @@ EC2 (vDSO, ~17 ns here). Do not drop it: it would make LeandrOS look better than
   rows are loopback inside the guest, as in the EC2 baseline.
 * Disk numbers include the host's NVMe and the XFS file below the emulated controller, identical for both
   guests; compare L with A, not with the EC2 numbers.
+
+## Serve write/fstat group (`--groups fsw`, lane servefastw)
+
+`perfab.sh --no-a --groups fsw` runs `pwrite_4k`, `fstat_hot`, `open_close_t1` and `stat_hot_t1` on an overlay mount (tmpfs-backed layers)
+and the xfs image (read-only). Use `PERFAB_L_CMDLINE="serve.fastw=0"` against `=1` (the default) for a same-binary A/B of the writable
+`ServeFast` path (`Serve::pwrite_fid` / `fstat_fid`): overlay pwrite 4k 0.54x and fstat 0.71x of the message path (median of 9 pairs).

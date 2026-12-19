@@ -52,6 +52,7 @@ pub mod fsctx;
 pub mod block;
 pub mod sysfs_ev;
 pub mod sysclass;
+pub mod systherm;
 pub mod sysinput;
 pub mod sysdrm;
 pub mod sysv4l;
@@ -298,6 +299,54 @@ static TMP_FILES: Mutex<TmpPool> = Mutex::new(TmpPool::new());
 static BOOT_ID_UUID: Mutex<Option<[u8; 16]>> = Mutex::new(None);
 static PSYS_ORIGIN: Mutex<alloc::vec::Vec<(usize, alloc::vec::Vec<u8>)>> = Mutex::new(alloc::vec::Vec::new());
 
+/// A tmpfs/memfd page index: frame addresses in 4 KiB chunks of 512 entries, so growing a file
+/// never needs one large physically contiguous kernel block. A flat `Vec<usize>` doubles at 32,
+/// 64, 128 ... MiB and needs a 64 KiB, 128 KiB ... block at each step; on fragmented memory that
+/// fails (ENOMEM) with plenty of free pages. Entries past `len` read as 0 (holes).
+struct PageIdx { chunks: alloc::vec::Vec<alloc::boxed::Box<[usize; 512]>>, len: usize }
+impl PageIdx {
+    const fn new() -> Self { PageIdx { chunks: alloc::vec::Vec::new(), len: 0 } }
+    fn from_vec(v: alloc::vec::Vec<usize>) -> Option<Self> {
+        let mut p = PageIdx::new();
+        if !v.is_empty() {
+            if !p.try_resize(v.len()) { return None; }
+            for (i, &x) in v.iter().enumerate() { p.set(i, x); }
+        }
+        Some(p)
+    }
+    fn len(&self) -> usize { self.len }
+    fn is_empty(&self) -> bool { self.len == 0 }
+    fn get(&self, i: usize) -> Option<usize> { if i < self.len { Some(self.chunks[i >> 9][i & 511]) } else { None } }
+    fn set(&mut self, i: usize, v: usize) { self.chunks[i >> 9][i & 511] = v; }
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ { (0..self.len).map(move |i| self.chunks[i >> 9][i & 511]) }
+    fn to_vec(&self) -> alloc::vec::Vec<usize> { self.iter().collect() }
+    fn last(&self) -> Option<usize> { if self.len == 0 { None } else { self.get(self.len - 1) } }
+    fn pop(&mut self) { if self.len > 0 { self.len -= 1; let i = self.len; self.set(i, 0); } }
+    /// Grow to `n` entries (new ones 0); false on ENOMEM, leaving the index unchanged in length.
+    fn try_resize(&mut self, n: usize) -> bool {
+        let need = (n + 511) >> 9;
+        if need > self.chunks.len() {
+            if self.chunks.try_reserve(need - self.chunks.len()).is_err() { return false; }
+            while self.chunks.len() < need {
+                let lay = core::alloc::Layout::new::<[usize; 512]>();
+                let p = unsafe { alloc::alloc::alloc_zeroed(lay) } as *mut [usize; 512];
+                if p.is_null() { return false; }
+                self.chunks.push(unsafe { alloc::boxed::Box::from_raw(p) });
+            }
+        }
+        if n > self.len { self.len = n; }
+        true
+    }
+    fn truncate(&mut self, n: usize) {
+        if n >= self.len { return; }
+        for i in n..self.len.min((n + 511) & !511) { self.set(i, 0); }
+        self.chunks.truncate((n + 511) >> 9);
+        self.len = n;
+    }
+}
+impl core::ops::Index<usize> for PageIdx { type Output = usize; fn index(&self, i: usize) -> &usize { assert!(i < self.len); &self.chunks[i >> 9][i & 511] } }
+impl core::ops::IndexMut<usize> for PageIdx { fn index_mut(&mut self, i: usize) -> &mut usize { assert!(i < self.len); &mut self.chunks[i >> 9][i & 511] } }
+
 // ── Shared VMO store (K1 shared file-backed mmap) ────────────────────────────
 //
 // A tmpfs/memfd inode is "promoted" into a `TmpVmo` — a list of real 4 KiB
@@ -343,7 +392,7 @@ struct TmpVmo {
     /// is decoupled from `len` both ways: a mapping larger than the file grows
     /// it without moving EOF, and a sparse file's trailing hole is simply not
     /// listed.
-    pages: alloc::vec::Vec<usize>,
+    pages: PageIdx,
     /// Logical file size in bytes (EOF). Mirrored into `TmpFileEntry.len` so
     /// fstat/lseek/poll — which read `entry.len` — stay correct unchanged.
     len:  usize,
@@ -497,18 +546,18 @@ static TMP_ZERO_PAGE: [u8; 4096] = [0u8; 4096];
 impl TmpVmo {
     /// An empty, owning VMO (no pages: the whole file is a hole).
     const fn new_owned(is_memfd: bool) -> Self {
-        TmpVmo { pages: alloc::vec::Vec::new(), len: 0, seals: 0, is_memfd, mname: [0; 32], mnlen: 0,
+        TmpVmo { pages: PageIdx::new(), len: 0, seals: 0, is_memfd, mname: [0; 32], mnlen: 0,
                  borrowed: false, dmabuf_handle: 0, dmabuf_obj: 0, id: 0, maps: 0 }
     }
 
     /// The frame backing page `i`, or 0 for a hole.
     fn page(&self, i: usize) -> usize {
-        self.pages.get(i).copied().unwrap_or(0)
+        self.pages.get(i).unwrap_or(0)
     }
 
     /// Frames this VMO actually holds (holes excluded) — `st_blocks / 8`.
     fn resident_pages(&self) -> usize {
-        self.pages.iter().filter(|&&p| p != 0).count()
+        self.pages.iter().filter(|&p| p != 0).count()
     }
 
     /// Make page `i` real, allocating it (zeroed) if it is a hole. A borrowed
@@ -519,8 +568,7 @@ impl TmpVmo {
         if i < self.pages.len() && self.pages[i] != 0 { return Ok(self.pages[i]); }
         if self.borrowed { return Err(-28); }
         if i >= self.pages.len() {
-            if self.pages.try_reserve(i + 1 - self.pages.len()).is_err() { return Err(-12); }
-            self.pages.resize(i + 1, 0);
+            if !self.pages.try_resize(i + 1) { return Err(-12); }
         }
         let phys = tmp_page_alloc(check_budget)?;
         self.pages[i] = phys;
@@ -532,10 +580,10 @@ impl TmpVmo {
     fn free_from(&mut self, from: usize) {
         let keep = (from + 4095) / 4096;
         if keep >= self.pages.len() { return; }
-        for &phys in &self.pages[keep..] { tmp_page_put(phys); }
+        for phys in self.pages.iter().skip(keep) { tmp_page_put(phys); }
         self.pages.truncate(keep);
         // Drop trailing holes too, so the index never outlives the data.
-        while self.pages.last() == Some(&0) { self.pages.pop(); }
+        while self.pages.last() == Some(0) { self.pages.pop(); }
     }
 }
 
@@ -812,7 +860,7 @@ fn vmo_free_owned(vmo: TmpVmo) -> Option<u32> {
         TMP_ZOMBIES.lock().push(vmo);
         return None;
     }
-    for phys in vmo.pages { tmp_page_put(phys); }
+    for phys in vmo.pages.iter() { tmp_page_put(phys); }
     None
 }
 
@@ -852,7 +900,7 @@ pub fn vmo_release(id: u64) {
             None => None,
         }
     };
-    if let Some(v) = dead { for phys in v.pages { tmp_page_put(phys); } }
+    if let Some(v) = dead { for phys in v.pages.iter() { tmp_page_put(phys); } }
 }
 
 /// Prepare a lazy `MAP_SHARED` mapping of `[off, off+len)` of the tmpfs/memfd
@@ -1164,6 +1212,7 @@ pub fn install_dmabuf_vmo(pid: u32, fd: usize, phys: usize, n_pages: usize, len:
 pub fn install_dmabuf_vmo_pages(pid: u32, fd: usize, pages: alloc::vec::Vec<usize>, len: usize,
                                 obj: u32, handle: u32) -> bool {
     let idx = match tmpfile_owner_of(pid, fd) { Some(i) => i, None => return false };
+    let pages = match PageIdx::from_vec(pages) { Some(p) => p, None => return false };
     // Lock order FD_TABLES -> TMP_FILES -> TMP_VMOS (FD_TABLES already released
     // by tmpfile_owner_of). Set the inode length so fstat/lseek report the
     // buffer size (GBM/EGL fstat the dmabuf to validate it; Mesa's kms_swrast
@@ -1219,7 +1268,7 @@ pub fn dmabuf_backing_of(pid: u32, fd: usize) -> Option<(alloc::vec::Vec<usize>,
     let idx = tmpfile_owner_of(pid, fd)?;
     let vmos = TMP_VMOS.lock();
     match vmos[idx].as_ref() {
-        Some(vmo) if vmo.borrowed && vmo.dmabuf_obj != 0 && !vmo.pages.is_empty() => Some((vmo.pages.clone(), vmo.len)),
+        Some(vmo) if vmo.borrowed && vmo.dmabuf_obj != 0 && !vmo.pages.is_empty() => Some((vmo.pages.to_vec(), vmo.len)),
         _ => None,
     }
 }
@@ -2989,8 +3038,10 @@ fn proc_root_legacy_at(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'st
     None
 }
 
-/// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry).
-pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup"];
+/// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry). `cmdline` stays on the legacy
+/// path (the synth open/read overhead made it slower than the old one).
+pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup",
+    b"limits", b"cgroup", b"mountinfo", b"mounts", b"wchan", b"syscall"];
 /// Of those, the ones behind an open-time `proc_ptrace_gate` (token = the target's address space).
 pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup"];
 fn proc_moved_file(f: &[u8]) -> bool { PROC_PID_SYNTH_FILES.contains(&f) }
@@ -3124,8 +3175,26 @@ pub fn proc_family_fresh(vname: &[u8], tname: Option<&[u8]>, tok: u64, uid: u32,
 pub fn proc_family_live(vname: &[u8], tname: Option<&[u8]>) -> bool { proc_family_tid(vname, tname).is_some() }
 
 /// Text of `/proc/<vname>[/task/<tname>]/<file>` (a [`PROC_PID_SYNTH_FILES`] name) appended to `out`; empty when the task is gone.
-pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, out: &mut alloc::vec::Vec<u8>) {
+pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, reader: u32, out: &mut alloc::vec::Vec<u8>) {
     let Some(tpid) = proc_family_tid(vname, tname) else { return };
+    match file {
+        // Same generator as the legacy arm (`gen_proc_args`).
+        b"cmdline" => { proc_args_text(tpid, false, out); return; }
+        b"limits" => { proc_limits_text(tpid, out); return; }
+        // Paths relative to the READER's cgroup namespace root (Linux proc_cgroup_show).
+        b"cgroup" => { out.extend_from_slice(&cgroupfs::proc_cgroup(tpid, reader)); return; }
+        // Linux proc_pid_wchan: "0" unless ptrace_may_access(READ_FSCREDS), checked at show.
+        b"wchan" => {
+            let t = if sched::cred::ptrace_read_check(reader, tpid) == 0 { sched::proc_wchan(tpid).unwrap_or("0") } else { "0" };
+            out.extend_from_slice(t.as_bytes()); return;
+        }
+        // Linux proc_pid_syscall (lock_trace): the access check is at show.
+        b"syscall" => {
+            if sched::cred::ptrace_attach_fscreds_check(reader, tpid) == 0 { if let Some(t) = sched::proc_syscall(tpid) { out.extend_from_slice(t.as_bytes()); } }
+            return;
+        }
+        _ => {}
+    }
     // The path only selects the file inside the generator: built on the stack (a pid is at most 9 digits).
     let mut path = [0u8; 80];
     let mut l = 0;
@@ -3135,6 +3204,53 @@ pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, out: &mut 
     }
     let mut buf = [0u8; TMP_BUF_SIZE];
     if let Some(n) = gen_proc_self_content(tpid, &path[..l], &mut buf) { out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]); }
+}
+
+/// Linux `/proc/<pid>/limits` text of `pid`'s thread group.
+fn proc_limits_text(pid: u32, out: &mut alloc::vec::Vec<u8>) {
+    use core::fmt::Write;
+    const ROWS: [(&str, &str); 16] = [("Max cpu time", "seconds"), ("Max file size", "bytes"), ("Max data size", "bytes"), ("Max stack size", "bytes"),
+        ("Max core file size", "bytes"), ("Max resident set", "bytes"), ("Max processes", "processes"), ("Max open files", "files"),
+        ("Max locked memory", "bytes"), ("Max address space", "bytes"), ("Max file locks", "locks"), ("Max pending signals", "signals"),
+        ("Max msgqueue size", "bytes"), ("Max nice priority", ""), ("Max realtime priority", ""), ("Max realtime timeout", "us")];
+    let Some(l) = sched::cred::rlimits_of(pid) else { return };
+    let mut s = alloc::string::String::new();
+    let _ = writeln!(s, "{:<25} {:<20} {:<20} {:<10}", "Limit", "Soft Limit", "Hard Limit", "Units");
+    for (i, (n, u)) in ROWS.iter().enumerate() {
+        let _ = write!(s, "{:<25} ", n);
+        for k in 0..2 {
+            let v = l[i][k];
+            let _ = if v == u64::MAX { write!(s, "{:<20} ", "unlimited") } else { write!(s, "{:<20} ", v) };
+        }
+        let _ = writeln!(s, "{:<10}", u);
+    }
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// Open-time capture for `mountinfo` / `mounts` of `/proc/<vname>[/task/<tname>]`: the target's mount namespace and its slot
+/// generation (`1 | ns << 16 | gen << 32`, never 0). No permission gate (Linux `mounts_open_common` has none beyond the task existing).
+pub fn proc_mnt_open(vname: &[u8], tname: Option<&[u8]>) -> Result<u64, i32> {
+    let t = proc_family_tid(vname, tname).ok_or(-2)?;
+    let ns = sched::ns::mntns_of(t);
+    let gen = if ns != 0 { sched::ns::mntns_gen(ns) } else { 0 };
+    Ok(1 | (ns as u64) << 16 | (gen as u64) << 32)
+}
+
+/// Text of `mountinfo` (`info`) or `mounts` for the token of [`proc_mnt_open`]. A namespace that died since the open (slot
+/// generation moved, possibly reused by another container's) reads empty, never the host's or another namespace's table.
+pub fn proc_mnt_show(info: bool, tok: u64, out: &mut alloc::vec::Vec<u8>) {
+    let ns = ((tok >> 16) & 0xffff) as sched::ns::NsId;
+    if ns != 0 {
+        if sched::ns::mntns_gen(ns) != (tok >> 32) as u32 { return; }
+        // A mount namespace's table is not bounded by the 2 KiB scratch buffer.
+        if let Some(v) = mnt::render_tree(ns, info) {
+            if sched::ns::mntns_gen(ns) == (tok >> 32) as u32 { out.extend_from_slice(&v); }
+        }
+        return;
+    }
+    let mut buf = [0u8; TMP_BUF_SIZE];
+    let n = gen_mount_view(0, info, &mut buf);
+    out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]);
 }
 
 /// Open-time gate of a [`PROC_PID_GATED_FILES`] file of `/proc/<vname>[/task/<tname>]` for `caller`: the token of
@@ -3158,6 +3274,7 @@ pub fn proc_gated_show(file: &[u8], tok: u64, out: &mut alloc::vec::Vec<u8>) {
 }
 
 /// Owner a stat of a file of `/proc/<vname>[/task/<tname>]` reports (the task's dump owner).
+pub fn proc_tid_owner(tid: u32) -> (u32, u32) { sched::cred::proc_dump_owner(tid) }
 pub fn proc_pid_owner(vname: &[u8], tname: Option<&[u8]>) -> (u32, u32) {
     proc_family_tid(vname, tname).map_or((0, 0), sched::cred::proc_dump_owner)
 }
@@ -3197,10 +3314,14 @@ fn proc_root_on_synth(dir: &[u8]) -> bool { dir == b"/proc" && PROC_SYNTH_ON.loa
 /// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
 /// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
 #[derive(Clone, Copy)]
-enum SysK { Net(usize), NsLim(usize), Inot(usize), DropCaches, Duid, CdevSelf }
+enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), DropCaches, MapCount, FailNth, Duid, CdevSelf }
 fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
     match path {
         b"/proc/sys/vm/drop_caches" => return Some(SysK::DropCaches),
+        b"/proc/sys/vm/max_map_count" => return Some(SysK::MapCount),
+        // Test-only (mm/src/failinj.rs): exists only when booted with mm.failinj=1.
+        b"/proc/sys/vm/failnth" if mm::failinj::ENABLED.load(core::sync::atomic::Ordering::Relaxed) => return Some(SysK::FailNth),
+        b"/proc/sys/kernel/pid_max" => return Some(SysK::PidMax),
         b"/proc/sys/net/ipv6/dhcp6_duid" => return Some(SysK::Duid),
         b"/proc/sys/kernel/cdev_selftest" if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) => return Some(SysK::CdevSelf),
         _ => {}
@@ -3213,6 +3334,9 @@ fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
 pub fn proc_sys_files() -> alloc::vec::Vec<alloc::string::String> {
     let mut v = alloc::vec::Vec::new();
     v.push(alloc::string::String::from("sys/vm/drop_caches"));
+    v.push(alloc::string::String::from("sys/vm/max_map_count"));
+    if mm::failinj::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/failnth")); }
+    v.push(alloc::string::String::from("sys/kernel/pid_max"));
     v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
     if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) { v.push(alloc::string::String::from("sys/kernel/cdev_selftest")); }
     for c in 1..sched::ns::LIMIT_N { v.push(alloc::format!("sys/user/{}", core::str::from_utf8(sched::ns::LIMIT_NAMES[c]).unwrap_or(""))); }
@@ -3241,7 +3365,17 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
         SysK::Net(k) => { let mut b = [0u8; 32]; let l = sched::ns::netctl_text(sched::ns::netns_of(pid), k, &mut b); out.extend_from_slice(&b[..l]); }
         SysK::NsLim(c) => { let l = oom_text(sched::ns::limit_in(sched::ns::userns_of(pid), c) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
+        SysK::PidMax => { let l = oom_text(sched::pid_max() as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
+        SysK::FailNth => {
+            for (i, v) in mm::failinj::status().iter().enumerate() {
+                if i != 0 { out.push(b' '); }
+                let l = oom_text((*v).min(i32::MAX as usize) as i32, &mut d); out.extend_from_slice(&d[..l]);
+                if out.last() == Some(&b'\n') { out.pop(); }
+            }
+            out.push(b'\n');
+        }
+        SysK::MapCount => { let l = oom_text(mm::vmm::max_map_count().min(i32::MAX as usize) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::CdevSelf => out.extend_from_slice(b"+<path> <minor> | -<minor>\n"),
         SysK::Duid => {
             let (du, n) = sched::ns::dhcp6_duid();
@@ -3296,6 +3430,22 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
         SysK::Inot(k) => {
             let v = num(trim_nl(&data[..count.min(15)]))? as usize;
             inotify::limit_set(k, v).map(|_| count)
+        }
+        SysK::MapCount => {
+            // Linux: any non-negative int (proc_dointvec_minmax, min 0).
+            let v = num(trim_nl(&data[..count.min(15)]))?;
+            if v > i32::MAX as u64 { return Err(-22); }
+            mm::vmm::set_max_map_count(v as usize);
+            Ok(count)
+        }
+        SysK::FailNth => {
+            let n = num(trim_nl(&data[..count.min(15)]))? as usize;
+            let root = sched::with_address_space(pid, |a| a.root()).unwrap_or(0);
+            mm::failinj::arm(root, n);
+            Ok(count)
+        }
+        SysK::PidMax => {
+            sched::set_pid_max(num(trim_nl(&data[..count.min(15)]))?).map(|_| count).map_err(|e| e as i32)
         }
         SysK::DropCaches => {
             let t = trim_nl(&data[..count.min(15)]);
@@ -3436,6 +3586,31 @@ fn unregister_mount_impl(prefix: &str, detach_fast: bool) -> bool {
     } else {
         false
     }
+}
+
+/// Where the mount served on `port` is attached now (a pivot_root moves the root volume's registration to "/").
+pub fn mount_prefix_by_port(port: u32) -> Option<&'static str> {
+    MOUNTS.lock().iter().find(|e| e.in_use && e.port == port).map(|e| e.prefix)
+}
+
+/// Move the registered mount at `old` to `new` (a mount of the same volume stays visible under a different mount point
+/// once the one it was made at is unmounted, lane f2fsdblmnt2): routing key, mount-table entry, the volume's `Serve` prefix
+/// and the per-prefix noexec record. False when nothing is mounted at `old`.
+pub fn rename_mount(old: &str, new: &'static str) -> bool {
+    let mut m = MOUNTS.lock();
+    let Some(e) = m.iter_mut().find(|e| e.in_use && e.prefix == old) else { return false };
+    // The volume accepts paths spelled with `new` before the router hands them out, and keeps accepting `old` (ops
+    // routed before the move) after; open files' recorded paths are rebased (they name the volume, not `old`).
+    let sv = fscore::serve::get(e.port);
+    if let Some(sv) = &sv { sv.expect_prefix(new); }
+    if !reg().rename(old.as_bytes(), e.port, new.as_bytes()) { return false; }
+    e.prefix = new;
+    if let Some(sv) = &sv { sv.move_prefix(new); }
+    for p in NOEXEC_MOUNTS.lock().iter_mut() { if p.as_str() == old { *p = alloc::string::String::from(new); } }
+    fuse_pc_clear();
+    recount_tmp_nested(&*m);
+    fscore::vfast::bump();
+    true
 }
 
 /// Longest-prefix match: if `path` falls under any registered mount, return its port.
@@ -5222,10 +5397,8 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/kernel/domainname", data: b"(none)\n" },
     RamEntry { path: b"/proc/sys/kernel/ostype",     data: b"Linux\n" },
     RamEntry { path: b"/proc/sys/kernel/osrelease",  data: b"6.0.0-leandros\n" },
-    // pids are never reused here (a monotonic u32), so pid_max reports
-    // Linux's ceiling; threads-max is the task table (`runqueue::MAX_TASKS`,
-    // asserted below).
-    RamEntry { path: b"/proc/sys/kernel/pid_max",    data: b"4194304\n" },
+    // pid_max is the writable synth sysctl (`SysK::PidMax`); threads-max is
+    // the task table (`runqueue::MAX_TASKS`, asserted below).
     RamEntry { path: b"/proc/sys/fs/mqueue/msg_max", data: b"10\n" },
     RamEntry { path: b"/proc/sys/fs/mqueue/msgsize_max", data: b"8192\n" },
     RamEntry { path: b"/proc/sys/fs/mqueue/queues_max", data: b"256\n" },
@@ -5234,7 +5407,6 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/kernel/threads-max", data: b"32768\n" },
     RamEntry { path: b"/proc/sys/fs/mount-max", data: b"100000\n" },
     RamEntry { path: b"/proc/sys/vm/overcommit_memory", data: b"0\n" },
-    RamEntry { path: b"/proc/sys/vm/max_map_count", data: b"65530\n" },
     // Id the kernel shows for an unmapped uid/gid (ns::OVERFLOW_ID), and the
     // user-namespace limit (ns::NS_MAX - 1 usable). Read-only.
     RamEntry { path: b"/proc/sys/kernel/overflowuid", data: b"65534\n" },
@@ -6077,7 +6249,7 @@ fn inotify_note(ofd: u32, path: &[u8], writable: bool, isdir: bool) {
 }
 
 /// An inode event on the file behind `fd` (writes, reads, fchmod ...).
-fn inotify_fd_event(pid: u32, fd: usize, mask: u32) {
+pub fn inotify_fd_event(pid: u32, fd: usize, mask: u32) {
     let Some((o, w)) = inotify_fd_ofd(pid, fd) else { return };
     if inotify::note_event(o, mask) { return; }
     // Opened before any watch asked for inode events: learn its path now.
@@ -6579,6 +6751,7 @@ fn etc_on_disk(path: &[u8]) -> bool {
 /// serves itself while /dev is a memfs instance.
 fn dev_special(path: &[u8]) -> bool {
     let Some(rest) = path.strip_prefix(b"/dev/".as_slice()) else { return false };
+    if rest.starts_with(b"disk/by-id/") { return true; } // block-registry links (nvme-<model>_<serial>), not devtmpfs nodes
     if !matches!(rest.first(), Some(b'p' | b's' | b'm' | b'.')) { return false; }
     let first = rest.split(|&c| c == b'/').next().unwrap_or(b"");
     matches!(first, b"pts" | b"shm" | b"mqueue" | b".devpts")
@@ -7727,7 +7900,8 @@ fn write_mtab_lines(buf: &mut [u8; TMP_BUF_SIZE], mut p: usize) -> usize {
 fn alias_mounts_for_reader() -> Vec<(Vec<u8>, Vec<u8>, &'static str, Option<u32>, u8)> {
     let root = sched::current_root_arc();
     alias::list().into_iter().filter_map(|(dev, mp, fstype, sbi)| {
-        let fl = alias::flags_at(&mp);
+        // MNT_NOSUID (not an enforced alias flag) stands for "printed nosuid": every alias mount but a suid-honouring f2fs one.
+        let fl = alias::flags_at(&mp) | if alias::suid_at(&mp) { 0 } else { mnt::MNT_NOSUID };
         match root.as_deref() {
             Some(r) if r.len() > 1 => {
                 if !alias::under(&mp, r) { return None; }
@@ -7743,7 +7917,7 @@ fn alias_mounts_for_reader() -> Vec<(Vec<u8>, Vec<u8>, &'static str, Option<u32>
 /// `nodev`/`noexec` when set (Linux order).
 fn write_alias_opts(buf: &mut [u8; TMP_BUF_SIZE], mut p: usize, fl: u8) -> usize {
     p = write_lit(buf, p, if fl & mnt::MNT_RDONLY != 0 { b"ro" } else { b"rw" });
-    p = write_lit(buf, p, b",nosuid");
+    if fl & mnt::MNT_NOSUID != 0 { p = write_lit(buf, p, b",nosuid"); }
     if fl & mnt::MNT_NODEV != 0 { p = write_lit(buf, p, b",nodev"); }
     if fl & mnt::MNT_NOEXEC != 0 { p = write_lit(buf, p, b",noexec"); }
     p
@@ -8041,6 +8215,15 @@ fn gen_proc_system_file(buf: &[u8; TMP_BUF_SIZE], len: usize) -> Option<VnodeKin
     Some(VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 })
 }
 
+/// A zero-filled byte buffer of `n` bytes, or `None` when the heap cannot supply it (a syscall path must answer
+/// ENOMEM, never abort on a failed allocation).
+fn try_zeroed(n: usize) -> Option<alloc::vec::Vec<u8>> {
+    let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, 0);
+    Some(v)
+}
+
 /// `/proc/kobjcount`: live kernel objects behind fds, one `name count` line per kind. Counted
 /// from the owning tables (no hot-path counters), so a kind-specific release arm that forgets
 /// its `put` shows up as a count that does not return to baseline.
@@ -8052,9 +8235,21 @@ fn gen_kobjcount() -> Option<VnodeKind> {
         let f = KVM_OBJ_COUNT.load(atomic::Ordering::Acquire);
         if f == 0 { 0 } else { let f: fn() -> usize = unsafe { core::mem::transmute(f) }; f() }
     };
-    let text = alloc::format!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\n",
-        pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm);
-    proc_snapshot(b"/tmp/.kobjcount", text.as_bytes(), false)
+    // A stack buffer: this file is read under memory pressure, where `format!` would abort the kernel.
+    struct Sb { b: [u8; 192], n: usize }
+    impl core::fmt::Write for Sb {
+        fn write_str(&mut self, t: &str) -> core::fmt::Result {
+            let k = t.len().min(self.b.len() - self.n);
+            self.b[self.n..self.n + k].copy_from_slice(&t.as_bytes()[..k]);
+            self.n += k;
+            Ok(())
+        }
+    }
+    let mut sb = Sb { b: [0; 192], n: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut sb, format_args!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\nfifoids {}\n",
+        pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm,
+        fscore::serve::FIFO_IDS_TOTAL.load(atomic::Ordering::Relaxed)));
+    proc_snapshot(b"/tmp/.kobjcount", &sb.b[..sb.n], false)
 }
 
 /// `/proc/kmemstat`: where the kernel's pages are, for leak hunting.
@@ -8082,14 +8277,17 @@ fn gen_kmemstat() -> Option<VnodeKind> {
             for k in n..d.len() { if self.p < self.buf.len() { self.buf[self.p] = d[k]; self.p += 1; } }
         }
     }
-    let mut w = W { buf: alloc::vec![0u8; KMEMSTAT_MAX], p: 0 };
+    let mut w = W { buf: try_zeroed(KMEMSTAT_MAX)?, p: 0 };
     w.s("total_pages "); w.i(mm::buddy::total_pages() as isize);
     w.s("\nfree_pages "); w.i(mm::buddy::free_pages() as isize);
+    w.s("\nkstack_parked "); w.i(mm::kstack::parked() as isize);
+    w.s("\nkva_parked "); w.i(mm::kva::parked() as isize);
     w.s("\nrefused_frees "); w.i(mm::buddy::bad_frees() as isize);
     w.s("\noom_kills "); w.i(sched::oom::kills() as isize);
     w.s("\noom_killed_pages "); w.i(sched::oom::killed_pages() as isize);
     w.s("\noom_user_refused "); w.i(mm::buddy::user_refused() as isize);
     w.s("\noom_fork_refused "); w.i(mm::buddy::admit_refused() as isize);
+    w.s("\nlargest_free_order "); w.i(mm::buddy::largest_free_order().map_or(-1, |o| o as isize));
     w.s("\nreserve_pages "); w.i(mm::buddy::reserve_pages() as isize);    w.s("\ntmpfs_pages "); w.i(tmpfs_used_pages() as isize);
     w.s("\ntmpfs_budget_pages "); w.i(tmpfs_budget_pages() as isize);
     let (hits, fills, reclaimed) = mm::pagecache::legacy_stats();
@@ -8972,6 +9170,24 @@ fn gen_pcipm() -> Option<VnodeKind> {
     proc_snapshot(b"/tmp/.pcipm", s.as_bytes(), false)
 }
 
+/// `/proc/nvme`: the NVMe driver's per-queue counters (`drivers::nvme::proc_text`, registered by the kernel when a
+/// controller probed), then the scheduler's `kwake` line (calls, woke a parked task, deferred to the tick, deferred paid).
+static PROC_NVME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_proc_nvme(f: fn() -> Option<alloc::string::String>) {
+    PROC_NVME.store(f as usize, core::sync::atomic::Ordering::Release);
+}
+
+fn gen_nvme() -> Option<VnodeKind> {
+    let f = PROC_NVME.load(core::sync::atomic::Ordering::Acquire);
+    if f == 0 { return None; }
+    let f: fn() -> Option<alloc::string::String> = unsafe { core::mem::transmute(f) };
+    let mut s = f()?;
+    let (c, w, d, dw) = sched::kwake_stats();
+    s.push_str(&alloc::format!("kwake calls {} woke {} deferred {} deferred_woke {}\n", c, w, d, dw));
+    proc_snapshot(b"/tmp/.nvme", s.as_bytes(), false)
+}
+
 fn gen_i915() -> Option<VnodeKind> {
     let f = PROC_I915.load(core::sync::atomic::Ordering::Acquire);
     if f == 0 { return None; }
@@ -9714,7 +9930,7 @@ fn proc_maps_text(pid: u32, kind: MapsKind, out: &mut alloc::vec::Vec<u8>) -> bo
     let mut w = W { buf: core::mem::take(out), full: false };
     let mut tot = mm::vmm::VmaStat::default();
     let mut lo = usize::MAX; let mut hi = 0usize;
-    let mut name = alloc::vec![0u8; HOST_PATH_MAX];
+    let Some(mut name) = try_zeroed(HOST_PATH_MAX) else { return false };
     for v in &stats {
         lo = lo.min(v.start); hi = hi.max(v.end);
         tot.rss += v.rss; tot.anon += v.anon; tot.shared_pages += v.shared_pages;
@@ -10003,7 +10219,7 @@ fn proc_stat_kind(path: &[u8]) -> Option<Option<(bool, u32, &[u8])>> {
 /// in [`PROC_PID_SYNTH_FILES`] (or `task`) are served by the synth tree, the rest are placeholders there.
 pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
     (b"fd", 4, 0o500, true), (b"fdinfo", 4, 0o500, true), (b"ns", 4, 0o511, true), (b"task", 4, 0o555, false),
-    (b"environ", 8, 0o400, true), (b"status", 8, 0o444, true), (b"cmdline", 8, 0o444, true), (b"comm", 8, 0o644, true),
+    (b"environ", 8, 0o400, true), (b"status", 8, 0o444, true), (b"cmdline", 8, 0o444, true), (b"limits", 8, 0o444, true), (b"comm", 8, 0o644, true),
     (b"stat", 8, 0o444, true), (b"statm", 8, 0o444, true), (b"maps", 8, 0o444, true), (b"smaps", 8, 0o444, true),
     (b"smaps_rollup", 8, 0o444, true), (b"mountinfo", 8, 0o444, true), (b"mounts", 8, 0o444, true), (b"cgroup", 8, 0o444, true),
     (b"wchan", 8, 0o444, true), (b"syscall", 8, 0o400, true), (b"uid_map", 8, 0o644, true), (b"gid_map", 8, 0o644, true),
@@ -10012,7 +10228,9 @@ pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
 ];
 /// The `i`-th row of [`PROC_PID_ENTRIES`] visible in a process directory (`with_task`) or a thread directory.
 pub fn proc_pid_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8, u32)> {
-    PROC_PID_ENTRIES.iter().filter(|e| e.3 || with_task).nth(i).map(|e| (e.0, e.1, e.2))
+    // `limits` is served by the synth mount only: not listed where the legacy path would answer ENOENT.
+    let synth = PROC_SYNTH_ON.load(atomic::Ordering::Acquire);
+    PROC_PID_ENTRIES.iter().filter(|e| (e.3 || with_task) && (synth || e.0 != b"limits")).nth(i).map(|e| (e.0, e.1, e.2))
 }
 fn proc_dir_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8)> {
     proc_pid_entry(i, with_task).map(|e| (e.0, e.1))
@@ -10036,7 +10254,7 @@ fn proc_args_text(pid: u32, environ: bool, v: &mut alloc::vec::Vec<u8>) {
     match sched::read_proc_args(pid, environ, PROC_ARGS_MAX, v) {
         Some(true) | None => {}
         Some(false) => if !environ {
-            let mut exe = alloc::vec![0u8; PATH_MAX];
+            let Some(mut exe) = try_zeroed(PATH_MAX) else { return };
             let n = sched::exe_path(sched::tgid_of(pid), &mut exe).unwrap_or(0);
             let p: &[u8] = if n > 0 { &exe[..n] } else { b"/bin/init" };
             v.extend_from_slice(p);
@@ -10279,7 +10497,7 @@ fn gen_proc_self(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
 /// Synthesized at open (see handle_open) and not in RAMFS: stat must know them.
 const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
-                                     b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/cpufreq", b"/proc/thermal",
+                                     b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/nvme", b"/proc/cpufreq", b"/proc/cpuidle", b"/proc/thermal",
                                      b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
 /// The regular files `handle_open` generates through `gen_proc_system` (and
 /// the `/proc/sys/fs` ones), none of which is a RAMFS entry: stat must answer
@@ -10799,7 +11017,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
     let mut root_buf: Vec<u8> = Vec::new();
     let mut fwd_ptr = path_ptr;
     if let Some(rest) = proc_pid_root_rest(path) {
-        root_buf = alloc::vec![0u8; HOST_PATH_MAX];
+        root_buf = match try_zeroed(HOST_PATH_MAX) { Some(b) => b, None => return err_reply(-12) };
         fwd_ptr = root_buf.as_ptr() as usize;
         root_buf[0] = b'/';
         let rest = rest.strip_prefix(b"/").unwrap_or(rest);
@@ -10936,6 +11154,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             // O_CREAT on it would have shadowed the directory with a file.
             if let Some(idx) = tmp_find(&tmp, path).filter(|&i| tmp[i].is_dir) {
                 if excl { return err_reply(-17); } // EEXIST — beats EISDIR, as on Linux
+                if exec_open_active() { return err_reply(-13); } // exec of a directory
                 if flags & (O_WRONLY | O_RDWR) != 0 { return err_reply(-21); } // EISDIR
                 {
                     let (e, xa) = (&tmp[idx], tmp.xattr(idx));
@@ -10962,6 +11181,14 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                         let (e, xa) = (&tmp[idx], tmp.xattr(idx));
                         let meta = tmp_meta(e);
                         let acl = xattr::find(&xa[..], xattr::IDX_ACL_ACCESS, b"");
+                        if exec_open_active() {
+                            // Linux open_exec: a regular file, MAY_EXEC on the inode, no read needed.
+                            if e.is_dir || e.is_link || e.is_fifo || e.devtype != 0 || accmode != 0
+                                || !xattr::access_check(&meta, &cred, acl, false, false, true) {
+                                return err_reply(-13);
+                            }
+                            if !xattr::access_check(&meta, &cred, acl, true, false, false) { exec_open_unreadable(); }
+                        } else
                         if !xattr::access_check(&meta, &cred, acl, want_read, want_write, false) {
                             return err_reply(-13); // EACCES
                         }
@@ -11210,7 +11437,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         } else if lookup_path == b"/proc/kmemstat" {
             match gen_kmemstat() {
                 Some(v) => v,
-                None    => return err_reply(-2),
+                None    => return err_reply(-12),
             }
         } else if lookup_path == b"/proc/leandros_timer" {
             match gen_leandros_timer() {
@@ -11302,6 +11529,11 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                 Some(v) => v,
                 None    => return err_reply(-2),
             }
+        } else if lookup_path == b"/proc/nvme" {
+            match gen_nvme() {
+                Some(v) => v,
+                None    => return err_reply(-2),
+            }
         } else if lookup_path == b"/proc/i915" {
             match gen_i915() {
                 Some(v) => v,
@@ -11329,6 +11561,14 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             }
         } else if lookup_path == b"/proc/cpufreq" {
             match gen_cpufreq() {
+                Some(v) => v,
+                None    => return err_reply(-2),
+            }
+        } else if lookup_path == b"/proc/cpuidle" {
+            extern "C" { fn arch_cpuidle_report(buf: *mut u8, cap: usize) -> usize; }
+            let mut g = alloc::vec![0u8; 8192];
+            let n = unsafe { arch_cpuidle_report(g.as_mut_ptr(), g.len()) };
+            match proc_snapshot(b"/tmp/.cpuidle", &g[..n], false) {
                 Some(v) => v,
                 None    => return err_reply(-2),
             }
@@ -16697,7 +16937,7 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64) -> Me
                     let phys = core::mem::replace(&mut vmo.pages[i], 0);
                     tmp_page_put(phys);
                 }
-                while vmo.pages.last() == Some(&0) { vmo.pages.pop(); }
+                while vmo.pages.last() == Some(0) { vmo.pages.pop(); }
                 // Mappings lose the punched pages too (see handle_ftruncate).
                 let id = vmo.id;
                 if id != 0 && last > first {
@@ -17242,8 +17482,25 @@ const O_NONBLOCK_FLAG: u32 = 0o4000;
 /// wait never open a FIFO (chdir/truncate stat first and refuse it).
 pub type FifoWait = (usize, bool, u32);
 
+/// The FIFO open answered with `payload` is over (ring registered, failed, or the reply dropped): its id is no longer PENDING.
+fn fifo_ack(sb: u32, payload: u64) {
+    if let Some(sv) = fscore::serve::get(sb) { sv.fifo_ack(&FSCORE_HOST, payload); }
+}
+
 fn fifo_open(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKind, Option<FifoWait>), i32> {
+    let r = fifo_open_ring(sb, id, flags, path);
+    fifo_ack(sb, id);
+    r
+}
+
+/// `fscore.fifoyield=N` (test knob): yield N times between a FIFO open's reply and its ring registration, so a concurrent
+/// sweep or churn can run in that window (fusetest phase7 stress).
+pub static FIFO_YIELD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn fifo_open_ring(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKind, Option<FifoWait>), i32> {
+    for _ in 0..FIFO_YIELD.load(atomic::Ordering::Relaxed) { sched::yield_now("fifoyield"); }
     // `id` = inode generation << 32 | inode: a reused inode number is a different FIFO.
+    if exec_regular_only() { return Err(-13); } // kernel exec open: regular files only, no open side effect
     let acc = flags & 3;
     let nonblock = flags & O_NONBLOCK_FLAG != 0;
     let is_write = acc == 1;
@@ -17366,6 +17623,7 @@ pub fn fifo_wait_ready(w: FifoWait) -> bool {
 pub fn fifo_wait_mask(w: FifoWait) -> u64 { sched::poll_key_bit(pipe_rkey(w.0)) }
 
 fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, _mode: u32) -> Message {
+    if exec_regular_only() { return err_reply(-13); } // kernel exec open: regular files only, no driver open
     let (major, minor) = dev_major_minor(rdev as u64);
     // devpts slaves (majors 136..143) are served by the pty pool, not the char table.
     let kind = if !is_blk && (136..=143).contains(&major) {
@@ -18323,6 +18581,41 @@ fn tmp_kill_setid(tmp: &mut [TmpFileEntry], idx: usize, cred: &xattr::Cred) {
     }
 }
 
+/// Window in which the calling thread's VFS calls run as host root: the kernel's own open of an exec target
+/// (Linux `open_exec` needs only execute permission). Callers have already checked the path and the inode.
+pub fn root_cred_guard() -> ovl::Guard { ovl::enter_cred(xattr::Cred::ROOT) }
+
+/// Threads inside the kernel's own exec open (Linux `open_exec`, FMODE_EXEC). Such an open of a regular file needs
+/// MAY_EXEC on the inode instead of read permission and changes no credential. It is per-thread kernel state, never an
+/// open flag, so no user open(2) can reach it.
+pub struct ExecOpenGuard;
+pub fn exec_open_guard() -> ExecOpenGuard {
+    sched::exec_open_enter();
+    ExecOpenGuard
+}
+impl ExecOpenGuard {
+    /// End the window; true when a filesystem applied exec semantics (its refusal is final).
+    pub fn finish(self) -> bool { self.finish_ex().0 }
+    /// End the window: (a filesystem applied exec semantics, it found the file unreadable for the caller).
+    pub fn finish_ex(self) -> (bool, bool) {
+        let st = sched::exec_open_leave();
+        core::mem::forget(self);
+        (st & 2 != 0, st & 4 != 0)
+    }
+}
+impl Drop for ExecOpenGuard {
+    fn drop(&mut self) { let _ = sched::exec_open_leave(); }
+}
+/// The filesystem applying an exec open found the file unreadable for the caller (the image will not be dumpable).
+#[inline]
+pub fn exec_open_unreadable() { sched::exec_open_unreadable() }
+/// A filesystem asks: is this an exec open? Asking marks the open as honoured.
+#[inline]
+pub fn exec_open_active() -> bool { sched::exec_open_query(true) }
+/// The VFS asks (before any FIFO / device open): regular files only.
+#[inline]
+pub fn exec_regular_only() -> bool { sched::exec_open_query(false) }
+
 /// The caller's credentials as every permission gate consumes them: the
 /// FILESYSTEM uid/gid (Linux fsuid/fsgid, equal to the effective ids unless
 /// setfsuid/setfsgid moved them) plus the supplementary groups. `Cred::euid`
@@ -18738,6 +19031,8 @@ fn dyn_dev_meta(major: u32, minor: u32) -> xattr::FileMeta {
         (NETCTL_MAJOR, NETCTL_MINOR) => xattr::FileMeta { mode: S_IFCHR | 0o664, uid: 0, gid: GID_NETDEV },
         // /dev/bus/usb/BBB/DDD (usbfs, major 189): raw USB access, root only.
         (189, _) => xattr::FileMeta { mode: S_IFCHR | 0o600, uid: 0, gid: 0 },
+        // /dev/i2c-N (major 89): root only, as the SMBus/I2C buses carry DIMM SPDs, the EC and the battery.
+        (89, _) => xattr::FileMeta { mode: S_IFCHR | 0o600, uid: 0, gid: 0 },
         // /dev/hci0: raw HCI, only btd (root) opens it (docs/servers/bluetooth.md A).
         (HCI_MAJOR, HCI_MINOR) => xattr::FileMeta { mode: S_IFCHR | 0o600, uid: 0, gid: 0 },
         _ => xattr::FileMeta { mode: S_IFCHR | 0o666, uid: 0, gid: 0 },
@@ -19554,6 +19849,11 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
     // exactly what made musl `fdopendir` (issued before every `readdir`) return
     // ENOTDIR and broke fd-based traversal — `rm -r`, `du`, GNU fts.
     if let VnodeKind::MountedFile { port, file_id } = kind {
+        // Serve mounts with `serve.fastw`: answered from the inode view without the message round trip.
+        if let Some(Some(0)) = fscore::serve::with_fastw(port, |sv| sv.fstat_fid(&FSCORE_HOST, file_id as u64, stat_ptr as u64)) {
+            *dev_out = Some(mount_dev_by_port(port));
+            return ok_reply();
+        }
         let mut proxy = Message::empty();
         proxy.tag = VFS_FSTAT;
         proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
@@ -19899,7 +20199,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
 
     // `/proc/<pid>/root[/...]` stats what it names under "/" (see handle_open).
     if let Some(rest) = proc_pid_root_rest(path) {
-        let mut buf = alloc::vec![0u8; HOST_PATH_MAX];
+        let mut buf = match try_zeroed(HOST_PATH_MAX) { Some(b) => b, None => return err_reply(-12) };
         buf[0] = b'/';
         let rest = rest.strip_prefix(b"/").unwrap_or(rest);
         let n = rest.len().min(buf.len() - 2);
@@ -20344,6 +20644,12 @@ pub struct FscoreHost;
 pub static FSCORE_HOST: FscoreHost = FscoreHost;
 
 impl fscore::serve::Host for FscoreHost {
+    fn cur_tid(&self) -> u32 { sched::current_pid() as u32 }
+    fn task_alive(&self, tid: u32) -> bool { sched::futex_task_exists(tid) }
+    fn fifo_busy(&self, port: u32, payload: u64) -> bool {
+        let key = payload | (1u64 << 63);
+        PIPE_RINGS.lock().iter().any(|r| r.fifo == key && r.fifo_port == port && (r.readers > 0 || r.writers > 0 || r.count > 0 || r.reserved > 0))
+    }
     fn cred(&self, pid: u32) -> xattr::Cred { cred_of(pid) }
     fn real_cred(&self, pid: u32) -> xattr::Cred { real_cred_of(pid) }
     fn cstr<'a>(&self, p: u64) -> &'a [u8] {
@@ -20367,8 +20673,12 @@ impl fscore::serve::Host for FscoreHost {
         unsafe { sched::uaccess::copy_raw(ptr as *mut u8, kb.as_ptr(), STAT_SIZE); }
     }
     fn get(&self, src: u64, n: usize) -> Option<Vec<u8>> {
-        let mut v = alloc::vec![0u8; n];
+        let mut v = try_zeroed(n)?;
         if n == 0 || unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), src as *const u8, n) } == 0 { Some(v) } else { None }
+    }
+    fn get_errno(&self, src: u64, n: usize) -> Result<Vec<u8>, fscore::Errno> {
+        let mut v = try_zeroed(n).ok_or(fscore::ENOMEM)?;
+        if n == 0 || unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), src as *const u8, n) } == 0 { Ok(v) } else { Err(fscore::EFAULT) }
     }
     fn write_statfs(&self, ptr: u64, s: &fscore::StatFs) {
         let v = StatfsVals {
@@ -20383,6 +20693,8 @@ impl fscore::serve::Host for FscoreHost {
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
     fn jailed(&self) -> bool { sched::current_rooted() }
+    fn exec_open(&self) -> bool { exec_open_active() }
+    fn exec_unreadable(&self) { exec_open_unreadable() }
     fn log(&self, s: &str) { dbg_str(s); }
 }
 
@@ -20486,7 +20798,11 @@ pub mod op {
         };
         // A plain errno (ENOENT, EACCES, ENOTDIR ...) is the final answer, as for `stat`. FIFOs, device nodes
         // (`-FIFO_BASE`/`-DEVNODE_BASE` codes), link redirects (-4101) and ELINKRACE (-4100) have no effect here: the chain redoes them.
-        if v < 0 { return if v >= -4095 { OpenRes::Done(v as isize) } else { OpenRes::Slow }; }
+        if v < 0 {
+            // The FIFO code is dropped here (the chain redoes the open): its id is not left pending.
+            if v <= -FIFO_BASE { fifo_ack(rt.port, (-v - FIFO_BASE) as u64); }
+            return if v >= -4095 { OpenRes::Done(v as isize) } else { OpenRes::Slow };
+        }
         let kind = VnodeKind::MountedFile { port: rt.port, file_id: v as u32 };
         let ofd_id = match mnt { Some(m) => ofd::alloc_mnt(m.max(1), 0), None => ofd::alloc() };
         tmp_fdref_inc(&kind);

@@ -368,6 +368,11 @@ pub fn swap_mntns(n: NsRef) -> Result<NsRef, isize> {
     }
 }
 
+/// Reuse generation of each mount namespace slot: bumped by `reap` before the tree is freed, so a token that names (slot, generation)
+/// can tell its namespace is gone even after the slot was handed to another namespace.
+static MNT_GEN: [AtomicU32; NS_MAX] = [ZERO32; NS_MAX];
+pub fn mntns_gen(ns: NsId) -> u32 { MNT_GEN[ns as usize].load(Acquire) }
+
 /// Mount namespace of `pid` (0 = initial, also when `pid` is unknown).
 pub fn mntns_of(pid: u32) -> NsId {
     if !mnt_active() { return 0; } // a task holds a reference on its namespace: none live, none used
@@ -385,6 +390,7 @@ pub fn reap(mut free: impl FnMut(NsId)) {
             let b = bits.trailing_zeros() as usize;
             bits &= bits - 1;
             let id = w * 64 + b;
+            MNT_GEN[id].fetch_add(1, AcqRel);
             free(id as NsId);
             IS_MNT[id].store(0, Release);
             let ou = OWNER_USER[id].swap(0, AcqRel);

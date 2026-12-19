@@ -31,6 +31,7 @@ dependencies = [
  "boot",
  "drivers",
  "evdev-server",
+ "kvm",
  "leandros-lib",
  "mm",
  "sched",
@@ -129,6 +130,7 @@ dependencies = [
  "evdev-server",
  "hevcparse",
  "ipc",
+ "kmod-abi",
  "leandros-lib",
  "mm",
  "netctl-abi",
@@ -299,6 +301,16 @@ name = "kmod-abi"
 version = "0.1.0"
 
 [[package]]
+name = "kmod-acpi-thermal"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "spin",
+]
+
+[[package]]
 name = "kmod-amdgpu"
 version = "0.1.0"
 dependencies = [
@@ -332,6 +344,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-bcm2711-thermal"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
+ "spin",
+]
+
+[[package]]
 name = "kmod-brcmf"
 version = "0.1.0"
 dependencies = [
@@ -345,6 +368,17 @@ dependencies = [
 
 [[package]]
 name = "kmod-bt"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
+ "spin",
+]
+
+[[package]]
+name = "kmod-coretemp"
 version = "0.1.0"
 dependencies = [
  "kmod-abi",
@@ -452,11 +486,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-i2c-i801"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
+ "spin",
+]
+
+[[package]]
 name = "kmod-i915"
 version = "0.1.0"
 dependencies = [
  "kmod-abi",
  "kmod-gpu",
+ "kmod-kapi",
+ "kmod-rt",
+ "spin",
+]
+
+[[package]]
+name = "kmod-intel-pch-thermal"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
+ "spin",
+]
+
+[[package]]
+name = "kmod-intel-rapl"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
  "kmod-kapi",
  "kmod-rt",
  "spin",
@@ -470,6 +536,17 @@ dependencies = [
  "kmod-rt",
  "leandros-lib",
  "netctl-abi",
+ "spin",
+]
+
+[[package]]
+name = "kmod-k10temp"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
  "spin",
 ]
 
@@ -522,6 +599,18 @@ version = "0.1.0"
 dependencies = [
  "kmod-kapi",
  "kmod-rt",
+ "spin",
+]
+
+[[package]]
+name = "kmod-kvm"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "kvm",
+ "leandros-lib",
  "spin",
 ]
 
@@ -619,6 +708,26 @@ dependencies = [
  "kmod-kapi",
  "kmod-rt",
  "leandros-lib",
+ "spin",
+]
+
+[[package]]
+name = "kmod-thermal"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "spin",
+]
+
+[[package]]
+name = "kmod-thermal-sim"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
  "spin",
 ]
 
@@ -1002,6 +1111,8 @@ dependencies = [
 name = "sysfs-server"
 version = "0.1.0"
 dependencies = [
+ "boot",
+ "f2fs-server",
  "fscore",
  "ipc",
  "sched",

@@ -33,9 +33,7 @@ static RAW_EBX: AtomicU32 = AtomicU32::new(0);
 static RAW_EDX: AtomicU32 = AtomicU32::new(0);
 static RAW_VM_CR: AtomicU64 = AtomicU64::new(0);
 
-/// Raw SVM probe inputs of the BSP.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Raw { pub max_ext_leaf: u32, pub ext1_ecx: u32, pub eax: u32, pub ebx: u32, pub edx: u32, pub vm_cr: u64 }
+pub use kvm_hw::x86::svmabi::Raw;
 
 /// `svm.probe=0` on the command line turns the whole module off.
 pub fn configure(probe: Option<u64>) { if let Some(p) = probe { PROBE.store(p != 0, Ordering::Relaxed); } }
@@ -67,8 +65,7 @@ fn read_raw() -> Raw {
     Raw { max_ext_leaf: max_ext, ext1_ecx: ext1, eax, ebx, edx, vm_cr }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EnableErr { NoSvm, DisabledByFirmware, NoMemory, HsaveRejected, EferRejected }
+pub use kvm_hw::x86::svmabi::EnableErr;
 
 /// Enable SVM on the calling CPU: allocate (once) its host-save page, point VM_HSAVE_PA at it, set
 /// EFER.SVME and read it back. Must run with the IDT loaded; the caller keeps the CPU pinned.

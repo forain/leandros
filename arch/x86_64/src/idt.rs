@@ -105,6 +105,8 @@ pub fn init() {
         IDT.0[0xFD] = IdtEntry::new(tlb_shootdown_irq as *const () as usize, 0x08, 0, 0x8E);
         // Vector 0xFC = KVM vCPU kick (svm lane): forces a guest out through the INTR intercept.
         IDT.0[0xFC] = IdtEntry::new(svm_kick_irq as *const () as usize, 0x08, 0, 0x8E);
+        // Vector 0xFB = cross-CPU MSR read call (msr.rs).
+        IDT.0[0xFB] = IdtEntry::new(msr_call_irq as *const () as usize, 0x08, 0, 0x8E);
 
         load();
     }
@@ -460,6 +462,29 @@ fn nmi_walk_interrupted(cpu: usize, frame: &InterruptStackFrame, rbp_here: u64, 
     let hi = (lo & !(size - 1)).wrapping_add(size);
     let mut n = 0usize;
     while n < bt.len() && fp >= lo && fp & 7 == 0 && fp.wrapping_add(16) <= hi
+        && kernel_va_mapped(fp) && kernel_va_mapped(fp + 8)
+    {
+        let ret = unsafe { core::ptr::read_volatile((fp + 8) as *const u64) };
+        let next = unsafe { core::ptr::read_volatile(fp as *const u64) };
+        if ret == 0 { break; }
+        bt[n] = ret;
+        n += 1;
+        if next <= fp { break; }
+        fp = next;
+    }
+    n
+}
+
+/// Panic-path backtrace of the calling context: follows the RBP chain upward within the current
+/// kernel stack, every word checked as mapped first. Allocation- and lock-free.
+#[cfg(target_arch = "x86_64")]
+pub fn panic_backtrace(bt: &mut [u64]) -> usize {
+    let (mut fp, sp): (u64, u64);
+    unsafe { core::arch::asm!("mov {}, rbp", "mov {}, rsp", out(reg) fp, out(reg) sp, options(nomem, nostack)); }
+    let size = sched::KERNEL_STACK_SIZE as u64;
+    let hi = (sp & !(size - 1)).wrapping_add(size);
+    let mut n = 0usize;
+    while n < bt.len() && fp >= sp && fp & 7 == 0 && fp.wrapping_add(16) <= hi
         && kernel_va_mapped(fp) && kernel_va_mapped(fp + 8)
     {
         let ret = unsafe { core::ptr::read_volatile((fp + 8) as *const u64) };
@@ -912,6 +937,25 @@ extern "x86-interrupt" fn svm_kick_irq(frame: InterruptStackFrame) {
 
 #[cfg(not(target_arch = "x86_64"))]
 extern "C" fn svm_kick_irq(_frame: InterruptStackFrame) {}
+
+/// Cross-CPU MSR read IPI handler -- vector 0xFB (see `msr.rs`). Never reschedules.
+#[cfg(target_arch = "x86_64")]
+extern "x86-interrupt" fn msr_call_irq(frame: InterruptStackFrame) {
+    let from_user = (frame.cs & 3) != 0;
+    if from_user {
+        unsafe { core::arch::asm!("swapgs", options(nomem, nostack, preserves_flags)); }
+    }
+    sched::irqctx::irq_enter();
+    super::msr::call_irq_body();
+    super::apic::eoi();
+    sched::irqctx::irq_exit();
+    if from_user {
+        unsafe { super::syscall::restore_user_gs(); }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn msr_call_irq(_frame: InterruptStackFrame) {}
 
 /// PS/2 keyboard, legacy IRQ1 (vector 33), through the dynamic dispatcher.
 #[cfg(target_arch = "x86_64")]

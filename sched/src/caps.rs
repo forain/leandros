@@ -215,12 +215,20 @@ pub fn bset_drop(cap: u32) -> isize {
 /// namespace that maps it (idmap refuses such maps for now).
 fn root_of(t: &Task) -> Option<u32> { crate::ns::root_k(t.userns.id()) }
 
-// H14 (design-idmap): Linux `cap_task_fix_setuid` also drops the DAC caps
-// (CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID) from the
-// effective set when fsuid leaves ns-root (LSM_SETID_FS), and restores them
-// when it returns. That fsuid fixup is NOT modelled here: setfsuid() changes
-// fsuid without touching `caps`. Low impact: VFS gates convert to
-// `cap_inode(cap, uid, gid)` on fsuid/caps (idperm lanes), not on this fixup.
+/// `CAP_FS_SET` (linux/capability.h): the capabilities that follow fsuid, not euid.
+const FS_SET: u64 = 1 << CAP_CHOWN | 1 << CAP_DAC_OVERRIDE | 1 << 2 /* DAC_READ_SEARCH */ | 1 << CAP_FOWNER
+    | 1 << 4 /* FSETID */ | 1 << 9 /* LINUX_IMMUTABLE */ | 1 << 27 /* MKNOD */ | 1 << 32 /* MAC_OVERRIDE */;
+
+/// Linux `cap_task_fix_setuid` for `LSM_SETID_FS` (setfsuid, `t.fsuid` already changed, `old` before):
+/// leaving ns-root drops `CAP_FS_SET` from the effective set, returning to it restores what the
+/// permitted set still holds. Without this a root that setfsuid()ed to a user kept DAC_OVERRIDE and
+/// so kept root's file access.
+pub fn on_fsuid_change(t: &mut Task, old: u32) {
+    if t.caps[SEC] & SECURE_NO_SETUID_FIXUP != 0 { return; }
+    let rk = match root_of(t) { Some(k) => k, None => return };
+    if old == rk && t.fsuid != rk { t.caps[0] &= !FS_SET; }
+    if old != rk && t.fsuid == rk { t.caps[0] |= t.caps[1] & FS_SET; }
+}
 
 /// Linux `cap_emulate_setxuid`, given the (ruid, euid, suid) before the change.
 /// "Root" is `root_k(task's userns)`, not literal kuid 0.

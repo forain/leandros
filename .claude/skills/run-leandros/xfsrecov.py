@@ -78,8 +78,31 @@ def kclean(o):
 def main():
     arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
     rid = os.environ.get("LEANDROS_RUN_ID", "x")
-    src = os.environ.get("XFSRECOV_IMG", os.path.join(REPO, "xfsrecov-img"))
-    if not glob.glob(f"{src}/oracle-*"):
+    need = int(os.environ.get("XFSRECOV_MIN", "13"))
+
+    def complete(d):
+        """oracle dir + image pairs in a set (the images are only read: every use copies them)"""
+        return sum(1 for o in glob.glob(f"{d}/oracle-*") if os.path.exists(f"{d}/{os.path.basename(o)[7:]}.img"))
+
+    src = os.environ.get("XFSRECOV_IMG")
+    if not src:
+        # A private worktree (the fsmod variant tree) has no set of its own: regenerating it needs sudo loop mounts
+        # that fail under host contention (images silently dropped), so use a complete shared set when there is one.
+        src = os.path.join(REPO, "xfsrecov-img")
+        if complete(src) < need:
+            for c in (os.path.join(os.environ.get("XFS_IMG_DIR", os.path.expanduser("~/xfsimg")), "xfsrecov-set"),
+                      os.path.join(os.path.expanduser("~"), "code", "leandros", "xfsrecov-img")):
+                if complete(c) >= need:
+                    src = c
+                    break
+    for attempt in range(3):
+        if complete(src) >= need:
+            break
+        # recovimg.sh drops an image when its Linux oracle (loop mount + replay) fails: redo the whole set
+        # (only a set inside this tree is wiped; a shared or env-given set is left alone)
+        if attempt and os.path.abspath(src).startswith(REPO + os.sep):
+            for d in glob.glob(f"{src}/oracle-*") + glob.glob(f"{src}/*.img"):
+                shutil.rmtree(d, ignore_errors=True) if os.path.isdir(d) else os.unlink(d)
         rc = subprocess.run([os.path.join(REPO, "tests", "xfs", "recovimg.sh"), src], cwd=REPO,
                             env=dict(os.environ, TMPDIR=src)).returncode
         if rc != 0:
@@ -88,7 +111,6 @@ def main():
                   if os.path.exists(f"{src}/{os.path.basename(d)[7:]}.img"))
     if not IMGS:
         print("FAIL xfsrecov: no dirty images"); return 1
-    need = int(os.environ.get("XFSRECOV_MIN", "13"))
     if len(IMGS) < need:
         print(f"FAIL xfsrecov: only {len(IMGS)} images ({' '.join(IMGS)}), need {need} (recovimg.sh dropped some)"); return 1
     # parent pointers: host-side compare of our in-memory replay with the oracle's listing

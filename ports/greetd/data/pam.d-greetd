@@ -2,6 +2,7 @@
 # /etc/shadow). The greeter session itself authenticates nobody, the user's
 # login does. XDG_RUNTIME_DIR is NOT exported here: the greeter session runs as
 # root and must keep the greeter account's runtime dir.
+auth        include        leandros-fprint
 auth       include    base-auth
 account    include    base-account
 password   include    base-password

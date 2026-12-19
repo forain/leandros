@@ -1429,12 +1429,25 @@ def _build_raspi4b_cmd():
     ]
 
 
+def _pid_alive(pid):
+    """True while pid is a live process; a zombie (killed, parent not yet reaped it) is gone for our purposes."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
+
+
 def _qemu_pid():
     try:
         with open(PID_FILE) as f:
             pid = int(f.read().strip())
         os.kill(pid, 0)
-        return pid
+        return pid if _pid_alive(pid) else None
     except (FileNotFoundError, ProcessLookupError, ValueError, PermissionError):
         return None
 
@@ -1651,8 +1664,50 @@ def cmd_start(arch="aarch64", mode="uefi", venus=False, virgl=False):
         pass
 
 
+_REBOOT_MARKS = (b"System is going down", b"reboot: Restarting system")
+_BOOT_MARK = b"[MAIN] Limine boot info parsed"
+
+
+def _wait_login_after_reboot(deadline):
+    """If the guest is rebooting (QEMU's full serial log shows a reboot with
+    no `login: ` prompt after it), wait until the new boot prints one.
+
+    `cmd_login` types the username at once. Called right after a guest
+    reboot was requested (powerctltest's `boot2`/`boot3`), that username
+    reached the PL011 while the old kernel was still shutting down: it drained
+    the FIFO and the bytes died with it (QEMU trace: pl011_receive 5 chars,
+    five RX FIFO reads, then the reset's CR writes). The new login then never
+    got a username, `Password: ` never came, and the password typed 120 s
+    later was taken as the username: the "console RX stall after a guest
+    reboot" (`[uart] ... irqs 1 tick 0` = the first byte the new kernel ever
+    saw). The full log is QEMU's own logfile, written with or without a
+    client, so it shows the prompt even if no one was connected then."""
+    def tail():
+        try:
+            with open(SERIAL_FULL_LOG, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - (4 << 20)))
+                return f.read()
+        except OSError:
+            return b""
+    while time.time() < deadline:
+        t = tail()
+        r = max(t.rfind(m) for m in _REBOOT_MARKS)
+        if r < 0:
+            return
+        # A getty respawned during the shutdown can print `login: ` too: only
+        # a prompt after the next kernel's first boot line counts.
+        b = t.find(_BOOT_MARK, r)
+        if b >= 0 and t.find(b"login: ", b) >= 0:
+            return
+        time.sleep(0.25)
+
+
 def cmd_login(user, password, timeout=20):
     """Answer the login:/Password: prompts, wait for the shell prompt."""
+    deadline = time.time() + timeout
+    # Before connecting: a held connection nobody reads stalls QEMU (_Serial).
+    _wait_login_after_reboot(deadline)
     s = _connect_with_retry(SERIAL_SOCK)
     if s is None:
         sys.exit("ERROR: cannot connect to serial socket")
@@ -1692,7 +1747,6 @@ def cmd_login(user, password, timeout=20):
                     return buf
         return buf
 
-    deadline = time.time() + timeout
     send_line(user)
     read_until([b"Password: "], deadline)
     send_line(password)
@@ -2494,11 +2548,7 @@ def cmd_stop():
     # until then, and the next boot of the same image fails with 'Failed to get
     # "write" lock'.
     def _gone():
-        try:
-            os.kill(pid, 0)
-            return False
-        except ProcessLookupError:
-            return True
+        return not _pid_alive(pid)
     for sig, wait in ((None, 10), (15, 10), (9, 10)):
         if sig:
             try:

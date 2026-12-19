@@ -54,6 +54,9 @@ extern "C" {
     /// Arch-provided: broadcast TLB invalidation for all user-space entries to
     /// all CPUs (inner-shareable TLBI on AArch64; CR3 reload on x86-64).
     fn arch_tlb_shootdown_all();
+    /// Arch-provided (x86_64): kernel-mapping shootdown, no wait; `t` records who must ack.
+    #[cfg(target_arch = "x86_64")]
+    fn arch_tlb_shootdown_kernel_start(t: *mut FlushTicket);
     /// Arch-provided: like `arch_tlb_shootdown_all` but no wait; `t` records who must ack.
     fn arch_tlb_shootdown_all_start(t: *mut FlushTicket);
     /// Arch-provided: invalidate `pages` pages at `va` of the address space
@@ -154,6 +157,19 @@ pub fn leaf_pte(root: usize, va: usize) -> u64 {
 /// Invalidate after a KERNEL mapping change: reaches every online CPU (x86_64's
 /// `tlb_shootdown_all` skips CPUs on the kernel root).
 pub fn tlb_shootdown_kernel() { unsafe { arch_tlb_shootdown_kernel(); } }
+
+/// [`tlb_shootdown_kernel`] without the wait (x86_64): the ticket tracks this request's own acks, so a
+/// caller decides acked/not from its OWN flush. Kernel VA or frames the flush protects must not be
+/// reused until [`flush_poll`] / [`flush_wait`] says every CPU acknowledged.
+#[cfg(target_arch = "x86_64")]
+pub fn tlb_shootdown_kernel_start() -> FlushTicket {
+    let mut t = FlushTicket::EMPTY;
+    unsafe { arch_tlb_shootdown_kernel_start(&mut t); }
+    t
+}
+/// AArch64: the broadcast TLBI is complete on return; the ticket is empty.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn tlb_shootdown_kernel_start() -> FlushTicket { tlb_shootdown_kernel(); FlushTicket::EMPTY }
 
 /// Invalidate all user-space TLB entries across all CPUs.
 pub fn tlb_shootdown_all() {
@@ -285,7 +301,8 @@ pub mod tlbstat {
     pub static FLUSHES: AtomicU64 = AtomicU64::new(0);
     /// Flush requests that needed at least one remote CPU (x86: an IPI).
     pub static REMOTE_FLUSHES: AtomicU64 = AtomicU64::new(0);
-    /// Shootdown IPIs sent (a broadcast counts once per target CPU).
+    /// Shootdown IPIs sent (ICR writes: a shorthand broadcast or a logical-cluster
+    /// multicast counts once, whatever the number of target CPUs).
     pub static IPIS: AtomicU64 = AtomicU64::new(0);
     /// Time initiators spent waiting for remote acknowledgements.
     pub static WAIT_NS: AtomicU64 = AtomicU64::new(0);

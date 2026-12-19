@@ -125,15 +125,23 @@ static FILE *trace_file(void) {
 	return f;
 }
 
+/* Monitor lines (trc_ev) have their own budget so a flood of enumerate/property
+ * lines can never hide the uevents the monitor delivers (hpdudevtest reads them). */
+static int trc_cls;
+#define TRACE_EV_BUDGET 200
+#define trc_ev(...) do { trc_cls = 1; trc(__VA_ARGS__); trc_cls = 0; } while (0)
+
 static void trc(const char *fmt, ...) {
-	static unsigned long n_lines = 0;
+	static unsigned long n_lines_cls[2];
+	unsigned long *np = &n_lines_cls[trc_cls ? 1 : 0];
+	const unsigned long budget = trc_cls ? TRACE_EV_BUDGET : TRACE_BUDGET;
 	if (!trace_on()) return;
 	int saved_errno = errno;
-	if (n_lines >= TRACE_BUDGET) {
+	if (*np >= budget) {
 		errno = saved_errno;
 		return;
 	}
-	n_lines++;
+	unsigned long n_lines = ++*np;
 
 	char msg[1024];
 	va_list ap;
@@ -152,11 +160,11 @@ static void trc(const char *fmt, ...) {
 		fflush(tf);
 	}
 
-	if (n_lines == TRACE_BUDGET) {
+	if (n_lines == budget) {
 		char exhausted[128];
 		snprintf(exhausted, sizeof(exhausted),
-		         "[UDEVSHIM] pid=%d TRACE BUDGET EXHAUSTED after %d lines\n",
-		         (int)getpid(), TRACE_BUDGET);
+		         "[UDEVSHIM] pid=%d TRACE BUDGET EXHAUSTED after %lu lines\n",
+		         (int)getpid(), budget);
 		fputs(exhausted, stderr);
 		fflush(stderr);
 		if (tf != NULL) {
@@ -650,7 +658,9 @@ struct udev_device {
 	struct udev_list_entry *devlinks;
 	int properties_built;
 	struct dyn_desc *own;  /* heap descriptor of an input node, freed with us */
-	char action[8];        /* "add"/"remove" for a monitor event, else "" */
+	char action[8];        /* "add"/"remove"/"change" for a monitor event, else "" */
+	unsigned long long seqnum; /* monitor events: 1, 2, ... in delivery order; else 0 */
+	char seqbuf[24];       /* SEQNUM as text */
 };
 
 static struct udev_device *device_wrap(struct udev *udev, const struct dev_desc *desc, struct dyn_desc *own) {
@@ -822,6 +832,7 @@ const char *udev_device_get_devnode(struct udev_device *d) {
 }
 const char *udev_device_get_driver(struct udev_device *d) { return d ? d->desc->driver : NULL; }
 const char *udev_device_get_action(struct udev_device *d) {
+	if (d && d->action[0]) trc_ev("dev_action %s -> %s", d->desc->syspath, d->action);
 	return d && d->action[0] ? d->action : NULL; /* set only on monitor events */
 }
 
@@ -833,17 +844,47 @@ int udev_device_get_is_initialized(struct udev_device *d) {
 
 dev_t udev_device_get_devnum(struct udev_device *d) {
 	if (!d || d->desc->dev_kind == 0) return makedev(0, 0);
+	if (d->action[0]) trc_ev("dev_devnum action=%s syspath=%s -> %u:%u", d->action, d->desc->syspath, d->desc->major, d->desc->minor);
 	return makedev(d->desc->major, d->desc->minor);
 }
 
-unsigned long long int udev_device_get_seqnum(struct udev_device *d) { (void)d; return 0; }
+unsigned long long int udev_device_get_seqnum(struct udev_device *d) { return d ? d->seqnum : 0; }
 unsigned long long int udev_device_get_usec_since_initialized(struct udev_device *d) { (void)d; return 0; }
+
+/*
+ * The properties the kernel/udev put on every uevent. The udev crate (and so smithay) reads the event
+ * type from the ACTION *property*, not from udev_device_get_action(), and drops an event whose ACTION is
+ * missing; libudev.so's own property list carries them too. Returns NULL for a key that is not built in.
+ */
+static const char *builtin_prop(struct udev_device *d, const char *key) {
+	if (strcmp(key, "ACTION") == 0) return d->action[0] ? d->action : NULL;
+	if (strcmp(key, "SEQNUM") == 0) {
+		if (!d->seqnum) return NULL;
+		snprintf(d->seqbuf, sizeof d->seqbuf, "%llu", d->seqnum);
+		return d->seqbuf;
+	}
+	if (strcmp(key, "SUBSYSTEM") == 0) return d->desc->subsystem;
+	if (strcmp(key, "DEVTYPE") == 0) return d->desc->devtype;
+	if (strcmp(key, "DEVPATH") == 0) return strncmp(d->desc->syspath, "/sys/", 5) == 0 ? d->desc->syspath + 4 : NULL;
+	if (strcmp(key, "DEVNAME") == 0) return d->desc->devnode;
+	if (strcmp(key, "HOTPLUG") == 0 && d->action[0] && strcmp(d->action, "change") == 0 && strcmp(d->desc->subsystem, "drm") == 0)
+		return "1";
+	return NULL;
+}
 
 static void device_build_properties(struct udev_device *d) {
 	if (d->properties_built) return;
 	d->properties_built = 1;
-	for (size_t i = 0; i < d->desc->nprops; i++)
-		list_append(&d->properties, d->desc->props[i].key, d->desc->props[i].val);
+	static const char *const keys[] = { "ACTION", "DEVPATH", "SUBSYSTEM", "DEVTYPE", "HOTPLUG", "SEQNUM" };
+	for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
+		const char *v = builtin_prop(d, keys[k]);
+		if (v) list_append(&d->properties, keys[k], v);
+	}
+	for (size_t i = 0; i < d->desc->nprops; i++) {
+		const char *k = d->desc->props[i].key;
+		if (strcmp(k, "ACTION") == 0 || strcmp(k, "SEQNUM") == 0 || strcmp(k, "HOTPLUG") == 0) continue;
+		list_append(&d->properties, k, d->desc->props[i].val);
+	}
 }
 
 struct udev_list_entry *udev_device_get_properties_list_entry(struct udev_device *d) {
@@ -864,8 +905,7 @@ const char *udev_device_get_property_value(struct udev_device *d, const char *ke
 		return NULL;
 	}
 	const char *val = NULL;
-	if (strcmp(key, "HOTPLUG") == 0 && strcmp(d->action, "change") == 0 && strcmp(d->desc->subsystem, "drm") == 0)
-		val = "1";
+	val = builtin_prop(d, key);
 	for (size_t i = 0; !val && i < d->desc->nprops; i++)
 		if (strcmp(d->desc->props[i].key, key) == 0) {
 			val = d->desc->props[i].val;
@@ -1197,6 +1237,8 @@ struct udev_monitor {
 	size_t n_filter;
 };
 
+static unsigned long long g_mon_seq; /* SEQNUM of the next monitor event */
+
 static int monitor_wants(const struct udev_monitor *m, const char *subsystem) {
 	if (m->n_filter == 0) return 1;
 	for (size_t i = 0; i < m->n_filter; i++)
@@ -1208,7 +1250,7 @@ struct udev_monitor *udev_monitor_new_from_netlink(struct udev *udev, const char
 	struct udev_monitor *m = calloc(1, sizeof(*m));
 	if (!m) {
 		errno = ENOMEM;
-		trc("mon_new src=%s mon=(nil)", name ? name : "(null)");
+		trc_ev("mon_new src=%s mon=(nil)", name ? name : "(null)");
 		return NULL;
 	}
 	int sv[2];
@@ -1216,14 +1258,14 @@ struct udev_monitor *udev_monitor_new_from_netlink(struct udev *udev, const char
 		int err = errno;
 		free(m);
 		errno = err;
-		trc("mon_new src=%s mon=(nil)", name ? name : "(null)");
+		trc_ev("mon_new src=%s mon=(nil)", name ? name : "(null)");
 		return NULL;
 	}
 	m->refcount = 1;
 	m->udev = udev_ref(udev);
 	m->fd = sv[0];
 	m->peer_fd = sv[1];
-	trc("mon_new src=%s mon=%p", name ? name : "(null)", (void *)m);
+	trc_ev("mon_new src=%s mon=%p", name ? name : "(null)", (void *)m);
 	return m;
 }
 
@@ -1246,7 +1288,7 @@ struct udev *udev_monitor_get_udev(struct udev_monitor *m) { return m ? m->udev 
 
 int udev_monitor_enable_receiving(struct udev_monitor *m) {
 	if (!m) {
-		trc("mon_enable mon=(nil) rc=%d", -EINVAL);
+		trc_ev("mon_enable mon=(nil) rc=%d", -EINVAL);
 		return -EINVAL;
 	}
 	if (!m->enabled && (monitor_wants(m, "input") || monitor_wants(m, "drm"))) {
@@ -1271,7 +1313,7 @@ int udev_monitor_enable_receiving(struct udev_monitor *m) {
 		}
 	}
 	m->enabled = 1;
-	trc("mon_enable mon=%p hotplug=%d rc=%d", (void *)m, m->hotplug, 0);
+	trc_ev("mon_enable mon=%p hotplug=%d rc=%d", (void *)m, m->hotplug, 0);
 	return 0;
 }
 
@@ -1282,14 +1324,14 @@ int udev_monitor_set_receive_buffer_size(struct udev_monitor *m, int size) {
 
 int udev_monitor_get_fd(struct udev_monitor *m) {
 	int fd = m ? m->fd : -EINVAL;
-	trc("mon_fd mon=%p fd=%d", (void *)m, fd);
+	trc_ev("mon_fd mon=%p fd=%d", (void *)m, fd);
 	return fd;
 }
 
 struct udev_device *udev_monitor_receive_device(struct udev_monitor *m) {
 	if (!m || !m->hotplug) {
 		errno = EAGAIN;
-		trc("mon_recv mon=%p -> %p", (void *)m, (void *)NULL);
+		trc_ev("mon_recv mon=%p -> %p", (void *)m, (void *)NULL);
 		return NULL;
 	}
 	char line[96];
@@ -1307,7 +1349,8 @@ struct udev_device *udev_monitor_receive_device(struct udev_monitor *m) {
 				struct udev_device *d = device_wrap(m->udev, cd, own);
 				if (!d) continue;
 				snprintf(d->action, sizeof d->action, "%s", dact);
-				trc("mon_recv mon=%p action=%s syspath=%s -> %p", (void *)m, d->action, cd->syspath, (void *)d);
+				d->seqnum = ++g_mon_seq;
+				trc_ev("mon_recv mon=%p action=%s syspath=%s -> %p", (void *)m, d->action, cd->syspath, (void *)d);
 				return d;
 			}
 		}
@@ -1334,16 +1377,17 @@ struct udev_device *udev_monitor_receive_device(struct udev_monitor *m) {
 		struct udev_device *d = x ? device_wrap(m->udev, &x->d, x) : NULL;
 		if (!d) continue;
 		snprintf(d->action, sizeof d->action, "%s", add ? "add" : "remove");
-		trc("mon_recv mon=%p action=%s syspath=%s -> %p", (void *)m, d->action, x->syspath, (void *)d);
+		d->seqnum = ++g_mon_seq;
+		trc_ev("mon_recv mon=%p action=%s syspath=%s -> %p", (void *)m, d->action, x->syspath, (void *)d);
 		return d;
 	}
 	errno = EAGAIN;
-	trc("mon_recv mon=%p -> %p", (void *)m, (void *)NULL);
+	trc_ev("mon_recv mon=%p -> %p", (void *)m, (void *)NULL);
 	return NULL;
 }
 
 int udev_monitor_filter_add_match_subsystem_devtype(struct udev_monitor *m, const char *subsystem, const char *devtype) {
-	trc("mon_filter mon=%p sub=%s devtype=%s",
+	trc_ev("mon_filter mon=%p sub=%s devtype=%s",
 	    (void *)m, subsystem ? subsystem : "(null)", devtype ? devtype : "(null)");
 	if (!m) return -EINVAL;
 	if (subsystem && m->n_filter < MON_MAX_FILTERS)

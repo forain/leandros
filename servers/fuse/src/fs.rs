@@ -236,9 +236,11 @@ impl FuseFs {
         if !self.st.lock().nodes.contains_key(&ino) { return; }
         // off < 0: attributes only (no page range); len 0: to the end of the file.
         let o = if off < 0 { u64::MAX } else { off as u64 };
-        // The kernel's Serve calls `invalidate` on the file system object; a module's ABI has no such slot, so drop the pages here.
+        // Built in, the kernel's Serve calls `invalidate` on this object (pc_invalidate). A module drops the pages here and
+        // tells the kernel not to call its `invalidate` slot back (KINV_NOCB, rule U3).
         #[cfg(feature = "module")]
-        self.pc_invalidate(Ino(ino), o, len.max(0) as u64);
+        { self.pc_invalidate(Ino(ino), o, len.max(0) as u64); self.sv.inval_inode_nocb(ino, o, len.max(0) as u64); }
+        #[cfg(not(feature = "module"))]
         self.sv.inval_inode(ino, o, len.max(0) as u64);
     }
     pub fn notify_inval_entry(&self, parent: u64, name: &[u8]) {
@@ -608,7 +610,7 @@ impl FuseFs {
         let plus = self.cfg.readdirplus && self.init().flags & F_DO_READDIRPLUS != 0;
         let mut ri = [0u8; 40];
         p64(&mut ri, 0, fh); p64(&mut ri, 8, cookie); p32(&mut ri, 16, 65536);
-        let (fseq, fep) = (self.sv.fill_seq(), self.sv.fill_epoch()); // before the request: the listing is a fill
+        let ftok = self.sv.fill_begin(); // before the request: the listing is a fill (no token: nothing is cached)
         let r = self.call(if plus { READDIRPLUS } else { READDIR }, dir.0, cr, &[&ri])?;
         if r.len() > 65536 { return Err(EIO); }
         // Parse and account the whole reply first: every entry the server sent counts, even those the
@@ -636,7 +638,10 @@ impl FuseFs {
             out.push(E { name: name.to_vec(), ino, kind, next: off, ent });
             o += hdr + ((24 + nl + 7) & !7);
         }
-        for e in &out { if let Some(x) = &e.ent { self.sv.seed_fill(dir.0, &e.name, x, fseq, fep); } }
+        if let Some(t) = &ftok {
+            let v: Vec<(&[u8], &Entry)> = out.iter().filter_map(|e| e.ent.as_ref().map(|x| (&e.name[..], x))).collect();
+            self.sv.seed_fill_v(dir.0, &v, t);
+        }
         for e in &out {
             if !sink.push(&e.name, Ino(e.ino), e.kind, e.next, e.ent) { return Ok(()); }
         }
@@ -657,6 +662,7 @@ impl FileOps for FuseFs {
     fn flush(&self, ino: Ino, fh: Fh) -> R<()> {
         match self.hd_of(ino, fh) { Some(h) if !h.dir && !h.noop => self.flush_inode(ino, Some(fh)), _ => Ok(()) }
     }
+    fn flush_pages(&self, ino: Ino) { let _ = self.flush_inode(ino, None); }
     fn release(&self, ino: Ino, fh: Fh) { self.do_release(ino, fh, &Self::cx_now()) }
     fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()> {
         self.known(ino)?;

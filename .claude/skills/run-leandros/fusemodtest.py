@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -25,6 +26,8 @@ arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH"
 rid = os.environ.get("LEANDROS_RUN_ID", "x").replace("/", "_")
 VAR = os.environ.get("FUSEMOD_VAR") or f"{REPO}-fusemodvar-{arch}-{os.getpid()}"
 KEEP = bool(os.environ.get("FUSEMOD_KEEP"))  # debugging: keep the variant tree; FUSEMOD_VAR=<dir> reuses a kept one
+import vartree  # noqa: E402
+vartree.guard(VAR, REPO, arch, keep=KEEP)
 fails = []
 
 
@@ -42,7 +45,7 @@ def check(name, ok, detail=""):
 
 def build_id(path):
     """GNU build-id (hex) of an ELF, or None."""
-    r = subprocess.run(["readelf", "-n", path], capture_output=True, text=True)
+    r = subprocess.run(["readelf", "-n", path], capture_output=True, text=True, errors="replace")
     m = re.search(r"Build ID:\s*([0-9a-f]+)", r.stdout)
     return m.group(1) if m else None
 
@@ -57,7 +60,7 @@ def build():
     # The farm's rw tree also holds logs/ (with every shard's tree and this variant's own directory): skip it.
     os.makedirs(VAR, exist_ok=True)
     ents = [os.path.join(src, n) for n in sorted(os.listdir(src)) if n != "logs" and not n.startswith(".busy")]
-    r = subprocess.run(["cp", "-a", "--reflink=auto", *ents, VAR + "/"], capture_output=True, text=True)
+    r = subprocess.run(["cp", "-a", "--reflink=auto", *ents, VAR + "/"], capture_output=True, text=True, errors="replace")
     if r.returncode:
         print("FAIL: cp of tree: " + r.stderr[-300:])
         return False
@@ -77,14 +80,16 @@ def build():
     if r.returncode:
         print(f"FAIL: variant build rc={r.returncode}")
         print(subprocess.run(["tail", "-n", "25", os.path.join(VAR, "kmodsuite-build.log")],
-                             capture_output=True, text=True).stdout)
+                             capture_output=True, text=True, errors="replace").stdout)
         return False
     return True
 
 
 def main():
+    t_b = time.time()
     if not build():
         return 1
+    print(f"variant build+copy: {time.time() - t_b:.0f}s", flush=True)
     env = dict(os.environ, LEANDROS_RUN_ID=f"{rid}-var",
                LEANDROS_DISK_IMAGE=os.path.join(VAR, f"leandros-limine-{arch}.img"),
                LEANDROS_ROOT_IMAGE=os.path.join(VAR, f"f2fs-data0-{arch}.img"),
@@ -92,11 +97,13 @@ def main():
     drv = [sys.executable, os.path.join(VAR, ".claude/skills/run-leandros/driver.py")]
 
     def d(*a, timeout=300):
-        p = subprocess.run(drv + list(a), capture_output=True, text=True, timeout=timeout, env=env, cwd=VAR)
+        p = subprocess.run(drv + list(a), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=VAR)
         return p.returncode, p.stdout + p.stderr
 
     def run(cmd, to=120):
+        t0 = time.time()
         o = d("run", cmd, str(to), timeout=to + 60)[1]
+        print(f"    [{time.time() - t0:.1f}s]", end="", flush=True)
         o = "\n".join(l for l in o.splitlines() if not re.match(r"^\[\s*\d+\.\d+\]", l))
         print("    | " + o.strip().replace("\n", " / ")[-500:], flush=True)
         return o.replace("\r", "")
@@ -176,9 +183,12 @@ def main():
                   and re.search(r"BN=\d+\s*\n0\s*\n0\s*\n", o) is not None and re.search(r"RACE_RM_DONE\s*\n0", o) is not None, o.strip()[-300:])
             dm = re.search(r"MEM_DELTA_KB=(-?\d+) FD0=(\d+) FD1=(\d+)", o)
             bn = re.search(r"BN=(\d+)", o)
-            c = run(f"{MEMFN}; m0=$(memfree); i=0; while [ $i -lt {bn.group(1) if bn else 1000} ]; do kmodctl rmmod fuse >/dev/null 2>&1; i=$((i+1)); done; m1=$(memfree); echo CTRL_DELTA_KB=$((m0-m1)); echo CT_END", 580)
-            cd = re.search(r"CTRL_DELTA_KB=(-?\d+)", c)
-            print(f"    race {rnd}: {dm.group(0) if dm else '?'} loop-B rounds {bn.group(1) if bn else '?'}; control: {cd.group(0) if cd else '?'}", flush=True)
+            # the control is only gated in round 2 (round 1 only warms the caches), so round 1 skips its ~50 s
+            cd = None
+            if rnd == 2:
+                c = run(f"{MEMFN}; m0=$(memfree); i=0; while [ $i -lt {bn.group(1) if bn else 1000} ]; do kmodctl rmmod fuse >/dev/null 2>&1; i=$((i+1)); done; m1=$(memfree); echo CTRL_DELTA_KB=$((m0-m1)); echo CT_END", 580)
+                cd = re.search(r"CTRL_DELTA_KB=(-?\d+)", c)
+            print(f"    race {rnd}: {dm.group(0) if dm else '?'} loop-B rounds {bn.group(1) if bn else '?'}; control: {cd.group(0) if cd else 'skipped (round 1)'}", flush=True)
             if rnd == 2:
                 check("race (second round): memory growth <= control + 4 MiB, no fd leak", dm is not None and cd is not None
                       and int(dm.group(1)) < int(cd.group(1)) + 4096 and dm.group(2) == dm.group(3), f"{dm.group(0) if dm else ''} control {cd.group(0) if cd else ''}")
@@ -187,7 +197,7 @@ def main():
         # second boot: blacklist
         d("stop", timeout=60)
         img = os.path.join(VAR, f"leandros-limine-{arch}.img")
-        rc = subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), img, "modules.blacklist=fuse"], capture_output=True, text=True)
+        rc = subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), img, "modules.blacklist=fuse"], capture_output=True, text=True, errors="replace")
         check("set blacklist cmdline", rc.returncode == 0, rc.stderr[-200:])
         rc, out = d("start", arch, timeout=300)
         if rc:
@@ -203,7 +213,7 @@ def main():
             print("    kmod-log: " + l.strip()[:200])
         check("no panic / oops / data abort / Zombie in the console log", not bad, "; ".join(bad[:3]))
         d("stop", timeout=60)
-        subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), img, ""], capture_output=True, text=True)
+        subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), img, ""], capture_output=True, text=True, errors="replace")
     finally:
         try:
             d("stop", timeout=60)

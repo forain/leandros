@@ -191,6 +191,7 @@ fn pv_stub() -> ! {
 }
 
 fn park() -> ! {
+    // Park: cli;hlt only, never MWAIT: the new kernel overwrites memory (cpuidle.rs).
     loop { unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)); } }
 }
 

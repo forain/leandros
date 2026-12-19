@@ -10,6 +10,19 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 static SINK: AtomicUsize = AtomicUsize::new(0);
+/// Notify(ThermalZone, code) hook (`kapi_acpi_notify_register` dispatcher) and the queue it drains: the callbacks run
+/// after the interpreter lock is released, so they may call back into `with_ns`.
+static NOTIFY_HOOK: AtomicUsize = AtomicUsize::new(0);
+static NOTIFY_Q: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+pub fn set_notify_hook(f: fn(usize, u64)) { NOTIFY_HOOK.store(f as usize, Ordering::Release) }
+fn drain_notify() {
+    let f = NOTIFY_HOOK.load(Ordering::Acquire);
+    if f == 0 { return; }
+    let q = core::mem::take(&mut *NOTIFY_Q.lock());
+    if q.is_empty() { return; }
+    let f: fn(usize, u64) = unsafe { core::mem::transmute(f) };
+    for (n, c) in q { f(n, c); }
+}
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static STATE: Mutex<Option<Wrap>> = Mutex::new(None);
 /// SystemMemory pages mapped for operation regions: (phys page, kernel va).
@@ -201,7 +214,8 @@ impl Host for KHost {
             aml::SPACE_IO => {
                 let p = addr as u16;
                 let rd = || match width { 8 => pio::inb(p) as u64, 16 => pio::inw(p) as u64, 32 => pio::inl(p) as u64, _ => pio::inl(p) as u64 | (pio::inl(p + 4) as u64) << 32 };
-                if is_cmos_io(addr, width) { super::cmos_locked(rd) } else { rd() }
+                // An SMBus host's I/O window claimed by the OS driver: AML takes the adapter mutex around the access.
+                crate::i2c::bus::io_access(p, || if is_cmos_io(addr, width) { super::cmos_locked(rd) } else { rd() })
             }
             aml::SPACE_PCI => {
                 let off = (addr & 0xFFF) as u16;
@@ -253,7 +267,7 @@ impl Host for KHost {
                     if smi_drop_val() == Some(val) { cnt(32 + space as usize); log(&format!("[S3] aml: SMI_CMD write {:#x} DROPPED (pm.aml_smi_drop)\n", val)); return; }
                 }
                 let wr = || match width { 8 => pio::outb(p, val as u8), 16 => pio::outw(p, val as u16), _ => pio::outl(p, val as u32) };
-                if is_cmos_io(addr, width) { super::cmos_locked(wr) } else { wr() }
+                crate::i2c::bus::io_access(p, || if is_cmos_io(addr, width) { super::cmos_locked(wr) } else { wr() })
             }
             aml::SPACE_PCI => {
                 let off = (addr & 0xFFF) as u16;
@@ -453,6 +467,8 @@ fn with<T>(f: impl FnOnce(&mut State, &mut KHost) -> T) -> Option<T> {
     let r = f(st, &mut h);
     let notes = core::mem::take(&mut h.notes);
     handle_notes(st, &mut h, notes);
+    drop(g);
+    drain_notify();
     Some(r)
 }
 

@@ -134,6 +134,7 @@ pub fn build(s: &Arc<Synth>, rpi5: bool) {
     link(s, "block", "class/block");
     dirs(s, &["class/input", "class/power_supply", "class/backlight", "firmware/acpi", "fs/cgroup"]);
 
+    crate::powercap::build(s); // class/powercap (RAPL provider registry; x86_64)
     // Hook-backed directories: the VFS synthesisers answer below these (legacy.rs).
     let card = format!("{devdir}/drm/card0");
     let _ = s.add_path("class/block", Spec::dir_with(provider("/sys/class/block", &[])));
@@ -149,6 +150,7 @@ pub fn build(s: &Arc<Synth>, rpi5: bool) {
     attach(s, "devices/system/cpu", "/sys/devices/system/cpu", &[]);
     attach(s, "firmware/acpi/tables", "/sys/firmware/acpi/tables", &[]);
     attach(s, &card, &format!("/sys/{card}"), &["uevent", "dev", "device", "subsystem"]);
+    crate::thermal::build(s); // class/{thermal,hwmon}, devices/virtual/{thermal,hwmon} (thermal core registry)
 }
 
 /// Make directory `rel` a provider directory (replacing the plain one `build` may have made).
@@ -160,3 +162,4 @@ fn attach(s: &Arc<Synth>, rel: &str, abs: &str, skip: &'static [&'static str]) {
         let _ = s.add_path(rel, Spec::dir_with(provider(abs, skip)));
     }
 }
+

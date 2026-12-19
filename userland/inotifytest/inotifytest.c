@@ -1534,16 +1534,21 @@ static int fh_follow_in(const char *dir, const char *tag)
     return ok;
 }
 /* A handle taken before a remount still opens the same inode after it: the
- * ino and i_generation live on disk. The second (read-only) mount of the root
- * device reads only what was checkpointed. */
+ * ino and i_generation live on disk. A second mount of the root device shares
+ * the mounted instance (Linux get_tree_bdev) and must have the root's read-only
+ * state (the opposite one is EBUSY); a handle opens through it all the same. */
 static void t_fhandle_remount(void)
 {
     char dev[256] = ""; char line[512];
+    unsigned long mfl = 0;
     FILE *mf = fopen("/proc/mounts", "r");
     if (mf) {
         while (fgets(line, sizeof line, mf)) {
-            char dv[256], m[256], t[64];
-            if (sscanf(line, "%255s %255s %63s", dv, m, t) == 3 && !strcmp(m, "/") && !strcmp(t, "f2fs")) snprintf(dev, sizeof dev, "%s", dv);
+            char dv[256], m[256], t[64], o[256];
+            if (sscanf(line, "%255s %255s %63s %255s", dv, m, t, o) == 4 && !strcmp(m, "/") && !strcmp(t, "f2fs")) {
+                snprintf(dev, sizeof dev, "%s", dv);
+                mfl = (!strncmp(o, "ro,", 3) || !strcmp(o, "ro")) ? MS_RDONLY : 0;
+            }
         }
         fclose(mf);
     }
@@ -1558,7 +1563,7 @@ static void t_fhandle_remount(void)
     sync();
     mkdir(mnt, 0755);
     pid_t pid = fork();
-    if (pid == 0) _exit(mount(dev, mnt, "f2fs", MS_RDONLY, NULL) < 0 ? errno : 0);
+    if (pid == 0) _exit(mount(dev, mnt, "f2fs", mfl, NULL) < 0 ? errno : 0);
     int stt = 0; if (pid > 0) waitpid(pid, &stt, 0);
     int mounted = WIFEXITED(stt) && WEXITSTATUS(stt) == 0;
     int ok2 = 0, e = 0;
@@ -1683,8 +1688,9 @@ static void t_fhandle_sysfs_ids(void)
     int g2 = syscall(FH_N2H, AT_FDCWD, pd, &hd2, &mid, 0) == 0 && hd2.ino == hd.ino && hd2.gen != hd.gen;
     int d4 = g2 && fh_sys_open(mf, &hd2, &e);
     if (!(g && sok && churn && d1 && a1 && s1 && cl && !d2 && ed == ESTALE && !a2 && ea == ESTALE && s2 && rb && !d3 && ed3 == ESTALE && !a3 && ea3 == ESTALE && g2 && d4))
-        printf("  fhandle_sysfs_ids: g=%d sok=%d churn=%d open=%d%d%d cl=%d stale=%d/%d %d/%d s2=%d rb=%d re=%d/%d %d/%d g2=%d d4=%d\n",
-               g, sok, churn, d1, a1, s1, cl, d2, ed, a2, ea, s2, rb, d3, ed3, a3, ea3, g2, d4);
+        printf("  fhandle_sysfs_ids: g=%d sok=%d churn=%d open=%d%d%d cl=%d stale=%d/%d %d/%d s2=%d rb=%d re=%d/%d %d/%d g2=%d d4=%d ino %llu/%llu gen %u/%u\n",
+               g, sok, churn, d1, a1, s1, cl, d2, ed, a2, ea, s2, rb, d3, ed3, a3, ea3, g2, d4,
+               (unsigned long long)hd.ino, (unsigned long long)hd2.ino, (unsigned)hd.gen, (unsigned)hd2.gen);
     report("t_fhandle_sysfs_ids_churn", g && sok && churn && d1 && a1 && s1);
     report("t_fhandle_sysfs_ids_estale_removed", cl && !d2 && ed == ESTALE && !a2 && ea == ESTALE && s2);
     report("t_fhandle_sysfs_ids_estale_readded", rb && !d3 && ed3 == ESTALE && !a3 && ea3 == ESTALE && g2 && d4);

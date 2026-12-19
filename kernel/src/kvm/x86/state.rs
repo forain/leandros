@@ -5,7 +5,7 @@ use ::kvm::x86::abi::*;
 use ::kvm::x86::cpuid::{self, Entry};
 use ::kvm::x86::msr::{self, HostMsrs, MsrFeatures, MsrFile};
 use ::kvm::x86::vmcb::{self, exit as xc, int_ctl, w3, w4, Vmcb, VmcbSeg};
-use arch_x86_64::kvm::svm;
+use super::super::kenv::x86::svm;
 
 pub const EINTR: isize = 4;
 pub const ENOMEM: isize = 12;
@@ -184,6 +184,8 @@ impl XState {
             | w3::INVD | w3::PAUSE;
         c.intercepts[vmcb::W4] = w4::VMRUN | w4::VMMCALL | w4::VMLOAD | w4::VMSAVE | w4::STGI | w4::CLGI | w4::SKINIT
             | w4::XSETBV | w4::WBINVD | w4::MONITOR | w4::MWAIT | w4::MWAIT_COND | w4::RDPRU;
+        // A guest must never MONITOR/MWAIT on host hardware (cpuidle L6a): both intercepts stay on.
+        assert!(c.intercepts[vmcb::W4] & (w4::MONITOR | w4::MWAIT) == (w4::MONITOR | w4::MWAIT));
         if kenv::x86::caps().map_or(false, |k| k.pause_filter) { c.pause_filter_count = PAUSE_FILTER_COUNT; }
         c.iopm_base_pa = iopm;
         c.msrpm_base_pa = msrpm;

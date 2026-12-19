@@ -35,6 +35,7 @@ extern "C" fn t_info(sb: usize, out: *mut KFsInfo) {
     if f.trait_mutations() { flags |= KFSI_TRAIT_MUT; }
     if f.atomic_trunc() { flags |= KFSI_ATOMIC_TRUNC; }
     if f.has_ioctl() { flags |= KFSI_HAS_IOCTL; }
+    if f.has_gate() { flags |= KFSI_GATE; }
     unsafe {
         *out = KFsInfo {
             magic: i.magic, features: i.features.0,
@@ -102,13 +103,15 @@ extern "C" fn t_shutdown(sb: usize) { fs(sb).shutdown() }
 extern "C" fn t_setattr(sb: usize, ino: u64, sa: *const SetAttr, cx: *const Cx, out: *mut Attr) -> i32 {
     rv(fs(sb).setattr(Ino(ino), unsafe { &*sa }, unsafe { &*cx }), |a| unsafe { *out = a })
 }
-extern "C" fn t_create(sb: usize, dir: u64, name: *const u8, nlen: usize, nn: *const KNewNode, mode: u32, cx: *const Cx, out: *mut Entry) -> i32 {
-    let k = unsafe { &*nn };
-    let n = match k.kind {
+fn node_of<'a>(k: &'a KNewNode) -> Option<NewNode<'a>> {
+    Some(match k.kind {
         KNN_REG => NewNode::Reg, KNN_DIR => NewNode::Dir, KNN_SYMLINK => NewNode::Symlink(bytes(k.target, k.tlen)),
         KNN_CHR => NewNode::Chr(k.rdev), KNN_BLK => NewNode::Blk(k.rdev), KNN_FIFO => NewNode::Fifo, KNN_SOCK => NewNode::Sock,
-        KNN_WHITEOUT => NewNode::Whiteout, KNN_TMPFILE => NewNode::Tmpfile, _ => return -22,
-    };
+        KNN_WHITEOUT => NewNode::Whiteout, KNN_TMPFILE => NewNode::Tmpfile, _ => return None,
+    })
+}
+extern "C" fn t_create(sb: usize, dir: u64, name: *const u8, nlen: usize, nn: *const KNewNode, mode: u32, cx: *const Cx, out: *mut Entry) -> i32 {
+    let Some(n) = node_of(unsafe { &*nn }) else { return -22 };
     rv(fs(sb).create(Ino(dir), bytes(name, nlen), n, mode, unsafe { &*cx }), |e| unsafe { *out = e })
 }
 extern "C" fn t_link(sb: usize, ino: u64, dir: u64, name: *const u8, nlen: usize, cx: *const Cx, out: *mut Entry) -> i32 {
@@ -131,6 +134,7 @@ extern "C" fn t_remote_access(sb: usize, ino: u64, mask: u32, cx: *const Cx) -> 
 extern "C" fn t_read_file(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8, len: usize, cx: *const Cx) -> i64 {
     match fs(sb).read_file(Ino(ino), Fh(fh), off, dst, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
 }
+extern "C" fn t_flush_pages(sb: usize, ino: u64) { fs(sb).flush_pages(Ino(ino)) }
 extern "C" fn t_read_fault(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8, len: usize, cx: *const Cx) -> i64 {
     match fs(sb).read_fault(Ino(ino), Fh(fh), off, dst, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
 }
@@ -207,6 +211,68 @@ extern "C" fn t_lookup2(sb: usize, dir: u64, name: *const u8, nlen: usize, cx: *
     }
 }
 
+// ---- ABI v6 ----
+/// Write `pa` into the caller's `KPostAttrs`: only `min(caller size, ours)` bytes, `valid` only for the parts that fit.
+fn write_post(out: *mut KPostAttrs, pa: &PostAttrs) {
+    if out.is_null() { return; }
+    let full = core::mem::size_of::<KPostAttrs>();
+    let req = unsafe { (*out).size } as usize;
+    let n = if req == 0 { full } else { req.min(full) };
+    let asz = core::mem::size_of::<Attr>();
+    let mut k = KPostAttrs { size: n as u32, valid: 0, victim_ino: 0, dir: Attr::default(), dir2: Attr::default(), victim: Attr::default() };
+    if let Some(a) = pa.dir { if n >= core::mem::offset_of!(KPostAttrs, dir) + asz { k.dir = a; k.valid |= KPA_DIR; } }
+    if let Some(a) = pa.dir2 { if n >= core::mem::offset_of!(KPostAttrs, dir2) + asz { k.dir2 = a; k.valid |= KPA_DIR2; } }
+    if let Some((i, a)) = pa.victim {
+        if n >= core::mem::offset_of!(KPostAttrs, victim) + asz { k.victim = a; k.victim_ino = i; k.valid |= KPA_VICTIM; }
+    }
+    unsafe { core::ptr::copy_nonoverlapping(&k as *const _ as *const u8, out as *mut u8, n); }
+}
+extern "C" fn t_create_x(sb: usize, dir: u64, name: *const u8, nlen: usize, nn: *const KNewNode, mode: u32, cx: *const Cx, out: *mut Entry, post: *mut KPostAttrs) -> i32 {
+    let Some(n) = node_of(unsafe { &*nn }) else { return -22 };
+    rv(fs(sb).create_x(Ino(dir), bytes(name, nlen), n, mode, unsafe { &*cx }), |(e, pa)| { unsafe { *out = e; } write_post(post, &pa); })
+}
+extern "C" fn t_create_open_x(sb: usize, dir: u64, name: *const u8, nlen: usize, mode: u32, flags: u32, cx: *const Cx, out: *mut Entry, ret: *mut KCreateOpen, post: *mut KPostAttrs) -> i32 {
+    rv(fs(sb).create_open_x(Ino(dir), bytes(name, nlen), mode, flags, unsafe { &*cx }), |(en, o, pa)| {
+        unsafe {
+            *out = en;
+            *ret = match o { Some((h, f)) => KCreateOpen { fh: h.0, open_flags: f.0, has_open: 1 }, None => KCreateOpen::default() };
+        }
+        write_post(post, &pa);
+    })
+}
+extern "C" fn t_link_x(sb: usize, ino: u64, dir: u64, name: *const u8, nlen: usize, cx: *const Cx, out: *mut Entry, post: *mut KPostAttrs) -> i32 {
+    rv(fs(sb).link_x(Ino(ino), Ino(dir), bytes(name, nlen), unsafe { &*cx }), |(e, pa)| { unsafe { *out = e; } write_post(post, &pa); })
+}
+extern "C" fn t_unlink_x(sb: usize, dir: u64, name: *const u8, nlen: usize, rmdir: u32, cx: *const Cx, post: *mut KPostAttrs) -> i32 {
+    rv(fs(sb).unlink_x(Ino(dir), bytes(name, nlen), rmdir != 0, unsafe { &*cx }), |pa| write_post(post, &pa))
+}
+extern "C" fn t_rename_x(sb: usize, od: u64, on: *const u8, onl: usize, nd: u64, nn: *const u8, nnl: usize, flags: u32, cx: *const Cx, post: *mut KPostAttrs) -> i32 {
+    rv(fs(sb).rename_x(Ino(od), bytes(on, onl), Ino(nd), bytes(nn, nnl), RenameFlags(flags), unsafe { &*cx }), |pa| write_post(post, &pa))
+}
+extern "C" fn t_fallocate_fh(sb: usize, ino: u64, fh: u64, mode: u32, off: u64, len: u64, cx: *const Cx) -> i32 {
+    rv(fs(sb).fallocate_fh(Ino(ino), Fh(fh), mode, off, len, unsafe { &*cx }), |_| ())
+}
+extern "C" fn t_invalidate(sb: usize, ino: u64, off: u64, len: u64) { fs(sb).invalidate(Ino(ino), off, len) }
+extern "C" fn t_getattr_acl(sb: usize, ino: u64, a: *mut Attr, ttl: *mut u64, sink: *const KSink) -> i32 {
+    match fs(sb).getattr_acl(Ino(ino)) {
+        None => 1,
+        Some(Err(e)) => -e.0,
+        Some(Ok((x, t, acl))) => {
+            unsafe { *a = x; *ttl = t; }
+            match acl { None => 0, Some(v) => { let r = push_all(sink, &v); if r < 0 { r } else { 2 } } }
+        }
+    }
+}
+extern "C" fn t_gate(sb: usize, ino: u64, kind: u32, flags: u32, cx: *const Cx) -> i32 {
+    let acc = match kind { KACC_OPEN => Access::Open(flags), KACC_SEARCH => Access::Search, KACC_READLINK => Access::Readlink, KACC_FOLLOW => Access::Follow, _ => return -22 };
+    rv(fs(sb).gate(Ino(ino), acc, unsafe { &*cx }), |_| ())
+}
+extern "C" fn t_drop_block_caches_counted(sb: usize, dropped: *mut u64, kept: *mut u64) {
+    let (d, k) = fs(sb).drop_block_caches_counted();
+    unsafe { *dropped = d as u64; *kept = k as u64; }
+}
+extern "C" fn t_writeback(sb: usize, _nr: u64, _reason: u32) -> i64 { match fs(sb).sync_fs(false) { Ok(()) => 0, Err(e) => -(e.0 as i64) } }
+
 extern "C" fn t_serve_bound(sb: usize) { fs(sb).bind_kernel_serve(sb) }
 
 /// The ops table of every module superblock.
@@ -225,6 +291,10 @@ pub static OPS: KFsOps = KFsOps {
     getattr_ttl: Some(t_getattr_ttl), lookup2: Some(t_lookup2), serve_bound: Some(t_serve_bound),
     setattr_fh: Some(t_setattr_fh), getattr_fh: Some(t_getattr_fh), copy_file_range: Some(t_copy_file_range), poll_seq: Some(t_poll_seq),
     map_target: Some(t_map_target), read_fault: Some(t_read_fault),
+    create_x: Some(t_create_x), create_open_x: Some(t_create_open_x), link_x: Some(t_link_x), unlink_x: Some(t_unlink_x),
+    rename_x: Some(t_rename_x), fallocate_fh: Some(t_fallocate_fh), invalidate: Some(t_invalidate), getattr_acl: Some(t_getattr_acl),
+    gate: Some(t_gate), drop_block_caches_counted: Some(t_drop_block_caches_counted), writeback: Some(t_writeback),
+    flush_pages: Some(t_flush_pages),
     ..KFsOps::EMPTY
 };
 
@@ -290,6 +360,8 @@ pub fn export_type(ty: &'static dyn FsType, params_out: &mut Vec<KFsParam>) -> K
         params: params_out.as_ptr(),
         nparams: params_out.len(),
         get_tree: t_get_tree,
+        abi: KFS_ABI,
+        _pad: 0,
     }
 }
 

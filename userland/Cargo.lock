@@ -150,6 +150,13 @@ name = "jobtest"
 version = "0.1.0"
 
 [[package]]
+name = "kmodtools"
+version = "0.1.0"
+dependencies = [
+ "leandros-libc",
+]
+
+[[package]]
 name = "kvmtest"
 version = "0.1.0"
 

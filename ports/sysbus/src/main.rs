@@ -30,7 +30,9 @@
 //! DBUS_SYSTEM_BUS_ADDRESS to the session bus, so `Connection::system()` in a
 //! COSMIC component reaches the session busd, and these services claim their
 //! names there. We connect to DBUS_SYSTEM_BUS_ADDRESS first (that is where the
-//! clients look), then DBUS_SESSION_BUS_ADDRESS.
+//! clients look), then DBUS_SESSION_BUS_ADDRESS, then DBUS_STARTER_ADDRESS (all a
+//! service has when the dbus-daemon system bus's launch helper started it, see
+//! ports/dbus/system-pkg).
 //!
 //! Privilege. busd spawns activated services as its own user, i.e. the session
 //! user. The services therefore never claim more than that user can do:
@@ -59,7 +61,7 @@ mod upower;
 use std::process::ExitCode;
 
 fn bus_address() -> Option<String> {
-    ["DBUS_SYSTEM_BUS_ADDRESS", "DBUS_SESSION_BUS_ADDRESS"]
+    ["DBUS_SYSTEM_BUS_ADDRESS", "DBUS_SESSION_BUS_ADDRESS", "DBUS_STARTER_ADDRESS"]
         .iter()
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
 }

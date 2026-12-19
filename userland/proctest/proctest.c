@@ -76,6 +76,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mount.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -1723,9 +1724,12 @@ static void syscall_path_trace(void) {
     int kf = open("/proc/klog", O_RDONLY);
     int hits = 0;
     if (kf >= 0) {
-        static char big[1 << 20];
+        /* mapped and unmapped again: a 1 MiB static buffer would stay resident and make every later fork copy its page tables */
+        const size_t bigsz = 1 << 20;
+        char *big = mmap(NULL, bigsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (big == MAP_FAILED) { close(kf); fail("syscall_path_trace", "mmap: %s", strerror(errno)); return; }
         size_t have = 0; ssize_t n;
-        while (have < sizeof big - 1 && (n = read(kf, big + have, sizeof big - 1 - have)) > 0) have += n;
+        while (have < bigsz - 1 && (n = read(kf, big + have, bigsz - 1 - have)) > 0) have += n;
         big[have] = 0;
         close(kf);
         for (char *q = big; (q = strstr(q, "[SCTRACE]")); q++) {
@@ -1735,6 +1739,7 @@ static void syscall_path_trace(void) {
             if (!e) break;
             *e = '\n';
         }
+        munmap(big, bigsz);
     }
     if (readback && hits == 2) pass("syscall_path_trace");
     else fail("syscall_path_trace", "readback %d, [SCTRACE] lines for the marker %d (want 2: stat + access, none after off)", readback, hits);
@@ -1898,7 +1903,9 @@ static void zombie(void) {
     }
     if (!ok) { fail(n, "/proc/%d/stat never showed state Z: '%.60s'", (int)c, b); goto reap; }
     snprintf(p, sizeof p, "/proc/%d/status", (int)c);
-    if (pt_slurp(p, b, sizeof b) <= 0 || !strstr(b, "State:\tZ")) { fail(n, "status lacks State:\\tZ"); goto reap; }
+    errno = 0;
+    ssize_t sr = pt_slurp(p, b, sizeof b);
+    if (sr <= 0 || !strstr(b, "State:\tZ")) { int e = errno; char st[64]; st[0] = 0; if (sr > 0) { const char *q = strstr(b, "State:"); snprintf(st, sizeof st, "%.20s", q ? q : "?"); for (char *c = st; *c; c++) if (*c == '\n') *c = '|'; } fail(n, "status lacks State:\\tZ (read %zd errno %d '%s')", sr, e, st); goto reap; }
     snprintf(p, sizeof p, "/proc/%d/cmdline", (int)c);
     int fd = open(p, O_RDONLY);
     if (fd < 0) { fail(n, "open cmdline of zombie: %s", strerror(errno)); goto reap; }
@@ -2088,6 +2095,121 @@ static void maps_other_uid(void) {
     pass(n);
 }
 
+/* procsyn10b: /proc/<pid>/syscall is gated by PTRACE_MODE_ATTACH_FSCREDS at read (Linux lock_trace); wchan reads "0" instead
+ * (proc_pid_wchan, READ_FSCREDS). A same-uid reader of a non-dumpable target gets EACCES on syscall and "0" on wchan. */
+static void syscall_wchan_gate(void) {
+    const char *n = "syscall_wchan_gate";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int up[2];
+    if (pipe(up)) { fail(n, "pipe"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        if (setgid(1000) || setuid(1000)) _exit(10);
+        int sync[2], rdy[2];
+        if (pipe(sync) || pipe(rdy)) _exit(11);
+        pid_t t = fork();
+        if (t == 0) {
+            char b;
+            prctl(PR_SET_DUMPABLE, 0);
+            if (write(rdy[1], "x", 1) != 1) _exit(1);
+            (void)read(sync[0], &b, 1);
+            _exit(0);
+        }
+        char b; (void)read(rdy[0], &b, 1);
+        char p[64]; int rc = 0;
+        snprintf(p, sizeof p, "/proc/%d/syscall", (int)t);
+        int fd = open(p, O_RDONLY);
+        if (fd >= 0) { char x[128]; ssize_t r = read(fd, x, sizeof x); if (r >= 0 || errno != EACCES) rc = 12; close(fd); }
+        else if (errno != EACCES) rc = 13;
+        snprintf(p, sizeof p, "/proc/%d/wchan", (int)t);
+        fd = open(p, O_RDONLY);
+        if (fd < 0) rc = 14;
+        else { char x[64]; ssize_t r = read(fd, x, sizeof x - 1); if (r != 1 || x[0] != '0') rc = 15; close(fd); }
+        (void)write(sync[1], "x", 1);
+        waitpid(t, NULL, 0);
+        _exit(rc);
+    }
+    int st = 0; waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x", st); return; }
+    pass(n);
+}
+
+/* procsyn10b: mountinfo captured at open names the target's mount namespace; once that namespace is gone (and its slot reused by
+ * another one) the open file must read empty, never the host's table or the new namespace's mounts. */
+static void mountinfo_dead_ns(void) {
+    const char *n = "mountinfo_dead_ns";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int rdy[2], go[2];
+    if (pipe(rdy) || pipe(go)) { fail(n, "pipe"); return; }
+    pid_t c1 = fork();
+    if (c1 == 0) {
+        char b;
+        if (unshare(CLONE_NEWNS)) _exit(10);
+        (void)write(rdy[1], "x", 1);
+        (void)read(go[0], &b, 1);
+        _exit(0);
+    }
+    char b; (void)read(rdy[0], &b, 1);
+    char p[64]; snprintf(p, sizeof p, "/proc/%d/mountinfo", (int)c1);
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) { fail(n, "open %s: %s", p, strerror(errno)); (void)write(go[1], "x", 1); waitpid(c1, NULL, 0); return; }
+    (void)write(go[1], "x", 1);
+    waitpid(c1, NULL, 0);
+    /* another namespace with a recognisable mount takes the freed slot */
+    int rdy2[2], go2[2];
+    if (pipe(rdy2) || pipe(go2)) { fail(n, "pipe2"); close(fd); return; }
+    pid_t c2 = fork();
+    if (c2 == 0) {
+        char x;
+        if (unshare(CLONE_NEWNS)) _exit(10);
+        mkdir("/tmp/psm_unique_dir", 0755);
+        if (mount("tmpfs", "/tmp/psm_unique_dir", "tmpfs", 0, "")) _exit(11);
+        (void)write(rdy2[1], "x", 1);
+        (void)read(go2[0], &x, 1);
+        _exit(0);
+    }
+    (void)read(rdy2[0], &b, 1);
+    static char buf[65536];
+    ssize_t r = pread(fd, buf, sizeof buf - 1, 0);
+    if (r < 0) r = 0;
+    buf[r] = 0;
+    int bad = strstr(buf, "psm_unique_dir") != NULL;
+    (void)write(go2[1], "x", 1);
+    waitpid(c2, NULL, 0);
+    close(fd);
+    if (bad) { fail(n, "dead namespace's file shows another namespace's mounts"); return; }
+    pass(n);
+}
+
+/* procsyn10b: a long-lived mountinfo fd of a live namespace keeps working while an unrelated mount namespace is created and dies
+ * (the slot generation is per namespace slot, never global). Own namespace: a private one, so the generation check is exercised. */
+static void mountinfo_unrelated_ns(void) {
+    const char *n = "mountinfo_unrelated_ns";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        if (unshare(CLONE_NEWNS)) _exit(10);
+        int fd = open("/proc/self/mountinfo", O_RDONLY);
+        if (fd < 0) _exit(11);
+        static char a[65536], b[65536];
+        ssize_t ra = pread(fd, a, sizeof a - 1, 0);
+        if (ra <= 0) _exit(12);
+        pid_t k = fork();
+        if (k == 0) { _exit(unshare(CLONE_NEWNS) ? 13 : 0); }
+        int st = 0; waitpid(k, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st)) _exit(14);
+        pid_t k2 = fork();
+        if (k2 == 0) { _exit(unshare(CLONE_NEWNS) ? 13 : 0); }
+        waitpid(k2, &st, 0);
+        if (lseek(fd, 0, SEEK_SET) != 0) _exit(15);
+        ssize_t rb = read(fd, b, sizeof b - 1);
+        _exit(rb == ra && !memcmp(a, b, (size_t)ra) ? 0 : 16);
+    }
+    int st = 0; waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x", st); return; }
+    pass(n);
+}
+
 static void environ_after_exec(void) {
     const char *n = "environ_after_exec";
     int sync[2], pv[2];
@@ -2233,6 +2355,7 @@ static void bench_one(const char *name, int kind, const char *path, int iters) {
             else if (kind == 1) { int f = open(path, O_RDONLY | O_DIRECTORY); if (f >= 0) { while (syscall(SYS_getdents64, f, buf, sizeof buf) > 0) {} close(f); } }
             else if (kind == 2) { struct stat st; if (stat(path, &st)) {} }
             else if (kind == 4) { int f = open(path, O_RDONLY | O_DIRECTORY); if (f >= 0) close(f); }
+            else if (kind == 6) { pid_t c = fork(); if (c == 0) _exit(0); if (c > 0) waitpid(c, NULL, 0); }
             else if (kind == 5) { if (hold < 0) hold = open(path, O_RDONLY | O_DIRECTORY); if (hold >= 0) { lseek(hold, 0, SEEK_SET); if (syscall(SYS_getdents64, hold, buf, sizeof buf) < 0) {} } }
             else { if (readlink(path, buf, sizeof buf) < 0) {} }
         }
@@ -2246,6 +2369,8 @@ static void bench_one(const char *name, int kind, const char *path, int iters) {
 static void bench(int iters) {
     char p[64];
     bench_one("open+read /proc/self/status", 0, "/proc/self/status", iters);
+    snprintf(p, sizeof p, "/proc/%d/status", (int)getpid());
+    bench_one("open+read /proc/<pid>/status", 0, p, iters);
     snprintf(p, sizeof p, "/proc/%d/stat", (int)getpid());
     bench_one("open+read /proc/<pid>/stat", 0, p, iters);
     bench_one("getdents /proc/self/fd", 1, "/proc/self/fd", iters);
@@ -2259,6 +2384,7 @@ static void bench(int iters) {
     bench_one("readlink /proc/self/fd/0", 3, "/proc/self/fd/0", iters);
     bench_one("stat /proc/self", 2, "/proc/self", iters);
     bench_one("open+read /proc/self/cmdline", 0, "/proc/self/cmdline", iters);
+    bench_one("fork_exit_wait", 6, "", iters / 10 > 0 ? iters / 10 : 1);
 }
 
 /* credgen: the owner of /proc/<pid> follows euid/dumpable/exec; a held directory fd and a fresh open both see every change at once
@@ -2387,6 +2513,91 @@ static void cred_dirfd_exec(void) {
     pass(n);
 }
 
+/* Dead pids must not keep their synth nodes: spawn and reap many processes whose per-pid files were read, MemFree must not grow. */
+static long memfree_kb(void) {
+    char b[4096]; ssize_t n = read_whole("/proc/meminfo", b, sizeof b - 1);
+    if (n <= 0) return -1;
+    b[n] = 0;
+    char *p = strstr(b, "MemFree:");
+    return p ? atol(p + 8) : -1;
+}
+static void synth_reap_round(int rounds) {
+    static const char *files[] = { "mountinfo", "limits", "cmdline", "mounts", "status", "stat" };
+    for (int i = 0; i < rounds; i++) {
+        int pp[2];
+        if (pipe(pp) != 0) return;
+        pid_t c = fork();
+        if (c == 0) { char x; close(pp[1]); (void)!read(pp[0], &x, 1); _exit(0); }
+        close(pp[0]);
+        for (unsigned f = 0; f < sizeof files / sizeof *files; f++) {
+            char path[64], buf[4096];
+            snprintf(path, sizeof path, "/proc/%d/%s", (int)c, files[f]);
+            int fd = open(path, O_RDONLY);
+            if (fd >= 0) { (void)!read(fd, buf, sizeof buf); close(fd); }
+        }
+        close(pp[1]);
+        waitpid(c, NULL, 0);
+    }
+}
+/* An fd opened on /proc/<pid>/status of a process that died must never show the process that got the same pid number later:
+ * ESRCH (or an empty read), as Linux; the new process's text is a bug. */
+static void synth_pid_reuse_fd(void) {
+    const char *n = "synth_pid_reuse_fd";
+    int pp[2];
+    if (pipe(pp) != 0) { fail(n, "pipe"); return; }
+    pid_t c = fork();
+    if (c == 0) { char x; close(pp[1]); (void)!read(pp[0], &x, 1); _exit(0); }
+    close(pp[0]);
+    char path[64], buf[4096];
+    snprintf(path, sizeof path, "/proc/%d/status", (int)c);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { fail(n, "open %s: %s", path, strerror(errno)); close(pp[1]); waitpid(c, NULL, 0); return; }
+    close(pp[1]);
+    waitpid(c, NULL, 0);
+    /* Hand the number to a new process: set_tid when allowed, otherwise fork until the counter wraps to it. */
+    pid_t np = 0;
+    int reused = 0;
+    if (geteuid() == 0) {
+        struct clone_args_v2 a;
+        memset(&a, 0, sizeof a);
+        a.exit_signal = SIGCHLD;
+        pid_t tid[2] = { c, 1 };
+        a.set_tid = (uint64_t)(uintptr_t)tid;
+        a.set_tid_size = 1;
+        long r = clone3_fork(&a);
+        if (r == 0) { sleep(30); _exit(0); }
+        if (r > 0) { np = (pid_t)r; reused = (np == c); }
+    }
+    for (int i = 0; !reused && i < 70000; i++) {
+        pid_t q = fork();
+        if (q == 0) { sleep(30); _exit(0); }
+        if (q < 0) break;
+        if (q == c) { np = q; reused = 1; break; }
+        kill(q, SIGKILL); waitpid(q, NULL, 0);
+    }
+    if (!reused) { close(fd); skip(n, "pid never reused within the bound"); return; }
+    errno = 0;
+    ssize_t r = read(fd, buf, sizeof buf - 1);
+    int e = errno;
+    kill(np, SIGKILL); waitpid(np, NULL, 0);
+    close(fd);
+    if (r > 0) { buf[r] = 0; fail(n, "old fd of pid %d read %zd bytes of the new process (want ESRCH or 0)", (int)c, r); return; }
+    if (r < 0 && e != ESRCH && e != ESTALE) { fail(n, "old fd read errno %d (want ESRCH)", e); return; }
+    pass(n);
+}
+
+static void synth_reap(void) {
+    const char *n = "synth_reap";
+    synth_reap_round(200); /* warm up allocator and caches */
+    long a = memfree_kb();
+    synth_reap_round(2000);
+    long b = memfree_kb();
+    printf("synth_reap: MemFree %ld -> %ld kB (growth %ld kB over 2000 reaped pids)\n", a, b, a - b);
+    if (a < 0 || b < 0) { skip(n, "no MemFree"); return; }
+    if (a - b > 3072) fail(n, "MemFree grew %ld kB over 2000 dead pids (synth nodes not reaped)", a - b);
+    else pass(n);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(argc > 2 ? atoi(argv[2]) : 20000); return 0; }
     if (argc == 2 && strcmp(argv[1], "--print-faults") == 0) {
@@ -2464,6 +2675,9 @@ int main(int argc, char **argv) {
     proc_seq_short();
     environ_fdpass();
     maps_other_uid();
+    syscall_wchan_gate();
+    mountinfo_dead_ns();
+    mountinfo_unrelated_ns();
     environ_after_exec();
     self_fork_dirfd();
     openat2_self_nosymlinks();
@@ -2471,6 +2685,8 @@ int main(int argc, char **argv) {
     cred_dirfd_gen();
     cred_dirfd_exec();
     pid_dir_names();
+    synth_reap();
+    synth_pid_reuse_fd();
 
     printf("proctest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
     return nfail;

@@ -47,6 +47,17 @@ fn softdeps(name: &str) -> Vec<String> {
 
 const SOFTDEP_DEPTH: usize = 4;
 
+/// Modules compiled into this kernel (Linux `modules.builtin`): a soft dependency on one is already satisfied, so it is
+/// neither loaded nor reported as NotFound.
+fn is_builtin(name: &str) -> bool {
+    match name {
+        "thermal" => cfg!(feature = "drv-thermal"),
+        "thermal_sim" => cfg!(feature = "drv-thermal-sim"),
+        "wifi_stack" => cfg!(feature = "drv-wifi-stack"),
+        _ => false,
+    }
+}
+
 /// Load `name`'s soft dependencies first (depth-limited, cycle-guarded via `stack`), then `name`
 /// itself. A dependency that fails or is already loaded never fails the requested load.
 fn load_with_deps(name: &str, src: Source, stack: &mut Vec<String>) -> Result<KmodId, KmodErr> {
@@ -54,6 +65,7 @@ fn load_with_deps(name: &str, src: Source, stack: &mut Vec<String>) -> Result<Km
         stack.push(String::from(name));
         for d in softdeps(name) {
             if stack.iter().any(|n| *n == d) { continue; }
+            if is_builtin(&d) { continue; }
             match load_with_deps(&d, src, stack) {
                 Ok(_) => log(&alloc::format!("[kmod] softdep {} -> {}\n", name, d)),
                 Err(KmodErr::Exists) => {}

@@ -6,10 +6,14 @@
 extern crate alloc;
 
 mod init;
+#[cfg(feature = "drv-i2c-chardev")]
+mod i2c_dev;
 mod kmod;
 #[cfg(feature = "drv-usb-devio")]
 mod usbfs_builtin;
 mod kvm_slot;
+#[cfg(all(target_arch = "aarch64", any(feature = "drv-kvm", feature = "mod-kvm")))]
+mod kvm_gicdt;
 mod klog;
 mod iostat;
 mod hungtask;
@@ -17,6 +21,11 @@ mod hb;
 mod softdog;
 #[cfg(target_arch = "x86_64")]
 mod lappower;
+mod thermal_glue;
+#[cfg(all(target_arch = "x86_64", any(feature = "drv-acpi-thermal", feature = "mod-acpi-thermal")))]
+mod thermal_acpi;
+#[cfg(all(target_arch = "x86_64", any(feature = "drv-intel-rapl", feature = "mod-intel-rapl")))]
+mod powercap_rapl;
 mod power;
 mod pm;
 mod pm2;
@@ -234,6 +243,10 @@ static MODULE_REQUEST: limine::request::ModulesRequest = limine::request::Module
 
 #[used]
 #[link_section = ".limine_reqs"]
+static SMBIOS_REQUEST: limine::request::SmbiosRequest = limine::request::SmbiosRequest::new();
+
+#[used]
+#[link_section = ".limine_reqs"]
 static RSDP_REQUEST: limine::request::RsdpRequest = limine::request::RsdpRequest::new();
 
 #[used]
@@ -329,6 +342,43 @@ pub fn boot_cmdline() -> Option<&'static str> {
 /// Identity of the disk the kernel was loaded from, when Limine reported one.
 pub fn boot_disk() -> Option<drivers::blkdev::BootDisk> {
     unsafe { *core::ptr::addr_of!(BOOT_DISK) }
+}
+
+/// SMBIOS identity strings (`/sys/class/dmi/id`): read the tables Limine points at while the HHDM is
+/// still the loader's. A range Limine's map leaves unmapped (reserved/bad) is never dereferenced.
+fn capture_dmi() {
+    let (Some(r), Some(h)) = (SMBIOS_REQUEST.response(), HHDM_REQUEST.response()) else {
+        serial_print_str("[dmi] no SMBIOS entry point from the bootloader\n");
+        return;
+    };
+    let hhdm = h.offset;
+    // Base revision >= 5 reports virtual (HHDM) addresses, earlier ones physical.
+    let norm = |p: *const ()| { let a = p as u64; if a != 0 && hhdm != 0 && a >= hhdm { a - hhdm } else { a } };
+    let (e32, e64) = (norm(r.entry_32), norm(r.entry_64));
+    let entries = match MEMMAP_REQUEST.response() { Some(m) => m.entries(), None => return };
+    let mapped = |p: u64, len: usize| {
+        let end = p.saturating_add(len as u64);
+        entries.iter().any(|e| e.type_ != 1 && e.type_ != 4 && p >= e.base && end <= e.base.saturating_add(e.length))
+    };
+    let to_virt = |p: u64, len: usize| -> Option<u64> {
+        if p == 0 || len == 0 || !mapped(p, len) { return None; }
+        // x86: confirm every page is present in the live tables (a fault here is a silent reset).
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut a = (hhdm + p) & !0xFFF;
+            let end = hhdm + p + len as u64;
+            while a < end {
+                if arch_x86_64::early_idt::walk(a).page == 0 { return None; }
+                a += 4096;
+            }
+        }
+        Some(hhdm + p)
+    };
+    unsafe { boot::dmi::init(e32, e64, &to_virt); }
+    match boot::dmi::get() {
+        Some(d) => { serial_print_str("[dmi] SMBIOS "); print_number((d.ver >> 8) as u32); serial_print_str("."); print_number((d.ver & 0xff) as u32); serial_print_str(" identity read\n"); }
+        None => serial_print_str("[dmi] SMBIOS tables not readable (unmapped or malformed)\n"),
+    }
 }
 
 fn capture_boot_identity() {
@@ -1187,6 +1237,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
                 arch_x86_64::early_idt::set_walk_context(h.offset, hhdm_table_ok);
             }
         }
+        capture_dmi();
         early_mark(1);
         early_selftest();
         unsafe {
@@ -1737,6 +1788,10 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     if cmdline_knob("mm.prefarr").map_or(true, |v| v != "0") {
         mm::pageref::enable_array(unsafe { (*core::ptr::addr_of!(BOOT_INFO)).memory_regions() });
     }
+    // `mm.forkskip=0` (default 1): fork copies every resident page of read-only private file/VMO mappings too.
+    mm::cow::set_forkskip(cmdline_knob("mm.forkskip").map_or(true, |v| v != "0"));
+    // `mm.failinj=1` (test only, default off): /proc/sys/vm/failnth fails the Nth mm allocation (mm/src/failinj.rs).
+    if cmdline_knob("mm.failinj").map_or(false, |v| v == "1") { mm::failinj::ENABLED.store(true, Ordering::Relaxed); }
     mm::vmm::set_fault_around(
         cmdline_knob("mm.fawin").and_then(|v| v.parse().ok()).unwrap_or(16),
         cmdline_knob("mm.faalign").map_or(false, |v| v != "0"));
@@ -1749,7 +1804,12 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     if cmdline_knob("sched.fsctx").map_or(false, |v| v == "0") { sched::fsctx::set_enabled(false); }
     if let Some(c) = cmdline_knob("mm.pagein_eio") { sched::set_pagein_eio(c); }
     sched::gdwake::set_log(cmdline_knob("sched.wakelog").map_or(false, |v| v != "0"));
+    if let Some(ms) = cmdline_knob("panic.test").and_then(|v| v.parse::<usize>().ok()) {
+        let _ = sched::spawn_with_arg(panic_test_thread, ms);
+    }
     if cmdline_knob("sched.keyselftest").map_or(false, |v| v != "0") { sched::gdwake::key_selftest_start(); }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v) = cmdline_knob("tlb.ipicast") { arch_x86_64::paging::IPICAST_OFF.store(v == "0", core::sync::atomic::Ordering::Relaxed); }
     if let Some(v) = cmdline_knob("tlb.off") { mm::paging::TLB_OFF.store(v.parse().unwrap_or(0), Ordering::Relaxed); }
     sched::prof::set_enabled(cmdline_knob("sched.prof").map_or(false, |v| v != "0"));
     sched::gdwake::set_enabled(cmdline_knob("sched.wakestat").map_or(false, |v| v != "0"));
@@ -1768,12 +1828,18 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     // loop instead of a wake listener (A/B runs, lane epollabi).
     syscall::POLL_READY.store(cmdline_knob("poll.ready").map_or(true, |v| v != "0"), Ordering::Relaxed);
 
+    // `idlestat=1`: per-10 s idle census ([IDLESTAT]/[WAKE] lines) for power work.
+    sched::idlestat::set_enabled(cmdline_knob("idlestat").map_or(false, |v| v == "1"));
+
     // P-state knobs (cpu.pstate / cpu.hwp / cpu.turbo / cpu.perf / cpu.epp),
     // applied per CPU inside arch init.
     #[cfg(target_arch = "x86_64")]
     {
         let k = |n: &str| cmdline_knob(n).and_then(parse_num);
         arch_x86_64::cpufreq::configure(k("cpu.pstate"), k("cpu.hwp"), k("cpu.turbo"), k("cpu.perf"), k("cpu.epp"));
+        arch_x86_64::cpuidle::configure(cmdline_knob("idle"), cmdline_knob("cpuidle.off"), cmdline_knob("cpuidle.max"),
+            k("intel_idle.max_cstate"), k("idle.max_latency_us"), cmdline_knob("cpuidle.governor"));
+        arch_x86_64::cpuidle::set_force(k("cpuidle.force").unwrap_or(0) != 0);
         arch_x86_64::cpufreq::set_msrtest(k("cpu.msrtest").unwrap_or(0) != 0);
         // `svm.probe=0`: skip the AMD SVM probe and per-CPU enable self-test.
         arch_x86_64::svm::configure(k("svm.probe"));
@@ -2297,6 +2363,13 @@ fn kfacil_init(hhdm_offset: u64) {
 /// Board hook at the start of every fatal stop (panic, EL1 fault halt):
 /// rpi5 stops feeding the PM watchdog and re-arms its full timeout.
 #[inline(always)]
+/// `panic.test=<ms>` (test knob): panic from a kernel thread after `ms`, to
+/// check the report reaches serial with other CPUs running and IRQs live.
+extern "C" fn panic_test_thread(ms: usize) -> ! {
+    sched::kthread::msleep(ms as u64);
+    panic!("panic.test: deliberate late panic");
+}
+
 fn fatal_begin() {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     drivers::rpi_misc::panic_begin();
@@ -2322,6 +2395,20 @@ pub extern "C" fn kernel_fatal_halt() -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    // Latch: a panic while panicking (or on a second CPU) prints a fixed
+    // string and halts; nothing below is re-entrant.
+    static PANICKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if PANICKING.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        serial_print_str("\n--- NESTED KERNEL PANIC ---\n");
+        loop { core::hint::spin_loop(); }
+    }
+    // Mask IRQs first: a timer IRQ on this CPU must not park it before the report is out.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("cli", options(nomem, nostack));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
+    }
     fatal_begin();
     // A panic inside a guest-entry window must not leave GIF clear / SVME on (STGI + SVME off).
     #[cfg(target_arch = "x86_64")]
@@ -2349,16 +2436,52 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     // the serial line and nothing else. Two atomic stores, no locks — the
     // panicking thread may already hold KERNEL_FB.
     drivers::framebuffer::console_force_reclaim();
+    // Park the other CPUs so none can hold the slab or console lock the
+    // report (or the heap) needs. Bounded, allocation-free.
+    power::panic_stop_other_cpus();
     console_staging_disable_and_drain();
     serial_print_str("\n--- KERNEL PANIC ---\n");
-    if let Some(msg) = info.message().as_str() {
-        serial_print_str(msg);
+    {
+        // Format into a static buffer: no heap (the panic may be an OOM).
+        use core::fmt::Write;
+        struct Buf { b: [u8; 512], n: usize }
+        impl Write for Buf {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let room = self.b.len() - self.n;
+                let k = s.len().min(room);
+                self.b[self.n..self.n + k].copy_from_slice(&s.as_bytes()[..k]);
+                self.n += k;
+                Ok(())
+            }
+        }
+        static mut PANIC_BUF: Buf = Buf { b: [0; 512], n: 0 };
+        let buf = unsafe { &mut *core::ptr::addr_of_mut!(PANIC_BUF) };
+        buf.n = 0;
+        let _ = write!(buf, "{}", info.message());
+        // Truncation may split a UTF-8 sequence; print the valid prefix.
+        let bytes = &buf.b[..buf.n];
+        let s = match core::str::from_utf8(bytes) { Ok(s) => s, Err(e) => core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or("") };
+        serial_print_str(s);
     }
     if let Some(loc) = info.location() {
         serial_print_str("\nLocation: ");
         serial_print_str(loc.file());
         serial_print_str(":");
         print_number(loc.line());
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut bt = [0u64; 24];
+        let n = arch_x86_64::idt::panic_backtrace(&mut bt);
+        serial_print_str("\nbt:");
+        for &a in &bt[..n] {
+            serial_print_str(" ");
+            for sh in (0..16).rev() {
+                let d = ((a >> (sh * 4)) & 0xf) as u8;
+                let c = [if d < 10 { b'0' + d } else { b'a' + d - 10 }];
+                serial_print_str(unsafe { core::str::from_utf8_unchecked(&c) });
+            }
+        }
     }
     serial_print_str("\n--------------------\n");
     klog::flush_panic();

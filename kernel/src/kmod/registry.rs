@@ -179,12 +179,17 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         RegKind::VIRTIO_GPU => true, // permanent: the ops table is never withdrawn
         RegKind::KVM => false, // permanent: never released; the slot is leaked and the module stays Failed
         RegKind::WIFI_STACK => true, // permanent: the class table is never withdrawn
+        RegKind::THERMAL => super::exports::thermal_release(handle),
+        RegKind::THERMAL_CLASS => true, // permanent: the thermal core is never withdrawn
+        RegKind::ACPI_NOTIFY => super::exports::acpi_notify_release(handle),
+        RegKind::POWERCAP => super::exports::powercap_release(handle),
         RegKind::WORKQ => { super::exports::wq_release(handle); true }
         RegKind::FBHOLD => { super::exports::fbhold_release(owner, handle); true }
         RegKind::GPUHOOK => { super::exports::gpuhook_release(owner); true }
         RegKind::BRINGUP => true,
         RegKind::FSTYPE => super::exports::fs_release(handle),
         RegKind::CHRDEV => super::exports::chrdev_release(handle),
+        RegKind::I2C => { super::exports::i2c_release_owner(owner); true }
         // Reserved (no claim group yet): nothing to take back.
         RegKind::BDEV => true,
         _ => false,
@@ -211,6 +216,7 @@ pub fn busy_reason(id: KmodId) -> Option<&'static str> {
             RegKind::V3D => return Some("gpu in use"),
             RegKind::HEVC => return Some("video decoder registered"),
             RegKind::WIFI_STACK => return Some("wifi stack registered"),
+            RegKind::THERMAL_CLASS => return Some("thermal core registered"),
             RegKind::VIRTIO_GPU => return Some("virtio-gpu in use"),
             RegKind::KVM => return Some("kvm in use"),
             RegKind::BRINGUP => return Some("gpu bring-up in progress"),

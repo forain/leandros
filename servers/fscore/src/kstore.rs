@@ -18,6 +18,7 @@ impl PageStore for KStore {
     fn pin_run(&self, key: u64, pg: u64, out: &mut [usize]) -> Run {
         match pc::pin_run(key, pg, out) { pc::Run::Hit(n) => Run::Hit(n), pc::Run::Miss => Run::Miss, pc::Run::Busy => Run::Busy }
     }
+    fn pins_cheap(&self) -> bool { mm::pageref::array_on() }
     fn unpin(&self, frames: &[usize]) { pc::unpin(frames) }
     fn read_copy(&self, key: u64, pos: u64, out: &mut [u8]) -> Option<usize> { Some(pc::read_copy(key, pos, out)) }
     fn page_ptr(&self, phys: usize) -> *mut u8 { mm::phys_to_virt(phys) as *mut u8 }
@@ -101,6 +102,12 @@ impl PageStore for KStore {
     fn wait(&self) {
         if sched::irqctx::can_sleep() && sched::current_pid() != 0 { sched::kthread::msleep(1); }
         else { let t = sched::monotonic_ns() + 50_000; while sched::monotonic_ns() < t { core::hint::spin_loop(); } }
+    }
+    fn now_ns(&self) -> u64 { sched::monotonic_ns().max(1) }
+    fn mem_short(&self) -> bool { mm::buddy::below_reserve(64) }
+    fn oom_stall(&self) -> bool {
+        if sched::signal::fatal_signal_pending() { return false; }
+        sched::oom::on_fault_oom()
     }
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
         // SAFETY: the caller's pointers; `copy_raw` survives a faulting user side.

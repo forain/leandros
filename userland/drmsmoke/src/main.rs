@@ -52,6 +52,7 @@ type size_t = usize;
 
 const O_RDONLY: c_int = 0o0;
 const O_RDWR: c_int = 0o2;
+const O_WRONLY: c_int = 1;
 const O_CREAT: c_int = 0o100;
 const LOCK_EX: c_int = 2;
 
@@ -1968,6 +1969,53 @@ unsafe fn fbtoken_cases(fd: c_int) -> i32 {
     fails
 }
 
+/// Linux `drm_ioctl()` size semantics: the NR picks the handler, min(user,
+/// kernel) bytes go in (rest zero) and come out, and a size that differs from
+/// ours is never refused. GETPARAM (16 bytes: param, value pointer) with a
+/// larger struct leaves the trailing bytes alone; RESOURCE_CREATE_BLOB (48)
+/// with a short struct still fills bo_handle (offset 8) and zero-fills the
+/// missing tail; a GETPARAM short of its value pointer fails like a null
+/// pointer, not as an unknown ioctl.
+unsafe fn sizetol_cases(fd: c_int) -> i32 {
+    let mut fails = 0;
+    // Larger: _IOWR(0x64, 0x43, 24-byte struct); canary after the 16 real bytes.
+    {
+        let mut out: u32 = 0;
+        let mut g = [0u64; 3];
+        g[0] = VIRTGPU_PARAM_3D_FEATURES;
+        g[1] = &mut out as *mut u32 as u64;
+        g[2] = 0xDEAD_BEEF_CAFE_F00D;
+        let rc = ioctl(fd, 0xC0186443, g.as_mut_ptr());
+        let want = gp(fd, VIRTGPU_PARAM_3D_FEATURES);
+        let ok = rc == 0 && Some(out) == want && g[2] == 0xDEAD_BEEF_CAFE_F00D;
+        if !report(b"SIZETOL_GETPARAM_LARGER", ok) { fails += 1; }
+    }
+    // Smaller: only `param` is the caller's; value reads as 0.
+    {
+        let mut g = [VIRTGPU_PARAM_3D_FEATURES, 0x1122_3344_5566_7788u64];
+        let rc = ioctl(fd, 0xC0086443, g.as_mut_ptr());
+        let e = *__errno_location();
+        // Dispatched (the handler's own EINVAL for a null value is fine, ENOTTY is not); and the byte past the caller's struct untouched.
+        let ok = (rc == 0 || e != 25) && g[1] == 0x1122_3344_5566_7788;
+        if !report_errno(b"SIZETOL_GETPARAM_SMALLER", ok, e) { fails += 1; }
+    }
+    // Smaller blob: 40 bytes cover bo_handle; blob_id (offset 40) reads as 0.
+    if gp(fd, 3).unwrap_or(0) == 0 {
+        puts(b"SIZETOL_BLOB_SMALLER: SKIP (no RESOURCE_BLOB)\n\0".as_ptr());
+    } else {
+        let mut b = [VgCreateBlob { blob_mem: 1, blob_flags: 1, size: 4096, ..Default::default() }, VgCreateBlob::default()];
+        b[1].blob_mem = 0x7777_7777; // canary just past the 48-byte struct
+        let rc = ioctl(fd, 0xC028644A, b.as_mut_ptr());
+        let ok = rc == 0 && b[0].bo_handle != 0 && b[0].blob_id == 0 && b[1].blob_mem == 0x7777_7777;
+        if !report(b"SIZETOL_BLOB_SMALLER", ok) { fails += 1; }
+        if rc == 0 {
+            let mut h = [b[0].bo_handle, 0u32];
+            ioctl(fd, DRM_IOCTL_GEM_CLOSE_FF, h.as_mut_ptr());
+        }
+    }
+    fails
+}
+
 unsafe fn hostvis_cases(fd: c_int) -> i32 {
     const SIZE: usize = 65536;
     let mut fails = 0;
@@ -2715,6 +2763,73 @@ unsafe fn hotplug_sim() -> i32 {
     let ok = o.go(fd, MS) == 0;
     if !report(b"HP_ALL_OFF", ok && hs_proc_has(b"B off C off") && hs_proc_has(b"PW2 0 ")) { failures += 1; }
 
+    // lane hpdpipe: a compositor that dies (last close) with a lit pipe whose sink was unplugged:
+    // the kernel turns the orphan pipes off (Linux lastclose -> fbdev restore).
+    hp_drain(hp);
+    let plugged = fake(1, 1); // already plugged by the previous case: no uevent to wait for
+    let plugged2 = fake(2, 1) && hp_wait(hp);
+    // The main open holds master; give it up so the second open (the "compositor") gets the implicit grant.
+    ioctl(fd, 0x641F as c_ulong, 0);
+    let fd2 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    let blob2 = mc_blob(fd2, 74250, 1280, 720);
+    let (_ha, fa) = dumb_fb(fd2, 1280, 720);
+    let (_hb, fb2) = dumb_fb(fd2, 1280, 720);
+    let mut a2 = Ab::new();
+    a2.light(0x101, 2, blob2).plane(32, 2, fa, 1280, 720).light(0x102, 3, blob2).plane(34, 3, fb2, 1280, 720);
+    let lit = fd2 >= 0 && blob2 != 0 && a2.go(fd2, MS | FL) == 0 && hs_proc_has(b"B DDI1/DPLL") && hs_proc_has(b"C DDI2/DPLL");
+    mc_events(fd2, 2);
+    hp_drain(hp);
+    let un = fake(1, 0) && hp_wait(hp);
+    hp_drain(hp);
+    let un2 = fake(2, 0) && hp_wait(hp);
+    let still = hs_proc_has(b"B DDI1/DPLL") && hs_proc_has(b"C DDI2/DPLL"); // no auto-disable on unplug while the master lives
+    close(fd2);
+    usleep(200_000);
+    if !report(b"HP_LASTCLOSE_FREES_ORPHANS", plugged && plugged2 && lit && un && un2 && still && hs_proc_has(b"B off C off") && hs_proc_has(b"PW2 0 ")) { failures += 1; }
+
+    // lane hpdpipe: suspend with a lit external pipe: off for the sleep, restored on resume (same sink).
+    hp_drain(hp);
+    let plugged = fake(1, 1);
+    usleep(300_000);
+    let fd3 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    let blob3 = mc_blob(fd3, 74250, 1280, 720);
+    let (_hc, fc) = dumb_fb(fd3, 1280, 720);
+    let mut a3 = Ab::new();
+    a3.light(0x101, 2, blob3).plane(32, 2, fc, 1280, 720);
+    let lit = fd3 >= 0 && blob3 != 0 && a3.go(fd3, MS | FL) == 0 && hs_proc_has(b"B DDI1/DPLL");
+    mc_events(fd3, 1);
+    let pt = open(b"/sys/power/pm_test\0".as_ptr(), O_WRONLY);
+    if pt >= 0 { write(pt, b"devices".as_ptr() as *const c_void, 7); close(pt); }
+    let st = open(b"/sys/power/state\0".as_ptr(), O_WRONLY);
+    let slept = st >= 0 && write(st, b"freeze".as_ptr() as *const c_void, 6) == 6;
+    if st >= 0 { close(st); }
+    usleep(300_000);
+    let back = hs_proc_has(b"B DDI1/DPLL") && hs_proc_has(b"C off");
+    if !report(b"HP_SUSPEND_RESTORES_PIPE", plugged && lit && slept && back) { failures += 1; }
+    let mut o3 = Ab::new();
+    o3.off(0x101, 2).plane(32, 2, 0, 0, 0);
+    o3.go(fd3, MS);
+    close(fd3);
+    hp_drain(hp);
+    fake(1, 0);
+
+    // lane hpddp: a DP-to-HDMI dongle keeps HPD high and only reports the monitor behind it with
+    // a short pulse (SINK_COUNT 1 -> 0 -> 1): each change is a full detect + uevent, and a branch
+    // device with no sink reads disconnected.
+    hp_drain(hp);
+    let plug = fake(2, 1) && hp_wait(hp);
+    let up = hs_conn(fd, 0x102).0 == 1;
+    hp_drain(hp);
+    let gone = fake(2, 3) && hp_wait(hp);
+    let gone_ok = hs_conn(fd, 0x102).0 == 2;
+    hp_drain(hp);
+    let back = fake(2, 3) && hp_wait(hp);
+    let back_ok = hs_conn(fd, 0x102).0 == 1;
+    if !report(b"HP_DONGLE_SINK_COUNT", plug && up && gone && gone_ok && back && back_ok) { failures += 1; }
+    hp_drain(hp);
+    let ok = fake(2, 0) && hp_wait(hp);
+    if !report(b"HP_DONGLE_UNPLUG", ok && hs_conn(fd, 0x102).0 == 2) { failures += 1; }
+
     print_dec(b"drmsmoke: failed=", failures as u64);
     puts(b"--- drmsmoke done ---\n\0".as_ptr());
     failures
@@ -3293,6 +3408,27 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--hotplug-sim") {
         return hotplug_sim();
+    }
+
+    if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--fire") {
+        // `--fire`: queue one DRM `change` uevent with the root test ioctl 0x100B (no wait, no
+        // connector listing); the compositor under test reacts, this only fires it (hpdudevtest).
+        let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+        let ok = fd >= 0 && ioctl(fd, 0x100B as c_ulong, 0usize) == 0;
+        report(b"FIRE_HPD", ok);
+        return if ok { 0 } else { 1 };
+    }
+
+    if argc > 3 && arg_is(*argv.add(1) as *const u8, b"--hpd") {
+        // `--hpd DDI EV` (single digits): the root ioctl 0x100B with `ddi | ev << 8`. On real
+        // hardware ev 5 = force the HPD line off, 6 = force on, 7 = release, 8 = inject a pulse
+        // (laptop hotplug loop, lane hpdlaptop).
+        let d = *(*argv.add(2) as *const u8) as usize - b'0' as usize;
+        let e = *(*argv.add(3) as *const u8) as usize - b'0' as usize;
+        let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+        let ok = fd >= 0 && ioctl(fd, 0x100B as c_ulong, d | e << 8) == 0;
+        report(b"HPD_FORCE", ok);
+        return if ok { 0 } else { 1 };
     }
 
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--hotplug") {
@@ -5111,6 +5247,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     {
         let (f, sk) = maplife_cases(fd);
         failures += f; skips += sk;
+    }
+    // Lane drmsize: ioctl struct sizes differ from ours (Linux drm_ioctl()).
+    {
+        failures += sizetol_cases(fd);
     }
     if force_scatter {
         gp_in(fd, VIRTGPU_PARAM_LEANDROS_SCATTER, 4);

@@ -126,6 +126,8 @@ pub mod mm {
         pub fn iounmap(va: usize) -> bool { kmod_kapi::sys_common::iounmap(va, 0); true }
         pub fn vmap(pages: &[u64], mode: CacheMode) -> Option<usize> { kmod_kapi::plat::vmap(pages, code(mode)) }
         pub fn vunmap(va: usize) -> bool { unsafe { kmod_abi::plat::sys_plat::kapi_vunmap(va) }; true }
+        /// The kernel gates the actual free (kapi_page_free_pinned); nothing to park on this side.
+        pub fn free_frames(phys: usize, order: usize, f: fn(usize, usize)) { f(phys, order) }
         pub fn in_window(va: usize) -> bool { kmod_kapi::nv::kva_in_window(va) }
         pub fn stats() -> (usize, usize, usize) { let s = kmod_kapi::nv::kva_stats(); (s[0] as usize, s[1] as usize, s[2] as usize) }
     }

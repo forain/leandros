@@ -75,3 +75,21 @@ fn read_fault_slot_and_fallback() {
     let fs = ModFs::new("v5rf2", KSb { ops, sb: 0x5300 }, None).unwrap();
     assert_eq!(fs.read_fault(Ino(1), Fh(0), 0, core::ptr::null_mut(), 1, &cx).unwrap(), 7);
 }
+
+static FP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+extern "C" fn fpages(_sb: usize, ino: u64) { FP.store(ino, std::sync::atomic::Ordering::SeqCst); }
+
+#[test]
+fn flush_pages_slot_and_fallback() {
+    let mut t = table();
+    t.flush_pages = Some(fpages);
+    let ops = Box::leak(Box::new(t));
+    let fs = ModFs::new("v5fp", KSb { ops, sb: 0x5400 }, None).unwrap();
+    fs.flush_pages(Ino(77));
+    assert_eq!(FP.load(std::sync::atomic::Ordering::SeqCst), 77);
+    // an empty slot (older module) does nothing
+    let ops = Box::leak(Box::new(table()));
+    let fs = ModFs::new("v5fp2", KSb { ops, sb: 0x5500 }, None).unwrap();
+    fs.flush_pages(Ino(5));
+    assert_eq!(FP.load(std::sync::atomic::Ordering::SeqCst), 77);
+}

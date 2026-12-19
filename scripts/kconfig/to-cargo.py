@@ -18,7 +18,7 @@ sys.path.insert(0, HERE)
 import kconfiglib  # noqa: E402
 
 # Kconfig symbol (lowercase, dashed) -> modules/<dir> when the two differ.
-KMOD_NAME_MAP = {"kmod-hello": "hello", "usb-video-class": "uvc", "xfs-fs": "xfs", "fuse-fs": "fuse", "overlay-fs": "overlay", "usb-devio": "usbfs"}
+KMOD_NAME_MAP = {"kmod-hello": "hello", "usb-video-class": "uvc", "xfs-fs": "xfs", "fuse-fs": "fuse", "overlay-fs": "overlay", "usb-devio": "usbfs", "sensors-coretemp": "coretemp", "sensors-k10temp": "k10temp"}
 
 BOARD_FEATURES = {"BOARD_RPI5": "rpi5", "BOARD_RASPI4B": "raspi4b", "NVIDIA": "nvidia"}
 
@@ -81,8 +81,6 @@ def main():
             if "mod-" + name in declared:
                 feats.append("mod-" + name)  # =m: leave the built-in driver out of the kernel
             mod = KMOD_NAME_MAP.get(name, name)
-            if sym.name == "KVM" and not os.path.isfile(os.path.join(ROOT, "modules", mod, "Cargo.toml")):
-                continue  # KVM=m before modsplit2 K5: host substrate only (mod-kvm), no module to build yet
             if not os.path.isfile(os.path.join(ROOT, "modules", mod, "Cargo.toml")):
                 sys.exit("to-cargo.py: CONFIG_%s=m but there is no module crate modules/%s/Cargo.toml"
                          % (sym.name, mod))

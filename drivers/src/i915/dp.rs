@@ -83,11 +83,13 @@ pub struct HwIo<'a> {
     pub port: u32,
     pub enhanced: bool,
     pub table: &'static [Entry; 9],
+    /// Sink possibly gone (teardown): one AUX timeout or two DEFERs end a transaction (about 5 ms at most).
+    pub quick: bool,
 }
 
 impl<'a> HwIo<'a> {
     pub fn new(h: &'a dyn DispHw, req: &HdmiReq, cfg: &DpCfg, enhanced: bool) -> Self {
-        HwIo { h, ch: cfg.ch, port: req.port, enhanced, table: dp_table(cfg.devid) }
+        HwIo { h, ch: cfg.ch, port: req.port, enhanced, table: dp_table(cfg.devid), quick: false }
     }
     fn tp(&self) -> u32 { DP_TP_CTL + 0x100 * self.port }
     fn buf(&self) -> u32 { DDI_BUF_CTL + 0x100 * self.port }
@@ -104,7 +106,8 @@ impl<'a> HwIo<'a> {
         tx[4..4 + data.len()].copy_from_slice(data);
         let n = 4 + data.len();
         let mut timeouts = 0;
-        for _ in 0..8 {
+        let (tries, max_to) = if self.quick { (2, 0) } else { (8, 2) };
+        for _ in 0..tries {
             let mut rx = [0u8; 20];
             match self.h.aux(self.ch, &tx[..n], &mut rx) {
                 Ok(k) => match (rx[0] >> 4) & 3 {
@@ -112,7 +115,7 @@ impl<'a> HwIo<'a> {
                     1 => return Err(DpErr::Nack),
                     _ => self.h.udelay(500),
                 },
-                Err(_) => { timeouts += 1; if timeouts > 2 { return Err(DpErr::Aux); } self.h.udelay(400); }
+                Err(_) => { timeouts += 1; if timeouts > max_to { return Err(DpErr::Aux); } self.h.udelay(400); }
             }
         }
         Err(DpErr::Aux)
@@ -157,7 +160,7 @@ impl<'a> PhyIo for HwIo<'a> {
 
 /// DPCD 0x000..0x00F.
 pub fn read_caps(h: &dyn DispHw, ch: u8, req_port: u32) -> Result<DpCaps, DpErr> {
-    let io = HwIo { h, ch, port: req_port, enhanced: false, table: &buf_trans::SKL_DP };
+    let io = HwIo { h, ch, port: req_port, enhanced: false, table: &buf_trans::SKL_DP, quick: false };
     let mut b = [0u8; 16];
     io.read(DPCD_REV, &mut b)?;
     Ok(DpCaps::parse(&b))
@@ -249,8 +252,10 @@ fn io_of<'a>(p: &HdmiPort, h: &'a dyn DispHw) -> HwIo<'a> {
 /// Sink to D3 (best effort), once.
 pub(super) fn sink_off(p: &mut HdmiPort, h: &dyn DispHw) {
     if !p.dp.as_ref().map_or(false, |d| d.powered) { return; }
-    let io = io_of(p, h);
-    if set_power(&io, false).is_err() { h.log("extpipe: DP: SET_POWER D3 failed"); }
+    // The sink may be gone (unplug): one bounded try, failure ignored (Linux does not wait on a dead sink either).
+    let mut io = io_of(p, h);
+    io.quick = true;
+    if io.write(DPCD_SET_POWER, &[2]).is_err() { h.log("extpipe: DP: SET_POWER D3 failed (sink gone?)"); }
     if let Some(d) = p.dp.as_mut() { d.powered = false; }
 }
 

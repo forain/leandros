@@ -322,6 +322,9 @@ pub unsafe fn parse(dtb_phys: usize) -> BootInfo {
                     b"leandros,kexec-prevlog" if in_chosen && data_len >= 16 => {
                         super::set_kexec_prevlog(be64(data_ptr), be64(data_ptr.add(8)));
                     }
+                    b"leandros,dmi" if in_chosen && data_len > 0 => {
+                        crate::dmi::set_carried(core::slice::from_raw_parts(data_ptr, data_len));
+                    }
                     b"leandros,fw-ram" if in_chosen && data_len >= 16 => {
                         let mut o = 0;
                         while o + 16 <= data_len {

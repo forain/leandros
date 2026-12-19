@@ -721,6 +721,14 @@ const VIRTGPU_PARAM_LEANDROS_HOSTVIS_LAST_OFF: u64 = 0x1000_000D;
 static HOSTVIS_LAST_WIN_OFF: AtomicU64 = AtomicU64::new(0);
 /// EXECBUFFER submissions that waited on an in-fence (syncobj or FENCE_FD_IN).
 pub static EXEC_IN_FENCE_WAITS: AtomicU64 = AtomicU64::new(0);
+/// GETRESOURCES / GETCONNECTOR calls served (`conn_stats:` in /proc/drm/fence_stats): a compositor re-reading
+/// its connectors after a hotplug uevent shows as a burst (hpdudevtest).
+pub static GETRES_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static GETCONN_CALLS: AtomicU64 = AtomicU64::new(0);
+pub fn conn_stats_text(s: &mut alloc::string::String) {
+    use ::core::fmt::Write;
+    let _ = writeln!(s, "conn_stats: getres {} getconn {}", GETRES_CALLS.load(Ordering::Relaxed), GETCONN_CALLS.load(Ordering::Relaxed));
+}
 
 /// Buffer-sharing churn counters (lane epattr), backend-generic: counted on
 /// the way out of the DRM ioctl dispatch whichever handler served the call.
@@ -6952,6 +6960,9 @@ fn master_release(open_id: u32) -> bool {
     any
 }
 
+/// True while any open holds DRM master on any VT.
+pub fn any_master() -> bool { MASTER_BY_VT.iter().any(|s| s.load(Ordering::SeqCst) != 0) }
+
 /// Diagnostic klog line for master hand-over (lane lapgreet). dmesg only;
 /// rate-limited to 8 lines per boot so a spinning client cannot flood it.
 fn master_trace(msg: alloc::string::String) {
@@ -7197,10 +7208,10 @@ impl DrmDeviceInterface {
 
             // ── Standard Linux DRM IOCTLs (already wired) ──
             DRM_IOCTL_VERSION => self.std_handle_version(arg),
-            DRM_IOCTL_MODE_GETRESOURCES => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_get_resources(&mut g, arg) },
+            DRM_IOCTL_MODE_GETRESOURCES => { GETRES_CALLS.fetch_add(1, Ordering::Relaxed); let d = get_drm_device(); let mut g = d.lock(); self.std_handle_get_resources(&mut g, arg) },
             // No DRM device lock: the handler reads no device state and writes up to
             // 17 modes into user memory, which may demand-fault (82d0cc3).
-            DRM_IOCTL_MODE_GETCONNECTOR => self.std_handle_get_connector(arg),
+            DRM_IOCTL_MODE_GETCONNECTOR => { GETCONN_CALLS.fetch_add(1, Ordering::Relaxed); self.std_handle_get_connector(arg) },
             DRM_IOCTL_MODE_GETENCODER => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_get_encoder(&mut g, arg) },
             DRM_IOCTL_MODE_GETCRTC => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_get_crtc(&mut g, arg) },
             DRM_IOCTL_MODE_CREATE_DUMB => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_create_dumb(&mut g, arg, open_id) },
@@ -7456,6 +7467,7 @@ impl DrmDeviceInterface {
         if crate::framebuffer::scanout_owner() == 0 && crate::gpu_kms::extra_crtcs() > 0
             && (open_id == 0 || EXT_OWNER.load(Ordering::Relaxed) == open_id) {
             ext_extras_off();
+            crate::i915::lastclose();
         }
     }
 

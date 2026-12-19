@@ -478,7 +478,7 @@ def main():
         "waittest", "sigchldtest", "sigtest2", "jobtest", "exectest", "scmtest", "epolltest", "wakepolltest", "kvmtest", "hevcstatelesstest", "smpwaketest", "idletest", "drmsmoke", "v3dmmutest", "v3dbocnt", "gpuqtest", "evtest2", "uinputtest", "evsplit", "vttest", "venustest", "i915test", "amdfaketest",
         "mount", "umount", "fstab", "lsblk", "lspci", "lsusb", "ping", "xattr",
         "meminfo", "dbusprobe", "uptrtest", "strtest", "loadkmap", "privtest", "memcpybench-musl", "sysbench", "ec2bench", "tcpresv", "tcpstream", "loshardtest", "nettest", "ip6test", "netlinktest", "nfttest", "udpselftest", "udptest", "pollnarrow", "wakelat", "listentag", "vfstag", "nettag2", "kparks", "klogpersist", "wdtd", "wdttest", "netcheck", "ec2init", "fsbench", "pcachetest",
-        "sndtest", "syscalltest", "uaccesstest", "camtest", "vdectest", "proctest", "proctest-cold.bin", "elfbsstest", "blkpgtest", "xfsrotest", "fsmodhold", "fusemini", "walktest", "blkzctest", "execdev", "chroottest", "nstest", "leakns", "procdirfdtest", "tuntest", "brtest", "cgtest", "ovltest", "ovlmknodtest", "idmaptest", "inotifytest", "captest", "devmemtest", "cdevtest", "usbfstest", "droptest", "mnttest", "seccomptest", "bpftest", "preadtest", "nvmebench", "kexectest", "memfdtest", "memfdbench", "conmontest", "exitracetest", "exitwrap", "kexec", "kmodctl", "kmodctltest", "suspendtest", "serrx", "netctl", "netctltest", "ps", "pstest", "btd", "btctl", "bttest", "bthid", "fusetest", "memfstest", "w", "users", "lastlog", "utmptest",
+        "sndtest", "syscalltest", "uaccesstest", "camtest", "vdectest", "proctest", "proctest-cold.bin", "elfbsstest", "blkpgtest", "xfsrotest", "fsmodhold", "fusemini", "walktest", "blkzctest", "execdev", "chroottest", "nstest", "leakns", "procdirfdtest", "tuntest", "brtest", "cgtest", "ovltest", "ovlmknodtest", "idmaptest", "inotifytest", "captest", "devmemtest", "i2ctest", "i801test", "cdevtest", "usbfstest", "droptest", "mnttest", "seccomptest", "bpftest", "preadtest", "nvmebench", "kexectest", "memfdtest", "memfdbench", "conmontest", "exitracetest", "exitwrap", "kexec", "kmodctl", "kmodctltest", "suspendtest", "serrx", "netctl", "netctltest", "ps", "pstest", "btd", "btctl", "bttest", "bthid", "fusetest", "memfstest", "w", "users", "lastlog", "utmptest", "uevtest",
     ]
     for b in bins:
         p = os.path.join(userland_dir, b)
@@ -490,6 +490,17 @@ def main():
     if os.path.exists(p):
         for name in ("poweroff", "reboot", "halt", "systemctl"):
             bin_files.append((name, p, 0o100755))
+
+    # kmod: modprobe/rmmod/insmod/lsmod/modinfo/depmod are one multi-call binary dispatching on argv[0]
+    # (userland/kmodtools); hardlinked into /bin and, for scripts that call /usr/sbin/modprobe, /usr/sbin.
+    p = os.path.join(userland_dir, "kmod")
+    _kmod_names = ("kmod", "modprobe", "rmmod", "insmod", "lsmod", "modinfo", "depmod")
+    if os.path.exists(p):
+        for name in _kmod_names:
+            bin_files.append((name, p, 0o100755))
+        _kmod_host = p
+    else:
+        _kmod_host = None
 
     # exectest's `#!` fixtures. The modes are the test: exectest-noexec.sh must
     # have no execute bit (EACCES), everything else is 0755 so the kernel's
@@ -661,6 +672,9 @@ def main():
         b"leandro:x:1000:1000:leandro:/home/leandro:/bin/brush\n"
         b"sshd:x:22:22:sshd privsep:/var/empty:/sbin/nologin\n"
         b"nobody:x:65534:65534:nobody:/:/bin/false\n"
+        # The system bus (dbus-daemon drops to this user; the launch helper is root:messagebus). Alpine's dbus
+        # pre-install would create it with adduser; mkfs does not run maintainer scripts.
+        b"messagebus:x:106:106:messagebus:/dev/null:/sbin/nologin\n"
     )
     etc_files.append(("passwd", passwd_bytes, 0o100644))
     # Subordinate id ranges for containers, read by newuidmap/newgidmap
@@ -713,6 +727,7 @@ def main():
         b"leandro:x:1000:\n"
         b"nobody:x:65534:\n"
         b"nogroup:x:65533:\n"
+        b"messagebus:x:106:\n"
     ), 0o100644))
 
     # /etc/shadow — /bin/login's only source of password hashes. Salts are
@@ -728,6 +743,7 @@ def main():
         # useradd/pwconv: PAM's unix_chkpwd says "no such user" for an account without one.
         "cosmic-greeter:!:20000:0:99999:7:::\n"
         "nobody:!:20000:0:99999:7:::\n"
+        "messagebus:!:20000:0:99999:7:::\n"
     )
     etc_files.append(("shadow", shadow_lines.encode('ascii'), 0o100600))
 
@@ -1620,6 +1636,7 @@ def main():
                                       # defaults it ships live in /usr/lib/pam.d (base-auth,
                                       # login, other ...), these override/extend them.
                                       ("/etc/pam.d",  "greetd",      "pam.d-greetd"),
+                                      ("/etc/pam.d",  "leandros-fprint", "../../pam-rundir/data/leandros-fprint"),
                                       ("/etc/pam.d",  "sudo",        "../../pam-rundir/data/sudo"),
                                       ("/etc/pam.d",  "sudo-i",      "../../pam-rundir/data/sudo-i"),
                                       ("/etc/pam.d",  "su",          "../../pam-rundir/data/su"),
@@ -1770,6 +1787,11 @@ def main():
     if os.path.exists(p):
         bin_files.append(("mmapfixrace", p, 0o100755))
 
+    # tlbreuse: use-after-unmap / TLB shootdown reuse test (lane tlbreuse).
+    p = f"userland/tlbreuse/target/{_musl_triple}/release/tlbreuse"
+    if os.path.exists(p):
+        bin_files.append(("tlbreuse", p, 0o100755))
+
     # futextest: futex keying, robust lists, PI hand-off (lane futex).
     p = f"userland/futextest/target/{_musl_triple}/release/futextest"
     if os.path.exists(p):
@@ -1791,6 +1813,11 @@ def main():
     p = f"userland/taskmaxtest/target/{_musl_triple}/release/taskmaxtest"
     if os.path.exists(p):
         bin_files.append(("taskmaxtest", p, 0o100755))
+
+    # pidwraptest: kernel.pid_max wrap, pid/pgid/sid reuse safety, EAGAIN when full, set_tid.
+    p = f"userland/pidwraptest/target/{_musl_triple}/release/pidwraptest"
+    if os.path.exists(p):
+        bin_files.append(("pidwraptest", p, 0o100755))
 
     # oomtest: memory exhaustion (fork bomb, mmap hog, thread bomb) must not panic the kernel.
     p = f"userland/oomtest/target/{_musl_triple}/release/oomtest"
@@ -1876,6 +1903,26 @@ def main():
                 else:
                     m4_share_files.append(("/etc/service/" + _svc, _fn, os.path.join(_sd, _fn)))
 
+    # System bus (lane fp-bus, ports/dbus/system-pkg): activation services + policy for the self-test names and the
+    # leandros-sysbus PolicyKit1 facade, and the guest self-test script (runtests suite `sysbus`).
+    _sb_root = "ports/dbus/system-pkg"
+    if os.path.isdir(_sb_root):
+        for _sub, _dest in (("system-services", "/usr/share/dbus-1/system-services"), ("system.d", "/usr/share/dbus-1/system.d")):
+            m4_share_dirs.update(("/usr/share/dbus-1", _dest))
+            for _fn in sorted(os.listdir(os.path.join(_sb_root, _sub))):
+                m4_share_files.append((_dest, _fn, os.path.join(_sb_root, _sub, _fn)))
+        # Test-only fixtures (Probe services, the "leandro" test policy, the self-test script): inert files outside
+        # every dbus search path. The `sysbus` test (root) copies them into the dbus dirs, reloads the bus, and
+        # removes them again afterwards.
+        _sbt = os.path.join(_sb_root, "test")
+        if os.path.isdir(_sbt):
+            _td = "/usr/share/leandros-tests/sysbus"
+            m4_share_dirs.update(("/usr/share/leandros-tests", _td, _td + "/system-services", _td + "/system.d"))
+            for _sub in ("system-services", "system.d"):
+                for _fn in sorted(os.listdir(os.path.join(_sbt, _sub))):
+                    m4_share_files.append((_td + "/" + _sub, _fn, os.path.join(_sbt, _sub, _fn)))
+            m5_exec_files.append((_td, "systembus-test", os.path.join(_sbt, "systembus-test")))
+
     # espctl: the EFI system partition from the running system (userland/
     # espctl): kernel slots in limine.conf for remote kernel updates, and the
     # once-per-boot hook init runs (one-shot trial kernels, key import).
@@ -1894,6 +1941,10 @@ def main():
     if not os.path.exists(p):
         sys.exit(f"mkfs: {p} missing; build it (userland/shadowfix/build.sh {arch}); "
                  "an image without shadowfix locks older roots out of PAM")
+    if _kmod_host:
+        m4_share_dirs.add("/usr/sbin")
+        for _n in _kmod_names[1:]:
+            m5_exec_files.append(("/usr/sbin", _n, _kmod_host))
     m4_share_dirs.add("/usr/sbin")
     m5_exec_files.append(("/usr/sbin", "shadowfix", p))
 
@@ -2817,6 +2868,16 @@ def main():
             if e["path"] == "/usr/share/dbus-1/services/org.a11y.Bus.service" and e["kind"] == "file":
                 e["host"] = _a11y
                 e["size"] = os.path.getsize(_a11y)
+    # Alpine's dbus package (the system bus, lane fp-bus) also ships a dbus-run-session and a session.conf; the
+    # session bus is busd's (ports/dbus/session-pkg, staged by ports/busd/build.sh), so ours must be the only ones.
+    # (Not dropped: the apk-shadow step above would then keep the staged copy out of the image; the package keeps
+    # owning the path and the file's bytes are ours, like org.a11y.Bus.service below.)
+    _sp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "dbus", "session-pkg")
+    for e in _ap_entries:
+        for _p, _f in (("/usr/bin/dbus-run-session", "dbus-run-session"), ("/usr/share/dbus-1/session.conf", "session.conf")):
+            if e["path"] == _p and e["kind"] == "file" and os.path.isfile(os.path.join(_sp, _f)):
+                e["host"] = os.path.join(_sp, _f)
+                e["size"] = os.path.getsize(e["host"])
     # Alpine gives newuidmap/newgidmap file capabilities (security.capability xattr), which the image does not
     # carry; setuid root is the equivalent until file caps exist (see podtrace-findings).
     for e in _ap_entries:
@@ -3106,6 +3167,12 @@ def main():
     GID_NETDEV = 108
     dir_owner[_path_to_ino["/etc/leandros/network"]] = (0o040770, 0, GID_NETDEV)
     m4_tree_files_by_ino = {}
+    # The system bus's setuid launch helper is root:messagebus 04750 in Alpine's package (only the bus user, after
+    # dropping privileges, may run it). alpine_files carries no owner, so it is packed here with its group.
+    for _e in [e for e in alpine_files if e[:2] == ("/usr/libexec", "dbus-daemon-launch-helper")]:
+        alpine_files.remove(_e)
+        m4_tree_files_by_ino.setdefault(_path_to_ino["/usr/libexec"], []).append(
+            (_e[1], _e[2], 0o104750, (0, 106)))
     for _slot in ("profiles.a", "profiles.b"):
         m4_tree_files_by_ino.setdefault(_path_to_ino["/etc/leandros/network"], []).append(
             (_slot, b"", 0o100660, (0, GID_NETDEV)))

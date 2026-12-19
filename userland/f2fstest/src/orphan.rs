@@ -191,3 +191,78 @@ pub unsafe fn fsyncdur_verify(dir: &[u8]) -> i32 {
     out(b"fsyncdur verify: PASS\n");
     0
 }
+
+#[cfg(target_arch = "aarch64")]
+const SYS_FALLOCATE: usize = 47;
+#[cfg(target_arch = "x86_64")]
+const SYS_FALLOCATE: usize = 285;
+
+const FA_BLOCKS: usize = 256;
+const FA_WRITTEN: usize = 7;
+
+/// `f2fstest fallocdur_write DIR` (lane f2fsrange): fallocate 1 MiB (a reservation: NEW_ADDR slots, no
+/// device blocks), write one block into it, fsync. statfs f_bfree must have dropped by the whole range
+/// right after the fallocate. Prints SYNCED and sleeps; the host test powers the machine off and
+/// `fallocdur_verify` checks the result after the next mount.
+pub unsafe fn fallocdur_write(dir: &[u8]) -> i32 {
+    let mut db = [0u8; 256];
+    let mut pb = [0u8; 256];
+    for (i, &c) in dir.iter().enumerate().take(200) { db[i] = c; }
+    let p = path(&mut pb, dir, b"fa", None);
+    let base = match crate::statfs_bfree(db.as_ptr()) { Some(v) => v, None => { out(b"FAIL fallocdur statfs\n"); return 1; } };
+    let fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if fd < 0 { out(b"FAIL fallocdur open\n"); return 1; }
+    if leandros_libc::syscall::syscall4(SYS_FALLOCATE, fd as usize, 0, 0, FA_BLOCKS * 4096) != 0 { out(b"FAIL fallocdur fallocate\n"); return 1; }
+    let after = crate::statfs_bfree(db.as_ptr()).unwrap_or(0);
+    out(b"fallocdur base="); out_dec(base); out(b" after="); out_dec(after); out(b"\n");
+    if after + (FA_BLOCKS as u64 - 2) > base { out(b"FAIL fallocdur bfree did not drop at fallocate\n"); return 1; }
+    let mut buf = [0u8; 4096];
+    for b in buf.iter_mut() { *b = pat(FA_WRITTEN); }
+    if pwrite_all(fd, &buf, FA_WRITTEN * 4096) != 4096 { out(b"FAIL fallocdur write\n"); return 1; }
+    let w = crate::statfs_bfree(db.as_ptr()).unwrap_or(0);
+    // The write consumed one reservation: free space stays (a node block may move it by one).
+    if w + 2 < after || w > after + 2 { out(b"FAIL fallocdur bfree moved at write\n"); return 1; }
+    if leandros_libc::syscall::syscall1(SYS_FSYNC, fd as usize) != 0 { out(b"FAIL fallocdur fsync\n"); return 1; }
+    out(b"SYNCED\n");
+    let ts = [60i64, 0i64];
+    loop { leandros_libc::syscall::syscall2(SYS_NANOSLEEP, ts.as_ptr() as usize, 0); }
+}
+
+unsafe fn pwrite_all(fd: i32, buf: &[u8], off: usize) -> isize {
+    #[cfg(target_arch = "aarch64")]
+    const SYS_PWRITE: usize = 68;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_PWRITE: usize = 18;
+    leandros_libc::syscall::syscall4(SYS_PWRITE, fd as usize, buf.as_ptr() as usize, buf.len(), off)
+}
+
+/// `f2fstest fallocdur_verify DIR`: after the power cut the file is 1 MiB, block 7 holds its pattern,
+/// every other block reads zero, a write into a reserved block works, and removing the file gives the
+/// remaining reservation back to statfs (the count survived the crash).
+pub unsafe fn fallocdur_verify(dir: &[u8]) -> i32 {
+    let mut db = [0u8; 256];
+    let mut pb = [0u8; 256];
+    for (i, &c) in dir.iter().enumerate().take(200) { db[i] = c; }
+    let p = path(&mut pb, dir, b"fa", None);
+    let fd = open(p, O_RDWR, 0);
+    if fd < 0 { out(b"FAIL fallocdur verify: file lost\n"); return 1; }
+    let end = lseek(fd, 0, 2);
+    if end != (FA_BLOCKS * 4096) as _ { out(b"FAIL fallocdur verify: size "); out_dec(end as u64); out(b"\n"); return 1; }
+    lseek(fd, 0, 0);
+    let mut buf = [0u8; 4096];
+    for i in 0..FA_BLOCKS {
+        if read(fd, buf.as_mut_ptr(), 4096) != 4096 { out(b"FAIL fallocdur verify: short file at block "); out_dec(i as u64); out(b"\n"); return 1; }
+        let want = if i == FA_WRITTEN { pat(i) } else { 0 };
+        if buf.iter().any(|&b| b != want) { out(b"FAIL fallocdur verify: bad data at block "); out_dec(i as u64); out(b"\n"); return 1; }
+    }
+    for b in buf.iter_mut() { *b = 0xc3; }
+    if pwrite_all(fd, &buf, 100 * 4096) != 4096 { out(b"FAIL fallocdur verify: write into reservation\n"); return 1; }
+    close(fd);
+    let before = crate::statfs_bfree(db.as_ptr()).unwrap_or(0);
+    if unlink(p) != 0 { out(b"FAIL fallocdur verify: unlink\n"); return 1; }
+    let after = crate::statfs_bfree(db.as_ptr()).unwrap_or(0);
+    out(b"fallocdur verify: before="); out_dec(before); out(b" after="); out_dec(after); out(b"\n");
+    if after < before + (FA_BLOCKS as u64 - 8) { out(b"FAIL fallocdur verify: reservation not refunded\n"); return 1; }
+    out(b"fallocdur verify: PASS\n");
+    0
+}

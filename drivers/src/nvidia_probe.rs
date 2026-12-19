@@ -66,7 +66,7 @@ pub fn cmdline_known() -> bool {
 }
 static CMDLINE_SET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-fn cmdline() -> &'static str {
+pub fn cmdline() -> &'static str {
     unsafe {
         let buf = &*core::ptr::addr_of!(CMDLINE);
         core::str::from_utf8(&buf[..CMDLINE_LEN]).unwrap_or("")

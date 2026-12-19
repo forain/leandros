@@ -1,0 +1,62 @@
+#!/bin/sh
+# System D-Bus self-test (lane fp-bus; runtests suite `sysbus`). Run as root in the guest:
+#   /bin/sh /usr/share/leandros-tests/sysbus/systembus-test
+# The runit-supervised dbus-daemon is up, dbus-send round-trips on it as root and as a normal user, a service is
+# activated as a NON-ROOT user by the setuid launch helper, and the bus policy refuses what it must.
+# One "sysbus: <check>: PASS|FAIL" line per check; "SYSBUS_TEST pass=N fail=M" last.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+P=0; F=0; O=/tmp/sysbus-test.out
+t() { n=$1; shift; if eval "$@" >$O 2>&1; then echo "sysbus: $n: PASS"; P=$((P+1)); else echo "sysbus: $n: FAIL"; head -4 $O | cut -c1-200; F=$((F+1)); fi; }
+DS="dbus-send --system --print-reply"
+as() { u=$1; shift; /bin/sudo -u "$u" "$@"; }
+# real uid of a pid, from /proc/<pid>/status (no awk in the image)
+uid_of() { while read -r k v _; do [ "$k" = "Uid:" ] && { echo "$v"; return; }; done < /proc/$1/status; }
+
+# wait for the supervised daemon (runsvdir starts it at boot)
+i=0; while [ $i -lt 30 ] && ! { [ -S /run/dbus/system_bus_socket ] && $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId >/dev/null 2>&1; }; do sleep 1; i=$((i+1)); done
+# install the test fixtures (inert in /usr/share/leandros-tests) into the dbus dirs and reload; removed again at the end
+T=/usr/share/leandros-tests/sysbus; SB=/usr/share/dbus-1
+cleanup() { for f in $(ls $T/system-services); do rm -f $SB/system-services/$f; done; for f in $(ls $T/system.d); do rm -f $SB/system.d/$f; done
+  $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1; }
+trap cleanup EXIT
+cp $T/system-services/* $SB/system-services/ && cp $T/system.d/* $SB/system.d/
+$DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1
+t daemon_supervised 'sv status /etc/service/dbus | grep -q "^run:"'
+t socket_exists 'test -S /run/dbus/system_bus_socket'
+pid=$(cat /etc/service/dbus/supervise/pid 2>/dev/null)
+t daemon_drops_privileges 'test -n "$pid" && test "$(uid_of $pid)" = "$(id -u messagebus)" && test "$(id -u messagebus)" != 0'
+t roundtrip_root '$DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId | grep -q "string \""'
+t roundtrip_listnames 'as root true; $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames | grep -q "org.freedesktop.DBus"'
+t roundtrip_user 'as leandro $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames | grep -q "org.freedesktop.DBus"'
+t activatable_listed '$DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListActivatableNames | grep -q "org.leandros.SysbusProbe"'
+
+# activation as a non-root user: leandro is allowed to call the probe, the daemon starts it as User=nobody
+t activate_as_nonroot 'as leandro $DS --dest=org.leandros.SysbusProbe / org.freedesktop.DBus.Peer.Ping'
+t activated_owner_is_nobody '$DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetConnectionUnixUser string:org.leandros.SysbusProbe | grep -q "uint32 $(id -u nobody)"'
+t activated_owner_not_root '! $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetConnectionUnixUser string:org.leandros.SysbusProbe | grep -q "uint32 0$"'
+
+# policy denials
+t greeter_call_denied 'as cosmic-greeter $DS --dest=org.leandros.SysbusProbe / org.freedesktop.DBus.Peer.Ping 2>&1 | grep -q AccessDenied'
+t user_cannot_own_name 'as leandro env DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket /bin/dbusprobe --serve org.freedesktop.PolicyKit1 2>&1 | grep -q AccessDenied'
+t user_cannot_steal_probe_name 'as leandro env DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket /bin/dbusprobe --serve org.leandros.SysbusProbe 2>&1 | grep -q "reply=ERR:.*AccessDenied"'
+t root_service_refuses_user_call 'as leandro $DS --dest=org.leandros.SysbusRootProbe / org.freedesktop.DBus.Peer.Ping 2>&1 | grep -q AccessDenied'
+t root_service_not_started_by_denied_call '! $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.NameHasOwner string:org.leandros.SysbusRootProbe | grep -q "boolean true"'
+t activate_root_service_as_root '$DS --dest=org.leandros.SysbusRootProbe / org.freedesktop.DBus.Peer.Ping && $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetConnectionUnixUser string:org.leandros.SysbusRootProbe | grep -q "uint32 0"'
+t helper_refuses_user 'as leandro /usr/libexec/dbus-daemon-launch-helper org.leandros.SysbusProbe; test $? -ne 0'
+t helper_setuid_root 'test -u /usr/libexec/dbus-daemon-launch-helper && test "$(stat -c %u /usr/libexec/dbus-daemon-launch-helper)" = 0'
+t update_activation_env_denied 'as leandro $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.UpdateActivationEnvironment dict:string:string:X,y 2>&1 | grep -q AccessDenied'
+
+# the PolicyKit1 facade is activated on the system bus as root (fprintd's CheckAuthorization target)
+t polkit_activated_as_root 'as leandro $DS --dest=org.freedesktop.PolicyKit1 /org/freedesktop/PolicyKit1/Authority org.freedesktop.DBus.Properties.Get string:org.freedesktop.PolicyKit1.Authority string:BackendName | grep -q leandros-sysbus && $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetConnectionUnixUser string:org.freedesktop.PolicyKit1 | grep -q "uint32 0"'
+
+# bus daemon survives a crash of itself: runit restarts it and the bus answers again
+old=$(cat /etc/service/dbus/supervise/pid 2>/dev/null); kill -9 $old 2>/dev/null; i=0
+while [ $i -lt 15 ]; do sleep 1; i=$((i+1)); new=$(cat /etc/service/dbus/supervise/pid 2>/dev/null); [ -n "$new" ] && [ "$new" != "$old" ] && $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId >/dev/null 2>&1 && break; done
+t restart_after_kill 'test -n "$new" && test "$new" != "$old" && $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId | grep -q "string \""'
+
+rm -f $O
+cleanup; trap - EXIT
+t fixtures_removed '! test -e $SB/system.d/org.leandros.SysbusProbe.conf && ! test -e $SB/system-services/org.leandros.SysbusProbe.service'
+t probe_not_activatable_after '! $DS --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListActivatableNames | grep -q "org.leandros.SysbusProbe"'
+echo "SYSBUS_TEST pass=$P fail=$F"
+test $F = 0

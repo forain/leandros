@@ -28,7 +28,7 @@ drivers/iwlwifi-tests/src/teardown_tests.rs has 5 tests. They failed 4/5 on the 
 (red commit a5035773) and pass 162/162 with the fix.
 
 ## Laptop trial (twcrash-f91f1186 = main 2f3cd221 + lane, slot 0d0c5e8be1dd)
-- 10 soft switches (5 AP2 74:83:c2:ba:21:df -> ctl 84:78:48:d8:7e:79, 5 back), dwell 15 s each,
+- 10 soft switches (5 AP2 02:00:00:00:10:15 -> ctl 02:00:00:00:10:12, 5 back), dwell 15 s each,
   then a reconnect with no BSSID set.
 - Results: 0 firmware restarts, 0 SW_ERR, 12x "session protection already ended; not removed",
   and 12x "left the BSS without a firmware restart" (9-13 ms each).

@@ -164,6 +164,14 @@ Before (3), an unresolvable kernel fault on a user address killed the task with 
 - **Shrinker registry** (`mm::shrink`): `register`/`unregister`, `shrink_all(level, reason, want)`, levels 0 names, 1 page cache, 2 filesystem metadata, 3 block layer; `drop_caches` is `shrink_all`, synchronous. Counters in `/proc/leandros_shrink`, a minimal `/proc/vmstat`. See [../servers/fscore.md](../servers/fscore.md#shrinkers-and-drop_caches).
 - **Early boot stack.** The boot CPU's early stack is 256 KiB with a boot-time high-water check (it was 64 KiB and overflowed into the saved command line, so `/proc/cmdline` once showed kernel pointers).
 
+### Page references, fault-around and limits (December 2026)
+
+- **Per-frame reference counts.** A dense atomic counter per 4 KiB RAM frame (about 0.1% of RAM, allocated at boot in 4 MiB chunks) replaces the old reference map; it is on by default and `mm.prefarr=0` restores the map. Frees are checked in release builds too, so a bad free is reported instead of corrupting a neighbour. Measurements: [mmapfault](../development/perf/mmapfault.md).
+- **Fault-around.** Each VMA carries its own fault-around state. `madvise` `MADV_RANDOM` turns the window off, `MADV_SEQUENTIAL` widens it, `MADV_NORMAL` resets it, and the hint survives a VMA split. `mm.fawin=<pages>` and `mm.faalign=0|1` set the window and its alignment; `mm.faadapt=1` enables adaptive growth (off by default).
+- **Fallible growth.** Growing the VMA table returns `ENOMEM` without leaving partial state (splits reserve first), `vm.max_map_count` is 65530, and `fork` fails with `ENOMEM` instead of panicking.
+- **Reserve.** User-driven page-cache, tmpfs, memfd and shmem fills stop at the emergency reserve: tmpfs answers `ENOSPC`, other fills `ENOMEM`.
+- **aarch64 copies.** `__uaccess_copy` moves 64-byte `ldp`/`stp` blocks and reports the exact fault count on a fault.
+
 ## Design decisions
 
 ### W^X is enforced, at both entry points

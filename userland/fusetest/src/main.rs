@@ -12,6 +12,7 @@ use leandros_libc::syscall::{syscall1, syscall2, syscall4};
 mod phase4;
 mod phase5;
 mod phase6;
+mod phase7;
 
 #[cfg(target_arch = "aarch64")] const SYS_NEWFSTATAT: usize = 79;
 #[cfg(target_arch = "x86_64")]  const SYS_NEWFSTATAT: usize = 262;
@@ -300,6 +301,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     phase5::phase5();
     phase5::phase5_dio_mmap();
     phase6::phase6();
+    phase7::phase7();
     if unsafe { FAILS } != 0 { 1 } else { 0 }
 }
 
@@ -340,6 +342,13 @@ struct Ctr { lk_a: u32, lk_b: u32, lk_plus1: u32, lk_missing: u32, lk_enoent: u3
 static mut C: Ctr = Ctr { lk_a: 0, lk_b: 0, lk_plus1: 0, lk_missing: 0, lk_enoent: 0, gattr: 0, rdplus: 0, rd: 0,
                           fsum: 0, bforget: 0, lsum: 0, a_uid: 0, a_gid: 0, a_pid: 0, etype: 0, egen: 0, release: 0 };
 static mut LN: [u32; 32] = [0; 32];
+// READDIRPLUS-vs-unlink race: victims vic0..vic7 (node ids 40+i, outside the forget-balance table). `hold` parks the next
+// READDIRPLUS of the root (its reply is built now, with every victim still listed) until an UNLINK arrives, so the unlink
+// completes while the listing request is in flight and the stale reply follows it.
+const VICN: [&[u8]; 8] = [b"vic0", b"vic1", b"vic2", b"vic3", b"vic4", b"vic5", b"vic6", b"vic7"];
+static mut VICON: bool = false; static mut GONE: u32 = 0; static mut HOLD: bool = false;
+static mut PEND: [u8; 8192] = [0; 8192]; static mut PEND_LEN: usize = 0; static mut PEND_UNIQ: u64 = 0;
+
 static mut FN: [u32; 32] = [0; 32];
 
 fn put_attr(b: &mut [u8], node: u64, mode: u32, size: u64) {
@@ -428,6 +437,9 @@ unsafe fn daemon2(fd: i32) -> ! {
                 else if nm == b"plus2" { put_entry(e, N_PLUS2, 1000, 1000, 0o100644); blen = 128; }
                 else if nm == b"ebadmode" { put_entry(e, N_EBADMODE, 0, 0, 0); blen = 128; }
                 else if nm == b"egen" { C.egen += 1; put_entry(e, N_EGEN, 0, 0, 0o100644); p64(e, 8, C.egen as u64); blen = 128; }
+                else if let Some(i) = VICN.iter().position(|v| *v == nm) {
+                    if VICON && GONE & (1 << i) == 0 { put_entry(e, 40 + i as u64, 1000, 1000, 0o100644); blen = 128; } else { err = -2; }
+                }
                 else if nm == b"missing" { C.lk_missing += 1; for x in e[..128].iter_mut() { *x = 0; } p64(e, 16, 1000); blen = 128; }
                 else if nm == b"eerr" { err = 5; }
                 else if nm == b"eerr2" { err = -100000; }
@@ -453,7 +465,10 @@ unsafe fn daemon2(fd: i32) -> ! {
                 let sz = u32at(body, 16) as usize;
                 let data = &body[40..40 + sz.min(body.len() - 40)];
                 if node == N_CTL {
-                    if data.starts_with(b"inval b") { notify_inval_entry(fd, 1, b"b", 1); }
+                    if data.starts_with(b"vicon") { VICON = true; GONE = 0; }
+                    else if data.starts_with(b"vicoff") { VICON = false; }
+                    else if data.starts_with(b"hold") { HOLD = true; }
+                    else if data.starts_with(b"inval b") { notify_inval_entry(fd, 1, b"b", 1); }
                     else if data.starts_with(b"garbage") {
                         send_notify(fd, 2, &[0x42, 0x42, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // INVAL_INODE of an unknown node
                         notify_inval_entry(fd, 1, b"b", 60000);                  // name length far beyond the message
@@ -465,6 +480,14 @@ unsafe fn daemon2(fd: i32) -> ! {
                 }
                 p32(&mut out[16..], 0, sz as u32); blen = 8;
             }
+            10 => { // UNLINK (victims only); the parked READDIRPLUS reply follows it
+                let nm = &body[..body.len().saturating_sub(1)];
+                match VICN.iter().position(|v| *v == nm) { Some(i) if node == 1 && GONE & (1 << i) == 0 => GONE |= 1 << i, _ => err = -2 }
+                p32(out, 0, 16); p32(out, 4, err as u32); p64(out, 8, uniq);
+                write(fd, out.as_ptr(), 16);
+                if PEND_LEN > 0 { p64(&mut PEND, 8, PEND_UNIQ); write(fd, PEND.as_ptr(), PEND_LEN); PEND_LEN = 0; }
+                continue;
+            }
             5 => { // READLINK of elink: a NUL inside the target
                 out[16..21].copy_from_slice(b"ab\0cd"); blen = 5;
             }
@@ -475,7 +498,11 @@ unsafe fn daemon2(fd: i32) -> ! {
                 let root: [(&[u8], u64, u32); 8] = [(b".", 1, 4), (b"..", 1, 4), (b"a", N_A, 8), (b"b", N_B, 8), (b"stats", N_STATS, 8),
                                                      (b"ctl", N_CTL, 8), (b"plus1", N_PLUS1, 8), (b"plus2", N_PLUS2, 8)];
                 let evil: [(&[u8], u64, u32); 2] = [(b"ok", 20, 8), (b"bad/name", 21, 8)];
-                let list: &[(&[u8], u64, u32)] = if node == N_EDIR { &evil } else { &root };
+                let mut full: [(&[u8], u64, u32); 16] = [(b"", 0, 0); 16];
+                let mut nfull = 0;
+                for r in root.iter() { full[nfull] = *r; nfull += 1; }
+                if VICON { for (i, v) in VICN.iter().enumerate() { if GONE & (1 << i) == 0 { full[nfull] = (*v, 40 + i as u64, 8); nfull += 1; } } }
+                let list: &[(&[u8], u64, u32)] = if node == N_EDIR { &evil } else { &full[..nfull] };
                 for (nm, id, ty) in list.iter() {
                     idx += 1; if idx <= off { continue; }
                     if plus {
@@ -504,6 +531,10 @@ unsafe fn daemon2(fd: i32) -> ! {
             _ => err = -38,
         }
         p32(out, 0, (16 + blen) as u32); p32(out, 4, err as u32); p64(out, 8, uniq);
+        if op == 44 && node == 1 && HOLD && 16 + blen <= PEND.len() {
+            HOLD = false; PEND[..16 + blen].copy_from_slice(&out[..16 + blen]); PEND_LEN = 16 + blen; PEND_UNIQ = uniq;
+            continue;
+        }
         write(fd, out.as_ptr(), 16 + blen);
     }
 }
@@ -543,6 +574,48 @@ unsafe fn as_user(uid: usize, f: impl FnOnce() -> bool) -> bool {
 unsafe fn readlink_errno(path: &[u8]) -> isize {
     let mut b = [0u8; 64];
     syscall4(SYS_READLINKAT, AT_FDCWD as usize, path.as_ptr() as usize, b.as_mut_ptr() as usize, b.len())
+}
+
+/// A name unlinked while a READDIRPLUS of its directory is in flight must stay gone: the listing was requested before the
+/// unlink and answered after it, so the fill (read-only reply) has to lose against the unlink's invalidation. The stale
+/// reply still names the victim and carries its entry with a long TTL; if the kernel cached it, stat would succeed.
+/// Runs under FUSE built in and as a module (the fusemod suite reruns the whole binary).
+unsafe fn rdplus_unlink_race() {
+    let ctlw = |cmd: &[u8]| { let c = open(b"/tmp/fusemnt2/ctl\0".as_ptr(), O_WRONLY, 0); let w = if c >= 0 { write(c, cmd.as_ptr(), cmd.len()) } else { -1 }; if c >= 0 { close(c); } w };
+    verdict(b"fuse2_rdplus_race_setup", ctlw(b"vicon\n") == 6);
+    let (mut resurrected, mut listed, mut unlinked) = (0u32, 0u32, 0u32);
+    let mut db = [0u8; 4096];
+    for i in 0..8usize {
+        let mut path = *b"/tmp/fusemnt2/vic0\0"; path[17] = b'0' + i as u8;
+        if ctlw(b"hold\n") != 5 { continue; }
+        let pid = fork();
+        if pid == 0 { usleep(100_000); exit(if unlink(path.as_ptr()) == 0 { 0 } else { 1 }); }
+        // The listing request goes out first (the child waits); the daemon answers it after the unlink.
+        let d = open(MNT2.as_ptr(), O_RDONLY, 0);
+        let mut seen = false;
+        if d >= 0 {
+            loop {
+                let k = getdents64(d, db.as_mut_ptr(), db.len());
+                if k <= 0 { break; }
+                let name = &path[14..18];
+                if db[..k as usize].windows(4).any(|w| w == name) { seen = true; }
+            }
+            close(d);
+        }
+        let mut sts = 0i32; wait4(pid, &mut sts, 0, core::ptr::null_mut());
+        if sts == 0 { unlinked += 1; }
+        if seen { listed += 1; }
+        // Whatever the stale listing said, the name is gone: stat must be ENOENT, and so must a second, fresh listing.
+        if stat_mode_size(&path).is_some() { resurrected += 1; }
+        let d = open(MNT2.as_ptr(), O_RDONLY, 0);
+        if d >= 0 {
+            loop { let k = getdents64(d, db.as_mut_ptr(), db.len()); if k <= 0 { break; } if db[..k as usize].windows(4).any(|w| w == &path[14..18]) { resurrected += 1; } }
+            close(d);
+        }
+    }
+    say(b"  rdplus race: unlinked="); num(unlinked as i64); say(b" stale-listed="); num(listed as i64); say(b" resurrected="); num(resurrected as i64); say(b"\n");
+    verdict(b"fuse2_rdplus_unlink_race", unlinked == 8 && resurrected == 0);
+    let _ = ctlw(b"vicoff\n");
 }
 
 unsafe fn phase2() {
@@ -602,6 +675,8 @@ unsafe fn phase2() {
     let p0 = stats2(b"lk_plus1=");
     let ok = st(b"/tmp/fusemnt2/plus1\0").is_some() && st(b"/tmp/fusemnt2/plus2\0").is_some();
     verdict(b"fuse2_readdirplus", k > 0 && stats2(b"rdplus=") >= 1 && stats2(b"rd=") == 0 && ok && stats2(b"lk_plus1=") == p0);
+    if d >= 0 { close(d); }
+    rdplus_unlink_race();
 
 
     // A malicious server must not crash or fool the kernel.

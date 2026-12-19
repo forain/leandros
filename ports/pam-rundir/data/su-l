@@ -2,6 +2,7 @@
 # authenticates; Alpine's defaults plus the XDG_RUNTIME_DIR export that keeps
 # `su leandro -c firefox` on leandro's Wayland/PipeWire sockets.
 auth        sufficient     pam_rootok.so
+auth        include        leandros-fprint
 auth        include        base-auth
 account     include        base-account
 password    include        base-password

@@ -8,14 +8,14 @@ Lanes test aarch64 only. Only the orchestrator boots the Pi. Recover with serial
 
 None of the suspected causes is right. It is not "started too early", not "no controller", not the socket path or permissions, not the user, and not btctl's check:
 - `bt_services()` (userland/init/src/main.rs:894) waits for /dev/hci0, so it is not early.
-- btd starts fine. The Pi serial log shows `[btd] ready bdaddr=43:45:C0:00:1F:AC ...` and `bthid: connecting E4:17:D8:82:A2:0A`.
+- btd starts fine. The Pi serial log shows `[btd] ready bdaddr=43:45:C0:00:1F:AC ...` and `bthid: connecting 02:00:00:00:10:11`.
 - btctl's check (userland/btd/src/btctl.rs:33, ENOENT/ECONNREFUSED on /run/bluetooth/btd.sock) is correct.
 
 Evidence: scratchpad pcieboot-a9a61b2b.txt lines 211-223 (pcieboot-1069.txt is the same):
 ```
 starting btd and bthid (/dev/hci0 is up)
 [btd] ready ...
-bthid: connecting E4:17:D8:82:A2:0A
+bthid: connecting 02:00:00:00:10:11
 init: killing stray pid 37 (btd)
 bthid: btd went away; restarting
 init: killing stray pid 38 (bthid)
@@ -65,7 +65,7 @@ Tests:
     - `ps` shows btd and bthid;
     - `kill -9 <btd pid>` gives `btd exited (status 9) ...` then btd back within ~2 s, and `bthid: btd went away; restarting` followed by a reconnect.
   - Gamepad: power the 8BitDo on after boot.
-    - Expect bthid's connected line for E4:17:D8:82:A2:0A (the worker greps the exact string in userland/bthid/src/main.rs).
+    - Expect bthid's connected line for 02:00:00:00:10:11 (the worker greps the exact string in userland/bthid/src/main.rs).
     - Expect /dev/input/eventN to appear and `evtest` to show buttons.
     - Reboot (kexec trial again) with the pad on: it reconnects with no commands.
   - MAME: check /dev/input/eventN mode/group lets the MAME user read it (input group). If MAME runs as root this is moot.

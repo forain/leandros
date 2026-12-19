@@ -154,7 +154,7 @@ fn ramfs_roundtrip() {
     assert!(cp1.create.is_none() && cp1.write_file.is_none() && cp1.read_run.is_some());
     let mut buf = [0u8; 4096];
     assert_eq!(fs.read_run(e.ino, 0, &mut buf), Err(EOPNOTSUPP));
-    assert!(!fs.trait_mutations());
+    assert!(fs.trait_mutations()); // RamFs reports trait mutations since fscore.pattr
     // a shorter (older) table leaves the later slots empty
     let mut small = OPS;
     small.size = core::mem::offset_of!(KFsOps, read_run) as u32;

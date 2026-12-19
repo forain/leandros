@@ -346,6 +346,9 @@ pub mod nr {
     #[cfg(target_arch = "aarch64")] pub const RT_SIGACTION:   usize = 134;
     #[cfg(target_arch = "x86_64")]  pub const RT_SIGACTION:   usize = 13;
 
+    #[cfg(target_arch = "aarch64")] pub const RT_SIGPENDING:  usize = 136;
+    #[cfg(target_arch = "x86_64")]  pub const RT_SIGPENDING:  usize = 127;
+
     #[cfg(target_arch = "aarch64")] pub const RT_SIGPROCMASK: usize = 135;
     #[cfg(target_arch = "x86_64")]  pub const RT_SIGPROCMASK: usize = 14;
 

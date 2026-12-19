@@ -4,7 +4,7 @@
 /bin/busybox --install -s /bin
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null; mount -t tmpfs tmp /tmp
-KV=$(uname -r); MAC=172.16.166.21:9470; AP2=74:83:c2:ba:21:df; APC=84:78:48:d8:7e:79
+KV=$(uname -r); MAC=${MAC:-192.0.2.1:9470}; AP2=${AP2:-02:00:00:00:10:15}; APC=${APC:-02:00:00:00:10:12}  # real BSSIDs: set via env or local file
 TIMER=480; HANG=0
 for a in $(cat /proc/cmdline); do case $a in lcmp.timer=*) TIMER=${a#*=};; lcmp.hang=*) HANG=${a#*=};; lcmp.selftest=*) SELFTEST=${a#*=};; esac; done
 R=/tmp/res.txt
@@ -67,7 +67,7 @@ mount -t debugfs none /sys/kernel/debug 2>/dev/null
 ip link set lo up; ip link set wlan0 up; sleep 2
 log "fw: $(dmesg | grep -m1 'loaded firmware version')"
 iw dev wlan0 scan > /tmp/scanraw.txt 2>&1; iw dev wlan0 scan > /tmp/scanraw.txt 2>&1
-awk '/^BSS /{p=0} /^BSS (74:83:c2:ba:21:df|84:78:48:d8:7e:79)/{p=1} p' /tmp/scanraw.txt > /tmp/scan.txt
+awk -v a="$AP2" -v c="$APC" '/^BSS /{p=0} /^BSS /{b=$2; sub(/\(.*/,"",b); if(tolower(b)==tolower(a)||tolower(b)==tolower(c))p=1} p' /tmp/scanraw.txt > /tmp/scan.txt
 log "scan: $(grep -c '^BSS' /tmp/scanraw.txt) BSS, kept $(grep -c '^BSS' /tmp/scan.txt)"
 post() { wget -q -T 15 -O /dev/null --post-file=$1 http://$MAC/result/$2 2>/dev/null; }
 run_ap() {

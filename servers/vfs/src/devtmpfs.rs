@@ -31,7 +31,9 @@ static TRACK: Mutex<BTreeMap<Vec<u8>, (bool, u64)>> = Mutex::new(BTreeMap::new()
 pub fn set_cmdline(cmdline: &str) {
     for t in cmdline.split_ascii_whitespace() {
         if let Some(v) = t.strip_prefix("fscore.pcache=") { fscore::serve::set_pcache_mode(match v { "0" | "off" => 0, "verify" => 2, _ => 1 }); }
+        if let Some(v) = t.strip_prefix("fscore.readpin=") { fscore::filemap::set_readpin(v != "0" && v != "off"); }
         if let Some(v) = t.strip_prefix("fscore.pattr=") { fscore::serve::set_pattr_mode(match v { "0" | "off" => 0, "2" | "verify" => 2, _ => 1 }); }
+        if let Some(v) = t.strip_prefix("fscore.fifoyield=") { crate::FIFO_YIELD.store(v.parse().unwrap_or(0), Ordering::Relaxed); }
         if let Some(v) = t.strip_prefix("fscore.fillg=") { fscore::serve::set_fillg_mode(match v { "0" | "off" => 0, _ => 1 }); }
         if let Some(v) = t.strip_prefix("vfs.fastopen=") { crate::op::set_fastopen(v != "0" && v != "off"); }
         if let Some(v) = t.strip_prefix("vfs.fast=") { fscore::vfast::set_mode(match v { "1" | "on" => 1, "2" | "verify" => 2, _ => 0 }); }

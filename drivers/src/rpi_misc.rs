@@ -226,6 +226,20 @@ fn thermal_init() {
         Some(t) => line(|b| { b.s("[thermal] soc ").mc(t).s(" C (").s(src).s(")"); }),
         None => serial_debug("[thermal] fail no sensor\n"),
     }
+    // Cross-check of the AVS reading against the firmware (VideoCore) temperature, once at boot.
+    if let Some(fw_t) = fw_tag(fw::GET_TEMPERATURE, &[0, 0]).map(|v| v[1] as i32) {
+        let avs_t = AVS_VIRT.load(Ordering::Acquire);
+        let avs_t = if avs_t != 0 { avs::millicelsius(Win(avs_t).r(avs::TEMP_STATUS)) } else { None };
+        line(|b| { b.s("[thermal] firmware ").mc(fw_t).s(" C avs ").i(avs_t.unwrap_or(-1) as i64).s(" mC"); });
+    }
+}
+
+/// CONFIG_BCM2711_THERMAL=y: publish the `cpu-thermal` zone on the thermal core (=m: the module maps the AVS itself).
+/// Called by the kernel AFTER the core is initialised (`rpi_misc::boot` runs earlier, when every registration answers -ENODEV).
+#[cfg(feature = "drv-bcm2711-thermal")]
+pub fn thermal_publish() {
+    let id = crate::thermal::bcm2711::register(soc_millicelsius);
+    line(|b| { b.s("[thermal] cpu-thermal zone ").i(id as i64); });
 }
 
 // ── cpufreq ──────────────────────────────────────────────────────────────────
@@ -466,7 +480,18 @@ pub fn panic_begin() {
     if PANICKED.swap(true, Ordering::AcqRel) { return; }
     clear_trial_flag_nonblocking();
     if PM_OK.load(Ordering::Acquire) && crate::rpi_pm::wdt_running_nolock() {
-        crate::rpi_pm::wdt_kick_nolock(crate::rpi_misc_logic::wdt::HW_SECS);
+        crate::rpi_pm::wdt_kick_nolock(panic_hw_secs());
+    }
+}
+
+/// Hardware timeout while panicking: `panic.reset=<s>` plus 1 s of slack, capped at the
+/// normal 15 s, so a panic path that hangs (console, flush) still resets within the
+/// configured time instead of the full hardware timeout. Halt mode keeps the full timeout.
+fn panic_hw_secs() -> u32 {
+    let hw = crate::rpi_misc_logic::wdt::HW_SECS;
+    match PANIC_RESET_SECS.load(Ordering::Relaxed) {
+        u32::MAX => hw,
+        n => n.saturating_add(1).clamp(1, hw),
     }
 }
 
@@ -490,7 +515,7 @@ pub fn panic_end() {
         // kick even if this clock stops (EPOCH unset reads 0 forever).
         if el / 1_000_000_000 != last || el == 0 {
             last = el / 1_000_000_000;
-            crate::rpi_pm::wdt_kick_nolock(crate::rpi_misc_logic::wdt::HW_SECS);
+            crate::rpi_pm::wdt_kick_nolock(panic_hw_secs());
         }
         core::hint::spin_loop();
     }

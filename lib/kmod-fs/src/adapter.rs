@@ -13,11 +13,85 @@ use crate::abi::*;
 
 /// Superblock handle -> the kernel's `Serve` of the mount (a `fscore::serve::Serve` behind `Any`):
 /// what the `kapi_serve_*` callbacks of a module resolve.
-static BOUND: spin::Mutex<Vec<(usize, alloc::sync::Weak<dyn Any + Send + Sync>)>> = spin::Mutex::new(Vec::new());
+static BOUND: spin::Mutex<Vec<(usize, alloc::sync::Weak<dyn Any + Send + Sync>, bool)>> = spin::Mutex::new(Vec::new());
 
 /// The live mount's `Serve` for module superblock `sb` (downcast it to `fscore::serve::Serve`).
 pub fn bound_serve(sb: usize) -> Option<Arc<dyn Any + Send + Sync>> {
     BOUND.lock().iter().find(|b| b.0 == sb).and_then(|b| b.1.upgrade())
+}
+
+/// Drop the gate bits an `Entry` a module hands the kernel (`kapi_serve_seed`/`iview`) carries unless the module declared
+/// `KFSI_GATE` (same rule as everything else it returns).
+pub fn scrub_entry(sb: usize, e: &mut Entry) {
+    if !gate_declared(sb) { e.attr.attributes &= !(ATTR_GATED | ATTR_GATE_WR); }
+}
+/// Whether the module bound to `sb` declared `KFSI_GATE` (one BOUND lock; batches read it once).
+pub fn gate_declared(sb: usize) -> bool { BOUND.lock().iter().find(|b| b.0 == sb).map_or(false, |b| b.2) }
+/// A `kapi_serve_seed_fill_v` batch is well formed: every entry has the right size word and no null `ent`/`name`.
+/// Checked for ALL entries before the first one is seeded (a bad entry mid-batch seeds nothing).
+pub fn seed_batch_valid(list: &[crate::abi::KSeedEnt]) -> bool {
+    let want = core::mem::size_of::<crate::abi::KSeedEnt>();
+    list.iter().all(|k| k.size as usize == want && !k.ent.is_null() && !(k.name.is_null() && k.nlen != 0))
+}
+/// `scrub_entry` with the gate flag already read.
+pub fn scrub_entry_with(gate: bool, e: &mut Entry) {
+    if !gate { e.attr.attributes &= !(ATTR_GATED | ATTR_GATE_WR); }
+}
+
+/// Task identity for the per-task callback depth (the kernel registers `sched::current_pid`; unset, every caller is task 0).
+static TASK_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Called (never sleeping) when a `kill_sb` was deferred, so the kernel can reap it promptly from a worker.
+static DEFER_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn set_task_hook(f: fn() -> usize) { TASK_HOOK.store(f as usize, core::sync::atomic::Ordering::Release); }
+pub fn set_defer_hook(f: fn()) { DEFER_HOOK.store(f as usize, core::sync::atomic::Ordering::Release); }
+fn task_id() -> usize {
+    let h = TASK_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if h == 0 { 0 } else { (unsafe { core::mem::transmute::<usize, fn() -> usize>(h) })() }
+}
+
+/// Tasks currently inside a module-initiated `kapi_serve_*` call, with their nesting depth (rule U7).
+static IN_CALLBACK: spin::Mutex<Vec<(usize, u32)>> = spin::Mutex::new(Vec::new());
+
+/// Raised for the duration of a module-initiated callback on this task; while it lives, `ModFs::drop` defers `kill_sb`.
+pub struct CallbackGuard(usize);
+/// Mark this task as inside a module's own call into the kernel.
+pub fn enter_callback() -> CallbackGuard {
+    let t = task_id();
+    let mut g = IN_CALLBACK.lock();
+    match g.iter_mut().find(|e| e.0 == t) { Some(e) => e.1 += 1, None => g.push((t, 1)) }
+    CallbackGuard(t)
+}
+impl Drop for CallbackGuard {
+    fn drop(&mut self) {
+        let mut g = IN_CALLBACK.lock();
+        if let Some(i) = g.iter().position(|e| e.0 == self.0) {
+            if g[i].1 <= 1 { g.swap_remove(i); } else { g[i].1 -= 1; }
+        }
+    }
+}
+/// This task is inside a module-initiated callback.
+pub fn in_callback() -> bool { let t = task_id(); IN_CALLBACK.lock().iter().any(|e| e.0 == t) }
+
+/// A `kill_sb` that a module-initiated callback could not run on its own stack (the mount went away while the module's
+/// `kapi_serve_*` call used it): the module would keep using freed superblock state. Run by `reap_deferred`.
+struct Deferred { kill: Option<extern "C" fn(usize)>, sb: usize, pin: Option<Box<dyn Any + Send + Sync>> }
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        if let Some(f) = self.kill { f(self.sb); }
+        drop(self.pin.take());
+    }
+}
+static DEFERRED: spin::Mutex<Vec<Deferred>> = spin::Mutex::new(Vec::new());
+
+/// Number of deferred `kill_sb` calls waiting for `reap_deferred`.
+pub fn deferred_pending() -> usize { DEFERRED.lock().len() }
+
+/// Run the deferred `kill_sb` calls. Kernel-side callers only (end of umount, the reaper worker, mount, unload check);
+/// does nothing inside a module-initiated callback.
+pub fn reap_deferred() {
+    if in_callback() { return; }
+    let v = core::mem::take(&mut *DEFERRED.lock());
+    drop(v);
 }
 
 pub struct ModFs {
@@ -25,6 +99,8 @@ pub struct ModFs {
     sb: usize,
     info: FsInfo,
     flags: u32,
+    /// The table has a `gate` slot: only then may an `Attr` carry `ATTR_GATED`.
+    has_gate: bool,
     /// Dropped after `kill_sb` returned: the kernel's count of live superblocks of the module.
     _pin: Option<Box<dyn Any + Send + Sync>>,
 }
@@ -47,7 +123,7 @@ impl ModFs {
         if ksb.ops.is_null() { return Err(EIO); }
         let ops = copy_ops(ksb.ops);
         let mut fs = ModFs {
-            ops, sb: ksb.sb, flags: 0, _pin: pin,
+            has_gate: false, ops, sb: ksb.sb, flags: 0, _pin: pin,
             info: FsInfo { magic: 0, name, features: FsFeatures(0), wpolicy: WritePolicy::Through, blksize: 4096, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255 },
         };
         // Dropping `fs` on the early return calls kill_sb.
@@ -55,6 +131,7 @@ impl ModFs {
         let mut k = KFsInfo::default();
         f(fs.sb, &mut k);
         fs.flags = k.flags;
+        fs.has_gate = fs.ops.gate.is_some() && k.flags & KFSI_GATE != 0;
         fs.info = FsInfo {
             magic: k.magic, name, features: FsFeatures(k.features),
             wpolicy: match k.wpolicy { 1 => WritePolicy::Back, 2 => WritePolicy::Memory, _ => WritePolicy::Through },
@@ -62,11 +139,57 @@ impl ModFs {
         };
         Ok(fs)
     }
+
+    /// `KFSI_DIRECT`: the generic serve mount may use the direct open/stat/close path.
+    pub fn direct(&self) -> bool { self.flags & KFSI_DIRECT != 0 }
+    /// `KFSI_FLUSH_BACK`: the generic flusher writes this mount back.
+    pub fn flush_back(&self) -> bool { self.flags & KFSI_FLUSH_BACK != 0 }
+    /// The `writeback` slot (None: use `sync_fs(false)`).
+    pub fn writeback(&self, nr: u64, reason: u32) -> R<i64> {
+        match self.ops.writeback { None => self.sync_fs(false).map(|_| 0), Some(f) => match f(self.sb, nr, reason) { r if r >= 0 => Ok(r), r => Err(Errno((-r) as i32)) } }
+    }
+
+    /// A module without a `gate` slot cannot vouch for a gated node: the bits are dropped from what it returns.
+    #[inline]
+    fn sa(&self, mut a: Attr) -> Attr {
+        if !self.has_gate { a.attributes &= !(ATTR_GATED | ATTR_GATE_WR); }
+        a
+    }
+    #[inline]
+    fn se(&self, mut e: Entry) -> Entry { e.attr = self.sa(e.attr); e }
+    fn sp(&self, k: &KPostAttrs) -> PostAttrs {
+        let ok = |bit: u32, need: usize| k.valid & bit != 0 && (k.size as usize) >= need;
+        let asz = core::mem::size_of::<Attr>();
+        PostAttrs {
+            dir: if ok(KPA_DIR, core::mem::offset_of!(KPostAttrs, dir) + asz) { Some(self.sa(k.dir)) } else { None },
+            dir2: if ok(KPA_DIR2, core::mem::offset_of!(KPostAttrs, dir2) + asz) { Some(self.sa(k.dir2)) } else { None },
+            victim: if ok(KPA_VICTIM, core::mem::offset_of!(KPostAttrs, victim) + asz) { Some((k.victim_ino, self.sa(k.victim))) } else { None },
+        }
+    }
+}
+
+fn post_new() -> KPostAttrs {
+    KPostAttrs { size: core::mem::size_of::<KPostAttrs>() as u32, valid: 0, victim_ino: 0, dir: Attr::default(), dir2: Attr::default(), victim: Attr::default() }
+}
+
+/// Wraps a directory sink to drop gate bits from READDIRPLUS entries of a module with no `gate` slot.
+struct ScrubSink<'a>(&'a mut dyn DirSink);
+impl DirSink for ScrubSink<'_> {
+    fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, next: u64, plus: Option<Entry>) -> bool {
+        let plus = plus.map(|mut e| { e.attr.attributes &= !(ATTR_GATED | ATTR_GATE_WR); e });
+        self.0.push(name, ino, kind, next, plus)
+    }
 }
 
 impl Drop for ModFs {
     fn drop(&mut self) {
         BOUND.lock().retain(|b| b.0 != self.sb);
+        if in_callback() {
+            DEFERRED.lock().push(Deferred { kill: self.ops.kill_sb, sb: self.sb, pin: self._pin.take() });
+            let h = DEFER_HOOK.load(core::sync::atomic::Ordering::Acquire);
+            if h != 0 { (unsafe { core::mem::transmute::<usize, fn()>(h) })(); }
+            return;
+        }
         if let Some(f) = self.ops.kill_sb { f(self.sb); }
     }
 }
@@ -108,19 +231,26 @@ impl SuperOps for ModFs {
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         let f = self.ops.iget.ok_or(EOPNOTSUPP)?;
         let mut a = Attr::default();
-        match f(self.sb, ino.0, gen.0, &mut a) { 0 => Ok(a), r => Err(e(r)) }
+        match f(self.sb, ino.0, gen.0, &mut a) { 0 => Ok(self.sa(a)), r => Err(e(r)) }
     }
     fn evict(&self, ino: Ino, n: u64) { if let Some(f) = self.ops.evict { f(self.sb, ino.0, n) } }
     fn drop_caches(&self, level: u32) { if let Some(f) = self.ops.drop_caches { f(self.sb, level) } }
     fn drop_block_caches(&self) { if let Some(f) = self.ops.drop_block_caches { f(self.sb) } }
+    fn drop_block_caches_counted(&self) -> (usize, usize) {
+        let Some(f) = self.ops.drop_block_caches_counted else { self.drop_block_caches(); return (0, 0) };
+        let (mut d, mut k) = (0u64, 0u64);
+        f(self.sb, &mut d, &mut k);
+        (d as usize, k as usize)
+    }
     fn trait_mutations(&self) -> bool { self.flags & KFSI_TRAIT_MUT != 0 }
     fn atomic_trunc(&self) -> bool { self.flags & KFSI_ATOMIC_TRUNC != 0 }
     fn has_ioctl(&self) -> bool { self.flags & KFSI_HAS_IOCTL != 0 }
+    fn has_gate(&self) -> bool { self.has_gate }
     fn shutdown(&self) { if let Some(f) = self.ops.shutdown { f(self.sb) } }
     fn bind_serve(&self, serve: alloc::sync::Weak<dyn Any + Send + Sync>) {
         let mut g = BOUND.lock();
         g.retain(|b| b.0 != self.sb);
-        g.push((self.sb, serve));
+        g.push((self.sb, serve, self.has_gate));
         drop(g);
         if let Some(f) = self.ops.serve_bound { f(self.sb) }
     }
@@ -130,7 +260,20 @@ impl InodeOps for ModFs {
     fn getattr_ttl(&self, ino: Ino) -> R<(Attr, u64)> {
         let Some(f) = self.ops.getattr_ttl else { return self.getattr(ino).map(|a| (a, TTL_FOREVER)) };
         let (mut a, mut ttl) = (Attr::default(), TTL_FOREVER);
-        match f(self.sb, ino.0, &mut a, &mut ttl) { 0 => Ok((a, ttl)), r => Err(e(r)) }
+        match f(self.sb, ino.0, &mut a, &mut ttl) { 0 => Ok((self.sa(a), ttl)), r => Err(e(r)) }
+    }
+    fn getattr_acl(&self, ino: Ino) -> Option<R<(Attr, u64, Option<Vec<u8>>)>> {
+        let f = self.ops.getattr_acl?;
+        let (mut a, mut ttl) = (Attr::default(), TTL_FOREVER);
+        let mut acl = Vec::new();
+        let r = with_sink(&mut acl, |s| f(self.sb, ino.0, &mut a, &mut ttl, s));
+        match r { 1 => None, 0 => Some(Ok((self.sa(a), ttl, None))), 2 => Some(Ok((self.sa(a), ttl, Some(acl)))), r => Some(Err(e(r))) }
+    }
+    fn gate(&self, ino: Ino, a: Access, cx: &Cx) -> R<()> {
+        let Some(f) = self.ops.gate else { return Ok(()) };
+        if !self.has_gate { return Ok(()); }
+        let (k, fl) = match a { Access::Open(fl) => (KACC_OPEN, fl), Access::Search => (KACC_SEARCH, 0), Access::Readlink => (KACC_READLINK, 0), Access::Follow => (KACC_FOLLOW, 0) };
+        match f(self.sb, ino.0, k, fl, cx) { 0 => Ok(()), r => Err(e(r)) }
     }
     fn lookup2(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Lookup> {
         let Some(f) = self.ops.lookup2 else {
@@ -139,7 +282,7 @@ impl InodeOps for ModFs {
         let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
         let mut n = KNegTtl::default();
         match f(self.sb, dir.0, name.as_ptr(), name.len(), cx, o.as_mut_ptr(), &mut n) {
-            0 => Ok(Lookup::Pos(unsafe { o.assume_init() })),
+            0 => Ok(Lookup::Pos(self.se(unsafe { o.assume_init() }))),
             1 => Ok(Lookup::Neg(if n.has_ttl != 0 { Some(n.ttl_ns) } else { None })),
             r => Err(e(r)),
         }
@@ -149,38 +292,39 @@ impl InodeOps for ModFs {
         let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
         let mut c = KCreateOpen::default();
         match f(self.sb, dir.0, name.as_ptr(), name.len(), mode, flags, cx, o.as_mut_ptr(), &mut c) {
-            0 => Ok((unsafe { o.assume_init() }, if c.has_open != 0 { Some((Fh(c.fh), OpenFlags(c.open_flags))) } else { None })),
+            0 => Ok((self.se(unsafe { o.assume_init() }), if c.has_open != 0 { Some((Fh(c.fh), OpenFlags(c.open_flags))) } else { None })),
             r => Err(e(r)),
         }
     }
     fn lookup(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
         let f = self.ops.lookup.ok_or(ENOENT)?;
         let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
-        match f(self.sb, dir.0, name.as_ptr(), name.len(), cx, o.as_mut_ptr()) { 0 => Ok(unsafe { o.assume_init() }), r => Err(e(r)) }
+        match f(self.sb, dir.0, name.as_ptr(), name.len(), cx, o.as_mut_ptr()) { 0 => Ok(self.se(unsafe { o.assume_init() })), r => Err(e(r)) }
     }
     fn getattr(&self, ino: Ino) -> R<Attr> {
         let f = self.ops.getattr.ok_or(EOPNOTSUPP)?;
         let mut a = Attr::default();
-        match f(self.sb, ino.0, &mut a) { 0 => Ok(a), r => Err(e(r)) }
+        match f(self.sb, ino.0, &mut a) { 0 => Ok(self.sa(a)), r => Err(e(r)) }
     }
     fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> {
         let f = self.ops.setattr.ok_or(EROFS)?;
         let mut a = Attr::default();
-        match f(self.sb, ino.0, sa, cx, &mut a) { 0 => Ok(a), r => Err(e(r)) }
+        match f(self.sb, ino.0, sa, cx, &mut a) { 0 => Ok(self.sa(a)), r => Err(e(r)) }
     }
     fn setattr_fh(&self, ino: Ino, fh: Fh, sa: &SetAttr, cx: &Cx) -> R<Attr> {
         let Some(f) = self.ops.setattr_fh else { return self.setattr(ino, sa, cx) };
         let mut a = Attr::default();
-        match f(self.sb, ino.0, fh.0, sa, cx, &mut a) { 0 => Ok(a), r => Err(e(r)) }
+        match f(self.sb, ino.0, fh.0, sa, cx, &mut a) { 0 => Ok(self.sa(a)), r => Err(e(r)) }
     }
     fn getattr_fh(&self, ino: Ino, fh: Fh) -> R<(Attr, u64)> {
         let Some(f) = self.ops.getattr_fh else { return self.getattr_ttl(ino) };
         let (mut a, mut t) = (Attr::default(), 0u64);
-        match f(self.sb, ino.0, fh.0, &mut a, &mut t) { 0 => Ok((a, t)), r => Err(e(r)) }
+        match f(self.sb, ino.0, fh.0, &mut a, &mut t) { 0 => Ok((self.sa(a), t)), r => Err(e(r)) }
     }
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let f = self.ops.readdir.ok_or(ENOTDIR)?;
-        let mut s: &mut dyn DirSink = sink;
+        let mut scrub = ScrubSink(sink);
+        let mut s: &mut dyn DirSink = if self.has_gate { scrub.0 } else { &mut scrub };
         let k = KDirSink { ctx: &mut s as *mut &mut dyn DirSink as usize, push: dir_push };
         match f(self.sb, dir.0, cookie, plus as u32, &k) { 0 => Ok(()), r => Err(e(r)) }
     }
@@ -197,12 +341,12 @@ impl InodeOps for ModFs {
         };
         let kn = KNewNode { kind, _pad: 0, rdev, target: t.as_ptr(), tlen: t.len() };
         let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
-        match f(self.sb, dir.0, name.as_ptr(), name.len(), &kn, mode, cx, o.as_mut_ptr()) { 0 => Ok(unsafe { o.assume_init() }), r => Err(e(r)) }
+        match f(self.sb, dir.0, name.as_ptr(), name.len(), &kn, mode, cx, o.as_mut_ptr()) { 0 => Ok(self.se(unsafe { o.assume_init() })), r => Err(e(r)) }
     }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
         let f = self.ops.link.ok_or(EROFS)?;
         let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
-        match f(self.sb, ino.0, dir.0, name.as_ptr(), name.len(), cx, o.as_mut_ptr()) { 0 => Ok(unsafe { o.assume_init() }), r => Err(e(r)) }
+        match f(self.sb, ino.0, dir.0, name.as_ptr(), name.len(), cx, o.as_mut_ptr()) { 0 => Ok(self.se(unsafe { o.assume_init() })), r => Err(e(r)) }
     }
     fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()> {
         let f = self.ops.unlink.ok_or(EROFS)?;
@@ -211,6 +355,50 @@ impl InodeOps for ModFs {
     fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], fl: RenameFlags, cx: &Cx) -> R<()> {
         let f = self.ops.rename.ok_or(EROFS)?;
         match f(self.sb, od.0, on.as_ptr(), on.len(), nd.0, nn.as_ptr(), nn.len(), fl.0, cx) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
+        let Some(f) = self.ops.create_x else { return self.create(dir, name, n, mode, cx).map(|x| (x, PostAttrs::NONE)) };
+        let (kind, rdev, t): (u32, u64, &[u8]) = match n {
+            NewNode::Reg => (KNN_REG, 0, &[]), NewNode::Dir => (KNN_DIR, 0, &[]), NewNode::Symlink(t) => (KNN_SYMLINK, 0, t),
+            NewNode::Chr(d) => (KNN_CHR, d, &[]), NewNode::Blk(d) => (KNN_BLK, d, &[]), NewNode::Fifo => (KNN_FIFO, 0, &[]),
+            NewNode::Sock => (KNN_SOCK, 0, &[]), NewNode::Whiteout => (KNN_WHITEOUT, 0, &[]), NewNode::Tmpfile => (KNN_TMPFILE, 0, &[]),
+        };
+        let kn = KNewNode { kind, _pad: 0, rdev, target: t.as_ptr(), tlen: t.len() };
+        let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
+        let mut p = post_new();
+        match f(self.sb, dir.0, name.as_ptr(), name.len(), &kn, mode, cx, o.as_mut_ptr(), &mut p) {
+            0 => Ok((self.se(unsafe { o.assume_init() }), self.sp(&p))),
+            r => Err(e(r)),
+        }
+    }
+    fn create_open_x(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>, PostAttrs)> {
+        let Some(f) = self.ops.create_open_x else { return self.create_open(dir, name, mode, flags, cx).map(|(x, h)| (x, h, PostAttrs::NONE)) };
+        let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
+        let mut c = KCreateOpen::default();
+        let mut p = post_new();
+        match f(self.sb, dir.0, name.as_ptr(), name.len(), mode, flags, cx, o.as_mut_ptr(), &mut c, &mut p) {
+            0 => Ok((self.se(unsafe { o.assume_init() }), if c.has_open != 0 { Some((Fh(c.fh), OpenFlags(c.open_flags))) } else { None }, self.sp(&p))),
+            r => Err(e(r)),
+        }
+    }
+    fn link_x(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<(Entry, PostAttrs)> {
+        let Some(f) = self.ops.link_x else { return self.link(ino, dir, name, cx).map(|x| (x, PostAttrs::NONE)) };
+        let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
+        let mut p = post_new();
+        match f(self.sb, ino.0, dir.0, name.as_ptr(), name.len(), cx, o.as_mut_ptr(), &mut p) {
+            0 => Ok((self.se(unsafe { o.assume_init() }), self.sp(&p))),
+            r => Err(e(r)),
+        }
+    }
+    fn unlink_x(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<PostAttrs> {
+        let Some(f) = self.ops.unlink_x else { return self.unlink(dir, name, rmdir, cx).map(|_| PostAttrs::NONE) };
+        let mut p = post_new();
+        match f(self.sb, dir.0, name.as_ptr(), name.len(), rmdir as u32, cx, &mut p) { 0 => Ok(self.sp(&p)), r => Err(e(r)) }
+    }
+    fn rename_x(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], fl: RenameFlags, cx: &Cx) -> R<PostAttrs> {
+        let Some(f) = self.ops.rename_x else { return self.rename(od, on, nd, nn, fl, cx).map(|_| PostAttrs::NONE) };
+        let mut p = post_new();
+        match f(self.sb, od.0, on.as_ptr(), on.len(), nd.0, nn.as_ptr(), nn.len(), fl.0, cx, &mut p) { 0 => Ok(self.sp(&p)), r => Err(e(r)) }
     }
     fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
         let f = self.ops.xattr_set.ok_or(EOPNOTSUPP)?;
@@ -257,6 +445,10 @@ impl FileOps for ModFs {
         let f = self.ops.fallocate.ok_or(EOPNOTSUPP)?;
         match f(self.sb, ino.0, mode, off, len) { 0 => Ok(()), r => Err(e(r)) }
     }
+    fn fallocate_fh(&self, ino: Ino, fh: Fh, mode: u32, off: u64, len: u64, cx: &Cx) -> R<()> {
+        let Some(f) = self.ops.fallocate_fh else { return self.fallocate(ino, mode, off, len) };
+        match f(self.sb, ino.0, fh.0, mode, off, len, cx) { 0 => Ok(()), r => Err(e(r)) }
+    }
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         let f = self.ops.read_file.ok_or(EOPNOTSUPP)?;
         match f(self.sb, ino.0, fh.0, off, dst, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
@@ -267,6 +459,7 @@ impl FileOps for ModFs {
             Some(f) => match f(self.sb, ino.0, fh.0, off, dst, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) },
         }
     }
+    fn flush_pages(&self, ino: Ino) { if let Some(f) = self.ops.flush_pages { f(self.sb, ino.0); } }
     fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
         let f = self.ops.write_file.ok_or(EROFS)?;
         match f(self.sb, ino.0, fh.0, off, src, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
@@ -333,6 +526,7 @@ impl FileOps for ModFs {
 }
 
 impl AddressSpaceOps for ModFs {
+    fn invalidate(&self, ino: Ino, off: u64, len: u64) { if let Some(f) = self.ops.invalidate { f(self.sb, ino.0, off, len) } }
     fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
         let f = self.ops.writepages.ok_or(EOPNOTSUPP)?;
         let v: Vec<KDirtyPage> = pages.iter().map(|p| KDirtyPage { pgoff: p.pgoff, frame_va: p.frame_va, len: p.len, _pad: 0 }).collect();

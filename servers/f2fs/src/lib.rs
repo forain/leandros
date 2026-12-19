@@ -21,6 +21,7 @@ use drivers::blkdev as virtio_blk;
 
 mod cpflags;
 mod lxchain;
+mod slotmag;
 mod durable;
 mod fsimpl;
 
@@ -1572,6 +1573,8 @@ struct CpInfo {
     next_free_nid:    u32,
     /// Checkpoint `valid_inode_count` (lx volumes maintain it).
     valid_inodes:     u32,
+    /// Checkpoint `valid_block_count` (SIT blocks plus fallocate reservations).
+    valid_blocks:     u64,
     /// Linux's six log heads as last chosen (`linux_logs`); lx only.
     logs:             LinuxLogs,
     active_pack:      u8,  // 0 or 1
@@ -1592,6 +1595,7 @@ impl CpInfo {
             pack_total:      r32(blk, CP_PACK_TOTAL),
             next_free_nid:   r32(blk, CP_NEXT_FREE_NID),
             valid_inodes:    r32(blk, CP_VALID_INODE_CNT),
+            valid_blocks:    r64(blk, CP_VALID_BLOCK_CNT),
             logs:            [(u32::MAX, 0); 6],
             active_pack:     0,
             flags:           r32(blk, CP_CKPT_FLAGS),
@@ -1669,11 +1673,13 @@ struct OpenFile {
     inode:    u32,
     writable: bool,
     in_use:   bool,
+    /// Reserved slot of the fast-open magazine: `inode` is 0, the owner is `SLOT_FAST[slot].ino` (see `of_ino`).
+    parked:   bool,
 }
 
 impl OpenFile {
     const fn empty() -> Self {
-        Self { inode: 0, writable: false, in_use: false }
+        Self { inode: 0, writable: false, in_use: false, parked: false }
     }
 }
 
@@ -1712,6 +1718,11 @@ struct MountState {
     /// `sit_mark_block_used` / `sit_mark_block_free`, the only writers of a
     /// vblocks field. `statfs` reads it instead of re-summing the whole SIT.
     valid_blocks: u64,
+    /// Blocks reserved by fallocate (`NEW_ADDR` slots): counted against free space like Linux's
+    /// `total_valid_block_count`, but they own no device block, so the SIT does not hold them.
+    /// Written to the checkpoint as `valid_blocks + reserved_blocks`; recounted at mount when
+    /// that disagrees with the SIT or a roll-forward ran.
+    reserved_blocks: u64,
     /// The part of `valid_blocks` in segments whose SIT type is a node type
     /// (Linux's valid_node_count must equal it, lane f2fscrc).
     valid_nodes: u64,
@@ -1780,6 +1791,12 @@ struct MountState {
     space_short:  bool,
     /// Atomic checkpoints, roll-forward fsync, node-id reuse (lane f2fsync).
     dur:          durable::Durable,
+    /// The magazine slot the current run's open took (applied only when the run is kept: `mag_post`).
+    mag_claim:    MagClaim,
+    /// The current run was a plain open that found the magazine short: refill it when the run is kept.
+    mag_want:     bool,
+    /// `unmount_ex` is tearing this volume down (lane f2fsdblmnt2): a further mount of the device is EBUSY meanwhile.
+    unmounting:   bool,
 }
 
 /// One bit per block of a segment (f2fs segments are 512 blocks).
@@ -1828,6 +1845,9 @@ fn tracked<R>(ms: &mut MountState, f: &mut impl FnMut(&mut MountState) -> R) -> 
     let before = (ms.dirty_writes, ms.cache.dirtied, cp_pos(ms));
     ms.req_marked = false;
     let r = f(ms);
+    // A run that is not in no-I/O mode (or left it) is final: its magazine claim stands. A no-I/O run is judged by
+    // `probe_end`.
+    if ms.cache.probe == PROBE_OFF && mag_hot(ms) { mag_post(ms); }
     if !ms.req_marked && (ms.dirty_writes, ms.cache.dirtied, cp_pos(ms)) != before {
         mark_changed_global(ms);
     }
@@ -2068,12 +2088,50 @@ static PENDING_CLOSE_FD: Mutex<alloc::vec::Vec<(u32, u64)>> = Mutex::new(alloc::
 static PENDING_CLOSE_FD_N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 const PENDING_CLOSE_FD_MAX: u32 = 64;
 
+/// Per-mount bitmap (indexed like `CP_SEQ`) of hashed inodes that are in `ms.orphans`. A close of a slot whose inode
+/// hits it takes the locked path; a miss is queued (an orphan that races is reaped within 1 s by `reap_orphans`).
+/// Extra set bits are harmless (they only cost a locked close).
+const ORPH_WORDS: usize = 16;
+static ORPH_BITS: [[atomic::AtomicU64; ORPH_WORDS]; MAX_MOUNTS] =
+    [const { [const { atomic::AtomicU64::new(0) }; ORPH_WORDS] }; MAX_MOUNTS];
+
+fn orph_hash(ino: u32) -> usize { (ino.wrapping_mul(0x9E37_79B1) >> 22) as usize }
+
+fn orph_mount(port: u32) -> Option<usize> {
+    CP_SEQ.iter().position(|s| s.port.load(atomic::Ordering::Acquire) == port)
+}
+
+fn orph_hit(port: u32, ino: u32) -> bool {
+    let Some(m) = orph_mount(port) else { return false };
+    let h = orph_hash(ino);
+    ORPH_BITS[m][h / 64].load(atomic::Ordering::Acquire) & (1 << (h % 64)) != 0
+}
+
+/// Under the lock, right after `ino` is pushed on `ms.orphans`.
+fn orphan_note(ms: &MountState, ino: u32) {
+    if let Some(m) = orph_mount(ms.port) {
+        let h = orph_hash(ino);
+        ORPH_BITS[m][h / 64].fetch_or(1 << (h % 64), atomic::Ordering::AcqRel);
+    }
+}
+
+/// Under the lock, after `ms.orphans` shrank: rebuild the mount's bitmap from it.
+fn orphan_rebuild(ms: &MountState) {
+    let Some(m) = orph_mount(ms.port) else { return };
+    let mut w = [0u64; ORPH_WORDS];
+    for &i in ms.orphans.iter() { let h = orph_hash(i); w[h / 64] |= 1 << (h % 64); }
+    for (k, v) in w.iter().enumerate() { ORPH_BITS[m][k].store(*v, atomic::Ordering::Release); }
+}
+
 /// Queue the close of `slot` without the mount lock (see `ORPHAN_HINT`); false = take the locked path.
 pub(crate) fn fast_close(port: u32, slot: usize) -> bool {
     if ORPHAN_HINT.load(atomic::Ordering::Acquire) || PENDING_CLOSE_FD_N.load(atomic::Ordering::Acquire) >= PENDING_CLOSE_FD_MAX {
         return false;
     }
     let Some(s) = slot_fast(port, slot) else { return false };
+    // A parked slot is closed through the magazine (`mag_release`), never queued as an ordinary close.
+    if s.state.load(atomic::Ordering::Relaxed) != slotmag::ST_NONE { return false; }
+    if orph_hit(port, s.ino.load(atomic::Ordering::Acquire)) { return false; }
     if s.ino.swap(0, atomic::Ordering::AcqRel) == 0 { return false; }
     let mut q = PENDING_CLOSE_FD.lock();
     // Unmount purges the port's entries under this lock after clearing its CP_SEQ port: a mount that
@@ -2239,8 +2297,13 @@ fn apply_pending_closes(g: &mut MountsGuard) {
         for slot in g.iter_mut() {
             if let Some(ref mut ms) = slot {
                 if ms.port == port && (file_id as usize) < ms.open_files.len() {
-                    ms.open_files[file_id as usize].in_use = false;
-                    slot_closed(port, file_id as usize);
+                    if ms.open_files[file_id as usize].parked {
+                        mag_bad();
+                        if let Some(ino) = mag_release(port, file_id as usize) { close_tail(ms, ino, true); }
+                    } else {
+                        ms.open_files[file_id as usize].in_use = false;
+                        slot_closed(port, file_id as usize);
+                    }
                 }
             }
         }
@@ -2301,6 +2364,7 @@ struct ProbeSnap {
     first_dirty_ns: u64,
     last_cp_pos: [u32; 6],
     valid_blocks: u64,
+    reserved_blocks: u64,
     valid_nodes: u64,
     walk_err: i32,
 }
@@ -2311,7 +2375,7 @@ fn probe_begin(ms: &mut MountState) -> ProbeSnap {
     ProbeSnap {
         cp: ms.cp, dirty_writes: ms.dirty_writes, last_cp_ns: ms.last_cp_ns,
         first_dirty_ns: ms.first_dirty_ns, last_cp_pos: ms.last_cp_pos,
-        valid_blocks: ms.valid_blocks, valid_nodes: ms.valid_nodes, walk_err: ms.walk_err,
+        valid_blocks: ms.valid_blocks, reserved_blocks: ms.reserved_blocks, valid_nodes: ms.valid_nodes, walk_err: ms.walk_err,
     }
 }
 
@@ -2319,6 +2383,7 @@ fn probe_begin(ms: &mut MountState) -> ProbeSnap {
 /// the block run it missed, with everything it changed undone.
 fn probe_end(ms: &mut MountState, snap: &ProbeSnap) -> Option<MissList> {
     let miss = ms.cache.probe_stop();
+    if mag_hot(ms) { if miss.is_none() { mag_post(ms); } else { mag_drop(ms); } }
     if miss.is_some() {
         for k in (0..ms.of_undo_n).rev() {
             let (slot, f) = ms.of_undo[k];
@@ -2330,6 +2395,7 @@ fn probe_end(ms: &mut MountState, snap: &ProbeSnap) -> Option<MissList> {
         ms.first_dirty_ns = snap.first_dirty_ns;
         ms.last_cp_pos = snap.last_cp_pos;
         ms.valid_blocks = snap.valid_blocks;
+        ms.reserved_blocks = snap.reserved_blocks;
         ms.valid_nodes = snap.valid_nodes;
         ms.walk_err = snap.walk_err;
     }
@@ -2594,6 +2660,7 @@ fn with_mount<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Option<R
             // it. Run it for real; the backstop writes in place (last resort).
             ms.cache.cp_wanted = false;
             drop(r);
+            mag_drop(ms);
             let _ = probe_end(ms, &snap);
             return Some(tracked(ms, &mut f));
         }
@@ -2602,6 +2669,7 @@ fn with_mount<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Option<R
             // once more for real (`space_exhausted` lets it answer ENOSPC).
             ms.space_short = false;
             drop(r);
+            mag_drop(ms);
             let _ = probe_end(ms, &snap);
             return Some(tracked(ms, &mut f));
         }
@@ -2805,12 +2873,15 @@ struct SlotFast {
     pos: atomic::AtomicU64,
     /// Opened with O_DIRECT: read/write bypass the page cache (lane odirect).
     dio: atomic::AtomicBool,
+    /// Magazine state of the slot (`slotmag::ST_*`): NONE for an ordinary slot.
+    state: atomic::AtomicU8,
 }
 
 impl SlotFast {
     const fn new() -> Self {
         SlotFast { lock: sched::ksync::KRawMutex::new(), ino: atomic::AtomicU32::new(0),
-                   pos: atomic::AtomicU64::new(0), dio: atomic::AtomicBool::new(false) }
+                   pos: atomic::AtomicU64::new(0), dio: atomic::AtomicBool::new(false),
+                   state: atomic::AtomicU8::new(slotmag::ST_NONE) }
     }
 }
 
@@ -2857,6 +2928,212 @@ fn slot_opened(port: u32, slot: usize, ino: u32, dio: bool) {
 fn slot_closed(port: u32, slot: usize) {
     if let Some(s) = slot_fast(port, slot) { s.ino.store(0, atomic::Ordering::Release); }
 }
+
+// ── Open-slot magazine (lane f2fsmag; design fsmeta-f2fsmlock.md 2.1 and 7) ───────────────────────────────────────────
+//
+// Knob `f2fs.fastopen=3`: the locked open of a plain O_RDONLY regular file takes its slot from a per-mount magazine of
+// reserved ("parked") slots instead of scanning for a free one. The magazine is filled and drained only under
+// F2FS_MOUNTS, in a run that is KEPT; a probe round that is undone never touches it (a claim is a note in
+// `MountState.mag_claim`, applied by `mag_post` when `probe_end`/`tracked` keep the run, dropped by `mag_drop`
+// otherwise). Slot states and transitions: `slotmag.rs`. The magazine's spinlock also orders every transition against
+// the unmount/mount reset of the per-index tables, so a close that resolved the mount before it went away cannot
+// touch the next mount at the same index.
+
+static MAG: [sched::ksync::KSpinLock<slotmag::Mag>; MAX_MOUNTS] =
+    [const { sched::ksync::KSpinLock::new(slotmag::Mag::new()) }; MAX_MOUNTS];
+static MAG_CLAIMS: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+static MAG_CONVERTS: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+static MAG_REFILLS: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+static MAG_CLOSES: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+/// A transition that cannot happen in correct code (double close, double push, wrong state, a parked slot reaching
+/// an ordinary close path). The guest tests assert it stays 0.
+static MAG_BAD: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+
+fn mag_bad() { MAG_BAD.fetch_add(1, atomic::Ordering::Relaxed); }
+
+/// `f2fs.fastopen=N` (default 0). 3 = the locked open takes its slots from the magazine; 1 and 2 are the fast
+/// open and its verify mode (lane f2fsfopen, not in this lane).
+fn fopen_mode() -> u32 {
+    static MODE: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
+    let mut m = MODE.load(atomic::Ordering::Relaxed);
+    if m == u32::MAX {
+        m = drivers::nvidia_probe::cmdline_opt("f2fs.fastopen").unwrap_or(0).min(3) as u32;
+        MODE.store(m, atomic::Ordering::Relaxed);
+    }
+    m
+}
+fn mag_enabled() -> bool {
+    let on = fopen_mode() == 3;
+    MAG_ON.store(on, atomic::Ordering::Relaxed);
+    on
+}
+/// Mirror of `mag_enabled()` for the hot paths (set when a mount is created, before any request runs).
+static MAG_ON: atomic::AtomicBool = atomic::AtomicBool::new(false);
+/// Does this run have magazine work? One relaxed load when the knob is off.
+#[inline(always)]
+fn mag_hot(ms: &MountState) -> bool {
+    MAG_ON.load(atomic::Ordering::Relaxed) && (ms.mag_claim.slot != 0 || ms.mag_want)
+}
+
+/// A magazine slot the current run's open took: applied by `mag_post` only if the run is kept.
+#[derive(Clone, Copy)]
+struct MagClaim {
+    /// slot + 1; 0 = no claim.
+    slot: u32,
+    ino: u32,
+    dio: bool,
+    /// The slot leaves the magazine for good (the table is full): `open_files[slot]` was rewritten as an ordinary
+    /// slot in the run (logged, so a doomed run undoes it).
+    convert: bool,
+}
+impl MagClaim {
+    const NONE: Self = MagClaim { slot: 0, ino: 0, dio: false, convert: false };
+}
+
+/// The slot an open of this mount would take from the magazine, without taking it.
+fn mag_peek(ms: &MountState) -> Option<usize> {
+    let m = orph_mount(ms.port)?;
+    let s = { let g = MAG[m].lock(); if g.port != ms.port { return None; } g.peek()? as usize };
+    match ms.open_files.get(s) {
+        Some(f) if f.in_use && f.parked => Some(s),
+        _ => { mag_bad(); None }
+    }
+}
+
+/// The run was kept (under F2FS_MOUNTS): apply its magazine claim, then refill when it asked.
+#[cold]
+#[inline(never)]
+fn mag_post(ms: &mut MountState) {
+    let c = core::mem::replace(&mut ms.mag_claim, MagClaim::NONE);
+    if c.slot != 0 { mag_take_claim(ms, c); }
+    if core::mem::take(&mut ms.mag_want) { mag_refill(ms); }
+}
+
+/// The run is undone: forget its claim (the magazine was never touched).
+fn mag_drop(ms: &mut MountState) {
+    ms.mag_claim = MagClaim::NONE;
+    ms.mag_want = false;
+}
+
+/// IN_MAG -> TRANSIT -> OWNED (or NONE when `convert`), and the slot's open-file view is published.
+#[cold]
+#[inline(never)]
+fn mag_take_claim(ms: &mut MountState, c: MagClaim) {
+    let s = c.slot as usize - 1;
+    let (Some(m), Some(sf)) = (orph_mount(ms.port), slot_fast(ms.port, s)) else { mag_bad(); return };
+    let ok = {
+        let mut g = MAG[m].lock();
+        let ok = g.port == ms.port && g.remove(s as u16) && slotmag::take(&sf.state);
+        if ok && c.convert { g.forget_one(); }
+        ok
+    };
+    if !ok { mag_bad(); }
+    sf.pos.store(0, atomic::Ordering::Relaxed);
+    sf.dio.store(c.dio, atomic::Ordering::Relaxed);
+    if c.convert {
+        sf.state.store(slotmag::ST_NONE, atomic::Ordering::Release);
+        sf.ino.store(c.ino, atomic::Ordering::Release);
+        MAG_CONVERTS.fetch_add(1, atomic::Ordering::Relaxed);
+    } else {
+        if !slotmag::publish(&sf.state, &sf.ino, c.ino) {
+            mag_bad();
+            sf.ino.store(c.ino, atomic::Ordering::Release);
+            sf.state.store(slotmag::ST_OWNED, atomic::Ordering::Release);
+        }
+        MAG_CLAIMS.fetch_add(1, atomic::Ordering::Relaxed);
+    }
+}
+
+/// Park free slots until the magazine is topped up. Only in a kept run, as the last thing it does; never grows the
+/// table and never exceeds `PARKED_MAX` parked slots in total.
+#[cold]
+#[inline(never)]
+fn mag_refill(ms: &mut MountState) {
+    let Some(m) = orph_mount(ms.port) else { return };
+    let mut want = {
+        let g = MAG[m].lock();
+        if g.port != ms.port || g.len() >= slotmag::REFILL_LOW || !g.can_park() { return; }
+        slotmag::REFILL_BATCH.min(slotmag::PARKED_MAX - g.parked())
+    };
+    for s in 0..ms.open_files.len() {
+        if want == 0 { break; }
+        if ms.open_files[s].in_use { continue; }
+        let Some(sf) = slot_fast(ms.port, s) else { continue };
+        if !slotmag::park(&sf.state, &sf.ino) { mag_bad(); continue; }
+        ms.open_files[s] = OpenFile { inode: 0, writable: false, in_use: true, parked: true };
+        if s < ms.open_paths.len() { ms.open_paths[s] = None; }
+        if !MAG[m].lock().park(ms.port, s as u16) {
+            mag_bad();
+            ms.open_files[s].in_use = false;
+            ms.open_files[s].parked = false;
+            sf.state.store(slotmag::ST_NONE, atomic::Ordering::Release);
+            break;
+        }
+        MAG_REFILLS.fetch_add(1, atomic::Ordering::Relaxed);
+        want -= 1;
+    }
+}
+
+/// Close of an open file that sits on a parked slot, in any context, with no mount lock: OWNED -> TRANSIT ->
+/// IN_MAG and the slot goes back on the magazine. `Some(ino)` = it was such a slot and this call closed it;
+/// `None` = not a parked slot (or not owned: a double close, or the mount is gone), nothing touched.
+fn mag_release(port: u32, slot: usize) -> Option<u32> {
+    if !mag_enabled() { return None; }
+    let m = orph_mount(port)?;
+    let sf = slot_fast(port, slot)?;
+    if sf.state.load(atomic::Ordering::Acquire) == slotmag::ST_NONE { return None; }
+    let mut g = MAG[m].lock();
+    if g.port != port { return None; }
+    let ino = slotmag::release(&sf.state, &sf.ino)?;
+    if !(slotmag::give_back(&sf.state) && g.give_back(port, slot as u16)) { mag_bad(); }
+    drop(g);
+    MAG_CLOSES.fetch_add(1, atomic::Ordering::Relaxed);
+    Some(ino)
+}
+
+/// What the close of a parked slot owes after `mag_release`: the last close of an inode whose last name is gone.
+/// Only an orphan needs the mount; a close that cannot sleep leaves it to `reap_orphans` (<= 1 s, now that the slot
+/// reads as free).
+fn mag_closed(port: u32, ino: u32) {
+    if ino != 0 && orph_hit(port, ino) && sched::irqctx::can_sleep() {
+        let _ = with_mount(port, |ms| close_tail(ms, ino, true));
+    }
+}
+
+/// Unmount, after the mount's `CP_SEQ` port is cleared: the magazine and every per-index slot state of mount index
+/// `m` are reset, so a close that resolved the mount earlier finds nothing, and the next mount at this index starts
+/// clean. Returns how many slots were owned by open files.
+fn mag_teardown(m: usize) -> usize {
+    let mut g = MAG[m].lock();
+    g.reset(0);
+    mag_clear_tables(m).0
+}
+
+/// Mount, before the mount's port is published at index `m`: the tables must already be clear (counted if not).
+fn mag_setup(m: usize, port: u32) {
+    let mut g = MAG[m].lock();
+    if mag_clear_tables(m) != (0, 0) { mag_bad(); }
+    g.reset(port);
+}
+
+/// Reset every `SLOT_FAST` of index `m` to the unparked, unowned state; the number of owned parked slots found.
+fn mag_clear_tables(m: usize) -> (usize, usize) {
+    let (mut owned, mut other) = (0, 0);
+    for c in SLOT_FAST[m].iter() {
+        let p = c.load(atomic::Ordering::Acquire);
+        if p.is_null() { continue; }
+        for sf in unsafe { (*p).iter() } {
+            match sf.state.load(atomic::Ordering::Relaxed) {
+                slotmag::ST_NONE => {}
+                slotmag::ST_OWNED => owned += 1,
+                _ => other += 1,
+            }
+            slotmag::reset(&sf.state, &sf.ino);
+        }
+    }
+    (owned, other)
+}
+
 
 
 /// `(mount port, inode)` back from a page-cache key.
@@ -3020,9 +3297,8 @@ fn write_at(port: u32, slot: usize, buf: u64, total: usize, at: WritePos, caller
             ms.cred = vfs_server::cred_of(caller_pid);
             if ms.read_only { return Err(-30); } // EROFS
             if io_err(ms.dev) { return Err(-5); } // fail-stop: EIO
-            if slot >= ms.open_files.len() || !ms.open_files[slot].in_use { return Err(-9); }
-            if !ms.open_files[slot].writable { return Err(-13); } // EACCES
-            let ino = ms.open_files[slot].inode;
+            let (ino, wr) = match of_ino(ms, slot) { Some(x) => x, None => return Err(-9) };
+            if !wr { return Err(-13); } // EACCES
             // Per-file fsync (lane fsyncbatch): this change is `ino`'s.
             ms.req_ino = ino;
             if done == 0 { kill_setid(ms, ino); }
@@ -3143,7 +3419,7 @@ fn reap_orphans() {
             list.into_iter().filter(|&ino| reclaim_orphan(ms, ino, false)).collect::<alloc::vec::Vec<u32>>()
         }).unwrap_or_default();
         if !done.is_empty() {
-            with_mount(port, |ms| ms.orphans.retain(|i| !done.contains(i)));
+            with_mount(port, |ms| { ms.orphans.retain(|i| !done.contains(i)); orphan_rebuild(ms); });
         }
     }
 }
@@ -3609,6 +3885,11 @@ fn sit_mark_block_free(ms: &mut MountState, seg: u32, blk_in_seg: u32) {
 /// refund exactly that many against the inode's `i_blocks` — a hole costs
 /// nothing and must not be refunded, or a sparse file's count goes negative.
 fn free_block(ms: &mut MountState, phys: u32) -> bool {
+    if phys == NEW_ADDR {
+        // A reservation owns no device block; it is refunded against i_blocks like a real one.
+        ms.reserved_blocks = ms.reserved_blocks.saturating_sub(1);
+        return true;
+    }
     if let Some((seg, blk)) = blkaddr_to_seg(ms, phys) {
         if ms.cache.poisoned() {
             // A doomed run's changes are discarded: do not mark (and undo)
@@ -4710,7 +4991,7 @@ fn linux_cp_fields(ms: &mut MountState, buf: &mut [u8; BLOCK_SIZE], logs: &Linux
     let rsvd = 9u32.saturating_sub(meta).max(1);
     let ovp = rsvd;
     w64(buf, CP_USER_BLOCK_CNT,  main.saturating_sub(ovp) as u64 * bps as u64);
-    w64(buf, CP_VALID_BLOCK_CNT, ms.valid_blocks);
+    w64(buf, CP_VALID_BLOCK_CNT, ms.valid_blocks + ms.reserved_blocks);
     w32(buf, CP_RSVD_SEG_CNT,    rsvd);
     w32(buf, CP_OVP_SEG_CNT,     ovp);
     // The whole pack is the Linux pack: footer in its last block, the six
@@ -5439,9 +5720,8 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
             // Fail-stop: after an I/O-error drop an acked write may be gone; never report success.
             if io_err(ms.dev) && !ms.read_only { dead = true; }
             let fid = file_id as usize;
-            if per_file && fid < ms.open_files.len() && ms.open_files[fid].in_use {
-                let f = &ms.open_files[fid];
-                ino = f.inode;
+            if let Some((fi, _)) = of_ino(ms, fid).filter(|_| per_file) {
+                ino = fi;
                 if let Some(Some(fp)) = ms.open_paths.get(fid) {
                     let pl = fp.len();
                     let st = pl.saturating_sub(FS_PATH);
@@ -5682,6 +5962,24 @@ fn kill_setid(ms: &mut MountState, ino: u32) {
     inode_set_ctime(iblk, sched::clock_ts());
     nat_update(ms, ino, addr);
 }
+/// The set-id kill a `Serve::kill_priv` asked for (`CX_KILLPRIV` setattr, Linux `file_remove_privs` ->
+/// `notify_change` as the kernel): on the LIVE inode, clear only the S_ISUID/S_ISGID bits that
+/// `setid_kill_bits` selects now AND the request `req` drops. It never sets a bit and never writes back the
+/// rest of a (possibly stale) requested mode, so it cannot undo a concurrent chmod. No owner check (the
+/// writer need not own the file; Serve already decided CAP_FSETID); +i/+a stay EPERM as in notify_change.
+fn kill_setid_req(ms: &mut MountState, ino: u32, req: u32) -> Message {
+    if let Err(e) = check_not_frozen(ms, ino) { return err_reply(e); }
+    let addr = nat_lookup(ms, ino);
+    let mode = inode_mode(ms.cache.read(ms.dev, addr as u64));
+    let kill = xattr::setid_kill_bits(mode) & !(req as u16);
+    if kill == 0 { return ok_reply(); }
+    let iblk = ms.cache.get_mut(ms.dev, addr as u64);
+    w16(iblk, INO_MODE, mode & !kill);
+    inode_set_ctime(iblk, sched::clock_ts());
+    nat_update(ms, ino, addr);
+    maybe_flush(ms);
+    ok_reply()
+}
 /// Data changed: mtime and ctime = now.
 fn inode_touch_mtime(blk: &mut [u8]) { let n = sched::clock_ts(); inode_set_mtime(blk, n); inode_set_ctime(blk, n); }
 /// Linux's `relatime` mount default (the option `/proc/mounts` already claims
@@ -5846,6 +6144,44 @@ fn inode_logical_to_phys(ms: &mut MountState, ino: u32, idx: u64) -> u32 {
 const NEW_ADDR: u32 = 0xFFFF_FFFF;
 #[inline]
 fn data_addr(a: u32) -> u32 { if a == NEW_ADDR { 0 } else { a } }
+
+/// What the allocator can fill: the overprovision and the lx reserve never hold user data.
+fn user_block_cap(ms: &MountState) -> u64 {
+    (ms.sb.seg_cnt_main as u64).saturating_sub(lx_ovp_segs(ms) as u64 + LX_RESERVE_SEGS as u64)
+        * ms.sb.blocks_per_seg as u64
+}
+
+/// One more block (written or reserved) fits: real plus reserved blocks stay under the cap.
+fn space_for_block(ms: &MountState) -> bool {
+    ms.valid_blocks + ms.reserved_blocks < user_block_cap(ms)
+}
+
+/// The slot value already maps something? `reserve` (fallocate) takes any non-hole slot, a write
+/// only a real block (it returns it); a `NEW_ADDR` slot is a hole to a write.
+#[inline]
+fn slot_have(raw: u32, reserve: bool) -> Option<u32> {
+    if reserve { if raw != 0 { Some(1) } else { None } }
+    else { let p = data_addr(raw); if p != 0 { Some(p) } else { None } }
+}
+
+/// Fill a hole (or `NEW_ADDR`) slot of node `nid` at `ofs`: reserve it (`NEW_ADDR`, no device block)
+/// or allocate its block. Returns the slot value to store and whether `i_blocks` grows (a write
+/// into a reservation consumes it, its `i_blocks` was counted at reservation).
+fn slot_fill(ms: &mut MountState, nid: u32, ofs: usize, raw: u32, reserve: bool) -> Option<(u32, bool)> {
+    if reserve {
+        if !space_for_block(ms) { return None; }
+        ms.reserved_blocks += 1;
+        return Some((NEW_ADDR, true));
+    }
+    if raw == NEW_ADDR {
+        let p = alloc_data_owned(ms, nid, ofs)?;
+        ms.reserved_blocks = ms.reserved_blocks.saturating_sub(1);
+        return Some((p, false));
+    }
+    if ms.reserved_blocks != 0 && !space_for_block(ms) { return None; }
+    let p = alloc_data_owned(ms, nid, ofs)?;
+    Some((p, true))
+}
 
 /// `inode_logical_to_phys` keeping `NEW_ADDR` visible.
 fn inode_logical_to_phys_raw(ms: &mut MountState, ino: u32, idx: u64) -> u32 {
@@ -6524,15 +6860,28 @@ fn inode_logical_to_phys_for_write(
     iblkaddr: u32,
     idx: u64,
 ) -> u32 {
+    slot_for_write(ms, iblk, ino, iblkaddr, idx, false)
+}
+
+/// `inode_logical_to_phys_for_write`, or with `reserve` the fallocate flavour: a hole becomes a
+/// `NEW_ADDR` slot (returns 1), an existing slot is left alone (returns non-zero), 0 is ENOSPC.
+fn slot_for_write(
+    ms: &mut MountState,
+    iblk: &mut [u8; BLOCK_SIZE],
+    ino: u32,
+    iblkaddr: u32,
+    idx: u64,
+    reserve: bool,
+) -> u32 {
     let max_direct = inode_max_direct(iblk) as u64;
     if idx < max_direct {
-        let phys = data_addr(inode_get_blkaddr(iblk, idx as usize));
-        if phys != 0 { return phys; }
-        if let Some(new_phys) = alloc_data_owned(ms, ino, idx as usize) {
-            inode_add_blocks(iblk, 1);
-            inode_set_blkaddr(iblk, idx as usize, new_phys);
+        let raw = inode_get_blkaddr(iblk, idx as usize);
+        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some((v, add)) = slot_fill(ms, ino, idx as usize, raw, reserve) {
+            if add { inode_add_blocks(iblk, 1); }
+            inode_set_blkaddr(iblk, idx as usize, v);
             ms.cache.write(ms.dev, iblkaddr as u64, iblk);
-            return new_phys;
+            return if reserve { 1 } else { v };
         }
         return 0;
     }
@@ -6556,13 +6905,13 @@ fn inode_logical_to_phys_for_write(
         }
         let dnblkaddr = nat_lookup(ms, nid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
-        let phys = data_addr(dnode_get_blkaddr(&dnblk_copy, rem as usize));
-        if phys != 0 { return phys; }
-        if let Some(new_phys) = alloc_data_owned(ms, nid, rem as usize) {
-            inode_add_blocks(iblk, 1);
-            dnode_set_blkaddr(&mut dnblk_copy, rem as usize, new_phys);
+        let raw = dnode_get_blkaddr(&dnblk_copy, rem as usize);
+        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some((v, add)) = slot_fill(ms, nid, rem as usize, raw, reserve) {
+            if add { inode_add_blocks(iblk, 1); }
+            dnode_set_blkaddr(&mut dnblk_copy, rem as usize, v);
             set_footer_ino(&mut dnblk_copy, ino); ms.cache.write(ms.dev, dnblkaddr as u64, &dnblk_copy);
-            return new_phys;
+            return if reserve { 1 } else { v };
         }
         return 0;
     }
@@ -6583,13 +6932,13 @@ fn inode_logical_to_phys_for_write(
         }
         let dnblkaddr = nat_lookup(ms, nid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
-        let phys = data_addr(dnode_get_blkaddr(&dnblk_copy, rem as usize));
-        if phys != 0 { return phys; }
-        if let Some(new_phys) = alloc_data_owned(ms, nid, rem as usize) {
-            inode_add_blocks(iblk, 1);
-            dnode_set_blkaddr(&mut dnblk_copy, rem as usize, new_phys);
+        let raw = dnode_get_blkaddr(&dnblk_copy, rem as usize);
+        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some((v, add)) = slot_fill(ms, nid, rem as usize, raw, reserve) {
+            if add { inode_add_blocks(iblk, 1); }
+            dnode_set_blkaddr(&mut dnblk_copy, rem as usize, v);
             set_footer_ino(&mut dnblk_copy, ino); ms.cache.write(ms.dev, dnblkaddr as u64, &dnblk_copy);
-            return new_phys;
+            return if reserve { 1 } else { v };
         }
         return 0;
     }
@@ -6626,13 +6975,13 @@ fn inode_logical_to_phys_for_write(
         }
         let dnblkaddr = nat_lookup(ms, dnid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
-        let phys = data_addr(dnode_get_blkaddr(&dnblk_copy, dnode_off as usize));
-        if phys != 0 { return phys; }
-        if let Some(new_phys) = alloc_data_owned(ms, dnid, dnode_off as usize) {
-            inode_add_blocks(iblk, 1);
-            dnode_set_blkaddr(&mut dnblk_copy, dnode_off as usize, new_phys);
+        let raw = dnode_get_blkaddr(&dnblk_copy, dnode_off as usize);
+        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some((v, add)) = slot_fill(ms, dnid, dnode_off as usize, raw, reserve) {
+            if add { inode_add_blocks(iblk, 1); }
+            dnode_set_blkaddr(&mut dnblk_copy, dnode_off as usize, v);
             set_footer_ino(&mut dnblk_copy, ino); ms.cache.write(ms.dev, dnblkaddr as u64, &dnblk_copy);
-            return new_phys;
+            return if reserve { 1 } else { v };
         }
         return 0;
     }
@@ -6668,13 +7017,13 @@ fn inode_logical_to_phys_for_write(
         }
         let dnblkaddr = nat_lookup(ms, dnid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
-        let phys = data_addr(dnode_get_blkaddr(&dnblk_copy, dnode_off as usize));
-        if phys != 0 { return phys; }
-        if let Some(new_phys) = alloc_data_owned(ms, dnid, dnode_off as usize) {
-            inode_add_blocks(iblk, 1);
-            dnode_set_blkaddr(&mut dnblk_copy, dnode_off as usize, new_phys);
+        let raw = dnode_get_blkaddr(&dnblk_copy, dnode_off as usize);
+        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some((v, add)) = slot_fill(ms, dnid, dnode_off as usize, raw, reserve) {
+            if add { inode_add_blocks(iblk, 1); }
+            dnode_set_blkaddr(&mut dnblk_copy, dnode_off as usize, v);
             set_footer_ino(&mut dnblk_copy, ino); ms.cache.write(ms.dev, dnblkaddr as u64, &dnblk_copy);
-            return new_phys;
+            return if reserve { 1 } else { v };
         }
         return 0;
     }
@@ -6726,13 +7075,13 @@ fn inode_logical_to_phys_for_write(
         }
         let dnblkaddr = nat_lookup(ms, dnid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
-        let phys = data_addr(dnode_get_blkaddr(&dnblk_copy, dnode_off as usize));
-        if phys != 0 { return phys; }
-        if let Some(new_phys) = alloc_data_owned(ms, dnid, dnode_off as usize) {
-            inode_add_blocks(iblk, 1);
-            dnode_set_blkaddr(&mut dnblk_copy, dnode_off as usize, new_phys);
+        let raw = dnode_get_blkaddr(&dnblk_copy, dnode_off as usize);
+        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some((v, add)) = slot_fill(ms, dnid, dnode_off as usize, raw, reserve) {
+            if add { inode_add_blocks(iblk, 1); }
+            dnode_set_blkaddr(&mut dnblk_copy, dnode_off as usize, v);
             set_footer_ino(&mut dnblk_copy, ino); ms.cache.write(ms.dev, dnblkaddr as u64, &dnblk_copy);
-            return new_phys;
+            return if reserve { 1 } else { v };
         }
         return 0;
     }
@@ -7147,43 +7496,81 @@ impl MountState {
 
 fn handle_close(ms: &mut MountState, file_id: u64) -> Message {
     let slot = file_id as usize;
+    if slot < ms.open_files.len() && ms.open_files[slot].parked {
+        // A parked slot is closed through the magazine before any ordinary close path (`release`,
+        // `close_slot_raw`); arriving here is a bug. Count it and close it the parked way, never as an ordinary
+        // slot: `in_use` stays set and the magazine owns the slot.
+        mag_bad();
+        if let Some(ino) = mag_release(ms.port, slot) { close_tail(ms, ino, true); }
+        return ok_reply();
+    }
     if slot < ms.open_files.len() && of_log(ms, slot) {
         let was_open = ms.open_files[slot].in_use;
-        let ino = ms.open_files[slot].inode;
+        let ino = of_ino(ms, slot).map_or(0, |x| x.0);
         ms.open_files[slot].in_use = false;
-        if !ms.cache.poisoned() {
-            slot_closed(ms.port, slot);
-            // The last close of a file whose last name is gone: its pages
-            // will never be read again.
-            let key = page_cache_key(ms.port, ino);
-            if was_open && mm::pagecache::is_orphan(key) && !ino_is_open(ms, ino) {
-                mm::pagecache::drop_file(key);
-            }
-        }
-        // The last close of an inode whose last name is gone (unlink or
-        // rmdir while open): reclaim it now (lane f2fsync; it used to leak,
-        // e.g. every directory `rm -rf` removed through an open descriptor).
-        // A mapping that outlives the last close is handled by `reap_orphans`.
-        // Only an inode unlinked while open is in `ms.orphans` (every such path pushes it); the others used to
-        // pay an open-file scan, the MMAP_PINS lock and an inode-block read per close.
-        if was_open && ino != 0 && ms.orphans.contains(&ino) && !ino_is_open(ms, ino) {
-            // Done with it: drop the id so a stale entry cannot outlive the
-            // inode (skipped when the cache is poisoned: a doomed run is
-            // undone and the inode lives on).
-            if reclaim_orphan(ms, ino, false) && !ms.cache.poisoned() {
-                ms.orphans.retain(|&i| i != ino);
-            }
-        }
+        if !ms.cache.poisoned() { slot_closed(ms.port, slot); }
+        close_tail(ms, ino, was_open);
     }
     ok_reply()
 }
 
+/// What the last close of `ino` owes once its slot reads as closed.
+fn close_tail(ms: &mut MountState, ino: u32, was_open: bool) {
+    if !ms.cache.poisoned() {
+        // The last close of a file whose last name is gone: its pages
+        // will never be read again.
+        let key = page_cache_key(ms.port, ino);
+        if was_open && mm::pagecache::is_orphan(key) && !ino_is_open(ms, ino) {
+            mm::pagecache::drop_file(key);
+        }
+    }
+    // The last close of an inode whose last name is gone (unlink or
+    // rmdir while open): reclaim it now (lane f2fsync; it used to leak,
+    // e.g. every directory `rm -rf` removed through an open descriptor).
+    // A mapping that outlives the last close is handled by `reap_orphans`.
+    // Only an inode unlinked while open is in `ms.orphans` (every such path pushes it); the others used to
+    // pay an open-file scan, the MMAP_PINS lock and an inode-block read per close.
+    if was_open && ino != 0 && ms.orphans.contains(&ino) && !ino_is_open(ms, ino) {
+        // Done with it: drop the id so a stale entry cannot outlive the
+        // inode (skipped when the cache is poisoned: a doomed run is
+        // undone and the inode lives on).
+        if reclaim_orphan(ms, ino, false) && !ms.cache.poisoned() {
+            ms.orphans.retain(|&i| i != ino);
+            orphan_rebuild(ms);
+        }
+    }
+}
+
 /// True if any open descriptor on this mount still names `ino`.
 ///
+/// Owner inode of a parked slot (0 = free in the magazine).
+fn parked_ino(port: u32, slot: usize) -> u32 {
+    slot_fast(port, slot).map_or(0, |s| s.ino.load(atomic::Ordering::Acquire))
+}
+
+/// `(inode, writable)` of open slot `slot`, `None` when it is out of range, free or an unowned parked slot.
+/// A parked slot is owned by `SLOT_FAST` and is never writable.
+fn of_ino(ms: &MountState, slot: usize) -> Option<(u32, bool)> {
+    let f = ms.open_files.get(slot)?;
+    if !f.in_use { return None; }
+    if f.parked {
+        let i = parked_ino(ms.port, slot);
+        return if i != 0 { Some((i, false)) } else { None };
+    }
+    Some((f.inode, f.writable))
+}
+
+/// The free decision of inode `ino` under the lock: true = it is held open, so it must be orphaned, not freed.
+/// The fast open path will kill its open-cache entry here (lane f2fsfopen); today this is `ino_is_open`. Not for the
+/// error-map sweep, which only reads open state.
+fn open_for_free(ms: &MountState, ino: u32) -> bool {
+    ino_is_open(ms, ino)
+}
+
 /// Reclaim must skip an inode that is open — see the unlink path. Cheap linear
 /// scan over the slots this mount has grown to.
 fn ino_is_open(ms: &MountState, ino: u32) -> bool {
-    ms.open_files.iter().any(|f| f.in_use && f.inode == ino)
+    ms.open_files.iter().enumerate().any(|(s, f)| f.in_use && if f.parked { parked_ino(ms.port, s) == ino } else { f.inode == ino })
         || MMAP_PINS.lock().iter().any(|&(port, i)| port == ms.port && i == ino)
 }
 
@@ -7192,8 +7579,8 @@ fn ino_is_open(ms: &MountState, ino: u32) -> bool {
 /// True when the inode needs no more tracking: reclaimed now, already freed,
 /// or linked again. False while it is still held.
 fn reclaim_orphan(ms: &mut MountState, ino: u32, ignore_pins: bool) -> bool {
-    let held = if ignore_pins { ms.open_files.iter().any(|f| f.in_use && f.inode == ino) }
-               else { ino_is_open(ms, ino) };
+    let held = if ignore_pins { ms.open_files.iter().enumerate().any(|(s, f)| f.in_use && if f.parked { parked_ino(ms.port, s) == ino } else { f.inode == ino }) }
+               else { open_for_free(ms, ino) };
     if held { return false; }
     let a = nat_lookup(ms, ino);
     if a == 0 { return true; }
@@ -7473,11 +7860,11 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
     const PUNCH_HOLE: u64 = 0x02;
     const ZERO_RANGE: u64 = 0x10;
     let slot = file_id as usize;
-    if slot >= ms.open_files.len() || !ms.open_files[slot].in_use { return err_reply(-9); }
-    if !ms.open_files[slot].writable { return err_reply(-9); } // EBADF, as Linux
+    let (ino, wr) = match of_ino(ms, slot) { Some(x) => x, None => return err_reply(-9) };
+    if !wr { return err_reply(-9); } // EBADF, as Linux
     {
         // Linux vfs_fallocate: immutable accepts nothing, append-only only a pure extension.
-        let ia = nat_lookup(ms, ms.open_files[slot].inode);
+        let ia = nat_lookup(ms, ino);
         let fl = if ia == 0 { 0 } else { r32(ms.cache.read(ms.dev, ia as u64), INO_FLAGS) };
         if fl & 0x10 != 0 || (fl & 0x20 != 0 && mode & !KEEP_SIZE != 0) { return err_reply(-1); } // EPERM
     }
@@ -7485,7 +7872,6 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
     if mode & PUNCH_HOLE != 0 && (mode & KEEP_SIZE == 0 || mode & ZERO_RANGE != 0) { return err_reply(-95); }
     if len == 0 { return err_reply(-22); }
     let end = match offset.checked_add(len) { Some(e) if e <= i64::MAX as u64 => e, _ => return err_reply(-27) };
-    let ino = ms.open_files[slot].inode;
     let bs = BLOCK_SIZE as u64;
     let key = page_cache_key(ms.port, ino);
     data_changed(ms, ino);
@@ -7495,13 +7881,14 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
     let new_size = if mode & KEEP_SIZE == 0 { old_size.max(end) } else { old_size };
 
     if mode & (PUNCH_HOLE | ZERO_RANGE) == 0 {
-        // Reservation: a zero-filled block for every hole of the range.
+        // Reservation: a `NEW_ADDR` slot for every hole of the range (no device block, counted in
+        // `reserved_blocks`); a later write allocates the real block and consumes the reservation.
         let mut iblk = read_block_copy(ms, iblkaddr);
         let mut ok = true;
         let mut new_size = new_size;
         for idx in offset / bs..=(end - 1) / bs {
             ms.cache.wctx = ino;
-            let phys = inode_logical_to_phys_for_write(ms, &mut iblk, ino, iblkaddr, idx);
+            let phys = slot_for_write(ms, &mut iblk, ino, iblkaddr, idx, true);
             ms.cache.wctx = 0;
             if phys == 0 {
                 ok = false;
@@ -7582,8 +7969,7 @@ fn handle_ioctl(ms: &mut MountState, file_id: u64, cmd: u64, arg: u64, cred: &xa
     const FS_IOC_SETFLAGS: u64 = 0x4008_6602;
     const FS_IOC_FIEMAP: u64 = 0xc020_660b;
     let slot = file_id as usize;
-    if slot >= ms.open_files.len() || !ms.open_files[slot].in_use { return err_reply(-9); }
-    let ino = ms.open_files[slot].inode;
+    let ino = match of_ino(ms, slot) { Some(x) => x.0, None => return err_reply(-9) };
     let iblkaddr = nat_lookup(ms, ino);
     if iblkaddr == 0 { return err_reply(-9); }
     match cmd {
@@ -7666,6 +8052,39 @@ fn slot_span(ms: &mut MountState, ino: u32, idx: u64) -> (u32, u64) {
         return if dnid == 0 { (0, apd - off) } else { (slot(ms, dnid, off), 1) };
     }
     (0, u64::MAX / 2)
+}
+
+/// Number of `NEW_ADDR` slots of regular file `ino`.
+fn count_new_addr(ms: &mut MountState, ino: u32) -> u64 {
+    if inode_is_inline_data(ms, ino) { return 0; }
+    let mut n = 0u64;
+    let mut idx = 0u64;
+    loop {
+        let (raw, span) = slot_span(ms, ino, idx);
+        if span >= u64::MAX / 2 { break; }
+        if raw == NEW_ADDR { n += 1; }
+        idx += if raw != 0 { 1 } else { span };
+    }
+    n
+}
+
+/// Mount-time recount of every reservation of the volume (walks the NAT for regular files).
+fn count_reserved_blocks(ms: &mut MountState) -> u64 {
+    let last = ms.cp.next_free_nid.min(ms.sb.seg_cnt_nat / 2 * ms.sb.blocks_per_seg * NAT_ENTRY_PER_BLK as u32);
+    let mut total = 0u64;
+    let mut nid = ms.sb.root_ino;
+    while nid < last {
+        let ia = nat_lookup(ms, nid);
+        if ia != 0 {
+            let is_ino = r32(ms.cache.read(ms.dev, (ms.sb.nat_addr(nid / NAT_ENTRY_PER_BLK as u32)) as u64),
+                (nid % NAT_ENTRY_PER_BLK as u32) as usize * NAT_ENTRY_SIZE + 1) == nid;
+            if is_ino && inode_mode(ms.cache.read(ms.dev, ia as u64)) & S_IFMT == S_IFREG {
+                total += count_new_addr(ms, nid);
+            }
+        }
+        nid += 1;
+    }
+    total
 }
 
 fn inode_is_inline_data(ms: &mut MountState, ino: u32) -> bool {
@@ -8045,17 +8464,81 @@ pub fn mount_with_opts(dev_idx: usize, mount_point: &'static str, owner_pid: u32
 /// volume on a disk the block layer refuses to write (an NVMe disk without
 /// `nvme.rw=1`).
 pub fn mount_with(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_only: bool) -> Option<u32> {
+    // No sharing: a device that is already mounted is a failure here (boot-time callers never mount twice).
+    match mount_dev(dev_idx, mount_point, owner_pid, read_only, None) { MountRes::New(p) => Some(p), _ => None }
+}
+
+/// What `mount_shared` did.
+pub enum MountRes {
+    /// A fresh instance now serves the device at the mount point; its IPC port.
+    New(u32),
+    /// The device was already mounted: the mount point now shows that same instance (a second vfsmount, as Linux
+    /// `get_tree_bdev` reuses the superblock).
+    Attached,
+    /// The device is mounted with the opposite read-only state (Linux: "would change RO state", EBUSY).
+    Busy,
+    /// Not mounted; the errno.
+    Failed(isize),
+}
+
+/// Mount the volume of `dev_idx` at `mount_point` (`ns_mp`: the same place as the caller's namespace spells it; `nosuid`: set-ID bits ignored below the new mount). When
+/// the device is already mounted with the same read-only state, the instance is shared: refcounted by its mounts
+/// (the primary and the f2fs aliases at their mount points), torn down by the last umount. The decision and the
+/// attachment happen under the mount-table lock, so two instances never start on one device.
+pub fn mount_shared(dev_idx: usize, mount_point: &'static str, ns_mp: &[u8], read_only: bool, nosuid: bool, data: &str) -> MountRes {
+    if data.split(',').any(|o| o == "fscore=0" || o == "fscore=1") {
+        dbg_str("[f2fs] mount option fscore=0|1 ignored: f2fs is always served by fscore\n");
+    }
+    mount_dev(dev_idx, mount_point, 0, read_only, Some((ns_mp, nosuid)))
+}
+
+fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_only: bool, share: Option<(&[u8], bool)>) -> MountRes {
     if !F2FS_SHRINKER_REG.swap(true, atomic::Ordering::Relaxed) { mm::shrink::register(&F2FS_SHRINKER); }
     // Pin the device from the first I/O (superblock) until the mount is registered: an rmmod of the
     // module that owns the disk sees the pin as busy.
     let dev = virtio_blk::dev_path(dev_idx);
     vfs_server::pin_mounting(dev);
-    let r = mount_with_pinned(dev_idx, mount_point, owner_pid, read_only);
+    let mut shared = None;
+    let r = mount_with_pinned(dev_idx, mount_point, owner_pid, read_only, share, &mut shared);
     vfs_server::unpin_mounting(dev);
-    r
+    match (shared, r) { (Some(o), _) => o, (None, Some(p)) => MountRes::New(p), (None, None) => MountRes::Failed(-1) }
 }
 
-fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, mut read_only: bool) -> Option<u32> {
+/// The mount-table half of mounting an already mounted device (call with the table locked): None when no instance serves
+/// `dev_idx`; otherwise the outcome. `share` None = not allowed (EBUSY); a read-only state that differs from the
+/// instance's is EBUSY; else the mount point `mp` becomes another mount of the instance.
+fn shared_outcome(mounts: &MountsGuard, dev_idx: usize, read_only: bool, share: Option<(&[u8], bool)>) -> Option<MountRes> {
+    let ms = mounts.iter().flatten().find(|m| m.dev == dev_idx)?;
+    // Its last mount is being torn down (`unmount_ex` left the lock to unregister): no new mount may join it.
+    if ms.unmounting { return Some(MountRes::Busy); }
+    let Some((mp, nosuid)) = share else {
+        dbg_str("[F2FS] device already mounted; not mounting a second instance\n");
+        return Some(MountRes::Failed(-16));
+    };
+    if ms.read_only != read_only {
+        dbg_str("[F2FS] device already mounted with the opposite read-only state\n");
+        return Some(MountRes::Busy);
+    }
+    if mp == b"/" { return Some(MountRes::Busy); }
+    // Where the volume is registered NOW: `mount_prefix` is the one it was mounted at, stale after a pivot_root (the root volume).
+    let src = vfs_server::mount_prefix_by_port(ms.port).unwrap_or(ms.mount_prefix);
+    match vfs_server::alias::add(mp, src.as_bytes(), "f2fs", virtio_blk::dev_path(dev_idx).as_bytes()) {
+        Ok(()) => {
+            if read_only { vfs_server::alias::set_flags(mp, vfs_server::mnt::MNT_RDONLY); }
+            if !nosuid { vfs_server::alias::set_suid(mp, true); }
+            Some(MountRes::Attached)
+        }
+        Err(e) => Some(MountRes::Failed(e as isize)),
+    }
+}
+
+fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, mut read_only: bool,
+                     share: Option<(&[u8], bool)>, shared_out: &mut Option<MountRes>) -> Option<u32> {
+    // Already mounted: share it (or refuse) before any further read of the volume.
+    {
+        let mounts = lock_mounts();
+        if let Some(r) = shared_outcome(&mounts, dev_idx, read_only, share) { *shared_out = Some(r); return None; }
+    }
     // Read and parse superblock
     let mut block0 = [0u8; BLOCK_SIZE];
     if !virtio_blk::read_block(dev_idx, 0, &mut block0) { return None; }
@@ -8273,6 +8756,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
 
     // Allocate a slot in the global mount table
     let mut mounts = lock_mounts();
+    // Atomic decision: another mount may have installed this device since the early check. Never two instances on one device.
+    if let Some(r) = shared_outcome(&mounts, dev_idx, read_only, share) { *shared_out = Some(r); return None; }
     let slot_idx = mounts.iter().position(|s| s.is_none())?;
 
     let port = port::create(owner_pid)?;
@@ -8317,12 +8802,17 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).first_dirty_ns).write(0);
         core::ptr::addr_of_mut!((*p).last_cp_pos).write([u32::MAX; 6]);
         core::ptr::addr_of_mut!((*p).valid_blocks).write(0);
+        core::ptr::addr_of_mut!((*p).reserved_blocks).write(0);
         core::ptr::addr_of_mut!((*p).valid_nodes).write(0);
         core::ptr::addr_of_mut!((*p).cred).write(xattr::Cred::ROOT);
         core::ptr::addr_of_mut!((*p).walk_err).write(0);
         core::ptr::addr_of_mut!((*p).read_only).write(read_only);
         core::ptr::addr_of_mut!((*p).of_undo).write([(0, OpenFile::empty()); OF_UNDO_MAX]);
         core::ptr::addr_of_mut!((*p).of_undo_n).write(0);
+        core::ptr::addr_of_mut!((*p).mag_claim).write(MagClaim::NONE);
+        core::ptr::addr_of_mut!((*p).mag_want).write(false);
+        core::ptr::addr_of_mut!((*p).unmounting).write(false);
+        let _ = mag_enabled();
         core::ptr::addr_of_mut!((*p).ino_mod).write(alloc::vec![0u64; INO_MOD_SLOTS]);
         core::ptr::addr_of_mut!((*p).mod_global).write(0);
         core::ptr::addr_of_mut!((*p).req_ino).write(0);
@@ -8347,6 +8837,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let s = &CP_SEQ[slot_idx];
     s.done.store(s.started.load(atomic::Ordering::SeqCst), atomic::Ordering::SeqCst);
     durable::committed_init(slot_idx, cp.ver);
+    mag_setup(slot_idx, port);
     s.port.store(port, atomic::Ordering::Release);
     durable::crash_arm(dev_idx, mount_point);
     if let Some(ms) = mounts[slot_idx].as_deref_mut() {
@@ -8384,6 +8875,25 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             dbg_dec(reaped);
             dbg_str("\n");
         }
+        // Fallocate reservations (`NEW_ADDR` slots) are in no SIT: the checkpoint's block count
+        // carries them. A disagreement or a roll-forward means the count is stale: recount.
+        // Read-only mounts need it too (a later remount rw would checkpoint the count). Without
+        // a roll-forward or a reaped orphan the checkpoint's surplus over the SIT is exactly the
+        // reservations; otherwise walk the NAT.
+        if recovered > 0 || reaped > 0 || ms.sb.native {
+            ms.reserved_blocks = count_reserved_blocks(ms);
+        } else {
+            ms.reserved_blocks = ms.cp.valid_blocks.saturating_sub(ms.valid_blocks);
+            // Debug cross-check (f2fs.reservecheck=1): the fast count must equal the NAT walk.
+            if drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
+                let walked = count_reserved_blocks(ms);
+                dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
+                dbg_dec(ms.reserved_blocks as usize);
+                dbg_str(" ");
+                dbg_dec(walked as usize);
+                dbg_str("\n");
+            }
+        }
         // lxchain (H1/B): on a Linux-format volume, or after a CP that carries the
         // chain flag, commit a non-umount CP before accepting writes, so a
         // stale chain stamped against the old CP is dead and the first fsync
@@ -8406,6 +8916,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // The block registry's `/dev/<name>` (vdb, sda2, …), for /proc/mounts.
     let device_str = virtio_blk::dev_path(dev_idx);
     fsimpl::attach(port, mount_point, read_only);
+    vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::F2FS);
     vfs_server::register_mount(mount_point, port, device_str, "f2fs");
     vfs_server::set_mount_rdonly_by_port(port, read_only);
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &F2FS_FAST); }
@@ -8432,10 +8943,10 @@ pub fn pread_by_port(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64
     }
     let resolve = |ms: &MountState| -> Result<(u32, u64), isize> {
         let idx = file_id as usize;
-        if idx >= ms.open_files.len() || !ms.open_files[idx].in_use {
-            return Err(-9); // EBADF
+        match of_ino(ms, idx) {
+            Some((i, _)) => Ok((i, pos)),
+            None => Err(-9), // EBADF
         }
-        Ok((ms.open_files[idx].inode, pos))
     };
     read_unlocked(port, dst, len, &resolve, None)
 }
@@ -8471,8 +8982,7 @@ pub fn inode_by_port(port: u32, file_id: u64) -> Option<u32> {
         if let Some(ref ms) = slot {
             if ms.port == port {
                 let idx = file_id as usize;
-                if idx >= ms.open_files.len() || !ms.open_files[idx].in_use { return None; }
-                return Some(ms.open_files[idx].inode);
+                return of_ino(ms, idx).map(|x| x.0);
             }
         }
     }
@@ -8500,6 +9010,8 @@ pub fn close_by_port(port: u32, file_id: u64) {
 
 /// Close open-file slot `file_id` of the mount at `port` (no descriptor translation).
 fn close_slot_raw(port: u32, file_id: u64) {
+    // A parked slot is closed lock-free through the magazine (this context may not sleep).
+    if let Some(ino) = mag_release(port, file_id as usize) { mag_closed(port, ino); return; }
     let mut mounts = if sched::irqctx::can_sleep() {
         lock_mounts()
     } else {
@@ -8513,8 +9025,13 @@ fn close_slot_raw(port: u32, file_id: u64) {
             if ms.port == port {
                 let idx = file_id as usize;
                 if idx < ms.open_files.len() {
-                    ms.open_files[idx].in_use = false;
-                    slot_closed(port, idx);
+                    if ms.open_files[idx].parked {
+                        mag_bad();
+                        if let Some(ino) = mag_release(port, idx) { close_tail(ms, ino, true); }
+                    } else {
+                        ms.open_files[idx].in_use = false;
+                        slot_closed(port, idx);
+                    }
                 }
                 return;
             }
@@ -8522,23 +9039,138 @@ fn close_slot_raw(port: u32, file_id: u64) {
     }
 }
 
+/// One mounted volume as `/sys/fs/f2fs/<dev>` shows it (servers/sysfs).
+pub struct SysfsMount {
+    /// Device node name without `/dev/` (`vda`, `nvme0n1p2`).
+    pub dev: alloc::string::String,
+    pub main_blkaddr: u32,
+    pub segment_count_main: u32,
+    /// Approximate (full segments' worth of valid blocks subtracted from the main area).
+    pub free_segments: u32,
+    pub valid_blocks: u64,
+    pub valid_nodes: u64,
+    pub features: u32,
+    pub cp_version: u64,
+    pub read_only: bool,
+}
+
+/// Snapshot of every mounted f2fs volume for `/sys/fs/f2fs` (process context: takes the mount table).
+pub fn sysfs_mounts() -> alloc::vec::Vec<SysfsMount> {
+    let mounts = lock_mounts();
+    mounts.iter().flatten().map(|m| {
+        let p = virtio_blk::dev_path(m.dev);
+        let bps = m.sb.blocks_per_seg.max(1) as u64;
+        let used = (m.valid_blocks + bps - 1) / bps;
+        SysfsMount {
+            dev: alloc::string::String::from(p.rsplit('/').next().unwrap_or(p)),
+            main_blkaddr: m.sb.main_blkaddr,
+            segment_count_main: m.sb.seg_cnt_main,
+            free_segments: (m.sb.seg_cnt_main as u64).saturating_sub(used) as u32,
+            valid_blocks: m.valid_blocks,
+            valid_nodes: m.valid_nodes,
+            features: m.sb.feat,
+            cp_version: m.cp.ver,
+            read_only: m.read_only,
+        }
+    }).collect()
+}
+
 /// True when an F2FS volume is mounted on block device `dev_idx`.
 pub fn dev_mounted(dev_idx: usize) -> bool {
     lock_mounts().iter().any(|s| s.as_ref().map_or(false, |m| m.dev == dev_idx))
 }
 
+/// IPC port of the volume mounted at `prefix`.
+pub fn port_of_prefix(prefix: &str) -> Option<u32> {
+    lock_mounts().iter().find_map(|s| s.as_ref().filter(|m| m.mount_prefix == prefix).map(|m| m.port))
+}
+
+/// Is the volume mounted at `prefix` also shown at another mount point (`mount_shared`)?
+pub fn has_other_mounts(prefix: &str) -> bool { !vfs_server::alias::f2fs_mounts_of(prefix.as_bytes()).is_empty() }
+
+/// Write back every dirty page (mapped ones too) of the volume on `port`, before `unmount` takes the mount lock.
+pub fn flush_all(port: u32) { fsimpl::flush_all(port); }
+
 /// Unmount the F2FS volume mounted at `mount_point`.
 /// Returns true on success, false if no volume was mounted at that point.
-pub fn unmount(mount_point: &str) -> bool {
+pub fn unmount(mount_point: &str) -> bool { unmount_ex(mount_point) == Some(0) }
+
+/// Another mount of the volume at `mount_point` is still there (`mount_shared`), so the volume must outlive this one.
+/// Under the mount-table lock: the first of those takes over the instance (the registration moves to its mount point), so
+/// the last umount of any of them stops the volume. None = no other mount remains (the caller unmounts the volume
+/// as usual); Some(0) = this mount is gone, the volume lives on; Some(-16) = busy (the volume's root, a mount nested in it).
+pub fn leave_shared(mount_point: &str) -> Option<isize> {
     let mut mounts = lock_mounts();
+    let slot_idx = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point))?;
+    let others = vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes());
+    if others.is_empty() { return None; }
+    // The volume's root and a volume with mounts nested inside it cannot change place.
+    if mount_point == "/"
+        || vfs_server::list_mounts().iter().any(|e| e.in_use && e.prefix != mount_point && vfs_server::alias::under(e.prefix.as_bytes(), mount_point.as_bytes()))
+        || vfs_server::alias::any_mountpoint_below(mount_point.as_bytes()) {
+        return Some(-16);
+    }
+    for mp in others {
+        let ms = mounts[slot_idx].as_deref_mut()?;
+        let moved = vfs_server::alias::promote(mount_point.as_bytes(), &mp, |new| {
+            let Ok(n) = core::str::from_utf8(new) else { return false };
+            let n: &'static str = Box::leak(alloc::string::String::from(n).into_boxed_str());
+            if !vfs_server::rename_mount(mount_point, n) { return false; }
+            ms.mount_prefix = n;
+            true
+        });
+        if moved { return Some(0); }
+    }
+    // The other mounts are all gone or refused to take over: if one still stands, the volume stays.
+    if vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() { None } else { Some(-16) }
+}
+
+/// [`unmount`] with the errno: None = no volume is mounted at `mount_point`; Some(0) = unmounted; Some(-16) = another
+/// mount of the volume appeared since `leave_shared` (the volume stays mounted; use that first).
+pub fn unmount_ex(mount_point: &str) -> Option<isize> {
+    // The mount leaves the fscore registry before F2FS_MOUNTS is taken (see `fsimpl::unregister_early`). Once the lock
+    // is held the mount at the prefix must still be the one that was unregistered; if it changed meanwhile (another
+    // unmount, or an unmount + remount), the Serve we took belongs to a dead mount: shut it down outside the lock and retry.
+    let (mut mounts, early_sv) = loop {
+        // Decided under the lock BEFORE it is left to unregister: a mount still showing the volume keeps it, and
+        // `unmounting` makes every further mount of the device EBUSY until the teardown is done (re-registering the
+        // Serve under F2FS_MOUNTS would deadlock against an open in flight, see `unregister_early`).
+        let early_port = {
+            let mut g = lock_mounts();
+            match g.iter_mut().flatten().find(|m| m.mount_prefix == mount_point) {
+                Some(m) => {
+                    if !vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() { return Some(-16); }
+                    m.unmounting = true;
+                    Some(m.port)
+                }
+                None => None,
+            }
+        };
+        let early_sv = early_port.and_then(fsimpl::unregister_early);
+        let g = lock_mounts();
+        let cur = g.iter().flatten().find(|m| m.mount_prefix == mount_point).map(|m| m.port);
+        if cur == early_port { break (g, early_sv); }
+        drop(g);
+        if let Some(sv) = early_sv { sv.shutdown(); }
+    };
     if let Some(slot_idx) = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point)) {
+        // Unreachable while `unmounting` holds new mounts off; kept as a guard. The Serve goes back OUTSIDE the lock.
+        if !vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() {
+            let port = mounts[slot_idx].as_deref_mut().map(|ms| { ms.unmounting = false; ms.port });
+            drop(mounts);
+            if let (Some(sv), Some(port)) = (early_sv, port) { fscore::serve::register(port, sv); }
+            return Some(-16);
+        }
         if let Some(mut ms) = mounts[slot_idx].take() {
-            fsimpl::detach(ms.port);
+            fsimpl::detach(ms.port, early_sv);
+            vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::F2FS);
             // Flush cache and checkpoint, marked as a clean unmount.
             // Orphans still held by a mapping go first (lane f2fsfu).
             if !ms.read_only {
                 for ino in core::mem::take(&mut ms.orphans) { reclaim_orphan(&mut ms, ino, true); }
-                write_checkpoint(&mut ms, true);
+                orphan_rebuild(&ms);
+                // A failed checkpoint (I/O error) still tears down, like Linux; report it once.
+                if !write_checkpoint(&mut ms, true) { dbg_str("[F2FS] unmount: umount checkpoint failed\n"); }
             }
             if ms.cache.icsum.is_some() {
                 dbg_str("[F2FS] inode checksums at unmount: ok ");
@@ -8556,6 +9188,18 @@ pub fn unmount(mount_point: &str) -> bool {
                 dbg_str("\n");
             }
             CP_SEQ[slot_idx].port.store(0, atomic::Ordering::Release);
+            // The magazine and the per-index slot tables are reset for the next mount at this index (a close that
+            // resolved this mount earlier now finds the magazine owned by no one).
+            let busy = mag_teardown(slot_idx);
+            if MAG_CLAIMS.load(atomic::Ordering::Relaxed) + MAG_CONVERTS.load(atomic::Ordering::Relaxed) != 0 || MAG_BAD.load(atomic::Ordering::Relaxed) != 0 {
+                dbg_str("[F2FS] slotmag: claims "); dbg_dec(MAG_CLAIMS.load(atomic::Ordering::Relaxed) as usize);
+                dbg_str(" converts "); dbg_dec(MAG_CONVERTS.load(atomic::Ordering::Relaxed) as usize);
+                dbg_str(" refills "); dbg_dec(MAG_REFILLS.load(atomic::Ordering::Relaxed) as usize);
+                dbg_str(" closes "); dbg_dec(MAG_CLOSES.load(atomic::Ordering::Relaxed) as usize);
+                dbg_str(" busy-at-unmount "); dbg_dec(busy);
+                dbg_str(" bad "); dbg_dec(MAG_BAD.load(atomic::Ordering::Relaxed) as usize);
+                dbg_str("\n");
+            }
             // Queued fast closes and deferred closes of this port die with the mount.
             {
                 let mut q = PENDING_CLOSE_FD.lock();
@@ -8571,10 +9215,10 @@ pub fn unmount(mount_point: &str) -> bool {
             port::close(ms.port);
             // Unregister from VFS
             vfs_server::unregister_mount(mount_point);
-            return true;
+            return Some(0);
         }
     }
-    false
+    None
 }
 
 
@@ -8609,6 +9253,7 @@ pub fn remount_by_port(port: u32, ro: bool) -> bool {
                         dbg_dec(reaped);
                         dbg_str("\n");
                     }
+                    if reaped > 0 { ms.reserved_blocks = count_reserved_blocks(ms); }
                     if !list.is_empty() { write_checkpoint(ms, false); }
                 }
                 found = true;
@@ -8636,6 +9281,7 @@ pub fn shutdown_all() -> usize {
         if let Some(ref mut ms) = slot {
             if !ms.read_only {
                 for ino in core::mem::take(&mut ms.orphans) { reclaim_orphan(ms, ino, true); }
+                orphan_rebuild(ms);
                 write_checkpoint(ms, true);
                 ms.read_only = true;
                 n += 1;

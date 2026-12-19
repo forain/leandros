@@ -172,3 +172,63 @@ pub fn crash_image_unit(out: &File, journal: &[Ev], k: usize, mode: u32, rng: &m
         }
     }
 }
+
+/// Free blocks of the filesystem as the AG headers in the cache count them (freeblks + flcount + btreeblks).
+#[allow(dead_code)]
+pub fn free_blocks(xl: &XLog<SimDev>) -> u64 {
+    let mut b = vec![0u8; 512];
+    let mut n = 0u64;
+    for ag in 0..xl.sb.agcount {
+        xl.read_cached(xl.sb.agb_daddr(ag, 0) + 1, &mut b).expect("agf");
+        let g = |o: usize| u32::from_be_bytes(b[o..o + 4].try_into().unwrap()) as u64;
+        n += g(52) + g(48) + g(60);
+    }
+    n
+}
+
+/// Fill the free space with unwritten blocks of the regular file `ino` from file block `off0` on (one transaction per
+/// call of the allocator, at most `CHUNK` blocks each), then unmap the last `left` blocks again so about `left` blocks
+/// stay free, in one piece. Returns the free blocks after it.
+#[allow(dead_code)]
+pub fn fill_fs(xl: &mut XLog<SimDev>, ino: u64, off0: u64, left: u64) -> u64 {
+    const CHUNK: u64 = 1 << 16;
+    let mut off = off0;
+    loop {
+        let res = fork_res(xl, ino, 1 << 17, 64).expect("fill res");
+        let mut tp = xl.trans_alloc(res).expect("fill trans");
+        let mut d = Dfops::new();
+        let mut fk = load(xl, &mut tp, ino).expect("fill load");
+        let mut a = Alloc::new(xl, &mut tp);
+        lock_fork_ags(&mut a, ino, &fk, &[]).expect("fill lock");
+        let (added, partial) = alloc_range_p(&mut a, &mut d, ino, &mut fk, off, CHUNK, true).expect("fill alloc");
+        if added == 0 {
+            drop(a);
+            xl.trans_cancel(tp).expect("fill cancel");
+            break;
+        }
+        store(&mut a, &mut d, ino, &mut fk, added).expect("fill store");
+        a.finish(&mut d).expect("fill finish");
+        drop(a);
+        xl.trans_commit(tp).expect("fill commit");
+        off += added as u64;
+        if partial {
+            break;
+        }
+    }
+    // give back the tail: the last extent only gets shorter (no bmbt split needs a block)
+    let (fk0, _) = load_ro(xl, ino).expect("fill load_ro");
+    let last = fk0.exts.iter().max_by_key(|e| e.off).copied().expect("fill: nothing mapped");
+    let n = left.min(last.len as u64);
+    let res = fork_res(xl, ino, 1 << 17, 8).expect("punch res");
+    let mut tp = xl.trans_alloc(res).expect("punch trans");
+    let mut d = Dfops::new();
+    let mut fk = load(xl, &mut tp, ino).expect("punch load");
+    let mut a = Alloc::new(xl, &mut tp);
+    lock_fork_ags(&mut a, ino, &fk, &[]).expect("punch lock");
+    let removed = unmap_range(&mut a, &mut d, ino, &mut fk, last.end() - n, n).expect("punch");
+    store(&mut a, &mut d, ino, &mut fk, removed).expect("punch store");
+    a.finish(&mut d).expect("punch finish");
+    drop(a);
+    xl.trans_commit(tp).expect("punch commit");
+    free_blocks(xl)
+}

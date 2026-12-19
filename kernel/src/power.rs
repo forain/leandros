@@ -262,6 +262,8 @@ fn phase(n: u8) {
 }
 
 static PARKED: AtomicUsize = AtomicUsize::new(0);
+/// CPU running the panic report (usize::MAX = none): never parks itself.
+static PANIC_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 #[cfg(target_arch = "aarch64")]
 fn stop_park() -> ! {
@@ -270,7 +272,10 @@ fn stop_park() -> ! {
     arch_aarch64::power::halt_forever()
 }
 #[cfg(target_arch = "aarch64")]
-fn stop_park_hook() { stop_park() }
+fn stop_park_hook() {
+    if unsafe { arch_aarch64::smp::arch_cpu_id() } == PANIC_CPU.load(Ordering::Acquire) { return; }
+    stop_park()
+}
 #[cfg(target_arch = "x86_64")]
 fn stop_park() -> ! {
     unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
@@ -311,6 +316,43 @@ fn stop_other_cpus() {
     serial_print_str(&alloc::format!("[POWER] other CPUs stopped: {} of {} in {} us{}\n",
         got.count_ones(), want.count_ones(), sched::monotonic_ns().saturating_sub(t0) / 1000,
         if got == want { alloc::string::String::new() } else { alloc::format!(" (missing mask {:#x})", want & !got) }));
+}
+
+/// Panic-path variant of [`stop_other_cpus`]: no heap, no formatting, no
+/// console output; gives up after 50 ms. Stopping the other CPUs first keeps
+/// them from holding the slab/console locks the report needs.
+pub fn panic_stop_other_cpus() {
+    #[cfg(target_arch = "aarch64")]
+    let (me, n) = (unsafe { arch_aarch64::smp::arch_cpu_id() }, arch_aarch64::smp::assigned());
+    #[cfg(target_arch = "x86_64")]
+    let (me, n) = (unsafe { arch_x86_64::smp::arch_cpu_id() }, arch_x86_64::cpus::assigned());
+    PANIC_CPU.store(me, Ordering::Release);
+    // Mask IRQs here (as power-off does) so a timer IRQ cannot divert the panicking CPU into the park.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("cli", options(nomem, nostack));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
+    }
+    if n <= 1 || n >= 64 { return; }
+    #[cfg(target_arch = "aarch64")]
+    {
+        arch_aarch64::exception::IRQ_DIVERT.store(stop_park as fn() -> ! as usize, Ordering::Release);
+        sched::wedge::PARK_HOOK.store(stop_park_hook as fn() as usize, Ordering::Release);
+        spin::held::set_park_hook(stop_park_hook);
+        unsafe { core::arch::asm!("dsb ish", options(nostack)); }
+        for i in 0..n { if i != me { arch_aarch64::gic::send_sgi(i, arch_aarch64::gic::SGI_RESCHED); } }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        arch_x86_64::idt::NMI_DIVERT.store(stop_park as fn() -> ! as usize, Ordering::Release);
+        for i in 0..n { if i != me { unsafe { arch_x86_64::smp::arch_send_nmi(i); } } }
+    }
+    let want = ((1usize << n) - 1) & !(1 << me);
+    let t0 = sched::monotonic_ns();
+    while PARKED.load(Ordering::Acquire) & want != want && sched::monotonic_ns().saturating_sub(t0) < 50_000_000 {
+        core::hint::spin_loop();
+    }
 }
 
 // ── Reboot / power-off knobs (kernel command line) ───────────────────────────
@@ -506,6 +548,37 @@ fn kernel_power_off() -> ! {
         serial_print_str("reboot: PSCI SYSTEM_OFF failed; System halted\n");
         arch_aarch64::power::halt_forever();
     }
+}
+
+/// Critical-temperature protection (Linux `hw_protection_shutdown`, lane thermcrit). Once per boot: log the
+/// reason at emergency level (flushed into the persistent klog so the next boot can show it), send SIGUSR2
+/// to init (its orderly power-off request: stop the session, remount read-only, reboot(2) power-off) and arm
+/// a fallback thread that calls `kernel_power_off` after `thermal.emergency_ms` (default 20000) if no
+/// shutdown has begun by then. Without a running init the fallback alone does it.
+pub fn hw_protection_poweroff(reason: &str) {
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    if ARMED.swap(true, Ordering::AcqRel) { return; }
+    serial_print_str(&alloc::format!("[THERMAL] EMERGENCY: {}; powering off\n", reason));
+    crate::klog::flush_now();
+    let delay_ms = opt("thermal.emergency_ms").and_then(|v| v.parse::<u64>().ok()).unwrap_or(20_000);
+    let init = sched::init_pid();
+    if init != 0 {
+        const SIGUSR2: u32 = 12;
+        let r = sched::deliver_signal_process(init, SIGUSR2, sched::task::SigInfo::KERNEL);
+        serial_print_str(&alloc::format!("[THERMAL] SIGUSR2 to init (pid {}): {}\n", init, r));
+    } else {
+        serial_print_str("[THERMAL] init not running yet; kernel fallback only\n");
+    }
+    let spawned = sched::kthread::spawn("thermal-emerg", move || {
+        sched::kthread::msleep(delay_ms);
+        if shutting_down() {
+            serial_print_str("[THERMAL] shutdown in progress; fallback stands down\n");
+            return;
+        }
+        serial_print_str(&alloc::format!("[THERMAL] init did not power off within {} ms; kernel power-off\n", delay_ms));
+        kernel_power_off();
+    });
+    if spawned.is_none() { serial_print_str("[THERMAL] fallback thread failed to start\n"); }
 }
 
 /// Linux `device_shutdown()` for restart and power-off: every registered

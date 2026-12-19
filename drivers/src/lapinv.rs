@@ -286,8 +286,8 @@ unsafe fn outb(p: u16, v: u8) { core::arch::asm!("out dx, al", in("dx") p, in("a
 const HST_STS: u16 = 0;
 const HST_CNT: u16 = 2;
 const HST_CMD: u16 = 3;
-const XMIT_SLVA: u16 = 4;
 const HST_D0: u16 = 5;
+const XMIT_SLVA: u16 = 4;
 const STS_BUSY: u8 = 1 << 0;
 const STS_INTR: u8 = 1 << 1;
 const STS_ERR: u8 = 0x1C; // DEV_ERR | BUS_ERR | FAILED
@@ -306,12 +306,12 @@ impl Smbus {
             core::hint::spin_loop();
         }
     }
-    /// SMBus "byte data" transfer. `write`: Some(value) writes.
-    unsafe fn xfer(&self, addr: u8, reg: u8, write: Option<u8>) -> Result<u8, u8> {
+    /// SMBus "byte data" READ. This probe never writes to the bus (lane i2c801: SMBus writes can brick SPD/EC/charger
+    /// state; the i2c core's policy gate is the only writer, and it refuses data writes by default).
+    unsafe fn xfer(&self, addr: u8, reg: u8) -> Result<u8, u8> {
         outb(self.base + HST_STS, 0x1E | STS_INTR); // clear stale status (not INUSE)
-        outb(self.base + XMIT_SLVA, (addr << 1) | (write.is_none() as u8));
+        outb(self.base + XMIT_SLVA, (addr << 1) | 1);
         outb(self.base + HST_CMD, reg);
-        if let Some(v) = write { outb(self.base + HST_D0, v); }
         outb(self.base + HST_CNT, 0x40 | 0x08); // START | BYTE_DATA
         let r = self.wait();
         let d = inb(self.base + HST_D0);
@@ -356,7 +356,7 @@ fn smbus_probe() {
         }
         let mut found = Vec::new();
         for addr in [0x1Du8, 0x1C, 0x19, 0x18, 0x29] {
-            match bus.xfer(addr, 0x0F, None) {
+            match bus.xfer(addr, 0x0F) {
                 Ok(wai) => {
                     let name = st_chip(wai);
                     log(&format!("smbus {:04x} @{:#x}: addr {:#04x} WHO_AM_I {:#04x} {}", d.device_id, base, addr, wai, name.unwrap_or("(not an ST accelerometer)")));
@@ -366,11 +366,8 @@ fn smbus_probe() {
             }
         }
         for (addr, wai) in found {
-            // CTRL_REG1: power on, X/Y/Z enabled (0x47: 50 Hz on 3DC, PD|XYZ on the 8-bit parts).
-            let _ = bus.xfer(addr, 0x20, Some(0x47));
-            let t0 = arch_monotonic_ns();
-            while arch_monotonic_ns() - t0 < 60_000_000 { core::hint::spin_loop(); }
-            let rd = |r: u8| bus.xfer(addr, r, None).unwrap_or(0) as i8;
+            // Identification only: the chip is not powered on from here (HP drives its DriveGuard accelerometer through ACPI).
+            let rd = |r: u8| bus.xfer(addr, r).unwrap_or(0) as i8;
             // 8-bit parts: OUTX/Y/Z at 0x29/0x2B/0x2D; 12-bit and 3DC: high bytes there too.
             let (x, y, z) = (rd(0x29), rd(0x2B), rd(0x2D));
             log(&format!("accel {:#04x} (wai {:#04x}): sample x={} y={} z={} (raw high bytes)", addr, wai, x, y, z));
@@ -396,7 +393,7 @@ pub fn accel_read() -> Option<String> {
     let addr = v as u8;
     unsafe {
         if inb(bus.base + HST_STS) & (STS_INUSE | STS_BUSY) != 0 { return Some(String::from("busy\n")); }
-        let rd = |r: u8| bus.xfer(addr, r, None).map(|b| b as i8);
+        let rd = |r: u8| bus.xfer(addr, r).map(|b| b as i8);
         let r = match (rd(0x29), rd(0x2B), rd(0x2D)) {
             (Ok(x), Ok(y), Ok(z)) => format!("{} {} {}\n", x, y, z),
             _ => String::from("error\n"),

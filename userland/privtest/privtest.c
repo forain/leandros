@@ -1521,8 +1521,15 @@ static void root_tmpfs_flag_cases(void) {
     }
     check("tmpfs_noexec_listed", mounts_has_opt(mp, "noexec") && !mounts_has_opt(mp, "nosuid"),
           "/proc/mounts options wrong after mount -o noexec");
-    check("tmpfs_mount_elsewhere_einval", mount("tmpfs", "/var/tmp", "tmpfs", 0, NULL) != 0 && errno == EINVAL,
-          "tmpfs mount on a non-root path did not fail with EINVAL");
+    {   /* Linux: tmpfs mounts on any directory (an old LeandrOS limit made it EINVAL off the usual roots). */
+        char elsewhere[96]; snprintf(elsewhere, sizeof elsewhere, "/var/tmp/privtest-tm.%d", (int)getpid());
+        int e = 0, mk = mkdir(elsewhere, 0755), mo = mk == 0 ? mount("tmpfs", elsewhere, "tmpfs", 0, NULL) : -1;
+        if (mo != 0) e = errno;
+        check("tmpfs_mount_elsewhere_ok", mk == 0 && mo == 0, "tmpfs mount on an ordinary directory failed");
+        if (mo != 0 && mk == 0) printf("   tmpfs_mount_elsewhere errno %d\n", e);
+        if (mo == 0) umount(elsewhere);
+        if (mk == 0) rmdir(elsewhere);
+    }
     check("tmpfs_remount_clears_flags", mount(NULL, mp, NULL, MS_REMOUNT, NULL) == 0 && !mounts_has_opt(mp, "noexec"),
           "remount without flags kept noexec");
     {
@@ -1555,13 +1562,17 @@ static void root_nosuid_cases(void) {
     }
     unlink(mp);
 
-    /* The root's f2fs device mounted again read-only (no extra disk needed). */
+    /* The root's f2fs device mounted again (no extra disk needed). Like Linux, a second mount of a mounted device shares
+     * the instance and must have the root's read-only state (the opposite one is EBUSY): mrd = that state. */
     char dev[256] = "", line[1024];
+    unsigned long mrd = 0;
     FILE *f = fopen("/proc/mounts", "r");
     while (f && fgets(line, sizeof line, f)) {
-        char d[256], m[256], t[64];
-        if (sscanf(line, "%255s %255s %63s", d, m, t) == 3 && !strcmp(m, "/") && !strcmp(t, "f2fs"))
+        char d[256], m[256], t[64], o[256];
+        if (sscanf(line, "%255s %255s %63s %255s", d, m, t, o) == 4 && !strcmp(m, "/") && !strcmp(t, "f2fs")) {
             snprintf(dev, sizeof dev, "%s", d);
+            mrd = (!strncmp(o, "ro,", 3) || !strcmp(o, "ro")) ? MS_RDONLY : 0;
+        }
     }
     if (f) fclose(f);
     char rbin[96], mnt[96], inner[200];
@@ -1572,16 +1583,16 @@ static void root_nosuid_cases(void) {
     if (!copy_self(rbin, 04755)) { skip("nosuid_mount", "cannot copy to /"); unlink(rbin); unlink(bin); return; }
     sync();
     mkdir(mnt, 0755);
-    if (mount(dev, mnt, "f2fs", MS_RDONLY, NULL) == 0) {
+    if (mount(dev, mnt, "f2fs", mrd, NULL) == 0) {
         check("suid_mount_exec_honours_setuid", exec_ids(inner, 1, 0, 0, w) == 0, "control: set-user-ID not honoured");
         check("suid_mount_not_listed_nosuid", !mounts_has_opt(mnt, "nosuid"), "/proc/mounts says nosuid");
         umount(mnt);
     } else skip("suid_mount_exec_honours_setuid", "mount failed");
-    if (mount(dev, mnt, "f2fs", MS_RDONLY | MS_NOSUID, NULL) == 0) {
+    if (mount(dev, mnt, "f2fs", mrd | MS_NOSUID, NULL) == 0) {
         check("nosuid_mount_exec_ignores_setuid", exec_ids(inner, 1, 0, 0, plain) == 0, "set-user-ID honoured on a nosuid mount");
         check("nosuid_mount_listed", mounts_has_opt(mnt, "nosuid"), "/proc/mounts lacks nosuid");
         umount(mnt);
-    } else check("nosuid_mount", 0, "mount -o ro,nosuid failed");
+    } else check("nosuid_mount", 0, "mount -o nosuid on the root device failed");
     rmdir(mnt);
     unlink(rbin);
     unlink(bin);

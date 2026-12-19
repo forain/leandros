@@ -39,6 +39,14 @@ drv-usb-video-class = ["usb/uvc"]
 mod-usb-video-class = []
 mod-usb-hid = ["usb/hid-module", "drivers/usb-hid-module"]
 drv-e1000e = ["drivers/e1000e"]
+# CONFIG_ACPI_THERMAL (lane acpitz): =y registers acpitz zones in the kernel; =m builds modules/acpi-thermal (autoloaded by the platform announcement).
+drv-acpi-thermal = []
+mod-acpi-thermal = []
+# CONFIG_INTEL_RAPL (lane thermdrv2): =y registers the RAPL powercap provider in the kernel; =m builds modules/intel-rapl (autoloaded by the platform announcement).
+drv-intel-rapl = []
+mod-intel-rapl = []
+drv-intel-pch-thermal = ["drivers/intel-pch-thermal"]
+drv-sensors-k10temp = ["drivers/k10temp"]
 drv-r8169 = ["drivers/r8169"]
 drv-ena = ["drivers/ena"]
 drv-macb = ["drivers/macb"]
@@ -52,9 +60,16 @@ drv-brcmf = ["drivers/brcmf"]
 mod-brcmf = []
 # kmod L1c misc driver gates.
 drv-virtio-rng = ["drivers/drv-virtio-rng"]
+drv-bcm2711-thermal = ["drivers/drv-bcm2711-thermal"]
+mod-bcm2711-thermal = []
 drv-hda = ["drivers/drv-hda"]
 drv-lapinv = ["drivers/drv-lapinv"]
 drv-i2c-hid = ["drivers/drv-i2c-hid"]
+# CONFIG_I2C_I801: =y is drivers/src/i2c_i801.rs; =m builds modules/i2c-i801 (same i2c_i801_hw.rs source).
+drv-i2c-i801 = ["drivers/drv-i2c-i801"]
+# CONFIG_I2C / CONFIG_I2C_CHARDEV: the core is always present; I2C_CHARDEV gates /dev/i2c-N (drv-i2c is declared for the symbol).
+drv-i2c = []
+drv-i2c-chardev = ["drv-i2c"]
 # kmodW2: gates for drivers that become tristate in later lanes (declared now so
 # every lane edits only its own driver). Y-only: the features do not gate code yet.
 # KVM (modsplit2 K1): drv-kvm-host is the substrate that stays built in whenever KVM != n (aarch64 EL2/VHE
@@ -62,8 +77,12 @@ drv-i2c-hid = ["drivers/drv-i2c-hid"]
 drv-kvm-host = ["arch-aarch64/kvm"]
 drv-kvm = ["drv-kvm-host", "dep:kvm"]
 mod-kvm = ["drv-kvm-host"]
+# Never enabled in the kernel: the loadable kvm module (modules/kvm) sets it to swap the body's kenv seam.
+kmod-body = []
 drv-nvme = ["drivers/drv-nvme"]
 drv-sdhci = ["drivers/drv-sdhci"]
+drv-sensors-coretemp = ["drivers/drv-coretemp"]
+mod-sensors-coretemp = []
 mod-sdhci = []
 drv-virtio-blk = ["drivers/drv-virtio-blk"]
 drv-virtio-keyboard = ["drivers/drv-virtio-keyboard"]
@@ -87,6 +106,10 @@ mod-fuse-fs = []
 drv-overlay-fs = []
 mod-overlay-fs = []
 mod-hdmi-audio = []
+# Thermal/hwmon core (lane thermcore). CONFIG_THERMAL=y built in; =m builds modules/thermal. thermal_sim likewise.
+drv-thermal = ["drivers/thermal-core"]
+drv-thermal-sim = ["drivers/thermal-sim"]
+mod-thermal-sim = []
 
 [dependencies]
 mm         = { path = "../mm" }

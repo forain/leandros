@@ -20,12 +20,15 @@ mod fsx;
 mod fsyncsub;
 mod odirect;
 mod ogen;
+mod mag;
 mod stress;
 mod orphan;
 mod orphanreuse;
 mod ostree;
 mod trunc;
+mod umountbusy;
 mod wberr;
+mod umdl;
 
 /// argv[i] as a byte slice (no NUL).
 unsafe fn arg(argv: *const *const u8, i: usize) -> &'static [u8] {
@@ -49,6 +52,11 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 return churn::churn(dir, factor.max(1));
             }
             b"verify" => return churn::verify(dir),
+            b"umspin" => {
+                let mut v = 30u64;
+                if argc >= 4 { v = 0; for &c in arg(argv, 3) { if c.is_ascii_digit() { v = v * 10 + (c - b'0') as u64; } } }
+                return umdl::umspin(dir, v);
+            }
             b"fsyncbench" => {
                 let n = if argc >= 4 {
                     arg(argv, 3).iter().fold(0u64, |a, &c| a * 10 + (c.wrapping_sub(b'0')) as u64)
@@ -90,16 +98,27 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             b"trunc_cold" => return trunc::trunc_cold(dir),
             b"odirect" => return odirect::odirect(dir),
             b"ogen" => return ogen::ogen(dir),
+            b"mag" | b"magspin" => {
+                let n = |i: usize, d: u64| if argc as usize > i { let mut v = 0u64; for &c in arg(argv, i) { if c.is_ascii_digit() { v = v * 10 + (c - b'0') as u64; } } v } else { d };
+                return if arg(argv, 1) == b"mag" { mag::mag(dir, n(3, 20), n(4, 8)) } else { mag::magspin(dir, n(3, 30)) };
+            }
+            b"magmax" => return mag::magmax(dir),
+            b"magfd" => return mag::magfd(dir),
+            b"magchk" => return mag::magchk(dir),
+            b"magprep" => return mag::magprep(dir),
             b"stress" => {
                 let n = |i: usize, d: u64| if argc as usize > i { let mut v = 0u64; for &c in arg(argv, i) { if c.is_ascii_digit() { v = v * 10 + (c - b'0') as u64; } } v } else { d };
                 return stress::stress(dir, n(3, 60), n(4, 8));
             }
+            b"umountbusy" => return umountbusy::umountbusy(dir),
             b"mmaporphan" => return orphan::mmaporphan(dir),
             b"getflags" => return orphan::getflags(dir),
             b"holdorphan" => return orphan::holdorphan(dir),
             b"fsyncdur_write" => return orphan::fsyncdur_write(dir, true),
             b"fsyncdur_bfree" => return orphan::fsyncdur_write(dir, false),
             b"fsyncdur_verify" => return orphan::fsyncdur_verify(dir),
+            b"fallocdur_write" => return orphan::fallocdur_write(dir),
+            b"fallocdur_verify" => return orphan::fallocdur_verify(dir),
             b"mmapfault" => {
                 let d = if argc >= 4 {
                     arg(argv, 3).iter().fold(0u64, |a, &c| a * 10 + (c.wrapping_sub(b'0')) as u64)

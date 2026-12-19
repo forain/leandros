@@ -1,0 +1,7 @@
+# Host stand-in for the kernel's `boot` crate: only what mm/src/pageref.rs names.
+[package]
+name = "boot"
+version = "0.0.0"
+edition = "2021"
+publish = false
+

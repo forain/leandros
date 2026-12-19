@@ -15,6 +15,12 @@ use fscore::{Attr, Cx, Entry, SetAttr, StatFs};
 pub const KFSI_TRAIT_MUT: u32 = 1;
 pub const KFSI_ATOMIC_TRUNC: u32 = 2;
 pub const KFSI_HAS_IOCTL: u32 = 4;
+/// ABI v6: the generic serve mount uses the direct open/stat/close fast path for this type (replaces a type-name test).
+pub const KFSI_DIRECT: u32 = 8;
+/// ABI v6: the generic flusher writes this mount's dirty pages back (`WritePolicy::Back`, non-REMOTE; see the `writeback` slot).
+pub const KFSI_FLUSH_BACK: u32 = 16;
+/// ABI v6: the module vouches for `ATTR_GATED` / `ATTR_GATE_WR` (opt-in): without it the bits are scrubbed from everything it returns.
+pub const KFSI_GATE: u32 = 32;
 
 /// Plain-data mirror of `fscore::FsInfo` (the name is the type's, copied into kernel memory at register).
 #[repr(C)]
@@ -81,6 +87,15 @@ pub const KNN_TMPFILE: u32 = 8;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct KNewNode { pub kind: u32, pub _pad: u32, pub rdev: u64, pub target: *const u8, pub tlen: usize }
+/// Opaque fill token of `kapi_serve_fill_begin`: read BEFORE the request whose reply `kapi_serve_seed_fill(_v)` caches. The
+/// module must not interpret the words (`sbid` names the mount generation, `seq`/`ep` are the kernel's guard counters).
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub struct KFillTok { pub size: u32, pub _pad: u32, pub sbid: u64, pub seq: u64, pub ep: u64, pub _rsvd: [u64; 2] }
+/// One entry of a `kapi_serve_seed_fill_v` batch.
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct KSeedEnt { pub size: u32, pub _pad: u32, pub name: *const u8, pub nlen: usize, pub ent: *const Entry }
+/// `kapi_serve_inval_inode2` flag: the caller already dropped the filesystem's own cache; do not call its `invalidate` slot back.
+pub const KINV_NOCB: u32 = 1;
 
 /// Append-only byte sink owned by the kernel (readlink target, xattr value, xattr names). Returns 0.
 #[repr(C)]
@@ -127,6 +142,23 @@ pub struct KFsTypeOps {
     pub params: *const KFsParam,
     pub nparams: usize,
     pub get_tree: KGetTreeFn,
+    // ---- ABI v6: version word. A table whose `size` stops before this field reads as 1.0 ----
+    /// `major << 16 | minor` the module was built against (`KFS_ABI`); the kernel refuses another major.
+    pub abi: u32,
+    pub _pad: u32,
+}
+
+/// Major version of the module ABI: bumped when the layout of an fscore `repr(C)` struct that crosses the ABI changes
+/// (`Attr`, `SetAttr`, `Entry`, `StatFs`, `Cx`) or a slot's signature changes. Slots are add-only and their order is frozen
+/// (`tests/abi_golden.rs` against `abi.golden`).
+pub const KFS_ABI_MAJOR: u32 = 1;
+/// Minor version = the number of `KFsOps` slots.
+pub const KFS_ABI_MINOR: u32 = (core::mem::size_of::<KFsOps>() / 8 - 1) as u32;
+/// The version word of this build.
+pub const KFS_ABI: u32 = (KFS_ABI_MAJOR << 16) | KFS_ABI_MINOR;
+/// The version a table declares (`abi` field beyond its `size`: 1.0).
+pub fn kfs_abi_of(t: &KFsTypeOps) -> u32 {
+    if (t.size as usize) >= core::mem::offset_of!(KFsTypeOps, abi) + 4 { t.abi } else { KFS_ABI_MAJOR << 16 }
 }
 
 /// One macro list generates the `KFsOps` struct and its empty constant, so the table cannot drift
@@ -144,6 +176,8 @@ macro_rules! kfs_ops {
             pub const EMPTY: KFsOps = KFsOps { size: core::mem::size_of::<KFsOps>() as u32, $($name: None,)* };
             /// Names of the slots, in table order (diagnostics and the round-trip test).
             pub const SLOT_NAMES: &'static [&'static str] = &[$(stringify!($name)),*];
+            /// Signatures of the slots, in table order (the golden list `abi.golden` pins them).
+            pub const SLOT_SIGS: &'static [&'static str] = &[$(stringify!(fn($($arg),*) $(-> $ret)?)),*];
         }
     };
 }
@@ -238,7 +272,53 @@ kfs_ops! {
     // (lane fusemmap2, same ABI v5)
     /// (sb, ino, fh, off, dst, len, cx) -> bytes or -errno: `FileOps::read_fault` (a page fault fills the page cache even for DIRECT_IO).
     read_fault: fn(usize, u64, u64, u64, *mut u8, usize, *const Cx) -> i64;
+
+    // ---- ABI v6: post-op attributes, handle fallocate, cache callbacks (lane fsabi6) ----
+    /// (sb, dir, name, nlen, node, mode, cx, entry out, post out): `create` plus the parent's post-op attributes (`KPostAttrs`).
+    create_x: fn(usize, u64, *const u8, usize, *const KNewNode, u32, *const Cx, *mut Entry, *mut KPostAttrs) -> i32;
+    /// (sb, dir, name, nlen, mode, open flags, cx, entry out, ret, post out)
+    create_open_x: fn(usize, u64, *const u8, usize, u32, u32, *const Cx, *mut Entry, *mut KCreateOpen, *mut KPostAttrs) -> i32;
+    /// (sb, ino, dir, name, nlen, cx, entry out, post out)
+    link_x: fn(usize, u64, u64, *const u8, usize, *const Cx, *mut Entry, *mut KPostAttrs) -> i32;
+    /// (sb, dir, name, nlen, rmdir, cx, post out)
+    unlink_x: fn(usize, u64, *const u8, usize, u32, *const Cx, *mut KPostAttrs) -> i32;
+    /// (sb, old dir, old name, olen, new dir, new name, nlen, flags, cx, post out)
+    rename_x: fn(usize, u64, *const u8, usize, u64, *const u8, usize, u32, *const Cx, *mut KPostAttrs) -> i32;
+    /// (sb, ino, fh, mode, off, len, cx) -> 0 or -errno: `fallocate` through open handle `fh`.
+    fallocate_fh: fn(usize, u64, u64, u32, u64, u64, *const Cx) -> i32;
+    /// (sb, ino, off, len): drop the module's own cache of `ino`. May be entered from inside any `kapi_serve_*` call (rule U3).
+    invalidate: fn(usize, u64, u64, u64);
+    /// (sb, ino, attr out, ttl ns out, acl sink) -> 0 (attr only, no ACL), 2 (attr and the access ACL value pushed to the sink),
+    /// 1 "not supported here" (the kernel asks `getattr_ttl` + `xattr_get`), -errno.
+    getattr_acl: fn(usize, u64, *mut Attr, *mut u64, *const KSink) -> i32;
+    /// (sb, ino, access kind `KACC_*`, open flags of `KACC_OPEN`, cx) -> 0 or -errno: the gate of a node whose `Attr` carries `ATTR_GATED`.
+    gate: fn(usize, u64, u32, u32, *const Cx) -> i32;
+    /// (sb, dropped out, kept out): `drop_block_caches` with the counts.
+    drop_block_caches_counted: fn(usize, *mut u64, *mut u64);
+    /// (sb, nr_pages, reason) -> pages written or -errno. Empty: the generic flusher calls `sync_fs(false)`.
+    writeback: fn(usize, u64, u32) -> i64;
+    // (lane fusemsync, after ABI v6)
+    /// (sb, ino) -> (): `FileOps::flush_pages` (msync(MS_ASYNC) starts write-back; no error, no handle sample consumed).
+    flush_pages: fn(usize, u64);
 }
+
+/// `gate` access kinds.
+pub const KACC_OPEN: u32 = 0;
+pub const KACC_SEARCH: u32 = 1;
+pub const KACC_READLINK: u32 = 2;
+pub const KACC_FOLLOW: u32 = 3;
+
+/// `KPostAttrs::valid` bits.
+pub const KPA_DIR: u32 = 1;
+pub const KPA_DIR2: u32 = 2;
+pub const KPA_VICTIM: u32 = 4;
+
+/// Post-op attributes of a namespace mutation (`fscore::PostAttrs`). Size handshake: the kernel sets `size` to its own
+/// layout and zeroes `valid`; the module writes only `min(size, its own size)` bytes and sets `valid` only for the parts
+/// that fit.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KPostAttrs { pub size: u32, pub valid: u32, pub victim_ino: u64, pub dir: Attr, pub dir2: Attr, pub victim: Attr }
 
 /// Target of a mapping redirect (`map_target`, `KLayer.real`). `kind` `KRT_INO`: inode `ino` of superblock `sb` on `port`.
 #[repr(C)]
@@ -270,6 +350,7 @@ pub struct KNegTtl { pub ttl_ns: u64, pub has_ttl: u32, pub _pad: u32 }
 
 pub type FsRegisterFn = unsafe extern "C" fn(kmod_abi::KmodId, *const KFsTypeOps, usize) -> i64;
 pub type FsUnregisterFn = unsafe extern "C" fn(i64) -> i32;
+pub type FsAbiFn = unsafe extern "C" fn() -> u32;
 pub type BlkRawReadFn = unsafe extern "C" fn(u64, u64, *mut u8, usize) -> i32;
 pub type BlkInfoFn = unsafe extern "C" fn(u64, *mut KBlkInfo) -> i32;
 pub type FreeBytesFn = unsafe extern "C" fn() -> u64;
@@ -288,6 +369,8 @@ pub mod sys_fs {
         pub fn kapi_fs_register(owner: kmod_abi::KmodId, ops: *const KFsTypeOps, tctx: usize) -> i64;
         /// 0, or -16 (EBUSY) while a superblock, mount or lookup of the type is live, -2 unknown handle.
         pub fn kapi_fs_unregister(handle: i64) -> i32;
+        /// The kernel's module file-system ABI version (`major << 16 | minor`); `kapi_fs_register` answers -71 for another major.
+        pub fn kapi_fs_abi() -> u32;
         /// Read `len` bytes at byte offset `off` of block device `dev` (registry index). 0 or -EIO / -ENXIO.
         pub fn kapi_blk_raw_read(dev: u64, off: u64, buf: *mut u8, len: usize) -> i32;
         pub fn kapi_blk_info(dev: u64, out: *mut KBlkInfo) -> i32;
@@ -350,6 +433,8 @@ pub struct KStoreOps {
     pub copy_raw: extern "C" fn(*mut u8, *const u8, usize) -> usize,
     pub flush: extern "C" fn(*mut u8, usize),
     pub critical: extern "C" fn(u32),
+    /// 1: retry a refused fill (the OOM policy acted or memory is back), 0: give up with ENOMEM.
+    pub oom_stall: extern "C" fn() -> u32,
 }
 
 /// Character-device operations a module serves (`kapi_chrdev_register`). `open_id` is the kernel's
@@ -416,6 +501,10 @@ pub struct KOvlStage {
     pub userxattr: u32,
     pub want_ro: u32,
     pub cx: Cx,
+    /// Appended field (size handshake: a kernel or module with the shorter struct never reads/writes it, so it stays 0).
+    /// Layout: bit 0 = redirect_dir=on (create), bit 1 = follow redirects, bit 3 = the field is valid. Bits 2 and 4..31 are
+    /// reserved: a module ignores them; with bit 3 clear the whole field is ignored (default: follow, never create).
+    pub redir: u32,
 }
 
 pub type KstoreOpsFn = unsafe extern "C" fn() -> *const KStoreOps;
@@ -469,6 +558,16 @@ pub mod sys_fsk {
         pub fn kapi_serve_inval_entry(sb: usize, parent: u64, name: *const u8, nlen: usize) -> i32;
         pub fn kapi_serve_inval_inode(sb: usize, ino: u64, off: u64, len: u64) -> i32;
         pub fn kapi_serve_drop_inode(sb: usize, ino: u64) -> i32;
+        /// `kapi_serve_inval_inode` with `flags` (`KINV_NOCB`: do not enter the module's `invalidate` slot).
+        pub fn kapi_serve_inval_inode2(sb: usize, ino: u64, off: u64, len: u64, flags: u32) -> i32;
+        /// Fill token (`KFillTok`, `size` set by the caller) for a read-only reply that `kapi_serve_seed_fill(_v)` will cache.
+        /// -19 when the mount is gone or not attached yet, -22 bad size.
+        pub fn kapi_serve_fill_begin(sb: usize, tok: *mut KFillTok) -> i32;
+        /// Cache a read-only reply's entry as a fill: 0 cached or dropped by the guards, 1 token refused (another mount
+        /// generation), -19 mount gone, -22 bad arguments. Never replaces a live entry; dropped if any invalidation ran since the token.
+        pub fn kapi_serve_seed_fill(sb: usize, dir: u64, name: *const u8, nlen: usize, ent: *const Entry, tok: *const KFillTok) -> i32;
+        /// `kapi_serve_seed_fill` for `n` entries of one directory with one mount lookup; same return codes.
+        pub fn kapi_serve_seed_fill_v(sb: usize, dir: u64, ents: *const KSeedEnt, n: usize, tok: *const KFillTok) -> i32;
         pub fn kapi_serve_seed(sb: usize, dir: u64, name: *const u8, nlen: usize, ent: *const Entry) -> i32;
         /// (sb, ino, seed or null, attr out, gen out) -> 0 or -errno.
         pub fn kapi_serve_iview(sb: usize, ino: u64, seed: *const Entry, attr: *mut Attr, gen: *mut u32) -> i32;

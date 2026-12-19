@@ -156,6 +156,32 @@ config PSMOUSE
 	depends on ARCH_X86_64
 	default y
 
+config I2C
+	bool "I2C / SMBus core"
+	default y
+	help
+	  Adapter registry, SMBus emulation and the write policy gate (SMBus data writes to
+	  SPD/EC/battery addresses are refused). No hardware access by itself.
+
+config I2C_CHARDEV
+	bool "/dev/i2c-N (Linux i2c-dev ABI)"
+	depends on I2C
+	default y
+	help
+	  Reads and QUICK probes work for root; other writes return EPERM unless the
+	  command line has i2c.dev_write=1. SPD (0x50-0x57) and 0x08-0x0B are never written.
+
+config I2C_I801
+	tristate "Intel i801 SMBus host (ICH/PCH)"
+	depends on I2C && PCI && ARCH_X86_64
+	default m
+	help
+	  The SMBus host of Intel chipsets (laptop PCH-LP 8086:9d23, QEMU q35 ICH9 8086:2930), polled, registered as
+	  /dev/i2c-N. Reads and QUICK probes work for root; no data write is ever sent to the SPD EEPROMs (0x50-0x57) or
+	  0x08-0x0B, and other writes need i2c.dev_write=1. Every transfer takes and gives back the INUSE semaphore
+	  shared with BIOS/SMM, and the driver stands down if AML touches the controller. Knobs: i2c_i801.disable=1,
+	  i2c_i801.block=0. =m builds modules/i2c-i801 (alias pci 8086:2930/9d23/...); with MODULES unset =m is built in.
+
 config I2C_HID
 	bool "I2C HID (+ DesignWare I2C, ACPI I2C, precision touchpad)"
 	depends on ARCH_X86_64
@@ -171,9 +197,63 @@ config ACPI_POWER
 	default y
 
 config THERMAL
-	bool "Thermal"
+	tristate "Thermal / hwmon core (/sys/class/thermal, /sys/class/hwmon)"
+	default y
+	help
+	  Zone and hwmon registry that the sensor drivers register with (Linux sysfs ABI, so lm-sensors works).
+	  =y builds the core into the kernel; =m builds modules/thermal (permanent once loaded; providers
+	  load it first through softdep). The seam (thermal_shim, sysfs) is always built in.
+
+config THERMAL_SIM
+	tristate "Simulated thermal zone + hwmon chip (tests only)"
+	depends on THERMAL
+	default n
+	help
+	  thermal_sim: zone `thermal-sim` and chip `simtemp` without hardware. =m is announced by the
+	  kernel parameter thermal.sim=1 (configs/thermsim.config builds it in).
+
+config ACPI_THERMAL
+	tristate "ACPI thermal zones (acpitz)"
+	depends on ARCH_X86_64 && ACPI_POWER && THERMAL
+	default y
+	help
+	  One zone per ThermalZone object of the DSDT/SSDTs: _TMP, the _CRT/_HOT/_PSV/_ACx trips, _TZP, Notify 0x80/0x81
+	  (Linux drivers/acpi/thermal.c). Read only: no fan control and no OS passive throttling. =m builds
+	  modules/acpi-thermal, autoloaded by the platform announcement `leandros,acpi-thermal`; it needs the thermal core.
+
+config INTEL_RAPL
+	tristate "Intel RAPL powercap (/sys/class/powercap/intel-rapl:*)"
 	depends on ARCH_X86_64
 	default y
+	help
+	  Energy counters and long-term power limits of the package, core, uncore and psys domains. All MSR access goes through
+	  the kernel's allowlist (reads of the RAPL MSRs, writes of the RAPL power limits only; limit writes need CAP_SYS_ADMIN).
+	  =m builds modules/intel-rapl, autoloaded by the platform announcement `leandros,intel-rapl` (Intel CPU, or `rapl.sim=1`
+	  for tests); the seam (powercap_shim, sysfs) is always built in. QEMU TCG and most VMs have no RAPL MSRs: no entries.
+config INTEL_PCH_THERMAL
+	tristate "Intel PCH thermal sensor"
+	depends on ARCH_X86_64 && PCI && THERMAL
+	default y
+	help
+	  =m builds modules/intel-pch-thermal, loaded by the PCI alias 8086:9d31 (Sunrise Point-LP) and the
+	  other ids of the Linux intel_pch_thermal table. Registers a "pch_skylake" thermal zone.
+
+config SENSORS_CORETEMP
+	tristate "Intel Core/package temperature sensors (coretemp, x86_pkg_temp)"
+	depends on ARCH_X86_64 && THERMAL
+	default y
+	help
+	  Per-core and package digital thermal sensors (MSRs 0x19C/0x1B1/0x1A2) as hwmon chip
+	  "coretemp" and zone "x86_pkg_temp". =m builds coretemp.ko (needs MODULES=y), autoloaded
+	  on Intel CPUs with CPUID.06H:EAX[0]. Read-only.
+
+config SENSORS_K10TEMP
+	tristate "AMD Zen temperature sensors (k10temp)"
+	depends on ARCH_X86_64 && PCI && THERMAL
+	default y
+	help
+	  Tctl and per-CCD temperatures of AMD Zen CPUs (hwmon chip k10temp) over SMN. =m builds modules/k10temp,
+	  loaded by the PCI alias 1022:14e3 (Raphael); a missing device or an unreadable SMN leaves nothing registered.
 
 config PCI_PM
 	bool "PCI power management"
@@ -212,6 +292,10 @@ config RPI_MAILBOX
 
 config RPI_MISC
 	bool "Pi misc (OTP, ids)"
+	default y
+
+config BCM2711_THERMAL
+	tristate "Pi 5 AVS thermal zone (cpu-thermal)"
 	default y
 
 config RPI_PM

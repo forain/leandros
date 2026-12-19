@@ -12,7 +12,7 @@ use smoltcp::wire::{EthernetAddress, EthernetFrame, HardwareAddress, IpAddress, 
 
 use crate::latestack::{self, Registry};
 
-const ME: [u8; 6] = [0x2c, 0xcf, 0x67, 0xd8, 0xca, 0x1b];
+const ME: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x1b];
 const PEER: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
 const MY_IP: [u8; 4] = [172, 16, 162, 184];
 const PEER_IP: [u8; 4] = [172, 16, 1, 10];

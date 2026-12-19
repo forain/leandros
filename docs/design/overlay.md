@@ -115,3 +115,19 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   link/unlink/rmdir/mkdir-opaque/rename incl. EXDEV and NOREPLACE, unprivileged caller creds and ownership,
   persistence across remount), each for the trusted. and the userxattr (`ux`) forms, on a tmpfs instance, the legacy
   `/tmp` root and the default f2fs `/home` (the `tmproot_` and `f2fsleg_` tags are the `VfsFs` layers).
+
+### redirect_dir (lane ovlwrite)
+
+* `redirect_dir=on` lets a merged or lower directory be renamed instead of `EXDEV`: the directory is copied up (no data),
+  `overlay.redirect` is set on the upper copy to the absolute path (`/a/b`, root-relative, no trailing slash) where the lower
+  layers hold it (its own redirect when it already has one, else the parent's lower path plus its name), and the old name
+  gets a whiteout when a lower layer has it. No `opaque` is set on a redirected directory: its lower layers come from the
+  redirect, never from the lower entry at its new name.
+* Lookup of an upper directory with a redirect builds the stack from the redirect path (directories only, a whiteout or an
+  opaque directory ends it; relative values name an entry in the lower layers of the parent). `redirect_dir=follow` (and the
+  default) reads redirects but never creates one; `off`/`nofollow` ignore them. Under `=m` the options travel in the appended `KOvlStage.redir` field (size-handshake safe: an old side never sees it; bit 3 = valid)
+  (layout in lib/kmod-fs/src/abi.rs; without it the module follows redirects and never creates them).
+* `xino=on` is accepted (already effective: inode numbers carry the layer index when the layers are on different filesystems).
+* ovltest group `_D*_` (redirect off/on/follow/nofollow, nested lower dir, move to another parent, re-rename keeps the original
+  path, rename back onto the whiteout, persistence across remount) plus the host test `redirect_dir_rename_of_lower_dir`.
+

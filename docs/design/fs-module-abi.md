@@ -262,3 +262,44 @@ while a redirected mapping lives (ovlmodtest `maphold`). Residual, as `=y`: afte
 of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers) keep the overlay key and hold the overlay `Serve`, so rmmod stays EBUSY for them.
 
 **Mapping fault read (lane fusemmap2, same ABI v5).** `read_fault(sb, ino, fh, off, dst, len, cx)` is appended after `map_target` and is `FileOps::read_fault`: the read a mapping's page fault issues. A file system whose plain `read_file` bypasses the page cache (FUSE DIRECT_IO) must fill the cache here, or a shared mapping never gets its frame. An empty slot (older module) falls back to `read_file` in the adapter.
+
+**msync(MS_ASYNC) write-back (lane fusemsync, appended after the v6 slots).** `flush_pages(sb, ino)` is appended after `writeback` (slot 62) and is `FileOps::flush_pages`: start write-back of the inode's dirty mapped pages, with no error result and without consuming any open handle's writeback-error sample (the error stays for a later fsync / MS_SYNC / close). An empty slot does nothing.
+
+## ABI v6 (lane fsabi6)
+
+Design: orch/designs/fsmodabi.md. Build-id pairing stays the load-time guarantee; there is no cross-build compatibility promise.
+
+**Version.** `KFsTypeOps.abi` (`major << 16 | minor`, `KFS_ABI`); minor = the number of `KFsOps` slots. A table whose `size` stops before the
+field reads as 1.0. `kapi_fs_abi()` returns the kernel's word. `kapi_fs_register` answers `-71` (EPROTO) and logs `[kmod] fs abi major X != Y`
+for another major. A table copies only `min(size, ours)` bytes, so a newer minor is accepted and unknown slots are ignored. Bump the major when
+an fscore `repr(C)` struct that crosses the ABI changes layout (Attr, SetAttr, Entry, StatFs, Cx) or a slot signature changes (prefer a new slot).
+
+**Frozen order.** `lib/kmod-fs/tests/abi_golden.rs` compares every slot (index, name, signature) and every field of every `K*` struct with
+`lib/kmod-fs/abi.golden`. Appending means appending lines (`ABI_GOLDEN_BLESS=1 cargo test -p kmod-fs --target x86_64-unknown-linux-gnu --test abi_golden`).
+
+**Slots (appended after `read_fault`).** Each has an adapter fallback that is the old behaviour.
+
+| slot | empty means |
+|---|---|
+| `create_x`, `create_open_x`, `link_x`, `unlink_x`, `rename_x` (+ `KPostAttrs`) | the v2/v3 slot and `PostAttrs::NONE` (the parent attributes are dropped and re-fetched) |
+| `fallocate_fh` | `fallocate` |
+| `invalidate` | nothing (the module has no cache of its own to drop) |
+| `getattr_acl` (0 attr only, 2 attr + ACL pushed, 1 unsupported) | `None`: `getattr_ttl` + `xattr_get` |
+| `gate` (sb, ino, kind `KACC_*`, open flags, cx) | `Ok(())`, and `ATTR_GATED`/`ATTR_GATE_WR` are cleared from every `Attr` and `Entry` (also READDIRPLUS entries and `KPostAttrs`) the module returns: a module cannot publish a gated node without a gate |
+| `drop_block_caches_counted` | `drop_block_caches` and (0, 0) |
+| `writeback` (sb, nr_pages, reason) | `sync_fs(false)`; read by the generic flusher (lane fsmodreg) |
+
+`KPostAttrs { size, valid, victim_ino, dir, dir2, victim }` is a size handshake: the kernel sets `size` to its own layout and zeroes `valid`; the
+module writes `min(size, its own)` bytes and sets a `valid` bit (`KPA_DIR/DIR2/VICTIM`) only for a part that fits. The adapter ignores bits whose
+part lies beyond the declared size. `KFsInfo.flags` gains `KFSI_DIRECT = 8` and `KFSI_FLUSH_BACK = 16` (defined here, consumed by lanes fsmodadopt and fsmodreg).
+
+**Unload safety with calls in flight.** (The invariant above is unchanged and the new slots inherit it.)
+- U1: `kill_sb` runs only when the last `Arc<ModFs>` drops, so no slot call is concurrent with it. `shutdown` may be concurrent with in-flight calls: after
+  `shutdown` every slot stays callable and may answer EIO; free state only in `kill_sb`.
+- U3: `invalidate` may be entered from inside any `kapi_serve_*` call (`Serve::inval_inode` calls it on the same thread). It must not take a lock the
+  module holds across a kapi call.
+- U4: the `kapi_serve_*` binding is removed in `ModFs::drop` before `kill_sb`, so a stale `sb` never resolves to a later mount (`bound_entry_removed_when_the_superblock_goes`).
+- U7: a module-initiated `kapi_serve_*` call holds the mount's `Serve`. If the mount goes away meanwhile and that reference is the last one, its drop would run the
+  module's `kill_sb` under the module's own call. The reference is parked (`adapter::release_bound`) and dropped by `reap_deferred`, which only kernel-side
+  callers run (every mount, and the rmmod busy check, so a parked reference keeps the type busy until reaped). Residual: when the call is not the last holder at
+  release time but the other holder drops in that instant, the drop still happens on the module's stack; closing it needs a per-sb in-flight count.

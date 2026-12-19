@@ -117,7 +117,7 @@ def main(argv):
         print(f"{name}: {'PASS' if ok else 'FAIL'} {detail}".rstrip(), flush=True)
 
     def drv(*a, timeout=600):
-        return subprocess.run([sys.executable, DRV, *a], env=env, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run([sys.executable, DRV, *a], env=env, capture_output=True, text=True, errors="replace", timeout=timeout)
 
     def run(cmd, timeout):
         r = drv("run", cmd, str(timeout), arch, timeout=timeout + 120)
@@ -147,7 +147,7 @@ def main(argv):
         ok, _ = run(f"mkdir -p /mnt/gc && {M} && mkdir /mnt/gc/t && cd /mnt/gc/t && "
                     "i=0; while [ $i -lt 400 ]; do i=$((i+1)); "
                     "echo \"file $i $((i*7919))\" > f$i; done; "
-                    "cd /mnt/gc && sha256sum t/* > MANIFEST && sync && umount /mnt/gc", 600)
+                    "cd /mnt/gc && sha256sum t/* > MANIFEST && sync && cd / && umount /mnt/gc", 600)
         verdict("populate", ok)
         cur, top = cursor_state(img)
         verdict("cursor-after-umount", cur > top, f"(cp.next_free_nid {cur}, max live nid {top})")
@@ -168,7 +168,7 @@ def main(argv):
         ok, o = run(f"{M} && cd /mnt/gc && mkdir s && cd s && i=0; while [ $i -lt 3000 ]; do i=$((i+1)); "
                     "ln -s /bin/busybox l$i; done; i=0; while [ $i -lt 300 ]; do i=$((i+1)); echo n$i > n$i; done; "
                     "cd /mnt/gc && sync && sha256sum -c MANIFEST > /tmp/sum.txt 2>&1; echo SUMRC=$?; "
-                    "grep -c FAILED /tmp/sum.txt; ls s | wc -l; umount /mnt/gc", 1800)
+                    "grep -c FAILED /tmp/sum.txt; ls s | wc -l; cd / && umount /mnt/gc", 1800)
         verdict("hashes", "SUMRC=0" in o)
         lg = drv("log", timeout=60).stdout
         for line in lg.splitlines():
@@ -178,7 +178,7 @@ def main(argv):
         if not keep:
             drv("stop", timeout=120)
     fk = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), img],
-                        capture_output=True, text=True, timeout=600)
+                        capture_output=True, text=True, errors="replace", timeout=600)
     print(fk.stdout[-1500:].rstrip())
     verdict("fsck", fk.returncode == 0)
     allok = all(results.values())

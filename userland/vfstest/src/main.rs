@@ -18,6 +18,7 @@
 
 extern crate leandros_libc;
 use leandros_libc::*;
+mod chrootsb;
 use leandros_libc::syscall::{syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
 
 // chroot(2) and symlink(2) are not (yet) wrapped by leandros-libc, so this
@@ -1111,7 +1112,9 @@ unsafe fn test_f2fs_chroot_abs_symlink(name: &[u8]) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, envp: *const *const u8) -> i32 {
+pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *const u8) -> i32 {
+    if argc >= 3 && *(*argv.add(1)) == b'c' && *(*argv.add(1)).add(8) == b'-' { return chrootsb::exe_mode((*(*argv.add(2)) - b'0') as i32); }
+    if argc >= 2 && *(*argv.add(1)) == b'c' { return chrootsb::run(); }
     let mut failures = 0;
     init_knobs(envp);
     if KNOB_ONLY_LEN != 0 {
@@ -1204,6 +1207,10 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, envp: *const 
     if !test_vfast_neg_perm(b"/vp4perm", b"vfast_neg_perm_root\0") { failures += 1; }
     if !test_vfast_neg_storm(b"/home/.vfstest", b"vfast_neg_storm_f2fs\0") { failures += 1; }
     if !test_vfast_neg_storm(b"", b"vfast_neg_storm_root\0") { failures += 1; }
+    // lane oomreport: a user buffer with an unmapped/PROT_NONE tail gives a short count, EFAULT only at 0 bytes.
+    if !test_partial_fault_file(b"/tmp/vt_pf\0", b"partial_fault_tmpfs\0") { failures += 1; }
+    if !test_partial_fault_file(b"/home/.vfstest/vt_pf\0", b"partial_fault_f2fs\0") { failures += 1; }
+    if !test_partial_fault_pipe() { failures += 1; }
     if !test_rename() { failures += 1; }
     if !test_rename_replace(b"/tmp", b"rename_replace_tmpfs\0") { failures += 1; }
     if !test_rename_replace(b"/home/.vfstest", b"rename_replace_f2fs\0") { failures += 1; }
@@ -1233,6 +1240,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, envp: *const 
     if !test_append_across_opens(b"/home/.vfstest", b"append_across_opens_f2fs\0") { failures += 1; }
     if !test_append_across_opens(b"/tmp", b"append_across_opens_tmpfs\0") { failures += 1; }
     if !test_append_after_lseek(b"/home/.vfstest", b"append_after_lseek_f2fs\0") { failures += 1; }
+    if !test_pwrite_setfl_append(b"/home/.vfstest", b"pwrite_setfl_append_f2fs\0") { failures += 1; }
+    if !test_pwrite_setfl_append(b"/tmp", b"pwrite_setfl_append_tmpfs\0") { failures += 1; }
     // pread on an O_WRONLY descriptor and pwrite on an O_RDONLY one are EBADF (Linux), per filesystem.
     if !test_pio_accmode(b"/home/.vfstest", b"pio_accmode_f2fs\0") { failures += 1; }
     if !test_pio_accmode(b"/tmp", b"pio_accmode_tmpfs\0") { failures += 1; }
@@ -1313,6 +1322,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, envp: *const 
     if !test_chattr_openfd_append() { failures += 1; }
     if !test_setflags_ro() { failures += 1; }
     if !test_falloc_enospc_size() { failures += 1; }
+    if !test_falloc_reserve_f2fs() { failures += 1; }
     if !test_cfr_sigkill() { failures += 1; }
     if !test_cfr_edge() { failures += 1; }
     if !test_fiemap_count_cap() { failures += 1; }
@@ -2300,6 +2310,30 @@ unsafe fn test_append_after_lseek(dir: &[u8], name: &[u8]) -> bool {
     unlink(path);
     // "HEADTAIL", not "TAIL" (overwritten in place) and not "TAILHEAD".
     report(name, got == 8 && &buf[..8] == b"HEADTAIL")
+}
+
+/// The fast pwrite path takes the append decision from the call, not the open-time flag: pwrite at 0 on an O_APPEND
+/// descriptor lands at EOF, but after F_SETFL clears O_APPEND it lands at 0 (and again at EOF once set again).
+unsafe fn test_pwrite_setfl_append(dir: &[u8], name: &[u8]) -> bool {
+    let mut pb = [0u8; 96];
+    let path = mkpath(&mut pb, dir, b"/vt_pw_setfl");
+    let fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o644);
+    if fd < 0 { return report(name, false); }
+    write(fd, b"0123456789".as_ptr(), 10);
+    close(fd);
+    let fd = open(path, O_RDWR | O_APPEND, 0);
+    if fd < 0 { unlink(path); return report(name, false); }
+    let mut ok = true;
+    ok = ok && raw_pwrite(fd, b"xy".as_ptr(), 2, 0) == 2 && lseek(fd, 0, SEEK_END) == 12;
+    ok = ok && syscall3(SYS_FCNTL_X, fd as usize, 4 /* F_SETFL */, 0) as isize == 0;
+    ok = ok && raw_pwrite(fd, b"AB".as_ptr(), 2, 0) == 2 && lseek(fd, 0, SEEK_END) == 12;
+    let mut b = [0u8; 4];
+    ok = ok && syscall4(SYS_PREAD64_, fd as usize, b.as_mut_ptr() as usize, 4, 0) as isize == 4 && &b == b"AB23";
+    ok = ok && syscall3(SYS_FCNTL_X, fd as usize, 4, 0o2000) as isize == 0;
+    ok = ok && raw_pwrite(fd, b"Z".as_ptr(), 1, 0) == 1 && lseek(fd, 0, SEEK_END) == 13;
+    close(fd);
+    unlink(path);
+    report(name, ok)
 }
 
 #[cfg(target_arch = "aarch64")] const SYS_PREAD64_: usize = 67;
@@ -4993,6 +5027,54 @@ unsafe fn test_setflags_ro() -> bool {
     report(name, ok)
 }
 
+/// statfs f_bfree of /home (the f2fs volume).
+unsafe fn home_bfree() -> Option<i64> {
+    let mut buf = [0u8; 128];
+    if syscall2(SYS_STATFS, b"/home\0".as_ptr() as usize, buf.as_mut_ptr() as usize) < 0 { return None; }
+    Some(core::ptr::read_unaligned(buf.as_ptr().add(24) as *const u64) as i64)
+}
+
+/// f2fs fallocate reserves blocks without writing them (NEW_ADDR slots): f_bfree and st_blocks drop at once,
+/// the range reads as zeros, a write into it consumes the reservation (f_bfree stays), a punch or truncate
+/// refunds it, and a second fallocate of the same range reserves nothing more.
+unsafe fn test_falloc_reserve_f2fs() -> bool {
+    let name = b"falloc_reserve_f2fs\0";
+    const N: i64 = 64; // blocks
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let b0 = match home_bfree() { Some(v) => v, None => return report(name, false) };
+    let mut ok = raw_fallocate(fd, 0, 0, (N * 4096) as usize) == 0;
+    let b1 = home_bfree().unwrap_or(0);
+    let (sz, st1) = raw_fsize(fd).unwrap_or((0, 0));
+    ok = ok && sz == (N * 4096) as u64 && st1 >= (N * 8) as u64;
+    ok = ok && b0 - b1 >= N && b0 - b1 <= N + 4;
+    ok = ok && check_range(fd, 0, (N * 4096) as usize, &|_| 0);
+    // Reserving the same range again costs nothing.
+    ok = ok && raw_fallocate(fd, 0, 0, (N * 4096) as usize) == 0;
+    let b2 = home_bfree().unwrap_or(0);
+    ok = ok && (b1 - b2).abs() <= 1;
+    // A write into the reservation consumes it: free space and st_blocks stay.
+    for i in 0..16 { BUF_A[i] = 0x5a; }
+    ok = ok && raw_pwrite(fd, BUF_A.as_ptr(), 16, 3 * 4096) == 16;
+    let b3 = home_bfree().unwrap_or(0);
+    ok = ok && (b2 - b3).abs() <= 1;
+    ok = ok && raw_fsize(fd).map_or(false, |(_, st)| st == st1);
+    ok = ok && check_range(fd, 3 * 4096, 4096, &|i| if i < 3 * 4096 + 16 { 0x5a } else { 0 });
+    // Punch a reserved block and a written one: both come back.
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 3 * 4096, 2 * 4096) == 0;
+    let b4 = home_bfree().unwrap_or(0);
+    ok = ok && b4 - b3 >= 1 && b4 - b3 <= 3; // 1 written block frees a device block, 1 reservation is refunded
+    ok = ok && raw_fsize(fd).map_or(false, |(_, st)| st + 2 * 8 <= st1);
+    ok = ok && check_range(fd, 3 * 4096, 2 * 4096, &|_| 0);
+    // Truncate gives the rest back.
+    ok = ok && raw_ftruncate(fd, 0) == 0;
+    let b5 = home_bfree().unwrap_or(0);
+    ok = ok && (b5 - b0).abs() <= 4;
+    close(fd);
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
 /// A mode-0 fallocate larger than the free space fails with ENOSPC and leaves the size alone: on a 1 MiB tmpfs
 /// instance, and on /home when it is small enough to fill quickly (else a SKIP line for that half).
 unsafe fn test_falloc_enospc_size() -> bool {
@@ -5773,5 +5855,129 @@ unsafe fn test_vfast_neg_storm(root: &[u8], name: &[u8]) -> bool {
     wait4(pid, &mut stt as *mut i32, 0, core::ptr::null_mut());
     if stt != 0 { ok = false; ps_fail(b"vfnegs", b"child saw ENOENT of an existing file", stt as isize); }
     rmdir(ps_p(&mut b[0], base, b"") as *const u8);
+    report(name, ok)
+}
+
+// ── short counts on a partly unmapped user buffer (lane oomreport) ───────────
+//
+// Linux copies up to the fault and returns that count; EFAULT only when
+// nothing was copied. The buffer is two pages whose second is PROT_NONE and
+// the transfer straddles the hole: HOLE bytes before it, TAIL after.
+
+#[cfg(target_arch = "aarch64")] const SYS_MPROTECT_: usize = 226;
+#[cfg(target_arch = "x86_64")]  const SYS_MPROTECT_: usize = 10;
+#[cfg(target_arch = "aarch64")] const SYS_READV_: usize = 65;
+#[cfg(target_arch = "x86_64")]  const SYS_READV_: usize = 19;
+#[cfg(target_arch = "aarch64")] const SYS_WRITEV_: usize = 66;
+#[cfg(target_arch = "x86_64")]  const SYS_WRITEV_: usize = 20;
+const PF_HOLE: usize = 100;
+const PF_TAIL: usize = 200;
+
+/// Two anonymous RW pages, the second PROT_NONE. Returns the base.
+unsafe fn pf_buf() -> *mut u8 {
+    let b = mmap(core::ptr::null_mut(), 8192, 3, 0x22, -1, 0);
+    if (b as isize) < 0 || b.is_null() { return core::ptr::null_mut(); }
+    for i in 0..4096 { *b.add(i) = (i as u8) ^ 0x5a; }
+    if syscall3(SYS_MPROTECT_, b as usize + 4096, 4096, 0) as isize != 0 { munmap(b, 8192); return core::ptr::null_mut(); }
+    b
+}
+
+unsafe fn pf_chk(ok: &mut bool, what: &[u8], got: isize, want: isize) {
+    if got != want {
+        *ok = false;
+        ps_fail(b"pfault", what, got);
+    }
+}
+
+unsafe fn test_partial_fault_file(path: &[u8], name: &[u8]) -> bool {
+    let b = pf_buf();
+    if b.is_null() { return report(name, false); }
+    let mut ok = true;
+    let p = path.as_ptr();
+    unlink(p);
+    let fd = open(p, O_CREAT | O_RDWR, 0o644);
+    if fd < 0 { munmap(b, 8192); return report(name, false); }
+    // file content: 8192 bytes of a pattern
+    let mut data = [0u8; 4096];
+    for i in 0..4096 { data[i] = pat(i); }
+    if write(fd, data.as_ptr(), 4096) != 4096 || write(fd, data.as_ptr(), 4096) != 4096 { ok = false; }
+    let start = b.add(4096 - PF_HOLE);
+    let total = PF_HOLE + PF_TAIL;
+
+    // read: short count, offset advances by the count, bytes landed
+    lseek(fd, 0, 0);
+    let r = read(fd, start, total);
+    pf_chk(&mut ok, b"read straddling hole", r, PF_HOLE as isize);
+    pf_chk(&mut ok, b"read offset after short", lseek(fd, 0, 1) as isize, PF_HOLE as isize);
+    let mut same = true;
+    for i in 0..PF_HOLE { if *start.add(i) != pat(i) { same = false; } }
+    if !same { ok = false; ps_fail(b"pfault", b"read bytes before the hole", 0); }
+    // read wholly in the hole: EFAULT
+    let r = read(fd, b.add(4096 + 8), 64);
+    if r != -1 || get_errno() != EFAULT { ok = false; ps_fail(b"pfault", b"read inside hole is EFAULT", r); }
+    // pread
+    let r = syscall4(SYS_PREAD64_, fd as usize, start as usize, total, 0) as isize;
+    pf_chk(&mut ok, b"pread straddling hole", r, PF_HOLE as isize);
+    let r = syscall4(SYS_PREAD64_, fd as usize, b.add(4096) as usize, 64, 0) as isize;
+    pf_chk(&mut ok, b"pread inside hole", r, -(EFAULT as isize));
+    // readv: one iovec straddling
+    let iov = [start as usize, total];
+    lseek(fd, 0, 0);
+    let r = syscall3(SYS_READV_, fd as usize, iov.as_ptr() as usize, 1) as isize;
+    pf_chk(&mut ok, b"readv straddling hole", r, PF_HOLE as isize);
+
+    // write: short count, file grows by the count only
+    if syscall2(SYS_FTRUNCATE, fd as usize, 0) as isize != 0 { ok = false; }
+    lseek(fd, 0, 0);
+    let r = write(fd, start, total);
+    pf_chk(&mut ok, b"write straddling hole", r, PF_HOLE as isize);
+    pf_chk(&mut ok, b"file size after short write", lseek(fd, 0, 2) as isize, PF_HOLE as isize);
+    let r = write(fd, b.add(4096 + 8), 64);
+    if r != -1 || get_errno() != EFAULT { ok = false; ps_fail(b"pfault", b"write inside hole is EFAULT", r); }
+    let r = syscall4(SYS_PWRITE64_, fd as usize, start as usize, total, 0) as isize;
+    pf_chk(&mut ok, b"pwrite straddling hole", r, PF_HOLE as isize);
+    let iov = [start as usize, total];
+    lseek(fd, 0, 0);
+    let r = syscall3(SYS_WRITEV_, fd as usize, iov.as_ptr() as usize, 1) as isize;
+    pf_chk(&mut ok, b"writev straddling hole", r, PF_HOLE as isize);
+
+    close(fd);
+    unlink(p);
+    munmap(b, 8192);
+    report(name, ok)
+}
+
+unsafe fn test_partial_fault_pipe() -> bool {
+    let name = b"partial_fault_pipe\0";
+    let b = pf_buf();
+    if b.is_null() { return report(name, false); }
+    let mut ok = true;
+    let mut p = [0i32; 2];
+    if pipe(p.as_mut_ptr()) != 0 { munmap(b, 8192); return report(name, false); }
+    let start = b.add(4096 - PF_HOLE);
+    let total = PF_HOLE + PF_TAIL;
+    let src = [0x77u8; 512];
+    // read from a pipe holding more than fits: the rest stays queued
+    if write(p[1], src.as_ptr(), total) != total as isize { ok = false; }
+    let r = read(p[0], start, total);
+    pf_chk(&mut ok, b"pipe read straddling hole", r, PF_HOLE as isize);
+    let mut rest = [0u8; 512];
+    let r = read(p[0], rest.as_mut_ptr(), 512);
+    pf_chk(&mut ok, b"pipe bytes left after short read", r, PF_TAIL as isize);
+    // wholly in the hole
+    if write(p[1], src.as_ptr(), 16) != 16 { ok = false; }
+    let r = read(p[0], b.add(4096 + 8), 16);
+    if r != -1 || get_errno() != EFAULT { ok = false; ps_fail(b"pfault", b"pipe read inside hole is EFAULT", r); }
+    let r = read(p[0], rest.as_mut_ptr(), 512);
+    pf_chk(&mut ok, b"pipe keeps data after EFAULT", r, 16);
+    // write from a straddling source
+    let r = write(p[1], start, total);
+    pf_chk(&mut ok, b"pipe write straddling hole", r, PF_HOLE as isize);
+    let r = read(p[0], rest.as_mut_ptr(), 512);
+    pf_chk(&mut ok, b"pipe holds only the copied bytes", r, PF_HOLE as isize);
+    let r = write(p[1], b.add(4096 + 8), 16);
+    if r != -1 || get_errno() != EFAULT { ok = false; ps_fail(b"pfault", b"pipe write inside hole is EFAULT", r); }
+    close(p[0]); close(p[1]);
+    munmap(b, 8192);
     report(name, ok)
 }

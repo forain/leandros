@@ -1,0 +1,13 @@
+# Host unit tests for drivers/src/hwmon/k10temp_hw.rs (k10temp register decode):
+#
+#   cd drivers/k10temp-tests && cargo test --target x86_64-unknown-linux-gnu
+[package]
+name = "k10temp-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

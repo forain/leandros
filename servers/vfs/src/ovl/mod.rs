@@ -73,6 +73,15 @@ pub fn enter(pseudo: u32) -> Option<Guard> {
     Some(Guard { tid, prev })
 }
 
+/// [`enter`] with an explicit credential: the current thread's `cred_of` answers `cred` until the guard drops
+/// (the kernel's own open of an exec target, which must not need read permission for the caller).
+pub fn enter_cred(cred: xattr::Cred) -> Guard {
+    ANY.store(true, Ordering::Release);
+    let tid = sched::current_pid();
+    let prev = ACTIVE.lock().insert(tid, cred);
+    Guard { tid, prev }
+}
+
 impl Drop for Guard {
     fn drop(&mut self) {
         let mut a = ACTIVE.lock();

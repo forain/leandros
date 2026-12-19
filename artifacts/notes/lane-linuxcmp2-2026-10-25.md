@@ -17,8 +17,8 @@ the same AP2 throughput as LeandrOS, or less, in the same 20-minute window.
 ## Numbers (Mbit/s, laptop RX)
 | BSSID | o1 04:24 | L1 04:29 | o2 04:32 | L2 04:40 | o3 04:44 |
 |---|---|---|---|---|---|
-| AP2 74:83:c2:ba:21:df ch6 | 4.26 3.40 4.33 | (16.6 invalid, rc=1) 5.22 6.58 | 2.49 1.36 2.28 | 1.52 1.83 1.40 | 3.62 1.46 2.95 |
-| ctl 84:78:48:d8:7e:79 ch1 | 4.10 3.10 | 5.60, <4.47 (45 s timeout) | <1.65 (timeout) 2.16 | <4.47 x2 (timeouts) | lost (ssh dead) |
+| AP2 02:00:00:00:10:15 ch6 | 4.26 3.40 4.33 | (16.6 invalid, rc=1) 5.22 6.58 | 2.49 1.36 2.28 | 1.52 1.83 1.40 | 3.62 1.46 2.95 |
+| ctl 02:00:00:00:10:12 ch1 | 4.10 3.10 | 5.60, <4.47 (45 s timeout) | <1.65 (timeout) 2.16 | <4.47 x2 (timeouts) | lost (ssh dead) |
 
 Both OSes move together with time (L1 and o1 good, then o2 and L2 bad). Linux is not systematically faster.
 - Linux `iw station dump`: AP2 signal -76..-78 dBm, rx MCS2-4 (19.5-39 Mbit/s), tx MCS11 to MCS3, tx retries 245 / 939.
@@ -34,7 +34,7 @@ Both OSes move together with time (L1 and o1 good, then o2 and L2 bad). Linux is
 - Rekeys: Anvara rekeyed its group key every 60 s for lane rekeychk during the whole window. A GTK rekey affects
   only group traffic plus one 2-frame handshake per minute, and both OSes ran under it. It cannot explain a 2x swing,
   and it does not bias the comparison.
-- Open (new): in o3, right after `netctl connect --bssid 84:78:48:d8:7e:79`, ssh and ping to the laptop were dead for
+- Open (new): in o3, right after `netctl connect --bssid 02:00:00:00:10:12`, ssh and ping to the laptop were dead for
   several minutes. They recovered by themselves (ping ok about 5 min later). This looks like the rxap2 unreachable episode. Repro: the o3 ctl step of ours.sh.
 - Laptop safety: both Linux one-shots restored limine.conf before Wi-Fi (sha matched), and the laptop was back on
   good (armed=0) in 198 s and 264 s. The ESP /linuxcmp directory was removed each time.
