@@ -25,7 +25,7 @@ if [[ " $extra " == *" all "* ]]; then
     # Per-arch exclusions: crates whose driver source only exists on the other architecture. Keep this short.
     case "$arch" in
         x86_64) skip=" v3d " ;;   # Pi 5 V3D (driver module gated on aarch64)
-        *)      skip=" coretemp " ;;   # Intel DTS MSRs (x86_64 only)
+        *)      skip=" coretemp k10temp " ;;   # Intel DTS MSRs / AMD SMN, x86_64 only
     esac
     # nvidia needs NVIDIA's libnvrm.a (ports/openrm): only with KMOD_OPENRM=1 (it is also skipped when the archive is absent).
     [[ "${KMOD_OPENRM:-}" == 1 ]] || skip="$skip""nvidia "

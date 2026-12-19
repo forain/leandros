@@ -497,6 +497,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-k10temp"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
+ "spin",
+]
+
+[[package]]
 name = "kmod-kapi"
 version = "0.1.0"
 dependencies = [

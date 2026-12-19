@@ -218,6 +218,14 @@ config SENSORS_CORETEMP
 	  "coretemp" and zone "x86_pkg_temp". =m builds coretemp.ko (needs MODULES=y), autoloaded
 	  on Intel CPUs with CPUID.06H:EAX[0]. Read-only.
 
+config SENSORS_K10TEMP
+	tristate "AMD Zen temperature sensors (k10temp)"
+	depends on ARCH_X86_64 && PCI
+	default y
+	help
+	  Tctl and per-CCD temperatures of AMD Zen CPUs (hwmon chip k10temp) over SMN. =m builds modules/k10temp,
+	  loaded by the PCI alias 1022:14e3 (Raphael); a missing device or an unreadable SMN leaves nothing registered.
+
 config PCI_PM
 	bool "PCI power management"
 	depends on PCI

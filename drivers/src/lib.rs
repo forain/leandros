@@ -295,6 +295,15 @@ pub mod rpi_misc;
 /// Shared BCM2712 PM block accessor (V3D power + watchdog/reset).
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
 pub mod rpi_pm;
+/// AMD SMN read-only register access through the root complex index/data pair (k10temp).
+#[cfg(target_arch = "x86_64")]
+pub mod amd_smn;
+/// hwmon providers (lane k10temp; the pure decode is host-tested in drivers/k10temp-tests).
+pub mod hwmon {
+    pub mod k10temp_hw;
+    #[cfg(feature = "k10temp")]
+    pub mod k10temp;
+}
 /// SoC temperature API (`thermal::soc_millicelsius`) and /proc hooks.
 pub mod thermal;
 /// Kernel seam of the thermal/hwmon framework (always built; the core registers into it).

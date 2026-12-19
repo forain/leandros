@@ -337,6 +337,12 @@ pub mod v3d {
     pub fn queue_wait(deadline: u64) -> bool { crate::drm_device_interface::v3d_queue_wait(deadline) }
 }
 
+/// Read-only AMD SMN register read (k10temp); `None` when the platform has no AMD root complex or the address is not allowed.
+#[cfg(target_arch = "x86_64")]
+pub fn smn_read(node: u32, addr: u32) -> Option<u32> { crate::amd_smn::read(node, addr) }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn smn_read(_node: u32, _addr: u32) -> Option<u32> { None }
+
 /// Thermal / hwmon framework seam (lane thermcore): the module build re-exports `kmod_kapi::thermal` instead.
 pub mod thermal {
     use kmod_abi::thermal::*;

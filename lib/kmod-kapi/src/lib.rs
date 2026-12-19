@@ -800,6 +800,14 @@ pub mod thermal {
     pub fn trips_changed(id: u32) { unsafe { sys::kapi_thermal_trips_changed(id) } }
 }
 
+pub mod smn {
+    /// Read-only AMD SMN register read (node 0 only). `None`: no AMD root complex or address not allowed.
+    pub fn read(node: u32, addr: u32) -> Option<u32> {
+        let mut v = 0u32;
+        if unsafe { kmod_abi::sys::kapi_amd_smn_read(node, addr, &mut v) } == 0 { Some(v) } else { None }
+    }
+}
+
 pub mod wifi {
     use super::*;
     /// Hand a radio table (`drivers::wifi_radio::KWifiRadioOps`) and the optional legacy credential
