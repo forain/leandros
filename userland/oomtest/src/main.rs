@@ -530,6 +530,16 @@ fn case_bounds() -> u32 {
         chk("writev(1, 2^28 iovecs)", w < 0 && errno() == EINVAL, format!("{w} errno {}", errno()));
         let v = unsafe { readv(0, iovs.as_ptr(), 1025) };
         chk("readv(0, 1025 iovecs)", v < 0 && errno() == EINVAL, format!("{v} errno {}", errno()));
+        // import_iovec: a negative iov_len is EINVAL; access_ok runs on the full count.
+        let neg = [Iov { base: buf, len: 1 }, Iov { base: buf, len: usize::MAX }];
+        let w = unsafe { writev(1, neg.as_ptr(), 2) };
+        chk("writev(1, iov_len -1)", w < 0 && errno() == EINVAL, format!("{w} errno {}", errno()));
+        let w = unsafe { write(1, buf, usize::MAX) };
+        chk("write(1, SIZE_MAX)", w < 0 && errno() == EFAULT, format!("{w} errno {}", errno()));
+        // The vector total clamps to MAX_RW_COUNT (two 2^62 lengths are not EINVAL).
+        let two = [Iov { base: buf, len: 1 << 40 }, Iov { base: buf, len: 1 << 40 }];
+        let w = unsafe { writev(1, two.as_ptr(), 2) };
+        chk("writev(1, 2 x 2^40)", short_or_fault(w), format!("{w} errno {}", errno()));
 
         // console read, non-blocking so an empty console answers EAGAIN.
         unsafe { fcntl(0, 4, 0o4000); }
@@ -561,6 +571,8 @@ fn case_bounds() -> u32 {
         if i >= 0 {
             let v = unsafe { sendto(i, buf, 1 << 40, 0, sa.as_ptr(), 16) };
             chk("icmp sendto 2^40", v < 0 && errno() == EMSGSIZE, format!("{v} errno {}", errno()));
+            let v = unsafe { sendto(i, buf, 65516, 0, sa.as_ptr(), 16) };
+            chk("icmp sendto 65516", v < 0 && errno() == EMSGSIZE, format!("{v} errno {}", errno()));
         } else { println!("bounds: icmp socket not permitted (errno {}), skipped", errno()); }
 
         // mq_send past the queue's mq_msgsize: EMSGSIZE.

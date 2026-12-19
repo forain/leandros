@@ -6436,7 +6436,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     // over the protocol maximum is EMSGSIZE (Linux), a stream send
                     // takes at most one ring's worth per call (a short count).
                     let len = if sock_type == SOCK_STREAM as u8 { len.min(RING_MAX) }
-                        else if len > UDP_MAX_PAYLOAD { return err_reply(-90) } else { len };
+                        else if len > udp_max_payload(sock_domain) { return err_reply(-90) } else { len };
                     // Not zeroed: ucopy_in fills every byte or the call fails.
                     let mut d = uninit_vec(len);
                     if len > 0 && !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
@@ -6535,7 +6535,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     if err != 0 { return err_reply(-(err as i32)); }
                     // A datagram the send buffer can never hold: EMSGSIZE, not
                     // an EAGAIN that never clears (a blocking sender hung).
-                    if data.len() > cap || data.len() > UDP_MAX_PAYLOAD { return err_reply(-90); }
+                    if data.len() > cap || data.len() > udp_max_payload(sock_domain) { return err_reply(-90); }
                     let mcast = endpoint.addr.is_multicast();
                     let mut meta = smoltcp::socket::udp::UdpMetadata::from(endpoint);
                     meta.hop_limit = if mcast { Some(opts.mc_ttl) }
@@ -6625,7 +6625,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             let data = match kdata {
                 Some(d) => d,
                 None => {
-                    if len > UDP_MAX_PAYLOAD { return err_reply(-90); } // EMSGSIZE, before allocating
+                    if len > icmp_max_len(sock_domain) { return err_reply(-90); } // EMSGSIZE, before allocating
                     let mut d = alloc::vec![0u8; len];
                     if !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
                     d
@@ -6696,7 +6696,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             let data = match kdata {
                 Some(d) => d,
                 None => {
-                    if len > UDP_MAX_PAYLOAD { return err_reply(-90); } // EMSGSIZE, before allocating
+                    if len > icmp_max_len(sock_domain) { return err_reply(-90); } // EMSGSIZE, before allocating
                     let mut d = alloc::vec![0u8; len];
                     if !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
                     d
@@ -7861,6 +7861,12 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
 const UIO_MAXIOV: usize = 1024;
 /// Largest UDP payload over IPv4.
 const UDP_MAX_PAYLOAD: usize = 65507;
+/// Largest UDP payload a socket of `domain` sends (Linux EMSGSIZE above it):
+/// 65535 - 20 - 8 over IPv4, 65535 - 8 (IPV6_MAXPLEN less the UDP header) over IPv6.
+fn udp_max_payload(domain: usize) -> usize { if domain == AF_INET6 { 65527 } else { UDP_MAX_PAYLOAD } }
+/// Largest ICMP message, header included, a ping or raw ICMP socket sends:
+/// the IPv4 total length less its header, or IPV6_MAXPLEN.
+fn icmp_max_len(domain: usize) -> usize { if domain == AF_INET6 { 65535 } else { 65515 } }
 const MSG_TRUNC: i32 = 0x20;
 
 /// True for an AF_INET datagram socket of this process: UDP, or ICMP (the
