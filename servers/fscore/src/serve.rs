@@ -75,6 +75,8 @@ pub trait Host: Sync {
     /// The calling thread is inside the kernel's own exec open (Linux `open_exec`/FMODE_EXEC): the open of a regular
     /// file needs MAY_EXEC on the inode, not read. Set only by the kernel, never by an open flag.
     fn exec_open(&self) -> bool { false }
+    /// The exec open found the file unreadable for the caller (Linux `would_dump`: the image is not dumpable).
+    fn exec_unreadable(&self) {}
     fn log(&self, _s: &str) {}
     /// A named-FIFO pipe ring keyed `(port, payload)` (the open reply's `gen24 << 32 | ino32`) is still in use (open end or
     /// buffered data). Default: always, so nothing is ever pruned.
@@ -1903,6 +1905,7 @@ impl Serve {
         // A gate that decides write opens itself (/proc/sys) replaces the owner/mode check of the write bit; it runs in `open` below.
         let chk = if node.v.attr.attributes & ATTR_GATE_WR != 0 { want & !xattr::MAY_WRITE } else { want };
         if !self.mayl(lc, &node.v, chk) { return erv(EACCES); }
+        if exec_open && !self.mayl(lc, &node.v, xattr::MAY_READ) { host.exec_unreadable(); }
         let trunc = !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations();
         self.fs.open_window();
         let fast = if dir { self.fs.open_dir_fast(Ino(node.ino)) } else { None };

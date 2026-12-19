@@ -3479,18 +3479,19 @@ pub fn exec_open_enter() {
         t.exec_open = 1;
     }
 }
-/// Leave the exec open; true when a filesystem consulted the flag (so its answer, a refusal included, is final).
-pub fn exec_open_leave() -> bool {
+/// Leave the exec open; the state bits (2: a filesystem consulted the flag, so its answer, a refusal included, is
+/// final; 4: it found the file unreadable for the caller), 0 when no exec open was active.
+pub fn exec_open_leave() -> u8 {
     let pid = current_pid();
     let mut rq = RUN_QUEUE.lock();
     match rq.find_pid_mut(pid) {
         Some(t) if t.exec_open != 0 => {
-            let honoured = t.exec_open == 2;
+            let st = t.exec_open;
             t.exec_open = 0;
             EXEC_OPEN_N.fetch_sub(1, Ordering::Release);
-            honoured
+            st
         }
-        _ => false,
+        _ => 0,
     }
 }
 /// The calling task is in a kernel exec open. `honour`: the caller applies exec semantics (records it).
@@ -3499,9 +3500,18 @@ pub fn exec_open_query(honour: bool) -> bool {
     let pid = current_pid();
     let mut rq = RUN_QUEUE.lock();
     match rq.find_pid_mut(pid) {
-        Some(t) if t.exec_open != 0 => { if honour { t.exec_open = 2; } true }
+        Some(t) if t.exec_open != 0 => { if honour { t.exec_open |= 2; } true }
         _ => false,
     }
+}
+
+/// The filesystem that applied the exec open found the file unreadable for the caller (Linux `would_dump`: the new
+/// image is not dumpable, so neither ptrace nor /proc/<pid>/mem of another process can read an execute-only binary).
+pub fn exec_open_unreadable() {
+    if EXEC_OPEN_N.load(Ordering::Acquire) == 0 { return; }
+    let pid = current_pid();
+    let mut rq = RUN_QUEUE.lock();
+    if let Some(t) = rq.find_pid_mut(pid) { if t.exec_open != 0 { t.exec_open |= 4; } }
 }
 
 /// Sticky: set by the first `set_strict_links(true)`, never cleared.

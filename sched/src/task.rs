@@ -601,7 +601,8 @@ pub struct Task {
     /// Set by the VFS around a dispatch whose paths were resolved in mount-namespace
     /// space: filesystems must not follow symlinks themselves (they fail closed).
     pub strict_links: bool,
-    /// Kernel exec open in progress on this task: 0 none, 1 active, 2 active and a filesystem consulted it.
+    /// Kernel exec open in progress on this task: 0 none, else 1 (active) | 2 (a filesystem consulted it) | 4 (that
+    /// filesystem found the file unreadable for the caller: the image must not be dumpable, Linux `would_dump`).
     pub exec_open: u8,
     /// File-creation mask (POSIX umask).
     pub umask:   u32,

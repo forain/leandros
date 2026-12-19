@@ -6614,7 +6614,9 @@ const SHEBANG_MAX_DEPTH: usize = 4;
 /// the demand-paging steal / VMO prepare all work from this one handle, so the
 /// file that was checked is the file that is loaded. Dropping it closes it.
 const EXEC_PROBE_BUF: usize = 4096;
-struct ExecProbe { pid: u32, key: u32, fd: usize, buf: alloc::vec::Vec<u8>, st: [u8; STAT_SIZE], honoured: bool }
+/// `unreadable`: the caller may not read the file (Linux `would_dump`: the image it becomes is not dumpable); set by
+/// the open for a filesystem that honoured it, by `held_exec_perm` otherwise.
+struct ExecProbe { pid: u32, key: u32, fd: usize, buf: alloc::vec::Vec<u8>, st: [u8; STAT_SIZE], honoured: bool, unreadable: bool }
 
 /// Operations on a held (private-table) descriptor: the VFS handler is called
 /// with the table key as the caller id.
@@ -6682,11 +6684,11 @@ impl ExecProbe {
         let mut fallback_ident: Option<(u64, u64, u32, u32, u32)> = None;
         // The open itself is the exec open: MAY_EXEC on the inode (ACL aware), no read
         // check, no credential change, and anything but a regular file is EACCES.
-        let mut honoured = true;
+        let (mut honoured, mut unreadable);
         let mut ufd = {
             let g = vfs::exec_open_guard();
             let r = open_kernel_path(path, O_NONBLOCK, 0);
-            honoured = g.finish();
+            (honoured, unreadable) = g.finish_ex();
             r
         };
         if ufd == -13 {
@@ -6707,6 +6709,7 @@ impl ExecProbe {
             let _ = _g.finish();
             if ufd < 0 { return Err(if ufd == -13 { -13 } else { 0 }); }
             honoured = false;
+            unreadable = false; // decided from the held inode by held_exec_perm
             fallback_ident = Some(stat_ident(&pst));
         } else if ufd < 0 { return Err(0); }
         let ufd = ufd as usize;
@@ -6720,7 +6723,7 @@ impl ExecProbe {
         let fd = vfs::import_fd(key, tf, false);
         let _ = sys_close(ufd);
         if fd < 0 { vfs::drop_transfer(tf); return Err(0); }
-        let mut p = ExecProbe { pid, key, fd: fd as usize, buf: alloc::vec::Vec::new(), st: [0u8; STAT_SIZE], honoured };
+        let mut p = ExecProbe { pid, key, fd: fd as usize, buf: alloc::vec::Vec::new(), st: [0u8; STAT_SIZE], honoured, unreadable };
         if held_stat(key, p.fd, &mut p.st) < 0 { return Err(0); }
         if stat_ident(&p.st).2 & S_IFMT_X != S_IFREG_X { return Err(-13); }
         if let Some(id) = fallback_ident { if stat_ident(&p.st) != id { return Err(-13); } }
@@ -6743,20 +6746,48 @@ impl Drop for ExecProbe {
 /// caller's fsids and groups; root still needs an x bit). The path-based
 /// `exec_permitted` runs first for ACLs and path search, but a swap through a
 /// symlink could make it answer for another file than the one loaded.
-fn exec_inode_permits(st: &[u8; STAT_SIZE], pid: u32, acl: Option<&[u8]>) -> isize {
-    let (_, _, mode, uid, gid) = stat_ident(st);
+/// Also records whether the caller may read the inode (`p.unreadable`, Linux `would_dump`).
+fn exec_inode_permits(p: &mut ExecProbe, pid: u32, acl: Option<&[u8]>) -> isize {
+    let (_, _, mode, uid, gid) = stat_ident(&p.st);
     let meta = xattr::FileMeta { mode: mode as u16, uid, gid };
-    if xattr::access_check(&meta, &vfs::cred_of(pid), acl, false, false, true) { 0 } else { -13 }
+    let cred = vfs::cred_of(pid);
+    if !xattr::access_check(&meta, &cred, acl, false, false, true) { return -13; }
+    p.unreadable = !xattr::access_check(&meta, &cred, acl, true, false, false);
+    0
 }
-/// Execute permission on the held inode: already decided by the open (with its ACL) when a filesystem honoured it.
-fn held_exec_perm(p: &ExecProbe, pid: u32) -> isize {
-    if p.honoured { return 0; }
+/// Execute permission on the held inode: already decided by the open (with its ACL) when a filesystem honoured it,
+/// apart from "some execute bit is set", which a filesystem without its own permission checks (FUSE without
+/// default_permissions) does not apply (Linux `fuse_permission` checks it for every exec).
+fn held_exec_perm(p: &mut ExecProbe, pid: u32) -> isize {
+    if p.honoured { return if stat_ident(&p.st).2 & 0o111 != 0 { 0 } else { -13 }; }
+    held_inode_perm(p, pid)
+}
+/// The full check of the held inode as the caller: mode, owner, groups and its access ACL.
+fn held_inode_perm(p: &mut ExecProbe, pid: u32) -> isize {
     // Fail closed: only "no ACL here" (ENODATA / not supported) means the mode bits decide alone; any other
     // failure to read the ACL (ENOMEM, ERANGE, I/O) must not widen access.
     match held_acl(p) {
-        Ok(acl) => exec_inode_permits(&p.st, pid, acl.as_deref()),
+        Ok(acl) => exec_inode_permits(p, pid, acl.as_deref()),
         Err(e) => e,
     }
+}
+/// Host path of the held file (VFS_FD_PATH through the private table): where the open actually landed, symlinks
+/// resolved.
+fn held_host_path(p: &ExecProbe) -> Option<alloc::vec::Vec<u8>> {
+    let mut out = try_zeroed(HOST_PATH_MAX)?;
+    let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[p.fd as u64, out.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
+    let n = vfs_reply_val(&vfs::handle(&msg, p.key));
+    if n <= 0 || n as usize > HOST_PATH_MAX || out[0] != b'/' { return None; }
+    out.truncate(n as usize);
+    Some(out)
+}
+/// The held inode is the one `kp` names now (st_dev + st_ino of a path stat as the caller).
+fn held_is_path(p: &ExecProbe, kp: &KPath, pid: u32) -> bool {
+    let mut pst = [0u8; STAT_SIZE];
+    let m = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, pst.as_mut_ptr() as u64]);
+    if vfs_reply_val(&vfs::handle(&m, pid)) < 0 { return false; }
+    let (a, b) = (stat_ident(&pst), stat_ident(&p.st));
+    a.0 == b.0 && a.1 == b.1
 }
 /// The access ACL of the held inode (system.posix_acl_access via the private fd), if it has one.
 fn held_acl(p: &ExecProbe) -> Result<Option<alloc::vec::Vec<u8>>, isize> {
@@ -7260,17 +7291,17 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         };
         // Path search + ACLs, as the caller; the held inode is checked below.
         { let perm = exec_permitted(&kpath, pid); if perm != 0 { return perm; } }
-        let p = match ExecProbe::open(cur, pid) {
+        let mut p = match ExecProbe::open(cur, pid) {
             Ok(p) => p,
             Err(0) => break, // unreadable: the ELF path below reports it
             Err(e) => return e, // not a regular file
         };
         if p.buf.len() < 2 || &p.buf[..2] != b"#!" { probe = Some(p); break; }
         // A script: its fd is not needed again, only its first line.
+        let perm = held_exec_perm(&mut p, pid);
         let head = &p.buf[..p.buf.len().min(SHEBANG_BUF)];
         if fd_cloexec && depth == 0 { return -2; } // ENOENT, as Linux
         if depth >= SHEBANG_MAX_DEPTH { return -40; } // ELOOP
-        let perm = held_exec_perm(&p, pid);
         if perm != 0 { return perm; }
         // ...and a `#!` interpreter on a noexec mount is refused too.
         if vfs::path_on_noexec_mount(kpath.bytes()) { return -13; } // EACCES
@@ -7304,15 +7335,30 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // whose set-id bits count and which is loaded, is checked here.
     {
         if vfs::path_on_noexec_mount(kpath.bytes()) { return -13; } // EACCES
-        if let Some(p) = probe.as_ref() {
-            let perm = held_exec_perm(&p, pid);
+        if let Some(p) = probe.as_mut() {
+            let perm = held_exec_perm(p, pid);
             if perm != 0 { return perm; }
         }
     }
     // Set-user-ID / set-group-ID (Linux `bprm_fill_uid`): taken from the
     // file actually loaded (the held inode), the interpreter of a `#!` script,
     // never the script itself. Applied past the point of no return below.
-    let (setid_uid0, setid_gid0) = exec_setid(&kpath, pid, probe.as_ref().map(|p| &p.st));
+    let (mut setid_uid0, mut setid_gid0) = exec_setid(&kpath, pid, probe.as_ref().map(|p| &p.st));
+    if setid_uid0.is_some() || setid_gid0.is_some() {
+        if let Some(p) = probe.as_mut() {
+            // The exec open's descriptor sits in the shared fd table until ExecProbe::open lifts it out: a sibling
+            // thread can dup2 another description (a readable set-id file it may not execute, one from a nosuid
+            // mount) onto that slot first. So a grant needs the held inode to pass the full check as the caller even
+            // when the open was honoured, and to be the inode the path names (else the image runs without it).
+            if p.honoured { let r = held_inode_perm(p, pid); if r != 0 { return r; } }
+            // MS_NOSUID of the mount the held file is on: the path check in exec_setid reads `kpath` as written,
+            // so a symlink (file or directory component) into a nosuid mount escaped it.
+            let nosuid = held_host_path(p).map_or(true, |h| vfs::path_on_nosuid_mount(&h));
+            if nosuid || !held_is_path(p, &kpath, pid) { setid_uid0 = None; setid_gid0 = None; }
+        }
+    }
+    // Linux `would_dump`: an image the caller may not read is not dumpable.
+    let nodump = probe.as_ref().map_or(false, |p| p.unreadable);
     let cur_uid = sched::current_uid();
     let cur_gid = sched::current_gid();
 
@@ -7912,7 +7958,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // The new image's credentials: the set-ID bits of the file, and the
     // saved ids following the effective ones (see exec_setid).
     sched::prof::stamp(55);
-    sched::exec_commit_ids(setid_uid, setid_gid, at_secure);
+    sched::exec_commit_ids(setid_uid, setid_gid, at_secure || nodump);
     // Linux clears the parent-death signal when exec changes credentials.
     if setid_uid.is_some() || setid_gid.is_some() { sched::set_pdeath_signal(0); }
 

@@ -11184,6 +11184,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                                 || !xattr::access_check(&meta, &cred, acl, false, false, true) {
                                 return err_reply(-13);
                             }
+                            if !xattr::access_check(&meta, &cred, acl, true, false, false) { exec_open_unreadable(); }
                         } else
                         if !xattr::access_check(&meta, &cred, acl, want_read, want_write, false) {
                             return err_reply(-13); // EACCES
@@ -18583,15 +18584,20 @@ pub fn exec_open_guard() -> ExecOpenGuard {
 }
 impl ExecOpenGuard {
     /// End the window; true when a filesystem applied exec semantics (its refusal is final).
-    pub fn finish(self) -> bool {
-        let h = sched::exec_open_leave();
+    pub fn finish(self) -> bool { self.finish_ex().0 }
+    /// End the window: (a filesystem applied exec semantics, it found the file unreadable for the caller).
+    pub fn finish_ex(self) -> (bool, bool) {
+        let st = sched::exec_open_leave();
         core::mem::forget(self);
-        h
+        (st & 2 != 0, st & 4 != 0)
     }
 }
 impl Drop for ExecOpenGuard {
-    fn drop(&mut self) { sched::exec_open_leave(); }
+    fn drop(&mut self) { let _ = sched::exec_open_leave(); }
 }
+/// The filesystem applying an exec open found the file unreadable for the caller (the image will not be dumpable).
+#[inline]
+pub fn exec_open_unreadable() { sched::exec_open_unreadable() }
 /// A filesystem asks: is this an exec open? Asking marks the open as honoured.
 #[inline]
 pub fn exec_open_active() -> bool { sched::exec_open_query(true) }
@@ -20673,6 +20679,7 @@ impl fscore::serve::Host for FscoreHost {
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
     fn jailed(&self) -> bool { sched::current_rooted() }
     fn exec_open(&self) -> bool { exec_open_active() }
+    fn exec_unreadable(&self) { exec_open_unreadable() }
     fn log(&self, s: &str) { dbg_str(s); }
 }
 

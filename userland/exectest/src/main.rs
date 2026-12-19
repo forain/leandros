@@ -31,6 +31,9 @@
 //!     to .data never reaches the parent or the file.
 //! 13. exec of a FIFO → EACCES (never opened for exec, no hang); a 04754 root file the (unprivileged) caller can read
 //!     but not execute → EACCES, never run with the owner's ids.
+//! 14. privexec.rs (`exectest privexec` alone): an unprivileged caller's attacks on exec — execute-only images not
+//!     dumpable, AT_SECURE, nosuid through symlinks, no exec-open fd leak, symlink flips and sibling dup2 swaps never
+//!     lend set-id, errno cases.
 //!
 //! Shape as sigtest2: musl crt1 -> main entry, "<name>: PASS"/"<name>: FAIL at
 //! step N" per check, "EXECTEST: PASS"/"EXECTEST: FAIL <n>" summary, exit
@@ -47,6 +50,8 @@ mod rt;
 use rt::syscall;
 
 use core::ffi::c_void;
+
+mod privexec;
 
 type c_int = i32;
 type c_long = i64;
@@ -140,6 +145,13 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     // Re-exec targets for test 11.
     if argc > 2 && cstr_is(*argv.add(1), b"--bgfd\0") { bgfd_stage(*argv.add(2)); }
     if argc > 2 && cstr_is(*argv.add(1), b"--tmpimg\0") { return tmpimg_stage(*argv.add(2)); }
+    if argc > 1 { if let Some(c) = privexec::stage(*argv.add(1)) { return c; } }
+    // `exectest privexec`: only the exec privilege/identity attack cases.
+    if argc > 1 && cstr_is(*argv.add(1), b"privexec\0") {
+        let f = privexec::run_all();
+        puts(if f == 0 { b"EXECTEST PRIVEXEC: PASS\0".as_ptr() } else { b"EXECTEST PRIVEXEC: FAIL\0".as_ptr() });
+        return f;
+    }
     if argc > 1 { redir_stage(*argv.add(1)); }
     // `exectest bgfd`: only the background-child fd survival cases (L5.6).
     if argc > 1 && cstr_is(*argv.add(1), b"bgfd\0") {
@@ -174,6 +186,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         if !test_acl_exec(p, b"acl_rx_runs\0", i as i32, 5, true) { failures += 1; }
         if !test_acl_exec(p, b"acl_r_eacces\0", i as i32, 4, false) { failures += 1; }
     }
+    failures += privexec::run_all();
     if !test_setuid_runs(b"/mnt/ovlm/suid\0", b"setuid_overlay_euid0\0", 0, true, 0o4755) { failures += 1; }
     for base in [b"/tmp/.exectest-redir\0".as_slice(), b"/home/.exectest-redir\0".as_slice()] {
         for (i, c) in REDIR_CASES.iter().enumerate() {
