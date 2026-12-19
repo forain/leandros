@@ -245,7 +245,7 @@ pub mod bt;
 #[cfg(feature = "wifi-stack")] pub mod wifi_pref;
 /// A simulated Wi-Fi interface for QEMU tests (opt-in; see its header).
 #[cfg(feature = "wifi-sim")] pub mod wifi_sim;
-/// hwmon sensor providers (coretemp); `hwmon::coretemp_logic` is pure and always built for host tests.
+/// hwmon sensor providers (coretemp, k10temp); `hwmon::coretemp_logic`/`k10temp_hw` is pure and always built for host tests.
 #[cfg(target_arch = "x86_64")]
 pub mod hwmon;
 #[cfg(feature = "drv-virtio-rng")]
@@ -298,12 +298,6 @@ pub mod rpi_pm;
 /// AMD SMN read-only register access through the root complex index/data pair (k10temp).
 #[cfg(target_arch = "x86_64")]
 pub mod amd_smn;
-/// hwmon providers (lane k10temp; the pure decode is host-tested in drivers/k10temp-tests).
-pub mod hwmon {
-    pub mod k10temp_hw;
-    #[cfg(feature = "k10temp")]
-    pub mod k10temp;
-}
 /// SoC temperature API (`thermal::soc_millicelsius`) and /proc hooks.
 pub mod thermal;
 /// Kernel seam of the thermal/hwmon framework (always built; the core registers into it).

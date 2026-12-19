@@ -3,3 +3,6 @@
 pub mod coretemp_logic;
 #[cfg(feature = "drv-coretemp")]
 pub mod coretemp;
+pub mod k10temp_hw;
+#[cfg(feature = "k10temp")]
+pub mod k10temp;
