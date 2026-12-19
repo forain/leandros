@@ -120,3 +120,37 @@ fn xattr_whiteouts_in_an_x_dir_hide_lower_names() {
     let names = ls(&o, d.ino);
     assert!(!names.contains(&"x".to_string()) && names.contains(&"z".to_string()), "{:?}", names);
 }
+
+#[test]
+fn redirect_dir_rename_of_lower_dir() {
+    let (up, _lo, o) = setup();
+    o.set_redirect(true, true);
+    let d = lk(&o, o.root(), "d").unwrap();
+    let p = o.create(o.root(), b"p", NewNode::Dir, 0o755, &cx()).unwrap();
+    o.rename(o.root(), b"d", p.ino, b"d3", RenameFlags(0), &cx()).unwrap();
+    assert_eq!(lk(&o, o.root(), "d").err(), Some(ENOENT));
+    let n = lk(&o, p.ino, "d3").unwrap();
+    assert_eq!(n.ino, d.ino);
+    assert_eq!(ls(&o, n.ino), vec![".", "..", "x"]);
+    let pu = up.lookup(up.root(), b"p", &cx()).unwrap();
+    let ud = up.lookup(pu.ino, b"d3", &cx()).unwrap();
+    let mut v = Vec::new();
+    up.xattr_get(ud.ino, XattrNs::Trusted, b"overlay.redirect", &mut v).unwrap();
+    assert_eq!(v, b"/d");
+    // a second rename keeps the original path; a file written through the new name lands in the upper dir
+    o.rename(p.ino, b"d3", o.root(), b"d4", RenameFlags(0), &cx()).unwrap();
+    let n4 = lk(&o, o.root(), "d4").unwrap();
+    o.create(n4.ino, b"y", NewNode::Reg, 0o644, &cx()).unwrap();
+    assert_eq!(ls(&o, n4.ino), vec![".", "..", "x", "y"]);
+    let mut v = Vec::new();
+    let ud4 = up.lookup(up.root(), b"d4", &cx()).unwrap();
+    up.xattr_get(ud4.ino, XattrNs::Trusted, b"overlay.redirect", &mut v).unwrap();
+    assert_eq!(v, b"/d");
+    // rename back over the whited-out original name
+    o.rename(o.root(), b"d4", o.root(), b"d", RenameFlags(0), &cx()).unwrap();
+    assert_eq!(ls(&o, lk(&o, o.root(), "d").unwrap().ino), vec![".", "..", "x", "y"]);
+    // off: EXDEV again
+    let (_u2, _l2, o2) = setup();
+    o2.set_redirect(false, true);
+    assert_eq!(o2.rename(o2.root(), b"d", o2.root(), b"d2", RenameFlags(0), &cx()), Err(EXDEV));
+}

@@ -13,7 +13,7 @@ mod write;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -56,6 +56,10 @@ pub struct OvlFs {
     /// The `work` directory inside the workdir (same fs as the upper layer).
     pub(crate) workd: Ino,
     pub(crate) userxattr: bool,
+    /// `redirect_dir=on`: renaming a merged/lower directory records `overlay.redirect` instead of failing with EXDEV.
+    pub(crate) redirect_on: AtomicBool,
+    /// Follow `overlay.redirect` on upper directories when building a lookup stack.
+    pub(crate) redirect_follow: AtomicBool,
     samefs: bool,
     /// The mounter's credentials: every layer access runs as them.
     pub(crate) cx: Cx,
@@ -79,6 +83,12 @@ impl OvlFs {
 
     /// The kernel glue's page-cache invalidation hook: pages of an overlay file written (or truncated) through the
     /// overlay are dropped from the overlay's page cache.
+    /// Mount options `redirect_dir=on|follow|off|nofollow` (default: follow, do not create).
+    pub fn set_redirect(&self, on: bool, follow: bool) {
+        self.redirect_on.store(on && self.rw, Ordering::Relaxed);
+        self.redirect_follow.store(follow, Ordering::Relaxed);
+    }
+
     pub fn set_inval(&self, f: Arc<dyn Fn(u64, u64, u64) + Send + Sync>) { *self.inval.lock() = Some(f); }
 
     /// Module glue: the invalidation routed through the kernel's superblock handle; `bind_kernel_serve(sb)` turns it into `set_inval`.
@@ -128,7 +138,7 @@ impl OvlFs {
                 Err(e) => return Err(e),
             };
         }
-        let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, samefs, cx: mounter, st: Mutex::new(St::default()),
+        let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, redirect_on: AtomicBool::new(false), redirect_follow: AtomicBool::new(true), samefs, cx: mounter, st: Mutex::new(St::default()),
             seq: AtomicU64::new(1), mu: Mutex::new(()), inval: Mutex::new(None), patch: Mutex::new(None), inval_sb: Mutex::new(None) });
         if rw { fs.clean_work(); }
         let top = fs.layers[0].root;
@@ -161,6 +171,43 @@ impl OvlFs {
         if !xwh || e.attr.kind() != S_IFREG || e.attr.size != 0 { return false; }
         let mut v = Vec::new();
         self.layers[li as usize].fs.xattr_get(e.ino, self.opaque_ns(), b"overlay.whiteout", &mut v).is_ok()
+    }
+
+    /// The `overlay.redirect` value of upper directory `ino`, if any.
+    pub(crate) fn redirect_of(&self, ino: Ino) -> Option<Vec<u8>> {
+        let mut v = Vec::new();
+        if self.layers[0].fs.xattr_get(ino, self.opaque_ns(), b"overlay.redirect", &mut v).is_ok() && !v.is_empty() { Some(v) } else { None }
+    }
+
+    /// The lower directories a redirect `r` names: absolute (`/a/b`) from the lower roots, or (relative) a name in the
+    /// lower layers of the parent stack `pstack`. Directories only; stops at a whiteout or an opaque directory.
+    fn resolve_redirect(&self, r: &[u8], pstack: &[(u16, Ino)], _own: &[u8]) -> Vec<(u16, Ino)> {
+        let mut out = Vec::new();
+        let rel = r.first() != Some(&b'/');
+        let comps: Vec<&[u8]> = if rel { alloc::vec![r] } else { r.split(|&c| c == b'/').filter(|c| !c.is_empty()).collect() };
+        let starts: Vec<(u16, Ino)> = if rel {
+            pstack.iter().filter(|(li, _)| !(self.has_upper && *li == 0)).copied().collect()
+        } else {
+            (if self.has_upper { 1 } else { 0 }..self.layers.len()).map(|i| (i as u16, self.layers[i].root)).collect()
+        };
+        'layers: for (li, start) in starts {
+            let fs = &self.layers[li as usize].fs;
+            let mut cur = start;
+            let mut last_opaque = false;
+            let mut hide_below = false;
+            for (ci, c) in comps.iter().enumerate() {
+                let xwh = self.dir_xwh(li, cur);
+                let e = match fs.lookup(cur, c, &self.cx) { Ok(e) => e, Err(_) => continue 'layers };
+                if self.is_wh(li, xwh, &e) { break 'layers; }
+                if e.attr.kind() != S_IFDIR { continue 'layers; }
+                cur = e.ino;
+                last_opaque = self.is_opaque(li, cur);
+                if last_opaque && ci + 1 < comps.len() { hide_below = true; }
+            }
+            out.push((li, cur));
+            if last_opaque || hide_below { break; }
+        }
+        out
     }
 
     pub(crate) fn dir_xwh(&self, li: u16, ino: Ino) -> bool { self.opaque_val(li, ino) == Some(b'x') }
@@ -228,6 +275,15 @@ impl InodeOps for OvlFs {
                     if top.is_none() {
                         top = Some((li, e));
                         hit.push((li, e.ino));
+                        // An upper directory carrying `overlay.redirect` merges with the lower directories at that
+                        // path, not with the ones at its own name.
+                        if self.has_upper && li == 0 && a.kind() == S_IFDIR && self.redirect_follow.load(Ordering::Relaxed) {
+                            if let Some(r) = self.redirect_of(e.ino) {
+                                let lows = self.resolve_redirect(&r, &dstack, name);
+                                hit.extend(lows);
+                                break;
+                            }
+                        }
                         // A non-directory, or an opaque directory, ends the merge.
                         if a.kind() != S_IFDIR || self.is_opaque(li, e.ino) { break; }
                     } else {

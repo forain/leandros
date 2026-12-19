@@ -10965,6 +10965,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
             _ => overlay_server::OvlFs::new(layers, has_upper, userxattr, cx),
         };
         let fs = match built { Ok(f) => f, Err(e) => { return fail(e.neg() as isize) } };
+        fs.set_redirect(o.redirect_on, o.redirect_follow);
         let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
         (ty, fs)
     };
@@ -10976,7 +10977,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
     #[cfg(feature = "mod-overlay-fs")]
     let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
     #[cfg(feature = "mod-overlay-fs")]
-    let token = ovl_stage_put(layers, if want_ro { None } else { work }, has_upper, userxattr, want_ro, cx);
+    let token = ovl_stage_put(layers, if want_ro { None } else { work }, has_upper, userxattr, want_ro, cx, 8 | (o.redirect_on as u32) | ((o.redirect_follow as u32) << 1));
     #[cfg(feature = "mod-overlay-fs")]
     let make = |_port: u32| {
         let Some(fst) = ty.def().module.clone() else { return Err(-22) };
@@ -11007,16 +11008,16 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
 
 /// A staged `mount -t overlay` for the module: the layers (top first), the workdir layer and the mounter's context.
 #[cfg(feature = "mod-overlay-fs")]
-struct OvlStage { layers: Vec<Option<fscore::stack::Layer>>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx, seen: Vec<usize> }
+struct OvlStage { layers: Vec<Option<fscore::stack::Layer>>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx, seen: Vec<usize>, redir: u32 }
 #[cfg(feature = "mod-overlay-fs")]
 static OVL_STAGE: spin::Mutex<Vec<(u64, OvlStage)>> = spin::Mutex::new(Vec::new());
 #[cfg(feature = "mod-overlay-fs")]
 static OVL_TOKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 #[cfg(feature = "mod-overlay-fs")]
-fn ovl_stage_put(layers: Vec<fscore::stack::Layer>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx) -> u64 {
+fn ovl_stage_put(layers: Vec<fscore::stack::Layer>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx, redir: u32) -> u64 {
     let t = OVL_TOKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    OVL_STAGE.lock().push((t, OvlStage { layers: layers.into_iter().map(Some).collect(), work, has_upper, userxattr, want_ro, cx, seen: Vec::new() }));
+    OVL_STAGE.lock().push((t, OvlStage { layers: layers.into_iter().map(Some).collect(), work, has_upper, userxattr, want_ro, cx, seen: Vec::new(), redir }));
     t
 }
 #[cfg(feature = "mod-overlay-fs")]
@@ -11027,7 +11028,7 @@ pub(crate) fn ovl_stage_info(t: u64, out: &mut kmod_fs::abi::KOvlStage) -> i32 {
     let g = OVL_STAGE.lock();
     let Some((_, st)) = g.iter().find(|e| e.0 == t) else { return -2 };
     let full = kmod_fs::abi::KOvlStage { size: core::mem::size_of::<kmod_fs::abi::KOvlStage>() as u32, nlayers: st.layers.len() as u32,
-        has_upper: st.has_upper as u32, has_work: st.work.is_some() as u32, userxattr: st.userxattr as u32, want_ro: st.want_ro as u32, cx: st.cx };
+        has_upper: st.has_upper as u32, has_work: st.work.is_some() as u32, userxattr: st.userxattr as u32, want_ro: st.want_ro as u32, cx: st.cx, redir: st.redir };
     // Size handshake: write only what the module's struct holds (`size` 0 = the v4 layout, which is the whole struct today).
     let n = (out.size as usize).min(core::mem::size_of::<kmod_fs::abi::KOvlStage>());
     let n = if n == 0 { core::mem::size_of::<kmod_fs::abi::KOvlStage>() } else { n };

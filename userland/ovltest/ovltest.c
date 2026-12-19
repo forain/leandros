@@ -246,8 +246,8 @@ static void group_M(const char *tag)
     T("unknown_opt_einval", mnt(o) == -1 && errno == EINVAL);
     snprintf(o, sizeof o, "lowerdir=%s,metacopy=on", l1);
     T("metacopy_on_einval", mnt(o) == -1 && errno == EINVAL);
-    snprintf(o, sizeof o, "lowerdir=%s,redirect_dir=on", l1);
-    T("redirect_dir_on_einval", mnt(o) == -1 && errno == EINVAL);
+    snprintf(o, sizeof o, "lowerdir=%s,redirect_dir=bogus", l1);
+    T("redirect_dir_bogus_einval", mnt(o) == -1 && errno == EINVAL);
     snprintf(o, sizeof o, "lowerdir=%s,index=on", l1);
     T("index_on_einval", mnt(o) == -1 && errno == EINVAL);
     snprintf(o, sizeof o, "lowerdir=%s,volatile,redirect_dir=off,xino=auto,index=off", l1);
@@ -413,6 +413,7 @@ static void group_R(const char *tag)
 
 static const char *OPQ = "trusted.overlay.opaque";
 static int UX;   /* userxattr variant */
+static const char *RDIR = "";   /* extra mount option text, e.g. ",redirect_dir=on" */
 
 static void rawwrite(const char *rel, const char *data, size_t n)
 {
@@ -425,7 +426,7 @@ static int rw_mount(int flags)
 {
     char o[1200], l1[256], u[256], w[256];
     P(l1, sizeof l1, "L1"); P(u, sizeof u, "U"); P(w, sizeof w, "W");
-    snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s%s", l1, u, w, UX ? ",userxattr" : "");
+    snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s%s%s", l1, u, w, UX ? ",userxattr" : "", RDIR);
     return mount("overlay", MPT, "overlay", flags, o);
 }
 static void build_rw_tree(void)
@@ -778,10 +779,89 @@ static void group_S(const char *tag)
 #undef T
 }
 
+
+/* ---- redirect_dir=on (lane ovlwrite): rename of a merged/lower directory records overlay.redirect ---- */
+static int xattr_is(const char *rel, const char *name, const char *want)
+{
+    char p[256], v[256]; P(p, sizeof p, rel);
+    ssize_t n = getxattr(p, name, v, sizeof v);
+    return n == (ssize_t)strlen(want) && !memcmp(v, want, n);
+}
+static void group_D(const char *tag)
+{
+    char c[NAME_N], p[256], q[256]; int n = 0;
+    const char *t = UX ? "ux" : "tx";
+    const char *RX = UX ? "user.overlay.redirect" : "trusted.overlay.redirect";
+    OPQ = UX ? "user.overlay.opaque" : "trusted.overlay.opaque";
+    build_rw_tree();
+    mkd("L1/a"); mkf("L1/a/f", "af"); mkd("L1/a/sub"); mkf("L1/a/sub/g", "ag");
+    mkd("L1/top"); mkd("L1/top/inner"); mkf("L1/top/inner/k", "tk"); mkd("L1/b"); mkf("L1/b/h", "bh");
+    mkd("L1/em"); mkf("L1/em/old", "o");   /* not empty: a rename onto it is ENOTEMPTY */
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_D%s_%s", tag, t, what); errno = 0; check(c, (expr)); } while (0)
+    /* redirect_dir=off / nofollow: EXDEV as before */
+    RDIR = ",redirect_dir=off";
+    T("mount_off", rw_mount(0) == 0);
+    P(p, sizeof p, "M/a"); P(q, sizeof q, "M/a1"); T("off_exdev", rename(p, q) == -1 && errno == EXDEV);
+    um();
+    RDIR = ",redirect_dir=on";
+    T("mount", rw_mount(0) == 0);
+    P(p, sizeof p, "M/a"); P(q, sizeof q, "M/a2");
+    T("rename_lower_dir", rename(p, q) == 0 && absent("M/a") && exists("M/a2"));
+    T("renamed_content", content_is("M/a2/f", "af") && content_is("M/a2/sub/g", "ag"));
+    T("renamed_listing", has_name("M/a2", "f", &n) == 1 && n == 4);
+    T("lower_intact", rawcontent("L1/a/f", "af") && exists("L1/a/sub"));
+    T("old_name_whiteout", is_whiteout_raw("U/a"));
+    T("redirect_xattr", xattr_is("U/a2", RX, "/a"));
+    T("redirect_hidden_from_list", ({ char b[512]; P(p, sizeof p, "M/a2"); ssize_t l = listxattr(p, b, sizeof b); int bad = 0;
+        for (ssize_t i = 0; i < l; i += strlen(b + i) + 1) if (strstr(b + i, "overlay.")) bad = 1; !bad; }));
+    /* write below the renamed dir: lands in the upper copy; lower untouched */
+    P(p, sizeof p, "M/a2/new"); { int fd = open(p, O_WRONLY | O_CREAT, 0644); T("create_in_renamed", fd >= 0); if (fd >= 0) { write(fd, "nw", 2); close(fd); } }
+    T("create_visible", content_is("M/a2/new", "nw") && content_is("U/a2/new", "nw") && !exists("L1/a/new"));
+    P(p, sizeof p, "M/a2/f"); { int fd = open(p, O_WRONLY | O_APPEND); T("copyup_in_renamed", fd >= 0); if (fd >= 0) { write(fd, "+", 1); close(fd); } }
+    T("copyup_content", content_is("M/a2/f", "af+") && rawcontent("L1/a/f", "af"));
+    /* a lower dir below a lower dir, to another parent */
+    P(p, sizeof p, "M/top/inner"); P(q, sizeof q, "M/inner_out");
+    T("rename_nested_lower", rename(p, q) == 0 && content_is("M/inner_out/k", "tk") && absent("M/top/inner") && xattr_is("U/inner_out", RX, "/top/inner"));
+    /* into a new upper dir, then again: the redirect keeps the original path */
+    P(p, sizeof p, "M/np"); mkdir(p, 0755);
+    P(p, sizeof p, "M/a2"); P(q, sizeof q, "M/np/a3");
+    T("rename_into_upper_dir", rename(p, q) == 0 && content_is("M/np/a3/f", "af+") && absent("M/a2") && xattr_is("U/np/a3", RX, "/a"));
+    P(p, sizeof p, "M/np/a3/sub"); P(q, sizeof q, "M/np/a3/sub2");
+    T("rename_child_of_redirected", rename(p, q) == 0 && content_is("M/np/a3/sub2/g", "ag") && xattr_is("U/np/a3/sub2", RX, "/a/sub"));
+    /* a dir over an existing lower name that is a dir (empty target only): the redirect wins over the lower name */
+    P(p, sizeof p, "M/b"); P(q, sizeof q, "M/em");
+    T("rename_over_nonempty", rename(p, q) == -1 && errno == ENOTEMPTY);
+    um();
+    /* persistence across remount */
+    T("remount", rw_mount(0) == 0);
+    T("persist_a3", content_is("M/np/a3/f", "af+") && content_is("M/np/a3/new", "nw") && content_is("M/np/a3/sub2/g", "ag") && absent("M/a") && absent("M/a2"));
+    T("persist_inner", content_is("M/inner_out/k", "tk") && absent("M/top/inner"));
+    { int cnt = 0; T("persist_listing", has_name("M/np/a3", "sub2", &cnt) == 1 && has_name("M/np/a3", "sub", &cnt) == 0); }
+    /* back onto the whited-out original name */
+    P(p, sizeof p, "M/np/a3"); P(q, sizeof q, "M/a");
+    T("rename_back", rename(p, q) == 0 && content_is("M/a/f", "af+") && content_is("M/a/sub2/g", "ag") && absent("M/np/a3"));
+    um();
+    T("remount_back", rw_mount(0) == 0 && content_is("M/a/new", "nw") && content_is("M/a/f", "af+"));
+    /* follow only: existing redirects are read, none are created */
+    um();
+    RDIR = ",redirect_dir=follow";
+    T("follow_mount", rw_mount(0) == 0);
+    T("follow_reads_redirect", content_is("M/a/f", "af+") && content_is("M/inner_out/k", "tk"));
+    P(p, sizeof p, "M/b"); P(q, sizeof q, "M/b1"); T("follow_no_create", rename(p, q) == -1 && errno == EXDEV);
+    um();
+    /* nofollow: the redirected dir shows only its own (upper) content */
+    RDIR = ",redirect_dir=nofollow";
+    T("nofollow_mount", rw_mount(0) == 0);
+    T("nofollow_not_followed", absent("M/inner_out/k") && exists("M/inner_out"));
+    um();
+    RDIR = "";
+#undef T
+}
+
 static void rw_groups(const char *base, const char *tag)
 {
     snprintf(B, sizeof B, "%s/.ovl2", base);
-    for (UX = 0; UX < 2; UX++) { group_C(tag); group_N(tag); group_S(tag); }
+    for (UX = 0; UX < 2; UX++) { group_C(tag); group_N(tag); group_S(tag); group_D(tag); }
     char c[256]; rmtree(B);
 }
 

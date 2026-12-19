@@ -485,6 +485,10 @@ pub struct KOvlStage {
     pub userxattr: u32,
     pub want_ro: u32,
     pub cx: Cx,
+    /// Appended field (size handshake: a kernel or module with the shorter struct never reads/writes it, so it stays 0).
+    /// Layout: bit 0 = redirect_dir=on (create), bit 1 = follow redirects, bit 3 = the field is valid. Bits 2 and 4..31 are
+    /// reserved: a module ignores them; with bit 3 clear the whole field is ignored (default: follow, never create).
+    pub redir: u32,
 }
 
 pub type KstoreOpsFn = unsafe extern "C" fn() -> *const KStoreOps;
