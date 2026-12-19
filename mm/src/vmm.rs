@@ -1984,6 +1984,29 @@ impl AddressSpace {
         true
     }
 
+    /// Length of the leading part of `[addr, addr+len)` a user access can
+    /// touch: stops at the first byte that is unmapped, PROT_NONE, or (when
+    /// `write`) not writable. `len` when the whole range is usable. Linux
+    /// copies up to the fault and returns that short count; callers clamp
+    /// their transfer to this and answer EFAULT only for 0.
+    pub fn user_prefix(&self, addr: usize, len: usize, write: bool) -> usize {
+        let end = match addr.checked_add(len) { Some(e) => e, None => return 0 };
+        let mut va = addr;
+        while va < end {
+            let r = match self.regions.iter().filter_map(|r| r.as_ref())
+                .find(|r| va >= r.start && va < r.end)
+            {
+                Some(r) => r,
+                None => break,
+            };
+            let ok = if write { r.prot & PROT_WRITE != 0 || r.flags.contains(PageFlags::WRITABLE) }
+                     else { r.prot != 0 };
+            if !ok { break; }
+            va = r.end;
+        }
+        va.min(end) - addr
+    }
+
     /// Is `va` an absent page of a file-backed VMA — one whose fault must read
     /// the file, which is only done with the address space unlocked?
     fn is_absent_file_page(&self, va: usize) -> bool {

@@ -111,8 +111,21 @@ pub extern "C" fn kapi_cred_of(pid: u32, out: *mut xattr::Cred, size: usize) -> 
 
 // ── Serve callbacks ──────────────────────────────────────────────────────────────────────────
 
-fn serve_of(sb: usize) -> Option<Arc<fscore::serve::Serve>> {
-    kmod_fs::adapter::bound_serve(sb).and_then(|a| a.downcast::<fscore::serve::Serve>().ok())
+/// A mount's `Serve` held for one module-initiated callback. The task is marked "in a module callback" while it lives, so when
+/// this turns out to be the last reference (the mount went away meanwhile) `ModFs::drop` defers the module's `kill_sb` out of
+/// the module's own call stack (U7); the kernel reaps it promptly.
+struct ServeRef(Option<Arc<fscore::serve::Serve>>, kmod_fs::adapter::CallbackGuard);
+impl core::ops::Deref for ServeRef {
+    type Target = fscore::serve::Serve;
+    fn deref(&self) -> &fscore::serve::Serve { self.0.as_deref().unwrap() }
+}
+impl Drop for ServeRef {
+    // The guard field outlives this body: the Arc is released while the task is still marked.
+    fn drop(&mut self) { drop(self.0.take()); }
+}
+fn serve_of(sb: usize) -> Option<ServeRef> {
+    let g = kmod_fs::adapter::enter_callback();
+    kmod_fs::adapter::bound_serve(sb).and_then(|a| a.downcast::<fscore::serve::Serve>().ok()).map(|a| ServeRef(Some(a), g))
 }
 fn eno(e: fscore::Errno) -> i32 { -e.0 }
 
@@ -133,12 +146,15 @@ pub extern "C" fn kapi_serve_drop_inode(sb: usize, ino: u64) -> i32 { match serv
 pub extern "C" fn kapi_serve_seed(sb: usize, dir: u64, name: *const u8, nlen: usize, ent: *const fscore::Entry) -> i32 {
     if ent.is_null() { return -22; }
     let n: &[u8] = if nlen == 0 { &[] } else { unsafe { core::slice::from_raw_parts(name, nlen) } };
-    match serve_of(sb) { Some(s) => { s.seed(&vfs_server::FSCORE_HOST, dir, n, unsafe { &*ent }); 0 } None => -19 }
+    let mut e = unsafe { *ent };
+    kmod_fs::adapter::scrub_entry(sb, &mut e);
+    match serve_of(sb) { Some(s) => { s.seed(&vfs_server::FSCORE_HOST, dir, n, &e); 0 } None => -19 }
 }
 #[no_mangle]
 pub extern "C" fn kapi_serve_iview(sb: usize, ino: u64, seed: *const fscore::Entry, attr: *mut fscore::Attr, gen: *mut u32) -> i32 {
     let Some(s) = serve_of(sb) else { return -19 };
-    let seed = if seed.is_null() { None } else { Some(unsafe { &*seed }) };
+    let mut scrubbed;
+    let seed = if seed.is_null() { None } else { scrubbed = unsafe { *seed }; kmod_fs::adapter::scrub_entry(sb, &mut scrubbed); Some(&scrubbed) };
     match s.iview(&vfs_server::FSCORE_HOST, ino, seed, None) {
         Ok(v) => { unsafe { *attr = v.attr; *gen = v.gen; } 0 }
         Err(e) => eno(e),

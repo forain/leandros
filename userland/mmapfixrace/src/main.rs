@@ -45,8 +45,52 @@ static HI: AtomicUsize = AtomicUsize::new(0);
 
 fn failed(p: *mut u8) -> bool { p as isize == -1 || p.is_null() }
 
+/// `mmapfixrace stress [secs] [threads]`: N threads share one mm; each loops mmap 64 KiB anon, checks every
+/// page reads zero, writes a unique pattern across each page, re-reads it all, munmaps. A stale TLB entry
+/// or a premature frame free shows as a non-zero fresh page or a wrong pattern.
+fn stress(args: &[String]) {
+    let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(600);
+    let nt: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(4);
+    let bad = Arc::new(AtomicUsize::new(0));
+    let ops = Arc::new(AtomicUsize::new(0));
+    let t0 = Instant::now();
+    let hs: Vec<_> = (0..nt).map(|t| {
+        let (bad, ops) = (bad.clone(), ops.clone());
+        thread::spawn(move || {
+            let len = 64 * 1024usize;
+            let mut n: u64 = 0;
+            while bad.load(SeqCst) == 0 && t0.elapsed() < Duration::from_secs(secs) {
+                let p = unsafe { mmap(std::ptr::null_mut(), len, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0) } as *mut u64;
+                if failed(p as *mut u8) { unsafe { sched_yield(); } continue; }
+                n += 1;
+                let tag = ((t as u64 + 1) << 56) | (n << 8);
+                for pg in 0..16usize {
+                    let q = unsafe { p.add(pg * 512) };
+                    for w in [0usize, 77, 511] {
+                        if unsafe { std::ptr::read_volatile(q.add(w)) } != 0 { bad.fetch_add(1, SeqCst); }
+                    }
+                    for w in 0..512usize { unsafe { std::ptr::write_volatile(q.add(w), tag | (pg as u64) ^ (w as u64) << 20); } }
+                }
+                for pg in 0..16usize {
+                    let q = unsafe { p.add(pg * 512) };
+                    for w in 0..512usize {
+                        if unsafe { std::ptr::read_volatile(q.add(w)) } != tag | (pg as u64) ^ (w as u64) << 20 { bad.fetch_add(1, SeqCst); break; }
+                    }
+                }
+                unsafe { munmap(p as *mut u8, len); }
+                ops.fetch_add(1, SeqCst);
+            }
+        })
+    }).collect();
+    for h in hs { let _ = h.join(); }
+    let b = bad.load(SeqCst);
+    println!("mmapfixrace stress: {} (ops {}, bad {}, {} threads, {} s)", if b == 0 { "PASS" } else { "FAIL" }, ops.load(SeqCst), b, nt, t0.elapsed().as_secs());
+    std::process::exit(if b == 0 { 0 } else { 1 });
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("stress") { stress(&args); }
     let iters: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(400);
     let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(40);
     let stop = Arc::new(AtomicBool::new(false));

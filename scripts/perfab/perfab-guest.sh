@@ -58,6 +58,7 @@ for g in $GROUPS_; do
     case "$g" in
     micro)
         for c in syscall ctxsw futex fork mmap clock; do run1 "$c" "$B" "$c" "$m"; done
+        run1 forkx "$B" forkx "$m" "$B-dyn" "$B-big"
         run1 mmapmt "$B" mmapmt "$m"
         run1 fault "$B" fault; run1 sleepjitter "$B" sleepjitter
         run1 memcpy "$B" memcpy; run1 stream1 "$B" stream 1; run1 stream2 "$B" stream 2
@@ -117,6 +118,18 @@ for g in $GROUPS_; do
         mkdir -p /mnt/pfb-tmp
         if mount -t tmpfs pfbtmp /mnt/pfb-tmp 2>/dev/null && "$B" fsmkdata /mnt/pfb-tmp >/dev/null 2>&1; then fsrows tmpfs /mnt/pfb-tmp rw; umount /mnt/pfb-tmp
         else echo "perfab-guest: tmpfs setup failed, tmpfs rows skipped" >&2; fi
+        ;;
+    fsw)
+        # lane servefastw: the Serve-backed rows the writable FastFs path changes: overlay (rw) and xfs (ro): pwrite, fstat, open/close
+        EC2BENCH_ALLOW_WRITE=1; export EC2BENCH_ALLOW_WRITE
+        if fsmount xfs ro /mnt/pfb-xfs; then
+            for c in open_close1 fstat_hot stat_hot1; do run1 fs_xfs "$B" fs $c /mnt/pfb-xfs "$fsecs"; done; umount /mnt/pfb-xfs
+        else echo "perfab-guest: xfs mount failed, xfs rows skipped" >&2; fi
+        mkdir -p /pfb-ovl/l /pfb-ovl/u /pfb-ovl/w /pfb-ovl/m
+        if "$B" fsmkdata /pfb-ovl/l >/dev/null 2>&1 && mount -t overlay overlay -o lowerdir=/pfb-ovl/l,upperdir=/pfb-ovl/u,workdir=/pfb-ovl/w /pfb-ovl/m; then
+            for c in pwrite4k fstat_hot open_close1 stat_hot1; do run1 fs_overlay "$B" fs $c /pfb-ovl/m "$fsecs"; done
+            umount /pfb-ovl/m; rm -rf /pfb-ovl
+        else echo "perfab-guest: overlay setup failed, overlay rows skipped" >&2; fi
         ;;
     *) echo "perfab-guest: unknown group $g" >&2 ;;
     esac

@@ -58,6 +58,11 @@ do_prepare() {
     if [[ ! -x "$BIN" || "$REPO/scripts/ec2bench/ec2bench.c" -nt "$BIN" ]]; then
         zig cc -target x86_64-linux-musl -O2 -static -o "$BIN" "$REPO/scripts/ec2bench/ec2bench.c" -lpthread || die "ec2bench build failed"
     fi
+    # fork/exec helpers (forkx row group): a dynamically linked build and a static 2 MiB-image build of ec2bench
+    if [[ ! -x "$BIN-dyn" || ! -x "$BIN-big" || "$REPO/scripts/ec2bench/ec2bench.c" -nt "$BIN-big" ]]; then
+        zig cc -target x86_64-linux-musl -O2 -dynamic -o "$BIN-dyn" "$REPO/scripts/ec2bench/ec2bench.c" -lpthread || die "ec2bench-dyn build failed"
+        zig cc -target x86_64-linux-musl -O2 -static -DBIGIMG -o "$BIN-big" "$REPO/scripts/ec2bench/ec2bench.c" -lpthread || die "ec2bench-big build failed"
+    fi
     local mirror="${PERFAB_ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64}"
     if [[ ! -f "$W/dl/vmlinuz-virt" ]]; then
         local idx kv bb
@@ -70,9 +75,15 @@ do_prepare() {
         cp "$W/dl/kv/boot/vmlinuz-virt" "$W/dl/vmlinuz-virt"
         echo "$kv $bb" > "$W/dl/versions.txt"
     fi
+    if [[ ! -f "$W/dl/ld-musl-x86_64.so.1" ]]; then   # the dynamic loader for the forkx dyn helper (A guest has no libc)
+        local mu; mu="$(curl -fsS "$mirror/" | grep -oE 'musl-[0-9][^"]*\.apk' | grep -v dbg | head -1)"
+        [[ -n "$mu" ]] || die "musl apk not found in $mirror"
+        mkdir -p "$W/dl/musl"; curl -fsS -o "$W/dl/$mu" "$mirror/$mu" && tar xzf "$W/dl/$mu" -C "$W/dl/musl" 2>/dev/null
+        cp "$W/dl/musl/lib/ld-musl-x86_64.so.1" "$W/dl/ld-musl-x86_64.so.1" || die "ld-musl extract failed"
+    fi
     local r="$W/initramfs" kdir; rm -rf "$r"; mkdir -p "$r/bin" "$r/lib/modules" "$r/proc" "$r/sys" "$r/dev" "$r/tmp"
     kdir="$(echo "$W"/dl/kv/lib/modules/*/)"
-    cp "$W/dl/bb/bin/busybox.static" "$r/bin/busybox"; cp "$BIN" "$r/ec2bench"; cp "$HERE/perfab-guest.sh" "$r/perfab-guest.sh"
+    cp "$W/dl/bb/bin/busybox.static" "$r/bin/busybox"; cp "$BIN" "$r/ec2bench"; cp "$BIN-dyn" "$r/ec2bench-dyn"; cp "$BIN-big" "$r/ec2bench-big"; mkdir -p "$r/lib"; cp "$W/dl/ld-musl-x86_64.so.1" "$r/lib/"; cp "$HERE/perfab-guest.sh" "$r/perfab-guest.sh"
     local i=0 m
     for m in failover net_failover virtio_net nvme-core nvme; do   # load order (modules.dep)
         local f; f="$(find "$kdir" -name "$m.ko.gz" | head -1)"; [[ -n "$f" ]] || die "module $m missing"
@@ -142,7 +153,7 @@ common_args() {  # shape shared by A and L: machine, cpu, RAM, NVMe scratch, vir
           -drive "if=none,id=scr,file=$scr,format=raw,cache=none,aio=native" -device nvme,drive=scr,serial=perfab
           -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$sshfwd" -device virtio-net-pci,netdev=net0
           -device virtio-rng-pci)
-    if [[ " $GROUPS_ " == *" fs "* ]]; then   # same two images on both guests, as NVMe: f2fs (rw) and xfs
+    if [[ " $GROUPS_ " == *" fs "* || " $GROUPS_ " == *" fsw "* ]]; then   # same two images on both guests, as NVMe: f2fs (rw) and xfs
         cp --reflink=auto "$W/fs-f2fs.img" "$RUN/$tag-fs-f2fs.img"; cp --reflink=auto "$W/fs-xfs.img" "$RUN/$tag-fs-xfs.img"
         ARGS+=(-drive "if=none,id=fsf,file=$RUN/$tag-fs-f2fs.img,format=raw,cache=none,aio=native" -device nvme,drive=fsf,serial=perfabf2
                -drive "if=none,id=fsx,file=$RUN/$tag-fs-xfs.img,format=raw,cache=none,aio=native" -device nvme,drive=fsx,serial=perfabxf)
@@ -173,7 +184,7 @@ start_a() {
 }
 do_up() {
     [[ -n "$RUN" && -d "$RUN" && "${PERFAB_REUSE:-0}" == 1 ]] || { RUN="$W/runs/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$RUN"; echo "$RUN" > "$W/current"; }
-    [[ " $GROUPS_ " == *" fs "* ]] && do_fsimg
+    [[ " $GROUPS_ " == *" fs "* || " $GROUPS_ " == *" fsw "* ]] && do_fsimg
     local V=$VCPUS cpus=(${PERFAB_CPUS:-$("${HOSTPY[@]}" pick $((2 * VCPUS + 2)))}); [[ ${#cpus[@]} == $((2 * V + 2)) ]] || die "core choice failed"
     echo "${cpus[*]}" > "$RUN/cpus.txt"; say "run dir $RUN; host cores A=${cpus[*]:0:V} (aux ${cpus[V]}) L=${cpus[*]:V+1:V} (aux ${cpus[2*V+1]})"
     (( NO_L )) || start_l
@@ -192,6 +203,8 @@ do_up() {
         lssh true 2>/dev/null || die "L did not answer ssh in 300 s (see $RUN/L-serial.log)"
         say "L up after ${t}s"
         lssh "cat > /tmp/ec2bench && chmod +x /tmp/ec2bench" < "$BIN" || die "push ec2bench to L failed"
+        lssh "cat > /tmp/ec2bench-dyn && chmod +x /tmp/ec2bench-dyn" < "$BIN-dyn" || die "push ec2bench-dyn to L failed"
+        lssh "cat > /tmp/ec2bench-big && chmod +x /tmp/ec2bench-big" < "$BIN-big" || die "push ec2bench-big to L failed"
         lssh "cat > /tmp/perfab-guest.sh" < "$HERE/perfab-guest.sh" || die "push guest script to L failed"
     fi
     meta

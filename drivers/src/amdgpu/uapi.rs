@@ -79,10 +79,27 @@ fn err(e: i32) -> DriverError { DriverError::Errno(e) }
 
 // ── user memory ──────────────────────────────────────────────────────────────
 
+#[path = "../uapi_window.rs"]
+mod uwin;
+
 fn read_user<T: Copy>(addr: u64) -> Result<T, i32> {
+    let n = core::mem::size_of::<T>();
+    let k = uwin::avail(crate::kenv::sched::current_pid, addr, n);
+    if k < n {
+        // Struct longer than the caller's: copy what it owns, zero the rest (drm_ioctl()).
+        let mut v: T = unsafe { core::mem::zeroed() };
+        if k != 0 && unsafe { crate::kenv::sched::uaccess::copy_from_user(&mut v as *mut T as *mut u8, addr as usize, k) } != 0 { return Err(EFAULT); }
+        return Ok(v);
+    }
     crate::kenv::sched::uaccess::read_user::<T>(addr as usize).ok_or(EFAULT)
 }
 fn write_user<T: Copy>(addr: u64, v: T) -> Result<(), i32> {
+    let n = core::mem::size_of::<T>();
+    let k = uwin::avail(crate::kenv::sched::current_pid, addr, n);
+    if k < n {
+        if k != 0 && unsafe { crate::kenv::sched::uaccess::copy_to_user(addr as usize, &v as *const T as *const u8, k) } != 0 { return Err(EFAULT); }
+        return Ok(());
+    }
     if crate::kenv::sched::uaccess::write_user(addr as usize, v) { Ok(()) } else { Err(EFAULT) }
 }
 /// Copy `bytes` to user memory, at most `max` of them (`copy_to_user(out, &x, min(size, return_size))`).
@@ -780,7 +797,20 @@ fn ioctl(cmd: u32, arg: usize, open_id: u32) -> Option<Result<usize, DriverError
     let nr = nr - DRM_COMMAND_BASE;
     let size = ioc_size(cmd) as usize;
     let a = arg as u64;
-    let need = |n: usize| if a == 0 || size < n { Err(EINVAL) } else { Ok(()) };
+    uwin::reset(crate::kenv::sched::current_pid);
+    // Linux drm_ioctl(): a struct shorter than ours is zero-extended on the way
+    // in and truncated on the way out, never refused.
+    let held: core::cell::Cell<Option<uwin::Guard>> = core::cell::Cell::new(None);
+    let need = |n: usize| {
+        if a == 0 { return Err(EINVAL); }
+        if size < n {
+            match uwin::enter(crate::kenv::sched::current_pid(), a, size, n) {
+                Some(g) => held.set(Some(g)),
+                None => return Err(EINVAL),
+            }
+        }
+        Ok(())
+    };
     let r: Result<usize, i32> = match nr {
         NR_GEM_CREATE => need(GEM_CREATE_UNION_SIZE).and_then(|_| gem_create(a, open_id)),
         NR_GEM_MMAP => need(GEM_MMAP_UNION_SIZE).and_then(|_| gem_mmap(a, open_id)),
