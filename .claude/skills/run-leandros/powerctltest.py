@@ -173,12 +173,25 @@ def run(arch, scale):
     ser = driver._Serial()
 
     def session_login():
+        # The greeter process exists long before its window takes keys (a fixed pause lost the
+        # keystrokes under load: the panel never came). Keys cannot be observed, the result can:
+        # type, wait for the panel, and on no panel flush (Enter submits what a partial type left in
+        # the field, a failed attempt clears it) and type again, until the panel is up.
         if not wait_proc("cosmic-greeter", 180):
             return False
         ser.pump(4 * scale)
-        nms.typ("leandro")
-        nms.key("ret")
-        return wait_proc("cosmic-panel", 180)
+        for attempt in range(5):
+            if attempt:
+                nms.key("ret")
+                if wait_proc("cosmic-panel", 20):
+                    return True
+            nms.typ("leandro")
+            nms.key("ret")
+            if wait_proc("cosmic-panel", 60 if attempt < 4 else 120):
+                return True
+        ser.close()  # the stall dump logs in over ssh and reads the console log; release the serial socket
+        stall_dump("no cosmic-panel after the greeter login")
+        return False
 
     ubus = f"DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"
     usys = f"/bin/sudo -u leandro /usr/bin/env {ubus} /usr/libexec/leandros-sysbus power"
