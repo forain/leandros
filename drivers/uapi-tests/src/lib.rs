@@ -704,7 +704,26 @@ pub mod buddy {
     pub fn free(phys: usize, order: usize) {
         FREED.lock().push((phys, order));
     }
+    /// The real one is a "maybe tracked" filter; `true` is its conservative answer.
+    pub fn track_maybe(_phys: usize) -> bool { true }
+    pub fn track_set(_phys: usize, _on: bool) {}
+    pub fn alloc(_order: usize) -> Option<usize> { None }
+    pub fn dbg_str(_s: &[u8]) {}
+    pub fn dbg_dec(_n: usize) {}
 }
+
+/// Stand-in for `mm::lockprof`: no profiling, plain lock.
+pub mod lockprof {
+    pub const PAGE_REFS: usize = 1;
+    pub const S_REF_INC: usize = 4;
+    pub const S_UNREF: usize = 7;
+    pub const S_REF_DEC: usize = 10;
+    pub fn lock<T>(m: &spin::Mutex<T>, _id: usize) -> spin::MutexGuard<'_, T> { m.lock() }
+    pub fn t0() -> u64 { 0 }
+    pub fn done(_id: usize, _t: u64, _pages: usize) {}
+}
+
+pub fn phys_to_virt(p: usize) -> usize { p }
 
 #[path = "../../../mm/src/pageref.rs"]
 pub mod pageref;
