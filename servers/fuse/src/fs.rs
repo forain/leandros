@@ -657,6 +657,7 @@ impl FileOps for FuseFs {
     fn flush(&self, ino: Ino, fh: Fh) -> R<()> {
         match self.hd_of(ino, fh) { Some(h) if !h.dir && !h.noop => self.flush_inode(ino, Some(fh)), _ => Ok(()) }
     }
+    fn flush_pages(&self, ino: Ino) { let _ = self.flush_inode(ino, None); }
     fn release(&self, ino: Ino, fh: Fh) { self.do_release(ino, fh, &Self::cx_now()) }
     fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()> {
         self.known(ino)?;

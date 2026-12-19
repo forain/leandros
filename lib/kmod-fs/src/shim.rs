@@ -134,6 +134,7 @@ extern "C" fn t_remote_access(sb: usize, ino: u64, mask: u32, cx: *const Cx) -> 
 extern "C" fn t_read_file(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8, len: usize, cx: *const Cx) -> i64 {
     match fs(sb).read_file(Ino(ino), Fh(fh), off, dst, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
 }
+extern "C" fn t_flush_pages(sb: usize, ino: u64) { fs(sb).flush_pages(Ino(ino)) }
 extern "C" fn t_read_fault(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8, len: usize, cx: *const Cx) -> i64 {
     match fs(sb).read_fault(Ino(ino), Fh(fh), off, dst, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
 }
@@ -293,6 +294,7 @@ pub static OPS: KFsOps = KFsOps {
     create_x: Some(t_create_x), create_open_x: Some(t_create_open_x), link_x: Some(t_link_x), unlink_x: Some(t_unlink_x),
     rename_x: Some(t_rename_x), fallocate_fh: Some(t_fallocate_fh), invalidate: Some(t_invalidate), getattr_acl: Some(t_getattr_acl),
     gate: Some(t_gate), drop_block_caches_counted: Some(t_drop_block_caches_counted), writeback: Some(t_writeback),
+    flush_pages: Some(t_flush_pages),
     ..KFsOps::EMPTY
 };
 
