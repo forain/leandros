@@ -11154,6 +11154,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             // O_CREAT on it would have shadowed the directory with a file.
             if let Some(idx) = tmp_find(&tmp, path).filter(|&i| tmp[i].is_dir) {
                 if excl { return err_reply(-17); } // EEXIST — beats EISDIR, as on Linux
+                if exec_open_active() { return err_reply(-13); } // exec of a directory
                 if flags & (O_WRONLY | O_RDWR) != 0 { return err_reply(-21); } // EISDIR
                 {
                     let (e, xa) = (&tmp[idx], tmp.xattr(idx));
@@ -11180,6 +11181,14 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                         let (e, xa) = (&tmp[idx], tmp.xattr(idx));
                         let meta = tmp_meta(e);
                         let acl = xattr::find(&xa[..], xattr::IDX_ACL_ACCESS, b"");
+                        if exec_open_active() {
+                            // Linux open_exec: a regular file, MAY_EXEC on the inode, no read needed.
+                            if e.is_dir || e.is_link || e.is_fifo || e.devtype != 0 || accmode != 0
+                                || !xattr::access_check(&meta, &cred, acl, false, false, true) {
+                                return err_reply(-13);
+                            }
+                            if !xattr::access_check(&meta, &cred, acl, true, false, false) { exec_open_unreadable(); }
+                        } else
                         if !xattr::access_check(&meta, &cred, acl, want_read, want_write, false) {
                             return err_reply(-13); // EACCES
                         }
@@ -17491,6 +17500,7 @@ pub static FIFO_YIELD: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomi
 fn fifo_open_ring(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKind, Option<FifoWait>), i32> {
     for _ in 0..FIFO_YIELD.load(atomic::Ordering::Relaxed) { sched::yield_now("fifoyield"); }
     // `id` = inode generation << 32 | inode: a reused inode number is a different FIFO.
+    if exec_regular_only() { return Err(-13); } // kernel exec open: regular files only, no open side effect
     let acc = flags & 3;
     let nonblock = flags & O_NONBLOCK_FLAG != 0;
     let is_write = acc == 1;
@@ -17613,6 +17623,7 @@ pub fn fifo_wait_ready(w: FifoWait) -> bool {
 pub fn fifo_wait_mask(w: FifoWait) -> u64 { sched::poll_key_bit(pipe_rkey(w.0)) }
 
 fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, _mode: u32) -> Message {
+    if exec_regular_only() { return err_reply(-13); } // kernel exec open: regular files only, no driver open
     let (major, minor) = dev_major_minor(rdev as u64);
     // devpts slaves (majors 136..143) are served by the pty pool, not the char table.
     let kind = if !is_blk && (136..=143).contains(&major) {
@@ -18569,6 +18580,41 @@ fn tmp_kill_setid(tmp: &mut [TmpFileEntry], idx: usize, cred: &xattr::Cred) {
         tmp_touch_ctime(&mut tmp[o]);
     }
 }
+
+/// Window in which the calling thread's VFS calls run as host root: the kernel's own open of an exec target
+/// (Linux `open_exec` needs only execute permission). Callers have already checked the path and the inode.
+pub fn root_cred_guard() -> ovl::Guard { ovl::enter_cred(xattr::Cred::ROOT) }
+
+/// Threads inside the kernel's own exec open (Linux `open_exec`, FMODE_EXEC). Such an open of a regular file needs
+/// MAY_EXEC on the inode instead of read permission and changes no credential. It is per-thread kernel state, never an
+/// open flag, so no user open(2) can reach it.
+pub struct ExecOpenGuard;
+pub fn exec_open_guard() -> ExecOpenGuard {
+    sched::exec_open_enter();
+    ExecOpenGuard
+}
+impl ExecOpenGuard {
+    /// End the window; true when a filesystem applied exec semantics (its refusal is final).
+    pub fn finish(self) -> bool { self.finish_ex().0 }
+    /// End the window: (a filesystem applied exec semantics, it found the file unreadable for the caller).
+    pub fn finish_ex(self) -> (bool, bool) {
+        let st = sched::exec_open_leave();
+        core::mem::forget(self);
+        (st & 2 != 0, st & 4 != 0)
+    }
+}
+impl Drop for ExecOpenGuard {
+    fn drop(&mut self) { let _ = sched::exec_open_leave(); }
+}
+/// The filesystem applying an exec open found the file unreadable for the caller (the image will not be dumpable).
+#[inline]
+pub fn exec_open_unreadable() { sched::exec_open_unreadable() }
+/// A filesystem asks: is this an exec open? Asking marks the open as honoured.
+#[inline]
+pub fn exec_open_active() -> bool { sched::exec_open_query(true) }
+/// The VFS asks (before any FIFO / device open): regular files only.
+#[inline]
+pub fn exec_regular_only() -> bool { sched::exec_open_query(false) }
 
 /// The caller's credentials as every permission gate consumes them: the
 /// FILESYSTEM uid/gid (Linux fsuid/fsgid, equal to the effective ids unless
@@ -20645,6 +20691,8 @@ impl fscore::serve::Host for FscoreHost {
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
     fn jailed(&self) -> bool { sched::current_rooted() }
+    fn exec_open(&self) -> bool { exec_open_active() }
+    fn exec_unreadable(&self) { exec_open_unreadable() }
     fn log(&self, s: &str) { dbg_str(s); }
 }
 
