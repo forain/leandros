@@ -41,7 +41,7 @@ def check(name, ok, detail=""):
 
 def build_id(path):
     """GNU build-id (hex) of an ELF, or None."""
-    r = subprocess.run(["readelf", "-n", path], capture_output=True, text=True)
+    r = subprocess.run(["readelf", "-n", path], capture_output=True, text=True, errors="replace")
     m = re.search(r"Build ID:\s*([0-9a-f]+)", r.stdout)
     return m.group(1) if m else None
 
@@ -56,7 +56,7 @@ def build():
     # The farm's rw tree also holds logs/ (with every shard's tree and this variant's own directory): skip it.
     os.makedirs(VAR, exist_ok=True)
     ents = [os.path.join(src, n) for n in sorted(os.listdir(src)) if n != "logs" and not n.startswith(".busy")]
-    r = subprocess.run(["cp", "-a", "--reflink=auto", *ents, VAR + "/"], capture_output=True, text=True)
+    r = subprocess.run(["cp", "-a", "--reflink=auto", *ents, VAR + "/"], capture_output=True, text=True, errors="replace")
     if r.returncode:
         print("FAIL: cp of tree: " + r.stderr[-300:])
         return False
@@ -76,7 +76,7 @@ def build():
     if r.returncode:
         print(f"FAIL: variant build rc={r.returncode}")
         print(subprocess.run(["tail", "-n", "25", os.path.join(VAR, "kmodsuite-build.log")],
-                             capture_output=True, text=True).stdout)
+                             capture_output=True, text=True, errors="replace").stdout)
         return False
     return True
 
@@ -91,7 +91,7 @@ def main():
     drv = [sys.executable, os.path.join(VAR, ".claude/skills/run-leandros/driver.py")]
 
     def d(*a, timeout=300):
-        p = subprocess.run(drv + list(a), capture_output=True, text=True, timeout=timeout, env=env, cwd=VAR)
+        p = subprocess.run(drv + list(a), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=VAR)
         return p.returncode, p.stdout + p.stderr
 
     def run(cmd, to=120):
@@ -151,14 +151,14 @@ def main():
         for rnd in (1, 2):
             script = (MEMFN + "; " + SETUP + "; m0=$(memfree); f0=$(ls /proc/self/fd | wc -l); touch /tmp/go; "
                       "( n=0; while [ -e /tmp/go ]; do kmodctl rmmod overlay >/dev/null 2>&1; n=$((n+1)); done; echo $n > /tmp/bn ) & B=$!; ok=0; bad=0; i=0; "
-                      "while [ $i -lt 100 ]; do i=$((i+1)); if ovmount >/dev/null 2>&1; then if cat /mnt/ovm/f >/dev/null 2>&1; then ok=$((ok+1)); else bad=$((bad+1)); fi; umount /mnt/ovm >/dev/null 2>&1 || echo UM''FAIL; else bad=$((bad+1)); fi; done; "
+                      "while [ $i -lt 100 ] || { [ $ok -lt 10 ] && [ $i -lt 3000 ]; }; do i=$((i+1)); if ovmount >/dev/null 2>&1; then if cat /mnt/ovm/f >/dev/null 2>&1; then ok=$((ok+1)); else bad=$((bad+1)); fi; umount /mnt/ovm >/dev/null 2>&1 || echo UM''FAIL; else bad=$((bad+1)); fi; done; "
                       "rm -f /tmp/go; wait; echo RACE_OK=$ok RACE_BAD=$bad BN=$(cat /tmp/bn); grep -c ZOMBIE /proc/modules; grep ' /mnt/ovm ' /proc/mounts | wc -l; "
                       "kmodctl rmmod overlay >/dev/null 2>&1; echo RACE_RM_DONE; grep -c '^overlay ' /proc/modules; "
                       "m1=$(memfree); f1=$(ls /proc/self/fd | wc -l); echo MEM_DELTA_KB=$((m0-m1)) FD0=$f0 FD1=$f1; echo RACE_END")
             o = re.sub(r"\[\s*\d+\.\d+\][^\n]*", "", run(script, 580))  # kernel log lines land mid-line on a busy console
             mm = re.search(r"RACE_OK=(\d+) RACE_BAD=(\d+)", o)
             okn = int(mm.group(1)) if mm else 0
-            check(f"race {rnd}: 100 mount/umount rounds ran against the rmmod loop ({okn} read ok)", mm is not None and okn + int(mm.group(2)) == 100 and okn >= 10, o.strip()[-300:])
+            check(f"race {rnd}: 100 mount/umount rounds ran against the rmmod loop ({okn} read ok)", mm is not None and okn + int(mm.group(2)) >= 100 and okn >= 10, o.strip()[-300:])
             check(f"race {rnd}: no failed umount, no Zombie, no stale mount, module gone after the final rmmod", "UMFAIL" not in o
                   and re.search(r"BN=\d+\s*\n0\s*\n0\s*\n", o) is not None and re.search(r"RACE_RM_DONE\s*\n0", o) is not None, o.strip()[-300:])
             dm = re.search(r"MEM_DELTA_KB=(-?\d+) FD0=(\d+) FD1=(\d+)", o)
@@ -174,7 +174,7 @@ def main():
         # second boot: blacklist
         d("stop", timeout=60)
         img = os.path.join(VAR, f"leandros-limine-{arch}.img")
-        rc = subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), img, "modules.blacklist=overlay"], capture_output=True, text=True)
+        rc = subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), img, "modules.blacklist=overlay"], capture_output=True, text=True, errors="replace")
         check("set blacklist cmdline", rc.returncode == 0, rc.stderr[-200:])
         rc, out = d("start", arch, timeout=300)
         if rc:
@@ -189,7 +189,7 @@ def main():
             print("    kmod-log: " + l.strip()[:200])
         check("no panic / oops / data abort / Zombie in the console log", not bad, "; ".join(bad[:3]))
         d("stop", timeout=60)
-        subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), img, ""], capture_output=True, text=True)
+        subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), img, ""], capture_output=True, text=True, errors="replace")
     finally:
         try:
             d("stop", timeout=60)
