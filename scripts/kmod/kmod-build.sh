@@ -27,6 +27,8 @@ if [[ " $extra " == *" all "* ]]; then
         x86_64) skip=" v3d " ;;   # Pi 5 V3D (driver module gated on aarch64)
         *)      skip=" coretemp k10temp " ;;   # Intel DTS MSRs / AMD SMN, x86_64 only
     esac
+    # rpi_hevc: the Pi 5 HEVC decoder, its driver sources are gated on aarch64 (modules/rpi-hevc builds nothing else).
+    [[ "$arch" == x86_64 ]] && skip="$skip""rpi_hevc "
     # nvidia needs NVIDIA's libnvrm.a (ports/openrm): only with KMOD_OPENRM=1 (it is also skipped when the archive is absent).
     [[ "${KMOD_OPENRM:-}" == 1 ]] || skip="$skip""nvidia "
     for d in "$ROOT"/modules/*/Cargo.toml; do
@@ -110,6 +112,11 @@ build_one() { # build_one <name>: 0 = staged; any failure returns 1 after saying
     fi
     lib="$ROOT/target/kmod-build/$arch-unknown-kernel/release/libkmod_${name}.a"
     [[ -f "$lib" ]] || { echo "kmod-build: $lib missing" >&2; return 1; }
+    # kvm: the kapi_kvm_* exports exist only in a kernel built with CONFIG_KVM=m (feature mod-kvm); against any other
+    # kernel the module can be compiled (checked above) but not linked.
+    if [[ "$dash" == "kvm" ]] && ! grep -q 'kapi_kvm_register' "$OUT/ksyms-${variants[0]}.ld"; then
+        echo "kmod-build: $name ($arch) compiled; link skipped: this kernel has no KVM=m exports (RG_KCFG=kvmmod builds them)"; return 0
+    fi
     local xp=() xa
     for xa in ${extra_ar[@]+"${extra_ar[@]}"}; do xp+=(--extra-archive "$xa"); done
     python3 "$HERE/kmodpost.py" lib "$arch" "kmod-$dash" "$SPEC" "$lib" "$NM" ${xp[@]+"${xp[@]}"} || return 1

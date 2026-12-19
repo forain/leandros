@@ -28,6 +28,7 @@ WINDOW = int(os.environ.get("INLOAD_WINDOW", "60"))
 STREAMS = int(os.environ.get("INLOAD_STREAMS", "4"))
 CHUNK = b"\0" * 65536
 MOVED = [0]  # bytes the host server sent + received (load check)
+HALT = threading.Event()  # set once the load phase is over: every handler returns
 
 
 class Bulk(socketserver.BaseRequestHandler):
@@ -40,10 +41,10 @@ class Bulk(socketserver.BaseRequestHandler):
             head = s.recv(4096)
             if head.startswith(b"GET"):
                 s.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1099511627776\r\nConnection: close\r\n\r\n")
-                while True:
+                while not HALT.is_set():
                     s.sendall(CHUNK)
                     MOVED[0] += len(CHUNK)
-            while head:
+            while head and not HALT.is_set():
                 head = s.recv(65536)
                 MOVED[0] += len(head)
         except OSError:
@@ -108,10 +109,10 @@ def main(argv):
         print(f"baseline: {'ok' if base else 'NO BANNER'} (login rc={lg.returncode}, target {host}:{port})", flush=True)
         # Load: bulk downloads, uploads and a short-connection loop, all to the host via the gateway.
         url = f"http://10.0.2.2:{hport}/bulk"
-        load = [f"(while :; do netcheck --get {url} --par {STREAMS} --secs 600 > /dev/null; done) &",
-                f"(while :; do netcheck --put 10.0.2.2 {hport} 100000 --secs 600 > /dev/null; done) &",
-                f"(while :; do netcheck --via 10.0.2.2 {hport} > /dev/null; done) &"]
-        sh(" ".join(load) + " echo LOADUP", 30)
+        load = [f"(while [ ! -e /tmp/inload.stop ]; do netcheck --get {url} --par {STREAMS} --secs 600 > /dev/null; done) &",
+                f"(while [ ! -e /tmp/inload.stop ]; do netcheck --put 10.0.2.2 {hport} 100000 --secs 600 > /dev/null; done) &",
+                f"(while [ ! -e /tmp/inload.stop ]; do netcheck --via 10.0.2.2 {hport} > /dev/null; done) &"]
+        sh("rm -f /tmp/inload.stop; " + " ".join(load) + " echo LOADUP", 30)
         time.sleep(5)
         fails, lat, n = [], [], 0
         m0 = MOVED[0]
@@ -137,7 +138,14 @@ def main(argv):
             print("--- /proc/net/nic + tcp at the end ---\n" + nic[-3000:], flush=True)
         ok = iok and lok
         # serial: a held, unpumped serial connection under heavy console output.
-        sh("kill %1 %2 %3 2>/dev/null; pkill netcheck; echo STOPPED", 30)
+        # Stop file, not `kill %N`: brush's kill builtin does not take job specs, so the loops kept respawning netcheck and
+        # starved the spew below (it never finished).
+        sh("touch /tmp/inload.stop; pkill -9 netcheck; sleep 1; pkill -9 netcheck; echo STOPPED", 30)
+        # The host server keeps sending zeros on the killed streams until slirp resets them: with its handler
+        # threads spinning on the GIL the held serial connection's reader thread starves, QEMU's chardev backs up
+        # and the guest stalls in the UART write (WDOG "no timer tick", putc_patient). Stop the load on the host too.
+        HALT.set()
+        time.sleep(2)
         ser = driver._Serial()
         try:
             ser.send(b"\r")
