@@ -83,10 +83,10 @@ def main():
                     "/bin/fsmodhold fd /mnt/lz/big > /tmp/h-race 2>&1 & HK=$!; sleep 1; "
                     f"( E=$(( $(date +%s) + 5 )); while [ $(date +%s) -lt $E ]; do mount -t f2fs /dev/{dev} /mnt/lz2 2>/tmp/mnt.err; R=$?; "
                     "if [ $R -eq 0 ]; then echo RACE_OK; umount -l /mnt/lz2; else echo RACE_FAIL $(cat /tmp/mnt.err); fi; done > /tmp/race.out 2>&1 ) & ML=$!; "
-                    "sleep 2; /bin/fsmodhold umountl /mnt/lz; echo R_UL=$?; wait $ML; "
+                    "sleep 2; /bin/fsmodhold umountl /mnt/lz; echo R_UL=$?; sleep 6; "
                     "echo OKS=$(grep -c RACE_OK /tmp/race.out); FAILS=$(grep -c RACE_FAIL /tmp/race.out); "
-                    "echo BADS=$(grep RACE_FAIL /tmp/race.out | grep -vc 'busy\\|BUSY'); echo RACE_DONE")
-            m = re.search(r"R_M=0[\s\S]*R_UL=0[\s\S]*OKS=(\d+)\s*\nFAILS=(\d+)\s*\nBADS=(\d+)\s*\nRACE_DONE", o)
+                    "echo BADS=$(grep RACE_FAIL /tmp/race.out | grep -vc 'busy\\|BUSY'); grep RACE_FAIL /tmp/race.out | grep -v 'busy\\|BUSY' | head -n 2; echo RACE_DONE")
+            m = re.search(r"R_M=0[\s\S]*R_UL=0[\s\S]*OKS=(\d+)\s*\nFAILS=(\d+)\s*\nBADS=(\d+)[\s\S]*RACE_DONE", o)
             check(f"f2fs race {rnd}: umount -l vs repeated mounts: every mount shared-ok or EBUSY, none else",
                   m is not None and int(m.group(3)) == 0 and int(m.group(1)) + int(m.group(2)) > 0, o.strip()[-260:])
             o = run(f"kill $HK; sleep 3; umount -l /mnt/lz2 2>/dev/null; sleep 1; mount -t f2fs /dev/{dev} /mnt/lz; echo RM_RC=$?; cat /mnt/lz/race{rnd}; "
