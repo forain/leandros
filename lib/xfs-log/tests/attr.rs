@@ -150,3 +150,94 @@ fn attributes_and_data_fork_share_the_inode() {
     assert_eq!(attr_list(&xl, ino).unwrap().len(), 2);
     xl.unmount().unwrap();
 }
+
+/// Out of space: a set whose blocks cannot all be allocated gives NoSpace and changes nothing (inode bytes, attributes,
+/// free space as the AG headers count it), also when part of it (the new leaf, a first value) was allocated already.
+/// What fits after it still works, and the log unmounts.
+#[test]
+fn no_space_undoes_everything() {
+    let Some((mut xl, f, bs)) = setup() else { return };
+    let (ino, filler) = (f[0], f[1]);
+    let ino2 = f[2];
+    attr_set(&mut xl, ino, NS_USER, b"keep", b"v", SetMode::Any, NOW).unwrap();
+    attr_set(&mut xl, ino2, NS_USER, b"leaf", &val(300, 6), SetMode::Any, NOW).unwrap();
+    assert_eq!(attr_load(&xl, ino2).unwrap().form, AForm::Leaf);
+    let left = fill_fs(&mut xl, filler, 1 << 20, 6);
+    // the AGFLs and free space btree blocks count as free too
+    assert!(left <= 256, "the fill left {} blocks", left);
+    let check = |xl: &mut XLog<SimDev>, ino: u64, name: &[u8], len: usize| {
+        let (ib, al, fb) = (xl.inode_view(ino).unwrap(), attr_list(xl, ino).unwrap(), free_blocks(xl));
+        let r = attr_set(xl, ino, NS_USER, name, &val(len, 7), SetMode::Any, NOW);
+        assert_eq!(r, Err(LogError::NoSpace), "set of {} bytes", len);
+        assert_eq!(xl.inode_view(ino).unwrap(), ib, "NoSpace changed the inode");
+        assert_eq!(attr_list(xl, ino).unwrap(), al, "NoSpace changed the attributes");
+        assert_eq!(free_blocks(xl), fb, "NoSpace leaked or took blocks");
+    };
+    // short form -> leaf with a value far bigger than the free space: the leaf block is allocated, then given back
+    let huge = ((left as usize + 4) * (bs - 56)).min(MAX_VALUE);
+    check(&mut xl, ino, b"huge", huge);
+    // an existing leaf: the value alone does not fit
+    check(&mut xl, ino2, b"huge", huge);
+    // a replace whose new value does not fit keeps the old one
+    attr_set(&mut xl, ino2, NS_USER, b"r", &val(2 * bs, 8), SetMode::Any, NOW).unwrap();
+    let fb = free_blocks(&xl);
+    check(&mut xl, ino2, b"r", huge);
+    assert_eq!(attr_get(&xl, ino2, NS_USER, b"r").unwrap().unwrap(), val(2 * bs, 8));
+    // what fits still works: a removal gives the blocks back, a small value goes in
+    attr_remove(&mut xl, ino2, NS_USER, b"r", NOW).unwrap();
+    assert!(free_blocks(&xl) > fb);
+    attr_set(&mut xl, ino, NS_USER, b"small", b"s", SetMode::Any, NOW).unwrap();
+    // spend the rest one block value at a time until NoSpace, each refusal changing nothing
+    let mut n = 0;
+    loop {
+        let name = format!("one{}", n);
+        let fb = free_blocks(&xl);
+        let ib = xl.inode_view(ino2).unwrap();
+        match attr_set(&mut xl, ino2, NS_USER, name.as_bytes(), &val(bs - 56, n as u8), SetMode::Any, NOW) {
+            Ok(()) => n += 1,
+            Err(LogError::NoSpace) => {
+                assert_eq!((free_blocks(&xl), xl.inode_view(ino2).unwrap()), (fb, ib));
+                break;
+            }
+            Err(e) => panic!("set {}: {:?}", n, e),
+        }
+        assert!(n < 10_000);
+    }
+    xl.unmount().unwrap();
+}
+
+/// Names with the same hash live side by side in a leaf (hash order, ties kept), each found and removed by its own name;
+/// the attribute fork is never smaller than a two-record btree root (40 bytes), short form or leaf.
+#[test]
+fn hash_collisions_and_fork_minimum() {
+    let Some((mut xl, f, _)) = setup() else { return };
+    let ino = f[3];
+    let lit = xl.inode_view(ino).unwrap().len() - 176;
+    let afork = |xl: &XLog<SimDev>| lit - xl.inode_view(ino).unwrap()[82] as usize * 8;
+    attr_set(&mut xl, ino, NS_USER, b"a", b"", SetMode::Any, NOW).unwrap();
+    assert!(afork(&xl) >= 40, "short form fork of {} bytes", afork(&xl));
+    // two names with one hash (searched; the hash is 32 bits)
+    let mut seen = std::collections::HashMap::new();
+    let mut rng = Rng(77);
+    let (n1, n2) = loop {
+        let n: Vec<u8> = (0..8).map(|_| b'a' + (rng.next() % 26) as u8).collect();
+        let h = xfs_core::dir::hashname(&n);
+        if let Some(o) = seen.insert(h, n.clone()) {
+            if o != n {
+                break (o, n);
+            }
+        }
+    };
+    attr_set(&mut xl, ino, NS_USER, b"big", &val(300, 1), SetMode::Any, NOW).unwrap();
+    assert_eq!(attr_load(&xl, ino).unwrap().form, AForm::Leaf);
+    assert!(afork(&xl) >= 40, "leaf fork of {} bytes", afork(&xl));
+    attr_set(&mut xl, ino, NS_USER, &n1, b"one", SetMode::Create, NOW).unwrap();
+    attr_set(&mut xl, ino, NS_USER, &n2, b"two", SetMode::Create, NOW).unwrap();
+    assert_eq!(attr_set(&mut xl, ino, NS_USER, &n2, b"x", SetMode::Create, NOW), Err(LogError::Exists));
+    assert_eq!(attr_get(&xl, ino, NS_USER, &n1).unwrap().unwrap(), b"one");
+    assert_eq!(attr_get(&xl, ino, NS_USER, &n2).unwrap().unwrap(), b"two");
+    attr_remove(&mut xl, ino, NS_USER, &n1, NOW).unwrap();
+    assert_eq!(attr_get(&xl, ino, NS_USER, &n1).unwrap(), None);
+    assert_eq!(attr_get(&xl, ino, NS_USER, &n2).unwrap().unwrap(), b"two");
+    xl.unmount().unwrap();
+}

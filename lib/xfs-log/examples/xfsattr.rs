@@ -9,6 +9,9 @@
 //!   xfsattr state IMG MANIFEST [replay]       is the state of IMG the state after some op j >= acked
 //!   xfsattr dump IMG [replay]                 print "path<TAB>ns.name<TAB>0xhex" of every attribute
 //!   xfsattr info IMG [replay]                 per inode: attribute fork format, forkoff, entries (debug)
+//!   xfsattr fill BASE OUT LEFT                OUT = BASE with its free space taken by unwritten blocks of
+//!                                             one file but about LEFT blocks, cleanly unmounted (scenario
+//!                                             `full`: sets run into NoSpace, which must change nothing)
 //! The workload sets (any/create/replace) and removes attributes of all three namespaces with values from
 //! empty to 64 KiB (short form, leaf, remote values, every conversion), grows data forks of files (the data
 //! fork shares the inode with the attribute fork), forces the log and pushes the AIL, then drains every
@@ -16,6 +19,8 @@
 //! with the model through the writer's own loader (XFSATTR_SELFCHECK=0 turns that off); a refusal
 //! (`Unsupported`: the da-node form, an attribute fork that cannot grow) must leave the inode as it was.
 //! Env XFSATTR_BREAK = attr_brk bits of the writer (deliberately broken variants, see write.rs).
+//! XFSATTR_SCEN: `tiny` (a small log), `full` (base made by `fill`: no data fork growth, NoSpace is a
+//! refusal), `repl` (most sets replace an existing attribute with a value of another size and form).
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -225,12 +230,13 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     xl.wr_break = std::env::var("XFSWR_BREAK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     xl.attr_brk = std::env::var("XFSATTR_BREAK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let selfcheck = std::env::var("XFSATTR_SELFCHECK").map_or(true, |v| v != "0");
+    let scen = std::env::var("XFSATTR_SCEN").unwrap_or_default();
     if let Some(n) = std::env::var("XFSATTR_ICLOG").ok().and_then(|v| v.parse().ok()) {
         xl.iclog_bytes = n;
     } else if seed % 4 == 3 {
         xl.iclog_bytes = 2048;
     }
-    if std::env::var("XFSATTR_SCEN").as_deref() == Ok("tiny") {
+    if scen == "tiny" {
         xl.space_limit_bb = 4096;
     }
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
@@ -249,7 +255,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     let mut ops = 0usize;
     let mut skipped = 0usize;
     let mut mixleft = 150 + rng.below(250);
-    let mut stats = [0usize; 6]; // set, remove, refused, grown, forms seen sf/leaf
+    let mut stats = [0usize; 7]; // set, remove, refused, grown, forms seen sf/leaf, NoSpace
     let mut drain = false;
     let mut iters = 0usize;
     let (mut bulk_left, mut bulk_ino) = (0usize, 0u64);
@@ -271,6 +277,8 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
         let now = (1_700_000_000 + ops as i64, rng.below(1_000_000_000) as u32);
         let kind = if bulk_left > 0 { bulk_left -= 1; 200 } else if drain { if rng.below(100) < 90 { 60 } else { 88 } } else { mixleft -= 1; rng.below(100) };
         let kind = if noattr && kind < 80 { 80 + kind % 8 } else { kind };
+        // a full filesystem: no data fork growth (its bmbt could not split), the attributes fight over the last blocks
+        let kind = if scen == "full" && (80..=87).contains(&kind) { kind % 50 } else { kind };
         let mut did = true;
         let mut touched = Some(ino);
         let mut refused = false;
@@ -278,11 +286,14 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
             match kind {
                 0..=49 => {
                     // set
-                    let (ns, name) = (fix_ns(&xl, ino, pick_ns(&mut rng)), pick_name(&mut rng));
+                    let have: Vec<(u8, Vec<u8>)> = model[&ino].keys().cloned().collect();
+                    let repl = scen == "repl" && !have.is_empty() && rng.below(10) < 8;
+                    let (ns, name) = if repl { have[rng.below(have.len() as u64) as usize].clone() } else { (fix_ns(&xl, ino, pick_ns(&mut rng)), pick_name(&mut rng)) };
                     let len = pick_len(&mut rng, bs);
                     let v = val(&mut rng, bs, len);
                     let exists = model[&ino].contains_key(&(ns, name.clone()));
                     let mode = match rng.below(10) {
+                        _ if repl => SetMode::Replace,
                         0..=1 => SetMode::Create,
                         2..=3 => SetMode::Replace,
                         _ => SetMode::Any,
@@ -302,6 +313,10 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
                             stats[0] += 1;
                         }
                         Err(LogError::Unsupported(_)) => refused = true,
+                        Err(LogError::NoSpace) if scen == "full" => {
+                            refused = true;
+                            stats[6] += 1;
+                        }
                         Err(e) => return Err(e),
                     }
                 }
@@ -358,6 +373,11 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
                         Err(LogError::Unsupported(_)) => {
                             refused = true;
                             bulk_left = 0;
+                        }
+                        Err(LogError::NoSpace) if scen == "full" => {
+                            refused = true;
+                            bulk_left = 0;
+                            stats[6] += 1;
                         }
                         Err(e) => return Err(e),
                     }
@@ -438,7 +458,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     if cfg.unmount {
         xl.unmount().expect("unmount");
     }
-    eprintln!("stats {:?} ops {} set {} remove {} refused {} grown {} sf-seen {} leaf-seen {}", xl.stats, ops, stats[0], stats[1], stats[2], stats[3], stats[4], stats[5]);
+    eprintln!("stats {:?} ops {} set {} remove {} refused {} grown {} sf-seen {} leaf-seen {} nospace {}", xl.stats, ops, stats[0], stats[1], stats[2], stats[3], stats[4], stats[5], stats[6]);
     let _ = skipped;
     Run { journal: xl.dev.journal.clone(), hashes, acks, targets }
 }
@@ -511,6 +531,31 @@ fn main() {
             out.sync_all().unwrap();
             write_manifest(&a[3], &r, r.hashes.len() - 1);
             println!("final events {} ops {}", r.journal.len(), r.hashes.len() - 1);
+        }
+        Some("fill") => {
+            // xfsattr fill BASE OUT LEFT: the free space taken by one regular file (unwritten blocks), cleanly unmounted
+            let f = File::open(&a[2]).unwrap();
+            let sb = open_sb(&f);
+            let t0 = walk(&a[2], false).expect("walk base");
+            let mut xl = XLog::open(SimDev::new(f.try_clone().unwrap()), sb.clone()).expect("log");
+            let filler = *t0
+                .paths
+                .keys()
+                .find(|&&i| {
+                    let ip = xl.inode_view(i).unwrap();
+                    be16(&ip, 2) & S_IFMT == S_IFREG && ip[5] == FMT_EXTENTS && t0.attrs[&i].is_empty()
+                })
+                .expect("a regular file without attributes");
+            let left = fill_fs(&mut xl, filler, 1 << 20, num(4));
+            xl.unmount().expect("unmount");
+            let out = copy_sparse(&a[2], &a[3]);
+            for e in &xl.dev.journal {
+                if let Ev::W { daddr, data, .. } = e {
+                    out.write_all_at(data, daddr * 512).unwrap();
+                }
+            }
+            out.sync_all().unwrap();
+            println!("fill ino {} free {}", filler, left);
         }
         Some("one") => {
             // xfsattr one BASE OUT INO LEN: one attribute of LEN bytes, the log forced, no home writes (Linux must replay it)

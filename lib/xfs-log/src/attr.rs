@@ -19,7 +19,8 @@
 //! are. The transaction is one: unlike Linux's logged path no INCOMPLETE flag is ever on disk.
 //!
 //! Fork offset policy: the attribute fork is made as small as its content (a multiple of 8 bytes),
-//! which leaves the data fork the rest; it may move (grow or shrink) when the data fork is in the
+//! but never under `AMIN` (40 bytes, a two-record btree root, as Linux keeps it), which leaves the
+//! data fork the rest; it may move (grow or shrink) when the data fork is in the
 //! local, extents, device or uuid format and keeps at least `DMIN` bytes. With a btree format data
 //! fork the offset never changes (the root's pointers are spaced for its capacity): the attributes
 //! must fit what is there.
@@ -49,6 +50,11 @@ const ENT: usize = 8;
 /// Smallest data fork left when the attribute fork is created or grown (an extent list of 4 or a
 /// btree root with room for 3 records).
 const DMIN: usize = 64;
+/// Smallest attribute fork: room for a btree root with two records (4 + 2 * 16 bytes, rounded to
+/// 8). Linux never makes a smaller one and relies on it: an attribute fork that later outgrows its
+/// extent list (or a short form that becomes a leaf) is converted to a btree in place, whose root
+/// would not fit a 8..32 byte fork (its record capacity would be 0 or the root bigger than the fork).
+const AMIN: usize = 40;
 /// Biggest value Linux accepts.
 pub const MAX_VALUE: usize = 65536;
 const RES_BASE: u32 = 1 << 17;
@@ -340,7 +346,8 @@ fn sf_bytes_len(ents: &[XAttr]) -> usize {
     4 + ents.iter().map(|e| sf_entry(e.name.len(), e.value.len())).sum::<usize>()
 }
 fn sf_possible(ents: &[XAttr]) -> bool {
-    ents.iter().all(|e| e.value.len() <= 255 && e.name.len() <= 255) && sf_bytes_len(ents) <= u16::MAX as usize
+    // the header's count is one byte
+    ents.len() <= 255 && ents.iter().all(|e| e.value.len() <= 255 && e.name.len() <= 255) && sf_bytes_len(ents) <= u16::MAX as usize
 }
 
 /// Decide local or remote against the space of one leaf block. Every entry without a remote
@@ -399,10 +406,10 @@ fn plan<D: LogDev>(xl: &XLog<D>, ino: u64, cur: &AttrState, mut ents: Vec<XAttr>
     let cap_for = |need: usize| -> Option<usize> {
         if forced.is_some() {
             (need <= max_cap).then_some(max_cap)
-        } else if need <= cur_cap {
+        } else if need <= cur_cap && cur_cap >= AMIN {
             Some(cur_cap)
-        } else if round8(need) <= max_cap {
-            Some(round8(need))
+        } else if round8(need).max(AMIN) <= max_cap {
+            Some(round8(need).max(AMIN).max(cur_cap))
         } else {
             None
         }

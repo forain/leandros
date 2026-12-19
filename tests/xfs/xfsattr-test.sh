@@ -27,6 +27,13 @@ T="$XFS_HERE/../../target/$host/release/examples"
 export T W OUT XFS_HERE XFS_IMG_DIR
 base="$W/ab.img"; [ -f "$base" ] || "$XFS_HERE/attrimg.sh" "$base" "$KIND" >/dev/null
 xfs_normalize_img "$base" "$W"
+# scenario `full`: the base with its free space taken by one file but a few blocks (sets run into NoSpace); Linux must
+# find it clean before the workload runs on it
+full="$W/full.img"
+if [ ! -f "$full" ]; then
+  "$T/xfsattr" fill "$base" "$full" 6 > "$W/fill.txt" 2>&1 || xfs_die "fill failed: $(tail -2 "$W/fill.txt")"
+  xfs_repair -n "$full" > "$W/fill-repair.txt" 2>&1 || xfs_die "repair -n not clean on the filled base (see $W/fill-repair.txt)"
+fi
 ( cd "$XFS_HERE/../.." && XFS_ATTR_IMG="$base" cargo test -p xfs-log --release --target "$host" --test attr -q 2>&1 | grep -E 'test result|FAILED|panicked' ) | tee "$W/cargo-attr.txt"
 grep -q 'test result: ok' "$W/cargo-attr.txt" || xfs_die "cargo test --test attr failed"
 export XFSWR_BREAK="${XFSWR_BREAK:-0}"
@@ -52,7 +59,8 @@ runcase() { # seed vt k mode tag
   s="$1"; vt="$2"; k="$3"; mode="$4"; tag="$5"
   img="$W/$tag.img"; lx="$W/L$tag.img"; man="$img.manifest"
   export XFSATTR_SCEN="$vt"
-  "$T/xfsattr" crash "$base" "$img" "$s" "$k" "$mode" $((s * 31 + 7 + k)) >/dev/null 2>"$W/$tag.err" || {
+  b="$base"; [ "$vt" = full ] && b="$full"
+  "$T/xfsattr" crash "$b" "$img" "$s" "$k" "$mode" $((s * 31 + 7 + k)) >/dev/null 2>"$W/$tag.err" || {
     echo "ERR $tag crash-gen: $(grep -m1 -E 'panicked|error' -A1 "$W/$tag.err" | tr '\n' ' ' | cut -c1-260)" >> "$OUT"; return; }
   ours="$("$T/xfsattr" state "$img" "$man" replay 2>&1 | tail -1)"
   "$T/xfsattr" dump "$img" replay > "$img.ours" 2>&1
@@ -94,14 +102,17 @@ cleanone() {
   [ $st = PASS ] && rm -f "$f" "$f.manifest" "$f.getfattr" "$f.ours"
 }
 export -f one cleanone scencase runcase
-export base
+export base full
 seq "$BASE" $((BASE + N - 1)) | xargs -P "$JOBS" -I{} bash -c 'one {}'
 seq "$BASE" $((BASE + 3)) | xargs -P 2 -I{} bash -c 'cleanone {}'
 SC="$W/scen.txt"; : > "$SC"
-for spec in "tiny 5" "tiny 6"; do
+# tiny: a small log; full: NoSpace refusals on a full filesystem (each must change nothing); repl: replace-heavy (old
+# value freed and the new one written in one transaction: a crash shows the old or the new value, never a mix)
+for spec in "tiny 5" "tiny 6" "full 7" "full 8" "repl 9" "repl 10"; do
   read -r vt sd <<< "$spec"
   export XFSATTR_SCEN="$vt"
-  ev="$("$T/xfsattr" events "$base" $sd 2>/dev/null | awk '{print $2}')"
+  b="$base"; [ "$vt" = full ] && b="$full"
+  ev="$("$T/xfsattr" events "$b" $sd 2>/dev/null | awk '{print $2}')"
   for i in $(seq 1 "${SWEEP_K:-24}"); do echo "$vt $sd $((ev * i / ${SWEEP_K:-24})) $((i % 3))" >> "$SC"; done
 done
 unset XFSATTR_SCEN
