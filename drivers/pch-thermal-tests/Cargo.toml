@@ -1,0 +1,13 @@
+# Host unit tests for drivers/src/thermal/pch_hw.rs (PCH thermal sensor decode, enable plan, trips).
+# Own workspace so it builds for the host:
+#   cd drivers/pch-thermal-tests && cargo test --target x86_64-unknown-linux-gnu
+[package]
+name = "pch-thermal-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

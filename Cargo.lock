@@ -356,6 +356,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-coretemp"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
+ "spin",
+]
+
+[[package]]
 name = "kmod-e1000e"
 version = "0.1.0"
 dependencies = [
@@ -475,6 +486,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-intel-pch-thermal"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
+ "spin",
+]
+
+[[package]]
 name = "kmod-iwlwifi"
 version = "0.1.0"
 dependencies = [
@@ -482,6 +504,17 @@ dependencies = [
  "kmod-rt",
  "leandros-lib",
  "netctl-abi",
+ "spin",
+]
+
+[[package]]
+name = "kmod-k10temp"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
  "spin",
 ]
 

@@ -69,7 +69,7 @@ pub fn dma_quiesce_register(name: &'static str, f: fn() -> bool) {
     crate::dma_shutdown::register(name, crate::dma_shutdown::Stage::Device, f)
 }
 
-pub use crate::nvidia_probe::{cmdline_known, cmdline_opt, cmdline_word};
+pub use crate::nvidia_probe::{cmdline, cmdline_known, cmdline_opt, cmdline_word};
 
 /// Input seam: the built-in feeds the evdev server directly; the module build goes through the
 /// `kapi_input_*` exports. `register` claims the fixed evdev node of the same index.
@@ -342,6 +342,12 @@ pub mod v3d {
     pub fn queue_wait(deadline: u64) -> bool { crate::drm_device_interface::v3d_queue_wait(deadline) }
 }
 
+/// Read-only AMD SMN register read (k10temp); `None` when the platform has no AMD root complex or the address is not allowed.
+#[cfg(target_arch = "x86_64")]
+pub fn smn_read(node: u32, addr: u32) -> Option<u32> { crate::amd_smn::read(node, addr) }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn smn_read(_node: u32, _addr: u32) -> Option<u32> { None }
+
 /// Thermal / hwmon framework seam (lane thermcore): the module build re-exports `kmod_kapi::thermal` instead.
 pub mod thermal {
     use kmod_abi::thermal::*;
@@ -351,5 +357,41 @@ pub mod thermal {
     pub fn hwmon_register(t: &KHwmonOps) -> i32 { crate::thermal_shim::hwmon_register(0, t) }
     pub fn hwmon_unregister(id: u32) -> i32 { crate::thermal_shim::hwmon_unregister(0, id) }
     pub fn update(id: u32) { crate::thermal_shim::update(id) }
+    pub fn hw_protection_poweroff(reason: &str) { crate::thermal_shim::hw_protection_poweroff(reason) }
     pub fn trips_changed(id: u32) { crate::thermal_shim::trips_changed(id) }
+}
+
+/// coretemp (`hwmon/coretemp.rs`): thermal provider registration and the allow-listed MSR read, through the
+/// same `kapi_*` entry points the module build imports (the kernel defines them as `extern "C"`).
+#[cfg(all(target_arch = "x86_64", feature = "drv-coretemp"))]
+pub mod coretemp {
+    use kmod_abi::thermal::{KHwmonOps, KTzOps};
+    use kmod_abi::KmodId;
+    extern "C" {
+        fn kapi_thermal_zone_register(owner: KmodId, ops: *const u8, size: usize) -> i32;
+        fn kapi_thermal_zone_unregister(owner: KmodId, id: u32) -> i32;
+        fn kapi_hwmon_register(owner: KmodId, ops: *const u8, size: usize) -> i32;
+        fn kapi_hwmon_unregister(owner: KmodId, id: u32) -> i32;
+        fn kapi_rdmsr_allowed(cpu: i32, msr: u32, out: *mut u64) -> i64;
+        fn kapi_cpu_topo(cpu: u32, out: *mut u32) -> i64;
+    }
+    const KERNEL: KmodId = KmodId(0);
+    pub fn zone_register(o: &KTzOps) -> i32 { unsafe { kapi_thermal_zone_register(KERNEL, o as *const _ as *const u8, core::mem::size_of::<KTzOps>()) } }
+    pub fn zone_unregister(id: u32) -> i32 { unsafe { kapi_thermal_zone_unregister(KERNEL, id) } }
+    pub fn hwmon_register(o: &KHwmonOps) -> i32 { unsafe { kapi_hwmon_register(KERNEL, o as *const _ as *const u8, core::mem::size_of::<KHwmonOps>()) } }
+    pub fn hwmon_unregister(id: u32) -> i32 { unsafe { kapi_hwmon_unregister(KERNEL, id) } }
+    /// Allow-listed MSR of `cpu` (msrcall): the value (>= 0, top bit dropped) or -errno.
+    pub fn rdmsr_on(cpu: u32, msr: u32) -> i64 {
+        let mut v = 0u64;
+        let r = unsafe { kapi_rdmsr_allowed(cpu as i32, msr, &mut v) };
+        if r < 0 { r } else { (v & (i64::MAX as u64)) as i64 }
+    }
+    /// APIC id of dense CPU index `cpu`, or -errno.
+    pub fn cpu_topo(cpu: u32) -> i64 {
+        let mut t = [0u32; 4];
+        let r = unsafe { kapi_cpu_topo(cpu, t.as_mut_ptr()) };
+        if r < 0 { r } else { t[0] as i64 }
+    }
+    pub fn cpu_count() -> u32 { ::sched::active_cpu_count() as u32 }
+    pub fn log(s: &str) { super::serial_raw("[coretemp] "); super::serial_raw(s); super::serial_raw("\n"); }
 }

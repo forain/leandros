@@ -41,3 +41,6 @@ i2c_i801 480 4
 kvm 504 4
 thermal 508 2
 thermal_sim 510 1
+intel_pch_thermal 541 1
+coretemp 540 1
+k10temp 542 1

@@ -625,7 +625,11 @@ pub mod sys {
         pub fn kapi_hwmon_register(owner: super::KmodId, ops: *const u8, size: usize) -> i32;
         pub fn kapi_hwmon_unregister(owner: super::KmodId, id: u32) -> i32;
         pub fn kapi_thermal_update(id: u32);
+        pub fn kapi_hw_protection_poweroff(reason: *const u8, len: usize);
+        pub fn kapi_rdmsr_allowed(cpu: i32, msr: u32, out: *mut u64) -> i64;
+        pub fn kapi_cpu_topo(cpu: u32, out: *mut u32) -> i64;
         pub fn kapi_thermal_trips_changed(id: u32);
+        pub fn kapi_amd_smn_read(node: u32, addr: u32, out: *mut u32) -> i32;
         pub fn kapi_drm_register(owner: super::KmodId, ops: *const u8, ctx: usize) -> i32;
         pub fn kapi_kms_register(owner: super::KmodId, kind: u32, ops: *const u8, ctx: usize) -> i32;
         pub fn kapi_kms_set_internal_panel(v: bool);

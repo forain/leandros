@@ -25,8 +25,14 @@ extern "C" fn get_temp(_ctx: usize, out: *mut i32) -> i32 {
     0
 }
 
+/// Critical trip of the zone: 95 C, or `thermal_sim.crit=<m degC>` (test knob: 0 / garbage must be ignored by the policy).
+fn crit_mc() -> i32 {
+    kenv::cmdline().split_ascii_whitespace().filter_map(|t| t.strip_prefix("thermal_sim.crit="))
+        .last().and_then(|v| v.parse::<i32>().ok()).unwrap_or(CRIT_MC)
+}
+
 extern "C" fn get_trips(_ctx: usize, out: *mut KTrip, cap: u32) -> i32 {
-    let t = [KTrip { kind: TRIP_CRITICAL, temp_mc: CRIT_MC, hyst_mc: 0 }, KTrip { kind: TRIP_PASSIVE, temp_mc: PASSIVE_MC, hyst_mc: 2000 }];
+    let t = [KTrip { kind: TRIP_CRITICAL, temp_mc: crit_mc(), hyst_mc: 0 }, KTrip { kind: TRIP_PASSIVE, temp_mc: PASSIVE_MC, hyst_mc: 2000 }];
     let n = t.len().min(cap as usize);
     for (i, x) in t.iter().take(n).enumerate() { unsafe { out.add(i).write(*x); } }
     n as i32

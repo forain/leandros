@@ -7,6 +7,10 @@
 
 #[cfg(feature = "thermal-sim")]
 pub mod sim;
+/// PCH thermal sensor (CONFIG_INTEL_PCH_THERMAL): register decode (always built, pure) and the driver.
+pub mod pch_hw;
+#[cfg(feature = "intel-pch-thermal")]
+pub mod pch;
 
 /// SoC temperature in millidegrees Celsius, if the board has a sensor.
 pub fn soc_millicelsius() -> Option<i32> {
