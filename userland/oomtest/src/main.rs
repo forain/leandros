@@ -13,6 +13,7 @@
 //!   bounds    -- user-sized lengths (console read/write/writev, readv, poll/ppoll
 //!                nfds, UDP/ICMP sendto, mq_send) are refused with the Linux errno
 //!                or a short count, as an unprivileged user; no heap panic
+//!   kfail     -- opt-in (boot kmem.failinj=1): kernel-heap allocation failure injection over a syscall corpus (kfail.rs)
 //!   after     -- init alive, a command still runs, memory came back
 //!
 //! A case passes when the victim ended with ENOMEM/EAGAIN or SIGKILL (never
@@ -21,6 +22,8 @@
 //!
 //! Prints `<case>: PASS|FAIL ...` and `OOMTEST: PASS` or `OOMTEST: FAIL n`.
 //! usage: oomtest [case]    (default: all cases)
+
+mod kfail;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -860,6 +863,12 @@ fn case_failinj() -> u32 {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("kfail-leaf") { kfail::leaf(&std::env::args().skip(2).collect::<Vec<_>>()); }
+    if std::env::args().nth(1).as_deref() == Some("kfail") {
+        let f = kfail::run(std::env::args().nth(2).as_deref());
+        println!("{}", if f == 0 { "OOMTEST: PASS" } else { "OOMTEST: FAIL" });
+        std::process::exit(f as i32);
+    }
     let want = std::env::args().nth(1);
     let on = |c: &str| want.as_deref().map_or(true, |w| w == c);
     let k = kmem();

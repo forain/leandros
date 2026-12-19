@@ -733,6 +733,7 @@ pub fn site_census(emit: &mut dyn FnMut(&str, u32, isize, isize)) {
 /// address or None.
 #[track_caller]
 pub fn alloc(order: usize) -> Option<usize> {
+    if crate::kfail::fail_order(order) { return None; }
     let loc = core::panic::Location::caller();
     let addr = match alloc_untracked(order).or_else(|| { pcp_drain_all(); alloc_untracked(order) }) {
         Some(a) => a,

@@ -447,6 +447,7 @@ unsafe impl core::alloc::GlobalAlloc for SlabAllocator {
                 return p;
             }
         }
+        if crate::kfail::fail_heap(layout.size()) { return core::ptr::null_mut(); }
         alloc(layout.size()).unwrap_or(core::ptr::null_mut())
     }
 
