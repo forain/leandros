@@ -714,6 +714,10 @@ pub mod netdev {
             if hit { self.irq_wakes.fetch_add(1, Ordering::Relaxed); } else { self.timer_wakes.fetch_add(1, Ordering::Relaxed); }
             hit
         }
+
+        /// Park until an event (no deadline of its own; the caller has a watchdog). A module has no untimed kapi wait,
+        /// so this is a one-hour timed wait in a loop-free form: the wake source is `notify`.
+        pub fn wait_untimed(&self, seen: &mut u64) { self.wait(seen, 3_600_000); }
     }
 }
 

@@ -551,6 +551,17 @@ impl LinkMon {
         hit
     }
 
+    /// As `wait` with no deadline and no timer: returns only on an event newer than `*seen`. The caller must have another
+    /// way to be woken (a watchdog) if the event can be lost.
+    pub fn wait_untimed(&self, seen: &mut u64) {
+        let s = *seen;
+        sched::ksync::must_finish_begin();
+        self.wq.wait_event_deadline(|| self.events.load(Ordering::Acquire) != s, u64::MAX);
+        sched::ksync::must_finish_end();
+        *seen = self.events.load(Ordering::Acquire);
+        self.irq_wakes.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Events so far; a waiter starts its `seen` here so the first `wait` parks.
     pub fn seen(&self) -> u64 { self.events.load(Ordering::Acquire) }
 
