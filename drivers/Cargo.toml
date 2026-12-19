@@ -77,7 +77,6 @@ leandros-lib = { path = "../lib" }
 kmod-abi = { path = "../lib/kmod-abi" }
 ipc = { path = "../ipc" }
 mm = { path = "../mm" }
-kmod-abi = { path = "../lib/kmod-abi" }
 boot = { path = "../boot" }
 evdev-server = { path = "../servers/evdev" }
 # For `vt::active()` only: DRM master is scoped to the VT it was granted on, so
