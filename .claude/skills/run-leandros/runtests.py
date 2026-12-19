@@ -1980,10 +1980,9 @@ def main(argv):
         os.environ["LEANDROS_X86_KVM_LEVEL"] = "0xd"
     if "deadtimer" in suites and cmdline is None:
         cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
-    if "oomfail" in suites and cmdline is None:
-        cmdline = "mm.failinj=1"
-    if "oomkfail" in suites and cmdline is None:
-        cmdline = "kmem.failinj=1"
+    # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
+    if cmdline is None:
+        cmdline = " ".join(k for n, k in (("oomfail", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1")) if n in suites) or None
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
     if "vrr" in suites and cmdline is None:
