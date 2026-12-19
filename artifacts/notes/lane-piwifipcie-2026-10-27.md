@@ -22,6 +22,6 @@ Status: PARTIAL (leading hypothesis REFUTED in code; diagnostics added for the n
 
 ## Added logging (next Pi boot should print)
 - At msg 1: `[brcmf] host supplicant: message 1 from <AP>; EAPOL tx via firmware data path (BDC ifidx 0, not the
-  IP stack), own MAC 2c:cf:67:d8:ca:1b (fw cur_etheraddr), wifi0 netctl ifindex 3, data frames rx N dropped D (since boot)`
+  IP stack), own MAC 02:00:00:00:00:1A (fw cur_etheraddr), wifi0 netctl ifindex 3, data frames rx N dropped D (since boot)`
 - On failure: `[brcmf] host supplicant: join ended without keys: eapol rx R tx T (this join), message 1 after message 2: K, data frames rx N dropped D (since boot)`
   R=1,T=1 => nothing after msg 2 arrived; rising `dropped` => RX queue overflow; R>1 with K=0 => msg 3 seen but not answered.

@@ -9,7 +9,7 @@ Trial f51a46029ffb (main 81c94950). Read-only diagnosis; no code changed.
 - 200 incoming cycles in dmesg (3193 lines): `l2cap conn req psm` = 0 times, `channel psm` = 0,
   `timeout in WaitConnRsp` = 200. The pad never sent a Connection Request that btd parsed.
   **(a) refuted**: the "pending" branch (host.rs:1066) logs "l2cap conn req" first; it never ran.
-- `btctl connect E4:17:D8:82:A2:0A 1` (SDP, needs no security) over a live incoming link: timeout.
+- `btctl connect 02:00:00:00:10:11 1` (SDP, needs no security) over a live incoming link: timeout.
   Any L2CAP stack answers an SDP Connection Request, so this is not pad policy. **(d) refuted as
   the root cause**: even if the pad wants to open 0x11 itself, it would still answer us.
   So ACL does not flow on that link in at least one direction (most likely both: the pad's own

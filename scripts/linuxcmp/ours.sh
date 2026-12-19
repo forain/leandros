@@ -2,7 +2,7 @@
 # ours.sh <tag>: LeandrOS side of the comparison, same sizes as the Linux init:
 # AP2 6 MiB x3, control 24 MiB x2, pushed over ssh (laptop RX), with /proc/net/wifi + nic snapshots.
 D=$(cd $(dirname $0)/.. && pwd); T=$1; O=$D/results-ours/$T; mkdir -p $O
-H=172.16.149.179; S="ssh -i $HOME/.ssh/leandros_remote -o UserKnownHostsFile=$HOME/.ssh/leandros_known_hosts -o ConnectTimeout=8 -o BatchMode=yes root@$H"
+H=${H:-192.0.2.2}; S="ssh -i $HOME/.ssh/leandros_remote -o UserKnownHostsFile=$HOME/.ssh/leandros_known_hosts -o ConnectTimeout=8 -o BatchMode=yes root@$H"
 filt() { sed -E 's/(psk|pass[a-z]*|secret|key)[=: ][^ ]*/\1=<r>/Ig'; }
 U=9cbc2450-5216-453d-8c7e-84a3c682540c
 echo "$T $(date +%T) $(timeout 15 $S 'uname -v' 2>&1 | tail -1)" >> $O/sum.txt
@@ -19,5 +19,5 @@ one() { B=$1; L=$2; N=$3; F=$4; SZ=$5
   done
   timeout 20 $S 'cat /proc/net/wifi; echo ==nic; cat /proc/net/nic' 2>/dev/null | filt > $O/$L.after.txt
 }
-one 74:83:c2:ba:21:df ap2 3 $D/blob6 6291456
-one 84:78:48:d8:7e:79 ctl 2 $D/blob24 25165824
+one "${AP2:-02:00:00:00:10:15}" ap2 3 $D/blob6 6291456
+one "${APC:-02:00:00:00:10:12}" ctl 2 $D/blob24 25165824

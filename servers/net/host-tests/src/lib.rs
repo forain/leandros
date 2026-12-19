@@ -39,7 +39,7 @@ mod pollwake_tests;
 
 pub mod frames {
     pub const AP: [u8; 6] = [0x02, 0xa0, 0xb1, 0xc2, 0xd3, 0xe4];
-    pub const ME: [u8; 6] = [0xd8, 0x3a, 0xdd, 0x01, 0x02, 0x03];
+    pub const ME: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x10, 0x03];
 
     fn eth(dst: [u8; 6], src: [u8; 6], ty: u16, payload: &[u8]) -> Vec<u8> {
         let mut f = Vec::new();

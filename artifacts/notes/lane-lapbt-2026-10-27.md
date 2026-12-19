@@ -28,7 +28,7 @@ Status: see "Laptop evidence" below.
 [btusb] controller 8087:0a2b on slot 1
 [USB-BT] slot 1: HCI iface 0 evt 81 (mps 64, ival 1) acl in 82 (mps 64) out 02 (mps 64)
 [btusb] version: platform 0x37 variant 0x0c rev 0x12 fw bootloader ...
-[btusb] boot params: dev_revid 16 secure_boot 1 otp bdaddr B4:69:21:8C:5A:7C
+[btusb] boot params: dev_revid 16 secure_boot 1 otp bdaddr 02:00:00:00:10:10
 [btusb] ibt-12-16.sfi: 584092 bytes in 2361 fragments, 1331 ms, boot address 0x00040800
 [USB-BT] slot 1 dci 5: transfer error cc 4, resetting endpoint   (bulk IN during Intel Reset; recovered)
 [btusb] booted: ... fw operational 0.19.44.2021

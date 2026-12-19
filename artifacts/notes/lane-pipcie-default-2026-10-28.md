@@ -7,5 +7,5 @@ A/B: PASS, kexec x3 trial->trial: early reset, `bus quiesced: pcie-perst`, quies
 C (pcie.rpi5=0): PASS, `[pcie] off`, no stage, no macb, btd ok. D (-> prev 902a07c4... ): PASS, no CORRUPT.
 F idle 60 s: 100.0% idle both on and off. G soak 28+ min: no controller gone/WDOG/panic, thermal 32.5C. H lsusb: two 1d6b:0003 root hubs.
 E (no cable) and a cold boot: USER steps, not run.
-8BitDo E4:17:D8:82:A2:0A: btd/bthid auto-started with no manual step; bthid connected out (failed 0x0b), pad then connected incoming (handle 0x00b), but btd logged "idle, disconnecting" (reason 0x16) and no new /dev/input/event* appeared (event0, event1 only). Not caused by this lane (BT is uarta).
+8BitDo 02:00:00:00:10:11: btd/bthid auto-started with no manual step; bthid connected out (failed 0x0b), pad then connected incoming (handle 0x00b), but btd logged "idle, disconnecting" (reason 0x16) and no new /dev/input/event* appeared (event0, event1 only). Not caused by this lane (BT is uarta).
 aarch64 box regress: 57 suites, 0 bad, PASS.

@@ -641,15 +641,15 @@ mod hci0 {
 
 #[test]
 fn bdaddr_from_otp_mac_is_lsb_first() {
-    let a = bringup::bdaddr_from_mac(&[0xd8, 0x3a, 0xdd, 0x12, 0x34, 0x58]);
-    assert_eq!(a.0, [0x58, 0x34, 0x12, 0xdd, 0x3a, 0xd8], "WRITE_BD_ADDR payload is LSB first");
-    assert_eq!(format!("{}", a), "d8:3a:dd:12:34:58");
+    let a = bringup::bdaddr_from_mac(&[0x02, 0x00, 0x00, 0x00, 0x10, 0x58]);
+    assert_eq!(a.0, [0x58, 0x10, 0x00, 0x00, 0x00, 0x02], "WRITE_BD_ADDR payload is LSB first");
+    assert_eq!(format!("{}", a), "02:00:00:00:10:58");
 }
 
 #[test]
 fn bdaddr_knob_selection() {
     let dt = Some(BdAddr([1, 2, 3, 4, 5, 6]));
-    let otp = Some(bringup::bdaddr_from_mac(&[0xd8, 0x3a, 0xdd, 0, 0, 2]));
+    let otp = Some(bringup::bdaddr_from_mac(&[0x02, 0x00, 0x00, 0x00, 0x10, 2]));
     assert_eq!(bringup::pick_bdaddr(None, None, otp), (otp, "set-from-otp"));
     assert_eq!(bringup::pick_bdaddr(Some("auto"), dt, otp), (dt, "set-from-dt"));
     assert_eq!(bringup::pick_bdaddr(Some("auto"), Some(BdAddr([0; 6])), otp), (otp, "set-from-otp"));

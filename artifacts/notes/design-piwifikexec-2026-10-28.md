@@ -22,10 +22,10 @@ The pikexecwifi fix (WL_REG_ON low in quiesce_phase1, 200 ms off on boot) works;
 pikexecdma/dma2 ordering does not touch SDIO (brcmf runs in phase 1, before Device/Bus stages).
 
 The failing boot 30527, join sequence (the SSID 'Anvara' has 3 BSSes):
-1. 84:78:48:d8:7e:79 ch1 -56 dBm: `AP rejected (reason 2) after message 2` -> DEAUTH_BY_AP, BSS backoff 15 s.
+1. 02:00:00:00:10:12 ch1 -56 dBm: `AP rejected (reason 2) after message 2` -> DEAUTH_BY_AP, BSS backoff 15 s.
    (This BSS does this on EVERY boot, cold boots too: lines 4577, 9137, 11344 ... — environmental.)
-2. 74:83:c2:b7:ec:19 ch6 -67 dBm: `Assoc { status: 1 }` -> ASSOC_REJECTED, BSS backoff 15 s.
-3. 8c:30:66:6a:6f:9d ch1 **-81 dBm**: `eapol rx 2 tx 2, message 1 after message 2: 1` ->
+2. 02:00:00:00:10:13 ch6 -67 dBm: `Assoc { status: 1 }` -> ASSOC_REJECTED, BSS backoff 15 s.
+3. 02:00:00:00:10:14 ch1 **-81 dBm**: `eapol rx 2 tx 2, message 1 after message 2: 1` ->
    `4-way handshake timed out after message 2: wrong passphrase` -> `connection ... failed: wrong-key`.
 4. Then nothing until `[KEXEC] loaded` (~4 min): no further autoconnect, although (1)/(2) leave
    back-off after 15 s and the same passphrase connected on every other boot.
@@ -64,7 +64,7 @@ Knob: `wifi.wrongkey_bss=N` (default 2; 1 = old behaviour) parsed in `wifi_pref:
 (drivers/src/wifi_pref.rs:22), stored in an AtomicU8.
 
 Non-goals / notes for the orchestrator:
-- 84:78:48:d8:7e:79 rejects us with reason 2 on every boot (cold too); it costs one failed attempt
+- 02:00:00:00:10:12 rejects us with reason 2 on every boot (cold too); it costs one failed attempt
   per boot. Separate low-priority item (possibly the AP keeps our old PMKSA/assoc; a deauth on
   shutdown already goes out — `disassoc ok`).
 - Possible follow-up: stamp `timestamp_s` on a successful connect so "proven" survives reboots.
@@ -87,7 +87,7 @@ Pi (fast-worker, pi-remote skill; do not hold the Pi longer than needed):
      `[kexec] quiesced: dma40 xhci0 xhci1 gem`, `[kexec] bus quiesced: pcie-perst`
    - new kernel: `[sdio] chipid=0x15264345 ... ok`, `[brcmf] init ok`, `[brcmf] connected to 'Anvara'`,
      `[NET] DHCP configured, address: ... (wifi0)`.
-   - if a weak BSS hits the timeout: `wrong-key verdict on 8c:30:66:6a:6f:9d (1 of 2 BSSes), not blocking`
+   - if a weak BSS hits the timeout: `wrong-key verdict on 02:00:00:00:10:14 (1 of 2 BSSes), not blocking`
      followed by another `autoconnect:` line and a successful connect within ~20 s.
    Unwanted: `profile 'Anvara' blocked`, no `autoconnect:` line after a failure, `fail fw HT clock timeout`.
 3. Note: the failure is intermittent (1/3 before); 3 green kexecs is weak evidence alone — T1 is the

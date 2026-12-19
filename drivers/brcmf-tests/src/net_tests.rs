@@ -552,16 +552,16 @@ fn rx_queue_is_bounded_and_foreign_ifs_ignored() {
 
 #[test]
 fn mac_from_cmdline_prefers_brcmf_mac_then_board_eth_plus_one() {
-    let pi = "reboot=w smsc95xx.macaddr=2C:CF:67:D8:CA:1A vc_mem.mem_base=0x3fc00000 root=LABEL=leandros-root";
-    assert_eq!(mac_from_cmdline(pi), Some(([0x2c, 0xcf, 0x67, 0xd8, 0xca, 0x1b], "cmdline smsc95xx.macaddr+1")));
-    let both = "smsc95xx.macaddr=2C:CF:67:D8:CA:1A brcmf.mac=02:11:22:33:44:55";
+    let pi = "reboot=w smsc95xx.macaddr=02:00:00:00:00:1A vc_mem.mem_base=0x3fc00000 root=LABEL=leandros-root";
+    assert_eq!(mac_from_cmdline(pi), Some(([0x02, 0x00, 0x00, 0x00, 0x00, 0x1b], "cmdline smsc95xx.macaddr+1")));
+    let both = "smsc95xx.macaddr=02:00:00:00:00:1A brcmf.mac=02:11:22:33:44:55";
     assert_eq!(mac_from_cmdline(both).map(|m| m.1), Some("cmdline brcmf.mac"));
     // NIC part wraps within 24 bits; OUI untouched.
-    assert_eq!(wifi_from_eth(&[0xd8, 0x3a, 0xdd, 0xff, 0xff, 0xff]), [0xd8, 0x3a, 0xdd, 0, 0, 0]);
+    assert_eq!(wifi_from_eth(&[0x02, 0x00, 0x00, 0xff, 0xff, 0xff]), [0x02, 0x00, 0x00, 0, 0, 0]);
     assert_eq!(mac_from_cmdline("root=x"), None);
     assert_eq!(parse_mac("01:00:5e:00:00:01"), None, "multicast is not a station MAC");
     assert_eq!(parse_mac("00:00:00:00:00:00"), None);
-    assert_eq!(parse_mac("2c:cf:67:d8:ca"), None);
+    assert_eq!(parse_mac("02:00:00:00:00"), None);
 }
 
 #[test]
