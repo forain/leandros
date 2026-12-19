@@ -262,6 +262,8 @@ fn phase(n: u8) {
 }
 
 static PARKED: AtomicUsize = AtomicUsize::new(0);
+/// CPU running the panic report (usize::MAX = none): never parks itself.
+static PANIC_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 #[cfg(target_arch = "aarch64")]
 fn stop_park() -> ! {
@@ -270,7 +272,10 @@ fn stop_park() -> ! {
     arch_aarch64::power::halt_forever()
 }
 #[cfg(target_arch = "aarch64")]
-fn stop_park_hook() { stop_park() }
+fn stop_park_hook() {
+    if unsafe { arch_aarch64::smp::arch_cpu_id() } == PANIC_CPU.load(Ordering::Acquire) { return; }
+    stop_park()
+}
 #[cfg(target_arch = "x86_64")]
 fn stop_park() -> ! {
     unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
@@ -311,6 +316,43 @@ fn stop_other_cpus() {
     serial_print_str(&alloc::format!("[POWER] other CPUs stopped: {} of {} in {} us{}\n",
         got.count_ones(), want.count_ones(), sched::monotonic_ns().saturating_sub(t0) / 1000,
         if got == want { alloc::string::String::new() } else { alloc::format!(" (missing mask {:#x})", want & !got) }));
+}
+
+/// Panic-path variant of [`stop_other_cpus`]: no heap, no formatting, no
+/// console output; gives up after 50 ms. Stopping the other CPUs first keeps
+/// them from holding the slab/console locks the report needs.
+pub fn panic_stop_other_cpus() {
+    #[cfg(target_arch = "aarch64")]
+    let (me, n) = (unsafe { arch_aarch64::smp::arch_cpu_id() }, arch_aarch64::smp::assigned());
+    #[cfg(target_arch = "x86_64")]
+    let (me, n) = (unsafe { arch_x86_64::smp::arch_cpu_id() }, arch_x86_64::cpus::assigned());
+    PANIC_CPU.store(me, Ordering::Release);
+    // Mask IRQs here (as power-off does) so a timer IRQ cannot divert the panicking CPU into the park.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("cli", options(nomem, nostack));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
+    }
+    if n <= 1 || n >= 64 { return; }
+    #[cfg(target_arch = "aarch64")]
+    {
+        arch_aarch64::exception::IRQ_DIVERT.store(stop_park as fn() -> ! as usize, Ordering::Release);
+        sched::wedge::PARK_HOOK.store(stop_park_hook as fn() as usize, Ordering::Release);
+        spin::held::set_park_hook(stop_park_hook);
+        unsafe { core::arch::asm!("dsb ish", options(nostack)); }
+        for i in 0..n { if i != me { arch_aarch64::gic::send_sgi(i, arch_aarch64::gic::SGI_RESCHED); } }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        arch_x86_64::idt::NMI_DIVERT.store(stop_park as fn() -> ! as usize, Ordering::Release);
+        for i in 0..n { if i != me { unsafe { arch_x86_64::smp::arch_send_nmi(i); } } }
+    }
+    let want = ((1usize << n) - 1) & !(1 << me);
+    let t0 = sched::monotonic_ns();
+    while PARKED.load(Ordering::Acquire) & want != want && sched::monotonic_ns().saturating_sub(t0) < 50_000_000 {
+        core::hint::spin_loop();
+    }
 }
 
 // ── Reboot / power-off knobs (kernel command line) ───────────────────────────

@@ -813,9 +813,42 @@ impl AddressSpace {
 impl AddressSpace {
     pub fn new(page_table_root: usize) -> Self {
         const NONE: Option<VmaRegion> = None;
+        Self::with_regions(page_table_root, alloc::vec![NONE; 24])
+    }
+
+    /// Like [`new`](Self::new) but the 24-slot region table is allocated
+    /// fallibly: `None` on OOM (the caller returns ENOMEM) instead of the
+    /// infallible-alloc panic.
+    pub fn try_new(page_table_root: usize) -> Option<Self> {
+        let mut v: alloc::vec::Vec<Option<VmaRegion>> = alloc::vec::Vec::new();
+        v.try_reserve_exact(24).ok()?;
+        v.resize(24, None);
+        Some(Self::with_regions(page_table_root, v))
+    }
+
+    /// Fallible `Box<AddressSpace>` for exec. On OOM the page-table root is
+    /// released through the normal drop path and `None` is returned, so the
+    /// caller must not free `page_table_root` itself.
+    pub fn try_new_boxed(page_table_root: usize) -> Option<alloc::boxed::Box<Self>> {
+        let me = match Self::try_new(page_table_root) {
+            Some(m) => m,
+            None => { drop(Self::new_empty(page_table_root)); return None; }
+        };
+        let layout = core::alloc::Layout::new::<Self>();
+        let p = unsafe { alloc::alloc::alloc(layout) } as *mut Self;
+        if p.is_null() { drop(me); return None; }
+        unsafe { p.write(me); Some(alloc::boxed::Box::from_raw(p)) }
+    }
+
+    /// Shell with an empty (unallocated) region table; the caller sizes it.
+    pub fn new_empty(page_table_root: usize) -> Self {
+        Self::with_regions(page_table_root, alloc::vec::Vec::new())
+    }
+
+    fn with_regions(page_table_root: usize, regions: alloc::vec::Vec<Option<VmaRegion>>) -> Self {
         Self {
             page_table_root,
-            regions: alloc::vec![NONE; 24],
+            regions,
             heap_start: 0,
             heap_end: 0,
             busy: core::sync::atomic::AtomicBool::new(false),

@@ -74,7 +74,7 @@ pub struct CloneCursor {
 pub enum CloneErr { Shape, Oom }
 
 pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> Option<CloneCursor> {
-    let mut dst = AddressSpace::new(new_page_table_root);
+    let mut dst = AddressSpace::new_empty(new_page_table_root);
     dst.heap_start = src.heap_start;
     dst.heap_end   = src.heap_end;
     dst.stack_top  = src.stack_top;
@@ -83,7 +83,6 @@ pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> Option<
     // 1 MiB table, copied into every child), and `AddressSpace::new` starts at
     // 128 slots of 320 bytes (40 KiB) that a typical child never fills.
     let used = src.regions.iter().rposition(|r| r.is_some()).map_or(0, |i| i + 1);
-    dst.regions = alloc::vec::Vec::new();
     // Fallible: with a huge table (vm.max_map_count) this is one big contiguous
     // block; fork fails with ENOMEM rather than panicking.
     dst.regions.try_reserve_exact(used).ok()?;
