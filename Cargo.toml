@@ -54,6 +54,7 @@ members = [
     "modules/kmbad-leak",
     "modules/kmbad-freectx",
     "modules/virtio-rng",
+    "modules/coretemp",
     "modules/e1000e",
     "modules/intel-pch-thermal",
     "modules/ena",

@@ -14,3 +14,7 @@ kmod-kapi = { path = "../../lib/kmod-kapi" }
 kmod-abi = { path = "../../lib/kmod-abi" }
 leandros-lib = { path = "../../lib" }
 spin = { workspace = true }
+
+# Needs the thermal core: loading this module first loads `thermal` (modules.softdep).
+[package.metadata.kmod]
+softdep = ["thermal"]

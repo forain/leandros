@@ -245,6 +245,9 @@ pub mod bt;
 #[cfg(feature = "wifi-stack")] pub mod wifi_pref;
 /// A simulated Wi-Fi interface for QEMU tests (opt-in; see its header).
 #[cfg(feature = "wifi-sim")] pub mod wifi_sim;
+/// hwmon sensor providers (coretemp); `hwmon::coretemp_logic` is pure and always built for host tests.
+#[cfg(target_arch = "x86_64")]
+pub mod hwmon;
 #[cfg(feature = "drv-virtio-rng")]
 pub mod virtio_rng;
 /// CONFIG_VIRTIO_RNG=n: no hardware entropy device.

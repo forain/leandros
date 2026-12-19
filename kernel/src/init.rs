@@ -491,6 +491,10 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // THERMAL_SIM=m: `thermal.sim=1` announces the test provider so the alias autoloads thermal_sim (and its softdep, the core).
     #[cfg(all(feature = "mod-thermal-sim", not(feature = "drv-thermal-sim")))]
     if crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "thermal.sim=1")) { let _ = drivers::platform::announce_board("leandros,thermal-sim"); }
+    // SENSORS_CORETEMP=m: announce the x86 DTS platform device (Intel with CPUID.06H:EAX[0]/[6]) so the alias autoloads coretemp.
+    #[cfg(all(target_arch = "x86_64", feature = "mod-sensors-coretemp"))] { if coretemp_supported() { drivers::platform::announce_board("leandros,x86-coretemp"); crate::serial_print_str("[plat] announced leandros,x86-coretemp\n"); } }
+    // SENSORS_CORETEMP=y: register directly (the thermal core answers -19 until it is up).
+    #[cfg(all(target_arch = "x86_64", feature = "drv-sensors-coretemp"))] { let r = drivers::hwmon::coretemp::init(); if r != 0 { crate::serial_print_str(&alloc::format!("[coretemp] not registered ({})\n", r)); } }
     { let n = drivers::platform::scan_dt(); let (t, u) = drivers::platform::counts(); crate::serial_print_str(&alloc::format!("[plat] DT compatibles {} announced {} unclaimed {}\n", n, t, u)); }
     }
     crate::kmod::autoload::boot(); // modules.load= / kmod=0
@@ -887,3 +891,12 @@ fn scan_memory_for_initrd() -> Option<(usize, usize)> {
     None
 }
 
+
+/// Intel with the digital thermal sensor (CPUID.06H:EAX[0]) or package sensor (EAX[6]): the `coretemp` autoload condition.
+#[cfg(all(target_arch = "x86_64", feature = "mod-sensors-coretemp"))]
+fn coretemp_supported() -> bool {
+    use core::arch::x86_64::__cpuid_count;
+    // SAFETY: CPUID is always available on x86_64.
+    let (v, l6) = unsafe { (__cpuid_count(0, 0), __cpuid_count(6, 0)) };
+    v.ebx == 0x756e_6547 && v.edx == 0x4965_6e69 && v.ecx == 0x6c65_746e && v.eax >= 6 && l6.eax & ((1 << 0) | (1 << 6)) != 0
+}

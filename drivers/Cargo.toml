@@ -39,6 +39,8 @@ drv-lapinv = []
 drv-i2c-hid = []
 drv-nvme = []
 drv-sdhci = []
+# CONFIG_SENSORS_CORETEMP=y gates drivers/src/hwmon/coretemp.rs (=m: modules/coretemp includes the same file).
+drv-coretemp = []
 drv-virtio-blk = []
 drv-virtio-keyboard = []
 
