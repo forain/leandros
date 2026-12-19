@@ -6,6 +6,8 @@ use fscore::testfs::RamFs;
 use fscore::*;
 use ipc::Message;
 use std::sync::{Arc, Mutex};
+/// The pattr mode and counters are process-global: the tests of this file must not overlap.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 struct H { paths: Mutex<Vec<Vec<u8>>>, last: Mutex<Option<Attr>> }
 impl H {
@@ -54,6 +56,7 @@ impl T {
 
 #[test]
 fn parent_attrs_follow_every_namespace_op() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for mode in [1u8, 2] {
         set_pattr_mode(mode);
         let before = pattr_stats();
@@ -130,6 +133,7 @@ fn parent_attrs_follow_every_namespace_op() {
 /// unlink): its attributes must not replace the cached entry of `child`; the entry is dropped and re-read instead.
 #[test]
 fn unlink_victim_of_another_inode_is_not_published() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for mode in [1u8, 2] {
         set_pattr_mode(mode);
         let t = T::new();
