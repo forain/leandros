@@ -109,6 +109,8 @@ pub const ICR_STARTUP:      u32 = 6 << 8;
 pub const ICR_ASSERT:       u32 = 1 << 14;
 pub const ICR_LEVEL_TRIG:   u32 = 1 << 15;
 /// Destination shorthand "all excluding self".
+/// Destination mode: logical (x2APIC cluster addressing).
+pub const ICR_LOGICAL:      u32 = 1 << 11;
 pub const ICR_ALL_BUT_SELF: u32 = 3 << 18;
 
 /// Send an IPI. `low` is the ICR low word (vector, delivery mode, level,
@@ -262,6 +264,18 @@ pub unsafe fn init() {
 
     // Accept all interrupt priorities (TPR = 0).
     write(LAPIC_TPR, 0);
+
+    // x2APIC logical destination safety net: ipicast addresses CPUs as
+    // cluster (id >> 4) << 16 | 1 << (id & 15). If this CPU's LDR differs,
+    // fall back to unicast shootdowns.
+    if is_x2apic() {
+        let id = read(LAPIC_ID);
+        let want = ((id >> 4) << 16) | (1u32 << (id & 15));
+        let ldr = rdmsr(0x80D) as u32;
+        if ldr != want && !super::paging::IPICAST_OFF.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            super::cpus::log("[CPUS] x2APIC LDR mismatch; tlb.ipicast disabled\n");
+        }
+    }
 
     // Enable APIC software and set spurious vector to 0xFF.
     write(LAPIC_SVR, SVR_ENABLE | SPURIOUS_VEC);

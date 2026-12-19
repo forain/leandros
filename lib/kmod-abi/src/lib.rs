@@ -117,6 +117,8 @@ impl RegKind {
     pub const WIFI_STACK: RegKind = RegKind(28);
     /// The `virtio_gpu` module's `KVirtioGpuOps` table (`kapi_vgpu_register`), permanent.
     pub const VIRTIO_GPU: RegKind = RegKind(29);
+    /// The `kvm` module's `KKvmOps` table (`kapi_kvm_register`), permanent.
+    pub const KVM: RegKind = RegKind(30);
 }
 
 /// Device-id table entry (`.kmod.ids`), 16 bytes. PCI: a=vendor, b=device (0xffff = any).
@@ -397,6 +399,7 @@ pub const BUS_DEVNODE: u16 = 8;
 
 pub mod alias;
 pub mod blk;
+pub mod kvm;
 pub mod input;
 pub mod plat;
 pub use blk::{KBlkDesc, KBlkOps, KBlkPages, KBLK_NOZC, KBLK_OPS_V0_SIZE};
@@ -598,6 +601,96 @@ pub mod sys {
         pub fn kapi_copy_from_user(dst: *mut u8, uaddr: usize, n: usize) -> i32;
         pub fn kapi_copy_to_user(uaddr: usize, src: *const u8, n: usize) -> i32;
         pub fn kapi_pci_scan(index: u32, out: *mut super::KPciDev) -> i32;
+        pub fn kapi_kvm_register(owner: super::KmodId, ops: *const u8, size: usize) -> i32;
+        pub fn kapi_kvm_hook(owner: super::KmodId, which: u32, on: bool) -> bool;
+        pub fn kapi_kvm_tgid_of(pid: u32) -> u32;
+        pub fn kapi_kvm_preempt_check();
+        pub fn kapi_kvm_has_signal() -> bool;
+        pub fn kapi_kvm_cpu_id() -> usize;
+        pub fn kapi_kvm_set_vcpu_mode(in_guest: bool);
+        pub fn kapi_kvm_block_prepare(deadline_ns: u64, tag: u64);
+        pub fn kapi_kvm_block_commit();
+        pub fn kapi_kvm_block_cancel();
+        pub fn kapi_kvm_wake_tagged(tag: u64);
+        pub fn kapi_kvm_yield_now(reason: *const u8, len: usize);
+        pub fn kapi_kvm_prefault(hva: usize);
+        pub fn kapi_kvm_irq_save() -> usize;
+        pub fn kapi_kvm_irq_restore(flags: usize);
+        pub fn kapi_kvm_as_root(root: *mut usize) -> bool;
+        pub fn kapi_kvm_pin_user_page_with(owner: super::KmodId, hva: usize, write: bool, mte_check: bool, cb: extern "C" fn(*mut u8, usize) -> u8, ctx: *mut u8) -> i32;
+        pub fn kapi_kvm_map_shared(owner: super::KmodId, virt: usize, len: usize, fixed: bool, place: u32, frames: *const usize, n: usize, prot: usize, at: *mut usize) -> u32;
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_pin_user_page(owner: super::KmodId, hva: usize, write: bool, pa: *mut usize) -> bool;
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_vma_range_mte(hva: u64, len: u64) -> bool;
+        pub fn kapi_kvm_buddy_alloc(owner: super::KmodId, order: usize, pa: *mut usize) -> bool;
+        pub fn kapi_kvm_buddy_free(owner: super::KmodId, pa: usize, order: usize);
+        pub fn kapi_kvm_pageref_inc(owner: super::KmodId, pa: usize);
+        pub fn kapi_kvm_pageref_unref(owner: super::KmodId, pa: usize);
+        pub fn kapi_kvm_unpin_user_page(owner: super::KmodId, pa: usize);
+        pub fn kapi_kvm_port_create(owner: super::KmodId) -> i64;
+        pub fn kapi_kvm_port_attach(owner: super::KmodId, port: u32) -> bool;
+        pub fn kapi_kvm_register_device(owner: super::KmodId, port: u32) -> bool;
+        pub fn kapi_kvm_install_obj(owner: super::KmodId, pid: u32, id: u32) -> isize;
+        pub fn kapi_kvm_fd_kind(pid: u32, fd: usize, o: *mut super::kvm::KKvmFd) -> bool;
+        pub fn kapi_kvm_obj_of_fd(pid: u32, fd: usize, id: *mut u32) -> bool;
+        pub fn kapi_kvm_eventfd(owner: super::KmodId, op: u32, slot: usize);
+        #[cfg(target_arch = "x86_64")]
+        pub fn kapi_kvm_x86_raw(o: *mut u8);
+        #[cfg(target_arch = "x86_64")]
+        pub fn kapi_kvm_x86_selftest_counts(o: *mut u32);
+        #[cfg(target_arch = "x86_64")]
+        pub fn kapi_kvm_x86_caps(o: *mut u8) -> bool;
+        #[cfg(target_arch = "x86_64")]
+        pub fn kapi_kvm_x86_ibpb(owner: super::KmodId, op: u32, arg: u64) -> u64;
+        #[cfg(target_arch = "x86_64")]
+        pub fn kapi_kvm_x86_arm_deadline(ns: u64);
+        #[cfg(target_arch = "x86_64")]
+        pub fn kapi_kvm_x86_kick(cpu: usize);
+        #[cfg(target_arch = "x86_64")]
+        pub fn kapi_kvm_x86_run(owner: super::KmodId, hw: *mut u8, check: bool, abort: Option<extern "C" fn(*mut u8) -> bool>, ctx: *mut u8, o: *mut u8) -> bool;
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_gic_info(o: *mut u64);
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_gic_ppi_enable(owner: super::KmodId, id: u32, on: bool);
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_gic_send_sgi(owner: super::KmodId, cpu: usize, id: u32);
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_gicv2_dt(o: *mut u64) -> bool;
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_fpsimd(owner: super::KmodId, op: u32, buf: *mut u8);
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_gic_v2_frames(owner: super::KmodId, gich: usize, gicv: usize, maint: u32);
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_timer_freq() -> u64;
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_timer_arm_deadline(ns: u64);
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_hyp_vhe() -> bool;
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_enter(owner: super::KmodId, hw: *mut u8, o: *mut u8) -> bool;
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_tlbi(owner: super::KmodId, op: u32, vttbr: u64, ipa: u64, len: u64);
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_bhb_init(owner: super::KmodId, o: *mut u8) -> bool;
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_vgic(owner: super::KmodId, op: u32, arg: u64) -> u64;
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_vgic_restore_v3(owner: super::KmodId, st: *const u8);
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_vgic_save_v3(owner: super::KmodId, st: *mut u8);
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_ioremap_uncached(owner: super::KmodId, pa: u64, len: usize, va: *mut usize) -> bool;
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_vmap_tagged(owner: super::KmodId, pa: u64, va: *mut usize) -> bool;
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_iounmap(owner: super::KmodId, va: usize);
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_mtetag_is_marked(pa: usize) -> bool;
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_mtetag_set_tagged(owner: super::KmodId, pa: usize, write: extern "C" fn(*mut u8) -> bool, ctx: *mut u8) -> bool;
+        #[cfg(target_arch = "aarch64")]
+        pub fn kapi_kvm_a64_mtetag_prepare(owner: super::KmodId, pa: usize, clear: extern "C" fn(usize) -> bool) -> bool;
         pub fn kapi_irq_request_msix(owner: KmodId, bdf: u32, entry: u16, handler: super::KIrqHandler, ctx: usize) -> i64;
         pub fn kapi_msi_supported() -> bool;
         pub fn kapi_irq_free(owner: KmodId, key: u64) -> bool;

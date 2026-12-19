@@ -75,6 +75,7 @@ members = [
     "modules/virtio-net",
     "modules/virtio-snd",
     "modules/virtio-gpu",
+    "modules/kvm",
     "modules/hda",
     "modules/hdmi-audio",
     "modules/v3d",

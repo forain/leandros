@@ -54,6 +54,9 @@ pub trait PageStore: Sync {
     /// The filesystem's word on the size; creates the file entry.
     fn set_size(&self, key: u64, size: u64);
     fn pin_run(&self, key: u64, pg: u64, out: &mut [usize]) -> Run;
+    /// True when a pin is cheap (one atomic per frame, no tree update), so a read may pin a long run
+    /// and copy once instead of bouncing through `read_copy`.
+    fn pins_cheap(&self) -> bool { false }
     fn unpin(&self, frames: &[usize]);
     /// Copy cached bytes into a kernel buffer under the store's lock, no pins (None: not supported).
     fn read_copy(&self, _key: u64, _pos: u64, _out: &mut [u8]) -> Option<usize> { None }
@@ -306,6 +309,12 @@ fn fill(fm: &Fm, ino: Ino, key: u64, size: u64, pg: u64, req: usize, mode: Mode,
 
 /// Bytes copied per cache-lock hold on the cached read path.
 const BOUNCE: usize = 8192;
+/// Frames pinned per cache-lock hold on the `fscore.readpin=1` path (256 KiB).
+const PIN_RUN: usize = 64;
+/// `fscore.readpin=1`: cached reads pin a 64-frame run and copy straight to the user, instead of
+/// `read_copy` through an 8 KiB kernel bounce. Needs `store.pins_cheap()` (the dense refcount array).
+static READPIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn set_readpin(on: bool) { READPIN.store(on, core::sync::atomic::Ordering::Relaxed); }
 
 /// Read `len` bytes at `pos` of a regular file of `size` bytes into `dst` (user or kernel memory).
 /// Returns bytes read or -errno. `fault`: a mapping's page fill (must be cached, may exceed the cap).
@@ -318,7 +327,9 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
     if st.file_size(key).is_none() { st.set_size(key, size); }
     let end = pos.saturating_add(len as u64).min(size);
     let mut cur = pos;
-    let mut frames = [0usize; 16];
+    let mut frames = [0usize; PIN_RUN];
+    let pinrun = READPIN.load(core::sync::atomic::Ordering::Relaxed) && st.pins_cheap();
+    let lim = if pinrun { PIN_RUN } else { 16 };
     let mut retries = 0u32;
     let tail = |cur: u64| (cur - pos) as isize;
     let mut bounce = core::mem::MaybeUninit::<[u8; BOUNCE]>::uninit();
@@ -328,7 +339,8 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
         let want = ((end - cur) as usize).min(BOUNCE);
         // SAFETY: only the `got` bytes `read_copy` wrote are read back.
         let buf = unsafe { core::slice::from_raw_parts_mut(bounce.as_mut_ptr() as *mut u8, want) };
-        if let Some(got) = st.read_copy(key, cur, buf) {
+        // Reads up to one bounce (a 4 KiB pread) keep the one-lock copy: pin + unpin costs more than it saves.
+        if let Some(got) = if pinrun && (end - cur) as usize > BOUNCE { None } else { st.read_copy(key, cur, buf) } {
             if got != 0 {
                 retries = 0;
                 let left = st.copy_to(unsafe { dst.add((cur - pos) as usize) }, buf.as_ptr(), got);
@@ -337,7 +349,9 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
                 continue;
             }
         }
-        match st.pin_run(key, pg, &mut frames) {
+        // Pin no more frames than this read touches (a 4 KiB pread pins one, not 64).
+        let need = (((end - pg * PAGE + PAGE - 1) / PAGE) as usize).min(lim);
+        match st.pin_run(key, pg, &mut frames[..need]) {
             Run::Hit(n) => {
                 retries = 0;
                 let mut short = false;

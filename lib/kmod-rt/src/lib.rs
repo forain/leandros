@@ -175,6 +175,13 @@ macro_rules! module {
         #[link_section = ".kmod.alias"]
         static __KMOD_ALIAS: [u8; $crate::__of_total(&[$($al),+])] = $crate::__of_blob::<{ $crate::__of_total(&[$($al),+]) }>(&[$($al),+]);
     };
+    // Permanent module with alias lines (no `exit`): `alias: ["char 10 232", "devnode kvm 10 232 0666"]`.
+    (name: $name:literal, init: $init:path, alias: [$($al:literal),+ $(,)?] $(,)?) => {
+        $crate::module! { name: $name, init: $init }
+        #[used]
+        #[link_section = ".kmod.alias"]
+        static __KMOD_ALIAS: [u8; $crate::__of_total(&[$($al),+])] = $crate::__of_blob::<{ $crate::__of_total(&[$($al),+]) }>(&[$($al),+]);
+    };
     // Unloadable module: `exit` is run by delete_module with the device quiet and the gates closed.
     (name: $name:literal, init: $init:path, exit: $exit:path, of: [$($s:literal),+ $(,)?] $(,)?) => {
         $crate::module! { name: $name, init: $init, of: [$($s),+] }

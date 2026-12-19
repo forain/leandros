@@ -95,6 +95,10 @@ fn read_page_tags(pa: u64, out: &mut [u8; GRANULES]) -> bool {
 }
 
 /// Set the allocation tags of frame `pa` from `tags` (low 4 bits of each byte).
+/// Context of the flattened `mtetag_set_tagged` closure.
+struct TagWrite<'a> { pa: u64, tags: &'a [u8; GRANULES] }
+fn write_tags_cb(ctx: *mut u8) -> bool { let w = unsafe { &*(ctx as *const TagWrite) }; write_page_tags(w.pa, w.tags) }
+fn clear_tags_cb(pa: usize) -> bool { clear_page_tags(pa as u64) }
 fn write_page_tags(pa: u64, tags: &[u8; GRANULES]) -> bool {
     with_tagged_page(pa, |va| unsafe {
         core::arch::asm!(
@@ -146,7 +150,8 @@ impl Vm {
             } else if unsafe { ua::copy_from_user(tags.as_mut_ptr(), user, GRANULES) } != 0 {
                 false
             } else {
-                kenv::a64::mtetag_set_tagged(pa, || write_page_tags(pa as u64, &tags))
+                let mut w = TagWrite { pa: pa as u64, tags: &tags };
+                kenv::a64::mtetag_set_tagged(pa, write_tags_cb, &mut w as *mut TagWrite as *mut u8)
             };
             kenv::unpin_user_page(pa);
             if !ok { ret = -14; break; }
@@ -195,6 +200,6 @@ impl Vm {
     /// mark belongs to the physical frame, so unmapping and re-pinning the same frame keeps the guest's tags;
     /// it is dropped only when the frame is freed. A racing vCPU cannot map a half-cleared page (`PREP` lock).
     pub(in super::super) fn mte_prepare(&self, pa: u64) -> bool {
-        kenv::a64::mtetag_prepare(pa as usize, |pa| clear_page_tags(pa as u64))
+        kenv::a64::mtetag_prepare(pa as usize, clear_tags_cb)
     }
 }

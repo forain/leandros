@@ -275,6 +275,8 @@ pub struct Serve {
     owner_gate: core::sync::atomic::AtomicU64,
     /// The mount's port handler is plain `Serve::handle`: the VFS may call `open_direct` / `close_direct` instead of a message.
     direct: core::sync::atomic::AtomicBool,
+    /// ServeFast may write (`pwrite_fid`) and fstat (`fstat_fid`) without the message round trip (knob `serve.fastw`).
+    fastw: core::sync::atomic::AtomicBool,
     /// Only `open_direct` / `close_direct` may bypass the message (a mount whose handler wraps `Serve::handle` for the other
     /// operations, e.g. to map error codes of replies).
     direct_open: core::sync::atomic::AtomicBool,
@@ -431,7 +433,7 @@ impl Serve {
             files: Files::new(), stats: Stats::default(),
             pcread: info.features.has(FsFeatures::PCREAD), nocache: Mutex::new(alloc::collections::BTreeSet::new()), nocache_any: core::sync::atomic::AtomicBool::new(false),
             port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
-            owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false),
+            owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), fastw: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "kstore")]
             maps: crate::filemap::Mappings::new(),
         })
@@ -1537,6 +1539,40 @@ impl Serve {
 
     pub fn set_direct(&self, v: bool) { self.direct.store(v, Relaxed); crate::vfast::bump(); }
     pub fn is_direct(&self) -> bool { self.direct.load(Relaxed) }
+    pub fn set_fastw(&self, v: bool) { self.fastw.store(v, Relaxed); crate::vfast::bump(); }
+    pub fn is_fastw(&self) -> bool { self.fastw.load(Relaxed) }
+
+    /// `pwrite(2)` of open file `fid` without the message round trip: the sequence of `m_write` (chattr gate, set-id kill, `append_write` or
+    /// `write_file`, `drop_inode`) with an explicit position. `None` means "take the message path" (nothing observable happened):
+    /// no trait mutations, an owner-gated mount, O_DSYNC/O_SYNC (the VFS fsyncs after the write), or the knob is off.
+    pub fn pwrite_fid(&self, pid: u32, c: &xattr::Cred, fid: u64, src: *const u8, len: usize, pos: u64, append: bool, now_ns: u64) -> Option<isize> {
+        if !self.is_fastw() || !self.fs.trait_mutations() || self.owner_gate.load(Relaxed) != 0 { return None; }
+        if len == 0 { return Some(0); }
+        if self.is_ro() { return Some(EROFS.neg() as isize); }
+        let Some((ino, dir, fh, _, flags)) = self.file_info(fid) else { return Some(EBADF.neg() as isize) };
+        if dir { return Some(EISDIR.neg() as isize); }
+        if flags & 3 == 0 { return Some(EBADF.neg() as isize); }
+        if flags & 0o10000 != 0 { return None; }
+        let len = len.min(1 << 24);
+        let cx = mkcx(pid, c);
+        // `append` is the caller's decision (O_APPEND at the time of the call, or RWF_APPEND/NOAPPEND); only the chattr +a gate also honours
+        // the open-time O_APPEND, as `m_write` does.
+        let gate_append = append || flags & 0o2000 != 0;
+        if let Err(e) = self.kill_priv_at_w(ino, c, &cx, now_ns, gate_append, pos) { return Some(e.neg() as isize); }
+        let r = if append { self.append_write(ino, fh, src, len, &cx).map(|x| x.0) } else { self.fs.write_file(Ino(ino), fh, pos, src, len, &cx) };
+        self.drop_inode(ino);
+        Some(match r { Ok(n) => n as isize, Err(e) => e.neg() as isize })
+    }
+
+    /// `fstat(2)` of open file `fid` without the message round trip (`handle(VFS_FSTAT)`); `None` = take the message path.
+    pub fn fstat_fid(&self, host: &dyn Host, fid: u64, out: u64) -> Option<i64> {
+        if !self.is_fastw() || self.owner_gate.load(Relaxed) != 0 { return None; }
+        let (ino, _, fh, ..) = self.file_info(fid)?;
+        Some(match self.iview_fh(host, ino, fh) {
+            Ok(v) => { host.write_stat(out, ino, &v.attr); 0 }
+            Err(e) => e.neg(),
+        })
+    }
     /// See `direct_open`. Set once, before the mount is served.
     pub fn set_direct_open(&self, v: bool) { self.direct_open.store(v, Relaxed); crate::vfast::bump(); }
 
@@ -1554,7 +1590,10 @@ impl Serve {
             Err(Wr::E(e)) => return Some(e.neg()),
             Err(Wr::Redirect) => return None,
         };
-        Some(self.open_finish_v(host, node, full, flags, &lc, false, &[]))
+        let v = self.open_finish_v(host, node, full, flags, &lc, false, &[]);
+        // Generation mismatch (inode number reused since the lookup): nothing observable happened; the message path retries.
+        if v == ESTALE.neg() { return None; }
+        Some(v)
     }
     /// `open_direct` on a canonical-path mount: only a hit of the remembered walk (`walk_memo`) is answered here, exactly as
     /// `open_x` would after it; a miss, a truncating open and an `ESTALE` (the caller maps it) take the message path, with
@@ -1674,12 +1713,29 @@ impl Serve {
         };
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 { return er(EEXIST); }
         let lc = LazyCred::built(host, cx.pid, c, cx);
-        self.open_finish(host, node, full, flags, &lc, want_canon, &canon_path)
+        self.open_finish(host, msg, node, full, flags, &lc, want_canon, &canon_path, budget)
     }
 
     /// The part of `open(2)` after the walk, shared by `open_x` and `open_direct`.
-    fn open_finish(&self, host: &dyn Host, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8]) -> Message {
-        reply(self.open_finish_v(host, node, full, flags, lc, want_canon, canon_path))
+    fn open_finish(&self, host: &dyn Host, msg: &Message, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8], budget: u32) -> Message {
+        let ino = node.ino;
+        let r = self.open_finish_v(host, node, full, flags, lc, want_canon, canon_path);
+        if r != ESTALE.neg() { return reply(r); }
+        // The inode number was freed and reused between the lookup and the open (generation mismatch): drop the
+        // stale cached view and look the name up once more (Linux LOOKUP_REVAL).
+        self.drop_inode(ino);
+        let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
+        let cred = lc.cred();
+        let mut fresh: Vec<u8> = Vec::new();
+        let walked = if want_canon { self.walk_inner(host, rel(self.pfx(), full), full, follow, cred, lc.cx(), None, Some(&mut fresh)) }
+                     else { self.walk(host, rel(self.pfx(), full), full, follow, cred, lc.cx()) };
+        match walked {
+            Ok(n) => reply(self.open_finish_v(host, n, full, flags, lc, want_canon, &fresh)),
+            // The name vanished with the old inode: an O_CREAT open creates it (Linux does).
+            Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 && !self.is_ro() && self.fs.trait_mutations() =>
+                self.open_create(host, msg, full, cred, lc.cx(), budget),
+            Err(r) => self.wr(host, r),
+        }
     }
 
     fn open_finish_v(&self, host: &dyn Host, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8]) -> i64 {
@@ -1723,14 +1779,15 @@ impl Serve {
         let chk = if node.v.attr.attributes & ATTR_GATE_WR != 0 { want & !xattr::MAY_WRITE } else { want };
         if !self.mayl(lc, &node.v, chk) { return erv(EACCES); }
         let trunc = !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations();
-        // Truncating drops set-id bits (like any write) before the data goes.
-        if trunc { if let Err(e) = self.kill_priv(host, node.ino, lc.cred(), lc.cx()) { return erv(e); } }
-       
+        self.fs.open_window();
         let fast = if dir { self.fs.open_dir_fast(Ino(node.ino)) } else { None };
         let (fh, ofl) = match fast {
             Some(x) => x,
-            None => match self.fs.open(Ino(node.ino), flags as u32, lc.cx()) { Ok(x) => x, Err(e) => return erv(e) },
+            None => match self.fs.open_gen(Ino(node.ino), flags as u32, Some(node.v.attr.gen), lc.cx()) { Ok(x) => x, Err(e) => return erv(e) },
         };
+        // Truncating drops set-id bits (like any write) before the data goes. After the open: its generation check
+        // (ESTALE) must come before anything touches the inode, or a reused nid's new owner would be modified.
+        if trunc { if let Err(e) = self.kill_priv(host, node.ino, lc.cred(), lc.cx()) { self.fs.release(Ino(node.ino), fh); return erv(e); } }
         if trunc {
             if self.fs.atomic_trunc() { self.drop_inode(node.ino); }
             else {
@@ -1982,6 +2039,12 @@ pub fn with_direct_open<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> 
     let g = SERVES.read();
     let sv = &g.iter().find(|e| e.0 == port)?.1;
     if !sv.is_direct() && !sv.direct_open.load(Relaxed) { return None; }
+    Some(f(sv))
+}
+pub fn with_fastw<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
+    let g = SERVES.read();
+    let sv = &g.iter().find(|e| e.0 == port)?.1;
+    if !sv.is_fastw() { return None; }
     Some(f(sv))
 }
 pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {

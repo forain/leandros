@@ -75,7 +75,7 @@ pub fn map_shared_frames(virt: usize, len: usize, fixed: bool, place: MmapCand, 
 // ---- x86 arch ----
 #[cfg(target_arch = "x86_64")]
 pub mod x86 {
-    use arch_x86_64::kvm::svm;
+    pub use arch_x86_64::kvm::svm;
     #[inline(always)] pub fn svm_raw() -> arch_x86_64::svm::Raw { arch_x86_64::svm::raw() }
     #[inline(always)] pub fn svm_selftest_counts() -> (u32, u32) { arch_x86_64::svm::selftest_counts() }
     #[inline(always)] pub fn caps() -> Option<svm::HostCaps> { svm::caps() }
@@ -113,6 +113,12 @@ pub mod a64 {
     pub fn gic_set_v2_frames(gich: usize, gicv: usize, maint: u32) {
         gic::set_platform(&gic::PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich, gicv, maint })
     }
+    /// GICv2 virtualization frames `(GICH, GICV, maintenance INTID)` from the device tree (shared with the module's kapi).
+    #[inline(always)] pub fn gicv2_dt_frames() -> Option<(usize, usize, u32)> { crate::kvm_gicdt::gicv2_dt_frames() }
+    // FP/SIMD register file <-> `buf` (q0-q31, fpsr, fpcr), asm in sched
+    mod raw { extern "C" { pub fn fpsimd_save_live(buf: *mut u8); pub fn fpsimd_load_live(buf: *const u8); } }
+    #[inline(always)] pub unsafe fn fpsimd_save_live(buf: *mut u8) { unsafe { raw::fpsimd_save_live(buf) } }
+    #[inline(always)] pub unsafe fn fpsimd_load_live(buf: *const u8) { unsafe { raw::fpsimd_load_live(buf) } }
     // timer / hyp
     #[inline(always)] pub fn timer_freq() -> u64 { arch_aarch64::timer::freq() }
     #[inline(always)] pub fn timer_arm_deadline(ns: u64) { arch_aarch64::timer::arm_deadline(ns) }
@@ -139,9 +145,8 @@ pub mod a64 {
     #[inline(always)] pub fn iounmap(va: usize) { mm::kva::iounmap(va); }
     #[inline(always)] pub fn mtetag_is_marked(pa: usize) -> bool { mm::mtetag::is_marked(pa) }
     #[inline(always)] pub fn mtetag_set_copy_hook(f: fn(usize, usize) -> bool) { mm::mtetag::set_copy_hook(f) }
-    /// Run `write` serialized with `mtetag_prepare` and mark the frame tagged when it succeeded. (The closure is
-    /// flattened to a fn pointer + context when K4 crosses it.)
-    #[inline(always)] pub fn mtetag_set_tagged(pa: usize, write: impl FnOnce() -> bool) -> bool { mm::mtetag::set_tagged(pa, write) }
+    /// Run `write(ctx)` serialized with `mtetag_prepare` and mark the frame tagged when it succeeded.
+    #[inline(always)] pub fn mtetag_set_tagged(pa: usize, write: fn(*mut u8) -> bool, ctx: *mut u8) -> bool { mm::mtetag::set_tagged(pa, || write(ctx)) }
     /// Run `clear(pa)` once for a frame not yet marked and mark it.
     #[inline(always)] pub fn mtetag_prepare(pa: usize, clear: fn(usize) -> bool) -> bool { mm::mtetag::prepare(pa, || clear(pa)) }
     /// Pin the page at `hva` in the current address space; `None` = no address space or page not present.

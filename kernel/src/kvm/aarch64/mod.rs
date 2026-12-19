@@ -42,27 +42,7 @@ fn gicv2_discover() {
     use kenv::a64 as gic;
     if gic::gic_is_v3() { return; }
     if gic::gic_gich_base() == 0 {
-        let mut found: Option<(usize, usize, u32)> = None;
-        unsafe {
-            boot::device_tree::for_each_compatible(&mut |n| {
-                let c = n.compat;
-                let is_gic = c.split(|&b| b == 0).any(|x| x == b"arm,gic-400" || x == b"arm,cortex-a15-gic" || x == b"arm,cortex-a7-gic");
-                if found.is_some() || !is_gic || n.regs_n < 4 { return; }
-                let mut maint = 0u32;
-                if n.interrupts.len() >= 12 {
-                    let w = |i: usize| u32::from_be_bytes([n.interrupts[i], n.interrupts[i + 1], n.interrupts[i + 2], n.interrupts[i + 3]]);
-                    maint = match w(0) { 1 => 16 + w(4), 0 => 32 + w(4), _ => 0 };
-                }
-                found = Some((n.regs[2].0 as usize, n.regs[3].0 as usize, maint));
-            });
-        }
-        if let Some((h, v, m)) = found {
-            gic::gic_set_v2_frames(h, v, m);
-        } else if cfg!(feature = "rpi5") {
-            // Standard GIC-400 layout when the firmware DT omits the virtualization frames.
-            let d = gic::gic_gicd_base();
-            gic::gic_set_v2_frames(d + 0x3000, d + 0x5000, 25);
-        }
+        if let Some((h, v, m)) = gic::gicv2_dt_frames() { gic::gic_set_v2_frames(h, v, m); }
     }
     let (h, v, m) = (gic::gic_gich_base(), gic::gic_gicv_base(), gic::gic_maint_intid());
     if h == 0 || v == 0 { return; }
