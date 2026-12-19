@@ -4,6 +4,7 @@
   alpine-lock.py refresh <arch> [--cached] [--generated]
   alpine-lock.py fetch   <arch>
   alpine-lock.py verify  <arch>
+  alpine-lock.py match   <arch> [--fresh]   COSMIC set version-match rule over the lock (exit 1 when mixed)
   alpine-lock.py check   <arch>     exit 1 when latest-stable or any locked package is newer
   alpine-lock.py mirror  <arch>     copy the leandros index + locked leandros .apk files to
                                     $LEANDROS_APK_MIRROR/edge/leandros/<arch>/ (a file:// LEANDROS_APK_URL)
@@ -211,8 +212,20 @@ def verify_index_signature(path):
         die("%s: index signature does not verify against %s (%s)" % (path, keys[0], (r.stdout + r.stderr).strip()))
 
 
+def read_pins():
+    """ports/alpine/pins: `<name> <ver>` caps the highest index version considered for that name
+    (the leandros repo keeps superseded and withdrawn builds in its index)."""
+    out = {}
+    for l in read_list(os.path.join(ADIR, "pins")):
+        f = l.split()
+        if len(f) == 2:
+            out[f[0]] = f[1]
+    return out
+
+
 def load_index(arch, cached):
     pkgs = {}
+    pins = read_pins()
     for repo in REPOS:
         p = os.path.join(adir(arch), "APKINDEX-%s-%s.tar.gz" % (REL, repo))
         if not (cached and os.path.exists(p)):
@@ -233,6 +246,9 @@ def load_index(arch, cached):
                 elif k == "p": d["prov"] = v.split()
                 elif k == "i": d["iif"] = v.split()
                 elif k == "k": d["k"] = int(v)
+            cap = pins.get(d["name"])
+            if cap is not None and vcmp(d["ver"], cap) > 0:
+                continue
             old = pkgs.get(d["name"])
             if old is None or vcmp(d["ver"], old["ver"]) > 0:
                 pkgs[d["name"]] = d
@@ -443,6 +459,67 @@ def cmd_refresh(arch, cached, generated):
         die("maintainer scripts not allowed (ports/alpine/scriptallow): " + "; ".join(bad))
     if generated:
         cmd_generated(arch)
+
+
+COSMIC_META = "cosmic-leandros"
+
+
+def cmd_match(arch, cached=True):
+    """Version-match rule for the COSMIC set (design cosmicapk section 5).
+
+    Over the LOCK: every package the cosmic-leandros meta depends on has exactly the pinned version, and every
+    -leandros package's `provides` version equals the vanilla Alpine version of the name it replaces. Mixed ->
+    exit 1. Consistent but the Alpine index is newer than the held set -> one WARNING, build continues."""
+    global REL
+    pkgs = read_lock(arch)[0]
+    if not REL:
+        REL = lock_release(arch)
+    meta = pkgs.get(COSMIC_META)
+    if meta is None:
+        print("alpine-lock match: %s not in the %s lock, nothing to check" % (COSMIC_META, arch))
+        return
+    idx = load_index(arch, cached)
+    members = {}
+    for dep in idx[COSMIC_META]["deps"] if idx.get(COSMIC_META, {}).get("ver") == meta["ver"] else []:
+        _, n, op, v = parse_dep(dep)
+        members[n] = (op, v)
+    if not members:
+        die("match: cannot read the %s depends from the index (version %s)" % (COSMIC_META, meta["ver"]))
+    bad, warn = [], []
+    for n, (op, v) in sorted(members.items()):
+        have = pkgs.get(n)
+        if have is None:
+            bad.append("%s: pinned %s but absent from the lock" % (n, v))
+        elif op == "=" and have["ver"] != v:
+            bad.append("%s: lock has %s, %s pins %s" % (n, have["ver"], COSMIC_META, v))
+    # a -leandros member replaces a vanilla name: the lock must not carry both, and the provided version must be
+    # the pinned (= Alpine's) one
+    for n in sorted(pkgs):
+        if not n.endswith("-leandros") or n not in members:
+            continue
+        for pr in idx[n]["prov"]:
+            pn, _, pv = pr.partition("=")
+            if pn.startswith(("cmd:", "so:", "pc:")) or not pv:
+                continue
+            if pn in pkgs and pn != n:
+                bad.append("%s provides %s but the lock also carries the vanilla %s %s" % (n, pr, pn, pkgs[pn]["ver"]))
+            elif pn in members and members[pn][1] != pv:
+                bad.append("%s provides %s but %s pins %s %s" % (n, pr, COSMIC_META, pn, members[pn][1]))
+    # the Alpine index (vanilla names) against the held set; a -leandros member is compared by the Alpine version it provides
+    for n, (op, v) in sorted(members.items()):
+        base = n[:-len("-leandros")] if n.endswith("-leandros") else n
+        held_v = v
+        if base != n:
+            held_v = next((pr.partition("=")[2] for pr in idx[n]["prov"] if pr.partition("=")[0] == base), v)
+        newest = idx.get(base)
+        if newest is not None and newest["repo"] != "leandros" and newest["ver"] != held_v:
+            warn.append("%s: held %s, Alpine has %s" % (base, held_v, newest["ver"]))
+    if bad:
+        die("COSMIC set is mixed in the %s lock (%s):\n  %s" % (arch, COSMIC_META, "\n  ".join(bad)))
+    if warn:
+        print("alpine-lock match WARNING: cosmic set held at %s, Alpine has newer (%s); leandros-apk rebuild pending"
+              % (meta["ver"], "; ".join(warn)))
+    print("%s: cosmic set consistent (%d members at %s)" % (arch, len(members), meta["ver"]))
 
 
 def extract_one(arch, p):
@@ -796,6 +873,8 @@ def main(argv):
         cmd_fetch(arch)
     elif c == "check":
         cmd_check(arch)
+    elif c == "match":
+        cmd_match(arch, "--fresh" not in flags)
     elif c == "mirror":
         cmd_mirror(arch)
     elif c == "verify":

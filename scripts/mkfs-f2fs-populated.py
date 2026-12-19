@@ -49,6 +49,8 @@ ROOT_LABEL     = "leandros-root"
 # Per-tree m6 staging dir (see scripts/lib/m6out.sh); shared dir = fallback baseline.
 M6_OUT_TREE = os.environ.get("LEANDROS_M6_OUT") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "m6-out")
+# COSMIC comes from the Alpine lock (cosmic-leandros) unless LEANDROS_COSMIC_FROM_SOURCE=1 (m6-session-bins + ../cosmic-epoch)
+COSMIC_SRC = os.environ.get("LEANDROS_COSMIC_FROM_SOURCE", "0") == "1"
 M6_OUT_SHARED = os.path.join(os.environ.get("LEANDROS_ARTIFACTS") or os.path.expanduser("~/code/leandros-artifacts"), "m6-session-bins", "out")
 # Linux include/linux/f2fs_fs.h: CP_UMOUNT_FLAG is 0x1 (0x8 is CP_ERROR_FLAG).
 # The kernel's f2fs reports a newest checkpoint without it as an unclean shutdown.
@@ -1124,11 +1126,11 @@ def main():
     # cosmic-comp: LEANDROS_COSMIC_COMP=<file> wins; else the m6 rebuild that
     # carries ports/cosmic-comp's patches (ports/cosmic-comp/build.sh);
     # else the original M5 probe build.
-    cosmic_comp = os.environ.get("LEANDROS_COSMIC_COMP") or next(
+    cosmic_comp = os.environ.get("LEANDROS_COSMIC_COMP") or (next(
         (p for p in (os.path.join(d, f"cosmic-comp-{arch}")
                      for d in (M6_OUT_TREE, M6_OUT_SHARED,
                                os.path.expanduser("~/code/leandros-artifacts/m3-gl-stack/out")))
-         if os.path.exists(p)), "")
+         if os.path.exists(p)), "") if COSMIC_SRC else "")   # else cosmic-comp-leandros (Alpine lock) + /bin symlink
     if cosmic_comp:
         print(f"  cosmic-comp: {cosmic_comp}")
         bin_files.append(("cosmic-comp", cosmic_comp, 0o100755))
@@ -1267,6 +1269,8 @@ def main():
         # irrelevant to the role — only the account is.
         ("cosmic-greeter-login",   f"{m6_out}/cosmic-greeter-{arch}"),
     ]
+    if not COSMIC_SRC:
+        m6_session_bins = []          # cosmic-* come from the Alpine/leandros-apk lock (/bin compat symlinks below)
     for name, src in m6_session_bins:
         src = m6_pick(src)
         if os.path.exists(src):
@@ -1373,6 +1377,8 @@ def main():
         ("cosmic-applet-minimize",  f"{m6_out}/cosmic-applet-minimize-{arch}"),
         ("cosmic-applet-tiling",    f"{m6_out}/cosmic-applet-tiling-{arch}"),
     ]
+    if not COSMIC_SRC:
+        m6_applets = []
     for name, src in m6_applets:
         src = m6_pick(src)
         if os.path.exists(src):
@@ -1387,14 +1393,14 @@ def main():
     # .desktop are staged together or not at all: the panel resolves the name
     # in its config to the desktop file and spawns its Exec, so either one
     # alone is an applet that silently never appears.
-    _netapplet = m6_pick(f"{m6_out}/cosmic-applet-network-{arch}")
+    _netapplet = m6_pick(f"{m6_out}/cosmic-applet-network-{arch}") if COSMIC_SRC else ""
     if os.path.exists(_netapplet):
         bin_files.append(("cosmic-applet-network", _netapplet, 0o100755))
         m4_share_dirs.add("/usr/share/applications")
         m4_share_files.append(("/usr/share/applications", "com.system76.CosmicAppletNetwork.desktop",
                                "ports/cosmic-applet-network/com.system76.CosmicAppletNetwork.desktop"))
     else:
-        print(f"  WARNING: {_netapplet} absent, no Network applet in the panel: "
+        COSMIC_SRC and print(f"  WARNING: {_netapplet} absent, no Network applet in the panel: "
               f"./ports/cosmic-applet-network/build.sh {arch}")
 
     # cosmic-applet-bluetooth, the panel's Bluetooth applet (already named in
@@ -1404,7 +1410,7 @@ def main():
     # DT_NEEDED beyond libxkbcommon/libc, so binary, library and .desktop are
     # staged together or not at all (a binary without the library dies in the
     # loader and the panel just respawns it).
-    _btapplet = m6_pick(f"{m6_out}/cosmic-applet-bluetooth-{arch}")
+    _btapplet = m6_pick(f"{m6_out}/cosmic-applet-bluetooth-{arch}") if COSMIC_SRC else ""
     # libdbus-1.so.3 comes from the vanilla Alpine dbus-libs package (ports/alpine).
     if os.path.exists(_btapplet):
         bin_files.append(("cosmic-applet-bluetooth", _btapplet, 0o100755))
@@ -1412,21 +1418,21 @@ def main():
         m4_share_files.append(("/usr/share/applications", "com.system76.CosmicAppletBluetooth.desktop",
                                "ports/cosmic-applet-bluetooth/com.system76.CosmicAppletBluetooth.desktop"))
     else:
-        print(f"  WARNING: {_btapplet} absent, no Bluetooth applet in the panel: "
+        COSMIC_SRC and print(f"  WARNING: {_btapplet} absent, no Bluetooth applet in the panel: "
               f"./ports/cosmic-applet-bluetooth/build.sh {arch}")
 
     # cosmic-applet-power, the panel's Power menu (already named in upstream's
     # default plugins_wings): unmodified upstream, built by
     # ports/cosmic-applet-power/build.sh. Binary and .desktop are staged
     # together or not at all, like the Network applet above.
-    _pwrapplet = m6_pick(f"{m6_out}/cosmic-applet-power-{arch}")
+    _pwrapplet = m6_pick(f"{m6_out}/cosmic-applet-power-{arch}") if COSMIC_SRC else ""
     if os.path.exists(_pwrapplet):
         bin_files.append(("cosmic-applet-power", _pwrapplet, 0o100755))
         m4_share_dirs.add("/usr/share/applications")
         m4_share_files.append(("/usr/share/applications", "com.system76.CosmicAppletPower.desktop",
                                "ports/cosmic-applet-power/com.system76.CosmicAppletPower.desktop"))
     else:
-        print(f"  WARNING: {_pwrapplet} absent, no Power applet in the panel: "
+        COSMIC_SRC and print(f"  WARNING: {_pwrapplet} absent, no Power applet in the panel: "
               f"./ports/cosmic-applet-power/build.sh {arch}")
 
     # COSMIC apps for the Applications menu (ports/cosmic-apps/build.sh):
@@ -1441,7 +1447,7 @@ def main():
                          ("cosmic-screenshot", "com.system76.CosmicScreenshot"),
                          ("cosmic-monitor", "com.system76.CosmicMonitor"),
                          ("cosmic-initial-setup", "com.system76.CosmicInitialSetup")):
-        _appbin = m6_pick(f"{m6_out}/{_app}-{arch}")
+        _appbin = m6_pick(f"{m6_out}/{_app}-{arch}") if COSMIC_SRC else ""
         if os.path.exists(_appbin):
             bin_files.append((_app, _appbin, 0o100755))
             m4_share_dirs.add("/usr/share/applications")
@@ -1454,7 +1460,7 @@ def main():
             cosapps_icon_dirs.append(os.path.expanduser(
                 f"~/code/leandros-artifacts/m6-session-bins/src/{_app}/{_appres}/icons/hicolor"))
         else:
-            print(f"  WARNING: {_appbin} absent, no {_app} in the Applications menu: "
+            COSMIC_SRC and print(f"  WARNING: {_appbin} absent, no {_app} in the Applications menu: "
                   f"./ports/cosmic-apps/build.sh {arch} {_app}")
     # LeandrOS installer GUI (ports/leandros-installer): /bin binary + launcher
     # entry, or neither. Uses a stock themed icon, so no hicolor dir.
@@ -1483,7 +1489,7 @@ def main():
                      ("cosmic-applet-a11y", "CosmicAppletA11y"),
                      ("cosmic-app-list", "CosmicAppList"),
                      ("cosmic-applet-audio", "CosmicAppletAudio")):
-        _apbin = m6_pick(f"{m6_out}/{_ap}-{arch}")
+        _apbin = m6_pick(f"{m6_out}/{_ap}-{arch}") if COSMIC_SRC else ""
         if os.path.exists(_apbin):
             bin_files.append((_ap, _apbin, 0o100755))
             m4_share_dirs.add("/usr/share/applications")
@@ -1492,7 +1498,7 @@ def main():
             if _ap == "cosmic-applet-time":
                 real_time_applet = True
         else:
-            print(f"  WARNING: {_apbin} absent, no {_ap} in the panel: "
+            COSMIC_SRC and print(f"  WARNING: {_apbin} absent, no {_ap} in the panel: "
                   f"./ports/cosmic-applets-panel/build.sh {arch}")
 
     # Upstream's default plugins_wings (the compiled-in default and the
@@ -1695,7 +1701,9 @@ def main():
     # epoch-1.3.0 submodule), unmodified; the plugin.ron files come from the
     # same pinned checkout in the ../cosmic-epoch sibling.
     popl_bin = os.path.join(M6_OUT_TREE, f"pop-launcher-{arch}")
-    if not os.path.exists(popl_bin):
+    if not COSMIC_SRC:
+        popl_bin = ""                 # Alpine's pop-launcher (plugins included) is in the lock
+    elif not os.path.exists(popl_bin):
         popl_bin = os.path.join(M6_OUT_SHARED, f"pop-launcher-{arch}")
     #
     # The plugins are NOT optional. With none registered, the service answers
@@ -2116,182 +2124,183 @@ def main():
     # where. Fails loudly (SystemExit) if cosmic-icons is missing there -- a
     # silent skip is exactly the bug this replaces, and blank buttons must not go
     # undiagnosed a second time.
-    cosmic_epoch_icons = _find_cosmic_epoch()
-    _icon_seen = {}      # (theme, image_dir, fn) -> source root; first wins
-    _icon_file_count = 0
-    _icon_byte_count = 0
+    if COSMIC_SRC:
+        cosmic_epoch_icons = _find_cosmic_epoch()
+        _icon_seen = {}      # (theme, image_dir, fn) -> source root; first wins
+        _icon_file_count = 0
+        _icon_byte_count = 0
 
-    def _stage_icon_tree(src, theme, prefix=""):
-        """Walk `src`, staging every file under /usr/share/icons/<theme>/<prefix>/<relpath>."""
-        nonlocal _icon_file_count, _icon_byte_count
-        if not os.path.isdir(src):
-            return 0
-        n = 0
-        for dirpath, _dn, filenames in os.walk(src):
-            rel = os.path.relpath(dirpath, src)
-            sub = "" if rel == "." else "/" + rel
-            image_dir = f"/usr/share/icons/{theme}/{prefix}{sub}" if prefix else f"/usr/share/icons/{theme}{sub}"
+        def _stage_icon_tree(src, theme, prefix=""):
+            """Walk `src`, staging every file under /usr/share/icons/<theme>/<prefix>/<relpath>."""
+            nonlocal _icon_file_count, _icon_byte_count
+            if not os.path.isdir(src):
+                return 0
+            n = 0
+            for dirpath, _dn, filenames in os.walk(src):
+                rel = os.path.relpath(dirpath, src)
+                sub = "" if rel == "." else "/" + rel
+                image_dir = f"/usr/share/icons/{theme}/{prefix}{sub}" if prefix else f"/usr/share/icons/{theme}{sub}"
+                parts = image_dir.lstrip("/").split("/")
+                for i in range(2, len(parts) + 1):
+                    m4_share_dirs.add("/" + "/".join(parts[:i]))
+                for fn in sorted(filenames):
+                    hp = os.path.join(dirpath, fn)
+                    if not os.path.isfile(hp):
+                        continue
+                    key = (theme, image_dir, fn)
+                    if key in _icon_seen:
+                        continue
+                    _icon_seen[key] = src
+                    m4_share_files.append((image_dir, fn, hp))
+                    _icon_file_count += 1
+                    _icon_byte_count += os.path.getsize(hp)
+                    n += 1
+            return n
+
+        def _stage_icon_file(hp, theme, image_dir):
+            nonlocal _icon_file_count, _icon_byte_count
+            if not os.path.isfile(hp):
+                return 0
+            fn = os.path.basename(hp)
+            key = (theme, image_dir, fn)
+            if key in _icon_seen:
+                return 0
             parts = image_dir.lstrip("/").split("/")
             for i in range(2, len(parts) + 1):
                 m4_share_dirs.add("/" + "/".join(parts[:i]))
-            for fn in sorted(filenames):
-                hp = os.path.join(dirpath, fn)
-                if not os.path.isfile(hp):
-                    continue
-                key = (theme, image_dir, fn)
-                if key in _icon_seen:
-                    continue
-                _icon_seen[key] = src
-                m4_share_files.append((image_dir, fn, hp))
-                _icon_file_count += 1
-                _icon_byte_count += os.path.getsize(hp)
-                n += 1
-        return n
+            _icon_seen[key] = hp
+            m4_share_files.append((image_dir, fn, hp))
+            _icon_file_count += 1
+            _icon_byte_count += os.path.getsize(hp)
+            return 1
 
-    def _stage_icon_file(hp, theme, image_dir):
-        nonlocal _icon_file_count, _icon_byte_count
-        if not os.path.isfile(hp):
-            return 0
-        fn = os.path.basename(hp)
-        key = (theme, image_dir, fn)
-        if key in _icon_seen:
-            return 0
-        parts = image_dir.lstrip("/").split("/")
-        for i in range(2, len(parts) + 1):
-            m4_share_dirs.add("/" + "/".join(parts[:i]))
-        _icon_seen[key] = hp
-        m4_share_files.append((image_dir, fn, hp))
-        _icon_file_count += 1
-        _icon_byte_count += os.path.getsize(hp)
-        return 1
-
-    # Cosmic theme: cosmic-icons' own freedesktop/ and extra/ scalable trees,
-    # both merged into Cosmic/scalable/… (extra winning the handful of
-    # same-named files, matching cosmic-icons/justfile's install order).
-    _cosmic_freedesktop = os.path.join(cosmic_epoch_icons, "cosmic-icons", "freedesktop", "scalable")
-    if not os.path.isdir(_cosmic_freedesktop):
-        sys.exit(
-            f"mkfs: {os.path.join(cosmic_epoch_icons, 'cosmic-icons')} is missing "
-            f"(no freedesktop/scalable) -- the Cosmic icon theme cannot be staged "
-            f"and the greeter/panel/applet buttons that depend on it would render "
-            f"blank (this is the 2026-09-25 icons-lane bug, do not silently skip "
-            f"it again). Set LEANDROS_COSMIC_EPOCH, or check out cosmic-icons "
-            f"beside cosmic-epoch at {cosmic_epoch_icons} (a data-only subset is "
-            f"enough -- see README.subset next to it).")
-    _n = _stage_icon_tree(_cosmic_freedesktop, "Cosmic", "scalable")
-    _n += _stage_icon_tree(os.path.join(cosmic_epoch_icons, "cosmic-icons", "extra", "scalable"),
-                           "Cosmic", "scalable")
-    print(f"  Cosmic icon theme (cosmic-icons): {_n} file(s) from {cosmic_epoch_icons}")
-
-    # Cosmic's own index.theme (Inherits=Pop,hicolor -- Pop is not staged; a
-    # missing inherited theme is a spec-legal no-op for freedesktop-icons
-    # resolution, not an error). Fail loudly rather than silently shipping a
-    # theme with no index (every lookup would miss regardless of what's on disk).
-    _cosmic_index = os.path.join(cosmic_epoch_icons, "cosmic-icons", "index.theme")
-    if not os.path.isfile(_cosmic_index):
-        sys.exit(f"mkfs: {_cosmic_index} is missing -- cannot stage Cosmic/index.theme")
-    m4_share_dirs.add("/usr/share/icons/Cosmic")
-    m4_share_files.append(("/usr/share/icons/Cosmic", "index.theme", _cosmic_index))
-
-    # hicolor: every per-component app/applet icon upstream installs there
-    # directly (NOT into Cosmic -- see the comment above). Each is optional here
-    # (a missing one only re-blanks that one button, caught by the Icon=
-    # cross-check below) except the three panel-button LAUNCH TARGETS, which are
-    # load-bearing for the dock/panel and therefore fail loudly like Cosmic does.
-    _hicolor_n0 = _icon_file_count
-    _capp = os.path.join(cosmic_epoch_icons, "cosmic-applets")
-    for _name in ("cosmic-app-list", "cosmic-applet-a11y", "cosmic-applet-audio",
-                  "cosmic-applet-input-sources", "cosmic-applet-battery",
-                  "cosmic-applet-bluetooth", "cosmic-applet-minimize",
-                  "cosmic-applet-network", "cosmic-applet-notifications",
-                  "cosmic-applet-power", "cosmic-applet-status-area",
-                  "cosmic-applet-tiling", "cosmic-applet-time",
-                  "cosmic-applet-workspaces", "cosmic-panel-app-button",
-                  "cosmic-panel-launcher-button", "cosmic-panel-workspaces-button"):
-        _stage_icon_tree(os.path.join(_capp, _name, "data", "icons"), "hicolor")
-    # The three panel-button launch targets: a single flat {APPID}.svg installed
-    # by a nested data/icons/justfile (launcher, app library) or a Makefile
-    # (workspaces) straight to hicolor/scalable/apps -- load-bearing, so missing
-    # ANY of the three fails loudly (a blank dock button is otherwise silent and
-    # shaped exactly like success, per the comment above).
-    _launch_targets = (
-        (os.path.join(cosmic_epoch_icons, "cosmic-launcher", "data", "icons",
-                      "com.system76.CosmicLauncher.svg"), "com.system76.CosmicLauncher"),
-        (os.path.join(cosmic_epoch_icons, "cosmic-applibrary", "data", "icons",
-                      "com.system76.CosmicAppLibrary.svg"), "com.system76.CosmicAppLibrary"),
-        (os.path.join(cosmic_epoch_icons, "cosmic-workspaces-epoch", "data",
-                      "com.system76.CosmicWorkspaces.svg"), "com.system76.CosmicWorkspaces"),
-    )
-    for _hp, _appid in _launch_targets:
-        if not os.path.isfile(_hp):
+        # Cosmic theme: cosmic-icons' own freedesktop/ and extra/ scalable trees,
+        # both merged into Cosmic/scalable/… (extra winning the handful of
+        # same-named files, matching cosmic-icons/justfile's install order).
+        _cosmic_freedesktop = os.path.join(cosmic_epoch_icons, "cosmic-icons", "freedesktop", "scalable")
+        if not os.path.isdir(_cosmic_freedesktop):
             sys.exit(
-                f"mkfs: {_hp} is missing -- {_appid} is a panel-button LAUNCH "
-                f"TARGET (cosmic-panel-button wears the target's icon, not its "
-                f"own); without it the dock/panel button paints zero pixels and "
-                f"looks exactly like the applet never started.")
-        _stage_icon_file(_hp, "hicolor", "/usr/share/icons/hicolor/scalable/apps")
-    # cosmic-term ships pre-rendered SVGs under its own hicolor/<size>/apps/
-    # tree (not scalable) -- stage it as-is, same relative layout.
-    _stage_icon_tree(os.path.join(cosmic_epoch_icons, "cosmic-term", "res", "icons", "hicolor"),
-                     "hicolor")
-    # cosmic-settings: same pre-rendered <size>/apps layout, installed to
-    # hicolor by cosmic-settings/justfile. Its .desktop file
-    # (com.system76.CosmicSettings, staged from m6-session-data/shared) is what
-    # puts Settings in the launcher and the app library; without this icon the
-    # entry is listed with a generic placeholder. Taken from the source tree the
-    # staged binary is built from first (m6-session-bins/src), then cosmic-epoch:
-    # the desktop's cosmic-epoch is a data-only subset with no cosmic-settings.
-    for _src in (os.path.expanduser("~/code/leandros-artifacts/m6-session-bins/src/"
-                                    "cosmic-settings/resources/icons"),
-                 os.path.join(cosmic_epoch_icons, "cosmic-settings", "resources", "icons")):
-        if os.path.isdir(_src):
-            _stage_icon_tree(_src, "hicolor")
-            break
-    # icons of the apps staged by ports/cosmic-apps (see above)
-    for _d in cosapps_icon_dirs:
-        _stage_icon_tree(_d, "hicolor")
-    # cosmic-applet-time's .desktop asks for Icon=application-default-icon, a
-    # name no upstream icon theme ships (cosmic-icons has application-default).
-    # Stage the upstream application-default.svg under the requested name in
-    # hicolor so the lookup resolves instead of warning on every panel start.
-    _adi = os.path.join(cosmic_epoch_icons, "cosmic-icons", "extra", "scalable", "apps",
-                        "application-default.svg")
-    if os.path.isfile(_adi):
-        _adi_dir = "/usr/share/icons/hicolor/scalable/apps"
-        m4_share_files.append((_adi_dir, "application-default-icon.svg", _adi))
-        _icon_file_count += 1
-        _icon_byte_count += os.path.getsize(_adi)
-    print(f"  hicolor icon theme (per-component app/applet icons): "
-          f"{_icon_file_count - _hicolor_n0} file(s)")
+                f"mkfs: {os.path.join(cosmic_epoch_icons, 'cosmic-icons')} is missing "
+                f"(no freedesktop/scalable) -- the Cosmic icon theme cannot be staged "
+                f"and the greeter/panel/applet buttons that depend on it would render "
+                f"blank (this is the 2026-09-25 icons-lane bug, do not silently skip "
+                f"it again). Set LEANDROS_COSMIC_EPOCH, or check out cosmic-icons "
+                f"beside cosmic-epoch at {cosmic_epoch_icons} (a data-only subset is "
+                f"enough -- see README.subset next to it).")
+        _n = _stage_icon_tree(_cosmic_freedesktop, "Cosmic", "scalable")
+        _n += _stage_icon_tree(os.path.join(cosmic_epoch_icons, "cosmic-icons", "extra", "scalable"),
+                               "Cosmic", "scalable")
+        print(f"  Cosmic icon theme (cosmic-icons): {_n} file(s) from {cosmic_epoch_icons}")
 
-    # hicolor's own index.theme: minimal but REAL (not index-only) -- cosmic-term
-    # stages real files into fixed 16..256 apps/ dirs and the applets above into
-    # scalable/{apps,status}, and freedesktop-icons needs the matching
-    # Directories/Type/Size sections to find them, not just the directories on
-    # disk. Pop is also inherited by Cosmic but not staged; that is a spec-legal
-    # no-op, not something hicolor needs to cover.
-    m4_share_dirs.add("/usr/share/icons/hicolor")
-    _hicolor_index = (
-        b"[Icon Theme]\n"
-        b"Name=Hicolor\n"
-        b"Comment=Fallback icon theme\n"
-        b"Hidden=true\n"
-        b"Directories=16x16/apps,24x24/apps,32x32/apps,48x48/apps,64x64/apps,"
-        b"128x128/apps,256x256/apps,scalable/apps,scalable/status\n"
-        b"\n"
-        b"[16x16/apps]\nSize=16\nContext=Applications\nType=Fixed\n\n"
-        b"[24x24/apps]\nSize=24\nContext=Applications\nType=Fixed\n\n"
-        b"[32x32/apps]\nSize=32\nContext=Applications\nType=Fixed\n\n"
-        b"[48x48/apps]\nSize=48\nContext=Applications\nType=Fixed\n\n"
-        b"[64x64/apps]\nSize=64\nContext=Applications\nType=Fixed\n\n"
-        b"[128x128/apps]\nSize=128\nContext=Applications\nType=Fixed\n\n"
-        b"[256x256/apps]\nSize=256\nContext=Applications\nType=Fixed\n\n"
-        b"[scalable/apps]\nSize=48\nMinSize=8\nMaxSize=512\nContext=Applications\nType=Scalable\n\n"
-        b"[scalable/status]\nSize=48\nMinSize=8\nMaxSize=512\nContext=Status\nType=Scalable\n"
-    )
-    m4_share_files.append(("/usr/share/icons/hicolor", "index.theme", _hicolor_index))
-    print(f"  icon themes total: {_icon_file_count} file(s), "
-          f"{_icon_byte_count / 1024 / 1024:.2f} MiB, from {cosmic_epoch_icons}")
+        # Cosmic's own index.theme (Inherits=Pop,hicolor -- Pop is not staged; a
+        # missing inherited theme is a spec-legal no-op for freedesktop-icons
+        # resolution, not an error). Fail loudly rather than silently shipping a
+        # theme with no index (every lookup would miss regardless of what's on disk).
+        _cosmic_index = os.path.join(cosmic_epoch_icons, "cosmic-icons", "index.theme")
+        if not os.path.isfile(_cosmic_index):
+            sys.exit(f"mkfs: {_cosmic_index} is missing -- cannot stage Cosmic/index.theme")
+        m4_share_dirs.add("/usr/share/icons/Cosmic")
+        m4_share_files.append(("/usr/share/icons/Cosmic", "index.theme", _cosmic_index))
+
+        # hicolor: every per-component app/applet icon upstream installs there
+        # directly (NOT into Cosmic -- see the comment above). Each is optional here
+        # (a missing one only re-blanks that one button, caught by the Icon=
+        # cross-check below) except the three panel-button LAUNCH TARGETS, which are
+        # load-bearing for the dock/panel and therefore fail loudly like Cosmic does.
+        _hicolor_n0 = _icon_file_count
+        _capp = os.path.join(cosmic_epoch_icons, "cosmic-applets")
+        for _name in ("cosmic-app-list", "cosmic-applet-a11y", "cosmic-applet-audio",
+                      "cosmic-applet-input-sources", "cosmic-applet-battery",
+                      "cosmic-applet-bluetooth", "cosmic-applet-minimize",
+                      "cosmic-applet-network", "cosmic-applet-notifications",
+                      "cosmic-applet-power", "cosmic-applet-status-area",
+                      "cosmic-applet-tiling", "cosmic-applet-time",
+                      "cosmic-applet-workspaces", "cosmic-panel-app-button",
+                      "cosmic-panel-launcher-button", "cosmic-panel-workspaces-button"):
+            _stage_icon_tree(os.path.join(_capp, _name, "data", "icons"), "hicolor")
+        # The three panel-button launch targets: a single flat {APPID}.svg installed
+        # by a nested data/icons/justfile (launcher, app library) or a Makefile
+        # (workspaces) straight to hicolor/scalable/apps -- load-bearing, so missing
+        # ANY of the three fails loudly (a blank dock button is otherwise silent and
+        # shaped exactly like success, per the comment above).
+        _launch_targets = (
+            (os.path.join(cosmic_epoch_icons, "cosmic-launcher", "data", "icons",
+                          "com.system76.CosmicLauncher.svg"), "com.system76.CosmicLauncher"),
+            (os.path.join(cosmic_epoch_icons, "cosmic-applibrary", "data", "icons",
+                          "com.system76.CosmicAppLibrary.svg"), "com.system76.CosmicAppLibrary"),
+            (os.path.join(cosmic_epoch_icons, "cosmic-workspaces-epoch", "data",
+                          "com.system76.CosmicWorkspaces.svg"), "com.system76.CosmicWorkspaces"),
+        )
+        for _hp, _appid in _launch_targets:
+            if not os.path.isfile(_hp):
+                sys.exit(
+                    f"mkfs: {_hp} is missing -- {_appid} is a panel-button LAUNCH "
+                    f"TARGET (cosmic-panel-button wears the target's icon, not its "
+                    f"own); without it the dock/panel button paints zero pixels and "
+                    f"looks exactly like the applet never started.")
+            _stage_icon_file(_hp, "hicolor", "/usr/share/icons/hicolor/scalable/apps")
+        # cosmic-term ships pre-rendered SVGs under its own hicolor/<size>/apps/
+        # tree (not scalable) -- stage it as-is, same relative layout.
+        _stage_icon_tree(os.path.join(cosmic_epoch_icons, "cosmic-term", "res", "icons", "hicolor"),
+                         "hicolor")
+        # cosmic-settings: same pre-rendered <size>/apps layout, installed to
+        # hicolor by cosmic-settings/justfile. Its .desktop file
+        # (com.system76.CosmicSettings, staged from m6-session-data/shared) is what
+        # puts Settings in the launcher and the app library; without this icon the
+        # entry is listed with a generic placeholder. Taken from the source tree the
+        # staged binary is built from first (m6-session-bins/src), then cosmic-epoch:
+        # the desktop's cosmic-epoch is a data-only subset with no cosmic-settings.
+        for _src in (os.path.expanduser("~/code/leandros-artifacts/m6-session-bins/src/"
+                                        "cosmic-settings/resources/icons"),
+                     os.path.join(cosmic_epoch_icons, "cosmic-settings", "resources", "icons")):
+            if os.path.isdir(_src):
+                _stage_icon_tree(_src, "hicolor")
+                break
+        # icons of the apps staged by ports/cosmic-apps (see above)
+        for _d in cosapps_icon_dirs:
+            _stage_icon_tree(_d, "hicolor")
+        # cosmic-applet-time's .desktop asks for Icon=application-default-icon, a
+        # name no upstream icon theme ships (cosmic-icons has application-default).
+        # Stage the upstream application-default.svg under the requested name in
+        # hicolor so the lookup resolves instead of warning on every panel start.
+        _adi = os.path.join(cosmic_epoch_icons, "cosmic-icons", "extra", "scalable", "apps",
+                            "application-default.svg")
+        if os.path.isfile(_adi):
+            _adi_dir = "/usr/share/icons/hicolor/scalable/apps"
+            m4_share_files.append((_adi_dir, "application-default-icon.svg", _adi))
+            _icon_file_count += 1
+            _icon_byte_count += os.path.getsize(_adi)
+        print(f"  hicolor icon theme (per-component app/applet icons): "
+              f"{_icon_file_count - _hicolor_n0} file(s)")
+
+        # hicolor's own index.theme: minimal but REAL (not index-only) -- cosmic-term
+        # stages real files into fixed 16..256 apps/ dirs and the applets above into
+        # scalable/{apps,status}, and freedesktop-icons needs the matching
+        # Directories/Type/Size sections to find them, not just the directories on
+        # disk. Pop is also inherited by Cosmic but not staged; that is a spec-legal
+        # no-op, not something hicolor needs to cover.
+        m4_share_dirs.add("/usr/share/icons/hicolor")
+        _hicolor_index = (
+            b"[Icon Theme]\n"
+            b"Name=Hicolor\n"
+            b"Comment=Fallback icon theme\n"
+            b"Hidden=true\n"
+            b"Directories=16x16/apps,24x24/apps,32x32/apps,48x48/apps,64x64/apps,"
+            b"128x128/apps,256x256/apps,scalable/apps,scalable/status\n"
+            b"\n"
+            b"[16x16/apps]\nSize=16\nContext=Applications\nType=Fixed\n\n"
+            b"[24x24/apps]\nSize=24\nContext=Applications\nType=Fixed\n\n"
+            b"[32x32/apps]\nSize=32\nContext=Applications\nType=Fixed\n\n"
+            b"[48x48/apps]\nSize=48\nContext=Applications\nType=Fixed\n\n"
+            b"[64x64/apps]\nSize=64\nContext=Applications\nType=Fixed\n\n"
+            b"[128x128/apps]\nSize=128\nContext=Applications\nType=Fixed\n\n"
+            b"[256x256/apps]\nSize=256\nContext=Applications\nType=Fixed\n\n"
+            b"[scalable/apps]\nSize=48\nMinSize=8\nMaxSize=512\nContext=Applications\nType=Scalable\n\n"
+            b"[scalable/status]\nSize=48\nMinSize=8\nMaxSize=512\nContext=Status\nType=Scalable\n"
+        )
+        m4_share_files.append(("/usr/share/icons/hicolor", "index.theme", _hicolor_index))
+        print(f"  icon themes total: {_icon_file_count} file(s), "
+              f"{_icon_byte_count / 1024 / 1024:.2f} MiB, from {cosmic_epoch_icons}")
     # `shared` is the one session-data entry that is a TREE, and that makes
     # session_data()'s whole-entry precedence the wrong rule for it. Resolving it
     # like a file means an artifacts tree that merely EXISTS shadows the repo copy
@@ -2312,6 +2321,8 @@ def main():
                                              "..", "artifacts", "m6-session-data", "shared"))):
         if os.path.isdir(_r) and _r not in _shared_roots:
             _shared_roots.append(_r)
+    if not COSMIC_SRC:
+        _shared_roots = []                        # the .desktop files / wallpaper belong to the cosmic-* packages
     _shared_seen = {}                             # (image_dir, fn) -> root that supplied it
     for _root in _shared_roots:                   # artifacts tree first, repo second
         for dirpath, _dn, filenames in os.walk(_root):
@@ -2382,139 +2393,140 @@ def main():
     # epoch-1.3.0), reproducing exactly what upstream's own install rules place
     # under $prefix/share/cosmic — better provenance than the unversioned
     # ~/code/leandros-artifacts staging dirs the rest of the session ship uses.
-    cosmic_epoch = _find_cosmic_epoch()
+    if COSMIC_SRC:
+        cosmic_epoch = _find_cosmic_epoch()
 
-    def _stage_cosmic_default(rel, hostpath):
-        """rel is "<component>/v<N>/<key>"; register every ancestor directory."""
-        image_dir = "/usr/share/cosmic/" + os.path.dirname(rel)
-        parts = image_dir.lstrip("/").split("/")
-        for i in range(2, len(parts) + 1):     # /usr is static (ino 15)
-            m4_share_dirs.add("/" + "/".join(parts[:i]))
-        m4_share_files.append((image_dir, os.path.basename(rel), hostpath))
+        def _stage_cosmic_default(rel, hostpath):
+            """rel is "<component>/v<N>/<key>"; register every ancestor directory."""
+            image_dir = "/usr/share/cosmic/" + os.path.dirname(rel)
+            parts = image_dir.lstrip("/").split("/")
+            for i in range(2, len(parts) + 1):     # /usr is static (ino 15)
+                m4_share_dirs.add("/" + "/".join(parts[:i]))
+            m4_share_files.append((image_dir, os.path.basename(rel), hostpath))
 
-    # Recursive installs. These source trees are already laid out as
-    # <component>/v<N>/<key>, and upstream copies them wholesale
-    # (`find ... -exec install -Dm0644`), so no renaming is involved.
-    #   cosmic-panel/justfile:47-49            45 files (Panel + Dock + entries)
-    #   cosmic-applets/justfile:16,40-41        2 files (CosmicAppList)
-    #   cosmic-settings/justfile:8,36         211 files (themes + CosmicComp)
-    #   cosmic-bg/data/justfile:4-7             2 files, under its own APPID
-    for _src, _prefix in (
-        (f"{cosmic_epoch}/cosmic-panel/data/default_schema", ""),
-        (f"{cosmic_epoch}/cosmic-applets/cosmic-app-list/data/default_schema", ""),
-        (f"{cosmic_epoch}/cosmic-settings/resources/default_schema", ""),
-        (f"{cosmic_epoch}/cosmic-bg/data/v1", "com.system76.CosmicBackground/v1"),
-    ):
-        if not os.path.isdir(_src):
-            continue
-        for dirpath, _dn, filenames in os.walk(_src):
-            _sub = os.path.relpath(dirpath, _src)
-            if _sub == ".":
-                _base = _prefix
-            elif _prefix:
-                _base = _prefix + "/" + _sub
-            else:
-                _base = _sub
-            for fn in sorted(filenames):
-                hp = os.path.join(dirpath, fn)
-                if os.path.isfile(hp) and _base:
-                    _stage_cosmic_default(f"{_base}/{fn}", hp)
-
-    # cosmic-panel's CosmicPanelConfig has two fields the epoch-1.3.0
-    # default_schema does not ship (panel_config.rs:461,464). A missing key
-    # makes CosmicPanelContainerConfig::load() fail, and main.rs then calls
-    # write_entries(), which rewrites every panel key of both entries into
-    # ~/.config/cosmic before the panel even connects to Wayland: 9-14 s on
-    # x86_64 KVM virgl (lane panellate), so the Panel/Dock layer surfaces
-    # mapped after the first terminal and stole its keyboard focus. Ship the
-    # code defaults (panel_config.rs:521-522) for any entry lacking them.
-    import tempfile as _tf
-    _gen = _tf.mkdtemp(prefix="cosmic-panel-defaults-")
-    for _entry in ("Panel", "Dock"):
-        _sd = f"{cosmic_epoch}/cosmic-panel/data/default_schema/com.system76.CosmicPanel.{_entry}/v1"
-        if not os.path.isdir(_sd):
-            continue
-        for _key, _val in (("padding_overlap", "0.5"), ("keep_style_on_maximize", "false")):
-            if os.path.exists(f"{_sd}/{_key}"):
+        # Recursive installs. These source trees are already laid out as
+        # <component>/v<N>/<key>, and upstream copies them wholesale
+        # (`find ... -exec install -Dm0644`), so no renaming is involved.
+        #   cosmic-panel/justfile:47-49            45 files (Panel + Dock + entries)
+        #   cosmic-applets/justfile:16,40-41        2 files (CosmicAppList)
+        #   cosmic-settings/justfile:8,36         211 files (themes + CosmicComp)
+        #   cosmic-bg/data/justfile:4-7             2 files, under its own APPID
+        for _src, _prefix in (
+            (f"{cosmic_epoch}/cosmic-panel/data/default_schema", ""),
+            (f"{cosmic_epoch}/cosmic-applets/cosmic-app-list/data/default_schema", ""),
+            (f"{cosmic_epoch}/cosmic-settings/resources/default_schema", ""),
+            (f"{cosmic_epoch}/cosmic-bg/data/v1", "com.system76.CosmicBackground/v1"),
+        ):
+            if not os.path.isdir(_src):
                 continue
-            _hp = os.path.join(_gen, f"{_entry}-{_key}")
-            with open(_hp, "w") as _f:
-                _f.write(_val)
-            _stage_cosmic_default(f"com.system76.CosmicPanel.{_entry}/v1/{_key}", _hp)
+            for dirpath, _dn, filenames in os.walk(_src):
+                _sub = os.path.relpath(dirpath, _src)
+                if _sub == ".":
+                    _base = _prefix
+                elif _prefix:
+                    _base = _prefix + "/" + _sub
+                else:
+                    _base = _sub
+                for fn in sorted(filenames):
+                    hp = os.path.join(dirpath, fn)
+                    if os.path.isfile(hp) and _base:
+                        _stage_cosmic_default(f"{_base}/{fn}", hp)
 
-    # The three files upstream installs one at a time, each RENAMED: the ".ron"
-    # suffix is stripped, and keybindings.ron additionally becomes "defaults".
-    #   cosmic-comp/Makefile:26-27,55-57
-    #   cosmic-settings-daemon/Makefile:22,36
-    for _src, _rel in (
-        (f"{cosmic_epoch}/cosmic-comp/data/keybindings.ron",
-         "com.system76.CosmicSettings.Shortcuts/v1/defaults"),
-        (f"{cosmic_epoch}/cosmic-settings-daemon/data/system_actions.ron",
-         "com.system76.CosmicSettings.Shortcuts/v1/system_actions"),
-        (f"{cosmic_epoch}/cosmic-comp/data/tiling-exceptions.ron",
-         "com.system76.CosmicSettings.WindowRules/v1/tiling_exception_defaults"),
-    ):
-        if os.path.isfile(_src):
-            _stage_cosmic_default(_rel, _src)
+        # cosmic-panel's CosmicPanelConfig has two fields the epoch-1.3.0
+        # default_schema does not ship (panel_config.rs:461,464). A missing key
+        # makes CosmicPanelContainerConfig::load() fail, and main.rs then calls
+        # write_entries(), which rewrites every panel key of both entries into
+        # ~/.config/cosmic before the panel even connects to Wayland: 9-14 s on
+        # x86_64 KVM virgl (lane panellate), so the Panel/Dock layer surfaces
+        # mapped after the first terminal and stole its keyboard focus. Ship the
+        # code defaults (panel_config.rs:521-522) for any entry lacking them.
+        import tempfile as _tf
+        _gen = _tf.mkdtemp(prefix="cosmic-panel-defaults-")
+        for _entry in ("Panel", "Dock"):
+            _sd = f"{cosmic_epoch}/cosmic-panel/data/default_schema/com.system76.CosmicPanel.{_entry}/v1"
+            if not os.path.isdir(_sd):
+                continue
+            for _key, _val in (("padding_overlap", "0.5"), ("keep_style_on_maximize", "false")):
+                if os.path.exists(f"{_sd}/{_key}"):
+                    continue
+                _hp = os.path.join(_gen, f"{_entry}-{_key}")
+                with open(_hp, "w") as _f:
+                    _f.write(_val)
+                _stage_cosmic_default(f"com.system76.CosmicPanel.{_entry}/v1/{_key}", _hp)
 
-    # LOUD, not silent. Every lookup above is gated on isdir/isfile, so a host
-    # without the cosmic-epoch checkout used to produce an image with NO
-    # /usr/share/cosmic at all -- and therefore a desktop with an empty
-    # keybinding table (Super+T, Super, Super+F9 all silently dead) and
-    # `NoConfigDirectory` in every shortcuts lookup. That is exactly what both
-    # Linux hosts shipped until 2026-09-24: the path was hardcoded to
-    # ~/code/cosmic-epoch, which exists only on the Mac. The keybinding table
-    # is not optional, so refuse to build without it.
-    _staged = {os.path.join(d, f) for d, f, _h in m4_share_files}
-    _required = (
-        "/usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1/defaults",
-        "/usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1/system_actions",
-    )
-    _missing = [r for r in _required if r not in _staged]
-    if _missing:
-        raise SystemExit(
-            "ERROR: COSMIC system defaults not staged -- the desktop would have "
-            "no keybindings.\n  missing: " + ", ".join(_missing) +
-            f"\n  cosmic-epoch looked up at: {cosmic_epoch}"
-            "\n  Check out ../cosmic-epoch (epoch-1.3.0) next to the repo, or set "
-            "LEANDROS_COSMIC_EPOCH=<path>.")
-    print(f"  COSMIC system defaults: {sum(1 for d, _f, _h in m4_share_files if d.startswith('/usr/share/cosmic/'))} "
-          f"file(s) from {cosmic_epoch}")
+        # The three files upstream installs one at a time, each RENAMED: the ".ron"
+        # suffix is stripped, and keybindings.ron additionally becomes "defaults".
+        #   cosmic-comp/Makefile:26-27,55-57
+        #   cosmic-settings-daemon/Makefile:22,36
+        for _src, _rel in (
+            (f"{cosmic_epoch}/cosmic-comp/data/keybindings.ron",
+             "com.system76.CosmicSettings.Shortcuts/v1/defaults"),
+            (f"{cosmic_epoch}/cosmic-settings-daemon/data/system_actions.ron",
+             "com.system76.CosmicSettings.Shortcuts/v1/system_actions"),
+            (f"{cosmic_epoch}/cosmic-comp/data/tiling-exceptions.ron",
+             "com.system76.CosmicSettings.WindowRules/v1/tiling_exception_defaults"),
+        ):
+            if os.path.isfile(_src):
+                _stage_cosmic_default(_rel, _src)
 
-    # v2 theme schema is missing `list_button`, and that ONE absent file makes the
-    # whole system theme fail to load in EVERY libcosmic process.
-    #
-    # libcosmic (the applets' pin, 511384f) declares cosmic-theme's `Theme` as
-    # `#[version = 2]` and its struct still carries a `list_button` field, so
-    # cosmic-config reads `com.system76.CosmicTheme.<Dark|Light>/v2/list_button`.
-    # Upstream's epoch-1.3.0 schema ships 30 keys in v1 (list_button among them)
-    # and 37 in v2 (list_button NOT among them -- v2 adds alpha_map, frosted*,
-    # transparent*, and drops list_button/is_frosted). The read therefore returns
-    # ENOENT and `Theme::get_entry` fails the whole entry, which every libcosmic
-    # app reports once per start as
-    #     ERROR cosmic::theme: error loading system dark theme
-    #     error=GetKey("list_button", Os { code: 2, kind: NotFound, ... })
-    # It is a version skew between the applets' libcosmic pin and the epoch-1.3.0
-    # data, not a staging mistake -- the file is correctly absent upstream.
-    #
-    # Fix on our side (packaging only, no COSMIC source change): carry v1's value
-    # forward into v2. Verified on aarch64 -- the `list_button` error goes 1 -> 0
-    # per libcosmic process and `error loading system dark theme` disappears
-    # entirely from a full session log.
-    #
-    # SCOPE, stated because it is easy to over-read: this fixes the THEME LOAD.
-    # It was tested against the blank Dock applet icons and did NOT fix them --
-    # the Dock is still empty with the theme loading cleanly, so that is a
-    # separate defect and this comment is not evidence about it.
-    for _theme in ("com.system76.CosmicTheme.Dark", "com.system76.CosmicTheme.Light"):
-        _v1 = f"{cosmic_epoch}/cosmic-settings/resources/default_schema/{_theme}/v1/list_button"
-        _v2_dir = f"{cosmic_epoch}/cosmic-settings/resources/default_schema/{_theme}/v2"
-        if os.path.isfile(_v1) and os.path.isdir(_v2_dir):
-            if os.path.exists(os.path.join(_v2_dir, "list_button")):
-                print(f"  NOTE: {_theme}/v2/list_button now exists upstream; "
-                      f"the compatibility copy in mkfs is redundant and can go")
-            else:
-                _stage_cosmic_default(f"{_theme}/v2/list_button", _v1)
+        # LOUD, not silent. Every lookup above is gated on isdir/isfile, so a host
+        # without the cosmic-epoch checkout used to produce an image with NO
+        # /usr/share/cosmic at all -- and therefore a desktop with an empty
+        # keybinding table (Super+T, Super, Super+F9 all silently dead) and
+        # `NoConfigDirectory` in every shortcuts lookup. That is exactly what both
+        # Linux hosts shipped until 2026-09-24: the path was hardcoded to
+        # ~/code/cosmic-epoch, which exists only on the Mac. The keybinding table
+        # is not optional, so refuse to build without it.
+        _staged = {os.path.join(d, f) for d, f, _h in m4_share_files}
+        _required = (
+            "/usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1/defaults",
+            "/usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1/system_actions",
+        )
+        _missing = [r for r in _required if r not in _staged]
+        if _missing:
+            raise SystemExit(
+                "ERROR: COSMIC system defaults not staged -- the desktop would have "
+                "no keybindings.\n  missing: " + ", ".join(_missing) +
+                f"\n  cosmic-epoch looked up at: {cosmic_epoch}"
+                "\n  Check out ../cosmic-epoch (epoch-1.3.0) next to the repo, or set "
+                "LEANDROS_COSMIC_EPOCH=<path>.")
+        print(f"  COSMIC system defaults: {sum(1 for d, _f, _h in m4_share_files if d.startswith('/usr/share/cosmic/'))} "
+              f"file(s) from {cosmic_epoch}")
+
+        # v2 theme schema is missing `list_button`, and that ONE absent file makes the
+        # whole system theme fail to load in EVERY libcosmic process.
+        #
+        # libcosmic (the applets' pin, 511384f) declares cosmic-theme's `Theme` as
+        # `#[version = 2]` and its struct still carries a `list_button` field, so
+        # cosmic-config reads `com.system76.CosmicTheme.<Dark|Light>/v2/list_button`.
+        # Upstream's epoch-1.3.0 schema ships 30 keys in v1 (list_button among them)
+        # and 37 in v2 (list_button NOT among them -- v2 adds alpha_map, frosted*,
+        # transparent*, and drops list_button/is_frosted). The read therefore returns
+        # ENOENT and `Theme::get_entry` fails the whole entry, which every libcosmic
+        # app reports once per start as
+        #     ERROR cosmic::theme: error loading system dark theme
+        #     error=GetKey("list_button", Os { code: 2, kind: NotFound, ... })
+        # It is a version skew between the applets' libcosmic pin and the epoch-1.3.0
+        # data, not a staging mistake -- the file is correctly absent upstream.
+        #
+        # Fix on our side (packaging only, no COSMIC source change): carry v1's value
+        # forward into v2. Verified on aarch64 -- the `list_button` error goes 1 -> 0
+        # per libcosmic process and `error loading system dark theme` disappears
+        # entirely from a full session log.
+        #
+        # SCOPE, stated because it is easy to over-read: this fixes the THEME LOAD.
+        # It was tested against the blank Dock applet icons and did NOT fix them --
+        # the Dock is still empty with the theme loading cleanly, so that is a
+        # separate defect and this comment is not evidence about it.
+        for _theme in ("com.system76.CosmicTheme.Dark", "com.system76.CosmicTheme.Light"):
+            _v1 = f"{cosmic_epoch}/cosmic-settings/resources/default_schema/{_theme}/v1/list_button"
+            _v2_dir = f"{cosmic_epoch}/cosmic-settings/resources/default_schema/{_theme}/v2"
+            if os.path.isfile(_v1) and os.path.isdir(_v2_dir):
+                if os.path.exists(os.path.join(_v2_dir, "list_button")):
+                    print(f"  NOTE: {_theme}/v2/list_button now exists upstream; "
+                          f"the compatibility copy in mkfs is redundant and can go")
+                else:
+                    _stage_cosmic_default(f"{_theme}/v2/list_button", _v1)
 
     # ── Firefox (optional, ports/firefox) ────────────────────────────────────
     # Alpine 3.24's prebuilt Firefox + its GTK3 closure + fonts, staged by
@@ -2762,7 +2774,35 @@ def main():
     # entry whose image path a package owns is dropped.
     # shadow-subids ships empty /etc/subuid|subgid; ours (etc_files) carry the rootless ranges
     _ap_entries = [e for e in _ap_entries if e["path"] not in ("/etc/subuid", "/etc/subgid")]
+    if not COSMIC_SRC:
+        # COSMIC glue that stays ours over the packages' copies: the session entry (greetd runs start-cosmic-leandros), the
+        # portal frontend's activation wrapper + service file (starts the cosmic backend first, ports/portal/data).
+        _glue = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "portal", "data")
+        _ours_win = {"/usr/share/wayland-sessions/cosmic.desktop",
+                     "/usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service",
+                     "/usr/share/xdg-desktop-portal/portals.conf",
+                     "/usr/libexec/xdg-desktop-portal-launch"}
+        _ap_entries = [e for e in _ap_entries if e["path"] not in _ours_win]
+        m4_share_dirs.update(("/usr/share/dbus-1", "/usr/share/dbus-1/services", "/usr/share/xdg-desktop-portal"))
+        m4_share_files.append(("/usr/share/dbus-1/services", "org.freedesktop.portal.Desktop.service",
+                               os.path.join(_glue, "org.freedesktop.portal.Desktop.service")))
+        m4_share_files.append(("/usr/share/xdg-desktop-portal", "portals.conf", os.path.join(_glue, "portals.conf")))
+        m5_exec_files.append(("/usr/libexec", "xdg-desktop-portal-launch", os.path.join(_glue, "xdg-desktop-portal-launch")))
     _ap_owned = {e["path"]: e for e in _ap_entries if e["kind"] != "dir"}
+    if not COSMIC_SRC:
+        # /bin compat names: cosmic-session, greeter-launch and the panel spawn by bare name or /bin path, and the console
+        # PATH is /bin alone. Symlinks, unowned by the apk db (cf. git above).
+        _have = {t[0] for t in bin_files}
+        _cos = sorted(os.path.basename(pth) for pth in _ap_owned
+                      if pth.startswith("/usr/bin/") and pth.count("/") == 3
+                      and (pth[9:].startswith("cosmic-") or pth[9:] == "pop-launcher"))
+        for _n in _cos:
+            if _n not in _have:
+                bin_files.append((_n, f"/usr/bin/{_n}".encode(), S_IFLNK | 0o777))
+        if "/usr/libexec/cosmic-greeter-login" not in _ap_owned or "/usr/bin/cosmic-comp" not in _ap_owned:
+            sys.exit("mkfs: cosmic-greeter-leandros / cosmic-comp-leandros missing from the Alpine set (cosmic-leandros in ports/alpine/world)")
+        bin_files.append(("cosmic-greeter-login", b"/usr/libexec/cosmic-greeter-login", S_IFLNK | 0o777))
+        print(f"cosmic: {len(_cos)} /bin compat symlinks to the packaged binaries")
     # Real PAM needs the helper and the module in the image; a missing or non-setuid
     # unix_chkpwd would only show up later as "cannot retrieve authentication info".
     _chk = _ap_owned.get("/usr/sbin/unix_chkpwd")

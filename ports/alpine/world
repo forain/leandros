@@ -67,3 +67,10 @@ zstd-libs
 
 # Service supervision (lane svc): init starts runsvdir over /etc/service; scripts/leandros-svc in the image holds the service tree.
 runit
+
+# COSMIC desktop (cosmicapk): meta package from forain/leandros-apk pinning the whole cosmic set at the exact Alpine version
+# (vanilla community apks plus the -leandros rebuilds of comp/idle/greeter/notifications/osd/files/store and the portal).
+# scripts/alpine-lock.py match enforces the set stays consistent.
+cosmic-leandros
+# Desktop portal frontend with the Camera/PipeWire loop-leave fix; provides Alpine's xdg-desktop-portal at the same version.
+xdg-desktop-portal-leandros
