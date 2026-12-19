@@ -87,6 +87,15 @@ pub const KNN_TMPFILE: u32 = 8;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct KNewNode { pub kind: u32, pub _pad: u32, pub rdev: u64, pub target: *const u8, pub tlen: usize }
+/// Opaque fill token of `kapi_serve_fill_begin`: read BEFORE the request whose reply `kapi_serve_seed_fill(_v)` caches. The
+/// module must not interpret the words (`sbid` names the mount generation, `seq`/`ep` are the kernel's guard counters).
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub struct KFillTok { pub size: u32, pub _pad: u32, pub sbid: u64, pub seq: u64, pub ep: u64, pub _rsvd: [u64; 2] }
+/// One entry of a `kapi_serve_seed_fill_v` batch.
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct KSeedEnt { pub size: u32, pub _pad: u32, pub name: *const u8, pub nlen: usize, pub ent: *const Entry }
+/// `kapi_serve_inval_inode2` flag: the caller already dropped the filesystem's own cache; do not call its `invalidate` slot back.
+pub const KINV_NOCB: u32 = 1;
 
 /// Append-only byte sink owned by the kernel (readlink target, xattr value, xattr names). Returns 0.
 #[repr(C)]
@@ -538,6 +547,16 @@ pub mod sys_fsk {
         pub fn kapi_serve_inval_entry(sb: usize, parent: u64, name: *const u8, nlen: usize) -> i32;
         pub fn kapi_serve_inval_inode(sb: usize, ino: u64, off: u64, len: u64) -> i32;
         pub fn kapi_serve_drop_inode(sb: usize, ino: u64) -> i32;
+        /// `kapi_serve_inval_inode` with `flags` (`KINV_NOCB`: do not enter the module's `invalidate` slot).
+        pub fn kapi_serve_inval_inode2(sb: usize, ino: u64, off: u64, len: u64, flags: u32) -> i32;
+        /// Fill token (`KFillTok`, `size` set by the caller) for a read-only reply that `kapi_serve_seed_fill(_v)` will cache.
+        /// -19 when the mount is gone or not attached yet, -22 bad size.
+        pub fn kapi_serve_fill_begin(sb: usize, tok: *mut KFillTok) -> i32;
+        /// Cache a read-only reply's entry as a fill: 0 cached or dropped by the guards, 1 token refused (another mount
+        /// generation), -19 mount gone, -22 bad arguments. Never replaces a live entry; dropped if any invalidation ran since the token.
+        pub fn kapi_serve_seed_fill(sb: usize, dir: u64, name: *const u8, nlen: usize, ent: *const Entry, tok: *const KFillTok) -> i32;
+        /// `kapi_serve_seed_fill` for `n` entries of one directory with one mount lookup; same return codes.
+        pub fn kapi_serve_seed_fill_v(sb: usize, dir: u64, ents: *const KSeedEnt, n: usize, tok: *const KFillTok) -> i32;
         pub fn kapi_serve_seed(sb: usize, dir: u64, name: *const u8, nlen: usize, ent: *const Entry) -> i32;
         /// (sb, ino, seed or null, attr out, gen out) -> 0 or -errno.
         pub fn kapi_serve_iview(sb: usize, ino: u64, seed: *const Entry, attr: *mut Attr, gen: *mut u32) -> i32;
