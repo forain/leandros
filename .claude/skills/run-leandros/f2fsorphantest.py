@@ -265,7 +265,7 @@ def main(argv):
         if "SYNCED" in r or "FAIL" in r:
             break
     check("rsv: reserve + fsync", "SYNCED" in r, r.strip()[-200:])
-    run("kill $(pidof f2fstest) 2>/dev/null; sleep 1", 20)
+    run("for d in /proc/[0-9]*; do read c < $d/comm; [ \"$c\" = f2fstest ] && kill ${d#/proc/}; done 2>/dev/null; sleep 1", 20)
     r = run("umount /mnt/op && echo UMOUNT_OK", 120)
     check("rsv: umount", "UMOUNT_OK" in r)
     check("rsv: mount -o ro", "MOUNT_OK" in mount("-o ro "))
