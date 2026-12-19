@@ -1903,7 +1903,7 @@ def main(argv):
     if "i915multi" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=3"
     if "i915hotplug" in suites and cmdline is None:
-        cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=4"
+        cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=4 nvrm.desktop=0"
     if "i915fence" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.fake_lat_us=2000"
     if ("vdec" in suites or "v4l2comp" in suites or "regress" in suites) and "vdec.test" not in (cmdline or ""):

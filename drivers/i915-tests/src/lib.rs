@@ -4,6 +4,12 @@
 
 extern crate alloc;
 
+#[path = "../../src/kms_hpd.rs"]
+pub mod kms_hpd;
+
+#[cfg(test)]
+mod hpd_tests;
+
 #[path = "../../src/i915/hw.rs"]
 pub mod hw;
 
@@ -49,6 +55,9 @@ pub mod dp_train;
 #[path = "../../src/i915/dp.rs"]
 pub mod dp;
 
+#[path = "../../src/i915/dp_irq.rs"]
+pub mod dp_irq;
+
 #[path = "../../src/i915/dpll.rs"]
 pub mod dpll;
 
@@ -69,6 +78,10 @@ mod extpipe_tests;
 
 #[cfg(test)]
 mod dp_tests;
+#[cfg(test)]
+mod hpdpipe_tests;
+#[cfg(test)]
+mod dp_irq_tests;
 
 #[cfg(test)]
 mod g3_tests {

@@ -434,7 +434,10 @@ COMP_RUST_LOG = ("info,cosmic_comp::input=trace,cosmic_comp::shell::focus=trace,
 
 
 def install_wraps():
-    for name, extra in (("cosmic-comp", f"export RUST_LOG='{COMP_RUST_LOG}' WAYLAND_DEBUG=server"),
+    comp_extra = f"export RUST_LOG='{COMP_RUST_LOG}' WAYLAND_DEBUG=server"
+    if os.environ.get("FFS_UDEV_TRACE"):   # libudev shim trace of the compositor (hpdudevtest)
+        comp_extra += " LEANDROS_INPUT_TRACE=1"
+    for name, extra in (("cosmic-comp", comp_extra),
                         ("cosmic-term", "export WAYLAND_DEBUG=1")):
         src = f"{OUT}/wrap-{name}"
         open(src, "w").write("#!/bin/sh\n"

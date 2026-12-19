@@ -52,6 +52,7 @@ type size_t = usize;
 
 const O_RDONLY: c_int = 0o0;
 const O_RDWR: c_int = 0o2;
+const O_WRONLY: c_int = 1;
 const O_CREAT: c_int = 0o100;
 const LOCK_EX: c_int = 2;
 
@@ -2762,6 +2763,73 @@ unsafe fn hotplug_sim() -> i32 {
     let ok = o.go(fd, MS) == 0;
     if !report(b"HP_ALL_OFF", ok && hs_proc_has(b"B off C off") && hs_proc_has(b"PW2 0 ")) { failures += 1; }
 
+    // lane hpdpipe: a compositor that dies (last close) with a lit pipe whose sink was unplugged:
+    // the kernel turns the orphan pipes off (Linux lastclose -> fbdev restore).
+    hp_drain(hp);
+    let plugged = fake(1, 1); // already plugged by the previous case: no uevent to wait for
+    let plugged2 = fake(2, 1) && hp_wait(hp);
+    // The main open holds master; give it up so the second open (the "compositor") gets the implicit grant.
+    ioctl(fd, 0x641F as c_ulong, 0);
+    let fd2 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    let blob2 = mc_blob(fd2, 74250, 1280, 720);
+    let (_ha, fa) = dumb_fb(fd2, 1280, 720);
+    let (_hb, fb2) = dumb_fb(fd2, 1280, 720);
+    let mut a2 = Ab::new();
+    a2.light(0x101, 2, blob2).plane(32, 2, fa, 1280, 720).light(0x102, 3, blob2).plane(34, 3, fb2, 1280, 720);
+    let lit = fd2 >= 0 && blob2 != 0 && a2.go(fd2, MS | FL) == 0 && hs_proc_has(b"B DDI1/DPLL") && hs_proc_has(b"C DDI2/DPLL");
+    mc_events(fd2, 2);
+    hp_drain(hp);
+    let un = fake(1, 0) && hp_wait(hp);
+    hp_drain(hp);
+    let un2 = fake(2, 0) && hp_wait(hp);
+    let still = hs_proc_has(b"B DDI1/DPLL") && hs_proc_has(b"C DDI2/DPLL"); // no auto-disable on unplug while the master lives
+    close(fd2);
+    usleep(200_000);
+    if !report(b"HP_LASTCLOSE_FREES_ORPHANS", plugged && plugged2 && lit && un && un2 && still && hs_proc_has(b"B off C off") && hs_proc_has(b"PW2 0 ")) { failures += 1; }
+
+    // lane hpdpipe: suspend with a lit external pipe: off for the sleep, restored on resume (same sink).
+    hp_drain(hp);
+    let plugged = fake(1, 1);
+    usleep(300_000);
+    let fd3 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    let blob3 = mc_blob(fd3, 74250, 1280, 720);
+    let (_hc, fc) = dumb_fb(fd3, 1280, 720);
+    let mut a3 = Ab::new();
+    a3.light(0x101, 2, blob3).plane(32, 2, fc, 1280, 720);
+    let lit = fd3 >= 0 && blob3 != 0 && a3.go(fd3, MS | FL) == 0 && hs_proc_has(b"B DDI1/DPLL");
+    mc_events(fd3, 1);
+    let pt = open(b"/sys/power/pm_test\0".as_ptr(), O_WRONLY);
+    if pt >= 0 { write(pt, b"devices".as_ptr() as *const c_void, 7); close(pt); }
+    let st = open(b"/sys/power/state\0".as_ptr(), O_WRONLY);
+    let slept = st >= 0 && write(st, b"freeze".as_ptr() as *const c_void, 6) == 6;
+    if st >= 0 { close(st); }
+    usleep(300_000);
+    let back = hs_proc_has(b"B DDI1/DPLL") && hs_proc_has(b"C off");
+    if !report(b"HP_SUSPEND_RESTORES_PIPE", plugged && lit && slept && back) { failures += 1; }
+    let mut o3 = Ab::new();
+    o3.off(0x101, 2).plane(32, 2, 0, 0, 0);
+    o3.go(fd3, MS);
+    close(fd3);
+    hp_drain(hp);
+    fake(1, 0);
+
+    // lane hpddp: a DP-to-HDMI dongle keeps HPD high and only reports the monitor behind it with
+    // a short pulse (SINK_COUNT 1 -> 0 -> 1): each change is a full detect + uevent, and a branch
+    // device with no sink reads disconnected.
+    hp_drain(hp);
+    let plug = fake(2, 1) && hp_wait(hp);
+    let up = hs_conn(fd, 0x102).0 == 1;
+    hp_drain(hp);
+    let gone = fake(2, 3) && hp_wait(hp);
+    let gone_ok = hs_conn(fd, 0x102).0 == 2;
+    hp_drain(hp);
+    let back = fake(2, 3) && hp_wait(hp);
+    let back_ok = hs_conn(fd, 0x102).0 == 1;
+    if !report(b"HP_DONGLE_SINK_COUNT", plug && up && gone && gone_ok && back && back_ok) { failures += 1; }
+    hp_drain(hp);
+    let ok = fake(2, 0) && hp_wait(hp);
+    if !report(b"HP_DONGLE_UNPLUG", ok && hs_conn(fd, 0x102).0 == 2) { failures += 1; }
+
     print_dec(b"drmsmoke: failed=", failures as u64);
     puts(b"--- drmsmoke done ---\n\0".as_ptr());
     failures
@@ -3340,6 +3408,27 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--hotplug-sim") {
         return hotplug_sim();
+    }
+
+    if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--fire") {
+        // `--fire`: queue one DRM `change` uevent with the root test ioctl 0x100B (no wait, no
+        // connector listing); the compositor under test reacts, this only fires it (hpdudevtest).
+        let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+        let ok = fd >= 0 && ioctl(fd, 0x100B as c_ulong, 0usize) == 0;
+        report(b"FIRE_HPD", ok);
+        return if ok { 0 } else { 1 };
+    }
+
+    if argc > 3 && arg_is(*argv.add(1) as *const u8, b"--hpd") {
+        // `--hpd DDI EV` (single digits): the root ioctl 0x100B with `ddi | ev << 8`. On real
+        // hardware ev 5 = force the HPD line off, 6 = force on, 7 = release, 8 = inject a pulse
+        // (laptop hotplug loop, lane hpdlaptop).
+        let d = *(*argv.add(2) as *const u8) as usize - b'0' as usize;
+        let e = *(*argv.add(3) as *const u8) as usize - b'0' as usize;
+        let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+        let ok = fd >= 0 && ioctl(fd, 0x100B as c_ulong, d | e << 8) == 0;
+        report(b"HPD_FORCE", ok);
+        return if ok { 0 } else { 1 };
     }
 
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--hotplug") {

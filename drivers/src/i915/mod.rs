@@ -77,6 +77,7 @@ pub mod sim;
 pub mod sim_sink;
 pub mod dp_train;
 pub mod dp;
+pub mod dp_irq;
 pub mod dpll;
 pub mod hdmi;
 pub mod edid;
@@ -288,10 +289,18 @@ pub fn kexec_quiesce() -> alloc::vec::Vec<String> {
 /// engines need nothing for a freeze cycle (no power loss); S3 needs the GT
 /// re-initialised and the modeset restored.
 pub fn pm_suspend() -> Result<String, String> {
-    let x = pipeb::disable_all_real("suspend");
+    let x = pipeb::pm_suspend_pipes();
     kms::pm_plane_off().map(|s| match x { Some(x) => alloc::format!("{}; {}", x, s), None => s })
 }
-pub fn pm_resume() -> Result<String, String> { kms::pm_plane_on() }
+pub fn pm_resume() -> Result<String, String> {
+    let s = kms::pm_plane_on();
+    outputs::resume();
+    let s = s?;
+    Ok(match pipeb::pm_resume_pipes() { Some(x) => alloc::format!("{}; {}", s, x), None => s })
+}
+
+/// Last close of the DRM node by the extra-pipe owner: lit extra pipes with no sink left go off.
+pub fn lastclose() { if let Some(l) = pipeb::sweep_dead_pipes("lastclose") { ilog!("{}", l); } }
 
 /// Run the probe and, when asked, the engine bring-up. Called once from
 /// kernel init (task context, before userspace), after `nvidia_probe::set_cmdline`.

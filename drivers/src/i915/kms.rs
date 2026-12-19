@@ -218,7 +218,10 @@ fn a_geom(m: &Mmio) -> Option<(u32, u32, u32)> {
 pub(super) fn a_width() -> u32 {
     let m = mmio();
     if m.va == 0 || FAKE.load(Ordering::Relaxed) { return 0; }
-    a_geom(&m).map_or(0, |g| g.0)
+    // Read at plan time. PIPESRC follows a fastset first, the plane size later: take the wider of the two
+    // so a late plug never plans the DDB split for the stale 1024 wide GOP surface.
+    let src = (m.r(reg::PIPESRC_A) >> 16 & 0x1FFF) + 1;
+    a_geom(&m).map_or(0, |g| g.0.max(src))
 }
 
 /// Watermarks of plane 1A against `blocks` DDB blocks (None: level 0 does

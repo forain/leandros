@@ -141,6 +141,7 @@ fn pipes_apply(cfg: &KmsPipeCfg) -> Result<(), DriverError> {
     APPLIES.fetch_add(1, Ordering::Relaxed);
     if let Some(r) = super::pipeb::sim_apply(cfg) { r?; }
     if let Some(r) = super::pipeb::real_apply(cfg) { r?; }
+    super::pipeb::note_applied(cfg);
     // Disables first, then enables, as the real sequencer does.
     if cfg[0].is_none() && mode::<0>().is_some() { disable::<0>(); }
     if cfg[1].is_none() && mode::<1>().is_some() { disable::<1>(); }
