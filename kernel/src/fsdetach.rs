@@ -65,7 +65,7 @@ impl fscore::detach::Detached for F2fsDetached {
         } else {
             // Teardown refused (an alias or nested mount appeared): never drop the entry, the device fence and the
             // checkpoint still belong to it. Re-register so a later reap retries.
-            crate::println!("[FSDETACH] f2fs finalize of {} failed; keeping the detached entry", self.key);
+            crate::serial_print_str("[FSDETACH] f2fs finalize failed; keeping the detached entry: "); crate::serial_print_str(self.key); crate::serial_print_str("\n");
             fscore::detach::register(Arc::new(F2fsDetached { port: self.port, key: self.key, range: self.range }));
         }
     }
