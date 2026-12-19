@@ -297,6 +297,9 @@ kfs_ops! {
     drop_block_caches_counted: fn(usize, *mut u64, *mut u64);
     /// (sb, nr_pages, reason) -> pages written or -errno. Empty: the generic flusher calls `sync_fs(false)`.
     writeback: fn(usize, u64, u32) -> i64;
+    // (lane fusemsync, after ABI v6)
+    /// (sb, ino) -> (): `FileOps::flush_pages` (msync(MS_ASYNC) starts write-back; no error, no handle sample consumed).
+    flush_pages: fn(usize, u64);
 }
 
 /// `gate` access kinds.

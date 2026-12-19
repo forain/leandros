@@ -184,8 +184,10 @@ impl FuseFs {
     pub(super) fn flush_inode(&self, ino: Ino, fh: Option<Fh>) -> R<()> {
         let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) else { return Ok(()) };
         let overlay = self.pc.local.lock().contains_key(&ino.0);
-        if KSTORE.dirty_in(key, key) == 0 && !overlay { return Ok(()); }
-        self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, k| { filemap::writeback(fm, k, k, usize::MAX, true); });
+        let idle = KSTORE.dirty_in(key, key) == 0 && !overlay;
+        // A failed write-back (an earlier msync(MS_ASYNC) or flusher round) leaves clean pages and a recorded error:
+        // the handle still has to see it, so an idle inode only skips the write-back.
+        if !idle { self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, k| { filemap::writeback(fm, k, k, usize::MAX, true); }); }
         let mut res = Ok(());
         if let Some(fh) = fh {
             if let Some(m) = self.pc.maps.peek(ino) {

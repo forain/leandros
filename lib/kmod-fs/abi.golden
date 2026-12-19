@@ -1,4 +1,4 @@
-abi 1.62
+abi 1.63
 slot 0 kill_sb fn(usize) offset 8
 slot 1 info fn(usize, *mut KFsInfo) offset 16
 slot 2 root fn(usize) -> u64 offset 24
@@ -67,7 +67,8 @@ slot 58 getattr_acl fn(usize, u64, *mut Attr, *mut u64, *const KSink) -> i32 off
 slot 59 gate fn(usize, u64, u32, u32, *const Cx) -> i32 offset 480
 slot 60 drop_block_caches_counted fn(usize, *mut u64, *mut u64) offset 488
 slot 61 writeback fn(usize, u64, u32) -> i64 offset 496
-KFsOps size 504
+slot 62 flush_pages fn(usize, u64) offset 504
+KFsOps size 512
 fscore Attr size 88
 fscore SetAttr size 48
 fscore Entry size 120

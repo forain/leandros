@@ -459,6 +459,7 @@ impl FileOps for ModFs {
             Some(f) => match f(self.sb, ino.0, fh.0, off, dst, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) },
         }
     }
+    fn flush_pages(&self, ino: Ino) { if let Some(f) = self.ops.flush_pages { f(self.sb, ino.0); } }
     fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
         let f = self.ops.write_file.ok_or(EROFS)?;
         match f(self.sb, ino.0, fh.0, off, src, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
