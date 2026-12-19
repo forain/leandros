@@ -289,6 +289,55 @@ def main(argv):
     rc, o = fsck_out(img, strict=True)
     check("rsv: fsck --strict-leaks", rc == 0, o.strip()[-300:])
 
+    # Phase 7 (lane f2fsreserve): the reservation count is kept incrementally (checkpoint surplus over the
+    # SIT, then roll-forward and orphan reap adjust it): after a power cut in each reservation state the
+    # fast count must equal the NAT walk (f2fs.reservecheck=1 prints both) and the volume must be clean.
+    os.environ["LEANDROS_DISK_IMAGE"] = cimg
+
+    def rsv_case(mode, want):
+        boot()
+        check(f"rsvcut {mode}: mount", "MOUNT_OK" in mount())
+        run(f"( /bin/f2fstest rsvcut /mnt/op {mode} > /tmp/rc.log 2>&1 & )", 20)
+        r = ""
+        for _ in range(12):
+            r = run("sleep 3; cat /tmp/rc.log", 30)
+            if want in r or "FAIL" in r:
+                break
+        check(f"rsvcut {mode}: crash image prepared", want in r, r.strip()[-200:])
+        driver.cmd_stop()  # power cut, no umount
+
+    def rsv_lines(mode, what):
+        log = dmesg()
+        chk = [l for l in log.splitlines() if "reserved recount check" in l]
+        check(f"rsvcut {mode}: {what} check line ok", bool(chk) and all("check: ok" in l for l in chk), "\n".join(chk)[-300:])
+
+    for mode, want in (("new", "SYNCED"), ("inplace", "SYNCED"), ("punch", "SYNCED"), ("orphan", "HELD")):
+        rsv_case(mode, want)
+        boot()
+        check(f"rsvcut {mode}: remount", "MOUNT_OK" in mount())
+        if mode == "orphan":
+            check("rsvcut orphan: reaped at mount", "orphan inodes reaped at mount: 1" in dmesg(), "")
+        rsv_lines(mode, "mount")
+        r = run("ls -l /mnt/op | head -20; umount /mnt/op && echo UMOUNT_OK", 120)
+        check(f"rsvcut {mode}: umount", "UMOUNT_OK" in r)
+        driver.cmd_stop()
+        rc, o = fsck_out(img, strict=True)
+        check(f"rsvcut {mode}: fsck --strict-leaks", rc == 0, o.strip()[-300:])
+
+    # ro mount of the crashed orphan-with-reservation image, then remount rw reaps it.
+    rsv_case("orphan", "HELD")
+    boot()
+    check("rsvcut ro: mount -o ro", "MOUNT_OK" in mount("-o ro "))
+    r = run("mount -o remount,rw /mnt/op && echo RW_OK; dd if=/dev/zero of=/mnt/op/after2 bs=4096 count=8 && sync && echo W_OK", 120)
+    check("rsvcut ro: remount rw + write", "RW_OK" in r and "W_OK" in r, r.strip()[-160:])
+    check("rsvcut ro: orphan reaped at remount", "orphan inodes reaped at remount: 1" in dmesg(), "")
+    rsv_lines("ro", "mount/remount")
+    r = run("umount /mnt/op && echo UMOUNT_OK", 120)
+    check("rsvcut ro: umount", "UMOUNT_OK" in r)
+    driver.cmd_stop()
+    rc, o = fsck_out(img, strict=True)
+    check("rsvcut ro: fsck --strict-leaks", rc == 0, o.strip()[-300:])
+
     print("f2fsorphantest:", "PASS" if not fails else f"FAIL ({', '.join(fails)})", flush=True)
     return 0 if not fails else 1
 

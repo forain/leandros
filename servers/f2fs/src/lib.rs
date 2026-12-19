@@ -4711,7 +4711,7 @@ fn prot_committed(ms: &mut MountState, ok: bool) {
 /// SIT entry type (top 6 bits of vblocks) is a node log (Linux IS_NODESEG)?
 fn sit_is_node(v: u16) -> bool { (3..=5).contains(&(v >> 10)) }
 
-fn sit_repair(ms: &mut MountState) -> u64 {
+fn sit_repair(ms: &mut MountState) -> (u64, bool) {
     let mut valid = 0u64;
     let mut nodes = 0u64;
     let mut fixed = 0u32;
@@ -4738,7 +4738,7 @@ fn sit_repair(ms: &mut MountState) -> u64 {
         dbg_str(" segment valid counts did not match their valid maps; repaired from the maps\n");
     }
     ms.valid_nodes = nodes;
-    valid
+    (valid, fixed > 0)
 }
 
 // ── Checkpoint flush ──────────────────────────────────────────────────────────
@@ -8851,7 +8851,13 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             dbg_dec(rewritten);
             dbg_str(" block(s) were not home yet; replayed\n");
         }
-        ms.valid_blocks = sit_repair(ms);
+        let (sit_sum, sit_fixed) = sit_repair(ms);
+        ms.valid_blocks = sit_sum;
+        // Reservations (`NEW_ADDR` slots) are in no SIT: the checkpoint's block count over the SIT
+        // is exactly the checkpoint's reservations. Roll-forward and the orphan reap then adjust it
+        // per inode (`durable::recover*`, `free_block`), as Linux does, instead of a NAT walk.
+        let cp_reserved_ok = ms.cp.valid_blocks >= sit_sum;
+        ms.reserved_blocks = ms.cp.valid_blocks.saturating_sub(sit_sum);
         let mut recovered = durable::recover(ms, rf_start, cp_tail);
         if !lx_chain.is_empty() && !ms.read_only { recovered += durable::recover_linux(ms, &lx_chain); }
         // lx: valid_inode_count drifts across a crash (roll-forward recreates
@@ -8875,24 +8881,20 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             dbg_dec(reaped);
             dbg_str("\n");
         }
-        // Fallocate reservations (`NEW_ADDR` slots) are in no SIT: the checkpoint's block count
-        // carries them. A disagreement or a roll-forward means the count is stale: recount.
-        // Read-only mounts need it too (a later remount rw would checkpoint the count). Without
-        // a roll-forward or a reaped orphan the checkpoint's surplus over the SIT is exactly the
-        // reservations; otherwise walk the NAT.
-        if recovered > 0 || reaped > 0 || ms.sb.native {
+        // Fallocate reservations (`NEW_ADDR` slots) are in no SIT; `reserved_blocks` was seeded
+        // from the checkpoint's surplus over the SIT and kept exact through roll-forward and the
+        // orphan reap. Only a volume that cannot be trusted that way is walked: a Linux-made one
+        // (TODO.md), a SIT that needed repair, or a checkpoint count below the SIT sum.
+        if ms.sb.native || sit_fixed || !cp_reserved_ok {
             ms.reserved_blocks = count_reserved_blocks(ms);
-        } else {
-            ms.reserved_blocks = ms.cp.valid_blocks.saturating_sub(ms.valid_blocks);
-            // Debug cross-check (f2fs.reservecheck=1): the fast count must equal the NAT walk.
-            if drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
-                let walked = count_reserved_blocks(ms);
-                dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
-                dbg_dec(ms.reserved_blocks as usize);
-                dbg_str(" ");
-                dbg_dec(walked as usize);
-                dbg_str("\n");
-            }
+        } else if drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
+            // Debug cross-check (f2fs.reservecheck=1): the incremental count must equal the NAT walk.
+            let walked = count_reserved_blocks(ms);
+            dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
+            dbg_dec(ms.reserved_blocks as usize);
+            dbg_str(" ");
+            dbg_dec(walked as usize);
+            dbg_str("\n");
         }
         // lxchain (H1/B): on a Linux-format volume, or after a CP that carries the
         // chain flag, commit a non-umount CP before accepting writes, so a
@@ -9253,7 +9255,17 @@ pub fn remount_by_port(port: u32, ro: bool) -> bool {
                         dbg_dec(reaped);
                         dbg_str("\n");
                     }
-                    if reaped > 0 { ms.reserved_blocks = count_reserved_blocks(ms); }
+                    // The count is maintained across the read-only mount (seeded and adjusted
+                    // exactly as at a read-write mount) and `free_block` refunds the reaped
+                    // reservations: no NAT walk, only the f2fs.reservecheck=1 cross-check.
+                    if reaped > 0 && drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
+                        let walked = count_reserved_blocks(ms);
+                        dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
+                        dbg_dec(ms.reserved_blocks as usize);
+                        dbg_str(" ");
+                        dbg_dec(walked as usize);
+                        dbg_str("\n");
+                    }
                     if !list.is_empty() { write_checkpoint(ms, false); }
                 }
                 found = true;
