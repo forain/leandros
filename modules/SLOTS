@@ -40,3 +40,4 @@ wifi_stack 464 16
 kvm 504 4
 thermal 508 2
 thermal_sim 510 1
+acpi_thermal 513 1

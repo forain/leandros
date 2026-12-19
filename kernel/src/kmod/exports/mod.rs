@@ -36,6 +36,7 @@ mod fsk;
 mod input;
 mod wifi;
 mod thermal;
+mod acpi;
 mod drm;
 mod gfx;
 mod plat;
@@ -64,6 +65,7 @@ pub use fsk::*;
 pub use input::*;
 pub use wifi::*;
 pub use thermal::*;
+pub use acpi::*;
 pub use drm::*;
 pub use gfx::*;
 pub use plat::*;
@@ -327,6 +329,11 @@ ksymtab! {
     sym!("kapi_hwmon_unregister", kapi_hwmon_unregister),
     sym!("kapi_thermal_update", kapi_thermal_update),
     sym!("kapi_thermal_trips_changed", kapi_thermal_trips_changed),
+    sym!("kapi_acpi_find_kind", kapi_acpi_find_kind),
+    sym!("kapi_acpi_path", kapi_acpi_path),
+    sym!("kapi_acpi_eval_int", kapi_acpi_eval_int),
+    sym!("kapi_acpi_notify_register", kapi_acpi_notify_register),
+    sym!("kapi_acpi_notify_unregister", kapi_acpi_notify_unregister),
     sym!("kapi_drm_register", kapi_drm_register),
     sym!("kapi_drm_offset_alloc", kapi_drm_offset_alloc),
     sym!("kapi_drm_offset_release", kapi_drm_offset_release),

@@ -20,6 +20,8 @@ mod softdog;
 #[cfg(target_arch = "x86_64")]
 mod lappower;
 mod thermal_glue;
+#[cfg(all(target_arch = "x86_64", any(feature = "drv-acpi-thermal", feature = "mod-acpi-thermal")))]
+mod thermal_acpi;
 mod power;
 mod pm;
 mod pm2;

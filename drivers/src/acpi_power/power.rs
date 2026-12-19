@@ -10,6 +10,19 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 static SINK: AtomicUsize = AtomicUsize::new(0);
+/// Notify(ThermalZone, code) hook (`kapi_acpi_notify_register` dispatcher) and the queue it drains: the callbacks run
+/// after the interpreter lock is released, so they may call back into `with_ns`.
+static NOTIFY_HOOK: AtomicUsize = AtomicUsize::new(0);
+static NOTIFY_Q: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+pub fn set_notify_hook(f: fn(usize, u64)) { NOTIFY_HOOK.store(f as usize, Ordering::Release) }
+fn drain_notify() {
+    let f = NOTIFY_HOOK.load(Ordering::Acquire);
+    if f == 0 { return; }
+    let q = core::mem::take(&mut *NOTIFY_Q.lock());
+    if q.is_empty() { return; }
+    let f: fn(usize, u64) = unsafe { core::mem::transmute(f) };
+    for (n, c) in q { f(n, c); }
+}
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static STATE: Mutex<Option<Wrap>> = Mutex::new(None);
 /// SystemMemory pages mapped for operation regions: (phys page, kernel va).
@@ -454,6 +467,8 @@ fn with<T>(f: impl FnOnce(&mut State, &mut KHost) -> T) -> Option<T> {
     let r = f(st, &mut h);
     let notes = core::mem::take(&mut h.notes);
     handle_notes(st, &mut h, notes);
+    drop(g);
+    drain_notify();
     Some(r)
 }
 
