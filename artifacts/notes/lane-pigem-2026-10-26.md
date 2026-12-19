@@ -43,7 +43,7 @@ off), 64-bit DMA support (DCFG6.DAW64), and allocation; every failure logs one `
 ## Expected on the next Pi boot (once pipcie attaches)
 ```
 [macb] attached: regs at 0x..., dma offset 0x1000000000, irq RP1 6, dtb node found
-[macb] GEM MID 0x..., N queue(s), MAC 2c:cf:67:..:..:.. (from dtb)
+[macb] GEM MID 0x..., N queue(s), MAC 02:00:00:00:00:1A (from dtb)
 [macb] PHY BCM54213PE id 0x600d84a2 at 1, rgmii-id, autoneg started
 [macb] link up 1000 Mbit/s full duplex (NCFGR 0x...)
 ```

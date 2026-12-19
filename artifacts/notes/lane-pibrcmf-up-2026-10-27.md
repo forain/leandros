@@ -42,6 +42,6 @@ wifi0 state up, carrier down, MAC = nvram placeholder b8:27:eb:74:f2:6c, `wifisc
   /proc/klog 17 KB, wifiscan rc 0. Box aarch64 full regress: see merge report.
 
 ## Next Pi boot should show (cat /proc/net/nic)
-`mac_source: <mac> otp` or `... cmdline smsc95xx.macaddr+1` (2c:cf:67:d8:ca:1b for this board), never
+`mac_source: <mac> otp` or `... cmdline smsc95xx.macaddr+1` (02:00:00:00:00:1A for this board), never
 the placeholder; `last_scan: ... N BSS from the firmware, M parsed`; `brcmfctl join` answers in the
 log section within ~10 s.
