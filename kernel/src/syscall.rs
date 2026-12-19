@@ -10422,6 +10422,15 @@ fn do_mount(
         if vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
         let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
         let mounts = vfs::list_mounts();
+        // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance.
+        if !mounts.iter().any(|e| e.in_use && e.prefix == t) {
+            let inst = vfs::alias::f2fs_source_at(target_path.ns_bytes())
+                .and_then(|src| mounts.iter().find(|e| e.in_use && e.prefix.as_bytes() == &src[..]).copied());
+            if let Some(e) = inst {
+                vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags));
+                return if f2fs_server::remount_by_port(e.port, flags & MS_RDONLY != 0) { 0 } else { -22 };
+            }
+        }
         let entry = match mounts.iter().find(|e| e.in_use && e.prefix == t) {
             Some(e) => *e,
             // An alias mount (proc/devtmpfs/sysfs/bind) has no flags to
@@ -11059,14 +11068,21 @@ pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
-    // One volume, one server: a second mount of a mounted device would be a second, independent writer (own cache and
-    // checkpoint) on the same blocks. Linux shares the superblock; we refuse.
-    if f2fs_server::dev_mounted(dev_idx) { return -16; } // EBUSY
-    if let Some(_port) = f2fs_server::mount_with_opts(dev_idx, mount_point, 0, read_only, core::str::from_utf8(&f2fs_data).unwrap_or("")) {
-        vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0);
-        0
-    } else {
-        -1
+    // One volume, one instance (Linux get_tree_bdev reuses the superblock): a second mount of a mounted device with the
+    // same read-only state shows the same instance at the new mount point; the opposite state is EBUSY. The decision
+    // and the attachment are made under the f2fs mount-table lock.
+    let data = core::str::from_utf8(&f2fs_data).unwrap_or("");
+    if f2fs_server::dev_mounted(dev_idx) {
+        match kpath_is_dir(c.target) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
+    }
+    match f2fs_server::mount_shared(dev_idx, mount_point, c.target.ns_bytes(), read_only, c.flags & MS_NOSUID_BIT != 0, data) {
+        f2fs_server::MountRes::New(_) => {
+            vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0);
+            0
+        }
+        f2fs_server::MountRes::Attached => 0,
+        f2fs_server::MountRes::Busy => -16, // EBUSY
+        f2fs_server::MountRes::Failed(e) => e,
     }
 }
 
@@ -11860,10 +11876,9 @@ pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize
 }
 
 pub(crate) fn umount_f2fs(target_str: &str, _umount_flags: usize) -> Option<isize> {
-    if f2fs_server::unmount(target_str) {
-        if target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
-        Some(0)
-    } else { None }
+    let r = f2fs_server::unmount_ex(target_str);
+    if r == Some(0) && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
+    r
 }
 
 pub(crate) fn remount_tmpfs(prefix: &str, _port: u32, ro: bool, flags: Option<usize>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {

@@ -3438,6 +3438,27 @@ fn unregister_mount_impl(prefix: &str, detach_fast: bool) -> bool {
     }
 }
 
+/// Where the mount served on `port` is attached now (a pivot_root moves the root volume's registration to "/").
+pub fn mount_prefix_by_port(port: u32) -> Option<&'static str> {
+    MOUNTS.lock().iter().find(|e| e.in_use && e.port == port).map(|e| e.prefix)
+}
+
+/// Move the registered mount at `old` to `new` (a mount of the same volume stays visible under a different mount point
+/// once the one it was made at is unmounted, lane f2fsdblmnt2): routing key, mount-table entry, the volume's `Serve` prefix
+/// and the per-prefix noexec record. False when nothing is mounted at `old`.
+pub fn rename_mount(old: &str, new: &'static str) -> bool {
+    let mut m = MOUNTS.lock();
+    let Some(e) = m.iter_mut().find(|e| e.in_use && e.prefix == old) else { return false };
+    if !reg().rename(old.as_bytes(), e.port, new.as_bytes()) { return false; }
+    e.prefix = new;
+    if let Some(sv) = fscore::serve::get(e.port) { sv.set_prefix(new); }
+    for p in NOEXEC_MOUNTS.lock().iter_mut() { if p.as_str() == old { *p = alloc::string::String::from(new); } }
+    fuse_pc_clear();
+    recount_tmp_nested(&*m);
+    fscore::vfast::bump();
+    true
+}
+
 /// Longest-prefix match: if `path` falls under any registered mount, return its port.
 /// True when a mount whose prefix lies inside a tmpfs namespace (something
 /// mounted on /tmp/x) covers `path`.
@@ -7727,7 +7748,8 @@ fn write_mtab_lines(buf: &mut [u8; TMP_BUF_SIZE], mut p: usize) -> usize {
 fn alias_mounts_for_reader() -> Vec<(Vec<u8>, Vec<u8>, &'static str, Option<u32>, u8)> {
     let root = sched::current_root_arc();
     alias::list().into_iter().filter_map(|(dev, mp, fstype, sbi)| {
-        let fl = alias::flags_at(&mp);
+        // MNT_NOSUID (not an enforced alias flag) stands for "printed nosuid": every alias mount but a suid-honouring f2fs one.
+        let fl = alias::flags_at(&mp) | if alias::suid_at(&mp) { 0 } else { mnt::MNT_NOSUID };
         match root.as_deref() {
             Some(r) if r.len() > 1 => {
                 if !alias::under(&mp, r) { return None; }
@@ -7743,7 +7765,7 @@ fn alias_mounts_for_reader() -> Vec<(Vec<u8>, Vec<u8>, &'static str, Option<u32>
 /// `nodev`/`noexec` when set (Linux order).
 fn write_alias_opts(buf: &mut [u8; TMP_BUF_SIZE], mut p: usize, fl: u8) -> usize {
     p = write_lit(buf, p, if fl & mnt::MNT_RDONLY != 0 { b"ro" } else { b"rw" });
-    p = write_lit(buf, p, b",nosuid");
+    if fl & mnt::MNT_NOSUID != 0 { p = write_lit(buf, p, b",nosuid"); }
     if fl & mnt::MNT_NODEV != 0 { p = write_lit(buf, p, b",nodev"); }
     if fl & mnt::MNT_NOEXEC != 0 { p = write_lit(buf, p, b",noexec"); }
     p

@@ -11,7 +11,7 @@ Rules for editing:
 
 
 ## Critical — data loss, corruption, security
-- **f2fs double mount (data corruption)** — FIXED by lane f2fsdblmnt (2026-12-18): a second mount of an already mounted f2fs device returned 0 and started a second independent instance (own cache and checkpoint) on the same blocks. `mount_f2fs` now returns EBUSY when `f2fs_server::dev_mounted`, and `mount_with_pinned` refuses atomically under the mount-table lock. Test: `stdevtest.py` (second mount EBUSY, data intact, fsck clean).
+- **f2fs double mount (data corruption)** — FIXED by lanes f2fsdblmnt + f2fsdblmnt2 (2026-12-18): a second mount of an already mounted f2fs device used to start a second independent instance (own cache and checkpoint) on the same blocks. Now Linux `get_tree_bdev` semantics: the second mount (same read-only state) is another mount of the same instance (an f2fs alias at the new mount point, `mount_shared` under the mount-table lock), an opposite ro/rw request is EBUSY; umount of either keeps the other (the primary hands the registration to the first alias, `unmount_ex`); the last umount tears the volume down. Left: /proc/self/mountinfo shows the extra mount with an anonymous `0:N` dev; the extra mount takes the primary's nosuid when the primary has it. Test: `stdevtest.py`; chroottest/inotifytest/privtest mount the root device again with the root's ro state.
 
 ## High — crashes, hangs, panics, boot failures, wrong results
 

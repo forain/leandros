@@ -1076,17 +1076,21 @@ static void procfd_walk_chroot(void) {
  * after mount(2). The mount must outlive it: the volume's IPC port used to
  * belong to the caller and die with it, leaving a mount whose every stat,
  * open and getdents64 failed (reported as ENOMEM). Mounts the root's own
- * f2fs device a second time, read-only, so no extra disk is needed. */
+ * f2fs device a second time, so no extra disk is needed: like Linux, a second
+ * mount of a mounted device shares the instance, and must have the root's
+ * read-only state (the opposite one is EBUSY). */
 static void f2fs_mount_child(void) {
     const char *N = "f2fs_mount_child";
     if (geteuid() != 0) { skip(N, "needs root"); return; }
     char dev[256] = "", line[1024];
+    unsigned long mflags = 0;
     FILE *f = fopen("/proc/mounts", "r");
     if (!f) { skip(N, "no /proc/mounts"); return; }
     while (fgets(line, sizeof line, f)) {
-        char d[256], m[256], t[64];
-        if (sscanf(line, "%255s %255s %63s", d, m, t) == 3 && !strcmp(m, "/") && !strcmp(t, "f2fs")) {
+        char d[256], m[256], t[64], o[256];
+        if (sscanf(line, "%255s %255s %63s %255s", d, m, t, o) == 4 && !strcmp(m, "/") && !strcmp(t, "f2fs")) {
             snprintf(dev, sizeof dev, "%s", d);
+            mflags = (!strncmp(o, "ro,", 3) || !strcmp(o, "ro")) ? MS_RDONLY : 0;
         }
     }
     fclose(f);
@@ -1096,7 +1100,7 @@ static void f2fs_mount_child(void) {
     if (mkdir(mnt, 0755) < 0) { fail(N, "mkdir %s: errno %d", mnt, errno); return; }
     fflush(stdout);
     pid_t pid = fork();
-    if (pid == 0) _exit(mount(dev, mnt, "f2fs", MS_RDONLY, NULL) < 0 ? errno : 0);
+    if (pid == 0) _exit(mount(dev, mnt, "f2fs", mflags, NULL) < 0 ? errno : 0);
     int st;
     waitpid(pid, &st, 0);
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {

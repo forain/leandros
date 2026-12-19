@@ -1319,6 +1319,9 @@ pub struct Alias {
     pub flags: u8,
     /// Unique, monotonically increasing mount generation (what fds record).
     pub gen: u32,
+    /// Set-ID bits are honoured below this mount (a further mount of an f2fs volume made without nosuid). Every other
+    /// alias mount is nosuid.
+    pub suid: bool,
 }
 
 /// The per-mount flags ns-0 mounts can carry and the VFS/exec paths enforce.
@@ -1505,6 +1508,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
         detach(a.gen, a.flags);
         a.gen = next_id();
         a.flags = 0;
+        a.suid = false;
         fscore::vfast::bump();
         if let Some(n) = tmpfs_inst_of(source) { super::sb_get(n); }
         if let Some(n) = crate::devpts::inst_of_backing(source) { crate::devpts::get(n); }
@@ -1515,7 +1519,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
     }
     if t.len() >= MAX_ALIASES { return Err(-28); }
     t.push(Alias { mountpoint: mountpoint.to_vec(), source: source.to_vec(), fstype,
-                   device: device.to_vec(), flags: 0, gen: next_id() });
+                   device: device.to_vec(), flags: 0, gen: next_id(), suid: false });
     ACTIVE.store(t.len(), Ordering::Release); fscore::vfast::bump();
     // A mount holds a reference on the tmpfs instance it exposes.
     if let Some(n) = tmpfs_inst_of(source) { super::sb_get(n); }
@@ -1536,6 +1540,49 @@ pub fn tmpfs_inst_of(p: &[u8]) -> Option<u32> {
 pub fn tmpfs_sb_at(mountpoint: &[u8]) -> Option<(u32, u32)> {
     let sb = { let t = ALIASES.lock(); t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| tmpfs_inst_of(&a.source))? };
     Some((sb, super::sb_refs(sb)?))
+}
+
+/// Mount points of the aliases that are further mounts of the f2fs instance served at `source` (lane f2fsdblmnt2).
+pub fn f2fs_mounts_of(source: &[u8]) -> Vec<Vec<u8>> {
+    ALIASES.lock().iter().filter(|a| a.fstype == "f2fs" && a.source == source).map(|a| a.mountpoint.clone()).collect()
+}
+
+/// The prefix of the f2fs instance an alias mounted exactly at `mountpoint` shows.
+pub fn f2fs_source_at(mountpoint: &[u8]) -> Option<Vec<u8>> {
+    ALIASES.lock().iter().find(|a| a.fstype == "f2fs" && a.mountpoint == mountpoint).map(|a| a.source.clone())
+}
+
+/// Does some alias mount point (any kind) lie below `prefix`? (Mounts nested inside a volume.)
+pub fn any_mountpoint_below(prefix: &[u8]) -> bool {
+    ALIASES.lock().iter().any(|a| a.mountpoint != prefix && under(&a.mountpoint, prefix))
+        || SELF_BINDS.lock().iter().any(|m| m.0.as_slice() != prefix && under(&m.0, prefix))
+}
+
+/// The instance served at prefix `old` leaves it (its primary mount is being unmounted while the f2fs alias mounted at `mp`
+/// keeps it alive): the alias at `mp` becomes the instance's place, `new` = the backing path of the directory `mp` stands on.
+/// `f(new)` moves the mount registration; it runs with the alias table locked, so no path translates between the
+/// move and the retargeting of every other alias that showed `old`. False (nothing changed) when no such alias is left
+/// (it was unmounted meanwhile), `new` would lie inside the volume itself, or `f` refuses.
+pub fn promote(old: &[u8], mp: &[u8], f: impl FnOnce(&[u8]) -> bool) -> bool {
+    let mut t = ALIASES.lock();
+    let Some(idx) = t.iter().position(|a| a.fstype == "f2fs" && a.mountpoint == mp && a.source == old) else { return false };
+    // The directory the alias covers: `mp` translated through every OTHER alias.
+    let mut cur: Vec<u8> = mp.to_vec();
+    for _ in 0..8 {
+        let best = t.iter().enumerate().filter(|(i, a)| *i != idx && under(&cur, &a.mountpoint)).max_by_key(|(_, a)| a.mountpoint.len());
+        match best {
+            Some((_, a)) => cur = rebase(&cur, &a.mountpoint, &a.source),
+            None => break,
+        }
+    }
+    if under(&cur, old) || !f(&cur) { return false; }
+    let gone = t.remove(idx);
+    detach(gone.gen, gone.flags);
+    for a in t.iter_mut() { if under(&a.source, old) { a.source = rebase(&a.source, old, &cur); } }
+    ACTIVE.store(t.len(), Ordering::Release); fscore::vfast::bump();
+    drop(t);
+    recount();
+    true
 }
 
 /// Remove the alias mounted exactly at `mountpoint`. False when none is.
@@ -1631,7 +1678,20 @@ pub fn reverse(path: &[u8], root: Option<&[u8]>) -> Option<Vec<u8>> {
 /// make a jail work. /proc/mounts lists them `nosuid`.
 pub fn crosses(path: &[u8]) -> bool {
     if ACTIVE.load(Ordering::Acquire) == 0 { return false; }
-    ALIASES.lock().iter().any(|a| under(path, &a.mountpoint))
+    ALIASES.lock().iter().any(|a| !a.suid && under(path, &a.mountpoint))
+}
+
+/// The alias at exactly `mountpoint` honours set-ID bits (see [`Alias::suid`]).
+pub fn set_suid(mountpoint: &[u8], suid: bool) -> bool {
+    let mut hit = false;
+    if let Some(a) = ALIASES.lock().iter_mut().find(|a| a.mountpoint == mountpoint) { a.suid = suid; hit = true; }
+    fscore::vfast::bump();
+    hit
+}
+
+/// Is the alias mounted exactly at `mountpoint` one that honours set-ID bits?
+pub fn suid_at(mountpoint: &[u8]) -> bool {
+    ALIASES.lock().iter().any(|a| a.mountpoint == mountpoint && a.suid)
 }
 
 /// The mount point of the alias whose mount point is exactly `path`.

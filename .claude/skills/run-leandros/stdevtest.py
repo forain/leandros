@@ -8,7 +8,7 @@ both, and checks:
   * `cp -a /mnt/sda/f /mnt/sdb/f` works (both files get the same inode
     number; with a shared st_dev coreutils refused "are the same file");
   * the tmpfs roots /tmp and /dev/shm differ from each other and from /.
-A second mount of an already mounted device must be EBUSY (data intact, fsck clean).
+A second mount of an already mounted device shares the instance (ro/rw mismatch is EBUSY); fsck is clean after all are gone.
 Until 2026-10-26 the VFS hardcoded st_dev = 1 for every filesystem.
 
 Usage: LEANDROS_RUN_ID=<lane> python3 stdevtest.py [aarch64|x86_64]
@@ -110,13 +110,29 @@ def main():
                 want[mp] = (str((d >> 8) & 0xfff), str((d & 0xff) | ((d >> 12) & ~0xff)))
         got = {mp: (a, b) for a, b, mp in mi}
         check("mountinfo_agrees", len(got) == 2 and got == want, f"{got} vs {want}")
-        # Double mount (lane f2fsdblmnt): a second mount of a mounted device is EBUSY, never a second instance.
-        rc, out2 = drv("run", f"mkdir -p /mnt/sda /mnt/dup && mount -t f2fs /dev/{da} /mnt/sda && echo first > /mnt/sda/dm && sync; "
-                       f"mount -t f2fs /dev/{da} /mnt/dup 2>&1; echo SECOND_RC=$?; mount -t f2fs /dev/{da} /mnt/sda 2>&1; echo SAMEMP_RC=$?; "
-                       "echo more >> /mnt/sda/dm; echo DM $(cat /mnt/sda/dm); grep -c /mnt/dup /proc/mounts; "
-                       "umount /mnt/sda; echo UMNT_RC=$?; echo DONE2", "120", timeout=200)
-        check("double_mount_ebusy", re.search(r"SECOND_RC=[1-9]", out2) is not None and re.search(r"SAMEMP_RC=[1-9]", out2) is not None, out2.strip()[-200:])
-        check("double_mount_data_intact", "DM first more" in out2 and "UMNT_RC=0" in out2, out2.strip()[-200:])
+        # Double mount (lanes f2fsdblmnt, f2fsdblmnt2), Linux semantics: a second mount of a mounted device with the same
+        # read-only state shows the SAME instance; the opposite state is EBUSY; the instance lives until the last umount.
+        rc, out2 = drv("run", f"mkdir -p /mnt/sda /mnt/dup /mnt/ro && mount -t f2fs /dev/{da} /mnt/sda && echo first > /mnt/sda/dm && sync; "
+                       f"mount -t f2fs /dev/{da} /mnt/dup 2>&1; echo SECOND_RC=$?; "
+                       "echo SHOW_A $(cat /mnt/sda/dm); echo SHOW_B $(cat /mnt/dup/dm); "
+                       "echo viaB >> /mnt/dup/dm; echo W_A $(cat /mnt/sda/dm); echo viaA > /mnt/sda/w; echo W_B $(cat /mnt/dup/w); "
+                       "echo DEVS $(stat -c %d /mnt/sda /mnt/dup | sort -u | wc -l); "
+                       f"mount -t f2fs -o ro /dev/{da} /mnt/ro 2>&1; echo RO_RC=$?; "
+                       "umount /mnt/sda; echo U1_RC=$?; echo AFTER_U1 $(cat /mnt/dup/dm); echo viaB2 > /mnt/dup/w2; echo LEAK $(ls /mnt/sda | wc -l); "
+                       f"mount -t f2fs /dev/{da} /mnt/sda 2>&1; echo REMOUNT_RC=$?; echo BACK $(cat /mnt/sda/w2); "
+                       "umount /mnt/dup; echo U2_RC=$?; echo AFTER_U2 $(cat /mnt/sda/w2) $(cat /mnt/sda/w); "
+                       f"umount /mnt/sda; echo U3_RC=$?; echo GONE $(grep -c /dev/{da} /proc/mounts); echo DONE2", "120", timeout=200)
+        g2 = lambda tag: (re.search(rf"^{tag}[= ](.*)$", out2, re.M) or [None, ""])[1].strip()
+        check("double_mount_second_ok", g2("SECOND_RC") == "0", out2.strip()[-300:])
+        check("double_mount_same_data", g2("SHOW_A") == "first" and g2("SHOW_B") == "first", f"{g2('SHOW_A')!r} {g2('SHOW_B')!r}")
+        check("double_mount_write_visible", g2("W_A") == "first viaB" and g2("W_B") == "viaA", f"{g2('W_A')!r} {g2('W_B')!r}")
+        check("double_mount_same_dev", g2("DEVS") == "1", g2("DEVS"))
+        check("double_mount_ro_of_rw_ebusy", re.search(r"^RO_RC=[1-9]", out2, re.M) is not None, g2("RO_RC"))
+        check("double_mount_umount_primary_keeps_other", g2("U1_RC") == "0" and g2("AFTER_U1") == "first viaB" and g2("LEAK") == "0",
+              f"{g2('U1_RC')} {g2('AFTER_U1')!r} leak={g2('LEAK')}")
+        check("double_mount_remount_after_promote", g2("REMOUNT_RC") == "0" and g2("BACK") == "viaB2", f"{g2('REMOUNT_RC')} {g2('BACK')!r}")
+        check("double_mount_umount_other_keeps_first", g2("U2_RC") == "0" and g2("AFTER_U2") == "viaB2 viaA", f"{g2('U2_RC')} {g2('AFTER_U2')!r}")
+        check("double_mount_last_umount_gone", g2("U3_RC") == "0" and g2("GONE") == "0" and "DONE2" in out2, f"{g2('U3_RC')} {g2('GONE')}")
         drv("stop", timeout=60)
         fr = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), os.path.join(tmp, "d0.img"), "--strict-links"],
                             capture_output=True, text=True, timeout=300, cwd=REPO)

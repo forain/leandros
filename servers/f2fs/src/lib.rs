@@ -8045,17 +8045,79 @@ pub fn mount_with_opts(dev_idx: usize, mount_point: &'static str, owner_pid: u32
 /// volume on a disk the block layer refuses to write (an NVMe disk without
 /// `nvme.rw=1`).
 pub fn mount_with(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_only: bool) -> Option<u32> {
+    // No sharing: a device that is already mounted is a failure here (boot-time callers never mount twice).
+    match mount_dev(dev_idx, mount_point, owner_pid, read_only, None) { MountRes::New(p) => Some(p), _ => None }
+}
+
+/// What `mount_shared` did.
+pub enum MountRes {
+    /// A fresh instance now serves the device at the mount point; its IPC port.
+    New(u32),
+    /// The device was already mounted: the mount point now shows that same instance (a second vfsmount, as Linux
+    /// `get_tree_bdev` reuses the superblock).
+    Attached,
+    /// The device is mounted with the opposite read-only state (Linux: "would change RO state", EBUSY).
+    Busy,
+    /// Not mounted; the errno.
+    Failed(isize),
+}
+
+/// Mount the volume of `dev_idx` at `mount_point` (`ns_mp`: the same place as the caller's namespace spells it; `nosuid`: set-ID bits ignored below the new mount). When
+/// the device is already mounted with the same read-only state, the instance is shared: refcounted by its mounts
+/// (the primary and the f2fs aliases at their mount points), torn down by the last umount. The decision and the
+/// attachment happen under the mount-table lock, so two instances never start on one device.
+pub fn mount_shared(dev_idx: usize, mount_point: &'static str, ns_mp: &[u8], read_only: bool, nosuid: bool, data: &str) -> MountRes {
+    if data.split(',').any(|o| o == "fscore=0" || o == "fscore=1") {
+        dbg_str("[f2fs] mount option fscore=0|1 ignored: f2fs is always served by fscore\n");
+    }
+    mount_dev(dev_idx, mount_point, 0, read_only, Some((ns_mp, nosuid)))
+}
+
+fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_only: bool, share: Option<(&[u8], bool)>) -> MountRes {
     if !F2FS_SHRINKER_REG.swap(true, atomic::Ordering::Relaxed) { mm::shrink::register(&F2FS_SHRINKER); }
     // Pin the device from the first I/O (superblock) until the mount is registered: an rmmod of the
     // module that owns the disk sees the pin as busy.
     let dev = virtio_blk::dev_path(dev_idx);
     vfs_server::pin_mounting(dev);
-    let r = mount_with_pinned(dev_idx, mount_point, owner_pid, read_only);
+    let mut shared = None;
+    let r = mount_with_pinned(dev_idx, mount_point, owner_pid, read_only, share, &mut shared);
     vfs_server::unpin_mounting(dev);
-    r
+    match (shared, r) { (Some(o), _) => o, (None, Some(p)) => MountRes::New(p), (None, None) => MountRes::Failed(-1) }
 }
 
-fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, mut read_only: bool) -> Option<u32> {
+/// The mount-table half of mounting an already mounted device (call with the table locked): None when no instance serves
+/// `dev_idx`; otherwise the outcome. `share` None = not allowed (EBUSY); a read-only state that differs from the
+/// instance's is EBUSY; else the mount point `mp` becomes another mount of the instance.
+fn shared_outcome(mounts: &MountsGuard, dev_idx: usize, read_only: bool, share: Option<(&[u8], bool)>) -> Option<MountRes> {
+    let ms = mounts.iter().flatten().find(|m| m.dev == dev_idx)?;
+    let Some((mp, nosuid)) = share else {
+        dbg_str("[F2FS] device already mounted; not mounting a second instance\n");
+        return Some(MountRes::Failed(-16));
+    };
+    if ms.read_only != read_only {
+        dbg_str("[F2FS] device already mounted with the opposite read-only state\n");
+        return Some(MountRes::Busy);
+    }
+    if mp == b"/" { return Some(MountRes::Busy); }
+    // Where the volume is registered NOW: `mount_prefix` is the one it was mounted at, stale after a pivot_root (the root volume).
+    let src = vfs_server::mount_prefix_by_port(ms.port).unwrap_or(ms.mount_prefix);
+    match vfs_server::alias::add(mp, src.as_bytes(), "f2fs", virtio_blk::dev_path(dev_idx).as_bytes()) {
+        Ok(()) => {
+            if read_only { vfs_server::alias::set_flags(mp, vfs_server::mnt::MNT_RDONLY); }
+            if !nosuid { vfs_server::alias::set_suid(mp, true); }
+            Some(MountRes::Attached)
+        }
+        Err(e) => Some(MountRes::Failed(e as isize)),
+    }
+}
+
+fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, mut read_only: bool,
+                     share: Option<(&[u8], bool)>, shared_out: &mut Option<MountRes>) -> Option<u32> {
+    // Already mounted: share it (or refuse) before any further read of the volume.
+    {
+        let mounts = lock_mounts();
+        if let Some(r) = shared_outcome(&mounts, dev_idx, read_only, share) { *shared_out = Some(r); return None; }
+    }
     // Read and parse superblock
     let mut block0 = [0u8; BLOCK_SIZE];
     if !virtio_blk::read_block(dev_idx, 0, &mut block0) { return None; }
@@ -8273,8 +8335,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
 
     // Allocate a slot in the global mount table
     let mut mounts = lock_mounts();
-    // Atomic twin of the kernel's EBUSY check: never two instances on one device.
-    if mounts.iter().any(|s| s.as_ref().map_or(false, |m| m.dev == dev_idx)) { dbg_str("[F2FS] device already mounted; not mounting a second instance\n"); return None; }
+    // Atomic decision: another mount may have installed this device since the early check. Never two instances on one device.
+    if let Some(r) = shared_outcome(&mounts, dev_idx, read_only, share) { *shared_out = Some(r); return None; }
     let slot_idx = mounts.iter().position(|s| s.is_none())?;
 
     let port = port::create(owner_pid)?;
@@ -8531,9 +8593,36 @@ pub fn dev_mounted(dev_idx: usize) -> bool {
 
 /// Unmount the F2FS volume mounted at `mount_point`.
 /// Returns true on success, false if no volume was mounted at that point.
-pub fn unmount(mount_point: &str) -> bool {
+pub fn unmount(mount_point: &str) -> bool { unmount_ex(mount_point) == Some(0) }
+
+/// [`unmount`] with the errno: None = no volume is mounted at `mount_point`; Some(0) = unmounted; Some(-16) = busy.
+/// A volume that other mounts (`mount_shared`) still show is not torn down: the first of those takes over the instance
+/// (the registration moves to its mount point), so the last umount of any of them stops the volume.
+pub fn unmount_ex(mount_point: &str) -> Option<isize> {
     let mut mounts = lock_mounts();
     if let Some(slot_idx) = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point)) {
+        let others = vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes());
+        if !others.is_empty() {
+            // The volume's root and a volume with mounts nested inside it cannot change place.
+            if mount_point == "/"
+                || vfs_server::list_mounts().iter().any(|e| e.in_use && e.prefix != mount_point && vfs_server::alias::under(e.prefix.as_bytes(), mount_point.as_bytes()))
+                || vfs_server::alias::any_mountpoint_below(mount_point.as_bytes()) {
+                return Some(-16);
+            }
+            for mp in others {
+                let ms = mounts[slot_idx].as_deref_mut()?;
+                let moved = vfs_server::alias::promote(mount_point.as_bytes(), &mp, |new| {
+                    let Ok(n) = core::str::from_utf8(new) else { return false };
+                    let n: &'static str = Box::leak(alloc::string::String::from(n).into_boxed_str());
+                    if !vfs_server::rename_mount(mount_point, n) { return false; }
+                    ms.mount_prefix = n;
+                    true
+                });
+                if moved { return Some(0); }
+            }
+            // The other mounts are all gone or refused to take over: if one still stands, the volume stays.
+            if !vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() { return Some(-16); }
+        }
         if let Some(mut ms) = mounts[slot_idx].take() {
             fsimpl::detach(ms.port);
             // Flush cache and checkpoint, marked as a clean unmount.
@@ -8573,10 +8662,10 @@ pub fn unmount(mount_point: &str) -> bool {
             port::close(ms.port);
             // Unregister from VFS
             vfs_server::unregister_mount(mount_point);
-            return true;
+            return Some(0);
         }
     }
-    false
+    None
 }
 
 
