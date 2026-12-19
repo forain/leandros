@@ -308,6 +308,41 @@ fn case_mapcount() -> u32 {
     r
 }
 
+/// vm.max_map_count is writable: lower it to 2000, hit the new cap (ENOMEM, a split at the cap refused),
+/// raise it again and the same split succeeds. Always restored to the default.
+fn case_mapcount_w() -> u32 {
+    const P: &str = "/proc/sys/vm/max_map_count";
+    let old = std::fs::read_to_string(P).unwrap_or_default().trim().to_string();
+    if old.is_empty() { return fail("mapcount_w", "cannot read max_map_count".into()); }
+    if std::fs::write(P, "2000\n").is_err() { return fail("mapcount_w", "write 2000 refused".into()); }
+    let (st, cnt, er, secs) = supervised(|| {
+        let x = unsafe { mmap(std::ptr::null_mut(), 3 * 4096, 3, 0x22, -1, 0) };
+        if x as isize == -1 { return (0, errno()); }
+        let mut n = 1usize;
+        loop {
+            let p = unsafe { mmap(std::ptr::null_mut(), 4096, (n & 1) as i32, 0x22, -1, 0) };
+            if p as isize == -1 { break; }
+            n += 1;
+            if n > 5_000 { return (n, 9100); }
+        }
+        let e = errno();
+        if n < 1_900 || n > 2_010 { println!("mapcount_w: refused at {n} maps, cap 2000"); return (n, 9101); }
+        let mid = unsafe { x.add(4096) };
+        let r = unsafe { mprotect(mid, 4096, 0) };
+        if r != -1 || errno() != ENOMEM { println!("mapcount_w: split at cap returned {r} errno {}", errno()); return (n, 9102); }
+        if std::fs::write(P, "3000\n").is_err() { return (n, 9103); }
+        let r = unsafe { mprotect(mid, 4096, 0) };
+        if r != 0 { println!("mapcount_w: split after raising the cap failed errno {}", errno()); return (n, 9104); }
+        unsafe { *x = 1; *x.add(8192) = 2; }
+        (n, e)
+    });
+    let _ = std::fs::write(P, format!("{old}\n"));
+    let r = verdict("mapcount_w", st, cnt, er, secs, "maps");
+    let now = std::fs::read_to_string(P).unwrap_or_default();
+    if now.trim() != old { return fail("mapcount_w", format!("max_map_count not restored: {now:?}")); }
+    r
+}
+
 /// Sample the lowest free_pages seen while `f` runs (a 10 ms poller thread).
 fn min_free_during<T>(f: impl FnOnce() -> T) -> (T, i64) {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -590,6 +625,7 @@ fn main() {
     if on("hog") { f += case_hog(); }
     if on("threads") { f += case_threads(); }
     if on("mapcount") { f += case_mapcount(); }
+    if on("mapcount_w") { f += case_mapcount_w(); }
     // after the destructive cases on purpose: open() must survive the memory they fragment
     if on("trunc_big") { f += case_trunc_big(); }
     if on("write_pressure") { f += case_write_pressure(); }

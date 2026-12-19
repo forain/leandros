@@ -3245,10 +3245,11 @@ fn proc_root_on_synth(dir: &[u8]) -> bool { dir == b"/proc" && PROC_SYNTH_ON.loa
 /// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
 /// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
 #[derive(Clone, Copy)]
-enum SysK { Net(usize), NsLim(usize), Inot(usize), DropCaches, Duid, CdevSelf }
+enum SysK { Net(usize), NsLim(usize), Inot(usize), DropCaches, MapCount, Duid, CdevSelf }
 fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
     match path {
         b"/proc/sys/vm/drop_caches" => return Some(SysK::DropCaches),
+        b"/proc/sys/vm/max_map_count" => return Some(SysK::MapCount),
         b"/proc/sys/net/ipv6/dhcp6_duid" => return Some(SysK::Duid),
         b"/proc/sys/kernel/cdev_selftest" if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) => return Some(SysK::CdevSelf),
         _ => {}
@@ -3261,6 +3262,7 @@ fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
 pub fn proc_sys_files() -> alloc::vec::Vec<alloc::string::String> {
     let mut v = alloc::vec::Vec::new();
     v.push(alloc::string::String::from("sys/vm/drop_caches"));
+    v.push(alloc::string::String::from("sys/vm/max_map_count"));
     v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
     if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) { v.push(alloc::string::String::from("sys/kernel/cdev_selftest")); }
     for c in 1..sched::ns::LIMIT_N { v.push(alloc::format!("sys/user/{}", core::str::from_utf8(sched::ns::LIMIT_NAMES[c]).unwrap_or(""))); }
@@ -3290,6 +3292,7 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
         SysK::NsLim(c) => { let l = oom_text(sched::ns::limit_in(sched::ns::userns_of(pid), c) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
+        SysK::MapCount => { let l = oom_text(mm::vmm::max_map_count().min(i32::MAX as usize) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::CdevSelf => out.extend_from_slice(b"+<path> <minor> | -<minor>\n"),
         SysK::Duid => {
             let (du, n) = sched::ns::dhcp6_duid();
@@ -3344,6 +3347,13 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
         SysK::Inot(k) => {
             let v = num(trim_nl(&data[..count.min(15)]))? as usize;
             inotify::limit_set(k, v).map(|_| count)
+        }
+        SysK::MapCount => {
+            // Linux: any non-negative int (proc_dointvec_minmax, min 0).
+            let v = num(trim_nl(&data[..count.min(15)]))?;
+            if v > i32::MAX as u64 { return Err(-22); }
+            mm::vmm::set_max_map_count(v as usize);
+            Ok(count)
         }
         SysK::DropCaches => {
             let t = trim_nl(&data[..count.min(15)]);
@@ -5282,7 +5292,6 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/kernel/threads-max", data: b"32768\n" },
     RamEntry { path: b"/proc/sys/fs/mount-max", data: b"100000\n" },
     RamEntry { path: b"/proc/sys/vm/overcommit_memory", data: b"0\n" },
-    RamEntry { path: b"/proc/sys/vm/max_map_count", data: b"65530\n" },
     // Id the kernel shows for an unmapped uid/gid (ns::OVERFLOW_ID), and the
     // user-namespace limit (ns::NS_MAX - 1 usable). Read-only.
     RamEntry { path: b"/proc/sys/kernel/overflowuid", data: b"65534\n" },

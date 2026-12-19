@@ -108,6 +108,79 @@ impl PageVec {
     /// Number of non-zero slots.
     pub fn count_present(&self) -> usize { self.present().count() }
 
+    /// Fallible `resize`: growing reserves the chunk-header table with
+    /// `try_reserve_exact` (a very large mapping needs a big contiguous
+    /// table); `false` leaves the vector unchanged.
+    pub fn try_resize(&mut self, n: usize) -> bool {
+        if n > self.len {
+            let want = (n + CHUNK - 1) / CHUNK;
+            if want > self.chunks.len() && self.chunks.try_reserve_exact(want - self.chunks.len()).is_err() { return false; }
+        }
+        self.resize(n, 0);
+        true
+    }
+
+    /// Make slots `[lo, hi)` writable without allocating: grow to `hi` and
+    /// give each touched chunk its backing up to the highest slot used.
+    /// After `true`, `self[i] = ..` for `i` in the range never allocates.
+    /// `false` (allocation failed) may leave the length grown; harmless.
+    pub fn try_prepare(&mut self, lo: usize, hi: usize) -> bool {
+        if hi <= lo { return true; }
+        if self.len < hi && !self.try_resize(hi) { return false; }
+        let mut i = lo;
+        while i < hi {
+            let ci = i / CHUNK;
+            let take = (CHUNK - i % CHUNK).min(hi - i);
+            let need = i % CHUNK + take;
+            let c = &mut self.chunks[ci];
+            if c.len() < need {
+                if c.capacity() < need {
+                    let want = need.next_power_of_two().min(CHUNK);
+                    if c.try_reserve_exact(want - c.len()).is_err() { return false; }
+                }
+                c.resize(need, 0);
+            }
+            i += take;
+        }
+        true
+    }
+
+    /// Fallible `set_run`: nothing is allocated after the reservation, so
+    /// `false` leaves every slot untouched.
+    pub fn try_set_run(&mut self, start: usize, base: usize, n: usize) -> bool {
+        if !self.try_prepare(start, start + n) { return false; }
+        self.set_run(start, base, n);
+        true
+    }
+
+    /// Fallible `split_off`: all allocation happens first, `None` leaves
+    /// `self` unchanged.
+    pub fn try_split_off(&mut self, at: usize) -> Option<PageVec> {
+        if at >= self.len { return Some(PageVec::new()); }
+        let mut tail = PageVec::new();
+        if !tail.try_resize(self.len - at) { return None; }
+        if at % CHUNK == 0 {
+            let first = at / CHUNK;
+            for (k, c) in self.chunks.drain(first..).enumerate() { tail.chunks[k] = c; }
+        } else {
+            let mut need: Vec<(usize, usize)> = Vec::new();
+            for (i, _) in self.present_from(at) {
+                let k = i - at;
+                if need.last().map_or(true, |&(c, _)| c != k / CHUNK) {
+                    if need.try_reserve(1).is_err() { return None; }
+                    need.push((k / CHUNK, 0));
+                }
+                need.last_mut().unwrap().1 = k % CHUNK + 1;
+            }
+            for &(c, n) in &need {
+                if !tail.try_prepare(c * CHUNK + n - 1, c * CHUNK + n) { return None; }
+            }
+            for (i, p) in self.present_from(at) { tail[i - at] = p; }
+        }
+        self.resize(at, 0);
+        Some(tail)
+    }
+
     /// `Vec::split_off`: keep `[0, at)`, return `[at, len)` re-based at 0.
     pub fn split_off(&mut self, at: usize) -> PageVec {
         if at >= self.len { return PageVec::new(); }
