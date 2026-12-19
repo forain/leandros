@@ -7449,7 +7449,6 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         None => {
             // try_new_boxed released the page-table root.
             if exec_cap != 0 { exec_file_release(exec_cap); }
-            if let Some((fd, _)) = tmp_img { let _ = sys_close(fd); }
             return enomem_site("execve/address-space");
         }
     };
