@@ -130,6 +130,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
 
     // /dev/video0: V4L2 capture over UVC cameras (ENODEV until one enumerates).
     crate::syscall::v4l2::init();
+    #[cfg(feature = "drv-i2c-chardev")]
+    crate::i2c_dev::init();
     crate::kvm_slot::init();
 
     // Initialize PipeWire server

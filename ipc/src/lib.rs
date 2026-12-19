@@ -9,6 +9,7 @@
 #[cfg(feature = "kernel")]
 pub mod port;
 pub mod message;
+pub mod uevent;
 #[cfg(feature = "kernel")]
 pub mod channel;
 

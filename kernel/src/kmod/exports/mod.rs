@@ -46,6 +46,8 @@ mod v3d;
 mod nvrm;
 mod vgpu;
 mod kvm;
+mod msr;
+mod i2c;
 
 /// Registry hook: forget cached owner ids of a module that is being removed.
 pub(crate) fn owner_caches_unbind(id: KmodId) { vgpu::unbind_owner(id); kvm::unbind_owner(id); }
@@ -72,7 +74,9 @@ pub use v3d::*;
 pub use nvrm::*;
 pub use vgpu::*;
 pub use v4l2::*;
+pub use i2c::*;
 pub use usbfn::*;
+pub use msr::*;
 pub use hci::*;
 pub use core_::*;
 pub use common::*;
@@ -477,6 +481,12 @@ ksymtab! {
     sym!("kapi_poll_cancel", kapi_poll_cancel),
     sym!("kapi_has_signal", kapi_has_signal),
     sym!("kapi_cred_of", kapi_cred_of),
+    sym!("kapi_i2c_adapter_register", kapi_i2c_adapter_register),
+    sym!("kapi_i2c_adapter_unregister", kapi_i2c_adapter_unregister),
+    sym!("kapi_i2c_smbus", kapi_i2c_smbus),
+    sym!("kapi_i2c_client_register", kapi_i2c_client_register),
+    sym!("kapi_i2c_client_unregister", kapi_i2c_client_unregister),
+    sym!("kapi_i2c_claim_io", kapi_i2c_claim_io),
     sym!("kapi_chrdev_register", kapi_chrdev_register),
     sym!("kapi_chrdev_unregister", kapi_chrdev_unregister),
     sym!("kapi_fd_chrdev", kapi_fd_chrdev),

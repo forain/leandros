@@ -156,6 +156,21 @@ config PSMOUSE
 	depends on ARCH_X86_64
 	default y
 
+config I2C
+	bool "I2C / SMBus core"
+	default y
+	help
+	  Adapter registry, SMBus emulation and the write policy gate (SMBus data writes to
+	  SPD/EC/battery addresses are refused). No hardware access by itself.
+
+config I2C_CHARDEV
+	bool "/dev/i2c-N (Linux i2c-dev ABI)"
+	depends on I2C
+	default y
+	help
+	  Reads and QUICK probes work for root; other writes return EPERM unless the
+	  command line has i2c.dev_write=1. SPD (0x50-0x57) and 0x08-0x0B are never written.
+
 config I2C_HID
 	bool "I2C HID (+ DesignWare I2C, ACPI I2C, precision touchpad)"
 	depends on ARCH_X86_64

@@ -12,6 +12,7 @@ use crate::rtnetlink as rt;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
+pub const NETLINK_KOBJECT_UEVENT: usize = 15;
 const MSG_TRUNC_F: usize = 0x20;
 const MAX_REQ: usize = 64 * 1024;
 const MAX_QUEUED: usize = 64;
@@ -27,8 +28,12 @@ struct NlSock {
     /// connect(2) destination (pid, groups); only the kernel (pid 0) is meaningful.
     peer: Option<(u32, u32)>,
     q: VecDeque<Vec<u8>>,
+    /// SO_PASSCRED: recvmsg attaches the sender's credentials (the kernel's: pid 0, uid 0).
+    passcred: bool,
     /// Bumped on every enqueue: the poll edge sequence.
     gen: u64,
+    /// A uevent was dropped on queue overflow: the next recv fails once with ENOBUFS.
+    overrun: bool,
 }
 
 /// RTMGRP_* bits a NETLINK_ROUTE socket can bind (or NETLINK_ADD_MEMBERSHIP
@@ -60,7 +65,7 @@ pub fn create(ofd: u32, tgid: u32, netns: u16, proto: usize) {
     // bwrap checks nlmsg_pid == getpid() inside its new pid namespace.
     let vn = sched::pidns::pidns_of(tgid);
     let portid = if vn != 0 { sched::pidns::to_v(vn, tgid) } else { tgid };
-    m.insert(ofd, NlSock { pid: portid, ns: sched::ns::NsRef::get(netns), groups: 0, proto, peer: None, q: VecDeque::new(), gen: 0 });
+    m.insert(ofd, NlSock { pid: portid, ns: sched::ns::NsRef::get(netns), groups: 0, proto, peer: None, q: VecDeque::new(), passcred: false, gen: 0, overrun: false });
     NL_EVER.store(1, Ordering::Release);
 }
 
@@ -87,7 +92,7 @@ pub fn of(pid: u32, fd: usize) -> Option<u32> {
 
 /// (readable, edge sequence) for poll.
 pub fn poll_state(ofd: u32) -> (bool, u64) {
-    NL.lock().get(&ofd).map_or((false, 0), |s| (!s.q.is_empty(), s.gen))
+    NL.lock().get(&ofd).map_or((false, 0), |s| (!s.q.is_empty() || s.overrun, s.gen))
 }
 
 pub fn bind(ofd: u32, addr_ptr: usize, addrlen: usize) -> Message {
@@ -209,6 +214,7 @@ fn trace_rep(replies: &[Vec<u8>], ns: u16) {
 /// A request arrived: queue the replies and wake pollers. Returns the length.
 pub fn send(ofd: u32, data: &[u8]) -> Message {
     let (pid, ns, proto) = match NL.lock().get(&ofd) { Some(s) => (s.pid, s.ns.id(), s.proto), None => return err_reply(-9) };
+    if proto == NETLINK_KOBJECT_UEVENT { return val_reply(data.len() as u64); } // receive-only
     if proto == crate::nfnl::NETLINK_NETFILTER {
         let admin = sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), 12);
         let replies = crate::nfnl::handle(ns, pid, admin, data);
@@ -284,6 +290,7 @@ pub fn send_msg(ofd: u32, msghdr_ptr: usize) -> Message {
 fn next(ofd: u32, peek: bool) -> Result<Vec<u8>, i32> {
     let mut m = NL.lock();
     let s = m.get_mut(&ofd).ok_or(-9)?;
+    if s.overrun { s.overrun = false; return Err(-105); }
     if peek { s.q.front().cloned().ok_or(-11) } else { s.q.pop_front().ok_or(-11) }
 }
 
@@ -292,7 +299,7 @@ pub fn recv(ofd: u32, buf_ptr: usize, len: usize, addr_ptr: usize, addrlen_ptr: 
     let n = d.len().min(len);
     if n > 0 && !ucopy_out(buf_ptr, &d[..n]) { return err_reply(-14); }
     if addr_ptr != 0 && addrlen_ptr != 0 {
-        let sa = rt::sockaddr_nl(0, 0);
+        let sa = rt::sockaddr_nl(0, src_groups(ofd));
         let cap = sched::uaccess::read_user::<u32>(addrlen_ptr).unwrap_or(0) as usize;
         if !ucopy_out(addr_ptr, &sa[..cap.min(12)]) || !wr_user(addrlen_ptr, 12u32) { return err_reply(-14); }
     }
@@ -317,12 +324,52 @@ pub fn recv_msg(ofd: u32, msghdr_ptr: usize, flags: usize) -> Message {
     }
     if name_ptr != 0 {
         let cap = sched::uaccess::read_user::<u32>(msghdr_ptr + 8).unwrap_or(0) as usize;
-        let sa = rt::sockaddr_nl(0, 0);
+        let sa = rt::sockaddr_nl(0, src_groups(ofd));
         if !ucopy_out(name_ptr, &sa[..cap.min(12)]) || !wr_user(msghdr_ptr + 8, 12u32) { return err_reply(-14); }
     }
     let truncated = off < d.len();
-    unsafe { write_msg_tail(msghdr_ptr, 0, if truncated { MSG_TRUNC } else { 0 }); }
+    let mut ctl = 0usize;
+    let mut ctrunc = false;
+    if NL.lock().get(&ofd).map_or(false, |s| s.passcred) {
+        // struct cmsghdr { len=CMSG_LEN(12), SOL_SOCKET, SCM_CREDENTIALS } + struct ucred { pid 0, uid 0, gid 0 }: sent by the kernel.
+        let (cptr, ccap) = (rd(32).unwrap_or(0), rd(40).unwrap_or(0));
+        if cptr != 0 && ccap >= 28 {
+            let mut c = [0u8; 28];
+            c[..8].copy_from_slice(&28usize.to_ne_bytes());
+            c[8..12].copy_from_slice(&1i32.to_ne_bytes());
+            c[12..16].copy_from_slice(&2i32.to_ne_bytes());
+            if ucopy_out(cptr, &c) { ctl = if ccap >= 32 { 32 } else { 28 }; }
+        } else { ctrunc = true; }
+    }
+    unsafe { write_msg_tail(msghdr_ptr, ctl, (if truncated { MSG_TRUNC } else { 0 }) | if ctrunc { 8 } else { 0 }); }
     val_reply(if flags & MSG_TRUNC_F != 0 { d.len() } else { off } as u64)
+}
+
+/// Source nl_groups of a received datagram: kernel uevents come from multicast group 1.
+fn src_groups(ofd: u32) -> u32 {
+    NL.lock().get(&ofd).map_or(0, |s| if s.proto == NETLINK_KOBJECT_UEVENT { 1 } else { 0 })
+}
+
+/// SO_PASSCRED on a netlink socket.
+pub fn set_passcred(ofd: u32, on: bool) {
+    if let Some(s) = NL.lock().get_mut(&ofd) { s.passcred = on; }
+}
+
+/// Multicast one encoded kernel uevent to the init-namespace sockets bound to group 1.
+pub fn uevent_deliver(msg: &[u8]) {
+    let mut keys = Vec::new();
+    {
+        let mut m = NL.lock();
+        for (&ofd, s) in m.iter_mut() {
+            if s.proto != NETLINK_KOBJECT_UEVENT || s.groups & 1 == 0 { continue; }
+            // init netns and netns owned by the init userns (rootful containers); rootless ones get none.
+            let id = s.ns.id();
+            if id != 0 && sched::ns::owner_userns(2, id) != 0 { continue; }
+            if s.q.len() < MAX_QUEUED { s.q.push_back(msg.to_vec()); } else { s.overrun = true; }
+            s.gen += 1; keys.push(sock_state_key(ofd));
+        }
+    }
+    if !keys.is_empty() { sock_state_moved(&keys); }
 }
 
 /// NETLINK_ADD_MEMBERSHIP (1) / NETLINK_DROP_MEMBERSHIP (2) on a netlink socket.

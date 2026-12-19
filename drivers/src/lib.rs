@@ -47,6 +47,8 @@ pub mod acpi_power;
 /// HID report-descriptor parser (pure logic, host-tested; lane lapi2c).
 pub mod hid_desc;
 pub mod hid_ptp;
+/// In-kernel I2C/SMBus core, /dev/i2c-N ioctl logic and the test stub adapter (lane i2ccore).
+pub mod i2c;
 /// ACPI I2C slave discovery, DesignWare I2C master, HID-over-I2C probe (lane lapi2c).
 #[cfg(all(target_arch = "x86_64", feature = "drv-i2c-hid"))]
 pub mod i2c_acpi;
