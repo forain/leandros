@@ -317,11 +317,15 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             let pinned_before = c.copied_pinned;
             let mut dst_lazy_pages = crate::pagevec::PageVec::new();
             let mut dst_lazy_count = 0usize;
-            dst_lazy_pages.resize(n_pages, 0);
             // The parent keeps the original frame of every page; the child's copy of a
             // DMA-pinned page differs from it, so the two vectors can no longer be one.
             let mut src_lazy_pages = crate::pagevec::PageVec::new();
-            src_lazy_pages.resize(n_pages, 0);
+            // Every allocation of this block happens here, before the parent
+            // or the frames are touched: out of memory fails the fork.
+            let dst_written = match try_clone_words(&region.written) { Some(w) => w, None => return Err(CloneErr::Oom) };
+            if !dst_lazy_pages.try_prepare(0, n_pages) || !src_lazy_pages.try_prepare(0, n_pages) {
+                return Err(CloneErr::Oom);
+            }
             for i in 0..n_pages {
                 let phys = region.phys + i * PAGE_SIZE;
                 src_lazy_pages[i] = phys;
@@ -374,7 +378,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 prot: region.prot, map_flags: region.map_flags,
                 file_cap: region.file_cap, file_off: region.file_off,
                 file_len: region.file_len, cow: !is_shared,
-                written: region.written.clone(),
+                written: dst_written,
                 shm: region.shm.clone(), shm_pgoff: region.shm_pgoff, vmo: region.vmo, fa: region.fa,
             });
             if c.copied_pinned != pinned_before {
@@ -388,6 +392,10 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             // Already per-page tracked (ordinary lazy mmap/heap, or a region
             // that went through this same conversion in an earlier fork).
             if !c.started {
+                // Allocate first: a failure must not leave retains behind.
+                let mut dst_lazy_pages = crate::pagevec::PageVec::new();
+                if !dst_lazy_pages.try_resize(region.lazy_pages.len()) { return Err(CloneErr::Oom); }
+                let dst_written = match try_clone_words(&region.written) { Some(w) => w, None => return Err(CloneErr::Oom) };
                 // Per-region bookkeeping, once. The child VMA holds its own
                 // reference to any backing file: pages still absent after the
                 // fork are demand-read by whichever side touches them first,
@@ -397,8 +405,6 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 }
                 crate::vmm::vmo_retain(region.vmo);
                 if !is_shared { region.cow = true; }
-                let mut dst_lazy_pages = crate::pagevec::PageVec::new();
-                dst_lazy_pages.resize(region.lazy_pages.len(), 0);
                 *dst_slot = Some(VmaRegion {
                     start:      region.start,
                     end:        region.end,
@@ -413,7 +419,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                     file_off:   region.file_off,
                     file_len:   region.file_len,
                     cow:        !is_shared,
-                    written:    region.written.clone(),
+                    written:    dst_written,
                     // Shared anonymous memory: the child names the same object, so
                     // a page either side first touches after the fork is still one
                     // page (see `crate::shmem`).
@@ -432,6 +438,9 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             for (i, phys) in region.lazy_pages.present_from(c.page) {
                 if spent >= budget_pages { c.page = i; return Ok(false); }
                 if skip_clean && region.fork_skippable(i, phys) { continue; }
+                // The child's table slot first (its chunk may need memory):
+                // nothing is referenced or copied yet when this fails.
+                if !dst_region.lazy_pages.try_prepare(i, i + 1) { return Err(CloneErr::Oom); }
                 if !is_shared {
                     // DMA-pinned private page: the parent keeps the frame and
                     // its mapping untouched; the child gets an eager copy.
@@ -475,4 +484,13 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
         if spent >= budget_pages && c.region < src.regions.len() { return Ok(false); }
     }
     Ok(true)
+}
+
+/// `Vec::clone` for the written bitmap without the infallible allocation.
+fn try_clone_words(v: &Vec<u64>) -> Option<Vec<u64>> {
+    let mut out = Vec::new();
+    if !v.is_empty() && crate::failinj::fail(crate::failinj::FORK) { return None; }
+    out.try_reserve_exact(v.len()).ok()?;
+    out.extend_from_slice(v);
+    Some(out)
 }

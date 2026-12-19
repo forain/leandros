@@ -7900,7 +7900,15 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             // No frame for a user page: OOM policy (sched/src/oom.rs), then retry
             // the access. Nothing left to kill: pid 1 waits for memory to come
             // back; anyone else dies of the fault, as before.
-            if oom::on_fault_oom() { return true; }
+            // A failed kernel-heap allocation (a multi-page PageVec directory or
+            // written bitmap: one buddy block of order > 0) is also Fault::Oom,
+            // but frames are not short, so the OOM policy says "retry" at once and
+            // the same fault would come back forever. Bound that: the same task at
+            // the same page failing again with frames available is retried a few
+            // times, then fails like an OOM with nothing to kill.
+            if !mm::buddy::below_reserve(64) {
+                if oom_heap_retry(pid, addr) { yield_now("oom: heap retry"); return true; }
+            } else if oom::on_fault_oom() { return true; }
             if current_tgid() == 1 { yield_now("oom: init waits"); return true; }
             if !quiet { report_segv(pid, addr, is_write); }
             false
@@ -7915,6 +7923,26 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             false
         }
     }
+}
+
+/// Per-CPU streak of Fault::Oom with frames available: (tid, page, count, last ns).
+static OOM_HEAP_STREAK: [[core::sync::atomic::AtomicU64; 4]; MAX_CPUS] =
+    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 4] }; MAX_CPUS];
+/// Retries of one (task, page) heap-OOM fault before it fails.
+const OOM_HEAP_RETRIES: u64 = 16;
+
+/// May the heap-OOM fault of `pid` at `addr` be retried? False after
+/// [`OOM_HEAP_RETRIES`] consecutive ones (within 1 s of each other) on this CPU.
+fn oom_heap_retry(pid: Pid, addr: usize) -> bool {
+    let s = &OOM_HEAP_STREAK[unsafe { cpu_id() } % MAX_CPUS];
+    let now = unsafe { arch_monotonic_ns() };
+    let (tid, page) = (pid as u64, (addr & !0xfff) as u64);
+    let same = s[0].load(Ordering::Relaxed) == tid && s[1].load(Ordering::Relaxed) == page
+        && now.saturating_sub(s[3].load(Ordering::Relaxed)) < 1_000_000_000;
+    let n = if same { s[2].load(Ordering::Relaxed) + 1 } else { 1 };
+    s[0].store(tid, Ordering::Relaxed); s[1].store(page, Ordering::Relaxed);
+    s[2].store(n, Ordering::Relaxed); s[3].store(now, Ordering::Relaxed);
+    n <= OOM_HEAP_RETRIES
 }
 
 /// The faulting PC, recorded by the arch fault handler just before it calls
