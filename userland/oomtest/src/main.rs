@@ -10,6 +10,9 @@
 //!   forkbomb  -- fork sleeping children until fork fails (cap 20000)
 //!   hog       -- mmap + touch anonymous memory until killed or ENOMEM
 //!   threads   -- spawn parked threads until spawn fails (cap 40000)
+//!   bounds    -- user-sized lengths (console read/write/writev, readv, poll/ppoll
+//!                nfds, UDP/ICMP sendto, mq_send) are refused with the Linux errno
+//!                or a short count, as an unprivileged user; no heap panic
 //!   after     -- init alive, a command still runs, memory came back
 //!
 //! A case passes when the victim ended with ENOMEM/EAGAIN or SIGKILL (never
@@ -41,11 +44,26 @@ extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn mremap(old: *mut u8, old_len: usize, new_len: usize, flags: i32, ...) -> *mut u8;
     fn __errno_location() -> *mut i32;
+    fn setuid(uid: u32) -> i32;
+    fn setgid(gid: u32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    fn writev(fd: i32, iov: *const Iov, cnt: i32) -> isize;
+    fn readv(fd: i32, iov: *const Iov, cnt: i32) -> isize;
+    fn poll(fds: *mut u8, nfds: u64, timeout: i32) -> i32;
+    fn ppoll(fds: *mut u8, nfds: u64, ts: *const [i64; 2], sig: *const u8) -> i32;
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn sendto(fd: i32, buf: *const u8, len: usize, flags: i32, addr: *const u8, alen: u32) -> isize;
+    fn mq_open(name: *const std::ffi::c_char, oflag: i32, mode: u32, attr: *const u8) -> i32;
+    fn mq_send(q: i32, msg: *const u8, len: usize, prio: u32) -> i32;
+    fn mq_unlink(name: *const std::ffi::c_char) -> i32;
     fn mount(src: *const std::ffi::c_char, tgt: *const std::ffi::c_char, fs: *const std::ffi::c_char, flags: u64, data: *const std::ffi::c_void) -> i32;
     fn umount(tgt: *const std::ffi::c_char) -> i32;
     fn mkdir(p: *const std::ffi::c_char, m: u32) -> i32;
     fn rmdir(p: *const std::ffi::c_char) -> i32;
 }
+
+#[repr(C)]
+struct Iov { base: *const u8, len: usize }
 
 const ENOMEM: i32 = 12;
 const WP_MIB: usize = 384;
@@ -509,6 +527,108 @@ fn case_pagecache_fill() -> u32 {
     gate_verdict("pagecache_fill", "read", &base, minfree, read_mib, er)
 }
 
+/// Lane kbound: sizes a user controls must be refused or clamped before the
+/// kernel allocates for them. Runs as an unprivileged user; every call below
+/// used to ask the heap for the full length. Returns the failure count.
+fn case_bounds() -> u32 {
+    const EINVAL: i32 = 22;
+    const EFAULT: i32 = 14;
+    const EMSGSIZE: i32 = 90;
+    const HUGE: usize = 1 << 45;
+    let (st, bad, _, secs) = supervised(|| {
+        let mut bad = 0usize;
+        unsafe { setgid(65534); setuid(65534); }
+        // One mapped page of 'x', followed by an unmapped hole.
+        let buf = unsafe { mmap(std::ptr::null_mut(), 8192, 3, 0x22, -1, 0) };
+        if buf as isize == -1 { return (1, 0); }
+        unsafe { std::ptr::write_bytes(buf, b'.', 4096); munmap(buf.add(4096), 4096); }
+        let mut chk = |what: &str, ok: bool, got: String| {
+            if !ok { println!("bounds: FAIL {what}: {got}"); bad += 1; }
+        };
+        // errno of the last call, or 0 on success.
+        let r = |v: isize| if v < 0 { errno() } else { 0 };
+        // A short count (1..=page) or EFAULT is what Linux answers for a huge
+        // count over one mapped page; anything larger would mean a kernel copy of HUGE.
+        let short_or_fault = |v: isize| (v >= 1 && v <= 4096) || (v < 0 && errno() == EFAULT);
+
+        // console write / writev: stdout is the console in the test harness.
+        let w = unsafe { write(1, buf, HUGE) };
+        chk("write(1, huge)", short_or_fault(w), format!("{w} errno {}", errno()));
+        let w = unsafe { write(1, 0x1000 as *const u8, HUGE) };
+        chk("write(1, unmapped, huge)", w < 0 && errno() == EFAULT, format!("{w} errno {}", errno()));
+        let iov = Iov { base: buf, len: HUGE };
+        let w = unsafe { writev(1, &iov, 1) };
+        chk("writev(1, huge len)", short_or_fault(w), format!("{w} errno {}", errno()));
+        let iovs: Vec<Iov> = (0..1025).map(|_| Iov { base: buf, len: 1 }).collect();
+        let w = unsafe { writev(1, iovs.as_ptr(), 1025) };
+        chk("writev(1, 1025 iovecs)", w < 0 && errno() == EINVAL, format!("{w} errno {}", errno()));
+        let w = unsafe { writev(1, iovs.as_ptr(), 1 << 28) };
+        chk("writev(1, 2^28 iovecs)", w < 0 && errno() == EINVAL, format!("{w} errno {}", errno()));
+        let v = unsafe { readv(0, iovs.as_ptr(), 1025) };
+        chk("readv(0, 1025 iovecs)", v < 0 && errno() == EINVAL, format!("{v} errno {}", errno()));
+        // import_iovec: a negative iov_len is EINVAL; access_ok runs on the full count.
+        let neg = [Iov { base: buf, len: 1 }, Iov { base: buf, len: usize::MAX }];
+        let w = unsafe { writev(1, neg.as_ptr(), 2) };
+        chk("writev(1, iov_len -1)", w < 0 && errno() == EINVAL, format!("{w} errno {}", errno()));
+        let w = unsafe { write(1, buf, usize::MAX) };
+        chk("write(1, SIZE_MAX)", w < 0 && errno() == EFAULT, format!("{w} errno {}", errno()));
+        // The vector total clamps to MAX_RW_COUNT (two 2^62 lengths are not EINVAL).
+        let two = [Iov { base: buf, len: 1 << 40 }, Iov { base: buf, len: 1 << 40 }];
+        let w = unsafe { writev(1, two.as_ptr(), 2) };
+        chk("writev(1, 2 x 2^40)", short_or_fault(w), format!("{w} errno {}", errno()));
+
+        // console read, non-blocking so an empty console answers EAGAIN.
+        unsafe { fcntl(0, 4, 0o4000); }
+        let v = unsafe { read(0, buf, HUGE) };
+        chk("read(0, huge)", v >= 0 || r(v) == 11 || r(v) == EFAULT, format!("{v} errno {}", errno()));
+        let v = unsafe { read(0, 0x1000 as *mut u8, HUGE) };
+        chk("read(0, unmapped, huge)", v >= 0 || r(v) == 11 || r(v) == EFAULT, format!("{v} errno {}", errno()));
+
+        // poll / ppoll: nfds above RLIMIT_NOFILE is EINVAL, not a table allocation.
+        let ts = [0i64, 0i64];
+        let v = unsafe { ppoll(buf, 1 << 27, &ts, std::ptr::null()) };
+        chk("ppoll(nfds 2^27)", v < 0 && errno() == EINVAL, format!("{v} errno {}", errno()));
+        let v = unsafe { ppoll(buf, 1 << 40, &ts, std::ptr::null()) };
+        chk("ppoll(nfds 2^40)", v < 0 && errno() == EINVAL, format!("{v} errno {}", errno()));
+        let v = unsafe { poll(buf, 1 << 27, 0) };
+        chk("poll(nfds 2^27)", v < 0 && errno() == EINVAL, format!("{v} errno {}", errno()));
+
+        // UDP sendto of a length past the datagram maximum: EMSGSIZE.
+        let sa: [u8; 16] = [2, 0, 0, 9, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]; // AF_INET 127.0.0.1:9
+        let u = unsafe { socket(2, 2, 0) };
+        if u >= 0 {
+            for len in [1usize << 40, HUGE, 0x7fff_f000, 65508] {
+                let v = unsafe { sendto(u, buf, len, 0, sa.as_ptr(), 16) };
+                chk(&format!("udp sendto {len:#x}"), v < 0 && errno() == EMSGSIZE, format!("{v} errno {}", errno()));
+            }
+        } else { println!("bounds: udp socket unavailable (errno {})", errno()); }
+        // ICMP datagram (ping) socket, when the user may open one.
+        let i = unsafe { socket(2, 2, 1) };
+        if i >= 0 {
+            let v = unsafe { sendto(i, buf, 1 << 40, 0, sa.as_ptr(), 16) };
+            chk("icmp sendto 2^40", v < 0 && errno() == EMSGSIZE, format!("{v} errno {}", errno()));
+            let v = unsafe { sendto(i, buf, 65516, 0, sa.as_ptr(), 16) };
+            chk("icmp sendto 65516", v < 0 && errno() == EMSGSIZE, format!("{v} errno {}", errno()));
+        } else { println!("bounds: icmp socket not permitted (errno {}), skipped", errno()); }
+
+        // mq_send past the queue's mq_msgsize: EMSGSIZE.
+        let name = c"/kbound-mq";
+        let q = unsafe { mq_open(name.as_ptr(), 0o102, 0o600, std::ptr::null()) };
+        if q >= 0 {
+            let big = vec![0u8; 1 << 20];
+            let v = unsafe { mq_send(q, big.as_ptr(), 1 << 20, 0) };
+            chk("mq_send 1 MiB", v < 0 && errno() == EMSGSIZE, format!("{v} errno {}", errno()));
+            let v = unsafe { mq_send(q, big.as_ptr(), 1 << 30, 0) };
+            chk("mq_send 1 GiB", v < 0 && errno() == EMSGSIZE, format!("{v} errno {}", errno()));
+            unsafe { mq_unlink(name.as_ptr()); }
+        } else { println!("bounds: mq_open unavailable (errno {}), skipped", errno()); }
+        (bad, 0)
+    });
+    if st != 0 { return fail("bounds", format!("supervisor status {st:#x} (killed or crashed)")); }
+    if bad != 0 { return fail("bounds", format!("{bad} case(s) wrong")); }
+    pass("bounds", format!("all refused/clamped {secs:.1}s"))
+}
+
 /// Truncate a large cached file to 0 while the buddy allocator is fragmented: the page cache must
 /// drop its page map in bounded chunks (no Vec sized by the file, so no order-8 allocation).
 fn case_trunc_big() -> u32 {
@@ -748,6 +868,7 @@ fn main() {
     if on("meas") { f += case_meas("meas"); }
     // the taskmax shape: fork from a process that has churned thousands of threads
     if on("meas2") { churn_threads(1500); f += case_meas("meas2"); }
+    if on("bounds") { f += case_bounds(); }
     if on("forkbomb") { f += case_forkbomb(); }
     if on("hog") { f += case_hog(); }
     if on("threads") { f += case_threads(); }

@@ -4871,6 +4871,7 @@ fn sys_clock_getres(_clkid: usize, res_ptr: usize) -> isize {
 
 /// sys_pread64(fd, buf, count, offset) — read from `fd` at `offset` without changing pos.
 fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize {
+    let count = rw_clamp(buf_ptr, count);
     if count == 0 { return 0; }
     if !validate_user_buf(buf_ptr, count) { return -14; }
     let mut count = count;
@@ -4930,6 +4931,7 @@ fn pread_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize) ->
 
 /// sys_pwrite64(fd, buf, count, offset) — write to `fd` at `offset` without changing pos.
 fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize {
+    let count = rw_clamp(buf_ptr, count);
     if count == 0 { return 0; }
     if !validate_user_buf(buf_ptr, count) { return -14; }
     // As for write(2): see sys_pread64. A source with an unreadable tail
@@ -5012,22 +5014,35 @@ fn iov_at(iov_ptr: usize, i: usize) -> (usize, usize) {
     (base, len)
 }
 
-/// The vector checks of Linux `import_iovec`: EINVAL past UIO_MAXIOV or when
-/// the lengths overflow ssize_t, EFAULT for an unreadable vector.
+/// The vector checks of Linux `import_iovec`: EINVAL past UIO_MAXIOV or for
+/// an `iov_len` that is negative as ssize_t, EFAULT for an unreadable vector
+/// or an iovec outside user space (access_ok on the full length). The total
+/// is not checked here: callers clamp it to MAX_RW_COUNT with `iov_budget`.
 fn check_iov(iov_ptr: usize, iovcnt: usize) -> isize {
-    const UIO_MAXIOV: usize = 1024;
     if iovcnt > UIO_MAXIOV { return -22; }
     if iovcnt == 0 { return 0; }
     if !user_readable(iov_ptr, iovcnt * 16) { return -14; }
-    let mut total: usize = 0;
     for i in 0..iovcnt {
-        let (_, len) = iov_at(iov_ptr, i);
-        total = match total.checked_add(len) {
-            Some(t) if t <= isize::MAX as usize => t,
-            _ => return -22,
-        };
+        let (base, len) = iov_at(iov_ptr, i);
+        if (len as isize) < 0 { return -22; }
+        if base.checked_add(len).map_or(true, |e| e > USER_SPACE_END) { return -14; }
     }
     0
+}
+
+/// Linux `import_iovec` clamps the vector's total to MAX_RW_COUNT: the part
+/// of an iovec of `len` bytes that still fits once `done` bytes are taken.
+#[inline(always)]
+fn iov_budget(len: usize, done: usize) -> usize {
+    len.min(MAX_RW_COUNT.saturating_sub(done))
+}
+
+/// Linux vfs_read/vfs_write: access_ok on the caller's count first, then the
+/// MAX_RW_COUNT clamp (a short count, never an error). A buffer outside user
+/// space keeps its count, so the caller's own check still answers EFAULT.
+#[inline(always)]
+fn rw_clamp(buf_ptr: usize, count: usize) -> usize {
+    if count > MAX_RW_COUNT && validate_user_buf(buf_ptr, count) { MAX_RW_COUNT } else { count }
 }
 
 /// One read or write of `len` bytes at `base` on `fd` that never blocks: a
@@ -5088,7 +5103,8 @@ fn rw_vectored(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usiz
     } else {
         for i in 0..iovcnt {
             let (base, len) = iov_at(iov_ptr, i);
-            if len == 0 { continue; }
+            let len = iov_budget(len, total as usize);
+            if len == 0 { if total as usize == MAX_RW_COUNT { break; } continue; }
             let full = len;
             let mut len = len;
             let mut bad = !validate_user_buf(base, len);
@@ -5267,6 +5283,7 @@ fn sys_times(buf_ptr: usize) -> isize {
 fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: isize) -> isize {
     // `poll(NULL, 0, ms)` is a portable sleep: nothing to probe, but the
     // timeout still has to elapse (it used to return 0 at once).
+    if nfds > vfs::fd_limit(current_pid()) { return -22; } // EINVAL: > RLIMIT_NOFILE
     let sz = nfds.saturating_mul(8);
     if nfds != 0 && !user_readable(fds_ptr, sz) { return -14; }
 
@@ -5292,6 +5309,7 @@ fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: isize) -> isize {
 /// block-then-ppoll(unblocking mask) pattern: the signal stayed blocked and
 /// the wait ran to its timeout.
 fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize, sigmask_ptr: usize, sigsetsize: usize) -> isize {
+    if nfds > vfs::fd_limit(current_pid()) { return -22; } // EINVAL: > RLIMIT_NOFILE
     let sz = nfds.saturating_mul(8);
     if nfds != 0 && !user_readable(fds_ptr, sz) { return -14; }
 
@@ -8037,8 +8055,100 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> isize {
     sys_write_impl(fd, buf_ptr, count, false)
 }
 
+/// Linux MAX_RW_COUNT (`INT_MAX & PAGE_MASK`): read/write-family counts are
+/// clamped to it, never rejected.
+const MAX_RW_COUNT: usize = 0x7fff_f000;
+/// Linux UIO_MAXIOV: the most iovecs one readv/writev takes (EINVAL above).
+const UIO_MAXIOV: usize = 1024;
+/// Console reads and writes move at most this much per bounce, so no heap
+/// buffer ever scales with a user-supplied count.
+const CONSOLE_BOUNCE: usize = 4096;
+
+/// Hand `bounce[..len]` to the console. Unless this is the `last` chunk of
+/// the write, a trailing unterminated escape sequence (at most 16 bytes) is
+/// held back and moved to the front of `bounce`: a chunk boundary must not
+/// split a CSI (the CPR query `ESC [ 6 n` is only recognised whole, and a
+/// split SGR could be spliced by another writer). Returns the bytes held.
+fn console_emit_chunk(bounce: &mut [u8; CONSOLE_BOUNCE], len: usize, last: bool) -> usize {
+    let mut end = len;
+    if !last && console_ends_mid_escape(&bounce[..len]) {
+        let from = len.saturating_sub(16);
+        if let Some(p) = bounce[from..len].iter().rposition(|&b| b == 0x1b) {
+            if from + p > 0 { end = from + p; }
+        }
+    }
+    if end > 0 { console_write_user(&bounce[..end]); }
+    let held = len - end;
+    bounce.copy_within(end..len, 0);
+    held
+}
+
+/// write(2) to the console: copy the user buffer through a fixed bounce
+/// buffer, one chunk at a time. A fault after some bytes returns the short
+/// count (EFAULT only when nothing was written).
+#[inline(never)]
+fn console_write_from_user(buf_ptr: usize, count: usize) -> isize {
+    let mut bounce = [0u8; CONSOLE_BOUNCE];
+    let mut held = 0usize;
+    let mut done = 0usize;
+    while done < count {
+        let n = (count - done).min(CONSOLE_BOUNCE - held);
+        let ok = with_current_address_space(|as_| {
+            as_.read_user_buf(buf_ptr + done, &mut bounce[held..held + n])
+        }).unwrap_or(false);
+        if !ok {
+            if done == 0 { return -14; }
+            break;
+        }
+        done += n;
+        held = console_emit_chunk(&mut bounce, held + n, done == count);
+    }
+    if held > 0 { console_emit_chunk(&mut bounce, held, true); }
+    vfs::tty_touch_console(true);
+    done as isize
+}
+
+/// writev(2) to the console, gathered through a fixed bounce buffer (kept
+/// out of `sys_writev`'s frame, which every writev pays for).
+#[inline(never)]
+fn console_writev_from_user(iov_ptr: usize, iovcnt: usize) -> isize {
+    let mut total = 0usize;
+    let mut bounce = [0u8; CONSOLE_BOUNCE];
+    let mut held = 0usize;
+    'iov: for i in 0..iovcnt {
+        if total == MAX_RW_COUNT { break; }
+        let iov_addr = iov_ptr + i * 16;
+        let [base, len] = match ua::read_user::<[usize; 2]>(iov_addr) { Some(v) => v, None => return -14 };
+        let len = len.min(MAX_RW_COUNT - total);
+        if len == 0 { continue; }
+        if !validate_user_buf(base, len) {
+            if total == 0 { return -14; }
+            break;
+        }
+        let mut pos = 0usize;
+        while pos < len {
+            let n = (len - pos).min(CONSOLE_BOUNCE - held);
+            prefault_user(base + pos, n);
+            let ok = with_current_address_space(|as_| {
+                as_.read_user_buf(base + pos, &mut bounce[held..held + n])
+            }).unwrap_or(false);
+            if !ok {
+                if total == 0 { return -14; }
+                break 'iov;
+            }
+            total += n;
+            pos += n;
+            held += n;
+            if held == CONSOLE_BOUNCE { held = console_emit_chunk(&mut bounce, held, false); }
+        }
+    }
+    if held > 0 { console_emit_chunk(&mut bounce, held, true); }
+    total as isize
+}
+
 /// `append_held`: the caller (writev) already holds this fd's append lock.
 fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, append_held: bool) -> isize {
+    let count = rw_clamp(buf_ptr, count);
     if count == 0 { return 0; }
 
     if !validate_user_buf(buf_ptr, count) { return -14; }
@@ -8062,19 +8172,8 @@ fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, append_held: bool) ->
             let jc = tty_server::console_write_check();
             if jc != 0 { return jc; }
 
-            let mut kbuf = Vec::with_capacity(count);
-            unsafe { kbuf.set_len(count); }
-
-            let ok = with_current_address_space(|as_| {
-                as_.read_user_buf(buf_ptr, &mut kbuf)
-            }).unwrap_or(false);
-
-            if !ok { return -14; }
-
             trace_fd_route(fd, "console");
-            console_write_user(kbuf.as_slice());
-            vfs::tty_touch_console(true);
-            count as isize
+            console_write_from_user(buf_ptr, count)
         }
 
         // write(2) on a socket ≡ send(fd, buf, len, 0). Without this route
@@ -8181,6 +8280,7 @@ fn console_ends_mid_escape(buf: &[u8]) -> bool {
 /// case an immediately-empty queue returns EAGAIN instead. All other fds
 /// route through VFS.
 fn sys_read_impl(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize {
+    let count = rw_clamp(buf_ptr, count);
     match fd {
         // Only take the serial fast path if fd 0 hasn't been dup2'd to a real
         // VFS target (e.g. a pipe feeding a child's stdin) — see fd_redirected's
@@ -8267,8 +8367,9 @@ fn sys_read_impl(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> is
                 }
             };
 
-            let mut kbuf = Vec::with_capacity(count);
-            unsafe { kbuf.set_len(count); }
+            // A tty read may return fewer bytes than asked: bound the bounce.
+            let count = count.min(CONSOLE_BOUNCE);
+            let mut kbuf = alloc::vec![0u8; count];
 
             kbuf[0] = first;
             let mut n = 1usize;
@@ -8375,7 +8476,8 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> isize {
 fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
     if iovcnt == 0 { return 0; }
     // Each `struct iovec` is { base: *const u8 (8 bytes), len: usize (8 bytes) }.
-    if !validate_user_buf(iov_ptr, iovcnt.saturating_mul(16)) { return -14; }
+    let e = check_iov(iov_ptr, iovcnt);
+    if e != 0 { return e; }
     let pid = current_pid();
     // The console fast path applies only to a stdio fd that has NOT been
     // redirected — the same rule sys_write follows. Without the fd_redirected
@@ -8395,25 +8497,10 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
         // text it colours, which is how spliced control sequences appeared in
         // the session log (see CONSOLE_OUT_LOCK). The copy is also what makes
         // holding that lock safe — the UART loop must never touch user memory.
-        let mut total: isize = 0;
-        let mut kbuf: Vec<u8> = Vec::new();
-        for i in 0..iovcnt {
-            let iov_addr = iov_ptr + i * 16;
-            let [base, len] = match ua::read_user::<[usize; 2]>(iov_addr) { Some(v) => v, None => return -14 };
-            if len == 0 { continue; }
-            if !validate_user_buf(base, len) { return -14; }
-            prefault_user(base, len);
-            let off = kbuf.len();
-            if kbuf.try_reserve(len).is_err() { return -12; }
-            kbuf.resize(off + len, 0);
-            let ok = with_current_address_space(|as_| {
-                as_.read_user_buf(base, &mut kbuf[off..])
-            }).unwrap_or(false);
-            if !ok { return -14; }
-            total = total.saturating_add(len as isize);
-        }
-        if !kbuf.is_empty() { console_write_user(kbuf.as_slice()); }
-        return total;
+        // The gather buffer holds at most CONSOLE_BOUNCE bytes: it is flushed
+        // each time it fills, so its size never follows the user's lengths.
+        // The total is clamped to MAX_RW_COUNT like write(2).
+        return console_writev_from_user(iov_ptr, iovcnt);
     }
     // A writev is ONE write operation. Record-oriented targets must see the
     // gathered iovecs as a single record (a tap frame, a datagram, a message):
@@ -8485,10 +8572,13 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
     let _append = append_lock_for(pid, fd).map(|m| m.lock());
     let append_held = _append.is_some();
     let mut total: isize = sock_skip as isize;
+    let mut taken = 0usize; // vector bytes consumed, for the MAX_RW_COUNT clamp
     for i in 0..iovcnt {
         let iov_addr = iov_ptr + i * 16;
-        let [mut base, mut len] = match ua::read_user::<[usize; 2]>(iov_addr) { Some(v) => v, None => return -14 };
-        if len == 0 { continue; }
+        let [mut base, len] = match ua::read_user::<[usize; 2]>(iov_addr) { Some(v) => v, None => return -14 };
+        let mut len = iov_budget(len, taken);
+        taken += len;
+        if len == 0 { if taken == MAX_RW_COUNT { break; } continue; }
         if sock_skip >= len { sock_skip -= len; continue; }
         base += sock_skip; len -= sock_skip; sock_skip = 0;
         let n = sys_write_impl(fd, base, len, append_held);
@@ -8502,7 +8592,8 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
 /// sys_readv(fd, iov, iovcnt) — scatter-gather read, one iovec at a time via VFS.
 fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
     if iovcnt == 0 { return 0; }
-    if !validate_user_buf(iov_ptr, iovcnt.saturating_mul(16)) { return -14; }
+    let e = check_iov(iov_ptr, iovcnt);
+    if e != 0 { return e; }
     match fd {
         0 => {
             // Delegate to sys_read for the first non-empty iov.
@@ -8532,7 +8623,8 @@ fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
             for i in 0..iovcnt {
                 let iov_addr = iov_ptr + i * 16;
                 let [base, len] = match ua::read_user::<[usize; 2]>(iov_addr) { Some(v) => v, None => return -14 };
-                if len == 0 { continue; }
+                let len = iov_budget(len, total as usize);
+                if len == 0 { if total as usize == MAX_RW_COUNT { break; } continue; }
                 let n = if first { sys_read(fd, base, len) }
                         else { sys_recvfrom(fd, base, len, MSG_DONTWAIT, 0, 0) };
                 first = false;
@@ -8564,7 +8656,8 @@ fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
             for i in 0..iovcnt {
                 let iov_addr = iov_ptr + i * 16;
                 let [base, len] = match ua::read_user::<[usize; 2]>(iov_addr) { Some(v) => v, None => return -14 };
-                if len == 0 { continue; }
+                let len = iov_budget(len, total as usize);
+                if len == 0 { if total as usize == MAX_RW_COUNT { break; } continue; }
                 if !validate_user_buf(base, len) { return -14; }
                 let full = len;
                 let mut len = len;
@@ -16202,6 +16295,7 @@ fn uxtrace(tag: &str, pid: u32, fd: usize, v: isize) {
 
 fn sys_sendto(sockfd: usize, buf_ptr: usize, len: usize,
               flags: usize, addr_ptr: usize, addrlen: usize) -> isize {
+    let len = len.min(MAX_RW_COUNT);
     if len != 0 && !validate_user_buf(buf_ptr, len) { return -14; }
     let pid = current_pid();
     let mut msg = make_vfs_msg(net_server::NET_SEND,
@@ -16221,6 +16315,7 @@ fn sys_sendto(sockfd: usize, buf_ptr: usize, len: usize,
 
 fn sys_recvfrom(sockfd: usize, buf_ptr: usize, len: usize,
                 flags: usize, addr_ptr: usize, addrlen_ptr: usize) -> isize {
+    let len = len.min(MAX_RW_COUNT);
     if len != 0 && !validate_user_buf(buf_ptr, len) { return -14; }
     let pid = current_pid();
     let msg = make_vfs_msg(net_server::NET_RECV,
@@ -20998,8 +21093,14 @@ fn sys_mq_unlink(name_ptr: usize) -> isize {
 }
 
 fn sys_mq_timedsend(fd: usize, msg_ptr: usize, len: usize, prio: usize, ts_ptr: usize) -> isize {
+    // Linux do_mq_timedsend order: EINVAL for the priority, EBADF for the fd
+    // and for a queue not open for writing, then EMSGSIZE, then the copy.
+    if prio >= 32768 { return -22; } // MQ_PRIO_MAX
     let (slot, fl) = match vfs::mqueue::lookup_fd(current_pid(), fd) { Ok(v) => v, Err(e) => return e };
+    if fl & 3 == 0 { return -9; } // O_RDONLY
     if len > (1 << 20) { return -90; }
+    // EMSGSIZE against the queue's mq_msgsize before the copy buffer exists.
+    if vfs::mqueue::msgsize_of(slot).map_or(false, |m| len as i64 > m) { return -90; }
     let Some(mut data) = try_zeroed(len) else { return -12 };
     if len > 0 {
         if !validate_user_buf(msg_ptr, len) { return -14; }
