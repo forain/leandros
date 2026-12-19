@@ -421,7 +421,7 @@ impl Serve {
                     let size = a(3) as usize;
                     if size > 1 << 16 { return Err(Wr::E(E2BIG)); }
                     if a(4) & !3 != 0 { return Err(Wr::E(EINVAL)); }
-                    let mut val = if size == 0 { Vec::new() } else { host.get(a(2), size).ok_or(Wr::E(EFAULT))? };
+                    let mut val = if size == 0 { Vec::new() } else { host.get_errno(a(2), size).map_err(Wr::E)? };
                     if acl {
                         if val.is_empty() { // an empty ACL value removes it
                             let r = self.fs.xattr_remove(Ino(n.ino), ns, name);

@@ -466,7 +466,18 @@ pub fn panic_begin() {
     if PANICKED.swap(true, Ordering::AcqRel) { return; }
     clear_trial_flag_nonblocking();
     if PM_OK.load(Ordering::Acquire) && crate::rpi_pm::wdt_running_nolock() {
-        crate::rpi_pm::wdt_kick_nolock(crate::rpi_misc_logic::wdt::HW_SECS);
+        crate::rpi_pm::wdt_kick_nolock(panic_hw_secs());
+    }
+}
+
+/// Hardware timeout while panicking: `panic.reset=<s>` plus 1 s of slack, capped at the
+/// normal 15 s, so a panic path that hangs (console, flush) still resets within the
+/// configured time instead of the full hardware timeout. Halt mode keeps the full timeout.
+fn panic_hw_secs() -> u32 {
+    let hw = crate::rpi_misc_logic::wdt::HW_SECS;
+    match PANIC_RESET_SECS.load(Ordering::Relaxed) {
+        u32::MAX => hw,
+        n => n.saturating_add(1).clamp(1, hw),
     }
 }
 
@@ -490,7 +501,7 @@ pub fn panic_end() {
         // kick even if this clock stops (EPOCH unset reads 0 forever).
         if el / 1_000_000_000 != last || el == 0 {
             last = el / 1_000_000_000;
-            crate::rpi_pm::wdt_kick_nolock(crate::rpi_misc_logic::wdt::HW_SECS);
+            crate::rpi_pm::wdt_kick_nolock(panic_hw_secs());
         }
         core::hint::spin_loop();
     }

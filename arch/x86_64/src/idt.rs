@@ -473,6 +473,29 @@ fn nmi_walk_interrupted(cpu: usize, frame: &InterruptStackFrame, rbp_here: u64, 
     n
 }
 
+/// Panic-path backtrace of the calling context: follows the RBP chain upward within the current
+/// kernel stack, every word checked as mapped first. Allocation- and lock-free.
+#[cfg(target_arch = "x86_64")]
+pub fn panic_backtrace(bt: &mut [u64]) -> usize {
+    let (mut fp, sp): (u64, u64);
+    unsafe { core::arch::asm!("mov {}, rbp", "mov {}, rsp", out(reg) fp, out(reg) sp, options(nomem, nostack)); }
+    let size = sched::KERNEL_STACK_SIZE as u64;
+    let hi = (sp & !(size - 1)).wrapping_add(size);
+    let mut n = 0usize;
+    while n < bt.len() && fp >= sp && fp & 7 == 0 && fp.wrapping_add(16) <= hi
+        && kernel_va_mapped(fp) && kernel_va_mapped(fp + 8)
+    {
+        let ret = unsafe { core::ptr::read_volatile((fp + 8) as *const u64) };
+        let next = unsafe { core::ptr::read_volatile(fp as *const u64) };
+        if ret == 0 { break; }
+        bt[n] = ret;
+        n += 1;
+        if next <= fp { break; }
+        fp = next;
+    }
+    n
+}
+
 #[cfg(target_arch = "x86_64")]
 extern "x86-interrupt" fn exc_df(frame: InterruptStackFrame, error_code: u64) {
     fatal_ist(&frame, 8, error_code);
