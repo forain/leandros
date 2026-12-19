@@ -14,6 +14,7 @@ Rules for editing:
 
 ## High — crashes, hangs, panics, boot failures, wrong results
 
+- **Kernel heap allocation failures outside mm still panic (oomaudit L2-L7)** — design: orch/designs/oomaudit.md. L1 (kbound: syscall-entry size limits) is done. Open lanes, in order: L2 `kfail` fault-injection knob + `oomtest kfail` crash list; L3 `lib/kalloc` fallible helpers and the fragmentation sites (/proc maps, memfd mmap frame list, fd snapshot, fuse write, exec headers, pagecache truncate); L4 allocator slow path + memalloc reserve tier; L5 fallible net RX/TX tokens and eager socket rings (sequence with oomhard G2); L6 alloc-error policy in the panic handler (kill current task under narrow conditions); L7 clippy/alloclint ratchet and sweep of the L2 crash list.
 - kernel Vec growing with file size on free/teardown paths can panic under fragmentation: `drop_file` fixed (oomg1); same pattern remains in mm/src/pagecache.rs `truncate`, `invalidate_range`, `invalidate_clean_range` (`doomed` + `v` Vecs of one entry per page, built under cache_lock; truncate-to-0 of a huge file can hit order-8 alloc failure -> handle_alloc_error). Chunk them.
 - buffered write under memory pressure can now return ENOMEM (oomg1): servers/fscore/src/filemap.rs:483 gives up after 8 `balance_dirty` tries once the user-class budget refuses a fill (Linux would block and let the OOM killer act); the write path should wait/OOM-kill instead of failing.
 ## Medium — intermittent test failures, functional gaps in supported features (f2fs, xfs, tmpfs, proc, sysfs, devtmpfs, FUSE, overlay first)

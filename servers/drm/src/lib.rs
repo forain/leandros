@@ -381,7 +381,12 @@ fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
 
         if buf_ptr == 0 { return err_reply(-14); } // EFAULT
         // PAN: bounce the user buffer through kernel memory.
-        let mut kbuf = alloc::vec![0u8; count];
+        // The count is user-sized: clamp it like write(2) and fail with ENOMEM,
+        // not a heap panic, when the bounce cannot be had.
+        let count = count.min(0x7fff_f000);
+        let mut kbuf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        if kbuf.try_reserve_exact(count).is_err() { return err_reply(-12); } // ENOMEM
+        kbuf.resize(count, 0);
         if unsafe { sched::uaccess::copy_from_user(kbuf.as_mut_ptr(), buf_ptr, count) } != 0 {
             return err_reply(-14); // EFAULT
         }

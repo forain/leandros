@@ -171,6 +171,12 @@ pub fn lookup_fd(pid: u32, fd: usize) -> Result<(usize, u32), isize> {
     }
 }
 
+/// The queue's `mq_msgsize` (None when the slot is gone): lets mq_send refuse
+/// an oversized message with EMSGSIZE before copying it into the kernel.
+pub fn msgsize_of(slot: usize) -> Option<i64> {
+    MQS.lock().get(slot).and_then(|q| q.as_ref()).map(|q| q.msgsize)
+}
+
 /// Queue a message. EAGAIN = full (the caller blocks or fails).
 pub fn try_send(slot: usize, fdflags: u32, data: &[u8], prio: u32) -> Result<(), isize> {
     if fdflags & O_ACCMODE == 0 { return Err(-9); }

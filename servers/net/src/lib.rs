@@ -6432,6 +6432,11 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     unsafe { core::slice::from_raw_parts(p, len) }
                 }
                 None => {
+                    // Bound a user-sized length before any allocation: a datagram
+                    // over the protocol maximum is EMSGSIZE (Linux), a stream send
+                    // takes at most one ring's worth per call (a short count).
+                    let len = if sock_type == SOCK_STREAM as u8 { len.min(RING_MAX) }
+                        else if len > UDP_MAX_PAYLOAD { return err_reply(-90) } else { len };
                     // Not zeroed: ucopy_in fills every byte or the call fails.
                     let mut d = uninit_vec(len);
                     if len > 0 && !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
@@ -6620,6 +6625,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             let data = match kdata {
                 Some(d) => d,
                 None => {
+                    if len > UDP_MAX_PAYLOAD { return err_reply(-90); } // EMSGSIZE, before allocating
                     let mut d = alloc::vec![0u8; len];
                     if !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
                     d
@@ -6690,6 +6696,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             let data = match kdata {
                 Some(d) => d,
                 None => {
+                    if len > UDP_MAX_PAYLOAD { return err_reply(-90); } // EMSGSIZE, before allocating
                     let mut d = alloc::vec![0u8; len];
                     if !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
                     d
