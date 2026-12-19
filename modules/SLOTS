@@ -40,6 +40,6 @@ wifi_stack 464 16
 kvm 504 4
 thermal 508 2
 thermal_sim 510 1
-acpi_thermal 513 1
-bcm2711_thermal 514 1
-intel_rapl 515 1
+acpi_thermal 543 1
+bcm2711_thermal 544 1
+intel_rapl 545 1

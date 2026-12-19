@@ -505,6 +505,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     crate::thermal_glue::init();
     #[cfg(feature = "drv-thermal")] { let r = drivers::thermal_core::init(); if r != 0 { serial_print_str("[thermal] built-in core failed\n"); } }
     #[cfg(feature = "drv-thermal-sim")] { let _ = drivers::thermal::sim::init(); }
+    // BCM2711_THERMAL=y: the Pi 5 AVS zone goes on the core only now (rpi_misc::boot ran before the core existed).
+    #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "drv-bcm2711-thermal"))] drivers::rpi_misc::thermal_publish();
     // ACPI_THERMAL: =y registers one acpitz zone per ThermalZone now; =m announces `leandros,acpi-thermal` so the alias autoloads acpi_thermal.
     #[cfg(all(target_arch = "x86_64", feature = "drv-acpi-thermal"))] { let r = crate::thermal_acpi::init(); crate::serial_print_str(&alloc::format!("[thermal] acpitz init {}\n", r)); }
     #[cfg(all(target_arch = "x86_64", feature = "mod-acpi-thermal"))] if crate::thermal_acpi::has_zone() { let d = drivers::platform::announce_board("leandros,acpi-thermal"); crate::serial_print_str(if d { "[plat] announced leandros,acpi-thermal (in dtb)\n" } else { "[plat] announced leandros,acpi-thermal\n" }); }

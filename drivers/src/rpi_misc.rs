@@ -232,12 +232,14 @@ fn thermal_init() {
         let avs_t = if avs_t != 0 { avs::millicelsius(Win(avs_t).r(avs::TEMP_STATUS)) } else { None };
         line(|b| { b.s("[thermal] firmware ").mc(fw_t).s(" C avs ").i(avs_t.unwrap_or(-1) as i64).s(" mC"); });
     }
-    // CONFIG_BCM2711_THERMAL=y: publish the zone on the thermal core (=m: the module maps the AVS itself).
-    #[cfg(feature = "drv-bcm2711-thermal")]
-    {
-        let id = crate::thermal::bcm2711::register(soc_millicelsius);
-        line(|b| { b.s("[thermal] cpu-thermal zone ").i(id as i64); });
-    }
+}
+
+/// CONFIG_BCM2711_THERMAL=y: publish the `cpu-thermal` zone on the thermal core (=m: the module maps the AVS itself).
+/// Called by the kernel AFTER the core is initialised (`rpi_misc::boot` runs earlier, when every registration answers -ENODEV).
+#[cfg(feature = "drv-bcm2711-thermal")]
+pub fn thermal_publish() {
+    let id = crate::thermal::bcm2711::register(soc_millicelsius);
+    line(|b| { b.s("[thermal] cpu-thermal zone ").i(id as i64); });
 }
 
 // ── cpufreq ──────────────────────────────────────────────────────────────────
