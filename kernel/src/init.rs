@@ -397,9 +397,6 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     sched::wdtdev::configure(!cl.split_ascii_whitespace().any(|t| t == "wdt.user=0"));
     #[cfg(target_arch = "x86_64")]
     drivers::lapinv::run(boot_info.rsdp_addr, boot_info.hhdm_offset, crate::boot_cmdline().unwrap_or(""));
-    // AMD Zen temperature sensors, built in (CONFIG_SENSORS_K10TEMP=y); inert without the device.
-    #[cfg(all(target_arch = "x86_64", feature = "drv-sensors-k10temp"))]
-    { let _ = drivers::hwmon::k10temp::init(); }
     #[cfg(all(target_arch = "x86_64", feature = "drv-i2c-i801"))]
     drivers::i2c_i801::init(crate::boot_cmdline().unwrap_or(""));
     drivers::nvidia_probe::run(
@@ -498,8 +495,6 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     if crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "thermal.sim=1")) { let _ = drivers::platform::announce_board("leandros,thermal-sim"); }
     // SENSORS_CORETEMP=m: announce the x86 DTS platform device (Intel with CPUID.06H:EAX[0]/[6]) so the alias autoloads coretemp.
     #[cfg(all(target_arch = "x86_64", feature = "mod-sensors-coretemp"))] { if coretemp_supported() { drivers::platform::announce_board("leandros,x86-coretemp"); crate::serial_print_str("[plat] announced leandros,x86-coretemp\n"); } }
-    // SENSORS_CORETEMP=y: register directly (the thermal core answers -19 until it is up).
-    #[cfg(all(target_arch = "x86_64", feature = "drv-sensors-coretemp"))] { let r = drivers::hwmon::coretemp::init(); if r != 0 { crate::serial_print_str(&alloc::format!("[coretemp] not registered ({})\n", r)); } }
     { let n = drivers::platform::scan_dt(); let (t, u) = drivers::platform::counts(); crate::serial_print_str(&alloc::format!("[plat] DT compatibles {} announced {} unclaimed {}\n", n, t, u)); }
     }
     crate::kmod::autoload::boot(); // modules.load= / kmod=0
@@ -514,6 +509,11 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     crate::thermal_glue::init();
     #[cfg(feature = "drv-thermal")] { let r = drivers::thermal_core::init(); if r != 0 { serial_print_str("[thermal] built-in core failed\n"); } }
     #[cfg(feature = "drv-thermal-sim")] { let _ = drivers::thermal::sim::init(); }
+    // Built-in hardware sensor providers (=y) register AFTER the core: each answers -19 where its device is absent.
+    #[cfg(all(target_arch = "x86_64", feature = "drv-sensors-k10temp"))]
+    { let _ = drivers::hwmon::k10temp::init(); }
+    #[cfg(all(target_arch = "x86_64", feature = "drv-sensors-coretemp"))] { let r = drivers::hwmon::coretemp::init(); if r != 0 { crate::serial_print_str(&alloc::format!("[coretemp] not registered ({})\n", r)); } }
+    #[cfg(all(target_arch = "x86_64", feature = "drv-intel-pch-thermal"))] { let r = drivers::thermal::pch::init(); if r != 0 && r != -19 { crate::serial_print_str(&alloc::format!("[intel_pch_thermal] not registered ({})\n", r)); } }
     crate::pm::init(); // /sys/power, /sys/class/rtc, pm.s3 knobs (inert by default); replaces lappower's ops table with a delegating one
     net_server::netctl::init(crate::boot_cmdline().unwrap_or("")); // /dev/netctl
     net_server::tundev::init(); // /dev/net/tun
