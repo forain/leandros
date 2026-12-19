@@ -158,7 +158,7 @@ def run(arch, which, run_id):
 
 
 def main():
-    arch = sys.argv[1] if len(sys.argv) > 1 else "x86_64"
+    arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
     which = sys.argv[2] if len(sys.argv) > 2 else "all"
     caller = os.environ.get("LEANDROS_RUN_ID", "")
     run_id = f"{caller}-usbfs" if caller else "x"
