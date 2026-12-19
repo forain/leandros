@@ -196,6 +196,10 @@ pub fn refuse_for_memory(extra: usize) -> bool {
     true
 }
 
+/// Memory parked behind unacked kernel-VA shootdowns (kva ranges/frames, kstack slots) is released (with a
+/// bounded wait) before a user allocation is refused or the OOM killer is reached.
+fn drain_kernel_parked() { crate::kva::drain(true); crate::kstack::drain(true); }
+
 static USER_REFUSED: AtomicUsize = AtomicUsize::new(0);
 /// How many user-driven allocations were refused by the reserve.
 pub fn user_refused() -> usize { USER_REFUSED.load(Ordering::Relaxed) }
@@ -208,6 +212,7 @@ pub fn user_refused() -> usize { USER_REFUSED.load(Ordering::Relaxed) }
 pub fn alloc_user(order: usize) -> Option<usize> {
     let need = reserve_pages() + (1usize << order);
     if free_pages() < need {
+        drain_kernel_parked();
         crate::pagecache::emergency_reclaim(need.min(4096));
         if free_pages() < need {
             USER_REFUSED.fetch_add(1, Ordering::Relaxed);
@@ -228,6 +233,7 @@ pub fn user_budget(want: usize) -> usize {
     let res = reserve_pages();
     let free = free_pages();
     if free >= res + want { return want; }
+    drain_kernel_parked();
     crate::pagecache::emergency_reclaim((res + want).min(4096));
     let free = free_pages();
     if free > res { return (free - res).min(want); }

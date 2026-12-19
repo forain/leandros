@@ -695,6 +695,14 @@ pub unsafe extern "C" fn arch_tlb_shootdown_kernel() {
     flush_remote(KERNEL_ALL);
 }
 
+/// `arch_tlb_shootdown_kernel` without the wait: the ticket tracks this request's own acks.
+#[no_mangle]
+pub unsafe extern "C" fn arch_tlb_shootdown_kernel_start(t: *mut mm::paging::FlushTicket) {
+    mm::paging::tlbstat::FLUSHES.fetch_add(1, Ordering::Relaxed);
+    reload_cr3();
+    flush_remote_start(KERNEL_ALL, &mut *t);
+}
+
 /// Flush all user translations on every CPU that has any user root loaded.
 #[no_mangle]
 pub unsafe extern "C" fn arch_tlb_shootdown_all() {
