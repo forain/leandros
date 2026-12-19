@@ -89,6 +89,8 @@ for arch in ("x86_64",):
     check("flake_pass_rc0", rc == 0)
     check("flake_no_fail_dir", not (os.path.isdir(fdir) and os.listdir(fdir)) and "evidence: " not in out)
     check("flake_marked", "flake=1/2" in out)
+    # the merge queue reads every "=== <suite>: " line as a result: a retry note must not look like one
+    check("flake_one_result_line", sum(l.startswith("=== flakycmd") for l in out.splitlines()) == 1 and "--- retry flakycmd: attempt 1/2" in out)
     led = open(os.environ["RUNTESTS_FLAKE_LEDGER"]).read() if os.path.exists(os.environ["RUNTESTS_FLAKE_LEDGER"]) else ""
     check("flake_ledger_line", led.count("flakycmd") == 1)
     runtests._ev.update(used=0, n=0)

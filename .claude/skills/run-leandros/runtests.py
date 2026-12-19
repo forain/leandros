@@ -2048,7 +2048,7 @@ def main(argv):
                     # inline retry (lane qflake): same image, fresh boot when the suite needs it. No evidence dir for a
                     # failed attempt: a pass on retry leaves only the flake ledger line; if the last attempt fails too,
                     # its single evidence dir carries the earlier attempts' output tails (attempts-tail.txt).
-                    print(f"=== {c}: attempt {tries}/{_nretry + 1} failed (rc={r['rc']} {r['status']} fails={fails}), retrying", flush=True)
+                    print(f"--- retry {c}: attempt {tries}/{_nretry + 1} failed (rc={r['rc']} {r['status']} fails={fails}), retrying", flush=True)
                     _tail = "".join(r["output"].splitlines(True)[-60:])
                     prev_tails.append(f"--- attempt {tries} (rc={r['rc']} {r['status']} fails={fails}), last 60 lines ---\n{_tail}\n")
                     if not self_boots(c) and not c.startswith(("host:", "rawline:")) and driver._qemu_pid() is not None:
