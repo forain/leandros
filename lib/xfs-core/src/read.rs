@@ -878,6 +878,10 @@ impl<D: BlockDev> Fs<D> {
             return self.attr_sf(ip);
         }
         let m = self.fork_map(ip, true)?;
+        if m.recs.is_empty() {
+            // an attribute fork Linux left behind with no extents (its last attribute was removed)
+            return Ok(vec![]);
+        }
         let mut lblk = self.attr_find_leaf(ip, &m, None)?;
         let mut out = vec![];
         let mut chain = 0u32;
@@ -924,6 +928,9 @@ impl<D: BlockDev> Fs<D> {
             return Ok(None);
         }
         let m = self.fork_map(ip, true)?;
+        if m.recs.is_empty() {
+            return Ok(None);
+        }
         let h = hashname(name);
         let mut lblk = self.attr_find_leaf(ip, &m, Some(h))?;
         if lblk == u64::MAX {

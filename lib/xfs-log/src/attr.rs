@@ -1,0 +1,787 @@
+//! Extended attribute writer (lane xfsattr1), the plain (non-logged-xattr) path: set, replace and
+//! remove in the short form (in the inode's attribute fork), in a single leaf block (attr fork in
+//! extents format, the leaf at file block 0) and with remote values (blocks with a 56 byte header
+//! in the attribute fork), converting short form <-> leaf in both directions and growing or removing
+//! the attribute fork (di_forkoff) as needed. Not here: the da-node form (a leaf that no longer fits
+//! one block, `Unsupported("attr da-node form")`, refused before anything is changed), a btree
+//! format attribute fork, the logged-attribute intents (ATTRI/ATTRD, lane xfsattr2) and parent
+//! pointers (the feature is refused).
+//!
+//! Written from the book (CC BY-SA, "Extended Attributes") and `xfs_db` dumps of Linux-made
+//! inodes; no Linux/xfsprogs source. Method as in `dir.rs`: `load` reads the attributes as the
+//! buffer cache sees them into a model, the edit changes the model, the form and the fork offset
+//! are planned on it (everything that can be refused is refused here), and the change is written
+//! in one transaction: new blocks first (an allocation that fails is undone before anything else
+//! changed), then the frees and cancel items of the blocks that go, the inode (fork offset, format,
+//! extent count, di_nblocks, short form bytes or extent list) and the leaf and value block images.
+//! A leaf is rebuilt compactly from the entries (sorted by hash, names packed from the end of the
+//! block, one free region), so there are no stale entries; unchanged remote values stay where they
+//! are. The transaction is one: unlike Linux's logged path no INCOMPLETE flag is ever on disk.
+//!
+//! Fork offset policy: the attribute fork is made as small as its content (a multiple of 8 bytes),
+//! but never under `AMIN` (40 bytes, a two-record btree root, as Linux keeps it), which leaves the
+//! data fork the rest; it may move (grow or shrink) when the data fork is in the
+//! local, extents, device or uuid format and keeps at least `DMIN` bytes. With a btree format data
+//! fork the offset never changes (the root's pointers are spaced for its capacity): the attributes
+//! must fit what is there.
+use crate::ns::{stamp, Now};
+use crate::*;
+use alloc::vec;
+use alloc::vec::Vec;
+use xfs_core::allocfmt::RMAP_ATTR_FORK;
+use xfs_core::attr::*;
+use xfs_core::btree::BmbtRec;
+use xfs_core::crc::update_cksum;
+use xfs_core::dir::{hashname, ATTR3_LEAF_MAGIC, DA3_CRC_OFF};
+use xfs_core::feature::*;
+use xfs_core::inode::*;
+use xfs_core::util::*;
+
+/// Namespace flag bits of an attribute (user = none).
+pub const NS_USER: u8 = 0;
+pub const NS_ROOT: u8 = ATTR_ROOT;
+pub const NS_SECURE: u8 = ATTR_SECURE;
+const NSMASK: u8 = ATTR_ROOT | ATTR_SECURE;
+/// Buffer type tag of a remote value block (the leaf is `BLFT_ATTR_LEAF`).
+pub const BLFT_ATTR_RMT: u16 = 17;
+const LEAF_HDR: usize = ATTR3_LEAF_HDR_SIZE;
+const RMT_HDR: usize = RMT_HDR_SIZE;
+const ENT: usize = 8;
+/// Smallest data fork left when the attribute fork is created or grown (an extent list of 4 or a
+/// btree root with room for 3 records).
+const DMIN: usize = 64;
+/// Smallest attribute fork: room for a btree root with two records (4 + 2 * 16 bytes, rounded to
+/// 8). Linux never makes a smaller one and relies on it: an attribute fork that later outgrows its
+/// extent list (or a short form that becomes a leaf) is converted to a btree in place, whose root
+/// would not fit a 8..32 byte fork (its record capacity would be 0 or the root bigger than the fork).
+const AMIN: usize = 40;
+/// Biggest value Linux accepts.
+pub const MAX_VALUE: usize = 65536;
+const RES_BASE: u32 = 1 << 17;
+
+/// One attribute. `flags` is the namespace (`NS_*`); `rem` the first file block of a remote value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XAttr {
+    pub flags: u8,
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+    rem: Option<u32>,
+}
+
+impl XAttr {
+    pub fn new(flags: u8, name: &[u8], value: &[u8]) -> XAttr {
+        XAttr { flags, name: name.to_vec(), value: value.to_vec(), rem: None }
+    }
+    pub fn is_remote(&self) -> bool {
+        self.rem.is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AForm {
+    /// No attributes (no fork, or an empty one).
+    None,
+    Sf,
+    Leaf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetMode {
+    Any,
+    Create,
+    Replace,
+}
+
+/// The attributes of an inode as they are.
+#[derive(Clone, Debug)]
+pub struct AttrState {
+    pub form: AForm,
+    pub ents: Vec<XAttr>,
+    /// Extents of the attribute fork.
+    pub exts: Vec<Ext>,
+}
+
+fn round4(v: usize) -> usize {
+    (v + 3) & !3
+}
+fn round8(v: usize) -> usize {
+    (v + 7) & !7
+}
+fn sf_entry(nl: usize, vl: usize) -> usize {
+    3 + nl + vl
+}
+fn local_size(nl: usize, vl: usize) -> usize {
+    round4(3 + nl + vl)
+}
+fn remote_size(nl: usize) -> usize {
+    round4(11 + nl)
+}
+/// Payload bytes of a remote value block.
+fn rmt_payload(bs: usize) -> usize {
+    bs - RMT_HDR
+}
+fn rmt_blocks(bs: usize, vl: usize) -> usize {
+    vl.div_ceil(rmt_payload(bs))
+}
+
+fn nr64(ip: &[u8]) -> bool {
+    be64(ip, 120) & DIFLAG2_NREXT64 != 0
+}
+fn anext(ip: &[u8]) -> usize {
+    if nr64(ip) { be32(ip, 76) as usize } else { be16(ip, 80) as usize }
+}
+
+fn refuse<D: LogDev>(xl: &XLog<D>) -> Result<()> {
+    if xl.sb.features_incompat & INCOMPAT_PARENT != 0 {
+        return Err(LogError::Unsupported("parent pointers (lane xfsattr2)"));
+    }
+    if xl.sb.versionnum & 0x4000 != 0 {
+        return Err(LogError::Unsupported("ASCII case-insensitive filesystem"));
+    }
+    Ok(())
+}
+
+fn ext_of(sb: &xfs_core::sb::Superblock, fsb: u64, len: u32) -> Extent {
+    Extent { agno: sb.fsb_agno(fsb), agbno: sb.fsb_agbno(fsb), len }
+}
+
+/// Read the attributes of `ino` as the cache sees them.
+pub fn attr_load<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<AttrState> {
+    let ip = xl.inode_view(ino)?;
+    let fo = ip[82] as usize;
+    if fo == 0 {
+        return Ok(AttrState { form: AForm::None, ents: vec![], exts: vec![] });
+    }
+    let a0 = DINODE_CORE_SIZE + fo * 8;
+    if a0 > ip.len() {
+        return Err(LogError::Corrupt("attr: fork offset"));
+    }
+    let fork = &ip[a0..];
+    match ip[83] {
+        FMT_LOCAL => {
+            let sf = SfAttrs::parse(fork).map_err(LogError::from)?;
+            let mut ents = Vec::new();
+            for a in sf.iter() {
+                let a = a.map_err(LogError::from)?;
+                if a.flags & !NSMASK != 0 {
+                    return Err(LogError::Unsupported("attribute flags (incomplete, parent)"));
+                }
+                ents.push(XAttr { flags: a.flags, name: a.name.to_vec(), value: a.value.to_vec(), rem: None });
+            }
+            Ok(AttrState { form: if ents.is_empty() { AForm::None } else { AForm::Sf }, ents, exts: vec![] })
+        }
+        FMT_EXTENTS => {
+            let n = anext(&ip);
+            if n * 16 > fork.len() {
+                return Err(LogError::Corrupt("attr: extent count exceeds the fork"));
+            }
+            let exts: Vec<Ext> = (0..n)
+                .map(|i| {
+                    let r = BmbtRec::parse(&fork[i * 16..i * 16 + 16]);
+                    Ext { off: r.startoff, fsb: r.startblock, len: r.blockcount, unw: r.unwritten }
+                })
+                .collect();
+            if n == 0 {
+                return Ok(AttrState { form: AForm::None, ents: vec![], exts });
+            }
+            let sb = &xl.sb;
+            let bs = sb.blocksize as usize;
+            let fk = Fork { exts: exts.clone(), ..Default::default() };
+            let fsb0 = fk.lookup(0).ok_or(LogError::Corrupt("attr: no block 0"))?.fsb;
+            let mut b = vec![0u8; bs];
+            xl.read_cached(sb.fsb_daddr(fsb0), &mut b)?;
+            if be16(&b, 8) != ATTR3_LEAF_MAGIC {
+                return if be16(&b, 8) == xfs_core::dir::DA3_NODE_MAGIC {
+                    Err(LogError::Unsupported("attr da-node form"))
+                } else {
+                    Err(LogError::Corrupt("attr: block 0 is not a leaf"))
+                };
+            }
+            let lf = AttrLeaf::parse(sb, sb.fsb_daddr(fsb0), ino, &b).map_err(LogError::from)?;
+            if lf.info.forw != 0 || lf.info.back != 0 {
+                return Err(LogError::Unsupported("attr da-node form"));
+            }
+            let mut ents = Vec::new();
+            for i in 0..lf.count as usize {
+                let (_, a) = lf.entry(i).map_err(LogError::from)?;
+                if a.flags & !(NSMASK | ATTR_LOCAL) != 0 {
+                    return Err(LogError::Unsupported("attribute flags (incomplete, parent)"));
+                }
+                let ns = a.flags & NSMASK;
+                match a.remote {
+                    None => ents.push(XAttr { flags: ns, name: a.name.to_vec(), value: a.value.to_vec(), rem: None }),
+                    Some((vb, vl)) => {
+                        let v = read_remote(xl, ino, &fk, vb, vl as usize)?;
+                        ents.push(XAttr { flags: ns, name: a.name.to_vec(), value: v, rem: Some(vb) });
+                    }
+                }
+            }
+            Ok(AttrState { form: AForm::Leaf, ents, exts })
+        }
+        FMT_BTREE => Err(LogError::Unsupported("attribute fork in btree format")),
+        _ => Err(LogError::Corrupt("attr: fork format")),
+    }
+}
+
+fn read_remote<D: LogDev>(xl: &XLog<D>, ino: u64, fk: &Fork, vb: u32, vl: usize) -> Result<Vec<u8>> {
+    let sb = &xl.sb;
+    let bs = sb.blocksize as usize;
+    if vl > MAX_VALUE {
+        return Err(LogError::Corrupt("attr: remote value length"));
+    }
+    let mut out = Vec::with_capacity(vl);
+    let mut b = vec![0u8; bs];
+    for i in 0..rmt_blocks(bs, vl) as u64 {
+        let l = vb as u64 + i;
+        let e = fk.lookup(l).ok_or(LogError::Corrupt("attr: remote value hole"))?;
+        let daddr = sb.fsb_daddr(e.fsb + (l - e.off));
+        xl.read_cached(daddr, &mut b)?;
+        let h = RmtHdr::parse(sb, ATTR_RMT_MAGIC, daddr, ino, &b).map_err(LogError::from)?;
+        if h.offset as usize != out.len() {
+            return Err(LogError::Corrupt("attr: remote block offset"));
+        }
+        let want = (vl - out.len()).min(rmt_payload(bs));
+        if h.bytes as usize != want {
+            return Err(LogError::Corrupt("attr: remote block length"));
+        }
+        out.extend_from_slice(h.payload(&b));
+    }
+    Ok(out)
+}
+
+/// All attributes of `ino` (short form: stored order, leaf: hash order).
+pub fn attr_list<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Vec<XAttr>> {
+    Ok(attr_load(xl, ino)?.ents)
+}
+
+pub fn attr_get<D: LogDev>(xl: &XLog<D>, ino: u64, flags: u8, name: &[u8]) -> Result<Option<Vec<u8>>> {
+    Ok(attr_load(xl, ino)?.ents.into_iter().find(|e| e.flags == flags && e.name == name).map(|e| e.value))
+}
+
+fn check_args(flags: u8, name: &[u8]) -> Result<()> {
+    if name.is_empty() || name.len() > 255 || name.contains(&0) {
+        return Err(LogError::Invalid("attribute name"));
+    }
+    if flags & !NSMASK != 0 || flags == NSMASK {
+        return Err(LogError::Invalid("attribute namespace"));
+    }
+    Ok(())
+}
+
+/// Create or replace the attribute (`flags`, `name`) of `ino`. `Create` fails with `Exists`,
+/// `Replace` with `NotFound`.
+pub fn attr_set<D: LogDev>(xl: &mut XLog<D>, ino: u64, flags: u8, name: &[u8], value: &[u8], mode: SetMode, now: Now) -> Result<()> {
+    check_args(flags, name)?;
+    if value.len() > MAX_VALUE {
+        return Err(LogError::Invalid("attribute value length"));
+    }
+    refuse(xl)?;
+    let cur = attr_load(xl, ino)?;
+    let idx = cur.ents.iter().position(|e| e.flags == flags && e.name == name);
+    match (mode, idx) {
+        (SetMode::Create, Some(_)) => return Err(LogError::Exists),
+        (SetMode::Replace, None) => return Err(LogError::NotFound),
+        _ => {}
+    }
+    let mut ents = cur.ents.clone();
+    let new = XAttr::new(flags, name, value);
+    let newi = match idx {
+        // short form: remove and append (the order of the stored entries is the insertion order); a leaf keeps the slot
+        Some(i) if cur.form != AForm::Leaf => {
+            ents.remove(i);
+            ents.push(new);
+            ents.len() - 1
+        }
+        Some(i) => {
+            ents[i] = new;
+            i
+        }
+        None => {
+            ents.push(new);
+            ents.len() - 1
+        }
+    };
+    change(xl, ino, &cur, ents, Some(newi), now)
+}
+
+/// Remove the attribute (`flags`, `name`); `NotFound` when there is none.
+pub fn attr_remove<D: LogDev>(xl: &mut XLog<D>, ino: u64, flags: u8, name: &[u8], now: Now) -> Result<()> {
+    check_args(flags, name)?;
+    refuse(xl)?;
+    let cur = attr_load(xl, ino)?;
+    let i = cur.ents.iter().position(|e| e.flags == flags && e.name == name).ok_or(LogError::NotFound)?;
+    let mut ents = cur.ents.clone();
+    ents.remove(i);
+    change(xl, ino, &cur, ents, None, now)
+}
+
+/// What the data fork leaves for the attribute fork: (bytes the data fork uses, may the fork
+/// offset change).
+fn dfork_used(ip: &[u8]) -> (usize, bool) {
+    let n = if nr64(ip) { be64(ip, 24) as usize } else { be32(ip, 76) as usize };
+    match ip[5] {
+        FMT_DEV => (4, true),
+        FMT_UUID => (16, true),
+        FMT_LOCAL => (be64(ip, 56) as usize, true),
+        FMT_EXTENTS => (n * 16, true),
+        _ => (0, false),
+    }
+}
+
+/// Where the planned entries go.
+struct Plan {
+    form: AForm,
+    forkoff: u8,
+    /// Final entries (leaf: remote values marked with a placeholder block, assigned later).
+    ents: Vec<XAttr>,
+    /// Entries (index into `ents`) that become remote values now (written new).
+    fresh_remote: Vec<usize>,
+    /// Old remote value block ranges (first block, count) that are freed.
+    freed: Vec<(u32, u32)>,
+    free_leaf: bool,
+    new_leaf: bool,
+}
+
+fn sf_bytes_len(ents: &[XAttr]) -> usize {
+    4 + ents.iter().map(|e| sf_entry(e.name.len(), e.value.len())).sum::<usize>()
+}
+fn sf_possible(ents: &[XAttr]) -> bool {
+    // the header's count is one byte
+    ents.len() <= 255 && ents.iter().all(|e| e.value.len() <= 255 && e.name.len() <= 255) && sf_bytes_len(ents) <= u16::MAX as usize
+}
+
+/// Decide local or remote against the space of one leaf block. Every entry without a remote
+/// value is a local candidate; the new entry (`newi`) goes remote when its local form is as big as
+/// half a block, and the biggest local values go remote until the block holds everything. Entries
+/// turned remote are listed in `fresh` (their `rem` is a placeholder). False when even all remote
+/// does not fit (the da-node form would be needed).
+fn leaf_layout(bs: usize, ents: &mut [XAttr], newi: Option<usize>, fresh: &mut Vec<usize>) -> bool {
+    let ls = |e: &XAttr| local_size(e.name.len(), e.value.len());
+    let rs = |e: &XAttr| remote_size(e.name.len());
+    let mut used = LEAF_HDR + ENT * ents.len();
+    for e in ents.iter() {
+        used += if e.rem.is_some() { rs(e) } else { ls(e) };
+    }
+    if let Some(i) = newi {
+        if ents[i].rem.is_none() && ls(&ents[i]) >= bs / 2 - ENT {
+            used = used - ls(&ents[i]) + rs(&ents[i]);
+            ents[i].rem = Some(u32::MAX);
+            fresh.push(i);
+        }
+    }
+    if used <= bs {
+        return true;
+    }
+    let mut order: Vec<usize> = (0..ents.len()).filter(|&i| ents[i].rem.is_none()).collect();
+    order.sort_by_key(|&i| core::cmp::Reverse(ents[i].value.len()));
+    for i in order {
+        used = used - ls(&ents[i]) + rs(&ents[i]);
+        ents[i].rem = Some(u32::MAX);
+        fresh.push(i);
+        if used <= bs {
+            return true;
+        }
+    }
+    false
+}
+
+fn plan<D: LogDev>(xl: &XLog<D>, ino: u64, cur: &AttrState, mut ents: Vec<XAttr>, newi: Option<usize>) -> Result<Plan> {
+    let removing = newi.is_none();
+    let ip = xl.inode_view(ino)?;
+    let isz = ip.len();
+    let bs = xl.sb.blocksize as usize;
+    let lit = isz - DINODE_CORE_SIZE;
+    let fo = ip[82] as usize;
+    let cur_cap = if fo == 0 { 0 } else { lit - fo * 8 };
+    let (dused, movable) = dfork_used(&ip);
+    // device and uuid inodes have a fixed fork offset (their data is 8 / 16 bytes, the offset is exactly that)
+    let forced = match ip[5] {
+        FMT_DEV => Some(1usize),
+        FMT_UUID => Some(2),
+        _ => None,
+    };
+    let max_cap = if let Some(f) = forced { lit - f * 8 } else if movable { lit - round8(dused).max(DMIN) } else { cur_cap };
+    let forkoff_for = |cap: usize| ((lit - cap) / 8) as u8;
+    // the attribute fork size for `need` bytes: what is there, or a bigger one when the data fork leaves room
+    let cap_for = |need: usize| -> Option<usize> {
+        if forced.is_some() {
+            (need <= max_cap).then_some(max_cap)
+        } else if need <= cur_cap && cur_cap >= AMIN {
+            Some(cur_cap)
+        } else if round8(need).max(AMIN) <= max_cap {
+            Some(round8(need).max(AMIN).max(cur_cap))
+        } else {
+            None
+        }
+    };
+    // the form
+    let mut p = Plan { form: AForm::None, forkoff: 0, ents: vec![], fresh_remote: vec![], freed: vec![], free_leaf: false, new_leaf: false };
+    if ents.is_empty() {
+        p.freed = cur.ents.iter().filter_map(|e| e.rem.map(|l| (l, rmt_blocks(bs, e.value.len()) as u32))).collect();
+        p.free_leaf = cur.form == AForm::Leaf;
+        // a data fork that cannot move (btree root spaced for its capacity) keeps the offset: an empty
+        // attribute fork stays behind, as Linux leaves one
+        p.forkoff = if movable || forced.is_some() { 0 } else { fo as u8 };
+        return Ok(p);
+    }
+    let want_sf = sf_possible(&ents) && match cur.form {
+        AForm::Leaf => removing,
+        _ => true,
+    };
+    let sf_cap = if want_sf { cap_for(sf_bytes_len(&ents)) } else { None };
+    if let Some(sf_cap) = sf_cap {
+        p.form = AForm::Sf;
+        p.forkoff = forkoff_for(sf_cap);
+        p.freed = cur.ents.iter().filter_map(|e| e.rem.map(|l| (l, rmt_blocks(bs, e.value.len()) as u32))).collect();
+        p.free_leaf = cur.form == AForm::Leaf;
+        for e in ents.iter_mut() {
+            e.rem = None;
+        }
+        p.ents = ents;
+        return Ok(p);
+    }
+    // the leaf form
+    p.form = AForm::Leaf;
+    p.new_leaf = cur.form != AForm::Leaf;
+    // old remote entries that were replaced or removed are not in `ents` with their block any more
+    let mut fresh = Vec::new();
+    if cur.form != AForm::Leaf {
+        for e in ents.iter_mut() {
+            e.rem = None;
+        }
+    }
+    if !leaf_layout(bs, &mut ents, newi, &mut fresh) {
+        return Err(LogError::Unsupported("attr da-node form"));
+    }
+    p.freed = cur
+        .ents
+        .iter()
+        .filter_map(|e| e.rem.map(|l| (l, rmt_blocks(bs, e.value.len()) as u32)))
+        .filter(|(l, _)| !ents.iter().any(|e| e.rem == Some(*l)))
+        .collect();
+    p.fresh_remote = fresh;
+    // extents the fork will need: what stays after the frees, one per new value (a placement in one piece), the leaf
+    let mut kept = Fork { exts: cur.exts.clone(), ..Default::default() };
+    for &(l, n) in &p.freed {
+        kept.cut(l as u64, n as u64);
+    }
+    let est = kept.exts.len() + p.fresh_remote.len() + usize::from(p.new_leaf);
+    let cap = cap_for(16 * est.max(1)).ok_or(LogError::Unsupported("attribute fork cannot grow (the data fork needs the space)"))?;
+    p.forkoff = forkoff_for(cap);
+    p.ents = ents;
+    Ok(p)
+}
+
+fn first_fit(fk: &Fork, n: u64) -> u64 {
+    let mut cur = 1u64;
+    for e in &fk.exts {
+        if e.end() <= cur {
+            continue;
+        }
+        if e.off >= cur + n {
+            break;
+        }
+        cur = e.end().max(cur);
+    }
+    cur
+}
+
+fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAttr>, newi: Option<usize>, now: Now) -> Result<()> {
+    let p = plan(xl, ino, cur, ents, newi)?;
+    let sb = xl.sb.clone();
+    let bs = sb.blocksize as usize;
+    let bb = (sb.blocksize / 512) as u32;
+    let brk = xl.attr_brk;
+    let new_blocks: usize = usize::from(p.new_leaf) + p.fresh_remote.iter().map(|&i| rmt_blocks(bs, p.ents[i].value.len())).sum::<usize>();
+    let old_blocks: usize = p.freed.iter().map(|f| f.1 as usize).sum::<usize>() + usize::from(p.free_leaf);
+    let res = RES_BASE + ((new_blocks + 4) * (bs + 256) + old_blocks * 192) as u32;
+    let mut tp = xl.trans_alloc(res)?;
+    let mut d = Dfops::new();
+    let mut fk = Fork { exts: cur.exts.clone(), ..Default::default() };
+    let mut a = Alloc::new(xl, &mut tp);
+    if let Err(e) = lock_fork_ags(&mut a, ino, &fk, &[(0, u64::MAX)]) {
+        drop(a);
+        let _ = xl.trans_cancel(tp);
+        return Err(e);
+    }
+    // ---- allocation first: a failure here is undone before anything else changed
+    let mut ents = p.ents.clone();
+    let mut allocated: Vec<(Ext, u64)> = Vec::new(); // (extent, rmap file offset)
+    let mut ok = true;
+    let mut alloc_run = |a: &mut Alloc<D>, d: &mut Dfops, fk: &mut Fork, off: u64, n: u32| -> Result<bool> {
+        let owner = Owner::File { ino, off, flags: RMAP_ATTR_FORK };
+        let req = Req { minlen: n, maxlen: n, near: None, exact: false, owner };
+        match a.alloc_vextent(d, sb.ino_agno(ino), &req)? {
+            Some(e) => {
+                let fsb = ((e.agno as u64) << sb.agblklog) | e.agbno as u64;
+                let x = Ext { off, fsb, len: e.len, unw: false };
+                fk.insert(x)?;
+                allocated.push((x, off));
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    };
+    // free ranges are unmapped later; for the placement they count as mapped (their blocks stay
+    // until the transaction's frees finish), so new values never reuse a block number of this change
+    if p.new_leaf {
+        ok = alloc_run(&mut a, &mut d, &mut fk, 0, 1)?;
+    }
+    let mut starts: Vec<(usize, u32)> = Vec::new();
+    if ok {
+        for &i in &p.fresh_remote {
+            let n = rmt_blocks(bs, ents[i].value.len()) as u32;
+            let l = first_fit(&fk, n as u64);
+            if l + n as u64 > u32::MAX as u64 {
+                ok = false;
+                break;
+            }
+            if !alloc_run(&mut a, &mut d, &mut fk, l, n)? {
+                ok = false;
+                break;
+            }
+            starts.push((i, l as u32));
+        }
+    }
+    // the extent list the fork will hold
+    let mut after = fk.clone();
+    if ok {
+        for &(l, n) in &p.freed {
+            after.cut(l as u64, n as u64);
+        }
+        if p.free_leaf {
+            after.cut(0, 1);
+        }
+        let isz = a.xl.sb.inodesize as usize;
+        let cap = if p.forkoff != 0 { isz - DINODE_CORE_SIZE - p.forkoff as usize * 8 } else { 0 };
+        if p.form == AForm::Leaf && after.exts.len() * 16 > cap {
+            ok = false;
+        }
+    }
+    if !ok {
+        // give back what was taken: nothing else of this transaction changed anything
+        for (x, off) in allocated {
+            a.free_extent(&mut d, ext_of(&sb, x.fsb, x.len), Owner::File { ino, off, flags: RMAP_ATTR_FORK })?;
+        }
+        a.finish(&mut d)?;
+        drop(a);
+        xl.trans_commit(tp)?;
+        return Err(LogError::NoSpace);
+    }
+    for &(i, l) in &starts {
+        ents[i].rem = Some(l);
+    }
+    // ---- the blocks that go
+    let mut freed_blocks = 0i64;
+    for &(l, n) in &p.freed {
+        for x in fk.cut(l as u64, n as u64) {
+            for k in 0..x.len as u64 {
+                a.xl.buf_inval(a.tp, sb.fsb_daddr(x.fsb + k), bb, BLFT_ATTR_RMT)?;
+            }
+            a.free_extent(&mut d, ext_of(&sb, x.fsb, x.len), Owner::File { ino, off: x.off, flags: RMAP_ATTR_FORK })?;
+            freed_blocks += x.len as i64;
+        }
+    }
+    if p.free_leaf {
+        for x in fk.cut(0, 1) {
+            a.xl.buf_inval(a.tp, sb.fsb_daddr(x.fsb), bb, BLFT_ATTR_LEAF)?;
+            a.free_extent(&mut d, ext_of(&sb, x.fsb, x.len), Owner::File { ino, off: x.off, flags: RMAP_ATTR_FORK })?;
+            freed_blocks += x.len as i64;
+        }
+    }
+    let added: i64 = allocated.iter().map(|(x, _)| x.len as i64).sum();
+    // ---- the inode
+    {
+        let ip = a.xl.inode_mut(a.tp, ino)?;
+        let isz = ip.len();
+        let old_fo = ip[82] as usize;
+        let old_start = if old_fo == 0 { isz } else { DINODE_CORE_SIZE + old_fo * 8 };
+        let big = nr64(ip);
+        let nb = be64(ip, 64) as i64 + if brk & ATTR_BREAK_NO_NBLOCKS != 0 { 0 } else { added - freed_blocks };
+        ip[64..72].copy_from_slice(&(nb as u64).to_be_bytes());
+        match p.form {
+            AForm::None => {
+                ip[old_start.min(isz)..].fill(0);
+                ip[82] = p.forkoff;
+                ip[83] = FMT_EXTENTS;
+                if big { ip[76..80].fill(0) } else { ip[80..82].fill(0) }
+            }
+            f => {
+                let new_start = DINODE_CORE_SIZE + p.forkoff as usize * 8;
+                ip[old_start.min(new_start)..].fill(0);
+                ip[82] = p.forkoff;
+                if f == AForm::Sf {
+                    let sfb = sf_bytes(&p.ents);
+                    if new_start + sfb.len() > isz {
+                        return Err(LogError::Corrupt("attr: short form does not fit the fork"));
+                    }
+                    ip[83] = FMT_LOCAL;
+                    if big { ip[76..80].fill(0) } else { ip[80..82].fill(0) }
+                    ip[new_start..new_start + sfb.len()].copy_from_slice(&sfb);
+                } else {
+                    ip[83] = FMT_EXTENTS;
+                    if new_start + after.exts.len() * 16 > isz {
+                        return Err(LogError::Corrupt("attr: extents do not fit the fork"));
+                    }
+                    let n = after.exts.len();
+                    if big { ip[76..80].copy_from_slice(&(n as u32).to_be_bytes()) } else { ip[80..82].copy_from_slice(&(n as u16).to_be_bytes()) }
+                    for (k, e) in after.exts.iter().enumerate() {
+                        ip[new_start + k * 16..new_start + k * 16 + 16]
+                            .copy_from_slice(&BmbtRec { startoff: e.off, startblock: e.fsb, blockcount: e.len, unwritten: false }.pack());
+                    }
+                }
+            }
+        }
+    }
+    a.xl.log_inode_afork(a.tp, ino)?;
+    stamp(&mut a, ino, now, &[48])?;
+    // ---- the block images
+    if p.form == AForm::Leaf {
+        let uuid = sb.block_uuid();
+        let lfsb = after.lookup(0).ok_or(LogError::Corrupt("attr: leaf not mapped"))?.fsb;
+        let daddr = sb.fsb_daddr(lfsb);
+        let img = render_leaf(bs, daddr, ino, &uuid, &ents, brk);
+        let b = a.xl.buf_get(a.tp, daddr, bb, BLFT_ATTR_LEAF)?;
+        b.copy_from_slice(&img);
+        a.xl.log_buf(a.tp, daddr, 0, bs)?;
+        for &(i, l) in &starts {
+            let v = &ents[i].value;
+            let n = rmt_blocks(bs, v.len());
+            for k in 0..n {
+                let lb = l as u64 + k as u64;
+                let e = after.lookup(lb).ok_or(LogError::Corrupt("attr: value block not mapped"))?;
+                let daddr = sb.fsb_daddr(e.fsb + (lb - e.off));
+                let off = k * rmt_payload(bs);
+                let part = &v[off..(off + rmt_payload(bs)).min(v.len())];
+                let img = render_rmt(bs, daddr, ino, &uuid, off as u32, part, brk);
+                let b = a.xl.buf_get(a.tp, daddr, bb, BLFT_ATTR_RMT)?;
+                b.copy_from_slice(&img);
+                a.xl.log_buf(a.tp, daddr, 0, bs)?;
+            }
+        }
+    }
+    a.finish(&mut d)?;
+    drop(a);
+    xl.trans_commit(tp)?;
+    Ok(())
+}
+
+fn sf_bytes(ents: &[XAttr]) -> Vec<u8> {
+    let mut b = vec![0u8; 4];
+    for e in ents {
+        b.push(e.name.len() as u8);
+        b.push(e.value.len() as u8);
+        b.push(e.flags & NSMASK);
+        b.extend_from_slice(&e.name);
+        b.extend_from_slice(&e.value);
+    }
+    let t = b.len() as u16;
+    b[0..2].copy_from_slice(&t.to_be_bytes());
+    b[2] = ents.len() as u8;
+    b
+}
+
+fn render_rmt(bs: usize, daddr: u64, ino: u64, uuid: &[u8; 16], off: u32, part: &[u8], brk: u32) -> Vec<u8> {
+    let mut b = vec![0u8; bs];
+    b[0..4].copy_from_slice(&ATTR_RMT_MAGIC.to_be_bytes());
+    let o = if brk & ATTR_BREAK_RMT_OFFSET != 0 { 0 } else { off };
+    b[4..8].copy_from_slice(&o.to_be_bytes());
+    b[8..12].copy_from_slice(&(part.len() as u32).to_be_bytes());
+    b[16..32].copy_from_slice(uuid);
+    b[32..40].copy_from_slice(&ino.to_be_bytes());
+    b[40..48].copy_from_slice(&daddr.to_be_bytes());
+    b[48..56].fill(0xff);
+    b[RMT_HDR..RMT_HDR + part.len()].copy_from_slice(part);
+    update_cksum(&mut b, RMT_CRC_OFF);
+    b
+}
+
+/// The leaf block of `ents` (hash order, names packed from the end, one free region).
+fn render_leaf(bs: usize, daddr: u64, ino: u64, uuid: &[u8; 16], ents: &[XAttr], brk: u32) -> Vec<u8> {
+    let mut b = vec![0u8; bs];
+    b[8..10].copy_from_slice(&ATTR3_LEAF_MAGIC.to_be_bytes());
+    b[16..24].copy_from_slice(&daddr.to_be_bytes());
+    b[32..48].copy_from_slice(uuid);
+    b[48..56].copy_from_slice(&ino.to_be_bytes());
+    let mut order: Vec<(u32, &XAttr)> = ents.iter().map(|e| (hashname(&e.name), e)).collect();
+    if brk & ATTR_BREAK_UNSORTED == 0 {
+        order.sort_by_key(|(h, _)| *h);
+    }
+    let mut top = bs;
+    let mut used = 0usize;
+    for (i, (h, e)) in order.iter().enumerate() {
+        let (sz, flags) = match e.rem {
+            None => (local_size(e.name.len(), e.value.len()), ATTR_LOCAL | e.flags),
+            Some(_) => (remote_size(e.name.len()), e.flags),
+        };
+        top -= sz;
+        used += sz;
+        match e.rem {
+            None => {
+                b[top..top + 2].copy_from_slice(&(e.value.len() as u16).to_be_bytes());
+                b[top + 2] = e.name.len() as u8;
+                b[top + 3..top + 3 + e.name.len()].copy_from_slice(&e.name);
+                b[top + 3 + e.name.len()..top + 3 + e.name.len() + e.value.len()].copy_from_slice(&e.value);
+            }
+            Some(l) => {
+                b[top..top + 4].copy_from_slice(&l.to_be_bytes());
+                b[top + 4..top + 8].copy_from_slice(&(e.value.len() as u32).to_be_bytes());
+                b[top + 8] = e.name.len() as u8;
+                b[top + 9..top + 9 + e.name.len()].copy_from_slice(&e.name);
+            }
+        }
+        let o = LEAF_HDR + i * ENT;
+        b[o..o + 4].copy_from_slice(&h.to_be_bytes());
+        b[o + 4..o + 6].copy_from_slice(&(top as u16).to_be_bytes());
+        b[o + 6] = flags;
+    }
+    let n = order.len();
+    b[56..58].copy_from_slice(&(n as u16).to_be_bytes());
+    let u = if brk & ATTR_BREAK_BAD_USED != 0 { used + 4 } else { used };
+    b[58..60].copy_from_slice(&(u as u16).to_be_bytes());
+    b[60..62].copy_from_slice(&(top as u16).to_be_bytes());
+    // holes 0, freemap[0] = the gap between the entry table and the names
+    let base = LEAF_HDR + n * ENT;
+    b[64..66].copy_from_slice(&(base as u16).to_be_bytes());
+    b[66..68].copy_from_slice(&((top - base) as u16).to_be_bytes());
+    update_cksum(&mut b, DA3_CRC_OFF);
+    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sf_bytes_layout() {
+        let e = vec![XAttr::new(0, b"a", b"xy"), XAttr::new(NS_ROOT, b"bb", b"")];
+        let b = sf_bytes(&e);
+        assert_eq!(be16(&b, 0) as usize, b.len());
+        assert_eq!(b[2], 2);
+        let sf = SfAttrs::parse(&b).unwrap();
+        let v: Vec<_> = sf.iter().map(|a| a.unwrap()).collect();
+        assert_eq!((v[0].name, v[0].value, v[0].flags), (&b"a"[..], &b"xy"[..], 0));
+        assert_eq!((v[1].name, v[1].value, v[1].flags), (&b"bb"[..], &b""[..], ATTR_ROOT));
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(local_size(1, 1), 8);
+        assert_eq!(remote_size(1), 12);
+        assert_eq!(remote_size(3), 16);
+        assert_eq!(rmt_blocks(4096, 65536), 17);
+        assert_eq!(rmt_blocks(1024, 1), 1);
+    }
+
+    #[test]
+    fn leaf_layout_prefers_remote_for_big_values() {
+        let mut e = vec![XAttr::new(0, b"small", b"v"), XAttr::new(0, b"big", &[7u8; 3000])];
+        let mut fresh = vec![];
+        assert!(leaf_layout(4096, &mut e, Some(1), &mut fresh));
+        assert_eq!(fresh, vec![1]);
+        assert!(e[1].rem.is_some() && e[0].rem.is_none());
+        // everything remote still does not fit: refused
+        let mut many: Vec<XAttr> = (0..400).map(|i| XAttr::new(0, alloc::format!("n{:04}", i).as_bytes(), &[1u8; 300])).collect();
+        assert!(!leaf_layout(1024, &mut many, Some(0), &mut vec![]));
+    }
+}

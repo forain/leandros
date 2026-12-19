@@ -435,3 +435,36 @@ the inode is still on the AGI unlinked list, then off the list and freed.
   clean, no leaked inode, counters == xfs_db; clean unmounts mount clean. `XFSDIR_BREAK_CHECK=1` runs broken variants.
 - Not caught: the missing cancel item of a freed directory block (break 3 was removed): needs a workload that reuses a freed
   directory block as unlogged data or as a new inode cluster.
+
+## Attribute writer (lane xfsattr1, `lib/xfs-log/src/attr.rs`)
+
+`attr_set` (any/create/replace), `attr_remove`, `attr_load`/`attr_list`/`attr_get` on the plain path (no ATTRI/ATTRD, no parent
+pointers: the feature is refused, lane xfsattr2). Forms: short form in the inode's attribute fork, one leaf block (attribute
+fork in extents format, leaf at file block 0, entries by hash, names packed from the block end, one free region) and remote
+values (XARM blocks, 56 byte header, first-fit file blocks after the leaf), with short form <-> leaf conversion both ways and
+the fork offset (`di_forkoff`) moved to fit: the attribute fork is as small as its content but at least 40 bytes (a two-record
+btree root: Linux converts a fork that outgrows its extent list in place and relies on that room), the data fork keeps at least 64
+bytes; a btree format data fork never moves its offset (root pointers are spaced for the capacity), device/uuid inodes have the
+fixed offsets Linux demands (1 / 2). Removing the last attribute removes the fork (a fixed-offset inode keeps an empty one).
+The da-node form (a leaf that outgrows one block), a btree format attribute fork and attribute forks with incomplete / parent
+entries are refused before anything is changed. One transaction per call; new blocks are allocated first (a failure there is
+undone before anything else changes), then frees + cancel items, the inode (core + short form bytes or extent list logged as
+ILOG_ADATA / ILOG_AEXT; our replay already restored both), the leaf and value block images. Format facts that cost a Linux
+refusal until found: a remote leaf entry takes round4(11 + namelen) bytes (not 9 + namelen); the logged image of a remote
+value block must carry LSN -1 in its header (Linux's write verifier refuses 0 at recovery).
+
+- `attrimg.sh OUT [xf|xg|xi]`: base image (1 KiB blocks / 4 KiB / 4 KiB with 2 KiB inodes, no parent pointers) with Linux-made
+  attributes in all forms: short form in three namespaces, a leaf, remote values, a da-node leaf (refused, left alone), files
+  with extents and with a btree format data fork, directories, a symlink, a fifo, a fork Linux removed again.
+- `xfsattr-test.sh [N] [JOBS] [SEED]` (`XFSATTR_KIND`): `cargo test --test attr` + the crash matrix on the workload of
+  `examples/xfsattr.rs` (set/replace/remove of the three namespaces with values 0..64 KiB, data fork growth next to the attribute
+  fork, runs of small sets, a drain that removes everything). Per case: our replay = a state at or after the last durable operation
+  (attributes and data extent lists read by xfs-core), Linux replays, `getfattr -R -d -m - -e hex` on the live mount == our dump of
+  the image before Linux touched it, state again valid on Linux's result (attributes only: Linux frees unwritten blocks past EOF at
+  mount), `xfs_repair -n` clean; clean unmounts mount clean. `XFSATTR_BREAK_CHECK=1` runs the broken variants (1 fork never
+  logged, 2 leaf unsorted, 4 wrong usedbytes, 8 di_nblocks not following the attribute blocks, 16 remote block offset 0).
+  The fifo is left out of the getfattr comparison (getfattr does not list it). Scenarios swept over the journal: `tiny` (small
+  log), `full` (base `xfsattr fill`: free space taken but a few blocks, repair -n clean before; sets run into NoSpace, which must
+  leave the inode, the attributes and the free space as they were, also after a leaf or a first value was allocated), `repl`
+  (replace-heavy: a crash shows the old or the new value). `cargo test --test attr` also has `no_space_undoes_everything`
+  (free space counted on the AG headers around every NoSpace) and `hash_collisions_and_fork_minimum`.
