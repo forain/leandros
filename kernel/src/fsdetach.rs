@@ -62,6 +62,11 @@ impl fscore::detach::Detached for F2fsDetached {
         if f2fs_server::unmount(self.key) {
             fscore::fast::detach(self.port); // the registry entry left earlier with its fast table kept
             if let Some((lo, hi)) = self.range { mm::pagecache::drop_range(lo, hi); }
+        } else {
+            // Teardown refused (an alias or nested mount appeared): never drop the entry, the device fence and the
+            // checkpoint still belong to it. Re-register so a later reap retries.
+            crate::println!("[FSDETACH] f2fs finalize of {} failed; keeping the detached entry", self.key);
+            fscore::detach::register(Arc::new(F2fsDetached { port: self.port, key: self.key, range: self.range }));
         }
     }
 }

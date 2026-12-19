@@ -11119,6 +11119,16 @@ pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
     let i = OVL_MOUNTS.lock().iter().position(|m| m.0 == t)?;
     let r = crate::fstype::umount_serve(target, flags)?;
     if r == 0 {
+        let port = OVL_MOUNTS.lock().get(i).map(|m| m.1);
+        // Lazily detached with open files: the overlay lives on in the detach registry, so its layers stay pinned (and keep
+        // authorizing redirects); the entry gets a private key so the path can be mounted again, and `ovl_prune_stale` drops
+        // it once the server is gone.
+        if let Some(p) = port.filter(|p| crate::fstype::serve_port_live(*p)) {
+            if let Some(e) = OVL_MOUNTS.lock().iter_mut().find(|m| m.1 == p) {
+                e.0 = alloc::boxed::Box::leak(alloc::format!("\u{0}detached/{}", p).into_boxed_str());
+            }
+            return Some(0);
+        }
         let (_, _, ports, mid) = OVL_MOUNTS.lock().remove(i);
         for p in ports { fscore::stack::unpin_port(p); }
         vfs::ovl::unregister(mid);
@@ -12040,6 +12050,10 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
             vfs::inotify_unmounted(target_str.as_bytes());
             crate::fstype::reap_detached(); // the last holder may have gone in the meantime
             return Some(0);
+        }
+        // detach_rekey refuses when an alias joined meanwhile: leave the shared instance, never tear it down.
+        if f2fs_server::has_other_mounts(target_str) {
+            return Some(f2fs_server::leave_shared(target_str).unwrap_or(-16));
         }
     }
     let range = fscore::fast::key_range_of_port(port);

@@ -573,6 +573,8 @@ SUITES = {
                 "host:fsabitest.py",
                 # xfs as a module (XFS_FS=m): autoload, EBUSY (mounted/fd/mmap/detached), reload x3, blacklist, 200x race, xfsro+xfsrecov (lane xfsmod).
                 "host:fsmodtest.py",
+                # lazy umount (MNT_DETACH) of f2fs and overlay with an fd / mmap holder, second mount of one device, umount -l vs mount race (lane xfsmodgap).
+                "host:lazyfstest.py",
                 # FUSE as a module (FUSE_FS=m): autoload, EBUSY, daemon, fusetest, reload x3, 100x race, blacklist (lane fusemod6b).
                 "host:fusemodtest.py",
                 # overlay as a module (OVERLAY_FS=m): autoload, copy-up, EBUSY while mounted, ovltest, reload x3, race, blacklist (lane ovlmod).
@@ -774,7 +776,7 @@ SUITES = {
     # lane kfsabi: file-system module ABI end to end (private =m variant, hellofs: load, mount, serve, EBUSY, device read, unload x3).
     "fsabi": ["host:fsabitest.py"],
     # lane xfsmod: xfs as a loadable module (private XFS_FS=m variant): autoload, EBUSY x3 kinds, reload x3, blacklist, 200x mount/rmmod race, xfsro + xfsrecov.
-    "fsmod": ["host:fsmodtest.py"],
+    "fsmod": ["host:fsmodtest.py", "host:lazyfstest.py"],
     # lane fusemod6b: FUSE as a loadable module (private FUSE_FS=m variant): autoload via char alias + mount, EBUSY, fusemini daemon, whole fusetest, reload x3, race, blacklist.
     # lane modW12: CONFIG_WIFI_STACK=m private build; wifi_stack loads by softdep, self-test radio + netctl attach, permanent.
     "wifimod": ["host:wifimodtest.py"],

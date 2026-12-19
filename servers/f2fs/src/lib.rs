@@ -8392,7 +8392,9 @@ fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_onl
 fn shared_outcome(mounts: &MountsGuard, dev_idx: usize, read_only: bool, share: Option<(&[u8], bool)>) -> Option<MountRes> {
     let ms = mounts.iter().flatten().find(|m| m.dev == dev_idx)?;
     // Its last mount is being torn down (`unmount_ex` left the lock to unregister): no new mount may join it.
-    if ms.unmounting { return Some(MountRes::Busy); }
+    // A lazily detached instance (re-keyed under /.leandros-detached/) is fenced the same way: checked here, under the
+    // lock, because `dev_detached` at the syscall level races `detach_rekey`.
+    if ms.unmounting || ms.mount_prefix.contains("/.leandros-detached/") { return Some(MountRes::Busy); }
     let Some((mp, nosuid)) = share else {
         dbg_str("[F2FS] device already mounted; not mounting a second instance\n");
         return Some(MountRes::Failed(-16));
@@ -8924,6 +8926,9 @@ pub fn dev_detached(dev_idx: usize) -> bool {
 pub fn detach_rekey(prefix: &str) -> Option<&'static str> {
     let mut g = lock_mounts();
     let ms = g.iter_mut().flatten().find(|m| m.mount_prefix == prefix)?;
+    // Under the lock: an alias that joined since the caller's unlocked `has_other_mounts` check keeps the volume
+    // attached to its mount point (the caller leaves the shared instance instead).
+    if ms.unmounting || !vfs_server::alias::f2fs_mounts_of(prefix.as_bytes()).is_empty() { return None; }
     // Keep the "/mnt/" family (it selects the test nid cap) when re-keying.
     let key = alloc::format!("{}/.leandros-detached/p{}", if prefix.starts_with("/mnt/") { "/mnt" } else { "" }, ms.port);
     let key: &'static str = alloc::boxed::Box::leak(key.into_boxed_str());

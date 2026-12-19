@@ -469,7 +469,7 @@ pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
         crate::syscall::drain_map_holds();
         let found = MOUNTS.lock().iter().find(|m| m.mp == target).map(|m| (m._ty.name(), m.serve.open_files() > 0 || crate::syscall::mmap_files_on_port(m.port)));
         if let Some((name, open)) = found {
-            held = open && name != "overlay" && name != "fuse"; // FUSE tears down at once (its daemon owns the handles)
+            held = open && name != "fuse"; // FUSE tears down at once (its daemon owns the handles)
             if check && name != "overlay" && (open || (name != "fuse" && sched::any_cwd_under_ns(target.as_bytes(), sched::current_mntns()))) { return Some(-16); }
         }
     }
