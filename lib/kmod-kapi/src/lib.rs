@@ -783,6 +783,20 @@ pub mod thermal {
     }
     pub fn hwmon_unregister(id: u32) -> i32 { unsafe { sys::kapi_hwmon_unregister(owner(), id) } }
     pub fn update(id: u32) { unsafe { sys::kapi_thermal_update(id) } }
+    /// Critical temperature: orderly power-off (SIGUSR2 to init) with a kernel fallback.
+    pub fn hw_protection_poweroff(reason: &str) { unsafe { sys::kapi_hw_protection_poweroff(reason.as_ptr(), reason.len()) } }
+    /// Allow-listed MSR (msrcall) of `cpu`: the value (>= 0, top bit dropped) or -errno (-1 not allowed, -11 not reachable).
+    pub fn rdmsr_allowed(cpu: u32, msr: u32) -> i64 {
+        let mut v = 0u64;
+        let r = unsafe { sys::kapi_rdmsr_allowed(cpu as i32, msr, &mut v) };
+        if r < 0 { r } else { (v & (i64::MAX as u64)) as i64 }
+    }
+    /// APIC id of dense CPU index `cpu`, or -errno.
+    pub fn cpu_topo(cpu: u32) -> i64 {
+        let mut t = [0u32; 4];
+        let r = unsafe { sys::kapi_cpu_topo(cpu, t.as_mut_ptr()) };
+        if r < 0 { r } else { t[0] as i64 }
+    }
     pub fn trips_changed(id: u32) { unsafe { sys::kapi_thermal_trips_changed(id) } }
 }
 
@@ -827,6 +841,14 @@ pub mod acpi {
         unsafe { sys::kapi_acpi_notify_register(owner(), handle, cb, ctx) }
     }
     pub fn notify_unregister(id: i64) -> i32 { unsafe { sys::kapi_acpi_notify_unregister(owner(), id) } }
+}
+
+pub mod smn {
+    /// Read-only AMD SMN register read (node 0 only). `None`: no AMD root complex or address not allowed.
+    pub fn read(node: u32, addr: u32) -> Option<u32> {
+        let mut v = 0u32;
+        if unsafe { kmod_abi::sys::kapi_amd_smn_read(node, addr, &mut v) } == 0 { Some(v) } else { None }
+    }
 }
 
 pub mod wifi {

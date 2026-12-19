@@ -377,6 +377,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-coretemp"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
+ "spin",
+]
+
+[[package]]
 name = "kmod-e1000e"
 version = "0.1.0"
 dependencies = [
@@ -474,6 +485,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-i2c-i801"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
+ "spin",
+]
+
+[[package]]
 name = "kmod-i915"
 version = "0.1.0"
 dependencies = [
@@ -481,6 +503,17 @@ dependencies = [
  "kmod-gpu",
  "kmod-kapi",
  "kmod-rt",
+ "spin",
+]
+
+[[package]]
+name = "kmod-intel-pch-thermal"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
  "spin",
 ]
 
@@ -502,6 +535,17 @@ dependencies = [
  "kmod-rt",
  "leandros-lib",
  "netctl-abi",
+ "spin",
+]
+
+[[package]]
+name = "kmod-k10temp"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
  "spin",
 ]
 

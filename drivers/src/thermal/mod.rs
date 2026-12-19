@@ -11,6 +11,10 @@ pub mod sim;
 pub mod acpi;
 /// Pi 5 AVS monitor as a thermal-core provider (`cpu-thermal`); one source for `=y` and the `bcm2711_thermal` module.
 pub mod bcm2711;
+/// PCH thermal sensor (CONFIG_INTEL_PCH_THERMAL): register decode (always built, pure) and the driver.
+pub mod pch_hw;
+#[cfg(feature = "intel-pch-thermal")]
+pub mod pch;
 
 /// SoC temperature in millidegrees Celsius, if the board has a sensor.
 pub fn soc_millicelsius() -> Option<i32> {

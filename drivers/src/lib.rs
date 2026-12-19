@@ -64,6 +64,11 @@ pub mod i2c_hid {
     pub fn init(_cmdline: &str) -> bool { false }
     pub fn listen_once(_now_ns: u64) -> bool { false }
 }
+/// Intel i801 SMBus host (CONFIG_I2C_I801=y; =m builds modules/i2c-i801 over the same `i2c_i801_hw`).
+#[cfg(all(target_arch = "x86_64", feature = "drv-i2c-i801"))]
+pub mod i2c_i801_hw;
+#[cfg(all(target_arch = "x86_64", feature = "drv-i2c-i801"))]
+pub mod i2c_i801;
 pub mod power_sysfs;
 #[cfg(feature = "virtio-snd")]
 pub mod snd;
@@ -245,6 +250,9 @@ pub mod bt;
 #[cfg(feature = "wifi-stack")] pub mod wifi_pref;
 /// A simulated Wi-Fi interface for QEMU tests (opt-in; see its header).
 #[cfg(feature = "wifi-sim")] pub mod wifi_sim;
+/// hwmon sensor providers (coretemp, k10temp); `hwmon::coretemp_logic`/`k10temp_hw` is pure and always built for host tests.
+#[cfg(target_arch = "x86_64")]
+pub mod hwmon;
 #[cfg(feature = "drv-virtio-rng")]
 pub mod virtio_rng;
 /// CONFIG_VIRTIO_RNG=n: no hardware entropy device.
@@ -292,6 +300,9 @@ pub mod rpi_misc;
 /// Shared BCM2712 PM block accessor (V3D power + watchdog/reset).
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
 pub mod rpi_pm;
+/// AMD SMN read-only register access through the root complex index/data pair (k10temp).
+#[cfg(target_arch = "x86_64")]
+pub mod amd_smn;
 /// SoC temperature API (`thermal::soc_millicelsius`) and /proc hooks.
 pub mod thermal;
 /// Kernel seam of the thermal/hwmon framework (always built; the core registers into it).

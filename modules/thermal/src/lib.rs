@@ -6,7 +6,7 @@
 extern crate alloc;
 
 pub mod kenv {
-    pub use kmod_kapi::{sched, serial_raw, thermal};
+    pub use kmod_kapi::{cmdline, sched, serial_raw, thermal};
 }
 
 #[path = "../../../drivers/src/thermal_core/mod.rs"]
