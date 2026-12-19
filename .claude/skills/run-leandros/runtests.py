@@ -90,7 +90,7 @@ Options:
                              svc      runit service tree: sshd under runsvdir restarts within 6 s of SIGKILL, a crash-looping service is rate-limited
                              ssh      host:sshsmoke.py (the guest sshd from the host's ssh client)
                              sshfull  host:sshsmoke.py --full (keys, sftp/scp, git over ssh/https)
-                             straysweep host:straysweeptest.py (greetd exit spares detached ssh jobs, own boot)
+                             straysweep host:straysweeptest.py (greetd exit spares detached ssh jobs; implies --virgl: greetd needs a GL renderer)
                              pktest   leandros-sysbus pk-test alone (PackageKit facade: install/remove htop over the network)
                              net      /bin/nettest alone
                              udp      /bin/udptest alone
@@ -1857,6 +1857,8 @@ def main(argv):
             cmds.append(a); i += 1
     if not cmds and not suites:
         suites = ["regress"]
+    if "straysweep" in suites and gpu == "none":
+        gpu = "virgl"  # the test needs greetd up; without a GL renderer init leaves the graphical login off
     if suites == ["kvmgate"]:
         if not kernel_has(arch, "KVM"):
             print("=== kvmgate kconfig preflight: RC=1 [fail, 0.0s] fails=1 kernel built without CONFIG_KVM=y "
