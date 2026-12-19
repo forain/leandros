@@ -153,7 +153,7 @@ common_args() {  # shape shared by A and L: machine, cpu, RAM, NVMe scratch, vir
           -drive "if=none,id=scr,file=$scr,format=raw,cache=none,aio=native" -device nvme,drive=scr,serial=perfab
           -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$sshfwd" -device virtio-net-pci,netdev=net0
           -device virtio-rng-pci)
-    if [[ " $GROUPS_ " == *" fs "* ]]; then   # same two images on both guests, as NVMe: f2fs (rw) and xfs
+    if [[ " $GROUPS_ " == *" fs "* || " $GROUPS_ " == *" fsw "* ]]; then   # same two images on both guests, as NVMe: f2fs (rw) and xfs
         cp --reflink=auto "$W/fs-f2fs.img" "$RUN/$tag-fs-f2fs.img"; cp --reflink=auto "$W/fs-xfs.img" "$RUN/$tag-fs-xfs.img"
         ARGS+=(-drive "if=none,id=fsf,file=$RUN/$tag-fs-f2fs.img,format=raw,cache=none,aio=native" -device nvme,drive=fsf,serial=perfabf2
                -drive "if=none,id=fsx,file=$RUN/$tag-fs-xfs.img,format=raw,cache=none,aio=native" -device nvme,drive=fsx,serial=perfabxf)
@@ -184,7 +184,7 @@ start_a() {
 }
 do_up() {
     [[ -n "$RUN" && -d "$RUN" && "${PERFAB_REUSE:-0}" == 1 ]] || { RUN="$W/runs/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$RUN"; echo "$RUN" > "$W/current"; }
-    [[ " $GROUPS_ " == *" fs "* ]] && do_fsimg
+    [[ " $GROUPS_ " == *" fs "* || " $GROUPS_ " == *" fsw "* ]] && do_fsimg
     local V=$VCPUS cpus=(${PERFAB_CPUS:-$("${HOSTPY[@]}" pick $((2 * VCPUS + 2)))}); [[ ${#cpus[@]} == $((2 * V + 2)) ]] || die "core choice failed"
     echo "${cpus[*]}" > "$RUN/cpus.txt"; say "run dir $RUN; host cores A=${cpus[*]:0:V} (aux ${cpus[V]}) L=${cpus[*]:V+1:V} (aux ${cpus[2*V+1]})"
     (( NO_L )) || start_l

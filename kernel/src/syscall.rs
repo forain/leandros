@@ -4922,6 +4922,7 @@ fn pwrite_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize, a
     if let Some((port, file_id, flags)) = vfs::mounted_file_of(pid, fd) {
         if let Some(r) = fscore::fast::pwrite(port, file_id as u64, buf_ptr as *const u8, count, offset as u64,
                                               match ap { 1 => false, 2 => true, _ => flags & O_APPEND != 0 }, pid) {
+            if r > 0 && vfs::inotify::files_watched() { vfs::inotify_fd_event(pid, fd, vfs::inotify::IN_MODIFY); }
             return r;
         }
     }

@@ -275,6 +275,8 @@ pub struct Serve {
     owner_gate: core::sync::atomic::AtomicU64,
     /// The mount's port handler is plain `Serve::handle`: the VFS may call `open_direct` / `close_direct` instead of a message.
     direct: core::sync::atomic::AtomicBool,
+    /// ServeFast may write (`pwrite_fid`) and fstat (`fstat_fid`) without the message round trip (knob `serve.fastw`).
+    fastw: core::sync::atomic::AtomicBool,
     /// Only `open_direct` / `close_direct` may bypass the message (a mount whose handler wraps `Serve::handle` for the other
     /// operations, e.g. to map error codes of replies).
     direct_open: core::sync::atomic::AtomicBool,
@@ -431,7 +433,7 @@ impl Serve {
             files: Files::new(), stats: Stats::default(),
             pcread: info.features.has(FsFeatures::PCREAD), nocache: Mutex::new(alloc::collections::BTreeSet::new()), nocache_any: core::sync::atomic::AtomicBool::new(false),
             port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
-            owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false),
+            owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), fastw: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "kstore")]
             maps: crate::filemap::Mappings::new(),
         })
@@ -1533,6 +1535,40 @@ impl Serve {
 
     pub fn set_direct(&self, v: bool) { self.direct.store(v, Relaxed); crate::vfast::bump(); }
     pub fn is_direct(&self) -> bool { self.direct.load(Relaxed) }
+    pub fn set_fastw(&self, v: bool) { self.fastw.store(v, Relaxed); crate::vfast::bump(); }
+    pub fn is_fastw(&self) -> bool { self.fastw.load(Relaxed) }
+
+    /// `pwrite(2)` of open file `fid` without the message round trip: the sequence of `m_write` (chattr gate, set-id kill, `append_write` or
+    /// `write_file`, `drop_inode`) with an explicit position. `None` means "take the message path" (nothing observable happened):
+    /// no trait mutations, an owner-gated mount, O_DSYNC/O_SYNC (the VFS fsyncs after the write), or the knob is off.
+    pub fn pwrite_fid(&self, pid: u32, c: &xattr::Cred, fid: u64, src: *const u8, len: usize, pos: u64, append: bool, now_ns: u64) -> Option<isize> {
+        if !self.is_fastw() || !self.fs.trait_mutations() || self.owner_gate.load(Relaxed) != 0 { return None; }
+        if len == 0 { return Some(0); }
+        if self.is_ro() { return Some(EROFS.neg() as isize); }
+        let Some((ino, dir, fh, _, flags)) = self.file_info(fid) else { return Some(EBADF.neg() as isize) };
+        if dir { return Some(EISDIR.neg() as isize); }
+        if flags & 3 == 0 { return Some(EBADF.neg() as isize); }
+        if flags & 0o10000 != 0 { return None; }
+        let len = len.min(1 << 24);
+        let cx = mkcx(pid, c);
+        // `append` is the caller's decision (O_APPEND at the time of the call, or RWF_APPEND/NOAPPEND); only the chattr +a gate also honours
+        // the open-time O_APPEND, as `m_write` does.
+        let gate_append = append || flags & 0o2000 != 0;
+        if let Err(e) = self.kill_priv_at_w(ino, c, &cx, now_ns, gate_append, pos) { return Some(e.neg() as isize); }
+        let r = if append { self.append_write(ino, fh, src, len, &cx).map(|x| x.0) } else { self.fs.write_file(Ino(ino), fh, pos, src, len, &cx) };
+        self.drop_inode(ino);
+        Some(match r { Ok(n) => n as isize, Err(e) => e.neg() as isize })
+    }
+
+    /// `fstat(2)` of open file `fid` without the message round trip (`handle(VFS_FSTAT)`); `None` = take the message path.
+    pub fn fstat_fid(&self, host: &dyn Host, fid: u64, out: u64) -> Option<i64> {
+        if !self.is_fastw() || self.owner_gate.load(Relaxed) != 0 { return None; }
+        let (ino, _, fh, ..) = self.file_info(fid)?;
+        Some(match self.iview_fh(host, ino, fh) {
+            Ok(v) => { host.write_stat(out, ino, &v.attr); 0 }
+            Err(e) => e.neg(),
+        })
+    }
     /// See `direct_open`. Set once, before the mount is served.
     pub fn set_direct_open(&self, v: bool) { self.direct_open.store(v, Relaxed); crate::vfast::bump(); }
 
@@ -1999,6 +2035,12 @@ pub fn with_direct_open<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> 
     let g = SERVES.read();
     let sv = &g.iter().find(|e| e.0 == port)?.1;
     if !sv.is_direct() && !sv.direct_open.load(Relaxed) { return None; }
+    Some(f(sv))
+}
+pub fn with_fastw<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
+    let g = SERVES.read();
+    let sv = &g.iter().find(|e| e.0 == port)?.1;
+    if !sv.is_fastw() { return None; }
     Some(f(sv))
 }
 pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {

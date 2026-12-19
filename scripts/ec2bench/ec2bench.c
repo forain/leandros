@@ -871,6 +871,36 @@ static void fs_write_fsync(double secs) {
     close(fd); unlink(p);
     emit("write_fsync_4k", "\"iops\":%.0f,\"us_per_op\":%.1f,\"errno\":%d", (double)ops / e, e * 1e6 / (double)ops, err);
 }
+// Lane servefastw: 4 KiB pwrite over a 1 MiB window (no fsync) and fstat of an open descriptor, the two calls a Serve mount's
+// FastFs answers without a message round trip when `serve.fastw` is on.
+static void fs_pwrite4k(double secs) {
+    static char buf[4096];
+    char p[512]; fs_path(p, sizeof p, "work/pw");
+    memset(buf, 0x5a, sizeof buf);
+    int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0644), err = 0;
+    if (fd < 0) { emit("pwrite_4k", "\"errno\":%d", errno); return; }
+    uint64_t ops = 0, t0 = now_ns(), lim = (uint64_t)(secs * 1e9);
+    do {
+        for (int i = 0; i < 64; i++, ops++)
+            if (pwrite(fd, buf, sizeof buf, (off_t)((ops % 256) * 4096)) != (ssize_t)sizeof buf) err = errno ? errno : 5;
+    } while (now_ns() - t0 < lim && !err);
+    double e = (double)(now_ns() - t0) / 1e9;
+    close(fd); unlink(p);
+    emit("pwrite_4k", "\"iops\":%.0f,\"ns_per_op\":%.0f,\"errno\":%d", (double)ops / e, e * 1e9 / (double)ops, err);
+}
+static void fs_fstat_hot(double secs) {
+    char p[512]; fs_path(p, sizeof p, "mid");
+    int fd = open(p, O_RDONLY), err = 0;
+    if (fd < 0) { emit("fstat_hot", "\"errno\":%d", errno); return; }
+    struct stat st;
+    uint64_t ops = 0, t0 = now_ns(), lim = (uint64_t)(secs * 1e9);
+    do {
+        for (int i = 0; i < 64; i++, ops++) if (fstat(fd, &st)) err = errno ? errno : 5;
+    } while (now_ns() - t0 < lim && !err);
+    double e = (double)(now_ns() - t0) / 1e9;
+    close(fd);
+    emit("fstat_hot", "\"iops\":%.0f,\"ns_per_op\":%.0f,\"errno\":%d", (double)ops / e, e * 1e9 / (double)ops, err);
+}
 // Big-then-append (lane f2fs1fl): 3 MiB written and fsynced once, then 100-byte appends each followed by
 // fsync. After the first record the appends must stay on the 1-flush roll-forward path.
 static void fs_bigappend_fsync(double secs) {
@@ -1053,6 +1083,8 @@ static void fs_bench(int argc, char **argv) {
     else if (FC("randread_cold")) fs_rand("randread_4k_cold", 1, secs);
     else if (FC("write_fsync")) fs_write_fsync(secs);
     else if (FC("bigappend")) fs_bigappend_fsync(secs);
+    else if (FC("pwrite4k")) fs_pwrite4k(secs);
+    else if (FC("fstat_hot")) fs_fstat_hot(secs);
     else if (FC("mmap_cached")) fs_mmap("mmap_fault_cached", 0);
     else if (FC("mmap_cold")) fs_mmap("mmap_fault_cold", 1);
     else if (FC("mmap_sparse")) fs_mmap_sparse("mmap_sparse", 65536);
