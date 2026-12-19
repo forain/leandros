@@ -971,6 +971,10 @@ SUITES = {
     # path Mesa iris takes on the laptop: catches a DRM-layer change that
     # breaks i915 ioctl argument access (lane irisseg).
     "i915fake": ["/bin/i915test"],
+    # cpuidle POLL-only (idle.max_latency_us=0) on a forced MWAIT mode: an IRQ must end the poll loop, so wake latencies
+    # stay far under the 10 ms tick (wakelat limits, smpwaketest). The grep proves the MWAIT driver (not hlt) was active;
+    # KVM needs `-overcommit cpu-pm=on` to expose MONITOR/MWAIT (set below if LEANDROS_QEMU_EXTRA is empty).
+    "cpuidlepoll": ["/bin/sh -c 'grep -a \"C1 hint\" /proc/cpuidle'", "/bin/wakelat quick", "/bin/smpwaketest", "/bin/polltest"],
     # amdgpu UAPI on the fake device (amdgpu.fake=1; amdfaketest replays the libdrm_amdgpu
     # init/BO/VA/CS/fence ioctl sequence against the values captured from the real GPU).
     "amdfake": ["/bin/amdfaketest"],
@@ -1899,6 +1903,9 @@ def main(argv):
         cmdline = " ".join(x for x in (cmdline, "sysfs.test=1") if x)
     if "cdev" in suites and cmdline is None:
         cmdline = "cdev.selftest=1"
+    if "cpuidlepoll" in suites and cmdline is None:
+        cmdline = "idle=mwait cpuidle.force=1 idle.max_latency_us=0"
+        os.environ.setdefault("LEANDROS_QEMU_EXTRA", "-overcommit cpu-pm=on")
     if "i915fake" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1"
     if "amdfake" in suites and cmdline is None:

@@ -140,6 +140,7 @@ unsafe fn reset_triple() -> ! {
     struct Idtr { limit: u16, base: u64 }
     let idtr = Idtr { limit: 0, base: 0 };
     core::arch::asm!("lidt [{}]", "int3", in(reg) &idtr, options(nostack));
+    // Park: must stay cli;hlt, never MWAIT (cpuidle.rs).
     loop { core::arch::asm!("cli; hlt", options(nomem, nostack)); }
 }
 
@@ -214,6 +215,7 @@ pub unsafe fn restart(p: Option<&AcpiPower>, method: Method) -> ! {
 }
 
 /// Stop this CPU for good (`machine_halt`).
+// Park: cli;hlt only, never MWAIT (cpuidle.rs).
 pub fn halt_forever() -> ! {
     loop { unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)); } }
 }

@@ -16,6 +16,7 @@ pub mod paging;
 pub mod apic;
 #[cfg(target_arch = "x86_64")]
 pub mod cpufreq;
+pub mod cpuidle;
 #[cfg(target_arch = "x86_64")]
 pub mod msr;
 #[cfg(target_arch = "x86_64")]
@@ -152,6 +153,8 @@ pub fn init(info: &boot::BootInfo) {
     // halt. The APs do the same in smp::sched_ap_entry.
     #[cfg(target_arch = "x86_64")]
     cpufreq::init_cpu(0);
+    #[cfg(target_arch = "x86_64")]
+    cpuidle::init();
     #[cfg(target_arch = "x86_64")]
     svm::init_cpu(0);
 
