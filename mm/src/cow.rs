@@ -46,6 +46,12 @@ pub static LAST_COPIED_PAGES: core::sync::atomic::AtomicUsize = core::sync::atom
 /// eager-copy fork duplicated up front.
 pub static LAST_PRIVATE_RW_PAGES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// `mm.forkskip=0|1` (default 1): fork leaves out the pages of a clean private
+/// file/VMO mapping that are still the backing object's own frames; the child
+/// refaults them from the page cache / object (see `VmaRegion::fork_skippable`).
+static FORKSKIP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+pub fn set_forkskip(on: bool) { FORKSKIP.store(on, core::sync::atomic::Ordering::Relaxed); }
+
 /// Clone `src` into a fresh `AddressSpace` rooted at `new_page_table_root`.
 ///
 /// Takes `src` by mutable reference: sharing a page copy-on-write requires
@@ -308,6 +314,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             // promote individual pages independently of the other. An eager
             // region is processed whole (bounded by MAP_MAX_BYTES).
             let n_pages = (region.end - region.start) / PAGE_SIZE;
+            let pinned_before = c.copied_pinned;
             let mut dst_lazy_pages = crate::pagevec::PageVec::new();
             let mut dst_lazy_count = 0usize;
             // The parent keeps the original frame of every page; the child's copy of a
@@ -374,6 +381,12 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 written: dst_written,
                 shm: region.shm.clone(), shm_pgoff: region.shm_pgoff, vmo: region.vmo, fa: region.fa,
             });
+            if c.copied_pinned != pinned_before {
+                // A DMA-pinned page's child copy is no longer the backing object's frame.
+                if let Some(d) = dst_slot.as_mut() {
+                    for i in 0..n_pages { if d.lazy_pages[i] != region.lazy_pages[i] { d.set_written(i, true); } }
+                }
+            }
             spent += n_pages;
         } else {
             // Already per-page tracked (ordinary lazy mmap/heap, or a region
@@ -418,8 +431,13 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 c.started = true;
             }
             let dst_region = dst_slot.as_mut().unwrap();
+            // Read-only private file/VMO mapping: its clean pages are the backing's own and the
+            // child refaults them, so they are neither counted, mapped nor downgraded.
+            let skip_clean = !is_shared && !region.flags.contains(PageFlags::WRITABLE)
+                && FORKSKIP.load(core::sync::atomic::Ordering::Relaxed);
             for (i, phys) in region.lazy_pages.present_from(c.page) {
                 if spent >= budget_pages { c.page = i; return Ok(false); }
+                if skip_clean && region.fork_skippable(i, phys) { continue; }
                 // The child's table slot first (its chunk may need memory):
                 // nothing is referenced or copied yet when this fails.
                 if !dst_region.lazy_pages.try_prepare(i, i + 1) { return Err(CloneErr::Oom); }
@@ -433,6 +451,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                     if let Some(cp) = pinned_copy {
                         dst_region.lazy_pages[i] = cp;
                         dst_region.lazy_count += 1;
+                        dst_region.set_written(i, true);
                         spent += 1;
                         c.copied_pinned += 1;
                                                 if !no_access { unsafe {

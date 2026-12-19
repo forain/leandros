@@ -3838,6 +3838,22 @@ impl VmaRegion {
         self.lazy && self.cow && self.vmo != 0 && self.file_cap == 0
     }
 
+    /// May `fork` leave resident page `idx` (frame `phys`) out of the child, which then refaults it?
+    /// Only for a clean private page that is still the backing object's own frame: a tmpfs/VMO page
+    /// or a page-cache page, never a private copy (`written`), never DMA-pinned, and never a frame
+    /// the object/cache no longer co-owns (sharers <= 1: truncated away, so detached from the file).
+    /// The caller has checked: private, not WRITABLE, knob on.
+    ///
+    /// INVARIANT: any forced-write path into a private page (ptrace POKE, /proc/pid/mem,
+    /// process_vm_writev) must set `written` for it, or fork would skip a modified private page
+    /// and the child would refault the file's data instead of the parent's.
+    pub(crate) fn fork_skippable(&self, idx: usize, phys: usize) -> bool {
+        if !self.lazy || self.is_written(idx) { return false; }
+        let backed = if self.vmo != 0 { self.tracks_cow_vmo() }
+            else { self.tracks_written() && self.cache_pgoff(idx).is_some() };
+        backed && !crate::pageref::is_pinned(phys) && crate::pageref::sharers(phys) > 1
+    }
+
     pub fn is_written(&self, idx: usize) -> bool {
         self.written.get(idx / 64).map_or(false, |w| (w >> (idx % 64)) & 1 != 0)
     }
@@ -3864,7 +3880,7 @@ impl VmaRegion {
         } else { self.tracks_written() && idx < self.file_pages() }
     }
 
-    fn set_written(&mut self, idx: usize, on: bool) {
+    pub(crate) fn set_written(&mut self, idx: usize, on: bool) {
         if on {
             if !self.written_applies(idx) { return; }
             if self.written.len() <= idx / 64 && !self.reserve_written(idx) { return; }
