@@ -13,6 +13,8 @@ pub mod f2fs;
 pub mod dmi;
 pub mod kern;
 pub mod legacy;
+pub mod powercap;
+pub mod thermal;
 pub mod tree;
 pub mod usb;
 
@@ -37,6 +39,8 @@ const AREAS: &[(u32, &[&str])] = &[
     (vfs_server::sysfs_ev::MODULE, &["module"]),
     (vfs_server::sysfs_ev::F2FS, &["fs/f2fs"]),
     (vfs_server::sysfs_ev::USB, &["bus/usb/devices"]),
+    (vfs_server::sysfs_ev::POWERCAP, &["class/powercap"]),
+    (vfs_server::sysfs_ev::THERMAL, &["class/thermal", "class/hwmon", "devices/virtual/thermal", "devices/virtual/hwmon"]),
 ];
 
 /// Apply the registries' change events (process context, before the request they precede).

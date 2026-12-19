@@ -35,6 +35,10 @@ mod fs;
 mod fsk;
 mod input;
 mod wifi;
+mod thermal;
+mod powercap;
+mod acpi;
+mod smn;
 mod drm;
 mod gfx;
 mod plat;
@@ -45,6 +49,8 @@ mod v3d;
 mod nvrm;
 mod vgpu;
 mod kvm;
+mod msr;
+mod i2c;
 
 /// Registry hook: forget cached owner ids of a module that is being removed.
 pub(crate) fn owner_caches_unbind(id: KmodId) { vgpu::unbind_owner(id); kvm::unbind_owner(id); }
@@ -60,6 +66,9 @@ pub use fs::*;
 pub use fsk::*;
 pub use input::*;
 pub use wifi::*;
+pub use thermal::*;
+pub use acpi::*;
+pub use smn::*;
 pub use drm::*;
 pub use gfx::*;
 pub use plat::*;
@@ -70,7 +79,10 @@ pub use v3d::*;
 pub use nvrm::*;
 pub use vgpu::*;
 pub use v4l2::*;
+pub use i2c::*;
 pub use usbfn::*;
+pub use msr::*;
+pub use powercap::*;
 pub use hci::*;
 pub use core_::*;
 pub use common::*;
@@ -314,6 +326,22 @@ ksymtab! {
     sym!("kapi_wifi_backend_unregister", kapi_wifi_backend_unregister),
     sym!("kapi_wifi_emit", kapi_wifi_emit),
     sym!("kapi_wifi_profiles", kapi_wifi_profiles),
+    sym!("kapi_thermal_class_register", kapi_thermal_class_register),
+    sym!("kapi_thermal_zone_register", kapi_thermal_zone_register),
+    sym!("kapi_powercap_register", kapi_powercap_register),
+    sym!("kapi_powercap_unregister", kapi_powercap_unregister),
+    sym!("kapi_thermal_zone_unregister", kapi_thermal_zone_unregister),
+    sym!("kapi_hwmon_register", kapi_hwmon_register),
+    sym!("kapi_hwmon_unregister", kapi_hwmon_unregister),
+    sym!("kapi_thermal_update", kapi_thermal_update),
+    sym!("kapi_hw_protection_poweroff", kapi_hw_protection_poweroff),
+    sym!("kapi_thermal_trips_changed", kapi_thermal_trips_changed),
+    sym!("kapi_acpi_find_kind", kapi_acpi_find_kind),
+    sym!("kapi_acpi_path", kapi_acpi_path),
+    sym!("kapi_acpi_eval_int", kapi_acpi_eval_int),
+    sym!("kapi_acpi_notify_register", kapi_acpi_notify_register),
+    sym!("kapi_acpi_notify_unregister", kapi_acpi_notify_unregister),
+    sym!("kapi_amd_smn_read", kapi_amd_smn_read),
     sym!("kapi_drm_register", kapi_drm_register),
     sym!("kapi_drm_offset_alloc", kapi_drm_offset_alloc),
     sym!("kapi_drm_offset_release", kapi_drm_offset_release),
@@ -468,6 +496,12 @@ ksymtab! {
     sym!("kapi_poll_cancel", kapi_poll_cancel),
     sym!("kapi_has_signal", kapi_has_signal),
     sym!("kapi_cred_of", kapi_cred_of),
+    sym!("kapi_i2c_adapter_register", kapi_i2c_adapter_register),
+    sym!("kapi_i2c_adapter_unregister", kapi_i2c_adapter_unregister),
+    sym!("kapi_i2c_smbus", kapi_i2c_smbus),
+    sym!("kapi_i2c_client_register", kapi_i2c_client_register),
+    sym!("kapi_i2c_client_unregister", kapi_i2c_client_unregister),
+    sym!("kapi_i2c_claim_io", kapi_i2c_claim_io),
     sym!("kapi_chrdev_register", kapi_chrdev_register),
     sym!("kapi_chrdev_unregister", kapi_chrdev_unregister),
     sym!("kapi_fd_chrdev", kapi_fd_chrdev),

@@ -4238,6 +4238,7 @@ fn poll_stack<D: syngate::Frames>(s: &mut NetStack, dev: &mut D, timestamp: Inst
 
 pub fn net_daemon() -> ! {
     drivers::netdev::daemon_started();
+    ipc::uevent::set_sink(nlsock::uevent_deliver);
     vif::init();
     tunbe::init();
     let mut track = [NicTrack { gen: 0, carrier: true, down_since: 0, rebind_until: 0, admin_down: false, built_gen: 0 }; drivers::netdev::MAX_NETIF];
@@ -4861,7 +4862,7 @@ fn handle_socket(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> 
         // NETLINK_ROUTE (`rtnetlink`) and NETLINK_NETFILTER (`nfnl`): getifaddrs, if_nameindex, nICEr.
         AF_NETLINK => {
             if sock_type & 0xf != SOCK_RAW && sock_type & 0xf != SOCK_DGRAM { return err_reply(-94); } // ESOCKTNOSUPPORT
-            if protocol != rtnetlink::NETLINK_ROUTE && protocol != nfnl::NETLINK_NETFILTER { return err_reply(-93); } // EPROTONOSUPPORT
+            if protocol != rtnetlink::NETLINK_ROUTE && protocol != nfnl::NETLINK_NETFILTER && protocol != nlsock::NETLINK_KOBJECT_UEVENT { return err_reply(-93); } // EPROTONOSUPPORT
         }
         _                 => return err_reply(-97),
     }
@@ -8695,6 +8696,9 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         if level == 270 && (optname == 1 || optname == 2) && optlen >= 4 {
             if let Some(g) = sched::uaccess::read_user::<u32>(optval_ptr) { return nlsock::membership(o, optname, g); }
             return err_reply(-14);
+        }
+        if level == SOL_SOCKET as usize && optname == SO_PASSCRED && optlen >= 4 {
+            if let Some(v) = sched::uaccess::read_user::<u32>(optval_ptr) { nlsock::set_passcred(o, v != 0); }
         }
         return ok_reply();
     }

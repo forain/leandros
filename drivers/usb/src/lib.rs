@@ -133,6 +133,35 @@ pub unsafe fn probe_xhci(base: usize, len: usize) -> Result<usize, &'static str>
     Ok(n)
 }
 
+/// Linux sysfs name of a device: "1-3" on a root port, "1-3.1.2" behind hubs.
+fn sys_name(bus: u8, port: u8, route: u32) -> String {
+    let mut s = format!("{}-{}", bus, port);
+    let mut r = route;
+    while r & 0xF != 0 {
+        s.push_str(&format!(".{}", r & 0xF));
+        r >>= 4;
+    }
+    s
+}
+
+/// NETLINK_KOBJECT_UEVENT add/remove for a USB device (the usb_device kobject).
+fn uevent(action: &str, i: &UsbDeviceInfo) {
+    let name = sys_name(i.bus, i.port, i.route);
+    let path = format!("/devices/platform/usb{}/{}", i.bus, name);
+    let minor = (i.bus as u32).saturating_sub(1) * 128 + (i.address as u32).saturating_sub(1);
+    ipc::uevent::emit(action, &path, &[
+        ("SUBSYSTEM", String::from("usb")),
+        ("MAJOR", String::from("189")),
+        ("MINOR", format!("{}", minor)),
+        ("DEVNAME", format!("bus/usb/{:03}/{:03}", i.bus, i.address)),
+        ("DEVTYPE", String::from("usb_device")),
+        ("PRODUCT", format!("{:x}/{:x}/0", i.vendor, i.product)),
+        ("TYPE", format!("{:x}/0/0", i.class)),
+        ("BUSNUM", format!("{:03}", i.bus)),
+        ("DEVNUM", format!("{:03}", i.address)),
+    ]);
+}
+
 /// "port 3", or "port 3.1.2" behind hubs (Linux's sysfs port path).
 fn loc_name(port: u8, route: u32) -> String {
     let mut s = String::new();
@@ -169,6 +198,7 @@ fn adopt(bus: u8, e: xhci::Enumerated, hot: bool) -> Option<XhciBulk> {
     }
     let is_bt = i.class == 0xE0;
     let (vid, pid) = (i.vendor, i.product);
+    uevent("add", &i);
     DEVICES.lock().push(i);
     devices_changed();
     let audio = match audio {
@@ -242,6 +272,7 @@ fn detach(bus: u8, hc: &Controller, port: u8, route: u32, ev: &mut Vec<HotEvent>
     if !gone.is_empty() { devices_changed(); }
     for i in &gone {
         xhci::mark_slot_gone(hc, i.slot);
+        uevent("remove", i);
         usb_log!("[USB] Bus {:03} Device {:03}: disconnected from {}\n", bus, i.address, loc_name(port, i.route));
         if i.mass_storage {
             ev.push(HotEvent::Gone { bus, slot: i.slot });
