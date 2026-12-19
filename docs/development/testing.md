@@ -216,6 +216,8 @@ Keys of `SUITES` in `runtests.py` (the earlier suites are above). `runtests.py -
 
 A host machine does not have to be Linux: `runtests` failure evidence works on macOS (no `/proc/loadavg`, BSD `ps`), `wdttest.py` takes `WDT_HOST_TARGET` and `WDT_CARGO_TARGET_DIR` so its host-logic `cargo test` runs natively on a Mac, and `imgclone` uses `/bin/cp -c` there so a gnubin `PATH` does not turn APFS clones into dense copies.
 
+`runtests.py` also changed in December 2026: it cleans its output directory at start and merges the shard results into one top-level `results.txt` (no stale FAIL line beside a PASS); a host test that times out gets `TERM` so its cleanup stops its VM, and a VM leaked by a previous test is reaped before the next one; `LEANDROS_RUN_CMDLINE` exports the run's extra kernel command line to host tests (a suite that needs a different desktop setting boots a private image). New guards include kernel stack guard and race tests, a USB flush test, a wait/reap suite and a block-layer batch test; `runtests.py --list` has the keys. [farmvm](farmvm.md) describes the big KVM guest that hosts aarch64 shards.
+
 ## Fresh images
 
 Run the suites against a **fresh disk image** when the result matters. Images persist across boots, and a suite that has already run against one can leave state that changes the next run's outcome — `O_TRUNC` clears a file's data but not its xattrs, which is exactly the sort of thing that manufactures a phantom architecture-specific failure. `vfstest` in particular leaves residue (`/tmp/jail`, xattr test files) and should run once per fresh image.

@@ -69,10 +69,15 @@ A filesystem can be a loadable module (`XFS_FS`, `FUSE_FS`, `OVERLAY_FS` are `tr
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, recover, `8` | force read-only; `norecovery` or `refuse` for a dirty log; block cache size (1 to 256 MiB) |
 | `xfs.direct=` | `1` | `0` takes xfs open/stat/close through the message path again (default: the VFS calls `Serve` directly, like f2fs and memfs) |
 | `f2fs.mra=` | `8` | metadata read-ahead batch |
+| `fscore.fillg=` | `1` | `0` turns off the per-shard fill guards (generation counters that stop a racing lookup from caching a stale dentry or inode) |
+| `fscore.pattr=` | `1` | namespace mutators return the parent's post-operation attributes, which replace the cached ones in place; `0` drops and re-fetches, `2` compares |
+| `procfs.piddirs=` | `1` | `/proc/<pid>` and task directories on the synth path; `0` restores the legacy route |
+| `vfs.fastopen=` | `1` | typed kernel open and cheaper close; `0` turns it off ([vfastopen](../development/perf/vfastopen.md)) |
+| `vfs.fast=` | `0` | `1` and `2` enable the per-CPU stat routing memo and negative-lookup shortcuts |
 
 ## Limitations and open work
 
-- The old f2fs, tmpfs and `/dev` paths still exist behind their knobs; deleting them (and the `/dev` intercepts of the VFS) is planned once the knobs have been unused for a release.
+- The old f2fs and `/dev` paths are deleted (a `fscore.fs=` f2fs token or `devtmpfs.memfs=` only logs a no-op line); the old tmpfs path still exists behind `tmpfs.memfs=0`.
 - `/proc` is not fully migrated (see above); `/proc/net` and `thread-self` still use the legacy path.
 - f2fs reads far more sectors than Linux for a cold `getdents` of a 10 000-entry directory and for `stat_cold`; its cold random 4 KiB miss costs about one NVMe read per page.
 - Overlay on overlay is `EINVAL`.

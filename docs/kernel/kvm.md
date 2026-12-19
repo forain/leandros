@@ -6,7 +6,7 @@ LeandrOS can host virtual machines on AArch64 and, since December 2026, on x86-6
 
 | Piece | Where |
 |---|---|
-| Kconfig `KVM` (AArch64 only, default `n`), Cargo feature `drv-kvm` | [Kconfig](../../Kconfig), [configs/kvm.config](../../configs/kvm.config) |
+| Kconfig `KVM` (tristate, default `n`; AArch64 and x86-64), Cargo feature `drv-kvm`; the hidden `KVM_HOST` is set for `y` or `m` and keeps the EL2/VHE substrate built in | [Kconfig](../../Kconfig), [configs/kvm.config](../../configs/kvm.config) |
 | `/dev/kvm`, VM and vCPU fds, memslots, stage-2 faults, dirty logging, MTE, irqfd/ioeventfd, the `KVM_RUN` loop | [kernel/src/kvm/](../../kernel/src/kvm) |
 | ABI constants and capability answers, stage-2 tables, VMID allocator, ESR decode, PSCI, MMIO, dirty ring logic, Spectre-BHB choice (pure, host-tested) | [kvm/src/](../../kvm/src) |
 | In-kernel vGIC: GICv3 distributor/redistributor/CPU interface, ITS, and the GICv2 distributor | [kvm/src/vgic/](../../kvm/src/vgic) |
@@ -58,7 +58,7 @@ The **dirty ring** is `KVM_CAP_DIRTY_LOG_RING` (and `_ACQ_REL`; the answer is th
 
 ### Guest MTE
 
-`KVM_CAP_ARM_MTE` reports whether the host has MTE2 or later ([kernel/src/kvm/mte.rs](../../kernel/src/kvm/mte.rs)). Enabling it on the VM fd before any vCPU exists (`EINVAL` afterwards, and `EINVAL` without host MTE) sets `HCR_EL2.ATA` for the VM, shows `ID_AA64PFR1.MTE` to the guest, switches `GCR_EL1`, `RGSR_EL1`, `TFSR_EL1` and `TFSRE0_EL1` on world switches (these are also in `KVM_GET_REG_LIST` of an MTE VM, and valid `ONE_REG` ids only with the capability) and sets `PSTATE.TCO` on every exception the kernel injects.
+`KVM_CAP_ARM_MTE` reports whether the host has MTE2 or later ([kernel/src/kvm/aarch64/mte.rs](../../kernel/src/kvm/aarch64/mte.rs)). Enabling it on the VM fd before any vCPU exists (`EINVAL` afterwards, and `EINVAL` without host MTE) sets `HCR_EL2.ATA` for the VM, shows `ID_AA64PFR1.MTE` to the guest, switches `GCR_EL1`, `RGSR_EL1`, `TFSR_EL1` and `TFSRE0_EL1` on world switches (these are also in `KVM_GET_REG_LIST` of an MTE VM, and valid `ONE_REG` ids only with the capability) and sets `PSTATE.TCO` on every exception the kernel injects.
 
 A host frame must not carry stale tags into a guest, so each frame is stripped once before stage 2 maps it (an `STGM` through a Tagged alias, MAIR index 4, with `SCTLR_EL2.ATA` toggled around the stores). The "already cleared" mark is per physical frame (`mm::mtetag`, Linux `PG_mte_tagged`, dropped when the frame is freed), so a re-pin of the same frame after a write upgrade, `mprotect` or `madvise` keeps the guest's tags. When the host replaces the frame by a copy-on-write break, `mm::mtetag::copy_tags` copies the tags to the new frame and marks it, as Linux `copy_highpage` does. `KVM_ARM_MTE_COPY_TAGS` is implemented with Linux semantics (one tag byte per granule; `TO_GUEST` marks the frame tagged; `EBUSY` for `TO_GUEST` under dirty logging). A file-backed memslot is `EINVAL` for an MTE VM (Linux `VM_MTE_ALLOWED`). The host kernel itself does not use MTE.
 
@@ -113,6 +113,10 @@ So the per-exit IBPB adds about 17k cycles (3.9 us, +29 %) to an exit that costs
 | `kexecel2` | EL2 hand-over across kexec chains (see boot.md) |
 
 The merge-queue runs `kvmgate` when `arch/aarch64`, `kvm/` or `kernel/src/kvm` change (`KVM_KERNEL_SUITES` and `KVMGATE` in the `run-leandros` skill's `runtests.py`). x86-64 skips all of these.
+
+## Kernel seam and steal time (December 2026)
+
+The architecture-independent core and the x86 backend reach the rest of the kernel only through inline forwards in `kernel/src/kvm/kenv.rs`, and the aarch64 body does so through `kenv::a64`; a seam check in the build enforces it, so `KVM=m` (the `/dev/kvm` module) is prepared without changing the hot paths. A module publishes its ops table only after its init succeeds. On x86 a guest's steal time is reported to the guest and excluded from task run time (`/proc/stat` steal). The `kvmtest` suite gained an `exitbench` phase.
 
 ## Limitations and open work
 
