@@ -150,7 +150,7 @@ fn alloc_range(st: &mut State, pages: usize) -> Option<usize> {
             return Some(KVA_BASE + off);
         }
     }
-    let total = (KVA_SIZE - KSTACK_RESERVE) / PAGE;
+    let total = (KVA_SIZE - KSTACK_RESERVE - crate::tasktab::SIZE) / PAGE;
     if st.cursor / PAGE + need <= total {
         let off = st.cursor;
         st.cursor += need * PAGE;

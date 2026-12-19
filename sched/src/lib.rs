@@ -1069,8 +1069,7 @@ static CURRENT_SLOT: [crate::Pad<AtomicUsize>; MAX_CPUS] = [const { crate::Pad(A
 /// Per slot: parent tgid of a thread-group LEADER (0 = unknown / not a
 /// leader). Written by `RunQueue::note_ppid` under RUN_QUEUE; read lock-free by
 /// [`current_leader_ppid_fast`] so `getppid` skips the global lock (lane scwork).
-pub(crate) static SLOT_PPID: [AtomicU32; runqueue::MAX_TASKS] =
-    [const { AtomicU32::new(0) }; runqueue::MAX_TASKS];
+pub(crate) static SLOT_PPID: mm::tasktab::TaskArray<AtomicU32, 2, {runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
 
 /// The running task's parent tgid, when it is a thread-group leader whose
 /// mirror is set; `None` -> take the locked path.
@@ -8617,7 +8616,17 @@ pub fn fork_admission(new_process: bool) -> isize {
     // kernel stack, page tables and the first heap objects of a few forks racing.
     if mm::buddy::refuse_for_memory(KERNEL_STACK_SIZE / mm::buddy::PAGE_SIZE * 8) { return -12; }
     let pid = current_pid();
-    let rq = RUN_QUEUE.lock();
+    let mut rq = RUN_QUEUE.lock();
+    // Grow the task-table window before the slot is needed, outside RUN_QUEUE
+    // (a grow allocates and maps pages). One compare on the fast path.
+    {
+        let need = rq.len() + TASKTAB_HEADROOM;
+        if need > mm::tasktab::cap() {
+            drop(rq);
+            let _ = mm::tasktab::ensure(need.min(runqueue::MAX_TASKS));
+            rq = RUN_QUEUE.lock();
+        }
+    }
     if admit_locked(&rq, new_process) != 0 { return -11; }
     let Some(me) = rq.find_pid(pid) else { return 0 };
     if cgroup::fork_check(me.cgroup) != 0 { return -11; }
@@ -8651,6 +8660,9 @@ pub fn fork_admission(new_process: bool) -> isize {
 /// stable here.
 pub fn admit_locked(rq: &runqueue::RunQueue, new_process: bool) -> isize {
     if rq.len() >= runqueue::MAX_TASKS { return -11; }
+    // The window holds no slot beyond `cap()`: a lost grow race or a failed
+    // grow (no RAM) is EAGAIN, like Linux under memory pressure.
+    if rq.len() >= mm::tasktab::cap() { return -11; }
     if new_process && rq.process_count() + zombie_records() >= runqueue::MAX_PROCESSES { return -11; }
     0
 }
@@ -8661,6 +8673,26 @@ pub fn process_count() -> usize {
     RUN_QUEUE.lock().process_count()
 }
 
+/// Free slots `fork_admission` keeps mapped ahead of the live count.
+const TASKTAB_HEADROOM: usize = 64;
+
+/// Register the per-slot arrays that live in `mm::tasktab` and map the first
+/// chunk. Once, after `mm::kva::init` and before the first task is created.
+pub fn tasktab_init() -> bool {
+    slot::SCHED.register();
+    fsctx::tasktab_register();
+    SLOT_PPID.register();
+    signal::tasktab_register();
+    cpuq::LAST_PULL.register();
+    mm::tasktab::init()
+}
+
+/// Spawn paths that do not pass `fork_admission`: grow the window first.
+fn tasktab_prepare() {
+    let need = RUN_QUEUE.lock().len() + TASKTAB_HEADROOM;
+    if need > mm::tasktab::cap() { let _ = mm::tasktab::ensure(need.min(runqueue::MAX_TASKS)); }
+}
+
 pub fn spawn(entry: fn() -> !, _flags: usize) -> Option<Pid> {
     let pid = alloc_pid();
 
@@ -8668,6 +8700,7 @@ pub fn spawn(entry: fn() -> !, _flags: usize) -> Option<Pid> {
     let stack_size = KERNEL_STACK_SIZE;
 
     let task = Task::new_kernel(pid, entry as usize, stack_base, stack_size, 0);
+    tasktab_prepare();
     let ok = RUN_QUEUE.lock().enqueue(task);
     if ok {
         wake_up_an_idle_cpu();
@@ -8697,6 +8730,7 @@ pub fn spawn_with_arg_named(func: extern "C" fn(usize) -> !, arg: usize, name: &
     task.sid = 0;
     task.pgid = 0;
     if !name.is_empty() { set_exe_path(pid, name); }
+    tasktab_prepare();
     let ok = RUN_QUEUE.lock().enqueue(task);
     if ok {
         wake_up_an_idle_cpu();
@@ -8767,6 +8801,7 @@ pub fn spawn_user_with_address_space(entry_point: usize, sp: usize, as_: mm::vmm
     as_.owner_tgid.store(pid as usize, Ordering::Relaxed);
     task.address_space = Some(alloc::sync::Arc::new(as_));
 
+    tasktab_prepare();
     let ok = RUN_QUEUE.lock().enqueue(task);
     if ok {
         wake_up_an_idle_cpu();

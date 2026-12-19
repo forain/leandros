@@ -31,14 +31,28 @@ use crate::task::{self, DEFAULT_SIGACTION};
 fn report_task_table_full() {
     use core::sync::atomic::{AtomicBool, Ordering};
     static REPORTED: AtomicBool = AtomicBool::new(false);
-    if REPORTED.swap(true, Ordering::Relaxed) {
-        return;
-    }
     extern "C" {
         fn arch_serial_putc(c: u8);
         fn print_number(n: u32);
     }
     let (len, cap) = super::task_census();
+    if mm::tasktab::grow_fails() != 0 && cap < crate::runqueue::MAX_TASKS {
+        // A failed grow (out of memory), not MAX_TASKS: say so with its own
+        // once-per-boot latch, and leave REPORTED for a real MAX_TASKS hit.
+        static OOM_REPORTED: AtomicBool = AtomicBool::new(false);
+        if OOM_REPORTED.swap(true, Ordering::Relaxed) { return; }
+        for &b in b"\n[SCHED] task table full at " {
+            unsafe { arch_serial_putc(b) };
+        }
+        unsafe { print_number(len as u32) };
+        for &b in b" tasks: growing it failed (out of memory); fork/clone return EAGAIN\n" {
+            unsafe { arch_serial_putc(b) };
+        }
+        return;
+    }
+    if REPORTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
     for &b in b"\n[SCHED] task table FULL: " {
         unsafe { arch_serial_putc(b) };
     }
