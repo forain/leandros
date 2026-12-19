@@ -24,9 +24,11 @@ if [[ " $extra " == *" all "* ]]; then
     extra="$(printf '%s\n' $extra | { grep -vx all || true; } | tr '\n' ' ')"
     # Per-arch exclusions: crates whose driver source only exists on the other architecture. Keep this short.
     case "$arch" in
-        x86_64) skip=" v3d rpi_hevc " ;;   # Pi 5 V3D and HEVC decoder (driver sources gated on aarch64)
+        x86_64) skip=" v3d " ;;   # Pi 5 V3D (driver module gated on aarch64)
         *)      skip=" " ;;
     esac
+    # rpi_hevc: the Pi 5 HEVC decoder, its driver sources are gated on aarch64 (modules/rpi-hevc builds nothing else).
+    [[ "$arch" == x86_64 ]] && skip="$skip""rpi_hevc "
     # nvidia needs NVIDIA's libnvrm.a (ports/openrm): only with KMOD_OPENRM=1 (it is also skipped when the archive is absent).
     [[ "${KMOD_OPENRM:-}" == 1 ]] || skip="$skip""nvidia "
     for d in "$ROOT"/modules/*/Cargo.toml; do
