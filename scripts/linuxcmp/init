@@ -4,7 +4,7 @@
 /bin/busybox --install -s /bin
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null; mount -t tmpfs tmp /tmp
-KV=$(uname -r); MAC=172.16.166.21:9470; AP2=${AP2:-02:00:00:00:10:15}; APC=${APC:-02:00:00:00:10:12}  # real BSSIDs: set via env or local file
+KV=$(uname -r); MAC=${MAC:-192.0.2.1:9470}; AP2=${AP2:-02:00:00:00:10:15}; APC=${APC:-02:00:00:00:10:12}  # real BSSIDs: set via env or local file
 TIMER=480; HANG=0
 for a in $(cat /proc/cmdline); do case $a in lcmp.timer=*) TIMER=${a#*=};; lcmp.hang=*) HANG=${a#*=};; lcmp.selftest=*) SELFTEST=${a#*=};; esac; done
 R=/tmp/res.txt

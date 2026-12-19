@@ -4,7 +4,7 @@ Status: PARTIAL by design. Three causes FIXED (proven from code); the no-associa
 provable without the boot log, which the next Pi boot now shows without serial capture or grep.
 
 ## Pi report (main e2c6694e, serial kexec)
-wifi0 state up, carrier down, MAC = nvram placeholder b8:27:eb:74:f2:6c, `wifiscan` = "no Wi-Fi device",
+wifi0 state up, carrier down, MAC = nvram placeholder 02:00:00:00:10:30, `wifiscan` = "no Wi-Fi device",
 `/etc/brcmf.ctl` ignored, `[brcmf]` boot lines lost (serial busy with the transfer), no ESP so no `espctl klog`.
 
 ## Findings

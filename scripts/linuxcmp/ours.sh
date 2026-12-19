@@ -2,7 +2,7 @@
 # ours.sh <tag>: LeandrOS side of the comparison, same sizes as the Linux init:
 # AP2 6 MiB x3, control 24 MiB x2, pushed over ssh (laptop RX), with /proc/net/wifi + nic snapshots.
 D=$(cd $(dirname $0)/.. && pwd); T=$1; O=$D/results-ours/$T; mkdir -p $O
-H=172.16.149.179; S="ssh -i $HOME/.ssh/leandros_remote -o UserKnownHostsFile=$HOME/.ssh/leandros_known_hosts -o ConnectTimeout=8 -o BatchMode=yes root@$H"
+H=${H:-192.0.2.2}; S="ssh -i $HOME/.ssh/leandros_remote -o UserKnownHostsFile=$HOME/.ssh/leandros_known_hosts -o ConnectTimeout=8 -o BatchMode=yes root@$H"
 filt() { sed -E 's/(psk|pass[a-z]*|secret|key)[=: ][^ ]*/\1=<r>/Ig'; }
 U=9cbc2450-5216-453d-8c7e-84a3c682540c
 echo "$T $(date +%T) $(timeout 15 $S 'uname -v' 2>&1 | tail -1)" >> $O/sum.txt
