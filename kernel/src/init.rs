@@ -332,6 +332,12 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         usb::uvc::register_fake();
     }
     usb::class::set_autoload(crate::kmod::autoload::usb_hook);
+    usb::set_change_hook(|| vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::USB));
+    sysfs_server::usb::set_source(|| usb::devices().into_iter().map(|d| sysfs_server::usb::Dev {
+        bus: d.bus, port: d.port, route: d.route, address: d.address, vendor: d.vendor, product: d.product,
+        speed_mbps: match d.speed { 2 => "1.5", 1 => "12", 3 => "480", 4 => "5000", 5 => "10000", _ => "unknown" },
+        class: d.class, manufacturer: d.manufacturer, product_name: d.product_name,
+    }).collect());
     drivers::usb_hcd::init();
     // USB Bluetooth (btusb + Intel firmware): a kthread that registers
     // /dev/hci0 once the controller is set up ([btusb] lines).

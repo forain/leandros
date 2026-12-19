@@ -1003,6 +1003,8 @@ dependencies = [
 name = "sysfs-server"
 version = "0.1.0"
 dependencies = [
+ "boot",
+ "f2fs-server",
  "fscore",
  "ipc",
  "sched",
