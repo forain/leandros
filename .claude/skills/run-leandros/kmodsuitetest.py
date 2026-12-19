@@ -205,6 +205,28 @@ def main():
                 else:
                     check(f"{mod} smoke #{i}: no device -> ENODEV and nothing left listed",
                           "No such device" in o and "LISTED=0" in o, o.strip()[-400:])
+        # ---- Linux module tools (userland/kmodtools): modprobe / rmmod / insmod / lsmod / modinfo round trips on virtio_net
+        # (no device: loads, refcount 0, unloads). Alias resolution uses virtio_net's PCI id 10ec:8168 from modules.alias.
+        o = run("kmodctl rmmod virtio_net >/dev/null 2>&1; sleep 1; modprobe -n -v virtio_net; echo DRY_RC=$?; grep -c '^virtio_net ' /proc/modules; echo MT1_END")
+        check("modprobe -n -v prints the insmod line and loads nothing", "insmod /" in o and "DRY_RC=0" in o and re.search(r"^0\s*$", o, re.M) is not None, o.strip()[-200:])
+        o = run("modprobe virtio_net; echo MP_RC=$?; lsmod | grep '^virtio_net '; modprobe virtio_net; echo MP2_RC=$?; echo MT2_END")
+        check("modprobe <name> loads, lsmod lists it, a second modprobe is a no-op", "MP_RC=0" in o and "MP2_RC=0" in o
+              and re.search(r"^virtio_net\s+\d+\s+\d+", o, re.M) is not None, o.strip()[-200:])
+        o = run("lsmod | head -n 1; head -n 1 /proc/modules | cut -d' ' -f5; echo MT3_END")
+        check("lsmod header and /proc/modules state column", "Module" in o and "Size" in o and "Used by" in o and "Live" in o, o.strip()[-200:])
+        o = run("insmod $(ls /lib/modules/*/virtio_net.kmod /run/modules/*/virtio_net.kmod 2>/dev/null | head -n 1); echo INS_RC=$?; modinfo -F name virtio_net; modinfo virtio_net | head -n 6; echo MT4_END")
+        check("insmod of a loaded module fails: File exists", "INS_RC=1" in o and "File exists" in o, o.strip()[-200:])
+        check("modinfo -F name / full dump", re.search(r"^virtio_net\s*$", o, re.M) is not None and "filename:" in o and "alias:" in o, o.strip()[-300:])
+        o = run("modprobe -r virtio_net; echo MPR_RC=$?; grep -c '^virtio_net ' /proc/modules; modprobe -r virtio_net; echo MPR2_RC=$?; echo MT5_END")
+        check("modprobe -r unloads; again is a no-op", "MPR_RC=0" in o and "MPR2_RC=0" in o and re.search(r"^0\s*$", o, re.M) is not None, o.strip()[-200:])
+        o = run("rmmod virtio_net; echo RMN_RC=$?; insmod $(ls /lib/modules/*/virtio_net.kmod /run/modules/*/virtio_net.kmod 2>/dev/null | head -n 1); echo INS2_RC=$?; rmmod -v virtio_net; echo RMV_RC=$?; echo MT6_END")
+        check("rmmod of an unloaded module fails; insmod/rmmod -v round trip", "RMN_RC=1" in o and "not currently loaded" in o and "INS2_RC=0" in o and "RMV_RC=0" in o, o.strip()[-250:])
+        o = run("kmodctl rmmod nvme; modprobe pci:v00008086d00005845sv00001043sd00001234bc01sc08i02; echo AL_RC=$?; grep -c '^nvme ' /proc/modules; modprobe -r pci:v00008086d00005845sv00000000sd00000000bc01sc08i02; echo ALR_RC=$?; grep -c '^nvme ' /proc/modules; echo MT7_END")
+        check("modprobe resolves a PCI class modalias through modules.alias, -r removes it", "AL_RC=0" in o and "ALR_RC=0" in o and len(re.findall(r"^1\s*$", o, re.M)) == 1 and len(re.findall(r"^0\s*$", o, re.M)) == 1, o.strip()[-250:])
+        o = run("modprobe r8169; echo ND_RC=$?; modprobe nosuchmod; echo NF_RC=$?; modprobe -q nosuchmod; echo NFQ_RC=$?; echo MT8_END")
+        check("modprobe: no device -> ENODEV; unknown module: FATAL not found, -q silent, exit 1", "ND_RC=1" in o and "No such device" in o and "NF_RC=1" in o and "not found in directory" in o and "NFQ_RC=1" in o, o.strip()[-250:])
+        o = run("modprobe nvme; sleep 2; exec 3</dev/nvme0n1; modprobe -r nvme; echo BUSY_RC=$?; exec 3<&-; echo MT9_END")
+        check("modprobe -r of a busy module fails (EBUSY)", "BUSY_RC=1" in o, o.strip()[-250:])
         log = d("log", timeout=60)[1]
         bad = [l for l in log.splitlines() if re.search(r"panic|PANIC|Oops|Data abort|ZOMBIE|STALE REACHED", l)]
         for l in [l for l in log.splitlines() if "[kmod]" in l][-40:]:
