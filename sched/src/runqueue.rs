@@ -1627,7 +1627,7 @@ impl RunQueue {
             }
         };
         if tfd_hit || task.poll_deadline <= now {
-            if crate::idlestat::ENABLED {
+            if crate::idlestat::enabled() {
                 crate::idlestat::note_deadline_wake(
                     task.poll_deadline <= now,
                     is_poll && task.poll_mask == crate::POLL_TAG_ALL);

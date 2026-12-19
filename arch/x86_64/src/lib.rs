@@ -19,6 +19,8 @@ pub mod cpufreq;
 #[cfg(target_arch = "x86_64")]
 pub mod msr;
 #[cfg(target_arch = "x86_64")]
+pub mod powercap;
+#[cfg(target_arch = "x86_64")]
 pub mod svm;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm;

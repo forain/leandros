@@ -587,6 +587,7 @@ ksymtab! {
     sym!("kapi_msix_disable", kapi_msix_disable),
     sym!("kapi_masked_poll_point", kapi_masked_poll_point),
     sym!("kapi_park_check", kapi_park_check),
+    sym!("kapi_rdmsr_allowed", kapi_rdmsr_allowed),
 }
 
 extern "C" {

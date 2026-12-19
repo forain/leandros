@@ -134,6 +134,7 @@ pub fn build(s: &Arc<Synth>, rpi5: bool) {
     link(s, "block", "class/block");
     dirs(s, &["class/input", "class/power_supply", "class/backlight", "firmware/acpi", "fs/cgroup"]);
 
+    powercap(s);
     // Hook-backed directories: the VFS synthesisers answer below these (legacy.rs).
     let card = format!("{devdir}/drm/card0");
     let _ = s.add_path("class/block", Spec::dir_with(provider("/sys/class/block", &[])));
@@ -161,3 +162,51 @@ fn attach(s: &Arc<Synth>, rel: &str, abs: &str, skip: &'static [&'static str]) {
         let _ = s.add_path(rel, Spec::dir_with(provider(abs, skip)));
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    /// Bitmask of RAPL domains this CPU has (bit 0 package, 1 core, 2 uncore, 3 psys); 0 = no RAPL (VMs).
+    fn arch_powercap_domains() -> u32;
+    /// Energy of domain `i` in microjoules (u64::MAX = unreadable).
+    fn arch_powercap_energy_uj(i: usize) -> u64;
+    /// Wrap range of the energy counters in microjoules.
+    fn arch_powercap_max_range_uj() -> u64;
+}
+
+/// `/sys/class/powercap/intel-rapl:*` (Linux layout): package-0 with core and uncore below it, psys beside it.
+/// Present only when the CPU has the RAPL MSRs; read-only, no power-limit files.
+#[cfg(target_arch = "x86_64")]
+fn powercap(s: &Arc<Synth>) {
+    // SAFETY: no arguments; reads CPUID/MSRs through the fault-safe rdmsr.
+    let mask = unsafe { arch_powercap_domains() };
+    if mask & 1 == 0 { return; }
+    dirs(s, &["class/powercap"]);
+    // (domain index, directory below class/powercap, class-level symlink or none)
+    let doms: [(usize, &str, &str, &str); 4] = [
+        (0, "intel-rapl:0", "package-0", ""),
+        (1, "intel-rapl:0/intel-rapl:0:0", "core", "intel-rapl:0:0"),
+        (2, "intel-rapl:0/intel-rapl:0:1", "uncore", "intel-rapl:0:1"),
+        (3, "intel-rapl:1", "psys", ""),
+    ];
+    for (i, dir, name, lnk) in doms {
+        if mask & (1 << i) == 0 { continue; }
+        let d = format!("class/powercap/{dir}");
+        dirs(s, &[&d]);
+        text(s, &format!("{d}/name"), &format!("{name}\n"));
+        let e: Show = Arc::new(move |o: &mut Vec<u8>| {
+            // SAFETY: plain MSR read.
+            let v = unsafe { arch_powercap_energy_uj(i) };
+            if v != u64::MAX { o.extend_from_slice(format!("{v}\n").as_bytes()); }
+        });
+        let _ = s.add_path(&format!("{d}/energy_uj"), Spec::attr(e));
+        let r: Show = Arc::new(|o: &mut Vec<u8>| {
+            // SAFETY: plain MSR read.
+            o.extend_from_slice(format!("{}\n", unsafe { arch_powercap_max_range_uj() }).as_bytes());
+        });
+        let _ = s.add_path(&format!("{d}/max_energy_range_uj"), Spec::attr(r));
+        if !lnk.is_empty() { link(s, &format!("class/powercap/{lnk}"), dir); }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn powercap(_s: &Arc<Synth>) {}

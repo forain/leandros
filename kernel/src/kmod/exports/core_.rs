@@ -67,6 +67,15 @@ pub extern "C" fn kapi_masked_poll_point() { sched::kthread::masked_poll_point()
 /// Reach kexec's park page when a stop-and-jump is under way (`sched::wedge::park_check`); may not return.
 #[no_mangle]
 pub extern "C" fn kapi_park_check() { sched::wedge::park_check() }
+/// Read-only MSR access for drivers: allowlisted residency/energy MSRs only (-EPERM otherwise, -EIO if absent,
+/// -ENOSYS off x86_64). `cpu` = -1 for package scope. No wrmsr export exists.
+#[no_mangle]
+pub extern "C" fn kapi_rdmsr_allowed(cpu: i64, msr: u32) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    { arch_x86_64::powercap::rdmsr_allowed(cpu, msr) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = (cpu, msr); -38 }
+}
 #[no_mangle]
 pub extern "C" fn kapi_spin_held(acquired: bool) { sched::spinheld::account(acquired) }
 #[no_mangle]
