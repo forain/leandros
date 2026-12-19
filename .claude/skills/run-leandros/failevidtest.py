@@ -45,11 +45,14 @@ def run_main(arch, cmds, serial):
     argv = [arch, f"fe-{arch}"]
     for c in cmds:
         argv += ["--suite", c] if False else [c]
+    img0 = os.environ.get("LEANDROS_DISK_IMAGE")  # main() points it at a per-run copy that the next run's out-dir clean deletes
     with contextlib.redirect_stdout(buf):
         try:
             rc = runtests.main(argv)
         except SystemExit as e:
             rc = e.code
+    if img0 is None: os.environ.pop("LEANDROS_DISK_IMAGE", None)
+    else: os.environ["LEANDROS_DISK_IMAGE"] = img0
     return rc, buf.getvalue()
 
 for arch in ("x86_64", "aarch64"):
