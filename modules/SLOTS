@@ -42,3 +42,4 @@ thermal 508 2
 thermal_sim 510 1
 acpi_thermal 513 1
 bcm2711_thermal 514 1
+intel_rapl 515 1

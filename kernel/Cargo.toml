@@ -42,6 +42,9 @@ drv-e1000e = ["drivers/e1000e"]
 # CONFIG_ACPI_THERMAL (lane acpitz): =y registers acpitz zones in the kernel; =m builds modules/acpi-thermal (autoloaded by the platform announcement).
 drv-acpi-thermal = []
 mod-acpi-thermal = []
+# CONFIG_INTEL_RAPL (lane thermdrv2): =y registers the RAPL powercap provider in the kernel; =m builds modules/intel-rapl (autoloaded by the platform announcement).
+drv-intel-rapl = []
+mod-intel-rapl = []
 drv-r8169 = ["drivers/r8169"]
 drv-ena = ["drivers/ena"]
 drv-macb = ["drivers/macb"]

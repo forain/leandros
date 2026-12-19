@@ -83,6 +83,4 @@ sched = { path = "../sched" }
 usb = { path = "usb" }
 # The /dev/netctl contract (types shared with servers/net and userland).
 netctl-abi = { path = "../lib/netctl-abi" }
-# Thermal/hwmon provider tables (the same crate the modules and the thermal core use).
-kmod-abi = { path = "../lib/kmod-abi" }
 spin.workspace = true

@@ -12,6 +12,7 @@ extern crate alloc;
 pub mod dmi;
 pub mod kern;
 pub mod legacy;
+pub mod powercap;
 pub mod thermal;
 pub mod tree;
 pub mod usb;
@@ -36,6 +37,7 @@ const AREAS: &[(u32, &[&str])] = &[
     (vfs_server::sysfs_ev::ACPI, &["firmware/acpi/tables"]),
     (vfs_server::sysfs_ev::MODULE, &["module"]),
     (vfs_server::sysfs_ev::USB, &["bus/usb/devices"]),
+    (vfs_server::sysfs_ev::POWERCAP, &["class/powercap"]),
     (vfs_server::sysfs_ev::THERMAL, &["class/thermal", "class/hwmon", "devices/virtual/thermal", "devices/virtual/hwmon"]),
 ];
 

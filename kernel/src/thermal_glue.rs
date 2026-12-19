@@ -11,5 +11,6 @@ fn changed() { vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::THERMAL); }
 
 pub fn init() {
     shim::set_change_hook(changed);
+    #[cfg(target_arch = "x86_64")] drivers::powercap_shim::set_change_hook(|| vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::POWERCAP));
     systherm::set_ops(&OPS);
 }

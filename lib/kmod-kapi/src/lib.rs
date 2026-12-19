@@ -786,6 +786,30 @@ pub mod thermal {
     pub fn trips_changed(id: u32) { unsafe { sys::kapi_thermal_trips_changed(id) } }
 }
 
+/// Allowlisted MSR access (x86_64; -38 elsewhere): reads of the thermal/residency/RAPL MSRs, writes of the RAPL power limits only.
+pub mod msr {
+    use super::*;
+    /// Read `msr` on logical CPU `cpu` (-1 = package scope): Ok(value) or Err(-errno).
+    pub fn read(cpu: i32, msr: u32) -> Result<u64, i64> {
+        let mut v = 0u64;
+        match unsafe { sys::kapi_rdmsr_allowed(cpu, msr, &mut v) } { 0 => Ok(v), e => Err(e) }
+    }
+    /// Write `val` (RAPL power-limit MSRs only, -1 otherwise). The caller has checked CAP_SYS_ADMIN.
+    pub fn write(cpu: i32, msr: u32, val: u64) -> Result<(), i64> {
+        match unsafe { sys::kapi_wrmsr_allowed(cpu, msr, val) } { 0 => Ok(()), e => Err(e) }
+    }
+}
+
+/// The powercap (RAPL) provider seam: one `KPowercapOps` table per module, withdrawn on unload.
+pub mod powercap {
+    use super::*;
+    use kmod_abi::powercap::KPowercapOps;
+    pub fn register(ops: &KPowercapOps) -> i32 {
+        unsafe { sys::kapi_powercap_register(owner(), ops as *const _ as *const u8, core::mem::size_of::<KPowercapOps>()) }
+    }
+    pub fn unregister() -> i32 { unsafe { sys::kapi_powercap_unregister(owner()) } }
+}
+
 /// Read-only ACPI namespace access (thermal zones, lane acpitz): handles are > 0, errors negative errnos.
 pub mod acpi {
     use super::*;

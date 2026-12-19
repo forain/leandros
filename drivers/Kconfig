@@ -210,6 +210,16 @@ config ACPI_THERMAL
 	  (Linux drivers/acpi/thermal.c). Read only: no fan control and no OS passive throttling. =m builds
 	  modules/acpi-thermal, autoloaded by the platform announcement `leandros,acpi-thermal`; it needs the thermal core.
 
+config INTEL_RAPL
+	tristate "Intel RAPL powercap (/sys/class/powercap/intel-rapl:*)"
+	depends on ARCH_X86_64
+	default y
+	help
+	  Energy counters and long-term power limits of the package, core, uncore and psys domains. All MSR access goes through
+	  the kernel's allowlist (reads of the RAPL MSRs, writes of the RAPL power limits only; limit writes need CAP_SYS_ADMIN).
+	  =m builds modules/intel-rapl, autoloaded by the platform announcement `leandros,intel-rapl` (Intel CPU, or `rapl.sim=1`
+	  for tests); the seam (powercap_shim, sysfs) is always built in. QEMU TCG and most VMs have no RAPL MSRs: no entries.
+
 config PCI_PM
 	bool "PCI power management"
 	depends on PCI

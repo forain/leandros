@@ -36,6 +36,7 @@ mod fsk;
 mod input;
 mod wifi;
 mod thermal;
+mod powercap;
 mod acpi;
 mod drm;
 mod gfx;
@@ -79,6 +80,7 @@ pub use v4l2::*;
 pub use i2c::*;
 pub use usbfn::*;
 pub use msr::*;
+pub use powercap::*;
 pub use hci::*;
 pub use core_::*;
 pub use common::*;
@@ -324,6 +326,8 @@ ksymtab! {
     sym!("kapi_wifi_profiles", kapi_wifi_profiles),
     sym!("kapi_thermal_class_register", kapi_thermal_class_register),
     sym!("kapi_thermal_zone_register", kapi_thermal_zone_register),
+    sym!("kapi_powercap_register", kapi_powercap_register),
+    sym!("kapi_powercap_unregister", kapi_powercap_unregister),
     sym!("kapi_thermal_zone_unregister", kapi_thermal_zone_unregister),
     sym!("kapi_hwmon_register", kapi_hwmon_register),
     sym!("kapi_hwmon_unregister", kapi_hwmon_unregister),
@@ -587,7 +591,6 @@ ksymtab! {
     sym!("kapi_msix_disable", kapi_msix_disable),
     sym!("kapi_masked_poll_point", kapi_masked_poll_point),
     sym!("kapi_park_check", kapi_park_check),
-    sym!("kapi_rdmsr_allowed", kapi_rdmsr_allowed),
 }
 
 extern "C" {

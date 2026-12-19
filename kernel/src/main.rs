@@ -22,6 +22,8 @@ mod lappower;
 mod thermal_glue;
 #[cfg(all(target_arch = "x86_64", any(feature = "drv-acpi-thermal", feature = "mod-acpi-thermal")))]
 mod thermal_acpi;
+#[cfg(all(target_arch = "x86_64", any(feature = "drv-intel-rapl", feature = "mod-intel-rapl")))]
+mod powercap_rapl;
 mod power;
 mod pm;
 mod pm2;

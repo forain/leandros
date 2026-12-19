@@ -508,6 +508,9 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // ACPI_THERMAL: =y registers one acpitz zone per ThermalZone now; =m announces `leandros,acpi-thermal` so the alias autoloads acpi_thermal.
     #[cfg(all(target_arch = "x86_64", feature = "drv-acpi-thermal"))] { let r = crate::thermal_acpi::init(); crate::serial_print_str(&alloc::format!("[thermal] acpitz init {}\n", r)); }
     #[cfg(all(target_arch = "x86_64", feature = "mod-acpi-thermal"))] if crate::thermal_acpi::has_zone() { let d = drivers::platform::announce_board("leandros,acpi-thermal"); crate::serial_print_str(if d { "[plat] announced leandros,acpi-thermal (in dtb)\n" } else { "[plat] announced leandros,acpi-thermal\n" }); }
+    // INTEL_RAPL: =y registers the RAPL domains the CPU has; =m announces `leandros,intel-rapl` so the alias autoloads intel_rapl.
+    #[cfg(all(target_arch = "x86_64", feature = "drv-intel-rapl"))] { let r = crate::powercap_rapl::init(); serial_print_str(&alloc::format!("[powercap] intel-rapl init {}\n", r)); }
+    #[cfg(all(target_arch = "x86_64", feature = "mod-intel-rapl"))] if crate::powercap_rapl::wanted() { let d = drivers::platform::announce_board("leandros,intel-rapl"); serial_print_str(if d { "[plat] announced leandros,intel-rapl\n" } else { "[plat] announced leandros,intel-rapl (no consumer)\n" }); }
     crate::pm::init(); // /sys/power, /sys/class/rtc, pm.s3 knobs (inert by default); replaces lappower's ops table with a delegating one
     net_server::netctl::init(crate::boot_cmdline().unwrap_or("")); // /dev/netctl
     net_server::tundev::init(); // /dev/net/tun

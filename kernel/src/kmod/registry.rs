@@ -182,6 +182,7 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         RegKind::THERMAL => super::exports::thermal_release(handle),
         RegKind::THERMAL_CLASS => true, // permanent: the thermal core is never withdrawn
         RegKind::ACPI_NOTIFY => super::exports::acpi_notify_release(handle),
+        RegKind::POWERCAP => super::exports::powercap_release(handle),
         RegKind::WORKQ => { super::exports::wq_release(handle); true }
         RegKind::FBHOLD => { super::exports::fbhold_release(owner, handle); true }
         RegKind::GPUHOOK => { super::exports::gpuhook_release(owner); true }
