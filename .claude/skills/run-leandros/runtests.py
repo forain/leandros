@@ -426,6 +426,7 @@ SUITES = {
     "ffreq": [FFREQ_CHECK],
     "svc": [SVC_CHECK],
     "e2fs": [E2FS_CHECK],
+    "priv": ["/bin/privtest"],
     "memtest5": ["/bin/memtest"] * 5,
     "memtest25": ["/bin/memtest"] * 25,
     "timertest5": ["/bin/timertest"] * 5,
@@ -466,6 +467,8 @@ SUITES = {
                 "/bin/f2fstest orphanreuse /home/orphanreuse",
                 "/bin/f2fstest odirect /home",
                 SYNCFILE_CHECK, CFGWRITE_CHECK, LONGLINE_CHECK,
+                # Privilege checks (credentials, set-id strip, fsuid, rlimits, mounts); was in no suite until lane privfix.
+                "/bin/privtest",
                 # Nested epoll sets on the ready list: LT/ET/ONESHOT/close/dup
                 # cases, and probes per call of a cosmic-comp-shaped set.
                 "/bin/epolltest cost",

@@ -409,6 +409,12 @@ impl fscore::InodeOps for F2fsFs {
         let s = *s;
         self.wr(cx.pid, |ms| {
             if nat_lookup(ms, i) == 0 { return Err(X_ESTALE); }
+            // The set-id kill of a write (`CX_KILLPRIV`, only `Serve::kill_priv_g` sets it) is the kernel's own
+            // change: no owner check, and only S_ISUID/S_ISGID of the live mode are ever cleared.
+            if cx._rsvd & fscore::types::CX_KILLPRIV != 0 && s.mask == sa::MODE {
+                mret(&kill_setid_req(ms, i, s.mode))?;
+                return attr_of(ms, i);
+            }
             let cred = ms.cred;
             if s.mask & (sa::UID | sa::GID) != 0 {
                 let u = if s.mask & sa::UID != 0 { s.uid } else { u32::MAX };

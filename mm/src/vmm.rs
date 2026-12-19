@@ -3311,8 +3311,9 @@ impl AddressSpace {
 
     /// Adjust the heap break (program break) for this address space.
     ///
-    /// The heap VMA is identified as the one starting at `self.heap_start`
-    /// (set by the ELF loader in Phase 1; zero for kernel tasks).
+    /// The heap is the range `[self.heap_start, break)` (`heap_start` set by the ELF loader in Phase 1;
+    /// zero for kernel tasks), possibly split into several VMAs by `mprotect`/`MAP_FIXED`: growth expands
+    /// the plain read-write VMA ending at the break or maps a new one, a shrink unmaps `[new, old)`.
     ///
     /// Follows Linux `brk(2)` semantics:
     ///   - `new_end == 0` → query: return the current break without modifying anything.
@@ -3457,71 +3458,44 @@ impl AddressSpace {
             note_fail(FAIL_NO_HEAP);
             return current_break as isize; // kernel task, no heap
         }
+        // Linux: a break below `start_brk` is refused (the old break is answered).
+        if new_end < self.heap_start { return current_break as isize; }
         let new_end = (new_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let old_brk = current_break; // page aligned: every stored break went through the rounding above
+        if new_end == old_brk { return new_end as isize; }
 
-        // Find the heap VMA (lazily created on first brk call after execve).
-        let idx = match self.regions.iter().position(|r| {
-            r.as_ref().map(|r| r.start == self.heap_start).unwrap_or(false)
-        }) {
-            Some(i) => i,
-            None    => {
-                // No heap VMA yet — create one on the first upward brk call.
-                if new_end <= self.heap_start { return current_break as isize; }
+        if new_end < old_brk {
+            // Shrink: Linux `do_vmi_align_munmap(newbrk, oldbrk)` -- whatever lies in the range goes, across
+            // every piece `mprotect`/`MAP_FIXED` split the heap into (musl mallocng's PROT_NONE guard,
+            // glibc-style trims through several pieces). `unmap_range` splits the edges and frees the pages.
+            if !self.unmap_range(new_end, old_brk - new_end) { return current_break as isize; }
+            self.heap_end = new_end;
+            return new_end as isize;
+        }
+
+        // Grow: [old_brk, new_end) must be free (Linux: `find_vma_intersection` -> fail).
+        for r in self.regions.iter().flatten() {
+            if r.start < new_end && r.end > old_brk {
+                note_fail(FAIL_VMA_OVERLAP);
+                return current_break as isize; // overlap: return unchanged
+            }
+        }
+        // Linux `do_brk_flags`: expand the VMA ending at the old break only when it is a plain private
+        // read-write anonymous heap piece; otherwise (a PROT_NONE/RO tail, a MAP_FIXED file or shared
+        // overlay, a munmapped tail, the first call after execve) start a fresh read-write VMA there.
+        let heap_start = self.heap_start;
+        let tail = self.regions.iter().position(|r| r.as_ref().map(|r| r.end == old_brk && r.start >= heap_start
+            && r.lazy && r.map_flags & MAP_SHARED == 0 && r.shm.is_none() && r.file_cap == 0
+            && r.prot == PROT_READ | PROT_WRITE).unwrap_or(false));
+        match tail {
+            Some(i) => self.regions[i].as_mut().unwrap().end = new_end,
+            None => {
                 let flags = PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE;
-                if self.map_lazy(self.heap_start, new_end - self.heap_start, flags, false) {
-                    self.heap_end = new_end;
-                    return new_end as isize;
+                if !self.map_lazy(old_brk, new_end - old_brk, flags, false) {
+                    return current_break as isize; // no VMA slot / OOM: unchanged break
                 }
-                return current_break as isize; // OOM: return unchanged break
             }
-        };
-
-        let region = self.regions[idx].as_mut().unwrap();
-        if new_end == region.end {
-            return new_end as isize; // no-op
         }
-
-        if new_end > region.end {
-            // Grow: check for overlap with other VMAs first.
-            let old_end = region.end;
-            for (i, slot) in self.regions.iter().enumerate() {
-                if i == idx { continue; }
-                if let Some(r) = slot {
-                    if r.start < new_end && r.end > old_end {
-                        note_fail(FAIL_VMA_OVERLAP);
-                        return current_break as isize; // overlap: return unchanged
-                    }
-                }
-            }
-            self.regions[idx].as_mut().unwrap().end = new_end;
-        } else {
-            // Shrink: unmap and free pages from new_end to old_end.
-            self.update_hiwater();
-            let region = self.regions[idx].as_mut().unwrap();
-            let heap_start = region.start; // = self.heap_start
-            let old_end    = region.end;
-            region.end     = new_end;
-
-            // Page indices are relative to the VMA start (heap_start).
-            let first_idx = (new_end - heap_start) / PAGE_SIZE;
-            let last_idx  = (old_end  - heap_start + PAGE_SIZE - 1) / PAGE_SIZE;
-            // Released after the flush, as in `unmap_range`.
-            let mut released: Vec<usize> = Vec::new();
-            for i in first_idx..last_idx.min(region.lazy_pages.len()) {
-                if region.lazy_pages[i] != 0 {
-                    let page_va = heap_start + i * PAGE_SIZE;
-                    unsafe { unmap_page(self.page_table_root, page_va); }
-                    released.push(region.lazy_pages[i]);
-                    region.lazy_pages[i] = 0;
-                    region.set_written(i, false);
-                    region.lazy_count = region.lazy_count.saturating_sub(1);
-                }
-            }
-            tlb_flush_range(self.page_table_root, heap_start + first_idx * PAGE_SIZE,
-                            last_idx.saturating_sub(first_idx));
-            for phys in released { crate::pageref::unref_or_free(phys, 0); }
-        }
-
         self.heap_end = new_end;
         new_end as isize
     }

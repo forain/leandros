@@ -115,6 +115,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_fill_most_of_ram() { failures += 1; }
     if !test_exit_frees_page_tables() { failures += 1; }
     if !test_eager_split_frees_tail() { failures += 1; }
+    if !test_brk_split_heap() { failures += 1; }
     if !test_death_residual() { failures += 1; }
     if !test_file_private_lazy_content() { failures += 1; }
     if !test_file_private_sigbus_past_eof() { failures += 1; }
@@ -181,8 +182,53 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     failures
 }
 
-/// fork() must give parent and child independent copies of a page each
+/// brk(2) over a heap split into several VMAs (lane privfix): musl mallocng maps a PROT_NONE guard
+/// with MAP_FIXED at the old break, mprotect cuts pieces, and Linux's brk still grows from the break
+/// (a fresh read-write VMA when the piece ending there is not plain RW) and shrinks by unmapping
+/// [new, old) across every piece. Runs in a child: the parent's allocator owns its own break.
+unsafe fn test_brk_split_heap() -> bool {
+    let name = b"brk_split_heap\0";
+    #[cfg(target_arch = "x86_64")] const SYS_MINCORE: usize = 27;
+    #[cfg(target_arch = "aarch64")] const SYS_MINCORE: usize = 232;
+    const MAP_FIXED: i32 = 0x10;
+    let pid = fork();
+    if pid == 0 {
+        let sys = |n: usize, a: usize| leandros_libc::syscall::syscall1(n, a) as usize;
+        let b0 = (sys(nr::BRK, 0) + PAGE - 1) & !(PAGE - 1);
+        let at = |k: usize| (b0 + k * PAGE) as *mut u8;
+        let mapped = |k: usize| { let mut v = 0u8; syscall3(SYS_MINCORE, b0 + k * PAGE, PAGE, &mut v as *mut u8 as usize) == 0 };
+        if sys(nr::BRK, b0 + 8 * PAGE) != b0 + 8 * PAGE { exit(10); }
+        for k in 0..8 { *at(k) = 0x40 + k as u8; }
+        // mallocng's guard: a PROT_NONE page over the first heap page.
+        if mmap(at(0), PAGE, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != at(0) { exit(11); }
+        if sys(nr::BRK, b0 + 12 * PAGE) != b0 + 12 * PAGE { exit(12); }
+        for k in 8..12 { *at(k) = 0x40 + k as u8; }
+        if *at(1) != 0x41 || *at(7) != 0x47 { exit(13); }
+        // A PROT_NONE tail piece: growth must map a fresh read-write VMA, not extend the PROT_NONE one.
+        if syscall3(nr::MPROTECT, b0 + 11 * PAGE, PAGE, 0) != 0 { exit(14); }
+        if sys(nr::BRK, b0 + 14 * PAGE) != b0 + 14 * PAGE { exit(15); }
+        *at(12) = 0x52; *at(13) = 0x53;
+        // A read-only middle piece, then a shrink across all pieces down to page 2.
+        if syscall3(nr::MPROTECT, b0 + 4 * PAGE, PAGE, PROT_READ as usize) != 0 { exit(16); }
+        if sys(nr::BRK, b0 + 2 * PAGE) != b0 + 2 * PAGE { exit(17); }
+        if (2..14).any(|k| mapped(k)) { exit(18); }
+        if !mapped(1) || *at(1) != 0x41 { exit(19); }
+        // A break below the heap start is refused: the break stays.
+        if sys(nr::BRK, 1) != b0 + 2 * PAGE { exit(20); }
+        // Regrow: fresh zero pages, writable.
+        if sys(nr::BRK, b0 + 6 * PAGE) != b0 + 6 * PAGE { exit(21); }
+        if *at(3) != 0 || *at(4) != 0 { exit(22); }
+        *at(4) = 1; *at(5) = 1;
+        exit(0);
+    }
+    let mut status: i32 = 0;
+    wait4(pid, &mut status as *mut i32, 0, core::ptr::null_mut());
+    if status != 0 { puts(b"   brk_split_heap: child status (exit code << 8 | signal)\0".as_ptr()); print_dec(status as usize); puts(b"\0".as_ptr()); }
+    report(name, status == 0)
+}
+
 /// already touched before the fork: the child's write must never become
+/// fork() must give parent and child independent copies of a page each
 /// visible in the parent (proves CoW promotion + refcounting, not just
 /// "didn't crash").
 unsafe fn test_fork_cow_isolation() -> bool {
