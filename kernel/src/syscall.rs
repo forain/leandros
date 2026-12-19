@@ -20620,7 +20620,7 @@ fn sys_clone3(uargs: usize, size: usize, frame_ptr: usize) -> isize {
         let mut v = [0u8; 4];
         if unsafe { sched::uaccess::copy_from_user(v.as_mut_ptr(), set_tid as usize, 4) } != 0 { return -14; }
         let want = i32::from_ne_bytes(v);
-        if want < 1 || want as u32 >= sched::PID_MAX { return -22; }
+        if want < 1 || want as u32 >= sched::pid_max() { return -22; }
         // Linux: CAP_CHECKPOINT_RESTORE (or CAP_SYS_ADMIN) in the owning
         // user namespace.
         if !(sched::caps::host_capable(sched::caps::CAP_CHECKPOINT_RESTORE) || sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN)) { return -1; }

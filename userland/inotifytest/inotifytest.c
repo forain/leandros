@@ -1683,8 +1683,9 @@ static void t_fhandle_sysfs_ids(void)
     int g2 = syscall(FH_N2H, AT_FDCWD, pd, &hd2, &mid, 0) == 0 && hd2.ino == hd.ino && hd2.gen != hd.gen;
     int d4 = g2 && fh_sys_open(mf, &hd2, &e);
     if (!(g && sok && churn && d1 && a1 && s1 && cl && !d2 && ed == ESTALE && !a2 && ea == ESTALE && s2 && rb && !d3 && ed3 == ESTALE && !a3 && ea3 == ESTALE && g2 && d4))
-        printf("  fhandle_sysfs_ids: g=%d sok=%d churn=%d open=%d%d%d cl=%d stale=%d/%d %d/%d s2=%d rb=%d re=%d/%d %d/%d g2=%d d4=%d\n",
-               g, sok, churn, d1, a1, s1, cl, d2, ed, a2, ea, s2, rb, d3, ed3, a3, ea3, g2, d4);
+        printf("  fhandle_sysfs_ids: g=%d sok=%d churn=%d open=%d%d%d cl=%d stale=%d/%d %d/%d s2=%d rb=%d re=%d/%d %d/%d g2=%d d4=%d ino %llu/%llu gen %u/%u\n",
+               g, sok, churn, d1, a1, s1, cl, d2, ed, a2, ea, s2, rb, d3, ed3, a3, ea3, g2, d4,
+               (unsigned long long)hd.ino, (unsigned long long)hd2.ino, (unsigned)hd.gen, (unsigned)hd2.gen);
     report("t_fhandle_sysfs_ids_churn", g && sok && churn && d1 && a1 && s1);
     report("t_fhandle_sysfs_ids_estale_removed", cl && !d2 && ed == ESTALE && !a2 && ea == ESTALE && s2);
     report("t_fhandle_sysfs_ids_estale_readded", rb && !d3 && ed3 == ESTALE && !a3 && ea3 == ESTALE && g2 && d4);

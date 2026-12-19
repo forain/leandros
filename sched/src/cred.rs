@@ -296,6 +296,13 @@ fn same_owner(c: &Caller, t: &Task) -> bool {
     c.euid == t.uid || c.euid == t.euid || cap_over(c, t, CAP_SYS_NICE)
 }
 
+/// All `[soft, hard]` limits of the process (thread) `pid` (the thread group leader's), for `/proc/<pid>/limits`.
+pub fn rlimits_of(pid: Pid) -> Option<[[u64; 2]; task::RLIM_NLIMITS]> {
+    let rq = RUN_QUEUE.lock();
+    let tgid = rq.find_pid(pid)?.tgid;
+    rq.find_pid(tgid).map(|l| l.rlimits)
+}
+
 fn leader_rlimit(rq: &runqueue::RunQueue, tgid: Pid, res: usize) -> u64 {
     rq.find_pid(tgid).map(|l| l.rlimits[res][0]).unwrap_or(task::RLIM_INFINITY)
 }
@@ -528,6 +535,10 @@ pub fn ptrace_attach_check(target: Pid) -> isize {
               && t.gid == g && t.egid == g && t.sgid == g;
     if ptrace_gate(&rq, c, t, ids_ok) { 0 } else { EPERM }
 }
+
+/// Linux `ptrace_may_access(target, PTRACE_MODE_ATTACH_FSCREDS)` (what `lock_trace`, i.e. /proc/<pid>/syscall, asks). Same id and
+/// dumpability rule as the READ mode; the kernel has no Yama, so the two modes differ only in name. 0 = allowed, -EACCES, -ESRCH.
+pub fn ptrace_attach_fscreds_check(caller_pid: Pid, target: Pid) -> isize { ptrace_read_check(caller_pid, target) }
 
 /// True when the calling thread is privileged (euid 0) — the gate for the
 /// Leandros-private debug/bring-up syscalls (SYS_SPAWN, SYS_DBG_SERIAL_WRITE).
