@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""f2fsumdltest.py [aarch64|x86_64] [--loops N] [--secs S]
+
+Unmount while opens are in flight (lane f2fsumdl). Unmount used to leave the fscore registry (SERVES.write) under
+F2FS_MOUNTS while an open in flight held SERVES.read and waited for F2FS_MOUNTS: an ABBA deadlock. Boots with a scratch
+64 MiB f2fs volume on /mnt/ud, then N times: mount, three `f2fstest umspin` processes loop open/close, umount (must
+return rc 0 within the timeout), the spinners end, remount + a file round trip. No knob needed.
+Exit 0 iff all pass.
+"""
+import os, re, shutil, subprocess, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+caller = os.environ.get("LEANDROS_RUN_ID", "")
+os.environ["LEANDROS_RUN_ID"] = f"{caller}-f2fsumdl" if caller else "f2fsumdl"
+os.environ.pop("LEANDROS_USB_STICK", None)
+sys.path.insert(0, HERE)
+import driver  # noqa: E402
+import f2fscrashtest as cr  # noqa: E402  (relabel, LABEL)
+
+
+def main(argv):
+    arch = os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
+    loops, secs = 3, 40
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("aarch64", "x86_64"): arch = argv[i]
+        elif argv[i] == "--loops": loops = int(argv[i + 1]); i += 1
+        elif argv[i] == "--secs": secs = int(argv[i + 1]); i += 1
+        else: sys.exit(__doc__)
+        i += 1
+    out = f"/tmp/f2fsumdl-{arch}"
+    os.makedirs(out, exist_ok=True)
+    img = os.path.join(out, "ud.img")
+    if os.path.exists(img): os.unlink(img)
+    subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img, "--size", "64M"],
+                   check=True, stdout=subprocess.DEVNULL)
+    cr.relabel(img)
+    pci = "virtio-blk-pci,drive=uddisk" + (",disable-legacy=on" if arch == "aarch64" else "")
+    os.environ["LEANDROS_QEMU_EXTRA"] = f" -drive if=none,id=uddisk,format=raw,file={img} -device {pci}".strip()
+    sc = driver.wait_scale(arch)
+    fails = []
+
+    def run(c, t=120):
+        return driver.serial_run(c, timeout=int(t * sc), arch=arch)["output"]
+
+    def check(name, ok, detail=""):
+        print(f"  {name}: {'PASS' if ok else 'FAIL'} {detail}".rstrip(), flush=True)
+        if not ok: fails.append(name)
+
+    def mount():
+        return "MOUNT_OK" in run(f"mkdir -p /mnt/ud && mount -t f2fs LABEL={cr.LABEL} /mnt/ud && echo MOUNT_OK", 120)
+
+    try:
+        driver.cmd_start(arch)
+        driver.cmd_login("root", "root", timeout=int(90 * sc))
+        for n in range(1, loops + 1):
+            if not mount():
+                check(f"mount{n}", False); break
+            o = run("for i in 1 2 3; do /bin/f2fstest umspin /mnt/ud %d > /tmp/spin$i.log 2>&1 & done; sleep 3; "
+                    "for t in $(seq 1 400); do umount /mnt/ud; r=$?; [ $r = 0 ] && break; done; echo UMOUNT_RC=$r; wait; cat /tmp/spin1.log /tmp/spin2.log /tmp/spin3.log" % secs, 300)
+            m = re.search(r"UMOUNT_RC=(\d+)", o)
+            ok = bool(m) and m.group(1) == "0"
+            check(f"umount-in-flight{n}", ok, f"rc={m.group(1) if m else 'HANG'}")
+            if not ok: break
+            check(f"spinners-ended{n}", len(re.findall(r"umspin: done", o)) == 3)
+        else:
+            check("remount", mount())
+            check("roundtrip", "RT_OK" in run("echo hi > /mnt/ud/rt && cat /mnt/ud/rt && echo RT_OK && umount /mnt/ud", 120))
+    finally:
+        driver.cmd_stop()
+        shutil.rmtree(out, ignore_errors=True)
+    print("f2fsumdltest:", "PASS" if not fails else "FAIL " + ", ".join(fails))
+    return 0 if not fails else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

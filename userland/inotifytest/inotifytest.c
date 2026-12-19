@@ -1534,16 +1534,21 @@ static int fh_follow_in(const char *dir, const char *tag)
     return ok;
 }
 /* A handle taken before a remount still opens the same inode after it: the
- * ino and i_generation live on disk. The second (read-only) mount of the root
- * device reads only what was checkpointed. */
+ * ino and i_generation live on disk. A second mount of the root device shares
+ * the mounted instance (Linux get_tree_bdev) and must have the root's read-only
+ * state (the opposite one is EBUSY); a handle opens through it all the same. */
 static void t_fhandle_remount(void)
 {
     char dev[256] = ""; char line[512];
+    unsigned long mfl = 0;
     FILE *mf = fopen("/proc/mounts", "r");
     if (mf) {
         while (fgets(line, sizeof line, mf)) {
-            char dv[256], m[256], t[64];
-            if (sscanf(line, "%255s %255s %63s", dv, m, t) == 3 && !strcmp(m, "/") && !strcmp(t, "f2fs")) snprintf(dev, sizeof dev, "%s", dv);
+            char dv[256], m[256], t[64], o[256];
+            if (sscanf(line, "%255s %255s %63s %255s", dv, m, t, o) == 4 && !strcmp(m, "/") && !strcmp(t, "f2fs")) {
+                snprintf(dev, sizeof dev, "%s", dv);
+                mfl = (!strncmp(o, "ro,", 3) || !strcmp(o, "ro")) ? MS_RDONLY : 0;
+            }
         }
         fclose(mf);
     }
@@ -1558,7 +1563,7 @@ static void t_fhandle_remount(void)
     sync();
     mkdir(mnt, 0755);
     pid_t pid = fork();
-    if (pid == 0) _exit(mount(dev, mnt, "f2fs", MS_RDONLY, NULL) < 0 ? errno : 0);
+    if (pid == 0) _exit(mount(dev, mnt, "f2fs", mfl, NULL) < 0 ? errno : 0);
     int stt = 0; if (pid > 0) waitpid(pid, &stt, 0);
     int mounted = WIFEXITED(stt) && WEXITSTATUS(stt) == 0;
     int ok2 = 0, e = 0;

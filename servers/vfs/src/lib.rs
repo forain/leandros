@@ -298,6 +298,54 @@ static TMP_FILES: Mutex<TmpPool> = Mutex::new(TmpPool::new());
 static BOOT_ID_UUID: Mutex<Option<[u8; 16]>> = Mutex::new(None);
 static PSYS_ORIGIN: Mutex<alloc::vec::Vec<(usize, alloc::vec::Vec<u8>)>> = Mutex::new(alloc::vec::Vec::new());
 
+/// A tmpfs/memfd page index: frame addresses in 4 KiB chunks of 512 entries, so growing a file
+/// never needs one large physically contiguous kernel block. A flat `Vec<usize>` doubles at 32,
+/// 64, 128 ... MiB and needs a 64 KiB, 128 KiB ... block at each step; on fragmented memory that
+/// fails (ENOMEM) with plenty of free pages. Entries past `len` read as 0 (holes).
+struct PageIdx { chunks: alloc::vec::Vec<alloc::boxed::Box<[usize; 512]>>, len: usize }
+impl PageIdx {
+    const fn new() -> Self { PageIdx { chunks: alloc::vec::Vec::new(), len: 0 } }
+    fn from_vec(v: alloc::vec::Vec<usize>) -> Option<Self> {
+        let mut p = PageIdx::new();
+        if !v.is_empty() {
+            if !p.try_resize(v.len()) { return None; }
+            for (i, &x) in v.iter().enumerate() { p.set(i, x); }
+        }
+        Some(p)
+    }
+    fn len(&self) -> usize { self.len }
+    fn is_empty(&self) -> bool { self.len == 0 }
+    fn get(&self, i: usize) -> Option<usize> { if i < self.len { Some(self.chunks[i >> 9][i & 511]) } else { None } }
+    fn set(&mut self, i: usize, v: usize) { self.chunks[i >> 9][i & 511] = v; }
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ { (0..self.len).map(move |i| self.chunks[i >> 9][i & 511]) }
+    fn to_vec(&self) -> alloc::vec::Vec<usize> { self.iter().collect() }
+    fn last(&self) -> Option<usize> { if self.len == 0 { None } else { self.get(self.len - 1) } }
+    fn pop(&mut self) { if self.len > 0 { self.len -= 1; let i = self.len; self.set(i, 0); } }
+    /// Grow to `n` entries (new ones 0); false on ENOMEM, leaving the index unchanged in length.
+    fn try_resize(&mut self, n: usize) -> bool {
+        let need = (n + 511) >> 9;
+        if need > self.chunks.len() {
+            if self.chunks.try_reserve(need - self.chunks.len()).is_err() { return false; }
+            while self.chunks.len() < need {
+                let lay = core::alloc::Layout::new::<[usize; 512]>();
+                let p = unsafe { alloc::alloc::alloc_zeroed(lay) } as *mut [usize; 512];
+                if p.is_null() { return false; }
+                self.chunks.push(unsafe { alloc::boxed::Box::from_raw(p) });
+            }
+        }
+        if n > self.len { self.len = n; }
+        true
+    }
+    fn truncate(&mut self, n: usize) {
+        if n >= self.len { return; }
+        for i in n..self.len.min((n + 511) & !511) { self.set(i, 0); }
+        self.chunks.truncate((n + 511) >> 9);
+        self.len = n;
+    }
+}
+impl core::ops::Index<usize> for PageIdx { type Output = usize; fn index(&self, i: usize) -> &usize { assert!(i < self.len); &self.chunks[i >> 9][i & 511] } }
+impl core::ops::IndexMut<usize> for PageIdx { fn index_mut(&mut self, i: usize) -> &mut usize { assert!(i < self.len); &mut self.chunks[i >> 9][i & 511] } }
+
 // ── Shared VMO store (K1 shared file-backed mmap) ────────────────────────────
 //
 // A tmpfs/memfd inode is "promoted" into a `TmpVmo` — a list of real 4 KiB
@@ -343,7 +391,7 @@ struct TmpVmo {
     /// is decoupled from `len` both ways: a mapping larger than the file grows
     /// it without moving EOF, and a sparse file's trailing hole is simply not
     /// listed.
-    pages: alloc::vec::Vec<usize>,
+    pages: PageIdx,
     /// Logical file size in bytes (EOF). Mirrored into `TmpFileEntry.len` so
     /// fstat/lseek/poll — which read `entry.len` — stay correct unchanged.
     len:  usize,
@@ -497,18 +545,18 @@ static TMP_ZERO_PAGE: [u8; 4096] = [0u8; 4096];
 impl TmpVmo {
     /// An empty, owning VMO (no pages: the whole file is a hole).
     const fn new_owned(is_memfd: bool) -> Self {
-        TmpVmo { pages: alloc::vec::Vec::new(), len: 0, seals: 0, is_memfd, mname: [0; 32], mnlen: 0,
+        TmpVmo { pages: PageIdx::new(), len: 0, seals: 0, is_memfd, mname: [0; 32], mnlen: 0,
                  borrowed: false, dmabuf_handle: 0, dmabuf_obj: 0, id: 0, maps: 0 }
     }
 
     /// The frame backing page `i`, or 0 for a hole.
     fn page(&self, i: usize) -> usize {
-        self.pages.get(i).copied().unwrap_or(0)
+        self.pages.get(i).unwrap_or(0)
     }
 
     /// Frames this VMO actually holds (holes excluded) — `st_blocks / 8`.
     fn resident_pages(&self) -> usize {
-        self.pages.iter().filter(|&&p| p != 0).count()
+        self.pages.iter().filter(|&p| p != 0).count()
     }
 
     /// Make page `i` real, allocating it (zeroed) if it is a hole. A borrowed
@@ -519,8 +567,7 @@ impl TmpVmo {
         if i < self.pages.len() && self.pages[i] != 0 { return Ok(self.pages[i]); }
         if self.borrowed { return Err(-28); }
         if i >= self.pages.len() {
-            if self.pages.try_reserve(i + 1 - self.pages.len()).is_err() { return Err(-12); }
-            self.pages.resize(i + 1, 0);
+            if !self.pages.try_resize(i + 1) { return Err(-12); }
         }
         let phys = tmp_page_alloc(check_budget)?;
         self.pages[i] = phys;
@@ -532,10 +579,10 @@ impl TmpVmo {
     fn free_from(&mut self, from: usize) {
         let keep = (from + 4095) / 4096;
         if keep >= self.pages.len() { return; }
-        for &phys in &self.pages[keep..] { tmp_page_put(phys); }
+        for phys in self.pages.iter().skip(keep) { tmp_page_put(phys); }
         self.pages.truncate(keep);
         // Drop trailing holes too, so the index never outlives the data.
-        while self.pages.last() == Some(&0) { self.pages.pop(); }
+        while self.pages.last() == Some(0) { self.pages.pop(); }
     }
 }
 
@@ -812,7 +859,7 @@ fn vmo_free_owned(vmo: TmpVmo) -> Option<u32> {
         TMP_ZOMBIES.lock().push(vmo);
         return None;
     }
-    for phys in vmo.pages { tmp_page_put(phys); }
+    for phys in vmo.pages.iter() { tmp_page_put(phys); }
     None
 }
 
@@ -852,7 +899,7 @@ pub fn vmo_release(id: u64) {
             None => None,
         }
     };
-    if let Some(v) = dead { for phys in v.pages { tmp_page_put(phys); } }
+    if let Some(v) = dead { for phys in v.pages.iter() { tmp_page_put(phys); } }
 }
 
 /// Prepare a lazy `MAP_SHARED` mapping of `[off, off+len)` of the tmpfs/memfd
@@ -1164,6 +1211,7 @@ pub fn install_dmabuf_vmo(pid: u32, fd: usize, phys: usize, n_pages: usize, len:
 pub fn install_dmabuf_vmo_pages(pid: u32, fd: usize, pages: alloc::vec::Vec<usize>, len: usize,
                                 obj: u32, handle: u32) -> bool {
     let idx = match tmpfile_owner_of(pid, fd) { Some(i) => i, None => return false };
+    let pages = match PageIdx::from_vec(pages) { Some(p) => p, None => return false };
     // Lock order FD_TABLES -> TMP_FILES -> TMP_VMOS (FD_TABLES already released
     // by tmpfile_owner_of). Set the inode length so fstat/lseek report the
     // buffer size (GBM/EGL fstat the dmabuf to validate it; Mesa's kms_swrast
@@ -1219,7 +1267,7 @@ pub fn dmabuf_backing_of(pid: u32, fd: usize) -> Option<(alloc::vec::Vec<usize>,
     let idx = tmpfile_owner_of(pid, fd)?;
     let vmos = TMP_VMOS.lock();
     match vmos[idx].as_ref() {
-        Some(vmo) if vmo.borrowed && vmo.dmabuf_obj != 0 && !vmo.pages.is_empty() => Some((vmo.pages.clone(), vmo.len)),
+        Some(vmo) if vmo.borrowed && vmo.dmabuf_obj != 0 && !vmo.pages.is_empty() => Some((vmo.pages.to_vec(), vmo.len)),
         _ => None,
     }
 }
@@ -3436,6 +3484,31 @@ fn unregister_mount_impl(prefix: &str, detach_fast: bool) -> bool {
     } else {
         false
     }
+}
+
+/// Where the mount served on `port` is attached now (a pivot_root moves the root volume's registration to "/").
+pub fn mount_prefix_by_port(port: u32) -> Option<&'static str> {
+    MOUNTS.lock().iter().find(|e| e.in_use && e.port == port).map(|e| e.prefix)
+}
+
+/// Move the registered mount at `old` to `new` (a mount of the same volume stays visible under a different mount point
+/// once the one it was made at is unmounted, lane f2fsdblmnt2): routing key, mount-table entry, the volume's `Serve` prefix
+/// and the per-prefix noexec record. False when nothing is mounted at `old`.
+pub fn rename_mount(old: &str, new: &'static str) -> bool {
+    let mut m = MOUNTS.lock();
+    let Some(e) = m.iter_mut().find(|e| e.in_use && e.prefix == old) else { return false };
+    // The volume accepts paths spelled with `new` before the router hands them out, and keeps accepting `old` (ops
+    // routed before the move) after; open files' recorded paths are rebased (they name the volume, not `old`).
+    let sv = fscore::serve::get(e.port);
+    if let Some(sv) = &sv { sv.expect_prefix(new); }
+    if !reg().rename(old.as_bytes(), e.port, new.as_bytes()) { return false; }
+    e.prefix = new;
+    if let Some(sv) = &sv { sv.move_prefix(new); }
+    for p in NOEXEC_MOUNTS.lock().iter_mut() { if p.as_str() == old { *p = alloc::string::String::from(new); } }
+    fuse_pc_clear();
+    recount_tmp_nested(&*m);
+    fscore::vfast::bump();
+    true
 }
 
 /// Longest-prefix match: if `path` falls under any registered mount, return its port.
@@ -7728,7 +7801,8 @@ fn write_mtab_lines(buf: &mut [u8; TMP_BUF_SIZE], mut p: usize) -> usize {
 fn alias_mounts_for_reader() -> Vec<(Vec<u8>, Vec<u8>, &'static str, Option<u32>, u8)> {
     let root = sched::current_root_arc();
     alias::list().into_iter().filter_map(|(dev, mp, fstype, sbi)| {
-        let fl = alias::flags_at(&mp);
+        // MNT_NOSUID (not an enforced alias flag) stands for "printed nosuid": every alias mount but a suid-honouring f2fs one.
+        let fl = alias::flags_at(&mp) | if alias::suid_at(&mp) { 0 } else { mnt::MNT_NOSUID };
         match root.as_deref() {
             Some(r) if r.len() > 1 => {
                 if !alias::under(&mp, r) { return None; }
@@ -7744,7 +7818,7 @@ fn alias_mounts_for_reader() -> Vec<(Vec<u8>, Vec<u8>, &'static str, Option<u32>
 /// `nodev`/`noexec` when set (Linux order).
 fn write_alias_opts(buf: &mut [u8; TMP_BUF_SIZE], mut p: usize, fl: u8) -> usize {
     p = write_lit(buf, p, if fl & mnt::MNT_RDONLY != 0 { b"ro" } else { b"rw" });
-    p = write_lit(buf, p, b",nosuid");
+    if fl & mnt::MNT_NOSUID != 0 { p = write_lit(buf, p, b",nosuid"); }
     if fl & mnt::MNT_NODEV != 0 { p = write_lit(buf, p, b",nodev"); }
     if fl & mnt::MNT_NOEXEC != 0 { p = write_lit(buf, p, b",noexec"); }
     p
@@ -8042,6 +8116,15 @@ fn gen_proc_system_file(buf: &[u8; TMP_BUF_SIZE], len: usize) -> Option<VnodeKin
     Some(VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 })
 }
 
+/// A zero-filled byte buffer of `n` bytes, or `None` when the heap cannot supply it (a syscall path must answer
+/// ENOMEM, never abort on a failed allocation).
+fn try_zeroed(n: usize) -> Option<alloc::vec::Vec<u8>> {
+    let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, 0);
+    Some(v)
+}
+
 /// `/proc/kobjcount`: live kernel objects behind fds, one `name count` line per kind. Counted
 /// from the owning tables (no hot-path counters), so a kind-specific release arm that forgets
 /// its `put` shows up as a count that does not return to baseline.
@@ -8053,9 +8136,21 @@ fn gen_kobjcount() -> Option<VnodeKind> {
         let f = KVM_OBJ_COUNT.load(atomic::Ordering::Acquire);
         if f == 0 { 0 } else { let f: fn() -> usize = unsafe { core::mem::transmute(f) }; f() }
     };
-    let text = alloc::format!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\nfifoids {}\n",
-        pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm, fscore::serve::FIFO_IDS_TOTAL.load(atomic::Ordering::Relaxed));
-    proc_snapshot(b"/tmp/.kobjcount", text.as_bytes(), false)
+    // A stack buffer: this file is read under memory pressure, where `format!` would abort the kernel.
+    struct Sb { b: [u8; 192], n: usize }
+    impl core::fmt::Write for Sb {
+        fn write_str(&mut self, t: &str) -> core::fmt::Result {
+            let k = t.len().min(self.b.len() - self.n);
+            self.b[self.n..self.n + k].copy_from_slice(&t.as_bytes()[..k]);
+            self.n += k;
+            Ok(())
+        }
+    }
+    let mut sb = Sb { b: [0; 192], n: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut sb, format_args!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\nfifoids {}\n",
+        pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm,
+        fscore::serve::FIFO_IDS_TOTAL.load(atomic::Ordering::Relaxed)));
+    proc_snapshot(b"/tmp/.kobjcount", &sb.b[..sb.n], false)
 }
 
 /// `/proc/kmemstat`: where the kernel's pages are, for leak hunting.
@@ -8083,7 +8178,7 @@ fn gen_kmemstat() -> Option<VnodeKind> {
             for k in n..d.len() { if self.p < self.buf.len() { self.buf[self.p] = d[k]; self.p += 1; } }
         }
     }
-    let mut w = W { buf: alloc::vec![0u8; KMEMSTAT_MAX], p: 0 };
+    let mut w = W { buf: try_zeroed(KMEMSTAT_MAX)?, p: 0 };
     w.s("total_pages "); w.i(mm::buddy::total_pages() as isize);
     w.s("\nfree_pages "); w.i(mm::buddy::free_pages() as isize);
     w.s("\nrefused_frees "); w.i(mm::buddy::bad_frees() as isize);
@@ -8091,6 +8186,7 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     w.s("\noom_killed_pages "); w.i(sched::oom::killed_pages() as isize);
     w.s("\noom_user_refused "); w.i(mm::buddy::user_refused() as isize);
     w.s("\noom_fork_refused "); w.i(mm::buddy::admit_refused() as isize);
+    w.s("\nlargest_free_order "); w.i(mm::buddy::largest_free_order().map_or(-1, |o| o as isize));
     w.s("\nreserve_pages "); w.i(mm::buddy::reserve_pages() as isize);    w.s("\ntmpfs_pages "); w.i(tmpfs_used_pages() as isize);
     w.s("\ntmpfs_budget_pages "); w.i(tmpfs_budget_pages() as isize);
     let (hits, fills, reclaimed) = mm::pagecache::legacy_stats();
@@ -9733,7 +9829,7 @@ fn proc_maps_text(pid: u32, kind: MapsKind, out: &mut alloc::vec::Vec<u8>) -> bo
     let mut w = W { buf: core::mem::take(out), full: false };
     let mut tot = mm::vmm::VmaStat::default();
     let mut lo = usize::MAX; let mut hi = 0usize;
-    let mut name = alloc::vec![0u8; HOST_PATH_MAX];
+    let Some(mut name) = try_zeroed(HOST_PATH_MAX) else { return false };
     for v in &stats {
         lo = lo.min(v.start); hi = hi.max(v.end);
         tot.rss += v.rss; tot.anon += v.anon; tot.shared_pages += v.shared_pages;
@@ -10055,7 +10151,7 @@ fn proc_args_text(pid: u32, environ: bool, v: &mut alloc::vec::Vec<u8>) {
     match sched::read_proc_args(pid, environ, PROC_ARGS_MAX, v) {
         Some(true) | None => {}
         Some(false) => if !environ {
-            let mut exe = alloc::vec![0u8; PATH_MAX];
+            let Some(mut exe) = try_zeroed(PATH_MAX) else { return };
             let n = sched::exe_path(sched::tgid_of(pid), &mut exe).unwrap_or(0);
             let p: &[u8] = if n > 0 { &exe[..n] } else { b"/bin/init" };
             v.extend_from_slice(p);
@@ -10818,7 +10914,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
     let mut root_buf: Vec<u8> = Vec::new();
     let mut fwd_ptr = path_ptr;
     if let Some(rest) = proc_pid_root_rest(path) {
-        root_buf = alloc::vec![0u8; HOST_PATH_MAX];
+        root_buf = match try_zeroed(HOST_PATH_MAX) { Some(b) => b, None => return err_reply(-12) };
         fwd_ptr = root_buf.as_ptr() as usize;
         root_buf[0] = b'/';
         let rest = rest.strip_prefix(b"/").unwrap_or(rest);
@@ -11229,7 +11325,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         } else if lookup_path == b"/proc/kmemstat" {
             match gen_kmemstat() {
                 Some(v) => v,
-                None    => return err_reply(-2),
+                None    => return err_reply(-12),
             }
         } else if lookup_path == b"/proc/leandros_timer" {
             match gen_leandros_timer() {
@@ -16721,7 +16817,7 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64) -> Me
                     let phys = core::mem::replace(&mut vmo.pages[i], 0);
                     tmp_page_put(phys);
                 }
-                while vmo.pages.last() == Some(&0) { vmo.pages.pop(); }
+                while vmo.pages.last() == Some(0) { vmo.pages.pop(); }
                 // Mappings lose the punched pages too (see handle_ftruncate).
                 let id = vmo.id;
                 if id != 0 && last > first {
@@ -19942,7 +20038,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
 
     // `/proc/<pid>/root[/...]` stats what it names under "/" (see handle_open).
     if let Some(rest) = proc_pid_root_rest(path) {
-        let mut buf = alloc::vec![0u8; HOST_PATH_MAX];
+        let mut buf = match try_zeroed(HOST_PATH_MAX) { Some(b) => b, None => return err_reply(-12) };
         buf[0] = b'/';
         let rest = rest.strip_prefix(b"/").unwrap_or(rest);
         let n = rest.len().min(buf.len() - 2);
@@ -20416,8 +20512,12 @@ impl fscore::serve::Host for FscoreHost {
         unsafe { sched::uaccess::copy_raw(ptr as *mut u8, kb.as_ptr(), STAT_SIZE); }
     }
     fn get(&self, src: u64, n: usize) -> Option<Vec<u8>> {
-        let mut v = alloc::vec![0u8; n];
+        let mut v = try_zeroed(n)?;
         if n == 0 || unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), src as *const u8, n) } == 0 { Some(v) } else { None }
+    }
+    fn get_errno(&self, src: u64, n: usize) -> Result<Vec<u8>, fscore::Errno> {
+        let mut v = try_zeroed(n).ok_or(fscore::ENOMEM)?;
+        if n == 0 || unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), src as *const u8, n) } == 0 { Ok(v) } else { Err(fscore::EFAULT) }
     }
     fn write_statfs(&self, ptr: u64, s: &fscore::StatFs) {
         let v = StatfsVals {

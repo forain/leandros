@@ -10,6 +10,15 @@
 
 use core::sync::atomic::{AtomicUsize, AtomicU32, AtomicU64, AtomicBool, Ordering};
 use alloc::vec::Vec;
+
+/// A zero-filled byte buffer of `n` bytes, or `None` when the heap cannot supply it: a syscall answers ENOMEM, it
+/// never aborts on a failed allocation.
+fn try_zeroed(n: usize) -> Option<Vec<u8>> {
+    let mut v: Vec<u8> = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, 0);
+    Some(v)
+}
 use crate::{serial_print_str, serial_write_raw, BOOT_INFO_PTR, init};
 use ipc::{Message, port};
 use sched::{
@@ -525,7 +534,7 @@ fn exec_file_name(cap: usize, out: &mut [u8]) -> usize {
 /// Record the path of `fd` as the name of `cap` (first mapping of a file).
 fn file_name_from_fd(cap: usize, pid: u32, fd: usize) {
     if file_name_known(cap) { return; }
-    let mut kb: Vec<u8> = alloc::vec![0u8; HOST_PATH_MAX];
+    let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return };
     let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[fd as u64, kb.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
     let n = vfs_reply_val(&vfs::handle(&msg, pid));
     if n > 0 { file_name_note(cap, &kb[..(n as usize).min(HOST_PATH_MAX)]); }
@@ -6605,7 +6614,7 @@ fn read_file_prefix(path: &str, n: usize) -> Option<alloc::vec::Vec<u8>> {
     let fd = open_kernel_path(path, 0 /* O_RDONLY */, 0);
     if fd < 0 { return None; }
     let fd = fd as usize;
-    let mut buf = alloc::vec![0u8; n];
+    let Some(mut buf) = try_zeroed(n) else { let _ = sys_close(fd); return None; };
     let got = read_fd_upto(fd, &mut buf);
     let _ = sys_close(fd);
     if got < 0 { return None; }
@@ -7193,7 +7202,15 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         return enomem_site("execve/page-table-root");
     }
     sched::prof::stamp(57);
-    let mut new_as = alloc::boxed::Box::new(mm::vmm::AddressSpace::new(pt_root));
+    let mut new_as = match mm::vmm::AddressSpace::try_new_boxed(pt_root) {
+        Some(b) => b,
+        None => {
+            // try_new_boxed released the page-table root.
+            if exec_cap != 0 { exec_file_release(exec_cap); }
+            if let Some((fd, _)) = tmp_img { let _ = sys_close(fd); }
+            return enomem_site("execve/address-space");
+        }
+    };
     sched::prof::stamp(58);
 
     // Header bytes for inspection: the full image (eager) or just the ELF +
@@ -8387,6 +8404,7 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
             if !validate_user_buf(base, len) { return -14; }
             prefault_user(base, len);
             let off = kbuf.len();
+            if kbuf.try_reserve(len).is_err() { return -12; }
             kbuf.resize(off + len, 0);
             let ok = with_current_address_space(|as_| {
                 as_.read_user_buf(base, &mut kbuf[off..])
@@ -8440,7 +8458,7 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
             ok = total > 0 && total <= vfs::PIPE_BUF;
         }
         if ok {
-            let mut kbuf: Vec<u8> = alloc::vec![0u8; total];
+            let Some(mut kbuf) = try_zeroed(total) else { return -12 };
             let mut off = 0usize;
             for i in 0..iovcnt {
                 let [base, len] = match ua::read_user::<[usize; 2]>(iov_ptr + i * 16) { Some(v) => v, None => return -14 };
@@ -9841,7 +9859,7 @@ fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
         if rest.is_empty() {
             if sched::exists_probe(pid) != 0 { return Err(-2); }
             if !proc_link_allowed(pid) { return Err(-13); }
-            let mut kb: Vec<u8> = alloc::vec![0u8; HOST_PATH_MAX];
+            let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return Err(-12) };
             return Ok(match sched::exe_path(sched::tgid_of(pid), &mut kb) {
                 Some(n) if kb[..n].starts_with(b"/memfd:") =>
                     KPath::raw(alloc::format!("/proc/.memfd-exe/{}", sched::tgid_of(pid)).as_bytes()),
@@ -10066,7 +10084,7 @@ fn ns_lstat(ns: &[u8]) -> Result<(u32, u64), isize> {
 /// The body of symlink `ns` (namespace path).
 fn ns_readlink(ns: &[u8]) -> Result<Vec<u8>, isize> {
     let kp = KPath::from_ns(ns.to_vec())?;
-    let mut buf: Vec<u8> = alloc::vec![0u8; KPATH_MAX];
+    let Some(mut buf) = try_zeroed(KPATH_MAX) else { return Err(-12) };
     let m = make_vfs_msg(vfs::VFS_READLINK, &[kp.ptr() as u64, buf.as_mut_ptr() as u64, KPATH_MAX as u64]);
     let r = vfs_reply_val(&vfs::handle(&m, current_pid()));
     if r < 0 { return Err(r); }
@@ -10499,6 +10517,15 @@ fn do_mount(
         if vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
         let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
         let mounts = vfs::list_mounts();
+        // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance.
+        if !mounts.iter().any(|e| e.in_use && e.prefix == t) {
+            let inst = vfs::alias::f2fs_source_at(target_path.ns_bytes())
+                .and_then(|src| mounts.iter().find(|e| e.in_use && e.prefix.as_bytes() == &src[..]).copied());
+            if let Some(e) = inst {
+                vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags));
+                return if f2fs_server::remount_by_port(e.port, flags & MS_RDONLY != 0) { 0 } else { -22 };
+            }
+        }
         let entry = match mounts.iter().find(|e| e.in_use && e.prefix == t) {
             Some(e) => *e,
             // An alias mount (proc/devtmpfs/sysfs/bind) has no flags to
@@ -11136,11 +11163,21 @@ pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
-    if let Some(_port) = f2fs_server::mount_with_opts(dev_idx, mount_point, 0, read_only, core::str::from_utf8(&f2fs_data).unwrap_or("")) {
-        vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0);
-        0
-    } else {
-        -1
+    // One volume, one instance (Linux get_tree_bdev reuses the superblock): a second mount of a mounted device with the
+    // same read-only state shows the same instance at the new mount point; the opposite state is EBUSY. The decision
+    // and the attachment are made under the f2fs mount-table lock.
+    let data = core::str::from_utf8(&f2fs_data).unwrap_or("");
+    if f2fs_server::dev_mounted(dev_idx) {
+        match kpath_is_dir(c.target) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
+    }
+    match f2fs_server::mount_shared(dev_idx, mount_point, c.target.ns_bytes(), read_only, c.flags & MS_NOSUID_BIT != 0, data) {
+        f2fs_server::MountRes::New(_) => {
+            vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0);
+            0
+        }
+        f2fs_server::MountRes::Attached => 0,
+        f2fs_server::MountRes::Busy => -16, // EBUSY
+        f2fs_server::MountRes::Failed(e) => e,
     }
 }
 
@@ -11896,6 +11933,13 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
             if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) { return -16; }
         }
     }
+    // A further mount of an f2fs volume (lane f2fsdblmnt2) is busy, like the volume's first mount, while a task's
+    // cwd or root lies below it: cwds are paths, and one left below a vanished mount point names another directory.
+    if umount_flags & 3 == 0 && vfs::alias::f2fs_source_at(target_path.ns_bytes()).is_some() {
+        let t = target_path.ns_bytes();
+        let t = if t.len() > 1 && t.ends_with(b"/") { &t[..t.len() - 1] } else { t };
+        if sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns) { return -16; }
+    }
     // An alias mount (a chroot's /proc, a bind mount) is named by where the
     // caller sees it, i.e. its namespace path.
     if vfs::alias::remove(target_path.ns_bytes()) { return 0; }
@@ -11933,11 +11977,47 @@ pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize
     Some(r)
 }
 
-pub(crate) fn umount_f2fs(target_str: &str, _umount_flags: usize) -> Option<isize> {
-    if f2fs_server::unmount(target_str) {
-        if target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
-        Some(0)
-    } else { None }
+/// umount of an f2fs volume. Without MNT_FORCE / MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
+/// inside, or an overlay stacked on it is EBUSY (what xfs/serve do). Every dirty page, mapped ones included, is written
+/// back BEFORE the mount lock is taken (writepages takes it); the TOCTOU between check and teardown is accepted.
+pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize> {
+    let port = f2fs_server::port_of_prefix(target_str)?;
+    let (force, detach) = (umount_flags & 1 != 0, umount_flags & 2 != 0);
+    let plain = !force && !detach;
+    // Another mount of the volume (a second mount of the device, lane f2fsdblmnt2) keeps it: this mount point only
+    // goes away, and only a task whose cwd/root lies below THIS mount point makes that busy (open files are the volume's).
+    if f2fs_server::has_other_mounts(target_str) {
+        if plain {
+            let t = target_str.trim_end_matches('/');
+            let mns = sched::current_mntns();
+            if sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns) { return Some(-16); }
+        }
+        if let Some(r) = f2fs_server::leave_shared(target_str) {
+            if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
+            return Some(r);
+        }
+    }
+    let busy = || {
+        drain_map_holds();
+        let t = target_str.trim_end_matches('/'); // "/" -> "": every cwd/root is below it
+        let mns = sched::current_mntns();
+        fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port) || fscore::stack::pinned(port)
+            || sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns)
+    };
+    if plain && busy() { return Some(-16); }
+    let range = fscore::fast::key_range_of_port(port);
+    f2fs_server::flush_all(port);
+    // A holder that appeared during the (sleeping) flush: still EBUSY, nothing torn down.
+    if plain && busy() { return Some(-16); }
+    match f2fs_server::unmount_ex(target_str) {
+        Some(0) => {
+            // The old superblock's cached pages are dead; drop_file detaches frames a mapping still holds.
+            if let Some((lo, hi)) = range { mm::pagecache::drop_range(lo, hi); }
+            if target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
+            Some(0)
+        }
+        r => r,
+    }
 }
 
 pub(crate) fn remount_tmpfs(prefix: &str, _port: u32, ro: bool, flags: Option<usize>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
@@ -13597,7 +13677,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
             if !proc_link_allowed(pid) { return -13; }
             // A leaderless group (leader pthread_exited) has no exe, as on Linux.
             if sched::leaderless(sched::tgid_of(pid)) { return -2; }
-            let mut kb: Vec<u8> = alloc::vec![0u8; HOST_PATH_MAX];
+            let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return -12 };
             return match sched::exe_path(sched::tgid_of(pid), &mut kb) {
                 Some(len) => reply(&host_to_view(&kb[..len])),
                 None      => reply(b"/bin/init"),
@@ -13673,7 +13753,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
                 b[n] = b']'; n += 1;
                 return reply(&b[..n]);
             }
-            let mut kb: Vec<u8> = alloc::vec![0u8; HOST_PATH_MAX];
+            let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return -12 };
             let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[fd as u64, kb.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
             let n = vfs_reply_val(&vfs::handle(&msg, me));
             if n < 0 { return n; }
@@ -14327,9 +14407,11 @@ fn copy_user_str(ptr: usize, max: usize) -> Result<Vec<u8>, isize> {
             return Err(-14);
         }
         if let Some(z) = chunk[..n].iter().position(|&b| b == 0) {
+            if out.try_reserve(z).is_err() { return Err(-12); }
             out.extend_from_slice(&chunk[..z]);
             return Ok(out);
         }
+        if out.try_reserve(n).is_err() { return Err(-12); }
         out.extend_from_slice(&chunk[..n]);
         p += n;
     }
@@ -14826,7 +14908,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
             (Some(i), Some(l)) => (i, l as usize), _ => return -14,
         };
         if len == 0 || len > 1600 || idx < 2 || !validate_user_buf(arg + 8, len) { return -22; }
-        let mut f = alloc::vec![0u8; len];
+        let Some(mut f) = try_zeroed(len) else { return -12 };
         if unsafe { sched::uaccess::copy_raw(f.as_mut_ptr(), (arg + 8) as *const u8, len) } != 0 { return -14; }
         return if net_server::inject_test_frame((idx - 2) as u8, f) { 0 } else { -19 };
     }
@@ -20124,7 +20206,7 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
             // the ring even when another writer races into the same pipe
             // while the source read blocks.
             let nonblock = pipe_nonblock(fd_out);
-            let mut kbuf: Vec<u8> = alloc::vec![0u8; len];
+            let Some(mut kbuf) = try_zeroed(len) else { return -12 };
             loop {
                 let want = match vfs::pipe_reserve(rout, len) { Ok(s) => s, Err(e) => break e as isize };
                 if want == 0 {
@@ -20152,7 +20234,7 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
             // pipe -> file/socket/console: peek, write, then consume what the
             // destination took, so a short or failed write loses nothing.
             let nonblock = pipe_nonblock(fd_in);
-            let mut kbuf: Vec<u8> = alloc::vec![0u8; len];
+            let Some(mut kbuf) = try_zeroed(len) else { return -12 };
             loop {
                 let n = match vfs::pipe_peek(rin, kbuf.as_mut_ptr(), len) {
                     Ok(0) => break 0,
@@ -20903,7 +20985,7 @@ fn sys_mq_unlink(name_ptr: usize) -> isize {
 fn sys_mq_timedsend(fd: usize, msg_ptr: usize, len: usize, prio: usize, ts_ptr: usize) -> isize {
     let (slot, fl) = match vfs::mqueue::lookup_fd(current_pid(), fd) { Ok(v) => v, Err(e) => return e };
     if len > (1 << 20) { return -90; }
-    let mut data = alloc::vec![0u8; len];
+    let Some(mut data) = try_zeroed(len) else { return -12 };
     if len > 0 {
         if !validate_user_buf(msg_ptr, len) { return -14; }
         if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), msg_ptr as *const u8, len) } != 0 { return -14; }

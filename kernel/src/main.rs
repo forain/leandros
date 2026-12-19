@@ -1749,6 +1749,9 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     if cmdline_knob("sched.fsctx").map_or(false, |v| v == "0") { sched::fsctx::set_enabled(false); }
     if let Some(c) = cmdline_knob("mm.pagein_eio") { sched::set_pagein_eio(c); }
     sched::gdwake::set_log(cmdline_knob("sched.wakelog").map_or(false, |v| v != "0"));
+    if let Some(ms) = cmdline_knob("panic.test").and_then(|v| v.parse::<usize>().ok()) {
+        let _ = sched::spawn_with_arg(panic_test_thread, ms);
+    }
     if cmdline_knob("sched.keyselftest").map_or(false, |v| v != "0") { sched::gdwake::key_selftest_start(); }
     #[cfg(target_arch = "x86_64")]
     if let Some(v) = cmdline_knob("tlb.ipicast") { arch_x86_64::paging::IPICAST_OFF.store(v == "0", core::sync::atomic::Ordering::Relaxed); }
@@ -2299,6 +2302,13 @@ fn kfacil_init(hhdm_offset: u64) {
 /// Board hook at the start of every fatal stop (panic, EL1 fault halt):
 /// rpi5 stops feeding the PM watchdog and re-arms its full timeout.
 #[inline(always)]
+/// `panic.test=<ms>` (test knob): panic from a kernel thread after `ms`, to
+/// check the report reaches serial with other CPUs running and IRQs live.
+extern "C" fn panic_test_thread(ms: usize) -> ! {
+    sched::kthread::msleep(ms as u64);
+    panic!("panic.test: deliberate late panic");
+}
+
 fn fatal_begin() {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     drivers::rpi_misc::panic_begin();
@@ -2324,6 +2334,20 @@ pub extern "C" fn kernel_fatal_halt() -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    // Latch: a panic while panicking (or on a second CPU) prints a fixed
+    // string and halts; nothing below is re-entrant.
+    static PANICKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if PANICKING.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        serial_print_str("\n--- NESTED KERNEL PANIC ---\n");
+        loop { core::hint::spin_loop(); }
+    }
+    // Mask IRQs first: a timer IRQ on this CPU must not park it before the report is out.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("cli", options(nomem, nostack));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
+    }
     fatal_begin();
     // A panic inside a guest-entry window must not leave GIF clear / SVME on (STGI + SVME off).
     #[cfg(target_arch = "x86_64")]
@@ -2351,16 +2375,52 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     // the serial line and nothing else. Two atomic stores, no locks — the
     // panicking thread may already hold KERNEL_FB.
     drivers::framebuffer::console_force_reclaim();
+    // Park the other CPUs so none can hold the slab or console lock the
+    // report (or the heap) needs. Bounded, allocation-free.
+    power::panic_stop_other_cpus();
     console_staging_disable_and_drain();
     serial_print_str("\n--- KERNEL PANIC ---\n");
-    if let Some(msg) = info.message().as_str() {
-        serial_print_str(msg);
+    {
+        // Format into a static buffer: no heap (the panic may be an OOM).
+        use core::fmt::Write;
+        struct Buf { b: [u8; 512], n: usize }
+        impl Write for Buf {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let room = self.b.len() - self.n;
+                let k = s.len().min(room);
+                self.b[self.n..self.n + k].copy_from_slice(&s.as_bytes()[..k]);
+                self.n += k;
+                Ok(())
+            }
+        }
+        static mut PANIC_BUF: Buf = Buf { b: [0; 512], n: 0 };
+        let buf = unsafe { &mut *core::ptr::addr_of_mut!(PANIC_BUF) };
+        buf.n = 0;
+        let _ = write!(buf, "{}", info.message());
+        // Truncation may split a UTF-8 sequence; print the valid prefix.
+        let bytes = &buf.b[..buf.n];
+        let s = match core::str::from_utf8(bytes) { Ok(s) => s, Err(e) => core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or("") };
+        serial_print_str(s);
     }
     if let Some(loc) = info.location() {
         serial_print_str("\nLocation: ");
         serial_print_str(loc.file());
         serial_print_str(":");
         print_number(loc.line());
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut bt = [0u64; 24];
+        let n = arch_x86_64::idt::panic_backtrace(&mut bt);
+        serial_print_str("\nbt:");
+        for &a in &bt[..n] {
+            serial_print_str(" ");
+            for sh in (0..16).rev() {
+                let d = ((a >> (sh * 4)) & 0xf) as u8;
+                let c = [if d < 10 { b'0' + d } else { b'a' + d - 10 }];
+                serial_print_str(unsafe { core::str::from_utf8_unchecked(&c) });
+            }
+        }
     }
     serial_print_str("\n--------------------\n");
     klog::flush_panic();
