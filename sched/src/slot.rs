@@ -64,6 +64,11 @@ pub struct SchedSlot {
     // ── line 1: queue / pick state ──
     pub state: AtomicU8,
     pub sb_slow: AtomicU8,
+    /// Yield class for the balancer: 0 normal, 1 light (its last dispatch ended in
+    /// `sched_yield`: a yield-spinner uses almost no CPU, so the tick balance does not
+    /// count it as load), 2 = a `sched_yield` is in progress (becomes 1 at switch-out).
+    /// Written only by the running task / its switch-out, never while queued.
+    pub yl: AtomicU8,
     pub on_cpu: AtomicU32,
     /// Home CPU: whose queue the task is on / joins when it becomes Ready.
     pub cpu: AtomicU32,
@@ -152,7 +157,7 @@ unsafe impl Sync for SchedSlot {}
 impl SchedSlot {
     const fn new() -> Self {
         Self {
-            state: AtomicU8::new(0), sb_slow: AtomicU8::new(0), on_cpu: AtomicU32::new(0),
+            state: AtomicU8::new(0), sb_slow: AtomicU8::new(0), yl: AtomicU8::new(0), on_cpu: AtomicU32::new(0),
             cpu: AtomicU32::new(0), on_rq: AtomicU32::new(0), gen: AtomicU32::new(0),
             q_gen: AtomicU32::new(0), weight: AtomicU32::new(0),
             m_pid: AtomicU32::new(0), m_tgid: AtomicU32::new(0), m_pidns: AtomicU32::new(0),
@@ -407,6 +412,8 @@ pub(crate) fn account(idx: usize, run_ns: u64, sys: u64, nr: u32, acc: u64, t0: 
     s.sc_nr.store(nr, Ordering::Relaxed);
     s.sc_ns.store(acc, Ordering::Relaxed);
     s.sc_t0.store(t0, Ordering::Relaxed);
+    // The dispatch is over: light iff it ended in sched_yield (see `yl`).
+    s.yl.store((s.yl.load(Ordering::Relaxed) >= 2) as u8, Ordering::Relaxed);
 }
 
 // ── Dispatch mirror ─────────────────────────────────────────────────────────
@@ -533,6 +540,7 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.on_rq.store(0, Ordering::Relaxed);
     crate::cpuq::LAST_PULL[idx].store(0, Ordering::Relaxed);
     s.sb_slow.store(0, Ordering::Relaxed);
+    s.yl.store(0, Ordering::Relaxed);
     s.weight.store(t.weight.max(1), Ordering::Relaxed);
     s.vr.store(0, Ordering::Relaxed);
     s.vd.store(0, Ordering::Relaxed);

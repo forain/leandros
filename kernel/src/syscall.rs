@@ -2361,7 +2361,7 @@ fn dispatch_inner(
         MINCORE  => sys_mincore(a0, a1, a2),
 
         // ── Scheduling ────────────────────────────────────────────────────────
-        SCHED_YIELD => { yield_now("syscall_yield"); 0 }
+        SCHED_YIELD => { sched::sched_yield_hint(); 0 }
 
         // ── Process lifecycle ─────────────────────────────────────────────────
         // `exit` releases the fds itself: the process's with its last
