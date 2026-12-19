@@ -201,6 +201,14 @@ config THERMAL_SIM
 	  thermal_sim: zone `thermal-sim` and chip `simtemp` without hardware. =m is announced by the
 	  kernel parameter thermal.sim=1 (configs/thermsim.config builds it in).
 
+config INTEL_PCH_THERMAL
+	tristate "Intel PCH thermal sensor"
+	depends on ARCH_X86_64 && PCI && THERMAL
+	default y
+	help
+	  =m builds modules/intel-pch-thermal, loaded by the PCI alias 8086:9d31 (Sunrise Point-LP) and the
+	  other ids of the Linux intel_pch_thermal table. Registers a "pch_skylake" thermal zone.
+
 config PCI_PM
 	bool "PCI power management"
 	depends on PCI
