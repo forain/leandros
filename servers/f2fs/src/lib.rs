@@ -1787,6 +1787,8 @@ struct MountState {
     mag_claim:    MagClaim,
     /// The current run was a plain open that found the magazine short: refill it when the run is kept.
     mag_want:     bool,
+    /// `unmount_ex` is tearing this volume down (lane f2fsdblmnt2): a further mount of the device is EBUSY meanwhile.
+    unmounting:   bool,
 }
 
 /// One bit per block of a segment (f2fs segments are 512 blocks).
@@ -8389,6 +8391,8 @@ fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_onl
 /// instance's is EBUSY; else the mount point `mp` becomes another mount of the instance.
 fn shared_outcome(mounts: &MountsGuard, dev_idx: usize, read_only: bool, share: Option<(&[u8], bool)>) -> Option<MountRes> {
     let ms = mounts.iter().flatten().find(|m| m.dev == dev_idx)?;
+    // Its last mount is being torn down (`unmount_ex` left the lock to unregister): no new mount may join it.
+    if ms.unmounting { return Some(MountRes::Busy); }
     let Some((mp, nosuid)) = share else {
         dbg_str("[F2FS] device already mounted; not mounting a second instance\n");
         return Some(MountRes::Failed(-16));
@@ -8688,6 +8692,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).of_undo_n).write(0);
         core::ptr::addr_of_mut!((*p).mag_claim).write(MagClaim::NONE);
         core::ptr::addr_of_mut!((*p).mag_want).write(false);
+        core::ptr::addr_of_mut!((*p).unmounting).write(false);
         let _ = mag_enabled();
         core::ptr::addr_of_mut!((*p).ino_mod).write(alloc::vec![0u64; INO_MOD_SLOTS]);
         core::ptr::addr_of_mut!((*p).mod_global).write(0);
@@ -8952,7 +8957,20 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
     // is held the mount at the prefix must still be the one that was unregistered; if it changed meanwhile (another
     // unmount, or an unmount + remount), the Serve we took belongs to a dead mount: shut it down outside the lock and retry.
     let (mut mounts, early_sv) = loop {
-        let early_port = lock_mounts().iter().flatten().find(|m| m.mount_prefix == mount_point).map(|m| m.port);
+        // Decided under the lock BEFORE it is left to unregister: a mount still showing the volume keeps it, and
+        // `unmounting` makes every further mount of the device EBUSY until the teardown is done (re-registering the
+        // Serve under F2FS_MOUNTS would deadlock against an open in flight, see `unregister_early`).
+        let early_port = {
+            let mut g = lock_mounts();
+            match g.iter_mut().flatten().find(|m| m.mount_prefix == mount_point) {
+                Some(m) => {
+                    if !vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() { return Some(-16); }
+                    m.unmounting = true;
+                    Some(m.port)
+                }
+                None => None,
+            }
+        };
         let early_sv = early_port.and_then(fsimpl::unregister_early);
         let g = lock_mounts();
         let cur = g.iter().flatten().find(|m| m.mount_prefix == mount_point).map(|m| m.port);
@@ -8961,9 +8979,11 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
         if let Some(sv) = early_sv { sv.shutdown(); }
     };
     if let Some(slot_idx) = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point)) {
-        // A mount made after the caller's `leave_shared` keeps the volume: it stays registered.
+        // Unreachable while `unmounting` holds new mounts off; kept as a guard. The Serve goes back OUTSIDE the lock.
         if !vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() {
-            if let (Some(sv), Some(ms)) = (early_sv, mounts[slot_idx].as_ref()) { fscore::serve::register(ms.port, sv); }
+            let port = mounts[slot_idx].as_deref_mut().map(|ms| { ms.unmounting = false; ms.port });
+            drop(mounts);
+            if let (Some(sv), Some(port)) = (early_sv, port) { fscore::serve::register(port, sv); }
             return Some(-16);
         }
         if let Some(mut ms) = mounts[slot_idx].take() {

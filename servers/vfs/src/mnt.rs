@@ -1575,7 +1575,8 @@ pub fn promote(old: &[u8], mp: &[u8], f: impl FnOnce(&[u8]) -> bool) -> bool {
             None => break,
         }
     }
-    if under(&cur, old) || !f(&cur) { return false; }
+    // Neither place may contain the other: a path under both would be ambiguous while ops routed before the move drain.
+    if under(&cur, old) || under(old, &cur) || !f(&cur) { return false; }
     let gone = t.remove(idx);
     detach(gone.gen, gone.flags);
     for a in t.iter_mut() { if under(&a.source, old) { a.source = rebase(&a.source, old, &cur); } }

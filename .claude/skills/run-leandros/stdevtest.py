@@ -139,6 +139,22 @@ def main():
         check("double_mount_remount_after_promote", g2("REMOUNT_RC") == "0" and g2("BACK") == "viaB2", f"{g2('REMOUNT_RC')} {g2('BACK')!r}")
         check("double_mount_umount_other_keeps_first", g2("U2_RC") == "0" and g2("AFTER_U2") == "viaB2 viaA", f"{g2('U2_RC')} {g2('AFTER_U2')!r}")
         check("double_mount_last_umount_gone", g2("U3_RC") == "0" and g2("GONE") == "0" and "DONE2" in out2, f"{g2('U3_RC')} {g2('GONE')}")
+        # Promotion keeps every open fd of the instance naming the volume: a directory fd opened through the second
+        # mount still names it (readlink: the path `*at` calls and fchdir resolve from) after the first mount is
+        # unmounted, not the directory under the old mount point. A task's cwd inside the second mount makes ITS
+        # plain umount EBUSY, as for the first one.
+        rc, out3 = drv("run", f"mount -t f2fs /dev/{da} /mnt/sda && mkdir -p /mnt/sda/fdd && mount -t f2fs /dev/{da} /mnt/dup; "
+                       "exec 7< /mnt/dup/fdd; umount /mnt/sda; echo FDU_RC=$?; echo FDLINK $(readlink /proc/self/fd/7); "
+                       "echo STRAY $(ls /mnt/sda | wc -l); exec 7<&-; "
+                       "umount /mnt/dup; echo FDU2_RC=$?; "
+                       f"mount -t f2fs /dev/{da} /mnt/sda && mount -t f2fs /dev/{da} /mnt/dup; "
+                       "(cd /mnt/dup/fdd && sleep 4) & sleep 1; umount /mnt/dup; echo CWDB_RC=$?; wait; "
+                       "umount /mnt/dup 2>/dev/null; rm -rf /mnt/sda/fdd; umount /mnt/sda; echo FDU3_RC=$?; echo DONE3", "120", timeout=200)
+        g3 = lambda tag: (re.search(rf"^{tag}[= ](.*)$", out3, re.M) or [None, ""])[1].strip()
+        check("double_mount_fd_survives_promotion", g3("FDU_RC") == "0" and g3("FDLINK") == "/mnt/dup/fdd" and g3("STRAY") == "0",
+              f"{g3('FDU_RC')} {g3('FDLINK')!r} stray={g3('STRAY')}")
+        check("double_mount_alias_cwd_ebusy", g3("CWDB_RC") not in ("", "0") and g3("FDU2_RC") == "0" and g3("FDU3_RC") == "0" and "DONE3" in out3,
+              f"{g3('CWDB_RC')} {g3('FDU2_RC')} {g3('FDU3_RC')} {out3.strip()[-200:] if 'DONE3' not in out3 else ''}")
         drv("stop", timeout=60)
         fr = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), os.path.join(tmp, "d0.img"), "--strict-links"],
                             capture_output=True, text=True, timeout=300, cwd=REPO)

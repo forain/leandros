@@ -3449,9 +3449,13 @@ pub fn mount_prefix_by_port(port: u32) -> Option<&'static str> {
 pub fn rename_mount(old: &str, new: &'static str) -> bool {
     let mut m = MOUNTS.lock();
     let Some(e) = m.iter_mut().find(|e| e.in_use && e.prefix == old) else { return false };
+    // The volume accepts paths spelled with `new` before the router hands them out, and keeps accepting `old` (ops
+    // routed before the move) after; open files' recorded paths are rebased (they name the volume, not `old`).
+    let sv = fscore::serve::get(e.port);
+    if let Some(sv) = &sv { sv.expect_prefix(new); }
     if !reg().rename(old.as_bytes(), e.port, new.as_bytes()) { return false; }
     e.prefix = new;
-    if let Some(sv) = fscore::serve::get(e.port) { sv.set_prefix(new); }
+    if let Some(sv) = &sv { sv.move_prefix(new); }
     for p in NOEXEC_MOUNTS.lock().iter_mut() { if p.as_str() == old { *p = alloc::string::String::from(new); } }
     fuse_pc_clear();
     recount_tmp_nested(&*m);

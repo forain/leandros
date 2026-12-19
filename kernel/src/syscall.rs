@@ -11838,6 +11838,13 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
             if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) { return -16; }
         }
     }
+    // A further mount of an f2fs volume (lane f2fsdblmnt2) is busy, like the volume's first mount, while a task's
+    // cwd or root lies below it: cwds are paths, and one left below a vanished mount point names another directory.
+    if umount_flags & 3 == 0 && vfs::alias::f2fs_source_at(target_path.ns_bytes()).is_some() {
+        let t = target_path.ns_bytes();
+        let t = if t.len() > 1 && t.ends_with(b"/") { &t[..t.len() - 1] } else { t };
+        if sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns) { return -16; }
+    }
     // An alias mount (a chroot's /proc, a bind mount) is named by where the
     // caller sees it, i.e. its namespace path.
     if vfs::alias::remove(target_path.ns_bytes()) { return 0; }
