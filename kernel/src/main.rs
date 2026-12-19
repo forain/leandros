@@ -235,6 +235,10 @@ static MODULE_REQUEST: limine::request::ModulesRequest = limine::request::Module
 
 #[used]
 #[link_section = ".limine_reqs"]
+static SMBIOS_REQUEST: limine::request::SmbiosRequest = limine::request::SmbiosRequest::new();
+
+#[used]
+#[link_section = ".limine_reqs"]
 static RSDP_REQUEST: limine::request::RsdpRequest = limine::request::RsdpRequest::new();
 
 #[used]
@@ -330,6 +334,43 @@ pub fn boot_cmdline() -> Option<&'static str> {
 /// Identity of the disk the kernel was loaded from, when Limine reported one.
 pub fn boot_disk() -> Option<drivers::blkdev::BootDisk> {
     unsafe { *core::ptr::addr_of!(BOOT_DISK) }
+}
+
+/// SMBIOS identity strings (`/sys/class/dmi/id`): read the tables Limine points at while the HHDM is
+/// still the loader's. A range Limine's map leaves unmapped (reserved/bad) is never dereferenced.
+fn capture_dmi() {
+    let (Some(r), Some(h)) = (SMBIOS_REQUEST.response(), HHDM_REQUEST.response()) else {
+        serial_print_str("[dmi] no SMBIOS entry point from the bootloader\n");
+        return;
+    };
+    let hhdm = h.offset;
+    // Base revision >= 5 reports virtual (HHDM) addresses, earlier ones physical.
+    let norm = |p: *const ()| { let a = p as u64; if a != 0 && hhdm != 0 && a >= hhdm { a - hhdm } else { a } };
+    let (e32, e64) = (norm(r.entry_32), norm(r.entry_64));
+    let entries = match MEMMAP_REQUEST.response() { Some(m) => m.entries(), None => return };
+    let mapped = |p: u64, len: usize| {
+        let end = p.saturating_add(len as u64);
+        entries.iter().any(|e| e.type_ != 1 && e.type_ != 4 && p >= e.base && end <= e.base.saturating_add(e.length))
+    };
+    let to_virt = |p: u64, len: usize| -> Option<u64> {
+        if p == 0 || len == 0 || !mapped(p, len) { return None; }
+        // x86: confirm every page is present in the live tables (a fault here is a silent reset).
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut a = (hhdm + p) & !0xFFF;
+            let end = hhdm + p + len as u64;
+            while a < end {
+                if arch_x86_64::early_idt::walk(a).page == 0 { return None; }
+                a += 4096;
+            }
+        }
+        Some(hhdm + p)
+    };
+    unsafe { boot::dmi::init(e32, e64, &to_virt); }
+    match boot::dmi::get() {
+        Some(d) => { serial_print_str("[dmi] SMBIOS "); print_number((d.ver >> 8) as u32); serial_print_str("."); print_number((d.ver & 0xff) as u32); serial_print_str(" identity read\n"); }
+        None => serial_print_str("[dmi] SMBIOS tables not readable (unmapped or malformed)\n"),
+    }
 }
 
 fn capture_boot_identity() {
@@ -1188,6 +1229,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
                 arch_x86_64::early_idt::set_walk_context(h.offset, hhdm_table_ok);
             }
         }
+        capture_dmi();
         early_mark(1);
         early_selftest();
         unsafe {

@@ -15,8 +15,9 @@ pub const CLASS: u32 = 1 << 4; // power_supply, backlight, rtc, leds, /sys/power
 pub const CPU: u32 = 1 << 5;
 pub const ACPI: u32 = 1 << 6;
 pub const MODULE: u32 = 1 << 7;
-pub const THERMAL: u32 = 1 << 8; // class/thermal, class/hwmon, devices/virtual/{thermal,hwmon}
-pub const ALL: u32 = 0x1ff;
+pub const USB: u32 = 1 << 8; // /sys/bus/usb/devices
+pub const THERMAL: u32 = 1 << 9; // class/thermal, class/hwmon, devices/virtual/{thermal,hwmon}
+pub const ALL: u32 = 0x3ff;
 
 static DIRTY: AtomicU32 = AtomicU32::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);

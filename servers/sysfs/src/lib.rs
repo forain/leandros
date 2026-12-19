@@ -9,10 +9,12 @@
 #![no_std]
 extern crate alloc;
 
+pub mod dmi;
 pub mod kern;
 pub mod legacy;
 pub mod thermal;
 pub mod tree;
+pub mod usb;
 
 use alloc::sync::Arc;
 use ipc::{port, Message};
@@ -33,6 +35,7 @@ const AREAS: &[(u32, &[&str])] = &[
     (vfs_server::sysfs_ev::CPU, &["devices/system/cpu", "devices/cpu"]),
     (vfs_server::sysfs_ev::ACPI, &["firmware/acpi/tables"]),
     (vfs_server::sysfs_ev::MODULE, &["module"]),
+    (vfs_server::sysfs_ev::USB, &["bus/usb/devices"]),
     (vfs_server::sysfs_ev::THERMAL, &["class/thermal", "class/hwmon", "devices/virtual/thermal", "devices/virtual/hwmon"]),
 ];
 
@@ -70,6 +73,8 @@ pub fn mount(rpi5: bool) -> isize {
     fs.set_waker(|ino| sched::wake_poll_key_soon(sched::poll_key(sched::poll_class::SYSFS, ino as u32)));
     tree::build(&fs, rpi5);
     kern::build(&fs);
+    dmi::build(&fs);
+    usb::build(&fs);
     let Some(p) = port::create(0) else { return -12 };
     let sv = fscore::serve::Serve::new(fs.clone(), "/sys");
     sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);

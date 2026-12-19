@@ -41,6 +41,10 @@ pub enum TagType {
 /// other loader and kernel, which skip it.
 pub const TAG_LEANDROS_PREVLOG: u32 = 0x4C4F_5301;
 
+/// LeandrOS private tag (kexec): the SMBIOS identity strings, payload
+/// [`crate::dmi::Dmi::encode`]. Skipped by every other loader and kernel.
+pub const TAG_LEANDROS_DMI: u32 = 0x4C4F_5302;
+
 /// Generic tag header (§3.1.7).
 #[repr(C)]
 struct TagHeader {
@@ -190,6 +194,11 @@ pub unsafe fn parse(mbi_phys: usize) -> BootInfo {
                 let p = ((mbi_phys + offset + 8) as *const u64).read_unaligned();
                 let l = ((mbi_phys + offset + 16) as *const u64).read_unaligned();
                 super::set_kexec_prevlog(p, l);
+            }
+
+            TAG_LEANDROS_DMI if size > 8 => {
+                let b = core::slice::from_raw_parts((mbi_phys + offset + 8) as *const u8, size - 8);
+                crate::dmi::set_carried(b);
             }
 
             _ => {}
