@@ -4,7 +4,7 @@
   alpine-lock.py refresh <arch> [--cached] [--generated]
   alpine-lock.py fetch   <arch>
   alpine-lock.py verify  <arch>
-  alpine-lock.py match   <arch> [--fresh]   COSMIC set version-match rule over the lock (exit 1 when mixed)
+  alpine-lock.py match   <arch>     COSMIC set version-match rule over the lock (exit 1 when mixed)
   alpine-lock.py check   <arch>     exit 1 when latest-stable or any locked package is newer
   alpine-lock.py mirror  <arch>     copy the leandros index + locked leandros .apk files to
                                     $LEANDROS_APK_MIRROR/edge/leandros/<arch>/ (a file:// LEANDROS_APK_URL)
@@ -464,12 +464,26 @@ def cmd_refresh(arch, cached, generated):
 COSMIC_META = "cosmic-leandros"
 
 
-def cmd_match(arch, cached=True):
+def pkginfo(path):
+    """{key: [values]} of the .PKGINFO of a .apk (depend, provides, ...)."""
+    segs = apkdb._apk_segments(open(path, "rb").read())
+    t = tarfile.open(fileobj=io.BytesIO(segs[1][1]))
+    out = {}
+    for line in t.extractfile(".PKGINFO").read().decode().splitlines():
+        if line.startswith("#") or " = " not in line:
+            continue
+        k, _, v = line.partition(" = ")
+        out.setdefault(k, []).append(v)
+    return out
+
+
+def cmd_match(arch):
     """Version-match rule for the COSMIC set (design cosmicapk section 5).
 
-    Over the LOCK: every package the cosmic-leandros meta depends on has exactly the pinned version, and every
-    -leandros package's `provides` version equals the vanilla Alpine version of the name it replaces. Mixed ->
-    exit 1. Consistent but the Alpine index is newer than the held set -> one WARNING, build continues."""
+    Over the LOCK (the locked .apk files' own metadata, no network): every package the cosmic-leandros meta depends
+    on is locked at exactly the pinned version, and a -leandros member provides the pinned Alpine version of the name it
+    replaces without that vanilla name also being locked. Mixed -> exit 1. Consistent, but the cached Alpine index
+    carries a newer vanilla version -> one WARNING (set held, leandros-apk rebuild pending) and the build continues."""
     global REL
     pkgs = read_lock(arch)[0]
     if not REL:
@@ -478,44 +492,44 @@ def cmd_match(arch, cached=True):
     if meta is None:
         print("alpine-lock match: %s not in the %s lock, nothing to check" % (COSMIC_META, arch))
         return
-    idx = load_index(arch, cached)
     members = {}
-    for dep in idx[COSMIC_META]["deps"] if idx.get(COSMIC_META, {}).get("ver") == meta["ver"] else []:
+    for dep in pkginfo(apk_path(arch, meta)).get("depend", []):
         _, n, op, v = parse_dep(dep)
         members[n] = (op, v)
     if not members:
-        die("match: cannot read the %s depends from the index (version %s)" % (COSMIC_META, meta["ver"]))
-    bad, warn = [], []
+        die("match: %s has no depends" % COSMIC_META)
+    bad, held = [], {}
     for n, (op, v) in sorted(members.items()):
         have = pkgs.get(n)
         if have is None:
             bad.append("%s: pinned %s but absent from the lock" % (n, v))
-        elif op == "=" and have["ver"] != v:
-            bad.append("%s: lock has %s, %s pins %s" % (n, have["ver"], COSMIC_META, v))
-    # a -leandros member replaces a vanilla name: the lock must not carry both, and the provided version must be
-    # the pinned (= Alpine's) one
-    for n in sorted(pkgs):
-        if not n.endswith("-leandros") or n not in members:
             continue
-        for pr in idx[n]["prov"]:
-            pn, _, pv = pr.partition("=")
-            if pn.startswith(("cmd:", "so:", "pc:")) or not pv:
-                continue
-            if pn in pkgs and pn != n:
-                bad.append("%s provides %s but the lock also carries the vanilla %s %s" % (n, pr, pn, pkgs[pn]["ver"]))
-            elif pn in members and members[pn][1] != pv:
-                bad.append("%s provides %s but %s pins %s %s" % (n, pr, COSMIC_META, pn, members[pn][1]))
-    # the Alpine index (vanilla names) against the held set; a -leandros member is compared by the Alpine version it provides
-    for n, (op, v) in sorted(members.items()):
-        base = n[:-len("-leandros")] if n.endswith("-leandros") else n
-        held_v = v
-        if base != n:
-            held_v = next((pr.partition("=")[2] for pr in idx[n]["prov"] if pr.partition("=")[0] == base), v)
-        newest = idx.get(base)
-        if newest is not None and newest["repo"] != "leandros" and newest["ver"] != held_v:
-            warn.append("%s: held %s, Alpine has %s" % (base, held_v, newest["ver"]))
+        if op == "=" and have["ver"] != v:
+            bad.append("%s: lock has %s, %s pins %s" % (n, have["ver"], COSMIC_META, v))
+        held[n] = v
+        if n.endswith("-leandros"):
+            base = n[:-len("-leandros")]
+            for pr in pkginfo(apk_path(arch, have)).get("provides", []):
+                pn, _, pv = pr.partition("=")
+                if pn != base:
+                    continue
+                held[n] = pv
+                if base in pkgs:
+                    bad.append("%s provides %s but the lock also carries the vanilla %s %s" % (n, pr, base, pkgs[base]["ver"]))
+                elif base in members and members[base][1] != pv:
+                    bad.append("%s provides %s but %s pins %s %s" % (n, pr, COSMIC_META, base, members[base][1]))
     if bad:
         die("COSMIC set is mixed in the %s lock (%s):\n  %s" % (arch, COSMIC_META, "\n  ".join(bad)))
+    warn = []
+    try:
+        idx = load_index(arch, True)
+    except Exception:
+        idx = {}
+    for n, v in sorted(held.items()):
+        base = n[:-len("-leandros")] if n.endswith("-leandros") else n
+        newest = idx.get(base)
+        if newest is not None and newest["repo"] != "leandros" and vcmp(newest["ver"], v) > 0:
+            warn.append("%s: held %s, Alpine has %s" % (base, v, newest["ver"]))
     if warn:
         print("alpine-lock match WARNING: cosmic set held at %s, Alpine has newer (%s); leandros-apk rebuild pending"
               % (meta["ver"], "; ".join(warn)))
@@ -874,7 +888,7 @@ def main(argv):
     elif c == "check":
         cmd_check(arch)
     elif c == "match":
-        cmd_match(arch, "--fresh" not in flags)
+        cmd_match(arch)
     elif c == "mirror":
         cmd_mirror(arch)
     elif c == "verify":
