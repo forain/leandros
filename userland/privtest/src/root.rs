@@ -240,8 +240,8 @@ unsafe fn root_cases(c: &Ctx) {
 }
 
 // ── set-user-ID / set-group-ID execve ──────────────────────────────────────
-// The kernel ignored the S_ISUID/S_ISGID bits, so a setuid-root program (the
-// /bin/claude launcher) ran with its caller's ids. A copy of this binary is
+// The kernel ignored the S_ISUID/S_ISGID bits, so a setuid-root program (a
+// launcher) ran with its caller's ids. A copy of this binary is
 // exec'd as `privtest --ids R E S RG EG SG SECURE` and exits 0 only when
 // getresuid/getresgid/AT_SECURE match.
 
