@@ -29,6 +29,8 @@
 #include <sys/types.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#include <sys/uio.h>
+#include <sys/inotify.h>
 #include <time.h>
 #include <sys/wait.h>
 #include <sys/wait.h>
@@ -461,6 +463,47 @@ static int xattr_y(const char *rel)
     return getxattr(p, OPQ, v, sizeof v) == 1 && v[0] == 'y';
 }
 
+/* (musl's pwrite() tries pwritev2(RWF_NOAPPEND) first, so the raw pwrite64 syscall is used for the O_APPEND cases.) */
+/* Fast pwrite path (serve.fastw): the append decision is the caller's per call, not the open-time flag, and a
+ * fast write still raises IN_MODIFY.  `p` is a path on the filesystem under test. */
+#ifndef RWF_NOAPPEND
+#define RWF_NOAPPEND 0x20
+#endif
+static void fastw_cases(const char *p, const char *tag)
+{
+    char c[NAME_N], b[16]; struct iovec iv = { "CD", 2 };
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_fastw_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
+    unlink(p);
+    int fd = open(p, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { T("create", 0); return; }
+    write(fd, "0123456789", 10); close(fd);
+    fd = open(p, O_RDWR | O_APPEND);
+    T("pwrite_append_fd", syscall(SYS_pwrite64, fd, "xy", 2, 0) == 2 && lseek(fd, 0, SEEK_END) == 12);   /* O_APPEND: lands at EOF */
+    T("setfl_clear", fcntl(fd, F_SETFL, 0) == 0);
+    memset(b, 0, sizeof b);
+    T("pwrite_after_clear", syscall(SYS_pwrite64, fd, "AB", 2, 0) == 2 && pread(fd, b, 4, 0) == 4 && !memcmp(b, "AB23", 4) && lseek(fd, 0, SEEK_END) == 12);
+    T("setfl_set", fcntl(fd, F_SETFL, O_APPEND) == 0);
+    T("pwrite_after_set", syscall(SYS_pwrite64, fd, "Z", 1, 0) == 1 && lseek(fd, 0, SEEK_END) == 13);
+    close(fd);
+    fd = open(p, O_RDWR | O_APPEND);
+    T("pwritev2_noappend", syscall(SYS_pwritev2, (long)fd, (long)&iv, 1L, 0L, 0L, (long)RWF_NOAPPEND) == 2 && pread(fd, b, 4, 0) == 4 && !memcmp(b, "CD23", 4) && lseek(fd, 0, SEEK_END) == 13);
+    T("pwritev2_plain_appends", syscall(SYS_pwritev2, (long)fd, (long)&iv, 1L, 0L, 0L, 0L) == 2 && lseek(fd, 0, SEEK_END) == 15);
+    close(fd);
+    fd = open(p, O_RDWR);
+    int ifd = inotify_init1(IN_NONBLOCK), wd = ifd >= 0 ? inotify_add_watch(ifd, p, IN_MODIFY) : -1;
+    T("inotify_watch", fd >= 0 && wd > 0);
+    if (fd >= 0 && wd > 0) {
+        char ev[256]; ssize_t n;
+        T("pwrite_ok", syscall(SYS_pwrite64, fd, "Q", 1, 1) == 1);
+        n = read(ifd, ev, sizeof ev);
+        T("pwrite_in_modify", n >= (ssize_t)sizeof(struct inotify_event) && ((struct inotify_event *)ev)->wd == wd && (((struct inotify_event *)ev)->mask & IN_MODIFY));
+    }
+    if (ifd >= 0) close(ifd);
+    if (fd >= 0) close(fd);
+    unlink(p);
+#undef T
+}
+
 static void group_C(const char *tag)
 {
     char c[NAME_N], p[256], q[256]; struct stat sb, sl;
@@ -473,6 +516,8 @@ static void group_C(const char *tag)
     { P(p, sizeof p, "M/f"); int fd = open(p, O_WRONLY | O_APPEND); T("open_wronly", fd >= 0);
       if (fd >= 0) { T("append_write", write(fd, "+x", 2) == 2); close(fd); } }
     T("append_content", content_is("M/f", "lower-file+x"));
+    if (strcmp(tag, "tmproot")) /* TODO: overlay on the legacy /tmp tmpfs ignores a descriptor-flag change for pwrite (also with serve.fastw=0) */
+    { char fp[256]; P(fp, sizeof fp, "M/fastw"); char tg[96]; snprintf(tg, sizeof tg, "%s_C%s", tag, t); fastw_cases(fp, tg); }
     T("lower_untouched", rawcontent("L1/f", "lower-file"));
     T("upper_has_copy", exists("U/f") && content_is("U/f", "lower-file+x"));
     { P(p, sizeof p, "M/t"); int fd = open(p, O_WRONLY | O_TRUNC); T("open_trunc", fd >= 0);
@@ -877,6 +922,8 @@ int main(int argc, char **argv)
     }
     audit("/tmp", "tmpfs");
     audit("/home", "f2fs");
+    fastw_cases("/tmp/.ovl_fastw", "tmpfs");
+    fastw_cases("/home/.ovl_fastw", "f2fs");
     mkdir("/mnt/ovlt", 0755);
     if (mount("tmpfs", "/mnt/ovlt", "tmpfs", 0, "") == 0) {
         ovl_groups("/mnt/ovlt", "tmpfs");

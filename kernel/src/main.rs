@@ -7,6 +7,9 @@ extern crate alloc;
 
 mod init;
 mod kmod;
+mod kvm_slot;
+#[cfg(all(target_arch = "aarch64", any(feature = "drv-kvm", feature = "mod-kvm")))]
+mod kvm_gicdt;
 mod klog;
 mod iostat;
 mod hungtask;
@@ -1729,9 +1732,9 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         unsafe { arch_set_sysret(cmdline_knob("x86.sysret").map_or(true, |v| v != "0")); }
     }
     if let Some(c) = cmdline_knob("sched.errtrace") { sched::set_errtrace(c); }
-    // `mm.prefarr=1`: dense per-frame reference counts instead of the PAGE_REFS tree (mm/src/pageref.rs).
+    // `mm.prefarr=0` (default 1): fall back to the PAGE_REFS tree instead of dense per-frame reference counts (mm/src/pageref.rs).
     // `mm.refaudit=1`: /proc/lockstat recounts PTE references against them.
-    if cmdline_knob("mm.prefarr").map_or(false, |v| v != "0") {
+    if cmdline_knob("mm.prefarr").map_or(true, |v| v != "0") {
         mm::pageref::enable_array(unsafe { (*core::ptr::addr_of!(BOOT_INFO)).memory_regions() });
     }
     mm::vmm::set_fault_around(
@@ -1747,6 +1750,8 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     if let Some(c) = cmdline_knob("mm.pagein_eio") { sched::set_pagein_eio(c); }
     sched::gdwake::set_log(cmdline_knob("sched.wakelog").map_or(false, |v| v != "0"));
     if cmdline_knob("sched.keyselftest").map_or(false, |v| v != "0") { sched::gdwake::key_selftest_start(); }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v) = cmdline_knob("tlb.ipicast") { arch_x86_64::paging::IPICAST_OFF.store(v == "0", core::sync::atomic::Ordering::Relaxed); }
     if let Some(v) = cmdline_knob("tlb.off") { mm::paging::TLB_OFF.store(v.parse().unwrap_or(0), Ordering::Relaxed); }
     sched::prof::set_enabled(cmdline_knob("sched.prof").map_or(false, |v| v != "0"));
     sched::gdwake::set_enabled(cmdline_knob("sched.wakestat").map_or(false, |v| v != "0"));

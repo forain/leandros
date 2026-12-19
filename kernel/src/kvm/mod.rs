@@ -22,7 +22,11 @@ mod device;
 mod dirty;
 mod eventfd;
 mod iface;
-mod kenv;
+#[cfg(not(feature = "kmod-body"))]
+pub(crate) mod kenv;
+#[cfg(feature = "kmod-body")]
+#[path = "../../../modules/kvm/src/kenv.rs"]
+pub(crate) mod kenv;
 mod irqfd;
 mod memslot;
 mod ring;
@@ -128,7 +132,7 @@ pub(crate) fn init() {
 
 /// sys_ioctl hook (next to `syncfile_ioctl::intercept`): every `0xAE` ioctl on
 /// /dev/kvm or a KVM object fd. `None` leaves everything else to the VFS.
-pub(super) fn intercept(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<isize> {
+pub(crate) fn intercept(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<isize> {
     if (cmd >> 8) & 0xff != ::kvm::abi::ioctl::KVMIO { return None; }
     match vfs::vfs_get_node_kind(pid, fd)? {
         vfs::VnodeKind::KvmObj { id } => Some(match lookup(id)? {
@@ -143,7 +147,7 @@ pub(super) fn intercept(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<i
 
 /// sys_mmap hook: mapping a vCPU fd gives the `kvm_run` page (MAP_SHARED, RW, NX).
 /// `None` = not a KVM fd (the normal mmap path continues).
-pub(super) fn mmap_vcpu(pid: u32, fd: usize, len: usize, off: usize, flags: usize, prot: usize,
+pub(crate) fn mmap_vcpu(pid: u32, fd: usize, len: usize, off: usize, flags: usize, prot: usize,
                         virt: usize, place: MmapCand) -> Option<isize> {
     const MAP_SHARED: usize = 1;
     const MAP_FIXED: usize = 0x10;

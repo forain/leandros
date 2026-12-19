@@ -31,7 +31,9 @@ const INFL: usize = 8;
 const IONS: usize = 9;
 const WTNS: usize = 10;
 const LAST: usize = 11;
-const FIELDS: usize = 12;
+/// Writes absorbed into another request by the block-layer batch (not in `get`).
+const MERGES: usize = 12;
+const FIELDS: usize = 13;
 
 /// Kind of request for [`IoStats::end`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,6 +97,16 @@ impl<const N: usize> IoStats<N> {
                 s[FNS].fetch_add(dt, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Account `n` writes absorbed into other requests (block-layer merging).
+    pub fn account_merges(&self, dev_idx: usize, n: u64) {
+        if let Some(s) = self.0.get(dev_idx) { s[MERGES].fetch_add(n, Ordering::Relaxed); }
+    }
+
+    /// Writes merged into other requests on `dev_idx` (the diskstats write-merges column).
+    pub fn merges(&self, dev_idx: usize) -> u64 {
+        self.0.get(dev_idx).map_or(0, |s| s[MERGES].load(Ordering::Relaxed))
     }
 
     /// Time `f` as one request of `kind`; `f` returns success.

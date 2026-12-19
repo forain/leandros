@@ -114,8 +114,8 @@ config KVM
 	  Keep the kernel at EL2 with VHE (HCR_EL2.E2H=TGE=1) instead of
 	  dropping to EL1 at boot. Off: every entry path drops to EL1 exactly
 	  as before. Cargo feature drv-kvm.
-	  =m is reserved for the loadable /dev/kvm module (modsplit2 K5): until it lands the kernel still
-	  boots at EL2/VHE (KVM_HOST) but has no /dev/kvm. Default n.
+	  =m builds /dev/kvm as the loadable module modules/kvm (autoloads on the first open of /dev/kvm,
+	  permanent once loaded); the kernel still boots at EL2/VHE (KVM_HOST). Default n.
 	  On x86_64 the AMD SVM backend is used: /dev/kvm exists on a host with
 	  nested page tables, nothing else changes at boot.
 

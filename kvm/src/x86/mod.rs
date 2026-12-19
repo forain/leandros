@@ -11,6 +11,7 @@ pub mod msr;
 pub mod pvclock;
 pub mod lapic;
 pub mod seg;
+pub mod svmabi;
 pub mod vmcb;
 pub mod walk;
 pub mod xsave;

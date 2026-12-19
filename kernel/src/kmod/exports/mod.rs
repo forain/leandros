@@ -44,9 +44,10 @@ mod pi5pins;
 mod v3d;
 mod nvrm;
 mod vgpu;
+mod kvm;
 
 /// Registry hook: forget cached owner ids of a module that is being removed.
-pub(crate) fn owner_caches_unbind(id: KmodId) { vgpu::unbind_owner(id); }
+pub(crate) fn owner_caches_unbind(id: KmodId) { vgpu::unbind_owner(id); kvm::unbind_owner(id); }
 
 pub use pci::*;
 pub use usbfn::{usb_class_teardown, usb_class_reopened};
@@ -119,6 +120,7 @@ const _: kmod_abi::blk::sys_blk::BlkRegisterFn = kapi_blk_register;
 const _: kmod_abi::blk::sys_blk::BlkRemoveFn = kapi_blk_remove;
 const _: kmod_fs::abi::FsRegisterFn = kapi_fs_register;
 const _: kmod_fs::abi::FsUnregisterFn = kapi_fs_unregister;
+const _: kmod_fs::abi::FsAbiFn = kapi_fs_abi;
 const _: kmod_fs::abi::BlkRawReadFn = kapi_blk_raw_read;
 const _: kmod_fs::abi::BlkInfoFn = kapi_blk_info;
 const _: kmod_fs::abi::FreeBytesFn = kapi_free_bytes;
@@ -453,6 +455,7 @@ ksymtab! {
     sym!("kapi_blk_remove", kapi_blk_remove),
     sym!("kapi_fs_register", kapi_fs_register),
     sym!("kapi_fs_unregister", kapi_fs_unregister),
+    sym!("kapi_fs_abi", kapi_fs_abi),
     sym!("kapi_blk_raw_read", kapi_blk_raw_read),
     sym!("kapi_blk_info", kapi_blk_info),
     sym!("kapi_free_bytes", kapi_free_bytes),

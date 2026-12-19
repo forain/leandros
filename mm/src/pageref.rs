@@ -41,12 +41,12 @@ pub static REFAUDIT: AtomicBool = AtomicBool::new(false);
 
 #[inline(always)]
 fn slot(phys: usize) -> Option<&'static AtomicU32> {
-    if DIR_LEN.load(O::Relaxed) == 0 { return None; }
+    if DIR_LEN.load(O::Acquire) == 0 { return None; }
     slot_slow(phys)
 }
 fn slot_slow(phys: usize) -> Option<&'static AtomicU32> {
     let c = phys >> CH_SHIFT;
-    if c >= DIR_LEN.load(O::Relaxed) { return None; }
+    if c >= DIR_LEN.load(O::Acquire) { return None; }
     let d = DIR.load(O::Acquire);
     let p = unsafe { (*d.add(c)).load(O::Acquire) };
     if p.is_null() { return None; }

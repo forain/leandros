@@ -95,7 +95,7 @@ use crate::kenv::sched::ksync::KMutex;
 use crate::kenv::irq::{IrqHandler, IrqReturn, MsixTable};
 use crate::kenv::IrqWait;
 
-use crate::blkdev::{self, BlkErr, BlkReq, BlockDevice};
+use crate::blkdev::{self, BlkBuf, BlkErr, BlkReq, BlockDevice};
 use crate::partscan;
 use crate::kenv::pci::{serial_debug, PciDevice, PciFunction};
 
@@ -198,6 +198,18 @@ static DBBUF_OK: AtomicBool = AtomicBool::new(true);
 /// `nvme.irqaff=1`: vector v (I/O queue v-1) interrupts CPU v-1 instead of the boot CPU. Off by default:
 /// measured on a 2-vCPU KVM guest it lifts randwrite j16 20 % but costs the 128k rows 15-25 %.
 static AFFINITY: AtomicBool = AtomicBool::new(false);
+/// `nvme.lat=1`: log2 latency histograms (submit to CQE reaped, CQE reaped to waiter running) in `/proc/nvme`. Off by
+/// default: the hot path then pays one relaxed load per command.
+static LAT_ON: AtomicBool = AtomicBool::new(false);
+/// Buckets: 0 = under 1 us, b = [2^(b-1), 2^b) us, the last one is 32 ms and up.
+const LAT_B: usize = 17;
+/// [0] submit to reaped, [1] reaped to the waiter running.
+static LAT: [[AtomicU64; LAT_B]; 2] = [const { [const { AtomicU64::new(0) }; LAT_B] }; 2];
+fn lat_add(h: usize, ns: u64) {
+    let us = ns / 1000;
+    let b = ((64 - us.leading_zeros()) as usize).min(LAT_B - 1);
+    LAT[h][b].fetch_add(1, Ordering::Relaxed);
+}
 /// `nvme.zc=0`: no zero-copy DMA to pinned user pages (always bounce through the slot buffers).
 static ZC_OK: AtomicBool = AtomicBool::new(true);
 /// `nvme.serial=1`: one request at a time per controller (the pre-queueing behaviour; A/B baseline and escape hatch).
@@ -225,6 +237,7 @@ fn parse_cmdline(cmdline: &str) {
             w if w.starts_with("nvme.spin=") => { if let Ok(v) = w[10..].parse::<u64>() { SPIN_IRQ_NS.store(v, Ordering::Relaxed); } }
             "nvme.irqaff=1" => AFFINITY.store(true, Ordering::Relaxed),
             "nvme.irqaff=0" => AFFINITY.store(false, Ordering::Relaxed),
+            "nvme.lat=1" => LAT_ON.store(true, Ordering::Relaxed),
             "nvme.zc=0" => ZC_OK.store(false, Ordering::Relaxed),
             "nvme.dbbuf=0" => DBBUF_OK.store(false, Ordering::Relaxed),
             "nvme.serial=1" => SERIAL.store(true, Ordering::Relaxed),
@@ -649,6 +662,9 @@ struct Slot {
     status: AtomicU32,
     dw0: AtomicU32,
     wait: IrqWait,
+    /// `nvme.lat=1` stamps: submitted, CQE reaped (monotonic ns).
+    t_sub: AtomicU64,
+    t_reap: AtomicU64,
 }
 
 struct SqState { tail: u16 }
@@ -680,6 +696,8 @@ struct IoQ {
     stale: AtomicU32,
     /// Interrupt handler runs.
     irqs: AtomicU64,
+    /// Commands queued.
+    cmds: AtomicU64,
 }
 unsafe impl Send for IoQ {}
 unsafe impl Sync for IoQ {}
@@ -725,6 +743,8 @@ impl IoQ {
                 status: AtomicU32::new(0),
                 dw0: AtomicU32::new(0),
                 wait: IrqWait::new(),
+                t_sub: AtomicU64::new(0),
+                t_reap: AtomicU64::new(0),
             });
         }
         Some(IoQ {
@@ -743,6 +763,7 @@ impl IoQ {
             inflight: AtomicU32::new(0),
             stale: AtomicU32::new(0),
             irqs: AtomicU64::new(0),
+            cmds: AtomicU64::new(0),
         })
     }
 
@@ -785,6 +806,8 @@ impl IoQ {
         let mut g = if nowait { match self.sqs.try_lock() { Some(g) => g, None => return false } } else { self.sqs.lock() };
         if core.resetting.load(Ordering::SeqCst) || core.dead.load(Ordering::SeqCst) { return false; }
         cmd.0[0] = (cmd.0[0] & 0xFFFF) | (s as u32) << 16;
+        if LAT_ON.load(Ordering::Relaxed) { self.slots[s].t_sub.store(sched::monotonic_ns(), Ordering::Relaxed); }
+        self.cmds.fetch_add(1, Ordering::Relaxed);
         self.slots[s].state.store(SLOT_INFLIGHT, Ordering::Release);
         unsafe {
             let e = self.sq.add(g.tail as usize * 16);
@@ -826,6 +849,11 @@ impl IoQ {
                 Some(slot) if slot.state.load(Ordering::Acquire) == SLOT_INFLIGHT => {
                     slot.dw0.store(dw0, Ordering::Relaxed);
                     slot.status.store((dw3 >> 17) & 0x7FFF, Ordering::Relaxed);
+                    if LAT_ON.load(Ordering::Relaxed) {
+                        let now = sched::monotonic_ns();
+                        lat_add(0, now.saturating_sub(slot.t_sub.load(Ordering::Relaxed)));
+                        slot.t_reap.store(now, Ordering::Relaxed);
+                    }
                     slot.state.store(SLOT_DONE, Ordering::Release);
                     slot.wait.notify();
                 }
@@ -1251,7 +1279,23 @@ impl CtrlState {
 
 /// One request: a read, write or flush of `len` bytes at `lba` through `ptr`.
 /// `pages` (non-null) names `len / 4096` pinned pages by physical address: the data goes there with no bounce copy.
-struct Req { op: u8, lba: u64, ptr: *mut u8, len: usize, fua: bool, pages: *const u64, err: Option<CmdErr> }
+struct Req { op: u8, lba: u64, ptr: *mut u8, len: usize, fua: bool, pages: *const u64, err: Option<CmdErr>,
+             /// Merged write: `nsegs` `(ptr, len)` pairs in order replace `ptr` (null/0 otherwise).
+             segs: *const (*const u8, usize), nsegs: usize }
+
+/// Copy `len` bytes at byte offset `off` of a merged write's segments to `dst`.
+unsafe fn copy_segs(segs: *const (*const u8, usize), nsegs: usize, mut off: usize, mut dst: *mut u8, mut len: usize) {
+    for i in 0..nsegs {
+        let (p, l) = *segs.add(i);
+        if off >= l { off -= l; continue; }
+        let n = (l - off).min(len);
+        core::ptr::copy_nonoverlapping(p.add(off), dst, n);
+        dst = dst.add(n);
+        len -= n;
+        off = 0;
+        if len == 0 { return; }
+    }
+}
 
 /// One command's worth of a request.
 struct Chunk { r: usize, off: usize, len: usize, slot: usize, gen: u32, tries: u32, t0: u64, limit: u64, aborted: bool, done: bool }
@@ -1272,12 +1316,16 @@ impl Ctrl {
         let slot = &q.slots[s];
         let w = IoWindow::new();
         let mut spins = 0u32;
-        let mut seen = 0u64;
+        // The slot's event count is cumulative: start from it, or the first park returns at once.
+        let mut seen = slot.wait.seen();
         let mut warned = false;
         let mut last_csts = t0;
         loop {
             match slot.state.load(Ordering::Acquire) {
-                SLOT_DONE => return Wait::Done(slot.status.load(Ordering::Relaxed)),
+                SLOT_DONE => {
+                    if LAT_ON.load(Ordering::Relaxed) { lat_add(1, sched::monotonic_ns().saturating_sub(slot.t_reap.load(Ordering::Relaxed))); }
+                    return Wait::Done(slot.status.load(Ordering::Relaxed));
+                }
                 SLOT_ABORTED => return Wait::Aborted,
                 _ => {}
             }
@@ -1421,7 +1469,7 @@ impl Ctrl {
                     } else {
                         let (prp1, p2) = if r.pages.is_null() {
                             if r.op == IO_WRITE {
-                                unsafe { core::ptr::copy_nonoverlapping(r.ptr.add(c.off), slot.data, c.len); }
+                                unsafe { if r.nsegs != 0 { copy_segs(r.segs, r.nsegs, c.off, slot.data, c.len); } else { core::ptr::copy_nonoverlapping(r.ptr.add(c.off), slot.data, c.len); } }
                             }
                             (slot.data_phys as u64, match c.len.div_ceil(page) {
                                 0 | 1 => 0,
@@ -1577,7 +1625,7 @@ impl Ns {
     fn rw(&self, write: bool, fua: bool, lba: u64, ptr: *mut u8, len: usize, nowait: bool) -> Result<(), BlkErr> {
         self.check(lba, len)?;
         let c = self.ctrl;
-        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr, len, fua, pages: core::ptr::null(), err: None }];
+        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr, len, fua, pages: core::ptr::null(), err: None, segs: core::ptr::null(), nsegs: 0 }];
         c.exec_reqs(self.nsid, self.ss(), &mut r, nowait);
         if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
         Ok(())
@@ -1614,7 +1662,7 @@ impl BlockDevice for Ns {
         if write && c.read_only.load(Ordering::Relaxed) { return Some(Err(self.refuse_write())); }
         let len = pages.len() * 4096;
         if let Err(e) = self.check(lba, len) { return Some(Err(e)); }
-        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr: core::ptr::null_mut(), len, fua: false, pages: pages.as_ptr(), err: None }];
+        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr: core::ptr::null_mut(), len, fua: false, pages: pages.as_ptr(), err: None, segs: core::ptr::null(), nsegs: 0 }];
         let epoch = c.core.disabled.load(Ordering::SeqCst);
         c.exec_reqs(self.nsid, self.ss(), &mut r, false);
         if let Some(e) = r[0].err {
@@ -1657,12 +1705,25 @@ impl BlockDevice for Ns {
         let mut out: alloc::vec::Vec<Result<(), BlkErr>> = alloc::vec::Vec::with_capacity(reqs.len());
         let mut rq: alloc::vec::Vec<Req> = alloc::vec::Vec::with_capacity(reqs.len());
         let mut idx: alloc::vec::Vec<usize> = alloc::vec::Vec::with_capacity(reqs.len());
+        // Segment tables of merged writes; they must outlive `exec_reqs` (Vec heap buffers do not move).
+        let mut tabs: alloc::vec::Vec<alloc::vec::Vec<(*const u8, usize)>> = alloc::vec::Vec::new();
         for (i, r) in reqs.iter_mut().enumerate() {
             let ro = self.ctrl.read_only.load(Ordering::Relaxed);
-            let pre = if r.write && ro { Err(self.refuse_write()) } else { self.check(r.lba, r.buf.len()) };
+            let write = r.buf.is_write();
+            let len = r.buf.len();
+            let pre = if write && ro { Err(self.refuse_write()) } else { self.check(r.lba, len) };
             out.push(pre);
             if pre.is_ok() {
-                rq.push(Req { op: if r.write { IO_WRITE } else { IO_READ }, lba: r.lba, ptr: r.buf.as_mut_ptr(), len: r.buf.len(), fua: false, pages: core::ptr::null(), err: None });
+                let (ptr, segs, nsegs) = match &mut r.buf {
+                    BlkBuf::Read(b) => (b.as_mut_ptr(), core::ptr::null(), 0),
+                    BlkBuf::Write(b) => (b.as_ptr() as *mut u8, core::ptr::null(), 0),
+                    BlkBuf::WriteV(v) => {
+                        tabs.push(v.iter().map(|s| (s.as_ptr(), s.len())).collect());
+                        let t = tabs.last().unwrap();
+                        (core::ptr::null_mut(), t.as_ptr(), t.len())
+                    }
+                };
+                rq.push(Req { op: if write { IO_WRITE } else { IO_READ }, lba: r.lba, ptr, len, fua: false, pages: core::ptr::null(), err: None, segs, nsegs });
                 idx.push(i);
             }
         }
@@ -1674,6 +1735,9 @@ impl BlockDevice for Ns {
         }
         out
     }
+    /// The controller's per-command limit (MDTS-bounded; grows with PRP lists).
+    fn max_transfer(&self) -> usize { self.ctrl.max_xfer }
+    fn queued(&self) -> bool { true }
     fn flush(&self) -> Result<(), BlkErr> {
         // Read-only: nothing was written, and Flush is on the never-send list.
         let c = self.ctrl;
@@ -1683,7 +1747,7 @@ impl BlockDevice for Ns {
             _ => return Ok(()),
         }
         if !c.flush_logged.swap(true, Ordering::Relaxed) { nlog!("{}: first Flush command sent (VWC=1)", self.name); }
-        let mut r = [Req { op: IO_FLUSH, lba: 0, ptr: core::ptr::null_mut(), len: 0, fua: false, pages: core::ptr::null(), err: None }];
+        let mut r = [Req { op: IO_FLUSH, lba: 0, ptr: core::ptr::null_mut(), len: 0, fua: false, pages: core::ptr::null(), err: None, segs: core::ptr::null(), nsegs: 0 }];
         c.exec_reqs(self.nsid, self.ss(), &mut r, false);
         if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
         Ok(())
@@ -2353,6 +2417,39 @@ pub fn kexec_disable() -> Vec<alloc::string::String> {
             if c.core.shut_down.load(Ordering::Relaxed) { "done before" } else { "not done" }));
     }
     out
+}
+
+/// `/proc/nvme` body: per controller one line, per queue one line, then (with `nvme.lat=1`) the histograms.
+/// `irq_wakes`/`timer_wakes` are the I/O waiters' parks woken by a completion interrupt or by the 2 ms slice.
+pub fn proc_text() -> Option<String> {
+    let ctrls: Vec<&'static Ctrl> = CTRLS.lock().clone();
+    if ctrls.is_empty() { return None; }
+    let mut s = String::new();
+    for c in ctrls {
+        let (mut iw, mut tw) = (0u64, 0u64);
+        for q in c.ioqs { for sl in q.slots.iter() {
+            iw += sl.wait.irq_wakes.load(Ordering::Relaxed);
+            tw += sl.wait.timer_wakes.load(Ordering::Relaxed);
+        } }
+        let _ = writeln!(s, "nvme{} reads {} writes {} flushes {} errors {} max_ns {} max_inflight {} queues {} irqs {} msix {} dbbuf {} irqaff {} lat {} irq_wakes {} timer_wakes {} resets {}",
+            c.index, c.rd_cmds.load(Ordering::Relaxed), c.wr_cmds.load(Ordering::Relaxed), c.flushes.load(Ordering::Relaxed),
+            c.errors.load(Ordering::Relaxed), c.max_ns.load(Ordering::Relaxed), c.max_inflight.load(Ordering::Relaxed), c.ioqs.len(),
+            IRQ_COUNT[c.index].load(Ordering::Relaxed), c.msix_on.load(Ordering::Relaxed) as u8,
+            DBBUF_OK.load(Ordering::Relaxed) as u8, AFFINITY.load(Ordering::Relaxed) as u8, LAT_ON.load(Ordering::Relaxed) as u8,
+            iw, tw, c.core.gen.load(Ordering::Relaxed));
+        for q in c.ioqs {
+            let _ = writeln!(s, "nvme{} q{} cmds {} inflight {} stale {} {}", c.index, q.qid, q.cmds.load(Ordering::Relaxed),
+                q.inflight.load(Ordering::Relaxed), q.stale.load(Ordering::Relaxed), q.db_line());
+        }
+    }
+    if LAT_ON.load(Ordering::Relaxed) {
+        for (h, n) in [(0usize, "lat_submit_to_reap_us"), (1, "lat_reap_to_run_us")] {
+            let _ = write!(s, "{} (log2: b0 <1us, bN = 2^(N-1)..2^N us, b{} = >= 32 ms)", n, LAT_B - 1);
+            for b in 0..LAT_B { let _ = write!(s, " {}", LAT[h][b].load(Ordering::Relaxed)); }
+            s.push('\n');
+        }
+    }
+    Some(s)
 }
 
 /// Orderly shutdown of every controller (power-off and restart): delete the

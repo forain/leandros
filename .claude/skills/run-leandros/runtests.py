@@ -23,6 +23,7 @@ Options:
                              pcibridge host:pcibridgetest.py alone (root port -> PCI bridge -> virtio-rng, own boot)
                              mcfgseg  host:mcfgsegtest.py alone (x86_64 pxb-pcie expander: MCFG records logged, rng on bus 0x41 enumerated)
                              usbisoch host:usbisochtest.py alone (xHCI isoch OUT: 2 s 1 kHz sine to usb-audio, WAV checked)
+                             blkbatch host:blkbatchtest.py alone (ktest=blkbatch: merged + batched writes on a scratch NVMe, verified)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
@@ -750,6 +751,7 @@ SUITES = {
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
     "nvmeq": ["host:nvmeqtest.py"],
+    "blkbatch": ["host:blkbatchtest.py"],  # lane blkbatch: ktest=blkbatch (merged/batched writes on a scratch NVMe)
     "blkzc": ["host:blkzctest.py"],
     "pinmem": ["host:pinmemtest.py"],  # lane blkzc: ktest=kvmmem (pin_user_page/unpin, eager VMA pins survive unmap)
     "pinrace": ["host:pinracetest.py"],  # lane prefarr2: ktest=pinrace, pin/unpin vs sharers() (array mode)
@@ -821,6 +823,7 @@ SUITES = {
     "evclock": ["host:evclocktest.py"],
     "f2fscp": ["host:f2fscptest.py"],
     "f2fscrash": ["host:f2fscrashtest.py"],
+    "f2fsogen": ["host:f2fsogentest.py"],  # f2fs open must not return a nid-reused file (opendelay_us knob)
     "f2fsrfdrop": ["host:f2fsrfdroptest.py"],  # LRF1 data CRC: dropped data blocks (rfdrop hook), seal, overflow
     "f2fsscan": ["host:f2fsscantest.py"],  # lane f2fsscan: fsync roll-forward scan classifies by segment type (dentry bytes vs node footer, fallocate dnodes)
     "f2fscrashlx": ["host:f2fscrashtest.py --linux --iters 6"],  # needs the box (F2FSINTEROP_LOCK); opt-in, not in regress
@@ -1827,12 +1830,12 @@ def main(argv):
             print("SKIP kvmx86/kvmqemux86: x86_64 only")
             return 0
         os.environ["LEANDROS_X86_SVM"] = "1"  # driver.py: -cpu host,+svm (nested under KVM; TCG max has SVM)
-        if not kernel_has(arch, "KVM"):
+        if kernel_cfg(arch, "KVM") not in ("y", "m"):  # =m: the loadable kvm module (RG_KCFG=kvmmod)
             print("=== kconfig preflight: RC=1 [fail, 0.0s] fails=1 ['kvmx86'] need CONFIG_KVM=y "
                   "(target/kconfig-x86_64/.config lacks it; farm: RG_KCFG=kvm regress3.sh <ref> x86_64 --suite kvmx86; local: build-all.sh --kconfig kvm)")
             print("boots failed: 0/0; overall: FAIL")
             return 1
-    if arch == "aarch64" and KVM_KERNEL_SUITES & set(suites) and not kernel_has(arch, "KVM"):
+    if arch == "aarch64" and KVM_KERNEL_SUITES & set(suites) and kernel_cfg(arch, "KVM") not in ("y", "m"):
         _fl = driver._accel_flags(arch, mode)
         if "-accel" in _fl and _fl[_fl.index("-accel") + 1].startswith("tcg"):
             print(f"=== kconfig preflight: RC=1 [fail, 0.0s] fails=1 {sorted(KVM_KERNEL_SUITES & set(suites))} need CONFIG_KVM=y "
@@ -1918,6 +1921,10 @@ def main(argv):
     os.makedirs(out, exist_ok=True)
     clean_out_dir(out)
     _OWN_OUT[0] = out
+    # mm.refaudit=1 gate (lane prefarflip): the last command of every guest-booted run recounts PTE references against
+    # the dense refcounts; "under"/"owner_missing" must be 0 and the array must be on (a leak or a missed inc fails the run).
+    if "mm.refaudit=1" in (cmdline or "") and not (shards > 1 and len(cmds) > 1) and not all(self_boots(c) for c in cmds):
+        cmds = cmds + ["/bin/sh -c 'grep -E \"^refaudit array [01] under 0 owner_missing 0 \" /proc/lockstat'"]
     if shards > 1 and len(cmds) > 1:
         print(f"runtests: arch={arch} accel={accel} gpu={gpu} scale={scale} "
               f"timeout={timeout:.0f}s repeat={repeat} shards={shards} out={out}", flush=True)
@@ -2061,6 +2068,13 @@ def main(argv):
             if re.search(rb"sshd exited \(status 9\)", full):
                 all_ok = False
                 print("=== kernel-log: sshd was SIGKILLed (init stray sweep?)", flush=True)
+            if "oomtest" in suites:
+                # the OOM report must carry the victim's size from before teardown (lane oomreport)
+                for m in re.finditer(rb"Out of memory: Killed process \d+ \([^)]*\) total-vm:(\d+)kB", full):
+                    if int(m.group(1)) == 0:
+                        all_ok = False
+                        print("=== kernel-log: OOM kill report with total-vm:0kB", flush=True)
+                        break
             if storms:
                 all_ok = False
                 print(f"=== kernel-log: {len(storms)} IRQ line(s) masked by the storm guard: "

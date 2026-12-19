@@ -130,8 +130,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
 
     // /dev/video0: V4L2 capture over UVC cameras (ENODEV until one enumerates).
     crate::syscall::v4l2::init();
-    #[cfg(feature = "drv-kvm")]
-    crate::syscall::kvm_dev::init();
+    crate::kvm_slot::init();
 
     // Initialize PipeWire server
     match pipewire_server::init(crate::boot_cmdline().unwrap_or("")) {
@@ -305,6 +304,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         dma_epoch: |i| drivers::blkdev::dma_epoch(i),
         flush: |i| drivers::blkdev::flush(i),
         io_stats: |i| drivers::blkdev::io_stats(i),
+        io_merges: |i| drivers::blkdev::io_write_merges(i),
         set_rw: |i| match drivers::blkdev::describe(i) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>
                 core::str::from_utf8(&d.name[..d.nlen as usize])
@@ -396,7 +396,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     );
     // NVMe SSDs (read-only unless nvme.rw=1): registered before klog::init so
     // the bring-up diagnostics reach the stick's log partition.
-    drivers::nvme::init(crate::boot_cmdline().unwrap_or(""));
+    if drivers::nvme::init(crate::boot_cmdline().unwrap_or("")) != 0 { vfs_server::set_proc_nvme(drivers::nvme::proc_text); }
     // Amazon (EBS) controller holding the booted root: writable without nvme.rw=1.
     {
         let boot = crate::boot_disk();

@@ -75,7 +75,7 @@ f2fs mmap_fault_cached 335 vs 347, tmpfs 346 vs 369, stat_hot_t1 (no hook on tha
 spread (min..max 265-469) is 3-10x the effect and the untouched stat row moves as much, so the difference is
 noise and ordering of the interleaved runs. Instruction-count estimate of the off cost: 2-3 ns/page (<1%).
 
-## P1 prefarr (`mm.prefarr=1`, lane prefarr, 2026-12-13)
+## P1 prefarr (`mm.prefarr`, default 1 since lane prefarflip; `mm.prefarr=0` disables, lane prefarr, 2026-12-13)
 
 `mm/src/pageref.rs`: a dense `AtomicU32` per 4 KiB frame (`extra = references - 1`, 0 = sole owner) replaces the
 PAGE_REFS `BTreeMap` for every frame the boot map lists as RAM. Allocated at boot in 4 MiB chunks (one page of

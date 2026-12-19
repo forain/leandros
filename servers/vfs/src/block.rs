@@ -116,6 +116,8 @@ pub struct DiskOps {
     /// flush ios, flush ms, in flight, io ms, weighted ms]` of backend entry
     /// `idx` (512-byte sectors), for `/proc/diskstats`.
     pub io_stats: fn(usize) -> [u64; 11],
+    /// Writes merged into another request (diskstats write-merges column).
+    pub io_merges: fn(usize) -> u64,
     /// Changes whenever a backend entry is removed (an unplugged USB disk).
     pub removed_gen: fn() -> usize,
     /// Enable writes on whole disk `idx` (an NVMe disk) until the next boot.
@@ -2225,6 +2227,7 @@ pub fn proc_diskstats(buf: &mut [u8]) -> usize {
     for e in b.iter() {
         if !e.in_use || e.special || e.size == 0 { continue; }
         let mut st = [0u64; 11];
+        let mut wm = 0u64;
         if let Some(o) = o {
             let n = (o.disk_count)();
             for k in 0..n {
@@ -2239,13 +2242,14 @@ pub fn proc_diskstats(buf: &mut [u8]) -> usize {
                 if !mine { continue; }
                 let q = (o.io_stats)(k);
                 for j in 0..11 { st[j] += q[j]; }
+                wm += (o.io_merges)(k);
             }
         }
         let mark = w.n;
         // reads: ios merges sectors ms; writes: same; in flight, io ticks, time in queue;
         // discards: ios merges sectors ms; flushes: ios ms.
-        if write!(w, "{:4} {:7} {} {} 0 {} {} {} 0 {} {} {} {} {} 0 0 0 0 {} {}\n", e.major, e.minor,
-                  core::str::from_utf8(e.name()).unwrap_or("?"), st[0], st[1], st[4], st[2], st[3], st[5],
+        if write!(w, "{:4} {:7} {} {} 0 {} {} {} {} {} {} {} {} {} 0 0 0 0 {} {}\n", e.major, e.minor,
+                  core::str::from_utf8(e.name()).unwrap_or("?"), st[0], st[1], st[4], st[2], wm, st[3], st[5],
                   st[8], st[9], st[10], st[6], st[7]).is_err() { w.n = mark; break; }
     }
     w.n
