@@ -491,6 +491,17 @@ def main():
         for name in ("poweroff", "reboot", "halt", "systemctl"):
             bin_files.append((name, p, 0o100755))
 
+    # kmod: modprobe/rmmod/insmod/lsmod/modinfo/depmod are one multi-call binary dispatching on argv[0]
+    # (userland/kmodtools); hardlinked into /bin and, for scripts that call /usr/sbin/modprobe, /usr/sbin.
+    p = os.path.join(userland_dir, "kmod")
+    _kmod_names = ("kmod", "modprobe", "rmmod", "insmod", "lsmod", "modinfo", "depmod")
+    if os.path.exists(p):
+        for name in _kmod_names:
+            bin_files.append((name, p, 0o100755))
+        _kmod_host = p
+    else:
+        _kmod_host = None
+
     # exectest's `#!` fixtures. The modes are the test: exectest-noexec.sh must
     # have no execute bit (EACCES), everything else is 0755 so the kernel's
     # binfmt_script path accepts it; exectest-data.txt is executable but is
@@ -1894,6 +1905,10 @@ def main():
     if not os.path.exists(p):
         sys.exit(f"mkfs: {p} missing; build it (userland/shadowfix/build.sh {arch}); "
                  "an image without shadowfix locks older roots out of PAM")
+    if _kmod_host:
+        m4_share_dirs.add("/usr/sbin")
+        for _n in _kmod_names[1:]:
+            m5_exec_files.append(("/usr/sbin", _n, _kmod_host))
     m4_share_dirs.add("/usr/sbin")
     m5_exec_files.append(("/usr/sbin", "shadowfix", p))
 

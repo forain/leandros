@@ -305,3 +305,4 @@ Rules for editing:
 
 ## Dropped lanes 2026-12-14
 - `lobatch`: measured no gain (57 acq/MB before and after). `kvmmig-cfg`: debug-only, replaced by kvmmigwake 53443b9b (`kvm.debug_dump=1`). `cleanup125`: probe only; exit 125/127 churn fixed by exitrace 54588e99.
+- **kmod tools leftovers** — `userland/kmodtools` (modprobe/rmmod/insmod/lsmod/modinfo/depmod) merged without: `/etc/modprobe.d` (alias/options/blacklist/install), `modprobe -r` of unused soft deps, `/sbin/<tool>` links (only /bin and /usr/sbin; Alpine's /sbin layout unchecked), aarch64 run of the new kmodsuite steps (queue covers it).
