@@ -3313,11 +3313,13 @@ fn proc_root_on_synth(dir: &[u8]) -> bool { dir == b"/proc" && PROC_SYNTH_ON.loa
 /// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
 /// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
 #[derive(Clone, Copy)]
-enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), DropCaches, MapCount, Duid, CdevSelf }
+enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), DropCaches, MapCount, FailNth, Duid, CdevSelf }
 fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
     match path {
         b"/proc/sys/vm/drop_caches" => return Some(SysK::DropCaches),
         b"/proc/sys/vm/max_map_count" => return Some(SysK::MapCount),
+        // Test-only (mm/src/failinj.rs): exists only when booted with mm.failinj=1.
+        b"/proc/sys/vm/failnth" if mm::failinj::ENABLED.load(core::sync::atomic::Ordering::Relaxed) => return Some(SysK::FailNth),
         b"/proc/sys/kernel/pid_max" => return Some(SysK::PidMax),
         b"/proc/sys/net/ipv6/dhcp6_duid" => return Some(SysK::Duid),
         b"/proc/sys/kernel/cdev_selftest" if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) => return Some(SysK::CdevSelf),
@@ -3332,6 +3334,7 @@ pub fn proc_sys_files() -> alloc::vec::Vec<alloc::string::String> {
     let mut v = alloc::vec::Vec::new();
     v.push(alloc::string::String::from("sys/vm/drop_caches"));
     v.push(alloc::string::String::from("sys/vm/max_map_count"));
+    if mm::failinj::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/failnth")); }
     v.push(alloc::string::String::from("sys/kernel/pid_max"));
     v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
     if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) { v.push(alloc::string::String::from("sys/kernel/cdev_selftest")); }
@@ -3363,6 +3366,14 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
         SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::PidMax => { let l = oom_text(sched::pid_max() as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
+        SysK::FailNth => {
+            for (i, v) in mm::failinj::status().iter().enumerate() {
+                if i != 0 { out.push(b' '); }
+                let l = oom_text((*v).min(i32::MAX as usize) as i32, &mut d); out.extend_from_slice(&d[..l]);
+                if out.last() == Some(&b'\n') { out.pop(); }
+            }
+            out.push(b'\n');
+        }
         SysK::MapCount => { let l = oom_text(mm::vmm::max_map_count().min(i32::MAX as usize) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::CdevSelf => out.extend_from_slice(b"+<path> <minor> | -<minor>\n"),
         SysK::Duid => {
@@ -3424,6 +3435,12 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
             let v = num(trim_nl(&data[..count.min(15)]))?;
             if v > i32::MAX as u64 { return Err(-22); }
             mm::vmm::set_max_map_count(v as usize);
+            Ok(count)
+        }
+        SysK::FailNth => {
+            let n = num(trim_nl(&data[..count.min(15)]))? as usize;
+            let root = sched::with_address_space(pid, |a| a.root()).unwrap_or(0);
+            mm::failinj::arm(root, n);
             Ok(count)
         }
         SysK::PidMax => {

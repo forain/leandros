@@ -114,7 +114,8 @@ impl PageVec {
     pub fn try_resize(&mut self, n: usize) -> bool {
         if n > self.len {
             let want = (n + CHUNK - 1) / CHUNK;
-            if want > self.chunks.len() && self.chunks.try_reserve_exact(want - self.chunks.len()).is_err() { return false; }
+            if want > self.chunks.len()
+                && (crate::failinj::fail(crate::failinj::PAGEVEC) || self.chunks.try_reserve_exact(want - self.chunks.len()).is_err()) { return false; }
         }
         self.resize(n, 0);
         true
@@ -136,7 +137,7 @@ impl PageVec {
             if c.len() < need {
                 if c.capacity() < need {
                     let want = need.next_power_of_two().min(CHUNK);
-                    if c.try_reserve_exact(want - c.len()).is_err() { return false; }
+                    if crate::failinj::fail(crate::failinj::PAGEVEC) || c.try_reserve_exact(want - c.len()).is_err() { return false; }
                 }
                 c.resize(need, 0);
             }
@@ -167,7 +168,7 @@ impl PageVec {
             for (i, _) in self.present_from(at) {
                 let k = i - at;
                 if need.last().map_or(true, |&(c, _)| c != k / CHUNK) {
-                    if need.try_reserve(1).is_err() { return None; }
+                    if crate::failinj::fail(crate::failinj::PAGEVEC) || need.try_reserve(1).is_err() { return None; }
                     need.push((k / CHUNK, 0));
                 }
                 need.last_mut().unwrap().1 = k % CHUNK + 1;

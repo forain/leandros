@@ -1350,7 +1350,7 @@ impl AddressSpace {
             FaultPlan::Done(f) => f,
             FaultPlan::Read(p) => {
                 let mut bounce: Vec<u8> = Vec::new();
-                if bounce.try_reserve_exact(p.len).is_err() { return Fault::Oom; }
+                if (p.len != 0 && crate::failinj::fail(crate::failinj::BOUNCE)) || bounce.try_reserve_exact(p.len).is_err() { return Fault::Oom; }
                 bounce.resize(p.len, 0);
                 let got = if p.len == 0 { 0 } else {
                     file_read(p.cap, p.pos, bounce.as_mut_ptr(), p.len)
@@ -1487,11 +1487,11 @@ impl AddressSpace {
             if is_write && region.map_flags & MAP_SHARED != 0 && is_file_backed(region.file_cap)
                 && region.flags.contains(PageFlags::WRITABLE) && region.clean_file_page(page_idx)
             {
+                if !region.reserve_written(page_idx) { return FaultPlan::Done(Fault::Oom); }
                 if let Some(pg) = region.cache_pgoff(page_idx) {
                     if !file_mkwrite_ok(region.file_cap, pg) { return FaultPlan::Done(Fault::Bus); }
                     crate::pagecache::mark_dirty(file_key(region.file_cap), pg, lazy_phys);
                 }
-                if !region.reserve_written(page_idx) { return FaultPlan::Done(Fault::Oom); }
                 if !unsafe { map_page(page_table_root, page_va, lazy_phys, region.flags) } {
                     return FaultPlan::Done(Fault::Segv);
                 }
@@ -1621,8 +1621,9 @@ impl AddressSpace {
                         crate::pagecache::mark_dirty(key, pg0, phys);
                     }
                     if !region.install_cached(page_table_root, page_idx, phys, shared_w) {
+                        // No table slot, bitmap word or page table: out of memory.
                         crate::pageref::unref_or_free(phys, 0);
-                        return FaultPlan::Done(Fault::Segv);
+                        return FaultPlan::Done(Fault::Oom);
                     }
                     let wa = shared_w && file_wfault_around(region.file_cap);
                     let mut i = 1usize;
@@ -1916,7 +1917,7 @@ impl AddressSpace {
                     }
                     if !region.install_cached(page_table_root, idx, phys, shared_w) {
                         crate::pageref::unref_or_free(phys, 0);
-                        return if i > 0 { Fault::Handled } else { Fault::Segv };
+                        return if i > 0 { Fault::Handled } else { Fault::Oom };
                     }
                     continue;
                 }
@@ -2182,7 +2183,7 @@ impl AddressSpace {
         if need > holes {
             let grow = need - holes;
             if self.regions.len() + grow > max_map_count() { return false; }
-            if self.regions.try_reserve(grow).is_err() { return false; }
+            if crate::failinj::fail(crate::failinj::SPLIT) || self.regions.try_reserve(grow).is_err() { return false; }
         }
         // Do the splits now, while failing is still harmless: a split changes
         // no mapping, so an ENOMEM half way leaves a valid (just more
@@ -2237,7 +2238,8 @@ impl AddressSpace {
         }
         // The tail's slot must exist before anything is touched.
         if !self.regions.iter().any(|r| r.is_none()) && self.regions.len() >= self.regions.capacity() {
-            if self.regions.len() >= max_map_count() || self.regions.try_reserve(1).is_err() { return Err(()); }
+            if self.regions.len() >= max_map_count() || crate::failinj::fail(crate::failinj::SPLIT)
+                || self.regions.try_reserve(1).is_err() { return Err(()); }
         }
 
         // Convert eager → per-page lazy in place, then peel the tail pages off.
@@ -2258,7 +2260,7 @@ impl AddressSpace {
             let mut tail_w: Vec<u64> = Vec::new();
             let w_bits = r.written.len() * 64;
             if split_idx < w_bits
-                && tail_w.try_reserve_exact((w_bits - split_idx + 63) / 64).is_err() { return Err(()); }
+                && (crate::failinj::fail(crate::failinj::SPLIT) || tail_w.try_reserve_exact((w_bits - split_idx + 63) / 64).is_err()) { return Err(()); }
             for i in split_idx..w_bits {
                 if r.is_written(i) {
                     let k = i - split_idx;
@@ -3867,7 +3869,7 @@ impl VmaRegion {
         if !self.written_applies(idx) { return true; }
         let need = idx / 64 + 1;
         if self.written.len() >= need { return true; }
-        if self.written.try_reserve(need - self.written.len()).is_err() { return false; }
+        if crate::failinj::fail(crate::failinj::WRITTEN) || self.written.try_reserve(need - self.written.len()).is_err() { return false; }
         self.written.resize(need, 0);
         true
     }

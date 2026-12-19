@@ -489,6 +489,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
 /// `Vec::clone` for the written bitmap without the infallible allocation.
 fn try_clone_words(v: &Vec<u64>) -> Option<Vec<u64>> {
     let mut out = Vec::new();
+    if !v.is_empty() && crate::failinj::fail(crate::failinj::FORK) { return None; }
     out.try_reserve_exact(v.len()).ok()?;
     out.extend_from_slice(v);
     Some(out)
