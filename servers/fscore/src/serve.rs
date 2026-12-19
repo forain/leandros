@@ -291,6 +291,9 @@ pub struct Serve {
     pub fs: Arc<dyn Fs>,
     /// Points at a leaked `&'static str` cell (replaced, never freed, by a pivot_root): read lock-free on every call.
     prefix: core::sync::atomic::AtomicPtr<&'static str>,
+    /// A second prefix paths may still arrive with (null: none): the old one after [`Serve::move_prefix`] (an op routed
+    /// before the move), or the coming one while a move is under way ([`Serve::expect_prefix`]). Leaked like `prefix`.
+    alt_prefix: core::sync::atomic::AtomicPtr<&'static str>,
     pub info: FsInfo,
     /// Read-only now (starts as `info`'s RDONLY; a remount flips it, see `set_ro`).
     ro: core::sync::atomic::AtomicBool,
@@ -442,6 +445,18 @@ fn mkcx(pid: u32, c: &xattr::Cred) -> Cx {
     cx
 }
 
+/// `path` under `old` (not "/") spelled under `new`; None when it does not lie under `old`.
+fn rebase_path(path: &[u8], old: &str, new: &str) -> Option<Vec<u8>> {
+    let ob = old.as_bytes();
+    if ob == b"/" || !path.starts_with(ob) || !(path.len() == ob.len() || path[ob.len()] == b'/') { return None; }
+    let rest = &path[ob.len()..];
+    let mut p = Vec::with_capacity(new.len() + rest.len());
+    if new != "/" { p.extend_from_slice(new.as_bytes()); }
+    p.extend_from_slice(rest);
+    if p.is_empty() { p.push(b'/'); }
+    Some(p)
+}
+
 fn rel<'a>(prefix: &str, path: &'a [u8]) -> &'a [u8] {
     let pb = prefix.as_bytes();
     if path.starts_with(pb) && (path.len() == pb.len() || path.get(pb.len()) == Some(&b'/') || pb == b"/") {
@@ -495,6 +510,7 @@ impl Serve {
         let root = fs.root().0;
         Arc::new(Serve {
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
+            alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             igen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
@@ -514,6 +530,38 @@ impl Serve {
     pub fn set_ro(&self, ro: bool) { self.ro.store(ro, SeqCst); crate::vfast::bump(); self.bump_ns_gen(); self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst); }
     /// The mount prefix paths are sent with (rewritten to "/" by pivot_root of the root volume).
     #[inline] pub fn pfx(&self) -> &'static str { unsafe { *self.prefix.load(core::sync::atomic::Ordering::Acquire) } }
+    /// The volume-relative part of the host path `full`: the current prefix stripped, else the alternate one
+    /// (a path translated before a [`Serve::move_prefix`] completed names the same file).
+    #[inline] fn rl<'a>(&self, full: &'a [u8]) -> &'a [u8] {
+        let r = rel(self.pfx(), full);
+        if r.len() != full.len() { return r; }
+        let q = self.alt_prefix.load(core::sync::atomic::Ordering::Acquire);
+        if q.is_null() { return r; }
+        let q: &'static str = unsafe { *q };
+        if q == "/" { return r; }
+        rel(q, full)
+    }
+    /// A move of the volume to `new` is about to be published to the router: paths may arrive with it already.
+    pub fn expect_prefix(&self, new: &'static str) {
+        self.alt_prefix.store(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(new)), core::sync::atomic::Ordering::Release);
+    }
+    /// The volume now lives at `new` (a further mount of it took over after its own mount point was unmounted): the
+    /// old prefix stays accepted for ops in flight, and every open file's recorded path is rebased, so a descriptor
+    /// opened before the move still names (readlink, `*at` base, fchdir) the volume and not the old mount point.
+    pub fn move_prefix(&self, new: &'static str) {
+        let old = self.pfx();
+        self.alt_prefix.store(self.prefix.load(core::sync::atomic::Ordering::Acquire), core::sync::atomic::Ordering::Release);
+        self.set_prefix(new);
+        self.files.each_mut(|f| { if let Some(p) = rebase_path(&f.path, old, new) { f.path = p; } });
+    }
+    /// `path` recorded under the alternate (old) prefix, rebased to the current one (an open that raced the move).
+    fn fix_path(&self, path: &mut Vec<u8>) {
+        let q = self.alt_prefix.load(core::sync::atomic::Ordering::Acquire);
+        if q.is_null() { return; }
+        let (q, cur): (&'static str, &'static str) = (unsafe { *q }, self.pfx());
+        if rel(cur, path).len() != path.len() { return; }
+        if let Some(p) = rebase_path(path, q, cur) { *path = p; }
+    }
     /// The volume's prefix changed (pivot_root): cached entries are volume facts, but walks differ.
     pub fn set_prefix(&self, p: &'static str) { self.prefix.store(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(p)), core::sync::atomic::Ordering::Release); self.bump_ns_gen(); crate::vfast::bump(); }
     #[inline] fn epoch(&self) -> u64 {
@@ -1464,7 +1512,7 @@ impl Serve {
         if (msg.tag == VFS_STAT || msg.tag == VFS_LSTAT) && self.owner_gate.load(SeqCst) == 0 {
             let full = host.cstr(arg(msg, 0));
             let lc = LazyCred::new(host, caller);
-            if let Some(r) = self.walk_fast(host, rel(self.pfx(), full), msg.tag == VFS_STAT, &lc, None) {
+            if let Some(r) = self.walk_fast(host, self.rl(full), msg.tag == VFS_STAT, &lc, None) {
                 return match r {
                     Ok(n) => { host.write_stat(arg(msg, 1), n.ino, &n.v.attr); reply(0) }
                     Err(r) => self.wr(host, r),
@@ -1476,7 +1524,6 @@ impl Serve {
         if gate != 0 && msg.tag != VFS_CLOSE && (c.euid != ((gate >> 32) & 0x7fff_ffff) as u32 || c.egid != gate as u32) { return er(EACCES); }
         let cx = mkcx(caller, &c);
         let a = |n| arg(msg, n);
-        let prefix = self.pfx();
         if self.fs.trait_mutations() {
             if let Some(m) = self.mutate(host, msg, &c, &cx) { return m; }
         }
@@ -1505,7 +1552,7 @@ impl Serve {
             }
             VFS_STAT | VFS_LSTAT => {
                 let full = host.cstr(a(0));
-                match self.walk(host, rel(prefix, full), full, msg.tag == VFS_STAT, &c, &cx) {
+                match self.walk(host, self.rl(full), full, msg.tag == VFS_STAT, &c, &cx) {
                     Ok(n) => { host.write_stat(a(1), n.ino, &n.v.attr); reply(0) }
                     Err(r) => self.wr(host, r),
                 }
@@ -1548,7 +1595,7 @@ impl Serve {
             VFS_FSYNC => reply(0),
             VFS_READLINK => {
                 let full = host.cstr(a(0));
-                match self.walk(host, rel(prefix, full), full, false, &c, &cx) {
+                match self.walk(host, self.rl(full), full, false, &c, &cx) {
                     Ok(n) => {
                         if n.v.attr.kind() != S_IFLNK { return er(EINVAL); }
                         if n.v.attr.attributes & ATTR_GATED != 0 { if let Err(e) = self.fs.gate(Ino(n.ino), Access::Readlink, &cx) { return er(e); } }
@@ -1569,7 +1616,7 @@ impl Serve {
                 let full = host.cstr(a(0));
                 // access()/faccessat() without AT_EACCESS (arg 2 == 0) uses the REAL ids for the whole walk.
                 let (c, cx) = if a(2) != 0 { (c, cx) } else { let rc = host.real_cred(caller); let rx = mkcx(caller, &rc); (rc, rx) };
-                match self.walk(host, rel(prefix, full), full, true, &c, &cx) {
+                match self.walk(host, self.rl(full), full, true, &c, &cx) {
                     Ok(n) => {
                         let want = a(1) as u32 & 7;
                         let k = n.v.attr.kind();
@@ -1589,6 +1636,7 @@ impl Serve {
                 let (ino, mut path) = match self.files.lock(a(0)).get(a(0) as usize).and_then(|f| f.as_ref()) {
                     Some(f) => (f.ino, f.path.clone()), None => return er(EBADF),
                 };
+                self.fix_path(&mut path);
                 if let Ok(v) = self.iview(host, ino, None, None) { if v.attr.nlink == 0 && !path.ends_with(b" (deleted)") { path.extend_from_slice(b" (deleted)"); } }
                 let k = path.len().min(a(2) as usize);
                 if !host.put(a(1), &path[..k]) { return er(Errno(14)); }
@@ -1656,7 +1704,7 @@ impl Serve {
         if self.canon.load(Relaxed) { return self.open_direct_canon(host, full, flags, pid); }
         if self.tmpfile_src(full).is_some() { return None; }
         let lc = LazyCred::new(host, pid);
-        let node = match self.walk_fast(host, rel(self.pfx(), full), flags & O_NOFOLLOW == 0, &lc, None)? {
+        let node = match self.walk_fast(host, self.rl(full), flags & O_NOFOLLOW == 0, &lc, None)? {
             Ok(n) => n,
             Err(Wr::E(e)) => return Some(e.neg()),
             Err(Wr::Redirect) => return None,
@@ -1671,7 +1719,7 @@ impl Serve {
     /// nothing observable done.
     fn open_direct_canon(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<i64> {
         if !self.direct_open.load(Relaxed) || self.walk_memo_ns.load(Relaxed) == 0 || flags & O_TRUNC != 0 || self.tmpfile_src(full).is_some() { return None; }
-        let rl = rel(self.pfx(), full);
+        let rl = self.rl(full);
         let follow = flags & O_NOFOLLOW == 0;
         // A path that was never remembered for this caller (a symlink in it needs the general walk) pays no credential build.
         if !self.walk_memo.lock().iter().any(|e| e.pid == pid && e.follow == follow && e.rel == rl) { return None; }
@@ -1688,14 +1736,14 @@ impl Serve {
     pub fn stat_direct(&self, host: &dyn Host, full: &[u8], follow: bool, caller: u32, out: u64) -> Option<i64> {
         if self.owner_gate.load(SeqCst) != 0 { return None; }
         let lc = LazyCred::new(host, caller);
-        match self.walk_fast(host, rel(self.pfx(), full), follow, &lc, None)? {
+        match self.walk_fast(host, self.rl(full), follow, &lc, None)? {
             Ok(n) => { host.write_stat(out, n.ino, &n.v.attr); Some(0) }
             Err(Wr::E(e)) => Some(e.neg()),
             Err(Wr::Redirect) => None,
         }
     }
-    /// `rel(self.pfx(), full)`: the volume-relative part of the mount-prefixed host path `full`.
-    pub fn rel_of<'a>(&self, full: &'a [u8]) -> &'a [u8] { rel(self.pfx(), full) }
+    /// `self.rl(full)`: the volume-relative part of the mount-prefixed host path `full`.
+    pub fn rel_of<'a>(&self, full: &'a [u8]) -> &'a [u8] { self.rl(full) }
     /// What `stat_direct` answers from the per-CPU path cache alone (`vfast` hit): the cached node into `out`, a cached
     /// negative as `-ENOENT`, `None` on a miss or any condition `walk_fast` would not answer from the cache.
     pub fn stat_peek(&self, host: &dyn Host, rel: &[u8], out: u64) -> Option<i64> {
@@ -1744,15 +1792,15 @@ impl Serve {
         let want_canon = self.canon.load(core::sync::atomic::Ordering::Relaxed);
        
        
-        let walked = if want_canon { self.walk_inner(host, rel(self.pfx(), full), full, follow, c, cx, None, Some(&mut canon_path)) }
-                     else { self.walk(host, rel(self.pfx(), full), full, follow, c, cx) };
+        let walked = if want_canon { self.walk_inner(host, self.rl(full), full, follow, c, cx, None, Some(&mut canon_path)) }
+                     else { self.walk(host, self.rl(full), full, follow, c, cx) };
        
         let node = match walked {
             Ok(n) => n,
             Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 => {
                 // O_CREAT through a dangling symlink creates its target.
                 if follow && budget > 0 {
-                    if let Ok(l) = self.walk(host, rel(self.pfx(), full), full, false, c, cx) {
+                    if let Ok(l) = self.walk(host, self.rl(full), full, false, c, cx) {
                         if l.v.attr.kind() == S_IFLNK {
                             let mut t = Vec::new();
                             if let Err(e) = self.fs.readlink(Ino(l.ino), &mut t) { return er(e); }
@@ -1773,7 +1821,7 @@ impl Serve {
                 if ro {
                     let t: &[u8] = { let mut t = full; while t.len() > 1 && t.last() == Some(&b'/') { t = &t[..t.len() - 1]; } t };
                     let parent = match t.iter().rposition(|&x| x == b'/') { Some(0) | None => &t[..t.len().min(1)], Some(i) => &t[..i] };
-                    return match self.walk(host, rel(self.pfx(), parent), parent, true, c, cx) {
+                    return match self.walk(host, self.rl(parent), parent, true, c, cx) {
                         Ok(_) => er(EROFS),
                         Err(r) => self.wr(host, r),
                     };
@@ -1798,8 +1846,8 @@ impl Serve {
         let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
         let cred = lc.cred();
         let mut fresh: Vec<u8> = Vec::new();
-        let walked = if want_canon { self.walk_inner(host, rel(self.pfx(), full), full, follow, cred, lc.cx(), None, Some(&mut fresh)) }
-                     else { self.walk(host, rel(self.pfx(), full), full, follow, cred, lc.cx()) };
+        let walked = if want_canon { self.walk_inner(host, self.rl(full), full, follow, cred, lc.cx(), None, Some(&mut fresh)) }
+                     else { self.walk(host, self.rl(full), full, follow, cred, lc.cx()) };
         match walked {
             Ok(n) => reply(self.open_finish_v(host, n, full, flags, lc, want_canon, &fresh)),
             // The name vanished with the old inode: an O_CREAT open creates it (Linux does).
@@ -1952,7 +2000,7 @@ impl Serve {
             match self.iview(host, ino, None, None) { Ok(v) => Node { ino, v }, Err(e) => return er(e) }
         } else {
             let full = host.cstr(a(0));
-            match self.walk(host, rel(self.pfx(), full), full, follow, c, cx) { Ok(n) => n, Err(r) => return self.wr(host, r) }
+            match self.walk(host, self.rl(full), full, follow, c, cx) { Ok(n) => n, Err(r) => return self.wr(host, r) }
         };
         let meta = xattr::FileMeta { mode: node.v.attr.mode as u16, uid: node.v.attr.uid, gid: node.v.attr.gid };
         match msg.tag {

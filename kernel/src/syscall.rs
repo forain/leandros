@@ -10760,6 +10760,15 @@ fn do_mount(
         if vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
         let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
         let mounts = vfs::list_mounts();
+        // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance.
+        if !mounts.iter().any(|e| e.in_use && e.prefix == t) {
+            let inst = vfs::alias::f2fs_source_at(target_path.ns_bytes())
+                .and_then(|src| mounts.iter().find(|e| e.in_use && e.prefix.as_bytes() == &src[..]).copied());
+            if let Some(e) = inst {
+                vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags));
+                return if f2fs_server::remount_by_port(e.port, flags & MS_RDONLY != 0) { 0 } else { -22 };
+            }
+        }
         let entry = match mounts.iter().find(|e| e.in_use && e.prefix == t) {
             Some(e) => *e,
             // An alias mount (proc/devtmpfs/sysfs/bind) has no flags to
@@ -11397,11 +11406,21 @@ pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
-    if let Some(_port) = f2fs_server::mount_with_opts(dev_idx, mount_point, 0, read_only, core::str::from_utf8(&f2fs_data).unwrap_or("")) {
-        vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0);
-        0
-    } else {
-        -1
+    // One volume, one instance (Linux get_tree_bdev reuses the superblock): a second mount of a mounted device with the
+    // same read-only state shows the same instance at the new mount point; the opposite state is EBUSY. The decision
+    // and the attachment are made under the f2fs mount-table lock.
+    let data = core::str::from_utf8(&f2fs_data).unwrap_or("");
+    if f2fs_server::dev_mounted(dev_idx) {
+        match kpath_is_dir(c.target) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
+    }
+    match f2fs_server::mount_shared(dev_idx, mount_point, c.target.ns_bytes(), read_only, c.flags & MS_NOSUID_BIT != 0, data) {
+        f2fs_server::MountRes::New(_) => {
+            vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0);
+            0
+        }
+        f2fs_server::MountRes::Attached => 0,
+        f2fs_server::MountRes::Busy => -16, // EBUSY
+        f2fs_server::MountRes::Failed(e) => e,
     }
 }
 
@@ -12157,6 +12176,13 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
             if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) { return -16; }
         }
     }
+    // A further mount of an f2fs volume (lane f2fsdblmnt2) is busy, like the volume's first mount, while a task's
+    // cwd or root lies below it: cwds are paths, and one left below a vanished mount point names another directory.
+    if umount_flags & 3 == 0 && vfs::alias::f2fs_source_at(target_path.ns_bytes()).is_some() {
+        let t = target_path.ns_bytes();
+        let t = if t.len() > 1 && t.ends_with(b"/") { &t[..t.len() - 1] } else { t };
+        if sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns) { return -16; }
+    }
     // An alias mount (a chroot's /proc, a bind mount) is named by where the
     // caller sees it, i.e. its namespace path.
     if vfs::alias::remove(target_path.ns_bytes()) { return 0; }
@@ -12194,11 +12220,47 @@ pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize
     Some(r)
 }
 
-pub(crate) fn umount_f2fs(target_str: &str, _umount_flags: usize) -> Option<isize> {
-    if f2fs_server::unmount(target_str) {
-        if target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
-        Some(0)
-    } else { None }
+/// umount of an f2fs volume. Without MNT_FORCE / MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
+/// inside, or an overlay stacked on it is EBUSY (what xfs/serve do). Every dirty page, mapped ones included, is written
+/// back BEFORE the mount lock is taken (writepages takes it); the TOCTOU between check and teardown is accepted.
+pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize> {
+    let port = f2fs_server::port_of_prefix(target_str)?;
+    let (force, detach) = (umount_flags & 1 != 0, umount_flags & 2 != 0);
+    let plain = !force && !detach;
+    // Another mount of the volume (a second mount of the device, lane f2fsdblmnt2) keeps it: this mount point only
+    // goes away, and only a task whose cwd/root lies below THIS mount point makes that busy (open files are the volume's).
+    if f2fs_server::has_other_mounts(target_str) {
+        if plain {
+            let t = target_str.trim_end_matches('/');
+            let mns = sched::current_mntns();
+            if sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns) { return Some(-16); }
+        }
+        if let Some(r) = f2fs_server::leave_shared(target_str) {
+            if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
+            return Some(r);
+        }
+    }
+    let busy = || {
+        drain_map_holds();
+        let t = target_str.trim_end_matches('/'); // "/" -> "": every cwd/root is below it
+        let mns = sched::current_mntns();
+        fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port) || fscore::stack::pinned(port)
+            || sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns)
+    };
+    if plain && busy() { return Some(-16); }
+    let range = fscore::fast::key_range_of_port(port);
+    f2fs_server::flush_all(port);
+    // A holder that appeared during the (sleeping) flush: still EBUSY, nothing torn down.
+    if plain && busy() { return Some(-16); }
+    match f2fs_server::unmount_ex(target_str) {
+        Some(0) => {
+            // The old superblock's cached pages are dead; drop_file detaches frames a mapping still holds.
+            if let Some((lo, hi)) = range { mm::pagecache::drop_range(lo, hi); }
+            if target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
+            Some(0)
+        }
+        r => r,
+    }
 }
 
 pub(crate) fn remount_tmpfs(prefix: &str, _port: u32, ro: bool, flags: Option<usize>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {

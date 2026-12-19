@@ -3411,6 +3411,17 @@ pub fn any_cwd_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
     r
 }
 
+/// True when any task of mount namespace `mntns` is chrooted to `prefix` or below it (umount busy check; a chroot
+/// whose root lies inside the mount keeps it alive like a cwd does).
+pub fn any_root_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
+    let rq = RUN_QUEUE.lock();
+    let r = rq.iter_tasks().any(|t| t.mntns.id() == mntns && match &t.root {
+        Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
+        None => false,
+    });
+    r
+}
+
 /// The calling task's `(root, cwd, mntns)` under ONE run-queue lock: a path
 /// operation in a mount namespace needs all three consistently, and every
 /// extra RUN_QUEUE acquisition costs on the path-lookup hot path.
