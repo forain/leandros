@@ -441,8 +441,11 @@ fn check_dinode(raw: &[u8], ino: u64) -> Result<()> {
 
 /// `check_dinode` for an inode that comes from its cluster (device or buffer, not the in-core copy): its checksum must
 /// hold. The in-core copy's is recomputed when it goes home, so damage taken in here would be written back as valid.
-fn check_dinode_home(raw: &[u8], ino: u64) -> Result<()> {
+fn check_dinode_home(raw: &[u8], ino: u64, uuid: &[u8; 16]) -> Result<()> {
     check_dinode(raw, ino)?;
+    if raw.get(160..176) != Some(&uuid[..]) {
+        return Err(LogError::Corrupt("inode: not of this filesystem (uuid)"));
+    }
     if !xfs_core::crc::verify_cksum(raw, DINODE_CRC_OFF) {
         return Err(LogError::Corrupt("inode: bad checksum"));
     }
@@ -945,8 +948,10 @@ impl<D: LogDev> XLog<D> {
         self.buf_load_ex(daddr, len_bb, tag, sweep, true)
     }
 
-    /// `buf_load_opt`; `verify` false for a block this transaction creates or frees (its contents on
-    /// the device are dead, so they are neither read for meaning nor checked).
+    /// `buf_load_opt`; `verify` false for a block this transaction creates or frees: its contents on
+    /// the device are dead, so what does not verify is no error, but it enters the cache as zeros
+    /// (an entry can outlive a transaction that gave up; nothing unverified is ever cached, and
+    /// zeros neither parse nor go home).
     fn buf_load_ex(&mut self, daddr: u64, len_bb: u32, tag: u16, sweep: bool, verify: bool) -> Result<&mut Buf> {
         self.check()?;
         self.buf_evict(daddr, len_bb)?;
@@ -962,8 +967,10 @@ impl<D: LogDev> XLog<D> {
             d.resize(len_bb as usize * BB, 0);
             // a failed read changed nothing: the transaction gives up (a dirty one shuts down)
             self.dev.read(daddr, &mut d)?;
-            if verify {
-                self.verify_read(daddr, tag, &d)?;
+            match self.verify_read(daddr, tag, &d) {
+                Err(e) if verify => return Err(e),
+                Err(_) => d.fill(0),
+                Ok(()) => {}
             }
             let flags = tag << BLF_TYPE_SHIFT;
             let words = (len_bb as usize * BB / BLF_CHUNK + 31) / 32;
@@ -1098,6 +1105,16 @@ impl<D: LogDev> XLog<D> {
     /// Read `buf` at `daddr` as the buffer cache sees it (uncommitted and unpushed changes
     /// included), falling back to the device for blocks not cached.
     pub fn read_cached(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
+        // one live buffer covers the range (the usual hit): the device is not asked
+        if let Some((d, b)) = self.bufs.range(..=daddr).next_back() {
+            let o = (daddr - *d) as usize * BB;
+            if !b.cancelled && o < b.data.len() {
+                if let Some(s) = b.data.get(o..o + buf.len()) {
+                    buf.copy_from_slice(s);
+                    return Ok(());
+                }
+            }
+        }
         self.dev.read(daddr, buf)?;
         // what the device holds is verified; a block the cache covers was verified when it was
         // read (or made in core, its CRC not yet stamped)
@@ -1169,7 +1186,7 @@ impl<D: LogDev> XLog<D> {
                 v.extend_from_slice(src);
                 v
             };
-            check_dinode_home(&raw, ino)?;
+            check_dinode_home(&raw, ino, &self.sb.block_uuid())?;
             self.sweep_cache();
             self.inodes.insert(ino, raw);
         }
@@ -1195,7 +1212,7 @@ impl<D: LogDev> XLog<D> {
         self.read_cached(daddr, &mut b)?;
         let isz = self.sb.inodesize as usize;
         let v = try_bytes(b.get(off as usize..off as usize + isz).ok_or(LogError::Corrupt("inode: outside its cluster"))?)?;
-        check_dinode_home(&v, ino)?;
+        check_dinode_home(&v, ino, &self.sb.block_uuid())?;
         Ok(v)
     }
 
@@ -1289,6 +1306,7 @@ impl<D: LogDev> XLog<D> {
     /// buffer item (recovery copies only the pointer fields out of those).
     pub fn log_inode_unlinked(&mut self, tp: &mut Txn, ino: u64, val: u32) -> Result<()> {
         let (daddr, len, off) = self.inode_cluster(ino);
+        let isz = self.sb.inodesize as usize;
         self.inode_mut(tp, ino)?[96..100].copy_from_slice(&val.to_be_bytes());
         self.log_inode(tp, ino)?;
         if self.ino_break == 3 {
@@ -1296,6 +1314,11 @@ impl<D: LogDev> XLog<D> {
         }
         let b = self.buf_get(tp, daddr, len, BLFT_DINO)?;
         b.get_mut(off as usize + 96..off as usize + 100).ok_or(LogError::Corrupt("inode: outside its cluster"))?.copy_from_slice(&val.to_be_bytes());
+        // the buffer can go home before the inode does (the inode changed again meanwhile): the
+        // inode inside it must verify on its own, as Linux leaves it
+        if let Some(i) = b.get_mut(off as usize..off as usize + isz) {
+            update_cksum(i, DINODE_CRC_OFF);
+        }
         self.bufs.get_mut(&daddr).ok_or(LogError::Corrupt("buffer cache"))?.flags |= BLF_INODE_BUF;
         self.log_buf(tp, daddr, off as usize + 96, 4)
     }
@@ -1307,8 +1330,11 @@ impl<D: LogDev> XLog<D> {
             return Ok(be32(ip, 96));
         }
         let (daddr, len, off) = self.inode_cluster(ino);
+        let (isz, uuid) = (self.sb.inodesize as usize, self.sb.block_uuid());
         let b = self.buf_load(daddr, len, BLFT_DINO)?;
-        b.data.get(off as usize + 96..off as usize + 100).map(|s| be32(s, 0)).ok_or(LogError::Corrupt("inode: outside its cluster"))
+        let ip = b.data.get(off as usize..off as usize + isz).ok_or(LogError::Corrupt("inode: outside its cluster"))?;
+        check_dinode_home(ip, ino, &uuid)?;
+        Ok(be32(ip, 96))
     }
 
     /// Drop the in-core state of an inode whose chunk `tp` frees: no log item for it any more.
@@ -1877,10 +1903,11 @@ impl<D: LogDev> XLog<D> {
             return Ok(());
         }
         if tag == BLFT_DINO {
+            // as Linux's cluster verifier: every slot is a v3 inode. The checksum is per inode and
+            // checked where an inode is taken out (`check_dinode_home`): one damaged inode must not
+            // take its neighbours down, and a cluster goes home with the bytes it was read with.
             let isz = self.sb.inodesize as usize;
-            let ok = isz != 0
-                && d.len() % isz == 0
-                && d.chunks(isz).all(|i| be16(i, 0) == DINODE_MAGIC && i[4] == 3 && xfs_core::crc::verify_cksum(i, DINODE_CRC_OFF));
+            let ok = isz != 0 && d.len() % isz == 0 && d.chunks(isz).all(|i| be16(i, 0) == DINODE_MAGIC && i[4] == 3);
             return if ok { Ok(()) } else { Err(LogError::Corrupt("inode cluster failed verification on read")) };
         }
         let typed = matches!(
@@ -1889,7 +1916,8 @@ impl<D: LogDev> XLog<D> {
                 | BLFT_ATTR_LEAF | BLFT_ATTR_RMT | BLFT_SYMLINK
         );
         if !typed {
-            return Ok(());
+            // no verifier, no read
+            return Err(LogError::Corrupt("read of a buffer of unknown type"));
         }
         if tag == BLFT_SB {
             return if be32(d, 0) == SB_MAGIC && self.crc_ok_strict(d) { Ok(()) } else { Err(LogError::Corrupt("superblock failed verification on read")) };
@@ -1910,9 +1938,19 @@ impl<D: LogDev> XLog<D> {
         };
         // (own block address offset, uuid offset)
         let (bo, uo) = match be32(d, 0) {
-            AGF_MAGIC => (None, Some(64)),
-            AGI_MAGIC => (None, Some(296)),
-            AGFL_MAGIC => (None, Some(8)),
+            m @ (AGF_MAGIC | AGI_MAGIC | AGFL_MAGIC) => {
+                // an AG header names its AG, not its address
+                let (seq, sec, uo) = match m {
+                    AGF_MAGIC => (8, 1, 64),
+                    AGI_MAGIC => (8, 2, 296),
+                    _ => (4, 3, 8),
+                };
+                let ag = be32(d, seq);
+                if ag >= self.sb.agcount || self.sb.agb_daddr(ag, 0) + sec != daddr {
+                    return Err(bad());
+                }
+                (None, Some(uo))
+            }
             SB_MAGIC => (None, None),
             MAGIC_BNOBT | MAGIC_CNTBT | MAGIC_INOBT | MAGIC_FINOBT | MAGIC_RMAPBT | MAGIC_REFCBT => (Some(H_BLKNO), Some(32)),
             MAGIC_BMBT => (Some(24), Some(40)),
@@ -1931,6 +1969,14 @@ impl<D: LogDev> XLog<D> {
         if let Some(o) = uo {
             if d.len() < o + 16 || d[o..o + 16] != self.sb.block_uuid()[..] {
                 return Err(bad());
+            }
+        }
+        // A block stamped ahead of the log would win every comparison at
+        // recovery, and the changes logged now would be dropped (Linux refuses it too). All ones: written outside the log.
+        if let Some(o) = lsn_off(d).filter(|_| be32(d, 0) != SB_MAGIC) {
+            let l = be64(d, o);
+            if l != u64::MAX && l > (Pos { cycle: self.cycle, blk: self.blk }).lsn() {
+                return Err(LogError::Corrupt("block is stamped ahead of the log"));
             }
         }
         Ok(())

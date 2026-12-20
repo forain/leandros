@@ -9,6 +9,9 @@
 //! operation that reads the damaged block fails with EUCLEAN and writes nothing; no operation writes the damaged
 //! block back with a valid checksum; each block type is caught at least once. The negative control switches the
 //! read verification off (`WR_BREAK_NOREADVERIFY`, the old behaviour): the same run must be caught.
+//!
+//! The second campaign damages blocks in the ways a checksum does not show (the block is stamped valid again): an LSN
+//! ahead of the log, another filesystem's uuid, another block's address, another owner, another level, another AG.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -42,6 +45,74 @@ struct Target {
     bb: u32,
     /// byte to flip, relative to the start of the block
     pos: usize,
+    dam: Dam,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Dam {
+    /// one byte flipped, the checksum left alone
+    Flip,
+    /// these: one header field wrong, the checksum right
+    Lsn,
+    Uuid,
+    Addr,
+    Owner,
+    Level,
+    Seq,
+}
+const FIELDS: [Dam; 6] = [Dam::Lsn, Dam::Uuid, Dam::Addr, Dam::Owner, Dam::Level, Dam::Seq];
+
+/// (offset, length) of the header field `dam` is about in a block of `kind`; None: the type has no such field.
+fn field(kind: &str, dam: Dam) -> Option<(usize, usize)> {
+    // lsn, uuid, address, owner
+    let h: [usize; 4] = match kind {
+        "agf" => [208, 64, 0, 0],
+        "agi" => [320, 296, 0, 0],
+        "agfl" => [24, 8, 0, 0],
+        "bnobt" | "cntbt" | "inobt" | "finobt" | "rmapbt" => [24, 32, 16, 48],
+        "bmbt" => [32, 40, 24, 56],
+        "dirblock" | "dirdata" | "dirfree" => [16, 24, 8, 40],
+        "dirleaf1" | "dirleafn" | "danode" | "attrleaf" => [24, 32, 16, 48],
+        "attrrmt" | "symlink" => [48, 16, 40, 32],
+        "inode" => [0, 160, 0, 152],
+        _ => return None,
+    };
+    let short = matches!(kind, "bnobt" | "cntbt" | "inobt" | "finobt" | "rmapbt");
+    let r = match dam {
+        Dam::Flip => return None,
+        Dam::Lsn => (h[0], 8),
+        Dam::Uuid => (h[1], 16),
+        Dam::Addr => (h[2], 8),
+        Dam::Owner => (h[3], if short { 4 } else { 8 }),
+        Dam::Level if short || kind == "bmbt" => (4, 2),
+        Dam::Seq if kind == "agf" || kind == "agi" => (8, 4),
+        Dam::Seq if kind == "agfl" => (4, 4),
+        _ => (0, 0),
+    };
+    (r.0 != 0).then_some(r)
+}
+
+fn damage(t: &Target, blk: &mut [u8], isz: usize) {
+    if t.kind == "none" {
+        return;
+    }
+    let Some((o, n)) = field(t.kind, t.dam) else {
+        blk[t.pos] ^= 0xff;
+        return;
+    };
+    let base = if t.kind == "inode" { t.pos - t.pos % isz } else { 0 };
+    let f = &mut blk[base + o..base + o + n];
+    match t.dam {
+        // cycle + 1000: ahead of any log of these images
+        Dam::Lsn => f[2] = f[2].wrapping_add(4),
+        _ => f[n - 1] ^= 1,
+    }
+    if t.kind == "inode" {
+        xfs_core::crc::update_cksum(&mut blk[base..base + isz], xfs_core::inode::DINODE_CRC_OFF);
+    } else {
+        let c = replay::crc_off(blk).unwrap();
+        xfs_core::crc::update_cksum(blk, c);
+    }
 }
 
 struct Info {
@@ -103,7 +174,7 @@ fn targets(f: &File, xl: &XLog<SimDev>, infos: &[Info], per: usize) -> Vec<Targe
     let bs = sb.blocksize as u64;
     let bb = (bs / 512) as u32;
     let mut found: BTreeMap<&'static str, Vec<Target>> = BTreeMap::new();
-    let mut add = |kind: &'static str, daddr: u64, bbs: u32, pos: usize| found.entry(kind).or_default().push(Target { kind, daddr, bb: bbs, pos });
+    let mut add = |kind: &'static str, daddr: u64, bbs: u32, pos: usize| found.entry(kind).or_default().push(Target { kind, daddr, bb: bbs, pos, dam: Dam::Flip });
     for ag in 0..sb.agcount {
         let base = sb.agb_daddr(ag, 0);
         add("agf", base + 1, 1, 150);
@@ -130,6 +201,7 @@ fn targets(f: &File, xl: &XLog<SimDev>, infos: &[Info], per: usize) -> Vec<Targe
                     MAGIC_CNTBT => add("cntbt", bd, bb, last),
                     MAGIC_INOBT => add("inobt", bd, bb, last),
                     MAGIC_FINOBT => add("finobt", bd, bb, last),
+                    MAGIC_RMAPBT => add("rmapbt", bd, bb, last),
                     MAGIC_BMBT => add("bmbt", bd, bb, last),
                     DIR3_BLOCK_MAGIC => add("dirblock", bd, bb, last - 8),
                     DIR3_DATA_MAGIC => add("dirdata", bd, bb, last),
@@ -151,7 +223,13 @@ fn targets(f: &File, xl: &XLog<SimDev>, infos: &[Info], per: usize) -> Vec<Targe
         let _ = step;
     }
     let mut out = Vec::new();
-    for (_, v) in found {
+    for (k, mut v) in found {
+        if k.ends_with("bt") {
+            // the top of a tree first: every operation on the tree reads it
+            let lvl = |t: &Target| be16(&read_sec(f, t.daddr, 1), 4);
+            let root = v.iter().position(|t| lvl(t) == v.iter().map(|t| lvl(t)).max().unwrap()).unwrap();
+            v.swap(0, root);
+        }
         let len = v.len();
         let k = per.min(len);
         for i in 0..k {
@@ -163,7 +241,7 @@ fn targets(f: &File, xl: &XLog<SimDev>, infos: &[Info], per: usize) -> Vec<Targe
     for i in infos {
         let (daddr, len, off) = xl.inode_cluster(i.ino);
         if seen.insert((i.kind, daddr)) && seen.iter().filter(|(k, _)| *k == i.kind).count() <= per {
-            out.push(Target { kind: "inode", daddr, bb: len, pos: off as usize + 130 });
+            out.push(Target { kind: "inode", daddr, bb: len, pos: off as usize + 130, dam: Dam::Flip });
         }
     }
     out
@@ -175,6 +253,8 @@ struct Report {
     /// block types for which at least one run failed with EUCLEAN
     caught: BTreeSet<&'static str>,
     present: BTreeSet<&'static str>,
+    caught_dam: BTreeSet<(&'static str, Dam)>,
+    present_dam: BTreeSet<(&'static str, Dam)>,
     ops: usize,
 }
 
@@ -284,10 +364,13 @@ fn workload(xl: &mut XLog<SimDev>, infos: &[Info], tag: &str, rep: &mut Report, 
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         let en = errno(&e);
-                        if en == 117 {
+                        // damage met after the intents of a chain are committed shuts the log down: EIO
+                        if en == 117 || en == 5 && xl.is_shutdown() {
                             *hit = true;
                             let _ = settle(xl);
-                            if xl.dev.nwrites != w0 {
+                            // after a shutdown the earlier transactions of a chain may have gone home: `run` then
+                            // checks the damaged block itself
+                            if xl.dev.nwrites != w0 && !xl.is_shutdown() {
                                 rep.violations.push(format!("{tag}: {name} of inode {ino} failed EUCLEAN but wrote {} sectors", xl.dev.nwrites - w0));
                             }
                             if xl.is_shutdown() {
@@ -312,38 +395,48 @@ fn run(path: &str, brk: u32, t: &Target, infos: &[Info], rep: &mut Report) {
     let f = File::open(path).unwrap();
     let mut blk = read_sec(&f, t.daddr, t.bb);
     let before = blk.clone();
-    if t.kind != "none" {
-        blk[t.pos] ^= 0xff;
-    }
+    let isz = open_sb(&f).inodesize as usize;
+    damage(t, &mut blk, isz);
     let pre: Vec<(u64, [u8; 512])> = blk.chunks(512).enumerate().map(|(i, c)| (t.daddr + i as u64, <[u8; 512]>::try_from(c).unwrap())).collect();
     let mut xl = open(f, brk, &pre);
     rep.present.insert(t.kind);
-    let tag = format!("{} @{} +{}", t.kind, t.daddr, t.pos);
+    let tag = format!("{} @{} +{} {:?}", t.kind, t.daddr, t.pos, t.dam);
     let mut hit = false;
     workload(&mut xl, infos, &tag, rep, &mut hit);
     if hit {
         rep.caught.insert(t.kind);
+        rep.caught_dam.insert((t.kind, t.dam));
     }
-    if xl.is_shutdown() {
-        return;
-    }
-    if let Err(e) = settle(&mut xl) {
-        rep.violations.push(format!("{tag}: final settle: {e:?}"));
-        return;
-    }
-    let w0 = xl.dev.nwrites;
-    match xl.unmount() {
-        Ok(()) => {}
-        Err(e) if errno(&e) == 117 && xl.dev.nwrites == w0 => {}
-        Err(e) => {
-            rep.violations.push(format!("{tag}: unmount: {e:?}"));
+    rep.present_dam.insert((t.kind, t.dam));
+    if !xl.is_shutdown() {
+        if let Err(e) = settle(&mut xl) {
+            rep.violations.push(format!("{tag}: final settle: {e:?}"));
             return;
+        }
+        let w0 = xl.dev.nwrites;
+        match xl.unmount() {
+            Ok(()) => {}
+            Err(e) if errno(&e) == 117 && xl.dev.nwrites == w0 => {}
+            Err(e) => {
+                rep.violations.push(format!("{tag}: unmount: {e:?}"));
+                return;
+            }
         }
     }
     // the damaged byte still in the block, and the block written with a valid checksum = damage taken in
     let mut after = vec![0u8; blk.len()];
     xl.dev.read(t.daddr, &mut after).unwrap();
     let written = t.kind != "none" && pre.iter().any(|(d, s)| xl.dev.ov.get(d).map_or(false, |n| n != s));
+    if t.dam != Dam::Flip {
+        // the checksum was right all along: taken in = the block (the inode) was changed and written under its wrong header
+        let r = if t.kind == "inode" { t.pos - t.pos % isz..t.pos - t.pos % isz + isz } else { 0..blk.len() };
+        let (o, n) = field(t.kind, t.dam).unwrap();
+        let h = r.start + o..r.start + o + n;
+        if after[h.clone()] == blk[h] && after[r.clone()] != blk[r] {
+            rep.violations.push(format!("{tag}: the misplaced block was changed and written back"));
+        }
+        return;
+    }
     if written && after[t.pos] == blk[t.pos] && before[t.pos] != after[t.pos] {
         let ok = if t.kind == "inode" {
             let isz = xl.sb.inodesize as usize;
@@ -358,7 +451,7 @@ fn run(path: &str, brk: u32, t: &Target, infos: &[Info], rep: &mut Report) {
     }
 }
 
-fn campaign(brk: u32, per: usize) -> Option<Report> {
+fn campaign(brk: u32, per: usize, dams: &[Dam]) -> Option<Report> {
     let mut rep = Report::default();
     for path in img()? {
         let f = File::open(&path).unwrap();
@@ -367,11 +460,15 @@ fn campaign(brk: u32, per: usize) -> Option<Report> {
         assert!(infos.len() > 10, "image holds too few inodes");
         // the undamaged image: the workload must be clean
         let mut ctl = Report::default();
-        run(&path, brk, &Target { kind: "none", daddr: 0, bb: 1, pos: 400 }, &infos, &mut ctl);
+        run(&path, brk, &Target { kind: "none", daddr: 0, bb: 1, pos: 400, dam: Dam::Flip }, &infos, &mut ctl);
         assert!(ctl.violations.is_empty(), "control run: {:?}", ctl.violations);
         let ts = targets(&f, &xl, &infos, per);
         for t in &ts {
-            run(&path, brk, t, &infos, &mut rep);
+            for &dam in dams {
+                if dam == Dam::Flip || field(t.kind, dam).is_some() {
+                    run(&path, brk, &Target { dam, ..t.clone() }, &infos, &mut rep);
+                }
+            }
         }
         eprintln!("{path}: targets {}", ts.len());
     }
@@ -381,9 +478,10 @@ fn campaign(brk: u32, per: usize) -> Option<Report> {
 
 #[test]
 fn damaged_blocks_are_refused_not_written_back() {
-    let Some(rep) = campaign(0, 3) else { return };
+    let Some(rep) = campaign(0, 3, &[Dam::Flip]) else { return };
     assert!(rep.violations.is_empty(), "{} violations: {:#?}", rep.violations.len(), &rep.violations[..rep.violations.len().min(20)]);
-    for k in &rep.present {
+    // a remote symlink target is never read by the writer (readlink is the reader's, its blocks are only freed here)
+    for k in rep.present.iter().filter(|k| **k != "symlink") {
         assert!(rep.caught.contains(k), "no operation read a damaged {k} block (present: {:?}, caught: {:?})", rep.present, rep.caught);
     }
     for must in ["agf", "agi", "agfl", "inode", "bnobt", "cntbt", "inobt", "dirdata", "attrleaf"] {
@@ -394,11 +492,132 @@ fn damaged_blocks_are_refused_not_written_back() {
 /// The old behaviour (reads unverified) is caught: damage written back valid, or a block type no operation refuses.
 #[test]
 fn old_behaviour_is_caught() {
-    let Some(rep) = campaign(WR_BREAK_NOREADVERIFY, 3) else { return };
+    let Some(rep) = campaign(WR_BREAK_NOREADVERIFY, 3, &[Dam::Flip]) else { return };
     let missed: Vec<_> = rep.present.iter().filter(|k| !rep.caught.contains(*k)).collect();
     eprintln!("old behaviour: {} violations, block types never refused: {:?}", rep.violations.len(), missed);
     let laundered = rep.violations.iter().filter(|v| v.contains("valid checksum")).count();
     eprintln!("old behaviour: {laundered} blocks written back with a valid checksum");
     assert!(laundered > 0, "laundering not detected with the verification off");
     assert!(!missed.is_empty());
+}
+
+/// A block whose checksum is right but whose header says it is not this block of this filesystem, or that carries an LSN
+/// the log has not reached: refused as well.
+#[test]
+fn misplaced_blocks_with_a_valid_checksum_are_refused() {
+    let Some(rep) = campaign(0, 1, &FIELDS) else { return };
+    assert!(rep.violations.is_empty(), "{} violations: {:#?}", rep.violations.len(), &rep.violations[..rep.violations.len().min(20)]);
+    let missed: Vec<_> = rep.present_dam.difference(&rep.caught_dam).filter(|(k, _)| *k != "symlink").collect();
+    assert!(missed.is_empty(), "never refused: {missed:?}");
+}
+
+/// The image whose name contains `part`.
+fn pick(part: &str) -> Option<String> {
+    let v = img()?;
+    let p = v.into_iter().find(|p| p.contains(part));
+    if p.is_none() {
+        eprintln!("SKIP: no {part} image in XFS_SAFE_IMG");
+    }
+    p
+}
+
+fn cluster_on_device(xl: &XLog<SimDev>, ino: u64) -> Vec<u8> {
+    let (d, len, _) = xl.inode_cluster(ino);
+    let mut b = vec![0u8; len as usize * 512];
+    xl.dev.read(d, &mut b).unwrap();
+    b
+}
+
+/// The high half of the uid of a cluster's first inode sits where a directory leaf block keeps its magic: the cluster is
+/// not such a block, neither when it is read nor when it goes home with a changed unlinked pointer (an LSN and a block
+/// checksum written into it overwrite the inode's gid, size and times).
+#[test]
+fn an_inode_cluster_is_never_taken_for_a_directory_block() {
+    let Some(p) = pick("safe2") else { return };
+    let mut xl = open(File::open(&p).unwrap(), 0, &[]);
+    let dir = dir_lookup(&xl, xl.sb.rootino, b"u").unwrap().unwrap().ino;
+    let d = Dir::load(&xl, dir).unwrap();
+    let isz = xl.sb.inodesize as u64;
+    let mut n = 0;
+    for e in d.list().into_iter().filter(|e| e.name.starts_with(b"f")) {
+        let before = cluster_on_device(&xl, e.ino);
+        if be16(&before, 8) != 0x3df1 || xl.inode_cluster(e.ino).2 as u64 != isz {
+            continue; // the second inode of a cluster whose first has the uid
+        }
+        n += 1;
+        // unlinked while open: the pointer goes into the cluster buffer, which is logged and pushed home
+        unlink(&mut xl, &CFG, dir, &e.name, nowk(1)).expect("unlink");
+        settle(&mut xl).expect("settle");
+        let after = cluster_on_device(&xl, e.ino);
+        assert_eq!(before[..isz as usize], after[..isz as usize], "the first inode of the cluster changed");
+        release(&mut xl, &CFG, e.ino).expect("release");
+        settle(&mut xl).expect("settle");
+        assert_eq!(before[..isz as usize], cluster_on_device(&xl, e.ino)[..isz as usize]);
+    }
+    assert!(n > 2, "no cluster with such a uid");
+    xl.unmount().unwrap();
+}
+
+/// An inode unlinked, logged, and changed again before the push: the cluster buffer goes home without the inode. What is on
+/// the device must verify (the cluster is read again when the cache dropped it).
+#[test]
+fn a_cluster_pushed_without_its_inode_verifies() {
+    let Some(p) = pick("safe2") else { return };
+    let mut xl = open(File::open(&p).unwrap(), 0, &[]);
+    let dir = dir_lookup(&xl, xl.sb.rootino, b"u").unwrap().unwrap().ino;
+    let ino = dir_lookup(&xl, dir, b"f100").unwrap().unwrap().ino;
+    // a second inode of the same unlinked bucket, so that the pointer of the first is not the end of the list
+    let ents = Dir::load(&xl, dir).unwrap().list();
+    let two = ents.into_iter().find(|e| e.ino != ino && e.ino % 64 == ino % 64 && e.name.starts_with(b"f")).unwrap();
+    unlink(&mut xl, &CFG, dir, &two.name, nowk(1)).unwrap();
+    unlink(&mut xl, &CFG, dir, b"f100", nowk(1)).unwrap();
+    assert_ne!(xl.inode_next_unlinked(ino).unwrap(), u32::MAX);
+    xl.log_force().unwrap();
+    setattr(&mut xl, &CFG, ino, &SetAttr { mode: Some(0o600), ..Default::default() }, nowk(2)).unwrap();
+    let w = xl.dev.nwrites;
+    xl.ail_push_all().unwrap();
+    assert!(xl.dev.nwrites > w);
+    let isz = xl.sb.inodesize as usize;
+    for (i, c) in cluster_on_device(&xl, ino).chunks(isz).enumerate() {
+        assert!(xfs_core::crc::verify_cksum(c, xfs_core::inode::DINODE_CRC_OFF), "slot {i} went home with a bad checksum");
+    }
+    release(&mut xl, &CFG, ino).unwrap();
+    release(&mut xl, &CFG, two.ino).unwrap();
+    xl.unmount().unwrap();
+}
+
+/// One damaged inode: its neighbours in the cluster stay usable, and it goes home as damaged as it was.
+#[test]
+fn a_damaged_inode_does_not_take_its_neighbours() {
+    let Some(p) = pick("safe2") else { return };
+    let f = File::open(&p).unwrap();
+    let xl = open(File::open(&p).unwrap(), 0, &[]);
+    let dir = dir_lookup(&xl, xl.sb.rootino, b"u").unwrap().unwrap().ino;
+    let (a, b) = (dir_lookup(&xl, dir, b"f100").unwrap().unwrap().ino, dir_lookup(&xl, dir, b"f101").unwrap().unwrap().ino);
+    let (d, len, off) = xl.inode_cluster(a);
+    assert_eq!(xl.inode_cluster(b).0, d);
+    let mut blk = read_sec(&f, d, len);
+    blk[off as usize + 130] ^= 0xff;
+    let pre: Vec<(u64, [u8; 512])> = blk.chunks(512).enumerate().map(|(i, c)| (d + i as u64, c.try_into().unwrap())).collect();
+    let mut xl = open(f, 0, &pre);
+    let at = |m| SetAttr { mode: Some(m), ..Default::default() };
+    assert_eq!(errno(&setattr(&mut xl, &CFG, a, &at(0o600), nowk(1)).unwrap_err()), 117);
+    assert!(!xl.is_shutdown());
+    setattr(&mut xl, &CFG, b, &at(0o600), nowk(1)).unwrap();
+    xl.unmount().unwrap();
+    let isz = xl.sb.inodesize as usize;
+    let now = cluster_on_device(&xl, a);
+    assert_eq!(now[off as usize..off as usize + isz], blk[off as usize..off as usize + isz]);
+}
+
+/// A dead block that does not verify is no error for whoever takes it into use, but its bytes never enter the cache.
+#[test]
+fn a_dead_block_enters_the_cache_as_zeros() {
+    let Some(p) = pick("safe2") else { return };
+    let sb = open_sb(&File::open(&p).unwrap());
+    let d = sb.agb_daddr(1, sb.ag_blocks(1) - 10);
+    let pre: Vec<(u64, [u8; 512])> = (0..8).map(|i| (d + i, [0xa5u8; 512])).collect();
+    let mut xl = open(File::open(&p).unwrap(), 0, &pre);
+    let mut tp = xl.trans_alloc(4096).unwrap();
+    assert!(xl.buf_get_new(&mut tp, d, 8, BLFT_BTREE).unwrap().iter().all(|b| *b == 0));
 }

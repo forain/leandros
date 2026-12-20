@@ -42,7 +42,7 @@ pub fn set_gate_break(v: u32) {
 pub const RULES: &[&str] = &[
     "superblock", "v5", "blocksize", "sectsize", "external-log", "stripe-unit", "dirblklog", "ftype", "finobt", "rmapbt",
     "lazycount", "parent", "ascii-ci", "realtime", "metadir", "needsrepair", "quota", "unknown-ro-compat", "unknown-incompat",
-    "unknown-log-incompat", "inode-size", "reflink-shared", "ag-metadata", "unlinked", "log-unreadable", "log-dirty",
+    "unknown-log-incompat", "inode-size", "reflink-shared", "ag-metadata", "unlinked", "log-unreadable", "log-dirty", "lsn-ahead",
 ];
 
 fn rd<D: BlockDev>(dev: &D, daddr: u64, len: usize) -> Result<alloc::vec::Vec<u8>, Refusal> {
@@ -176,7 +176,25 @@ pub fn rw_gate<D: BlockDev>(dev: &D) -> Result<Superblock, Refusal> {
     }
     // the log: readable and clean (valid unmount record, or head == tail)
     match Log::new(dev, &sb).and_then(|l| l.locate()) {
-        Ok(loc) if loc.is_clean() => {}
+        Ok(loc) if loc.is_clean() => {
+            // metadata stamped ahead of the log (a log that was zeroed or replaced): recovery after the next crash
+            // would take it for newer than what we log and drop our changes; Linux refuses it too
+            let head = loc.head.lsn();
+            let ahead = |b: &[u8], o: usize| be64(b, o) != u64::MAX && be64(b, o) > head;
+            dev.read(0, &mut b).map_err(|_| Refusal::new("superblock", "read error"))?;
+            if ahead(&b, 240) {
+                return Err(Refusal::new("lsn-ahead", format!("the superblock is stamped {:#x}, the log is at {head:#x}: run xfs_repair", be64(&b, 240))));
+            }
+            for ag in 0..sb.agcount {
+                let base = sb.agb_daddr(ag, 0);
+                for (sec, o, what) in [(1, 208, "AGF"), (2, 320, "AGI"), (3, 24, "AGFL")] {
+                    let h = rd(dev, base + sec, 512)?;
+                    if ahead(&h, o) {
+                        return Err(Refusal::new("lsn-ahead", format!("AG {ag} {what} is stamped {:#x}, the log is at {head:#x}: run xfs_repair", be64(&h, o))));
+                    }
+                }
+            }
+        }
         Ok(_) => return Err(Refusal::new("log-dirty", "the log is not clean: boot Linux to replay it (or mount read-only: replayed in memory)")),
         Err(e) => return Err(Refusal::new("log-unreadable", format!("{e:?}"))),
     }
@@ -221,6 +239,9 @@ pub fn live_counters<D: crate::LogDev>(xl: &crate::XLog<D>) -> crate::Result<(u6
     Ok((icount, ifree, fdblocks))
 }
 
+fn be64(b: &[u8], o: usize) -> u64 {
+    (be32(b, o) as u64) << 32 | be32(b, o + 4) as u64
+}
 fn be32(b: &[u8], o: usize) -> u32 {
     b.get(o..o + 4).map_or(0, |s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
