@@ -90,17 +90,17 @@ WRITERS = {"mkfs.xfs"}
 
 def mkimg(path, label, parent=0, size="512M"):
     """A populated volume (files f1 f2, directory d with f3, symlink sl)."""
-    files = {"pop/f1": b"one\n", "pop/f2": b"two\n", "pop/d/f3": b"three\n"}
-    proto = ("/dev/null\n0 0\nd--755 0 0\n f1 ---644 0 0 {LT_DIR}/pop/f1\n f2 ---644 0 0 {LT_DIR}/pop/f2\n d d--755 0 0\n"
-             "  f3 ---644 0 0 {LT_DIR}/pop/d/f3\n  $\n sl l--777 0 0 f1\n$\n")
-    files["proto"] = proto.encode()
     if os.path.exists(path):
         os.unlink(path)
     with open(path, "wb") as f:
         f.truncate(int(size[:-1]) << 20)
     r = run(["mkfs.xfs", "-q", "-f", "-L", label, "-m", FEAT, "-i", "sparse=1,nrext64=1,exchange=1", "-n", f"parent={parent},ftype=1",
-             "-d", "agcount=4", "-p", "{LT_DIR}/proto", path], files=files)
+             "-d", "agcount=4", path])
     assert r.returncode == 0, r.stderr
+    # populate with a real Linux mount (Alpine's mkfs.xfs -p crashes under musl, so no prototype file; same in both modes)
+    p = linuxtool.mount_run(path, "xfs", "cd /mnt/t && echo one > f1 && echo two > f2 && mkdir d && echo three > d/f3 && ln -s f1 sl "
+                            "&& chmod 644 f1 f2 d/f3 && chmod 755 d", writable=True)
+    assert p.returncode == 0, (p.stdout + p.stderr + p.kernel_log)[-400:]
     u = run(["xfs_db", "-r", "-c", "uuid", path]).stdout.split("=")[-1].strip()
     return u
 
