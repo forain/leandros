@@ -897,6 +897,108 @@ impl AddressSpace {
         buddy_free(phys, pages_to_order((size + PAGE_SIZE - 1) / PAGE_SIZE));
     }
 
+    /// Frames for an eager file-copy mapping of `size` bytes, as one entry per
+    /// page (not contiguous as a whole: runs of adjacent frames come from
+    /// opportunistic larger blocks, taken quietly, and the rest from single
+    /// pages), so a fragmented machine with plenty of free memory still
+    /// serves it. All or nothing: on failure everything taken is returned.
+    /// Contents are not zeroed. Publish with [`map_prefilled_pages`](Self::map_prefilled_pages)
+    /// or release with [`free_prefill_pages`](Self::free_prefill_pages).
+    pub fn alloc_prefill_pages(size: usize) -> Option<Vec<usize>> {
+        if size == 0 { return None; }
+        let pages = size.div_ceil(PAGE_SIZE);
+        let mut out: Vec<usize> = Vec::new();
+        if out.try_reserve_exact(pages).is_err() { return None; }
+        // Highest order still worth trying; lowered when an attempt fails so a
+        // fragmented heap is probed once per order, not once per block.
+        let mut cap = 18usize;
+        while out.len() < pages {
+            let rem = pages - out.len();
+            let mut order = ((usize::BITS - 1 - rem.leading_zeros()) as usize).min(cap);
+            let mut got = false;
+            while order > 0 {
+                if !crate::buddy::below_reserve(1usize << order) {
+                    if let Some(blk) = crate::buddy::try_alloc_nodrain(order) {
+                        for k in 0..(1usize << order) { out.push(blk + k * PAGE_SIZE); }
+                        got = true;
+                        break;
+                    }
+                }
+                order -= 1;
+                cap = order;
+            }
+            if !got {
+                match buddy_alloc_user(0) {
+                    Some(p) => out.push(p),
+                    None => { Self::free_prefill_pages(&out); return None; }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Return frames from [`alloc_prefill_pages`](Self::alloc_prefill_pages) that were not mapped.
+    pub fn free_prefill_pages(pages: &[usize]) {
+        for &p in pages { buddy_free(p, 0); }
+    }
+
+    /// Install a private file-copy VMA over `pages` (from
+    /// [`alloc_prefill_pages`](Self::alloc_prefill_pages) for the same `size`,
+    /// already filled): a populated lazy anonymous-private region, so fork,
+    /// munmap, mprotect and exit treat it like any anonymous memory. On
+    /// success the frames belong to the VMA; on failure they stay with the
+    /// caller.
+    pub fn map_prefilled_pages(&mut self, virt: usize, size: usize, flags: PageFlags, pages: &[usize]) -> bool {
+        if size == 0 { return note_fail(FAIL_ZERO_SIZE); }
+        let n = size.div_ceil(PAGE_SIZE);
+        if pages.len() != n { return note_fail(FAIL_ZERO_SIZE); }
+        let slot = match self.alloc_vma_slot() {
+            Some(i) => i,
+            None    => return note_fail(FAIL_NO_VMA_SLOT),
+        };
+        let virt = virt & !(PAGE_SIZE - 1);
+        let end = match virt.checked_add(n * PAGE_SIZE) {
+            Some(e) => e,
+            None    => return note_fail(FAIL_VA_OVERFLOW),
+        };
+        for r in self.regions.iter().filter_map(|r| r.as_ref()) {
+            if virt < r.end && end > r.start { return note_fail(FAIL_VMA_OVERLAP); }
+        }
+        let mut lazy_tab = crate::pagevec::PageVec::new();
+        if !lazy_tab.try_prepare(0, n) { return note_fail(FAIL_NO_HEAP); }
+        for i in 0..n { lazy_tab[i] = pages[i]; }
+        for i in 0..n {
+            let ok = unsafe { map_page(self.page_table_root, virt + i * PAGE_SIZE, pages[i], flags) };
+            if !ok {
+                for j in 0..i {
+                    unsafe { unmap_page(self.page_table_root, virt + j * PAGE_SIZE); }
+                }
+                return note_fail(FAIL_PTE_INSTALL);
+            }
+        }
+        self.regions[slot] = Some(VmaRegion {
+            start: virt,
+            end,
+            phys: 0,
+            flags,
+            lazy: true,
+            lazy_pages: lazy_tab,
+            lazy_count: n,
+            prot:      PROT_READ | PROT_WRITE,
+            map_flags: MAP_PRIVATE | MAP_FILE_COPY,
+            file_cap:  0,
+            file_off:  0,
+            file_len:  0,
+            cow:       false,
+            written:   Vec::new(),
+            shm:       None,
+            shm_pgoff: 0,
+            vmo: 0,
+            fa: FaState::default(),
+        });
+        true
+    }
+
     /// Install an eager anonymous-private VMA over `phys` (a block from
     /// [`alloc_prefill`] for the same `size`, already filled by the caller).
     /// The block's ownership passes to the VMA on success; on failure it

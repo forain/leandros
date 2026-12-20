@@ -3796,7 +3796,9 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // wrote into a free -- or already reused -- buddy block. Unpublished, the
     // block is private to this call, so the read needs no lock at all.
     let tm = monotonic_ns();
-    let phys = match mm::vmm::AddressSpace::alloc_prefill(len) {
+    // Per-page frames (opportunistic larger runs): a fragmented machine with free
+    // memory must not fail a 64 MiB map for want of one contiguous block.
+    let pages = match mm::vmm::AddressSpace::alloc_prefill_pages(len) {
         Some(p) => p,
         None    => return enomem_map_site("mmap/file-backed"),
     };
@@ -3809,7 +3811,6 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // the pipe ring among them) cap a single reply at 4 KiB, so a one-shot read
     // silently left everything past the first page zeroed in any mapping larger
     // than that. Short reads are normal here, not EOF.
-    let hhdm_ptr = mm::phys_to_virt(phys) as *mut u8;
     let mut filled: usize = 0;
     let mut n: isize = 0;
     let tio = monotonic_ns();
@@ -3824,9 +3825,15 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // syscall 9` report. Nothing is held between chunks, so the window may
     // also reschedule; the CPU is simply no longer deaf for all of it.
     while filled < len {
-        let want = (len - filled).min(MMAP_READ_CHUNK);
+        // Largest physically contiguous run of frames starting at `filled`.
+        let pi = filled / mm::buddy::PAGE_SIZE;
+        let mut run = 1usize;
+        while pi + run < pages.len() && pages[pi + run] == pages[pi + run - 1] + mm::buddy::PAGE_SIZE { run += 1; }
+        let in_page = filled % mm::buddy::PAGE_SIZE;
+        let want = (len - filled).min(MMAP_READ_CHUNK).min(run * mm::buddy::PAGE_SIZE - in_page);
+        let dst = mm::phys_to_virt(pages[pi]) as usize + in_page;
         let read_msg = make_vfs_msg(vfs::VFS_READ,
-            &[fd as u64, (hhdm_ptr as usize + filled) as u64, want as u64]);
+            &[fd as u64, dst as u64, want as u64]);
         let r = vfs_reply_val(&vfs::handle(&read_msg, pid));
         if r < 0 { n = r; break; }
         if r == 0 { break; } // genuine EOF; the rest of the mapping stays zero
@@ -3845,22 +3852,32 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     }
 
     if n < 0 {
-        mm::vmm::AddressSpace::free_prefill(phys, len);
+        mm::vmm::AddressSpace::free_prefill_pages(&pages);
         return n as isize;
     }
-    // Everything past the file data reads as zero (the block is not pre-zeroed).
-    unsafe { hhdm_ptr.add(filled).write_bytes(0, block_len - filled); }
+    // Everything past the file data reads as zero (the frames are not pre-zeroed).
+    {
+        let mut at = filled;
+        while at < block_len {
+            let pi = at / mm::buddy::PAGE_SIZE;
+            let in_page = at % mm::buddy::PAGE_SIZE;
+            unsafe { (mm::phys_to_virt(pages[pi]) as *mut u8).add(in_page).write_bytes(0, mm::buddy::PAGE_SIZE - in_page); }
+            at = (pi + 1) * mm::buddy::PAGE_SIZE;
+        }
+    }
 
     // AArch64: the copy went through the data side of the direct map; make
     // an executable mapping's bytes visible to instruction fetch.
     #[cfg(target_arch = "aarch64")]
     if page_flags.contains(PageFlags::EXECUTE) {
         unsafe {
-            let mut line = hhdm_ptr as usize & !63;
-            let end_a = hhdm_ptr as usize + len;
-            while line < end_a {
-                core::arch::asm!("dc cvau, {}", in(reg) line);
-                line += 64;
+            for &pg in pages.iter() {
+                let base = mm::phys_to_virt(pg) as usize;
+                let mut line = base;
+                while line < base + mm::buddy::PAGE_SIZE {
+                    core::arch::asm!("dc cvau, {}", in(reg) line);
+                    line += 64;
+                }
             }
             core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb");
         }
@@ -3881,7 +3898,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         } else {
             mmap_place(as_, virt, len, place)?
         };
-        if !as_.map_prefilled(at, len, page_flags, phys) { return None; }
+        if !as_.map_prefilled_pages(at, len, page_flags, &pages) { return None; }
         as_.set_prot(at, prot as u32);
         as_.mark_file_copy(at);
         Some(at)
@@ -3889,7 +3906,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     tr.map_ns += monotonic_ns().wrapping_sub(tm);
     let virt = match mapped { Some(Some(at)) => at, _ => 0 };
     if virt == 0 {
-        mm::vmm::AddressSpace::free_prefill(phys, len);
+        mm::vmm::AddressSpace::free_prefill_pages(&pages);
         return enomem_map_site("mmap/file-backed");
     }
 

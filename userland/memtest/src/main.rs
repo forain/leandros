@@ -131,6 +131,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_stack_demand_paged() { failures += 1; }
     if !test_mincore_hole_huge_munmap() { failures += 1; }
     if !test_big_private_file_map() { failures += 1; }
+    if !test_private_tmpfs_fragmented() { failures += 1; }
     if !test_big_private_cow() { failures += 1; }
     if !test_big_shared_map() { failures += 1; }
     if !test_big_private_truncate() { failures += 1; }
@@ -4228,6 +4229,82 @@ unsafe fn test_mincore_hole_huge_munmap() -> bool {
     say_kb(b" bad=", bad);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     report(name, bad == 0 && lost < 2 * MIB)
+}
+
+/// A 64 MiB MAP_PRIVATE map of a tmpfs file must not need one contiguous 64 MiB
+/// block: with every free frame in 64 KiB holes (anonymous memory touched, then
+/// every other 64 KiB chunk unmapped) the eager copy of a tmpfs file used to
+/// fail with ENOMEM at order 14 although hundreds of MiB were free. Content,
+/// copy-on-write, the tail of the last page past EOF and fork are checked on
+/// the result.
+unsafe fn test_private_tmpfs_fragmented() -> bool {
+    const MIB: usize = 1 << 20;
+    const CHUNK: usize = 16 * PAGE;
+    let name = b"private_tmpfs_fragmented\0";
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    let size = 64 * MIB - 100; // EOF inside the last page
+    let path = b"/tmp/.bigfrag\0";
+    let fd = open(path.as_ptr(), 0x40 | 0x2 | 0x200, 0o600);
+    if fd < 0 { say(b"  open failed\0"); return report(name, false); }
+    let mut ok = true;
+    if syscall2(SYS_FTRUNCATE_NR, fd as usize, size) != 0 { say(b"  ftruncate failed\0"); ok = false; }
+    let mark = [0xA5u8; 8];
+    let offs = [0usize, (size / 2) & !(PAGE - 1), (size - 8)];
+    for &o in &offs {
+        lseek(fd, o as _, 0);
+        if write(fd, mark.as_ptr(), 8) != 8 { say(b"  write failed\0"); ok = false; }
+    }
+    // Fragment: touch everything but 40 MiB of free RAM, give back every other chunk.
+    let free = free_ram();
+    if free < 256 * MIB {
+        say(b"  skipped: not enough free RAM\0");
+        close(fd); unlink(path.as_ptr());
+        return report(name, ok);
+    }
+    let x = ((free - 40 * MIB).min(640 * MIB)) & !(2 * CHUNK - 1);
+    let frag = mmap(core::ptr::null_mut(), x, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if frag as isize == -1 { say(b"  frag map failed\0"); close(fd); unlink(path.as_ptr()); return report(name, false); }
+    let mut o = 0;
+    while o < x { core::ptr::write_volatile(frag.add(o), 1); o += PAGE; }
+    let mut o = 0;
+    while o < x { munmap(frag.add(o) as _, CHUNK); o += 2 * CHUNK; }
+    let bad = |p: *mut u8| p as isize == -1 || (p as usize) > usize::MAX - 4096;
+    let p = mmap(core::ptr::null_mut(), size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
+    if bad(p) { say(b"  private map failed (ENOMEM on fragmented memory)\0"); ok = false; }
+    else {
+        for &o in &offs { if core::ptr::read_volatile(p.add(o)) != 0xA5 { say(b"  marker bad\0"); ok = false; } }
+        if core::ptr::read_volatile(p.add(PAGE)) != 0 { say(b"  hole not zero\0"); ok = false; }
+        // EOF: the rest of the last page reads as zero.
+        if core::ptr::read_volatile(p.add(size + 10)) != 0 { say(b"  past-EOF tail not zero\0"); ok = false; }
+        // Fork before any write: the child's stores must not reach parent or file.
+        let pid = fork();
+        if pid == 0 {
+            for &o in &offs { core::ptr::write_volatile(p.add(o), 0x77); }
+            core::ptr::write_volatile(p.add(PAGE), 0x77);
+            let good = offs.iter().all(|&o| core::ptr::read_volatile(p.add(o)) == 0x77);
+            exit(if good && core::ptr::read_volatile(p.add(PAGE)) == 0x77 { 0 } else { 1 });
+        }
+        let mut st: i32 = 0;
+        wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+        if st != 0 { say(b"  child failed\0"); ok = false; }
+        for &o in &offs { if core::ptr::read_volatile(p.add(o)) != 0xA5 { say(b"  child store leaked to parent\0"); ok = false; } }
+        // Parent's own copy-on-write store: seen by the map, never by the file.
+        for &o in &offs { core::ptr::write_volatile(p.add(o), 0x5A); }
+        core::ptr::write_volatile(p.add(PAGE), 0x5A);
+        for &o in &offs { if core::ptr::read_volatile(p.add(o)) != 0x5A { say(b"  own store not visible\0"); ok = false; } }
+        for &o in &offs {
+            let mut b = [0u8; 1];
+            if !pread_all(fd, o, b.as_mut_ptr(), 1) || b[0] != 0xA5 { say(b"  store leaked into file\0"); ok = false; }
+        }
+        let mut b = [0u8; 1];
+        if !pread_all(fd, PAGE, b.as_mut_ptr(), 1) || b[0] != 0 { say(b"  hole store leaked into file\0"); ok = false; }
+        munmap(p as _, size);
+    }
+    munmap(frag as _, x);
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, ok)
 }
 
 /// mmap(PROT_READ, MAP_PRIVATE) of a large file, the way git maps a packfile:
