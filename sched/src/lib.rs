@@ -2855,7 +2855,8 @@ pub fn freeze_group(tgid: Pid) {
                     t.stop_pending = true;
                     slot::mark_sb_slow(t.slot);
                     t.sig_kick();
-                    matches!(t.state, TaskState::Ready | TaskState::Blocked)
+                    // A sleeping-lock holder parks at its switch-back once it has let go.
+                    ksync::klocks_held(t.pid) == 0 && matches!(t.state, TaskState::Ready | TaskState::Blocked)
                 }
                 None => false,
             };

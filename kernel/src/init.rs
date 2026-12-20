@@ -286,6 +286,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         }),
         removed_gen: || drivers::blkdev::removed_generation(),
         busy: |i| drivers::blkdev::busy_range(i),
+        busy_hits: |i, off, len| drivers::blkdev::busy_hits(i, off, len),
         part_add: |i, pno, start, bytes| drivers::blkdev::part_add(i, pno, start, bytes).is_ok(),
         part_del: |i, pno| drivers::blkdev::part_del(i, pno),
         rescan: |i| drivers::blkdev::rescan(i).is_ok(),

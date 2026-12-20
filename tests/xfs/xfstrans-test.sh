@@ -36,6 +36,7 @@ linux_replay() { # IMG: mount (replays), umount; refuses anything that is not a 
   xfs_guard_image "$img"; [ -z "$(losetup -j "$img" 2>/dev/null)" ] || xfs_die "stale loop device on $img"; case "$(readlink -f "$img")" in "$W"/*) ;; *) xfs_die "not under $W: $img";; esac
   m="$(mktemp -d "$W/mnt.XXXXXX")"
   sudo mount -o loop,nouuid,noatime,nodiratime "$img" "$m" 2>"$W/mnterr.$(basename "$img").txt" || { rmdir "$m"; return 1; }
+  xfs_note_mount "$m" "$(basename "$img")"
   for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
   mountpoint -q "$m" && xfs_die "could not unmount $m"
   rmdir "$m"; rm -f "$W/mnterr.$(basename "$img").txt"
@@ -83,11 +84,9 @@ cleanone() {
   "$T/xfstrans" final "$base" "$f" "$s" >/dev/null || { echo "ERR clean seed=$s gen" >> "$OUT"; return; }
   st=PASS
   "$T/xlog" dump "$f" | head -1 | grep -q 'state CLEAN unmounted true' || st=FAIL-notclean
-  # Linux must mount it without replaying: take the dmesg line count before/after
-  b="$(sudo dmesg | grep -c 'Ending clean mount')"
+  # Linux must mount it without replaying: see xfs_was_clean_mount
   linux_replay "$f" || st=FAIL-mount
-  a="$(sudo dmesg | grep -c 'Ending clean mount')"
-  [ "$a" -gt "$b" ] || st=FAIL-notclean-mount
+  xfs_was_clean_mount "$(basename "$f")" || st=FAIL-notclean-mount
   xfs_repair -n "$f" >/dev/null 2>&1 || st=FAIL-repair
   echo "$st clean seed=$s" >> "$OUT"
   [ $st = PASS ] && rm -f "$f"
@@ -121,6 +120,8 @@ xargs -P "$JOBS" -L1 bash -c 'scencase "$@"' _ < "$SC"
 np=$(grep -c '^PASS seed' "$OUT"); nc=$(grep -c '^PASS clean' "$OUT")
 echo "crash matrix: Linux replays ours $np/$((N + NS)) ($N random + $NS scenario cases), clean unmount mounts clean + repair -n clean $nc/4"
 rc=0; grep -q -E '^(FAIL|ERR)' "$OUT" && rc=1
+# a case that died without a line (an image that could not be unmounted) is not a pass
+[ "$np" = "$((N + NS))" ] && [ "$nc" = 4 ] || rc=1
 # lane xfsalloc: the same matrix over allocate/free workloads (own script, own work dir); XFSALLOC=0 skips
 if [ "${XFSALLOC:-1}" = 1 ]; then OUT= "$XFS_HERE/xfsalloc-test.sh" "${XFSALLOC_N:-24}" "$JOBS" "$BASE" || rc=1; fi
 exit $rc
