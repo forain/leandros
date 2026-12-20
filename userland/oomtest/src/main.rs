@@ -885,6 +885,28 @@ fn case_tmpfs_floor_b() -> u32 {
     if st == 0 && er == 0 && cnt == want && kills == 0 { pass("tmpfs_floor_b", m) } else { fail("tmpfs_floor_b", m) }
 }
 
+/// pwrite(2) on one shared /dev/shm descriptor from four threads: every page lands at its own offset and the
+/// descriptor's offset does not move (done as seek, write, seek back it lost pages to the other threads' seeks).
+fn case_tmpfs_pwrite() -> u32 {
+    use std::os::unix::fs::FileExt;
+    use std::io::Seek;
+    const N: usize = 4; const PAGES: usize = 4096;
+    let path = "/dev/shm/oompwrite";
+    let mut f = match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path) { Ok(f) => f, Err(e) => return fail("tmpfs_pwrite", format!("open {e}")) };
+    let errs: usize = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..N).map(|t| { let f = &f; s.spawn(move || {
+            (t..PAGES).step_by(N).filter(|&p| !matches!(f.write_at(&[(p % 251) as u8 + 1; 4096], (p * 4096) as u64), Ok(4096))).count()
+        }) }).collect();
+        hs.into_iter().map(|h| h.join().unwrap_or(1)).sum()
+    });
+    let pos = f.stream_position().unwrap_or(u64::MAX);
+    let v = std::fs::read(path).unwrap_or_default();
+    let bad = (0..PAGES).filter(|&p| v.get(p * 4096..(p + 1) * 4096).map_or(true, |b| b.iter().any(|&x| x != (p % 251) as u8 + 1))).count();
+    let _ = std::fs::remove_file(path);
+    let m = format!("threads={N} pages={PAGES} misplaced={bad} errors={errs} offset={pos} len={}", v.len());
+    if bad == 0 && errs == 0 && pos == 0 && v.len() == PAGES * 4096 { pass("tmpfs_pwrite", m) } else { fail("tmpfs_pwrite", m) }
+}
+
 /// Buffered write throughput with no memory pressure (lane bufwait perf gate): 1 MiB writes of `mib` MiB to a mounted
 /// tmpfs (memfs: page cache, fill_write), /dev/shm (the VFS pool) and /home (f2fs, write-through), best of 5,
 /// `wrbench: <tmpfs|tmppool|f2fs> <MB/s>` lines.
@@ -1151,6 +1173,7 @@ fn main() {
     if want.as_deref() == Some("wrbench") { f += case_wrbench(); }
     if want.as_deref() == Some("tmpfs_floor_a") { f += case_tmpfs_floor_a(); }
     if want.as_deref() == Some("tmpfs_wait") { f += case_tmpfs_wait(); }
+    if want.as_deref() == Some("tmpfs_pwrite") { f += case_tmpfs_pwrite(); }
     if want.as_deref() == Some("tmpfs_floor_b") { f += case_tmpfs_floor_b(); }
     if on("tmpfs_cap") { f += case_tmpfs_cap(); }
     if on("tmpfs_fill") { f += case_tmpfs_fill(); }

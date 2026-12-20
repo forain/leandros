@@ -6507,11 +6507,11 @@ fn dispatch_inner(msg: &Message, caller_pid: u32) -> Message {
         VFS_READ         => handle_read(caller_pid, arg(msg,0) as usize,
                                          arg(msg,1) as usize, arg(msg,2) as usize),
         VFS_WRITE        => handle_write_wait(caller_pid, arg(msg,0) as usize,
-                                          arg(msg,1) as usize, arg(msg,2) as usize, arg(msg,3)),
+                                          arg(msg,1) as usize, arg(msg,2) as usize, arg(msg,3), None),
         VFS_PREAD        => handle_pio(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize,
-                                       arg(msg,2) as usize, arg(msg,3), false),
+                                       arg(msg,2) as usize, arg(msg,3), false, 0),
         VFS_PWRITE       => handle_pio(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize,
-                                        arg(msg,2) as usize, arg(msg,3), true),
+                                        arg(msg,2) as usize, arg(msg,3), true, arg(msg,4)),
         VFS_CLOSE        => handle_close(caller_pid, arg(msg,0) as usize),
         VFS_STAT         => { let r = handle_stat(arg(msg,0) as usize, arg(msg,1) as usize); if reply_val(&r) >= 0 { bindpin_orphan_nlink(arg(msg,0) as usize, arg(msg,1) as usize); } r }
         VFS_STATFS       => handle_statfs(arg(msg,0) as usize, arg(msg,1) as usize),
@@ -12413,18 +12413,24 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Message {
     }
 }
 
-/// Positional read/write on a block-device descriptor: explicit offset, the
+/// Positional read/write on a block-device descriptor, and positional write on a built-in tmpfs file (`ap` as for
+/// `handle_write`): explicit offset, the
 /// description's `pos` never read or written, so threads sharing one fd cannot
 /// interleave a seek between another's seek and I/O. The access checks are
 /// those of the plain read/write arms (`block::read_at`/`write_at` enforce
 /// read-only, BLKWRWIN and the loop's rw state).
-fn handle_pio(pid: u32, fd: usize, buf_ptr: usize, count: usize, off: u64, write: bool) -> Message {
+fn handle_pio(pid: u32, fd: usize, buf_ptr: usize, count: usize, off: u64, write: bool, ap: u64) -> Message {
     let mut tbls = TblSlot::new();
     let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
     if !tbl.fds.used(fd) { return err_reply(-9); }
     if tbl.fds[fd].flags & O_PATH != 0 { return err_reply(-9); }
     let d = match tbl.fds[fd].kind {
         VnodeKind::BlockDev { dev, .. } => dev,
+        // The write may sleep for memory: a seek, write, seek back would let another thread move the offset meanwhile.
+        VnodeKind::TmpFile { .. } if write => {
+            drop(tbls);
+            return handle_write_wait(pid, fd, buf_ptr, count, ap, Some(off as usize));
+        }
         _ => return make_reply(ERR_NOT_POSITIONAL),
     };
     drop(tbls);
@@ -12438,10 +12444,10 @@ fn handle_pio(pid: u32, fd: usize, buf_ptr: usize, count: usize, off: u64, write
 /// `handle_write`, except that a write to a built-in tmpfs file (/tmp, /dev/shm, /run, a memfd) that finds no memory
 /// waits for the OOM killer with no lock held, as memfs does. ENOMEM means nothing landed and no offset moved, so the
 /// whole call is simply made again.
-fn handle_write_wait(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64) -> Message {
+fn handle_write_wait(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: Option<usize>) -> Message {
     let mut w = fscore::kstore::OomWait::new();
     loop {
-        let r = handle_write(pid, fd, buf_ptr, count, ap);
+        let r = handle_write(pid, fd, buf_ptr, count, ap, at);
         if reply_val(&r) != -12 { return r; }
         let tmpf = with_tbl(pid, |t| t.fds.used(fd) && matches!(t.fds[fd].kind, VnodeKind::TmpFile { .. })).unwrap_or(false);
         if !tmpf || !w.again() { return r; }
@@ -12449,8 +12455,9 @@ fn handle_write_wait(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64)
 }
 
 /// `ap` is the per-call append override of pwritev2 (arg 3): 1 = RWF_NOAPPEND,
-/// 2 = RWF_APPEND, 0 = follow the descriptor's O_APPEND.
-fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64) -> Message {
+/// 2 = RWF_APPEND, 0 = follow the descriptor's O_APPEND. `at` (tmpfs files only): write there and leave the
+/// description's offset alone (pwrite).
+fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: Option<usize>) -> Message {
     if count == 0 { return val_reply(0); }
     let mut tbls = TblSlot::new();
     let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
@@ -12879,6 +12886,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64) -> M
             // advanced before it is released, so writers sharing a description
             // (or appending) never land on the same bytes.
             let cur = if append { tmp[idx].len }
+                      else if let Some(o) = at { o }
                       else if ofd != 0 { TMP_OFDS.lock()[ofd as usize].pos }
                       else { tmp_pos_get(&kind) };
             // EFBIG at the file-size limit, and a write straddling it is cut
@@ -12945,9 +12953,10 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64) -> M
             let new_pos = cur + n;
             if new_pos > len { vmo.len = new_pos; tmp[idx].len = new_pos; }
             tmp_touch_mtime(&mut tmp[idx]);
-            if ofd != 0 { TMP_OFDS.lock()[ofd as usize].pos = new_pos; }
+            if ofd != 0 && at.is_none() { TMP_OFDS.lock()[ofd as usize].pos = new_pos; }
             drop(vmos);
             drop(tmp);
+            if at.is_some() { return val_reply(n as u64); }
             let mut tbls2 = TblSlot::new();
             if let Some(tbl2) = find_tbl(pid, &mut tbls2) {
                 if tbl2.fds.used(fd) {
@@ -12995,7 +13004,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64) -> M
                 VnodeKind::DevStdio { .. } | VnodeKind::DevVt { .. });
             drop(tbls);
             if !target_ok { return err_reply(-9); }
-            handle_write(pid, 0, buf_ptr, count, 0)
+            handle_write(pid, 0, buf_ptr, count, 0, None)
         }
         VnodeKind::DevFb { pos } => {
             let base = FB_BASE.load(atomic::Ordering::SeqCst);

@@ -4967,11 +4967,10 @@ fn pwrite_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize, a
             return r;
         }
     }
-    // A block-device node: positional in the VFS itself, so threads sharing
-    // the descriptor cannot interleave their seeks (e2fsprogs reads bitmaps
-    // from several threads on one fd).
+    // A block-device node or a built-in tmpfs file: positional in the VFS
+    // itself, so threads sharing the descriptor cannot interleave their seeks.
     {
-        let m = make_vfs_msg(vfs::VFS_PWRITE, &[fd as u64, buf_ptr as u64, count as u64, offset as u64]);
+        let m = make_vfs_msg(vfs::VFS_PWRITE, &[fd as u64, buf_ptr as u64, count as u64, offset as u64, ap]);
         let r = vfs_reply_val(&vfs::handle(&m, pid));
         if r as i64 != vfs::ERR_NOT_POSITIONAL { return r; }
     }
