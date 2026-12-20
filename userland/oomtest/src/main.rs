@@ -980,11 +980,11 @@ fn case_knofail() -> u32 {
     step("empty class 2048", "nofail empty 2048 50", 0, Some(0), Some(1), 20);
     step("empty class 4096", "nofail empty 4096 50", 0, Some(0), Some(1), 20);
     // Other CPUs take objects of the class while the scope's refill hands it a pool page (4 KiB: one page = one object).
-    for (name, c) in [("race class 4096", "nofail race 4096 300"), ("race atomic 4096", "nofail raceat 4096 300"), ("race class 2048", "nofail race 2048 300")] {
+    for (name, c) in [("race class 4096", "nofail race 4096 4000"), ("race atomic 4096", "nofail raceat 4096 4000"), ("race class 2048", "nofail race 2048 1000")] {
         let size = c.split(' ').nth(2).unwrap();
         let hammers: Vec<_> = (0..3).map(|_| { let h = format!("nofail hammer {size} 4000000"); thread::spawn(move || knob_cmd(&h)) }).collect();
         thread::sleep(Duration::from_millis(100));
-        step(name, c, 0, None, if c.contains("raceat") { None } else { Some(0) }, 0);
+        step(name, c, 0, None, Some(0), 0);
         for h in hammers { let _ = h.join(); }
     }
     // Two owners at once: both scopes are alive together, each is served from its own pool.
