@@ -478,3 +478,64 @@ fn trim_eof_frees_blocks_past_the_size() {
     assert!(!io.trim_eof(&mut xl, a).unwrap());
     consistent(&mut xl, "trim");
 }
+
+/// An inode without the bigtime flag on a bigtime volume (upgraded later): the truncate stamps mtime and ctime in
+/// the format of the INODE and converts all four times, as Linux does. Read back by us and by xfs_db / xfs_repair.
+#[test]
+fn truncate_stamps_times_in_the_inodes_own_format() {
+    let Some((f, sb)) = image() else { return };
+    let (mut xl, mut io, inos) = fresh(&f, &sb);
+    assert!(xl.sb.features_incompat & xfs_core::feature::INCOMPAT_BIGTIME != 0);
+    let a = inos[0];
+    io.write(&mut xl, a, 0, &tagged(1, 1, 0, 4 * sb.blocksize as usize)).unwrap();
+    io.fsync(&mut xl, a, false).unwrap();
+    let mut tp = xl.trans_alloc(8192).unwrap();
+    {
+        let ip = xl.inode_mut(&mut tp, a).unwrap();
+        ip[127] &= !(xfs_core::inode::DIFLAG2_BIGTIME as u8);
+        for (k, o) in [32usize, 40, 48, 144].into_iter().enumerate() {
+            let t = xfs_core::inode::Timestamp { sec: 1000 + k as i64, nsec: 9 };
+            ip[o..o + 8].copy_from_slice(&t.encode(false).to_be_bytes());
+        }
+    }
+    xl.log_inode(&mut tp, a).unwrap();
+    xl.trans_commit(tp).unwrap();
+    io.now = NOW;
+    io.truncate(&mut xl, a, sb.blocksize as u64).unwrap();
+    io.fsync(&mut xl, a, false).unwrap();
+    let ip = xl.inode_view(a).unwrap();
+    let ts = |o: usize| {
+        let big = u64::from_be_bytes(ip[120..128].try_into().unwrap()) & xfs_core::inode::DIFLAG2_BIGTIME != 0;
+        let t = xfs_core::inode::Timestamp::decode(u64::from_be_bytes(ip[o..o + 8].try_into().unwrap()), big);
+        (big, t.sec, t.nsec)
+    };
+    // atime and crtime keep their values in the new format; mtime and ctime are `now` (NOW is the DataIo clock)
+    assert_eq!([ts(32), ts(40), ts(48), ts(144)], [(true, 1000, 9), (true, NOW.0, NOW.1), (true, NOW.0, NOW.1), (true, 1003, 9)]);
+    // Linux's reading of the same inode
+    xl.unmount().unwrap();
+    let have = |t: &str| std::process::Command::new(t).arg("-V").output().is_ok();
+    if !have("xfs_db") || !have("xfs_repair") {
+        eprintln!("SKIP the Linux read-back: xfs_db or xfs_repair missing");
+        return;
+    }
+    let out = std::env::temp_dir().join(format!("xfsbig-{}.img", std::process::id()));
+    std::fs::copy(&f_path(), &out).unwrap();
+    let o = File::options().write(true).open(&out).unwrap();
+    for (d, s) in &xl.dev.ov {
+        o.write_at(s, d * 512).unwrap();
+    }
+    let db = std::process::Command::new("xfs_db").env("TZ", "UTC").arg("-r").arg("-c").arg(format!("inode {a}")).arg("-c").arg("p").arg(&out).output().unwrap();
+    let txt = String::from_utf8_lossy(&db.stdout).to_string();
+    let rep = std::process::Command::new("xfs_repair").arg("-n").arg(&out).output().unwrap();
+    let _ = std::fs::remove_file(&out);
+    assert!(rep.status.success(), "xfs_repair -n: {}", String::from_utf8_lossy(&rep.stdout));
+    // 1700000000 s = Tue Nov 14 22:13:20 2023 UTC, 1000 s = 00:16:40 on 1 Jan 1970, 1003 s = 00:16:43
+    for want in ["v3.bigtime = 1", "core.mtime.sec = Tue Nov 14 22:13:20 2023", "core.ctime.sec = Tue Nov 14 22:13:20 2023",
+                 "core.atime.sec = Thu Jan  1 00:16:40 1970", "v3.crtime.sec = Thu Jan  1 00:16:43 1970"] {
+        assert!(txt.contains(want), "xfs_db lacks `{want}`: {txt}");
+    }
+}
+
+fn f_path() -> String {
+    std::env::var("XFS_DATA_IMG").unwrap()
+}

@@ -270,7 +270,7 @@ impl BtUsb {
             usb_log!("[USB-BT] slot {} dci {}: transfer error cc {}, resetting endpoint\n", self.slot, p.dci, cc);
             // recover_ep_inner, not recover_ep: a failed recovery must not
             // take the whole controller (and the USB root disk) down.
-            if p.recoveries > MAX_RECOVERIES || recover_ep_inner(&self.hc, self.slot, p.dci).is_err() {
+            if p.recoveries > MAX_RECOVERIES || recover_ep_inner(&self.hc, self.slot, p.dci, None).is_err() {
                 usb_log!("[USB-BT] slot {} dci {}: endpoint unrecoverable\n", self.slot, p.dci);
                 quarantine_slot(&self.hc, self.slot, "BT endpoint unrecoverable");
                 self.dead = true;

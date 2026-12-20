@@ -355,6 +355,20 @@ pub fn serve_mount(
     ty: &TypeRef, dev: Option<usize>, mp: &'static str, ro: bool, fence: bool,
     build: impl FnOnce(u32) -> Result<Arc<dyn fscore::Fs>, i32>,
 ) -> Result<u32, i32> {
+    serve_mount_ex(ty, dev, mp, ro, fence, |p| build(p).map(|fs| ServeBuilt { fs, ro: None, fence: None }))
+}
+
+/// What `build` of [`serve_mount_ex`] returns: the superblock object and, when the file system decides it only
+/// while it builds (xfs: a read-write mount that passed its gate), the `ro` and `fence` values to use instead of the
+/// caller's. `fence: Some(false)` = the file system owns the device's write fence itself (raised before it read the
+/// volume, lifted by its own shutdown): the generic mount neither raises nor lifts one.
+pub struct ServeBuilt { pub fs: Arc<dyn fscore::Fs>, pub ro: Option<bool>, pub fence: Option<bool> }
+
+/// `serve_mount` with a `build` that can override `ro` and `fence` (see [`ServeBuilt`]).
+pub fn serve_mount_ex(
+    ty: &TypeRef, dev: Option<usize>, mp: &'static str, ro: bool, fence: bool,
+    build: impl FnOnce(u32) -> Result<ServeBuilt, i32>,
+) -> Result<u32, i32> {
     let devstr: &'static str = match dev { Some(d) => drivers::blkdev::dev_path(d), None => "none" };
     if let Some(d) = dev {
         if dev_mounted(d) { return Err(-16); } // EBUSY
@@ -367,13 +381,14 @@ pub fn serve_mount(
 
 fn serve_mount_pinned(
     ty: &TypeRef, dev: Option<usize>, devstr: &'static str, mp: &'static str, ro: bool, fence: bool,
-    build: impl FnOnce(u32) -> Result<Arc<dyn fscore::Fs>, i32>,
+    build: impl FnOnce(u32) -> Result<ServeBuilt, i32>,
 ) -> Result<u32, i32> {
     let port = ipc::port::create(0).ok_or(-12)?; // ENOMEM
-    let fs = match build(port) {
+    let built = match build(port) {
         Ok(f) => f,
         Err(e) => { ipc::port::close(port); return Err(e); }
     };
+    let (fs, ro, fence) = (built.fs, built.ro.unwrap_or(ro), built.fence.unwrap_or(fence));
     let remote = fs.info().features.has(fscore::FsFeatures::REMOTE);
     let fs_for_bind = fs.clone();
     let sv = fscore::serve::Serve::new(fs, mp);

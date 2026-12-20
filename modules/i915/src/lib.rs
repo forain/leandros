@@ -17,6 +17,11 @@ use core::sync::atomic::{AtomicBool, Ordering};
 pub mod kenv;
 pub use kenv::DriverError;
 
+// Pure hot-plug policy (no kernel dependencies), shared by path with the built-in driver.
+#[path = "../../../drivers/src/kms_hpd.rs"]
+#[allow(dead_code)]
+pub mod kms_hpd;
+
 #[path = "../../../drivers/src/i915/mod.rs"]
 #[allow(dead_code, unused_imports, unused_variables, unused_mut, unused_macros)]
 pub mod i915;
