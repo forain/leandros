@@ -121,6 +121,8 @@ xargs -P "$JOBS" -L1 bash -c 'scencase "$@"' _ < "$SC"
 np=$(grep -c '^PASS seed' "$OUT"); nc=$(grep -c '^PASS clean' "$OUT")
 echo "crash matrix: Linux replays ours $np/$((N + NS)) ($N random + $NS scenario cases), clean unmount mounts clean + repair -n clean $nc/4"
 rc=0; grep -q -E '^(FAIL|ERR)' "$OUT" && rc=1
+# a case that died without a line (an image that could not be unmounted) is not a pass
+[ "$np" = "$((N + NS))" ] && [ "$nc" = 4 ] || rc=1
 # lane xfsalloc: the same matrix over allocate/free workloads (own script, own work dir); XFSALLOC=0 skips
 if [ "${XFSALLOC:-1}" = 1 ]; then OUT= "$XFS_HERE/xfsalloc-test.sh" "${XFSALLOC_N:-24}" "$JOBS" "$BASE" || rc=1; fi
 exit $rc

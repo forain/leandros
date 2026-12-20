@@ -483,7 +483,7 @@ fn mmap_file_ref(cap: usize, inc: bool) {
                 if hold != 0 { MAP_HOLD_DROP.lock().push((port, hold - 1)); }
                 file_name_forget(cap);
                 mm::pagecache::key_put(key);
-                crate::fstype::kick_reap(); // the last mapping of a lazily unmounted mount may have gone; teardown sleeps, so it is deferred
+                crate::fsdetach::kick_reap(); // the last mapping of a lazily unmounted mount may have gone; teardown sleeps, so it is deferred
                 return;
             }
         }
@@ -11484,11 +11484,39 @@ fn ovl_layer_port_ok(ovl_port: u32, rp: u32) -> bool {
     OVL_MOUNTS.lock().iter().any(|m| m.1 == ovl_port && m.2.contains(&rp))
 }
 
+/// Drop overlay records whose mount is gone without passing through `umount_overlay` (torn down under a covering
+/// umount, a namespace exit, ...): their layer pins would keep the lower filesystems EBUSY forever (umountbusy after
+/// ovltest). The mount list is read per entry, never under the OVL_MOUNTS lock.
+pub(crate) fn ovl_prune_stale() {
+    let ports: Vec<u32> = OVL_MOUNTS.lock().iter().map(|m| m.1).collect();
+    for p in ports {
+        if crate::fstype::serve_port_live(p) { continue; }
+        let mut g = OVL_MOUNTS.lock();
+        if let Some(i) = g.iter().position(|m| m.1 == p) {
+            let (_, _, lp, mid) = g.remove(i);
+            drop(g);
+            for q in lp { fscore::stack::unpin_port(q); }
+            vfs::ovl::unregister(mid);
+        }
+    }
+}
+
 pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
+    ovl_prune_stale();
     let t = target.trim_end_matches('/');
     let i = OVL_MOUNTS.lock().iter().position(|m| m.0 == t)?;
     let r = crate::fstype::umount_serve(target, flags)?;
     if r == 0 {
+        let port = OVL_MOUNTS.lock().get(i).map(|m| m.1);
+        // Lazily detached with open files: the overlay lives on in the detach registry, so its layers stay pinned (and keep
+        // authorizing redirects); the entry gets a private key so the path can be mounted again, and `ovl_prune_stale` drops
+        // it once the server is gone.
+        if let Some(p) = port.filter(|p| crate::fstype::serve_port_live(*p)) {
+            if let Some(e) = OVL_MOUNTS.lock().iter_mut().find(|m| m.1 == p) {
+                e.0 = alloc::boxed::Box::leak(alloc::format!("\u{0}detached/{}", p).into_boxed_str());
+            }
+            return Some(0);
+        }
         let (_, _, ports, mid) = OVL_MOUNTS.lock().remove(i);
         for p in ports { fscore::stack::unpin_port(p); }
         vfs::ovl::unregister(mid);
@@ -11551,6 +11579,7 @@ pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
+    if f2fs_server::dev_detached(dev_idx) { return -16; } // a lazily unmounted volume still holds the device
     // One volume, one instance (Linux get_tree_bdev reuses the superblock): a second mount of a mounted device with the
     // same read-only state shows the same instance at the new mount point; the opposite state is EBUSY. The decision
     // and the attachment are made under the f2fs mount-table lock.
@@ -12318,7 +12347,10 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     // A mount an overlay is stacked on is busy (Linux: the overlay holds a reference to it).
     if umount_flags & 3 == 0 {
         if let Some((port, plen)) = vfs::route_port_of(target_path.bytes()) {
-            if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) { return -16; }
+            if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) { ovl_prune_stale(); }
+            if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) {
+                return -16;
+            }
         }
     }
     // A further mount of an f2fs volume (lane f2fsdblmnt2) is busy, like the volume's first mount, while a task's
@@ -12349,7 +12381,10 @@ pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isiz
     let t = target_str.trim_end_matches('/');
     if !memfs_server::is_mounted(t) { return None; }
     let r = memfs_server::unmount(t, umount_flags & 1 != 0, umount_flags & 2 != 0);
-    if r == 0 { vfs::set_mount_noexec(t, false); vfs::inotify_unmounted(target_str.as_bytes()); }
+    if r == 0 {
+        vfs::set_mount_noexec(t, false); vfs::inotify_unmounted(target_str.as_bytes());
+        if fscore::detach::count() != 0 { crate::fsdetach::start_reaper(); crate::fstype::reap_detached(); } // a detached memfs is reaped by the shared reaper too
+    }
     Some(r)
 }
 
@@ -12393,6 +12428,22 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
             || sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns)
     };
     if plain && busy() { return Some(-16); }
+    // MNT_DETACH with a holder (open file or mapping): the volume leaves the path tree now and stays fully live until
+    // the last holder goes (fscore::detach); only then flush, checkpoint, unfence. "/" is torn down at once as before.
+    if detach && !force && target_str != "/" {
+        drain_map_holds();
+        if (fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port))
+            && crate::fsdetach::detach_f2fs(target_str, port) {
+            vfs::set_mount_noexec(target_str.trim_end_matches('/'), false);
+            vfs::inotify_unmounted(target_str.as_bytes());
+            crate::fstype::reap_detached(); // the last holder may have gone in the meantime
+            return Some(0);
+        }
+        // detach_rekey refuses when an alias joined meanwhile: leave the shared instance, never tear it down.
+        if f2fs_server::has_other_mounts(target_str) {
+            return Some(f2fs_server::leave_shared(target_str).unwrap_or(-16));
+        }
+    }
     let range = fscore::fast::key_range_of_port(port);
     f2fs_server::flush_all(port);
     // A holder that appeared during the (sleeping) flush: still EBUSY, nothing torn down.

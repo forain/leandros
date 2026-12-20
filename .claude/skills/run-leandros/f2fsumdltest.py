@@ -3,7 +3,7 @@
 
 Unmount while opens are in flight (lane f2fsumdl). Unmount used to leave the fscore registry (SERVES.write) under
 F2FS_MOUNTS while an open in flight held SERVES.read and waited for F2FS_MOUNTS: an ABBA deadlock. Boots with a scratch
-64 MiB f2fs volume on /mnt/ud, then N times: mount, three `f2fstest umspin` processes loop open/close, umount (must
+64 MiB f2fs volume on /mnt/ud, then N times: mount, three `f2fstest umspin` processes loop open/close, umount retried until it wins a gap between two opens (a plain umount is EBUSY while an open is live since lane f2fsbusy; must
 return rc 0 within the timeout), the spinners end, remount + a file round trip. No knob needed.
 Exit 0 iff all pass.
 """
@@ -58,7 +58,7 @@ def main(argv):
             if not mount():
                 check(f"mount{n}", False); break
             o = run("for i in 1 2 3; do /bin/f2fstest umspin /mnt/ud %d > /tmp/spin$i.log 2>&1 & done; sleep 3; "
-                    "for t in $(seq 1 400); do umount /mnt/ud; r=$?; [ $r = 0 ] && break; done; echo UMOUNT_RC=$r; wait; cat /tmp/spin1.log /tmp/spin2.log /tmp/spin3.log" % secs, 300)
+                    "UM=1; for t in $(seq 1 3000); do umount /mnt/ud 2>/dev/null && { UM=0; break; }; done; echo UMOUNT_RC=$UM; wait; cat /tmp/spin1.log /tmp/spin2.log /tmp/spin3.log" % secs, 300)
             m = re.search(r"UMOUNT_RC=(\d+)", o)
             ok = bool(m) and m.group(1) == "0"
             check(f"umount-in-flight{n}", ok, f"rc={m.group(1) if m else 'HANG'}")

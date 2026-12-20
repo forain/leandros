@@ -902,7 +902,8 @@ impl VirtioBlkDevice {
             let k = knobs();
             let seq = REQ_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
             let every = k.every_k != 0 && seq % k.every_k == 0;
-            if (k.delay_n != 0 && seq == k.delay_n) || every {
+            let injected = (k.delay_n != 0 && seq == k.delay_n) || every;
+            if injected {
                 let delay_ns = if every { k.every_ns } else { k.delay_ns };
                 // Injected slow device: the request sits in the ring, unseen,
                 // for delay_ns. The wait below counts from t0.
@@ -915,12 +916,20 @@ impl VirtioBlkDevice {
                 }
             }
             self.notify();
-            match self.queue.wait_for_completion(self.common_cfg, t0, k.slow_ns, type_, sector,
-                self.irq_armed && sched::current_pid() != 0 && irq_knob_on()) {
-                Ok(false) => {}
-                Ok(true) => crate::kenv::pci::serial_debug(&alloc::format!(
-                    "[VIRTIO-BLK] slow request: type {} sector {} completed after {} ms (status {})\n",
-                    type_, sector, sched::monotonic_ns().saturating_sub(t0) / 1_000_000, *status_ptr)),
+            let waited = self.queue.wait_for_completion(self.common_cfg, t0, k.slow_ns, type_, sector,
+                self.irq_armed && sched::current_pid() != 0 && irq_knob_on());
+            match waited {
+                Ok(slow) => {
+                    // An injected delay is spent before the wait starts, so a
+                    // fast host answers inside the spin window and the wait
+                    // reports Ok(false): judge those by the total time.
+                    let el = if slow || injected { sched::monotonic_ns().saturating_sub(t0) } else { 0 };
+                    if slow || (injected && el > k.slow_ns) {
+                        crate::kenv::pci::serial_debug(&alloc::format!(
+                            "[VIRTIO-BLK] slow request: type {} sector {} completed after {} ms (status {})\n",
+                            type_, sector, el / 1_000_000, *status_ptr));
+                    }
+                }
                 Err(WaitErr::Status(st)) => {
                     // The descriptors and DMA pages stay with the device
                     // forever: it may still complete (and DMA) later, so

@@ -1004,18 +1004,25 @@ fn finalize(m: &Mnt) {
     vfs_server::mnt::sb_put(m.sb); // the shared superblock registry entry (frees its anonymous device)
 }
 
-/// Finish the detached mounts whose last handle and mapping are gone.
-fn reap_detached() {
-    if DETACHED_N.load(Ordering::Relaxed) == 0 { return; }
-    let done: Vec<Arc<Mnt>> = {
-        let mut g = DETACHED.lock();
-        let mut out = Vec::new();
-        g.retain(|m| if idle(m) { out.push(m.clone()); false } else { true });
-        DETACHED_N.store(g.len(), Ordering::Relaxed);
-        out
-    };
-    for m in done { finalize(&m); }
+/// A lazily unmounted memfs in the `fscore::detach` registry (`DETACHED` above stays the port lookup table of its
+/// open files).
+struct MemDetached(Arc<Mnt>);
+impl fscore::detach::Detached for MemDetached {
+    fn port(&self) -> u32 { self.0.port }
+    fn busy(&self) -> bool { !idle(&self.0) }
+    fn finalize(&self) {
+        {
+            let mut g = DETACHED.lock();
+            g.retain(|x| !Arc::ptr_eq(x, &self.0));
+            DETACHED_N.store(g.len(), Ordering::Relaxed);
+        }
+        finalize(&self.0);
+    }
 }
+
+/// Ask the kernel reaper to finish the detached mounts whose last handle and mapping are gone. Never finalizes inline:
+/// this runs under locks (unpin under MMAP_FILES) and must not run another filesystem's finalize.
+fn reap_detached() { fscore::detach::kick(); }
 
 fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
     let r = match fscore::serve::get(port) {
@@ -1149,8 +1156,10 @@ pub fn unmount(prefix: &str, force: bool, detach: bool) -> isize {
     vfs_server::unregister_mount(prefix);
     if detach && !force && held {
         let mut g = DETACHED.lock();
-        g.push(m);
+        g.push(m.clone());
         DETACHED_N.store(g.len(), Ordering::Relaxed);
+        drop(g);
+        fscore::detach::register(Arc::new(MemDetached(m)));
     } else {
         finalize(&m);
     }

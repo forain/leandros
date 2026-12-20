@@ -17043,6 +17043,12 @@ fn handle_sync() -> Message {
         proxy.tag = VFS_FSYNC;
         let _ = call_port(port, proxy);
     }
+    // Lazily detached volumes are gone from MOUNTS but still hold dirty data.
+    for port in fscore::detach::ports() {
+        let mut proxy = Message::empty();
+        proxy.tag = VFS_FSYNC;
+        let _ = call_port(port, proxy);
+    }
     ok_reply()
 }
 
