@@ -3704,7 +3704,10 @@ unsafe fn test_prot_none_moves_nothing_behind() -> bool {
             2 => syscall2(SYS_MEMFD_CREATE_NR, b"memtest-pn\0".as_ptr() as usize, 0) as i32,
             _ => {
                 if kind == 1 { path = b"/tmp/.memtest-pn\0"; }
-                pc_make_file(path, PAGES, 77)
+                let mut f = pc_make_file(path, PAGES, 77);
+                // Not root: /root is not writable, use /tmp instead.
+                if f < 0 && kind == 0 { path = b"/tmp/.memtest-pn0\0"; f = pc_make_file(path, PAGES, 77); }
+                f
             }
         };
         if fd < 0 { say(b"  no file\0"); ok = false; continue; }
@@ -3723,6 +3726,8 @@ unsafe fn test_prot_none_moves_nothing_behind() -> bool {
                 let q = if step == 1 { syscall5(nr::MREMAP, p as usize, len, len + 8 * PAGE, MREMAP_MAYMOVE, 0) as *mut u8 }
                         else { syscall5(nr::MREMAP, p as usize, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, spare as usize) as *mut u8 };
                 if q as isize == -1 { say(b"  mremap failed\0"); ok = false; munmap(p, len); munmap(spare, len); continue; }
+                // The spare range is only the target of the FIXED move (step 2, freed below with q).
+                if step == 1 { munmap(spare, len); }
                 if q != p {
                     let old = readable_probe(p, PAGES);
                     if old != 0 { ok = false; say_kb(b"  readable at old address kind=", kind6); say_kb(b" step=", step); say_kb(b" n=", old); }
@@ -3734,7 +3739,7 @@ unsafe fn test_prot_none_moves_nothing_behind() -> bool {
                 if q != p {
                     let old = readable_probe(p, PAGES);
                     if old != 0 { ok = false; say_kb(b"  readable after unmap kind=", kind6); say_kb(b" step=", step); say_kb(b" n=", old); }
-                } else { munmap(spare, len); }
+                }
                 if step == 2 { /* spare was replaced by FIXED */ }
                 continue;
             }

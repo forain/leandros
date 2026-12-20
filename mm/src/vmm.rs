@@ -2921,8 +2921,10 @@ impl AddressSpace {
         if r.file_cap == usize::MAX {
             for i in 0..old_pages { unsafe { unmap_page(pt, addr + i * PAGE_SIZE); } }
             tlb_flush_range(pt, addr, old_pages);
-            for i in 0..old_pages {
-                unsafe { map_page(pt, dest + i * PAGE_SIZE, r.phys + i * PAGE_SIZE, r.flags); }
+            if r.prot & PROT_ACCESS != 0 {
+                for i in 0..old_pages {
+                    unsafe { map_page(pt, dest + i * PAGE_SIZE, r.phys + i * PAGE_SIZE, r.flags); }
+                }
             }
             r.start = dest;
             r.end = new_end;
@@ -3338,6 +3340,8 @@ impl AddressSpace {
                 _ => continue,
             };
 
+            // Device mappings keep their cache attributes across mprotect.
+            let new_flags = new_flags | (region.flags & (PageFlags::NOCACHE | PageFlags::WRITECOMBINE));
             region.prot  = prot;
             region.flags = new_flags;
             let no_access = prot & PROT_ACCESS == 0;

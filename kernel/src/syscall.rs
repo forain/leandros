@@ -3031,7 +3031,10 @@ const FILE_LAZY_MAP_MAX_BYTES: usize = 64 * 1024 * 1024 * 1024;
 /// only need their protection recorded so the fault path refuses them.
 fn mmap_none_fixup(as_: &mut mm::vmm::AddressSpace, at: usize, len: usize, prot: usize, ok: bool) -> bool {
     if !ok || prot & 7 != 0 { return ok; }
-    as_.mprotect(at, len, 0)
+    if as_.mprotect(at, len, 0) { return true; }
+    // Cannot happen (no split, no W^X); never leave the fresh mapping accessible.
+    as_.unmap_range(at, len);
+    false
 }
 
 /// Translate Linux `mmap(2)` `prot` bits to kernel `PageFlags`.
