@@ -1,7 +1,0 @@
-# Hash-addressed mirrors of the pinned .apk files, tried by scripts/alpine-lock.py after the package repository.
-# One per line: an URL or an absolute directory; {sha} = sha256 of the .apk, {s1} = its first hex digit (a GitHub release
-# holds at most 1000 files, so the public mirror is split into 16 releases). Without {sha}, /<sha256>.apk is appended.
-# The sha256 of the lock decides, a mirror is never trusted. Private hosts (LAN) do not belong here: put them into
-# ~/.config/leandros/apk-mirrors or $LEANDROS_APK_MIRRORS.
-# Not published yet (see scripts/alpine-pins.py publish); remove the # once it is:
-# https://github.com/forain/leandros-apk/releases/download/alpine-pins-{s1}/{sha}.apk

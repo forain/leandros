@@ -33,15 +33,23 @@ def bases(p):
     return [d.split("=")[0] for d in p["deps"] if re.match(r"^[a-z0-9][\w.+-]*=", d) and not d.startswith(("so:", "pc:", "cmd:"))]
 
 
-def cmd_lock(arch):
-    lock, _, _ = lk.read_lock(arch)
-    idx = lk.load_index(arch, True)
+def dev_entries(arch, lock, idx, old=None, behind=None):
+    """{name: pin} of ports/alpine/devworld for the index `idx`. A -dev package whose base package is locked at another
+    version is an error, unless `old` (the current devlock) still has it: then the old pin stays and its name goes into
+    `behind` (our own package is behind Alpine's)."""
     out = {}
     for n in lk.read_list(os.path.join(lk.ADIR, "devworld")):
         q = idx.get(n) or lk.die("devworld package %s is not in the index" % n)
-        for b in bases(q):
-            if b in lock and lock[b]["ver"] != q["ver"]:
-                lk.die("%s %s is out of step with locked %s %s; refresh the lock" % (n, q["ver"], b, lock[b]["ver"]))
+        off = [b for b in bases(q) if b in lock and lock[b]["ver"] != q["ver"]]
+        if off and old is not None and n in old:
+            behind.append("%s %s: Alpine has %s %s, locked %s %s" % (n, old[n]["ver"], n, q["ver"], off[0], lock[off[0]]["ver"]))
+            out[n] = old[n]
+            continue
+        if old is not None and n in old and old[n]["ver"] == q["ver"] and old[n]["C"] == q["C"]:
+            out[n] = old[n]                       # same version, same hash: the entry stays
+            continue
+        for b in off:
+            lk.die("%s %s is out of step with locked %s %s; refresh the lock" % (n, q["ver"], b, lock[b]["ver"]))
         e = {"name": n, "ver": q["ver"], "repo": q["repo"], "C": q["C"], "sha256": "", "scripts": []}
         f = lk.apk_path(arch, e)
         if not os.path.exists(f):
@@ -53,11 +61,27 @@ def cmd_lock(arch):
         if e["scripts"]:
             lk.die("%s has maintainer scripts" % n)
         out[n] = e
+    return out
+
+
+def write_devlock(arch, out):
+    text = "# release %s\n# build-time -dev packages for the cross sysroot; scripts/alpine-dev.py lock\n" % lk.REL
+    for n in sorted(out):
+        p = out[n]
+        text += "pkg %s %s %s %s %s -\n" % (n, p["ver"], p["repo"], p["C"], p["sha256"])
+    try:
+        if open(devlock_path(arch)).read() == text:
+            return                    # same versions and hashes: the file stays as it is
+    except OSError:
+        pass
     with open(devlock_path(arch), "w") as f:
-        f.write("# release %s\n# build-time -dev packages for the cross sysroot; scripts/alpine-dev.py lock\n" % lk.REL)
-        for n in sorted(out):
-            p = out[n]
-            f.write("pkg %s %s %s %s %s -\n" % (n, p["ver"], p["repo"], p["C"], p["sha256"]))
+        f.write(text)
+
+
+def cmd_lock(arch):
+    lock, _, _ = lk.read_lock(arch)
+    out = dev_entries(arch, lock, lk.load_index(arch, True))
+    write_devlock(arch, out)
     print("%s: %d -dev packages" % (arch, len(out)))
 
 

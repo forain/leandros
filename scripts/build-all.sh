@@ -65,6 +65,10 @@ echo "🚀 LeandrOS Build Process Started"
 echo "🏗️  Architecture(s): $ARCH"
 
 ROOT_DIR="$PWD"
+# Alpine packages: compare the locks with Alpine's current indexes (a few requests). A pinned version Alpine no longer
+# serves is followed (every lock moves to what Alpine serves now, the upgraded packages are listed) in a normal build;
+# LEANDROS_APK_LOCKED=1 (farm, merge queue, speed tests) builds the committed locks exactly; offline: lock + cache.
+python3 "$ROOT_DIR/scripts/alpine-pins.py" ensure || exit 1
 # COSMIC from Alpine/leandros-apk packages (default); 1 = cross-build it from source (m6-session-bins, ../cosmic-epoch)
 COSMIC_FROM_SOURCE="${LEANDROS_COSMIC_FROM_SOURCE:-0}"
 export LEANDROS_COSMIC_FROM_SOURCE="$COSMIC_FROM_SOURCE"

@@ -1,25 +1,27 @@
 #!/usr/bin/env python3
-"""The pinned Alpine packages of every lock in ports/alpine: are they still served, and copies of them (stdlib only).
+"""The pinned Alpine packages of every lock in ports/alpine, and how they follow Alpine edge (stdlib only).
 
+  alpine-pins.py follow [--dry-run] [--list <file>]
+                                      move ALL locks (both architectures, dev locks, toolchain, firmware) to what Alpine
+                                      serves now, with the resolver of alpine-lock.py, both architectures from the same
+                                      index state; prints a table (package, old, new, where). A package with the same
+                                      version and hash leaves its file unchanged. Our own packages (repository `leandros`)
+                                      are kept when Alpine is ahead of them: "own package behind". ports/alpine/holdback
+                                      keeps single packages where they are (name, date, reason).
+  alpine-pins.py status               compare the locks with the APKINDEX files only (6 requests): exit 0 every pinned
+                                      version is served, 1 some are gone, 3 no answer (offline)
+  alpine-pins.py ensure               what build-all.sh runs: LEANDROS_APK_LOCKED=1 does nothing (the committed locks are
+                                      built exactly), offline warns (lock + cache), a vanished pin runs follow
   alpine-pins.py check [--quiet]      ask the package repositories for every pin (HEAD, a few per second) and list those
-                                      that vanished. Exit 0: all served; 1: some vanished, a clean build still works
-                                      (mirror or permanent source); 2: a clean build fails; 3: no clear answer (network)
-  alpine-pins.py export <dir> [--all] [--fetch]
-                                      put every cached pin into <dir> as <sha256>.apk (hard link, else copy). <dir> is a
-                                      mirror: LEANDROS_APK_MIRRORS=<dir>, or copied to / served to another machine.
-                                      linux-firmware is left out unless --all (only for our own machines, never public);
-                                      --fetch downloads what the cache lacks
-  alpine-pins.py plan                 what a public mirror would hold: counts, sizes, licences, and what stays out
-  alpine-pins.py publish [--upload]   upload to the releases alpine-pins-<first hex digit> of $LEANDROS_PINS_REPO
-                                      (forain/leandros-apk) what they lack; prints the commands unless --upload is given
+                                      that vanished. Exit 0: all served; 1: some vanished; 3: no clear answer (network)
 """
 import collections
+import email.utils
+import fcntl
 import importlib.util
 import os
-import shutil
-import subprocess
 import sys
-import tempfile
+import tarfile
 import time
 import urllib.error
 import urllib.request
@@ -30,14 +32,14 @@ import alpine_firmware as fw  # noqa: E402
 
 lk = fw.lk
 PAUSE = float(os.environ.get("LEANDROS_PINS_PAUSE", "0.05"))   # seconds between two requests
-# The public mirror takes a package only when every term of its licence is listed here: an unknown one stays out.
-FREE = set("""0BSD AFL-2.1 Apache-2.0 BSD BSD-2-Clause BSD-3-Clause BSD-3-Clause-Attribution BSD-3-Clause-Clear BSD-4-Clause
- BSL-1.0 Beerware Bitstream-Vera CC-BY-SA-4.0 CC0-1.0 FTL GPL-2.0-only GPL-2.0-or-later GPL-3.0-only GPL-3.0-or-later HPND
- HPND-sell-variant ICU IJG ISC LGPL-2.0-only LGPL-2.0-or-later LGPL-2.1-only LGPL-2.1-or-later LGPL-3.0-only
- LGPL-3.0-or-later LLVM-exception Libpng MIT MIT-open-group MPL-1.1 MPL-2.0 NCSA OFL-1.1 OLDAP-2.8 OpenSSL Public-Domain
- SGI-B-2.0 SSH-OpenSSH Unlicense WTFPL X11 XFree86-1.1 Zlib blessing bzip2-1.0.6 curl
- LicenseRef-AOM-Patent-1.0 LicenseRef-Public-Domain LicenseRef-encodings-Public-Domain
- LicenseRef-digital-equipment-corporation""".split())
+HOLD = "holdback"                                                # ports/alpine/holdback: <name> <YYYY-MM-DD> <reason>
+
+
+def toolchain_lock():
+    spec = importlib.util.spec_from_file_location("tlock", os.path.join(HERE, "toolchain", "toolchain-lock.py"))
+    tl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tl)
+    return tl
 
 
 def all_pins():
@@ -48,9 +50,7 @@ def all_pins():
         k = (arch, p["repo"], p["name"], p["ver"], p["sha256"])
         out.setdefault(k, dict(p, arch=arch, locks=[]))["locks"].append(lock)
 
-    spec = importlib.util.spec_from_file_location("tlock", os.path.join(HERE, "toolchain", "toolchain-lock.py"))
-    tl = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(tl)
+    tl = toolchain_lock()
     for arch in lk.ARCHS:
         for p in lk.read_lock(arch)[0].values():
             add(arch + ".lock", arch, p)
@@ -70,6 +70,312 @@ def all_pins():
     return sorted(out.values(), key=lambda p: (p["arch"], p["name"]))
 
 
+# ---- the indexes ---------------------------------------------------------------------------------
+def fetch_index(url, dest):
+    """True when `dest` now holds the current index (downloaded, or the server says it did not change), False: no answer."""
+    hdr = {"User-Agent": "curl/8"}
+    if os.path.exists(dest):
+        hdr["If-Modified-Since"] = email.utils.formatdate(os.path.getmtime(dest), usegmt=True)
+
+    def go():
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=60) as r:
+                data, lm = r.read(), r.headers.get("Last-Modified")
+        except urllib.error.HTTPError as ex:
+            if ex.code == 304:
+                return
+            raise
+        tmp = "%s.part.%d" % (dest, os.getpid())
+        with open(tmp, "wb") as f:
+            f.write(data)
+        if lm:
+            t = email.utils.parsedate_to_datetime(lm).timestamp()
+            os.utime(tmp, (t, t))
+        os.replace(tmp, dest)
+
+    try:
+        lk.netretry.retry(go, url)
+        return True
+    except Exception as ex:  # noqa: BLE001
+        print("alpine-pins: no answer for %s (%s)" % (url, ex), file=sys.stderr)
+        return False
+
+
+def fetch_indexes():
+    """Download the APKINDEX of every repository and architecture. True only when all of them answered."""
+    ok = True
+    for arch in lk.ARCHS:
+        for repo in lk.REPOS:
+            dest = os.path.join(lk.adir(arch), "APKINDEX-%s-%s.tar.gz" % (lk.REL, repo))
+            ok = fetch_index("%s/APKINDEX.tar.gz" % lk.repo_url(repo, arch), dest) and ok
+    return ok
+
+
+def served(arch):
+    """{repo: {(name, version)}} listed by the cached indexes (Alpine's, plus the leandros repository's superseded builds)."""
+    out = {}
+    for repo in lk.REPOS:
+        p = os.path.join(lk.adir(arch), "APKINDEX-%s-%s.tar.gz" % (lk.REL, repo))
+        s = out[repo] = set()
+        if not os.path.exists(p):
+            continue
+        name = None
+        for line in tarfile.open(p).extractfile("APKINDEX").read().decode().split("\n"):
+            if line.startswith("P:"):
+                name = line[2:]
+            elif line.startswith("V:"):
+                s.add((name, line[2:]))
+    return out
+
+
+def vanished_pins():
+    """Pins whose version no index lists any more: [pin]."""
+    sv = {a: served(a) for a in lk.ARCHS}
+    return [p for p in all_pins() if (p["name"], p["ver"]) not in sv[p["arch"]].get(p["repo"], ())]
+
+
+def cmd_status():
+    all_pins()
+    if not fetch_indexes():
+        print("alpine-pins: WARNING: no complete answer from Alpine; the locks cannot be compared", file=sys.stderr)
+        return 3
+    gone = vanished_pins()
+    for p in gone:
+        print("gone  %-8s %s %s (%s)" % (p["arch"], p["name"], p["ver"], ", ".join(p["locks"])))
+    print("alpine-pins: %d pinned versions are no longer served" % len(gone) if gone
+          else "alpine-pins: every pinned version is still served")
+    return 1 if gone else 0
+
+
+# ---- follow ----------------------------------------------------------------------------------------
+def read_holdback():
+    """{name: (date, reason)} of ports/alpine/holdback."""
+    out = {}
+    for line in lk.read_list(os.path.join(lk.ADIR, HOLD)):
+        t = line.split(None, 2)
+        if len(t) < 3:
+            lk.die("%s: a line needs <name> <YYYY-MM-DD> <reason>: %r" % (HOLD, line))
+        out[t[0]] = (t[1], t[2])
+    return out
+
+
+def resolve_keep(arch, idx, world, held, old, hold, notes):
+    """lk.resolve() over `idx`; a locked package that must stay (held back, or needed by one of our own packages that is
+    behind Alpine) replaces what the index offers. -> (chosen, held records)."""
+    keep = {n: old[n] for n in hold if n in old}
+    for _ in range(100):
+        use = dict(idx)
+        for n, p in keep.items():
+            try:
+                use[n] = lk.index_entry(arch, p)
+            except lk.PinGone as ex:
+                lk.die("%s: %s %s must stay (held back, or pinned by one of our own packages that is behind Alpine), but "
+                       "Alpine dropped it and the cache does not have it; rebuild our package in forain/leandros-apk first.\n%s"
+                       % (arch, n, p["ver"], ex))
+        try:
+            return lk.resolve(use, world, held)
+        except lk.NoProvider as ex:
+            _, name, op, ver = lk.parse_dep(ex.dep)
+            req, cand = use.get(ex.req), old.get(name)
+            if req is None or req["repo"] != "leandros" or cand is None or name in keep or not lk.satisfies(cand["ver"], op, ver):
+                raise
+            keep[name] = cand
+            notes.append("own package behind: %s needs %s %s, Alpine has %s; kept %s %s (%s)" % (
+                ex.req, name, ver or "", idx[name]["ver"] if name in idx else "no such package", name, cand["ver"], arch))
+    lk.die("%s: the own-package/hold-back loop does not end" % arch)
+
+
+def behind_notes(arch, chosen, idx):
+    """Own packages (repository leandros) that provide the name of a vanilla package Alpine has a newer version of. A
+    vanilla package our own package replaces next to it in the lock is an error: never mixed."""
+    notes = []
+    for n, p in sorted(chosen.items()):
+        if p["repo"] != "leandros":
+            continue
+        for pr in p["prov"]:
+            base, _, v = pr.partition("=")
+            q = idx.get(base)
+            if q is not None and q["repo"] != "leandros" and v and lk.vcmp(q["ver"], v) > 0:
+                notes.append("own package behind: %s %s provides %s %s, Alpine has %s (%s)" % (n, p["ver"], base, v, q["ver"], arch))
+        if "-leandros" in n:
+            base = n.replace("-leandros", "", 1)
+            if base in chosen and chosen[base]["repo"] != "leandros":
+                lk.die("%s: %s replaces %s, but the vanilla %s %s is in the lock too; never mixed" % (arch, n, base, base, chosen[base]["ver"]))
+    return notes
+
+
+def new_lock(arch, chosen, old):
+    """Lock entries for `chosen`; an entry with the same version and control checksum is the old one (same hash)."""
+    pkgs = {}
+    for n, p in sorted(chosen.items()):
+        o = old.get(n)
+        if o is not None and o["ver"] == p["ver"] and o["C"] == p["C"]:
+            pkgs[n] = o
+            continue
+        e = {"name": n, "ver": p["ver"], "repo": p["repo"], "C": p["C"], "sha256": "", "scripts": []}
+        f = lk.apk_path(arch, e)
+        if not os.path.exists(f):
+            lk.download("%s/%s" % (lk.repo_url(p["repo"], arch), lk.apk_name(e)), f)
+        e["sha256"] = lk.sha256_file(f)
+        c, e["scripts"] = lk.control_info(f)
+        if c != p["C"]:
+            lk.die("%s: control checksum %s != index %s" % (n, c, p["C"]))
+        pkgs[n] = e
+    return pkgs
+
+
+def follow_lock(arch, notes):
+    """Rewrite <arch>.lock when it changed (and regenerate its generated tar); -> True when it did."""
+    old, oldheld, gen = lk.read_lock(arch)
+    idx = lk.load_index(arch, True)
+    chosen, heldrec = resolve_keep(arch, idx, lk.world_for(arch), set(lk.read_list(os.path.join(lk.ADIR, "held"))),
+                                   old, read_holdback(), notes)
+    notes += behind_notes(arch, chosen, idx)
+    pkgs = new_lock(arch, chosen, old)
+    heldrec = sorted(set(heldrec))
+    if pkgs == old and heldrec == sorted(set(oldheld)):
+        return False
+    lk.write_lock(arch, pkgs, heldrec, gen)
+    bad = lk.policy_violations(pkgs)
+    if bad:
+        lk.die("maintainer scripts not allowed (ports/alpine/scriptallow): " + "; ".join(bad))
+    lk.cmd_generated(arch)
+    return True
+
+
+def alpine_dev():
+    spec = importlib.util.spec_from_file_location("alpine_dev", os.path.join(HERE, "alpine-dev.py"))
+    ad = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ad)
+    ad.lk = lk                       # one resolver state (release, cache, index) for every lock
+    return ad
+
+
+def follow_dev(arch, notes):
+    ad = alpine_dev()
+    old = {}
+    for line in open(ad.devlock_path(arch)):
+        t = line.split()
+        if t and t[0] == "pkg":
+            old[t[1]] = {"name": t[1], "ver": t[2], "repo": t[3], "C": t[4], "sha256": t[5], "scripts": []}
+    behind = []
+    out = ad.dev_entries(arch, lk.read_lock(arch)[0], lk.load_index(arch, True), old, behind)
+    notes += ["own package behind: -dev %s (%s)" % (b, arch) for b in behind]
+    ad.write_devlock(arch, out)
+
+
+def follow_toolchain():
+    toolchain_lock().refresh()
+
+
+def follow_firmware():
+    """firmware.lock again, only when a firmware package has another version (it asks the permanent sources for every file)."""
+    _, pkgs = fw.read_lock()
+    for arch in lk.ARCHS:
+        idx = lk.load_index(arch, True)
+        for (a, n), p in pkgs.items():
+            if a == arch and (n not in idx or idx[n]["ver"] != p["ver"]):
+                fw.cmd_refresh(True)
+                return
+
+
+def snapshot():
+    """{(lock, arch, name): version} over every lock."""
+    d = {}
+    for p in all_pins():
+        for lock in p["locks"]:
+            d[(lock, p["arch"], p["name"])] = p["ver"]
+    return d
+
+
+def lock_files():
+    return [os.path.join(lk.ADIR, f) for f in sorted(os.listdir(lk.ADIR)) if f.endswith((".lock", ".devlock"))]
+
+
+def table(before, after):
+    """Rows (name, old, new, where); an identical change in both architectures is one row."""
+    rows = collections.defaultdict(set)
+    for k in set(before) | set(after):
+        a, b = before.get(k), after.get(k)
+        if a != b:
+            lock, arch, name = k
+            kind = lock.split(".")[0]
+            rows[(name, a or "-", b or "-")].add(arch if kind in lk.ARCHS else "%s %s" % (kind, arch))
+    out = []
+    for (name, a, b), where in sorted(rows.items()):
+        w = sorted(where)
+        out.append((name, a, b, "both" if w == sorted(lk.ARCHS) else ", ".join(w)))
+    return out
+
+
+def follow(dry=False, fetch=True, listfile=None):
+    all_pins()
+    rel = lk.REL
+    if fetch and not fetch_indexes():
+        lk.die("no complete answer from Alpine; the locks stay as they are (both architectures need the same index state)")
+    before = snapshot()
+    saved = {f: open(f, "rb").read() for f in lock_files()}
+    notes = []
+    try:
+        for step in (lambda a: follow_lock(a, notes), lambda a: follow_dev(a, notes)):
+            for arch in lk.ARCHS:
+                lk.REL = rel
+                step(arch)
+        lk.REL = rel
+        follow_toolchain()
+        lk.REL = rel
+        follow_firmware()
+        after = snapshot()
+    finally:
+        if dry:
+            for f, b in saved.items():
+                with open(f, "wb") as fh:
+                    fh.write(b)
+    rows = table(before, after)
+    if rows:
+        w = max(len(r[0]) for r in rows)
+        print("%-*s  %-18s %-18s %s" % (w, "package", "old", "new", "where"))
+        for r in rows:
+            print("%-*s  %-18s %-18s %s" % ((w,) + r))
+    up = {(n, b) for n, a, b, _ in rows if a != "-" and b != "-"}
+    print("alpine-pins follow: %d upgraded, %d added, %d removed%s" % (
+        len(up), len({n for n, a, b, _ in rows if a == "-"}), len({n for n, a, b, _ in rows if b == "-"}),
+        " (dry run, nothing written)" if dry else ""))
+    for n in sorted(set(notes)):
+        print(n)
+    for n, (date, why) in sorted(read_holdback().items()):
+        print("held back: %s since %s: %s" % (n, date, why))
+    if listfile:
+        with open(listfile, "w") as f:
+            for n, a, b, wh in rows:
+                f.write("%s\t%s\t%s\t%s\n" % (n, a, b, wh))
+            for n in sorted(set(notes)):
+                f.write("# %s\n" % n)
+    return 0
+
+
+# ---- build hook ----------------------------------------------------------------------------------
+def cmd_ensure():
+    if os.environ.get("LEANDROS_APK_LOCKED") == "1":
+        print("alpine-pins: LEANDROS_APK_LOCKED=1: building exactly the committed locks (cache, then Alpine; a missing "
+              "version stops the build, `scripts/alpine-pins.py follow` moves the locks)")
+        return 0
+    os.makedirs(lk.CACHE, exist_ok=True)
+    with open(os.path.join(lk.CACHE, ".follow.lock"), "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)   # two builds never follow at once
+        r = cmd_status()
+        if r == 3:
+            print("alpine-pins: WARNING: offline or Alpine does not answer; building the committed locks with the cache", file=sys.stderr)
+            return 0
+        if r == 0:
+            return 0
+        print("alpine-pins: following Alpine: every lock moves to the versions it serves now; the packages below are UPGRADED "
+              "in this build (the working tree's ports/alpine changed; commit it, or `git checkout ports/alpine` to undo)")
+        follow(fetch=False)
+    return 0
+
+
+# ---- check -----------------------------------------------------------------------------------------
 def exists(url):
     """True, False (the server says no such file) or None (no answer)."""
     time.sleep(PAUSE)
@@ -86,7 +392,7 @@ def exists(url):
 
 
 def cmd_check(quiet):
-    gone, lost, unknown, total = collections.Counter(), 0, 0, collections.Counter()
+    gone, unknown, total = collections.Counter(), 0, collections.Counter()
     for p in all_pins():
         for lock in p["locks"]:
             total[lock] += 1
@@ -100,156 +406,31 @@ def cmd_check(quiet):
             continue
         for lock in p["locks"]:
             gone[lock] += 1
-        alt = [exists(lk.mirror_url(m, p["sha256"])) for m in lk.mirrors()]
-        if any(alt):
-            how = "on a mirror"
-        elif p["locks"] == ["firmware.lock"]:
-            fw.read_lock()
+        how = "Alpine no longer serves it; `alpine-pins.py follow` moves the lock"
+        if p["locks"] == ["firmware.lock"]:
             urls = [fw.read_lock.files.get((p["arch"], e["dest"]), ("", "-"))[1]
                     for e in fw.read_list(p["arch"]) if e["pkg"] == p["name"] and e["dest"] != "-"]
             ans = [u != "-" and exists(u) for u in urls]
-            how = "its files are at their permanent sources" if all(ans) else None if False in ans else "?"
-        else:
-            how = "?" if None in alt else None
-        if how == "?":
-            unknown += 1
-            how = "vanished, mirror or permanent source gave no answer"
-        elif how is None:
-            lost += 1
-            how = "LOST: only the caches of our machines have it"
-        if not quiet or how.startswith("LOST"):
+            how = "its files are at their permanent sources" if all(ans) else "a file has no permanent source"
+        if not quiet:
             print("vanished   %s (%s): %s" % (where, ", ".join(p["locks"]), how))
     for lock in sorted(total):
         print("%s: %d of %d pins vanished" % (lock, gone[lock], total[lock]))
-    print("alpine-pins: %d without any source, %d without an answer" % (lost, unknown))
-    return 2 if lost else 3 if unknown else 1 if gone else 0
-
-
-def is_firmware(p):
-    return "firmware" in p["name"]
-
-
-def cmd_export(dest, everything, fetch):
-    os.makedirs(dest, exist_ok=True)
-    n, size, missing = 0, 0, []
-    for p in all_pins():
-        if is_firmware(p) and not everything:
-            continue
-        out = os.path.join(dest, p["sha256"] + ".apk")
-        if not os.path.exists(out):
-            f = lk.fetch_pinned(p["arch"], p, p["locks"][0]) if fetch else lk.apk_path(p["arch"], p)
-            if not os.path.exists(f) or lk.sha256_file(f) != p["sha256"]:
-                missing.append("%s %s" % (p["arch"], lk.apk_name(p)))
-                continue
-            tmp = "%s.part.%d" % (out, os.getpid())
-            try:
-                os.link(f, tmp)
-            except OSError:
-                shutil.copyfile(f, tmp)
-            os.replace(tmp, out)
-        n += 1
-        size += os.path.getsize(out)
-    print("%s: %d packages, %d MB" % (dest, n, size // 10**6))
-    for m in missing:
-        print("not in the cache: " + m)
-    return 1 if missing else 0
-
-
-def licence_terms(text):
-    return {t for t in text.replace("(", " ").replace(")", " ").split() if t not in ("AND", "OR", "WITH")}
-
-
-def public_set():
-    """(take, leave): pins for the public mirror with size/licence/origin, and [(pin, reason)] that stay out."""
-    take, leave, seen = [], [], set()
-    for p in all_pins():
-        if p["sha256"] in seen:
-            continue
-        seen.add(p["sha256"])
-        if is_firmware(p):
-            leave.append((p, "firmware; its files have permanent sources (firmware.lock)"))
-            continue
-        if p["repo"] == "leandros":
-            leave.append((p, "our own repository, which we do not delete from"))
-            continue
-        f = lk.fetch_pinned(p["arch"], p, p["locks"][0])
-        info = lk.pkginfo(f)
-        p.update(file=f, size=os.path.getsize(f), licence=" ".join(info.get("license", ["?"])),
-                 origin=(info.get("origin") or [p["name"]])[0], commit=(info.get("commit") or ["?"])[0])
-        bad = licence_terms(p["licence"]) - FREE
-        if bad:
-            leave.append((p, "licence not on the list: " + " ".join(sorted(bad))))
-        else:
-            take.append(p)
-    return take, leave
-
-
-def cmd_plan():
-    take, leave = public_set()
-    print("mirror: %d files, %d MB" % (len(take), sum(p["size"] for p in take) // 10**6))
-    lic = collections.defaultdict(list)
-    for p in take:
-        lic[p["licence"]].append(p)
-    for k in sorted(lic, key=lambda k: -len(lic[k])):
-        print("  %4d files %5d MB  %s" % (len(lic[k]), sum(p["size"] for p in lic[k]) // 10**6, k))
-    print("left out: %d" % len(leave))
-    for p, why in leave:
-        if p["repo"] != "leandros":
-            print("  %s %s: %s" % (p["arch"], lk.apk_name(p), why))
-    return 0
-
-
-def cmd_publish(upload):
-    repo = os.environ.get("LEANDROS_PINS_REPO", "forain/leandros-apk")
-    take, _ = public_set()
-    with tempfile.TemporaryDirectory() as td:
-        for s1 in "0123456789abcdef":
-            tag = "alpine-pins-" + s1
-            r = subprocess.run(["gh", "release", "view", tag, "-R", repo, "--json", "assets", "--jq", ".assets[].name"],
-                               capture_output=True, text=True)
-            if r.returncode and "not found" not in r.stderr:
-                lk.die("gh release view %s: %s" % (tag, r.stderr.strip()))
-            have = set(r.stdout.split())
-            todo = [p for p in take if p["sha256"][0] == s1 and p["sha256"] + ".apk" not in have]
-            print("%s: %d there, %d to upload (%d MB)" % (tag, len(have), len(todo), sum(p["size"] for p in todo) // 10**6))
-            if not todo:
-                continue
-            if len(have) + len(todo) + 1 > 1000:
-                lk.die("%s would pass GitHub's limit of 1000 files" % tag)
-            # what each file is and where its source is: the aports commit names the exact sources and patches
-            idx = os.path.join(td, "SOURCES-%s.tsv" % time.strftime("%Y%m%d%H%M%S"))
-            with open(idx, "w") as f:
-                f.write("sha256\tarch\tpackage\tlicence\taports\n")
-                for p in todo:
-                    f.write("%s\t%s\t%s\t%s\thttps://gitlab.alpinelinux.org/alpine/aports/-/tree/%s/%s/%s\n" % (
-                        p["sha256"], p["arch"], lk.apk_name(p), p["licence"], p["commit"], p["repo"], p["origin"]))
-            cmds = []
-            if r.returncode:
-                cmds.append(["gh", "release", "create", tag, "-R", repo, "--latest=false", "--title", tag, "--notes",
-                             "Unmodified Alpine packages pinned by LeandrOS, by sha256. SOURCES-*.tsv names each package, its licence and its source."])
-            files = [idx]
-            for p in todo:
-                files.append(os.path.join(td, p["sha256"] + ".apk"))
-                os.symlink(p["file"], files[-1])
-            cmds += [["gh", "release", "upload", tag, "-R", repo] + files[i:i + 50] for i in range(0, len(files), 50)]
-            for c in cmds:
-                if upload:
-                    subprocess.run(c, check=True)
-                else:
-                    print("  would run: " + " ".join(c[:7]) + (" ... (%d files)" % (len(c) - 6) if c[2] == "upload" else ""))
-    return 0
+    print("alpine-pins: %d without an answer" % unknown)
+    return 3 if unknown else 1 if gone else 0
 
 
 def main(argv):
     c, rest = (argv[1] if len(argv) > 1 else ""), argv[2:]
     if c == "check":
         return cmd_check("--quiet" in rest)
-    if c == "export" and rest and not rest[0].startswith("-"):
-        return cmd_export(os.path.abspath(rest[0]), "--all" in rest, "--fetch" in rest)
-    if c == "plan":
-        return cmd_plan()
-    if c == "publish":
-        return cmd_publish("--upload" in rest)
+    if c == "status":
+        return cmd_status()
+    if c == "ensure":
+        return cmd_ensure()
+    if c == "follow":
+        lst = rest[rest.index("--list") + 1] if "--list" in rest else None
+        return follow("--dry-run" in rest, True, lst)
     lk.die(__doc__)
 
 
