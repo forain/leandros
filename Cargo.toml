@@ -33,6 +33,7 @@ members = [
     "lib/fscrc",
     "lib/xfs-core",
     "lib/xfs-log",
+    "lib/fat-core",
     "lib/instsetup",
     "lib/kmod-abi",
     "lib/kmod-fs",

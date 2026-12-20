@@ -190,6 +190,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fat-core"
+version = "0.1.0"
+
+[[package]]
 name = "fscore"
 version = "0.1.0"
 dependencies = [
