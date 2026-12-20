@@ -1134,6 +1134,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     // home volume attached, /home is the root's own and they run there.
     mkdir(F2FS_DIR.as_ptr(), 0o755);
 
+    if !test_pipe_epipe(b"pipe_epipe_sigpipe\0") { failures += 1; }
     if !test_fifo_f2fs() { failures += 1; }
     if !test_dup2_last_ref_mounted(b"dup2_last_ref_mounted\0") { failures += 1; }
     if !test_export_vs_sibling_close(b"export_vs_sibling_close\0") { failures += 1; }
@@ -6024,5 +6025,68 @@ unsafe fn test_partial_fault_pipe() -> bool {
     if r != -1 || get_errno() != EFAULT { ok = false; ps_fail(b"pfault", b"pipe write inside hole is EFAULT", r); }
     close(p[0]); close(p[1]);
     munmap(b, 8192);
+    report(name, ok)
+}
+
+/// Wait up to `ms` for `pid`; the wstatus, or None after a SIGKILL of a child that is still blocked.
+unsafe fn pipe_wait_timeout(pid: i32, ms: u32) -> Option<i32> {
+    let mut st: i32 = -1;
+    let mut waited = 0;
+    while waited < ms {
+        if wait4(pid, &mut st as *mut i32, 1 /* WNOHANG */, core::ptr::null_mut()) == pid { return Some(st); }
+        usleep(10_000);
+        waited += 10;
+    }
+    syscall2(SYS_KILL_, pid as usize, 9);
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    None
+}
+
+unsafe fn pipe_sigpipe_disp(ignore: bool) {
+    let mut act = [0u64; 4];
+    act[0] = if ignore { 1 } else { 0 };
+    syscall4(SYS_RT_SIGACTION_, 13, act.as_ptr() as usize, 0, 8);
+}
+
+/// Pipe write with no reader: EPIPE + SIGPIPE (default action kills; SIG_IGN leaves EPIPE only; POLLERR on the
+/// write end), also for a writer blocked on a full pipe whose last reader (a forked child holding the end) then exits.
+/// Every case runs in a forked child with a timeout, so a writer that blocks forever fails instead of hanging the suite.
+unsafe fn test_pipe_epipe(name: &[u8]) -> bool {
+    let mut ok = true;
+    // which: 0 write after the reader closed, 1 blocked write woken by the last reader exiting; x ignore
+    for which in 0..2u32 {
+        for ignore in [false, true] {
+            let pid = fork();
+            if pid == 0 {
+                pipe_sigpipe_disp(ignore);
+                let mut fds = [0i32; 2];
+                if pipe(fds.as_mut_ptr()) != 0 { exit(2); }
+                let buf = [0x41u8; 4096];
+                if which == 0 {
+                    close(fds[0]);
+                    if poll1_(fds[1], 4) & 0x8 == 0 { exit(3); } // POLLERR on the write end
+                } else {
+                    let rd = fork();
+                    if rd == 0 { close(fds[1]); usleep(200_000); exit(0); } // the only reader left after the parent closes
+                    close(fds[0]);
+                }
+                let mut r = 0isize;
+                let mut total = 0usize;
+                while total < 1 << 20 {
+                    r = write(fds[1], buf.as_ptr(), buf.len());
+                    if r < 0 { break; }
+                    total += r as usize;
+                }
+                // SIG_IGN (or no signal yet): EPIPE after the reader is gone, never a short count forever.
+                exit(if r == -1 && get_errno() == EPIPE && (which == 1 || total == 0) { 0 } else { 1 });
+            }
+            let st = pipe_wait_timeout(pid, 5000);
+            let good = match st {
+                None => false,
+                Some(s) => if ignore { s == 0 } else { (s & 0x7f) == 13 },
+            };
+            if !good { ok = false; }
+        }
+    }
     report(name, ok)
 }

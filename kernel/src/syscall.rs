@@ -8540,7 +8540,18 @@ fn console_writev_from_user(pid: u32, fd: usize, iov_ptr: usize, iovcnt: usize) 
 }
 
 /// `append_held`: the caller (writev) already holds this fd's append lock.
+/// write(2) on a pipe or FIFO whose last reader is gone: EPIPE, and SIGPIPE to
+/// the writing thread (default action kills it; SIG_IGN or a blocked signal
+/// leaves only the EPIPE, as on Linux).
 fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, append_held: bool) -> isize {
+    let r = sys_write_inner(fd, buf_ptr, count, append_held);
+    if r == -32 && vfs::pipe_end_of(current_pid(), fd).is_some() {
+        let _ = sched::deliver_signal(current_pid(), 13, sched::task::SigInfo::KERNEL);
+    }
+    r
+}
+
+fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, append_held: bool) -> isize {
     let count = rw_clamp(buf_ptr, count);
     if count == 0 { return 0; }
 
