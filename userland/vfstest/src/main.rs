@@ -912,6 +912,63 @@ unsafe fn diskstats_cols() -> [u64; 17] {
     t
 }
 
+/// Every /proc/diskstats line as its 17 counters (in file order, at most 16 lines); returns the line count.
+unsafe fn diskstats_lines(out: &mut [[u64; 17]; 16]) -> usize {
+    let dn = read_proc(b"/proc/diskstats\0", core::ptr::addr_of_mut!(DS_BUF) as *mut u8, 4096);
+    let stats = core::slice::from_raw_parts(core::ptr::addr_of!(DS_BUF) as *const u8, dn);
+    let mut k = 0usize;
+    for sl in stats.split(|&c| c == b'\n') {
+        if k == out.len() { break; }
+        let g = sl.split(|&c| c == b' ').filter(|x| !x.is_empty()).skip(3);
+        let mut any = false;
+        out[k] = [0; 17];
+        for (i, v) in g.take(17).enumerate() {
+            any = true;
+            let mut n = 0u64;
+            for &d in v { if d.is_ascii_digit() { n = n * 10 + (d - b'0') as u64; } }
+            out[k][i] = n;
+        }
+        if any { k += 1; }
+    }
+    k
+}
+
+#[cfg(target_arch = "aarch64")] const NR_FSYNC: usize = 82;
+#[cfg(target_arch = "x86_64")] const NR_FSYNC: usize = 74;
+/// Device requests per small fsync: 20 appends of 4 KiB, each followed by fsync, on the f2fs volume. The busiest
+/// device line must show at most 3.5 writes and 1.25 flushes per fsync (measured: 3 writes = data, node, checkpoint
+/// pack; 1 flush). A write-back or commit path that issues one more request per fsync (lane pcfsync) fails here;
+/// the times of those requests are not deterministic, their number is.
+unsafe fn test_fsync_small_io() -> bool {
+    let name = b"fsync_small_io\0";
+    const N: u64 = 20;
+    let mut pb = [0u8; 96];
+    let path = mkpath(&mut pb, b"/home/.vfstest/fsio", b"");
+    unlink(path);
+    let fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o644);
+    if fd < 0 { return report(name, false); }
+    let chunk = [0x5au8; 4096];
+    let mut ok = write(fd, chunk.as_ptr(), chunk.len()) == chunk.len() as isize && syscall1(NR_FSYNC, fd as usize) == 0;
+    syscall1(leandros_libc::syscall::nr::SYNC, 0);
+    let mut a = [[0u64; 17]; 16];
+    let mut b = [[0u64; 17]; 16];
+    let na = diskstats_lines(&mut a);
+    for _ in 0..N {
+        if write(fd, chunk.as_ptr(), chunk.len()) != chunk.len() as isize || syscall1(NR_FSYNC, fd as usize) != 0 { ok = false; break; }
+    }
+    let nb = diskstats_lines(&mut b);
+    close(fd);
+    unlink(path);
+    if na != nb || na == 0 { return report(name, false); }
+    let mut best = (0u64, 0u64);
+    for i in 0..na {
+        let w = b[i][4].saturating_sub(a[i][4]);
+        if w > best.0 { best = (w, b[i][15].saturating_sub(a[i][15])); }
+    }
+    if best.0 < N || best.0 * 2 > N * 7 || best.1 * 4 > N * 5 { ok = false; }
+    report(name, ok)
+}
+
 /// Sum of the "sectors written" column (7th counter) over /proc/diskstats.
 unsafe fn diskstats_wsectors() -> u64 {
     let dn = read_proc(b"/proc/diskstats\0", core::ptr::addr_of_mut!(DS_BUF) as *mut u8, 4096);
@@ -1191,6 +1248,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_blockdev_full_read() { failures += 1; }
     if !test_proc_partitions() { failures += 1; }
     if !test_proc_diskstats() { failures += 1; }
+    if !test_fsync_small_io() { failures += 1; }
     if !test_rmdir() { failures += 1; }
     if !test_pathsem_on(b"/tmp", b"pathsem_tmpfs\0") { failures += 1; }
     if !test_pathsem_on(b"/home/.vfstest", b"pathsem_f2fs\0") { failures += 1; }
