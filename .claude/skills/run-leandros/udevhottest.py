@@ -65,6 +65,9 @@ try:
     if type_marker("uh2", "udevhotb"): cb.log("PASS (c) keys after unplug reached the terminal")
     else: ok = False; cb.log("FAIL (c) /tmp/udevhotb not created")
     cb.save("3-after")
+    if not ok and cpid:   # diag: the libudev shim's own trace (LEANDROS_INPUT_TRACE_DIR) and the libraries the comp maps
+        cb.log("DIAG maps", cb.SER.cmd("grep -o '/[^ ]*\\(libudev\\|libinput\\|libseat\\)[^ ]*' /proc/%s/maps | sort -u" % cpid, 30).replace("\n", " | ")[-400:])
+        cb.log("DIAG shim", cb.SER.cmd("tail -n 40 /tmp/udevshim.%s.log 2>&1 | cut -c1-160" % cpid, 30).replace("\n", " | ")[-3000:])
 finally:
     cb.log("stop", cb.drv("stop")[-100:])
     cb.log("RESULT", "PASS" if ok else "FAIL")
