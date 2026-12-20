@@ -53,6 +53,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             if argc >= 4 { ALT_ARG = *argv.add(3); }
             return if test_death_residual() { 0 } else { 1 };
         }
+        // `memtest mapbench`: A/B timing of mmap + touch + munmap of a private tmpfs file (1, 16, 64 MiB).
+        if *a == b'm' && *a.add(1) == b'a' && *a.add(2) == b'p' && *a.add(3) == b'b' { return map_bench(); }
         // `memtest vmreuse`: only the VA-reuse and page-table-pruning checks.
         if *a == b'v' && *a.add(1) == b'm' && *a.add(2) == b'r' {
             let mut f = 0;
@@ -4231,15 +4233,54 @@ unsafe fn test_mincore_hole_huge_munmap() -> bool {
     report(name, bad == 0 && lost < 2 * MIB)
 }
 
+/// `memtest mapbench`: best-of-5 microseconds for mmap, touching every page (read, then one store each) and munmap of a
+/// private tmpfs file of 1, 16 and 64 MiB. One `[mapbench]` line per size.
+unsafe fn map_bench() -> i32 {
+    const MIB: usize = 1 << 20;
+    let path = b"/tmp/.mapbench\0";
+    let fd = open(path.as_ptr(), 0x40 | 0x2 | 0x200, 0o600);
+    if fd < 0 { return 2; }
+    let chunk = [0x5Au8; 65536];
+    for _ in 0..64 * 16 { if write(fd, chunk.as_ptr(), chunk.len()) != chunk.len() as _ { return 3; } }
+    for &mib in &[1usize, 16, 64] {
+        let size = mib * MIB;
+        let (mut tm, mut tt, mut tu) = (u64::MAX, u64::MAX, u64::MAX);
+        for _ in 0..5 {
+            let t0 = now_ns();
+            let p = mmap(core::ptr::null_mut(), size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
+            let t1 = now_ns();
+            if p as isize == -1 { return 4; }
+            let mut sum = 0u64;
+            let mut o = 0;
+            while o < size { sum += core::ptr::read_volatile(p.add(o)) as u64; o += PAGE; }
+            let mut o = 0;
+            while o < size { core::ptr::write_volatile(p.add(o), 1); o += PAGE; }
+            let t2 = now_ns();
+            munmap(p as _, size);
+            let t3 = now_ns();
+            if sum == 0 { return 5; }
+            tm = tm.min(t1 - t0); tt = tt.min(t2 - t1); tu = tu.min(t3 - t2);
+        }
+        say_kb(b"[mapbench] MiB=", mib);
+        say_kb(b" map_us=", (tm / 1000) as usize);
+        say_kb(b" touch_us=", (tt / 1000) as usize);
+        say_kb(b" munmap_us=", (tu / 1000) as usize);
+        write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    }
+    close(fd);
+    unlink(path.as_ptr());
+    0
+}
+
 /// A 64 MiB MAP_PRIVATE map of a tmpfs file must not need one contiguous 64 MiB
-/// block: with every free frame in 64 KiB holes (anonymous memory touched, then
-/// every other 64 KiB chunk unmapped) the eager copy of a tmpfs file used to
+/// block: with every free frame in 1 MiB holes (anonymous memory touched, then
+/// every other 1 MiB chunk unmapped) the eager copy of a tmpfs file used to
 /// fail with ENOMEM at order 14 although hundreds of MiB were free. Content,
 /// copy-on-write, the tail of the last page past EOF and fork are checked on
 /// the result.
 unsafe fn test_private_tmpfs_fragmented() -> bool {
     const MIB: usize = 1 << 20;
-    const CHUNK: usize = 16 * PAGE;
+    const CHUNK: usize = 256 * PAGE; // 1 MiB: kernel heap blocks (up to 256 KiB) must stay available
     let name = b"private_tmpfs_fragmented\0";
     let say = |m: &[u8]| { puts(m.as_ptr()); };
     let size = 64 * MIB - 100; // EOF inside the last page
@@ -4254,7 +4295,7 @@ unsafe fn test_private_tmpfs_fragmented() -> bool {
         lseek(fd, o as _, 0);
         if write(fd, mark.as_ptr(), 8) != 8 { say(b"  write failed\0"); ok = false; }
     }
-    // Fragment: touch everything but 40 MiB of free RAM, give back every other chunk.
+    // Fragment: touch everything but 40 MiB of free RAM, give back every other 1 MiB chunk.
     let free = free_ram();
     if free < 256 * MIB {
         say(b"  skipped: not enough free RAM\0");
