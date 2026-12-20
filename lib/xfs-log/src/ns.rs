@@ -21,9 +21,9 @@ use xfs_core::util::*;
 
 pub type Now = (i64, u32);
 
-const RES_BASE: u32 = 1 << 17;
+pub(crate) const RES_BASE: u32 = 1 << 17;
 
-fn res_for<D: LogDev>(xl: &XLog<D>, ino: u64, extra: usize) -> Result<u32> {
+pub(crate) fn res_for<D: LogDev>(xl: &XLog<D>, ino: u64, extra: usize) -> Result<u32> {
     let ip = xl.inode_view(ino)?;
     if ip[5] == FMT_EXTENTS || ip[5] == FMT_BTREE {
         fork_res(xl, ino, RES_BASE, extra)
@@ -33,7 +33,7 @@ fn res_for<D: LogDev>(xl: &XLog<D>, ino: u64, extra: usize) -> Result<u32> {
 }
 
 /// AGs a directory operation on `ino` may lock: its own and those of its mapped blocks.
-fn ags_of<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Vec<u32>> {
+pub(crate) fn ags_of<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Vec<u32>> {
     let sb = &xl.sb;
     let mut v = vec![sb.ino_agno(ino)];
     let ip = xl.inode_view(ino)?;
@@ -62,7 +62,7 @@ macro_rules! lock_or_cancel {
     };
 }
 
-fn lock_all<D: LogDev>(a: &mut Alloc<D>, mut ags: Vec<u32>) -> Result<()> {
+pub(crate) fn lock_all<D: LogDev>(a: &mut Alloc<D>, mut ags: Vec<u32>) -> Result<()> {
     ags.sort();
     ags.dedup();
     for ag in ags {
@@ -85,7 +85,7 @@ pub(crate) fn stamp<D: LogDev>(a: &mut Alloc<D>, ino: u64, now: Now, fields: &[u
     a.xl.log_inode(a.tp, ino)
 }
 
-fn nlink_add<D: LogDev>(a: &mut Alloc<D>, ino: u64, delta: i64) -> Result<u32> {
+pub(crate) fn nlink_add<D: LogDev>(a: &mut Alloc<D>, ino: u64, delta: i64) -> Result<u32> {
     let ip = a.xl.inode_mut(a.tp, ino)?;
     let n = be32(ip, 16) as i64 + delta;
     if !(0..=u32::MAX as i64).contains(&n) {
@@ -96,13 +96,13 @@ fn nlink_add<D: LogDev>(a: &mut Alloc<D>, ino: u64, delta: i64) -> Result<u32> {
     Ok(n as u32)
 }
 
-fn nlink_set<D: LogDev>(a: &mut Alloc<D>, ino: u64, n: u32) -> Result<()> {
+pub(crate) fn nlink_set<D: LogDev>(a: &mut Alloc<D>, ino: u64, n: u32) -> Result<()> {
     let ip = a.xl.inode_mut(a.tp, ino)?;
     ip[16..20].copy_from_slice(&n.to_be_bytes());
     a.xl.log_inode(a.tp, ino)
 }
 
-fn refuse_parent<D: LogDev>(xl: &XLog<D>) -> Result<()> {
+pub(crate) fn refuse_parent<D: LogDev>(xl: &XLog<D>) -> Result<()> {
     if xl.sb.features_incompat & INCOMPAT_PARENT != 0 {
         return Err(LogError::Unsupported("parent pointers (lane xfsattr)"));
     }
@@ -114,7 +114,7 @@ fn refuse_parent<D: LogDev>(xl: &XLog<D>) -> Result<()> {
 }
 
 /// A wide inode number: the planning of a new entry assumes the largest short-form entry.
-const WIDE: u64 = 1 << 33;
+pub(crate) const WIDE: u64 = 1 << 33;
 
 pub fn readdir<D: LogDev>(xl: &XLog<D>, dp: u64) -> Result<Vec<DEnt>> {
     Ok(Dir::load(xl, dp)?.list())
@@ -223,7 +223,7 @@ pub fn unlink<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Re
     let left = nlink_add(&mut a, e.ino, -1)?;
     stamp(&mut a, e.ino, now, &[48])?;
     stamp(&mut a, dp, now, &[40, 48])?;
-    if left == 0 {
+    if left == 0 && crate::ops_ns::ns_break() != crate::ops_ns::NS_BREAK_SKIP_UNLINKED {
         a.iunlink_insert(e.ino)?;
     }
     a.finish(&mut d)?;

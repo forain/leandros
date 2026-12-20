@@ -20,6 +20,7 @@ pub mod space;
 pub mod write;
 pub mod dir;
 pub mod ns;
+pub mod ops_ns;
 pub mod attr;
 pub mod resv;
 

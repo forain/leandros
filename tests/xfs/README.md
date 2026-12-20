@@ -479,3 +479,13 @@ value block must carry LSN -1 in its header (Linux's write verifier refuses 0 at
   `xfs_db`, Linux can free and write on it), and on a fresh read-write mount Linux holds back more than our per-AG floors
   (read-only mounts take no AG reservations, so statfs there says nothing). Linux also holds back its own reserved pool
   (5 % of the filesystem, at most 8192 blocks); ours is 1024 (`resv::pool_blocks`).
+
+## xfsns-test.sh (lane xfsw6: name operations)
+
+`xfsns-test.sh [N] [JOBS] [BASE_SEED]` runs `cargo test --test opsns` (errno table, refusals before anything is dirty,
+model workloads, a crash at every log write recovered by this crate, full-disk cases, negative controls) and then the same
+script (`lib/xfs-log/tests/ns-script.txt`) on Linux (`nsexec.py` on a loop mount of an image file) and on our writer: same
+errno per line (documented differences are written in the script as `=> LINUX/OURS`), same tree, Linux reads our image as
+xfs-core does, `xfs_repair -n` clean. N seeded workloads with a crash at a random log write are replayed by this crate
+(replay, then replay + reclaim of the unlinked lists) and by Linux; clean-unmount seeds must mount without replay.
+`XFSNS_BREAK=1` (no unlinked list) must be caught.
