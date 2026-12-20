@@ -536,6 +536,9 @@ SUITES = {
     "cdev": ["/bin/cdevtest"],
     # lane jobrepro: terminal job control alone (also part of regress).
     "job": ["/bin/jobtest"],
+    # Console/VT writes and the syscall ABI, alone (lane kbound2 console write lock).
+    "vt": ["/bin/vttest"],
+    "syscall": ["/bin/syscalltest"],
     "waitreap": ["/bin/sigchldtest", "/bin/waittest", "/bin/jobtest", "/bin/pthreadtest churn 500"],
     # lane futexpoll: futex + poll lost-wake guard alone.
     "futex": ["/bin/futextest"],
@@ -750,7 +753,7 @@ SUITES = {
     # poll() cost bench (`pollbench`: ns per call, probes per woken call).
     "epollabi": ["/bin/epolltest abi", "/bin/polltest", "/bin/epolltest pollbench"],
     # UDP semantics and the EPOLLET edges of UDP/ICMP/TCP listeners (loopback).
-    "udp": ["/bin/udptest"],
+    "udp": ["/bin/udptest", "/bin/scmtest udpmax"],
     # Large TCP send/recv reserve/commit: byte-exact streams, close/RST stress, MSG_PEEK (lanes txresv/rxresv).
     "tcpresv": ["/bin/tcpresv"],
     "tcpstream": ["/bin/tcpstream 4"],
