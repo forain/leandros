@@ -707,14 +707,14 @@ impl DataIo {
     pub fn set_size_down<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, new: u64) -> Result<()> {
         let mut tp = xl.trans_alloc_blocks(RES, 0, Resv::Pool)?;
         let big = xl.sb.features_incompat & xfs_core::feature::INCOMPAT_BIGTIME != 0;
-        let ts = xfs_core::inode::Timestamp { sec: self.now.0, nsec: self.now.1 }.encode(big).to_be_bytes();
+        let now = self.now;
         let ip = xl.inode_mut(&mut tp, ino)?;
         let fl = be16(ip, 90);
         let nfl = if new == 0 { fl & !DIFLAG_PREALLOC } else { fl };
         ip[56..64].copy_from_slice(&new.to_be_bytes());
         ip[90..92].copy_from_slice(&nfl.to_be_bytes());
-        ip[40..48].copy_from_slice(&ts);
-        ip[48..56].copy_from_slice(&ts);
+        // the time format is the inode's own flag, not the volume's (an inode from before the feature was set is converted)
+        crate::ns::set_times(ip, big, now, &[40, 48]);
         xl.log_inode(&mut tp, ino)?;
         self.commit(xl, tp)
     }
