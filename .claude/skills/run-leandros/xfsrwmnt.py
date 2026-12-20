@@ -98,8 +98,8 @@ def mkimg(path, label, parent=0, size="512M"):
              "-d", "agcount=4", path])
     assert r.returncode == 0, r.stderr
     # populate with a real Linux mount (Alpine's mkfs.xfs -p crashes under musl, so no prototype file; same in both modes)
-    p = linuxtool.mount_run(path, "xfs", "cd /mnt/t && echo one > f1 && echo two > f2 && mkdir d && echo three > d/f3 && ln -s f1 sl "
-                            "&& chmod 644 f1 f2 d/f3 && chmod 755 d", writable=True)
+    p = linuxtool.mount_run(path, "xfs", "(cd /mnt/t && echo one > f1 && echo two > f2 && mkdir d && echo three > d/f3 && ln -s f1 sl "
+                            "&& chmod 644 f1 f2 d/f3 && chmod 755 d)", writable=True)
     assert p.returncode == 0, (p.stdout + p.stderr + p.kernel_log)[-400:]
     u = run(["xfs_db", "-r", "-c", "uuid", path]).stdout.split("=")[-1].strip()
     return u
