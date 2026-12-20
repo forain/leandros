@@ -20610,13 +20610,19 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) ->
     let out_console = (matches!(out_fd, 1 | 2) && !vfs::fd_redirected(pid, out_fd))
         || vfs::fd_is_console_stdio(pid, out_fd);
 
-    // If offset_ptr is given, seek in_fd to the caller-supplied offset.
+    // With an offset pointer the source is read positionally and in_fd's own
+    // position (and any thread sharing the descriptor) is left alone; the new
+    // offset is written back whatever the outcome, as sendfile(2) does.
+    let mut pos: u64 = 0;
     if offset_ptr != 0 {
         if !validate_user_buf(offset_ptr, 8) { return -14; }
-        let off = match sched::uaccess::read_user::<u64>(offset_ptr) { Some(v) => v as usize, None => return -14 };
-        let smsg = make_vfs_msg(vfs::VFS_LSEEK, &[in_fd as u64, off as u64, 0 /* SEEK_SET */]);
-        let pos = vfs_reply_val(&vfs::handle(&smsg, pid));
-        if pos < 0 { return pos; }
+        let off = match sched::uaccess::read_user::<i64>(offset_ptr) { Some(v) => v, None => return -14 };
+        if off < 0 { return -22; }
+        pos = off as u64;
+    }
+    if out_console {
+        let jc = tty_server::console_write_check();
+        if jc != 0 { return jc; }
     }
 
     // Transfer in up to 4 KiB chunks via a stack buffer (embedded in kernel stack).
@@ -20624,15 +20630,20 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) ->
     let mut buf = [0u8; CHUNK];
     let buf_ptr = buf.as_mut_ptr() as usize;
     let mut transferred: usize = 0;
+    let mut err: isize = 0;
 
     while transferred < count {
         let want = (count - transferred).min(CHUNK);
-        let rmsg = make_vfs_msg(vfs::VFS_READ, &[in_fd as u64, buf_ptr as u64, want as u64]);
-        let n = vfs_reply_val(&vfs::handle(&rmsg, pid));
+        let n = if offset_ptr != 0 {
+            pread_at(pid, in_fd, buf_ptr, want, (pos + transferred as u64) as usize)
+        } else {
+            let rmsg = make_vfs_msg(vfs::VFS_READ, &[in_fd as u64, buf_ptr as u64, want as u64]);
+            vfs_reply_val(&vfs::handle(&rmsg, pid))
+        };
         // A read error must not masquerade as a clean end-of-input. Only a
         // genuine 0 (EOF) ends the transfer; a negative errno is reported when
         // nothing has been moved yet, matching sendfile(2).
-        if n < 0 { if transferred == 0 { return n as isize; } else { break; } }
+        if n < 0 { if transferred == 0 { err = n as isize; } break; }
         if n == 0 { break; }
         let w = if out_console {
             // Per chunk, not per transfer: the source (a pipe, a socket) may
@@ -20647,22 +20658,21 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) ->
             vfs_reply_val(&vfs::handle(&wmsg, pid))
         };
         // What was read but not written goes back: a retry (EAGAIN, or the
-        // restart after ERESTARTSYS) must not skip it.
-        if w < n {
+        // restart after ERESTARTSYS) must not skip it. (Positional reads
+        // moved nothing.)
+        if w < n && offset_ptr == 0 {
             let back = w.max(0) - n;
             let m = make_vfs_msg(vfs::VFS_LSEEK, &[in_fd as u64, back as u64, 1 /* SEEK_CUR */]);
             let _ = vfs::handle(&m, pid);
         }
-        if w <= 0 { if transferred == 0 && w < 0 { return w as isize; } else { break; } }
+        if w <= 0 { if transferred == 0 && w < 0 { err = w as isize; } break; }
         transferred += w as usize;
     }
 
-    // Update *offset_ptr to reflect how many bytes were consumed.
-    if offset_ptr != 0 && transferred > 0 {
-        let off = match sched::uaccess::read_user::<u64>(offset_ptr) { Some(v) => v, None => return -14 };
-        unsafe { let _ = sched::uaccess::write_user::<u64>(offset_ptr, off + transferred as u64); }
+    if offset_ptr != 0 {
+        unsafe { let _ = sched::uaccess::write_user::<u64>(offset_ptr, pos + transferred as u64); }
     }
-
+    if err != 0 { return err; }
     transferred as isize
 }
 
