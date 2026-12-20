@@ -35,6 +35,7 @@ mod direct_hhdm;
 mod netwatch;
 mod tryboot;
 mod fstype;
+mod fsdetach;
 mod syscall;
 mod vdso;
 mod bpf;
