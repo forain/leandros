@@ -657,6 +657,13 @@ pub const WB_SMALL: usize = 8;
 /// means "no memory", which fsync, sync and umount would take for "everything written".
 pub fn writeback(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> (usize, usize) {
     if fm.policy != WritePolicy::Back || max == 0 { return (0, 0); }
+    // The common fsync: nothing, or a few pages, are dirty. Neither needs the 64-page heap buffers (two 2 KiB
+    // allocations and their clearing for every call); the stack batch of WB_SMALL is the same code.
+    let nd = fm.store.dirty_in(lo, hi);
+    if nd == 0 { return (0, 0); }
+    if nd <= WB_SMALL {
+        return writeback_in(fm, lo, hi, max, mapped, &mut [WbPage::EMPTY; WB_SMALL], &mut [NO_PAGE; WB_SMALL]);
+    }
     let (mut hb, mut hp): (Vec<WbPage>, Vec<DirtyPage>) = (Vec::new(), Vec::new());
     if !wb_nomem() && hb.try_reserve_exact(WB_BATCH).is_ok() && hp.try_reserve_exact(WB_BATCH).is_ok() {
         hb.resize(WB_BATCH, WbPage::EMPTY);
