@@ -29,7 +29,7 @@ MIRROR = "https://dl-cdn.alpinelinux.org/alpine"
 ROOTS = ["busybox-static", "attr", "acl", "musl", "f2fs-tools", "xfsprogs", "xfsprogs-extra", "e2fsprogs", "e2fsprogs-extra"]
 SKIP_PKGS = {"busybox", "busybox-binsh", "alpine-baselayout", "alpine-baselayout-data", "alpine-keys", "apk-tools",
              "alpine-release", "scanelf", "ssl_client"}
-MODULES = ["virtio_pci", "virtio_blk", "f2fs", "xfs", "ext4", "loop"]
+MODULES = ["virtio_pci", "virtio_blk", "f2fs", "xfs", "ext4", "loop", "vfat", "exfat", "nls_cp437", "nls_utf8", "nls_ascii", "nls_iso8859_1"]
 CONSOLE = {"x86_64": "ttyS0", "aarch64": "ttyAMA0"}
 
 
