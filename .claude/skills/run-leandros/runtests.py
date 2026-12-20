@@ -620,6 +620,8 @@ SUITES = {
                 # kexec tool: load + unload only (non-destructive).
                 # A blocking pipe write of >PIPE_BUF delivers every byte (lane pipefix).
                 "/bin/sh -c '[ \"$(dd if=/dev/zero bs=1M count=2 2>/dev/null | wc -c)\" = 2097152 ]'",
+                # A brace group / subshell in a pipeline runs concurrently with its reader: more output than the pipe holds must not deadlock (lane pipehang).
+                "/bin/sh -c '[ \"$({ dd if=/dev/zero bs=1M count=1 2>/dev/null; } | wc -c)\" = 1048576 ] && [ \"$( (dd if=/dev/zero bs=1M count=1 2>/dev/null | cat) | wc -c)\" = 1048576 ]'",
                 "/bin/sh -c '/bin/kexec -l /boot/kexec --initrd=/boot/kexec-initrd --append=x && /bin/kexec -u'",
                 # ripgrep (rg): file match, recursive dir walk, stdin, exit codes 0/1.
                 "/bin/sh -c 'rg --version >/dev/null && rg -n root /etc/passwd >/dev/null && rg -l root /etc >/dev/null && echo foo | rg -q foo && { echo foo | rg -q zzz; [ $? -eq 1 ]; }'",

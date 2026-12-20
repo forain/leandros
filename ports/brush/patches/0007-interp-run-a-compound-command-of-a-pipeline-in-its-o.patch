@@ -1,0 +1,38 @@
+From 0c56ae58176dc262f93d508fc74bc49272543f2a Mon Sep 17 00:00:00 2001
+From: Leandro Forain <leandro.forain@instructure.com>
+Date: Sun, 20 Dec 2026 20:17:14 -0300
+Subject: [PATCH 7/7] interp: run a compound command of a pipeline in its own
+ task so the next command is spawned while it runs
+
+---
+ brush-core/src/interp.rs | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/brush-core/src/interp.rs b/brush-core/src/interp.rs
+index 8e5b3d1319a..d92da06ccc5 100644
+--- a/brush-core/src/interp.rs
++++ b/brush-core/src/interp.rs
+@@ -708,6 +708,23 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
+                     }
+                 }
+ 
++                // A compound command with a shell of its own (any pipeline element that is not
++                // run in the current shell) must run concurrently with the rest of the
++                // pipeline: the next command, the reader of its output, is only spawned after
++                // this call returns, so running the group to completion here deadlocks once it
++                // writes more than a pipe holds (16 KiB here, 64 KiB on Linux).
++                if let commands::ShellForCommand::OwnedShell { target, .. } = pipeline_context.shell {
++                    let compound = compound.clone();
++                    let mut shell = *target;
++                    let join_handle = tokio::spawn(async move {
++                        let result = compound.execute(&mut shell, &params).await;
++                        // The task's copies of the pipe ends go away with it.
++                        drop(params);
++                        result
++                    });
++                    return Ok(ExecutionSpawnResult::StartedTask(join_handle));
++                }
++
+                 Ok(compound
+                     .execute(&mut pipeline_context.shell, &params)
+                     .await?
