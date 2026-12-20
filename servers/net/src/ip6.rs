@@ -466,6 +466,8 @@ static RAW: Mutex<[Option<SocketHandle>; MAX_NETIF]> = Mutex::new([None; MAX_NET
 pub(crate) fn attach(id: u8, set: &mut smoltcp::iface::SocketSet<'static>) {
     let rx = raw::PacketBuffer::new(alloc::vec![raw::PacketMetadata::EMPTY; 8], alloc::vec![0u8; 4096]);
     let tx = raw::PacketBuffer::new(alloc::vec![raw::PacketMetadata::EMPTY; 2], alloc::vec![0u8; 256]);
+    // No slot to be had: the NIC runs without the internal ICMPv6 socket rather than abort.
+    if !set.try_reserve_slot() { return; }
     let h = set.add(raw::Socket::new(IpVersion::Ipv6, IpProtocol::Icmpv6, rx, tx));
     RAW.lock()[id as usize] = Some(h);
     SLAAC.lock()[id as usize] = Slaac::NONE;

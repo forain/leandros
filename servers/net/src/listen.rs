@@ -150,8 +150,10 @@ pub(crate) fn create(sid: Sid, lid: u32, local: IpEndpoint, v6only: bool) -> boo
     if s.listens.iter().any(|l| l.lid == lid) { return true; }
     let ep = listen_ep(local);
     let fam = wildcard_family(local.addr, v6only);
-    let Some(arm) = new_arm(&mut s.socket_set, ep, fam, crate::shard::big_cap(sid)) else { return false };
-    s.listens.push(Listen { lid, ep, fam, cap: crate::shard::big_cap(sid), arm: Some(arm), queue: alloc::vec::Vec::new(), seq: 0, seen: alloc::vec::Vec::new() });
+    // A failed arm (no memory) leaves the entry without one, as a full backlog does: `maintain_one` arms it later.
+    let arm = new_arm(&mut s.socket_set, ep, fam, crate::shard::big_cap(sid));
+    if s.listens.try_reserve(1).is_err() { return false; }
+    s.listens.push(Listen { lid, ep, fam, cap: crate::shard::big_cap(sid), arm, queue: alloc::vec::Vec::new(), seq: 0, seen: alloc::vec::Vec::new() });
     if let Some(b) = shard_bit(sid) { *SHARD_MASK.lock().entry(lid).or_insert(0) |= b; }
     true
 }
@@ -303,6 +305,8 @@ fn maintain_one(set: &mut SocketSet<'static>, dead: &mut alloc::vec::Vec<SocketH
         }
         i += 1;
     }
+    // A failed re-arm (no memory) is retried by the next `maintain_one` and by accept(); SYNs that come in
+    // meanwhile are answered with RST, where Linux drops them.
     if l.arm.is_none() && l.queue.len() < BACKLOG {
         l.arm = new_arm(set, l.ep, l.fam, l.cap);
     }

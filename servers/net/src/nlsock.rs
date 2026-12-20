@@ -266,7 +266,7 @@ pub fn send(ofd: u32, data: &[u8]) -> Message {
 
 pub fn send_buf(ofd: u32, buf_ptr: usize, len: usize) -> Message {
     if len > MAX_REQ { return err_reply(-90); }
-    let mut data = alloc::vec![0u8; len];
+    let Some(mut data) = crate::try_zeroed_vec(len) else { return err_reply(-12) };
     if !ucopy_in(&mut data, buf_ptr) { return err_reply(-14); }
     send(ofd, &data)
 }

@@ -5243,8 +5243,10 @@ fn handle_listen(pid: u32, fd: usize, _backlog: usize) -> Message {
         }
         listen::register(lid, local, v6only);
         let mut any = false;
-        for sid in listen::stacks_for(tbl.socks[slot].netns(), local) { any |= listen::create(sid, lid, local, v6only); }
-        if !any { listen::destroy_all(lid); return err_reply(-100); } // ENETDOWN
+        let mut stacks = 0usize;
+        for sid in listen::stacks_for(tbl.socks[slot].netns(), local) { stacks += 1; any |= listen::create(sid, lid, local, v6only); }
+        // ENETDOWN with no stack; ENOMEM when stacks exist but none could hold the entry
+        if !any { listen::destroy_all(lid); return err_reply(if stacks == 0 { -100 } else { -12 }); }
 
         tbl.socks[slot].state = SockState::InetListening { lid, local };
         share_state(&mut *tbls, pid, slot);
@@ -5994,7 +5996,13 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
                     }
                     // None of its sockets was on that stack, and all are
                     // gone now: one is made below.
-                    Some(None) => {}
+                    Some(None) => {
+                        // The old socket is gone: until a new one is made the socket is
+                        // bound but unmaterialized, so an ENOMEM below leaves no dead handle.
+                        { let e = &mut tbl.socks[slot]; let (d, t, bp) = (e.domain, e.sock_type, e.bound_port);
+                          e.state = SockState::InetBound { domain: d, sock_type: t, local_endpoint: IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), bp) };
+                          e.connecting = false; }
+                    }
                     None => {
                         if was == sid {
                             udp_set_peer(sid, socket_handle, Some(remote_endpoint));
@@ -6007,6 +6015,12 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
                         // through to create one on the new stack.
                         let mut old = stack_for(was);
                         if let Some(ref mut s) = *old { s.remove_socket(socket_handle); }
+                        drop(old);
+                        // The old socket is gone: until a new one is made the socket is
+                        // bound but unmaterialized, so an ENOMEM below leaves no dead handle.
+                        { let e = &mut tbl.socks[slot]; let (d, t, bp) = (e.domain, e.sock_type, e.bound_port);
+                          e.state = SockState::InetBound { domain: d, sock_type: t, local_endpoint: IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), bp) };
+                          e.connecting = false; }
                     }
                 }
             }
@@ -6196,7 +6210,7 @@ fn handle_send(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
         let seg = fd_ofd(pid, fd).map_or(0, |o| sock_opts(o).gso) as usize;
         if seg != 0 && len > seg && inet_dgram(pid, fd) {
             if len > UDP_MAX_PAYLOAD && len > udp_dgram_limit(pid, fd, addr_ptr, addrlen) { return err_reply(-90); } // EMSGSIZE
-            let mut data = alloc::vec![0u8; len];
+            let Some(mut data) = try_zeroed_vec(len) else { return err_reply(-12) };
             if !ucopy_in(&mut data, buf_ptr) { return err_reply(-14); }
             return udp_send_gso(pid, fd, addr_ptr, addrlen, data, seg);
         }
@@ -6636,7 +6650,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 Some(d) => d,
                 None => {
                     if len > icmp_max_len(sock_domain) { return err_reply(-90); } // EMSGSIZE, before allocating
-                    let mut d = alloc::vec![0u8; len];
+                    let Some(mut d) = try_zeroed_vec(len) else { return err_reply(-12) };
                     if !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
                     d
                 }
@@ -6708,7 +6722,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 Some(d) => d,
                 None => {
                     if len > icmp_max_len(sock_domain) { return err_reply(-90); } // EMSGSIZE, before allocating
-                    let mut d = alloc::vec![0u8; len];
+                    let Some(mut d) = try_zeroed_vec(len) else { return err_reply(-12) };
                     if !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
                     d
                 }
@@ -7301,6 +7315,14 @@ fn wr_user<T: Copy>(p: usize, v: T) -> bool { sched::uaccess::write_user(p, v) }
 /// overwritten in full before anything reads it (a 128 KiB memset per segment
 /// was a visible share of loopback TCP).
 #[inline]
+/// A zero-filled buffer of `n` bytes, or None when memory cannot be had (callers answer ENOMEM).
+pub(crate) fn try_zeroed_vec(n: usize) -> Option<alloc::vec::Vec<u8>> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, 0);
+    Some(v)
+}
+
 pub(crate) fn uninit_vec(n: usize) -> alloc::vec::Vec<u8> {
     let mut v = alloc::vec::Vec::with_capacity(n);
     // SAFETY: u8 has no invalid bit patterns; callers fill all n bytes (checked by their length results).
