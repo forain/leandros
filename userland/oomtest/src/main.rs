@@ -716,6 +716,58 @@ fn case_write_pressure() -> u32 {
     if st == 0 && er == 0 && cnt == WP_MIB { pass("write_pressure", m) } else { fail("write_pressure", m) }
 }
 
+/// tmpfs write with plenty of memory still free (free = RAM/16, above the reserve): a healthy writer must
+/// complete in full, with no ENOMEM, no short write and no OOM kill (lane bufwait).
+fn case_tmpfs_floor() -> u32 {
+    let base = kmem();
+    let path = std::ffi::CString::new("/dev/shm/oomfloor").unwrap();
+    let want_mib = (base.total as usize * 4 / 1024) / 64;
+    let mut fds = [0i32; 2];
+    unsafe { pipe(fds.as_mut_ptr()); }
+    let pinner = unsafe { fork() };
+    if pinner == 0 {
+        unsafe { close(fds[0]); }
+        let keep = base.total / 16;
+        let mut step = 0usize;
+        while kmem().free > keep + 2 * 256 {
+            let p = unsafe { mmap(std::ptr::null_mut(), 2 << 20, 3, 0x22, -1, 0) };
+            if p as isize == -1 { break; }
+            let mut o = 0; while o < (2 << 20) { unsafe { *p.add(o) = 1; } o += 4096; }
+            step += 1;
+            if step > 1 << 16 { break; }
+        }
+        unsafe { write(fds[1], b"r".as_ptr(), 1); }
+        std::thread::sleep(Duration::from_secs(120));
+        unsafe { _exit(0); }
+    }
+    unsafe { close(fds[1]); }
+    let mut b = [0u8; 1];
+    unsafe { read(fds[0], b.as_mut_ptr(), 1); }
+    let kills0 = kmem().ctr.get("oom_kills").copied().unwrap_or(0);
+    let free0 = kmem().free;
+    let (st, cnt, er, secs) = supervised(|| {
+        let buf = vec![0x5Au8; 1 << 20];
+        let fd = unsafe { open(path.as_ptr(), 0o102, 0o600) };
+        if fd < 0 { return (0, errno()); }
+        let mut n = 0usize;
+        while n < want_mib {
+            let w = unsafe { write(fd, buf.as_ptr(), buf.len()) };
+            if w < buf.len() as isize { let e = if w < 0 { errno() } else { ENOMEM }; unsafe { close(fd); } return (n, e); }
+            n += 1;
+        }
+        unsafe { close(fd); }
+        (n, 0)
+    });
+    unsafe { kill(pinner, SIGKILL); }
+    let _ = reap(pinner);
+    unsafe { close(fds[0]); }
+    let _ = std::fs::remove_file("/dev/shm/oomfloor");
+    let k = kmem();
+    let kills = k.ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
+    let m = format!("written={cnt}/{want_mib} MiB errno={er} status={st:#x} oom_kills+={kills} free_at_start={} MiB reserve={} MiB {secs:.1}s", free0 * 4 / 1024, k.reserve * 4 / 1024);
+    if st == 0 && er == 0 && cnt == want_mib && kills == 0 { pass("tmpfs_floor", m) } else { fail("tmpfs_floor", m) }
+}
+
 fn case_after(base_free: i64) -> u32 {
     std::thread::sleep(Duration::from_secs(3));
     let mut bad = Vec::new();
@@ -879,6 +931,7 @@ fn main() {
     // after the destructive cases on purpose: open() must survive the memory they fragment
     if on("trunc_big") { f += case_trunc_big(); }
     if on("write_pressure") { f += case_write_pressure(); }
+    if on("tmpfs_floor") { f += case_tmpfs_floor(); }
     if on("tmpfs_cap") { f += case_tmpfs_cap(); }
     if on("tmpfs_fill") { f += case_tmpfs_fill(); }
     if on("pagecache_fill") { f += case_pagecache_fill(); }
