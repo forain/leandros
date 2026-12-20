@@ -105,18 +105,33 @@ def main():
     if os.path.exists(img): os.unlink(img)
     if subprocess.run([*imgclone.CPC, src, img], stderr=subprocess.DEVNULL).returncode != 0:
         shutil.copyfile(src, img)
-    if not BENCH:
-        subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), img, CMDLINE],
-                       check=True, stdout=subprocess.DEVNULL)
     env = dict(os.environ, LEANDROS_DISK_IMAGE=img)
-    if not BENCH:
-        env["LEANDROS_ROOTFS_BPS_WRITE"] = os.environ.get("LEANDROS_ROOTFS_BPS_WRITE", "2000000")
     ok = True
     drv("stop", timeout=120)
+    if not BENCH:
+        # Deterministic roll-forward: boot the clone WITHOUT the knob, fsync a few files and cut the
+        # power, so the injected boot below must roll those records forward at mount (the mount that
+        # used to hold F2FS_MOUNTS for 80+ s of sync reads). No record = the gate is vacuous.
+        try:
+            rc, o = drv("start", arch, timeout=400, env=env)
+            if rc != 0 or drv("login", "root", "root", "240", timeout=300)[0] != 0:
+                print("FAIL: pre-boot (no knob)\n" + o[-800:]); return 1
+            rc, o = drv("run", "for i in 1 2 3 4 5 6; do dd if=/dev/urandom of=/root/rfw$i bs=4k count=16 conv=fsync 2>/dev/null; done; echo RFW_DONE", "240", arch, env=env, timeout=300)
+            if "RFW_DONE" not in o:
+                print("FAIL: pre-boot fsync writes\n" + o[-300:]); return 1
+        finally:
+            drv("stop", timeout=120)   # monitor quit: a power cut, no umount
+        subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), img, CMDLINE],
+                       check=True, stdout=subprocess.DEVNULL)
+    if not BENCH:
+        env["LEANDROS_ROOTFS_BPS_WRITE"] = os.environ.get("LEANDROS_ROOTFS_BPS_WRITE", "2000000")
     try:
         rc, o = drv("start", arch, timeout=400, env=env)
         if rc != 0:
             print("FAIL: boot\n" + o[-800:]); ok = False
+        elif not BENCH and not (lambda m: m and int(m.group(1)) > 0)(
+                re.search(r"roll-forward: (\d+) fsync record", open(LOG, "rb").read().decode("utf-8", "replace"))):
+            print("FAIL: no `roll-forward: N fsync record(s)` line with N>0 at the injected boot: the gate is vacuous"); ok = False
         elif drv("login", "root", "root", "240", timeout=300)[0] != 0:
             print("FAIL: root login"); ok = False
         elif BENCH:
@@ -155,6 +170,9 @@ def main():
             nall = log.count("took no timer tick")
             holds = [int(x) for x in re.findall(r"\[F2FS\] long hold (\d+) ms", log)]
             print(f"WDOG: {nall} lines, {len(wl)} on CPUs that were not host-stalled; long holds: {sorted(holds)[-5:]}")
+            if holds:
+                top = max(re.finditer(r"\[F2FS\] long hold (\d+) ms[^\n]*", log), key=lambda m: int(m.group(1)))
+                print("max hold line: " + top.group(0))
             ninj = len(re.findall(r"\[VIRTIO-BLK\] inject:", log))
             nlw = len(re.findall(r"\[LOCKWAIT\] VIRTIO_BLK", log))
             print(f"injected requests: {ninj}; [LOCKWAIT] VIRTIO_BLK lines: {nlw}")
@@ -164,6 +182,9 @@ def main():
                 ok = False; print("FAIL: no [LOCKWAIT] VIRTIO_BLK line: the device lock was never contended")
             if any(h > 4000 for h in holds):
                 ok = False; print(f"FAIL: [F2FS] long hold above 4 s (injection is 2.5 s): {sorted(holds)[-3:]}")
+                for m in re.finditer(r"\[F2FS\] long hold (\d+) ms[^\n]*", log):
+                    if int(m.group(1)) > 4000: print("  " + m.group(0))
+                open(os.path.join(out, "serial.log"), "w").write(log)
             nto = len(re.findall(r"\[IOLOCK\] non-sleeping wait for VIRTIO_BLK timed out", log))
             if nto:
                 ok = False; print(f"FAIL: {nto} [IOLOCK] non-sleeping wait for VIRTIO_BLK timed out")
