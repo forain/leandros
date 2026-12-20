@@ -226,6 +226,8 @@ def main():
         if set(dev) != set(imgs):
             return 1
         run("mkdir -p /mnt/x")
+        if os.environ.get("FATRO_MODULE"):   # fat=m: the types appear once the module is loaded
+            run("kmodctl load fat")
         o = run("grep -E 'vfat|exfat' /proc/filesystems; echo FS_END")
         check("vfat and exfat listed in /proc/filesystems", "vfat" in o and "exfat" in o, o[-100:])
 

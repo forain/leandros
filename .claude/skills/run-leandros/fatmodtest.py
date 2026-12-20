@@ -120,7 +120,7 @@ def main():
         print("    | " + o.strip().replace("\n", " / ")[-400:], flush=True)
         return o.replace("\r", "")
 
-    HASHFN = "treehash() { (cd /mnt/x && find . -type f -exec sha256sum {} + | sort -k2 && find . -mindepth 1 -exec stat -c '%n %s %Y %a' {} + | sort) | sha256sum; }"
+    HASHFN = "treehash() { (cd /mnt/x && /bin/busybox.static find . -type f -exec sha256sum {} + | sort -k2 && /bin/busybox.static find . -mindepth 1 -exec stat -c '%n %s %Y %a' {} + | sort) | sha256sum; }"
     try:
         rc, out = d("start", arch, timeout=300)
         if rc:
@@ -140,8 +140,8 @@ def main():
         if set(dv) != {"f", "x"}:
             return 1
         fdev, xdev = dv["f"], dv["x"]
-        o = run("grep -c '^fat ' /proc/modules; grep -c -E 'vfat|exfat' /proc/filesystems; mkdir -p /mnt/x; echo PRE_END")
-        check("no fat in /proc/modules, no vfat/exfat in /proc/filesystems at boot", re.search(r"\n0\s*\n0\s*\nPRE_END", o) is not None, o.strip()[-80:])
+        o = run("mkdir -p /mnt/x; echo P1=$(grep -c '^fat ' /proc/modules) P2=$(grep -c -E 'vfat|exfat' /proc/filesystems); echo PRE_END")
+        check("no fat in /proc/modules, no vfat/exfat in /proc/filesystems at boot", "P1=0 P2=0" in o, o.strip()[-80:])
         o = run(f"mount -t vfat -o ro,bogusopt {fdev} /mnt/x; echo BAD_RC=$?; echo BAD_END")
         check("unknown option refused (the type autoloaded)", re.search(r"BAD_RC=[1-9]", o) is not None, o.strip()[-120:])
         o = run("kmodctl rmmod fat; echo RM0_RC=$?; grep -c '^fat ' /proc/modules; echo RM0_END")
@@ -194,7 +194,7 @@ def main():
         check("no panic / oops / data abort / Zombie in the console log", not bad, "; ".join(bad[:3]))
         d("stop", timeout=60)
         subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), img, ""], capture_output=True, text=True, errors="replace")
-        e = dict(os.environ, LEANDROS_RUN_ID=f"{rid}-fatro-var", LEANDROS_TEST_ARCH=arch)
+        e = dict(os.environ, LEANDROS_RUN_ID=f"{rid}-fatro-var", LEANDROS_TEST_ARCH=arch, FATRO_MODULE="1")
         p = subprocess.run([sys.executable, os.path.join(VAR, ".claude/skills/run-leandros", "fatrotest.py"), arch], capture_output=True, text=True, errors="replace", env=e, cwd=VAR, timeout=3600)
         alll = (p.stdout + p.stderr).strip().splitlines()
         for l in [l for l in alll if re.match(r"^(FAIL|PASS|  FAIL)", l)][-12:]:
