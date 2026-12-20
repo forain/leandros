@@ -525,7 +525,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     /// Last record with low key <= `probe` (probe in `lowkey` form).
     pub fn rec_le(&mut self, agno: u32, t: Tree, probe: &[u8]) -> Result<Option<Vec<u8>>> {
         let steps = self.path_to(agno, t, probe)?;
-        let leaf = steps.last().unwrap();
+        let leaf = steps.last().ok_or(LogError::Corrupt("btree: empty path"))?;
         let n = numrecs(&leaf.b);
         if leaf.idx < n && t.cmp_low(&t.lowkey(rec_at(t, &leaf.b, leaf.idx)), probe) == Ordering::Equal {
             return Ok(Some(rec_at(t, &leaf.b, leaf.idx).to_vec()));
@@ -547,7 +547,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     /// First record with low key >= `probe`.
     pub fn rec_ge(&mut self, agno: u32, t: Tree, probe: &[u8]) -> Result<Option<Vec<u8>>> {
         let steps = self.path_to(agno, t, probe)?;
-        let leaf = steps.last().unwrap();
+        let leaf = steps.last().ok_or(LogError::Corrupt("btree: empty path"))?;
         if leaf.idx < numrecs(&leaf.b) {
             return Ok(Some(rec_at(t, &leaf.b, leaf.idx).to_vec()));
         }
@@ -565,7 +565,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     /// The record after (`fwd`) or before `rec`.
     pub fn rec_step(&mut self, agno: u32, t: Tree, rec: &[u8], fwd: bool) -> Result<Option<Vec<u8>>> {
         let steps = self.path_to(agno, t, &t.lowkey(rec))?;
-        let leaf = steps.last().unwrap();
+        let leaf = steps.last().ok_or(LogError::Corrupt("btree: empty path"))?;
         let n = numrecs(&leaf.b);
         let p = leaf.idx;
         if p >= n || rec_at(t, &leaf.b, p) != rec {
@@ -1134,7 +1134,7 @@ impl AgView {
                 Tree::Bno => v.bno = recs.iter().map(|r| (be32(r, 0), be32(r, 4))).collect(),
                 Tree::Cnt => v.cnt = recs.iter().map(|r| (be32(r, 0), be32(r, 4))).collect(),
                 Tree::Rmap => v.rmap = recs,
-                Tree::Ino | Tree::Fino => unreachable!(),
+                Tree::Ino | Tree::Fino => return Err("btree: not an AG free-space tree".into()),
             }
         }
         Ok(v)
