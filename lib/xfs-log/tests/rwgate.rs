@@ -19,6 +19,9 @@ impl BlockDev for FileDev {
     }
 }
 
+/// `set_gate_break` is one switch for the whole process and the tests run in parallel: each test holds this.
+static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn dir() -> Option<std::path::PathBuf> {
     match std::env::var("XFS_RWGATE_DIR") {
         Ok(d) => Some(d.into()),
@@ -43,6 +46,7 @@ fn gate(p: &std::path::Path) -> std::result::Result<xfs_core::sb::Superblock, Re
 #[test]
 fn the_clean_volume_passes() {
     let Some(d) = dir() else { return };
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
     set_gate_break(0);
     let sb = gate(&d.join("ok.img")).unwrap_or_else(|r| panic!("{}", r.message()));
     assert_eq!(sb.blocksize, 4096);
@@ -51,6 +55,7 @@ fn the_clean_volume_passes() {
 #[test]
 fn every_rule_refuses_its_image_and_writes_nothing() {
     let Some(d) = dir() else { return };
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
     set_gate_break(0);
     let mut seen = vec![];
     for rule in RULES {
@@ -73,6 +78,7 @@ fn every_rule_refuses_its_image_and_writes_nothing() {
 #[test]
 fn a_dirty_log_is_refused_and_a_clean_one_after_unmount_is_not() {
     let Some(d) = dir() else { return };
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
     set_gate_break(0);
     let base = d.join("ok.img");
     let sb = gate(&base).unwrap();
@@ -104,6 +110,7 @@ fn a_dirty_log_is_refused_and_a_clean_one_after_unmount_is_not() {
 #[test]
 fn negative_control_without_the_rmapbt_rule_the_image_passes() {
     let Some(d) = dir() else { return };
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
     let p = d.join("rmapbt.img");
     set_gate_break(GATE_BREAK_NO_RMAPBT);
     let r = gate(&p);
@@ -116,6 +123,7 @@ fn negative_control_without_the_rmapbt_rule_the_image_passes() {
 #[test]
 fn a_missing_refcount_root_and_a_short_device_are_refused() {
     let Some(d) = dir() else { return };
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
     let base = d.join("ok.img");
     let sb = gate(&base).unwrap();
     let mut dev = SimDev::new(File::open(&base).unwrap());
