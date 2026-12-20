@@ -30,6 +30,13 @@ static SWITCH_VIOLATIONS: AtomicU32 = AtomicU32::new(0);
 #[inline(always)]
 fn cpu() -> usize { (unsafe { crate::cpu_id() }).min(MAX_CPUS - 1) }
 
+/// Count an acquire without an exclusive pair (aarch64 kernels are built without LSE: `fetch_add` is an
+/// LL/SC loop). A plain load and store is enough: only this CPU writes the cell, the kernel runs with IRQs
+/// masked outside `irq_window`, and an interrupt handler leaves the count as it found it.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn add(c: &AtomicU32, n: u32) { c.store(c.load(Ordering::Relaxed).wrapping_add(n), Ordering::Relaxed); }
+
 /// The accounting step of the hook, callable from outside (kmod `kapi_spin_held`).
 pub fn account(acquired: bool) {
     let c = &HELD[cpu()];
@@ -39,7 +46,7 @@ pub fn account(acquired: bool) {
         #[cfg(target_arch = "x86_64")]
         unsafe { core::arch::asm!("add dword ptr [{p}], 1", p = in(reg) c.0.as_ptr(), options(nostack)); }
         #[cfg(not(target_arch = "x86_64"))]
-        c.fetch_add(1, Ordering::Relaxed);
+        add(c, 1);
     } else {
         // A guard taken before the hook was installed drops after it: the
         // count must saturate at zero rather than wrap.
@@ -60,7 +67,7 @@ fn account_rw(acquired: bool) {
         #[cfg(target_arch = "x86_64")]
         unsafe { core::arch::asm!("add dword ptr [{p}], 0x10000", p = in(reg) c.0.as_ptr(), options(nostack)); }
         #[cfg(not(target_arch = "x86_64"))]
-        c.fetch_add(RW_ONE, Ordering::Relaxed);
+        add(c, RW_ONE);
     } else {
         let v = c.load(Ordering::Relaxed);
         if v >= RW_ONE { c.store(v - RW_ONE, Ordering::Relaxed); }
