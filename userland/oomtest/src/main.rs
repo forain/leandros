@@ -14,7 +14,7 @@
 //!                nfds, UDP/ICMP sendto, mq_send) are refused with the Linux errno
 //!                or a short count, as an unprivileged user; no heap panic
 //!   kheap_pressure -- opt-in (runtests `oomkheap`): one process holds anonymous memory down to just above the
-//!                reserve while another grows kernel-held memory (pipe rings, UDP sockets, epoll items) past
+//!                reserve while another grows kernel-held memory (pipe rings, TCP socket rings, epoll items) past
 //!                it; the kernel heap hits OOM in a sleepable context (mm slab slow path, sched::oom::on_kalloc_oom):
 //!                the hog must be OOM-killed (or the growth refused cleanly), the kernel must stay alive and
 //!                free memory must come back to the baseline
@@ -741,7 +741,7 @@ fn hog_hold(wfd: i32, reserve: i64, margin: i64) -> ! {
     loop { thread::sleep(Duration::from_secs(1)); }
 }
 
-/// Grow kernel-held memory: per iteration a pipe with a 1 MiB ring, a UDP socket and two epoll items.
+/// Grow kernel-held memory: per iteration a pipe with a 1 MiB ring, a TCP socket and two epoll items.
 fn grow_kernel(cap: usize) -> (usize, i32) {
     let ep = unsafe { epoll_create1(0) };
     if ep < 0 { return (0, errno()); }
@@ -751,7 +751,7 @@ fn grow_kernel(cap: usize) -> (usize, i32) {
         let mut p = [0i32; 2];
         if unsafe { pipe(p.as_mut_ptr()) } != 0 { return (n, errno()); }
         unsafe { fcntl(p[1], 1031, 1 << 20); } // F_SETPIPE_SZ; a refusal just keeps the default ring
-        let s = unsafe { socket(2, 2, 0) };
+        let s = unsafe { socket(2, 1, 0) }; // TCP: the socket rings are allocated eagerly (UDP ones lazily)
         if s < 0 { return (n, errno()); }
         for fd in [p[0], s] {
             let mut ev = [0u8; 16];
