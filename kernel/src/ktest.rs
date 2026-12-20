@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 21] = ["msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush"];
+const EXTRA: [&str; 22] = ["msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -110,6 +110,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "pinrace" => t_pinrace(),
             "kvalow" => t_kvalow(),
             "kmodflush" => t_kmodflush(),
+            "tlback" => t_tlback(),
             "irqpanic" => t_irqpanic(),
             "spinfw" => t_spinfw(fw.as_deref()),
             "elcheck" => t_elcheck(),
@@ -1434,6 +1435,24 @@ fn t_kmodflush() -> T {
     mm::buddy::free(fa, 0);
     t.check(kmodwin::present_pages() == pp0, "no window pages left");
     drop(as_);
+    t
+}
+
+// ── tlback: the TLB-flush acknowledgement is not interruptible ──────────────────────────────────────────
+// Opt-in (`ktest=tlback`, x86_64). The target of a shootdown bumps its generation (the initiator reuses the memory once it
+// sees it) and then reloads CR3. An interrupt between the two runs a handler on the old translations after the ack: both the
+// IPI/spin-loop path and the dispatch path must hold IRQs masked from the ack to the reload and restore the caller's state.
+fn t_tlback() -> T {
+    let mut t = T::new("tlback");
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (a, b, after) = arch_x86_64::paging::ktest_ack_irq_state();
+        t.check(a, "service_flush: IRQs masked between the ack and the CR3 reload (caller had them on)");
+        t.check(b, "arch_set_page_table: IRQs masked between the ack and the CR3 write (caller had them on)");
+        t.check(after, "the caller's IRQ state is restored");
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    t.skip("x86_64 only (aarch64 flushes with broadcast TLBI, no acknowledgement)");
     t
 }
 

@@ -458,17 +458,83 @@ fn publish_root(root: usize) {
     if c < TRACK { LOADED_ROOT[c].swap(root, Ordering::SeqCst); }
 }
 
+/// Mask interrupts; true if they were enabled.
+#[inline(always)]
+unsafe fn irq_off() -> bool {
+    let f: u64;
+    core::arch::asm!("pushfq", "pop {f}", "cli", f = out(reg) f);
+    f & 0x200 != 0
+}
+
+#[inline(always)]
+unsafe fn irq_restore(was_on: bool) {
+    if was_on { core::arch::asm!("sti", options(nomem, nostack)); }
+}
+
+/// Test hook (`ktest=tlback`): when armed, records whether IRQs are masked between taking a
+/// request and the CR3 reload. 0 unset, 1 masked, 2 enabled.
+static ACK_PROBE_ARMED: AtomicBool = AtomicBool::new(false);
+static ACK_PROBE_IF: AtomicUsize = AtomicUsize::new(0);
+
+/// Only reached with a request pending, never on the no-request path.
+#[cold]
+#[inline(never)]
+fn ack_probe() {
+    if !ACK_PROBE_ARMED.load(Ordering::Relaxed) { return; }
+    let f: u64;
+    unsafe { core::arch::asm!("pushfq", "pop {f}", f = out(reg) f); }
+    ACK_PROBE_IF.store(if f & 0x200 != 0 { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// `ktest=tlback`: post a request to this CPU with IRQs enabled, ack it through `service_flush` and then through
+/// `arch_set_page_table`. Returns (IRQs were masked in the ack window of each path, IRQs enabled again afterwards).
+pub fn ktest_ack_irq_state() -> (bool, bool, bool) {
+    let c = this_cpu();
+    if c >= TRACK { return (false, false, false); }
+    let (mut a, mut b, mut after) = (false, false, true);
+    unsafe {
+        let was = irq_off();
+        ACK_PROBE_ARMED.store(true, Ordering::Relaxed);
+        ACK_PROBE_IF.store(0, Ordering::Relaxed);
+        FLUSH_REQ[c].store(true, Ordering::SeqCst);
+        core::arch::asm!("sti", options(nomem, nostack));
+        service_flush(c);
+        a = ACK_PROBE_IF.load(Ordering::Relaxed) == 1;
+        after &= { let f: u64; core::arch::asm!("pushfq", "pop {f}", f = out(reg) f); f & 0x200 != 0 };
+        core::arch::asm!("cli", options(nomem, nostack));
+        ACK_PROBE_IF.store(0, Ordering::Relaxed);
+        FLUSH_REQ[c].store(true, Ordering::SeqCst);
+        core::arch::asm!("sti", options(nomem, nostack));
+        arch_set_page_table(arch_get_current_root());
+        b = ACK_PROBE_IF.load(Ordering::Relaxed) == 1;
+        after &= { let f: u64; core::arch::asm!("pushfq", "pop {f}", f = out(reg) f); f & 0x200 != 0 };
+        ACK_PROBE_ARMED.store(false, Ordering::Relaxed);
+        if !was { core::arch::asm!("cli", options(nomem, nostack)); }
+    }
+    (a, b, after)
+}
+
 /// Take and perform this CPU's pending flush request, if any. Used by the
 /// IPI handler and by IRQ-masked spin loops so an initiator is never left
 /// waiting on a CPU that is itself waiting for the initiator's lock.
+///
+/// The acknowledgement (generation bump) and the CR3 reload are one unit: the initiator reuses the
+/// memory as soon as it sees the new generation, so an interrupt handler running in between would
+/// still use the old translations. Callers may have IRQs on; they are masked from the moment a
+/// request is seen until the reload is done. The no-request path stays one relaxed load.
 #[inline]
 fn service_flush(c: usize) -> bool {
     if c >= TRACK { return false; }
     if !FLUSH_REQ[c].load(Ordering::Relaxed) { return false; }
-    if !FLUSH_REQ[c].swap(false, Ordering::AcqRel) { return false; }
-    FLUSH_GEN[c].fetch_add(1, Ordering::SeqCst);
-    unsafe { reload_cr3(); }
-    true
+    let was = unsafe { irq_off() };
+    let took = FLUSH_REQ[c].swap(false, Ordering::AcqRel);
+    if took {
+        ack_probe();
+        FLUSH_GEN[c].fetch_add(1, Ordering::SeqCst);
+        unsafe { reload_cr3(); }
+    }
+    unsafe { irq_restore(was); }
+    took
 }
 
 /// TLB-shootdown IPI (vector 0xFD) body: flush, whether or not a request is
@@ -777,12 +843,20 @@ pub unsafe extern "C" fn arch_set_page_table(root: usize) {
         publish_root(root);
         // The CR3 write below is a full flush: ack a pending shootdown request now
         // (generation first, as service_flush does) so a sibling that sleeps
-        // mid-syscall acks at the switch, not at its next user return.
+        // mid-syscall acks at the switch, not at its next user return. Ack and CR3 write stay
+        // under one IRQ mask (see service_flush).
         {
             let c = this_cpu();
-            if c < TRACK && mm::paging::TLB_OFF.load(Ordering::Relaxed) & 4 == 0 && FLUSH_REQ[c].load(Ordering::Relaxed)
-                && FLUSH_REQ[c].swap(false, Ordering::AcqRel) {
-                FLUSH_GEN[c].fetch_add(1, Ordering::SeqCst);
+            if c < TRACK && mm::paging::TLB_OFF.load(Ordering::Relaxed) & 4 == 0 && FLUSH_REQ[c].load(Ordering::Relaxed) {
+                let was = irq_off();
+                if FLUSH_REQ[c].swap(false, Ordering::AcqRel) {
+                    ack_probe();
+                    FLUSH_GEN[c].fetch_add(1, Ordering::SeqCst);
+                }
+                #[cfg(target_arch = "x86_64")]
+                core::arch::asm!("mov cr3, {r}", r = in(reg) root as u64, options(nostack));
+                irq_restore(was);
+                return;
             }
         }
         #[cfg(target_arch = "x86_64")]
