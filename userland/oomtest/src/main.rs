@@ -13,6 +13,11 @@
 //!   bounds    -- user-sized lengths (console read/write/writev, readv, poll/ppoll
 //!                nfds, UDP/ICMP sendto, mq_send) are refused with the Linux errno
 //!                or a short count, as an unprivileged user; no heap panic
+//!   kheap_pressure -- opt-in (runtests `oomkheap`): one process holds anonymous memory down to just above the
+//!                reserve while another grows kernel-held memory (pipe rings, UDP sockets, epoll items) past
+//!                it; the kernel heap hits OOM in a sleepable context (mm slab slow path, sched::oom::on_kalloc_oom):
+//!                the hog must be OOM-killed (or the growth refused cleanly), the kernel must stay alive and
+//!                free memory must come back to the baseline
 //!   kfail     -- opt-in (boot kmem.failinj=1): kernel-heap allocation failure injection over a syscall corpus (kfail.rs)
 //!   after     -- init alive, a command still runs, memory came back
 //!
@@ -63,6 +68,8 @@ extern "C" {
     fn umount(tgt: *const std::ffi::c_char) -> i32;
     fn mkdir(p: *const std::ffi::c_char, m: u32) -> i32;
     fn rmdir(p: *const std::ffi::c_char) -> i32;
+    fn epoll_create1(flags: i32) -> i32;
+    fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: *mut u8) -> i32;
 }
 
 #[repr(C)]
@@ -719,6 +726,108 @@ fn case_write_pressure() -> u32 {
     if st == 0 && er == 0 && cnt == WP_MIB { pass("write_pressure", m) } else { fail("write_pressure", m) }
 }
 
+/// Hold anonymous memory until free pages are within `margin` of the reserve, tell `wfd`, then sleep forever.
+fn hog_hold(wfd: i32, reserve: i64, margin: i64) -> ! {
+    const CHUNK: usize = 1 << 20;
+    loop {
+        let k = kmem();
+        if k.ok && k.free <= reserve + margin { break; }
+        let p = unsafe { mmap(std::ptr::null_mut(), CHUNK, 3, 0x22, -1, 0) };
+        if p as isize == -1 { break; }
+        let mut o = 0;
+        while o < CHUNK { unsafe { *p.add(o) = 1; } o += 4096; }
+    }
+    unsafe { write(wfd, b"h".as_ptr(), 1); }
+    loop { thread::sleep(Duration::from_secs(1)); }
+}
+
+/// Grow kernel-held memory: per iteration a pipe with a 1 MiB ring, a UDP socket and two epoll items.
+fn grow_kernel(cap: usize) -> (usize, i32) {
+    let ep = unsafe { epoll_create1(0) };
+    if ep < 0 { return (0, errno()); }
+    let mut n = 0usize;
+    loop {
+        if n >= cap { return (n, 0); }
+        let mut p = [0i32; 2];
+        if unsafe { pipe(p.as_mut_ptr()) } != 0 { return (n, errno()); }
+        unsafe { fcntl(p[1], 1031, 1 << 20); } // F_SETPIPE_SZ; a refusal just keeps the default ring
+        let s = unsafe { socket(2, 2, 0) };
+        if s < 0 { return (n, errno()); }
+        for fd in [p[0], s] {
+            let mut ev = [0u8; 16];
+            ev[0] = 1; // EPOLLIN
+            if unsafe { epoll_ctl(ep, 1, fd, ev.as_mut_ptr()) } != 0 { return (n, errno()); }
+        }
+        n += 1;
+    }
+}
+
+fn case_kheap_pressure() -> u32 {
+    const MARGIN: i64 = 2048;
+    let base = kmem();
+    let kills0 = base.ctr.get("oom_kills").copied().unwrap_or(0);
+    let mut hp = [0i32; 2];
+    unsafe { pipe(hp.as_mut_ptr()); }
+    let hog = unsafe { fork() };
+    if hog == 0 { unsafe { close(hp[0]); } hog_hold(hp[1], base.reserve, MARGIN); }
+    unsafe { close(hp[1]); }
+    let mut b = 0u8;
+    let n = unsafe { read(hp[0], &mut b, 1) };
+    unsafe { close(hp[0]); }
+    if n != 1 { let st = reap(hog); return fail("kheap_pressure", format!("hog died before holding memory (status {st:#x})")); }
+    let start = kmem();
+    let mut bad = Vec::new();
+    // more growth than there is free memory, so only a kill (or a clean refusal) can end it
+    let cap = ((start.free * 4 / 1024) * 3 / 2).clamp(16, 300) as usize;
+    let mut gp = [0i32; 2];
+    unsafe { pipe(gp.as_mut_ptr()); }
+    let t0 = Instant::now();
+    let g = unsafe { fork() };
+    if g == 0 {
+        unsafe { close(gp[0]); }
+        let (n, e) = grow_kernel(cap);
+        let s = format!("{n} {e}");
+        unsafe { write(gp[1], s.as_ptr(), s.len()); _exit(0); }
+    }
+    unsafe { close(gp[1]); }
+    let gst = reap(g);
+    let mut buf = [0u8; 64];
+    let m = unsafe { read(gp[0], buf.as_mut_ptr(), 64) };
+    unsafe { close(gp[0]); }
+    let txt = String::from_utf8_lossy(&buf[..m.max(0) as usize]).to_string();
+    let mut it = txt.split_whitespace();
+    let gn: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let ger: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let secs = t0.elapsed().as_secs_f32();
+    // the hog: dead by SIGKILL, or still alive after a clean refusal
+    let mut hst = 0;
+    let mut hog_done = false;
+    for _ in 0..200 {
+        let mut st = 0;
+        if unsafe { waitpid(hog, &mut st, 1) } == hog { hst = st; hog_done = true; break; }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if !hog_done { unsafe { kill(hog, SIGKILL); } hst = reap(hog); }
+    let hog_killed = hog_done && signaled(hst) == Some(SIGKILL);
+    let g_killed = signaled(gst) == Some(SIGKILL);
+    let refused = gst >= 0 && signaled(gst).is_none() && ger != 0;
+    if !hog_killed && !g_killed && !refused { bad.push(format!("neither killed the hog nor refused the growth (grew {gn}/{cap}, errno {ger})")); }
+    if let Some(s) = signaled(gst) { if s != SIGKILL { bad.push(format!("grower died with signal {s}")); } }
+    thread::sleep(Duration::from_secs(3));
+    match std::process::Command::new("/bin/echo").arg("alive").output() {
+        Ok(o) if o.status.success() && o.stdout.starts_with(b"alive") => {}
+        r => bad.push(format!("fork+exec echo: {:?}", r.map(|o| o.status))),
+    }
+    if unsafe { kill(1, 0) } != 0 { bad.push("init gone".to_string()); }
+    let k = kmem();
+    let slack = k.total / 50 + 4096;
+    if base.free - k.free > slack { bad.push(format!("leaked {} KiB (slack {} KiB)", (base.free - k.free) * 4, slack * 4)); }
+    let kills = k.ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
+    let m = format!("hog_killed={hog_killed} grower_killed={g_killed} grew={gn}/{cap} errno={ger} oom_kills=+{kills} free_pages {} -> {} -> {} {secs:.1}s {}",
+        base.free, start.free, k.free, bad.join("; "));
+    if bad.is_empty() { pass("kheap_pressure", m) } else { fail("kheap_pressure", m) }
+}
+
 fn case_after(base_free: i64) -> u32 {
     std::thread::sleep(Duration::from_secs(3));
     let mut bad = Vec::new();
@@ -902,6 +1011,8 @@ fn main() {
     if on("threads") { f += case_threads(); }
     if on("mapcount") { f += case_mapcount(); }
     if on("mapcount_w") { f += case_mapcount_w(); }
+    // opt-in only (runtests suite "oomkheap"): the kernel heap runs dry while a hog holds the rest
+    if want.as_deref() == Some("kheap_pressure") { f += case_kheap_pressure(); }
     // opt-in only (needs the mm.failinj=1 boot knob): runtests suite "oomfail"
     if want.as_deref() == Some("failinj") { f += case_failinj(); }
     // after the destructive cases on purpose: open() must survive the memory they fragment

@@ -6645,6 +6645,15 @@ pub fn sched_yield_hint() {
     yield_now("syscall_yield");
 }
 
+/// Hooks for `mm::slab`'s allocation slow path (lane kallocpol): sleepable-context retry loop with the OOM killer.
+static KALLOC_SLOW_HOOKS: mm::slab::SlowHooks = mm::slab::SlowHooks {
+    can_sleep: || irqctx::can_sleep(),
+    task_id: || current_pid() as usize,
+    on_oom: |order| oom::on_kalloc_oom(order),
+    yield_now: || yield_now("kalloc: waiting for memory"),
+    now_ns: || unsafe { arch_monotonic_ns() },
+};
+
 pub fn yield_now(reason: &str) {
     let id = unsafe { cpu_id() };
     unsafe {
@@ -8781,6 +8790,7 @@ pub fn run() -> ! {
     // Every CPU's id is valid from here on: per-CPU page lists may be used.
     mm::buddy::pcp_enable();
     mm::slab::mag_enable();
+    mm::slab::set_slow_hooks(&KALLOC_SLOW_HOOKS);
     // Release any parked APs — kernel init is complete.
     SCHED_ONLINE.store(true, Ordering::Release);
     scheduler_run_loop()

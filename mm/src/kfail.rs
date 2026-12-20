@@ -47,6 +47,15 @@ pub fn fail_heap(size: usize) -> bool { ARMED.load(Relaxed) && hit(size, usize::
 #[inline(always)]
 pub fn fail_order(order: usize) -> bool { ARMED.load(Relaxed) && hit(0, order) }
 
+/// Is a kernel-class buddy allocation of `order` by this task being failed on purpose (`order K` mode)?
+/// Read-only (counts nothing, consumes nothing): the allocator slow path uses it to skip reclaim and the
+/// OOM killer for an injected failure, as Linux's failslab does.
+#[cold]
+pub fn order_injected(order: usize) -> bool {
+    ARMED.load(Relaxed) && MODE.load(Relaxed) == 2 && order >= ORDER.load(Relaxed)
+        && (ATOMIC.load(Relaxed) || !crate::atomic_pool::in_irq_context()) && tgid() == TGID.load(Relaxed)
+}
+
 fn note(size: usize, order: usize) {
     let c = if order != usize::MAX { 4 } else if size <= 64 { 0 } else if size <= 512 { 1 } else if size <= 4096 { 2 } else { 3 };
     FIRED[c].fetch_add(1, Relaxed);
