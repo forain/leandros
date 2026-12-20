@@ -372,3 +372,61 @@ fn a_failed_busy_force_hands_out_no_transaction() {
     assert_eq!(xl.busy_len(), BUSY_FORCE + 1, "the extents stay busy");
     assert_eq!((xl.leak_stats(), xl.reserved_blocks()), ((0, 0, 0), 0));
 }
+
+/// Crash inside the first checkpoint (nothing committed: the log opens as clean), mount again, commit other changes, crash again.
+#[test]
+fn two_crashes_in_a_row() {
+    let mut rng = Rng(4242);
+    let (mut runs, mut skipped, mut bad) = (0, 0, BTreeMap::<String, usize>::new());
+    for wrap in [None, Some(12u32), Some(90)] {
+        for iclog in [2048usize, 32768] {
+            let Some((mut dev, sb)) = setup() else { return };
+            let blocks = Log::new(&dev, &sb).unwrap().blocks;
+            format_clean_log(&mut dev, &sb, 7, wrap.map_or(300, |w| blocks - w)).unwrap();
+            dev.journal.clear();
+            let inos = inodes(&sb, 513);
+            let start = SimDev { ov: dev.ov.clone(), ..SimDev::new(dev.base.try_clone().unwrap()) };
+            let old = modes_of(&dev, &sb, &inos);
+            let mut xl = XLog::open(dev, sb.clone()).unwrap();
+            xl.iclog_bytes = iclog;
+            let mut m = old.clone();
+            chmod(&mut xl, &inos, 0o711, &mut m);
+            xl.log_force().unwrap();
+            let j1 = xl.dev.journal.clone();
+            for k in 1..j1.len().min(12) {
+                for draw in 0..3 {
+                    let ov1 = crashed(&start, &j1, k, 1, &mut rng).ov;
+                    let mut d2 = SimDev { ov: start.ov.clone(), ..SimDev::new(start.base.try_clone().unwrap()) };
+                    d2.ov.extend(ov1);
+                    let start2 = SimDev { ov: d2.ov.clone(), ..SimDev::new(start.base.try_clone().unwrap()) };
+                    let Ok(mut xl) = XLog::open(d2, sb.clone()) else { skipped += 1; continue };
+                    xl.iclog_bytes = iclog;
+                    let mut model = old.clone();
+                    let mut snaps = vec![old.clone()];
+                    let mut acks = vec![(0usize, 0usize)];
+                    for (round, cnt) in [(0, if draw == 0 { 513 } else { 5 * draw }), (1, 9), (2, 2)] {
+                        chmod(&mut xl, &inos[..cnt], 0o620 + round, &mut model);
+                        snaps.push(model.clone());
+                        xl.log_force().unwrap();
+                        acks.push((xl.dev.journal.len(), snaps.len() - 1));
+                    }
+                    let j2 = xl.dev.journal.clone();
+                    for k2 in 0..=j2.len() {
+                        if j2.len() > 40 && k2 > 12 && k2 + 8 < j2.len() { continue; }
+                        let acked = acks.iter().filter(|a| a.0 <= k2).map(|a| a.1).max().unwrap();
+                        let c = crashed(&start2, &j2, k2, 1, &mut rng);
+                        runs += 1;
+                        let e = match recover(&c, &sb) {
+                            Err(e) => format!("{e:?}").split(" {").next().unwrap().to_string(),
+                            Ok(_) => { let got = modes_of(&c, &sb, &inos); if (acked..snaps.len()).any(|j| snaps[j] == got) { continue } else { "LOST".into() } }
+                        };
+                        *bad.entry(format!("wrap {wrap:?} iclog {iclog} first-cut {} : {e}", if k2 == 0 { "0" } else if acked == 0 { "in-1st" } else { "after" })).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+    println!("LOGCUT two crashes: runs={runs}, not opened (records of the lost checkpoint on the disk: dirty log)={skipped}");
+    assert!(runs > 300);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
