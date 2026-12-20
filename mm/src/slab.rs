@@ -86,6 +86,7 @@ impl Cache {
 
     /// Slice a freshly-allocated buddy page into `obj_size` chunks and push
     /// them onto the free list.  Returns `false` on OOM.
+    #[inline(never)]
     fn refill(&mut self) -> bool {
         match buddy::alloc(0) {
             Some(p) => { self.refill_with(p); true }
@@ -94,6 +95,7 @@ impl Cache {
     }
 
     /// `refill` with the page `phys` (order 0) already in hand (the nofail pool gives one).
+    #[inline(never)]
     fn refill_with(&mut self, phys: usize) {
         if let Some(i) = size_class_idx(self.obj_size) {
             CLASS_PAGES[i].fetch_add(1, Ordering::Relaxed);
