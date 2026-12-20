@@ -8377,50 +8377,100 @@ fn console_emit_chunk(bounce: &mut [u8; CONSOLE_BOUNCE], len: usize, last: bool)
     held
 }
 
-/// Linux `atomic_write_lock` of the console tty: one writer at a time for a
-/// whole write(2)/writev(2), so a write longer than one bounce chunk cannot be
-/// interleaved with another writer's. A SLEEPING lock (a flag plus a keyed
-/// park, never a spinlock: the holder touches user memory and may fault);
-/// kernel printk/panic output does not take it (they use `CONSOLE_OUT_LOCK`
-/// per chunk), so they never wait on a user writer.
-static CONSOLE_WRITE_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-const CONSOLE_WLOCK_KEY: u64 = sched::poll_key(sched::poll_class::CONSOLE, 1);
+/// Linux `atomic_write_lock`, one per tty: one writer at a time for a whole
+/// write(2)/writev(2), so a write longer than one bounce chunk cannot be
+/// interleaved with another writer's on the same tty. Index 0 is the console
+/// (fd 1/2, /dev/console, /dev/tty), 1..=VT_COUNT the virtual consoles, so a
+/// writer stuck on one tty (a demand-paging fault in its source buffer) never
+/// holds up another. A SLEEPING lock (a flag plus a keyed park, never a
+/// spinlock: the holder touches user memory and may fault). The holder never
+/// waits on the console itself (`console_write_user` only spins on the short
+/// `CONSOLE_OUT_LOCK` and the UART, with no ^S / inactive-VT stall), and
+/// kernel printk/panic output takes none of these, so they never wait on a
+/// user writer. Released by `Drop`, so every return path (errno, EFAULT,
+/// signal, a task unwound by SIGKILL) frees it.
+const CONSOLE_TTYS: usize = tty_server::vt::VT_COUNT + 1;
+static CONSOLE_WRITE_LOCK: [core::sync::atomic::AtomicBool; CONSOLE_TTYS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; CONSOLE_TTYS];
+/// Writers parked or about to park per tty. While any is waiting a newcomer
+/// queues behind it instead of barging past the lock, so a steady writer
+/// cannot starve the others.
+static CONSOLE_WRITE_WAITERS: [core::sync::atomic::AtomicU32; CONSOLE_TTYS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; CONSOLE_TTYS];
 
-struct ConsoleWriteGuard;
+fn console_wlock_key(tty: usize) -> u64 { sched::poll_key(sched::poll_class::CONSOLE, 1 + tty as u64) }
+
+struct ConsoleWriteGuard(usize);
 impl Drop for ConsoleWriteGuard {
     fn drop(&mut self) {
-        CONSOLE_WRITE_LOCK.store(false, core::sync::atomic::Ordering::Release);
-        sched::wake_poll_key(CONSOLE_WLOCK_KEY);
+        CONSOLE_WRITE_LOCK[self.0].store(false, core::sync::atomic::Ordering::Release);
+        // Store -> load order against a waiter's add -> try: both sides fence.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if CONSOLE_WRITE_WAITERS[self.0].load(core::sync::atomic::Ordering::Acquire) != 0 {
+            sched::wake_poll_key(console_wlock_key(self.0));
+        }
     }
 }
 
-/// Take the console write lock. `Err(errno)`: EAGAIN for an O_NONBLOCK writer
-/// that would have to wait, ERESTARTSYS when a signal arrives while waiting.
-fn console_write_lock(nonblock: bool) -> Result<ConsoleWriteGuard, isize> {
-    use core::sync::atomic::Ordering;
-    loop {
-        if CONSOLE_WRITE_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            return Ok(ConsoleWriteGuard);
+/// Which tty's write lock `fd` (already known to be console output) uses.
+fn console_tty_idx(pid: u32, fd: usize) -> usize {
+    if fd > 2 || vfs::fd_redirected(pid, fd) {
+        match vfs::fd_vt_number(pid, fd) {
+            Some(v) if v >= 1 && v < CONSOLE_TTYS => v,
+            _ => 0,
         }
-        if nonblock { return Err(-11); }
-        if interrupted() { return Err(ERESTARTSYS); }
+    } else { 0 }
+}
+
+/// Take tty `tty`'s write lock. `Err(errno)`: EAGAIN for an O_NONBLOCK writer
+/// that would have to wait, ERESTARTSYS when a signal arrives while waiting
+/// (nothing written yet, so the syscall restarts or fails with EINTR).
+fn console_write_lock(tty: usize, nonblock: bool) -> Result<ConsoleWriteGuard, isize> {
+    use core::sync::atomic::Ordering;
+    let lock = &CONSOLE_WRITE_LOCK[tty];
+    let waiters = &CONSOLE_WRITE_WAITERS[tty];
+    if waiters.load(Ordering::Acquire) == 0
+        && lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        return Ok(ConsoleWriteGuard(tty));
+    }
+    if nonblock {
+        // Free but with waiters: take it anyway rather than fail spuriously.
+        if lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return Ok(ConsoleWriteGuard(tty));
+        }
+        return Err(-11);
+    }
+    waiters.fetch_add(1, Ordering::AcqRel);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let r = loop {
+        if lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            break Ok(ConsoleWriteGuard(tty));
+        }
+        if interrupted() { break Err(ERESTARTSYS); }
         // Keyed park with a short backstop deadline, as the console read does.
+        // Prepare, then re-test the lock: a release between the failed try and
+        // the park wakes a prepared task, and the re-test covers one before it.
         sched::block_on_poll_prepare_tag(monotonic_ns() + 10_000_000,
-            &sched::PollTag::keyed(&[CONSOLE_WLOCK_KEY], 0));
-        if !CONSOLE_WRITE_LOCK.load(Ordering::Acquire) || interrupted() {
+            &sched::PollTag::keyed(&[console_wlock_key(tty)], 0));
+        if !lock.load(Ordering::Acquire) || interrupted() {
             sched::block_on_poll_cancel();
         } else {
             sched::block_on_poll_commit();
         }
-    }
+    };
+    waiters.fetch_sub(1, Ordering::AcqRel);
+    // A failed waiter may have been the last one a release was waiting to
+    // wake: pass the wake on so the rest recheck.
+    if r.is_err() && !lock.load(Ordering::Acquire) { sched::wake_poll_key(console_wlock_key(tty)); }
+    r
 }
 
 /// write(2) to the console: copy the user buffer through a fixed bounce
 /// buffer, one chunk at a time. A fault after some bytes returns the short
 /// count (EFAULT only when nothing was written).
 #[inline(never)]
-fn console_write_from_user(buf_ptr: usize, count: usize, nonblock: bool) -> isize {
-    let _wl = match console_write_lock(nonblock) { Ok(g) => g, Err(e) => return e };
+fn console_write_from_user(buf_ptr: usize, count: usize, tty: usize, nonblock: bool) -> isize {
+    let _wl = match console_write_lock(tty, nonblock) { Ok(g) => g, Err(e) => return e };
     let mut bounce = [0u8; CONSOLE_BOUNCE];
     let mut held = 0usize;
     let mut done = 0usize;
@@ -8446,8 +8496,8 @@ fn console_write_from_user(buf_ptr: usize, count: usize, nonblock: bool) -> isiz
 /// writev(2) to the console, gathered through a fixed bounce buffer (kept
 /// out of `sys_writev`'s frame, which every writev pays for).
 #[inline(never)]
-fn console_writev_from_user(iov_ptr: usize, iovcnt: usize, nonblock: bool) -> isize {
-    let _wl = match console_write_lock(nonblock) { Ok(g) => g, Err(e) => return e };
+fn console_writev_from_user(iov_ptr: usize, iovcnt: usize, tty: usize, nonblock: bool) -> isize {
+    let _wl = match console_write_lock(tty, nonblock) { Ok(g) => g, Err(e) => return e };
     let mut total = 0usize;
     let mut bounce = [0u8; CONSOLE_BOUNCE];
     let mut held = 0usize;
@@ -8512,7 +8562,7 @@ fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, append_held: bool) ->
             if jc != 0 { return jc; }
 
             trace_fd_route(fd, "console");
-            console_write_from_user(buf_ptr, count, stdio_nonblocking(pid) || vfs::fd_nonblock(pid, fd))
+            console_write_from_user(buf_ptr, count, console_tty_idx(pid, fd), stdio_nonblocking(pid) || vfs::fd_nonblock(pid, fd))
         }
 
         // write(2) on a socket ≡ send(fd, buf, len, 0). Without this route
@@ -8839,7 +8889,7 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
         // The gather buffer holds at most CONSOLE_BOUNCE bytes: it is flushed
         // each time it fills, so its size never follows the user's lengths.
         // The total is clamped to MAX_RW_COUNT like write(2).
-        return console_writev_from_user(iov_ptr, iovcnt, stdio_nonblocking(pid) || vfs::fd_nonblock(pid, fd));
+        return console_writev_from_user(iov_ptr, iovcnt, console_tty_idx(pid, fd), stdio_nonblocking(pid) || vfs::fd_nonblock(pid, fd));
     }
     // A writev is ONE write operation. Record-oriented targets must see the
     // gathered iovecs as a single record (a tap frame, a datagram, a message):
@@ -20523,6 +20573,13 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) ->
         if n < 0 { if transferred == 0 { return n as isize; } else { break; } }
         if n == 0 { break; }
         let w = if out_console {
+            // Per chunk, not per transfer: the source (a pipe, a socket) may
+            // block, and must not do so holding the tty's write lock.
+            let _wl = match console_write_lock(console_tty_idx(pid, out_fd),
+                stdio_nonblocking(pid) || vfs::fd_nonblock(pid, out_fd)) {
+                Ok(g) => g,
+                Err(e) => { if transferred == 0 { return e; } else { break; } }
+            };
             console_write_user(&buf[..n as usize]);
             n
         } else {
@@ -20564,6 +20621,8 @@ fn splice_write_out(pid: u32, fd: usize, buf: &[u8]) -> isize {
         || (fd < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, fd)) {
         let jc = tty_server::console_write_check();
         if jc != 0 { return jc; }
+        let _wl = match console_write_lock(console_tty_idx(pid, fd), stdio_nonblocking(pid) || vfs::fd_nonblock(pid, fd)) {
+            Ok(g) => g, Err(e) => return e };
         console_write_user(buf);
         return buf.len() as isize;
     }
