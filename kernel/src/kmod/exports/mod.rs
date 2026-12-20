@@ -229,6 +229,7 @@ const _: unsafe extern "C" fn(KmodId, u64) -> bool = kapi_irq_free;
 const _: unsafe extern "C" fn(u32) -> bool = kapi_msix_disable;
 const _: unsafe extern "C" fn() = kapi_masked_poll_point;
 const _: unsafe extern "C" fn() = kapi_park_check;
+const _: unsafe extern "C" fn() -> bool = kapi_drm_any_master;
 const _: kmod_abi::plat::sys_plat::PlatRegisterFn = kapi_plat_register;
 const _: kmod_abi::plat::sys_plat::PlatUnregisterFn = kapi_plat_unregister;
 const _: kmod_abi::plat::sys_plat::DtbBlobFn = kapi_dtb_blob;
@@ -599,6 +600,7 @@ ksymtab! {
     sym!("kapi_msix_disable", kapi_msix_disable),
     sym!("kapi_masked_poll_point", kapi_masked_poll_point),
     sym!("kapi_park_check", kapi_park_check),
+    sym!("kapi_drm_any_master", kapi_drm_any_master),
 }
 
 extern "C" {

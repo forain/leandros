@@ -656,6 +656,7 @@ pub mod sys {
         pub fn kapi_irq_save() -> u64;
         pub fn kapi_irq_restore(flags: u64);
         pub fn kapi_drm_hotplug(minor: u8);
+        pub fn kapi_drm_any_master() -> bool;
         pub fn kapi_ext_present_stats(out: *mut u64);
         pub fn kapi_tmpfs_census(out: *mut u64) -> bool;
         pub fn kapi_drm_offset_alloc(real: u64, size: u64) -> u64;
