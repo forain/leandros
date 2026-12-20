@@ -376,7 +376,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
     vfs_server::set_proc_sd(drivers::sdhci::proc_text); // /proc/leandros_sd
     vfs_server::set_proc_klog_ram(crate::klog::ram_only); // /proc/klog_ram (klogpersist gate)
-    vfs_server::set_proc_klog(|| crate::klog::tail(256 << 10)); // /proc/klog (dmesg; boards with no ESP)
+    vfs_server::set_proc_klog(|f| crate::klog::tail_chunks(256 << 10, f)); // /proc/klog (dmesg; boards with no ESP)
     {
         // Wedge diagnostics: on by default on the Pi 5 (wedge=0 turns them
         // off), opt-in (wedge=1) elsewhere.
