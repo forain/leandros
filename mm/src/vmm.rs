@@ -2508,12 +2508,12 @@ impl AddressSpace {
             } else if region.file_cap == usize::MAX {
                 // Device mapping: drop the PTEs but never free the phys range.
                 // Its reference on the range goes after the TLB flush below.
-                for i in 0..n_pages { unsafe { unmap_page(pt, r_start + i * PAGE_SIZE); } }
+                unsafe { crate::paging::unmap_pages(pt, r_start, n_pages); }
                 released_dev.push((region.phys, r_end - r_start));
                 did_unmap = true;
             } else {
                 // Eager, contiguous buddy-backed block: unmap and free whole.
-                for i in 0..n_pages { unsafe { unmap_page(pt, r_start + i * PAGE_SIZE); } }
+                unsafe { crate::paging::unmap_pages(pt, r_start, n_pages); }
                 if region.phys != 0 {
                     released_blocks.push((region.phys, pages_to_order(n_pages)));
                 }

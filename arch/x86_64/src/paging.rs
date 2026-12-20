@@ -1069,6 +1069,34 @@ pub unsafe extern "C" fn arch_unmap_page(page_table_root: usize, virt: usize) {
     unmap_4k(page_table_root, virt);
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn arch_unmap_range(page_table_root: usize, virt: usize, pages: usize) {
+    let mut va = virt;
+    let mut left = pages;
+    while left > 0 {
+        // Pages up to the end of this leaf table (2 MiB).
+        let first = (va >> 12) & 0x1FF;
+        let n = (512 - first).min(left);
+        let mut t = mm::phys_to_virt(page_table_root) as *mut u64;
+        let mut present = true;
+        for sh in [39usize, 30, 21] {
+            let e = t.add((va >> sh) & 0x1FF).read();
+            if e & PageTableFlags::PRESENT.bits() == 0 { present = false; break; }
+            t = mm::phys_to_virt((e & PHYS_ADDR_MASK) as usize) as *mut u64;
+        }
+        if present {
+            for i in 0..n {
+                // Volatile: one 8-byte store per entry, the hardware walker may read it.
+                t.add(first + i).write_volatile(0);
+                #[cfg(target_arch = "x86_64")]
+                core::arch::asm!("invlpg [{a}]", a = in(reg) va + (i << 12), options(nostack));
+            }
+        }
+        va += n << 12;
+        left -= n;
+    }
+}
+
 /// Stack guard pages inside the kernel image (`.bss` stacks): clear the 4 KiB
 /// leaf of `va` and flush it on this CPU. False, and nothing changed, if the
 /// page is not mapped by a genuine 4 KiB PTE (a 2 MiB / 1 GiB page cannot be
