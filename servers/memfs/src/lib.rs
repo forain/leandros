@@ -450,15 +450,10 @@ impl MemFs {
     /// RwLock: sleeping under it would park the holder behind its own spinners). Bounded to ~5 s; a fatal
     /// signal or no victim gives up with ENOMEM. `write_once` leaves no reservation behind on failure.
     fn write_at(&self, ino: Ino, off: u64, src: *const u8, len: usize, cx: &Cx, append: bool) -> R<(usize, u64)> {
-        let mut end = 0u64;
+        let mut w = fscore::kstore::OomWait::new();
         loop {
             match self.write_once(ino, off, src, len, cx, append) {
-                Err(e) if e == ENOMEM && KSTORE.mem_short() => {
-                    let now = KSTORE.now_ns();
-                    if end == 0 { end = now + 5_000_000_000; }
-                    if now == 0 || now > end || !KSTORE.oom_stall() { return Err(ENOMEM); }
-                    KSTORE.wait();
-                }
+                Err(e) if e == ENOMEM && w.again() => {}
                 r => return r,
             }
         }

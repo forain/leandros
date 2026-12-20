@@ -6499,7 +6499,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32) -> Message {
         }
         VFS_READ         => handle_read(caller_pid, arg(msg,0) as usize,
                                          arg(msg,1) as usize, arg(msg,2) as usize),
-        VFS_WRITE        => handle_write(caller_pid, arg(msg,0) as usize,
+        VFS_WRITE        => handle_write_wait(caller_pid, arg(msg,0) as usize,
                                           arg(msg,1) as usize, arg(msg,2) as usize, arg(msg,3)),
         VFS_PREAD        => handle_pio(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize,
                                        arg(msg,2) as usize, arg(msg,3), false),
@@ -12405,6 +12405,19 @@ fn handle_pio(pid: u32, fd: usize, buf_ptr: usize, count: usize, off: u64, write
     let n = if write { block::write_at(d, off, buf_ptr, count) } else { block::read_at(d, off, buf_ptr, count) };
     if n < 0 { return make_reply(n as i64); }
     val_reply(n as u64)
+}
+
+/// `handle_write`, except that a write to a built-in tmpfs file (/tmp, /dev/shm, /run, a memfd) that finds no memory
+/// waits for the OOM killer with no lock held, as memfs does. ENOMEM means nothing landed and no offset moved, so the
+/// whole call is simply made again.
+fn handle_write_wait(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64) -> Message {
+    let mut w = fscore::kstore::OomWait::new();
+    loop {
+        let r = handle_write(pid, fd, buf_ptr, count, ap);
+        if reply_val(&r) != -12 { return r; }
+        let tmpf = with_tbl(pid, |t| t.fds.used(fd) && matches!(t.fds[fd].kind, VnodeKind::TmpFile { .. })).unwrap_or(false);
+        if !tmpf || !w.again() { return r; }
+    }
 }
 
 /// `ap` is the per-call append override of pwritev2 (arg 3): 1 = RWF_NOAPPEND,

@@ -114,8 +114,6 @@ pub trait PageStore: Sync {
     fn fatal(&self) -> bool { false }
     /// Monotonic nanoseconds (bounds the OOM stall); 0 = no clock, the stall then gives up at once.
     fn now_ns(&self) -> u64 { 0 }
-    /// Free memory is below the reserve: a refused fill is a real shortage, not a cache policy limit.
-    fn mem_short(&self) -> bool { true }
     /// Copy kernel -> user-or-kernel `dst` / user-or-kernel `src` -> kernel `dst`; bytes NOT copied.
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize;
     fn copy_from(&self, dst: *mut u8, src: *const u8, len: usize) -> usize;
@@ -548,18 +546,14 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
                             // A real shortage (the reserve). tmpfs holds a spin lock around this write, so it
                             // never waits here: memfs retries with nothing held. Others write back (the own
                             // file too: a `Back` filesystem's `writepages` must never take the inode write
-                            // lock) and let the OOM killer act, bounded to ~5 s, ENOMEM once this task is the
-                            // victim.
-                            if mem { break Err(ENOMEM); }
+                            // lock) and let the OOM killer act, bounded to ~5 s without progress. A killed
+                            // writer leaves at once: its memory may be what everyone waits for.
+                            if mem || st.fatal() { break Err(ENOMEM); }
                             attempts -= 1;
-                            if writeback_sb(fm, WB_BATCH * 4).0 > 0 {
-                                stalls = 0; stall_end = 0;
-                                if !st.fatal() { continue; }
-                            }
+                            if writeback_sb(fm, WB_BATCH * 4).0 > 0 { stalls = 0; stall_end = 0; continue; }
                             st.wait();
                             stalls += 1;
                             if stalls > 8 {
-                                if !st.mem_short() { break Err(ENOMEM); }
                                 let now = st.now_ns();
                                 if stall_end == 0 { stall_end = now + 5_000_000_000; }
                                 if now == 0 || now > stall_end || !st.oom_stall() { break Err(ENOMEM); }
