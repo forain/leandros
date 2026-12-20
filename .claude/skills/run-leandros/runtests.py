@@ -59,7 +59,7 @@ Options:
                              kexecsteal host:kexecstealtest.py alone (x86_64 KVM: pv steal/kvmclock records disarmed across a 3-hop kexec chain)
                              kexectryboot host:kexectrybootest.py alone (a kexec'd kernel ignores an inherited leandros.tryboot=1; --reuse-cmdline drops it)
                              kexecacpi host:kexecacpitest.py alone (x86_64: ACPI tables in Reserved RAM > 2 GiB after kexec, own boot)
-                             autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|minimize|notifpanel|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
+                             autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|minimize|notifpanel|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
                              busdact  busd activation contract, no portal (slow service waited for, exit -> Spawn.ChildExited, never claims -> TimedOut at 120 s); ~2.5 min
                              portalshot host:portalshottest.py alone (live COSMIC session: portal Screenshot returns response 0 and a non-empty PNG)
                              irqpanic host:irqpanictest.py alone (ktest=irqpanic lockdep=strict: panic from IRQ context reaches the console; opt-in)
@@ -915,6 +915,7 @@ SUITES = {
     "ccterm": ["host:virglsessiontest.py ccterm"],
     "bttest": ["host:virglsessiontest.py bttest"],
     "udevhot": ["host:virglsessiontest.py udevhot"],
+    "gpuev": ["host:virglsessiontest.py gpuev"],
     "autologin": ["host:autologintest.py"],
     "minimize": ["host:virglsessiontest.py minimize"],
     "notifpanel": ["host:virglsessiontest.py notifpanel"],
