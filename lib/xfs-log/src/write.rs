@@ -33,8 +33,9 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use alloc::sync::Arc;
+use core::ops::Bound;
 use core::sync::atomic::{AtomicBool, Ordering as AtOrd};
-use xfs_core::crc::{cksum, update_cksum};
+use xfs_core::crc::{cksum, cksum_parts, update_cksum};
 use xfs_core::inode::{DINODE_CORE_SIZE, DINODE_CRC_OFF, DINODE_MAGIC};
 use xfs_core::ag::{AGF_MAGIC, AGFL_MAGIC, AGI_MAGIC};
 use xfs_core::attr::{ATTR_RMT_MAGIC, SYMLINK_RMT_MAGIC};
@@ -47,6 +48,10 @@ use xfs_core::util::{be32, be64};
 /// Client ids of op headers. derived: logprint shows 105 on transaction ops, 170 on unmount.
 /// Regions up to this size are never split across records (see `pack`).
 pub const UNSPLIT_BYTES: usize = 512;
+/// Items of the AIL written home per round of `ail_push` (bounds the list the push builds: 12 KiB).
+pub const AIL_BATCH: usize = 512;
+/// Committed busy extents above which `trans_alloc` forces the log (12 bytes each: the list stays below 32 KiB).
+pub const BUSY_FORCE: usize = 1024;
 pub const CLIENT_TRANS: u8 = 0x69;
 pub const CLIENT_LOG: u8 = 0xaa;
 /// th_type of a CIL checkpoint. derived: type 40 in every checkpoint's transaction header.
@@ -351,6 +356,8 @@ pub struct XLog<D: LogDev> {
     ag_locks: BTreeSet<u32>,
     /// Extents freed by committed transactions, not yet durable (cleared by `log_force`).
     busy: Vec<BusyExt>,
+    /// The one record buffer of the log writer (header block + `ICLOG_BYTES` of data), made when the log is opened.
+    recbuf: Vec<u8>,
     /// Poison and shutdown flags, and the note that a clean transaction was dropped.
     sh: Arc<LogState>,
     /// Tests: the n-th next `trans_alloc` fails with `LogFull` (0 = the very next one).
@@ -531,6 +538,9 @@ impl<D: LogDev> XLog<D> {
             Some(r) => (loc.head, r.blk),
             None => (Pos { cycle: 1, blk: 0 }, 0),
         };
+        let mut recbuf: Vec<u8> = Vec::new();
+        recbuf.try_reserve_exact(BB + ICLOG_BYTES).map_err(|_| LogError::NoMemory)?;
+        recbuf.resize(BB + ICLOG_BYTES, 0);
         Ok(XLog {
             dev,
             sb,
@@ -554,6 +564,7 @@ impl<D: LogDev> XLog<D> {
             intent_seq: 0,
             ag_locks: BTreeSet::new(),
             busy: Vec::new(),
+            recbuf,
             sh: LogState::new(),
             cache_max: DEFAULT_CACHE_MAX,
             next_sweep: 0,
@@ -758,6 +769,11 @@ impl<D: LogDev> XLog<D> {
 
     fn trans_alloc_inner(&mut self, bytes: u32, blocks: u64, kind: Resv, carry: bool) -> Result<Txn> {
         self.check()?;
+        // Frees since the last checkpoint stay busy in a list that grows with them: a checkpoint (which makes them
+        // reusable and empties the list) bounds it, here, before this transaction has changed anything.
+        if self.busy.len() > BUSY_FORCE {
+            self.log_force()?;
+        }
         let blocks = if self.wr_break & WR_BREAK_NORESV != 0 { 0 } else { blocks };
         if blocks > 0 && !carry {
             if self.sb.features_ro_compat & xfs_core::feature::RO_COMPAT_RMAPBT == 0 {
@@ -887,8 +903,10 @@ impl<D: LogDev> XLog<D> {
     pub fn evict_clean(&mut self, keep: usize) -> usize {
         self.reclaim();
         let mut gone = 0;
-        let ino_keys: Vec<u64> = self.inodes.keys().copied().collect();
-        for ino in ino_keys {
+        // cursors over the maps, no list of all the keys (it grew with the cache: 64 KiB at the default limit)
+        let mut cur: Option<u64> = None;
+        while let Some(ino) = self.inodes.range((cur.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)).next().map(|(k, _)| *k) {
+            cur = Some(ino);
             if self.cache_len() <= keep {
                 return gone;
             }
@@ -902,8 +920,9 @@ impl<D: LogDev> XLog<D> {
             self.inodes.remove(&ino);
             gone += 1;
         }
-        let buf_keys: Vec<u64> = self.bufs.keys().copied().collect();
-        for d in buf_keys {
+        let mut cur: Option<u64> = None;
+        while let Some(d) = self.bufs.range((cur.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)).next().map(|(k, _)| *k) {
+            cur = Some(d);
             if self.cache_len() <= keep {
                 return gone;
             }
@@ -1619,26 +1638,52 @@ impl<D: LogDev> XLog<D> {
 
     // ---- iclog writer ----
 
-    /// Split an op stream into records: (data, number of ops).
-    fn pack(ops: &[(u32, u8, u8, &[u8])], cap: usize) -> Vec<(Vec<u8>, u32)> {
-        let mut recs: Vec<(Vec<u8>, u32)> = Vec::new();
-        let mut cur: Vec<u8> = Vec::new();
+    /// Split an op stream into records and hand each one to `emit(raw, data_len, nops)` as soon as it is full. The
+    /// record is built in place in `raw` (the data starts at `BB`, the first block is the header's), so nothing
+    /// but the one record buffer is needed whatever the size of the checkpoint (lane xfslogstream). `dry` only
+    /// measures: nothing is copied, `emit` still sees every record's length. The cut points are exactly those of
+    /// the old whole-checkpoint packer (the byte-identity test in tests/logbytes.rs holds this).
+    fn pack_stream<'a>(
+        ops: impl Iterator<Item = (u32, u8, u8, &'a [u8])>,
+        cap: usize,
+        raw: &mut [u8],
+        dry: bool,
+        emit: &mut dyn FnMut(&mut [u8], usize, u32) -> Result<()>,
+    ) -> Result<()> {
+        let mut len = 0usize;
         let mut n = 0u32;
-        for &(tid, client, flags, data) in ops {
+        macro_rules! flush {
+            () => {{
+                emit(raw, len, n)?;
+                len = 0;
+                n = 0;
+            }};
+        }
+        macro_rules! put {
+            ($tid:expr, $l:expr, $client:expr, $flags:expr, $data:expr) => {{
+                if !dry {
+                    let o = BB + len;
+                    raw[o..o + 4].copy_from_slice(&($tid as u32).to_be_bytes());
+                    raw[o + 4..o + 8].copy_from_slice(&($l as u32).to_be_bytes());
+                    raw[o + 8..o + 12].copy_from_slice(&[$client, $flags, 0, 0]);
+                    raw[o + OP_HDR_LEN..o + OP_HDR_LEN + $data.len()].copy_from_slice($data);
+                }
+                len += OP_HDR_LEN + $data.len();
+            }};
+        }
+        for (tid, client, flags, data) in ops {
             let mut rest = data;
             let mut first = true;
             loop {
-                let room = cap - cur.len();
+                let room = cap - len;
                 if room < OP_HDR_LEN + 1 && !(rest.is_empty() && room >= OP_HDR_LEN) {
-                    recs.push((core::mem::take(&mut cur), n));
-                    n = 0;
+                    flush!();
                     continue;
                 }
                 let avail = room - OP_HDR_LEN;
                 let was = if first { 0 } else { OP_WAS_CONT };
                 if rest.len() <= avail {
-                    put_op(&mut cur, tid, rest.len() as u32, client, flags | was);
-                    cur.extend_from_slice(rest);
+                    put!(tid, rest.len(), client, flags | was, rest);
                     n += 1;
                     break;
                 }
@@ -1650,30 +1695,37 @@ impl<D: LogDev> XLog<D> {
                 // The first region of an item can be long (an EFI with many extents) and its format
                 // header must not start in a fragment of a few bytes either: below 32 bytes of room
                 // a new record starts, whatever the region's size.
-                if first && (data.len() <= UNSPLIT_BYTES || avail < 32) && !cur.is_empty() {
-                    recs.push((core::mem::take(&mut cur), n));
-                    n = 0;
+                if first && (data.len() <= UNSPLIT_BYTES || avail < 32) && len != 0 {
+                    flush!();
                     continue;
                 }
                 // fill this record: the rest continues in the next
-                put_op(&mut cur, tid, avail as u32, client, (flags & !(OP_START | OP_COMMIT)) | was | OP_CONTINUE);
-                cur.extend_from_slice(&rest[..avail]);
+                put!(tid, avail, client, (flags & !(OP_START | OP_COMMIT)) | was | OP_CONTINUE, &rest[..avail]);
                 n += 1;
                 rest = &rest[avail..];
                 first = false;
-                recs.push((core::mem::take(&mut cur), n));
-                n = 0;
+                flush!();
             }
         }
         if n > 0 {
-            recs.push((cur, n));
+            emit(raw, len, n)?;
         }
-        recs
+        Ok(())
     }
 
     /// Write one record at the head. Returns its LSN.
     fn write_record(&mut self, data: &[u8], nops: u32, preflush: bool, fua: bool) -> Result<u64> {
-        let len = round_up(data.len().max(1), BB);
+        let mut raw = core::mem::take(&mut self.recbuf);
+        raw[BB..BB + data.len()].copy_from_slice(data);
+        let r = self.write_raw(&mut raw, data.len(), nops, preflush, fua);
+        self.recbuf = raw;
+        r
+    }
+
+    /// Write the record whose data (`dlen` bytes) already lies in `raw[BB..]`; `raw` holds the header block and
+    /// is rewritten here (header fields, cycle stamping, CRC), the padding is zeroed.
+    fn write_raw(&mut self, raw: &mut [u8], dlen: usize, nops: u32, preflush: bool, fua: bool) -> Result<u64> {
+        let len = round_up(dlen.max(1), BB);
         let nblk = len / BB;
         let total = 1 + nblk as u64;
         if total + self.used_bb() >= self.log_bb as u64 || total + self.used_bb() > self.space_limit_bb as u64 {
@@ -1681,8 +1733,9 @@ impl<D: LogDev> XLog<D> {
         }
         let n = self.log_bb;
         let lsn = Pos { cycle: self.cycle, blk: self.blk }.lsn();
-        let mut raw = vec![0u8; (1 + nblk) * BB];
-        raw[BB..BB + data.len()].copy_from_slice(data);
+        raw[..BB].fill(0);
+        raw[BB + dlen..(1 + nblk) * BB].fill(0);
+        let raw = &mut raw[..(1 + nblk) * BB];
         // Header fields. derived layout: see RecHdr::parse.
         raw[0..4].copy_from_slice(&REC_MAGIC.to_be_bytes());
         raw[4..8].copy_from_slice(&self.cycle.to_be_bytes());
@@ -1703,15 +1756,12 @@ impl<D: LogDev> XLog<D> {
             let c = if self.blk as usize + 1 + i >= n as usize { self.cycle + 1 } else { self.cycle };
             raw[BB + i * BB..BB + i * BB + 4].copy_from_slice(&c.to_be_bytes());
         }
-        let mut cov = Vec::with_capacity(REC_HDR_CRC_LEN + len);
-        cov.extend_from_slice(&raw[..REC_HDR_CRC_LEN]);
-        cov.extend_from_slice(&raw[BB..]);
-        let crc = cksum(&cov, REC_CRC_OFF);
+        let crc = cksum_parts(&raw[..REC_HDR_CRC_LEN], &raw[BB..], REC_CRC_OFF);
         raw[REC_CRC_OFF..REC_CRC_OFF + 4].copy_from_slice(&crc.to_le_bytes());
         // Device writes: split where the log wraps.
         let first = (n - self.blk) as usize;
         let r = if (total as usize) <= first {
-            self.dev.write(self.log_start + self.blk as u64, &raw, preflush, fua)
+            self.dev.write(self.log_start + self.blk as u64, raw, preflush, fua)
         } else {
             let a = self.dev.write(self.log_start + self.blk as u64, &raw[..first * BB], preflush, fua);
             match a {
@@ -1748,43 +1798,58 @@ impl<D: LogDev> XLog<D> {
         self.cil_bytes = 0;
         let tid = self.next_rand();
         let nregs: usize = cil.values().map(|e| e.regions.len()).sum();
-        let mut th = Vec::with_capacity(16);
-        th.extend_from_slice(&TRANS_MAGIC.to_le_bytes());
-        th.extend_from_slice(&TRANS_CHECKPOINT.to_le_bytes());
-        th.extend_from_slice(&tid.to_le_bytes());
-        th.extend_from_slice(&(nregs as u32).to_le_bytes());
-        let mut ops: Vec<(u32, u8, u8, &[u8])> = Vec::with_capacity(nregs + 3);
-        ops.push((tid, CLIENT_TRANS, OP_START, &[]));
-        ops.push((tid, CLIENT_TRANS, 0, &th));
-        for e in cil.values() {
-            for r in &e.regions {
-                ops.push((tid, CLIENT_TRANS, 0, r));
-            }
+        let mut th = [0u8; 16];
+        th[0..4].copy_from_slice(&TRANS_MAGIC.to_le_bytes());
+        th[4..8].copy_from_slice(&TRANS_CHECKPOINT.to_le_bytes());
+        th[8..12].copy_from_slice(&tid.to_le_bytes());
+        th[12..16].copy_from_slice(&(nregs as u32).to_le_bytes());
+        // The checkpoint is streamed: a first, dry pass measures the records (the log must have room for all of
+        // them before the first is written), the second builds and writes them one at a time in the one record
+        // buffer. No allocation depends on the size of the CIL.
+        let ops = || {
+            core::iter::once((tid, CLIENT_TRANS, OP_START, &[][..]))
+                .chain(core::iter::once((tid, CLIENT_TRANS, 0u8, &th[..])))
+                .chain(cil.values().flat_map(|e| e.regions.iter().map(|r| (tid, CLIENT_TRANS, 0u8, &r[..]))))
+                .chain(core::iter::once((tid, CLIENT_TRANS, OP_COMMIT, &[][..])))
+        };
+        let cap = self.iclog_bytes.clamp(64, ICLOG_BYTES);
+        let mut raw = core::mem::take(&mut self.recbuf);
+        let (mut need, mut nrecs) = (0u64, 0usize);
+        let r = Self::pack_stream(ops(), cap, &mut raw, true, &mut |_, l, _| {
+            need += 1 + round_up(l.max(1), BB) as u64 / BB as u64;
+            nrecs += 1;
+            Ok(())
+        });
+        if let Err(e) = r {
+            self.recbuf = raw;
+            return Err(e);
         }
-        ops.push((tid, CLIENT_TRANS, OP_COMMIT, &[]));
-        let recs = Self::pack(&ops, self.iclog_bytes.clamp(64, ICLOG_BYTES));
-        let need: u64 = recs.iter().map(|(d, _)| 1 + round_up(d.len().max(1), BB) as u64 / BB as u64).sum();
         if need + self.used_bb() >= self.log_bb as u64 || need + self.used_bb() > self.space_limit_bb as u64 {
+            self.recbuf = raw;
             return Err(self.shutdown("checkpoint does not fit the log"));
         }
-        let last = recs.len() - 1;
+        let last = nrecs - 1;
         let mut start_lsn = 0;
-        for (i, (d, n)) in recs.iter().enumerate() {
+        let mut i = 0usize;
+        let r = Self::pack_stream(ops(), cap, &mut raw, false, &mut |buf, l, n| {
             // First record: flush what the checkpoint depends on. Commit record: flush the
             // preceding records and itself FUA, so the commit is never durable before them.
             // Every 8th record also flushes: a volatile cache can then drop records only inside
             // the last 8 written, which is what the head search looks back over.
-            let lsn = self.write_record(d, *n, i == 0 || i == last || i % 8 == 0, i == last)?;
+            let lsn = self.write_raw(buf, l, n, i == 0 || i == last || i % 8 == 0, i == last)?;
             if i == 0 {
                 start_lsn = lsn;
             }
-        }
+            i += 1;
+            Ok(())
+        });
+        self.recbuf = raw;
+        r?;
         self.stats.checkpoints += 1;
         // the checkpoint is durable (its last record is FUA, the first flushed): every free
         // committed before it can be handed out again
         self.busy.clear();
-        let dones: Vec<u64> = cil.keys().filter_map(|k| if let Key::Done(id) = k { Some(*id) } else { None }).collect();
-        for (k, _) in cil {
+        for k in cil.keys().copied() {
             if matches!(k, Key::Done(_) | Key::Icreate(_)) {
                 continue;
             }
@@ -1801,8 +1866,10 @@ impl<D: LogDev> XLog<D> {
             self.ail.insert(k, start_lsn);
         }
         // A done item releases its intent from the AIL (the intent no longer pins the tail).
-        for id in dones {
-            self.ail.remove(&Key::Intent(id));
+        for k in cil.keys() {
+            if let Key::Done(id) = k {
+                self.ail.remove(&Key::Intent(*id));
+            }
         }
         Ok(())
     }
@@ -2010,15 +2077,43 @@ impl<D: LogDev> XLog<D> {
     /// drop them from the AIL and move the tail.
     pub fn ail_push(&mut self, upto: u64) -> Result<()> {
         self.check()?;
-        let mut items: Vec<(Key, u64)> =
-            self.ail.iter().filter(|(k, l)| **l <= upto && self.pushable(k)).map(|(k, l)| (*k, *l)).collect();
-        items.sort_by_key(|(_, l)| *l);
-        if items.is_empty() {
-            return Ok(());
+        // In batches: a list of every pushable item grew with the AIL (24 bytes each). Each batch is the AIL_BATCH items
+        // with the lowest (LSN, key) that are not pinned, written home and flushed before they leave the AIL, so the
+        // order and the guarantees are those of one big push; with at most AIL_BATCH items there is exactly one batch.
+        let mut items: Vec<(u64, Key)> = Vec::new();
+        items.try_reserve_exact(AIL_BATCH).map_err(|_| LogError::NoMemory)?;
+        let mut pushed = false;
+        loop {
+            items.clear();
+            for (k, l) in self.ail.iter() {
+                if *l <= upto && self.pushable(k) {
+                    let at = items.partition_point(|x| *x < (*l, *k));
+                    if at < AIL_BATCH {
+                        if items.len() == AIL_BATCH {
+                            items.pop();
+                        }
+                        items.insert(at, (*l, *k));
+                    }
+                }
+            }
+            if items.is_empty() {
+                return Ok(());
+            }
+            self.ail_push_batch(&items)?;
+            if !pushed {
+                pushed = true;
+                self.stats.ail_pushes += 1;
+            }
+            if items.len() < AIL_BATCH {
+                return Ok(());
+            }
         }
+    }
+
+    fn ail_push_batch(&mut self, items: &[(u64, Key)]) -> Result<()> {
         // Inodes first: fold each into its cluster buffer, which then needs a write.
         let mut dirty_bufs: BTreeMap<u64, u64> = BTreeMap::new(); // daddr -> lsn to stamp
-        for (k, lsn) in &items {
+        for &(ref lsn, ref k) in items {
             match *k {
                 Key::Inode(ino) => {
                     if !self.inodes.contains_key(&ino) {
@@ -2071,7 +2166,7 @@ impl<D: LogDev> XLog<D> {
         let r = self.dev.flush();
         self.io(r)?;
         self.stats.flushes += 1;
-        for (k, _) in &items {
+        for (_, k) in items {
             self.ail.remove(k);
             if let Key::Inode(i) = k {
                 self.fork_dirty.remove(i);
@@ -2091,7 +2186,6 @@ impl<D: LogDev> XLog<D> {
                 }
             }
         }
-        self.stats.ail_pushes += 1;
         let t = self.tail_target();
         if t > self.tail {
             self.tail = t;
@@ -2278,10 +2372,15 @@ mod pack_tests {
             let a = vec![1u8; cap - OP_HDR_LEN - OP_HDR_LEN - gap];
             let big = vec![2u8; UNSPLIT_BYTES + 16 * 40];
             let ops: Vec<(u32, u8, u8, &[u8])> = vec![(7, CLIENT_TRANS, 0, &a), (7, CLIENT_TRANS, 0, &big)];
-            let recs = XLog::<Nul>::pack(&ops, cap);
+            let mut raw = vec![0u8; BB + cap];
+            let mut recs: Vec<usize> = Vec::new();
+            XLog::<Nul>::pack_stream(ops.iter().copied(), cap, &mut raw, false, &mut |_, l, _| {
+                recs.push(l);
+                Ok(())
+            })
+            .unwrap();
             // the second op's first piece is whole in the next record or at least 32 bytes in this one
-            let first = &recs[0].0;
-            let tail = first.len() - (OP_HDR_LEN + a.len());
+            let tail = recs[0] - (OP_HDR_LEN + a.len());
             assert!(tail == 0 || tail >= OP_HDR_LEN + 32, "gap {}: the first region of an item starts with a fragment of {} bytes", gap, tail.saturating_sub(OP_HDR_LEN));
         }
     }
