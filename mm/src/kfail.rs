@@ -19,6 +19,19 @@
 //!   `RwLock` reader, 3 under its writer, 4 inside a `Once` initialiser
 //! * `slow 0|1`: switch the slow path off (the behaviour before it existed) and on
 //!
+//! Probes of the nofail scope (lane nofailmm, mm::slab::nofail). The probe makes its own pool (blocks of 32 KiB), enters a
+//! scope, makes the buddy answer "no block" to the writer for the order of SIZE (`retry`-style), and allocates SIZE:
+//!
+//! * `nofail used SIZE`: pool of 2 blocks; the allocation is served from it (a class size is looped until the pool gives a page)
+//! * `nofail empty SIZE N`: pool of 0 blocks, the buddy fails N times; the allocation waits and then succeeds
+//! * `nofail refill`: the pool is drained by one block, a refill with the buddy failing must give an error and leave the level, a
+//!   refill without the injection must restore it
+//! * `nofail atomic SIZE` / `nofail atomic0 SIZE`: the same under a spin lock (may not sleep), pool of 2 blocks / of 0: served from the pool, no wait / null
+//! * `nofail 0|1`: scopes ignored / honoured (the negative control)
+//!
+//! Errors: -12 the allocation gave null, -5 a counter or the pool level is not as it must be, -22 malformed.
+//! Inside a scope `nth`, `size` and `order` injections skip the allocations the scope covers (<= 32 KiB).
+//!
 //! Reading prints `left size order lastleft fired_le64 fired_le512 fired_le4096 fired_big fired_order`. Disarmed, the cost
 //! is one relaxed load of `ARMED` in `GlobalAlloc::alloc` and in `buddy::alloc`.
 
@@ -65,6 +78,7 @@ pub fn fail_order(order: usize) -> bool { ARMED.load(Relaxed) && hit(0, order) }
 pub fn order_injected(order: usize) -> bool {
     ARMED.load(Relaxed) && MODE.load(Relaxed) == 2 && order >= ORDER.load(Relaxed)
         && (ATOMIC.load(Relaxed) || !crate::atomic_pool::in_irq_context()) && tgid() == TGID.load(Relaxed)
+        && !crate::slab::nofail::covers(0, order)
 }
 
 fn note(size: usize, order: usize) {
@@ -84,6 +98,8 @@ fn hit(size: usize, order: usize) -> bool {
     if !ATOMIC.load(Relaxed) && crate::atomic_pool::in_irq_context() { return false; }
     if tgid() != TGID.load(Relaxed) { return false; }
     let m = MODE.load(Relaxed);
+    // A request a nofail scope serves cannot fail: injecting there tests something that does not exist.
+    if m <= 2 && ((order == usize::MAX && size <= 32768) || order <= 3) && crate::slab::nofail::covers(size, order) { return false; }
     let go = match m {
         0 => order == usize::MAX && matches!(LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)), Ok(1)),
         1 => order == usize::MAX && size >= SIZE.load(Relaxed),
@@ -107,12 +123,13 @@ fn parse_num(v: &[u8]) -> Option<usize> {
 /// Apply a command written by task group `tgid`. `Err`: -22 malformed, -12 a probe's allocation gave null.
 pub fn command(tg: u32, cmd: &[u8]) -> Result<(), i32> {
     let mut it = cmd.split(|b| b.is_ascii_whitespace()).filter(|s| !s.is_empty());
-    let v = [it.next(), it.next(), it.next()];
+    let v = [it.next(), it.next(), it.next(), it.next()];
     let n = |i: usize| v[i].and_then(parse_num).ok_or(-22);
     match v[0] {
         Some(b"slow") => { crate::slab::SLOW_OFF.store(n(1)? == 0, Relaxed); Ok(()) }
         Some(b"retry") => probe(tg, n(1)?, 3, n(2)?),
         Some(b"starve") => probe(tg, n(1)?, 4, n(2)?),
+        Some(b"nofail") => nofail_probe(tg, v[1], v[2].and_then(parse_num), v[3].and_then(parse_num)),
         _ => inject(tg, cmd).map_err(|_| -22),
     }
 }
@@ -136,7 +153,7 @@ fn probe(tg: u32, size: usize, mode: u32, arg: usize) -> Result<(), i32> {
     ARMED.store(false, Relaxed);
     MODE.store(mode, Relaxed); TGID.store(tg, Relaxed); ORDER.store(order, Relaxed); LEFT.store(arg, Relaxed);
     ARMED.store(true, Relaxed);
-    let get = || unsafe { alloc::alloc::alloc(layout) } as usize;
+    let get = || core::hint::black_box(unsafe { alloc::alloc::alloc(layout) }) as usize;
     static M: spin::Mutex<()> = spin::Mutex::new(());
     static RW: spin::RwLock<()> = spin::RwLock::new(());
     let p = match if mode == 4 { arg } else { 0 } {
@@ -155,6 +172,95 @@ fn probe(tg: u32, size: usize, mode: u32, arg: usize) -> Result<(), i32> {
     if p == 0 { return Err(-12); }
     unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
     Ok(())
+}
+
+/// Make the buddy answer "no block" for `order` to task group `tg`, `left` times.
+fn arm_retry(tg: u32, order: usize, left: usize) {
+    ARMED.store(false, Relaxed);
+    MODE.store(3, Relaxed); TGID.store(tg, Relaxed); ORDER.store(order, Relaxed); LEFT.store(left, Relaxed);
+    ARMED.store(true, Relaxed);
+}
+
+fn nofail_probe(tg: u32, what: Option<&[u8]>, size: Option<usize>, n: Option<usize>) -> Result<(), i32> {
+    use crate::buddy::PAGE_SIZE;
+    use crate::slab::nofail::{self, Pool};
+    let what = what.ok_or(-22)?;
+    if what == b"0" || what == b"1" { nofail::OFF.store(what == b"0", Relaxed); return Ok(()); }
+    let huge = usize::MAX / 2;
+    let bad = |c: bool| if c { Err(-5) } else { Ok(()) };
+    let stats = || (nofail::TAKEN.load(Relaxed), nofail::WAITS.load(Relaxed));
+    if what == b"refill" {
+        let pool = Pool::new(2).ok_or(-12)?;
+        let layout = core::alloc::Layout::from_size_align(8 * PAGE_SIZE, 8).map_err(|_| -22)?;
+        let p = {
+            let _s = nofail::scope(&pool);
+            arm_retry(tg, 3, huge);
+            let p = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) });
+            ARMED.store(false, Relaxed);
+            p
+        };
+        if p.is_null() { return Err(-12); }
+        unsafe { alloc::alloc::dealloc(p, layout); }
+        let drained = pool.level() == 8;
+        arm_retry(tg, 3, huge);
+        let r1 = pool.refill();
+        ARMED.store(false, Relaxed);
+        let still = pool.level() == 8;
+        let r2 = pool.refill();
+        return bad(!drained || r1.is_ok() || !still || r2.is_err() || pool.level() != 16);
+    }
+    let size = size.ok_or(-22)?;
+    if size < 16 || size > 8 * PAGE_SIZE { return Err(-22); }
+    let layout = core::alloc::Layout::from_size_align(size, 8).map_err(|_| -22)?;
+    let class = size <= PAGE_SIZE;
+    let order = if class { 0 } else { size.div_ceil(PAGE_SIZE).next_power_of_two().trailing_zeros() as usize };
+    let (blocks, left) = match what {
+        b"used" | b"atomic" => (2, huge),
+        b"atomic0" => (0, huge),
+        b"empty" if !class => (0, n.ok_or(-22)?),
+        _ => return Err(-22),
+    };
+    static M: spin::Mutex<()> = spin::Mutex::new(());
+    let pool = Pool::new(blocks).ok_or(-12)?;
+    let (t0, w0) = stats();
+    let l0 = pool.level();
+    let mut chain = 0usize;
+    let mut res: *mut u8 = core::ptr::null_mut();
+    {
+        let _s = nofail::scope(&pool);
+        arm_retry(tg, order, left);
+        match what {
+            b"used" if class => {
+                // Objects of the class until a cache has to ask for a page.
+                for _ in 0..(1usize << 20) {
+                    let p = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) });
+                    if p.is_null() { break; }
+                    unsafe { *(p as *mut usize) = chain; }
+                    chain = p as usize;
+                    if nofail::TAKEN.load(Relaxed) > t0 { break; }
+                }
+            }
+            b"atomic" | b"atomic0" => { let _g = M.lock(); res = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) }); }
+            _ => res = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) }),
+        }
+        ARMED.store(false, Relaxed);
+    }
+    let (t1, w1) = stats();
+    let l1 = pool.level();
+    while chain != 0 {
+        let next = unsafe { *(chain as *const usize) };
+        unsafe { alloc::alloc::dealloc(chain as *mut u8, layout); }
+        chain = next;
+    }
+    if !res.is_null() { unsafe { alloc::alloc::dealloc(res, layout); } }
+    let used = l0 - l1; // pages the pool gave away
+    match what {
+        b"used" if class => { if t1 == t0 { return Err(-12); } bad(used != 1) }
+        b"used" => { if res.is_null() { return Err(-12); } bad(t1 != t0 + 1 || used != 1 << order || w1 != w0) }
+        b"empty" => { if res.is_null() { return Err(-12); } bad(t1 != t0 || w1 != w0 + 1 || used != 0) }
+        b"atomic" => { if res.is_null() { return Err(-12); } bad(t1 != t0 + 1 || used != 1 << order || w1 != w0) }
+        _ => if res.is_null() && w1 == w0 { Err(-12) } else { Err(-5) }, // atomic0: null, at once, is the answer
+    }
 }
 
 fn inject(tg: u32, cmd: &[u8]) -> Result<(), ()> {

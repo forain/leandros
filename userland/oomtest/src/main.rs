@@ -21,6 +21,10 @@
 //!   kslow     -- opt-in (runtests `oomkslow`, boot kmem.failinj=1): the kernel allocator's slow path fires: a small
 //!                allocation the buddy cannot serve waits, gets the hog OOM-killed and succeeds; a large one, one made
 //!                under a spin lock, and one with the slow path switched off return null without a kill
+//!   knofail   -- opt-in (runtests `oomknofail`, boot kmem.failinj=1): the nofail scope (mm::slab::nofail): small requests are served
+//!                from the pool (pool used), wait when it is empty (pool empty), a refill that fails is an error and a later one
+//!                restores the pool, a context that may not sleep gets the pool only; then the same probes with scopes switched
+//!                off must all fail (negative control)
 //!   kfail     -- opt-in (boot kmem.failinj=1): kernel-heap allocation failure injection over a syscall corpus (kfail.rs)
 //!   after     -- init alive, a command still runs, memory came back
 //!
@@ -927,6 +931,57 @@ fn case_kslow() -> u32 {
     if bad == 0 { pass("kslow", "11 probes".to_string()) } else { fail("kslow", format!("{bad} of 11 probes")) }
 }
 
+fn case_knofail() -> u32 {
+    const KNOB: &str = "/proc/sys/vm/kfail";
+    if std::fs::metadata(KNOB).is_err() { return fail("knofail", format!("{KNOB} missing (boot with kmem.failinj=1)")); }
+    let cmd = |c: &str| -> i32 {
+        let path = std::ffi::CString::new(KNOB).unwrap();
+        let fd = unsafe { open(path.as_ptr(), 1, 0) };
+        if fd < 0 { return errno(); }
+        let r = unsafe { write(fd, c.as_ptr(), c.len()) };
+        let e = if r < 0 { errno() } else { 0 };
+        unsafe { close(fd); }
+        e
+    };
+    let get = |k: &Kmem, n: &str| k.ctr.get(n).copied().unwrap_or(-1);
+    let mut bad = 0;
+    // (name, command, errno, taken delta wanted (None: >= 1), waits delta wanted (None: >= 1))
+    let mut step = |name: &str, c: &str, want_e: i32, taken: Option<i64>, waits: Option<i64>, min_ms: u128| {
+        let a = kmem();
+        let t = Instant::now();
+        let e = cmd(c);
+        let ms = t.elapsed().as_millis();
+        let b = kmem();
+        let dt = get(&b, "oom_nofail_taken") - get(&a, "oom_nofail_taken");
+        let dw = get(&b, "oom_nofail_waits") - get(&a, "oom_nofail_waits");
+        let ok = e == want_e && taken.map_or(dt >= 1, |x| dt == x) && waits.map_or(dw >= 1, |x| dw == x) && ms >= min_ms
+            && get(&b, "oom_nofail_taken") >= 0;
+        println!("knofail {name}: {} errno={e} taken=+{dt} waits=+{dw} {ms} ms lowest={}", if ok { "ok" } else { "BAD" }, get(&b, "oom_nofail_lowest"));
+        if !ok { bad += 1; }
+    };
+    // Pool used: the buddy has no block, the pool serves (orders 3, 1 and a size class).
+    step("used order 3", "nofail used 32768", 0, Some(1), Some(0), 0);
+    step("used order 1", "nofail used 8192", 0, Some(1), Some(0), 0);
+    step("used class 2048", "nofail used 2048", 0, None, Some(0), 0);
+    // Pool empty: waits (the buddy fails 50 times, a pause each), then succeeds.
+    step("empty", "nofail empty 8192 50", 0, Some(0), Some(1), 20);
+    // Refill fails: an error, the level stays; refill without the failure restores it.
+    step("refill", "nofail refill", 0, None, Some(0), 0);
+    // Context that may not sleep: pool only, no wait; with an empty pool null at once.
+    step("atomic, pool", "nofail atomic 8192", 0, Some(1), Some(0), 0);
+    step("atomic, no pool", "nofail atomic0 8192", ENOMEM, Some(0), Some(0), 0);
+    // Negative control: scopes ignored, the same probes fail like the allocator did before.
+    let off = cmd("nofail 0");
+    step("off: used order 3", "nofail used 32768", ENOMEM, Some(0), Some(0), 0);
+    step("off: used class 2048", "nofail used 2048", ENOMEM, Some(0), Some(0), 0);
+    step("off: empty", "nofail empty 8192 50", ENOMEM, Some(0), Some(0), 0);
+    step("off: refill", "nofail refill", ENOMEM, Some(0), Some(0), 0);
+    step("off: atomic, pool", "nofail atomic 8192", ENOMEM, Some(0), Some(0), 0);
+    let on = cmd("nofail 1");
+    if off != 0 || on != 0 { bad += 1; }
+    if bad == 0 { pass("knofail", "12 probes".to_string()) } else { fail("knofail", format!("{bad} of 12 probes")) }
+}
+
 fn case_after(base_free: i64) -> u32 {
     std::thread::sleep(Duration::from_secs(3));
     let mut bad = Vec::new();
@@ -1204,6 +1259,7 @@ fn main() {
     // opt-in only (runtests suite "oomkheap"): the kernel heap runs dry while a hog holds the rest
     if want.as_deref() == Some("kheap_pressure") { f += case_kheap_pressure(); }
     if want.as_deref() == Some("kslow") { f += case_kslow(); }
+    if want.as_deref() == Some("knofail") { f += case_knofail(); }
     // opt-in only (needs the mm.failinj=1 boot knob): runtests suite "oomfail"
     if want.as_deref() == Some("failinj") { f += case_failinj(); }
     if want.as_deref() == Some("klog") { f += case_klog(); }
