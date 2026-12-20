@@ -124,7 +124,7 @@ seq "$BASE" $((BASE + 5)) | xargs -P 2 -I{} bash -c 'cleanone {}'
 if XFSNS_BREAK=1 "$T/xfsns" final "$base" "$W/neg.img" 5 120 0 >/dev/null 2>&1; then echo "FAIL negative control (no unlinked list) was not caught" >> "$OUT"; rc=1; else echo "PASS negative control: a missing unlinked list is caught" >> "$OUT"; fi
 np=$(grep -c '^PASS seed' "$OUT"); nc=$(grep -c '^PASS clean' "$OUT")
 echo "ns matrix: crash cases $np/$N, clean-unmount cases $nc/6"
-grep -E '^(FAIL|ERR)' "$OUT" | head -20 && rc=1
+if grep -qE '^(FAIL|ERR)' "$OUT"; then grep -E '^(FAIL|ERR)' "$OUT" | head -20; rc=1; fi
 grep -E '^PASS' "$OUT" | grep -v '^PASS seed\|^PASS clean' | head
 [ "$np" = "$N" ] && [ "$nc" = 6 ] || rc=1
 exit $rc
