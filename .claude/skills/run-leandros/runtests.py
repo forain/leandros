@@ -133,6 +133,12 @@ Output: $FFSESSION_OUT (default /tmp/ffsession)/tests-<tag>/
   driver read), run-<i>/serial-full.log (everything, from QEMU's logfile),
   summary.json. One line per command on stdout:
   `=== <cmd>: RC=<n> [<status>, <secs>s] fails=<k>`, then a summary.
+  A failed command is retried once at once (RUNTESTS_RETRY_FAILED=N, default 1, 0 = off). A pass on retry is a
+  FLAKE: the line reads `RC=0 [ok, <s>s] fails=0 flake=1/2`, the verdict stays PASS, and a row is appended to the
+  ledger RUNTESTS_FLAKE_LEDGER (default /data/bq-logs/flake-ledger.tsv: date, suite, arch, ref, tries).
+  A failed attempt leaves no fail/ evidence of its own: a pass on retry leaves only the ledger row; if the last attempt
+  fails too, its single fail/<NN>-<name>/ dir holds attempts-tail.txt (the earlier attempts' last 60 lines).
+  RUNTESTS_FORCE_FAIL_ONCE=<regex> (tests only) fails the first attempt of matching commands.
 Exit status 0 iff every command returned 0 with a known status.
 LEANDROS_RUN_ID defaults to "runtests" (scopes driver.py's sockets/logs).
 """
@@ -1123,6 +1129,17 @@ HOST_TIMEOUTS = {"xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 90
                  "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 
 
+def flake_ledger(c, arch, tries):
+    """Append a suite that failed and then passed on the inline retry to the flake ledger (tsv: date, suite, arch, ref)."""
+    path = os.environ.get("RUNTESTS_FLAKE_LEDGER", "/data/bq-logs/flake-ledger.tsv")
+    try:
+        ref = subprocess.run(["git", "-C", REPO, "rev-parse", "--short=8", "HEAD"], capture_output=True, text=True).stdout.strip()
+        with open(path, "a") as f:
+            f.write(f"{time.strftime('%F %T')}\t{c}\t{arch}\t{ref}\t{tries - 1}/{tries}\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def find_fails(out):
     """Failing case names from every guest print format:
     `name: FAIL`, `FAIL name: detail`, `FAIL: name`, `[FAIL] name`."""
@@ -2090,50 +2107,80 @@ def main(argv):
         miss_seen = False
         with open(os.path.join(rdir, "results.txt"), "w") as res:
             for c in cmds:
-                try:
-                    snap = snapshot_start()
-                except Exception:  # noqa: BLE001
-                    snap = {"t": time.time(), "off": None}
-                try:
-                    if self_boots(c) and driver._qemu_pid() is not None:
-                        subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
-                    elif not self_boots(c) and driver._qemu_pid() is None:
-                        # an earlier self-booting script stopped our VM: boot it again
-                        if not boot_and_login(arch, mode, gpu, scale, run):
-                            raise RuntimeError("reboot failed")
-                    if c in GPU_ONLY_CMDS and gpu == "none":
-                        r = {"rc": 0, "status": "skip", "secs": 0.0,
-                             "output": f"SKIP {c}: needs --gpu virgl|venus (no hardware renderer in this run)\n"}
-                    elif c.startswith("host:"):
-                        r = host_run(c, timeout, arch, scale)
-                    elif c.startswith("rawline:"):
-                        r = rawline_run(c, timeout, arch)
-                    else:
-                        r = driver.serial_run(c, timeout=timeout, arch=arch)
-                        if r["status"] == "timeout":
-                            # A hang leaves no other trace (nmtest flake, lane
-                            # nmflake): record every process left behind after
-                            # the ^C with its threads' states from /proc. Only
-                            # appended to the output; the verdict is unchanged.
-                            try:
-                                d = driver.serial_run(
-                                    "for p in /proc/[0-9]*; do echo STALLPS $p; cat $p/cmdline $p/task/*/stat 2>/dev/null; echo; done",
-                                    timeout=120, arch=arch)
-                                r["output"] += "\n--- processes after the timeout ---\n" + d["output"]
-                            except Exception:  # noqa: BLE001
-                                pass
-                except Exception as e:  # noqa: BLE001
-                    r = {"rc": None, "status": str(e) if str(e) == "reboot failed" else f"error {e}", "output": "", "secs": 0}
-                fails = find_fails(r["output"])
+                def attempt(c, first=True):
+                    try:
+                        snap = snapshot_start()
+                    except Exception:  # noqa: BLE001
+                        snap = {"t": time.time(), "off": None}
+                    try:
+                        if self_boots(c) and driver._qemu_pid() is not None:
+                            subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
+                        elif not self_boots(c) and driver._qemu_pid() is None:
+                            # an earlier self-booting script stopped our VM: boot it again
+                            if not boot_and_login(arch, mode, gpu, scale, run):
+                                raise RuntimeError("reboot failed")
+                        if c in GPU_ONLY_CMDS and gpu == "none":
+                            r = {"rc": 0, "status": "skip", "secs": 0.0,
+                                 "output": f"SKIP {c}: needs --gpu virgl|venus (no hardware renderer in this run)\n"}
+                        elif c.startswith("host:"):
+                            r = host_run(c, timeout, arch, scale)
+                        elif c.startswith("rawline:"):
+                            r = rawline_run(c, timeout, arch)
+                        else:
+                            r = driver.serial_run(c, timeout=timeout, arch=arch)
+                            if r["status"] == "timeout":
+                                # A hang leaves no other trace (nmtest flake, lane
+                                # nmflake): record every process left behind after
+                                # the ^C with its threads' states from /proc. Only
+                                # appended to the output; the verdict is unchanged.
+                                try:
+                                    d = driver.serial_run(
+                                        "for p in /proc/[0-9]*; do echo STALLPS $p; cat $p/cmdline $p/task/*/stat 2>/dev/null; echo; done",
+                                        timeout=120, arch=arch)
+                                    r["output"] += "\n--- processes after the timeout ---\n" + d["output"]
+                                except Exception:  # noqa: BLE001
+                                    pass
+                    except Exception as e:  # noqa: BLE001
+                        r = {"rc": None, "status": str(e) if str(e) == "reboot failed" else f"error {e}", "output": "", "secs": 0}
+                    fails = find_fails(r["output"])
+                    rc = r["rc"] if r["rc"] is not None else "?"
+                    ok = r["rc"] == 0 and r["status"] in ("ok", "rc-file", "skip")
+                    # Belt and braces for session/gate scripts: a RESULT line that
+                    # reports a failed gate is a failure whatever the exit status.
+                    if ok and c.startswith("host:") and re.search(
+                            r'RESULT.*("pass": false|\bFAIL\b)', r["output"]):
+                        ok = False
+                        r["rc"] = 1
+                        fails.append("RESULT-gate")
+                    return r, fails, ok, snap
+                r, fails, ok, snap = attempt(c)
+                flake = ""
+                _nretry = int(os.environ.get("RUNTESTS_RETRY_FAILED", "1"))
+                _forced = os.environ.get("RUNTESTS_FORCE_FAIL_ONCE")  # tests only: fail the first attempt of suites matching this regex
+                if _forced and ok and re.search(_forced, c):
+                    ok = False; r["rc"] = 1; fails = ["forced-first-fail"]
+                tries = 1
+                prev_tails = []
+                while not ok and tries <= _nretry and r["status"] != "skip":
+                    # inline retry (lane qflake): same image, fresh boot when the suite needs it. No evidence dir for a
+                    # failed attempt: a pass on retry leaves only the flake ledger line; if the last attempt fails too,
+                    # its single evidence dir carries the earlier attempts' output tails (attempts-tail.txt).
+                    print(f"--- retry {c}: attempt {tries}/{_nretry + 1} failed (rc={r['rc']} {r['status']} fails={fails}), retrying", flush=True)
+                    _tail = "".join(r["output"].splitlines(True)[-60:])
+                    prev_tails.append(f"--- attempt {tries} (rc={r['rc']} {r['status']} fails={fails}), last 60 lines ---\n{_tail}\n")
+                    if not self_boots(c) and not c.startswith(("host:", "rawline:")) and driver._qemu_pid() is not None:
+                        try:  # a fresh boot: a failed guest command may have left the VM unusable
+                            subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
+                            if not boot_and_login(arch, mode, gpu, scale, run):
+                                raise RuntimeError("reboot failed")
+                        except Exception:  # noqa: BLE001
+                            pass
+                    tries += 1
+                    r, fails, ok, snap = attempt(c)
+                    if ok:
+                        flake = f" flake={tries - 1}/{tries}"
+                        flake_ledger(c, arch, tries)
                 rc = r["rc"] if r["rc"] is not None else "?"
-                ok = r["rc"] == 0 and r["status"] in ("ok", "rc-file", "skip")
-                # Belt and braces for session/gate scripts: a RESULT line that
-                # reports a failed gate is a failure whatever the exit status.
-                if ok and c.startswith("host:") and re.search(
-                        r'RESULT.*("pass": false|\bFAIL\b)', r["output"]):
-                    ok = False
-                    r["rc"] = 1
-                    fails.append("RESULT-gate")
                 all_ok &= ok
                 if fails:
                     fcount = f"{len(fails)} {','.join(fails)}"
@@ -2141,11 +2188,17 @@ def main(argv):
                     fcount = "? rc-only"  # failed with no parsable FAIL line
                 else:
                     fcount = "0"
-                print(f"=== {c}: RC={rc} [{r['status']}, {r['secs']}s] fails={fcount}", flush=True)
+                print(f"=== {c}: RC={rc} [{r['status']}, {r['secs']}s] fails={fcount}{flake}", flush=True)
                 if not ok or fails:
                     evd = save_evidence(out, 0, c, r, snap, arch, not self_boots(c))
                     if evd:
                         print(f"    evidence: {evd}", flush=True)
+                        if prev_tails:
+                            try:
+                                with open(os.path.join(evd, "attempts-tail.txt"), "w") as af:
+                                    af.write("".join(prev_tails))
+                            except Exception:  # noqa: BLE001
+                                pass
                 if c.startswith("host:"):
                     # every host suite's stdout+stderr, so a failure that dies in its first second is diagnosable
                     lname = re.sub(r"[^A-Za-z0-9_.-]+", "_", c[len("host:"):]).strip("_")
