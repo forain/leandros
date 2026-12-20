@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 20] = ["msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow"];
+const EXTRA: [&str; 21] = ["msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -109,6 +109,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "blkfua" => t_blkfua(),
             "pinrace" => t_pinrace(),
             "kvalow" => t_kvalow(),
+            "kmodflush" => t_kmodflush(),
             "irqpanic" => t_irqpanic(),
             "spinfw" => t_spinfw(fw.as_deref()),
             "elcheck" => t_elcheck(),
@@ -1353,6 +1354,86 @@ fn t_kvalow() -> T {
     if let Some(b) = big { kva::iounmap(b); }
     kva::drain(true);
     t.check(kva::parked_frames() == base, "the parked unmap is released by the drain");
+    t
+}
+
+// ── kmodflush: module-window unmap from a process root reaches CPUs idling on the kernel root ───────────────
+// Opt-in (`ktest=kmodflush`). The old unmap flushed "this root" and "every CPU on a user root": with the caller on a
+// process root (x86_64 `get_kernel_root` is just the current CR3) neither ticket reached a CPU idle on the kernel root,
+// which then kept stale module text after an unload/reload at the same address.
+fn t_kmodflush() -> T {
+    use mm::kmodwin::{self, Perm};
+    use mm::vmm::AddressSpace;
+    extern "C" { fn arch_alloc_page_table_root() -> usize; fn arch_set_page_table(root: usize); fn arch_load_kernel_page_table(); }
+    let mut t = T::new("kmodflush");
+    if !crate::kmod::window_ok() { t.check(false, "module window initialised"); return t; }
+    let mut base = kmodwin::BASE + kmodwin::TEST_SLOT_OFF;
+    for _ in 0..8 {
+        if kmodwin::reserve(base, kmodwin::SLOT_ALIGN) { kmodwin::release(base, kmodwin::SLOT_ALIGN); break; }
+        base -= kmodwin::SLOT_ALIGN;
+    }
+    let pp0 = kmodwin::present_pages();
+    let (fa, fb) = (mm::buddy::alloc(0).unwrap(), mm::buddy::alloc(0).unwrap());
+    unsafe {
+        (mm::phys_to_virt(fa) as *mut u64).write_volatile(0xA11C_E000_0000_0001);
+        (mm::phys_to_virt(fb) as *mut u64).write_volatile(0xB0B0_0000_0000_0002);
+    }
+    let proot = unsafe { arch_alloc_page_table_root() };
+    if proot == 0 { t.skip("no page table root"); return t; }
+    let as_ = AddressSpace::new(proot);
+    let ncpu = sched::active_cpu_count();
+    // CPUs idling on the kernel root cache the module text: they read it, then sleep.
+    let stop = Arc::new(AtomicBool::new(false));
+    let reloaded = Arc::new(AtomicBool::new(false));
+    let stale = Arc::new(AtomicU64::new(0));
+    let fresh = Arc::new(AtomicU64::new(0));
+    let mut ths = Vec::new();
+    for _ in 1..ncpu.max(1) {
+        let (stop, reloaded, stale, fresh) = (stop.clone(), reloaded.clone(), stale.clone(), fresh.clone());
+        let va = base;
+        if let Some(th) = kthread::spawn("ktest-kmodflush", move || {
+            let t0 = now();
+            while !stop.load(Ordering::Relaxed) && now() - t0 < 3_000_000_000 {
+                let v = unsafe { (va as *const u64).read_volatile() };
+                if reloaded.load(Ordering::SeqCst) {
+                    if v == 0xB0B0_0000_0000_0002 { fresh.fetch_add(1, Ordering::Relaxed); }
+                    else if v == 0xA11C_E000_0000_0001 { stale.fetch_add(1, Ordering::Relaxed); }
+                }
+                kthread::msleep(1);
+            }
+        }) { ths.push(th); }
+    }
+    t.check(kmodwin::reserve(base, kmodwin::SLOT_ALIGN), "reserve test slot");
+    t.check(unsafe { kmodwin::map(base, fa, Perm::RX) }, "map the old module page");
+    let a = now();
+    while now() - a < 30_000_000 { kthread::msleep(5); } // let the readers cache it and go idle
+    // Unload from a process root.
+    let ipis0 = mm::paging::tlbstat::IPIS.load(Ordering::Relaxed);
+    unsafe { arch_set_page_table(proot); }
+    let acked = kmodwin::unmap_and_free(base, kmodwin::SLOT_ALIGN, &[]);
+    unsafe { arch_load_kernel_page_table(); }
+    let ipis1 = mm::paging::tlbstat::IPIS.load(Ordering::Relaxed);
+    #[cfg(target_arch = "x86_64")]
+    if ncpu > 1 { t.check(ipis1 > ipis0, &format!("unmap from a process root sent shootdown IPIs ({} -> {})", ipis0, ipis1)); }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (ipis0, ipis1);
+    let w = now();
+    while !acked && kmodwin::parked() != 0 && now() - w < 2_000_000_000 { kmodwin::drain(); kthread::msleep(5); }
+    t.check(kmodwin::parked() == 0, "the unmap completed (nothing parked)");
+    // Reload at the same address with different contents.
+    t.check(kmodwin::reserve(base, kmodwin::SLOT_ALIGN), "slot reusable at the same address");
+    t.check(unsafe { kmodwin::map(base, fb, Perm::RX) }, "map the new module page at the same VA");
+    reloaded.store(true, Ordering::SeqCst);
+    let w = now();
+    while now() - w < 100_000_000 { kthread::msleep(5); }
+    stop.store(true, Ordering::Relaxed);
+    for th in &ths { t.check(th.join_timeout(3_000_000_000), "join"); }
+    t.check(stale.load(Ordering::Relaxed) == 0, &format!("no CPU read the unloaded module text ({} stale, {} fresh reads)", stale.load(Ordering::Relaxed), fresh.load(Ordering::Relaxed)));
+    t.check(unsafe { (base as *const u64).read_volatile() } == 0xB0B0_0000_0000_0002, "the new contents are visible here");
+    t.check(kmodwin::unmap_and_free(base, kmodwin::SLOT_ALIGN, &[fb]) || { kmodwin::drain(); true }, "unload again");
+    mm::buddy::free(fa, 0);
+    t.check(kmodwin::present_pages() == pp0, "no window pages left");
+    drop(as_);
     t
 }
 
