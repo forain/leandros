@@ -3695,8 +3695,10 @@ unsafe fn test_prot_none_moves_nothing_behind() -> bool {
     let mut ok = true;
     const PAGES: usize = 256;
     let len = PAGES * PAGE;
-    for kind in 0..3 {
-        // 0: /root (f2fs), 1: /tmp (tmpfs), 2: memfd.
+    for kind6 in 0..6 {
+        // 0: /root (f2fs), 1: /tmp (tmpfs), 2: memfd; 3..5 the same as MAP_SHARED.
+        let kind = kind6 % 3;
+        let mflag = if kind6 >= 3 { MAP_SHARED } else { MAP_PRIVATE };
         let mut path: &[u8] = b"/root/.memtest-pn\0";
         let fd = match kind {
             2 => syscall2(SYS_MEMFD_CREATE_NR, b"memtest-pn\0".as_ptr() as usize, 0) as i32,
@@ -3712,10 +3714,10 @@ unsafe fn test_prot_none_moves_nothing_behind() -> bool {
         }
         for step in 0..3 {
             // 0: plain PROT_NONE; 1: mremap MAYMOVE; 2: mremap FIXED onto a spare range.
-            let p = mmap(core::ptr::null_mut(), len, 0, MAP_PRIVATE, fd, 0);
+            let p = mmap(core::ptr::null_mut(), len, 0, mflag, fd, 0);
             if p as isize == -1 { say(b"  mmap failed\0"); ok = false; continue; }
             let r = readable_probe(p, PAGES);
-            if r != 0 { ok = false; say_kb(b"  readable before move kind=", kind); say_kb(b" step=", step); say_kb(b" n=", r); }
+            if r != 0 { ok = false; say_kb(b"  readable before move kind=", kind6); say_kb(b" step=", step); say_kb(b" n=", r); }
             if step > 0 {
                 let spare = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
                 let q = if step == 1 { syscall5(nr::MREMAP, p as usize, len, len + 8 * PAGE, MREMAP_MAYMOVE, 0) as *mut u8 }
@@ -3723,15 +3725,15 @@ unsafe fn test_prot_none_moves_nothing_behind() -> bool {
                 if q as isize == -1 { say(b"  mremap failed\0"); ok = false; munmap(p, len); munmap(spare, len); continue; }
                 if q != p {
                     let old = readable_probe(p, PAGES);
-                    if old != 0 { ok = false; say_kb(b"  readable at old address kind=", kind); say_kb(b" step=", step); say_kb(b" n=", old); }
+                    if old != 0 { ok = false; say_kb(b"  readable at old address kind=", kind6); say_kb(b" step=", step); say_kb(b" n=", old); }
                 }
                 let nw = readable_probe(q, PAGES);
-                if nw != 0 { ok = false; say_kb(b"  readable at new address kind=", kind); say_kb(b" step=", step); say_kb(b" n=", nw); }
+                if nw != 0 { ok = false; say_kb(b"  readable at new address kind=", kind6); say_kb(b" step=", step); say_kb(b" n=", nw); }
                 // Give the new range back, then look at the old address again.
                 munmap(q, len);
                 if q != p {
                     let old = readable_probe(p, PAGES);
-                    if old != 0 { ok = false; say_kb(b"  readable after unmap kind=", kind); say_kb(b" step=", step); say_kb(b" n=", old); }
+                    if old != 0 { ok = false; say_kb(b"  readable after unmap kind=", kind6); say_kb(b" step=", step); say_kb(b" n=", old); }
                 } else { munmap(spare, len); }
                 if step == 2 { /* spare was replaced by FIXED */ }
                 continue;
