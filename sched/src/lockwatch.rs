@@ -72,6 +72,11 @@ static ACQ:     [[AtomicU64; N_LOCKS]; super::MAX_CPUS] = [const { [const { Atom
 static CONT:    [[AtomicU64; N_LOCKS]; super::MAX_CPUS] = [const { [const { AtomicU64::new(0) }; N_LOCKS] }; super::MAX_CPUS];
 static CONT_NS: [[AtomicU64; N_LOCKS]; super::MAX_CPUS] = [const { [const { AtomicU64::new(0) }; N_LOCKS] }; super::MAX_CPUS];
 
+/// Add one to this CPU's cell of a counter. Not an atomic read-modify-write: no other CPU writes the cell, and
+/// an interrupt between the load and the store could at worst lose one count of a statistic.
+#[inline(always)]
+fn bump(c: &AtomicU64) { c.store(c.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed); }
+
 /// `(acquisitions, contended acquisitions, ns spent spinning)` of lock `id`
 /// since boot, summed over CPUs.
 pub fn lock_stats(id: u8) -> (u64, u64, u64) {
@@ -634,7 +639,7 @@ impl<T, const ID: u8> TrackedMutex<T, ID> {
         let loc = core::panic::Location::caller();
         assert_no_rq(self.lock_id());
         let id = self.lock_id() as usize;
-        ACQ[cpu][id].fetch_add(1, Ordering::Relaxed);
+        bump(&ACQ[cpu][id]);
         if let Some(guard) = self.inner.try_lock() {
             LL[self.lock_id() as usize].holder.store(cpu as u8 + 1, Ordering::Relaxed);
             note_owner(cpu, self.lock_id(), &self.inner);
@@ -744,7 +749,7 @@ impl<'a, T> Drop for TrackedGuard<'a, T> {
 fn spin_acquire<G>(id: u8, mut try_once: impl FnMut() -> Option<G>, busy: impl Fn() -> bool) -> G {
     let cpu = me();
     let i = id as usize;
-    ACQ[cpu][i].fetch_add(1, Ordering::Relaxed);
+    bump(&ACQ[cpu][i]);
     if let Some(g) = try_once() { return g; }
     WANT[cpu].store(id, Ordering::Relaxed);
     let w0 = now_ns();
@@ -813,7 +818,7 @@ impl<T> TrackedRwLock<T> {
     #[track_caller]
     pub fn try_lock(&self) -> Option<spin::RwLockWriteGuard<'_, T>> {
         let g = self.inner.try_write()?;
-        ACQ[me()][self.id as usize].fetch_add(1, Ordering::Relaxed);
+        bump(&ACQ[me()][self.id as usize]);
         Some(g)
     }
 }
@@ -834,7 +839,7 @@ impl<'a, T> DerefMut for TrackedGuard<'a, T> {
 /// `TrackedMutex` keeps.
 pub fn ext_acquired(id: u8) {
     let c = me();
-    ACQ[c][id as usize].fetch_add(1, Ordering::Relaxed);
+    bump(&ACQ[c][id as usize]);
     LL[id as usize].holder.store(c as u8 + 1, Ordering::Relaxed);
 }
 pub fn ext_contended(id: u8, wait_ns: u64) {
