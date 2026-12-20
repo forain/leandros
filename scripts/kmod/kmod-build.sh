@@ -34,7 +34,7 @@ if [[ " $extra " == *" all "* ]]; then
     for d in "$ROOT"/modules/*/Cargo.toml; do
         m="$(basename "$(dirname "$d")")"; m="${m//-/_}"
         case "$m" in kmbad_*) continue;; esac
-        [[ "$skip" == *" $m "* ]] && continue
+        if [[ "$skip" == *" $m "* ]]; then echo "kmod-build: $m ($arch) SKIPPED: not for this architecture / needs OpenRM"; continue; fi
         extra="$extra $m"
     done
     : "${KMOD_BOARD:=rpi5}"
