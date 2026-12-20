@@ -2262,12 +2262,13 @@ pub fn find_alias_fd(pid: u32, kind: &VnodeKind, except: usize) -> Option<usize>
     found
 }
 
-/// Every open fd of `pid`'s process (close_range), every kind.
-pub fn open_fds(pid: u32) -> alloc::vec::Vec<usize> {
+/// Up to `max` open fds of `pid`'s process at or above `from`, ascending
+/// (close_range walks the table in bounded steps), every kind.
+pub fn open_fds_from(pid: u32, from: usize, max: usize) -> alloc::vec::Vec<usize> {
     let pid = sched::tgid_of(pid);
     let mut tbls = TblSlot::new();
     match find_tbl(pid, &mut tbls) {
-        Some(t) => t.fds.used_fds(),
+        Some(t) => t.fds.used_fds_from(from, max),
         None => alloc::vec::Vec::new(),
     }
 }
@@ -4797,21 +4798,34 @@ impl FdVec {
         })
     }
 
-    /// Every in-use fd number, in ascending order (a snapshot: callers that
-    /// mutate the table while walking it use this).
-    fn used_fds(&self) -> alloc::vec::Vec<usize> {
-        let mut v = alloc::vec::Vec::with_capacity(self.count);
-        for (ci, &w) in self.bits.iter().enumerate() {
-            for b in BitIter(w) { v.push(ci * FD_CHUNK + b); }
+    /// Up to `max` in-use fd numbers at or above `from`, ascending (a bounded
+    /// snapshot: callers that mutate the table while walking it use this, and
+    /// ask again from the last number + 1). The buffer is small and fixed
+    /// by `max`, so a table of many descriptors needs no large allocation.
+    fn used_fds_from(&self, from: usize, max: usize) -> alloc::vec::Vec<usize> {
+        let mut v = alloc::vec::Vec::new();
+        if v.try_reserve_exact(max.min(self.count)).is_err() { return v; }
+        let mut ci = from / FD_CHUNK;
+        while ci < self.bits.len() && v.len() < v.capacity() {
+            let mut w = self.bits[ci];
+            if ci == from / FD_CHUNK { w &= !0u64 << (from % FD_CHUNK); }
+            for b in BitIter(w) {
+                if v.len() == v.capacity() { break; }
+                v.push(ci * FD_CHUNK + b);
+            }
+            ci += 1;
         }
         v
     }
 
-    /// Remove every entry, returning them in ascending fd order.
+    /// Remove up to `n` entries, lowest fd first, returning them.
     /// Every used entry removed without the per-object reference drops: the caller drops each entry's (`fdref_release`).
-    fn drain_counted(&mut self) -> alloc::vec::Vec<(usize, FdEntry)> {
-        let fds: alloc::vec::Vec<usize> = self.iter_used().map(|(fd, _)| fd).collect();
-        fds.into_iter().map(|fd| (fd, self.clear_counted(fd))).collect()
+    fn drain_counted_n(&mut self, n: usize) -> alloc::vec::Vec<(usize, FdEntry)> {
+        let fds = self.used_fds_from(0, n);
+        let mut out = alloc::vec::Vec::new();
+        let _ = out.try_reserve_exact(fds.len());
+        for fd in fds { out.push((fd, self.clear_counted(fd))); }
+        out
     }
 }
 
@@ -9014,7 +9028,9 @@ fn gen_wakestat() -> Option<VnodeKind> {
     use core::fmt::Write;
     let mut s = TS::new();
     let mut rows: alloc::vec::Vec<sched::wakestat::Site> = alloc::vec::Vec::new();
-    sched::wakestat::for_each(|r| rows.push(r));
+    let mut rows_oom = false;
+    sched::wakestat::for_each(|r| { if rows.try_reserve(1).is_ok() { rows.push(r); } else { rows_oom = true; } });
+    if rows_oom { return None; }
     rows.sort_by(|a, b| b.4.cmp(&a.4));
     let _ = writeln!(s, "# site calls tagged woken allmask");
     for (f, l, calls, tagged, woken, allmask) in rows {
@@ -9979,10 +9995,11 @@ fn proc_maps_text(pid: u32, kind: MapsKind, out: &mut alloc::vec::Vec<u8>) -> bo
     // Far above any real process (Firefox: a few thousand VMAs); a bound so a
     // pathological one cannot take the heap with it.
     const MAPS_MAX: usize = 16 << 20;
-    struct W { buf: alloc::vec::Vec<u8>, full: bool }
+    struct W { buf: alloc::vec::Vec<u8>, full: bool, oom: bool }
     impl W {
         fn s(&mut self, t: &[u8]) {
             if self.buf.len() + t.len() > MAPS_MAX { self.full = true; return; }
+            if self.buf.try_reserve(t.len()).is_err() { self.oom = true; self.full = true; return; }
             self.buf.extend_from_slice(t);
         }
         fn hex(&mut self, v: usize, width: usize) {
@@ -10001,10 +10018,13 @@ fn proc_maps_text(pid: u32, kind: MapsKind, out: &mut alloc::vec::Vec<u8>) -> bo
         }
     }
     let mut stats: alloc::vec::Vec<mm::vmm::VmaStat> = alloc::vec::Vec::new();
-    let ok = sched::proc_vma_census(pid, !matches!(kind, MapsKind::Maps), &mut |v: &mm::vmm::VmaStat| stats.push(*v));
-    if !ok { return false; }
+    let mut census_oom = false;
+    let ok = sched::proc_vma_census(pid, !matches!(kind, MapsKind::Maps), &mut |v: &mm::vmm::VmaStat| {
+        if stats.try_reserve(1).is_ok() { stats.push(*v); } else { census_oom = true; }
+    });
+    if !ok || census_oom { return false; }
 
-    let mut w = W { buf: core::mem::take(out), full: false };
+    let mut w = W { buf: core::mem::take(out), full: false, oom: false };
     let mut tot = mm::vmm::VmaStat::default();
     let mut lo = usize::MAX; let mut hi = 0usize;
     let Some(mut name) = try_zeroed(HOST_PATH_MAX) else { return false };
@@ -10064,6 +10084,7 @@ fn proc_maps_text(pid: u32, kind: MapsKind, out: &mut alloc::vec::Vec<u8>) -> bo
         w.kb(b"SwapPss:        ", 0);
         w.kb(b"Locked:         ", 0);
     }
+    if w.oom { return false; }
     *out = w.buf;
     true
 }
@@ -11545,22 +11566,22 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         } else if lookup_path == b"/proc/wakestat" {
             match gen_wakestat() {
                 Some(v) => v,
-                None    => return err_reply(-2),
+                None    => return err_reply(-12), // always present: None is low memory
             }
         } else if lookup_path == b"/proc/epollstat" {
             match gen_epollstat() {
                 Some(v) => v,
-                None    => return err_reply(-2),
+                None    => return err_reply(-12), // always present: None is low memory
             }
         } else if lookup_path == b"/proc/pollfds" {
             match gen_pollfds() {
                 Some(v) => v,
-                None    => return err_reply(-2),
+                None    => return err_reply(-12), // always present: None is low memory
             }
         } else if lookup_path == b"/proc/sysstat" {
             match gen_sysstat() {
                 Some(v) => v,
-                None    => return err_reply(-2),
+                None    => return err_reply(-12), // always present: None is low memory
             }
         } else if lookup_path == b"/proc/mntselftest" {
             match gen_mntselftest() {
@@ -11590,21 +11611,21 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         } else if lookup_path == b"/proc/lockstat" {
             match gen_lockstat() {
                 Some(v) => v,
-                None    => return err_reply(-2),
+                None    => return err_reply(-12),
             }
         } else if lookup_path == b"/proc/kstackstat" {
             let mut s = alloc::string::String::new();
             mm::kstack::render(&mut s);
             match proc_snapshot(b"/tmp/.kstackstat", s.as_bytes(), false) {
                 Some(v) => v,
-                None    => return err_reply(-2),
+                None    => return err_reply(-12),
             }
         } else if lookup_path == b"/proc/lockdep" {
             let mut s = alloc::string::String::new();
             sched::lockdep::render(&mut s);
             match proc_snapshot(b"/tmp/.lockdep", s.as_bytes(), false) {
                 Some(v) => v,
-                None    => return err_reply(-2),
+                None    => return err_reply(-12),
             }
         } else if lookup_path == b"/proc/nvme" {
             match gen_nvme() {
@@ -13824,18 +13845,24 @@ fn handle_close_all(pid: u32) -> Message {
     if let Some(t) = gone {
         // Out of the map; a caller that looked the table up before this and
         // locks it after sees it dead and installs nothing (`TblSlot::holds`).
-        let (entries, owner) = {
+        let owner = {
             let mut g = t.lock();
             g.dead = true;
-            (g.fds.drain_counted(), g.owner)
+            g.owner
         };
-        drop(t);
-        for (_, e) in entries.iter() { ofd::put(e.ofd); }
-        // Close them all properly
-        for (_, e) in entries {
-            let last = fdref_release(&e.kind);
-            release_vnode(e.kind, owner, last);
+        // Drained in small steps so a table of many descriptors needs no
+        // large buffer; the table is dead, nothing is installed meanwhile.
+        loop {
+            let entries = t.lock().fds.drain_counted_n(32);
+            if entries.is_empty() { break; }
+            for (_, e) in entries.iter() { ofd::put(e.ofd); }
+            // Close them all properly
+            for (_, e) in entries {
+                let last = fdref_release(&e.kind);
+                release_vnode(e.kind, owner, last);
+            }
         }
+        drop(t);
     }
     ok_reply()
 }
@@ -14658,9 +14685,13 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
                               else if dir_is_tmp { proc_pid_fd_dir(dir_path) } else { None };
     if let Some(tp) = fd_tgt {
         let from = pos - 2;
+        // One bounded step of the listing: at most 256 descriptors from
+        // `from`; the cursor resumes after the last one listed.
         let collect = |t: &mut ProcFdTable| -> Vec<usize> {
-            let mut fds = t.fds.used_fds();
-            for c in (0..3usize).rev() { if t.fds.implicit_console(c) { fds.insert(0, c); } }
+            let mut fds = t.fds.used_fds_from(from, 256);
+            if fds.try_reserve(3).is_ok() {
+                for c in (0..3usize).rev() { if c >= from && t.fds.implicit_console(c) { fds.insert(0, c); } }
+            }
             fds.sort_unstable();
             fds
         };
