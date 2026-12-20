@@ -21,9 +21,9 @@ use xfs_core::util::*;
 
 pub type Now = (i64, u32);
 
-const RES_BASE: u32 = 1 << 17;
+pub(crate) const RES_BASE: u32 = 1 << 17;
 
-fn res_for<D: LogDev>(xl: &XLog<D>, ino: u64, extra: usize) -> Result<u32> {
+pub(crate) fn res_for<D: LogDev>(xl: &XLog<D>, ino: u64, extra: usize) -> Result<u32> {
     let ip = xl.inode_view(ino)?;
     if ip[5] == FMT_EXTENTS || ip[5] == FMT_BTREE {
         fork_res(xl, ino, RES_BASE, extra)
@@ -33,7 +33,7 @@ fn res_for<D: LogDev>(xl: &XLog<D>, ino: u64, extra: usize) -> Result<u32> {
 }
 
 /// AGs a directory operation on `ino` may lock: its own and those of its mapped blocks.
-fn ags_of<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Vec<u32>> {
+pub(crate) fn ags_of<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Vec<u32>> {
     let sb = &xl.sb;
     let mut v = vec![sb.ino_agno(ino)];
     let ip = xl.inode_view(ino)?;
@@ -62,7 +62,7 @@ macro_rules! lock_or_cancel {
     };
 }
 
-fn lock_all<D: LogDev>(a: &mut Alloc<D>, mut ags: Vec<u32>) -> Result<()> {
+pub(crate) fn lock_all<D: LogDev>(a: &mut Alloc<D>, mut ags: Vec<u32>) -> Result<()> {
     ags.sort();
     ags.dedup();
     for ag in ags {
@@ -71,21 +71,38 @@ fn lock_all<D: LogDev>(a: &mut Alloc<D>, mut ags: Vec<u32>) -> Result<()> {
     Ok(())
 }
 
+/// Put `t` into the time fields at `fields`. The format is a flag of the inode, not of the filesystem: on one that
+/// got the bigtime feature later, an inode without the flag is converted first (all four times), as Linux does it
+/// when it logs such an inode.
+pub(crate) fn set_times(ip: &mut [u8], fs_big: bool, t: Now, fields: &[usize]) {
+    let f2 = be64(ip, 120);
+    let mut big = f2 & DIFLAG2_BIGTIME != 0;
+    if fs_big && !big {
+        for o in [32usize, 40, 48, 144] {
+            let v = Timestamp::decode(be64(ip, o), false).encode(true);
+            ip[o..o + 8].copy_from_slice(&v.to_be_bytes());
+        }
+        ip[120..128].copy_from_slice(&(f2 | DIFLAG2_BIGTIME).to_be_bytes());
+        big = true;
+    }
+    let ts = Timestamp { sec: t.0, nsec: t.1 }.encode(big).to_be_bytes();
+    for &o in fields {
+        ip[o..o + 8].copy_from_slice(&ts);
+    }
+}
+
 /// Set the given time fields (byte offsets of the inode core: 32 atime, 40 mtime, 48 ctime) and
 /// bump the change count, and log the inode core.
 pub(crate) fn stamp<D: LogDev>(a: &mut Alloc<D>, ino: u64, now: Now, fields: &[usize]) -> Result<()> {
     let big = a.xl.sb.features_incompat & INCOMPAT_BIGTIME != 0;
-    let ts = Timestamp { sec: now.0, nsec: now.1 }.encode(big).to_be_bytes();
     let ip = a.xl.inode_mut(a.tp, ino)?;
-    for &o in fields {
-        ip[o..o + 8].copy_from_slice(&ts);
-    }
+    set_times(ip, big, now, fields);
     let cc = be64(ip, 104).wrapping_add(1);
     ip[104..112].copy_from_slice(&cc.to_be_bytes());
     a.xl.log_inode(a.tp, ino)
 }
 
-fn nlink_add<D: LogDev>(a: &mut Alloc<D>, ino: u64, delta: i64) -> Result<u32> {
+pub(crate) fn nlink_add<D: LogDev>(a: &mut Alloc<D>, ino: u64, delta: i64) -> Result<u32> {
     let ip = a.xl.inode_mut(a.tp, ino)?;
     let n = be32(ip, 16) as i64 + delta;
     if !(0..=u32::MAX as i64).contains(&n) {
@@ -96,13 +113,13 @@ fn nlink_add<D: LogDev>(a: &mut Alloc<D>, ino: u64, delta: i64) -> Result<u32> {
     Ok(n as u32)
 }
 
-fn nlink_set<D: LogDev>(a: &mut Alloc<D>, ino: u64, n: u32) -> Result<()> {
+pub(crate) fn nlink_set<D: LogDev>(a: &mut Alloc<D>, ino: u64, n: u32) -> Result<()> {
     let ip = a.xl.inode_mut(a.tp, ino)?;
     ip[16..20].copy_from_slice(&n.to_be_bytes());
     a.xl.log_inode(a.tp, ino)
 }
 
-fn refuse_parent<D: LogDev>(xl: &XLog<D>) -> Result<()> {
+pub(crate) fn refuse_parent<D: LogDev>(xl: &XLog<D>) -> Result<()> {
     if xl.sb.features_incompat & INCOMPAT_PARENT != 0 {
         return Err(LogError::Unsupported("parent pointers (lane xfsattr)"));
     }
@@ -114,7 +131,7 @@ fn refuse_parent<D: LogDev>(xl: &XLog<D>) -> Result<()> {
 }
 
 /// A wide inode number: the planning of a new entry assumes the largest short-form entry.
-const WIDE: u64 = 1 << 33;
+pub(crate) const WIDE: u64 = 1 << 33;
 
 pub fn readdir<D: LogDev>(xl: &XLog<D>, dp: u64) -> Result<Vec<DEnt>> {
     Ok(Dir::load(xl, dp)?.list())
@@ -229,7 +246,7 @@ pub fn unlink<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Re
     let left = nlink_add(&mut a, e.ino, -1)?;
     stamp(&mut a, e.ino, now, &[48])?;
     stamp(&mut a, dp, now, &[40, 48])?;
-    if left == 0 {
+    if left == 0 && crate::ops_ns::ns_break() != crate::ops_ns::NS_BREAK_SKIP_UNLINKED {
         a.iunlink_insert(e.ino)?;
     }
     a.finish(&mut d)?;
@@ -302,21 +319,26 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
         }
     }
     if src_dir && !same {
-        // a directory cannot move below itself
-        let mut cur = ndp;
-        let mut depth = 0u32;
+        // a directory cannot move below itself (only ".." is read: an ancestor may have a form the writer
+        // cannot change)
+        let (mut cur, mut mark) = (ndp, ndp);
+        let (mut steps, mut limit) = (0u64, 2u64);
         loop {
-            depth += 1;
-            if depth > 100_000 {
-                return Err(LogError::Corrupt("dir: parent chain does not reach the root"));
-            }
             if cur == src.ino {
                 return Err(LogError::Invalid("rename into its own subtree"));
             }
             if cur == xl.sb.rootino {
                 break;
             }
-            cur = Dir::load(xl, cur)?.parent;
+            cur = dir_parent(xl, cur)?;
+            if cur == mark {
+                // (Brent) damaged parent pointers that go round never reach the root
+                return Err(LogError::Corrupt("dir: parent chain does not reach the root"));
+            }
+            steps += 1;
+            if steps == limit {
+                (mark, limit) = (cur, limit * 2);
+            }
         }
     }
     // plan every directory before the transaction dirties anything

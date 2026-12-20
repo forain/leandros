@@ -1173,7 +1173,8 @@ impl<D: LogDev> XLog<D> {
     /// directory; di_size bytes of the fork).
     pub fn log_inode_local(&mut self, tp: &mut Txn, ino: u64) -> Result<()> {
         self.log_inode(tp, ino)?;
-        if self.inodes.get(&ino).map_or(0, |i| i[5]) != 1 {
+        // format 0 (a device number, logged in the item header) is accepted too (lane xfsw6)
+        if !matches!(self.inodes.get(&ino).map_or(9, |i| i[5]), 0 | 1) {
             return Err(LogError::Unsupported("local fork logging needs the local format"));
         }
         tp.forks.insert(ino);
@@ -1360,6 +1361,7 @@ impl<D: LogDev> XLog<D> {
         let n = if nr64 { be64(ip, 24) } else { be32(ip, 76) as u64 } as usize;
         let mut fields = ILOG_CORE;
         let mut dreg: Option<Vec<u8>> = None;
+        let mut devno: Option<u32> = None;
         if fork && ip[5] == 3 {
             // btree format: the root is logged as an in-core block (long-format header with null
             // sibling/block fields, then the keys and pointers packed for the record count)
@@ -1394,6 +1396,10 @@ impl<D: LogDev> XLog<D> {
             let sz = (be64(ip, 56) as usize).min(cap);
             dreg = Some(ip.get(DINODE_CORE_SIZE..DINODE_CORE_SIZE + ((sz + 3) & !3).min(cap)).ok_or(bad.clone())?.to_vec());
             fields |= ILOG_DDATA;
+        } else if fork && ip[5] == 0 {
+            // device node: the number travels in the item header (ilfu_rdev, host order)
+            devno = Some(be32(ip, DINODE_CORE_SIZE));
+            fields |= ILOG_DEV;
         } else if fork && n > 0 {
             dreg = Some(ip.get(DINODE_CORE_SIZE..DINODE_CORE_SIZE.saturating_add(n.saturating_mul(16))).ok_or(bad.clone())?.to_vec());
             fields |= ILOG_DEXT;
@@ -1436,6 +1442,9 @@ impl<D: LogDev> XLog<D> {
         }
         regions[0][2..4].copy_from_slice(&size.to_le_bytes());
         regions[0][4..8].copy_from_slice(&fields.to_le_bytes());
+        if let Some(d) = devno {
+            regions[0][24..28].copy_from_slice(&d.to_le_bytes());
+        }
         regions[0][8..10].copy_from_slice(&asize.to_le_bytes());
         regions[0][10..12].copy_from_slice(&dsize.to_le_bytes());
         Ok(CilEntry { bytes: regions.iter().map(|r| r.len()).sum(), regions })
