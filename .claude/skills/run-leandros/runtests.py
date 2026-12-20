@@ -807,7 +807,7 @@ SUITES = {
     "ovl": ["/bin/ovltest", OVLREUSE],
     "ovlreuse": [OVLREUSE],
     # 4 x 10 ovltest passes while a sibling keeps committing checkpoints (f2fs recycles inode numbers only then).
-    "ovlloop": [OVLLOOP + "; : %d" % i for i in range(4)],
+    "ovlloop": [": pass set %d; " % i + OVLLOOP for i in range(4)],
     "ovlmknod": ["/bin/ovlmknodtest"],
     "bpf": ["/bin/bpftest"],
     "idmap": ["/bin/idmaptest"],
