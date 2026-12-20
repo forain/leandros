@@ -207,9 +207,15 @@ fn do_load(kfd: usize, initrd_fd: Option<usize>, cmdline: &[u8]) -> Result<Image
         if !info::within(&ram, s, e) {
             crate::serial_print_str(&alloc::format!(
                 "[KEXEC] destination {}-{} is not usable RAM\n", hex(s), hex(e)));
-            for r in &map {
-                crate::serial_print_str(&alloc::format!(
-                    "[KEXEC]   map {}+{} type {}\n", hex(r.base), hex(r.length), r.raw_type));
+            // What is in the way: every part that is not RAM we may overwrite,
+            // and the map entries there (a kexec'd kernel's map has only holes).
+            for (a, b) in info::gaps(&ram, s, e) {
+                crate::serial_print_str(&alloc::format!("[KEXEC]   not RAM: {}-{}\n", hex(a), hex(b)));
+                for r in map.iter().filter(|r| !matches!(r.raw_type, 0 | 5 | 6)
+                    && r.base < b && a < r.base.saturating_add(r.length)) {
+                    crate::serial_print_str(&alloc::format!(
+                        "[KEXEC]     map {}+{} type {}\n", hex(r.base), hex(r.length), r.raw_type));
+                }
             }
             return Err(EADDRNOTAVAIL);
         }
@@ -349,6 +355,33 @@ pub fn handover_fb() -> Option<u64> {
 pub fn exec_jump() -> ! { exec_aarch64::stop_and_jump() }
 #[cfg(target_arch = "x86_64")]
 pub fn exec_jump() -> ! { exec_x86_64::stop_and_jump() }
+
+/// The block [`reserve_low_fdt`] keeps (0 = none).
+#[cfg(target_arch = "aarch64")]
+pub(crate) static LOW_FDT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Debug knob `kexec.fdt_low=1`: keep the first aligned 16 KiB above this
+/// kernel's image out of the allocator, for the FDT of the next kernel
+/// (`info::build`). Must run before `mm::init_with_map`: a block searched for
+/// at load time depends on what staging left free, and could lie past firmware
+/// memory, where no image may reach it. Stays reserved until the kexec.
+#[cfg(target_arch = "aarch64")]
+pub fn reserve_low_fdt(bi: &boot::BootInfo) {
+    if crate::cmdline_knob("kexec.fdt_low") != Some("1") { return; }
+    if !boot::limine::raw_regions().is_empty() { return; } // image placed by Limine
+    const KERNEL_VIRT: u64 = 0xffff_8000_0000_0000;
+    extern "C" { static __bss_end: u8; }
+    let blk = (core::ptr::addr_of!(__bss_end) as u64 - KERNEL_VIRT + 0x3fff) & !0x3fff;
+    crate::serial_print_str("[early] kexec.fdt_low block ");
+    crate::serial_print_hex(blk as usize);
+    if !prevlog::in_available_union(bi, blk, blk + 0x4000) {
+        crate::serial_print_str(": not usable RAM, ignored\n");
+        return;
+    }
+    crate::serial_print_str(" reserved\n");
+    mm::buddy::reserve_range(blk as usize, blk as usize + 0x4000);
+    LOW_FDT.store(blk, Ordering::Relaxed);
+}
 
 /// aarch64: the previous LeandrOS kernel left its 16 KiB FDT block (FDT plus
 /// AP park page) out of `/memory`, so this kernel's map has a hole there, and
