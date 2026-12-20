@@ -71,24 +71,29 @@ impl PageStore for KStore {
     fn write_copy(&self, key: u64, pg: u64, poff: usize, src: &[u8]) -> Option<bool> { Some(pc::write_copy(key, pg, poff, src)) }
     fn dirty_at(&self, key: u64, pg: u64) -> Option<bool> { Some(pc::dirty_at(key, pg)) }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>) {
-        let mut v: Vec<pc::DirtyPage> = Vec::new();
-        pc::take_dirty(lo, hi, mapped, max, &mut v);
-        out.extend(v.iter().map(to_wb));
+        let mut b = [WbPage::EMPTY; 8];
+        let n = self.take_dirty_into(lo, hi, mapped, &mut b[..max.min(8)]);
+        out.extend_from_slice(&b[..n]);
+    }
+    fn take_dirty_into(&self, lo: u64, hi: u64, mapped: bool, out: &mut [WbPage]) -> usize {
+        let mut n = 0usize;
+        pc::take_dirty_with(lo, hi, mapped, out.len(), &mut |d| { out[n] = to_wb(&d); n += 1; })
     }
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { pc::still_dirty(key, pg, phys) }
     fn mkclean(&self, batch: &[WbPage]) {
-        let mut pgs: Vec<u64> = Vec::new();
+        // Fixed list, no allocation: a page whose mappings are not write-protected here could lose a store.
+        let mut pgs = [0u64; crate::filemap::WB_BATCH];
         let mut i = 0usize;
         while i < batch.len() {
             let key = batch[i].key;
-            pgs.clear();
-            while i < batch.len() && batch[i].key == key {
-                if batch[i].mapped { pgs.push(batch[i].pgoff); }
+            let mut np = 0usize;
+            while i < batch.len() && batch[i].key == key && np < pgs.len() {
+                if batch[i].mapped { pgs[np] = batch[i].pgoff; np += 1; }
                 i += 1;
             }
-            if pgs.is_empty() { continue; }
-            pgs.sort_unstable();
-            let n = sched::wrprotect_cache_all(key, &pgs);
+            if np == 0 { continue; }
+            pgs[..np].sort_unstable();
+            let n = sched::wrprotect_cache_all(key, &pgs[..np]);
             pc::MKCLEAN_PTES.fetch_add(n, Ordering::Relaxed);
         }
     }

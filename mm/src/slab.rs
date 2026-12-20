@@ -440,6 +440,8 @@ pub struct SlabAllocator;
 
 unsafe impl core::alloc::GlobalAlloc for SlabAllocator {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        // The background page-cache task has a reserve: it frees the memory everybody else waits for.
+        if let Some(p) = crate::failinj::bg_alloc(layout.size(), layout.align()) { return p; }
         // Hard-IRQ context: the atomic pool first (never blocks), then the
         // ordinary path as before if the pool cannot serve it.
         if crate::atomic_pool::in_irq_context() {

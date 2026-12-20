@@ -412,10 +412,9 @@ pub fn is_orphan(key: u64) -> bool {
 /// Keys of orphaned files (background sweep).
 pub fn orphans(out: &mut Vec<u64>) {
     let c = cache_lock();
-    // Fallible: the background task runs this with preemption off, where a failed
-    // allocation must skip the sweep, not panic. Missed keys are found by the next one.
+    // Fallible: without memory the sweep is skipped. Missed keys are found by the next one.
     let n = c.files.values().filter(|fe| fe.orphan).count();
-    if crate::failinj::bg_fail() || out.try_reserve(n).is_err() { return; }
+    if out.try_reserve(n).is_err() { return; }
     for (k, fe) in c.files.iter() { if fe.orphan { out.push(*k); } }
 }
 
@@ -795,26 +794,31 @@ pub struct DirtyPage {
     pub mapped: bool,
 }
 
-/// Pin up to `max` dirty pages of the files with keys in `lo..=hi` for
-/// write-back. Pages a mapping still holds are included only with `mapped`.
-pub fn take_dirty(lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<DirtyPage>) {
-    if DIRTY.load(Ordering::Relaxed) == 0 { return; }
-    // The caller's batch must not grow under the lock (background write-back runs with
-    // preemption off and must make progress with no free memory): reserve first, or take nothing.
-    if crate::failinj::bg_fail() || out.try_reserve(max.saturating_sub(out.len())).is_err() { return; }
+/// Pin up to `max` dirty pages of the files with keys in `lo..=hi` for write-back and hand each to `out`
+/// (called under the cache lock: it must only store it). Pages a mapping still holds are included only with
+/// `mapped`. Allocates nothing and cannot fail, so fewer than `max` means there are no more.
+pub fn take_dirty_with(lo: u64, hi: u64, mapped: bool, max: usize, out: &mut dyn FnMut(DirtyPage)) -> usize {
+    if DIRTY.load(Ordering::Relaxed) == 0 || max == 0 { return 0; }
+    let mut n = 0usize;
     let c = cache_lock();
     for (&key, fe) in c.files.range(lo..=hi) {
         if fe.ndirty == 0 { continue; }
         for (&pg, p) in fe.pages.iter() {
-            if out.len() >= max { break; }
             if p.state != ST_UPTODATE || p.phys == 0 || p.flags & F_DIRTY == 0 { continue; }
             let held = crate::pageref::get(p.phys) > 1;
             if !mapped && held { continue; }
-            out.push(DirtyPage { key, pgoff: pg, phys: p.phys, seq: p.seq, mapped: held });
             crate::pageref::inc(p.phys);
+            out(DirtyPage { key, pgoff: pg, phys: p.phys, seq: p.seq, mapped: held });
+            n += 1;
+            if n >= max { return n; }
         }
-        if out.len() >= max { break; }
     }
+    n
+}
+
+/// [`take_dirty_with`] into a `Vec` (tests; it grows under the cache lock, so not for write-back).
+pub fn take_dirty(lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<DirtyPage>) {
+    take_dirty_with(lo, hi, mapped, max.saturating_sub(out.len()), &mut |d| out.push(d));
 }
 
 /// Is `d` still the dirty cached page it was when taken? (Checked by the
@@ -1046,8 +1050,8 @@ pub fn maybe_reclaim() {
 /// Clock eviction of up to `want` pages. Normal context only (it edits the
 /// index, which allocates and frees heap memory). Returns pages freed.
 pub fn reclaim_pages(want: usize) -> usize {
-    // Fixed-size batches on the stack: the background task calls this with preemption off, possibly
-    // with no free memory at all, so it must neither allocate nor fail to.
+    // Fixed-size batches on the stack (3 KiB of a 128 KiB kernel stack): this runs exactly when memory is
+    // short, so it must not allocate.
     const BATCH: usize = 128;
     let mut freed = 0usize;
     // Scan budget: every entry twice (a referenced page gets one pass to

@@ -926,7 +926,7 @@ impl fscore::AddressSpaceOps for F2fsAs {
             let mut len = p.len as usize;
             let r = run_mutating(self.port, |ms| {
                 act_code(VFS_WRITE);
-                if ms.read_only || nat_lookup(ms, i) == 0 { return len; }
+                if nat_lookup(ms, i) == 0 { return len; }
                 // A truncate (or a freed inode) that ran between the filemap's check and this lock dropped or
                 // clipped the page: writing it now would re-extend the file. Both are decided under this lock.
                 if !mm::pagecache::still_dirty(key, p.pgoff, phys) { return len; }
@@ -934,7 +934,9 @@ impl fscore::AddressSpaceOps for F2fsAs {
                     Some(sz) if sz > start => len = len.min((sz - start) as usize),
                     _ => return len,
                 }
-                if crate::io_err(ms.dev) { return usize::MAX; } // fail-stop: EIO
+                // Fail-stop, or stored through a mapping after the volume went read-only: the bytes cannot be kept, so
+                // the error is recorded (the next fsync reports it) instead of calling the page written.
+                if ms.read_only || crate::io_err(ms.dev) { return usize::MAX; }
                 ms.req_ino = i;
                 write_file_data(ms, i, start, p.frame_va as *const u8, len)
             });
@@ -984,7 +986,8 @@ pub(crate) fn fm_msync(port: u32, ino: u32) -> isize {
 pub(crate) fn fm_writeback_key(port: u32, key: u64) -> bool {
     let aops = F2fsAs { port };
     let fm = fm_of(port, &aops, WritePolicy::Back);
-    fscore::filemap::writeback(&fm, key, key, usize::MAX, true).1 == 0
+    let (w, f) = fscore::filemap::writeback(&fm, key, key, usize::MAX, true);
+    f == 0 && (w != 0 || mm::pagecache::dirty_in(key, key) == 0)
 }
 
 /// Per open file (port, `Fh`): the superblock errseq sample (sample 0 = the absent entry).
@@ -1003,29 +1006,26 @@ pub(crate) fn flush_bg(port: u32, mapped: bool, max: usize) {
 }
 
 /// Write back every dirty page of the mount (mapped ones too) through `writepages`. Takes `run_mutating`, so it must
-/// never run under `lock_mounts()` (umount calls it before taking the lock).
-pub(crate) fn flush_all(port: u32) {
-    if let Some((lo, hi)) = fscore::fast::key_range_of_port(port) {
-        let aops = F2fsAs { port };
-        let fm = fm_of(port, &aops, WritePolicy::Back);
-        // Bounded by the dirty count at entry (plus slack): a writer re-dirtying a mapping cannot livelock sync.
-        let mut budget = fm.store.dirty_in(lo, hi).saturating_add(64);
-        for _ in 0..4 {
-            if budget == 0 || fm.store.dirty_in(lo, hi) == 0 { break; }
-            let (w, f) = fscore::filemap::writeback(&fm, lo, hi, budget, true);
-            if w + f == 0 { break; }
-            budget = budget.saturating_sub(w + f);
-        }
-    }
+/// never run under `lock_mounts()` (umount calls it before taking the lock). False: some pages are still dirty.
+#[must_use]
+pub(crate) fn flush_all(port: u32) -> bool {
+    let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return true };
+    let aops = F2fsAs { port };
+    fscore::filemap::writeback_all(&fm_of(port, &aops, WritePolicy::Back), lo, hi)
+}
+
+pub(crate) fn has_dirty(port: u32) -> bool {
+    fscore::fast::key_range_of_port(port).map_or(false, |(lo, hi)| mm::pagecache::dirty_in(lo, hi) != 0)
 }
 
 /// sync(2) / syncfs(2) of one mount: every dirty page (mapped too) through `writepages`, the commit, then for syncfs
 /// the superblock errseq of the open file `fh` (an error is reported once per open file). Err carries the errno; Ok
 /// the commit's reply.
 fn sync_volume(port: u32, pid: u32, kind: u64, fh: Option<u64>) -> R<Message> {
-    flush_all(port);
+    // The commit runs either way (it must still save what it has); pages left behind are an error, never Ok.
+    let data = if flush_all(port) { Ok(()) } else { Err(X_EIO) };
     let rep = fsync_port(port, pid, 0, kind);
-    let commit = mret(&rep).map(|_| ());
+    let commit = mret(&rep).map(|_| ()).and(data);
     if kind != FSYNC_KIND_SYNCFS { commit?; return Ok(rep); }
     let mut since = fh.and_then(|h| SB_SINCE.lock().get(&(port, h)).copied()).unwrap_or(0);
     let r = maps_of(port).sb.check(&mut since);
@@ -1036,6 +1036,7 @@ fn sync_volume(port: u32, pid: u32, kind: u64, fh: Option<u64>) -> R<Message> {
 
 /// Build the `Serve` of a mount and register it for its port.
 pub(crate) fn attach(port: u32, mount_point: &'static str, ro: bool) {
+    let _ = maps_of(port); // created now: write-back, which may run without memory, only looks it up
     let s = fscore::serve::Serve::new(Arc::new(F2fsFs::new(port, ro)), mount_point);
     // Plain `Serve::handle` behind the port (`route` only special-cases fsync/setdirect): the VFS may open/close directly.
     s.set_direct(true);

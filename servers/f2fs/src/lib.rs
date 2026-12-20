@@ -3359,40 +3359,36 @@ fn pcache_thread() -> ! {
     loop {
         nap(100_000_000);
         tick += 1;
-        // Spin locks must never be held across a preemption (an IRQ-masked acquirer elsewhere could then
-        // spin forever; commit 14b8a8e9a added an irq_save for it). A kernel thread already runs with
-        // IRQs masked (kthread.rs), so that irq_save only bumped the atomic-section depth: preemption off
-        // says the same without it, and `masked_poll_point` opens interrupt windows between the units of
-        // work (reclaim, each mount's write-back, the sweeps) so ticks and device IRQs are served.
-        // Nothing below may allocate without a fallible path: in an atomic section an allocation cannot
-        // wait for memory, and this task runs exactly when memory is short.
-        sched::preempt_disable();
-        mm::failinj::bg_enter();
+        // Same context as a system call and as `wb_thread`: IRQs masked (kthread.rs) and preempted only where it
+        // parks or calls `cond_resched`, so no spin lock is ever held across a switch (what the irq_save of commit
+        // 14b8a8e9a was for) and neither irq_save nor preempt_disable is needed. With either, every device wait of
+        // the write-back was a busy loop and no allocation could wait for memory. Memory is short exactly when this
+        // runs: what needs a buffer has a fixed fallback, everything else may use the reserve (`failinj::bg_alloc`).
+        mm::failinj::bg_enter(sched::current_pid);
         mm::pagecache::maybe_reclaim();
-        sched::kthread::masked_poll_point();
+        sched::kthread::cond_resched();
         if tick % 10 == 0 {
             mm::pagecache::purge();
             // Linux's flusher: the filemap writeback of every mount. Pages a shared mapping holds never become
             // unmapped in a long-lived process: write them back too (write-protected first), every 10 s.
             bg_flush_all(tick % 100 == 0, 4096);
-            sched::kthread::masked_poll_point();
+            sched::kthread::cond_resched();
             reap_orphans();
         }
         if tick % 300 == 0 { pc_sweep_orphans(); sweep_maps_all(); }
         mm::failinj::bg_leave();
-        sched::preempt_enable();
     }
 }
 
 /// Background writeback of every mounted volume through fscore (errors land in the mapping/superblock errseqs).
 fn bg_flush_all(mapped: bool, max: usize) {
     if mm::pagecache::dirty_pages() == 0 { return; }
-    // Fixed array, no allocation (preemption is off here).
+    // Fixed array, no allocation; `F2FS_MOUNTS` has exactly `MAX_MOUNTS` slots, so no mount is left out.
     let mut ports = [0u32; MAX_MOUNTS];
     let mut n = 0usize;
     for m in lock_mounts().iter().flatten() { ports[n] = m.port; n += 1; }
     for &p in &ports[..n] {
-        sched::kthread::masked_poll_point();
+        sched::kthread::cond_resched();
         fsimpl::flush_bg(p, mapped, max);
     }
 }
@@ -3438,7 +3434,7 @@ fn reap_orphans() {
         // the list here, and drops the reclaimed ids in a second, I/O-free call.
         let done = with_mount(port, |ms| {
             if ms.cache.poisoned() { return alloc::vec::Vec::new(); }
-            // Fallible copies (preemption is off in the background task): no memory = try again next round.
+            // Fallible copies: no memory = the orphans stay listed, next round.
             let mut list: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
             if list.try_reserve(ms.orphans.len()).is_err() { return alloc::vec::Vec::new(); }
             list.extend(ms.orphans.iter().copied());
@@ -9158,7 +9154,9 @@ pub fn detach_rekey(prefix: &str) -> Option<&'static str> {
 }
 
 /// Write back every dirty page (mapped ones too) of the volume on `port`, before `unmount` takes the mount lock.
-pub fn flush_all(port: u32) { fsimpl::flush_all(port); }
+/// False: some are still dirty (never for want of memory); the caller must not tear the volume down.
+#[must_use]
+pub fn flush_all(port: u32) -> bool { fsimpl::flush_all(port) }
 
 /// Unmount the F2FS volume mounted at `mount_point`.
 /// Returns true on success, false if no volume was mounted at that point.
@@ -9296,9 +9294,18 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
 /// and commits a clean-unmount checkpoint first, exactly what Linux's
 /// `f2fs_remount` does via `f2fs_sync_fs` + the umount checkpoint, so a volume
 /// left read-only (the root fs at shutdown) is clean even if it is never
-/// unmounted. Returns false when no f2fs volume is behind `port`.
-pub fn remount_by_port(port: u32, ro: bool) -> bool {
-    let mut mounts = lock_mounts();
+/// unmounted. Dirty pages of shared mappings are written first: once the volume is read-only they could not be.
+/// Returns 0, -22 (no f2fs volume behind `port`) or -5 (not everything reached the medium).
+pub fn remount_by_port(port: u32, ro: bool) -> isize {
+    let mut tries = 0;
+    let mut mounts = loop {
+        if ro && !fsimpl::flush_all(port) { return -5; }
+        let g = lock_mounts();
+        // A store between the write-back and the lock: again, a few times (a busy writer cannot hold the remount).
+        tries += 1;
+        if !ro || tries >= 4 || !fsimpl::has_dirty(port) { break g; }
+        drop(g);
+    };
     let mut found = false;
     for slot in mounts.iter_mut() {
         if let Some(ref mut ms) = slot {
@@ -9306,7 +9313,12 @@ pub fn remount_by_port(port: u32, ro: bool) -> bool {
                 // lxchain: a remount ro->rw commits nothing; the newest CP is
                 // this umount CP, so `settle` never opened a chain era (B).
                 if ro && !ms.read_only {
-                    write_checkpoint(ms, true);
+                    if !write_checkpoint(ms, true) {
+                        dbg_str("[F2FS] remount read-only: checkpoint failed\n");
+                        // Fail-stop device: read-only is all that is left. Otherwise stay writable, retry possible.
+                        if io_err(ms.dev) { ms.read_only = true; }
+                        return -5;
+                    }
                     ms.read_only = true;
                 } else if !ro && ms.read_only && ms.sb.native && !NATIVE_IMPORT_SAFE {
                     // Linux-made volume: stays read-only (design f2fslxrw).
@@ -9346,8 +9358,10 @@ pub fn remount_by_port(port: u32, ro: bool) -> bool {
     }
     drop(mounts);
     // The VFS mount table's copy, for /proc/mounts and statfs.
-    if found { vfs_server::set_mount_rdonly_by_port(port, ro); fsimpl::remounted(port, ro); }
-    found
+    if !found { return -22; }
+    vfs_server::set_mount_rdonly_by_port(port, ro);
+    fsimpl::remounted(port, ro);
+    0
 }
 
 /// The filesystem half of `kernel_power_off`/`kernel_restart`: commit every
@@ -9357,7 +9371,14 @@ pub fn remount_by_port(port: u32, ro: bool) -> bool {
 /// many volumes this call checkpointed.
 pub fn shutdown_all() -> usize {
     // Pages stored through shared mappings reach the volume first.
-    if sched::irqctx::can_sleep() && sched::current_pid() != 0 { bg_flush_all(true, usize::MAX); }
+    if sched::irqctx::can_sleep() && sched::current_pid() != 0 {
+        let mut ports = [0u32; MAX_MOUNTS];
+        let mut n = 0usize;
+        for m in lock_mounts().iter().flatten() { if !m.read_only { ports[n] = m.port; n += 1; } }
+        for &p in &ports[..n] {
+            if !fsimpl::flush_all(p) { dbg_str("[F2FS] shutdown: dirty pages could not be written back\n"); }
+        }
+    }
     let mut mounts = lock_mounts();
     let mut n = 0;
     for slot in mounts.iter_mut() {

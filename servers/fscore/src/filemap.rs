@@ -45,6 +45,7 @@ pub enum Run { Hit(usize), Miss, Busy }
 /// A dirty cached page taken for writeback (pinned until `writeback_done`).
 #[derive(Clone, Copy, Debug)]
 pub struct WbPage { pub key: u64, pub pgoff: u64, pub phys: usize, pub seq: u16, pub mapped: bool }
+impl WbPage { pub const EMPTY: WbPage = WbPage { key: 0, pgoff: 0, phys: 0, seq: 0, mapped: false }; }
 
 /// The page cache as the filemap needs it. Frames are physical addresses (any unique `usize` for a
 /// host store); frame `i` of an `alloc_run` run is `base + i * PG`.
@@ -87,6 +88,14 @@ pub trait PageStore: Sync {
     /// Dirty the cached page whatever its frame (None: unsupported).
     fn dirty_at(&self, _key: u64, _pg: u64) -> Option<bool> { None }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>);
+    /// [`take_dirty`](Self::take_dirty) into a fixed buffer; returns the pages taken. 0 must mean "no dirty page
+    /// there", never "no memory" (write-back would take it for done), so a real store allocates nothing here.
+    fn take_dirty_into(&self, lo: u64, hi: u64, mapped: bool, out: &mut [WbPage]) -> usize {
+        let mut v: Vec<WbPage> = Vec::new();
+        self.take_dirty(lo, hi, mapped, out.len(), &mut v);
+        out[..v.len()].copy_from_slice(&v);
+        v.len()
+    }
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool;
     /// Write-protect mapped pages before the data is copied (per file, no fs lock held).
     fn mkclean(&self, _batch: &[WbPage]) {}
@@ -207,7 +216,13 @@ impl Mappings {
     }
     pub fn len(&self) -> usize { self.m.lock().len() }
     /// The inodes that have a mapping, ascending.
-    pub fn inos(&self) -> alloc::vec::Vec<u64> { self.m.lock().keys().copied().collect() }
+    /// Empty without memory for the list (the periodic sweep, its only user, then waits for the next round).
+    pub fn inos(&self) -> alloc::vec::Vec<u64> {
+        let g = self.m.lock();
+        let mut v = alloc::vec::Vec::new();
+        if v.try_reserve_exact(g.len()).is_ok() { v.extend(g.keys().copied()); }
+        v
+    }
 }
 
 // ── context ───────────────────────────────────────────────────────────────────────────────────
@@ -623,32 +638,51 @@ pub fn invalidate_range(fm: &Fm, ino: Ino, off: u64, len: u64) {
 
 // ── writeback ───────────────────────────────────────────────────────────────────────────────
 
-/// Test injection (`mm.failinj=2`): the background flusher's fallible allocations fail.
+/// Test injection: refuse the write-back buffers (`mm.failinj=2`/`3`; host tests set [`WB_NOMEM`]).
 #[cfg(feature = "kstore")]
-fn mm_bg_fail() -> bool { mm::failinj::bg_fail() }
+fn wb_nomem() -> bool { mm::failinj::wb_fail() }
 #[cfg(not(feature = "kstore"))]
-fn mm_bg_fail() -> bool { false }
+fn wb_nomem() -> bool { WB_NOMEM.load(core::sync::atomic::Ordering::Relaxed) }
+#[cfg(not(feature = "kstore"))]
+pub static WB_NOMEM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Pages per batch without memory for the buffers: the arrays live on the stack.
+pub const WB_SMALL: usize = 8;
 
 /// Write back dirty pages of the files with keys in `lo..=hi` (at most about `max`; `mapped`: also
 /// pages a shared mapping holds). Returns (pages written, pages failed). Never holds a cache lock
 /// across a filesystem call.
+///
+/// Needs no memory: without any for the full batch it works in batches of [`WB_SMALL`]. So it returns early
+/// only when `max` is reached, no dirty page is left, or the filesystem defers the pages (EAGAIN); it never
+/// means "no memory", which fsync, sync and umount would take for "everything written".
 pub fn writeback(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> (usize, usize) {
-    if fm.policy != WritePolicy::Back { return (0, 0); }
+    if fm.policy != WritePolicy::Back || max == 0 { return (0, 0); }
+    let (mut hb, mut hp): (Vec<WbPage>, Vec<DirtyPage>) = (Vec::new(), Vec::new());
+    if !wb_nomem() && hb.try_reserve_exact(WB_BATCH).is_ok() && hp.try_reserve_exact(WB_BATCH).is_ok() {
+        hb.resize(WB_BATCH, WbPage::EMPTY);
+        hp.resize(WB_BATCH, NO_PAGE);
+        return writeback_in(fm, lo, hi, max, mapped, &mut hb, &mut hp);
+    }
+    writeback_in(fm, lo, hi, max, mapped, &mut [WbPage::EMPTY; WB_SMALL], &mut [NO_PAGE; WB_SMALL])
+}
+
+const NO_PAGE: DirtyPage = DirtyPage { pgoff: 0, frame_va: 0, len: 0 };
+// `live` in `writeback_in` is one bit per page of the batch.
+const _: () = assert!(WB_BATCH <= 64);
+
+/// [`writeback`] with the caller's buffers (equally long, at most 64).
+fn writeback_in(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool, buf: &mut [WbPage], pages: &mut [DirtyPage]) -> (usize, usize) {
     let st = fm.store;
     let (mut written, mut failed) = (0usize, 0usize);
-    let mut batch: Vec<WbPage> = Vec::new();
-    // The background flusher runs with preemption off and must survive an empty heap: no memory for the
-    // batch = nothing written back this round (the pages stay dirty; the next round retries).
-    if mm_bg_fail() || batch.try_reserve(WB_BATCH.min(max)).is_err() { return (0, 0); }
     let mut progress_guard = 0u32;
-    let mut oom = false;
+    let cap = buf.len().min(max);
     while written + failed < max {
-        if oom { break; }
-        batch.clear();
-        st.take_dirty(lo, hi, mapped, WB_BATCH.min(max), &mut batch);
-        if batch.is_empty() { break; }
+        let n = st.take_dirty_into(lo, hi, mapped, &mut buf[..cap]);
+        if n == 0 { break; }
+        let batch = &mut buf[..n];
         batch.sort_unstable_by_key(|d| (d.key, d.pgoff));
-        st.mkclean(&batch);
+        let batch = &*batch;
+        st.mkclean(batch);
         let mut i = 0usize;
         let (w0, f0) = (written, failed);
         while i < batch.len() {
@@ -657,25 +691,19 @@ pub fn writeback(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> (usize,
             while j < batch.len() && batch[j].key == key { j += 1; }
             let ino = Ino(key & INO_MASK);
             let size = st.file_size(key).unwrap_or(0);
-            let mut pages: Vec<DirtyPage> = Vec::new();
-            let mut live: Vec<usize> = Vec::new();
-            // No memory for the run: put its pages back as they were (still dirty, retried later).
-            if mm_bg_fail() || pages.try_reserve(j - i).is_err() || live.try_reserve(j - i).is_err() {
-                for d in &batch[i..j] { st.writeback_done(d, false); }
-                i = j;
-                oom = true;
-                continue;
-            }
+            let mut np = 0usize;
+            let mut live = 0u64;
             for (k, d) in batch[i..j].iter().enumerate() {
                 let start = d.pgoff * PAGE;
                 if start >= size || !st.still_dirty(d.key, d.pgoff, d.phys) { continue; }
-                pages.push(DirtyPage { pgoff: d.pgoff, frame_va: st.page_ptr(d.phys) as usize,
-                                       len: (size - start).min(PAGE) as u32 });
-                live.push(i + k);
+                pages[np] = DirtyPage { pgoff: d.pgoff, frame_va: st.page_ptr(d.phys) as usize,
+                                        len: (size - start).min(PAGE) as u32 };
+                np += 1;
+                live |= 1 << k;
             }
-            let res = if pages.is_empty() { Ok(()) } else { fm.aops.writepages(ino, &pages) };
+            let res = if np == 0 { Ok(()) } else { fm.aops.writepages(ino, &pages[..np]) };
             for (k, d) in batch[i..j].iter().enumerate() {
-                let was_live = live.contains(&(i + k));
+                let was_live = live & (1 << k) != 0;
                 match &res {
                     // Linux: a failed page is marked clean with the error recorded (EAGAIN: retry later).
                     Err(e) if was_live && *e == EAGAIN => { st.writeback_done(d, false); }
@@ -693,6 +721,29 @@ pub fn writeback(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> (usize,
         if written == w0 && failed == f0 { progress_guard += 1; if progress_guard > 2 { break; } }
     }
     (written, failed)
+}
+
+/// Write back what is dirty in `lo..=hi` now (mapped pages too), bounded by that amount plus slack so that a
+/// writer re-dirtying a mapping cannot hold the caller for ever. False: pages are still dirty because the
+/// filesystem kept deferring them; the caller must report an error and must not drop them.
+#[must_use]
+pub fn writeback_all(fm: &Fm, lo: u64, hi: u64) -> bool {
+    if fm.policy != WritePolicy::Back { return true; }
+    let mut left = fm.store.dirty_in(lo, hi).saturating_add(64);
+    let mut stuck = 0u32;
+    while left > 0 {
+        let before = fm.store.dirty_in(lo, hi);
+        if before == 0 { break; }
+        let (w, f) = writeback(fm, lo, hi, left, true);
+        left = left.saturating_sub(w + f);
+        // Pages past the end of the file are cleaned without counting as written.
+        if w + f == 0 && fm.store.dirty_in(lo, hi) >= before {
+            stuck += 1;
+            if stuck >= 4 { return false; }
+            fm.store.wait();
+        } else { stuck = 0; }
+    }
+    true
 }
 
 /// Writeback of every file of the mount (the background worker's unit of work).
@@ -735,12 +786,8 @@ pub fn balance_dirty(fm: &Fm, skip: Option<u64>) {
     }
 }
 
-fn has_dirty(fm: &Fm, key: u64) -> bool {
-    let mut v: Vec<WbPage> = Vec::new();
-    fm.store.take_dirty(key, key, true, 1, &mut v);
-    for d in &v { fm.store.writeback_done(d, false); }
-    !v.is_empty()
-}
+/// Asked of the store's count, not by taking a page: the answer "no" must not depend on an allocation.
+fn has_dirty(fm: &Fm, key: u64) -> bool { fm.store.dirty_in(key, key) != 0 }
 
 // ── fsync / msync ───────────────────────────────────────────────────────────────────────────
 
