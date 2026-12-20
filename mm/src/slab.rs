@@ -716,15 +716,26 @@ pub mod nofail {
 
     pub static TAKEN: AtomicUsize = AtomicUsize::new(0);
     pub static WAITS: AtomicUsize = AtomicUsize::new(0);
+    /// Scopes alive now (a scope left behind by a killed task shows up here).
+    pub static LIVE: AtomicUsize = AtomicUsize::new(0);
     static LOWEST: AtomicUsize = AtomicUsize::new(usize::MAX);
     /// `kmem.failinj=1` + `nofail 0` (mm/src/kfail.rs): scopes are ignored, for the tests' negative control.
     pub static OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-    /// `[taken from the pool, lowest level seen (pages, 0 = no pool used), waits with an empty pool]` since boot.
+    /// `[taken from the pool, lowest level seen (pages, 0 = no pool used), waits with an empty pool, scopes alive now]`.
     #[cold]
-    pub fn stats() -> [usize; 3] {
+    pub fn stats() -> [usize; 4] {
         let l = LOWEST.load(Ordering::Relaxed);
-        [TAKEN.load(Ordering::Relaxed), if l == usize::MAX { 0 } else { l }, WAITS.load(Ordering::Relaxed)]
+        [TAKEN.load(Ordering::Relaxed), if l == usize::MAX { 0 } else { l }, WAITS.load(Ordering::Relaxed), LIVE.load(Ordering::Relaxed)]
+    }
+
+    /// Sleep about `ms` milliseconds (test probes only).
+    #[cold]
+    pub fn pause_ms(ms: u64) {
+        if let Some(h) = hooks() {
+            let t0 = (h.now_ns)();
+            while (h.now_ns)().saturating_sub(t0) < ms * 1_000_000 { (h.pause)(); }
+        }
     }
 
     impl Pool {
@@ -862,6 +873,7 @@ pub mod nofail {
         for (i, s) in SCOPE_ID.iter().enumerate() {
             if s.compare_exchange(0, id, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
                 SCOPE_POOL[i].store(p as *const Pool as usize, Ordering::Release);
+                LIVE.fetch_add(1, Ordering::Relaxed);
                 return Scope { slot: i, _pool: core::marker::PhantomData };
             }
         }
@@ -871,6 +883,7 @@ pub mod nofail {
     impl Drop for Scope<'_> {
         #[cold]
         fn drop(&mut self) {
+            LIVE.fetch_sub(1, Ordering::Relaxed);
             SCOPE_POOL[self.slot].store(0, Ordering::Relaxed);
             SCOPE_ID[self.slot].store(0, Ordering::Release);
         }

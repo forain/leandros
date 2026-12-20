@@ -931,20 +931,25 @@ fn case_kslow() -> u32 {
     if bad == 0 { pass("kslow", "11 probes".to_string()) } else { fail("kslow", format!("{bad} of 11 probes")) }
 }
 
+const KFAIL_KNOB: &str = "/proc/sys/vm/kfail";
+
+fn knob_cmd(c: &str) -> i32 {
+    let path = std::ffi::CString::new(KFAIL_KNOB).unwrap();
+    let fd = unsafe { open(path.as_ptr(), 1, 0) };
+    if fd < 0 { return errno(); }
+    let r = unsafe { write(fd, c.as_ptr(), c.len()) };
+    let e = if r < 0 { errno() } else { 0 };
+    unsafe { close(fd); }
+    e
+}
+
 fn case_knofail() -> u32 {
-    const KNOB: &str = "/proc/sys/vm/kfail";
+    const KNOB: &str = KFAIL_KNOB;
     if std::fs::metadata(KNOB).is_err() { return fail("knofail", format!("{KNOB} missing (boot with kmem.failinj=1)")); }
-    let cmd = |c: &str| -> i32 {
-        let path = std::ffi::CString::new(KNOB).unwrap();
-        let fd = unsafe { open(path.as_ptr(), 1, 0) };
-        if fd < 0 { return errno(); }
-        let r = unsafe { write(fd, c.as_ptr(), c.len()) };
-        let e = if r < 0 { errno() } else { 0 };
-        unsafe { close(fd); }
-        e
-    };
+    let cmd = |c: &str| -> i32 { knob_cmd(c) };
     let get = |k: &Kmem, n: &str| k.ctr.get(n).copied().unwrap_or(-1);
     let mut bad = 0;
+    let mut extra = 0;
     // (name, command, errno, taken delta wanted (None: >= 1), waits delta wanted (None: >= 1))
     let mut step = |name: &str, c: &str, want_e: i32, taken: Option<i64>, waits: Option<i64>, min_ms: u128| {
         let a = kmem();
@@ -970,6 +975,46 @@ fn case_knofail() -> u32 {
     // Context that may not sleep: pool only, no wait; with an empty pool null at once.
     step("atomic, pool", "nofail atomic 8192", 0, Some(1), Some(0), 0);
     step("atomic, no pool", "nofail atomic0 8192", ENOMEM, Some(0), Some(0), 0);
+    // Pool empty, size class: the cache has to refill, the buddy fails 50 times, the request waits and then succeeds.
+    step("empty class 2048", "nofail empty 2048 50", 0, Some(0), Some(1), 20);
+    step("empty class 4096", "nofail empty 4096 50", 0, Some(0), Some(1), 20);
+    // Other CPUs take objects of the class while the scope's refill hands it a pool page (4 KiB: one page = one object).
+    for (name, c) in [("race class 4096", "nofail race 4096 300"), ("race atomic 4096", "nofail raceat 4096 300"), ("race class 2048", "nofail race 2048 300")] {
+        let size = c.split(' ').nth(2).unwrap();
+        let hammers: Vec<_> = (0..3).map(|_| { let h = format!("nofail hammer {size} 4000000"); thread::spawn(move || knob_cmd(&h)) }).collect();
+        thread::sleep(Duration::from_millis(100));
+        step(name, c, 0, None, if c.contains("raceat") { None } else { Some(0) }, 0);
+        for h in hammers { let _ = h.join(); }
+    }
+    // Two owners at once: both scopes are alive together, each is served from its own pool.
+    {
+        let a = kmem();
+        let hs: Vec<_> = (0..2).map(|_| thread::spawn(|| knob_cmd("nofail pair 8192"))).collect();
+        let r: Vec<i32> = hs.into_iter().map(|h| h.join().unwrap_or(-1)).collect();
+        let b = kmem();
+        let dt = get(&b, "oom_nofail_taken") - get(&a, "oom_nofail_taken");
+        let ok = r == [0, 0] && dt == 2 && get(&b, "oom_nofail_scopes") == 0;
+        println!("knofail two owners: {} errno={r:?} taken=+{dt} scopes={}", if ok { "ok" } else { "BAD" }, get(&b, "oom_nofail_scopes"));
+        if !ok { extra += 1; }
+    }
+    // A task killed inside a scope: the kill waits for the end of the scope, the slot is released.
+    {
+        let t = Instant::now();
+        match std::process::Command::new("/bin/oomtest").arg("knofail-linger").spawn() {
+            Ok(mut ch) => {
+                thread::sleep(Duration::from_millis(300));
+                let live = get(&kmem(), "oom_nofail_scopes");
+                let _ = ch.kill();
+                let st = ch.wait();
+                let ms = t.elapsed().as_millis();
+                let after = get(&kmem(), "oom_nofail_scopes");
+                let ok = live == 1 && after == 0 && ms >= 1400 && st.is_ok();
+                println!("knofail kill in scope: {} live={live} after={after} {ms} ms status={:?}", if ok { "ok" } else { "BAD" }, st.ok());
+                if !ok { extra += 1; }
+            }
+            Err(e) => { println!("knofail kill in scope: BAD spawn {e}"); extra += 1; }
+        }
+    }
     // Negative control: scopes ignored, the same probes fail like the allocator did before.
     let off = cmd("nofail 0");
     step("off: used order 3", "nofail used 32768", ENOMEM, Some(0), Some(0), 0);
@@ -979,7 +1024,8 @@ fn case_knofail() -> u32 {
     step("off: atomic, pool", "nofail atomic 8192", ENOMEM, Some(0), Some(0), 0);
     let on = cmd("nofail 1");
     if off != 0 || on != 0 { bad += 1; }
-    if bad == 0 { pass("knofail", "12 probes".to_string()) } else { fail("knofail", format!("{bad} of 12 probes")) }
+    let bad = bad + extra;
+    if bad == 0 { pass("knofail", "19 probes".to_string()) } else { fail("knofail", format!("{bad} of 19 probes")) }
 }
 
 fn case_after(base_free: i64) -> u32 {
@@ -1234,6 +1280,7 @@ fn case_klog() -> u32 {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("knofail-linger") { std::process::exit(knob_cmd("nofail linger 1500")); }
     if std::env::args().nth(1).as_deref() == Some("bench") { case_bench(); return; }
     if std::env::args().nth(1).as_deref() == Some("abench") { case_abench(); return; }
     if std::env::args().nth(1).as_deref() == Some("kfail-leaf") { kfail::leaf(&std::env::args().skip(2).collect::<Vec<_>>()); }

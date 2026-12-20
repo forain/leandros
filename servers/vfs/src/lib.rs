@@ -8312,7 +8312,7 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     for (n, v) in ["entered", "retries", "recovered", "null", "nowait"].iter().zip(mm::slab::slow_stats()) {
         w.s("\noom_kslow_"); w.s(n); w.s(" "); w.i(v as isize);
     }
-    for (n, v) in ["taken", "lowest", "waits"].iter().zip(mm::slab::nofail::stats()) {
+    for (n, v) in ["taken", "lowest", "waits", "scopes"].iter().zip(mm::slab::nofail::stats()) {
         w.s("\noom_nofail_"); w.s(n); w.s(" "); w.i(v as isize);
     }
     w.s("\nlargest_free_order "); w.i(mm::buddy::largest_free_order().map_or(-1, |o| o as isize));

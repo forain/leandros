@@ -27,6 +27,10 @@
 //! * `nofail refill`: the pool is drained by one block, a refill with the buddy failing must give an error and leave the level, a
 //!   refill without the injection must restore it
 //! * `nofail atomic SIZE` / `nofail atomic0 SIZE`: the same under a spin lock (may not sleep), pool of 2 blocks / of 0: served from the pool, no wait / null
+//! * `nofail race SIZE N` / `nofail raceat SIZE N`: N rounds of `used` (class size) while other tasks run `nofail hammer SIZE` on the same
+//!   class on other CPUs; every round must take exactly one page from the pool, with no wait (`raceat`: under a spin lock, no null)
+//! * `nofail pair SIZE`: two tasks call it at once; both are in a scope at the same time and each is served from its own pool
+//! * `nofail linger MS`: a scope held for MS milliseconds (the test kills the task meanwhile)
 //! * `nofail 0|1`: scopes ignored / honoured (the negative control)
 //!
 //! Errors: -12 the allocation gave null, -5 a counter or the pool level is not as it must be, -22 malformed.
@@ -174,6 +178,8 @@ fn probe(tg: u32, size: usize, mode: u32, arg: usize) -> Result<(), i32> {
     Ok(())
 }
 
+static RACE_GEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 /// Make the buddy answer "no block" for `order` to task group `tg`, `left` times.
 #[cold]
 #[inline(never)]
@@ -213,15 +219,99 @@ fn nofail_probe(tg: u32, what: Option<&[u8]>, size: Option<usize>, n: Option<usi
         let r2 = pool.refill();
         return bad(!drained || r1.is_ok() || !still || r2.is_err() || pool.level() != 16);
     }
+    if what == b"linger" {
+        let pool = Pool::new(1).ok_or(-12)?;
+        let _s = nofail::scope(&pool);
+        nofail::pause_ms(size.ok_or(-22)? as u64);
+        return Ok(());
+    }
     let size = size.ok_or(-22)?;
     if size < 16 || size > 8 * PAGE_SIZE { return Err(-22); }
     let layout = core::alloc::Layout::from_size_align(size, 8).map_err(|_| -22)?;
+    if what == b"hammer" {
+        // Plain allocations of the class (no scope): they compete for the objects a refill of the cache makes.
+        let gen = RACE_GEN.load(Relaxed);
+        let mut i = 0usize;
+        while RACE_GEN.load(Relaxed) == gen && i < n.unwrap_or(1 << 22) {
+            let mut held = [core::ptr::null_mut::<u8>(); 8];
+            for h in held.iter_mut() { *h = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) }); }
+            for h in held { if !h.is_null() { unsafe { alloc::alloc::dealloc(h, layout); } } }
+            i += 1;
+        }
+        return Ok(());
+    }
+    if what == b"pair" {
+        static ARR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        static DONE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        let order = size.div_ceil(PAGE_SIZE).next_power_of_two().trailing_zeros() as usize;
+        let pool = Pool::new(1).ok_or(-12)?;
+        let l0 = pool.level();
+        let rendezvous = |c: &core::sync::atomic::AtomicUsize| -> bool {
+            let target = (c.fetch_add(1, Relaxed) / 2 + 1) * 2;
+            let mut spins = 0u64;
+            while c.load(Relaxed) < target { core::hint::spin_loop(); spins += 1; if spins > 4_000_000_000 { return false; } }
+            true
+        };
+        let res;
+        let mut ok;
+        {
+            let _s = nofail::scope(&pool);
+            arm_retry(tg, order, huge);
+            ok = rendezvous(&ARR); // both scopes are alive from here
+            res = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) });
+            ok &= rendezvous(&DONE);
+            ARMED.store(false, Relaxed);
+        }
+        if !res.is_null() { unsafe { alloc::alloc::dealloc(res, layout); } }
+        if res.is_null() { return Err(-12); }
+        return bad(!ok || l0 - pool.level() != 1 << order);
+    }
+    if what == b"race" || what == b"raceat" {
+        static M2: spin::Mutex<()> = spin::Mutex::new(());
+        if size > PAGE_SIZE { return Err(-22); }
+        let atomic = what == b"raceat";
+        let mut bad_rounds = 0usize;
+        for _ in 0..n.ok_or(-22)? {
+            let pool = Pool::new(1).ok_or(-12)?;
+            let (t0, w0) = stats();
+            let l0 = pool.level();
+            let mut chain = 0usize;
+            let mut null_seen = false;
+            {
+                let _s = nofail::scope(&pool);
+                arm_retry(tg, 0, huge);
+                let _g = if atomic { Some(M2.lock()) } else { None };
+                for _ in 0..(1usize << 16) {
+                    let p = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) });
+                    if p.is_null() { null_seen = true; break; }
+                    unsafe { *(p as *mut usize) = chain; }
+                    chain = p as usize;
+                    if nofail::TAKEN.load(Relaxed) > t0 { break; }
+                }
+                ARMED.store(false, Relaxed);
+            }
+            let (_, w1) = stats();
+            let used = l0 - pool.level();
+            while chain != 0 {
+                let next = unsafe { *(chain as *const usize) };
+                unsafe { alloc::alloc::dealloc(chain as *mut u8, layout); }
+                chain = next;
+            }
+            if null_seen || used != 1 || (!atomic && w1 != w0) { bad_rounds += 1; }
+        }
+        RACE_GEN.fetch_add(1, Relaxed);
+        if bad_rounds != 0 {
+            use crate::buddy::{dbg_str, dbg_hex};
+            dbg_str(b"[nofail] race: rounds gone wrong "); dbg_hex(bad_rounds); dbg_str(b"\n");
+        }
+        return bad(bad_rounds != 0);
+    }
     let class = size <= PAGE_SIZE;
     let order = if class { 0 } else { size.div_ceil(PAGE_SIZE).next_power_of_two().trailing_zeros() as usize };
     let (blocks, left) = match what {
         b"used" | b"atomic" => (2, huge),
         b"atomic0" => (0, huge),
-        b"empty" if !class => (0, n.ok_or(-22)?),
+        b"empty" => (0, n.ok_or(-22)?),
         _ => return Err(-22),
     };
     static M: spin::Mutex<()> = spin::Mutex::new(());
@@ -244,6 +334,16 @@ fn nofail_probe(tg: u32, what: Option<&[u8]>, size: Option<usize>, n: Option<usi
                     if nofail::TAKEN.load(Relaxed) > t0 { break; }
                 }
             }
+            b"empty" if class => {
+                // Objects of the class until the cache is empty and its refill (the buddy fails n times) has to wait.
+                for _ in 0..(1usize << 16) {
+                    let p = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) });
+                    if p.is_null() { break; }
+                    unsafe { *(p as *mut usize) = chain; }
+                    chain = p as usize;
+                    if nofail::WAITS.load(Relaxed) > w0 { break; }
+                }
+            }
             b"atomic" | b"atomic0" => { let _g = M.lock(); res = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) }); }
             _ => res = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) }),
         }
@@ -261,6 +361,7 @@ fn nofail_probe(tg: u32, what: Option<&[u8]>, size: Option<usize>, n: Option<usi
     match what {
         b"used" if class => { if t1 == t0 { return Err(-12); } bad(used != 1) }
         b"used" => { if res.is_null() { return Err(-12); } bad(t1 != t0 + 1 || used != 1 << order || w1 != w0) }
+        b"empty" if class => { if chain == 0 && w1 == w0 { return Err(-12); } bad(t1 != t0 || w1 != w0 + 1 || used != 0) }
         b"empty" => { if res.is_null() { return Err(-12); } bad(t1 != t0 || w1 != w0 + 1 || used != 0) }
         b"atomic" => { if res.is_null() { return Err(-12); } bad(t1 != t0 + 1 || used != 1 << order || w1 != w0) }
         _ => if res.is_null() && w1 == w0 { Err(-12) } else { Err(-5) }, // atomic0: null, at once, is the answer
