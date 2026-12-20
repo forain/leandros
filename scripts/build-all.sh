@@ -818,6 +818,14 @@ sysroot_cfg() { # <arch>
 }
 
 # Function to build bottom
+# keep_sibling_program <arch> <program>: copy a program just linked in a sibling checkout to target/sibling/<arch>/.
+# Every worktree builds in the siblings' one target directory, and cargo puts its own copy back at release/<program>
+# on every build: the image took whatever another worktree had linked last.
+keep_sibling_program() {
+    local arch="$1" from="$2" out="$ROOT_DIR/target/sibling/$1"
+    mkdir -p "$out" && cp -f "$from" "$out/.new-$(basename "$from")" && mv -f "$out/.new-$(basename "$from")" "$out/$(basename "$from")"
+}
+
 build_bottom() {
     local arch="$1"
     echo "📊 Building $arch bottom..."
@@ -835,7 +843,8 @@ build_bottom() {
     (
         cd "$bottom_dir" || exit 1
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no $(sysroot_cfg "$arch")" \
-        cargo $PINNED_TOOLCHAIN build --target "$target_triple" --release
+        cargo $PINNED_TOOLCHAIN build --target "$target_triple" --release &&
+        keep_sibling_program "$arch" "target/$target_triple/release/btm"
     )
 
 }
@@ -875,7 +884,8 @@ build_coreutils() {
             "$ar_var=$TOOLS_DIR/ar-musl.sh" \
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no $(sysroot_cfg "$arch")" \
         cargo $PINNED_TOOLCHAIN build --target "$target_triple" --release \
-            --no-default-features --features feat_os_unix_musl
+            --no-default-features --features feat_os_unix_musl &&
+        keep_sibling_program "$arch" "target/$target_triple/release/coreutils"
     )
 }
 
@@ -918,7 +928,8 @@ build_brush() {
     (
         cd "$brush_dir" || exit 1
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no $(sysroot_cfg "$arch")" \
-        cargo $PINNED_TOOLCHAIN build -p brush-shell --target "$target_triple" --release
+        cargo $PINNED_TOOLCHAIN build -p brush-shell --target "$target_triple" --release &&
+        keep_sibling_program "$arch" "target/$target_triple/release/brush"
     )
 }
 
@@ -1194,7 +1205,8 @@ build_disktester() {
     (
         cd "$disks_dir" || exit 1
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no $(sysroot_cfg "$arch")" \
-        cargo $PINNED_TOOLCHAIN build -p disktester --target "$target_triple" --release --locked
+        cargo $PINNED_TOOLCHAIN build -p disktester --target "$target_triple" --release --locked &&
+        keep_sibling_program "$arch" "target/$target_triple/release/disktester"
     )
 }
 
