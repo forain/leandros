@@ -898,7 +898,7 @@ SUITES = {
     "blank": ["host:blanktest.py"],
     # lane taskmax: kernel limits sized for a 32-core farm host (5000 threads, 3000 processes, 32 loops, 64 mounts, 64 ptys).
     "taskmax": ["/bin/taskmaxtest"],
-    # task-table grow failing half-way: rollback, EAGAIN, then growth again (cmdline tasktab.failgrow=3, set below).
+    # task-table grow failing half-way: rollback, EAGAIN, then growth again (cmdline tasktab.failgrow=100, set below).
     "tasktabinj": ["/bin/taskmaxtest tasktabinj"],
     # lane pidwrap: kernel.pid_max sysctl, pid wrap to 300, no live pid/pgid/sid reuse, EAGAIN when full, clone3 set_tid.
     "pidwrap": ["/bin/pidwraptest"],
@@ -2043,7 +2043,7 @@ def main(argv, _claimed=False):
     if "oomfail" in suites and cmdline is None:
         cmdline = "mm.failinj=1"
     if "tasktabinj" in suites and cmdline is None:
-        cmdline = "tasktab.failgrow=3"
+        cmdline = "tasktab.failgrow=100"  # 64 failures pass unseen (mapped headroom), the rest are EAGAINs
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
     if "vrr" in suites and cmdline is None:
