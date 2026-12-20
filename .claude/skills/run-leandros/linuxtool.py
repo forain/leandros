@@ -60,6 +60,8 @@ def install_infra_hook():
 
 
 def host_arch():
+    if os.environ.get("LINUXTOOL_ARCH"):      # testing a foreign guest under TCG
+        return os.environ["LINUXTOOL_ARCH"]
     m = platform.machine().lower()
     return "aarch64" if m in ("arm64", "aarch64") else "x86_64" if m in ("x86_64", "amd64") else m
 
