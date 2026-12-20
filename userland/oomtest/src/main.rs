@@ -18,6 +18,9 @@
 //!                it; the kernel heap hits OOM in a sleepable context (mm slab slow path, sched::oom::on_kalloc_oom):
 //!                the hog must be OOM-killed (or the growth refused cleanly), the kernel must stay alive and
 //!                free memory must come back to the baseline
+//!   kslow     -- opt-in (runtests `oomkslow`, boot kmem.failinj=1): the kernel allocator's slow path fires: a small
+//!                allocation the buddy cannot serve waits, gets the hog OOM-killed and succeeds; a large one, one made
+//!                under a spin lock, and one with the slow path switched off return null without a kill
 //!   kfail     -- opt-in (boot kmem.failinj=1): kernel-heap allocation failure injection over a syscall corpus (kfail.rs)
 //!   after     -- init alive, a command still runs, memory came back
 //!
@@ -843,6 +846,85 @@ fn case_kheap_pressure() -> u32 {
     if bad.is_empty() { pass("kheap_pressure", m) } else { fail("kheap_pressure", m) }
 }
 
+/// The slow path of `GlobalAlloc::alloc`, driven by the probes of mm/src/kfail.rs (the buddy really has no block for
+/// this process) and checked against the counters in /proc/kmemstat. `(what, errno, kills, ms, counter deltas)`.
+fn case_kslow() -> u32 {
+    const KNOB: &str = "/proc/sys/vm/kfail";
+    const CTR: [&str; 5] = ["oom_kslow_entered", "oom_kslow_retries", "oom_kslow_recovered", "oom_kslow_null", "oom_kslow_nowait"];
+    if std::fs::metadata(KNOB).is_err() { return fail("kslow", format!("{KNOB} missing (boot with kmem.failinj=1)")); }
+    // One write(2), no allocation around it in this process.
+    let cmd = |c: &str| -> i32 {
+        let path = std::ffi::CString::new(KNOB).unwrap();
+        let fd = unsafe { open(path.as_ptr(), 1, 0) };
+        if fd < 0 { return errno(); }
+        let r = unsafe { write(fd, c.as_ptr(), c.len()) };
+        let e = if r < 0 { errno() } else { 0 };
+        unsafe { close(fd); }
+        e
+    };
+    let get = |k: &Kmem, n: &str| k.ctr.get(n).copied().unwrap_or(-1);
+    let mut bad = 0;
+    // `hog`: a child with 200 MiB and oom_score_adj 1000, the one process the OOM killer must choose.
+    let mut step = |name: &str, c: &str, hog: bool, want_e: i32, want_kill: bool, check: &dyn Fn(&[i64; 5], u128) -> bool| {
+        let mut pid = 0;
+        if hog {
+            let mut hp = [0i32; 2];
+            unsafe { pipe(hp.as_mut_ptr()); }
+            pid = unsafe { fork() };
+            if pid == 0 {
+                let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+                const LEN: usize = 200 << 20;
+                let p = unsafe { mmap(std::ptr::null_mut(), LEN, 3, 0x22, -1, 0) };
+                if p as isize == -1 { unsafe { _exit(9); } }
+                let mut o = 0;
+                while o < LEN { unsafe { *p.add(o) = 1; } o += 4096; }
+                unsafe { write(hp[1], b"h".as_ptr(), 1); }
+                loop { thread::sleep(Duration::from_secs(1)); }
+            }
+            let mut b = 0u8;
+            unsafe { close(hp[1]); read(hp[0], &mut b, 1); close(hp[0]); }
+        }
+        let a = kmem();
+        let t = Instant::now();
+        let e = cmd(c);
+        let ms = t.elapsed().as_millis();
+        let b = kmem();
+        let d: [i64; 5] = std::array::from_fn(|i| get(&b, CTR[i]) - get(&a, CTR[i]));
+        let kills = get(&b, "oom_kills") - get(&a, "oom_kills");
+        let mut died = false;
+        if hog {
+            let mut st = 0;
+            for _ in 0..if want_kill { 200 } else { 1 } {
+                if unsafe { waitpid(pid, &mut st, 1) } == pid { died = signaled(st) == Some(SIGKILL); pid = 0; break; }
+                thread::sleep(Duration::from_millis(20));
+            }
+            if pid != 0 { unsafe { kill(pid, SIGKILL); } reap(pid); }
+        }
+        let ok = e == want_e && kills == want_kill as i64 && died == want_kill && get(&b, CTR[0]) >= 0 && check(&d, ms);
+        println!("kslow {name}: {} errno={e} kills=+{kills} hog_killed={died} {ms} ms entered/retries/recovered/null/nowait=+{d:?}", if ok { "ok" } else { "BAD" });
+        if !ok { bad += 1; }
+    };
+    // Memory is short: wait, kill the hog, succeed.
+    step("starve order 1", "starve 8192 0", true, 0, true, &|d, _| d[0] == 1 && d[1] >= 1 && d[2] == 1 && d[3] == 0);
+    step("starve order 3", "starve 32768 0", true, 0, true, &|d, _| d[0] == 1 && d[1] >= 1 && d[2] == 1 && d[3] == 0);
+    // Too large to be worth a kill: one retry, null.
+    step("starve order 4", "starve 65536 0", true, ENOMEM, false, &|d, ms| d[0] == 1 && d[3] == 1 && ms < 1000);
+    // Contexts that must not wait.
+    for (i, n) in ["spin mutex", "rwlock reader", "rwlock writer", "once initialiser"].iter().enumerate() {
+        step(&format!("starve under a {n}"), &format!("starve 8192 {}", i + 1), true, ENOMEM, false, &|d, ms| d[0] == 0 && d[4] == 1 && ms < 1000);
+    }
+    // Memory is not short: a few retries, no kill.
+    step("retry, 2 failures", "retry 8192 2", false, 0, false, &|d, _| d[0] == 1 && d[1] == 1 && d[2] == 1);
+    step("retry, no end", "retry 8192 1000000", false, ENOMEM, false, &|d, ms| d[0] == 1 && d[1] == 4 && d[3] == 1 && ms < 1000);
+    // Negative control: without the slow path the same two allocations fail at once and nobody is killed.
+    let off = cmd("slow 0");
+    step("slow path off: starve", "starve 8192 0", true, ENOMEM, false, &|d, ms| d[0] == 0 && ms < 1000);
+    step("slow path off: retry", "retry 8192 2", false, ENOMEM, false, &|d, _| d[0] == 0);
+    let on = cmd("slow 1");
+    if off != 0 || on != 0 { bad += 1; }
+    if bad == 0 { pass("kslow", "11 probes".to_string()) } else { fail("kslow", format!("{bad} of 11 probes")) }
+}
+
 fn case_after(base_free: i64) -> u32 {
     std::thread::sleep(Duration::from_secs(3));
     let mut bad = Vec::new();
@@ -989,8 +1071,9 @@ fn case_failinj() -> u32 {
 /// Perf gate for the kfail knob (disarmed cost): best-of-5 ns per op of open+close, stat and a pipe write+read
 /// (each allocates on the kernel heap). `oomtest bench` prints `BENCH open_close=<ns> stat=<ns> pipe=<ns>`.
 /// Kernel allocator A/B microbench (lane kallocpol): best-of-5 ns per op of syscalls that allocate and free kernel
-/// objects (pipe, epoll instance), a fork+wait and a fork+exec+wait. Prints `kallocab: pipe=N epoll=N fork=N forkexec=N`.
+/// objects (pipe, epoll instance), a fork+wait and a fork+exec+wait. Prints `kallocab: pipe=N epoll=N fork=N forkexec=N unix=N tmpfs=N`.
 fn case_abench() {
+    extern "C" { fn socketpair(d: i32, t: i32, p: i32, sv: *mut i32) -> i32; fn lseek(fd: i32, off: i64, wh: i32) -> i64; }
     let best = |n: u32, f: &dyn Fn()| -> u64 {
         (0..5).map(|_| { let t = Instant::now(); for _ in 0..n { f(); } (t.elapsed().as_nanos() / n as u128) as u64 }).min().unwrap()
     };
@@ -998,7 +1081,16 @@ fn case_abench() {
     let ep = best(20_000, &|| unsafe { let e = epoll_create1(0); close(e); });
     let fk = best(300, &|| unsafe { let c = fork(); if c == 0 { _exit(0); } reap(c); });
     let fe = best(100, &|| { let _ = std::process::Command::new("/bin/true").status(); });
-    println!("kallocab: pipe={pi} epoll={ep} fork={fk} forkexec={fe}");
+    // Paths that take reader-writer spinlocks (counted for the allocator slow path): AF_UNIX tables, a tmpfs file's lock.
+    let mut sp = [0i32; 2];
+    unsafe { socketpair(1, 1, 0, sp.as_mut_ptr()); }
+    let un = best(50_000, &|| unsafe { let mut b = [0u8; 64]; write(sp[0], b.as_ptr(), 64); read(sp[1], b.as_mut_ptr(), 64); });
+    let _ = std::fs::write("/tmp/oomtest-abench", [1u8; 4096]);
+    let tf = unsafe { open(c"/tmp/oomtest-abench".as_ptr(), 2, 0) };
+    let tm = best(50_000, &|| unsafe { let b = [0u8; 64]; lseek(tf, 0, 0); write(tf, b.as_ptr(), 64); });
+    unsafe { close(tf); close(sp[0]); close(sp[1]); }
+    let _ = std::fs::remove_file("/tmp/oomtest-abench");
+    println!("kallocab: pipe={pi} epoll={ep} fork={fk} forkexec={fe} unix={un} tmpfs={tm}");
 }
 
 fn case_bench() {
@@ -1042,6 +1134,7 @@ fn main() {
     if on("mapcount_w") { f += case_mapcount_w(); }
     // opt-in only (runtests suite "oomkheap"): the kernel heap runs dry while a hog holds the rest
     if want.as_deref() == Some("kheap_pressure") { f += case_kheap_pressure(); }
+    if want.as_deref() == Some("kslow") { f += case_kslow(); }
     // opt-in only (needs the mm.failinj=1 boot knob): runtests suite "oomfail"
     if want.as_deref() == Some("failinj") { f += case_failinj(); }
     // after the destructive cases on purpose: open() must survive the memory they fragment

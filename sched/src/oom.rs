@@ -14,7 +14,7 @@
 //! and retries its access; while a victim is still tearing down no second one
 //! is chosen, and none at all once frames are back above the reserve.
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, AtomicU64, Ordering};
 use crate::task::Pid;
 
 static KILLS: AtomicUsize = AtomicUsize::new(0);
@@ -95,29 +95,84 @@ fn kill(v: &Pick) {
     KILLED_PAGES.fetch_add(v.anon + v.file + v.shmem, Ordering::Relaxed);
     PENDING.store(v.pid as u32, Ordering::Relaxed);
     PENDING_NS.store(unsafe { crate::arch_monotonic_ns() }, Ordering::Relaxed);
+    PROG_FREE.store(mm::buddy::free_pages(), Ordering::Relaxed);
+    PROG_NS.store(unsafe { crate::arch_monotonic_ns() }, Ordering::Relaxed);
     crate::deliver_signal_process(v.pid, 9, crate::task::SigInfo::KERNEL);
+}
+
+/// Free pages when the victim last made progress, and when that was (its teardown returns frames gradually).
+static PROG_FREE: AtomicUsize = AtomicUsize::new(0);
+static PROG_NS: AtomicU64 = AtomicU64::new(0);
+/// The victim's address space is closed but its frames are still on the way (a large teardown, parked TLB
+/// flushes): wait while free memory grows, and this long after it stopped growing.
+const SETTLE_NS: u64 = 250_000_000;
+/// A victim that is itself the task waiting for memory cannot exit before it gets some: look for another one soon.
+const SELF_GRACE_NS: u64 = 500_000_000;
+/// One task at a time judges victims; the others wait for its verdict instead of each killing one more.
+static PICKING: AtomicBool = AtomicBool::new(false);
+
+/// Is the last victim still expected to give memory back?
+fn victim_pending(me: Pid) -> bool {
+    let p = PENDING.load(Ordering::Relaxed);
+    if p == 0 { return false; }
+    let now = unsafe { crate::arch_monotonic_ns() };
+    let age = now.saturating_sub(PENDING_NS.load(Ordering::Relaxed));
+    let gone = crate::proc_mem_of(p as Pid).is_none();
+    if !gone && age < if p as Pid == me { SELF_GRACE_NS } else { GRACE_NS } { return true; }
+    if gone && age < 2 * GRACE_NS {
+        // "No address space" is the start of the teardown, not its end: judging the next process here killed
+        // a login shell 4 ms after the 800 MiB hog (kheap_pressure, aarch64).
+        let free = mm::buddy::free_pages();
+        if free > PROG_FREE.load(Ordering::Relaxed) {
+            PROG_FREE.store(free, Ordering::Relaxed);
+            PROG_NS.store(now, Ordering::Relaxed);
+            return true;
+        }
+        if now.saturating_sub(PROG_NS.load(Ordering::Relaxed)) < SETTLE_NS { return true; }
+    }
+    if PENDING.compare_exchange(p, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() && gone {
+        // The pid may be reused: the new owner is neither condemned nor exempt.
+        for v in VICTIMS.iter() { let _ = v.compare_exchange(p, 0, Ordering::Relaxed, Ordering::Relaxed); }
+    }
+    false
+}
+
+/// One step of the OOM policy: false only when nothing can be killed. `order`: the failed kernel allocation.
+fn step(order: Option<usize>) -> bool {
+    let back = || !mm::buddy::below_reserve(64);
+    let me = crate::current_tgid();
+    if back() || victim_pending(me) { return true; }
+    // The judge may park on a foreign address space: a group kill must not reap it with the flag set.
+    crate::ksync::must_finish_begin();
+    let r = if PICKING.swap(true, Ordering::Acquire) { true } else {
+        let r = if back() || victim_pending(me) { true } else {
+            match pick() {
+                Some(v) => {
+                    if let Some(o) = order {
+                        put(b"kalloc: order "); putn(o as u64); put(b" allocation failed, free pages ");
+                        putn(mm::buddy::free_pages() as u64); put(b"\n");
+                    }
+                    kill(&v);
+                    true
+                }
+                None => false,
+            }
+        };
+        PICKING.store(false, Ordering::Release);
+        r
+    };
+    crate::ksync::must_finish_end();
+    r
 }
 
 /// A user page fault of the current task found no frame. Returns true when the
 /// faulting access should be retried (memory is back, a victim is dying, or a
 /// victim was just chosen), false when nothing at all can be killed.
 pub fn on_fault_oom() -> bool {
-    let back = || !mm::buddy::below_reserve(64);
-    if back() { return true; }
-    let p = PENDING.load(Ordering::Relaxed);
-    if p != 0 {
-        let now = unsafe { crate::arch_monotonic_ns() };
-        if crate::proc_mem_of(p as Pid).is_some() && now.saturating_sub(PENDING_NS.load(Ordering::Relaxed)) < GRACE_NS {
-            crate::yield_now("oom: waiting for the victim");
-            return true;
-        }
-        PENDING.store(0, Ordering::Relaxed);
-        if back() { return true; }
-    }
-    match pick() {
-        Some(v) => { kill(&v); crate::yield_now("oom: victim chosen"); true }
-        None => false,
-    }
+    if !mm::buddy::below_reserve(64) { return true; }
+    if !step(None) { return false; }
+    crate::yield_now("oom: waiting for the victim");
+    true
 }
 
 /// Kernel heap allocation of `order` failed in a sleepable context (mm slab slow path, lane kallocpol).
@@ -125,31 +180,7 @@ pub fn on_fault_oom() -> bool {
 /// just chosen), false when there is nothing left to kill or wait for.
 ///
 /// Unlike `on_fault_oom` the caller is in the middle of a syscall, possibly holding a sleeping lock, and
-/// nothing may exit here: the victim gets SIGKILL (asynchronous), even when it is the current task. The
-/// allocator bounds the wait (see `mm::slab::slow_path`), so a victim that is stuck behind a lock the
-/// caller holds costs one `GRACE_NS`, after which the next candidate is judged. Takes RUN_QUEUE and the
-/// process walk like `on_fault_oom`; the allocator calls it only when `can_sleep()` holds.
-pub fn on_kalloc_oom(order: usize) -> bool {
-    let me = crate::current_tgid();
-    // A condemned task allocating on its way out cannot kill anything useful; others' exits may free memory.
-    if is_victim(me) { return true; }
-    if !mm::buddy::below_reserve(64) { return true; }
-    let p = PENDING.load(Ordering::Relaxed);
-    if p != 0 {
-        let now = unsafe { crate::arch_monotonic_ns() };
-        if crate::proc_mem_of(p as Pid).is_some() && now.saturating_sub(PENDING_NS.load(Ordering::Relaxed)) < GRACE_NS {
-            return true;
-        }
-        PENDING.store(0, Ordering::Relaxed);
-        if !mm::buddy::below_reserve(64) { return true; }
-    }
-    match pick() {
-        Some(v) => {
-            put(b"kalloc: order "); putn(order as u64); put(b" allocation failed, free pages "); putn(mm::buddy::free_pages() as u64);
-            put(b"\n");
-            kill(&v);
-            v.pid != me
-        }
-        None => false,
-    }
-}
+/// nothing may exit here: the victim gets SIGKILL (asynchronous), even when it is the current task. That
+/// one cannot die before its allocation ends, so the next candidate is judged after `SELF_GRACE_NS`; any
+/// other victim stuck behind a lock the caller holds costs `GRACE_NS`. The allocator bounds the whole wait.
+pub fn on_kalloc_oom(order: usize) -> bool { step(Some(order)) }

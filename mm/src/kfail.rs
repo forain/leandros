@@ -9,15 +9,26 @@
 //! * `order K`: every kernel-class buddy allocation of order >= K from that tgid fails
 //! * `atomic 1|0`: also fail allocations made in interrupt context while the interrupted task is that tgid
 //!
+//! Probes of the allocator slow path (lane kallocpol). Unlike the modes above, which are injections the slow path
+//! skips, here the buddy allocator really answers "no block" to the writer's tgid and everything after that is live.
+//! The write makes one heap allocation itself and returns ENOMEM if that gave null:
+//!
+//! * `retry SIZE N`: the next N buddy attempts of SIZE's order fail; memory is not short (the fragmentation case)
+//! * `starve SIZE CTX`: free memory is really taken down to half the reserve, and buddy attempts of SIZE's order fail
+//!   for as long as it stays below the reserve (the OOM case). CTX: 0 plain, 1 under a `spin::Mutex`, 2 under an
+//!   `RwLock` reader, 3 under its writer, 4 inside a `Once` initialiser
+//! * `slow 0|1`: switch the slow path off (the behaviour before it existed) and on
+//!
 //! Reading prints `left size order lastleft fired_le64 fired_le512 fired_le4096 fired_big fired_order`. Disarmed, the cost
 //! is one relaxed load of `ARMED` in `GlobalAlloc::alloc` and in `buddy::alloc`.
 
+extern crate alloc;
 use core::sync::atomic::{AtomicBool, AtomicUsize, AtomicU32, Ordering::Relaxed};
 
 /// `kmem.failinj=1` at boot: the control file exists.
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
 pub static ARMED: AtomicBool = AtomicBool::new(false);
-static MODE: AtomicU32 = AtomicU32::new(0); // 0 nth, 1 size, 2 order
+static MODE: AtomicU32 = AtomicU32::new(0); // 0 nth, 1 size, 2 order, 3 retry probe, 4 starve probe
 static TGID: AtomicU32 = AtomicU32::new(0);
 static LEFT: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -76,6 +87,9 @@ fn hit(size: usize, order: usize) -> bool {
     let go = match m {
         0 => order == usize::MAX && matches!(LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)), Ok(1)),
         1 => order == usize::MAX && size >= SIZE.load(Relaxed),
+        // Exactly the probe's order (>= 1), so a slab refill made by the OOM killer on the way is served.
+        3 => return order == ORDER.load(Relaxed) && LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)).is_ok(),
+        4 => return order == ORDER.load(Relaxed) && crate::buddy::below_reserve(64),
         _ => order != usize::MAX && order >= ORDER.load(Relaxed),
     };
     if go {
@@ -90,8 +104,60 @@ fn parse_num(v: &[u8]) -> Option<usize> {
     core::str::from_utf8(v).ok()?.parse().ok()
 }
 
-/// Apply a command written by task group `tgid`. `Err` = malformed (EINVAL).
-pub fn command(tg: u32, cmd: &[u8]) -> Result<(), ()> {
+/// Apply a command written by task group `tgid`. `Err`: -22 malformed, -12 a probe's allocation gave null.
+pub fn command(tg: u32, cmd: &[u8]) -> Result<(), i32> {
+    let mut it = cmd.split(|b| b.is_ascii_whitespace()).filter(|s| !s.is_empty());
+    let v = [it.next(), it.next(), it.next()];
+    let n = |i: usize| v[i].and_then(parse_num).ok_or(-22);
+    match v[0] {
+        Some(b"slow") => { crate::slab::SLOW_OFF.store(n(1)? == 0, Relaxed); Ok(()) }
+        Some(b"retry") => probe(tg, n(1)?, 3, n(2)?),
+        Some(b"starve") => probe(tg, n(1)?, 4, n(2)?),
+        _ => inject(tg, cmd).map_err(|_| -22),
+    }
+}
+
+/// One kernel heap allocation of `size` bytes with the buddy failing as `mode` says (see the module comment).
+fn probe(tg: u32, size: usize, mode: u32, arg: usize) -> Result<(), i32> {
+    use crate::buddy::PAGE_SIZE;
+    // Above the largest size class, so that every attempt asks the buddy; order 1..=5.
+    if size <= PAGE_SIZE || size > 32 * PAGE_SIZE { return Err(-22); }
+    let layout = core::alloc::Layout::from_size_align(size, 8).map_err(|_| -22)?;
+    let order = size.div_ceil(PAGE_SIZE).next_power_of_two().trailing_zeros() as usize;
+    // Pages taken away, chained through their first word.
+    let mut held = 0usize;
+    if mode == 4 {
+        while crate::buddy::free_pages() > crate::buddy::reserve_pages() / 2 {
+            let Some(p) = crate::buddy::try_alloc(0) else { break };
+            unsafe { *(crate::phys_to_virt(p) as *mut usize) = held; }
+            held = p;
+        }
+    }
+    ARMED.store(false, Relaxed);
+    MODE.store(mode, Relaxed); TGID.store(tg, Relaxed); ORDER.store(order, Relaxed); LEFT.store(arg, Relaxed);
+    ARMED.store(true, Relaxed);
+    let get = || unsafe { alloc::alloc::alloc(layout) } as usize;
+    static M: spin::Mutex<()> = spin::Mutex::new(());
+    static RW: spin::RwLock<()> = spin::RwLock::new(());
+    let p = match if mode == 4 { arg } else { 0 } {
+        1 => { let _g = M.lock(); get() }
+        2 => { let _g = RW.read(); get() }
+        3 => { let _g = RW.write(); get() }
+        4 => { let o: spin::Once<usize> = spin::Once::new(); *o.call_once(get) }
+        _ => get(),
+    };
+    ARMED.store(false, Relaxed);
+    while held != 0 {
+        let next = unsafe { *(crate::phys_to_virt(held) as *const usize) };
+        crate::buddy::free(held, 0);
+        held = next;
+    }
+    if p == 0 { return Err(-12); }
+    unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
+    Ok(())
+}
+
+fn inject(tg: u32, cmd: &[u8]) -> Result<(), ()> {
     let mut it = cmd.split(|b| b.is_ascii_whitespace()).filter(|s| !s.is_empty());
     let a = it.next().ok_or(())?;
     let arg = it.next();

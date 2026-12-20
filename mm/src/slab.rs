@@ -477,7 +477,7 @@ unsafe impl core::alloc::GlobalAlloc for SlabAllocator {
 //
 // * small + sleepable: loop { emergency reclaim; drain the per-CPU slab magazines; `on_oom` (the OOM
 //   killer picks a victim, or says one is already dying); yield; retry } until success, no victim
-//   left, or `SLOW_LIMIT_NS`.
+//   left, or `SLOW_LIMIT_NS`. Each round sleeps ~1 ms.
 // * large (order > 3): one retry after reclaim, then null. No OOM kill.
 // * atomic context (IRQ, any spin lock, preemption off, ...): never waits, never kills; the atomic pool
 //   was already tried first in hard IRQ; null.
@@ -505,22 +505,23 @@ unsafe impl core::alloc::GlobalAlloc for SlabAllocator {
 // `GRACE_NS` (3 s) and never picks the same process twice, and the whole loop ends at
 // `SLOW_LIMIT_NS`; the end of the wait is the null the caller would have got immediately before this
 // change. So the worst case is a bounded delay followed by the old behaviour, never a hang. The
-// SIGKILL is asynchronous (nothing exits inside the allocator), which is also why choosing the current
-// task needs no special case in the allocator: it is killed at its next signal check and `on_oom`
-// reports "nothing more to wait for" (false), which ends the loop with null (needs the part-(b)
-// memalloc tier to be saved; unchanged from before).
+// SIGKILL is asynchronous (nothing exits inside the allocator). When the victim is the current task it
+// cannot exit before this allocation ends, so `on_oom` moves on to the next candidate after 0.5 s: one more
+// process killed is better than a null in an infallible `Vec`, which is a kernel panic.
 
 /// Hooks installed by the layer above (`mm` cannot depend on `sched`). All must be callable from any
 /// sleepable task context.
 pub struct SlowHooks {
-    /// `sched::irqctx::can_sleep()`, and the task is not past the point of no return (exiting group leader work).
-    pub can_sleep: fn() -> bool,
+    /// The running task may wait here (`sched::kalloc_can_wait`).
+    pub can_wait: fn() -> bool,
     /// A non-zero id of the running task (thread id).
     pub task_id: fn() -> usize,
     /// `sched::oom::on_kalloc_oom(order)`: false = no victim left and nothing to wait for.
     pub on_oom: fn(order: usize) -> bool,
-    /// Give up the CPU (the victim needs it to exit).
-    pub yield_now: fn(),
+    /// Sleep about a millisecond (the victim needs the CPU to exit).
+    pub pause: fn(),
+    /// Entering (true) / leaving (false) code that must run to completion even if the task's group is killed.
+    pub hold: fn(bool),
     pub now_ns: fn() -> u64,
 }
 
@@ -538,23 +539,29 @@ const COSTLY_ORDER: usize = 3;
 
 const SLOW_SLOTS: usize = 64;
 static IN_SLOW: [AtomicUsize; SLOW_SLOTS] = [const { AtomicUsize::new(0) }; SLOW_SLOTS];
+/// `kmem.failinj=1` + `slow 0` (mm/src/kfail.rs): the old behaviour, for the test's negative control.
+pub static SLOW_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static SLOW_ATOMIC: AtomicUsize = AtomicUsize::new(0);
 static SLOW_ENTERED: AtomicUsize = AtomicUsize::new(0);
 static SLOW_RETRIES: AtomicUsize = AtomicUsize::new(0);
 static SLOW_RECOVERED: AtomicUsize = AtomicUsize::new(0);
 static SLOW_NULL: AtomicUsize = AtomicUsize::new(0);
-/// `(entered, retry rounds, recovered, null returned)` of the slow path since boot.
-pub fn slow_stats() -> (usize, usize, usize, usize) {
-    (SLOW_ENTERED.load(Ordering::Relaxed), SLOW_RETRIES.load(Ordering::Relaxed),
-     SLOW_RECOVERED.load(Ordering::Relaxed), SLOW_NULL.load(Ordering::Relaxed))
+/// `[entered, retry rounds, recovered, null returned, refused: the context may not wait]` since boot.
+/// Counted in the slow path only.
+pub fn slow_stats() -> [usize; 5] {
+    [SLOW_ENTERED.load(Ordering::Relaxed), SLOW_RETRIES.load(Ordering::Relaxed),
+     SLOW_RECOVERED.load(Ordering::Relaxed), SLOW_NULL.load(Ordering::Relaxed),
+     SLOW_ATOMIC.load(Ordering::Relaxed)]
 }
 
-/// Mark task `id` as inside the slow path. `Some(slot)`: now marked; `None`: already inside (nested call) or no slot.
-fn slow_enter(id: usize) -> Option<usize> {
-    for s in IN_SLOW.iter() { if s.load(Ordering::Relaxed) == id { return None; } }
+enum Enter { Marked(usize), Nested, Full }
+/// Mark task `id` as inside the slow path. Only the task itself adds or removes its id.
+fn slow_enter(id: usize) -> Enter {
+    if IN_SLOW.iter().any(|s| s.load(Ordering::Relaxed) == id) { return Enter::Nested; }
     for (i, s) in IN_SLOW.iter().enumerate() {
-        if s.compare_exchange(0, id, Ordering::AcqRel, Ordering::Relaxed).is_ok() { return Some(i); }
+        if s.compare_exchange(0, id, Ordering::AcqRel, Ordering::Relaxed).is_ok() { return Enter::Marked(i); }
     }
-    None
+    Enter::Full
 }
 
 #[cold]
@@ -568,18 +575,35 @@ fn slow_path(size: usize) -> *mut u8 {
     let h = SLOW_HOOKS.load(Ordering::Acquire);
     if h.is_null() { return null; }
     let h = unsafe { &*h };
+    if SLOW_OFF.load(Ordering::Relaxed) { return null; }
     // Atomic context (including hard IRQ, whose atomic-pool attempt already happened): no waiting.
-    if !(h.can_sleep)() { return null; }
+    if !(h.can_wait)() { SLOW_ATOMIC.fetch_add(1, Ordering::Relaxed); return null; }
     let id = (h.task_id)();
     if id == 0 { return null; }
+    (h.hold)(true);
+    let p = slow_wait(size, order, id, h);
+    (h.hold)(false);
+    p
+}
+
+fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks) -> *mut u8 {
+    let null = core::ptr::null_mut();
     let want = (4usize << order).max(64);
     let reclaim = || { crate::pagecache::emergency_reclaim(want); mag_drain_all(); };
-    let slot = match slow_enter(id) {
-        Some(s) => s,
-        None => {
+    let t0 = (h.now_ns)();
+    let late = || (h.now_ns)().saturating_sub(t0) >= SLOW_LIMIT_NS;
+    let slot = loop {
+        match slow_enter(id) {
+            Enter::Marked(s) => break s,
             // Nested allocation made by the slow path itself: one reclaim, one retry, no loop.
-            reclaim();
-            return alloc(size).unwrap_or(null);
+            Enter::Nested => { reclaim(); return alloc(size).unwrap_or(null); }
+            // SLOW_SLOTS tasks already wait (and kill): wait behind them without judging.
+            Enter::Full => {
+                reclaim();
+                if let Some(p) = alloc(size) { return p; }
+                if late() { return null; }
+                (h.pause)();
+            }
         }
     };
     SLOW_ENTERED.fetch_add(1, Ordering::Relaxed);
@@ -589,21 +613,23 @@ fn slow_path(size: usize) -> *mut u8 {
         reclaim();
         if let Some(p) = alloc(size) { res = p; }
     } else {
-        let t0 = (h.now_ns)();
-        let mut rounds = 0u32;
+        // Consecutive failures with memory above the reserve. Waiting for a victim resets it: the memory may
+        // come back between the failed retry and the check, and that must not be the last retry.
+        let mut frag = 0u32;
         loop {
             reclaim();
             if let Some(p) = alloc(size) { res = p; break; }
             SLOW_RETRIES.fetch_add(1, Ordering::Relaxed);
-            rounds += 1;
             if !crate::buddy::below_reserve(64) {
                 // Memory is not short: a race or fragmentation. A few retries, no kill.
-                if rounds >= BACK_ROUNDS { break; }
-            } else if !(h.on_oom)(order) {
-                break;
+                frag += 1;
+                if frag >= BACK_ROUNDS { break; }
+            } else {
+                frag = 0;
+                if !(h.on_oom)(order) { break; }
             }
-            if (h.now_ns)().saturating_sub(t0) >= SLOW_LIMIT_NS { break; }
-            (h.yield_now)();
+            if late() { break; }
+            (h.pause)();
         }
     }
     IN_SLOW[slot].store(0, Ordering::Release);

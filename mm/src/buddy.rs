@@ -728,6 +728,15 @@ pub fn site_census(emit: &mut dyn FnMut(&str, u32, isize, isize)) {
     }
 }
 
+/// Log a failed allocation: the first few, then every power of two. The allocator slow path retries every
+/// millisecond for up to 10 s, and one line is ~4 ms of a 115200-baud console.
+#[cold]
+fn note_failed() {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() { dbg_str(b"[BUDDY] Allocation failed! Out of memory.\n"); }
+}
+
 /// Allocate 2^order contiguous physical pages, charged to the caller's
 /// source location (see "Per-call-site accounting"). Returns physical
 /// address or None.
@@ -743,12 +752,12 @@ pub fn alloc(order: usize) -> Option<usize> {
             // `pagecache::emergency_reclaim`). Order-0 frames coalesce, so a
             // few times the request is asked for.
             if crate::pagecache::emergency_reclaim((4usize << order).max(64)) == 0 {
-                dbg_str(b"[BUDDY] Allocation failed! Out of memory.\n");
+                note_failed();
                 return None;
             }
             match alloc_untracked(order) {
                 Some(a) => a,
-                None => { dbg_str(b"[BUDDY] Allocation failed! Out of memory.\n"); return None; }
+                None => { note_failed(); return None; }
             }
         }
     };

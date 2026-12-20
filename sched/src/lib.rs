@@ -6645,12 +6645,25 @@ pub fn sched_yield_hint() {
     yield_now("syscall_yield");
 }
 
+/// May the running task wait for memory in the middle of a kernel allocation? `can_sleep()`, plus what that
+/// cannot see: `spin::RwLock` guards and `Once` initialisers, and a task past its own exit (Zombie but not
+/// by a sibling's group kill), which would never be scheduled again.
+fn kalloc_can_wait() -> bool {
+    irqctx::can_sleep() && spinheld::rw_held() == 0
+        && RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.state != TaskState::Zombie || t.group_killed)
+}
+
 /// Hooks for `mm::slab`'s allocation slow path (lane kallocpol): sleepable-context retry loop with the OOM killer.
 static KALLOC_SLOW_HOOKS: mm::slab::SlowHooks = mm::slab::SlowHooks {
-    can_sleep: || irqctx::can_sleep(),
+    can_wait: kalloc_can_wait,
     task_id: || current_pid() as usize,
     on_oom: |order| oom::on_kalloc_oom(order),
-    yield_now: || yield_now("kalloc: waiting for memory"),
+    // A timed sleep, not a yield: a SCHED_FIFO task yielding to itself would starve the victim. If the
+    // caller had already marked itself Blocked for a wait of its own, this sleep replaces that park and the
+    // caller's yield returns at once, a spurious wake every wait loop re-checks.
+    pause: || kthread::sleep_ns(1_000_000),
+    // Counted like a sleeping lock: a task whose group is killed meanwhile still finishes the allocation.
+    hold: |on| if on { ksync::must_finish_begin() } else { ksync::must_finish_end() },
     now_ns: || unsafe { arch_monotonic_ns() },
 };
 

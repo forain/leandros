@@ -3457,7 +3457,7 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
         }
         SysK::KFail => {
             let tg = sched::tgid_of(pid) as u32;
-            mm::kfail::command(tg, trim_nl(&data[..count.min(63)])).map(|_| count).map_err(|_| -22)
+            mm::kfail::command(tg, trim_nl(&data[..count.min(63)])).map(|_| count)
         }
         SysK::PidMax => {
             sched::set_pid_max(num(trim_nl(&data[..count.min(15)]))?).map(|_| count).map_err(|e| e as i32)
@@ -8302,6 +8302,9 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     w.s("\noom_killed_pages "); w.i(sched::oom::killed_pages() as isize);
     w.s("\noom_user_refused "); w.i(mm::buddy::user_refused() as isize);
     w.s("\noom_fork_refused "); w.i(mm::buddy::admit_refused() as isize);
+    for (n, v) in ["entered", "retries", "recovered", "null", "nowait"].iter().zip(mm::slab::slow_stats()) {
+        w.s("\noom_kslow_"); w.s(n); w.s(" "); w.i(v as isize);
+    }
     w.s("\nlargest_free_order "); w.i(mm::buddy::largest_free_order().map_or(-1, |o| o as isize));
     w.s("\nreserve_pages "); w.i(mm::buddy::reserve_pages() as isize);    w.s("\ntmpfs_pages "); w.i(tmpfs_used_pages() as isize);
     w.s("\ntmpfs_budget_pages "); w.i(tmpfs_budget_pages() as isize);
