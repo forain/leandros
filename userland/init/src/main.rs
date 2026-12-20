@@ -345,7 +345,7 @@ unsafe fn sigusr2_pending() -> bool {
 // host-tested) decides; the `leandros-sysbus upower` service runs the same policy to report WarningLevel over D-Bus
 // (that is what COSMIC shows its notification for). At the action level the grace period is `batpolicy::GRACE_MS`; a
 // charger returning cancels it; the end is the normal orderly shutdown (`shutdown_system`). The kernel watches the same
-// readings as a backstop and signals init if the level has been held for 90 s without a shutdown starting.
+// readings as a backstop and signals init if the level has been held for 60 s without a shutdown starting.
 
 static mut BAT_POL: batpolicy::Policy = batpolicy::Policy::new(batpolicy::GRACE_MS);
 static mut BAT_NEXT_MS: u64 = 0;
@@ -403,7 +403,7 @@ unsafe fn battery_tick(ctl: i32) {
         batpolicy::Event::Fire => {
             write_str("[init] battery critical (");
             write_u32(first_pct);
-            write_str("%) and no charger for 20 s: power-off\n");
+            write_str("%) and still draining after 20 s: power-off\n");
             shutdown_system(PowerAction::PowerOff, ctl);
         }
         batpolicy::Event::None => {}
@@ -766,7 +766,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if usr2_ignored { write_str("[init] thermal.test_noinit=1: ignoring SIGUSR2\n"); }
     loop {
         if !usr2_ignored && sigusr2_pending() {
-            write_str("[init] SIGUSR2 from the kernel (critical temperature): power-off\n");
+            write_str("[init] SIGUSR2 from the kernel (critical temperature or battery): power-off\n");
             shutdown_system(PowerAction::PowerOff, ctl);
         }
         if ctl >= 0 {
@@ -774,6 +774,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
                 shutdown_system(action, ctl);
             }
         }
+        battery_tick(ctl);
         let mut status = 0i32;
         // WNOHANG and a short sleep instead of a blocking wait4, so the
         // memory-pressure guard gets to run while nothing exits.
@@ -782,7 +783,6 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
         if pid == 0 {
             bt_services();
             daemon_tick();
-            battery_tick(ctl);
             if dm_pid > 0 { mem_guard(&mut guard, dm_pid, login_pid, dm_logger); }
             usleep(250_000);
             continue;
