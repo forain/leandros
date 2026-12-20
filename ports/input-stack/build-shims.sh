@@ -12,8 +12,18 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 OUT_ROOT="$ROOT_DIR/target/input-stack-sysroot"
 
-if ! "$ROOT_DIR/scripts/toolchain/check.sh" >/dev/null 2>&1; then
-  echo "⚠️  musl toolchain not ready (run scripts/toolchain/mk-sysroot.sh); skipping input-stack shim build (libseat/libudev)"
+# build-shims.sh [arch...]: only the named arches (default both). The musl toolchain is set up per arch
+# (build-all.sh runs mk-sysroot.sh for the arch it builds), so check only the requested arches: a stale sysroot
+# of the OTHER arch used to skip this step, and the image then fell back to the months-old m4-input-ship blob of
+# libudev (no input hotplug), which failed udevhot while the tracked source was fine.
+ARCHES="${*:-x86_64 aarch64}"
+if ! "$ROOT_DIR/scripts/toolchain/check.sh" $ARCHES >/dev/null 2>&1; then
+  echo "musl toolchain not ready for: $ARCHES (run scripts/toolchain/mk-sysroot.sh <arch>)" >&2
+  if [ -n "$LEANDROS_SHIMS_REQUIRED" ]; then
+    echo "input-stack shims are required (LEANDROS_SHIMS_REQUIRED): refusing to ship the stale m4-input-ship blob" >&2
+    exit 1
+  fi
+  echo "skipping input-stack shim build (libseat/libudev)"
   exit 0
 fi
 
@@ -57,7 +67,7 @@ EOF
   echo "  built $arch/$full  (soname $soname)"
 }
 
-for arch in x86_64 aarch64; do
+for arch in $ARCHES; do
   echo "== $arch =="
   build_one "$arch" libseat 1
   build_one "$arch" libudev 1

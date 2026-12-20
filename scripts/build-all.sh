@@ -1218,7 +1218,9 @@ build_grep() {
 # out-of-repo build dependencies below.
 build_input_stack_shims() {
     echo "🔌 Building input-stack shims (libseat, libudev)..."
-    ./ports/input-stack/build-shims.sh
+    # the arches whose musl toolchain this run set up (a stale sysroot of the other arch must not skip the step);
+    # required: falling back to the old m4-input-ship libudev blob loses input hotplug
+    LEANDROS_SHIMS_REQUIRED=1 ./ports/input-stack/build-shims.sh $_tc_arches
 }
 
 
