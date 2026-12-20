@@ -928,10 +928,10 @@ impl AddressSpace {
     /// `size`, already filled) at `virt`. `fill` is left empty either way: the
     /// frames belong to the VMA, or on failure are freed once no CPU can hold a
     /// translation to them (run [`drain_deferred_own`] after the lock is dropped).
-    pub fn map_prefill(&mut self, virt: usize, size: usize, flags: PageFlags, fill: &mut Prefill) -> bool {
+    pub fn map_prefill(&mut self, virt: usize, size: usize, flags: PageFlags, fill: &mut Prefill, prot: u32) -> bool {
         let res = match fill {
-            Prefill::Block { phys, .. } => self.map_prefilled(virt, size, flags, *phys),
-            Prefill::Pages(pages) => self.map_prefilled_pages(virt, size, flags, pages),
+            Prefill::Block { phys, .. } => self.map_prefilled_prot(virt, size, flags, *phys, prot),
+            Prefill::Pages(pages) => self.map_prefilled_pages(virt, size, flags, pages, prot),
         };
         let left = core::mem::replace(fill, Prefill::Pages(crate::pagevec::PageVec::new()));
         match res {
@@ -991,7 +991,8 @@ impl AddressSpace {
     /// munmap, mprotect and exit treat it like any anonymous memory. On
     /// success the frames belong to the VMA and `pages` is left empty; on
     /// failure they stay with the caller.
-    fn map_prefilled_pages(&mut self, virt: usize, size: usize, flags: PageFlags, pages: &mut crate::pagevec::PageVec) -> Result<(), crate::paging::FlushTicket> {
+    fn map_prefilled_pages(&mut self, virt: usize, size: usize, flags: PageFlags, pages: &mut crate::pagevec::PageVec, prot: u32) -> Result<(), crate::paging::FlushTicket> {
+        let install = prot & PROT_ACCESS != 0;
         if size == 0 { note_fail(FAIL_ZERO_SIZE); return Err(crate::paging::FlushTicket::EMPTY); }
         let n = size.div_ceil(PAGE_SIZE);
         if pages.len() != n { note_fail(FAIL_ZERO_SIZE); return Err(crate::paging::FlushTicket::EMPTY); }
@@ -1008,6 +1009,7 @@ impl AddressSpace {
             if virt < r.end && end > r.start { note_fail(FAIL_VMA_OVERLAP); return Err(crate::paging::FlushTicket::EMPTY); }
         }
         for i in 0..n {
+            if !install { break; }
             let ok = unsafe { map_page(self.page_table_root, virt + i * PAGE_SIZE, pages[i], flags) };
             if !ok {
                 for j in 0..i {
@@ -1027,7 +1029,7 @@ impl AddressSpace {
             lazy: true,
             lazy_pages: core::mem::replace(pages, crate::pagevec::PageVec::new()),
             lazy_count: n,
-            prot:      PROT_READ | PROT_WRITE,
+            prot:      prot,
             map_flags: MAP_PRIVATE | MAP_FILE_COPY,
             file_cap:  0,
             file_off:  0,
@@ -1050,6 +1052,15 @@ impl AddressSpace {
     /// so it must never be written through the direct map afterwards
     /// without the address-space lock.
     fn map_prefilled(&mut self, virt: usize, size: usize, flags: PageFlags, phys: usize) -> Result<(), crate::paging::FlushTicket> {
+        self.map_prefilled_prot(virt, size, flags, phys, PROT_READ | PROT_WRITE)
+    }
+
+    /// [`map_prefilled`](Self::map_prefilled) recording POSIX protection
+    /// `prot` at creation. A `prot` without any access right installs no
+    /// PTE at all (the frames stay owned by the VMA; a later mprotect maps
+    /// them), so no accessible entry ever exists for a PROT_NONE mapping.
+    fn map_prefilled_prot(&mut self, virt: usize, size: usize, flags: PageFlags, phys: usize, prot: u32) -> Result<(), crate::paging::FlushTicket> {
+        let install = prot & PROT_ACCESS != 0;
         if size == 0 { note_fail(FAIL_ZERO_SIZE); return Err(crate::paging::FlushTicket::EMPTY); }
 
         let slot = match self.alloc_vma_slot() {
@@ -1073,6 +1084,7 @@ impl AddressSpace {
         // node allocation), unmap the pages already installed and report
         // failure; the caller still owns (and frees) the block.
         for i in 0..pages {
+            if !install { break; }
             let ok = unsafe {
                 map_page(
                     self.page_table_root,
@@ -1100,7 +1112,7 @@ impl AddressSpace {
             lazy: false,
             lazy_pages: crate::pagevec::PageVec::new(),
             lazy_count: 0,
-            prot:      PROT_READ | PROT_WRITE,
+            prot,
             map_flags: MAP_ANONYMOUS | MAP_PRIVATE,
             file_cap:  0,
             file_off:  0,
@@ -3061,8 +3073,10 @@ impl AddressSpace {
         if r.file_cap == usize::MAX {
             for i in 0..old_pages { unsafe { unmap_page(pt, addr + i * PAGE_SIZE); } }
             tlb_flush_range(pt, addr, old_pages);
-            for i in 0..old_pages {
-                unsafe { map_page(pt, dest + i * PAGE_SIZE, r.phys + i * PAGE_SIZE, r.flags); }
+            if r.prot & PROT_ACCESS != 0 {
+                for i in 0..old_pages {
+                    unsafe { map_page(pt, dest + i * PAGE_SIZE, r.phys + i * PAGE_SIZE, r.flags); }
+                }
             }
             r.start = dest;
             r.end = new_end;
@@ -3072,12 +3086,13 @@ impl AddressSpace {
 
         if !r.try_make_lazy() { self.regions[idx] = Some(r); return -12; }
         let access = r.prot & PROT_ACCESS != 0;
+        // Every present page loses its old PTE whatever the protection says:
+        // a mapping without access rights may still have had PTEs installed
+        // (and the frames are freed once the new range goes away).
         let mut had_pte = false;
-        if access {
-            for (i, _) in r.lazy_pages.present() {
-                unsafe { unmap_page(pt, addr + i * PAGE_SIZE); }
-                had_pte = true;
-            }
+        for (i, _) in r.lazy_pages.present() {
+            unsafe { unmap_page(pt, addr + i * PAGE_SIZE); }
+            had_pte = true;
         }
         let mut tables: Vec<usize> = Vec::new();
         if !dontunmap {
@@ -3477,6 +3492,8 @@ impl AddressSpace {
                 _ => continue,
             };
 
+            // Device mappings keep their cache attributes across mprotect.
+            let new_flags = new_flags | (region.flags & (PageFlags::NOCACHE | PageFlags::WRITECOMBINE));
             region.prot  = prot;
             region.flags = new_flags;
             let no_access = prot & PROT_ACCESS == 0;
