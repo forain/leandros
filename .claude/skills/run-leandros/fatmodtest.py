@@ -120,7 +120,8 @@ def main():
         print("    | " + o.strip().replace("\n", " / ")[-400:], flush=True)
         return o.replace("\r", "")
 
-    HASHFN = "treehash() { (cd /mnt/x && /bin/busybox.static find . -type f -exec sha256sum {} + | sort -k2 && /bin/busybox.static find . -mindepth 1 -exec stat -c '%n %s %Y %a' {} + | sort) | sha256sum; }"
+    HASHFN = ("treehash() { B=/bin/busybox.static; (cd /mnt/x && $B find . -type f -exec $B sha256sum {} + | $B sort -k2 && "
+              "$B find . -mindepth 1 -exec $B stat -c '%n %s %Y %a' {} + | $B sort) | $B sha256sum; }")
     try:
         rc, out = d("start", arch, timeout=300)
         if rc:
