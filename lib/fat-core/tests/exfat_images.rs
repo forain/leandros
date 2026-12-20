@@ -14,49 +14,6 @@ fn tools() -> bool {
     have_all(&["mkfs.exfat", "fsck.exfat"])
 }
 
-fn modes(i: usize) -> Mode {
-    [Mode::ContigNfc, Mode::ContigChain, Mode::Frag][i % 3]
-}
-
-/// XNodes mirroring a host directory.
-fn nodes(dir: &Path, n: &mut usize) -> Vec<XNode> {
-    let mut ents: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
-    ents.sort();
-    let mut out = Vec::new();
-    for p in ents {
-        *n += 1;
-        let name = p.file_name().unwrap().to_string_lossy().to_string();
-        if p.is_dir() {
-            out.push(dir_node(&name, nodes(&p, n), modes(*n)));
-        } else {
-            out.push(file(&name, std::fs::read(&p).unwrap(), modes(*n)));
-        }
-    }
-    out
-}
-fn dir_node(name: &str, kids: Vec<XNode>, m: Mode) -> XNode {
-    dir(name, kids, m)
-}
-
-fn mkimg(tag: &str, sec: u32, cluster: u32, mb: u64, many: bool) -> (PathBuf, PathBuf, Built) {
-    let d = work(tag);
-    let src = d.join("src");
-    source_tree(&src, cluster as usize);
-    if !many {
-        std::fs::remove_dir_all(src.join("many")).unwrap();
-    }
-    let img = d.join("img");
-    let f = std::fs::File::create(&img).unwrap();
-    f.set_len(mb << 20).unwrap();
-    drop(f);
-    run(Command::new("mkfs.exfat")
-        .args(["-s", &sec.to_string(), "-c", &cluster.to_string(), "-L", "FATCORE"])
-        .arg(&img));
-    let mut n = 0;
-    let built = build(&img, &nodes(&src, &mut n));
-    (d, img, built)
-}
-
 fn expected(src: &Path) -> Tree {
     tree_of_host(src)
 }
