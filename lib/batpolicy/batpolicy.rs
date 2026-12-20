@@ -14,9 +14,11 @@
 //!  * a worse level needs `CONFIRM` identical readings in a row; a better one counts at once;
 //!  * an unusable sample (capacity above 100, unreadable, 0 % with no capacity figures, 0 %
 //!    in the first `BOOT_IGNORE_MS` after boot) is skipped: it changes nothing;
-//!  * absent batteries are ignored; with none present there is no level;
-//!  * any battery charging, or the charger online, means no level (a 1 % battery that is
-//!    CHARGING never triggers);
+//!  * so is a sample with no readable battery (absent, or status "Unknown"): after `SKIP_CLEAR` of them in a row the
+//!    level is dropped, and the power-off needs `FIRE_FRESH` usable readings in a row right before it (an EC that
+//!    stopped answering, a resume from sleep or a long stall of the caller never fires on an old reading);
+//!  * any battery charging means no level (a 1 % battery that is CHARGING never triggers), and so does the charger
+//!    online, except one too weak for the machine: the battery reached the action level and is still falling on it;
 //!  * several batteries are combined as one, weighted by their last-full capacity.
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -27,6 +29,12 @@ pub const PCT_ACTION: u32 = 2;
 pub const CONFIRM: u8 = 2;
 /// Grace between reaching the action level and the power-off.
 pub const GRACE_MS: u64 = 20_000;
+/// Unusable readings in a row after which the last level is forgotten.
+pub const SKIP_CLEAR: u8 = 5;
+/// Usable readings at the action level, in a row, that the power-off needs right before it.
+pub const FIRE_FRESH: u8 = 5;
+/// Two steps further apart than this (a sleep, a stalled caller) are not "in a row".
+const GAP_MS: u64 = 15_000;
 /// A 0 % reading this soon after boot is a battery that has not been read yet.
 pub const BOOT_IGNORE_MS: u64 = 120_000;
 
@@ -84,15 +92,16 @@ pub struct Sample<'a> {
     pub uptime_ms: u64,
 }
 
-/// The level a sample says. `None` = not a usable reading (skip it).
-pub fn classify(s: &Sample) -> Option<Level> {
-    if s.ac_online { return Some(Level::None); }
+/// `None`: not a usable reading. `Some(None)`: not draining. `Some(Some(p))`: draining, `p` percent left.
+fn drain(s: &Sample) -> Option<Option<u32>> {
     let mut n = 0u32;
     let (mut any_discharging, mut any_charging) = (false, false);
     let (mut wsum, mut wtot, mut psum) = (0u64, 0u64, 0u64);
     let mut all_weighted = true;
+    let mut known = false;
     for b in s.bats.iter().filter(|b| b.present) {
         n += 1;
+        known |= b.status != Status::Unknown;
         match b.status {
             Status::Charging => any_charging = true,
             Status::Discharging => any_discharging = true,
@@ -108,7 +117,8 @@ pub fn classify(s: &Sample) -> Option<Level> {
             _ => if b.status == Status::Discharging { return None; },
         }
     }
-    if n == 0 || any_charging || !any_discharging { return Some(Level::None); }
+    if n == 0 || !known { return None; }
+    if any_charging || !any_discharging { return Some(None); }
     // Every present battery that reported contributes; a discharging one that did not made the sample unusable above.
     let reported = s.bats.iter().filter(|b| b.present && matches!(b.capacity, Some(c) if c <= 100)).count() as u64;
     if reported == 0 { return None; }
@@ -118,7 +128,13 @@ pub fn classify(s: &Sample) -> Option<Level> {
         // or right after boot, is a read that has not happened yet.
         if s.uptime_ms < BOOT_IGNORE_MS || !all_weighted { return None; }
     }
-    Some(Level::from_pct(pct))
+    Some(Some(pct))
+}
+
+/// The level a sample says. `None` = not a usable reading (skip it).
+pub fn classify(s: &Sample) -> Option<Level> {
+    if s.ac_online { return Some(Level::None); }
+    drain(s).map(|d| d.map_or(Level::None, Level::from_pct))
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -139,18 +155,40 @@ pub struct Policy {
     armed_ms: Option<u64>,
     fired: bool,
     grace_ms: u64,
+    skips: u8,
+    act_run: u8,
+    last_ms: u64,
+    /// The highest charge seen draining since the charger came online.
+    ac_ref: Option<u32>,
 }
 
 impl Policy {
     pub const fn new(grace_ms: u64) -> Policy {
-        Policy { cand: Level::None, streak: 0, level: Level::None, armed_ms: None, fired: false, grace_ms }
+        Policy { cand: Level::None, streak: 0, level: Level::None, armed_ms: None, fired: false, grace_ms, skips: 0, act_run: 0, last_ms: 0, ac_ref: None }
     }
 
     /// Whether the grace period is running, and since when.
     pub fn armed_since(&self) -> Option<u64> { self.armed_ms }
 
+    /// `classify`, plus the charger that cannot keep up: online, yet the charge fell to the action level since it came.
+    fn raw(&mut self, s: &Sample) -> Option<Level> {
+        if !s.ac_online { self.ac_ref = None; return classify(s); }
+        let Some(Some(p)) = drain(s) else { self.ac_ref = None; return Some(Level::None) };
+        let top = self.ac_ref.map_or(p, |r| r.max(p));
+        self.ac_ref = Some(top);
+        Some(if p <= PCT_ACTION && p < top { Level::Action } else { Level::None })
+    }
+
     pub fn step(&mut self, now_ms: u64, s: &Sample) -> Event {
-        if let Some(raw) = classify(s) {
+        if now_ms.saturating_sub(self.last_ms) > GAP_MS { self.streak = 0; self.act_run = 0; }
+        self.last_ms = now_ms;
+        let raw = self.raw(s);
+        self.act_run = if raw == Some(Level::Action) { self.act_run.saturating_add(1) } else { 0 };
+        if raw.is_some() { self.skips = 0; } else {
+            self.skips = self.skips.saturating_add(1);
+            if self.skips >= SKIP_CLEAR { self.level = Level::None; self.cand = Level::None; self.streak = 0; }
+        }
+        if let Some(raw) = raw {
             if raw <= self.level {
                 self.level = raw;
                 self.cand = raw;
@@ -163,7 +201,7 @@ impl Policy {
         if self.level == Level::Action {
             match self.armed_ms {
                 None if !self.fired => { self.armed_ms = Some(now_ms); return Event::Armed; }
-                Some(t) if now_ms.saturating_sub(t) >= self.grace_ms && !self.fired => {
+                Some(t) if now_ms.saturating_sub(t) >= self.grace_ms && self.act_run >= FIRE_FRESH && !self.fired => {
                     self.fired = true;
                     return Event::Fire;
                 }
@@ -284,8 +322,8 @@ mod tests {
     #[test]
     fn absent_and_several_batteries() {
         let absent = Bat { present: false, status: Status::Unknown, capacity: None, full: 0 };
-        assert_eq!(classify(&smp(&[absent], false, UP)), Some(Level::None));
-        assert_eq!(classify(&smp(&[], false, UP)), Some(Level::None));
+        assert_eq!(classify(&smp(&[absent], false, UP)), None);
+        assert_eq!(classify(&smp(&[], false, UP)), None);
         // absent one beside a low discharging one
         assert_eq!(classify(&smp(&[absent, bat(Status::Discharging, 1)], false, UP)), Some(Level::Action));
         // two batteries: one empty, one fine: combined by weight, not the minimum
@@ -309,6 +347,54 @@ mod tests {
         // charge climbing back while still discharging (a calibration glitch): better level counts at once
         assert_eq!(p.step(4_000, &smp(&[bat(Status::Discharging, 30)], false, UP)), Event::Cancelled);
         assert_eq!(p.level, Level::None);
+    }
+
+    #[test]
+    fn unreadable_battery_never_fires_and_is_forgotten() {
+        let low = [bat(Status::Discharging, 1)];
+        let unk = [bat(Status::Unknown, 1)];
+        let mut p = Policy::new(GRACE_MS);
+        for t in [0, 2_000] { p.step(t, &smp(&low, false, UP)); }
+        // one or two failed reads do not cancel the grace period
+        assert_eq!(p.step(4_000, &smp(&unk, false, UP)), Event::None);
+        assert_eq!(p.step(6_000, &smp(&[], false, UP)), Event::None);
+        assert!(p.armed_since().is_some());
+        // the EC stays silent: forgotten, no power-off
+        let ev: std::vec::Vec<_> = (4..60).map(|i| p.step(i * 2_000, &smp(&unk, false, UP))).filter(|e| *e != Event::None).collect();
+        assert_eq!(ev, [Event::Cancelled]);
+        assert_eq!(p.level, Level::None);
+    }
+
+    #[test]
+    fn sleep_or_stall_needs_fresh_readings() {
+        let low = [bat(Status::Discharging, 1)];
+        let mut p = Policy::new(GRACE_MS);
+        for t in [0, 2_000, 4_000] { p.step(t, &smp(&low, false, UP)); }
+        // 8 h later: the grace has run out, but the first reading alone must not fire
+        let t0 = 28_800_000;
+        assert_eq!(p.step(t0, &smp(&low, false, UP)), Event::None);
+        assert_eq!(p.step(t0 + 2_000, &smp(&low, true, UP)), Event::Cancelled);
+        // still on battery: fires after FIRE_FRESH readings
+        let mut p = Policy::new(GRACE_MS);
+        for t in [0, 2_000, 4_000] { p.step(t, &smp(&low, false, UP)); }
+        let n = (0..20).position(|i| p.step(t0 + i * 2_000, &smp(&low, false, UP)) == Event::Fire);
+        assert_eq!(n, Some(FIRE_FRESH as usize - 1));
+    }
+
+    #[test]
+    fn charger_too_weak() {
+        // plugged in at 1 % and the status text lags: never
+        let mut p = Policy::new(GRACE_MS);
+        for i in 0..100 { assert_eq!(p.step(i * 2_000, &smp(&[bat(Status::Discharging, 1)], true, UP)), Event::None); }
+        // online, but the battery drains from 4 % to 2 % on it: power off
+        let mut p = Policy::new(GRACE_MS);
+        let mut ev = std::vec::Vec::new();
+        for i in 0..100u64 {
+            let pct = if i < 10 { 4 } else if i < 20 { 3 } else { 2 };
+            let e = p.step(i * 2_000, &smp(&[bat(Status::Discharging, pct)], true, UP));
+            if e != Event::None { ev.push(e); }
+        }
+        assert_eq!(ev, [Event::Armed, Event::Fire]);
     }
 
     #[test]
