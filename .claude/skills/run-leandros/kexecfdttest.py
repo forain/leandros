@@ -84,6 +84,9 @@ def last_pt_load(path):
     return best  # (file offset of p_memsz, paddr, memsz)
 
 
+INITRD_PHYS = 0x48000000
+
+
 def reserved_ram_ranges(floor):
     """Ranges the kernel prints "reserved" in [MEMMAP] (this boot, last map in the
     serial log), inside RAM and above `floor`, ascending."""
@@ -162,8 +165,10 @@ def main():
     # RAM range of THIS boot's map above the image, nearest first, until the kernel
     # refuses one; if every one is accepted there is no firmware memory to aim at.
     off, paddr, memsz0 = last_pt_load(os.path.join(REPO, "target/final-aarch64/kernel-direct"))
-    cands = reserved_ram_ranges(paddr + memsz0)
-    print("  reserved RAM ranges above the image:", ", ".join(f"{a:#x}+{b - a:#x}" for a, b in cands) or "none", flush=True)
+    # kexec stages the initrd at the fixed INITRD_PHYS (kernel/src/kexec/mod.rs); an image
+    # reaching it is EINVAL before the RAM check, so only ranges below it can be aimed at.
+    cands = [(a, min(b, INITRD_PHYS)) for a, b in reserved_ram_ranges(paddr + memsz0) if a < INITRD_PHYS]
+    print("  reserved RAM ranges above the image and below the initrd:", ", ".join(f"{a:#x}+{b - a:#x}" for a, b in cands) or "none", flush=True)
     refused = False
     tried = []
     for a, b in cands[:8]:
@@ -182,7 +187,7 @@ def main():
     if not refused:
         if len(tried) == len(cands):
             print("  SKIP image over firmware memory is refused: not runnable here, this boot's map has no "
-                  "firmware-reserved RAM above the image (reserved ranges all loadable: " + (", ".join(tried) or "none") + ")", flush=True)
+                  "firmware-reserved RAM below the initrd address (the reserved ranges there are all loadable bootloader-reclaimable/kernel memory: " + (", ".join(tried) or "none") + ")", flush=True)
         else:
             check("image over firmware memory is refused", False, "accepted: " + ", ".join(tried))
     b_ok, b_out, b_bad, b_bout = boundary_loads()
