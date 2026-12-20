@@ -6187,7 +6187,7 @@ fn handle_send(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
     if GSO_USED.load(Ordering::Relaxed) {
         let seg = fd_ofd(pid, fd).map_or(0, |o| sock_opts(o).gso) as usize;
         if seg != 0 && len > seg && inet_dgram(pid, fd) {
-            if len > UDP_MAX_PAYLOAD { return err_reply(-90); } // EMSGSIZE
+            if len > udp_dgram_limit(pid, fd, addr_ptr, addrlen) { return err_reply(-90); } // EMSGSIZE
             let mut data = alloc::vec![0u8; len];
             if !ucopy_in(&mut data, buf_ptr) { return err_reply(-14); }
             return udp_send_gso(pid, fd, addr_ptr, addrlen, data, seg);
@@ -6536,7 +6536,8 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     if err != 0 { return err_reply(-(err as i32)); }
                     // A datagram the send buffer can never hold: EMSGSIZE, not
                     // an EAGAIN that never clears (a blocking sender hung).
-                    if data.len() > cap || data.len() > udp_max_payload(sock_domain) { return err_reply(-90); }
+                    let lim = if matches!(endpoint.addr, smoltcp::wire::IpAddress::Ipv4(_)) { UDP_MAX_PAYLOAD } else { udp_max_payload(sock_domain) };
+                    if data.len() > cap || data.len() > lim { return err_reply(-90); }
                     let mcast = endpoint.addr.is_multicast();
                     let mut meta = smoltcp::socket::udp::UdpMetadata::from(endpoint);
                     meta.hop_limit = if mcast { Some(opts.mc_ttl) }
@@ -7658,13 +7659,14 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
         let name_len = if syn.is_some() { 0 } else { match sched::uaccess::read_user::<u32>(msghdr_ptr + 8) {
             Some(v) => v as usize, None => return err_reply(-14),
         } };
+        let udp_lim = udp_dgram_limit(pid, fd, name_ptr, name_len);
         let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         for i in 0..iovcnt.min(UIO_MAXIOV) {
             let iov  = iov_ptr + i * 16;
             let base = rd_or_efault!(iov);
             let len  = rd_or_efault!(iov + 8);
             if len > 0 && !sched::uaccess::user_range_ok(base, len) { return err_reply(-14); } // EFAULT: kernel iov_base
-            if data.len() + len > UDP_MAX_PAYLOAD { return err_reply(-90); } // EMSGSIZE
+            if data.len() + len > udp_lim { return err_reply(-90); } // EMSGSIZE
             let at = data.len();
             data.resize(at + len, 0);
             if len > 0 && !ucopy_in(&mut data[at..], base) { return err_reply(-14); }
@@ -7865,6 +7867,26 @@ const UDP_MAX_PAYLOAD: usize = 65507;
 /// Largest UDP payload a socket of `domain` sends (Linux EMSGSIZE above it):
 /// 65535 - 20 - 8 over IPv4, 65535 - 8 (IPV6_MAXPLEN less the UDP header) over IPv6.
 fn udp_max_payload(domain: usize) -> usize { if domain == AF_INET6 { 65527 } else { UDP_MAX_PAYLOAD } }
+/// Datagram limit for a send on `fd` to the sockaddr at `addr_ptr` (0: the
+/// connected peer): IPv6 sockets get the IPv6 limit unless the destination
+/// is IPv4 or v4-mapped (Linux: the IPv4 limit applies).
+fn udp_dgram_limit(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize) -> usize {
+    let dom = {
+        let slot = match fd_to_slot(fd) { Some(s) => s, None => return UDP_MAX_PAYLOAD };
+        let tbls = SOCK_TABLES.read();
+        match tbls.iter().find(|t| t.in_use && t.pid == tk(pid)) {
+            Some(t) if slot < t.socks.len() && t.socks[slot].in_use => t.socks[slot].domain as usize,
+            _ => return UDP_MAX_PAYLOAD,
+        }
+    };
+    if dom != AF_INET6 { return UDP_MAX_PAYLOAD; }
+    if addr_ptr != 0 {
+        if let Ok(a) = sa::parse(addr_ptr, addrlen) {
+            if matches!(a.ip, smoltcp::wire::IpAddress::Ipv4(_)) { return UDP_MAX_PAYLOAD; }
+        }
+    }
+    udp_max_payload(dom)
+}
 /// Largest ICMP message, header included, a ping or raw ICMP socket sends:
 /// the IPv4 total length less its header, or IPV6_MAXPLEN.
 fn icmp_max_len(domain: usize) -> usize { if domain == AF_INET6 { 65535 } else { 65515 } }

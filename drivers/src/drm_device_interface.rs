@@ -10264,6 +10264,19 @@ impl DrmDeviceInterface {
     }
 
     /// Handle write operations (for framebuffer data)
+    /// Most bytes `handle_write` will copy: the target framebuffer's size
+    /// (0 when there is none), so the caller can bound its bounce buffer.
+    pub fn write_cap(&self) -> usize {
+        let device = get_drm_device();
+        let device_lock = device.lock();
+        let fb_id = device_lock.planes.first().and_then(|p| p.fb_id)
+            .or_else(|| device_lock.framebuffers.keys().next().copied());
+        match fb_id.and_then(|id| device_lock.get_framebuffer(id).map(|fb| fb.size() as usize)) {
+            Some(n) => n,
+            None => 0,
+        }
+    }
+
     pub fn handle_write(&mut self, buffer: &[u8]) -> Result<usize, DriverError> {
         let device = get_drm_device();
         let mut device_lock = device.lock();

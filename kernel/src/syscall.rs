@@ -8377,15 +8377,56 @@ fn console_emit_chunk(bounce: &mut [u8; CONSOLE_BOUNCE], len: usize, last: bool)
     held
 }
 
+/// Linux `atomic_write_lock` of the console tty: one writer at a time for a
+/// whole write(2)/writev(2), so a write longer than one bounce chunk cannot be
+/// interleaved with another writer's. A SLEEPING lock (a flag plus a keyed
+/// park, never a spinlock: the holder touches user memory and may fault);
+/// kernel printk/panic output does not take it (they use `CONSOLE_OUT_LOCK`
+/// per chunk), so they never wait on a user writer.
+static CONSOLE_WRITE_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+const CONSOLE_WLOCK_KEY: u64 = sched::poll_key(sched::poll_class::CONSOLE, 1);
+
+struct ConsoleWriteGuard;
+impl Drop for ConsoleWriteGuard {
+    fn drop(&mut self) {
+        CONSOLE_WRITE_LOCK.store(false, core::sync::atomic::Ordering::Release);
+        sched::wake_poll_key(CONSOLE_WLOCK_KEY);
+    }
+}
+
+/// Take the console write lock. `Err(errno)`: EAGAIN for an O_NONBLOCK writer
+/// that would have to wait, ERESTARTSYS when a signal arrives while waiting.
+fn console_write_lock(nonblock: bool) -> Result<ConsoleWriteGuard, isize> {
+    use core::sync::atomic::Ordering;
+    loop {
+        if CONSOLE_WRITE_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return Ok(ConsoleWriteGuard);
+        }
+        if nonblock { return Err(-11); }
+        if interrupted() { return Err(ERESTARTSYS); }
+        // Keyed park with a short backstop deadline, as the console read does.
+        sched::block_on_poll_prepare_tag(monotonic_ns() + 10_000_000,
+            &sched::PollTag::keyed(&[CONSOLE_WLOCK_KEY], 0));
+        if !CONSOLE_WRITE_LOCK.load(Ordering::Acquire) || interrupted() {
+            sched::block_on_poll_cancel();
+        } else {
+            sched::block_on_poll_commit();
+        }
+    }
+}
+
 /// write(2) to the console: copy the user buffer through a fixed bounce
 /// buffer, one chunk at a time. A fault after some bytes returns the short
 /// count (EFAULT only when nothing was written).
 #[inline(never)]
-fn console_write_from_user(buf_ptr: usize, count: usize) -> isize {
+fn console_write_from_user(buf_ptr: usize, count: usize, nonblock: bool) -> isize {
+    let _wl = match console_write_lock(nonblock) { Ok(g) => g, Err(e) => return e };
     let mut bounce = [0u8; CONSOLE_BOUNCE];
     let mut held = 0usize;
     let mut done = 0usize;
     while done < count {
+        // A signal ends a long write with the partial count (Linux do_tty_write).
+        if done > 0 && interrupted() { break; }
         let n = (count - done).min(CONSOLE_BOUNCE - held);
         let ok = with_current_address_space(|as_| {
             as_.read_user_buf(buf_ptr + done, &mut bounce[held..held + n])
@@ -8405,7 +8446,8 @@ fn console_write_from_user(buf_ptr: usize, count: usize) -> isize {
 /// writev(2) to the console, gathered through a fixed bounce buffer (kept
 /// out of `sys_writev`'s frame, which every writev pays for).
 #[inline(never)]
-fn console_writev_from_user(iov_ptr: usize, iovcnt: usize) -> isize {
+fn console_writev_from_user(iov_ptr: usize, iovcnt: usize, nonblock: bool) -> isize {
+    let _wl = match console_write_lock(nonblock) { Ok(g) => g, Err(e) => return e };
     let mut total = 0usize;
     let mut bounce = [0u8; CONSOLE_BOUNCE];
     let mut held = 0usize;
@@ -8433,7 +8475,10 @@ fn console_writev_from_user(iov_ptr: usize, iovcnt: usize) -> isize {
             total += n;
             pos += n;
             held += n;
-            if held == CONSOLE_BOUNCE { held = console_emit_chunk(&mut bounce, held, false); }
+            if held == CONSOLE_BOUNCE {
+                held = console_emit_chunk(&mut bounce, held, false);
+                if interrupted() { break 'iov; }
+            }
         }
     }
     if held > 0 { console_emit_chunk(&mut bounce, held, true); }
@@ -8467,7 +8512,7 @@ fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, append_held: bool) ->
             if jc != 0 { return jc; }
 
             trace_fd_route(fd, "console");
-            console_write_from_user(buf_ptr, count)
+            console_write_from_user(buf_ptr, count, stdio_nonblocking(pid) || vfs::fd_nonblock(pid, fd))
         }
 
         // write(2) on a socket ≡ send(fd, buf, len, 0). Without this route
@@ -8794,7 +8839,7 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
         // The gather buffer holds at most CONSOLE_BOUNCE bytes: it is flushed
         // each time it fills, so its size never follows the user's lengths.
         // The total is clamped to MAX_RW_COUNT like write(2).
-        return console_writev_from_user(iov_ptr, iovcnt);
+        return console_writev_from_user(iov_ptr, iovcnt, stdio_nonblocking(pid) || vfs::fd_nonblock(pid, fd));
     }
     // A writev is ONE write operation. Record-oriented targets must see the
     // gathered iovecs as a single record (a tap frame, a datagram, a message):
