@@ -897,58 +897,55 @@ impl AddressSpace {
         buddy_free(phys, pages_to_order((size + PAGE_SIZE - 1) / PAGE_SIZE));
     }
 
-    /// Frames for an eager file-copy mapping of `size` bytes, as one entry per
+    /// Frames for an eager file-copy mapping of `size` bytes, as one slot per
     /// page (not contiguous as a whole: runs of adjacent frames come from
     /// opportunistic larger blocks, taken quietly, and the rest from single
     /// pages), so a fragmented machine with plenty of free memory still
-    /// serves it. All or nothing: on failure everything taken is returned.
+    /// serves it. The table itself is a `PageVec` (one-page chunks), for the
+    /// same reason. All or nothing: on failure everything taken is returned.
     /// Contents are not zeroed. Publish with [`map_prefilled_pages`](Self::map_prefilled_pages)
     /// or release with [`free_prefill_pages`](Self::free_prefill_pages).
-    pub fn alloc_prefill_pages(size: usize) -> Option<Vec<usize>> {
+    pub fn alloc_prefill_pages(size: usize) -> Option<crate::pagevec::PageVec> {
         if size == 0 { return None; }
         let pages = size.div_ceil(PAGE_SIZE);
-        let mut out: Vec<usize> = Vec::new();
-        if out.try_reserve_exact(pages).is_err() { return None; }
+        let mut out = crate::pagevec::PageVec::new();
+        if !out.try_prepare(0, pages) { return None; }
         // Highest order still worth trying; lowered when an attempt fails so a
         // fragmented heap is probed once per order, not once per block.
         let mut cap = 18usize;
-        while out.len() < pages {
-            let rem = pages - out.len();
+        let mut have = 0usize;
+        while have < pages {
+            let rem = pages - have;
             let mut order = ((usize::BITS - 1 - rem.leading_zeros()) as usize).min(cap);
-            let mut got = false;
+            let mut got = None;
             while order > 0 {
                 if !crate::buddy::below_reserve(1usize << order) {
-                    if let Some(blk) = crate::buddy::try_alloc_nodrain(order) {
-                        for k in 0..(1usize << order) { out.push(blk + k * PAGE_SIZE); }
-                        got = true;
-                        break;
-                    }
+                    got = crate::buddy::try_alloc_nodrain(order);
+                    if got.is_some() { break; }
                 }
                 order -= 1;
                 cap = order;
             }
-            if !got {
-                match buddy_alloc_user(0) {
-                    Some(p) => out.push(p),
-                    None => { Self::free_prefill_pages(&out); return None; }
-                }
+            match got.or_else(|| buddy_alloc_user(0)) {
+                Some(p) => { out.set_run(have, p, 1usize << order); have += 1usize << order; }
+                None => { Self::free_prefill_pages(&out); return None; }
             }
         }
         Some(out)
     }
 
     /// Return frames from [`alloc_prefill_pages`](Self::alloc_prefill_pages) that were not mapped.
-    pub fn free_prefill_pages(pages: &[usize]) {
-        for &p in pages { buddy_free(p, 0); }
+    pub fn free_prefill_pages(pages: &crate::pagevec::PageVec) {
+        for (_, p) in pages.present() { buddy_free(p, 0); }
     }
 
     /// Install a private file-copy VMA over `pages` (from
     /// [`alloc_prefill_pages`](Self::alloc_prefill_pages) for the same `size`,
     /// already filled): a populated lazy anonymous-private region, so fork,
     /// munmap, mprotect and exit treat it like any anonymous memory. On
-    /// success the frames belong to the VMA; on failure they stay with the
-    /// caller.
-    pub fn map_prefilled_pages(&mut self, virt: usize, size: usize, flags: PageFlags, pages: &[usize]) -> bool {
+    /// success the frames belong to the VMA and `pages` is left empty; on
+    /// failure they stay with the caller.
+    pub fn map_prefilled_pages(&mut self, virt: usize, size: usize, flags: PageFlags, pages: &mut crate::pagevec::PageVec) -> bool {
         if size == 0 { return note_fail(FAIL_ZERO_SIZE); }
         let n = size.div_ceil(PAGE_SIZE);
         if pages.len() != n { return note_fail(FAIL_ZERO_SIZE); }
@@ -964,15 +961,15 @@ impl AddressSpace {
         for r in self.regions.iter().filter_map(|r| r.as_ref()) {
             if virt < r.end && end > r.start { return note_fail(FAIL_VMA_OVERLAP); }
         }
-        let mut lazy_tab = crate::pagevec::PageVec::new();
-        if !lazy_tab.try_prepare(0, n) { return note_fail(FAIL_NO_HEAP); }
-        for i in 0..n { lazy_tab[i] = pages[i]; }
         for i in 0..n {
             let ok = unsafe { map_page(self.page_table_root, virt + i * PAGE_SIZE, pages[i], flags) };
             if !ok {
                 for j in 0..i {
                     unsafe { unmap_page(self.page_table_root, virt + j * PAGE_SIZE); }
                 }
+                // The caller frees the frames next: a sibling thread that touched
+                // the range meanwhile must not keep a translation to them.
+                tlb_flush_range(self.page_table_root, virt, i);
                 return note_fail(FAIL_PTE_INSTALL);
             }
         }
@@ -982,7 +979,7 @@ impl AddressSpace {
             phys: 0,
             flags,
             lazy: true,
-            lazy_pages: lazy_tab,
+            lazy_pages: core::mem::replace(pages, crate::pagevec::PageVec::new()),
             lazy_count: n,
             prot:      PROT_READ | PROT_WRITE,
             map_flags: MAP_PRIVATE | MAP_FILE_COPY,
@@ -2673,6 +2670,10 @@ impl AddressSpace {
             // mappings (tmpfs/memfd frames, page-cache frames) have no way to
             // refault the frame they map, so they keep it.
             if (shared && region.shm.is_none()) || region.file_cap == usize::MAX { continue; }
+            // An eager copy of file data has no backing to refault from: dropping
+            // it would read back as zeros where Linux reads the file again. Keep
+            // the copy (exact for unwritten pages; a private store stays visible).
+            if region.map_flags & MAP_FILE_COPY != 0 { continue; }
             if region.lazy {
                 let first = (lo - region.start) / PAGE_SIZE;
                 let last  = ((hi - region.start) / PAGE_SIZE).min(region.lazy_pages.len());
@@ -3659,7 +3660,7 @@ impl AddressSpace {
         // overlay, a munmapped tail, the first call after execve) start a fresh read-write VMA there.
         let heap_start = self.heap_start;
         let tail = self.regions.iter().position(|r| r.as_ref().map(|r| r.end == old_brk && r.start >= heap_start
-            && r.lazy && r.map_flags & MAP_SHARED == 0 && r.shm.is_none() && r.file_cap == 0
+            && r.lazy && r.map_flags & (MAP_SHARED | MAP_FILE_COPY) == 0 && r.shm.is_none() && r.file_cap == 0
             && r.prot == PROT_READ | PROT_WRITE).unwrap_or(false));
         match tail {
             Some(i) => self.regions[i].as_mut().unwrap().end = new_end,

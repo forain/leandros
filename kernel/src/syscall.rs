@@ -3798,7 +3798,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     let tm = monotonic_ns();
     // Per-page frames (opportunistic larger runs): a fragmented machine with free
     // memory must not fail a 64 MiB map for want of one contiguous block.
-    let pages = match mm::vmm::AddressSpace::alloc_prefill_pages(len) {
+    let mut pages = match mm::vmm::AddressSpace::alloc_prefill_pages(len) {
         Some(p) => p,
         None    => return enomem_map_site("mmap/file-backed"),
     };
@@ -3824,11 +3824,19 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // with no timer tick on that CPU -- the `[WDOG] ... cosmic-comp ... last
     // syscall 9` report. Nothing is held between chunks, so the window may
     // also reschedule; the CPU is simply no longer deaf for all of it.
+    let mut kill_at: usize = 4 << 20;
     while filled < len {
-        // Largest physically contiguous run of frames starting at `filled`.
+        // SIGKILL: do not finish a copy of up to 256 MiB for a dying process.
+        if filled >= kill_at {
+            if sched::signal::fatal_signal_pending() { n = -4; break; } // EINTR, never seen by user space
+            kill_at = filled + (4 << 20);
+        }
+        // Physically contiguous run of frames starting at `filled`, scanned no
+        // further than one read can use (a 4 KiB-per-reply file would otherwise
+        // rescan the whole run for every page).
         let pi = filled / mm::buddy::PAGE_SIZE;
         let mut run = 1usize;
-        while pi + run < pages.len() && pages[pi + run] == pages[pi + run - 1] + mm::buddy::PAGE_SIZE { run += 1; }
+        while run <= MMAP_READ_CHUNK / mm::buddy::PAGE_SIZE && pi + run < pages.len() && pages[pi + run] == pages[pi + run - 1] + mm::buddy::PAGE_SIZE { run += 1; }
         let in_page = filled % mm::buddy::PAGE_SIZE;
         let want = (len - filled).min(MMAP_READ_CHUNK).min(run * mm::buddy::PAGE_SIZE - in_page);
         let dst = mm::phys_to_virt(pages[pi]) as usize + in_page;
@@ -3863,6 +3871,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
             let in_page = at % mm::buddy::PAGE_SIZE;
             unsafe { (mm::phys_to_virt(pages[pi]) as *mut u8).add(in_page).write_bytes(0, mm::buddy::PAGE_SIZE - in_page); }
             at = (pi + 1) * mm::buddy::PAGE_SIZE;
+            if pi % 256 == 255 { irq_window(); }
         }
     }
 
@@ -3871,7 +3880,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     #[cfg(target_arch = "aarch64")]
     if page_flags.contains(PageFlags::EXECUTE) {
         unsafe {
-            for &pg in pages.iter() {
+            for (_, pg) in pages.present() {
                 let base = mm::phys_to_virt(pg) as usize;
                 let mut line = base;
                 while line < base + mm::buddy::PAGE_SIZE {
@@ -3898,7 +3907,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         } else {
             mmap_place(as_, virt, len, place)?
         };
-        if !as_.map_prefilled_pages(at, len, page_flags, &pages) { return None; }
+        if !as_.map_prefilled_pages(at, len, page_flags, &mut pages) { return None; }
         as_.set_prot(at, prot as u32);
         as_.mark_file_copy(at);
         Some(at)

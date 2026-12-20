@@ -4330,6 +4330,9 @@ unsafe fn test_private_tmpfs_fragmented() -> bool {
         wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
         if st != 0 { say(b"  child failed\0"); ok = false; }
         for &o in &offs { if core::ptr::read_volatile(p.add(o)) != 0xA5 { say(b"  child store leaked to parent\0"); ok = false; } }
+        // MADV_DONTNEED on unwritten pages: the file's bytes again (Linux re-reads them), never zeros.
+        if madvise_raw(p, size, MADV_DONTNEED) != 0 { say(b"  madvise failed\0"); ok = false; }
+        for &o in &offs { if core::ptr::read_volatile(p.add(o)) != 0xA5 { say(b"  file data lost after DONTNEED\0"); ok = false; } }
         // Parent's own copy-on-write store: seen by the map, never by the file.
         for &o in &offs { core::ptr::write_volatile(p.add(o), 0x5A); }
         core::ptr::write_volatile(p.add(PAGE), 0x5A);
