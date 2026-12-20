@@ -550,6 +550,11 @@ impl<D: LogDev> XLog<D> {
     pub fn state(&self) -> Arc<LogState> {
         self.sh.clone()
     }
+    /// (reserved log blocks, AG locks held, held items): all zero when no transaction is open.
+    pub fn leak_stats(&mut self) -> (u64, usize, usize) {
+        self.reclaim();
+        (self.reserved_bb, self.ag_locks.len(), self.held.len())
+    }
     /// Cached buffers + inodes (tests, statistics).
     pub fn cache_len(&self) -> usize {
         self.bufs.len() + self.inodes.len()
