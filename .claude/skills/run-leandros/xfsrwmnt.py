@@ -23,6 +23,8 @@ import hashlib, os, re, shutil, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 sys.path.insert(0, HERE)
+import linuxtool  # noqa: E402
+linuxtool.install_infra_hook()
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 FEAT = "crc=1,finobt=1,rmapbt=1,reflink=1,bigtime=1,inobtcount=1,metadir=0"
 CHECKS = []
@@ -74,47 +76,48 @@ def same(a, b):
 
 
 def run(cmd, **kw):
+    """A host command (cmp, stat, ...) or, for the Linux file system tools, linuxtool (native or a Linux VM; rc/stdout/stderr
+    exact; a tool or VM failure raises InfraError, exit 3). Image files named in the argv are attached to the VM."""
+    if cmd[0] in LINUX_TOOLS:
+        imgs = [a for a in cmd[1:] if a.endswith((".img", ".loop")) and os.path.isfile(a)]
+        return linuxtool.run(cmd, imgs, writable=cmd[0] in WRITERS, env=kw.get("env"), files=kw.get("files"))
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+LINUX_TOOLS = {"mkfs.xfs", "xfs_db", "xfs_repair", "xfs_logprint"}
+WRITERS = {"mkfs.xfs"}
 
 
 def mkimg(path, label, parent=0, size="512M"):
     """A populated volume (files f1 f2, directory d with f3, symlink sl)."""
-    pop = os.path.join(os.path.dirname(path), "pop")
-    os.makedirs(pop + "/d", exist_ok=True)
-    for n, t in (("f1", "one"), ("f2", "two"), ("d/f3", "three")):
-        with open(f"{pop}/{n}", "w") as f:
-            f.write(t + "\n")
-    proto = os.path.join(os.path.dirname(path), "pop.proto")
-    with open(proto, "w") as f:
-        f.write(f"/dev/null\n0 0\nd--755 0 0\n f1 ---644 0 0 {pop}/f1\n f2 ---644 0 0 {pop}/f2\n d d--755 0 0\n  f3 ---644 0 0 {pop}/d/f3\n  $\n sl l--777 0 0 f1\n$\n")
+    files = {"pop/f1": b"one\n", "pop/f2": b"two\n", "pop/d/f3": b"three\n"}
+    proto = ("/dev/null\n0 0\nd--755 0 0\n f1 ---644 0 0 {LT_DIR}/pop/f1\n f2 ---644 0 0 {LT_DIR}/pop/f2\n d d--755 0 0\n"
+             "  f3 ---644 0 0 {LT_DIR}/pop/d/f3\n  $\n sl l--777 0 0 f1\n$\n")
+    files["proto"] = proto.encode()
     if os.path.exists(path):
         os.unlink(path)
     with open(path, "wb") as f:
         f.truncate(int(size[:-1]) << 20)
     r = run(["mkfs.xfs", "-q", "-f", "-L", label, "-m", FEAT, "-i", "sparse=1,nrext64=1,exchange=1", "-n", f"parent={parent},ftype=1",
-             "-d", "agcount=4", "-p", proto, path])
+             "-d", "agcount=4", "-p", "{LT_DIR}/proto", path], files=files)
     assert r.returncode == 0, r.stderr
     u = run(["xfs_db", "-r", "-c", "uuid", path]).stdout.split("=")[-1].strip()
     return u
 
 
 def linux_attrs(img, tmp):
-    """Linux (loop mount of the image FILE, made above) gives `acl` an ACL and `cap` a file capability, both in attribute forks
-    too big for the inode (leaf blocks), and `imm` the immutable flag. False on failure."""
+    """Linux (a real Linux mount of the image FILE, made above) gives `acl` an ACL and `cap` a file capability, both in attribute
+    forks too big for the inode (leaf blocks), and `imm` the immutable flag. False on failure."""
     img = os.path.realpath(img)
     assert os.path.isfile(img) and not img.startswith("/dev/") and img.startswith(os.path.realpath(tmp) + os.sep), img
-    mnt = os.path.join(tmp, "amnt")
-    os.makedirs(mnt, exist_ok=True)
-    s = ("set -e; m=$1; big=$(head -c 900 /dev/zero | tr '\\0' x); for f in acl cap imm; do echo $f > $m/$f; chmod 644 $m/$f; done; "
+    m = "/mnt/t"
+    s = (f"set -e; m={m}; big=$(head -c 900 /dev/zero | tr '\\0' x); for f in acl cap imm; do echo $f > $m/$f; chmod 644 $m/$f; done; "
          "for f in acl cap; do setfattr -n user.big -v $big $m/$f; done; "
          "setfacl -m u:1000:rw,g:1000:rw $m/acl; setfattr -n security.capability -v 0x0100000200200000000000000000000000000000 $m/cap; chattr +i $m/imm")
-    if run(["sudo", "-n", "mount", "-t", "xfs", "-o", "loop,nouuid", img, mnt]).returncode != 0:
-        return False
-    r = run(["sudo", "-n", "bash", "-c", s, "x", mnt])
-    u = run(["sudo", "-n", "umount", mnt])
-    if r.returncode or u.returncode:
-        print("linux_attrs:", r.stderr, u.stderr)
-    return r.returncode == 0 and u.returncode == 0
+    r = linuxtool.mount_run(img, "xfs", s, writable=True, options="nouuid")
+    if r.returncode:
+        print("linux_attrs:", r.stdout, r.stderr, r.kernel_log[-600:])
+    return r.returncode == 0
 
 
 FINDL = 'findl() { for x in /dev/vd?; do [ "$(dd if=$x bs=1 skip=108 count=3 2>/dev/null)" = "$1" ] && echo $x && return; done; }; '
@@ -250,9 +253,8 @@ def main():
         def inode_of(img, path):
             r = run(["xfs_db", "-r", "-c", f"path {path}", "-c", "p core.mode core.uid core.gid core.mtime.sec", img])
             return r.stdout
-        env = dict(os.environ, TZ="UTC")
+        env = {"TZ": "UTC"}
         t1 = run(["xfs_db", "-r", "-c", "path /f1", "-c", "p core.mode core.uid core.gid", imgs["a"]], env=env).stdout
-        t2 = run(["xfs_db", "-r", "-c", "path /f2", "-c", "p core.mtime.sec"], env=env, input=None) if False else None
         t2 = run(["xfs_db", "-r", "-c", "path /f2", "-c", "p core.mtime.sec", imgs["a"]], env=env).stdout
         check("A: xfs_db reads mode 0100600, uid 1234, gid 2345 and the mtime on disk", "0100600" in t1 and "uid = 1234" in t1 and "gid = 2345" in t1 and "2001" in t2, t1 + t2)
         linux = loop_read(imgs["a"], tmp, ["f1", "f2"])
@@ -297,25 +299,20 @@ def main():
 
 
 def loop_read(img, tmp, names, repair=False):
-    """Mount a COPY of an image FILE on a loop device (the kernel replays its log), print `mode uid gid mtime name` of `names`. None on failure."""
+    """Mount a COPY of an image FILE with a real Linux mount (the kernel replays its log), print `mode uid gid mtime name` of `names`. None on failure."""
     img = os.path.realpath(img)
     assert os.path.isfile(img) and not img.startswith("/dev/") and os.path.realpath(img).startswith(os.path.realpath(tmp) + os.sep), img
     cp = img + ".loop"
     subprocess.run(["cp", "--sparse=always", img, cp], check=True)
-    mnt = os.path.join(tmp, "lmnt")
-    os.makedirs(mnt, exist_ok=True)
-    r = run(["sudo", "-n", "mount", "-o", "loop,nouuid,noatime", cp, mnt])
-    if r.returncode != 0:
-        print("loop mount failed:", r.stderr)
-        os.unlink(cp)
-        return None
     try:
-        out = run(["stat", "-c", "%a %u %g %Y %n"] + [os.path.join(mnt, n) for n in names]).stdout
-    finally:
-        for _ in range(6):
-            if run(["sudo", "-n", "umount", mnt]).returncode == 0:
-                break
+        sc = "stat -c '%a %u %g %Y %n' " + " ".join(f"/mnt/t/{n}" for n in names)
+        r = linuxtool.mount_run(cp, "xfs", sc, writable=True, options="nouuid,noatime")
+        if "LT_MOUNT_OK" not in r.stdout or "LT_UMOUNT_OK" not in r.stdout:
+            print("Linux mount failed:", r.stdout, r.stderr, r.kernel_log[-600:])
+            return (None, None) if repair else None
+        out = "".join(l + "\n" for l in r.stdout.splitlines() if not l.startswith("LT_")).replace("/mnt/t/", "")
         rp = run(["xfs_repair", "-n", cp]) if repair else None
+    finally:
         os.unlink(cp)
     return (out, rp) if repair else out
 

@@ -26,7 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LOCK = os.path.join(HERE, "linuxtool.lock.json")
 CACHE = os.environ.get("LINUXTOOL_CACHE") or os.path.expanduser("~/.cache/leandros/linuxtool")
 MIRROR = "https://dl-cdn.alpinelinux.org/alpine"
-ROOTS = ["busybox-static", "musl", "f2fs-tools", "xfsprogs", "xfsprogs-extra", "e2fsprogs", "e2fsprogs-extra"]
+ROOTS = ["busybox-static", "attr", "acl", "musl", "f2fs-tools", "xfsprogs", "xfsprogs-extra", "e2fsprogs", "e2fsprogs-extra"]
 SKIP_PKGS = {"busybox", "busybox-binsh", "alpine-baselayout", "alpine-baselayout-data", "alpine-keys", "apk-tools",
              "alpine-release", "scanelf", "ssl_client"}
 MODULES = ["virtio_pci", "virtio_blk", "f2fs", "xfs", "ext4", "loop"]
@@ -41,6 +41,7 @@ class Result:
     def __init__(self, rc, out, err, mode, kernel_log=""):
         self.rc, self.out, self.err, self.mode, self.kernel_log = rc, out, err, mode, kernel_log
         self.stdout, self.stderr = out.decode(errors="replace"), err.decode(errors="replace")
+        self.returncode = rc
 
     def __repr__(self):
         return f"Result(rc={self.rc}, mode={self.mode}, stdout={self.stdout[-200:]!r}, stderr={self.stderr[-200:]!r})"
@@ -501,9 +502,23 @@ class Session:
             s = s.replace(img, f"/dev/lt{n}")
         return s
 
-    def run(self, cmd, timeout=None):
-        """cmd: list (an argument that contains an attached image path is translated) or a shell string."""
-        script = shlex.join([self._sub(a) for a in cmd]) if isinstance(cmd, (list, tuple)) else self._sub(cmd)
+    def run(self, cmd, timeout=None, env=None, files=None):
+        """cmd: list (an argument that contains an attached image path is translated) or a shell string.
+        env: extra environment; files: {name: bytes} placed in a guest directory that "{LT_DIR}" stands for."""
+        if files:
+            pre = "mkdir -p /tmp/lt-files; " + "; ".join(
+                f"mkdir -p $(dirname /tmp/lt-files/{n}); echo {base64.b64encode(d.replace(b'{LT_DIR}', b'/tmp/lt-files')).decode()}"
+                f" | base64 -d > /tmp/lt-files/{n}" for n, d in files.items())
+            rc, out, err = self.sh(pre)
+            if rc:
+                raise InfraError("staging files in the VM failed: " + err.decode(errors="replace"))
+        if isinstance(cmd, (list, tuple)):
+            cmd = list(cmd)
+            if env:
+                cmd = ["env"] + [f"{k}={v}" for k, v in env.items()] + cmd
+            script = shlex.join([self._sub(a).replace("{LT_DIR}", "/tmp/lt-files") for a in cmd])
+        else:
+            script = self._sub(cmd).replace("{LT_DIR}", "/tmp/lt-files")
         rc, out, err = self.sh(script, timeout)
         tool = cmd[0] if isinstance(cmd, (list, tuple)) else ""
         if rc == 127 and tool and b"not found" in err:
@@ -565,21 +580,33 @@ def _announce_native(tool):
         print(f"linuxtool: {tool} native ({shutil.which(tool)}): {v}", flush=True)
 
 
-def run(cmd, images=(), writable=False, timeout=None):
-    """Run a tool (argv list) on image files. Native tool when installed, else the VM. Raises InfraError."""
+def run(cmd, images=(), writable=False, timeout=None, env=None, files=None):
+    """Run a tool (argv list) on image files. Native tool when installed, else the VM. Raises InfraError.
+    files {name: bytes} (e.g. a mkfs.xfs -p prototype) appear in a directory that "{LT_DIR}" stands for, in the argv
+    and inside the files; env: extra environment variables."""
     cmd = list(cmd)
     if _native(cmd):
         _announce_native(cmd[0])
+        d = tempfile.mkdtemp(prefix="lt-files-") if files else None
         try:
+            for n, data in (files or {}).items():
+                os.makedirs(os.path.dirname(os.path.join(d, n)), exist_ok=True)
+                with open(os.path.join(d, n), "wb") as f:
+                    f.write(data.replace(b"{LT_DIR}", d.encode()))
+            if d:
+                cmd = [a.replace("{LT_DIR}", d) for a in cmd]
             p = subprocess.run(cmd, capture_output=True, timeout=timeout or float(os.environ.get("LINUXTOOL_TIMEOUT", 600)),
-                               stdin=subprocess.DEVNULL)
+                               stdin=subprocess.DEVNULL, env=dict(os.environ, **env) if env else None)
         except subprocess.TimeoutExpired:
             raise InfraError(f"{cmd[0]} timed out")
         except OSError as e:
             raise InfraError(f"{cmd[0]}: {e}")
+        finally:
+            if d:
+                shutil.rmtree(d, ignore_errors=True)
         return Result(p.returncode, p.stdout, p.stderr, "native")
     with Session(images, writable, timeout) as s:
-        return s.run(cmd)
+        return s.run(cmd, env=env, files=files)
 
 
 def mount_run(image, fstype, script="true", writable=True, options="", timeout=None):

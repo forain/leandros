@@ -3,6 +3,21 @@
  "arch": {
   "x86_64": [
    {
+    "name": "acl-2.3.2-r1.apk",
+    "repo": "main",
+    "sha256": "7ffb6abeb49528a68d174df2e762b0789eb325a647526a768547c782980a244c"
+   },
+   {
+    "name": "acl-libs-2.3.2-r1.apk",
+    "repo": "main",
+    "sha256": "79fad7b687687b3e7f59af25ea11fbef1e6c68f03f76623bba531c5e841fd4e2"
+   },
+   {
+    "name": "attr-2.5.2-r2.apk",
+    "repo": "main",
+    "sha256": "d72d37d6b065a0d735656821a8072d9c4bc47ee53a3c26179a7ad36bee2dab90"
+   },
+   {
     "name": "busybox-static-1.38.0-r13.apk",
     "repo": "main",
     "sha256": "5822fd18865b838db1b7a803084e9c54c72055d6d471d2482ac2444315a6a41d"
@@ -41,6 +56,11 @@
     "name": "inih-62-r0.apk",
     "repo": "main",
     "sha256": "deeae257a09d86956684a8a5381d05856bd5088100b56b76691a853d9c4b45e0"
+   },
+   {
+    "name": "libattr-2.5.2-r2.apk",
+    "repo": "main",
+    "sha256": "67a721a274cf582aff55dd645a29b5cef092033ea680aeb7be63923ecf997f11"
    },
    {
     "name": "libblkid-2.42.4-r3.apk",
@@ -105,6 +125,21 @@
   ],
   "aarch64": [
    {
+    "name": "acl-2.3.2-r1.apk",
+    "repo": "main",
+    "sha256": "74318393e2f286d4c71b2fc789558df1b2542fad4d876f1b36ee908dea17dd87"
+   },
+   {
+    "name": "acl-libs-2.3.2-r1.apk",
+    "repo": "main",
+    "sha256": "24a7d00321180f542e686229d9ffcff723e275493bae0774a8ec65d37f69e179"
+   },
+   {
+    "name": "attr-2.5.2-r2.apk",
+    "repo": "main",
+    "sha256": "229b2cc3bc1de9626a130cec79d08faf977d678d3f0f79fbb9d958a580147a9e"
+   },
+   {
     "name": "busybox-static-1.38.0-r13.apk",
     "repo": "main",
     "sha256": "7b67f19e3bda637873475a1e7073c6f5e380ec34e12065865c58b9e308afdbcb"
@@ -143,6 +178,11 @@
     "name": "inih-62-r0.apk",
     "repo": "main",
     "sha256": "6d3e3c20d068c2c64f1be4e58c4f68aa7fe4ad10b509bbefa50a9f2ac4d35549"
+   },
+   {
+    "name": "libattr-2.5.2-r2.apk",
+    "repo": "main",
+    "sha256": "3b2e6fa7e898d3928c4e735ec6109d262f5fb054b4510ec969775363bc03d466"
    },
    {
     "name": "libblkid-2.42.4-r3.apk",
