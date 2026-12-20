@@ -73,9 +73,12 @@ const HANG_SECS: u64 = 40;
 /// each is a TODO.md "kfail" entry and leaves this list when its site is fixed.
 const KNOWN: &[&str] = &[
     "open:3", "open:4", "creat:4", "creat:5", "stat:3", "stat:4", "getdents:3", "getdents:4", "xattr:5", "xattr:6",
-    "epoll:1", "epoll:2", "epoll:3", "epoll:4", "unixmsg:3", "unixmsg:4", "udp:2", "udp:3", "tcpsock:2", "tcpsock:3", "pipe:1", "pipe:2", "pipe:3",
+    "epoll:3", "epoll:4", "unixmsg:3", "unixmsg:4", "udp:2", "udp:3", "tcpsock:2", "tcpsock:3", "pipe:2", "pipe:3",
     "mmap:4", "mmap:5", "memfd:2", "memfd:3", "rw:4", "rw:5", "proc:3", "proc:4", "exec:3", "exec:4",
 ];
+
+/// Known wrong errnos (not panics): the attempt runs, and exactly this rc (or an acceptable one, once fixed) passes.
+const KNOWN_RC: &[(&str, i64)] = &[("pipe:1", -23), ("epoll:1", -23), ("epoll:2", -28)];
 
 /// Highest `nth` swept per case by default: the sweeps found the first panics at these depths (the crash list stops
 /// there; deeper N is unexplored, and nearly every deeper allocation is infallible too). `kfail.max=` overrides.
@@ -241,6 +244,16 @@ fn acceptable(rc: i64, base: i64) -> bool {
     e == ENOMEM || e == ENOBUFS || e == EAGAIN || e == EMFILE || rc == base
 }
 
+/// Arm the knob. A refused write must not pass for an injection that fired (both read back `lastleft` 0).
+fn arm(kfd: i32, cmd: &[u8]) { if unsafe { write(kfd, cmd.as_ptr(), cmd.len()) } != cmd.len() as isize { unsafe { _exit(121) } } }
+
+/// Failures the kernel has injected since boot (the `fired_*` counters): the proof that an attempt injected anything.
+fn fired_total() -> Option<u64> {
+    let t = std::fs::read_to_string("/proc/sys/vm/kfail").ok()?;
+    let v: Vec<u64> = t.split_whitespace().map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    if v.len() == 9 { Some(v[4..].iter().sum()) } else { None }
+}
+
 /// Attempt body, in the forked child: arm `cmd`, run the action (or exec the leaf), disarm, report.
 fn attempt_child(act: Option<Action>, cmd: &[u8], wfd: i32, leaf: bool) -> ! {
     let kfd = unsafe { open(KNOB.as_ptr(), 2, 0) };
@@ -252,11 +265,11 @@ fn attempt_child(act: Option<Action>, cmd: &[u8], wfd: i32, leaf: bool) -> ! {
         let w = format!("{wfd}\0"); let k = format!("{kfd}\0");
         let argv = [a0.as_ptr(), a1.as_ptr(), w.as_ptr() as *const c_char, k.as_ptr() as *const c_char, std::ptr::null()];
         let envp = [std::ptr::null::<c_char>()];
-        unsafe { write(kfd, cmd.as_ptr(), cmd.len()); }
+        arm(kfd, cmd);
         let r = unsafe { execve(a0.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
         rc = rc_of(r as i64);
     } else {
-        unsafe { write(kfd, cmd.as_ptr(), cmd.len()); }
+        arm(kfd, cmd);
         rc = (act.unwrap())();
     }
     report(rc, wfd, kfd)
@@ -330,33 +343,41 @@ pub fn run(only_arg: Option<&str>) -> u32 {
     let only: Option<Vec<String>> = only_arg.map(|s| s.to_string()).or_else(|| cmdline_val("kfail.only")).map(|s| s.split(',').map(|x| x.to_string()).collect());
     let mut skip: Vec<String> = cmdline_val("kfail.skip").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default();
     if !noknown { skip.extend(KNOWN.iter().map(|s| s.to_string())); }
+    let mut skipped = 0u32; let mut ran = 0u32;
     let mut bad = 0u32; let mut attempts = 0u32; let mut errs = 0u32; let mut fired = 0u32;
     let mut cases: Vec<(&str, Option<Action>)> = CASES.iter().map(|(n, a)| (*n, Some(*a))).collect();
     cases.push(("exec", None));
     for (name, act) in cases {
         if let Some(o) = &only { if !o.iter().any(|x| x == name) { continue; } }
         let leaf = act.is_none();
-        let base = match run_attempt(act, "1000000000\n", leaf) { Out::Done(r, _) => r, _ => { println!("kfail: {name}: baseline attempt failed"); bad += 1; continue; } };
+        ran += 1;
+        // The baseline arms an N that is never reached, so `lastleft` must come back between 1 and N - 1 (the hook counted), and the case itself must work.
+        let base = match run_attempt(act, "1000000000\n", leaf) { Out::Done(0, l) if l > 0 && l < 1_000_000_000 => 0, _ => { println!("kfail: {name}: baseline attempt failed"); bad += 1; continue; } };
         println!("KFAIL {name} baseline rc={base}");
-        let mut idle = 0;
+        let (mut idle, mut case_tries, mut case_fired) = (0, 0u32, 0u32);
         let cap = CAP.iter().find(|(c, _)| *c == name).map_or(40, |(_, n)| *n);
         let max = max_arg.unwrap_or(if noknown { 40 } else { cap });
         let mut sweep: Vec<(String, String, bool)> = (1..=max).map(|n| (format!("{name}:{n}"), format!("nth {n}\n"), true)).collect();
         if sizes { for s in [4096usize, 65536] { sweep.push((format!("{name}:s{s}"), format!("size {s}\n"), false)); } }
         for (key, cmd, nth) in sweep {
             if nth && idle >= 2 { continue; }
-            if skip.iter().any(|k| *k == key) { println!("KFAIL-SKIP {key}"); idle = 0; continue; }
+            if skip.iter().any(|k| *k == key) { println!("KFAIL-SKIP {key}"); skipped += 1; idle = 0; continue; }
             println!("KFAIL-ARM {key}");
             use std::io::Write;
             let _ = std::io::stdout().flush();
-            attempts += 1;
-            match run_attempt(act, &cmd, leaf) {
+            attempts += 1; case_tries += 1;
+            let f0 = fired_total();
+            let out = run_attempt(act, &cmd, leaf);
+            let hits = match (f0, fired_total()) { (Some(a), Some(b)) => b.saturating_sub(a), _ => 0 };
+            match out {
                 Out::Done(rc, left) => {
                     let reached = !nth || left == 0;
-                    if nth { if left > 0 { idle += 1; } else { idle = 0; fired += 1; } }
+                    if nth && (left < 0 || reached != (hits == 1)) { println!("KFAIL-MISBEHAVE {key} rc={rc} lastleft={left} but {hits} injected"); bad += 1; continue; }
+                    if nth { if left > 0 { idle += 1; } else { idle = 0; fired += 1; case_fired += 1; } }
                     if !reached { println!("KFAIL {key} rc={rc} not-reached"); continue; }
                     if rc < 0 { errs += 1; }
-                    if acceptable(rc, base) { println!("KFAIL {key} rc={rc} ok"); }
+                    if KNOWN_RC.iter().any(|(k, r)| *k == key && *r == rc) { println!("KFAIL {key} rc={rc} known-errno"); }
+                    else if acceptable(rc, base) { println!("KFAIL {key} rc={rc} ok"); }
                     else { println!("KFAIL-MISBEHAVE {key} rc={rc} baseline={base}"); bad += 1; }
                 }
                 Out::Signal(s) => { println!("KFAIL-MISBEHAVE {key} killed by signal {s}"); bad += 1; }
@@ -364,9 +385,12 @@ pub fn run(only_arg: Option<&str>) -> u32 {
                 Out::Bad => { println!("KFAIL-MISBEHAVE {key} attempt gave no result"); bad += 1; }
             }
         }
+        if case_fired == 0 { println!("KFAIL-MISBEHAVE {name}: no failure injected ({case_tries} attempts)"); bad += 1; }
     }
+    if ran == 0 { println!("KFAIL-MISBEHAVE no corpus case selected"); bad += 1; }
+    let _ = std::fs::write("/proc/sys/vm/kfail", "0\n"); // a killed attempt leaves the knob armed for its tgid
     let _ = (unsafe { unlink(FILE.as_ptr()) }, 0);
-    let m = format!("attempts={attempts} fired_nth={fired} errno_results={errs} misbehave={bad}");
+    let m = format!("cases={ran} attempts={attempts} skipped_known={skipped} fired_nth={fired} errno_results={errs} misbehave={bad}");
     if bad == 0 { println!("kfail: PASS {m}"); } else { println!("kfail: FAIL {m}"); }
     bad
 }
