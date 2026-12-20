@@ -1126,6 +1126,26 @@ pub mod usb {
     }
     pub fn bulk_close(pipe: u64) { unsafe { sys::kapi_usb_bulk_close(pipe) } }
 
+    /// Bus number, device address and speed of the claimed function's device.
+    pub fn dev_info(handle: u64) -> Result<kmod_abi::KUsbDevInfo, i32> {
+        let mut i = kmod_abi::KUsbDevInfo::default();
+        rc(unsafe { sys::kapi_usb_dev_info(handle, &mut i) }).map(|_| i)
+    }
+    /// Configure the bulk and interrupt endpoints of `iface`'s alternate setting `alt` (usbfs). `set_alt`
+    /// also sends SET_INTERFACE. Task context.
+    pub fn ep_config(handle: u64, iface: u8, alt: u8, set_alt: bool) -> Result<(), i32> {
+        rc(unsafe { sys::kapi_usb_ep_config(handle, iface, alt, set_alt) }).map(|_| ())
+    }
+    /// One bulk or interrupt transfer on endpoint `ep` (direction = bit 7) of a configured endpoint.
+    /// Ok(bytes) / Err(-errno): -32 stall, -110 timeout, -75 babble, -19 gone. Sleeps.
+    pub fn xfer(handle: u64, ep: u8, buf: &mut [u8], timeout_ms: u32) -> Result<usize, i32> {
+        let r = unsafe { sys::kapi_usb_xfer(handle, ep, buf.as_mut_ptr(), buf.len(), timeout_ms) };
+        if r < 0 { Err(r as i32) } else { Ok(r as usize) }
+    }
+    pub fn ep_clear_halt(handle: u64, ep: u8) -> Result<(), i32> {
+        rc(unsafe { sys::kapi_usb_ep_clear_halt(handle, ep) }).map(|_| ())
+    }
+
     /// `bt_poll` flags.
     pub const BT_BULK: u32 = 1;
     pub const BT_RESET_EV: u32 = 2;

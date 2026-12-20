@@ -273,6 +273,7 @@ dependencies = [
  "kmod-abi",
  "kmod-elf",
  "kmod-fs",
+ "kmod-kapi",
  "kvm",
  "leandros-lib",
  "limine",
@@ -749,6 +750,17 @@ dependencies = [
  "kmod-kapi",
  "kmod-rt",
  "leandros-lib",
+ "spin",
+]
+
+[[package]]
+name = "kmod-usbfs"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-fs",
+ "kmod-kapi",
+ "kmod-rt",
  "spin",
 ]
 

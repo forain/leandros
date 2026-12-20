@@ -9,6 +9,8 @@ mod init;
 #[cfg(feature = "drv-i2c-chardev")]
 mod i2c_dev;
 mod kmod;
+#[cfg(feature = "drv-usb-devio")]
+mod usbfs_builtin;
 mod kvm_slot;
 #[cfg(all(target_arch = "aarch64", any(feature = "drv-kvm", feature = "mod-kvm")))]
 mod kvm_gicdt;

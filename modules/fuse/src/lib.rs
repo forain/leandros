@@ -58,7 +58,7 @@ extern "C" fn c_poll(_ctx: usize, id: u32, seq: *mut u64) -> u32 {
     ev
 }
 static CHR_OPS: KChrOps = KChrOps {
-    size: core::mem::size_of::<KChrOps>() as u32, _pad: 0,
+    size: core::mem::size_of::<KChrOps>() as u32, flags: 0, ioctl: None,
     open: Some(c_open), read: Some(c_read), write: Some(c_write), poll: Some(c_poll), close: Some(c_close),
 };
 
