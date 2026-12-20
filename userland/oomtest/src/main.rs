@@ -973,6 +973,19 @@ fn case_failinj() -> u32 {
 
 /// Perf gate for the kfail knob (disarmed cost): best-of-5 ns per op of open+close, stat and a pipe write+read
 /// (each allocates on the kernel heap). `oomtest bench` prints `BENCH open_close=<ns> stat=<ns> pipe=<ns>`.
+/// Kernel allocator A/B microbench (lane kallocpol): best-of-5 ns per op of syscalls that allocate and free kernel
+/// objects (pipe, epoll instance), a fork+wait and a fork+exec+wait. Prints `kallocab: pipe=N epoll=N fork=N forkexec=N`.
+fn case_abench() {
+    let best = |n: u32, f: &dyn Fn()| -> u64 {
+        (0..5).map(|_| { let t = Instant::now(); for _ in 0..n { f(); } (t.elapsed().as_nanos() / n as u128) as u64 }).min().unwrap()
+    };
+    let pi = best(20_000, &|| unsafe { let mut p = [0i32; 2]; pipe(p.as_mut_ptr()); close(p[0]); close(p[1]); });
+    let ep = best(20_000, &|| unsafe { let e = epoll_create1(0); close(e); });
+    let fk = best(300, &|| unsafe { let c = fork(); if c == 0 { _exit(0); } reap(c); });
+    let fe = best(100, &|| { let _ = std::process::Command::new("/bin/true").status(); });
+    println!("kallocab: pipe={pi} epoll={ep} fork={fk} forkexec={fe}");
+}
+
 fn case_bench() {
     extern "C" { fn stat(p: *const std::ffi::c_char, b: *mut u8) -> i32; }
     let _ = std::fs::write("/tmp/oomtest-bench", b"x");
@@ -991,6 +1004,7 @@ fn case_bench() {
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("bench") { case_bench(); return; }
+    if std::env::args().nth(1).as_deref() == Some("abench") { case_abench(); return; }
     if std::env::args().nth(1).as_deref() == Some("kfail-leaf") { kfail::leaf(&std::env::args().skip(2).collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("kfail") {
         let f = kfail::run(std::env::args().nth(2).as_deref());
