@@ -105,6 +105,7 @@ impl PageStore for KStore {
     }
     fn now_ns(&self) -> u64 { sched::monotonic_ns().max(1) }
     fn mem_short(&self) -> bool { mm::buddy::below_reserve(64) }
+    fn fatal(&self) -> bool { sched::signal::fatal_signal_pending() }
     fn oom_stall(&self) -> bool {
         if sched::signal::fatal_signal_pending() { return false; }
         sched::oom::on_fault_oom()
