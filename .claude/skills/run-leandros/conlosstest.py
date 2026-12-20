@@ -56,7 +56,7 @@ def context(buf: bytes, gap: int) -> bytes:
     return buf[max(i, 0):j if j > i else (i + 1500)][:2500]
 
 
-ATOM = re.compile(rb"CONATOM ([AB]) y{54}\r?\n")
+ATOM = re.compile(rb"CONATOM ([AB]) y{53}\r?\n")
 
 
 def atomic_blocks(buf: bytes):
