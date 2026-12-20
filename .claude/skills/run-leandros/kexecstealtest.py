@@ -27,7 +27,8 @@ IGN = "[tryboot] ignoring inherited trial marker (kexec boot)"
 
 def guest(cmd, timeout=120):
     r = subprocess.run(PUSH + ["--timeout", str(timeout), "--cmd", cmd], capture_output=True, text=True, env=ENV)
-    return r.returncode, r.stdout + r.stderr
+    # Drop terminal escapes (bracketed paste ends in front of the first output line).
+    return r.returncode, re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", r.stdout + r.stderr)
 
 
 def kexec_exec(extra):

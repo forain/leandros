@@ -1749,6 +1749,8 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     early_dtb_reserve();
     // A kexec'ing LeandrOS left its final log for us (kexec/prevlog.rs).
     kexec::prevlog::reserve_early(unsafe { &*core::ptr::addr_of!(BOOT_INFO) });
+    #[cfg(target_arch = "aarch64")]
+    kexec::reserve_low_fdt(unsafe { &*core::ptr::addr_of!(BOOT_INFO) });
 
     BOOT_INFO_PTR.store(&raw mut BOOT_INFO as usize, Ordering::SeqCst);
 
