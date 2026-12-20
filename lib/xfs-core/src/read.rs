@@ -93,6 +93,15 @@ pub struct Inode {
 }
 
 impl Inode {
+    /// An inode from the write side's in-core copy (`XLog::inode_view`: disk form, checksum not refreshed until it is
+    /// written): the checksum is recomputed on the copy first, then the usual verification runs.
+    pub fn from_view(sb: &Superblock, ino: u64, mut raw: Vec<u8>) -> Result<Inode> {
+        if raw.len() >= crate::inode::DINODE_CRC_OFF + 4 && raw.len() >= sb.inodesize as usize {
+            crate::crc::update_cksum(&mut raw[..sb.inodesize as usize], crate::inode::DINODE_CRC_OFF);
+        }
+        let d = Dinode::parse(sb, ino, &raw)?;
+        Ok(Inode { ino, d, raw })
+    }
     pub fn data_fork(&self, sb: &Superblock) -> &[u8] {
         self.d.data_fork(sb, &self.raw)
     }
