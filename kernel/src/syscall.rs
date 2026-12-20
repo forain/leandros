@@ -11003,13 +11003,19 @@ fn do_mount(
         if vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
         let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
         let mounts = vfs::list_mounts();
+        let data = || -> Result<alloc::string::String, isize> {
+            let data = if data_m.is_null() { Vec::new() } else { data_m.copy(1024)? };
+            let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
+            core::str::from_utf8(&data[..end]).map(alloc::string::String::from).map_err(|_| -22isize)
+        };
         // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance.
         if !mounts.iter().any(|e| e.in_use && e.prefix == t) {
             let inst = vfs::alias::f2fs_source_at(target_path.ns_bytes())
                 .and_then(|src| mounts.iter().find(|e| e.in_use && e.prefix.as_bytes() == &src[..]).copied());
             if let Some(e) = inst {
-                vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags));
-                return f2fs_server::remount_by_port(e.port, flags & MS_RDONLY != 0) as isize;
+                let r = remount_f2fs(e.prefix, e.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
+                if r == 0 { vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags)); }
+                return r;
             }
         }
         let entry = match mounts.iter().find(|e| e.in_use && e.prefix == t) {
@@ -11027,11 +11033,6 @@ fn do_mount(
         vfs::set_mount_nosuid(entry.prefix, flags & MS_NOSUID != 0);
         let ty = match crate::fstype::get(entry.fstype) { Some(t) => t, None => return 0 };
         let Some(remount) = ty.def().remount else { return 0 }; // proc and the like: nothing to commit
-        let data = || -> Result<alloc::string::String, isize> {
-            let data = if data_m.is_null() { Vec::new() } else { data_m.copy(1024)? };
-            let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
-            core::str::from_utf8(&data[..end]).map(alloc::string::String::from).map_err(|_| -22isize)
-        };
         return remount(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
     }
     const MS_BIND: usize = 4096;
@@ -12580,15 +12581,23 @@ pub(crate) fn reconf_tmpfs(prefix: &str, data: &dyn Fn() -> Result<alloc::string
 }
 
 pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<usize>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
-    // `f2fs_owner=check|repair` (lane f2fsowner): scan the volume's NAT owners; repair only on a read-write mount.
+    // `f2fs_owner=check|repair` (lane f2fsowner): scan the volume's NAT owners, on the read-write side of the switch
+    // (a repair of a read-only mount is EROFS). Host CAP_SYS_ADMIN, whichever remount path led here.
+    let mut owner = None;
     if let Ok(ds) = data() {
         for o in ds.split(',') {
-            let rep = match o { "f2fs_owner=check" => false, "f2fs_owner=repair" => true, _ => continue };
-            let rc = f2fs_server::owner_scan_by_port(port, rep);
-            if rc != 0 { return Some(rc as isize); }
+            match o.strip_prefix("f2fs_owner=") {
+                Some("check") => owner = Some(false),
+                Some("repair") => owner = Some(true),
+                Some(_) => return Some(-22),
+                None => {}
+            }
         }
     }
-    Some(f2fs_server::remount_by_port(port, ro) as isize)
+    if owner.is_some() && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return Some(-1); }
+    let scan = || owner.map_or(0, |repair| f2fs_server::owner_scan_by_port(port, repair) as isize);
+    let switch = || f2fs_server::remount_by_port(port, ro) as isize;
+    Some(if ro { match scan() { 0 => switch(), e => e } } else { match switch() { 0 => scan(), e => e } })
 }
 
 /// pivot_root(2) inside a mount namespace: re-root that namespace's tree

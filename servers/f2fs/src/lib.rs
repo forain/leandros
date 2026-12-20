@@ -8938,7 +8938,6 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         let lx_mount_cp = !durable::lx_enabled()
             && (!foreign && ms.cp.flags & cpflags::CP_CRC_RECOVERY_FLAG != 0);
         if (recovered > 0 || reaped > 0 || foreign || lx_mount_cp) && !ms.read_only { write_checkpoint(ms, false); }
-        ownerfix::at_mount(ms);
         ms.dur.ext_free = durable::count_ext_free(ms);
     }
 
@@ -8954,6 +8953,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     vfs_server::register_mount(mount_point, port, device_str, "f2fs");
     vfs_server::set_mount_rdonly_by_port(port, read_only);
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &F2FS_FAST); }
+    ownerfix::at_mount(port);
 
     Some(port)
 }

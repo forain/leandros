@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""f2fsownertest.py [aarch64|x86_64] [--repair|--crash|--refuse|--healthy|--ro]
+"""f2fsownertest.py [aarch64|x86_64] [--repair|--crash|--refuse|--healthy|--ro|--realbug]
 
 NAT owner repair of the pre-113ac8964 roll-forward bug, and failed-save reporting (lane f2fsowner), on a fresh 64 MiB
 volume attached as an extra disk (run id `<caller>-f2fsown`). A damaged image is made the way the bug made it: the
@@ -14,8 +14,13 @@ volume attached as an extra disk (run id `<caller>-f2fsown`). A damaged image is
              every crash the image holds all N damaged entries or none (never a mix); the next boot's repair finishes
              and the same final checks pass. aarch64 (TCG) steps K by 3.
   --refuse   `f2fs.ownerbug=2` also gives one node a footer owner no inode has: the repair must refuse (the verified
-             entries stay as they are too) and the image must stay byte-identical.
+             entries stay as they are too), by boot knob and by remount option (mount fails), and the image must stay
+             byte-identical; an unknown f2fs_owner= value is refused too.
   --healthy  a healthy image mounted with `f2fs.ownerfix=2` stays byte-identical ("nothing to repair").
+  --realbug  needs F2FSOWNER_CONTROL_IMG, the boot image of a kernel whose `durable::recover` has the one line of 113ac8964
+             reverted (not in the runtests suite). One image cut by SIGKILL after the fsync is recovered by that kernel
+             and, from the same bytes, by this kernel with the knob: the NAT areas must be identical and the rest differ
+             only as two runs of the same kernel do. Then the image of the real bug is repaired and checked.
   --ro       (card f2fs-remount-ro-ignores-failed-save) with `f2fs.cpfail=3` (every checkpoint fails) `mount -o remount,ro`
              must fail, the mount must stay read-write, and poweroff must report the failed umount checkpoint
              (init unmounts /mnt/ck first: the shutdown_all branch itself is not reached) and the volume stays without a clean mark.
@@ -97,7 +102,7 @@ def _main(argv):
     for a in argv:
         if a in ("aarch64", "x86_64"):
             arch = a
-        elif a in ("--repair", "--crash", "--refuse", "--healthy", "--ro"):
+        elif a in ("--repair", "--crash", "--refuse", "--healthy", "--ro", "--realbug"):
             modes.append(a[2:])
         else:
             sys.exit(__doc__)
@@ -156,8 +161,9 @@ def _main(argv):
                         "--size", "64M"], check=True, stdout=subprocess.DEVNULL)
         relabel(img)
 
-    def make_damaged(bug):
-        """Image with the bug's NAT damage (bug 0: a healthy image with the same files). Returns the file's hash."""
+    def make_damaged(bug, pre=None):
+        """Image with the bug's NAT damage (bug 0: a healthy image with the same files). Returns the file's hash.
+        `pre`: keep a copy of the image as the cut left it, before the recovery."""
         fresh_image()
         cmdline(f"f2fs.ownerbug={bug}" if bug else "")
         boot()
@@ -180,6 +186,12 @@ def _main(argv):
         if not got:
             fails.append("setup: no ACK before the kill")
             return None
+        if pre:
+            shutil.copyfile(img, pre)
+        return recover()
+
+    def recover():
+        """Boot, mount (roll-forward), hash the file, unmount."""
         boot()
         h = None
         if mount():
@@ -200,6 +212,18 @@ def _main(argv):
         o = run("sha256sum /mnt/ck/f; echo H_END", 120).replace("\r", "")
         m = re.search(r"([0-9a-f]{64})\s+/mnt/ck/f", o)
         return m.group(1) if m else None
+
+    def recover_repaired():
+        """Boot with the repair knob set, hash the file, unmount."""
+        boot()
+        h = None
+        if mount():
+            if "ownerfix: repaired" not in owner_lines():
+                fails.append("repair knob: no `repaired` line")
+            h = file_hash()
+            run("umount /mnt/ck && echo UMOUNT_OK", 120)
+        driver.cmd_stop()
+        return h
 
     def final_checks(tag, want_hash, want_clean=True):
         """After a repaired image: unmounted, owner-check 0, fsck x2; file hash was checked by the caller."""
@@ -261,7 +285,9 @@ def _main(argv):
                 boot()
                 if mount():
                     if how == "remount":
-                        o = run("mount -o remount,rw,f2fs_owner=repair /mnt/ck; echo RC=$?", 120)
+                        # with another process creating files and syncing meanwhile
+                        o = run("(i=0; while [ $i -lt 40 ]; do echo $i > /mnt/ck/w$i; sync; i=$((i+1)); done) & "
+                                "mount -o remount,rw,f2fs_owner=repair /mnt/ck; echo RC=$?; wait; ls /mnt/ck | grep -c '^w'", 240)
                         if "RC=0" not in o:
                             fails.append(f"repair: remount repair rc: {o[-80:]!r}")
                     ol = owner_lines()
@@ -350,6 +376,12 @@ def _main(argv):
                 print(f"refuse: repair refused: {'PASS' if ok else 'FAIL ' + ol[-300:]!r}", flush=True)
                 if not ok:
                     fails.append(f"refuse: not refused: {ol[-300:]!r}")
+                o = run("mount -o remount,rw,f2fs_owner=repair /mnt/ck; echo RC_A=$?; "
+                        "mount -o remount,rw,f2fs_owner=fix /mnt/ck; echo RC_B=$?", 120).replace("\r", "")
+                ok = "RC_A=1" in o and "RC_B=1" in o
+                print(f"refuse: the remount options report the refusal: {'PASS' if ok else 'FAIL ' + o[-200:]!r}", flush=True)
+                if not ok:
+                    fails.append(f"refuse: remount rc: {o[-200:]!r}")
             else:
                 fails.append("refuse: mount failed")
             hard_kill()
@@ -379,6 +411,52 @@ def _main(argv):
             print(f"healthy: image byte-identical: {'PASS' if same else 'FAIL'}", flush=True)
             if not same:
                 fails.append("healthy: the image changed")
+
+    # ------------------------------------------------------------------------------------------ realbug
+    if "realbug" in modes:
+        pre = os.path.join(out, "pre.img")
+        ctl = os.environ["F2FSOWNER_CONTROL_IMG"]
+        shutil.copyfile(ctl, bimg + ".ctl")
+        got = {}
+        h0 = make_damaged(1, pre)
+        got["knob"] = img + ".knob"
+        shutil.copyfile(img, got["knob"])
+        for tag, kernel in (("knob2", None), ("real", bimg + ".ctl")):
+            shutil.copyfile(pre, img)
+            if kernel:
+                os.rename(bimg, bimg + ".own")
+                os.rename(kernel, bimg)
+            cmdline("" if kernel else "f2fs.ownerbug=1")
+            h = recover()
+            if h != h0 or not h0:
+                fails.append(f"realbug: {tag}: file hash {h} != {h0}")
+            if kernel:
+                os.unlink(bimg)
+                os.rename(bimg + ".own", bimg)
+            got[tag] = img + "." + tag
+            shutil.copyfile(img, got[tag])
+        with open(img, "rb") as f:
+            sb = f.read(4096)[1024:]
+        nat, ssa, main = (int.from_bytes(sb[o:o + 4], "little") for o in (84, 88, 92))
+
+        def differ(a, b):
+            with open(got[a], "rb") as fa, open(got[b], "rb") as fb:
+                x, y = fa.read(), fb.read()
+            return [k for k in range(len(x) // 4096) if x[k * 4096:k * 4096 + 4096] != y[k * 4096:k * 4096 + 4096]]
+        noise, real = differ("knob", "knob2"), differ("knob", "real")
+        in_nat = [k for k in real if nat <= k < ssa]
+        n = owner_count(got["real"])
+        ok = not in_nat and set(real) <= set(noise) and n >= 2
+        print(f"realbug: reverted line vs knob: NAT blocks that differ {len(in_nat)}, blocks that differ {real[:12]} "
+              f"(knob vs knob {noise[:12]}; main area from {main}); owner-check {n}: {'PASS' if ok else 'FAIL'}", flush=True)
+        if not ok:
+            fails.append(f"realbug: the knob is not the real bug: {real[:12]} vs {noise[:12]}, owner-check {n}")
+        damaged_precheck("realbug")
+        cmdline("f2fs.ownerfix=2")
+        h1 = recover_repaired()
+        if h1 != h0:
+            fails.append(f"realbug: file hash after the repair {h1} != {h0}")
+        final_checks("realbug", h0)
 
     # ------------------------------------------------------------------------------------------ ro
     if "ro" in modes:
