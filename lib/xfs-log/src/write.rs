@@ -33,6 +33,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use alloc::sync::Arc;
+use core::ops::Bound;
 use core::sync::atomic::{AtomicBool, Ordering as AtOrd};
 use xfs_core::crc::{cksum, cksum_parts, update_cksum};
 use xfs_core::inode::{DINODE_CORE_SIZE, DINODE_CRC_OFF, DINODE_MAGIC};
@@ -47,6 +48,10 @@ use xfs_core::util::{be32, be64};
 /// Client ids of op headers. derived: logprint shows 105 on transaction ops, 170 on unmount.
 /// Regions up to this size are never split across records (see `pack`).
 pub const UNSPLIT_BYTES: usize = 512;
+/// Items of the AIL written home per round of `ail_push` (bounds the list the push builds: 12 KiB).
+pub const AIL_BATCH: usize = 512;
+/// Committed busy extents above which `trans_alloc` forces the log (12 bytes each: the list stays below 32 KiB).
+pub const BUSY_FORCE: usize = 1024;
 pub const CLIENT_TRANS: u8 = 0x69;
 pub const CLIENT_LOG: u8 = 0xaa;
 /// th_type of a CIL checkpoint. derived: type 40 in every checkpoint's transaction header.
@@ -764,6 +769,11 @@ impl<D: LogDev> XLog<D> {
 
     fn trans_alloc_inner(&mut self, bytes: u32, blocks: u64, kind: Resv, carry: bool) -> Result<Txn> {
         self.check()?;
+        // Frees since the last checkpoint stay busy in a list that grows with them: a checkpoint (which makes them
+        // reusable and empties the list) bounds it, here, before this transaction has changed anything.
+        if self.busy.len() > BUSY_FORCE {
+            self.log_force()?;
+        }
         let blocks = if self.wr_break & WR_BREAK_NORESV != 0 { 0 } else { blocks };
         if blocks > 0 && !carry {
             if self.sb.features_ro_compat & xfs_core::feature::RO_COMPAT_RMAPBT == 0 {
@@ -893,8 +903,10 @@ impl<D: LogDev> XLog<D> {
     pub fn evict_clean(&mut self, keep: usize) -> usize {
         self.reclaim();
         let mut gone = 0;
-        let ino_keys: Vec<u64> = self.inodes.keys().copied().collect();
-        for ino in ino_keys {
+        // cursors over the maps, no list of all the keys (it grew with the cache: 64 KiB at the default limit)
+        let mut cur: Option<u64> = None;
+        while let Some(ino) = self.inodes.range((cur.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)).next().map(|(k, _)| *k) {
+            cur = Some(ino);
             if self.cache_len() <= keep {
                 return gone;
             }
@@ -908,8 +920,9 @@ impl<D: LogDev> XLog<D> {
             self.inodes.remove(&ino);
             gone += 1;
         }
-        let buf_keys: Vec<u64> = self.bufs.keys().copied().collect();
-        for d in buf_keys {
+        let mut cur: Option<u64> = None;
+        while let Some(d) = self.bufs.range((cur.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)).next().map(|(k, _)| *k) {
+            cur = Some(d);
             if self.cache_len() <= keep {
                 return gone;
             }
@@ -2064,15 +2077,43 @@ impl<D: LogDev> XLog<D> {
     /// drop them from the AIL and move the tail.
     pub fn ail_push(&mut self, upto: u64) -> Result<()> {
         self.check()?;
-        let mut items: Vec<(Key, u64)> =
-            self.ail.iter().filter(|(k, l)| **l <= upto && self.pushable(k)).map(|(k, l)| (*k, *l)).collect();
-        items.sort_by_key(|(_, l)| *l);
-        if items.is_empty() {
-            return Ok(());
+        // In batches: a list of every pushable item grew with the AIL (24 bytes each). Each batch is the AIL_BATCH items
+        // with the lowest (LSN, key) that are not pinned, written home and flushed before they leave the AIL, so the
+        // order and the guarantees are those of one big push; with at most AIL_BATCH items there is exactly one batch.
+        let mut items: Vec<(u64, Key)> = Vec::new();
+        items.try_reserve_exact(AIL_BATCH).map_err(|_| LogError::NoMemory)?;
+        let mut pushed = false;
+        loop {
+            items.clear();
+            for (k, l) in self.ail.iter() {
+                if *l <= upto && self.pushable(k) {
+                    let at = items.partition_point(|x| *x < (*l, *k));
+                    if at < AIL_BATCH {
+                        if items.len() == AIL_BATCH {
+                            items.pop();
+                        }
+                        items.insert(at, (*l, *k));
+                    }
+                }
+            }
+            if items.is_empty() {
+                return Ok(());
+            }
+            self.ail_push_batch(&items)?;
+            if !pushed {
+                pushed = true;
+                self.stats.ail_pushes += 1;
+            }
+            if items.len() < AIL_BATCH {
+                return Ok(());
+            }
         }
+    }
+
+    fn ail_push_batch(&mut self, items: &[(u64, Key)]) -> Result<()> {
         // Inodes first: fold each into its cluster buffer, which then needs a write.
         let mut dirty_bufs: BTreeMap<u64, u64> = BTreeMap::new(); // daddr -> lsn to stamp
-        for (k, lsn) in &items {
+        for &(ref lsn, ref k) in items {
             match *k {
                 Key::Inode(ino) => {
                     if !self.inodes.contains_key(&ino) {
@@ -2125,7 +2166,7 @@ impl<D: LogDev> XLog<D> {
         let r = self.dev.flush();
         self.io(r)?;
         self.stats.flushes += 1;
-        for (k, _) in &items {
+        for (_, k) in items {
             self.ail.remove(k);
             if let Key::Inode(i) = k {
                 self.fork_dirty.remove(i);
@@ -2145,7 +2186,6 @@ impl<D: LogDev> XLog<D> {
                 }
             }
         }
-        self.stats.ail_pushes += 1;
         let t = self.tail_target();
         if t > self.tail {
             self.tail = t;
