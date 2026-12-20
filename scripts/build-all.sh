@@ -307,61 +307,94 @@ build_kernel() {
         for f in "${kcf[@]}"; do [[ ",$have," == *",$f,"* ]] || all+=("$f"); done
         if [[ ${#all[@]} -gt 0 ]]; then features_arg="--features $(IFS=,; echo "${all[*]}")"; fi
     fi
-    cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_std" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
-    RUSTFLAGS="-C link-arg=-T$linker -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
-    cargo build -p kernel $features_arg --target "$target_spec" --target-dir "$target_root_std" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
-
     mkdir -p "target/final-$arch"
-    cp "$target_root_std/$target_triple/release/kernel" "target/final-$arch/kernel"
+    # The standard and the direct-boot kernel have their own target dirs and do not depend on each other: build
+    # them side by side (two fat-LTO links, one core each). When either fails the other is stopped (its whole
+    # process group) and the step fails; the direct kernel build used to run on after a failed standard one.
+    local kdir
+    kdir="$(mktemp -d "${TMPDIR:-/tmp}/build-all-kernel.XXXXXX")"
+    _kernel_std() {
+        cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_std" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
+        RUSTFLAGS="-C link-arg=-T$linker -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
+        cargo build -p kernel $features_arg --target "$target_spec" --target-dir "$target_root_std" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
 
-    check_stack_frames "target/final-$arch/kernel" "$arch standard"
+        cp "$target_root_std/$target_triple/release/kernel" "target/final-$arch/kernel"
 
-    # 2. Direct boot kernel
-    echo "  Building direct-boot kernel..."
-    local target_root_dir="target/build-$arch-direct"
-    mkdir -p "$target_root_dir"
-    local direct_linker="$ROOT_DIR/linkers/$arch-direct.ld"
-    if [[ "$arch" == "aarch64" && "$RPI5" == "true" ]]; then
-        # Derive the RPi5 direct-boot linker from the generic one so the two
-        # cannot drift: KERNEL_PHYS is the only line that differs.
-        #
-        # The generic 0x40080000 is QEMU virt's RAM base, not a Pi address. On
-        # real hardware the VideoCore does the file loading and reaches only low
-        # memory, so a kernel_address up at 1GiB is refused before the file is
-        # even read -- the firmware log shows the "Loading 'kernel.img' to ..."
-        # line with no matching "Read kernel.img bytes ..." completion, and then
-        # nothing at all. 0x200000 is where the firmware loads its own kernel.
-        direct_linker="$ROOT_DIR/target/aarch64-direct-rpi5.ld"
-        mkdir -p "$ROOT_DIR/target"
-        sed 's/^KERNEL_PHYS = .*/KERNEL_PHYS = 0x00200000;/' \
-            "$ROOT_DIR/linkers/aarch64-direct.ld" > "$direct_linker"
-    fi
-    cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_dir" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
-    RUSTFLAGS="-C link-arg=-T$direct_linker -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
-    cargo build -p kernel $features_arg --target "$target_spec" --target-dir "$target_root_dir" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
-
-    cp "$target_root_dir/$target_triple/release/kernel" "target/final-$arch/kernel-direct"
-
-    check_stack_frames "target/final-$arch/kernel-direct" "$arch direct"
-
-    # 2b. Optional KVM sibling (BUILD_KVM_SIBLING=1, aarch64): the same direct
-    # kernel plus the drv-kvm feature, left next to the default one as
-    # kernel-direct-kvm. mkfs-f2fs-populated.py ships it as /boot/kexec-kvm so
-    # kexecel2test.py can chain non-KVM <-> KVM kernels in one image.
-    if [[ "$arch" == "aarch64" && "${BUILD_KVM_SIBLING:-0}" == "1" && ",$features_arg," != *drv-kvm* ]]; then
-        echo "  Building KVM sibling direct-boot kernel..."
-        local target_root_kvm="target/build-$arch-direct-kvm"
-        local kvm_features_arg="--features drv-kvm"
-        [[ -n "$features_arg" ]] && kvm_features_arg="$features_arg,drv-kvm"
-        mkdir -p "$target_root_kvm"
-        cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_kvm" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
+        check_stack_frames "target/final-$arch/kernel" "$arch standard"
+    }
+    _kernel_direct() {
+        # 2. Direct boot kernel
+        echo "  Building direct-boot kernel..."
+        local target_root_dir="target/build-$arch-direct"
+        mkdir -p "$target_root_dir"
+        local direct_linker="$ROOT_DIR/linkers/$arch-direct.ld"
+        if [[ "$arch" == "aarch64" && "$RPI5" == "true" ]]; then
+            # Derive the RPi5 direct-boot linker from the generic one so the two
+            # cannot drift: KERNEL_PHYS is the only line that differs.
+            #
+            # The generic 0x40080000 is QEMU virt's RAM base, not a Pi address. On
+            # real hardware the VideoCore does the file loading and reaches only low
+            # memory, so a kernel_address up at 1GiB is refused before the file is
+            # even read -- the firmware log shows the "Loading 'kernel.img' to ..."
+            # line with no matching "Read kernel.img bytes ..." completion, and then
+            # nothing at all. 0x200000 is where the firmware loads its own kernel.
+            direct_linker="$ROOT_DIR/target/aarch64-direct-rpi5.ld"
+            mkdir -p "$ROOT_DIR/target"
+            sed 's/^KERNEL_PHYS = .*/KERNEL_PHYS = 0x00200000;/' \
+                "$ROOT_DIR/linkers/aarch64-direct.ld" > "$direct_linker"
+        fi
+        cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_dir" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
         RUSTFLAGS="-C link-arg=-T$direct_linker -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
-        cargo build -p kernel $kvm_features_arg --target "$target_spec" --target-dir "$target_root_kvm" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
-        cp "$target_root_kvm/$target_triple/release/kernel" "target/final-$arch/kernel-direct-kvm"
-    else
-        rm -f "target/final-$arch/kernel-direct-kvm"
-    fi
+        cargo build -p kernel $features_arg --target "$target_spec" --target-dir "$target_root_dir" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
+
+        cp "$target_root_dir/$target_triple/release/kernel" "target/final-$arch/kernel-direct"
+
+        check_stack_frames "target/final-$arch/kernel-direct" "$arch direct"
+
+        # 2b. Optional KVM sibling (BUILD_KVM_SIBLING=1, aarch64): the same direct
+        # kernel plus the drv-kvm feature, left next to the default one as
+        # kernel-direct-kvm. mkfs-f2fs-populated.py ships it as /boot/kexec-kvm so
+        # kexecel2test.py can chain non-KVM <-> KVM kernels in one image.
+        if [[ "$arch" == "aarch64" && "${BUILD_KVM_SIBLING:-0}" == "1" && ",$features_arg," != *drv-kvm* ]]; then
+            echo "  Building KVM sibling direct-boot kernel..."
+            local target_root_kvm="target/build-$arch-direct-kvm"
+            local kvm_features_arg="--features drv-kvm"
+            [[ -n "$features_arg" ]] && kvm_features_arg="$features_arg,drv-kvm"
+            mkdir -p "$target_root_kvm"
+            cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_kvm" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
+            RUSTFLAGS="-C link-arg=-T$direct_linker -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
+            cargo build -p kernel $kvm_features_arg --target "$target_spec" --target-dir "$target_root_kvm" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
+            cp "$target_root_kvm/$target_triple/release/kernel" "target/final-$arch/kernel-direct-kvm"
+        else
+            rm -f "target/final-$arch/kernel-direct-kvm"
+        fi
     
+    }
+    set -m   # every background job gets its own process group, so a failed sibling can be stopped as a whole
+    _kernel_std > "$kdir/std.log" 2>&1 &
+    local kp_std=$!
+    _kernel_direct > "$kdir/direct.log" 2>&1 &
+    local kp_dir=$!
+    set +m
+    local krc=0 kd_std="" kd_dir=""
+    while [[ -z "$kd_std" || -z "$kd_dir" ]]; do
+        if [[ -z "$kd_std" ]] && ! kill -0 "$kp_std" 2>/dev/null; then wait "$kp_std" || krc=$?; kd_std=1; fi
+        if [[ -z "$kd_dir" ]] && ! kill -0 "$kp_dir" 2>/dev/null; then wait "$kp_dir" || krc=$?; kd_dir=1; fi
+        if [[ $krc -ne 0 ]]; then
+            [[ -z "$kd_std" ]] && kill -TERM -- "-$kp_std" 2>/dev/null
+            [[ -z "$kd_dir" ]] && kill -TERM -- "-$kp_dir" 2>/dev/null
+            wait "$kp_std" "$kp_dir" 2>/dev/null
+            break
+        fi
+        [[ -n "$kd_std" && -n "$kd_dir" ]] || sleep 1
+    done
+    cat "$kdir/std.log" "$kdir/direct.log"
+    rm -rf "$kdir"
+    if [[ $krc -ne 0 ]]; then
+        echo "❌ $arch kernel build failed (exit $krc)" >&2
+        return "$krc"
+    fi
+
     # Generate flat binary and 32-bit ELF for direct boot
     local sysroot
     sysroot=$(rustc --print sysroot)
