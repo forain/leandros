@@ -3439,9 +3439,16 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
             Ok(count)
         }
         SysK::FailNth => {
-            let n = num(trim_nl(&data[..count.min(15)]))? as usize;
+            // "N" (any site) or "N <site>" (pagevec fork written split bounce heap): only that site counts and fails.
+            let t = trim_nl(&data[..count.min(31)]);
+            let (ns, site) = match t.iter().position(|&c| c == b' ') { Some(i) => (&t[..i], Some(&t[i + 1..])), None => (t, None) };
+            let n = num(ns)? as usize;
+            let mask = match site {
+                None => mm::failinj::ALL,
+                Some(s) => match mm::failinj::site_by_name(s) { Some(i) => 1usize << i, None => return Err(-22) },
+            };
             let root = sched::with_address_space(pid, |a| a.root()).unwrap_or(0);
-            mm::failinj::arm(root, n);
+            mm::failinj::arm(root, n, mask);
             Ok(count)
         }
         SysK::PidMax => {
@@ -9097,7 +9104,7 @@ pub fn set_proc_i915(f: fn() -> Option<alloc::string::String>) {
 /// `/proc/klog` source: the newest part of the kernel's RAM log ring.
 static PROC_KLOG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-pub fn set_proc_klog(f: fn() -> alloc::vec::Vec<u8>) {
+pub fn set_proc_klog(f: fn(&mut dyn FnMut(&[u8]) -> bool) -> bool) {
     PROC_KLOG.store(f as usize, core::sync::atomic::Ordering::Release);
 }
 
@@ -9115,11 +9122,32 @@ fn gen_klog_ram() -> Option<VnodeKind> {
     proc_snapshot(b"/tmp/.klog_ram", if f() { b"1\n" } else { b"0\n" }, false)
 }
 
-fn gen_klog() -> Option<VnodeKind> {
+/// ENOENT when unregistered, ENOMEM when the snapshot pages or a slot could not be had.
+/// The ring goes into the snapshot page by page: no contiguous kernel buffer.
+fn gen_klog() -> Result<VnodeKind, i64> {
     let f = PROC_KLOG.load(core::sync::atomic::Ordering::Acquire);
-    if f == 0 { return None; }
-    let f: fn() -> alloc::vec::Vec<u8> = unsafe { core::mem::transmute(f) };
-    proc_snapshot(b"/tmp/.klog", &f(), false)
+    if f == 0 { return Err(-2); }
+    let f: fn(&mut dyn FnMut(&[u8]) -> bool) -> bool = unsafe { core::mem::transmute(f) };
+    let mut tmp = TMP_FILES.lock();
+    let idx = tmp_free_slot(&mut *tmp).ok_or(-12i64)?;
+    tmp.claim(idx, b"", true);
+    tmp.set_path(idx, b"/tmp/.klog");
+    let mut vmos = TMP_VMOS.lock();
+    if let Some(old) = vmos[idx].take() { let _ = vmo_free_owned(old); }
+    let mut vmo = TmpVmo::new_owned(false);
+    let mut off = 0usize;
+    let ok = f(&mut |c: &[u8]| {
+        if mm::failinj::fail(mm::failinj::PAGEVEC) { return false; } // test-only injection (mm.failinj=1)
+        match unsafe { vmo_copy_in(&mut vmo, off, c.as_ptr(), c.len(), false) } {
+            Ok(n) if n == c.len() => { off += n; true }
+            _ => false,
+        }
+    });
+    if !ok { let _ = vmo_free_owned(vmo); drop(vmos); tmp.release(idx); return Err(-12); }
+    vmo.len = off;
+    tmp[idx].len = off;
+    if !vmo.pages.is_empty() { vmos[idx] = Some(vmo); }
+    Ok(VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 })
 }
 
 /// `/proc/v3d_headless` (status line) and `/proc/v3d_headless_fb` (raw surface) source, set by
@@ -11546,8 +11574,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             }
         } else if lookup_path == b"/proc/klog" {
             match gen_klog() {
-                Some(v) => v,
-                None    => return err_reply(-2),
+                Ok(v)  => v,
+                Err(e) => return err_reply(e as i32),
             }
         } else if lookup_path == b"/proc/leandros_sd" {
             match gen_leandros_sd() {
