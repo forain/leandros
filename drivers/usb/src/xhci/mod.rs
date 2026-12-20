@@ -35,6 +35,7 @@ pub mod context;
 pub mod regs;
 pub mod ring;
 pub mod intr;
+pub mod ep;
 pub mod isoch;
 pub mod btusb;
 pub mod pm;
@@ -691,7 +692,13 @@ fn wait_td(hc: &Hc, slot: u8, dci: usize, td: &Td, timeout_ms: u32) -> Result<us
             !x.port_connected(slot)
         };
         if gone || d.expired() {
-            let _ = recover_ep(hc, slot, dci);
+            // A TD that completed while the endpoint was being stopped is a result, not a timeout: its
+            // data was already DMAed and the device saw it acknowledged, so dropping it would lose it.
+            if !gone {
+                if let Ok(Some(r)) = recover_ep_for(hc, slot, dci, Some(td)) { return r; }
+            } else {
+                let _ = recover_ep(hc, slot, dci);
+            }
             return Err(if gone { UsbErr::Disconnected } else { UsbErr::Timeout });
         }
         platform::relax();
@@ -707,7 +714,12 @@ fn ep_cmd(ty: u32, slot: u8, dci: usize) -> Trb {
 /// TD still on the ring. If this fails the controller is halted, so the
 /// endpoint's buffers can never be written behind our back.
 fn recover_ep(hc: &Hc, slot: u8, dci: usize) -> Result<(), UsbErr> {
-    let r = recover_ep_inner(hc, slot, dci);
+    recover_ep_for(hc, slot, dci, None).map(|_| ())
+}
+
+/// `recover_ep`, and if `td` finished before the endpoint stopped, its result.
+fn recover_ep_for(hc: &Hc, slot: u8, dci: usize, td: Option<&Td>) -> Result<Option<Result<usize, UsbErr>>, UsbErr> {
+    let r = recover_ep_inner(hc, slot, dci, td);
     if r.is_err() {
         quarantine_slot(hc, slot, "endpoint recovery failed");
     }
@@ -732,7 +744,7 @@ pub(crate) fn quarantine_slot(hc: &Hc, slot: u8, why: &str) {
     }
 }
 
-fn recover_ep_inner(hc: &Hc, slot: u8, dci: usize) -> Result<(), UsbErr> {
+fn recover_ep_inner(hc: &Hc, slot: u8, dci: usize, td: Option<&Td>) -> Result<Option<Result<usize, UsbErr>>, UsbErr> {
     let state = hc.lock().ep_state(slot, dci).ok_or(UsbErr::Disconnected)?;
     if state != EP_STATE_HALTED {
         let (cc, _) = run_cmd(hc, ep_cmd(TRB_STOP_EP, slot, dci))?;
@@ -745,7 +757,9 @@ fn recover_ep_inner(hc: &Hc, slot: u8, dci: usize) -> Result<(), UsbErr> {
         let (cc, _) = run_cmd(hc, ep_cmd(TRB_RESET_EP, slot, dci))?;
         if cc != CC_SUCCESS { return Err(UsbErr::Other(cc)); }
     }
-    set_tr_deq(hc, slot, dci)
+    let done = td.and_then(|t| { let mut x = hc.lock(); x.poll_events(); x.check_td(slot, dci, t).filter(|r| r.is_ok()) });
+    set_tr_deq(hc, slot, dci)?;
+    Ok(done)
 }
 
 fn set_tr_deq(hc: &Hc, slot: u8, dci: usize) -> Result<(), UsbErr> {

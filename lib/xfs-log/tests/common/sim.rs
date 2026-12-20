@@ -22,6 +22,9 @@ pub struct SimDev {
     pub journal: Vec<Ev>,
     /// Fail the n-th write (0 based) with an I/O error.
     pub fail_write: Option<usize>,
+    /// Fail the n-th cache flush (0 based): nothing written before it is known to be durable.
+    pub fail_flush: Option<usize>,
+    pub nflushes: usize,
     /// Reads that touch this sector fail.
     pub fail_read: Option<u64>,
     pub nwrites: usize,
@@ -31,7 +34,7 @@ pub struct SimDev {
 
 impl SimDev {
     pub fn new(base: File) -> SimDev {
-        SimDev { base, ov: BTreeMap::new(), journal: Vec::new(), fail_write: None, fail_read: None, nwrites: 0, marks: Vec::new() }
+        SimDev { base, ov: BTreeMap::new(), journal: Vec::new(), fail_write: None, fail_flush: None, nflushes: 0, fail_read: None, nwrites: 0, marks: Vec::new() }
     }
 }
 
@@ -68,6 +71,10 @@ impl LogDev for SimDev {
         Ok(())
     }
     fn flush(&mut self) -> Result<()> {
+        if self.fail_flush == Some(self.nflushes) {
+            return Err(LogError::Io);
+        }
+        self.nflushes += 1;
         self.journal.push(Ev::F);
         Ok(())
     }

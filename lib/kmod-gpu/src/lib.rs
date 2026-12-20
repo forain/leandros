@@ -248,6 +248,12 @@ pub mod drm {
 
 pub fn hotplug(minor: u8) { kmod_kapi::drm::hotplug(minor) }
 
+/// DRM connector-change uevent for card `minor` (mirror of `drivers/src/kenv.rs`).
+pub fn drm_hotplug(minor: u8, _conn: u32) { hotplug(minor) }
+
+/// True when some VT has a DRM master.
+pub fn any_master() -> bool { kmod_kapi::drm::any_master() }
+
 // ======================= KMS / uapi: POD types + trampoline tables =======================
 
 #[path = "../../../drivers/src/gpu_kms.rs"]
