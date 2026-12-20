@@ -234,6 +234,25 @@ E2FS_CHECK = (
     "rm -f /tmp/e2.img /tmp/e2.undo; test $__f = 0"
 )
 
+# lane cosmicapkfix: the apk-based COSMIC set. icons: every Icon= of a packaged .desktop resolves through an indexed theme;
+# machine-id: created by the dbus service at boot, same copy under /var/lib/dbus; upgrade: `apk upgrade --simulate` against the
+# live repos leaves our packages alone; reinstall: every package owning a path the image keeps as its own (_ours_win in
+# mkfs-f2fs-populated.py) can be reinstalled (apk fix --reinstall) without "trying to overwrite ... owned by leandros-base";
+# setup: Initial Setup does not autostart, the geoclue user exists. Needs network (apk).
+_CA_TESTS = (
+    ("icons", r"""n=0; for d in /usr/share/applications/*.desktop; do grep -q '^NoDisplay=true' $d && continue; i=$(sed -n 's/^Icon=//p' $d | head -n 1); [ -n "$i" ] || continue; case $i in /*) [ -e $i ] || { echo MISS $i; n=1; }; continue;; esac; f=0; for x in /usr/share/icons/*/index.theme; do th=${x%/index.theme}; for sd in $(sed -n 's/^Directories=//p' $x | tr , ' '); do for e in svg png xpm; do [ -e $th/$sd/$i.$e ] && f=1; done; done; done; [ $f = 1 ] || ls /usr/share/pixmaps/$i.* >/dev/null 2>&1 || { echo MISS $i; n=1; }; done; test $n = 0"""),
+    ("machine_id", r"""grep -Eq '^[0-9a-f]{32}$' /etc/machine-id && cmp /etc/machine-id /var/lib/dbus/machine-id"""),
+    ("hicolor_index", r"""test -s /usr/share/icons/hicolor/index.theme"""),
+    ("upgrade_sim", r"""apk update >/dev/null 2>&1; o=$(apk upgrade --simulate 2>&1); echo "$o" | tail -n 3; ! echo "$o" | grep -E '(Upgrading|Installing|Replacing|Purging) (xdg-desktop-portal-leandros|mesa-leandros|cosmic-[a-z-]+-leandros|e2fsprogs-leandros|rpi-ffmpeg|libfprint-validity)'"""),
+    ("portal_version", r"""grep -A1 '^P:xdg-desktop-portal-leandros$' /lib/apk/db/installed | grep -q '^V:1.22.1-'"""),
+    ("reinstall", r"""for p in cosmic-session xdg-desktop-portal-leandros dbus cosmic-panel cosmic-initial-setup at-spi2-core iso-codes; do o=$(apk fix --reinstall $p 2>&1) || { echo "$p: $o" | tail -n 3; exit 1; }; echo "$o" | grep -q 'trying to overwrite' && { echo "$p: $o" | tail -n 3; exit 1; }; done"""),
+    ("setup", r"""getent passwd geoclue >/dev/null && getent group geoclue >/dev/null"""),
+    ("initial_setup_closed", r"""grep -q '^Hidden=true' /etc/xdg/autostart/com.system76.CosmicInitialSetup.desktop"""),
+)
+import shlex as _shlex
+COSMICAPK_CHECK = ("__f=0; t() { __o=$(eval \"$2\" 2>&1) && echo \"cosmicapk: $1: PASS\" || { echo \"cosmicapk: $1: FAIL: $(echo $__o | tail -c 400)\"; __f=1; }; }; "
+                   + " ".join(f"t {n} {_shlex.quote(c)};" for n, c in _CA_TESTS) + " test $__f = 0")
+
 # lane svc: runit (runsvdir started by init) supervises /etc/service. sshd is up under it; SIGKILL on its supervised pid
 # brings a new one within SVC_N seconds; a service that exits at once is restarted at most about once a second
 # (runsv's own pause), not in a tight loop. The throw-away services live in /etc/service/svctest-* and are removed again.
@@ -515,6 +534,7 @@ SUITES = {
     "svc": [SVC_CHECK],
     "sysbus": [SYSBUS_CHECK],
     "e2fs": [E2FS_CHECK],
+    "cosmicapk": [COSMICAPK_CHECK],
     "priv": ["/bin/privtest"],
     "memtest5": ["/bin/memtest"] * 5,
     "memtest25": ["/bin/memtest"] * 25,

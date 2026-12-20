@@ -372,4 +372,4 @@ held so:libudev.so.1 cosmic-settings-daemon
 held so:libudev.so.1 libgudev
 held so:libudev.so.1 libinput-libs
 held so:libudev.so.1 v4l-utils
-generated 27dd0e12f8be056137e67da66da8692caf1c0290552d7479b7899b04a0288e98
+generated fa09125bff40d656eb968089fa18c252e484d7bc8d05d0a9599c6e2b65f29c94

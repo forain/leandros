@@ -742,6 +742,8 @@ def _owned(R):
     return files, dirs
 
 
+# per-machine state a package post-install made in the scratch root: never part of an image
+UNOWNED_NEVER = ("etc/machine-id", "var/lib/dbus/machine-id")
 UNOWNED_SKIP = ("lib/apk", "etc/apk", "var", "proc", "sys", "dev", "run", "tmp")
 
 
@@ -770,7 +772,7 @@ def _unowned(R, G, cap=None):
                  and (rel_d + "/" + d).lstrip("/") not in UNOWNED_SKIP]
         for n in fn + [d for d in os.listdir(dp) if os.path.islink(os.path.join(dp, d)) and d not in fn]:
             rel = (rel_d + "/" + n).lstrip("/")
-            if rel in files:
+            if rel in files or rel in UNOWNED_NEVER:
                 continue
             src = os.path.join(dp, n)
             st = os.lstat(src)

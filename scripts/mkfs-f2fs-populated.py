@@ -11,6 +11,7 @@ import sys
 import os
 import subprocess
 import soundfont
+import cosmicapk_check
 
 def _image_missing(what):
     """A required payload is absent: fail the build, do not ship a broken image.
@@ -677,6 +678,8 @@ def main():
         # The system bus (dbus-daemon drops to this user; the launch helper is root:messagebus). Alpine's dbus
         # pre-install would create it with adduser; mkfs does not run maintainer scripts.
         b"messagebus:x:106:106:messagebus:/dev/null:/sbin/nologin\n"
+        # geoclue's pre-install (adduser -S -H -h /var/lib/geoclue) is not run at mkfs either
+        b"geoclue:x:107:107:geoclue:/var/lib/geoclue:/sbin/nologin\n"
     )
     etc_files.append(("passwd", passwd_bytes, 0o100644))
     # Subordinate id ranges for containers, read by newuidmap/newgidmap
@@ -730,6 +733,7 @@ def main():
         b"nobody:x:65534:\n"
         b"nogroup:x:65533:\n"
         b"messagebus:x:106:\n"
+        b"geoclue:x:107:\n"
     ), 0o100644))
 
     # /etc/shadow — /bin/login's only source of password hashes. Salts are
@@ -746,6 +750,7 @@ def main():
         "cosmic-greeter:!:20000:0:99999:7:::\n"
         "nobody:!:20000:0:99999:7:::\n"
         "messagebus:!:20000:0:99999:7:::\n"
+        "geoclue:!:20000:0:99999:7:::\n"
     )
     etc_files.append(("shadow", shadow_lines.encode('ascii'), 0o100600))
 
@@ -852,10 +857,9 @@ def main():
     m4_lib_dir = f"{m4_root}/usr/lib"
     # libseat.so.1 / libudev.so.1 are the two shims whose C source is tracked
     # (ports/input-stack/shims) and built by ports/input-stack/build-shims.sh,
-    # wired into the normal build via scripts/build-all.sh. Prefer that fresh
-    # output over the m4-input-ship blob so a tracked-source edit can never
-    # again be silently absent from the image; fall back to the blob if the
-    # shim wasn't rebuilt this run (e.g. toolchain unavailable). The other libraries
+    # wired into the normal build via scripts/build-all.sh. Only that fresh
+    # output is used (a missing shim is fatal for every caller, no old-blob fallback), so a
+    # tracked-source edit can never be silently absent from the image. The other libraries
     # here (libxkbcommon, libinput, ...) are upstream C, not built from this
     # repo, and always come from the blob.
     shim_build_dir = f"target/input-stack-sysroot/{arch}/usr/lib"
@@ -863,11 +867,12 @@ def main():
     # libinput quirks are Alpine packages now (ports/alpine/world).
     for so in ("libseat.so.1", "libudev.so.1"):
         built = f"{shim_build_dir}/{so}"
-        p = built if os.path.exists(built) else f"{m4_lib_dir}/{so}"
-        if os.path.exists(p):
-            usr_lib_files.append((so, p, 0o100755))
-        elif so in ("libseat.so.1", "libudev.so.1"):
-            _image_missing(f"{so} (neither {built} nor {p}; run ports/input-stack/build-shims.sh, needs the clang toolchain)")
+        if not os.path.exists(built):
+            # no silent fallback to the old m4-input-ship blob for any caller (build-all, pi-sync, dev-sync): a stale
+            # shim passes a boot and breaks input/seat later
+            sys.exit(f"mkfs: {built} missing: run ports/input-stack/build-shims.sh (or build-all.sh); "
+                     f"the old {m4_lib_dir}/{so} blob is no longer used")
+        usr_lib_files.append((so, built, 0o100755))
     # Recursively enumerate the /usr/share data tree. m4_share_files holds
     # (image_dir_abspath, name, hostpath); m4_share_dirs holds every directory
     # (and its ancestors down to /usr/share) that must be created. Directory
@@ -2326,24 +2331,7 @@ def main():
         # disk. Pop is also inherited by Cosmic but not staged; that is a spec-legal
         # no-op, not something hicolor needs to cover.
         m4_share_dirs.add("/usr/share/icons/hicolor")
-        _hicolor_index = (
-            b"[Icon Theme]\n"
-            b"Name=Hicolor\n"
-            b"Comment=Fallback icon theme\n"
-            b"Hidden=true\n"
-            b"Directories=16x16/apps,24x24/apps,32x32/apps,48x48/apps,64x64/apps,"
-            b"128x128/apps,256x256/apps,scalable/apps,scalable/status\n"
-            b"\n"
-            b"[16x16/apps]\nSize=16\nContext=Applications\nType=Fixed\n\n"
-            b"[24x24/apps]\nSize=24\nContext=Applications\nType=Fixed\n\n"
-            b"[32x32/apps]\nSize=32\nContext=Applications\nType=Fixed\n\n"
-            b"[48x48/apps]\nSize=48\nContext=Applications\nType=Fixed\n\n"
-            b"[64x64/apps]\nSize=64\nContext=Applications\nType=Fixed\n\n"
-            b"[128x128/apps]\nSize=128\nContext=Applications\nType=Fixed\n\n"
-            b"[256x256/apps]\nSize=256\nContext=Applications\nType=Fixed\n\n"
-            b"[scalable/apps]\nSize=48\nMinSize=8\nMaxSize=512\nContext=Applications\nType=Scalable\n\n"
-            b"[scalable/status]\nSize=48\nMinSize=8\nMaxSize=512\nContext=Status\nType=Scalable\n"
-        )
+        _hicolor_index = cosmicapk_check.HICOLOR_INDEX
         m4_share_files.append(("/usr/share/icons/hicolor", "index.theme", _hicolor_index))
         print(f"  icon themes total: {_icon_file_count} file(s), "
               f"{_icon_byte_count / 1024 / 1024:.2f} MiB, from {cosmic_epoch_icons}")
@@ -2820,6 +2808,7 @@ def main():
     # entry whose image path a package owns is dropped.
     # shadow-subids ships empty /etc/subuid|subgid; ours (etc_files) carry the rootless ranges
     _ap_entries = [e for e in _ap_entries if e["path"] not in ("/etc/subuid", "/etc/subgid")]
+    _win_owners = set()
     if not COSMIC_SRC:
         # COSMIC glue that stays ours over the packages' copies: the session entry (greetd runs start-cosmic-leandros), the
         # portal frontend's activation wrapper + service file (starts the cosmic backend first, ports/portal/data).
@@ -2828,13 +2817,56 @@ def main():
                      "/usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service",
                      "/usr/share/xdg-desktop-portal/portals.conf",
                      "/usr/libexec/xdg-desktop-portal-launch"}
+        # the panel's wings list with the Workspaces applet added (the packaged list has the app button only); the
+        # applet comes from the package, so the /bin compat symlinks do not exist yet when the COSMIC_SRC test above runs
+        _ws_applet = any(e["path"] == "/usr/bin/cosmic-applet-workspaces" for e in _ap_entries)
+        if _ws_applet:
+            _ours_win.add("/usr/share/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_wings")
         # busd + dbus-run-session + session.conf + the sysbus .service files (m5 session ship) are ours; the dbus package the
         # cosmic closure pulls in owns some of the same paths (dbus-run-session would start dbus-daemon, which we do not run)
         for _dp, _dn, _fns in os.walk(m5_arch_root):
             for _fn in _fns:
                 _ours_win.add("/" + os.path.relpath(os.path.join(_dp, _fn), m5_arch_root))
+        # base owns these paths now: the packages that shipped them must be allowed to overwrite them again (reinstall)
+        _win_owners.update(e["pkg"] for e in _ap_entries if e["path"] in _ours_win and e.get("pkg"))
         _ap_entries = [e for e in _ap_entries if e["path"] not in _ours_win]
         m4_share_dirs.update(("/usr/share/dbus-1", "/usr/share/dbus-1/services", "/usr/share/xdg-desktop-portal"))
+        if _ws_applet:
+            m4_share_dirs.update(("/usr/share/cosmic", "/usr/share/cosmic/com.system76.CosmicPanel.Panel",
+                                  "/usr/share/cosmic/com.system76.CosmicPanel.Panel/v1"))
+            m4_share_files.append(("/usr/share/cosmic/com.system76.CosmicPanel.Panel/v1", "plugins_wings",
+                                   "ports/cosmic-applets-panel/panel_plugins_wings"))
+        # cosmic-initial-setup autostarts on every first login (it creates accounts; our image has its own): the package's
+        # autostart entry is overridden by a Hidden=true one owned by the base (the package may overwrite it again, see _win_owners)
+        _is_auto = "/etc/xdg/autostart/com.system76.CosmicInitialSetup.desktop"
+        if any(e["path"] == _is_auto for e in _ap_entries):
+            _win_owners.update(e["pkg"] for e in _ap_entries if e["path"] == _is_auto and e.get("pkg"))
+            _ap_entries = [e for e in _ap_entries if e["path"] != _is_auto]
+            m4_share_dirs.update(("/etc/xdg", "/etc/xdg/autostart"))
+            m4_share_files.append(("/etc/xdg/autostart", "com.system76.CosmicInitialSetup.desktop",
+                                   b"[Desktop Entry]\nType=Application\nName=COSMIC Initial Setup\nExec=cosmic-initial-setup\n"
+                                   b"Hidden=true\nNoDisplay=true\nOnlyShowIn=COSMIC\n"))
+        # hicolor/index.theme: no locked package ships it, and without it the per-component icons in
+        # hicolor/*/apps (panel, dock, launcher, settings, firefox) resolve to nothing: blank buttons
+        m4_share_dirs.update(("/usr/share/icons", "/usr/share/icons/hicolor"))
+        m4_share_files.append(("/usr/share/icons/hicolor", "index.theme", cosmicapk_check.HICOLOR_INDEX))
+        # cosmic-panel's CosmicPanelConfig has two keys the packaged default schema lacks (padding_overlap,
+        # keep_style_on_maximize): a missing key makes the config load fail and the panel rewrites every key into
+        # ~/.config/cosmic before it connects (9-14 s on first login, the panel then steals the first terminal's focus)
+        import tempfile as _tf2
+        _gen2 = _tf2.mkdtemp(prefix="cosmic-panel-defaults-")
+        _ap_have = {e["path"] for e in _ap_entries if e["kind"] != "dir"}
+        for _entry in ("Panel", "Dock"):
+            _sd = f"/usr/share/cosmic/com.system76.CosmicPanel.{_entry}/v1"
+            if f"{_sd}/name" not in _ap_have:
+                continue
+            for _key, _val in (("padding_overlap", "0.5"), ("keep_style_on_maximize", "false")):
+                if f"{_sd}/{_key}" in _ap_have:
+                    continue
+                _hp = os.path.join(_gen2, f"{_entry}-{_key}")
+                with open(_hp, "w") as _f:
+                    _f.write(_val)
+                m4_share_files.append((_sd, _key, _hp))
         m4_share_files.append(("/usr/share/dbus-1/services", "org.freedesktop.portal.Desktop.service",
                                os.path.join(_glue, "org.freedesktop.portal.Desktop.service")))
         m4_share_files.append(("/usr/share/xdg-desktop-portal", "portals.conf", os.path.join(_glue, "portals.conf")))
@@ -2890,6 +2922,9 @@ def main():
     for _lst in (m4_share_files, m5_exec_files):
         _base_paths |= {t[0] + "/" + t[1] for t in _lst}
     _ap_gen = [e for e in _ap_gen if e["path"] not in _ap_owned and e["path"] not in _base_paths]
+    # no machine-id in the image: every installation would share one. The dbus service creates it on the first boot.
+    _ap_gen = [e for e in _ap_gen if e["path"] not in cosmicapk_check.MACHINE_IDS]
+    _ap_entries = [e for e in _ap_entries if e["path"] not in cosmicapk_check.MACHINE_IDS]
     # podman: storage.conf is ours (vfs default until overlay works; ports/podman/storage.conf)
     _podconf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "podman", "storage.conf")
     for e in _ap_entries:
@@ -3017,6 +3052,20 @@ def main():
     # A name is satisfied if any staged icon's stem matches it — freedesktop
     # resolves Icon= by stem, and one name legitimately has several files
     # (…Tiling.On.svg / …Tiling.Off.svg back …Tiling-symbolic).
+    if not COSMIC_SRC:
+        _chk_files = {e["path"]: e["host"] for e in _ap_entries + _ap_gen if e["kind"] == "file"}
+        _chk_paths = {e["path"] for e in _ap_entries + _ap_gen if e["kind"] != "dir"}
+        for _d, _n, _p in m4_share_files:
+            _chk_files[_d + "/" + _n] = _p
+            _chk_paths.add(_d + "/" + _n)
+        _chk_paths.update(("/etc/" + t[0]) for t in etc_files)
+        _bad_ids = cosmicapk_check.machine_id_paths(_chk_paths)
+        if _bad_ids:
+            sys.exit(f"mkfs: {_bad_ids} in the image: a shared machine-id (the dbus service creates one on first boot)")
+        _bad_icons = cosmicapk_check.unresolved_icons(_chk_files)
+        if _bad_icons:
+            sys.exit(f"mkfs: {len(_bad_icons)} packaged .desktop Icon= name(s) resolve through no indexed theme: "
+                     + ", ".join(sorted(_bad_icons)[:12]))
     _icon_stems = set()
     for _d, _n, _p in m4_share_files:
         if "/icons/" in _d and _n.endswith((".svg", ".png")):
@@ -3326,7 +3375,8 @@ def main():
                   for o in [dir_owner.get(ino, (0o040755, 0, 0))]}
         _db = apkdb.build_installed(_files, _dmeta, _provs, arch, BUILD_TIME,
                                     depends=["musl"],
-                                    owned_elsewhere=frozenset(_ap_owned))
+                                    owned_elsewhere=frozenset(_ap_owned),
+                                    replaces=tuple(sorted(set(apkdb.BASE_REPLACES) | _win_owners)))
         _vdb = alpinepkgs.db_files(_ap_pkgs, _ap_stanzas)
         _bad = apkdb.check_deps(apkdb.parse_db(_db + _vdb["installed"]), [])
         if _bad:
