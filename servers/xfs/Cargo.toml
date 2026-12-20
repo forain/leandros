@@ -1,6 +1,6 @@
-# Read-only XFS filesystem server (lane xfsrosrv). The server has no write path: it links the
-# read-only `xfs-core` parsers, reads the disk through `drivers::blkdev::raw_read` only, and the
-# mount fences the device against writes from everyone else (`drivers::blkdev::fence_ro`).
+# XFS filesystem server (lane xfsrosrv; read-write mount behind xfs.rw=1, lane xfsw7a). Read-only by default: it links the
+# read-only `xfs-core` parsers, reads the disk through `drivers::blkdev::raw_read` and the mount fences the device against
+# writes from everyone else (`drivers::blkdev::fence_ro`). A read-write mount owns the fence and writes through `kenv.rs` only.
 [package]
 name = "xfs-server"
 version.workspace = true
@@ -12,7 +12,7 @@ crate-type = ["rlib"]
 [features]
 default = ["kernel"]
 # Built into the kernel: kenv.rs calls the block layer, mm and vfs directly.
-kernel = ["dep:mm", "dep:drivers", "dep:vfs-server"]
+kernel = ["dep:mm", "dep:drivers", "dep:vfs-server", "dep:sched"]
 # Built as the loadable module modules/xfs: kenv.rs calls the kapi_* file-system group (kmod-fs).
 module = ["dep:kmod-fs", "dep:kmod-rt"]
 
@@ -20,6 +20,7 @@ module = ["dep:kmod-fs", "dep:kmod-rt"]
 # kernel crates: named by src/kenv.rs only (the module seam)
 mm         = { path = "../../mm", optional = true }
 drivers    = { path = "../../drivers", optional = true }
+sched      = { path = "../../sched", optional = true }
 spin       = "0.9"
 vfs-server = { path = "../vfs", optional = true }
 kmod-fs    = { path = "../../lib/kmod-fs", optional = true }

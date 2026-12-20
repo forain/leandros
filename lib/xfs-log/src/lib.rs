@@ -24,6 +24,7 @@ pub mod ops_ns;
 pub mod attr;
 pub mod resv;
 pub mod ops_data;
+pub mod rwgate;
 
 pub use items::*;
 pub use log::*;
