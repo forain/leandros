@@ -243,6 +243,17 @@ pub fn f2fs_label_is(_idx: usize, _label: &str) -> bool { false }
 /// Absolute byte range of device `idx` the mounted root filesystem occupies.
 pub fn busy_range(idx: usize) -> Option<(u64, u64)> { crate::sdhci::busy_range(idx) }
 
+/// Would a raw write of `len` bytes at `off` of device `idx` overlap the mounted root? (The facade has
+/// one busy range per device.)
+pub fn busy_hits(idx: usize, off: u64, len: usize) -> bool {
+    len != 0 && busy_range(idx).map_or(false, |(s, l)| off < s.saturating_add(l) && s < off.saturating_add(len as u64))
+}
+/// Test hook stubs (no registry on the SD facade; ktest skips before using them).
+#[doc(hidden)]
+pub fn root_override(_idx: usize, _fs_bytes: u64) -> (usize, u64) { (usize::MAX, 0) }
+#[doc(hidden)]
+pub fn root_override_restore(_old: (usize, u64)) {}
+
 // Runtime partition-table changes (BLKPG/BLKRRPART): the SD-card path has no
 // kernel registry to update; the VFS owns its partition nodes.
 pub fn part_add(_disk: usize, _pno: u32, _start: u64, _bytes: u64) -> Result<usize, BlkErr> { Err(BlkErr::Unsupported) }
@@ -270,6 +281,18 @@ pub fn dma_epoch(_dev_idx: usize) -> u64 { 0 }
 pub fn has_xfs(_dev_idx: usize) -> bool { false }
 pub fn fence_ro(_idx: usize) {}
 pub fn unfence(_idx: usize) {}
+pub fn is_fenced(_idx: usize) -> bool { false }
+
+// Owned fence and sector-granular flagged writes (lane xfsw2): no raw access here, so every write is refused.
+pub use crate::blockdev::RawWriteErr;
+/// Never the proof of anything on this build: `raw_write_flags` refuses with or without it.
+#[derive(Debug)]
+pub struct FenceOwner(());
+pub fn fence_owned(_idx: usize) -> FenceOwner { FenceOwner(()) }
+pub fn fence_owner_valid(_o: &FenceOwner) -> bool { false }
+pub fn fence_release(_o: &FenceOwner) {}
+pub fn raw_write_flags(_idx: usize, _byte_off: u64, _buf: &[u8], _flags: u32, _owner: Option<&FenceOwner>)
+    -> Result<(), RawWriteErr> { Err(RawWriteErr::NoDevice) }
 
 /// Write plug with the same API as the registry-backed `blkdev::Batch`. The SD card is driven
 /// by PIO one block at a time and has no queueing, so every write completes before `write`

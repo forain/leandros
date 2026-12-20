@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 18] = ["msrcall", "blkbatch", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace"];
+const EXTRA: [&str; 19] = ["msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -106,6 +106,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "gpulock" => t_gpulock(),
             "kvmmem" => t_kvmmem(),
             "blkbatch" => t_blkbatch(),
+            "blkfua" => t_blkfua(),
             "pinrace" => t_pinrace(),
             "irqpanic" => t_irqpanic(),
             "spinfw" => t_spinfw(fw.as_deref()),
@@ -3389,5 +3390,234 @@ fn t_blkbatch() -> T {
     let (ser, bat) = (t1 - t0, t2 - t1);
     say!("blkbatch: 16 MiB as 4 KiB writes: serial {} ms, batch {} ms", ser / 1_000_000, bat / 1_000_000);
     t.check(bat <= ser, "batch not slower than serial");
+    t
+}
+
+// ── blkfua (lane xfsw2) ──────────────────────────────────────────────────────
+/// A memory disk with a volatile write cache, an event log and fault switches: plain writes sit in the
+/// cache until `flush`, a crash drops the cache, a FUA write on `native` goes straight to the media.
+struct MockCore {
+    media: spin::Mutex<Vec<u8>>,
+    cache: spin::Mutex<Vec<(usize, Vec<u8>)>>,
+    /// (kind: 0 write / 1 flush, fua bit, byte offset, length)
+    ev: spin::Mutex<Vec<(u8, bool, u64, usize)>>,
+    fail_flush: AtomicBool,
+    fail_write: AtomicBool,
+}
+impl MockCore {
+    const SS: usize = 512;
+    fn new(sectors: usize) -> MockCore {
+        MockCore { media: spin::Mutex::new(alloc::vec![0u8; sectors * Self::SS]), cache: spin::Mutex::new(Vec::new()),
+                   ev: spin::Mutex::new(Vec::new()), fail_flush: AtomicBool::new(false), fail_write: AtomicBool::new(false) }
+    }
+    fn sectors(&self) -> u64 { (self.media.lock().len() / Self::SS) as u64 }
+    fn read(&self, lba: u64, buf: &mut [u8]) {
+        let o = lba as usize * Self::SS;
+        buf.copy_from_slice(&self.media.lock()[o..o + buf.len()]);
+        for (co, d) in self.cache.lock().iter() {
+            let (a, b) = ((*co).max(o), (*co + d.len()).min(o + buf.len()));
+            if a < b { buf[a - o..b - o].copy_from_slice(&d[a - co..b - co]); }
+        }
+    }
+    fn put(&self, lba: u64, buf: &[u8], fua: bool, direct: bool) -> Result<(), drivers::blockdev::BlkErr> {
+        if self.fail_write.load(Ordering::SeqCst) { return Err(drivers::blockdev::BlkErr::Io); }
+        let o = lba as usize * Self::SS;
+        self.ev.lock().push((0, fua, o as u64, buf.len()));
+        if direct { self.media.lock()[o..o + buf.len()].copy_from_slice(buf); }
+        else { self.cache.lock().push((o, buf.to_vec())); }
+        Ok(())
+    }
+    fn do_flush(&self) -> Result<(), drivers::blockdev::BlkErr> {
+        if self.fail_flush.load(Ordering::SeqCst) { return Err(drivers::blockdev::BlkErr::Io); }
+        self.ev.lock().push((1, false, 0, 0));
+        let mut m = self.media.lock();
+        for (co, d) in self.cache.lock().drain(..) { m[co..co + d.len()].copy_from_slice(&d); }
+        Ok(())
+    }
+    /// Power cut: the cache is lost, the media stays.
+    fn crash(&self) { self.cache.lock().clear(); }
+    fn events(&self) -> Vec<(u8, bool, u64, usize)> { core::mem::take(&mut *self.ev.lock()) }
+    fn media_at(&self, lba: u64) -> u8 { self.media.lock()[lba as usize * Self::SS] }
+}
+/// No native FUA: the trait default (write + flush) applies.
+struct MockPlain(MockCore);
+/// Native FUA (the NVMe shape): the FUA write bypasses the cache.
+struct MockNative(MockCore);
+macro_rules! mock_common {
+    () => {
+        fn sector_size(&self) -> u32 { 512 }
+        fn capacity_sectors(&self) -> u64 { self.0.sectors() }
+        fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), drivers::blockdev::BlkErr> { self.0.read(lba, buf); Ok(()) }
+        fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), drivers::blockdev::BlkErr> { self.0.put(lba, buf, false, false) }
+        fn flush(&self) -> Result<(), drivers::blockdev::BlkErr> { self.0.do_flush() }
+        fn removable(&self) -> bool { false }
+        fn name_class(&self) -> &'static str { "vd" }
+    };
+}
+impl drivers::blockdev::BlockDevice for MockPlain { mock_common!(); }
+impl drivers::blockdev::BlockDevice for MockNative {
+    mock_common!();
+    fn supports_fua(&self) -> bool { true }
+    fn write_sectors_flags(&self, lba: u64, buf: &[u8], flags: u32) -> Result<(), drivers::blockdev::BlkErr> {
+        use drivers::blockdev::{WRITE_FUA, WRITE_PREFLUSH};
+        if flags & WRITE_PREFLUSH != 0 { self.0.do_flush()?; }
+        self.0.put(lba, buf, flags & WRITE_FUA != 0, flags & WRITE_FUA != 0)
+    }
+}
+
+/// `ktest=blkfua`: `blkdev::raw_write_flags` and the owned write fence, on memory disks with a volatile
+/// cache (event order, crash cut, fault injection) and, with `ktest.blkdev=<name>`, on a real scratch disk.
+fn t_blkfua() -> T {
+    use drivers::blkdev::{self, RawWriteErr as E};
+    use drivers::blockdev::{WRITE_FUA as FUA, WRITE_PREFLUSH as PRE};
+    let mut t = T::new("blkfua");
+    let plain: &'static MockPlain = alloc::boxed::Box::leak(alloc::boxed::Box::new(MockPlain(MockCore::new(128))));
+    let native: &'static MockNative = alloc::boxed::Box::leak(alloc::boxed::Box::new(MockNative(MockCore::new(128))));
+    let rp = blkdev::register(plain);
+    if matches!(rp, Err(drivers::blockdev::BlkErr::Unsupported)) { t.skip("no runtime block registry on this build (SD-card facade)"); return t; }
+    let (Ok(ip), Ok(inat)) = (rp, blkdev::register(native)) else { t.check(false, "mock disks register"); return t; };
+    let sec = |b: u8| alloc::vec![b; 512];
+    let (w, f) = (0u8, 1u8);
+    let kinds = |c: &MockCore| -> Vec<(u8, bool)> { c.events().iter().map(|e| (e.0, e.1)).collect() };
+    let c = &plain.0;
+    c.events();
+    // 1. Flags and event order on a device without native FUA.
+    t.check(blkdev::raw_write_flags(ip, 3 * 512, &sec(0x11), 0, None).is_ok(), "plain 512 B write ok");
+    t.check(kinds(c) == [(w, false)], "no flags: one write, no flush (negative control for FUA)");
+    t.check(blkdev::raw_write_flags(ip, 4 * 512, &sec(0x22), FUA, None).is_ok(), "FUA write ok");
+    t.check(kinds(c) == [(w, false), (f, false)], "FUA without native support = write then flush");
+    t.check(blkdev::raw_write_flags(ip, 5 * 512, &sec(0x33), PRE, None).is_ok(), "PREFLUSH write ok");
+    t.check(kinds(c) == [(f, false), (w, false)], "PREFLUSH = flush then write, no flush after");
+    t.check(blkdev::raw_write_flags(ip, 6 * 512, &sec(0x44), PRE | FUA, None).is_ok(), "PREFLUSH|FUA write ok");
+    t.check(kinds(c) == [(f, false), (w, false), (f, false)], "PREFLUSH|FUA = flush, write, flush");
+    // 2. Crash cut: a FUA write is kept, a plain one is lost (negative control).
+    blkdev::raw_write_flags(ip, 10 * 512, &sec(0xA1), FUA, None).unwrap();
+    blkdev::raw_write_flags(ip, 11 * 512, &sec(0xB2), 0, None).unwrap();
+    c.crash();
+    t.check(c.media_at(10) == 0xA1, "crash after FUA write keeps the data");
+    t.check(c.media_at(11) == 0, "crash after plain write loses it (negative control)");
+    c.events();
+    // 3. Granularity: 512 B alone, no read-modify-write, refusals touch nothing.
+    for i in 20..25u64 { blkdev::raw_write_flags(ip, i * 512, &sec(0xC0 + i as u8), FUA, None).unwrap(); }
+    c.events();
+    blkdev::raw_write_flags(ip, 22 * 512, &sec(0xEE), FUA, None).unwrap();
+    let ev = c.events();
+    t.check(ev.iter().filter(|e| e.0 == 0).count() == 1 && ev[0].2 == 22 * 512 && ev[0].3 == 512, "one 512 B device write, no read-modify-write");
+    t.check([20u64, 21, 23, 24].iter().all(|&i| c.media_at(i) == 0xC0 + i as u8) && c.media_at(22) == 0xEE, "neighbouring sectors untouched");
+    let b = sec(1);
+    t.check(blkdev::raw_write_flags(ip, 100, &b, 0, None) == Err(E::Unaligned), "unaligned offset refused");
+    t.check(blkdev::raw_write_flags(ip, 512, &b[..100], 0, None) == Err(E::Unaligned), "sub-sector length refused");
+    t.check(blkdev::raw_write_flags(ip, 512, &[], 0, None) == Err(E::Unaligned), "empty write refused");
+    t.check(blkdev::raw_write_flags(ip, 128 * 512, &b, 0, None) == Err(E::OutOfRange), "past the end refused");
+    t.check(blkdev::raw_write_flags(ip, 512, &b, 0x80, None) == Err(E::BadFlags), "unknown flag refused");
+    t.check(c.events().is_empty(), "refused writes reached the device never");
+    // 4. Errors come back; a failed pre-flush stops the write; a failed post-flush fails the FUA write.
+    c.fail_flush.store(true, Ordering::SeqCst);
+    t.check(blkdev::raw_write_flags(ip, 30 * 512, &b, PRE, None) == Err(E::Io(drivers::blockdev::BlkErr::Io)), "failed PREFLUSH is an error");
+    t.check(c.events().is_empty(), "failed PREFLUSH: the write was not issued");
+    t.check(blkdev::raw_write_flags(ip, 31 * 512, &b, FUA, None).is_err(), "FUA whose emulating flush fails is an error, not Ok");
+    t.check(blkdev::raw_write_flags(ip, 32 * 512, &b, 0, None).is_ok(), "same write without FUA does not need the flush (negative control)");
+    c.fail_flush.store(false, Ordering::SeqCst);
+    c.fail_write.store(true, Ordering::SeqCst);
+    t.check(blkdev::raw_write_flags(ip, 33 * 512, &b, FUA, None).is_err(), "failed write is an error");
+    c.fail_write.store(false, Ordering::SeqCst);
+    c.events();
+    // 5. Native FUA: one write with the FUA bit, no flush, and it survives a crash.
+    let n = &native.0;
+    n.events();
+    blkdev::raw_write_flags(inat, 7 * 512, &sec(0x77), FUA, None).unwrap();
+    t.check(kinds(n) == [(w, true)], "native FUA: single write with the FUA bit, no flush");
+    blkdev::raw_write_flags(inat, 8 * 512, &sec(0x88), 0, None).unwrap();
+    n.crash();
+    t.check(n.media_at(7) == 0x77 && n.media_at(8) == 0, "native: FUA data survives the cut, plain data does not");
+    // 6. Owned fence.
+    let tok = blkdev::fence_owned(ip);
+    t.check(blkdev::fence_owner_valid(&tok), "token valid while fenced");
+    t.check(blkdev::raw_write_flags(ip, 40 * 512, &sec(0x5A), FUA, Some(&tok)).is_ok() && c.media_at(40) == 0x5A, "owner writes its fenced device with FUA");
+    t.check(blkdev::raw_write_flags(ip, 41 * 512, &b, FUA, None) == Err(E::Fenced), "another writer through raw_write_flags is refused");
+    t.check(!blkdev::raw_write(ip, 41 * 512, &b, false), "raw_write refused as before");
+    t.check(!blkdev::write_block(ip, 3, &[0u8; 4096]) && !blkdev::write_blocks(ip, 3, &[0u8; 4096]) && !blkdev::write_blocks_flags(ip, 3, &[0u8; 4096], FUA), "write_block(s)(_flags) refused as before");
+    t.check(blkdev::read_only(ip), "entry reports read-only to everyone else");
+    t.check(blkdev::raw_write_flags(inat, 41 * 512, &b, 0, Some(&tok)) == Err(E::BadOwner), "token of another device is refused (negative control)");
+    t.check(!blkdev::is_fenced(inat), "the other device was never fenced");
+    let tok2 = blkdev::fence_owned(ip);
+    t.check(blkdev::raw_write_flags(ip, 42 * 512, &b, 0, Some(&tok)) == Err(E::Fenced), "a second fence on the entry shuts the first owner out");
+    blkdev::fence_release(&tok2);
+    t.check(blkdev::raw_write_flags(ip, 42 * 512, &b, 0, Some(&tok)).is_ok(), "owner writes again once the second fence is gone");
+    blkdev::fence_ro(ip);
+    t.check(blkdev::raw_write_flags(ip, 43 * 512, &b, 0, Some(&tok)) == Err(E::Fenced), "a plain ro fence next to the owned one refuses the owner too");
+    blkdev::unfence(ip); // drops the plain one first, the owned fence stays
+    t.check(blkdev::fence_owner_valid(&tok) && blkdev::raw_write_flags(ip, 43 * 512, &b, 0, Some(&tok)).is_ok(), "unfence took the plain reference, the owner's survives");
+    // umount: unfence(idx) lifts the owned fence; the token is dead for good.
+    blkdev::unfence(ip);
+    t.check(!blkdev::fence_owner_valid(&tok), "token invalid after unfence (umount / forced umount / unload)");
+    t.check(blkdev::raw_write_flags(ip, 44 * 512, &b, 0, Some(&tok)) == Err(E::BadOwner), "stale token refused");
+    let tok3 = blkdev::fence_owned(ip);
+    t.check(blkdev::raw_write_flags(ip, 44 * 512, &b, 0, Some(&tok)) == Err(E::BadOwner), "stale token stays dead after a new fence of the same device");
+    t.check(blkdev::raw_write_flags(ip, 44 * 512, &b, 0, Some(&tok3)).is_ok(), "the new owner works (negative control)");
+    blkdev::fence_release(&tok3);
+    blkdev::fence_release(&tok3);
+    t.check(blkdev::raw_write_flags(ip, 45 * 512, &b, 0, None).is_ok() && blkdev::raw_write(ip, 46 * 512, &b, false), "unfenced: ordinary writers work again");
+    t.check(blkdev::raw_write_flags(ip, 45 * 512, &b, 0, Some(&tok3)) == Err(E::BadOwner), "released token refused");
+    // Two fenced partitions of one disk: a whole-disk writer is kept out of both, the smaller one included.
+    match (blkdev::part_add(ip, 1, 8 * 512, 16 * 512), blkdev::part_add(ip, 2, 32 * 512, 64 * 512)) {
+        (Ok(p1), Ok(p2)) => {
+            let (k1, k2) = (blkdev::fence_owned(p1), blkdev::fence_owned(p2));
+            c.events();
+            let blk = [0u8; 4096];
+            t.check(blkdev::raw_write_flags(ip, 8 * 512, &b, 0, None) == Err(E::Fenced) && blkdev::raw_write_flags(ip, 40 * 512, &b, 0, None) == Err(E::Fenced)
+                && !blkdev::raw_write(ip, 8 * 512, &b, false), "whole disk: raw writes into either fenced partition refused");
+            t.check(!blkdev::write_block(ip, 1, &blk) && !blkdev::write_blocks(ip, 2, &blk) && !blkdev::write_blocks(ip, 5, &blk) && !blkdev::write_blocks_flags(ip, 1, &blk, FUA),
+                "whole disk: 4096-block writes into either fenced partition refused");
+            t.check(c.events().is_empty(), "whole disk: none of them reached the device");
+            t.check(blkdev::write_block(ip, 3, &blk) && blkdev::raw_write_flags(ip, 0, &b, 0, None).is_ok(), "whole disk: the gaps stay writable (negative control)");
+            t.check(blkdev::raw_write_flags(p1, 0, &b, 0, Some(&k1)).is_ok() && blkdev::raw_write_flags(p2, 0, &b, 0, Some(&k2)).is_ok()
+                && blkdev::raw_write_flags(p1, 0, &b, 0, Some(&k2)) == Err(E::BadOwner), "each partition's owner writes its own partition only");
+            blkdev::fence_release(&k1);
+            // The mounted root (p1) next to a fenced mounted partition (p2): the VFS busy check must see
+            // BOTH ranges of the whole disk, not just the larger one (the fence).
+            let old = blkdev::root_override(p1, 16 * 512);
+            let hits = |off: u64, len: usize| blkdev::busy_hits(ip, off, len);
+            t.check(hits(8 * 512, 512) && hits(23 * 512, 512) && hits(0, 9 * 512), "busy: whole-disk write over the mounted root refused although a bigger fence exists");
+            t.check(hits(32 * 512, 512) && hits(95 * 512, 512) && hits(30 * 512, 4 * 512), "busy: whole-disk write over the fenced partition refused");
+            t.check(hits(4 * 512, 8 * 512) && hits(20 * 512, 16 * 512), "busy: a write spanning a gap and a busy range refused");
+            t.check(!hits(0, 8 * 512) && !hits(24 * 512, 8 * 512) && !hits(96 * 512, 512) && !hits(0, 0), "busy: gaps and unmounted space stay writable (negative control)");
+            blkdev::root_override_restore(old);
+            t.check(!hits(8 * 512, 512) && hits(40 * 512, 512), "busy: without the root only the fence remains");
+            blkdev::fence_release(&k2);
+        }
+        _ => t.check(false, "mock partitions added"),
+    }
+    blkdev::remove_disk(ip);
+    blkdev::remove_disk(inat);
+    // 7. A real scratch disk, when one was given.
+    if let Some(want) = crate::boot_cmdline().and_then(|c| opt(c, "ktest.blkdev")) {
+        // The scratch disk is exactly 256 MiB; `want=virtio` picks the virtio disk of that size (the
+        // boot image and the others are never written).
+        let scratch = |i: usize| blkdev::raw_geometry(i).map_or(false, |g| g.1 == 256 << 20);
+        let mut idx = None;
+        for _ in 0..200 {
+            idx = if want == "virtio" { ["vda", "vdb", "vdc", "vdd", "vde", "vdf", "vdg", "vdh"].iter().filter_map(|n| blkdev::lookup_name(n)).find(|&i| scratch(i)) } else { blkdev::lookup_name(want) };
+            if idx.is_some() { break; }
+            kthread::msleep(100);
+        }
+        let Some(idx) = idx else { t.check(false, &format!("disk {} appears", want)); return t; };
+        if !scratch(idx) || blkdev::describe(idx).map_or(true, |d| d.parent.is_some()) { t.check(false, "ktest.blkdev is a whole 256 MiB scratch disk"); return t; }
+        let ss = blkdev::raw_geometry(idx).map_or(512, |g| g.0 as usize);
+        let off = 64 * 1024u64;
+        let d: Vec<u8> = (0..ss).map(|i| (i as u8) ^ 0x5C).collect();
+        t.check(blkdev::raw_write_flags(idx, off, &d, PRE | FUA, None).is_ok(), "real disk: PREFLUSH|FUA sector write ok");
+        let mut back = alloc::vec![0u8; ss];
+        t.check(blkdev::raw_read(idx, off, &mut back) && back == d, "real disk: data reads back");
+        t.check(blkdev::raw_write_flags(idx, off + 1, &d, FUA, None) == Err(E::Unaligned), "real disk: unaligned refused");
+        let tk = blkdev::fence_owned(idx);
+        let d2 = alloc::vec![0xA7u8; ss];
+        t.check(blkdev::raw_write_flags(idx, off, &d2, FUA, Some(&tk)).is_ok(), "real disk: owner writes while fenced");
+        t.check(blkdev::raw_write_flags(idx, off, &d, FUA, None) == Err(E::Fenced) && !blkdev::raw_write(idx, off, &d, false), "real disk: others refused");
+        t.check(blkdev::raw_read(idx, off, &mut back) && back == d2, "real disk: the refused write changed nothing");
+        blkdev::unfence(idx);
+        t.check(blkdev::raw_write_flags(idx, off, &d, FUA, Some(&tk)) == Err(E::BadOwner), "real disk: token dead after unfence");
+        t.check(blkdev::raw_write(idx, off, &d, false) && blkdev::raw_read(idx, off, &mut back) && back == d, "real disk: unfenced write works");
+    }
     t
 }

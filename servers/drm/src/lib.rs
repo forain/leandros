@@ -384,6 +384,9 @@ fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
         // The count is user-sized: clamp it like write(2) and fail with ENOMEM,
         // not a heap panic, when the bounce cannot be had.
         let count = count.min(0x7fff_f000);
+        // handle_write copies at most the framebuffer: bounce only that much
+        // (the return value is the copied count, as before).
+        let count = count.min(interface.write_cap());
         let mut kbuf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         if kbuf.try_reserve_exact(count).is_err() { return err_reply(-12); } // ENOMEM
         kbuf.resize(count, 0);

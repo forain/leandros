@@ -185,6 +185,10 @@ fn workload(base: &str, seed: u64, unmount: bool, fail: Option<usize>) -> Run {
     let mut dev = SimDev::new(f);
     dev.fail_write = fail;
     let mut xl = XLog::open(dev, sb.clone()).expect("open log");
+    // a tiny cache: eviction and reloads run all the time
+    if let Some(n) = std::env::var("XFS_CACHE_MAX").ok().and_then(|v| v.parse().ok()) {
+        xl.cache_max = n;
+    }
     if seed % 4 == 3 {
         xl.iclog_bytes = 1024;
     }

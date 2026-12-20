@@ -1,0 +1,83 @@
+//! Lazy umount (MNT_DETACH) support shared by every filesystem: the reaper task that finalizes detached mounts
+//! (`fscore::detach` holds the registry) and the f2fs entry. A detached mount is gone from the path tree and
+//! /proc/mounts, but its server, port, device fence and open files and mappings live until the last holder releases.
+//!
+//! Hot-path cost while nothing is detached: `kick_reap` is one relaxed load of `fscore::detach::count()`.
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Set by the paths that cannot sleep (munmap / exec teardown under the address-space spin, fast-path close); the
+/// reaper task (or the next sleepable `fscore::detach::reap`) does the actual teardown.
+static REAP_PENDING: AtomicBool = AtomicBool::new(false);
+static REAP_WQ: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
+static REAPER_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Ask for a deferred reap from a context that must not sleep.
+pub(crate) fn kick_reap() {
+    if fscore::detach::count() != 0 || kmod_fs::adapter::deferred_pending() != 0 {
+        REAP_PENDING.store(true, Ordering::Release);
+        REAP_WQ.wake_one();
+    }
+}
+
+fn reaper() -> ! {
+    extern "C" {
+        fn arch_interrupt_save() -> usize;
+        fn arch_interrupt_restore(flags: usize);
+    }
+    loop {
+        REAP_WQ.wait_event(|| REAP_PENDING.load(Ordering::Acquire));
+        if REAP_PENDING.swap(false, Ordering::AcqRel) {
+            let f = unsafe { arch_interrupt_save() };
+            fscore::detach::reap();
+            unsafe { arch_interrupt_restore(f) };
+            kmod_fs::adapter::reap_deferred();
+        }
+    }
+}
+
+/// Start the reaper task (once) and hook it to every open-file release.
+pub(crate) fn start_reaper() {
+    if REAPER_STARTED.swap(true, Ordering::AcqRel) { return; }
+    fscore::serve::set_release_hook(kick_reap);
+    fscore::detach::set_kick_hook(kick_reap);
+    if sched::spawn(reaper, 0).map(|p| sched::set_comm(p, b"serve-reap")).is_none() {
+        REAPER_STARTED.store(false, Ordering::Release);
+    }
+}
+
+/// A lazily unmounted f2fs volume. It stays in F2FS_MOUNTS under a private key (so `dev_mounted` keeps fencing the
+/// device and a remount at the same path cannot collide) and is fully live: writes through open fds and mappings,
+/// background writeback and checkpoints continue. Finalize flushes every dirty page (mapped ones included) and then
+/// runs the ordinary unmount (umount checkpoint).
+pub(crate) struct F2fsDetached { pub port: u32, pub key: &'static str, pub range: Option<(u64, u64)> }
+impl fscore::detach::Detached for F2fsDetached {
+    fn port(&self) -> u32 { self.port }
+    fn busy(&self) -> bool {
+        // Runs under the registry spinlock: no sleeping call (umount_f2fs drained the map holds already).
+        fscore::serve::get(self.port).map_or(false, |s| s.open_files() > 0) || crate::syscall::mmap_files_on_port(self.port)
+    }
+    fn finalize(&self) {
+        f2fs_server::flush_all(self.port);
+        if f2fs_server::unmount(self.key) {
+            fscore::fast::detach(self.port); // the registry entry left earlier with its fast table kept
+            if let Some((lo, hi)) = self.range { mm::pagecache::drop_range(lo, hi); }
+        } else {
+            // Teardown refused (an alias or nested mount appeared): never drop the entry, the device fence and the
+            // checkpoint still belong to it. Re-register so a later reap retries.
+            crate::serial_print_str("[FSDETACH] f2fs finalize failed; keeping the detached entry: "); crate::serial_print_str(self.key); crate::serial_print_str("\n");
+            fscore::detach::register(Arc::new(F2fsDetached { port: self.port, key: self.key, range: self.range }));
+        }
+    }
+}
+
+/// MNT_DETACH of the f2fs volume at `target` whose holders (open files, mappings) keep it alive. True when the mount
+/// went into the detach registry (the path is free from here on).
+pub(crate) fn detach_f2fs(target: &str, port: u32) -> bool {
+    let range = fscore::fast::key_range_of_port(port);
+    let Some(key) = f2fs_server::detach_rekey(target) else { return false };
+    vfs_server::unregister_mount_keep_fast(target);
+    fscore::detach::register(Arc::new(F2fsDetached { port, key, range }));
+    start_reaper();
+    true
+}

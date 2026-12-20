@@ -94,11 +94,19 @@ impl Fork {
         self.exts.get(i).copied().filter(|e| e.off <= off)
     }
 
-    /// The gaps of [off, off + len) not covered by an extent, as (start, length).
+    /// The gaps of [off, off + len) not covered by an extent, as (start, length); a gap longer than
+    /// the length's type comes in pieces.
     pub fn holes(&self, off: u64, len: u64) -> Vec<(u64, u32)> {
         let mut out = Vec::new();
+        let mut gap = |mut s: u64, e: u64| {
+            while s < e {
+                let n = (e - s).min(u32::MAX as u64);
+                out.push((s, n as u32));
+                s += n;
+            }
+        };
         let mut cur = off;
-        let end = off + len;
+        let end = off.saturating_add(len);
         for e in &self.exts {
             if e.end() <= cur {
                 continue;
@@ -107,12 +115,12 @@ impl Fork {
                 break;
             }
             if e.off > cur {
-                out.push((cur, (e.off - cur) as u32));
+                gap(cur, e.off);
             }
             cur = e.end();
         }
         if cur < end {
-            out.push((cur, (end - cur) as u32));
+            gap(cur, end);
         }
         out
     }
@@ -212,7 +220,7 @@ fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
     let mut f = Fork::default();
     match fmt {
         2 => {
-            if n * 16 > fk.len() {
+            if n > fk.len() / 16 {
                 return Err(LogError::Corrupt("bmap: extent count exceeds the fork"));
             }
             for i in 0..n {
@@ -223,7 +231,7 @@ fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
         3 => {
             let (lvl, nr) = (be16(&fk, 0), be16(&fk, 2) as usize);
             let maxr = (fk.len() - 4) / 16;
-            if lvl == 0 || nr > maxr {
+            if lvl == 0 || lvl > 12 || nr > maxr {
                 return Err(LogError::Corrupt("bmap: bad btree root"));
             }
             f.shape = vec![Vec::new(); lvl as usize];
@@ -470,6 +478,9 @@ pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork
     let rootmax = (dsz - 4) / 16;
     let maxb = (bs - BM_HDR) / 16;
     let as_extents = n * 16 <= dsz;
+    if !as_extents && rootmax == 0 {
+        return Err(LogError::Corrupt("bmap: the data fork has no room for a tree root"));
+    }
     let mut freed: Vec<u64> = Vec::new();
     let mut plan: Vec<Vec<Grp>> = Vec::new();
     if !as_extents {

@@ -1584,6 +1584,11 @@ fn tree(ms: &mut MountState, ino: u32) -> (Vec<(u32, u32)>, Vec<(u32, u32, u16)>
     (nodes, data)
 }
 
+/// Number of `NEW_ADDR` (fallocate reservation) slots in a `tree()` data list.
+fn count_resv(data: &[(u32, u32, u16)]) -> u64 {
+    data.iter().filter(|d| d.0 == crate::NEW_ADDR).count() as u64
+}
+
 /// lxchain: report a violated invariant once and close the era (fail closed).
 fn lx_viol(ms: &mut MountState, id: &str) {
     static N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
@@ -2168,6 +2173,8 @@ pub(crate) fn recover(ms: &mut MountState, rf_start: u32, tail: u32) -> u32 {
             if r.dentry { dentry = Some(r.pino); }
         }
         let (new_n, new_d) = tree(ms, ino);
+        ms.reserved_blocks += count_resv(&new_d);
+        crate::resv_release(ms, count_resv(&old_d));
         let old_a: BTreeSet<u32> = old_n.iter().map(|x| x.1).chain(old_d.iter().map(|x| x.0)).collect();
         let new_a: BTreeSet<u32> = new_n.iter().map(|x| x.1).chain(new_d.iter().map(|x| x.0)).collect();
         frees.extend(old_a.difference(&new_a).copied());
@@ -2245,6 +2252,8 @@ pub(crate) fn recover_linux(ms: &mut MountState, chain: &[LxChain]) -> u32 {
             }
         }
         let (new_n, new_d) = tree(ms, ino);
+        ms.reserved_blocks += count_resv(&new_d);
+        crate::resv_release(ms, count_resv(&old_d));
         // `pre`: allocated (SIT, SSA, segment type done by the allocator) above.
         let old_a: BTreeSet<u32> = old_n.iter().map(|x| x.1).chain(old_d.iter().map(|x| x.0)).chain(pre.iter().copied()).collect();
         let new_a: BTreeSet<u32> = new_n.iter().map(|x| x.1).chain(new_d.iter().map(|x| x.0)).collect();

@@ -127,6 +127,9 @@ pub struct DiskOps {
     /// Absolute byte range of whole disk `idx` that a mounted filesystem
     /// owns (the root): `write(2)` on any node overlapping it is EBUSY.
     pub busy: fn(usize) -> Option<(u64, u64)>,
+    /// Would a raw write of `len` bytes at absolute byte `off` of whole disk `idx` overlap ANY byte a
+    /// mounted filesystem owns (the root, every fenced partition)? `busy` shows one range only.
+    pub busy_hits: fn(usize, u64, usize) -> bool,
     /// BLKPG add: register partition `pno` (byte start, byte length) of whole
     /// disk `idx` so `/dev/<part>` resolves for mount. False when refused.
     pub part_add: fn(usize, u32, u64, u64) -> bool,
@@ -997,8 +1000,7 @@ pub fn sd_policy_text() -> alloc::string::String {
     for e in b.iter().filter(|e| e.in_use && e.nlen >= 7 && &e.name[..7] == b"mmcblk0") {
         let name = core::str::from_utf8(&e.name[..e.nlen as usize]).unwrap_or("?");
         let disk = match e.backing { Backing::Disk(i) => Some((i, e.start)), Backing::Part { parent, .. } => Some((parent as u8, e.start)), _ => None };
-        let busy = disk.and_then(|(i, st)| ops().and_then(|o| (o.busy)(i as usize)).map(|(bs, bl)| (st, bs, bl)))
-            .map_or(false, |(st, bs, bl)| st < bs.saturating_add(bl) && bs < st + e.size);
+        let busy = disk.map_or(false, |(i, st)| ops().map_or(false, |o| (o.busy_hits)(i as usize, st, e.size as usize)));
         // Every policy that applies, '+'-joined: a read-only node that overlaps
         // the mounted root is EROFS outside the root range and EBUSY inside it.
         let pol = match (e.ro, busy) {
@@ -1023,12 +1025,9 @@ fn write_chunk(dev: u16, off: u64, buf_ptr: usize, len: usize) -> isize {
     let n = len.min((size - off) as usize).min(if zc { ZC_MAX } else { MAX_XFER });
     // Bytes a mounted filesystem owns are never written through a raw node.
     if let (Root::Disk(i), Some(o)) = (root, ops()) {
-        if let Some((bs, bl)) = (o.busy)(i as usize) {
-            let a = base + off;
-            if n > 0 && a < bs.saturating_add(bl) && bs < a + n as u64 {
-                WR_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                return -16; // EBUSY
-            }
+        if n > 0 && (o.busy_hits)(i as usize, base + off, n) {
+            WR_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return -16; // EBUSY
         }
     }
     // A live BLKWRWIN window on this disk is the only way to write it when it

@@ -335,6 +335,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "privtest"
+version = "0.1.0"
+
+[[package]]
 name = "ps"
 version = "0.1.0"
 dependencies = [
