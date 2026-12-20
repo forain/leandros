@@ -31,7 +31,7 @@ xfs_check_version() {
 # writer difference). Mount and unmount once so the base image is in the state Linux leaves.
 # Only a plain file under WORKDIR is ever mounted.
 xfs_normalize_img() {
-  local img="$1" w="$2" q m
+  local img="$1" w="$2" q m i
   xfs_guard_image "$img"
   case "$(readlink -f "$img")" in "$w"/*) ;; *) xfs_die "not under $w: $img";; esac
   q="$(xfs_db -r -c 'sb 0' -c 'p uquotino' "$img" | awk '{print $3}')"
@@ -43,3 +43,18 @@ xfs_normalize_img() {
   mountpoint -q "$m" && xfs_die "could not unmount $m"
   rmdir "$m"
 }
+
+# Did Linux mount an image without a log recovery? Counting "Ending clean mount" lines in dmesg before and after is
+# wrong: once the kernel's ring buffer is full, each new line pushes an old one out, and the count can stay the same
+# (or fall) across a clean mount; a mount by another test counts too. So: while the image is still mounted (its loop
+# device is ours), keep what the kernel said about that device since its last "Mounting".
+#   mount, xfs_note_mount MNT NAME, umount; xfs_was_clean_mount NAME
+xfs_note_mount() {
+  local dev; dev="$(basename "$(findmnt -n -o SOURCE "$1")")"
+  sudo dmesg | grep -F "XFS ($dev): " | awk '/: Mounting /{b=""} {b=b $0 "\n"} END{printf "%s", b}' > "$W/kmsg.$2"
+}
+xfs_was_clean_mount() { # NAME
+  local l; l="$(cat "$W/kmsg.$1" 2>/dev/null)"; rm -f "$W/kmsg.$1"
+  case "$l" in *"Starting recovery"*) return 1;; *"Ending clean mount"*) return 0;; *) return 1;; esac
+}
+export -f xfs_note_mount xfs_was_clean_mount

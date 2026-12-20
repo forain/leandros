@@ -283,4 +283,16 @@ fn malformed_shortform_is_rejected_not_panicking() {
     assert_eq!(Timestamp::decode(t.encode(true), true), t);
     let t = Timestamp { sec: -1, nsec: 7 };
     assert_eq!(Timestamp::decode(t.encode(false), false), t);
+    // out of range: clamped as Linux does it (values from a Linux mount), never wrapped
+    for (sec, big, want) in [
+        (-(1i64 << 31) - 5, true, (-(1i64 << 31), 0)),
+        (16_299_260_424, true, (16_299_260_424, 123)),
+        (16_299_260_425, true, (16_299_260_424, 0)),
+        (i64::MAX, true, (16_299_260_424, 0)),
+        (i64::MIN, true, (-(1i64 << 31), 0)),
+        (1i64 << 31, false, ((1i64 << 31) - 1, 0)),
+        (i64::MIN, false, (-(1i64 << 31), 0)),
+    ] {
+        assert_eq!(Timestamp::decode(Timestamp { sec, nsec: 123 }.encode(big), big), Timestamp { sec: want.0, nsec: want.1 });
+    }
 }

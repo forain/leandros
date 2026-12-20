@@ -164,7 +164,11 @@ impl Files {
 
     fn step_alloc<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, rs: &[(u64, u64)]) -> Result<()> {
         let res = res_for(xl, ino, rs.len())?;
-        let mut tp = xl.trans_alloc(res)?;
+        // the blocks of every hole in the ranges: the most this transaction can take (see resv.rs)
+        let (f0, _) = load_ro(xl, ino)?;
+        let holes: u64 = rs.iter().flat_map(|&(s, l)| f0.holes(s, l)).map(|(_, n)| n as u64).sum();
+        let blocks = if holes == 0 { 0 } else { crate::resv::data_map(xl, ino, holes)? };
+        let mut tp = xl.trans_alloc_blocks(res, blocks, Resv::Normal)?;
         let mut d = Dfops::new();
         d.force_after_intents = self.force_intents;
         let mut fk = load(xl, &mut tp, ino)?;
@@ -234,7 +238,8 @@ impl Files {
     /// in-core size.
     fn step_convert<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, rs: &[(u64, u64)]) -> Result<()> {
         let res = res_for(xl, ino, rs.len())?;
-        let mut tp = xl.trans_alloc(res)?;
+        // the data is written already: converting it must work on a full disk
+        let mut tp = xl.trans_alloc_blocks(res, crate::resv::data_convert(xl, ino, rs.len() as u64)?, Resv::Pool)?;
         let mut d = Dfops::new();
         let mut fk = load(xl, &mut tp, ino)?;
         let mut a = Alloc::new(xl, &mut tp);
@@ -341,7 +346,7 @@ impl Files {
         let (f0, _) = load_ro(xl, ino)?;
         let gone = f0.exts.iter().filter(|e| e.end() > off && e.off < off.saturating_add(len)).count() as u32;
         let res = res_for(xl, ino, 4)?.saturating_add(gone.saturating_mul(96));
-        let mut tp = xl.trans_alloc(res)?;
+        let mut tp = xl.trans_alloc_blocks(res, crate::resv::data_unmap(xl, ino, gone as u64)?, Resv::Free)?;
         let mut d = Dfops::new();
         // every work transaction logs the intents of what is left again
         d.roll_bytes = RES.saturating_add(gone.saturating_mul(96));
@@ -369,7 +374,10 @@ impl Files {
     /// fallocate(0 or KEEP_SIZE): unwritten blocks over the holes; the size follows unless `keep`.
     pub fn fallocate<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, off: u64, len: u64, keep: bool) -> Result<()> {
         let res = res_for(xl, ino, 4)?;
-        let mut tp = xl.trans_alloc(res)?;
+        let (f0, _) = load_ro(xl, ino)?;
+        let holes: u64 = f0.holes(off, len).iter().map(|&(_, n)| n as u64).sum();
+        let blocks = if holes == 0 { 0 } else { crate::resv::data_map(xl, ino, holes)? };
+        let mut tp = xl.trans_alloc_blocks(res, blocks, Resv::Normal)?;
         let mut d = Dfops::new();
         d.force_after_intents = self.force_intents;
         let mut fk = load(xl, &mut tp, ino)?;
@@ -446,7 +454,8 @@ impl Files {
         self.writeback(xl, src)?;
         self.writeback(xl, dst)?;
         let res = fork_res(xl, src, res_for(xl, dst, 4)?, 4)?;
-        let mut tp = xl.trans_alloc(res)?;
+        let blocks = crate::resv::data_convert(xl, dst, 1)? + crate::resv::data_unmap(xl, src, 1)?;
+        let mut tp = xl.trans_alloc_blocks(res, blocks, Resv::Pool)?;
         let mut d = Dfops::new();
         d.force_after_intents = self.force_intents;
         let fs_ = load(xl, &mut tp, src)?;

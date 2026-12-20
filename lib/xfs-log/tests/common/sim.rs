@@ -22,6 +22,8 @@ pub struct SimDev {
     pub journal: Vec<Ev>,
     /// Fail the n-th write (0 based) with an I/O error.
     pub fail_write: Option<usize>,
+    /// Reads that touch this sector fail.
+    pub fail_read: Option<u64>,
     pub nwrites: usize,
     /// Journal positions right after the data writes of a new extent (lane xfsbmap).
     pub marks: Vec<usize>,
@@ -29,7 +31,7 @@ pub struct SimDev {
 
 impl SimDev {
     pub fn new(base: File) -> SimDev {
-        SimDev { base, ov: BTreeMap::new(), journal: Vec::new(), fail_write: None, nwrites: 0, marks: Vec::new() }
+        SimDev { base, ov: BTreeMap::new(), journal: Vec::new(), fail_write: None, fail_read: None, nwrites: 0, marks: Vec::new() }
     }
 }
 
@@ -37,6 +39,9 @@ impl BlockDev for SimDev {
     fn read(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
         for (i, c) in buf.chunks_mut(512).enumerate() {
             let d = daddr + i as u64;
+            if self.fail_read == Some(d) {
+                return Err(LogError::Io);
+            }
             if let Some(s) = self.ov.get(&d) {
                 c.copy_from_slice(&s[..c.len()]);
             } else {
@@ -231,4 +236,29 @@ pub fn fill_fs(xl: &mut XLog<SimDev>, ino: u64, off0: u64, left: u64) -> u64 {
     drop(a);
     xl.trans_commit(tp).expect("punch commit");
     free_blocks(xl)
+}
+
+/// Take the free space of every AG down to `keep` blocks, the floors too.
+#[allow(dead_code)]
+pub fn raw_full(xl: &mut XLog<SimDev>, keep: u32) -> Vec<Extent> {
+    let mut held = Vec::new();
+    for ag in 0..xl.sb.agcount {
+        loop {
+            let free = xl.ag_free(ag).unwrap();
+            if free <= keep {
+                break;
+            }
+            let mut tp = xl.trans_alloc(1 << 17).unwrap();
+            let mut a = Alloc::new(xl, &mut tp);
+            a.xl.lock_ag(a.tp, ag).unwrap();
+            let got = a.alloc_in_ag(ag, &Req { minlen: 1, maxlen: free - keep, near: None, exact: false, owner: Owner::None }).unwrap();
+            drop(a);
+            xl.trans_commit(tp).unwrap();
+            match got {
+                Some(e) => held.push(e),
+                None => break,
+            }
+        }
+    }
+    held
 }
