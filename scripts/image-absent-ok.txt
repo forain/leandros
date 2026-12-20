@@ -1,0 +1,25 @@
+# Inputs of mkfs-f2fs-populated.py that may be absent under LEANDROS_IMAGE_STRICT=1.
+# <*|x86_64|aarch64> <path pattern> -- <reason>
+# $ART = the artifacts tree, $TREE = this checkout, $SIB = the directory beside it; * also matches "/".
+# Only inputs that NO machine has belong here. One that is merely missing on this machine must be provided.
+
+# fallbacks: the packer looks here first and checks the second place itself
+* $TREE/target/m6-out/* -- per-tree session binaries; the shared m6-session-bins/out is checked next
+
+# generated when absent
+* */cosmic-panel/data/default_schema/com.system76.CosmicPanel.*/v1/padding_overlap -- the packer writes the default
+* */cosmic-panel/data/default_schema/com.system76.CosmicPanel.*/v1/keep_style_on_maximize -- the packer writes the default
+* */cosmic-settings/resources/default_schema/com.system76.CosmicTheme.*/v2/list_button -- derived from v1 by the packer
+
+# not part of the configuration
+* $TREE/target/kmod/*/lib/modules -- no =m driver configured; scripts/kmod/bidcheck.py fails the build when a kernel lacks its modules
+* $TREE/target/final-*/kernel-direct-kvm -- only built with KVM=y as a second kernel
+
+# programs and data that were never staged anywhere
+* $ART/s1-musl-spike/target/*/release/tokioidle -- spike program, no build kept
+* $ART/nvk-tests/stage-*/usr/bin/nv* -- built on demand for the NVIDIA machine (ports/nvk-tests)
+aarch64 $ART/venus-lane/stage-aarch64/usr/bin/vkswap -- only built for x86_64
+aarch64 $ART/i915gltest/stage-aarch64/i915gltest -- Intel GPU test, x86_64 only
+* $SIB/brush-nofix-src/target/*/release/brush -- A/B shell of an old investigation
+* */cosmic-applets/cosmic-applet-a11y/data/icons -- upstream ships no icons for this applet
+* $ART/m6-session-bins/src/cosmic-initial-setup/res/icons/hicolor -- source not checked out; the program is not shipped

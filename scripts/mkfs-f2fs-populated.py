@@ -10,6 +10,7 @@ import struct
 import sys
 import os
 import subprocess
+import imgmanifest
 import soundfont
 
 def _image_missing(what):
@@ -464,6 +465,8 @@ def main():
         
     out_file = sys.argv[1]
     arch = sys.argv[2]
+    # LEANDROS_IMAGE_STRICT=1: an absent input fails the build (scripts/imgmanifest.py).
+    strict = imgmanifest.Recorder(arch, out_file) if imgmanifest.enabled() else None
     if os.path.exists(out_file + ".gpu"):
         os.remove(out_file + ".gpu")  # stale stamp from a previous build
     
@@ -3294,6 +3297,10 @@ def main():
         print(f"apk: leandros-base owns {_nr} files, "
               f"{len(_provs)} provides ({sum(p.startswith('so:') for p in _provs)} so:), "
               f"db {(len(_db) + len(_vdb['installed'])) // 1024} KiB")
+
+    if strict:
+        strict.check()
+        imgmanifest.write_list(lx_pop, dir_nodes, dir_owner, out_file + ".files")
 
     # scripts/pi_sync.py: describe the tree (paths, modes, owners, sha256) and
     # stop; no image is written.
