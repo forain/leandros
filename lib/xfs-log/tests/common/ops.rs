@@ -49,13 +49,20 @@ pub fn data_map_op<D: LogDev>(xl: &mut XLog<D>, ino: u64, off: u64, len: u64) ->
 
 /// What `Files::step_convert` does: convert [off, off + len) to written.
 pub fn data_convert_op<D: LogDev>(xl: &mut XLog<D>, ino: u64, off: u64, len: u64) -> Result<()> {
+    data_convert_ranges(xl, ino, &[(off, len)])
+}
+/// The same with several ranges in one transaction (scattered dirty pages).
+pub fn data_convert_ranges<D: LogDev>(xl: &mut XLog<D>, ino: u64, rs: &[(u64, u64)]) -> Result<()> {
     let res = fork_res(xl, ino, 65536, 4)?;
-    let mut tp = xl.trans_alloc_blocks(res, resv::data_convert(xl, ino, 1)?, Resv::Pool)?;
+    let mut tp = xl.trans_alloc_blocks(res, resv::data_convert(xl, ino, rs.len() as u64)?, Resv::Pool)?;
     let mut d = Dfops::new();
     let mut fk = load(xl, &mut tp, ino)?;
     let mut a = Alloc::new(xl, &mut tp);
-    lock_fork_ags(&mut a, ino, &fk, &[(off, len)])?;
-    let changed = convert_range(&mut a, ino, &mut fk, off, len, false)?;
+    lock_fork_ags(&mut a, ino, &fk, rs)?;
+    let mut changed = false;
+    for &(off, len) in rs {
+        changed |= convert_range(&mut a, ino, &mut fk, off, len, false)?;
+    }
     if !changed {
         drop(a);
         return xl.trans_cancel(tp);
@@ -71,7 +78,7 @@ pub fn data_unmap_op<D: LogDev>(xl: &mut XLog<D>, ino: u64, off: u64, len: u64) 
     let (f0, _) = load_ro(xl, ino)?;
     let gone = f0.exts.iter().filter(|e| e.end() > off && e.off < off.saturating_add(len)).count() as u32;
     let res = fork_res(xl, ino, 4, 4)?.saturating_add(65536).saturating_add(gone.saturating_mul(96));
-    let mut tp = xl.trans_alloc_blocks(res, resv::data_unmap(xl, ino, gone as u64)?, Resv::Pool)?;
+    let mut tp = xl.trans_alloc_blocks(res, resv::data_unmap(xl, ino, gone as u64)?, Resv::Free)?;
     let mut d = Dfops::new();
     d.roll_bytes = 65536u32.saturating_add(gone.saturating_mul(96));
     let mut fk = load(xl, &mut tp, ino)?;

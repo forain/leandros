@@ -238,3 +238,62 @@ fn maximum_file_size() {
     assert_eq!(io.read(&xl, a, 0, 5).unwrap(), b"sta\0\0");
     sound(&xl, "max");
 }
+
+/// A disk whose free blocks are nearly gone, the reserve pool too (conversions of other files took it).
+/// Data that write(2) accepted must reach the disk: the blocks for its conversion were set aside.
+/// Returns (writes accepted, writes refused, accepted data whose fsync ran out of space).
+fn accepted_on_a_drained_pool(base: &File, sb: &Superblock, brk: DBrk) -> (usize, usize, usize) {
+    let (mut ok, mut refused, mut lost) = (0, 0, 0);
+    for left in (0..200).step_by(8) {
+        let (mut xl, mut io, inos) = fresh(base, sb, 4);
+        let bs = io.bs;
+        for &i in &inos[..3] {
+            io.fallocate(&mut xl, i, 0, 0, 400 * bs as u64).unwrap();
+        }
+        fill_fs(&mut xl, inos[3], 0, left);
+        io.brk = brk;
+        // every other block: each is an extent of its own, the fork goes from the inode to a tree
+        let mut want = vec![vec![0u8; 400 * bs]; 3];
+        for n in 0..150usize {
+            for f in 0..3 {
+                let off = n * 2 * bs;
+                let d = tagged(f, 1, off as u64, bs);
+                match io.write(&mut xl, inos[f], off as u64, &d) {
+                    Ok(w) => {
+                        want[f][off..off + w].copy_from_slice(&d[..w]);
+                        ok += 1;
+                    }
+                    Err(LogError::NoSpace) => refused += 1,
+                    Err(e) => panic!("left {left}: write: {e:?}"),
+                }
+            }
+        }
+        for f in 0..3 {
+            match io.fsync(&mut xl, inos[f], false) {
+                Ok(()) => assert!(disk_content(&xl, inos[f]).unwrap() == want[f], "left {left} f{f}: content"),
+                Err(LogError::NoSpace) => lost += 1,
+                Err(e) => panic!("left {left}: fsync: {e:?}"),
+            }
+        }
+        sound(&xl, "drained pool");
+        // freeing works at any level, and gives the space back
+        io.truncate(&mut xl, inos[3], 0).unwrap();
+        for &i in &inos[..3] {
+            io.fsync(&mut xl, i, false).unwrap();
+            io.truncate(&mut xl, i, 0).unwrap();
+        }
+        assert_eq!(xl.set_aside, 0);
+    }
+    (ok, refused, lost)
+}
+
+#[test]
+fn accepted_data_converts_on_a_drained_pool() {
+    let Some((f, sb)) = image() else { return };
+    let (ok, refused, lost) = accepted_on_a_drained_pool(&f, &sb, DBrk::default());
+    println!("drained pool: {ok} writes accepted, {refused} refused, {lost} files lost accepted data");
+    assert!(ok > 0 && refused > 0 && lost == 0);
+    let (_, _, lost) = accepted_on_a_drained_pool(&f, &sb, DBrk { no_aside: true, ..DBrk::default() });
+    println!("negative control no_aside: {lost} files could not write back accepted data");
+    assert!(lost > 0, "negative control no_aside was NOT caught");
+}

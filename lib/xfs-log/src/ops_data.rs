@@ -34,8 +34,9 @@
 //!     alone makes its data durable; `DBrk::no_flush` skips it).
 //!
 //! Space (design 3.5): every transaction that can take blocks asks for its worst case in
-//! `trans_alloc_blocks` before anything is dirty. Mapping uses `Resv::Normal`; conversion, unmap and
-//! the size transactions use `Resv::Pool` (they must work on a full disk). `map_prefix` and
+//! `trans_alloc_blocks` before anything is dirty. Mapping uses `Resv::Normal`; conversion and
+//! the size transactions use `Resv::Pool`, unmap `Resv::Free` (they must work on a full disk); blocks for the conversion are
+//! set aside when data is accepted (`set_aside`), so writeback does not run out. `map_prefix` and
 //! fallocate retry in halves and return the part that fits, like Linux: ENOSPC after a partial
 //! success keeps the blocks that were mapped.
 //!
@@ -58,6 +59,8 @@ const UNMAP_BATCH: usize = 32;
 /// Extents one transaction maps, converts or marks unwritten at most: a larger range takes several, so
 /// that no file is fragmented enough to overrun the log reservation or the reserve pool.
 pub const STEP_EXTS: usize = 32;
+/// Blocks one transaction maps at most: it is promised no more than that, whatever the range.
+const STEP_BLOCKS: u64 = 1 << 16;
 /// Largest file size (bytes) that is accepted.
 pub const MAX_FILE_SIZE: u64 = i64::MAX as u64;
 
@@ -78,6 +81,8 @@ pub struct DBrk {
     pub convfirst: bool,
     /// Never zero a tail (truncate, extend, page-in beyond EOF).
     pub no_tailzero: bool,
+    /// Accept data without setting blocks aside for its conversion.
+    pub no_aside: bool,
     /// fsync does not flush the device.
     pub no_flush: bool,
     /// Truncate down logs the size before the zeroed tail is written. No read(2) ever shows the tail
@@ -103,6 +108,9 @@ pub struct DataIo {
     pub brk: DBrk,
     /// Blocks of the last `fallocate` that was mapped before it ran out of space.
     pub partial_blocks: u64,
+    /// Per file: dirty blocks over unwritten extents (at most; a partial writeback does not lower it),
+    /// and the blocks set aside for their conversion.
+    aside: BTreeMap<u64, (u64, u64)>,
     /// Tests: force the log after every transaction and between the intents of a chain and their work,
     /// so that a crash can fall between the steps of one operation.
     pub force_steps: bool,
@@ -129,6 +137,7 @@ impl DataIo {
             now: (1_700_000_000, 0),
             brk: DBrk::default(),
             partial_blocks: 0,
+            aside: BTreeMap::new(),
             force_steps: false,
         }
     }
@@ -175,6 +184,35 @@ impl DataIo {
         self.drop_pages(ino, 0, u64::MAX);
         self.isize.remove(&ino);
         self.mtime_dirty.remove(&ino);
+        self.aside.remove(&ino);
+    }
+
+    /// Accept `nblocks` more dirty blocks of `ino` over unwritten extents (write, page_mkwrite): blocks
+    /// for their conversion are set aside, so that it cannot run out of space once the data is
+    /// accepted. NoSpace (nothing changed) when the disk cannot promise that: write back, which turns
+    /// the estimate into what is really used, and ask again. Given back by a writeback of the file.
+    pub fn set_aside<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, nblocks: u64) -> Result<()> {
+        if nblocks == 0 || self.brk.no_aside {
+            return Ok(());
+        }
+        let n = self.aside.get(&ino).map_or(0, |a| a.0) + nblocks;
+        let need = crate::resv::convert_aside(xl, ino, n)?;
+        let others: u64 = self.aside.iter().filter(|(i, _)| **i != ino).map(|(_, a)| a.1).sum();
+        let total = others + need + crate::resv::convert_step_min(xl)?;
+        if !xl.avail_at_least(Resv::Pool, total)? {
+            return Err(LogError::NoSpace);
+        }
+        self.aside.insert(ino, (n, need));
+        xl.set_aside = total;
+        Ok(())
+    }
+
+    /// No dirty block of `ino` is left.
+    fn aside_done<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64) -> Result<()> {
+        self.aside.remove(&ino);
+        let sum: u64 = self.aside.values().map(|a| a.1).sum();
+        xl.set_aside = if sum == 0 { 0 } else { sum + crate::resv::convert_step_min(xl)? };
+        Ok(())
     }
 
     fn drop_pages(&mut self, ino: u64, from: u64, to: u64) {
@@ -314,7 +352,7 @@ impl DataIo {
             return Ok(0);
         }
         let res = fork_res(xl, ino, RES, 2 * STEP_EXTS)?;
-        let blocks = if holes == 0 { 0 } else { crate::resv::data_map(xl, ino, holes)? };
+        let blocks = if holes == 0 { 0 } else { crate::resv::data_map_exts(xl, ino, holes, STEP_EXTS as u64)? };
         let mut tp = xl.trans_alloc_blocks(res, blocks, Resv::Normal)?;
         let mut d = self.dfops();
         let mut fk = load(xl, &mut tp, ino)?;
@@ -346,8 +384,7 @@ impl DataIo {
     /// error that stopped it). A prefix may be mapped when the error is NoSpace.
     pub fn map_prefix<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, fb: u64, n: u64, prealloc: bool) -> (u64, Option<LogError>) {
         let mut done = 0u64; // blocks of the range mapped without a hole, from its start
-        // never more than the filesystem holds: the hole sizes of the fork are 32 bit
-        let mut chunk = n.min(xl.sb.dblocks).min(1 << 30).max(1);
+        let mut chunk = n.clamp(1, STEP_BLOCKS);
         let mut first = prealloc;
         while done < n {
             let take = chunk.min(n - done);
@@ -422,12 +459,23 @@ impl DataIo {
     /// transaction; the size goes with the last, when all the data below it is visible. Uses the
     /// reserve pool: the data is on disk already. Returns whether anything changed.
     pub fn convert_size<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, rs: &[(u64, u64)], want: u64, stamp_t: bool) -> Result<bool> {
-        let cut = rs.len().saturating_sub(1) / STEP_EXTS * STEP_EXTS;
         let mut any = false;
-        for c in rs[..cut].chunks(STEP_EXTS) {
-            any |= self.convert_step(xl, ino, c, 0, false)?;
+        let mut at = 0;
+        let mut k = STEP_EXTS;
+        loop {
+            let left = rs.len() - at;
+            let r = if left <= k { self.convert_step(xl, ino, &rs[at..], want, stamp_t) } else { self.convert_step(xl, ino, &rs[at..at + k], 0, false) };
+            match r {
+                Ok(c) if left <= k => return Ok(c || any),
+                Ok(c) => {
+                    any |= c;
+                    at += k;
+                }
+                // the worst case of fewer pieces may still fit (see `set_aside`)
+                Err(LogError::NoSpace) if k.min(left) > 1 => k = k.min(left) / 2,
+                Err(e) => return Err(e),
+            }
         }
-        Ok(self.convert_step(xl, ino, &rs[cut..], want, stamp_t)? || any)
     }
 
     fn convert_step<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, rs: &[(u64, u64)], want: u64, stamp_t: bool) -> Result<bool> {
@@ -528,19 +576,20 @@ impl DataIo {
 
     /// Write back everything dirty of `ino`.
     pub fn writeback<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64) -> Result<()> {
-        self.writeback_range(xl, ino, 0, u64::MAX, u64::MAX, true)
+        self.writeback_range(xl, ino, 0, u64::MAX, u64::MAX, true)?;
+        self.aside_done(xl, ino)
     }
 
     /// Drop the dirty pages of `ino` after a failed writeback; the in-core size goes back to
     /// di_size.
-    pub fn drop_dirty<D: LogDev>(&mut self, xl: &XLog<D>, ino: u64) -> Result<()> {
+    pub fn drop_dirty<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64) -> Result<()> {
         let ks: Vec<u64> = self.dirty_blocks(ino);
         for k in ks {
             self.pages.remove(&(ino, k));
         }
         let (_, sz) = load_ro(xl, ino)?;
         self.isize.insert(ino, sz);
-        Ok(())
+        self.aside_done(xl, ino)
     }
 
     // ---- write --------------------------------------------------------------------------------
@@ -574,6 +623,18 @@ impl DataIo {
         let (mapped, err) = self.map_prefix(xl, ino, b0, b1 - b0, false);
         if mapped == 0 {
             return Err(err.unwrap_or(LogError::NoSpace));
+        }
+        // blocks for the conversion, before anything is dirty
+        let fk = load_ro(xl, ino)?.0;
+        let unw = |io: &DataIo| (b0..b0 + mapped).filter(|&fb| fk.lookup(fb).is_some_and(|e| e.unw) && !io.pages.get(&(ino, fb)).is_some_and(|p| p.dirty)).count() as u64;
+        let n = unw(self);
+        if let Err(e) = self.set_aside(xl, ino, n) {
+            if e != LogError::NoSpace || self.dirty_blocks(ino).is_empty() {
+                return Err(e);
+            }
+            // (the pages read above stay right: a writeback changes no contents)
+            self.writeback(xl, ino)?;
+            self.set_aside(xl, ino, mapped)?;
         }
         let stop = end.min((b0 + mapped) * bs);
         let n = (stop - off) as usize;
@@ -634,7 +695,7 @@ impl DataIo {
         self.zero_past_eof(xl, ino, isz, new)?;
         self.isize.insert(ino, new);
         self.mtime_dirty.insert(ino);
-        let r = self.writeback_range(xl, ino, 0, u64::MAX, u64::MAX, true);
+        let r = self.writeback(xl, ino);
         if r.is_err() {
             // a failed truncate or fallocate does not show a new size
             self.isize.insert(ino, isz);
@@ -684,12 +745,13 @@ impl DataIo {
         self.isize.insert(ino, new);
         self.mtime_dirty.remove(&ino);
         self.drop_pages(ino, first_free, u64::MAX);
+        self.aside_done(xl, ino)?;
         // keep the tail page (clean, zeroed) for readers; drop dirty state only
         self.unmap_blocks(xl, ino, first_free, u64::MAX / 2)
     }
 
     /// Free the blocks of [off, off + len) in batches from the end; each batch is a chain of its own
-    /// (the reserve pool). A crash between batches leaves blocks past the size, never visible.
+    /// (`Resv::Free`: also on a disk with less free than the AG floors). A crash between batches leaves blocks past the size, never visible.
     pub fn unmap_blocks<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, off: u64, len: u64) -> Result<()> {
         let end = off.saturating_add(len);
         loop {
@@ -704,7 +766,7 @@ impl DataIo {
             let hi = end.min(from[take - 1].end());
             let gone = take as u32;
             let res = fork_res(xl, ino, RES, 4)?.saturating_add(gone.saturating_mul(96));
-            let mut tp = xl.trans_alloc_blocks(res, crate::resv::data_unmap(xl, ino, gone as u64)?, Resv::Pool)?;
+            let mut tp = xl.trans_alloc_blocks(res, crate::resv::data_unmap(xl, ino, gone as u64)?, Resv::Free)?;
             let mut d = self.dfops();
             d.roll_bytes = RES.saturating_add(gone.saturating_mul(96));
             let mut fk = load(xl, &mut tp, ino)?;
@@ -871,6 +933,7 @@ impl DataIo {
     /// `datasync` leaves a timestamp-only change alone.
     pub fn fsync<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, datasync: bool) -> Result<()> {
         self.writeback_range(xl, ino, 0, u64::MAX, u64::MAX, !datasync)?;
+        self.aside_done(xl, ino)?;
         xl.log_force()?;
         if !self.brk.no_flush && xl.dev.flush().is_err() {
             // what the cache lost is unknown, and the pages are clean already: no later fsync may say ok

@@ -38,6 +38,7 @@ linux_replay() { # IMG: mount (replays), umount; refuses anything that is not a 
   xfs_guard_image "$img"; [ -z "$(losetup -j "$img" 2>/dev/null)" ] || xfs_die "stale loop device on $img"; case "$(readlink -f "$img")" in "$W"/*) ;; *) xfs_die "not under $W: $img";; esac
   m="$(mktemp -d "$W/mnt.XXXXXX")"
   sudo mount -o loop,nouuid,noatime,nodiratime "$img" "$m" 2>"$W/mnterr.$(basename "$img").txt" || { rmdir "$m"; return 1; }
+  xfs_note_mount "$m" "$(basename "$img")"
   for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
   mountpoint -q "$m" && xfs_die "could not unmount $m"
   rmdir "$m"; rm -f "$W/mnterr.$(basename "$img").txt"
@@ -96,10 +97,8 @@ cleanone() {
   "$T/xfsalloc" final "$base" "$f" "$s" >/dev/null 2>&1 || { echo "ERR clean seed=$s gen" >> "$OUT"; return; }
   st=PASS
   "$T/xlog" dump "$f" | head -1 | grep -q 'state CLEAN unmounted true' || st=FAIL-notclean
-  b="$(sudo dmesg | grep -c 'Ending clean mount')"
   linux_replay "$f" || st=FAIL-mount
-  a="$(sudo dmesg | grep -c 'Ending clean mount')"
-  [ "$a" -gt "$b" ] || st=FAIL-notclean-mount
+  xfs_was_clean_mount "$(basename "$f")" || st=FAIL-notclean-mount
   xfs_repair -n "$f" >/dev/null 2>&1 || st=FAIL-repair
   lin="$("$T/xfsalloc" state "$f" "$f.manifest" 2>&1 | tail -1)"
   case "$lin" in STATE*OK) ;; *) st=FAIL-state;; esac
