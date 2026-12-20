@@ -560,6 +560,10 @@ impl<D: LogDev> XLog<D> {
         })
     }
 
+    /// Transactions started since the log was opened (0: the mount changed nothing).
+    pub fn tx_count(&self) -> u64 {
+        self.tx_seq
+    }
     pub fn head(&self) -> Pos {
         Pos { cycle: self.cycle, blk: self.blk }
     }

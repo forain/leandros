@@ -84,7 +84,7 @@ impl fscore::SuperOps for XfsFs {
     fn info(&self) -> FsInfo {
         FsInfo {
             magic: XFS_SUPER_MAGIC as u32, name: "xfs",
-            features: FsFeatures(FsFeatures::RDONLY | FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::EXPORT | FsFeatures::BIGINO | FsFeatures::PCREAD),
+            features: FsFeatures(if self.m.rw.is_some() { 0 } else { FsFeatures::RDONLY } | FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::EXPORT | FsFeatures::BIGINO | FsFeatures::PCREAD),
             wpolicy: WritePolicy::Through, blksize: BLOCK as u32, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255,
         }
     }
@@ -92,13 +92,30 @@ impl fscore::SuperOps for XfsFs {
     fn statfs(&self) -> R<StatFs> {
         let m = self.mount()?;
         let sb = &m.fs.sb;
+        if let Some(rw) = &m.rw {
+            // live counters, published by the writer after each commit (no mutex)
+            let (ic, fr, fd, av) = (rw.icount.load(Ordering::Relaxed), rw.ifree.load(Ordering::Relaxed), rw.fdblocks.load(Ordering::Relaxed), rw.avail.load(Ordering::Relaxed));
+            return Ok(StatFs {
+                magic: XFS_SUPER_MAGIC as u32, bsize: sb.blocksize, blocks: sb.dblocks.max(1),
+                bfree: fd.min(sb.dblocks), bavail: av.min(fd).min(sb.dblocks),
+                files: ic, ffree: fr, namelen: 255, frsize: sb.blocksize, flags: 0,
+            });
+        }
         Ok(StatFs {
             magic: XFS_SUPER_MAGIC as u32, bsize: sb.blocksize, blocks: sb.dblocks.max(1),
             bfree: sb.fdblocks.min(sb.dblocks), bavail: sb.fdblocks.min(sb.dblocks),
             files: sb.icount + sb.ifree, ffree: sb.ifree, namelen: 255, frsize: sb.blocksize, flags: 0,
         })
     }
-    fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
+    fn sync_fs(&self, wait: bool) -> R<()> {
+        match &self.m.rw {
+            // everything committed goes to the log, durably (the periodic flusher and the generic sync(2) path are lane W3)
+            Some(rw) if wait => rw.force().map_err(|e| Errno(-e)),
+            _ => Ok(()),
+        }
+    }
+    fn trait_mutations(&self) -> bool { self.m.rw.is_some() }
+    fn shutdown(&self) { if let Some(rw) = &self.m.rw { rw::end(rw); } }
     fn drop_block_caches(&self) { self.drop_block_caches_counted(); }
     fn drop_block_caches_counted(&self) -> (usize, usize) {
         let mut r = self.runs.lock(); let nr = r.len(); r.clear(); drop(r);
@@ -125,7 +142,45 @@ impl fscore::InodeOps for XfsFs {
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         Ok(attr_of(&m, &ip))
     }
-    fn setattr(&self, _: Ino, _: &fscore::SetAttr, _: &fscore::Cx) -> R<Attr> { Err(fscore::EROFS) }
+    fn setattr(&self, ino: Ino, sa: &fscore::SetAttr, _cx: &fscore::Cx) -> R<Attr> {
+        // The caller's rights (ownership, CAP_FOWNER/CAP_CHOWN, the set-gid rule of chmod, write access for UTIME_NOW) are checked
+        // by the generic serve layer before this call; the library applies the change and the set-id kill of a chown.
+        use fscore::sa;
+        let m = self.mount()?;
+        let Some(rw) = &m.rw else { return Err(fscore::EROFS) };
+        // size changes (truncate) are not part of this step: EROFS before anything is dirty
+        if sa.mask & sa::SIZE != 0 { return Err(fscore::EROFS); }
+        let now = kenv::realtime();
+        let at = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000) as u32);
+        let chown = sa.mask & (sa::UID | sa::GID) != 0;
+        let a = xfs_log::ops_ns::SetAttr {
+            mode: (sa.mask & sa::MODE != 0).then_some((sa.mode & 0o7777) as u16),
+            uid: (sa.mask & sa::UID != 0).then_some(sa.uid),
+            gid: (sa.mask & sa::GID != 0).then_some(sa.gid),
+            atime: if sa.mask & sa::ATIME_NOW != 0 { Some(now) } else if sa.mask & sa::ATIME != 0 { Some(at(sa.atime_ns)) } else { None },
+            mtime: if sa.mask & sa::MTIME_NOW != 0 { Some(now) } else if sa.mask & sa::MTIME != 0 { Some(at(sa.mtime_ns)) } else { None },
+            kill_suid: chown,
+            ..Default::default()
+        };
+        let cfg = xfs_log::ops_ns::NsCfg { read_only: false };
+        let ip = rw.with(|xl| {
+            if chown {
+                // a changed owner removes the file capabilities (Linux does it in the same operation)
+                match xfs_log::ops_ns::xattr_get(xl, ino.0, b"security.capability") {
+                    Ok(_) => xfs_log::ops_ns::xattr_remove(xl, &cfg, ino.0, b"security.capability", now)?,
+                    Err(LogError::Invalid("ENODATA")) | Err(LogError::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            xfs_log::ops_ns::setattr(xl, &cfg, ino.0, &a, now)?;
+            // replace the snapshot readers see, under the mutex, after the commit
+            let raw = xl.inode_view(ino.0)?;
+            let ip = Arc::new(Inode::from_view(&xl.sb, ino.0, raw).map_err(LogError::from)?);
+            m.cache_put(ino.0, ip.clone());
+            Ok(ip)
+        }).map_err(|e| Errno(-e))?;
+        Ok(attr_of(&m, &ip))
+    }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let m = self.mount()?;
         let cached = if cookie == 0 { None } else { self.dents.lock().iter().find(|c| c.0 == dir.0).map(|c| c.1.clone()) };
@@ -188,11 +243,25 @@ impl fscore::InodeOps for XfsFs {
         }
         Ok(())
     }
+    fn xattr_set(&self, _: Ino, _: XattrNs, _: &[u8], _: &[u8], _: u32) -> R<()> { Err(fscore::EROFS) }
+    fn xattr_remove(&self, _: Ino, _: XattrNs, _: &[u8]) -> R<()> { Err(fscore::EROFS) }
     fn acl_codec(&self) -> fscore::AclCodec { fscore::AclCodec::SgiAcl }
 }
 
 impl fscore::FileOps for XfsFs {
-    fn fsync(&self, _: Ino, _: fscore::Fh, _: bool) -> R<()> { Ok(()) }
+    /// A read-write mount forces the log and flushes the device: a setattr that was acknowledged before this call is durable
+    /// when it returns (there is no data write path yet, so the log is all there is to force).
+    fn fsync(&self, _: Ino, _: fscore::Fh, _: bool) -> R<()> {
+        match &self.m.rw { Some(rw) => rw.force().map_err(|e| Errno(-e)), None => Ok(()) }
+    }
+    /// A read-write mount opens regular files for reading only: writing is not wired yet (EROFS).
+    fn open(&self, ino: Ino, flags: u32, _cx: &fscore::Cx) -> R<(fscore::Fh, fscore::OpenFlags)> {
+        if self.m.rw.is_some() && flags as u64 & O_ACCMODE != 0 && !self.m.iget(ino.0).map_err(|e| Errno(-e))?.d.is_dir() {
+            return Err(fscore::EROFS);
+        }
+        Ok(Default::default())
+    }
+    fn fallocate(&self, _: Ino, _: u32, _: u64, _: u64) -> R<()> { Err(fscore::EROFS) }
 }
 
 impl fscore::AddressSpaceOps for XfsFs {
