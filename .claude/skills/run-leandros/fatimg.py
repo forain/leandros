@@ -172,9 +172,15 @@ def build_fat(path, tree, ftype=32, ss=512, spc=1, size_mb=64, marker=b"FATRO", 
         base, _, ext = name.rpartition(".") if "." in name.strip(".") else (name, "", "")
         b_ = "".join(c if _is83(c) else "_" for c in base.upper().replace(" ", ""))[:8] or "_"
         e_ = "".join(c if _is83(c) else "_" for c in ext.upper())[:3]
-        for n in range(1, 1000):
+        import zlib
+        for n in range(1, 5):
             tail = f"~{n}"
             cand = (b_[: 8 - len(tail)] + tail).ljust(8) + e_.ljust(3)
+            if cand not in taken:
+                return cand.encode("ascii")
+        h = "%04X" % (zlib.crc32(name.encode("utf-16-le")) & 0xFFFF)
+        for n in range(1, 10):
+            cand = (b_[:2] + h + f"~{n}").ljust(8) + e_.ljust(3)
             if cand not in taken:
                 return cand.encode("ascii")
         raise RuntimeError("no alias")
@@ -257,16 +263,19 @@ def build_fat(path, tree, ftype=32, ss=512, spc=1, size_mb=64, marker=b"FATRO", 
     def nslots(tree_, dots):
         return (2 if dots else 0) + sum(len(sl) for _, sl in plan(tree_))
 
-    def emit(tree_, own_first, parent_first, is_root, self_node=None):
+    chains = {}
+
+    def emit(tree_, own_first, parent_first, is_root, self_node=None, prefix=""):
         body = []
         if not is_root:
             body.append(dotent(b".          ", own_first, self_node))
             body.append(dotent(b"..         ", parent_first, self_node))
-        for node, slots in plan(tree_):
+        for (node, slots), nm in zip(plan(tree_), sorted(tree_)):
             if isinstance(node, Dir):
                 n = max(1, (nslots(node.kids, True) * 32 + cb - 1) // cb)
                 cl = al.alloc(n)
-                sub = emit(node.kids, cl[0], 0 if is_root else own_first, False, node)
+                chains[prefix + "/" + nm] = cl
+                sub = emit(node.kids, cl[0], 0 if is_root else own_first, False, node, prefix + "/" + nm)
                 write_clusters(cl, [sub.ljust(n * cb, b"\x00")])
                 body += slots[:-1] + [patch(slots[-1], cl[0], 0)]
             else:
@@ -274,6 +283,7 @@ def build_fat(path, tree, ftype=32, ss=512, spc=1, size_mb=64, marker=b"FATRO", 
                 first = 0
                 if nclu:
                     cl = al.alloc(nclu, 2 if node.frag else 1)
+                    chains[prefix + "/" + nm] = cl
                     write_clusters(cl, node.chunks())
                     first = cl[0]
                 body += slots[:-1] + [patch(slots[-1], first, node.size)]
@@ -352,7 +362,8 @@ def build_fat(path, tree, ftype=32, ss=512, spc=1, size_mb=64, marker=b"FATRO", 
         f.seek((reserved + i * fatsz) * ss)
         f.write(bytes(fat))
     f.close()
-    return {"clusters": ncl, "cluster_bytes": cb, "ss": ss}
+    return {"clusters": ncl, "cluster_bytes": cb, "ss": ss, "free": sum(1 for c in range(2, ncl + 2) if not al.used[c]),
+            "chains": chains, "fat_off": reserved * ss, "fat_bytes": fatsz * ss, "data_off": data_off, "ftype": ftype}
 
 
 # ───────────────────────────── exFAT ─────────────────────────────
@@ -576,7 +587,24 @@ def build_exfat(path, tree, ss=512, spc=8, size_mb=64, marker=b"FATRO", serial=0
     f.seek(12 * ss)
     f.write(bytes(region))
     f.close()
-    return {"clusters": ncl, "cluster_bytes": cb, "ss": ss}
+    return {"clusters": ncl, "cluster_bytes": cb, "ss": ss, "free": sum(1 for c in range(2, ncl + 2) if not used[c]), "heap_off": heap_off,
+            "fat_off": fat_off * ss, "ftype": "exfat"}
+
+
+def mark(path, marker, ss=512, exfat=False):
+    """Write `marker` at byte 400 of the boot sector; for exFAT also redo the boot checksum sector and the backup region."""
+    with open(path, "r+b") as f:
+        f.seek(400)
+        f.write(marker.ljust(14, b" "))
+        if exfat:
+            f.seek(0)
+            region = bytearray(f.read(12 * ss))
+            s_ = _xsum32(bytes(region[:11 * ss]), skip=(106, 107, 112))
+            region[11 * ss:12 * ss] = struct.pack("<I", s_) * (ss // 4)
+            f.seek(0)
+            f.write(bytes(region))
+            f.seek(12 * ss)
+            f.write(bytes(region))
 
 
 def selftest():
