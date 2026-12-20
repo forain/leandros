@@ -899,27 +899,29 @@ fn case_klog() -> u32 {
     if st().len() != 7 {
         bad.push(format!("{P} missing (boot with mm.failinj=1)"));
     } else {
-        let heap0 = st()[6];
-        let (mut enomem, mut ok, mut fired) = (0, 0, 0);
-        for n in 1..=16usize {
-            let f0: usize = st().iter().skip(1).sum();
-            arm(n);
+        let arm_site = |n: usize, site: &str| { let _ = std::fs::write(P, format!("{n} {site}\n")); };
+        // (1) only the 64 KiB+ heap request armed: the read must succeed with the full content and never hit it
+        // (the old Vec of the ring tail is exactly such a request: it panics the kernel here).
+        let h0 = st()[6];
+        arm_site(1, "heap");
+        let r = rd();
+        let hf = st()[6] - h0;
+        arm(0);
+        match r { Ok(b) if b.len() == full => {}, o => bad.push(format!("heap-armed read: {:?}", o.map(|b| b.len()).map_err(|e| e.raw_os_error()))) }
+        if hf != 0 { bad.push(format!("a 64 KiB+ kernel heap request on the /proc/klog path ({hf})")); }
+        // (2) only the snapshot page allocation armed: ENOMEM, counted once, and no slot or page leaks over 300 rounds
+        let p0 = st()[1];
+        let (mut enomem, mut okn) = (0usize, 0usize);
+        for i in 0..300usize {
+            arm_site(1, "pagevec");
             let r = rd();
             arm(0);
-            let d = st().iter().skip(1).sum::<usize>() - f0;
-            fired += d;
-            match &r {
-                Ok(b) if b.len() == full => ok += 1,
-                Err(e) if e.raw_os_error() == Some(12) => enomem += 1,
-                o => bad.push(format!("n={n}: {:?}", o.as_ref().map(|b| b.len()).map_err(|e| e.raw_os_error()))),
-            }
-            if d == 0 { break; }
+            match r { Err(e) if e.raw_os_error() == Some(12) => enomem += 1, o => { bad.push(format!("pagevec-armed #{i}: {:?}", o.map(|b| b.len()))); break; } }
+            match rd() { Ok(b) if b.len() == full => okn += 1, o => { bad.push(format!("read after ENOMEM #{i}: {:?}", o.map(|b| b.len()))); break; } }
         }
-        let heap = st()[6] - heap0;
-        println!("klog: injection fired {fired} enomem {enomem} ok {ok} heap-failures {heap}");
-        if heap != 0 { bad.push(format!("a 64 KiB+ kernel heap request on the /proc/klog path ({heap})")); }
-        if fired == 0 { bad.push("injection never fired".into()); }
-        match rd() { Ok(b) if b.len() == full => {}, o => bad.push(format!("after injection: {:?}", o.map(|b| b.len()))) }
+        let pf = st()[1] - p0;
+        println!("klog: heap-armed ok (heap failures {hf}); pagevec-armed ENOMEM {enomem}/300, fired {pf}, plain reads after {okn}/300");
+        if pf != 300 { bad.push(format!("pagevec failures fired {pf}, want 300")); }
     }
     if bad.is_empty() { pass("klog", format!("window {full}")) } else { fail("klog", bad.join("; ")) }
 }
