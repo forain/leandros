@@ -283,6 +283,10 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     let mut dev = SimDev::new(f);
     dev.fail_write = None;
     let mut xl = XLog::open(dev, sb.clone()).expect("open log");
+    // a tiny cache: eviction and reloads run all the time
+    if let Some(n) = std::env::var("XFS_CACHE_MAX").ok().and_then(|v| v.parse().ok()) {
+        xl.cache_max = n;
+    }
     let scen = scen();
     let mut gen = 0u64;
     let mut marks: Vec<usize> = Vec::new();

@@ -33,7 +33,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering as AtOrd};
+use core::sync::atomic::{AtomicBool, Ordering as AtOrd};
 use xfs_core::crc::{cksum, update_cksum};
 use xfs_core::inode::{DINODE_CORE_SIZE, DINODE_CRC_OFF, DINODE_MAGIC};
 use xfs_core::ag::{AGF_MAGIC, AGFL_MAGIC, AGI_MAGIC};
@@ -155,9 +155,11 @@ pub struct Txn {
     res_bb: u64,
     bufs: BTreeMap<u64, Vec<(usize, usize)>>,
     inodes: BTreeSet<u64>,
-    /// Items this transaction holds (modified in core, not yet committed): the AIL must not
-    /// write them home.
-    held: BTreeSet<Key>,
+    /// Key of this transaction in the log's table of open ones (0: none). The items it holds
+    /// (modified in core, not yet committed: the AIL must not write them home) are listed there.
+    id: u64,
+    /// Set by `Drop` of a clean transaction (shared with `OpenTx::gone`).
+    gone: Option<Arc<AtomicBool>>,
     /// Intent and done items (key, regions) to put into the CIL at commit.
     raw: Vec<(Key, Vec<Vec<u8>>)>,
     /// Inodes whose data fork (extent list) is logged too.
@@ -173,51 +175,23 @@ pub struct Txn {
     /// Shared with the log: a transaction dropped without commit or cancel poisons it when it is
     /// dirty and is handed back (reservation, AG locks, holds) when it is clean.
     poison: Option<Arc<LogState>>,
-    /// Tests (`WR_BREAK_CLEANDROP`): the old behaviour, every dropped transaction poisons.
-    legacy_drop: bool,
+    /// Tests: the `WR_BREAK_*` bits of the log when the transaction started.
+    brk: u32,
     done: bool,
 }
 
-/// Hand-back slots for clean transactions dropped without commit or cancel. `Drop` has no access
-/// to the log (another thread may hold it behind the server's tx mutex), so the hand-back goes
-/// through lock-free slots in the shared state (the crate forbids unsafe code, so no list).
-const ORPHAN_SLOTS: usize = 256;
-const OR_RES: u8 = 2;
-const OR_AG: u8 = 3;
-const OR_HOLD_BUF: u8 = 4;
-const OR_HOLD_INODE: u8 = 5;
-
-struct OrphanSlots {
-    /// 0 free, 1 being written, >= 2 a ready entry (kind).
-    state: Vec<AtomicU8>,
-    val: Vec<AtomicU64>,
-}
-
-impl OrphanSlots {
-    fn new() -> OrphanSlots {
-        OrphanSlots { state: (0..ORPHAN_SLOTS).map(|_| AtomicU8::new(0)).collect(), val: (0..ORPHAN_SLOTS).map(|_| AtomicU64::new(0)).collect() }
-    }
-    /// False when every slot is taken.
-    fn put(&self, kind: u8, v: u64) -> bool {
-        for i in 0..ORPHAN_SLOTS {
-            if self.state[i].compare_exchange(0, 1, AtOrd::Acquire, AtOrd::Relaxed).is_ok() {
-                self.val[i].store(v, AtOrd::Relaxed);
-                self.state[i].store(kind, AtOrd::Release);
-                return true;
-            }
-        }
-        false
-    }
-    fn take_all(&self, mut f: impl FnMut(u8, u64)) {
-        for i in 0..ORPHAN_SLOTS {
-            let k = self.state[i].load(AtOrd::Acquire);
-            if k >= 2 {
-                let v = self.val[i].load(AtOrd::Relaxed);
-                self.state[i].store(0, AtOrd::Release);
-                f(k, v);
-            }
-        }
-    }
+/// What an open transaction holds, kept by the log. `Drop` of a `Txn` has no access to the log
+/// (another thread may have it behind the server's tx mutex), so it only sets `gone`; the log takes
+/// everything back at its next call, whatever the transaction held.
+struct OpenTx {
+    gone: Arc<AtomicBool>,
+    res_bb: u64,
+    held: BTreeSet<Key>,
+    ags: BTreeSet<u32>,
+    /// Inodes as they were when the transaction first took them: a transaction that logged nothing
+    /// may still have changed them in core (an error between the change and `log_inode`), and that
+    /// change must not stay in the cache.
+    snaps: BTreeMap<u64, Vec<u8>>,
 }
 
 /// State of a log shared with its transactions and with any thread that wants to ask whether the
@@ -225,7 +199,8 @@ impl OrphanSlots {
 pub struct LogState {
     poison: AtomicBool,
     shut: AtomicBool,
-    orphans: OrphanSlots,
+    /// Some clean transaction was dropped since the log last looked.
+    dropped: AtomicBool,
 }
 
 impl core::fmt::Debug for LogState {
@@ -239,7 +214,7 @@ impl LogState {
         Arc::new(LogState {
             poison: AtomicBool::new(false),
             shut: AtomicBool::new(false),
-            orphans: OrphanSlots::new(),
+            dropped: AtomicBool::new(false),
         })
     }
     /// The log shut down (a failed write, a dirty transaction cancelled or dropped, ...).
@@ -263,25 +238,12 @@ impl Drop for Txn {
             return;
         }
         if let Some(p) = self.poison.clone() {
-            if self.legacy_drop || self.is_dirty() {
+            if self.brk & WR_BREAK_CLEANDROP != 0 || (self.is_dirty() && self.brk & WR_BREAK_DIRTYDROP == 0) {
                 // a half-applied transaction cannot be undone: the log shuts down
                 p.poison.store(true, AtOrd::Release);
-            } else {
-                let mut ok = p.orphans.put(OR_RES, self.res_bb);
-                for a in core::mem::take(&mut self.ag_locked) {
-                    ok &= p.orphans.put(OR_AG, a as u64);
-                }
-                for k in core::mem::take(&mut self.held) {
-                    ok &= match k {
-                        Key::Buf(d) => p.orphans.put(OR_HOLD_BUF, d),
-                        Key::Inode(i) => p.orphans.put(OR_HOLD_INODE, i),
-                        _ => false,
-                    };
-                }
-                if !ok {
-                    // no room to hand it back: shut down rather than leak locks and holds
-                    p.poison.store(true, AtOrd::Release);
-                }
+            } else if let Some(g) = &self.gone {
+                g.store(true, AtOrd::Release);
+                p.dropped.store(true, AtOrd::Release);
             }
         }
     }
@@ -294,7 +256,8 @@ impl Txn {
             res_bb: 0,
             bufs: BTreeMap::new(),
             inodes: BTreeSet::new(),
-            held: BTreeSet::new(),
+            id: 0,
+            gone: None,
             raw: Vec::new(),
             forks: BTreeSet::new(),
             invals: BTreeSet::new(),
@@ -302,7 +265,7 @@ impl Txn {
             ag_locked: BTreeSet::new(),
             busy: Vec::new(),
             poison: None,
-            legacy_drop: false,
+            brk: 0,
             done: true,
         }
     }
@@ -347,6 +310,8 @@ pub struct XLog<D: LogDev> {
     ail: BTreeMap<Key, u64>,
     /// Hold counts of items modified by open transactions.
     held: BTreeMap<Key, u32>,
+    open: BTreeMap<u64, OpenTx>,
+    tx_seq: u64,
     /// Inodes whose data fork changed and is not home yet: every relog carries the extent list.
     fork_dirty: BTreeSet<u64>,
     /// Inodes whose attribute fork changed and is not home yet (lane xfsattr1): every relog carries it.
@@ -356,7 +321,7 @@ pub struct XLog<D: LogDev> {
     ag_locks: BTreeSet<u32>,
     /// Extents freed by committed transactions, not yet durable (cleared by `log_force`).
     busy: Vec<BusyExt>,
-    /// Poison, shutdown flag and the hand-back list of dropped clean transactions.
+    /// Poison and shutdown flags, and the note that a clean transaction was dropped.
     sh: Arc<LogState>,
     /// Tests: the n-th next `trans_alloc` fails with `LogFull` (0 = the very next one).
     pub fault_trans_alloc: Option<u32>,
@@ -414,9 +379,29 @@ pub const WR_BREAK_CLEANDROP: u32 = 16;
 pub const WR_BREAK_NOEVICT: u32 = 32;
 /// `wr_break`: `verify_home` accepts AGI, directory, attribute and symlink buffers unchecked.
 pub const WR_BREAK_NOVERIFY: u32 = 64;
+/// `wr_break`: an in-core inode change of a transaction that logged nothing stays in the cache.
+pub const WR_BREAK_NORESTORE: u32 = 128;
+/// `wr_break`: the cache is swept while the AIL push folds inodes into their cluster buffers.
+pub const WR_BREAK_PUSHSWEEP: u32 = 256;
+/// `wr_break`: a dirty transaction dropped without commit does not shut the log down.
+pub const WR_BREAK_DIRTYDROP: u32 = 512;
+/// `wr_break`: what a dropped clean transaction held is never taken back.
+pub const WR_BREAK_NOHANDBACK: u32 = 1024;
 
 /// Default `cache_max`: buffers plus inodes kept in core (about 64 MiB of 8 KiB clusters).
 pub const DEFAULT_CACHE_MAX: usize = 8192;
+
+/// An inode the writer may use: magic, version, own number, and a fork offset inside the inode (the
+/// fork geometry later indexes it).
+fn check_dinode(raw: &[u8], ino: u64) -> Result<()> {
+    if raw.len() < DINODE_CORE_SIZE + 8 || be16(raw, 0) != DINODE_MAGIC || raw[4] != 3 || be64(raw, 152) != ino {
+        return Err(LogError::Corrupt("inode: bad magic/version/number"));
+    }
+    if raw[82] as usize * 8 > raw.len() - DINODE_CORE_SIZE {
+        return Err(LogError::Corrupt("inode: attribute fork offset beyond the inode"));
+    }
+    Ok(())
+}
 
 fn round_up(v: usize, to: usize) -> usize {
     (v + to - 1) / to * to
@@ -513,6 +498,8 @@ impl<D: LogDev> XLog<D> {
             cil_bytes: 0,
             ail: BTreeMap::new(),
             held: BTreeMap::new(),
+            open: BTreeMap::new(),
+            tx_seq: 0,
             intent_seq: 0,
             ag_locks: BTreeSet::new(),
             busy: Vec::new(),
@@ -576,24 +563,56 @@ impl<D: LogDev> XLog<D> {
     }
     /// Take back what clean transactions dropped without commit or cancel held.
     fn reclaim(&mut self) {
-        let sh = self.sh.clone();
-        sh.orphans.take_all(|kind, v| match kind {
-            OR_RES => self.reserved_bb = self.reserved_bb.saturating_sub(v),
-            OR_AG => {
-                self.ag_locks.remove(&(v as u32));
-            }
-            OR_HOLD_BUF | OR_HOLD_INODE => {
-                let k = if kind == OR_HOLD_BUF { Key::Buf(v) } else { Key::Inode(v) };
-                if let Some(n) = self.held.get_mut(&k) {
-                    *n = n.saturating_sub(1);
-                    if *n == 0 {
-                        self.held.remove(&k);
+        // the note is cleared before the table is read: a drop after that sets it again
+        if !self.sh.dropped.load(AtOrd::Acquire) || self.wr_break & WR_BREAK_NOHANDBACK != 0 {
+            return;
+        }
+        self.sh.dropped.swap(false, AtOrd::AcqRel);
+        let gone: Vec<u64> = self.open.iter().filter(|(_, o)| o.gone.load(AtOrd::Acquire)).map(|(id, _)| *id).collect();
+        for id in gone {
+            self.close_tx(id, true);
+        }
+    }
+
+    /// Forget open transaction `id`: its reservation, AG locks and holds. With `undo` (it logged
+    /// nothing) the inodes it took get back the contents they had.
+    fn close_tx(&mut self, id: u64, undo: bool) {
+        let Some(o) = self.open.remove(&id) else { return };
+        self.reserved_bb = self.reserved_bb.saturating_sub(o.res_bb);
+        for a in &o.ags {
+            self.ag_locks.remove(a);
+        }
+        for k in &o.held {
+            self.unhold(k);
+        }
+        if !undo || self.wr_break & WR_BREAK_NORESTORE != 0 {
+            return;
+        }
+        for (ino, old) in o.snaps {
+            match self.inodes.get_mut(&ino) {
+                Some(cur) if *cur != old => {
+                    if self.held.contains_key(&Key::Inode(ino)) {
+                        // another open transaction works on the same inode: whose change it is
+                        // cannot be told
+                        self.sh.shut.store(true, AtOrd::Release);
+                    } else {
+                        *cur = old;
                     }
                 }
+                _ => {}
             }
-            _ => {}
-        });
+        }
     }
+
+    fn unhold(&mut self, k: &Key) {
+        if let Some(n) = self.held.get_mut(k) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.held.remove(k);
+            }
+        }
+    }
+
     fn check(&mut self) -> Result<()> {
         if self.sh.poison.load(AtOrd::Acquire) {
             self.sh.shut.store(true, AtOrd::Release);
@@ -670,10 +689,15 @@ impl<D: LogDev> XLog<D> {
         for pass in 0..3 {
             if self.used_bb() + self.reserved_bb + self.cil_bb() + reserve <= lim {
                 self.reserved_bb += need;
+                self.tx_seq += 1;
+                let gone = Arc::new(AtomicBool::new(false));
                 let mut t = Txn::null();
+                t.id = self.tx_seq;
+                t.gone = Some(gone.clone());
                 t.res_bb = need;
                 t.poison = Some(self.sh.clone());
-                t.legacy_drop = self.wr_break & WR_BREAK_CLEANDROP != 0;
+                t.brk = self.wr_break;
+                self.open.insert(t.id, OpenTx { gone, res_bb: need, held: BTreeSet::new(), ags: BTreeSet::new(), snaps: BTreeMap::new() });
                 t.done = false;
                 return Ok(t);
             }
@@ -716,24 +740,17 @@ impl<D: LogDev> XLog<D> {
 
     // ---- buffer cache ----
 
-    fn hold(&mut self, tp: &mut Txn, k: Key) {
-        if tp.held.insert(k) {
+    fn hold(&mut self, tp: &mut Txn, k: Key) -> Result<()> {
+        let o = self.open.get_mut(&tp.id).ok_or(LogError::Corrupt("the transaction is not open"))?;
+        if o.held.insert(k) {
             *self.held.entry(k).or_insert(0) += 1;
-        }
-    }
-
-    fn release(&mut self, tp: &mut Txn) {
-        for a in core::mem::take(&mut tp.ag_locked) {
-            self.ag_locks.remove(&a);
-        }
-        for k in core::mem::take(&mut tp.held) {
-            if let Some(n) = self.held.get_mut(&k) {
-                *n -= 1;
-                if *n == 0 {
-                    self.held.remove(&k);
+            if let Key::Inode(ino) = k {
+                if let Some(ip) = self.inodes.get(&ino) {
+                    o.snaps.insert(ino, ip.clone());
                 }
             }
         }
+        Ok(())
     }
 
     /// Make room in the cache for the buffer (`daddr`, `len_bb`). The cache is keyed by start
@@ -801,7 +818,6 @@ impl<D: LogDev> XLog<D> {
                 None => continue,
                 _ => {}
             }
-            // an inode of this cluster that is not clean keeps the buffer
             self.bufs.remove(&d);
             gone += 1;
         }
@@ -825,18 +841,26 @@ impl<D: LogDev> XLog<D> {
 
     /// Load the buffer at `daddr` into the cache (read on first use). `tag` is the blf type tag.
     fn buf_load(&mut self, daddr: u64, len_bb: u32, tag: u16) -> Result<&mut Buf> {
+        self.buf_load_opt(daddr, len_bb, tag, true)
+    }
+
+    /// `buf_load`; without `sweep` nothing else leaves the cache (the AIL push has changes folded
+    /// into buffers that look clean).
+    fn buf_load_opt(&mut self, daddr: u64, len_bb: u32, tag: u16, sweep: bool) -> Result<&mut Buf> {
         self.check()?;
         self.buf_evict(daddr, len_bb)?;
         if !self.bufs.contains_key(&daddr) {
             if len_bb == 0 || len_bb as u64 > MAX_BUF_BB {
                 return Err(LogError::Corrupt("buffer length out of range"));
             }
-            self.sweep_cache();
+            if sweep {
+                self.sweep_cache();
+            }
             let mut d: Vec<u8> = Vec::new();
             d.try_reserve_exact(len_bb as usize * BB).map_err(|_| LogError::NoMemory)?;
             d.resize(len_bb as usize * BB, 0);
-            let r = self.dev.read(daddr, &mut d);
-            self.io(r)?;
+            // a failed read changed nothing: the transaction gives up (a dirty one shuts down)
+            self.dev.read(daddr, &mut d)?;
             let flags = tag << BLF_TYPE_SHIFT;
             let words = (len_bb as usize * BB / BLF_CHUNK + 31) / 32;
             self.bufs.insert(daddr, Buf { len_bb, data: d, flags, map: vec![0; words], cancelled: false, ordered: false });
@@ -853,7 +877,7 @@ impl<D: LogDev> XLog<D> {
     /// change home before the transaction's checkpoint is durable. `tag` is the blf type tag.
     pub fn buf_get(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16) -> Result<&mut [u8]> {
         self.buf_load(daddr, len_bb, tag)?;
-        self.hold(tp, Key::Buf(daddr));
+        self.hold(tp, Key::Buf(daddr))?;
         let revived = {
             let b = self.bufs.get_mut(&daddr).ok_or(LogError::Corrupt("buffer cache"))?;
             // the buffer type bits describe the use of the block now (a revived block, a directory
@@ -869,7 +893,12 @@ impl<D: LogDev> XLog<D> {
             let n = self.bufs.get(&daddr).map_or(0, |b| b.data.len());
             tp.bufs.entry(daddr).or_default().push((0, n));
         }
-        tp.invals.remove(&daddr);
+        if tp.invals.remove(&daddr) && !revived {
+            // freed and taken again by this transaction: what it logged before the free was
+            // forgotten (`buf_inval`), so the whole block is logged
+            let n = self.bufs.get(&daddr).map_or(0, |b| b.data.len());
+            tp.bufs.entry(daddr).or_default().push((0, n));
+        }
         Ok(&mut self.bufs.get_mut(&daddr).ok_or(LogError::Corrupt("buffer cache"))?.data[..])
     }
 
@@ -878,7 +907,7 @@ impl<D: LogDev> XLog<D> {
     /// home. The block's contents are dead; a later `buf_get` revives it with a full image.
     pub fn buf_inval(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16) -> Result<()> {
         self.buf_load(daddr, len_bb, tag)?;
-        self.hold(tp, Key::Buf(daddr));
+        self.hold(tp, Key::Buf(daddr))?;
         tp.bufs.remove(&daddr);
         tp.invals.insert(daddr);
         Ok(())
@@ -894,6 +923,8 @@ impl<D: LogDev> XLog<D> {
         if self.ag_locks.contains(&agno) {
             return false;
         }
+        let Some(o) = self.open.get_mut(&tp.id) else { return false };
+        o.ags.insert(agno);
         self.ag_locks.insert(agno);
         tp.ag_locked.insert(agno);
         true
@@ -902,6 +933,9 @@ impl<D: LogDev> XLog<D> {
     /// Drop an AG lock `tp` holds early (the AG was not modified).
     pub fn unlock_ag(&mut self, tp: &mut Txn, agno: u32) {
         if tp.ag_locked.remove(&agno) {
+            if let Some(o) = self.open.get_mut(&tp.id) {
+                o.ags.remove(&agno);
+            }
             self.ag_locks.remove(&agno);
         }
     }
@@ -995,23 +1029,22 @@ impl<D: LogDev> XLog<D> {
                 v.extend_from_slice(src);
                 v
             };
-            if raw.len() < DINODE_CORE_SIZE + 8 || be16(&raw, 0) != DINODE_MAGIC || raw[4] != 3 || be64(&raw, 152) != ino {
-                return Err(LogError::Corrupt("inode: bad magic/version/number"));
-            }
-            // the fork geometry later indexes the inode: refuse a shape that does not fit
-            let forkoff = raw[82] as usize * 8;
-            if forkoff > raw.len() - DINODE_CORE_SIZE {
-                return Err(LogError::Corrupt("inode: attribute fork offset beyond the inode"));
-            }
+            check_dinode(&raw, ino)?;
             self.sweep_cache();
             self.inodes.insert(ino, raw);
         }
-        self.hold(tp, Key::Inode(ino));
+        self.hold(tp, Key::Inode(ino))?;
         Ok(&mut self.inodes.get_mut(&ino).ok_or(LogError::Corrupt("inode cache"))?[..])
     }
 
     /// The inode as the cache sees it now (a copy of its disk-form bytes), without holding it.
     pub fn inode_view(&self, ino: u64) -> Result<Vec<u8>> {
+        // a clean transaction was dropped and the log has not undone its in-core change yet
+        if self.sh.dropped.load(AtOrd::Acquire) && self.wr_break & (WR_BREAK_NORESTORE | WR_BREAK_NOHANDBACK) == 0 {
+            if let Some(s) = self.open.values().filter(|o| o.gone.load(AtOrd::Acquire)).find_map(|o| o.snaps.get(&ino)) {
+                return Ok(s.clone());
+            }
+        }
         if let Some(i) = self.inodes.get(&ino) {
             return Ok(i.clone());
         }
@@ -1021,7 +1054,9 @@ impl<D: LogDev> XLog<D> {
         b.resize(len as usize * BB, 0);
         self.read_cached(daddr, &mut b)?;
         let isz = self.sb.inodesize as usize;
-        b.get(off as usize..off as usize + isz).map(|s| s.to_vec()).ok_or(LogError::Corrupt("inode: outside its cluster"))
+        let v = b.get(off as usize..off as usize + isz).ok_or(LogError::Corrupt("inode: outside its cluster"))?.to_vec();
+        check_dinode(&v, ino)?;
+        Ok(v)
     }
 
     /// Like `log_inode`, and also log the data fork's extent list (format must be extents).
@@ -1085,7 +1120,7 @@ impl<D: LogDev> XLog<D> {
         self.sweep_cache();
         let words = (data.len() / BLF_CHUNK + 31) / 32;
         self.bufs.insert(daddr, Buf { len_bb, data, flags: tag << BLF_TYPE_SHIFT, map: vec![0; words], cancelled: false, ordered: true });
-        self.hold(tp, Key::Buf(daddr));
+        self.hold(tp, Key::Buf(daddr))?;
         tp.bufs.remove(&daddr);
         tp.invals.remove(&daddr);
         tp.ordered.insert(daddr);
@@ -1141,13 +1176,12 @@ impl<D: LogDev> XLog<D> {
         let k = Key::Inode(ino);
         tp.inodes.remove(&ino);
         tp.forks.remove(&ino);
-        if tp.held.remove(&k) {
-            if let Some(n) = self.held.get_mut(&k) {
-                *n -= 1;
-                if *n == 0 {
-                    self.held.remove(&k);
-                }
-            }
+        let had = self.open.get_mut(&tp.id).map_or(false, |o| {
+            o.snaps.remove(&ino);
+            o.held.remove(&k)
+        });
+        if had {
+            self.unhold(&k);
         }
         if let Some(e) = self.cil.remove(&k) {
             self.cil_bytes -= e.bytes;
@@ -1267,7 +1301,7 @@ impl<D: LogDev> XLog<D> {
             dreg = Some(ip.get(DINODE_CORE_SIZE..DINODE_CORE_SIZE + ((sz + 3) & !3).min(cap)).ok_or(bad.clone())?.to_vec());
             fields |= ILOG_DDATA;
         } else if fork && n > 0 {
-            dreg = Some(ip.get(DINODE_CORE_SIZE..DINODE_CORE_SIZE + 16 * n).ok_or(bad.clone())?.to_vec());
+            dreg = Some(ip.get(DINODE_CORE_SIZE..DINODE_CORE_SIZE.saturating_add(n.saturating_mul(16))).ok_or(bad.clone())?.to_vec());
             fields |= ILOG_DEXT;
         }
         let mut areg: Option<Vec<u8>> = None;
@@ -1326,23 +1360,33 @@ impl<D: LogDev> XLog<D> {
     pub fn trans_commit(&mut self, mut tp: Txn) -> Result<()> {
         self.check()?;
         tp.done = true;
-        self.reserved_bb = self.reserved_bb.saturating_sub(tp.res_bb);
         let cil_before = self.cil_bytes;
         // Phase 1 formats every item and can fail: nothing of the CIL has changed yet, so a
         // failure leaves no half-committed transaction (the transaction is dirty, the log shuts down).
         let mut items: Vec<(Key, CilEntry)> = Vec::new();
         let r = self.format_items(&mut tp, &mut items);
-        if let Err(e) = r {
-            self.release(&mut tp);
-            let _ = e;
+        if r.is_err() {
+            self.close_tx(tp.id, false);
             return Err(self.shutdown("commit: an item failed to format"));
         }
         // Phase 2 cannot fail.
         self.busy.append(&mut tp.busy);
         for (k, e) in items {
+            if let Key::Inode(ino) = k {
+                // committed: another open transaction that gives up must not bring back older contents
+                if let Some(ip) = self.inodes.get(&ino) {
+                    for (id, o) in self.open.iter_mut() {
+                        if *id != tp.id {
+                            if let Some(s) = o.snaps.get_mut(&ino) {
+                                s.clone_from(ip);
+                            }
+                        }
+                    }
+                }
+            }
             self.cil_put(k, e);
         }
-        self.release(&mut tp);
+        self.close_tx(tp.id, false);
         self.stats.commits += 1;
         // the reservation is a promise: a transaction that logged more than it reserved could
         // squeeze the log out of space for the unmount record
@@ -1386,8 +1430,7 @@ impl<D: LogDev> XLog<D> {
     /// Cancel a transaction. A transaction that dirtied anything cannot be undone: shutdown.
     pub fn trans_cancel(&mut self, mut tp: Txn) -> Result<()> {
         tp.done = true;
-        self.reserved_bb = self.reserved_bb.saturating_sub(tp.res_bb);
-        self.release(&mut tp);
+        self.close_tx(tp.id, !tp.is_dirty());
         if tp.is_dirty() {
             return Err(self.shutdown("cancelled dirty transaction"));
         }
@@ -1660,7 +1703,7 @@ impl<D: LogDev> XLog<D> {
                 d.len() >= 56 && d.len() % BB == 0 && {
                     let m = be32(d, 0);
                     let magic_ok = if b.flags >> BLF_TYPE_SHIFT == BLFT_ATTR_RMT { m == ATTR_RMT_MAGIC } else { m == SYMLINK_RMT_MAGIC };
-                    magic_ok && self.crc_ok_strict(b)
+                    magic_ok && be64(d, 40) == daddr && self.crc_ok_strict(b)
                 }
             }
             _ => true,
@@ -1718,7 +1761,8 @@ impl<D: LogDev> XLog<D> {
                     }
                     ip[112..120].copy_from_slice(&lsn.to_be_bytes());
                     update_cksum(&mut ip, DINODE_CRC_OFF);
-                    self.buf_load(daddr, len, BLFT_DINO)?;
+                    let sweep = self.wr_break & WR_BREAK_PUSHSWEEP != 0;
+                    self.buf_load_opt(daddr, len, BLFT_DINO, sweep)?;
                     let b = self.bufs.get_mut(&daddr).ok_or(LogError::Corrupt("buffer cache"))?;
                     b.data.get_mut(off as usize..off as usize + isz).ok_or(LogError::Corrupt("inode: outside its cluster"))?.copy_from_slice(&ip);
                     dirty_bufs.entry(daddr).or_insert(0);

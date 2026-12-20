@@ -195,6 +195,10 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     let t0 = walk(base, false).expect("walk base");
     let mut m = Model::from_tree(&t0);
     let mut xl = XLog::open(SimDev::new(File::open(base).unwrap()), sb.clone()).expect("open log");
+    // a tiny cache: eviction and reloads run all the time
+    if let Some(n) = std::env::var("XFS_CACHE_MAX").ok().and_then(|v| v.parse().ok()) {
+        xl.cache_max = n;
+    }
     xl.wr_break = std::env::var("XFSWR_BREAK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     xl.dir_break = std::env::var("XFSDIR_BREAK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let sc = scen();

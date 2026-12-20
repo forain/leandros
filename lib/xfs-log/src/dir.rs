@@ -160,6 +160,10 @@ impl Dir {
                         return Err(LogError::Corrupt("dir: data block magic"));
                     }
                     block0 |= m == DIR3_BLOCK_MAGIC;
+                    if off as usize >= (g.bs - LEAF_HDR - 4) / 2 {
+                        // more data blocks than one leaf block can list
+                        return Err(LogError::Unsupported("dir2 node form"));
+                    }
                     if d.data.len() <= off as usize {
                         d.data.resize(off as usize + 1, None);
                     }
@@ -257,7 +261,8 @@ impl Dir {
                 p += l;
                 continue;
             }
-            let nl = b[p + 8] as usize;
+            // the last 8 bytes of a block can only be free space
+            let nl = if p + 16 <= end { b[p + 8] as usize } else { 0 };
             let es = data_entsize(nl, true);
             if nl == 0 || p + es > end || be16(b, p + es - 2) as usize != p {
                 return Err(LogError::Corrupt("dir: data entry"));
