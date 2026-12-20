@@ -3,8 +3,28 @@
 # $ART = the artifacts tree, $TREE = this checkout, $SIB = the directory beside it; * also matches "/".
 # Only inputs that NO machine has belong here. One that is merely missing on this machine must be provided.
 
-# fallbacks: the packer looks here first and checks the second place itself
-* $TREE/target/m6-out/* -- per-tree session binaries; the shared m6-session-bins/out is checked next
+# Session binaries that no port builds per tree: the packer checks the shared m6-session-bins/out next. The ones a port
+# does build (cosmic-files, cosmic-store, the panel applets, leandros-installer, ...) are NOT here on purpose: their
+# copy in the shared directory is an old version.
+* $TREE/target/m6-out/cosmic-applet-minimize-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-applet-tiling-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-applibrary-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-bg-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-comp-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-files-applet-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-greeter-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-idle-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-launcher-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-notifications-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-osd-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-panel-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-panel-button-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-randr-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-session-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-settings-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-term-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-workspaces-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/pop-launcher-* -- baseline binary from m6-session-bins/out
 
 # generated when absent
 * */cosmic-panel/data/default_schema/com.system76.CosmicPanel.*/v1/padding_overlap -- the packer writes the default

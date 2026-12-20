@@ -27,7 +27,7 @@ ACCEPT = os.path.join(HERE, "image-absent-ok.txt")
 
 # Helpers that try several places and hand the result back to a caller that
 # checks it again: an absent candidate there means nothing.
-SEARCHES = {"sibling_dir", "session_data", "_find_cosmic_epoch", "m6_pick"}
+SEARCHES = {"sibling_dir", "session_data", "_find_cosmic_epoch"}
 
 
 def enabled():

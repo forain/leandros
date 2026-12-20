@@ -5,7 +5,7 @@
 # busd 0.5.0 (crates.io) with every *.patch in this directory applied in name
 # order. Each patch carries its own rationale in its header; see README.md.
 #
-# Toolchain: cargo +nightly + rust-lld self-contained musl CRT on macOS.
+# Toolchain: the nightly pinned in rust-toolchain.toml + rust-lld self-contained musl CRT on macOS.
 # The `-C relocation-model=static` rustflag is MANDATORY (musl x86_64 otherwise
 # defaults to static-PIE / ET_DYN at vaddr 0, which the LeandrOS loader maps onto
 # the null page). Produces ET_EXEC, statically linked, first PT_LOAD @ 0x200000.
@@ -127,9 +127,14 @@ CFG
 BUSD_TARGET="${LEANDROS_PORTS_CACHE:-$( [ "$(uname -s)" = Darwin ] && echo "$HOME/Library/Caches" || echo "${XDG_CACHE_HOME:-$HOME/.cache}")/leandros-ports}/busd-target"
 mkdir -p "$BUSD_TARGET"
 
+# The pinned nightly, not "+nightly": that is whatever the machine installed last, so two machines shipped
+# binaries of two compilers (1.97 and 1.99) for the same commit.
+PIN=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$(dirname "${BASH_SOURCE[0]}")/../../rust-toolchain.toml")
+[ -n "$PIN" ] || { echo "no channel in rust-toolchain.toml" >&2; exit 1; }
+
 for arch in "${ARCHES[@]}"; do
   target="${arch}-unknown-linux-musl"
-  ( cd "$SRC" && CARGO_TARGET_DIR="$BUSD_TARGET" cargo +nightly build --release --target "$target" )
+  ( cd "$SRC" && CARGO_TARGET_DIR="$BUSD_TARGET" cargo "+$PIN" build --release --target "$target" )
   install -d "$SHIP/$arch/usr/libexec" "$SHIP/$arch/usr/bin" \
              "$SHIP/$arch/usr/share/dbus-1" "$SHIP/$arch/usr/share/dbus-1/services"
   install -m 0755 "$BUSD_TARGET/$target/release/busd" \
