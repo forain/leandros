@@ -192,11 +192,14 @@ def behind_notes(arch, chosen, idx):
     for n, p in sorted(chosen.items()):
         if p["repo"] != "leandros":
             continue
+        late = []
         for pr in p["prov"]:
             base, _, v = pr.partition("=")
             q = idx.get(base)
             if q is not None and q["repo"] != "leandros" and v and lk.vcmp(q["ver"], v) > 0:
-                notes.append("own package behind: %s %s provides %s %s, Alpine has %s (%s)" % (n, p["ver"], base, v, q["ver"], arch))
+                late.append("%s %s (Alpine has %s)" % (base, v, q["ver"]))
+        if late:
+            notes.append("own package behind: %s %s provides %s (%s)" % (n, p["ver"], ", ".join(late), arch))
         if "-leandros" in n:
             base = n.replace("-leandros", "", 1)
             if base in chosen and chosen[base]["repo"] != "leandros":

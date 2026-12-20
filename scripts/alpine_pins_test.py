@@ -359,7 +359,7 @@ class Follow(Base):
         self.alpine([entry("mesa", "1.1"), entry("mesa-leandros", "1.0", prov="mesa=1.0", repo="leandros")])
         out = self.follow()
         self.assertEqual(self.names(), {"mesa-leandros": "1.0"})
-        self.assertIn("own package behind: mesa-leandros 1.0 provides mesa 1.0, Alpine has 1.1", out)
+        self.assertIn("own package behind: mesa-leandros 1.0 provides mesa 1.0 (Alpine has 1.1)", out)
 
     def test_vanilla_never_mixed_with_own(self):
         self.write("world", "mesa-leandros\nviewer\n")
