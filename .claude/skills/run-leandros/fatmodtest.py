@@ -120,8 +120,12 @@ def main():
         print("    | " + o.strip().replace("\n", " / ")[-400:], flush=True)
         return o.replace("\r", "")
 
-    HASHFN = ("treehash() { B=/bin/busybox.static; (cd /mnt/x && $B find . -type f -exec $B sha256sum {} + | $B sort -k2 && "
-              "$B find . -mindepth 1 -exec $B stat -c '%n %s %Y %a' {} + | $B sort) | $B sha256sum; }")
+    # No ( ... | ... ) subshell pipeline here: `(find -exec sha256sum {} + | sort) | sha256sum` blocks forever
+    # in the guest on any tree (also /etc, also without the fat module): the exec'd sha256sum sleeps in write(2).
+    # The two listings go through files; TH_N is the number of hashed files (303 in the test tree).
+    HASHFN = ("treehash() { B=/bin/busybox.static; cd /mnt/x || return; $B find . -type f -exec $B sha256sum {} + | $B sort -k2 > /tmp/th1; "
+              "$B find . -mindepth 1 -exec $B stat -c '%n %s %Y %a' {} + | $B sort > /tmp/th2; cd /; echo TH_N=$($B wc -l < /tmp/th1); "
+              "$B cat /tmp/th1 /tmp/th2 | $B sha256sum; }")
     try:
         rc, out = d("start", arch, timeout=300)
         if rc:
@@ -151,7 +155,8 @@ def main():
                 f"{HASHFN}; treehash; umount /mnt/x; mount -t exfat -o ro {xdev} /mnt/x; echo XMNT_RC=$?; treehash; echo MNT_END", 300)
         check("mount -t vfat autoloads fat.ko; mount -t exfat works with the same module", "MNT_RC=0" in o and "XMNT_RC=0" in o and re.search(r"^fat Live", o, re.M) is not None, o.strip()[-200:])
         hs = re.findall(r"^[0-9a-f]{64}\s*-?$", o, re.M)
-        check("vfat and exfat trees hash the same (same content in both images)", len(hs) == 2, str(len(hs)))
+        check("vfat and exfat trees hash the same (same content in both images)", len(hs) == 2 and hs[0] == hs[1], str(len(hs)))
+        check("the tree hash covers all 303 files, not empty output", re.findall(r"TH_N=(\d+)", o) == ["303", "303"], str(re.findall(r"TH_N=(\d+)", o)))
         h0 = hs[0] if hs else None
         check("both types listed while loaded", "vfat" in o.split("Live", 1)[-1] and "exfat" in o.split("Live", 1)[-1], "")
         o = run("kmodctl rmmod fat; echo BUSY_RC=$?; grep '^fat ' /proc/modules | cut -d' ' -f1,5; echo B_END")
@@ -169,7 +174,7 @@ def main():
                     "kmodctl rmmod fat; echo RM_RC=$?; grep -c -E 'vfat|exfat' /proc/filesystems; echo CY_END", 300)
             hh = re.findall(r"^[0-9a-f]{64}", o, re.M)
             check(f"reload cycle {i + 1}: load, mount, same tree hash, EBUSY, umount, rmmod", "LD_RC=0" in o and "MNT_RC=0" in o and re.search(r"BUSY_RC=[1-9]", o) is not None
-                  and "UM_RC=0" in o and "RM_RC=0" in o and bool(hh) and bool(h0) and hh[0] == h0, o.strip()[-260:])
+                  and "UM_RC=0" in o and "RM_RC=0" in o and "TH_N=303" in o and bool(hh) and bool(h0) and hh[0] == h0, o.strip()[-260:])
         MEMFN = "memfree() { set -- $(grep MemFree /proc/meminfo); echo $2; }"
         o = run(f"{MEMFN}; kmodctl load fat; for i in 1 2 3; do mount -t vfat -o ro {fdev} /mnt/x; ls /mnt/x >/dev/null; umount /mnt/x; mount -t exfat -o ro {xdev} /mnt/x; ls /mnt/x >/dev/null; umount /mnt/x; done; m0=$(memfree); i=0; "
                 f"while [ $i -lt 200 ]; do i=$((i+1)); mount -t vfat -o ro {fdev} /mnt/x; ls /mnt/x >/dev/null; head -c 8192 /mnt/x/Long\\ Name.bin >/dev/null; umount /mnt/x; "
