@@ -3406,9 +3406,10 @@ pub fn cwd_arc_of(pid: Pid) -> Option<alloc::sync::Arc<[u8]>> {
 }
 
 /// True when any task's cwd is `prefix` or below it (umount busy check).
+/// An exited task waiting to be reaped holds no cwd or root (Linux drops its `fs_struct` in `do_exit`).
 pub fn any_cwd_under(prefix: &[u8]) -> bool {
     let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| match &t.cwd {
+    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && match &t.cwd {
         Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
         None => false,
     });
@@ -3418,7 +3419,7 @@ pub fn any_cwd_under(prefix: &[u8]) -> bool {
 /// Like [`any_cwd_under`], restricted to tasks in mount namespace `mntns` (cwd strings of other namespaces are not comparable).
 pub fn any_cwd_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
     let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.mntns.id() == mntns && match &t.cwd {
+    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.cwd {
         Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
         None => false,
     });
@@ -3429,7 +3430,7 @@ pub fn any_cwd_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
 /// whose root lies inside the mount keeps it alive like a cwd does).
 pub fn any_root_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
     let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.mntns.id() == mntns && match &t.root {
+    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.root {
         Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
         None => false,
     });
