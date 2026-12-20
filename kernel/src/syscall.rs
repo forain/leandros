@@ -11009,7 +11009,7 @@ fn do_mount(
                 .and_then(|src| mounts.iter().find(|e| e.in_use && e.prefix.as_bytes() == &src[..]).copied());
             if let Some(e) = inst {
                 vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags));
-                return if f2fs_server::remount_by_port(e.port, flags & MS_RDONLY != 0) { 0 } else { -22 };
+                return f2fs_server::remount_by_port(e.port, flags & MS_RDONLY != 0) as isize;
             }
         }
         let entry = match mounts.iter().find(|e| e.in_use && e.prefix == t) {
@@ -12572,8 +12572,16 @@ pub(crate) fn reconf_tmpfs(prefix: &str, data: &dyn Fn() -> Result<alloc::string
     Some(memfs_server::reconfigure(prefix, &ds))
 }
 
-pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
-    Some(if f2fs_server::remount_by_port(port, ro) { 0 } else { -22 })
+pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<usize>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
+    // `f2fs_owner=check|repair` (lane f2fsowner): scan the volume's NAT owners; repair only on a read-write mount.
+    if let Ok(ds) = data() {
+        for o in ds.split(',') {
+            let rep = match o { "f2fs_owner=check" => false, "f2fs_owner=repair" => true, _ => continue };
+            let rc = f2fs_server::owner_scan_by_port(port, rep);
+            if rc != 0 { return Some(rc as isize); }
+        }
+    }
+    Some(f2fs_server::remount_by_port(port, ro) as isize)
 }
 
 /// pivot_root(2) inside a mount namespace: re-root that namespace's tree

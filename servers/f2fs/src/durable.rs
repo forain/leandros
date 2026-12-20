@@ -2109,6 +2109,10 @@ fn sit_set(ms: &mut MountState, a: u32, used: bool) {
 /// after the journal replay, before the mount checkpoint). Returns how many
 /// records were applied.
 pub(crate) fn recover(ms: &mut MountState, rf_start: u32, tail: u32) -> u32 {
+    // Test only (`f2fs.ownerbug=1`, lane f2fsowner): the pre-113ac8964 NAT record (owner = nid), to make damaged images.
+    // =2 also gives the first replayed non-inode node a footer owner no inode has (damage ownerfix must refuse).
+    let own_bug = drivers::nvidia_probe::cmdline_opt("f2fs.ownerbug").unwrap_or(0);
+    let mut own_bug_foot = own_bug == 2;
     let base = pack_base(ms, ms.dur.durable_pack);
     let end = pack_blocks(ms) - ms.sb.cp_payload - tail;
     let (mut recs, mut next, mut seq) = read_records(ms.dev, base, rf_start, end, ms.dur.durable_ver);
@@ -2171,8 +2175,15 @@ pub(crate) fn recover(ms: &mut MountState, rf_start: u32, tail: u32) -> u32 {
             for (q, &(nid, addr)) in r.nodes.iter().enumerate() {
                 let img: &[u8; BLOCK_SIZE] = r.imgs[q * BLOCK_SIZE..(q + 1) * BLOCK_SIZE].try_into().unwrap();
                 if addr < ms.sb.main_blkaddr || nid == 0 { continue; }
-                ms.cache.write(ms.dev, addr as u64, img);
-                crate::nat_update_owned(ms, nid, Some(r.ino), addr);
+                if own_bug_foot && nid != r.ino {
+                    own_bug_foot = false;
+                    let mut tmp = *img;
+                    w32(&mut tmp, NODE_FOOTER + 4, 0x00F0_0000);
+                    ms.cache.write(ms.dev, addr as u64, &tmp);
+                } else {
+                    ms.cache.write(ms.dev, addr as u64, img);
+                }
+                if own_bug != 0 { crate::nat_update(ms, nid, addr); } else { crate::nat_update_owned(ms, nid, Some(r.ino), addr); }
                 if nid >= ms.cp.next_free_nid { ms.cp.next_free_nid = nid + 1; }
             }
             if r.dentry { dentry = Some(r.pino); }

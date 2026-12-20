@@ -738,7 +738,31 @@ def linux_check(v):
     return bad
 
 
+def owner_check(v):
+    """Read-only (lane f2fsowner): NAT entries that name themselves (ino == nid) while the node footer names another
+    inode: the roll-forward bug of 2026-12-16 and before. Returns [(nid, footer ino, footer ofs)]; prints nothing."""
+    found = []
+    for nid in range(v.root, v.next_nid):
+        a = v.nat(nid)
+        if a == 0 or v.nat_ino(nid) != nid:
+            continue
+        if a * BLOCK >= v.f.seek(0, 2):
+            continue
+        fnid, fino, fofs, _bits, _cp = f2fslx.footer(v.blk(a))
+        if fnid == nid and fino != nid:
+            found.append((nid, fino, fofs))
+    return found
+
+
 def main(argv):
+    if len(argv) == 2 and argv[0] == "--owner-check":
+        # python3 scripts/fsck-f2fs.py --owner-check <image|partition>: opens read-only, never writes. Exit 0 clean, 1 found.
+        v = Vol(argv[1])
+        bad = owner_check(v)
+        print(f"owner-check: {len(bad)} NAT entries name themselves as inode while the node footer names another inode")
+        for nid, fino, fofs in bad[:20]:
+            print(f"  nid {nid} owner (footer) {fino} ofs {fofs:#x}")
+        return 0 if not bad else 1
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 2
