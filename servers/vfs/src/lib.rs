@@ -9130,6 +9130,7 @@ fn gen_klog() -> Result<VnodeKind, i64> {
     let mut vmo = TmpVmo::new_owned(false);
     let mut off = 0usize;
     let ok = f(&mut |c: &[u8]| {
+        if mm::failinj::fail(mm::failinj::PAGEVEC) { return false; } // test-only injection (mm.failinj=1)
         match unsafe { vmo_copy_in(&mut vmo, off, c.as_ptr(), c.len(), false) } {
             Ok(n) if n == c.len() => { off += n; true }
             _ => false,
