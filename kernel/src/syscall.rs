@@ -3798,8 +3798,16 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     let tm = monotonic_ns();
     // One contiguous block if there is one, else per-page frames: a fragmented
     // machine with free memory must not fail a 64 MiB map.
-    let mut fill = match mm::vmm::AddressSpace::alloc_prefill(len) {
+    let (mut windows, mut killed) = (0usize, false);
+    let got = mm::vmm::AddressSpace::alloc_prefill(len, &mut || {
+        irq_window();
+        windows += 1;
+        if windows % 4 == 0 { killed = sched::signal::fatal_signal_pending(); }
+        !killed
+    });
+    let mut fill = match got {
         Some(p) => p,
+        None if killed => return -4, // EINTR, never seen by user space
         None    => return enomem_map_site("mmap/file-backed"),
     };
     tr.map_ns = monotonic_ns().wrapping_sub(tm);
@@ -3903,6 +3911,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // L1.13: a big MAP_FIXED destination goes in bounded holds first; the in-hold
     // unmap below then only sees empty VMAs.
     if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
+    let mut root = 0usize;
     let mapped = with_current_address_space_mut(|as_| {
         let at = if flags & MAP_FIXED != 0 {
             as_.unmap_range(virt, len);
@@ -3910,6 +3919,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         } else {
             mmap_place(as_, virt, len, place)?
         };
+        root = as_.root();
         if !as_.map_prefill(at, len, page_flags, &mut fill) { return None; }
         as_.set_prot(at, prot as u32);
         as_.mark_file_copy(at);
@@ -3918,7 +3928,8 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     tr.map_ns += monotonic_ns().wrapping_sub(tm);
     let virt = match mapped { Some(Some(at)) => at, _ => 0 };
     if virt == 0 {
-        fill.free();
+        fill.free(); // never mapped; after a failed map it is empty and the frames wait for the flush
+        mm::vmm::drain_deferred_own(root);
         return enomem_map_site("mmap/file-backed");
     }
 
