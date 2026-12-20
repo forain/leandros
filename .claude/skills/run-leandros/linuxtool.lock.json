@@ -1,0 +1,209 @@
+{
+ "branch": "v3.25",
+ "arch": {
+  "x86_64": [
+   {
+    "name": "busybox-static-1.38.0-r13.apk",
+    "repo": "main",
+    "sha256": "5822fd18865b838db1b7a803084e9c54c72055d6d471d2482ac2444315a6a41d"
+   },
+   {
+    "name": "device-mapper-libs-2.03.44-r1.apk",
+    "repo": "main",
+    "sha256": "ac743ff1f5fa0865ceb6b16f138547e73a307ba1023f4d5d85f5db1fb0511af8"
+   },
+   {
+    "name": "e2fsprogs-1.47.4-r0.apk",
+    "repo": "main",
+    "sha256": "36aee186fa374692a3450e36da5aad3c89730a26bed9c12721514ba76c07b8d9"
+   },
+   {
+    "name": "e2fsprogs-extra-1.47.4-r0.apk",
+    "repo": "main",
+    "sha256": "35fef2a2f928d0ea2cf0eaba9096cf0c81a4abc7e71efc64b357577f0760814c"
+   },
+   {
+    "name": "e2fsprogs-libs-1.47.4-r0.apk",
+    "repo": "main",
+    "sha256": "fcb06a8568fda76828ce397e9b521cb30161adb9d9aebb93fd32784caaf810d5"
+   },
+   {
+    "name": "f2fs-tools-1.17.0-r0.apk",
+    "repo": "main",
+    "sha256": "750666e19ad6ff8ca9cc92bbb5ba75fbf0b17b06126e8c59fc0bc82831bb9898"
+   },
+   {
+    "name": "f2fs-tools-libs-1.17.0-r0.apk",
+    "repo": "main",
+    "sha256": "96293b4c86ac24f4d0ef8ad67e7080643c0d984d539a1c87bd3c2192d66e80c8"
+   },
+   {
+    "name": "inih-62-r0.apk",
+    "repo": "main",
+    "sha256": "deeae257a09d86956684a8a5381d05856bd5088100b56b76691a853d9c4b45e0"
+   },
+   {
+    "name": "libblkid-2.42.4-r3.apk",
+    "repo": "main",
+    "sha256": "8d8dba04a09fb82112933432d3e254b6a11a4f12022da3845eb4a50772a7e03a"
+   },
+   {
+    "name": "libcom_err-1.47.4-r0.apk",
+    "repo": "main",
+    "sha256": "cabba48c794d9cf74f74b6d2455c3337ccda190aa328e3ddc51f3c920b72a1cf"
+   },
+   {
+    "name": "libeconf-0.8.8-r0.apk",
+    "repo": "main",
+    "sha256": "fc55659af035ee48370ec45d60e14d4c5d4aa332fd9836663216e96663fce587"
+   },
+   {
+    "name": "libedit-20260512.3.1-r0.apk",
+    "repo": "main",
+    "sha256": "cd33045f0cfe152db2a32ca01e3ebba5416110586b5da48feb743b58558cc417"
+   },
+   {
+    "name": "libncursesw-6.6_p20261114-r0.apk",
+    "repo": "main",
+    "sha256": "8b587a65d09ecbd5d83ad02bec88eaacf7c7420539bf4a8597b42c541216dceb"
+   },
+   {
+    "name": "libuuid-2.42.4-r3.apk",
+    "repo": "main",
+    "sha256": "d1a8276a8f57514f5a35dc8fca7b6ecea109ce5f6e228ebd6278eca5aa8ec561"
+   },
+   {
+    "name": "linux-virt-7.3.10-r0.apk",
+    "repo": "main",
+    "sha256": "986dd04e86f2d05e089a704cf365baa657777340b3b0a931dbf4e41c4f35e11f"
+   },
+   {
+    "name": "musl-1.2.6-r7.apk",
+    "repo": "main",
+    "sha256": "0edad905e671af26699520066eef10cb49d07345fe4d9752c16aa1219f9cd664"
+   },
+   {
+    "name": "ncurses-terminfo-base-6.6_p20261114-r0.apk",
+    "repo": "main",
+    "sha256": "6649525d0ab6e6e0654b7a91b06295e72b97e79cd9b875280680f6fc6a687f4b"
+   },
+   {
+    "name": "userspace-rcu-0.15.3-r0.apk",
+    "repo": "main",
+    "sha256": "181bc455d7b78b58ec566a01e1fcd689b573ca355345d9c776d39ec037df2916"
+   },
+   {
+    "name": "xfsprogs-7.3.0-r0.apk",
+    "repo": "main",
+    "sha256": "383015d810f998162bdef79617b5bd53175bb4b5492920e22bd9bd3b662fc5e7"
+   },
+   {
+    "name": "xfsprogs-extra-7.3.0-r0.apk",
+    "repo": "main",
+    "sha256": "c975a1a0a998ccbe089f294de48df0be8c53678c216084c6e69e94c9cfc48d99"
+   }
+  ],
+  "aarch64": [
+   {
+    "name": "busybox-static-1.38.0-r13.apk",
+    "repo": "main",
+    "sha256": "7b67f19e3bda637873475a1e7073c6f5e380ec34e12065865c58b9e308afdbcb"
+   },
+   {
+    "name": "device-mapper-libs-2.03.44-r1.apk",
+    "repo": "main",
+    "sha256": "f22ed416621e855832f6ed8e44459cc57913d624f36cef8f6e4cab688b20c580"
+   },
+   {
+    "name": "e2fsprogs-1.47.4-r0.apk",
+    "repo": "main",
+    "sha256": "42169877705b9cf21d81ac258da3fd95bf11c27a34fb74e3a60fd6f2715e3bf7"
+   },
+   {
+    "name": "e2fsprogs-extra-1.47.4-r0.apk",
+    "repo": "main",
+    "sha256": "915f516d3e0e169b6799d76562b6ca021f60cfcb2505d18a4fe3439aae265678"
+   },
+   {
+    "name": "e2fsprogs-libs-1.47.4-r0.apk",
+    "repo": "main",
+    "sha256": "7aa40ef1621ddafceba50b5f2a7c7936629fd302710816b355d8a0471e7098cd"
+   },
+   {
+    "name": "f2fs-tools-1.17.0-r0.apk",
+    "repo": "main",
+    "sha256": "5562ca645dec97a1ec49ac36410a03c0131a823b635dd79babb99204bca53f01"
+   },
+   {
+    "name": "f2fs-tools-libs-1.17.0-r0.apk",
+    "repo": "main",
+    "sha256": "256ec756512a44f482fd766a23e8fc0b266177905dfd7e1aeeae5a54a3f4baa9"
+   },
+   {
+    "name": "inih-62-r0.apk",
+    "repo": "main",
+    "sha256": "6d3e3c20d068c2c64f1be4e58c4f68aa7fe4ad10b509bbefa50a9f2ac4d35549"
+   },
+   {
+    "name": "libblkid-2.42.4-r3.apk",
+    "repo": "main",
+    "sha256": "6533b671a5eaa5c2ff6403c3ebaf4ee58edfda3ac2dff2273aa201103b89be14"
+   },
+   {
+    "name": "libcom_err-1.47.4-r0.apk",
+    "repo": "main",
+    "sha256": "423e33ca0772f9a0b889b3d566e5a4f197518580fe315b99e5d4ea4cd84ae266"
+   },
+   {
+    "name": "libeconf-0.8.8-r0.apk",
+    "repo": "main",
+    "sha256": "9fc6f6a163a84104a09cea3bf2b482ccf011dd891ee181d5dba3d0288de50360"
+   },
+   {
+    "name": "libedit-20260512.3.1-r0.apk",
+    "repo": "main",
+    "sha256": "f0d24a63ce3425a2cd7db4a15b371e9abc10c3d6410ab1f0973b8081cf2d028b"
+   },
+   {
+    "name": "libncursesw-6.6_p20261114-r0.apk",
+    "repo": "main",
+    "sha256": "33a6a5597ced274e2db7de049b19a186444e166b405037646bf69e2280caa170"
+   },
+   {
+    "name": "libuuid-2.42.4-r3.apk",
+    "repo": "main",
+    "sha256": "178ff521fb3bce904d3d4f3d6147dc5295379f9938fa82639c98a4605aa936dc"
+   },
+   {
+    "name": "linux-virt-7.3.10-r0.apk",
+    "repo": "main",
+    "sha256": "b0860e4ab2193fe3ff3e55e18d3647370dd942ec61a8733f455ee1ec0e014b5a"
+   },
+   {
+    "name": "musl-1.2.6-r7.apk",
+    "repo": "main",
+    "sha256": "1940044c6e276d36caa76b930eed6b091509c0e016c8bad63ca7f39937bc25ec"
+   },
+   {
+    "name": "ncurses-terminfo-base-6.6_p20261114-r0.apk",
+    "repo": "main",
+    "sha256": "cd4968a52a48151b77f4b836dfe66e0126f84d8291c7253e2de8df69095cf478"
+   },
+   {
+    "name": "userspace-rcu-0.15.3-r0.apk",
+    "repo": "main",
+    "sha256": "c62054b0eea983bbbb61bad83fbaea463fa9092d47ea3706994a4c11ee9b3845"
+   },
+   {
+    "name": "xfsprogs-7.3.0-r0.apk",
+    "repo": "main",
+    "sha256": "5e3ec58eef833f46612a61283a4465f82304cc5dda393ba52748dc41bfdda216"
+   },
+   {
+    "name": "xfsprogs-extra-7.3.0-r0.apk",
+    "repo": "main",
+    "sha256": "a1f4e0f3aef96eeaa052bb5c26e81e7f5fb52ffe014463f977c00a586808ecf4"
+   }
+  ]
+ }
+}
