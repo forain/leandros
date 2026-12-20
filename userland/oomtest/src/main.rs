@@ -68,6 +68,7 @@ extern "C" {
     fn umount(tgt: *const std::ffi::c_char) -> i32;
     fn mkdir(p: *const std::ffi::c_char, m: u32) -> i32;
     fn rmdir(p: *const std::ffi::c_char) -> i32;
+    fn setrlimit(res: i32, lim: *const [u64; 2]) -> i32;
     fn epoll_create1(flags: i32) -> i32;
     fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: *mut u8) -> i32;
 }
@@ -745,6 +746,7 @@ fn hog_hold(wfd: i32, reserve: i64, margin: i64) -> ! {
 /// through a non-blocking write end), with an epoll item per pipe and a TCP socket every fourth iteration.
 /// Returns (MiB queued, errno that stopped it, 0 = target reached).
 fn grow_kernel(target: usize) -> (usize, i32) {
+    unsafe { setrlimit(7, &[1 << 20, 1 << 20]); } // RLIMIT_NOFILE: the target needs thousands of pipes if the rings stay small
     let ep = unsafe { epoll_create1(0) };
     if ep < 0 { return (0, errno()); }
     let buf = vec![0xa5u8; 1 << 20];
@@ -816,7 +818,7 @@ fn case_kheap_pressure() -> u32 {
     if !hog_done { unsafe { kill(hog, SIGKILL); } hst = reap(hog); }
     let hog_killed = hog_done && signaled(hst) == Some(SIGKILL);
     let g_killed = signaled(gst) == Some(SIGKILL);
-    let refused = gst >= 0 && signaled(gst).is_none() && ger != 0;
+    let refused = gst >= 0 && signaled(gst).is_none() && (ger == ENOMEM || ger == 105 /* ENOBUFS */);
     if !hog_killed && !g_killed && !refused { bad.push(format!("neither killed the hog nor refused the growth (grew {gn} MiB, errno {ger})")); }
     if let Some(s) = signaled(gst) { if s != SIGKILL { bad.push(format!("grower died with signal {s}")); } }
     thread::sleep(Duration::from_secs(3));
