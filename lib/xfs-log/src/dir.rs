@@ -788,7 +788,7 @@ pub fn dir_store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, old: &Dir, new: &Di
         let fsb = fsb_at(&fk, off).ok_or(LogError::Corrupt("dir: block not mapped"))?;
         let daddr = sb.fsb_daddr(fsb);
         let was_fresh = fresh.contains(&off) || (old.form == Form::Block) != (new.form == Form::Block) && off == 0;
-        let b = a.xl.buf_get(a.tp, daddr, bb, tag)?;
+        let b = if was_fresh { a.xl.buf_get_new(a.tp, daddr, bb, tag)? } else { a.xl.buf_get(a.tp, daddr, bb, tag)? };
         let (lo, hi) = if was_fresh {
             (0, img.len())
         } else {

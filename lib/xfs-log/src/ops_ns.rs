@@ -427,7 +427,7 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
                 let daddr = sbk.fsb_daddr(e.fsb + (k as u64 - e.off));
                 let part = &t[k * pl..((k + 1) * pl).min(t.len())];
                 let img = render_symlink_block(bs, daddr, ino, &uuid, (k * pl) as u32, part);
-                let b = a.xl.buf_get(a.tp, daddr, bb, BLFT_SYMLINK)?;
+                let b = a.xl.buf_get_new(a.tp, daddr, bb, BLFT_SYMLINK)?;
                 b.copy_from_slice(&img);
                 a.xl.log_buf(a.tp, daddr, 0, bs)?;
             }

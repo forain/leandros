@@ -237,7 +237,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     fn store_new(&mut self, agno: u32, agbno: u32, new: &[u8]) -> Result<()> {
         let d = self.xl.sb.agb_daddr(agno, agbno);
         let bb = self.bb();
-        let cur = self.xl.buf_get(self.tp, d, bb, BLFT_BTREE)?;
+        let cur = self.xl.buf_get_new(self.tp, d, bb, BLFT_BTREE)?;
         cur.copy_from_slice(new);
         let n = new.len();
         self.xl.log_buf(self.tp, d, 0, n)

@@ -593,7 +593,7 @@ pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork
                 next.push((first_key, fsb));
                 lvl_shape.push(Nd { fsb, n: cnt, key: first_key });
                 let daddr = sb.fsb_daddr(fsb);
-                let cur = a.xl.buf_get(a.tp, daddr, bb, BLFT_BTREE)?;
+                let cur = a.xl.buf_get_new(a.tp, daddr, bb, BLFT_BTREE)?;
                 // LSN and CRC are stamped at the home write: ignore them when comparing
                 nb[32..40].copy_from_slice(&cur[32..40]);
                 nb[64..68].copy_from_slice(&cur[64..68]);

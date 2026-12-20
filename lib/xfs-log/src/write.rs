@@ -421,6 +421,8 @@ pub const WR_BREAK_NOHANDBACK: u32 = 1024;
 pub const WR_BREAK_NORESV: u32 = 2048;
 /// `wr_break`: no per-AG floor (the old reserve of the free-inode btree only).
 pub const WR_BREAK_NOFLOOR: u32 = 4096;
+/// `wr_break`: blocks read from the device are not verified (the old behaviour: damage is written back valid).
+pub const WR_BREAK_NOREADVERIFY: u32 = 8192;
 
 /// Default `cache_max`: buffers plus inodes kept in core (about 64 MiB of 8 KiB clusters).
 pub const DEFAULT_CACHE_MAX: usize = 8192;
@@ -940,6 +942,12 @@ impl<D: LogDev> XLog<D> {
     /// `buf_load`; without `sweep` nothing else leaves the cache (the AIL push has changes folded
     /// into buffers that look clean).
     fn buf_load_opt(&mut self, daddr: u64, len_bb: u32, tag: u16, sweep: bool) -> Result<&mut Buf> {
+        self.buf_load_ex(daddr, len_bb, tag, sweep, true)
+    }
+
+    /// `buf_load_opt`; `verify` false for a block this transaction creates or frees (its contents on
+    /// the device are dead, so they are neither read for meaning nor checked).
+    fn buf_load_ex(&mut self, daddr: u64, len_bb: u32, tag: u16, sweep: bool, verify: bool) -> Result<&mut Buf> {
         self.check()?;
         self.buf_evict(daddr, len_bb)?;
         if !self.bufs.contains_key(&daddr) {
@@ -954,6 +962,9 @@ impl<D: LogDev> XLog<D> {
             d.resize(len_bb as usize * BB, 0);
             // a failed read changed nothing: the transaction gives up (a dirty one shuts down)
             self.dev.read(daddr, &mut d)?;
+            if verify {
+                self.verify_read(daddr, tag, &d)?;
+            }
             let flags = tag << BLF_TYPE_SHIFT;
             let words = (len_bb as usize * BB / BLF_CHUNK + 31) / 32;
             self.bufs.insert(daddr, Buf { len_bb, data: d, flags, map: vec![0; words], cancelled: false, ordered: false });
@@ -977,7 +988,17 @@ impl<D: LogDev> XLog<D> {
     /// buffer is held by `tp` until it commits or cancels, so the AIL cannot write the in-core
     /// change home before the transaction's checkpoint is durable. `tag` is the blf type tag.
     pub fn buf_get(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16) -> Result<&mut [u8]> {
-        self.buf_load(daddr, len_bb, tag)?;
+        self.buf_get_ex(tp, daddr, len_bb, tag, true)
+    }
+
+    /// `buf_get` for a block that `tp` takes into use and overwrites whole: what the device holds
+    /// is dead, so it is not verified (every other block is verified when it is read).
+    pub fn buf_get_new(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16) -> Result<&mut [u8]> {
+        self.buf_get_ex(tp, daddr, len_bb, tag, false)
+    }
+
+    fn buf_get_ex(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16, verify: bool) -> Result<&mut [u8]> {
+        self.buf_load_ex(daddr, len_bb, tag, true, verify)?;
         self.hold(tp, Key::Buf(daddr))?;
         let revived = {
             let b = self.bufs.get_mut(&daddr).ok_or(LogError::Corrupt("buffer cache"))?;
@@ -1007,7 +1028,7 @@ impl<D: LogDev> XLog<D> {
     /// recovery skips every earlier logged change of the block, and the buffer is never written
     /// home. The block's contents are dead; a later `buf_get` revives it with a full image.
     pub fn buf_inval(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16) -> Result<()> {
-        self.buf_load(daddr, len_bb, tag)?;
+        self.buf_load_ex(daddr, len_bb, tag, true, false)?;
         self.hold(tp, Key::Buf(daddr))?;
         tp.bufs.remove(&daddr);
         tp.invals.insert(daddr);
@@ -1078,6 +1099,13 @@ impl<D: LogDev> XLog<D> {
     /// included), falling back to the device for blocks not cached.
     pub fn read_cached(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
         self.dev.read(daddr, buf)?;
+        // what the device holds is verified; a block the cache covers was verified when it was
+        // read (or made in core, its CRC not yet stamped)
+        let n = (buf.len() / BB) as u64;
+        let cached = self.bufs.range(daddr.saturating_sub(MAX_BUF_BB)..daddr.saturating_add(n)).any(|(d, b)| !b.cancelled && d + b.len_bb as u64 > daddr);
+        if !cached && self.wr_break & WR_BREAK_NOREADVERIFY == 0 {
+            self.check_meta(daddr, buf, false)?;
+        }
         for (i, c) in buf.chunks_mut(BB).enumerate() {
             let s = daddr + i as u64;
             // every cached buffer that covers the sector (a cancelled one is dead: the device
@@ -1753,16 +1781,21 @@ impl<D: LogDev> XLog<D> {
 
     /// Verifier run before a buffer goes home: false = refuse (shutdown, nothing written).
     fn verify_home(&self, daddr: u64, b: &Buf) -> bool {
-        match b.flags >> BLF_TYPE_SHIFT {
-            BLFT_SB => be32(&b.data, 0) == SB_MAGIC,
+        self.verify_block(daddr, b.flags >> BLF_TYPE_SHIFT, &b.data)
+    }
+
+    /// The type check of a metadata block of buffer type `tag` at `daddr`.
+    fn verify_block(&self, daddr: u64, tag: u16, data: &[u8]) -> bool {
+        match tag {
+            BLFT_SB => be32(&data, 0) == SB_MAGIC,
             BLFT_DINO => {
                 let isz = self.sb.inodesize as usize;
-                b.data.chunks(isz).all(|i| i.len() == isz && be16(i, 0) == DINODE_MAGIC)
+                data.chunks(isz).all(|i| i.len() == isz && be16(i, 0) == DINODE_MAGIC)
             }
-            BLFT_AGF => be32(&b.data, 0) == AGF_MAGIC && be32(&b.data, 4) == 1 && self.crc_ok(b),
-            BLFT_AGFL => be32(&b.data, 0) == AGFL_MAGIC && self.crc_ok(b),
+            BLFT_AGF => be32(&data, 0) == AGF_MAGIC && be32(&data, 4) == 1 && self.crc_ok(data),
+            BLFT_AGFL => be32(&data, 0) == AGFL_MAGIC && self.crc_ok(data),
             BLFT_BTREE => {
-                let d = &b.data;
+                let d = data;
                 let m = be32(d, 0);
                 let t = [Tree::Bno, Tree::Cnt, Tree::Rmap].into_iter().find(|t| t.magic() == m);
                 let t = match t {
@@ -1772,32 +1805,32 @@ impl<D: LogDev> XLog<D> {
                         let (lvl, n) = (be16(d, H_LEVEL) as usize, be16(d, H_NUMRECS) as usize);
                         let t = if m == Tree::Ino.magic() { Tree::Ino } else { Tree::Fino };
                         let max = if lvl == 0 { t.max_leaf(bs) } else { t.max_node(bs) };
-                        return lvl < 12 && n <= max && d.len() == bs && be64(d, H_BLKNO) == daddr && self.crc_ok(b);
+                        return lvl < 12 && n <= max && d.len() == bs && be64(d, H_BLKNO) == daddr && self.crc_ok(data);
                     }
                     // a file's extent btree block (long format header): magic and CRC only
-                    None => return m == xfs_core::btree::MAGIC_BMBT && self.crc_ok(b),
+                    None => return m == xfs_core::btree::MAGIC_BMBT && self.crc_ok(data),
                 };
                 let bs = self.sb.blocksize as usize;
                 let (lvl, n) = (be16(d, H_LEVEL) as usize, be16(d, H_NUMRECS) as usize);
                 let max = if lvl == 0 { t.max_leaf(bs) } else { t.max_node(bs) };
-                lvl < 12 && n <= max && d.len() == bs && be64(d, H_BLKNO) == daddr && self.crc_ok(b)
+                lvl < 12 && n <= max && d.len() == bs && be64(d, H_BLKNO) == daddr && self.crc_ok(data)
             }
             _ if self.wr_break & WR_BREAK_NOVERIFY != 0 => true,
             // AGI sector: magic, version 1, its own AG number, CRC
             BLFT_AGI => {
-                let d = &b.data;
+                let d = data;
                 d.len() == 512
                     && be32(d, 0) == AGI_MAGIC
                     && be32(d, 4) == 1
                     && be32(d, 8) < self.sb.agcount
                     && self.sb.agb_daddr(be32(d, 8), 0) + 2 == daddr
-                    && self.crc_ok_strict(b)
+                    && self.crc_ok_strict(data)
             }
             // directory blocks: one filesystem block; data, block and free blocks carry their
             // address at 8 (short header), leaf and node blocks after the 12-byte sibling/magic
             // area at 16; CRC in both
             BLFT_DIR_BLOCK | BLFT_DIR_DATA | BLFT_DIR_FREE | BLFT_DIR_LEAF1 | 14 | 15 => {
-                let d = &b.data;
+                let d = data;
                 if d.len() != self.sb.blocksize as usize || d.len() < 64 {
                     return false;
                 }
@@ -1807,38 +1840,105 @@ impl<D: LogDev> XLog<D> {
                     DIR3_BLOCK_MAGIC | DIR3_DATA_MAGIC | DIR3_FREE_MAGIC => be64(d, 8) == daddr,
                     _ => matches!(lm, DIR3_LEAF1_MAGIC | DIR3_LEAFN_MAGIC | DA3_NODE_MAGIC) && be64(d, 16) == daddr,
                 };
-                ok && self.crc_ok_strict(b)
+                ok && self.crc_ok_strict(data)
             }
             // attribute leaf block
             BLFT_ATTR_LEAF => {
-                let d = &b.data;
+                let d = data;
                 d.len() == self.sb.blocksize as usize
                     && d.len() >= 64
                     && be16(d, 8) == ATTR3_LEAF_MAGIC
                     && be64(d, 16) == daddr
-                    && self.crc_ok_strict(b)
+                    && self.crc_ok_strict(data)
             }
             // remote attribute value and remote symlink blocks: header magic, CRC; the address
             // field of both sits at 40 of the 56-byte header
             BLFT_ATTR_RMT | BLFT_SYMLINK => {
-                let d = &b.data;
+                let d = data;
                 d.len() >= 56 && d.len() % BB == 0 && {
                     let m = be32(d, 0);
-                    let magic_ok = if b.flags >> BLF_TYPE_SHIFT == BLFT_ATTR_RMT { m == ATTR_RMT_MAGIC } else { m == SYMLINK_RMT_MAGIC };
-                    magic_ok && be64(d, 40) == daddr && self.crc_ok_strict(b)
+                    let magic_ok = if tag == BLFT_ATTR_RMT { m == ATTR_RMT_MAGIC } else { m == SYMLINK_RMT_MAGIC };
+                    magic_ok && be64(d, 40) == daddr && self.crc_ok_strict(data)
                 }
             }
             _ => true,
         }
     }
 
-    /// The CRC of a self-describing block verifies; a block with no known CRC field is refused.
-    fn crc_ok_strict(&self, b: &Buf) -> bool {
-        crc_off(&b.data).map_or(false, |o| xfs_core::crc::verify_cksum(&b.data, o))
+    /// Linux's read verifiers: a block that comes from the device must be what its type says
+    /// (magic, CRC, own address, filesystem uuid), else EUCLEAN and nothing is written: the home
+    /// write recomputes the checksum, so damage taken in unverified would be written back valid.
+    fn verify_read(&self, daddr: u64, tag: u16, d: &[u8]) -> Result<()> {
+        if self.wr_break & WR_BREAK_NOREADVERIFY != 0 {
+            return Ok(());
+        }
+        if tag == BLFT_DINO {
+            let isz = self.sb.inodesize as usize;
+            let ok = isz != 0
+                && d.len() % isz == 0
+                && d.chunks(isz).all(|i| be16(i, 0) == DINODE_MAGIC && i[4] == 3 && xfs_core::crc::verify_cksum(i, DINODE_CRC_OFF));
+            return if ok { Ok(()) } else { Err(LogError::Corrupt("inode cluster failed verification on read")) };
+        }
+        let typed = matches!(
+            tag,
+            BLFT_SB | BLFT_AGF | BLFT_AGFL | BLFT_AGI | BLFT_BTREE | BLFT_DIR_BLOCK | BLFT_DIR_DATA | BLFT_DIR_FREE | BLFT_DIR_LEAF1 | 14 | 15
+                | BLFT_ATTR_LEAF | BLFT_ATTR_RMT | BLFT_SYMLINK
+        );
+        if !typed {
+            return Ok(());
+        }
+        if tag == BLFT_SB {
+            return if be32(d, 0) == SB_MAGIC && self.crc_ok_strict(d) { Ok(()) } else { Err(LogError::Corrupt("superblock failed verification on read")) };
+        }
+        if !self.verify_block(daddr, tag, d) {
+            return Err(LogError::Corrupt("block failed verification on read"));
+        }
+        self.check_meta(daddr, d, true)
     }
 
-    fn crc_ok(&self, b: &Buf) -> bool {
-        crc_off(&b.data).map_or(true, |o| xfs_core::crc::verify_cksum(&b.data, o))
+    /// A metadata block recognised by its magic: CRC, own block address and filesystem uuid.
+    /// An unrecognised block passes when `strict` is false (the caller's parser refuses it).
+    fn check_meta(&self, daddr: u64, d: &[u8], strict: bool) -> Result<()> {
+        use xfs_core::btree::{MAGIC_BMBT, MAGIC_BNOBT, MAGIC_CNTBT, MAGIC_FINOBT, MAGIC_INOBT, MAGIC_REFCBT, MAGIC_RMAPBT};
+        let bad = || LogError::Corrupt("block failed verification on read");
+        let Some(co) = crc_off(d) else {
+            return if strict { Err(bad()) } else { Ok(()) };
+        };
+        // (own block address offset, uuid offset)
+        let (bo, uo) = match be32(d, 0) {
+            AGF_MAGIC => (None, Some(64)),
+            AGI_MAGIC => (None, Some(296)),
+            AGFL_MAGIC => (None, Some(8)),
+            SB_MAGIC => (None, None),
+            MAGIC_BNOBT | MAGIC_CNTBT | MAGIC_INOBT | MAGIC_FINOBT | MAGIC_RMAPBT | MAGIC_REFCBT => (Some(H_BLKNO), Some(32)),
+            MAGIC_BMBT => (Some(24), Some(40)),
+            DIR3_BLOCK_MAGIC | DIR3_DATA_MAGIC | DIR3_FREE_MAGIC => (Some(8), Some(24)),
+            ATTR_RMT_MAGIC | SYMLINK_RMT_MAGIC => (Some(40), Some(16)),
+            _ => (Some(16), Some(32)),
+        };
+        if !xfs_core::crc::verify_cksum(d, co) {
+            return Err(bad());
+        }
+        if let Some(o) = bo {
+            if d.len() < o + 8 || be64(d, o) != daddr {
+                return Err(bad());
+            }
+        }
+        if let Some(o) = uo {
+            if d.len() < o + 16 || d[o..o + 16] != self.sb.block_uuid()[..] {
+                return Err(bad());
+            }
+        }
+        Ok(())
+    }
+
+    /// The CRC of a self-describing block verifies; a block with no known CRC field is refused.
+    fn crc_ok_strict(&self, data: &[u8]) -> bool {
+        crc_off(data).map_or(false, |o| xfs_core::crc::verify_cksum(data, o))
+    }
+
+    fn crc_ok(&self, data: &[u8]) -> bool {
+        crc_off(data).map_or(true, |o| xfs_core::crc::verify_cksum(data, o))
     }
 
     /// An item may go home when no running transaction holds it and the CIL does not carry a
