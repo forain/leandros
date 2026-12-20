@@ -639,11 +639,14 @@ def cmd_mirror(arch):
 # ---- generated tar (container) ------------------------------------------------------------
 def _held_provides(arch):
     out = []
+    pkgs = read_lock(arch)[0]
     # the held file plus every dependency the lock recorded as held (some are
     # held only because all their providers are, e.g. so:libEGL.so.1)
     names = sorted(set(read_list(os.path.join(ADIR, "held"))) | {d for d, _ in read_lock(arch)[1]})
     for h in names:
         if h.startswith("so:"):
+            if h[3:].split(".so")[0] in pkgs:
+                continue             # the lock carries the real package (libdrm: libdrm_amdgpu.so.1 is not held); a stub provide would conflict with it
             out.append(h + "=0")
         elif h.startswith("/") or h.startswith("cmd:"):
             continue                 # busybox-binsh in the scaffolding provides these
