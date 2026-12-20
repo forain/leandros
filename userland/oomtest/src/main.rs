@@ -889,6 +889,31 @@ fn case_tmpfs_floor_b() -> u32 {
     floor_report("tmpfs_floor_b", reached, if reached { "state reached".into() } else { "refused before the cache cap".into() }, cnt, want, er, st, kills, extra)
 }
 
+/// Buffered write throughput with no memory pressure (lane bufwait perf gate): 1 MiB writes of `mib` MiB to
+/// /dev/shm (tmpfs) and /home (f2fs), best of 5, `wrbench: <fs> <MB/s>` lines.
+fn case_wrbench() -> u32 {
+    let total_mib = kmem().total as usize * 4 / 1024;
+    let mib = (total_mib / 8).min(256);
+    for (fs, path) in [("tmpfs", "/dev/shm/wrbench"), ("f2fs", "/home/wrbench")] {
+        let buf = vec![0x3Cu8; 1 << 20];
+        let mut best = 0f64;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let cp = std::ffi::CString::new(path).unwrap();
+            let fd = unsafe { open(cp.as_ptr(), 0o1102, 0o600) }; // O_RDWR|O_CREAT|O_TRUNC
+            if fd < 0 { println!("wrbench: {fs} open errno={}", errno()); break; }
+            let mut n = 0;
+            while n < mib { if unsafe { write(fd, buf.as_ptr(), buf.len()) } < buf.len() as isize { break; } n += 1; }
+            unsafe { close(fd); }
+            let r = n as f64 / t0.elapsed().as_secs_f64();
+            if r > best { best = r; }
+            let _ = std::fs::remove_file(path);
+        }
+        println!("wrbench: {fs} {best:.1} MB/s ({mib} MiB x5, best)");
+    }
+    0
+}
+
 fn case_after(base_free: i64) -> u32 {
     std::thread::sleep(Duration::from_secs(3));
     let mut bad = Vec::new();
@@ -1052,6 +1077,7 @@ fn main() {
     // after the destructive cases on purpose: open() must survive the memory they fragment
     if on("trunc_big") { f += case_trunc_big(); }
     if on("write_pressure") { f += case_write_pressure(); }
+    if want.as_deref() == Some("wrbench") { f += case_wrbench(); }
     if want.as_deref() == Some("tmpfs_floor") { f += case_tmpfs_floor(); }
     if want.as_deref() == Some("tmpfs_floor_a") { f += case_tmpfs_floor_a(); }
     if want.as_deref() == Some("tmpfs_floor_b") { f += case_tmpfs_floor_b(); }
