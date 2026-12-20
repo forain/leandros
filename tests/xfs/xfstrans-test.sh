@@ -126,6 +126,10 @@ for sc in ${BATCH_K-b511w b512 b513w b1030w}; do
   ev="$(XFSTRANS_SCEN=$sc "$T/xfstrans" events "$b" 4 | awk '{print $2}')"
   for k in $(seq 0 "$ev"); do echo "$sc 4 $k $((k % 3))" >> "$SC"; done
 done
+# the first records of a checkpoint that crosses the end of the log, torn in different ways (seeds 3, 7 and 11: 1 KiB records)
+if [ -n "${BATCH_K-x}" ]; then
+  for sc in b513w b1030w; do for sd in 2 3 6 7 8 9 10 11; do for k in 1 2 3 4 5 6 7 8; do echo "$sc $sd $k 1" >> "$SC"; done; done; done
+fi
 # equal lines (evenly spaced points of a short run) would race on the same image files
 awk '!seen[$0]++' "$SC" > "$SC.u" && mv "$SC.u" "$SC"
 NS=$(wc -l < "$SC")

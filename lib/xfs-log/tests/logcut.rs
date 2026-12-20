@@ -60,11 +60,27 @@ fn chmod<D: LogDev>(xl: &mut XLog<D>, inos: &[u64], perm: u16, model: &mut Modes
     xl.trans_commit(tp).unwrap();
 }
 
+/// The sectors a crash left over the device the run started from (which can hold a whole formatted log: not copied per cut).
+struct Crashed<'a> {
+    start: &'a SimDev,
+    ov: BTreeMap<u64, [u8; 512]>,
+}
+impl BlockDev for Crashed<'_> {
+    fn read(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
+        self.start.read(daddr, buf)?;
+        for (d, s) in self.ov.range(daddr..daddr + buf.len().div_ceil(512) as u64) {
+            let o = (d - daddr) as usize * 512;
+            let e = buf.len().min(o + 512);
+            buf[o..e].copy_from_slice(&s[..e - o]);
+        }
+        Ok(())
+    }
+}
+
 /// The device after a crash at event `k`: `mode` 0 = every cached write survives, 1 = some, torn per sector, 2 = none;
 /// the write in flight lands torn.
-fn crashed(start: &SimDev, journal: &[Ev], k: usize, mode: u32, rng: &mut Rng) -> SimDev {
-    let mut d = SimDev::new(start.base.try_clone().unwrap());
-    d.ov = start.ov.clone();
+fn crashed<'a>(start: &'a SimDev, journal: &[Ev], k: usize, mode: u32, rng: &mut Rng) -> Crashed<'a> {
+    let mut d = Crashed { start, ov: BTreeMap::new() };
     let (durable, pending) = classify(journal, k);
     let mut all: Vec<(usize, bool)> = durable.into_iter().map(|i| (i, false)).collect();
     for i in pending {
@@ -90,8 +106,8 @@ fn crashed(start: &SimDev, journal: &[Ev], k: usize, mode: u32, rng: &mut Rng) -
     d
 }
 
-fn modes_of(dev: &SimDev, sb: &Superblock, inos: &[u64]) -> Modes {
-    let rec = recover(dev, sb).expect("recovery");
+fn modes_of<D: BlockDev>(dev: &D, sb: &Superblock, inos: &[u64]) -> Modes {
+    let rec = recover(dev, sb).unwrap_or_else(|e| panic!("recovery: {e:?}, log {:?}", Log::new(dev, sb).unwrap().locate().map(|l| (l.head, l.tail))));
     inos.iter()
         .map(|&i| {
             let (ag, bno, off) = xfs_core::inode::inode_location(sb, i);
@@ -105,8 +121,14 @@ fn modes_of(dev: &SimDev, sb: &Superblock, inos: &[u64]) -> Modes {
 }
 
 /// A run whose AIL holds exactly `n` pushable items (plus one pinned by the CIL when `pin`) when `ail_push_all` is called.
-fn batch_case(n: usize, pin: bool, iclog: usize) {
-    let Some((dev, sb)) = setup() else { return };
+/// With `wrap` the log starts that many blocks before its end: the first checkpoint runs over it.
+fn batch_case(n: usize, pin: bool, iclog: usize, wrap: Option<u32>) {
+    let Some((mut dev, sb)) = setup() else { return };
+    if let Some(w) = wrap {
+        let blocks = Log::new(&dev, &sb).unwrap().blocks;
+        format_clean_log(&mut dev, &sb, 7, blocks - w).unwrap();
+        dev.journal.clear();
+    }
     let inos = inodes(&sb, n + pin as usize);
     let start = SimDev { ov: dev.ov.clone(), ..SimDev::new(dev.base.try_clone().unwrap()) };
     let mut model = modes_of(&dev, &sb, &inos);
@@ -160,22 +182,38 @@ fn batch_case(n: usize, pin: bool, iclog: usize) {
     let mut cuts = 0;
     for k in 0..=journal.len() {
         let acked = acks.iter().filter(|a| a.0 <= k).map(|a| a.1).max().unwrap();
-        for mode in 0..3 {
+        // where the log wraps, which sectors of the torn record land decides what the head search sees: more draws
+        for draw in 0..if wrap.is_none() || k >= at { 3 } else { 60 } {
+            let mode = draw % 3;
             let got = modes_of(&crashed(&start, journal, k, mode, &mut rng), &sb, &inos);
-            assert!((acked..snaps.len()).any(|j| snaps[j] == got), "{n} items, pin {pin}: cut at event {k} of {} (push {at}..{push_end}), mode {mode}: not a state after commit {acked} or later", journal.len());
+            assert!((acked..snaps.len()).any(|j| snaps[j] == got), "{n} items, pin {pin}, wrap {wrap:?}: cut at event {k} of {} (push {at}..{push_end}), mode {mode}: not a state after commit {acked} or later", journal.len());
             cuts += 1;
         }
     }
-    println!("LOGCUT items={n} pin={pin} iclog={iclog} events={} push={at}..{push_end} cuts={cuts}", journal.len());
+    println!("LOGCUT items={n} pin={pin} iclog={iclog} wrap={wrap:?} events={} push={at}..{push_end} cuts={cuts}", journal.len());
 }
 
 #[test]
 fn a_crash_at_every_event_of_a_batched_push_loses_nothing() {
     for n in [AIL_BATCH - 1, AIL_BATCH, AIL_BATCH + 1, 2 * AIL_BATCH + 6] {
-        batch_case(n, false, 32768);
-        batch_case(n, true, 32768);
+        batch_case(n, false, 32768, None);
+        batch_case(n, true, 32768, None);
     }
-    batch_case(AIL_BATCH + 1, true, 2048);
+    batch_case(AIL_BATCH + 1, true, 2048, None);
+}
+
+/// The head search had refused such logs (Linux recovers them): a torn record that crosses the end of the log, alone, or
+/// lost with a later record of the same checkpoint on the disk, when the record before it ends short of the end.
+#[test]
+fn a_crash_in_a_checkpoint_that_crosses_the_end_of_the_log_is_recovered() {
+    for w in [3, 12, 40, 90] {
+        batch_case(AIL_BATCH + 1, true, 32768, Some(w));
+    }
+}
+
+#[test]
+fn a_crash_in_a_crossing_checkpoint_of_many_records_is_recovered() {
+    batch_case(AIL_BATCH + 1, false, 2048, Some(12));
 }
 
 #[test]
