@@ -31,6 +31,9 @@ extern "C" {
     fn open(path: *const u8, flags: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
     fn siginterrupt(sig: i32, flag: i32) -> i32;
+    fn pthread_create(t: *mut usize, attr: *const u8, f: extern "C" fn(*mut u8) -> *mut u8, arg: *mut u8) -> i32;
+    fn sendfile(out: i32, inp: i32, off: *mut i64, n: usize) -> isize;
+    fn lseek(fd: i32, off: i64, whence: i32) -> i64;
 }
 
 const WNOHANG: i32 = 1;
@@ -146,6 +149,68 @@ fn fmt_u(buf: &mut [u8], mut n: u64) -> usize {
 
 extern "C" fn on_usr1(_s: i32) {}
 
+/// A thread that holds the console write lock nearly all the time.
+extern "C" fn big_writer(_a: *mut u8) -> *mut u8 {
+    unsafe {
+        let big = core::ptr::addr_of_mut!(BIG) as *mut u8;
+        for i in 0..BIG_LEN { *big.add(i) = if i % 64 == 63 { b'\n' } else { b'z' }; }
+        loop { sc3(nr::WRITE, 1, big as usize, BIG_LEN); }
+    }
+}
+
+/// A console write from a fresh process finishes within 5 s.
+unsafe fn can_write() -> bool {
+    let p = fork();
+    if p == 0 {
+        let l = b"CONATOM probe write\n";
+        _exit(if sc3(nr::WRITE, 1, l.as_ptr() as usize, l.len()) == l.len() as isize { 0 } else { 1 });
+    }
+    let mut st = 1i32;
+    for _ in 0..2500 {
+        if waitpid(p, &mut st, WNOHANG) == p { return st == 0; }
+        sleep_ms(2);
+    }
+    kill(p, 9);
+    waitpid(p, &mut st, 0);
+    false
+}
+
+/// The lock holder is a non-leader thread when its process ends or stops. The
+/// group kill reaps an off-CPU sibling in place, without unwinding its kernel
+/// stack, and a group stop parks it in place: neither may keep the lock.
+unsafe fn threaded_holder() -> i32 {
+    let mut bad = 0;
+    for round in 0..24u32 {
+        let h = fork();
+        if h == 0 {
+            let mut t = 0usize;
+            if pthread_create(&mut t, core::ptr::null(), big_writer, core::ptr::null_mut()) != 0 { _exit(3); }
+            if round % 3 == 0 { sleep_ms(40 + round as u64); _exit(0); } // exit_group by a sibling
+            loop { sleep_ms(1000); }
+        }
+        sleep_ms(60 + round as u64);
+        let mut st = 0i32;
+        if round % 3 == 1 {
+            kill(h, 19); // SIGSTOP
+            sleep_ms(20);
+            if !can_write() { bad += 1; msg(b"\nCONATOM stopped thread kept the lock\n"); }
+        }
+        if round % 3 != 0 { kill(h, 9); }
+        waitpid(h, &mut st, 0);
+        if !can_write() { bad += 1; msg(b"\nCONATOM killed thread kept the lock\n"); break; }
+    }
+    bad
+}
+
+/// sendfile(2) to the console, interrupted while it waits for the lock, must
+/// leave the source's position where it was (a restart would skip data).
+unsafe fn sendfile_waiter() -> i32 {
+    let fd = open(b"/etc/passwd\0".as_ptr(), 0);
+    if fd < 0 { return 3; }
+    let r = sendfile(1, fd, core::ptr::null_mut(), 64);
+    if r == -1 && *__errno_location() == 4 && lseek(fd, 0, 1) == 0 { 0 } else if r > 0 { 2 } else { 1 }
+}
+
 /// `conloss atomic`: two children each write ONE 64 KiB buffer (1024 lines of
 /// 64 bytes, `CONATOM <A|B> <yyyy..>`) to the console; the host checks that
 /// each buffer reaches the console whole, never interleaved with the other
@@ -186,6 +251,7 @@ unsafe fn atomic_mode() -> i32 {
     siginterrupt(10, 1); // musl's signal() is SA_RESTART: undo it
     let mut pf = [0i32; 2];
     pipe(pf.as_mut_ptr());
+    let mut st = 0i32;
     let holder = fork();
     if holder == 0 {
         // One 4 MiB write: the lock is held for its whole duration.
@@ -195,8 +261,13 @@ unsafe fn atomic_mode() -> i32 {
         _exit(0);
     }
     sleep_ms(50); // let the holder start its first big write
+    for mode in 0..2 {
     let waiter = fork();
     if waiter == 0 {
+        if mode == 1 {
+            sc3(nr::WRITE, pf[1] as usize, b"x".as_ptr() as usize, 1);
+            _exit(sendfile_waiter());
+        }
         let line = [b'w'; 256];
         sc3(nr::WRITE, pf[1] as usize, b"x".as_ptr() as usize, 1);
         let r = sc3(nr::WRITE, 1, line.as_ptr() as usize, line.len());
@@ -206,7 +277,6 @@ unsafe fn atomic_mode() -> i32 {
     let mut c = [0u8; 1];
     read(pf[0], c.as_mut_ptr(), 1);
     let mut blocked = false;
-    let mut st = 0i32;
     for _ in 0..2000 {
         if waitpid(holder, &mut st, WNOHANG) != 0 { break; } // holder finished: no proof
         if proc_state(waiter) == b'S' { blocked = true; break; }
@@ -231,6 +301,7 @@ unsafe fn atomic_mode() -> i32 {
         // Still behind the holder when it was interrupted?
         if waitpid(holder, &mut st, WNOHANG) != 0 { bad += 1; msg(b"\nCONATOM holder gone before the signal\n"); }
     }
+    }
     // Kill the holder mid-write: its lock must be released, not leaked.
     kill(holder, 9);
     waitpid(holder, &mut st, 0);
@@ -251,7 +322,7 @@ unsafe fn atomic_mode() -> i32 {
         bad += 1; msg(b"\nCONATOM write after killed holder hung\n");
         if done != after { kill(after, 9); waitpid(after, &mut ast, 0); }
     }
-    let _ = __errno_location;
+    bad += threaded_holder();
     put_all(&NOTES[..NOTES_LEN]);
     let mut o = [0u8; 64];
     let mut n = 0;

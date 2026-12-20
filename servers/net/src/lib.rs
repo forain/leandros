@@ -6187,7 +6187,7 @@ fn handle_send(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
     if GSO_USED.load(Ordering::Relaxed) {
         let seg = fd_ofd(pid, fd).map_or(0, |o| sock_opts(o).gso) as usize;
         if seg != 0 && len > seg && inet_dgram(pid, fd) {
-            if len > udp_dgram_limit(pid, fd, addr_ptr, addrlen) { return err_reply(-90); } // EMSGSIZE
+            if len > UDP_MAX_PAYLOAD && len > udp_dgram_limit(pid, fd, addr_ptr, addrlen) { return err_reply(-90); } // EMSGSIZE
             let mut data = alloc::vec![0u8; len];
             if !ucopy_in(&mut data, buf_ptr) { return err_reply(-14); }
             return udp_send_gso(pid, fd, addr_ptr, addrlen, data, seg);
@@ -7659,14 +7659,14 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
         let name_len = if syn.is_some() { 0 } else { match sched::uaccess::read_user::<u32>(msghdr_ptr + 8) {
             Some(v) => v as usize, None => return err_reply(-14),
         } };
-        let udp_lim = udp_dgram_limit(pid, fd, name_ptr, name_len);
         let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         for i in 0..iovcnt.min(UIO_MAXIOV) {
             let iov  = iov_ptr + i * 16;
             let base = rd_or_efault!(iov);
             let len  = rd_or_efault!(iov + 8);
             if len > 0 && !sched::uaccess::user_range_ok(base, len) { return err_reply(-14); } // EFAULT: kernel iov_base
-            if data.len() + len > udp_lim { return err_reply(-90); } // EMSGSIZE
+            let tot = data.len() + len;
+            if tot > UDP_MAX_PAYLOAD && tot > udp_dgram_limit(pid, fd, name_ptr, name_len) { return err_reply(-90); } // EMSGSIZE
             let at = data.len();
             data.resize(at + len, 0);
             if len > 0 && !ucopy_in(&mut data[at..], base) { return err_reply(-14); }
@@ -7871,11 +7871,14 @@ fn udp_max_payload(domain: usize) -> usize { if domain == AF_INET6 { 65527 } els
 /// connected peer): IPv6 sockets get the IPv6 limit unless the destination
 /// is IPv4 or v4-mapped (Linux: the IPv4 limit applies).
 fn udp_dgram_limit(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize) -> usize {
-    let dom = {
+    let (dom, peer) = {
         let slot = match fd_to_slot(fd) { Some(s) => s, None => return UDP_MAX_PAYLOAD };
         let tbls = SOCK_TABLES.read();
         match tbls.iter().find(|t| t.in_use && t.pid == tk(pid)) {
-            Some(t) if slot < t.socks.len() && t.socks[slot].in_use => t.socks[slot].domain as usize,
+            Some(t) if slot < t.socks.len() && t.socks[slot].in_use => (t.socks[slot].domain as usize, match t.socks[slot].state {
+                SockState::InetConnected { remote_endpoint, .. } => remote_endpoint,
+                _ => None,
+            }),
             _ => return UDP_MAX_PAYLOAD,
         }
     };
@@ -7884,6 +7887,8 @@ fn udp_dgram_limit(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize) -> usiz
         if let Ok(a) = sa::parse(addr_ptr, addrlen) {
             if matches!(a.ip, smoltcp::wire::IpAddress::Ipv4(_)) { return UDP_MAX_PAYLOAD; }
         }
+    } else if matches!(peer, Some(ep) if matches!(ep.addr, smoltcp::wire::IpAddress::Ipv4(_))) {
+        return UDP_MAX_PAYLOAD;
     }
     udp_max_payload(dom)
 }

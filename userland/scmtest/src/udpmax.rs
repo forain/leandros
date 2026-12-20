@@ -61,11 +61,17 @@ unsafe fn send_one(s: i32, to: &sockaddr_in6, n: usize, mode: u32, seg: i32) -> 
     if r == n as isize { 0 } else if r < 0 { -r } else { -1 }
 }
 
-unsafe fn drain(r: i32) {
+/// Largest datagram received (0: none), emptying the queue.
+unsafe fn drain(r: i32) -> isize {
     let rp = core::ptr::addr_of_mut!(RX) as *mut u8;
+    let mut max = 0;
     // Loopback delivery may lag a poll tick: give it a moment, then drain.
     sleep_ms(30);
-    while syscall6(nr::RECVFROM, r as usize, rp as usize, 65536, MSG_DONTWAIT as usize, 0, 0) > 0 {}
+    loop {
+        let n = syscall6(nr::RECVFROM, r as usize, rp as usize, 65536, MSG_DONTWAIT as usize, 0, 0);
+        if n <= 0 { return max; }
+        if n > max { max = n; }
+    }
 }
 
 pub unsafe fn run() -> i32 {
@@ -93,11 +99,19 @@ pub unsafe fn run() -> i32 {
             let (mode, seg) = if md == 2 { (1, 1400) } else { (md, 0) };
             let e = send_one(s, to, *lim, mode, seg);
             if e != 0 { bad += 1; printf(b"udp_maxdgram: %s %s %d: errno %d\n\0".as_ptr(), nm.as_ptr() as u64, modes[md as usize].as_ptr() as u64, *lim as u64, e as u64); }
-            drain(r);
+            let got = drain(r);
+            // Delivery is reported, not judged: only v6 reaches the ::1 socket.
+            if md < 2 { printf(b"udp_maxdgram: %s %s %d: received %d\n\0".as_ptr(), nm.as_ptr() as u64, modes[md as usize].as_ptr() as u64, *lim as u64, got as u64); }
             let e = send_one(s, to, *lim + 1, mode, seg);
             if e != EMSGSIZE { bad += 1; printf(b"udp_maxdgram: %s %s %d: got %d want EMSGSIZE\n\0".as_ptr(), nm.as_ptr() as u64, modes[md as usize].as_ptr() as u64, (*lim + 1) as u64, e as u64); }
         }
     }
+    // Connected to a v4-mapped peer (no address in the send): the IPv4 limit
+    // holds for a UDP_SEGMENT send too.
+    if syscall3(nr::CONNECT, s as usize, &m as *const _ as usize, 28) != 0 { bad += 1; dbg0(b"udp_maxdgram: connect v4mapped failed\n\0"); }
+    setopt(s, SOL_UDP, UDP_SEGMENT, 1400);
+    let e = syscall6(nr::SENDTO, s as usize, core::ptr::addr_of_mut!(DATA) as usize, 65508, 0, 0, 0);
+    if e != -EMSGSIZE { bad += 1; printf(b"udp_maxdgram: connected v4mapped gso 65508: got %d want EMSGSIZE\n\0".as_ptr(), e as u64, 0, 0, 0); }
     syscall1(nr::CLOSE, r as usize); syscall1(nr::CLOSE, s as usize);
     report(b"udp_maxdgram\0", bad == 0);
     bad
