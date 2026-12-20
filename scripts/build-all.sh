@@ -503,7 +503,10 @@ build_doom() {
     # doom-$arch binary is still a shared, fixed path (mkfs-f2fs-populated.py
     # reads it by that name), but Makefile.leandros now links it atomically
     # (temp name + mv), so a concurrent reader never sees a torn file.
-    local objdir="$doom_dir/.obj-$(basename "$ROOT_DIR")-$arch"
+    # make does not see another compiler, so its version is part of the name.
+    local cv objdir
+    cv="$( (clang --version; ld.lld --version) 2>/dev/null | cksum | cut -d' ' -f1)"
+    objdir="$doom_dir/.obj-$(basename "$ROOT_DIR")-$arch-$cv"
     (
         cd "$doom_dir" || exit 1
         make -f Makefile.leandros ARCH="$arch" LEANDROS_ROOT="$ROOT_DIR" OBJDIR="$objdir" \

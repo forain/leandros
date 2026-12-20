@@ -28,6 +28,8 @@ ACCEPT = os.path.join(HERE, "image-absent-ok.txt")
 # Helpers that try several places and hand the result back to a caller that
 # checks it again: an absent candidate there means nothing.
 SEARCHES = {"sibling_dir", "session_data", "_find_cosmic_epoch"}
+# The freshness check looks for a Cargo.toml above every program; it takes no input for the image.
+NOT_INPUTS = {"stale_check.py"}
 
 
 def enabled():
@@ -79,8 +81,10 @@ class Recorder:
             if not found and isinstance(p, (str, os.PathLike)):
                 fr = sys._getframe(1)
                 code = fr.f_code
-                if os.path.dirname(os.path.abspath(code.co_filename)) == HERE and code.co_name not in SEARCHES:
-                    self.absent.setdefault(os.path.abspath(p), f"{os.path.basename(code.co_filename)}:{fr.f_lineno}")
+                src = os.path.basename(code.co_filename)
+                if (os.path.dirname(os.path.abspath(code.co_filename)) == HERE and src not in NOT_INPUTS
+                        and code.co_name not in SEARCHES):
+                    self.absent.setdefault(os.path.abspath(p), f"{src}:{fr.f_lineno}")
             return found
         return check
 

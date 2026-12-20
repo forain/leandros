@@ -29,6 +29,8 @@ with tempfile.TemporaryDirectory() as d:
     other = {}
     exec(compile("import os\ndef probe(p): return os.path.exists(p)\n", d + "/lib.py", "exec"), other)
     assert not other["probe"](d + "/not-the-packer")        # a check in a file that is not the packer's
+    exec(compile("import os\ndef probe(p): return os.path.exists(p)\n", os.path.join(im.HERE, "stale_check.py"), "exec"), other)
+    assert not other["probe"](d + "/Cargo.toml")            # the freshness check takes no input
     open(d + "/later", "w").write("made by the build")
     assert [p for p, _w in rec.missing()] == [d + "/lost"], rec.missing()
     try: rec.check()
