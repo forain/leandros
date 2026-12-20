@@ -593,6 +593,8 @@ pub fn fence_owner_valid(o: &FenceOwner) -> bool {
 }
 
 /// Wait until no owner write of a just-removed fence is in flight (it was admitted before removal).
+/// Call `unfence` / `fence_release` from sleepable context: the atomic fallback only polls, so on the CPU of
+/// a preempted writer it would never end.
 fn fence_drain(f: &Fence) {
     while f.inflight.load(Ordering::Acquire) != 0 {
         if sched::irqctx::can_sleep() { sched::kthread::msleep(1); } else { sched::kthread::udelay(100); }
@@ -625,11 +627,8 @@ pub fn is_fenced(idx: usize) -> bool { FENCED.lock().iter().any(|f| f.idx == idx
 
 /// Byte range (absolute on whole disk `idx`, or the whole of `idx` for the fenced entry itself) that a
 /// fence covers, for entry `idx`: `(start, len)`, the largest one when several apply.
-pub fn fenced_range(idx: usize) -> Option<(u64, u64)> { fenced_range_except(idx, 0) }
-
-/// [`fenced_range`] ignoring the fence with owner id `skip` (0 = ignore none).
-fn fenced_range_except(idx: usize, skip: u64) -> Option<(u64, u64)> {
-    let f: alloc::vec::Vec<usize> = FENCED.lock().iter().filter(|f| skip == 0 || f.id != skip).map(|f| f.idx).collect();
+pub fn fenced_range(idx: usize) -> Option<(u64, u64)> {
+    let f: alloc::vec::Vec<usize> = FENCED.lock().iter().map(|f| f.idx).collect();
     if f.is_empty() { return None; }
     let me = get_any(idx)?;
     let mut best: Option<(u64, u64)> = None;
@@ -647,11 +646,24 @@ fn fenced_range_except(idx: usize, skip: u64) -> Option<(u64, u64)> {
 }
 
 /// Would a write of `len` bytes at `byte_off` of entry `idx` land in fenced bytes?
-fn fence_hits(idx: usize, byte_off: u64, len: usize) -> bool {
-    match fenced_range(idx) {
-        Some((s, l)) => byte_off < s.saturating_add(l) && s < byte_off.saturating_add(len as u64),
-        None => false,
-    }
+fn fence_hits(idx: usize, byte_off: u64, len: usize) -> bool { fence_hits_except(idx, byte_off, len, 0) }
+
+/// [`fence_hits`] ignoring the fence with owner id `skip` (0 = ignore none). Looks at every fence, not only
+/// the largest range: two mounted partitions of one disk are both protected from a whole-disk write.
+/// Lock order: FENCED, then REG (`get_any`); nothing takes them the other way round.
+fn fence_hits_except(idx: usize, byte_off: u64, len: usize, skip: u64) -> bool {
+    let g = FENCED.lock();
+    if g.is_empty() { return false; }
+    let Some(me) = get_any(idx) else { return false };
+    let end = byte_off.saturating_add(len as u64);
+    g.iter().filter(|f| skip == 0 || f.id != skip).any(|f| {
+        if f.idx == idx || me.parent.map_or(false, |p| p as usize == f.idx) { return true; }
+        let Some(fe) = get_any(f.idx) else { return false };
+        if fe.parent.map_or(true, |p| p as usize != idx) { return false; }
+        let s = fe.start.saturating_mul(fe.ss as u64);
+        let l = if fe.nsectors != 0 { fe.nsectors.saturating_mul(fe.ss as u64) } else { u64::MAX / 2 };
+        byte_off < s.saturating_add(l) && s < end
+    })
 }
 
 /// Entry `idx` refuses writes: the driver says so, or `blk.rw=` does.
@@ -676,7 +688,7 @@ pub fn read_only(dev_idx: usize) -> bool {
 pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; BLOCK]) -> bool {
     let _io = io_enter();
     let e = match get(dev_idx) { Some(e) => e, None => return false };
-    if entry_ro(dev_idx, &e) { return false; }
+    if entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), BLOCK) { return false; }
     match locate(&e, blk, BLOCK) {
         Some(lba) => {
             let ok = timed(dev_idx, true, buf.len(), || e.dev.write_sectors(lba, buf).is_ok());
@@ -694,7 +706,7 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
     if buf.is_empty() || buf.len() % BLOCK != 0 { return false; }
     let _io = io_enter();
     let e = match get(dev_idx) { Some(e) => e, None => return false };
-    if entry_ro(dev_idx, &e) { return false; }
+    if entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), buf.len()) { return false; }
     match locate(&e, blk, buf.len()) {
         Some(lba) => {
             let ok = timed(dev_idx, true, buf.len(), || e.dev.write_sectors(lba, buf).is_ok());
@@ -711,8 +723,8 @@ pub fn rw_pages(dev_idx: usize, write: bool, blk: u64, pages: &[u64]) -> ZcRes {
     let _io = io_enter();
     let Some(e) = get(dev_idx) else { return ZcRes::NoZc };
     // Refused before anything was submitted: the pages were never a DMA target.
-    if write && entry_ro(dev_idx, &e) { return ZcRes::Failed; }
     let len = pages.len() * BLOCK;
+    if write && (entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), len)) { return ZcRes::Failed; }
     let Some(lba) = locate(&e, blk, len) else { return ZcRes::Failed };
     if !write { sched::note_block_read(); }
     let epoch = e.dev.dma_epoch();
@@ -753,7 +765,7 @@ pub fn write_blocks_flags(dev_idx: usize, blk: u64, buf: &[u8], flags: u32) -> b
     if buf.is_empty() || buf.len() % BLOCK != 0 { return false; }
     let _io = io_enter();
     let e = match get(dev_idx) { Some(e) => e, None => return false };
-    if entry_ro(dev_idx, &e) { return false; }
+    if entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), buf.len()) { return false; }
     match locate(&e, blk, buf.len()) {
         Some(lba) => {
             let ok = timed(dev_idx, true, buf.len(), || e.dev.write_sectors_flags(lba, buf, flags).is_ok());
@@ -802,7 +814,8 @@ impl<'a> Batch<'a> {
     /// (read-only, out of range, bad length) and nothing was queued. A queued write that later
     /// fails shows up in `finish`.
     pub fn write(&mut self, blk: u64, buf: &'a [u8]) -> bool {
-        if buf.is_empty() || buf.len() % BLOCK != 0 || entry_ro(self.idx, &self.e) { self.refused += 1; return false; }
+        if buf.is_empty() || buf.len() % BLOCK != 0 || entry_ro(self.idx, &self.e)
+            || fence_hits(self.idx, blk.saturating_mul(BLOCK as u64), buf.len()) { self.refused += 1; return false; }
         match locate(&self.e, blk, buf.len()) {
             Some(lba) => { let ok = self.core.write(lba, buf).is_some(); self.account(); ok }
             None => { self.refused += 1; false }
@@ -1068,29 +1081,7 @@ pub fn raw_write(idx: usize, byte_off: u64, buf: &[u8], panic_path: bool) -> boo
     }
 }
 
-/// Why [`raw_write_flags`] did not write (or did not complete the write). Never swallowed: the caller
-/// decides (an XFS log write failing shuts the filesystem down).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RawWriteErr {
-    /// No such registry entry.
-    NoDevice,
-    /// The entry (or its disk) is read-only: the driver says so, or `blk.rw=` does.
-    ReadOnly,
-    /// A fence covers the range and the caller is not its owner (the same refusal as `raw_write`).
-    Fenced,
-    /// The token is not valid for this entry: wrong entry, or its fence is already lifted.
-    BadOwner,
-    /// Unknown flag bits.
-    BadFlags,
-    /// Offset or length is not a non-zero multiple of the device's sector size. The block layer never
-    /// does a sub-sector read-modify-write: it could lose a concurrent writer's bytes.
-    Unaligned,
-    /// The range runs past the end of the entry.
-    OutOfRange,
-    /// The device failed or timed out. For FUA / PREFLUSH on a device without native support this
-    /// includes the emulating flush.
-    Io(crate::blockdev::BlkErr),
-}
+pub use crate::blockdev::RawWriteErr;
 
 /// Decrements a fence's in-flight owner-write count on every exit path.
 struct OwnerGuard(alloc::sync::Arc<core::sync::atomic::AtomicU32>);
@@ -1119,7 +1110,7 @@ pub fn raw_write_flags(idx: usize, byte_off: u64, buf: &[u8], flags: u32, owner:
     let e = get(idx).ok_or(RawWriteErr::NoDevice)?;
     if e.dev.read_only() || (e.parent.is_some() && policy_ro(idx)) { return Err(RawWriteErr::ReadOnly); }
     // Admit the owner: its fence must still be up, and it counts this write in flight so a concurrent
-    // `unfence` / `fence_release` waits for it. Taken under the registry lock, so no write is admitted
+    // `unfence` / `fence_release` waits for it. Counted under the FENCED lock, so no write is admitted
     // after the fence was removed.
     let (skip, _guard) = match owner {
         None => (0, None),
@@ -1131,11 +1122,7 @@ pub fn raw_write_flags(idx: usize, byte_off: u64, buf: &[u8], flags: u32, owner:
             (o.id, Some(OwnerGuard(f.inflight.clone())))
         }
     };
-    let hit = match fenced_range_except(idx, skip) {
-        Some((s, l)) => byte_off < s.saturating_add(l) && s < byte_off.saturating_add(buf.len() as u64),
-        None => false,
-    };
-    if hit { return Err(RawWriteErr::Fenced); }
+    if fence_hits_except(idx, byte_off, buf.len(), skip) { return Err(RawWriteErr::Fenced); }
     let ss = e.ss as u64;
     if buf.is_empty() || byte_off % ss != 0 || buf.len() as u64 % ss != 0 { return Err(RawWriteErr::Unaligned); }
     let lba = byte_off / ss;

@@ -61,7 +61,8 @@ def main():
             if "[KTEST] summary:" in log: break
         lines = [l for l in log.splitlines() if "[KTEST]" in l and ("blkfua" in l or "FAIL" in l or "summary" in l)]
         print("\n".join(lines[-30:]))
-        ok = "[KTEST] blkfua PASS" in log and "[KTEST] summary:" in log
+        # The real-disk half must have run too: without `ktest.blkdev` the kernel test passes on the mocks alone.
+        ok = "[KTEST] blkfua PASS" in log and "[KTEST] summary:" in log and "ok   real disk: unfenced write works" in log
     finally:
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass

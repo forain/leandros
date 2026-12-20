@@ -270,6 +270,18 @@ pub fn dma_epoch(_dev_idx: usize) -> u64 { 0 }
 pub fn has_xfs(_dev_idx: usize) -> bool { false }
 pub fn fence_ro(_idx: usize) {}
 pub fn unfence(_idx: usize) {}
+pub fn is_fenced(_idx: usize) -> bool { false }
+
+// Owned fence and sector-granular flagged writes (lane xfsw2): no raw access here, so every write is refused.
+pub use crate::blockdev::RawWriteErr;
+/// Never the proof of anything on this build: `raw_write_flags` refuses with or without it.
+#[derive(Debug)]
+pub struct FenceOwner(());
+pub fn fence_owned(_idx: usize) -> FenceOwner { FenceOwner(()) }
+pub fn fence_owner_valid(_o: &FenceOwner) -> bool { false }
+pub fn fence_release(_o: &FenceOwner) {}
+pub fn raw_write_flags(_idx: usize, _byte_off: u64, _buf: &[u8], _flags: u32, _owner: Option<&FenceOwner>)
+    -> Result<(), RawWriteErr> { Err(RawWriteErr::NoDevice) }
 
 /// Write plug with the same API as the registry-backed `blkdev::Batch`. The SD card is driven
 /// by PIO one block at a time and has no queueing, so every write completes before `write`

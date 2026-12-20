@@ -3473,7 +3473,9 @@ fn t_blkfua() -> T {
     let mut t = T::new("blkfua");
     let plain: &'static MockPlain = alloc::boxed::Box::leak(alloc::boxed::Box::new(MockPlain(MockCore::new(128))));
     let native: &'static MockNative = alloc::boxed::Box::leak(alloc::boxed::Box::new(MockNative(MockCore::new(128))));
-    let (Ok(ip), Ok(inat)) = (blkdev::register(plain), blkdev::register(native)) else { t.check(false, "mock disks register"); return t; };
+    let rp = blkdev::register(plain);
+    if matches!(rp, Err(drivers::blockdev::BlkErr::Unsupported)) { t.skip("no runtime block registry on this build (SD-card facade)"); return t; }
+    let (Ok(ip), Ok(inat)) = (rp, blkdev::register(native)) else { t.check(false, "mock disks register"); return t; };
     let sec = |b: u8| alloc::vec![b; 512];
     let (w, f) = (0u8, 1u8);
     let kinds = |c: &MockCore| -> Vec<(u8, bool)> { c.events().iter().map(|e| (e.0, e.1)).collect() };
@@ -3557,6 +3559,25 @@ fn t_blkfua() -> T {
     blkdev::fence_release(&tok3);
     t.check(blkdev::raw_write_flags(ip, 45 * 512, &b, 0, None).is_ok() && blkdev::raw_write(ip, 46 * 512, &b, false), "unfenced: ordinary writers work again");
     t.check(blkdev::raw_write_flags(ip, 45 * 512, &b, 0, Some(&tok3)) == Err(E::BadOwner), "released token refused");
+    // Two fenced partitions of one disk: a whole-disk writer is kept out of both, the smaller one included.
+    match (blkdev::part_add(ip, 1, 8 * 512, 16 * 512), blkdev::part_add(ip, 2, 32 * 512, 64 * 512)) {
+        (Ok(p1), Ok(p2)) => {
+            let (k1, k2) = (blkdev::fence_owned(p1), blkdev::fence_owned(p2));
+            c.events();
+            let blk = [0u8; 4096];
+            t.check(blkdev::raw_write_flags(ip, 8 * 512, &b, 0, None) == Err(E::Fenced) && blkdev::raw_write_flags(ip, 40 * 512, &b, 0, None) == Err(E::Fenced)
+                && !blkdev::raw_write(ip, 8 * 512, &b, false), "whole disk: raw writes into either fenced partition refused");
+            t.check(!blkdev::write_block(ip, 1, &blk) && !blkdev::write_blocks(ip, 2, &blk) && !blkdev::write_blocks(ip, 5, &blk) && !blkdev::write_blocks_flags(ip, 1, &blk, FUA),
+                "whole disk: 4096-block writes into either fenced partition refused");
+            t.check(c.events().is_empty(), "whole disk: none of them reached the device");
+            t.check(blkdev::write_block(ip, 3, &blk) && blkdev::raw_write_flags(ip, 0, &b, 0, None).is_ok(), "whole disk: the gaps stay writable (negative control)");
+            t.check(blkdev::raw_write_flags(p1, 0, &b, 0, Some(&k1)).is_ok() && blkdev::raw_write_flags(p2, 0, &b, 0, Some(&k2)).is_ok()
+                && blkdev::raw_write_flags(p1, 0, &b, 0, Some(&k2)) == Err(E::BadOwner), "each partition's owner writes its own partition only");
+            blkdev::fence_release(&k1);
+            blkdev::fence_release(&k2);
+        }
+        _ => t.check(false, "mock partitions added"),
+    }
     blkdev::remove_disk(ip);
     blkdev::remove_disk(inat);
     // 7. A real scratch disk, when one was given.
@@ -3571,7 +3592,7 @@ fn t_blkfua() -> T {
             kthread::msleep(100);
         }
         let Some(idx) = idx else { t.check(false, &format!("disk {} appears", want)); return t; };
-        if !scratch(idx) { t.check(false, "ktest.blkdev is the 256 MiB scratch disk"); return t; }
+        if !scratch(idx) || blkdev::describe(idx).map_or(true, |d| d.parent.is_some()) { t.check(false, "ktest.blkdev is a whole 256 MiB scratch disk"); return t; }
         let ss = blkdev::raw_geometry(idx).map_or(512, |g| g.0 as usize);
         let off = 64 * 1024u64;
         let d: Vec<u8> = (0..ss).map(|i| (i as u8) ^ 0x5C).collect();
