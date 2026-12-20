@@ -1116,6 +1116,12 @@ pub fn acl_set<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, ino: u64, def: bool, ac
     }
     if let Some(a) = acl {
         acl_valid(a)?;
+        // Linux stores an entry named twice, and xfs_repair then removes the whole ACL: not written here
+        let mut ids: Vec<(u16, u32)> = a.iter().filter(|e| matches!(e.tag, ACL_USER | ACL_GROUP)).map(|e| (e.tag, e.id)).collect();
+        ids.sort_unstable();
+        if ids.windows(2).any(|w| w[0] == w[1]) {
+            return Err(inv("EINVAL"));
+        }
     }
     let name = if def { ACL_DEFAULT_ATTR } else { ACL_ACCESS_ATTR };
     let (nmode, store) = match acl {

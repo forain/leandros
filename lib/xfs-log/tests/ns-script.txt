@@ -144,7 +144,7 @@ create /e/am
 setacl /e/am u::rw-,u:1000:rwx,g::r--,m::rwx,o::r--
 chmod /e/am 0600
 create /e/an
-setacl /e/an u::rw-,u:1000:rwx,u:1000:r--,g::r-x,g:5:---,m::rwx,o::r--
+setacl /e/an u::rw-,u:1000:rwx,u:1001:r--,g::r-x,g:5:---,m::rwx,o::r--
 chmod /e/an 4751
 setacl /e/an g::r--,u::rw-,o::r-- => EINVAL
 setacl /e/an u::rw-,u:1000:r--,m::rw-,g::r--,o::r-- => EINVAL
@@ -193,6 +193,8 @@ dump
 rename /d/f /d/g exchange => OK/EINVAL
 rename /d/p /d/p2 whiteout => OK/EINVAL
 # limits (ours only: the link count cannot be set on Linux)
+# (Linux takes a name twice in an ACL, xfs_repair then drops the ACL)
+R:setacl /e/an u::rw-,u:1000:rwx,u:1000:r--,g::r-x,m::rwx,o::r-- => EINVAL
 R:setnlink /d 2147483647
 R:mkdir /d/lim => EMLINK
 R:create /d/limf

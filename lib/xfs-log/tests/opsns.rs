@@ -552,7 +552,7 @@ fn full_disk_growth() {
         // (line, what must have grown)
         let ops = [
             ("create /d/~100", "/d"), ("mkdir /d/~100", "/d"), ("symlinkn /d/~100 900", "/d"), ("mknod /d/~100 p", "/d"), ("link /s/f /d/~100", "/d"), ("rename /s/f /d/~100", "/d"),
-            ("rename /s/dir /d/~100", "/d"), ("rename /d/keep /d/~100", "/d"), ("tmplink /d/~100", "/d"), ("setxattr /s/x user.b @250", "/s/x"), ("setxattr /s/x user.c @9000", "/s/x"), ("create /acl/f", ""),
+            ("rename /s/dir /d/~100", "/d"), ("rename /d/keep /d/~100", "/d"), ("tmplink /d/~100", "/d"), ("setxattr /s/x user.b @300", "/s/x"), ("setxattr /s/x user.c @9000", "/s/x"), ("create /acl/f", ""),
         ];
         for (l, grows) in ops {
             let (mut ok, mut full) = (0, 0);
