@@ -368,6 +368,10 @@ impl<D: BlockDev> ExfatVolume<D> {
     pub fn read(&self, s: &Stream, off: u64, buf: &mut [u8]) -> Result<usize> {
         read_stream(self, s, off, buf)
     }
+    /// Like `read`, with a position hint that makes sequential reads O(1) per call.
+    pub fn read_hint(&self, s: &Stream, off: u64, buf: &mut [u8], hint: &mut Hint) -> Result<usize> {
+        read_stream_hint(self, s, off, buf, hint)
+    }
     pub fn read_dir<'a>(&'a self, dir: &Stream) -> ExfatDirIter<'a, D> {
         ExfatDirIter { slots: Slots::new(self, *dir), pending: None, fused: false, skipped: 0 }
     }

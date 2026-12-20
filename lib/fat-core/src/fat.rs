@@ -254,6 +254,13 @@ impl<D: BlockDev> FatVolume<D> {
         }
         read_stream(self, s, off, buf)
     }
+    /// Like `read`, with a position hint that makes sequential reads O(1) per call.
+    pub fn read_hint(&self, s: &Stream, off: u64, buf: &mut [u8], hint: &mut Hint) -> Result<usize> {
+        if s.len == 0 {
+            return Ok(0);
+        }
+        read_stream_hint(self, s, off, buf, hint)
+    }
     pub fn read_dir<'a>(&'a self, dir: &Stream) -> FatDirIter<'a, D> {
         FatDirIter { slots: Slots::new(self, *dir), lfn: Lfn::default(), fat32: self.g.fat_type == FatType::Fat32, fused: false }
     }

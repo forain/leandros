@@ -29,7 +29,7 @@ pub mod util;
 pub use dev::BlockDev;
 pub use entry::DirEntry;
 pub use error::{Error, Result};
-pub use stream::{Storage, Stream, Volume};
+pub use stream::{Hint, Storage, Stream, Volume};
 
 /// One interface over both formats.
 pub trait Fs {
@@ -43,6 +43,8 @@ pub trait Fs {
     /// Bytes at `off` (bytes beyond an exFAT valid data length read as zero).
     fn read(&self, s: &Stream, off: u64, buf: &mut [u8]) -> Result<usize>;
     fn lookup(&self, dir: &Stream, name: &[u16]) -> Result<Option<DirEntry>>;
+    /// `read` with a position hint: sequential reads of a fragmented file do not walk its chain again.
+    fn read_hint(&self, s: &Stream, off: u64, buf: &mut [u8], hint: &mut Hint) -> Result<usize>;
 }
 
 impl<D: BlockDev> Fs for fat::FatVolume<D> {
@@ -65,6 +67,9 @@ impl<D: BlockDev> Fs for fat::FatVolume<D> {
     fn lookup(&self, dir: &Stream, name: &[u16]) -> Result<Option<DirEntry>> {
         fat::FatVolume::lookup(self, dir, name)
     }
+    fn read_hint(&self, s: &Stream, off: u64, buf: &mut [u8], hint: &mut Hint) -> Result<usize> {
+        fat::FatVolume::read_hint(self, s, off, buf, hint)
+    }
 }
 
 impl<D: BlockDev> Fs for exfat::ExfatVolume<D> {
@@ -86,5 +91,8 @@ impl<D: BlockDev> Fs for exfat::ExfatVolume<D> {
     }
     fn lookup(&self, dir: &Stream, name: &[u16]) -> Result<Option<DirEntry>> {
         exfat::ExfatVolume::lookup(self, dir, name)
+    }
+    fn read_hint(&self, s: &Stream, off: u64, buf: &mut [u8], hint: &mut Hint) -> Result<usize> {
+        exfat::ExfatVolume::read_hint(self, s, off, buf, hint)
     }
 }

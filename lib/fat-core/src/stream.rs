@@ -111,15 +111,28 @@ pub fn chain_len<V: Volume + ?Sized>(v: &V, start: u32, nfc: bool) -> Result<u64
     Ok(w.idx + 1)
 }
 
+/// Remembers where the last read of a stream ended in its FAT chain, so that sequential reads do not walk the
+/// chain from the start each time. Per open file; reset (`Hint::default()`) when the chain may have changed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Hint {
+    idx: u64,
+    cluster: u32,
+}
+
 /// Read up to `buf.len()` bytes at `off`. Short at `s.len`. A chain that ends early returns what was read, or
 /// Err(ChainShort) when nothing could be.
 pub fn read_stream<V: Volume + ?Sized>(v: &V, s: &Stream, off: u64, buf: &mut [u8]) -> Result<usize> {
+    read_stream_hint(v, s, off, buf, &mut Hint::default())
+}
+
+/// `read_stream` with a position hint (see `Hint`): O(1) per call for sequential reads.
+pub fn read_stream_hint<V: Volume + ?Sized>(v: &V, s: &Stream, off: u64, buf: &mut [u8], hint: &mut Hint) -> Result<usize> {
     if off >= s.len || buf.is_empty() {
         return Ok(0);
     }
     let want = core::cmp::min(buf.len() as u64, s.len - off) as usize;
     let real = if off >= s.valid { 0 } else { core::cmp::min(want as u64, s.valid - off) as usize };
-    let got = if real > 0 { read_raw(v, s, off, buf.get_mut(..real).ok_or(Error::OutOfRange)?)? } else { 0 };
+    let got = if real > 0 { read_raw(v, s, off, buf.get_mut(..real).ok_or(Error::OutOfRange)?, hint)? } else { 0 };
     if got < real {
         return Ok(got);
     }
@@ -127,7 +140,7 @@ pub fn read_stream<V: Volume + ?Sized>(v: &V, s: &Stream, off: u64, buf: &mut [u
     Ok(want)
 }
 
-fn read_raw<V: Volume + ?Sized>(v: &V, s: &Stream, off: u64, buf: &mut [u8]) -> Result<usize> {
+fn read_raw<V: Volume + ?Sized>(v: &V, s: &Stream, off: u64, buf: &mut [u8], hint: &mut Hint) -> Result<usize> {
     if off >= s.len || buf.is_empty() {
         return Ok(0);
     }
@@ -151,6 +164,10 @@ fn read_raw<V: Volume + ?Sized>(v: &V, s: &Stream, off: u64, buf: &mut [u8]) -> 
                 w.cur = c.ok_or(Error::BadCluster(start))? as u32;
                 w.idx = first;
             } else {
+                if hint.cluster >= 2 && hint.idx <= first {
+                    w.cur = hint.cluster;
+                    w.idx = hint.idx;
+                }
                 while w.idx < first {
                     if !w.advance(v)? {
                         return Err(Error::ChainShort);
@@ -169,6 +186,10 @@ fn read_raw<V: Volume + ?Sized>(v: &V, s: &Stream, off: u64, buf: &mut [u8]) -> 
                 }
                 done += n;
                 pos += n as u64;
+                if !nfc {
+                    hint.cluster = w.cur;
+                    hint.idx = w.idx;
+                }
                 if done >= want {
                     return Ok(done);
                 }

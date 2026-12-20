@@ -164,8 +164,9 @@ pub fn read_all<F: Fs>(fs: &F, s: &Stream) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut buf = vec![0u8; 65536];
     let mut off = 0u64;
+    let mut hint = fat_core::Hint::default();
     loop {
-        let n = fs.read(s, off, &mut buf)?;
+        let n = fs.read_hint(s, off, &mut buf, &mut hint)?;
         if n == 0 {
             break;
         }
