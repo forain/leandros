@@ -66,6 +66,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             if !test_truncate_mapped_sigbus() { f += 1; }
             if !test_truncate_followups() { f += 1; }
             if !test_mremap_linux_semantics() { f += 1; }
+            if !test_prot_none_moves_nothing_behind() { f += 1; }
             if !test_proc_maps_names() { f += 1; }
             if !test_mremap_preserves_data() { f += 1; }
             if !test_mremap_nomove() { f += 1; }
@@ -173,6 +174,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_truncate_mapped_sigbus() { failures += 1; }
     if !test_truncate_followups() { failures += 1; }
     if !test_mremap_linux_semantics() { failures += 1; }
+    if !test_prot_none_moves_nothing_behind() { failures += 1; }
     if !test_proc_maps_names() { failures += 1; }
     if !test_evdev_copy_unfaulted() { failures += 1; }
     if !test_proc_reader_vs_busy() { failures += 1; }
@@ -3666,6 +3668,88 @@ unsafe fn test_truncate_followups() -> bool {
     if *m.add(PAGE) != 0x31 { ok = false; say(b"  memfd page below the end changed\0"); }
     munmap(m, len);
     close(mfd);
+    report(name, ok)
+}
+
+// ── PROT_NONE mappings hold no accessible PTE (lane mapnone, 2026-12-20) ──
+
+/// How many of the pages `0, n/2, n-1` of the range at `p` can be read
+/// (each probe is a child: a fault ends only the child). Counts only.
+unsafe fn readable_probe(p: *mut u8, pages: usize) -> usize {
+    let mut n = 0;
+    for &pg in &[0usize, pages / 2, pages - 1] {
+        if child_signal(|| { let _ = core::ptr::read_volatile(p.add(pg * PAGE)); }) == 0 { n += 1; }
+    }
+    n
+}
+
+/// A private file or memfd mapping made PROT_NONE is not readable, moving it
+/// (mremap, with and without MREMAP_FIXED) leaves nothing readable at the old
+/// address, and mprotect NONE and back keeps the data. Until 2026-12-20 the
+/// eager copy installed readable PTEs for PROT_NONE and mremap left the old
+/// ones behind, so after unmapping the new range the old addresses mapped
+/// freed frames.
+unsafe fn test_prot_none_moves_nothing_behind() -> bool {
+    let name = b"prot_none_moves_nothing_behind\0";
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    let mut ok = true;
+    const PAGES: usize = 64;
+    let len = PAGES * PAGE;
+    for kind in 0..3 {
+        // 0: /root (f2fs), 1: /tmp (tmpfs), 2: memfd.
+        let mut path: &[u8] = b"/root/.memtest-pn\0";
+        let fd = match kind {
+            2 => syscall2(SYS_MEMFD_CREATE_NR, b"memtest-pn\0".as_ptr() as usize, 0) as i32,
+            _ => {
+                if kind == 1 { path = b"/tmp/.memtest-pn\0"; }
+                pc_make_file(path, PAGES, 77)
+            }
+        };
+        if fd < 0 { say(b"  no file\0"); ok = false; continue; }
+        if kind == 2 {
+            if syscall2(SYS_FTRUNCATE_NR, fd as usize, len) != 0 { ok = false; }
+            for pg in 0..PAGES { fd_fill_page(fd, pg, 0x40 + pg as u8); }
+        }
+        for step in 0..3 {
+            // 0: plain PROT_NONE; 1: mremap MAYMOVE; 2: mremap FIXED onto a spare range.
+            let p = mmap(core::ptr::null_mut(), len, 0, MAP_PRIVATE, fd, 0);
+            if p as isize == -1 { say(b"  mmap failed\0"); ok = false; continue; }
+            let r = readable_probe(p, PAGES);
+            if r != 0 { ok = false; say_kb(b"  readable before move kind=", kind); say_kb(b" step=", step); say_kb(b" n=", r); }
+            if step > 0 {
+                let spare = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                let q = if step == 1 { syscall5(nr::MREMAP, p as usize, len, len + 8 * PAGE, MREMAP_MAYMOVE, 0) as *mut u8 }
+                        else { syscall5(nr::MREMAP, p as usize, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, spare as usize) as *mut u8 };
+                if q as isize == -1 { say(b"  mremap failed\0"); ok = false; munmap(p, len); munmap(spare, len); continue; }
+                if q != p {
+                    let old = readable_probe(p, PAGES);
+                    if old != 0 { ok = false; say_kb(b"  readable at old address kind=", kind); say_kb(b" step=", step); say_kb(b" n=", old); }
+                }
+                let nw = readable_probe(q, PAGES);
+                if nw != 0 { ok = false; say_kb(b"  readable at new address kind=", kind); say_kb(b" step=", step); say_kb(b" n=", nw); }
+                // Give the new range back, then look at the old address again.
+                munmap(q, len);
+                if q != p {
+                    let old = readable_probe(p, PAGES);
+                    if old != 0 { ok = false; say_kb(b"  readable after unmap kind=", kind); say_kb(b" step=", step); say_kb(b" n=", old); }
+                } else { munmap(spare, len); }
+                if step == 2 { /* spare was replaced by FIXED */ }
+                continue;
+            }
+            // NONE -> READ -> NONE keeps the file data.
+            if mprotect_raw(p, len, PROT_READ) != 0 { ok = false; say(b"  mprotect READ failed\0"); }
+            else {
+                let want = if kind == 2 { 0x40 + 5 } else { pc_byte(77, 5, 9) };
+                if *p.add(5 * PAGE + if kind == 2 { 0 } else { 9 }) != want { ok = false; say(b"  data lost across mprotect\0"); }
+            }
+            if mprotect_raw(p, len, 0) != 0 { ok = false; }
+            let r = readable_probe(p, PAGES);
+            if r != 0 { ok = false; say_kb(b"  readable after mprotect NONE n=", r); }
+            munmap(p, len);
+        }
+        close(fd);
+        if kind < 2 { unlink(path.as_ptr()); }
+    }
     report(name, ok)
 }
 
