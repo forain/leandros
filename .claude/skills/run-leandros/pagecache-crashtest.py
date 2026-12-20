@@ -8,8 +8,12 @@ fsyncbatch skips the checkpoint for a file it thinks is clean). Also checks
 plain write-through + `sync -d`, and msync(MS_SYNC) (pcachetest quick's
 fsync_durable + `pcachetest verify`). Adapted from lane fsyncbatch's
 crashtest.py.
+
+--failinj N (suites pcachebgfail = 2, pagecache-nomem = 3) boots with mm.failinj=N: the background page-cache
+task gets no heap memory (2), nor does the write-back of fsync/msync/sync/remount (3). Everything above must
+still hold: written, or an error, never "done" with the data gone after the kill.
 """
-import os, sys, time, signal
+import os, re, shutil, subprocess, sys, time, signal
 HERE = os.path.dirname(os.path.abspath(__file__))
 WT = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
 
@@ -19,8 +23,18 @@ sys.path.insert(0, HERE)
 os.chdir(WT)
 import driver  # noqa
 
-arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
+arch = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
 fails = []
+failinj = sys.argv[sys.argv.index("--failinj") + 1] if "--failinj" in sys.argv else None
+if failinj:
+    src = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(WT, f"leandros-limine-{arch}.img")
+    bimg = os.path.join(os.environ.get("FFSESSION_OUT", "/tmp"), f"pccrash-inj{failinj}-{os.environ['LEANDROS_RUN_ID']}-{arch}.img")
+    os.makedirs(os.path.dirname(bimg), exist_ok=True)
+    if subprocess.run(["cp", "--reflink=auto", "--sparse=always", src, bimg]).returncode != 0:
+        shutil.copyfile(src, bimg)
+    subprocess.run([os.path.join(WT, "scripts", "set-image-cmdline.sh"), bimg,
+                    f"mm.failinj={failinj} ksync.atomic_sleep=strict"], check=True, stdout=subprocess.DEVNULL)
+    os.environ["LEANDROS_DISK_IMAGE"] = bimg
 
 
 def boot():
@@ -51,13 +65,13 @@ def expect(r, want, what):
 
 
 boot()
-run("rm -f /root/pc_w /root/pc_m* /root/pc_h* /root/pc_nosync /root/pc_dur.bin; sync; echo SETUP_OK")
+run("rm -f /root/pc_w /root/pc_m* /root/pc_h* /root/pc_r1 /root/pc_nosync /root/pc_dur.bin; sync; echo SETUP_OK")
 # msync(MS_SYNC) and fsync of written data (pcachetest's own cases).
 expect(run("/bin/pcachetest quick", 600), "fsync_durable: PASS", "pcachetest quick")
 # Plain write (write-through to f2fs) + per-file fsync.
 run("echo W1 > /root/pc_w && sync -d /root/pc_w && echo W_DONE")
 # Dirty mapped pages, synced by the mapping process itself, still mapped.
-for tag, how in (("M1", "fsync"), ("M2", "fdatasync"), ("M3", "syncfs"), ("M4", "sync")):
+for tag, how in (("M1", "fsync"), ("M2", "fdatasync"), ("M3", "syncfs"), ("M4", "sync"), ("M5", "sfr")):
     r = run(f"(/bin/pcachetest mmapsync /root/pc_{tag.lower()} {tag} {how} > /tmp/{tag}.out 2>&1 &); "
             f"sleep 3; cat /tmp/{tag}.out")
     expect(r, "MMAPSYNC_DONE", f"mmapsync {how} returned")
@@ -68,18 +82,32 @@ expect(r, "H1_SYNCED", "sync -d of a file another process holds dirty")
 r = run("(/bin/pcachetest mmaphold /root/pc_h2 H2 120 > /tmp/h2.out 2>&1 &); sleep 2; "
         "cat /tmp/h2.out; sync && echo H2_SYNCED")
 expect(r, "H2_SYNCED", "sync(2) with a file another process holds dirty")
+if failinj:
+    r = run("cat /proc/pcache")
+    for k in ("bg_refused",) + (("wb_refused",) if failinj == "3" else ()):
+        m = re.search(rf"{k}\s*:?\s*(\d+)", r["output"])
+        n = int(m.group(1)) if m else 0
+        print(f"{'ok  ' if n else 'FAIL'} injection fired: {k}={n}", flush=True)
+        if not n:
+            fails.append(f"injection never fired: {k}")
 # Control: a mapped store nobody synced (may be lost; must not corrupt).
 run("(/bin/pcachetest mmaphold /root/pc_nosync N1 120 > /dev/null 2>&1 &); sleep 1; echo NOSYNC_STORED")
+# Dirty through a live mapping, then the volume goes read-only: written before, or the remount fails.
+r = run("(/bin/pcachetest mmaphold /root/pc_r1 R1 120 > /tmp/r1.out 2>&1 &); sleep 2; "
+        "cat /tmp/r1.out; mount -o remount,ro / && echo RO_$((1+1))")
+expect(r, "RO_2", "remount read-only with a dirty mapping")
 hard_kill()
 boot()
-for tag in ("M1", "M2", "M3", "M4", "H1", "H2"):
+for tag in ("M1", "M2", "M3", "M4", "M5", "H1", "H2", "R1"):
     expect(run(f"tr -d '\\000' < /root/pc_{tag.lower()}"), tag, f"{tag} survived SIGKILL")
 expect(run("cat /root/pc_w"), "W1", "write + sync -d survived SIGKILL")
 expect(run("/bin/pcachetest verify"), "verify_durable: PASS", "msync(MS_SYNC) data survived SIGKILL")
 run("ls -la /root/pc_nosync; tr -d '\\000' < /root/pc_nosync; echo")
 expect(run("echo POST > /root/pc_post && sync -d /root/pc_post && cat /root/pc_post"), "POST",
        "volume writable after crash")
-run("rm -f /root/pc_w /root/pc_m* /root/pc_h* /root/pc_nosync /root/pc_post /root/pc_dur.bin; sync")
+run("rm -f /root/pc_w /root/pc_m* /root/pc_h* /root/pc_r1 /root/pc_nosync /root/pc_post /root/pc_dur.bin; sync")
 driver.cmd_stop()
+if failinj:
+    os.unlink(os.environ["LEANDROS_DISK_IMAGE"])
 print("PC_CRASHTEST", arch, "PASS" if not fails else "FAIL", fails)
 sys.exit(1 if fails else 0)

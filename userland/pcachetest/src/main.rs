@@ -871,7 +871,7 @@ unsafe fn verify_durable() -> i32 {
 /// Crash-test helpers (host-driven, see the lane notes): store `tag` into
 /// page 1 of `path` through a MAP_SHARED mapping, so the bytes exist only as
 /// a dirty page-cache page, then
-///   mmapsync <path> <tag> fsync|fdatasync|syncfs|sync — sync while still
+///   mmapsync <path> <tag> fsync|fdatasync|syncfs|sfr|sync — sync while still
 ///       mapped and print MMAPSYNC_DONE;
 ///   mmaphold <path> <tag> <secs> — keep the mapping for <secs> (an outside
 ///       `sync -d <path>` meanwhile must commit the store).
@@ -888,6 +888,10 @@ unsafe fn mmap_helper(argc: i32, argv: *const *const u8, hold: bool) -> i32 {
     const SYS_SYNC: usize = 81;
     #[cfg(not(target_arch = "aarch64"))]
     const SYS_SYNC: usize = 162;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_SYNC_FILE_RANGE: usize = 84;
+    #[cfg(not(target_arch = "aarch64"))]
+    const SYS_SYNC_FILE_RANGE: usize = 277;
     if argc < 5 { say(b"usage: pcachetest mmapsync|mmaphold <path> <tag> <how|secs>\n"); return 2; }
     let arg = |i: usize| { let a = *argv.add(i); let mut n = 0; while *a.add(n) != 0 { n += 1; } core::slice::from_raw_parts(a, n) };
     let path = *argv.add(2);
@@ -912,6 +916,7 @@ unsafe fn mmap_helper(argc: i32, argv: *const *const u8, hold: bool) -> i32 {
         b"fsync" => fsync(fd),
         b"fdatasync" => syscall2(SYS_FDATASYNC, fd as usize, 0),
         b"syncfs" => syscall2(SYS_SYNCFS, fd as usize, 0),
+        b"sfr" => syscall4(SYS_SYNC_FILE_RANGE, fd as usize, 0, 0, 7), // WAIT_BEFORE | WRITE | WAIT_AFTER
         _ => syscall2(SYS_SYNC, 0, 0),
     };
     if r != 0 { say(b"mmap helper: sync failed\n"); return 1; }
@@ -931,13 +936,11 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         if arg == b"verify" { return verify_durable(); }
         if arg == b"mmapsync" { return mmap_helper(argc, argv, false); }
         if arg == b"mmaphold" { return mmap_helper(argc, argv, true); }
-        if arg == b"quick" || arg == b"quicknobg" {
-            let nobg = arg == b"quicknobg"; // the injection suite (mm.failinj=2) stops the flusher on purpose
+        if arg == b"quick" {
             let mut f = 0;
             for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
                       t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
                       t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces] {
-                if nobg && t as usize == t_bg_writeback_mapped as usize { continue; }
                 if !t() { f += 1; }
             }
             say(b"--- pcachetest done ---\n");
