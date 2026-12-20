@@ -33,7 +33,7 @@ pub struct RamFs { inner: Mutex<Inner>, /** test knob: unlink_x reports this ino
 /// Test knobs of [`RamFs`]: `back` makes it a `WritePolicy::Back` filesystem; `log` records the order of `writepages` ("wp"),
 /// `sync_fs` ("sync(wait)") and `finish` ("finish") calls; `sync_err` / `wp_fail` / `finish_err` make them fail with that errno.
 #[derive(Default)]
-pub struct Probe { pub back: core::sync::atomic::AtomicBool, pub log: Mutex<Vec<&'static str>>, pub sync_err: core::sync::atomic::AtomicI32, pub wp_fail: core::sync::atomic::AtomicI32, pub finish_err: core::sync::atomic::AtomicI32, pub mkwrite_on: core::sync::atomic::AtomicBool, pub mkwrite_err: core::sync::atomic::AtomicI32, pub mkwrite_calls: core::sync::atomic::AtomicUsize }
+pub struct Probe { pub back: core::sync::atomic::AtomicBool, pub log: Mutex<Vec<&'static str>>, pub sync_err: core::sync::atomic::AtomicI32, pub wp_fail: core::sync::atomic::AtomicI32, pub finish_err: core::sync::atomic::AtomicI32, pub mkwrite_on: core::sync::atomic::AtomicBool, pub mkwrite_err: core::sync::atomic::AtomicI32, pub mkwrite_calls: core::sync::atomic::AtomicUsize, /** runs inside `sync_fs` */ pub on_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> }
 
 fn ns_idx(ns: XattrNs) -> u8 { match ns { XattrNs::User => 0, XattrNs::Trusted => 1, XattrNs::Security => 2, XattrNs::System => 3 } }
 fn ns_prefix(i: u8) -> &'static [u8] {
@@ -130,6 +130,8 @@ impl SuperOps for RamFs {
     }
     fn sync_fs(&self, wait: bool) -> R<()> {
         self.probe.log.lock().push(if wait { "sync(wait)" } else { "sync(nowait)" });
+        let h = self.probe.on_sync.lock().clone();
+        if let Some(h) = h { h(); }
         match self.probe.sync_err.load(core::sync::atomic::Ordering::Relaxed) { 0 => Ok(()), e => Err(Errno(e)) }
     }
     fn finish(&self) -> R<()> {

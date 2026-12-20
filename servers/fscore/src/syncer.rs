@@ -5,7 +5,8 @@
 //! * [`sync_mount`] / [`syncfs`]: sync(2) / syncfs(2). Every dirty file of the mount (mapped pages too) goes through
 //!   `writepages`, and only then `SuperOps::sync_fs`: data before metadata.
 //! * [`flush_tick`]: the periodic flusher of one mount. A mount is written when it kept dirty pages for a whole
-//!   period (age) or holds more than half the dirty limit (amount); at most [`FLUSH_MAX_PAGES`] per round.
+//!   period (age) or holds more than half the dirty limit (amount); at most [`FLUSH_MAX_PAGES`] per round. The server's
+//!   `sync_fs(false)` runs every period, dirty pages or not: changes of metadata alone must reach the log too.
 //! * [`finalize_all`]: reboot / poweroff / kexec. Every mount runs on its own thread; a mount that does not answer
 //!   within the limit is abandoned so it cannot hold the reboot.
 //!
@@ -34,13 +35,13 @@ fn range(fm: &Fm) -> Option<(u64, u64)> {
 }
 
 /// Write back every dirty page of the mount until none is left or a few rounds make no progress.
-/// Err(EIO): pages are still dirty (the filesystem kept deferring them); Err(EAGAIN): a fatal signal.
-pub fn write_back_all(fm: &Fm) -> R<()> {
+/// Err(EIO): pages are still dirty (the filesystem kept deferring them); Err(EINTR): a fatal signal (`killable` only).
+pub fn write_back_all(fm: &Fm, killable: bool) -> R<()> {
     if fm.policy != WritePolicy::Back { return Ok(()); }
     let Some((lo, hi)) = range(fm) else { return Ok(()) };
     let mut stuck = 0;
     while fm.store.dirty_in(lo, hi) != 0 {
-        if fm.store.fatal() { return Err(Errno(4)); }
+        if killable && fm.store.fatal() { return Err(Errno(4)); }
         let (w, f) = filemap::writeback(fm, lo, hi, usize::MAX, true);
         if w + f == 0 {
             stuck += 1;
@@ -55,8 +56,15 @@ pub fn write_back_all(fm: &Fm) -> R<()> {
 /// could not be written (it must still commit what it has); the first error is returned. Write-back errors of
 /// single pages are also in `fm.maps.sb` for syncfs.
 pub fn sync_mount(fm: &Fm, fs: &dyn SuperOps, wait: bool) -> R<()> {
-    let data = write_back_all(fm);
+    let data = write_back_all(fm, true);
     let meta = fs.sync_fs(wait);
+    data.and(meta)
+}
+
+/// [`sync_mount`] of a mount that goes away (umount, reboot): a fatal signal of the caller does not stop it.
+pub fn sync_mount_final(fm: &Fm, fs: &dyn SuperOps) -> R<()> {
+    let data = write_back_all(fm, false);
+    let meta = fs.sync_fs(true);
     data.and(meta)
 }
 
@@ -86,16 +94,12 @@ pub fn flush_tick(fm: &Fm, fs: &dyn SuperOps, st: &mut FlushState, now: u64, ro:
     let Some((lo, hi)) = range(fm) else { return 0 };
     if ro || fm.policy != WritePolicy::Back { st.was_dirty = false; return 0; }
     let dirty = fm.store.dirty_in(lo, hi);
-    if dirty == 0 { st.was_dirty = false; return 0; }
     // Age: dirty for a whole period already. Amount: past half the throttle limit, so writers rarely reach it.
-    let aged = st.was_dirty;
-    let heavy = dirty > fm.store.dirty_limit() / 2;
-    if !aged && !heavy { st.was_dirty = true; return 0; }
-    let (w, f) = filemap::writeback(fm, lo, hi, FLUSH_MAX_PAGES, true);
-    if w > 0 {
-        // The server forces its log without waiting for the home writes; its failure is a background error.
-        if let Err(e) = fs.sync_fs(false) { fm.maps.sb.set(e); }
-    }
+    let due = dirty != 0 && (st.was_dirty || dirty > fm.store.dirty_limit() / 2);
+    let (w, f) = if due { filemap::writeback(fm, lo, hi, FLUSH_MAX_PAGES, true) } else { (0, 0) };
+    // Every period, also without data to write: the server forces its log (a mkdir or chmod alone dirties no page), without
+    // waiting for the home writes. Its failure is a background error.
+    if let Err(e) = fs.sync_fs(false) { fm.maps.sb.set(e); }
     st.was_dirty = fm.store.dirty_in(lo, hi) != 0;
     w + f
 }

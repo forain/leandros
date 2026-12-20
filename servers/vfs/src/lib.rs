@@ -17052,6 +17052,13 @@ fn handle_sync() -> Message {
     ok_reply()
 }
 
+/// sync(2) of the one mount on `port` (syncfs of an overlay syncs its layers with it). 0 or -errno.
+pub fn sync_port(port: u32) -> i64 {
+    let mut m = Message::empty();
+    m.tag = VFS_FSYNC;
+    reply_val(&call_port(port, m))
+}
+
 // NOTE — every handler below asks `tmpfs_path()` *before* `find_mount_port()`.
 // See the comment on `tmpfs_path` for why the reverse order silently routed
 // all of /tmp's mutating operations at the pivoted-root F2FS mount.

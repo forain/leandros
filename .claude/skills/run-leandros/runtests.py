@@ -66,6 +66,7 @@ Options:
                              irqpanic host:irqpanictest.py alone (ktest=irqpanic lockdep=strict: panic from IRQ context reaches the console; opt-in)
                              sleepstress host:sleepstresstest.py alone (ktest=sleepstress: timed sleepers never stall; opt-in)
                              ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
+                             mkwrite  host:mkwritetest.py alone (ktest=mkwrite: the sleeping page_mkwrite protocol of shared file mappings; opt-in)
                              kstackguard host:kstackguardtest.py alone (ktest=kstackguard: guarded kernel stacks; opt-in)
                              kstackrace host:kstackracetest.py alone (ktest=kstackrace: concurrent kstack allocs into fresh 2 MiB regions; opt-in)
                              stackoverflow host:stackoverflowtest.py alone (ktest=stackoverflow: deliberate overflow must print the guard report; opt-in)
@@ -465,6 +466,7 @@ ALONENEW = [
                 "host:ksynctest.py",
                 "host:linkmontest.py",
                 "host:mcfgsegtest.py",
+                "host:mkwritetest.py",
                 "host:netidletest.py",
                 "host:netmetrictest.py",
                 "host:nettxtest.py --shape eth0:20000:20000:64:256:2",
@@ -992,6 +994,8 @@ SUITES = {
     "sleepstress": ["host:sleepstresstest.py"],
     # lane ksyncsleep: ktest=ksyncsleep (IRQ-completion waits under a spin::Mutex sleep, not spin). Opt-in.
     "ksyncsleep": ["host:ksyncsleeptest.py"],
+    # lane xfsw3: a write fault that needs the file system's sleeping page_mkwrite (ktest=mkwrite). Opt-in.
+    "mkwrite": ["host:mkwritetest.py"],
     # lane stackguard: guarded kernel stacks (ktest=kstackguard) and a deliberate overflow report (ktest=stackoverflow). Opt-in.
     "kstackguard": ["host:kstackguardtest.py"],
     "stackoverflow": ["host:stackoverflowtest.py"],

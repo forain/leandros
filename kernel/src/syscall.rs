@@ -339,7 +339,7 @@ static MMAP_FILES: spin::Mutex<MmapFiles> = spin::Mutex::new(MmapFiles {
 });
 
 /// Cap for (SbId, ino) on the mount at `port`, taking one reference (the caller's creation ref).
-fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64) -> Option<usize> {
+pub(crate) fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64) -> Option<usize> {
     let sb = sb.0;
     let mut tbl = MMAP_FILES.lock();
     if let Some(&i) = tbl.by_key.get(&(sb, ino)) {
@@ -484,7 +484,7 @@ pub(crate) fn mmap_files_on_port(port: u32) -> bool {
     MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port)
 }
 
-fn mmap_file_ref(cap: usize, inc: bool) {
+pub(crate) fn mmap_file_ref(cap: usize, inc: bool) {
     let i = cap - MMAP_CAP_BASE;
     if i >= MAX_MMAP_FILES { return; }
     let mut tbl = MMAP_FILES.lock();
@@ -5181,7 +5181,17 @@ fn rw_vectored(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usiz
 fn sys_fsync(fd: usize, kind: u64) -> isize {
     let pid = current_pid();
     let msg = make_vfs_msg(vfs::VFS_FSYNC, &[fd as u64, kind]);
-    vfs_reply_val(&vfs::handle(&msg, pid))
+    let mut r = vfs_reply_val(&vfs::handle(&msg, pid));
+    // An overlay holds no data of its own: syncfs goes to the mounts of its layers (Linux `ovl_sync_fs`).
+    if kind == vfs::FSYNC_KIND_SYNCFS && r == 0 {
+        if let Some(vfs::VnodeKind::MountedFile { port, .. }) = vfs::vfs_get_node_kind(pid, fd) {
+            let mut ports = OVL_MOUNTS.lock().iter().find(|m| m.1 == port).map_or(Vec::new(), |m| m.2.clone());
+            ports.sort_unstable();
+            ports.dedup();
+            for p in ports { let e = vfs::sync_port(p) as isize; if e < 0 && r == 0 { r = e; } }
+        }
+    }
+    r
 }
 
 /// sync() — flush every mounted filesystem. Cannot fail.

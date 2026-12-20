@@ -256,7 +256,8 @@ pub trait AddressSpaceOps {
     /// writable (default no: the page is dirtied at once, as before).
     fn wants_page_mkwrite(&self) -> bool { false }
     /// A store to clean page `pgoff` of a shared writable mapping of `ino`: allocate or reserve its blocks. May sleep and may
-    /// fail; ENOSPC (any error) becomes SIGBUS. Called with no address-space lock and no spinlock held.
+    /// fail; ENOSPC (any error) becomes SIGBUS. Called with no address-space lock and no spinlock held. May be called again for
+    /// the same page (it was written back before the store came through) and for a page that stays clean: it must be repeatable.
     fn page_mkwrite(&self, _ino: Ino, _pgoff: u64, _cx: &Cx) -> R<()> { Ok(()) }
 }
 

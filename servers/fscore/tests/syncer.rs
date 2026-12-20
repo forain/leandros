@@ -214,12 +214,59 @@ fn remount_ro_preparation_keeps_the_mount_writable_on_error() {
     let (ram, sv, st) = serve_env();
     sv.prepare_ro_with(&st).unwrap();
     assert_eq!(ram.probe.log.lock().clone(), vec!["sync(wait)", "finish"]);
-    assert!(!sv.is_ro(), "the caller flips set_ro once everything succeeded");
+    assert!(sv.is_ro(), "no mutation may follow the server's finish");
+    let (ram, sv, st) = serve_env();
+    let fid = sv.open_direct(&FakeHost, b"/f", 2, 1).unwrap();
+    assert!(fid >= 0);
+    assert_eq!(sv.prepare_ro_with(&st), Err(EBUSY), "a file open for writing");
+    assert!(!sv.is_ro() && ram.probe.log.lock().is_empty());
     let (ram, sv, st) = serve_env();
     ram.probe.sync_err.store(EIO.0, SeqCst);
     assert_eq!(sv.prepare_ro_with(&st), Err(EIO));
     assert!(!sv.is_ro());
     assert_eq!(ram.probe.log.lock().clone(), vec!["sync(wait)"]);
+}
+
+/// A store whose writer always has a fatal signal pending and whose `wait` can end a sync running elsewhere.
+#[test]
+fn umount_waits_for_a_running_sync_and_nothing_reaches_the_server_afterwards() {
+    let (ram, sv, st) = serve_env();
+    let (st, sv2) = (Arc::new(st), sv.clone());
+    let (entered, in_sync) = mpsc::channel::<()>();
+    let (go, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    *ram.probe.on_sync.lock() = Some(Arc::new(move || { let _ = entered.send(()); let _ = gate.lock().unwrap().recv(); }));
+    let st2 = st.clone();
+    let syncer = std::thread::spawn(move || sv2.sync_with(&*st2, true));
+    in_sync.recv().unwrap(); // the sync is inside the server
+    *ram.probe.on_sync.lock() = None;
+    let (sv3, st3, done) = (sv.clone(), st.clone(), Arc::new(AtomicBool::new(false)));
+    let d2 = done.clone();
+    let um = std::thread::spawn(move || { let r = sv3.umount_sync_with(&*st3); d2.store(true, SeqCst); r });
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!done.load(SeqCst), "the teardown waits for the running sync");
+    go.send(()).unwrap();
+    assert_eq!(syncer.join().unwrap(), Ok(()));
+    assert_eq!(um.join().unwrap(), Ok(()));
+    assert_eq!(ram.probe.log.lock().clone(), vec!["sync(wait)", "sync(wait)"]);
+    // from here on the server may be gone
+    ram.probe.log.lock().clear();
+    let mut fs = FlushState::new(0);
+    assert_eq!(sv.sync_with(&*st, true), Ok(()));
+    assert_eq!(sv.flush_tick_with(&*st, &mut fs, 10 * S), 0);
+    assert_eq!(sv.finalize_with(&*st), Ok(()));
+    assert!(ram.probe.log.lock().is_empty());
+}
+
+#[test]
+fn a_fatal_signal_stops_sync_but_not_the_teardown() {
+    let e = env(256);
+    e.dirty(7, 3);
+    e.st.fatal.store(true, SeqCst);
+    assert_eq!(syncer::sync_mount(&e.fm(), &*e.ram, true), Err(Errno(4)));
+    assert_eq!(e.dirty_of(7), 3);
+    assert_eq!(syncer::sync_mount_final(&e.fm(), &*e.ram), Ok(()));
+    assert_eq!(e.dirty_of(7), 0, "umount by a killed process loses nothing");
 }
 
 // ── page_mkwrite ─────────────────────────────────────────────────────────────────────────────
@@ -250,13 +297,16 @@ fn flusher_writes_aged_pages_at_the_period_and_forces_the_log() {
     assert!(e.log().is_empty());
     assert_eq!(syncer::flush_tick(&e.fm(), &*e.ram, &mut st, 5 * S, false), 0, "first sight: too young");
     assert_eq!(e.dirty_of(7), 3);
+    assert_eq!(e.log(), vec!["sync(nowait)"], "the log is forced every period, data or not");
+    e.clear();
     assert_eq!(syncer::flush_tick(&e.fm(), &*e.ram, &mut st, 7 * S, false), 0, "not due again yet");
+    assert!(e.log().is_empty());
     assert_eq!(syncer::flush_tick(&e.fm(), &*e.ram, &mut st, 10 * S, false), 3, "dirty a whole period: written");
     assert_eq!(e.dirty_of(7), 0);
     assert_eq!(e.log(), vec!["wp", "sync(nowait)"]);
     e.clear();
-    assert_eq!(syncer::flush_tick(&e.fm(), &*e.ram, &mut st, 15 * S, false), 0, "clean: nothing, not even sync_fs");
-    assert!(e.log().is_empty());
+    assert_eq!(syncer::flush_tick(&e.fm(), &*e.ram, &mut st, 15 * S, false), 0, "clean: no data");
+    assert_eq!(e.log(), vec!["sync(nowait)"], "a change of metadata alone still reaches the log");
     // pages dirtied after a round are again young for one period
     e.dirty(8, 1);
     assert_eq!(syncer::flush_tick(&e.fm(), &*e.ram, &mut st, 20 * S, false), 0);

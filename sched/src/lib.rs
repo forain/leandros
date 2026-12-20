@@ -7793,7 +7793,9 @@ pub fn prefault_current_range(ptr: usize, len: usize, read_only: bool) {
             None => return,
             Some(va) => {
                 let _ = prefault_user_page(va);
-                from = va + mm::buddy::PAGE_SIZE;
+                // The filesystem's sleeping page_mkwrite now, not inside the caller's copy.
+                if !read_only && with_address_space_mut(pid, |as_| as_.wants_mkwrite(va)) == Some(true) { let _ = page_fault(va, true, true); }
+                from = (va & !(mm::buddy::PAGE_SIZE - 1)) + mm::buddy::PAGE_SIZE;
             }
         }
     }
@@ -7917,13 +7919,24 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             mm::vmm::file_retain(p.cap);
             unsafe { unlock_address_space(as_ptr); }
             let ok = mm::vmm::file_mkwrite_sleep(p.cap, p.pgoff);
-            mm::vmm::file_release(p.cap);
-            if !ok { mm::vmm::Fault::Bus } else {
+            let f = if !ok { mm::vmm::Fault::Bus } else {
                 match lock_leader_address_space(pid) {
-                    Some(a) => { unsafe { (*a).grant_mkwrite(&p); unlock_address_space(a); } mm::vmm::Fault::Handled }
+                    Some(a) => {
+                        let f = unsafe { (*a).finish_mkwrite(addr, &p) };
+                        if matches!(f, mm::vmm::Fault::Handled) {
+                            let _ = with_current_slot(|s| {
+                                if !s.mm_borrowed.load(Ordering::Relaxed) { unsafe { (*a).min_flt.fetch_add(1, Ordering::Relaxed); } }
+                                s.minflt.fetch_add(1, Ordering::Relaxed)
+                            });
+                        }
+                        unsafe { unlock_address_space(a); }
+                        f
+                    }
                     None => mm::vmm::Fault::Handled,
                 }
-            }
+            };
+            mm::vmm::file_release(p.cap);
+            f
         }
         mm::vmm::FaultPlan::Vmo(p) => {
             pk = prof::F_VMO;
