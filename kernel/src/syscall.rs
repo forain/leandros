@@ -11603,22 +11603,24 @@ pub(crate) fn ovl_prune_stale() {
 pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
     ovl_prune_stale();
     let t = target.trim_end_matches('/');
-    let i = OVL_MOUNTS.lock().iter().position(|m| m.0 == t)?;
+    // By port, not by index: another overlay may be mounted or unmounted while this umount sleeps.
+    let port = OVL_MOUNTS.lock().iter().find(|m| m.0 == t).map(|m| m.1)?;
     let r = crate::fstype::umount_serve(target, flags)?;
     if r == 0 {
-        let port = OVL_MOUNTS.lock().get(i).map(|m| m.1);
         // Lazily detached with open files: the overlay lives on in the detach registry, so its layers stay pinned (and keep
         // authorizing redirects); the entry gets a private key so the path can be mounted again, and `ovl_prune_stale` drops
         // it once the server is gone.
-        if let Some(p) = port.filter(|p| crate::fstype::serve_port_live(*p)) {
-            if let Some(e) = OVL_MOUNTS.lock().iter_mut().find(|m| m.1 == p) {
-                e.0 = alloc::boxed::Box::leak(alloc::format!("\u{0}detached/{}", p).into_boxed_str());
+        if crate::fstype::serve_port_live(port) {
+            if let Some(e) = OVL_MOUNTS.lock().iter_mut().find(|m| m.1 == port) {
+                e.0 = alloc::boxed::Box::leak(alloc::format!("\u{0}detached/{}", port).into_boxed_str());
             }
             return Some(0);
         }
-        let (_, _, ports, mid) = OVL_MOUNTS.lock().remove(i);
-        for p in ports { fscore::stack::unpin_port(p); }
-        vfs::ovl::unregister(mid);
+        let e = { let mut g = OVL_MOUNTS.lock(); g.iter().position(|m| m.1 == port).map(|i| g.remove(i)) };
+        if let Some((_, _, ports, mid)) = e { // None: `ovl_prune_stale` of another umount was faster
+            for p in ports { fscore::stack::unpin_port(p); }
+            vfs::ovl::unregister(mid);
+        }
     }
     Some(r)
 }
