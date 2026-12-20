@@ -169,11 +169,12 @@ fn with_aliases<R>(f: impl FnOnce(&[Alias]) -> R) -> Option<R> {
     Some(f(g.as_ref().unwrap()))
 }
 
-fn load_logged(what: &str, name: &str) {
+/// True when the module is (now) loaded, false when it was refused or failed.
+fn load_logged(what: &str, name: &str) -> bool {
     match load_by_name(name, Source::Initrd) {
-        Ok(_) => log(&alloc::format!("[kmod] {} -> {}\n", what, name)),
-        Err(KmodErr::Exists) => {}
-        Err(e) => log(&alloc::format!("[kmod] alias {} {}: {:?}\n", what, name, e)),
+        Ok(_) => { log(&alloc::format!("[kmod] {} -> {}\n", what, name)); true }
+        Err(KmodErr::Exists) => true,
+        Err(e) => { log(&alloc::format!("[kmod] alias {} {}: {:?}\n", what, name, e)); false }
     }
 }
 
@@ -199,11 +200,15 @@ pub fn usb_hook(vid: u16, pid: u16, class: u8, sub: u8, proto: u8) {
     // The hook can fire before `boot()` has parsed kmod=0, so honour it here too.
     if super::disabled() || opt("kmod") == Some("0") { return; }
     let intf = (class as u32) << 16 | (sub as u32) << 8 | proto as u32;
-    let name = with_aliases(|al| al.iter().find(|al| al.id.bus == BUS_USB
+    // Every matching alias in order, specific ones first; a module that is blacklisted or fails to load
+    // hands the interface to the next one (the catch-all usbfs comes last).
+    let names: Vec<String> = with_aliases(|al| al.iter().filter(|al| al.id.bus == BUS_USB
         && (al.id.a == 0xffff || al.id.a == vid) && (al.id.b == 0xffff || al.id.b == pid)
-        && (intf & al.id.class_mask) == (al.id.class & al.id.class_mask)).map(|al| al.name.clone())).flatten();
-    let Some(name) = name else { return };
-    load_logged(&alloc::format!("usb {:04x}:{:04x} {:02x}{:02x}{:02x}", vid, pid, class, sub, proto), &name);
+        && (intf & al.id.class_mask) == (al.id.class & al.id.class_mask)).map(|al| al.name.clone()).collect()).unwrap_or_default();
+    let what = alloc::format!("usb {:04x}:{:04x} {:02x}{:02x}{:02x}", vid, pid, class, sub, proto);
+    for name in names {
+        if load_logged(&what, &name) { break; }
+    }
 }
 
 /// Platform-registry hook: an announced device with this `compatible` found no built-in driver.

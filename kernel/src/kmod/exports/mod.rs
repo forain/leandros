@@ -147,6 +147,8 @@ const _: kmod_fs::abi::CredOfFn = kapi_cred_of;
 const _: kmod_fs::abi::ChrdevRegisterFn = kapi_chrdev_register;
 const _: kmod_fs::abi::ChrdevUnregisterFn = kapi_chrdev_unregister;
 const _: kmod_fs::abi::FdChrdevFn = kapi_fd_chrdev;
+const _: kmod_fs::abi::ChrdevHideFn = kapi_chrdev_hide;
+const _: kmod_fs::abi::ChrdevWakeFn = kapi_chrdev_wake;
 const _: kmod_abi::input::sys_input::InputRegisterFn = kapi_input_register;
 const _: kmod_abi::input::sys_input::InputEventFn = kapi_input_event;
 const _: kmod_abi::input::sys_input::InputSetCapsFn = kapi_input_set_caps;
@@ -201,6 +203,10 @@ const _: sys::UsbIntrCloseFn = kapi_usb_intr_close;
 const _: sys::UsbBulkOpenFn = kapi_usb_bulk_open;
 const _: sys::UsbBulkFn = kapi_usb_bulk;
 const _: sys::UsbBulkCloseFn = kapi_usb_bulk_close;
+const _: sys::UsbDevInfoFn = kapi_usb_dev_info;
+const _: sys::UsbEpConfigFn = kapi_usb_ep_config;
+const _: sys::UsbXferFn = kapi_usb_xfer;
+const _: sys::UsbEpClearHaltFn = kapi_usb_ep_clear_halt;
 const _: sys::HciRegisterFn = kapi_hci_register;
 const _: sys::HciRxFn = kapi_hci_rx;
 const _: sys::HciTxPopFn = kapi_hci_tx_pop;
@@ -506,6 +512,8 @@ ksymtab! {
     sym!("kapi_chrdev_register", kapi_chrdev_register),
     sym!("kapi_chrdev_unregister", kapi_chrdev_unregister),
     sym!("kapi_fd_chrdev", kapi_fd_chrdev),
+    sym!("kapi_chrdev_hide", kapi_chrdev_hide),
+    sym!("kapi_chrdev_wake", kapi_chrdev_wake),
     sym!("kapi_serve_bump_ns_gen", kapi_serve_bump_ns_gen),
     sym!("kapi_serve_inval_entry", kapi_serve_inval_entry),
     sym!("kapi_serve_inval_inode", kapi_serve_inval_inode),
@@ -536,6 +544,10 @@ ksymtab! {
     sym!("kapi_usb_bulk_open", kapi_usb_bulk_open),
     sym!("kapi_usb_bulk", kapi_usb_bulk),
     sym!("kapi_usb_bulk_close", kapi_usb_bulk_close),
+    sym!("kapi_usb_dev_info", kapi_usb_dev_info),
+    sym!("kapi_usb_ep_config", kapi_usb_ep_config),
+    sym!("kapi_usb_xfer", kapi_usb_xfer),
+    sym!("kapi_usb_ep_clear_halt", kapi_usb_ep_clear_halt),
     sym!("kapi_hci_register", kapi_hci_register),
     sym!("kapi_hci_rx", kapi_hci_rx),
     sym!("kapi_hci_tx_pop", kapi_hci_tx_pop),

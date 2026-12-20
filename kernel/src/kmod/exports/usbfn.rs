@@ -160,6 +160,8 @@ pub(super) fn usb_probe_tramp(f: UsbFunction, m: &usb::class::Match, p: usize) -
     let f = Arc::new(f);
     // The probe talks to the device through the handle, so it must exist before the call.
     FUNCS.lock().push((h, p, f.clone()));
+    // The probe may ask where the device sits (`kapi_usb_dev_info`), which reads this record.
+    MATCHES.lock().push((h, *m));
     let intf = KUsbIf {
         handle: h, vid: m.vid, pid: m.pid, slot: f.slot,
         class: m.class, subclass: m.subclass, protocol: m.protocol, iface: m.iface, _pad: [0; 7],
@@ -168,7 +170,8 @@ pub(super) fn usb_probe_tramp(f: UsbFunction, m: &usb::class::Match, p: usize) -
         None => (b.probe)(&intf, b.ctx),
         Some(g) => g.call(crate::kmod::gate::Class::Upper, || (b.probe)(&intf, b.ctx)).unwrap_or(-19),
     };
-    if rc == 0 { MATCHES.lock().push((h, *m)); return Ok(()); }
+    if rc == 0 { return Ok(()); }
+    MATCHES.lock().retain(|e| e.0 != h);
     drop_func(h);
     match Arc::try_unwrap(f) { Ok(f) => Err(f), Err(_) => Ok(()) }
 }
@@ -240,13 +243,16 @@ pub extern "C" fn kapi_usb_class_register(owner: KmodId, ids: *const KmodDevId, 
         .iter().filter(|e| e.bus == BUS_USB)
         .map(|e| usb::class::IdEntry { vid: e.a, pid: e.b, class: e.class, mask: e.class_mask }).collect();
     if v.is_empty() { return -22; }
+    // Every entry a wildcard (any vid/pid, no class bits): a catch-all driver (usbfs), tried last.
+    let fallback = v.iter().all(|e| e.vid == 0xffff && e.pid == 0xffff && e.mask == 0);
     let owner = crate::kmod::gate::owner(owner);
-    let Some(gate) = crate::kmod::gate::get(owner) else { return -19 };
-    let gate = Some(gate);
+    // Owner 0 = built into the kernel: no gate, probe and detach are called directly.
+    let gate = if owner.0 == 0 { None } else { match crate::kmod::gate::get(owner) { Some(g) => Some(g), None => return -19 } };
     let p = Box::into_raw(Box::new(UsbCls { probe, detach, ctx, gate, owner })) as usize;
-    crate::kmod::registry::note_registration(owner, RegKind::USB_CLASS, p as u64);
+    if owner.0 != 0 { crate::kmod::registry::note_registration(owner, RegKind::USB_CLASS, p as u64); }
     usb::class::register(usb::class::Driver {
         owner, ids: usb::class::leak_ids(v), probe: usb_probe_tramp, detach: Some(usb_detach_tramp), ctx: p,
+        fallback,
     });
     0
 }
@@ -411,4 +417,45 @@ pub fn usb_class_teardown(p: u64) {
             _ => {}
         }
     }
+}
+
+// ── generic bulk / interrupt endpoints (usbfs) ──
+
+/// Where the function's device sits: bus number, USB address, speed. 0 or -errno.
+#[no_mangle]
+pub extern "C" fn kapi_usb_dev_info(handle: u64, out: *mut kmod_abi::KUsbDevInfo) -> i32 {
+    if out.is_null() { return -22; }
+    let Some(f) = func(handle) else { return -19 };
+    let Some(m) = MATCHES.lock().iter().find(|e| e.0 == handle).map(|e| e.1) else { return -19 };
+    let devnum = usb::device_address(m.bus, f.slot).unwrap_or(0);
+    unsafe { *out = kmod_abi::KUsbDevInfo { bus: m.bus, devnum, speed: f.speed, slot: f.slot, config_value: f.config_value, _pad: [0; 3] }; }
+    0
+}
+
+/// Configure the bulk and interrupt endpoints of `iface` alternate setting `alt` (and send SET_INTERFACE
+/// when `set_alt` or `alt` != 0). 0 or -errno. Task context.
+#[no_mangle]
+pub extern "C" fn kapi_usb_ep_config(handle: u64, iface: u8, alt: u8, set_alt: bool) -> i32 {
+    let Some(f) = func(handle) else { return -19 };
+    if !f.connected() { return -19; }
+    match usb::xhci::ep::config_eps(&f, iface, alt, set_alt) { Ok(()) => 0, Err(_) => -5 }
+}
+
+/// One synchronous bulk or interrupt transfer on a configured endpoint `ep` (direction = bit 7). Returns the
+/// byte count or -errno (-32 stall, -110 timeout, -75 babble, -19 gone, -2 endpoint not configured).
+/// The caller serialises transfers on one endpoint. Task context (sleeps).
+#[no_mangle]
+pub extern "C" fn kapi_usb_xfer(handle: u64, ep: u8, buf: *mut u8, len: usize, timeout_ms: u32) -> isize {
+    if buf.is_null() && len != 0 { return -22; }
+    let Some(f) = func(handle) else { return -19 };
+    if !usb::xhci::ep::configured(&f, ep) { return if f.connected() { -2 } else { -19 }; }
+    let b: &mut [u8] = if len == 0 { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(buf, len) } };
+    match usb::xhci::ep::xfer(&f, ep, b, timeout_ms.max(1)) { Ok(n) => n as isize, Err(e) => usb_errno(e) as isize }
+}
+
+/// Reset the host-side endpoint state and CLEAR_FEATURE(ENDPOINT_HALT). 0 or -errno.
+#[no_mangle]
+pub extern "C" fn kapi_usb_ep_clear_halt(handle: u64, ep: u8) -> i32 {
+    let Some(f) = func(handle) else { return -19 };
+    match usb::xhci::ep::clear_halt(&f, ep) { Ok(()) => 0, Err(e) => usb_errno(e) }
 }
