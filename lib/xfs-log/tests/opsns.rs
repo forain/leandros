@@ -338,3 +338,173 @@ fn full_disk() {
     exec(&mut xl, w, 52, "symlinkn /d/after2 900").unwrap();
     xl.unmount().unwrap();
 }
+
+/// Every step committed to disk, then a crash at every write event in all three ways of losing cached writes: a
+/// rename that replaces (a file, an open file, one of several links, a directory from another parent), attributes
+/// from short form to leaf to remote values and back, ACLs and chmod, remote symlinks and their inactivation.
+#[test]
+fn crash_directed() {
+    let _g = GATE.read().unwrap();
+    let Some(b) = base() else { return };
+    let (mut xl, w) = open_xl(&b);
+    xl.log_force().unwrap();
+    let img = scratch("cd.img");
+    let out = scratch("cdr.img");
+    let snap = |xl: &XLog<SimDev>| {
+        let o = copy_sparse(&b, &img);
+        apply_journal(&o, &xl.dev.journal);
+        let rec = recover(&Raw(&o), &open_sb(&o)).unwrap();
+        walk(&o, Some(std::rc::Rc::new(rec)), "w").unwrap()
+    };
+    let base_alloc = {
+        let f = File::open(&b).unwrap();
+        let fs = xfs_core::read::Fs::open(View { f: f.try_clone().unwrap(), rec: None }).unwrap();
+        (0..open_sb(&f).agcount).flat_map(|ag| fs.allocated_inodes(ag).unwrap()).collect::<std::collections::BTreeSet<u64>>()
+    };
+    let t = snap(&xl);
+    let first = xl.dev.journal.len();
+    let mut r = Run { journal: vec![], hashes: vec![t.hash()], acks: vec![(first, 0)], base: base_alloc, ever: t.alloc.clone() };
+    let script = [
+        "mkdir /a", "mkdir /b", "create /a/f", "create /b/g", "link /b/g /b/g2", "create /b/h",
+        "rename /a/f /b/g", "rename /b/g /b/h", "rename /b/h /b/g2", "reclaim",
+        "mkdir /a/d", "mkdir /a/d/in", "mkdir /b/e", "rename /a/d /b/e", "rename /b/e/in /a/in", "reclaim",
+        "symlinkn /a/s 1000", "symlinkn /a/s2 900", "rename /a/s /a/s2", "unlink /a/s2", "reclaim", "symlinkn /a/s3 330",
+        "create /x", "setxattr /x user.a @30", "setxattr /x user.b @200", "setxattr /x user.c @1500", "setxattr /x user.d @9000",
+        "setxattr /x user.c @7000", "setxattr /x user.d @20", "setxattr /x user.a @6000 replace", "removexattr /x user.c", "removexattr /x user.a",
+        "removexattr /x user.b", "removexattr /x user.d", "setxattr /x user.z @20000", "unlink /x", "reclaim",
+        "setdacl /a u::rwx,u:7:rwx,g::r-x,m::rwx,o::r-x", "tmplink /a/t 640", "create /a/c 640", "mkdir /a/m 750", "setacl /a/c u::rw-,g::r--,o::---",
+        "setacl /a/t u::rw-,u:9:rwx,g::r--,m::rwx,o::---",
+    ];
+    for (i, l) in script.iter().enumerate() {
+        exec(&mut xl, w, i as u64 + 1, l).unwrap_or_else(|e| panic!("{}: {:?}", l, e));
+        xl.log_force().unwrap();
+        if i % 5 == 4 {
+            xl.ail_push_all().unwrap();
+        }
+        let t = snap(&xl);
+        r.ever.extend(t.alloc.iter());
+        r.hashes.push(t.hash());
+        r.acks.push((xl.dev.journal.len(), r.hashes.len() - 1));
+    }
+    r.journal = xl.dev.journal.clone();
+    let mut cuts = 0;
+    for k in first..=r.journal.len() {
+        for mode in 0..3u32 {
+            crash_img(&b, &r, &img, k, mode, 7 + k as u64 * 3 + mode as u64);
+            let acked = acked_at(&r, k);
+            let f = File::open(&img).unwrap();
+            let rec = recover(&Raw(&f), &open_sb(&f)).unwrap_or_else(|e| panic!("k {} mode {}: replay {:?}", k, mode, e));
+            let t = walk(&f, Some(std::rc::Rc::new(rec)), "w").unwrap_or_else(|e| panic!("k {} mode {}: tree {}", k, mode, e));
+            check_state(&t, &r, acked, false).unwrap_or_else(|e| panic!("k {} mode {} (replay): {}", k, mode, e));
+            recover_and_reclaim(&img, &out).unwrap_or_else(|e| panic!("k {} mode {} reclaim: {}", k, mode, e));
+            let t = walk(&File::open(&out).unwrap(), None, "w").unwrap_or_else(|e| panic!("k {} mode {}: reclaimed tree {}", k, mode, e));
+            check_state(&t, &r, acked, true).unwrap_or_else(|e| panic!("k {} mode {} (reclaim): {}", k, mode, e));
+            cuts += 1;
+        }
+    }
+    cleanup();
+    eprintln!("{} directed crash cuts, {} steps", cuts, script.len());
+    assert!(cuts > 200, "{} cuts", cuts);
+}
+
+fn poke(xl: &mut XLog<SimDev>, ino: u64, f: impl FnOnce(&mut [u8])) {
+    let mut tp = xl.trans_alloc(8192).unwrap();
+    f(xl.inode_mut(&mut tp, ino).unwrap());
+    xl.log_inode(&mut tp, ino).unwrap();
+    xl.trans_commit(tp).unwrap();
+}
+
+/// Contents no sane writer leaves: refused with an error, the log untouched, no panic and no endless loop.
+#[test]
+fn damaged_metadata_is_refused_before_dirty() {
+    let _g = GATE.read().unwrap();
+    let Some(b) = base() else { return };
+    let (mut xl, w) = open_xl(&b);
+    for l in ["mkdir /a", "mkdir /a/b", "mkdir /a/b/c", "mkdir /m", "create /f", "create /g", "mkdir /acl", "create /acl/f"] {
+        exec(&mut xl, w, 1, l).unwrap();
+    }
+    let id = |xl: &XLog<SimDev>, p: &str| resolve(xl, w, p).unwrap();
+    // an ACL attribute written raw (trusted.): cut short, wrong count, no entries, permission bits, order
+    let d = id(&xl, "/acl");
+    let one = |tag: u32, perm: u16| [tag.to_be_bytes().to_vec(), vec![0xff; 4], perm.to_be_bytes().to_vec(), vec![0, 0]].concat();
+    let good = [one(1, 7), one(4, 5), one(0x20, 5)].concat();
+    let raws = [vec![], vec![0], vec![0, 0, 0], vec![0; 4], vec![0xff; 4], [vec![0, 0, 0, 4], good.clone()].concat(), [vec![0, 0, 0, 3], one(1, 0xffff), one(4, 5), one(0x20, 5)].concat(), [vec![0, 0, 0, 2], one(0x20, 5), one(1, 7)].concat()];
+    for raw in raws {
+        for n in ["trusted.SGI_ACL_DEFAULT", "trusted.SGI_ACL_FILE"] {
+            xattr_set(&mut xl, &CFG, d, n.as_bytes(), &raw, 0, nowk(2)).unwrap();
+        }
+        for l in ["create /acl/x", "mkdir /acl/x", "tmpdrop /acl", "chmod /acl 0700"] {
+            assert_eq!(errname(&exec(&mut xl, w, 3, l).unwrap_err()), "EUCLEAN", "{} with {:?}", l, raw);
+        }
+        assert_eq!(errno(&xattr_get(&xl, d, b"system.posix_acl_default").unwrap_err()), 117);
+    }
+    exec(&mut xl, w, 4, "setdacl /acl -").unwrap();
+    exec(&mut xl, w, 4, "setacl /acl -").unwrap();
+    exec(&mut xl, w, 4, "create /acl/x").unwrap();
+    // an entry's inode with no links, or of another type than the entry says
+    let f = id(&xl, "/f");
+    poke(&mut xl, f, |ip| ip[16..20].fill(0));
+    for l in ["unlink /f", "rename /f /f2", "rename /g /f"] {
+        assert_eq!(errname(&exec(&mut xl, w, 5, l).unwrap_err()), "EUCLEAN", "{}", l);
+    }
+    poke(&mut xl, f, |ip| ip[16..20].copy_from_slice(&1u32.to_be_bytes()));
+    poke(&mut xl, f, |ip| ip[2..4].copy_from_slice(&(S_IFIFO | 0o644).to_be_bytes()));
+    assert_eq!(errname(&exec(&mut xl, w, 6, "unlink /f").unwrap_err()), "EUCLEAN");
+    // ".." that goes round: the search for the root ends
+    let (a, c) = (id(&xl, "/a"), id(&xl, "/a/b/c"));
+    poke(&mut xl, a, |ip| ip[178..182].copy_from_slice(&(c as u32).to_be_bytes()));
+    assert_eq!(errname(&exec(&mut xl, w, 7, "rename /m /a/b/c/m").unwrap_err()), "EUCLEAN");
+    assert!(!xl.is_shutdown());
+}
+
+/// An inode without the bigtime flag on a filesystem that has the feature (upgraded later): every change of a time
+/// converts all of them. Sync, noatime, nodump, nodefrag and project rules as measured on Linux.
+#[test]
+fn old_time_format_and_inherited_flags() {
+    let _g = GATE.read().unwrap();
+    let Some(b) = base() else { return };
+    let (mut xl, w) = open_xl(&b);
+    assert!(xl.sb.features_incompat & xfs_core::feature::INCOMPAT_BIGTIME != 0);
+    for l in ["create /f", "create /g", "mkdir /d", "mkdir /p", "create /p/f", "mknod /p/q p", "create /o", "mknod /oq p", "symlink /ol x"] {
+        exec(&mut xl, w, 1, l).unwrap();
+    }
+    let ts = |ip: &[u8], o: usize| {
+        let big = u64::from_be_bytes(ip[120..128].try_into().unwrap()) & xfs_core::inode::DIFLAG2_BIGTIME != 0;
+        let t = xfs_core::inode::Timestamp::decode(u64::from_be_bytes(ip[o..o + 8].try_into().unwrap()), big);
+        (big, t.sec, t.nsec)
+    };
+    for (n, l) in [("/f", "chmod /f 0600"), ("/g", "setxattr /g user.a v")] {
+        let i = resolve(&xl, w, n).unwrap();
+        poke(&mut xl, i, |ip| {
+            ip[127] &= !(xfs_core::inode::DIFLAG2_BIGTIME as u8);
+            for (k, o) in [32usize, 40, 48, 144].into_iter().enumerate() {
+                let t = xfs_core::inode::Timestamp { sec: -100 + k as i64, nsec: 9 };
+                ip[o..o + 8].copy_from_slice(&t.encode(false).to_be_bytes());
+            }
+        });
+        exec(&mut xl, w, 9, l).unwrap();
+        let ip = xl.inode_view(i).unwrap();
+        let now = nowk(9);
+        assert_eq!([ts(&ip, 32), ts(&ip, 40), ts(&ip, 48), ts(&ip, 144)], [(true, -100, 9), (true, -99, 9), (true, now.0, now.1), (true, -97, 9)], "{}", l);
+    }
+    let fl = |xl: &XLog<SimDev>, p: &str| {
+        let ip = xl.inode_view(resolve(xl, w, p).unwrap()).unwrap();
+        u16::from_be_bytes([ip[90], ip[91]])
+    };
+    let want = 1 << 5 | 1 << 6 | 1 << 7 | 1 << 13 | 1 << 14;
+    let d = resolve(&xl, w, "/d").unwrap();
+    poke(&mut xl, d, |ip| ip[90..92].copy_from_slice(&(want | 1u16 << 10).to_be_bytes()));
+    for l in ["create /d/f", "mkdir /d/d", "mknod /d/p p", "symlink /d/l x"] {
+        exec(&mut xl, w, 10, l).unwrap();
+    }
+    assert_eq!([fl(&xl, "/d/f"), fl(&xl, "/d/d"), fl(&xl, "/d/p"), fl(&xl, "/d/l")], [want, want, 0, 0]);
+    // a project directory takes (and renames within itself) only its own project, and nodes without one
+    let p = resolve(&xl, w, "/p").unwrap();
+    poke(&mut xl, p, |ip| {
+        ip[20..22].copy_from_slice(&7u16.to_be_bytes());
+        ip[90..92].copy_from_slice(&(1u16 << 9).to_be_bytes());
+    });
+    for (l, e) in [("rename /p/f /p/f2", 18), ("rename /o /p/o", 18), ("rename /ol /p/ol", 18), ("link /o /p/o", 18), ("link /oq /p/oq2", 0), ("rename /oq /p/oq", 0), ("rename /p/q /p/q2", 0), ("create /p/n", 0), ("rename /p/n /p/n2", 0)] {
+        assert_eq!(exec(&mut xl, w, 11, l).map_or_else(|e| errno(&e), |_| 0), e, "{}", l);
+    }
+}

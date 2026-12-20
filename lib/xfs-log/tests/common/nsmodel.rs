@@ -460,6 +460,11 @@ fn exec_inner(xl: &mut XLog<SimDev>, root: u64, now: Now, w: &[&str]) -> Result<
             let t = (w[2].parse().unwrap(), w[3].parse().unwrap());
             setattr(xl, &CFG, ino, &SetAttr { atime: Some(t), mtime: Some(t), ..Default::default() }, now)
         }
+        "touch" => {
+            let ino = resolve(xl, root, w[1])?;
+            setattr(xl, &CFG, ino, &SetAttr { atime: Some(now), mtime: Some(now), ..Default::default() }, now)
+        }
+        "reclaim" => reclaim_unlinked(xl).map(|_| ()),
         "projinherit" => {
             let ino = resolve(xl, root, w[1])?;
             setattr(xl, &CFG, ino, &SetAttr { projinherit: Some(w[2] == "on"), ..Default::default() }, now)
@@ -603,7 +608,7 @@ fn model_rename(m: &mut Model, odp: u64, on: &[u8], ndp: u64, nn: &[u8], norepla
     let s = m.nodes[&odp].ents.get(on).copied().ok_or("ENOENT")?;
     let t = m.nodes[&ndp].ents.get(nn).copied();
     if odp == ndp && on == nn {
-        return Ok(());
+        return if noreplace { Err("EEXIST") } else { Ok(()) };
     }
     let sdir = m.nodes[&s].ft == FT_DIR;
     if let Some(t) = t {
@@ -842,6 +847,22 @@ pub fn workload(base: &str, seed: u64, cfg: &Cfgw) -> Run {
                             let md = [0o600u16, 0o640, 0o755, 0o4755, 0o644, 0o1777][rng.below(6) as usize];
                             setattr(&mut xl, &CFG, s.2, &SetAttr { mode: Some(md), ..Default::default() }, now)?;
                             let n = m.nodes.get_mut(&s.2).unwrap();
+                            if let Some(v) = n.xa.get("system.posix_acl_access").cloned() {
+                                // the access ACL (it has a mask) first, a state of its own, then the mode
+                                let mut acl = acl_from_user(&v).unwrap();
+                                for e in acl.iter_mut() {
+                                    match e.tag {
+                                        ACL_USER_OBJ => e.perm = md >> 6 & 7,
+                                        ACL_MASK => e.perm = md >> 3 & 7,
+                                        ACL_OTHER => e.perm = md & 7,
+                                        _ => {}
+                                    }
+                                }
+                                n.xa.insert("system.posix_acl_access".into(), acl_to_user(&acl));
+                                n.xa.insert("trusted.SGI_ACL_FILE".into(), acl_to_disk(&acl));
+                                mid.push(m.hash());
+                            }
+                            let n = m.nodes.get_mut(&s.2).unwrap();
                             n.mode = (n.mode & S_IFMT) | md;
                         }
                         1 => {
@@ -881,19 +902,18 @@ pub fn workload(base: &str, seed: u64, cfg: &Cfgw) -> Run {
                     }
                 }
                 91 if files.iter().any(|e| m.nodes[&e.2].ft == FT_REG_FILE) => {
-                    // an access ACL: the mode first (a state of its own), then the attribute
+                    // an access ACL: the attribute first (a state of its own), then the mode
                     let rf: Vec<&&(u64, Vec<u8>, u64)> = files.iter().filter(|e| m.nodes[&e.2].ft == FT_REG_FILE).collect();
                     let s = rf[rng.below(rf.len() as u64) as usize];
                     let acl = parse_acl("u::rw-,u:1000:r--,g::r--,m::r--,o::---");
                     let md = m.nodes[&s.2].mode;
                     let (nmode, _) = ((md & !0o777) | 0o640, true);
                     acl_set(&mut xl, &CFG, s.2, false, Some(&acl), now)?;
-                    let n = m.nodes.get_mut(&s.2).unwrap();
-                    n.mode = nmode;
-                    mid.push(m.hash());
                     let nn = m.nodes.get_mut(&s.2).unwrap();
                     nn.xa.insert("system.posix_acl_access".into(), acl_to_user(&acl));
                     nn.xa.insert("trusted.SGI_ACL_FILE".into(), acl_to_disk(&acl));
+                    mid.push(m.hash());
+                    m.nodes.get_mut(&s.2).unwrap().mode = nmode;
                 }
                 92..=93 if !m.open.is_empty() => {
                     let c: Vec<u64> = m.open.iter().copied().collect();

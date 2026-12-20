@@ -85,6 +85,7 @@ rename /d/f /d/g noreplace => EEXIST
 rename /d/ln /d/ln2
 rename /e/f4 /e/~256 => ENAMETOOLONG
 rename /e/f4 /e/f5 noreplace
+rename /e/f5 /e/f5 noreplace => EEXIST
 # setattr
 chmod /d/f 0640
 chmod /d/nofile 0600 => ENOENT
@@ -138,6 +139,43 @@ removexattr /d/f system.posix_acl_default
 removexattr /e system.posix_acl_default
 setacl /d/ln u::rw-,g::r--,o::r-- => EOPNOTSUPP
 removexattr /d/f system.posix_acl_access
+# chmod goes into the access ACL; an ACL must be in order; chown takes set-uid, set-gid
+create /e/am
+setacl /e/am u::rw-,u:1000:rwx,g::r--,m::rwx,o::r--
+chmod /e/am 0600
+create /e/an
+setacl /e/an u::rw-,u:1000:rwx,u:1000:r--,g::r-x,g:5:---,m::rwx,o::r--
+chmod /e/an 4751
+setacl /e/an g::r--,u::rw-,o::r-- => EINVAL
+setacl /e/an u::rw-,u:1000:r--,m::rw-,g::r--,o::r-- => EINVAL
+setacl /e/an u::rw-,u:4294967295:r--,g::r--,m::rw-,o::r-- => EINVAL
+create /e/ao
+setacl /e/ao u::rw-,g::rw-,m::r--,o::r--
+setacl /e/ao u::rwx,g::rwx,o::---
+setxattr /e/ao system.posix_acl_access x => EINVAL
+setxattr /e/ao system.posix_acl_access abcd => EOPNOTSUPP
+mkdir /e/ad
+setdacl /e/ad u::rwx,u:7:rwx,g::r-x,g:8:rwx,m::rwx,o::r-x
+mkdir /e/ad/sub 750
+chmod /e/ad/sub 0705
+create /e/ad/file 4640
+create /e/su
+chmod /e/su 6755
+chown /e/su 0 0
+create /e/sv
+chmod /e/sv 6745
+chown /e/sv 5 5
+mkdir /e/sw
+chmod /e/sw 6755
+chown /e/sw 5 5
+mkdir /e/sw/sub
+create /e/sw/file
+create /e/old
+utimes /e/old -2147483653 5
+create /e/neg
+utimes /e/neg -1 7
+create /e/far
+utimes /e/far 1099511627776 7
 # O_TMPFILE
 tmplink /d/t1
 tmplink /d/t2 600
@@ -173,4 +211,27 @@ R:chattr /d/g +a
 R:unlink /d/g => EPERM
 R:chattr /e/dir +a
 R:create /e/dir/new
+R:create /d/repl
+R:rename /d/repl /e/dir/new => EPERM
+R:rename /d/repl /e/dir/new2
 R:chattr /e/dir -a
+R:create /d/ap
+R:link /d/ap /d/ap2
+R:chattr /d/ap +a
+R:rename /d/ap /d/ap2
+R:rename /d/ap /d/ap2 noreplace => EEXIST
+R:touch /d/ap
+R:utimes /d/ap 5 5 => EPERM
+R:chattr /d/ap -a
+R:chattr /d/ap +i
+R:touch /d/ap => EPERM
+R:chattr /d/ap -i
+# a directory that replaces one adds no link
+R:mkdir /e/mv
+R:mkdir /e/full
+R:mkdir /e/full/x
+R:setnlink /e/full 2147483647
+R:rename /e/mv /e/full/x
+R:mkdir /e/mv
+R:rename /e/mv /e/full/y => EMLINK
+R:setnlink /e/full 3

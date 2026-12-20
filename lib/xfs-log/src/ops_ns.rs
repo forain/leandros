@@ -8,9 +8,17 @@
 //! for its transaction. The errno Linux gives is `errno(&err)` of what comes back; `LogError::Invalid`
 //! carries the errno's name for the cases the other variants do not name.
 //!
-//! Done in the layer above (the VFS does them for Linux too): permission checks of the caller
-//! (write and search permission, sticky directories, CAP_*), the umask is applied here only because
-//! a default ACL replaces it.
+//! Done in the layer above (the VFS does them for Linux too); nothing here looks at the caller's identity:
+//!  - write and search permission, ownership (chmod, utimes, ACLs, project flags), sticky directories (unlink,
+//!    rmdir, rename, and `user.` attributes of a sticky directory), protected_hardlinks/symlinks, CAP_MKNOD,
+//!    CAP_SYS_ADMIN for `trusted.`, CAP_SETFCAP for `security.capability`, the limits of the mount (EXDEV across mounts);
+//!  - set-uid and set-gid: every chown of a non-directory passes `kill_suid`, whoever calls; a caller that is not in
+//!    the group and has no CAP_FSETID also loses set-gid on chown, on chmod (clear it in `mode`), on create in a
+//!    set-gid directory (clear it in `mode` when group execute is set) and after setting an access ACL (a `setattr`);
+//!  - write, truncate and fallocate clear set-uid/set-gid (`setattr`), and those and chown remove
+//!    `security.capability` (`xattr_remove`) before they change anything. Nothing in this library does it;
+//!  - an unlinked file that was not opened with O_TMPFILE (or with O_EXCL) must not reach `link_tmpfile` (ENOENT).
+//! The umask is applied here only because a default ACL replaces it.
 //!
 //! Lock order and memory follow ns.rs: every AG an operation can touch is locked in ascending order
 //! before the first change, and nothing is kept across calls.
@@ -45,6 +53,9 @@ pub const MAXLINK: u32 = (1u32 << 31) - 1;
 const SYMLINK_MAX: usize = 1024;
 const DIFLAG_IMMUTABLE: u16 = 1 << 3;
 const DIFLAG_APPEND: u16 = 1 << 4;
+/// Flags a new file or directory takes from its directory: sync, noatime, nodump, nodefrag, filestream
+/// (measured on Linux with its default fs.xfs.inherit_* settings).
+const DIFLAG_INHERIT: u16 = 1 << 5 | 1 << 6 | 1 << 7 | 1 << 13 | 1 << 14;
 const DIFLAG_PROJINHERIT: u16 = 1 << 9;
 const DIFLAG_EXTSIZE: u16 = 1 << 11;
 const DIFLAG_EXTSZINHERIT: u16 = 1 << 12;
@@ -181,9 +192,18 @@ fn frozen(ip: &[u8]) -> bool {
 
 fn put_time<D: LogDev>(xl: &mut XLog<D>, tp: &mut Txn, ino: u64, off: usize, t: Now) -> Result<()> {
     let big = xl.sb.features_incompat & INCOMPAT_BIGTIME != 0;
-    let ts = Timestamp { sec: t.0, nsec: t.1 }.encode(big).to_be_bytes();
-    xl.inode_mut(tp, ino)?[off..off + 8].copy_from_slice(&ts);
+    crate::ns::set_times(xl.inode_mut(tp, ino)?, big, t, &[off]);
     Ok(())
+}
+
+/// The inode a directory entry names, before the entry changes: what the entry says about it must be true, or the
+/// damage would only show (as a shutdown) after the transaction changed something.
+fn child<D: LogDev>(xl: &XLog<D>, e: &DEnt) -> Result<Vec<u8>> {
+    let ip = xl.inode_view(e.ino)?;
+    if ftype_of_mode(be16(&ip, 2)) != e.ftype || be32(&ip, 16) == 0 {
+        return Err(LogError::Corrupt("dir: the entry's type or the link count of its inode is wrong"));
+    }
+    Ok(ip)
 }
 
 macro_rules! lock_or_cancel {
@@ -322,6 +342,9 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
     }
     let pflags = flags_of(&dip);
     let (mut nflags, mut projid, mut extsize) = (0u16, 0u32, 0u32);
+    if matches!(spec, Spec::Reg | Spec::Dir | Spec::Tmp) {
+        nflags |= pflags & DIFLAG_INHERIT;
+    }
     if pflags & DIFLAG_PROJINHERIT != 0 {
         projid = (be16(&dip, 22) as u32) << 16 | be16(&dip, 20) as u32;
         if is_dir {
@@ -494,8 +517,12 @@ pub fn tmpfile<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, mode: u16, cr:
 
 // ---- link, unlink, rmdir, rename ----
 
+/// May `ip` get a name in `dip` under the project rules? Devices, fifos and sockets without a project may, as for
+/// Linux (project setup skips them).
 fn same_project(dip: &[u8], ip: &[u8]) -> bool {
-    flags_of(dip) & DIFLAG_PROJINHERIT == 0 || (be16(dip, 20), be16(dip, 22)) == (be16(ip, 20), be16(ip, 22))
+    let (dp, p) = ((be16(dip, 20), be16(dip, 22)), (be16(ip, 20), be16(ip, 22)));
+    let special = matches!(be16(ip, 2) & S_IFMT, S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK);
+    flags_of(dip) & DIFLAG_PROJINHERIT == 0 || dp == p || (special && p == (0, 0))
 }
 
 fn link_impl<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], ino: u64, tmp: bool, now: Now) -> Result<()> {
@@ -573,7 +600,7 @@ pub fn unlink<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], no
     if e.ftype == FT_DIR {
         return Err(LogError::IsDir);
     }
-    if immutable(&xl.inode_view(e.ino)?) || immutable(&dip) {
+    if immutable(&child(xl, &e)?) || immutable(&dip) {
         return Err(inv("EPERM"));
     }
     crate::ns::unlink(xl, dp, name, now)
@@ -596,7 +623,7 @@ pub fn rmdir<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], now
     if e.ftype != FT_DIR {
         return Err(LogError::NotDir);
     }
-    if immutable(&xl.inode_view(e.ino)?) {
+    if immutable(&child(xl, &e)?) {
         return Err(inv("EPERM"));
     }
     crate::ns::rmdir(xl, dp, name, now)
@@ -615,20 +642,39 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, odp: u64, oname: &[u8], 
     nm(oname)?;
     nm(nname)?;
     let src = od.lookup(oname).ok_or(LogError::NotFound)?;
-    let sip = xl.inode_view(src.ino)?;
+    let sip = child(xl, &src)?;
+    let dst = nd.lookup(nname);
+    if let Some(t) = &dst {
+        if flags & RENAME_NOREPLACE != 0 {
+            return Err(LogError::Exists);
+        }
+        if t.ino == src.ino {
+            return Ok(());
+        }
+    }
     if immutable(&sip) || immutable(&odip) || frozen(&ndip) {
         return Err(inv("EPERM"));
     }
-    if odp != ndp && !same_project(&ndip, &sip) {
+    // (Linux applies the rule within one directory too)
+    if !same_project(&ndip, &sip) {
         return Err(inv("EXDEV"));
     }
-    if let Some(t) = nd.lookup(nname) {
-        if immutable(&xl.inode_view(t.ino)?) {
+    if let Some(t) = &dst {
+        // an append-only directory takes new names but gives none up
+        if immutable(&child(xl, t)?) || immutable(&ndip) {
             return Err(inv("EPERM"));
         }
     }
-    if src.ftype == FT_DIR && odp != ndp && be32(&ndip, 16) >= MAXLINK {
+    if src.ftype == FT_DIR && odp != ndp && dst.is_none() && be32(&ndip, 16) >= MAXLINK {
         return Err(inv("EMLINK"));
+    }
+    if dst.is_none() {
+        // a directory that would outgrow the leaf form is a full disk (design 2.2)
+        let mut plan = nd;
+        if odp == ndp {
+            plan.remove(oname)?;
+        }
+        plan.add(DEnt { name: nname.to_vec(), ino: src.ino, ftype: src.ftype }).map_err(add_err)?;
     }
     // Linux answers EEXIST, not ENOTEMPTY, for a target directory that has entries
     crate::ns::rename(xl, odp, oname, ndp, nname, flags & RENAME_NOREPLACE != 0, now).map_err(|e| if e == LogError::NotEmpty { LogError::Exists } else { e })
@@ -680,11 +726,14 @@ pub struct SetAttr {
     /// Set or clear project inheritance of a directory (the project id itself is not changeable in v1).
     pub projinherit: Option<bool>,
     pub projid: Option<u32>,
-    /// A change of owner clears set-uid, and set-gid on a file with group execute (the VFS does this
-    /// for an unprivileged caller).
+    /// Clear set-uid, and set-gid on a file with group execute (not on a directory). Linux does it on every
+    /// chown, also by root and also to the same owner.
     pub kill_suid: bool,
 }
 
+/// Change attributes. A new mode also goes into the access ACL, when there is one (its owner, mask and other
+/// entries, as Linux's posix_acl_chmod): the ACL first, in a transaction of its own, because only that step can be
+/// refused for space. On an append-only file the times may only be set to `now`.
 pub fn setattr<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, ino: u64, sa: &SetAttr, now: Now) -> Result<()> {
     ro(cfg)?;
     let ip = xl.inode_view(ino)?;
@@ -701,20 +750,22 @@ pub fn setattr<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, ino: u64, sa: &SetAttr,
     }
     // (Linux accepts the flag on a file and does not act on it)
     let sa = &SetAttr { projinherit: if mode0 & S_IFMT == S_IFDIR { sa.projinherit } else { None }, ..*sa };
-    if immutable(&ip) {
+    let touch = sa.mode.is_none() && sa.uid.is_none() && sa.gid.is_none() && sa.projinherit.is_none() && [sa.atime, sa.mtime].into_iter().flatten().all(|t| t == now);
+    if if touch { frozen(&ip) } else { immutable(&ip) } {
         return Err(inv("EPERM"));
     }
-    let any = sa.mode.is_some() || sa.uid.is_some() || sa.gid.is_some() || sa.atime.is_some() || sa.mtime.is_some() || sa.projinherit.is_some();
+    let kill = sa.kill_suid && mode0 & S_IFMT != S_IFDIR;
+    let any = (kill && mode0 & 0o6000 != 0) || sa.mode.is_some() || sa.uid.is_some() || sa.gid.is_some() || sa.atime.is_some() || sa.mtime.is_some() || sa.projinherit.is_some();
     if !any {
         return Ok(());
     }
-    let mut tp = xl.trans_alloc(8192)?;
     let mut mode = mode0;
     if let Some(m) = sa.mode {
         mode = (mode0 & S_IFMT) | (m & 0o7777);
+        acl_chmod(xl, ino, mode, now)?;
     }
-    let chown = sa.uid.is_some_and(|u| u != be32(&ip, 8)) || sa.gid.is_some_and(|g| g != be32(&ip, 12));
-    if chown && sa.kill_suid && mode0 & S_IFMT != S_IFDIR {
+    let mut tp = xl.trans_alloc(8192)?;
+    if kill {
         mode &= !0o4000;
         if mode & 0o010 != 0 {
             mode &= !S_ISGID;
@@ -829,8 +880,8 @@ pub fn xattr_set<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, ino: u64, full: &[u8]
 pub fn xattr_get<D: LogDev>(xl: &XLog<D>, ino: u64, full: &[u8]) -> Result<Vec<u8>> {
     let r = match xname(full)? {
         XName::Plain(fl, n) => attr_get(xl, ino, fl, n)?,
-        XName::AclAccess => attr_get(xl, ino, NS_ROOT, ACL_ACCESS_ATTR)?.map(|v| acl_to_user(&acl_from_disk(&v).unwrap_or_default())),
-        XName::AclDefault => attr_get(xl, ino, NS_ROOT, ACL_DEFAULT_ATTR)?.map(|v| acl_to_user(&acl_from_disk(&v).unwrap_or_default())),
+        XName::AclAccess => acl_get(xl, ino, false)?.map(|a| acl_to_user(&a)),
+        XName::AclDefault => acl_get(xl, ino, true)?.map(|a| acl_to_user(&a)),
     };
     r.ok_or(inv("ENODATA"))
 }
@@ -919,12 +970,13 @@ pub fn acl_to_disk(acl: &[AclEnt]) -> Vec<u8> {
     v
 }
 
+/// Anyone with CAP_SYS_ADMIN can write the raw attribute, so the contents are checked like a user's.
 pub fn acl_from_disk(v: &[u8]) -> Result<Vec<AclEnt>> {
     let n = be32(v, 0) as usize;
     if v.len() < 4 || n > ACL_MAX || v.len() != 4 + 12 * n {
         return Err(LogError::Corrupt("acl size"));
     }
-    (0..n)
+    let acl: Vec<AclEnt> = (0..n)
         .map(|i| {
             let o = 4 + 12 * i;
             let tag = be32(v, o);
@@ -933,7 +985,9 @@ pub fn acl_from_disk(v: &[u8]) -> Result<Vec<AclEnt>> {
             }
             Ok(AclEnt { tag: tag as u16, id: if matches!(tag, 2 | 8) { be32(v, o + 4) } else { 0 }, perm: be16(v, o + 8) })
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    acl_valid(&acl).map_err(|_| LogError::Corrupt("acl entries"))?;
+    Ok(acl)
 }
 
 /// Linux's user-space form (the value of the `system.posix_acl_*` xattrs): version 2 (le32), then
@@ -949,7 +1003,16 @@ pub fn acl_to_user(acl: &[AclEnt]) -> Vec<u8> {
 }
 
 pub fn acl_from_user(v: &[u8]) -> Result<Vec<AclEnt>> {
-    if v.len() < 4 || (v.len() - 4) % 8 != 0 || u32::from_le_bytes([v[0], v[1], v[2], v[3]]) != 2 {
+    if v.is_empty() {
+        return Ok(Vec::new());
+    }
+    if v.len() < 4 {
+        return Err(inv("EINVAL"));
+    }
+    if u32::from_le_bytes([v[0], v[1], v[2], v[3]]) != 2 {
+        return Err(inv("EOPNOTSUPP"));
+    }
+    if (v.len() - 4) % 8 != 0 {
         return Err(inv("EINVAL"));
     }
     Ok(v[4..]
@@ -958,39 +1021,58 @@ pub fn acl_from_user(v: &[u8]) -> Result<Vec<AclEnt>> {
         .collect())
 }
 
-/// posix_acl_valid: one each of user, group, other; a mask when there are named entries; no
-/// duplicated named entry; permission bits within 7.
+/// As Linux checks it: owner, named users, group, named groups, mask, other, in this order (its permission check
+/// relies on the order), one mask at most and one when there are named entries, permission bits within 7.
 fn acl_valid(acl: &[AclEnt]) -> Result<()> {
     if acl.len() > ACL_MAX {
         return Err(inv("EINVAL"));
     }
-    let mut cnt = [0usize; 6];
-    let mut named = false;
-    for (i, e) in acl.iter().enumerate() {
-        if e.perm & !7 != 0 {
+    // what may come next: ACL_USER_OBJ, then ACL_USER or ACL_GROUP_OBJ, ... ; 0 at the end
+    let (mut state, mut named) = (ACL_USER_OBJ, false);
+    for e in acl {
+        let ok = e.perm & !7 == 0
+            && match e.tag {
+                ACL_USER_OBJ => state == ACL_USER_OBJ,
+                ACL_USER | ACL_GROUP_OBJ => state == ACL_USER,
+                ACL_GROUP | ACL_MASK => state == ACL_GROUP,
+                ACL_OTHER => state == ACL_OTHER || (state == ACL_GROUP && !named),
+                _ => false,
+            };
+        if !ok || (matches!(e.tag, ACL_USER | ACL_GROUP) && e.id == u32::MAX) {
             return Err(inv("EINVAL"));
         }
-        let k = match e.tag {
-            ACL_USER_OBJ => 0,
-            ACL_USER => 1,
-            ACL_GROUP_OBJ => 2,
-            ACL_GROUP => 3,
-            ACL_MASK => 4,
-            ACL_OTHER => 5,
-            _ => return Err(inv("EINVAL")),
+        state = match e.tag {
+            ACL_USER_OBJ | ACL_USER => ACL_USER,
+            ACL_GROUP_OBJ | ACL_GROUP => ACL_GROUP,
+            ACL_MASK => ACL_OTHER,
+            _ => 0,
         };
-        cnt[k] += 1;
-        if matches!(e.tag, ACL_USER | ACL_GROUP) {
-            named = true;
-            if acl[..i].iter().any(|o| o.tag == e.tag && o.id == e.id) {
-                return Err(inv("EINVAL"));
-            }
-        }
+        named |= matches!(e.tag, ACL_USER | ACL_GROUP);
     }
-    if cnt[0] != 1 || cnt[2] != 1 || cnt[5] != 1 || cnt[4] > 1 || (named && cnt[4] != 1) {
+    if state != 0 {
         return Err(inv("EINVAL"));
     }
     Ok(())
+}
+
+/// Bring the access ACL of `ino` (if there is one) in line with a new mode.
+fn acl_chmod<D: LogDev>(xl: &mut XLog<D>, ino: u64, mode: u16, now: Now) -> Result<()> {
+    let Some(old) = acl_get(xl, ino, false)? else { return Ok(()) };
+    let has_mask = old.iter().any(|e| e.tag == ACL_MASK);
+    let mut acl = old.clone();
+    for e in acl.iter_mut() {
+        match e.tag {
+            ACL_USER_OBJ => e.perm = (mode >> 6) & 7,
+            ACL_MASK => e.perm = (mode >> 3) & 7,
+            ACL_GROUP_OBJ if !has_mask => e.perm = (mode >> 3) & 7,
+            ACL_OTHER => e.perm = mode & 7,
+            _ => {}
+        }
+    }
+    if acl == old {
+        return Ok(());
+    }
+    attr_set(xl, ino, NS_ROOT, ACL_ACCESS_ATTR, &acl_to_disk(&acl), SetMode::Any, now).map_err(set_err)
 }
 
 /// The mode an access ACL gives (group bits from the mask when there is one) and whether the ACL is
@@ -1012,9 +1094,9 @@ pub fn acl_get<D: LogDev>(xl: &XLog<D>, ino: u64, def: bool) -> Result<Option<Ve
 }
 
 /// Set (Some) or remove (None) the access or default ACL. An access ACL that equals the mode bits
-/// only changes the mode and removes the attribute; otherwise the mode's group bits become the mask
-/// (as Linux: the mode in a transaction first, then the attribute). A default ACL on a non-directory
-/// is EACCES.
+/// only changes the mode and removes the attribute; otherwise the mode's group bits become the mask.
+/// As Linux: the attribute first, then the mode, each in a transaction of its own, so that an attribute
+/// refused for space leaves the mode alone. A default ACL on a non-directory is EACCES.
 pub fn acl_set<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, ino: u64, def: bool, acl: Option<&[AclEnt]>, now: Now) -> Result<()> {
     let ip = attr_pre(xl, cfg, ino)?;
     if immutable(&ip) {
@@ -1031,22 +1113,22 @@ pub fn acl_set<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, ino: u64, def: bool, ac
         acl_valid(a)?;
     }
     let name = if def { ACL_DEFAULT_ATTR } else { ACL_ACCESS_ATTR };
-    let have = attr_get(xl, ino, NS_ROOT, name)?.is_some();
-    let mut store = acl.map(|a| a.to_vec());
-    if !def {
-        if let Some(a) = acl {
-            let (nmode, ext) = mode_of_acl(a, mode);
-            if nmode != mode {
-                setattr(xl, cfg, ino, &SetAttr { mode: Some(nmode & 0o7777), ..Default::default() }, now)?;
-            }
-            if !ext {
-                store = None;
-            }
+    let (nmode, store) = match acl {
+        Some(a) if !def => {
+            let (m, extended) = mode_of_acl(a, mode);
+            (m, extended.then_some(a))
         }
-    }
+        a => (mode, a),
+    };
     match store {
-        Some(a) => attr_set(xl, ino, NS_ROOT, name, &acl_to_disk(&a), SetMode::Any, now).map_err(set_err),
-        None if have => attr_remove(xl, ino, NS_ROOT, name, now),
-        None => Ok(()),
+        Some(a) => attr_set(xl, ino, NS_ROOT, name, &acl_to_disk(a), SetMode::Any, now).map_err(set_err)?,
+        None => match attr_remove(xl, ino, NS_ROOT, name, now) {
+            Ok(()) | Err(LogError::NotFound) => {}
+            Err(e) => return Err(e),
+        },
     }
+    if nmode != mode {
+        setattr(xl, cfg, ino, &SetAttr { mode: Some(nmode & 0o7777), ..Default::default() }, now)?;
+    }
+    Ok(())
 }
