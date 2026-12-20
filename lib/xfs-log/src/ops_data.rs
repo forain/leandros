@@ -47,6 +47,8 @@ use xfs_core::util::{be16, be64};
 const RES: u32 = 65536;
 /// Extents freed per transaction chain of a truncate.
 const UNMAP_BATCH: usize = 32;
+/// Most blocks `zero_cache` handles in one call.
+const ZERO_CACHE_MAX: u64 = 4096;
 /// Largest file size (bytes) that is accepted.
 pub const MAX_FILE_SIZE: u64 = i64::MAX as u64;
 
@@ -227,6 +229,12 @@ impl DataIo {
         let (fk, _) = load_ro(xl, ino)?;
         let isz = self.size(xl, ino)?;
         let (b0, b1) = (from / self.bsz(), cdiv(to, self.bsz()));
+        // only a handful of blocks ever need it (an edge, the old tail, blocks left past EOF by a
+        // crash); a volume with a huge written range past EOF is refused, not cached
+        let written: u64 = fk.exts.iter().filter(|e| !e.unw && e.off < b1 && e.end() > b0).map(|e| e.end().min(b1) - e.off.max(b0)).sum();
+        if written > ZERO_CACHE_MAX || self.pages.range((ino, b0)..(ino, b1)).count() as u64 > ZERO_CACHE_MAX {
+            return Err(LogError::Invalid("too many written blocks to zero in one step"));
+        }
         // the blocks to look at: cached pages and written extents in [b0, b1)
         let mut fbs: BTreeSet<u64> = self.pages.range((ino, b0)..(ino, b1)).map(|(k, _)| k.1).collect();
         for e in &fk.exts {
@@ -286,6 +294,8 @@ impl DataIo {
             let ip = a.xl.inode_mut(a.tp, ino)?;
             let fl = be16(ip, 90) | DIFLAG_PREALLOC;
             ip[90..92].copy_from_slice(&fl.to_be_bytes());
+            // logged at once: the next call that fetches a buffer may evict a clean-looking one
+            a.xl.log_inode(a.tp, ino)?;
         }
         if added != 0 {
             store(&mut a, &mut d, ino, &mut fk, added)?;
@@ -308,7 +318,8 @@ impl DataIo {
     /// error that stopped it). A prefix may be mapped when the error is NoSpace.
     pub fn map_prefix<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, fb: u64, n: u64, prealloc: bool) -> (u64, Option<LogError>) {
         let mut done = 0u64; // blocks of the range handled (mapped, or already there)
-        let mut chunk = n;
+        // never more than the filesystem holds: the hole sizes of the fork are 32 bit
+        let mut chunk = n.min(xl.sb.dblocks).min(1 << 30).max(1);
         let mut err = None;
         while done < n {
             let take = chunk.min(n - done);
@@ -396,6 +407,7 @@ impl DataIo {
         let size_changed = want > be64(ip, 56);
         if size_changed {
             ip[56..64].copy_from_slice(&want.to_be_bytes());
+            a.xl.log_inode(a.tp, ino)?;
         }
         if !changed && !size_changed && !stamp_t {
             drop(a);
@@ -570,14 +582,13 @@ impl DataIo {
     /// One transaction: set di_size (down), stamp, optionally clear the preallocation flag.
     fn set_size_down<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, new: u64) -> Result<()> {
         let mut tp = xl.trans_alloc_blocks(RES, 0, Resv::Pool)?;
+        let big = xl.sb.features_incompat & xfs_core::feature::INCOMPAT_BIGTIME != 0;
+        let ts = xfs_core::inode::Timestamp { sec: self.now.0, nsec: self.now.1 }.encode(big).to_be_bytes();
         let ip = xl.inode_mut(&mut tp, ino)?;
         let fl = be16(ip, 90);
         let nfl = if new == 0 { fl & !DIFLAG_PREALLOC } else { fl };
         ip[56..64].copy_from_slice(&new.to_be_bytes());
         ip[90..92].copy_from_slice(&nfl.to_be_bytes());
-        let big = xl.sb.features_incompat & xfs_core::feature::INCOMPAT_BIGTIME != 0;
-        let ts = xfs_core::inode::Timestamp { sec: self.now.0, nsec: self.now.1 }.encode(big).to_be_bytes();
-        let ip = xl.inode_mut(&mut tp, ino)?;
         ip[40..48].copy_from_slice(&ts);
         ip[48..56].copy_from_slice(&ts);
         xl.log_inode(&mut tp, ino)?;
