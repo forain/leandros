@@ -21,6 +21,7 @@ pub mod write;
 pub mod dir;
 pub mod ns;
 pub mod attr;
+pub mod resv;
 
 pub use items::*;
 pub use log::*;

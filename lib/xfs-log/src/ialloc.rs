@@ -175,6 +175,20 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         Ok(self.agi_get(agno, AGI_FREE_LEVEL)? + 1)
     }
 
+    /// Free blocks of the AG that allocations for files, directories and inode chunks leave alone:
+    /// what its reverse-map and free-inode trees can still grow to (`XLog::ag_floor`), at least
+    /// the free-inode tree's reserve for one more record.
+    pub(crate) fn alloc_floor(&mut self, agno: u32) -> Result<u32> {
+        if self.xl.wr_break & WR_BREAK_INOSPACE != 0 {
+            return Ok(0);
+        }
+        let small = self.fino_reserve(agno)?;
+        if self.xl.wr_break & WR_BREAK_NOFLOOR != 0 {
+            return Ok(small);
+        }
+        Ok(small.max(self.xl.ag_floor(agno)?))
+    }
+
     /// Whether the AG can take `nblocks` more blocks of inode chunk (whose first inode is
     /// `startino`) and still split what the record inserts split in both inode btrees (and keep
     /// the free-inode btree's reserve). Checked before anything of the chunk is dirtied: a full AG
@@ -185,7 +199,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             return Ok(true);
         }
         let p = Self::probe(startino);
-        let need = nblocks as u64 + (self.insert_needs(agno, Tree::Ino, &p)? + self.insert_needs(agno, Tree::Fino, &p)? + self.fino_reserve(agno)?) as u64;
+        let need = nblocks as u64 + (self.insert_needs(agno, Tree::Ino, &p)? + self.insert_needs(agno, Tree::Fino, &p)? + self.alloc_floor(agno)?) as u64;
         for attempt in 0..2 {
             if self.spare_blocks(agno)? >= need {
                 return Ok(true);

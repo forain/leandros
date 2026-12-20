@@ -933,7 +933,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
                 }
                 let longest = self.agf_get(agno, AGF_LONGEST)?;
                 // the free-inode btree's reserve is not for files (see `fino_reserve`)
-                let resv = if self.xl.wr_break & WR_BREAK_INOSPACE != 0 { 0 } else { self.fino_reserve(agno)? };
+                let resv = self.alloc_floor(agno)?;
                 let free = self.agf_get(agno, AGF_FREEBLKS)?.saturating_sub(resv);
                 if longest < req.minlen || free < req.minlen {
                     if !had {

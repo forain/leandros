@@ -149,10 +149,22 @@ struct CilEntry {
     bytes: usize,
 }
 
+/// Which free blocks a block promise may count on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resv {
+    /// Free blocks minus the reserve pool.
+    Normal,
+    /// Also the reserve pool: operations that give space back (unlink, rmdir, truncate, punch,
+    /// inactivation) must work on a full disk.
+    Pool,
+}
+
 /// A running transaction: a reservation plus the items it dirtied.
 #[derive(Debug)]
 pub struct Txn {
     res_bb: u64,
+    /// Free blocks promised to this transaction (see `trans_alloc_blocks`), given back by `close_tx`.
+    blocks: u64,
     bufs: BTreeMap<u64, Vec<(usize, usize)>>,
     inodes: BTreeSet<u64>,
     /// Key of this transaction in the log's table of open ones (0: none). The items it holds
@@ -190,6 +202,7 @@ pub struct Txn {
 struct OpenTx {
     gone: Arc<AtomicBool>,
     res_bb: u64,
+    blocks: u64,
     held: BTreeSet<Key>,
     ags: BTreeSet<u32>,
     /// Inodes as they were when the transaction first took them: a transaction that logged nothing
@@ -258,6 +271,7 @@ impl Txn {
     pub fn null() -> Txn {
         Txn {
             res_bb: 0,
+            blocks: 0,
             bufs: BTreeMap::new(),
             inodes: BTreeSet::new(),
             id: 0,
@@ -310,6 +324,8 @@ pub struct XLog<D: LogDev> {
     /// LSN of the newest record written (the tail when the AIL is empty).
     last_sync: u64,
     reserved_bb: u64,
+    /// Free blocks promised to open transactions and not given back yet.
+    reserved_blocks: u64,
     cil: BTreeMap<Key, CilEntry>,
     cil_bytes: usize,
     ail: BTreeMap<Key, u64>,
@@ -392,6 +408,10 @@ pub const WR_BREAK_PUSHSWEEP: u32 = 256;
 pub const WR_BREAK_DIRTYDROP: u32 = 512;
 /// `wr_break`: what a dropped clean transaction held is never taken back.
 pub const WR_BREAK_NOHANDBACK: u32 = 1024;
+/// `wr_break`: `trans_alloc_blocks` promises nothing and checks nothing (the reservation is off).
+pub const WR_BREAK_NORESV: u32 = 2048;
+/// `wr_break`: no per-AG floor (the old reserve of the free-inode btree only).
+pub const WR_BREAK_NOFLOOR: u32 = 4096;
 
 /// Default `cache_max`: buffers plus inodes kept in core (about 64 MiB of 8 KiB clusters).
 pub const DEFAULT_CACHE_MAX: usize = 8192;
@@ -499,6 +519,7 @@ impl<D: LogDev> XLog<D> {
             tail: head.lsn(),
             last_sync: head.lsn(),
             reserved_bb: 0,
+            reserved_blocks: 0,
             cil: BTreeMap::new(),
             cil_bytes: 0,
             ail: BTreeMap::new(),
@@ -584,6 +605,7 @@ impl<D: LogDev> XLog<D> {
     fn close_tx(&mut self, id: u64, undo: bool) {
         let Some(o) = self.open.remove(&id) else { return };
         self.reserved_bb = self.reserved_bb.saturating_sub(o.res_bb);
+        self.reserved_blocks = self.reserved_blocks.saturating_sub(o.blocks);
         for a in &o.ags {
             self.ag_locks.remove(a);
         }
@@ -674,10 +696,46 @@ impl<D: LogDev> XLog<D> {
         Self::res_blocks(self.cil_bytes as u32)
     }
 
-    /// Reserve log space for a transaction needing up to `bytes` of logged payload. Pushes the
-    /// CIL and the AIL when the log is short, fails with `LogFull` when that does not help.
+    /// Reserve log space for a transaction needing up to `bytes` of logged payload and no free
+    /// blocks (it only changes what exists). Pushes the CIL and the AIL when the log is short, fails
+    /// with `LogFull` when that does not help.
     pub fn trans_alloc(&mut self, bytes: u32) -> Result<Txn> {
+        self.trans_alloc_inner(bytes, 0, Resv::Normal, false)
+    }
+
+    /// Like `trans_alloc`, and promise the transaction up to `blocks` free blocks of the filesystem
+    /// (worst case, see `resv.rs`). Not enough free space is `NoSpace` here, before anything is
+    /// dirty. The promise is given back when the transaction commits, cancels or is dropped
+    /// (`close_tx`). `Resv::Pool` may also use the reserve pool (operations that free space).
+    pub fn trans_alloc_blocks(&mut self, bytes: u32, blocks: u64, kind: Resv) -> Result<Txn> {
+        self.trans_alloc_inner(bytes, blocks, kind, false)
+    }
+
+    /// The next transaction of a chain: takes over the `blocks` of the one before without checking
+    /// them again (they were checked when the chain began and the one before has just been
+    /// committed or is about to be; taking the log mutex serialises the two).
+    pub fn trans_alloc_carry(&mut self, bytes: u32, blocks: u64) -> Result<Txn> {
+        self.trans_alloc_inner(bytes, blocks, Resv::Normal, true)
+    }
+
+    /// Blocks promised to the open transactions and not given back yet.
+    pub fn reserved_blocks(&self) -> u64 {
+        self.reserved_blocks
+    }
+    /// Blocks `tp` was promised.
+    pub fn txn_blocks(tp: &Txn) -> u64 {
+        tp.blocks
+    }
+
+    fn trans_alloc_inner(&mut self, bytes: u32, blocks: u64, kind: Resv, carry: bool) -> Result<Txn> {
         self.check()?;
+        let blocks = if self.wr_break & WR_BREAK_NORESV != 0 { 0 } else { blocks };
+        if blocks > 0 && !carry {
+            let avail = self.avail_blocks(kind)?;
+            if avail < self.reserved_blocks.saturating_add(blocks) {
+                return Err(LogError::NoSpace);
+            }
+        }
         if let Some(n) = self.fault_trans_alloc {
             if n == 0 {
                 self.fault_trans_alloc = None;
@@ -694,15 +752,17 @@ impl<D: LogDev> XLog<D> {
         for pass in 0..3 {
             if self.used_bb() + self.reserved_bb + self.cil_bb() + reserve <= lim {
                 self.reserved_bb += need;
+                self.reserved_blocks += blocks;
                 self.tx_seq += 1;
                 let gone = Arc::new(AtomicBool::new(false));
                 let mut t = Txn::null();
                 t.id = self.tx_seq;
                 t.gone = Some(gone.clone());
                 t.res_bb = need;
+                t.blocks = blocks;
                 t.poison = Some(self.sh.clone());
                 t.brk = self.wr_break;
-                self.open.insert(t.id, OpenTx { gone, res_bb: need, held: BTreeSet::new(), ags: BTreeSet::new(), snaps: BTreeMap::new() });
+                self.open.insert(t.id, OpenTx { gone, res_bb: need, blocks, held: BTreeSet::new(), ags: BTreeSet::new(), snaps: BTreeMap::new() });
                 t.done = false;
                 return Ok(t);
             }
