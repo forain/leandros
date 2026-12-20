@@ -2,67 +2,11 @@
 mod common;
 use common::*;
 use fat_core::fat::*;
-use fat_core::*;
 use std::process::Command;
 
 fn tools() -> bool {
     have_all(&["mkfs.vfat", "mcopy", "mdel", "mmd", "fsck.fat"])
 }
-
-struct Img {
-    path: std::path::PathBuf,
-    dir: std::path::PathBuf,
-    cluster: usize,
-}
-
-/// Make an image: type `ft`, logical sector size `sec`, sectors per cluster `spc`, with the source tree on it.
-fn make(tag: &str, ft: u32, sec: u32, spc: u32) -> Img {
-    let dir = work(tag);
-    let cluster = (sec * spc) as usize;
-    let src = dir.join("src");
-    source_tree(&src, cluster);
-    let clusters: u64 = match ft {
-        12 => 3500,
-        16 => 20000,
-        _ => 67000,
-    };
-    let size = clusters * cluster as u64 + 100 * sec as u64;
-    let path = dir.join("img");
-    let f = std::fs::File::create(&path).unwrap();
-    f.set_len(size).unwrap();
-    drop(f);
-    let mut c = Command::new("mkfs.vfat");
-    c.args(["-F", &ft.to_string(), "-S", &sec.to_string(), "-s", &spc.to_string(), "-n", "FATCORE", "-r", "512"])
-        .arg(&path);
-    run(&mut c);
-    let mt = |c: &mut Command| {
-        run(c.env("MTOOLS_SKIP_CHECK", "1").env("LANG", "C.UTF-8"));
-    };
-    let mut mmd = Command::new("mmd");
-    mt(mmd.arg("-i").arg(&path).arg("::/t").arg("::/frag"));
-    let mut ents: Vec<_> = std::fs::read_dir(&src).unwrap().map(|e| e.unwrap().path()).collect();
-    // a 255 character name needs 21 slots in a row; give it the directory while it is still empty
-    ents.sort_by_key(|p| std::cmp::Reverse(p.file_name().unwrap().len()));
-    for p in ents {
-        mt(Command::new("mcopy").arg("-i").arg(&path).arg("-s").arg(&p).arg("::/t/"));
-    }
-    // a fragmented file: fill a directory with small files, delete every other one, then write a big one
-    for i in 0..12 {
-        let f = dir.join(format!("fill{}", i));
-        std::fs::write(&f, pattern(500 + i, cluster * 3)).unwrap();
-        mt(Command::new("mcopy").arg("-i").arg(&path).arg(&f).arg(format!("::/frag/fill{}", i)));
-    }
-    for i in (1..12).step_by(2) {
-        mt(Command::new("mdel").arg("-i").arg(&path).arg(format!("::/frag/fill{}", i)));
-    }
-    let big = dir.join("big");
-    std::fs::write(&big, pattern(777, cluster * 13 + 5)).unwrap();
-    mt(Command::new("mcopy").arg("-i").arg(&path).arg(&big).arg("::/frag/big.bin"));
-    Img { path, dir, cluster }
-}
-
-#[allow(unused)]
-fn fill_dirs(img: &Img) {}
 
 fn mtools_tree(img: &Img) -> Tree {
     let out = img.dir.join("out");
@@ -87,7 +31,7 @@ fn fsck_clusters(path: &std::path::Path) -> (u64, u64) {
 }
 
 fn check(tag: &str, ft: u32, sec: u32, spc: u32) {
-    let img = make(tag, ft, sec, spc);
+    let img = make_fat(tag, ft, sec, spc);
     let dev = FileDev::open(&img.path);
     let vol = FatVolume::open(dev).expect("open");
     let g = vol.geometry();

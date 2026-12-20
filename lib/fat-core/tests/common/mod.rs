@@ -274,3 +274,120 @@ pub fn source_tree(root: &Path, cluster: usize) {
         w(&format!("many/entry_with_a_long_name_{:03}.dat", i), pattern(100 + i, (i as usize * 7) % 90));
     }
 }
+
+// ---- FAT images made with mkfs.vfat + mtools
+use fat_core::fat::FatType;
+pub struct Img {
+    pub path: std::path::PathBuf,
+    pub dir: std::path::PathBuf,
+    pub cluster: usize,
+}
+
+/// Make an image: type `ft`, logical sector size `sec`, sectors per cluster `spc`, with the source tree on it.
+pub fn make_fat(tag: &str, ft: u32, sec: u32, spc: u32) -> Img {
+    let dir = work(tag);
+    let cluster = (sec * spc) as usize;
+    let src = dir.join("src");
+    source_tree(&src, cluster);
+    let clusters: u64 = match ft {
+        12 => 3500,
+        16 => 20000,
+        _ => 67000,
+    };
+    let size = clusters * cluster as u64 + 100 * sec as u64;
+    let path = dir.join("img");
+    let f = std::fs::File::create(&path).unwrap();
+    f.set_len(size).unwrap();
+    drop(f);
+    let mut c = Command::new("mkfs.vfat");
+    c.args(["-F", &ft.to_string(), "-S", &sec.to_string(), "-s", &spc.to_string(), "-n", "FATCORE", "-r", "512"])
+        .arg(&path);
+    run(&mut c);
+    let mt = |c: &mut Command| {
+        run(c.env("MTOOLS_SKIP_CHECK", "1").env("LANG", "C.UTF-8"));
+    };
+    let mut mmd = Command::new("mmd");
+    mt(mmd.arg("-i").arg(&path).arg("::/t").arg("::/frag"));
+    let mut ents: Vec<_> = std::fs::read_dir(&src).unwrap().map(|e| e.unwrap().path()).collect();
+    // a 255 character name needs 21 slots in a row; give it the directory while it is still empty
+    ents.sort_by_key(|p| std::cmp::Reverse(p.file_name().unwrap().len()));
+    for p in ents {
+        mt(Command::new("mcopy").arg("-i").arg(&path).arg("-s").arg(&p).arg("::/t/"));
+    }
+    // a fragmented file: fill a directory with small files, delete every other one, then write a big one
+    for i in 0..12 {
+        let f = dir.join(format!("fill{}", i));
+        std::fs::write(&f, pattern(500 + i, cluster * 3)).unwrap();
+        mt(Command::new("mcopy").arg("-i").arg(&path).arg(&f).arg(format!("::/frag/fill{}", i)));
+    }
+    for i in (1..12).step_by(2) {
+        mt(Command::new("mdel").arg("-i").arg(&path).arg(format!("::/frag/fill{}", i)));
+    }
+    let big = dir.join("big");
+    std::fs::write(&big, pattern(777, cluster * 13 + 5)).unwrap();
+    mt(Command::new("mcopy").arg("-i").arg(&path).arg(&big).arg("::/frag/big.bin"));
+    Img { path, dir, cluster }
+}
+
+
+// ---- synthetic FAT images (no tools)
+pub fn make_boot(ft: u32, bps: u32, spc: u32, count: u32, fat_override: Option<u32>) -> (Vec<u8>, u64) {
+    let reserved: u64 = if ft == 32 { 32 } else { 1 };
+    let root_entries: u64 = if ft == 32 { 0 } else { 512 };
+    let root_sectors = (root_entries * 32).div_ceil(bps as u64);
+    let ent_bytes = match ft {
+        12 => (count as u64 + 2) * 3 / 2 + 1,
+        16 => (count as u64 + 2) * 2,
+        _ => (count as u64 + 2) * 4,
+    };
+    let fatsz = fat_override.map(|x| x as u64).unwrap_or(ent_bytes.div_ceil(bps as u64));
+    let total = reserved + 2 * fatsz + root_sectors + count as u64 * spc as u64;
+    let mut b = vec![0u8; 512];
+    b[0] = 0xeb;
+    b[1] = 0x3c;
+    b[2] = 0x90;
+    b[3..11].copy_from_slice(b"MSWIN4.1");
+    b[11..13].copy_from_slice(&(bps as u16).to_le_bytes());
+    b[13] = spc as u8;
+    b[14..16].copy_from_slice(&(reserved as u16).to_le_bytes());
+    b[16] = 2;
+    b[17..19].copy_from_slice(&(root_entries as u16).to_le_bytes());
+    if total < 65536 && ft != 32 {
+        b[19..21].copy_from_slice(&(total as u16).to_le_bytes());
+    } else {
+        b[32..36].copy_from_slice(&(total as u32).to_le_bytes());
+    }
+    b[21] = 0xf8;
+    if ft == 32 {
+        b[36..40].copy_from_slice(&(fatsz as u32).to_le_bytes());
+        b[44..48].copy_from_slice(&2u32.to_le_bytes());
+        b[48..50].copy_from_slice(&1u16.to_le_bytes());
+        b[50..52].copy_from_slice(&6u16.to_le_bytes());
+    } else {
+        b[22..24].copy_from_slice(&(fatsz as u16).to_le_bytes());
+    }
+    b[510] = 0x55;
+    b[511] = 0xaa;
+    (b, total * bps as u64)
+}
+pub fn ftype(ft: u32) -> FatType {
+    match ft {
+        12 => FatType::Fat12,
+        16 => FatType::Fat16,
+        _ => FatType::Fat32,
+    }
+}
+
+/// A real in-memory FAT16 (512 bytes per sector, 4096 clusters at 1 sector) with an empty root, for hand-made entries.
+pub fn synth_fat16() -> Vec<u8> {
+    let (b, total) = make_boot(16, 512, 1, 4100, None);
+    let mut img = vec![0u8; total as usize];
+    img[..512].copy_from_slice(&b);
+    img[512..516].copy_from_slice(&[0xf8, 0xff, 0xff, 0xff]);
+    img
+}
+/// Byte offset of the fixed root of `synth_fat16`.
+pub fn synth_root(img: &[u8]) -> usize {
+    let v = fat_core::fat::FatVolume::open(img).unwrap();
+    v.geometry().root_off as usize
+}

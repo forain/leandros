@@ -3,7 +3,8 @@
 //! directories (contiguous with NoFatChain, contiguous with a FAT chain, or fragmented). fsck.exfat is the
 //! check that what it writes is valid.
 use fat_core::exfat::*;
-use fat_core::*;
+use fat_core::Fs as _;
+
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
