@@ -1182,11 +1182,11 @@ impl<D: LogDev> XLog<D> {
         // a clean transaction was dropped and the log has not undone its in-core change yet
         if self.sh.dropped.load(AtOrd::Acquire) && self.wr_break & (WR_BREAK_NORESTORE | WR_BREAK_NOHANDBACK) == 0 {
             if let Some(s) = self.open.values().filter(|o| o.gone.load(AtOrd::Acquire)).find_map(|o| o.snaps.get(&ino)) {
-                return Ok(s.clone());
+                return try_bytes(s);
             }
         }
         if let Some(i) = self.inodes.get(&ino) {
-            return Ok(i.clone());
+            return try_bytes(i);
         }
         let (daddr, len, off) = self.inode_cluster(ino);
         let mut b: Vec<u8> = Vec::new();
@@ -1194,7 +1194,7 @@ impl<D: LogDev> XLog<D> {
         b.resize(len as usize * BB, 0);
         self.read_cached(daddr, &mut b)?;
         let isz = self.sb.inodesize as usize;
-        let v = b.get(off as usize..off as usize + isz).ok_or(LogError::Corrupt("inode: outside its cluster"))?.to_vec();
+        let v = try_bytes(b.get(off as usize..off as usize + isz).ok_or(LogError::Corrupt("inode: outside its cluster"))?)?;
         check_dinode_home(&v, ino)?;
         Ok(v)
     }
@@ -1341,12 +1341,12 @@ impl<D: LogDev> XLog<D> {
                 while i < total && b.map[i / 32] >> (i % 32) & 1 == 1 {
                     i += 1;
                 }
-                runs.push((s, i - s));
+                try_push(&mut runs, (s, i - s))?;
             } else {
                 i += 1;
             }
         }
-        let mut f = Vec::with_capacity(20 + 4 * b.map.len());
+        let mut f = try_with_cap(20 + 4 * b.map.len())?;
         f.extend_from_slice(&LI_BUF.to_le_bytes());
         f.extend_from_slice(&((1 + runs.len()) as u16).to_le_bytes());
         f.extend_from_slice(&b.flags.to_le_bytes());
@@ -1357,12 +1357,13 @@ impl<D: LogDev> XLog<D> {
             f.extend_from_slice(&w.to_le_bytes());
         }
         let mut bytes = f.len();
-        let mut regions = vec![f];
+        let mut regions = try_with_cap(1 + runs.len())?;
+        regions.push(f);
         for (s, n) in runs {
             let lo = s * BLF_CHUNK;
             let hi = ((s + n) * BLF_CHUNK).min(b.data.len());
             bytes += hi.saturating_sub(lo);
-            regions.push(b.data.get(lo..hi).ok_or(LogError::Corrupt("format_buf: dirty range"))?.to_vec());
+            regions.push(try_bytes(b.data.get(lo..hi).ok_or(LogError::Corrupt("format_buf: dirty range"))?)?);
         }
         Ok(CilEntry { regions, bytes })
     }
@@ -1372,7 +1373,7 @@ impl<D: LogDev> XLog<D> {
         let b = self.bufs.get_mut(&daddr).ok_or(LogError::Corrupt("format_cancel: not cached"))?;
         b.cancelled = true;
         b.map.iter_mut().for_each(|w| *w = 0);
-        let mut f = Vec::with_capacity(20 + 4 * b.map.len());
+        let mut f = try_with_cap(20 + 4 * b.map.len())?;
         f.extend_from_slice(&LI_BUF.to_le_bytes());
         f.extend_from_slice(&1u16.to_le_bytes());
         f.extend_from_slice(&(b.flags | BLF_CANCEL).to_le_bytes());
@@ -1382,7 +1383,10 @@ impl<D: LogDev> XLog<D> {
         for w in &b.map {
             f.extend_from_slice(&w.to_le_bytes());
         }
-        Ok(CilEntry { bytes: f.len(), regions: vec![f] })
+        let bytes = f.len();
+        let mut regions = try_with_cap(1)?;
+        regions.push(f);
+        Ok(CilEntry { bytes, regions })
     }
 
     fn format_inode(&self, ino: u64, fork: bool, afork: bool) -> Result<CilEntry> {
@@ -1562,17 +1566,17 @@ impl<D: LogDev> XLog<D> {
                     }
                 }
             }
-            items.push((Key::Buf(daddr), self.format_buf(daddr)?));
+            try_push(items, (Key::Buf(daddr), self.format_buf(daddr)?))?;
         }
         for daddr in core::mem::take(&mut tp.invals) {
-            items.push((Key::Buf(daddr), self.format_cancel(daddr)?));
+            try_push(items, (Key::Buf(daddr), self.format_cancel(daddr)?))?;
         }
         for ino in core::mem::take(&mut tp.inodes) {
-            items.push((Key::Inode(ino), self.format_inode(ino, self.fork_dirty.contains(&ino), self.afork_dirty.contains(&ino))?));
+            try_push(items, (Key::Inode(ino), self.format_inode(ino, self.fork_dirty.contains(&ino), self.afork_dirty.contains(&ino))?))?;
         }
         for (k, regions) in core::mem::take(&mut tp.raw) {
             let bytes = regions.iter().map(|r| r.len()).sum();
-            items.push((k, CilEntry { regions, bytes }));
+            try_push(items, (k, CilEntry { regions, bytes }))?;
         }
         Ok(())
     }

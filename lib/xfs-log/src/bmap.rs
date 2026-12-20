@@ -201,7 +201,7 @@ fn nr64(ip: &[u8]) -> bool {
 
 /// Read the data fork of `ino` as the cache sees it (the inode is held by `tp`).
 pub fn load<D: LogDev>(xl: &mut XLog<D>, tp: &mut Txn, ino: u64) -> Result<Fork> {
-    let ip = xl.inode_mut(tp, ino)?.to_vec();
+    let ip = try_bytes(xl.inode_mut(tp, ino)?)?;
     parse(xl, ino, &ip)
 }
 
@@ -235,7 +235,7 @@ fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
     let (fmt, n, fk) = {
         let dsz = fork_size(ip);
         let n = if nr64(ip) { be64(ip, 24) } else { be32(ip, 76) as u64 };
-        (ip[5], n as usize, ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + dsz].to_vec())
+        (ip[5], n as usize, try_bytes(&ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + dsz])?)
     };
     let mut f = Fork::default();
     match fmt {
@@ -243,6 +243,7 @@ fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
             if n > fk.len() / 16 {
                 return Err(LogError::Corrupt("bmap: extent count exceeds the fork"));
             }
+            f.exts.try_reserve_exact(n).map_err(|_| LogError::NoMemory)?;
             for i in 0..n {
                 let r = BmbtRec::parse(&fk[i * 16..i * 16 + 16]);
                 f.exts.push(Ext { off: r.startoff, fsb: r.startblock, len: r.blockcount, unw: r.unwritten });
