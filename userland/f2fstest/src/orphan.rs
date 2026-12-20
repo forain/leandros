@@ -284,6 +284,15 @@ pub unsafe fn rsvcut(dir: &[u8], mode: &[u8]) -> i32 {
     nb[..3].copy_from_slice(b"rc-");
     let ml = mode.len().min(20);
     nb[3..3 + ml].copy_from_slice(&mode[..ml]);
+    if mode == b"new" {
+        // The first fsync of a mount takes a checkpoint: spend it on another file, so the fsync below
+        // writes a roll-forward record (with the new file's name).
+        let mut pb2 = [0u8; 256];
+        let pre = open(path(&mut pb2, dir, b"rc-pre", None), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+        if pre < 0 || pwrite_all(pre, b"pre", 0) != 3 || leandros_libc::syscall::syscall1(SYS_FSYNC, pre as usize) != 0 {
+            out(b"FAIL rsvcut pre\n"); return 1;
+        }
+    }
     let p = path(&mut pb, dir, &nb[..3 + ml], None);
     let fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0o644);
     if fd < 0 { out(b"FAIL rsvcut open\n"); return 1; }
