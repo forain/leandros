@@ -18,8 +18,9 @@ Alpine APKINDEX (main + community) and writes ports/alpine/<arch>.lock:
   held <dep> <requirer>
   generated <sha256 of the generated tar>
 
-fetch (offline when the cache is warm) downloads cache misses, verifies the
-sha256 and the control checksum, and unpacks each .apk once into
+fetch (offline when the cache is warm) downloads cache misses (fetch_pinned: cache, then the package repository,
+then the hash-addressed mirrors of ports/alpine/mirrors + $LEANDROS_APK_MIRRORS; scripts/alpine-pins.py checks
+which pins are still served), verifies the sha256 and the control checksum, and unpacks each .apk once into
 <cache>/<arch>/x/<sha256>/. The cache is ~/.cache/leandros/apk
 ($LEANDROS_APK_CACHE). The mirror is trusted over TLS at refresh time only;
 afterwards the lock's sha256 is the pin.
@@ -98,27 +99,116 @@ def adir(arch):
     return d
 
 
-def download(url, dest):
+def try_download(url, dest):
+    """Fetch url into dest (atomic); returns None, or the last exception."""
     last = None
+    part = "%s.part.%d" % (dest, os.getpid())   # parallel builds share the cache
 
     def fetch():
-        with urllib.request.urlopen(url, timeout=60) as r, open(dest + ".part", "wb") as f:
+        with urllib.request.urlopen(url, timeout=60) as r, open(part, "wb") as f:
             shutil.copyfileobj(r, f)
-        os.replace(dest + ".part", dest)
+            want = r.headers.get("Content-Length")
+            if want is not None and f.tell() != int(want):
+                raise OSError("short read: %d of %s bytes" % (f.tell(), want))
+        os.replace(part, dest)
 
     # netretry retries only transient failures (DNS, connect, timeout, 429/5xx) with backoff;
     # other failures (incl. 404) get the original 3 plain attempts, as before.
     for _ in range(3):
         try:
             netretry.retry(fetch, url)
-            return
+            return None
         except Exception as e:  # noqa: BLE001
             last = e
-            if getattr(e, "code", 0) == 404:
-                break
-    if os.path.exists(dest + ".part"):
-        os.unlink(dest + ".part")
-    die("cannot fetch %s (%s)%s" % (url, last, "; rerun refresh" if getattr(last, "code", 0) == 404 else ""))
+            if getattr(e, "code", 0) == 404 or netretry.is_transient(e) or _no_file(e):
+                break               # gone, or netretry already used its attempts
+    if os.path.exists(part):
+        os.unlink(part)
+    return last
+
+
+def _no_file(e):
+    return isinstance(getattr(e, "reason", None), FileNotFoundError)   # file:// URL
+
+
+def download(url, dest):
+    """Unpinned files (indexes) and refresh; a pinned .apk goes through fetch_pinned()."""
+    last = try_download(url, dest)
+    if last is not None:
+        die("cannot fetch %s (%s)%s" % (url, last, "; rerun refresh" if getattr(last, "code", 0) == 404 else ""))
+
+
+# ---- pinned packages ------------------------------------------------------------------------
+class PinGone(SystemExit):
+    """No source has the pinned bytes. Uncaught it ends the build with its message, like die()."""
+
+
+def mirrors():
+    """Hash-addressed mirrors: $LEANDROS_APK_MIRRORS (blank separated), ~/.config/leandros/apk-mirrors (private hosts,
+    one per line), then ports/alpine/mirrors. An entry is an https/http/file URL or an absolute directory; {sha} is the
+    sha256 and {s1} its first digit, an entry without {sha} gets /<sha256>.apk appended."""
+    conf = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "leandros", "apk-mirrors")
+    ent = os.environ.get("LEANDROS_APK_MIRRORS", "").split() + read_list(conf) + read_list(os.path.join(ADIR, "mirrors"))
+    out = []
+    for e in ent:
+        if e.startswith("/"):
+            e = "file://" + e
+        if "{sha}" not in e:
+            e = e.rstrip("/") + "/{sha}.apk"
+        if e not in out:
+            out.append(e)
+    return out
+
+
+def mirror_url(template, sha):
+    return template.replace("{sha}", sha).replace("{s1}", sha[0])
+
+
+def fetch_pinned(arch, p, lock=None):
+    """Path of the cached .apk of a lock entry. The lock's sha256 decides: cache, then the package repository, then each
+    mirror; a file with another hash is never used and never reaches the cache. Raises PinGone when nobody has it."""
+    f, want = apk_path(arch, p), p["sha256"]
+    tried = []
+    if os.path.exists(f):
+        got = sha256_file(f)
+        if got == want:
+            return f
+        tried.append(("cache", "sha256 %s" % got))
+        print("alpine-lock: cached %s has sha256 %s, the lock wants %s; fetching it again" % (apk_name(p), got, want), file=sys.stderr)
+    tmp = "%s.new.%d" % (f, os.getpid())
+    for url in ["%s/%s" % (repo_url(p["repo"], arch), apk_name(p))] + [mirror_url(m, want) for m in mirrors()]:
+        err = try_download(url, tmp)
+        if err is None:
+            got = sha256_file(tmp)
+            if got == want:
+                os.replace(tmp, f)
+                if tried:
+                    print("alpine-lock: %s taken from %s" % (apk_name(p), url), file=sys.stderr)
+                return f
+            os.unlink(tmp)
+            err = "wrong file: sha256 %s" % got
+        tried.append((url, err))
+    if os.path.exists(f) and sha256_file(f) != want:
+        os.unlink(f)
+    lock = lock or "%s.lock" % arch
+    raise PinGone("""alpine-lock: %s (%s, %s) cannot be fetched with the pinned sha256 %s
+%s
+  Alpine edge deletes a version when the next one is published. What to do:
+  - a machine that built this commit still has the file: run `scripts/alpine-pins.py export <dir>` there, copy <dir> here
+    and set LEANDROS_APK_MIRRORS=<dir> (docs/userland/ports.md, "Vanished pins"); or
+  - move the pin with `%s` and run the full tests.
+  `scripts/alpine-pins.py check` lists every vanished pin.""" % (
+        apk_name(p), arch, lock, want, "\n".join("  - %s: %s" % t for t in tried), refresh_command(lock, arch)))
+
+
+def refresh_command(lock, arch):
+    if lock == "firmware.lock":
+        return "scripts/alpine_firmware.py refresh"
+    if lock == "toolchain.lock":
+        return "scripts/toolchain/toolchain-lock.py refresh"
+    if lock.endswith(".devlock"):
+        return "scripts/alpine-lock.py refresh %s; scripts/alpine-dev.py lock %s" % (arch, arch)
+    return "scripts/alpine-lock.py refresh %s" % arch
 
 
 # ---- versions (apk order, close enough) -------------------------------------
@@ -523,7 +613,7 @@ def cmd_match(arch):
     warn = []
     try:
         idx = load_index(arch, True)
-    except Exception:
+    except (Exception, SystemExit):   # only feeds the warning; die() raises SystemExit
         idx = {}
     for n, v in sorted(held.items()):
         base = n[:-len("-leandros")] if n.endswith("-leandros") else n
@@ -593,14 +683,13 @@ def cmd_fetch(arch, verify_only=False):
     pkgs, _, _ = read_lock(arch)
     for n, p in sorted(pkgs.items()):
         f = apk_path(arch, p)
-        if not os.path.exists(f):
-            if verify_only:
+        if verify_only:
+            if not os.path.exists(f):
                 die("%s missing from the cache" % apk_name(p))
-            download("%s/%s" % (repo_url(p["repo"], arch), apk_name(p)), f)
-        got = sha256_file(f)
-        if got != p["sha256"]:
-            os.unlink(f)
-            die("%s: sha256 %s != lock %s (cache entry removed)" % (apk_name(p), got, p["sha256"]))
+            if sha256_file(f) != p["sha256"]:
+                die("%s: sha256 in the cache differs from the lock %s; run fetch" % (apk_name(p), p["sha256"]))
+        else:
+            fetch_pinned(arch, p)
         c, scripts = control_info(f)
         if c != p["C"] or scripts != p["scripts"]:
             die("%s: control data differs from the lock" % apk_name(p))
@@ -626,11 +715,7 @@ def cmd_mirror(arch):
     for name, p in sorted(pkgs.items()):
         if p["repo"] != "leandros":
             continue
-        f = apk_path(arch, p)
-        if not os.path.exists(f):
-            download("%s/%s" % (repo_url("leandros", arch), apk_name(p)), f)
-        if sha256_file(f) != p["sha256"]:
-            die("%s: sha256 differs from the lock" % apk_name(p))
+        f = fetch_pinned(arch, p)
         shutil.copyfile(f, os.path.join(d, apk_name(p)))
         n += 1
     print("%s: leandros index + %d package(s) mirrored to %s" % (arch, n, d))

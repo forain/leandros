@@ -76,25 +76,16 @@ def read_devlock(arch):
 def trees(arch):
     """[(pkg, extracted dir)] : the -dev packages and the locked runtime packages they pair with."""
     lock, dev = read_devlock(arch)
-    idx = lk.load_index(arch, True)
-    if any(n not in idx for n in dev):   # a cached index older than the devlock (new package published since)
-        idx = lk.load_index(arch, False)
     want = {}
     for n, p in dev.items():
-        f = lk.apk_path(arch, p)
-        if not os.path.exists(f):
-            lk.download("%s/%s" % (lk.repo_url(p["repo"], arch), lk.apk_name(p)), f)
-        if lk.sha256_file(f) != p["sha256"]:
-            sys.exit("alpine-dev: %s sha256 differs from %s" % (lk.apk_name(p), devlock_path(arch)))
+        f = lk.fetch_pinned(arch, p, arch + ".devlock")
         want[n] = p
-        for b in bases(idx[n]):
+        for b in bases({"deps": lk.pkginfo(f).get("depend", [])}):   # the pinned package's own metadata, not today's index
             if b in lock:
                 want[b] = lock[b]
     for n, p in lock.items():  # fetch the runtime halves the same way the image does
         if n in want:
-            f = lk.apk_path(arch, p)
-            if not os.path.exists(f):
-                lk.download("%s/%s" % (lk.repo_url(p["repo"], arch), lk.apk_name(p)), f)
+            lk.fetch_pinned(arch, p)
     return [(n, lk.extract_one(arch, want[n])) for n in sorted(want)]
 
 
