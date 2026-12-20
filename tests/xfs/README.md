@@ -468,3 +468,14 @@ value block must carry LSN -1 in its header (Linux's write verifier refuses 0 at
   leave the inode, the attributes and the free space as they were, also after a leaf or a first value was allocated), `repl`
   (replace-heavy: a crash shows the old or the new value). `cargo test --test attr` also has `no_space_undoes_everything`
   (free space counted on the AG headers around every NoSpace) and `hash_collisions_and_fork_minimum`.
+- `xfsspace-test.sh` (lane xfsw4, block reservation): `cargo test --test space` (`XFS_SPACE_IMG`, an `xg` image) is the full-disk
+  matrix: 20 namespace, attribute and data operations (create, mkdir, link, unlink, rmdir, rename four ways, inactivate, attribute
+  set/remove, map, convert, punch, truncate) at every free-block count from 0 to the reservation + 2 (`resv.rs`), on a contiguous
+  free run, on isolated free blocks and with the objects' AG full, with `d1` at each of its growth steps and every inode chunk full.
+  Each case: success, or NoSpace with the filesystem usable and every AG counter, directory and inode unchanged; never a shutdown;
+  the blocks used are within the reservation; the superblock's lazy counter equals the AG sums. Negative control:
+  `WR_BREAK_NORESV` (reservation off) shuts down in the data cases. Then `examples/xfsspace fill` fills a copy of the image until
+  the reservation refuses and keeps working on the full disk; Linux mounts it (find, xattrs, `xfs_repair -n`, AG counters equal
+  `xfs_db`, Linux can free and write on it), and on a fresh read-write mount Linux holds back more than our per-AG floors
+  (read-only mounts take no AG reservations, so statfs there says nothing). Linux also holds back its own reserved pool
+  (5 % of the filesystem, at most 8192 blocks); ours is 1024 (`resv::pool_blocks`).
