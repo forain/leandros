@@ -923,8 +923,10 @@ fn case_after(base_free: i64) -> u32 {
     }
     drop_clean_cache(); // clean file pages are not a leak
     let k = kmem();
-    // within 2 % of RAM (+16 MiB) of where we started: nothing leaked
-    let slack = k.total / 50 + 4096;
+    // Within 2 % of RAM (+32 MiB) of where we started: nothing leaked. The first sweep of a boot keeps ~33 MiB for good
+    // (kernel tables and caches grown by ~4000 processes; a second sweep keeps < 1 MiB), which sat right at +16 MiB and
+    // failed at random. A leak of 4 pages per forked process is still caught.
+    let slack = k.total / 50 + 8192;
     let lost = base_free - k.free;
     if lost > slack { bad.push(format!("leaked {} KiB (slack {} KiB)", lost * 4, slack * 4)); }
     let m = format!("free_pages {} -> {} Cached={}kB oom_kills={:?} {}", base_free, k.free, meminfo("Cached:"), k.ctr.get("oom_kills"), bad.join("; "));
