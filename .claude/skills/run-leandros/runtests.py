@@ -931,7 +931,7 @@ SUITES = {
     "pidwrap": ["/bin/pidwraptest"],
     # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
     "oomtest": ["/bin/oomtest"],
-    "oomfloor": ["/bin/oomtest tmpfs_floor_a", "/bin/oomtest tmpfs_floor_b"],  # lane bufwait: one case, fast
+    "oomfloor": ["/bin/oomtest tmpfs_floor_a", "/bin/oomtest tmpfs_floor_b", "/bin/oomtest tmpfs_wait"],  # lane bufwait: fast
     "wrbench": ["/bin/oomtest wrbench"],  # lane bufwait perf gate: buffered write MB/s (tmpfs, f2fs), no pressure
     "oomfail": ["/bin/oomtest failinj"],  # mm fault injection (mm.failinj=1, set below)
     "portalshot": ["host:portalshottest.py"],
