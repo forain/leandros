@@ -26,6 +26,44 @@ extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
     fn _exit(status: i32) -> !;
     fn __errno_location() -> *mut i32;
+    fn pipe(fds: *mut i32) -> i32;
+    fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
+    fn open(path: *const u8, flags: i32, ...) -> i32;
+    fn close(fd: i32) -> i32;
+    fn siginterrupt(sig: i32, flag: i32) -> i32;
+}
+
+const WNOHANG: i32 = 1;
+const BIG_LEN: usize = 4 << 20;
+static mut BIG: [u8; BIG_LEN] = [0; BIG_LEN]; // bss; the holder fills it
+
+/// Failure notes, printed once the holder is gone: a write now would queue
+/// behind it.
+static mut NOTES: [u8; 512] = [0; 512];
+static mut NOTES_LEN: usize = 0;
+unsafe fn msg(s: &[u8]) {
+    let n = s.len().min(512 - NOTES_LEN);
+    NOTES[NOTES_LEN..NOTES_LEN + n].copy_from_slice(&s[..n]);
+    NOTES_LEN += n;
+}
+
+/// State letter of /proc/<pid>/stat (the field after the `(comm)`), 0 if unreadable.
+unsafe fn proc_state(pid: i32) -> u8 {
+    let mut path = [0u8; 40];
+    path[..6].copy_from_slice(b"/proc/");
+    let mut n = 6 + fmt_u(&mut path[6..], pid as u64);
+    path[n..n + 6].copy_from_slice(b"/stat\0");
+    n += 6;
+    let _ = n;
+    let fd = open(path.as_ptr(), 0);
+    if fd < 0 { return 0; }
+    let mut b = [0u8; 256];
+    let r = read(fd, b.as_mut_ptr(), b.len());
+    close(fd);
+    if r <= 0 { return 0; }
+    let mut i = r as usize;
+    while i > 0 { i -= 1; if b[i] == b')' { break; } }
+    if i + 2 < r as usize { b[i + 2] } else { 0 }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -139,28 +177,82 @@ unsafe fn atomic_mode() -> i32 {
         waitpid(pid, &mut st, 0);
         if st != 0 { bad += 1; }
     }
-    // Signal while blocked behind a long write.
-    signal(10, on_usr1 as usize); // SIGUSR1, no SA_RESTART
+    // A writer blocked behind a long write must be interruptible. Proved, not
+    // timed: the waiter tells us over a pipe that it is about to write(2), and
+    // we then wait until /proc/<waiter>/stat shows it asleep (S) while the
+    // holder is still alive: with nothing else for it to sleep on, that is the
+    // write lock.
+    signal(10, on_usr1 as usize);
+    siginterrupt(10, 1); // musl's signal() is SA_RESTART: undo it
+    let mut pf = [0i32; 2];
+    pipe(pf.as_mut_ptr());
     let holder = fork();
     if holder == 0 {
-        let big = [b'z'; 4096 * 16];
-        for _ in 0..8 { sc3(nr::WRITE, 1, big.as_ptr() as usize, big.len()); }
+        // One 4 MiB write: the lock is held for its whole duration.
+        let big = core::ptr::addr_of_mut!(BIG) as *mut u8;
+        for i in 0..BIG_LEN { *big.add(i) = if i % 64 == 63 { b'\n' } else { b'z' }; }
+        for _ in 0..16 { sc3(nr::WRITE, 1, big as usize, BIG_LEN); }
         _exit(0);
     }
+    sleep_ms(50); // let the holder start its first big write
     let waiter = fork();
     if waiter == 0 {
-        sleep_ms(20);
         let line = [b'w'; 256];
+        sc3(nr::WRITE, pf[1] as usize, b"x".as_ptr() as usize, 1);
         let r = sc3(nr::WRITE, 1, line.as_ptr() as usize, line.len());
-        _exit(if r == 256 || r == -4 || (r > 0 && r < 256) { 0 } else { 1 });
+        // EINTR: interrupted before writing anything. Never a hang.
+        _exit(if r == -4 { 0 } else if r == 256 { 2 } else { 1 });
     }
-    sleep_ms(40);
-    kill(waiter, 10);
+    let mut c = [0u8; 1];
+    read(pf[0], c.as_mut_ptr(), 1);
+    let mut blocked = false;
     let mut st = 0i32;
-    waitpid(waiter, &mut st, 0);
-    if st != 0 { bad += 1; }
+    for _ in 0..2000 {
+        if waitpid(holder, &mut st, WNOHANG) != 0 { break; } // holder finished: no proof
+        if proc_state(waiter) == b'S' { blocked = true; break; }
+        sleep_ms(2);
+    }
+    if !blocked { bad += 1; msg(b"\nCONATOM waiter never observed blocked\n"); }
+    kill(waiter, 10);
+    let mut wst = 0i32;
+    // Reap with a bound: a waiter that does not return is a lost wakeup.
+    let mut got = 0;
+    for _ in 0..2500 {
+        got = waitpid(waiter, &mut wst, WNOHANG);
+        if got != 0 { break; }
+        sleep_ms(2);
+    }
+    if got != waiter {
+        bad += 1; msg(b"\nCONATOM waiter not interrupted\n");
+        kill(waiter, 9); waitpid(waiter, &mut wst, 0);
+    } else if blocked {
+        // 0 = EINTR with nothing written; 2 = it wrote (was not blocked); 1 = other errno.
+        if wst != 0 { bad += 1; msg(b"\nCONATOM waiter returned wrong result\n"); }
+        // Still behind the holder when it was interrupted?
+        if waitpid(holder, &mut st, WNOHANG) != 0 { bad += 1; msg(b"\nCONATOM holder gone before the signal\n"); }
+    }
+    // Kill the holder mid-write: its lock must be released, not leaked.
+    kill(holder, 9);
     waitpid(holder, &mut st, 0);
+    let after = fork();
+    if after == 0 {
+        let l = b"CONATOM after-kill write\n";
+        let r = sc3(nr::WRITE, 1, l.as_ptr() as usize, l.len());
+        _exit(if r == l.len() as isize { 0 } else { 1 });
+    }
+    let mut ast = 1i32;
+    let mut done = 0;
+    for _ in 0..2500 {
+        done = waitpid(after, &mut ast, WNOHANG);
+        if done != 0 { break; }
+        sleep_ms(2);
+    }
+    if done != after || ast != 0 {
+        bad += 1; msg(b"\nCONATOM write after killed holder hung\n");
+        if done != after { kill(after, 9); waitpid(after, &mut ast, 0); }
+    }
     let _ = __errno_location;
+    put_all(&NOTES[..NOTES_LEN]);
     let mut o = [0u8; 64];
     let mut n = 0;
     o[..18].copy_from_slice(b"\nCONATOM-DONE bad=");
