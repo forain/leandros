@@ -707,6 +707,14 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
 // served from the pool or waits; if memory is short and nothing can be killed the kernel panics ("nofail pool empty").
 // Does not cover: hard-IRQ context and other tasks (the scope belongs to the task); a context that may not sleep gets
 // the pool and, when the pool is empty, null as before; requests above 32 KiB are unchanged (one retry, then null).
+//
+// Use (lane D): the pool must hold what one hold of the lock takes. `scope(pool, min)` returns `Err(PoolLow)` below `min`
+// pages: leave the lock, `Pool::refill()`, enter again. `Scope::taken_pages()` measures a hold; `min` is the largest
+// value seen. A scope also holds back a kill of the task's group until it ends.
+// What can still wait without end: a request of 2..=8 pages (order 1..=3) when the pool has no chunk of that order and
+// memory is free but no such block is (fragmentation; counted in `FRAG_WAITS`, logged as "no free block of order").
+// Requests of up to one page do not wait for a block: the pool refill falls back to single pages (`FRAG_REFILLS`) and
+// the size-class caches take order 0. A real shortage with nothing to kill is a panic ("nofail pool empty").
 pub mod nofail {
     use super::*;
 
