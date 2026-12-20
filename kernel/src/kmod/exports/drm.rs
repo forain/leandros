@@ -106,6 +106,10 @@ pub extern "C" fn kapi_kms_set_panel_edid(edid: *const u8, len: usize, timing: *
     drivers::gpu_kms::set_panel_edid(e, t);
 }
 
+/// True when some VT has a DRM master (the i915 unplug path sweeps dead pipes only without one).
+#[no_mangle]
+pub extern "C" fn kapi_drm_any_master() -> bool { drivers::drm_device_interface::any_master() }
+
 /// HPD uevent for DRM card `minor`.
 #[no_mangle]
 pub extern "C" fn kapi_drm_hotplug(minor: u8) { evdev_server::hp_drm_change(minor) }

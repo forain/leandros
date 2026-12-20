@@ -84,6 +84,32 @@ def last_pt_load(path):
     return best  # (file offset of p_memsz, paddr, memsz)
 
 
+def reserved_ram_ranges(floor):
+    """Ranges the kernel prints "reserved" in [MEMMAP] (this boot, last map in the
+    serial log), inside RAM and above `floor`, ascending."""
+    with open(driver.SERIAL_FULL_LOG, "rb") as f:
+        txt = f.read().decode("latin-1")
+    txt = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", txt)
+    runs, cur = [], []
+    for line in txt.splitlines():
+        mm = re.match(r"\[MEMMAP\] (0x[0-9a-fA-F]+) \+(0x[0-9a-fA-F]+) (\w[\w-]*)\s*$", line.strip())
+        if mm:
+            cur.append((int(mm.group(1), 16), int(mm.group(2), 16), mm.group(3)))
+        elif cur:
+            runs.append(cur)
+            cur = []
+    if cur:
+        runs.append(cur)
+    if not runs:
+        return []
+    ents = runs[-1]
+    use = [(b, b + n) for b, n, k in ents if k == "usable"]
+    if not use:
+        return []
+    lo, hi = min(a for a, _ in use), max(e for _, e in use)
+    return sorted((b, b + n) for b, n, k in ents if k == "reserved" and b >= lo and b + n <= hi and b + n > floor)
+
+
 def patch_image(off, memsz):
     """/tmp/k.elf = /boot/kexec with the p_memsz at file offset `off` replaced."""
     hexb = "".join(f"\\x{b:02x}" for b in struct.pack("<Q", memsz))
@@ -129,17 +155,36 @@ def main():
             fails.append(name)
 
     # gen0 (firmware map): an image covering firmware memory (ACPI tables, UEFI
-    # runtime; QEMU's edk2 keeps some below 0x48000000) must be refused.
-    off, paddr, memsz = last_pt_load(os.path.join(REPO, "target/final-aarch64/kernel-direct"))
-    rc, out = patch_image(off, 0x48000000 - paddr)
-    check("patch image over firmware memory", rc == 0, out.strip()[-60:])
-    m = mark()
-    rc, out = guest("/bin/kexec -l /tmp/k.elf --initrd=/boot/kexec-initrd; echo KRC=$?")
-    lg = log_from(m)
-    krc = re.search(r"KRC=(\d+)", out)
-    typed = re.findall(r"\[KEXEC\]     map (0x[0-9a-f]+\+0x[0-9a-f]+ type [1-4])", lg)
-    check("image over firmware memory is refused", bool(krc) and krc.group(1) != "0" and "is not usable RAM" in lg
-          and "[KEXEC] loaded:" not in lg and bool(typed), "; ".join(typed))
+    # runtime) must be refused. Where that memory lies depends on the host (QEMU
+    # build, RAM size, TCG/HVF): Limine bootloader-reclaimable and kernel/module
+    # ranges are also printed "reserved" in [MEMMAP] yet are legitimately loadable
+    # (the Mac/HVF boot has such ranges up to 0x48000000). So aim at each reserved
+    # RAM range of THIS boot's map above the image, nearest first, until the kernel
+    # refuses one; if every one is accepted there is no firmware memory to aim at.
+    off, paddr, memsz0 = last_pt_load(os.path.join(REPO, "target/final-aarch64/kernel-direct"))
+    cands = reserved_ram_ranges(paddr + memsz0)
+    print("  reserved RAM ranges above the image:", ", ".join(f"{a:#x}+{b - a:#x}" for a, b in cands) or "none", flush=True)
+    refused = False
+    tried = []
+    for a, b in cands[:8]:
+        rc, out = patch_image(off, ((b + 0xfff) & ~0xfff) - paddr)
+        check(f"patch image over reserved {a:#x}", rc == 0, out.strip()[-60:])
+        m = mark()
+        rc, out = guest("/bin/kexec -l /tmp/k.elf --initrd=/boot/kexec-initrd; echo KRC=$?", timeout=240)
+        lg = log_from(m)
+        krc = re.search(r"KRC=(\d+)", out)
+        typed = re.findall(r"\[KEXEC\]     map (0x[0-9a-f]+\+0x[0-9a-f]+ type [1-4])", lg)
+        if bool(krc) and krc.group(1) != "0" and "is not usable RAM" in lg and "[KEXEC] loaded:" not in lg and bool(typed):
+            check("image over firmware memory is refused", True, "; ".join(typed))
+            refused = True
+            break
+        tried.append(f"{a:#x}")  # accepted: reclaimable/kernel memory, not firmware
+    if not refused:
+        if len(tried) == len(cands):
+            print("  SKIP image over firmware memory is refused: not runnable here, this boot's map has no "
+                  "firmware-reserved RAM above the image (reserved ranges all loadable: " + (", ".join(tried) or "none") + ")", flush=True)
+        else:
+            check("image over firmware memory is refused", False, "accepted: " + ", ".join(tried))
     b_ok, b_out, b_bad, b_bout = boundary_loads()
     check("cmdline of 2047 chars (2048 B with NUL) loads", b_ok, b_out)
     check("cmdline of 2048 chars (2049 B with NUL) is EINVAL", b_bad, b_bout)

@@ -335,6 +335,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         usb::uvc::register_fake();
     }
     usb::class::set_autoload(crate::kmod::autoload::usb_hook);
+    #[cfg(feature = "drv-usb-devio")]
+    crate::usbfs_builtin::init(); // before enumeration: the class registry decides which devices get configured
     usb::set_change_hook(|| vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::USB));
     sysfs_server::usb::set_source(|| usb::devices().into_iter().map(|d| sysfs_server::usb::Dev {
         bus: d.bus, port: d.port, route: d.route, address: d.address, vendor: d.vendor, product: d.product,

@@ -11633,8 +11633,13 @@ pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("xfs") { Some(t) => t, None => return -19 };
     // The mount's port belongs to the kernel (pid 0), not to the caller: a port dies with its
     // owner, and the caller is usually a short-lived `mount` process.
-    match crate::fstype::serve_mount(&ty, Some(dev_idx), mount_point, true, true,
-                                     |_port| xfs_server::get_tree(dev_idx, read_only, knobs)) {
+    // `xfs.rw=1` and a volume that passes the read-write gate: the file system owns the write fence (raised before it read
+    // the volume) and the mount is not read-only. Everything else is the read-only mount of before.
+    match crate::fstype::serve_mount_ex(&ty, Some(dev_idx), mount_point, true, true, |_port| {
+        xfs_server::get_tree_ex(dev_idx, read_only, knobs).map(|m| crate::fstype::ServeBuilt {
+            fs: m.fs, ro: Some(m.ro), fence: Some(!m.owns_fence),
+        })
+    }) {
         Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); 0 }
         Err(e) => e as isize,
     }
