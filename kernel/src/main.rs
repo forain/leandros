@@ -1789,6 +1789,8 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     if cmdline_knob("mm.prefarr").map_or(true, |v| v != "0") {
         mm::pageref::enable_array(unsafe { (*core::ptr::addr_of!(BOOT_INFO)).memory_regions() });
     }
+    // `mm.failinj=2` (test only): every fallible allocation of the background page-cache task fails.
+    if cmdline_knob("mm.failinj").map_or(false, |v| v == "2") { mm::failinj::set_bg_all(true); }
     // `mm.forkskip=0` (default 1): fork copies every resident page of read-only private file/VMO mappings too.
     mm::cow::set_forkskip(cmdline_knob("mm.forkskip").map_or(true, |v| v != "0"));
     // `mm.failinj=1` (test only, default off): /proc/sys/vm/failnth fails the Nth mm allocation (mm/src/failinj.rs).

@@ -18,6 +18,18 @@ pub const SPLIT: usize = 3;
 pub const BOUNCE: usize = 4;
 pub const NSITES: usize = 5;
 
+/// `mm.failinj=2` at boot (test only): every fallible allocation of the background page-cache task
+/// ([`bg_enter`]..[`bg_leave`]) fails, so the task must make progress with no memory at all.
+static BG_ALL: AtomicBool = AtomicBool::new(false);
+static BG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BG_ROOT: AtomicUsize = AtomicUsize::new(0);
+pub fn set_bg_all(on: bool) { BG_ALL.store(on, Relaxed); }
+pub fn bg_enter() { if BG_ALL.load(Relaxed) { BG_ROOT.store(crate::paging::get_current_root(), Relaxed); BG_ACTIVE.store(true, Relaxed); } }
+pub fn bg_leave() { BG_ACTIVE.store(false, Relaxed); }
+/// Should this background-task allocation fail now?
+#[inline(always)]
+pub fn bg_fail() -> bool { BG_ALL.load(Relaxed) && BG_ACTIVE.load(Relaxed) && crate::paging::get_current_root() == BG_ROOT.load(Relaxed) }
+
 /// `mm.failinj=1` at boot: the control file exists.
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
 static ARMED: AtomicBool = AtomicBool::new(false);

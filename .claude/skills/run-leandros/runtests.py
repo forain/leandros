@@ -956,6 +956,8 @@ SUITES = {
     "nvmemsix": ["host:nvmemsixtest.py"],
     "zen4boot": ["host:zen4boottest.py"],
     "pagecache-crash": ["host:pagecache-crashtest.py"],
+    "pcachetest": ["/bin/pcachetest"],
+    "pcachebgfail": ["/bin/pcachetest quicknobg"],  # mm.failinj=2 (set below): the page-cache flusher gets no memory, data must survive
     "powerctl": ["host:powerctltest.py"],
     "reboot": ["host:reboottest.py"],
     # lane piwdt: /dev/watchdog uapi + softdog reset (own boot) + host logic (sched/wdtcore-tests).
@@ -2006,6 +2008,8 @@ def main(argv):
         cmdline = "pidns.zaptest=1"
     if "vrr" in suites and cmdline is None:
         cmdline = "drm.vrrsim=1"
+    if "pcachebgfail" in suites and cmdline is None:
+        cmdline = "mm.failinj=2"
     if "drmfmts" in suites and cmdline is None:
         cmdline = "drm.testfmts=1"
     if "sysfs" in suites and "sysfs.test" not in (cmdline or ""):

@@ -3359,28 +3359,42 @@ fn pcache_thread() -> ! {
     loop {
         nap(100_000_000);
         tick += 1;
-        // The cache's spin locks must never be held across a preemption
-        // (an IRQ-masked acquirer elsewhere could then spin forever): run
-        // the work with interrupts masked, as syscalls do.
-        let f = sched::ksync::irq_save();
+        // Spin locks must never be held across a preemption (an IRQ-masked acquirer elsewhere could then
+        // spin forever; commit 14b8a8e9a added an irq_save for it). A kernel thread already runs with
+        // IRQs masked (kthread.rs), so that irq_save only bumped the atomic-section depth: preemption off
+        // says the same without it, and `masked_poll_point` opens interrupt windows between the units of
+        // work (reclaim, each mount's write-back, the sweeps) so ticks and device IRQs are served.
+        // Nothing below may allocate without a fallible path: in an atomic section an allocation cannot
+        // wait for memory, and this task runs exactly when memory is short.
+        sched::preempt_disable();
+        mm::failinj::bg_enter();
         mm::pagecache::maybe_reclaim();
+        sched::kthread::masked_poll_point();
         if tick % 10 == 0 {
             mm::pagecache::purge();
             // Linux's flusher: the filemap writeback of every mount. Pages a shared mapping holds never become
             // unmapped in a long-lived process: write them back too (write-protected first), every 10 s.
             bg_flush_all(tick % 100 == 0, 4096);
+            sched::kthread::masked_poll_point();
             reap_orphans();
         }
         if tick % 300 == 0 { pc_sweep_orphans(); sweep_maps_all(); }
-        sched::ksync::irq_restore(f);
+        mm::failinj::bg_leave();
+        sched::preempt_enable();
     }
 }
 
 /// Background writeback of every mounted volume through fscore (errors land in the mapping/superblock errseqs).
 fn bg_flush_all(mapped: bool, max: usize) {
     if mm::pagecache::dirty_pages() == 0 { return; }
-    let ports: alloc::vec::Vec<u32> = lock_mounts().iter().flatten().map(|m| m.port).collect();
-    for p in ports { fsimpl::flush_bg(p, mapped, max); }
+    // Fixed array, no allocation (preemption is off here).
+    let mut ports = [0u32; MAX_MOUNTS];
+    let mut n = 0usize;
+    for m in lock_mounts().iter().flatten() { ports[n] = m.port; n += 1; }
+    for &p in &ports[..n] {
+        sched::kthread::masked_poll_point();
+        fsimpl::flush_bg(p, mapped, max);
+    }
 }
 
 fn start_pcache_thread() {
@@ -3405,24 +3419,33 @@ fn pc_sweep_orphans() {
 
 /// Forget the idle filemap error sequences of every mount (lane f2fsmap).
 fn sweep_maps_all() {
-    let ports: alloc::vec::Vec<u32> = lock_mounts().iter().flatten().map(|m| m.port).collect();
-    for p in ports { fsimpl::sweep_maps(p); }
+    let mut ports = [0u32; MAX_MOUNTS];
+    let mut n = 0usize;
+    for m in lock_mounts().iter().flatten() { ports[n] = m.port; n += 1; }
+    for &p in &ports[..n] { fsimpl::sweep_maps(p); }
 }
 
 /// Reclaim orphans whose last holder was a mapping (lane f2fsfu): a munmap
 /// after the last close reaches no f2fs request, so nothing else frees them.
 fn reap_orphans() {
-    let ports: alloc::vec::Vec<u32> = {
-        let mounts = lock_mounts();
-        mounts.iter().flatten().filter(|m| !m.orphans.is_empty() && !m.read_only).map(|m| m.port).collect()
-    };
-    for port in ports {
+    let mut ports = [0u32; MAX_MOUNTS];
+    let mut np = 0usize;
+    for m in lock_mounts().iter().flatten() {
+        if !m.orphans.is_empty() && !m.read_only { ports[np] = m.port; np += 1; }
+    }
+    for &port in &ports[..np] {
         // with_mount may run the closure again after an undo: it only reads
         // the list here, and drops the reclaimed ids in a second, I/O-free call.
         let done = with_mount(port, |ms| {
             if ms.cache.poisoned() { return alloc::vec::Vec::new(); }
-            let list = ms.orphans.clone();
-            list.into_iter().filter(|&ino| reclaim_orphan(ms, ino, false)).collect::<alloc::vec::Vec<u32>>()
+            // Fallible copies (preemption is off in the background task): no memory = try again next round.
+            let mut list: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+            if list.try_reserve(ms.orphans.len()).is_err() { return alloc::vec::Vec::new(); }
+            list.extend(ms.orphans.iter().copied());
+            let mut done: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+            if done.try_reserve(list.len()).is_err() { return done; }
+            for ino in list { if reclaim_orphan(ms, ino, false) { done.push(ino); } }
+            done
         }).unwrap_or_default();
         if !done.is_empty() {
             with_mount(port, |ms| { ms.orphans.retain(|i| !done.contains(i)); orphan_rebuild(ms); });

@@ -623,6 +623,12 @@ pub fn invalidate_range(fm: &Fm, ino: Ino, off: u64, len: u64) {
 
 // ── writeback ───────────────────────────────────────────────────────────────────────────────
 
+/// Test injection (`mm.failinj=2`): the background flusher's fallible allocations fail.
+#[cfg(feature = "kstore")]
+fn mm_bg_fail() -> bool { mm::failinj::bg_fail() }
+#[cfg(not(feature = "kstore"))]
+fn mm_bg_fail() -> bool { false }
+
 /// Write back dirty pages of the files with keys in `lo..=hi` (at most about `max`; `mapped`: also
 /// pages a shared mapping holds). Returns (pages written, pages failed). Never holds a cache lock
 /// across a filesystem call.
@@ -631,8 +637,13 @@ pub fn writeback(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> (usize,
     let st = fm.store;
     let (mut written, mut failed) = (0usize, 0usize);
     let mut batch: Vec<WbPage> = Vec::new();
+    // The background flusher runs with preemption off and must survive an empty heap: no memory for the
+    // batch = nothing written back this round (the pages stay dirty; the next round retries).
+    if mm_bg_fail() || batch.try_reserve(WB_BATCH.min(max)).is_err() { return (0, 0); }
     let mut progress_guard = 0u32;
+    let mut oom = false;
     while written + failed < max {
+        if oom { break; }
         batch.clear();
         st.take_dirty(lo, hi, mapped, WB_BATCH.min(max), &mut batch);
         if batch.is_empty() { break; }
@@ -648,6 +659,13 @@ pub fn writeback(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> (usize,
             let size = st.file_size(key).unwrap_or(0);
             let mut pages: Vec<DirtyPage> = Vec::new();
             let mut live: Vec<usize> = Vec::new();
+            // No memory for the run: put its pages back as they were (still dirty, retried later).
+            if mm_bg_fail() || pages.try_reserve(j - i).is_err() || live.try_reserve(j - i).is_err() {
+                for d in &batch[i..j] { st.writeback_done(d, false); }
+                i = j;
+                oom = true;
+                continue;
+            }
             for (k, d) in batch[i..j].iter().enumerate() {
                 let start = d.pgoff * PAGE;
                 if start >= size || !st.still_dirty(d.key, d.pgoff, d.phys) { continue; }

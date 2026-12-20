@@ -931,11 +931,13 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         if arg == b"verify" { return verify_durable(); }
         if arg == b"mmapsync" { return mmap_helper(argc, argv, false); }
         if arg == b"mmaphold" { return mmap_helper(argc, argv, true); }
-        if arg == b"quick" {
+        if arg == b"quick" || arg == b"quicknobg" {
+            let nobg = arg == b"quicknobg"; // the injection suite (mm.failinj=2) stops the flusher on purpose
             let mut f = 0;
             for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
                       t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
                       t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces] {
+                if nobg && t as usize == t_bg_writeback_mapped as usize { continue; }
                 if !t() { f += 1; }
             }
             say(b"--- pcachetest done ---\n");
