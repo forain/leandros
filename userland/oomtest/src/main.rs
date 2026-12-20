@@ -884,6 +884,8 @@ fn case_kslow() -> u32 {
             let mut b = 0u8;
             unsafe { close(hp[1]); read(hp[0], &mut b, 1); close(hp[0]); }
         }
+        // With page cache around, the background reclaimer may bring the memory back before anyone has to die.
+        if want_kill && std::fs::write("/proc/sys/vm/drop_caches", "3\n").is_err() { println!("kslow {name}: drop_caches failed"); }
         let a = kmem();
         let t = Instant::now();
         let e = cmd(c);
