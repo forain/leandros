@@ -171,7 +171,7 @@ def main():
         check("gen4 load", rc == 0, out.strip()[-80:])
         check("gen4 -> gen5 (straggler CPU)", kexec_exec("kexec.gen=5") == 0)
         rc, out = guest("grep -c '^processor' /proc/cpuinfo")
-        check("gen5 has 4 CPUs online", out.split()[-1:] == ["4"], out.strip()[-40:])
+        check("gen5 has 4 CPUs online", re.findall(r"\d+", out)[-1:] == ["4"], out.strip()[-40:])
     # lane pikexec3: gen5 kexecs with a CPU looping msleep(1) under a spin::Mutex
     # (the brcmf radio loop); it must still park. gen6 must have 4 CPUs.
     if krc and krc.group(1) == "0":
@@ -179,7 +179,7 @@ def main():
         check("gen5 load (sleep straggler)", rc == 0, out.strip()[-80:])
         check("gen5 -> gen6 (msleep straggler)", kexec_exec("kexec.gen=6") == 0)
         rc, out = guest("grep -c '^processor' /proc/cpuinfo")
-        check("gen6 has 4 CPUs online", out.split()[-1:] == ["4"], out.strip()[-40:])
+        check("gen6 has 4 CPUs online", re.findall(r"\d+", out)[-1:] == ["4"], out.strip()[-40:])
         check("sleep straggler path exercised", "looping msleep(1) holding a spin::Mutex" in log_from(0))
     # lane pikexec5: gen6 kexecs with CPU 3 spinning (IRQs masked) on a spin::Mutex
     # that another CPU holds and parked with. It must park via spin's relax hook.
@@ -188,7 +188,7 @@ def main():
         check("gen6 load (lock straggler)", rc == 0, out.strip()[-80:])
         check("gen6 -> gen7 (spin lock straggler)", kexec_exec("kexec.gen=7") == 0)
         rc, out = guest("grep -c '^processor' /proc/cpuinfo")
-        check("gen7 has 4 CPUs online", out.split()[-1:] == ["4"], out.strip()[-40:])
+        check("gen7 has 4 CPUs online", re.findall(r"\d+", out)[-1:] == ["4"], out.strip()[-40:])
         check("lock straggler path exercised", "spinning on a spin::Mutex held by a parked CPU" in log_from(0))
         # lane pikexec7: gen7 kexecs with CPU 3 spinning (IRQs masked) on a run-queue
         # lock another CPU holds forever; it must park via tlb_service_pending().
@@ -196,7 +196,7 @@ def main():
         check("gen7 load (rq straggler)", rc == 0, out.strip()[-80:])
         check("gen7 -> gen8 (rq lock straggler)", kexec_exec("kexec.gen=8") == 0)
         rc, out = guest("grep -c '^processor' /proc/cpuinfo")
-        check("gen8 has 4 CPUs online", out.split()[-1:] == ["4"], out.strip()[-40:])
+        check("gen8 has 4 CPUs online", re.findall(r"\d+", out)[-1:] == ["4"], out.strip()[-40:])
         check("rq straggler path exercised", "spinning on a run-queue lock held by a parked CPU" in log_from(0))
         # lane pistragglerfix: gen8 kexecs with CPU 3 looping the brcmf-style busy pass
         # (spin::Mutex held, IRQs masked, only masked_poll_point() as a poll point).
@@ -204,7 +204,7 @@ def main():
         check("gen8 load (busy straggler)", rc == 0, out.strip()[-80:])
         check("gen8 -> gen9 (busy straggler)", kexec_exec("kexec.gen=9") == 0)
         rc, out = guest("grep -c '^processor' /proc/cpuinfo")
-        check("gen9 has 4 CPUs online", out.split()[-1:] == ["4"], out.strip()[-40:])
+        check("gen9 has 4 CPUs online", re.findall(r"\d+", out)[-1:] == ["4"], out.strip()[-40:])
         check("busy straggler path exercised", "looping a busy pass holding a spin::Mutex" in log_from(0))
     full = log_from(0)
     check("straggler path exercised", "straggler spinning in uart::getc" in full)
