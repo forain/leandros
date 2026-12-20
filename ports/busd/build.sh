@@ -99,22 +99,20 @@ for p in "$HERE"/*.patch; do
   echo "applying $(basename "$p")"
   patch -p1 --batch -d "$SRC.new/busd-$VERSION" < "$p" || { echo "busd: $(basename "$p") FAILED on a pristine tree" >&2; exit 1; }
 done
-rm -rf "$SRC"
-mv "$SRC.new/busd-$VERSION" "$SRC"
-rmdir "$SRC.new"
+NEW="$SRC.new/busd-$VERSION"
 # ports/ lives inside the repo, and the repo root is a cargo workspace that
 # does not list this tree as a member. Cargo refuses to build a package that
 # "believes it's in a workspace when it's not" rather than ignoring the outer
 # manifest, so the extracted crate is declared its own workspace root. (This
 # is invisible on a host where the crate is unpacked outside the repo, which
 # is why it only appeared when the build first ran on the Linux box.)
-printf '\n[workspace]\n' >> "$SRC/Cargo.toml"
+printf '\n[workspace]\n' >> "$NEW/Cargo.toml"
 
 # The repo-root .cargo/config.toml sets link-self-contained=no for musl targets
 # (clang/lld linker wrappers); config rustflags are concatenated, so without the explicit
 # =yes here rust-lld cannot find -lunwind/-lc (box build failure 2026-11-11).
-mkdir -p "$SRC/.cargo"
-cat > "$SRC/.cargo/config.toml" <<'CFG'
+mkdir -p "$NEW/.cargo"
+cat > "$NEW/.cargo/config.toml" <<'CFG'
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
 rustflags = ["-C", "relocation-model=static", "-C", "link-self-contained=yes"]
@@ -122,6 +120,23 @@ rustflags = ["-C", "relocation-model=static", "-C", "link-self-contained=yes"]
 linker = "rust-lld"
 rustflags = ["-C", "relocation-model=static", "-C", "link-self-contained=yes"]
 CFG
+
+# Swap the fresh tree in only when it differs from the one already there (file by file, content and mode). A
+# re-extracted tree has new file times, and cargo rebuilds a path crate whose file times changed: about 60 s of
+# busd compile on every run of an unchanged tree. A changed crate, patch or config differs here and is swapped in.
+# (Files only in $SRC, such as the Cargo.lock cargo writes there, do not count as a difference.)
+_busd_same() {
+  [ -d "$SRC" ] || return 1
+  [ -z "$(diff -rq "$NEW" "$SRC" 2>&1 | grep -v "^Only in $SRC")" ] || return 1
+  [ "$(cd "$NEW" && find . -type f -perm -u+x | LC_ALL=C sort)" = "$(cd "$SRC" && find . -type f -perm -u+x | LC_ALL=C sort)" ]
+}
+if _busd_same; then
+  echo "busd: sources unchanged"
+else
+  rm -rf "$SRC"
+  mv "$NEW" "$SRC"
+fi
+rm -rf "$SRC.new"
 
 # Cargo target dir shared by all worktrees (cargo locks it), not per checkout.
 BUSD_TARGET="${LEANDROS_PORTS_CACHE:-$( [ "$(uname -s)" = Darwin ] && echo "$HOME/Library/Caches" || echo "${XDG_CACHE_HOME:-$HOME/.cache}")/leandros-ports}/busd-target"
