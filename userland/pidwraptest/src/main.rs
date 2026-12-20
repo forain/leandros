@@ -136,7 +136,7 @@ fn case_wrap() -> u32 {
     for p in [member, smember, sess] { killreap(p); }
     reap(zombie);
     let _ = wr_max(&orig.to_string());
-    if bad_hi == 0 && bad_lo == 0 && reused == 0 && errs == 0 && wraps >= 3 {
+    if bad_hi == 0 && bad_lo == 0 && reused == 0 && errs == 0 && wraps >= 3 && [leader, sl, member, smember, zombie, sess].iter().all(|&p| p > 0) {
         pass("wrap", format!("3000 forks, {wraps} wraps, {} protected ids never reused", protected.len()))
     } else {
         fail("wrap", format!("wraps={wraps} pid>=max={bad_hi} pid<300={bad_lo} reused={reused} errs={errs} last={last_bad}"))
@@ -166,7 +166,7 @@ fn case_full() -> u32 {
     if again == 0 { unsafe { _exit(0); } }
     if again > 0 { reap(again); }
     let _ = wr_max(&orig.to_string());
-    if e == EAGAIN && in_range && distinct.len() == kids.len() && !kids.is_empty() && still < 0 && still_e == EAGAIN && again > 0 {
+    if e == EAGAIN && in_range && distinct.len() == kids.len() && kids.len() >= 80 && still < 0 && still_e == EAGAIN && again > 0 {
         pass("full", format!("{} children, then EAGAIN; recovered after reap", kids.len()))
     } else {
         fail("full", format!("errno={e} kids={} distinct={} in_range={in_range} still={still}/{still_e} again={again}", kids.len(), distinct.len()))
@@ -214,13 +214,15 @@ fn case_settid() -> u32 {
 fn main() {
     // Orphaned grandchildren (case wrap) must reparent to us, not init, so killreap() collects them and no pid,
     // pgid or sid stays held until init's 250 ms poll reaps them (case full).
-    unsafe { prctl(36 /* PR_SET_CHILD_SUBREAPER */, 1u64, 0u64, 0u64, 0u64); }
+    let sub = unsafe { prctl(36 /* PR_SET_CHILD_SUBREAPER */, 1u64, 0u64, 0u64, 0u64) };
     let which = std::env::args().nth(1);
     let cases: [(&str, fn() -> u32); 4] = [("sysctl", case_sysctl), ("wrap", case_wrap), ("full", case_full), ("settid", case_settid)];
-    let mut failures = 0;
+    let mut failures = if sub == 0 { 0 } else { fail("subreaper", format!("prctl errno {}", errno())) };
+    let mut ran = 0;
     for (n, f) in cases {
-        if which.as_deref().map_or(true, |w| w == n) { failures += f(); }
+        if which.as_deref().map_or(true, |w| w == n) { failures += f(); ran += 1; }
     }
+    if ran == 0 { failures += fail("args", "no such case".into()); }
     if failures == 0 { println!("PIDWRAPTEST: PASS"); } else { println!("PIDWRAPTEST: FAIL {failures}"); }
     std::process::exit(failures as i32);
 }

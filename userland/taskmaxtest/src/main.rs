@@ -288,7 +288,12 @@ fn inject_on() -> bool {
 /// Fault injection (cmdline `tasktab.failgrow=N`): grows fail mid-way, the
 /// rollback runs, fork/clone return EAGAIN, and the table grows again.
 fn case_tasktab_inject() -> u32 {
-    if !inject_on() { return pass("tasktabinj", "skipped (no tasktab.failgrow knob)".into()); }
+    if !inject_on() {
+        // Asked for by name (suite tasktabinj) it must really run; in the full list it is not applicable.
+        if std::env::args().nth(1).is_some() { return fail("tasktabinj", "no tasktab.failgrow= on the kernel command line".into()); }
+        println!("tasktabinj: SKIP (suite tasktabinj boots with tasktab.failgrow)");
+        return 0;
+    }
     const N: usize = 1500;
     let gate = Arc::new(std::sync::Mutex::new(false));
     let cv = Arc::new(std::sync::Condvar::new());
@@ -318,14 +323,15 @@ fn case_tasktab_inject() -> u32 {
 }
 
 fn case_tasktab() -> u32 {
-    if inject_on() { return pass("tasktab", "skipped (fault injection on)".into()); }
-    const N: usize = 1500;
-    let Some((cap0, g0, _)) = tasktab_stat() else { return fail("tasktab", "no tasktab line in /proc/lockstat".into()) };
+    if inject_on() { return fail("tasktab", "fault injection is on (run case tasktabinj)".into()); }
+    let Some((cap0, g0, f0)) = tasktab_stat() else { return fail("tasktab", "no tasktab line in /proc/lockstat".into()) };
+    // Always more threads than slots mapped now, so the table must grow whatever ran before in this boot.
+    let n_want = (cap0 as usize + 600).max(1500);
     let gate = Arc::new(std::sync::Mutex::new(false));
     let cv = Arc::new(std::sync::Condvar::new());
-    let mut hs = Vec::with_capacity(N);
+    let mut hs = Vec::with_capacity(n_want);
     let mut err = 0;
-    while hs.len() < N {
+    while hs.len() < n_want {
         let (g, c) = (gate.clone(), cv.clone());
         match thread::Builder::new().stack_size(64 * 1024).spawn(move || {
             let mut open = g.lock().unwrap();
@@ -347,8 +353,8 @@ fn case_tasktab() -> u32 {
     let bad_cold = fork_storm(4, 1500);
     let (cap3, g3, f3) = tasktab_stat().unwrap_or((0, 0, 0));
     let m = format!("threads={n} errno={err} joined={joined} cap {cap0}->{cap1}->{cap2}->{cap3} grows {g0}->{g1}->{g2}->{g3} fails {f1}/{f3} storm_bad={bad_hot}+{bad_cold}");
-    let grew_ok = n < N || (cap1 >= n as u64 && (cap0 as usize >= n || g1 > g0));
-    if n == N && joined == n && grew_ok && bad_hot == 0 && bad_cold == 0 && cap3 == cap2 && g3 == g2 && f3 == 0 {
+    let grew_ok = cap1 > cap0 && cap1 >= n as u64 && g1 > g0;
+    if n == n_want && joined == n && grew_ok && bad_hot == 0 && bad_cold == 0 && cap3 == cap2 && g3 == g2 && f3 == f0 {
         pass("tasktab", m)
     } else { fail("tasktab", m) }
 }
@@ -361,9 +367,11 @@ fn main() {
         ("tasktab", case_tasktab), ("tasktabinj", case_tasktab_inject),
     ];
     let mut fails = 0;
+    let mut ran = 0;
     for (n, f) in cases {
-        if want.as_deref().map_or(true, |w| w == n) { fails += f(); }
+        if want.as_deref().map_or(true, |w| w == n) { fails += f(); ran += 1; }
     }
+    if ran == 0 { fails += fail("args", "no such case".into()); }
     if fails == 0 { println!("TASKMAXTEST: PASS"); } else { println!("TASKMAXTEST: FAIL {fails}"); }
     std::process::exit(fails as i32);
 }

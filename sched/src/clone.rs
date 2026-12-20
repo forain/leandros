@@ -590,7 +590,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
 
         crate::prof::stamp(49);
         child.exit_signal = opts.exit_signal;
-        let mut rq = super::RUN_QUEUE.lock();
+        let mut rq = super::lock_rq_room(1);
         if opts.share_fs { join_fs_group(&mut rq, parent_pid, &mut child); }
         if let Some(p) = rq.find_pid(parent_pid) { child.seccomp.inherit_from(&p.seccomp); }
         if super::group_exiting_locked(&rq, parent_pid) {
@@ -967,7 +967,7 @@ pub fn clone_thread(
         // fork/vfork, anything for clone, 0 for none); a thread never does.
         child.mm_borrowed = flags & CLONE_THREAD == 0 && flags & CLONE_VM != 0;
         child.exit_signal = if flags & CLONE_THREAD == 0 { (flags & 0xff) as u8 } else { 0 };
-        let mut rq = super::RUN_QUEUE.lock();
+        let mut rq = super::lock_rq_room(1);
         if flags & CLONE_FS != 0 { join_fs_group(&mut rq, parent_pid, &mut child); }
         if let Some(p) = rq.find_pid(parent_pid) { child.seccomp.inherit_from(&p.seccomp); }
         if super::group_exiting_locked(&rq, parent_pid) {

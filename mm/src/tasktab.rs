@@ -121,6 +121,7 @@ pub fn ensure(n: usize) -> bool {
     loop {
         let cap = CAP.load(Acquire);
         if n <= cap { return true; }
+        if cap == 0 { return false; } // before `init`: no array is registered, nothing would be mapped
         let new = cap + CHUNK;
         if !map_range(cap, new) { GROW_FAILS.fetch_add(1, Relaxed); return false; }
         // Pages are in the page tables: order the PTE stores before the
@@ -168,8 +169,13 @@ fn map_range(old: usize, new: usize) -> bool {
                     unsafe { crate::paging::unmap_page(root, v); }
                     crate::paging::tlb_flush_local_page(v);
                 }
-                crate::paging::tlb_shootdown_kernel();
-                for &(_, p) in &done { crate::buddy::free(p, 0); }
+                let mut t = crate::paging::tlb_shootdown_kernel_start();
+                if crate::paging::flush_wait(&mut t) {
+                    for &(_, p) in &done { crate::buddy::free(p, 0); }
+                } else {
+                    // A CPU missed the bounded wait: kva frees them once it has acknowledged.
+                    crate::kva::park_frames(t, done.iter().map(|&(_, p)| (p, 0)).collect());
+                }
                 return false;
             }
         }

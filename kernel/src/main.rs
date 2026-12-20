@@ -1802,10 +1802,6 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     if cmdline_knob("sched.fsctx").map_or(false, |v| v == "0") { sched::fsctx::set_enabled(false); }
     if let Some(c) = cmdline_knob("mm.pagein_eio") { sched::set_pagein_eio(c); }
     sched::gdwake::set_log(cmdline_knob("sched.wakelog").map_or(false, |v| v != "0"));
-    if let Some(ms) = cmdline_knob("panic.test").and_then(|v| v.parse::<usize>().ok()) {
-        let _ = sched::spawn_with_arg(panic_test_thread, ms);
-    }
-    if cmdline_knob("sched.keyselftest").map_or(false, |v| v != "0") { sched::gdwake::key_selftest_start(); }
     #[cfg(target_arch = "x86_64")]
     if let Some(v) = cmdline_knob("tlb.ipicast") { arch_x86_64::paging::IPICAST_OFF.store(v == "0", core::sync::atomic::Ordering::Relaxed); }
     if let Some(v) = cmdline_knob("tasktab.failgrow") { mm::tasktab::INJECT_FAIL.store(v.parse().unwrap_or(0), Ordering::Relaxed); }
@@ -1920,6 +1916,11 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     // readable RTC, CLOCK_REALTIME counts from the boot instant.
     time_init();
     kfacil_init(hhdm_offset);
+    // Spawns need the task table that kfacil_init maps.
+    if let Some(ms) = cmdline_knob("panic.test").and_then(|v| v.parse::<usize>().ok()) {
+        let _ = sched::spawn_with_arg(panic_test_thread, ms);
+    }
+    if cmdline_knob("sched.keyselftest").map_or(false, |v| v != "0") { sched::gdwake::key_selftest_start(); }
     #[cfg(all(target_arch = "aarch64", not(any(feature = "rpi5", feature = "raspi4b"))))]
     a64_its_init();
     early_mark(13);
