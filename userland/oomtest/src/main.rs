@@ -22,6 +22,9 @@
 //!                allocation the buddy cannot serve waits, gets the hog OOM-killed and succeeds; a large one, one made
 //!                under a spin lock, and one with the slow path switched off return null without a kill
 //!   kfail     -- opt-in (boot kmem.failinj=1): kernel-heap allocation failure injection over a syscall corpus (kfail.rs)
+//!   kfrag     -- opt-in (runtests `oomkfrag`): memory fragmented into single pages, then paths that need a large
+//!                kernel block (socket table growth, big /proc files, poll over many fds, exec with big args, tmpfs mmap)
+//!                must answer with data or ENOMEM, never panic
 //!   after     -- init alive, a command still runs, memory came back
 //!
 //! A case passes when the victim ended with ENOMEM/EAGAIN or SIGKILL (never
@@ -847,6 +850,120 @@ fn case_kheap_pressure() -> u32 {
 }
 
 /// The slow path of `GlobalAlloc::alloc`, driven by the probes of mm/src/kfail.rs (the buddy really has no block for
+/// Largest free buddy order from `/proc/kmemstat` (-1 when unreadable).
+fn largest_free_order() -> i64 {
+    for _ in 0..5 {
+        if let Ok(t) = std::fs::read_to_string("/proc/kmemstat") {
+            for l in t.lines() {
+                if let Some(v) = l.strip_prefix("largest_free_order ") { return v.trim().parse().unwrap_or(-1); }
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    -1
+}
+
+/// kfrag -- opt-in (runtests `oomkfrag`): free memory is fragmented into single pages (the state forkbomb/threads
+/// leave behind) and the kernel heap is under pressure; every path that used to ask for one large contiguous kernel
+/// block must answer with data or ENOMEM and the kernel must carry on: the socket table growing past 128 and 256
+/// entries (listeners re-armed by the network daemon), /proc files read, poll over many fds, exec with a large
+/// argument list, a large shared mapping of a tmpfs file.
+fn case_kfrag() -> u32 {
+    const MIB: usize = 1 << 20;
+    #[repr(C)] struct SockAddrIn { fam: u16, port: u16, addr: u32, zero: [u8; 8] }
+    extern "C" { fn bind(fd: i32, a: *const SockAddrIn, l: u32) -> i32; fn listen(fd: i32, n: i32) -> i32; fn connect(fd: i32, a: *const SockAddrIn, l: u32) -> i32; fn madvise(a: *mut u8, l: usize, adv: i32) -> i32; }
+    let base = kmem();
+    let (st, nbad, _, secs) = supervised(|| {
+        let mut bad = 0usize;
+        let mut note = |what: &str, ok: bool, got: String| { if !ok { println!("kfrag: FAIL {what}: {got}"); bad += 1; } };
+        // 1. take (almost) all free memory, then give back every other page: only single pages are free
+        let k = kmem();
+        let mut chunks: Vec<*mut u8> = Vec::new();
+        loop {
+            let k = kmem();
+            if k.ok && k.free <= k.reserve + 4096 { break; }
+            let p = unsafe { mmap(std::ptr::null_mut(), MIB, 3, 0x22, -1, 0) };
+            if p as isize == -1 { break; }
+            let mut o = 0;
+            while o < MIB { unsafe { *p.add(o) = 1; } o += 4096; }
+            chunks.push(p);
+        }
+        for &c in &chunks {
+            let mut o = 4096;
+            while o < MIB { unsafe { madvise(c.add(o), 4096, 4); } o += 8192; }
+        }
+        let lo = largest_free_order();
+        println!("kfrag: held {} MiB of {} MiB, largest free order {lo}", chunks.len(), k.total * 4 / 1024);
+        note("fragmentation", lo >= 0 && lo <= 3, format!("largest free order {lo}, wanted <= 3"));
+        let okerr = |e: i32| e == ENOMEM || e == 105 || e == 24 || e == 23 || e == EAGAIN || e == 7;
+        // 2. /proc files whose text can pass 32 KiB
+        for f in ["/proc/kmemstat", "/proc/sysstat", "/proc/pollfds"] {
+            for _ in 0..20 {
+                if let Err(e) = std::fs::read(f) { let e = e.raw_os_error().unwrap_or(0); note(&format!("read {f}"), okerr(e) || e == 2, format!("errno {e}")); }
+            }
+        }
+        // 3. the socket table past 128 and 256 entries: loopback connections, each re-arming a listener
+        unsafe { setrlimit(7, &[1 << 20, 1 << 20]); }
+        let sa = SockAddrIn { fam: 2, port: 0x3b1f, addr: 0x0100007f, zero: [0; 8] };
+        let ls = unsafe { socket(2, 1, 0) };
+        let bound = unsafe { bind(ls, &sa, 16) } == 0 && unsafe { listen(ls, 4096) } == 0;
+        let mut socks = vec![ls];
+        let (mut made, mut refused) = (0, 0);
+        for _ in 0..700 {
+            let c = unsafe { socket(2, 1, 0) };
+            if c < 0 { let e = errno(); note("socket", okerr(e), format!("errno {e}")); refused += 1; break; }
+            unsafe { fcntl(c, 4, 0x800); }
+            if unsafe { connect(c, &sa, 16) } < 0 { let e = errno(); if e != 115 && !okerr(e) { note("connect", false, format!("errno {e}")); } }
+            socks.push(c);
+            made += 1;
+        }
+        thread::sleep(Duration::from_secs(1));
+        println!("kfrag: listener {bound}, {made} sockets made, {refused} refused");
+        // 4. poll over 1500 fds (a tag array of tens of KiB)
+        let mut pf: Vec<u8> = Vec::new();
+        let mut pipes = Vec::new();
+        for _ in 0..750 {
+            let mut p = [0i32; 2];
+            if unsafe { pipe(p.as_mut_ptr()) } != 0 { break; }
+            pipes.push(p);
+            for fd in p { pf.extend_from_slice(&fd.to_le_bytes()); pf.extend_from_slice(&1i16.to_le_bytes()); pf.extend_from_slice(&0i16.to_le_bytes()); }
+        }
+        let r = unsafe { poll(pf.as_mut_ptr(), (pf.len() / 8) as u64, 0) };
+        if r < 0 { let e = errno(); note("poll", okerr(e) || e == 22, format!("errno {e}")); }
+        // 5. exec with a large argument list
+        let args: Vec<String> = (0..64).map(|_| "x".repeat(16 * 1024)).collect();
+        match std::process::Command::new("/bin/true").args(&args).status() {
+            Ok(_) => {}
+            Err(e) => { let e = e.raw_os_error().unwrap_or(0); note("exec", okerr(e) || e == 7, format!("errno {e}")); }
+        }
+        // 6. a large shared mapping of a tmpfs file
+        let path = std::ffi::CString::new("/tmp/kfrag.map").unwrap();
+        let fd = unsafe { open(path.as_ptr(), 0o102, 0o600) };
+        if fd >= 0 {
+            if unsafe { ftruncate(fd, 96 * MIB as i64) } == 0 {
+                let m = unsafe { mmap(std::ptr::null_mut(), 96 * MIB, 3, 1, fd, 0) };
+                if m as isize == -1 { let e = errno(); note("mmap tmpfs", okerr(e) || e == 22, format!("errno {e}")); }
+                else { unsafe { munmap(m, 96 * MIB); } }
+            }
+            unsafe { close(fd); unlink(path.as_ptr()); }
+        }
+        for s in socks { unsafe { close(s); } }
+        for p in pipes { unsafe { close(p[0]); close(p[1]); } }
+        (bad, 0)
+    });
+    let mut bad = Vec::new();
+    if st != 0 { bad.push(format!("worker ended with status {st:#x}")); }
+    if nbad != 0 { bad.push(format!("{nbad} wrong answers (see FAIL lines)")); }
+    thread::sleep(Duration::from_secs(3));
+    let k = kmem();
+    if !k.ok { bad.push("/proc/kmemstat unreadable afterwards".to_string()); }
+    if unsafe { kill(1, 0) } != 0 { bad.push("init gone".to_string()); }
+    let slack = base.total / 50 + 4096;
+    if k.ok && base.free - k.free > slack { bad.push(format!("leaked {} KiB (slack {} KiB)", (base.free - k.free) * 4, slack * 4)); }
+    let m = format!("free_pages {} -> {} {secs:.1}s {}", base.free, k.free, bad.join("; "));
+    if bad.is_empty() { pass("kfrag", m) } else { fail("kfrag", m) }
+}
+
 /// this process) and checked against the counters in /proc/kmemstat. `(what, errno, kills, ms, counter deltas)`.
 fn case_kslow() -> u32 {
     const KNOB: &str = "/proc/sys/vm/kfail";
@@ -1204,6 +1321,7 @@ fn main() {
     // opt-in only (runtests suite "oomkheap"): the kernel heap runs dry while a hog holds the rest
     if want.as_deref() == Some("kheap_pressure") { f += case_kheap_pressure(); }
     if want.as_deref() == Some("kslow") { f += case_kslow(); }
+    if want.as_deref() == Some("kfrag") { f += case_kfrag(); }
     // opt-in only (needs the mm.failinj=1 boot knob): runtests suite "oomfail"
     if want.as_deref() == Some("failinj") { f += case_failinj(); }
     if want.as_deref() == Some("klog") { f += case_klog(); }
