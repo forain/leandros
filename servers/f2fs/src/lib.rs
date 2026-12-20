@@ -5302,7 +5302,10 @@ fn checkpoint_mutex_held(port: u32, need: Option<u64>, why: CpWhy, out: &mut CpO
             Err(()) => {
                 dbg_str("[F2FS] checkpoint: out of memory or journal space for the snapshot; writing back under the lock\n");
                 let ok = flush_checkpoint(ms);
-                cp_seq_done(port, seq);
+                // Only a checkpoint that reached the medium may satisfy the
+                // fsyncs sharing or following it (they return before any
+                // error check at the top).
+                if ok { cp_seq_done(port, seq); }
                 return if ok { Ok(()) } else { Err(()) };
             }
         };
