@@ -134,10 +134,14 @@ PIN=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$(dirname "${BASH_SOURCE[0]}")/../.
 
 for arch in "${ARCHES[@]}"; do
   target="${arch}-unknown-linux-musl"
-  ( cd "$SRC" && CARGO_TARGET_DIR="$BUSD_TARGET" cargo "+$PIN" build --release --target "$target" )
+  # --artifact-dir: cargo copies the binary while it holds the target dir's lock. $BUSD_TARGET/.../busd itself may
+  # already be another worktree's build (other patches) by the time it is installed here.
+  rm -rf "$WORK/out-$arch"
+  ( cd "$SRC" && CARGO_TARGET_DIR="$BUSD_TARGET" cargo "+$PIN" build --release --target "$target" \
+      -Z unstable-options --artifact-dir "$WORK/out-$arch" )
   install -d "$SHIP/$arch/usr/libexec" "$SHIP/$arch/usr/bin" \
              "$SHIP/$arch/usr/share/dbus-1" "$SHIP/$arch/usr/share/dbus-1/services"
-  install -m 0755 "$BUSD_TARGET/$target/release/busd" \
+  install -m 0755 "$WORK/out-$arch/busd" \
     "$SHIP/$arch/usr/libexec/busd"
   # Arch-independent, but staged per-arch because mkfs walks one arch root.
   install -m 0755 "$PKG/dbus-run-session" "$SHIP/$arch/usr/bin/dbus-run-session"
