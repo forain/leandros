@@ -68,6 +68,9 @@ Options:
                              sleepstress host:sleepstresstest.py alone (ktest=sleepstress: timed sleepers never stall; opt-in)
                              ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
                              kstackguard host:kstackguardtest.py alone (ktest=kstackguard: guarded kernel stacks; opt-in)
+                             kvalow   host:kvalowtest.py alone (ktest=kvalow: kva page tables under memory pressure with an unmap parked; opt-in)
+                             kmodflush host:kmodflushtest.py alone (ktest=kmodflush: module window unmap from a process root flushes every CPU; opt-in)
+                             tlback   host:tlbacktest.py alone (ktest=tlback: the TLB-flush ack runs with IRQs masked; opt-in)
                              kstackrace host:kstackracetest.py alone (ktest=kstackrace: concurrent kstack allocs into fresh 2 MiB regions; opt-in)
                              stackoverflow host:stackoverflowtest.py alone (ktest=stackoverflow: deliberate overflow must print the guard report; opt-in)
                              kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test; opt-in, not in the default run)
@@ -463,7 +466,10 @@ ALONENEW = [
                 "host:kexecfdttest.py",
                 "host:kexectrybootest.py",
                 "host:kstackguardtest.py",
+                "host:kmodflushtest.py",
                 "host:kstackracetest.py",
+                "host:tlbacktest.py",
+                "host:kvalowtest.py",
                 "host:ksyncsleeptest.py",
                 "host:ksynctest.py",
                 "host:linkmontest.py",
@@ -550,6 +556,7 @@ SUITES = {
     "waitreap": ["/bin/sigchldtest", "/bin/waittest", "/bin/jobtest", "/bin/pthreadtest churn 500"],
     # lane futexpoll: futex + poll lost-wake guard alone.
     "futex": ["/bin/futextest"],
+    "forktest": ["/bin/forktest"],  # lane tlbfix: fork/exit alone (shootdown ack path)
     # lane x86exit: sysretq syscall exit (x86_64; fine on aarch64 too, the sysret-edge case is x86-only). Run once with
     # and once with `--cmdline x86.sysret=0` to compare; "x86exitnull" is the getppid ns bench alone.
     "x86exit": ["/bin/syscalltest --sysret-edge", "/bin/syscalltest --null-bench 200000 5", "/bin/sigtest", "/bin/sigtest2",
@@ -1015,6 +1022,9 @@ SUITES = {
     # lane stackguard: guarded kernel stacks (ktest=kstackguard) and a deliberate overflow report (ktest=stackoverflow). Opt-in.
     "kstackguard": ["host:kstackguardtest.py"],
     "stackoverflow": ["host:stackoverflowtest.py"],
+    "kvalow": ["host:kvalowtest.py"],  # lane tlbfix: ktest=kvalow, kva page tables under memory pressure with an unmap parked. Opt-in.
+    "kmodflush": ["host:kmodflushtest.py"],  # lane tlbfix: ktest=kmodflush, module window unmap from a process root reaches CPUs idling on the kernel root. Opt-in.
+    "tlback": ["host:tlbacktest.py"],  # lane tlbfix: ktest=tlback, the TLB-flush ack runs with IRQs masked (x86_64). Opt-in.
     "kstackrace": ["host:kstackracetest.py"],  # lane kstackrace: ktest=kstackrace, concurrent first map of a fresh kstack region. Opt-in.
     "ksync": ["host:ksynctest.py"],
     # lane irqleft: ktest=irqpanic + lockdep=strict (panic from IRQ context reaches the console, no lockdep finding). Opt-in.
