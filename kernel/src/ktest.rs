@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 19] = ["msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace"];
+const EXTRA: [&str; 20] = ["msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -108,6 +108,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "blkbatch" => t_blkbatch(),
             "blkfua" => t_blkfua(),
             "pinrace" => t_pinrace(),
+            "kvalow" => t_kvalow(),
             "irqpanic" => t_irqpanic(),
             "spinfw" => t_spinfw(fw.as_deref()),
             "elcheck" => t_elcheck(),
@@ -1309,6 +1310,49 @@ fn t_kmodwin() -> T {
     t.check(kmodwin::reserve(base, kmodwin::SLOT_ALIGN), "slot reusable after release");
     kmodwin::release(base, kmodwin::SLOT_ALIGN);
     mm::buddy::free(rw, 0); mm::buddy::free(rx, 0);
+    t
+}
+
+// ── kvalow: kva page-table allocation under memory pressure while an unmap is parked ───────────────────
+// Opt-in (`ktest=kvalow`). `map_frames` used to hold the kva lock across `map_page`; a new page table then
+// goes through `buddy::alloc_user`, which with free memory below the reserve drains the parked unmaps and takes
+// the same lock: a self-deadlock. The old code hangs here (the harness times out); the fixed code returns.
+fn t_kvalow() -> T {
+    use mm::kva::{self, CacheMode};
+    let mut t = T::new("kvalow");
+    let base = kva::parked_frames();
+    let probe = mm::buddy::alloc(0).unwrap();
+    kva::set_force_unacked(true);
+    let ok = kva::vmap(&[probe as u64], CacheMode::WriteBack).map_or(false, |v| kva::unmap_and_free(v, &[(probe, 0)]));
+    kva::set_force_unacked(false);
+    t.check(ok && kva::parked_frames() == base + 1, "an unmap is parked");
+    // Every drain finds the entry still pending (it takes the lock like a real one), so it stays parked.
+    kva::set_hold_parked(true);
+    let res = mm::buddy::reserve_pages();
+    let mut head = 0usize; // intrusive list through the grabbed blocks: no heap use while squeezed
+    for order in [9usize, 0] {
+        while mm::buddy::free_pages() > res + if order == 0 { 0 } else { 2048 } {
+            let Some(p) = mm::buddy::alloc(order) else { break };
+            let hv = mm::phys_to_virt(p) as *mut usize;
+            unsafe { hv.write(head); hv.add(1).write(order); }
+            head = p;
+        }
+    }
+    let low = mm::buddy::free_pages() <= res + 1;
+    // 160 MiB: larger than any reusable range, so it needs fresh page tables (alloc_user under pressure).
+    let big = kva::ioremap(0x1000_0000, 40_000 * 4096, CacheMode::Uncached);
+    while head != 0 {
+        let hv = mm::phys_to_virt(head) as *const usize;
+        let (next, order) = unsafe { (hv.read(), hv.add(1).read()) };
+        mm::buddy::free(head, order);
+        head = next;
+    }
+    kva::set_hold_parked(false);
+    t.check(low, "free memory squeezed to the reserve");
+    t.check(true, &format!("ioremap under memory pressure returned ({})", if big.is_some() { "mapped" } else { "refused" }));
+    if let Some(b) = big { kva::iounmap(b); }
+    kva::drain(true);
+    t.check(kva::parked_frames() == base, "the parked unmap is released by the drain");
     t
 }
 
