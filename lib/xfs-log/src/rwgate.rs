@@ -61,6 +61,9 @@ pub fn rw_gate<D: BlockDev>(dev: &D) -> Result<Superblock, Refusal> {
     // parse without the read gate: each rule below names its own reason
     let sb = Superblock::parse(&b).map_err(|e| Refusal::new("superblock", format!("{e:?}")))?;
     let f2 = sb.features2;
+    if sb.inprogress != 0 {
+        return Err(Refusal::new("superblock", "mkfs did not finish on this volume"));
+    }
     if sb.versionnum & 0xf != 5 {
         return Err(Refusal::new("v5", "not a V5 (CRC) filesystem"));
     }
@@ -126,6 +129,10 @@ pub fn rw_gate<D: BlockDev>(dev: &D) -> Result<Superblock, Refusal> {
     // the rest of the read gate (what Log::new and the reader insist on)
     sb.gate().map_err(|e| Refusal::new("superblock", format!("{e:?}")))?;
 
+    // the whole volume is there (a truncated image or a shrunken partition fails here, not at the first write past the end)
+    let last = sb.dblocks.checked_mul(8).and_then(|n| n.checked_sub(8)).ok_or_else(|| Refusal::new("superblock", "volume size"))?;
+    dev.read(last, &mut b).map_err(|_| Refusal::new("superblock", format!("the device ends before the volume ({} blocks)", sb.dblocks)))?;
+
     // every AG: headers verify, roots verify, no inode on an unlinked list, no shared blocks
     for ag in 0..sb.agcount {
         let base = sb.agb_daddr(ag, 0);
@@ -155,7 +162,7 @@ pub fn rw_gate<D: BlockDev>(dev: &D) -> Result<Superblock, Refusal> {
                 return Err(Refusal::new("unlinked", format!("AG {ag} unlinked bucket {k} holds inode {}: boot Linux to recover it", agi.unlinked[k])));
             }
         }
-        if sb.features_ro_compat & RO_COMPAT_REFLINK != 0 && agf.refcount_level != 0 {
+        if sb.features_ro_compat & RO_COMPAT_REFLINK != 0 {
             // an empty refcount tree: one level, no records (a leaf root). Anything else may mean shared blocks.
             let (rb, rl) = (agf.refcount_root, agf.refcount_level);
             let empty = rl == 1 && rb != 0 && rb < sb.ag_blocks(ag) && {

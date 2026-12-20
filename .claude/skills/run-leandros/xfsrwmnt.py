@@ -98,6 +98,25 @@ def mkimg(path, label, parent=0, size="512M"):
     return u
 
 
+def linux_attrs(img, tmp):
+    """Linux (loop mount of the image FILE, made above) gives `acl` an ACL and `cap` a file capability, both in attribute forks
+    too big for the inode (leaf blocks), and `imm` the immutable flag. False on failure."""
+    img = os.path.realpath(img)
+    assert os.path.isfile(img) and not img.startswith("/dev/") and img.startswith(os.path.realpath(tmp) + os.sep), img
+    mnt = os.path.join(tmp, "amnt")
+    os.makedirs(mnt, exist_ok=True)
+    s = ("set -e; m=$1; big=$(head -c 900 /dev/zero | tr '\\0' x); for f in acl cap imm; do echo $f > $m/$f; chmod 644 $m/$f; done; "
+         "for f in acl cap; do setfattr -n user.big -v $big $m/$f; done; "
+         "setfacl -m u:1000:rw,g:1000:rw $m/acl; setfattr -n security.capability -v 0x0100000200200000000000000000000000000000 $m/cap; chattr +i $m/imm")
+    if run(["sudo", "-n", "mount", "-t", "xfs", "-o", "loop,nouuid", img, mnt]).returncode != 0:
+        return False
+    r = run(["sudo", "-n", "bash", "-c", s, "x", mnt])
+    u = run(["sudo", "-n", "umount", mnt])
+    if r.returncode or u.returncode:
+        print("linux_attrs:", r.stderr, u.stderr)
+    return r.returncode == 0 and u.returncode == 0
+
+
 FINDL = 'findl() { for x in /dev/vd?; do [ "$(dd if=$x bs=1 skip=108 count=3 2>/dev/null)" = "$1" ] && echo $x && return; done; }; '
 
 
@@ -151,6 +170,7 @@ def main():
     order = ["a", "b", "c", "d", "s"]
     ok = False
     try:
+        check("setup: Linux writes the ACL, capability and immutable files", linux_attrs(imgs["a"], tmp))
         # ---------------- boot 1: xfs.rw=1 ----------------
         for n in order:
             subprocess.run(["cp", "--sparse=always", imgs[n], imgs[n] + ".orig"], check=True)
@@ -168,6 +188,12 @@ def main():
             "ln /mnt/a/f1 /mnt/a/h 2>/dev/null; echo A_LN=$?; mv /mnt/a/f2 /mnt/a/f9 2>/dev/null; echo A_MV=$?; "
             "truncate -s 0 /mnt/a/f1 2>/dev/null; echo A_TRUNC=$?; ln -s x /mnt/a/s2 2>/dev/null; echo A_SYMLINK=$?; "
             "echo A_READ2=\"$(cat /mnt/a/f1)\"; "
+            # attribute forks in leaf blocks: what a chmod / chown changes there must be seen at once, not when the log goes home
+            "U='su leandro -c'; $U 'cat /mnt/a/acl' >/dev/null 2>&1; echo A_ACL0=$?; chmod 600 /mnt/a/acl; echo A_ACLCH=$?; "
+            "$U 'cat /mnt/a/acl' >/dev/null 2>&1; echo A_ACL1=$?; "
+            "xattr -p security.capability /mnt/a/cap >/dev/null 2>&1; echo A_CAP0=$?; chown 1000 /mnt/a/cap; echo A_CAPCH=$?; "
+            "xattr -p security.capability /mnt/a/cap >/dev/null 2>&1; echo A_CAP1=$?; xattr -p user.big /mnt/a/cap >/dev/null 2>&1; echo A_BIG=$?; "
+            "chmod 600 /mnt/a/imm 2>/dev/null; echo A_IMM=$?; $U 'chmod 777 /mnt/a/f2' 2>/dev/null; echo A_USER=$?; stat -c 'A_ST4=%a' /mnt/a/f2; "
             "dd if=/dev/zero of=$A bs=512 count=1 seek=100 conv=notrunc 2>/dev/null; echo A_RAW=$?; "
             "mount -t xfs $A /mnt/a2 2>/dev/null; echo A_SECOND=$?; mount -t xfs -o ro $A /mnt/a2 2>/dev/null; echo A_SECOND_RO=$?; "
             "S=$(findl rws); dd if=/dev/zero of=$S bs=512 count=1 seek=100 conv=notrunc 2>/dev/null; echo S_RAW=$?; "
@@ -183,6 +209,12 @@ def main():
         check("A reads work on the rw mount", val(out, "A_READ") == "one" and val(out, "A_LS") == "f3" and val(out, "A_RL") == "f1", out)
         check("A chmod, chown, utimes succeed", val(out, "A_CHMOD") == "0" and val(out, "A_CHOWN") == "0" and val(out, "A_TOUCH") == "0", out)
         check("A attributes read back (mode, owner, group, mtime)", val(out, "A_ST1") == "600:1234:2345" and val(out, "A_ST2") == "1000000000", out)
+        check("A chmod of a file with an ACL in a leaf block takes the named user's access away at once",
+              val(out, "A_ACL0") == "0" and val(out, "A_ACLCH") == "0" and val(out, "A_ACL1") not in (None, "0"), out)
+        check("A chown removes a file capability in a leaf block at once, the other attributes stay",
+              val(out, "A_CAP0") == "0" and val(out, "A_CAPCH") == "0" and val(out, "A_CAP1") not in (None, "0") and val(out, "A_BIG") == "0", out)
+        check("A chmod of an immutable file, and by a user who is not the owner, is refused",
+              val(out, "A_IMM") not in (None, "0") and val(out, "A_USER") not in (None, "0") and val(out, "A_ST4") == "644", out)
         refused = all(val(out, k) not in (None, "0") for k in ("A_WRITE", "A_MKDIR", "A_RM", "A_LN", "A_MV", "A_TRUNC", "A_SYMLINK"))
         check("A write, mkdir, rm, ln, mv, truncate, symlink are refused", refused, out)
         check("A the file is unchanged after the refused writes", val(out, "A_READ2") == "one", out)

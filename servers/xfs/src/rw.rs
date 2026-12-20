@@ -93,7 +93,12 @@ impl Rw {
         if self.state.is_shutdown() { return Err(EIO); }
         let mut g = self.tx.lock();
         let Some(xl) = g.as_mut() else { return Err(EIO) };
-        f(xl).map_err(|e| -xfs_log::ops_ns::errno(&e))
+        if xl.is_shutdown() { return Err(EIO); }
+        let r = f(xl).map_err(|e| -xfs_log::ops_ns::errno(&e));
+        if xl.is_shutdown() {
+            kenv::log("[XFS] read-write mount SHUT DOWN (I/O error or damaged metadata): changes are refused until it is mounted again, the log stays dirty\n");
+        }
+        r
     }
 
     /// Force the log and flush the device: everything committed so far is durable when this returns Ok.

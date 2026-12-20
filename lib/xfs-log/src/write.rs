@@ -437,6 +437,16 @@ fn check_dinode(raw: &[u8], ino: u64) -> Result<()> {
     Ok(())
 }
 
+/// `check_dinode` for an inode that comes from its cluster (device or buffer, not the in-core copy): its checksum must
+/// hold. The in-core copy's is recomputed when it goes home, so damage taken in here would be written back as valid.
+fn check_dinode_home(raw: &[u8], ino: u64) -> Result<()> {
+    check_dinode(raw, ino)?;
+    if !xfs_core::crc::verify_cksum(raw, DINODE_CRC_OFF) {
+        return Err(LogError::Corrupt("inode: bad checksum"));
+    }
+    Ok(())
+}
+
 fn round_up(v: usize, to: usize) -> usize {
     (v + to - 1) / to * to
 }
@@ -1131,7 +1141,7 @@ impl<D: LogDev> XLog<D> {
                 v.extend_from_slice(src);
                 v
             };
-            check_dinode(&raw, ino)?;
+            check_dinode_home(&raw, ino)?;
             self.sweep_cache();
             self.inodes.insert(ino, raw);
         }
@@ -1157,7 +1167,7 @@ impl<D: LogDev> XLog<D> {
         self.read_cached(daddr, &mut b)?;
         let isz = self.sb.inodesize as usize;
         let v = b.get(off as usize..off as usize + isz).ok_or(LogError::Corrupt("inode: outside its cluster"))?.to_vec();
-        check_dinode(&v, ino)?;
+        check_dinode_home(&v, ino)?;
         Ok(v)
     }
 

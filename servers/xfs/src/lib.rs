@@ -149,6 +149,8 @@ fn parse_uuid(s: &str) -> Option<[u8; 16]> {
 struct BlockCache {
     tags: Vec<u64>,
     data: Vec<u8>,
+    /// Bumped by every `invalidate`: a fill that read the device before a write must not enter the cache after it.
+    gen: u64,
 }
 
 /// The only block device handle of the server. `BlockDev` has no write method, and this type calls
@@ -171,7 +173,7 @@ impl RoBlk {
         RoBlk {
             dev,
             overlay,
-            cache: Mutex::new(BlockCache { tags: alloc::vec![u64::MAX; slots], data: alloc::vec![0u8; slots * BLOCK] }),
+            cache: Mutex::new(BlockCache { tags: alloc::vec![u64::MAX; slots], data: alloc::vec![0u8; slots * BLOCK], gen: 0 }),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             vmemo: xfs_core::read::VMemo::new(),
@@ -199,6 +201,7 @@ impl RoBlk {
         if len == 0 { return; }
         let (first, last) = (byte / BLOCK as u64, (byte + len as u64 - 1) / BLOCK as u64);
         let mut c = self.cache.lock();
+        c.gen = c.gen.wrapping_add(1);
         let n = c.tags.len();
         for blk in first..=last {
             let slot = (blk.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) as usize % n;
@@ -212,7 +215,7 @@ impl RoBlk {
 
     /// One 4 KiB block through the cache, copied to `out`.
     fn block(&self, blk: u64, in_off: usize, out: &mut [u8]) -> Result<()> {
-        {
+        let gen = {
             let c = self.cache.lock();
             let slot = (blk.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) as usize % c.tags.len();
             if c.tags[slot] == blk {
@@ -220,12 +223,15 @@ impl RoBlk {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
-        }
+            c.gen
+        };
         let mut tmp = alloc::vec![0u8; BLOCK];
         self.raw_ov(blk * BLOCK as u64, &mut tmp)?;
         self.misses.fetch_add(1, Ordering::Relaxed);
         out.copy_from_slice(&tmp[in_off..in_off + out.len()]);
         let mut c = self.cache.lock();
+        // the device was written meanwhile: these bytes may be the old ones, so they are not kept
+        if c.gen != gen { return Ok(()); }
         let slot = (blk.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) as usize % c.tags.len();
         c.data[slot * BLOCK..(slot + 1) * BLOCK].copy_from_slice(&tmp);
         let old = core::mem::replace(&mut c.tags[slot], blk);
@@ -340,6 +346,11 @@ impl XMount {
         let old = if g.len() >= ICACHE_MAX { core::mem::take(&mut *g) } else { BTreeMap::new() };
         g.insert(ino, ip);
         drop(g);
+        drop(old);
+    }
+    /// Drop the snapshot of one inode: the next reader takes it from the log writer.
+    pub(crate) fn cache_forget(&self, ino: u64) {
+        let old = self.icache.lock().remove(&ino);
         drop(old);
     }
     pub(crate) fn drop_icache(&self) -> usize {

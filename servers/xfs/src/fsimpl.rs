@@ -36,6 +36,25 @@ impl XfsFs {
     }
 }
 
+/// The attributes of `ip`. On a read-write mount an attribute fork outside the inode is read as the log sees it, with the
+/// inode, under the transaction mutex: its home blocks are stale until the log pushes them, and a stale ACL or file
+/// capability would keep granting what a chmod or chown just took away.
+fn attrs(m: &XMount, ip: &Inode) -> R<Vec<xfs_core::read::AttrEnt>> {
+    if let Some(rw) = &m.rw {
+        if ip.d.has_attr_fork() && ip.d.aformat != xfs_core::inode::FMT_LOCAL {
+            let g = rw.tx.lock();
+            let Some(xl) = g.as_ref() else { return Err(fscore::EIO) };
+            match xfs_log::attr::attr_list(xl, ip.ino) {
+                Ok(v) => return Ok(v.into_iter().map(|a| xfs_core::read::AttrEnt { name: a.name, value: a.value, flags: a.flags }).collect()),
+                // a form the writer does not know (da-node, btree fork): it refuses to change it, so the home blocks are current
+                Err(LogError::Unsupported(_)) => {}
+                Err(e) => return Err(Errno(xfs_log::ops_ns::errno(&e))),
+            }
+        }
+    }
+    m.fs.attr_list(ip).map_err(ferr)
+}
+
 fn ferr(e: Error) -> Errno { Errno(-errno_of(e)) }
 fn ns_of(t: xfs_core::inode::Timestamp) -> i64 { t.sec.saturating_mul(1_000_000_000).saturating_add(t.nsec as i64) }
 
@@ -164,20 +183,24 @@ impl fscore::InodeOps for XfsFs {
         };
         let cfg = xfs_log::ops_ns::NsCfg { read_only: false };
         let ip = rw.with(|xl| {
-            if chown {
-                // a changed owner removes the file capabilities (Linux does it in the same operation)
-                match xfs_log::ops_ns::xattr_get(xl, ino.0, b"security.capability") {
-                    Ok(_) => xfs_log::ops_ns::xattr_remove(xl, &cfg, ino.0, b"security.capability", now)?,
-                    Err(LogError::Invalid("ENODATA")) | Err(LogError::NotFound) => {}
-                    Err(e) => return Err(e),
+            // The change can be several transactions (capability, ACL, inode). Whatever happened, the snapshot readers see goes
+            // before the mutex does: after an error too, because an earlier step may be committed.
+            let r = (|| {
+                if chown {
+                    // a changed owner removes the file capabilities (Linux does it in the same operation)
+                    match xfs_log::ops_ns::xattr_get(xl, ino.0, b"security.capability") {
+                        Ok(_) => xfs_log::ops_ns::xattr_remove(xl, &cfg, ino.0, b"security.capability", now)?,
+                        Err(LogError::Invalid("ENODATA")) | Err(LogError::NotFound) => {}
+                        Err(e) => return Err(e),
+                    }
                 }
+                xfs_log::ops_ns::setattr(xl, &cfg, ino.0, &a, now)?;
+                Inode::from_view(&xl.sb, ino.0, xl.inode_view(ino.0)?).map_err(LogError::from)
+            })();
+            match r {
+                Ok(ip) => { let ip = Arc::new(ip); m.cache_put(ino.0, ip.clone()); Ok(ip) }
+                Err(e) => { m.cache_forget(ino.0); Err(e) }
             }
-            xfs_log::ops_ns::setattr(xl, &cfg, ino.0, &a, now)?;
-            // replace the snapshot readers see, under the mutex, after the commit
-            let raw = xl.inode_view(ino.0)?;
-            let ip = Arc::new(Inode::from_view(&xl.sb, ino.0, raw).map_err(LogError::from)?);
-            m.cache_put(ino.0, ip.clone());
-            Ok(ip)
         }).map_err(|e| Errno(-e))?;
         Ok(attr_of(&m, &ip))
     }
@@ -220,7 +243,7 @@ impl fscore::InodeOps for XfsFs {
         let m = self.mount()?;
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         if ip.d.forkoff == 0 { return Err(fscore::ENODATA); }
-        let attrs = m.fs.attr_list(&ip).map_err(ferr)?;
+        let attrs = attrs(&m, &ip)?;
         for at in attrs.iter().filter(|a| want_attr(a, ns, name)) {
             let v = if ns == XattrNs::System { fscore::acl::sgi_to_posix_max(&at.value, fscore::acl::SGI_MAX_V5)? } else { at.value.clone() };
             out.clear();
@@ -233,7 +256,7 @@ impl fscore::InodeOps for XfsFs {
         let m = self.mount()?;
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         if ip.d.forkoff == 0 { return Ok(()); }
-        for at in m.fs.attr_list(&ip).map_err(ferr)? {
+        for at in attrs(&m, &ip)? {
             if at.flags & ATTR_BAD != 0 { continue; }
             if at.flags & ATTR_ROOT != 0 && at.name == SGI_ACL_FILE { out.extend_from_slice(b"system.posix_acl_access\0"); continue; }
             if at.flags & ATTR_ROOT != 0 && at.name == SGI_ACL_DEFAULT { out.extend_from_slice(b"system.posix_acl_default\0"); continue; }

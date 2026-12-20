@@ -72,13 +72,16 @@ fn an_io_error_at_every_device_write_shuts_down_cleanly() {
     // the run without a fault: how many writes, and the clean end
     let mut xl = XLog::open(SimDev::new(File::open(&img).unwrap()), sb.clone()).unwrap();
     let f_ino = run(&mut xl).unwrap();
-    let total = xl.dev.nwrites;
-    assert!(total > 8, "{total}");
+    let (total, flushes) = (xl.dev.nwrites, xl.dev.nflushes);
+    assert!(total > 8 && flushes > 2, "{total} {flushes}");
+    // XFS_RWMOUNT_OUT: keep every failed image there, tests/xfs/xfsrw-test.sh has Linux replay and check each one
+    let keep = std::env::var("XFS_RWMOUNT_OUT").ok().map(std::path::PathBuf::from);
     let tmp = std::env::temp_dir().join(format!("xfsrwmount-{}.img", std::process::id()));
     let (mut shut, mut replayed) = (0, 0);
-    for k in 0..total {
+    for k in 0..total + flushes {
         let mut xl = XLog::open(SimDev::new(File::open(&img).unwrap()), sb.clone()).unwrap();
-        xl.dev.fail_write = Some(k);
+        // the writes first, then the cache flushes
+        if k < total { xl.dev.fail_write = Some(k) } else { xl.dev.fail_flush = Some(k - total) }
         let r = run(&mut xl);
         assert!(r.is_err(), "write {k}: the fault was not seen");
         assert!(xl.is_shutdown(), "write {k}: not shut down after {:?}", r);
@@ -115,8 +118,33 @@ fn an_io_error_at_every_device_write_shuts_down_cleanly() {
             let m = mode_of(ib);
             assert!(m == 0 || m == 0o644 || MODES.contains(&m), "write {k}: torn mode {m:o}");
         }
+        if let Some(d) = &keep {
+            std::fs::copy(&tmp, d.join(format!("fault-{k:03}.img"))).unwrap();
+        }
         replayed += 1;
     }
     let _ = std::fs::remove_file(&tmp);
-    eprintln!("rwmount: {shut} faults of {total} writes shut down, {replayed} images replayed");
+    eprintln!("rwmount: {shut} faults of {total} writes and {flushes} flushes shut down, {replayed} images replayed");
+}
+
+/// An inode whose checksum is wrong on disk is refused, by the reader and by the writer: taken in, a chmod would write it
+/// back with a fresh checksum and the damage would look valid for ever.
+#[test]
+fn an_inode_with_a_bad_checksum_is_not_laundered() {
+    let Some(img) = base() else { return };
+    let sb = rw_gate(&FileDev(File::open(&img).unwrap())).unwrap_or_else(|r| panic!("{}", r.message()));
+    let root = sb.rootino;
+    let (ag, bno, off) = xfs_core::inode::inode_location(&sb, root);
+    let byte = sb.agb_byte(ag, bno) + off as u64;
+    let mut xl = XLog::open(SimDev::new(File::open(&img).unwrap()), sb).unwrap();
+    assert!(xl.inode_view(root).is_ok());
+    let mut sec = [0u8; 512];
+    xl.dev.read(byte / 512, &mut sec).unwrap();
+    sec[(byte % 512) as usize + 12] ^= 1; // the group id
+    xl.dev.ov.insert(byte / 512, sec);
+    assert_eq!(errno(&xl.inode_view(root).unwrap_err()), 117);
+    let e = setattr(&mut xl, &CFG, root, &SetAttr { mode: Some(0o700), ..Default::default() }, NOW).unwrap_err();
+    assert_eq!(errno(&e), 117);
+    assert!(!xl.is_shutdown());
+    assert_eq!(xl.dev.nwrites, 0);
 }

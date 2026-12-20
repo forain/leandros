@@ -110,3 +110,23 @@ fn negative_control_without_the_rmapbt_rule_the_image_passes() {
     set_gate_break(0);
     assert!(r.is_ok(), "the control did not take: {:?}", r.err().map(|r| r.message()));
 }
+
+/// Rules that share a name with another one: a refcount root of level 0 is damage (not "no tree"), and a device that ends
+/// before the volume is refused at the mount.
+#[test]
+fn a_missing_refcount_root_and_a_short_device_are_refused() {
+    let Some(d) = dir() else { return };
+    let base = d.join("ok.img");
+    let sb = gate(&base).unwrap();
+    let mut dev = SimDev::new(File::open(&base).unwrap());
+    let a = sb.agb_daddr(1, 0) + 1;
+    let mut s = [0u8; 512];
+    dev.read(a, &mut s).unwrap();
+    s[92..96].fill(0);
+    xfs_core::crc::update_cksum(&mut s, 216);
+    dev.ov.insert(a, s);
+    assert_eq!(rw_gate(&dev).unwrap_err().rule, "reflink-shared");
+    let mut dev = SimDev::new(File::open(&base).unwrap());
+    dev.fail_read = Some(sb.dblocks * 8 - 1);
+    assert_eq!(rw_gate(&dev).unwrap_err().rule, "superblock");
+}
