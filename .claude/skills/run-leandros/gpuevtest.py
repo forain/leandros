@@ -14,26 +14,25 @@ spec = importlib.util.spec_from_file_location("cb", R + "/.claude/skills/run-lea
 cb = importlib.util.module_from_spec(spec); spec.loader.exec_module(cb)
 ok = True
 LIBS = "virtio_gpu_dri|libgallium|vulkan_virtio|libvulkan|libEGL|libGLESv2|libgbm|zink|swrast|llvmpipe|lavapipe"
-def evidence(label, comms):
-    """One line per matching process: pid, GPU libs mapped, render-node fds, renderer env."""
+def evidence(label, want):
+    """One line per process that maps any GPU library (names are matched on the full /proc/<pid>/cmdline, since comm is cut
+    at 15 chars): pid, name, GPU libs mapped, renderer env. `want` = names that must show up with a hardware stack."""
     global ok
-    for comm in comms:
-        script = ("for p in /proc/[0-9]*; do [ \"$(cat $p/comm 2>/dev/null)\" = %s ] || continue; n=${p#/proc/}; "
-                  "echo EVPID=$n; grep -oE '[^ /]*(%s)[^ /]*' $p/maps 2>/dev/null | sort -u | tr '\\n' ' '; echo; "
-                  "ls -l $p/fd 2>/dev/null | grep -c renderD; "
-                  "tr '\\000' '\\n' < $p/environ 2>/dev/null | grep -E '^(WGPU_BACKEND|ICED_BACKEND|LEANDROS_RENDERER_PATH|MESA_LOADER_DRIVER_OVERRIDE|GALLIUM_DRIVER|ZINK|VK_)' | tr '\\n' ' '; echo; "
-                  "break; done; echo EVEND" % (comm, LIBS))
-        out = cb.SER.cmd(script, 40)
-        m = re.search(r"EVPID=(\d+)\s*\n(.*)\n(\d+)\s*\n(.*)\nEVEND", out)
-        if not m:
-            cb.log("EVIDENCE", label, comm, "NOT RUNNING"); continue
-        pid, libs, nfd, env = m.groups()
-        soft = re.search(r"llvmpipe|lavapipe|swrast|softpipe", libs) is not None
-        cb.log("EVIDENCE", label, comm, "pid", pid, "libs:", libs.strip() or "(none)", "| renderD fds:", nfd, "| env:", env.strip())
-        if soft: ok = False; cb.log("FAIL software rasteriser mapped by", comm)
-def applog(name):
-    out = cb.SER.cmd("grep -ihE 'adapter|renderer|virgl|venus|virtio|llvmpipe|softpipe' /tmp/%s.log 2>&1 | head -4 | cut -c1-200" % name, 30)
-    cb.log("ADAPTER", name, out.replace("\n", " | ")[-500:])
+    script = ("for p in /proc/[0-9]*; do n=${p#/proc/}; l=$(grep -oE '[^ /]*(%s)[^ /]*' $p/maps 2>/dev/null | sort -u | tr '\\n' ' '); "
+              "[ -n \"$l\" ] || continue; c=$(tr '\\000' ' ' < $p/cmdline 2>/dev/null | cut -c1-60); "
+              "e=$(tr '\\000' '\\n' < $p/environ 2>/dev/null | grep -e ^WGPU_BACKEND= -e ^ICED_BACKEND= -e ^LEANDROS_RENDERER_PATH= -e ^GALLIUM_DRIVER= | tr '\\n' ' '); "
+              "echo \"EV $n [$c] LIBS: $l ENV: $e\"; done; echo EVEND" % LIBS)
+    out = cb.SER.cmd(script, 60)
+    seen = []
+    for line in out.splitlines():
+        m = re.match(r"\s*EV (\d+) \[(.*?)\] LIBS: (.*?) ENV: (.*)", line)
+        if not m: continue
+        pid, cmd, libs, env = m.groups()
+        seen.append(cmd)
+        cb.log("EVIDENCE", label, "pid", pid, cmd.strip(), "| libs:", libs.strip(), "| env:", env.strip())
+        if re.search(r"llvmpipe|lavapipe|swrast|softpipe", libs): ok = False; cb.log("FAIL software rasteriser mapped by", cmd)
+    for w in want:
+        if not any(w in c for c in seen): ok = False; cb.log("FAIL no GPU-mapping process for", label, w)
 try:
     cb.log("start", cb.drv("start", os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), "--virgl")[-200:].replace("\n", " | "))
     cb.log("login", cb.drv("login", "root", "root", timeout=240)[-80:].replace("\n", " | "))
@@ -49,16 +48,10 @@ try:
         if up: break
     if not up: ok = False
     cb.key("meta_l-t", 0); time.sleep(25)
-    env = "RUST_LOG=wgpu_core=info,wgpu_hal=info,iced_wgpu=info"
-    for name, cmd in (("files", "cosmic-files"), ("store", "cosmic-store")):
-        cb.typ(f"{env} {cmd} > /tmp/{name}.log 2>&1 &"); cb.key("ret", 0); time.sleep(30)
+    for cmd in ("cosmic-files", "cosmic-store"):
+        cb.typ(f"{cmd} &"); cb.key("ret", 0); time.sleep(35)
     cb.save("1-apps")
-    evidence("session", ["cosmic-comp", "cosmic-panel", "cosmic-notifications", "cosmic-osd", "cosmic-files", "cosmic-store",
-                         "cosmic-term", "cosmic-applet-time", "cosmic-applet-audio", "cosmic-app-list", "cosmic-launcher"])
-    for n in ("files", "store"): applog(n)
-    # each app's own startup log (the session's stderr files) for the adapter lines of the always-on ones
-    out = cb.SER.cmd("grep -ihE 'adapter' /tmp/*.log /var/log/cosmic*/* /home/leandro/.local/state/cosmic-session* 2>/dev/null | head -8 | cut -c1-200", 30)
-    cb.log("ADAPTER session logs", out.replace("\n", " | ")[-800:])
+    evidence("session", ["cosmic-comp", "cosmic-panel", "cosmic-notifications", "cosmic-osd", "cosmic-files", "cosmic-store", "cosmic-term"])
 finally:
     cb.log("stop", cb.drv("stop")[-100:])
     cb.log("RESULT", "PASS" if ok else "FAIL")
