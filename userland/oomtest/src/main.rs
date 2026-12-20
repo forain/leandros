@@ -741,24 +741,30 @@ fn hog_hold(wfd: i32, reserve: i64, margin: i64) -> ! {
     loop { thread::sleep(Duration::from_secs(1)); }
 }
 
-/// Grow kernel-held memory: per iteration a pipe with a 1 MiB ring, a TCP socket and two epoll items.
-fn grow_kernel(cap: usize) -> (usize, i32) {
+/// Grow kernel-held memory until `target` bytes sit in pipe rings (each pipe gets a 1 MiB ring and is filled
+/// through a non-blocking write end), with an epoll item per pipe and a TCP socket every fourth iteration.
+/// Returns (MiB queued, errno that stopped it, 0 = target reached).
+fn grow_kernel(target: usize) -> (usize, i32) {
     let ep = unsafe { epoll_create1(0) };
     if ep < 0 { return (0, errno()); }
+    let buf = vec![0xa5u8; 1 << 20];
+    let mut total = 0usize;
     let mut n = 0usize;
     loop {
-        if n >= cap { return (n, 0); }
+        if total >= target { return (total >> 20, 0); }
         let mut p = [0i32; 2];
-        if unsafe { pipe(p.as_mut_ptr()) } != 0 { return (n, errno()); }
-        unsafe { fcntl(p[1], 1031, 1 << 20); } // F_SETPIPE_SZ; a refusal just keeps the default ring
-        let s = unsafe { socket(2, 1, 0) }; // TCP: the socket rings are allocated eagerly (UDP ones lazily)
-        if s < 0 { return (n, errno()); }
-        for fd in [p[0], s] {
-            let mut ev = [0u8; 16];
-            ev[0] = 1; // EPOLLIN
-            if unsafe { epoll_ctl(ep, 1, fd, ev.as_mut_ptr()) } != 0 { return (n, errno()); }
-        }
+        if unsafe { pipe(p.as_mut_ptr()) } != 0 { return (total >> 20, errno()); }
+        unsafe { fcntl(p[1], 1031, 1 << 20); fcntl(p[1], 4, 0x800); } // F_SETPIPE_SZ; F_SETFL O_NONBLOCK
+        let w = unsafe { write(p[1], buf.as_ptr(), buf.len()) };
+        if w > 0 { total += w as usize; } else if w < 0 && errno() != EAGAIN { return (total >> 20, errno()); }
+        let mut ev = [0u8; 16];
+        ev[0] = 1; // EPOLLIN
+        if unsafe { epoll_ctl(ep, 1, p[0], ev.as_mut_ptr()) } != 0 { return (total >> 20, errno()); }
         n += 1;
+        if n % 4 == 0 {
+            let s = unsafe { socket(2, 1, 0) }; // TCP: socket rings are allocated eagerly
+            if s < 0 { return (total >> 20, errno()); }
+        }
     }
 }
 
@@ -778,7 +784,7 @@ fn case_kheap_pressure() -> u32 {
     let start = kmem();
     let mut bad = Vec::new();
     // more growth than there is free memory, so only a kill (or a clean refusal) can end it
-    let cap = ((start.free * 4 / 1024) * 3 / 2).clamp(16, 300) as usize;
+    let cap = (start.free as usize * 4096) * 3 / 2; // bytes: more growth than there is free memory
     let mut gp = [0i32; 2];
     unsafe { pipe(gp.as_mut_ptr()); }
     let t0 = Instant::now();
@@ -811,7 +817,7 @@ fn case_kheap_pressure() -> u32 {
     let hog_killed = hog_done && signaled(hst) == Some(SIGKILL);
     let g_killed = signaled(gst) == Some(SIGKILL);
     let refused = gst >= 0 && signaled(gst).is_none() && ger != 0;
-    if !hog_killed && !g_killed && !refused { bad.push(format!("neither killed the hog nor refused the growth (grew {gn}/{cap}, errno {ger})")); }
+    if !hog_killed && !g_killed && !refused { bad.push(format!("neither killed the hog nor refused the growth (grew {gn} MiB, errno {ger})")); }
     if let Some(s) = signaled(gst) { if s != SIGKILL { bad.push(format!("grower died with signal {s}")); } }
     thread::sleep(Duration::from_secs(3));
     match std::process::Command::new("/bin/echo").arg("alive").output() {
@@ -823,8 +829,8 @@ fn case_kheap_pressure() -> u32 {
     let slack = k.total / 50 + 4096;
     if base.free - k.free > slack { bad.push(format!("leaked {} KiB (slack {} KiB)", (base.free - k.free) * 4, slack * 4)); }
     let kills = k.ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
-    let m = format!("hog_killed={hog_killed} grower_killed={g_killed} grew={gn}/{cap} errno={ger} oom_kills=+{kills} free_pages {} -> {} -> {} {secs:.1}s {}",
-        base.free, start.free, k.free, bad.join("; "));
+    let m = format!("hog_killed={hog_killed} grower_killed={g_killed} grew={gn} MiB (target {} MiB) errno={ger} oom_kills=+{kills} free_pages {} -> {} -> {} {secs:.1}s {}",
+        cap >> 20, base.free, start.free, k.free, bad.join("; "));
     if bad.is_empty() { pass("kheap_pressure", m) } else { fail("kheap_pressure", m) }
 }
 
