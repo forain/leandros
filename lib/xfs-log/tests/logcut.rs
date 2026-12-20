@@ -145,8 +145,10 @@ fn batch_case(n: usize, pin: bool, iclog: usize) {
     assert_eq!(xl.ail_len(), pin as usize, "only the pinned item stays");
     assert!(xl.tail() >= t0);
     let push_end = xl.dev.journal.len();
-    // the next records carry the moved tail
-    commit!(&inos[..3], 0o704);
+    // the next records carry the moved tail: a checkpoint of several, so that a crash can leave the first of them (with
+    // the new tail) without the commit; the pinned item's old state is then still needed from the log
+    xl.iclog_bytes = 2048;
+    commit!(&inos[..60], 0o704);
     force!();
     commit!(&inos[1..2], 0o705);
     xl.ail_push_all().unwrap();
