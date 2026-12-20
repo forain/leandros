@@ -6,6 +6,40 @@
 
 use vfs_server::sysclass::Ops;
 
+#[path = "../../lib/batpolicy/batpolicy.rs"]
+mod batpolicy;
+
+/// Backstop for init's critical-battery power-off (userland/init): the action level held this long means init
+/// did not do it (hung or gone), and the kernel asks for the power-off itself (SIGUSR2 to init, then its own fallback).
+const BAT_BACKSTOP_MS: u64 = 90_000;
+
+struct BatWatch { pol: batpolicy::Policy, next_ms: u64 }
+
+impl BatWatch {
+    fn tick(&mut self, now_ms: u64) {
+        if now_ms < self.next_ms { return; }
+        self.next_ms = now_ms + 2_000;
+        let (info, ac) = drivers::power_sysfs::battery_inputs();
+        let mut bats = [batpolicy::Bat { present: false, status: batpolicy::Status::Unknown, capacity: None, full: 0 }; 4];
+        let mut n = 0;
+        for b in info.iter().take(bats.len()) {
+            let bogus = b.now == 0 && b.full == 0;
+            let status = if bogus { batpolicy::Status::Unknown } else { match b.status {
+                drivers::acpi_power::ST_CHARGING => batpolicy::Status::Charging,
+                drivers::acpi_power::ST_DISCHARGING => batpolicy::Status::Discharging,
+                drivers::acpi_power::ST_NOT_CHARGING => batpolicy::Status::NotCharging,
+                drivers::acpi_power::ST_FULL => batpolicy::Status::Full,
+                _ => batpolicy::Status::Unknown } };
+            bats[n] = batpolicy::Bat { present: b.present && !bogus, status, capacity: if bogus { None } else { Some(b.capacity) }, full: b.full };
+            n += 1;
+        }
+        let s = batpolicy::Sample { bats: &bats[..n], ac_online: ac, uptime_ms: now_ms };
+        if self.pol.step(now_ms, &s) == batpolicy::Event::Fire {
+            crate::power::hw_protection_poweroff("battery critical for 90 s and init has not powered off");
+        }
+    }
+}
+
 static OPS: Ops = Ops {
     devices: |class, idx, out| drivers::power_sysfs::device(class, idx, out),
     attrs: |class, dev, idx, out| drivers::power_sysfs::attr_name(class, dev, idx, out),
@@ -40,6 +74,7 @@ fn task() -> ! {
     let mut registered = false;
     let mut tries = 0u32;
     let mut next = sched::monotonic_ns();
+    let mut watch = BatWatch { pol: batpolicy::Policy::new(BAT_BACKSTOP_MS), next_ms: 0 };
     let mut dryrun_at = if S3_DRYRUN.load(core::sync::atomic::Ordering::Relaxed) { Some(next + 8_000_000_000) } else { None };
     loop {
         if let Some(t) = dryrun_at {
@@ -50,6 +85,7 @@ fn task() -> ! {
             tries += 1;
         }
         drivers::acpi_power::poll();
+        watch.tick(sched::monotonic_ns() / 1_000_000);
         next += 200_000_000;
         sleep_until(next);
     }

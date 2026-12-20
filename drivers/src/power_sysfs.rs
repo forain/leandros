@@ -13,6 +13,12 @@ use crate::acpi_power::{self, BatteryInfo};
 
 static FAKE: AtomicBool = AtomicBool::new(false);
 static FAKE_DUTY: AtomicU32 = AtomicU32::new(500);
+// Test knobs of the fake battery (`acpi_power.fake=1` only): BAT0 `capacity`, `status` and `present`, AC `online`,
+// written from a shell like a battery that drains. Defaults are the old fixed fake: 76 %, discharging, no AC.
+static FAKE_CAP: AtomicU32 = AtomicU32::new(76);
+static FAKE_STATUS: AtomicU32 = AtomicU32::new(acpi_power::ST_DISCHARGING as u32);
+static FAKE_PRESENT: AtomicBool = AtomicBool::new(true);
+static FAKE_AC: AtomicBool = AtomicBool::new(false);
 const FAKE_PERIOD: u32 = 1000;
 
 /// Enable the fake data set (`acpi_power.fake=1`).
@@ -74,8 +80,9 @@ fn kbd_led() -> Option<(String, u32, u32)> {
 
 fn fake_battery() -> BatteryInfo {
     BatteryInfo {
-        present: true, status: acpi_power::ST_DISCHARGING, capacity: 76, energy_units: true,
-        now: 38_000_000, full: 50_000_000, full_design: 54_000_000, rate: 12_000_000,
+        present: FAKE_PRESENT.load(Ordering::Relaxed), status: FAKE_STATUS.load(Ordering::Relaxed) as u8,
+        capacity: FAKE_CAP.load(Ordering::Relaxed), energy_units: true,
+        now: 50_000_000u64 * FAKE_CAP.load(Ordering::Relaxed).min(100) as u64 / 100, full: 50_000_000, full_design: 54_000_000, rate: 12_000_000,
         voltage_now: 11_400_000, voltage_min_design: 11_400_000, cycle_count: 123,
         rechargeable: true, model: "FAKE-BAT".to_string(), serial: "0001".to_string(),
         kind: "Li-ion".to_string(), manufacturer: "LeandrOS".to_string(),
@@ -88,7 +95,7 @@ fn batteries() -> Vec<(usize, BatteryInfo)> {
 }
 
 fn has_ac() -> bool { fake() || acpi_power::ac_present() }
-fn ac_online() -> bool { if fake() { false } else { acpi_power::ac_online().unwrap_or(false) } }
+fn ac_online() -> bool { if fake() { FAKE_AC.load(Ordering::Relaxed) } else { acpi_power::ac_online().unwrap_or(false) } }
 
 /// Hardware backlight `(duty, period)`; the PCH PWM first, then the fake one.
 fn intel_bl() -> Option<(u32, u32)> {
@@ -227,8 +234,18 @@ pub fn read(class: &str, dev: &str, attr: &str, out: &mut [u8]) -> Option<usize>
     Some(put(out, &format!("{}\n", v)))
 }
 
+/// The writable test attributes of the fake battery / AC adapter.
+fn fake_pwr_attr(class: &str, dev: &str, attr: &str) -> bool {
+    fake() && class == "power_supply" && (dev == "BAT0" && matches!(attr, "capacity" | "status" | "present") || dev == "AC" && attr == "online")
+}
+
+/// Batteries and the charger as the critical-battery backstop in the kernel reads them.
+pub fn battery_inputs() -> (Vec<BatteryInfo>, bool) {
+    (batteries().into_iter().map(|(_, b)| b).collect(), has_ac() && ac_online())
+}
+
 pub fn writable(class: &str, dev: &str, attr: &str) -> bool {
-    (class == "backlight" && attr == "brightness"
+    fake_pwr_attr(class, dev, attr) && attrs_of(class, dev).is_some() || (class == "backlight" && attr == "brightness"
         || class == "leds" && (attr == "brightness" || attr == "brightness_hw_changed" && fake() && KBD.lock().is_none()))
         && attrs_of(class, dev).is_some()
 }
@@ -237,6 +254,26 @@ pub fn writable(class: &str, dev: &str, attr: &str) -> bool {
 pub fn write(class: &str, dev: &str, attr: &str, data: &[u8]) -> i32 {
     if !writable(class, dev, attr) { return -13; }
     let Ok(t) = core::str::from_utf8(data) else { return -22 };
+    if class == "power_supply" {
+        let t = t.trim();
+        match attr {
+            "status" => {
+                let st = match t { "Charging" => acpi_power::ST_CHARGING, "Discharging" => acpi_power::ST_DISCHARGING,
+                    "Not charging" => acpi_power::ST_NOT_CHARGING, "Full" => acpi_power::ST_FULL, _ => 0 };
+                FAKE_STATUS.store(st as u32, Ordering::Relaxed);
+                return 0;
+            }
+            _ => {
+                let Ok(v) = t.parse::<u32>() else { return -22 };
+                match attr {
+                    "capacity" => FAKE_CAP.store(v, Ordering::Relaxed),
+                    "present" => FAKE_PRESENT.store(v != 0, Ordering::Relaxed),
+                    _ => FAKE_AC.store(v != 0, Ordering::Relaxed),
+                }
+                return 0;
+            }
+        }
+    }
     let Ok(v) = t.trim().parse::<u32>() else { return -22 };
     if class == "leds" {
         let Some((_, _, max)) = kbd_led() else { return -19 };

@@ -19,6 +19,8 @@ use leandros_libc::{
 #[path = "../../../lib/utmpx/utmpx.rs"]
 mod utmpx;
 mod rootspec;
+#[path = "../../../lib/batpolicy/batpolicy.rs"]
+mod batpolicy;
 use leandros_libc::syscall::{nr, syscall0, syscall2, syscall3, syscall4, syscall5};
 
 const O_CLOEXEC: usize = 0x8_0000;
@@ -334,6 +336,78 @@ unsafe fn sigusr2_pending() -> bool {
     let mut set: u64 = 0;
     syscall2(nr::RT_SIGPENDING, &mut set as *mut u64 as usize, 8);
     set & SIGUSR2_BIT != 0
+}
+
+// ── Critical battery ─────────────────────────────────────────────────────────
+//
+// What upower does with its defaults (low 20 %, critical 5 %, action 2 %), done here because init is the one
+// process that is always up: with nobody logged in, without a desktop, with sysbus dead. `batpolicy` (lib/batpolicy,
+// host-tested) decides; the `leandros-sysbus upower` service runs the same policy to report WarningLevel over D-Bus
+// (that is what COSMIC shows its notification for). At the action level the grace period is `batpolicy::GRACE_MS`; a
+// charger returning cancels it; the end is the normal orderly shutdown (`shutdown_system`). The kernel watches the same
+// readings as a backstop and signals init if the level has been held for 90 s without a shutdown starting.
+
+static mut BAT_POL: batpolicy::Policy = batpolicy::Policy::new(batpolicy::GRACE_MS);
+static mut BAT_NEXT_MS: u64 = 0;
+const BAT_POLL_MS: u64 = 2_000;
+
+/// Read `/sys/class/power_supply/<dev>/<attr>` into `buf`; the text without the trailing newline.
+unsafe fn ps_attr<'a>(dev: &[u8], attr: &[u8], buf: &'a mut [u8; 64]) -> Option<&'a str> {
+    let mut path = [0u8; 96];
+    let prefix = b"/sys/class/power_supply/";
+    let mut n = 0;
+    for part in [&prefix[..], dev, &b"/"[..], attr] {
+        if n + part.len() >= path.len() { return None; }
+        path[n..n + part.len()].copy_from_slice(part);
+        n += part.len();
+    }
+    let got = read_file(&path[..n + 1], buf);
+    if got == 0 { return None; }
+    core::str::from_utf8(&buf[..got]).ok().map(|t| t.trim())
+}
+
+unsafe fn ps_num(dev: &[u8], attr: &[u8]) -> Option<u64> {
+    let mut b = [0u8; 64];
+    ps_attr(dev, attr, &mut b)?.parse::<u64>().ok()
+}
+
+unsafe fn battery_tick(ctl: i32) {
+    let now = monotonic_ms();
+    if now < BAT_NEXT_MS { return; }
+    BAT_NEXT_MS = now + BAT_POLL_MS;
+    let mut bats = [batpolicy::Bat { present: false, status: batpolicy::Status::Unknown, capacity: None, full: 0 }; 4];
+    let mut n = 0;
+    let mut first_pct = 0u32;
+    for i in 0..4u8 {
+        let name = [b'B', b'A', b'T', b'0' + i];
+        let mut b = [0u8; 64];
+        if ps_attr(&name, b"present", &mut b) != Some("1") { continue; }
+        let mut sb = [0u8; 64];
+        let status = batpolicy::Status::parse(ps_attr(&name, b"status", &mut sb).unwrap_or(""));
+        let capacity = ps_num(&name, b"capacity").map(|c| c.min(u32::MAX as u64) as u32);
+        let full = ps_num(&name, b"energy_full").or_else(|| ps_num(&name, b"charge_full")).unwrap_or(0);
+        if n == 0 { first_pct = capacity.unwrap_or(0); }
+        bats[n] = batpolicy::Bat { present: true, status, capacity, full };
+        n += 1;
+    }
+    let ac_online = ps_num(b"AC", b"online") == Some(1);
+    let sample = batpolicy::Sample { bats: &bats[..n], ac_online, uptime_ms: now };
+    let pol = &mut *core::ptr::addr_of_mut!(BAT_POL);
+    match pol.step(now, &sample) {
+        batpolicy::Event::Armed => {
+            write_str("[init] battery at ");
+            write_u32(first_pct);
+            write_str("% and discharging: power-off in 20 s unless the charger returns\n");
+        }
+        batpolicy::Event::Cancelled => write_str("[init] battery power-off cancelled (charger back or charge recovered)\n"),
+        batpolicy::Event::Fire => {
+            write_str("[init] battery critical (");
+            write_u32(first_pct);
+            write_str("%) and no charger for 20 s: power-off\n");
+            shutdown_system(PowerAction::PowerOff, ctl);
+        }
+        batpolicy::Event::None => {}
+    }
 }
 
 /// The orderly shutdown. Never returns.
@@ -708,6 +782,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
         if pid == 0 {
             bt_services();
             daemon_tick();
+            battery_tick(ctl);
             if dm_pid > 0 { mem_guard(&mut guard, dm_pid, login_pid, dm_logger); }
             usleep(250_000);
             continue;
