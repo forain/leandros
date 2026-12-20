@@ -28,7 +28,12 @@ struct Inner {
     clock: i64,
 }
 
-pub struct RamFs { inner: Mutex<Inner>, /** test knob: unlink_x reports this inode (nonzero) as its victim, as if a rename raced the unlink */ pub fake_victim: core::sync::atomic::AtomicU64, /** test knob: run with the new inode number inside create_x/link_x, after the mutation and before it returns */ pub after_create: Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>> }
+pub struct RamFs { inner: Mutex<Inner>, /** test knob: unlink_x reports this inode (nonzero) as its victim, as if a rename raced the unlink */ pub fake_victim: core::sync::atomic::AtomicU64, /** test knob: run with the new inode number inside create_x/link_x, after the mutation and before it returns */ pub after_create: Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>, /** test knobs of the sync / write-back path */ pub probe: Probe }
+
+/// Test knobs of [`RamFs`]: `back` makes it a `WritePolicy::Back` filesystem; `log` records the order of `writepages` ("wp"),
+/// `sync_fs` ("sync(wait)") and `finish` ("finish") calls; `sync_err` / `wp_fail` / `finish_err` make them fail with that errno.
+#[derive(Default)]
+pub struct Probe { pub back: core::sync::atomic::AtomicBool, pub log: Mutex<Vec<&'static str>>, pub sync_err: core::sync::atomic::AtomicI32, pub wp_fail: core::sync::atomic::AtomicI32, pub finish_err: core::sync::atomic::AtomicI32, pub mkwrite_on: core::sync::atomic::AtomicBool, pub mkwrite_err: core::sync::atomic::AtomicI32, pub mkwrite_calls: core::sync::atomic::AtomicUsize }
 
 fn ns_idx(ns: XattrNs) -> u8 { match ns { XattrNs::User => 0, XattrNs::Trusted => 1, XattrNs::Security => 2, XattrNs::System => 3 } }
 fn ns_prefix(i: u8) -> &'static [u8] {
@@ -107,7 +112,7 @@ impl RamFs {
         let mut i = Inner { nodes: BTreeMap::new(), next_ino: 1, next_gen: 0, clock: 1_000_000 };
         let r = i.mk(S_IFDIR | 0o755, 1, &Cx::root(), 0);
         debug_assert_eq!(r, 1);
-        Arc::new(RamFs { inner: Mutex::new(i), fake_victim: core::sync::atomic::AtomicU64::new(0), after_create: Mutex::new(None) })
+        Arc::new(RamFs { inner: Mutex::new(i), fake_victim: core::sync::atomic::AtomicU64::new(0), after_create: Mutex::new(None), probe: Probe::default() })
     }
 }
 
@@ -115,7 +120,7 @@ impl SuperOps for RamFs {
     fn trait_mutations(&self) -> bool { true }
     fn info(&self) -> FsInfo {
         FsInfo { magic: 0x8584_58f6, name: "ramfs", features: FsFeatures(FsFeatures::XATTR),
-                 wpolicy: WritePolicy::Memory, blksize: 4096, max_file: u64::MAX >> 1,
+                 wpolicy: if self.probe.back.load(core::sync::atomic::Ordering::Relaxed) { WritePolicy::Back } else { WritePolicy::Memory }, blksize: 4096, max_file: u64::MAX >> 1,
                  time_gran_ns: 1, name_max: NAME_MAX as u32 }
     }
     fn root(&self) -> Ino { Ino(1) }
@@ -123,7 +128,14 @@ impl SuperOps for RamFs {
         let n = self.inner.lock().nodes.len() as u64;
         Ok(StatFs { magic: 0x8584_58f6, bsize: 4096, files: n, namelen: NAME_MAX as u32, frsize: 4096, ..StatFs::default() })
     }
-    fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
+    fn sync_fs(&self, wait: bool) -> R<()> {
+        self.probe.log.lock().push(if wait { "sync(wait)" } else { "sync(nowait)" });
+        match self.probe.sync_err.load(core::sync::atomic::Ordering::Relaxed) { 0 => Ok(()), e => Err(Errno(e)) }
+    }
+    fn finish(&self) -> R<()> {
+        self.probe.log.lock().push("finish");
+        match self.probe.finish_err.load(core::sync::atomic::Ordering::Relaxed) { 0 => Ok(()), e => Err(Errno(e)) }
+    }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         let i = self.inner.lock();
         let n = i.nodes.get(&ino.0).ok_or(ESTALE)?;
@@ -354,4 +366,14 @@ impl InodeOps for RamFs {
 impl FileOps for RamFs {
     fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { Ok(()) }
 }
-impl AddressSpaceOps for RamFs {}
+impl AddressSpaceOps for RamFs {
+    fn writepages(&self, _ino: Ino, _pages: &[DirtyPage]) -> R<()> {
+        self.probe.log.lock().push("wp");
+        match self.probe.wp_fail.load(core::sync::atomic::Ordering::Relaxed) { 0 => Ok(()), e => Err(Errno(e)) }
+    }
+    fn wants_page_mkwrite(&self) -> bool { self.probe.mkwrite_on.load(core::sync::atomic::Ordering::Relaxed) }
+    fn page_mkwrite(&self, _ino: Ino, _pgoff: u64, _cx: &Cx) -> R<()> {
+        self.probe.mkwrite_calls.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        match self.probe.mkwrite_err.load(core::sync::atomic::Ordering::Relaxed) { 0 => Ok(()), e => Err(Errno(e)) }
+    }
+}

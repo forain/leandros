@@ -442,6 +442,25 @@ fn exec_file_mkwrite(cap: usize, pgoff: u64) -> bool {
     fscore::fast::page_mkwrite(e.port, e.ino, pgoff)
 }
 
+/// mm hook (under the address-space lock, must not sleep): the `page_mkwrite` gate of an inode-backed cap, one table lookup:
+/// 0 writable, 1 SIGBUS, 2 the file system wants its sleeping `page_mkwrite` first (see `mm::vmm::set_file_mkwrite_sleep_hooks`).
+fn exec_file_mkwrite_gate(cap: usize, pgoff: u64) -> u8 {
+    if cap < MMAP_CAP_BASE { return 0; }
+    let i = cap - MMAP_CAP_BASE;
+    if i >= MAX_MMAP_FILES { return 0; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return 0 };
+    fscore::fast::page_mkwrite_gate(e.port, e.ino, pgoff)
+}
+
+/// mm hook, no lock held: the sleeping `page_mkwrite`; false (it failed, ENOSPC and the like) is the store's SIGBUS.
+fn exec_file_mkwrite_sleep(cap: usize, pgoff: u64) -> bool {
+    if cap < MMAP_CAP_BASE { return true; }
+    let i = cap - MMAP_CAP_BASE;
+    if i >= MAX_MMAP_FILES { return true; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return true };
+    fscore::fast::page_mkwrite_sleep(e.port, e.ino, pgoff) >= 0
+}
+
 /// mm hook: may a fault-around neighbour be mapped writable now (its page is already charged)?
 fn exec_file_wnear(cap: usize, pgoff: u64) -> bool {
     if cap < MMAP_CAP_BASE { return false; }
@@ -557,6 +576,7 @@ pub fn init_exec_file_backing() {
                                   drivers::drm_device_interface::hostvis_vma_release);
     mm::vmm::set_file_key_hook(exec_file_key);
     mm::vmm::set_file_mkwrite_hook(exec_file_mkwrite);
+    mm::vmm::set_file_mkwrite_sleep_hooks(exec_file_mkwrite_gate, exec_file_mkwrite_sleep);
     mm::vmm::set_file_wfault_around_hook(exec_file_wfault_around);
     mm::vmm::set_file_wnear_hook(exec_file_wnear);
     mm::vmm::set_vmo_page_hook(vfs::vmo_fault_frames);

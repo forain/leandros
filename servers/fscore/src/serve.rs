@@ -39,6 +39,7 @@ use crate::traits::AddressSpaceOps;
 use crate::types::*;
 
 mod mutate;
+mod sync;
 
 /// `sched::LINK_REDIRECT_ERR` and `VFS_ELINKRACE` as wire replies.
 pub const LINK_REDIRECT_ERR: i64 = -4101;
@@ -269,7 +270,7 @@ impl Files {
     fn sum(&self, f: impl Fn(&FileTab) -> usize) -> usize { self.0[..FSHARDS].iter().map(|s| f(&s.0.lock())).sum() }
 }
 
-struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32 }
+struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32, sbseq: u32 }
 
 /// Cache statistics (`/proc`-style counters for the perf notes).
 #[derive(Default)]
@@ -356,7 +357,6 @@ pub struct Serve {
     /// operations, e.g. to map error codes of replies).
     direct_open: core::sync::atomic::AtomicBool,
     /// Per-inode error state of the generic page-cache path.
-    #[cfg(feature = "kstore")]
     maps: crate::filemap::Mappings,
 }
 
@@ -522,7 +522,6 @@ impl Serve {
             pcread: info.features.has(FsFeatures::PCREAD), nocache: Mutex::new(alloc::collections::BTreeSet::new()), nocache_any: core::sync::atomic::AtomicBool::new(false),
             port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
             owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), fastw: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false),
-            #[cfg(feature = "kstore")]
             maps: crate::filemap::Mappings::new(),
         })
     }
@@ -1174,7 +1173,7 @@ impl Serve {
         let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
         let of = (flags & 3) as u64;
         let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).ok()?;
-        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0 }) {
+        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample() }) {
             Some(slot) => Some(slot as u64),
             None => { self.fs.release(Ino(ino), fh); None }
         }
@@ -1937,7 +1936,7 @@ impl Serve {
             if canon_path == b"/" { if p.is_empty() { p.push(b'/'); } } else { p.extend_from_slice(canon_path); }
             p
         } else { full.to_vec() };
-        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0 };
+        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample() };
        
        
         match self.add_file(f) {

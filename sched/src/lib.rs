@@ -7911,6 +7911,20 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             mm::vmm::file_release(p.cap);
             f
         }
+        mm::vmm::FaultPlan::Mkwrite(p) => {
+            // The file system's page_mkwrite may sleep (block allocation, ENOSPC): never with the address space locked.
+            pk = prof::F_FILE;
+            mm::vmm::file_retain(p.cap);
+            unsafe { unlock_address_space(as_ptr); }
+            let ok = mm::vmm::file_mkwrite_sleep(p.cap, p.pgoff);
+            mm::vmm::file_release(p.cap);
+            if !ok { mm::vmm::Fault::Bus } else {
+                match lock_leader_address_space(pid) {
+                    Some(a) => { unsafe { (*a).grant_mkwrite(&p); unlock_address_space(a); } mm::vmm::Fault::Handled }
+                    None => mm::vmm::Fault::Handled,
+                }
+            }
+        }
         mm::vmm::FaultPlan::Vmo(p) => {
             pk = prof::F_VMO;
             unsafe { unlock_address_space(as_ptr); }

@@ -101,6 +101,8 @@ pub struct ModFs {
     flags: u32,
     /// The table has a `gate` slot: only then may an `Attr` carry `ATTR_GATED`.
     has_gate: bool,
+    /// The module set `KFSI_MKWRITE` and has a `page_mkwrite` slot.
+    has_mkwrite: bool,
     /// Dropped after `kill_sb` returned: the kernel's count of live superblocks of the module.
     _pin: Option<Box<dyn Any + Send + Sync>>,
 }
@@ -123,7 +125,7 @@ impl ModFs {
         if ksb.ops.is_null() { return Err(EIO); }
         let ops = copy_ops(ksb.ops);
         let mut fs = ModFs {
-            has_gate: false, ops, sb: ksb.sb, flags: 0, _pin: pin,
+            has_gate: false, has_mkwrite: false, ops, sb: ksb.sb, flags: 0, _pin: pin,
             info: FsInfo { magic: 0, name, features: FsFeatures(0), wpolicy: WritePolicy::Through, blksize: 4096, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255 },
         };
         // Dropping `fs` on the early return calls kill_sb.
@@ -132,6 +134,7 @@ impl ModFs {
         f(fs.sb, &mut k);
         fs.flags = k.flags;
         fs.has_gate = fs.ops.gate.is_some() && k.flags & KFSI_GATE != 0;
+        fs.has_mkwrite = fs.ops.page_mkwrite.is_some() && k.flags & KFSI_MKWRITE != 0;
         fs.info = FsInfo {
             magic: k.magic, name, features: FsFeatures(k.features),
             wpolicy: match k.wpolicy { 1 => WritePolicy::Back, 2 => WritePolicy::Memory, _ => WritePolicy::Through },
@@ -247,6 +250,7 @@ impl SuperOps for ModFs {
     fn has_ioctl(&self) -> bool { self.flags & KFSI_HAS_IOCTL != 0 }
     fn has_gate(&self) -> bool { self.has_gate }
     fn shutdown(&self) { if let Some(f) = self.ops.shutdown { f(self.sb) } }
+    fn finish(&self) -> R<()> { match self.ops.finish { None => Ok(()), Some(f) => match f(self.sb) { 0 => Ok(()), r => Err(e(r)) } } }
     fn bind_serve(&self, serve: alloc::sync::Weak<dyn Any + Send + Sync>) {
         let mut g = BOUND.lock();
         g.retain(|b| b.0 != self.sb);
@@ -526,6 +530,10 @@ impl FileOps for ModFs {
 }
 
 impl AddressSpaceOps for ModFs {
+    fn wants_page_mkwrite(&self) -> bool { self.has_mkwrite }
+    fn page_mkwrite(&self, ino: Ino, pgoff: u64, _cx: &Cx) -> R<()> {
+        match self.ops.page_mkwrite { Some(f) if self.has_mkwrite => match f(self.sb, ino.0, pgoff) { 0 => Ok(()), r => Err(e(r)) }, _ => Ok(()) }
+    }
     fn invalidate(&self, ino: Ino, off: u64, len: u64) { if let Some(f) = self.ops.invalidate { f(self.sb, ino.0, off, len) } }
     fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
         let f = self.ops.writepages.ok_or(EOPNOTSUPP)?;

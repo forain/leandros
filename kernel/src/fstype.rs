@@ -166,7 +166,7 @@ pub fn init() {
     let _ = register(def("fuse", NODEV, Some(sc::mount_fuse), Some(sc::umount_fuse), None));
     let _ = register(def("fuseblk", HIDDEN, None, None, None));
     #[cfg(feature = "drv-xfs-fs")]
-    let _ = register(def("xfs", 0, Some(sc::mount_xfs), Some(umount_serve), None));
+    let _ = register(def("xfs", 0, Some(sc::mount_xfs), Some(umount_serve), Some(remount_serve)));
     let _ = register(def("f2fs", 0, Some(sc::mount_f2fs), Some(sc::umount_f2fs), Some(sc::remount_f2fs)));
     for n in ["proc", "sysfs", "devtmpfs", "devpts", "mqueue", "cgroup2"] {
         // Alias-mounted trees: do_mount's alias path serves them; listed here for /proc/filesystems and fsopen.
@@ -205,11 +205,18 @@ pub fn dev_mounted(dev: usize) -> bool {
     MOUNTS.lock().iter().any(|m| m.dev == Some(dev)) || fscore::detach::dev_busy(dev)
 }
 
+/// Dirty pages of a writable `Back` mount go to its server before the page-cache range is dropped and the server shut down
+/// (the unmount of a mount that was never synced must not lose them). Other mounts have their own handlers: no double flush.
+fn sync_before_shutdown(sv: &fscore::serve::Serve) {
+    if sv.info.wpolicy == fscore::WritePolicy::Back && !sv.is_ro() && !sv.info.features.has(fscore::FsFeatures::REMOTE) { let _ = sv.sync_mount(); }
+}
+
 /// Final teardown of a Serve mount: server shutdown (sync), pages dropped, port closed, fence lifted. Dropping the
 /// `ServeMnt` afterwards releases the type (module) pin.
 fn serve_finalize(m: &ServeMnt, range: Option<(u64, u64)>) {
     fscore::fast::detach(m.port);
     fscore::serve::unregister(m.port);
+    sync_before_shutdown(&m.serve);
     m.serve.shutdown();
     if let Some((lo, hi)) = range { mm::pagecache::drop_range(lo, hi); }
     ipc::port::close(m.port);
@@ -281,6 +288,15 @@ impl fscore::fast::FastFs for ServeFast {
             Some((ino, false, fh, ..)) => match sv.fs.fsync(fscore::Ino(ino), fh, datasync) { Ok(()) => 0, Err(e) => e.neg() as isize },
             _ => -9,
         }
+    }
+    // A file system that asks for it (`wants_page_mkwrite`) is called, sleeping, before a clean shared page becomes writable:
+    // its blocks are allocated or reserved here and an error (ENOSPC) is the store's SIGBUS. Every other one is not asked.
+    fn page_mkwrite_sleeps(&self, port: u32, _ino: u64) -> bool {
+        !self.remote && fscore::serve::get(port).map_or(false, |sv| sv.fs.wants_page_mkwrite())
+    }
+    fn page_mkwrite_sleep(&self, port: u32, ino: u64, pgoff: u64) -> isize {
+        let Some(sv) = fscore::serve::get(port) else { return -5 };
+        match sv.fs.page_mkwrite(fscore::Ino(ino), pgoff, &fscore::Cx::root()) { Ok(()) => 0, Err(e) => e.neg() as isize }
     }
     fn flush_file(&self, port: u32, file_id: u64) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
@@ -375,6 +391,8 @@ fn serve_mount_pinned(
         Err(e) => { ipc::port::close(port); return Err(e); }
     };
     let remote = fs.info().features.has(fscore::FsFeatures::REMOTE);
+    let fs_wpolicy_back = fs.info().wpolicy == fscore::WritePolicy::Back;
+    let fs_rdonly = fs.info().features.has(fscore::FsFeatures::RDONLY);
     let fs_for_bind = fs.clone();
     let sv = fscore::serve::Serve::new(fs, mp);
     fs_for_bind.bind_serve(Arc::downgrade(&sv) as alloc::sync::Weak<dyn core::any::Any + Send + Sync>);
@@ -391,7 +409,8 @@ fn serve_mount_pinned(
     vfs_server::register_mount(mp, port, devstr, ty.name());
     if ro { vfs_server::set_mount_rdonly_by_port(port, true); }
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, if remote { &SERVE_FAST_REMOTE } else { &SERVE_FAST }); }
-    if remote { start_remote_flusher(); }
+    // Writable local Back mounts (a server whose `writepages` writes the device) share the flusher thread of FUSE.
+    if remote || (!ro && fs_wpolicy_back && !fs_rdonly) { start_remote_flusher(); }
     Ok(port)
 }
 
@@ -405,10 +424,13 @@ fn remote_flusher() -> ! {
     }
     let mut next_sync = sched::monotonic_ns() + 5_000_000_000;
     let mut was_dirty = false;
+    // Per-mount state of the flusher of writable local Back mounts (port -> state), only touched by this thread.
+    let mut local: Vec<(u32, fscore::syncer::FlushState)> = Vec::new();
     loop {
         sched::kthread::msleep(100);
         let f = unsafe { arch_interrupt_save() };
         crate::syscall::drain_map_holds();
+        flush_local_back(&mut local, sched::monotonic_ns());
         // Every 5 s; only dirty pages that were already dirty at the previous round (Linux writes pages older than
         // dirty_expire, not each one at once: a writeback-cache file's data waits for its close / fsync / this age).
         if sched::monotonic_ns() >= next_sync {
@@ -423,6 +445,57 @@ fn remote_flusher() -> ! {
         }
         unsafe { arch_interrupt_restore(f) };
     }
+}
+
+/// One round of the periodic flusher for the writable local `Back` mounts: each mount writes the pages that stayed dirty a
+/// whole period (or too many of them), then its server forces its log (`sync_fs(false)`). Read-only, REMOTE (FUSE, above)
+/// and non-`Back` mounts are skipped; nothing here takes a lock across a server call.
+fn flush_local_back(st: &mut Vec<(u32, fscore::syncer::FlushState)>, now: u64) {
+    let mounts: Vec<Arc<fscore::serve::Serve>> = MOUNTS.lock().iter().map(|m| m.serve.clone())
+        .filter(|sv| sv.info.wpolicy == fscore::WritePolicy::Back && !sv.info.features.has(fscore::FsFeatures::REMOTE)).collect();
+    st.retain(|(p, _)| mounts.iter().any(|sv| sv.port() == *p));
+    for sv in mounts {
+        let p = sv.port();
+        let i = match st.iter().position(|e| e.0 == p) { Some(i) => i, None => { st.push((p, fscore::syncer::FlushState::new(now))); st.len() - 1 } };
+        sv.flush_tick(&mut st[i].1, now);
+    }
+}
+
+/// Mounts the reboot path finishes: generic `Serve` mounts that are writable now. FUSE (its daemon), overlay (its upper layer
+/// is a mount of its own) and f2fs (own `shutdown_all`) are not here.
+fn finalizable() -> Vec<Arc<fscore::serve::Serve>> {
+    MOUNTS.lock().iter().map(|m| m.serve.clone())
+        .filter(|sv| !sv.is_ro() && !sv.info.features.has(fscore::FsFeatures::REMOTE) && !sv.info.features.has(fscore::FsFeatures::RDONLY) && sv.info.name != "overlay")
+        .collect()
+}
+
+struct FinMount(Arc<fscore::serve::Serve>);
+impl fscore::syncer::FinalJob for FinMount {
+    fn name(&self) -> alloc::string::String { alloc::format!("{}@{}", self.0.info.name, self.0.pfx()) }
+    fn run(&self) -> fscore::R<()> { self.0.finalize() }
+}
+
+/// Reboot, poweroff and kexec: every writable served mount stops taking mutations, is written back and told to finish
+/// (`SuperOps::finish`). One thread per mount; the mounts together get `FINALIZE_LIMIT_NS`, a mount that does not answer
+/// is abandoned so it cannot hold the reboot. Returns (mount, outcome) per mount.
+pub fn finalize_serve_mounts() -> Vec<(alloc::string::String, fscore::syncer::Outcome)> {
+    let jobs: Vec<Arc<dyn fscore::syncer::FinalJob>> = finalizable().into_iter().map(|sv| Arc::new(FinMount(sv)) as Arc<dyn fscore::syncer::FinalJob>).collect();
+    if jobs.is_empty() { return Vec::new(); }
+    fscore::syncer::finalize_all(
+        jobs,
+        &|body| sched::kthread::spawn("fs-final", body).map(|t| alloc::boxed::Box::new(move |ns| t.join_timeout(ns)) as fscore::syncer::Waiter),
+        &|| sched::monotonic_ns(),
+        fscore::syncer::FINALIZE_LIMIT_NS,
+    )
+}
+
+/// `RemountFn` of the generic Serve types: going read-only writes everything back and has the server finish (the same steps
+/// as an unmount, the mount stays); an error refuses the remount. The server flips `Serve::set_ro` itself.
+pub(crate) fn remount_serve(_prefix: &str, port: u32, ro: bool, _flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
+    if !ro { return Some(0); }
+    let sv = fscore::serve::get(port)?;
+    if sv.is_ro() || sv.info.features.has(fscore::FsFeatures::REMOTE) { return Some(0); }
+    Some(match sv.prepare_ro() { Ok(()) => 0, Err(e) => e.neg() as isize })
 }
 
 /// Start the write-back task of REMOTE file systems (first remote mount).
@@ -449,6 +522,7 @@ pub fn serve_unmount(mp: &str) -> bool {
         }
     };
     fscore::serve::unregister(m.port);
+    sync_before_shutdown(&m.serve);
     m.serve.shutdown();
     if let Some((lo, hi)) = fscore::fast::key_range_of_port(m.port) { mm::pagecache::drop_range(lo, hi); }
     vfs_server::unregister_mount(mp);
