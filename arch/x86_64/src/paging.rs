@@ -472,15 +472,17 @@ unsafe fn irq_restore(was_on: bool) {
 }
 
 /// Test hook (`ktest=tlback`): when armed, records whether IRQs are masked between taking a
-/// request and the CR3 reload. 0 unset, 1 masked, 2 enabled.
-static ACK_PROBE_ARMED: AtomicBool = AtomicBool::new(false);
+/// request and the CR3 reload. 0 unset, 1 masked, 2 enabled. Armed for one CPU (index + 1), so that an
+/// acknowledgement on another CPU cannot overwrite the result.
+static ACK_PROBE_ARMED: AtomicUsize = AtomicUsize::new(0);
 static ACK_PROBE_IF: AtomicUsize = AtomicUsize::new(0);
 
 /// Only reached with a request pending, never on the no-request path.
 #[cold]
 #[inline(never)]
 fn ack_probe() {
-    if !ACK_PROBE_ARMED.load(Ordering::Relaxed) { return; }
+    let armed = ACK_PROBE_ARMED.load(Ordering::Relaxed);
+    if armed == 0 || armed != this_cpu() + 1 { return; }
     let f: u64;
     unsafe { core::arch::asm!("pushfq", "pop {f}", f = out(reg) f); }
     ACK_PROBE_IF.store(if f & 0x200 != 0 { 2 } else { 1 }, Ordering::Relaxed);
@@ -489,29 +491,39 @@ fn ack_probe() {
 /// `ktest=tlback`: post a request to this CPU with IRQs enabled, ack it through `service_flush` and then through
 /// `arch_set_page_table`. Returns (IRQs were masked in the ack window of each path, IRQs enabled again afterwards).
 pub fn ktest_ack_irq_state() -> (bool, bool, bool) {
-    let c = this_cpu();
-    if c >= TRACK { return (false, false, false); }
-    let (mut a, mut b, mut after) = (false, false, true);
+    fn irqs_on() -> bool {
+        let f: u64;
+        unsafe { core::arch::asm!("pushfq", "pop {f}", f = out(reg) f); }
+        f & 0x200 != 0
+    }
+    /// One path with a request pending and IRQs on: (probe value, IRQs on afterwards).
+    unsafe fn one(path: unsafe fn()) -> (usize, bool) {
+        // A real shootdown IPI can take the request between `sti` and the call; the probe then stays 0: again.
+        for _ in 0..100 {
+            let c = this_cpu();
+            if c >= TRACK { break; }
+            ACK_PROBE_IF.store(0, Ordering::Relaxed);
+            ACK_PROBE_ARMED.store(c + 1, Ordering::Relaxed);
+            FLUSH_REQ[c].store(true, Ordering::SeqCst);
+            core::arch::asm!("sti", options(nostack));
+            path();
+            let on = irqs_on();
+            core::arch::asm!("cli", options(nostack));
+            ACK_PROBE_ARMED.store(0, Ordering::Relaxed);
+            let v = ACK_PROBE_IF.load(Ordering::Relaxed);
+            if v != 0 { return (v, on); }
+        }
+        (0, false)
+    }
+    unsafe fn by_service() { service_flush(); }
+    unsafe fn by_switch() { arch_set_page_table(arch_get_current_root()); }
     unsafe {
         let was = irq_off();
-        ACK_PROBE_ARMED.store(true, Ordering::Relaxed);
-        ACK_PROBE_IF.store(0, Ordering::Relaxed);
-        FLUSH_REQ[c].store(true, Ordering::SeqCst);
-        core::arch::asm!("sti", options(nomem, nostack));
-        service_flush(c);
-        a = ACK_PROBE_IF.load(Ordering::Relaxed) == 1;
-        after &= { let f: u64; core::arch::asm!("pushfq", "pop {f}", f = out(reg) f); f & 0x200 != 0 };
-        core::arch::asm!("cli", options(nomem, nostack));
-        ACK_PROBE_IF.store(0, Ordering::Relaxed);
-        FLUSH_REQ[c].store(true, Ordering::SeqCst);
-        core::arch::asm!("sti", options(nomem, nostack));
-        arch_set_page_table(arch_get_current_root());
-        b = ACK_PROBE_IF.load(Ordering::Relaxed) == 1;
-        after &= { let f: u64; core::arch::asm!("pushfq", "pop {f}", f = out(reg) f); f & 0x200 != 0 };
-        ACK_PROBE_ARMED.store(false, Ordering::Relaxed);
-        if !was { core::arch::asm!("cli", options(nomem, nostack)); }
+        let (a, on_a) = one(by_service);
+        let (b, on_b) = one(by_switch);
+        irq_restore(was);
+        (a == 1, b == 1, on_a && on_b)
     }
-    (a, b, after)
 }
 
 /// Take and perform this CPU's pending flush request, if any. Used by the
@@ -521,13 +533,17 @@ pub fn ktest_ack_irq_state() -> (bool, bool, bool) {
 /// The acknowledgement (generation bump) and the CR3 reload are one unit: the initiator reuses the
 /// memory as soon as it sees the new generation, so an interrupt handler running in between would
 /// still use the old translations. Callers may have IRQs on; they are masked from the moment a
-/// request is seen until the reload is done. The no-request path stays one relaxed load.
+/// request is seen until the reload is done, and the CPU is looked up again under the mask: a caller
+/// preempted and moved after the first look would otherwise acknowledge for a CPU whose TLB it does
+/// not flush. The no-request path stays one relaxed load.
 #[inline]
-fn service_flush(c: usize) -> bool {
+fn service_flush() -> bool {
+    let c = this_cpu();
     if c >= TRACK { return false; }
     if !FLUSH_REQ[c].load(Ordering::Relaxed) { return false; }
     let was = unsafe { irq_off() };
-    let took = FLUSH_REQ[c].swap(false, Ordering::AcqRel);
+    let c = this_cpu();
+    let took = c < TRACK && FLUSH_REQ[c].swap(false, Ordering::AcqRel);
     if took {
         ack_probe();
         FLUSH_GEN[c].fetch_add(1, Ordering::SeqCst);
@@ -551,7 +567,7 @@ pub fn tlb_shootdown_irq_body() {
 #[no_mangle]
 pub extern "C" fn arch_tlb_service_pending() {
     if super::smp::active_cpu_count() <= 1 { return; }
-    if service_flush(this_cpu()) {
+    if service_flush() {
         mm::paging::tlbstat::SERVICED.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -674,14 +690,13 @@ fn flush_remote_poll(t: &mut mm::paging::FlushTicket) -> bool {
 unsafe fn flush_remote_wait(t: &mut mm::paging::FlushTicket) -> bool {
     use mm::paging::tlbstat as ts;
     if t.mask == 0 { return true; }
-    let me = this_cpu();
     let t0 = ts::now_ns();
     let mut spins = 0usize;
     let mut ok = true;
     while !flush_remote_poll(t) {
         // Two initiators waiting on each other with IRQs masked would each
         // time out; answer requests aimed at this CPU while waiting.
-        service_flush(me);
+        service_flush();
         core::hint::spin_loop();
         spins += 1;
         if spins > ACK_SPINS {
@@ -849,7 +864,8 @@ pub unsafe extern "C" fn arch_set_page_table(root: usize) {
             let c = this_cpu();
             if c < TRACK && mm::paging::TLB_OFF.load(Ordering::Relaxed) & 4 == 0 && FLUSH_REQ[c].load(Ordering::Relaxed) {
                 let was = irq_off();
-                if FLUSH_REQ[c].swap(false, Ordering::AcqRel) {
+                let c = this_cpu();
+                if c < TRACK && FLUSH_REQ[c].swap(false, Ordering::AcqRel) {
                     ack_probe();
                     FLUSH_GEN[c].fetch_add(1, Ordering::SeqCst);
                 }
