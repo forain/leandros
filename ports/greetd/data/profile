@@ -143,11 +143,6 @@ export COSMIC_BACKEND COSMIC_RENDER_DEVICE
 COSMIC_DISABLE_XWAYLAND=1
 export COSMIC_DISABLE_XWAYLAND
 
-LEANDROS_INPUT_TRACE=1
-export LEANDROS_INPUT_TRACE
-LEANDROS_INPUT_TRACE_DIR=/tmp
-export LEANDROS_INPUT_TRACE_DIR
-
 COSMIC_DISABLE_SYNCOBJ=1
 # Clients (greeter, applets, launcher, settings, ...) draw their widgets with
 # iced's wgpu renderer on the same GPU path: gpu-env exports ICED_BACKEND=wgpu
