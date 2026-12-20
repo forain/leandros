@@ -3314,13 +3314,15 @@ fn proc_root_on_synth(dir: &[u8]) -> bool { dir == b"/proc" && PROC_SYNTH_ON.loa
 /// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
 /// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
 #[derive(Clone, Copy)]
-enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), DropCaches, MapCount, FailNth, Duid, CdevSelf }
+enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf }
 fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
     match path {
         b"/proc/sys/vm/drop_caches" => return Some(SysK::DropCaches),
         b"/proc/sys/vm/max_map_count" => return Some(SysK::MapCount),
         // Test-only (mm/src/failinj.rs): exists only when booted with mm.failinj=1.
         b"/proc/sys/vm/failnth" if mm::failinj::ENABLED.load(core::sync::atomic::Ordering::Relaxed) => return Some(SysK::FailNth),
+        // Test-only (mm/src/kfail.rs): exists only when booted with kmem.failinj=1.
+        b"/proc/sys/vm/kfail" if mm::kfail::ENABLED.load(core::sync::atomic::Ordering::Relaxed) => return Some(SysK::KFail),
         b"/proc/sys/kernel/pid_max" => return Some(SysK::PidMax),
         b"/proc/sys/net/ipv6/dhcp6_duid" => return Some(SysK::Duid),
         b"/proc/sys/kernel/cdev_selftest" if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) => return Some(SysK::CdevSelf),
@@ -3336,6 +3338,7 @@ pub fn proc_sys_files() -> alloc::vec::Vec<alloc::string::String> {
     v.push(alloc::string::String::from("sys/vm/drop_caches"));
     v.push(alloc::string::String::from("sys/vm/max_map_count"));
     if mm::failinj::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/failnth")); }
+    if mm::kfail::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/kfail")); }
     v.push(alloc::string::String::from("sys/kernel/pid_max"));
     v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
     if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) { v.push(alloc::string::String::from("sys/kernel/cdev_selftest")); }
@@ -3369,6 +3372,14 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
         SysK::FailNth => {
             for (i, v) in mm::failinj::status().iter().enumerate() {
+                if i != 0 { out.push(b' '); }
+                let l = oom_text((*v).min(i32::MAX as usize) as i32, &mut d); out.extend_from_slice(&d[..l]);
+                if out.last() == Some(&b'\n') { out.pop(); }
+            }
+            out.push(b'\n');
+        }
+        SysK::KFail => {
+            for (i, v) in mm::kfail::status().iter().enumerate() {
                 if i != 0 { out.push(b' '); }
                 let l = oom_text((*v).min(i32::MAX as usize) as i32, &mut d); out.extend_from_slice(&d[..l]);
                 if out.last() == Some(&b'\n') { out.pop(); }
@@ -3439,10 +3450,21 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
             Ok(count)
         }
         SysK::FailNth => {
-            let n = num(trim_nl(&data[..count.min(15)]))? as usize;
+            // "N" (any site) or "N <site>" (pagevec fork written split bounce heap): only that site counts and fails.
+            let t = trim_nl(&data[..count.min(31)]);
+            let (ns, site) = match t.iter().position(|&c| c == b' ') { Some(i) => (&t[..i], Some(&t[i + 1..])), None => (t, None) };
+            let n = num(ns)? as usize;
+            let mask = match site {
+                None => mm::failinj::ALL,
+                Some(s) => match mm::failinj::site_by_name(s) { Some(i) => 1usize << i, None => return Err(-22) },
+            };
             let root = sched::with_address_space(pid, |a| a.root()).unwrap_or(0);
-            mm::failinj::arm(root, n);
+            mm::failinj::arm(root, n, mask);
             Ok(count)
+        }
+        SysK::KFail => {
+            let tg = sched::tgid_of(pid) as u32;
+            mm::kfail::command(tg, trim_nl(&data[..count.min(63)])).map(|_| count)
         }
         SysK::PidMax => {
             sched::set_pid_max(num(trim_nl(&data[..count.min(15)]))?).map(|_| count).map_err(|e| e as i32)
@@ -8287,6 +8309,9 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     w.s("\noom_killed_pages "); w.i(sched::oom::killed_pages() as isize);
     w.s("\noom_user_refused "); w.i(mm::buddy::user_refused() as isize);
     w.s("\noom_fork_refused "); w.i(mm::buddy::admit_refused() as isize);
+    for (n, v) in ["entered", "retries", "recovered", "null", "nowait"].iter().zip(mm::slab::slow_stats()) {
+        w.s("\noom_kslow_"); w.s(n); w.s(" "); w.i(v as isize);
+    }
     w.s("\nlargest_free_order "); w.i(mm::buddy::largest_free_order().map_or(-1, |o| o as isize));
     w.s("\nreserve_pages "); w.i(mm::buddy::reserve_pages() as isize);    w.s("\ntmpfs_pages "); w.i(tmpfs_used_pages() as isize);
     w.s("\ntmpfs_budget_pages "); w.i(tmpfs_budget_pages() as isize);
@@ -9097,7 +9122,7 @@ pub fn set_proc_i915(f: fn() -> Option<alloc::string::String>) {
 /// `/proc/klog` source: the newest part of the kernel's RAM log ring.
 static PROC_KLOG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-pub fn set_proc_klog(f: fn() -> alloc::vec::Vec<u8>) {
+pub fn set_proc_klog(f: fn(&mut dyn FnMut(&[u8]) -> bool) -> bool) {
     PROC_KLOG.store(f as usize, core::sync::atomic::Ordering::Release);
 }
 
@@ -9115,11 +9140,32 @@ fn gen_klog_ram() -> Option<VnodeKind> {
     proc_snapshot(b"/tmp/.klog_ram", if f() { b"1\n" } else { b"0\n" }, false)
 }
 
-fn gen_klog() -> Option<VnodeKind> {
+/// ENOENT when unregistered, ENOMEM when the snapshot pages or a slot could not be had.
+/// The ring goes into the snapshot page by page: no contiguous kernel buffer.
+fn gen_klog() -> Result<VnodeKind, i64> {
     let f = PROC_KLOG.load(core::sync::atomic::Ordering::Acquire);
-    if f == 0 { return None; }
-    let f: fn() -> alloc::vec::Vec<u8> = unsafe { core::mem::transmute(f) };
-    proc_snapshot(b"/tmp/.klog", &f(), false)
+    if f == 0 { return Err(-2); }
+    let f: fn(&mut dyn FnMut(&[u8]) -> bool) -> bool = unsafe { core::mem::transmute(f) };
+    let mut tmp = TMP_FILES.lock();
+    let idx = tmp_free_slot(&mut *tmp).ok_or(-12i64)?;
+    tmp.claim(idx, b"", true);
+    tmp.set_path(idx, b"/tmp/.klog");
+    let mut vmos = TMP_VMOS.lock();
+    if let Some(old) = vmos[idx].take() { let _ = vmo_free_owned(old); }
+    let mut vmo = TmpVmo::new_owned(false);
+    let mut off = 0usize;
+    let ok = f(&mut |c: &[u8]| {
+        if mm::failinj::fail(mm::failinj::PAGEVEC) { return false; } // test-only injection (mm.failinj=1)
+        match unsafe { vmo_copy_in(&mut vmo, off, c.as_ptr(), c.len(), false) } {
+            Ok(n) if n == c.len() => { off += n; true }
+            _ => false,
+        }
+    });
+    if !ok { let _ = vmo_free_owned(vmo); drop(vmos); tmp.release(idx); return Err(-12); }
+    vmo.len = off;
+    tmp[idx].len = off;
+    if !vmo.pages.is_empty() { vmos[idx] = Some(vmo); }
+    Ok(VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 })
 }
 
 /// `/proc/v3d_headless` (status line) and `/proc/v3d_headless_fb` (raw surface) source, set by
@@ -11549,8 +11595,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             }
         } else if lookup_path == b"/proc/klog" {
             match gen_klog() {
-                Some(v) => v,
-                None    => return err_reply(-2),
+                Ok(v)  => v,
+                Err(e) => return err_reply(e as i32),
             }
         } else if lookup_path == b"/proc/leandros_sd" {
             match gen_leandros_sd() {
@@ -19038,6 +19084,8 @@ fn dyn_dev_meta(major: u32, minor: u32) -> xattr::FileMeta {
         // net server records per open whether it was opened for writing and
         // refuses mutating ioctls on a read-only open (EPERM).
         (NETCTL_MAJOR, NETCTL_MINOR) => xattr::FileMeta { mode: S_IFCHR | 0o664, uid: 0, gid: GID_NETDEV },
+        // /dev/bus/usb/BBB/DDD (usbfs, major 189): raw USB access, root only.
+        (189, _) => xattr::FileMeta { mode: S_IFCHR | 0o600, uid: 0, gid: 0 },
         // /dev/i2c-N (major 89): root only, as the SMBus/I2C buses carry DIMM SPDs, the EC and the battery.
         (89, _) => xattr::FileMeta { mode: S_IFCHR | 0o600, uid: 0, gid: 0 },
         // /dev/hci0: raw HCI, only btd (root) opens it (docs/servers/bluetooth.md A).

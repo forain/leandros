@@ -147,15 +147,12 @@ pub fn sys_delete_module(name: usize, _flags: usize) -> isize {
     if left != 0 { return zombie(m.id, s, "ungated registrations left"); }
     registry::forget_regs(m.id);
     let pages = registry::take_pages(m.id);
-    // One range unmap (one shootdown). If a remote CPU may still hold a stale entry, leak the
-    // frames rather than hand them back to the buddy allocator.
-    let acked = unsafe { mm::kmodwin::unmap(m.base, (m.size + 4095) / 4096) };
-    if acked {
-        for &(_, p) in &pages { mm::buddy::free(p, 0); }
-    } else {
-        drivers::pci::serial_debug(&alloc::format!("[kmod] {} TLB shootdown unacked: leaking {} frames\n", s, pages.len()));
+    // One range unmap (one shootdown) on every CPU. If a CPU has not acknowledged it yet, the frames and the slot stay
+    // parked and are released when it does: nothing is handed back while a stale translation may exist.
+    let frames: Vec<usize> = pages.iter().map(|&(_, p)| p).collect();
+    if !mm::kmodwin::unmap_and_free(m.base, m.size, &frames) {
+        drivers::pci::serial_debug(&alloc::format!("[kmod] {} TLB shootdown unacked: {} frames and the slot parked\n", s, pages.len()));
     }
-    mm::kmodwin::release(m.base, m.size);
     registry::remove(m.id);
     gate::remove(m.id);
     drivers::pci::serial_debug(&alloc::format!("[kmod] {} unloaded id {} exit rc {} in {} ms, {} pages freed\n",

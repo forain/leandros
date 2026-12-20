@@ -31,6 +31,7 @@ Options:
                              blkflush host:blkflushtest.py + usbflushtest.py (usb-storage FUA/fsync; virtio-blk cache=writeback + nvme VWC=1: F_FLUSH / Flush+FUA used, fsync claim survives a SIGKILL x3)
                              blkpgreg host:blkpgregtest.py alone (runtime GPT + BLKRRPART/BLKPG: new partition mounts, EBUSY, delete -> ENXIO)
                              xfsro    host:xfsrotest.py alone (XFS read-only server, gate G1: factory images xs/xr/xsp mounted ro, tree vs the Linux oracle manifest, write fence)
+                             xfsrwmnt host:xfsrwmnt.py alone (XFS read-write mount, xfs.rw=1: gate, owned write fence, setattr, fsync reaches the log, umount leaves a clean log; xfs.rw=0 images bit-identical; xfs_repair -n + Linux loop mount of the image FILES)
                              xfsrecov host:xfsrecov.py alone (XFS ro mount of DIRTY logs: in-memory replay, tree vs the Linux-recovered oracle, image hashes unchanged, write fence)
                              rpi5check host:rpi5checktest.py (cargo check of the --features rpi5 kernel)
                              hdmiaud   host:hdmiaudtest.py (cargo test of drivers/hdmi-audio-tests, host only)
@@ -67,6 +68,9 @@ Options:
                              sleepstress host:sleepstresstest.py alone (ktest=sleepstress: timed sleepers never stall; opt-in)
                              ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
                              kstackguard host:kstackguardtest.py alone (ktest=kstackguard: guarded kernel stacks; opt-in)
+                             kvalow   host:kvalowtest.py alone (ktest=kvalow: kva page tables under memory pressure with an unmap parked; opt-in)
+                             kmodflush host:kmodflushtest.py alone (ktest=kmodflush: module window unmap from a process root flushes every CPU; opt-in)
+                             tlback   host:tlbacktest.py alone (ktest=tlback: the TLB-flush ack runs with IRQs masked; opt-in)
                              kstackrace host:kstackracetest.py alone (ktest=kstackrace: concurrent kstack allocs into fresh 2 MiB regions; opt-in)
                              stackoverflow host:stackoverflowtest.py alone (ktest=stackoverflow: deliberate overflow must print the guard report; opt-in)
                              kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test; opt-in, not in the default run)
@@ -433,6 +437,7 @@ SPLIT_PARTS = [
         ("host:f2fsckpttest.py --cpfsync", 0.2),
         ("host:f2fsckpttest.py --cpfsync --cpfail 1", 0.1),
         ("host:f2fsckpttest.py --cpfsync --cpfail 2", 0.1),
+        ("host:f2fsckpttest.py --cpseq", 0.1),
         ("host:f2fsckpttest.py --rfnid", 0.03)]),
 ]
 PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
@@ -461,7 +466,10 @@ ALONENEW = [
                 "host:kexecfdttest.py",
                 "host:kexectrybootest.py",
                 "host:kstackguardtest.py",
+                "host:kmodflushtest.py",
                 "host:kstackracetest.py",
+                "host:tlbacktest.py",
+                "host:kvalowtest.py",
                 "host:ksyncsleeptest.py",
                 "host:ksynctest.py",
                 "host:linkmontest.py",
@@ -507,6 +515,18 @@ ALONEFLAKY = [
                 "host:rootstricttest.py",
 ]
 
+# An overlay workdir whose directory got a recycled inode number (lane ovlwork): the `work` directory the mount makes
+# must be visible (a negative dentry of the number's previous owner hid it) and counted in st_nlink. `sync` commits a
+# checkpoint, after which f2fs hands the freed numbers out again.
+OVLREUSE = ("B=/home/.ovlreuse; hid=0; nl=0; i=0; while [ $i -lt 40 ]; do i=$((i+1)); mkdir -p $B/L $B/U $B/W $B/M; "
+            "mount -t overlay ovl -o lowerdir=$B/L,upperdir=$B/U,workdir=$B/W $B/M || { echo mount failed; hid=99; break; }; "
+            "ls -d $B/W/work >/dev/null 2>&1 || hid=$((hid+1)); [ \"$(stat -c %h $B/W)\" = 3 ] || nl=$((nl+1)); "
+            "umount $B/M; rm -rf $B 2>/dev/null; [ -d $B ] && { echo 2 > /proc/sys/vm/drop_caches; ls $B/W; rm -rf $B; }; sync; done; "
+            "echo \"ovlreuse: hidden=$hid nlink=$nl of $i\"; [ $hid = 0 ] && [ $nl = 0 ]")
+OVLLOOP = ("( while [ ! -e /tmp/.ovlstop ]; do sync; sleep 0.2; done ) & bad=0; i=0; while [ $i -lt 8 ]; do i=$((i+1)); "
+           "/bin/ovltest > /tmp/.ovlout 2>&1 || { bad=$((bad+1)); grep 'FAIL\\|work_clean:' /tmp/.ovlout; }; done; "
+           "touch /tmp/.ovlstop; wait; rm -f /tmp/.ovlstop /tmp/.ovlout; echo \"ovlloop: $bad of $i passes failed\"; [ $bad = 0 ]")
+
 SUITES = {
     "alonefast": ALONENEW,  # = the alonesuites commands inside regress
     "alonenew": ALONENEW + ALONENIGHT + ALONEFLAKY,
@@ -536,6 +556,7 @@ SUITES = {
     "waitreap": ["/bin/sigchldtest", "/bin/waittest", "/bin/jobtest", "/bin/pthreadtest churn 500"],
     # lane futexpoll: futex + poll lost-wake guard alone.
     "futex": ["/bin/futextest"],
+    "forktest": ["/bin/forktest"],  # lane tlbfix: fork/exit alone (shootdown ack path)
     # lane x86exit: sysretq syscall exit (x86_64; fine on aarch64 too, the sysret-edge case is x86-only). Run once with
     # and once with `--cmdline x86.sysret=0` to compare; "x86exitnull" is the getppid ns bench alone.
     "x86exit": ["/bin/syscalltest --sysret-edge", "/bin/syscalltest --null-bench 200000 5", "/bin/sigtest", "/bin/sigtest2",
@@ -593,7 +614,7 @@ SUITES = {
                 "if [ \"$(uname -m)\" = aarch64 ]; then drmsmoke --arm-v3d && MESA_LOADER_DRIVER_OVERRIDE=v3d kmscube -c 30; __k=$?; drmsmoke --disarm-v3d; test $__k = 0; fi",
                 "/bin/timertest", "/bin/vdsotest", "/bin/jobtest", "/bin/waittest",
                 "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/tcpresv", "/bin/pcachetest",
-                "/bin/procmax", "/bin/syscalltest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
+                "/bin/procmax", "/bin/syscalltest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", OVLREUSE, "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
                 # A real GLib GFileMonitor (musl, ports/pipewire/gfilemon.c) over inotify on tmpfs + f2fs (lane filemon).
                 "/usr/bin/gfilemon /run /root",
                 # kexec tool: load + unload only (non-destructive).
@@ -670,6 +691,8 @@ SUITES = {
                 "host:blkhangtest.py",
                 # Virtio-blk I/O error completion (blkdebug inject-error): mapped fault = SIGBUS, read() = EIO, system alive (~22 s; lane blkfaultfix).
                 "host:blkfaulttest.py",
+                # Every loadable module builds, links against the kernel export table and validates (host only, no boot; ~30 s warm; lane i915mod).
+                "host:kmodbuildtest.py",
                 # Private =m kernel: kmodctl load/unload of virtio_net, nvme (EBUSY while open), iwlwifi/brcmf (+sdhci on aarch64); booted build-id checked (~3 min; lane kmodint).
                 "host:kmodsuitetest.py",
                 # File-system module ABI: private =m kernel, hellofs load/mount/serve/EBUSY/device read/unload x3 (lane kfsabi).
@@ -798,7 +821,10 @@ SUITES = {
     # tmpfs on fscore (lane memfs): generic cases always, the memfs-only ones unless the kernel runs tmpfs.memfs=0 (memfs is the default; --cmdline tmpfs.memfs=0 exercises the pool path).
     "memfs": ["/bin/memfstest"],
     "nsrun": ["/bin/mnttest nsrun"],
-    "ovl": ["/bin/ovltest"],
+    "ovl": ["/bin/ovltest", OVLREUSE],
+    "ovlreuse": [OVLREUSE],
+    # 5 x 8 ovltest passes (each < 60 s on aarch64 TCG) while a sibling keeps committing checkpoints (f2fs recycles inode numbers only then).
+    "ovlloop": [": pass set %d; " % i + OVLLOOP for i in range(5)],
     "ovlmknod": ["/bin/ovlmknodtest"],
     "bpf": ["/bin/bpftest"],
     "idmap": ["/bin/idmaptest"],
@@ -867,6 +893,8 @@ SUITES = {
     "pinrace": ["host:pinracetest.py"],  # lane prefarr2: ktest=pinrace, pin/unpin vs sharers() (array mode)
     "blkpgreg": ["host:blkpgregtest.py"],
     "xfsro": ["host:xfsrotest.py"],
+    # lane xfsw7a: read-write mount of a volume that passes the gate (setattr only), fence, umount record, xfs.rw=0 unchanged.
+    "xfsrwmnt": ["host:xfsrwmnt.py"],
     # lane colddrop: drop_caches makes f2fs and xfs reads cold (diskstats sectors), keeps fds/mmaps/inotify intact.
     "droptest": ["host:droptest.py"],
     "xfsrecov": ["host:xfsrecov.py"],
@@ -888,6 +916,8 @@ SUITES = {
     "fusemod": ["host:fusemodtest.py"],
     # lane ovlmod: overlay as a loadable module (private OVERLAY_FS=m variant): autoload on mount, copy-up through the module, EBUSY, ovltest, reload x3, race, blacklist.
     "ovlmod": ["host:ovlmodtest.py"],
+    # lane fp-usbfs: /dev/bus/usb (USB_DEVIO=m, RG_KCFG=usbfsmod): storage/kbd via URBs, unplug, module reload.
+    "usbfs": ["host:usbfstest.py"],
     # lane mtup: MT7921 op-mode bring-up against the in-kernel mock (private CONFIG_MT7921=m variant, mt7921.sim=1): /proc/net/wifi line, clean shutdown, re-probe.
     "mt7921sim": ["host:mt7921simtest.py"],
     "nvmod": ["host:nvmodtest.py"],
@@ -909,7 +939,13 @@ SUITES = {
     "pidwrap": ["/bin/pidwraptest"],
     # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
     "oomtest": ["/bin/oomtest"],
+    "oomkheap": ["/bin/oomtest kheap_pressure"],  # lane kallocpol: kernel-heap OOM with a hog holding the rest (1G guest, like oomtest)
+    "oomkslow": ["/bin/oomtest kslow"],  # lane kallocpol: the allocator slow path fires (waits, kills the hog, succeeds) and stays out of atomic contexts (kmem.failinj=1, set below)
+    "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing, run under quiet.sh hold
+    "kallocsmoke": ["/bin/forktest", "/bin/exectest", "/bin/pipebw", "/bin/epolltest", "/bin/mqtest"],  # lane kallocpol: fork/exec, pipe, epoll, mq without the whole regress
+    "oomkfail": ["/bin/oomtest kfail"],   # kernel-heap fault injection over a syscall corpus (kmem.failinj=1, set below)
     "oomfail": ["/bin/oomtest failinj"],  # mm fault injection (mm.failinj=1, set below)
+    "oomklog": ["/bin/oomtest klog"],  # /proc/klog: content at 40/100/300 KiB of log, no 64 KiB+ heap request, ENOMEM not panic (mm.failinj=1)
     "portalshot": ["host:portalshottest.py"],
     "appstream": ["host:appstreamtest.py"],
     "flatpak": ["host:flatpaktest.py"],
@@ -940,13 +976,15 @@ SUITES = {
     "f2fsmag": ["host:f2fsmagtest.py"],  # open-slot magazine (f2fs.fastopen=3): parallel RO opens, unmount in flight, remount reuse
     "f2fsrfdrop": ["host:f2fsrfdroptest.py"],  # LRF1 data CRC: dropped data blocks (rfdrop hook), seal, overflow
     "f2fsscan": ["host:f2fsscantest.py"],  # lane f2fsscan: fsync roll-forward scan classifies by segment type (dentry bytes vs node footer, fallocate dnodes)
-    "f2fscrashlx": ["host:f2fscrashtest.py --linux --iters 6"],  # needs the box (F2FSINTEROP_LOCK); opt-in, not in regress
+    "f2fscrashlx": ["host:f2fscrashtest.py --linux --iters 6"],  # Linux recovery of the crashed image through linuxtool (native tools + a Linux VM for the mount); opt-in, not in regress
     "f2fscrashlxext": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxext"],
     "f2fscrashlxbig": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lx2g"],
     "f2fscrashlxh1": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir"],  # h1 undefined in TODO; mapped to lxdir
     "f2fscrashlxv": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxext", "host:f2fscrashtest.py --linux --iters 4 --mkfs lx2g", "host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir"],
     "f2fsfull": ["host:f2fsfulltest.py"],
     "f2fsorphan": ["host:f2fsorphantest.py"],
+    "f2fsowner": ["host:f2fsownertest.py --repair", "host:f2fsownertest.py --crash", "host:f2fsownertest.py --refuse",
+                  "host:f2fsownertest.py --healthy", "host:f2fsownertest.py --ro"],
     "f2fsumdl": ["host:f2fsumdltest.py"],  # lane f2fsumdl: unmount while 3 processes spin on opens (ABBA deadlock), remount
     "f2fsumlazy": ["host:f2fsumlazytest.py"],
     # lane umountlazy: umountbusy after ovltest + mnttest in one boot (detach registry must not leak).
@@ -961,6 +999,7 @@ SUITES = {
     "pcachebgfail": ["host:pagecache-crashtest.py --failinj 2"],
     "pagecache-nomem": ["host:pagecache-crashtest.py --failinj 3"],
     "powerctl": ["host:powerctltest.py"],
+    "batlow": ["host:batlowtest.py"],  # lane battlow: critical battery -> warning levels, grace period, clean power-off (x86_64 fake battery; aarch64 SKIP)
     "reboot": ["host:reboottest.py"],
     # lane piwdt: /dev/watchdog uapi + softdog reset (own boot) + host logic (sched/wdtcore-tests).
     "wdt": ["host:wdttest.py"],
@@ -995,6 +1034,9 @@ SUITES = {
     # lane stackguard: guarded kernel stacks (ktest=kstackguard) and a deliberate overflow report (ktest=stackoverflow). Opt-in.
     "kstackguard": ["host:kstackguardtest.py"],
     "stackoverflow": ["host:stackoverflowtest.py"],
+    "kvalow": ["host:kvalowtest.py"],  # lane tlbfix: ktest=kvalow, kva page tables under memory pressure with an unmap parked. Opt-in.
+    "kmodflush": ["host:kmodflushtest.py"],  # lane tlbfix: ktest=kmodflush, module window unmap from a process root reaches CPUs idling on the kernel root. Opt-in.
+    "tlback": ["host:tlbacktest.py"],  # lane tlbfix: ktest=tlback, the TLB-flush ack runs with IRQs masked (x86_64). Opt-in.
     "kstackrace": ["host:kstackracetest.py"],  # lane kstackrace: ktest=kstackrace, concurrent first map of a fresh kstack region. Opt-in.
     "ksync": ["host:ksynctest.py"],
     # lane irqleft: ktest=irqpanic + lockdep=strict (panic from IRQ context reaches the console, no lockdep finding). Opt-in.
@@ -1127,9 +1169,10 @@ SUITES = {
 
 # Host scripts that boot their own VM and take longer than one command:
 # their timeout (seconds, before scaling) when it exceeds --timeout.
-HOST_TIMEOUTS = {"xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "wdttest.py": 900,
+HOST_TIMEOUTS = {"usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "f2fsownertest.py": 3600, "wdttest.py": 900,
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "f2fsumlazytest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
                  "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
+HOST_TIMEOUTS["batlowtest.py"] = 1500  # own line: the table above conflicts in every merge
 
 
 def flake_ledger(c, arch, tries):
@@ -1996,7 +2039,7 @@ def main(argv):
         os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
     if "taskmax" in suites:
         os.environ.setdefault("LEANDROS_QEMU_MEM", "16G")  # 5000 threads + 3000 processes at once (a forked process costs ~2.5 MiB here; 8G ran out)
-    if "oomtest" in suites:
+    if {"oomtest", "oomkheap", "oomkslow"} & set(suites):
         os.environ.setdefault("LEANDROS_QEMU_MEM", "1G")  # small on purpose: the test exhausts it
     if "nitrox86" in suites or "nitrolevel" in suites:
         os.environ["LEANDROS_NITRO"] = "1"  # x86_64: no PIT/HPET/i8042/display device
@@ -2004,8 +2047,9 @@ def main(argv):
         os.environ["LEANDROS_X86_KVM_LEVEL"] = "0xd"
     if "deadtimer" in suites and cmdline is None:
         cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
-    if "oomfail" in suites and cmdline is None:
-        cmdline = "mm.failinj=1"
+    # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
+    if cmdline is None:
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1")) if n in suites)) or None
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
     if "vrr" in suites and cmdline is None:

@@ -23,6 +23,8 @@ mod cpflags;
 mod lxchain;
 mod slotmag;
 mod durable;
+mod ownerfix;
+pub use ownerfix::scan_by_port as owner_scan_by_port;
 mod fsimpl;
 
 // ── VFS protocol constants ────────────────────────────────────────────────────
@@ -4771,7 +4773,8 @@ fn sit_repair(ms: &mut MountState) -> (u64, bool) {
 fn flush_checkpoint(ms: &mut MountState) -> bool {
     // A read-only mount has nothing dirty (the switch flushed it) and must
     // not replace its clean-unmount checkpoint with an ordinary one.
-    if ms.read_only { return true; }
+    // A read-only mount that hit an I/O error still has to say so: sync and fsync answer EIO there (Linux).
+    if ms.read_only { return !io_err(ms.dev); }
     if io_err(ms.dev) { return false; }
     // Nothing changed since the last checkpoint (an fsync after an fsync,
     // the periodic tick): the volume is already committed, and on the PC's
@@ -5307,7 +5310,9 @@ fn checkpoint_mutex_held(port: u32, need: Option<u64>, why: CpWhy, out: &mut CpO
     let (mut job, seq) = {
         let mut mounts = lock_mounts();
         let ms = match mounts.iter_mut().flatten().find(|m| m.port == port) { Some(m) => m, None => return Ok(()) };
-        if ms.read_only { return Ok(()); }
+        // A mount that went read-only after a failed write (io_err) still owes
+        // the caller EIO: its dirty data never reached the medium.
+        if ms.read_only { return if io_err(ms.dev) { Err(()) } else { Ok(()) }; }
         if io_err(ms.dev) { return Err(()); }
         let seq = cp_seq_begin(port);
         if ms.dirty_writes == 0 && cp_pos(ms) == ms.last_cp_pos && ms.cache.ndirty == 0 {
@@ -5321,7 +5326,10 @@ fn checkpoint_mutex_held(port: u32, need: Option<u64>, why: CpWhy, out: &mut CpO
             Err(()) => {
                 dbg_str("[F2FS] checkpoint: out of memory or journal space for the snapshot; writing back under the lock\n");
                 let ok = flush_checkpoint(ms);
-                cp_seq_done(port, seq);
+                // Only a checkpoint that reached the medium may satisfy the
+                // fsyncs sharing or following it (they return before any
+                // error check at the top).
+                if ok { cp_seq_done(port, seq); }
                 return if ok { Ok(()) } else { Err(()) };
             }
         };
@@ -8964,6 +8972,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     vfs_server::register_mount(mount_point, port, device_str, "f2fs");
     vfs_server::set_mount_rdonly_by_port(port, read_only);
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &F2FS_FAST); }
+    ownerfix::at_mount(port);
 
     Some(port)
 }
@@ -9295,7 +9304,8 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
 /// `f2fs_remount` does via `f2fs_sync_fs` + the umount checkpoint, so a volume
 /// left read-only (the root fs at shutdown) is clean even if it is never
 /// unmounted. Dirty pages of shared mappings are written first: once the volume is read-only they could not be.
-/// Returns 0, -22 (no f2fs volume behind `port`) or -5 (not everything reached the medium).
+/// Returns 0, -22 (no f2fs volume behind `port`) or -5 (not everything reached the medium, or going read-only could
+/// not commit its checkpoint: the mount then stays read-write and is not marked clean, Linux `f2fs_remount`).
 pub fn remount_by_port(port: u32, ro: bool) -> isize {
     let mut tries = 0;
     let mut mounts = loop {
@@ -9307,19 +9317,22 @@ pub fn remount_by_port(port: u32, ro: bool) -> isize {
         drop(g);
     };
     let mut found = false;
+    let mut rc: isize = 0;
     for slot in mounts.iter_mut() {
         if let Some(ref mut ms) = slot {
             if ms.port == port {
                 // lxchain: a remount ro->rw commits nothing; the newest CP is
                 // this umount CP, so `settle` never opened a chain era (B).
                 if ro && !ms.read_only {
-                    if !write_checkpoint(ms, true) {
-                        dbg_str("[F2FS] remount read-only: checkpoint failed\n");
-                        // Fail-stop device: read-only is all that is left. Otherwise stay writable, retry possible.
+                    if write_checkpoint(ms, true) {
+                        ms.read_only = true;
+                    } else {
+                        ms.cp.flags &= !CP_UMOUNT_FLAG;
+                        dbg_str("[F2FS] remount ro: checkpoint failed, the mount stays read-write and is not clean\n");
+                        // Fail-stop device: read-only is all that is left.
                         if io_err(ms.dev) { ms.read_only = true; }
-                        return -5;
+                        rc = -5;
                     }
-                    ms.read_only = true;
                 } else if !ro && ms.read_only && ms.sb.native && !NATIVE_IMPORT_SAFE {
                     // Linux-made volume: stays read-only (design f2fslxrw).
                 } else if !ro && ms.read_only {
@@ -9358,10 +9371,8 @@ pub fn remount_by_port(port: u32, ro: bool) -> isize {
     }
     drop(mounts);
     // The VFS mount table's copy, for /proc/mounts and statfs.
-    if !found { return -22; }
-    vfs_server::set_mount_rdonly_by_port(port, ro);
-    fsimpl::remounted(port, ro);
-    0
+    if found && rc == 0 { vfs_server::set_mount_rdonly_by_port(port, ro); fsimpl::remounted(port, ro); }
+    if found { rc } else { -22 }
 }
 
 /// The filesystem half of `kernel_power_off`/`kernel_restart`: commit every
@@ -9386,9 +9397,12 @@ pub fn shutdown_all() -> usize {
             if !ms.read_only {
                 for ino in core::mem::take(&mut ms.orphans) { reclaim_orphan(ms, ino, true); }
                 orphan_rebuild(ms);
-                write_checkpoint(ms, true);
+                // A failed commit writes no clean-unmount mark: say so, and do not count the volume as committed.
+                if write_checkpoint(ms, true) { n += 1; } else {
+                    ms.cp.flags &= !CP_UMOUNT_FLAG;
+                    dbg_str("[F2FS] shutdown: umount checkpoint FAILED, the volume is not marked clean\n");
+                }
                 ms.read_only = true;
-                n += 1;
             }
         }
     }

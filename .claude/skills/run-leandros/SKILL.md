@@ -558,3 +558,11 @@ Build time: ~3–5 minutes clean, ~30s incremental.
 - stdout/stderr are line-buffered by `driver.py` itself: no `python3 -u` needed, piping no longer hides progress.
 - Host tracing (`-d`, `-trace` via `LEANDROS_QEMU_EXTRA`) automatically gets `-D /tmp/leandros<tag>-qemu-trace.log` (path printed) unless you set `-D` or `-trace ...,file=`.
 - `box/regress.sh` shell-quotes runtests args, so `regress.sh <ref> x86_64 "/bin/sh -c 'echo a b'"` is ONE command. Guard: `runtests.py <arch> t harness`.
+
+## Linux file system tools on the host (linuxtool.py)
+Tests that check LeandrOS disk images with real Linux tools (fsck.f2fs, mkfs.f2fs, mkfs.xfs, xfs_repair, xfs_db, xfs_logprint, and
+real Linux mounts for log replay and roll-forward) call `linuxtool.run(argv, images, writable=)` / `linuxtool.mount_run(...)`: the native
+tool when installed, else a one-second VM of the host's architecture (KVM or HVF) with a pinned Alpine linux-virt kernel and f2fs-tools,
+xfsprogs and e2fsprogs (linuxtool.lock.json, downloaded once into ~/.cache/leandros/linuxtool). `LINUXTOOL_FORCE_VM=1` forces the VM.
+A tool or VM failure is an INFRA ERROR (exit 3), never a pass; a failing check is exit 1. The tool versions are printed in the log.
+`python3 linuxtool.py --repin` refreshes the lock when the mirror replaces a package (a sha256 mismatch is an infra error).

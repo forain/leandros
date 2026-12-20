@@ -7,6 +7,7 @@
 //! the device is busy (rmmod EBUSY, `RegKind::CHRDEV`) while that list is non-empty.
 use super::*;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicBool;
 use fscore::filemap::{PageStore, Run, WbPage};
 use fscore::kstore::KSTORE;
 use kmod_fs::abi::*;
@@ -296,7 +297,10 @@ struct Chr {
     path: &'static str,
     ops: KChrOps,
     ctx: usize,
-    gate: Arc<crate::kmod::gate::Gate>,
+    /// None = built into the kernel (CONFIG_x=y): called directly.
+    gate: Option<Arc<crate::kmod::gate::Gate>>,
+    /// Hidden from /dev (device unplugged) but kept until its open descriptions close.
+    hidden: AtomicBool,
     /// Open file descriptions (kernel `open_id`s) whose module state is live; the module cannot unload while non-empty.
     open: spin::Mutex<Vec<u32>>,
 }
@@ -317,7 +321,8 @@ fn chr_handle(msg: &ipc::Message, _caller: u32, port: u32) -> ipc::Message {
     match msg.tag {
         vfs_server::VFS_OPEN => {
             if is_open(&c) { return reply(0); }
-            let r = c.gate.call(crate::kmod::gate::Class::Upper, || {
+            let run = |f: &dyn Fn() -> i32| -> Option<i32> { match &c.gate { Some(g) => g.call(crate::kmod::gate::Class::Upper, f), None => Some(f()) } };
+            let r = run(&|| {
                 // The id is listed before the module sees it: the busy check cannot miss an open in flight.
                 c.open.lock().push(open_id);
                 let r = match c.ops.open { Some(f) => f(c.ctx, open_id, pid), None => 0 };
@@ -334,6 +339,10 @@ fn chr_handle(msg: &ipc::Message, _caller: u32, port: u32) -> ipc::Message {
             if !is_open(&c) { return reply(-19); }
             match c.ops.write { Some(f) => reply(f(c.ctx, open_id, arg(msg, 1) as usize as *const u8, arg(msg, 2) as usize, pid)), None => reply(-22) }
         }
+        vfs_server::VFS_IOCTL => {
+            if !is_open(&c) { return reply(-19); }
+            match c.ops.ioctl { Some(f) => reply(f(c.ctx, open_id, arg(msg, 1) as u32, arg(msg, 2) as usize, pid)), None => reply(-25) }
+        }
         vfs_server::VFS_POLL => {
             let mut m = ipc::Message::empty();
             let (mut ev, mut seq) = (8u64, 0u64);
@@ -343,6 +352,13 @@ fn chr_handle(msg: &ipc::Message, _caller: u32, port: u32) -> ipc::Message {
             }
             m.data[0..8].copy_from_slice(&ev.to_le_bytes());
             m.data[8..16].copy_from_slice(&seq.to_le_bytes());
+            if c.ops.flags & CHR_KEYED_POLL != 0 && open_id != 0 {
+                // A keyed answer: the parked poller is woken by `kapi_chrdev_wake(open_id)`, not by every wake.
+                let key = sched::poll_key(sched::poll_class::CHRDEV, open_id);
+                m.data[24..32].copy_from_slice(&sched::poll_key_bit(key).to_le_bytes());
+                m.data[32] = 1;
+                sched::poll_reply_put_keys(&mut m.data, &[key]);
+            }
             m
         }
         vfs_server::VFS_CLOSE => {
@@ -365,18 +381,21 @@ fn chr_busy(c: &Chr) -> bool { !c.open.lock().is_empty() }
 pub extern "C" fn kapi_chrdev_register(owner: KmodId, major: u32, minor: u32, name: *const u8, nlen: usize, ops: *const KChrOps, ctx: usize) -> i64 {
     if ops.is_null() || name.is_null() || nlen == 0 || nlen > 31 || (unsafe { (*ops).size } as usize) < core::mem::size_of::<KChrOps>() { return -22; }
     let nm = unsafe { core::slice::from_raw_parts(name, nlen) };
-    if !nm.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-') { return -22; }
+    if !nm.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-' || *c == b'/') { return -22; }
+    // "a/b/c" nests under /dev; no empty component, so no leading, trailing or doubled '/'.
+    if nm.split(|c| *c == b'/').any(|p| p.is_empty()) { return -22; }
     let owner = crate::kmod::gate::owner(owner);
-    let Some(gate) = crate::kmod::gate::get(owner) else { return -19 };
+    // Owner 0 = code built into the kernel (CONFIG_x=y): no gate, called directly.
+    let gate = if owner.0 == 0 { None } else { match crate::kmod::gate::get(owner) { Some(g) => Some(g), None => return -19 } };
     let path: &'static str = Box::leak(alloc::format!("/dev/{}", core::str::from_utf8(nm).unwrap()).into_boxed_str());
     if CHRS.lock().iter().any(|c| c.path == path) { return -17; }
     let Some(port) = ipc::port::create(0) else { return -12 };
     let handle = CHR_NEXT.fetch_add(1, Ordering::Relaxed) as i64;
-    let c = Arc::new(Chr { handle, owner, port, path, ops: unsafe { *ops }, ctx, gate, open: spin::Mutex::new(Vec::new()) });
+    let c = Arc::new(Chr { handle, owner, port, path, ops: unsafe { *ops }, ctx, gate, hidden: AtomicBool::new(false), open: spin::Mutex::new(Vec::new()) });
     CHRS.lock().push(c);
     ipc::port::register_kernel_handler(port, chr_handle);
     vfs_server::register_device_notify_open(path, port, 0, major, minor);
-    crate::kmod::registry::note_registration(owner, RegKind::CHRDEV, handle as u64);
+    if owner.0 != 0 { crate::kmod::registry::note_registration(owner, RegKind::CHRDEV, handle as u64); }
     crate::kmod::log(&alloc::format!("[kmod] chrdev {} {}:{} registered (handle {}) owner {}\n", path, major, minor, handle, owner.0));
     handle
 }
@@ -391,13 +410,28 @@ pub extern "C" fn kapi_chrdev_unregister(handle: i64) -> i32 {
         c
     };
     chrdev_take(&c);
-    crate::kmod::registry::drop_registration(c.owner, RegKind::CHRDEV, handle as u64);
+    if c.owner.0 != 0 { crate::kmod::registry::drop_registration(c.owner, RegKind::CHRDEV, handle as u64); }
     0
+}
+
+/// Take the node out of /dev while its open descriptions live on (a hot-unplugged device): later opens fail
+/// with ENOENT; the module unregisters at the last close. 0, -2 unknown handle.
+#[no_mangle]
+pub extern "C" fn kapi_chrdev_hide(handle: i64) -> i32 {
+    let Some(c) = CHRS.lock().iter().find(|c| c.handle == handle).cloned() else { return -2 };
+    if !c.hidden.swap(true, Ordering::AcqRel) { vfs_server::unregister_device(c.port, 0); }
+    0
+}
+
+/// Wake the pollers of open `open_id` of a keyed-poll device.
+#[no_mangle]
+pub extern "C" fn kapi_chrdev_wake(open_id: u32) {
+    sched::wake_poll_key(sched::poll_key(sched::poll_class::CHRDEV, open_id));
 }
 
 fn chrdev_take(c: &Chr) {
     CHRS.lock().retain(|x| x.handle != c.handle);
-    vfs_server::unregister_device(c.port, 0);
+    if !c.hidden.load(Ordering::Acquire) { vfs_server::unregister_device(c.port, 0); }
     ipc::port::close(c.port);
 }
 

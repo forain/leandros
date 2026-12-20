@@ -57,6 +57,9 @@ pub struct Driver {
     pub probe: ProbeFn,
     pub detach: Option<DetachFn>,
     pub ctx: usize,
+    /// A catch-all driver (usbfs): offered a function only after every specific driver declined it, and
+    /// never audio or Bluetooth functions, which the built-in drivers own.
+    pub fallback: bool,
 }
 
 /// Built-in drivers: video streaming interfaces (class 0x0E, subclass 0x02) go to uvc.
@@ -67,6 +70,7 @@ static BUILTIN: [Driver; 1] = [Driver {
     probe: crate::uvc::class_probe,
     detach: Some(crate::uvcenv::class_detach),
     ctx: 0,
+    fallback: false,
 }];
 /// CONFIG_USB_VIDEO_CLASS=m or =n: video interfaces go to the uvc module (or nobody).
 #[cfg(not(feature = "uvc"))]
@@ -91,7 +95,13 @@ fn walk(cfg: &[u8]) -> impl Iterator<Item = &[u8]> {
 fn drivers() -> Vec<Driver> {
     let mut v: Vec<Driver> = BUILTIN.to_vec();
     v.extend(MODULES.lock().iter().copied());
+    v.sort_by_key(|d| d.fallback); // stable: specific drivers first, in registration order
     v
+}
+
+/// Functions the catch-all drivers must leave to the built-in audio and Bluetooth drivers.
+fn builtin_owned(cfg: &[u8]) -> bool {
+    crate::xhci::isoch::has_audio_streaming(cfg) || crate::xhci::btusb::scan_bt(cfg).is_some()
 }
 
 /// The first interface of `cfg` that `d` wants.
@@ -105,12 +115,19 @@ fn find(d: &Driver, cfg: &[u8], vid: u16, pid: u16, bus: u8) -> Option<Match> {
 
 /// Whether some class driver wants an interface of this device; the class byte of that interface.
 pub fn wants(cfg: &[u8], vid: u16, pid: u16) -> Option<u8> {
-    drivers().iter().find_map(|d| find(d, cfg, vid, pid, 0)).map(|m| m.class)
+    let own = builtin_owned(cfg);
+    drivers().iter().filter(|d| !(d.fallback && own)).find_map(|d| find(d, cfg, vid, pid, 0)).map(|m| m.class)
+}
+
+fn wants_specific(cfg: &[u8], vid: u16, pid: u16) -> Option<u8> {
+    drivers().iter().filter(|d| !d.fallback).find_map(|d| find(d, cfg, vid, pid, 0)).map(|m| m.class)
 }
 
 fn try_drivers(drv: &[Driver], mut f: UsbFunction, m0: Match) -> Result<(), (UsbFunction, bool)> {
     let mut matched = false;
+    let own = builtin_owned(&f.cfg);
     for d in drv {
+        if d.fallback && own { continue; }
         let Some(m) = find(d, &f.cfg, m0.vid, m0.pid, m0.bus) else { continue };
         matched = true;
         match (d.probe)(f, &m, d.ctx) {
@@ -202,7 +219,8 @@ pub fn set_autoload(f: AutoloadFn) { *AUTOLOAD.lock() = Some(f); }
 /// Like [`wants`], but when nobody wants the device yet the autoload hook gets to load a driver
 /// module for each interface first (alias match at enumerate). Task context, no class locks held.
 pub fn wants_or_load(cfg: &[u8], vid: u16, pid: u16) -> Option<u8> {
-    if let Some(c) = wants(cfg, vid, pid) { return Some(c); }
+    // A catch-all driver must not stop the autoloader from looking for a specific one.
+    if let Some(c) = wants_specific(cfg, vid, pid) { return Some(c); }
     let hook = *AUTOLOAD.lock();
     let f = hook?;
     for x in walk(cfg).filter(|x| x.len() >= 9 && x[1] == 4) { f(vid, pid, x[5], x[6], x[7]); }

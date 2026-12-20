@@ -72,9 +72,38 @@ impl XAttr {
     pub fn new(flags: u8, name: &[u8], value: &[u8]) -> XAttr {
         XAttr { flags, name: name.to_vec(), value: value.to_vec(), rem: None }
     }
+    /// Like `new`, with fallible copies (a value is up to 64 KiB).
+    pub fn try_new(flags: u8, name: &[u8], value: &[u8]) -> Result<XAttr> {
+        Ok(XAttr { flags, name: tvec(name)?, value: tvec(value)?, rem: None })
+    }
     pub fn is_remote(&self) -> bool {
         self.rem.is_some()
     }
+}
+
+/// A fallible copy of `b`.
+fn tvec(b: &[u8]) -> Result<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(b.len()).map_err(|_| LogError::NoMemory)?;
+    v.extend_from_slice(b);
+    Ok(v)
+}
+
+/// What a change needs to know of the attributes as they were, without their values: the form,
+/// the extents of the fork and (first block, value length) of every remote value.
+struct Old {
+    form: AForm,
+    exts: Vec<Ext>,
+    rems: Vec<(u32, usize)>,
+}
+
+/// Split the loaded state into its summary and the entries, which the change then edits and
+/// consumes: no value is copied.
+fn split_old(cur: AttrState) -> Result<(Old, Vec<XAttr>)> {
+    let mut rems = Vec::new();
+    rems.try_reserve_exact(cur.ents.iter().filter(|e| e.rem.is_some()).count()).map_err(|_| LogError::NoMemory)?;
+    rems.extend(cur.ents.iter().filter_map(|e| e.rem.map(|l| (l, e.value.len()))));
+    Ok((Old { form: cur.form, exts: cur.exts, rems }, cur.ents))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,7 +195,8 @@ pub fn attr_load<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<AttrState> {
                 if a.flags & !NSMASK != 0 {
                     return Err(LogError::Unsupported("attribute flags (incomplete, parent)"));
                 }
-                ents.push(XAttr { flags: a.flags, name: a.name.to_vec(), value: a.value.to_vec(), rem: None });
+                ents.try_reserve(1).map_err(|_| LogError::NoMemory)?;
+                ents.push(XAttr { flags: a.flags, name: tvec(a.name)?, value: tvec(a.value)?, rem: None });
             }
             Ok(AttrState { form: if ents.is_empty() { AForm::None } else { AForm::Sf }, ents, exts: vec![] })
         }
@@ -202,6 +232,7 @@ pub fn attr_load<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<AttrState> {
                 return Err(LogError::Unsupported("attr da-node form"));
             }
             let mut ents = Vec::new();
+            ents.try_reserve_exact(lf.count as usize).map_err(|_| LogError::NoMemory)?;
             for i in 0..lf.count as usize {
                 let (_, a) = lf.entry(i).map_err(LogError::from)?;
                 if a.flags & !(NSMASK | ATTR_LOCAL) != 0 {
@@ -209,10 +240,10 @@ pub fn attr_load<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<AttrState> {
                 }
                 let ns = a.flags & NSMASK;
                 match a.remote {
-                    None => ents.push(XAttr { flags: ns, name: a.name.to_vec(), value: a.value.to_vec(), rem: None }),
+                    None => ents.push(XAttr { flags: ns, name: tvec(a.name)?, value: tvec(a.value)?, rem: None }),
                     Some((vb, vl)) => {
                         let v = read_remote(xl, ino, &fk, vb, vl as usize)?;
-                        ents.push(XAttr { flags: ns, name: a.name.to_vec(), value: v, rem: Some(vb) });
+                        ents.push(XAttr { flags: ns, name: tvec(a.name)?, value: v, rem: Some(vb) });
                     }
                 }
             }
@@ -229,7 +260,8 @@ fn read_remote<D: LogDev>(xl: &XLog<D>, ino: u64, fk: &Fork, vb: u32, vl: usize)
     if vl > MAX_VALUE {
         return Err(LogError::Corrupt("attr: remote value length"));
     }
-    let mut out = Vec::with_capacity(vl);
+    let mut out = Vec::new();
+    out.try_reserve_exact(vl).map_err(|_| LogError::NoMemory)?;
     let mut b = vec![0u8; bs];
     for i in 0..rmt_blocks(bs, vl) as u64 {
         let l = vb as u64 + i;
@@ -283,11 +315,14 @@ pub fn attr_set<D: LogDev>(xl: &mut XLog<D>, ino: u64, flags: u8, name: &[u8], v
         (SetMode::Replace, None) => return Err(LogError::NotFound),
         _ => {}
     }
-    let mut ents = cur.ents.clone();
-    let new = XAttr::new(flags, name, value);
+    // every copy that can fail is made before the transaction starts; the entries that stay are moved, not cloned
+    let new = XAttr::try_new(flags, name, value)?;
+    let from_leaf = cur.form == AForm::Leaf;
+    let (old, mut ents) = split_old(cur)?;
+    ents.try_reserve(1).map_err(|_| LogError::NoMemory)?;
     let newi = match idx {
         // short form: remove and append (the order of the stored entries is the insertion order); a leaf keeps the slot
-        Some(i) if cur.form != AForm::Leaf => {
+        Some(i) if !from_leaf => {
             ents.remove(i);
             ents.push(new);
             ents.len() - 1
@@ -301,7 +336,7 @@ pub fn attr_set<D: LogDev>(xl: &mut XLog<D>, ino: u64, flags: u8, name: &[u8], v
             ents.len() - 1
         }
     };
-    change(xl, ino, &cur, ents, Some(newi), now)
+    change(xl, ino, &old, ents, Some(newi), now)
 }
 
 /// Remove the attribute (`flags`, `name`); `NotFound` when there is none.
@@ -310,9 +345,9 @@ pub fn attr_remove<D: LogDev>(xl: &mut XLog<D>, ino: u64, flags: u8, name: &[u8]
     refuse(xl)?;
     let cur = attr_load(xl, ino)?;
     let i = cur.ents.iter().position(|e| e.flags == flags && e.name == name).ok_or(LogError::NotFound)?;
-    let mut ents = cur.ents.clone();
+    let (old, mut ents) = split_old(cur)?;
     ents.remove(i);
-    change(xl, ino, &cur, ents, None, now)
+    change(xl, ino, &old, ents, None, now)
 }
 
 /// What the data fork leaves for the attribute fork: (bytes the data fork uses, may the fork
@@ -385,7 +420,7 @@ fn leaf_layout(bs: usize, ents: &mut [XAttr], newi: Option<usize>, fresh: &mut V
     false
 }
 
-fn plan<D: LogDev>(xl: &XLog<D>, ino: u64, cur: &AttrState, mut ents: Vec<XAttr>, newi: Option<usize>) -> Result<Plan> {
+fn plan<D: LogDev>(xl: &XLog<D>, ino: u64, cur: &Old, mut ents: Vec<XAttr>, newi: Option<usize>) -> Result<Plan> {
     let removing = newi.is_none();
     let ip = xl.inode_view(ino)?;
     let isz = ip.len();
@@ -420,7 +455,7 @@ fn plan<D: LogDev>(xl: &XLog<D>, ino: u64, cur: &AttrState, mut ents: Vec<XAttr>
     // the form
     let mut p = Plan { form: AForm::None, forkoff: 0, ents: vec![], fresh_remote: vec![], freed: vec![], free_leaf: false, new_leaf: false };
     if ents.is_empty() {
-        p.freed = cur.ents.iter().filter_map(|e| e.rem.map(|l| (l, rmt_blocks(bs, e.value.len()) as u32))).collect();
+        p.freed = cur.rems.iter().map(|&(l, vl)| (l, rmt_blocks(bs, vl) as u32)).collect();
         p.free_leaf = cur.form == AForm::Leaf;
         // a data fork that cannot move (btree root spaced for its capacity) keeps the offset: an empty
         // attribute fork stays behind, as Linux leaves one
@@ -435,7 +470,7 @@ fn plan<D: LogDev>(xl: &XLog<D>, ino: u64, cur: &AttrState, mut ents: Vec<XAttr>
     if let Some(sf_cap) = sf_cap {
         p.form = AForm::Sf;
         p.forkoff = forkoff_for(sf_cap);
-        p.freed = cur.ents.iter().filter_map(|e| e.rem.map(|l| (l, rmt_blocks(bs, e.value.len()) as u32))).collect();
+        p.freed = cur.rems.iter().map(|&(l, vl)| (l, rmt_blocks(bs, vl) as u32)).collect();
         p.free_leaf = cur.form == AForm::Leaf;
         for e in ents.iter_mut() {
             e.rem = None;
@@ -457,16 +492,16 @@ fn plan<D: LogDev>(xl: &XLog<D>, ino: u64, cur: &AttrState, mut ents: Vec<XAttr>
         return Err(LogError::Unsupported("attr da-node form"));
     }
     p.freed = cur
-        .ents
+        .rems
         .iter()
-        .filter_map(|e| e.rem.map(|l| (l, rmt_blocks(bs, e.value.len()) as u32)))
+        .map(|&(l, vl)| (l, rmt_blocks(bs, vl) as u32))
         .filter(|(l, _)| !ents.iter().any(|e| e.rem == Some(*l)))
         .collect();
     p.fresh_remote = fresh;
     // extents the fork will need: what stays after the frees, one per new value (a placement in one piece), the leaf
     let mut kept = Fork { exts: cur.exts.clone(), ..Default::default() };
     for &(l, n) in &p.freed {
-        kept.cut(l as u64, n as u64);
+        kept.cut(l as u64, n as u64)?;
     }
     let est = kept.exts.len() + p.fresh_remote.len() + usize::from(p.new_leaf);
     let cap = cap_for(16 * est.max(1)).ok_or(LogError::Unsupported("attribute fork cannot grow (the data fork needs the space)"))?;
@@ -489,8 +524,8 @@ fn first_fit(fk: &Fork, n: u64) -> u64 {
     cur
 }
 
-fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAttr>, newi: Option<usize>, now: Now) -> Result<()> {
-    let p = plan(xl, ino, cur, ents, newi)?;
+fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &Old, ents: Vec<XAttr>, newi: Option<usize>, now: Now) -> Result<()> {
+    let mut p = plan(xl, ino, cur, ents, newi)?;
     let sb = xl.sb.clone();
     let bs = sb.blocksize as usize;
     let bb = (sb.blocksize / 512) as u32;
@@ -506,9 +541,22 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAtt
     } else {
         (0, Resv::Normal)
     };
+    // the lists the change works in, with room for all it does, before the transaction starts: every new
+    // run adds an extent, every cut splits at most one
+    let most = cur.exts.len() + p.fresh_remote.len() + p.freed.len() + 2;
+    let mut fk = Fork::default();
+    fk.reserve(most)?;
+    fk.exts.extend_from_slice(&cur.exts);
+    let mut after = Fork::default();
+    after.reserve(most)?;
+    let mut gone: Vec<Ext> = Vec::new();
+    gone.try_reserve_exact(most).map_err(|_| LogError::NoMemory)?;
+    let mut allocated: Vec<(Ext, u64)> = Vec::new(); // (extent, rmap file offset)
+    allocated.try_reserve_exact(p.fresh_remote.len() + 1).map_err(|_| LogError::NoMemory)?;
+    let mut starts: Vec<(usize, u32)> = Vec::new();
+    starts.try_reserve_exact(p.fresh_remote.len()).map_err(|_| LogError::NoMemory)?;
     let mut tp = xl.trans_alloc_blocks(res, blocks, kind)?;
     let mut d = Dfops::new();
-    let mut fk = Fork { exts: cur.exts.clone(), ..Default::default() };
     let mut a = Alloc::new(xl, &mut tp);
     if let Err(e) = lock_fork_ags(&mut a, ino, &fk, &[(0, u64::MAX)]) {
         drop(a);
@@ -516,8 +564,6 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAtt
         return Err(e);
     }
     // ---- allocation first: a failure here is undone before anything else changed
-    let mut ents = p.ents.clone();
-    let mut allocated: Vec<(Ext, u64)> = Vec::new(); // (extent, rmap file offset)
     let mut ok = true;
     let mut alloc_run = |a: &mut Alloc<D>, d: &mut Dfops, fk: &mut Fork, off: u64, n: u32| -> Result<bool> {
         let owner = Owner::File { ino, off, flags: RMAP_ATTR_FORK };
@@ -538,10 +584,9 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAtt
     if p.new_leaf {
         ok = alloc_run(&mut a, &mut d, &mut fk, 0, 1)?;
     }
-    let mut starts: Vec<(usize, u32)> = Vec::new();
     if ok {
         for &i in &p.fresh_remote {
-            let n = rmt_blocks(bs, ents[i].value.len()) as u32;
+            let n = rmt_blocks(bs, p.ents[i].value.len()) as u32;
             let l = first_fit(&fk, n as u64);
             if l + n as u64 > u32::MAX as u64 {
                 ok = false;
@@ -555,13 +600,13 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAtt
         }
     }
     // the extent list the fork will hold
-    let mut after = fk.clone();
+    after.exts.extend_from_slice(&fk.exts);
     if ok {
         for &(l, n) in &p.freed {
-            after.cut(l as u64, n as u64);
+            after.cut_into(l as u64, n as u64, &mut gone)?;
         }
         if p.free_leaf {
-            after.cut(0, 1);
+            after.cut_into(0, 1, &mut gone)?;
         }
         let isz = a.xl.sb.inodesize as usize;
         let cap = if p.forkoff != 0 { isz - DINODE_CORE_SIZE - p.forkoff as usize * 8 } else { 0 };
@@ -580,12 +625,13 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAtt
         return Err(LogError::NoSpace);
     }
     for &(i, l) in &starts {
-        ents[i].rem = Some(l);
+        p.ents[i].rem = Some(l);
     }
     // ---- the blocks that go
     let mut freed_blocks = 0i64;
     for &(l, n) in &p.freed {
-        for x in fk.cut(l as u64, n as u64) {
+        fk.cut_into(l as u64, n as u64, &mut gone)?;
+        for x in &gone {
             for k in 0..x.len as u64 {
                 a.xl.buf_inval(a.tp, sb.fsb_daddr(x.fsb + k), bb, BLFT_ATTR_RMT)?;
             }
@@ -594,7 +640,8 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAtt
         }
     }
     if p.free_leaf {
-        for x in fk.cut(0, 1) {
+        fk.cut_into(0, 1, &mut gone)?;
+        for x in &gone {
             a.xl.buf_inval(a.tp, sb.fsb_daddr(x.fsb), bb, BLFT_ATTR_LEAF)?;
             a.free_extent(&mut d, ext_of(&sb, x.fsb, x.len), Owner::File { ino, off: x.off, flags: RMAP_ATTR_FORK })?;
             freed_blocks += x.len as i64;
@@ -651,12 +698,12 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAtt
         let uuid = sb.block_uuid();
         let lfsb = after.lookup(0).ok_or(LogError::Corrupt("attr: leaf not mapped"))?.fsb;
         let daddr = sb.fsb_daddr(lfsb);
-        let img = render_leaf(bs, daddr, ino, &uuid, &ents, brk);
-        let b = a.xl.buf_get(a.tp, daddr, bb, BLFT_ATTR_LEAF)?;
+        let img = render_leaf(bs, daddr, ino, &uuid, &p.ents, brk);
+        let b = a.xl.buf_get_new(a.tp, daddr, bb, BLFT_ATTR_LEAF)?;
         b.copy_from_slice(&img);
         a.xl.log_buf(a.tp, daddr, 0, bs)?;
         for &(i, l) in &starts {
-            let v = &ents[i].value;
+            let v = &p.ents[i].value;
             let n = rmt_blocks(bs, v.len());
             for k in 0..n {
                 let lb = l as u64 + k as u64;
@@ -665,7 +712,7 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAtt
                 let off = k * rmt_payload(bs);
                 let part = &v[off..(off + rmt_payload(bs)).min(v.len())];
                 let img = render_rmt(bs, daddr, ino, &uuid, off as u32, part, brk);
-                let b = a.xl.buf_get(a.tp, daddr, bb, BLFT_ATTR_RMT)?;
+                let b = a.xl.buf_get_new(a.tp, daddr, bb, BLFT_ATTR_RMT)?;
                 b.copy_from_slice(&img);
                 a.xl.log_buf(a.tp, daddr, 0, bs)?;
             }
