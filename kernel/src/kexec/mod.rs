@@ -207,6 +207,10 @@ fn do_load(kfd: usize, initrd_fd: Option<usize>, cmdline: &[u8]) -> Result<Image
         if !info::within(&ram, s, e) {
             crate::serial_print_str(&alloc::format!(
                 "[KEXEC] destination {}-{} is not usable RAM\n", hex(s), hex(e)));
+            for r in &map {
+                crate::serial_print_str(&alloc::format!(
+                    "[KEXEC]   map {}+{} type {}\n", hex(r.base), hex(r.length), r.raw_type));
+            }
             return Err(EADDRNOTAVAIL);
         }
     }
