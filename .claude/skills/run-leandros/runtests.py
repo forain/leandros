@@ -434,6 +434,7 @@ SPLIT_PARTS = [
         ("host:f2fsckpttest.py --cpfsync", 0.2),
         ("host:f2fsckpttest.py --cpfsync --cpfail 1", 0.1),
         ("host:f2fsckpttest.py --cpfsync --cpfail 2", 0.1),
+        ("host:f2fsckpttest.py --cpseq", 0.1),
         ("host:f2fsckpttest.py --rfnid", 0.03)]),
 ]
 PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
@@ -937,6 +938,7 @@ SUITES = {
     "kallocsmoke": ["/bin/forktest", "/bin/exectest", "/bin/pipebw", "/bin/epolltest", "/bin/mqtest"],  # lane kallocpol: fork/exec, pipe, epoll, mq without the whole regress
     "oomkfail": ["/bin/oomtest kfail"],   # kernel-heap fault injection over a syscall corpus (kmem.failinj=1, set below)
     "oomfail": ["/bin/oomtest failinj"],  # mm fault injection (mm.failinj=1, set below)
+    "oomklog": ["/bin/oomtest klog"],  # /proc/klog: content at 40/100/300 KiB of log, no 64 KiB+ heap request, ENOMEM not panic (mm.failinj=1)
     "portalshot": ["host:portalshottest.py"],
     "appstream": ["host:appstreamtest.py"],
     "flatpak": ["host:flatpaktest.py"],
@@ -2029,7 +2031,7 @@ def main(argv):
         cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
-        cmdline = " ".join(k for n, k in (("oomfail", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1")) if n in suites) or None
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1")) if n in suites)) or None
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
     if "vrr" in suites and cmdline is None:

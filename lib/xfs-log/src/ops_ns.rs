@@ -319,7 +319,7 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
         if dir.lookup(name).is_some() {
             return Err(LogError::Exists);
         }
-        dir.clone().add(DEnt { name: name.to_vec(), ino: WIDE, ftype: ft }).map_err(add_err)?;
+        dir.try_clone()?.add(DEnt { name: name.to_vec(), ino: WIDE, ftype: ft }).map_err(add_err)?;
     }
     if is_dir && be32(&dip, 16) >= MAXLINK && ns_break() != NS_BREAK_LATE_REFUSAL {
         return Err(inv("EMLINK"));
@@ -427,7 +427,7 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
                 let daddr = sbk.fsb_daddr(e.fsb + (k as u64 - e.off));
                 let part = &t[k * pl..((k + 1) * pl).min(t.len())];
                 let img = render_symlink_block(bs, daddr, ino, &uuid, (k * pl) as u32, part);
-                let b = a.xl.buf_get(a.tp, daddr, bb, BLFT_SYMLINK)?;
+                let b = a.xl.buf_get_new(a.tp, daddr, bb, BLFT_SYMLINK)?;
                 b.copy_from_slice(&img);
                 a.xl.log_buf(a.tp, daddr, 0, bs)?;
             }
@@ -444,7 +444,7 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
             dir_store(&mut a, &mut d, &empty, &empty)?;
             nlink_add(&mut a, dp, 1)?;
         }
-        let mut nd = dir.clone();
+        let mut nd = dir.try_clone()?;
         nd.add(DEnt { name: name.to_vec(), ino, ftype: ft })?;
         dir_store(&mut a, &mut d, &dir, &nd)?;
         crate::ns::stamp(&mut a, dp, now, &[40, 48])?;
@@ -561,11 +561,11 @@ fn link_impl<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], ino
         return Err(LogError::Exists);
     }
     if !tmp {
-        let mut nd = dir.clone();
+        let mut nd = dir.try_clone()?;
         nd.add(DEnt { name: name.to_vec(), ino: WIDE, ftype: ftype_of_mode(mode) }).map_err(add_err)?;
         return crate::ns::link(xl, dp, name, ino, now);
     }
-    let mut nd = dir.clone();
+    let mut nd = dir.try_clone()?;
     nd.add(DEnt { name: name.to_vec(), ino, ftype: ftype_of_mode(mode) }).map_err(add_err)?;
     let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::link(xl, dp)?, Resv::Normal)?;
     let mut d = Dfops::new();
@@ -640,7 +640,7 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, odp: u64, oname: &[u8], 
         return Err(inv("EINVAL"));
     }
     let (od, odip) = dir_pre(xl, cfg, odp)?;
-    let (nd, ndip) = if odp == ndp { (od.clone(), xl.inode_view(ndp)?) } else { dir_pre(xl, cfg, ndp)? };
+    let (nd, ndip) = if odp == ndp { (od.try_clone()?, xl.inode_view(ndp)?) } else { dir_pre(xl, cfg, ndp)? };
     if dotted(oname) || dotted(nname) {
         return Err(inv("EBUSY"));
     }

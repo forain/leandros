@@ -2477,10 +2477,13 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         serial_print_str(":");
         print_number(loc.line());
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let mut bt = [0u64; 24];
+        #[cfg(target_arch = "x86_64")]
         let n = arch_x86_64::idt::panic_backtrace(&mut bt);
+        #[cfg(target_arch = "aarch64")]
+        let n = arch_aarch64::exception::panic_backtrace(&mut bt);
         serial_print_str("\nbt:");
         for &a in &bt[..n] {
             serial_print_str(" ");

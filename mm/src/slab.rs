@@ -447,6 +447,8 @@ unsafe impl core::alloc::GlobalAlloc for SlabAllocator {
                 return p;
             }
         }
+        // Test-only (mm.failinj=1): a large heap request fails like exhausted memory.
+        if layout.size() >= 65536 && crate::failinj::fail(crate::failinj::HEAP) { return core::ptr::null_mut(); }
         // Injected failures (`kmem.failinj`) return here, before the allocator is even asked, and a
         // buddy-order injection is recognised in `slow_path`: like Linux's failslab, an injected failure
         // skips reclaim, the retry loop and the OOM killer, so the injection stays a faithful "the

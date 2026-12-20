@@ -463,7 +463,7 @@ fn a_clean_transaction_with_many_holds_is_handed_back() {
     let mut xl = XLog::open(dev, sb.clone()).unwrap();
     let mut tp = xl.trans_alloc(512).unwrap();
     for k in 0..600u32 {
-        xl.buf_get(&mut tp, sb.agb_daddr(1, 100 + k), sb.blocksize / 512, BLFT_DIR_DATA).unwrap();
+        xl.buf_get_new(&mut tp, sb.agb_daddr(1, 100 + k), sb.blocksize / 512, BLFT_DIR_DATA).unwrap();
     }
     drop(tp);
     assert!(!xl.is_shutdown(), "a read-only transaction must not shut the filesystem down");
@@ -521,13 +521,19 @@ fn enospc_in_a_directory_conversion_leaves_the_directory_whole() {
     xl.unmount().unwrap();
 }
 
-/// `SimDev` with `bytes` written at `off` of the sector run starting at `daddr`.
+/// `SimDev` with `bytes` written at `off` of the sector run starting at `daddr`, the sector's checksum right (an AG header, a
+/// 512-byte inode): the value is what must be refused, not the checksum.
 fn patched(daddr: u64, off: usize, bytes: &[u8]) -> (SimDev, Superblock) {
     let (mut dev, sb) = setup().unwrap();
     let d = daddr + (off / 512) as u64;
     let mut sec = [0u8; 512];
     dev.read(d, &mut sec).unwrap();
     sec[off % 512..off % 512 + bytes.len()].copy_from_slice(bytes);
+    if sec[..2] == *b"IN" && sb.inodesize == 512 {
+        xfs_core::crc::update_cksum(&mut sec, xfs_core::inode::DINODE_CRC_OFF);
+    } else if let Some(c) = xfs_log::replay::crc_off(&sec) {
+        xfs_core::crc::update_cksum(&mut sec, c);
+    }
     dev.ov.insert(d, sec);
     (dev, sb)
 }
@@ -644,10 +650,10 @@ fn a_block_freed_and_reused_in_one_transaction_is_logged_whole() {
     let d = sb.agb_daddr(1, 100);
     let mut xl = XLog::open(dev, sb).unwrap();
     let mut tp = xl.trans_alloc(512).unwrap();
-    xl.buf_get(&mut tp, d, 8, BLFT_DIR_DATA).unwrap()[0] = 1;
+    xl.buf_get_new(&mut tp, d, 8, BLFT_DIR_DATA).unwrap()[0] = 1;
     xl.log_buf(&mut tp, d, 0, 1).unwrap();
     xl.buf_inval(&mut tp, d, 8, BLFT_DIR_DATA).unwrap();
-    xl.buf_get(&mut tp, d, 8, BLFT_DIR_DATA).unwrap();
+    xl.buf_get_new(&mut tp, d, 8, BLFT_DIR_DATA).unwrap();
     assert!(matches!(xl.trans_commit(tp), Err(LogError::Shutdown("transaction exceeded its log reservation"))));
 }
 

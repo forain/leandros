@@ -5,7 +5,7 @@ Offsets: the on-disk superblock layout (xfs-core sb.rs)."""
 import struct, sys
 F = {"rblocks": (16, ">Q"), "rextents": (24, ">Q"), "logstart": (48, ">Q"), "versionnum": (100, ">H"), "qflags": (176, ">H"),
      "unit": (184, ">I"), "dirblklog": (192, ">B"), "width": (188, ">I"), "features2": (200, ">I"), "bad_features2": (204, ">I"), "features_ro_compat": (212, ">I"),
-     "features_incompat": (216, ">I"), "features_log_incompat": (220, ">I")}
+     "features_incompat": (216, ">I"), "features_log_incompat": (220, ">I"), "lsn": (240, ">Q")}
 def crc32c(b):
     t = []
     for i in range(256):
