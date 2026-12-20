@@ -4233,7 +4233,7 @@ unsafe fn test_mincore_hole_huge_munmap() -> bool {
     report(name, bad == 0 && lost < 2 * MIB)
 }
 
-/// `memtest mapbench`: best-of-5 microseconds for mmap, touching every page (read, then one store each) and munmap of a
+/// `memtest mapbench`: median microseconds (101, 41 and 21 rounds) for mmap, touching every page (read, then one store each) and munmap of a
 /// private tmpfs file of 1, 16 and 64 MiB. One `[mapbench]` line per size.
 unsafe fn map_bench() -> i32 {
     const MIB: usize = 1 << 20;
@@ -4242,10 +4242,10 @@ unsafe fn map_bench() -> i32 {
     if fd < 0 { return 2; }
     let chunk = [0x5Au8; 65536];
     for _ in 0..64 * 16 { if write(fd, chunk.as_ptr(), chunk.len()) != chunk.len() as _ { return 3; } }
-    for &mib in &[1usize, 16, 64] {
+    for &(mib, rounds) in &[(1usize, 101usize), (16, 41), (64, 21)] {
         let size = mib * MIB;
-        let (mut tm, mut tt, mut tu) = (u64::MAX, u64::MAX, u64::MAX);
-        for _ in 0..5 {
+        let (mut tm, mut tt, mut tu) = ([0u64; 101], [0u64; 101], [0u64; 101]);
+        for r in 0..rounds {
             let t0 = now_ns();
             let p = mmap(core::ptr::null_mut(), size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
             let t1 = now_ns();
@@ -4259,12 +4259,13 @@ unsafe fn map_bench() -> i32 {
             munmap(p as _, size);
             let t3 = now_ns();
             if sum == 0 { return 5; }
-            tm = tm.min(t1 - t0); tt = tt.min(t2 - t1); tu = tu.min(t3 - t2);
+            tm[r] = t1 - t0; tt[r] = t2 - t1; tu[r] = t3 - t2;
         }
+        let med = |v: &mut [u64; 101]| { v[..rounds].sort_unstable(); (v[rounds / 2] / 1000) as usize };
         say_kb(b"[mapbench] MiB=", mib);
-        say_kb(b" map_us=", (tm / 1000) as usize);
-        say_kb(b" touch_us=", (tt / 1000) as usize);
-        say_kb(b" munmap_us=", (tu / 1000) as usize);
+        say_kb(b" map_us=", med(&mut tm));
+        say_kb(b" touch_us=", med(&mut tt));
+        say_kb(b" munmap_us=", med(&mut tu));
         write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     }
     close(fd);
