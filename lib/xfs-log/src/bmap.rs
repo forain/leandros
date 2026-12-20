@@ -278,13 +278,18 @@ impl Fork {
             return Ok(changed);
         }
         self.reserve(2)?;
+        // a split piece is shorter than the extent was: next to its neighbour it may fit one record now
+        // (what kept them apart was the length), so the merge below looks one extent further out on that side
+        let (mut ls, mut rs) = (0, 0);
         if self.exts[i].unw != unw && self.exts[i].off < off {
             self.split_at(i, off);
             i += 1;
             j += 1;
+            ls = 1;
         }
         if self.exts[j - 1].unw != unw && self.exts[j - 1].end() > end {
             self.split_at(j - 1, end);
+            rs = 1;
         }
         for e in &mut self.exts[i..j] {
             if e.unw != unw {
@@ -293,7 +298,7 @@ impl Fork {
             }
         }
         // the state of the extents inside changed: merge them with each other and the two outside
-        let (lo, hi) = (i.saturating_sub(1), (j + 1).min(self.exts.len()));
+        let (lo, hi) = (i.saturating_sub(1 + ls), (j + 1 + rs).min(self.exts.len()));
         let mut w = lo;
         for r in lo..hi {
             let x = self.exts[r];
