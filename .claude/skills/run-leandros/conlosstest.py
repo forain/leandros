@@ -56,6 +56,34 @@ def context(buf: bytes, gap: int) -> bytes:
     return buf[max(i, 0):j if j > i else (i + 1500)][:2500]
 
 
+ATOM = re.compile(rb"CONATOM ([AB]) y{54}\r?\n")
+
+
+def atomic_blocks(buf: bytes):
+    """Runs of CONATOM lines by writer, in stream order: [(who, count)]."""
+    runs = []
+    for m in ATOM.finditer(buf):
+        w = m.group(1)
+        if runs and runs[-1][0] == w:
+            runs[-1][1] += 1
+        else:
+            runs.append([w, 1])
+    return runs
+
+
+def atomic_check(arch, ser):
+    """Two 64 KiB console writes must not interleave (console write lock)."""
+    start = len(ser.buf)
+    r = driver.serial_run("/bin/conloss atomic", timeout=300, arch=arch, ser=ser)
+    ser.pump(2.0)
+    sock = ser.buf[start:]
+    runs = atomic_blocks(sock)
+    ok = (r["status"] == "ok" and b"CONATOM-DONE bad=0" in sock and len(runs) == 2
+          and all(c == 1024 for _, c in runs))
+    print(f"conloss_atomic: {'PASS' if ok else 'FAIL'} (status {r['status']}, runs {[(w.decode(), c) for w, c in runs][:8]})")
+    return ok
+
+
 def main():
     arch = os.environ.get("LEANDROS_TEST_ARCH")
     ser = driver._Serial()
@@ -112,6 +140,8 @@ def main():
         print(f"conloss_lossless: {'PASS' if ok else 'FAIL'} (lines {N}, status {r['status']}, "
               f"{m.group(0) if m else 'no DONE line'}; socket gaps {len(gs)} {gs[:10]}; "
               f"qemu-log gaps {len(gf)} {gf[:10]} (bytes socket {len(seg_s)} log {len(seg_f)}); {md.group(0) if md else 'no # uartdrop line'})")
+        if not atomic_check(arch, ser):
+            fails.append("atomic")
         if not ok:
             fails.append("lossless")
             for name, g, b in (("qemu-log", gf, full), ("socket", gs, sock)):

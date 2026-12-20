@@ -20,6 +20,12 @@ mod rt;
 
 extern "C" {
     pub fn exit(status: i32) -> !;
+    fn fork() -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
+    fn _exit(status: i32) -> !;
+    fn __errno_location() -> *mut i32;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -100,8 +106,75 @@ fn fmt_u(buf: &mut [u8], mut n: u64) -> usize {
     l
 }
 
+extern "C" fn on_usr1(_s: i32) {}
+
+/// `conloss atomic`: two children each write ONE 64 KiB buffer (1024 lines of
+/// 64 bytes, `CONATOM <A|B> <yyyy..>`) to the console; the host checks that
+/// each buffer reaches the console whole, never interleaved with the other
+/// (Linux atomic_write_lock). Then a third writer is signalled while it
+/// waits behind a big write: it must return EINTR (or a count), never hang.
+unsafe fn atomic_mode() -> i32 {
+    const LINE: usize = 64;
+    const N: usize = 1024;
+    let mut buf = [0u8; LINE * N];
+    let mut pids = [0i32; 2];
+    for (k, who) in [b'A', b'B'].into_iter().enumerate() {
+        let pid = fork();
+        if pid == 0 {
+            for i in 0..N {
+                let l = &mut buf[i * LINE..(i + 1) * LINE];
+                l[..8].copy_from_slice(b"CONATOM ");
+                l[8] = who; l[9] = b' ';
+                for j in 10..LINE - 1 { l[j] = b'y'; }
+                l[LINE - 1] = b'\n';
+            }
+            let r = sc3(nr::WRITE, 1, buf.as_ptr() as usize, buf.len());
+            _exit(if r == buf.len() as isize { 0 } else { 1 });
+        }
+        pids[k] = pid;
+    }
+    let mut bad = 0;
+    for pid in pids {
+        let mut st = 0i32;
+        waitpid(pid, &mut st, 0);
+        if st != 0 { bad += 1; }
+    }
+    // Signal while blocked behind a long write.
+    signal(10, on_usr1 as usize); // SIGUSR1, no SA_RESTART
+    let holder = fork();
+    if holder == 0 {
+        let big = [b'z'; 4096 * 16];
+        for _ in 0..8 { sc3(nr::WRITE, 1, big.as_ptr() as usize, big.len()); }
+        _exit(0);
+    }
+    let waiter = fork();
+    if waiter == 0 {
+        sleep_ms(20);
+        let line = [b'w'; 256];
+        let r = sc3(nr::WRITE, 1, line.as_ptr() as usize, line.len());
+        _exit(if r == 256 || r == -4 || (r > 0 && r < 256) { 0 } else { 1 });
+    }
+    sleep_ms(40);
+    kill(waiter, 10);
+    let mut st = 0i32;
+    waitpid(waiter, &mut st, 0);
+    if st != 0 { bad += 1; }
+    waitpid(holder, &mut st, 0);
+    let _ = __errno_location;
+    let mut o = [0u8; 64];
+    let mut n = 0;
+    o[..18].copy_from_slice(b"\nCONATOM-DONE bad=");
+    n += 18;
+    n += fmt_u(&mut o[n..], bad as u64);
+    o[n] = b'\n';
+    n += 1;
+    put_all(&o[..n]);
+    bad
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
+    if argc > 1 && *(*argv.offset(1)) == b'a' { return atomic_mode(); }
     let lines = arg(argc, argv, 1, 20000);
     let burst = arg(argc, argv, 2, 40).clamp(1, 100);
     let slp = arg(argc, argv, 3, 0);

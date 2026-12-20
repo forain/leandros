@@ -63,6 +63,7 @@
  *   udp_pmtud           IP_MTU_DISCOVER / IP_MTU, frag-needed shrinks the path, DO sends past it are EMSGSIZE
  *   udp6_recverr_*      IPV6_RECVERR: ICMPv6 dest-unreachable/time-exceeded entries (Linux icmpv6_err_convert)
  *   udp_recverr_*       IP_RECVERR: MSG_ERRQUEUE sock_extended_err cmsg (ICMP port unreachable, frag-needed MTU, local EMSGSIZE), POLLERR
+ *   udp_maxdgram        max datagram (v6 65527, v4 and v4-mapped 65507) over sendto/sendmsg/UDP_SEGMENT; one more byte is EMSGSIZE
  *   udp_huge            4000-, 60000- and 65507-byte datagrams round-trip over loopback; 65508 is EMSGSIZE
  *   udp_large           an 8000-byte datagram over loopback arrives whole
  *   udp_gso             UDP_SEGMENT (cmsg and socket option) splits one send
@@ -831,6 +832,58 @@ static void udp_huge(void) {
     else pass(N);
 }
 
+/* Largest datagram per family: AF_INET6 65527, AF_INET (and a v4-mapped
+ * destination on an AF_INET6 socket) 65507; one more byte is EMSGSIZE, for
+ * sendto, sendmsg and a UDP_SEGMENT send alike. */
+static int maxd_send(int s, const struct sockaddr_in6 *a6, size_t n, int mode, int seg) {
+    static char d[65536];
+    if (seg) setsockopt(s, SOL_UDP, UDP_SEGMENT, &seg, sizeof seg);
+    errno = 0;
+    ssize_t r;
+    if (mode == 0) r = sendto(s, d, n, 0, (const struct sockaddr *)a6, sizeof *a6);
+    else {
+        struct iovec iv[2] = { { d, n / 2 }, { d + n / 2, n - n / 2 } };
+        struct msghdr m = { .msg_name = (void *)a6, .msg_namelen = sizeof *a6, .msg_iov = iv, .msg_iovlen = 2 };
+        r = sendmsg(s, &m, 0);
+    }
+    int e = errno;
+    int z = 0;
+    if (seg) setsockopt(s, SOL_UDP, UDP_SEGMENT, &z, sizeof z);
+    return r == (ssize_t)n ? 0 : (r == -1 ? e : -1);
+}
+
+static void udp_maxdgram(void) {
+    const char *N = "udp_maxdgram";
+    if (skipped(N)) return;
+    char why[160] = "";
+    int s = socket(AF_INET6, SOCK_DGRAM, 0);
+    int r = socket(AF_INET6, SOCK_DGRAM, 0);
+    int rcv = 1 << 20; setsockopt(r, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof rcv);
+    struct sockaddr_in6 a = { .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT };
+    socklen_t al = sizeof a;
+    if (s < 0 || r < 0 || bind(r, (struct sockaddr *)&a, sizeof a) || getsockname(r, (struct sockaddr *)&a, &al)) {
+        fail(N, "setup: %s", strerror(errno)); return;
+    }
+    struct sockaddr_in6 m = a;
+    memset(&m.sin6_addr, 0, 16); m.sin6_addr.s6_addr[10] = m.sin6_addr.s6_addr[11] = 0xff;
+    m.sin6_addr.s6_addr[12] = 127; m.sin6_addr.s6_addr[15] = 1;
+    const struct { const char *nm; const struct sockaddr_in6 *to; size_t lim; } cs[2] = {
+        { "v6", &a, 65527 }, { "v4mapped", &m, 65507 } };
+    static const char *modes[3] = { "sendto", "sendmsg", "gso" };
+    for (int c = 0; c < 2 && !why[0]; c++) {
+        for (int md = 0; md < 3 && !why[0]; md++) {
+            int mode = md == 2 ? 1 : md, seg = md == 2 ? 1400 : 0;
+            int e = maxd_send(s, cs[c].to, cs[c].lim, mode, seg);
+            if (e) snprintf(why, sizeof why, "%s %s %zu: %s", cs[c].nm, modes[md], cs[c].lim, e > 0 ? strerror(e) : "short");
+            while (recv(r, (char[65536]){0}, 65536, MSG_DONTWAIT) > 0) {}
+            e = maxd_send(s, cs[c].to, cs[c].lim + 1, mode, seg);
+            if (!why[0] && e != EMSGSIZE) snprintf(why, sizeof why, "%s %s %zu: %d, want EMSGSIZE", cs[c].nm, modes[md], cs[c].lim + 1, e);
+        }
+    }
+    close(r); close(s);
+    if (why[0]) fail(N, "%s", why); else pass(N);
+}
+
 /* Path-MTU discovery (IP_MTU_DISCOVER, IP_MTU, ICMP "fragmentation needed").
  * The frag-needed message is injected through a raw ICMP socket aimed at
  * loopback, quoting a datagram this socket "sent" to 127.0.0.2. */
@@ -1090,6 +1143,7 @@ int main(int argc, char **argv) {
     udp_burst();
     udp_large();
     udp_huge();
+    udp_maxdgram();
     udp_pmtud();
     udp_pmtud_notconn();
     udp_pmtud_netns();
