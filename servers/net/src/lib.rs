@@ -2986,16 +2986,16 @@ pub(crate) const TCP_BIG_SOCKETS: usize = 48;
 const TCP_RX_WIN_INIT: usize = 64 * 1024;
 
 /// A zeroed buffer of `want` bytes, or the largest power-of-two fraction of
-/// it down to `min` that the allocator can give.
-fn alloc_net_buf(want: usize, min: usize) -> alloc::vec::Vec<u8> {
+/// it down to `min` that the allocator can give; None when not even `min` fits (the caller answers ENOMEM).
+fn alloc_net_buf(want: usize, min: usize) -> Option<alloc::vec::Vec<u8>> {
     let mut size = want;
     loop {
         let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         if v.try_reserve_exact(size).is_ok() {
             v.resize(size, 0);
-            return v;
+            return Some(v);
         }
-        if size <= min { return alloc::vec![0; min]; }
+        if size <= min { return None; }
         size /= 2;
     }
 }
@@ -3024,11 +3024,11 @@ impl NetStack {
     }
 }
 
-fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize) -> tcp::Socket<'static> {
+fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize) -> Option<tcp::Socket<'static>> {
     let ntcp = set.iter().filter(|(_, sk)| matches!(sk, smoltcp::socket::Socket::Tcp(_))).count();
     let (rx, tx) = if ntcp < big_cap { (TCP_RX_BUF, tcp_tx_buf()) } else { (TCP_RX_BUF_SMALL, TCP_TX_BUF_SMALL) };
-    let rxb = alloc_net_buf(rx, TCP_BUF_MIN);
-    let txb = alloc_net_buf(tx, TCP_BUF_MIN / 4);
+    let rxb = alloc_net_buf(rx, TCP_BUF_MIN)?;
+    let txb = alloc_net_buf(tx, TCP_BUF_MIN / 4)?;
     procnet::TCP_RXBUF_LAST.store(rxb.len() as u64, Ordering::Relaxed);
     let mut s = tcp::Socket::new(tcp::SocketBuffer::new(rxb), tcp::SocketBuffer::new(txb));
     // Receive-window autotuning: advertise TCP_RX_WIN_INIT first and grow
@@ -3036,16 +3036,18 @@ fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize) -> tcp::Socket<'stat
     // sender's slow start cannot overshoot a slow link's queue (a 256-frame
     // driver RX queue, an AP) by the whole 2 MiB.
     s.set_rx_autotune(Some(TCP_RX_WIN_INIT));
-    s
+    Some(s)
 }
 
 /// A new UDP socket. The receive side holds a burst: QUIC (YouTube over
 /// HTTP/3) arrives in trains of tens of datagrams, and the old 8/16-slot
 /// buffers dropped the rest of a train before the reader ran.
-fn new_udp_socket() -> udp::Socket<'static> {
-    let rx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 512], alloc_net_buf(UDP_RX_BUF, 64 * 1024));
-    let tx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 128], alloc_net_buf(UDP_TX_BUF, 64 * 1024));
-    udp::Socket::new(rx, tx)
+fn new_udp_socket() -> Option<udp::Socket<'static>> {
+    let rxb = alloc_net_buf(UDP_RX_BUF, 64 * 1024)?;
+    let txb = alloc_net_buf(UDP_TX_BUF, 64 * 1024)?;
+    let rx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 512], rxb);
+    let tx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 128], txb);
+    Some(udp::Socket::new(rx, tx))
 }
 
 /// A UDP socket's payload buffers (SO_RCVBUF / SO_SNDBUF report them).
@@ -5575,7 +5577,7 @@ fn udp_migrate(pid: u32, fd: usize, handle: SocketHandle, from: Sid, to: Sid) ->
     let new_handle = {
         let mut new = stack_for(to);
         let Some(s) = new.as_mut() else { return false };
-        let mut socket = new_udp_socket();
+        let Some(mut socket) = new_udp_socket() else { return false };
         if socket.bind(port).is_err() { return false; }
         socket.set_peer(remote);
         socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
@@ -5696,7 +5698,7 @@ fn udp_materialize(pid: u32, slot: usize, dest: Option<IpAddress>, scope: u32, s
     let handle = {
         let mut stack = stack_for(sid);
         let s = stack.as_mut().ok_or(-100i32)?; // ENETDOWN
-        let mut socket = new_udp_socket();
+        let Some(mut socket) = new_udp_socket() else { return Err(-12) };
         let ep = smoltcp::wire::IpListenEndpoint {
             addr: local_addr.filter(|a| !a.is_unspecified()),
             port,
@@ -6022,7 +6024,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
         let mut stack = stack_for(sid);
         if let Some(ref mut s) = *stack {
             if sock_type == SOCK_STREAM as u8 {
-                let mut socket = new_tcp_socket(&s.socket_set, shard::big_cap(sid));
+                let Some(mut socket) = new_tcp_socket(&s.socket_set, shard::big_cap(sid)) else { return err_reply(-12) };
 
                 // A caller-supplied address must never panic the kernel: an
                 // unroutable or malformed endpoint is EINVAL, not unwrap().
@@ -6042,7 +6044,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
             } else {
                 // UDP connect: smoltcp hands this socket only its peer's
                 // datagrams from now on (`udp::Socket::set_peer`).
-                let mut socket = new_udp_socket();
+                let Some(mut socket) = new_udp_socket() else { return err_reply(-12) };
                 if socket.bind(local_port).is_err() { return err_reply(-22); }
                 socket.set_peer(Some(remote_endpoint));
                 socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
