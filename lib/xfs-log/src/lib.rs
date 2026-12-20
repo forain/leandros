@@ -22,6 +22,7 @@ pub mod dir;
 pub mod ns;
 pub mod attr;
 pub mod resv;
+pub mod ops_data;
 
 pub use items::*;
 pub use log::*;

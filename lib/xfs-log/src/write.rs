@@ -332,6 +332,9 @@ pub struct XLog<D: LogDev> {
     reserved_bb: u64,
     /// Free blocks promised to open transactions and not given back yet.
     reserved_blocks: u64,
+    /// Blocks that conversions of data already accepted can still need (`ops_data`, design 3.5 item 3):
+    /// `Resv::Normal` leaves them free when they are more than the reserve pool.
+    pub set_aside: u64,
     cil: BTreeMap<Key, CilEntry>,
     cil_bytes: usize,
     ail: BTreeMap<Key, u64>,
@@ -526,6 +529,7 @@ impl<D: LogDev> XLog<D> {
             last_sync: head.lsn(),
             reserved_bb: 0,
             reserved_blocks: 0,
+            set_aside: 0,
             cil: BTreeMap::new(),
             cil_bytes: 0,
             ail: BTreeMap::new(),
