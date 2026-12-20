@@ -176,7 +176,14 @@ fn workload(base: &str, seed: u64, unmount: bool, fail: Option<usize>) -> Run {
     // Targets: the first allocated inodes of AG 0 (regular files, dirs, symlinks all work).
     let fsv = Fs::open(View { f: File::open(base).unwrap(), rec: None }).unwrap();
     let lap = std::env::var("XFSTRANS_SCEN").map_or(false, |s| s == "lap");
-    let inos: Vec<u64> = if lap {
+    // bN[w]: N items in the AIL at one push, from two checkpoints of several records
+    let batch: Option<usize> = std::env::var("XFSTRANS_SCEN").ok().and_then(|s| s.strip_prefix('b')?.trim_end_matches('w').parse().ok());
+    let inos: Vec<u64> = if let Some(n) = batch {
+        // two items are buffers (superblock, AGF 0)
+        let v: Vec<u64> = (0..sb.agcount).flat_map(|ag| fsv.allocated_inodes(ag).unwrap()).take(n - 2).collect();
+        assert_eq!(v.len(), n - 2, "the image has too few inodes");
+        v
+    } else if lap {
         (0..4).flat_map(|ag| fsv.allocated_inodes(ag).unwrap().into_iter().take(500)).collect()
     } else {
         fsv.allocated_inodes(0).unwrap().into_iter().take(40).collect()
@@ -198,6 +205,8 @@ fn workload(base: &str, seed: u64, unmount: bool, fail: Option<usize>) -> Run {
     //   m3  checkpoints of dozens of records (64-byte iclogs, rare forces)
     //   lap tiny log run for several laps without the unmount reserve: head laps onto the tail,
     //       stale valid records of the previous lap lie ahead of the head
+    //   bN  N items in the AIL when it is pushed (the push works in batches of 512), then records with the moved
+    //       tail; the script's suffix w starts the log just before its end: the first checkpoint wraps
     let scen = std::env::var("XFSTRANS_SCEN").unwrap_or_default();
     if scen == "m3" {
         xl.iclog_bytes = 64;
@@ -234,8 +243,52 @@ fn workload(base: &str, seed: u64, unmount: bool, fail: Option<usize>) -> Run {
     if scen == "lap" {
         nsteps = 1500 + rng.below(100) as usize;
     }
-    if scen == "m1" || scen == "m2" {
+    if scen == "m1" || scen == "m2" || batch.is_some() {
         nsteps = 0;
+    }
+    if let Some(n) = batch {
+        for half in 0..2 {
+            let mut tp = xl.trans_alloc(2048 + 272 * n as u32).expect("alloc");
+            for i in inos.iter().skip(half).step_by(2) {
+                let st = chmod(&mut xl, &mut tp, *i, 0o701 + half as u16, &model.inodes[i]);
+                model.inodes.insert(*i, st);
+            }
+            if half == 0 {
+                model.agfa = agf_bytes(&mut xl, &mut tp, &mut rng, 100);
+            } else {
+                model.label = sb_bytes(&mut xl, &mut tp, &mut rng, 108);
+            }
+            xl.trans_commit(tp).unwrap();
+            snap!();
+            xl.log_force().unwrap();
+            ack!();
+        }
+        assert_eq!(xl.ail_len(), n);
+        for round in 0..2 {
+            // the first inode is pinned by the CIL in round 1: it stays in the AIL
+            xl.ail_push_all().unwrap();
+            let mut tp = xl.trans_alloc(2048).expect("alloc");
+            for i in &inos[..3] {
+                let st = chmod(&mut xl, &mut tp, *i, 0o610 + round, &model.inodes[i]);
+                model.inodes.insert(*i, st);
+            }
+            xl.trans_commit(tp).unwrap();
+            snap!();
+            if round == 0 {
+                xl.log_force().unwrap();
+                ack!();
+                let st = {
+                    let mut tp = xl.trans_alloc(512).expect("alloc");
+                    let st = chmod(&mut xl, &mut tp, inos[0], 0o640, &model.inodes[&inos[0]]);
+                    xl.trans_commit(tp).unwrap();
+                    st
+                };
+                model.inodes.insert(inos[0], st);
+                snap!();
+            }
+        }
+        xl.log_force().unwrap();
+        ack!();
     }
     if scen == "m1" {
         for round in 0..3 {

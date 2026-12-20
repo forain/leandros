@@ -84,7 +84,7 @@ fn rup(x: usize, a: usize) -> usize {
 }
 
 /// The old `write_record`, with the fields that depend on the log's state taken from the real header.
-fn old_render(data: &[u8], nops: u32, cycle: u32, blk: u32, tail: u64, prev_blk: u32, uuid: &[u8]) -> Vec<u8> {
+fn old_render(data: &[u8], nops: u32, cycle: u32, blk: u32, tail: u64, prev_blk: u32, uuid: &[u8], log_bb: usize) -> Vec<u8> {
     let len = rup(data.len().max(1), BBS);
     let nblk = len / BBS;
     let lsn = ((cycle as u64) << 32) | blk as u64;
@@ -104,7 +104,8 @@ fn old_render(data: &[u8], nops: u32, cycle: u32, blk: u32, tail: u64, prev_blk:
     for i in 0..nblk {
         let w = u32::from_be_bytes(raw[BBS + i * BBS..BBS + i * BBS + 4].try_into().unwrap());
         raw[44 + 4 * i..48 + 4 * i].copy_from_slice(&w.to_be_bytes());
-        raw[BBS + i * BBS..BBS + i * BBS + 4].copy_from_slice(&cycle.to_be_bytes()); // no wrap in these runs
+        let c = if blk as usize + 1 + i >= log_bb { cycle + 1 } else { cycle };
+        raw[BBS + i * BBS..BBS + i * BBS + 4].copy_from_slice(&c.to_be_bytes());
     }
     let mut cov = Vec::with_capacity(HDR_CRC_LEN + len);
     cov.extend_from_slice(&raw[..HDR_CRC_LEN]);
@@ -142,13 +143,26 @@ fn decode(raw: &[u8]) -> Rec {
     Rec { raw: raw.to_vec(), data: d, ops }
 }
 
-/// Check every record of the journal against the oracle. Returns the number of records and of checkpoints that span several.
-fn verify(journal: &[Ev], cap: usize) -> (usize, usize) {
+/// Check every record of the journal against the oracle (the log is `log_bb` blocks from `log_start`). Returns the number
+/// of records, of checkpoints that span several, and of records cut in two by the end of the log.
+fn verify(journal: &[Ev], cap: usize, log_start: u64, log_bb: usize) -> (usize, usize, usize) {
     let mut recs: Vec<Rec> = Vec::new();
-    for e in journal {
-        if let Ev::W { data, .. } = e {
-            if data.len() >= 2 * BBS && data.len() % BBS == 0 && data[0..4] == REC_MAGIC.to_be_bytes() {
-                recs.push(decode(data));
+    let mut wraps = 0;
+    for (at, e) in journal.iter().enumerate() {
+        if let Ev::W { daddr, data, .. } = e {
+            if data.len() >= BBS && data.len() % BBS == 0 && data[0..4] == REC_MAGIC.to_be_bytes() {
+                let want = BBS + u32::from_be_bytes(data[12..16].try_into().unwrap()) as usize;
+                let mut raw = data.clone();
+                if raw.len() < want {
+                    // the rest is the next write, at the start of the log
+                    assert_eq!(*daddr + (raw.len() / BBS) as u64, log_start + log_bb as u64, "a short record not at the end of the log");
+                    let Some(Ev::W { daddr: d2, data: rest, .. }) = journal.get(at + 1) else { panic!("half a record") };
+                    assert_eq!(*d2, log_start);
+                    raw.extend_from_slice(rest);
+                    wraps += 1;
+                }
+                assert_eq!(raw.len(), want);
+                recs.push(decode(&raw));
             }
         }
     }
@@ -181,7 +195,7 @@ fn verify(journal: &[Ev], cap: usize) -> (usize, usize) {
             let (cycle, lsn) = (u32::from_be_bytes(r.raw[4..8].try_into().unwrap()), u64::from_be_bytes(r.raw[16..24].try_into().unwrap()));
             let tail = u64::from_be_bytes(r.raw[24..32].try_into().unwrap());
             let prev = u32::from_be_bytes(r.raw[36..40].try_into().unwrap());
-            let want = old_render(d, *n, cycle, lsn as u32, tail, prev, &r.raw[304..320]);
+            let want = old_render(d, *n, cycle, lsn as u32, tail, prev, &r.raw[304..320], log_bb);
             assert!(want == r.raw, "record {} of the checkpoint at {i} differs from the old writer (data {} vs {} bytes)", k, d.len(), r.data.len());
         }
         nrec += j - i + 1;
@@ -190,7 +204,7 @@ fn verify(journal: &[Ev], cap: usize) -> (usize, usize) {
         }
         i = j + 1;
     }
-    (nrec, multi)
+    (nrec, multi, wraps)
 }
 
 // ---- workload ----
@@ -217,10 +231,17 @@ fn journal_hash(j: &[Ev]) -> u64 {
     h
 }
 
-fn run(path: &str, iclog: usize, many: usize) -> Vec<Ev> {
+/// `wrap`: start that many blocks before the end of the log. Returns the journal, the log's first block and its length.
+fn run(path: &str, iclog: usize, many: usize, wrap: Option<u32>) -> (Vec<Ev>, u64, usize) {
     let f = File::open(path).unwrap();
     let sb = open_sb(&f);
-    let mut xl = XLog::open(SimDev::new(f), sb).expect("open log");
+    let mut dev = SimDev::new(f);
+    let (start, n) = Log::new(&dev, &sb).map(|l| (l.start, l.blocks)).unwrap();
+    if let Some(w) = wrap {
+        format_clean_log(&mut dev, &sb, 7, n - w).unwrap();
+        dev.journal.clear();
+    }
+    let mut xl = XLog::open(dev, sb).expect("open log");
     xl.iclog_bytes = iclog;
     let root = xl.sb.rootino;
     let (d9, d5, d3, lnk) = (vec![5u8; 9000], vec![6u8; 5000], vec![1u8; 3000], vec![b'x'; 600]);
@@ -254,7 +275,7 @@ fn run(path: &str, iclog: usize, many: usize) -> Vec<Ev> {
     reclaim_unlinked(&mut xl).unwrap();
     xl.ail_push_all().unwrap();
     xl.unmount().unwrap();
-    xl.dev.journal
+    (xl.dev.journal, start, n as usize)
 }
 
 #[test]
@@ -265,13 +286,18 @@ fn records_equal_the_old_writer() {
     };
     // (record data bytes, files): one record per checkpoint at 32 KiB for few files, many records for 120 files at 1 KiB
     let mut any_multi = false;
-    for (iclog, many) in [(ICLOG, 6), (ICLOG, 120), (4096, 120), (1024, 40), (700, 40), (64, 12)] {
-        let j = run(&path, iclog, many);
-        let (nrec, multi) = verify(&j, iclog.clamp(64, ICLOG));
+    let mut any_wrap = [false; 2];
+    let w = |iclog, many| [3, 12, 60, 61, 150].map(|b| (iclog, many, Some(b)));
+    let runs = [(ICLOG, 6), (ICLOG, 120), (4096, 120), (1024, 40), (700, 40), (64, 12)].map(|(i, m)| (i, m, None));
+    for (iclog, many, wrap) in runs.into_iter().chain(w(ICLOG, 120)).chain(w(4096, 120)).chain(w(700, 40)) {
+        let (j, start, n) = run(&path, iclog, many, wrap);
+        let (nrec, multi, wraps) = verify(&j, iclog.clamp(64, ICLOG), start, n);
+        any_wrap[(iclog == ICLOG) as usize] |= wraps > 0;
         any_multi |= multi > 0;
         if std::env::var("LOGBYTES_PRINT").is_ok() {
-            println!("LOGBYTES iclog={iclog} files={many} journal={:016x} records={nrec} multi={multi}", journal_hash(&j));
+            println!("LOGBYTES iclog={iclog} files={many} wrap={wrap:?} journal={:016x} records={nrec} multi={multi} wraps={wraps}", journal_hash(&j));
         }
     }
+    assert!(any_wrap == [true; 2], "no record was cut by the end of the log");
     assert!(any_multi, "no checkpoint spanned several records: the test does not cover the splitting");
 }

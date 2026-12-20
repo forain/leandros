@@ -58,6 +58,7 @@ one() {
 # scenario case: SCEN SEED K MODE (K and MODE chosen by the generator below)
 scencase() {
   sc="$1"; s="$2"; k="$3"; mode="$4"; base="$xs"
+  case "$sc" in b*w) base="$wb";; esac   # the first checkpoint runs over the end of the log
   export XFSTRANS_SCEN="$sc"
   runcase "$s" "$base" "$sc" "$k" "-" "$mode" "$sc-$s-$k"
 }
@@ -119,6 +120,12 @@ for sd in 1 2; do
 done
 # k=6354 of lap seed 1 was a BadCrc refusal before the head search compared LSNs
 echo "lap 1 6354 1" >> "$SC"
+# AIL batches of 512 and checkpoints of several 32 KiB records: every journal event (BATCH_K="" skips)
+for sc in ${BATCH_K-b511w b512 b513w b1030w}; do
+  b="$xs"; case "$sc" in *w) b="$wb";; esac
+  ev="$(XFSTRANS_SCEN=$sc "$T/xfstrans" events "$b" 4 | awk '{print $2}')"
+  for k in $(seq 0 "$ev"); do echo "$sc 4 $k $((k % 3))" >> "$SC"; done
+done
 # equal lines (evenly spaced points of a short run) would race on the same image files
 awk '!seen[$0]++' "$SC" > "$SC.u" && mv "$SC.u" "$SC"
 NS=$(wc -l < "$SC")
