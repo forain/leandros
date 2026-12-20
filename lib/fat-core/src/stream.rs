@@ -177,23 +177,47 @@ fn read_raw<V: Volume + ?Sized>(v: &V, s: &Stream, off: u64, buf: &mut [u8], hin
             let mut done = 0usize;
             let mut pos = off;
             loop {
+                // One device read per run of adjacent clusters (bounded by the buffer), not per cluster. `w` stands on
+                // the first cluster of the run; every cluster added to the run passed `advance`'s checks.
                 let within = pos % cs;
-                let n = core::cmp::min((want - done) as u64, cs - within) as usize;
-                let at = v.cluster_off(w.cur)? + within;
-                let dst = buf.get_mut(done..done + n).ok_or(Error::OutOfRange)?;
+                let first = w.cur;
+                let mut run = core::cmp::min((want - done) as u64, cs - within) as usize;
+                let (mut last, mut last_idx) = (w.cur, w.idx);
+                // Ok(true): `w` moved to a cluster that does not follow `last` (or the buffer is full); Ok(false): chain ended.
+                let mut stop: Result<bool> = Ok(true);
+                while done + run < want {
+                    match w.advance(v) {
+                        Ok(true) if last.checked_add(1) == Some(w.cur) => {
+                            last = w.cur;
+                            last_idx = w.idx;
+                            run += core::cmp::min((want - done - run) as u64, cs) as usize;
+                        }
+                        Ok(true) => break,
+                        Ok(false) => {
+                            stop = Ok(false);
+                            break;
+                        }
+                        Err(e) => {
+                            stop = Err(e);
+                            break;
+                        }
+                    }
+                }
+                let at = v.cluster_off(first)? + within;
+                let dst = buf.get_mut(done..done + run).ok_or(Error::OutOfRange)?;
                 if let Err(e) = dev.read_at(at, dst) {
                     return if done > 0 { Ok(done) } else { Err(e) };
                 }
-                done += n;
-                pos += n as u64;
+                done += run;
+                pos += run as u64;
                 if !nfc {
-                    hint.cluster = w.cur;
-                    hint.idx = w.idx;
+                    hint.cluster = last;
+                    hint.idx = last_idx;
                 }
                 if done >= want {
                     return Ok(done);
                 }
-                match w.advance(v) {
+                match stop {
                     Ok(true) => {}
                     Ok(false) => return Ok(done),
                     Err(e) => return if done > 0 { Ok(done) } else { Err(e) },

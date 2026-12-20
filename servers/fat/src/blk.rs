@@ -3,8 +3,8 @@
 //! The library reads 2 to 32 bytes at a time for metadata and one cluster at a time for file data, so every
 //! small read goes through a bounded cache of 4 KiB chunks (direct mapped, allocated once at mount with
 //! `try_reserve`, dropped by `drop_caches`). Reads of 8 KiB and more bypass it: the unaligned head and tail go through
-//! the cache, the aligned middle goes to the device. A read that continues where the last big read ended (sequential
-//! file data) is served from a 256 KiB read-ahead window, so a file on 4 KiB clusters is not read 4 KiB at a time.
+//! the cache, the aligned middle goes to the device. File data arrives here as one buffer per run of adjacent
+//! clusters (`fat-core` merges them), sized by the shared file map's read-ahead window; there is no read-ahead here.
 //! Nothing here writes: the block layer's write calls are not named in this crate.
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -17,7 +17,6 @@ use crate::kenv;
 
 /// Cache chunk size: a multiple of every sector size FAT allows.
 pub const CH: usize = 4096;
-const RA: usize = 256 * 1024;
 const DIRECT_MAX: usize = 1 << 20;
 
 struct Chunks {
@@ -25,19 +24,11 @@ struct Chunks {
     data: Vec<u8>,
 }
 
-struct Ra {
-    buf: Vec<u8>,
-    off: u64,
-    len: usize,
-    last_end: u64,
-}
-
 pub struct Blk {
     dev: usize,
     ss: u64,
     len: u64,
     chunks: Mutex<Chunks>,
-    ra: Mutex<Ra>,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
 }
@@ -67,7 +58,6 @@ impl Blk {
                     ss,
                     len: bytes / ss * ss,
                     chunks: Mutex::new(Chunks { tags, data }),
-                    ra: Mutex::new(Ra { buf: Vec::new(), off: 0, len: 0, last_end: u64::MAX }),
                     hits: AtomicU64::new(0),
                     misses: AtomicU64::new(0),
                 });
@@ -83,7 +73,7 @@ impl Blk {
         self.ss as u32
     }
 
-    /// Forget every cached chunk and the read-ahead window (drop_caches, memory pressure). Returns the chunks dropped.
+    /// Forget every cached chunk (drop_caches, memory pressure). Returns the chunks dropped.
     pub fn drop_caches(&self) -> usize {
         let mut n = 0;
         for t in self.chunks.lock().tags.iter_mut() {
@@ -92,10 +82,6 @@ impl Blk {
             }
             *t = u64::MAX;
         }
-        let mut ra = self.ra.lock();
-        ra.buf = Vec::new();
-        ra.len = 0;
-        ra.last_end = u64::MAX;
         n
     }
 
@@ -146,34 +132,10 @@ impl Blk {
     fn read_direct(&self, mut pos: u64, mut dst: &mut [u8]) -> Result<()> {
         while !dst.is_empty() {
             let n = dst.len().min(DIRECT_MAX);
-            let mut ra = self.ra.lock();
-            let hit = ra.len > 0 && pos >= ra.off && pos + n as u64 <= ra.off + ra.len as u64;
-            if !hit && pos == ra.last_end && n < RA {
-                if ra.buf.is_empty() && ra.buf.try_reserve_exact(RA).is_ok() {
-                    ra.buf.resize(RA, 0);
-                }
-                if ra.buf.len() == RA {
-                    let w = (self.len - pos).min(RA as u64) as usize;
-                    ra.len = 0;
-                    if !kenv::blk_read(self.dev, pos, ra.buf.get_mut(..w).ok_or(Error::Io)?) {
-                        return Err(Error::Io);
-                    }
-                    ra.off = pos;
-                    ra.len = w;
-                }
+            if !kenv::blk_read(self.dev, pos, dst.get_mut(..n).ok_or(Error::Io)?) {
+                return Err(Error::Io);
             }
-            if ra.len > 0 && pos >= ra.off && pos + n as u64 <= ra.off + ra.len as u64 {
-                let s = (pos - ra.off) as usize;
-                dst.get_mut(..n).ok_or(Error::Io)?.copy_from_slice(ra.buf.get(s..s + n).ok_or(Error::Io)?);
-                self.hits.fetch_add(1, Ordering::Relaxed);
-            } else {
-                if !kenv::blk_read(self.dev, pos, dst.get_mut(..n).ok_or(Error::Io)?) {
-                    return Err(Error::Io);
-                }
-                self.misses.fetch_add(1, Ordering::Relaxed);
-            }
-            ra.last_end = pos + n as u64;
-            drop(ra);
+            self.misses.fetch_add(1, Ordering::Relaxed);
             pos += n as u64;
             dst = &mut dst[n..];
         }
@@ -198,8 +160,12 @@ impl BlockDev for BlkRef {
         if buf.len() < 2 * CH {
             return b.read_small(off, buf);
         }
-        let head = ((b.ss - off % b.ss) % b.ss) as usize;
-        let mid = (buf.len() - head) / b.ss as usize * b.ss as usize;
+        // The direct part is aligned to the chunk size (a multiple of every sector size), not only to the device's:
+        // a 4096-byte logical block device behind a 512-byte-sector driver (QEMU logical_block_size=4096) fails
+        // requests whose length is not a multiple of 4096. Head and tail go through the chunk cache.
+        let ch = CH as u64;
+        let head = ((ch - off % ch) % ch).min(buf.len() as u64) as usize;
+        let mid = (buf.len() - head) / CH * CH;
         let (h, rest) = buf.split_at_mut(head);
         let (m, t) = rest.split_at_mut(mid);
         if !h.is_empty() {
