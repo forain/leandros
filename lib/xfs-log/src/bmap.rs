@@ -71,118 +71,241 @@ pub struct Nd {
     pub key: u64,
 }
 
-/// Sort and merge neighbours that continue each other in file and disk, with equal state.
+/// Room `load` leaves in the extent list on top of what is mapped: the edits of one transaction
+/// (a cut or a conversion adds at most two entries, a batch is at most 32 pieces) then never
+/// allocate, and a failed allocation is answered before the transaction changed anything.
+pub const FORK_SLACK: usize = 80;
+/// Most extents one `alloc_range_n` call can add (its room is reserved up front); a hole that
+/// needs more is reported as only partly mapped.
+pub const ALLOC_EXT_CAP: usize = 8192;
+
+/// Do `a` and `b` (in file order) continue each other, with equal state and a length a record holds?
+fn joins(a: &Ext, b: &Ext) -> bool {
+    a.end() == b.off && a.fsb + a.len as u64 == b.fsb && a.unw == b.unw && a.len as u64 + b.len as u64 <= MAXEXTLEN as u64
+}
+
+/// Sort and merge neighbours that continue each other in file and disk, with equal state. In place:
+/// nothing is allocated.
 pub fn norm(v: &mut Vec<Ext>) {
-    v.sort_by_key(|e| e.off);
-    let mut out: Vec<Ext> = Vec::with_capacity(v.len());
-    for e in v.drain(..) {
-        if let Some(l) = out.last_mut() {
-            if l.end() == e.off && l.fsb + l.len as u64 == e.fsb && l.unw == e.unw && l.len as u64 + e.len as u64 <= MAXEXTLEN as u64 {
-                l.len += e.len;
-                continue;
-            }
-        }
-        out.push(e);
+    if !v.windows(2).all(|w| w[0].off <= w[1].off) {
+        v.sort_unstable_by_key(|e| e.off);
     }
-    *v = out;
+    let mut w = 0;
+    for r in 0..v.len() {
+        let e = v[r];
+        if w > 0 && joins(&v[w - 1], &e) {
+            v[w - 1].len += e.len;
+        } else {
+            v[w] = e;
+            w += 1;
+        }
+    }
+    v.truncate(w);
 }
 
 impl Fork {
+    /// Make room for `extra` more extents (nothing changes when this fails). Call it before the
+    /// transaction changes anything; the edits below then never allocate.
+    pub fn reserve(&mut self, extra: usize) -> Result<()> {
+        self.exts.try_reserve_exact(extra).map_err(|_| LogError::NoMemory)
+    }
+
+    /// A copy of the list (fallible).
+    pub fn try_clone_exts(&self) -> Result<Vec<Ext>> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(self.exts.len()).map_err(|_| LogError::NoMemory)?;
+        v.extend_from_slice(&self.exts);
+        Ok(v)
+    }
+
     /// The extent holding file block `off`.
     pub fn lookup(&self, off: u64) -> Option<Ext> {
         let i = self.exts.partition_point(|e| e.end() <= off);
         self.exts.get(i).copied().filter(|e| e.off <= off)
     }
 
-    /// The gaps of [off, off + len) not covered by an extent, as (start, length); a gap longer than
-    /// the length's type comes in pieces.
-    pub fn holes(&self, off: u64, len: u64) -> Vec<(u64, u32)> {
-        let mut out = Vec::new();
-        let mut gap = |mut s: u64, e: u64| {
-            while s < e {
-                let n = (e - s).min(u32::MAX as u64);
-                out.push((s, n as u32));
-                s += n;
+    /// The first gap of [pos, end) not covered by an extent, as (start, length); a gap longer than
+    /// the length's type comes in pieces (the next call, from the end of the piece, gives the rest).
+    pub fn next_hole(&self, pos: u64, end: u64) -> Option<(u64, u32)> {
+        let gap = |s: u64, e: u64| Some((s, (e - s).min(u32::MAX as u64) as u32));
+        let mut cur = pos;
+        let mut i = self.exts.partition_point(|e| e.end() <= cur);
+        while cur < end {
+            match self.exts.get(i) {
+                Some(e) if e.off < end => {
+                    if e.off > cur {
+                        return gap(cur, e.off);
+                    }
+                    cur = e.end();
+                    i += 1;
+                }
+                _ => return gap(cur, end),
             }
-        };
-        let mut cur = off;
-        let end = off.saturating_add(len);
-        for e in &self.exts {
-            if e.end() <= cur {
-                continue;
-            }
-            if e.off >= end {
-                break;
-            }
-            if e.off > cur {
-                gap(cur, e.off);
-            }
-            cur = e.end();
         }
-        if cur < end {
-            gap(cur, end);
+        None
+    }
+
+    /// Blocks of [off, off + len) that no extent covers.
+    pub fn hole_blocks(&self, off: u64, len: u64) -> u64 {
+        let end = off.saturating_add(len);
+        let (mut pos, mut n) = (off, 0u64);
+        while let Some((s, l)) = self.next_hole(pos, end) {
+            n += l as u64;
+            pos = s + l as u64;
+        }
+        n
+    }
+
+    /// The gaps of [off, off + len) not covered by an extent, as (start, length); a gap longer than
+    /// the length's type comes in pieces. At most `limit` of them.
+    pub fn holes_limited(&self, off: u64, len: u64, limit: usize) -> Vec<(u64, u32)> {
+        let end = off.saturating_add(len);
+        let mut out = Vec::new();
+        let mut pos = off;
+        while out.len() < limit {
+            let Some((s, l)) = self.next_hole(pos, end) else { break };
+            out.push((s, l));
+            pos = s + l as u64;
         }
         out
     }
 
-    /// Add a mapping; the range must be a hole.
+    /// The gaps of [off, off + len) not covered by an extent, as (start, length); a gap longer than
+    /// the length's type comes in pieces.
+    pub fn holes(&self, off: u64, len: u64) -> Vec<(u64, u32)> {
+        self.holes_limited(off, len, usize::MAX)
+    }
+
+    /// Add a mapping; the range must be a hole. In place (room for one more extent is asked for
+    /// first: nothing changes when that fails), neighbours that continue it are merged.
     pub fn insert(&mut self, e: Ext) -> Result<()> {
-        if !self.holes(e.off, e.len as u64).iter().any(|h| h.0 == e.off && h.1 == e.len) {
+        let i = self.exts.partition_point(|x| x.end() <= e.off);
+        if e.len == 0 || self.exts.get(i).is_some_and(|x| x.off < e.end()) {
             return Err(LogError::Corrupt("bmap: map over a mapped range"));
         }
-        self.exts.push(e);
-        norm(&mut self.exts);
+        self.reserve(1)?;
+        let (mut acc, mut first, mut last) = (e, i, i);
+        if i > 0 && joins(&self.exts[i - 1], &acc) {
+            acc = Ext { len: self.exts[i - 1].len + acc.len, ..self.exts[i - 1] };
+            first = i - 1;
+        }
+        if i < self.exts.len() && joins(&acc, &self.exts[i]) {
+            acc.len += self.exts[i].len;
+            last = i + 1;
+        }
+        if first == last {
+            self.exts.insert(first, acc);
+        } else {
+            self.exts[first] = acc;
+            self.exts.drain(first + 1..last);
+        }
         Ok(())
     }
 
-    /// Remove [off, off + len) from the mappings; returns the removed pieces (clipped).
-    pub fn cut(&mut self, off: u64, len: u64) -> Vec<Ext> {
-        let end = off + len;
-        let mut keep = Vec::with_capacity(self.exts.len() + 1);
-        let mut gone = Vec::new();
-        for e in self.exts.drain(..) {
-            if e.end() <= off || e.off >= end {
-                keep.push(e);
-                continue;
-            }
+    /// The indices [i, j) of the extents that overlap [off, end).
+    fn range_idx(&self, off: u64, end: u64) -> (usize, usize) {
+        let i = self.exts.partition_point(|e| e.end() <= off);
+        (i, i + self.exts[i..].partition_point(|e| e.off < end))
+    }
+
+    /// Cut [off, end) out of the list in place, passing the removed (clipped) pieces to `sink`.
+    /// Room for one more extent must be there (a cut in the middle of one extent splits it).
+    fn cut_core(&mut self, off: u64, end: u64, mut sink: impl FnMut(Ext)) {
+        let (i, j) = self.range_idx(off, end);
+        if i == j {
+            return;
+        }
+        let (first, last) = (self.exts[i], self.exts[j - 1]);
+        let head = (first.off < off).then(|| Ext { off: first.off, fsb: first.fsb, len: (off - first.off) as u32, unw: first.unw });
+        let tail = (last.end() > end).then(|| Ext { off: end, fsb: last.fsb + (end - last.off), len: (last.end() - end) as u32, unw: last.unw });
+        for k in i..j {
+            let e = self.exts[k];
             let (s, t) = (e.off.max(off), e.end().min(end));
-            if e.off < s {
-                keep.push(Ext { off: e.off, fsb: e.fsb, len: (s - e.off) as u32, unw: e.unw });
+            sink(Ext { off: s, fsb: e.fsb + (s - e.off), len: (t - s) as u32, unw: e.unw });
+        }
+        match (head, tail) {
+            (Some(h), Some(t)) if j - i == 1 => {
+                self.exts.insert(i, h);
+                self.exts[i + 1] = t;
             }
-            gone.push(Ext { off: s, fsb: e.fsb + (s - e.off), len: (t - s) as u32, unw: e.unw });
-            if t < e.end() {
-                keep.push(Ext { off: t, fsb: e.fsb + (t - e.off), len: (e.end() - t) as u32, unw: e.unw });
+            (h, t) => {
+                let mut w = i;
+                for x in [h, t].into_iter().flatten() {
+                    self.exts[w] = x;
+                    w += 1;
+                }
+                self.exts.drain(w..j);
             }
         }
-        self.exts = keep;
-        gone
+    }
+
+    /// Remove [off, off + len) from the mappings; returns the removed pieces (clipped). The room
+    /// for the pieces and for a split is taken before the list changes: on an error it is as it was.
+    pub fn cut(&mut self, off: u64, len: u64) -> Result<Vec<Ext>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = off.saturating_add(len);
+        let (i, j) = self.range_idx(off, end);
+        let mut gone = Vec::new();
+        gone.try_reserve_exact(j - i).map_err(|_| LogError::NoMemory)?;
+        self.reserve(1)?;
+        self.cut_core(off, end, |x| gone.push(x));
+        Ok(gone)
+    }
+
+    /// Split the extent at index `i` at file block `at` (inside it); room for one more is there.
+    fn split_at(&mut self, i: usize, at: u64) {
+        let e = self.exts[i];
+        self.exts[i] = Ext { len: (at - e.off) as u32, ..e };
+        self.exts.insert(i + 1, Ext { off: at, fsb: e.fsb + (at - e.off), len: (e.end() - at) as u32, unw: e.unw });
     }
 
     /// Set the unwritten state of the mapped part of [off, off + len); returns the pieces whose
-    /// state changed (with their old state).
-    pub fn set_unw(&mut self, off: u64, len: u64, unw: bool) -> Vec<Ext> {
-        let end = off + len;
+    /// state changed (with their old state). In place: the extents at the two ends are split, the
+    /// state of the ones inside is changed, and the neighbours that now continue each other merge.
+    /// The room is taken first: on an error the list is as it was.
+    pub fn set_unw(&mut self, off: u64, len: u64, unw: bool) -> Result<Vec<Ext>> {
         let mut changed = Vec::new();
-        let mut out = Vec::with_capacity(self.exts.len() + 2);
-        for e in self.exts.drain(..) {
-            if e.end() <= off || e.off >= end || e.unw == unw {
-                out.push(e);
-                continue;
-            }
-            let (s, t) = (e.off.max(off), e.end().min(end));
-            if e.off < s {
-                out.push(Ext { off: e.off, fsb: e.fsb, len: (s - e.off) as u32, unw: e.unw });
-            }
-            let p = Ext { off: s, fsb: e.fsb + (s - e.off), len: (t - s) as u32, unw: e.unw };
-            changed.push(p);
-            out.push(Ext { unw, ..p });
-            if t < e.end() {
-                out.push(Ext { off: t, fsb: e.fsb + (t - e.off), len: (e.end() - t) as u32, unw: e.unw });
+        if len == 0 {
+            return Ok(changed);
+        }
+        let end = off.saturating_add(len);
+        let (mut i, mut j) = self.range_idx(off, end);
+        let n = self.exts[i..j].iter().filter(|e| e.unw != unw).count();
+        changed.try_reserve_exact(n).map_err(|_| LogError::NoMemory)?;
+        if n == 0 {
+            return Ok(changed);
+        }
+        self.reserve(2)?;
+        if self.exts[i].unw != unw && self.exts[i].off < off {
+            self.split_at(i, off);
+            i += 1;
+            j += 1;
+        }
+        if self.exts[j - 1].unw != unw && self.exts[j - 1].end() > end {
+            self.split_at(j - 1, end);
+        }
+        for e in &mut self.exts[i..j] {
+            if e.unw != unw {
+                changed.push(*e);
+                e.unw = unw;
             }
         }
-        self.exts = out;
-        norm(&mut self.exts);
-        changed
+        // the state of the extents inside changed: merge them with each other and the two outside
+        let (lo, hi) = (i.saturating_sub(1), (j + 1).min(self.exts.len()));
+        let mut w = lo;
+        for r in lo..hi {
+            let x = self.exts[r];
+            if w > lo && joins(&self.exts[w - 1], &x) {
+                self.exts[w - 1].len += x.len;
+            } else {
+                self.exts[w] = x;
+                w += 1;
+            }
+        }
+        self.exts.drain(w..hi);
+        Ok(changed)
     }
 }
 
@@ -243,7 +366,7 @@ fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
             if n > fk.len() / 16 {
                 return Err(LogError::Corrupt("bmap: extent count exceeds the fork"));
             }
-            f.exts.try_reserve_exact(n).map_err(|_| LogError::NoMemory)?;
+            f.exts.try_reserve_exact(n + FORK_SLACK).map_err(|_| LogError::NoMemory)?;
             for i in 0..n {
                 let r = BmbtRec::parse(&fk[i * 16..i * 16 + 16]);
                 f.exts.push(Ext { off: r.startoff, fsb: r.startblock, len: r.blockcount, unw: r.unwritten });
@@ -255,6 +378,8 @@ fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
             if lvl == 0 || lvl > 12 || nr > maxr {
                 return Err(LogError::Corrupt("bmap: bad btree root"));
             }
+            // no more extents than blocks: a hostile count does not ask for the memory of a huge list
+            f.exts.try_reserve_exact(n.min(xl.sb.dblocks as usize) + FORK_SLACK).map_err(|_| LogError::NoMemory)?;
             f.shape = vec![Vec::new(); lvl as usize];
             for i in 0..nr {
                 walk(xl, ino, be64(&fk, 4 + maxr * 8 + i * 8), lvl - 1, &mut f)?;
@@ -276,6 +401,7 @@ fn walk<D: LogDev>(xl: &XLog<D>, ino: u64, fsb: u64, level: u16, f: &mut Fork) -
     if be32(&b, 0) != MAGIC_BMBT || be64(&b, 56) != ino || be16(&b, 4) != level {
         return Err(LogError::Corrupt("bmap: bad bmbt block"));
     }
+    f.bmbt.try_reserve(1).map_err(|_| LogError::NoMemory)?;
     f.bmbt.push(fsb);
     let nr = be16(&b, 6) as usize;
     let maxb = (bs - BM_HDR) / 16;
@@ -283,10 +409,12 @@ fn walk<D: LogDev>(xl: &XLog<D>, ino: u64, fsb: u64, level: u16, f: &mut Fork) -
         return Err(LogError::Corrupt("bmap: bmbt numrecs"));
     }
     let key = if nr == 0 { 0 } else if level == 0 { BmbtRec::parse(&b[BM_HDR..BM_HDR + 16]).startoff } else { be64(&b, BM_HDR) };
+    f.shape[level as usize].try_reserve(1).map_err(|_| LogError::NoMemory)?;
     f.shape[level as usize].push(Nd { fsb, n: nr, key });
     for i in 0..nr {
         if level == 0 {
             let r = BmbtRec::parse(&b[BM_HDR + i * 16..BM_HDR + i * 16 + 16]);
+            f.exts.try_reserve(1).map_err(|_| LogError::NoMemory)?;
             f.exts.push(Ext { off: r.startoff, fsb: r.startblock, len: r.blockcount, unw: r.unwritten });
         } else {
             walk(xl, ino, be64(&b, BM_HDR + maxb * 8 + i * 8), level - 1, f)?;
@@ -672,10 +800,17 @@ pub fn alloc_range_n<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &
     let mut made = 0usize;
     let sb = a.xl.sb.clone();
     let mut added = 0i64;
-    for (ho, hl) in fk.holes(off, len) {
+    // room for every extent this call can add, asked for before the first allocation (an extent
+    // takes a block at least; more than ALLOC_EXT_CAP of them is reported as partly mapped)
+    let limit = max.min(ALLOC_EXT_CAP);
+    fk.reserve(limit.min(fk.hole_blocks(off, len).min(usize::MAX as u64) as usize))?;
+    let end = off.saturating_add(len);
+    let mut pos = off;
+    while let Some((ho, hl)) = fk.next_hole(pos, end) {
+        pos = ho + hl as u64;
         let (mut cur, mut left) = (ho, hl);
         while left > 0 {
-            if made >= max {
+            if made >= limit {
                 return Ok((added, true));
             }
             made += 1;
@@ -684,7 +819,8 @@ pub fn alloc_range_n<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &
             let want = left.min(MAXEXTLEN);
             // continue the neighbour on the left when possible
             let mut got = None;
-            if let Some(p) = fk.exts.iter().find(|e| e.end() == cur) {
+            let pi = fk.exts.partition_point(|e| e.end() < cur);
+            if let Some(p) = fk.exts.get(pi).filter(|e| e.end() == cur) {
                 let (ag, bno) = (sb.fsb_agno(p.fsb + p.len as u64), sb.fsb_agbno(p.fsb + p.len as u64));
                 if (p.fsb + p.len as u64) >> sb.agblklog == p.fsb >> sb.agblklog {
                     let req = Req { minlen: 1, maxlen: want, near: Some(bno), exact: true, owner };
@@ -716,10 +852,23 @@ pub fn alloc_range_n<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &
 /// `d`. Returns minus the blocks removed.
 pub fn unmap_range<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork, off: u64, len: u64) -> Result<i64> {
     let mut removed = 0i64;
-    for p in fk.cut(off, len) {
+    if len == 0 {
+        return Ok(0);
+    }
+    let end = off.saturating_add(len);
+    // one piece at a time, no list of them: room for the one split a cut can make is asked for first
+    fk.reserve(1)?;
+    let mut cur = off;
+    loop {
+        let i = fk.exts.partition_point(|e| e.end() <= cur);
+        let Some(x) = fk.exts.get(i).copied().filter(|x| x.off < end) else { break };
+        let (s, t) = (x.off.max(cur), x.end().min(end));
+        let p = Ext { off: s, fsb: x.fsb + (s - x.off), len: (t - s) as u32, unw: x.unw };
+        fk.cut_core(s, t, |_| {});
         let flags = if p.unw { RMAP_UNWRITTEN } else { 0 };
         a.free_extent(d, ext_of(a, p.fsb, p.len), Owner::File { ino, off: p.off, flags })?;
         removed -= p.len as i64;
+        cur = t;
     }
     Ok(removed)
 }
@@ -756,7 +905,7 @@ pub fn free_attr_fork<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, exts
 /// Change the unwritten state of the mapped part of [off, off + len): the fork and the rmap
 /// records (flag) in this transaction. Returns whether anything changed.
 pub fn convert_range<D: LogDev>(a: &mut Alloc<D>, ino: u64, fk: &mut Fork, off: u64, len: u64, to_unw: bool) -> Result<bool> {
-    let mut ch = fk.set_unw(off, len, to_unw);
+    let mut ch = fk.set_unw(off, len, to_unw)?;
     ch.sort_by_key(|p| p.fsb);
     lock_ags(a, &ch.iter().map(|p| p.fsb).collect::<Vec<_>>())?;
     for p in &ch {
