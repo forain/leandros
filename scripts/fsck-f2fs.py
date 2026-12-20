@@ -32,6 +32,7 @@ lists is checked for size and content, word by word.
 Exit 0 iff no errors.
 """
 import os
+import stat
 import struct
 import sys
 import zlib
@@ -124,7 +125,7 @@ def pattern(key, off, n):
 
 class Vol:
     def __init__(self, path):
-        self.f = open(path, "rb")
+        self.f = os.fdopen(os.open(path, os.O_RDONLY), "rb")   # never opened for writing
         self.overlay = {}
         sb = self.blk(0)[1024:]
         if r32(sb, 0) != 0xF2F52010:
@@ -229,14 +230,27 @@ class Vol:
         b = self.f.read(BLOCK)
         return b + bytes(BLOCK - len(b))
 
+    def nat_home(self, nid):
+        """Block of `nid`'s NAT entry, copy 0: the two copies alternate every 512 blocks (kernel `meta_copy0_addr`)."""
+        b = nid // NAT_PER_BLK
+        return self.nat_blk + ((b >> 9) << 10) + (b & 511)
+
     def nat(self, nid):
-        b = self.blk(self.nat_blk + nid // NAT_PER_BLK)
-        o = (nid % NAT_PER_BLK) * NAT_ENTRY
-        return r32(b, o + 5)
+        return r32(self.blk(self.nat_home(nid)), (nid % NAT_PER_BLK) * NAT_ENTRY + 5)
 
     def nat_ino(self, nid):
-        b = self.blk(self.nat_blk + nid // NAT_PER_BLK)
-        return r32(b, (nid % NAT_PER_BLK) * NAT_ENTRY + 1)
+        return r32(self.blk(self.nat_home(nid)), (nid % NAT_PER_BLK) * NAT_ENTRY + 1)
+
+    def foreign(self):
+        """The checkpoint was written by Linux or its tools (kernel `cp_is_foreign`): NAT blocks may then live in copy 1
+        and entries in the checkpoint's NAT journal, which this script does not read."""
+        cp = self.cp_raw
+        if bytes(self.sb_raw[f2fslx.SB_INIT_VERSION_OFF:]).startswith(b"Linux version"):
+            return True
+        if cp_legacy(cp):
+            return False
+        sig = r32(cp, 2056)
+        return r64(cp, 2048) != r64(cp, 0) or (sig != 0 and sig != linux_crc(cp[132:140] + cp[0:8]))
 
     def sit_raw(self, seg):
         b = self.blk(self.sit_blk + seg // SIT_PER_BLK)
@@ -552,7 +566,7 @@ class Fsck:
                 e(f"segment {seg}: SSA footer type {sb[4091]} not for {'node' if want_node else 'data'} segment")
             for off, (nid, ofs, isnode) in ents.items():
                 gnid, gver, gofs = struct.unpack_from("<IBH", sb, off * 7)
-                wver = 0 if isnode else v.blk(v.nat_blk + nid // NAT_PER_BLK)[(nid % NAT_PER_BLK) * NAT_ENTRY]
+                wver = 0 if isnode else v.blk(v.nat_home(nid))[(nid % NAT_PER_BLK) * NAT_ENTRY]
                 if (gnid, gofs) != (nid, ofs) or (not isnode and gver != wver):  # fsck.f2fs ignores node versions
                     e(f"segment {seg} off {off}: SSA (nid {gnid} ver {gver} ofs {gofs}) != "
                       f"(nid {nid} ver {wver} ofs {ofs})")
@@ -738,7 +752,104 @@ def linux_check(v):
     return bad
 
 
+N_IDS = 1018                                  # nids per (double) indirect node
+OFS_IND1, OFS_IND2, OFS_DIND, OFS_XATTR = 3, 4 + N_IDS, 5 + 2 * N_IDS, 0x1FFFFFFF
+
+
+def owner_ref(v, ino, ofs):
+    """The nid inode `ino` holds at node offset `ofs` (0: none, or a node on the way is not what it must be)."""
+    def node(nid):
+        a = v.nat(nid) if 0 < nid < v.max_nid else 0
+        if not v.main_blk <= a < v.main_end:
+            return None
+        b = v.blk(a)
+        n, i, _o, _bits, _cp = f2fslx.footer(b)
+        return b if n == nid and i == ino else None
+
+    def child(nid, k):
+        b = node(nid)
+        return r32(b, 4 * k) if b and k < N_IDS else 0
+    ib = node(ino)
+    if ib is None or v.nat_ino(ino) != ino or f2fslx.footer(ib)[2] != 0:
+        return 0
+    nids = [r32(ib, f2fslx.I_NID + 4 * k) for k in range(5)]
+    if ofs in (1, 2):
+        return nids[ofs - 1]
+    if ofs == OFS_XATTR:
+        return r32(ib, f2fslx.I_XATTR_NID)
+    for o, k in ((OFS_IND1, 2), (OFS_IND2, 3), (OFS_DIND, 4)):
+        if ofs == o:
+            return nids[k]
+    if OFS_IND1 < ofs < OFS_IND2:
+        return child(nids[2], ofs - OFS_IND1 - 1)
+    if OFS_IND2 < ofs < OFS_DIND:
+        return child(nids[3], ofs - OFS_IND2 - 1)
+    if ofs > OFS_DIND:
+        j, k = divmod(ofs - OFS_DIND - 1, N_IDS + 1)
+        ind = child(nids[4], j)
+        return ind if k == 0 else child(ind, k - 1)
+    return 0
+
+
+def owner_check(v):
+    """Read-only (lane f2fsowner). Of the NAT entries that name themselves (ino == nid, what only an inode may do):
+    `bad` = the node footer names another inode (the roll-forward bug of 2026-12-16 and before), with whether the owner's
+    node tree holds the nid where the footer says (the kernel's condition for a repair); `odd` = the footer does not name
+    the nid, or the address is outside the main area. `third` = entries that name another inode than their footer does.
+    Returns (inode entries, bad [(nid, footer ino, footer ofs, verified)], odd, third)."""
+    v.max_nid = (v.seg_cnt_nat // 2) * v.bps * NAT_PER_BLK
+    inodes, bad, odd, third = 0, [], 0, 0
+    for nid in range(v.root, min(v.next_nid, v.max_nid)):
+        a = v.nat(nid)
+        if a == 0:
+            continue
+        ino = v.nat_ino(nid)
+        inodes += ino == nid
+        if not v.main_blk <= a < v.main_end:
+            odd += 1
+            continue
+        fnid, fino, fofs, _bits, _cp = f2fslx.footer(v.blk(a))
+        if fnid != nid:
+            odd += 1
+        elif ino == nid and fino != nid:
+            bad.append((nid, fino, fofs, fofs != 0 and fino != 0 and owner_ref(v, fino, fofs) == nid))
+        elif fino != ino:
+            third += 1
+    return inodes, bad, odd, third
+
+
+def mounted_at(path):
+    """Mount points of the block device `path` (read from mountinfo; an image file is never mounted by itself)."""
+    st = os.stat(path)
+    if not stat.S_ISBLK(st.st_mode):
+        return []
+    dev = f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}"
+    with open("/proc/self/mountinfo") as f:
+        return [w[4] for w in (l.split() for l in f) if w[2] == dev]
+
+
+def owner_main(path):
+    """`--owner-check <image|partition>`: opened O_RDONLY, never written. Exit 0 clean, 1 entries found, 3 not checkable."""
+    if mounted_at(path):
+        print("owner-check: the device is mounted: unmount it first (its blocks change under the check)")
+        return 3
+    v = Vol(path)
+    if v.foreign():
+        print("owner-check: the newest checkpoint was written by Linux: not checked (mount the volume read-write in LeandrOS once)")
+        return 3
+    inodes, bad, odd, third = owner_check(v)
+    print(f"owner-check: {len(bad)} NAT entries name themselves as inode while the node footer names another inode")
+    print(f"  of these {sum(b[3] for b in bad)} repairable (the owner's node tree holds the node); other damage {odd}; "
+          f"entries naming a third inode {third}; inode entries {inodes}; next nid {v.next_nid}")
+    print(f"  checkpoint ver {v.cp_ver} ({'clean' if v.flags & 1 else 'NOT clean'}); metadata area: blocks 0..{v.main_blk - 1} of 4096 bytes")
+    for nid, fino, fofs, ok in bad[:20]:
+        print(f"  nid {nid} owner (footer) {fino} ofs {fofs:#x}{'' if ok else ' NOT repairable'}")
+    return 1 if bad or odd or third else 0
+
+
 def main(argv):
+    if len(argv) == 2 and argv[0] == "--owner-check":
+        return owner_main(argv[1])
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 2

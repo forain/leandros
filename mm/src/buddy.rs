@@ -196,9 +196,9 @@ pub fn refuse_for_memory(extra: usize) -> bool {
     true
 }
 
-/// Memory parked behind unacked kernel-VA shootdowns (kva ranges/frames, kstack slots) is released (with a
+/// Memory parked behind unacked kernel-VA shootdowns (kva ranges/frames, kstack slots, module pages) is released (with a
 /// bounded wait) before a user allocation is refused or the OOM killer is reached.
-fn drain_kernel_parked() { crate::kva::drain(true); crate::kstack::drain(true); }
+fn drain_kernel_parked() { crate::kva::drain(true); crate::kstack::drain(true); crate::kmodwin::try_drain(); }
 
 static USER_REFUSED: AtomicUsize = AtomicUsize::new(0);
 /// How many user-driven allocations were refused by the reserve.
@@ -728,11 +728,21 @@ pub fn site_census(emit: &mut dyn FnMut(&str, u32, isize, isize)) {
     }
 }
 
+/// Log a failed allocation: the first few, then every power of two. The allocator slow path retries every
+/// millisecond for up to 10 s, and one line is ~4 ms of a 115200-baud console.
+#[cold]
+fn note_failed() {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() { dbg_str(b"[BUDDY] Allocation failed! Out of memory.\n"); }
+}
+
 /// Allocate 2^order contiguous physical pages, charged to the caller's
 /// source location (see "Per-call-site accounting"). Returns physical
 /// address or None.
 #[track_caller]
 pub fn alloc(order: usize) -> Option<usize> {
+    if crate::kfail::fail_order(order) { return None; }
     let loc = core::panic::Location::caller();
     let addr = match alloc_untracked(order).or_else(|| { pcp_drain_all(); alloc_untracked(order) }) {
         Some(a) => a,
@@ -742,12 +752,12 @@ pub fn alloc(order: usize) -> Option<usize> {
             // `pagecache::emergency_reclaim`). Order-0 frames coalesce, so a
             // few times the request is asked for.
             if crate::pagecache::emergency_reclaim((4usize << order).max(64)) == 0 {
-                dbg_str(b"[BUDDY] Allocation failed! Out of memory.\n");
+                note_failed();
                 return None;
             }
             match alloc_untracked(order) {
                 Some(a) => a,
-                None => { dbg_str(b"[BUDDY] Allocation failed! Out of memory.\n"); return None; }
+                None => { note_failed(); return None; }
             }
         }
     };

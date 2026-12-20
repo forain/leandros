@@ -14,6 +14,7 @@
 //! direct kernels (2 MiB / 1 GiB blocks without NX/PXN); the "never W+X"
 //! property holds for the window only.
 
+extern crate alloc;
 use crate::paging::{self, PageFlags};
 use spin::Mutex;
 use kmod_abi::layout;
@@ -92,6 +93,12 @@ fn slot_range(base: usize, size: usize) -> Option<(usize, usize)> {
 /// Claim a slot range (SLOT_ALIGN aligned, inside the window, not overlapping).
 pub fn reserve(base: usize, size: usize) -> bool {
     let (first, n) = match slot_range(base, size) { Some(r) => r, None => return false };
+    // An earlier unmap (of this slot or another) may only have been waiting for a late acknowledgement.
+    drain();
+    try_claim(first, n)
+}
+
+fn try_claim(first: usize, n: usize) -> bool {
     let mut m = SLOTS.lock();
     if (first..first + n).any(|i| m[i / 64] & (1 << (i % 64)) != 0) { return false; }
     for i in first..first + n { m[i / 64] |= 1 << (i % 64); }
@@ -120,28 +127,79 @@ pub unsafe fn map(va: usize, phys: usize, perm: Perm) -> bool {
     paging::map_page(root, va, phys, f)
 }
 
-/// Unmap `pages` pages starting at `va` and flush them on every CPU. True once THIS request's
-/// shootdowns were acknowledged by every CPU they targeted (per-ticket completion, not a global
-/// counter): only then may the caller free the frames. Timed-out waits are re-waited on the same
-/// ticket a bounded number of times before giving up.
-pub unsafe fn unmap(va: usize, pages: usize) -> bool {
-    if !in_window(va) { return true; }
+/// Start the flush for `[va, va + pages)` after the PTEs were cleared. x86_64: every online CPU, whatever
+/// root it has loaded. A range or user-root flush would miss CPUs idling on the kernel root (and `arch_get_kernel_root`
+/// is only the CURRENT root there): they would keep running on stale module text. aarch64: broadcast TLBI.
+pub fn flush_start(va: usize, pages: usize) -> paging::FlushTicket {
+    #[cfg(target_arch = "x86_64")]
+    { let _ = (va, pages); paging::tlb_shootdown_kernel_start() }
+    #[cfg(not(target_arch = "x86_64"))]
+    { paging::tlb_flush_range_start(paging::get_kernel_root(), va, pages) }
+}
+
+fn clear_ptes(va: usize, pages: usize) {
     let root = paging::get_kernel_root();
     for i in 0..pages {
         let v = va + i * PAGE;
-        if in_window(v) { paging::unmap_page(root, v); }
+        if in_window(v) { unsafe { paging::unmap_page(root, v); } }
     }
-    let mut t1 = paging::tlb_flush_range_start(root, va, pages);
-    // x86_64: the range flush above only reaches CPUs that have the kernel root loaded; a CPU
-    // running a process root still caches the shared kernel-half window. The window PTEs are
-    // not Global (map_page never sets G), so a CR3 reload on every CPU drops them. Needed for
-    // unload-then-reload at the same VA. aarch64: broadcast TLBI, harmless and rare.
-    let mut t2 = paging::tlb_shootdown_all_start();
-    let mut ok = false;
-    for _ in 0..64 {
-        let a = paging::flush_wait(&mut t1);
-        let b = paging::flush_wait(&mut t2);
-        if a && b { ok = true; break; }
-    }
-    ok
 }
+
+/// Bounded wait on one ticket (re-waited a few times).
+fn wait_ticket(t: &mut paging::FlushTicket) -> bool {
+    for _ in 0..64 { if paging::flush_wait(t) { return true; } }
+    false
+}
+
+/// Unmap `pages` pages starting at `va` and flush them on every CPU. True once THIS request's
+/// shootdown was acknowledged by every CPU it targeted (per-ticket completion, not a global
+/// counter): only then may the caller free the frames. Timed-out waits are re-waited on the same
+/// ticket a bounded number of times before giving up. Prefer [`unmap_and_free`].
+pub unsafe fn unmap(va: usize, pages: usize) -> bool {
+    if !in_window(va) { return true; }
+    clear_ptes(va, pages);
+    let mut t = flush_start(va, pages);
+    wait_ticket(&mut t)
+}
+
+struct Parked { t: paging::FlushTicket, base: usize, size: usize, frames: alloc::vec::Vec<usize> }
+static PARKED: Mutex<alloc::vec::Vec<Parked>> = Mutex::new(alloc::vec::Vec::new());
+
+/// Unmap the module slot `[base, base + size)`, flush every CPU, then free `frames` (order-0 buddy pages)
+/// and release the slot. If some CPU has not acknowledged the flush, the frames and the slot stay parked
+/// (the slot stays reserved, so the address is not handed out again) until a later call to this function,
+/// [`drain`], a [`reserve`] or the allocator under memory pressure sees the ticket complete. Returns true when everything was released now.
+pub fn unmap_and_free(base: usize, size: usize, frames: &[usize]) -> bool {
+    drain();
+    clear_ptes(base, (size + PAGE - 1) / PAGE);
+    let mut t = flush_start(base, (size + PAGE - 1) / PAGE);
+    if wait_ticket(&mut t) {
+        for &p in frames { crate::buddy::free(p, 0); }
+        release(base, size);
+        return true;
+    }
+    let p = Parked { t, base, size, frames: frames.to_vec() };
+    PARKED.lock().push(p);
+    false
+}
+
+/// Release the parked unmaps whose flush has completed since. Task context.
+pub fn drain() { drain_locked(&mut PARKED.lock()); }
+
+/// [`drain`] for the allocator's memory-pressure path: skipped if the list is in use (the holder may be
+/// the caller, allocating under the lock). Frees the memory even if no module is ever loaded again.
+pub fn try_drain() { if let Some(mut l) = PARKED.try_lock() { drain_locked(&mut l); } }
+
+/// Released under the list lock, so nobody sees a completed entry gone while its slot is still busy.
+fn drain_locked(l: &mut alloc::vec::Vec<Parked>) {
+    let mut i = 0;
+    while i < l.len() {
+        if !paging::flush_poll(&mut l[i].t) { i += 1; continue; }
+        let p = l.swap_remove(i);
+        for &f in &p.frames { crate::buddy::free(f, 0); }
+        release(p.base, p.size);
+    }
+}
+
+/// Unmaps still waiting for a CPU's acknowledgement (their slot stays reserved).
+pub fn parked() -> usize { PARKED.lock().len() }
