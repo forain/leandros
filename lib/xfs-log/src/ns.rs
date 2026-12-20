@@ -144,7 +144,13 @@ pub fn create<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], mode: u16, uid:
         Ok(Some(i)) => i,
         Ok(None) => {
             drop(a);
-            xl.trans_cancel(tp)?;
+            if tp.is_dirty() {
+                // an AG was refused after its AGFL was brought to length: that change stands on its
+                // own, and cancelling it would shut the filesystem down
+                xl.trans_commit(tp)?;
+            } else {
+                xl.trans_cancel(tp)?;
+            }
             return Err(LogError::NoSpace);
         }
         Err(e) => {
@@ -213,7 +219,7 @@ pub fn unlink<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Re
     }
     let mut nd = dir.clone();
     nd.remove(name)?;
-    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::unlink(xl, dp)?, Resv::Pool)?;
+    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::unlink(xl, dp)?, Resv::Free)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
     ags.push(xl.sb.ino_agno(e.ino));
@@ -245,7 +251,7 @@ pub fn rmdir<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Res
     }
     let mut nd = dir.clone();
     nd.remove(name)?;
-    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::unlink(xl, dp)?, Resv::Pool)?;
+    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::unlink(xl, dp)?, Resv::Free)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
     ags.push(xl.sb.ino_agno(e.ino));
@@ -393,7 +399,7 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
             // logs those of what is left again (as in File::unmap)
             let gone = fk0.exts.len() as u32;
             let res = res_for(xl, ino, 8)?.saturating_add(gone.saturating_mul(96));
-            let mut tp = xl.trans_alloc_blocks(res, crate::resv::inactivate_blocks(xl, ino, fk0.exts.len() as u64)?, Resv::Pool)?;
+            let mut tp = xl.trans_alloc_blocks(res, crate::resv::inactivate_blocks(xl, ino, fk0.exts.len() as u64)?, Resv::Free)?;
             let mut d = Dfops::new();
             d.roll_bytes = 65536u32.saturating_add(gone.saturating_mul(96));
             let mut fk = load(xl, &mut tp, ino)?;
@@ -446,7 +452,7 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
                     Ext { off: r.startoff, fsb: r.startblock, len: r.blockcount, unw: false }
                 })
                 .collect();
-            let mut tp = xl.trans_alloc_blocks(res_for(xl, ino, 8)?, crate::resv::inactivate_blocks(xl, ino, exts.len() as u64)?, Resv::Pool)?;
+            let mut tp = xl.trans_alloc_blocks(res_for(xl, ino, 8)?, crate::resv::inactivate_blocks(xl, ino, exts.len() as u64)?, Resv::Free)?;
             let mut d = Dfops::new();
             let mut a = Alloc::new(xl, &mut tp);
             lock_fork_ags(&mut a, ino, &Fork { exts: exts.clone(), ..Default::default() }, &[(0, u64::MAX)])?;
@@ -461,7 +467,7 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
     if be64(&xl.inode_view(ino)?, 64) != 0 {
         return Err(LogError::Unsupported("inactivate: the inode still owns blocks"));
     }
-    let mut tp = xl.trans_alloc_blocks(RES_BASE, crate::resv::inactivate_inode(xl)?, Resv::Pool)?;
+    let mut tp = xl.trans_alloc_blocks(RES_BASE, crate::resv::inactivate_inode(xl)?, Resv::Free)?;
     let mut a = Alloc::new(xl, &mut tp);
     a.iunlink_remove(ino)?;
     a.ifree(ino)?;

@@ -346,7 +346,7 @@ impl Files {
         let (f0, _) = load_ro(xl, ino)?;
         let gone = f0.exts.iter().filter(|e| e.end() > off && e.off < off.saturating_add(len)).count() as u32;
         let res = res_for(xl, ino, 4)?.saturating_add(gone.saturating_mul(96));
-        let mut tp = xl.trans_alloc_blocks(res, crate::resv::data_unmap(xl, ino, gone as u64)?, Resv::Pool)?;
+        let mut tp = xl.trans_alloc_blocks(res, crate::resv::data_unmap(xl, ino, gone as u64)?, Resv::Free)?;
         let mut d = Dfops::new();
         // every work transaction logs the intents of what is left again
         d.roll_bytes = RES.saturating_add(gone.saturating_mul(96));

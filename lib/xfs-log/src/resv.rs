@@ -5,7 +5,7 @@
 //! operation asks for its worst case in `XLog::trans_alloc_blocks`; a full disk answers `NoSpace`
 //! there, on a transaction that has changed nothing. Every function below is a sum of named parts,
 //! the way Linux writes XFS_*_SPACE_RES: the blocks of the object itself, the blocks the block map
-//! tree can need for its new extents (`bmbt_grow`), and the blocks the free-space and reverse-map
+//! tree can need for its new extents (`bmbt_need`), and the blocks the free-space and reverse-map
 //! trees and the AGFL can take for the allocations and frees of the operation (`allocfree`).
 //! The tests (tests/space.rs) check every operation against its number: the free space it really
 //! used must not exceed it, on a full disk, a fragmented one and one with a full AG.
@@ -18,19 +18,21 @@
 use crate::space::*;
 use crate::write::*;
 use crate::*;
-use xfs_core::allocfmt::Tree;
+use xfs_core::allocfmt::{agfl_min_free, Tree};
+use xfs_core::btree::SBLOCK_HDR_SIZE;
 use xfs_core::feature::*;
 use xfs_core::inode::*;
 use xfs_core::inofmt::*;
 use xfs_core::util::*;
 
-/// Size of the reserve pool: blocks that only operations which give space back (`Resv::Pool`) may
-/// use (design 3.5 item 4). A small filesystem keeps a sixteenth of itself.
+/// Size of the reserve pool: blocks that only `Resv::Pool` and `Resv::Free` may use (design 3.5
+/// item 4: conversion of written data, and operations that give space back). A small filesystem
+/// keeps a sixteenth of itself.
 pub fn pool_blocks(sb: &xfs_core::sb::Superblock) -> u64 {
     1024u64.min(sb.dblocks / 16)
 }
 
-/// Heights (number of levels) of the trees of every AG, the most of any AG.
+/// Heights (number of levels) the trees of an AG can reach.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AgLv {
     pub bno: u32,
@@ -40,12 +42,21 @@ pub struct AgLv {
     pub fino: u32,
 }
 
-const AGF_LEVELS: usize = 28;
+/// Frees of one chain that count: every free gives at least a block back, and the later
+/// transactions of the chain can use it (after a log force), so what a long chain needs at any
+/// moment does not grow with its length. Without the limit a file of 30000 extents could never be
+/// removed from a full disk.
+const MAX_FREES: u64 = 64;
+
 const AGF_RMAPBLKS_OFF: usize = 80;
+const AGF_REFCBLKS_OFF: usize = 84;
 
 fn sector<D: LogDev>(xl: &XLog<D>, daddr: u64) -> Result<[u8; 512]> {
     let mut b = [0u8; 512];
-    xl.read_cached(daddr, &mut b)?;
+    // the AG headers are asked for by every reservation: no device read when they are cached
+    if !xl.cached_sector(daddr, &mut b) {
+        xl.read_cached(daddr, &mut b)?;
+    }
     Ok(b)
 }
 
@@ -86,27 +97,64 @@ fn tree_max<D: LogDev>(xl: &XLog<D>, t: Tree, n: u64) -> u64 {
     calc_size(n, t.min_leaf(bs) as u64, t.min_node(bs) as u64)
 }
 
+/// Levels of tree `t` at its worst case for `n` records.
+fn tree_levels<D: LogDev>(xl: &XLog<D>, t: Tree, n: u64) -> u32 {
+    let bs = xl.sb.blocksize as usize;
+    let mut c = n.div_ceil(t.min_leaf(bs).max(1) as u64);
+    let mut lv = 1;
+    while c > 1 {
+        c = c.div_ceil(t.min_node(bs).max(2) as u64);
+        lv += 1;
+    }
+    lv
+}
+
 impl<D: LogDev> XLog<D> {
+    /// Blocks of AG `agno` that can ever change owner: not those of the internal log.
+    fn ag_usable(&self, agno: u32) -> u64 {
+        let sb = &self.sb;
+        let log = if sb.logstart != 0 && sb.fsb_agno(sb.logstart) == agno { sb.logblocks as u64 } else { 0 };
+        (sb.ag_blocks(agno) as u64).saturating_sub(log)
+    }
+
     /// Free blocks of AG `agno` an allocation for a file, a directory or an inode chunk must leave
-    /// untouched: what its reverse-map tree and free-inode tree can still grow to.
+    /// untouched: what its reverse-map tree, its reference-count tree and its free-inode tree can
+    /// still grow to. The same number as Linux keeps back (pinned by tests/xfs/xfsspace-test.sh
+    /// against statfs): with less free, Linux warns at mount and a log recovery can fail.
     pub fn ag_floor(&self, agno: u32) -> Result<u32> {
         let sb = &self.sb;
+        let blocks = self.ag_usable(agno);
         let mut floor = 0u64;
-        if sb.features_ro_compat & RO_COMPAT_RMAPBT != 0 {
+        if sb.features_ro_compat & (RO_COMPAT_RMAPBT | RO_COMPAT_REFLINK) != 0 {
             let agf = agf_of(self, agno)?;
-            // every record of the rmapbt maps at least one block of the AG
-            let max = tree_max(self, Tree::Rmap, sb.ag_blocks(agno) as u64);
-            floor += max.saturating_sub(be32(&agf, AGF_RMAPBLKS_OFF) as u64);
+            if sb.features_ro_compat & RO_COMPAT_RMAPBT != 0 {
+                // every record of the rmapbt maps at least one block of the AG
+                floor += tree_max(self, Tree::Rmap, blocks).saturating_sub(be32(&agf, AGF_RMAPBLKS_OFF) as u64);
+            }
+            if sb.features_ro_compat & RO_COMPAT_REFLINK != 0 {
+                // records of 12 bytes, node entries of 4 + 4; we never share a block, but Linux
+                // reserves for the tree on every mount of a filesystem with the feature
+                let room = (sb.blocksize as u64).saturating_sub(SBLOCK_HDR_SIZE as u64);
+                floor += calc_size(blocks, room / 12 / 2, room / 8 / 2).saturating_sub(be32(&agf, AGF_REFCBLKS_OFF) as u64);
+            }
         }
         if sb.features_ro_compat & RO_COMPAT_FINOBT != 0 {
             let agi = agi_of(self, agno)?;
             // one record per chunk of 64 inodes
-            let chunks = (sb.ag_blocks(agno) as u64 * sb.inopblock as u64).div_ceil(64);
-            let max = tree_max(self, Tree::Fino, chunks);
+            let max = tree_max(self, Tree::Fino, blocks * sb.inopblock as u64 / 64);
             let used = if sb.features_ro_compat & RO_COMPAT_INOBTCNT != 0 { be32(&agi, AGI_FBLOCKS) as u64 } else { be32(&agi, AGI_FREE_LEVEL) as u64 };
             floor += max.saturating_sub(used);
         }
         Ok(floor.min(u32::MAX as u64) as u32)
+    }
+
+    /// The least an AG keeps even from operations that free space: one more record of the
+    /// free-inode tree (see `fino_reserve`).
+    fn ag_small_floor(&self, agno: u32) -> Result<u32> {
+        if self.sb.features_ro_compat & RO_COMPAT_FINOBT == 0 {
+            return Ok(0);
+        }
+        Ok(be32(&agi_of(self, agno)?, AGI_FREE_LEVEL) + 1)
     }
 
     /// Free blocks of AG `agno` (the free-space tree's count; the AGFL and the trees' blocks are not).
@@ -114,52 +162,106 @@ impl<D: LogDev> XLog<D> {
         Ok(be32(&agf_of(self, agno)?, AGF_FREEBLKS))
     }
 
+    /// Blocks the next change in AG `agno` moves to its AGFL.
+    pub(crate) fn agfl_short(&self, agno: u32) -> Result<u32> {
+        let f = agf_of(self, agno)?;
+        let lv = [be32(&f, AGF_LEVEL), be32(&f, AGF_LEVEL + 4), be32(&f, AGF_LEVEL + 8)];
+        Ok((agfl_min_free(&self.sb, lv) as u32).saturating_sub(be32(&f, AGF_FLCOUNT)))
+    }
+
+    fn ag_avail(&self, agno: u32, kind: Resv) -> Result<u64> {
+        // blocks the AGFL will take first are not there for anything else
+        let free = (self.ag_free(agno)? as u64).saturating_sub(self.agfl_short(agno)? as u64);
+        let floor = if self.wr_break & WR_BREAK_NOFLOOR != 0 {
+            0
+        } else if kind == Resv::Free {
+            self.ag_small_floor(agno)?
+        } else {
+            self.ag_floor(agno)?
+        };
+        Ok(free.saturating_sub(floor as u64))
+    }
+
     /// Free blocks of the filesystem that data, directories and inode chunks may take: per AG what
-    /// is free above the floor; for `Resv::Normal` also without the reserve pool.
+    /// is free above the floor; for `Resv::Normal` also without the reserve pool. `Resv::Free`
+    /// (operations that give space back) counts the floors too.
     pub fn avail_blocks(&self, kind: Resv) -> Result<u64> {
         let mut t = 0u64;
         for ag in 0..self.sb.agcount {
-            let free = self.ag_free(ag)? as u64;
-            let floor = if self.wr_break & WR_BREAK_NOFLOOR != 0 { 0 } else { self.ag_floor(ag)? as u64 };
-            t += free.saturating_sub(floor);
+            t += self.ag_avail(ag, kind)?;
         }
         Ok(if kind == Resv::Normal { t.saturating_sub(pool_blocks(&self.sb)) } else { t })
     }
 
-    /// Heights of the trees: the most of any AG.
-    pub fn ag_levels(&self) -> Result<AgLv> {
-        let mut lv = AgLv::default();
+    /// Whether `avail_blocks(kind)` is at least `want`; looks at no more AGs than it must, and
+    /// leaves their headers in the cache.
+    pub(crate) fn avail_at_least(&mut self, kind: Resv, want: u64) -> Result<bool> {
+        let want = if kind == Resv::Normal { want.saturating_add(pool_blocks(&self.sb)) } else { want };
+        let mut t = 0u64;
         for ag in 0..self.sb.agcount {
-            let f = agf_of(self, ag)?;
-            lv.bno = lv.bno.max(be32(&f, AGF_LEVELS));
-            lv.cnt = lv.cnt.max(be32(&f, AGF_LEVELS + 4));
-            lv.rmap = lv.rmap.max(be32(&f, AGF_LEVELS + 8));
-            let i = agi_of(self, ag)?;
-            lv.ino = lv.ino.max(be32(&i, AGI_LEVEL));
-            lv.fino = lv.fino.max(be32(&i, AGI_FREE_LEVEL));
+            self.load_ag_headers(ag)?;
+            t += self.ag_avail(ag, kind)?;
+            if t >= want {
+                return Ok(true);
+            }
         }
-        Ok(lv)
+        Ok(t >= want)
     }
 
-    /// Height of the block-map tree of `ino` (0: the extents sit in the inode).
-    pub fn fork_height(&self, ino: u64) -> Result<u32> {
-        let ip = self.inode_view(ino)?;
-        Ok(if ip[5] == FMT_BTREE { be16(&ip, DINODE_CORE_SIZE) as u32 } else { 0 })
+    /// Heights the trees of an AG can reach, from the geometry (as Linux sizes its reservations).
+    pub fn ag_levels(&self) -> Result<AgLv> {
+        let n = self.sb.agblocks as u64;
+        let chunks = n * self.sb.inopblock as u64 / 64;
+        // two free records have a used block between them
+        let free = n.div_ceil(2);
+        Ok(AgLv {
+            bno: tree_levels(self, Tree::Bno, free),
+            cnt: tree_levels(self, Tree::Cnt, free),
+            rmap: tree_levels(self, Tree::Rmap, n),
+            ino: tree_levels(self, Tree::Ino, chunks),
+            fino: tree_levels(self, Tree::Fino, chunks),
+        })
     }
 }
 
-/// Blocks a block-map tree of height `h` can need when `k` extents are added to it: every insert
-/// may split each level and add a level (h + 1), and the new leaves (each holds at least half of a
-/// block's records) and the entries pointing at them need blocks too.
+/// Blocks the block-map tree of a fork of height `h` can need when `k` neighbouring extents are
+/// added to it: for a new file (a remote symlink). For one that has a tree use `bmbt_need`.
 pub fn bmbt_grow<D: LogDev>(xl: &XLog<D>, h: u32, k: u64) -> u64 {
-    let mn = ((xl.sb.blocksize as u64).saturating_sub(72) / 16 / 2).max(1);
+    let mn = ((xl.sb.blocksize as u64).saturating_sub(BM_HDR as u64) / 16 / 2).max(1);
     h as u64 + 1 + calc_size(k, mn, mn)
+}
+
+/// Blocks the block-map tree of the data fork of `ino` can need when `k` extents are added to it.
+/// The extents can fall into different full blocks, so every block of the tree may split once (but
+/// no more than `k` of a level); blocks made by a split are half empty, so further splits take
+/// half a block of new entries each; and the tree may grow a level. While everything still fits
+/// the inode: none.
+pub fn bmbt_need<D: LogDev>(xl: &XLog<D>, ino: u64, k: u64) -> Result<u64> {
+    let ip = xl.inode_view(ino)?;
+    let cap = if ip[82] != 0 { ip[82] as usize * 8 } else { ip.len() - DINODE_CORE_SIZE };
+    let maxb = ((xl.sb.blocksize as u64).saturating_sub(BM_HDR as u64) / 16).max(2);
+    let fk = if ip[5] == FMT_EXTENTS || ip[5] == FMT_BTREE { load_ro(xl, ino)?.0 } else { Fork::default() };
+    let n = fk.exts.len() as u64 + k;
+    if n * 16 <= cap as u64 {
+        return Ok(0);
+    }
+    if fk.shape.is_empty() {
+        // the tree is built from the sorted list, its blocks full
+        return Ok(calc_size(n, maxb, maxb));
+    }
+    let first: u64 = fk.shape.iter().map(|l| k.min(l.len() as u64)).sum();
+    Ok(first + calc_size(k, maxb / 2, maxb / 2) + 1)
 }
 
 /// Blocks the free-space trees (by block number and by size), the reverse-map tree and the AGFL
 /// can take for `k` allocations or frees: each makes at most two records in each free-space tree
 /// and one in the reverse-map tree, the trees split as far as their height and by the new records,
 /// each grows a level at most once, and the AGFL's length grows by two blocks per level.
+///
+/// These blocks come from the AGFL, which is refilled from any free block of the AG, the floor
+/// included. That is why the count need not assume that every record splits another full block:
+/// the reverse-map tree's growth is what the floor is made of, and the free-space trees of an AG
+/// with f free blocks hold at most f records, under f / 100 blocks.
 pub fn allocfree<D: LogDev>(xl: &XLog<D>, lv: &AgLv, k: u64) -> u64 {
     let rmap_on = xl.sb.features_ro_compat & RO_COMPAT_RMAPBT != 0;
     let bs = xl.sb.blocksize as usize;
@@ -172,18 +274,20 @@ pub fn allocfree<D: LogDev>(xl: &XLog<D>, lv: &AgLv, k: u64) -> u64 {
     n + 3 + 6
 }
 
-/// Blocks of a new directory entry: the directory grows by a data block, and the first growth past
+/// Blocks of a new directory entry (only the short, block and leaf forms exist here: a directory
+/// that would need the node form is refused before the transaction): the directory grows by a data
+/// block, and the first growth past
 /// one block makes the leaf and free-index blocks too (the leaf form's three kinds of block), and
 /// their extents go into the block map.
 pub fn dir_enter<D: LogDev>(xl: &XLog<D>, lv: &AgLv, dp: u64) -> Result<u64> {
     const DIR_BLOCKS: u64 = 3;
-    Ok(DIR_BLOCKS + bmbt_grow(xl, xl.fork_height(dp)?, DIR_BLOCKS) + allocfree(xl, lv, DIR_BLOCKS))
+    Ok(DIR_BLOCKS + bmbt_need(xl, dp, DIR_BLOCKS)? + allocfree(xl, lv, DIR_BLOCKS))
 }
 
 /// Blocks a removed directory entry can need: a freed block in the middle of the directory splits
 /// an extent in two, and the free of the block.
 pub fn dir_remove<D: LogDev>(xl: &XLog<D>, lv: &AgLv, dp: u64) -> Result<u64> {
-    Ok(bmbt_grow(xl, xl.fork_height(dp)?, 2) + allocfree(xl, lv, 1))
+    Ok(bmbt_need(xl, dp, 2)? + allocfree(xl, lv, 2))
 }
 
 /// Blocks of a new inode: a whole chunk (the inode chunk's blocks) and the records of the chunk in
@@ -214,43 +318,45 @@ pub fn link<D: LogDev>(xl: &XLog<D>, dp: u64) -> Result<u64> {
     dir_enter(xl, &lv, dp)
 }
 
-/// unlink and rmdir: the entry goes. Uses the pool.
+/// unlink and rmdir: the entry goes (`Resv::Free`).
 pub fn unlink<D: LogDev>(xl: &XLog<D>, dp: u64) -> Result<u64> {
     let lv = xl.ag_levels()?;
     dir_remove(xl, &lv, dp)
 }
 
 /// rename: the old entry goes, the new one comes; a replaced target's entry goes too (its inode is
-/// only put on the unlinked list). A directory that moves changes its ".." entry in place.
+/// only put on the unlinked list). A directory that moves can outgrow the short form when its new
+/// parent's inode number needs 8 bytes: one block.
 pub fn rename<D: LogDev>(xl: &XLog<D>, odp: u64, ndp: u64) -> Result<u64> {
     let lv = xl.ag_levels()?;
-    Ok(dir_remove(xl, &lv, odp)? + dir_remove(xl, &lv, ndp)? + dir_enter(xl, &lv, ndp)?)
+    Ok(dir_remove(xl, &lv, odp)? + dir_remove(xl, &lv, ndp)? + dir_enter(xl, &lv, ndp)? + 1)
 }
 
-/// First transaction of `inactivate`: `nexts` extents of the data fork are freed. Uses the pool.
-pub fn inactivate_blocks<D: LogDev>(xl: &XLog<D>, ino: u64, nexts: u64) -> Result<u64> {
+/// Transactions of `inactivate` that free a fork of `nexts` extents: the whole block map goes, so
+/// it needs no block (`Resv::Free`).
+pub fn inactivate_blocks<D: LogDev>(xl: &XLog<D>, _ino: u64, nexts: u64) -> Result<u64> {
     let lv = xl.ag_levels()?;
-    Ok(bmbt_grow(xl, xl.fork_height(ino)?, 1) + allocfree(xl, &lv, nexts.max(1)))
+    Ok(allocfree(xl, &lv, nexts.clamp(1, MAX_FREES)))
 }
 
-/// Last transaction of `inactivate`: the inode goes back to the free ones. Uses the pool.
+/// Last transaction of `inactivate`: the inode goes back to the free ones (`Resv::Free`).
 pub fn inactivate_inode<D: LogDev>(xl: &XLog<D>) -> Result<u64> {
     let lv = xl.ag_levels()?;
     Ok(ifree(xl, &lv))
 }
 
 /// Setting an extended attribute: `new_blocks` blocks of leaf and remote values, in at most `nexts`
-/// new extents of the attribute fork (which stays in the inode: height 0).
+/// new extents of the attribute fork (which stays in the inode: no tree).
 pub fn attr_set<D: LogDev>(xl: &XLog<D>, new_blocks: u64, nexts: u64) -> Result<u64> {
     let lv = xl.ag_levels()?;
-    Ok(new_blocks + bmbt_grow(xl, 0, nexts) + allocfree(xl, &lv, nexts.max(1)))
+    Ok(new_blocks + allocfree(xl, &lv, nexts.max(1)))
 }
 
 /// Removing an extended attribute: the blocks of the leaf or the value go, and freeing may split.
-/// Uses the pool.
+/// `Resv::Free`.
 pub fn attr_remove<D: LogDev>(xl: &XLog<D>, freed_exts: u64) -> Result<u64> {
     let lv = xl.ag_levels()?;
-    Ok(bmbt_grow(xl, 0, 2) + allocfree(xl, &lv, freed_exts.max(1)))
+    Ok(allocfree(xl, &lv, freed_exts.clamp(1, MAX_FREES)))
 }
 
 /// Mapping `nblocks` new blocks of file data (written or unwritten). Worst case they come in
@@ -258,19 +364,20 @@ pub fn attr_remove<D: LogDev>(xl: &XLog<D>, freed_exts: u64) -> Result<u64> {
 /// and reverse-map trees then grow by that many records.
 pub fn data_map<D: LogDev>(xl: &XLog<D>, ino: u64, nblocks: u64) -> Result<u64> {
     let lv = xl.ag_levels()?;
-    Ok(nblocks + bmbt_grow(xl, xl.fork_height(ino)?, nblocks) + allocfree(xl, &lv, nblocks.max(1)))
+    Ok(nblocks + bmbt_need(xl, ino, nblocks)? + allocfree(xl, &lv, nblocks.max(1)))
 }
 
 /// Converting `nexts` ranges between unwritten and written: each can split its extent in two
 /// (two more records of the block map and of the reverse-map tree).
 pub fn data_convert<D: LogDev>(xl: &XLog<D>, ino: u64, nexts: u64) -> Result<u64> {
     let lv = xl.ag_levels()?;
-    Ok(bmbt_grow(xl, xl.fork_height(ino)?, 2 * nexts) + allocfree(xl, &lv, 2 * nexts.max(1)))
+    Ok(bmbt_need(xl, ino, 2 * nexts)? + allocfree(xl, &lv, 2 * nexts.max(1)))
 }
 
-/// Unmapping (truncate, punch) `nexts` extents of a file: a range in the middle of an extent splits
-/// it, and every freed extent is a free. Uses the pool.
+/// Unmapping (truncate, punch) one range that covers `nexts` extents of a file: a range in the
+/// middle of an extent splits it (one extent more), and every freed extent is a free
+/// (`Resv::Free`).
 pub fn data_unmap<D: LogDev>(xl: &XLog<D>, ino: u64, nexts: u64) -> Result<u64> {
     let lv = xl.ag_levels()?;
-    Ok(bmbt_grow(xl, xl.fork_height(ino)?, nexts + 1) + allocfree(xl, &lv, nexts + 1))
+    Ok(bmbt_need(xl, ino, 1)? + allocfree(xl, &lv, (nexts + 1).min(MAX_FREES)))
 }

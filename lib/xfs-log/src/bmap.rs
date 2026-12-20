@@ -94,11 +94,19 @@ impl Fork {
         self.exts.get(i).copied().filter(|e| e.off <= off)
     }
 
-    /// The gaps of [off, off + len) not covered by an extent, as (start, length).
+    /// The gaps of [off, off + len) not covered by an extent, as (start, length); a gap longer than
+    /// the length's type comes in pieces.
     pub fn holes(&self, off: u64, len: u64) -> Vec<(u64, u32)> {
         let mut out = Vec::new();
+        let mut gap = |mut s: u64, e: u64| {
+            while s < e {
+                let n = (e - s).min(u32::MAX as u64);
+                out.push((s, n as u32));
+                s += n;
+            }
+        };
         let mut cur = off;
-        let end = off + len;
+        let end = off.saturating_add(len);
         for e in &self.exts {
             if e.end() <= cur {
                 continue;
@@ -107,12 +115,12 @@ impl Fork {
                 break;
             }
             if e.off > cur {
-                out.push((cur, (e.off - cur) as u32));
+                gap(cur, e.off);
             }
             cur = e.end();
         }
         if cur < end {
-            out.push((cur, (end - cur) as u32));
+            gap(cur, end);
         }
         out
     }
