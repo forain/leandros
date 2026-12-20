@@ -1207,6 +1207,7 @@ dependencies = [
  "kmod-fs",
  "kmod-rt",
  "mm",
+ "sched",
  "spin",
  "vfs-server",
  "xattr",
