@@ -553,27 +553,82 @@ fn policy_ro(idx: usize) -> bool {
 
 // ── Write fence for read-only filesystem servers (lane xfsrosrv) ─────────────
 
+/// One fence reference on an entry. `id` 0 = plain (`fence_ro`): nobody may write. `id` != 0 = owned
+/// (`fence_owned`): the holder of the matching [`FenceOwner`] may write through [`raw_write_flags`].
+/// Ids come from a counter that never repeats, so a token outliving its fence stays invalid for good.
+struct Fence { idx: usize, id: u64, inflight: alloc::sync::Arc<core::sync::atomic::AtomicU32> }
+
 /// Entries a read-only filesystem server has mounted (`fence_ro`). Every write entry point of this
 /// module refuses them, whoever asks (a raw block node, f2fs, klog): the server itself has no write
-/// path, and nothing else can reach the bytes either while the mount is alive.
-static FENCED: Mutex<alloc::vec::Vec<usize>> = Mutex::new(alloc::vec::Vec::new());
+/// path, and nothing else can reach the bytes either while the mount is alive. The one exception is the
+/// owner of an owned fence, through [`raw_write_flags`] only.
+static FENCED: Mutex<alloc::vec::Vec<Fence>> = Mutex::new(alloc::vec::Vec::new());
+static FENCE_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+fn fence_push(idx: usize, id: u64) {
+    FENCED.lock().push(Fence { idx, id, inflight: alloc::sync::Arc::new(core::sync::atomic::AtomicU32::new(0)) });
+}
 
 /// Fence entry `idx` against writes (a counted reference: nested mounts of one device unfence in pairs).
-pub fn fence_ro(idx: usize) { FENCED.lock().push(idx); }
+pub fn fence_ro(idx: usize) { fence_push(idx, 0); }
 
-/// Drop one reference taken by [`fence_ro`].
+/// Proof that the holder is the filesystem that owns the fence on one entry. Not `Clone`/`Copy`, fields
+/// private, only [`fence_owned`] makes one, and the id behind it is never reused: nothing outside this
+/// module (and no user space) can forge a valid one, and it stops being valid the moment the fence is
+/// lifted ([`fence_release`], or [`unfence`] on umount / forced umount / module unload).
+#[derive(Debug)]
+pub struct FenceOwner { idx: usize, id: u64 }
+
+/// Fence entry `idx` like [`fence_ro`] and hand the owner a token that lets it (and only it) write the
+/// entry with [`raw_write_flags`]. Every other writer stays refused exactly as under `fence_ro`.
+pub fn fence_owned(idx: usize) -> FenceOwner {
+    let id = FENCE_ID.fetch_add(1, Ordering::Relaxed);
+    fence_push(idx, id);
+    FenceOwner { idx, id }
+}
+
+/// True while the fence behind `o` is up.
+pub fn fence_owner_valid(o: &FenceOwner) -> bool {
+    o.id != 0 && FENCED.lock().iter().any(|f| f.id == o.id && f.idx == o.idx)
+}
+
+/// Wait until no owner write of a just-removed fence is in flight (it was admitted before removal).
+/// Call `unfence` / `fence_release` from sleepable context: the atomic fallback only polls, so on the CPU of
+/// a preempted writer it would never end.
+fn fence_drain(f: &Fence) {
+    while f.inflight.load(Ordering::Acquire) != 0 {
+        if sched::irqctx::can_sleep() { sched::kthread::msleep(1); } else { sched::kthread::udelay(100); }
+    }
+}
+
+/// Lift the owned fence behind `o` (idempotent). Returns once every owner write admitted before the
+/// lift has completed, so the filesystem's last write is on the device before the mount goes away.
+pub fn fence_release(o: &FenceOwner) {
+    let f = {
+        let mut g = FENCED.lock();
+        match g.iter().position(|f| f.id == o.id && f.idx == o.idx) { Some(i) => Some(g.swap_remove(i)), None => None }
+    };
+    if let Some(f) = f { fence_drain(&f); }
+}
+
+/// Drop one reference taken by [`fence_ro`] (or, with none left, one taken by [`fence_owned`]: this is the
+/// umount path and it invalidates the token either way).
 pub fn unfence(idx: usize) {
-    let mut f = FENCED.lock();
-    if let Some(i) = f.iter().position(|&x| x == idx) { f.swap_remove(i); }
+    let f = {
+        let mut g = FENCED.lock();
+        let i = g.iter().position(|f| f.idx == idx && f.id == 0).or_else(|| g.iter().position(|f| f.idx == idx));
+        i.map(|i| g.swap_remove(i))
+    };
+    if let Some(f) = f { fence_drain(&f); }
 }
 
 /// True while `idx` itself is fenced.
-pub fn is_fenced(idx: usize) -> bool { FENCED.lock().contains(&idx) }
+pub fn is_fenced(idx: usize) -> bool { FENCED.lock().iter().any(|f| f.idx == idx) }
 
 /// Byte range (absolute on whole disk `idx`, or the whole of `idx` for the fenced entry itself) that a
 /// fence covers, for entry `idx`: `(start, len)`, the largest one when several apply.
 pub fn fenced_range(idx: usize) -> Option<(u64, u64)> {
-    let f: alloc::vec::Vec<usize> = FENCED.lock().clone();
+    let f: alloc::vec::Vec<usize> = FENCED.lock().iter().map(|f| f.idx).collect();
     if f.is_empty() { return None; }
     let me = get_any(idx)?;
     let mut best: Option<(u64, u64)> = None;
@@ -591,11 +646,24 @@ pub fn fenced_range(idx: usize) -> Option<(u64, u64)> {
 }
 
 /// Would a write of `len` bytes at `byte_off` of entry `idx` land in fenced bytes?
-fn fence_hits(idx: usize, byte_off: u64, len: usize) -> bool {
-    match fenced_range(idx) {
-        Some((s, l)) => byte_off < s.saturating_add(l) && s < byte_off.saturating_add(len as u64),
-        None => false,
-    }
+fn fence_hits(idx: usize, byte_off: u64, len: usize) -> bool { fence_hits_except(idx, byte_off, len, 0) }
+
+/// [`fence_hits`] ignoring the fence with owner id `skip` (0 = ignore none). Looks at every fence, not only
+/// the largest range: two mounted partitions of one disk are both protected from a whole-disk write.
+/// Lock order: FENCED, then REG (`get_any`); nothing takes them the other way round.
+fn fence_hits_except(idx: usize, byte_off: u64, len: usize, skip: u64) -> bool {
+    let g = FENCED.lock();
+    if g.is_empty() { return false; }
+    let Some(me) = get_any(idx) else { return false };
+    let end = byte_off.saturating_add(len as u64);
+    g.iter().filter(|f| skip == 0 || f.id != skip).any(|f| {
+        if f.idx == idx || me.parent.map_or(false, |p| p as usize == f.idx) { return true; }
+        let Some(fe) = get_any(f.idx) else { return false };
+        if fe.parent.map_or(true, |p| p as usize != idx) { return false; }
+        let s = fe.start.saturating_mul(fe.ss as u64);
+        let l = if fe.nsectors != 0 { fe.nsectors.saturating_mul(fe.ss as u64) } else { u64::MAX / 2 };
+        byte_off < s.saturating_add(l) && s < end
+    })
 }
 
 /// Entry `idx` refuses writes: the driver says so, or `blk.rw=` does.
@@ -620,7 +688,7 @@ pub fn read_only(dev_idx: usize) -> bool {
 pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; BLOCK]) -> bool {
     let _io = io_enter();
     let e = match get(dev_idx) { Some(e) => e, None => return false };
-    if entry_ro(dev_idx, &e) { return false; }
+    if entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), BLOCK) { return false; }
     match locate(&e, blk, BLOCK) {
         Some(lba) => {
             let ok = timed(dev_idx, true, buf.len(), || e.dev.write_sectors(lba, buf).is_ok());
@@ -638,7 +706,7 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
     if buf.is_empty() || buf.len() % BLOCK != 0 { return false; }
     let _io = io_enter();
     let e = match get(dev_idx) { Some(e) => e, None => return false };
-    if entry_ro(dev_idx, &e) { return false; }
+    if entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), buf.len()) { return false; }
     match locate(&e, blk, buf.len()) {
         Some(lba) => {
             let ok = timed(dev_idx, true, buf.len(), || e.dev.write_sectors(lba, buf).is_ok());
@@ -655,8 +723,8 @@ pub fn rw_pages(dev_idx: usize, write: bool, blk: u64, pages: &[u64]) -> ZcRes {
     let _io = io_enter();
     let Some(e) = get(dev_idx) else { return ZcRes::NoZc };
     // Refused before anything was submitted: the pages were never a DMA target.
-    if write && entry_ro(dev_idx, &e) { return ZcRes::Failed; }
     let len = pages.len() * BLOCK;
+    if write && (entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), len)) { return ZcRes::Failed; }
     let Some(lba) = locate(&e, blk, len) else { return ZcRes::Failed };
     if !write { sched::note_block_read(); }
     let epoch = e.dev.dma_epoch();
@@ -697,7 +765,7 @@ pub fn write_blocks_flags(dev_idx: usize, blk: u64, buf: &[u8], flags: u32) -> b
     if buf.is_empty() || buf.len() % BLOCK != 0 { return false; }
     let _io = io_enter();
     let e = match get(dev_idx) { Some(e) => e, None => return false };
-    if entry_ro(dev_idx, &e) { return false; }
+    if entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), buf.len()) { return false; }
     match locate(&e, blk, buf.len()) {
         Some(lba) => {
             let ok = timed(dev_idx, true, buf.len(), || e.dev.write_sectors_flags(lba, buf, flags).is_ok());
@@ -746,7 +814,8 @@ impl<'a> Batch<'a> {
     /// (read-only, out of range, bad length) and nothing was queued. A queued write that later
     /// fails shows up in `finish`.
     pub fn write(&mut self, blk: u64, buf: &'a [u8]) -> bool {
-        if buf.is_empty() || buf.len() % BLOCK != 0 || entry_ro(self.idx, &self.e) { self.refused += 1; return false; }
+        if buf.is_empty() || buf.len() % BLOCK != 0 || entry_ro(self.idx, &self.e)
+            || fence_hits(self.idx, blk.saturating_mul(BLOCK as u64), buf.len()) { self.refused += 1; return false; }
         match locate(&self.e, blk, buf.len()) {
             Some(lba) => { let ok = self.core.write(lba, buf).is_some(); self.account(); ok }
             None => { self.refused += 1; false }
@@ -1010,6 +1079,62 @@ pub fn raw_write(idx: usize, byte_off: u64, buf: &[u8], panic_path: bool) -> boo
         }
         None => false,
     }
+}
+
+pub use crate::blockdev::RawWriteErr;
+
+/// Decrements a fence's in-flight owner-write count on every exit path.
+struct OwnerGuard(alloc::sync::Arc<core::sync::atomic::AtomicU32>);
+impl Drop for OwnerGuard { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Release); } }
+
+/// Write `buf` at `byte_off` within entry `idx` with durability `flags` (`blockdev::WRITE_FUA` /
+/// `WRITE_PREFLUSH`, Linux `REQ_FUA` / `REQ_PREFLUSH`): a filesystem log write.
+///
+/// * `byte_off` and `buf.len()` are multiples of the device sector size (512 B on virtio-blk and the
+///   usual NVMe namespace), not of 4096. Anything else is `Unaligned`: no read-modify-write is done.
+/// * `WRITE_PREFLUSH`: every write completed before this call is durable before this write starts.
+///   `WRITE_FUA`: when `Ok` is returned this write's own data is durable. A device without native FUA
+///   (virtio-blk, or NVMe without a volatile cache where nothing is needed) gets write + flush; a failed
+///   flush is an error.
+/// * A fenced entry refuses the write (`Fenced`, exactly as `raw_write`) unless `owner` is the token of
+///   the fence on this very entry and no other fence covers the range. `owner` of a lifted fence is
+///   `BadOwner`.
+///
+/// The `blk.rw=` policy and the device's own read-only flag apply to the owner too.
+pub fn raw_write_flags(idx: usize, byte_off: u64, buf: &[u8], flags: u32, owner: Option<&FenceOwner>)
+    -> Result<(), RawWriteErr>
+{
+    use crate::blockdev::{WRITE_FUA, WRITE_PREFLUSH};
+    if flags & !(WRITE_FUA | WRITE_PREFLUSH) != 0 { return Err(RawWriteErr::BadFlags); }
+    let _io = io_enter();
+    let e = get(idx).ok_or(RawWriteErr::NoDevice)?;
+    if e.dev.read_only() || (e.parent.is_some() && policy_ro(idx)) { return Err(RawWriteErr::ReadOnly); }
+    // Admit the owner: its fence must still be up, and it counts this write in flight so a concurrent
+    // `unfence` / `fence_release` waits for it. Counted under the FENCED lock, so no write is admitted
+    // after the fence was removed.
+    let (skip, _guard) = match owner {
+        None => (0, None),
+        Some(o) => {
+            if o.id == 0 || o.idx != idx { return Err(RawWriteErr::BadOwner); }
+            let g = FENCED.lock();
+            let Some(f) = g.iter().find(|f| f.id == o.id && f.idx == idx) else { return Err(RawWriteErr::BadOwner) };
+            f.inflight.fetch_add(1, Ordering::Acquire);
+            (o.id, Some(OwnerGuard(f.inflight.clone())))
+        }
+    };
+    if fence_hits_except(idx, byte_off, buf.len(), skip) { return Err(RawWriteErr::Fenced); }
+    let ss = e.ss as u64;
+    if buf.is_empty() || byte_off % ss != 0 || buf.len() as u64 % ss != 0 { return Err(RawWriteErr::Unaligned); }
+    let lba = byte_off / ss;
+    let n = buf.len() as u64 / ss;
+    if e.nsectors != 0 && lba.checked_add(n).map_or(true, |end| end > e.nsectors) { return Err(RawWriteErr::OutOfRange); }
+    let lba = e.start.checked_add(lba).ok_or(RawWriteErr::OutOfRange)?;
+    let mut res = Ok(());
+    timed(idx, true, buf.len(), || {
+        res = e.dev.write_sectors_flags(lba, buf, flags);
+        res.is_ok()
+    });
+    res.map_err(RawWriteErr::Io)
 }
 
 /// Commit the device's write cache (best effort).
