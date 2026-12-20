@@ -1052,9 +1052,9 @@ fn main() {
     // after the destructive cases on purpose: open() must survive the memory they fragment
     if on("trunc_big") { f += case_trunc_big(); }
     if on("write_pressure") { f += case_write_pressure(); }
-    if on("tmpfs_floor") { f += case_tmpfs_floor(); }
-    if on("tmpfs_floor_a") { f += case_tmpfs_floor_a(); }
-    if on("tmpfs_floor_b") { f += case_tmpfs_floor_b(); }
+    if want.as_deref() == Some("tmpfs_floor") { f += case_tmpfs_floor(); }
+    if want.as_deref() == Some("tmpfs_floor_a") { f += case_tmpfs_floor_a(); }
+    if want.as_deref() == Some("tmpfs_floor_b") { f += case_tmpfs_floor_b(); }
     if on("tmpfs_cap") { f += case_tmpfs_cap(); }
     if on("tmpfs_fill") { f += case_tmpfs_fill(); }
     if on("pagecache_fill") { f += case_pagecache_fill(); }
