@@ -227,6 +227,10 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     let targets: Vec<u64> = t0.paths.keys().copied().collect();
     let mut model: BTreeMap<u64, Attrs> = t0.attrs.clone();
     let mut xl = XLog::open(SimDev::new(File::open(base).unwrap()), sb.clone()).expect("open log");
+    // a tiny cache: eviction and reloads run all the time
+    if let Some(n) = std::env::var("XFS_CACHE_MAX").ok().and_then(|v| v.parse().ok()) {
+        xl.cache_max = n;
+    }
     xl.wr_break = std::env::var("XFSWR_BREAK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     xl.attr_brk = std::env::var("XFSATTR_BREAK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let selfcheck = std::env::var("XFSATTR_SELFCHECK").map_or(true, |v| v != "0");

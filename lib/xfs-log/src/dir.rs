@@ -160,6 +160,10 @@ impl Dir {
                         return Err(LogError::Corrupt("dir: data block magic"));
                     }
                     block0 |= m == DIR3_BLOCK_MAGIC;
+                    if off as usize >= (g.bs - LEAF_HDR - 4) / 2 {
+                        // more data blocks than one leaf block can list
+                        return Err(LogError::Unsupported("dir2 node form"));
+                    }
                     if d.data.len() <= off as usize {
                         d.data.resize(off as usize + 1, None);
                     }
@@ -257,7 +261,8 @@ impl Dir {
                 p += l;
                 continue;
             }
-            let nl = b[p + 8] as usize;
+            // the last 8 bytes of a block can only be free space
+            let nl = if p + 16 <= end { b[p + 8] as usize } else { 0 };
             let es = data_entsize(nl, true);
             if nl == 0 || p + es > end || be16(b, p + es - 2) as usize != p {
                 return Err(LogError::Corrupt("dir: data entry"));
@@ -375,10 +380,15 @@ impl Dir {
 
     // ---- layout ----
 
+    /// The entries of data block `db` (none for a block that is not present).
+    fn slots(&self, db: usize) -> &[(usize, DEnt)] {
+        self.data.get(db).and_then(|s| s.as_deref()).unwrap_or(&[])
+    }
+
     fn gaps(&self, db: usize, limit: usize) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         let mut cur = if db == 0 { FIRST0 } else { HDR };
-        for (o, e) in self.data[db].as_ref().unwrap() {
+        for (o, e) in self.slots(db) {
             if *o > cur {
                 out.push((cur, *o - cur));
             }
@@ -391,7 +401,10 @@ impl Dir {
     }
 
     fn insert_at(&mut self, db: usize, off: usize, e: DEnt) {
-        let s = self.data[db].as_mut().unwrap();
+        if self.data.len() <= db {
+            self.data.resize_with(db + 1, || None);
+        }
+        let s = self.data[db].get_or_insert_with(Vec::new);
         let i = s.partition_point(|(o, _)| *o < off);
         s.insert(i, (off, e));
     }
@@ -406,7 +419,7 @@ impl Dir {
         let bs = self.g.bs;
         if self.form == Form::Block {
             let limit = bs.saturating_sub(8 + 8 * (self.leaf_count() + 1));
-            let last_end = self.data[0].as_ref().unwrap().last().map_or(FIRST0, |(o, l)| o + entsize(&l.name));
+            let last_end = self.slots(0).last().map_or(FIRST0, |(o, l)| o + entsize(&l.name));
             if limit >= FIRST0 && last_end <= limit {
                 let best = self.gaps(0, limit).into_iter().filter(|g| g.1 >= es).min_by_key(|g| (g.1, g.0));
                 if let Some((off, _)) = best {
@@ -454,7 +467,9 @@ impl Dir {
                 db += 1;
                 cur = HDR;
             }
-            data[db].as_mut().unwrap().push((cur, e));
+            if let Some(s) = data[db].as_mut() {
+                s.push((cur, e));
+            }
             cur += es;
         }
         self.data = data;
@@ -499,7 +514,7 @@ impl Dir {
                 self.sf.clear();
             }
             Form::Block => {
-                let last_end = self.data[0].as_ref().unwrap().last().map_or(FIRST0, |(o, l)| o + entsize(&l.name));
+                let last_end = self.slots(0).last().map_or(FIRST0, |(o, l)| o + entsize(&l.name));
                 if block_limit < FIRST0 || last_end > block_limit {
                     self.form = Form::Leaf;
                 }
@@ -576,7 +591,7 @@ impl Dir {
             put(&mut b, DOT_OFF, self.ino, b".", FT_DIR);
             cur = put(&mut b, DOTDOT_OFF, self.parent, b"..", FT_DIR);
         }
-        for (o, e) in self.data[db].as_ref().unwrap() {
+        for (o, e) in self.slots(db) {
             if *o > cur {
                 free.push((cur, *o - cur));
             }
@@ -770,7 +785,7 @@ pub fn dir_store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, old: &Dir, new: &Di
         images.push((g.leafdb, new.render_leaf(sb.fsb_daddr(fsb), &uuid, &bests), BLFT_DIR_LEAF1));
     }
     for (off, img, tag) in images {
-        let fsb = fsb_at(&fk, off).unwrap();
+        let fsb = fsb_at(&fk, off).ok_or(LogError::Corrupt("dir: block not mapped"))?;
         let daddr = sb.fsb_daddr(fsb);
         let was_fresh = fresh.contains(&off) || (old.form == Form::Block) != (new.form == Form::Block) && off == 0;
         let b = a.xl.buf_get(a.tp, daddr, bb, tag)?;

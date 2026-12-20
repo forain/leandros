@@ -147,6 +147,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         self.agf_set(agno, off, v as u32)
     }
     fn agfl_get(&mut self, agno: u32, i: usize) -> Result<u32> {
+        if i >= self.agfl_n() {
+            return Err(LogError::Corrupt("AGFL index"));
+        }
         let d = self.agfl_d(agno);
         let b = self.xl.buf_get(self.tp, d, 1, BLFT_AGFL)?;
         if be32(b, 0) != AGFL_MAGIC {
@@ -155,6 +158,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         Ok(be32(b, agfl_slot_off(i)))
     }
     fn agfl_set(&mut self, agno: u32, i: usize, v: u32) -> Result<()> {
+        if i >= self.agfl_n() {
+            return Err(LogError::Corrupt("AGFL index"));
+        }
         let d = self.agfl_d(agno);
         let b = self.xl.buf_get(self.tp, d, 1, BLFT_AGFL)?;
         let o = agfl_slot_off(i);
@@ -525,7 +531,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     /// Last record with low key <= `probe` (probe in `lowkey` form).
     pub fn rec_le(&mut self, agno: u32, t: Tree, probe: &[u8]) -> Result<Option<Vec<u8>>> {
         let steps = self.path_to(agno, t, probe)?;
-        let leaf = steps.last().unwrap();
+        let leaf = steps.last().ok_or(LogError::Corrupt("btree: empty path"))?;
         let n = numrecs(&leaf.b);
         if leaf.idx < n && t.cmp_low(&t.lowkey(rec_at(t, &leaf.b, leaf.idx)), probe) == Ordering::Equal {
             return Ok(Some(rec_at(t, &leaf.b, leaf.idx).to_vec()));
@@ -533,13 +539,13 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         if leaf.idx > 0 {
             return Ok(Some(rec_at(t, &leaf.b, leaf.idx - 1).to_vec()));
         }
-        let mut sib = leftsib(&leaf.b);
-        while sib != NULLAGBLOCK {
+        let sib = leftsib(&leaf.b);
+        if sib != NULLAGBLOCK {
             let b = self.load(agno, t, sib)?;
             if numrecs(&b) > 0 {
                 return Ok(Some(rec_at(t, &b, numrecs(&b) - 1).to_vec()));
             }
-            sib = leftsib(&b);
+            return Err(LogError::Corrupt("btree: empty leaf with siblings"));
         }
         Ok(None)
     }
@@ -547,17 +553,17 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     /// First record with low key >= `probe`.
     pub fn rec_ge(&mut self, agno: u32, t: Tree, probe: &[u8]) -> Result<Option<Vec<u8>>> {
         let steps = self.path_to(agno, t, probe)?;
-        let leaf = steps.last().unwrap();
+        let leaf = steps.last().ok_or(LogError::Corrupt("btree: empty path"))?;
         if leaf.idx < numrecs(&leaf.b) {
             return Ok(Some(rec_at(t, &leaf.b, leaf.idx).to_vec()));
         }
-        let mut sib = rightsib(&leaf.b);
-        while sib != NULLAGBLOCK {
+        let sib = rightsib(&leaf.b);
+        if sib != NULLAGBLOCK {
             let b = self.load(agno, t, sib)?;
             if numrecs(&b) > 0 {
                 return Ok(Some(rec_at(t, &b, 0).to_vec()));
             }
-            sib = rightsib(&b);
+            return Err(LogError::Corrupt("btree: empty leaf with siblings"));
         }
         Ok(None)
     }
@@ -565,7 +571,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     /// The record after (`fwd`) or before `rec`.
     pub fn rec_step(&mut self, agno: u32, t: Tree, rec: &[u8], fwd: bool) -> Result<Option<Vec<u8>>> {
         let steps = self.path_to(agno, t, &t.lowkey(rec))?;
-        let leaf = steps.last().unwrap();
+        let leaf = steps.last().ok_or(LogError::Corrupt("btree: empty path"))?;
         let n = numrecs(&leaf.b);
         let p = leaf.idx;
         if p >= n || rec_at(t, &leaf.b, p) != rec {
@@ -575,25 +581,25 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             if p + 1 < n {
                 return Ok(Some(rec_at(t, &leaf.b, p + 1).to_vec()));
             }
-            let mut sib = rightsib(&leaf.b);
-            while sib != NULLAGBLOCK {
+            let sib = rightsib(&leaf.b);
+            if sib != NULLAGBLOCK {
                 let b = self.load(agno, t, sib)?;
                 if numrecs(&b) > 0 {
                     return Ok(Some(rec_at(t, &b, 0).to_vec()));
                 }
-                sib = rightsib(&b);
+                return Err(LogError::Corrupt("btree: empty leaf with siblings"));
             }
         } else {
             if p > 0 {
                 return Ok(Some(rec_at(t, &leaf.b, p - 1).to_vec()));
             }
-            let mut sib = leftsib(&leaf.b);
-            while sib != NULLAGBLOCK {
+            let sib = leftsib(&leaf.b);
+            if sib != NULLAGBLOCK {
                 let b = self.load(agno, t, sib)?;
                 if numrecs(&b) > 0 {
                     return Ok(Some(rec_at(t, &b, numrecs(&b) - 1).to_vec()));
                 }
-                sib = leftsib(&b);
+                return Err(LogError::Corrupt("btree: empty leaf with siblings"));
             }
         }
         Ok(None)
@@ -602,8 +608,14 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     /// Rightmost record of a tree.
     pub fn last_rec(&mut self, agno: u32, t: Tree) -> Result<Option<Vec<u8>>> {
         let (mut cur, levels) = self.root_info(agno, t)?;
-        for _ in 0..levels {
+        if levels > 12 {
+            return Err(LogError::Corrupt("btree root"));
+        }
+        for lvl in (0..levels).rev() {
             let b = self.load(agno, t, cur)?;
+            if level(&b) as u32 != lvl {
+                return Err(LogError::Corrupt("btree level"));
+            }
             let n = numrecs(&b);
             if n == 0 {
                 return Ok(None);
@@ -1134,7 +1146,7 @@ impl AgView {
                 Tree::Bno => v.bno = recs.iter().map(|r| (be32(r, 0), be32(r, 4))).collect(),
                 Tree::Cnt => v.cnt = recs.iter().map(|r| (be32(r, 0), be32(r, 4))).collect(),
                 Tree::Rmap => v.rmap = recs,
-                Tree::Ino | Tree::Fino => unreachable!(),
+                Tree::Ino | Tree::Fino => return Err("btree: not an AG free-space tree".into()),
             }
         }
         Ok(v)

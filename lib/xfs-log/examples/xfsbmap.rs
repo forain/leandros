@@ -180,6 +180,10 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     let mut dev = SimDev::new(f);
     dev.fail_write = None;
     let mut xl = XLog::open(dev, sb.clone()).expect("open log");
+    // a tiny cache: eviction and reloads run all the time
+    if let Some(n) = std::env::var("XFS_CACHE_MAX").ok().and_then(|v| v.parse().ok()) {
+        xl.cache_max = n;
+    }
     xl.wr_break = std::env::var("XFSWR_BREAK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let b = std::env::var("XFSBMAP_BREAK").unwrap_or_default();
     BROKEN_NO_ROOT.store(b == "noroot", std::sync::atomic::Ordering::Relaxed);

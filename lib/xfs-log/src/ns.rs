@@ -298,7 +298,12 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
     if src_dir && !same {
         // a directory cannot move below itself
         let mut cur = ndp;
+        let mut depth = 0u32;
         loop {
+            depth += 1;
+            if depth > 100_000 {
+                return Err(LogError::Corrupt("dir: parent chain does not reach the root"));
+            }
             if cur == src.ino {
                 return Err(LogError::Invalid("rename into its own subtree"));
             }
