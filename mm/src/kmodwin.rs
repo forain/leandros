@@ -93,8 +93,7 @@ fn slot_range(base: usize, size: usize) -> Option<(usize, usize)> {
 /// Claim a slot range (SLOT_ALIGN aligned, inside the window, not overlapping).
 pub fn reserve(base: usize, size: usize) -> bool {
     let (first, n) = match slot_range(base, size) { Some(r) => r, None => return false };
-    if try_claim(first, n) { return true; }
-    // Busy: an earlier unmap of this slot may only be waiting for a late acknowledgement.
+    // An earlier unmap (of this slot or another) may only have been waiting for a late acknowledgement.
     drain();
     try_claim(first, n)
 }
@@ -169,7 +168,7 @@ static PARKED: Mutex<alloc::vec::Vec<Parked>> = Mutex::new(alloc::vec::Vec::new(
 /// Unmap the module slot `[base, base + size)`, flush every CPU, then free `frames` (order-0 buddy pages)
 /// and release the slot. If some CPU has not acknowledged the flush, the frames and the slot stay parked
 /// (the slot stays reserved, so the address is not handed out again) until a later call to this function,
-/// [`drain`] or a refused [`reserve`] sees the ticket complete. Returns true when everything was released now.
+/// [`drain`], a [`reserve`] or the allocator under memory pressure sees the ticket complete. Returns true when everything was released now.
 pub fn unmap_and_free(base: usize, size: usize, frames: &[usize]) -> bool {
     drain();
     clear_ptes(base, (size + PAGE - 1) / PAGE);
@@ -179,23 +178,24 @@ pub fn unmap_and_free(base: usize, size: usize, frames: &[usize]) -> bool {
         release(base, size);
         return true;
     }
-    PARKED.lock().push(Parked { t, base, size, frames: frames.to_vec() });
+    let p = Parked { t, base, size, frames: frames.to_vec() };
+    PARKED.lock().push(p);
     false
 }
 
 /// Release the parked unmaps whose flush has completed since. Task context.
-pub fn drain() {
-    let done: alloc::vec::Vec<Parked> = {
-        let mut l = PARKED.lock();
-        if l.is_empty() { return; }
-        let mut done = alloc::vec::Vec::new();
-        let mut i = 0;
-        while i < l.len() {
-            if paging::flush_poll(&mut l[i].t) { done.push(l.swap_remove(i)); } else { i += 1; }
-        }
-        done
-    };
-    for p in done {
+pub fn drain() { drain_locked(&mut PARKED.lock()); }
+
+/// [`drain`] for the allocator's memory-pressure path: skipped if the list is in use (the holder may be
+/// the caller, allocating under the lock). Frees the memory even if no module is ever loaded again.
+pub fn try_drain() { if let Some(mut l) = PARKED.try_lock() { drain_locked(&mut l); } }
+
+/// Released under the list lock, so nobody sees a completed entry gone while its slot is still busy.
+fn drain_locked(l: &mut alloc::vec::Vec<Parked>) {
+    let mut i = 0;
+    while i < l.len() {
+        if !paging::flush_poll(&mut l[i].t) { i += 1; continue; }
+        let p = l.swap_remove(i);
         for &f in &p.frames { crate::buddy::free(f, 0); }
         release(p.base, p.size);
     }
