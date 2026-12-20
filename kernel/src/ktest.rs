@@ -1331,18 +1331,26 @@ fn t_kvalow() -> T {
     // Every drain finds the entry still pending (it takes the lock like a real one), so it stays parked.
     kva::set_hold_parked(true);
     let res = mm::buddy::reserve_pages();
+    let t_sq = now();
+    let mut grabbed = 0usize;
     let mut head = 0usize; // intrusive list through the grabbed blocks: no heap use while squeezed
     for order in [9usize, 0] {
         while mm::buddy::free_pages() > res + if order == 0 { 0 } else { 2048 } {
             let Some(p) = mm::buddy::alloc(order) else { break };
+            grabbed += 1;
+            if grabbed % 128 == 0 { kthread::msleep(1); } // threads run with IRQs masked: let the tick through
             let hv = mm::phys_to_virt(p) as *mut usize;
             unsafe { hv.write(head); hv.add(1).write(order); }
             head = p;
         }
     }
     let low = mm::buddy::free_pages() <= res + 1;
+    let ms_sq = (now() - t_sq) / 1_000_000;
+    let t_io = now();
     // 160 MiB: larger than any reusable range, so it needs fresh page tables (alloc_user under pressure).
     let big = kva::ioremap(0x1000_0000, 40_000 * 4096, CacheMode::Uncached);
+    let ms_io = (now() - t_io) / 1_000_000;
+    let t_rel = now();
     while head != 0 {
         let hv = mm::phys_to_virt(head) as *const usize;
         let (next, order) = unsafe { (hv.read(), hv.add(1).read()) };
@@ -1350,7 +1358,8 @@ fn t_kvalow() -> T {
         head = next;
     }
     kva::set_hold_parked(false);
-    t.check(low, "free memory squeezed to the reserve");
+    let ms_rel = (now() - t_rel) / 1_000_000;
+    t.check(low, &format!("free memory squeezed to the reserve (squeeze {} ms, ioremap {} ms, release {} ms)", ms_sq, ms_io, ms_rel));
     t.check(true, &format!("ioremap under memory pressure returned ({})", if big.is_some() { "mapped" } else { "refused" }));
     if let Some(b) = big { kva::iounmap(b); }
     kva::drain(true);
@@ -1383,18 +1392,23 @@ fn t_kmodflush() -> T {
     if proot == 0 { t.skip("no page table root"); return t; }
     let as_ = AddressSpace::new(proot);
     let ncpu = sched::active_cpu_count();
+    t.check(kmodwin::reserve(base, kmodwin::SLOT_ALIGN), "reserve test slot");
+    t.check(unsafe { kmodwin::map(base, fa, Perm::RX) }, "map the old module page");
     // CPUs idling on the kernel root cache the module text: they read it, then sleep.
     let stop = Arc::new(AtomicBool::new(false));
     let reloaded = Arc::new(AtomicBool::new(false));
+    let unloaded = Arc::new(AtomicBool::new(false));
     let stale = Arc::new(AtomicU64::new(0));
     let fresh = Arc::new(AtomicU64::new(0));
     let mut ths = Vec::new();
     for _ in 1..ncpu.max(1) {
-        let (stop, reloaded, stale, fresh) = (stop.clone(), reloaded.clone(), stale.clone(), fresh.clone());
+        let (stop, reloaded, unloaded, stale, fresh) = (stop.clone(), reloaded.clone(), unloaded.clone(), stale.clone(), fresh.clone());
         let va = base;
         if let Some(th) = kthread::spawn("ktest-kmodflush", move || {
             let t0 = now();
             while !stop.load(Ordering::Relaxed) && now() - t0 < 3_000_000_000 {
+                // Not while the module is unloaded (that read would fault): only the cached translation outlives it.
+                if unloaded.load(Ordering::SeqCst) && !reloaded.load(Ordering::SeqCst) { kthread::msleep(1); continue; }
                 let v = unsafe { (va as *const u64).read_volatile() };
                 if reloaded.load(Ordering::SeqCst) {
                     if v == 0xB0B0_0000_0000_0002 { fresh.fetch_add(1, Ordering::Relaxed); }
@@ -1404,10 +1418,11 @@ fn t_kmodflush() -> T {
             }
         }) { ths.push(th); }
     }
-    t.check(kmodwin::reserve(base, kmodwin::SLOT_ALIGN), "reserve test slot");
-    t.check(unsafe { kmodwin::map(base, fa, Perm::RX) }, "map the old module page");
     let a = now();
     while now() - a < 30_000_000 { kthread::msleep(5); } // let the readers cache it and go idle
+    unloaded.store(true, Ordering::SeqCst);
+    let a = now();
+    while now() - a < 20_000_000 { kthread::msleep(2); } // the readers are asleep now, CPUs idle on the kernel root
     // Unload from a process root.
     let ipis0 = mm::paging::tlbstat::IPIS.load(Ordering::Relaxed);
     unsafe { arch_set_page_table(proot); }
