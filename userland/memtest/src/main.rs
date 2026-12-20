@@ -134,6 +134,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_mincore_hole_huge_munmap() { failures += 1; }
     if !test_big_private_file_map() { failures += 1; }
     if !test_private_tmpfs_fragmented() { failures += 1; }
+    if !test_private_tmpfs_ops() { failures += 1; }
     if !test_big_private_cow() { failures += 1; }
     if !test_big_shared_map() { failures += 1; }
     if !test_big_private_truncate() { failures += 1; }
@@ -4345,11 +4346,74 @@ unsafe fn test_private_tmpfs_fragmented() -> bool {
         let mut b = [0u8; 1];
         if !pread_all(fd, PAGE, b.as_mut_ptr(), 1) || b[0] != 0 { say(b"  hole store leaked into file\0"); ok = false; }
         munmap(p as _, size);
+        // The same memory, too broken up for a 48 MiB file's block: cut, grow, fork and drop it.
+        if !private_map_ops(48, 2) { ok = false; }
     }
     munmap(frag as _, x);
     close(fd);
     unlink(path.as_ptr());
     report(name, ok)
+}
+
+/// Map a tmpfs file of `mib` MiB privately `rounds` times and cut the map up: mprotect in the middle, fork (the child
+/// writes, unmaps a part and exits with the rest mapped), munmap of a middle part, mremap of the tail. Every page holds its
+/// own number, so a frame freed early or mapped twice shows. Free memory must come back.
+unsafe fn private_map_ops(mib: usize, rounds: usize) -> bool {
+    const MIB: usize = 1 << 20;
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    let path = b"/tmp/.mapops\0";
+    let fd = open(path.as_ptr(), 0x40 | 0x2 | 0x200, 0o600);
+    if fd < 0 { say(b"  ops: open failed\0"); return false; }
+    let size = mib * MIB;
+    let n = size / PAGE;
+    let mut ok = true;
+    let mut page = [0u8; PAGE];
+    for i in 0..n {
+        page[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+        if write(fd, page.as_ptr(), PAGE) != PAGE as _ { say(b"  ops: write failed\0"); ok = false; break; }
+    }
+    let same = |p: *mut u8, lo: usize, hi: usize, add: u64| -> bool {
+        (lo..hi).all(|i| core::ptr::read_volatile(p.add(i * PAGE) as *const u64) == i as u64 + 1 + add)
+    };
+    let (a, b, c) = (n / 4, n / 2, n - n / 4); // [a, b) is cut out, [c, n) is moved
+    let free0 = free_ram();
+    for _ in 0..rounds {
+        if !ok { break; }
+        let p = mmap(core::ptr::null_mut(), size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
+        if p as isize == -1 { say(b"  ops: map failed\0"); ok = false; break; }
+        if !same(p, 0, n, 0) { say(b"  ops: wrong data\0"); ok = false; }
+        if mprotect_raw(p.add(a * PAGE), (b - a) * PAGE, PROT_READ) != 0 || !same(p, 0, n, 0)
+            || mprotect_raw(p.add(a * PAGE), (b - a) * PAGE, PROT_READ | PROT_WRITE) != 0 { say(b"  ops: mprotect\0"); ok = false; }
+        let pid = fork();
+        if pid == 0 {
+            for i in 0..n { *(p.add(i * PAGE) as *mut u64) += 1000; }
+            munmap(p as _, a * PAGE);
+            exit(if same(p, a, n, 1000) { 0 } else { 1 });
+        }
+        let mut st: i32 = -1;
+        wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+        if pid < 0 || st != 0 { say(b"  ops: child failed\0"); ok = false; }
+        if !same(p, 0, n, 0) { say(b"  ops: child stores in the parent\0"); ok = false; }
+        munmap(p.add(a * PAGE) as _, (b - a) * PAGE);
+        let t = syscall5(nr::MREMAP, p as usize + c * PAGE, (n - c) * PAGE, (n - c + 16) * PAGE, MREMAP_MAYMOVE, 0);
+        if t <= 0 { say(b"  ops: mremap failed\0"); ok = false; munmap(p as _, size); break; }
+        let q = t as usize as *mut u8;
+        if !same(p, 0, a, 0) || !same(p, b, c, 0) { say(b"  ops: wrong data after munmap\0"); ok = false; }
+        for i in c..n {
+            if core::ptr::read_volatile(q.add((i - c) * PAGE) as *const u64) != i as u64 + 1 { say(b"  ops: wrong data after mremap\0"); ok = false; break; }
+        }
+        munmap(q as _, (n - c + 16) * PAGE);
+        munmap(p as _, c * PAGE);
+    }
+    if ok && free_ram() + size / 2 < free0 { say(b"  ops: memory lost\0"); ok = false; }
+    close(fd);
+    unlink(path.as_ptr());
+    ok
+}
+
+/// [`private_map_ops`] with contiguous memory at hand (the fragmented case is part of `private_tmpfs_fragmented`).
+unsafe fn test_private_tmpfs_ops() -> bool {
+    report(b"private_tmpfs_ops\0", private_map_ops(8, 12))
 }
 
 /// mmap(PROT_READ, MAP_PRIVATE) of a large file, the way git maps a packfile:
