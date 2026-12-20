@@ -24,6 +24,7 @@ Options:
                              mcfgseg  host:mcfgsegtest.py alone (x86_64 pxb-pcie expander: MCFG records logged, rng on bus 0x41 enumerated)
                              usbisoch host:usbisochtest.py alone (xHCI isoch OUT: 2 s 1 kHz sine to usb-audio, WAV checked)
                              blkbatch host:blkbatchtest.py alone (ktest=blkbatch: merged + batched writes on a scratch NVMe, verified)
+                             blkfua   host:blkfuatest.py (ktest=blkfua x2: raw_write_flags FUA/PREFLUSH order, crash cut, fault injection, owned write fence token; scratch NVMe and virtio-blk)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
@@ -854,6 +855,7 @@ SUITES = {
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
     "nvmeq": ["host:nvmeqtest.py"],
+    "blkfua": ["host:blkfuatest.py --dev nvme", "host:blkfuatest.py --dev virtio"],  # lane xfsw2: raw_write_flags + owned fence
     "blkbatch": ["host:blkbatchtest.py"],  # lane blkbatch: ktest=blkbatch (merged/batched writes on a scratch NVMe)
     "blkzc": ["host:blkzctest.py"],
     "pinmem": ["host:pinmemtest.py"],  # lane blkzc: ktest=kvmmem (pin_user_page/unpin, eager VMA pins survive unmap)
