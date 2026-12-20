@@ -295,6 +295,8 @@ impl OvlFs {
         if let Err(x) = r { self.rm_rf(self.workd, &t); self.ne(self.workd, &t); self.ne(pup, name); return Err(x); }
         self.ne(self.workd, &t); self.ne(pup, name); self.nt(pup); self.nt(e.ino);
         self.invalidate(dir.0, name);
+        // A recycled upper inode number: the node of its previous owner (its merge stack, its parent) must not be reused.
+        self.st.lock().nodes.remove(&self.tag(0, e.ino));
         self.lookup_nolock(dir, name, cx)
     }
 
@@ -323,6 +325,7 @@ impl OvlFs {
                 if lower {
                     if let Err(x) = self.place_whiteout(pup, name) {
                         let _ = fs.rename(self.workd, &t, pup, name, RenameFlags(0), &self.cx);
+                        self.ne(self.workd, &t); self.ne(pup, name); self.nt(pup); // a lookup meanwhile saw no `name`
                         return Err(x);
                     }
                 }
@@ -357,6 +360,7 @@ impl OvlFs {
         fs.link(up, self.workd, &t, &self.cx)?;
         if let Err(x) = fs.rename(self.workd, &t, pup, name, RenameFlags(0), &self.cx) {
             let _ = fs.unlink(self.workd, &t, false, &self.cx);
+            self.ne(self.workd, &t); self.nt(up);
             return Err(x);
         }
         {
@@ -404,18 +408,19 @@ impl OvlFs {
         let fs = self.ufs();
         if let Ok(d) = fs.lookup(dpup, nn, &self.cx) {
             if self.is_wh(0, self.dir_xwh(0, dpup), &d) {
-                if isdir { fs.unlink(dpup, nn, false, &self.cx)?; }
+                if isdir { fs.unlink(dpup, nn, false, &self.cx)?; self.ne(dpup, nn); self.nt(dpup); }
             } else if d.attr.is_dir() {
                 let t = self.tmpname();
                 fs.rename(dpup, nn, self.workd, &t, RenameFlags(0), &self.cx)?;
+                self.ne(dpup, nn); self.nt(dpup);
                 self.rm_rf(self.workd, &t);
             }
         }
         if let Some(r) = &redirect { fs.xattr_set(up, self.opaque_ns(), b"overlay.redirect", r, 0)?; }
         else if isdir && dst_lower { fs.xattr_set(up, self.opaque_ns(), b"overlay.opaque", b"y", 0)?; }
         fs.rename(spup, on, dpup, nn, RenameFlags(0), &self.cx)?;
-        if src_lower { self.place_whiteout(spup, on)?; }
         self.ne(spup, on); self.ne(dpup, nn); self.nt(spup); self.nt(dpup); self.nt(up);
+        if src_lower { self.place_whiteout(spup, on)?; }
         *sn.parent.lock() = (nd.0, nn.to_vec());
         self.invalidate(od.0, on);
         self.invalidate(nd.0, nn);

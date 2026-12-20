@@ -187,3 +187,27 @@ fn namespace_changes_are_notified() {
     let _o = mount();
     assert!(up.lookup(wk, b"#dead", &cx()).is_err() && has(wk, Some("#dead")));
 }
+
+/// A directory made on a recycled upper inode number does not inherit the merge stack of the number's previous owner.
+#[test]
+fn recycled_upper_ino_is_a_new_node() {
+    let (up, lo, o) = setup();
+    let d = lk(&o, o.root(), "d").unwrap().ino;
+    o.create(d, b"y", NewNode::Reg, 0o644, &cx()).unwrap(); // `d` is copied up
+    drop(o);
+    let w = up.lookup(up.root(), b"w", &cx()).unwrap().ino;
+    let o = OvlFs::new_rw(vec![layer(&up), layer(&lo)], false, cx(), Layer::new(up.clone(), w)).unwrap_or_else(|e| panic!("new_rw {:?}", e));
+    let d = lk(&o, o.root(), "d").unwrap().ino;
+    let ud = up.lookup(up.root(), b"d", &cx()).unwrap().ino;
+    assert_eq!(ls(&o, d), [".", "..", "x", "y"]);
+    o.unlink(d, b"x", false, &cx()).unwrap();
+    o.unlink(d, b"y", false, &cx()).unwrap();
+    o.unlink(o.root(), b"d", true, &cx()).unwrap();
+    assert!(up.getattr(ud).is_err());
+    let next = up.set_next_ino(ud.0);
+    let e = o.create(o.root(), b"e", NewNode::Dir, 0o755, &cx()).unwrap().ino;
+    up.set_next_ino(next);
+    assert_eq!(up.lookup(up.root(), b"e", &cx()).unwrap().ino, ud);
+    assert_eq!(ls(&o, e), [".", ".."]);
+    assert_eq!(lk(&o, e, "x").err(), Some(ENOENT));
+}
