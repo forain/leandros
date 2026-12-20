@@ -285,7 +285,12 @@ impl<'a, D: BlockDev> Log<'a, D> {
         let mut found = None;
         let max_back = (n - 1).min(1100);
         let mut b = approx % n;
+        let mut passed_start = false;
         for _ in 0..max_back {
+            if b == 0 {
+                // the newest lap reaches up to `approx` and holds no complete record (with approx == n it is the whole log)
+                passed_start = approx < n;
+            }
             b = if b == 0 { n - 1 } else { b - 1 };
             let mut h = [0u8; BB];
             self.read_bb(b, 1, &mut h)?;
@@ -298,7 +303,10 @@ impl<'a, D: BlockDev> Log<'a, D> {
                 // before whose tail wraps into it) at the position its own LSN names can be the
                 // last record; a complete record of an older lap is stale data, not the head.
                 let own = Pos { cycle: r.hdr.cycle, blk: r.blk }.lsn() == r.hdr.lsn;
-                let lap = r.hdr.cycle == newest || (r.hdr.cycle.wrapping_add(1) == newest && r.blk + r.total_bb > n);
+                // When the walk passed block 0 without one, the newest lap is only the torn rest of a record that
+                // began before the end of the log: the last record is the nearest one of the lap before, wherever
+                // it ends.
+                let lap = r.hdr.cycle == newest || (r.hdr.cycle.wrapping_add(1) == newest && (passed_start || r.blk + r.total_bb > n));
                 if own && lap {
                     found = Some(r);
                     break;
@@ -362,8 +370,10 @@ impl<'a, D: BlockDev> Log<'a, D> {
                     }
                     if let Ok(r) = self.read_record(b) {
                         let end = r.blk + r.total_bb;
+                        // a record of the lap before may end short of the end of the log: the lost record can be the
+                        // one that crossed it
                         let fits = (r.blk < cur.blk && end <= cur.blk && r.hdr.cycle == cur.hdr.cycle)
-                            || (r.blk > cur.blk && end >= n && end - n <= cur.blk && r.hdr.cycle + 1 == cur.hdr.cycle);
+                            || (r.blk > cur.blk && end.saturating_sub(n) <= cur.blk && r.hdr.cycle.wrapping_add(1) == cur.hdr.cycle);
                         if fits {
                             last = r;
                             moved = true;

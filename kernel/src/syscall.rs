@@ -11003,13 +11003,19 @@ fn do_mount(
         if vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
         let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
         let mounts = vfs::list_mounts();
+        let data = || -> Result<alloc::string::String, isize> {
+            let data = if data_m.is_null() { Vec::new() } else { data_m.copy(1024)? };
+            let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
+            core::str::from_utf8(&data[..end]).map(alloc::string::String::from).map_err(|_| -22isize)
+        };
         // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance.
         if !mounts.iter().any(|e| e.in_use && e.prefix == t) {
             let inst = vfs::alias::f2fs_source_at(target_path.ns_bytes())
                 .and_then(|src| mounts.iter().find(|e| e.in_use && e.prefix.as_bytes() == &src[..]).copied());
             if let Some(e) = inst {
-                vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags));
-                return if f2fs_server::remount_by_port(e.port, flags & MS_RDONLY != 0) { 0 } else { -22 };
+                let r = remount_f2fs(e.prefix, e.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
+                if r == 0 { vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags)); }
+                return r;
             }
         }
         let entry = match mounts.iter().find(|e| e.in_use && e.prefix == t) {
@@ -11027,11 +11033,6 @@ fn do_mount(
         vfs::set_mount_nosuid(entry.prefix, flags & MS_NOSUID != 0);
         let ty = match crate::fstype::get(entry.fstype) { Some(t) => t, None => return 0 };
         let Some(remount) = ty.def().remount else { return 0 }; // proc and the like: nothing to commit
-        let data = || -> Result<alloc::string::String, isize> {
-            let data = if data_m.is_null() { Vec::new() } else { data_m.copy(1024)? };
-            let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
-            core::str::from_utf8(&data[..end]).map(alloc::string::String::from).map_err(|_| -22isize)
-        };
         return remount(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
     }
     const MS_BIND: usize = 4096;
@@ -12596,8 +12597,24 @@ pub(crate) fn reconf_tmpfs(prefix: &str, data: &dyn Fn() -> Result<alloc::string
     Some(memfs_server::reconfigure(prefix, &ds))
 }
 
-pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
-    Some(if f2fs_server::remount_by_port(port, ro) { 0 } else { -22 })
+pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<usize>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
+    // `f2fs_owner=check|repair` (lane f2fsowner): scan the volume's NAT owners, on the read-write side of the switch
+    // (a repair of a read-only mount is EROFS). Host CAP_SYS_ADMIN, whichever remount path led here.
+    let mut owner = None;
+    if let Ok(ds) = data() {
+        for o in ds.split(',') {
+            match o.strip_prefix("f2fs_owner=") {
+                Some("check") => owner = Some(false),
+                Some("repair") => owner = Some(true),
+                Some(_) => return Some(-22),
+                None => {}
+            }
+        }
+    }
+    if owner.is_some() && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return Some(-1); }
+    let scan = || owner.map_or(0, |repair| f2fs_server::owner_scan_by_port(port, repair) as isize);
+    let switch = || f2fs_server::remount_by_port(port, ro) as isize;
+    Some(if ro { match scan() { 0 => switch(), e => e } } else { match switch() { 0 => scan(), e => e } })
 }
 
 /// pivot_root(2) inside a mount namespace: re-root that namespace's tree
@@ -20627,13 +20644,19 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) ->
     let out_console = (matches!(out_fd, 1 | 2) && !vfs::fd_redirected(pid, out_fd))
         || vfs::fd_is_console_stdio(pid, out_fd);
 
-    // If offset_ptr is given, seek in_fd to the caller-supplied offset.
+    // With an offset pointer the source is read positionally and in_fd's own
+    // position (and any thread sharing the descriptor) is left alone; the new
+    // offset is written back whatever the outcome, as sendfile(2) does.
+    let mut pos: u64 = 0;
     if offset_ptr != 0 {
         if !validate_user_buf(offset_ptr, 8) { return -14; }
-        let off = match sched::uaccess::read_user::<u64>(offset_ptr) { Some(v) => v as usize, None => return -14 };
-        let smsg = make_vfs_msg(vfs::VFS_LSEEK, &[in_fd as u64, off as u64, 0 /* SEEK_SET */]);
-        let pos = vfs_reply_val(&vfs::handle(&smsg, pid));
-        if pos < 0 { return pos; }
+        let off = match sched::uaccess::read_user::<i64>(offset_ptr) { Some(v) => v, None => return -14 };
+        if off < 0 { return -22; }
+        pos = off as u64;
+    }
+    if out_console {
+        let jc = tty_server::console_write_check();
+        if jc != 0 { return jc; }
     }
 
     // Transfer in up to 4 KiB chunks via a stack buffer (embedded in kernel stack).
@@ -20641,15 +20664,20 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) ->
     let mut buf = [0u8; CHUNK];
     let buf_ptr = buf.as_mut_ptr() as usize;
     let mut transferred: usize = 0;
+    let mut err: isize = 0;
 
     while transferred < count {
         let want = (count - transferred).min(CHUNK);
-        let rmsg = make_vfs_msg(vfs::VFS_READ, &[in_fd as u64, buf_ptr as u64, want as u64]);
-        let n = vfs_reply_val(&vfs::handle(&rmsg, pid));
+        let n = if offset_ptr != 0 {
+            pread_at(pid, in_fd, buf_ptr, want, (pos + transferred as u64) as usize)
+        } else {
+            let rmsg = make_vfs_msg(vfs::VFS_READ, &[in_fd as u64, buf_ptr as u64, want as u64]);
+            vfs_reply_val(&vfs::handle(&rmsg, pid))
+        };
         // A read error must not masquerade as a clean end-of-input. Only a
         // genuine 0 (EOF) ends the transfer; a negative errno is reported when
         // nothing has been moved yet, matching sendfile(2).
-        if n < 0 { if transferred == 0 { return n as isize; } else { break; } }
+        if n < 0 { if transferred == 0 { err = n as isize; } break; }
         if n == 0 { break; }
         let w = if out_console {
             // Per chunk, not per transfer: the source (a pipe, a socket) may
@@ -20664,22 +20692,21 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) ->
             vfs_reply_val(&vfs::handle(&wmsg, pid))
         };
         // What was read but not written goes back: a retry (EAGAIN, or the
-        // restart after ERESTARTSYS) must not skip it.
-        if w < n {
+        // restart after ERESTARTSYS) must not skip it. (Positional reads
+        // moved nothing.)
+        if w < n && offset_ptr == 0 {
             let back = w.max(0) - n;
             let m = make_vfs_msg(vfs::VFS_LSEEK, &[in_fd as u64, back as u64, 1 /* SEEK_CUR */]);
             let _ = vfs::handle(&m, pid);
         }
-        if w <= 0 { if transferred == 0 && w < 0 { return w as isize; } else { break; } }
+        if w <= 0 { if transferred == 0 && w < 0 { err = w as isize; } break; }
         transferred += w as usize;
     }
 
-    // Update *offset_ptr to reflect how many bytes were consumed.
-    if offset_ptr != 0 && transferred > 0 {
-        let off = match sched::uaccess::read_user::<u64>(offset_ptr) { Some(v) => v, None => return -14 };
-        unsafe { let _ = sched::uaccess::write_user::<u64>(offset_ptr, off + transferred as u64); }
+    if offset_ptr != 0 {
+        unsafe { let _ = sched::uaccess::write_user::<u64>(offset_ptr, pos + transferred as u64); }
     }
-
+    if err != 0 { return err; }
     transferred as isize
 }
 

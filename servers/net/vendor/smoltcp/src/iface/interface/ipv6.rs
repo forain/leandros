@@ -114,7 +114,7 @@ impl InterfaceInner {
             if !fr.more_frags {
                 check!(f.set_total_size(off + data.len()));
             }
-            if let Err(e) = f.add(data, off) {
+            if let Err(e) = f.add_limited(data, off, crate::iface::fragmentation::MAX_IPV6_REASSEMBLED) {
                 net_debug!("fragmentation error: {:?}", e);
                 f.reset();
                 return None;

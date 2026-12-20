@@ -30,6 +30,11 @@ impl fmt::Display for AssemblerError {
 #[cfg(feature = "std")]
 impl std::error::Error for AssemblerError {}
 
+/// Largest reassembled IPv4 payload (65535 minus the 20-byte header).
+pub(crate) const MAX_IPV4_REASSEMBLED: usize = 65535 - 20;
+/// Largest reassembled IPv6 payload (the 16-bit payload length).
+pub(crate) const MAX_IPV6_REASSEMBLED: usize = 65535;
+
 /// Packet assembler is full
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -139,15 +144,21 @@ impl<K> PacketAssembler<K> {
     /// - Returns [`Error::PacketAssemblerBufferTooSmall`] when trying to add data into the buffer at a non-existing
     /// place.
     pub(crate) fn add(&mut self, data: &[u8], offset: usize) -> Result<(), AssemblerError> {
-        // LEANDROS: no IPv4 datagram is longer than 65535 bytes (header
-        // included): a fragment that would end past it ("ping of death") is
-        // refused instead of growing the buffer.
+        self.add_limited(data, offset, MAX_IPV4_REASSEMBLED)
+    }
+
+    /// [`Self::add`] with the family's reassembled-payload limit: 65515 for
+    /// IPv4 (65535 minus the 20-byte header), 65535 for IPv6 (the payload
+    /// length field itself).
+    pub(crate) fn add_limited(&mut self, data: &[u8], offset: usize, max_payload: usize) -> Result<(), AssemblerError> {
+        // LEANDROS: a fragment that would end past the family's limit ("ping
+        // of death") is refused instead of growing the buffer.
         #[cfg(feature = "alloc")]
-        if offset + data.len() > 65535 - 20 {
+        if offset + data.len() > max_payload {
             return Err(AssemblerError);
         }
         #[cfg(not(feature = "alloc"))]
-        if self.buffer.len() < offset + data.len() {
+        if self.buffer.len() < offset + data.len() || offset + data.len() > max_payload {
             return Err(AssemblerError);
         }
 

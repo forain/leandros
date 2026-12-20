@@ -31,6 +31,8 @@ pub const ST_FULL: u8 = 4;
 /// One battery as Linux's `drivers/acpi/battery.c` reports it.
 #[derive(Clone, Default, Debug)]
 pub struct BatteryInfo {
+    /// Every EC access behind this reading worked and `_BST` gave a charge. False: do not act on it.
+    pub valid: bool,
     /// `_STA` bit 4.
     pub present: bool,
     /// ST_* above.
@@ -127,6 +129,9 @@ pub fn tts(state: u8) { power::tts(state) }
 pub fn sx_typ(name: &str) -> Option<(u8, u8)> { power::sx_typ(name) }
 /// Stop/resume kacpid's EC-query and GPE evaluation.
 pub fn pause_poll(on: bool) { power::pause_poll(on) }
+/// Whether a sleep transition holds the AML evaluation off.
+pub fn poll_paused() -> bool { power::poll_paused() }
+pub fn resumes() -> u64 { power::resumes() }
 /// Diagnostic: evaluate `_PTS(3)` (and `_WAK(3)` when `with_wak`) without ever entering a sleep state.
 pub fn s3_dryrun(with_wak: bool) { power::s3_dryrun(with_wak) }
 

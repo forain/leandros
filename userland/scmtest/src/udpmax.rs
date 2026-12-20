@@ -100,7 +100,12 @@ pub unsafe fn run() -> i32 {
             let e = send_one(s, to, *lim, mode, seg);
             if e != 0 { bad += 1; printf(b"udp_maxdgram: %s %s %d: errno %d\n\0".as_ptr(), nm.as_ptr() as u64, modes[md as usize].as_ptr() as u64, *lim as u64, e as u64); }
             let got = drain(r);
-            // Delivery is reported, not judged: only v6 reaches the ::1 socket.
+            // Only v6 reaches the ::1 socket (judged above); v4-mapped delivery is reported only.
+            // A maximum-size ::1 datagram must arrive whole (Linux reassembles a 65535-byte IPv6 payload).
+            if md < 2 && nm[0] == b'v' && nm[1] == b'6' && nm[2] == 0 && got != *lim as isize {
+                bad += 1;
+                printf(b"udp_maxdgram: v6 %s %d: received %d, want the whole datagram\n\0".as_ptr(), modes[md as usize].as_ptr() as u64, *lim as u64, got as u64, 0);
+            }
             if md < 2 { printf(b"udp_maxdgram: %s %s %d: received %d\n\0".as_ptr(), nm.as_ptr() as u64, modes[md as usize].as_ptr() as u64, *lim as u64, got as u64); }
             let e = send_one(s, to, *lim + 1, mode, seg);
             if e != EMSGSIZE { bad += 1; printf(b"udp_maxdgram: %s %s %d: got %d want EMSGSIZE\n\0".as_ptr(), nm.as_ptr() as u64, modes[md as usize].as_ptr() as u64, (*lim + 1) as u64, e as u64); }
