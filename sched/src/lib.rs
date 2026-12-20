@@ -2855,7 +2855,8 @@ pub fn freeze_group(tgid: Pid) {
                     t.stop_pending = true;
                     slot::mark_sb_slow(t.slot);
                     t.sig_kick();
-                    matches!(t.state, TaskState::Ready | TaskState::Blocked)
+                    // A sleeping-lock holder parks at its switch-back once it has let go.
+                    ksync::klocks_held(t.pid) == 0 && matches!(t.state, TaskState::Ready | TaskState::Blocked)
                 }
                 None => false,
             };
@@ -3406,9 +3407,10 @@ pub fn cwd_arc_of(pid: Pid) -> Option<alloc::sync::Arc<[u8]>> {
 }
 
 /// True when any task's cwd is `prefix` or below it (umount busy check).
+/// An exited task waiting to be reaped holds no cwd or root (Linux drops its `fs_struct` in `do_exit`).
 pub fn any_cwd_under(prefix: &[u8]) -> bool {
     let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| match &t.cwd {
+    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && match &t.cwd {
         Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
         None => false,
     });
@@ -3418,7 +3420,7 @@ pub fn any_cwd_under(prefix: &[u8]) -> bool {
 /// Like [`any_cwd_under`], restricted to tasks in mount namespace `mntns` (cwd strings of other namespaces are not comparable).
 pub fn any_cwd_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
     let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.mntns.id() == mntns && match &t.cwd {
+    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.cwd {
         Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
         None => false,
     });
@@ -3429,7 +3431,7 @@ pub fn any_cwd_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
 /// whose root lies inside the mount keeps it alive like a cwd does).
 pub fn any_root_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
     let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.mntns.id() == mntns && match &t.root {
+    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.root {
         Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
         None => false,
     });
@@ -4405,6 +4407,8 @@ pub mod poll_class {
     pub const UNIX_DGS: u32 = 30;
     /// A synthetic-fs attribute (sysfs), indexed by its inode number: `Synth::notify` (sysfs_notify) wakes it.
     pub const SYSFS: u32 = 32;
+    /// A module-served character device with keyed polls (`kapi_chrdev_wake`), indexed by the VFS open id.
+    pub const CHRDEV: u32 = 33;
 }
 
 /// Bumped by every producer whose object's poll tag itself changes (a

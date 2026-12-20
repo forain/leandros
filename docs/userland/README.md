@@ -47,8 +47,7 @@ accounts, `/etc` files, icon themes and desktop entries are seeded.
   libudev shims ([ports/input-stack/shims](../../ports/input-stack/shims/)), small programs
   compiled inside Alpine containers against C libraries (`gpuprobe`, the `__stack_chk_guard`
   shim, the PipeWire sink and ScreenCast probe, a Firefox icon tracer), the DOOM platform
-  layer, the NVIDIA OpenRM glue, and four tests — `userland/privtest/privtest.c`,
-  `userland/nettest/nettest.c` and `userland/syscalltest/syscalltest.c`, each built for both
+  layer, the NVIDIA OpenRM glue, and three tests — `userland/nettest/nettest.c` and `userland/syscalltest/syscalltest.c`, each built for both
   the guest and a Linux host so the two outputs can be diffed with Linux as the oracle, and
   `userland/libc/src/test_mmap.c`.
 - **Static where it is cheap, dynamic where `dlopen` requires it.** Small in-tree programs and

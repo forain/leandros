@@ -9,6 +9,8 @@ mod init;
 #[cfg(feature = "drv-i2c-chardev")]
 mod i2c_dev;
 mod kmod;
+#[cfg(feature = "drv-usb-devio")]
+mod usbfs_builtin;
 mod kvm_slot;
 #[cfg(all(target_arch = "aarch64", any(feature = "drv-kvm", feature = "mod-kvm")))]
 mod kvm_gicdt;
@@ -35,6 +37,7 @@ mod direct_hhdm;
 mod netwatch;
 mod tryboot;
 mod fstype;
+mod fsdetach;
 mod syscall;
 mod vdso;
 mod bpf;
@@ -1748,6 +1751,8 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     early_dtb_reserve();
     // A kexec'ing LeandrOS left its final log for us (kexec/prevlog.rs).
     kexec::prevlog::reserve_early(unsafe { &*core::ptr::addr_of!(BOOT_INFO) });
+    #[cfg(target_arch = "aarch64")]
+    kexec::reserve_low_fdt(unsafe { &*core::ptr::addr_of!(BOOT_INFO) });
 
     BOOT_INFO_PTR.store(&raw mut BOOT_INFO as usize, Ordering::SeqCst);
 
@@ -2467,10 +2472,13 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         serial_print_str(":");
         print_number(loc.line());
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let mut bt = [0u64; 24];
+        #[cfg(target_arch = "x86_64")]
         let n = arch_x86_64::idt::panic_backtrace(&mut bt);
+        #[cfg(target_arch = "aarch64")]
+        let n = arch_aarch64::exception::panic_backtrace(&mut bt);
         serial_print_str("\nbt:");
         for &a in &bt[..n] {
             serial_print_str(" ");

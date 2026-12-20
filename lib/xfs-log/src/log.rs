@@ -599,7 +599,7 @@ impl TransAsm {
                 continue;
             }
             if op.flags & OP_COMMIT != 0 {
-                let b = self.open.remove(&op.tid).unwrap();
+                let Some(b) = self.open.remove(&op.tid) else { continue };
                 self.held -= b.bytes;
                 out(finish(op.tid, b, lsn)?)?;
                 continue;
@@ -607,7 +607,7 @@ impl TransAsm {
             // Regions may be continued into the next record (CONTINUE / WAS_CONT).
             let add = op.data.len() + REGION_COST;
             self.charge(add)?;
-            let b = self.open.get_mut(&op.tid).unwrap();
+            let Some(b) = self.open.get_mut(&op.tid) else { continue };
             b.bytes += add;
             let mut piece = b.cont.take().unwrap_or_default();
             piece.try_reserve(op.data.len()).map_err(|_| LogError::NoMemory)?;

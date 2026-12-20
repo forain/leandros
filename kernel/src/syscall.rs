@@ -483,7 +483,7 @@ fn mmap_file_ref(cap: usize, inc: bool) {
                 if hold != 0 { MAP_HOLD_DROP.lock().push((port, hold - 1)); }
                 file_name_forget(cap);
                 mm::pagecache::key_put(key);
-                crate::fstype::kick_reap(); // the last mapping of a lazily unmounted mount may have gone; teardown sleeps, so it is deferred
+                crate::fsdetach::kick_reap(); // the last mapping of a lazily unmounted mount may have gone; teardown sleeps, so it is deferred
                 return;
             }
         }
@@ -8406,15 +8406,110 @@ fn console_emit_chunk(bounce: &mut [u8; CONSOLE_BOUNCE], len: usize, last: bool)
     held
 }
 
+/// Linux `atomic_write_lock`, one per tty: one writer at a time for a whole
+/// write(2)/writev(2), so a write longer than one bounce chunk cannot be
+/// interleaved with another writer's on the same tty. Index 0 is the console
+/// (fd 1/2, /dev/console, /dev/tty), 1..=VT_COUNT the virtual consoles, so a
+/// writer stuck on one tty (a demand-paging fault in its source buffer) never
+/// holds up another. A SLEEPING lock (a flag plus a keyed park, never a
+/// spinlock: the holder touches user memory and may fault). The holder never
+/// waits on the console itself (`console_write_user` only spins on the short
+/// `CONSOLE_OUT_LOCK` and the UART, with no ^S / inactive-VT stall), and
+/// kernel printk/panic output takes none of these, so they never wait on a
+/// user writer. Released by `Drop` on every return path. A group kill reaps an
+/// off-CPU sibling in place and throws its kernel stack away (no `Drop`), so a
+/// holder or waiter counts itself with `ksync::must_finish_begin`: the kill
+/// (and a group stop) then waits for it to leave. It leaves soon because the
+/// chunk loops and the wait give up on `tty_interrupted`.
+const CONSOLE_TTYS: usize = tty_server::vt::VT_COUNT + 1;
+static CONSOLE_WRITE_LOCK: [core::sync::atomic::AtomicBool; CONSOLE_TTYS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; CONSOLE_TTYS];
+/// Writers parked or about to park per tty. While any is waiting a newcomer
+/// queues behind it instead of barging past the lock, so a steady writer
+/// cannot starve the others.
+static CONSOLE_WRITE_WAITERS: [core::sync::atomic::AtomicU32; CONSOLE_TTYS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; CONSOLE_TTYS];
+
+fn console_wlock_key(tty: usize) -> u64 { sched::poll_key(sched::poll_class::CONSOLE, 1 + tty as u32) }
+
+/// Linux `signal_pending()`: a deliverable signal, a group stop, or a sibling
+/// ending the process. The last two post nothing to this thread, so plain
+/// `interrupted()` misses them.
+fn tty_interrupted() -> bool { interrupted() || sched::signal::stop_or_exit_pending() }
+
+struct ConsoleWriteGuard(usize);
+impl Drop for ConsoleWriteGuard {
+    fn drop(&mut self) {
+        CONSOLE_WRITE_LOCK[self.0].store(false, core::sync::atomic::Ordering::Release);
+        // Store -> load order against a waiter's add -> try: both sides fence.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if CONSOLE_WRITE_WAITERS[self.0].load(core::sync::atomic::Ordering::Acquire) != 0 {
+            sched::wake_poll_key(console_wlock_key(self.0));
+        }
+        sched::ksync::must_finish_end();
+    }
+}
+
+/// Take the write lock of the tty behind `fd` (already known to be console
+/// output). `Err(errno)`: EAGAIN for an O_NONBLOCK writer that would have to
+/// wait, ERESTARTSYS when interrupted while waiting (nothing written yet, so
+/// the syscall restarts or fails with EINTR).
+fn console_write_lock(pid: u32, fd: usize) -> Result<ConsoleWriteGuard, isize> {
+    use core::sync::atomic::Ordering;
+    // An implicit fd 1/2, a DevStdio proxy and /dev/tty0 are all index 0.
+    let tty = match vfs::fd_vt_number(pid, fd) { Some(v) if v < CONSOLE_TTYS => v, _ => 0 };
+    let lock = &CONSOLE_WRITE_LOCK[tty];
+    let waiters = &CONSOLE_WRITE_WAITERS[tty];
+    let try_take = || lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok();
+    // Before the lock is taken: there is no instant at which it is held by a
+    // task that may be reaped in place. The guard's drop ends it.
+    sched::ksync::must_finish_begin();
+    if waiters.load(Ordering::Acquire) == 0 && try_take() { return Ok(ConsoleWriteGuard(tty)); }
+    if stdio_nonblocking(pid) || vfs::fd_nonblock(pid, fd) {
+        // Free but with waiters: take it anyway rather than fail spuriously.
+        if try_take() { return Ok(ConsoleWriteGuard(tty)); }
+        sched::ksync::must_finish_end();
+        return Err(-11);
+    }
+    waiters.fetch_add(1, Ordering::AcqRel);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let r = loop {
+        if try_take() { break Ok(ConsoleWriteGuard(tty)); }
+        if tty_interrupted() { break Err(ERESTARTSYS); }
+        // Keyed park with a short backstop deadline (which also bounds how
+        // late a group stop or exit, neither of which wakes us, is seen).
+        // Prepare, then re-test the lock: a release between the failed try and
+        // the park wakes a prepared task, and the re-test covers one before it.
+        sched::block_on_poll_prepare_tag(monotonic_ns() + 10_000_000,
+            &sched::PollTag::keyed(&[console_wlock_key(tty)], 0));
+        if !lock.load(Ordering::Acquire) || interrupted() {
+            sched::block_on_poll_cancel();
+        } else {
+            sched::block_on_poll_commit();
+        }
+    };
+    waiters.fetch_sub(1, Ordering::AcqRel);
+    if r.is_err() {
+        // A failed waiter may have been the last one a release was waiting to
+        // wake: pass the wake on so the rest recheck.
+        if !lock.load(Ordering::Acquire) { sched::wake_poll_key(console_wlock_key(tty)); }
+        sched::ksync::must_finish_end();
+    }
+    r
+}
+
 /// write(2) to the console: copy the user buffer through a fixed bounce
 /// buffer, one chunk at a time. A fault after some bytes returns the short
 /// count (EFAULT only when nothing was written).
 #[inline(never)]
-fn console_write_from_user(buf_ptr: usize, count: usize) -> isize {
+fn console_write_from_user(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> isize {
+    let _wl = match console_write_lock(pid, fd) { Ok(g) => g, Err(e) => return e };
     let mut bounce = [0u8; CONSOLE_BOUNCE];
     let mut held = 0usize;
     let mut done = 0usize;
     while done < count {
+        // A signal ends a long write with the partial count (Linux do_tty_write).
+        if done > 0 && tty_interrupted() { break; }
         let n = (count - done).min(CONSOLE_BOUNCE - held);
         let ok = with_current_address_space(|as_| {
             as_.read_user_buf(buf_ptr + done, &mut bounce[held..held + n])
@@ -8434,7 +8529,8 @@ fn console_write_from_user(buf_ptr: usize, count: usize) -> isize {
 /// writev(2) to the console, gathered through a fixed bounce buffer (kept
 /// out of `sys_writev`'s frame, which every writev pays for).
 #[inline(never)]
-fn console_writev_from_user(iov_ptr: usize, iovcnt: usize) -> isize {
+fn console_writev_from_user(pid: u32, fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
+    let _wl = match console_write_lock(pid, fd) { Ok(g) => g, Err(e) => return e };
     let mut total = 0usize;
     let mut bounce = [0u8; CONSOLE_BOUNCE];
     let mut held = 0usize;
@@ -8462,7 +8558,10 @@ fn console_writev_from_user(iov_ptr: usize, iovcnt: usize) -> isize {
             total += n;
             pos += n;
             held += n;
-            if held == CONSOLE_BOUNCE { held = console_emit_chunk(&mut bounce, held, false); }
+            if held == CONSOLE_BOUNCE {
+                held = console_emit_chunk(&mut bounce, held, false);
+                if tty_interrupted() { break 'iov; }
+            }
         }
     }
     if held > 0 { console_emit_chunk(&mut bounce, held, true); }
@@ -8496,7 +8595,7 @@ fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, append_held: bool) ->
             if jc != 0 { return jc; }
 
             trace_fd_route(fd, "console");
-            console_write_from_user(buf_ptr, count)
+            console_write_from_user(pid, fd, buf_ptr, count)
         }
 
         // write(2) on a socket ≡ send(fd, buf, len, 0). Without this route
@@ -8823,7 +8922,7 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
         // The gather buffer holds at most CONSOLE_BOUNCE bytes: it is flushed
         // each time it fills, so its size never follows the user's lengths.
         // The total is clamped to MAX_RW_COUNT like write(2).
-        return console_writev_from_user(iov_ptr, iovcnt);
+        return console_writev_from_user(pid, fd, iov_ptr, iovcnt);
     }
     // A writev is ONE write operation. Record-oriented targets must see the
     // gathered iovecs as a single record (a tap frame, a datagram, a message):
@@ -11513,14 +11612,44 @@ fn ovl_layer_port_ok(ovl_port: u32, rp: u32) -> bool {
     OVL_MOUNTS.lock().iter().any(|m| m.1 == ovl_port && m.2.contains(&rp))
 }
 
+/// Drop overlay records whose mount is gone without passing through `umount_overlay` (torn down under a covering
+/// umount, a namespace exit, ...): their layer pins would keep the lower filesystems EBUSY forever (umountbusy after
+/// ovltest). The mount list is read per entry, never under the OVL_MOUNTS lock.
+pub(crate) fn ovl_prune_stale() {
+    let ports: Vec<u32> = OVL_MOUNTS.lock().iter().map(|m| m.1).collect();
+    for p in ports {
+        if crate::fstype::serve_port_live(p) { continue; }
+        let mut g = OVL_MOUNTS.lock();
+        if let Some(i) = g.iter().position(|m| m.1 == p) {
+            let (_, _, lp, mid) = g.remove(i);
+            drop(g);
+            for q in lp { fscore::stack::unpin_port(q); }
+            vfs::ovl::unregister(mid);
+        }
+    }
+}
+
 pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
+    ovl_prune_stale();
     let t = target.trim_end_matches('/');
-    let i = OVL_MOUNTS.lock().iter().position(|m| m.0 == t)?;
+    // By port, not by index: another overlay may be mounted or unmounted while this umount sleeps.
+    let port = OVL_MOUNTS.lock().iter().find(|m| m.0 == t).map(|m| m.1)?;
     let r = crate::fstype::umount_serve(target, flags)?;
     if r == 0 {
-        let (_, _, ports, mid) = OVL_MOUNTS.lock().remove(i);
-        for p in ports { fscore::stack::unpin_port(p); }
-        vfs::ovl::unregister(mid);
+        // Lazily detached with open files: the overlay lives on in the detach registry, so its layers stay pinned (and keep
+        // authorizing redirects); the entry gets a private key so the path can be mounted again, and `ovl_prune_stale` drops
+        // it once the server is gone.
+        if crate::fstype::serve_port_live(port) {
+            if let Some(e) = OVL_MOUNTS.lock().iter_mut().find(|m| m.1 == port) {
+                e.0 = alloc::boxed::Box::leak(alloc::format!("\u{0}detached/{}", port).into_boxed_str());
+            }
+            return Some(0);
+        }
+        let e = { let mut g = OVL_MOUNTS.lock(); g.iter().position(|m| m.1 == port).map(|i| g.remove(i)) };
+        if let Some((_, _, ports, mid)) = e { // None: `ovl_prune_stale` of another umount was faster
+            for p in ports { fscore::stack::unpin_port(p); }
+            vfs::ovl::unregister(mid);
+        }
     }
     Some(r)
 }
@@ -11535,8 +11664,13 @@ pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("xfs") { Some(t) => t, None => return -19 };
     // The mount's port belongs to the kernel (pid 0), not to the caller: a port dies with its
     // owner, and the caller is usually a short-lived `mount` process.
-    match crate::fstype::serve_mount(&ty, Some(dev_idx), mount_point, true, true,
-                                     |_port| xfs_server::get_tree(dev_idx, read_only, knobs)) {
+    // `xfs.rw=1` and a volume that passes the read-write gate: the file system owns the write fence (raised before it read
+    // the volume) and the mount is not read-only. Everything else is the read-only mount of before.
+    match crate::fstype::serve_mount_ex(&ty, Some(dev_idx), mount_point, true, true, |_port| {
+        xfs_server::get_tree_ex(dev_idx, read_only, knobs).map(|m| crate::fstype::ServeBuilt {
+            fs: m.fs, ro: Some(m.ro), fence: Some(!m.owns_fence),
+        })
+    }) {
         Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); 0 }
         Err(e) => e as isize,
     }
@@ -11580,6 +11714,7 @@ pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
+    if f2fs_server::dev_detached(dev_idx) { return -16; } // a lazily unmounted volume still holds the device
     // One volume, one instance (Linux get_tree_bdev reuses the superblock): a second mount of a mounted device with the
     // same read-only state shows the same instance at the new mount point; the opposite state is EBUSY. The decision
     // and the attachment are made under the f2fs mount-table lock.
@@ -12347,7 +12482,10 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     // A mount an overlay is stacked on is busy (Linux: the overlay holds a reference to it).
     if umount_flags & 3 == 0 {
         if let Some((port, plen)) = vfs::route_port_of(target_path.bytes()) {
-            if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) { return -16; }
+            if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) { ovl_prune_stale(); }
+            if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) {
+                return -16;
+            }
         }
     }
     // A further mount of an f2fs volume (lane f2fsdblmnt2) is busy, like the volume's first mount, while a task's
@@ -12378,7 +12516,10 @@ pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isiz
     let t = target_str.trim_end_matches('/');
     if !memfs_server::is_mounted(t) { return None; }
     let r = memfs_server::unmount(t, umount_flags & 1 != 0, umount_flags & 2 != 0);
-    if r == 0 { vfs::set_mount_noexec(t, false); vfs::inotify_unmounted(target_str.as_bytes()); }
+    if r == 0 {
+        vfs::set_mount_noexec(t, false); vfs::inotify_unmounted(target_str.as_bytes());
+        if fscore::detach::count() != 0 { crate::fsdetach::start_reaper(); crate::fstype::reap_detached(); } // a detached memfs is reaped by the shared reaper too
+    }
     Some(r)
 }
 
@@ -12422,6 +12563,22 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
             || sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns)
     };
     if plain && busy() { return Some(-16); }
+    // MNT_DETACH with a holder (open file or mapping): the volume leaves the path tree now and stays fully live until
+    // the last holder goes (fscore::detach); only then flush, checkpoint, unfence. "/" is torn down at once as before.
+    if detach && !force && target_str != "/" {
+        drain_map_holds();
+        if (fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port))
+            && crate::fsdetach::detach_f2fs(target_str, port) {
+            vfs::set_mount_noexec(target_str.trim_end_matches('/'), false);
+            vfs::inotify_unmounted(target_str.as_bytes());
+            crate::fstype::reap_detached(); // the last holder may have gone in the meantime
+            return Some(0);
+        }
+        // detach_rekey refuses when an alias joined meanwhile: leave the shared instance, never tear it down.
+        if f2fs_server::has_other_mounts(target_str) {
+            return Some(f2fs_server::leave_shared(target_str).unwrap_or(-16));
+        }
+    }
     let range = fscore::fast::key_range_of_port(port);
     f2fs_server::flush_all(port);
     // A holder that appeared during the (sleeping) flush: still EBUSY, nothing torn down.
@@ -20507,13 +20664,24 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) ->
         if n < 0 { if transferred == 0 { return n as isize; } else { break; } }
         if n == 0 { break; }
         let w = if out_console {
-            console_write_user(&buf[..n as usize]);
-            n
+            // Per chunk, not per transfer: the source (a pipe, a socket) may
+            // block, and must not do so holding the tty's write lock.
+            match if transferred > 0 && tty_interrupted() { Err(ERESTARTSYS) } else { console_write_lock(pid, out_fd) } {
+                Ok(_wl) => { console_write_user(&buf[..n as usize]); n }
+                Err(e) => e,
+            }
         } else {
             let wmsg = make_vfs_msg(vfs::VFS_WRITE,
                 &[out_fd as u64, buf_ptr as u64, n as u64]);
             vfs_reply_val(&vfs::handle(&wmsg, pid))
         };
+        // What was read but not written goes back: a retry (EAGAIN, or the
+        // restart after ERESTARTSYS) must not skip it.
+        if w < n {
+            let back = w.max(0) - n;
+            let m = make_vfs_msg(vfs::VFS_LSEEK, &[in_fd as u64, back as u64, 1 /* SEEK_CUR */]);
+            let _ = vfs::handle(&m, pid);
+        }
         if w <= 0 { if transferred == 0 && w < 0 { return w as isize; } else { break; } }
         transferred += w as usize;
     }
@@ -20548,6 +20716,7 @@ fn splice_write_out(pid: u32, fd: usize, buf: &[u8]) -> isize {
         || (fd < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, fd)) {
         let jc = tty_server::console_write_check();
         if jc != 0 { return jc; }
+        let _wl = match console_write_lock(pid, fd) { Ok(g) => g, Err(e) => return e };
         console_write_user(buf);
         return buf.len() as isize;
     }

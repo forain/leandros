@@ -224,7 +224,7 @@ pub(super) fn sweep_dead_pipes(why: &str) -> Option<String> {
 /// trips once extra pipes are lit and pipe A keeps underrunning.
 pub(super) fn watch_underruns() {
     // Unplug with nobody to turn the pipe off (no DRM master): sweep it here.
-    if !crate::drm_device_interface::any_master() { if let Some(l) = sweep_dead_pipes("unplug, no master") { ilog!("{}", l); } }
+    if !crate::kenv::any_master() { if let Some(l) = sweep_dead_pipes("unplug, no master") { ilog!("{}", l); } }
     let m = super::kms::mmio();
     if m.va == 0 || super::kms::fake() { return; }
     let Some(mut x) = EXT.try_lock() else { return };
