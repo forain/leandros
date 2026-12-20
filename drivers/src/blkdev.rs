@@ -1343,7 +1343,16 @@ static ROOT_FS_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 /// filesystem owns those bytes. `[0, fs)` for a root on a whole disk,
 /// `[partition start, + fs)` on the parent disk of a root partition.
 pub fn busy_range(idx: usize) -> Option<(u64, u64)> {
-    if let Some(r) = fenced_range(idx) { return Some(r); }
+    // Display / summary: the larger of the root range and the fence ranges. The write check is
+    // `busy_hits`, which looks at every one of them.
+    match (fenced_range(idx), root_busy_range(idx)) {
+        (Some(f), Some(r)) => Some(if r.1 > f.1 { r } else { f }),
+        (f, r) => f.or(r),
+    }
+}
+
+/// The mounted root's range on whole disk `idx` (see [`busy_range`]), without the fences.
+fn root_busy_range(idx: usize) -> Option<(u64, u64)> {
     let r = ROOT_IDX.load(Ordering::Acquire);
     let e = get(r)?;
     let base = match e.parent {
@@ -1365,6 +1374,31 @@ pub fn busy_range(idx: usize) -> Option<(u64, u64)> {
         ROOT_FS_BYTES.store(fs, Ordering::Relaxed);
     }
     Some((base, fs))
+}
+
+/// Would a raw write of `len` bytes at absolute byte `off` of whole disk `idx` land in bytes a mounted
+/// filesystem owns? True when it overlaps the mounted root OR any fenced (mounted read-only / owned)
+/// partition: every busy range is checked, not only the largest. No allocation (the root size is
+/// cached after the first call).
+pub fn busy_hits(idx: usize, off: u64, len: usize) -> bool {
+    if len == 0 { return false; }
+    let end = off.saturating_add(len as u64);
+    if let Some((s, l)) = root_busy_range(idx) {
+        if off < s.saturating_add(l) && s < end { return true; }
+    }
+    fence_hits(idx, off, len)
+}
+
+/// Test hook (ktest): pretend entry `idx` is the mounted root with `fs_bytes` of filesystem. Returns the
+/// previous `(root idx, fs bytes)` for [`root_override_restore`].
+#[doc(hidden)]
+pub fn root_override(idx: usize, fs_bytes: u64) -> (usize, u64) {
+    (ROOT_IDX.swap(idx, Ordering::AcqRel), ROOT_FS_BYTES.swap(fs_bytes, Ordering::AcqRel))
+}
+#[doc(hidden)]
+pub fn root_override_restore(old: (usize, u64)) {
+    ROOT_IDX.store(old.0, Ordering::Release);
+    ROOT_FS_BYTES.store(old.1, Ordering::Release);
 }
 
 fn resolve_root_inner(cmdline: Option<&str>, boot: Option<BootDisk>) -> Result<usize, RootErr> {
