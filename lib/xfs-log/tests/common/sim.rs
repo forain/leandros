@@ -237,3 +237,28 @@ pub fn fill_fs(xl: &mut XLog<SimDev>, ino: u64, off0: u64, left: u64) -> u64 {
     xl.trans_commit(tp).expect("punch commit");
     free_blocks(xl)
 }
+
+/// Take the free space of every AG down to `keep` blocks, the floors too.
+#[allow(dead_code)]
+pub fn raw_full(xl: &mut XLog<SimDev>, keep: u32) -> Vec<Extent> {
+    let mut held = Vec::new();
+    for ag in 0..xl.sb.agcount {
+        loop {
+            let free = xl.ag_free(ag).unwrap();
+            if free <= keep {
+                break;
+            }
+            let mut tp = xl.trans_alloc(1 << 17).unwrap();
+            let mut a = Alloc::new(xl, &mut tp);
+            a.xl.lock_ag(a.tp, ag).unwrap();
+            let got = a.alloc_in_ag(ag, &Req { minlen: 1, maxlen: free - keep, near: None, exact: false, owner: Owner::None }).unwrap();
+            drop(a);
+            xl.trans_commit(tp).unwrap();
+            match got {
+                Some(e) => held.push(e),
+                None => break,
+            }
+        }
+    }
+    held
+}

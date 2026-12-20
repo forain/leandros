@@ -805,6 +805,39 @@ pub fn dir_store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, old: &Dir, new: &Di
     Ok(())
 }
 
+/// The parent of directory `ino` (its ".."), whatever form the rest of it has.
+pub fn dir_parent<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<u64> {
+    let ip = xl.inode_view(ino)?;
+    if be16(&ip, 2) & S_IFMT != S_IFDIR {
+        return Err(LogError::Corrupt("dir: the parent is not a directory"));
+    }
+    let g = geo(xl, &ip)?;
+    if ip[5] == FMT_LOCAL {
+        let size = be64(&ip, 56) as usize;
+        let il = if ip[DINODE_CORE_SIZE + 1] != 0 { 8 } else { 4 };
+        if size < 2 + il || size > ip.len() - DINODE_CORE_SIZE {
+            return Err(LogError::Corrupt("dir: short form size"));
+        }
+        let o = DINODE_CORE_SIZE + 2;
+        return Ok(if il == 8 { be64(&ip, o) } else { be32(&ip, o) as u64 });
+    }
+    let (fk, _) = load_ro(xl, ino)?;
+    let daddr = xl.sb.fsb_daddr(fsb_at(&fk, 0).ok_or(LogError::Corrupt("dir: no first data block"))?);
+    let mut b = vec![0u8; g.bs];
+    xl.read_cached(daddr, &mut b)?;
+    let m = be32(&b, 0);
+    if (m != DIR3_BLOCK_MAGIC && m != DIR3_DATA_MAGIC)
+        || !xfs_core::crc::verify_cksum(&b, DIR3_CRC_OFF)
+        || be64(&b, 8) != daddr
+        || be64(&b, 40) != ino
+        || b[DOTDOT_OFF + 8] != 2
+        || &b[DOTDOT_OFF + 9..DOTDOT_OFF + 11] != b".."
+    {
+        return Err(LogError::Corrupt("dir: bad first data block"));
+    }
+    Ok(be64(&b, DOTDOT_OFF))
+}
+
 /// Look `name` up in directory `dp` as the cache sees it.
 pub fn dir_lookup<D: LogDev>(xl: &XLog<D>, dp: u64, name: &[u8]) -> Result<Option<DEnt>> {
     if name == b"." {

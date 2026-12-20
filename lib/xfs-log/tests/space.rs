@@ -722,30 +722,6 @@ fn write_out(xl: &XLog<SimDev>, out: &str) {
     o.sync_all().unwrap();
 }
 
-/// Take the free space of every AG down to `keep` blocks, the floors too.
-fn raw_full(xl: &mut XLog<SimDev>, keep: u32) -> Vec<Extent> {
-    let mut held = Vec::new();
-    for ag in 0..xl.sb.agcount {
-        loop {
-            let free = xl.ag_free(ag).unwrap();
-            if free <= keep {
-                break;
-            }
-            let mut tp = xl.trans_alloc(1 << 17).unwrap();
-            let mut a = Alloc::new(xl, &mut tp);
-            a.xl.lock_ag(a.tp, ag).unwrap();
-            let got = a.alloc_in_ag(ag, &Req { minlen: 1, maxlen: free - keep, near: None, exact: false, owner: Owner::None }).unwrap();
-            drop(a);
-            xl.trans_commit(tp).unwrap();
-            match got {
-                Some(e) => held.push(e),
-                None => break,
-            }
-        }
-    }
-    held
-}
-
 /// Random namespace, attribute and data operations on a disk that is full all the time (the test takes back what the
 /// operations free beyond a few blocks). Never a shutdown, NoSpace changes nothing, the promise is always given back,
 /// and unlink, inactivate, truncate and attribute removal never answer NoSpace.
