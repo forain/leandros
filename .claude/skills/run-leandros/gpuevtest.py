@@ -19,16 +19,17 @@ def evidence(label, want):
     at 15 chars): pid, name, GPU libs mapped, renderer env. `want` = names that must show up with a hardware stack."""
     global ok
     script = ("for p in /proc/[0-9]*; do n=${p#/proc/}; l=$(grep -oE '[^ /]*(%s)[^ /]*' $p/maps 2>/dev/null | sort -u | tr '\\n' ' '); "
-              "[ -n \"$l\" ] || continue; c=$(tr '\\000' ' ' < $p/cmdline 2>/dev/null | cut -c1-60); "
+              "c=$(tr '\\000' ' ' < $p/cmdline 2>/dev/null | cut -c1-60); "
               "e=$(tr '\\000' '\\n' < $p/environ 2>/dev/null | grep -e ^WGPU_BACKEND= -e ^ICED_BACKEND= -e ^LEANDROS_RENDERER_PATH= -e ^GALLIUM_DRIVER= | tr '\\n' ' '); "
-              "echo \"EV $n [$c] LIBS: $l ENV: $e\"; done; echo EVEND" % LIBS)
+              "case $c in /*|[a-z]*) echo \"EV $n [$c] LIBS: ${l:-none} ENV: $e\";; esac; done; echo EVEND" % LIBS)
     out = cb.SER.cmd(script, 60)
     seen = []
     for line in out.splitlines():
         m = re.match(r"\s*EV (\d+) \[(.*?)\] LIBS: (.*?) ENV: (.*)", line)
         if not m: continue
         pid, cmd, libs, env = m.groups()
-        seen.append(cmd)
+        if libs.strip() != "none": seen.append(cmd)
+        elif "cosmic" not in cmd: continue
         cb.log("EVIDENCE", label, "pid", pid, cmd.strip(), "| libs:", libs.strip(), "| env:", env.strip())
         if re.search(r"llvmpipe|lavapipe|swrast|softpipe", libs): ok = False; cb.log("FAIL software rasteriser mapped by", cmd)
     for w in want:
