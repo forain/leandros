@@ -306,18 +306,24 @@ def main(argv):
         check(f"rsvcut {mode}: crash image prepared", want in r, r.strip()[-200:])
         driver.cmd_stop()  # power cut, no umount
 
-    def rsv_lines(mode, what):
-        log = dmesg()
-        chk = [l for l in log.splitlines() if "reserved recount check" in l]
-        check(f"rsvcut {mode}: {what} check line ok", bool(chk) and all("check: ok" in l for l in chk), "\n".join(chk)[-300:])
+    # `base`: F2FS lines before the test volume's mount (the root volume prints the same lines at boot,
+    # which must not satisfy these checks). `n`: check lines expected from the test volume.
+    def rsv_lines(mode, what, base, n=1, rf=False):
+        log = dmesg().splitlines()[base:]
+        chk = [l for l in log if "reserved recount check" in l]
+        check(f"rsvcut {mode}: {what} check line ok", len(chk) >= n and all("check: ok" in l for l in chk), "\n".join(chk)[-300:])
+        check(f"rsvcut {mode}: no NAT walk", not any("recounted from the NAT" in l for l in log))
+        if rf:
+            check(f"rsvcut {mode}: fsync record rolled forward", any("fsync record(s)" in l for l in log), "\n".join(log)[-300:])
 
     for mode, want in (("new", "SYNCED"), ("inplace", "SYNCED"), ("punch", "SYNCED"), ("orphan", "HELD")):
         rsv_case(mode, want)
         boot()
+        base = len(dmesg().splitlines())
         check(f"rsvcut {mode}: remount", "MOUNT_OK" in mount())
         if mode == "orphan":
             check("rsvcut orphan: reaped at mount", "orphan inodes reaped at mount: 1" in dmesg(), "")
-        rsv_lines(mode, "mount")
+        rsv_lines(mode, "mount", base, rf=mode != "orphan")
         r = run("ls -l /mnt/op | head -20; umount /mnt/op && echo UMOUNT_OK", 120)
         check(f"rsvcut {mode}: umount", "UMOUNT_OK" in r)
         driver.cmd_stop()
@@ -327,11 +333,12 @@ def main(argv):
     # ro mount of the crashed orphan-with-reservation image, then remount rw reaps it.
     rsv_case("orphan", "HELD")
     boot()
+    base = len(dmesg().splitlines())
     check("rsvcut ro: mount -o ro", "MOUNT_OK" in mount("-o ro "))
     r = run("mount -o remount,rw /mnt/op && echo RW_OK; dd if=/dev/zero of=/mnt/op/after2 bs=4096 count=8 && sync && echo W_OK", 120)
     check("rsvcut ro: remount rw + write", "RW_OK" in r and "W_OK" in r, r.strip()[-160:])
     check("rsvcut ro: orphan reaped at remount", "orphan inodes reaped at remount: 1" in dmesg(), "")
-    rsv_lines("ro", "mount/remount")
+    rsv_lines("ro", "mount/remount", base, n=2)
     r = run("umount /mnt/op && echo UMOUNT_OK", 120)
     check("rsvcut ro: umount", "UMOUNT_OK" in r)
     driver.cmd_stop()
