@@ -9551,7 +9551,7 @@ fn run_group_kill(code: i32) {
     loop {
         match kill_next_group_member(code) {
             GroupKillStep::Done        => break,
-            GroupKillStep::Reaped(pid) => run_exit_teardown(pid),
+            GroupKillStep::Reaped(pid) => { run_exit_teardown(pid); irq_window(); }
             GroupKillStep::Kicking     => { irq_window(); core::hint::spin_loop(); }
             GroupKillStep::Deferred(t) => deferred.wait(t),
         }

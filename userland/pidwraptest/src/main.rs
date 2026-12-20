@@ -25,6 +25,7 @@ extern "C" {
     fn pause() -> i32;
     fn _exit(code: i32) -> !;
     fn syscall(n: i64, ...) -> i64;
+    fn prctl(option: i32, ...) -> i32;
     fn __errno_location() -> *mut i32;
 }
 
@@ -211,6 +212,9 @@ fn case_settid() -> u32 {
 }
 
 fn main() {
+    // Orphaned grandchildren (case wrap) must reparent to us, not init, so killreap() collects them and no pid,
+    // pgid or sid stays held until init's 250 ms poll reaps them (case full).
+    unsafe { prctl(36 /* PR_SET_CHILD_SUBREAPER */, 1u64, 0u64, 0u64, 0u64); }
     let which = std::env::args().nth(1);
     let cases: [(&str, fn() -> u32); 4] = [("sysctl", case_sysctl), ("wrap", case_wrap), ("full", case_full), ("settid", case_settid)];
     let mut failures = 0;

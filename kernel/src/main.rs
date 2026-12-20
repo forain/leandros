@@ -2330,7 +2330,7 @@ fn kfacil_init(hhdm_offset: u64) {
         mm::kstack::init();
         mm::kstack::set_extra_render(kstack_extra_render);
         if !sched::tasktab_init() { panic!("[KERN] tasktab: cannot map the task-table window"); }
-        serial_print_str(&alloc::format!("[KERN] tasktab: cap {}/{}\n", mm::tasktab::cap(), mm::tasktab::CAP_MAX - 1));
+        serial_print_str(&alloc::format!("[KERN] tasktab: cap {}/{}\n", mm::tasktab::cap(), sched::runqueue::MAX_TASKS));
     }
     early_stack_guard_install();
     #[cfg(target_arch = "x86_64")]

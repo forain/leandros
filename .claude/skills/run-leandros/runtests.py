@@ -1855,13 +1855,13 @@ def filter_cmds(cmds, only_f=None, skip_f=None):
     return cmds
 
 
-def main(argv):
+def main(argv, _claimed=False):
     if len(argv) < 2 or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 2
     arch, tag = argv[0], argv[1]
     rest = argv[2:]
-    if "--list" not in rest:
+    if "--list" not in rest and not _claimed:
         driver.claim_run_id("runtests.py " + tag)
     gpu = "virgl" if os.environ.get("RUNTESTS_VIRGL") else "none"
     repeat, base_timeout, mode, keep = 1, 300.0, "uefi", False
@@ -1902,6 +1902,27 @@ def main(argv):
             cmds.append(a); i += 1
     if not cmds and not suites:
         suites = ["regress"]
+    if "oomtest" in suites and len(suites) > 1 and not cmds and not list_only:
+        # oomtest exhausts a 1G guest; taskmax boots 16G. Every suite in one run shares one boot (one
+        # LEANDROS_QEMU_MEM), so whichever setdefault came first used to win. Run oomtest alone, in its own boot.
+        valued = ("--only", "--skip", "--gpu", "--repeat", "--timeout", "--mode", "--shards", "--cmdline")
+        opts, j = [], 0
+        while j < len(rest):
+            if rest[j] == "--suite":
+                j += 2
+            elif rest[j] in valued:
+                opts += rest[j:j + 2]; j += 2
+            else:
+                opts.append(rest[j]); j += 1
+        mem0 = os.environ.get("LEANDROS_QEMU_MEM")
+        others = [x for x in suites if x != "oomtest"]
+        rc1 = main([arch, tag] + opts + [y for x in others for y in ("--suite", x)], _claimed=True)
+        if mem0 is None:
+            os.environ.pop("LEANDROS_QEMU_MEM", None)
+        else:
+            os.environ["LEANDROS_QEMU_MEM"] = mem0
+        rc2 = main([arch, tag + "-oomtest"] + opts + ["--suite", "oomtest"], _claimed=True)
+        return rc1 or rc2
     if "straysweep" in suites and gpu == "none":
         gpu = "virgl"  # the test needs greetd up; without a GL renderer init leaves the graphical login off
     if suites == ["kvmgate"]:
