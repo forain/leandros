@@ -40,26 +40,34 @@ fn seeds() -> u64 {
     std::env::var("XFS_DATA_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(6)
 }
 
-/// Every cut of a run, three modes each; returns the failures.
+/// Every `stride`th cut of a run, three modes each, on all cores; returns the failures.
 fn crash_matrix(run: &Run, base: &File, sb: &Superblock, stride: usize, stop_at_first: bool) -> (usize, Vec<String>) {
-    let mut fails = Vec::new();
-    let mut cases = 0;
-    let mut rng = Rng(0x1234_5678_9abc_def1);
-    let mut k = run.setup_len;
-    while k <= run.journal.len() {
-        for mode in 0..3u32 {
-            let ov = crash_ov(&run.journal, k, mode, &mut rng, run.log, 8);
-            cases += 1;
-            if let Err(e) = check_ours(run, base, sb, k, &ov) {
-                fails.push(format!("cut {k} mode {mode}: {e}"));
-                if stop_at_first {
-                    return (cases, fails);
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let nthr = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    let (next, cases, stop) = (AtomicUsize::new(run.setup_len), AtomicUsize::new(0), AtomicBool::new(false));
+    let fails = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..nthr {
+            s.spawn(|| loop {
+                let k = next.fetch_add(stride, Relaxed);
+                if k > run.journal.len() || stop.load(Relaxed) {
+                    return;
                 }
-            }
+                for mode in 0..3u32 {
+                    let mut rng = Rng((0x1234_5678_9abc_def1 ^ (k as u64 * 3 + mode as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1);
+                    let ov = crash_ov(&run.journal, k, mode, &mut rng, run.log, 8);
+                    cases.fetch_add(1, Relaxed);
+                    if let Err(e) = check_ours(run, base, sb, k, &ov) {
+                        fails.lock().unwrap().push((k, format!("cut {k} mode {mode}: {e}")));
+                        stop.store(stop_at_first, Relaxed);
+                    }
+                }
+            });
         }
-        k += stride;
-    }
-    (cases, fails)
+    });
+    let mut f = fails.into_inner().unwrap();
+    f.sort();
+    (cases.into_inner(), f.into_iter().map(|x| x.1).collect())
 }
 
 fn script(base: &File, sb: &Superblock, seed: u64, brk: DBrk) -> Run {
@@ -91,6 +99,44 @@ fn crash_cut_at_every_event_recovers_to_a_version() {
         assert!(fails.is_empty(), "seed {seed}: {} of {c} cases failed, first: {:?}", fails.len(), fails.first());
     }
     println!("crash matrix: {} seeds, {events} journal events, {cases} crash images, all recovered to a version", seeds());
+}
+
+/// The same with the log forced at every step, so that cuts fall inside operations: small files, files
+/// in btree format (more extents than one batch of a truncate, a conversion or an unwrite takes), and a
+/// nearly full disk of single free blocks.
+fn shape_matrix(name: &str, nseeds: u64, stride: usize) -> usize {
+    let Some((f, sb)) = image() else { return 0 };
+    let (mut cases, mut events, mut nospace, mut inside) = (0, 0, 0, 0);
+    for seed in 1..=nseeds {
+        let run = run_shape(&f, &sb, seed, DBrk::default(), shape(name));
+        assert!(run.err.is_none(), "{name} seed {seed}: {:?}", run.err);
+        events += run.journal.len() - run.setup_len;
+        nospace += run.nospace;
+        inside += run.ops.iter().map(|o| (o.jend - o.jstart).saturating_sub(1)).sum::<usize>();
+        let (c, fails) = crash_matrix(&run, &f, &sb, stride, false);
+        cases += c;
+        assert!(fails.is_empty(), "{name} seed {seed}: {} of {c} cases failed, first: {:?}", fails.len(), fails.first());
+    }
+    println!("crash matrix {name}: {nseeds} seeds, {events} journal events ({inside} inside an operation), {cases} crash images, {nospace} operations out of space");
+    nospace
+}
+
+#[test]
+fn crash_between_the_steps_of_an_operation() {
+    shape_matrix("steps", seeds(), 1);
+}
+
+#[test]
+fn crash_matrix_of_btree_files() {
+    shape_matrix("btree", seeds().div_ceil(6), 1);
+    let deep = STATS[1].load(std::sync::atomic::Ordering::Relaxed);
+    assert!(image().is_none() || deep >= 1, "no fork was a btree");
+}
+
+#[test]
+fn crash_matrix_on_a_nearly_full_disk() {
+    let n = shape_matrix("full", seeds().div_ceil(2), 1);
+    assert!(image().is_none() || n > 0, "the disk was never full");
 }
 
 /// A negative control: the matrix (model check in the run and crash check) must find the bug.
@@ -161,7 +207,7 @@ fn overwrite_fdatasync(base: &File, sb: &Superblock, brk: DBrk) -> Vec<String> {
         OpRec { jstart: j0, jend: j1, f: 0, vlast: 2, ack: Some(2), desc: "fdatasync".into() },
         OpRec { jstart: 0, jend: setup_len, f: 0, vlast: 1, ack: Some(1), desc: "setup".into() },
     ];
-    let run = Run { journal: std::mem::take(&mut xl.dev.journal), setup_len, inos, vers, ops, log, err: None };
+    let run = Run { journal: std::mem::take(&mut xl.dev.journal), setup_len, inos, vers, ops, log, err: None, nospace: 0, commits: 0 };
     crash_matrix(&run, base, sb, 1, false).1
 }
 
@@ -178,6 +224,53 @@ fn negative_control_fsync_without_flush_is_caught() {
     let fails = overwrite_fdatasync(&f, &sb, DBrk { no_flush: true, ..DBrk::default() });
     println!("negative control no_flush: {} crash images lost the fdatasync'd overwrite: {:?}", fails.len(), fails.first());
     assert!(!fails.is_empty(), "negative control no_flush was NOT caught: the suite is void");
+}
+
+/// Truncate down into a block, cut at every event: once the size is the new one, the rest of the last
+/// block is zero on the disk. Returns the crash images where it is not.
+fn tail_after_truncate(base: &File, sb: &Superblock, brk: DBrk) -> (usize, usize) {
+    let (mut xl, mut io, inos) = fresh(base, sb);
+    let bs = sb.blocksize as u64;
+    io.write(&mut xl, inos[0], 0, &tagged(0, 1, 0, 3 * bs as usize)).unwrap();
+    io.fsync(&mut xl, inos[0], false).unwrap();
+    let setup = xl.dev.journal.len();
+    io.brk = brk;
+    io.force_steps = true;
+    let new = bs + 100;
+    io.truncate(&mut xl, inos[0], new).unwrap();
+    let e = load_ro(&xl, inos[0]).unwrap().0.lookup(1).unwrap();
+    let daddr = sb.fsb_daddr(e.fsb + 1 - e.off);
+    let log = (sb.fsb_daddr(sb.logstart), sb.fsb_daddr(sb.logstart) + sb.logblocks as u64 * bs / 512);
+    let (clus, _, ioff) = xl.inode_cluster(inos[0]);
+    let (mut seen, mut bad) = (0, 0);
+    let mut rng = Rng(99);
+    for k in setup..=xl.dev.journal.len() {
+        for mode in 0..3 {
+            let ov = crash_ov(&xl.dev.journal, k, mode, &mut rng, log, 8);
+            let raw = Raw { base, ov: &ov };
+            let rec = recover(&raw, sb).unwrap();
+            let mut c = vec![0u8; 16384];
+            rec.read(&raw, clus, &mut c).unwrap();
+            let size = u64::from_be_bytes(c[ioff as usize + 56..ioff as usize + 64].try_into().unwrap());
+            let mut b = vec![0u8; bs as usize];
+            rec.read(&raw, daddr, &mut b).unwrap();
+            if size == new {
+                seen += 1;
+                bad += b[100..].iter().any(|&x| x != 0) as usize;
+            }
+        }
+    }
+    (seen, bad)
+}
+
+#[test]
+fn truncate_writes_the_zeroed_tail_before_the_size() {
+    let Some((f, sb)) = image() else { return };
+    let (seen, bad) = tail_after_truncate(&f, &sb, DBrk::default());
+    assert!(seen > 0 && bad == 0, "{bad} of {seen} images keep the old tail in the last block");
+    let (_, bad) = tail_after_truncate(&f, &sb, DBrk { size_first: true, ..DBrk::default() });
+    println!("negative control size_first: {bad} crash images keep the old tail");
+    assert!(bad > 0, "negative control size_first was NOT caught");
 }
 
 #[test]

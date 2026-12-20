@@ -55,6 +55,9 @@ pub struct Run {
     pub log: (u64, u64),
     /// First failure seen while running (a read that disagrees with the model, an unexpected error).
     pub err: Option<String>,
+    /// Operations that ran out of space (a short write counts).
+    pub nospace: usize,
+    pub commits: u64,
 }
 
 fn apply_zero(cur: &mut Vec<u8>, off: u64, end: u64) {
@@ -65,7 +68,7 @@ fn apply_zero(cur: &mut Vec<u8>, off: u64, end: u64) {
 }
 
 /// The content of the file on the device as the fork says (the cache is not looked at).
-pub fn disk_content(xl: &XLog<SimDev>, ino: u64) -> Result<Vec<u8>> {
+pub fn disk_content<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Vec<u8>> {
     let (fk, sz) = load_ro(xl, ino)?;
     let bs = xl.sb.blocksize as u64;
     let mut out = vec![0u8; sz as usize];
@@ -87,7 +90,39 @@ pub fn disk_content(xl: &XLog<SimDev>, ino: u64) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// What a run looks like. `comb`: every file starts with that many single-block extents (every other
+/// block, fsynced): more than an inode holds makes the fork a btree. `left`: the disk is filled before
+/// the operations but for about that many blocks, each on its own. `force`: the log is forced after
+/// every transaction, so that a cut falls between the steps of one operation (without it an operation
+/// is one checkpoint: there or not).
+#[derive(Clone, Copy, Debug)]
+pub struct Shape {
+    pub nops: usize,
+    pub maxblocks: u64,
+    pub comb: u64,
+    pub left: Option<u64>,
+    pub force: bool,
+}
+pub const SMALL: Shape = Shape { nops: 40, maxblocks: 10, comb: 0, left: None, force: false };
+pub const STEPS: Shape = Shape { nops: 40, maxblocks: 10, comb: 0, left: None, force: true };
+pub const BTREE: Shape = Shape { nops: 24, maxblocks: 640, comb: 300, left: None, force: true };
+pub const FULL: Shape = Shape { nops: 60, maxblocks: 160, comb: 40, left: Some(30), force: true };
+
+pub fn shape(name: &str) -> Shape {
+    match name {
+        "steps" => STEPS,
+        "btree" => BTREE,
+        "full" => FULL,
+        _ => SMALL,
+    }
+}
+
 pub fn run_script(base: &File, sb: &Superblock, seed: u64, nops: usize, brk: DBrk, maxblocks: u64) -> Run {
+    run_shape(base, sb, seed, brk, Shape { nops, maxblocks, ..SMALL })
+}
+
+pub fn run_shape(base: &File, sb: &Superblock, seed: u64, brk: DBrk, shape: Shape) -> Run {
+    let Shape { nops, maxblocks, .. } = shape;
     let mut xl = XLog::open(SimDev::new(base.try_clone().unwrap()), sb.clone()).expect("open");
     let bs = sb.blocksize as u64;
     let maxsize = maxblocks * bs;
@@ -104,17 +139,37 @@ pub fn run_script(base: &File, sb: &Superblock, seed: u64, nops: usize, brk: DBr
     io.fsync(&mut xl, victim, false).expect("victim fsync");
     io.truncate(&mut xl, victim, 0).expect("victim truncate");
     io.fsync(&mut xl, victim, false).expect("victim fsync 2");
+    let mut model: Vec<Vec<u8>> = vec![Vec::new(); NFILES];
+    for f in 0..NFILES {
+        for i in 0..shape.comb {
+            let off = i * 2 * bs;
+            let d = tagged(f, 0, off, bs as usize);
+            io.write(&mut xl, inos[f], off, &d).expect("comb");
+            model[f].resize(off as usize, 0);
+            model[f].extend_from_slice(&d);
+        }
+        io.fsync(&mut xl, inos[f], false).expect("comb fsync");
+    }
+    if let Some(left) = shape.left {
+        let big = create(&mut xl, root, b"big", 0o100644, 0, 0, None, NOW).expect("create big");
+        assert_eq!(io.fallocate(&mut xl, big, FALLOC_KEEP_SIZE, 0, 1 << 40), Err(LogError::NoSpace));
+        for i in 0..left {
+            io.punch(&mut xl, big, (10 + 2 * i) * bs, bs).expect("make room");
+        }
+    }
     xl.log_force().unwrap();
     xl.dev.flush().unwrap();
     io.brk = brk;
+    io.force_steps = shape.force;
     let setup_len = xl.dev.journal.len();
     let log = (sb.fsb_daddr(sb.logstart), sb.fsb_daddr(sb.logstart) + sb.logblocks as u64 * bs / 512);
-    let mut run = Run { journal: Vec::new(), setup_len, inos: inos.clone(), vers: vec![vec![Vec::new()]; NFILES], ops: Vec::new(), log, err: None };
-    let mut model: Vec<Vec<u8>> = vec![Vec::new(); NFILES];
+    let mut run = Run { journal: Vec::new(), setup_len, inos: inos.clone(), vers: model.iter().map(|m| vec![m.clone()]).collect(), ops: Vec::new(), log, err: None, nospace: 0, commits: 0 };
     let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
     for _ in 0..4 {
         rng.next();
     }
+    // long ranges cross many extents of the larger files
+    let span = (maxblocks / 2).max(3) * bs;
     for step in 0..nops {
         let f = rng.below(NFILES as u64) as usize;
         let ino = inos[f];
@@ -133,7 +188,19 @@ pub fn run_script(base: &File, sb: &Superblock, seed: u64, nops: usize, brk: DBr
             };
             let len = (1 + rng.below(2 * bs + 200)).min(maxsize - off);
             let d = tagged(f, gen, off, len as usize);
-            let res = io.write(&mut xl, ino, off, &d).and_then(|n| if n == d.len() { Ok(()) } else { Err(LogError::Invalid("short write")) });
+            let full = shape.left.is_some();
+            let mut len = len;
+            let res = match io.write(&mut xl, ino, off, &d) {
+                Ok(n) if n == d.len() => Ok(()),
+                Ok(n) if full && n > 0 => {
+                    run.nospace += 1;
+                    len = n as u64;
+                    Ok(())
+                }
+                Ok(_) => Err(LogError::Invalid("short write")),
+                Err(e) => Err(e),
+            };
+            let d = &d[..len as usize];
             if res.is_ok() {
                 if off > cur.len() as u64 {
                     cur.resize(off as usize, 0);
@@ -142,7 +209,7 @@ pub fn run_script(base: &File, sb: &Superblock, seed: u64, nops: usize, brk: DBr
                 if e > cur.len() {
                     cur.resize(e, 0);
                 }
-                cur[off as usize..e].copy_from_slice(&d);
+                cur[off as usize..e].copy_from_slice(d);
             }
             (format!("write f{f} off {off} len {len}"), res)
         } else if r < 62 {
@@ -154,7 +221,8 @@ pub fn run_script(base: &File, sb: &Superblock, seed: u64, nops: usize, brk: DBr
             (format!("truncate f{f} to {n}"), res)
         } else if r < 70 {
             let off = rng.below(maxsize);
-            let len = 1 + rng.below(3 * bs);
+            let most = if rng.below(2) == 0 { 3 * bs } else { span };
+            let len = 1 + rng.below(most);
             let res = io.fallocate(&mut xl, ino, FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE, off, len);
             if res.is_ok() {
                 apply_zero(cur, off, off + len);
@@ -163,7 +231,8 @@ pub fn run_script(base: &File, sb: &Superblock, seed: u64, nops: usize, brk: DBr
         } else if r < 82 {
             let mode = [0, FALLOC_KEEP_SIZE, FALLOC_ZERO_RANGE, FALLOC_ZERO_RANGE | FALLOC_KEEP_SIZE][rng.below(4) as usize];
             let off = rng.below(maxsize);
-            let len = (1 + rng.below(3 * bs)).min(maxsize - off);
+            let most = if rng.below(2) == 0 { 3 * bs } else { span };
+            let len = (1 + rng.below(most)).min(maxsize - off);
             let res = io.fallocate(&mut xl, ino, mode, off, len);
             if res.is_ok() {
                 if mode & FALLOC_ZERO_RANGE != 0 {
@@ -184,6 +253,22 @@ pub fn run_script(base: &File, sb: &Superblock, seed: u64, nops: usize, brk: DBr
             (format!("trim_eof f{f}"), res)
         };
         let jend = xl.dev.journal.len();
+        // out of space: a write or a fallocate may say so, nothing else; a fallocate has changed no byte
+        // except to zero (the edges of a zero range)
+        let res = match res {
+            Err(LogError::NoSpace) if shape.left.is_some() && (desc.starts_with("write") || desc.starts_with("fallocate")) => {
+                run.nospace += 1;
+                match io.read(&xl, ino, 0, usize::MAX >> 4) {
+                    Ok(g) if g.len() == cur.len() && g.iter().zip(cur.iter()).all(|(a, b)| a == b || (*a == 0 && desc.starts_with("falloc"))) => {
+                        *cur = g;
+                        Ok(())
+                    }
+                    Ok(_) => Err(LogError::Invalid("a failed operation changed the file")),
+                    Err(e) => Err(e),
+                }
+            }
+            r => r,
+        };
         let mut fail = res.err().map(|e| format!("{desc}: error {e:?}"));
         if fail.is_none() {
             // what a reader sees equals the model
@@ -223,6 +308,7 @@ pub fn run_script(base: &File, sb: &Superblock, seed: u64, nops: usize, brk: DBr
         let vlast = run.vers[f].len() - 1;
         run.ops.push(OpRec { jstart: jend, jend, f, vlast, ack: Some(vlast), desc: "final fsync".into() });
     }
+    run.commits = xl.stats.commits;
     run.journal = std::mem::take(&mut xl.dev.journal);
     // journal indexes of the run start at the setup length: the SimDev journal holds the setup first
     run
@@ -262,7 +348,7 @@ pub fn verdict(run: &Run, f: usize, k: usize, size: u64, data: &[u8]) -> std::re
         let e = (s + 512).min(data.len());
         let d = &data[s..e];
         let ok = vs.iter().any(|v| {
-            (s..e).all(|i| d[i - s] == v.get(i).copied().unwrap_or(0))
+            v.get(s..e).map_or_else(|| (s..e).all(|i| d[i - s] == v.get(i).copied().unwrap_or(0)), |w| w == d)
         });
         if !ok {
             let vb: Vec<String> = vs.iter().enumerate().map(|(i, v)| format!("v{}:{:02x?}", lo + i, v.get(s..(s + 4).min(v.len())).unwrap_or(&[]))).collect();

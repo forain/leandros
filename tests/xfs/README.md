@@ -477,7 +477,13 @@ value block must carry LSN -1 in its header (Linux's write verifier refuses 0 at
   is written, no tail zeroing, fdatasync without the device flush (a pure overwrite). Also full-disk cases (partial writes, fallocate in
   halves keeping the mapped part, truncate/punch/convert on a full disk), refusals before anything is dirty, hostile sizes. Then for CUTS
   cuts of each seed `examples/xfsdata crash` makes a crash image; our replay and Linux's loop mount (replay) must both pass the same verdict
-  and `xfs_repair -n` must be clean.
+  and `xfs_repair -n` must be clean. Four kinds of run (`XFS_DATA_SHAPES`): `small`; `steps` (the log forced after every transaction, so
+  that cuts fall between the steps of one operation); `btree` (files of 300 extents and more: several batches per truncate, punch,
+  conversion); `full` (a nearly full disk of single free blocks). Afterwards the size of every file is raised past all that a truncate cut
+  short left mapped, in turn by Linux and by our layer, and Linux must read zeros there (control: our raise without clearing). The order
+  "zeroed tail before the size" of a truncate is checked on the block itself: Linux zeroes the tail when it raises a size, but a mapping
+  of the last page shows it as it is on disk. `cargo test --test data_big`: thousands of extents in one operation, shattered free
+  space, failed data writes and conversions, shutdown, hostile extent records, the largest file size.
 - `xfsspace-test.sh` (lane xfsw4, block reservation): `cargo test --test space` (`XFS_SPACE_IMG`, an `xg` image) is the full-disk
   matrix: 20 namespace, attribute and data operations (create, mkdir, link, unlink, rmdir, rename four ways, inactivate, attribute
   set/remove, map, convert, punch, truncate) at every free-block count from 0 to the reservation + 2 (`resv.rs`), on a contiguous
