@@ -181,7 +181,11 @@ impl FatFs {
             warned: AtomicBool::new(false),
         };
         let stream = vol!(fs, v => v.root());
-        let t = (EPOCH_1980 - fs.o.time_offset as i64 * 60).saturating_mul(1_000_000_000);
+        // Linux shows the FAT root (it has no directory entry) at the epoch; exFAT's root shows the mount time there, which a mount cannot repeat, so it keeps 1980-01-01.
+        let t = match &fs.vol {
+            Vol::Fat(_) => 0,
+            _ => (EPOCH_1980 - fs.o.time_offset as i64 * 60).saturating_mul(1_000_000_000),
+        };
         let root = Rec {
             is_dir: true,
             attr: 0x10,
@@ -590,7 +594,7 @@ impl fscore::SuperOps for FatFs {
             bavail: free,
             files: 0,
             ffree: 0,
-            namelen: 255,
+            namelen: 1530, // Linux: 255 * NLS_MAX_CHARSET_SIZE (6)
             frsize: self.cb.min(u32::MAX as u64) as u32,
             flags: 0,
         })
