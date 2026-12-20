@@ -246,14 +246,15 @@ E2FS_CHECK = (
 # live repos leaves our packages alone; reinstall: every package owning a path the image keeps as its own (_ours_win in
 # mkfs-f2fs-populated.py) can be reinstalled (apk fix --reinstall) without "trying to overwrite ... owned by leandros-base";
 # setup: Initial Setup does not autostart, the geoclue user exists. Needs network (apk).
+# The image has no sed, awk, cmp or getent: only brush built-ins, grep, tr, head, tail and cat here.
 _CA_TESTS = (
-    ("icons", r"""n=0; for d in /usr/share/applications/*.desktop; do grep -q '^NoDisplay=true' $d && continue; i=$(sed -n 's/^Icon=//p' $d | head -n 1); [ -n "$i" ] || continue; case $i in /*) [ -e $i ] || { echo MISS $i; n=1; }; continue;; esac; f=0; for x in /usr/share/icons/*/index.theme; do th=${x%/index.theme}; for sd in $(sed -n 's/^Directories=//p' $x | tr , ' '); do for e in svg png xpm; do [ -e $th/$sd/$i.$e ] && f=1; done; done; done; [ $f = 1 ] || ls /usr/share/pixmaps/$i.* >/dev/null 2>&1 || { echo MISS $i; n=1; }; done; test $n = 0"""),
-    ("machine_id", r"""grep -Eq '^[0-9a-f]{32}$' /etc/machine-id && cmp /etc/machine-id /var/lib/dbus/machine-id"""),
+    ("icons", r"""dirs=; for x in /usr/share/icons/*/index.theme; do th=${x%/index.theme}; for k in Directories ScaledDirectories; do l=$(grep -m 1 "^$k=" $x | tr -d '\r'); for sd in $(echo "${l#*=}" | tr , ' '); do [ -d $th/$sd ] && dirs="$dirs $th/$sd"; done; done; done; n=0; c=0; for d in /usr/share/applications/*.desktop; do grep -q '^NoDisplay=true' $d && continue; i=$(grep -m 1 '^Icon=' $d); i=${i#Icon=}; [ -n "$i" ] || continue; c=$((c+1)); case $i in /*) [ -e $i ] || { echo MISS $i; n=1; }; continue;; esac; f=0; for sd in $dirs /usr/share/pixmaps; do for e in svg png xpm; do [ -e $sd/$i.$e ] && { f=1; break 2; }; done; done; [ $f = 1 ] || { echo MISS $i; n=1; }; done; echo "$c icons checked"; test $n = 0 && test $c -ge 10"""),
+    ("machine_id", r"""m=$(cat /etc/machine-id); echo "$m" | grep -Eq '^[0-9a-f]{32}$' && [ "$m" = "$(cat /var/lib/dbus/machine-id)" ]"""),
     ("hicolor_index", r"""test -s /usr/share/icons/hicolor/index.theme"""),
     ("upgrade_sim", r"""apk update >/dev/null 2>&1; o=$(apk upgrade --simulate 2>&1); echo "$o" | tail -n 3; ! echo "$o" | grep -E '(Upgrading|Installing|Replacing|Purging) (xdg-desktop-portal-leandros|mesa-leandros|cosmic-[a-z-]+-leandros|e2fsprogs-leandros|rpi-ffmpeg|libfprint-validity)'"""),
     ("portal_version", r"""grep -A1 '^P:xdg-desktop-portal-leandros$' /lib/apk/db/installed | grep -q '^V:1.22.1-'"""),
-    ("reinstall", r"""for p in cosmic-session xdg-desktop-portal-leandros dbus cosmic-panel cosmic-initial-setup at-spi2-core iso-codes; do o=$(apk fix --reinstall $p 2>&1) || { echo "$p: $o" | tail -n 3; exit 1; }; echo "$o" | grep -q 'trying to overwrite' && { echo "$p: $o" | tail -n 3; exit 1; }; done"""),
-    ("setup", r"""getent passwd geoclue >/dev/null && getent group geoclue >/dev/null"""),
+    ("reinstall", r"""n=0; for p in cosmic-session xdg-desktop-portal-leandros dbus cosmic-panel cosmic-initial-setup at-spi2-core iso-codes; do o=$(apk fix --reinstall $p 2>&1); r=$?; if [ $r != 0 ] || ! echo "$o" | grep -q "Reinstalling $p " || echo "$o" | grep -q 'trying to overwrite'; then echo "$p rc=$r: $(echo "$o" | tail -n 3)"; n=1; fi; done; test $n = 0"""),
+    ("setup", r"""grep -q '^geoclue:' /etc/passwd && grep -q '^geoclue:' /etc/group"""),
     ("initial_setup_closed", r"""grep -q '^Hidden=true' /etc/xdg/autostart/com.system76.CosmicInitialSetup.desktop"""),
 )
 import shlex as _shlex
