@@ -3574,6 +3574,16 @@ fn t_blkfua() -> T {
             t.check(blkdev::raw_write_flags(p1, 0, &b, 0, Some(&k1)).is_ok() && blkdev::raw_write_flags(p2, 0, &b, 0, Some(&k2)).is_ok()
                 && blkdev::raw_write_flags(p1, 0, &b, 0, Some(&k2)) == Err(E::BadOwner), "each partition's owner writes its own partition only");
             blkdev::fence_release(&k1);
+            // The mounted root (p1) next to a fenced mounted partition (p2): the VFS busy check must see
+            // BOTH ranges of the whole disk, not just the larger one (the fence).
+            let old = blkdev::root_override(p1, 16 * 512);
+            let hits = |off: u64, len: usize| blkdev::busy_hits(ip, off, len);
+            t.check(hits(8 * 512, 512) && hits(23 * 512, 512) && hits(0, 9 * 512), "busy: whole-disk write over the mounted root refused although a bigger fence exists");
+            t.check(hits(32 * 512, 512) && hits(95 * 512, 512) && hits(30 * 512, 4 * 512), "busy: whole-disk write over the fenced partition refused");
+            t.check(hits(4 * 512, 8 * 512) && hits(20 * 512, 16 * 512), "busy: a write spanning a gap and a busy range refused");
+            t.check(!hits(0, 8 * 512) && !hits(24 * 512, 8 * 512) && !hits(96 * 512, 512) && !hits(0, 0), "busy: gaps and unmounted space stay writable (negative control)");
+            blkdev::root_override_restore(old);
+            t.check(!hits(8 * 512, 512) && hits(40 * 512, 512), "busy: without the root only the fence remains");
             blkdev::fence_release(&k2);
         }
         _ => t.check(false, "mock partitions added"),
