@@ -112,6 +112,21 @@ impl Tree {
     }
 
     /// Low key of a record (the bytes a parent stores to find it).
+    /// `lowkey` without an allocation: the key in the first bytes of a zero padded array (comparable with `cmp_low`).
+    pub fn lowkey_arr(self, rec: &[u8]) -> [u8; 20] {
+        let mut k = [0u8; 20];
+        match self {
+            Tree::Bno | Tree::Cnt => k[..8].copy_from_slice(&rec[..8]),
+            Tree::Ino | Tree::Fino => k[..4].copy_from_slice(&rec[..4]),
+            Tree::Rmap => {
+                k[0..4].copy_from_slice(&rec[0..4]);
+                k[4..12].copy_from_slice(&rec[8..16]);
+                k[12..20].copy_from_slice(&(be64(rec, 16) & KEY_OFF_MASK).to_be_bytes());
+            }
+        }
+        k
+    }
+
     pub fn lowkey(self, rec: &[u8]) -> Vec<u8> {
         match self {
             Tree::Bno | Tree::Cnt => rec[..8].to_vec(),

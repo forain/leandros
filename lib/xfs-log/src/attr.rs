@@ -652,7 +652,7 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAtt
         let lfsb = after.lookup(0).ok_or(LogError::Corrupt("attr: leaf not mapped"))?.fsb;
         let daddr = sb.fsb_daddr(lfsb);
         let img = render_leaf(bs, daddr, ino, &uuid, &ents, brk);
-        let b = a.xl.buf_get(a.tp, daddr, bb, BLFT_ATTR_LEAF)?;
+        let b = a.xl.buf_get_new(a.tp, daddr, bb, BLFT_ATTR_LEAF)?;
         b.copy_from_slice(&img);
         a.xl.log_buf(a.tp, daddr, 0, bs)?;
         for &(i, l) in &starts {
@@ -665,7 +665,7 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAtt
                 let off = k * rmt_payload(bs);
                 let part = &v[off..(off + rmt_payload(bs)).min(v.len())];
                 let img = render_rmt(bs, daddr, ino, &uuid, off as u32, part, brk);
-                let b = a.xl.buf_get(a.tp, daddr, bb, BLFT_ATTR_RMT)?;
+                let b = a.xl.buf_get_new(a.tp, daddr, bb, BLFT_ATTR_RMT)?;
                 b.copy_from_slice(&img);
                 a.xl.log_buf(a.tp, daddr, 0, bs)?;
             }

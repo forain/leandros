@@ -447,6 +447,8 @@ unsafe impl core::alloc::GlobalAlloc for SlabAllocator {
                 return p;
             }
         }
+        // Test-only (mm.failinj=1): a large heap request fails like exhausted memory.
+        if layout.size() >= 65536 && crate::failinj::fail(crate::failinj::HEAP) { return core::ptr::null_mut(); }
         alloc(layout.size()).unwrap_or(core::ptr::null_mut())
     }
 

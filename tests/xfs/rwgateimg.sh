@@ -37,6 +37,7 @@ mk "$D/inode-size.img" -m crc=1,finobt=1,rmapbt=1,reflink=1,bigtime=1,inobtcount
 dbw "$D/reflink-shared.img" "agf 1" "addr refcntroot" "write numrecs 1"
 agb=$(xfs_db -r -c "sb 0" -c "p agblocks" "$base" | awk '{print $3}'); cp --sparse=always "$base" "$D/ag-metadata.img"; printf '\0\0\0\0' | dd of="$D/ag-metadata.img" bs=1 seek=$((2 * agb * 4096 + 512)) conv=notrunc status=none
 dbw "$D/unlinked.img" "agi 3" "write unlinked[5] 133"
+sbw "$D/lsn-ahead.img" lsn=$((1000 << 32))
 # a log that cannot be read: garbage over its first blocks
 cp --sparse=always "$base" "$D/log-unreadable.img"
 ls="$(xfs_db -r -c 'sb 0' -c 'p logstart' -c 'p agblocks' -c 'p blocksize' "$base" | awk '{print $3}' | tr '\n' ' ')"; read -r lstart agblocks bsize <<<"$ls"

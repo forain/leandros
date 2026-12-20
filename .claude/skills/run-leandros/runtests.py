@@ -434,6 +434,7 @@ SPLIT_PARTS = [
         ("host:f2fsckpttest.py --cpfsync", 0.2),
         ("host:f2fsckpttest.py --cpfsync --cpfail 1", 0.1),
         ("host:f2fsckpttest.py --cpfsync --cpfail 2", 0.1),
+        ("host:f2fsckpttest.py --cpseq", 0.1),
         ("host:f2fsckpttest.py --rfnid", 0.03)]),
 ]
 PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
@@ -934,6 +935,7 @@ SUITES = {
     "oomfloor": ["/bin/oomtest tmpfs_floor_a", "/bin/oomtest tmpfs_floor_b", "/bin/oomtest tmpfs_wait"],  # lane bufwait: fast
     "wrbench": ["/bin/oomtest wrbench"],  # lane bufwait perf gate: buffered write MB/s (tmpfs, f2fs), no pressure
     "oomfail": ["/bin/oomtest failinj"],  # mm fault injection (mm.failinj=1, set below)
+    "oomklog": ["/bin/oomtest klog"],  # /proc/klog: content at 40/100/300 KiB of log, no 64 KiB+ heap request, ENOMEM not panic (mm.failinj=1)
     "portalshot": ["host:portalshottest.py"],
     "appstream": ["host:appstreamtest.py"],
     "flatpak": ["host:flatpaktest.py"],
@@ -2024,7 +2026,7 @@ def main(argv):
         os.environ["LEANDROS_X86_KVM_LEVEL"] = "0xd"
     if "deadtimer" in suites and cmdline is None:
         cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
-    if "oomfail" in suites and cmdline is None:
+    if ("oomfail" in suites or "oomklog" in suites) and cmdline is None:
         cmdline = "mm.failinj=1"
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"

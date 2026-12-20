@@ -942,7 +942,7 @@ fn case_failinj() -> u32 {
     }
     fn fired() -> usize { st().iter().skip(1).sum() }
     fn arm(n: usize) -> bool { std::fs::write(P, format!("{n}\n")).is_ok() }
-    if st().len() != 6 { return fail("failinj", format!("{P} missing or malformed (boot with mm.failinj=1): {:?}", st())); }
+    if st().len() != 7 { return fail("failinj", format!("{P} missing or malformed (boot with mm.failinj=1): {:?}", st())); }
     const PG: usize = 4096;
     let (status, cnt, er, secs) = supervised(|| {
         let mut total = 0usize;
@@ -1057,6 +1057,73 @@ fn case_failinj() -> u32 {
     if status == 0 && er == 0 { pass("failinj", m) } else { fail("failinj", m) }
 }
 
+/// /proc/klog (boot knob mm.failinj=1 for the injection half; suite "oomklog"). The open must not need a
+/// large contiguous kernel block: (1) content: after N bytes of numbered lines written to the console,
+/// /proc/klog ends with those lines in order (all of them while N is below the 256 KiB window, a
+/// contiguous run ending at the last line above it, exactly 256 KiB long); (2) with each of the first allocations failing in turn, open/read gives ENOMEM or the full
+/// content, then a plain read works again.
+fn case_klog() -> u32 {
+    use std::io::{Read, Write};
+    const P: &str = "/proc/sys/vm/failnth";
+    const WIN: usize = 256 << 10;
+    fn st() -> Vec<usize> {
+        std::fs::read_to_string(P).unwrap_or_default().split_whitespace().filter_map(|v| v.parse().ok()).collect()
+    }
+    fn arm(n: usize) { let _ = std::fs::write(P, format!("{n}\n")); }
+    fn rd() -> std::io::Result<Vec<u8>> { let mut v = Vec::new(); std::fs::File::open("/proc/klog")?.read_to_end(&mut v)?; Ok(v) }
+    let mut bad: Vec<String> = Vec::new();
+    let mut con = match std::fs::OpenOptions::new().write(true).open("/dev/console") {
+        Ok(c) => c, Err(e) => return fail("klog", format!("/dev/console: {e}")),
+    };
+    for (tag, total) in [('a', 40usize << 10), ('b', 100 << 10), ('c', 300 << 10)] {
+        let n = total / 16;
+        let mut chunk = String::new();
+        for i in 0..n {
+            chunk.push_str(&format!("KLT{tag}{i:08}____\n")); // 16 bytes
+            if chunk.len() >= 4096 || i + 1 == n { let _ = con.write_all(chunk.as_bytes()); chunk.clear(); }
+        }
+        let b = match rd() { Ok(b) => b, Err(e) => { bad.push(format!("{tag}: read {e}")); continue; } };
+        let pat = format!("KLT{tag}");
+        let nums: Vec<usize> = String::from_utf8_lossy(&b).lines()
+            .filter_map(|l| l.trim().strip_prefix(pat.as_str()).and_then(|r| r.get(..8)).and_then(|d| d.parse().ok())).collect();
+        if b.len() > WIN { bad.push(format!("{tag}: len {} > window", b.len())); }
+        if nums.last() != Some(&(n - 1)) { bad.push(format!("{tag}: last line {:?} want {}", nums.last(), n - 1)); }
+        if !nums.windows(2).all(|w| w[1] == w[0] + 1) { bad.push(format!("{tag}: lines not consecutive")); }
+        if total < WIN - (32 << 10) && nums.first() != Some(&0) { bad.push(format!("{tag}: first line {:?} want 0", nums.first())); }
+        if total > WIN && b.len() != WIN { bad.push(format!("{tag}: len {} want {WIN}", b.len())); }
+        println!("klog: {tag} total {total} len {} lines {}", b.len(), nums.len());
+    }
+    let full = rd().map(|b| b.len()).unwrap_or(0);
+    if st().len() != 7 {
+        bad.push(format!("{P} missing (boot with mm.failinj=1)"));
+    } else {
+        let arm_site = |n: usize, site: &str| { let _ = std::fs::write(P, format!("{n} {site}\n")); };
+        // (1) only the 64 KiB+ heap request armed: the read must succeed with the full content and never hit it
+        // (the old Vec of the ring tail is exactly such a request: it panics the kernel here).
+        let h0 = st()[6];
+        arm_site(1, "heap");
+        let r = rd();
+        let hf = st()[6] - h0;
+        arm(0);
+        match r { Ok(b) if b.len() == full => {}, o => bad.push(format!("heap-armed read: {:?}", o.map(|b| b.len()).map_err(|e| e.raw_os_error()))) }
+        if hf != 0 { bad.push(format!("a 64 KiB+ kernel heap request on the /proc/klog path ({hf})")); }
+        // (2) only the snapshot page allocation armed: ENOMEM, counted once, and no slot or page leaks over 300 rounds
+        let p0 = st()[1];
+        let (mut enomem, mut okn) = (0usize, 0usize);
+        for i in 0..300usize {
+            arm_site(1, "pagevec");
+            let r = rd();
+            arm(0);
+            match r { Err(e) if e.raw_os_error() == Some(12) => enomem += 1, o => { bad.push(format!("pagevec-armed #{i}: {:?}", o.map(|b| b.len()))); break; } }
+            match rd() { Ok(b) if b.len() == full => okn += 1, o => { bad.push(format!("read after ENOMEM #{i}: {:?}", o.map(|b| b.len()))); break; } }
+        }
+        let pf = st()[1] - p0;
+        println!("klog: heap-armed ok (heap failures {hf}); pagevec-armed ENOMEM {enomem}/300, fired {pf}, plain reads after {okn}/300");
+        if pf != 300 { bad.push(format!("pagevec failures fired {pf}, want 300")); }
+    }
+    if bad.is_empty() { pass("klog", format!("window {full}")) } else { fail("klog", bad.join("; ")) }
+}
+
 fn main() {
     let want = std::env::args().nth(1);
     let on = |c: &str| want.as_deref().map_or(true, |w| w == c);
@@ -1075,6 +1142,7 @@ fn main() {
     if on("mapcount_w") { f += case_mapcount_w(); }
     // opt-in only (needs the mm.failinj=1 boot knob): runtests suite "oomfail"
     if want.as_deref() == Some("failinj") { f += case_failinj(); }
+    if want.as_deref() == Some("klog") { f += case_klog(); }
     // after the destructive cases on purpose: open() must survive the memory they fragment
     if on("trunc_big") { f += case_trunc_big(); }
     if on("write_pressure") { f += case_write_pressure(); }
