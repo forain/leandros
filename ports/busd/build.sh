@@ -139,8 +139,18 @@ fi
 rm -rf "$SRC.new"
 
 # Cargo target dir shared by all worktrees (cargo locks it), not per checkout.
-BUSD_TARGET="${LEANDROS_PORTS_CACHE:-$( [ "$(uname -s)" = Darwin ] && echo "$HOME/Library/Caches" || echo "${XDG_CACHE_HOME:-$HOME/.cache}")/leandros-ports}/busd-target"
+# One subdirectory per source content (version, patches, cargo config, this script): worktrees with different
+# patches never share a cargo fingerprint, so one cannot get the binary built from another's sources.
+BUSD_TARGET_BASE="${LEANDROS_PORTS_CACHE:-$( [ "$(uname -s)" = Darwin ] && echo "$HOME/Library/Caches" || echo "${XDG_CACHE_HOME:-$HOME/.cache}")/leandros-ports}/busd-target"
+BUSD_KEY=$( { echo "$VERSION"; cat "$HERE"/*.patch "$HERE/build.sh"; } | sha256sum 2>/dev/null | cut -c1-12 || true )
+[ -n "$BUSD_KEY" ] || BUSD_KEY=$( { echo "$VERSION"; cat "$HERE"/*.patch "$HERE/build.sh"; } | shasum -a 256 | cut -c1-12 )
+BUSD_TARGET="$BUSD_TARGET_BASE/$BUSD_KEY"
 mkdir -p "$BUSD_TARGET"
+touch "$BUSD_TARGET"
+# keep the newest few content dirs
+ls -1dt "$BUSD_TARGET_BASE"/[0-9a-f]*/ 2>/dev/null | grep -E '/[0-9a-f]{12}/$' | tail -n +5 | while read -r _old; do
+  [ "${_old%/}" = "$BUSD_TARGET" ] || rm -rf "$_old"
+done
 
 # The pinned nightly, not "+nightly": that is whatever the machine installed last, so two machines shipped
 # binaries of two compilers (1.97 and 1.99) for the same commit.

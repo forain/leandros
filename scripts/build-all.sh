@@ -8,7 +8,23 @@ set -e  # Exit on any error
 # failed kernel compile (set -e), but callers that pipe it (`build-all.sh | tail`,
 # `| tee`) see the pipe's last status; use `set -o pipefail` or PIPESTATUS there.
 PHASE_CUR=""
-trap 'rc=$?; [[ $rc -ne 0 ]] && echo "BUILD FAILED: ${PHASE_CUR:-build-all.sh} (exit $rc)" >&2' EXIT
+kill_tree() { # <pid>: TERM a process and all its descendants (no process groups: timeout and Ctrl-C reach them too)
+    local p="$1" c
+    for c in $(pgrep -P "$p" 2>/dev/null || true); do kill_tree "$c"; done
+    kill -TERM "$p" 2>/dev/null || true
+}
+KROOT="${TMPDIR:-/tmp}/build-all-kernel.$$"
+PAR_PIDS=()
+cleanup_par() { # stop background steps still running, remove their scratch dirs
+    local p
+    for p in ${PAR_PIDS[@]+"${PAR_PIDS[@]}"}; do kill_tree "$p"; done
+    for p in ${PAR_PIDS[@]+"${PAR_PIDS[@]}"}; do wait "$p" 2>/dev/null || true; done
+    PAR_PIDS=()
+    rm -rf "${PAR_DIR:-/nonexistent}" "$KROOT"
+}
+trap 'rc=$?; [[ $rc -ne 0 ]] && echo "BUILD FAILED: ${PHASE_CUR:-build-all.sh} (exit $rc)" >&2; cleanup_par' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # macOS: pick an SDK whose libSystem the linker can read (see darwin-sdk.sh).
 source "$(dirname "${BASH_SOURCE[0]}")/darwin-sdk.sh"
 
@@ -250,6 +266,14 @@ build_openrm() {
     "$ROOT_DIR/ports/openrm/build.sh"
 }
 
+# Build identity for the boot banner and `uname -v`, once per build (see build_kernel).
+KTAG_BASE=""
+if [[ -z "${LEANDROS_KERNEL_TAG:-}" ]]; then
+    _rev="$(git -C "$ROOT_DIR" rev-parse --short=10 HEAD 2>/dev/null || echo nogit)"; _dirty=""
+    git -C "$ROOT_DIR" diff --quiet HEAD -- 2>/dev/null || _dirty="-dirty"
+    KTAG_BASE="$_rev$_dirty-$(date -u +%Y%m%dT%H%MZ)"
+fi
+
 # Function to build kernel
 build_kernel() {
     local arch="$1"
@@ -257,14 +281,10 @@ build_kernel() {
     # Build identity for the boot banner and `uname -v` (kernel BUILD_TAG):
     # revision, dirty flag, UTC build time. Set it yourself to label a test
     # kernel, e.g. LEANDROS_KERNEL_TAG=try-irqfix ./scripts/build-all.sh.
-    if [[ -z "${LEANDROS_KERNEL_TAG:-}" ]]; then
-        local rev dirty=""
-        rev="$(git -C "$ROOT_DIR" rev-parse --short=10 HEAD 2>/dev/null || echo nogit)"
-        git -C "$ROOT_DIR" diff --quiet HEAD -- 2>/dev/null || dirty="-dirty"
-        LEANDROS_KERNEL_TAG="$rev$dirty-$(date -u +%Y%m%dT%H%MZ)"
-        [[ "$arch" == "aarch64" && "$RPI5" == "true" && "${RPI5_USBROOT:-}" == "1" ]] && LEANDROS_KERNEL_TAG="$LEANDROS_KERNEL_TAG-usbroot"
-    fi
-    export LEANDROS_KERNEL_TAG
+    # (computed once in the main shell before the architecture loop: KTAG_BASE / KTAG_AUTO)
+    local ktag="${LEANDROS_KERNEL_TAG:-$KTAG_BASE}"
+    [[ -z "${LEANDROS_KERNEL_TAG:-}" && "$arch" == "aarch64" && "$RPI5" == "true" && "${RPI5_USBROOT:-}" == "1" ]] && ktag="$ktag-usbroot"
+    export LEANDROS_KERNEL_TAG="$ktag"
     echo "  build tag: $LEANDROS_KERNEL_TAG"
     
     local target_triple
@@ -312,7 +332,8 @@ build_kernel() {
     # them side by side (two fat-LTO links, one core each). When either fails the other is stopped (its whole
     # process group) and the step fails; the direct kernel build used to run on after a failed standard one.
     local kdir
-    kdir="$(mktemp -d "${TMPDIR:-/tmp}/build-all-kernel.XXXXXX")"
+    mkdir -p "$KROOT"
+    kdir="$(mktemp -d "$KROOT/$arch.XXXXXX")"
     _kernel_std() {
         cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_std" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
         RUSTFLAGS="-C link-arg=-T$linker -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
@@ -370,20 +391,29 @@ build_kernel() {
         fi
     
     }
-    set -m   # every background job gets its own process group, so a failed sibling can be stopped as a whole
-    _kernel_std > "$kdir/std.log" 2>&1 &
-    local kp_std=$!
-    _kernel_direct > "$kdir/direct.log" 2>&1 &
-    local kp_dir=$!
-    set +m
-    local krc=0 kd_std="" kd_dir=""
+    # Both kernels at once need about two builds of memory: one after the other on a small machine or BUILD_JOBS=1.
+    local mem_kb serial=0
+    mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || true)"
+    [[ "${BUILD_JOBS:-1}" -le 1 ]] && serial=1
+    [[ -n "$mem_kb" && "$mem_kb" -lt 16000000 ]] && serial=1
+    local kp_std kp_dir="" kd_std="" kd_dir=""
+    if [[ $serial -eq 1 ]]; then
+        ( _kernel_std > "$kdir/std.log" 2>&1 && _kernel_direct > "$kdir/direct.log" 2>&1 ) &
+        kp_std=$!; kd_dir=1
+    else
+        _kernel_std > "$kdir/std.log" 2>&1 &
+        kp_std=$!
+        _kernel_direct > "$kdir/direct.log" 2>&1 &
+        kp_dir=$!
+    fi
+    local krc=0
     while [[ -z "$kd_std" || -z "$kd_dir" ]]; do
         if [[ -z "$kd_std" ]] && ! kill -0 "$kp_std" 2>/dev/null; then wait "$kp_std" || krc=$?; kd_std=1; fi
         if [[ -z "$kd_dir" ]] && ! kill -0 "$kp_dir" 2>/dev/null; then wait "$kp_dir" || krc=$?; kd_dir=1; fi
         if [[ $krc -ne 0 ]]; then
-            [[ -z "$kd_std" ]] && kill -TERM -- "-$kp_std" 2>/dev/null
-            [[ -z "$kd_dir" ]] && kill -TERM -- "-$kp_dir" 2>/dev/null
-            wait "$kp_std" "$kp_dir" 2>/dev/null
+            # the failed sibling is stopped with all its children; `|| true` keeps errexit from skipping the report below
+            [[ -z "$kd_std" ]] && { kill_tree "$kp_std"; wait "$kp_std" 2>/dev/null || true; }
+            [[ -z "$kd_dir" ]] && { kill_tree "$kp_dir"; wait "$kp_dir" 2>/dev/null || true; }
             break
         fi
         [[ -n "$kd_std" && -n "$kd_dir" ]] || sleep 1
@@ -1328,7 +1358,8 @@ done
 # --- per-phase timing; BUILD_JOBS>1 runs the independent per-arch builds concurrently (see par_run) ---
 BUILD_T0=$SECONDS
 # Independent steps (the kernel, the ports of stage_dbus_session) run side by side: 2 jobs by default on a machine
-# with at least 4 CPUs; BUILD_JOBS=1 restores the one-after-another order.
+# with at least 4 CPUs; BUILD_JOBS=1 restores the one-after-another order of the steps, and the standard and
+# direct kernels then build one after the other too (as they do below 16 GB of RAM).
 if [[ -z "${BUILD_JOBS:-}" ]]; then
     BUILD_JOBS=1
     [[ "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)" -ge 4 ]] && BUILD_JOBS=2
@@ -1342,7 +1373,7 @@ phase() { # <name> <cmd...>: run it, print its wall time (the status is the comm
     "$@"
     echo "⏱ phase $n: $((SECONDS - t))s (rc=0, build total $((SECONDS - BUILD_T0))s)"
 }
-PAR_DIR="${TMPDIR:-/tmp}/build-all-par.$$"; PAR_PIDS=(); PAR_NAMES=()
+PAR_DIR="${TMPDIR:-/tmp}/build-all-par.$$"; PAR_NAMES=()
 par_run() { # <name> <cmd...>: like phase, but in the background when BUILD_JOBS > 1 (log shown by par_wait)
     local n=$1; shift
     if [[ "${BUILD_JOBS:-1}" -le 1 ]]; then phase "$n" "$@"; return; fi
