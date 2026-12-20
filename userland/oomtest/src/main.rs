@@ -770,6 +770,125 @@ fn case_tmpfs_floor() -> u32 {
     if st == 0 && er == 0 && cnt == want_mib && kills == 0 { pass("tmpfs_floor", m) } else { fail("tmpfs_floor", m) }
 }
 
+/// Fork a sibling that pins anonymous memory until `keep` pages are free, then reports ready and sleeps.
+fn spawn_pinner(keep: i64) -> (i32, i32) {
+    let mut fds = [0i32; 2];
+    unsafe { pipe(fds.as_mut_ptr()); }
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        unsafe { close(fds[0]); }
+        let _ = std::fs::write("/proc/self/oom_score_adj", "-1000");
+        let mut step = 0usize;
+        while kmem().free > keep + 2 * 256 {
+            let p = unsafe { mmap(std::ptr::null_mut(), 2 << 20, 3, 0x22, -1, 0) };
+            if p as isize == -1 { break; }
+            let mut o = 0; while o < (2 << 20) { unsafe { *p.add(o) = 1; } o += 4096; }
+            step += 1;
+            if step > 1 << 16 { break; }
+        }
+        unsafe { write(fds[1], b"r".as_ptr(), 1); }
+        std::thread::sleep(Duration::from_secs(120));
+        unsafe { _exit(0); }
+    }
+    unsafe { close(fds[1]); }
+    let mut b = [0u8; 1];
+    unsafe { read(fds[0], b.as_mut_ptr(), 1); }
+    (pid, fds[0])
+}
+
+/// Write `mib` MiB to `path` in 1 MiB writes in a supervised child: (MiB written, errno of the first refusal).
+fn write_mib(path: &str, mib: usize, append: bool) -> (i32, usize, i32, f32) {
+    let cp = std::ffi::CString::new(path).unwrap();
+    supervised(move || {
+        let buf = vec![0x5Au8; 1 << 20];
+        let fd = unsafe { open(cp.as_ptr(), 0o102 | if append { 0o2000 } else { 0 }, 0o600) };
+        if fd < 0 { return (0, errno()); }
+        let mut n = 0usize;
+        while n < mib {
+            let w = unsafe { write(fd, buf.as_ptr(), buf.len()) };
+            if w < buf.len() as isize { let e = if w < 0 { errno() } else { ENOMEM }; unsafe { close(fd); } return (n, e); }
+            n += 1;
+        }
+        unsafe { close(fd); }
+        (n, 0)
+    })
+}
+
+fn drop_clean_cache() {
+    unsafe { libc_sync(); }
+    let _ = std::fs::write("/proc/sys/vm/drop_caches", "3\n");
+}
+extern "C" { #[link_name = "sync"] fn libc_sync(); }
+
+fn floor_report(name: &str, reached: bool, why: String, cnt: usize, want: usize, er: i32, st: i32, kills: i64, extra: String) -> u32 {
+    let m = format!("{why} written={cnt}/{want} MiB errno={er} status={st:#x} oom_kills+={kills} {extra}");
+    if !reached { println!("{name}: NOTREACHED {m}"); return 0; }
+    if st == 0 && er == 0 && cnt == want && kills == 0 { pass(name, m) } else { fail(name, m) }
+}
+
+/// (a) free-low: tmpfs holds ~RAM/4 of dirty (unreclaimable) pages, anonymous memory pins free down to RAM/16
+/// (under hard_floor = RAM/12, pagecache.rs:217), then a further 13 MiB goes to tmpfs. make_room(1,false)
+/// (pagecache.rs:1007) can reclaim nothing clean, so on unfixed code it refuses (fill_write, filemap.rs:465).
+fn case_tmpfs_floor_a() -> u32 {
+    let base = kmem();
+    let total_mib = base.total as usize * 4 / 1024;
+    drop_clean_cache();
+    let fill = total_mib / 4;
+    let (st0, n0, e0, _) = write_mib("/dev/shm/oomfloor_fill", fill, false);
+    if st0 != 0 || e0 != 0 || n0 != fill {
+        let _ = std::fs::remove_file("/dev/shm/oomfloor_fill");
+        return floor_report("tmpfs_floor_a", false, format!("fill failed at {n0}/{fill} MiB errno={e0}"), 0, 13, 0, 0, 0, String::new());
+    }
+    let (pinner, rfd) = spawn_pinner(base.total / 16);
+    std::thread::sleep(Duration::from_millis(300));
+    let kills0 = kmem().ctr.get("oom_kills").copied().unwrap_or(0);
+    let k = kmem();
+    let floor = base.total / 12;
+    let (shmem, cached) = (meminfo("Shmem:"), meminfo("Cached:"));
+    let (st, cnt, er, secs) = write_mib("/dev/shm/oomfloor", 13, false);
+    unsafe { kill(pinner, SIGKILL); }
+    let _ = reap(pinner);
+    unsafe { close(rfd); }
+    let _ = std::fs::remove_file("/dev/shm/oomfloor");
+    let _ = std::fs::remove_file("/dev/shm/oomfloor_fill");
+    let kills = kmem().ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
+    let reached = k.free < floor && k.free > k.reserve;
+    let extra = format!("free_at_start={} MiB (hard_floor {} MiB reserve {} MiB) tmpfs={fill} MiB Shmem={}kB Cached={}kB {secs:.1}s",
+        k.free * 4 / 1024, floor * 4 / 1024, k.reserve * 4 / 1024, shmem, cached);
+    floor_report("tmpfs_floor_a", reached, if reached { "state reached".into() } else { "free not in (reserve, hard_floor)".into() }, cnt, 13, er, st, kills, extra)
+}
+
+/// (b) cache-cap: tmpfs mounted size=3/4 RAM (above the RAM/2 cache cap, pagecache.rs:200, so ENOSPC cannot be
+/// the cause), memory plentiful; write RAM/2 + 13 MiB. At cached + 1 > cap make_room(1,false) refuses
+/// (pagecache.rs:1021) although nothing is short.
+fn case_tmpfs_floor_b() -> u32 {
+    let c = |s: &str| std::ffi::CString::new(s).unwrap();
+    let base = kmem();
+    let total_mib = base.total as usize * 4 / 1024;
+    drop_clean_cache();
+    let (dir, fsn) = (c("/tmp/oomcapb"), c("tmpfs"));
+    let opt = c(&format!("size={}m", total_mib * 3 / 4));
+    unsafe { mkdir(dir.as_ptr(), 0o755); }
+    if unsafe { mount(fsn.as_ptr(), dir.as_ptr(), fsn.as_ptr(), 0, opt.as_ptr() as *const _) } != 0 {
+        let e = errno(); unsafe { rmdir(dir.as_ptr()); }
+        return fail("tmpfs_floor_b", format!("mount failed errno={e}"));
+    }
+    let kills0 = kmem().ctr.get("oom_kills").copied().unwrap_or(0);
+    let free0 = kmem().free;
+    let cap = total_mib / 2;
+    let want = cap + 13;
+    let (st, cnt, er, secs) = write_mib("/tmp/oomcapb/f", want, false);
+    let k = kmem();
+    let (shmem, cached) = (meminfo("Shmem:"), meminfo("Cached:"));
+    let kills = k.ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
+    let _ = std::fs::remove_file("/tmp/oomcapb/f");
+    unsafe { umount(dir.as_ptr()); rmdir(dir.as_ptr()); }
+    // reached: the file went past the cap (RAM/2) without a refusal below it, or was refused at/after ~cap
+    let reached = true; // any refusal here, below or at the cap, with free memory plentiful is the finding
+    let extra = format!("free_at_start={} MiB cap={cap} MiB size=3/4 RAM Shmem={shmem}kB Cached={cached}kB {secs:.1}s", free0 * 4 / 1024);
+    floor_report("tmpfs_floor_b", reached, if reached { "state reached".into() } else { "refused before the cache cap".into() }, cnt, want, er, st, kills, extra)
+}
+
 fn case_after(base_free: i64) -> u32 {
     std::thread::sleep(Duration::from_secs(3));
     let mut bad = Vec::new();
@@ -934,6 +1053,8 @@ fn main() {
     if on("trunc_big") { f += case_trunc_big(); }
     if on("write_pressure") { f += case_write_pressure(); }
     if on("tmpfs_floor") { f += case_tmpfs_floor(); }
+    if on("tmpfs_floor_a") { f += case_tmpfs_floor_a(); }
+    if on("tmpfs_floor_b") { f += case_tmpfs_floor_b(); }
     if on("tmpfs_cap") { f += case_tmpfs_cap(); }
     if on("tmpfs_fill") { f += case_tmpfs_fill(); }
     if on("pagecache_fill") { f += case_pagecache_fill(); }
