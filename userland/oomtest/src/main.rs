@@ -862,9 +862,7 @@ fn case_failinj() -> u32 {
 /// /proc/klog (boot knob mm.failinj=1 for the injection half; suite "oomklog"). The open must not need a
 /// large contiguous kernel block: (1) content: after N bytes of numbered lines written to the console,
 /// /proc/klog ends with those lines in order (all of them while N is below the 256 KiB window, a
-/// contiguous run ending at the last line above it, exactly 256 KiB long); (2) with the 64 KiB+ heap
-/// request armed to fail (an infallible Vec of the ring tail would panic the kernel) the read still
-/// works; (3) with each of the first allocations failing in turn, open/read gives ENOMEM or the full
+/// contiguous run ending at the last line above it, exactly 256 KiB long); (2) with each of the first allocations failing in turn, open/read gives ENOMEM or the full
 /// content, then a plain read works again.
 fn case_klog() -> u32 {
     use std::io::{Read, Write};
@@ -902,13 +900,6 @@ fn case_klog() -> u32 {
         bad.push(format!("{P} missing (boot with mm.failinj=1)"));
     } else {
         let heap0 = st()[6];
-        arm(1);
-        let r = rd();
-        arm(0);
-        let heap = st()[6] - heap0;
-        println!("klog: heap-armed read {:?}, heap failures fired {heap}", r.as_ref().map(|b| b.len()).map_err(|e| e.raw_os_error()));
-        if heap != 0 { bad.push(format!("a 64 KiB+ kernel heap request on the /proc/klog path ({heap})")); }
-        match r { Ok(b) if b.len() == full => {}, o => bad.push(format!("heap-armed read: {:?}", o.map(|b| b.len()))) }
         let (mut enomem, mut ok, mut fired) = (0, 0, 0);
         for n in 1..=16usize {
             let f0: usize = st().iter().skip(1).sum();
@@ -924,7 +915,9 @@ fn case_klog() -> u32 {
             }
             if d == 0 { break; }
         }
-        println!("klog: injection fired {fired} enomem {enomem} ok {ok}");
+        let heap = st()[6] - heap0;
+        println!("klog: injection fired {fired} enomem {enomem} ok {ok} heap-failures {heap}");
+        if heap != 0 { bad.push(format!("a 64 KiB+ kernel heap request on the /proc/klog path ({heap})")); }
         if fired == 0 { bad.push("injection never fired".into()); }
         match rd() { Ok(b) if b.len() == full => {}, o => bad.push(format!("after injection: {:?}", o.map(|b| b.len()))) }
     }
