@@ -71,6 +71,10 @@ def _get(url, timeout=120):
         with urllib.request.urlopen(url, timeout=timeout) as r:
             return r.read()
     except Exception as e:
+        if shutil.which("curl"):         # python's TLS store can be missing (macOS system python)
+            p = subprocess.run(["curl", "-fsSL", "--max-time", str(timeout), url], capture_output=True)
+            if p.returncode == 0:
+                return p.stdout
         raise InfraError(f"download of {url} failed: {e}")
 
 
@@ -342,7 +346,11 @@ def _modules(files):
 # ---------------------------------------------------------------- the VM
 
 def _qemu(arch):
-    cands = [os.environ.get("LINUXTOOL_QEMU"), shutil.which(f"qemu-system-{arch}"),
+    if os.environ.get("LINUXTOOL_QEMU"):
+        if not os.path.exists(os.environ["LINUXTOOL_QEMU"]):
+            raise InfraError(f"LINUXTOOL_QEMU={os.environ['LINUXTOOL_QEMU']} does not exist")
+        return os.environ["LINUXTOOL_QEMU"]
+    cands = [shutil.which(f"qemu-system-{arch}"),
              f"/opt/homebrew/bin/qemu-system-{arch}", f"/usr/local/bin/qemu-system-{arch}"]
     for c in cands:
         if c and os.path.exists(c):
