@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""virglsessiontest.py <audio|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|minimize|notifpanel|flathub|storeclick|coreutils>
+"""virglsessiontest.py <audio|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|gpuevneg|minimize|notifpanel|flathub|storeclick|coreutils>
 
 Runs one of the virgl-COSMIC-session suites (or, for coreutils, the brush-guest
 coreutils suite) as a `host:` script of runtests.py; arch from LEANDROS_TEST_ARCH
@@ -114,6 +114,9 @@ elif name == "bttest":
 elif name == "udevhot":
     ok = run([py, f"{HERE}/udevhottest.py"]).returncode == 0
 elif name == "gpuev":
+    ok = run([py, f"{HERE}/gpuevtest.py"]).returncode == 0
+elif name == "gpuevneg":
+    env["GPUEV_NEGATIVE"] = "1"   # negative control: passes only when gpuev goes red on a tiny-skia cosmic-files
     ok = run([py, f"{HERE}/gpuevtest.py"]).returncode == 0
 elif name == "hpdudev":
     ok = run([py, f"{HERE}/hpdudevtest.py", arch, f"hpdudev-{arch}"]).returncode == 0

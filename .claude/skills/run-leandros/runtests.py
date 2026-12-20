@@ -916,6 +916,7 @@ SUITES = {
     "bttest": ["host:virglsessiontest.py bttest"],
     "udevhot": ["host:virglsessiontest.py udevhot"],
     "gpuev": ["host:virglsessiontest.py gpuev"],
+    "gpuevneg": ["host:virglsessiontest.py gpuevneg"],
     "autologin": ["host:autologintest.py"],
     "minimize": ["host:virglsessiontest.py minimize"],
     "notifpanel": ["host:virglsessiontest.py notifpanel"],
