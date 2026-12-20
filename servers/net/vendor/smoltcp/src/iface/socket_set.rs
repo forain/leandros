@@ -220,6 +220,21 @@ impl<'a> SocketSet<'a> {
         Some(it.socket)
     }
 
+    /// Make the next `add` infallible: when no slot is free, grow the owned
+    /// storage with a fallible reservation. False when memory is short (the
+    /// caller reports ENOMEM); `add` then does not reallocate. Always true for
+    /// borrowed storage with a free slot.
+    #[cfg(feature = "alloc")]
+    pub fn try_reserve_slot(&mut self) -> bool {
+        if self.added.try_reserve(1).is_err() { return false; }
+        for k in self.kinds.iter_mut() { if k.try_reserve(1).is_err() { return false; } }
+        if self.sockets.iter().any(|s| s.inner.is_none()) { return true; }
+        match &mut self.sockets {
+            ManagedSlice::Borrowed(_) => false,
+            ManagedSlice::Owned(sockets) => sockets.try_reserve(1).is_ok(),
+        }
+    }
+
     /// Add a socket to the set, and return its handle.
     ///
     /// # Panics

@@ -3005,11 +3005,13 @@ impl NetStack {
     /// Free a socket: now, or once its last ring reservation commits when it
     /// is pinned. The only way to remove one (see `sockfree`).
     /// Add a raw ICMP socket: an observer of this stack's frames (`lotap`).
-    pub fn add_raw(&mut self, socket: icmp::Socket<'static>) -> SocketHandle {
+    /// None when the socket table cannot grow (memory short): ENOMEM for the caller.
+    pub fn try_add_raw(&mut self, socket: icmp::Socket<'static>) -> Option<SocketHandle> {
+        if !self.socket_set.try_reserve_slot() { return None; }
         let h = self.socket_set.add(socket);
         self.lo_tap.note_open(h);
         if self.loopback_dev.is_some() { lotap::obs_add(); }
-        h
+        Some(h)
     }
 
     /// No raw socket or tap observes this loopback stack's frames (the gate for placed segments).
@@ -4926,7 +4928,7 @@ fn handle_socket(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> 
                 let rx_buffer = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 16], alloc::vec![0; 16384]);
                 let tx_buffer = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 4], alloc::vec![0; 2048]);
                 let mut socket = icmp::Socket::new(rx_buffer, tx_buffer);
-                if socket.bind(icmp::Endpoint::Raw).is_ok() { made = Some(s.add_raw(socket)); }
+                if socket.bind(icmp::Endpoint::Raw).is_ok() { made = s.try_add_raw(socket); }
             }
             drop(stack);
             if let Some(socket_handle) = made {
@@ -5579,6 +5581,7 @@ fn udp_migrate(pid: u32, fd: usize, handle: SocketHandle, from: Sid, to: Sid) ->
         socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
         socket.set_owner(tbl.socks[slot].ofd);
         { let so = sock_opts(tbl.socks[slot].ofd); socket.set_recverr(so.recv & RECV_ERR != 0 || so.recv6 & RECV6_ERR != 0); }
+        if !s.socket_set.try_reserve_slot() { return false; }
         s.socket_set.add(socket)
     };
     {
@@ -5703,6 +5706,7 @@ fn udp_materialize(pid: u32, slot: usize, dest: Option<IpAddress>, scope: u32, s
         socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
         socket.set_owner(tbl.socks[slot].ofd);
         { let so = sock_opts(tbl.socks[slot].ofd); socket.set_recverr(so.recv & RECV_ERR != 0 || so.recv6 & RECV6_ERR != 0); }
+        if !s.socket_set.try_reserve_slot() { return Err(-12); }
         s.socket_set.add(socket)
     };
     tbl.socks[slot].bound_port = port;
@@ -6029,6 +6033,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
                 // resets the socket's timers. The keepalive timeout waits for
                 // the handshake (tcp_connect_status).
                 apply_tcp_opts(&mut socket, sock_opts(tbl.socks[slot].ofd), false);
+                if !s.socket_set.try_reserve_slot() { return err_reply(-12); }
                 let handle = s.socket_set.add(socket);
                 tbl.socks[slot].state = SockState::InetConnected {
                     socket_handle: handle, remote_endpoint: Some(remote_endpoint), sid };
@@ -6043,6 +6048,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
                 socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
                 socket.set_owner(tbl.socks[slot].ofd);
         { let so = sock_opts(tbl.socks[slot].ofd); socket.set_recverr(so.recv & RECV_ERR != 0 || so.recv6 & RECV6_ERR != 0); }
+                if !s.socket_set.try_reserve_slot() { return err_reply(-12); }
                 let handle = s.socket_set.add(socket);
                 tbl.socks[slot].state = SockState::InetConnected {
                     socket_handle: handle, remote_endpoint: Some(remote_endpoint), sid };
@@ -6655,6 +6661,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             if ttl != 0 { socket.set_hop_limit(Some(ttl)); }
             let raw6 = sock_is_raw;
             if socket.bind(if raw6 { icmp::Endpoint::Raw } else { icmp::Endpoint::Ident(ident) }).is_err() { return err_reply(-22); }
+            if !s.socket_set.try_reserve_slot() { return err_reply(-12); }
             let socket_handle = s.socket_set.add(socket);
             let result = s.socket_set.get_mut::<icmp::Socket>(socket_handle).send_slice(&data, dest_ip);
             drop(stack);
@@ -6734,7 +6741,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                             let rx_buffer = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 16], alloc::vec![0; 16384]);
                             let tx_buffer = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 4], alloc::vec![0; 2048]);
                             let mut ns2 = icmp::Socket::new(rx_buffer, tx_buffer);
-                            if ns2.bind(icmp::Endpoint::Raw).is_ok() { made = Some(s2.add_raw(ns2)); }
+                            if ns2.bind(icmp::Endpoint::Raw).is_ok() { made = s2.try_add_raw(ns2); }
                         }
                         drop(st2);
                         if let Some(h2) = made {

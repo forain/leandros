@@ -75,6 +75,7 @@ pub(crate) fn adopt(sid: Sid) -> usize {
                 if fam.is_some() { socket.set_family(fam); }
                 socket.set_reuseport(sock_opts(ofd).reuseport);
                 socket.set_owner(ofd);
+                if !s.socket_set.try_reserve_slot() { return false; }
                 s.socket_set.add(socket)
             };
             // Commit only into a server that is still a wildcard one and
@@ -146,6 +147,7 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: 
         // SO_REUSEPORT: the group's unicast spreading (smoltcp's demux).
         socket.set_reuseport(sock_opts(ofd).reuseport);
         socket.set_owner(ofd);
+        if !s.socket_set.try_reserve_slot() { continue; }
         hs[sid as usize] = Some(s.socket_set.add(socket));
     }
     { let mut m = MIRRORS.lock(); m.insert(ofd, hs); MIRRORS_N.store(m.len(), core::sync::atomic::Ordering::Release); }

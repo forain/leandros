@@ -134,6 +134,7 @@ fn listen_ep(local: IpEndpoint) -> IpListenEndpoint {
 
 /// A fresh LISTEN socket for `ep` in `set`.
 fn new_arm(set: &mut SocketSet<'static>, ep: IpListenEndpoint, fam: Option<IpVersion>, cap: usize) -> Option<SocketHandle> {
+    if !set.try_reserve_slot() { return None; }
     let mut socket = new_tcp_socket(set, cap);
     socket.set_family(fam);
     socket.listen(ep).ok()?;

@@ -72,6 +72,7 @@ pub fn probe(dest: [u8; 4]) -> bool {
         let tx = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 4], alloc::vec![0; 512]);
         let mut sock = icmp::Socket::new(rx, tx);
         if sock.bind(icmp::Endpoint::Ident(IDENT)).is_err() { return false; }
+        if !s.socket_set.try_reserve_slot() { return false; }
         *pg = Some(Probe { sid, h: s.socket_set.add(sock), seq: 0 });
     }
     let p = pg.as_mut().unwrap();
