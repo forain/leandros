@@ -742,32 +742,38 @@ fn hog_hold(wfd: i32, reserve: i64, margin: i64) -> ! {
     loop { thread::sleep(Duration::from_secs(1)); }
 }
 
-/// Grow kernel-held memory until the kernel has handed out `target` pages in total (free-page drops summed, so
-/// the memory a killed hog returns does not cancel them): TCP sockets (their rings are allocated eagerly and
-/// the minimum fallback is infallible), an epoll item and a pipe each. Returns (iterations, errno that
-/// stopped it, 0 = target reached).
-fn grow_kernel(target: i64) -> (usize, i32) {
+/// Grow kernel-held memory until free memory is really gone (below a quarter of the reserve), then keep going for
+/// a while so a kill and the recovery are exercised. Per iteration: a loopback TCP connection (both socket rings
+/// are allocated for it), a pipe with a 1 MiB ring written non-blocking, and an epoll item. A clean refusal
+/// (ENOMEM/ENOBUFS) of the kernel ends it too. Returns (iterations, errno, 0 = ran its course).
+fn grow_kernel(reserve: i64) -> (usize, i32) {
+    #[repr(C)] struct SockAddrIn { fam: u16, port: u16, addr: u32, zero: [u8; 8] }
+    extern "C" { fn bind(fd: i32, a: *const SockAddrIn, l: u32) -> i32; fn listen(fd: i32, n: i32) -> i32; fn connect(fd: i32, a: *const SockAddrIn, l: u32) -> i32; }
     unsafe { setrlimit(7, &[1 << 20, 1 << 20]); } // RLIMIT_NOFILE
     let ep = unsafe { epoll_create1(0) };
     if ep < 0 { return (0, errno()); }
-    let mut consumed = 0i64;
-    let mut prev = kmem().free;
-    let mut n = 0usize;
+    let sa = SockAddrIn { fam: 2, port: 0x3a1f, addr: 0x0100007f, zero: [0; 8] }; // 127.0.0.1:8000 + (network order)
+    let ls = unsafe { socket(2, 1, 0) };
+    unsafe { bind(ls, &sa, 16); listen(ls, 4096); }
+    let buf = vec![0xa5u8; 1 << 20];
+    let t0 = Instant::now();
+    let (mut n, mut after) = (0usize, 0usize);
     loop {
-        if consumed >= target { return (n, 0); }
-        if n >= 20000 { return (n, 0); }
-        let s = unsafe { socket(2, 1, 0) };
-        if s < 0 { return (n, errno()); }
+        if t0.elapsed().as_secs() > 60 || n >= 200_000 || after >= 400 { return (n, 0); }
+        let c = unsafe { socket(2, 1, 0) };
+        if c < 0 { return (n, errno()); }
+        unsafe { fcntl(c, 4, 0x800); connect(c, &sa, 16); }
         let mut p = [0i32; 2];
         if unsafe { pipe(p.as_mut_ptr()) } != 0 { return (n, errno()); }
-        for fd in [s, p[0]] {
-            let mut ev = [0u8; 16];
-            ev[0] = 1; // EPOLLIN
-            if unsafe { epoll_ctl(ep, 1, fd, ev.as_mut_ptr()) } != 0 { return (n, errno()); }
-        }
+        unsafe { fcntl(p[1], 1031, 1 << 20); fcntl(p[1], 4, 0x800); write(p[1], buf.as_ptr(), buf.len()); }
+        let mut ev = [0u8; 16];
+        ev[0] = 1; // EPOLLIN
+        if unsafe { epoll_ctl(ep, 1, p[0], ev.as_mut_ptr()) } != 0 { return (n, errno()); }
         n += 1;
-        let k = kmem();
-        if k.ok { if k.free < prev { consumed += prev - k.free; } prev = k.free; }
+        if n % 8 == 0 {
+            let k = kmem();
+            if k.ok && (k.free < reserve / 4 || after > 0) { after += 8; }
+        }
     }
 }
 
@@ -787,7 +793,7 @@ fn case_kheap_pressure() -> u32 {
     let start = kmem();
     let mut bad = Vec::new();
     // more growth than there is free memory, so only a kill (or a clean refusal) can end it
-    let cap = start.free * 3 / 2; // pages: more growth than there is free memory
+    let cap = base.reserve; // the grower runs until free < reserve/4, then 400 more iterations
     let mut gp = [0i32; 2];
     unsafe { pipe(gp.as_mut_ptr()); }
     let t0 = Instant::now();
@@ -832,8 +838,8 @@ fn case_kheap_pressure() -> u32 {
     let slack = k.total / 50 + 4096;
     if base.free - k.free > slack { bad.push(format!("leaked {} KiB (slack {} KiB)", (base.free - k.free) * 4, slack * 4)); }
     let kills = k.ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
-    let m = format!("hog_killed={hog_killed} grower_killed={g_killed} grew={gn} iterations (target {} MiB) errno={ger} oom_kills=+{kills} free_pages {} -> {} -> {} {secs:.1}s {}",
-        cap * 4 / 1024, base.free, start.free, k.free, bad.join("; "));
+    let m = format!("hog_killed={hog_killed} grower_killed={g_killed} grew={gn} iterations errno={ger} oom_kills=+{kills} free_pages {} -> {} -> {} {secs:.1}s {}",
+        base.free, start.free, k.free, bad.join("; "));
     if bad.is_empty() { pass("kheap_pressure", m) } else { fail("kheap_pressure", m) }
 }
 
