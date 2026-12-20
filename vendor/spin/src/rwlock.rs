@@ -305,6 +305,7 @@ impl<T: ?Sized, R> RwLock<T, R> {
             self.lock.fetch_sub(READER, Ordering::Release);
             None
         } else {
+            crate::held::rw(true);
             Some(RwLockReadGuard {
                 lock: &self.lock,
                 data: unsafe { &*self.data.get() },
@@ -347,6 +348,7 @@ impl<T: ?Sized, R> RwLock<T, R> {
     pub unsafe fn force_read_decrement(&self) {
         debug_assert!(self.lock.load(Ordering::Relaxed) & !WRITER > 0);
         self.lock.fetch_sub(READER, Ordering::Release);
+        crate::held::rw(false);
     }
 
     /// Force unlock exclusive write access.
@@ -361,6 +363,7 @@ impl<T: ?Sized, R> RwLock<T, R> {
     pub unsafe fn force_write_unlock(&self) {
         debug_assert_eq!(self.lock.load(Ordering::Relaxed) & !(WRITER | UPGRADED), 0);
         self.lock.fetch_and(!(WRITER | UPGRADED), Ordering::Release);
+        crate::held::rw(false);
     }
 
     #[inline(always)]
@@ -375,6 +378,7 @@ impl<T: ?Sized, R> RwLock<T, R> {
         )
         .is_ok()
         {
+            crate::held::rw(true);
             Some(RwLockWriteGuard {
                 phantom: PhantomData,
                 inner: self,
@@ -413,6 +417,7 @@ impl<T: ?Sized, R> RwLock<T, R> {
     #[inline]
     pub fn try_upgradeable_read(&self) -> Option<RwLockUpgradableGuard<T, R>> {
         if self.lock.fetch_or(UPGRADED, Ordering::Acquire) & (WRITER | UPGRADED) == 0 {
+            crate::held::rw(true);
             Some(RwLockUpgradableGuard {
                 phantom: PhantomData,
                 inner: self,
@@ -583,6 +588,7 @@ impl<'rwlock, T: ?Sized, R> RwLockUpgradableGuard<'rwlock, T, R> {
     pub fn downgrade(self) -> RwLockReadGuard<'rwlock, T> {
         // Reserve the read guard for ourselves
         self.inner.acquire_reader();
+        crate::held::rw(true);
 
         let inner = self.inner;
 
@@ -643,6 +649,7 @@ impl<'rwlock, T: ?Sized, R> RwLockWriteGuard<'rwlock, T, R> {
     pub fn downgrade(self) -> RwLockReadGuard<'rwlock, T> {
         // Reserve the read guard for ourselves
         self.inner.acquire_reader();
+        crate::held::rw(true);
 
         let inner = self.inner;
 
@@ -758,6 +765,7 @@ impl<'rwlock, T: ?Sized> Drop for RwLockReadGuard<'rwlock, T> {
     fn drop(&mut self) {
         debug_assert!(self.lock.load(Ordering::Relaxed) & !(WRITER | UPGRADED) > 0);
         self.lock.fetch_sub(READER, Ordering::Release);
+        crate::held::rw(false);
     }
 }
 
@@ -768,6 +776,7 @@ impl<'rwlock, T: ?Sized, R> Drop for RwLockUpgradableGuard<'rwlock, T, R> {
             UPGRADED
         );
         self.inner.lock.fetch_sub(UPGRADED, Ordering::AcqRel);
+        crate::held::rw(false);
     }
 }
 
@@ -780,6 +789,7 @@ impl<'rwlock, T: ?Sized, R> Drop for RwLockWriteGuard<'rwlock, T, R> {
         self.inner
             .lock
             .fetch_and(!(WRITER | UPGRADED), Ordering::Release);
+        crate::held::rw(false);
     }
 }
 

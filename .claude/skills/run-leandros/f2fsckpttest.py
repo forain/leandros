@@ -19,6 +19,9 @@ count, cut plain and cut cfg as three commands (lane slowsplit), each on its own
 --cpfsync [--n N] (lane vblkchunk) concurrent fsyncs during checkpoints: a guest 40 MiB writer loop (pressure
          checkpoints) plus 4 loops that create file cpf/f<k>.<n> (content n), fsync it and print `ACK k n`; the
          host SIGKILLs the machine a few seconds in, fsck, and after recovery every acked file must exist whole.
+--cpseq (lane cpseqfix) boots with `f2fs.cpfail=3` (every checkpoint snapshot AND the emergency commit fail, nothing is
+         written): 4 dirty files are fsynced concurrently and once more afterwards; every fsync must fail (EIO), none
+         may return 0. After a hard kill (cmdline back to no knob) any file whose fsync returned 0 must hold its data.
 --rfnid (lane rfnat) roll-forward NAT owner: create f (1 block), sync; a 2000-block fsync'ed dd allocates
          an indirect node after the last checkpoint; the host SIGKILLs right after the ACK. After recovery
          (serial shows the roll-forward line) mount, umount; our fsck and Linux fsck.f2fs --dry-run must be clean.
@@ -48,6 +51,8 @@ os.environ.pop("LEANDROS_USB_STICK", None)
 sys.path.insert(0, HERE)
 import driver  # noqa: E402
 import imgclone  # noqa: E402
+import linuxtool  # noqa: E402
+linuxtool.install_infra_hook()
 
 
 def relabel(img):
@@ -68,10 +73,9 @@ def fsck(img, strict_leaks):
 
 
 def linux_fsck(img):
-    """Read-only Linux fsck.f2fs on the image: (clean, summary). Skipped (clean) if the tool is missing."""
-    if not shutil.which("fsck.f2fs"):
-        return True, "fsck.f2fs not installed (skipped)"
-    r = subprocess.run(["fsck.f2fs", "--dry-run", img], capture_output=True, text=True, timeout=600)
+    """Read-only Linux fsck.f2fs on the image: (clean, summary). The native tool, else a Linux VM (linuxtool);
+    a tool or VM failure is an infrastructure error (exit 3), never a pass."""
+    r = linuxtool.run(["fsck.f2fs", "--dry-run", img], [img], timeout=600)
     bad = [l for l in (r.stdout + r.stderr).splitlines() if "[ASSERT]" in l or "[Fail]" in l or "unreachable" in l]
     return r.returncode == 0 and not bad, "; ".join(bad[:6])
 
@@ -89,6 +93,7 @@ def main(argv):
 def _main(argv):
     arch = os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
     n, do_count, do_cut, do_cpf, do_rfn = 100, True, True, False, False
+    do_cps = False
     cpfail = 0
     cut_modes = ("plain", "cfg")
     i = 0
@@ -104,11 +109,13 @@ def _main(argv):
             do_count = False
         elif a == "--cpfsync":
             do_cpf = True; do_count = False; do_cut = False
+        elif a == "--cpseq":
+            do_cps = True; do_count = False; do_cut = False; cpfail = 3
         elif a == "--rfnid":
             do_rfn = True; do_count = False; do_cut = False
         elif a == "--cpfail":
             cpfail = int(argv[i + 1]); i += 1
-            if cpfail not in (1, 2):
+            if cpfail not in (1, 2, 3):
                 sys.exit(__doc__)
         elif a == "--cut-mode":
             cut_modes = (argv[i + 1],); do_count = False; i += 1
@@ -155,7 +162,8 @@ def _main(argv):
             return False
         return True
 
-    if cpfail and do_cpf:
+    bimg = None
+    if cpfail and (do_cpf or do_cps):
         src = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
         bimg = os.path.join(out, f"boot-{arch}.img")
         if os.path.exists(bimg):
@@ -286,7 +294,7 @@ def _main(argv):
             finally:
                 ser.close()
             slog = ""
-            if cpfail:
+            if cpfail and do_cpf:
                 try:
                     slog = open(driver.SERIAL_FULL_LOG, errors="replace").read()
                 except OSError:
@@ -309,6 +317,39 @@ def _main(argv):
             ok, detail = fsck(img, strict_leaks=False)
             print(f"cpfsync iter {it}: killed after {sum(acked.values())} acked fsyncs; fsck of the crashed image: {'PASS' if ok else 'FAIL'}\n    {detail}", flush=True)
             if not ok: fails.append(f"cpfsync iter {it}: fsck of the crashed image")
+    if do_cps:
+        boot()
+        if mount():
+            guest = ("mkdir -p /mnt/ck/cs; for k in 1 2 3 4; do echo data$k > /mnt/ck/cs/f$k; done; "
+                     "for k in 1 2 3 4; do (sync /mnt/ck/cs/f$k; echo RC $k $?) & done; wait; "
+                     "sync /mnt/ck/cs/f1; echo RC 5 $?; echo CS_DONE")
+            o = run(guest, 240)
+            rcs = {int(m.group(1)): int(m.group(2)) for m in re.finditer(r"RC (\d) (\d+)", o)}
+            slog = open(driver.SERIAL_FULL_LOG, errors="replace").read() if os.path.exists(driver.SERIAL_FULL_LOG) else ""
+            armed = "cpfail test armed: mode 3" in slog
+            good = [k for k, v in rcs.items() if v == 0]
+            print(f"cpseq: armed={armed} fsync rcs {rcs}: {'PASS' if len(rcs) == 5 and not good else 'FAIL'}", flush=True)
+            if not armed:
+                fails.append("cpseq: knob not armed")
+            if len(rcs) != 5 or good:
+                fails.append(f"cpseq: fsync returned 0 for {good} (rcs {rcs}): {o[-300:]!r}")
+            hard_kill()
+            subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), bimg, "f2fs.cpfail=0"],
+                           check=True, stdout=subprocess.DEVNULL)
+            ok, detail = fsck(img, strict_leaks=False)
+            print(f"cpseq: fsck of the crashed image: {'PASS' if ok else 'FAIL'}\n    {detail}", flush=True)
+            if not ok: fails.append("cpseq: fsck of the crashed image")
+            boot()
+            if mount():
+                for k in good:
+                    nm = k if k <= 4 else 1
+                    o = run(f"echo CHK $(cat /mnt/ck/cs/f{nm}) ENDCHK", 60)
+                    if f"CHK data{nm} ENDCHK" not in o:
+                        fails.append(f"cpseq: f{nm} fsynced OK but lost: {o[-200:]!r}")
+                run("umount /mnt/ck && echo UMOUNT_OK", 120)
+            driver.cmd_stop()
+        else:
+            hard_kill()
     if do_rfn:
         boot()
         if mount():

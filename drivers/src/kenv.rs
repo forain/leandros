@@ -161,6 +161,9 @@ pub fn hotplug(minor: u8) { ::evdev_server::hp_drm_change(minor) }
 /// here once the kernel uevent socket lands.
 pub fn drm_hotplug(minor: u8, _conn: u32) { hotplug(minor) }
 
+/// True when some VT has a DRM master (the module build answers through `kapi_drm_any_master`).
+pub fn any_master() -> bool { crate::drm_device_interface::any_master() }
+
 /// Pi 5 board services of the Wi-Fi chip (SDIO2 pin mux, WL_REG_ON, factory MAC). The module build
 /// answers the same functions through `kapi_pi5_pins` and `kapi_board_mac`.
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]

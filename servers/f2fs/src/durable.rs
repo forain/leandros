@@ -409,6 +409,8 @@ fn rf_full_note() {
 /// `f2fs.cpfail=1` (test only): on the volume mounted under /mnt every third
 /// `cp_prepare` fails as if memory or journal space had run out, which forces
 /// the emergency (zero-copy) commit path. `f2fs.cpfail=2`: every `cp_prepare` fails.
+/// `f2fs.cpfail=3`: every `cp_prepare` AND every emergency commit fails (nothing
+/// is written, every block stays dirty): fsync must report EIO (lane cpseqfix).
 pub(crate) static EVICT_UNFLUSHED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static CPFAIL_DEV: atomic::AtomicUsize = atomic::AtomicUsize::new(usize::MAX);
 static CPFAIL_N: atomic::AtomicU64 = atomic::AtomicU64::new(0);
@@ -417,11 +419,14 @@ static CPFAIL_MODE: atomic::AtomicU8 = atomic::AtomicU8::new(1);
 pub(crate) fn crash_arm(dev: usize, mount_point: &str) {
     if !mount_point.starts_with("/mnt/") { return; }
     RFDROP_DEV.store(dev, atomic::Ordering::SeqCst);
-    if let Some(m @ (1 | 2)) = drivers::nvidia_probe::cmdline_opt("f2fs.cpfail") {
+    if let Some(m @ (1 | 2 | 3)) = drivers::nvidia_probe::cmdline_opt("f2fs.cpfail") {
         CPFAIL_MODE.store(m as u8, atomic::Ordering::SeqCst);
         CPFAIL_DEV.store(dev, atomic::Ordering::SeqCst);
-        dbg_str(if m == 1 { "[F2FS] cpfail test armed: mode 1 (every 3rd checkpoint snapshot fails)\n" }
-                else { "[F2FS] cpfail test armed: mode 2 (every checkpoint snapshot fails)\n" });
+        dbg_str(match m {
+            1 => "[F2FS] cpfail test armed: mode 1 (every 3rd checkpoint snapshot fails)\n",
+            2 => "[F2FS] cpfail test armed: mode 2 (every checkpoint snapshot fails)\n",
+            _ => "[F2FS] cpfail test armed: mode 3 (every checkpoint and emergency commit fails)\n",
+        });
     }
     if let Some(k) = drivers::nvidia_probe::cmdline_opt("f2fs.cpunk") {
         CPUNK_LEFT.store(k, atomic::Ordering::SeqCst);
@@ -1151,7 +1156,7 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     settle(ms);
     crate::lx_cp_prep(ms);
     if CPFAIL_DEV.load(atomic::Ordering::Relaxed) == ms.dev
-        && (CPFAIL_MODE.load(atomic::Ordering::Relaxed) == 2
+        && (CPFAIL_MODE.load(atomic::Ordering::Relaxed) >= 2
             || CPFAIL_N.fetch_add(1, atomic::Ordering::Relaxed) % 3 == 2) { return Err(()); }
     let c = &ms.cache;
     let mut idx: Vec<usize> = Vec::new();
@@ -1582,6 +1587,11 @@ fn tree(ms: &mut MountState, ino: u32) -> (Vec<(u32, u32)>, Vec<(u32, u32, u16)>
         }
     }
     (nodes, data)
+}
+
+/// Number of `NEW_ADDR` (fallocate reservation) slots in a `tree()` data list.
+fn count_resv(data: &[(u32, u32, u16)]) -> u64 {
+    data.iter().filter(|d| d.0 == crate::NEW_ADDR).count() as u64
 }
 
 /// lxchain: report a violated invariant once and close the era (fail closed).
@@ -2095,10 +2105,27 @@ fn sit_set(ms: &mut MountState, a: u32, used: bool) {
     }
 }
 
+/// Is the volume's label (UTF-16 in the superblock) exactly the ASCII `name`?
+fn label_is(ms: &mut MountState, name: &[u8]) -> bool {
+    let b = ms.cache.read(ms.dev, 0);
+    (0..=name.len()).all(|i| crate::r16(b, 1024 + 124 + 2 * i) == name.get(i).map_or(0, |&c| c as u16))
+}
+
 /// Roll the durable pack's records forward into the cache (called at mount,
 /// after the journal replay, before the mount checkpoint). Returns how many
 /// records were applied.
 pub(crate) fn recover(ms: &mut MountState, rf_start: u32, tail: u32) -> u32 {
+    // Test only (`f2fs.ownerbug=1`, lane f2fsowner): the pre-113ac8964 NAT record (owner = nid), to make damaged images.
+    // =2 also gives the first replayed non-inode node a footer owner no inode has (damage ownerfix must refuse).
+    // Only on the test's own volume (label `f2fsown-test`, mounted under /mnt): left on a command line it damages nothing.
+    let own_bug = match drivers::nvidia_probe::cmdline_opt("f2fs.ownerbug") {
+        Some(v @ (1 | 2)) if ms.mount_prefix.starts_with("/mnt/") && label_is(ms, b"f2fsown-test") => {
+            dbg_str("[F2FS] ownerbug test armed: this recovery writes DAMAGED NAT owners\n");
+            v
+        }
+        _ => 0,
+    };
+    let mut own_bug_foot = own_bug == 2;
     let base = pack_base(ms, ms.dur.durable_pack);
     let end = pack_blocks(ms) - ms.sb.cp_payload - tail;
     let (mut recs, mut next, mut seq) = read_records(ms.dev, base, rf_start, end, ms.dur.durable_ver);
@@ -2161,13 +2188,22 @@ pub(crate) fn recover(ms: &mut MountState, rf_start: u32, tail: u32) -> u32 {
             for (q, &(nid, addr)) in r.nodes.iter().enumerate() {
                 let img: &[u8; BLOCK_SIZE] = r.imgs[q * BLOCK_SIZE..(q + 1) * BLOCK_SIZE].try_into().unwrap();
                 if addr < ms.sb.main_blkaddr || nid == 0 { continue; }
-                ms.cache.write(ms.dev, addr as u64, img);
-                crate::nat_update_owned(ms, nid, Some(r.ino), addr);
+                if own_bug_foot && nid != r.ino {
+                    own_bug_foot = false;
+                    let mut tmp = *img;
+                    w32(&mut tmp, NODE_FOOTER + 4, 0x00F0_0000);
+                    ms.cache.write(ms.dev, addr as u64, &tmp);
+                } else {
+                    ms.cache.write(ms.dev, addr as u64, img);
+                }
+                if own_bug != 0 { crate::nat_update(ms, nid, addr); } else { crate::nat_update_owned(ms, nid, Some(r.ino), addr); }
                 if nid >= ms.cp.next_free_nid { ms.cp.next_free_nid = nid + 1; }
             }
             if r.dentry { dentry = Some(r.pino); }
         }
         let (new_n, new_d) = tree(ms, ino);
+        ms.reserved_blocks += count_resv(&new_d);
+        crate::resv_release(ms, count_resv(&old_d));
         let old_a: BTreeSet<u32> = old_n.iter().map(|x| x.1).chain(old_d.iter().map(|x| x.0)).collect();
         let new_a: BTreeSet<u32> = new_n.iter().map(|x| x.1).chain(new_d.iter().map(|x| x.0)).collect();
         frees.extend(old_a.difference(&new_a).copied());
@@ -2245,6 +2281,8 @@ pub(crate) fn recover_linux(ms: &mut MountState, chain: &[LxChain]) -> u32 {
             }
         }
         let (new_n, new_d) = tree(ms, ino);
+        ms.reserved_blocks += count_resv(&new_d);
+        crate::resv_release(ms, count_resv(&old_d));
         // `pre`: allocated (SIT, SSA, segment type done by the allocator) above.
         let old_a: BTreeSet<u32> = old_n.iter().map(|x| x.1).chain(old_d.iter().map(|x| x.0)).chain(pre.iter().copied()).collect();
         let new_a: BTreeSet<u32> = new_n.iter().map(|x| x.1).chain(new_d.iter().map(|x| x.0)).collect();
@@ -2393,6 +2431,10 @@ pub(crate) fn cp_emergency(ms: &mut MountState, umount: bool) -> bool {
         dbg_str("[F2FS] checkpoint: emergency (zero-copy) commit, count ");
         dbg_dec((n + 1) as usize);
         dbg_str("\n");
+    }
+    if CPFAIL_DEV.load(atomic::Ordering::Relaxed) == ms.dev && CPFAIL_MODE.load(atomic::Ordering::Relaxed) == 3 {
+        ms.dirty_writes = ms.dirty_writes.max(1);
+        return false;
     }
     settle(ms);
     crate::lx_cp_prep(ms);

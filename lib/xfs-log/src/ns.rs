@@ -21,9 +21,9 @@ use xfs_core::util::*;
 
 pub type Now = (i64, u32);
 
-const RES_BASE: u32 = 1 << 17;
+pub(crate) const RES_BASE: u32 = 1 << 17;
 
-fn res_for<D: LogDev>(xl: &XLog<D>, ino: u64, extra: usize) -> Result<u32> {
+pub(crate) fn res_for<D: LogDev>(xl: &XLog<D>, ino: u64, extra: usize) -> Result<u32> {
     let ip = xl.inode_view(ino)?;
     if ip[5] == FMT_EXTENTS || ip[5] == FMT_BTREE {
         fork_res(xl, ino, RES_BASE, extra)
@@ -33,7 +33,7 @@ fn res_for<D: LogDev>(xl: &XLog<D>, ino: u64, extra: usize) -> Result<u32> {
 }
 
 /// AGs a directory operation on `ino` may lock: its own and those of its mapped blocks.
-fn ags_of<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Vec<u32>> {
+pub(crate) fn ags_of<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Vec<u32>> {
     let sb = &xl.sb;
     let mut v = vec![sb.ino_agno(ino)];
     let ip = xl.inode_view(ino)?;
@@ -62,7 +62,7 @@ macro_rules! lock_or_cancel {
     };
 }
 
-fn lock_all<D: LogDev>(a: &mut Alloc<D>, mut ags: Vec<u32>) -> Result<()> {
+pub(crate) fn lock_all<D: LogDev>(a: &mut Alloc<D>, mut ags: Vec<u32>) -> Result<()> {
     ags.sort();
     ags.dedup();
     for ag in ags {
@@ -71,21 +71,38 @@ fn lock_all<D: LogDev>(a: &mut Alloc<D>, mut ags: Vec<u32>) -> Result<()> {
     Ok(())
 }
 
+/// Put `t` into the time fields at `fields`. The format is a flag of the inode, not of the filesystem: on one that
+/// got the bigtime feature later, an inode without the flag is converted first (all four times), as Linux does it
+/// when it logs such an inode.
+pub(crate) fn set_times(ip: &mut [u8], fs_big: bool, t: Now, fields: &[usize]) {
+    let f2 = be64(ip, 120);
+    let mut big = f2 & DIFLAG2_BIGTIME != 0;
+    if fs_big && !big {
+        for o in [32usize, 40, 48, 144] {
+            let v = Timestamp::decode(be64(ip, o), false).encode(true);
+            ip[o..o + 8].copy_from_slice(&v.to_be_bytes());
+        }
+        ip[120..128].copy_from_slice(&(f2 | DIFLAG2_BIGTIME).to_be_bytes());
+        big = true;
+    }
+    let ts = Timestamp { sec: t.0, nsec: t.1 }.encode(big).to_be_bytes();
+    for &o in fields {
+        ip[o..o + 8].copy_from_slice(&ts);
+    }
+}
+
 /// Set the given time fields (byte offsets of the inode core: 32 atime, 40 mtime, 48 ctime) and
 /// bump the change count, and log the inode core.
 pub(crate) fn stamp<D: LogDev>(a: &mut Alloc<D>, ino: u64, now: Now, fields: &[usize]) -> Result<()> {
     let big = a.xl.sb.features_incompat & INCOMPAT_BIGTIME != 0;
-    let ts = Timestamp { sec: now.0, nsec: now.1 }.encode(big).to_be_bytes();
     let ip = a.xl.inode_mut(a.tp, ino)?;
-    for &o in fields {
-        ip[o..o + 8].copy_from_slice(&ts);
-    }
+    set_times(ip, big, now, fields);
     let cc = be64(ip, 104).wrapping_add(1);
     ip[104..112].copy_from_slice(&cc.to_be_bytes());
     a.xl.log_inode(a.tp, ino)
 }
 
-fn nlink_add<D: LogDev>(a: &mut Alloc<D>, ino: u64, delta: i64) -> Result<u32> {
+pub(crate) fn nlink_add<D: LogDev>(a: &mut Alloc<D>, ino: u64, delta: i64) -> Result<u32> {
     let ip = a.xl.inode_mut(a.tp, ino)?;
     let n = be32(ip, 16) as i64 + delta;
     if !(0..=u32::MAX as i64).contains(&n) {
@@ -96,13 +113,13 @@ fn nlink_add<D: LogDev>(a: &mut Alloc<D>, ino: u64, delta: i64) -> Result<u32> {
     Ok(n as u32)
 }
 
-fn nlink_set<D: LogDev>(a: &mut Alloc<D>, ino: u64, n: u32) -> Result<()> {
+pub(crate) fn nlink_set<D: LogDev>(a: &mut Alloc<D>, ino: u64, n: u32) -> Result<()> {
     let ip = a.xl.inode_mut(a.tp, ino)?;
     ip[16..20].copy_from_slice(&n.to_be_bytes());
     a.xl.log_inode(a.tp, ino)
 }
 
-fn refuse_parent<D: LogDev>(xl: &XLog<D>) -> Result<()> {
+pub(crate) fn refuse_parent<D: LogDev>(xl: &XLog<D>) -> Result<()> {
     if xl.sb.features_incompat & INCOMPAT_PARENT != 0 {
         return Err(LogError::Unsupported("parent pointers (lane xfsattr)"));
     }
@@ -114,7 +131,7 @@ fn refuse_parent<D: LogDev>(xl: &XLog<D>) -> Result<()> {
 }
 
 /// A wide inode number: the planning of a new entry assumes the largest short-form entry.
-const WIDE: u64 = 1 << 33;
+pub(crate) const WIDE: u64 = 1 << 33;
 
 pub fn readdir<D: LogDev>(xl: &XLog<D>, dp: u64) -> Result<Vec<DEnt>> {
     Ok(Dir::load(xl, dp)?.list())
@@ -132,8 +149,8 @@ pub fn create<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], mode: u16, uid:
     let is_dir = kind == S_IFDIR;
     let dir = Dir::load(xl, dp)?;
     let ft = ftype_of_mode(mode);
-    dir.clone().add(DEnt { name: name.to_vec(), ino: WIDE, ftype: ft })?;
-    let mut tp = xl.trans_alloc(res_for(xl, dp, 6)?)?;
+    dir.try_clone()?.add(DEnt { name: name.to_vec(), ino: WIDE, ftype: ft })?;
+    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::create(xl, dp)?, Resv::Normal)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
     let agno = agpref.map_or(xl.sb.ino_agno(dp), |p| p % xl.sb.agcount);
@@ -144,7 +161,13 @@ pub fn create<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], mode: u16, uid:
         Ok(Some(i)) => i,
         Ok(None) => {
             drop(a);
-            xl.trans_cancel(tp)?;
+            if tp.is_dirty() {
+                // an AG was refused after its AGFL was brought to length: that change stands on its
+                // own, and cancelling it would shut the filesystem down
+                xl.trans_commit(tp)?;
+            } else {
+                xl.trans_cancel(tp)?;
+            }
             return Err(LogError::NoSpace);
         }
         Err(e) => {
@@ -154,7 +177,7 @@ pub fn create<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], mode: u16, uid:
             return Err(e);
         }
     };
-    let mut nd = dir.clone();
+    let mut nd = dir.try_clone()?;
     nd.add(DEnt { name: name.to_vec(), ino, ftype: ft })?;
     if is_dir {
         let empty = Dir::new_empty(a.xl, ino, dp)?;
@@ -184,9 +207,9 @@ pub fn link<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], ino: u64, now: No
         return Err(LogError::NotFound);
     }
     let dir = Dir::load(xl, dp)?;
-    let mut nd = dir.clone();
+    let mut nd = dir.try_clone()?;
     nd.add(DEnt { name: name.to_vec(), ino, ftype: ftype_of_mode(mode) })?;
-    let mut tp = xl.trans_alloc(res_for(xl, dp, 6)?)?;
+    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::link(xl, dp)?, Resv::Normal)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
     ags.push(xl.sb.ino_agno(ino));
@@ -211,9 +234,9 @@ pub fn unlink<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Re
     if e.ftype == FT_DIR {
         return Err(LogError::IsDir);
     }
-    let mut nd = dir.clone();
+    let mut nd = dir.try_clone()?;
     nd.remove(name)?;
-    let mut tp = xl.trans_alloc(res_for(xl, dp, 6)?)?;
+    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::unlink(xl, dp)?, Resv::Free)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
     ags.push(xl.sb.ino_agno(e.ino));
@@ -223,7 +246,7 @@ pub fn unlink<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Re
     let left = nlink_add(&mut a, e.ino, -1)?;
     stamp(&mut a, e.ino, now, &[48])?;
     stamp(&mut a, dp, now, &[40, 48])?;
-    if left == 0 {
+    if left == 0 && crate::ops_ns::ns_break() != crate::ops_ns::NS_BREAK_SKIP_UNLINKED {
         a.iunlink_insert(e.ino)?;
     }
     a.finish(&mut d)?;
@@ -243,9 +266,9 @@ pub fn rmdir<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Res
     if !Dir::load(xl, e.ino)?.is_empty() {
         return Err(LogError::NotEmpty);
     }
-    let mut nd = dir.clone();
+    let mut nd = dir.try_clone()?;
     nd.remove(name)?;
-    let mut tp = xl.trans_alloc(res_for(xl, dp, 6)?)?;
+    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::unlink(xl, dp)?, Resv::Free)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
     ags.push(xl.sb.ino_agno(e.ino));
@@ -271,7 +294,7 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
     let same = odp == ndp;
     let od = Dir::load(xl, odp)?;
     let src = od.lookup(oname).ok_or(LogError::NotFound)?;
-    let nd0 = if same { od.clone() } else { Dir::load(xl, ndp)? };
+    let nd0 = if same { od.try_clone()? } else { Dir::load(xl, ndp)? };
     let dst = nd0.lookup(nname);
     if same && oname == nname {
         return Ok(());
@@ -296,8 +319,10 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
         }
     }
     if src_dir && !same {
-        // a directory cannot move below itself
-        let mut cur = ndp;
+        // a directory cannot move below itself (only ".." is read: an ancestor may have a form the writer
+        // cannot change)
+        let (mut cur, mut mark) = (ndp, ndp);
+        let (mut steps, mut limit) = (0u64, 2u64);
         loop {
             if cur == src.ino {
                 return Err(LogError::Invalid("rename into its own subtree"));
@@ -305,20 +330,28 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
             if cur == xl.sb.rootino {
                 break;
             }
-            cur = Dir::load(xl, cur)?.parent;
+            cur = dir_parent(xl, cur)?;
+            if cur == mark {
+                // (Brent) damaged parent pointers that go round never reach the root
+                return Err(LogError::Corrupt("dir: parent chain does not reach the root"));
+            }
+            steps += 1;
+            if steps == limit {
+                (mark, limit) = (cur, limit * 2);
+            }
         }
     }
     // plan every directory before the transaction dirties anything
-    let mut od1 = od.clone();
+    let mut od1 = od.try_clone()?;
     od1.remove(oname)?;
-    let mut nd1 = if same { od1.clone() } else { nd0.clone() };
+    let mut nd1 = if same { od1.try_clone()? } else { nd0.try_clone()? };
     if dst.is_some() {
         nd1.remove(nname)?;
     }
     nd1.add(DEnt { name: nname.to_vec(), ino: src.ino, ftype: src.ftype })?;
     let moved = if src_dir && !same {
         let s0 = Dir::load(xl, src.ino)?;
-        let mut s1 = s0.clone();
+        let mut s1 = s0.try_clone()?;
         if xl.dir_break != 5 {
             s1.set_parent(ndp)?;
         }
@@ -326,7 +359,7 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
     } else {
         None
     };
-    let mut tp = xl.trans_alloc(res_for(xl, odp, 12)?.max(res_for(xl, ndp, 12)?))?;
+    let mut tp = xl.trans_alloc_blocks(res_for(xl, odp, 12)?.max(res_for(xl, ndp, 12)?), crate::resv::rename(xl, odp, ndp)?, Resv::Normal)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, odp)?;
     ags.extend(ags_of(xl, ndp)?);
@@ -388,7 +421,7 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
             // logs those of what is left again (as in File::unmap)
             let gone = fk0.exts.len() as u32;
             let res = res_for(xl, ino, 8)?.saturating_add(gone.saturating_mul(96));
-            let mut tp = xl.trans_alloc(res)?;
+            let mut tp = xl.trans_alloc_blocks(res, crate::resv::inactivate_blocks(xl, ino, fk0.exts.len() as u64)?, Resv::Free)?;
             let mut d = Dfops::new();
             d.roll_bytes = 65536u32.saturating_add(gone.saturating_mul(96));
             let mut fk = load(xl, &mut tp, ino)?;
@@ -441,7 +474,7 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
                     Ext { off: r.startoff, fsb: r.startblock, len: r.blockcount, unw: false }
                 })
                 .collect();
-            let mut tp = xl.trans_alloc(res_for(xl, ino, 8)?)?;
+            let mut tp = xl.trans_alloc_blocks(res_for(xl, ino, 8)?, crate::resv::inactivate_blocks(xl, ino, exts.len() as u64)?, Resv::Free)?;
             let mut d = Dfops::new();
             let mut a = Alloc::new(xl, &mut tp);
             lock_fork_ags(&mut a, ino, &Fork { exts: exts.clone(), ..Default::default() }, &[(0, u64::MAX)])?;
@@ -456,7 +489,7 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
     if be64(&xl.inode_view(ino)?, 64) != 0 {
         return Err(LogError::Unsupported("inactivate: the inode still owns blocks"));
     }
-    let mut tp = xl.trans_alloc(RES_BASE)?;
+    let mut tp = xl.trans_alloc_blocks(RES_BASE, crate::resv::inactivate_inode(xl)?, Resv::Free)?;
     let mut a = Alloc::new(xl, &mut tp);
     a.iunlink_remove(ino)?;
     a.ifree(ino)?;

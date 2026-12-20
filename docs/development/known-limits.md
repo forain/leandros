@@ -1,6 +1,6 @@
 # Known limits and decisions
 
-Things that are not work items: by design, upstream-blocked, out of scope, deferred by the user, watch-only observations and resolved questions. They used to live in the Notes section of `TODO.md`; open work lives on the project board (see [workflow.md](workflow.md)). Entries are trimmed; the full text is in the git history of `TODO.md`. Desktop-specific limitations are in [../desktop/limitations.md](../desktop/limitations.md).
+Things that are not work items: by design, upstream-blocked, out of scope, deferred by the user, watch-only observations and resolved questions. Open work lives on the project board (see [workflow.md](workflow.md)). Entries are trimmed; the full text is in the git history. Desktop-specific limitations are in [../desktop/limitations.md](../desktop/limitations.md).
 
 ## Out of scope / by design
 

@@ -73,6 +73,7 @@ fn publish_code(pages: &[(usize, usize, Perm)]) {
     let _ = pages;
 }
 
+fn frames_of(pages: &[(usize, usize, Perm)]) -> Vec<usize> { pages.iter().map(|&(_, p, _)| p).collect() }
 fn free_all(pages: &[(usize, usize, Perm)]) { for &(_, p, _) in pages { mm::buddy::free(p, 0); } }
 
 pub fn load_image(img: &[u8], src: Source) -> Result<KmodId, KmodErr> {
@@ -132,11 +133,9 @@ pub fn load_image(img: &[u8], src: Source) -> Result<KmodId, KmodErr> {
         }
     }
     // 2. map once with the final permission.
-    for (n, &(va, phys, perm)) in pages.iter().enumerate() {
+    for &(va, phys, perm) in pages.iter() {
         if !unsafe { kmodwin::map(va, phys, perm) } {
-            for &(v, _, _) in &pages[..n] { unsafe { kmodwin::unmap(v, 1); } }
-            free_all(&pages);
-            kmodwin::release(base, size);
+            kmodwin::unmap_and_free(base, size, &frames_of(&pages));
             return Err(KmodErr::SlotBusy);
         }
     }
@@ -145,9 +144,7 @@ pub fn load_image(img: &[u8], src: Source) -> Result<KmodId, KmodErr> {
     let id = match registry::add(hdr.name, base, size, hdr.exit as usize, hdr.flags & kmod_abi::FLAG_UNLOADABLE != 0 && hdr.exit != 0) {
         Some(i) => i,
         None => {
-            for &(v, _, _) in &pages { unsafe { kmodwin::unmap(v, 1); } }
-            free_all(&pages);
-            kmodwin::release(base, size);
+            kmodwin::unmap_and_free(base, size, &frames_of(&pages));
             return Err(KmodErr::Exists);
         }
     };
@@ -173,9 +170,7 @@ pub fn load_image(img: &[u8], src: Source) -> Result<KmodId, KmodErr> {
     if let Some(g) = super::gate::get(id) { g.close_and_drain(super::gate::Class::Upper, 2000); }
     if registry::release_all(id) {
         // Callbacks that can be taken back were unregistered; nothing can reference the slot: unmap, free, release, forget, so a retry works.
-        for &(v, _, _) in &pages { unsafe { kmodwin::unmap(v, 1); } }
-        free_all(&pages);
-        kmodwin::release(base, size);
+        kmodwin::unmap_and_free(base, size, &frames_of(&pages));
         registry::remove(id);
         super::gate::remove(id);
         log(&alloc::format!("[kmod] {} init failed {}, slot freed\n", nm, rc));

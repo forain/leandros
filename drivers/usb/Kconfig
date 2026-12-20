@@ -26,6 +26,16 @@ config BT
 	  =m builds modules/bt (the USB HCI transport, Intel set-up), loaded by the `usb * * e0 01 01` alias.
 	  The HCI node, the Pi UART transport and btd/bthid stay built in. Shipped configs keep =y.
 
+config USB_DEVIO
+	tristate "usbfs: /dev/bus/usb/BBB/DDD (libusb, fprintd, lsusb -v)"
+	default n
+	help
+	  Raw access to the USB devices no specific class driver wants, root only (0600): the USBDEVFS ioctls
+	  libusb needs (control, bulk and interrupt transfers, URBs, claim/release, poll). =m builds
+	  modules/usbfs (alias `usb * * 00 00 00`, loaded when a device nobody wants enumerates, or with
+	  kmodctl load; rmmod is EBUSY while a node is open); =y builds the same code into the kernel.
+	  Audio and Bluetooth functions stay with their built-in drivers.
+
 config DWC3
 	bool "DesignWare USB3 (Pi)"
 	depends on ARCH_ARM64

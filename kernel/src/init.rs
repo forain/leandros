@@ -286,6 +286,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         }),
         removed_gen: || drivers::blkdev::removed_generation(),
         busy: |i| drivers::blkdev::busy_range(i),
+        busy_hits: |i, off, len| drivers::blkdev::busy_hits(i, off, len),
         part_add: |i, pno, start, bytes| drivers::blkdev::part_add(i, pno, start, bytes).is_ok(),
         part_del: |i, pno| drivers::blkdev::part_del(i, pno),
         rescan: |i| drivers::blkdev::rescan(i).is_ok(),
@@ -334,6 +335,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         usb::uvc::register_fake();
     }
     usb::class::set_autoload(crate::kmod::autoload::usb_hook);
+    #[cfg(feature = "drv-usb-devio")]
+    crate::usbfs_builtin::init(); // before enumeration: the class registry decides which devices get configured
     usb::set_change_hook(|| vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::USB));
     sysfs_server::usb::set_source(|| usb::devices().into_iter().map(|d| sysfs_server::usb::Dev {
         bus: d.bus, port: d.port, route: d.route, address: d.address, vendor: d.vendor, product: d.product,
@@ -373,7 +376,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
     vfs_server::set_proc_sd(drivers::sdhci::proc_text); // /proc/leandros_sd
     vfs_server::set_proc_klog_ram(crate::klog::ram_only); // /proc/klog_ram (klogpersist gate)
-    vfs_server::set_proc_klog(|| crate::klog::tail(256 << 10)); // /proc/klog (dmesg; boards with no ESP)
+    vfs_server::set_proc_klog(|f| crate::klog::tail_chunks(256 << 10, f)); // /proc/klog (dmesg; boards with no ESP)
     {
         // Wedge diagnostics: on by default on the Pi 5 (wedge=0 turns them
         // off), opt-in (wedge=1) elsewhere.

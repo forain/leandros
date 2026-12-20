@@ -120,6 +120,30 @@ pub trait BlockDevice: Send + Sync {
 pub const WRITE_FUA: u32 = 1;
 /// `write_sectors_flags`: all previously completed writes are durable first.
 pub const WRITE_PREFLUSH: u32 = 2;
+/// Why `blkdev::raw_write_flags` did not write (or did not complete the write). Never swallowed: the caller
+/// decides (an XFS log write failing shuts the filesystem down).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawWriteErr {
+    /// No such registry entry.
+    NoDevice,
+    /// The entry (or its disk) is read-only: the driver says so, or `blk.rw=` does.
+    ReadOnly,
+    /// A fence covers the range and the caller is not its owner (the same refusal as `raw_write`).
+    Fenced,
+    /// The token is not valid for this entry: wrong entry, or its fence is already lifted.
+    BadOwner,
+    /// Unknown flag bits.
+    BadFlags,
+    /// Offset or length is not a non-zero multiple of the device's sector size. The block layer never
+    /// does a sub-sector read-modify-write: it could lose a concurrent writer's bytes.
+    Unaligned,
+    /// The range runs past the end of the entry.
+    OutOfRange,
+    /// The device failed or timed out. For FUA / PREFLUSH on a device without native support this
+    /// includes the emulating flush.
+    Io(BlkErr),
+}
+
 /// The data of one [`BlkReq`].
 pub enum BlkBuf<'a> {
     /// Read into the buffer.

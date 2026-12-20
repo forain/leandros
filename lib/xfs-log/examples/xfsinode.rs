@@ -131,6 +131,10 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
         base_info(&OvR { f: f.try_clone().unwrap(), rec: None }, &sb, &fs)
     };
     let mut xl = XLog::open(SimDev::new(File::open(base).unwrap()), sb.clone()).expect("open log");
+    // a tiny cache: eviction and reloads run all the time
+    if let Some(n) = std::env::var("XFS_CACHE_MAX").ok().and_then(|v| v.parse().ok()) {
+        xl.cache_max = n;
+    }
     xl.ino_break = brk();
     xl.wr_break = std::env::var("XFSWR_BREAK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let scen = scen();

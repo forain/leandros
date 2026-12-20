@@ -1,0 +1,12 @@
+[package]
+name = "usbfstest"
+version.workspace = true
+edition.workspace = true
+build = "../muslrt/build.rs"
+
+[[bin]]
+name = "usbfstest"
+path = "src/main.rs"
+
+[dependencies]
+# No leandros-libc: links directly against static musl (userland/muslrt) like exectest.

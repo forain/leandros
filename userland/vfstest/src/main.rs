@@ -1223,6 +1223,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_devfs_rename() { failures += 1; }
     if !test_f2fs_ownership_enforced() { failures += 1; }
     if !test_sgid_dir(b"/home/.vfstest", b"sgid_dir_f2fs\0") { failures += 1; }
+    if !test_sendfile_offset(b"/tmp", b"sendfile_offset_tmpfs\0") { failures += 1; }
+    if !test_sendfile_offset(b"/home/.vfstest", b"sendfile_offset_f2fs\0") { failures += 1; }
     if !test_access_real_vs_effective(b"/tmp", b"access_real_vs_effective_tmpfs\0") { failures += 1; }
     if !test_access_real_vs_effective(b"/home/.vfstest", b"access_real_vs_effective_f2fs\0") { failures += 1; }
     if !test_chroot_confines_symlink_resolution() { failures += 1; }
@@ -1696,6 +1698,49 @@ unsafe fn test_dup2_last_ref_mounted(name: &[u8]) -> bool {
     report(name, ok)
 }
 
+
+// ── sendfile(2) with an offset pointer leaves in_fd's own position alone ─────────
+#[cfg(target_arch = "x86_64")] const NR_SENDFILE: usize = 40;
+#[cfg(target_arch = "aarch64")] const NR_SENDFILE: usize = 71;
+
+unsafe fn test_sendfile_offset(root: &[u8], name: &[u8]) -> bool {
+    let mut ok = true;
+    let (mut pa, mut pb) = ([0u8; 96], [0u8; 96]);
+    let src_p = mkpath(&mut pa, root, b"/sf_src\0");
+    let dst_p = mkpath(&mut pb, root, b"/sf_dst\0");
+    let mut data = [0u8; 8192];
+    for (i, b) in data.iter_mut().enumerate() { *b = (i % 251) as u8; }
+    let src = open(src_p, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    let dst = open(dst_p, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if src < 0 || dst < 0 { return report(name, false); }
+    if write(src, data.as_ptr(), 8192) != 8192 { ok = false; }
+    // in_fd at 100; send 2000 bytes from offset 1000.
+    if lseek(src, 100, SEEK_SET) != 100 { ok = false; }
+    let mut off: i64 = 1000;
+    let r = syscall4(NR_SENDFILE, dst as usize, src as usize, &mut off as *mut i64 as usize, 2000);
+    if r != 2000 || off != 3000 { ok = false; print_str_num(b"sendfile_offset: r", r); print_str_num(b"sendfile_offset: off", off as isize); }
+    let cur = lseek(src, 0, SEEK_CUR);
+    if cur != 100 { ok = false; print_str_num(b"sendfile_offset: in_fd position (want 100)", cur as isize); }
+    // Short transfer at EOF: 192 bytes, offset written back, position still 100.
+    off = 8000;
+    let r = syscall4(NR_SENDFILE, dst as usize, src as usize, &mut off as *mut i64 as usize, 2000);
+    if r != 192 || off != 8192 { ok = false; print_str_num(b"sendfile_offset: eof r", r); print_str_num(b"sendfile_offset: eof off", off as isize); }
+    if lseek(src, 0, SEEK_CUR) != 100 { ok = false; }
+    // The bytes are the ones at the offset.
+    let mut got = [0u8; 2192];
+    if lseek(dst, 0, SEEK_SET) != 0 || read(dst, got.as_mut_ptr(), 2192) != 2192 { ok = false; }
+    if got[..2000] != data[1000..3000] || got[2000..] != data[8000..8192] { ok = false; print_str_num(b"sendfile_offset: wrong bytes", 0); }
+    // Without an offset pointer the descriptor's own position advances.
+    if lseek(src, 4000, SEEK_SET) != 4000 { ok = false; }
+    let r = syscall4(NR_SENDFILE, dst as usize, src as usize, 0, 500);
+    if r != 500 || lseek(src, 0, SEEK_CUR) != 4500 { ok = false; }
+    // A negative offset is EINVAL.
+    off = -1;
+    if syscall4(NR_SENDFILE, dst as usize, src as usize, &mut off as *mut i64 as usize, 10) != -22 { ok = false; }
+    close(src); close(dst);
+    unlink(src_p); unlink(dst_p);
+    report(name, ok)
+}
 
 // ── /proc/kobjcount: every kind-specific release arm returns its object ─────────
 #[cfg(target_arch = "aarch64")] const KO_PIPE2: usize = 59;
