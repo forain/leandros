@@ -69,6 +69,7 @@ When no container tool answers within `LEANDROS_CT_TIMEOUT` seconds (default 20)
 | `LEANDROS_PORTAL_BACKEND=<file>` | Use a prebuilt `xdg-desktop-portal-cosmic` on machines that cannot cross-build it |
 | `LEANDROS_CT_TIMEOUT=<s>` | Container probe timeout |
 | `--kconfig NAME` (repeatable), `LEANDROS_KCONFIG="NAME ..."` | Append `configs/NAME.config` to the kernel config after the defconfig and `.config`: test variants such as `kvm` (`CONFIG_KVM=y`); release builds never pass it. The farm's `RG_KCFG=<name>` does this ([workflow](../development/workflow.md#locks-the-regress-farm-and-lane-discipline)) |
+| `LEANDROS_APK_MIRRORS` | Extra sources for pinned `.apk` files Alpine no longer serves: URLs or directories holding `<sha256>.apk` ([ports.md](../userland/ports.md#how-ports-are-built), "Vanished pins") |
 | `LEANDROS_APK_URL`, `LEANDROS_APK_MIRROR`, `LEANDROS_APK_CACHE` | Where the `leandros` APK repository is read from (default the public one, or a `file://` mirror), where `alpine-lock.py mirror` writes one, and the `.apk` cache |
 | `LEANDROS_F2FS_SIZE_MIB=<n>`, `LEANDROS_OVERLAY=<json>` | Force the exact root image size (a partition-sized image, as the Pi's 16 GiB root) and carry device-specific files into a fresh root |
 | `KMOD_ONLY=1` | Rebuild only the loadable modules; a kernel compile error still fails the build (`scripts/test-build-kernel-error.sh` injects one and checks the exit code) |
