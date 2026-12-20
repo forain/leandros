@@ -7,6 +7,7 @@ Nobody is logged in to a desktop: init does the power-off (userland/init "Critic
 is checked with `leandros-sysbus upower` under dbus-run-session.
 
   boot1       boot with the fake battery, serial root login
+  unpriv      uid 1000 cannot write the fake knobs or send SIGUSR2 to init
   garbage     capacity 255 (and 0 right after boot): nothing arms
   charging    1 % but CHARGING: nothing arms (also with the charger online)
   dbus_levels WarningLevel over D-Bus: 21 % none (1), 20 % low (3), 5 % critical (4)
@@ -134,6 +135,14 @@ def run(arch, scale, drv, login):
         text = log_since(mark)
         alive = driver._qemu_pid() is not None
         return alive and not re.search(armed_pat, text) and "going down" not in text, text
+
+    # an unprivileged user can neither write the knobs nor signal init nor power off over the UPower interface (it has no such method)
+    mark = log_size()
+    out = sh("su leandro -c 'for f in BAT0/capacity BAT0/status BAT0/present AC/online; do (echo 1 > /sys/class/power_supply/$f) 2>/dev/null && echo WROTE $f; done; "
+             "kill -USR2 1 2>/dev/null && echo SIGNALLED; id -u; echo unpriv-done' </dev/null", 60)
+    time.sleep(3)
+    step("unpriv", "unpriv-done" in out and re.search(r"^1000\s*$", out, re.M) and not re.search(r"^(WROTE|SIGNALLED)", out, re.M)
+         and "going down" not in log_since(mark), "uid 1000: knobs read-only, no signal to init")
 
     # garbage readings
     up = re.search(r"^(\d+)\.", sh("cat /proc/uptime"), re.M)
