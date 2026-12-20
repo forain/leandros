@@ -694,3 +694,29 @@ fn a_directory_block_with_a_bad_last_slot_is_an_error_not_a_panic() {
     }
     assert!(matches!(Dir::load(&xl, d).map(|_| ()), Err(LogError::Corrupt("dir: data entry"))));
 }
+
+/// Freeing a chunk drops its inodes' committed changes from the CIL at its own commit, not before: a
+/// log force in the middle of the transaction writes them (they belong to finished transactions).
+#[test]
+fn a_freed_inodes_committed_change_stays_in_the_log_until_the_free_commits() {
+    let Some((dev, sb)) = setup() else { return };
+    let mut xl = XLog::open(dev, sb.clone()).unwrap();
+    let ino = plain_files(&xl)[0];
+    for force in [true, false] {
+        set_mode(&mut xl, ino, 0o640).unwrap();
+        assert_eq!((xl.cil_len(), xl.ail_len()), (1, 0));
+        let mut tp = xl.trans_alloc(4096).unwrap();
+        xl.inode_mut(&mut tp, sb.rootino).unwrap();
+        xl.log_inode(&mut tp, sb.rootino).unwrap();
+        xl.inode_forget(&mut tp, ino);
+        if force {
+            xl.log_force().unwrap();
+            assert_eq!((xl.cil_len(), xl.ail_len()), (0, 1), "the finished transaction is in the checkpoint");
+        }
+        xl.trans_commit(tp).unwrap();
+        assert_eq!(xl.cil_len(), 1, "only the root inode is left to log");
+        xl.log_force().unwrap();
+        xl.ail_push_all().unwrap();
+        assert_eq!((xl.ail_len(), xl.leak_stats()), (0, (0, 0, 0)));
+    }
+}

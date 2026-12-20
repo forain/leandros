@@ -168,6 +168,10 @@ pub struct Txn {
     invals: BTreeSet<u64>,
     /// Buffers created in core (see `buf_init`): in the CIL without contents.
     ordered: BTreeSet<u64>,
+    /// Inodes whose chunk this transaction frees: their committed changes leave the CIL only when
+    /// it commits (a log force before that must still write them: they belong to other, finished
+    /// transactions).
+    forgot: BTreeSet<u64>,
     /// AGs whose AGF lock this transaction holds.
     ag_locked: BTreeSet<u32>,
     /// Extents this transaction freed: busy until a checkpoint holding the free is durable.
@@ -262,6 +266,7 @@ impl Txn {
             forks: BTreeSet::new(),
             invals: BTreeSet::new(),
             ordered: BTreeSet::new(),
+            forgot: BTreeSet::new(),
             ag_locked: BTreeSet::new(),
             busy: Vec::new(),
             poison: None,
@@ -271,7 +276,7 @@ impl Txn {
     }
     /// Whether the transaction logged anything (its changes cannot be taken back).
     pub fn is_dirty(&self) -> bool {
-        !self.bufs.is_empty() || !self.inodes.is_empty() || !self.invals.is_empty() || !self.raw.is_empty() || !self.ordered.is_empty()
+        !self.bufs.is_empty() || !self.inodes.is_empty() || !self.invals.is_empty() || !self.raw.is_empty() || !self.ordered.is_empty() || !self.forgot.is_empty()
     }
     /// AGs this transaction has locked.
     pub fn locked_ags(&self) -> Vec<u32> {
@@ -1176,15 +1181,11 @@ impl<D: LogDev> XLog<D> {
         let k = Key::Inode(ino);
         tp.inodes.remove(&ino);
         tp.forks.remove(&ino);
-        let had = self.open.get_mut(&tp.id).map_or(false, |o| {
+        if let Some(o) = self.open.get_mut(&tp.id) {
             o.snaps.remove(&ino);
-            o.held.remove(&k)
-        });
-        if had {
-            self.unhold(&k);
         }
-        if let Some(e) = self.cil.remove(&k) {
-            self.cil_bytes -= e.bytes;
+        if self.cil.contains_key(&k) {
+            tp.forgot.insert(ino);
         }
         self.inodes.remove(&ino);
         self.fork_dirty.remove(&ino);
@@ -1371,6 +1372,11 @@ impl<D: LogDev> XLog<D> {
         }
         // Phase 2 cannot fail.
         self.busy.append(&mut tp.busy);
+        for ino in core::mem::take(&mut tp.forgot) {
+            if let Some(e) = self.cil.remove(&Key::Inode(ino)) {
+                self.cil_bytes -= e.bytes;
+            }
+        }
         for (k, e) in items {
             if let Key::Inode(ino) = k {
                 // committed: another open transaction that gives up must not bring back older contents
