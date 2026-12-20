@@ -15,14 +15,21 @@ use xfs_log::*;
 // ---- an allocator that can refuse the n-th matching allocation of this thread --------------------
 
 thread_local! {
-    /// [armed, matching allocations seen, fail at (0: only count), size to match (0: sizes of an `Ext` list), fired]
+    /// [armed, matching allocations seen, fail at (0: only count), size to match (0: sizes of an `Ext` list, 1: of a long
+    /// one, else that size), fired]
     static ARM: Cell<[u64; 5]> = const { Cell::new([0; 5]) };
 }
 struct Counting;
 fn hit(size: usize) -> bool {
     ARM.try_with(|a| {
         let mut v = a.get();
-        let m = if v[3] == 0 { size >= 24 && size % 24 == 0 } else { size as u64 == v[3] };
+        let m = match v[3] {
+            0 => size >= 24 && size % 24 == 0,
+            // the lists of a loaded fork (at least FORK_SLACK extents): the other multiples of 24 in a transaction
+            // are allocations of the space code, which cannot fail
+            1 => size >= 24 * 64 && size % 24 == 0,
+            n => size as u64 == n,
+        };
         if v[0] == 0 || !m {
             return false;
         }
@@ -413,4 +420,168 @@ fn alloc_edits_with_room_do_not_allocate() {
             }
         }
     }
+}
+
+// ---- transactions on an image (XFS_ATTR_IMG): a refused allocation before the first change ---------
+
+mod common;
+use common::sim::*;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use xfs_core::sb::Superblock;
+
+const NOW: (i64, u32) = (1_700_000_000, 5);
+
+fn setup() -> Option<(XLog<SimDev>, Vec<u64>)> {
+    let Ok(p) = std::env::var("XFS_ATTR_IMG") else {
+        eprintln!("SKIP: XFS_ATTR_IMG not set (run tests/xfs/xfsattr-test.sh)");
+        return None;
+    };
+    let f = File::open(p).unwrap();
+    let mut b = vec![0u8; 4096];
+    f.read_at(&mut b, 0).unwrap();
+    let sb = Superblock::open(&b).unwrap().0;
+    let root = sb.rootino;
+    let xl = XLog::open(SimDev::new(f), sb).unwrap();
+    let free: Vec<u64> = (root + 1..root + 90)
+        .filter(|&i| {
+            xl.inode_view(i).map_or(false, |ip| ip[0] == b'I' && ip[1] == b'N' && ip[4] == 3 && ip[2] == 0x81 && ip[5] == 2) && attr_load(&xl, i).map_or(false, |c| c.form == AForm::None)
+        })
+        .collect();
+    assert!(free.len() >= 4);
+    Some((xl, free))
+}
+
+type Op = dyn Fn(&mut Alloc<SimDev>, &mut Dfops, &mut Fork) -> xfs_log::Result<i64>;
+
+/// One transaction: load, lock, `op`, store, commit; and the same with the k-th list allocation of
+/// load and `op` refused, for every k. A refused run is an error with a clean transaction and the
+/// inode as it was. Returns the number of allocations refused (the last run goes through).
+fn tx_sweep(xl: &mut XLog<SimDev>, ino: u64, op: &Op) -> u64 {
+    let mut k = 1;
+    loop {
+        let before = (xl.inode_view(ino).unwrap().to_vec(), load_ro(xl, ino).unwrap().0.exts);
+        let res = fork_res(xl, ino, 1 << 17, 4).unwrap();
+        let mut tp = xl.trans_alloc(res).unwrap();
+        let mut d = Dfops::new();
+        arm(k, 1);
+        let r = (|| -> xfs_log::Result<(Fork, i64)> {
+            let mut fk = load(xl, &mut tp, ino)?;
+            let mut a = Alloc::new(xl, &mut tp);
+            lock_fork_ags(&mut a, ino, &fk, &[])?;
+            let delta = op(&mut a, &mut d, &mut fk)?;
+            Ok((fk, delta))
+        })();
+        let (_, fired) = disarm();
+        match r {
+            Err(e) => {
+                assert!(fired, "error without a refusal: {e:?}");
+                assert_eq!(e, LogError::NoMemory, "refusal {k}");
+                assert!(!tp.is_dirty(), "refusal {k}: the transaction is dirty");
+                xl.trans_cancel(tp).unwrap();
+                let after = (xl.inode_view(ino).unwrap().to_vec(), load_ro(xl, ino).unwrap().0.exts);
+                assert!(before == after, "refusal {k} changed the inode or the list");
+            }
+            Ok((mut fk, delta)) => {
+                assert!(!fired);
+                let mut a = Alloc::new(xl, &mut tp);
+                store(&mut a, &mut d, ino, &mut fk, delta).unwrap();
+                a.finish(&mut d).unwrap();
+                drop(a);
+                xl.trans_commit(tp).unwrap();
+                return k - 1;
+            }
+        }
+        k += 1;
+    }
+}
+
+fn map(xl: &mut XLog<SimDev>, ino: u64, off: u64, len: u64, unw: bool) {
+    tx_sweep_plain(xl, ino, &move |a, d, fk| alloc_range(a, d, ino, fk, off, len, unw));
+}
+
+fn tx_sweep_plain(xl: &mut XLog<SimDev>, ino: u64, op: &Op) {
+    let res = fork_res(xl, ino, 1 << 17, 4).unwrap();
+    let mut tp = xl.trans_alloc(res).unwrap();
+    let mut d = Dfops::new();
+    let mut fk = load(xl, &mut tp, ino).unwrap();
+    let mut a = Alloc::new(xl, &mut tp);
+    lock_fork_ags(&mut a, ino, &fk, &[]).unwrap();
+    let delta = op(&mut a, &mut d, &mut fk).unwrap();
+    store(&mut a, &mut d, ino, &mut fk, delta).unwrap();
+    a.finish(&mut d).unwrap();
+    drop(a);
+    xl.trans_commit(tp).unwrap();
+}
+
+fn exts(xl: &XLog<SimDev>, ino: u64) -> Vec<Ext> {
+    load_ro(xl, ino).unwrap().0.exts
+}
+
+#[test]
+fn tx_map_with_refused_allocations() {
+    let Some((mut xl, f)) = setup() else { return };
+    let ino = f[0];
+    for i in 0..10u64 {
+        map(&mut xl, ino, i * 4, 1, true);
+    }
+    let n0 = exts(&xl, ino).len();
+    let k = tx_sweep(&mut xl, ino, &move |a, d, fk| alloc_range(a, d, ino, fk, 0, 44, true));
+    assert!(k >= 1, "no allocation of the map was refused");
+    let e = exts(&xl, ino);
+    assert!(e.len() < n0 + 11 && e.iter().map(|x| x.len as u64).sum::<u64>() == 44, "{e:?}");
+    xl.unmount().unwrap();
+}
+
+#[test]
+fn tx_unmap_and_convert_with_refused_allocations() {
+    let Some((mut xl, f)) = setup() else { return };
+    let ino = f[1];
+    map(&mut xl, ino, 100, 12, true);
+    for i in 0..6u64 {
+        map(&mut xl, ino, i * 4, 1, false);
+    }
+    // the middle of one extent, and a range over several
+    let k1 = tx_sweep(&mut xl, ino, &move |a, d, fk| unmap_range(a, d, ino, fk, 103, 4));
+    assert_eq!(exts(&xl, ino).iter().filter(|e| e.off >= 100).map(|e| (e.off, e.len)).collect::<Vec<_>>(), vec![(100, 3), (107, 5)]);
+    let k2 = tx_sweep(&mut xl, ino, &move |a, d, fk| unmap_range(a, d, ino, fk, 0, 21));
+    assert_eq!(exts(&xl, ino).len(), 2);
+    // written <-> unwritten of a part of an extent: split in the middle
+    let k3 = tx_sweep(&mut xl, ino, &move |a, _d, fk| convert_range(a, ino, fk, 108, 2, false).map(|_| 0));
+    assert!(exts(&xl, ino).iter().any(|e| e.off == 108 && e.len == 2 && !e.unw));
+    eprintln!("refusals: unmap {k1}, unmap range {k2}, convert {k3}");
+    assert!(k1 + k2 + k3 >= 1);
+    xl.unmount().unwrap();
+}
+
+/// A 64 KiB attribute value: every copy of it is fallible, a refusal changes nothing.
+#[test]
+fn tx_attr_set_with_refused_value_copies() {
+    let Some((mut xl, f)) = setup() else { return };
+    let ino = f[2];
+    let v = |s: u8| -> Vec<u8> { (0..65536usize).map(|i| s.wrapping_add((i * 7) as u8)).collect() };
+    attr_set(&mut xl, ino, NS_USER, b"small", b"x", SetMode::Any, NOW).unwrap();
+    attr_set(&mut xl, ino, NS_USER, b"big", &v(1), SetMode::Any, NOW).unwrap();
+    for (name, val) in [(&b"big"[..], v(2)), (&b"other"[..], v(3))] {
+        let mut k = 1;
+        loop {
+            let before = (xl.inode_view(ino).unwrap().to_vec(), attr_list(&xl, ino).unwrap());
+            arm(k, 65536);
+            let r = attr_set(&mut xl, ino, NS_USER, name, &val, SetMode::Any, NOW);
+            let (seen, fired) = disarm();
+            if !fired {
+                r.unwrap();
+                eprintln!("attr_set {:?}: {seen} copies of 64 KiB, all refused in turn", std::str::from_utf8(name).unwrap());
+                assert!(seen >= 2);
+                break;
+            }
+            assert_eq!(r, Err(LogError::NoMemory), "refusal {k}");
+            let after = (xl.inode_view(ino).unwrap().to_vec(), attr_list(&xl, ino).unwrap());
+            assert!(before == after, "refusal {k} changed the attributes");
+            k += 1;
+        }
+        assert_eq!(attr_get(&xl, ino, NS_USER, name).unwrap().unwrap(), val);
+    }
+    assert_eq!(attr_get(&xl, ino, NS_USER, b"small").unwrap().unwrap(), b"x");
+    xl.unmount().unwrap();
 }
