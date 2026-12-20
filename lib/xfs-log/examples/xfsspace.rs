@@ -5,6 +5,8 @@
 //!                            full disk (create, mkdir, link, attributes, rename, unlink, punch, truncate, inactivate):
 //!                            every refusal must be NoSpace on an unchanged filesystem, never a shutdown. A clean
 //!                            unmount is applied to OUT. Prints "RESULT ..." and "STAT ..." lines.
+//!   xfsspace linuxfull IMG OUT   IMG was filled by Linux: the counters, then remove every file of /w on the full disk
+//!                            (never NoSpace), then a create and a mapping must work. Clean unmount applied to OUT.
 //!   xfsspace statfs IMG      our counters: per AG free blocks, floor, AGFL, btree blocks, and the pool
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
@@ -138,6 +140,11 @@ fn fill(base: &str, out: &str) {
     xl.unmount().unwrap();
     let (free, fl, bt) = counts(&xl);
     println!("STAT sum_free_fl_bt {}", free + fl + bt);
+    apply(&xl, base, out);
+}
+
+/// The writes of the simulated device over a copy of `base`.
+fn apply(xl: &XLog<SimDev>, base: &str, out: &str) {
     let _ = std::fs::remove_file(out);
     assert!(std::process::Command::new("cp").args(["--sparse=always", base, out]).status().unwrap().success());
     let o = OpenOptions::new().read(true).write(true).open(out).unwrap();
@@ -147,6 +154,30 @@ fn fill(base: &str, out: &str) {
         }
     }
     o.sync_all().unwrap();
+}
+
+fn linuxfull(img: &str, out: &str) {
+    let f = File::open(img).unwrap();
+    let sb = open_sb(&f);
+    let mut xl = XLog::open(SimDev::new(f), sb.clone()).unwrap();
+    let below = (0..sb.agcount).filter(|&ag| xl.ag_free(ag).unwrap() < xl.ag_floor(ag).unwrap()).count();
+    println!("STAT linux-full avail_normal {} avail_pool {} avail_free {} AGs below the floor {below} of {}", xl.avail_blocks(Resv::Normal).unwrap(), xl.avail_blocks(Resv::Pool).unwrap(), xl.avail_blocks(Resv::Free).unwrap(), sb.agcount);
+    let mut t = Tally { ok: 0, nospace: 0 };
+    let w = readdir(&xl, sb.rootino).unwrap().iter().find(|e| e.name == b"w").expect("/w").ino;
+    let names = readdir(&xl, w).unwrap();
+    let mut n = 0;
+    for e in names.iter().filter(|e| e.name != b"." && e.name != b".." && e.name != b"keep") {
+        let (ino, last) = step(&mut xl, &mut t, "unlink", |xl| unlink(xl, w, &e.name, NOW)).expect("unlink on a disk Linux filled");
+        if last {
+            step(&mut xl, &mut t, "inactivate", |xl| inactivate(xl, ino)).expect("inactivate on a disk Linux filled");
+        }
+        n += 1;
+    }
+    let i = step(&mut xl, &mut t, "create", |xl| create(xl, w, b"after", 0o100644, 0, 0, None, NOW)).expect("create after the removals");
+    step(&mut xl, &mut t, "map", |xl| data_map_op(xl, i, 0, 256)).expect("map after the removals");
+    println!("RESULT linux-full removed {n} files, avail_normal {} afterwards", xl.avail_blocks(Resv::Normal).unwrap());
+    xl.unmount().unwrap();
+    apply(&xl, img, out);
 }
 
 fn statfs(img: &str) {
@@ -170,7 +201,8 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(|s| s.as_str()) {
         Some("fill") => fill(&a[2], &a[3]),
+        Some("linuxfull") => linuxfull(&a[2], &a[3]),
         Some("statfs") => statfs(&a[2]),
-        _ => eprintln!("usage: xfsspace fill BASE OUT | statfs IMG"),
+        _ => eprintln!("usage: xfsspace fill BASE OUT | linuxfull IMG OUT | statfs IMG"),
     }
 }
