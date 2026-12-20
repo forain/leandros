@@ -105,8 +105,8 @@ impl B {
         set[16..20].copy_from_slice(&ts.to_le_bytes());
         set[20] = 120;
         set[21] = 5;
-        set[23] = 0x80 | 4;
-        set[24] = 0x80 | 0x7c;
+        set[22] = 0x80 | 4;
+        set[23] = 0x80 | 0x7c;
         set[32] = 0xc0;
         set[33] = 1 | if nfc { 2 } else { 0 };
         set[35] = u.len() as u8;
