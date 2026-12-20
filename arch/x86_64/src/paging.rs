@@ -447,7 +447,7 @@ fn this_cpu() -> usize {
 }
 
 #[inline]
-unsafe fn reload_cr3() {
+pub(super) unsafe fn reload_cr3() {
     core::arch::asm!("mov {tmp}, cr3", "mov cr3, {tmp}", tmp = out(reg) _, options(nostack));
 }
 
@@ -554,7 +554,7 @@ fn service_flush() -> bool {
 }
 
 /// TLB-shootdown IPI (vector 0xFD) body: flush, whether or not a request is
-/// flagged (a broadcast from the untracked fallback carries none).
+/// flagged (a broadcast also reaches CPUs the initiator does not wait for).
 pub fn tlb_shootdown_irq_body() {
     let c = this_cpu();
     if c < TRACK {
@@ -639,12 +639,9 @@ unsafe fn flush_remote_start(root: usize, t: &mut mm::paging::FlushTicket) {
     let me = this_cpu();
     // Pairs with the SeqCst slot store in `publish_root`.
     core::sync::atomic::fence(Ordering::SeqCst);
-    if me >= TRACK || ncpus > TRACK {
-        ts::REMOTE_FLUSHES.fetch_add(1, Ordering::Relaxed);
-        ts::IPIS.fetch_add(1, Ordering::Relaxed);
-        super::smp::send_tlb_shootdown_broadcast();
-        return;
-    }
+    // Every CPU is tracked (TRACK == MAX_CPUS). If that ever broke, an empty ticket would read as
+    // "acknowledged" and the memory would be reused under a live translation: stop instead.
+    assert!(me < TRACK && ncpus <= TRACK, "TLB shootdown: untracked CPU");
     let mut mask: u64 = 0;
     for c in 0..ncpus {
         if c == me { continue; }
