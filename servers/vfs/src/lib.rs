@@ -1510,7 +1510,8 @@ pub fn vmo_acquire_frames(pid: u32, fd: usize, off: usize, len: usize)
     }
 
     // Pin and collect the mapped range's frames (inc under the lock).
-    let mut out = alloc::vec::Vec::with_capacity(n);
+    let mut out = alloc::vec::Vec::new();
+    if out.try_reserve_exact(n).is_err() { return None; }
     for p in first..need_pages {
         let phys = vmo.pages[p];
         mm::pageref::inc(phys);
@@ -1567,7 +1568,8 @@ pub fn vmo_acquire_frames_by_id(id: u64, off: usize, len: usize) -> Option<alloc
     for p in first..need_pages {
         if vmo.ensure_page(p, true).is_err() { return None; }
     }
-    let mut out = alloc::vec::Vec::with_capacity(n);
+    let mut out = alloc::vec::Vec::new();
+    if out.try_reserve_exact(n).is_err() { return None; }
     for p in first..need_pages {
         let phys = vmo.pages[p];
         mm::pageref::inc(phys);
@@ -8237,6 +8239,24 @@ fn gen_proc_system_file(buf: &[u8; TMP_BUF_SIZE], len: usize) -> Option<VnodeKin
     Some(VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 })
 }
 
+/// A text buffer for `/proc` generators whose output can pass the 32 KiB slab limit: growth reserves with
+/// `try_reserve`, never aborts; a failed reservation sets `oom` and the generator answers `None` (ENOMEM).
+struct TS { v: alloc::vec::Vec<u8>, oom: bool }
+impl TS {
+    fn new() -> Self { TS { v: alloc::vec::Vec::new(), oom: false } }
+    fn push_str(&mut self, t: &str) {
+        if self.oom { return; }
+        if self.v.try_reserve(t.len()).is_err() { self.oom = true; return; }
+        self.v.extend_from_slice(t.as_bytes());
+    }
+    fn push(&mut self, c: char) { let mut b = [0u8; 4]; self.push_str(c.encode_utf8(&mut b)); }
+    fn pop(&mut self) { self.v.pop(); }
+    fn as_bytes(&self) -> &[u8] { &self.v }
+}
+impl core::fmt::Write for TS {
+    fn write_str(&mut self, t: &str) -> core::fmt::Result { self.push_str(t); Ok(()) }
+}
+
 /// A zero-filled byte buffer of `n` bytes, or `None` when the heap cannot supply it (a syscall path must answer
 /// ENOMEM, never abort on a failed allocation).
 fn try_zeroed(n: usize) -> Option<alloc::vec::Vec<u8>> {
@@ -8364,7 +8384,7 @@ fn gen_kmemstat() -> Option<VnodeKind> {
 /// around a workload to see what it contends on.
 fn gen_lockstat() -> Option<VnodeKind> {
     use core::fmt::Write;
-    let mut s = alloc::string::String::new();
+    let mut s = TS::new();
     let _ = writeln!(s, "lock acquisitions contended spin_us");
     for id in 1..sched::lockwatch::N_LOCKS as u8 {
         let (a, c, ns) = sched::lockwatch::lock_stats(id);
@@ -8388,7 +8408,8 @@ fn gen_lockstat() -> Option<VnodeKind> {
             ts::TIMEOUTS.load(Relaxed), ts::SERVICED.load(Relaxed), ts::COW_COPY.load(Relaxed), ts::COW_COPY_NS.load(Relaxed) / 1000,
             ts::COW_REUSE.load(Relaxed));
     }
-    sched::prof::fmt(&mut s);
+    { let mut t = alloc::string::String::new(); sched::prof::fmt(&mut t); s.push_str(&t); }
+    if s.oom { return None; }
     proc_snapshot(b"/tmp/.lockstat", s.as_bytes(), false)
 }
 
@@ -8415,9 +8436,10 @@ const EPOLL_WAIT_NRS: [u32; 2] = [22, 441];
 fn gen_sysstat() -> Option<VnodeKind> {
     use core::fmt::Write;
     sched::sysacct::enable_census(); // per-syscall rows are opt-in (lane scwork)
-    let mut tasks = alloc::vec::Vec::with_capacity(4096);
+    let mut tasks = alloc::vec::Vec::new();
+    if tasks.try_reserve_exact(4096).is_err() { return None; }
     sched::task_times(&mut tasks);
-    let mut s = alloc::string::String::new();
+    let mut s = TS::new();
     // Lane mmlock: longest IRQ-masked stretch on a busy CPU since the last
     // read (reset by reading), teardown reschedule points, /proc observers
     // that parked or gave up on a busy address space, cross-process copies.
@@ -8452,7 +8474,8 @@ fn gen_sysstat() -> Option<VnodeKind> {
     for (pid, tgid, c, y) in tasks {
         let _ = writeln!(s, "t {} {} {} {}", pid, tgid, c, y);
     }
-    let mut waits = alloc::vec::Vec::with_capacity(4096);
+    let mut waits = alloc::vec::Vec::new();
+    if waits.try_reserve_exact(4096).is_err() { return None; }
     sched::task_waits(&mut waits);
     let _ = writeln!(s, "# w pid tgid state sc port listen poll_mask in_sc_ns pwakes");
     for w in waits {
@@ -8492,6 +8515,7 @@ fn gen_sysstat() -> Option<VnodeKind> {
                          l(&sa::FENCE_SLEEP_NS), l(&sa::FENCE_SPIN_MAX_NS), if us == u64::MAX { -1 } else { us as i64 });
     }
     let _ = writeln!(s, "# overflow {}", sched::sysacct::OVERFLOW.load(core::sync::atomic::Ordering::Relaxed));
+    if s.oom { return None; }
     proc_snapshot(b"/tmp/.sysstat", s.as_bytes(), false)
 }
 
@@ -8780,7 +8804,7 @@ fn gen_rqhold() -> Option<VnodeKind> {
     let mut rows: alloc::vec::Vec<(&'static str, u32, u64, u64, u64, u64)> = alloc::vec::Vec::with_capacity(512);
     sched::lockwatch::for_each_hold_site(|f, l, n, ns, mx, sp| if rows.len() < rows.capacity() { rows.push((f, l, n, ns, mx, sp)) });
     rows.sort_by(|a, b| b.3.cmp(&a.3));
-    let mut s = alloc::string::String::new();
+    let mut s = TS::new();
     let _ = writeln!(s, "# site holds ns_held max_ns ns_spun");
     for (f, l, n, ns, mx, sp) in rows { let _ = writeln!(s, "{}:{} {} {} {} {}", f, l, n, ns, mx, sp); }
     let _ = writeln!(s, "# overflow {}", sched::lockwatch::HS_OVERFLOW.load(core::sync::atomic::Ordering::Relaxed));
@@ -8821,6 +8845,7 @@ fn gen_rqhold() -> Option<VnodeKind> {
             d[0], d[1], d[2], d[3], d[4], d[5], d[6]);
     }
     let _ = writeln!(s, "{}", sched::SchedStatsLine);
+    if s.oom { return None; }
     proc_snapshot(b"/tmp/.rqhold", s.as_bytes(), false)
 }
 
@@ -8830,15 +8855,17 @@ fn gen_rqhold() -> Option<VnodeKind> {
 /// under-sampled (syscalls run with IRQs masked) — see the module docs.
 fn gen_pcsample() -> Option<VnodeKind> {
     use core::fmt::Write;
-    let mut v: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::with_capacity(32768);
+    let mut v: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    if v.try_reserve_exact(32768).is_err() { return None; }
     sched::pcsample::snapshot(|m, pc| if v.len() < v.capacity() { v.push((m, pc)) });
-    let mut s = alloc::string::String::with_capacity(v.len() * 40 + 64);
+    let mut s = TS::new();
     let _ = writeln!(s, "# cpu tgid pid sc mode pc");
     for (m, pc) in v {
         let mode = if m & (1 << 53) != 0 { 'u' } else if m & (1 << 52) != 0 { 'i' } else { 'k' };
         let _ = writeln!(s, "{} {} {} {} {} {:x}", (m >> 54) & 0xf, m & 0xfffff,
             (m >> 20) & 0xfffff, (m >> 40) & 0xfff, mode, pc);
     }
+    if s.oom { return None; }
     proc_snapshot(b"/tmp/.pcsample", s.as_bytes(), false)
 }
 
@@ -8848,7 +8875,7 @@ fn gen_pcsample() -> Option<VnodeKind> {
 /// Linux-identical.
 fn gen_leandros_timer() -> Option<VnodeKind> {
     use core::fmt::Write;
-    let mut s = alloc::string::String::new();
+    let mut s = TS::new();
     #[cfg(target_arch = "x86_64")]
     {
         extern "C" { fn arch_timer_cpu_stats(out: *mut u64, n: usize); }
@@ -8968,7 +8995,7 @@ fn gen_asfree() -> Option<VnodeKind> {
 /// of that group's path-taking syscalls, 0 stops it (CAP_SYS_ADMIN, initial ns).
 const PROC_SCTRACE_W: &[u8] = b"/tmp/.proc_sctrace";
 fn gen_sctrace() -> Option<VnodeKind> {
-    let mut s = alloc::string::String::new();
+    let mut s = TS::new();
     { use core::fmt::Write; let _ = writeln!(s, "{}", sched::SCTRACE_TGID.load(core::sync::atomic::Ordering::Relaxed)); }
     let mut tmp = TMP_FILES.lock();
     let idx = tmp_free_slot(&mut *tmp)?;
@@ -8985,7 +9012,7 @@ fn gen_sctrace() -> Option<VnodeKind> {
 /// (`sched::gdwake`, per waker site and thread group).
 fn gen_wakestat() -> Option<VnodeKind> {
     use core::fmt::Write;
-    let mut s = alloc::string::String::new();
+    let mut s = TS::new();
     let mut rows: alloc::vec::Vec<sched::wakestat::Site> = alloc::vec::Vec::new();
     sched::wakestat::for_each(|r| rows.push(r));
     rows.sort_by(|a, b| b.4.cmp(&a.4));
@@ -9061,6 +9088,7 @@ fn gen_wakestat() -> Option<VnodeKind> {
     } else {
         let _ = writeln!(s, "# outcome: off (boot with sched.wakestat=1)");
     }
+    if s.oom { return None; }
     proc_snapshot(b"/tmp/.wakestat", s.as_bytes(), false)
 }
 
@@ -9072,7 +9100,7 @@ fn gen_wakestat() -> Option<VnodeKind> {
 /// named no registration, a full re-probe). Cumulative; diff two reads.
 fn gen_epollstat() -> Option<VnodeKind> {
     use core::fmt::Write;
-    let mut s = alloc::string::String::new();
+    let mut s = TS::new();
     let _ = writeln!(s, "# tgid epfd handle parks useful useless overflow | fd:useless:kind ...");
     sched::wakestat::ep_stats_each(|r| {
         use core::sync::atomic::Ordering::Relaxed;
@@ -9106,6 +9134,7 @@ fn gen_epollstat() -> Option<VnodeKind> {
         }
         let _ = writeln!(s);
     });
+    if s.oom { return None; }
     proc_snapshot(b"/tmp/.epollstat", s.as_bytes(), false)
 }
 
@@ -9849,8 +9878,9 @@ fn proc_snapshot(fake: &[u8], data: &[u8], is_dir: bool) -> Option<VnodeKind> {
 /// device server.
 fn gen_pollfds() -> Option<VnodeKind> {
     use core::fmt::Write;
-    let mut s = alloc::string::String::with_capacity(16384);
-    let mut waits = alloc::vec::Vec::with_capacity(1024);
+    let mut s = TS::new();
+    let mut waits = alloc::vec::Vec::new();
+    if waits.try_reserve_exact(1024).is_err() { return None; }
     sched::task_waits(&mut waits);
     const POLL_SCS: [u32; 6] = [7, 23, 271, 270, 73, 72];
     for w in waits.iter() {
@@ -9916,6 +9946,7 @@ fn gen_pollfds() -> Option<VnodeKind> {
     let mut g = alloc::vec![0u8; 8192];
     let n = unsafe { kernel_pollfds_gpu(g.as_mut_ptr(), g.len()) };
     s.push_str(core::str::from_utf8(&g[..n]).unwrap_or(""));
+    if s.oom { return None; }
     proc_snapshot(b"/tmp/.pollfds", s.as_bytes(), false)
 }
 
@@ -11467,7 +11498,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             }
         } else if lookup_path == b"/proc/vtgrid" {
             // Full cell grid of VT 6 (the test VT), see `vt::grid_text`.
-            let mut buf = alloc::vec![0u8; 393216];
+            let Some(mut buf) = try_zeroed(393216) else { return err_reply(-12) };
             let n = tty_server::vt::grid_text(5, &mut buf);
             match proc_snapshot(b"/tmp/.vtgrid", &buf[..n], false) {
                 Some(v) => v,

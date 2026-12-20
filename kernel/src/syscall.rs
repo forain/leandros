@@ -5537,7 +5537,10 @@ fn poll_wait_listen(pid: u32, fds_ptr: usize, nfds: usize, deadline: u64, mask: 
         sched::poll_retag_gen() != retag0 || (nested && epoll_ctl_gen() != ctl0)
     };
     let park_deadline = if infinite { u64::MAX } else { deadline };
-    let mut tags = alloc::vec![sched::PollTag::NONE; nfds];
+    // nfds * 48 bytes can pass the slab classes: reserve fallibly, EINVAL-class limits already bound nfds.
+    let mut tags: Vec<sched::PollTag> = Vec::new();
+    if tags.try_reserve_exact(nfds).is_err() { return -12; }
+    tags.resize(nfds, sched::PollTag::NONE);
     let mut full = true;
     let mut ring = sched::WakeRing::EMPTY;
     let mut lid = match pre {
@@ -7820,7 +7823,9 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // Build the frame [user_sp, USER_STACK_TOP) in a kernel buffer, then copy
     // it in page by page (the stack's frames are no longer one contiguous
     // physical block).
-    let mut frame: Vec<u8> = alloc::vec![0u8; USER_STACK_TOP - user_sp];
+    let Some(mut frame) = try_zeroed(USER_STACK_TOP - user_sp) else {
+        drop(new_as); return enomem_site("execve/stack-frame");
+    };
     let fb = frame.as_mut_ptr();
     let write64 = |off: usize, val: u64| unsafe {
         core::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), fb.add(off), 8);
