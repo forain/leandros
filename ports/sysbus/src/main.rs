@@ -57,6 +57,8 @@ mod svc_test;
 mod switcheroo;
 mod timedate1;
 mod upower;
+#[path = "../../../lib/batpolicy/batpolicy.rs"]
+mod batpolicy;
 
 use std::process::ExitCode;
 

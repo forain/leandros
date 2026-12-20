@@ -56,6 +56,8 @@ use xfs_core::util::{be16, be64};
 const RES: u32 = 65536;
 /// Extents freed per transaction chain of a truncate.
 const UNMAP_BATCH: usize = 32;
+/// Cached pages one step of a page loop looks at (drop, zero): the lists are this long whatever the cache holds.
+const PAGE_BATCH: usize = 1024;
 /// Extents one transaction maps, converts or marks unwritten at most: a larger range takes several, so
 /// that no file is fragmented enough to overrun the log reservation or the reserve pool.
 pub const STEP_EXTS: usize = 32;
@@ -179,6 +181,11 @@ impl DataIo {
         self.pages.range((ino, 0)..=(ino, u64::MAX)).filter(|(_, p)| p.dirty).map(|(k, _)| k.1).collect()
     }
 
+    /// Is a page of `ino` dirty? (No list of them.)
+    pub fn has_dirty(&self, ino: u64) -> bool {
+        self.pages.range((ino, 0)..=(ino, u64::MAX)).any(|(_, p)| p.dirty)
+    }
+
     /// Forget every page of `ino` and its in-core size (after a failed writeback or an unmount).
     pub fn forget(&mut self, ino: u64) {
         self.drop_pages(ino, 0, u64::MAX);
@@ -219,8 +226,8 @@ impl DataIo {
         if from >= to {
             return;
         }
-        let ks: Vec<(u64, u64)> = self.pages.range((ino, from)..(ino, to)).map(|(k, _)| *k).collect();
-        for k in ks {
+        // one at a time, no list of them: this runs after a size change is committed
+        while let Some(k) = self.pages.range((ino, from)..(ino, to)).next().map(|(k, _)| *k) {
             self.pages.remove(&k);
         }
     }
@@ -300,37 +307,43 @@ impl DataIo {
         let (fk, _) = load_ro(xl, ino)?;
         let isz = self.size(xl, ino)?;
         let (b0, b1) = (from / self.bsz(), cdiv(to, self.bsz()));
-        // the blocks to look at: cached pages and written extents in [b0, b1)
-        let mut fbs: BTreeSet<u64> = self.pages.range((ino, b0)..(ino, b1)).map(|(k, _)| k.1).collect();
-        for e in &fk.exts {
-            if !e.unw && e.off < b1 && e.end() > b0 {
-                for fb in e.off.max(b0)..e.end().min(b1) {
-                    fbs.insert(fb);
+        // `PAGE_BATCH` blocks at a time: the cached pages and written extents in the window
+        let mut w0 = b0;
+        while w0 < b1 {
+            let w1 = w0.saturating_add(PAGE_BATCH as u64).min(b1);
+            let mut fbs: BTreeSet<u64> = self.pages.range((ino, w0)..(ino, w1)).map(|(k, _)| k.1).collect();
+            let i0 = fk.exts.partition_point(|e| e.end() <= w0);
+            for e in fk.exts[i0..].iter().take_while(|e| e.off < w1) {
+                if !e.unw {
+                    for fb in e.off.max(w0)..e.end().min(w1) {
+                        fbs.insert(fb);
+                    }
                 }
             }
-        }
-        // allocate every page before one is changed
-        let mut fresh: Vec<(u64, Vec<u8>, bool)> = Vec::new();
-        for &fb in &fbs {
-            if !self.pages.contains_key(&(ino, fb)) {
-                let (d, ch) = self.make_page(xl, &fk, fb, isz)?;
-                fresh.push((fb, d, ch));
-            }
-        }
-        for (fb, d, ch) in fresh {
-            self.pages.insert((ino, fb), Page { data: d, dirty: ch });
-        }
-        for &fb in &fbs {
-            let start = fb * self.bsz();
-            let a = from.max(start) - start;
-            let b = to.min(start + self.bsz()) - start;
-            if let Some(p) = self.pages.get_mut(&(ino, fb)) {
-                let (a, b) = (a as usize, b as usize);
-                if p.data[a..b].iter().any(|&x| x != 0) {
-                    p.data[a..b].fill(0);
-                    p.dirty = true;
+            // allocate every page of the window before one is changed
+            let mut fresh: Vec<(u64, Vec<u8>, bool)> = Vec::new();
+            for &fb in &fbs {
+                if !self.pages.contains_key(&(ino, fb)) {
+                    let (d, ch) = self.make_page(xl, &fk, fb, isz)?;
+                    fresh.push((fb, d, ch));
                 }
             }
+            for (fb, d, ch) in fresh {
+                self.pages.insert((ino, fb), Page { data: d, dirty: ch });
+            }
+            for &fb in &fbs {
+                let start = fb * self.bsz();
+                let a = from.max(start) - start;
+                let b = to.min(start + self.bsz()) - start;
+                if let Some(p) = self.pages.get_mut(&(ino, fb)) {
+                    let (a, b) = (a as usize, b as usize);
+                    if p.data[a..b].iter().any(|&x| x != 0) {
+                        p.data[a..b].fill(0);
+                        p.dirty = true;
+                    }
+                }
+            }
+            w0 = w1;
         }
         Ok(())
     }
@@ -342,8 +355,7 @@ impl DataIo {
     /// sets DIFLAG_PREALLOC. NoSpace is only answered on a clean transaction.
     fn map_once<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, fb: u64, n: u64, prealloc: bool) -> Result<u64> {
         let (f0, _) = load_ro(xl, ino)?;
-        let mut hs = f0.holes(fb, n);
-        hs.truncate(STEP_EXTS);
+        let hs = f0.holes_limited(fb, n, STEP_EXTS);
         let holes: u64 = hs.iter().map(|&(_, l)| l as u64).sum();
         let n = hs.last().map_or(n, |&(s, l)| s + l as u64 - fb);
         let fl0 = be16(&xl.inode_view(ino)?, 90);
@@ -399,7 +411,7 @@ impl DataIo {
             };
             first = false;
             let now = match load_ro(xl, ino) {
-                Ok((fk, _)) => fk.holes(fb + done, take).first().map_or(take, |h| h.0 - (fb + done)),
+                Ok((fk, _)) => fk.next_hole(fb + done, (fb + done).saturating_add(take)).map_or(take, |h| h.0 - (fb + done)),
                 Err(e) => return (done, Some(e)),
             };
             done += now;
@@ -518,35 +530,63 @@ impl DataIo {
     /// Write back the dirty pages of `ino` in [from_fb, to_fb): map what has no block, write the
     /// data, then convert and raise di_size to min(in-core size, `size_limit`). Needs no dirty
     /// page to raise the size.
+    ///
+    /// `PAGE_BATCH` pages at a time, so that no list here follows the number of dirty pages; the size and
+    /// the times go with the last batch, when all the data below the size is visible. When a batch
+    /// fails, the ones before it are on disk and clean, its own pages and the later ones stay dirty.
     fn writeback_range<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, from_fb: u64, to_fb: u64, size_limit: u64, stamp_t: bool) -> Result<()> {
+        let mut dirty: Vec<u64> = Vec::new();
+        let mut from = from_fb;
+        loop {
+            dirty.clear();
+            let mut more = false;
+            for (k, _) in self.pages.range((ino, from)..(ino, to_fb)).filter(|(_, p)| p.dirty) {
+                if dirty.len() == PAGE_BATCH {
+                    more = true;
+                    break;
+                }
+                dirty.try_reserve(1).map_err(|_| LogError::NoMemory)?;
+                dirty.push(k.1);
+            }
+            self.writeback_batch(xl, ino, &dirty, (!more).then_some(size_limit), stamp_t && !more)?;
+            match dirty.last() {
+                Some(&l) if more => from = l + 1,
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// One batch of `writeback_range`: the dirty pages `dirty` (ascending). `size_limit`: None when more
+    /// batches follow, the size is then left alone.
+    fn writeback_batch<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, dirty: &[u64], size_limit: Option<u64>, stamp_t: bool) -> Result<()> {
         let isz = self.size(xl, ino)?;
-        let dirty: Vec<u64> = self.pages.range((ino, from_fb)..(ino, to_fb)).filter(|(_, p)| p.dirty).map(|(k, _)| k.1).collect();
+        let runs_all = runs(dirty)?;
         // blocks without a mapping (stores through a mapping): map them first
-        for r in runs(&dirty) {
+        for &r in &runs_all {
             let (fk, _) = load_ro(xl, ino)?;
-            if !fk.holes(r.0, r.1).is_empty() {
+            if fk.next_hole(r.0, r.0.saturating_add(r.1)).is_some() {
                 let (m, e) = self.map_prefix(xl, ino, r.0, r.1, false);
                 if m < r.1 {
                     return Err(e.unwrap_or(LogError::NoSpace));
                 }
             }
         }
-        let (dsz_now, want_base) = {
-            let (_, d) = load_ro(xl, ino)?;
-            (d, isz.min(size_limit))
+        let want = match size_limit {
+            Some(l) => isz.min(l).max(load_ro(xl, ino)?.1),
+            None => 0,
         };
-        let want = want_base.max(dsz_now);
         let rs = {
             // unwritten ranges among the dirty pages
             let (fk, _) = load_ro(xl, ino)?;
             let mut out: Vec<(u64, u64)> = Vec::new();
-            for r in runs(&dirty) {
+            for &r in &runs_all {
                 let mut cur = r.0;
                 while cur < r.0 + r.1 {
                     match fk.lookup(cur) {
                         Some(e) => {
                             let stop = e.end().min(r.0 + r.1);
                             if e.unw {
+                                out.try_reserve(1).map_err(|_| LogError::NoMemory)?;
                                 out.push((cur, stop - cur));
                             }
                             cur = stop;
@@ -562,12 +602,12 @@ impl DataIo {
             self.convert_size(xl, ino, &rs, want, sp)?;
             // another thread's fsync (or a space-driven push) forces the log in this window
             xl.log_force()?;
-            self.write_pages(xl, ino, &dirty)?;
+            self.write_pages(xl, ino, dirty)?;
         } else {
-            self.write_pages(xl, ino, &dirty)?;
+            self.write_pages(xl, ino, dirty)?;
             self.convert_size(xl, ino, &rs, want, sp)?;
         }
-        self.clean(ino, &dirty);
+        self.clean(ino, dirty);
         if sp {
             self.mtime_dirty.remove(&ino);
         }
@@ -583,9 +623,10 @@ impl DataIo {
     /// Drop the dirty pages of `ino` after a failed writeback; the in-core size goes back to
     /// di_size.
     pub fn drop_dirty<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64) -> Result<()> {
-        let ks: Vec<u64> = self.dirty_blocks(ino);
-        for k in ks {
-            self.pages.remove(&(ino, k));
+        let mut from = 0;
+        while let Some(k) = self.pages.range((ino, from)..(ino, u64::MAX)).find(|(_, p)| p.dirty).map(|(k, _)| *k) {
+            self.pages.remove(&k);
+            from = k.1 + 1;
         }
         let (_, sz) = load_ro(xl, ino)?;
         self.isize.insert(ino, sz);
@@ -629,7 +670,7 @@ impl DataIo {
         let unw = |io: &DataIo| (b0..b0 + mapped).filter(|&fb| fk.lookup(fb).is_some_and(|e| e.unw) && !io.pages.get(&(ino, fb)).is_some_and(|p| p.dirty)).count() as u64;
         let n = unw(self);
         if let Err(e) = self.set_aside(xl, ino, n) {
-            if e != LogError::NoSpace || self.dirty_blocks(ino).is_empty() {
+            if e != LogError::NoSpace || !self.has_dirty(ino) {
                 return Err(e);
             }
             // (the pages read above stay right: a writeback changes no contents)
@@ -738,7 +779,7 @@ impl DataIo {
             self.zero_cache(xl, ino, new, first_free * bs)?;
         }
         // what stays of the file goes to disk before the size; what is cut away is never written
-        if !self.dirty_blocks(ino).is_empty() {
+        if self.has_dirty(ino) {
             self.writeback_range(xl, ino, 0, first_free, new, true)?;
         }
         self.set_size_down(xl, ino, new)?;
@@ -756,12 +797,14 @@ impl DataIo {
         let end = off.saturating_add(len);
         loop {
             let (f0, _) = load_ro(xl, ino)?;
-            let mut inr: Vec<Ext> = f0.exts.iter().filter(|e| e.end() > off && e.off < end).copied().collect();
-            if inr.is_empty() {
+            // the extents in the range are a slice of the sorted list: the last batch of them, no copy
+            let i0 = f0.exts.partition_point(|e| e.end() <= off);
+            let j0 = i0 + f0.exts[i0..].partition_point(|e| e.off < end);
+            if i0 == j0 {
                 return Ok(());
             }
-            let take = inr.len().min(UNMAP_BATCH);
-            let from = inr.split_off(inr.len() - take);
+            let take = (j0 - i0).min(UNMAP_BATCH);
+            let from = &f0.exts[j0 - take..j0];
             let lo = from[0].off.max(off);
             let hi = end.min(from[take - 1].end());
             let gone = take as u32;
@@ -944,13 +987,16 @@ impl DataIo {
 }
 
 /// Runs of consecutive numbers as (start, length).
-fn runs(v: &[u64]) -> Vec<(u64, u64)> {
+fn runs(v: &[u64]) -> Result<Vec<(u64, u64)>> {
     let mut out: Vec<(u64, u64)> = Vec::new();
     for &b in v {
         match out.last_mut() {
             Some(l) if l.0 + l.1 == b => l.1 += 1,
-            _ => out.push((b, 1)),
+            _ => {
+                out.try_reserve(1).map_err(|_| LogError::NoMemory)?;
+                out.push((b, 1))
+            }
         }
     }
-    out
+    Ok(out)
 }

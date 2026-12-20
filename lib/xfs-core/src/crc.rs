@@ -20,6 +20,19 @@ pub fn cksum(buf: &[u8], crc_off: usize) -> u32 {
     !c
 }
 
+/// Checksum of `a` followed by `b` (as if joined), the 4 bytes at `crc_off` (inside `a`) read as zero.
+/// Gives `cksum(&[a, b].concat(), crc_off)` without building the joined buffer.
+pub fn cksum_parts(a: &[u8], b: &[u8], crc_off: usize) -> u32 {
+    if crc_off + 4 > a.len() {
+        return 0;
+    }
+    let mut c = crc32c_raw(!0, &a[..crc_off]);
+    c = crc32c_raw(c, &[0, 0, 0, 0]);
+    c = crc32c_raw(c, &a[crc_off + 4..]);
+    c = crc32c_raw(c, b);
+    !c
+}
+
 /// True when the stored (little endian) CRC at `crc_off` matches.
 pub fn verify_cksum(buf: &[u8], crc_off: usize) -> bool {
     match buf.get(crc_off..crc_off + 4) {

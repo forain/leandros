@@ -51,6 +51,8 @@ os.environ.pop("LEANDROS_USB_STICK", None)
 sys.path.insert(0, HERE)
 import driver  # noqa: E402
 import imgclone  # noqa: E402
+import linuxtool  # noqa: E402
+linuxtool.install_infra_hook()
 
 
 def relabel(img):
@@ -71,10 +73,9 @@ def fsck(img, strict_leaks):
 
 
 def linux_fsck(img):
-    """Read-only Linux fsck.f2fs on the image: (clean, summary). Skipped (clean) if the tool is missing."""
-    if not shutil.which("fsck.f2fs"):
-        return True, "fsck.f2fs not installed (skipped)"
-    r = subprocess.run(["fsck.f2fs", "--dry-run", img], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+    """Read-only Linux fsck.f2fs on the image: (clean, summary). The native tool, else a Linux VM (linuxtool);
+    a tool or VM failure is an infrastructure error (exit 3), never a pass."""
+    r = linuxtool.run(["fsck.f2fs", "--dry-run", img], [img], timeout=600)
     bad = [l for l in (r.stdout + r.stderr).splitlines() if "[ASSERT]" in l or "[Fail]" in l or "unreachable" in l]
     return r.returncode == 0 and not bad, "; ".join(bad[:6])
 

@@ -15,6 +15,8 @@ os.environ["LEANDROS_RUN_ID"] = f"{caller}-f2fsumlazy" if caller else "f2fsumlaz
 os.environ.pop("LEANDROS_USB_STICK", None)
 sys.path.insert(0, HERE)
 import driver  # noqa: E402
+import linuxtool  # noqa: E402
+linuxtool.install_infra_hook()
 import f2fscrashtest as cr  # noqa: E402  (relabel, LABEL)
 
 
@@ -77,11 +79,11 @@ def main(argv):
             with open(img, "rb") as fh: data = fh.read()
             check("sync-marker-on-disk", b"LAZYSYNCMARKER-0123456789abcdef-" in data)
         # Offline fsck of the volume the lazy teardown wrote (after QEMU is gone, so the image is quiescent).
-        if shutil.which("fsck.f2fs") and os.path.exists(img):
-            r = subprocess.run(["fsck.f2fs", "-f", img], capture_output=True, text=True)
-            check("fsck", r.returncode == 0, (r.stdout + r.stderr)[-300:])
+        if not os.path.exists(img):
+            check("fsck", False, "image missing")
         else:
-            print("  fsck: SKIP (no fsck.f2fs)")
+            r = linuxtool.run(["fsck.f2fs", "-f", img], [img], writable=True)
+            check("fsck", r.rc == 0, (r.stdout + r.stderr)[-300:])
         shutil.rmtree(out, ignore_errors=True)
     print("f2fsumlazytest:", "PASS" if not fails else "FAIL " + ", ".join(fails))
     return 0 if not fails else 1
