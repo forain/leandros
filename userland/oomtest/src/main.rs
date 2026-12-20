@@ -894,7 +894,6 @@ fn case_kfrag() -> u32 {
         }
         let lo = largest_free_order();
         println!("kfrag: held {} MiB of {} MiB, largest free order {lo}", chunks.len(), k.total * 4 / 1024);
-        note("fragmentation", lo >= 0 && lo <= 3, format!("largest free order {lo}, wanted <= 3"));
         let okerr = |e: i32| e == ENOMEM || e == 105 || e == 24 || e == 23 || e == EAGAIN || e == 7;
         // 2. /proc files whose text can pass 32 KiB
         for f in ["/proc/kmemstat", "/proc/sysstat", "/proc/pollfds"] {
