@@ -3693,7 +3693,7 @@ unsafe fn test_prot_none_moves_nothing_behind() -> bool {
     let name = b"prot_none_moves_nothing_behind\0";
     let say = |m: &[u8]| { puts(m.as_ptr()); };
     let mut ok = true;
-    const PAGES: usize = 64;
+    const PAGES: usize = 256;
     let len = PAGES * PAGE;
     for kind in 0..3 {
         // 0: /root (f2fs), 1: /tmp (tmpfs), 2: memfd.
