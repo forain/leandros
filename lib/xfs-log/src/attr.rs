@@ -541,9 +541,22 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &Old, ents: Vec<XAttr>, ne
     } else {
         (0, Resv::Normal)
     };
+    // the lists the change works in, with room for all it does, before the transaction starts: every new
+    // run adds an extent, every cut splits at most one
+    let most = cur.exts.len() + p.fresh_remote.len() + p.freed.len() + 2;
+    let mut fk = Fork::default();
+    fk.reserve(most)?;
+    fk.exts.extend_from_slice(&cur.exts);
+    let mut after = Fork::default();
+    after.reserve(most)?;
+    let mut gone: Vec<Ext> = Vec::new();
+    gone.try_reserve_exact(most).map_err(|_| LogError::NoMemory)?;
+    let mut allocated: Vec<(Ext, u64)> = Vec::new(); // (extent, rmap file offset)
+    allocated.try_reserve_exact(p.fresh_remote.len() + 1).map_err(|_| LogError::NoMemory)?;
+    let mut starts: Vec<(usize, u32)> = Vec::new();
+    starts.try_reserve_exact(p.fresh_remote.len()).map_err(|_| LogError::NoMemory)?;
     let mut tp = xl.trans_alloc_blocks(res, blocks, kind)?;
     let mut d = Dfops::new();
-    let mut fk = Fork { exts: cur.exts.clone(), ..Default::default() };
     let mut a = Alloc::new(xl, &mut tp);
     if let Err(e) = lock_fork_ags(&mut a, ino, &fk, &[(0, u64::MAX)]) {
         drop(a);
@@ -551,7 +564,6 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &Old, ents: Vec<XAttr>, ne
         return Err(e);
     }
     // ---- allocation first: a failure here is undone before anything else changed
-    let mut allocated: Vec<(Ext, u64)> = Vec::new(); // (extent, rmap file offset)
     let mut ok = true;
     let mut alloc_run = |a: &mut Alloc<D>, d: &mut Dfops, fk: &mut Fork, off: u64, n: u32| -> Result<bool> {
         let owner = Owner::File { ino, off, flags: RMAP_ATTR_FORK };
@@ -572,7 +584,6 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &Old, ents: Vec<XAttr>, ne
     if p.new_leaf {
         ok = alloc_run(&mut a, &mut d, &mut fk, 0, 1)?;
     }
-    let mut starts: Vec<(usize, u32)> = Vec::new();
     if ok {
         for &i in &p.fresh_remote {
             let n = rmt_blocks(bs, p.ents[i].value.len()) as u32;
@@ -589,13 +600,13 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &Old, ents: Vec<XAttr>, ne
         }
     }
     // the extent list the fork will hold
-    let mut after = fk.clone();
+    after.exts.extend_from_slice(&fk.exts);
     if ok {
         for &(l, n) in &p.freed {
-            after.cut(l as u64, n as u64)?;
+            after.cut_into(l as u64, n as u64, &mut gone)?;
         }
         if p.free_leaf {
-            after.cut(0, 1)?;
+            after.cut_into(0, 1, &mut gone)?;
         }
         let isz = a.xl.sb.inodesize as usize;
         let cap = if p.forkoff != 0 { isz - DINODE_CORE_SIZE - p.forkoff as usize * 8 } else { 0 };
@@ -619,7 +630,8 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &Old, ents: Vec<XAttr>, ne
     // ---- the blocks that go
     let mut freed_blocks = 0i64;
     for &(l, n) in &p.freed {
-        for x in fk.cut(l as u64, n as u64)? {
+        fk.cut_into(l as u64, n as u64, &mut gone)?;
+        for x in &gone {
             for k in 0..x.len as u64 {
                 a.xl.buf_inval(a.tp, sb.fsb_daddr(x.fsb + k), bb, BLFT_ATTR_RMT)?;
             }
@@ -628,7 +640,8 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &Old, ents: Vec<XAttr>, ne
         }
     }
     if p.free_leaf {
-        for x in fk.cut(0, 1)? {
+        fk.cut_into(0, 1, &mut gone)?;
+        for x in &gone {
             a.xl.buf_inval(a.tp, sb.fsb_daddr(x.fsb), bb, BLFT_ATTR_LEAF)?;
             a.free_extent(&mut d, ext_of(&sb, x.fsb, x.len), Owner::File { ino, off: x.off, flags: RMAP_ATTR_FORK })?;
             freed_blocks += x.len as i64;

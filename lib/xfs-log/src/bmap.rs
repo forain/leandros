@@ -60,6 +60,73 @@ pub struct Fork {
     /// The tree as it is on disk, level 0 (leaves) first, each level left to right (empty in
     /// extents format): `store` edits it locally instead of rebuilding every block.
     pub shape: Vec<Vec<Nd>>,
+    /// Memory set aside for `store` (see `Room`).
+    pub room: Room,
+}
+
+/// The memory `store` and `convert_range` work in, taken by `load` and `Fork::reserve`, that is before the
+/// transaction changes anything: a failed allocation in the middle of a transaction would shut the
+/// filesystem down.
+#[derive(Debug, Default)]
+pub struct Room {
+    /// Records a tree block holds (0: the fork was not loaded from a volume, nothing is set aside).
+    maxb: usize,
+    /// Extents the edits since the shape was read can have added to a leaf, at most.
+    added: usize,
+    /// The new tree, levels as in `Fork::shape`; a block still to be chosen is NULLFSB. Empty between stores.
+    plan: Vec<Vec<Nd>>,
+    /// Blocks of the old tree that the new one can take.
+    pool: Vec<u64>,
+    /// One tree block, and the root in the inode.
+    block: Vec<u8>,
+    root: Vec<u8>,
+    /// The pieces one conversion changes.
+    changed: Vec<Ext>,
+}
+
+/// Memory only: a copy starts without any, and it is no part of the value.
+impl Clone for Room {
+    fn clone(&self) -> Room {
+        Room { maxb: self.maxb, added: self.added, ..Default::default() }
+    }
+}
+impl PartialEq for Room {
+    fn eq(&self, _: &Room) -> bool {
+        true
+    }
+}
+impl Eq for Room {}
+
+/// Make the capacity of `v` at least `n` (fallible).
+fn cap<T>(v: &mut Vec<T>, n: usize) -> Result<()> {
+    v.try_reserve_exact(n.saturating_sub(v.len())).map_err(|_| LogError::NoMemory)
+}
+
+impl Room {
+    /// Room for a store of at most `n` extents, `added` of them new since `shape`.
+    ///
+    /// A level of the edited tree has at most its old blocks plus one per added item: a split block held
+    /// no more than it can before, so every block it splits into takes at least one added item, and
+    /// each new block is one added item of the level above. A rebuilt level is evenly filled.
+    fn reserve(&mut self, shape: &[Vec<Nd>], bmbt: &mut Vec<u64>, n: usize, added: usize) -> Result<()> {
+        if self.maxb == 0 {
+            return Ok(());
+        }
+        let (mut c, mut l, mut total) = (n, 0, 0usize);
+        while c > 1 || l < shape.len() || l == 0 {
+            c = c.div_ceil(self.maxb);
+            let want = c.max(shape.get(l).map_or(0, |s| s.len() + added));
+            if l == self.plan.len() {
+                self.plan.try_reserve(1).map_err(|_| LogError::NoMemory)?;
+                self.plan.push(Vec::new());
+            }
+            cap(&mut self.plan[l], want)?;
+            total += want;
+            l += 1;
+        }
+        cap(&mut self.pool, bmbt.len())?;
+        cap(bmbt, total)
+    }
 }
 
 /// One bmbt block of the tree shape: its block, its record (leaf) or child (node) count, and its
@@ -71,9 +138,9 @@ pub struct Nd {
     pub key: u64,
 }
 
-/// Room `load` leaves in the extent list on top of what is mapped: the edits of one transaction
-/// (a cut or a conversion adds at most two entries, a batch is at most 32 pieces) then never
-/// allocate, and a failed allocation is answered before the transaction changed anything.
+/// Extents `load` leaves room for on top of what is mapped: the edits of one transaction
+/// (a cut or a conversion adds at most two entries, a batch is at most 32 pieces) and the store after
+/// them then take no memory, and a failed allocation is answered before the transaction changed anything.
 pub const FORK_SLACK: usize = 80;
 /// Most extents one `alloc_range_n` call can add (its room is reserved up front); a hole that
 /// needs more is reported as only partly mapped.
@@ -107,7 +174,8 @@ impl Fork {
     /// Make room for `extra` more extents (nothing changes when this fails). Call it before the
     /// transaction changes anything; the edits below then never allocate.
     pub fn reserve(&mut self, extra: usize) -> Result<()> {
-        self.exts.try_reserve_exact(extra).map_err(|_| LogError::NoMemory)
+        self.exts.try_reserve_exact(extra).map_err(|_| LogError::NoMemory)?;
+        self.room.reserve(&self.shape, &mut self.bmbt, self.exts.len() + extra, self.room.added + extra)
     }
 
     /// A copy of the list (fallible).
@@ -184,6 +252,8 @@ impl Fork {
             return Err(LogError::Corrupt("bmap: map over a mapped range"));
         }
         self.reserve(1)?;
+        // (also when it merges: the extent on the right can move to the leaf on the left)
+        self.room.added += 1;
         let (mut acc, mut first, mut last) = (e, i, i);
         if i > 0 && joins(&self.exts[i - 1], &acc) {
             acc = Ext { len: self.exts[i - 1].len + acc.len, ..self.exts[i - 1] };
@@ -227,6 +297,7 @@ impl Fork {
             (Some(h), Some(t)) if j - i == 1 => {
                 self.exts.insert(i, h);
                 self.exts[i + 1] = t;
+                self.room.added += 1;
             }
             (h, t) => {
                 let mut w = i;
@@ -242,21 +313,29 @@ impl Fork {
     /// Remove [off, off + len) from the mappings; returns the removed pieces (clipped). The room
     /// for the pieces and for a split is taken before the list changes: on an error it is as it was.
     pub fn cut(&mut self, off: u64, len: u64) -> Result<Vec<Ext>> {
+        let mut gone = Vec::new();
+        self.cut_into(off, len, &mut gone)?;
+        Ok(gone)
+    }
+
+    /// `cut` with the pieces in a list of the caller (its old content goes): a list with room takes no memory.
+    pub fn cut_into(&mut self, off: u64, len: u64, gone: &mut Vec<Ext>) -> Result<()> {
+        gone.clear();
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let end = off.saturating_add(len);
         let (i, j) = self.range_idx(off, end);
-        let mut gone = Vec::new();
-        gone.try_reserve_exact(j - i).map_err(|_| LogError::NoMemory)?;
+        cap(gone, j - i)?;
         self.reserve(1)?;
         self.cut_core(off, end, |x| gone.push(x));
-        Ok(gone)
+        Ok(())
     }
 
     /// Split the extent at index `i` at file block `at` (inside it); room for one more is there.
     fn split_at(&mut self, i: usize, at: u64) {
         let e = self.exts[i];
+        self.room.added += 1;
         self.exts[i] = Ext { len: (at - e.off) as u32, ..e };
         self.exts.insert(i + 1, Ext { off: at, fsb: e.fsb + (at - e.off), len: (e.end() - at) as u32, unw: e.unw });
     }
@@ -267,16 +346,23 @@ impl Fork {
     /// The room is taken first: on an error the list is as it was.
     pub fn set_unw(&mut self, off: u64, len: u64, unw: bool) -> Result<Vec<Ext>> {
         let mut changed = Vec::new();
+        self.set_unw_into(off, len, unw, &mut changed)?;
+        Ok(changed)
+    }
+
+    /// `set_unw` with the pieces in a list of the caller (its old content goes).
+    pub fn set_unw_into(&mut self, off: u64, len: u64, unw: bool, changed: &mut Vec<Ext>) -> Result<()> {
+        changed.clear();
         if len == 0 {
-            return Ok(changed);
+            return Ok(());
         }
         let end = off.saturating_add(len);
         let (mut i, mut j) = self.range_idx(off, end);
         let n = self.exts[i..j].iter().filter(|e| e.unw != unw).count();
-        changed.try_reserve_exact(n).map_err(|_| LogError::NoMemory)?;
         if n == 0 {
-            return Ok(changed);
+            return Ok(());
         }
+        cap(changed, n)?;
         self.reserve(2)?;
         // a split piece is shorter than the extent was: next to its neighbour it may fit one record now
         // (what kept them apart was the length), so the merge below looks one extent further out on that side
@@ -310,7 +396,7 @@ impl Fork {
             }
         }
         self.exts.drain(w..hi);
-        Ok(changed)
+        Ok(())
     }
 }
 
@@ -330,7 +416,14 @@ fn nr64(ip: &[u8]) -> bool {
 /// Read the data fork of `ino` as the cache sees it (the inode is held by `tp`).
 pub fn load<D: LogDev>(xl: &mut XLog<D>, tp: &mut Txn, ino: u64) -> Result<Fork> {
     let ip = try_bytes(xl.inode_mut(tp, ino)?)?;
-    parse(xl, ino, &ip)
+    let mut fk = parse(xl, ino, &ip)?;
+    let bs = xl.sb.blocksize as usize;
+    fk.room.maxb = (bs - BM_HDR) / 16;
+    cap(&mut fk.room.block, bs)?;
+    cap(&mut fk.room.root, ip.len())?;
+    cap(&mut fk.room.changed, FORK_SLACK)?;
+    fk.reserve(FORK_SLACK)?;
+    Ok(fk)
 }
 
 /// The data fork and the size (bytes) of `ino` as the cache sees it, nothing held.
@@ -428,10 +521,6 @@ fn walk<D: LogDev>(xl: &XLog<D>, ino: u64, fsb: u64, level: u16, f: &mut Fork) -
     Ok(())
 }
 
-fn split_even(total: usize, k: usize) -> Vec<usize> {
-    (0..k).map(|i| total / k + usize::from(i < total % k)).collect()
-}
-
 fn pack(e: &Ext) -> [u8; 16] {
     BmbtRec { startoff: e.off, startblock: e.fsb, blockcount: e.len, unwritten: e.unw }.pack()
 }
@@ -454,12 +543,13 @@ pub static ALLOC_PREF: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomi
 pub static BROKEN_NO_ROOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub static BROKEN_NO_BMBT_RMAP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-fn lock_ags<D: LogDev>(a: &mut Alloc<D>, blocks: &[u64]) -> Result<()> {
-    let mut ags: Vec<u32> = blocks.iter().map(|&b| a.xl.sb.fsb_agno(b)).collect();
-    ags.sort();
-    ags.dedup();
-    for ag in ags {
+/// Lock the AGs of `blocks` in ascending order. No list of them: this also runs after the first change.
+fn lock_ags<D: LogDev>(a: &mut Alloc<D>, blocks: impl Iterator<Item = u64> + Clone) -> Result<()> {
+    let sb = a.xl.sb.clone();
+    let mut next = blocks.clone().map(|b| sb.fsb_agno(b)).min();
+    while let Some(ag) = next {
         a.xl.lock_ag(a.tp, ag)?;
+        next = blocks.clone().map(|b| sb.fsb_agno(b)).filter(|&x| x > ag).min();
     }
     Ok(())
 }
@@ -483,100 +573,106 @@ fn alloc_bmbt<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64) -> Result<u6
     Ok(((e.agno as u64) << sb.agblklog) | e.agbno as u64)
 }
 
-/// A group of a level being planned: the block it keeps (None: a new one is needed) and its size.
-type Grp = (Option<u64>, usize);
-
-/// Bring a level's groups within [`minb`, `maxb`] records: an overfull group is split evenly
+/// Bring a level's blocks within [`minb`, `maxb`] records: an overfull one is split evenly
 /// (the first part keeps the block), a short one is merged with a neighbour (or, when the two do
 /// not fit one block, the two share evenly). Blocks that vanish are appended to `freed`. With a
-/// single group any size is fine (a lone block under the root).
-fn balance(mut g: Vec<Grp>, maxb: usize, minb: usize, freed: &mut Vec<u64>) -> Vec<Grp> {
+/// single block any size is fine (a lone block under the root). In place, the order stays.
+fn balance(g: &mut Vec<Nd>, maxb: usize, minb: usize, freed: &mut Vec<u64>) {
     let mut i = 0;
     while i < g.len() {
-        if g[i].1 > maxb {
-            let sizes = split_even(g[i].1, g[i].1.div_ceil(maxb));
-            g[i].1 = sizes[0];
-            for (j, &s) in sizes.iter().enumerate().skip(1) {
-                g.insert(i + j, (None, s));
+        let t = g[i].n;
+        if t > maxb {
+            let k = t.div_ceil(maxb);
+            g[i].n = t / k + usize::from(t % k > 0);
+            for j in 1..k {
+                g.insert(i + j, Nd { fsb: NULLFSB, n: t / k + usize::from(j < t % k), key: 0 });
             }
         }
         i += 1;
     }
     while g.len() > 1 {
-        let Some(i) = g.iter().position(|x| x.1 < minb) else { break };
+        let Some(i) = g.iter().position(|x| x.n < minb) else { break };
         let j = if i + 1 < g.len() { i + 1 } else { i - 1 };
         let (a, b) = (i.min(j), i.max(j));
-        let total = g[a].1 + g[b].1;
+        let total = g[a].n + g[b].n;
         if total <= maxb {
-            if let (Some(_), Some(x)) = (g[a].0, g[b].0) {
-                freed.push(x);
+            if g[a].fsb == NULLFSB {
+                g[a].fsb = g[b].fsb;
+            } else if g[b].fsb != NULLFSB {
+                freed.push(g[b].fsb);
             }
-            g[a] = (g[a].0.or(g[b].0), total);
+            g[a].n = total;
             g.remove(b);
         } else {
-            g[a].1 = total - total / 2;
-            g[b].1 = total / 2;
+            g[a].n = total - total / 2;
+            g[b].n = total / 2;
         }
     }
-    g
 }
 
 /// The tree's new shape from its old one by local edits: every extent goes to the leaf whose key
 /// range holds it, then over- and underfull blocks are split or merged level by level, and the
-/// parents follow. None when the root would have to change height or overflow (the caller then
-/// rebuilds).
-fn plan_stable(fk: &Fork, maxb: usize, rootmax: usize, freed: &mut Vec<u64>) -> Option<Vec<Vec<Grp>>> {
-    let old = &fk.shape;
+/// parents follow. False when the root would have to change height or overflow (the caller then
+/// rebuilds). `plan` has the levels of `old` and room in each.
+fn plan_stable(exts: &[Ext], old: &[Vec<Nd>], maxb: usize, rootmax: usize, plan: &mut [Vec<Nd>], freed: &mut Vec<u64>) -> bool {
     if old.is_empty() || old.iter().any(|l| l.is_empty()) {
-        return None;
+        return false;
     }
     let minb = maxb / 2;
-    let keys: Vec<u64> = old[0].iter().map(|x| x.key).collect();
-    let mut sizes = vec![0usize; keys.len()];
-    for e in &fk.exts {
-        sizes[keys.partition_point(|&k| k <= e.off).saturating_sub(1)] += 1;
-    }
-    let g0: Vec<Grp> = old[0].iter().zip(sizes).map(|(nd, s)| (Some(nd.fsb), s)).collect();
-    let mut cur = balance(g0, maxb, minb, freed);
-    let mut out = vec![cur.clone()];
-    for l in 1..old.len() {
-        let mut parent: alloc::collections::BTreeMap<u64, usize> = alloc::collections::BTreeMap::new();
-        let (mut p, mut left) = (0usize, old[l][0].n);
-        for ch in &old[l - 1] {
-            while left == 0 {
-                p += 1;
-                left = old[l].get(p)?.n;
+    for l in 0..old.len() {
+        let (lower, rest) = plan.split_at_mut(l);
+        let g = &mut rest[0];
+        g.clear();
+        g.extend(old[l].iter().map(|x| Nd { n: 0, ..*x }));
+        if l == 0 {
+            let mut i = 0;
+            for e in exts {
+                while i + 1 < g.len() && g[i + 1].key <= e.off {
+                    i += 1;
+                }
+                g[i].n += 1;
             }
-            parent.insert(ch.fsb, p);
-            left -= 1;
+        } else {
+            // a kept child goes to its old parent, a new one to the parent of the child on its left;
+            // the kept ones are in the old order, so one pass over the old children finds them all
+            let mut kids = old[l - 1].iter();
+            let (mut p, mut left, mut last) = (0usize, old[l][0].n, 0usize);
+            for ch in &lower[l - 1] {
+                while ch.fsb != NULLFSB {
+                    let Some(k) = kids.next() else { return false };
+                    while left == 0 {
+                        p += 1;
+                        let Some(x) = old[l].get(p) else { return false };
+                        left = x.n;
+                    }
+                    left -= 1;
+                    if k.fsb == ch.fsb {
+                        last = p;
+                        break;
+                    }
+                }
+                g[last].n += 1;
+            }
         }
-        let mut cnt = vec![0usize; old[l].len()];
-        let mut last = 0usize;
-        for (blk, _) in &cur {
-            let q = blk.and_then(|b| parent.get(&b).copied()).unwrap_or(last);
-            cnt[q] += 1;
-            last = q;
-        }
-        let gl: Vec<Grp> = old[l].iter().zip(cnt).map(|(nd, c)| (Some(nd.fsb), c)).collect();
-        cur = balance(gl, maxb, minb, freed);
-        out.push(cur.clone());
+        balance(g, maxb, minb, freed);
     }
-    let top = out.last().map_or(0, |t| t.len());
-    if top == 0 || top > rootmax || (out.len() >= 2 && top < 2) {
-        return None;
-    }
-    Some(out)
+    let top = plan[old.len() - 1].len();
+    !(top == 0 || top > rootmax || (old.len() >= 2 && top < 2))
 }
 
-/// A full even rebuild's groups: `counts[l]` blocks at level l (leaves first).
-fn plan_rebuild(n: usize, counts: &[usize]) -> Vec<Vec<Grp>> {
-    let mut out = Vec::new();
-    let mut items = n;
-    for &k in counts {
-        out.push(split_even(items, k).into_iter().map(|s| (None, s)).collect());
+/// A full rebuild, every level evenly filled. Returns the levels.
+fn plan_rebuild(n: usize, maxb: usize, rootmax: usize, plan: &mut [Vec<Nd>]) -> usize {
+    let (mut items, mut l) = (n, 0);
+    loop {
+        let k = items.div_ceil(maxb);
+        plan[l].clear();
+        plan[l].extend((0..k).map(|i| Nd { fsb: NULLFSB, n: items / k + usize::from(i < items % k), key: 0 }));
         items = k;
+        l += 1;
+        if k <= rootmax {
+            return l;
+        }
     }
-    out
 }
 
 /// Take, in ascending order and before the transaction changes anything, the AG locks that the
@@ -588,16 +684,25 @@ pub fn lock_fork_ags<D: LogDev>(a: &mut Alloc<D>, ino: u64, fk: &Fork, ranges: &
         return Ok(());
     }
     let sb = a.xl.sb.clone();
-    let mut ags: Vec<u32> = fk.bmbt.iter().map(|&b| sb.fsb_agno(b)).collect();
-    ags.push(sb.ino_agno(ino));
+    // sorted, each once: no longer than the volume has AGs, whatever the file
+    let mut ags: Vec<u32> = Vec::new();
+    let mut add = |ag: u32| -> Result<()> {
+        if let Err(i) = ags.binary_search(&ag) {
+            ags.try_reserve(1).map_err(|_| LogError::NoMemory)?;
+            ags.insert(i, ag);
+        }
+        Ok(())
+    };
+    add(sb.ino_agno(ino))?;
+    for &b in &fk.bmbt {
+        add(sb.fsb_agno(b))?;
+    }
     for e in &fk.exts {
         if ranges.iter().any(|&(o, l)| e.off < o.saturating_add(l) && e.end() > o) {
-            ags.push(sb.fsb_agno(e.fsb));
-            ags.push(sb.fsb_agno(e.fsb + e.len as u64 - 1));
+            add(sb.fsb_agno(e.fsb))?;
+            add(sb.fsb_agno(e.fsb + e.len as u64 - 1))?;
         }
     }
-    ags.sort();
-    ags.dedup();
     for ag in ags {
         a.xl.lock_ag(a.tp, ag)?;
     }
@@ -622,6 +727,8 @@ pub fn fork_res<D: LogDev>(xl: &XLog<D>, ino: u64, base: u32, extra: usize) -> R
 /// the parents following, and a block that is no longer needed is freed. Only a change of the
 /// tree's height (or an overflowing root), or the first conversion from extents format, rebuilds
 /// the tree from the sorted list (blocks reused, evenly filled).
+///
+/// Takes no memory of its own when the fork came from `load` and its edits were within the room reserved.
 pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork, data_delta: i64) -> Result<()> {
     norm(&mut fk.exts);
     let sb = a.xl.sb.clone();
@@ -636,115 +743,106 @@ pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork
     if !as_extents && rootmax == 0 {
         return Err(LogError::Corrupt("bmap: the data fork has no room for a tree root"));
     }
-    let mut freed: Vec<u64> = Vec::new();
-    let mut plan: Vec<Vec<Grp>> = Vec::new();
+    if fk.room.maxb == 0 {
+        // a fork that was not loaded (a new inode's)
+        fk.room.maxb = maxb;
+    }
+    // room is there already after `load`; a failure here is an error on a changed transaction
+    fk.reserve(0)?;
+    let mut room = core::mem::take(&mut fk.room);
+    cap(&mut room.block, bs)?;
+    cap(&mut room.root, dsz)?;
+    let Room { plan, pool, block: nb, root, .. } = &mut room;
+    pool.clear();
+    let mut levels = 0;
     if !as_extents {
-        let stable = if a.xl.wr_break & WR_BREAK_REBUILD != 0 { None } else { plan_stable(fk, maxb, rootmax, &mut freed) };
-        match stable {
-            Some(p) => plan = p,
-            None => {
-                freed.clear();
-                let mut counts: Vec<usize> = Vec::new();
-                let mut c = n.div_ceil(maxb);
-                counts.push(c);
-                while c > rootmax {
-                    c = c.div_ceil(maxb);
-                    counts.push(c);
-                }
-                plan = plan_rebuild(n, &counts);
-                // every old block goes to the pool, the new tree takes from it
-                freed = core::mem::take(&mut fk.bmbt);
-            }
+        levels = fk.shape.len();
+        if a.xl.wr_break & WR_BREAK_REBUILD != 0 || !plan_stable(&fk.exts, &fk.shape, maxb, rootmax, plan, pool) {
+            // every old block goes to the pool, the new tree takes from it
+            pool.clear();
+            pool.extend_from_slice(&fk.bmbt);
+            levels = plan_rebuild(n, maxb, rootmax, plan);
         }
     } else {
-        freed = core::mem::take(&mut fk.bmbt);
+        pool.extend_from_slice(&fk.bmbt);
     }
     // blocks for the groups that have none: the pool first, then new ones
-    let mut pool = freed.into_iter();
-    let mut ids: Vec<Vec<u64>> = Vec::new();
-    for lv in &plan {
-        let mut v = Vec::with_capacity(lv.len());
-        for g in lv {
-            v.push(match g.0 {
-                Some(b) => b,
-                None => match pool.next() {
-                    Some(b) => b,
-                    None => alloc_bmbt(a, d, ino)?,
-                },
-            });
-        }
-        ids.push(v);
+    let mut used = 0;
+    for g in plan[..levels].iter_mut().flatten().filter(|g| g.fsb == NULLFSB) {
+        g.fsb = match pool.get(used) {
+            Some(&b) => {
+                used += 1;
+                b
+            }
+            None => alloc_bmbt(a, d, ino)?,
+        };
     }
     // the rest of the pool is no longer needed (their AG locks are taken in order)
-    let spare: Vec<u64> = pool.collect();
-    lock_ags(a, &spare)?;
-    for &b in &spare {
+    let spare = &pool[used..];
+    lock_ags(a, spare.iter().copied())?;
+    for &b in spare {
         free_bmbt(a, d, ino, b)?;
     }
     // build the blocks, leaves first
-    let mut root = vec![0u8; dsz];
-    let mut shape: Vec<Vec<Nd>> = Vec::new();
+    root.clear();
+    root.resize(dsz, 0);
     if !as_extents {
-        let levels = plan.len();
-        // contents of the level below, as (key, fsb) for nodes
-        let mut below: Vec<(u64, u64)> = Vec::new();
         for l in 0..levels {
-            let k = plan[l].len();
+            let (lower, rest) = plan.split_at_mut(l);
+            // the level below, its keys set: what a node points to
+            let below: &[Nd] = lower.last().map_or(&[], |v| v);
+            let lv = &mut rest[0];
+            let k = lv.len();
             let items = if l == 0 { n } else { below.len() };
-            if plan[l].iter().map(|g| g.1).sum::<usize>() != items {
+            if lv.iter().map(|g| g.n).sum::<usize>() != items {
                 return Err(LogError::Corrupt("bmap: tree plan does not cover its items"));
             }
-            let mut next: Vec<(u64, u64)> = Vec::new();
-            let mut lvl_shape: Vec<Nd> = Vec::new();
             let mut pos = 0;
-            for (i, g) in plan[l].iter().enumerate() {
-                let (cnt, fsb) = (g.1, ids[l][i]);
-                let mut nb = vec![0u8; bs];
+            for i in 0..k {
+                let (cnt, fsb) = (lv[i].n, lv[i].fsb);
+                nb.clear();
+                nb.resize(bs, 0);
                 nb[0..4].copy_from_slice(&MAGIC_BMBT.to_be_bytes());
                 nb[4..6].copy_from_slice(&(l as u16).to_be_bytes());
                 nb[6..8].copy_from_slice(&(cnt as u16).to_be_bytes());
-                let left = if i > 0 { ids[l][i - 1] } else { NULLFSB };
-                let right = if i + 1 < k { ids[l][i + 1] } else { NULLFSB };
+                let left = if i > 0 { lv[i - 1].fsb } else { NULLFSB };
+                let right = if i + 1 < k { lv[i + 1].fsb } else { NULLFSB };
                 nb[8..16].copy_from_slice(&left.to_be_bytes());
                 nb[16..24].copy_from_slice(&right.to_be_bytes());
                 nb[24..32].copy_from_slice(&sb.fsb_daddr(fsb).to_be_bytes());
                 nb[40..56].copy_from_slice(&sb.block_uuid());
                 nb[56..64].copy_from_slice(&ino.to_be_bytes());
-                let first_key;
                 if l == 0 {
-                    first_key = fk.exts[pos].off;
+                    lv[i].key = fk.exts[pos].off;
                     for j in 0..cnt {
                         nb[BM_HDR + j * 16..BM_HDR + j * 16 + 16].copy_from_slice(&pack(&fk.exts[pos + j]));
                     }
                 } else {
-                    first_key = below[pos].0;
+                    lv[i].key = below[pos].key;
                     for j in 0..cnt {
-                        nb[BM_HDR + j * 8..BM_HDR + j * 8 + 8].copy_from_slice(&below[pos + j].0.to_be_bytes());
-                        nb[BM_HDR + maxb * 8 + j * 8..BM_HDR + maxb * 8 + j * 8 + 8].copy_from_slice(&below[pos + j].1.to_be_bytes());
+                        nb[BM_HDR + j * 8..BM_HDR + j * 8 + 8].copy_from_slice(&below[pos + j].key.to_be_bytes());
+                        nb[BM_HDR + maxb * 8 + j * 8..BM_HDR + maxb * 8 + j * 8 + 8].copy_from_slice(&below[pos + j].fsb.to_be_bytes());
                     }
                 }
                 pos += cnt;
-                next.push((first_key, fsb));
-                lvl_shape.push(Nd { fsb, n: cnt, key: first_key });
                 let daddr = sb.fsb_daddr(fsb);
                 let cur = a.xl.buf_get_new(a.tp, daddr, bb, BLFT_BTREE)?;
                 // LSN and CRC are stamped at the home write: ignore them when comparing
                 nb[32..40].copy_from_slice(&cur[32..40]);
                 nb[64..68].copy_from_slice(&cur[64..68]);
                 if cur[..] != nb[..] {
-                    cur.copy_from_slice(&nb);
+                    cur.copy_from_slice(nb);
                     a.xl.log_buf(a.tp, daddr, 0, bs)?;
                 }
             }
-            shape.push(lvl_shape);
-            below = next;
         }
         // root: level = number of block levels, keys then pointers spaced for the capacity
+        let top = &plan[levels - 1];
         root[0..2].copy_from_slice(&(levels as u16).to_be_bytes());
-        root[2..4].copy_from_slice(&(below.len() as u16).to_be_bytes());
-        for (j, (k, p)) in below.iter().enumerate() {
-            root[4 + j * 8..12 + j * 8].copy_from_slice(&k.to_be_bytes());
-            root[4 + rootmax * 8 + j * 8..12 + rootmax * 8 + j * 8].copy_from_slice(&p.to_be_bytes());
+        root[2..4].copy_from_slice(&(top.len() as u16).to_be_bytes());
+        for (j, x) in top.iter().enumerate() {
+            root[4 + j * 8..12 + j * 8].copy_from_slice(&x.key.to_be_bytes());
+            root[4 + rootmax * 8 + j * 8..12 + rootmax * 8 + j * 8].copy_from_slice(&x.fsb.to_be_bytes());
         }
     } else {
         for (i, e) in fk.exts.iter().enumerate() {
@@ -754,26 +852,31 @@ pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork
     {
         use core::sync::atomic::Ordering::Relaxed;
         STATS[0].fetch_max(n as u32, Relaxed);
-        STATS[1].fetch_max(plan.len() as u32, Relaxed);
+        STATS[1].fetch_max(levels as u32, Relaxed);
         if !as_extents {
             STATS[2].fetch_add(1, Relaxed);
         } else if old_cnt > 0 {
             STATS[3].fetch_add(1, Relaxed);
         }
     }
-    fk.bmbt = shape.iter().rev().flat_map(|l| l.iter().map(|x| x.fsb)).collect();
-    fk.shape = shape;
+    fk.bmbt.clear();
+    fk.bmbt.extend(plan[..levels].iter().rev().flatten().map(|x| x.fsb));
+    core::mem::swap(&mut fk.shape, plan);
+    fk.shape.truncate(levels);
     let new_cnt = fk.bmbt.len() as i64;
     let ip = a.xl.inode_mut(a.tp, ino)?;
-    ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + dsz].copy_from_slice(&root);
+    ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + dsz].copy_from_slice(root);
     ip[5] = if as_extents { 2 } else { 3 };
     if nr64(ip) {
         ip[24..32].copy_from_slice(&(n as u64).to_be_bytes());
     } else {
         ip[76..80].copy_from_slice(&(n as u32).to_be_bytes());
     }
-    let nb = be64(ip, 64) as i64 + data_delta + (new_cnt - old_cnt);
-    ip[64..72].copy_from_slice(&(nb as u64).to_be_bytes());
+    let nblocks = be64(ip, 64) as i64 + data_delta + (new_cnt - old_cnt);
+    ip[64..72].copy_from_slice(&(nblocks as u64).to_be_bytes());
+    plan.iter_mut().for_each(|l| l.clear());
+    room.added = 0;
+    fk.room = room;
     if !as_extents && BROKEN_NO_ROOT.load(core::sync::atomic::Ordering::Relaxed) {
         // broken on purpose: the root change is never logged (only the core)
         return a.xl.log_inode(a.tp, ino);
@@ -910,9 +1013,11 @@ pub fn free_attr_fork<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, exts
 /// Change the unwritten state of the mapped part of [off, off + len): the fork and the rmap
 /// records (flag) in this transaction. Returns whether anything changed.
 pub fn convert_range<D: LogDev>(a: &mut Alloc<D>, ino: u64, fk: &mut Fork, off: u64, len: u64, to_unw: bool) -> Result<bool> {
-    let mut ch = fk.set_unw(off, len, to_unw)?;
-    ch.sort_by_key(|p| p.fsb);
-    lock_ags(a, &ch.iter().map(|p| p.fsb).collect::<Vec<_>>())?;
+    // the list of `load`: a later range of the same transaction takes no memory
+    let mut ch = core::mem::take(&mut fk.room.changed);
+    fk.set_unw_into(off, len, to_unw, &mut ch)?;
+    ch.sort_unstable_by_key(|p| p.fsb);
+    lock_ags(a, ch.iter().map(|p| p.fsb))?;
     for p in &ch {
         let e = ext_of(a, p.fsb, p.len);
         a.agfl_fix_soft(e.agno)?;
@@ -920,5 +1025,7 @@ pub fn convert_range<D: LogDev>(a: &mut Alloc<D>, ino: u64, fk: &mut Fork, off: 
         a.rmap_unmap(e.agno, e.agbno, e.len, ino, rmap_pack(p.off, old))?;
         a.rmap_map(e.agno, e.agbno, e.len, ino, rmap_pack(p.off, new))?;
     }
-    Ok(!ch.is_empty())
+    let any = !ch.is_empty();
+    fk.room.changed = ch;
+    Ok(any)
 }

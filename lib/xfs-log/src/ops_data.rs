@@ -186,17 +186,6 @@ impl DataIo {
         self.pages.range((ino, 0)..=(ino, u64::MAX)).any(|(_, p)| p.dirty)
     }
 
-    /// The first `PAGE_BATCH` pages of `ino` at or after block `from` that pass `want` (dirty ones
-    /// when `only_dirty`), in order. A fixed-size list, so that no operation allocates by the
-    /// number of cached pages.
-    fn page_batch(&self, ino: u64, from: u64, to: u64, only_dirty: bool) -> Vec<u64> {
-        let mut v = Vec::with_capacity(PAGE_BATCH);
-        if from < to {
-            v.extend(self.pages.range((ino, from)..(ino, to)).filter(|(_, p)| p.dirty || !only_dirty).map(|(k, _)| k.1).take(PAGE_BATCH));
-        }
-        v
-    }
-
     /// Forget every page of `ino` and its in-core size (after a failed writeback or an unmount).
     pub fn forget(&mut self, ino: u64) {
         self.drop_pages(ino, 0, u64::MAX);
@@ -237,16 +226,9 @@ impl DataIo {
         if from >= to {
             return;
         }
-        let mut from = from;
-        loop {
-            let ks = self.page_batch(ino, from, to, false);
-            for &k in &ks {
-                self.pages.remove(&(ino, k));
-            }
-            match ks.last() {
-                Some(&l) if ks.len() == PAGE_BATCH => from = l + 1,
-                _ => return,
-            }
+        // one at a time, no list of them: this runs after a size change is committed
+        while let Some(k) = self.pages.range((ino, from)..(ino, to)).next().map(|(k, _)| *k) {
+            self.pages.remove(&k);
         }
     }
 
@@ -548,14 +530,37 @@ impl DataIo {
     /// Write back the dirty pages of `ino` in [from_fb, to_fb): map what has no block, write the
     /// data, then convert and raise di_size to min(in-core size, `size_limit`). Needs no dirty
     /// page to raise the size.
+    ///
+    /// `PAGE_BATCH` pages at a time, so that no list here follows the number of dirty pages; the size and
+    /// the times go with the last batch, when all the data below the size is visible. When a batch
+    /// fails, the ones before it are on disk and clean, its own pages and the later ones stay dirty.
     fn writeback_range<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, from_fb: u64, to_fb: u64, size_limit: u64, stamp_t: bool) -> Result<()> {
-        let isz = self.size(xl, ino)?;
-        // the lists below follow the number of dirty pages: asked for here, before anything is changed
-        let ndirty = self.pages.range((ino, from_fb)..(ino, to_fb)).filter(|(_, p)| p.dirty).count();
         let mut dirty: Vec<u64> = Vec::new();
-        dirty.try_reserve_exact(ndirty).map_err(|_| LogError::NoMemory)?;
-        dirty.extend(self.pages.range((ino, from_fb)..(ino, to_fb)).filter(|(_, p)| p.dirty).map(|(k, _)| k.1));
-        let runs_all = runs(&dirty)?;
+        let mut from = from_fb;
+        loop {
+            dirty.clear();
+            let mut more = false;
+            for (k, _) in self.pages.range((ino, from)..(ino, to_fb)).filter(|(_, p)| p.dirty) {
+                if dirty.len() == PAGE_BATCH {
+                    more = true;
+                    break;
+                }
+                dirty.try_reserve(1).map_err(|_| LogError::NoMemory)?;
+                dirty.push(k.1);
+            }
+            self.writeback_batch(xl, ino, &dirty, (!more).then_some(size_limit), stamp_t && !more)?;
+            match dirty.last() {
+                Some(&l) if more => from = l + 1,
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// One batch of `writeback_range`: the dirty pages `dirty` (ascending). `size_limit`: None when more
+    /// batches follow, the size is then left alone.
+    fn writeback_batch<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, dirty: &[u64], size_limit: Option<u64>, stamp_t: bool) -> Result<()> {
+        let isz = self.size(xl, ino)?;
+        let runs_all = runs(dirty)?;
         // blocks without a mapping (stores through a mapping): map them first
         for &r in &runs_all {
             let (fk, _) = load_ro(xl, ino)?;
@@ -566,11 +571,10 @@ impl DataIo {
                 }
             }
         }
-        let (dsz_now, want_base) = {
-            let (_, d) = load_ro(xl, ino)?;
-            (d, isz.min(size_limit))
+        let want = match size_limit {
+            Some(l) => isz.min(l).max(load_ro(xl, ino)?.1),
+            None => 0,
         };
-        let want = want_base.max(dsz_now);
         let rs = {
             // unwritten ranges among the dirty pages
             let (fk, _) = load_ro(xl, ino)?;
@@ -598,12 +602,12 @@ impl DataIo {
             self.convert_size(xl, ino, &rs, want, sp)?;
             // another thread's fsync (or a space-driven push) forces the log in this window
             xl.log_force()?;
-            self.write_pages(xl, ino, &dirty)?;
+            self.write_pages(xl, ino, dirty)?;
         } else {
-            self.write_pages(xl, ino, &dirty)?;
+            self.write_pages(xl, ino, dirty)?;
             self.convert_size(xl, ino, &rs, want, sp)?;
         }
-        self.clean(ino, &dirty);
+        self.clean(ino, dirty);
         if sp {
             self.mtime_dirty.remove(&ino);
         }
@@ -620,15 +624,9 @@ impl DataIo {
     /// di_size.
     pub fn drop_dirty<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64) -> Result<()> {
         let mut from = 0;
-        loop {
-            let ks = self.page_batch(ino, from, u64::MAX, true);
-            for &k in &ks {
-                self.pages.remove(&(ino, k));
-            }
-            match ks.last() {
-                Some(&l) if ks.len() == PAGE_BATCH => from = l + 1,
-                _ => break,
-            }
+        while let Some(k) = self.pages.range((ino, from)..(ino, u64::MAX)).find(|(_, p)| p.dirty).map(|(k, _)| *k) {
+            self.pages.remove(&k);
+            from = k.1 + 1;
         }
         let (_, sz) = load_ro(xl, ino)?;
         self.isize.insert(ino, sz);
