@@ -374,7 +374,12 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
         Ok(Some(i)) => i,
         Ok(None) => {
             drop(a);
-            xl.trans_cancel(tp)?;
+            if tp.is_dirty() {
+                // an AGFL was brought to length before its AG was refused: that stands on its own (see ns::create)
+                xl.trans_commit(tp)?;
+            } else {
+                xl.trans_cancel(tp)?;
+            }
             return Err(LogError::NoSpace);
         }
         Err(e) => {

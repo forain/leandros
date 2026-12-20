@@ -508,3 +508,109 @@ fn old_time_format_and_inherited_flags() {
         assert_eq!(exec(&mut xl, w, 11, l).map_or_else(|e| errno(&e), |_| 0), e, "{}", l);
     }
 }
+
+/// The disk is full and the directory (or the attribute fork) has to grow: every operation that adds a name, with the
+/// directory one entry before each growth step (short form to block, to leaf, the next data block), at free-block
+/// counts around its reservation. Success, or ENOSPC with nothing dirty; both must be seen, and every success must have grown
+/// it. Then, with the disk filled below the floors of the AGs, everything that gives space back works.
+#[test]
+fn full_disk_growth() {
+    let _g = GATE.read().unwrap();
+    let Some(b) = base() else { return };
+    let blocks = |xl: &XLog<SimDev>, ino: u64| u64::from_be_bytes(xl.inode_view(ino).unwrap()[64..72].try_into().unwrap());
+    let named: String = (0..40).map(|i| format!(",u:{}:rwx", 1000 + i)).collect();
+    let mut cases = 0;
+    for step in 1..=3 {
+        let (mut xl, w) = open_xl(&b);
+        for l in ["mkdir /d", "create /d/keep", "link /d/keep /d/keep2", "mkdir /d/sub", "create /d/gone", "mkdir /s", "create /s/f", "mkdir /s/dir", "create /s/x", "setxattr /s/x user.a @150", "create /s/y", "setxattr /s/y user.a @9000", "create /s/z", "setxattr /s/z user.a @9000", "symlinkn /s/l 1000", "mkdir /acl", "create /big"] {
+            exec(&mut xl, w, 1, l).unwrap();
+        }
+        exec(&mut xl, w, 1, &format!("setdacl /acl u::rwx{},g::r-x,m::rwx,o::r-x", named)).unwrap();
+        let d = resolve(&xl, w, "/d").unwrap();
+        let (mut seen, mut i) = (0, 0);
+        while seen < step {
+            let before = blocks(&xl, d);
+            exec(&mut xl, w, 1, &format!("link /s/f /d/{:0>100}", i)).unwrap();
+            if blocks(&xl, d) != before {
+                seen += 1;
+                if seen == step {
+                    exec(&mut xl, w, 1, &format!("unlink /d/{:0>100}", i)).unwrap();
+                }
+            }
+            i += 1;
+            assert!(i < 400, "the directory never grows");
+        }
+        let sb = xl.sb.clone();
+        xl.unmount().unwrap();
+        let ov = xl.dev.ov.clone();
+        let reopen = || {
+            let mut dev = SimDev::new(File::open(&b).unwrap());
+            dev.ov = ov.clone();
+            XLog::open(dev, sb.clone()).unwrap()
+        };
+        let pool = xfs_log::resv::pool_blocks(&sb);
+        // (line, what must have grown)
+        let ops = [
+            ("create /d/~100", "/d"), ("mkdir /d/~100", "/d"), ("symlinkn /d/~100 900", "/d"), ("mknod /d/~100 p", "/d"), ("link /s/f /d/~100", "/d"), ("rename /s/f /d/~100", "/d"),
+            ("rename /s/dir /d/~100", "/d"), ("rename /d/keep /d/~100", "/d"), ("tmplink /d/~100", "/d"), ("setxattr /s/x user.b @250", "/s/x"), ("setxattr /s/x user.c @9000", "/s/x"), ("create /acl/f", ""),
+        ];
+        for (l, grows) in ops {
+            let (mut ok, mut full) = (0, 0);
+            for left in (0..40).step_by(8).chain((40..180).step_by(5)) {
+                let mut xl = reopen();
+                let big = resolve(&xl, w, "/big").unwrap();
+                fill_fs(&mut xl, big, 0, pool + left);
+                let g = if grows.is_empty() { 0 } else { resolve(&xl, w, grows).unwrap() };
+                let before = if g == 0 { 0 } else { blocks(&xl, g) };
+                let r = if l.starts_with("tmplink") || l.contains("/acl/") {
+                    // two steps: what the first one made goes again when the second is refused
+                    let dp = resolve(&xl, w, if g == 0 { "/acl" } else { "/d" }).unwrap();
+                    let n = [b'n'; 100];
+                    let r = if g == 0 {
+                        create_file(&mut xl, &CFG, dp, &n, 0o666, &CR, None, nowk(5)).map(|_| ())
+                    } else {
+                        tmpfile(&mut xl, &CFG, dp, 0o600, &CR, nowk(5)).and_then(|t| {
+                            link_tmpfile(&mut xl, &CFG, dp, &n, t, nowk(5)).map_err(|e| {
+                                release(&mut xl, &CFG, t).expect("release on a full disk");
+                                e
+                            })
+                        })
+                    };
+                    if r.is_err() {
+                        assert!(dir_lookup(&xl, dp, &n).unwrap().is_none(), "{}: the refused name is there", l);
+                    }
+                    assert_eq!(reclaim_unlinked(&mut xl).unwrap(), 0, "{}: an inode was left behind", l);
+                    r
+                } else {
+                    exec(&mut xl, w, 5, l)
+                };
+                assert!(!xl.is_shutdown(), "{} with {} blocks", l, left);
+                match r {
+                    Ok(()) => {
+                        ok += 1;
+                        if g != 0 {
+                            assert!(blocks(&xl, g) > before, "step {}: {} did not grow {}", step, l, grows);
+                        }
+                    }
+                    Err(e) => {
+                        assert_eq!(errname(&e), "ENOSPC", "{} with {} blocks", l, left);
+                        full += 1;
+                    }
+                }
+                cases += 1;
+            }
+            assert!(ok > 0 && full > 0, "step {}: {}: {} successes, {} ENOSPC", step, l, ok, full);
+        }
+        // below the floors
+        for keep in [16, 30] {
+            let mut xl = reopen();
+            raw_full(&mut xl, keep);
+            assert_eq!(xl.avail_blocks(Resv::Pool).unwrap(), 0);
+            for l in ["unlink /d/gone", "unlink /d/keep2", "rmdir /d/sub", "removexattr /s/y user.a", "unlink /s/z", "unlink /s/l", "unlink /s/y", "reclaim"] {
+                exec(&mut xl, w, 6, l).unwrap_or_else(|e| panic!("step {} keep {}: {}: {:?}", step, keep, l, e));
+            }
+            xl.unmount().unwrap();
+        }
+    }
+    eprintln!("{} full-disk growth cases", cases);
+}

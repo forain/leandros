@@ -468,17 +468,25 @@ value block must carry LSN -1 in its header (Linux's write verifier refuses 0 at
   leave the inode, the attributes and the free space as they were, also after a leaf or a first value was allocated), `repl`
   (replace-heavy: a crash shows the old or the new value). `cargo test --test attr` also has `no_space_undoes_everything`
   (free space counted on the AG headers around every NoSpace) and `hash_collisions_and_fork_minimum`.
-- `xfsspace-test.sh` (lane xfsw4, block reservation): `cargo test --test space` (`XFS_SPACE_IMG`, an `xg` image) is the full-disk
-  matrix: 20 namespace, attribute and data operations (create, mkdir, link, unlink, rmdir, rename four ways, inactivate, attribute
-  set/remove, map, convert, punch, truncate) at every free-block count from 0 to the reservation + 2 (`resv.rs`), on a contiguous
-  free run, on isolated free blocks and with the objects' AG full, with `d1` at each of its growth steps and every inode chunk full.
-  Each case: success, or NoSpace with the filesystem usable and every AG counter, directory and inode unchanged; never a shutdown;
-  the blocks used are within the reservation; the superblock's lazy counter equals the AG sums. Negative control:
-  `WR_BREAK_NORESV` (reservation off) shuts down in the data cases. Then `examples/xfsspace fill` fills a copy of the image until
-  the reservation refuses and keeps working on the full disk; Linux mounts it (find, xattrs, `xfs_repair -n`, AG counters equal
-  `xfs_db`, Linux can free and write on it), and on a fresh read-write mount Linux holds back more than our per-AG floors
-  (read-only mounts take no AG reservations, so statfs there says nothing). Linux also holds back its own reserved pool
+- `xfsspace-test.sh` (lane xfsw4, block reservation): `cargo test --test space` (`XFS_SPACE_IMG`, an `xg` or `xq` image) is the
+  full-disk matrix: 19 namespace, attribute and data operations (create, mkdir, link, unlink, rmdir, rename four ways, inactivate,
+  attribute set/remove, map, convert, punch, truncate) at the free-block counts from 0 to the reservation + 2 (`resv.rs`), on a
+  contiguous free run, on isolated free blocks and with the objects' AG full, both directories one entry before each of their growth
+  steps (the new names are as long as those that filled them) and every inode chunk full. Each case: success, or NoSpace with the
+  filesystem usable and every AG counter, directory and inode unchanged; never a shutdown; the blocks used are within the
+  reservation; the superblock's lazy counter equals the AG sums. `WR_BREAK_NORESV` (reservation off) measures the free blocks below
+  which each operation fails half way (create and mkdir 9, a rename to another directory 1, mapping 20 holes 20): the reservation
+  must be above, and the failures must be there. `link` and a rename inside one directory take one block as their first change
+  and cannot fail half way. Targeted cases: conversions that split every full bmbt leaf (`XFS_BMAP_IMG`, the 1 KiB `xa` image), an
+  AGFL refill before a refused create, frees that must not ask for more the bigger the file is, the promise returned once.
+  A random soak keeps the disk full (one seed in three starts below the AG floors); Linux mounts every result.
+  `examples/xfsspace fill` fills a copy until the reservation refuses and keeps working on the full disk; Linux mounts it without
+  "ENOSPC reserving per-AG metadata pool", `xfs_repair -n` is clean. `examples/xfsspace linuxfull` empties a disk that Linux filled.
+  The per-AG floor equals Linux's own reserve (rmapbt, refcountbt, finobt, without the log's blocks), pinned on both sides by
+  statfs of a fresh read-write mount (read-only mounts take no AG reserves). Linux also holds back its own reserved pool
   (5 % of the filesystem, at most 8192 blocks); ours is 1024 (`resv::pool_blocks`).
+- "Did Linux mount without recovery" is read from the kernel's lines after the mount, for its loop device
+  (`xfs_was_clean_mount`, lib.sh). Counting "Ending clean mount" in dmesg failed at random once the ring buffer was full.
 
 ## xfsns-test.sh (lane xfsw6: name operations)
 

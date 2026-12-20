@@ -54,7 +54,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     fn geo(&self) -> Result<Geo> {
         let sb = &self.xl.sb;
         let inopb = sb.inopblock as u32;
-        if inopb == 0 || sb.inodesize != 512 && sb.inodesize != 256 && sb.inodesize != 1024 {
+        if inopb == 0 || !matches!(sb.inodesize, 256 | 512 | 1024 | 2048) {
             return Err(LogError::Unsupported("inode size"));
         }
         let chunk_blocks = INODES_PER_CHUNK * sb.inodesize as u32 / sb.blocksize;
@@ -177,13 +177,14 @@ impl<'a, D: LogDev> Alloc<'a, D> {
 
     /// Free blocks of the AG that allocations for files, directories and inode chunks leave alone:
     /// what its reverse-map and free-inode trees can still grow to (`XLog::ag_floor`), at least
-    /// the free-inode tree's reserve for one more record.
+    /// the free-inode tree's reserve for one more record. Only that much for an operation that
+    /// frees space (`Resv::Free`).
     pub(crate) fn alloc_floor(&mut self, agno: u32) -> Result<u32> {
         if self.xl.wr_break & WR_BREAK_INOSPACE != 0 {
             return Ok(0);
         }
         let small = self.fino_reserve(agno)?;
-        if self.xl.wr_break & WR_BREAK_NOFLOOR != 0 {
+        if self.tp.kind == Resv::Free || self.xl.wr_break & WR_BREAK_NOFLOOR != 0 {
             return Ok(small);
         }
         Ok(small.max(self.xl.ag_floor(agno)?))

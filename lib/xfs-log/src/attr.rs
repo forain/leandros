@@ -502,7 +502,7 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAtt
     let (blocks, kind) = if new_blocks > 0 {
         (crate::resv::attr_set(xl, new_blocks as u64, 1 + p.fresh_remote.len() as u64)?, Resv::Normal)
     } else if old_blocks > 0 {
-        (crate::resv::attr_remove(xl, p.freed.len() as u64 + u64::from(p.free_leaf))?, Resv::Pool)
+        (crate::resv::attr_remove(xl, p.freed.len() as u64 + u64::from(p.free_leaf))?, Resv::Free)
     } else {
         (0, Resv::Normal)
     };

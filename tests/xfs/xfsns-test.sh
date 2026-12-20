@@ -79,7 +79,7 @@ repair_ok "$l" && echo "PASS script image: xfs_repair -n clean after Linux mount
 rm -f "$a" "$l"
 # ---- 3. crash matrix
 linux_case() { # IMG: mount (replays), dump into IMG.lin, umount
-  local d="$1.lin"; lx() { sudo python3 "$XFS_HERE/nsexec.py" "$1" - full > "$d"; }; mnt_run "$1" lx
+  local d="$1.lin"; lx() { sudo python3 "$XFS_HERE/nsexec.py" "$1" - full > "$d"; xfs_note_mount "$1" "$(basename "$d" .lin)"; }; mnt_run "$1" lx
 }
 export -f linux_case
 one() {
@@ -109,10 +109,8 @@ cleanone() {
   [ $scen = 1 ] && ops=330
   "$T/xfsns" final "$base" "$f" "$s" "$ops" "$scen" >/dev/null || { echo "ERR clean seed=$s gen" >> "$OUT"; return; }
   st=PASS
-  b="$(sudo dmesg | grep -c 'Ending clean mount')"
   linux_case "$f" || st=FAIL-mount
-  a2="$(sudo dmesg | grep -c 'Ending clean mount')"
-  [ "$a2" -gt "$b" ] || st=FAIL-notclean-mount
+  xfs_was_clean_mount "$(basename "$f")" || st=FAIL-notclean-mount
   repair_ok "$f" || st=FAIL-repair
   "$T/xfsns" state "$f" 2>&1 | tail -1 | grep -q 'OK$' || st=FAIL-state
   "$T/xfsns" tree "$f" full > "$f.ours"; python3 "$XFS_HERE/nscmp.py" "$f.ours" "$f.lin" >/dev/null || st=FAIL-linux-vs-xfscore
