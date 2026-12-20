@@ -348,9 +348,9 @@ echo ==END==
             ok = m and int(m.group(1)) == info[n]["clusters"] and int(m.group(2)) == info[n]["free"] and int(m.group(4)) == info[n]["cluster_bytes"]
             check(f"{n}: statfs blocks/free/block size equal the image", bool(ok), f"{o.strip()[-120:]} want {info[n]['clusters']} {info[n]['free']} {info[n]['cluster_bytes']}")
 
-        # ---- read-write request answers as a read-only device does (the system mount reports it); a read-only mount refuses every change
-        o = run(f"mount -t vfat {dev['f32k']} /mnt/x; echo RW_RC=$?; grep -c ' /mnt/x ' /proc/mounts", 60)
-        check("read-write mount request is refused as for a read-only device, nothing mounted", re.search(r"RW_RC=[1-9]", o) is not None and "read-only device" in o and re.search(r"\n0\s*\n", o) is not None, o.strip()[-200:])
+        # ---- read-write request: the kernel answers EROFS (as for a read-only device) and mount(8) says so and retries read-only
+        o = run(f"mount -t vfat {dev['f32k']} /mnt/x; echo RW_RC=$?; grep ' /mnt/x ' /proc/mounts; ls /mnt/x | wc -l; umount /mnt/x; echo RWUM_RC=$?", 60)
+        check("read-write mount request: 'write-protected, mounting read-only', mounted ro", "RW_RC=0" in o and "is write-protected, mounting read-only" in o and re.search(r"/mnt/x vfat ro[, ]", o) is not None and "RWUM_RC=0" in o, o.strip()[-250:])
         o = run(f"mount -t vfat -r {dev['f32k']} /mnt/x; echo RO_RC=$?; grep ' /mnt/x ' /proc/mounts | cut -d' ' -f3,4; touch /mnt/x/newfile; echo TOUCH_RC=$?; "
                 f"echo x > /mnt/x/HELLO.TXT; echo WR_RC=$?; mkdir /mnt/x/nd; echo MK_RC=$?; rm /mnt/x/HELLO.TXT; echo RM_RC=$?; mv /mnt/x/HELLO.TXT /mnt/x/H2; echo MV_RC=$?; "
                 f"chmod 000 /mnt/x/HELLO.TXT; echo CH_RC=$?; dd if=/dev/zero of={dev['f32k']} bs=512 count=1 seek=100 2>&1 | tail -1; ls /mnt/x/newfile /mnt/x/nd /mnt/x/H2 2>&1 | wc -l; umount /mnt/x; echo UM_RC=$?", 60)

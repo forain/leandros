@@ -115,6 +115,8 @@ unsafe fn cmd_mount_all() {
 
 /// mount(2) MS_RDONLY.
 const MS_RDONLY: usize = 1;
+/// errno EROFS.
+const EROFS: i32 = 30;
 
 unsafe fn err_errno(prefix: &[u8]) {
     err(prefix);
@@ -184,8 +186,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 if w == b"ro" { flags |= MS_RDONLY; }
                 else if w == b"rw" { flags &= !MS_RDONLY; }
                 else if w == b"remount" { flags |= MS_REMOUNT; }
-                else {
-                    if n == 0 || dlen + n + 2 > data.len() { err(b"mount: bad or too long -o option\n"); return 2; }
+                else if n == 0 {
+                    // an empty word ("ro," or "a,,b") is skipped, as mount(8) does
+                } else {
+                    if dlen + n + 2 > data.len() { err(b"mount: bad or too long -o option\n"); return 2; }
                     if dlen != 0 { data[dlen] = b','; dlen += 1; }
                     data[dlen..dlen + n].copy_from_slice(w);
                     dlen += n;
@@ -218,7 +222,17 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         return 2;
     }
 
-    let r = mount(pos[0], pos[1], fstype, flags, if dlen == 0 { core::ptr::null() } else { data.as_ptr() });
+    let mut r = mount(pos[0], pos[1], fstype, flags, if dlen == 0 { core::ptr::null() } else { data.as_ptr() });
+    // As mount(8) does: a read-write request on a device or file system that can only be read answers EROFS; say so
+    // and try again read-only.
+    if r < 0 && flags & MS_RDONLY == 0 && leandros_libc::get_errno() == EROFS {
+        let mut n = 0;
+        while *pos[0].add(n) != 0 { n += 1; }
+        err(b"mount: ");
+        err(core::slice::from_raw_parts(pos[0], n));
+        err(b" is write-protected, mounting read-only\n");
+        r = mount(pos[0], pos[1], fstype, flags | MS_RDONLY, if dlen == 0 { core::ptr::null() } else { data.as_ptr() });
+    }
     if r < 0 {
         err_errno(b"mount: failed");
         return 1;
