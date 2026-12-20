@@ -190,13 +190,13 @@ impl<D: LogDev> XLog<D> {
         for ag in 0..self.sb.agcount {
             t += self.ag_avail(ag, kind)?;
         }
-        Ok(if kind == Resv::Normal { t.saturating_sub(pool_blocks(&self.sb)) } else { t })
+        Ok(if kind == Resv::Normal { t.saturating_sub(pool_blocks(&self.sb).max(self.set_aside)) } else { t })
     }
 
     /// Whether `avail_blocks(kind)` is at least `want`; looks at no more AGs than it must, and
     /// leaves their headers in the cache.
     pub(crate) fn avail_at_least(&mut self, kind: Resv, want: u64) -> Result<bool> {
-        let want = if kind == Resv::Normal { want.saturating_add(pool_blocks(&self.sb)) } else { want };
+        let want = if kind == Resv::Normal { want.saturating_add(pool_blocks(&self.sb).max(self.set_aside)) } else { want };
         let mut t = 0u64;
         for ag in 0..self.sb.agcount {
             self.load_ag_headers(ag)?;
@@ -363,8 +363,28 @@ pub fn attr_remove<D: LogDev>(xl: &XLog<D>, freed_exts: u64) -> Result<u64> {
 /// `nblocks` extents of one block each (a fragmented disk): the block-map tree and the free-space
 /// and reverse-map trees then grow by that many records.
 pub fn data_map<D: LogDev>(xl: &XLog<D>, ino: u64, nblocks: u64) -> Result<u64> {
+    data_map_exts(xl, ino, nblocks, nblocks)
+}
+
+/// `data_map` for a transaction that makes at most `nexts` extents.
+pub fn data_map_exts<D: LogDev>(xl: &XLog<D>, ino: u64, nblocks: u64, nexts: u64) -> Result<u64> {
     let lv = xl.ag_levels()?;
-    Ok(nblocks + bmbt_need(xl, ino, nblocks)? + allocfree(xl, &lv, nblocks.max(1)))
+    let k = nexts.min(nblocks);
+    Ok(nblocks + bmbt_need(xl, ino, k)? + allocfree(xl, &lv, k.max(1)))
+}
+
+/// What the later conversion of `nblocks` dirty blocks of `ino` can take from the free space, in however
+/// many transactions: every block can be a range of its own (two more records each).
+pub fn convert_aside<D: LogDev>(xl: &XLog<D>, ino: u64, nblocks: u64) -> Result<u64> {
+    bmbt_need(xl, ino, 2 * nblocks)
+}
+
+/// What one conversion step must find free on top of that, whatever came before it: a step that is
+/// refused is retried with fewer ranges, down to one.
+pub fn convert_step_min<D: LogDev>(xl: &XLog<D>) -> Result<u64> {
+    let lv = xl.ag_levels()?;
+    const TREE_STEP: u64 = 3 * 5 + 3; // bmbt_need of two records in a tree of five levels
+    Ok(TREE_STEP + allocfree(xl, &lv, 64))
 }
 
 /// Converting `nexts` ranges between unwritten and written: each can split its extent in two

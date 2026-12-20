@@ -54,7 +54,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     fn geo(&self) -> Result<Geo> {
         let sb = &self.xl.sb;
         let inopb = sb.inopblock as u32;
-        if inopb == 0 || sb.inodesize != 512 && sb.inodesize != 256 && sb.inodesize != 1024 {
+        if inopb == 0 || !matches!(sb.inodesize, 256 | 512 | 1024 | 2048) {
             return Err(LogError::Unsupported("inode size"));
         }
         let chunk_blocks = INODES_PER_CHUNK * sb.inodesize as u32 / sb.blocksize;

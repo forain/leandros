@@ -38,6 +38,8 @@ pub const DIFLAG2_NREXT64: u64 = 1 << 4;
 
 /// Seconds between the bigtime epoch (1901-12-13 20:45:52 UTC) and the Unix epoch.
 const BIGTIME_EPOCH_OFFSET: i64 = 1 << 31;
+/// Last second Linux stores with bigtime (2486-07-02 20:20:24 UTC).
+const BIGTIME_MAX_SEC: i64 = 16_299_260_424;
 
 /// Decoded timestamp: seconds since the Unix epoch and nanoseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,11 +61,21 @@ impl Timestamp {
             Timestamp { sec: (raw >> 32) as u32 as i32 as i64, nsec: raw as u32 }
         }
     }
+    /// A time outside the range of the format becomes its first or last second, as Linux clamps it
+    /// (measured: 1901-12-13 20:45:52 to 2486-07-02 20:20:24 with bigtime, else the signed 32-bit range).
     pub fn encode(&self, bigtime: bool) -> u64 {
-        if bigtime {
-            ((self.sec + BIGTIME_EPOCH_OFFSET) as u64) * 1_000_000_000 + self.nsec as u64
+        let (min, max) = if bigtime { (-BIGTIME_EPOCH_OFFSET, BIGTIME_MAX_SEC) } else { (i32::MIN as i64, i32::MAX as i64) };
+        let (sec, nsec) = if self.sec < min {
+            (min, 0)
+        } else if self.sec > max {
+            (max, 0)
         } else {
-            ((self.sec as i32 as u32 as u64) << 32) | self.nsec as u64
+            (self.sec, self.nsec as u64)
+        };
+        if bigtime {
+            ((sec + BIGTIME_EPOCH_OFFSET) as u64) * 1_000_000_000 + nsec
+        } else {
+            ((sec as i32 as u32 as u64) << 32) | nsec
         }
     }
 }
