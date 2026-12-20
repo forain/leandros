@@ -96,8 +96,8 @@ pub extern "C" fn kapi_fs_abi() -> u32 { KFS_ABI }
 pub extern "C" fn kapi_fs_register(owner: KmodId, ops: *const KFsTypeOps, tctx: usize) -> i64 {
     // U7: callback depth is per task; a deferred `kill_sb` is reaped by the serve reaper worker.
     kmod_fs::adapter::set_task_hook(|| sched::current_pid() as usize);
-    kmod_fs::adapter::set_defer_hook(crate::fstype::kick_reap);
-    crate::fstype::start_reaper();
+    kmod_fs::adapter::set_defer_hook(crate::fsdetach::kick_reap);
+    crate::fsdetach::start_reaper();
     // A table written before the `abi` field has a shorter `size` (it reads as 1.0): copy only what it declares.
     let min = core::mem::offset_of!(KFsTypeOps, get_tree) + core::mem::size_of::<KGetTreeFn>();
     if ops.is_null() || (unsafe { (*ops).size } as usize) < min { return -22; }

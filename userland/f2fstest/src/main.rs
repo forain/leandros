@@ -27,6 +27,8 @@ mod orphanreuse;
 mod ostree;
 mod trunc;
 mod umountbusy;
+mod umlazy;
+mod umlazy2;
 mod wberr;
 mod umdl;
 
@@ -111,6 +113,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 return stress::stress(dir, n(3, 60), n(4, 8));
             }
             b"umountbusy" => return umountbusy::umountbusy(dir),
+            b"umlazy" => return umlazy::umlazy(dir),
+            b"umlazydl" => return umlazy2::umlazydl(dir),
+            b"umlazysync" => return umlazy2::umlazysync(dir),
             b"mmaporphan" => return orphan::mmaporphan(dir),
             b"getflags" => return orphan::getflags(dir),
             b"holdorphan" => return orphan::holdorphan(dir),
@@ -119,6 +124,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             b"fsyncdur_verify" => return orphan::fsyncdur_verify(dir),
             b"fallocdur_write" => return orphan::fallocdur_write(dir),
             b"fallocdur_verify" => return orphan::fallocdur_verify(dir),
+            b"rsvcut" if argc >= 4 => return orphan::rsvcut(dir, arg(argv, 3)),
             b"mmapfault" => {
                 let d = if argc >= 4 {
                     arg(argv, 3).iter().fold(0u64, |a, &c| a * 10 + (c.wrapping_sub(b'0')) as u64)

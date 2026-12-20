@@ -37,7 +37,7 @@ fi
 # ABI): no_std crates linked against static musl (<arch>-unknown-linux-musl)
 # through the clang/lld linker wrapper, the same path as spawnwedge/killmt. Their
 # start-up is musl's crt1 -> `main`; userland/muslrt holds the shared pieces.
-MUSL_LINKED=(polltest fdmaxtest mqtest pipebw conloss ptytest forktest shmtest racetest mmapbench ping waittest sigchldtest jobtest exectest smpwaketest idletest drmsmoke v3dmmutest v3dbocnt gpuqtest evtest2 uinputtest evsplit vttest venustest uptrtest i915test amdfaketest strtest pthreadtest timertest vdsotest sigtest sigtest2 epolltest wakepolltest kvmtest hevcstatelesstest)
+MUSL_LINKED=(polltest fdmaxtest mqtest pipebw conloss ptytest forktest shmtest racetest mmapbench ping waittest sigchldtest jobtest exectest smpwaketest idletest drmsmoke v3dmmutest v3dbocnt gpuqtest evtest2 uinputtest evsplit vttest venustest uptrtest i915test amdfaketest strtest pthreadtest timertest vdsotest sigtest sigtest2 epolltest wakepolltest kvmtest hevcstatelesstest privtest usbfstest)
 
 EXCLUDE_ARGS=()
 for prog in "${MUSL_LINKED[@]}"; do
@@ -91,17 +91,14 @@ if [[ "$TARGET" == "x86_64-unknown-none" ]]; then
     cargo build --manifest-path userland/Cargo.toml -p leandros-libc --target targets/x86_64-unknown-leandros.json -Z build-std=core,alloc -Zjson-target-spec --release
 fi
 
-# privtest is plain C, shared verbatim with a host Linux run (cc privtest.c)
-# so every expectation is checked against a real kernel. Built with clang + the locked Alpine musl sysroot
-# (scripts/toolchain, static ET_EXEC); skipped with a warning without clang.
+# C programs below are built with clang + the locked Alpine musl sysroot (scripts/toolchain, static ET_EXEC);
+# skipped with a warning without clang.
 case "$TARGET" in
     aarch64-unknown-none) ZT=aarch64-linux-musl ;;
     *)                    ZT=x86_64-linux-musl ;;
 esac
 if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     CCT="$PWD/scripts/toolchain/${ZT}-cc"
-    echo "[userland] Building privtest (clang $ZT)..."
-    "$CCT" -O2 -s -Wall -o "${OUT}/privtest" userland/privtest/privtest.c
     # memcpybench-musl: memcpybench built against the static musl (Alpine musl mem*), to compare with the libc/musl-dynamic mem* (lane relibcmem).
     "$CCT" -O2 -fno-builtin -s -o "${OUT}/memcpybench-musl" userland/memcpybench-c/memcpybench.c
     # sysbench: null-syscall (getppid) ns/call, median of 5 (lane a64ret).
@@ -279,7 +276,7 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     echo "[userland] Building serrx (clang $ZT)..."
     "$CCT" -Os -s -Wall -o "${OUT}/serrx" userland/serrx/serrx.c
 else
-    echo "[userland] WARNING: clang/musl toolchain unavailable — privtest/nettest/udptest/netcheck/sndtest/syscalltest/chroottest/kexectest/kexec not built"
+    echo "[userland] WARNING: clang/musl toolchain unavailable — nettest/udptest/netcheck/sndtest/syscalltest/chroottest/kexectest/kexec not built"
 fi
 
 echo ""

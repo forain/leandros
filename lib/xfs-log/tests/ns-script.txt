@@ -1,0 +1,239 @@
+# Script of name operations, run by tests/opsns.rs (ours, in memory) and tests/xfs/xfsns-test.sh (Linux, on a
+# loop-mounted image file): one line one operation below /w; "=> LINUX/OURS" the errno (LINUX alone: both),
+# no arrow: success. "~N" in a token is N letters n. "R:" lines run on our side only. "dump" compares the trees.
+mkdir /d
+mkdir /d/sub
+mkdir /d/sub/deep
+mkdir /e
+create /d/f
+create /d/g 600
+symlink /d/ln target
+mknod /d/c c 259 70000
+mknod /d/b b 8 3
+mknod /d/p p
+mknod /d/s s
+mknod /d/r r
+mknod /d/w w
+# create, mkdir, symlink, mknod: errnos
+create /d/f => EEXIST
+mkdir /d/f => EEXIST
+mkdir /d => EEXIST
+symlink /d/f x => EEXIST
+mknod /d/f p => EEXIST
+create /d/nodir/x => ENOENT
+mkdir /d/nodir/x => ENOENT
+create /d/f/x => ENOTDIR
+mkdir /d/f/x => ENOTDIR
+symlink /d/f/x t => ENOTDIR
+create /d/~256 => ENAMETOOLONG
+mkdir /d/~256 => ENAMETOOLONG
+symlinkn /d/~256 5 => ENAMETOOLONG
+create /d/~255
+mkdir /d/~254
+symlinkn /d/l1023 1023
+symlinkn /d/l1024 1024 => ENAMETOOLONG
+symlinkn /d/l600 600
+symlinkn /d/l0 0 => ENOENT
+mknod /d/k d => EPERM
+mknod /d/k2 l => EINVAL
+create /d/. => EEXIST
+mkdir /d/.. => EEXIST
+# link
+link /d/f /d/f2
+link /d/f /d/f3
+link /d/sub /d/sublink => EPERM
+link /d/f /d/f2 => EEXIST
+link /d/nofile /d/x => ENOENT
+link /d/f /d/nodir/x => ENOENT
+link /d/f /d/~256 => ENAMETOOLONG
+link /d/ln /d/ln2
+link /d/c /d/c2
+# unlink, rmdir
+unlink /d/sub => EISDIR
+unlink /d/. => EISDIR
+unlink /d/.. => EISDIR
+unlink /d/nofile => ENOENT
+unlink /d/f3
+rmdir /d/f => ENOTDIR
+rmdir /d => ENOTEMPTY
+rmdir /d/nofile => ENOENT
+rmdir /d/sub/. => EINVAL
+rmdir /d/sub/.. => ENOTEMPTY
+rmdir /d/sub/deep
+mkdir /d/sub/deep
+# rename
+create /e/f
+mkdir /e/dir
+mkdir /e/dir2
+create /e/dir2/inner
+rename /e/f /e/dir => EISDIR
+rename /e/dir /e/f => ENOTDIR
+rename /e/dir /e/dir2 => EEXIST
+rename /e/dir /e/dir/x => EINVAL
+rename /e/dir2 /e/dir/x/y => ENOENT
+rename /e/dir2 /e/dir/sub
+rename /e/dir/sub /e/dir2
+rename /e/dir2 /e/dir/sub
+rename /e/dir /e/dir/sub/below => EINVAL
+rename /e/dir/sub /e/dir2
+rename /e/f /d/f noreplace => EEXIST
+rename /e/nofile /e/x => ENOENT
+rename /e/f /e/f
+rename /e/f /e/f4
+rename /d/f2 /d/f
+rename /d/f /d/g noreplace => EEXIST
+rename /d/ln /d/ln2
+rename /e/f4 /e/~256 => ENAMETOOLONG
+rename /e/f4 /e/f5 noreplace
+rename /e/f5 /e/f5 noreplace => EEXIST
+# setattr
+chmod /d/f 0640
+chmod /d/nofile 0600 => ENOENT
+chown /d/f 1000 50
+utimes /d/f 1000000 5
+chmod /d/sub 0700
+chmod /d/p 0600
+# extended attributes
+setxattr /d/f user.a hello
+setxattr /d/f user.a again create => EEXIST
+setxattr /d/f user.nope x replace => ENODATA
+setxattr /d/f user.a again replace
+setxattr /d/f user.big @5000
+setxattr /d/f user.huge @65536
+setxattr /d/f user.toobig @65537 => E2BIG
+setxattr /d/f user.~250 v
+setxattr /d/f user.~251 v => ERANGE
+setxattr /d/f user. v => EINVAL
+setxattr /d/f foo.x v => EOPNOTSUPP
+setxattr /d/f system.other v => EOPNOTSUPP
+setxattr /d/f trusted.t tv
+setxattr /d/f security.s sv
+setxattr /d/sub user.d dv
+setxattr /d/ln user.x v => EPERM
+setxattr /d/c user.x v => EPERM
+setxattr /d/p user.x v => EPERM
+setxattr /d/ln trusted.t v
+setxattr /d/ln security.s v
+setxattr /d/c trusted.t v
+setxattr /d/nofile user.a v => ENOENT
+removexattr /d/f user.a
+removexattr /d/f user.a => ENODATA
+removexattr /d/f user.huge
+removexattr /d/ln user.x => EPERM
+removexattr /d/f foo.x => EOPNOTSUPP
+# ACLs
+setacl /d/f u::rw-,u:1000:r--,g::r--,m::r--,o::---
+setacl /d/g u::rw-,g::r--,o::r--
+setacl /d/f u::rw-,u:1000:r--,g::r--,o::--- => EINVAL
+setacl /d/f u::rw-,g::r--,g::r--,o::--- => EINVAL
+setdacl /d/f u::rwx,g::r-x,o::r-x => EACCES
+setdacl /d u::rwx,u:1000:rwx,g::r-x,m::rwx,o::r-x
+setdacl /e/nodir - => ENOENT
+mkdir /d/inherit
+create /d/inherit/f 666
+mknod /d/inherit/n p
+symlink /d/inherit/l t
+tmplink /d/inherit/t 600
+setdacl /d -
+removexattr /d/f system.posix_acl_default
+removexattr /e system.posix_acl_default
+setacl /d/ln u::rw-,g::r--,o::r-- => EOPNOTSUPP
+removexattr /d/f system.posix_acl_access
+# chmod goes into the access ACL; an ACL must be in order; chown takes set-uid, set-gid
+create /e/am
+setacl /e/am u::rw-,u:1000:rwx,g::r--,m::rwx,o::r--
+chmod /e/am 0600
+create /e/an
+setacl /e/an u::rw-,u:1000:rwx,u:1001:r--,g::r-x,g:5:---,m::rwx,o::r--
+chmod /e/an 4751
+setacl /e/an g::r--,u::rw-,o::r-- => EINVAL
+setacl /e/an u::rw-,u:1000:r--,m::rw-,g::r--,o::r-- => EINVAL
+setacl /e/an u::rw-,u:4294967295:r--,g::r--,m::rw-,o::r-- => EINVAL
+create /e/ao
+setacl /e/ao u::rw-,g::rw-,m::r--,o::r--
+setacl /e/ao u::rwx,g::rwx,o::---
+setxattr /e/ao system.posix_acl_access x => EINVAL
+setxattr /e/ao system.posix_acl_access abcd => EOPNOTSUPP
+mkdir /e/ad
+setdacl /e/ad u::rwx,u:7:rwx,g::r-x,g:8:rwx,m::rwx,o::r-x
+mkdir /e/ad/sub 750
+chmod /e/ad/sub 0705
+create /e/ad/file 4640
+create /e/su
+chmod /e/su 6755
+chown /e/su 0 0
+create /e/sv
+chmod /e/sv 6745
+chown /e/sv 5 5
+mkdir /e/sw
+chmod /e/sw 6755
+chown /e/sw 5 5
+mkdir /e/sw/sub
+create /e/sw/file
+create /e/old
+utimes /e/old -2147483653 5
+create /e/neg
+utimes /e/neg -1 7
+create /e/far
+utimes /e/far 1099511627776 7
+# O_TMPFILE
+tmplink /d/t1
+tmplink /d/t2 600
+tmpdrop /d
+tmpdrop /d
+# project inheritance
+projinherit /d/sub on
+create /d/sub/pf
+mkdir /d/sub/pd
+projid /d/sub 0
+projid /d/sub 7 => OK/EOPNOTSUPP
+projinherit /d/f on
+dump
+# what v1 does not do
+rename /d/f /d/g exchange => OK/EINVAL
+rename /d/p /d/p2 whiteout => OK/EINVAL
+# limits (ours only: the link count cannot be set on Linux)
+# (Linux takes a name twice in an ACL, xfs_repair then drops the ACL)
+R:setacl /e/an u::rw-,u:1000:rwx,u:1000:r--,g::r-x,m::rwx,o::r-- => EINVAL
+R:setnlink /d 2147483647
+R:mkdir /d/lim => EMLINK
+R:create /d/limf
+R:setnlink /d 6
+R:setnlink /d/f 2147483647
+R:link /d/f /d/limlink => EMLINK
+R:setnlink /d/f 1
+R:chattr /d/f +i
+R:unlink /d/f => EPERM
+R:setxattr /d/f user.z v => EPERM
+R:chmod /d/f 0600 => EPERM
+R:link /d/f /d/imm => EPERM
+R:rename /d/f /d/f9 => EPERM
+R:chattr /d/f -i
+R:chattr /d/g +a
+R:unlink /d/g => EPERM
+R:chattr /e/dir +a
+R:create /e/dir/new
+R:create /d/repl
+R:rename /d/repl /e/dir/new => EPERM
+R:rename /d/repl /e/dir/new2
+R:chattr /e/dir -a
+R:create /d/ap
+R:link /d/ap /d/ap2
+R:chattr /d/ap +a
+R:rename /d/ap /d/ap2
+R:rename /d/ap /d/ap2 noreplace => EEXIST
+R:touch /d/ap
+R:utimes /d/ap 5 5 => EPERM
+R:chattr /d/ap -a
+R:chattr /d/ap +i
+R:touch /d/ap => EPERM
+R:chattr /d/ap -i
+# a directory that replaces one adds no link
+R:mkdir /e/mv
+R:mkdir /e/full
+R:mkdir /e/full/x
+R:setnlink /e/full 2147483647
+R:rename /e/mv /e/full/x
+R:mkdir /e/mv
+R:rename /e/mv /e/full/y => EMLINK
+R:setnlink /e/full 3

@@ -94,11 +94,19 @@ impl Fork {
         self.exts.get(i).copied().filter(|e| e.off <= off)
     }
 
-    /// The gaps of [off, off + len) not covered by an extent, as (start, length).
+    /// The gaps of [off, off + len) not covered by an extent, as (start, length); a gap longer than
+    /// the length's type comes in pieces.
     pub fn holes(&self, off: u64, len: u64) -> Vec<(u64, u32)> {
         let mut out = Vec::new();
+        let mut gap = |mut s: u64, e: u64| {
+            while s < e {
+                let n = (e - s).min(u32::MAX as u64);
+                out.push((s, n as u32));
+                s += n;
+            }
+        };
         let mut cur = off;
-        let end = off + len;
+        let end = off.saturating_add(len);
         for e in &self.exts {
             if e.end() <= cur {
                 continue;
@@ -107,12 +115,12 @@ impl Fork {
                 break;
             }
             if e.off > cur {
-                out.push((cur, (e.off - cur) as u32));
+                gap(cur, e.off);
             }
             cur = e.end();
         }
         if cur < end {
-            out.push((cur, (end - cur) as u32));
+            gap(cur, end);
         }
         out
     }
@@ -203,6 +211,26 @@ pub fn load_ro<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<(Fork, u64)> {
     Ok((parse(xl, ino, &ip)?, be64(&ip, 56)))
 }
 
+/// The extents as Linux accepts them (xfs_bmap_validate_extent and the order check of its btree and
+/// extent list): not empty, ascending without overlap, inside the file offset space, inside one AG
+/// and off its headers, off the log. The batch loops and every data write rely on it.
+fn check_exts(sb: &xfs_core::sb::Superblock, v: &[Ext]) -> Result<()> {
+    let agmask = (1u64 << sb.agblklog) - 1;
+    // superblock, AGF, AGI and AGFL: four sectors
+    let hdr = (4 * 512u64).div_ceil(sb.blocksize as u64);
+    let mut prev = 0u64;
+    for e in v {
+        let (ag, bno, len) = (e.fsb >> sb.agblklog, e.fsb & agmask, e.len as u64);
+        let space = ag < sb.agcount as u64 && bno >= hdr && bno + len <= sb.ag_blocks(ag as u32) as u64;
+        let log = e.fsb < sb.logstart + sb.logblocks as u64 && e.fsb + len > sb.logstart && sb.logstart != 0;
+        if len == 0 || e.off < prev || e.end() > 1 << 54 || !space || log {
+            return Err(LogError::Corrupt("bmap: bad extent record"));
+        }
+        prev = e.end();
+    }
+    Ok(())
+}
+
 fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
     let (fmt, n, fk) = {
         let dsz = fork_size(ip);
@@ -212,7 +240,7 @@ fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
     let mut f = Fork::default();
     match fmt {
         2 => {
-            if n * 16 > fk.len() {
+            if n > fk.len() / 16 {
                 return Err(LogError::Corrupt("bmap: extent count exceeds the fork"));
             }
             for i in 0..n {
@@ -223,7 +251,7 @@ fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
         3 => {
             let (lvl, nr) = (be16(&fk, 0), be16(&fk, 2) as usize);
             let maxr = (fk.len() - 4) / 16;
-            if lvl == 0 || nr > maxr {
+            if lvl == 0 || lvl > 12 || nr > maxr {
                 return Err(LogError::Corrupt("bmap: bad btree root"));
             }
             f.shape = vec![Vec::new(); lvl as usize];
@@ -236,6 +264,7 @@ fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
         }
         _ => return Err(LogError::Unsupported("bmap: data fork format")),
     }
+    check_exts(&xl.sb, &f.exts)?;
     Ok(f)
 }
 
@@ -470,6 +499,9 @@ pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork
     let rootmax = (dsz - 4) / 16;
     let maxb = (bs - BM_HDR) / 16;
     let as_extents = n * 16 <= dsz;
+    if !as_extents && rootmax == 0 {
+        return Err(LogError::Corrupt("bmap: the data fork has no room for a tree root"));
+    }
     let mut freed: Vec<u64> = Vec::new();
     let mut plan: Vec<Vec<Grp>> = Vec::new();
     if !as_extents {
@@ -629,11 +661,23 @@ pub fn alloc_range<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mu
 /// and whether the range is only partly mapped (the caller stores the fork and commits what is
 /// there, then reports ENOSPC).
 pub fn alloc_range_p<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork, off: u64, len: u64, unw: bool) -> Result<(i64, bool)> {
+    alloc_range_n(a, d, ino, fk, off, len, unw, usize::MAX)
+}
+
+/// `alloc_range_p` that stops after `max` new extents: on shattered free space one hole can need more
+/// extents than a transaction can log. The second value also says so (`added` is not 0 then).
+#[allow(clippy::too_many_arguments)]
+pub fn alloc_range_n<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork, off: u64, len: u64, unw: bool, max: usize) -> Result<(i64, bool)> {
+    let mut made = 0usize;
     let sb = a.xl.sb.clone();
     let mut added = 0i64;
     for (ho, hl) in fk.holes(off, len) {
         let (mut cur, mut left) = (ho, hl);
         while left > 0 {
+            if made >= max {
+                return Ok((added, true));
+            }
+            made += 1;
             let flags = if unw { RMAP_UNWRITTEN } else { 0 };
             let owner = Owner::File { ino, off: cur, flags };
             let want = left.min(MAXEXTLEN);

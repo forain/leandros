@@ -227,6 +227,10 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     let targets: Vec<u64> = t0.paths.keys().copied().collect();
     let mut model: BTreeMap<u64, Attrs> = t0.attrs.clone();
     let mut xl = XLog::open(SimDev::new(File::open(base).unwrap()), sb.clone()).expect("open log");
+    // a tiny cache: eviction and reloads run all the time
+    if let Some(n) = std::env::var("XFS_CACHE_MAX").ok().and_then(|v| v.parse().ok()) {
+        xl.cache_max = n;
+    }
     xl.wr_break = std::env::var("XFSWR_BREAK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     xl.attr_brk = std::env::var("XFSATTR_BREAK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let selfcheck = std::env::var("XFSATTR_SELFCHECK").map_or(true, |v| v != "0");
@@ -336,6 +340,11 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
                             did = false;
                         }
                         Err(LogError::Unsupported(_)) => refused = true,
+                        // the fill took the reserve pool too: a removal's promise (a pool operation) is refused, unchanged
+                        Err(LogError::NoSpace) if scen == "full" => {
+                            refused = true;
+                            stats[6] += 1;
+                        }
                         Err(e) => return Err(e),
                     }
                 }
@@ -546,7 +555,9 @@ fn main() {
                     be16(&ip, 2) & S_IFMT == S_IFREG && ip[5] == FMT_EXTENTS && t0.attrs[&i].is_empty()
                 })
                 .expect("a regular file without attributes");
-            let left = fill_fs(&mut xl, filler, 1 << 20, num(4));
+            // the reserve pool stays free (removals are pool operations and must work on a full disk), the rest is taken
+            let pool = xfs_log::resv::pool_blocks(&xl.sb);
+            let left = fill_fs(&mut xl, filler, 1 << 20, num(4) + pool);
             xl.unmount().expect("unmount");
             let out = copy_sparse(&a[2], &a[3]);
             for e in &xl.dev.journal {

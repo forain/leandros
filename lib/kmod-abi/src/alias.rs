@@ -61,11 +61,14 @@ pub fn parse_aliases(text: &str) -> Vec<Alias> {
                 _ => None,
             },
             ["usb", v, p, cc, ss, pp, n] => {
-                let (pp, mask_pp) = if *pp == "*" { (Some(0), 0) } else { (hex32(pp), 0xff) };
-                match (any_vid(v), any16(p), hex32(cc), hex32(ss), pp) {
-                    (Some(v), Some(p), Some(cc), Some(ss), Some(pp)) =>
+                // Each of class, subclass, protocol is a hex byte or `*` (not compared).
+                let byte = |s: &str, sh: u32| -> Option<(u32, u32)> {
+                    if s == "*" { Some((0, 0)) } else { hex32(s).map(|x| (x << sh, 0xff << sh)) }
+                };
+                match (any_vid(v), any16(p), byte(cc, 16), byte(ss, 8), byte(pp, 0)) {
+                    (Some(v), Some(p), Some(c), Some(s), Some(q)) =>
                         Some(mk(KmodDevId { bus: BUS_USB, a: v, b: p, c: 0,
-                            class: (cc << 16) | (ss << 8) | pp, class_mask: 0xffff00 | mask_pp }, n, "")),
+                            class: c.0 | s.0 | q.0, class_mask: c.1 | s.1 | q.1 }, n, "")),
                     _ => None,
                 }
             }

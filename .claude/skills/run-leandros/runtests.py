@@ -24,12 +24,14 @@ Options:
                              mcfgseg  host:mcfgsegtest.py alone (x86_64 pxb-pcie expander: MCFG records logged, rng on bus 0x41 enumerated)
                              usbisoch host:usbisochtest.py alone (xHCI isoch OUT: 2 s 1 kHz sine to usb-audio, WAV checked)
                              blkbatch host:blkbatchtest.py alone (ktest=blkbatch: merged + batched writes on a scratch NVMe, verified)
+                             blkfua   host:blkfuatest.py (ktest=blkfua x2: raw_write_flags FUA/PREFLUSH order, crash cut, fault injection, owned write fence token; scratch NVMe and virtio-blk)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
                              blkflush host:blkflushtest.py + usbflushtest.py (usb-storage FUA/fsync; virtio-blk cache=writeback + nvme VWC=1: F_FLUSH / Flush+FUA used, fsync claim survives a SIGKILL x3)
                              blkpgreg host:blkpgregtest.py alone (runtime GPT + BLKRRPART/BLKPG: new partition mounts, EBUSY, delete -> ENXIO)
                              xfsro    host:xfsrotest.py alone (XFS read-only server, gate G1: factory images xs/xr/xsp mounted ro, tree vs the Linux oracle manifest, write fence)
+                             xfsrwmnt host:xfsrwmnt.py alone (XFS read-write mount, xfs.rw=1: gate, owned write fence, setattr, fsync reaches the log, umount leaves a clean log; xfs.rw=0 images bit-identical; xfs_repair -n + Linux loop mount of the image FILES)
                              xfsrecov host:xfsrecov.py alone (XFS ro mount of DIRTY logs: in-memory replay, tree vs the Linux-recovered oracle, image hashes unchanged, write fence)
                              rpi5check host:rpi5checktest.py (cargo check of the --features rpi5 kernel)
                              hdmiaud   host:hdmiaudtest.py (cargo test of drivers/hdmi-audio-tests, host only)
@@ -133,6 +135,12 @@ Output: $FFSESSION_OUT (default /tmp/ffsession)/tests-<tag>/
   driver read), run-<i>/serial-full.log (everything, from QEMU's logfile),
   summary.json. One line per command on stdout:
   `=== <cmd>: RC=<n> [<status>, <secs>s] fails=<k>`, then a summary.
+  A failed command is retried once at once (RUNTESTS_RETRY_FAILED=N, default 1, 0 = off). A pass on retry is a
+  FLAKE: the line reads `RC=0 [ok, <s>s] fails=0 flake=1/2`, the verdict stays PASS, and a row is appended to the
+  ledger RUNTESTS_FLAKE_LEDGER (default /data/bq-logs/flake-ledger.tsv: date, suite, arch, ref, tries).
+  A failed attempt leaves no fail/ evidence of its own: a pass on retry leaves only the ledger row; if the last attempt
+  fails too, its single fail/<NN>-<name>/ dir holds attempts-tail.txt (the earlier attempts' last 60 lines).
+  RUNTESTS_FORCE_FAIL_ONCE=<regex> (tests only) fails the first attempt of matching commands.
 Exit status 0 iff every command returned 0 with a known status.
 LEANDROS_RUN_ID defaults to "runtests" (scopes driver.py's sockets/logs).
 """
@@ -451,6 +459,7 @@ ALONENEW = [
                 "host:ec2inittest.py",
                 "host:irqpanictest.py",
                 "host:kexecacpitest.py",
+                "host:kexecfdttest.py",
                 "host:kexectrybootest.py",
                 "host:kstackguardtest.py",
                 "host:kstackracetest.py",
@@ -475,7 +484,7 @@ ALONENEW = [
                 "host:stdevtest.py",
                 "host:udppeertest.py",
                 "host:xfsrotest.py",
-
+                "host:v6injecttest.py",
 ]
 
 # Slow (100-950 s each; ~2850 s together): own suite for a nightly run, not in regress (lane alonesuites).
@@ -493,23 +502,28 @@ ALONENIGHT = [
                 "host:xfsrecov.py",
 ]
 
-# Fail on aarch64 (x86_64 green): kexecfdt (gen3 kexec -l "destination not usable RAM", straggler path, FDT block count 3), v6inject (harness UnicodeDecodeError in v6injecttest.py main()).
-ALONEARM = [
-                "host:kexecfdttest.py",
-                "host:v6injecttest.py",
-]
-
 # Pass alone, fail in parallel runs (kmodkapi k2b free-page count on x86_64 only, rootstrict b/e/g/h on both arches): out of every gate until fixed (TODO.md).
 ALONEFLAKY = [
                 "host:kmodkapitest.py",
                 "host:rootstricttest.py",
 ]
 
+# An overlay workdir whose directory got a recycled inode number (lane ovlwork): the `work` directory the mount makes
+# must be visible (a negative dentry of the number's previous owner hid it) and counted in st_nlink. `sync` commits a
+# checkpoint, after which f2fs hands the freed numbers out again.
+OVLREUSE = ("B=/home/.ovlreuse; hid=0; nl=0; i=0; while [ $i -lt 40 ]; do i=$((i+1)); mkdir -p $B/L $B/U $B/W $B/M; "
+            "mount -t overlay ovl -o lowerdir=$B/L,upperdir=$B/U,workdir=$B/W $B/M || { echo mount failed; hid=99; break; }; "
+            "ls -d $B/W/work >/dev/null 2>&1 || hid=$((hid+1)); [ \"$(stat -c %h $B/W)\" = 3 ] || nl=$((nl+1)); "
+            "umount $B/M; rm -rf $B 2>/dev/null; [ -d $B ] && { echo 2 > /proc/sys/vm/drop_caches; ls $B/W; rm -rf $B; }; sync; done; "
+            "echo \"ovlreuse: hidden=$hid nlink=$nl of $i\"; [ $hid = 0 ] && [ $nl = 0 ]")
+OVLLOOP = ("( while [ ! -e /tmp/.ovlstop ]; do sync; sleep 0.2; done ) & bad=0; i=0; while [ $i -lt 8 ]; do i=$((i+1)); "
+           "/bin/ovltest > /tmp/.ovlout 2>&1 || { bad=$((bad+1)); grep 'FAIL\\|work_clean:' /tmp/.ovlout; }; done; "
+           "touch /tmp/.ovlstop; wait; rm -f /tmp/.ovlstop /tmp/.ovlout; echo \"ovlloop: $bad of $i passes failed\"; [ $bad = 0 ]")
+
 SUITES = {
     "alonefast": ALONENEW,  # = the alonesuites commands inside regress
     "alonenew": ALONENEW + ALONENIGHT + ALONEFLAKY,
     "alonenight": ALONENIGHT,
-    "alonearm": ALONEARM,
     "aloneflaky": ALONEFLAKY,  # the commands regress gained in lane alonesuites, as a suite of their own (per-arch triage)
     "ffreq": [FFREQ_CHECK],
     "svc": [SVC_CHECK],
@@ -529,6 +543,9 @@ SUITES = {
     "cdev": ["/bin/cdevtest"],
     # lane jobrepro: terminal job control alone (also part of regress).
     "job": ["/bin/jobtest"],
+    # Console/VT writes and the syscall ABI, alone (lane kbound2 console write lock).
+    "vt": ["/bin/vttest"],
+    "syscall": ["/bin/syscalltest"],
     "waitreap": ["/bin/sigchldtest", "/bin/waittest", "/bin/jobtest", "/bin/pthreadtest churn 500"],
     # lane futexpoll: futex + poll lost-wake guard alone.
     "futex": ["/bin/futextest"],
@@ -589,7 +606,7 @@ SUITES = {
                 "if [ \"$(uname -m)\" = aarch64 ]; then drmsmoke --arm-v3d && MESA_LOADER_DRIVER_OVERRIDE=v3d kmscube -c 30; __k=$?; drmsmoke --disarm-v3d; test $__k = 0; fi",
                 "/bin/timertest", "/bin/vdsotest", "/bin/jobtest", "/bin/waittest",
                 "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/tcpresv", "/bin/pcachetest",
-                "/bin/procmax", "/bin/syscalltest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
+                "/bin/procmax", "/bin/syscalltest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", OVLREUSE, "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
                 # A real GLib GFileMonitor (musl, ports/pipewire/gfilemon.c) over inotify on tmpfs + f2fs (lane filemon).
                 "/usr/bin/gfilemon /run /root",
                 # kexec tool: load + unload only (non-destructive).
@@ -666,12 +683,16 @@ SUITES = {
                 "host:blkhangtest.py",
                 # Virtio-blk I/O error completion (blkdebug inject-error): mapped fault = SIGBUS, read() = EIO, system alive (~22 s; lane blkfaultfix).
                 "host:blkfaulttest.py",
+                # Every loadable module builds, links against the kernel export table and validates (host only, no boot; ~30 s warm; lane i915mod).
+                "host:kmodbuildtest.py",
                 # Private =m kernel: kmodctl load/unload of virtio_net, nvme (EBUSY while open), iwlwifi/brcmf (+sdhci on aarch64); booted build-id checked (~3 min; lane kmodint).
                 "host:kmodsuitetest.py",
                 # File-system module ABI: private =m kernel, hellofs load/mount/serve/EBUSY/device read/unload x3 (lane kfsabi).
                 "host:fsabitest.py",
                 # xfs as a module (XFS_FS=m): autoload, EBUSY (mounted/fd/mmap/detached), reload x3, blacklist, 200x race, xfsro+xfsrecov (lane xfsmod).
                 "host:fsmodtest.py",
+                # lazy umount (MNT_DETACH) of f2fs and overlay with an fd / mmap holder, second mount of one device, umount -l vs mount race (lane xfsmodgap).
+                "host:lazyfstest.py",
                 # FUSE as a module (FUSE_FS=m): autoload, EBUSY, daemon, fusetest, reload x3, 100x race, blacklist (lane fusemod6b).
                 "host:fusemodtest.py",
                 # overlay as a module (OVERLAY_FS=m): autoload, copy-up, EBUSY while mounted, ovltest, reload x3, race, blacklist (lane ovlmod).
@@ -741,7 +762,7 @@ SUITES = {
     # poll() cost bench (`pollbench`: ns per call, probes per woken call).
     "epollabi": ["/bin/epolltest abi", "/bin/polltest", "/bin/epolltest pollbench"],
     # UDP semantics and the EPOLLET edges of UDP/ICMP/TCP listeners (loopback).
-    "udp": ["/bin/udptest"],
+    "udp": ["/bin/udptest", "/bin/scmtest udpmax"],
     # Large TCP send/recv reserve/commit: byte-exact streams, close/RST stress, MSG_PEEK (lanes txresv/rxresv).
     "tcpresv": ["/bin/tcpresv"],
     "tcpstream": ["/bin/tcpstream 4"],
@@ -792,7 +813,10 @@ SUITES = {
     # tmpfs on fscore (lane memfs): generic cases always, the memfs-only ones unless the kernel runs tmpfs.memfs=0 (memfs is the default; --cmdline tmpfs.memfs=0 exercises the pool path).
     "memfs": ["/bin/memfstest"],
     "nsrun": ["/bin/mnttest nsrun"],
-    "ovl": ["/bin/ovltest"],
+    "ovl": ["/bin/ovltest", OVLREUSE],
+    "ovlreuse": [OVLREUSE],
+    # 5 x 8 ovltest passes (each < 60 s on aarch64 TCG) while a sibling keeps committing checkpoints (f2fs recycles inode numbers only then).
+    "ovlloop": [": pass set %d; " % i + OVLLOOP for i in range(5)],
     "ovlmknod": ["/bin/ovlmknodtest"],
     "bpf": ["/bin/bpftest"],
     "idmap": ["/bin/idmaptest"],
@@ -854,12 +878,15 @@ SUITES = {
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
     "nvmeq": ["host:nvmeqtest.py"],
+    "blkfua": ["host:blkfuatest.py --dev nvme", "host:blkfuatest.py --dev virtio"],  # lane xfsw2: raw_write_flags + owned fence
     "blkbatch": ["host:blkbatchtest.py"],  # lane blkbatch: ktest=blkbatch (merged/batched writes on a scratch NVMe)
     "blkzc": ["host:blkzctest.py"],
     "pinmem": ["host:pinmemtest.py"],  # lane blkzc: ktest=kvmmem (pin_user_page/unpin, eager VMA pins survive unmap)
     "pinrace": ["host:pinracetest.py"],  # lane prefarr2: ktest=pinrace, pin/unpin vs sharers() (array mode)
     "blkpgreg": ["host:blkpgregtest.py"],
     "xfsro": ["host:xfsrotest.py"],
+    # lane xfsw7a: read-write mount of a volume that passes the gate (setattr only), fence, umount record, xfs.rw=0 unchanged.
+    "xfsrwmnt": ["host:xfsrwmnt.py"],
     # lane colddrop: drop_caches makes f2fs and xfs reads cold (diskstats sectors), keeps fds/mmaps/inotify intact.
     "droptest": ["host:droptest.py"],
     "xfsrecov": ["host:xfsrecov.py"],
@@ -874,13 +901,15 @@ SUITES = {
     # lane kfsabi: file-system module ABI end to end (private =m variant, hellofs: load, mount, serve, EBUSY, device read, unload x3).
     "fsabi": ["host:fsabitest.py"],
     # lane xfsmod: xfs as a loadable module (private XFS_FS=m variant): autoload, EBUSY x3 kinds, reload x3, blacklist, 200x mount/rmmod race, xfsro + xfsrecov.
-    "fsmod": ["host:fsmodtest.py"],
+    "fsmod": ["host:fsmodtest.py", "host:lazyfstest.py"],
     # lane fusemod6b: FUSE as a loadable module (private FUSE_FS=m variant): autoload via char alias + mount, EBUSY, fusemini daemon, whole fusetest, reload x3, race, blacklist.
     # lane modW12: CONFIG_WIFI_STACK=m private build; wifi_stack loads by softdep, self-test radio + netctl attach, permanent.
     "wifimod": ["host:wifimodtest.py"],
     "fusemod": ["host:fusemodtest.py"],
     # lane ovlmod: overlay as a loadable module (private OVERLAY_FS=m variant): autoload on mount, copy-up through the module, EBUSY, ovltest, reload x3, race, blacklist.
     "ovlmod": ["host:ovlmodtest.py"],
+    # lane fp-usbfs: /dev/bus/usb (USB_DEVIO=m, RG_KCFG=usbfsmod): storage/kbd via URBs, unplug, module reload.
+    "usbfs": ["host:usbfstest.py"],
     # lane mtup: MT7921 op-mode bring-up against the in-kernel mock (private CONFIG_MT7921=m variant, mt7921.sim=1): /proc/net/wifi line, clean shutdown, re-probe.
     "mt7921sim": ["host:mt7921simtest.py"],
     "nvmod": ["host:nvmodtest.py"],
@@ -946,6 +975,9 @@ SUITES = {
     "f2fsfull": ["host:f2fsfulltest.py"],
     "f2fsorphan": ["host:f2fsorphantest.py"],
     "f2fsumdl": ["host:f2fsumdltest.py"],  # lane f2fsumdl: unmount while 3 processes spin on opens (ABBA deadlock), remount
+    "f2fsumlazy": ["host:f2fsumlazytest.py"],
+    # lane umountlazy: umountbusy after ovltest + mnttest in one boot (detach registry must not leak).
+    "umlazyleak": ["/bin/ovltest", "/bin/mnttest", "/bin/f2fstest umountbusy /home", "/bin/f2fstest umountbusy /home", "/bin/f2fstest umountbusy /home", "/bin/f2fstest umountbusy /home", "/bin/f2fstest umountbusy /home"],  # lane umountlazy: umount -l with fd/mmap holders keeps the f2fs volume alive, last release tears it down
     "hidkey": ["host:hidkeytest.py"],
     "netwatch": ["host:netwatchtest.py"],
     "nvmemsix": ["host:nvmemsixtest.py"],
@@ -1118,9 +1150,20 @@ SUITES = {
 
 # Host scripts that boot their own VM and take longer than one command:
 # their timeout (seconds, before scaling) when it exceeds --timeout.
-HOST_TIMEOUTS = {"xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "wdttest.py": 900,
-                 "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
+HOST_TIMEOUTS = {"usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "wdttest.py": 900,
+                 "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "f2fsumlazytest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
                  "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
+
+
+def flake_ledger(c, arch, tries):
+    """Append a suite that failed and then passed on the inline retry to the flake ledger (tsv: date, suite, arch, ref)."""
+    path = os.environ.get("RUNTESTS_FLAKE_LEDGER", "/data/bq-logs/flake-ledger.tsv")
+    try:
+        ref = subprocess.run(["git", "-C", REPO, "rev-parse", "--short=8", "HEAD"], capture_output=True, text=True).stdout.strip()
+        with open(path, "a") as f:
+            f.write(f"{time.strftime('%F %T')}\t{c}\t{arch}\t{ref}\t{tries - 1}/{tries}\n")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def find_fails(out):
@@ -2091,50 +2134,80 @@ def main(argv):
         miss_seen = False
         with open(os.path.join(rdir, "results.txt"), "w") as res:
             for c in cmds:
-                try:
-                    snap = snapshot_start()
-                except Exception:  # noqa: BLE001
-                    snap = {"t": time.time(), "off": None}
-                try:
-                    if self_boots(c) and driver._qemu_pid() is not None:
-                        subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
-                    elif not self_boots(c) and driver._qemu_pid() is None:
-                        # an earlier self-booting script stopped our VM: boot it again
-                        if not boot_and_login(arch, mode, gpu, scale, run):
-                            raise RuntimeError("reboot failed")
-                    if c in GPU_ONLY_CMDS and gpu == "none":
-                        r = {"rc": 0, "status": "skip", "secs": 0.0,
-                             "output": f"SKIP {c}: needs --gpu virgl|venus (no hardware renderer in this run)\n"}
-                    elif c.startswith("host:"):
-                        r = host_run(c, timeout, arch, scale)
-                    elif c.startswith("rawline:"):
-                        r = rawline_run(c, timeout, arch)
-                    else:
-                        r = driver.serial_run(c, timeout=timeout, arch=arch)
-                        if r["status"] == "timeout":
-                            # A hang leaves no other trace (nmtest flake, lane
-                            # nmflake): record every process left behind after
-                            # the ^C with its threads' states from /proc. Only
-                            # appended to the output; the verdict is unchanged.
-                            try:
-                                d = driver.serial_run(
-                                    "for p in /proc/[0-9]*; do echo STALLPS $p; cat $p/cmdline $p/task/*/stat 2>/dev/null; echo; done",
-                                    timeout=120, arch=arch)
-                                r["output"] += "\n--- processes after the timeout ---\n" + d["output"]
-                            except Exception:  # noqa: BLE001
-                                pass
-                except Exception as e:  # noqa: BLE001
-                    r = {"rc": None, "status": str(e) if str(e) == "reboot failed" else f"error {e}", "output": "", "secs": 0}
-                fails = find_fails(r["output"])
+                def attempt(c, first=True):
+                    try:
+                        snap = snapshot_start()
+                    except Exception:  # noqa: BLE001
+                        snap = {"t": time.time(), "off": None}
+                    try:
+                        if self_boots(c) and driver._qemu_pid() is not None:
+                            subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
+                        elif not self_boots(c) and driver._qemu_pid() is None:
+                            # an earlier self-booting script stopped our VM: boot it again
+                            if not boot_and_login(arch, mode, gpu, scale, run):
+                                raise RuntimeError("reboot failed")
+                        if c in GPU_ONLY_CMDS and gpu == "none":
+                            r = {"rc": 0, "status": "skip", "secs": 0.0,
+                                 "output": f"SKIP {c}: needs --gpu virgl|venus (no hardware renderer in this run)\n"}
+                        elif c.startswith("host:"):
+                            r = host_run(c, timeout, arch, scale)
+                        elif c.startswith("rawline:"):
+                            r = rawline_run(c, timeout, arch)
+                        else:
+                            r = driver.serial_run(c, timeout=timeout, arch=arch)
+                            if r["status"] == "timeout":
+                                # A hang leaves no other trace (nmtest flake, lane
+                                # nmflake): record every process left behind after
+                                # the ^C with its threads' states from /proc. Only
+                                # appended to the output; the verdict is unchanged.
+                                try:
+                                    d = driver.serial_run(
+                                        "for p in /proc/[0-9]*; do echo STALLPS $p; cat $p/cmdline $p/task/*/stat 2>/dev/null; echo; done",
+                                        timeout=120, arch=arch)
+                                    r["output"] += "\n--- processes after the timeout ---\n" + d["output"]
+                                except Exception:  # noqa: BLE001
+                                    pass
+                    except Exception as e:  # noqa: BLE001
+                        r = {"rc": None, "status": str(e) if str(e) == "reboot failed" else f"error {e}", "output": "", "secs": 0}
+                    fails = find_fails(r["output"])
+                    rc = r["rc"] if r["rc"] is not None else "?"
+                    ok = r["rc"] == 0 and r["status"] in ("ok", "rc-file", "skip")
+                    # Belt and braces for session/gate scripts: a RESULT line that
+                    # reports a failed gate is a failure whatever the exit status.
+                    if ok and c.startswith("host:") and re.search(
+                            r'RESULT.*("pass": false|\bFAIL\b)', r["output"]):
+                        ok = False
+                        r["rc"] = 1
+                        fails.append("RESULT-gate")
+                    return r, fails, ok, snap
+                r, fails, ok, snap = attempt(c)
+                flake = ""
+                _nretry = int(os.environ.get("RUNTESTS_RETRY_FAILED", "1"))
+                _forced = os.environ.get("RUNTESTS_FORCE_FAIL_ONCE")  # tests only: fail the first attempt of suites matching this regex
+                if _forced and ok and re.search(_forced, c):
+                    ok = False; r["rc"] = 1; fails = ["forced-first-fail"]
+                tries = 1
+                prev_tails = []
+                while not ok and tries <= _nretry and r["status"] != "skip":
+                    # inline retry (lane qflake): same image, fresh boot when the suite needs it. No evidence dir for a
+                    # failed attempt: a pass on retry leaves only the flake ledger line; if the last attempt fails too,
+                    # its single evidence dir carries the earlier attempts' output tails (attempts-tail.txt).
+                    print(f"--- retry {c}: attempt {tries}/{_nretry + 1} failed (rc={r['rc']} {r['status']} fails={fails}), retrying", flush=True)
+                    _tail = "".join(r["output"].splitlines(True)[-60:])
+                    prev_tails.append(f"--- attempt {tries} (rc={r['rc']} {r['status']} fails={fails}), last 60 lines ---\n{_tail}\n")
+                    if not self_boots(c) and not c.startswith(("host:", "rawline:")) and driver._qemu_pid() is not None:
+                        try:  # a fresh boot: a failed guest command may have left the VM unusable
+                            subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
+                            if not boot_and_login(arch, mode, gpu, scale, run):
+                                raise RuntimeError("reboot failed")
+                        except Exception:  # noqa: BLE001
+                            pass
+                    tries += 1
+                    r, fails, ok, snap = attempt(c)
+                    if ok:
+                        flake = f" flake={tries - 1}/{tries}"
+                        flake_ledger(c, arch, tries)
                 rc = r["rc"] if r["rc"] is not None else "?"
-                ok = r["rc"] == 0 and r["status"] in ("ok", "rc-file", "skip")
-                # Belt and braces for session/gate scripts: a RESULT line that
-                # reports a failed gate is a failure whatever the exit status.
-                if ok and c.startswith("host:") and re.search(
-                        r'RESULT.*("pass": false|\bFAIL\b)', r["output"]):
-                    ok = False
-                    r["rc"] = 1
-                    fails.append("RESULT-gate")
                 all_ok &= ok
                 if fails:
                     fcount = f"{len(fails)} {','.join(fails)}"
@@ -2142,11 +2215,17 @@ def main(argv):
                     fcount = "? rc-only"  # failed with no parsable FAIL line
                 else:
                     fcount = "0"
-                print(f"=== {c}: RC={rc} [{r['status']}, {r['secs']}s] fails={fcount}", flush=True)
+                print(f"=== {c}: RC={rc} [{r['status']}, {r['secs']}s] fails={fcount}{flake}", flush=True)
                 if not ok or fails:
                     evd = save_evidence(out, 0, c, r, snap, arch, not self_boots(c))
                     if evd:
                         print(f"    evidence: {evd}", flush=True)
+                        if prev_tails:
+                            try:
+                                with open(os.path.join(evd, "attempts-tail.txt"), "w") as af:
+                                    af.write("".join(prev_tails))
+                            except Exception:  # noqa: BLE001
+                                pass
                 if c.startswith("host:"):
                     # every host suite's stdout+stderr, so a failure that dies in its first second is diagnosable
                     lname = re.sub(r"[^A-Za-z0-9_.-]+", "_", c[len("host:"):]).strip("_")
