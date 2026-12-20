@@ -175,12 +175,16 @@ fn probe(tg: u32, size: usize, mode: u32, arg: usize) -> Result<(), i32> {
 }
 
 /// Make the buddy answer "no block" for `order` to task group `tg`, `left` times.
+#[cold]
+#[inline(never)]
 fn arm_retry(tg: u32, order: usize, left: usize) {
     ARMED.store(false, Relaxed);
     MODE.store(3, Relaxed); TGID.store(tg, Relaxed); ORDER.store(order, Relaxed); LEFT.store(left, Relaxed);
     ARMED.store(true, Relaxed);
 }
 
+#[cold]
+#[inline(never)]
 fn nofail_probe(tg: u32, what: Option<&[u8]>, size: Option<usize>, n: Option<usize>) -> Result<(), i32> {
     use crate::buddy::PAGE_SIZE;
     use crate::slab::nofail::{self, Pool};

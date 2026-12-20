@@ -607,6 +607,8 @@ fn slow_path(size: usize) -> *mut u8 {
     p
 }
 
+#[cold]
+#[inline(never)]
 fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&nofail::Pool>) -> *mut u8 {
     let null = core::ptr::null_mut();
     let want = (4usize << order).max(64);
@@ -719,6 +721,7 @@ pub mod nofail {
     pub static OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
     /// `[taken from the pool, lowest level seen (pages, 0 = no pool used), waits with an empty pool]` since boot.
+    #[cold]
     pub fn stats() -> [usize; 3] {
         let l = LOWEST.load(Ordering::Relaxed);
         [TAKEN.load(Ordering::Relaxed), if l == usize::MAX { 0 } else { l }, WAITS.load(Ordering::Relaxed)]
@@ -726,19 +729,23 @@ pub mod nofail {
 
     impl Pool {
         /// A pool of `blocks` blocks of 32 KiB, or `None` if memory for them is not there (no waiting, no kill).
+        #[cold]
         pub fn new(blocks: usize) -> Option<Pool> {
             let p = Pool { inner: Mutex::new(Inner { head: [0; 4], blocks3: 0, pages: 0 }), want: blocks };
             for _ in 0..blocks { p.push3(crate::phys_to_virt(buddy::alloc(3)?)); }
             Some(p)
         }
+        #[cold]
         fn push3(&self, virt: usize) {
             let mut g = self.inner.lock();
             unsafe { set_next(virt, g.head[3]); }
             g.head[3] = virt; g.blocks3 += 1; g.pages += 8;
         }
         /// Pages in the pool now.
+        #[cold]
         pub fn level(&self) -> usize { self.inner.lock().pages }
         /// Bring the pool back to its size. May sleep, reclaim and kill: call outside any scope and with no lock held.
+        #[cold]
         pub fn refill(&self) -> Result<(), NoMem> {
             while self.inner.lock().blocks3 < self.want {
                 let virt = match buddy::alloc(3) {
@@ -755,6 +762,7 @@ pub mod nofail {
             Ok(())
         }
         /// A chunk of `order` (virtual address), split from the smallest free one that is big enough.
+        #[cold]
         fn take(&self, order: usize) -> Option<usize> {
             let mut g = self.inner.lock();
             let mut o = (order..4).find(|&o| g.head[o] != 0)?;
@@ -775,6 +783,7 @@ pub mod nofail {
     }
 
     impl Drop for Pool {
+        #[cold]
         fn drop(&mut self) {
             let g = self.inner.get_mut();
             for o in 0..4 {
@@ -790,6 +799,7 @@ pub mod nofail {
     }
 
     /// Serve `size` (order `order` <= 3) from `pool`; the memory is accounted and freed like any heap block.
+    #[cold]
     pub(super) fn serve(size: usize, order: usize, pool: &Pool) -> Option<*mut u8> {
         match size_class_idx(size) {
             Some(idx) => {
@@ -809,12 +819,15 @@ pub mod nofail {
     static SCOPE_ID: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
     static SCOPE_POOL: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 
+    #[cold]
+
     fn hooks() -> Option<&'static SlowHooks> {
         let h = SLOW_HOOKS.load(Ordering::Acquire);
         if h.is_null() { None } else { Some(unsafe { &*h }) }
     }
 
     /// The pool of the running task's scope. Never in hard-IRQ context: the interrupted task may hold the pool's lock.
+    #[cold]
     pub(super) fn pool_of(h: &SlowHooks) -> Option<&'static Pool> {
         if OFF.load(Ordering::Relaxed) || crate::atomic_pool::in_irq_context() { return None; }
         let id = (h.task_id)();
@@ -825,6 +838,7 @@ pub mod nofail {
 
     /// Is an allocation of `size` bytes (heap, `order == usize::MAX`) or of buddy order `order` made by the running task
     /// one that cannot fail because of its scope? `kfail` uses it to leave such allocations out of its injections.
+    #[cold]
     pub fn covers(size: usize, order: usize) -> bool {
         let small = if order == usize::MAX { size <= 8 * PAGE_SIZE } else { order <= COSTLY_ORDER };
         if !small { return false; }
@@ -839,6 +853,7 @@ pub mod nofail {
     }
 
     /// Enter a scope. Panics if the task may not sleep, is already in a scope, or the table is full.
+    #[cold]
     pub fn scope<'a>(p: &'a Pool) -> Scope<'a> {
         let h = hooks().expect("nofail scope before the scheduler is online");
         assert!((h.can_wait)(), "nofail scope in a context that may not sleep");
@@ -854,6 +869,7 @@ pub mod nofail {
     }
 
     impl Drop for Scope<'_> {
+        #[cold]
         fn drop(&mut self) {
             SCOPE_POOL[self.slot].store(0, Ordering::Relaxed);
             SCOPE_ID[self.slot].store(0, Ordering::Release);
