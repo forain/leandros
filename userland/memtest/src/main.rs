@@ -62,6 +62,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             let mut f = 0;
             if !test_private_tmpfs_fragmented() { f += 1; }
             if !test_private_tmpfs_ops() { f += 1; }
+            if !test_prot_none_per_page() { f += 1; }
             let used = match (before, prefill_paged()) { (Some(a), Some(b)) => b - a, _ => 0 };
             say_kb(b"per-page copies: ", used);
             write(STDOUT_FILENO, b"\n".as_ptr(), 1);
@@ -4385,6 +4386,73 @@ unsafe fn map_bench() -> i32 {
     close(fd);
     unlink(path.as_ptr());
     0
+}
+
+/// The PROT_NONE + mremap sequence of `prot_none_moves_nothing_behind` on a private
+/// tmpfs mapping that took the per-page copy (memory in 1 MiB holes, like the
+/// fragmented test): no PTE for PROT_NONE, nothing readable at the old address after
+/// a move (MAYMOVE and FIXED), nothing readable after the new range is unmapped, and
+/// the data survives NONE -> READ. Counts only (readable pages), no timing.
+unsafe fn test_prot_none_per_page() -> bool {
+    const MIB: usize = 1 << 20;
+    const CHUNK: usize = 256 * PAGE;
+    const PAGES: usize = 48 * MIB / PAGE;
+    let name = b"prot_none_per_page\0";
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    let len = PAGES * PAGE;
+    let path = b"/tmp/.bigpn\0";
+    let fd = open(path.as_ptr(), 0x40 | 0x2 | 0x200, 0o600);
+    if fd < 0 { say(b"  open failed\0"); return report(name, false); }
+    let mut ok = true;
+    if syscall2(SYS_FTRUNCATE_NR, fd as usize, len) != 0 { say(b"  ftruncate failed\0"); ok = false; }
+    let mark = [0xA5u8; 8];
+    lseek(fd, (5 * PAGE) as _, 0);
+    if write(fd, mark.as_ptr(), 8) != 8 { ok = false; }
+    let free = free_ram();
+    if free < 256 * MIB { say(b"  skipped: not enough free RAM\0"); close(fd); unlink(path.as_ptr()); return report(name, ok); }
+    let x = ((free - 40 * MIB).min(640 * MIB)) & !(2 * CHUNK - 1);
+    let frag = mmap(core::ptr::null_mut(), x, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if frag as isize == -1 { say(b"  frag map failed\0"); close(fd); unlink(path.as_ptr()); return report(name, false); }
+    let mut o = 0;
+    while o < x { core::ptr::write_volatile(frag.add(o), 1); o += PAGE; }
+    let mut o = 0;
+    while o < x { munmap(frag.add(o) as _, CHUNK); o += 2 * CHUNK; }
+    for step in 0..3 {
+        // 0: plain PROT_NONE then NONE -> READ -> NONE; 1: mremap MAYMOVE; 2: mremap FIXED onto a spare range.
+        let p = mmap(core::ptr::null_mut(), len, 0, MAP_PRIVATE, fd, 0);
+        if p as isize == -1 { say(b"  mmap failed\0"); ok = false; continue; }
+        let r = readable_probe(p, PAGES);
+        if r != 0 { ok = false; say_kb(b"  readable before move step=", step); say_kb(b" n=", r); }
+        if step > 0 {
+            let spare = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            let q = if step == 1 { syscall5(nr::MREMAP, p as usize, len, len + 8 * PAGE, MREMAP_MAYMOVE, 0) as *mut u8 }
+                    else { syscall5(nr::MREMAP, p as usize, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, spare as usize) as *mut u8 };
+            if q as isize == -1 { say(b"  mremap failed\0"); ok = false; munmap(p, len); munmap(spare, len); continue; }
+            if step == 1 { munmap(spare, len); }
+            if q != p {
+                let old = readable_probe(p, PAGES);
+                if old != 0 { ok = false; say_kb(b"  readable at old address step=", step); say_kb(b" n=", old); }
+            }
+            let nw = readable_probe(q, PAGES);
+            if nw != 0 { ok = false; say_kb(b"  readable at new address step=", step); say_kb(b" n=", nw); }
+            munmap(q, len);
+            if q != p {
+                let old = readable_probe(p, PAGES);
+                if old != 0 { ok = false; say_kb(b"  readable after unmap step=", step); say_kb(b" n=", old); }
+            }
+            continue;
+        }
+        if mprotect_raw(p, len, PROT_READ) != 0 { ok = false; say(b"  mprotect READ failed\0"); }
+        else if *p.add(5 * PAGE) != 0xA5 { ok = false; say(b"  data lost across mprotect\0"); }
+        if mprotect_raw(p, len, 0) != 0 { ok = false; }
+        let r = readable_probe(p, PAGES);
+        if r != 0 { ok = false; say_kb(b"  readable after mprotect NONE n=", r); }
+        munmap(p, len);
+    }
+    munmap(frag as _, x);
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, ok)
 }
 
 /// A 64 MiB MAP_PRIVATE map of a tmpfs file must not need one contiguous 64 MiB
