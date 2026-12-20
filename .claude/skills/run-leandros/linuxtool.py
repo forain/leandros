@@ -522,6 +522,7 @@ class Session:
             rc, out, err = self.sh(pre)
             if rc:
                 raise InfraError("staging files in the VM failed: " + err.decode(errors="replace"))
+        tool0 = cmd[0] if isinstance(cmd, (list, tuple)) else ""
         if isinstance(cmd, (list, tuple)):
             cmd = list(cmd)
             if env:
@@ -530,7 +531,7 @@ class Session:
         else:
             script = self._sub(cmd).replace("{LT_DIR}", "/tmp/lt-files")
         rc, out, err = self.sh(script, timeout)
-        tool = cmd[0] if isinstance(cmd, (list, tuple)) else ""
+        tool = tool0
         if rc == 127 and tool and b"not found" in err:
             raise InfraError(f"{tool} is not in the VM image: {err.decode(errors='replace').strip()}")
         klog = ""
