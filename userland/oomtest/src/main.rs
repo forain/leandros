@@ -727,6 +727,7 @@ fn case_tmpfs_floor() -> u32 {
     let pinner = unsafe { fork() };
     if pinner == 0 {
         unsafe { close(fds[0]); }
+        let _ = std::fs::write("/proc/self/oom_score_adj", "-1000"); // never the victim: the writer must not rely on its death
         let keep = base.total / 16;
         let mut step = 0usize;
         while kmem().free > keep + 2 * 256 {
@@ -743,6 +744,7 @@ fn case_tmpfs_floor() -> u32 {
     unsafe { close(fds[1]); }
     let mut b = [0u8; 1];
     unsafe { read(fds[0], b.as_mut_ptr(), 1); }
+    std::thread::sleep(Duration::from_millis(300)); // let lazy reclaim settle before sampling
     let kills0 = kmem().ctr.get("oom_kills").copied().unwrap_or(0);
     let free0 = kmem().free;
     let (st, cnt, er, secs) = supervised(|| {
