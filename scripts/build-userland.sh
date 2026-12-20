@@ -37,7 +37,7 @@ fi
 # ABI): no_std crates linked against static musl (<arch>-unknown-linux-musl)
 # through the clang/lld linker wrapper, the same path as spawnwedge/killmt. Their
 # start-up is musl's crt1 -> `main`; userland/muslrt holds the shared pieces.
-MUSL_LINKED=(polltest fdmaxtest mqtest pipebw conloss ptytest forktest shmtest racetest mmapbench ping waittest sigchldtest jobtest exectest smpwaketest idletest drmsmoke v3dmmutest v3dbocnt gpuqtest evtest2 uinputtest evsplit vttest venustest uptrtest i915test amdfaketest strtest pthreadtest timertest vdsotest sigtest sigtest2 epolltest wakepolltest kvmtest hevcstatelesstest)
+MUSL_LINKED=(polltest fdmaxtest mqtest pipebw conloss ptytest forktest shmtest racetest mmapbench ping waittest sigchldtest jobtest exectest smpwaketest idletest drmsmoke v3dmmutest v3dbocnt gpuqtest evtest2 uinputtest evsplit vttest venustest uptrtest i915test amdfaketest strtest pthreadtest timertest vdsotest sigtest sigtest2 epolltest wakepolltest kvmtest hevcstatelesstest usbfstest)
 
 EXCLUDE_ARGS=()
 for prog in "${MUSL_LINKED[@]}"; do
@@ -203,8 +203,6 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     echo "[userland] Building wdtd + wdttest..."
     "$CCT" -O2 -s -Wall -o "${OUT}/wdtd" userland/wdtd/wdtd.c
     "$CCT" -O2 -s -Wall -o "${OUT}/wdttest" userland/wdttest/wdttest.c
-    echo "[userland] Building usbfstest..."
-    "$CCT" -O2 -s -Wall -o "${OUT}/usbfstest" userland/usbfstest/usbfstest.c
     echo "[userland] Building cdevtest..."
     "$CCT" -O2 -s -Wall -o "${OUT}/cdevtest" userland/cdevtest/cdevtest.c
     echo "[userland] Building uevtest..."

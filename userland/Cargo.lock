@@ -426,6 +426,10 @@ name = "uptrtest"
 version = "0.1.0"
 
 [[package]]
+name = "usbfstest"
+version = "0.1.0"
+
+[[package]]
 name = "utmptools"
 version = "0.1.0"
 dependencies = [
