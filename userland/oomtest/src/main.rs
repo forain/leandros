@@ -972,6 +972,7 @@ fn case_knofail() -> u32 {
     step("empty", "nofail empty 8192 50", 0, Some(0), Some(1), 20);
     // Refill fails: an error, the level stays; refill without the failure restores it.
     step("refill", "nofail refill", 0, None, Some(0), 0);
+    step("refill, fragmented", "nofail refillfrag", 0, None, Some(0), 0);
     // Context that may not sleep: pool only, no wait; with an empty pool null at once.
     step("atomic, pool", "nofail atomic 8192", 0, Some(1), Some(0), 0);
     step("atomic, no pool", "nofail atomic0 8192", ENOMEM, Some(0), Some(0), 0);
@@ -1025,7 +1026,7 @@ fn case_knofail() -> u32 {
     let on = cmd("nofail 1");
     if off != 0 || on != 0 { bad += 1; }
     let bad = bad + extra;
-    if bad == 0 { pass("knofail", "19 probes".to_string()) } else { fail("knofail", format!("{bad} of 19 probes")) }
+    if bad == 0 { pass("knofail", "20 probes".to_string()) } else { fail("knofail", format!("{bad} of 20 probes")) }
 }
 
 fn case_after(base_free: i64) -> u32 {

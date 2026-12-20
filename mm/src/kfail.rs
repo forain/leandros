@@ -24,8 +24,8 @@
 //!
 //! * `nofail used SIZE`: pool of 2 blocks; the allocation is served from it (a class size is looped until the pool gives a page)
 //! * `nofail empty SIZE N`: pool of 0 blocks, the buddy fails N times; the allocation waits and then succeeds
-//! * `nofail refill`: the pool is drained by one block, a refill with the buddy failing must give an error and leave the level, a
-//!   refill without the injection must restore it
+//! * `nofail refill`: the pool is drained by one block, a refill with the buddy failing (every order) must give an error and leave the
+//!   level, a refill without the injection must restore it; `nofail refillfrag`: with no block of order 3 the refill uses single pages
 //! * `nofail atomic SIZE` / `nofail atomic0 SIZE`: the same under a spin lock (may not sleep), pool of 2 blocks / of 0: served from the pool, no wait / null
 //! * `nofail race SIZE N` / `nofail raceat SIZE N`: N rounds of `used` (class size) while other tasks run `nofail hammer SIZE` on the same
 //!   class on other CPUs; every round must take exactly one page from the pool, with no wait (`raceat`: under a spin lock, no null)
@@ -34,7 +34,7 @@
 //! * `nofail 0|1`: scopes ignored / honoured (the negative control)
 //!
 //! Errors: -12 the allocation gave null, -5 a counter or the pool level is not as it must be, -22 malformed.
-//! Inside a scope `nth`, `size` and `order` injections skip the allocations the scope covers (<= 32 KiB).
+//! Inside a scope `nth` and `size` injections skip the heap requests the scope covers (<= 32 KiB, task may sleep).
 //!
 //! Reading prints `left size order lastleft fired_le64 fired_le512 fired_le4096 fired_big fired_order`. Disarmed, the cost
 //! is one relaxed load of `ARMED` in `GlobalAlloc::alloc` and in `buddy::alloc`.
@@ -82,7 +82,6 @@ pub fn fail_order(order: usize) -> bool { ARMED.load(Relaxed) && hit(0, order) }
 pub fn order_injected(order: usize) -> bool {
     ARMED.load(Relaxed) && MODE.load(Relaxed) == 2 && order >= ORDER.load(Relaxed)
         && (ATOMIC.load(Relaxed) || !crate::atomic_pool::in_irq_context()) && tgid() == TGID.load(Relaxed)
-        && !crate::slab::nofail::covers(0, order)
 }
 
 fn note(size: usize, order: usize) {
@@ -103,12 +102,12 @@ fn hit(size: usize, order: usize) -> bool {
     if tgid() != TGID.load(Relaxed) { return false; }
     let m = MODE.load(Relaxed);
     // A request a nofail scope serves cannot fail: injecting there tests something that does not exist.
-    if m <= 2 && ((order == usize::MAX && size <= 32768) || order <= 3) && crate::slab::nofail::covers(size, order) { return false; }
+    if m <= 2 && order == usize::MAX && crate::slab::nofail::covers_heap(size) { return false; }
     let go = match m {
         0 => order == usize::MAX && matches!(LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)), Ok(1)),
         1 => order == usize::MAX && size >= SIZE.load(Relaxed),
         // Exactly the probe's order (>= 1), so a slab refill made by the OOM killer on the way is served.
-        3 => return order == ORDER.load(Relaxed) && LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)).is_ok(),
+        3 => return order != usize::MAX && (order == ORDER.load(Relaxed) || ORDER.load(Relaxed) == usize::MAX) && LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)).is_ok(),
         4 => return order == ORDER.load(Relaxed) && crate::buddy::below_reserve(64),
         _ => order != usize::MAX && order >= ORDER.load(Relaxed),
     };
@@ -199,11 +198,11 @@ fn nofail_probe(tg: u32, what: Option<&[u8]>, size: Option<usize>, n: Option<usi
     let huge = usize::MAX / 2;
     let bad = |c: bool| if c { Err(-5) } else { Ok(()) };
     let stats = || (nofail::TAKEN.load(Relaxed), nofail::WAITS.load(Relaxed));
-    if what == b"refill" {
+    if what == b"refill" || what == b"refillfrag" {
         let pool = Pool::new(2).ok_or(-12)?;
         let layout = core::alloc::Layout::from_size_align(8 * PAGE_SIZE, 8).map_err(|_| -22)?;
         let p = {
-            let _s = nofail::scope(&pool);
+            let _s = nofail::scope(&pool, 0).map_err(|_| -11)?;
             arm_retry(tg, 3, huge);
             let p = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) });
             ARMED.store(false, Relaxed);
@@ -212,7 +211,15 @@ fn nofail_probe(tg: u32, what: Option<&[u8]>, size: Option<usize>, n: Option<usi
         if p.is_null() { return Err(-12); }
         unsafe { alloc::alloc::dealloc(p, layout); }
         let drained = pool.level() == 8;
-        arm_retry(tg, 3, huge);
+        if what == b"refillfrag" {
+            // No block of order 3 in the buddy: the refill makes the pool up from single pages.
+            arm_retry(tg, 3, huge);
+            let r = pool.refill();
+            ARMED.store(false, Relaxed);
+            return bad(!drained || r.is_err() || pool.level() != 16);
+        }
+        // Not a page of any order: an error and the level stays; without the injection the refill restores it.
+        arm_retry(tg, usize::MAX, huge);
         let r1 = pool.refill();
         ARMED.store(false, Relaxed);
         let still = pool.level() == 8;
@@ -221,7 +228,7 @@ fn nofail_probe(tg: u32, what: Option<&[u8]>, size: Option<usize>, n: Option<usi
     }
     if what == b"linger" {
         let pool = Pool::new(1).ok_or(-12)?;
-        let _s = nofail::scope(&pool);
+        let _s = nofail::scope(&pool, 0).map_err(|_| -11)?;
         nofail::pause_ms(size.ok_or(-22)? as u64);
         return Ok(());
     }
@@ -255,7 +262,7 @@ fn nofail_probe(tg: u32, what: Option<&[u8]>, size: Option<usize>, n: Option<usi
         let res;
         let mut ok;
         {
-            let _s = nofail::scope(&pool);
+            let _s = nofail::scope(&pool, 0).map_err(|_| -11)?;
             arm_retry(tg, order, huge);
             ok = rendezvous(&ARR); // both scopes are alive from here
             res = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) });
@@ -278,7 +285,7 @@ fn nofail_probe(tg: u32, what: Option<&[u8]>, size: Option<usize>, n: Option<usi
             let mut chain = 0usize;
             let mut null_seen = false;
             {
-                let _s = nofail::scope(&pool);
+                let _s = nofail::scope(&pool, 0).map_err(|_| -11)?;
                 arm_retry(tg, 0, huge);
                 let _g = if atomic { Some(M2.lock()) } else { None };
                 for _ in 0..(1usize << 16) {
@@ -321,7 +328,7 @@ fn nofail_probe(tg: u32, what: Option<&[u8]>, size: Option<usize>, n: Option<usi
     let mut chain = 0usize;
     let mut res: *mut u8 = core::ptr::null_mut();
     {
-        let _s = nofail::scope(&pool);
+        let _s = nofail::scope(&pool, 0).map_err(|_| -11)?;
         arm_retry(tg, order, left);
         match what {
             b"used" if class => {
