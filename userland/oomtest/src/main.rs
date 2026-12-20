@@ -23,7 +23,8 @@
 //!                under a spin lock, and one with the slow path switched off return null without a kill
 //!   kfail     -- opt-in (boot kmem.failinj=1): kernel-heap allocation failure injection over a syscall corpus (kfail.rs)
 //!   kfrag     -- opt-in (runtests `oomkfrag`): memory fragmented into single pages, then paths that need a large
-//!                kernel block (socket table growth, big /proc files, poll over many fds, exec with big args, tmpfs mmap)
+//!                kernel block (socket table growth, big /proc files, poll over many fds, exec with big args, tmpfs mmap,
+//!                a process with over 4096 descriptors, /proc/self/maps with many mappings, epoll over many fds)
 //!                must answer with data or ENOMEM, never panic
 //!   after     -- init alive, a command still runs, memory came back
 //!
@@ -77,6 +78,8 @@ extern "C" {
     fn setrlimit(res: i32, lim: *const [u64; 2]) -> i32;
     fn epoll_create1(flags: i32) -> i32;
     fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: *mut u8) -> i32;
+    fn epoll_wait(ep: i32, ev: *mut u8, max: i32, timeout: i32) -> i32;
+    fn syscall(n: i64, ...) -> i64;
 }
 
 #[repr(C)]
@@ -876,24 +879,35 @@ fn case_kfrag() -> u32 {
     let (st, nbad, _, secs) = supervised(|| {
         let mut bad = 0usize;
         let mut note = |what: &str, ok: bool, got: String| { if !ok { println!("kfrag: FAIL {what}: {got}"); bad += 1; } };
-        // 1. take (almost) all free memory, then give back every other page: only single pages are free
+        // 1. take (almost) all free memory, then give back every other page: only single pages are free.
+        // Rounds with smaller pieces and a smaller reserve follow until no large block is left (largest free
+        // order 4 or less) or a round gains nothing; the result is printed either way.
         let k = kmem();
-        let mut chunks: Vec<*mut u8> = Vec::new();
-        loop {
-            let k = kmem();
-            if k.ok && k.free <= k.reserve + 4096 { break; }
-            let p = unsafe { mmap(std::ptr::null_mut(), MIB, 3, 0x22, -1, 0) };
-            if p as isize == -1 { break; }
-            let mut o = 0;
-            while o < MIB { unsafe { *p.add(o) = 1; } o += 4096; }
-            chunks.push(p);
+        let mut chunks: Vec<(*mut u8, usize)> = Vec::new();
+        let mut done = 0usize; // chunks already fragmented
+        let mut lo = -1;
+        for (sz, keep) in [(MIB, 4096i64), (64 << 10, 1024), (4096, 256), (4096, 64)] {
+            loop {
+                let k = kmem();
+                if k.ok && k.free <= k.reserve + keep { break; }
+                let p = unsafe { mmap(std::ptr::null_mut(), sz, 3, 0x22, -1, 0) };
+                if p as isize == -1 { break; }
+                let mut o = 0;
+                while o < sz { unsafe { *p.add(o) = 1; } o += 4096; }
+                chunks.push((p, sz));
+            }
+            for &(c, sz) in &chunks[done..] {
+                // every other page of a piece goes back; a single page piece stays as it is
+                let mut o = 4096;
+                while o < sz { unsafe { madvise(c.add(o), 4096, 4); } o += 8192; }
+            }
+            done = chunks.len();
+            lo = largest_free_order();
+            if (0..=4).contains(&lo) { break; }
         }
-        for &c in &chunks {
-            let mut o = 4096;
-            while o < MIB { unsafe { madvise(c.add(o), 4096, 4); } o += 8192; }
-        }
-        let lo = largest_free_order();
-        println!("kfrag: held {} MiB of {} MiB, largest free order {lo}", chunks.len(), k.total * 4 / 1024);
+        println!("kfrag: held {} pieces ({} MiB of {} MiB), largest free order {lo}{}", chunks.len(),
+            chunks.iter().map(|c| c.1).sum::<usize>() >> 20, k.total * 4 / 1024,
+            if (0..=4).contains(&lo) { "" } else { " (fragmentation not reached)" });
         let okerr = |e: i32| e == ENOMEM || e == 105 || e == 24 || e == 23 || e == EAGAIN || e == 7;
         // 2. /proc files whose text can pass 32 KiB
         for f in ["/proc/kmemstat", "/proc/sysstat", "/proc/pollfds"] {
@@ -945,6 +959,69 @@ fn case_kfrag() -> u32 {
                 else { unsafe { munmap(m, 96 * MIB); } }
             }
             unsafe { close(fd); unlink(path.as_ptr()); }
+        }
+        // 7. a process with more than 4096 descriptors: close_range over them, /proc/self/fd, and exit with
+        // the rest still open (the descriptor lists are walked in small steps)
+        {
+            let p = unsafe { fork() };
+            if p == 0 {
+                let mut n = 0;
+                if let Some(&[r, _]) = pipes.first() {
+                    while n < 4400 { if unsafe { fcntl(r, 0, 3) } < 0 { break; } n += 1; }
+                }
+                let listed = std::fs::read_dir("/proc/self/fd").map(|d| d.count()).unwrap_or(0);
+                let r = unsafe { syscall(436, 4000i64, u32::MAX as i64, 0i64) }; // close_range
+                unsafe { _exit(if n >= 4000 && listed > 0 && r == 0 { 0 } else if n < 4000 { 3 } else { 4 }); }
+            }
+            if p < 0 { let e = errno(); note("fork", okerr(e), format!("errno {e}")); }
+            let st = if p > 0 { reap(p) } else { 0 };
+            // a refusal because of memory shows up as the child's own check failing; only a crash is wrong
+            note("many-fd process", st == 0 || st == 3 << 8 || st == 4 << 8, format!("status {st:#x}"));
+        }
+        // 8. /proc/<pid>/maps of a process with many mappings
+        let mut maps = Vec::new();
+        for i in 0..1500 {
+            let m = unsafe { mmap(std::ptr::null_mut(), 4096, 3, 0x22, -1, 0) };
+            if m as isize == -1 { break; }
+            if i % 2 == 0 { unsafe { mprotect(m, 4096, 0); } }
+            maps.push(m);
+        }
+        for _ in 0..10 {
+            if let Err(e) = std::fs::read("/proc/self/maps") { let e = e.raw_os_error().unwrap_or(0); note("read maps", okerr(e), format!("errno {e}")); }
+        }
+        for m in maps { unsafe { munmap(m, 4096); } }
+        // 9. epoll over every pipe made above
+        let ep = unsafe { epoll_create1(0) };
+        if ep >= 0 {
+            for p in &pipes {
+                let mut ev = [0u8; 16];
+                ev[0] = 1;
+                let r = unsafe { epoll_ctl(ep, 1, p[0], ev.as_mut_ptr()) };
+                if r != 0 { let e = errno(); note("epoll_ctl", okerr(e), format!("errno {e}")); break; }
+            }
+            let mut out = [0u8; 16 * 16];
+            for _ in 0..5 {
+                let r = unsafe { epoll_wait(ep, out.as_mut_ptr(), 16, 0) };
+                if r < 0 { let e = errno(); note("epoll_wait", okerr(e) || e == 4, format!("errno {e}")); break; }
+            }
+            unsafe { close(ep); }
+        }
+        // 10. large loopback datagrams and stream writes (loopback frames are up to 64 KiB)
+        {
+            let us = unsafe { socket(2, 2, 0) };
+            let da = SockAddrIn { fam: 2, port: 0x2707, addr: 0x0100007f, zero: [0; 8] };
+            let big = vec![0x5au8; 60000];
+            for _ in 0..30 {
+                let r = unsafe { sendto(us, big.as_ptr(), big.len(), 0, &da as *const SockAddrIn as *const u8, 16) };
+                if r < 0 { let e = errno(); note("udp sendto", okerr(e) || e == 111, format!("errno {e}")); break; }
+            }
+            unsafe { close(us); }
+            if let Some(&c) = socks.get(1) {
+                for _ in 0..8 {
+                    let r = unsafe { write(c, big.as_ptr(), big.len()) };
+                    if r < 0 { let e = errno(); note("tcp write", okerr(e) || e == 32 || e == 107, format!("errno {e}")); break; }
+                }
+            }
         }
         for s in socks { unsafe { close(s); } }
         for p in pipes { unsafe { close(p[0]); close(p[1]); } }
