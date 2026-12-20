@@ -6,7 +6,7 @@
 //! failure of the N-th following mm allocation made while the writer's
 //! address space is the current one; `0` disarms. Reading prints the
 //! allocations left before the failure (0 = disarmed) and then the failures
-//! fired so far per site: pagevec fork written split bounce.
+//! fired so far per site: pagevec fork written split bounce heap (heap = a global-allocator request of 64 KiB or more).
 //! Disarmed, each site costs one relaxed load of `ARMED`.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -16,7 +16,8 @@ pub const FORK: usize = 1;
 pub const WRITTEN: usize = 2;
 pub const SPLIT: usize = 3;
 pub const BOUNCE: usize = 4;
-pub const NSITES: usize = 5;
+pub const HEAP: usize = 5;
+pub const NSITES: usize = 6;
 
 /// `mm.failinj=1` at boot: the control file exists.
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -51,7 +52,7 @@ pub fn arm(root: usize, n: usize) {
     if n != 0 && root != 0 { ARMED.store(true, Relaxed); }
 }
 
-/// `left pagevec fork written split bounce`.
+/// `left pagevec fork written split bounce heap`.
 pub fn status() -> [usize; NSITES + 1] {
     let mut s = [0usize; NSITES + 1];
     s[0] = if ARMED.load(Relaxed) { LEFT.load(Relaxed) } else { 0 };

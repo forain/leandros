@@ -118,15 +118,27 @@ const JMAGIC: &[u8; 8] = b"LEANLOGJ";
 /// context (interrupts, panic): one atomic add and one store.
 /// The newest `max` bytes of the RAM log ring, oldest first: `/proc/klog`
 /// and `/bin/dmesg` on boards with no ESP to flush the ring to (the Pi 5).
-pub fn tail(max: usize) -> alloc::vec::Vec<u8> {
+///
+/// Handed over in small chunks (never one contiguous kernel buffer: a 256 KiB
+/// `Vec` is an order-6 block the buddy allocator cannot always give, and an
+/// infallible failure there is a kernel panic). `f` returns false to stop
+/// (its allocation failed); the result is false when it did.
+pub fn tail_chunks(max: usize, f: &mut dyn FnMut(&[u8]) -> bool) -> bool {
     let head = HEAD.load(Ordering::SeqCst);
     let n = head.min(RING).min(max);
     let base = core::ptr::addr_of!(RING_BUF) as *const u8;
-    let mut v = alloc::vec::Vec::with_capacity(n);
-    // SAFETY: indices are taken modulo RING; concurrent writers may race a
-    // byte or two at the head, which a log reader tolerates.
-    for i in head - n..head { v.push(unsafe { *base.add(i % RING) }); }
-    v
+    let mut buf = [0u8; 2048];
+    let mut pos = head - n;
+    while pos < head {
+        let idx = pos % RING;
+        let c = (head - pos).min(buf.len()).min(RING - idx);
+        // SAFETY: idx + c <= RING; concurrent writers may race a byte or two
+        // at the head, which a log reader tolerates.
+        unsafe { core::ptr::copy_nonoverlapping(base.add(idx), buf.as_mut_ptr(), c); }
+        if !f(&buf[..c]) { return false; }
+        pos += c;
+    }
+    true
 }
 
 #[inline]
