@@ -36,10 +36,10 @@ pub const BLFT_BTREE: u16 = 4;
 pub const BLFT_AGFL: u16 = 6;
 
 const AGF_ROOT: usize = 16;
-const AGF_LEVEL: usize = 28;
+pub(crate) const AGF_LEVEL: usize = 28;
 const AGF_FLFIRST: usize = 40;
 const AGF_FLLAST: usize = 44;
-const AGF_FLCOUNT: usize = 48;
+pub(crate) const AGF_FLCOUNT: usize = 48;
 pub(crate) const AGF_FREEBLKS: usize = 52;
 const AGF_LONGEST: usize = 56;
 const AGF_BTREEBLKS: usize = 60;
@@ -920,7 +920,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         // an exact request is about the preferred AG only: another AG's block at the same agbno
         // is not the continuation the caller asked for
         let only_pref = req.exact && req.near.is_some();
-        for pass in 0..2 {
+        // the last pass lets the AGFL's refill come out of the AG's floor: what the transaction was promised must
+        // be found even when its own changes made the trees grow meanwhile
+        for pass in 0..3 {
             for i in 0..if only_pref { 1 } else { n } {
                 let agno = (pref + i) % n;
                 let had = self.tp.locked_ags().contains(&agno);
@@ -933,7 +935,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
                 }
                 let longest = self.agf_get(agno, AGF_LONGEST)?;
                 // the free-inode btree's reserve is not for files (see `fino_reserve`)
-                let resv = if self.xl.wr_break & WR_BREAK_INOSPACE != 0 { 0 } else { self.fino_reserve(agno)? };
+                let resv = self.alloc_floor(agno)? + if pass < 2 { self.xl.agfl_short(agno)? } else { 0 };
                 let free = self.agf_get(agno, AGF_FREEBLKS)?.saturating_sub(resv);
                 if longest < req.minlen || free < req.minlen {
                     if !had {

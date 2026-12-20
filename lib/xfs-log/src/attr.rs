@@ -498,7 +498,15 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAtt
     let new_blocks: usize = usize::from(p.new_leaf) + p.fresh_remote.iter().map(|&i| rmt_blocks(bs, p.ents[i].value.len())).sum::<usize>();
     let old_blocks: usize = p.freed.iter().map(|f| f.1 as usize).sum::<usize>() + usize::from(p.free_leaf);
     let res = RES_BASE + ((new_blocks + 4) * (bs + 256) + old_blocks * 192) as u32;
-    let mut tp = xl.trans_alloc(res)?;
+    // blocks: what the change takes (a leaf, remote values), or what a removal can need to split
+    let (blocks, kind) = if new_blocks > 0 {
+        (crate::resv::attr_set(xl, new_blocks as u64, 1 + p.fresh_remote.len() as u64)?, Resv::Normal)
+    } else if old_blocks > 0 {
+        (crate::resv::attr_remove(xl, p.freed.len() as u64 + u64::from(p.free_leaf))?, Resv::Free)
+    } else {
+        (0, Resv::Normal)
+    };
+    let mut tp = xl.trans_alloc_blocks(res, blocks, kind)?;
     let mut d = Dfops::new();
     let mut fk = Fork { exts: cur.exts.clone(), ..Default::default() };
     let mut a = Alloc::new(xl, &mut tp);
