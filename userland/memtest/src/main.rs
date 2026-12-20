@@ -4417,6 +4417,7 @@ unsafe fn test_prot_none_per_page() -> bool {
     while o < x { core::ptr::write_volatile(frag.add(o), 1); o += PAGE; }
     let mut o = 0;
     while o < x { munmap(frag.add(o) as _, CHUNK); o += 2 * CHUNK; }
+    let paged0 = prefill_paged();
     for step in 0..3 {
         // 0: plain PROT_NONE then NONE -> READ -> NONE; 1: mremap MAYMOVE; 2: mremap FIXED onto a spare range.
         let p = mmap(core::ptr::null_mut(), len, 0, MAP_PRIVATE, fd, 0);
@@ -4448,6 +4449,11 @@ unsafe fn test_prot_none_per_page() -> bool {
         let r = readable_probe(p, PAGES);
         if r != 0 { ok = false; say_kb(b"  readable after mprotect NONE n=", r); }
         munmap(p, len);
+    }
+    // The per-page copy must have served these maps (3 maps of 48 MiB), or the test says nothing about that path.
+    match (paged0, prefill_paged()) {
+        (Some(x0), Some(x1)) if x1 > x0 => {}
+        _ => { say(b"  prefill_paged missing or did not rise: the per-page path was not taken\0"); ok = false; }
     }
     munmap(frag as _, x);
     close(fd);
