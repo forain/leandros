@@ -55,6 +55,20 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         }
         // `memtest mapbench`: A/B timing of mmap + touch + munmap of a private tmpfs file (1, 16, 64 MiB).
         if *a == b'm' && *a.add(1) == b'a' && *a.add(2) == b'p' && *a.add(3) == b'b' { return map_bench(); }
+        // `memtest bigmap`: only the private tmpfs map tests; in a guest small enough to fragment completely
+        // (runtests suite `bigmap`, 768M) the per-page copy must have been used.
+        if *a == b'b' && *a.add(1) == b'i' && *a.add(2) == b'g' {
+            let before = prefill_paged();
+            let mut f = 0;
+            if !test_private_tmpfs_fragmented() { f += 1; }
+            if !test_private_tmpfs_ops() { f += 1; }
+            let used = match (before, prefill_paged()) { (Some(a), Some(b)) => b - a, _ => 0 };
+            say_kb(b"per-page copies: ", used);
+            write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+            // 1 map of 64 MiB and 2 of 48 MiB.
+            if !report(b"private_tmpfs_per_page_path\0", used >= 3) { f += 1; }
+            return f;
+        }
         // `memtest vmreuse`: only the VA-reuse and page-table-pruning checks.
         if *a == b'v' && *a.add(1) == b'm' && *a.add(2) == b'r' {
             let mut f = 0;
@@ -4232,6 +4246,14 @@ unsafe fn test_mincore_hole_huge_munmap() -> bool {
     say_kb(b" bad=", bad);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     report(name, bad == 0 && lost < 2 * MIB)
+}
+
+/// `prefill_paged` of /proc/kmemstat: private file copies made of single frames (None: the kernel does not count them).
+unsafe fn prefill_paged() -> Option<usize> {
+    static mut BUF: [u8; 32768] = [0; 32768];
+    let buf = &mut *core::ptr::addr_of_mut!(BUF);
+    let n = slurp(b"/proc/kmemstat\0", buf);
+    buf[..n].split(|&b| b == b'\n').find_map(|l| l.strip_prefix(b"prefill_paged ").and_then(parse_num))
 }
 
 /// `memtest mapbench`: median microseconds (101, 41 and 21 rounds) for mmap, touching every page (read, then one store each) and munmap of a

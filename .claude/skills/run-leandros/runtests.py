@@ -539,6 +539,7 @@ SUITES = {
     "priv": ["/bin/privtest"],
     "memtest5": ["/bin/memtest"] * 5,
     "memtest25": ["/bin/memtest"] * 25,
+    "bigmap": ["/bin/memtest bigmap"] * 3,  # private tmpfs maps on fully fragmented memory, per-page copy path required (768M guest, set below)
     "timertest5": ["/bin/timertest"] * 5,
     "schedstress3": ["/bin/schedstress short"] * 3,
     "devmem": ["/bin/devmemtest"],
@@ -2035,6 +2036,8 @@ def main(argv):
         os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
     if "taskmax" in suites:
         os.environ.setdefault("LEANDROS_QEMU_MEM", "16G")  # 5000 threads + 3000 processes at once (a forked process costs ~2.5 MiB here; 8G ran out)
+    if "bigmap" in suites:
+        os.environ.setdefault("LEANDROS_QEMU_MEM", "768M")  # small enough for the test to fragment all of it
     if {"oomtest", "oomkheap", "oomkslow"} & set(suites):
         os.environ.setdefault("LEANDROS_QEMU_MEM", "1G")  # small on purpose: the test exhausts it
     if "nitrox86" in suites or "nitrolevel" in suites:
