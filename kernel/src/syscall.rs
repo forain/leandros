@@ -3024,6 +3024,16 @@ const MAP_MAX_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 const ANON_MAP_MAX_BYTES: usize = 64 * 1024 * 1024 * 1024;
 const FILE_LAZY_MAP_MAX_BYTES: usize = 64 * 1024 * 1024 * 1024;
 
+/// A fresh mapping made with no access rights (PROT_NONE) is recorded as
+/// such and holds no accessible page-table entry. Called under the same
+/// address-space hold that created the mapping: `mprotect` to NONE drops
+/// every installed PTE and flushes the range, and lazy mappings (no PTE yet)
+/// only need their protection recorded so the fault path refuses them.
+fn mmap_none_fixup(as_: &mut mm::vmm::AddressSpace, at: usize, len: usize, prot: usize, ok: bool) -> bool {
+    if !ok || prot & 7 != 0 { return ok; }
+    as_.mprotect(at, len, 0)
+}
+
 /// Translate Linux `mmap(2)` `prot` bits to kernel `PageFlags`.
 pub(crate) fn prot_to_page_flags(prot: usize) -> PageFlags {
     const PROT_WRITE: usize = 2;
@@ -3481,6 +3491,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                     as_.map_shared_frames(at, frames, dev_flags)
                 }
             };
+            let ok = mmap_none_fixup(as_, at, len, prot, ok);
             Some((ok, at))
         });
         if let Some(f) = &pinned { if !pins_consumed { release_pins(f); } }
@@ -3543,7 +3554,8 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                         } else {
                             match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
                         };
-                        Some((as_.map_shared_vmo_lazy(at, len, page_flags, vmo_id, off as u64), at))
+                        let ok = as_.map_shared_vmo_lazy(at, len, page_flags, vmo_id, off as u64);
+                        Some((mmap_none_fixup(as_, at, len, prot, ok), at))
                     });
                     return match placed {
                         Some(Some((true, at))) => at as isize,
@@ -3581,6 +3593,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                         };
                         // Named by its object: truncation, mremap growth and
                         // /proc/<pid>/maps find it through this.
+                        let ok = mmap_none_fixup(as_, at, len, prot, ok);
                         if ok { as_.set_vmo(at, vmo_id, off as u64); }
                         Some((ok, at))
                     });
@@ -3726,7 +3739,8 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                     } else {
                         match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
                     };
-                    Some((map(as_, at), at))
+                    let ok = map(as_, at);
+                    Some((mmap_none_fixup(as_, at, len, prot, ok), at))
                 });
                 tr.map_ns = monotonic_ns().wrapping_sub(tm);
                 if matches!(mapped, Some(Some((true, _)))) { file_name_from_fd(cap, pid, fd); }
@@ -3881,7 +3895,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         } else {
             mmap_place(as_, virt, len, place)?
         };
-        if !as_.map_prefilled(at, len, page_flags, phys) { return None; }
+        if !as_.map_prefilled_prot(at, len, page_flags, phys, prot as u32) { return None; }
         as_.set_prot(at, prot as u32);
         as_.mark_file_copy(at);
         Some(at)
