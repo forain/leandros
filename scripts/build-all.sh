@@ -1297,8 +1297,7 @@ stage_dbus_session() {
     par_run port_cosmic_apps _port_step cosmic-apps "$arch" "no Files/Edit/Screenshot apps"
     par_run port_installer _port_step leandros-installer "$arch" "no installer GUI"
     par_run port_applets_panel _port_step cosmic-applets-panel "$arch" "no Time/Battery/Notifications/... applets"
-    # the kernel does not read any port output (create_initrd, later, does): build it alongside
-    par_run kernel build_kernel "$arch"
+    # (the kernel build runs since the start of this architecture's build, see the loop below)
     par_wait || exit 1
 }
 _port_step() { # <port> <arch> <what is lost on failure>
@@ -1328,6 +1327,12 @@ done
 
 # --- per-phase timing; BUILD_JOBS>1 runs the independent per-arch builds concurrently (see par_run) ---
 BUILD_T0=$SECONDS
+# Independent steps (the kernel, the ports of stage_dbus_session) run side by side: 2 jobs by default on a machine
+# with at least 4 CPUs; BUILD_JOBS=1 restores the one-after-another order.
+if [[ -z "${BUILD_JOBS:-}" ]]; then
+    BUILD_JOBS=1
+    [[ "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)" -ge 4 ]] && BUILD_JOBS=2
+fi
 phase() { # <name> <cmd...>: run it, print its wall time (the status is the command's)
     local n=$1 t=$SECONDS; shift
     PHASE_CUR=$n
@@ -1388,6 +1393,9 @@ for arch in "${ARCHS[@]}"; do
   if [[ "${KMOD_ONLY:-}" == "1" ]]; then
     phase build_kernel build_kernel "$arch"  # no `|| ...`: that context turns errexit off inside build_kernel (a failed cargo build then shipped the stale kernel with rc 0)
   else
+    # The kernel reads no userland or port output (create_initrd, later, does): it builds in the background from
+    # the start, and par_wait (end of stage_dbus_session) collects it. It is the longest single step.
+    par_run kernel build_kernel "$arch"
     phase build_userland build_userland "$arch"
     phase build_doom build_doom "$arch"
     phase build_floattest build_floattest "$arch"
