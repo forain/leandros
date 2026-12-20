@@ -143,12 +143,10 @@ export COSMIC_BACKEND COSMIC_RENDER_DEVICE
 COSMIC_DISABLE_XWAYLAND=1
 export COSMIC_DISABLE_XWAYLAND
 
-# Alpine's glib-networking is in the image and its GNOME proxy resolver aborts any GIO user (xdg-desktop-portal: "GLib-GIO-ERROR
-# Settings schema 'org.gnome.system.proxy' is not installed") because the generated tar's gschemas.compiled predates the
-# gsettings-desktop-schemas the set pulls in (ports/alpine generated tar needs a regeneration). No GNOME proxy settings
-# exist here, so name the dummy resolver until the schemas are compiled in.
-GIO_USE_PROXY_RESOLVER=dummy
-export GIO_USE_PROXY_RESOLVER
+LEANDROS_INPUT_TRACE=1
+export LEANDROS_INPUT_TRACE
+LEANDROS_INPUT_TRACE_DIR=/tmp
+export LEANDROS_INPUT_TRACE_DIR
 
 COSMIC_DISABLE_SYNCOBJ=1
 # Clients (greeter, applets, launcher, settings, ...) draw their widgets with
