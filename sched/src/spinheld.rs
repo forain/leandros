@@ -30,6 +30,13 @@ static SWITCH_VIOLATIONS: AtomicU32 = AtomicU32::new(0);
 #[inline(always)]
 fn cpu() -> usize { (unsafe { crate::cpu_id() }).min(MAX_CPUS - 1) }
 
+/// Count an acquire without an exclusive pair (aarch64 kernels are built without LSE: `fetch_add` is an
+/// LL/SC loop). A plain load and store is enough: only this CPU writes the cell, the kernel runs with IRQs
+/// masked outside `irq_window`, and an interrupt handler leaves the count as it found it.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn add(c: &AtomicU32, n: u32) { c.store(c.load(Ordering::Relaxed).wrapping_add(n), Ordering::Relaxed); }
+
 /// The accounting step of the hook, callable from outside (kmod `kapi_spin_held`).
 pub fn account(acquired: bool) {
     let c = &HELD[cpu()];
@@ -39,18 +46,42 @@ pub fn account(acquired: bool) {
         #[cfg(target_arch = "x86_64")]
         unsafe { core::arch::asm!("add dword ptr [{p}], 1", p = in(reg) c.0.as_ptr(), options(nostack)); }
         #[cfg(not(target_arch = "x86_64"))]
-        c.fetch_add(1, Ordering::Relaxed);
+        add(c, 1);
     } else {
         // A guard taken before the hook was installed drops after it: the
         // count must saturate at zero rather than wrap.
         let v = c.load(Ordering::Relaxed);
-        if v != 0 { c.store(v - 1, Ordering::Relaxed); }
+        if v & MUTEX != 0 { c.store(v - 1, Ordering::Relaxed); }
     }
 }
+
+/// `HELD` packs two counts so that `yield_now` carries both with one load: held `spin::Mutex`es in the low
+/// half, `spin::RwLock` guards and running `spin::Once` initialisers in the high half. The second one only
+/// answers the allocator slow path ([`rw_held`]): some holders legitimately sleep (memfs `io`, a served
+/// mount's direct calls), so it must not make `might_sleep` complain.
+const MUTEX: u32 = 0xffff;
+const RW_ONE: u32 = 0x1_0000;
+fn account_rw(acquired: bool) {
+    let c = &HELD[cpu()];
+    if acquired {
+        #[cfg(target_arch = "x86_64")]
+        unsafe { core::arch::asm!("add dword ptr [{p}], 0x10000", p = in(reg) c.0.as_ptr(), options(nostack)); }
+        #[cfg(not(target_arch = "x86_64"))]
+        add(c, RW_ONE);
+    } else {
+        let v = c.load(Ordering::Relaxed);
+        if v >= RW_ONE { c.store(v - RW_ONE, Ordering::Relaxed); }
+    }
+}
+
+/// `spin::RwLock` guards and `spin::Once` initialisers open on this CPU (locks of built-in code only: a
+/// loadable module has its own copy of the hook, which is not set).
+pub fn rw_held() -> u32 { HELD[cpu()].load(Ordering::Relaxed) >> 16 }
 
 /// Install the hook. Called once, early in boot (before any task runs).
 pub fn init() {
     spin::held::set_hook(account);
+    spin::held::set_rw_hook(account_rw);
     // x86_64: a spinner with IRQs masked cannot take the shootdown IPI; ack from the relax loop.
     #[cfg(target_arch = "x86_64")]
     spin::held::set_relax_hook(mm::paging::tlb_ack_relax);
@@ -69,13 +100,13 @@ pub fn init() {
 
 /// Plain `spin::Mutex`es held on this CPU right now.
 #[inline]
-pub fn held() -> u32 { HELD[cpu()].load(Ordering::Relaxed) }
+pub fn held() -> u32 { HELD[cpu()].load(Ordering::Relaxed) & MUTEX }
 
 /// Sum of the per-CPU counts (`/proc/lockstat` `spin_held` line). Holds are
 /// short, so a quiet system reads near zero; a count that only grows is a
 /// leaked acquire (an unbalanced forget/force_unlock), which leaves its CPU
 /// looking atomic to `might_sleep` for good.
-pub fn held_total() -> u32 { HELD.iter().map(|c| c.load(Ordering::Relaxed)).sum() }
+pub fn held_total() -> u32 { HELD.iter().map(|c| c.load(Ordering::Relaxed) & MUTEX).sum() }
 
 /// Voluntary switches made with a `spin::Mutex` held, since boot.
 pub fn switch_violations() -> u32 { SWITCH_VIOLATIONS.load(Ordering::Relaxed) }
@@ -90,7 +121,7 @@ pub(crate) fn switch_out(reason: &str) -> u32 {
     let c = &HELD[cpu()];
     if c.load(Ordering::Relaxed) == 0 { return 0; }
     let n = c.swap(0, Ordering::Relaxed);
-    if n == 0 { return 0; }
+    if n & MUTEX == 0 { return n; }
     SWITCH_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
     let key = reason.as_ptr() as usize;
     for s in REPORTED.iter() {
@@ -98,7 +129,7 @@ pub(crate) fn switch_out(reason: &str) -> u32 {
         if v == key { return n; }
         if v == 0 && s.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
             crate::irqctx::raw_log("[KSYNC] task switched out holding ");
-            crate::irqctx::raw_dec(n as u64);
+            crate::irqctx::raw_dec((n & MUTEX) as u64);
             crate::irqctx::raw_log(" spin::Mutex (yield reason: ");
             crate::irqctx::raw_log(reason);
             crate::irqctx::raw_log(", pid ");

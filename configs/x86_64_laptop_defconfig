@@ -1,3 +1,5 @@
 # x86_64 laptop (INTEL=1)
 # All applicable drivers are y (symbol defaults). NVIDIA stays n (build-all --nvidia).
+# usbfs (/dev/bus/usb) for libusb/fprintd (Validity 138a:00ab reader).
 CONFIG_BOARD_QEMU=y
+CONFIG_USB_DEVIO=y

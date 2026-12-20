@@ -30,3 +30,9 @@ a successful `try_lock` (`LD_TRY`), the guard drop and `force_unlock`
 (`LD_EXIT`). `lock`/`try_lock` (and `Mutex::lock`/`try_lock`) are
 `#[track_caller]`. One relaxed load when unset; the kernel installs it only
 with `lockdep=1|strict` (sched/src/lockdep.rs).
+
+Lane kallocpol (2026-12-20): `held::set_rw_hook`, called when an `RwLock` guard
+is made or dropped and around a `Once` initialiser. `sched::spinheld` counts
+them apart from the mutexes; only the allocator slow path reads that count (it
+must not wait for memory while other CPUs spin on such a lock). One relaxed
+load when unset.

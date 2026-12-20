@@ -12,6 +12,8 @@ sys.path.insert(0, HERE)
 tmp = tempfile.mkdtemp(prefix="failevidtest-")
 os.environ["LEANDROS_RUN_ID"] = f"fevt{os.getpid()}"
 os.environ["FFSESSION_OUT"] = tmp
+os.environ["RUNTESTS_RETRY_FAILED"] = "1"  # explicit: a failing command is retried once, final attempt leaves ONE dir
+os.environ["RUNTESTS_FLAKE_LEDGER"] = os.path.join(tmp, "flake.tsv")
 import driver, runtests
 
 fails = 0
@@ -43,11 +45,14 @@ def run_main(arch, cmds, serial):
     argv = [arch, f"fe-{arch}"]
     for c in cmds:
         argv += ["--suite", c] if False else [c]
+    img0 = os.environ.get("LEANDROS_DISK_IMAGE")  # main() points it at a per-run copy that the next run's out-dir clean deletes
     with contextlib.redirect_stdout(buf):
         try:
             rc = runtests.main(argv)
         except SystemExit as e:
             rc = e.code
+    if img0 is None: os.environ.pop("LEANDROS_DISK_IMAGE", None)
+    else: os.environ["LEANDROS_DISK_IMAGE"] = img0
     return rc, buf.getvalue()
 
 for arch in ("x86_64", "aarch64"):
@@ -70,7 +75,34 @@ for arch in ("x86_64", "aarch64"):
         check(f"{arch}_output_full", "wait4_scan_children_only" in open(os.path.join(bad, "output.txt")).read())
         check(f"{arch}_serial_has_guest_output", "guest wrote output for badcmd" in open(os.path.join(bad, "serial-full.log")).read())
     hang = os.path.join(fdir, ents[1]) if len(ents) > 1 else "/nonexistent"
+    if ents:
+        check(f"{arch}_attempts_tail", "attempt 1" in open(os.path.join(fdir, ents[0], "attempts-tail.txt")).read())
     check(f"{arch}_hang_has_monitor_or_skipped", os.path.isfile(os.path.join(hang, "summary.json")))
+
+# fail-then-pass: no fail/ dir, one ledger line; RETRY=0: a failure still leaves one dir
+for arch in ("x86_64",):
+    runtests._ev.update(used=0, n=0)
+    os.environ["RUNTESTS_FORCE_FAIL_ONCE"] = "^flakycmd$"
+    rc, out = run_main(arch, ["flakycmd"], {})
+    del os.environ["RUNTESTS_FORCE_FAIL_ONCE"]
+    fdir = os.path.join(tmp, f"tests-fe-{arch}", "fail")
+    check("flake_pass_rc0", rc == 0)
+    check("flake_no_fail_dir", not (os.path.isdir(fdir) and os.listdir(fdir)) and "evidence: " not in out)
+    check("flake_marked", "flake=1/2" in out)
+    # the merge queue reads every "=== <suite>: " line as a result: a retry note must not look like one
+    check("flake_one_result_line", sum(l.startswith("=== flakycmd") for l in out.splitlines()) == 1 and "--- retry flakycmd: attempt 1/2" in out)
+    led = open(os.environ["RUNTESTS_FLAKE_LEDGER"]).read() if os.path.exists(os.environ["RUNTESTS_FLAKE_LEDGER"]) else ""
+    check("flake_ledger_line", led.count("flakycmd") == 1)
+    runtests._ev.update(used=0, n=0)
+    rc, out = run_main(arch, ["badcmd"], {"badcmd": {"rc": 1, "status": "ok", "secs": 1.0, "output": "fails=1 x\n"}})
+    ents = os.listdir(fdir) if os.path.isdir(fdir) else []
+    check("failfail_one_dir", rc != 0 and len(ents) == 1 and out.count("    evidence: ") == 1)
+    os.environ["RUNTESTS_RETRY_FAILED"] = "0"
+    runtests._ev.update(used=0, n=0)
+    rc, out = run_main(arch, ["badcmd"], {"badcmd": {"rc": 1, "status": "ok", "secs": 1.0, "output": "fails=1 x\n"}})
+    ents = os.listdir(fdir) if os.path.isdir(fdir) else []
+    check("noretry_one_dir_no_retry_line", len(ents) == 1 and "retrying" not in out)
+    os.environ["RUNTESTS_RETRY_FAILED"] = "1"
 
 # cap + failure tolerance: evidence never raises
 runtests._ev.update(used=0, n=0)

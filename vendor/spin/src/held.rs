@@ -32,6 +32,22 @@ pub(crate) fn acquired() { call(true) }
 #[inline(always)]
 pub(crate) fn released() { call(false) }
 
+static RW_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// `hook(true)` on every `RwLock` guard made and `Once` initialiser entered, `hook(false)` when it ends.
+pub fn set_rw_hook(hook: fn(bool)) {
+    RW_HOOK.store(hook as usize, Ordering::Release);
+}
+
+#[inline(always)]
+pub(crate) fn rw(acquired: bool) {
+    let h = RW_HOOK.load(Ordering::Relaxed);
+    if h != 0 {
+        let f: fn(bool) = unsafe { core::mem::transmute(h) };
+        f(acquired);
+    }
+}
+
 static PARK: AtomicUsize = AtomicUsize::new(0);
 
 /// Install the kexec park hook (called from `RelaxStrategy::relax`).

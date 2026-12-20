@@ -1720,9 +1720,15 @@ struct MountState {
     valid_blocks: u64,
     /// Blocks reserved by fallocate (`NEW_ADDR` slots): counted against free space like Linux's
     /// `total_valid_block_count`, but they own no device block, so the SIT does not hold them.
-    /// Written to the checkpoint as `valid_blocks + reserved_blocks`; recounted at mount when
-    /// that disagrees with the SIT or a roll-forward ran.
+    /// Written to the checkpoint as `valid_blocks + reserved_blocks`, seeded from it at mount and
+    /// kept incrementally; walked from the NAT only when the seed cannot be trusted (`resv_bad`).
     reserved_blocks: u64,
+    /// More reservations were released than `reserved_blocks` held: the count (so its seed, the
+    /// checkpoint's) was too low. The mount and the remount rw walk the NAT then.
+    resv_bad: bool,
+    /// Mount-time roll-forward: restoring a fsynced file's name may take a block although the
+    /// resurrected reservations fill the volume (the checkpoint's files plus the replayed ones).
+    resv_replay: bool,
     /// The part of `valid_blocks` in segments whose SIT type is a node type
     /// (Linux's valid_node_count must equal it, lane f2fscrc).
     valid_nodes: u64,
@@ -3887,7 +3893,7 @@ fn sit_mark_block_free(ms: &mut MountState, seg: u32, blk_in_seg: u32) {
 fn free_block(ms: &mut MountState, phys: u32) -> bool {
     if phys == NEW_ADDR {
         // A reservation owns no device block; it is refunded against i_blocks like a real one.
-        ms.reserved_blocks = ms.reserved_blocks.saturating_sub(1);
+        if !ms.cache.poisoned() { resv_release(ms, 1); }
         return true;
     }
     if let Some((seg, blk)) = blkaddr_to_seg(ms, phys) {
@@ -4711,7 +4717,7 @@ fn prot_committed(ms: &mut MountState, ok: bool) {
 /// SIT entry type (top 6 bits of vblocks) is a node log (Linux IS_NODESEG)?
 fn sit_is_node(v: u16) -> bool { (3..=5).contains(&(v >> 10)) }
 
-fn sit_repair(ms: &mut MountState) -> u64 {
+fn sit_repair(ms: &mut MountState) -> (u64, bool) {
     let mut valid = 0u64;
     let mut nodes = 0u64;
     let mut fixed = 0u32;
@@ -4738,7 +4744,7 @@ fn sit_repair(ms: &mut MountState) -> u64 {
         dbg_str(" segment valid counts did not match their valid maps; repaired from the maps\n");
     }
     ms.valid_nodes = nodes;
-    valid
+    (valid, fixed > 0)
 }
 
 // ── Checkpoint flush ──────────────────────────────────────────────────────────
@@ -5282,7 +5288,9 @@ fn checkpoint_mutex_held(port: u32, need: Option<u64>, why: CpWhy, out: &mut CpO
     let (mut job, seq) = {
         let mut mounts = lock_mounts();
         let ms = match mounts.iter_mut().flatten().find(|m| m.port == port) { Some(m) => m, None => return Ok(()) };
-        if ms.read_only { return Ok(()); }
+        // A mount that went read-only after a failed write (io_err) still owes
+        // the caller EIO: its dirty data never reached the medium.
+        if ms.read_only { return if io_err(ms.dev) { Err(()) } else { Ok(()) }; }
         if io_err(ms.dev) { return Err(()); }
         let seq = cp_seq_begin(port);
         if ms.dirty_writes == 0 && cp_pos(ms) == ms.last_cp_pos && ms.cache.ndirty == 0 {
@@ -5296,7 +5304,10 @@ fn checkpoint_mutex_held(port: u32, need: Option<u64>, why: CpWhy, out: &mut CpO
             Err(()) => {
                 dbg_str("[F2FS] checkpoint: out of memory or journal space for the snapshot; writing back under the lock\n");
                 let ok = flush_checkpoint(ms);
-                cp_seq_done(port, seq);
+                // Only a checkpoint that reached the medium may satisfy the
+                // fsyncs sharing or following it (they return before any
+                // error check at the top).
+                if ok { cp_seq_done(port, seq); }
                 return if ok { Ok(()) } else { Err(()) };
             }
         };
@@ -6151,6 +6162,12 @@ fn user_block_cap(ms: &MountState) -> u64 {
         * ms.sb.blocks_per_seg as u64
 }
 
+/// Release `n` reservations. Releasing more than are counted proves the count wrong (`resv_bad`).
+fn resv_release(ms: &mut MountState, n: u64) {
+    if n > ms.reserved_blocks { ms.resv_bad = true; }
+    ms.reserved_blocks = ms.reserved_blocks.saturating_sub(n);
+}
+
 /// One more block (written or reserved) fits: real plus reserved blocks stay under the cap.
 fn space_for_block(ms: &MountState) -> bool {
     ms.valid_blocks + ms.reserved_blocks < user_block_cap(ms)
@@ -6175,10 +6192,10 @@ fn slot_fill(ms: &mut MountState, nid: u32, ofs: usize, raw: u32, reserve: bool)
     }
     if raw == NEW_ADDR {
         let p = alloc_data_owned(ms, nid, ofs)?;
-        ms.reserved_blocks = ms.reserved_blocks.saturating_sub(1);
+        if !ms.cache.poisoned() { resv_release(ms, 1); }
         return Some((p, false));
     }
-    if ms.reserved_blocks != 0 && !space_for_block(ms) { return None; }
+    if ms.reserved_blocks != 0 && !ms.resv_replay && !space_for_block(ms) { return None; }
     let p = alloc_data_owned(ms, nid, ofs)?;
     Some((p, true))
 }
@@ -8510,7 +8527,9 @@ fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_onl
 fn shared_outcome(mounts: &MountsGuard, dev_idx: usize, read_only: bool, share: Option<(&[u8], bool)>) -> Option<MountRes> {
     let ms = mounts.iter().flatten().find(|m| m.dev == dev_idx)?;
     // Its last mount is being torn down (`unmount_ex` left the lock to unregister): no new mount may join it.
-    if ms.unmounting { return Some(MountRes::Busy); }
+    // A lazily detached instance (re-keyed under /.leandros-detached/) is fenced the same way: checked here, under the
+    // lock, because `dev_detached` at the syscall level races `detach_rekey`.
+    if ms.unmounting || ms.mount_prefix.contains("/.leandros-detached/") { return Some(MountRes::Busy); }
     let Some((mp, nosuid)) = share else {
         dbg_str("[F2FS] device already mounted; not mounting a second instance\n");
         return Some(MountRes::Failed(-16));
@@ -8803,6 +8822,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).last_cp_pos).write([u32::MAX; 6]);
         core::ptr::addr_of_mut!((*p).valid_blocks).write(0);
         core::ptr::addr_of_mut!((*p).reserved_blocks).write(0);
+        core::ptr::addr_of_mut!((*p).resv_bad).write(false);
+        core::ptr::addr_of_mut!((*p).resv_replay).write(false);
         core::ptr::addr_of_mut!((*p).valid_nodes).write(0);
         core::ptr::addr_of_mut!((*p).cred).write(xattr::Cred::ROOT);
         core::ptr::addr_of_mut!((*p).walk_err).write(0);
@@ -8851,7 +8872,15 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             dbg_dec(rewritten);
             dbg_str(" block(s) were not home yet; replayed\n");
         }
-        ms.valid_blocks = sit_repair(ms);
+        let (sit_sum, sit_fixed) = sit_repair(ms);
+        ms.valid_blocks = sit_sum;
+        // Reservations (`NEW_ADDR` slots) are in no SIT: the checkpoint's block count over the SIT
+        // is exactly the checkpoint's reservations. Roll-forward and the orphan reap then adjust it
+        // per inode (`durable::recover*`, `free_block`), as Linux does, instead of a NAT walk.
+        let cp_reserved_ok = ms.cp.valid_blocks >= sit_sum
+            && ms.cp.valid_blocks <= ms.sb.seg_cnt_main as u64 * ms.sb.blocks_per_seg as u64;
+        ms.resv_replay = true;
+        ms.reserved_blocks = if cp_reserved_ok { ms.cp.valid_blocks - sit_sum } else { 0 };
         let mut recovered = durable::recover(ms, rf_start, cp_tail);
         if !lx_chain.is_empty() && !ms.read_only { recovered += durable::recover_linux(ms, &lx_chain); }
         // lx: valid_inode_count drifts across a crash (roll-forward recreates
@@ -8875,24 +8904,25 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             dbg_dec(reaped);
             dbg_str("\n");
         }
-        // Fallocate reservations (`NEW_ADDR` slots) are in no SIT: the checkpoint's block count
-        // carries them. A disagreement or a roll-forward means the count is stale: recount.
-        // Read-only mounts need it too (a later remount rw would checkpoint the count). Without
-        // a roll-forward or a reaped orphan the checkpoint's surplus over the SIT is exactly the
-        // reservations; otherwise walk the NAT.
-        if recovered > 0 || reaped > 0 || ms.sb.native {
+        // Fallocate reservations (`NEW_ADDR` slots) are in no SIT; `reserved_blocks` was seeded
+        // from the checkpoint's surplus over the SIT and kept exact through roll-forward and the
+        // orphan reap. Only a volume that cannot be trusted that way is walked: a Linux-made one
+        // (TODO.md), a SIT that needed repair, a checkpoint count below the SIT sum or above the
+        // main area, or a count that went below zero (a checkpoint of a kernel that did not count
+        // reservations).
+        ms.resv_replay = false;
+        if ms.sb.native || sit_fixed || !cp_reserved_ok || ms.resv_bad {
+            dbg_str("[F2FS] reservations recounted from the NAT\n");
             ms.reserved_blocks = count_reserved_blocks(ms);
-        } else {
-            ms.reserved_blocks = ms.cp.valid_blocks.saturating_sub(ms.valid_blocks);
-            // Debug cross-check (f2fs.reservecheck=1): the fast count must equal the NAT walk.
-            if drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
-                let walked = count_reserved_blocks(ms);
-                dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
-                dbg_dec(ms.reserved_blocks as usize);
-                dbg_str(" ");
-                dbg_dec(walked as usize);
-                dbg_str("\n");
-            }
+            ms.resv_bad = false;
+        } else if drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
+            // Debug cross-check (f2fs.reservecheck=1): the incremental count must equal the NAT walk.
+            let walked = count_reserved_blocks(ms);
+            dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
+            dbg_dec(ms.reserved_blocks as usize);
+            dbg_str(" ");
+            dbg_dec(walked as usize);
+            dbg_str("\n");
         }
         // lxchain (H1/B): on a Linux-format volume, or after a CP that carries the
         // chain flag, commit a non-umount CP before accepting writes, so a
@@ -9088,6 +9118,27 @@ pub fn port_of_prefix(prefix: &str) -> Option<u32> {
 /// Is the volume mounted at `prefix` also shown at another mount point (`mount_shared`)?
 pub fn has_other_mounts(prefix: &str) -> bool { !vfs_server::alias::f2fs_mounts_of(prefix.as_bytes()).is_empty() }
 
+/// True when a lazily unmounted (detached) volume still holds block device `dev_idx`: a second mount of it would run two
+/// independent instances over one device, so the mount is refused (EBUSY).
+pub fn dev_detached(dev_idx: usize) -> bool {
+    lock_mounts().iter().any(|s| s.as_ref().map_or(false, |m| m.dev == dev_idx && m.mount_prefix.contains("/.leandros-detached/")))
+}
+
+/// MNT_DETACH: re-key the mount at `prefix` to a private hidden key (it stays mounted, fenced and fully live) so the
+/// path is free for a new mount. Returns the key, which `unmount` takes at the final teardown.
+pub fn detach_rekey(prefix: &str) -> Option<&'static str> {
+    let mut g = lock_mounts();
+    let ms = g.iter_mut().flatten().find(|m| m.mount_prefix == prefix)?;
+    // Under the lock: an alias that joined since the caller's unlocked `has_other_mounts` check keeps the volume
+    // attached to its mount point (the caller leaves the shared instance instead).
+    if ms.unmounting || !vfs_server::alias::f2fs_mounts_of(prefix.as_bytes()).is_empty() { return None; }
+    // Keep the "/mnt/" family (it selects the test nid cap) when re-keying.
+    let key = alloc::format!("{}/.leandros-detached/p{}", if prefix.starts_with("/mnt/") { "/mnt" } else { "" }, ms.port);
+    let key: &'static str = alloc::boxed::Box::leak(key.into_boxed_str());
+    ms.mount_prefix = key;
+    Some(key)
+}
+
 /// Write back every dirty page (mapped ones too) of the volume on `port`, before `unmount` takes the mount lock.
 pub fn flush_all(port: u32) { fsimpl::flush_all(port); }
 
@@ -9253,7 +9304,21 @@ pub fn remount_by_port(port: u32, ro: bool) -> bool {
                         dbg_dec(reaped);
                         dbg_str("\n");
                     }
-                    if reaped > 0 { ms.reserved_blocks = count_reserved_blocks(ms); }
+                    // The count is maintained across the read-only mount (seeded and adjusted
+                    // exactly as at a read-write mount) and `free_block` refunds the reaped
+                    // reservations: no NAT walk unless that count underflowed, only the f2fs.reservecheck=1 cross-check.
+                    if reaped > 0 && ms.resv_bad {
+                        dbg_str("[F2FS] reservations recounted from the NAT\n");
+                        ms.reserved_blocks = count_reserved_blocks(ms);
+                        ms.resv_bad = false;
+                    } else if reaped > 0 && drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
+                        let walked = count_reserved_blocks(ms);
+                        dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
+                        dbg_dec(ms.reserved_blocks as usize);
+                        dbg_str(" ");
+                        dbg_dec(walked as usize);
+                        dbg_str("\n");
+                    }
                     if !list.is_empty() { write_checkpoint(ms, false); }
                 }
                 found = true;

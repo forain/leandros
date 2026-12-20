@@ -318,7 +318,7 @@ pub fn attr_remove<D: LogDev>(xl: &mut XLog<D>, ino: u64, flags: u8, name: &[u8]
 /// What the data fork leaves for the attribute fork: (bytes the data fork uses, may the fork
 /// offset change).
 fn dfork_used(ip: &[u8]) -> (usize, bool) {
-    let n = if nr64(ip) { be64(ip, 24) as usize } else { be32(ip, 76) as usize };
+    let n = if nr64(ip) { be64(ip, 24).min(1 << 32) as usize } else { be32(ip, 76) as usize };
     match ip[5] {
         FMT_DEV => (4, true),
         FMT_UUID => (16, true),
@@ -394,13 +394,16 @@ fn plan<D: LogDev>(xl: &XLog<D>, ino: u64, cur: &AttrState, mut ents: Vec<XAttr>
     let fo = ip[82] as usize;
     let cur_cap = if fo == 0 { 0 } else { lit - fo * 8 };
     let (dused, movable) = dfork_used(&ip);
+    if dused > if fo == 0 { lit } else { fo * 8 } {
+        return Err(LogError::Corrupt("attr: the data fork does not fit"));
+    }
     // device and uuid inodes have a fixed fork offset (their data is 8 / 16 bytes, the offset is exactly that)
     let forced = match ip[5] {
         FMT_DEV => Some(1usize),
         FMT_UUID => Some(2),
         _ => None,
     };
-    let max_cap = if let Some(f) = forced { lit - f * 8 } else if movable { lit - round8(dused).max(DMIN) } else { cur_cap };
+    let max_cap = if let Some(f) = forced { lit - f * 8 } else if movable { lit - round8(dused).max(DMIN).min(lit) } else { cur_cap };
     let forkoff_for = |cap: usize| ((lit - cap) / 8) as u8;
     // the attribute fork size for `need` bytes: what is there, or a bigger one when the data fork leaves room
     let cap_for = |need: usize| -> Option<usize> {
@@ -495,7 +498,15 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAtt
     let new_blocks: usize = usize::from(p.new_leaf) + p.fresh_remote.iter().map(|&i| rmt_blocks(bs, p.ents[i].value.len())).sum::<usize>();
     let old_blocks: usize = p.freed.iter().map(|f| f.1 as usize).sum::<usize>() + usize::from(p.free_leaf);
     let res = RES_BASE + ((new_blocks + 4) * (bs + 256) + old_blocks * 192) as u32;
-    let mut tp = xl.trans_alloc(res)?;
+    // blocks: what the change takes (a leaf, remote values), or what a removal can need to split
+    let (blocks, kind) = if new_blocks > 0 {
+        (crate::resv::attr_set(xl, new_blocks as u64, 1 + p.fresh_remote.len() as u64)?, Resv::Normal)
+    } else if old_blocks > 0 {
+        (crate::resv::attr_remove(xl, p.freed.len() as u64 + u64::from(p.free_leaf))?, Resv::Free)
+    } else {
+        (0, Resv::Normal)
+    };
+    let mut tp = xl.trans_alloc_blocks(res, blocks, kind)?;
     let mut d = Dfops::new();
     let mut fk = Fork { exts: cur.exts.clone(), ..Default::default() };
     let mut a = Alloc::new(xl, &mut tp);
@@ -641,7 +652,7 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAtt
         let lfsb = after.lookup(0).ok_or(LogError::Corrupt("attr: leaf not mapped"))?.fsb;
         let daddr = sb.fsb_daddr(lfsb);
         let img = render_leaf(bs, daddr, ino, &uuid, &ents, brk);
-        let b = a.xl.buf_get(a.tp, daddr, bb, BLFT_ATTR_LEAF)?;
+        let b = a.xl.buf_get_new(a.tp, daddr, bb, BLFT_ATTR_LEAF)?;
         b.copy_from_slice(&img);
         a.xl.log_buf(a.tp, daddr, 0, bs)?;
         for &(i, l) in &starts {
@@ -654,7 +665,7 @@ fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, cur: &AttrState, ents: Vec<XAtt
                 let off = k * rmt_payload(bs);
                 let part = &v[off..(off + rmt_payload(bs)).min(v.len())];
                 let img = render_rmt(bs, daddr, ino, &uuid, off as u32, part, brk);
-                let b = a.xl.buf_get(a.tp, daddr, bb, BLFT_ATTR_RMT)?;
+                let b = a.xl.buf_get_new(a.tp, daddr, bb, BLFT_ATTR_RMT)?;
                 b.copy_from_slice(&img);
                 a.xl.log_buf(a.tp, daddr, 0, bs)?;
             }

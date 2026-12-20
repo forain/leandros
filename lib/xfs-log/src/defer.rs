@@ -84,11 +84,14 @@ pub struct Dfops {
     pub roll_bytes: u32,
     /// Extents one work transaction finishes (the rest is carried by new intents).
     pub batch: usize,
+    /// Free blocks the chain's transactions are promised (taken from the transaction that queued
+    /// the work by `finish`).
+    carry: (u64, Resv),
 }
 
 impl Default for Dfops {
     fn default() -> Self {
-        Dfops { frees: Vec::new(), rmaps: Vec::new(), buis: Vec::new(), force_after_intents: false, roll_bytes: 65536, batch: 6 }
+        Dfops { frees: Vec::new(), rmaps: Vec::new(), buis: Vec::new(), force_after_intents: false, roll_bytes: 65536, batch: 6, carry: (0, Resv::Normal) }
     }
 }
 
@@ -166,11 +169,12 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     /// is held any more.
     pub fn roll(&mut self, force: bool, bytes: u32) -> Result<()> {
         let old = core::mem::replace(self.tp, Txn::null());
+        let (blocks, kind) = XLog::<D>::txn_blocks(&old);
         self.xl.trans_commit(old)?;
         if force {
             self.xl.log_force()?;
         }
-        *self.tp = self.xl.trans_alloc(bytes)?;
+        *self.tp = self.xl.trans_alloc_carry(bytes, blocks, kind)?;
         Ok(())
     }
 
@@ -290,6 +294,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         let rui = if rmaps.is_empty() { None } else { Some(self.log_rui(&rmaps)) };
         let efi = self.log_efis(&frees);
         let old = core::mem::replace(self.tp, Txn::null());
+        d.carry = XLog::<D>::txn_blocks(&old);
         self.xl.trans_commit(old)?;
         let r = self.work(d, bui_ids, rmaps, frees, rui, efi);
         match r {
@@ -309,7 +314,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             self.xl.log_force()?;
         }
         let n = d.batch.max(1);
-        *self.tp = self.xl.trans_alloc(d.roll_bytes)?;
+        *self.tp = self.xl.trans_alloc_carry(d.roll_bytes, d.carry.0, d.carry.1)?;
         if !buis.is_empty() {
             if rui.is_some() {
                 return Err(LogError::Unsupported("bui: not combined with queued rmap changes"));

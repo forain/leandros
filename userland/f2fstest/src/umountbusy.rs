@@ -1,6 +1,7 @@
 //! `f2fstest umountbusy MNT` (lane f2fsbusy): MNT is an f2fs mount point (not `/`). A plain umount with an open fd, a
-//! live MAP_SHARED mapping or a cwd inside is EBUSY; once everything is closed it succeeds, and data stored through a
-//! shared mapping (then munmap, close) is on disk after the remount.
+//! live MAP_SHARED mapping or a cwd inside is EBUSY; once everything is closed it succeeds (an unreaped child whose cwd was
+//! inside does not count), and data stored through a shared mapping (then munmap, close) is on disk after the remount.
+//! A failed clean umount lists who holds the mount.
 
 use leandros_libc::*;
 use crate::churn::{out, out_dec, path, errno};
@@ -9,6 +10,65 @@ const PROT_RW: i32 = 3;
 const MAP_SHARED: i32 = 1;
 const EBUSY: u64 = 16;
 const LEN: usize = 64 * 1024;
+
+#[cfg(target_arch = "aarch64")] const NR_WAITID: usize = 95;
+#[cfg(target_arch = "aarch64")] const NR_READLINKAT: usize = 78;
+#[cfg(not(target_arch = "aarch64"))] const NR_WAITID: usize = 247;
+#[cfg(not(target_arch = "aarch64"))] const NR_READLINKAT: usize = 267;
+
+fn below(p: &[u8], mnt: &[u8]) -> bool { p.starts_with(mnt) && (p.len() == mnt.len() || p[mnt.len()] == b'/') }
+
+/// `f` gets every name of directory `dir` (NUL-terminated path) that starts with a digit.
+unsafe fn numbered(dir: *const u8, mut f: impl FnMut(&[u8])) {
+    let d = open(dir, O_RDONLY, 0);
+    if d < 0 { return; }
+    let mut b = [0u8; 2048];
+    loop {
+        let n = getdents64(d, b.as_mut_ptr(), b.len());
+        if n <= 0 { break; }
+        let mut o = 0usize;
+        while o + 19 < n as usize {
+            let l = u16::from_le_bytes([b[o + 16], b[o + 17]]) as usize;
+            if l == 0 { break; }
+            let nm = &b[o + 19..o + l];
+            let e = nm.iter().position(|&c| c == 0).unwrap_or(nm.len());
+            if nm[0].is_ascii_digit() { f(&nm[..e]); }
+            o += l;
+        }
+    }
+    close(d);
+}
+
+/// Print `/proc/<pid>/<what>` when that link points into `mnt`.
+unsafe fn link_in(pid: &[u8], what: &[u8], mnt: &[u8]) -> bool {
+    let mut p = [0u8; 96];
+    let mut l = 0;
+    for part in [&b"/proc/"[..], pid, b"/", what] { for &c in part { if l < 95 { p[l] = c; l += 1; } } }
+    let mut t = [0u8; 256];
+    let n = syscall::syscall4(NR_READLINKAT, -100isize as usize, p.as_ptr() as usize, t.as_mut_ptr() as usize, t.len());
+    if n <= 0 || !below(&t[..n as usize], mnt) { return false; }
+    out(b"# holder "); out(&p[..l]); out(b" -> "); out(&t[..n as usize]); out(b"\n");
+    true
+}
+
+unsafe fn holders(mnt: &[u8]) {
+    let mut any = false;
+    numbered(b"/proc\0".as_ptr(), |pid| {
+        any |= link_in(pid, b"cwd", mnt);
+        any |= link_in(pid, b"root", mnt);
+        let mut d = [0u8; 40];
+        let mut l = 0;
+        for part in [&b"/proc/"[..], pid, b"/fd"] { for &c in part { if l < 39 { d[l] = c; l += 1; } } }
+        numbered(d.as_ptr(), |fd| {
+            let mut w = [0u8; 24];
+            w[..3].copy_from_slice(b"fd/");
+            let n = fd.len().min(20);
+            w[3..3 + n].copy_from_slice(&fd[..n]);
+            any |= link_in(pid, &w[..3 + n], mnt);
+        });
+    });
+    if !any { out(b"# no cwd, root or fd inside the mount in /proc: a mapping, an overlay layer pin or a leaked open file\n"); }
+}
 
 fn pat(i: usize) -> u8 { (i as u8).wrapping_mul(7) ^ 0xA5 }
 
@@ -53,9 +113,24 @@ pub unsafe fn umountbusy(mnt: &[u8]) -> i32 {
     if chdir(mp.as_ptr()) != 0 { out(b"FAIL umountbusy chdir\n"); return 1; }
     if umount2(mp.as_ptr(), 0) != -1 || errno() != EBUSY { out(b"FAIL umountbusy: cwd not EBUSY\n"); return 1; }
     chdir(b"/\0".as_ptr());
-    // 4. everything closed: umount succeeds, remount, read back.
+    // 4. everything closed, and a child that exited with its cwd inside is not reaped yet (an exited process holds no
+    // cwd): umount succeeds, remount, read back.
+    let kid = fork();
+    if kid == 0 { exit(if chdir(mp.as_ptr()) == 0 { 0 } else { 1 }); }
+    let mut si = [0u64; 16];
+    // waitid(P_PID, kid, &si, WEXITED | WNOWAIT): leaves the zombie in place.
+    if kid < 0 || syscall::syscall5(NR_WAITID, 1, kid as usize, si.as_mut_ptr() as usize, 0x0100_0004, 0) != 0 { out(b"FAIL umountbusy zombie child\n"); return 1; }
     let r = umount2(mp.as_ptr(), 0);
-    if r != 0 { out(b"FAIL umountbusy: clean umount errno="); out_dec(errno()); out(b" (another process holds the mount?)\n"); return 1; }
+    let e = errno();
+    let mut st = 0i32;
+    wait4(kid, &mut st, 0, core::ptr::null_mut());
+    if st != 0 { out(b"FAIL umountbusy: child chdir\n"); return 1; }
+    if r != 0 {
+        out(b"FAIL umountbusy: clean umount errno="); out_dec(e);
+        if umount2(mp.as_ptr(), 0) == 0 { out(b" (an exited, unreaped child held the mount, or a transient holder)\n"); mount(dev.as_ptr(), mp.as_ptr(), b"f2fs\0".as_ptr(), 0, core::ptr::null()); }
+        else { out(b" (another process holds the mount?)\n"); holders(mnt); }
+        return 1;
+    }
     if mount(dev.as_ptr(), mp.as_ptr(), b"f2fs\0".as_ptr(), 0, core::ptr::null()) != 0 {
         out(b"FAIL umountbusy remount errno="); out_dec(errno()); out(b"\n"); return 1;
     }

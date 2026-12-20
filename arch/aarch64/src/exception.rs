@@ -858,3 +858,38 @@ unsafe extern "C" fn exc_unexpected_handler(esr: u64, elr: u64) {
     extern "C" { fn kernel_fatal_halt() -> !; }
     kernel_fatal_halt()
 }
+
+/// True when a kernel-half address translates for a privileged read right now (`AT S1E1R`), so the
+/// panic-path frame walk never faults. Under VHE the same instruction translates in the EL2&0 regime.
+fn kernel_va_readable(va: u64) -> bool {
+    if va < 0xFFFF_0000_0000_0000 { return false; }
+    let par: u64;
+    unsafe {
+        core::arch::asm!("at s1e1r, {va}", "isb", "mrs {par}, par_el1", va = in(reg) va, par = out(reg) par,
+                         options(nomem, nostack));
+    }
+    par & 1 == 0
+}
+
+/// Panic-path backtrace of the calling context: follows the frame-pointer chain (x29; every kernel
+/// build keeps frame pointers) upward within the current kernel stack, each frame checked as readable
+/// first. Raw return addresses only; allocation- and lock-free, bounded by `bt.len()`.
+pub fn panic_backtrace(bt: &mut [u64]) -> usize {
+    let (mut fp, sp): (u64, u64);
+    unsafe { core::arch::asm!("mov {}, x29", "mov {}, sp", out(reg) fp, out(reg) sp, options(nomem, nostack)); }
+    let size = sched::KERNEL_STACK_SIZE as u64;
+    let hi = (sp & !(size - 1)).wrapping_add(size);
+    let mut n = 0usize;
+    while n < bt.len() && fp >= sp && fp & 15 == 0 && fp.wrapping_add(16) <= hi
+        && kernel_va_readable(fp) && kernel_va_readable(fp + 8)
+    {
+        let next = unsafe { core::ptr::read_volatile(fp as *const u64) };
+        let ret = unsafe { core::ptr::read_volatile((fp + 8) as *const u64) };
+        if ret == 0 { break; }
+        bt[n] = ret;
+        n += 1;
+        if next <= fp { break; }
+        fp = next;
+    }
+    n
+}

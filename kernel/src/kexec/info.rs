@@ -106,6 +106,20 @@ pub fn within(spans: &[(u64, u64)], s: u64, e: u64) -> bool {
     spans.iter().any(|&(a, b)| s >= a && e <= b)
 }
 
+/// The parts of `[s, e)` outside `spans` (sorted, merged).
+pub fn gaps(spans: &[(u64, u64)], s: u64, e: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut cur = s;
+    for &(a, b) in spans {
+        if b <= cur { continue; }
+        if a >= e { break; }
+        if a > cur { out.push((cur, a)); }
+        cur = b;
+    }
+    if cur < e { out.push((cur, e)); }
+    out
+}
+
 pub struct Inputs<'a> {
     pub cmdline: &'a [u8],
     /// (dest, len)
@@ -226,16 +240,13 @@ pub fn build(bi: &boot::BootInfo, map: &[Raw], inp: &Inputs, a: &mut Alloc) -> R
 
     const ORDER: usize = 2; // 16 KiB: FDT in the first 12, AP park page last
     const LIMIT: usize = 8 << 30;
-    // Debug knob `kexec.fdt_low=1`: put the FDT block just above the image
-    // footprint (the first free 16 KiB there), which is where it ends up in
-    // practice and makes the hole-accumulation bug reproducible in QEMU.
-    let dtb = if crate::cmdline_knob("kexec.fdt_low") == Some("1") {
-        let ird = inp.initrd.map(|(d, _)| d);
-        let min = inp.footprint.iter().filter(|&&(s, _)| Some(s) != ird).map(|&(_, e)| e).max().unwrap_or(0);
-        match a.block_above(ORDER, Some((min as usize + (32 << 20)).min(LIMIT)), min) {
-            Ok(b) => b,
-            Err(_) => a.block(ORDER, Some(LIMIT))?,
-        }
+    // Debug knob `kexec.fdt_low=1`: the block right above the running image,
+    // kept since boot (`super::reserve_low_fdt`), so a later image can be made
+    // to reach past it. Not owned by the image: it is never freed.
+    let low = super::LOW_FDT.load(core::sync::atomic::Ordering::Relaxed);
+    let dtb = if low != 0 && !super::stage::overlaps(&a.forbidden, low, 4096u64 << ORDER) {
+        unsafe { core::ptr::write_bytes(mm::phys_to_virt(low as usize) as *mut u8, 0, 4096 << ORDER); }
+        low as usize
     } else {
         a.block(ORDER, Some(LIMIT))?
     };

@@ -3,7 +3,10 @@
 //! kernel through these few functions, so the same sources can be built as a loadable module over a
 //! `kmod-kapi` implementation of this same set (orch/designs/fskmod.md, lane xfsmod).
 //!
-//! No block write, flush or discard function is reachable from here (`tests/xfs/fence-test.sh`).
+//! The block WRITE path of a read-write mount (lane xfsw7a) is reachable only from here, and only as three calls:
+//! `fence_owned` (take the owned write fence), `blk_write` (a sector-granular FUA/PREFLUSH write that the block layer
+//! admits only for the owner of that fence) and `blk_flush`; `fence_release` gives the fence back. Every other writer
+//! stays refused while the fence is up (`tests/xfs/fence-test.sh`). The module build has none of them: it stays read-only.
 
 #[cfg(feature = "kernel")]
 mod imp {
@@ -14,6 +17,34 @@ mod imp {
     /// Does block device `dev` hold an XFS volume (superblock magic)?
     #[inline]
     pub fn blk_has_xfs(dev: usize) -> bool { drivers::blkdev::has_xfs(dev) }
+
+    // ── write path of a read-write mount ──
+    /// Proof that the holder owns the write fence of one device (see `drivers::blkdev::fence_owned`).
+    pub use drivers::blkdev::FenceOwner;
+    pub const WRITE_FUA: u32 = drivers::blockdev::WRITE_FUA;
+    pub const WRITE_PREFLUSH: u32 = drivers::blockdev::WRITE_PREFLUSH;
+    /// False when the device (or its disk) is read-only: the driver says so, or `blk.rw=`.
+    #[inline]
+    pub fn blk_writable(dev: usize) -> bool { !drivers::blkdev::read_only(dev) }
+    /// Fence `dev` against every writer but the returned owner.
+    #[inline]
+    pub fn fence_owned(dev: usize) -> FenceOwner { drivers::blkdev::fence_owned(dev) }
+    /// Lift the owned fence (idempotent); returns when every write admitted before is complete.
+    #[inline]
+    pub fn fence_release(o: &FenceOwner) { drivers::blkdev::fence_release(o) }
+    /// Write `buf` at byte `byte` (multiples of 512) with FUA/PREFLUSH `flags`. False on any error, a lifted fence included.
+    #[inline]
+    pub fn blk_write(dev: usize, byte: u64, buf: &[u8], flags: u32, o: &FenceOwner) -> bool {
+        drivers::blkdev::raw_write_flags(dev, byte, buf, flags, Some(o)).is_ok()
+    }
+    /// Commit the device's write cache.
+    #[inline]
+    pub fn blk_flush(dev: usize) -> bool { drivers::blkdev::flush(dev) }
+    /// Wall clock: (seconds since the epoch, nanoseconds).
+    #[inline]
+    pub fn realtime() -> (i64, u32) { let ns = sched::realtime_ns(); ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32) }
+    /// The per-mount transaction mutex: a sleeping lock.
+    pub type TxMutex<T> = sched::ksync::KMutex<T>;
 
     /// Free physical memory in bytes (sizes the log-replay budget).
     #[inline]
@@ -52,6 +83,18 @@ mod imp {
         let mut b = [0u8; 512];
         blk_read(dev, 0, &mut b) && &b[0..4] == b"XFSB"
     }
+
+    // ── no write path in the module build: a read-write mount is refused ──
+    pub struct FenceOwner;
+    pub const WRITE_FUA: u32 = 1;
+    pub const WRITE_PREFLUSH: u32 = 2;
+    pub fn blk_writable(_dev: usize) -> bool { false }
+    pub fn fence_owned(_dev: usize) -> FenceOwner { FenceOwner }
+    pub fn fence_release(_o: &FenceOwner) {}
+    pub fn blk_write(_dev: usize, _byte: u64, _buf: &[u8], _flags: u32, _o: &FenceOwner) -> bool { false }
+    pub fn blk_flush(_dev: usize) -> bool { false }
+    pub fn realtime() -> (i64, u32) { (0, 0) }
+    pub type TxMutex<T> = spin::Mutex<T>;
 
     /// Free physical memory in bytes (sizes the log-replay budget).
     #[inline]
