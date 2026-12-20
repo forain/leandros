@@ -73,6 +73,9 @@ impl OvlFs {
         } else {
             let _ = fs.unlink(parent, name, false, &self.cx);
         }
+        // Every name removed below the upper fs's own caches is told to them: the directory's inode number may come
+        // back for a new directory, which must not inherit `(dir, name)` dentries of this one.
+        self.ne(parent, name); self.nt(parent); self.nt(e.ino);
     }
 
     /// Does `name` exist (not whited out) in a lower layer of directory stack `stack`?

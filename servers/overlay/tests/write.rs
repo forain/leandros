@@ -154,3 +154,36 @@ fn redirect_dir_rename_of_lower_dir() {
     o2.set_redirect(false, true);
     assert_eq!(o2.rename(o2.root(), b"d", o2.root(), b"d2", RenameFlags(0), &cx()), Err(EXDEV));
 }
+
+/// What the overlay changes below the upper fs's dentry cache is reported to it: the `work` directory made at mount, a
+/// stale workdir entry removed at mount, and the names inside a removed directory. An unreported one leaves a dentry
+/// that a later directory with the same (recycled) inode number inherits.
+#[test]
+fn namespace_changes_are_notified() {
+    let seen: Arc<std::sync::Mutex<Vec<(u64, Option<Vec<u8>>)>>> = Arc::default();
+    let has = |i: Ino, n: Option<&str>| seen.lock().unwrap().contains(&(i.0, n.map(|s| s.as_bytes().to_vec())));
+    let (up, lo) = (RamFs::new(), RamFs::new());
+    let w = mk(&up, up.root(), "w", NewNode::Dir);
+    let d = mk(&lo, lo.root(), "d", NewNode::Dir);
+    mk(&lo, d, "x", NewNode::Reg);
+    let mount = || {
+        let mut u = layer(&up);
+        let s = seen.clone();
+        u.notify = Some(Arc::new(move |i, n: Option<&[u8]>| s.lock().unwrap().push((i, n.map(|n| n.to_vec())))));
+        OvlFs::new_rw(vec![u, layer(&lo)], false, cx(), Layer::new(up.clone(), w)).unwrap_or_else(|e| panic!("new_rw {:?}", e))
+    };
+    let o = mount();
+    assert!(has(w, Some("work")) && has(w, None));
+    // rmdir of a merged directory: its upper half still holds the whiteout of `x`
+    let od = lk(&o, o.root(), "d").unwrap();
+    o.unlink(od.ino, b"x", false, &cx()).unwrap();
+    let ud = up.lookup(up.root(), b"d", &cx()).unwrap().ino;
+    seen.lock().unwrap().clear();
+    o.unlink(o.root(), b"d", true, &cx()).unwrap();
+    assert!(has(ud, Some("x")) && has(ud, None));
+    drop(o);
+    let wk = up.lookup(w, b"work", &cx()).unwrap().ino;
+    mk(&up, wk, "#dead", NewNode::Reg);
+    let _o = mount();
+    assert!(up.lookup(wk, b"#dead", &cx()).is_err() && has(wk, Some("#dead")));
+}
