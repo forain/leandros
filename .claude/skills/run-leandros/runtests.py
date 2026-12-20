@@ -505,6 +505,18 @@ ALONEFLAKY = [
                 "host:rootstricttest.py",
 ]
 
+# An overlay workdir whose directory got a recycled inode number (lane ovlwork): the `work` directory the mount makes
+# must be visible (a negative dentry of the number's previous owner hid it) and counted in st_nlink. `sync` commits a
+# checkpoint, after which f2fs hands the freed numbers out again.
+OVLREUSE = ("B=/home/.ovlreuse; hid=0; nl=0; i=0; while [ $i -lt 40 ]; do i=$((i+1)); mkdir -p $B/L $B/U $B/W $B/M; "
+            "mount -t overlay ovl -o lowerdir=$B/L,upperdir=$B/U,workdir=$B/W $B/M || { echo mount failed; hid=99; break; }; "
+            "ls -d $B/W/work >/dev/null 2>&1 || hid=$((hid+1)); [ \"$(stat -c %h $B/W)\" = 3 ] || nl=$((nl+1)); "
+            "umount $B/M; rm -rf $B 2>/dev/null; [ -d $B ] && { echo 2 > /proc/sys/vm/drop_caches; ls $B/W; rm -rf $B; }; sync; done; "
+            "echo \"ovlreuse: hidden=$hid nlink=$nl of $i\"; [ $hid = 0 ] && [ $nl = 0 ]")
+OVLLOOP = ("( while [ ! -e /tmp/.ovlstop ]; do sync; sleep 0.2; done ) & bad=0; i=0; while [ $i -lt 10 ]; do i=$((i+1)); "
+           "/bin/ovltest > /tmp/.ovlout 2>&1 || { bad=$((bad+1)); grep 'FAIL\\|work_clean:' /tmp/.ovlout; }; done; "
+           "touch /tmp/.ovlstop; wait; rm -f /tmp/.ovlstop /tmp/.ovlout; echo \"ovlloop: $bad of $i passes failed\"; [ $bad = 0 ]")
+
 SUITES = {
     "alonefast": ALONENEW,  # = the alonesuites commands inside regress
     "alonenew": ALONENEW + ALONENIGHT + ALONEFLAKY,
@@ -792,7 +804,10 @@ SUITES = {
     # tmpfs on fscore (lane memfs): generic cases always, the memfs-only ones unless the kernel runs tmpfs.memfs=0 (memfs is the default; --cmdline tmpfs.memfs=0 exercises the pool path).
     "memfs": ["/bin/memfstest"],
     "nsrun": ["/bin/mnttest nsrun"],
-    "ovl": ["/bin/ovltest"],
+    "ovl": ["/bin/ovltest", OVLREUSE],
+    "ovlreuse": [OVLREUSE],
+    # 4 x 10 ovltest passes while a sibling keeps committing checkpoints (f2fs recycles inode numbers only then).
+    "ovlloop": [OVLLOOP + "; : %d" % i for i in range(4)],
     "ovlmknod": ["/bin/ovlmknodtest"],
     "bpf": ["/bin/bpftest"],
     "idmap": ["/bin/idmaptest"],
