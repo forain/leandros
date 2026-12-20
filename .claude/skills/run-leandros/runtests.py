@@ -519,7 +519,7 @@ OVLREUSE = ("B=/home/.ovlreuse; hid=0; nl=0; i=0; while [ $i -lt 40 ]; do i=$((i
             "ls -d $B/W/work >/dev/null 2>&1 || hid=$((hid+1)); [ \"$(stat -c %h $B/W)\" = 3 ] || nl=$((nl+1)); "
             "umount $B/M; rm -rf $B 2>/dev/null; [ -d $B ] && { echo 2 > /proc/sys/vm/drop_caches; ls $B/W; rm -rf $B; }; sync; done; "
             "echo \"ovlreuse: hidden=$hid nlink=$nl of $i\"; [ $hid = 0 ] && [ $nl = 0 ]")
-OVLLOOP = ("( while [ ! -e /tmp/.ovlstop ]; do sync; sleep 0.2; done ) & bad=0; i=0; while [ $i -lt 10 ]; do i=$((i+1)); "
+OVLLOOP = ("( while [ ! -e /tmp/.ovlstop ]; do sync; sleep 0.2; done ) & bad=0; i=0; while [ $i -lt 8 ]; do i=$((i+1)); "
            "/bin/ovltest > /tmp/.ovlout 2>&1 || { bad=$((bad+1)); grep 'FAIL\\|work_clean:' /tmp/.ovlout; }; done; "
            "touch /tmp/.ovlstop; wait; rm -f /tmp/.ovlstop /tmp/.ovlout; echo \"ovlloop: $bad of $i passes failed\"; [ $bad = 0 ]")
 
@@ -814,8 +814,8 @@ SUITES = {
     "nsrun": ["/bin/mnttest nsrun"],
     "ovl": ["/bin/ovltest", OVLREUSE],
     "ovlreuse": [OVLREUSE],
-    # 4 x 10 ovltest passes while a sibling keeps committing checkpoints (f2fs recycles inode numbers only then).
-    "ovlloop": [": pass set %d; " % i + OVLLOOP for i in range(4)],
+    # 5 x 8 ovltest passes (each < 60 s on aarch64 TCG) while a sibling keeps committing checkpoints (f2fs recycles inode numbers only then).
+    "ovlloop": [": pass set %d; " % i + OVLLOOP for i in range(5)],
     "ovlmknod": ["/bin/ovlmknodtest"],
     "bpf": ["/bin/bpftest"],
     "idmap": ["/bin/idmaptest"],
