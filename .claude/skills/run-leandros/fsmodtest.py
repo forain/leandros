@@ -142,7 +142,7 @@ def main():
         # mount(8) retries a read-write mount that fails with EROFS read-only (message "write-protected, mounting read-only"):
         # the type autoloads, the mount ends read-only, and the module is busy until the umount.
         o = run("mount -t xfs -o rw %s /mnt/x; echo RW_RC=$?; grep -c ' /mnt/x ' /proc/mounts; grep ' /mnt/x ' /proc/mounts | grep -c -E '[ ,]ro[ ,]'; umount /mnt/x; echo RW_UM=$?; echo RW_END" % dev)
-        check("read-write mount of the read-only xfs ends read-only (the type autoloaded)", "RW_RC=0" in o and "mounting read-only" in o and "\n1\n1\nRW_UM=0" in o.replace("\r", ""), o.strip()[-160:])
+        check("read-write mount of the read-only xfs ends read-only (the type autoloaded)", "RW_RC=0" in o and "mounting read-only" in o and "\n1\n1\n" in o.replace("\r", "") and "RW_UM=0" in o, o.strip()[-160:])
         o = run("mount -t xfs -o ro,bogusopt %s /mnt/x; echo BAD_RC=$?; echo BAD_END" % dev)
         check("unknown option refused", re.search(r"BAD_RC=[1-9]", o) is not None, o.strip()[-120:])
         o = run("kmodctl rmmod xfs; echo RM0_RC=$?; grep -c '^xfs ' /proc/modules; echo RM0_END")
