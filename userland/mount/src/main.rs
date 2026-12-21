@@ -164,6 +164,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     // mount -o remount[,ro|,rw] <target> (MS_REMOUNT).
     const MS_REMOUNT: usize = 32;
     let mut flags = 0usize;
+    // An explicit -o rw means no read-only fallback, as in util-linux.
+    let mut rw_explicit = false;
     // Other -o words (`fd=3`, a module's own options) go to mount(2) as the data string, comma separated.
     let mut data = [0u8; 256];
     let mut dlen = 0usize;
@@ -184,7 +186,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 while unsafe { *o.add(n) } != 0 && unsafe { *o.add(n) } != b',' { n += 1; }
                 let w = unsafe { core::slice::from_raw_parts(o, n) };
                 if w == b"ro" { flags |= MS_RDONLY; }
-                else if w == b"rw" { flags &= !MS_RDONLY; }
+                else if w == b"rw" { flags &= !MS_RDONLY; rw_explicit = true; }
                 else if w == b"remount" { flags |= MS_REMOUNT; }
                 else if n == 0 {
                     // an empty word ("ro," or "a,,b") is skipped, as mount(8) does
@@ -229,7 +231,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         let p = pos[0];
         *p == b'/' && *p.add(1) == b'd' && *p.add(2) == b'e' && *p.add(3) == b'v' && *p.add(4) == b'/'
     };
-    if r < 0 && flags & MS_RDONLY == 0 && src_is_dev && leandros_libc::get_errno() == EROFS {
+    if r < 0 && flags & MS_RDONLY == 0 && src_is_dev && !rw_explicit && leandros_libc::get_errno() == EROFS {
         let mut n = 0;
         while *pos[0].add(n) != 0 { n += 1; }
         err(b"mount: ");
