@@ -272,14 +272,15 @@ impl<D: BlockDev> ExfatVolume<D> {
     fn scan_root(&mut self) -> Result<()> {
         let mut found_bitmap = false;
         let mut up: Option<(u32, u32, u64)> = None;
-        let mut bm: Option<(u32, u64)> = None;
+        // allocation bitmap entries by their BitmapFlags bit 0 (the second one exists with two FATs)
+        let mut bms: [Option<(u32, u64)>; 2] = [None, None];
         let mut label: Option<Vec<u16>> = None;
         {
             let mut s = Slots::new(&*self, self.root());
             while let Some((_, b)) = s.next_slot()? {
                 match b[0] {
                     0x00 => break,
-                    0x81 if bm.is_none() => bm = Some((u32le(&b, 20), u64le(&b, 24))),
+                    0x81 if bms[(b[1] & 1) as usize].is_none() => bms[(b[1] & 1) as usize] = Some((u32le(&b, 20), u64le(&b, 24))),
                     0x82 if up.is_none() => up = Some((u32le(&b, 4), u32le(&b, 20), u64le(&b, 24))),
                     0x83 if label.is_none() => {
                         let n = core::cmp::min(b[1] as usize, 11);
@@ -291,9 +292,12 @@ impl<D: BlockDev> ExfatVolume<D> {
             }
         }
         self.label = label;
+        // with two FATs the bitmap that matches the active-FAT flag; otherwise the first one found
+        let bm = if self.g.num_fats == 2 { bms[(self.g.flags & 1) as usize] } else { bms[0].or(bms[1]) };
         if let Some((start, len)) = bm {
             let need = (self.g.cluster_count as u64).div_ceil(8);
-            if len != need {
+            // longer is fine (the bitmap is padded to a cluster by some formatters); too short is not
+            if len < need {
                 return Err(Error::BadField("bitmap length"));
             }
             self.bitmap = self.meta_stream(start, len)?;

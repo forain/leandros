@@ -232,6 +232,10 @@ fn directory_damage_is_bounded() {
         }
         let r = listing(&p, "/t/many");
         assert!(matches!(r, Err(Error::ChainLoop) | Err(Error::TooLarge)), "ft{} {:?}", ft, r);
+        // the size walk of a directory is capped: a loop is an error, a good chain counts its clusters
+        assert_eq!(fat_core::stream::dir_chain_len(&FatVolume::open(&p0).unwrap(), many.first_cluster), Ok(ch.len() as u64));
+        let rl = fat_core::stream::dir_chain_len(&FatVolume::open(&p).unwrap(), many.first_cluster);
+        assert!(matches!(rl, Err(Error::ChainLoop) | Err(Error::TooLarge)), "ft{} {:?}", ft, rl);
         // a directory chain with a free / out of range link
         let mut p = Patched::new(b);
         fat_set(&mut p, &g, ch[0], 0);

@@ -111,6 +111,19 @@ pub fn chain_len<V: Volume + ?Sized>(v: &V, start: u32, nfc: bool) -> Result<u64
     Ok(w.idx + 1)
 }
 
+/// `chain_len` for a directory: more than `dir_cap / cluster_size + 1` clusters is Err(TooLarge), so a crafted
+/// chain (a loop, or one as long as the volume) cannot stall a lookup that only wants the size.
+pub fn dir_chain_len<V: Volume + ?Sized>(v: &V, start: u32) -> Result<u64> {
+    let max = v.dir_cap() / v.cluster_size().max(1) + 1;
+    let mut w = Walker::new(v, start, false)?;
+    while w.advance(v)? {
+        if w.idx + 1 > max {
+            return Err(Error::TooLarge);
+        }
+    }
+    Ok(w.idx + 1)
+}
+
 /// Remembers where the last read of a stream ended in its FAT chain, so that sequential reads do not walk the
 /// chain from the start each time. Per open file; reset (`Hint::default()`) when the chain may have changed.
 #[derive(Debug, Clone, Copy, Default)]

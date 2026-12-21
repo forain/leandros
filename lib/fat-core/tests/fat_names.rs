@@ -339,3 +339,22 @@ fn entry_fields_and_times() {
     assert_eq!(x.mtime.local_secs, 4354819198); // 2107-12-31 23:59:58
     assert_eq!(x.mtime.unix_utc(60), 4354819198 - 3600);
 }
+
+#[test]
+fn long_name_padding_after_the_terminator_may_be_zero() {
+    let name = str_to_utf16("pad.txt");
+    let mut slots = lfn_slots(&name, short_checksum(SHORT));
+    for e in slots.iter_mut() {
+        for o in [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30] {
+            if e[o] == 0xff && e[o + 1] == 0xff {
+                e[o] = 0;
+                e[o + 1] = 0;
+            }
+        }
+    }
+    slots.push(short_entry(SHORT, 0x20, 0, 0, 1));
+    let es = list(&slots);
+    assert_eq!(es.len(), 1);
+    assert!(es[0].long);
+    assert_eq!(n(&es[0]), "pad.txt");
+}

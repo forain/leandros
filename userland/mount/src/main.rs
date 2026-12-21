@@ -117,6 +117,8 @@ unsafe fn cmd_mount_all() {
 const MS_RDONLY: usize = 1;
 /// errno EROFS.
 const EROFS: i32 = 30;
+/// errno EACCES.
+const EACCES: i32 = 13;
 
 unsafe fn err_errno(prefix: &[u8]) {
     err(prefix);
@@ -177,6 +179,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         let a = arg(argv, argc, i);
         if ceq(a, b"-r\0") {
             flags |= MS_RDONLY;
+        } else if ceq(a, b"-w\0") || ceq(a, b"--rw\0") {
+            flags &= !MS_RDONLY;
+            rw_explicit = true;
         } else if ceq(a, b"-o\0") && i + 1 < argc {
             i += 1;
             // Comma-separated: ro, rw, remount.
@@ -226,8 +231,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
 
     let mut r = mount(pos[0], pos[1], fstype, flags, if dlen == 0 { core::ptr::null() } else { data.as_ptr() });
     // As mount(8) does: a read-write request on a device or file system that can only be read answers EROFS; say so
-    // and try again read-only. Not after an explicit -o rw.
-    if r < 0 && flags & MS_RDONLY == 0 && !rw_explicit && leandros_libc::get_errno() == EROFS {
+    // and try again read-only; util-linux does the same for EACCES. Not after an explicit -o rw, -w or --rw, and
+    // never for a remount (bind mounts take the --bind path above and never get here).
+    let e = leandros_libc::get_errno();
+    if r < 0 && flags & (MS_RDONLY | MS_REMOUNT) == 0 && !rw_explicit && (e == EROFS || e == EACCES) {
         let mut n = 0;
         while *pos[0].add(n) != 0 { n += 1; }
         err(b"mount: ");

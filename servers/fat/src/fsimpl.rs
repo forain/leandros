@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use fat_core::entry::{DirEntry, ATTR_RO};
 use fat_core::exfat::ExfatVolume;
 use fat_core::fat::{decode_short, FatVolume};
-use fat_core::stream::{chain_len, Hint, Storage, Stream};
+use fat_core::stream::{dir_chain_len, Hint, Storage, Stream};
 use fat_core::time::FatTime;
 use fat_core::Error;
 use fscore::{
@@ -190,7 +190,7 @@ impl FatFs {
             is_dir: true,
             attr: 0x10,
             size: 0,
-            dsize: fs.dir_size(&stream, None),
+            dsize: fs.dir_size(&stream, None).map_err(|en| (String::from("bad root directory chain"), en))?,
             stream,
             first_cluster: root_first,
             parent: ROOT,
@@ -237,17 +237,18 @@ impl FatFs {
         t.unix_utc(self.o.time_offset).saturating_mul(1_000_000_000).saturating_add(t.nsec as i64)
     }
 
-    fn dir_size(&self, s: &Stream, esize: Option<u64>) -> u64 {
+    fn dir_size(&self, s: &Stream, esize: Option<u64>) -> R<u64> {
         match s.storage {
-            Storage::Fixed { .. } => s.len,
+            Storage::Fixed { .. } => Ok(s.len),
             Storage::Chain { start, nfc } => {
                 if let (true, Some(z)) = (self.exfat, esize) {
-                    return z;
+                    return Ok(z);
                 }
                 if nfc {
-                    return 0;
+                    return Ok(0);
                 }
-                vol!(self, v => chain_len(v, start, false)).map(|n| n.saturating_mul(self.cb)).unwrap_or(0)
+                // capped walk: a crafted chain fails the lookup instead of stalling the mount
+                vol!(self, v => dir_chain_len(v, start)).map(|n| n.saturating_mul(self.cb)).map_err(|x| self.err(x))
             }
         }
     }
@@ -258,7 +259,7 @@ impl FatFs {
             is_dir: e.is_dir,
             attr: e.attr,
             size: e.size,
-            dsize: if e.is_dir { self.dir_size(&stream, Some(e.size)) } else { 0 },
+            dsize: if e.is_dir { self.dir_size(&stream, Some(e.size))? } else { 0 },
             stream,
             first_cluster: self.eff_cluster(e.first_cluster),
             parent,

@@ -145,7 +145,7 @@ impl FatGeometry {
         let (ftype, cap) = if is32 {
             (FatType::Fat32, core::cmp::min((fat_bytes / 4).saturating_sub(2), 0x0fff_fff4))
         } else if count < 4085 {
-            (FatType::Fat12, core::cmp::min((fat_bytes * 2 / 3).saturating_sub(2), 4084))
+            (FatType::Fat12, core::cmp::min(((fat_bytes * 2).saturating_sub(1) / 3).saturating_sub(2), 4084))
         } else {
             (FatType::Fat16, core::cmp::min((fat_bytes / 2).saturating_sub(2), 65524))
         };
@@ -475,6 +475,8 @@ impl Lfn {
             }
         }
     }
+    /// Limitation: a name with an unpaired UTF-16 surrogate is accepted here as raw u16 units, but it has no UTF-8
+    /// spelling. It is listed with U+FFFD in its place and cannot be found by that spelling (the replacement character).
     /// The assembled name for a short entry with checksum `sum`, when the run is complete and consistent.
     fn take(&mut self, sum: u8) -> Option<(Vec<u16>, u64, u32)> {
         let ok = self.active && self.expect == 1 && self.sum == sum;
@@ -483,8 +485,8 @@ impl Lfn {
             let n = self.total as usize * 13;
             let s = buf.get(..n)?;
             let end = s.iter().position(|c| *c == 0).unwrap_or(n);
-            // after the terminator only 0xFFFF padding is allowed
-            let pad_ok = s.get(end + 1..).map_or(true, |t| t.iter().all(|c| *c == 0xffff));
+            // after the terminator only 0xFFFF padding is allowed; some writers pad with 0x0000
+            let pad_ok = s.get(end + 1..).map_or(true, |t| t.iter().all(|c| *c == 0xffff || *c == 0));
             let name = s.get(..end)?;
             if pad_ok && !name.is_empty() && name.len() <= 255 {
                 Some((name.to_vec(), self.first_pos, self.slots))

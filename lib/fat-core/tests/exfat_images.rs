@@ -254,7 +254,7 @@ fn exfat_upcase_and_bitmap_damage() {
     assert!(ExfatVolume::open(&m[..]).unwrap().upcase().builtin);
     // bitmap: wrong length, missing, cluster out of range
     for (what, f) in [
-        ("length +1", Box::new(move |m: &mut Vec<u8>| m[bm + 24] = m[bm + 24].wrapping_add(1)) as Box<dyn Fn(&mut Vec<u8>)>),
+        ("length too short", Box::new(move |m: &mut Vec<u8>| put(m, bm + 24, &((g.cluster_count as u64).div_ceil(8) - 1).to_le_bytes())) as Box<dyn Fn(&mut Vec<u8>)>),
         ("missing", Box::new(move |m: &mut Vec<u8>| m[bm] = 0x01)),
         ("cluster 0", Box::new(move |m: &mut Vec<u8>| put(m, bm + 20, &0u32.to_le_bytes()))),
         ("cluster huge", Box::new(move |m: &mut Vec<u8>| put(m, bm + 20, &0xffff_fff0u32.to_le_bytes()))),
@@ -263,6 +263,14 @@ fn exfat_upcase_and_bitmap_damage() {
         f(&mut m);
         assert!(ExfatVolume::open(&m[..]).is_err(), "bitmap {}", what);
     }
+    // a bitmap longer than the cluster count needs is accepted
+    let mut m = b.img.clone();
+    put(&mut m, bm + 24, &((g.cluster_count as u64).div_ceil(8) + 1).to_le_bytes());
+    assert!(ExfatVolume::open(&m[..]).is_ok(), "bitmap longer");
+    // with one FAT the bitmap entry is used whatever its BitmapFlags bit says
+    let mut m = b.img.clone();
+    m[bm + 1] = 1;
+    assert!(ExfatVolume::open(&m[..]).is_ok(), "bitmap flag 1 with one FAT");
 }
 
 #[test]
