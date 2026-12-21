@@ -6656,6 +6656,17 @@ fn kalloc_can_wait() -> bool {
         && RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.state != TaskState::Zombie || t.group_killed)
 }
 
+/// Reason `kalloc_can_wait` is false for a task past its own exit.
+pub const KALLOC_PAST_EXIT: &str = "task past its exit";
+
+/// Why the running task may not wait for memory in a kernel allocation (`None`: it may). Same tests as `kalloc_can_wait`.
+pub fn kalloc_wait_forbidden_reason() -> Option<&'static str> {
+    if let Some(r) = irqctx::sleep_forbidden_reason() { return Some(r); }
+    if spinheld::rw_held() != 0 { return Some("inside a spin::RwLock guard (VFS open and fsync paths)"); }
+    if !RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.state != TaskState::Zombie || t.group_killed) { return Some(KALLOC_PAST_EXIT); }
+    None
+}
+
 /// Hooks for `mm::slab`'s allocation slow path (lane kallocpol): sleepable-context retry loop with the OOM killer.
 static KALLOC_SLOW_HOOKS: mm::slab::SlowHooks = mm::slab::SlowHooks {
     can_wait: kalloc_can_wait,

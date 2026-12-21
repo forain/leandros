@@ -71,7 +71,10 @@ mod imp {
     pub fn has_nofail() -> bool { true }
     /// Why the task may not enter a scope (for the log): the scheduler's reason, else a task past its own exit or a reader/writer lock.
     #[inline]
-    pub fn nosleep_reason() -> &'static str { sched::irqctx::sleep_forbidden_reason().unwrap_or("task past its exit or inside a spin::RwLock") }
+    pub fn nosleep_reason() -> &'static str { sched::kalloc_wait_forbidden_reason().unwrap_or("may sleep") }
+    /// The task is past its own exit (a zombie closing files): the only no-scope case in which the mount refuses work.
+    #[inline]
+    pub fn nosleep_is_exit() -> bool { sched::kalloc_wait_forbidden_reason() == Some(sched::KALLOC_PAST_EXIT) }
     /// May the task enter a scope (is it allowed to sleep)?
     #[inline]
     pub fn can_noscope() -> bool { mm::slab::nofail::can_scope() }
@@ -137,6 +140,7 @@ mod imp {
     pub fn can_noscope() -> bool { false }
     /// The loadable module has no nofail scopes at all: nothing is refused for lack of one.
     pub fn has_nofail() -> bool { false }
+    pub fn nosleep_is_exit() -> bool { false }
     pub fn nosleep_reason() -> &'static str { "no nofail scopes in the module build" }
 
     /// Free physical memory in bytes (sizes the log-replay budget).
