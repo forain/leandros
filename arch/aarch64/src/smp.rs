@@ -429,6 +429,7 @@ aarch64_ap_entry:
     br    x3
 
 // ── Executing at kernel-virtual addresses from here on ───────────────────────
+.balign 64
 .global aarch64_ap_entry_high
 .type   aarch64_ap_entry_high, %function
 aarch64_ap_entry_high:

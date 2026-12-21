@@ -541,6 +541,7 @@ macro_rules! fault_stub {
     ($name:literal, $vector:literal, $push_zero:literal) => {
         core::arch::global_asm!(concat!(r#"
 .section .text, "ax", @progbits
+.balign 64
 .global "#, $name, r#"
 .type   "#, $name, r#", @function
 "#, $name, r#":
