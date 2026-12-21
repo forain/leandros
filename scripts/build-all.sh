@@ -418,11 +418,9 @@ create_disk_image() {
     echo "💽 Creating $arch disk image..."
     rm -f "$image_name"
     truncate -s 512M "$image_name"   # sparse: zero space costs no disk blocks
-    if command -v sgdisk &> /dev/null; then
-        sgdisk -n 1:2048:0 -t 1:ef00 "$image_name" >/dev/null 2>&1
-    else
-        printf "g\nn\n1\n2048\n\nt\n1\nw\n" | fdisk "$image_name" >/dev/null 2>&1 || true
-    fi
+    # GPT written in Python on every host: macOS sgdisk calls a system-wide sync(2)
+    # that hangs when any other write on the host is stuck.
+    python3 scripts/sparseimg.py gpt "$image_name"
     local temp_fat="temp_fat_$arch.img"
     rm -f "$temp_fat"
     mkfs.fat -C "$temp_fat" 491520 -F 32 -n LEANDROS >/dev/null 2>&1
