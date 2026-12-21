@@ -8,12 +8,15 @@
      orphaned command keeps it until it ends (no overlap, exactly one of two waiters builds);
   4. tclock.py prune keeps the current key, the newest N, anything touched within 72 h and any key whose build
      lock is held, even an old one; check.sh touches the sysroot dir it validates;
-  5. a dead run's $T.new.* sibling is removed by the next build.
+  5. a dead run's $T.new.* sibling is removed by the next build;
+  6. SIGINT to the caller's process group stops a script running `tclock run` (the command's group is gone,
+     the script does not carry on); grandchildren left behind by a finished command do not keep the lock.
 
 Usage: python3 scripts/toolchain/tclock_test.py
 """
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -156,6 +159,50 @@ def main():
         end_orphan = [float(l[2]) for l in lines if l[0] == "end" and l[1] == "orphan"]
         first_w = min(float(l[2]) for l in lines if l[0] == "start" and l[1] != "orphan")
         check("no waiter starts while the orphaned command still runs", bool(end_orphan) and first_w >= end_orphan[0] - 0.05)
+
+        # SIGINT to the caller's group: the script must stop and the command's group must be gone
+        lf2 = os.path.join(tmp, "y.lock")
+        pidf = os.path.join(tmp, "cmd.pid")
+        marker = os.path.join(tmp, "carried-on")
+        script = ("%s %s run %s -- sh -c 'echo $$ > %s; sleep 6 & wait'; echo $? > %s" %
+                  (sys.executable, tcl, lf2, pidf, marker))
+        t0 = time.time()
+        sh = subprocess.Popen(["bash", "-c", script], start_new_session=True)
+        for _ in range(50):
+            if os.path.exists(pidf) and open(pidf).read().strip():
+                break
+            time.sleep(0.1)
+        cpid = int(open(pidf).read().strip())
+        os.killpg(sh.pid, signal.SIGINT)
+        try:
+            sh.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(sh.pid, 9)
+            sh.wait()
+        time.sleep(0.5)
+        check("SIGINT to the caller's group ends the script early", time.time() - t0 < 4)
+        check("script does not carry on after SIGINT", not os.path.exists(marker))
+        try:
+            os.kill(cpid, 0)
+            alive = True
+        except OSError:
+            alive = False
+        check("the command's group is gone after SIGINT", not alive and not tclock.held(lf2))
+        try:
+            os.killpg(cpid, 9)   # clean up on a failing run (the command leads its own group)
+        except OSError:
+            pass
+
+        # a grandchild left behind by a finished command must not keep the lock
+        lf3 = os.path.join(tmp, "z.lock")
+        subprocess.run([sys.executable, tcl, "run", lf3, "--", "sh", "-c", "sleep 30 & echo $! > %s" % os.path.join(tmp, "gc.pid")])
+        t0 = time.time()
+        r = subprocess.run([sys.executable, tcl, "run", lf3, "--timeout", "5", "--", "true"], capture_output=True)
+        check("waiter gets the lock right after the holder exits (leftover grandchild)", r.returncode == 0 and time.time() - t0 < 3)
+        try:
+            os.kill(int(open(os.path.join(tmp, "gc.pid")).read()), 9)
+        except (OSError, ValueError):
+            pass
 
         # prune
         base = os.path.join(tmp, "pb")
