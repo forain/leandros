@@ -1,6 +1,6 @@
 D-Bus service activation: real `.service` file parsing, real spawning.
 
-Closes TODO.md item 10. Before this, `servicedirs` was parsed by
+Closes former work-tracker item 10. Before this, `servicedirs` was parsed by
 `config/mod.rs` (with passing unit tests) and then never read anywhere else:
 `list_activatable_names` returned `&[]`, `start_service_by_name` and
 `update_activation_environment` both unconditionally returned
@@ -57,7 +57,7 @@ What's added:
     branch): a plain method call to an unowned name should trigger
     activation per the spec, not just an explicit `StartServiceByName`.
     Implemented via `activate_if_activatable`, gated so the risk called
-    out in TODO.md is contained: it first does a **synchronous, zero-cost
+    out in the project board is contained: it first does a **synchronous, zero-cost
     HashMap lookup** (`is_activatable`) and returns `None` immediately, with
     no spawn attempt and no delay, for any name that isn't in the scanned
     service map. That is the overwhelming majority of unowned-name calls a

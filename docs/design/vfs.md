@@ -3,7 +3,7 @@
 ## Specials (FIFO, UNIX socket, character and block device nodes)
 
 Specials are served by the VFS; a filesystem only stores the inode. Device nodes are emitted by f2fs and tmpfs, named
-FIFOs by f2fs and tmpfs only (xfs is read-only and cannot create them; FUSE FIFOs are not served, see TODO.md). A
+FIFOs by f2fs and tmpfs only (xfs is read-only and cannot create them; FUSE FIFOs are not served, tracked on the project board). A
 mount server answers the open of a special inode with a negative reply (`fscore::proto`: `DEVNODE_BASE`, `FIFO_BASE`),
 decoded as `Opened::Special`; tmpfs entries take the same path inside the VFS.
 
