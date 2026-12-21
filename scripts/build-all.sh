@@ -501,7 +501,10 @@ build_doom() {
     # doom-$arch binary is still a shared, fixed path (mkfs-f2fs-populated.py
     # reads it by that name), but Makefile.leandros now links it atomically
     # (temp name + mv), so a concurrent reader never sees a torn file.
-    local objdir="$doom_dir/.obj-$(basename "$ROOT_DIR")-$arch"
+    # make does not see another compiler, so its version is part of the name.
+    local cv objdir
+    cv="$( (clang --version; ld.lld --version) 2>/dev/null | cksum | cut -d' ' -f1)"
+    objdir="$doom_dir/.obj-$(basename "$ROOT_DIR")-$arch-$cv"
     (
         cd "$doom_dir" || exit 1
         make -f Makefile.leandros ARCH="$arch" LEANDROS_ROOT="$ROOT_DIR" OBJDIR="$objdir" \
@@ -804,7 +807,23 @@ build_apk() {
     "$ROOT_DIR/scripts/musl/alpine-parity.sh" "$arch" || exit 1
 }
 
+# Extra rustflag for the musl programs built in SHARED sibling checkouts (../coreutils, ../bottom-leandros, ../brush,
+# ../disks-rs). Cargo does not see a changed libc.a/crt*.o/linker, and sysroot_guard.py cannot wipe a target dir other
+# trees are building in. Rustflags are part of cargo's fingerprint, so naming the sysroot there relinks them when it changes.
+sysroot_cfg() { # <arch>
+    local h; h="$(python3 -I "$ROOT_DIR/scripts/toolchain/sysroot_guard.py" hash "$1")" || return 1
+    echo "--cfg leandros_sysroot=\"$h\""
+}
+
 # Function to build bottom
+# keep_sibling_program <arch> <program>: copy a program just linked in a sibling checkout to target/sibling/<arch>/.
+# Every worktree builds in the siblings' one target directory, and cargo puts its own copy back at release/<program>
+# on every build: the image took whatever another worktree had linked last.
+keep_sibling_program() {
+    local arch="$1" from="$2" out="$ROOT_DIR/target/sibling/$1"
+    mkdir -p "$out" && cp -f "$from" "$out/.new-$(basename "$from")" && mv -f "$out/.new-$(basename "$from")" "$out/$(basename "$from")"
+}
+
 build_bottom() {
     local arch="$1"
     echo "📊 Building $arch bottom..."
@@ -821,8 +840,9 @@ build_bottom() {
     fi
     (
         cd "$bottom_dir" || exit 1
-        RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no" \
-        cargo $PINNED_TOOLCHAIN build --target "$target_triple" --release
+        RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no $(sysroot_cfg "$arch")" \
+        cargo $PINNED_TOOLCHAIN build --target "$target_triple" --release &&
+        keep_sibling_program "$arch" "target/$target_triple/release/btm"
     )
 
 }
@@ -860,9 +880,10 @@ build_coreutils() {
         # undefined at link time.
         env "$cc_var=$TOOLS_DIR/cc-$arch-musl.sh" \
             "$ar_var=$TOOLS_DIR/ar-musl.sh" \
-        RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no" \
+        RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no $(sysroot_cfg "$arch")" \
         cargo $PINNED_TOOLCHAIN build --target "$target_triple" --release \
-            --no-default-features --features feat_os_unix_musl
+            --no-default-features --features feat_os_unix_musl &&
+        keep_sibling_program "$arch" "target/$target_triple/release/coreutils"
     )
 }
 
@@ -904,8 +925,9 @@ build_brush() {
     fi
     (
         cd "$brush_dir" || exit 1
-        RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no" \
-        cargo $PINNED_TOOLCHAIN build -p brush-shell --target "$target_triple" --release
+        RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no $(sysroot_cfg "$arch")" \
+        cargo $PINNED_TOOLCHAIN build -p brush-shell --target "$target_triple" --release &&
+        keep_sibling_program "$arch" "target/$target_triple/release/brush"
     )
 }
 
@@ -1180,8 +1202,9 @@ build_disktester() {
     fi
     (
         cd "$disks_dir" || exit 1
-        RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no" \
-        cargo $PINNED_TOOLCHAIN build -p disktester --target "$target_triple" --release --locked
+        RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no $(sysroot_cfg "$arch")" \
+        cargo $PINNED_TOOLCHAIN build -p disktester --target "$target_triple" --release --locked &&
+        keep_sibling_program "$arch" "target/$target_triple/release/disktester"
     )
 }
 

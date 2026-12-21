@@ -22,13 +22,18 @@ case "${1:-both}" in
   *) echo "usage: $0 [aarch64|x86_64|both]" >&2; exit 2 ;;
 esac
 
+# The pinned nightly, not "+nightly": that is whatever the machine installed last, so two machines shipped
+# binaries of two compilers (1.97 and 1.99) for the same commit.
+PIN=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$(dirname "${BASH_SOURCE[0]}")/../../rust-toolchain.toml")
+[ -n "$PIN" ] || { echo "no channel in rust-toolchain.toml" >&2; exit 1; }
+
 for arch in "${ARCHES[@]}"; do
   target="${arch}-unknown-linux-musl"
   ( cd "$HERE" && \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     RUSTFLAGS="-C relocation-model=static" \
-    cargo +nightly build --release --locked --target "$target" )
+    cargo "+$PIN" build --release --locked --target "$target" )
   install -d "$SHIP/$arch/usr/libexec"
   install -m 0755 "$HERE/target/$target/release/leandros-sysbus" \
     "$SHIP/$arch/usr/libexec/leandros-sysbus"
