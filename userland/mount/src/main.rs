@@ -225,13 +225,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     }
 
     let mut r = mount(pos[0], pos[1], fstype, flags, if dlen == 0 { core::ptr::null() } else { data.as_ptr() });
-    // As mount(8) does: a read-write request on a write-protected device answers EROFS; say so and try again
-    // read-only. Only for a device source (/dev/...): a pseudo source ("none") that refuses read-write stays refused.
-    let src_is_dev = {
-        let p = pos[0];
-        *p == b'/' && *p.add(1) == b'd' && *p.add(2) == b'e' && *p.add(3) == b'v' && *p.add(4) == b'/'
-    };
-    if r < 0 && flags & MS_RDONLY == 0 && src_is_dev && !rw_explicit && leandros_libc::get_errno() == EROFS {
+    // As mount(8) does: a read-write request on a device or file system that can only be read answers EROFS; say so
+    // and try again read-only. Not after an explicit -o rw.
+    if r < 0 && flags & MS_RDONLY == 0 && !rw_explicit && leandros_libc::get_errno() == EROFS {
         let mut n = 0;
         while *pos[0].add(n) != 0 { n += 1; }
         err(b"mount: ");
