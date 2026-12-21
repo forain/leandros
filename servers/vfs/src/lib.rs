@@ -8388,6 +8388,7 @@ fn gen_lockstat() -> Option<VnodeKind> {
             ts::TIMEOUTS.load(Relaxed), ts::SERVICED.load(Relaxed), ts::COW_COPY.load(Relaxed), ts::COW_COPY_NS.load(Relaxed) / 1000,
             ts::COW_REUSE.load(Relaxed));
     }
+    let _ = writeln!(s, "tasktab cap {} grows {} grow_fails {}", mm::tasktab::cap(), mm::tasktab::grows(), mm::tasktab::grow_fails());
     sched::prof::fmt(&mut s);
     proc_snapshot(b"/tmp/.lockstat", s.as_bytes(), false)
 }

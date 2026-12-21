@@ -1069,8 +1069,7 @@ static CURRENT_SLOT: [crate::Pad<AtomicUsize>; MAX_CPUS] = [const { crate::Pad(A
 /// Per slot: parent tgid of a thread-group LEADER (0 = unknown / not a
 /// leader). Written by `RunQueue::note_ppid` under RUN_QUEUE; read lock-free by
 /// [`current_leader_ppid_fast`] so `getppid` skips the global lock (lane scwork).
-pub(crate) static SLOT_PPID: [AtomicU32; runqueue::MAX_TASKS] =
-    [const { AtomicU32::new(0) }; runqueue::MAX_TASKS];
+pub(crate) static SLOT_PPID: mm::tasktab::TaskArray<AtomicU32, 2, {runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
 
 /// The running task's parent tgid, when it is a thread-group leader whose
 /// mirror is set; `None` -> take the locked path.
@@ -8643,7 +8642,9 @@ pub fn fork_admission(new_process: bool) -> isize {
     // kernel stack, page tables and the first heap objects of a few forks racing.
     if mm::buddy::refuse_for_memory(KERNEL_STACK_SIZE / mm::buddy::PAGE_SIZE * 8) { return -12; }
     let pid = current_pid();
-    let rq = RUN_QUEUE.lock();
+    // Grow the task-table window before the slot is needed, outside RUN_QUEUE
+    // (a grow allocates and maps pages). One compare on the fast path.
+    let rq = lock_rq_room(TASKTAB_HEADROOM);
     if admit_locked(&rq, new_process) != 0 { return -11; }
     let Some(me) = rq.find_pid(pid) else { return 0 };
     if cgroup::fork_check(me.cgroup) != 0 { return -11; }
@@ -8677,6 +8678,9 @@ pub fn fork_admission(new_process: bool) -> isize {
 /// stable here.
 pub fn admit_locked(rq: &runqueue::RunQueue, new_process: bool) -> isize {
     if rq.len() >= runqueue::MAX_TASKS { return -11; }
+    // The window holds no slot beyond `cap()`: a lost grow race or a failed
+    // grow (no RAM) is EAGAIN, like Linux under memory pressure.
+    if rq.len() >= mm::tasktab::cap() { return -11; }
     if new_process && rq.process_count() + zombie_records() >= runqueue::MAX_PROCESSES { return -11; }
     0
 }
@@ -8687,6 +8691,37 @@ pub fn process_count() -> usize {
     RUN_QUEUE.lock().process_count()
 }
 
+/// Free slots `fork_admission` keeps mapped ahead of the live count.
+const TASKTAB_HEADROOM: usize = 64;
+
+/// Register the per-slot arrays that live in `mm::tasktab` and map the first
+/// chunk. Once, after `mm::kva::init` and before the first task is created.
+pub fn tasktab_init() -> bool {
+    slot::SCHED.register();
+    fsctx::tasktab_register();
+    SLOT_PPID.register();
+    signal::tasktab_register();
+    cpuq::LAST_PULL.register();
+    let ok = mm::tasktab::init();
+    if ok { fsctx::assert_zero_is_none(); }
+    ok
+}
+
+/// RUN_QUEUE, with `room` more slots mapped than tasks live (up to MAX_TASKS),
+/// unless growing the window failed. The enqueue holds take it with 1:
+/// more forks than `TASKTAB_HEADROOM` can be between `fork_admission` and their
+/// enqueue, and the last of them must grow the window, not answer EAGAIN.
+#[track_caller]
+pub(crate) fn lock_rq_room(room: usize) -> lockwatch::TrackedGuard<'static, runqueue::RunQueue> {
+    loop {
+        let rq = RUN_QUEUE.lock();
+        let need = (rq.len() + room).min(runqueue::MAX_TASKS);
+        if need <= mm::tasktab::cap() { return rq; }
+        drop(rq);
+        if !mm::tasktab::ensure((need + TASKTAB_HEADROOM).min(runqueue::MAX_TASKS)) { return RUN_QUEUE.lock(); }
+    }
+}
+
 pub fn spawn(entry: fn() -> !, _flags: usize) -> Option<Pid> {
     let pid = alloc_pid();
 
@@ -8694,7 +8729,7 @@ pub fn spawn(entry: fn() -> !, _flags: usize) -> Option<Pid> {
     let stack_size = KERNEL_STACK_SIZE;
 
     let task = Task::new_kernel(pid, entry as usize, stack_base, stack_size, 0);
-    let ok = RUN_QUEUE.lock().enqueue(task);
+    let ok = lock_rq_room(1).enqueue(task);
     if ok {
         wake_up_an_idle_cpu();
         Some(pid)
@@ -8723,7 +8758,7 @@ pub fn spawn_with_arg_named(func: extern "C" fn(usize) -> !, arg: usize, name: &
     task.sid = 0;
     task.pgid = 0;
     if !name.is_empty() { set_exe_path(pid, name); }
-    let ok = RUN_QUEUE.lock().enqueue(task);
+    let ok = lock_rq_room(1).enqueue(task);
     if ok {
         wake_up_an_idle_cpu();
         Some(pid)
@@ -8793,7 +8828,7 @@ pub fn spawn_user_with_address_space(entry_point: usize, sp: usize, as_: mm::vmm
     as_.owner_tgid.store(pid as usize, Ordering::Relaxed);
     task.address_space = Some(alloc::sync::Arc::new(as_));
 
-    let ok = RUN_QUEUE.lock().enqueue(task);
+    let ok = lock_rq_room(1).enqueue(task);
     if ok {
         wake_up_an_idle_cpu();
         Some(pid)
@@ -9543,7 +9578,7 @@ fn run_group_kill(code: i32) {
     loop {
         match kill_next_group_member(code) {
             GroupKillStep::Done        => break,
-            GroupKillStep::Reaped(pid) => run_exit_teardown(pid),
+            GroupKillStep::Reaped(pid) => { run_exit_teardown(pid); irq_window(); }
             GroupKillStep::Kicking     => { irq_window(); core::hint::spin_loop(); }
             GroupKillStep::Deferred(t) => deferred.wait(t),
         }
@@ -9690,7 +9725,7 @@ pub fn dethread_current_group() {
     loop {
         match kill_next_group_member_except(0, tgid) {
             GroupKillStep::Done        => break,
-            GroupKillStep::Reaped(p)   => run_exit_teardown(p),
+            GroupKillStep::Reaped(p)   => { run_exit_teardown(p); irq_window(); }
             GroupKillStep::Kicking     => { irq_window(); core::hint::spin_loop(); }
             GroupKillStep::Deferred(t) => deferred.wait(t),
         }
