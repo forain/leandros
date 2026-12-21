@@ -1175,6 +1175,32 @@ HOST_TIMEOUTS = {"usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsrecov.py": 1800,
 HOST_TIMEOUTS["batlowtest.py"] = 1500  # own line: the table above conflicts in every merge
 
 
+def flaky_evidence(rdir, cmd, attempt, r, fails):
+    """Keep the output of a failed attempt that is about to be retried: <rdir>/flaky/<nn>-<suite>.txt, bounded to
+    the last 400 lines plus every line containing FAIL. Returns the path (None when it cannot be written)."""
+    try:
+        d = os.path.join(rdir, "flaky")
+        os.makedirs(d, exist_ok=True)
+        nn = len(os.listdir(d)) + 1
+        name = re.sub(r"[^A-Za-z0-9_.-]+", "_", cmd).strip("_")[:60] or "suite"
+        lines = (r.get("output") or "").splitlines()
+        keep = set(range(max(0, len(lines) - 400), len(lines)))
+        keep |= {i for i, l in enumerate(lines) if "FAIL" in l}
+        path = os.path.join(d, f"{nn:02d}-{name}.txt")
+        with open(path, "w") as f:
+            f.write(f"suite: {cmd}\nattempt: {attempt}\nrc: {r.get('rc')} status: {r.get('status')} secs: {r.get('secs')} fails: {fails}\n"
+                    f"output: {len(keep)} of {len(lines)} lines (last 400 + every FAIL line)\n---\n")
+            prev = None
+            for i in sorted(keep):
+                if prev is not None and i != prev + 1:
+                    f.write("[...]\n")
+                f.write(lines[i] + "\n")
+                prev = i
+        return path
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def flake_ledger(c, arch, tries):
     """Append a suite that failed and then passed on the inline retry to the flake ledger (tsv: date, suite, arch, ref)."""
     path = os.environ.get("RUNTESTS_FLAKE_LEDGER", "/data/bq-logs/flake-ledger.tsv")
@@ -2270,10 +2296,13 @@ def main(argv, _claimed=False):
                 tries = 1
                 prev_tails = []
                 while not ok and tries <= _nretry and r["status"] != "skip":
-                    # inline retry (lane qflake): same image, fresh boot when the suite needs it. No evidence dir for a
-                    # failed attempt: a pass on retry leaves only the flake ledger line; if the last attempt fails too,
-                    # its single evidence dir carries the earlier attempts' output tails (attempts-tail.txt).
-                    print(f"--- retry {c}: attempt {tries}/{_nretry + 1} failed (rc={r['rc']} {r['status']} fails={fails}), retrying", flush=True)
+                    # inline retry (lane qflake): same image, fresh boot when the suite needs it. No fail/ evidence dir for
+                    # a failed attempt (lane flakeevid): its output is bounded and kept in <rdir>/flaky/<nn>-<suite>.txt, so
+                    # a pass on retry still leaves the evidence besides the flake ledger line; if the last attempt fails
+                    # too, its single evidence dir carries the earlier attempts' output tails (attempts-tail.txt).
+                    _fpath = flaky_evidence(rdir, c, tries, r, fails)
+                    print(f"--- retry {c}: attempt {tries}/{_nretry + 1} failed (rc={r['rc']} {r['status']} fails={fails}), retrying"
+                          + (f" (output kept: {_fpath})" if _fpath else ""), flush=True)
                     _tail = "".join(r["output"].splitlines(True)[-60:])
                     prev_tails.append(f"--- attempt {tries} (rc={r['rc']} {r['status']} fails={fails}), last 60 lines ---\n{_tail}\n")
                     if not self_boots(c) and not c.startswith(("host:", "rawline:")) and driver._qemu_pid() is not None:

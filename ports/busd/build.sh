@@ -99,22 +99,20 @@ for p in "$HERE"/*.patch; do
   echo "applying $(basename "$p")"
   patch -p1 --batch -d "$SRC.new/busd-$VERSION" < "$p" || { echo "busd: $(basename "$p") FAILED on a pristine tree" >&2; exit 1; }
 done
-rm -rf "$SRC"
-mv "$SRC.new/busd-$VERSION" "$SRC"
-rmdir "$SRC.new"
+NEW="$SRC.new/busd-$VERSION"
 # ports/ lives inside the repo, and the repo root is a cargo workspace that
 # does not list this tree as a member. Cargo refuses to build a package that
 # "believes it's in a workspace when it's not" rather than ignoring the outer
 # manifest, so the extracted crate is declared its own workspace root. (This
 # is invisible on a host where the crate is unpacked outside the repo, which
 # is why it only appeared when the build first ran on the Linux box.)
-printf '\n[workspace]\n' >> "$SRC/Cargo.toml"
+printf '\n[workspace]\n' >> "$NEW/Cargo.toml"
 
 # The repo-root .cargo/config.toml sets link-self-contained=no for musl targets
 # (clang/lld linker wrappers); config rustflags are concatenated, so without the explicit
 # =yes here rust-lld cannot find -lunwind/-lc (box build failure 2026-11-11).
-mkdir -p "$SRC/.cargo"
-cat > "$SRC/.cargo/config.toml" <<'CFG'
+mkdir -p "$NEW/.cargo"
+cat > "$NEW/.cargo/config.toml" <<'CFG'
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
 rustflags = ["-C", "relocation-model=static", "-C", "link-self-contained=yes"]
@@ -123,9 +121,36 @@ linker = "rust-lld"
 rustflags = ["-C", "relocation-model=static", "-C", "link-self-contained=yes"]
 CFG
 
+# Swap the fresh tree in only when it differs from the one already there (file by file, content and mode). A
+# re-extracted tree has new file times, and cargo rebuilds a path crate whose file times changed: about 60 s of
+# busd compile on every run of an unchanged tree. A changed crate, patch or config differs here and is swapped in.
+# (Files only in $SRC, such as the Cargo.lock cargo writes there, do not count as a difference.)
+_busd_same() {
+  [ -d "$SRC" ] || return 1
+  [ -z "$(diff -rq "$NEW" "$SRC" 2>&1 | grep -v "^Only in $SRC")" ] || return 1
+  [ "$(cd "$NEW" && find . -type f -perm -u+x | LC_ALL=C sort)" = "$(cd "$SRC" && find . -type f -perm -u+x | LC_ALL=C sort)" ]
+}
+if _busd_same; then
+  echo "busd: sources unchanged"
+else
+  rm -rf "$SRC"
+  mv "$NEW" "$SRC"
+fi
+rm -rf "$SRC.new"
+
 # Cargo target dir shared by all worktrees (cargo locks it), not per checkout.
-BUSD_TARGET="${LEANDROS_PORTS_CACHE:-$( [ "$(uname -s)" = Darwin ] && echo "$HOME/Library/Caches" || echo "${XDG_CACHE_HOME:-$HOME/.cache}")/leandros-ports}/busd-target"
+# One subdirectory per source content (version, patches, cargo config, this script): worktrees with different
+# patches never share a cargo fingerprint, so one cannot get the binary built from another's sources.
+BUSD_TARGET_BASE="${LEANDROS_PORTS_CACHE:-$( [ "$(uname -s)" = Darwin ] && echo "$HOME/Library/Caches" || echo "${XDG_CACHE_HOME:-$HOME/.cache}")/leandros-ports}/busd-target"
+BUSD_KEY=$( { echo "$VERSION"; cat "$HERE"/*.patch "$HERE/build.sh"; } | sha256sum 2>/dev/null | cut -c1-12 || true )
+[ -n "$BUSD_KEY" ] || BUSD_KEY=$( { echo "$VERSION"; cat "$HERE"/*.patch "$HERE/build.sh"; } | shasum -a 256 | cut -c1-12 )
+BUSD_TARGET="$BUSD_TARGET_BASE/$BUSD_KEY"
 mkdir -p "$BUSD_TARGET"
+touch "$BUSD_TARGET"
+# keep the newest few content dirs
+ls -1dt "$BUSD_TARGET_BASE"/[0-9a-f]*/ 2>/dev/null | grep -E '/[0-9a-f]{12}/$' | tail -n +5 | while read -r _old; do
+  [ "${_old%/}" = "$BUSD_TARGET" ] || rm -rf "$_old"
+done
 
 # The pinned nightly, not "+nightly": that is whatever the machine installed last, so two machines shipped
 # binaries of two compilers (1.97 and 1.99) for the same commit.
@@ -134,10 +159,14 @@ PIN=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$(dirname "${BASH_SOURCE[0]}")/../.
 
 for arch in "${ARCHES[@]}"; do
   target="${arch}-unknown-linux-musl"
-  ( cd "$SRC" && CARGO_TARGET_DIR="$BUSD_TARGET" cargo "+$PIN" build --release --target "$target" )
+  # --artifact-dir: cargo copies the binary while it holds the target dir's lock. $BUSD_TARGET/.../busd itself may
+  # already be another worktree's build (other patches) by the time it is installed here.
+  rm -rf "$WORK/out-$arch"
+  ( cd "$SRC" && CARGO_TARGET_DIR="$BUSD_TARGET" cargo "+$PIN" build --release --target "$target" \
+      -Z unstable-options --artifact-dir "$WORK/out-$arch" )
   install -d "$SHIP/$arch/usr/libexec" "$SHIP/$arch/usr/bin" \
              "$SHIP/$arch/usr/share/dbus-1" "$SHIP/$arch/usr/share/dbus-1/services"
-  install -m 0755 "$BUSD_TARGET/$target/release/busd" \
+  install -m 0755 "$WORK/out-$arch/busd" \
     "$SHIP/$arch/usr/libexec/busd"
   # Arch-independent, but staged per-arch because mkfs walks one arch root.
   install -m 0755 "$PKG/dbus-run-session" "$SHIP/$arch/usr/bin/dbus-run-session"
