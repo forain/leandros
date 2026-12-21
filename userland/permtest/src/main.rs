@@ -3,7 +3,7 @@
 //! Until 2026-09 the only permission check in the tree was open(2) of an
 //! inode that already existed: path traversal read no mode on any component,
 //! creating or removing an entry checked only that the parent existed, and
-//! AF_UNIX connect discarded the caller (TODO.md, "Filesystem permissions are
+//! AF_UNIX connect discarded the caller (project board, "Filesystem permissions are
 //! enforced on ONE operation only"). This test pins the POSIX rules the VFS
 //! (tmpfs) and the f2fs server now share through `xattr::may_access`:
 //!

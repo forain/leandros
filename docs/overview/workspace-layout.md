@@ -55,7 +55,7 @@ The sandboxing work adds two more `lib/` crates: [`lib/seccomp-bpf`](../../lib/s
 | [`targets/`](../../targets) | Custom target specs: `*-unknown-kernel.json` for the kernel, `x86_64-unknown-leandros.json` for the hard-float leandros-libc (DOOM). |
 | [`limine/`](../../limine) | `limine.conf` copied into the boot image. |
 | [`docs/`](../README.md) | This handbook and the historic [design records](../design/README.md). |
-| [`TODO.md`](../../TODO.md) | The live tracker of open work. |
+| [Project board](https://github.com/users/forain/projects/1) | The live tracker of open work (not a file in the tree). |
 
 Build outputs land in the repository root and are gitignored: `leandros-limine-<arch>.img` (the boot image), `f2fs-data0-<arch>.img` (the populated root volume) and `f2fs-data1-<arch>.img` (the persistent `/home` volume, kept across builds), `initrd-<arch>.cpio[.gz]`, and `target/final-<arch>/` (kernel ELFs and direct-boot binaries).
 

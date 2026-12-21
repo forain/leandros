@@ -1864,7 +1864,7 @@ pub fn dispatch(
     // and network server runs in kernel context off the back of one. Checking
     // here costs a mask and a compare, and it is the difference between an
     // overflow being named at the syscall that caused it and it being a page
-    // fault somewhere else, minutes later, on a different task (TODO.md #15).
+    // fault somewhere else, minutes later, on a different task (former work-tracker item 15).
     if !sched::check_kernel_stack() {
         sched::report_stack_overflow(current_pid(), number);
         sched::exit_group(-1);
@@ -15391,7 +15391,7 @@ fn vfs_close_all_for(pid: u32) {
     tty_server::vt::cleanup_pid(pid);
     // An EVIOCGRAB held by a process that just died would silence the node for
     // everyone, and a grabbed node produces no events for `broadcast` to
-    // self-heal on. See TODO.md item 20.
+    // self-heal on. See former work-tracker item 20.
     evdev_server::cleanup_pid(pid);
     stdio_flags_close_all(pid);
 }
@@ -15858,7 +15858,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // through `drm_device_interface::out_fence_register`; the DRM tick adds one
     // to it when the host retires that fence. It used to be minted pre-signalled,
     // which was true only while `submit` busy-spun for the reply — the
-    // dependency TODO.md's FENCE_FD_OUT note warned about, now paid.
+    // dependency the former work tracker's FENCE_FD_OUT note warned about, now paid.
     //
     // ORDERING follows upstream `virtio_gpu_execbuffer_ioctl`: reserve the out
     // fence BEFORE submitting, so a submission is never charged for an fd-table

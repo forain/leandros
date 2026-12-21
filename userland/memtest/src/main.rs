@@ -1,4 +1,4 @@
-//! memtest — regression coverage for TODO.md Phase 6 (memory management):
+//! memtest — regression coverage for former work-tracker Phase 6 (memory management):
 //! fork()/CoW page isolation, mremap-grow content preservation, buddy
 //! coalescing under alloc/free churn, and MAP_SHARED fork visibility.
 //!
