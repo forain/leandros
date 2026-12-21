@@ -152,11 +152,16 @@ fn starve_scan(m: &mut Starve, now: u64, rows: &[(u32, u32, bool)], csw: impl Fn
 
 fn check_starved(m: &mut Starve) {
     let now = sched::monotonic_ns();
-    let mut rows = alloc::vec![sched::TaskCensusRow::empty(); 512];
+    // A scan that cannot get its buffer is skipped (the next one tries again): no abort under fragmented memory.
+    let mut rows: alloc::vec::Vec<sched::TaskCensusRow> = alloc::vec::Vec::new();
+    if rows.try_reserve_exact(512).is_err() { return; }
+    rows.resize(512, sched::TaskCensusRow::empty());
     let n = sched::task_rows(&mut rows);
     if n == usize::MAX { return; }
     // task_rows: state 0 = Ready and not on a CPU.
-    let v: alloc::vec::Vec<(u32, u32, bool)> = rows[..n].iter().map(|r| (r.pid, r.tgid, r.state == 0)).collect();
+    let mut v: alloc::vec::Vec<(u32, u32, bool)> = alloc::vec::Vec::new();
+    if v.try_reserve_exact(n).is_err() { return; }
+    v.extend(rows[..n].iter().map(|r| (r.pid, r.tgid, r.state == 0)));
     let hits = starve_scan(m, now, &v, sched::thread_csw_try);
     if hits.is_empty() { return; }
     let mut s = String::new();
