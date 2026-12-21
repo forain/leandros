@@ -3095,7 +3095,8 @@ unsafe fn test_socketpair_shutdown_wr_half_close() -> bool {
     dbg2(b"[shwr] read(a)=%d errno=%d (want 2)\n\0", ra as i64, get_errno() as i64);
 
     // Our write direction is the one that is gone — EPIPE, never EBADF.
-    let wa = write(a, b"x".as_ptr(), 1);
+    // MSG_NOSIGNAL: a plain write would also raise SIGPIPE, as on Linux.
+    let wa = raw_send(a, b"x".as_ptr(), 1, 0x4000);
     let wa_errno = get_errno();
     dbg2(b"[shwr] write(a)=%d errno=%d (want -1 / EPIPE 32)\n\0", wa as i64, wa_errno as i64);
 
