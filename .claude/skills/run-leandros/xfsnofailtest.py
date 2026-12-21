@@ -12,6 +12,7 @@ import os, re, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+# SELF_BOOTS: runtests.self_boots() looks for this marker (or '"start"') in the script text; the boot itself is in xfsrwmnt.boot().
 import xfsrwmnt as X  # noqa: E402
 
 
