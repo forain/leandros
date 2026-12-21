@@ -34,11 +34,14 @@ os.environ["LEANDROS_STALE_NO_SYSROOT"] = "0"
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "toolchain"))
 import sysroot_guard as sg
 with tempfile.TemporaryDirectory() as d:
-    tc = os.path.join(d, "tc"); os.environ["LEANDROS_TOOLCHAIN"] = tc
+    tc0 = os.path.join(d, "tc"); os.environ["LEANDROS_TOOLCHAIN"] = tc0
+    repo = os.path.join(d, "repo"); os.makedirs(os.path.join(repo, "scripts", "toolchain")); os.makedirs(os.path.join(repo, "ports", "alpine"))
+    open(os.path.join(repo, "ports", "alpine", "toolchain.lock"), "w").write("lock-A")
+    sys.modules["sysroot_guard"].REPO = repo
+    tc = sg.toolchain_root(repo)
     lib = os.path.join(tc, "aarch64", "sysroot", "usr", "lib"); os.makedirs(lib)
     open(os.path.join(tc, "aarch64", "stamp"), "w").write("s1")
     open(os.path.join(lib, "libc.a"), "w").write("musl-A")
-    repo = os.path.join(d, "repo"); os.makedirs(os.path.join(repo, "scripts", "toolchain"))
     tgt = os.path.join(repo, "userland", "app", "target", "aarch64-unknown-linux-musl")
     os.makedirs(os.path.join(tgt, "release")); b = os.path.join(tgt, "release", "app")
     open(b, "w").write("bin")

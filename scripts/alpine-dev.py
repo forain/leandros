@@ -33,15 +33,19 @@ def bases(p):
     return [d.split("=")[0] for d in p["deps"] if re.match(r"^[a-z0-9][\w.+-]*=", d) and not d.startswith(("so:", "pc:", "cmd:"))]
 
 
+def out_of_step(n, ver, q, lock):
+    """Locked runtime packages the -dev package n (at ver) pairs with that sit at another version."""
+    return [(b, lock[b]["ver"]) for b in bases(q) if b in lock and lock[b]["ver"] != ver]
+
+
 def cmd_lock(arch):
     lock, _, _ = lk.read_lock(arch)
     idx = lk.load_index(arch, True)
     out = {}
     for n in lk.read_list(os.path.join(lk.ADIR, "devworld")):
         q = idx.get(n) or lk.die("devworld package %s is not in the index" % n)
-        for b in bases(q):
-            if b in lock and lock[b]["ver"] != q["ver"]:
-                lk.die("%s %s is out of step with locked %s %s; refresh the lock" % (n, q["ver"], b, lock[b]["ver"]))
+        for b, v in out_of_step(n, q["ver"], q, lock):
+            lk.die("%s %s is out of step with locked %s %s; refresh the lock" % (n, q["ver"], b, v))
         e = {"name": n, "ver": q["ver"], "repo": q["repo"], "C": q["C"], "sha256": "", "scripts": []}
         f = lk.apk_path(arch, e)
         if not os.path.exists(f):
@@ -86,6 +90,8 @@ def trees(arch):
             lk.download("%s/%s" % (lk.repo_url(p["repo"], arch), lk.apk_name(p)), f)
         if lk.sha256_file(f) != p["sha256"]:
             sys.exit("alpine-dev: %s sha256 differs from %s" % (lk.apk_name(p), devlock_path(arch)))
+        for b, v in out_of_step(n, p["ver"], idx[n], lock):   # a stale devlock must not stage headers of another version than the image's libraries
+            sys.exit("alpine-dev: %s %s in %s is out of step with locked %s %s; run alpine-dev.py lock %s" % (n, p["ver"], devlock_path(arch), b, v, arch))
         want[n] = p
         for b in bases(idx[n]):
             if b in lock:

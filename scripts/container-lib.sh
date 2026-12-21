@@ -111,7 +111,11 @@ leandros_port_srchash() {
 # leandros_port_record PORTDIR ARCH: after a successful build, record the source
 # hash the tree was built from, so any machine can prove the tree is current.
 leandros_port_record() {
-  [ -d "$1/out/$2" ] && leandros_port_srchash "$1" > "$1/out/$2/.srchash"
+  [ -d "$1/out/$2" ] || return 1
+  # An out tree holding only dotfiles (.stamp) is not a build: recording its hash
+  # let the farm port cache serve it as "current" and ship an image without the port.
+  [ -n "$(find "$1/out/$2" -type f ! -name '.*' 2>/dev/null | head -n 1)" ] || return 1
+  leandros_port_srchash "$1" > "$1/out/$2/.srchash"
 }
 
 # leandros_port_fresh PORTDIR ARCH: true iff out/ARCH is provably current: its
