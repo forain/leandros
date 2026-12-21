@@ -8333,7 +8333,15 @@ fn gen_kmemstat() -> Option<VnodeKind> {
             for k in n..d.len() { if self.p < self.buf.len() { self.buf[self.p] = d[k]; self.p += 1; } }
         }
     }
-    let mut w = W { buf: try_zeroed(KMEMSTAT_MAX)?, p: 0 };
+    // Under memory pressure the buffer shrinks (the text then stops at its end, as the old fixed 32 KiB slot did):
+    // the file that diagnoses memory trouble must stay readable when memory is short and fragmented.
+    let mut sz = KMEMSTAT_MAX;
+    let buf = loop {
+        if let Some(b) = try_zeroed(sz) { break b; }
+        if sz <= 4096 { return None; }
+        sz /= 2;
+    };
+    let mut w = W { buf, p: 0 };
     w.s("total_pages "); w.i(mm::buddy::total_pages() as isize);
     w.s("\nfree_pages "); w.i(mm::buddy::free_pages() as isize);
     w.s("\nkstack_parked "); w.i(mm::kstack::parked() as isize);

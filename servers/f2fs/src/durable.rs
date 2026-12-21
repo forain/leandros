@@ -546,8 +546,12 @@ fn commit_pack(dev: usize, big: bool, cp_blkno: u64, payload: u32, cp_buf: &[u8;
     // block is in copy 0 (rewritten each time: the other pack may hold the
     // bits a Linux checkpoint left there).
     if payload > 0 {
-        let z = alloc::vec![0u8; payload as usize * BLOCK_SIZE];
-        if !dws(dev, cp_blkno + 1, &z, cmds) { return (false, false); }
+        // zero blocks, one at a time from the stack: no contiguous heap block on fragmented memory
+        let z = [0u8; BLOCK_SIZE];
+        for i in 0..payload as u64 {
+            *cmds += 1;
+            if !dw(dev, cp_blkno + 1 + i, &z) { return (false, false); }
+        }
     }
     if !(write_tail(dev, tail_at, cp_buf, zero, sums, cmds) && dflush(dev)) { return (false, false); }
     let real = crate::lxchain::head_block(cp_buf, true);
