@@ -1,76 +1,107 @@
 #!/usr/bin/env python3
 """Portable mutual exclusion and pruning for the musl sysroot dirs (macOS has no flock(1)).
 
-  tclock.py run <lockdir> [--timeout S] -- cmd args...   run cmd while holding the mkdir lock <lockdir>
+  tclock.py run <lockfile> [--timeout S] -- cmd args...   run cmd while holding an flock on <lockfile>
   tclock.py prune <base> <keep-key> [--keep N] [--min-age-h H]
                                   remove old <base>/lock-* sysroot dirs: never keep-key, never the N newest
-                                  (default 3), never one touched within H hours (default 24: a build in use
-                                  touches its dir through mk-sysroot.sh)
+                                  (default 3), never one touched within H hours (default 72; check.sh touches
+                                  the dir of every toolchain that passes), never one whose build lock
+                                  <base>/.mk-<key>.lock is held
 
-The lock is a directory holding a `pid` file. A lock whose pid is dead (or that has no pid file and is older
-than 30 s) is stale: it is removed and taken over. Waiting prints a line every 30 s.
+The lock is fcntl.flock on a lock file that is never removed: the kernel releases it when the holder dies
+(SIGKILL included), so there is no stale-lock logic and no takeover race. The command runs in the holder's own
+process group and inherits the locked descriptor: when the holder dies the lock stays held until the command's
+processes are gone, and a normal exit, a signal or the death of the holder's parent kills the whole group.
+Waiting prints a line every 30 s.
 """
+import fcntl
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
 
 
-def _alive(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def _stale(lockdir):
-    try:
-        pid = int(open(os.path.join(lockdir, "pid")).read().strip())
-    except (OSError, ValueError):
-        try:
-            return time.time() - os.stat(lockdir).st_mtime > 30   # owner died between mkdir and pid write
-        except OSError:
-            return False
-    return not _alive(pid)
-
-
-def acquire(lockdir, timeout=3600, poll=0.2):
+def acquire(lockfile, timeout=3600, poll=0.2):
+    """Open lockfile and take its exclusive flock; returns the open fd (the lock lives as long as it is open)."""
+    fd = os.open(lockfile, os.O_RDWR | os.O_CREAT, 0o644)
     t0 = last = time.time()
     while True:
         try:
-            os.mkdir(lockdir)
-        except FileExistsError:
-            if _stale(lockdir):
-                # take over: rename first so two waiters cannot both remove a lock the other just took
-                g = "%s.stale.%d" % (lockdir, os.getpid())
-                try:
-                    os.rename(lockdir, g)
-                except OSError:
-                    continue
-                shutil.rmtree(g, ignore_errors=True)
-                print("tclock: removed stale lock %s" % lockdir, file=sys.stderr, flush=True)
-                continue
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
             if time.time() - t0 > timeout:
-                raise TimeoutError("tclock: timeout waiting for %s" % lockdir)
+                os.close(fd)
+                raise TimeoutError("tclock: timeout waiting for %s" % lockfile)
             if time.time() - last > 30:
                 last = time.time()
-                print("tclock: waiting for %s" % lockdir, file=sys.stderr, flush=True)
+                print("tclock: waiting for %s" % lockfile, file=sys.stderr, flush=True)
             time.sleep(poll)
-            continue
-        with open(os.path.join(lockdir, "pid"), "w") as f:
-            f.write("%d\n" % os.getpid())
-        return
 
 
-def release(lockdir):
-    shutil.rmtree(lockdir, ignore_errors=True)
+def release(fd):
+    os.close(fd)
 
 
-def prune(base, keep_key, keep=3, min_age_h=24.0):
+def held(lockfile):
+    """True when some process holds the flock on lockfile."""
+    try:
+        fd = os.open(lockfile, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def run(lockfile, cmd, timeout=3600):
+    fd = acquire(lockfile, timeout)
+    try:
+        os.setpgrp()   # the command and its children share this group: one killpg ends them all
+    except OSError:
+        pass
+    pg = os.getpgrp()
+    ppid = os.getppid()
+
+    def killgrp(*_):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            os.killpg(pg, signal.SIGTERM)
+        except OSError:
+            pass
+        time.sleep(0.3)
+        try:
+            os.killpg(pg, signal.SIGKILL)
+        except OSError:
+            pass
+        os._exit(143)
+
+    for sg in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sg, killgrp)
+    os.set_inheritable(fd, True)   # the command keeps the lock if this process is killed
+    p = subprocess.Popen(cmd, pass_fds=(fd,))
+    try:
+        while True:
+            try:
+                return p.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                if os.getppid() != ppid:   # whoever started us is gone (Ctrl-C hits their group, not ours)
+                    killgrp()
+    finally:
+        try:
+            os.killpg(pg, signal.SIGKILL) if p.poll() is None else None
+        except OSError:
+            pass
+        release(fd)
+
+
+def prune(base, keep_key, keep=3, min_age_h=72.0):
     ents = []
     for n in os.listdir(base):
         p = os.path.join(base, n)
@@ -80,6 +111,8 @@ def prune(base, keep_key, keep=3, min_age_h=24.0):
     gone = []
     for i, (mt, n) in enumerate(ents):
         if n == "lock-" + keep_key or i < keep or time.time() - mt < min_age_h * 3600:
+            continue
+        if held(os.path.join(base, ".mk-%s.lock" % n[5:])):   # a build holds this sysroot's lock
             continue
         shutil.rmtree(os.path.join(base, n), ignore_errors=True)
         gone.append(n)
@@ -96,13 +129,9 @@ def main(a):
         if not rest:
             sys.exit(__doc__)
         os.makedirs(os.path.dirname(os.path.abspath(lockdir)), exist_ok=True)
-        acquire(lockdir, timeout)
-        try:
-            return subprocess.call(rest)
-        finally:
-            release(lockdir)
+        return run(lockdir, rest, timeout)
     if len(a) >= 3 and a[0] == "prune":
-        keep, age, rest = 3, 24.0, a[3:]
+        keep, age, rest = 3, 72.0, a[3:]
         while rest:
             if rest[0] == "--keep":
                 keep = int(rest[1])

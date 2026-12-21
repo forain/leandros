@@ -17,16 +17,16 @@ resource=$rc
 lock=$(tc_sha256 "$TC_REPO/ports/alpine/toolchain.lock")
 lld=$LLD"
 # Several trees/shards build at once and there is no flock on macOS: serialise per toolchain.lock key with a
-# mkdir lock (tclock.py, stale-pid recovery). The up-to-date check below is repeated inside the lock.
+# flock (tclock.py). The up-to-date check below is repeated inside the lock.
 if [ -z "${TC_MK_LOCKED:-}" ]; then
     if [ -f "$T/stamp" ] && [ "$(cat "$T/stamp")" = "$want" ] && { [ -x "$LLD" ] || [ "$LLD" != "$TC_ROOT/bin/ld.lld" ]; }; then
-        touch "$TC_ROOT" 2>/dev/null || true   # mark in use (tclock.py prune keeps dirs touched in the last 24 h)
+        touch "$TC_ROOT" 2>/dev/null || true   # mark in use (tclock.py prune keeps dirs touched in the last 72 h)
         echo "toolchain $arch: up to date"; exit 0
     fi
     mkdir -p "$TC_BASE"
     export TC_MK_LOCKED=1
-    python3 -I "$TC_SRC/tclock.py" run "$TC_BASE/.mk-$TC_LOCK_KEY.lockd" -- "$TC_SRC/mk-sysroot.sh" "$arch" || exit $?
-    python3 -I "$TC_SRC/tclock.py" run "$TC_BASE/.prune.lockd" -- python3 -I "$TC_SRC/tclock.py" prune "$TC_BASE" "$TC_LOCK_KEY" || true
+    python3 -I "$TC_SRC/tclock.py" run "$TC_BASE/.mk-$TC_LOCK_KEY.lock" -- "$TC_SRC/mk-sysroot.sh" "$arch" || exit $?
+    python3 -I "$TC_SRC/tclock.py" run "$TC_BASE/.prune.lock" -- python3 -I "$TC_SRC/tclock.py" prune "$TC_BASE" "$TC_LOCK_KEY" || true
     exit 0
 fi
 mkdir -p "$TC_ROOT"
@@ -43,6 +43,8 @@ if [ ! -x "$LLD" ] && [ "$LLD" = "$TC_ROOT/bin/ld.lld" ]; then
     chmod +x "$TC_ROOT/bin/ld.lld"
 fi
 if [ -f "$T/stamp" ] && [ "$(cat "$T/stamp")" = "$want" ]; then touch "$TC_ROOT"; echo "toolchain $arch: up to date"; exit 0; fi
+# the build lock is held: any $T.new.* sibling is a dead earlier run (never inside $T, which is replaced below)
+for d in "$T".new.*; do [ -e "$d" ] && rm -rf "$d"; done
 tmp=$T.new.$$
 rm -rf "$tmp"; mkdir -p "$tmp/x" "$tmp/sysroot" "$tmp/resource"
 python3 -I "$TC_SRC/toolchain-lock.py" extract "$arch" "$tmp/x" >/dev/null
