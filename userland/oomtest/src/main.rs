@@ -1173,7 +1173,7 @@ fn case_xfsnofail(path: &str) -> u32 {
     let get = |k: &Kmem, n: &str| k.ctr.get(n).copied().unwrap_or(-1);
     let a = kmem();
     if get(&a, "oom_nofail_entered") < 0 { return fail("xfsnofail", "oom_nofail_entered missing".to_string()); }
-    let f = match std::fs::OpenOptions::new().read(true).write(true).open(path) { Ok(f) => f, Err(e) => return fail("xfsnofail", format!("open {path}: {e}")) };
+    let f = match std::fs::File::open(path) /* read-only: the mount takes no data writes; fchmod and fsync work on it */ { Ok(f) => f, Err(e) => return fail("xfsnofail", format!("open {path}: {e}")) };
     let (mut ok, mut enomem, mut bad) = (0u32, 0u32, 0u32);
     for i in 0..300u32 {
         let mode = if i % 2 == 0 { 0o600 } else { 0o640 };

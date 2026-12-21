@@ -29,7 +29,7 @@ def main():
             return 1
         out = X.guest("A=$(findl nfa); mkdir -p /mnt/a; mount -t xfs $A /mnt/a; echo MNT=$?; "
                       "/bin/oomtest xfsnofail /mnt/a/f1; echo OOMRC=$?; "
-                      "umount /mnt/a; echo UMNT=$?; "
+                      "umount /mnt/a; echo UMNT=$?; sleep 3; "
                       "echo K=\"$(dmesg | grep -E 'XFS\\] (mounted|read-write|nofail|unmounted)|SHUT DOWN|nofail\\]' | grep -v cmdline)\"; echo END", timeout=600)
         print(out.strip()[-2500:])
         X.check("rw mount, umount succeed", X.val(out, "MNT") == "0" and X.val(out, "UMNT") == "0", out)
