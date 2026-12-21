@@ -153,7 +153,7 @@ fn alloc_range(st: &mut State, pages: usize) -> Option<usize> {
             return Some(KVA_BASE + off);
         }
     }
-    let total = (KVA_SIZE - KSTACK_RESERVE) / PAGE;
+    let total = (KVA_SIZE - KSTACK_RESERVE - crate::tasktab::SIZE) / PAGE;
     if st.cursor / PAGE + need <= total {
         let off = st.cursor;
         st.cursor += need * PAGE;
@@ -297,6 +297,15 @@ pub fn unmap_and_free(va: usize, frames: &[(usize, usize)]) -> bool {
         drain(false);
     }
     true
+}
+
+/// Hand over buddy blocks `(phys, order)` whose kernel mapping is gone but whose flush `t` timed out:
+/// they are freed by a later [`drain`], once every CPU of the ticket has acknowledged.
+pub fn park_frames(t: crate::paging::FlushTicket, frames: Vec<(usize, usize)>) {
+    STATE.lock().parked.push(Parked {
+        t, ranges: Vec::new(), frames: frames.into_iter().map(|(p, o)| (p, o, buddy_free as FreeFn)).collect(),
+    });
+    PARKED_LEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Put the older `keep` entries in front of `cur` (entries pushed meanwhile) so `cur.last()` stays the newest.

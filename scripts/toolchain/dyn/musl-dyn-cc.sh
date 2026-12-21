@@ -10,7 +10,7 @@ arch=$1 lang=$2; shift 2
 T=$TC_ROOT/$arch
 [ -f "$T/stamp" ] || { echo "toolchain: $T missing; run scripts/toolchain/mk-sysroot.sh $arch" >&2; exit 1; }
 if [ -z "${DYN_SYSROOT:-}" ]; then
-    DYN_SYSROOT=${LEANDROS_ARTIFACTS:-$(cd "$TC_ROOT/.." && pwd)}/m3-gl-stack/sysroot-$arch
+    DYN_SYSROOT=${LEANDROS_ARTIFACTS:-$(cd "$TC_BASE/.." && pwd)}/m3-gl-stack/sysroot-$arch
 fi
 [ -d "$DYN_SYSROOT/usr/lib" ] || { echo "toolchain: dynamic sysroot $DYN_SYSROOT missing (set DYN_SYSROOT)" >&2; exit 1; }
 args=() skip=0 opt=0 link=1

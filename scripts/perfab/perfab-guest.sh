@@ -59,6 +59,7 @@ for g in $GROUPS_; do
     micro)
         for c in syscall ctxsw futex fork mmap clock; do run1 "$c" "$B" "$c" "$m"; done
         run1 forkx "$B" forkx "$m" "$B-dyn" "$B-big"
+        run1 thread "$B" thread "$m"; run1 spawnk "$B" spawnk "$m" 1000
         run1 mmapmt "$B" mmapmt "$m"
         run1 fault "$B" fault; run1 sleepjitter "$B" sleepjitter
         run1 memcpy "$B" memcpy; run1 stream1 "$B" stream 1; run1 stream2 "$B" stream 2

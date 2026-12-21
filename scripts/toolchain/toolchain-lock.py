@@ -72,7 +72,7 @@ def extract(arch, dest):
         p = ent[arch][n]
         f = A.apk_path(arch, p)
         if not os.path.exists(f):
-            A.download("%s/%s/%s/%s/%s" % (A.MIRROR, rel, p["repo"], arch, A.apk_name(p)), f)
+            A.download("%s/%s/%s/%s/%s" % (A.MIRROR, rel, p["repo"], arch, A.apk_name(p)), f, p["sha256"])
         got = A.sha256_file(f)
         if got != p["sha256"]:
             os.unlink(f)

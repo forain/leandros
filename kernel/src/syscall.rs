@@ -1864,7 +1864,7 @@ pub fn dispatch(
     // and network server runs in kernel context off the back of one. Checking
     // here costs a mask and a compare, and it is the difference between an
     // overflow being named at the syscall that caused it and it being a page
-    // fault somewhere else, minutes later, on a different task (TODO.md #15).
+    // fault somewhere else, minutes later, on a different task (former work-tracker item 15).
     if !sched::check_kernel_stack() {
         sched::report_stack_overflow(current_pid(), number);
         sched::exit_group(-1);
@@ -3024,6 +3024,19 @@ const MAP_MAX_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 const ANON_MAP_MAX_BYTES: usize = 64 * 1024 * 1024 * 1024;
 const FILE_LAZY_MAP_MAX_BYTES: usize = 64 * 1024 * 1024 * 1024;
 
+/// A fresh mapping made with no access rights (PROT_NONE) is recorded as
+/// such and holds no accessible page-table entry. Called under the same
+/// address-space hold that created the mapping: `mprotect` to NONE drops
+/// every installed PTE and flushes the range, and lazy mappings (no PTE yet)
+/// only need their protection recorded so the fault path refuses them.
+fn mmap_none_fixup(as_: &mut mm::vmm::AddressSpace, at: usize, len: usize, prot: usize, ok: bool) -> bool {
+    if !ok || prot & 7 != 0 { return ok; }
+    if as_.mprotect(at, len, 0) { return true; }
+    // Cannot happen (no split, no W^X); never leave the fresh mapping accessible.
+    as_.unmap_range(at, len);
+    false
+}
+
 /// Translate Linux `mmap(2)` `prot` bits to kernel `PageFlags`.
 pub(crate) fn prot_to_page_flags(prot: usize) -> PageFlags {
     const PROT_WRITE: usize = 2;
@@ -3481,6 +3494,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                     as_.map_shared_frames(at, frames, dev_flags)
                 }
             };
+            let ok = mmap_none_fixup(as_, at, len, prot, ok);
             Some((ok, at))
         });
         if let Some(f) = &pinned { if !pins_consumed { release_pins(f); } }
@@ -3543,7 +3557,8 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                         } else {
                             match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
                         };
-                        Some((as_.map_shared_vmo_lazy(at, len, page_flags, vmo_id, off as u64), at))
+                        let ok = as_.map_shared_vmo_lazy(at, len, page_flags, vmo_id, off as u64);
+                        Some((mmap_none_fixup(as_, at, len, prot, ok), at))
                     });
                     return match placed {
                         Some(Some((true, at))) => at as isize,
@@ -3581,6 +3596,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                         };
                         // Named by its object: truncation, mremap growth and
                         // /proc/<pid>/maps find it through this.
+                        let ok = mmap_none_fixup(as_, at, len, prot, ok);
                         if ok { as_.set_vmo(at, vmo_id, off as u64); }
                         Some((ok, at))
                     });
@@ -3726,7 +3742,8 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                     } else {
                         match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
                     };
-                    Some((map(as_, at), at))
+                    let ok = map(as_, at);
+                    Some((mmap_none_fixup(as_, at, len, prot, ok), at))
                 });
                 tr.map_ns = monotonic_ns().wrapping_sub(tm);
                 if matches!(mapped, Some(Some((true, _)))) { file_name_from_fd(cap, pid, fd); }
@@ -3881,7 +3898,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         } else {
             mmap_place(as_, virt, len, place)?
         };
-        if !as_.map_prefilled(at, len, page_flags, phys) { return None; }
+        if !as_.map_prefilled_prot(at, len, page_flags, phys, prot as u32) { return None; }
         as_.set_prot(at, prot as u32);
         as_.mark_file_copy(at);
         Some(at)
@@ -4967,11 +4984,10 @@ fn pwrite_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize, a
             return r;
         }
     }
-    // A block-device node: positional in the VFS itself, so threads sharing
-    // the descriptor cannot interleave their seeks (e2fsprogs reads bitmaps
-    // from several threads on one fd).
+    // A block-device node or a built-in tmpfs file: positional in the VFS
+    // itself, so threads sharing the descriptor cannot interleave their seeks.
     {
-        let m = make_vfs_msg(vfs::VFS_PWRITE, &[fd as u64, buf_ptr as u64, count as u64, offset as u64]);
+        let m = make_vfs_msg(vfs::VFS_PWRITE, &[fd as u64, buf_ptr as u64, count as u64, offset as u64, ap]);
         let r = vfs_reply_val(&vfs::handle(&m, pid));
         if r as i64 != vfs::ERR_NOT_POSITIONAL { return r; }
     }
@@ -15386,7 +15402,7 @@ fn vfs_close_all_for(pid: u32) {
     tty_server::vt::cleanup_pid(pid);
     // An EVIOCGRAB held by a process that just died would silence the node for
     // everyone, and a grabbed node produces no events for `broadcast` to
-    // self-heal on. See TODO.md item 20.
+    // self-heal on. See former work-tracker item 20.
     evdev_server::cleanup_pid(pid);
     stdio_flags_close_all(pid);
 }
@@ -15853,7 +15869,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // through `drm_device_interface::out_fence_register`; the DRM tick adds one
     // to it when the host retires that fence. It used to be minted pre-signalled,
     // which was true only while `submit` busy-spun for the reply — the
-    // dependency TODO.md's FENCE_FD_OUT note warned about, now paid.
+    // dependency the former work tracker's FENCE_FD_OUT note warned about, now paid.
     //
     // ORDERING follows upstream `virtio_gpu_execbuffer_ioctl`: reserve the out
     // fence BEFORE submitting, so a submission is never charged for an fd-table

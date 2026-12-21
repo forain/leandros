@@ -97,13 +97,21 @@ def adir(arch):
     return d
 
 
-def download(url, dest):
+def download(url, dest, sha256=None):
+    """Fetch url to dest. The temp name is per pid (concurrent builds share the cache), the bytes are checked
+    against sha256 when given, and only then renamed into place (atomic): a half or wrong file never appears."""
     last = None
+    part = "%s.part.%d" % (dest, os.getpid())
 
     def fetch():
-        with urllib.request.urlopen(url, timeout=60) as r, open(dest + ".part", "wb") as f:
-            shutil.copyfileobj(r, f)
-        os.replace(dest + ".part", dest)
+        h = hashlib.sha256()
+        with urllib.request.urlopen(url, timeout=60) as r, open(part, "wb") as f:
+            for blk in iter(lambda: r.read(1 << 20), b""):
+                h.update(blk)
+                f.write(blk)
+        if sha256 and h.hexdigest() != sha256:
+            raise ValueError("sha256 %s != %s" % (h.hexdigest(), sha256))
+        os.replace(part, dest)
 
     # netretry retries only transient failures (DNS, connect, timeout, 429/5xx) with backoff;
     # other failures (incl. 404) get the original 3 plain attempts, as before.
@@ -115,8 +123,8 @@ def download(url, dest):
             last = e
             if getattr(e, "code", 0) == 404:
                 break
-    if os.path.exists(dest + ".part"):
-        os.unlink(dest + ".part")
+    if os.path.exists(part):
+        os.unlink(part)
     die("cannot fetch %s (%s)%s" % (url, last, "; rerun refresh" if getattr(last, "code", 0) == 404 else ""))
 
 
@@ -450,6 +458,8 @@ def extract_one(arch, p):
     d = os.path.join(adir(arch), "x", p["sha256"])
     if os.path.exists(os.path.join(d, ".done")):
         return d
+    # extract into a per-pid dir and rename: concurrent builds never see or wipe each other's half-extracted tree
+    final, d = d, "%s.tmp.%d" % (d, os.getpid())
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
     segs = apkdb._apk_segments(open(f, "rb").read())
@@ -471,7 +481,15 @@ def extract_one(arch, p):
         else:
             die("%s: unsupported member type %r" % (p["name"], m.name))
     open(os.path.join(d, ".done"), "w").close()
-    return d
+    if os.path.isdir(final) and not os.path.exists(os.path.join(final, ".done")):
+        shutil.rmtree(final, ignore_errors=True)   # leftover of an interrupted extraction
+    try:
+        os.rename(d, final)
+    except OSError:   # another process finished first (non-empty dir): use theirs
+        shutil.rmtree(d, ignore_errors=True)
+        if not os.path.exists(os.path.join(final, ".done")):
+            raise
+    return final
 
 
 def cmd_check(arch):
@@ -505,7 +523,7 @@ def cmd_fetch(arch, verify_only=False):
         if not os.path.exists(f):
             if verify_only:
                 die("%s missing from the cache" % apk_name(p))
-            download("%s/%s" % (repo_url(p["repo"], arch), apk_name(p)), f)
+            download("%s/%s" % (repo_url(p["repo"], arch), apk_name(p)), f, p["sha256"])
         got = sha256_file(f)
         if got != p["sha256"]:
             os.unlink(f)
