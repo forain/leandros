@@ -1,0 +1,208 @@
+From 7aff34886b94f89640eef33d490408ae46c23efb Mon Sep 17 00:00:00 2001
+From: Leandro Forain <leandro.forain@instructure.com>
+Date: Sun, 20 Dec 2026 20:17:14 -0300
+Subject: [PATCH 7/7] interp: run a pipeline element with a shell of its own
+ (compound command, function) in a blocking task so the next command is
+ spawned while it runs; a broken pipe ends the element with 141, an error
+ becomes its status
+
+---
+ brush-core/src/commands.rs      | 61 +++++++++++++++++++++++++++++++--
+ brush-core/src/interp.rs        | 40 +++++++++++++++++++++
+ brush-core/src/shell.rs         |  5 +++
+ brush-core/src/shell/builder.rs |  1 +
+ 4 files changed, 104 insertions(+), 3 deletions(-)
+
+diff --git a/brush-core/src/commands.rs b/brush-core/src/commands.rs
+index 9bcd2b43efc..4b94e77b1a5 100644
+--- a/brush-core/src/commands.rs
++++ b/brush-core/src/commands.rs
+@@ -20,7 +20,7 @@ use crate::{
+     interp::{self, Execute, ProcessGroupPolicy},
+     openfiles::{self, OpenFile, OpenFiles},
+     pathsearch, processes,
+-    results::ExecutionSpawnResult,
++    results::{ExecutionSpawnResult, ExecutionWaitResult},
+     sys, trace_categories, traps, variables,
+ };
+ 
+@@ -476,7 +476,8 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
+             // Update $_ after command execution.
+             shell.update_last_arg_variable(last_arg);
+ 
+-            result
++            // The element's own control flow (ExitShell on EPIPE) ends the element, not the parent.
++            result.map(|r| ExecutionResult::from(r.exit_code))
+         });
+ 
+         ExecutionSpawnResult::StartedTask(join_handle)
+@@ -513,6 +514,48 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
+         self,
+         func_registration: functions::Registration,
+     ) -> Result<ExecutionSpawnResult, error::Error> {
++        // A function that is a pipeline element with a shell of its own runs concurrently
++        // with the rest of the pipeline (see the compound-command case in interp.rs).
++        if let ShellForCommand::OwnedShell { target, .. } = self.shell {
++            let mut shell = *target;
++            shell.sigpipe_fatal = true;
++            let params = self.params;
++            let err_params = params.clone();
++            let command_name = self.command_name;
++            let args = self.args;
++            let last_arg = Self::take_last_arg(&args);
++            let join_handle = tokio::task::spawn_blocking(move || {
++                let rt = tokio::runtime::Handle::current();
++                let result = rt.block_on(async {
++                    let cmd_context = ExecutionContext {
++                        shell: &mut shell,
++                        command_name,
++                        params,
++                    };
++                    let r: Result<ExecutionResult, error::Error> = match invoke_shell_function(func_registration, cmd_context, &args[1..]).await {
++                        Ok(spawned) => match spawned.wait().await {
++                            Ok(ExecutionWaitResult::Completed(r)) => Ok(r),
++                            Ok(ExecutionWaitResult::Stopped(_)) => Ok(ExecutionResult::stopped()),
++                            Err(e) => Err(e),
++                        },
++                        Err(e) => Err(e),
++                    };
++                    r
++                });
++                shell.update_last_arg_variable(last_arg);
++                if let Err(e) = &result {
++                    if e.as_io_error().map_or(true, |io| io.kind() != std::io::ErrorKind::BrokenPipe) {
++                        use std::io::Write;
++                        let _ = writeln!(err_params.stderr(&shell), "{e}");
++                    }
++                }
++                let result = interp::task_result(result);
++                drop(err_params);
++                Ok(result)
++            });
++            return Ok(ExecutionSpawnResult::StartedTask(join_handle));
++        }
++
+         let mut shell = self.shell;
+         let last_arg = Self::take_last_arg(&self.args);
+ 
+@@ -690,6 +733,13 @@ async fn execute_builtin_command<SE: extensions::ShellExtensions>(
+ ) -> Result<ExecutionResult, error::Error> {
+     // In POSIX mode, special builtins that return errors are to be treated as fatal.
+     let mark_errors_fatal = builtin.special_builtin && context.shell.options().posix_mode;
++    // With a PIPE trap (ignore or handler) a write to a closed pipe is a plain error, as in bash.
++    let sigpipe_fatal = context.shell.sigpipe_fatal
++        && !context
++            .shell
++            .traps()
++            .iter_handlers()
++            .any(|(sig, _)| sig.as_str() == "SIGPIPE");
+ 
+     match (builtin.execute_func)(context, args).await {
+         Ok(result) => Ok(result),
+@@ -697,7 +747,12 @@ async fn execute_builtin_command<SE: extensions::ShellExtensions>(
+             // Broken pipe errors should silently return the appropriate exit code
+             if let Some(io_err) = e.as_io_error() {
+                 if io_err.kind() == std::io::ErrorKind::BrokenPipe {
+-                    return Ok(ExecutionExitCode::from(io_err).into());
++                    let mut result: ExecutionResult = ExecutionExitCode::from(io_err).into();
++                    if sigpipe_fatal {
++                        // The shell of a pipeline element dies of SIGPIPE: end it (loops too).
++                        result.next_control_flow = ExecutionControlFlow::ExitShell;
++                    }
++                    return Ok(result);
+                 }
+             }
+ 
+diff --git a/brush-core/src/interp.rs b/brush-core/src/interp.rs
+index 8e5b3d1319a..d9319c05511 100644
+--- a/brush-core/src/interp.rs
++++ b/brush-core/src/interp.rs
+@@ -708,6 +708,35 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
+                     }
+                 }
+ 
++                // A compound command with a shell of its own (any pipeline element that is not
++                // run in the current shell) must run concurrently with the rest of the
++                // pipeline: the next command, the reader of its output, is only spawned after
++                // this call returns, so running the group to completion here deadlocks once it
++                // writes more than a pipe holds (16 KiB here, 64 KiB on Linux).
++                if let commands::ShellForCommand::OwnedShell { target, .. } = pipeline_context.shell {
++                    let compound = compound.clone();
++                    let mut shell = *target;
++                    shell.sigpipe_fatal = true;
++                    // Builtins of the group do blocking I/O: a blocking-pool thread, as for
++                    // a builtin run in its own shell (commands.rs), never a runtime worker.
++                    let join_handle = tokio::task::spawn_blocking(move || {
++                        let rt = tokio::runtime::Handle::current();
++                        let result = rt.block_on(compound.execute(&mut shell, &params));
++                        // An error ends this element with a status; it must not surface at
++                        // wait time and leave the later elements of the pipeline unawaited.
++                        if let Err(e) = &result {
++                            if e.as_io_error().map_or(true, |io| io.kind() != std::io::ErrorKind::BrokenPipe) {
++                                let _ = writeln!(params.stderr(&shell), "{e}");
++                            }
++                        }
++                        let result = task_result(result);
++                        // The task's copies of the pipe ends go away with it.
++                        drop(params);
++                        Ok(result)
++                    });
++                    return Ok(ExecutionSpawnResult::StartedTask(join_handle));
++                }
++
+                 Ok(compound
+                     .execute(&mut pipeline_context.shell, &params)
+                     .await?
+@@ -743,6 +772,17 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
+     }
+ }
+ 
++/// The result of a pipeline element that ran in its own task: an error becomes the status it
++/// maps to (141 for a broken pipe, 1 otherwise).
++pub(crate) fn task_result(result: Result<ExecutionResult, error::Error>) -> ExecutionResult {
++    match result {
++        // Only the status leaves the element: its control flow (ExitShell on a broken pipe)
++        // must not reach the parent shell.
++        Ok(r) => ExecutionResult::from(r.exit_code),
++        Err(e) => ExecutionExitCode::from(&e).into(),
++    }
++}
++
+ enum WhileOrUntil {
+     While,
+     Until,
+diff --git a/brush-core/src/shell.rs b/brush-core/src/shell.rs
+index 11d02bfaa6a..7ebb38c053d 100644
+--- a/brush-core/src/shell.rs
++++ b/brush-core/src/shell.rs
+@@ -99,6 +99,10 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
+     /// Clone depth from the original ancestor shell.
+     depth: usize,
+ 
++    /// Set in the own-task shell of a pipeline element: a builtin whose write hits a broken
++    /// pipe ends the element with status 141, as a subshell that dies of SIGPIPE does.
++    pub(crate) sigpipe_fatal: bool,
++
+     /// Shell name
+     name: Option<String>,
+ 
+@@ -182,6 +186,7 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
+             key_bindings: self.key_bindings.clone(),
+             history: self.history.clone(),
+             depth: self.depth + 1,
++            sigpipe_fatal: self.sigpipe_fatal,
+         }
+     }
+ }
+diff --git a/brush-core/src/shell/builder.rs b/brush-core/src/shell/builder.rs
+index 3f99a924964..86973e3258e 100644
+--- a/brush-core/src/shell/builder.rs
++++ b/brush-core/src/shell/builder.rs
+@@ -245,6 +245,7 @@ impl<SE: extensions::ShellExtensions> Default for Shell<SE> {
+             last_exit_status_change_count: 0,
+             last_pipeline_statuses: vec![0],
+             depth: 0,
++            sigpipe_fatal: false,
+             name: None,
+             args: vec![],
+             version: None,
