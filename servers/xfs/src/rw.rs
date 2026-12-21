@@ -120,18 +120,16 @@ impl Rw {
 
     /// `locked`, with `refuse` set separately: a caller that may not sleep gets EAGAIN instead of an unguarded hold.
     fn locked_mode<R>(&self, strict: bool, refuse: bool, f: impl FnOnce(&mut Option<XLog<KDev>>) -> R) -> core::result::Result<R, i32> {
-        if kenv::in_noscope() {
-            let mut g = self.tx.lock();
-            return Ok(f(&mut g));
-        }
-        if !kenv::can_noscope() {
-            static LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-            if !LOGGED.swap(true, Ordering::Relaxed) {
-                kenv::log("[XFS] transaction mutex taken by a task that may not sleep (");
-                kenv::log(kenv::nosleep_reason());
-                kenv::log("): no nofail scope for it\n");
+        if kenv::in_noscope() || !kenv::can_noscope() {
+            if !kenv::in_noscope() {
+                static LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, Ordering::Relaxed) {
+                    kenv::log("[XFS] transaction mutex taken by a task that may not sleep (");
+                    kenv::log(kenv::nosleep_reason());
+                    kenv::log("): no nofail scope for it\n");
+                }
+                if refuse && kenv::has_nofail() { return Err(EAGAIN); }
             }
-            if refuse && kenv::has_nofail() { return Err(EAGAIN); }
             let mut g = self.tx.lock();
             return Ok(f(&mut g));
         }
