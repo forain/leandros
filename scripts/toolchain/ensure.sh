@@ -10,6 +10,6 @@ if [ -z "${LEANDROS_TOOLCHAIN:-}" ]; then
 fi
 for a in "$@"; do
     "$D/check.sh" "$a" 2>/dev/null && continue
-    "$D/mk-sysroot.sh" "$a"   # takes its own portable per-lock mkdir lock (tclock.py)
+    "$D/mk-sysroot.sh" "$a"   # takes its own per-lock flock (tclock.py)
     "$D/check.sh" "$a"
 done

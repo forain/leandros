@@ -9,9 +9,11 @@
                                   <base>/.mk-<key>.lock is held
 
 The lock is fcntl.flock on a lock file that is never removed: the kernel releases it when the holder dies
-(SIGKILL included), so there is no stale-lock logic and no takeover race. The command runs in the holder's own
-process group and inherits the locked descriptor: when the holder dies the lock stays held until the command's
-processes are gone, and a normal exit, a signal or the death of the holder's parent kills the whole group.
+(SIGKILL included), so there is no stale-lock logic and no takeover race. The command runs in its
+own process group (tclock itself stays in the caller's group) and inherits the locked descriptor: when the
+holder dies the lock stays held until the command's processes are gone. A normal exit, a signal (SIGINT, SIGTERM,
+SIGHUP: the signal is re-raised with its default action afterwards so the calling shell aborts) or the death of the
+holder's parent kills the command's whole group, leftover grandchildren included.
 Waiting prints a line every 30 s.
 """
 import fcntl
@@ -62,40 +64,49 @@ def held(lockfile):
 
 def run(lockfile, cmd, timeout=3600):
     fd = acquire(lockfile, timeout)
-    try:
-        os.setpgrp()   # the command and its children share this group: one killpg ends them all
-    except OSError:
-        pass
-    pg = os.getpgrp()
     ppid = os.getppid()
+    state = {"pg": None}
 
-    def killgrp(*_):
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        try:
-            os.killpg(pg, signal.SIGTERM)
-        except OSError:
-            pass
-        time.sleep(0.3)
-        try:
-            os.killpg(pg, signal.SIGKILL)
-        except OSError:
-            pass
-        os._exit(143)
+    def killgrp():
+        pg = state["pg"]
+        if pg is None or pg == os.getpgrp():   # never signal our own (the caller's) group
+            return
+        for sg in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(pg, sg)
+            except OSError:
+                pass
+            if sg == signal.SIGTERM:
+                time.sleep(0.3)
+
+    def on_signal(sig, _frame):
+        killgrp()
+        signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)   # die by the same signal so the parent shell aborts too
+        time.sleep(5)
+        os._exit(128 + sig)
 
     for sg in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sg, killgrp)
+        signal.signal(sg, on_signal)
     os.set_inheritable(fd, True)   # the command keeps the lock if this process is killed
-    p = subprocess.Popen(cmd, pass_fds=(fd,))
+    # tclock stays in the caller's process group (so Ctrl-C and group signals reach it); only the command
+    # gets a new group of its own, which one killpg ends. Failure to create the group aborts.
+    if sys.version_info >= (3, 11):
+        p = subprocess.Popen(cmd, pass_fds=(fd,), process_group=0)
+    else:
+        p = subprocess.Popen(cmd, pass_fds=(fd,), preexec_fn=os.setpgrp)
+    state["pg"] = p.pid
     try:
         while True:
             try:
                 return p.wait(timeout=0.5)
             except subprocess.TimeoutExpired:
-                if os.getppid() != ppid:   # whoever started us is gone (Ctrl-C hits their group, not ours)
-                    killgrp()
+                if os.getppid() != ppid:   # whoever started us is gone
+                    on_signal(signal.SIGTERM, None)
     finally:
+        killgrp_hard = state["pg"]
         try:
-            os.killpg(pg, signal.SIGKILL) if p.poll() is None else None
+            os.killpg(killgrp_hard, signal.SIGKILL)   # leftover grandchildren would keep the lock fd
         except OSError:
             pass
         release(fd)
