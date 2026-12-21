@@ -7,7 +7,8 @@ kernel and once into each module, and nothing else builds the module copy of a d
 kapi drift (an irq/mm/sched/kdiag path the kmod-kapi shim lacks, a kapi_* symbol the kernel does not export) shows
 up as a red module build here, with the failing module named.
 Needs a built kernel (target/final-<arch>/{kernel,kernel-direct}); a regress tree has one from its own build.
-aarch64 also builds sdhci for the Pi 4 board (KMOD_BOARD=raspi4b); the all-modules run uses rpi5.
+Both arches also build sdhci for the Pi 4 board (KMOD_BOARD=raspi4b); the all-modules run uses rpi5.
+Modules of the other arch (v3d, rpi_hevc, coretemp, k10temp) are skipped with a message, not failed.
 Usage: kmodbuildtest.py [arch]   (default $LEANDROS_TEST_ARCH; REPO=<checkout> for another tree)
 """
 import os
@@ -21,9 +22,8 @@ if not os.path.exists(os.path.join(REPO, "target", "final-" + arch, "kernel")):
     print(f"FAIL kmodbuild_{arch}: no target/final-{arch}/kernel (build the kernel first)")
     sys.exit(1)
 
-runs = [("all", {"KMOD_EXTRA": "all"})]
-if arch == "aarch64":
-    runs.append(("sdhci_raspi4b", {"KMOD_EXTRA": "sdhci", "KMOD_BOARD": "raspi4b"}))
+runs = [("all", {"KMOD_EXTRA": "all"}),
+        ("sdhci_raspi4b", {"KMOD_EXTRA": "sdhci", "KMOD_BOARD": "raspi4b"})]   # the all-modules run builds sdhci for rpi5
 bad = 0
 for name, extra in runs:
     env = dict(os.environ, KMOD_STRICT="1", KMOD_OUT=os.path.join(REPO, "target", "kmod-check", arch), **extra)

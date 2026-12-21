@@ -237,11 +237,11 @@ def main(argv):
     ok = False
     try:
         t0 = time.time()
-        r = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, timeout=900)
+        r = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, errors="replace", timeout=900)
         if r.returncode != 0:
             print(f"v6injecttest: boot failed: {r.stdout[-400:]}{r.stderr[-400:]}")
             return 1
-        lg = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(90 * scale))], env=env, capture_output=True, text=True, timeout=900)
+        lg = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(90 * scale))], env=env, capture_output=True, text=True, errors="replace", timeout=900)
         if lg.returncode != 0:
             print("v6injecttest: login failed")
             return 1

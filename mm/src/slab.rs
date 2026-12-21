@@ -447,7 +447,17 @@ unsafe impl core::alloc::GlobalAlloc for SlabAllocator {
                 return p;
             }
         }
-        alloc(layout.size()).unwrap_or(core::ptr::null_mut())
+        // Test-only (mm.failinj=1): a large heap request fails like exhausted memory.
+        if layout.size() >= 65536 && crate::failinj::fail(crate::failinj::HEAP) { return core::ptr::null_mut(); }
+        // Injected failures (`kmem.failinj`) return here, before the allocator is even asked, and a
+        // buddy-order injection is recognised in `slow_path`: like Linux's failslab, an injected failure
+        // skips reclaim, the retry loop and the OOM killer, so the injection stays a faithful "the
+        // allocation failed" and the callers' error paths are what get exercised.
+        if crate::kfail::fail_heap(layout.size()) { return core::ptr::null_mut(); }
+        match alloc(layout.size()) {
+            Some(p) => p,
+            None => slow_path(layout.size()),
+        }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
@@ -457,4 +467,174 @@ unsafe impl core::alloc::GlobalAlloc for SlabAllocator {
         }
         free(ptr, layout.size())
     }
+}
+
+// ── Allocation slow path (lane kallocpol, oomaudit 2.3) ──────────────────────
+//
+// `GlobalAlloc::alloc` reaches `slow_path` only after `alloc()` returned `None`; the fast path above is
+// unchanged. The infallible `Vec`/`Box`/`String` sites cannot take a null, so a null here is a kernel
+// panic. Linux's rule (`__alloc_pages_slowpath`): a small (order <= PAGE_ALLOC_COSTLY_ORDER = 3)
+// allocation made in a context that may sleep does not fail while progress is still possible, and a
+// costly one is never worth an OOM kill (killing a process does not defragment memory).
+//
+// * small + sleepable: loop { emergency reclaim; drain the per-CPU slab magazines; `on_oom` (the OOM
+//   killer picks a victim, or says one is already dying); yield; retry } until success, no victim
+//   left, or `SLOW_LIMIT_NS`. Each round sleeps ~1 ms.
+// * large (order > 3): one retry after reclaim, then null. No OOM kill.
+// * atomic context (IRQ, any spin lock, preemption off, ...): never waits, never kills; the atomic pool
+//   was already tried first in hard IRQ; null.
+//
+// Locks reachable from here (all taken only when `can_sleep()` holds, which excludes every spin
+// lock, KSpinLock, irq-save section, lockwatch lock and the address-space busy flag of the caller, so
+// none of them can be held already):
+//   `pagecache::emergency_reclaim`: IN_EMERGENCY flag (swap, not a lock) and CACHE via `try_lock` with
+//     IRQs saved; allocates nothing; the frames go to `buddy::free` (zone locks, leaf).
+//   `mag_drain_all`: each magazine's `busy` flag (CAS, skipped when taken) and CACHES via `try_lock`.
+//   `on_oom` (sched::oom::on_kalloc_oom): RUN_QUEUE, EXIT_LOG, EXE_PATHS (spin locks, leaves), a foreign
+//     address space's busy flag (nothing parks while it is set), and `deliver_signal_process` (RUN_QUEUE).
+//     It takes no sleeping mutex, so a sleeping lock the caller holds (vfs/fscore/f2fs mounts, an inode
+//     mutex) can never be re-acquired by the OOM path: no self-deadlock.
+// The heavier `shrink::shrink_all` is deliberately NOT called: the f2fs shrinker takes the sleeping
+// F2FS_MOUNTS lock, which the allocating caller may hold, and `pagecache::reclaim_pages` allocates.
+//
+// Recursion: anything the slow path allocates itself (the OOM report, signal delivery) re-enters
+// `GlobalAlloc::alloc`; that nested call is detected per task (`IN_SLOW`, keyed by task id so a
+// migration across `yield` does not matter), runs one allocation-free reclaim and one retry, then
+// returns null: depth is bounded to 1 and it never loops.
+//
+// Deadlock bound (the caller holds a sleeping mutex M that the victim V needs in order to exit): V
+// cannot finish while we wait, and we cannot release M. `on_oom` waits for one victim at most
+// `GRACE_NS` (3 s) and never picks the same process twice, and the whole loop ends at
+// `SLOW_LIMIT_NS`; the end of the wait is the null the caller would have got immediately before this
+// change. So the worst case is a bounded delay followed by the old behaviour, never a hang. The
+// SIGKILL is asynchronous (nothing exits inside the allocator). When the victim is the current task it
+// cannot exit before this allocation ends, so `on_oom` moves on to the next candidate after 0.5 s: one more
+// process killed is better than a null in an infallible `Vec`, which is a kernel panic.
+
+/// Hooks installed by the layer above (`mm` cannot depend on `sched`). All must be callable from any
+/// sleepable task context.
+pub struct SlowHooks {
+    /// The running task may wait here (`sched::kalloc_can_wait`).
+    pub can_wait: fn() -> bool,
+    /// A non-zero id of the running task (thread id).
+    pub task_id: fn() -> usize,
+    /// `sched::oom::on_kalloc_oom(order)`: false = no victim left and nothing to wait for.
+    pub on_oom: fn(order: usize) -> bool,
+    /// Sleep about a millisecond (the victim needs the CPU to exit).
+    pub pause: fn(),
+    /// Entering (true) / leaving (false) code that must run to completion even if the task's group is killed.
+    pub hold: fn(bool),
+    pub now_ns: fn() -> u64,
+}
+
+static SLOW_HOOKS: core::sync::atomic::AtomicPtr<SlowHooks> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// Install the slow-path hooks (once, when the scheduler is online). Until then the slow path is a plain null.
+pub fn set_slow_hooks(h: &'static SlowHooks) { SLOW_HOOKS.store(h as *const _ as *mut _, Ordering::Release); }
+
+/// Longest one allocation waits for memory in total.
+const SLOW_LIMIT_NS: u64 = 10_000_000_000;
+/// Rounds after which a failure with memory above the reserve (fragmentation or a lost race, nothing to
+/// kill for) gives up.
+const BACK_ROUNDS: u32 = 4;
+/// Highest order that is "too small to fail" (Linux PAGE_ALLOC_COSTLY_ORDER).
+const COSTLY_ORDER: usize = 3;
+
+const SLOW_SLOTS: usize = 64;
+static IN_SLOW: [AtomicUsize; SLOW_SLOTS] = [const { AtomicUsize::new(0) }; SLOW_SLOTS];
+/// `kmem.failinj=1` + `slow 0` (mm/src/kfail.rs): the old behaviour, for the test's negative control.
+pub static SLOW_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static SLOW_ATOMIC: AtomicUsize = AtomicUsize::new(0);
+static SLOW_ENTERED: AtomicUsize = AtomicUsize::new(0);
+static SLOW_RETRIES: AtomicUsize = AtomicUsize::new(0);
+static SLOW_RECOVERED: AtomicUsize = AtomicUsize::new(0);
+static SLOW_NULL: AtomicUsize = AtomicUsize::new(0);
+/// `[entered, retry rounds, recovered, null returned, refused: the context may not wait]` since boot.
+/// Counted in the slow path only.
+pub fn slow_stats() -> [usize; 5] {
+    [SLOW_ENTERED.load(Ordering::Relaxed), SLOW_RETRIES.load(Ordering::Relaxed),
+     SLOW_RECOVERED.load(Ordering::Relaxed), SLOW_NULL.load(Ordering::Relaxed),
+     SLOW_ATOMIC.load(Ordering::Relaxed)]
+}
+
+enum Enter { Marked(usize), Nested, Full }
+/// Mark task `id` as inside the slow path. Only the task itself adds or removes its id.
+fn slow_enter(id: usize) -> Enter {
+    if IN_SLOW.iter().any(|s| s.load(Ordering::Relaxed) == id) { return Enter::Nested; }
+    for (i, s) in IN_SLOW.iter().enumerate() {
+        if s.compare_exchange(0, id, Ordering::AcqRel, Ordering::Relaxed).is_ok() { return Enter::Marked(i); }
+    }
+    Enter::Full
+}
+
+#[cold]
+#[inline(never)]
+fn slow_path(size: usize) -> *mut u8 {
+    let null = core::ptr::null_mut();
+    let order = if size_class_idx(size).is_some() { 0 }
+        else { match pages_to_order((size + PAGE_SIZE - 1) / PAGE_SIZE) { Some(o) => o, None => return null } };
+    // An injected buddy-order failure is a simulated failure: report it as is.
+    if crate::kfail::order_injected(order) { return null; }
+    let h = SLOW_HOOKS.load(Ordering::Acquire);
+    if h.is_null() { return null; }
+    let h = unsafe { &*h };
+    if SLOW_OFF.load(Ordering::Relaxed) { return null; }
+    // Atomic context (including hard IRQ, whose atomic-pool attempt already happened): no waiting.
+    if !(h.can_wait)() { SLOW_ATOMIC.fetch_add(1, Ordering::Relaxed); return null; }
+    let id = (h.task_id)();
+    if id == 0 { return null; }
+    (h.hold)(true);
+    let p = slow_wait(size, order, id, h);
+    (h.hold)(false);
+    p
+}
+
+fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks) -> *mut u8 {
+    let null = core::ptr::null_mut();
+    let want = (4usize << order).max(64);
+    let reclaim = || { crate::pagecache::emergency_reclaim(want); mag_drain_all(); };
+    let t0 = (h.now_ns)();
+    let late = || (h.now_ns)().saturating_sub(t0) >= SLOW_LIMIT_NS;
+    let slot = loop {
+        match slow_enter(id) {
+            Enter::Marked(s) => break s,
+            // Nested allocation made by the slow path itself: one reclaim, one retry, no loop.
+            Enter::Nested => { reclaim(); return alloc(size).unwrap_or(null); }
+            // SLOW_SLOTS tasks already wait (and kill): wait behind them without judging.
+            Enter::Full => {
+                reclaim();
+                if let Some(p) = alloc(size) { return p; }
+                if late() { return null; }
+                (h.pause)();
+            }
+        }
+    };
+    SLOW_ENTERED.fetch_add(1, Ordering::Relaxed);
+    let mut res = null;
+    if order > COSTLY_ORDER {
+        // Fragmentation is not cured by killing: one retry after reclaim, then null.
+        reclaim();
+        if let Some(p) = alloc(size) { res = p; }
+    } else {
+        // Consecutive failures with memory above the reserve. Waiting for a victim resets it: the memory may
+        // come back between the failed retry and the check, and that must not be the last retry.
+        let mut frag = 0u32;
+        loop {
+            reclaim();
+            if let Some(p) = alloc(size) { res = p; break; }
+            SLOW_RETRIES.fetch_add(1, Ordering::Relaxed);
+            if !crate::buddy::below_reserve(64) {
+                // Memory is not short: a race or fragmentation. A few retries, no kill.
+                frag += 1;
+                if frag >= BACK_ROUNDS { break; }
+            } else {
+                frag = 0;
+                if !(h.on_oom)(order) { break; }
+            }
+            if late() { break; }
+            (h.pause)();
+        }
+    }
+    IN_SLOW[slot].store(0, Ordering::Release);
+    if res.is_null() { SLOW_NULL.fetch_add(1, Ordering::Relaxed); } else { SLOW_RECOVERED.fetch_add(1, Ordering::Relaxed); }
+    res
 }

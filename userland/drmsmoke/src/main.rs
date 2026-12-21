@@ -1976,6 +1976,31 @@ unsafe fn fbtoken_cases(fd: c_int) -> i32 {
 /// with a short struct still fills bo_handle (offset 8) and zero-fills the
 /// missing tail; a GETPARAM short of its value pointer fails like a null
 /// pointer, not as an unknown ioctl.
+/// write(2) to the card node with the largest legal count: the kernel bounces
+/// at most the framebuffer, so it must not fail with ENOMEM (it used to try to
+/// reserve the whole count) and returns the bytes it copied (<= fb size).
+unsafe fn hugewrite_case(fd: c_int) -> i32 {
+    const HUGE: usize = 0x7fff_f000;
+    const MAP_PRIVATE: c_int = 0x2;
+    const MAP_NORESERVE: c_int = 0x4000;
+    let (h, fb) = dumb_fb(fd, 256, 128);
+    if fb == 0 { report_skip(b"DRM_WRITE_HUGE"); if h != 0 { destroy_dumb(fd, h); } return 0; }
+    let p = mmap(core::ptr::null_mut(), HUGE, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if p as isize <= 0 { report_skip(b"DRM_WRITE_HUGE"); rmfb(fd, fb); destroy_dumb(fd, h); return 0; }
+    let n = write(fd, p, HUGE);
+    let e = errno();
+    let mut fails = 0;
+    // EIO: the scanout framebuffer has no CPU-addressable backing (a scattered
+    // or host-only buffer), so there is nothing to copy into.
+    if n < 0 && e == 5 { report_skip(b"DRM_WRITE_HUGE"); }
+    else if !report_errno(b"DRM_WRITE_HUGE", n > 0 && (n as usize) <= 64 << 20, e) { fails += 1; }
+    munmap(p, HUGE);
+    rmfb(fd, fb);
+    destroy_dumb(fd, h);
+    fails
+}
+
 unsafe fn sizetol_cases(fd: c_int) -> i32 {
     let mut fails = 0;
     // Larger: _IOWR(0x64, 0x43, 24-byte struct); canary after the 16 real bytes.
@@ -4853,7 +4878,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
         // ── SUBMIT_CL: the fence must NOT be retired when submit returns ─────
         //
-        // THE POINT OF THE WHOLE STUB. `TODO.md:3251` records virtgpu signalling
+        // THE POINT OF THE WHOLE STUB. former work-tracker line 3251 records virtgpu signalling
         // its out-fence at *creation*, which is only correct there because its
         // submit is a synchronous busy-spin. A stub that copied that would
         // expose a fence that is never once observably outstanding, and every
@@ -5251,6 +5276,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     // Lane drmsize: ioctl struct sizes differ from ours (Linux drm_ioctl()).
     {
         failures += sizetol_cases(fd);
+    }
+    // Lane kbound2: write(2) of a 2 GiB buffer copies at most the framebuffer.
+    {
+        failures += hugewrite_case(fd);
     }
     if force_scatter {
         gp_in(fd, VIRTGPU_PARAM_LEANDROS_SCATTER, 4);

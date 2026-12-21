@@ -468,3 +468,49 @@ value block must carry LSN -1 in its header (Linux's write verifier refuses 0 at
   leave the inode, the attributes and the free space as they were, also after a leaf or a first value was allocated), `repl`
   (replace-heavy: a crash shows the old or the new value). `cargo test --test attr` also has `no_space_undoes_everything`
   (free space counted on the AG headers around every NoSpace) and `hash_collisions_and_fork_minimum`.
+- `xfsdata-test.sh` (lane xfsw5, file data operations, `lib/xfs-log/src/ops_data.rs`): `cargo test --test data` (`XFS_DATA_IMG`, an
+  `xg` image; `XFS_DATA_SEEDS`) runs seeded scripts of write, truncate (up and down), punch, zero range, fallocate, trim and fsync/fdatasync on
+  three files against a byte model (every read equals the model; after an fsync the device equals it), then cuts every run at EVERY journal
+  event with three cache modes (cached writes kept, some torn, all lost) and recovers with our own replay: the size and every 512-byte
+  sector of each file must be those of one version of the window (last fsynced .. last started), so a stale or foreign block (a victim
+  file's tagged data lies in the freed space) or lost fsynced data fails it. Negative controls, each must be caught: convert before the data
+  is written, no tail zeroing, fdatasync without the device flush (a pure overwrite). Also full-disk cases (partial writes, fallocate in
+  halves keeping the mapped part, truncate/punch/convert on a full disk), refusals before anything is dirty, hostile sizes. Then for CUTS
+  cuts of each seed `examples/xfsdata crash` makes a crash image; our replay and Linux's loop mount (replay) must both pass the same verdict
+  and `xfs_repair -n` must be clean. Four kinds of run (`XFS_DATA_SHAPES`): `small`; `steps` (the log forced after every transaction, so
+  that cuts fall between the steps of one operation); `btree` (files of 300 extents and more: several batches per truncate, punch,
+  conversion); `full` (a nearly full disk of single free blocks). Afterwards the size of every file is raised past all that a truncate cut
+  short left mapped, in turn by Linux and by our layer, and Linux must read zeros there (control: our raise without clearing). The order
+  "zeroed tail before the size" of a truncate is checked on the block itself: Linux zeroes the tail when it raises a size, but a mapping
+  of the last page shows it as it is on disk. `cargo test --test data_big`: thousands of extents in one operation, shattered free
+  space, failed data writes and conversions, shutdown, hostile extent records, the largest file size,
+  and writes on a disk whose reserve pool is drained: what is accepted must convert (control: nothing set aside).
+- `xfsspace-test.sh` (lane xfsw4, block reservation): `cargo test --test space` (`XFS_SPACE_IMG`, an `xg` or `xq` image) is the
+  full-disk matrix: 19 namespace, attribute and data operations (create, mkdir, link, unlink, rmdir, rename four ways, inactivate,
+  attribute set/remove, map, convert, punch, truncate) at the free-block counts from 0 to the reservation + 2 (`resv.rs`), on a
+  contiguous free run, on isolated free blocks and with the objects' AG full, both directories one entry before each of their growth
+  steps (the new names are as long as those that filled them) and every inode chunk full. Each case: success, or NoSpace with the
+  filesystem usable and every AG counter, directory and inode unchanged; never a shutdown; the blocks used are within the
+  reservation; the superblock's lazy counter equals the AG sums. `WR_BREAK_NORESV` (reservation off) measures the free blocks below
+  which each operation fails half way (create and mkdir 9, a rename to another directory 1, mapping 20 holes 20): the reservation
+  must be above, and the failures must be there. `link` and a rename inside one directory take one block as their first change
+  and cannot fail half way. Targeted cases: conversions that split every full bmbt leaf (`XFS_BMAP_IMG`, the 1 KiB `xa` image), an
+  AGFL refill before a refused create, frees that must not ask for more the bigger the file is, the promise returned once.
+  A random soak keeps the disk full (one seed in three starts below the AG floors); Linux mounts every result.
+  `examples/xfsspace fill` fills a copy until the reservation refuses and keeps working on the full disk; Linux mounts it without
+  "ENOSPC reserving per-AG metadata pool", `xfs_repair -n` is clean. `examples/xfsspace linuxfull` empties a disk that Linux filled.
+  The per-AG floor equals Linux's own reserve (rmapbt, refcountbt, finobt, without the log's blocks), pinned on both sides by
+  statfs of a fresh read-write mount (read-only mounts take no AG reserves). Linux also holds back its own reserved pool
+  (5 % of the filesystem, at most 8192 blocks); ours is 1024 (`resv::pool_blocks`).
+- "Did Linux mount without recovery" is read from the kernel's lines after the mount, for its loop device
+  (`xfs_was_clean_mount`, lib.sh). Counting "Ending clean mount" in dmesg failed at random once the ring buffer was full.
+
+## xfsns-test.sh (lane xfsw6: name operations)
+
+`xfsns-test.sh [N] [JOBS] [BASE_SEED]` runs `cargo test --test opsns` (errno table, refusals before anything is dirty,
+model workloads, a crash at every log write recovered by this crate, full-disk cases, negative controls) and then the same
+script (`lib/xfs-log/tests/ns-script.txt`) on Linux (`nsexec.py` on a loop mount of an image file) and on our writer: same
+errno per line (documented differences are written in the script as `=> LINUX/OURS`), same tree, Linux reads our image as
+xfs-core does, `xfs_repair -n` clean. N seeded workloads with a crash at a random log write are replayed by this crate
+(replay, then replay + reclaim of the unlinked lists) and by Linux; clean-unmount seeds must mount without replay.
+`XFSNS_BREAK=1` (no unlinked list) must be caught.

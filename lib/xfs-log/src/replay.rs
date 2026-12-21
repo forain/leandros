@@ -287,7 +287,7 @@ pub fn block_lsn(b: &[u8]) -> Option<u64> {
 
 /// Offset of the LSN field of a recognised self-describing block.
 pub fn lsn_off(b: &[u8]) -> Option<usize> {
-    if b.len() < 4 {
+    if b.len() < 16 {
         return None;
     }
     let m = be32(b, 0);
@@ -300,6 +300,9 @@ pub fn lsn_off(b: &[u8]) -> Option<usize> {
         MAGIC_BMBT => 32,
         DIR3_BLOCK_MAGIC | DIR3_DATA_MAGIC | DIR3_FREE_MAGIC => 16,
         ATTR_RMT_MAGIC | SYMLINK_RMT_MAGIC => 48,
+        // an inode cluster: bytes 8..10 are the high half of the first inode's uid, which can hold
+        // the number of a directory or attribute block magic
+        _ if be16(b, 0) == DINODE_MAGIC => return None,
         _ => match be16(b, 8) {
             DA3_NODE_MAGIC | DIR3_LEAF1_MAGIC | DIR3_LEAFN_MAGIC | ATTR3_LEAF_MAGIC => 24,
             _ => return None,
@@ -325,6 +328,7 @@ pub fn crc_off(b: &[u8]) -> Option<usize> {
         MAGIC_BMBT => 64,
         DIR3_BLOCK_MAGIC | DIR3_DATA_MAGIC | DIR3_FREE_MAGIC => 4,
         ATTR_RMT_MAGIC | SYMLINK_RMT_MAGIC => 12,
+        _ if be16(b, 0) == DINODE_MAGIC => return None, // see lsn_off
         _ => match be16(b, 8) {
             DA3_NODE_MAGIC | DIR3_LEAF1_MAGIC | DIR3_LEAFN_MAGIC | ATTR3_LEAF_MAGIC => 12,
             _ => return None,

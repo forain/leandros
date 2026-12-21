@@ -140,7 +140,12 @@ impl OvlFs {
         }
         let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, redirect_on: AtomicBool::new(false), redirect_follow: AtomicBool::new(true), samefs, cx: mounter, st: Mutex::new(St::default()),
             seq: AtomicU64::new(1), mu: Mutex::new(()), inval: Mutex::new(None), patch: Mutex::new(None), inval_sb: Mutex::new(None) });
-        if rw { fs.clean_work(); }
+        if let (true, Some(w)) = (rw, &work) {
+            // `work` was made behind the upper fs's dentry cache, which may hold a negative `(workdir, work)`: one left by
+            // an earlier directory with the same (recycled) inode number, or by a lookup before this mount.
+            fs.ne(w.root, b"work"); fs.nt(w.root);
+            fs.clean_work();
+        }
         let top = fs.layers[0].root;
         let rino = fs.tag(0, top);
         let stack: Vec<(u16, Ino)> = fs.layers.iter().enumerate().map(|(i, l)| (i as u16, l.root)).collect();

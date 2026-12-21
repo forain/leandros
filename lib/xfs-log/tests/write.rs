@@ -293,6 +293,7 @@ fn unmount_syncs_the_lazy_counters() {
     let want = u64::from_be_bytes(s0[128..136].try_into().unwrap());
     let mut bad = s0;
     bad[128..136].copy_from_slice(&(want + 7).to_be_bytes());
+    xfs_core::crc::update_cksum(&mut bad, 224);
     dev.ov.insert(0, bad);
     let mut xl = XLog::open(dev, sb.clone()).unwrap();
     xl.unmount().unwrap();

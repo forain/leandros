@@ -563,7 +563,9 @@ static void group_C(const char *tag)
     { char b[16]; ssize_t n = readlink(p, b, sizeof b); T("symlink_target", n == 1 && b[0] == 'f'); }
     /* workdir is empty after the operations; stale entries are removed at the next mount */
     { char w[256]; P(w, sizeof w, "W/work"); int n = 0; DIR *d = opendir(w); struct dirent *e;
-      if (d) { while ((e = readdir(d))) if (e->d_name[0] != '.') n++; closedir(d); } T("work_clean", d && n == 0); }
+      if (!d) printf("# work_clean: opendir %s errno=%d\n", w, errno);
+      if (d) { while ((e = readdir(d))) if (e->d_name[0] != '.') { n++; printf("# work_clean: leftover %s ino=%lu type=%d\n", e->d_name, (unsigned long)e->d_ino, e->d_type); } closedir(d); }
+      T("work_clean", d && n == 0); }
     um();
     rawwrite("W/work/#dead", "x", 1);
     T("remount", rw_mount(0) == 0);

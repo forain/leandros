@@ -36,10 +36,10 @@ pub const BLFT_BTREE: u16 = 4;
 pub const BLFT_AGFL: u16 = 6;
 
 const AGF_ROOT: usize = 16;
-const AGF_LEVEL: usize = 28;
+pub(crate) const AGF_LEVEL: usize = 28;
 const AGF_FLFIRST: usize = 40;
 const AGF_FLLAST: usize = 44;
-const AGF_FLCOUNT: usize = 48;
+pub(crate) const AGF_FLCOUNT: usize = 48;
 pub(crate) const AGF_FREEBLKS: usize = 52;
 const AGF_LONGEST: usize = 56;
 const AGF_BTREEBLKS: usize = 60;
@@ -209,7 +209,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     fn load(&mut self, agno: u32, t: Tree, agbno: u32) -> Result<Vec<u8>> {
         let d = self.xl.sb.agb_daddr(agno, agbno);
         let bb = self.bb();
-        let b = self.xl.buf_get(self.tp, d, bb, BLFT_BTREE)?.to_vec();
+        let b = try_bytes(self.xl.buf_get(self.tp, d, bb, BLFT_BTREE)?)?;
         if be32(&b, 0) != t.magic() || be64(&b, H_BLKNO) != d || be32(&b, H_OWNER) != agno {
             return Err(LogError::Corrupt("btree block header"));
         }
@@ -237,7 +237,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     fn store_new(&mut self, agno: u32, agbno: u32, new: &[u8]) -> Result<()> {
         let d = self.xl.sb.agb_daddr(agno, agbno);
         let bb = self.bb();
-        let cur = self.xl.buf_get(self.tp, d, bb, BLFT_BTREE)?;
+        let cur = self.xl.buf_get_new(self.tp, d, bb, BLFT_BTREE)?;
         cur.copy_from_slice(new);
         let n = new.len();
         self.xl.log_buf(self.tp, d, 0, n)
@@ -276,7 +276,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         if levels == 0 || root == 0 || root == NULLAGBLOCK || levels > 12 {
             return Err(LogError::Corrupt("btree root"));
         }
-        let mut steps = Vec::with_capacity(levels as usize);
+        let mut steps = try_with_cap(levels as usize)?;
         let mut cur = root;
         for lvl in (0..levels).rev() {
             let b = self.load(agno, t, cur)?;
@@ -286,10 +286,10 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             let n = numrecs(&b);
             if lvl == 0 {
                 let mut p = 0;
-                while p < n && t.cmp_low(&t.lowkey(rec_at(t, &b, p)), probe) == Ordering::Less {
+                while p < n && t.cmp_low(&t.lowkey_arr(rec_at(t, &b, p)), probe) == Ordering::Less {
                     p += 1;
                 }
-                steps.push(Step { agbno: cur, b, idx: p });
+                try_push(&mut steps, Step { agbno: cur, b, idx: p })?;
             } else {
                 if n == 0 {
                     return Err(LogError::Corrupt("empty btree node"));
@@ -303,7 +303,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
                     }
                 }
                 let child = ptr_at(t, &b, i);
-                steps.push(Step { agbno: cur, b, idx: i });
+                try_push(&mut steps, Step { agbno: cur, b, idx: i })?;
                 cur = child;
             }
         }
@@ -339,11 +339,11 @@ impl<'a, D: LogDev> Alloc<'a, D> {
 
     /// Replace the record `old` by `new`, which has the same key.
     pub fn rec_replace(&mut self, agno: u32, t: Tree, old: &[u8], new: &[u8]) -> Result<()> {
-        let key = t.lowkey(old);
+        let key = t.lowkey_arr(old);
         let mut steps = self.path_to(agno, t, &key)?;
         let lvl = steps.len() - 1;
         let s = &mut steps[lvl];
-        if s.idx >= numrecs(&s.b) || rec_at(t, &s.b, s.idx) != old || t.lowkey(new) != key {
+        if s.idx >= numrecs(&s.b) || rec_at(t, &s.b, s.idx) != old || t.lowkey_arr(new) != key {
             return Err(LogError::Corrupt("btree: record to replace not found"));
         }
         let mut e = entry_get(t, &s.b, s.idx);
@@ -369,12 +369,12 @@ impl<'a, D: LogDev> Alloc<'a, D> {
 
     /// Insert a record.
     pub fn bt_insert(&mut self, agno: u32, t: Tree, rec: &[u8]) -> Result<()> {
-        let key = t.lowkey(rec);
+        let key = t.lowkey_arr(rec);
         let steps = self.path_to(agno, t, &key)?;
         let lvl = steps.len() - 1;
-        let mut es = entries(t, &steps[lvl].b);
+        let mut es = try_entries(t, &steps[lvl].b)?;
         let idx = steps[lvl].idx;
-        if idx < es.len() && t.cmp_low(&t.lowkey(&es[idx].data), &key) == Ordering::Equal {
+        if idx < es.len() && t.cmp_low(&t.lowkey_arr(&es[idx].data), &key) == Ordering::Equal {
             return Err(LogError::Corrupt("btree: duplicate record"));
         }
         es.insert(idx, Entry { data: rec.to_vec(), ptr: 0 });
@@ -426,7 +426,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             }
             // parent: refresh the left entry, add the right one after it
             let pidx = steps[lvl - 1].idx;
-            let mut pes = entries(t, &steps[lvl - 1].b);
+            let mut pes = try_entries(t, &steps[lvl - 1].b)?;
             pes[pidx].data = left_entry;
             pes.insert(pidx + 1, Entry { data: right_entry, ptr: newno });
             lvl -= 1;
@@ -436,7 +436,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
 
     /// Delete the record equal to `rec`.
     pub fn bt_delete(&mut self, agno: u32, t: Tree, rec: &[u8]) -> Result<()> {
-        let key = t.lowkey(rec);
+        let key = t.lowkey_arr(rec);
         let mut steps = self.path_to(agno, t, &key)?;
         let mut lvl = steps.len() - 1;
         {
@@ -445,7 +445,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             if s.idx >= n || rec_at(t, &s.b, s.idx) != rec {
                 return Err(LogError::Corrupt("btree: record to delete not found"));
             }
-            let mut es = entries(t, &s.b);
+            let mut es = try_entries(t, &s.b)?;
             es.remove(s.idx);
             set_entries(t, &mut s.b, &es);
         }
@@ -478,10 +478,10 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             let other = self.load(agno, t, other_no)?;
             let (lno, mut lb, rno, mut rb) =
                 if cur_is_left { (steps[lvl].agbno, steps[lvl].b.clone(), other_no, other) } else { (other_no, other, steps[lvl].agbno, steps[lvl].b.clone()) };
-            let mut les = entries(t, &lb);
-            let mut res = entries(t, &rb);
+            let mut les = try_entries(t, &lb)?;
+            let mut res = try_entries(t, &rb)?;
             let max = max_entries(t, &lb);
-            let mut pes = entries(t, &steps[lvl - 1].b);
+            let mut pes = try_entries(t, &steps[lvl - 1].b)?;
             if les.len() + res.len() <= max {
                 // merge the right block into the left one and free it
                 let rr = rightsib(&rb);
@@ -533,7 +533,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         let steps = self.path_to(agno, t, probe)?;
         let leaf = steps.last().ok_or(LogError::Corrupt("btree: empty path"))?;
         let n = numrecs(&leaf.b);
-        if leaf.idx < n && t.cmp_low(&t.lowkey(rec_at(t, &leaf.b, leaf.idx)), probe) == Ordering::Equal {
+        if leaf.idx < n && t.cmp_low(&t.lowkey_arr(rec_at(t, &leaf.b, leaf.idx)), probe) == Ordering::Equal {
             return Ok(Some(rec_at(t, &leaf.b, leaf.idx).to_vec()));
         }
         if leaf.idx > 0 {
@@ -570,7 +570,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
 
     /// The record after (`fwd`) or before `rec`.
     pub fn rec_step(&mut self, agno: u32, t: Tree, rec: &[u8], fwd: bool) -> Result<Option<Vec<u8>>> {
-        let steps = self.path_to(agno, t, &t.lowkey(rec))?;
+        let steps = self.path_to(agno, t, &t.lowkey_arr(rec))?;
         let leaf = steps.last().ok_or(LogError::Corrupt("btree: empty path"))?;
         let n = numrecs(&leaf.b);
         let p = leaf.idx;
@@ -920,7 +920,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         // an exact request is about the preferred AG only: another AG's block at the same agbno
         // is not the continuation the caller asked for
         let only_pref = req.exact && req.near.is_some();
-        for pass in 0..2 {
+        // the last pass lets the AGFL's refill come out of the AG's floor: what the transaction was promised must
+        // be found even when its own changes made the trees grow meanwhile
+        for pass in 0..3 {
             for i in 0..if only_pref { 1 } else { n } {
                 let agno = (pref + i) % n;
                 let had = self.tp.locked_ags().contains(&agno);
@@ -933,7 +935,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
                 }
                 let longest = self.agf_get(agno, AGF_LONGEST)?;
                 // the free-inode btree's reserve is not for files (see `fino_reserve`)
-                let resv = if self.xl.wr_break & WR_BREAK_INOSPACE != 0 { 0 } else { self.fino_reserve(agno)? };
+                let resv = self.alloc_floor(agno)? + if pass < 2 { self.xl.agfl_short(agno)? } else { 0 };
                 let free = self.agf_get(agno, AGF_FREEBLKS)?.saturating_sub(resv);
                 if longest < req.minlen || free < req.minlen {
                     if !had {
@@ -1276,4 +1278,17 @@ impl AgView {
         }
         Ok(())
     }
+}
+
+/// `entries` that fails with ENOMEM (each entry is a heap copy of its bytes).
+fn try_entries(t: Tree, b: &[u8]) -> Result<Vec<Entry>> {
+    use xfs_core::allocfmt::{key_at, ptr_at};
+    let n = numrecs(b);
+    let mut v = try_with_cap(n)?;
+    for i in 0..n {
+        let leaf = level(b) == 0;
+        let data = try_bytes(if leaf { rec_at(t, b, i) } else { key_at(t, b, i) })?;
+        v.push(Entry { data, ptr: if leaf { 0 } else { ptr_at(t, b, i) } });
+    }
+    Ok(v)
 }

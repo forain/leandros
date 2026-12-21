@@ -9,7 +9,7 @@ is not a hypothetical. `f2fs::mount` once assembled a 71,872 B `MountState` as a
 stack temporary, which LLVM turned into a 155,880 B frame -- 2.4x the whole
 stack -- and the ~90 KB that landed underneath took out the page tables on one
 host and something survivable on another, which is why it read for a while as a
-host-dependent boot failure rather than as an overflow (TODO.md item 15).
+host-dependent boot failure rather than as an overflow (former work-tracker item 15).
 
 Nothing about that was visible in a passing build, so this check makes it
 visible. It reads the `.stack_sizes` section that `-Zemit-stack-sizes` puts in
@@ -179,7 +179,7 @@ def main(argv):
         print("The kernel stack is %d KiB with no guard page, so a frame that "
               "outgrows it corrupts\nunrelated memory instead of faulting. Build "
               "the value in place (Box::new_uninit) rather\nthan letting rustc "
-              "materialise it as a stack temporary -- see TODO.md item 15."
+              "materialise it as a stack temporary -- see former work-tracker item 15."
               % (128,))
         return 1
 

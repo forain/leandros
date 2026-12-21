@@ -133,6 +133,19 @@ pub fn has_deliverable_signal() -> bool {
     has_deliverable_signal_locked(&rq, pid)
 }
 
+/// The calling thread must leave the kernel soon although no signal may be
+/// posted to it: its group is being stopped, or another thread is ending the
+/// process. `signal_pending()` is true for both on Linux. A long syscall that
+/// holds a `ksync::must_finish_begin` section polls this, since a group kill
+/// or stop waits for it.
+pub fn stop_or_exit_pending() -> bool {
+    let pid = super::current_pid();
+    if pid == 0 || super::current_sig_quiet() { return false; }
+    let rq = super::RUN_QUEUE.lock();
+    let Some(t) = rq.find_pid(pid) else { return false };
+    t.stop_pending || rq.find_pid(t.tgid).map_or(false, |l| l.group_exit_owner != 0 && l.group_exit_owner != pid)
+}
+
 // ── Signal fast path (lane sigfast) ──────────────────────────────────────────
 //
 // The laptop desktop took RUN_QUEUE ~150 k times a second just to learn that
@@ -369,10 +382,9 @@ pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
 /// follows for the same task. Per task rather than per CPU so that a
 /// reschedule (and migration) between the two cannot hand the record to
 /// another task or lose it.
-static RESTART_NR: [core::sync::atomic::AtomicU64; super::runqueue::MAX_TASKS] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; super::runqueue::MAX_TASKS];
-static RESTART_A0: [core::sync::atomic::AtomicU64; super::runqueue::MAX_TASKS] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; super::runqueue::MAX_TASKS];
+static RESTART_NR: mm::tasktab::TaskArray<core::sync::atomic::AtomicU64, 3, {super::runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
+static RESTART_A0: mm::tasktab::TaskArray<core::sync::atomic::AtomicU64, 4, {super::runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
+pub(crate) fn tasktab_register() { RESTART_NR.register(); RESTART_A0.register(); }
 
 /// A new task in slot `i` starts with no pending restart.
 pub(crate) fn clear_restart(i: usize) {
@@ -846,7 +858,10 @@ fn do_signal_stop(pid: super::task::Pid, sig: u32) {
                         clear_block_fields(t);
                         false
                     } else {
-                        matches!(t.state, crate::task::TaskState::Ready | crate::task::TaskState::Blocked)
+                        // One holding a sleeping kernel lock runs on until it has let
+                        // go; its switch-back (`stop_pending`, klocks 0) parks it.
+                        crate::ksync::klocks_held(t.pid) == 0
+                            && matches!(t.state, crate::task::TaskState::Ready | crate::task::TaskState::Blocked)
                     }
                 }
                 None => false,

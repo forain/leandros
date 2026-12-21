@@ -13,6 +13,15 @@
 //!   bounds    -- user-sized lengths (console read/write/writev, readv, poll/ppoll
 //!                nfds, UDP/ICMP sendto, mq_send) are refused with the Linux errno
 //!                or a short count, as an unprivileged user; no heap panic
+//!   kheap_pressure -- opt-in (runtests `oomkheap`): one process holds anonymous memory down to just above the
+//!                reserve while another grows kernel-held memory (TCP socket rings, pipes, epoll items) past
+//!                it; the kernel heap hits OOM in a sleepable context (mm slab slow path, sched::oom::on_kalloc_oom):
+//!                the hog must be OOM-killed (or the growth refused cleanly), the kernel must stay alive and
+//!                free memory must come back to the baseline
+//!   kslow     -- opt-in (runtests `oomkslow`, boot kmem.failinj=1): the kernel allocator's slow path fires: a small
+//!                allocation the buddy cannot serve waits, gets the hog OOM-killed and succeeds; a large one, one made
+//!                under a spin lock, and one with the slow path switched off return null without a kill
+//!   kfail     -- opt-in (boot kmem.failinj=1): kernel-heap allocation failure injection over a syscall corpus (kfail.rs)
 //!   after     -- init alive, a command still runs, memory came back
 //!
 //! A case passes when the victim ended with ENOMEM/EAGAIN or SIGKILL (never
@@ -21,6 +30,8 @@
 //!
 //! Prints `<case>: PASS|FAIL ...` and `OOMTEST: PASS` or `OOMTEST: FAIL n`.
 //! usage: oomtest [case]    (default: all cases)
+
+mod kfail;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -60,6 +71,9 @@ extern "C" {
     fn umount(tgt: *const std::ffi::c_char) -> i32;
     fn mkdir(p: *const std::ffi::c_char, m: u32) -> i32;
     fn rmdir(p: *const std::ffi::c_char) -> i32;
+    fn setrlimit(res: i32, lim: *const [u64; 2]) -> i32;
+    fn epoll_create1(flags: i32) -> i32;
+    fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: *mut u8) -> i32;
 }
 
 #[repr(C)]
@@ -465,7 +479,7 @@ fn case_tmpfs_fill() -> u32 {
     }
 }
 
-/// A write that hits a tmpfs size cap must answer ENOMEM/ENOSPC promptly (no long OOM stall under the
+/// A write that hits a tmpfs size cap must answer ENOSPC promptly (no long OOM stall under the
 /// inode lock), and the next write must too.
 fn case_tmpfs_cap() -> u32 {
     let c = |s: &str| std::ffi::CString::new(s).unwrap();
@@ -493,7 +507,7 @@ fn case_tmpfs_cap() -> u32 {
         unsafe { close(fd); }
         if hit == 0 { fail("tmpfs_cap", "the 8 MiB cap was never hit".into()) }
         else if worst > Duration::from_secs(2) { fail("tmpfs_cap", format!("a write took {} ms", worst.as_millis())) }
-        else if er != ENOMEM && er != 28 { fail("tmpfs_cap", format!("cap hit with errno {er}")) }
+        else if er != 28 { fail("tmpfs_cap", format!("cap hit with errno {er}")) }
         else { pass("tmpfs_cap", format!("errno {er}, slowest write {} ms", worst.as_millis())) }
     };
     unsafe { unlink(path.as_ptr()); umount(dir.as_ptr()); rmdir(dir.as_ptr()); }
@@ -716,68 +730,15 @@ fn case_write_pressure() -> u32 {
     if st == 0 && er == 0 && cnt == WP_MIB { pass("write_pressure", m) } else { fail("write_pressure", m) }
 }
 
-/// tmpfs write with plenty of memory still free (free = RAM/16, above the reserve): a healthy writer must
-/// complete in full, with no ENOMEM, no short write and no OOM kill (lane bufwait).
-fn case_tmpfs_floor() -> u32 {
-    let base = kmem();
-    let path = std::ffi::CString::new("/dev/shm/oomfloor").unwrap();
-    let want_mib = (base.total as usize * 4 / 1024) / 64;
-    let mut fds = [0i32; 2];
-    unsafe { pipe(fds.as_mut_ptr()); }
-    let pinner = unsafe { fork() };
-    if pinner == 0 {
-        unsafe { close(fds[0]); }
-        let _ = std::fs::write("/proc/self/oom_score_adj", "-1000"); // never the victim: the writer must not rely on its death
-        let keep = base.total / 16;
-        let mut step = 0usize;
-        while kmem().free > keep + 2 * 256 {
-            let p = unsafe { mmap(std::ptr::null_mut(), 2 << 20, 3, 0x22, -1, 0) };
-            if p as isize == -1 { break; }
-            let mut o = 0; while o < (2 << 20) { unsafe { *p.add(o) = 1; } o += 4096; }
-            step += 1;
-            if step > 1 << 16 { break; }
-        }
-        unsafe { write(fds[1], b"r".as_ptr(), 1); }
-        std::thread::sleep(Duration::from_secs(120));
-        unsafe { _exit(0); }
-    }
-    unsafe { close(fds[1]); }
-    let mut b = [0u8; 1];
-    unsafe { read(fds[0], b.as_mut_ptr(), 1); }
-    std::thread::sleep(Duration::from_millis(300)); // let lazy reclaim settle before sampling
-    let kills0 = kmem().ctr.get("oom_kills").copied().unwrap_or(0);
-    let free0 = kmem().free;
-    let (st, cnt, er, secs) = supervised(|| {
-        let buf = vec![0x5Au8; 1 << 20];
-        let fd = unsafe { open(path.as_ptr(), 0o102, 0o600) };
-        if fd < 0 { return (0, errno()); }
-        let mut n = 0usize;
-        while n < want_mib {
-            let w = unsafe { write(fd, buf.as_ptr(), buf.len()) };
-            if w < buf.len() as isize { let e = if w < 0 { errno() } else { ENOMEM }; unsafe { close(fd); } return (n, e); }
-            n += 1;
-        }
-        unsafe { close(fd); }
-        (n, 0)
-    });
-    unsafe { kill(pinner, SIGKILL); }
-    let _ = reap(pinner);
-    unsafe { close(fds[0]); }
-    let _ = std::fs::remove_file("/dev/shm/oomfloor");
-    let k = kmem();
-    let kills = k.ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
-    let m = format!("written={cnt}/{want_mib} MiB errno={er} status={st:#x} oom_kills+={kills} free_at_start={} MiB reserve={} MiB {secs:.1}s", free0 * 4 / 1024, k.reserve * 4 / 1024);
-    if st == 0 && er == 0 && cnt == want_mib && kills == 0 { pass("tmpfs_floor", m) } else { fail("tmpfs_floor", m) }
-}
-
 /// Fork a sibling that pins anonymous memory until `keep` pages are free, then reports ready and sleeps.
-fn spawn_pinner(keep: i64) -> (i32, i32) {
+fn spawn_pinner(keep: i64) -> (i32, i32) { spawn_pinner_adj(keep, "-1000") }
+fn spawn_pinner_adj(keep: i64, adj: &str) -> (i32, i32) {
     let mut fds = [0i32; 2];
     unsafe { pipe(fds.as_mut_ptr()); }
     let pid = unsafe { fork() };
     if pid == 0 {
         unsafe { close(fds[0]); }
-        let _ = std::fs::write("/proc/self/oom_score_adj", "-1000");
+        let _ = std::fs::write("/proc/self/oom_score_adj", adj);
         let mut step = 0usize;
         while kmem().free > keep + 2 * 256 {
             let p = unsafe { mmap(std::ptr::null_mut(), 2 << 20, 3, 0x22, -1, 0) };
@@ -820,42 +781,93 @@ fn drop_clean_cache() {
 }
 extern "C" { #[link_name = "sync"] fn libc_sync(); }
 
-fn floor_report(name: &str, reached: bool, why: String, cnt: usize, want: usize, er: i32, st: i32, kills: i64, extra: String) -> u32 {
-    let m = format!("{why} written={cnt}/{want} MiB errno={er} status={st:#x} oom_kills+={kills} {extra}");
-    if !reached { println!("{name}: NOTREACHED {m}"); return 0; }
-    if st == 0 && er == 0 && cnt == want && kills == 0 { pass(name, m) } else { fail(name, m) }
+/// Mount a tmpfs (memfs: the page cache) of `mib` MiB at `dir`. /tmp and /dev/shm are the VFS's own pool, which never
+/// goes through the page cache's make_room.
+fn mount_tmpfs(dir: &str, mib: usize) -> Result<(), i32> {
+    let c = |s: &str| std::ffi::CString::new(s).unwrap();
+    let (d, t, opt) = (c(dir), c("tmpfs"), c(&format!("size={mib}m")));
+    unsafe { mkdir(d.as_ptr(), 0o755); }
+    if unsafe { mount(t.as_ptr(), d.as_ptr(), t.as_ptr(), 0, opt.as_ptr() as *const _) } != 0 { let e = errno(); unsafe { rmdir(d.as_ptr()); } return Err(e); }
+    Ok(())
+}
+fn umount_tmpfs(dir: &str) {
+    let d = std::ffi::CString::new(dir).unwrap();
+    unsafe { umount(d.as_ptr()); rmdir(d.as_ptr()); }
 }
 
-/// (a) free-low: tmpfs holds ~RAM/4 of dirty (unreclaimable) pages, anonymous memory pins free down to RAM/16
-/// (under hard_floor = RAM/12, pagecache.rs:217), then a further 13 MiB goes to tmpfs. make_room(1,false)
-/// (pagecache.rs:1007) can reclaim nothing clean, so on unfixed code it refuses (fill_write, filemap.rs:465).
+/// (a) free-low: a mounted tmpfs holds RAM/4 of dirty (unreclaimable) pages, anonymous memory pins free down to RAM/16:
+/// under the cache's hard floor (RAM/12), above the reserve (RAM/32). 13 MiB more must be written in full with no OOM
+/// kill: a write uses the fault policy, only the reserve refuses it. Not reaching that state is a failure.
 fn case_tmpfs_floor_a() -> u32 {
     let base = kmem();
     let total_mib = base.total as usize * 4 / 1024;
+    const D: &str = "/tmp/oomfloora";
+    if let Err(e) = mount_tmpfs(D, total_mib / 2) { return fail("tmpfs_floor_a", format!("mount failed errno={e}")); }
     drop_clean_cache();
     let fill = total_mib / 4;
-    let (st0, n0, e0, _) = write_mib("/dev/shm/oomfloor_fill", fill, false);
-    if st0 != 0 || e0 != 0 || n0 != fill {
-        let _ = std::fs::remove_file("/dev/shm/oomfloor_fill");
-        return floor_report("tmpfs_floor_a", false, format!("fill failed at {n0}/{fill} MiB errno={e0}"), 0, 13, 0, 0, 0, String::new());
-    }
+    let (st0, n0, e0, _) = write_mib(&format!("{D}/fill"), fill, false);
+    if st0 != 0 || e0 != 0 || n0 != fill { umount_tmpfs(D); return fail("tmpfs_floor_a", format!("fill stopped at {n0}/{fill} MiB errno={e0} status={st0:#x}")); }
     let (pinner, rfd) = spawn_pinner(base.total / 16);
-    std::thread::sleep(Duration::from_millis(300));
-    let kills0 = kmem().ctr.get("oom_kills").copied().unwrap_or(0);
     let k = kmem();
-    let floor = base.total / 12;
-    let (shmem, cached) = (meminfo("Shmem:"), meminfo("Cached:"));
-    let (st, cnt, er, secs) = write_mib("/dev/shm/oomfloor", 13, false);
+    let kills0 = k.ctr.get("oom_kills").copied().unwrap_or(0);
+    let (floor, cached) = (base.total / 12, meminfo("Cached:"));
+    let (st, cnt, er, secs) = write_mib(&format!("{D}/f"), 13, false);
+    let kills = kmem().ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
     unsafe { kill(pinner, SIGKILL); }
     let _ = reap(pinner);
     unsafe { close(rfd); }
-    let _ = std::fs::remove_file("/dev/shm/oomfloor");
-    let _ = std::fs::remove_file("/dev/shm/oomfloor_fill");
-    let kills = kmem().ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
-    let reached = k.free < floor && k.free > k.reserve;
-    let extra = format!("free_at_start={} MiB (hard_floor {} MiB reserve {} MiB) tmpfs={fill} MiB Shmem={}kB Cached={}kB {secs:.1}s",
-        k.free * 4 / 1024, floor * 4 / 1024, k.reserve * 4 / 1024, shmem, cached);
-    floor_report("tmpfs_floor_a", reached, if reached { "state reached".into() } else { "free not in (reserve, hard_floor)".into() }, cnt, 13, er, st, kills, extra)
+    umount_tmpfs(D);
+    let reached = k.ok && k.free < floor && k.free > k.reserve;
+    let m = format!("written={cnt}/13 MiB errno={er} status={st:#x} oom_kills+={kills} free_at_start={} MiB (hard_floor {} MiB reserve {} MiB) tmpfs={fill} MiB Cached={cached}kB {secs:.1}s",
+        k.free * 4 / 1024, floor * 4 / 1024, k.reserve * 4 / 1024);
+    if !reached { return fail("tmpfs_floor_a", format!("free not in (reserve, hard_floor): {m}")); }
+    if st == 0 && er == 0 && cnt == 13 && kills == 0 { pass("tmpfs_floor_a", m) } else { fail("tmpfs_floor_a", m) }
+}
+
+/// A full machine: a killable hog holds all memory down to 12 MiB above the reserve, then an unkillable writer puts
+/// 64 MiB into tmpfs. The write must wait for the OOM killer, which takes the hog, and land in full. Run on both
+/// tmpfs implementations: /dev/shm (the VFS pool, also /tmp and memfds) and a mounted one (memfs, the page cache).
+fn case_tmpfs_wait() -> u32 {
+    const D: &str = "/tmp/oomwait";
+    const MIB: usize = 64;
+    let total_mib = kmem().total as usize * 4 / 1024;
+    if let Err(e) = mount_tmpfs(D, total_mib / 2) { return fail("tmpfs_wait", format!("mount failed errno={e}")); }
+    let mut f = 0;
+    for (name, path) in [("tmpfs_wait_pool", "/dev/shm/oomwait".to_string()), ("tmpfs_wait_mount", format!("{D}/f"))] {
+        drop_clean_cache();
+        let k = kmem();
+        let kills0 = k.ctr.get("oom_kills").copied().unwrap_or(0);
+        let (hog, rfd) = spawn_pinner_adj(k.reserve + 12 * 256 - 2 * 256, "1000");
+        let free0 = kmem().free;
+        let buf = vec![0x5Au8; 1 << 20];
+        let cp = std::ffi::CString::new(path.as_str()).unwrap();
+        let (st, cnt, er, secs) = supervised(|| {
+            let _ = std::fs::write("/proc/self/oom_score_adj", "-1000");
+            let fd = unsafe { open(cp.as_ptr(), 0o102, 0o600) };
+            if fd < 0 { return (0, errno()); }
+            // A short count (the part that fitted) is fine; the next write carries on from there.
+            let mut done = 0usize;
+            while done < MIB << 20 {
+                let o = done & ((1 << 20) - 1);
+                let w = unsafe { write(fd, buf[o..].as_ptr(), buf.len() - o) };
+                if w <= 0 { let e = errno(); unsafe { close(fd); } return (done >> 20, e); }
+                done += w as usize;
+            }
+            unsafe { close(fd); }
+            (done >> 20, 0)
+        });
+        let kills = kmem().ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
+        // Still alive: this is the kill it dies of, and then the OOM count tells.
+        unsafe { kill(hog, SIGKILL); }
+        let _ = reap(hog);
+        unsafe { close(rfd); }
+        let intact = std::fs::read(&path).map_or(false, |v| v.len() == MIB << 20 && v.iter().all(|&b| b == 0x5A));
+        let _ = std::fs::remove_file(&path);
+        let m = format!("written={cnt}/{MIB} MiB errno={er} status={st:#x} oom_kills+={kills} intact={intact} free_at_start={} MiB reserve={} MiB {secs:.1}s", free0 * 4 / 1024, k.reserve * 4 / 1024);
+        f += if st == 0 && er == 0 && cnt == MIB && kills >= 1 && intact { pass(name, m) } else { fail(name, m) };
+    }
+    umount_tmpfs(D);
+    f
 }
 
 /// (b) cache-cap: tmpfs mounted size=3/4 RAM (above the RAM/2 cache cap, pagecache.rs:200, so ENOSPC cannot be
@@ -883,10 +895,255 @@ fn case_tmpfs_floor_b() -> u32 {
     let kills = k.ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
     let _ = std::fs::remove_file("/tmp/oomcapb/f");
     unsafe { umount(dir.as_ptr()); rmdir(dir.as_ptr()); }
-    // reached: the file went past the cap (RAM/2) without a refusal below it, or was refused at/after ~cap
-    let reached = true; // any refusal here, below or at the cap, with free memory plentiful is the finding
-    let extra = format!("free_at_start={} MiB cap={cap} MiB size=3/4 RAM Shmem={shmem}kB Cached={cached}kB {secs:.1}s", free0 * 4 / 1024);
-    floor_report("tmpfs_floor_b", reached, if reached { "state reached".into() } else { "refused before the cache cap".into() }, cnt, want, er, st, kills, extra)
+    let m = format!("written={cnt}/{want} MiB errno={er} status={st:#x} oom_kills+={kills} free_at_start={} MiB cap={cap} MiB size=3/4 RAM Shmem={shmem}kB Cached={cached}kB {secs:.1}s", free0 * 4 / 1024);
+    if st == 0 && er == 0 && cnt == want && kills == 0 { pass("tmpfs_floor_b", m) } else { fail("tmpfs_floor_b", m) }
+}
+
+/// pwrite(2) on one shared /dev/shm descriptor from four threads: every page lands at its own offset and the
+/// descriptor's offset does not move (done as seek, write, seek back it lost pages to the other threads' seeks).
+fn case_tmpfs_pwrite() -> u32 {
+    use std::os::unix::fs::FileExt;
+    use std::io::Seek;
+    const N: usize = 4; const PAGES: usize = 4096;
+    let path = "/dev/shm/oompwrite";
+    let mut f = match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path) { Ok(f) => f, Err(e) => return fail("tmpfs_pwrite", format!("open {e}")) };
+    let errs: usize = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..N).map(|t| { let f = &f; s.spawn(move || {
+            (t..PAGES).step_by(N).filter(|&p| !matches!(f.write_at(&[(p % 251) as u8 + 1; 4096], (p * 4096) as u64), Ok(4096))).count()
+        }) }).collect();
+        hs.into_iter().map(|h| h.join().unwrap_or(1)).sum()
+    });
+    let pos = f.stream_position().unwrap_or(u64::MAX);
+    let v = std::fs::read(path).unwrap_or_default();
+    let bad = (0..PAGES).filter(|&p| v.get(p * 4096..(p + 1) * 4096).map_or(true, |b| b.iter().any(|&x| x != (p % 251) as u8 + 1))).count();
+    let _ = std::fs::remove_file(path);
+    let m = format!("threads={N} pages={PAGES} misplaced={bad} errors={errs} offset={pos} len={}", v.len());
+    if bad == 0 && errs == 0 && pos == 0 && v.len() == PAGES * 4096 { pass("tmpfs_pwrite", m) } else { fail("tmpfs_pwrite", m) }
+}
+
+/// Buffered write throughput with no memory pressure (lane bufwait perf gate): 1 MiB writes of `mib` MiB to a mounted
+/// tmpfs (memfs: page cache, fill_write), /dev/shm (the VFS pool) and /home (f2fs, write-through), best of 5,
+/// `wrbench: <tmpfs|tmppool|f2fs> <MB/s>` lines.
+fn case_wrbench() -> u32 {
+    let total_mib = kmem().total as usize * 4 / 1024;
+    let mib = (total_mib / 8).min(256);
+    if let Err(e) = mount_tmpfs("/tmp/wrbench", mib + 16) { return fail("wrbench", format!("mount failed errno={e}")); }
+    for (fs, path) in [("tmpfs", "/tmp/wrbench/f"), ("tmppool", "/dev/shm/wrbench"), ("f2fs", "/home/wrbench")] {
+        let buf = vec![0x3Cu8; 1 << 20];
+        let mut best = 0f64;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let cp = std::ffi::CString::new(path).unwrap();
+            let fd = unsafe { open(cp.as_ptr(), 0o1102, 0o600) }; // O_RDWR|O_CREAT|O_TRUNC
+            if fd < 0 { println!("wrbench: {fs} open errno={}", errno()); break; }
+            let mut n = 0;
+            while n < mib { if unsafe { write(fd, buf.as_ptr(), buf.len()) } < buf.len() as isize { break; } n += 1; }
+            unsafe { close(fd); }
+            let r = n as f64 / t0.elapsed().as_secs_f64();
+            if r > best { best = r; }
+            let _ = std::fs::remove_file(path);
+        }
+        println!("wrbench: {fs} {best:.1} MB/s ({mib} MiB x5, best)");
+    }
+    umount_tmpfs("/tmp/wrbench");
+    0
+}
+
+/// Hold anonymous memory until free pages are within `margin` of the reserve, tell `wfd`, then sleep forever.
+fn hog_hold(wfd: i32, reserve: i64, margin: i64) -> ! {
+    const CHUNK: usize = 1 << 20;
+    loop {
+        let k = kmem();
+        if k.ok && k.free <= reserve + margin { break; }
+        let p = unsafe { mmap(std::ptr::null_mut(), CHUNK, 3, 0x22, -1, 0) };
+        if p as isize == -1 { break; }
+        let mut o = 0;
+        while o < CHUNK { unsafe { *p.add(o) = 1; } o += 4096; }
+    }
+    unsafe { write(wfd, b"h".as_ptr(), 1); }
+    loop { thread::sleep(Duration::from_secs(1)); }
+}
+
+/// Grow kernel-held memory until free memory is really gone (below a quarter of the reserve), then keep going for
+/// a while so a kill and the recovery are exercised. Per iteration: a loopback TCP connection (both socket rings
+/// are allocated for it), a pipe with a 1 MiB ring written non-blocking, and an epoll item. A clean refusal
+/// (ENOMEM/ENOBUFS) of the kernel ends it too. Returns (iterations, errno, 0 = ran its course).
+fn grow_kernel(reserve: i64) -> (usize, i32) {
+    #[repr(C)] struct SockAddrIn { fam: u16, port: u16, addr: u32, zero: [u8; 8] }
+    extern "C" { fn bind(fd: i32, a: *const SockAddrIn, l: u32) -> i32; fn listen(fd: i32, n: i32) -> i32; fn connect(fd: i32, a: *const SockAddrIn, l: u32) -> i32; }
+    unsafe { setrlimit(7, &[1 << 20, 1 << 20]); } // RLIMIT_NOFILE
+    let ep = unsafe { epoll_create1(0) };
+    if ep < 0 { return (0, errno()); }
+    let sa = SockAddrIn { fam: 2, port: 0x3a1f, addr: 0x0100007f, zero: [0; 8] }; // 127.0.0.1:8000 + (network order)
+    let ls = unsafe { socket(2, 1, 0) };
+    unsafe { bind(ls, &sa, 16); listen(ls, 4096); }
+    let buf = vec![0xa5u8; 1 << 20];
+    let t0 = Instant::now();
+    let (mut n, mut after) = (0usize, 0usize);
+    loop {
+        if t0.elapsed().as_secs() > 60 || n >= 200_000 || after >= 400 { return (n, 0); }
+        let c = unsafe { socket(2, 1, 0) };
+        if c < 0 { return (n, errno()); }
+        unsafe { fcntl(c, 4, 0x800); connect(c, &sa, 16); }
+        let mut p = [0i32; 2];
+        if unsafe { pipe(p.as_mut_ptr()) } != 0 { return (n, errno()); }
+        unsafe { fcntl(p[1], 1031, 1 << 20); fcntl(p[1], 4, 0x800); write(p[1], buf.as_ptr(), buf.len()); }
+        let mut ev = [0u8; 16];
+        ev[0] = 1; // EPOLLIN
+        if unsafe { epoll_ctl(ep, 1, p[0], ev.as_mut_ptr()) } != 0 { return (n, errno()); }
+        n += 1;
+        if n % 8 == 0 {
+            let k = kmem();
+            if k.ok && (k.free < reserve / 4 || after > 0) { after += 8; }
+        }
+    }
+}
+
+fn case_kheap_pressure() -> u32 {
+    const MARGIN: i64 = 2048;
+    let base = kmem();
+    let kills0 = base.ctr.get("oom_kills").copied().unwrap_or(0);
+    let mut hp = [0i32; 2];
+    unsafe { pipe(hp.as_mut_ptr()); }
+    let hog = unsafe { fork() };
+    if hog == 0 { unsafe { close(hp[0]); } hog_hold(hp[1], base.reserve, MARGIN); }
+    unsafe { close(hp[1]); }
+    let mut b = 0u8;
+    let n = unsafe { read(hp[0], &mut b, 1) };
+    unsafe { close(hp[0]); }
+    if n != 1 { let st = reap(hog); return fail("kheap_pressure", format!("hog died before holding memory (status {st:#x})")); }
+    let start = kmem();
+    let mut bad = Vec::new();
+    // more growth than there is free memory, so only a kill (or a clean refusal) can end it
+    let cap = base.reserve; // the grower runs until free < reserve/4, then 400 more iterations
+    let mut gp = [0i32; 2];
+    unsafe { pipe(gp.as_mut_ptr()); }
+    let t0 = Instant::now();
+    let g = unsafe { fork() };
+    if g == 0 {
+        unsafe { close(gp[0]); }
+        let (n, e) = grow_kernel(cap);
+        let s = format!("{n} {e}");
+        unsafe { write(gp[1], s.as_ptr(), s.len()); _exit(0); }
+    }
+    unsafe { close(gp[1]); }
+    let gst = reap(g);
+    let mut buf = [0u8; 64];
+    let m = unsafe { read(gp[0], buf.as_mut_ptr(), 64) };
+    unsafe { close(gp[0]); }
+    let txt = String::from_utf8_lossy(&buf[..m.max(0) as usize]).to_string();
+    let mut it = txt.split_whitespace();
+    let gn: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let ger: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let secs = t0.elapsed().as_secs_f32();
+    // the hog: dead by SIGKILL, or still alive after a clean refusal
+    let mut hst = 0;
+    let mut hog_done = false;
+    for _ in 0..200 {
+        let mut st = 0;
+        if unsafe { waitpid(hog, &mut st, 1) } == hog { hst = st; hog_done = true; break; }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if !hog_done { unsafe { kill(hog, SIGKILL); } hst = reap(hog); }
+    let hog_killed = hog_done && signaled(hst) == Some(SIGKILL);
+    let g_killed = signaled(gst) == Some(SIGKILL);
+    let refused = gst >= 0 && signaled(gst).is_none() && (ger == ENOMEM || ger == 105 /* ENOBUFS */);
+    if !hog_killed && !g_killed && !refused { bad.push(format!("neither killed the hog nor refused the growth (grew {gn} iterations, errno {ger})")); }
+    if let Some(s) = signaled(gst) { if s != SIGKILL { bad.push(format!("grower died with signal {s}")); } }
+    thread::sleep(Duration::from_secs(3));
+    match std::process::Command::new("/bin/echo").arg("alive").output() {
+        Ok(o) if o.status.success() && o.stdout.starts_with(b"alive") => {}
+        r => bad.push(format!("fork+exec echo: {:?}", r.map(|o| o.status))),
+    }
+    if unsafe { kill(1, 0) } != 0 { bad.push("init gone".to_string()); }
+    let k = kmem();
+    let slack = k.total / 50 + 4096;
+    if base.free - k.free > slack { bad.push(format!("leaked {} KiB (slack {} KiB)", (base.free - k.free) * 4, slack * 4)); }
+    let kills = k.ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
+    let m = format!("hog_killed={hog_killed} grower_killed={g_killed} grew={gn} iterations errno={ger} oom_kills=+{kills} free_pages {} -> {} -> {} {secs:.1}s {}",
+        base.free, start.free, k.free, bad.join("; "));
+    if bad.is_empty() { pass("kheap_pressure", m) } else { fail("kheap_pressure", m) }
+}
+
+/// The slow path of `GlobalAlloc::alloc`, driven by the probes of mm/src/kfail.rs (the buddy really has no block for
+/// this process) and checked against the counters in /proc/kmemstat. `(what, errno, kills, ms, counter deltas)`.
+fn case_kslow() -> u32 {
+    const KNOB: &str = "/proc/sys/vm/kfail";
+    const CTR: [&str; 5] = ["oom_kslow_entered", "oom_kslow_retries", "oom_kslow_recovered", "oom_kslow_null", "oom_kslow_nowait"];
+    if std::fs::metadata(KNOB).is_err() { return fail("kslow", format!("{KNOB} missing (boot with kmem.failinj=1)")); }
+    // One write(2), no allocation around it in this process.
+    let cmd = |c: &str| -> i32 {
+        let path = std::ffi::CString::new(KNOB).unwrap();
+        let fd = unsafe { open(path.as_ptr(), 1, 0) };
+        if fd < 0 { return errno(); }
+        let r = unsafe { write(fd, c.as_ptr(), c.len()) };
+        let e = if r < 0 { errno() } else { 0 };
+        unsafe { close(fd); }
+        e
+    };
+    let get = |k: &Kmem, n: &str| k.ctr.get(n).copied().unwrap_or(-1);
+    let mut bad = 0;
+    // `hog`: a child with 200 MiB and oom_score_adj 1000, the one process the OOM killer must choose.
+    let mut step = |name: &str, c: &str, hog: bool, want_e: i32, want_kill: bool, check: &dyn Fn(&[i64; 5], u128) -> bool| {
+        let mut pid = 0;
+        if hog {
+            let mut hp = [0i32; 2];
+            unsafe { pipe(hp.as_mut_ptr()); }
+            pid = unsafe { fork() };
+            if pid == 0 {
+                let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+                const LEN: usize = 200 << 20;
+                let p = unsafe { mmap(std::ptr::null_mut(), LEN, 3, 0x22, -1, 0) };
+                if p as isize == -1 { unsafe { _exit(9); } }
+                let mut o = 0;
+                while o < LEN { unsafe { *p.add(o) = 1; } o += 4096; }
+                unsafe { write(hp[1], b"h".as_ptr(), 1); }
+                loop { thread::sleep(Duration::from_secs(1)); }
+            }
+            let mut b = 0u8;
+            unsafe { close(hp[1]); read(hp[0], &mut b, 1); close(hp[0]); }
+        }
+        // With page cache around, the background reclaimer may bring the memory back before anyone has to die.
+        if want_kill && std::fs::write("/proc/sys/vm/drop_caches", "3\n").is_err() { println!("kslow {name}: drop_caches failed"); }
+        let a = kmem();
+        let t = Instant::now();
+        let e = cmd(c);
+        let ms = t.elapsed().as_millis();
+        let b = kmem();
+        let d: [i64; 5] = std::array::from_fn(|i| get(&b, CTR[i]) - get(&a, CTR[i]));
+        let kills = get(&b, "oom_kills") - get(&a, "oom_kills");
+        let mut died = false;
+        if hog {
+            let mut st = 0;
+            for _ in 0..if want_kill { 200 } else { 1 } {
+                if unsafe { waitpid(pid, &mut st, 1) } == pid { died = signaled(st) == Some(SIGKILL); pid = 0; break; }
+                thread::sleep(Duration::from_millis(20));
+            }
+            if pid != 0 { unsafe { kill(pid, SIGKILL); } reap(pid); }
+        }
+        let ok = e == want_e && kills == want_kill as i64 && died == want_kill && get(&b, CTR[0]) >= 0 && check(&d, ms);
+        println!("kslow {name}: {} errno={e} kills=+{kills} hog_killed={died} {ms} ms entered/retries/recovered/null/nowait=+{d:?}", if ok { "ok" } else { "BAD" });
+        if !ok { bad += 1; }
+    };
+    // Memory is short: wait, kill the hog, succeed.
+    step("starve order 1", "starve 8192 0", true, 0, true, &|d, _| d[0] == 1 && d[1] >= 1 && d[2] == 1 && d[3] == 0);
+    step("starve order 3", "starve 32768 0", true, 0, true, &|d, _| d[0] == 1 && d[1] >= 1 && d[2] == 1 && d[3] == 0);
+    // Too large to be worth a kill: one retry, null.
+    step("starve order 4", "starve 65536 0", true, ENOMEM, false, &|d, ms| d[0] == 1 && d[3] == 1 && ms < 1000);
+    // Contexts that must not wait.
+    for (i, n) in ["spin mutex", "rwlock reader", "rwlock writer", "once initialiser"].iter().enumerate() {
+        step(&format!("starve under a {n}"), &format!("starve 8192 {}", i + 1), true, ENOMEM, false, &|d, ms| d[0] == 0 && d[4] == 1 && ms < 1000);
+    }
+    // Memory is not short: a few retries, no kill.
+    step("retry, 2 failures", "retry 8192 2", false, 0, false, &|d, _| d[0] == 1 && d[1] == 1 && d[2] == 1);
+    step("retry, no end", "retry 8192 1000000", false, ENOMEM, false, &|d, ms| d[0] == 1 && d[1] == 4 && d[3] == 1 && ms < 1000);
+    // Negative control: without the slow path the same two allocations fail at once and nobody is killed.
+    let off = cmd("slow 0");
+    step("slow path off: starve", "starve 8192 0", true, ENOMEM, false, &|d, ms| d[0] == 0 && ms < 1000);
+    step("slow path off: retry", "retry 8192 2", false, ENOMEM, false, &|d, _| d[0] == 0);
+    let on = cmd("slow 1");
+    if off != 0 || on != 0 { bad += 1; }
+    if bad == 0 { pass("kslow", "11 probes".to_string()) } else { fail("kslow", format!("{bad} of 11 probes")) }
 }
 
 fn case_after(base_free: i64) -> u32 {
@@ -897,12 +1154,15 @@ fn case_after(base_free: i64) -> u32 {
         Ok(o) if o.status.success() && o.stdout.starts_with(b"alive") => {}
         r => bad.push(format!("echo: {:?}", r.map(|o| o.status))),
     }
+    drop_clean_cache(); // clean file pages are not a leak
     let k = kmem();
-    // within 2 % of RAM (+16 MiB) of where we started: nothing leaked
-    let slack = k.total / 50 + 4096;
+    // Within 2 % of RAM (+32 MiB) of where we started: nothing leaked. The first sweep of a boot keeps ~33 MiB for good
+    // (kernel tables and caches grown by ~4000 processes; a second sweep keeps < 1 MiB), which sat right at +16 MiB and
+    // failed at random. A leak of 4 pages per forked process is still caught.
+    let slack = k.total / 50 + 8192;
     let lost = base_free - k.free;
     if lost > slack { bad.push(format!("leaked {} KiB (slack {} KiB)", lost * 4, slack * 4)); }
-    let m = format!("free_pages {} -> {} oom_kills={:?} {}", base_free, k.free, k.ctr.get("oom_kills"), bad.join("; "));
+    let m = format!("free_pages {} -> {} Cached={}kB oom_kills={:?} {}", base_free, k.free, meminfo("Cached:"), k.ctr.get("oom_kills"), bad.join("; "));
     if bad.is_empty() { pass("after", m) } else { fail("after", m) }
 }
 
@@ -917,7 +1177,7 @@ fn case_failinj() -> u32 {
     }
     fn fired() -> usize { st().iter().skip(1).sum() }
     fn arm(n: usize) -> bool { std::fs::write(P, format!("{n}\n")).is_ok() }
-    if st().len() != 6 { return fail("failinj", format!("{P} missing or malformed (boot with mm.failinj=1): {:?}", st())); }
+    if st().len() != 7 { return fail("failinj", format!("{P} missing or malformed (boot with mm.failinj=1): {:?}", st())); }
     const PG: usize = 4096;
     let (status, cnt, er, secs) = supervised(|| {
         let mut total = 0usize;
@@ -1032,9 +1292,126 @@ fn case_failinj() -> u32 {
     if status == 0 && er == 0 { pass("failinj", m) } else { fail("failinj", m) }
 }
 
+/// Perf gate for the kfail knob (disarmed cost): best-of-5 ns per op of open+close, stat and a pipe write+read
+/// (each allocates on the kernel heap). `oomtest bench` prints `BENCH open_close=<ns> stat=<ns> pipe=<ns>`.
+/// Kernel allocator A/B microbench (lane kallocpol): best-of-5 ns per op of syscalls that allocate and free kernel
+/// objects (pipe, epoll instance), a fork+wait and a fork+exec+wait. Prints `kallocab: pipe=N epoll=N fork=N forkexec=N unix=N tmpfs=N`.
+fn case_abench() {
+    extern "C" { fn socketpair(d: i32, t: i32, p: i32, sv: *mut i32) -> i32; fn lseek(fd: i32, off: i64, wh: i32) -> i64; }
+    let best = |n: u32, f: &dyn Fn()| -> u64 {
+        (0..5).map(|_| { let t = Instant::now(); for _ in 0..n { f(); } (t.elapsed().as_nanos() / n as u128) as u64 }).min().unwrap()
+    };
+    let pi = best(20_000, &|| unsafe { let mut p = [0i32; 2]; pipe(p.as_mut_ptr()); close(p[0]); close(p[1]); });
+    let ep = best(20_000, &|| unsafe { let e = epoll_create1(0); close(e); });
+    let fk = best(300, &|| unsafe { let c = fork(); if c == 0 { _exit(0); } reap(c); });
+    let fe = best(100, &|| { let _ = std::process::Command::new("/bin/true").status(); });
+    // Paths that take reader-writer spinlocks (counted for the allocator slow path): AF_UNIX tables, a tmpfs file's lock.
+    let mut sp = [0i32; 2];
+    unsafe { socketpair(1, 1, 0, sp.as_mut_ptr()); }
+    let un = best(50_000, &|| unsafe { let mut b = [0u8; 64]; write(sp[0], b.as_ptr(), 64); read(sp[1], b.as_mut_ptr(), 64); });
+    let _ = std::fs::write("/tmp/oomtest-abench", [1u8; 4096]);
+    let tf = unsafe { open(c"/tmp/oomtest-abench".as_ptr(), 2, 0) };
+    let tm = best(50_000, &|| unsafe { let b = [0u8; 64]; lseek(tf, 0, 0); write(tf, b.as_ptr(), 64); });
+    unsafe { close(tf); close(sp[0]); close(sp[1]); }
+    let _ = std::fs::remove_file("/tmp/oomtest-abench");
+    println!("kallocab: pipe={pi} epoll={ep} fork={fk} forkexec={fe} unix={un} tmpfs={tm}");
+}
+
+fn case_bench() {
+    extern "C" { fn stat(p: *const std::ffi::c_char, b: *mut u8) -> i32; }
+    let _ = std::fs::write("/tmp/oomtest-bench", b"x");
+    let best = |f: &dyn Fn()| -> u64 {
+        const N: u32 = 100_000;
+        (0..5).map(|_| { let t = Instant::now(); for _ in 0..N { f(); } (t.elapsed().as_nanos() / N as u128) as u64 }).min().unwrap()
+    };
+    let oc = best(&|| unsafe { let fd = open(c"/tmp/oomtest-bench".as_ptr(), 0, 0); close(fd); });
+    let st = best(&|| unsafe { let mut b = [0u8; 256]; stat(c"/tmp/oomtest-bench".as_ptr(), b.as_mut_ptr()); });
+    let mut p = [0i32; 2];
+    unsafe { pipe(p.as_mut_ptr()); }
+    let pi = best(&|| unsafe { let mut b = [0u8; 8]; write(p[1], b"abcdefgh".as_ptr(), 8); read(p[0], b.as_mut_ptr(), 8); });
+    unsafe { unlink(c"/tmp/oomtest-bench".as_ptr()); }
+    println!("BENCH open_close={oc} stat={st} pipe={pi}");
+}
+
+/// /proc/klog (boot knob mm.failinj=1 for the injection half; suite "oomklog"). The open must not need a
+/// large contiguous kernel block: (1) content: after N bytes of numbered lines written to the console,
+/// /proc/klog ends with those lines in order (all of them while N is below the 256 KiB window, a
+/// contiguous run ending at the last line above it, exactly 256 KiB long); (2) with each of the first allocations failing in turn, open/read gives ENOMEM or the full
+/// content, then a plain read works again.
+fn case_klog() -> u32 {
+    use std::io::{Read, Write};
+    const P: &str = "/proc/sys/vm/failnth";
+    const WIN: usize = 256 << 10;
+    fn st() -> Vec<usize> {
+        std::fs::read_to_string(P).unwrap_or_default().split_whitespace().filter_map(|v| v.parse().ok()).collect()
+    }
+    fn arm(n: usize) { let _ = std::fs::write(P, format!("{n}\n")); }
+    fn rd() -> std::io::Result<Vec<u8>> { let mut v = Vec::new(); std::fs::File::open("/proc/klog")?.read_to_end(&mut v)?; Ok(v) }
+    let mut bad: Vec<String> = Vec::new();
+    let mut con = match std::fs::OpenOptions::new().write(true).open("/dev/console") {
+        Ok(c) => c, Err(e) => return fail("klog", format!("/dev/console: {e}")),
+    };
+    for (tag, total) in [('a', 40usize << 10), ('b', 100 << 10), ('c', 300 << 10)] {
+        let n = total / 16;
+        let mut chunk = String::new();
+        for i in 0..n {
+            chunk.push_str(&format!("KLT{tag}{i:08}____\n")); // 16 bytes
+            if chunk.len() >= 4096 || i + 1 == n { let _ = con.write_all(chunk.as_bytes()); chunk.clear(); }
+        }
+        let b = match rd() { Ok(b) => b, Err(e) => { bad.push(format!("{tag}: read {e}")); continue; } };
+        let pat = format!("KLT{tag}");
+        let nums: Vec<usize> = String::from_utf8_lossy(&b).lines()
+            .filter_map(|l| l.trim().strip_prefix(pat.as_str()).and_then(|r| r.get(..8)).and_then(|d| d.parse().ok())).collect();
+        if b.len() > WIN { bad.push(format!("{tag}: len {} > window", b.len())); }
+        if nums.last() != Some(&(n - 1)) { bad.push(format!("{tag}: last line {:?} want {}", nums.last(), n - 1)); }
+        if !nums.windows(2).all(|w| w[1] == w[0] + 1) { bad.push(format!("{tag}: lines not consecutive")); }
+        if total < WIN - (32 << 10) && nums.first() != Some(&0) { bad.push(format!("{tag}: first line {:?} want 0", nums.first())); }
+        if total > WIN && b.len() != WIN { bad.push(format!("{tag}: len {} want {WIN}", b.len())); }
+        println!("klog: {tag} total {total} len {} lines {}", b.len(), nums.len());
+    }
+    let full = rd().map(|b| b.len()).unwrap_or(0);
+    if st().len() != 7 {
+        bad.push(format!("{P} missing (boot with mm.failinj=1)"));
+    } else {
+        let arm_site = |n: usize, site: &str| { let _ = std::fs::write(P, format!("{n} {site}\n")); };
+        // (1) only the 64 KiB+ heap request armed: the read must succeed with the full content and never hit it
+        // (the old Vec of the ring tail is exactly such a request: it panics the kernel here).
+        let h0 = st()[6];
+        arm_site(1, "heap");
+        let r = rd();
+        let hf = st()[6] - h0;
+        arm(0);
+        match r { Ok(b) if b.len() == full => {}, o => bad.push(format!("heap-armed read: {:?}", o.map(|b| b.len()).map_err(|e| e.raw_os_error()))) }
+        if hf != 0 { bad.push(format!("a 64 KiB+ kernel heap request on the /proc/klog path ({hf})")); }
+        // (2) only the snapshot page allocation armed: ENOMEM, counted once, and no slot or page leaks over 300 rounds
+        let p0 = st()[1];
+        let (mut enomem, mut okn) = (0usize, 0usize);
+        for i in 0..300usize {
+            arm_site(1, "pagevec");
+            let r = rd();
+            arm(0);
+            match r { Err(e) if e.raw_os_error() == Some(12) => enomem += 1, o => { bad.push(format!("pagevec-armed #{i}: {:?}", o.map(|b| b.len()))); break; } }
+            match rd() { Ok(b) if b.len() == full => okn += 1, o => { bad.push(format!("read after ENOMEM #{i}: {:?}", o.map(|b| b.len()))); break; } }
+        }
+        let pf = st()[1] - p0;
+        println!("klog: heap-armed ok (heap failures {hf}); pagevec-armed ENOMEM {enomem}/300, fired {pf}, plain reads after {okn}/300");
+        if pf != 300 { bad.push(format!("pagevec failures fired {pf}, want 300")); }
+    }
+    if bad.is_empty() { pass("klog", format!("window {full}")) } else { fail("klog", bad.join("; ")) }
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("bench") { case_bench(); return; }
+    if std::env::args().nth(1).as_deref() == Some("abench") { case_abench(); return; }
+    if std::env::args().nth(1).as_deref() == Some("kfail-leaf") { kfail::leaf(&std::env::args().skip(2).collect::<Vec<_>>()); }
+    if std::env::args().nth(1).as_deref() == Some("kfail") {
+        let f = kfail::run(std::env::args().nth(2).as_deref());
+        println!("{}", if f == 0 { "OOMTEST: PASS" } else { "OOMTEST: FAIL" });
+        std::process::exit(f as i32);
+    }
     let want = std::env::args().nth(1);
     let on = |c: &str| want.as_deref().map_or(true, |w| w == c);
+    if want.is_none() { drop_clean_cache(); } // `after` compares free memory with and without the same cache
     let k = kmem();
     println!("oomtest: total {} MiB, free {} MiB", k.total * 4 / 1024, k.free * 4 / 1024);
     let mut f = 0;
@@ -1047,14 +1424,20 @@ fn main() {
     if on("threads") { f += case_threads(); }
     if on("mapcount") { f += case_mapcount(); }
     if on("mapcount_w") { f += case_mapcount_w(); }
+    // opt-in only (runtests suite "oomkheap"): the kernel heap runs dry while a hog holds the rest
+    if want.as_deref() == Some("kheap_pressure") { f += case_kheap_pressure(); }
+    if want.as_deref() == Some("kslow") { f += case_kslow(); }
     // opt-in only (needs the mm.failinj=1 boot knob): runtests suite "oomfail"
     if want.as_deref() == Some("failinj") { f += case_failinj(); }
+    if want.as_deref() == Some("klog") { f += case_klog(); }
     // after the destructive cases on purpose: open() must survive the memory they fragment
     if on("trunc_big") { f += case_trunc_big(); }
     if on("write_pressure") { f += case_write_pressure(); }
-    if on("tmpfs_floor") { f += case_tmpfs_floor(); }
-    if on("tmpfs_floor_a") { f += case_tmpfs_floor_a(); }
-    if on("tmpfs_floor_b") { f += case_tmpfs_floor_b(); }
+    if want.as_deref() == Some("wrbench") { f += case_wrbench(); }
+    if want.as_deref() == Some("tmpfs_floor_a") { f += case_tmpfs_floor_a(); }
+    if want.as_deref() == Some("tmpfs_wait") { f += case_tmpfs_wait(); }
+    if want.as_deref() == Some("tmpfs_pwrite") { f += case_tmpfs_pwrite(); }
+    if want.as_deref() == Some("tmpfs_floor_b") { f += case_tmpfs_floor_b(); }
     if on("tmpfs_cap") { f += case_tmpfs_cap(); }
     if on("tmpfs_fill") { f += case_tmpfs_fill(); }
     if on("pagecache_fill") { f += case_pagecache_fill(); }

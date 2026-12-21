@@ -20,7 +20,11 @@ pub mod space;
 pub mod write;
 pub mod dir;
 pub mod ns;
+pub mod ops_ns;
 pub mod attr;
+pub mod resv;
+pub mod ops_data;
+pub mod rwgate;
 
 pub use items::*;
 pub use log::*;
@@ -106,4 +110,34 @@ pub(crate) fn rd64(b: &[u8], o: usize) -> u64 {
     b.get(o..o + 8).map_or(0, |s| {
         u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
     })
+}
+
+/// Fallible allocation helpers: a failed allocation before the point of no return is ENOMEM with nothing
+/// changed (the infallible `push`/`vec!`/`to_vec` abort the process).
+pub(crate) fn try_push<T>(v: &mut alloc::vec::Vec<T>, t: T) -> Result<()> {
+    v.try_reserve(1).map_err(|_| LogError::NoMemory)?;
+    v.push(t);
+    Ok(())
+}
+pub(crate) fn try_insert<T>(v: &mut alloc::vec::Vec<T>, i: usize, t: T) -> Result<()> {
+    v.try_reserve(1).map_err(|_| LogError::NoMemory)?;
+    v.insert(i, t);
+    Ok(())
+}
+pub(crate) fn try_bytes(s: &[u8]) -> Result<alloc::vec::Vec<u8>> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(s.len()).map_err(|_| LogError::NoMemory)?;
+    v.extend_from_slice(s);
+    Ok(v)
+}
+pub(crate) fn try_zeroed(n: usize) -> Result<alloc::vec::Vec<u8>> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(n).map_err(|_| LogError::NoMemory)?;
+    v.resize(n, 0);
+    Ok(v)
+}
+pub(crate) fn try_with_cap<T>(n: usize) -> Result<alloc::vec::Vec<T>> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(n).map_err(|_| LogError::NoMemory)?;
+    Ok(v)
 }

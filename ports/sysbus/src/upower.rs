@@ -112,13 +112,31 @@ fn finish_battery(d: &mut Dev, status: &str) {
         if d.state == 1 { d.time_to_full = ((d.energy_full - d.energy).max(0.0) / d.energy_rate * 3600.0) as i64; }
     }
     d.battery_level = if d.state == 4 { 8 } else if d.percentage <= 5.0 { 4 } else if d.percentage <= 15.0 { 3 } else { 6 };
-    d.warning_level = if d.state != 2 { 1 } else if d.percentage <= 5.0 { 4 } else if d.percentage <= 15.0 { 3 } else { 1 };
+    // upower's defaults (low 20, critical 5, action 2), the same table init acts on (lib/batpolicy).
+    d.warning_level = if d.state != 2 { 1 } else { crate::batpolicy::Level::from_pct(d.percentage.max(0.0) as u32) as u32 };
     let lvl = ((d.percentage / 10.0).round() as u32 * 10).min(100);
     d.icon_name = match d.state {
         4 => "battery-level-100-charged-symbolic".into(),
         1 => format!("battery-level-{lvl}-charging-symbolic"),
         _ => format!("battery-level-{lvl}-symbolic"),
     };
+}
+
+/// The batteries of a snapshot as the policy reads them.
+fn policy_bats(s: &Snap) -> Vec<crate::batpolicy::Bat> {
+    use crate::batpolicy::{Bat, Status};
+    s.devs.iter().map(|(_, d)| d).filter(|d| d.type_ == 2).map(|d| Bat {
+        present: d.is_present,
+        status: match d.state { 1 => Status::Charging, 2 | 3 => Status::Discharging, 4 => Status::Full, 5 => Status::NotCharging, _ => Status::Unknown },
+        capacity: if d.percentage.is_finite() && (0.0..=100.0).contains(&d.percentage) { Some(d.percentage.round() as u32) } else { None },
+        full: (d.energy_full * 1e6) as u64,
+    }).collect()
+}
+
+fn uptime_ms() -> u64 {
+    std::fs::read_to_string("/proc/uptime").ok()
+        .and_then(|t| t.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+        .map(|s| (s * 1000.0) as u64).unwrap_or(u64::MAX)
 }
 
 /// Read the power_supply class. None when the kernel exports no devices.
@@ -163,6 +181,11 @@ fn scan() -> Option<Snap> {
         finish_battery(&mut display, status);
     }
     let on_battery = !bats.is_empty() && !(any_ac && ac_online);
+    if !on_battery {
+        // A charger online: nothing to warn about, whatever the status text says.
+        display.warning_level = 1;
+        for (_, d) in devs.iter_mut() { d.warning_level = 1; }
+    }
     Some(Snap { devs, display, on_battery })
 }
 
@@ -183,7 +206,7 @@ impl UPower {
         ObjectPath::from_static_str_unchecked(DISPLAY_DEVICE).into()
     }
 
-    /// What upower would do at critical battery.
+    /// What upower would do at critical battery; init does it (a grace period at the action level, then the normal power-off).
     fn get_critical_action(&self) -> &str {
         "PowerOff"
     }
@@ -420,7 +443,9 @@ async fn refresh_one(conn: &zbus::Connection, path: &str, state: &Arc<Mutex<Dev>
 pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus::Connection> {
     let (update_time, _) = crate::now_usec();
     let ut = update_time / 1_000_000;
-    let snap = scan();
+    let mut snap = scan();
+    // The warning level is the confirmed one (two readings, no 0 % right after boot): none until then.
+    if let Some(s) = snap.as_mut() { s.display.warning_level = 1; }
     let (devs, display, on_battery) = match &snap {
         Some(s) => (s.devs.clone(), s.display.clone(), s.on_battery),
         None => (Vec::new(), Dev::default(), false),
@@ -443,9 +468,15 @@ pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus:
     if snap.is_some() {
         let c = conn.clone();
         tokio::spawn(async move {
+            // init carries out the power-off from the same policy; here it only decides what WarningLevel says.
+            let mut pol = crate::batpolicy::Policy::new(crate::batpolicy::GRACE_MS);
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                let Some(s) = scan() else { continue };
+                let Some(mut s) = scan() else { continue };
+                let bats = policy_bats(&s);
+                let up = uptime_ms();
+                pol.step(up, &crate::batpolicy::Sample { bats: &bats, ac_online: !s.on_battery, uptime_ms: up });
+                s.display.warning_level = pol.level as u32;
                 for (p, st, t) in &states {
                     let new = if p == DISPLAY_DEVICE { Some(s.display.clone()) }
                         else { s.devs.iter().find(|(q, _)| q == p).map(|(_, d)| d.clone()) };

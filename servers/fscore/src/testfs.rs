@@ -108,6 +108,8 @@ fn check_name(name: &[u8]) -> R<()> {
 
 impl RamFs {
     fn run_after_create(&self, ino: u64) { let h = self.after_create.lock().clone(); if let Some(h) = h { h(ino); } }
+    /// Test knob: the next object gets inode number `ino` (a recycled one; the caller made sure it is free). Returns the old value.
+    pub fn set_next_ino(&self, ino: u64) -> u64 { core::mem::replace(&mut self.inner.lock().next_ino, ino) }
     pub fn new() -> Arc<RamFs> {
         let mut i = Inner { nodes: BTreeMap::new(), next_ino: 1, next_gen: 0, clock: 1_000_000 };
         let r = i.mk(S_IFDIR | 0o755, 1, &Cx::root(), 0);

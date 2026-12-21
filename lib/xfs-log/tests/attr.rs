@@ -159,12 +159,16 @@ fn no_space_undoes_everything() {
     let Some((mut xl, f, bs)) = setup() else { return };
     let (ino, filler) = (f[0], f[1]);
     let ino2 = f[2];
+    // this test is about the allocator running dry in the middle of a change (the undo): the block
+    // reservation (tests/space.rs) would refuse before anything is allocated
+    xl.wr_break |= WR_BREAK_NORESV;
     attr_set(&mut xl, ino, NS_USER, b"keep", b"v", SetMode::Any, NOW).unwrap();
     attr_set(&mut xl, ino2, NS_USER, b"leaf", &val(300, 6), SetMode::Any, NOW).unwrap();
     assert_eq!(attr_load(&xl, ino2).unwrap().form, AForm::Leaf);
     let left = fill_fs(&mut xl, filler, 1 << 20, 6);
-    // the AGFLs and free space btree blocks count as free too
-    assert!(left <= 256, "the fill left {} blocks", left);
+    // the AGFLs and free space btree blocks count as free too, and so do the per-AG floors (blocks the trees can still grow into)
+    let floors: u64 = (0..xl.sb.agcount).map(|ag| xl.ag_floor(ag).unwrap() as u64).sum();
+    assert!(left <= 256 + floors, "the fill left {} blocks (floors {})", left, floors);
     let check = |xl: &mut XLog<SimDev>, ino: u64, name: &[u8], len: usize| {
         let (ib, al, fb) = (xl.inode_view(ino).unwrap(), attr_list(xl, ino).unwrap(), free_blocks(xl));
         let r = attr_set(xl, ino, NS_USER, name, &val(len, 7), SetMode::Any, NOW);

@@ -40,6 +40,7 @@ linux_replay() { # IMG [MANIFEST DIR]: mount (replays), compare file contents wi
   xfs_guard_image "$img"; [ -z "$(losetup -j "$img" 2>/dev/null)" ] || xfs_die "stale loop device on $img"; case "$(readlink -f "$img")" in "$W"/*) ;; *) xfs_die "not under $W: $img";; esac
   m="$(mktemp -d "$W/mnt.XXXXXX")"
   sudo mount -o loop,nouuid,noatime,nodiratime "$img" "$m" 2>"$W/mnterr.$(basename "$img").txt" || { rmdir "$m"; return 1; }
+  xfs_note_mount "$m" "$(basename "$img")"
   if [ -n "$man" ]; then
     for ino in $(head -1 "$man" | cut -d' ' -f2-); do
       p="$(sudo find "$m" -inum "$ino" -print -quit)"
@@ -102,9 +103,8 @@ cleancase() { # SCEN seed: clean unmount: Linux mounts without replay, repair cl
   "$T/xfsbmap" final "$xa" "$f" "$s" >/dev/null 2>&1 || { echo "ERR $tag gen" >> "$OUT"; return; }
   "$T/xlog" dump "$f" | head -1 | grep -q 'state CLEAN unmounted true' || st=FAIL-notclean
   mkdir -p "$dd"; "$T/xfsbmap" dump "$f" "$f.manifest" "$dd" >/dev/null 2>&1 || st=FAIL-dump
-  b="$(sudo dmesg | grep -c 'Ending clean mount')"
   linux_replay "$f" "$f.manifest" "$dd" || st=FAIL-mount
-  a="$(sudo dmesg | grep -c 'Ending clean mount')"; [ "$a" -gt "$b" ] || st=FAIL-notclean-mount
+  xfs_was_clean_mount "$(basename "$f")" || st=FAIL-notclean-mount
   xfs_repair -n "$f" >/dev/null 2>&1 || st=FAIL-repair
   lin="$("$T/xfsbmap" state "$f" "$f.manifest" 2>&1 | tail -1)"; case "$lin" in STATE*OK) ;; *) st=FAIL-state;; esac
   fe="$(freesp_eq "$f")" || st=FAIL-freesp

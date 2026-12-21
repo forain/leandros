@@ -99,7 +99,7 @@ static FREEABLE: AtomicBool = AtomicBool::new(false);
 /// unmapped or not ours to free).
 /// Is `[s, e)` covered by the union of Available regions (adjacent regions
 /// count as one)? Walks forward from `s` through regions that touch.
-fn in_available_union(bi: &boot::BootInfo, s: u64, e: u64) -> bool {
+pub(super) fn in_available_union(bi: &boot::BootInfo, s: u64, e: u64) -> bool {
     let mut cur = s;
     while cur < e {
         match bi.memory_regions().iter().find(|r| r.kind == boot::MemoryType::Available

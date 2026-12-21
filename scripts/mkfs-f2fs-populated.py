@@ -10,6 +10,7 @@ import struct
 import sys
 import os
 import subprocess
+import imgmanifest
 import soundfont
 
 def _image_missing(what):
@@ -191,6 +192,14 @@ BUILD_TIME = int(os.environ.get("SOURCE_DATE_EPOCH") or __import__("time").time(
 
 
 
+
+
+def sibling_program(arch, name, shared):
+    """This worktree's copy of a program built in a sibling checkout (build-all.sh
+    keep_sibling_program), or the shared file when there is none: other worktrees
+    link into the shared target directory too, so that file may be theirs."""
+    own = f"target/sibling/{arch}/{name}"
+    return own if os.path.exists(own) else shared
 
 
 def coreutils_command_names(coreutils_dir):
@@ -464,6 +473,8 @@ def main():
         
     out_file = sys.argv[1]
     arch = sys.argv[2]
+    # LEANDROS_IMAGE_STRICT=1: an absent input fails the build (scripts/imgmanifest.py).
+    strict = imgmanifest.Recorder(arch, out_file) if imgmanifest.enabled() else None
     if os.path.exists(out_file + ".gpu"):
         os.remove(out_file + ".gpu")  # stale stamp from a previous build
     
@@ -478,7 +489,7 @@ def main():
         "waittest", "sigchldtest", "sigtest2", "jobtest", "exectest", "scmtest", "epolltest", "wakepolltest", "kvmtest", "hevcstatelesstest", "smpwaketest", "idletest", "drmsmoke", "v3dmmutest", "v3dbocnt", "gpuqtest", "evtest2", "uinputtest", "evsplit", "vttest", "venustest", "i915test", "amdfaketest",
         "mount", "umount", "fstab", "lsblk", "lspci", "lsusb", "ping", "xattr",
         "meminfo", "dbusprobe", "uptrtest", "strtest", "loadkmap", "privtest", "memcpybench-musl", "sysbench", "ec2bench", "tcpresv", "tcpstream", "loshardtest", "nettest", "ip6test", "netlinktest", "nfttest", "udpselftest", "udptest", "pollnarrow", "wakelat", "listentag", "vfstag", "nettag2", "kparks", "klogpersist", "wdtd", "wdttest", "netcheck", "ec2init", "fsbench", "pcachetest",
-        "sndtest", "syscalltest", "uaccesstest", "camtest", "vdectest", "proctest", "proctest-cold.bin", "elfbsstest", "blkpgtest", "xfsrotest", "fsmodhold", "fusemini", "walktest", "blkzctest", "execdev", "chroottest", "nstest", "leakns", "procdirfdtest", "tuntest", "brtest", "cgtest", "ovltest", "ovlmknodtest", "idmaptest", "inotifytest", "captest", "devmemtest", "i2ctest", "i801test", "cdevtest", "droptest", "mnttest", "seccomptest", "bpftest", "preadtest", "nvmebench", "kexectest", "memfdtest", "memfdbench", "conmontest", "exitracetest", "exitwrap", "kexec", "kmodctl", "kmodctltest", "suspendtest", "serrx", "netctl", "netctltest", "ps", "pstest", "btd", "btctl", "bttest", "bthid", "fusetest", "memfstest", "w", "users", "lastlog", "utmptest", "uevtest",
+        "sndtest", "syscalltest", "uaccesstest", "camtest", "vdectest", "proctest", "proctest-cold.bin", "elfbsstest", "blkpgtest", "xfsrotest", "fsmodhold", "fusemini", "walktest", "blkzctest", "execdev", "chroottest", "nstest", "leakns", "procdirfdtest", "tuntest", "brtest", "cgtest", "ovltest", "ovlmknodtest", "idmaptest", "inotifytest", "captest", "devmemtest", "i2ctest", "i801test", "cdevtest", "usbfstest", "droptest", "mnttest", "seccomptest", "bpftest", "preadtest", "nvmebench", "kexectest", "memfdtest", "memfdbench", "conmontest", "exitracetest", "exitwrap", "kexec", "kmodctl", "kmodctltest", "suspendtest", "serrx", "netctl", "netctltest", "ps", "pstest", "btd", "btctl", "bttest", "bthid", "fusetest", "memfstest", "w", "users", "lastlog", "utmptest", "uevtest",
     ]
     for b in bins:
         p = os.path.join(userland_dir, b)
@@ -572,7 +583,7 @@ def main():
         bin_files.append(("doom1.wad", p, 0o100644))
         
     bottom_target = "aarch64-unknown-linux-musl" if arch == "aarch64" else "x86_64-unknown-linux-musl"
-    p = f"../bottom-leandros/target/{bottom_target}/release/btm"
+    p = sibling_program(arch, "btm", f"../bottom-leandros/target/{bottom_target}/release/btm")
     if os.path.exists(p):
         bin_files.append(("btm", p, 0o100755))
         bin_files.append(("bottom", p, 0o100755))
@@ -583,7 +594,8 @@ def main():
         bin_files.append(("mame", p, 0o100755))
 
     brush_target = "aarch64-unknown-linux-musl" if arch == "aarch64" else "x86_64-unknown-linux-musl"
-    p = os.path.join(os.environ.get("LEANDROS_BRUSH_DIR", "../brush"), "target", brush_target, "release", "brush")
+    p = sibling_program(arch, "brush", os.path.join(os.environ.get("LEANDROS_BRUSH_DIR", "../brush"),
+                                                    "target", brush_target, "release", "brush"))
     if os.path.exists(p):
         bin_files.append(("brush", p, 0o100755))
 
@@ -593,7 +605,7 @@ def main():
     coreutils_target = "aarch64-unknown-linux-musl" if arch == "aarch64" else "x86_64-unknown-linux-musl"
     # Kept in its own name because /usr/bin/env is staged from it further down,
     # long after the loop below has reused `p`.
-    coreutils_bin = f"../coreutils/target/{coreutils_target}/release/coreutils"
+    coreutils_bin = sibling_program(arch, "coreutils", f"../coreutils/target/{coreutils_target}/release/coreutils")
     p = coreutils_bin
     if os.path.exists(p):
         bin_files.append(("coreutils", p, 0o100755))
@@ -1757,7 +1769,7 @@ def main():
     # needs a sibling repo build-all.sh skips with a warning when absent.
     _musl_triple = ("aarch64-unknown-linux-musl" if arch == "aarch64"
                     else "x86_64-unknown-linux-musl")
-    p = f"../disks-rs/target/{_musl_triple}/release/disktester"
+    p = sibling_program(arch, "disktester", f"../disks-rs/target/{_musl_triple}/release/disktester")
     if os.path.exists(p):
         bin_files.append(("disktester", p, 0o100755))
     # grep/egrep/fgrep: userland/grep, a POSIX grep front end that runs /bin/rg
@@ -2071,7 +2083,8 @@ def main():
     # Shell scripts (start-cosmic-leandros, dbus-run-session) are still invoked
     # as `sh <script>` by init/greetd — that predates the kernel's `#!` support
     # and keeps working; scripts with a `#!/bin/sh` line now also exec directly.
-    _brush_p = os.path.join(os.environ.get("LEANDROS_BRUSH_DIR", "../brush"), "target", brush_target, "release", "brush")
+    _brush_p = sibling_program(arch, "brush", os.path.join(os.environ.get("LEANDROS_BRUSH_DIR", "../brush"),
+                                                           "target", brush_target, "release", "brush"))
     if os.path.exists(_brush_p):
         bin_files.append(("sh", _brush_p, 0o100755))
 
@@ -3294,6 +3307,10 @@ def main():
         print(f"apk: leandros-base owns {_nr} files, "
               f"{len(_provs)} provides ({sum(p.startswith('so:') for p in _provs)} so:), "
               f"db {(len(_db) + len(_vdb['installed'])) // 1024} KiB")
+
+    if strict:
+        strict.check()
+        imgmanifest.write_list(lx_pop, dir_nodes, dir_owner, out_file + ".files")
 
     # scripts/pi_sync.py: describe the tree (paths, modes, owners, sha256) and
     # stop; no image is written.

@@ -33,8 +33,9 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use alloc::sync::Arc;
+use core::ops::Bound;
 use core::sync::atomic::{AtomicBool, Ordering as AtOrd};
-use xfs_core::crc::{cksum, update_cksum};
+use xfs_core::crc::{cksum, cksum_parts, update_cksum};
 use xfs_core::inode::{DINODE_CORE_SIZE, DINODE_CRC_OFF, DINODE_MAGIC};
 use xfs_core::ag::{AGF_MAGIC, AGFL_MAGIC, AGI_MAGIC};
 use xfs_core::attr::{ATTR_RMT_MAGIC, SYMLINK_RMT_MAGIC};
@@ -47,6 +48,10 @@ use xfs_core::util::{be32, be64};
 /// Client ids of op headers. derived: logprint shows 105 on transaction ops, 170 on unmount.
 /// Regions up to this size are never split across records (see `pack`).
 pub const UNSPLIT_BYTES: usize = 512;
+/// Items of the AIL written home per round of `ail_push` (bounds the list the push builds: 12 KiB).
+pub const AIL_BATCH: usize = 512;
+/// Committed busy extents above which `trans_alloc` forces the log (12 bytes each: the list stays below 32 KiB).
+pub const BUSY_FORCE: usize = 1024;
 pub const CLIENT_TRANS: u8 = 0x69;
 pub const CLIENT_LOG: u8 = 0xaa;
 /// th_type of a CIL checkpoint. derived: type 40 in every checkpoint's transaction header.
@@ -149,10 +154,27 @@ struct CilEntry {
     bytes: usize,
 }
 
+/// Which free blocks a block promise may count on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resv {
+    /// Free blocks minus the reserve pool.
+    Normal,
+    /// Also the reserve pool: the conversion of data that is written already.
+    Pool,
+    /// Operations that give space back (unlink, rmdir, truncate, punch, inactivation, attribute
+    /// removal) must work on a full disk, even one with less free than the per-AG floors: they may
+    /// use those too.
+    Free,
+}
+
 /// A running transaction: a reservation plus the items it dirtied.
 #[derive(Debug)]
 pub struct Txn {
     res_bb: u64,
+    /// Free blocks promised to this transaction (see `trans_alloc_blocks`), given back by `close_tx`.
+    blocks: u64,
+    /// What the promise was made from (`Resv::Free`: allocations may go below the AG floors).
+    pub(crate) kind: Resv,
     bufs: BTreeMap<u64, Vec<(usize, usize)>>,
     inodes: BTreeSet<u64>,
     /// Key of this transaction in the log's table of open ones (0: none). The items it holds
@@ -190,6 +212,7 @@ pub struct Txn {
 struct OpenTx {
     gone: Arc<AtomicBool>,
     res_bb: u64,
+    blocks: u64,
     held: BTreeSet<Key>,
     ags: BTreeSet<u32>,
     /// Inodes as they were when the transaction first took them: a transaction that logged nothing
@@ -258,6 +281,8 @@ impl Txn {
     pub fn null() -> Txn {
         Txn {
             res_bb: 0,
+            blocks: 0,
+            kind: Resv::Normal,
             bufs: BTreeMap::new(),
             inodes: BTreeSet::new(),
             id: 0,
@@ -310,6 +335,11 @@ pub struct XLog<D: LogDev> {
     /// LSN of the newest record written (the tail when the AIL is empty).
     last_sync: u64,
     reserved_bb: u64,
+    /// Free blocks promised to open transactions and not given back yet.
+    reserved_blocks: u64,
+    /// Blocks that conversions of data already accepted can still need (`ops_data`, design 3.5 item 3):
+    /// `Resv::Normal` leaves them free when they are more than the reserve pool.
+    pub set_aside: u64,
     cil: BTreeMap<Key, CilEntry>,
     cil_bytes: usize,
     ail: BTreeMap<Key, u64>,
@@ -326,6 +356,8 @@ pub struct XLog<D: LogDev> {
     ag_locks: BTreeSet<u32>,
     /// Extents freed by committed transactions, not yet durable (cleared by `log_force`).
     busy: Vec<BusyExt>,
+    /// The one record buffer of the log writer (header block + `ICLOG_BYTES` of data), made when the log is opened.
+    recbuf: Vec<u8>,
     /// Poison and shutdown flags, and the note that a clean transaction was dropped.
     sh: Arc<LogState>,
     /// Tests: the n-th next `trans_alloc` fails with `LogFull` (0 = the very next one).
@@ -392,6 +424,12 @@ pub const WR_BREAK_PUSHSWEEP: u32 = 256;
 pub const WR_BREAK_DIRTYDROP: u32 = 512;
 /// `wr_break`: what a dropped clean transaction held is never taken back.
 pub const WR_BREAK_NOHANDBACK: u32 = 1024;
+/// `wr_break`: `trans_alloc_blocks` promises nothing and checks nothing (the reservation is off).
+pub const WR_BREAK_NORESV: u32 = 2048;
+/// `wr_break`: no per-AG floor (the old reserve of the free-inode btree only).
+pub const WR_BREAK_NOFLOOR: u32 = 4096;
+/// `wr_break`: blocks read from the device are not verified (the old behaviour: damage is written back valid).
+pub const WR_BREAK_NOREADVERIFY: u32 = 8192;
 
 /// Default `cache_max`: buffers plus inodes kept in core (about 64 MiB of 8 KiB clusters).
 pub const DEFAULT_CACHE_MAX: usize = 8192;
@@ -404,6 +442,19 @@ fn check_dinode(raw: &[u8], ino: u64) -> Result<()> {
     }
     if raw[82] as usize * 8 > raw.len() - DINODE_CORE_SIZE {
         return Err(LogError::Corrupt("inode: attribute fork offset beyond the inode"));
+    }
+    Ok(())
+}
+
+/// `check_dinode` for an inode that comes from its cluster (device or buffer, not the in-core copy): its checksum must
+/// hold. The in-core copy's is recomputed when it goes home, so damage taken in here would be written back as valid.
+fn check_dinode_home(raw: &[u8], ino: u64, uuid: &[u8; 16]) -> Result<()> {
+    check_dinode(raw, ino)?;
+    if raw.get(160..176) != Some(&uuid[..]) {
+        return Err(LogError::Corrupt("inode: not of this filesystem (uuid)"));
+    }
+    if !xfs_core::crc::verify_cksum(raw, DINODE_CRC_OFF) {
+        return Err(LogError::Corrupt("inode: bad checksum"));
     }
     Ok(())
 }
@@ -487,6 +538,9 @@ impl<D: LogDev> XLog<D> {
             Some(r) => (loc.head, r.blk),
             None => (Pos { cycle: 1, blk: 0 }, 0),
         };
+        let mut recbuf: Vec<u8> = Vec::new();
+        recbuf.try_reserve_exact(BB + ICLOG_BYTES).map_err(|_| LogError::NoMemory)?;
+        recbuf.resize(BB + ICLOG_BYTES, 0);
         Ok(XLog {
             dev,
             sb,
@@ -499,6 +553,8 @@ impl<D: LogDev> XLog<D> {
             tail: head.lsn(),
             last_sync: head.lsn(),
             reserved_bb: 0,
+            reserved_blocks: 0,
+            set_aside: 0,
             cil: BTreeMap::new(),
             cil_bytes: 0,
             ail: BTreeMap::new(),
@@ -508,6 +564,7 @@ impl<D: LogDev> XLog<D> {
             intent_seq: 0,
             ag_locks: BTreeSet::new(),
             busy: Vec::new(),
+            recbuf,
             sh: LogState::new(),
             cache_max: DEFAULT_CACHE_MAX,
             next_sweep: 0,
@@ -529,6 +586,10 @@ impl<D: LogDev> XLog<D> {
         })
     }
 
+    /// Transactions started since the log was opened (0: the mount changed nothing).
+    pub fn tx_count(&self) -> u64 {
+        self.tx_seq
+    }
     pub fn head(&self) -> Pos {
         Pos { cycle: self.cycle, blk: self.blk }
     }
@@ -584,6 +645,7 @@ impl<D: LogDev> XLog<D> {
     fn close_tx(&mut self, id: u64, undo: bool) {
         let Some(o) = self.open.remove(&id) else { return };
         self.reserved_bb = self.reserved_bb.saturating_sub(o.res_bb);
+        self.reserved_blocks = self.reserved_blocks.saturating_sub(o.blocks);
         for a in &o.ags {
             self.ag_locks.remove(a);
         }
@@ -674,10 +736,54 @@ impl<D: LogDev> XLog<D> {
         Self::res_blocks(self.cil_bytes as u32)
     }
 
-    /// Reserve log space for a transaction needing up to `bytes` of logged payload. Pushes the
-    /// CIL and the AIL when the log is short, fails with `LogFull` when that does not help.
+    /// Reserve log space for a transaction needing up to `bytes` of logged payload and no free
+    /// blocks (it only changes what exists). Pushes the CIL and the AIL when the log is short, fails
+    /// with `LogFull` when that does not help.
     pub fn trans_alloc(&mut self, bytes: u32) -> Result<Txn> {
+        self.trans_alloc_inner(bytes, 0, Resv::Normal, false)
+    }
+
+    /// Like `trans_alloc`, and promise the transaction up to `blocks` free blocks of the filesystem
+    /// (worst case, see `resv.rs`). Not enough free space is `NoSpace` here, before anything is
+    /// dirty. The promise is given back when the transaction commits, cancels or is dropped
+    /// (`close_tx`). See `Resv` for what each kind may count on.
+    pub fn trans_alloc_blocks(&mut self, bytes: u32, blocks: u64, kind: Resv) -> Result<Txn> {
+        self.trans_alloc_inner(bytes, blocks, kind, false)
+    }
+
+    /// The next transaction of a chain: takes over the `blocks` of the one before without checking
+    /// them again (they were checked when the chain began and the one before has just been
+    /// committed or is about to be; taking the log mutex serialises the two).
+    pub fn trans_alloc_carry(&mut self, bytes: u32, blocks: u64, kind: Resv) -> Result<Txn> {
+        self.trans_alloc_inner(bytes, blocks, kind, true)
+    }
+
+    /// Blocks promised to the open transactions and not given back yet.
+    pub fn reserved_blocks(&self) -> u64 {
+        self.reserved_blocks
+    }
+    /// Blocks `tp` was promised, and from what.
+    pub fn txn_blocks(tp: &Txn) -> (u64, Resv) {
+        (tp.blocks, tp.kind)
+    }
+
+    fn trans_alloc_inner(&mut self, bytes: u32, blocks: u64, kind: Resv, carry: bool) -> Result<Txn> {
         self.check()?;
+        // Frees since the last checkpoint stay busy in a list that grows with them: a checkpoint (which makes them
+        // reusable and empties the list) bounds it, here, before this transaction has changed anything.
+        if self.busy.len() > BUSY_FORCE {
+            self.log_force()?;
+        }
+        let blocks = if self.wr_break & WR_BREAK_NORESV != 0 { 0 } else { blocks };
+        if blocks > 0 && !carry {
+            if self.sb.features_ro_compat & xfs_core::feature::RO_COMPAT_RMAPBT == 0 {
+                // the allocator always keeps the reverse-map tree: refused here, while nothing is dirty
+                return Err(LogError::Unsupported("block allocation without the reverse-map btree"));
+            }
+            if !self.avail_at_least(kind, self.reserved_blocks.saturating_add(blocks))? {
+                return Err(LogError::NoSpace);
+            }
+        }
         if let Some(n) = self.fault_trans_alloc {
             if n == 0 {
                 self.fault_trans_alloc = None;
@@ -694,15 +800,18 @@ impl<D: LogDev> XLog<D> {
         for pass in 0..3 {
             if self.used_bb() + self.reserved_bb + self.cil_bb() + reserve <= lim {
                 self.reserved_bb += need;
+                self.reserved_blocks += blocks;
                 self.tx_seq += 1;
                 let gone = Arc::new(AtomicBool::new(false));
                 let mut t = Txn::null();
                 t.id = self.tx_seq;
                 t.gone = Some(gone.clone());
                 t.res_bb = need;
+                t.blocks = blocks;
+                t.kind = kind;
                 t.poison = Some(self.sh.clone());
                 t.brk = self.wr_break;
-                self.open.insert(t.id, OpenTx { gone, res_bb: need, held: BTreeSet::new(), ags: BTreeSet::new(), snaps: BTreeMap::new() });
+                self.open.insert(t.id, OpenTx { gone, res_bb: need, blocks, held: BTreeSet::new(), ags: BTreeSet::new(), snaps: BTreeMap::new() });
                 t.done = false;
                 return Ok(t);
             }
@@ -794,8 +903,10 @@ impl<D: LogDev> XLog<D> {
     pub fn evict_clean(&mut self, keep: usize) -> usize {
         self.reclaim();
         let mut gone = 0;
-        let ino_keys: Vec<u64> = self.inodes.keys().copied().collect();
-        for ino in ino_keys {
+        // cursors over the maps, no list of all the keys (it grew with the cache: 64 KiB at the default limit)
+        let mut cur: Option<u64> = None;
+        while let Some(ino) = self.inodes.range((cur.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)).next().map(|(k, _)| *k) {
+            cur = Some(ino);
             if self.cache_len() <= keep {
                 return gone;
             }
@@ -809,8 +920,9 @@ impl<D: LogDev> XLog<D> {
             self.inodes.remove(&ino);
             gone += 1;
         }
-        let buf_keys: Vec<u64> = self.bufs.keys().copied().collect();
-        for d in buf_keys {
+        let mut cur: Option<u64> = None;
+        while let Some(d) = self.bufs.range((cur.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)).next().map(|(k, _)| *k) {
+            cur = Some(d);
             if self.cache_len() <= keep {
                 return gone;
             }
@@ -852,6 +964,14 @@ impl<D: LogDev> XLog<D> {
     /// `buf_load`; without `sweep` nothing else leaves the cache (the AIL push has changes folded
     /// into buffers that look clean).
     fn buf_load_opt(&mut self, daddr: u64, len_bb: u32, tag: u16, sweep: bool) -> Result<&mut Buf> {
+        self.buf_load_ex(daddr, len_bb, tag, sweep, true)
+    }
+
+    /// `buf_load_opt`; `verify` false for a block this transaction creates or frees: its contents on
+    /// the device are dead, so what does not verify is no error, but it enters the cache as zeros
+    /// (an entry can outlive a transaction that gave up; nothing unverified is ever cached, and
+    /// zeros neither parse nor go home).
+    fn buf_load_ex(&mut self, daddr: u64, len_bb: u32, tag: u16, sweep: bool, verify: bool) -> Result<&mut Buf> {
         self.check()?;
         self.buf_evict(daddr, len_bb)?;
         if !self.bufs.contains_key(&daddr) {
@@ -866,6 +986,11 @@ impl<D: LogDev> XLog<D> {
             d.resize(len_bb as usize * BB, 0);
             // a failed read changed nothing: the transaction gives up (a dirty one shuts down)
             self.dev.read(daddr, &mut d)?;
+            match self.verify_read(daddr, tag, &d) {
+                Err(e) if verify => return Err(e),
+                Err(_) => d.fill(0),
+                Ok(()) => {}
+            }
             let flags = tag << BLF_TYPE_SHIFT;
             let words = (len_bb as usize * BB / BLF_CHUNK + 31) / 32;
             self.bufs.insert(daddr, Buf { len_bb, data: d, flags, map: vec![0; words], cancelled: false, ordered: false });
@@ -877,11 +1002,29 @@ impl<D: LogDev> XLog<D> {
         Ok(b)
     }
 
+    /// Have the AGF and the AGI of an AG in the cache (nothing is held).
+    pub(crate) fn load_ag_headers(&mut self, agno: u32) -> Result<()> {
+        let d = self.sb.agb_daddr(agno, 0);
+        self.buf_load_opt(d + 1, 1, BLFT_AGF, false)?;
+        self.buf_load_opt(d + 2, 1, BLFT_AGI, false)?;
+        Ok(())
+    }
+
     /// Bytes of the cached buffer at `daddr` (read on first use) for modification under `tp`: the
     /// buffer is held by `tp` until it commits or cancels, so the AIL cannot write the in-core
     /// change home before the transaction's checkpoint is durable. `tag` is the blf type tag.
     pub fn buf_get(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16) -> Result<&mut [u8]> {
-        self.buf_load(daddr, len_bb, tag)?;
+        self.buf_get_ex(tp, daddr, len_bb, tag, true)
+    }
+
+    /// `buf_get` for a block that `tp` takes into use and overwrites whole: what the device holds
+    /// is dead, so it is not verified (every other block is verified when it is read).
+    pub fn buf_get_new(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16) -> Result<&mut [u8]> {
+        self.buf_get_ex(tp, daddr, len_bb, tag, false)
+    }
+
+    fn buf_get_ex(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16, verify: bool) -> Result<&mut [u8]> {
+        self.buf_load_ex(daddr, len_bb, tag, true, verify)?;
         self.hold(tp, Key::Buf(daddr))?;
         let revived = {
             let b = self.bufs.get_mut(&daddr).ok_or(LogError::Corrupt("buffer cache"))?;
@@ -911,7 +1054,7 @@ impl<D: LogDev> XLog<D> {
     /// recovery skips every earlier logged change of the block, and the buffer is never written
     /// home. The block's contents are dead; a later `buf_get` revives it with a full image.
     pub fn buf_inval(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16) -> Result<()> {
-        self.buf_load(daddr, len_bb, tag)?;
+        self.buf_load_ex(daddr, len_bb, tag, true, false)?;
         self.hold(tp, Key::Buf(daddr))?;
         tp.bufs.remove(&daddr);
         tp.invals.insert(daddr);
@@ -981,7 +1124,24 @@ impl<D: LogDev> XLog<D> {
     /// Read `buf` at `daddr` as the buffer cache sees it (uncommitted and unpushed changes
     /// included), falling back to the device for blocks not cached.
     pub fn read_cached(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
+        // one live buffer covers the range (the usual hit): the device is not asked
+        if let Some((d, b)) = self.bufs.range(..=daddr).next_back() {
+            let o = (daddr - *d) as usize * BB;
+            if !b.cancelled && o < b.data.len() {
+                if let Some(s) = b.data.get(o..o + buf.len()) {
+                    buf.copy_from_slice(s);
+                    return Ok(());
+                }
+            }
+        }
         self.dev.read(daddr, buf)?;
+        // what the device holds is verified; a block the cache covers was verified when it was
+        // read (or made in core, its CRC not yet stamped)
+        let n = (buf.len() / BB) as u64;
+        let cached = self.bufs.range(daddr.saturating_sub(MAX_BUF_BB)..daddr.saturating_add(n)).any(|(d, b)| !b.cancelled && d + b.len_bb as u64 > daddr);
+        if !cached && self.wr_break & WR_BREAK_NOREADVERIFY == 0 {
+            self.check_meta(daddr, buf, false)?;
+        }
         for (i, c) in buf.chunks_mut(BB).enumerate() {
             let s = daddr + i as u64;
             // every cached buffer that covers the sector (a cancelled one is dead: the device
@@ -994,6 +1154,17 @@ impl<D: LogDev> XLog<D> {
             }
         }
         Ok(())
+    }
+
+    /// The sector at `daddr` from the cache when a live one-sector buffer holds it (the AG headers).
+    pub(crate) fn cached_sector(&self, daddr: u64, out: &mut [u8; BB]) -> bool {
+        match self.bufs.get(&daddr) {
+            Some(b) if !b.cancelled && b.len_bb == 1 => {
+                out.copy_from_slice(&b.data[..BB]);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Record that `off..off+len` of the buffer was modified by `tp`.
@@ -1034,7 +1205,7 @@ impl<D: LogDev> XLog<D> {
                 v.extend_from_slice(src);
                 v
             };
-            check_dinode(&raw, ino)?;
+            check_dinode_home(&raw, ino, &self.sb.block_uuid())?;
             self.sweep_cache();
             self.inodes.insert(ino, raw);
         }
@@ -1047,11 +1218,11 @@ impl<D: LogDev> XLog<D> {
         // a clean transaction was dropped and the log has not undone its in-core change yet
         if self.sh.dropped.load(AtOrd::Acquire) && self.wr_break & (WR_BREAK_NORESTORE | WR_BREAK_NOHANDBACK) == 0 {
             if let Some(s) = self.open.values().filter(|o| o.gone.load(AtOrd::Acquire)).find_map(|o| o.snaps.get(&ino)) {
-                return Ok(s.clone());
+                return try_bytes(s);
             }
         }
         if let Some(i) = self.inodes.get(&ino) {
-            return Ok(i.clone());
+            return try_bytes(i);
         }
         let (daddr, len, off) = self.inode_cluster(ino);
         let mut b: Vec<u8> = Vec::new();
@@ -1059,8 +1230,8 @@ impl<D: LogDev> XLog<D> {
         b.resize(len as usize * BB, 0);
         self.read_cached(daddr, &mut b)?;
         let isz = self.sb.inodesize as usize;
-        let v = b.get(off as usize..off as usize + isz).ok_or(LogError::Corrupt("inode: outside its cluster"))?.to_vec();
-        check_dinode(&v, ino)?;
+        let v = try_bytes(b.get(off as usize..off as usize + isz).ok_or(LogError::Corrupt("inode: outside its cluster"))?)?;
+        check_dinode_home(&v, ino, &self.sb.block_uuid())?;
         Ok(v)
     }
 
@@ -1080,7 +1251,8 @@ impl<D: LogDev> XLog<D> {
     /// directory; di_size bytes of the fork).
     pub fn log_inode_local(&mut self, tp: &mut Txn, ino: u64) -> Result<()> {
         self.log_inode(tp, ino)?;
-        if self.inodes.get(&ino).map_or(0, |i| i[5]) != 1 {
+        // format 0 (a device number, logged in the item header) is accepted too (lane xfsw6)
+        if !matches!(self.inodes.get(&ino).map_or(9, |i| i[5]), 0 | 1) {
             return Err(LogError::Unsupported("local fork logging needs the local format"));
         }
         tp.forks.insert(ino);
@@ -1153,6 +1325,7 @@ impl<D: LogDev> XLog<D> {
     /// buffer item (recovery copies only the pointer fields out of those).
     pub fn log_inode_unlinked(&mut self, tp: &mut Txn, ino: u64, val: u32) -> Result<()> {
         let (daddr, len, off) = self.inode_cluster(ino);
+        let isz = self.sb.inodesize as usize;
         self.inode_mut(tp, ino)?[96..100].copy_from_slice(&val.to_be_bytes());
         self.log_inode(tp, ino)?;
         if self.ino_break == 3 {
@@ -1160,6 +1333,11 @@ impl<D: LogDev> XLog<D> {
         }
         let b = self.buf_get(tp, daddr, len, BLFT_DINO)?;
         b.get_mut(off as usize + 96..off as usize + 100).ok_or(LogError::Corrupt("inode: outside its cluster"))?.copy_from_slice(&val.to_be_bytes());
+        // the buffer can go home before the inode does (the inode changed again meanwhile): the
+        // inode inside it must verify on its own, as Linux leaves it
+        if let Some(i) = b.get_mut(off as usize..off as usize + isz) {
+            update_cksum(i, DINODE_CRC_OFF);
+        }
         self.bufs.get_mut(&daddr).ok_or(LogError::Corrupt("buffer cache"))?.flags |= BLF_INODE_BUF;
         self.log_buf(tp, daddr, off as usize + 96, 4)
     }
@@ -1171,8 +1349,11 @@ impl<D: LogDev> XLog<D> {
             return Ok(be32(ip, 96));
         }
         let (daddr, len, off) = self.inode_cluster(ino);
+        let (isz, uuid) = (self.sb.inodesize as usize, self.sb.block_uuid());
         let b = self.buf_load(daddr, len, BLFT_DINO)?;
-        b.data.get(off as usize + 96..off as usize + 100).map(|s| be32(s, 0)).ok_or(LogError::Corrupt("inode: outside its cluster"))
+        let ip = b.data.get(off as usize..off as usize + isz).ok_or(LogError::Corrupt("inode: outside its cluster"))?;
+        check_dinode_home(ip, ino, &uuid)?;
+        Ok(be32(ip, 96))
     }
 
     /// Drop the in-core state of an inode whose chunk `tp` frees: no log item for it any more.
@@ -1205,12 +1386,12 @@ impl<D: LogDev> XLog<D> {
                 while i < total && b.map[i / 32] >> (i % 32) & 1 == 1 {
                     i += 1;
                 }
-                runs.push((s, i - s));
+                try_push(&mut runs, (s, i - s))?;
             } else {
                 i += 1;
             }
         }
-        let mut f = Vec::with_capacity(20 + 4 * b.map.len());
+        let mut f = try_with_cap(20 + 4 * b.map.len())?;
         f.extend_from_slice(&LI_BUF.to_le_bytes());
         f.extend_from_slice(&((1 + runs.len()) as u16).to_le_bytes());
         f.extend_from_slice(&b.flags.to_le_bytes());
@@ -1221,12 +1402,13 @@ impl<D: LogDev> XLog<D> {
             f.extend_from_slice(&w.to_le_bytes());
         }
         let mut bytes = f.len();
-        let mut regions = vec![f];
+        let mut regions = try_with_cap(1 + runs.len())?;
+        regions.push(f);
         for (s, n) in runs {
             let lo = s * BLF_CHUNK;
             let hi = ((s + n) * BLF_CHUNK).min(b.data.len());
             bytes += hi.saturating_sub(lo);
-            regions.push(b.data.get(lo..hi).ok_or(LogError::Corrupt("format_buf: dirty range"))?.to_vec());
+            regions.push(try_bytes(b.data.get(lo..hi).ok_or(LogError::Corrupt("format_buf: dirty range"))?)?);
         }
         Ok(CilEntry { regions, bytes })
     }
@@ -1236,7 +1418,7 @@ impl<D: LogDev> XLog<D> {
         let b = self.bufs.get_mut(&daddr).ok_or(LogError::Corrupt("format_cancel: not cached"))?;
         b.cancelled = true;
         b.map.iter_mut().for_each(|w| *w = 0);
-        let mut f = Vec::with_capacity(20 + 4 * b.map.len());
+        let mut f = try_with_cap(20 + 4 * b.map.len())?;
         f.extend_from_slice(&LI_BUF.to_le_bytes());
         f.extend_from_slice(&1u16.to_le_bytes());
         f.extend_from_slice(&(b.flags | BLF_CANCEL).to_le_bytes());
@@ -1246,7 +1428,10 @@ impl<D: LogDev> XLog<D> {
         for w in &b.map {
             f.extend_from_slice(&w.to_le_bytes());
         }
-        Ok(CilEntry { bytes: f.len(), regions: vec![f] })
+        let bytes = f.len();
+        let mut regions = try_with_cap(1)?;
+        regions.push(f);
+        Ok(CilEntry { bytes, regions })
     }
 
     fn format_inode(&self, ino: u64, fork: bool, afork: bool) -> Result<CilEntry> {
@@ -1267,6 +1452,7 @@ impl<D: LogDev> XLog<D> {
         let n = if nr64 { be64(ip, 24) } else { be32(ip, 76) as u64 } as usize;
         let mut fields = ILOG_CORE;
         let mut dreg: Option<Vec<u8>> = None;
+        let mut devno: Option<u32> = None;
         if fork && ip[5] == 3 {
             // btree format: the root is logged as an in-core block (long-format header with null
             // sibling/block fields, then the keys and pointers packed for the record count)
@@ -1301,6 +1487,10 @@ impl<D: LogDev> XLog<D> {
             let sz = (be64(ip, 56) as usize).min(cap);
             dreg = Some(ip.get(DINODE_CORE_SIZE..DINODE_CORE_SIZE + ((sz + 3) & !3).min(cap)).ok_or(bad.clone())?.to_vec());
             fields |= ILOG_DDATA;
+        } else if fork && ip[5] == 0 {
+            // device node: the number travels in the item header (ilfu_rdev, host order)
+            devno = Some(be32(ip, DINODE_CORE_SIZE));
+            fields |= ILOG_DEV;
         } else if fork && n > 0 {
             dreg = Some(ip.get(DINODE_CORE_SIZE..DINODE_CORE_SIZE.saturating_add(n.saturating_mul(16))).ok_or(bad.clone())?.to_vec());
             fields |= ILOG_DEXT;
@@ -1343,6 +1533,9 @@ impl<D: LogDev> XLog<D> {
         }
         regions[0][2..4].copy_from_slice(&size.to_le_bytes());
         regions[0][4..8].copy_from_slice(&fields.to_le_bytes());
+        if let Some(d) = devno {
+            regions[0][24..28].copy_from_slice(&d.to_le_bytes());
+        }
         regions[0][8..10].copy_from_slice(&asize.to_le_bytes());
         regions[0][10..12].copy_from_slice(&dsize.to_le_bytes());
         Ok(CilEntry { bytes: regions.iter().map(|r| r.len()).sum(), regions })
@@ -1418,17 +1611,17 @@ impl<D: LogDev> XLog<D> {
                     }
                 }
             }
-            items.push((Key::Buf(daddr), self.format_buf(daddr)?));
+            try_push(items, (Key::Buf(daddr), self.format_buf(daddr)?))?;
         }
         for daddr in core::mem::take(&mut tp.invals) {
-            items.push((Key::Buf(daddr), self.format_cancel(daddr)?));
+            try_push(items, (Key::Buf(daddr), self.format_cancel(daddr)?))?;
         }
         for ino in core::mem::take(&mut tp.inodes) {
-            items.push((Key::Inode(ino), self.format_inode(ino, self.fork_dirty.contains(&ino), self.afork_dirty.contains(&ino))?));
+            try_push(items, (Key::Inode(ino), self.format_inode(ino, self.fork_dirty.contains(&ino), self.afork_dirty.contains(&ino))?))?;
         }
         for (k, regions) in core::mem::take(&mut tp.raw) {
             let bytes = regions.iter().map(|r| r.len()).sum();
-            items.push((k, CilEntry { regions, bytes }));
+            try_push(items, (k, CilEntry { regions, bytes }))?;
         }
         Ok(())
     }
@@ -1445,26 +1638,52 @@ impl<D: LogDev> XLog<D> {
 
     // ---- iclog writer ----
 
-    /// Split an op stream into records: (data, number of ops).
-    fn pack(ops: &[(u32, u8, u8, &[u8])], cap: usize) -> Vec<(Vec<u8>, u32)> {
-        let mut recs: Vec<(Vec<u8>, u32)> = Vec::new();
-        let mut cur: Vec<u8> = Vec::new();
+    /// Split an op stream into records and hand each one to `emit(raw, data_len, nops)` as soon as it is full. The
+    /// record is built in place in `raw` (the data starts at `BB`, the first block is the header's), so nothing
+    /// but the one record buffer is needed whatever the size of the checkpoint (lane xfslogstream). `dry` only
+    /// measures: nothing is copied, `emit` still sees every record's length. The cut points are exactly those of
+    /// the old whole-checkpoint packer (the byte-identity test in tests/logbytes.rs holds this).
+    fn pack_stream<'a>(
+        ops: impl Iterator<Item = (u32, u8, u8, &'a [u8])>,
+        cap: usize,
+        raw: &mut [u8],
+        dry: bool,
+        emit: &mut dyn FnMut(&mut [u8], usize, u32) -> Result<()>,
+    ) -> Result<()> {
+        let mut len = 0usize;
         let mut n = 0u32;
-        for &(tid, client, flags, data) in ops {
+        macro_rules! flush {
+            () => {{
+                emit(raw, len, n)?;
+                len = 0;
+                n = 0;
+            }};
+        }
+        macro_rules! put {
+            ($tid:expr, $l:expr, $client:expr, $flags:expr, $data:expr) => {{
+                if !dry {
+                    let o = BB + len;
+                    raw[o..o + 4].copy_from_slice(&($tid as u32).to_be_bytes());
+                    raw[o + 4..o + 8].copy_from_slice(&($l as u32).to_be_bytes());
+                    raw[o + 8..o + 12].copy_from_slice(&[$client, $flags, 0, 0]);
+                    raw[o + OP_HDR_LEN..o + OP_HDR_LEN + $data.len()].copy_from_slice($data);
+                }
+                len += OP_HDR_LEN + $data.len();
+            }};
+        }
+        for (tid, client, flags, data) in ops {
             let mut rest = data;
             let mut first = true;
             loop {
-                let room = cap - cur.len();
+                let room = cap - len;
                 if room < OP_HDR_LEN + 1 && !(rest.is_empty() && room >= OP_HDR_LEN) {
-                    recs.push((core::mem::take(&mut cur), n));
-                    n = 0;
+                    flush!();
                     continue;
                 }
                 let avail = room - OP_HDR_LEN;
                 let was = if first { 0 } else { OP_WAS_CONT };
                 if rest.len() <= avail {
-                    put_op(&mut cur, tid, rest.len() as u32, client, flags | was);
-                    cur.extend_from_slice(rest);
+                    put!(tid, rest.len(), client, flags | was, rest);
                     n += 1;
                     break;
                 }
@@ -1476,30 +1695,37 @@ impl<D: LogDev> XLog<D> {
                 // The first region of an item can be long (an EFI with many extents) and its format
                 // header must not start in a fragment of a few bytes either: below 32 bytes of room
                 // a new record starts, whatever the region's size.
-                if first && (data.len() <= UNSPLIT_BYTES || avail < 32) && !cur.is_empty() {
-                    recs.push((core::mem::take(&mut cur), n));
-                    n = 0;
+                if first && (data.len() <= UNSPLIT_BYTES || avail < 32) && len != 0 {
+                    flush!();
                     continue;
                 }
                 // fill this record: the rest continues in the next
-                put_op(&mut cur, tid, avail as u32, client, (flags & !(OP_START | OP_COMMIT)) | was | OP_CONTINUE);
-                cur.extend_from_slice(&rest[..avail]);
+                put!(tid, avail, client, (flags & !(OP_START | OP_COMMIT)) | was | OP_CONTINUE, &rest[..avail]);
                 n += 1;
                 rest = &rest[avail..];
                 first = false;
-                recs.push((core::mem::take(&mut cur), n));
-                n = 0;
+                flush!();
             }
         }
         if n > 0 {
-            recs.push((cur, n));
+            emit(raw, len, n)?;
         }
-        recs
+        Ok(())
     }
 
     /// Write one record at the head. Returns its LSN.
     fn write_record(&mut self, data: &[u8], nops: u32, preflush: bool, fua: bool) -> Result<u64> {
-        let len = round_up(data.len().max(1), BB);
+        let mut raw = core::mem::take(&mut self.recbuf);
+        raw[BB..BB + data.len()].copy_from_slice(data);
+        let r = self.write_raw(&mut raw, data.len(), nops, preflush, fua);
+        self.recbuf = raw;
+        r
+    }
+
+    /// Write the record whose data (`dlen` bytes) already lies in `raw[BB..]`; `raw` holds the header block and
+    /// is rewritten here (header fields, cycle stamping, CRC), the padding is zeroed.
+    fn write_raw(&mut self, raw: &mut [u8], dlen: usize, nops: u32, preflush: bool, fua: bool) -> Result<u64> {
+        let len = round_up(dlen.max(1), BB);
         let nblk = len / BB;
         let total = 1 + nblk as u64;
         if total + self.used_bb() >= self.log_bb as u64 || total + self.used_bb() > self.space_limit_bb as u64 {
@@ -1507,8 +1733,9 @@ impl<D: LogDev> XLog<D> {
         }
         let n = self.log_bb;
         let lsn = Pos { cycle: self.cycle, blk: self.blk }.lsn();
-        let mut raw = vec![0u8; (1 + nblk) * BB];
-        raw[BB..BB + data.len()].copy_from_slice(data);
+        raw[..BB].fill(0);
+        raw[BB + dlen..(1 + nblk) * BB].fill(0);
+        let raw = &mut raw[..(1 + nblk) * BB];
         // Header fields. derived layout: see RecHdr::parse.
         raw[0..4].copy_from_slice(&REC_MAGIC.to_be_bytes());
         raw[4..8].copy_from_slice(&self.cycle.to_be_bytes());
@@ -1529,15 +1756,12 @@ impl<D: LogDev> XLog<D> {
             let c = if self.blk as usize + 1 + i >= n as usize { self.cycle + 1 } else { self.cycle };
             raw[BB + i * BB..BB + i * BB + 4].copy_from_slice(&c.to_be_bytes());
         }
-        let mut cov = Vec::with_capacity(REC_HDR_CRC_LEN + len);
-        cov.extend_from_slice(&raw[..REC_HDR_CRC_LEN]);
-        cov.extend_from_slice(&raw[BB..]);
-        let crc = cksum(&cov, REC_CRC_OFF);
+        let crc = cksum_parts(&raw[..REC_HDR_CRC_LEN], &raw[BB..], REC_CRC_OFF);
         raw[REC_CRC_OFF..REC_CRC_OFF + 4].copy_from_slice(&crc.to_le_bytes());
         // Device writes: split where the log wraps.
         let first = (n - self.blk) as usize;
         let r = if (total as usize) <= first {
-            self.dev.write(self.log_start + self.blk as u64, &raw, preflush, fua)
+            self.dev.write(self.log_start + self.blk as u64, raw, preflush, fua)
         } else {
             let a = self.dev.write(self.log_start + self.blk as u64, &raw[..first * BB], preflush, fua);
             match a {
@@ -1574,43 +1798,58 @@ impl<D: LogDev> XLog<D> {
         self.cil_bytes = 0;
         let tid = self.next_rand();
         let nregs: usize = cil.values().map(|e| e.regions.len()).sum();
-        let mut th = Vec::with_capacity(16);
-        th.extend_from_slice(&TRANS_MAGIC.to_le_bytes());
-        th.extend_from_slice(&TRANS_CHECKPOINT.to_le_bytes());
-        th.extend_from_slice(&tid.to_le_bytes());
-        th.extend_from_slice(&(nregs as u32).to_le_bytes());
-        let mut ops: Vec<(u32, u8, u8, &[u8])> = Vec::with_capacity(nregs + 3);
-        ops.push((tid, CLIENT_TRANS, OP_START, &[]));
-        ops.push((tid, CLIENT_TRANS, 0, &th));
-        for e in cil.values() {
-            for r in &e.regions {
-                ops.push((tid, CLIENT_TRANS, 0, r));
-            }
+        let mut th = [0u8; 16];
+        th[0..4].copy_from_slice(&TRANS_MAGIC.to_le_bytes());
+        th[4..8].copy_from_slice(&TRANS_CHECKPOINT.to_le_bytes());
+        th[8..12].copy_from_slice(&tid.to_le_bytes());
+        th[12..16].copy_from_slice(&(nregs as u32).to_le_bytes());
+        // The checkpoint is streamed: a first, dry pass measures the records (the log must have room for all of
+        // them before the first is written), the second builds and writes them one at a time in the one record
+        // buffer. No allocation depends on the size of the CIL.
+        let ops = || {
+            core::iter::once((tid, CLIENT_TRANS, OP_START, &[][..]))
+                .chain(core::iter::once((tid, CLIENT_TRANS, 0u8, &th[..])))
+                .chain(cil.values().flat_map(|e| e.regions.iter().map(|r| (tid, CLIENT_TRANS, 0u8, &r[..]))))
+                .chain(core::iter::once((tid, CLIENT_TRANS, OP_COMMIT, &[][..])))
+        };
+        let cap = self.iclog_bytes.clamp(64, ICLOG_BYTES);
+        let mut raw = core::mem::take(&mut self.recbuf);
+        let (mut need, mut nrecs) = (0u64, 0usize);
+        let r = Self::pack_stream(ops(), cap, &mut raw, true, &mut |_, l, _| {
+            need += 1 + round_up(l.max(1), BB) as u64 / BB as u64;
+            nrecs += 1;
+            Ok(())
+        });
+        if let Err(e) = r {
+            self.recbuf = raw;
+            return Err(e);
         }
-        ops.push((tid, CLIENT_TRANS, OP_COMMIT, &[]));
-        let recs = Self::pack(&ops, self.iclog_bytes.clamp(64, ICLOG_BYTES));
-        let need: u64 = recs.iter().map(|(d, _)| 1 + round_up(d.len().max(1), BB) as u64 / BB as u64).sum();
         if need + self.used_bb() >= self.log_bb as u64 || need + self.used_bb() > self.space_limit_bb as u64 {
+            self.recbuf = raw;
             return Err(self.shutdown("checkpoint does not fit the log"));
         }
-        let last = recs.len() - 1;
+        let last = nrecs - 1;
         let mut start_lsn = 0;
-        for (i, (d, n)) in recs.iter().enumerate() {
+        let mut i = 0usize;
+        let r = Self::pack_stream(ops(), cap, &mut raw, false, &mut |buf, l, n| {
             // First record: flush what the checkpoint depends on. Commit record: flush the
             // preceding records and itself FUA, so the commit is never durable before them.
             // Every 8th record also flushes: a volatile cache can then drop records only inside
             // the last 8 written, which is what the head search looks back over.
-            let lsn = self.write_record(d, *n, i == 0 || i == last || i % 8 == 0, i == last)?;
+            let lsn = self.write_raw(buf, l, n, i == 0 || i == last || i % 8 == 0, i == last)?;
             if i == 0 {
                 start_lsn = lsn;
             }
-        }
+            i += 1;
+            Ok(())
+        });
+        self.recbuf = raw;
+        r?;
         self.stats.checkpoints += 1;
         // the checkpoint is durable (its last record is FUA, the first flushed): every free
         // committed before it can be handed out again
         self.busy.clear();
-        let dones: Vec<u64> = cil.keys().filter_map(|k| if let Key::Done(id) = k { Some(*id) } else { None }).collect();
-        for (k, _) in cil {
+        for k in cil.keys().copied() {
             if matches!(k, Key::Done(_) | Key::Icreate(_)) {
                 continue;
             }
@@ -1627,8 +1866,10 @@ impl<D: LogDev> XLog<D> {
             self.ail.insert(k, start_lsn);
         }
         // A done item releases its intent from the AIL (the intent no longer pins the tail).
-        for id in dones {
-            self.ail.remove(&Key::Intent(id));
+        for k in cil.keys() {
+            if let Key::Done(id) = k {
+                self.ail.remove(&Key::Intent(*id));
+            }
         }
         Ok(())
     }
@@ -1637,16 +1878,21 @@ impl<D: LogDev> XLog<D> {
 
     /// Verifier run before a buffer goes home: false = refuse (shutdown, nothing written).
     fn verify_home(&self, daddr: u64, b: &Buf) -> bool {
-        match b.flags >> BLF_TYPE_SHIFT {
-            BLFT_SB => be32(&b.data, 0) == SB_MAGIC,
+        self.verify_block(daddr, b.flags >> BLF_TYPE_SHIFT, &b.data)
+    }
+
+    /// The type check of a metadata block of buffer type `tag` at `daddr`.
+    fn verify_block(&self, daddr: u64, tag: u16, data: &[u8]) -> bool {
+        match tag {
+            BLFT_SB => be32(&data, 0) == SB_MAGIC,
             BLFT_DINO => {
                 let isz = self.sb.inodesize as usize;
-                b.data.chunks(isz).all(|i| i.len() == isz && be16(i, 0) == DINODE_MAGIC)
+                data.chunks(isz).all(|i| i.len() == isz && be16(i, 0) == DINODE_MAGIC)
             }
-            BLFT_AGF => be32(&b.data, 0) == AGF_MAGIC && be32(&b.data, 4) == 1 && self.crc_ok(b),
-            BLFT_AGFL => be32(&b.data, 0) == AGFL_MAGIC && self.crc_ok(b),
+            BLFT_AGF => be32(&data, 0) == AGF_MAGIC && be32(&data, 4) == 1 && self.crc_ok(data),
+            BLFT_AGFL => be32(&data, 0) == AGFL_MAGIC && self.crc_ok(data),
             BLFT_BTREE => {
-                let d = &b.data;
+                let d = data;
                 let m = be32(d, 0);
                 let t = [Tree::Bno, Tree::Cnt, Tree::Rmap].into_iter().find(|t| t.magic() == m);
                 let t = match t {
@@ -1656,32 +1902,32 @@ impl<D: LogDev> XLog<D> {
                         let (lvl, n) = (be16(d, H_LEVEL) as usize, be16(d, H_NUMRECS) as usize);
                         let t = if m == Tree::Ino.magic() { Tree::Ino } else { Tree::Fino };
                         let max = if lvl == 0 { t.max_leaf(bs) } else { t.max_node(bs) };
-                        return lvl < 12 && n <= max && d.len() == bs && be64(d, H_BLKNO) == daddr && self.crc_ok(b);
+                        return lvl < 12 && n <= max && d.len() == bs && be64(d, H_BLKNO) == daddr && self.crc_ok(data);
                     }
                     // a file's extent btree block (long format header): magic and CRC only
-                    None => return m == xfs_core::btree::MAGIC_BMBT && self.crc_ok(b),
+                    None => return m == xfs_core::btree::MAGIC_BMBT && self.crc_ok(data),
                 };
                 let bs = self.sb.blocksize as usize;
                 let (lvl, n) = (be16(d, H_LEVEL) as usize, be16(d, H_NUMRECS) as usize);
                 let max = if lvl == 0 { t.max_leaf(bs) } else { t.max_node(bs) };
-                lvl < 12 && n <= max && d.len() == bs && be64(d, H_BLKNO) == daddr && self.crc_ok(b)
+                lvl < 12 && n <= max && d.len() == bs && be64(d, H_BLKNO) == daddr && self.crc_ok(data)
             }
             _ if self.wr_break & WR_BREAK_NOVERIFY != 0 => true,
             // AGI sector: magic, version 1, its own AG number, CRC
             BLFT_AGI => {
-                let d = &b.data;
+                let d = data;
                 d.len() == 512
                     && be32(d, 0) == AGI_MAGIC
                     && be32(d, 4) == 1
                     && be32(d, 8) < self.sb.agcount
                     && self.sb.agb_daddr(be32(d, 8), 0) + 2 == daddr
-                    && self.crc_ok_strict(b)
+                    && self.crc_ok_strict(data)
             }
             // directory blocks: one filesystem block; data, block and free blocks carry their
             // address at 8 (short header), leaf and node blocks after the 12-byte sibling/magic
             // area at 16; CRC in both
             BLFT_DIR_BLOCK | BLFT_DIR_DATA | BLFT_DIR_FREE | BLFT_DIR_LEAF1 | 14 | 15 => {
-                let d = &b.data;
+                let d = data;
                 if d.len() != self.sb.blocksize as usize || d.len() < 64 {
                     return false;
                 }
@@ -1691,38 +1937,125 @@ impl<D: LogDev> XLog<D> {
                     DIR3_BLOCK_MAGIC | DIR3_DATA_MAGIC | DIR3_FREE_MAGIC => be64(d, 8) == daddr,
                     _ => matches!(lm, DIR3_LEAF1_MAGIC | DIR3_LEAFN_MAGIC | DA3_NODE_MAGIC) && be64(d, 16) == daddr,
                 };
-                ok && self.crc_ok_strict(b)
+                ok && self.crc_ok_strict(data)
             }
             // attribute leaf block
             BLFT_ATTR_LEAF => {
-                let d = &b.data;
+                let d = data;
                 d.len() == self.sb.blocksize as usize
                     && d.len() >= 64
                     && be16(d, 8) == ATTR3_LEAF_MAGIC
                     && be64(d, 16) == daddr
-                    && self.crc_ok_strict(b)
+                    && self.crc_ok_strict(data)
             }
             // remote attribute value and remote symlink blocks: header magic, CRC; the address
             // field of both sits at 40 of the 56-byte header
             BLFT_ATTR_RMT | BLFT_SYMLINK => {
-                let d = &b.data;
+                let d = data;
                 d.len() >= 56 && d.len() % BB == 0 && {
                     let m = be32(d, 0);
-                    let magic_ok = if b.flags >> BLF_TYPE_SHIFT == BLFT_ATTR_RMT { m == ATTR_RMT_MAGIC } else { m == SYMLINK_RMT_MAGIC };
-                    magic_ok && be64(d, 40) == daddr && self.crc_ok_strict(b)
+                    let magic_ok = if tag == BLFT_ATTR_RMT { m == ATTR_RMT_MAGIC } else { m == SYMLINK_RMT_MAGIC };
+                    magic_ok && be64(d, 40) == daddr && self.crc_ok_strict(data)
                 }
             }
             _ => true,
         }
     }
 
-    /// The CRC of a self-describing block verifies; a block with no known CRC field is refused.
-    fn crc_ok_strict(&self, b: &Buf) -> bool {
-        crc_off(&b.data).map_or(false, |o| xfs_core::crc::verify_cksum(&b.data, o))
+    /// Linux's read verifiers: a block that comes from the device must be what its type says
+    /// (magic, CRC, own address, filesystem uuid), else EUCLEAN and nothing is written: the home
+    /// write recomputes the checksum, so damage taken in unverified would be written back valid.
+    fn verify_read(&self, daddr: u64, tag: u16, d: &[u8]) -> Result<()> {
+        if self.wr_break & WR_BREAK_NOREADVERIFY != 0 {
+            return Ok(());
+        }
+        if tag == BLFT_DINO {
+            // as Linux's cluster verifier: every slot is a v3 inode. The checksum is per inode and
+            // checked where an inode is taken out (`check_dinode_home`): one damaged inode must not
+            // take its neighbours down, and a cluster goes home with the bytes it was read with.
+            let isz = self.sb.inodesize as usize;
+            let ok = isz != 0 && d.len() % isz == 0 && d.chunks(isz).all(|i| be16(i, 0) == DINODE_MAGIC && i[4] == 3);
+            return if ok { Ok(()) } else { Err(LogError::Corrupt("inode cluster failed verification on read")) };
+        }
+        let typed = matches!(
+            tag,
+            BLFT_SB | BLFT_AGF | BLFT_AGFL | BLFT_AGI | BLFT_BTREE | BLFT_DIR_BLOCK | BLFT_DIR_DATA | BLFT_DIR_FREE | BLFT_DIR_LEAF1 | 14 | 15
+                | BLFT_ATTR_LEAF | BLFT_ATTR_RMT | BLFT_SYMLINK
+        );
+        if !typed {
+            // no verifier, no read
+            return Err(LogError::Corrupt("read of a buffer of unknown type"));
+        }
+        if tag == BLFT_SB {
+            return if be32(d, 0) == SB_MAGIC && self.crc_ok_strict(d) { Ok(()) } else { Err(LogError::Corrupt("superblock failed verification on read")) };
+        }
+        if !self.verify_block(daddr, tag, d) {
+            return Err(LogError::Corrupt("block failed verification on read"));
+        }
+        self.check_meta(daddr, d, true)
     }
 
-    fn crc_ok(&self, b: &Buf) -> bool {
-        crc_off(&b.data).map_or(true, |o| xfs_core::crc::verify_cksum(&b.data, o))
+    /// A metadata block recognised by its magic: CRC, own block address and filesystem uuid.
+    /// An unrecognised block passes when `strict` is false (the caller's parser refuses it).
+    fn check_meta(&self, daddr: u64, d: &[u8], strict: bool) -> Result<()> {
+        use xfs_core::btree::{MAGIC_BMBT, MAGIC_BNOBT, MAGIC_CNTBT, MAGIC_FINOBT, MAGIC_INOBT, MAGIC_REFCBT, MAGIC_RMAPBT};
+        let bad = || LogError::Corrupt("block failed verification on read");
+        let Some(co) = crc_off(d) else {
+            return if strict { Err(bad()) } else { Ok(()) };
+        };
+        // (own block address offset, uuid offset)
+        let (bo, uo) = match be32(d, 0) {
+            m @ (AGF_MAGIC | AGI_MAGIC | AGFL_MAGIC) => {
+                // an AG header names its AG, not its address
+                let (seq, sec, uo) = match m {
+                    AGF_MAGIC => (8, 1, 64),
+                    AGI_MAGIC => (8, 2, 296),
+                    _ => (4, 3, 8),
+                };
+                let ag = be32(d, seq);
+                if ag >= self.sb.agcount || self.sb.agb_daddr(ag, 0) + sec != daddr {
+                    return Err(bad());
+                }
+                (None, Some(uo))
+            }
+            SB_MAGIC => (None, None),
+            MAGIC_BNOBT | MAGIC_CNTBT | MAGIC_INOBT | MAGIC_FINOBT | MAGIC_RMAPBT | MAGIC_REFCBT => (Some(H_BLKNO), Some(32)),
+            MAGIC_BMBT => (Some(24), Some(40)),
+            DIR3_BLOCK_MAGIC | DIR3_DATA_MAGIC | DIR3_FREE_MAGIC => (Some(8), Some(24)),
+            ATTR_RMT_MAGIC | SYMLINK_RMT_MAGIC => (Some(40), Some(16)),
+            _ => (Some(16), Some(32)),
+        };
+        if !xfs_core::crc::verify_cksum(d, co) {
+            return Err(bad());
+        }
+        if let Some(o) = bo {
+            if d.len() < o + 8 || be64(d, o) != daddr {
+                return Err(bad());
+            }
+        }
+        if let Some(o) = uo {
+            if d.len() < o + 16 || d[o..o + 16] != self.sb.block_uuid()[..] {
+                return Err(bad());
+            }
+        }
+        // A block stamped ahead of the log would win every comparison at
+        // recovery, and the changes logged now would be dropped (Linux refuses it too). All ones: written outside the log.
+        if let Some(o) = lsn_off(d).filter(|_| be32(d, 0) != SB_MAGIC) {
+            let l = be64(d, o);
+            if l != u64::MAX && l > (Pos { cycle: self.cycle, blk: self.blk }).lsn() {
+                return Err(LogError::Corrupt("block is stamped ahead of the log"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The CRC of a self-describing block verifies; a block with no known CRC field is refused.
+    fn crc_ok_strict(&self, data: &[u8]) -> bool {
+        crc_off(data).map_or(false, |o| xfs_core::crc::verify_cksum(data, o))
+    }
+
+    fn crc_ok(&self, data: &[u8]) -> bool {
+        crc_off(data).map_or(true, |o| xfs_core::crc::verify_cksum(data, o))
     }
 
     /// An item may go home when no running transaction holds it and the CIL does not carry a
@@ -1744,15 +2077,43 @@ impl<D: LogDev> XLog<D> {
     /// drop them from the AIL and move the tail.
     pub fn ail_push(&mut self, upto: u64) -> Result<()> {
         self.check()?;
-        let mut items: Vec<(Key, u64)> =
-            self.ail.iter().filter(|(k, l)| **l <= upto && self.pushable(k)).map(|(k, l)| (*k, *l)).collect();
-        items.sort_by_key(|(_, l)| *l);
-        if items.is_empty() {
-            return Ok(());
+        // In batches: a list of every pushable item grew with the AIL (24 bytes each). Each batch is the AIL_BATCH items
+        // with the lowest (LSN, key) that are not pinned, written home and flushed before they leave the AIL, so the
+        // order and the guarantees are those of one big push; with at most AIL_BATCH items there is exactly one batch.
+        let mut items: Vec<(u64, Key)> = Vec::new();
+        items.try_reserve_exact(AIL_BATCH).map_err(|_| LogError::NoMemory)?;
+        let mut pushed = false;
+        loop {
+            items.clear();
+            for (k, l) in self.ail.iter() {
+                if *l <= upto && self.pushable(k) {
+                    let at = items.partition_point(|x| *x < (*l, *k));
+                    if at < AIL_BATCH {
+                        if items.len() == AIL_BATCH {
+                            items.pop();
+                        }
+                        items.insert(at, (*l, *k));
+                    }
+                }
+            }
+            if items.is_empty() {
+                return Ok(());
+            }
+            self.ail_push_batch(&items)?;
+            if !pushed {
+                pushed = true;
+                self.stats.ail_pushes += 1;
+            }
+            if items.len() < AIL_BATCH {
+                return Ok(());
+            }
         }
+    }
+
+    fn ail_push_batch(&mut self, items: &[(u64, Key)]) -> Result<()> {
         // Inodes first: fold each into its cluster buffer, which then needs a write.
         let mut dirty_bufs: BTreeMap<u64, u64> = BTreeMap::new(); // daddr -> lsn to stamp
-        for (k, lsn) in &items {
+        for &(ref lsn, ref k) in items {
             match *k {
                 Key::Inode(ino) => {
                     if !self.inodes.contains_key(&ino) {
@@ -1805,7 +2166,7 @@ impl<D: LogDev> XLog<D> {
         let r = self.dev.flush();
         self.io(r)?;
         self.stats.flushes += 1;
-        for (k, _) in &items {
+        for (_, k) in items {
             self.ail.remove(k);
             if let Key::Inode(i) = k {
                 self.fork_dirty.remove(i);
@@ -1825,7 +2186,6 @@ impl<D: LogDev> XLog<D> {
                 }
             }
         }
-        self.stats.ail_pushes += 1;
         let t = self.tail_target();
         if t > self.tail {
             self.tail = t;
@@ -2012,10 +2372,15 @@ mod pack_tests {
             let a = vec![1u8; cap - OP_HDR_LEN - OP_HDR_LEN - gap];
             let big = vec![2u8; UNSPLIT_BYTES + 16 * 40];
             let ops: Vec<(u32, u8, u8, &[u8])> = vec![(7, CLIENT_TRANS, 0, &a), (7, CLIENT_TRANS, 0, &big)];
-            let recs = XLog::<Nul>::pack(&ops, cap);
+            let mut raw = vec![0u8; BB + cap];
+            let mut recs: Vec<usize> = Vec::new();
+            XLog::<Nul>::pack_stream(ops.iter().copied(), cap, &mut raw, false, &mut |_, l, _| {
+                recs.push(l);
+                Ok(())
+            })
+            .unwrap();
             // the second op's first piece is whole in the next record or at least 32 bytes in this one
-            let first = &recs[0].0;
-            let tail = first.len() - (OP_HDR_LEN + a.len());
+            let tail = recs[0] - (OP_HDR_LEN + a.len());
             assert!(tail == 0 || tail >= OP_HDR_LEN + 32, "gap {}: the first region of an item starts with a fragment of {} bytes", gap, tail.saturating_sub(OP_HDR_LEN));
         }
     }

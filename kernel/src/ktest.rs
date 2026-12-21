@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 20] = ["mkwrite", "msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace"];
+const EXTRA: [&str; 23] = ["mkwrite", "msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -109,6 +109,9 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "blkbatch" => t_blkbatch(),
             "blkfua" => t_blkfua(),
             "pinrace" => t_pinrace(),
+            "kvalow" => t_kvalow(),
+            "kmodflush" => t_kmodflush(),
+            "tlback" => t_tlback(),
             "irqpanic" => t_irqpanic(),
             "spinfw" => t_spinfw(fw.as_deref()),
             "elcheck" => t_elcheck(),
@@ -1310,6 +1313,162 @@ fn t_kmodwin() -> T {
     t.check(kmodwin::reserve(base, kmodwin::SLOT_ALIGN), "slot reusable after release");
     kmodwin::release(base, kmodwin::SLOT_ALIGN);
     mm::buddy::free(rw, 0); mm::buddy::free(rx, 0);
+    t
+}
+
+// ── kvalow: kva page-table allocation under memory pressure while an unmap is parked ───────────────────
+// Opt-in (`ktest=kvalow`). `map_frames` used to hold the kva lock across `map_page`; a new page table then
+// goes through `buddy::alloc_user`, which with free memory below the reserve drains the parked unmaps and takes
+// the same lock: a self-deadlock. The old code hangs here (the harness times out); the fixed code returns.
+fn t_kvalow() -> T {
+    use mm::kva::{self, CacheMode};
+    let mut t = T::new("kvalow");
+    let base = kva::parked_frames();
+    let probe = mm::buddy::alloc(0).unwrap();
+    kva::set_force_unacked(true);
+    let ok = kva::vmap(&[probe as u64], CacheMode::WriteBack).map_or(false, |v| kva::unmap_and_free(v, &[(probe, 0)]));
+    kva::set_force_unacked(false);
+    t.check(ok && kva::parked_frames() == base + 1, "an unmap is parked");
+    // Every drain finds the entry still pending (it takes the lock like a real one), so it stays parked.
+    kva::set_hold_parked(true);
+    let res = mm::buddy::reserve_pages();
+    let t_sq = now();
+    let mut grabbed = 0usize;
+    let mut head = 0usize; // intrusive list through the grabbed blocks: no heap use while squeezed
+    for order in [9usize, 0] {
+        while mm::buddy::free_pages() > res + if order == 0 { 0 } else { 2048 } {
+            let Some(p) = mm::buddy::alloc(order) else { break };
+            grabbed += 1;
+            if grabbed % 128 == 0 { kthread::msleep(1); } // threads run with IRQs masked: let the tick through
+            let hv = mm::phys_to_virt(p) as *mut usize;
+            unsafe { hv.write(head); hv.add(1).write(order); }
+            head = p;
+        }
+    }
+    let low = mm::buddy::free_pages() <= res + 1;
+    let ms_sq = (now() - t_sq) / 1_000_000;
+    let t_io = now();
+    // 160 MiB: larger than any reusable range, so it needs fresh page tables (alloc_user under pressure).
+    let big = kva::ioremap(0x1000_0000, 40_000 * 4096, CacheMode::Uncached);
+    let ms_io = (now() - t_io) / 1_000_000;
+    let t_rel = now();
+    while head != 0 {
+        let hv = mm::phys_to_virt(head) as *const usize;
+        let (next, order) = unsafe { (hv.read(), hv.add(1).read()) };
+        mm::buddy::free(head, order);
+        head = next;
+    }
+    kva::set_hold_parked(false);
+    let ms_rel = (now() - t_rel) / 1_000_000;
+    t.check(low, &format!("free memory squeezed to the reserve (squeeze {} ms, ioremap {} ms, release {} ms)", ms_sq, ms_io, ms_rel));
+    t.check(true, &format!("ioremap under memory pressure returned ({})", if big.is_some() { "mapped" } else { "refused" }));
+    if let Some(b) = big { kva::iounmap(b); }
+    kva::drain(true);
+    t.check(kva::parked_frames() == base, "the parked unmap is released by the drain");
+    t
+}
+
+// ── kmodflush: module-window unmap from a process root reaches CPUs idling on the kernel root ───────────────
+// Opt-in (`ktest=kmodflush`). The old unmap flushed "this root" and "every CPU on a user root": with the caller on a
+// process root (x86_64 `get_kernel_root` is just the current CR3) neither ticket reached a CPU idle on the kernel root,
+// which then kept stale module text after an unload/reload at the same address.
+fn t_kmodflush() -> T {
+    use mm::kmodwin::{self, Perm};
+    use mm::vmm::AddressSpace;
+    extern "C" { fn arch_alloc_page_table_root() -> usize; fn arch_set_page_table(root: usize); fn arch_load_kernel_page_table(); }
+    let mut t = T::new("kmodflush");
+    if !crate::kmod::window_ok() { t.check(false, "module window initialised"); return t; }
+    let mut base = kmodwin::BASE + kmodwin::TEST_SLOT_OFF;
+    for _ in 0..8 {
+        if kmodwin::reserve(base, kmodwin::SLOT_ALIGN) { kmodwin::release(base, kmodwin::SLOT_ALIGN); break; }
+        base -= kmodwin::SLOT_ALIGN;
+    }
+    let pp0 = kmodwin::present_pages();
+    let (fa, fb) = (mm::buddy::alloc(0).unwrap(), mm::buddy::alloc(0).unwrap());
+    unsafe {
+        (mm::phys_to_virt(fa) as *mut u64).write_volatile(0xA11C_E000_0000_0001);
+        (mm::phys_to_virt(fb) as *mut u64).write_volatile(0xB0B0_0000_0000_0002);
+    }
+    let proot = unsafe { arch_alloc_page_table_root() };
+    if proot == 0 { t.skip("no page table root"); return t; }
+    let as_ = AddressSpace::new(proot);
+    let ncpu = sched::active_cpu_count();
+    t.check(kmodwin::reserve(base, kmodwin::SLOT_ALIGN), "reserve test slot");
+    t.check(unsafe { kmodwin::map(base, fa, Perm::RX) }, "map the old module page");
+    // CPUs idling on the kernel root cache the module text: they read it, then sleep.
+    let stop = Arc::new(AtomicBool::new(false));
+    let reloaded = Arc::new(AtomicBool::new(false));
+    let unloaded = Arc::new(AtomicBool::new(false));
+    let stale = Arc::new(AtomicU64::new(0));
+    let fresh = Arc::new(AtomicU64::new(0));
+    let mut ths = Vec::new();
+    for _ in 1..ncpu.max(1) {
+        let (stop, reloaded, unloaded, stale, fresh) = (stop.clone(), reloaded.clone(), unloaded.clone(), stale.clone(), fresh.clone());
+        let va = base;
+        if let Some(th) = kthread::spawn("ktest-kmodflush", move || {
+            let t0 = now();
+            while !stop.load(Ordering::Relaxed) && now() - t0 < 3_000_000_000 {
+                // Not while the module is unloaded (that read would fault): only the cached translation outlives it.
+                if unloaded.load(Ordering::SeqCst) && !reloaded.load(Ordering::SeqCst) { kthread::msleep(1); continue; }
+                let v = unsafe { (va as *const u64).read_volatile() };
+                if reloaded.load(Ordering::SeqCst) {
+                    if v == 0xB0B0_0000_0000_0002 { fresh.fetch_add(1, Ordering::Relaxed); }
+                    else if v == 0xA11C_E000_0000_0001 { stale.fetch_add(1, Ordering::Relaxed); }
+                }
+                kthread::msleep(1);
+            }
+        }) { ths.push(th); }
+    }
+    let a = now();
+    while now() - a < 30_000_000 { kthread::msleep(5); } // let the readers cache it and go idle
+    unloaded.store(true, Ordering::SeqCst);
+    let a = now();
+    while now() - a < 20_000_000 { kthread::msleep(2); } // the readers are asleep now, CPUs idle on the kernel root
+    // Unload from a process root.
+    let ipis0 = mm::paging::tlbstat::IPIS.load(Ordering::Relaxed);
+    unsafe { arch_set_page_table(proot); }
+    let acked = kmodwin::unmap_and_free(base, kmodwin::SLOT_ALIGN, &[]);
+    unsafe { arch_load_kernel_page_table(); }
+    let ipis1 = mm::paging::tlbstat::IPIS.load(Ordering::Relaxed);
+    #[cfg(target_arch = "x86_64")]
+    if ncpu > 1 { t.check(ipis1 > ipis0, &format!("unmap from a process root sent shootdown IPIs ({} -> {})", ipis0, ipis1)); }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (ipis0, ipis1);
+    let w = now();
+    while !acked && kmodwin::parked() != 0 && now() - w < 2_000_000_000 { kmodwin::drain(); kthread::msleep(5); }
+    t.check(kmodwin::parked() == 0, "the unmap completed (nothing parked)");
+    // Reload at the same address with different contents.
+    t.check(kmodwin::reserve(base, kmodwin::SLOT_ALIGN), "slot reusable at the same address");
+    t.check(unsafe { kmodwin::map(base, fb, Perm::RX) }, "map the new module page at the same VA");
+    reloaded.store(true, Ordering::SeqCst);
+    let w = now();
+    while now() - w < 100_000_000 { kthread::msleep(5); }
+    stop.store(true, Ordering::Relaxed);
+    for th in &ths { t.check(th.join_timeout(3_000_000_000), "join"); }
+    t.check(stale.load(Ordering::Relaxed) == 0, &format!("no CPU read the unloaded module text ({} stale, {} fresh reads)", stale.load(Ordering::Relaxed), fresh.load(Ordering::Relaxed)));
+    t.check(unsafe { (base as *const u64).read_volatile() } == 0xB0B0_0000_0000_0002, "the new contents are visible here");
+    t.check(kmodwin::unmap_and_free(base, kmodwin::SLOT_ALIGN, &[fb]) || { kmodwin::drain(); true }, "unload again");
+    mm::buddy::free(fa, 0);
+    t.check(kmodwin::present_pages() == pp0, "no window pages left");
+    drop(as_);
+    t
+}
+
+// ── tlback: the TLB-flush acknowledgement is not interruptible ──────────────────────────────────────────
+// Opt-in (`ktest=tlback`, x86_64). The target of a shootdown bumps its generation (the initiator reuses the memory once it
+// sees it) and then reloads CR3. An interrupt between the two runs a handler on the old translations after the ack: both the
+// IPI/spin-loop path and the dispatch path must hold IRQs masked from the ack to the reload and restore the caller's state.
+fn t_tlback() -> T {
+    let mut t = T::new("tlback");
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (a, b, after) = arch_x86_64::paging::ktest_ack_irq_state();
+        t.check(a, "service_flush: IRQs masked between the ack and the CR3 reload (caller had them on)");
+        t.check(b, "arch_set_page_table: IRQs masked between the ack and the CR3 write (caller had them on)");
+        t.check(after, "the caller's IRQ state is restored");
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    t.skip("x86_64 only (aarch64 flushes with broadcast TLBI, no acknowledgement)");
     t
 }
 
@@ -2981,7 +3140,7 @@ fn kmodkapi_k2b(t: &mut T) {
     // page references: the checks below compare buddy::free_pages(), a global counter that every CPU moves. On aarch64
     // SMP the ktest thread runs while init and the servers still start (a 32-page allocation landed between two
     // reads), so wait until the counter has stood still for 3 samples 10 ms apart (bounded: 1.2 s, under the 2 s tick watchdog) before measuring.
-    // Busy-wait, not msleep: a sleeping ktest thread sometimes never came back on x86 KVM (see TODO.md).
+    // Busy-wait, not msleep: a sleeping ktest thread sometimes never came back on x86 KVM.
     {
         let (mut last, mut calm) = (mm::buddy::free_pages(), 0);
         for _ in 0..120 {

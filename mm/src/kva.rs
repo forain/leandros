@@ -112,6 +112,9 @@ static PARKED_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicU
 /// Test knob: treat every kva unmap shootdown as unacked (it is parked until a later drain polls it).
 static FORCE_UNACKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub fn set_force_unacked(on: bool) { FORCE_UNACKED.store(on, core::sync::atomic::Ordering::Relaxed); }
+/// Test knob: `drain` takes its usual path (lock and all) but finds every parked entry still pending.
+static HOLD_PARKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn set_hold_parked(on: bool) { HOLD_PARKED.store(on, core::sync::atomic::Ordering::Relaxed); }
 /// Frames currently parked behind an unacked shootdown.
 pub fn parked_frames() -> usize { STATE.lock().parked.iter().flat_map(|p| p.frames.iter()).map(|&(_, o, _)| 1usize << o).sum() }
 /// VA ranges currently parked behind an unacked shootdown.
@@ -150,7 +153,7 @@ fn alloc_range(st: &mut State, pages: usize) -> Option<usize> {
             return Some(KVA_BASE + off);
         }
     }
-    let total = (KVA_SIZE - KSTACK_RESERVE) / PAGE;
+    let total = (KVA_SIZE - KSTACK_RESERVE - crate::tasktab::SIZE) / PAGE;
     if st.cursor / PAGE + need <= total {
         let off = st.cursor;
         st.cursor += need * PAGE;
@@ -206,19 +209,28 @@ fn release_ready(list: &mut Vec<(usize, usize)>, mut off: usize, mut n: usize) {
 fn map_frames(frames: &mut dyn Iterator<Item = u64>, pages: usize, mode: CacheMode) -> Option<usize> {
     if pages == 0 { return None; }
     drain(false);
-    let mut st = STATE.lock();
-    if !st.ready { return None; }
-    let va = alloc_range(&mut st, pages)?;
+    // Reserve the range under the lock, map outside it: `map_page` allocates page tables through
+    // `buddy::alloc_user`, which under memory pressure drains the parked unmaps and takes `STATE`
+    // (it would deadlock on itself). The range is on no list meanwhile, so nobody else gets it.
+    let va = {
+        let mut st = STATE.lock();
+        if !st.ready { return None; }
+        alloc_range(&mut st, pages)?
+    };
     let root = crate::paging::get_kernel_root();
     let flags = mode.flags();
     for i in 0..pages {
-        let pa = match frames.next() { Some(p) => p, None => { unmap_pages(va, i); return None; } };
+        let pa = match frames.next() {
+            Some(p) => p,
+            None => { unmap_pages(va, i); STATE.lock().free.push((va - KVA_BASE, pages + 1)); return None; }
+        };
         if !unsafe { crate::paging::map_page(root, va + i * PAGE, pa as usize & !(PAGE - 1), flags) } {
             unmap_pages(va, i);
-            st.free.push((va - KVA_BASE, pages + 1));
+            STATE.lock().free.push((va - KVA_BASE, pages + 1));
             return None;
         }
     }
+    let mut st = STATE.lock();
     st.live.push(Region { va, pages });
     st.mapped_pages += pages;
     Some(va)
@@ -287,6 +299,15 @@ pub fn unmap_and_free(va: usize, frames: &[(usize, usize)]) -> bool {
     true
 }
 
+/// Hand over buddy blocks `(phys, order)` whose kernel mapping is gone but whose flush `t` timed out:
+/// they are freed by a later [`drain`], once every CPU of the ticket has acknowledged.
+pub fn park_frames(t: crate::paging::FlushTicket, frames: Vec<(usize, usize)>) {
+    STATE.lock().parked.push(Parked {
+        t, ranges: Vec::new(), frames: frames.into_iter().map(|(p, o)| (p, o, buddy_free as FreeFn)).collect(),
+    });
+    PARKED_LEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Put the older `keep` entries in front of `cur` (entries pushed meanwhile) so `cur.last()` stays the newest.
 pub fn restore_order<T>(mut keep: Vec<T>, cur: &mut Vec<T>) { keep.append(cur); *cur = keep; }
 
@@ -301,7 +322,8 @@ pub fn drain(wait: bool) {
     let mut timed_out = false;
     for mut p in list {
         // After the first timeout only poll the rest: a wedged CPU must not stall every ticket.
-        let ok = if wait && !timed_out { crate::paging::flush_wait(&mut p.t) } else { crate::paging::flush_poll(&mut p.t) };
+        let ok = if HOLD_PARKED.load(core::sync::atomic::Ordering::Relaxed) { false }
+            else if wait && !timed_out { crate::paging::flush_wait(&mut p.t) } else { crate::paging::flush_poll(&mut p.t) };
         if ok { done.push(p); } else { timed_out = true; keep.push(p); }
     }
     PARKED_LEN.fetch_sub(done.len(), core::sync::atomic::Ordering::Relaxed);

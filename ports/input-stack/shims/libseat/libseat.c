@@ -27,7 +27,7 @@
  *     caller can register it in its event loop and it simply never wakes.
  *     dispatch() therefore always reports "0 messages processed".
  *
- * VT awareness (TODO.md item 14, piece 3)
+ * VT awareness (former work-tracker item 14, piece 3)
  * ----------------------------------------
  * The paragraph above is the *fallback* behaviour and is exactly what a
  * kernel with no VT support does. smithay's KMS paths read is_active() and

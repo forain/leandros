@@ -1,4 +1,4 @@
-//! timertest — standalone regression coverage for TODO.md Phase 8 (POSIX
+//! timertest — standalone regression coverage for former work-tracker Phase 8 (POSIX
 //! Timers): timer_create/settime/gettime/delete/getoverrun, setitimer/
 //! getitimer, alarm(), and real end-to-end SIGALRM delivery.
 //!

@@ -12,4 +12,5 @@ for arch in "${@:-aarch64 x86_64}"; do for a in $arch; do
         echo "toolchain: ld.lld missing ($LLD); fix: scripts/toolchain/mk-sysroot.sh $a (rust-lld fallback) or brew install lld" >&2; rc=1
     fi
 done; done
+[ $rc = 0 ] && touch "$TC_ROOT" 2>/dev/null   # in use: tclock.py prune keeps dirs touched in the last 72 h
 exit $rc
