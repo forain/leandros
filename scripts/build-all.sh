@@ -564,31 +564,9 @@ build_memcpybench() {
     "$lld" -flavor gnu -static -nostdlib -o "$out/memcpybench-$arch" "$out/memcpybench-$arch.o" "$libc" || return 1
 }
 
-# Function to build MAME
-build_mame() {
-    local arch="$1"
-    echo "🕹️  Building $arch MAME..."
-    local mame_dir="${LEANDROS_MAME_DIR:-$(sibling_dir mame)}"
-    if [[ ! -d "$mame_dir" ]]; then
-        echo "⚠️  MAME source not found at $mame_dir, skipping"
-        return 0
-    fi
-    (
-        ulimit -n 65536 2>/dev/null || true
-        cd "$mame_dir" || exit 1
-        # The sibling tree (and its build/ dir) is shared by concurrent runs (box farm):
-        # serialize the make with flock where available so runs cannot clobber each other.
-        local lock=()
-        command -v flock >/dev/null 2>&1 && lock=(flock "$mame_dir/../.mame-build.lock")
-        "${lock[@]}" make -f Makefile.leandros ARCH="$arch" \
-            LEANDROS_ROOT="$ROOT_DIR" \
-        || port_failed mame "$arch" "MAME build"
-    )
-}
-
 # A per-port build failure is fatal: exit non-zero naming the port. Ports that
 # may legitimately fail on a given machine are listed explicitly in
-# LEANDROS_OPTIONAL_PORTS (comma separated port names, e.g. "mame,cosmic-apps");
+# LEANDROS_OPTIONAL_PORTS (comma separated port names, e.g. "cosmic-apps");
 # those only warn. Nothing is skipped silently.
 port_failed() {
     local port="$1" arch="$2" why="$3"
@@ -1334,7 +1312,6 @@ for arch in "${ARCHS[@]}"; do
     phase build_doom build_doom "$arch"
     phase build_floattest build_floattest "$arch"
     phase build_memcpybench build_memcpybench "$arch"
-    phase build_mame build_mame "$arch"
     phase build_portal build_portal "$arch"
     phase build_pipewire build_pipewire "$arch"
     phase build_gstreamer build_gstreamer "$arch"
