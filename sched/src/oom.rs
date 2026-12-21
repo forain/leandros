@@ -38,16 +38,33 @@ fn is_victim(pid: Pid) -> bool {
 
 struct Pick { pid: Pid, score: i64, anon: usize, file: usize, shmem: usize, adj: i32, vm: usize }
 
+/// Process groups with a task inside a nofail scope: their kill is held until the scope ends, so killing one frees nothing now.
+fn held_groups() -> ([Pid; 16], usize) {
+    let mut ids = [0usize; 16];
+    let n = mm::slab::nofail::scoped_ids(&mut ids);
+    let mut g = [0 as Pid; 16];
+    for i in 0..n { g[i] = crate::tgid_of(ids[i] as Pid); }
+    (g, n)
+}
+
+/// Self test (kernel tests): inside a scope, the running task's group is a held group and `pick` does not choose it.
+pub fn scoped_group_is_skipped() -> (bool, bool) {
+    let me = crate::current_tgid();
+    let (g, n) = held_groups();
+    (g[..n].contains(&me), pick().map_or(true, |p| p.pid != me))
+}
+
 fn pick() -> Option<Pick> {
     let total = mm::buddy::total_pages() as i64;
     let mut best: Option<Pick> = None;
+    let (held, nheld) = held_groups();
     let mut from: Pid = 2; // pid 1 is never a candidate
     let mut buf = [0 as Pid; 512];
     loop {
         let n = crate::process_pids_from(from, &mut buf);
         if n == 0 { break; }
         for &pid in &buf[..n] {
-            if is_victim(pid) { continue; }
+            if is_victim(pid) || held[..nheld].contains(&pid) { continue; }
             let adj = {
                 let rq = crate::RUN_QUEUE.lock();
                 match rq.find_pid(pid) {
@@ -122,12 +139,13 @@ fn victim_pending(me: Pid) -> bool {
     let gone = crate::proc_mem_of(p as Pid).is_none();
     if !gone && p as Pid == me && age >= SELF_GRACE_NS && mm::slab::nofail::in_scope() {
         // The victim is the task that waits for memory inside a nofail scope: its kill is held until the scope ends, which needs
-        // memory. Judging the next candidate here would kill process after process (each kill held back, or none) up to a panic;
-        // this task stops calling the OOM policy and waits (other tasks' steps still judge on their own).
+        // memory. Give the victim up (it stays condemned) and judge again: pick() skips groups whose kill is held by a scope, so
+        // another process is chosen, or nothing is left and the allocator panics ("nofail pool empty") instead of waiting forever.
         if !SELF_HELD_LOGGED.swap(true, Ordering::Relaxed) {
-            put(b"oom: the victim is the task waiting for nofail memory inside a scope; its kill is held, waiting for memory instead of killing more\n");
+            put(b"oom: the victim is the task waiting for nofail memory inside a scope; its kill is held, judging another one\n");
         }
-        return true;
+        let _ = PENDING.compare_exchange(p, 0, Ordering::Relaxed, Ordering::Relaxed);
+        return false;
     }
     if !gone && age < if p as Pid == me { SELF_GRACE_NS } else { GRACE_NS } { return true; }
     if gone && age < 2 * GRACE_NS {

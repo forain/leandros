@@ -858,7 +858,7 @@ pub mod nofail {
                         return;
                     }
                     unsafe { set_next(virt, g.head[3]); }
-                    g.head[3] = virt; g.pages -= 8; g.pages += 8; g.hi += 8;
+                    g.head[3] = virt; g.hi += 8;
                 }
                 for v in singles { buddy::free(crate::virt_to_phys(v), 0); }
             }
@@ -960,6 +960,17 @@ pub mod nofail {
     /// May the running task enter a scope (it may sleep)? `scope` panics otherwise.
     #[cold]
     pub fn can_scope() -> bool { match hooks() { Some(h) => (h.can_wait)(), None => false } }
+
+    /// Task ids that are inside a scope now (their group's kill is held until the scope ends); returns how many were stored.
+    #[cold]
+    pub fn scoped_ids(out: &mut [usize]) -> usize {
+        let mut n = 0;
+        for s in SCOPE_ID.iter() {
+            let id = s.load(Ordering::Relaxed);
+            if id != 0 && n < out.len() { out[n] = id; n += 1; }
+        }
+        n
+    }
 
     /// Is the running task inside a scope now? (A file system stacked on a file of another one enters a second time.)
     #[cold]

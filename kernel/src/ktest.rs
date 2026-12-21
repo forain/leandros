@@ -681,6 +681,12 @@ fn t_irqctx() -> T {
     sched::preempt_disable();
     t.check(irqctx::sleep_forbidden_reason() == Some("preemption disabled"), "preempt_disable forbids sleeping");
     sched::preempt_enable();
+    // A task inside a nofail scope: its group's kill is held, so the OOM pick must not choose it (no stacking of held kills).
+    if let Some(pool) = mm::slab::nofail::Pool::new(1) {
+        let _sc = mm::slab::nofail::scope(&pool, 0);
+        let (held, skipped) = sched::oom::scoped_group_is_skipped();
+        t.check(held && skipped, &format!("oom: the group of a task inside a nofail scope is held and not picked (held {} skipped {})", held, skipped));
+    }
     t
 }
 
