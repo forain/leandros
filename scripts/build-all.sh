@@ -157,7 +157,12 @@ command -v rustup >/dev/null 2>&1 || PINNED_TOOLCHAIN=""
 # the resulting corruption surfaces somewhere else entirely. That is how
 # former work-tracker item 15 spent a day looking like a host-dependent boot failure.
 # The section is non-alloc: ~10 KB of file, nothing at runtime.
-STACK_SIZES_FLAG="-Z emit-stack-sizes"
+# Every kernel function starts on a 64-byte line: where the hot code sits in cache lines and pages no longer depends on what is
+# linked before it (lane nofail2: unrelated kernel changes moved the fork benchmark by 4-8 %). Text grows about 4 %.
+# This variable is the single place for the kernel's codegen flags: normal, direct-boot and rpi5 builds all use it. Kernel modules
+# (.kmod) are built with RUSTFLAGS= on purpose: they are relocatable objects placed by the loader, own their section alignment,
+# and no kernel hot path runs through them, so they neither need nor take the flag. Userland never gets it.
+STACK_SIZES_FLAG="-Z emit-stack-sizes -Z min-function-alignment=64"
 # Ceiling for a single frame. The largest legitimate frame in the tree is
 # ~34 KB (`vfs_close_all_for`, inflated by LTO inlining the VFS/net/epoll
 # teardown into it), so this leaves real headroom while still catching the
