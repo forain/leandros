@@ -39,7 +39,7 @@
 //! * `vttest gfx <ms>` — `KD_GRAPHICS`, wait, `KD_TEXT`. Proves the console
 //!   goes silent and then repaints from the mirror rather than from a clear.
 //! * `vttest trap <ms>` — grab the keyboard, `K_RAW`, `KD_GRAPHICS`, then sleep
-//!   and restore NOTHING. The deliberately unrecoverable machine that TODO.md
+//!   and restore NOTHING. The deliberately unrecoverable machine that the project board
 //!   item 20's escape hatch (Ctrl+Alt+Esc) has to rescue; if it comes back
 //!   before `<ms>` elapses, the kernel brought it back.
 //! * `vttest state` — print the active VT, console mode, keyboard mode and
@@ -906,7 +906,7 @@ unsafe fn t_master_per_vt(tty0: c_int) -> bool {
 
 // ── 18-21. EVIOCGRAB ─────────────────────────────────────────────────────────
 //
-// The grab was accepted and ignored until TODO.md item 20 was implemented, and
+// The grab was accepted and ignored until former work-tracker item 20 was implemented, and
 // enforcing it is the one change in this tree whose failure mode is a machine
 // nobody can ask anything. These subtests measure the three properties that
 // bound that risk, and every one of them is about a grab ENDING rather than a

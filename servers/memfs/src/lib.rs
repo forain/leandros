@@ -446,7 +446,20 @@ impl MemFs {
         if r < 0 { Err(Errno((-r) as i32)) } else { Ok(r as usize) }
     }
 
+    /// A write that finds no memory waits for the OOM killer with NO lock held (the inode `io` lock is a spin
+    /// RwLock: sleeping under it would park the holder behind its own spinners). Bounded to ~5 s; a fatal
+    /// signal or no victim gives up with ENOMEM. `write_once` leaves no reservation behind on failure.
     fn write_at(&self, ino: Ino, off: u64, src: *const u8, len: usize, cx: &Cx, append: bool) -> R<(usize, u64)> {
+        let mut w = fscore::kstore::OomWait::new();
+        loop {
+            match self.write_once(ino, off, src, len, cx, append) {
+                Err(e) if e == ENOMEM && w.again() => {}
+                r => return r,
+            }
+        }
+    }
+
+    fn write_once(&self, ino: Ino, off: u64, src: *const u8, len: usize, cx: &Cx, append: bool) -> R<(usize, u64)> {
         self.rw()?;
         let io = self.io_of(ino)?;
         let _io = io.write();

@@ -1,4 +1,4 @@
-//! pthreadtest — standalone regression coverage for TODO.md Phase 4 (Thread Management):
+//! pthreadtest — standalone regression coverage for former work-tracker Phase 4 (Thread Management):
 //! pthread_create/join, mutex contention, condvar wait/signal, thread-specific data
 //! (TSD) destructors, and cleanup stack execution.
 //!

@@ -3,7 +3,7 @@
 The COSMIC desktop runs, logs in, renders on the GPU and shuts down cleanly on both
 architectures, but it is not yet everything a Linux COSMIC install is. This page lists the
 gaps that remain, why each exists, and which earlier gaps have closed — so that a stale
-limitation is not rediscovered as a new bug. [TODO.md](../../TODO.md) is the live tracker;
+limitation is not rediscovered as a new bug. the [project board](https://github.com/users/forain/projects/1) is the live tracker;
 this page is the explanation.
 
 ## Open gaps
@@ -135,7 +135,7 @@ Recorded so they are not reopened without new evidence:
 ## See also
 
 - [README.md](README.md), [login.md](login.md), [session.md](session.md)
-- [../../TODO.md](../../TODO.md) — the live open-work list
+- [Project board](https://github.com/users/forain/projects/1) — the live open-work list
 - [../servers/security.md](../servers/security.md) — the full privilege-gap list
 - [../graphics/README.md](../graphics/README.md) — GPU paths and their host requirements
 

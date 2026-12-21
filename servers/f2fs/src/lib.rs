@@ -1641,7 +1641,7 @@ impl CpInfo {
 /// `size_of::<Option<MountState>>()` is 71,872 B against 23,617 B at 32.
 ///
 /// What made 32 -> 256 dangerous was never those bytes in the image, though it
-/// looked that way for a day (TODO.md item 15). This constant sizes
+/// looked that way for a day (former work-tracker item 15). This constant sizes
 /// `MountState`, `MountState` was assembled as a *stack temporary* before being
 /// moved into the table, and a 71,872 B struct compiled to a 155,880 B frame on
 /// what was then a 64 KiB kernel stack — so raising the constant silently
@@ -1878,7 +1878,7 @@ const MAX_MOUNTS: usize = 128; // lane taskmax (was 8)
 /// this table serves, because the mount had already overwritten ~90 KB of the
 /// buddy allocation below its stack. It looked host-specific only because the
 /// Mac happened to survive the same corruption. Full account, and the four
-/// experiments that separated frame size from image size, in TODO.md item 15.
+/// experiments that separated frame size from image size, in former work-tracker item 15.
 ///
 /// Holding pointers is what breaks that link: a slot is one word, so no code
 /// path constructs a `MountState` anywhere except in place. It is also cheaper
@@ -8792,7 +8792,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // in, which measured at `sub rsp, 0x260E8` — a 155,880 B frame. `mount` runs
     // in a syscall on the caller's kernel stack (`sched::KERNEL_STACK_SIZE`),
     // which is 128 KiB and was 64 KiB when this was written, so that frame
-    // overran the stack outright. It is the exact defect of TODO.md item 15,
+    // overran the stack outright. It is the exact defect of former work-tracker item 15,
     // reintroduced by the obvious spelling of the fix for it. The two big
     // fields are filled element-wise for the same reason: `BlockCache::new()`
     // alone is a ~16 KB temporary and `[OpenFile::empty(); MAX_OPEN_FILES]`
@@ -8910,7 +8910,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // Fallocate reservations (`NEW_ADDR` slots) are in no SIT; `reserved_blocks` was seeded
         // from the checkpoint's surplus over the SIT and kept exact through roll-forward and the
         // orphan reap. Only a volume that cannot be trusted that way is walked: a Linux-made one
-        // (TODO.md), a SIT that needed repair, a checkpoint count below the SIT sum or above the
+        // or a SIT that needed repair, a checkpoint count below the SIT sum or above the
         // main area, or a count that went below zero (a checkpoint of a kernel that did not count
         // reservations).
         ms.resv_replay = false;

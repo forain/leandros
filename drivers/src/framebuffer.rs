@@ -1623,7 +1623,7 @@ pub extern "C" fn fb_vt_scanout_owned() -> bool {
 ///
 /// The client is not told, so its next present re-claims the scanout. That is
 /// correct for the switch *back*, and it is the reason this is not the whole of
-/// TODO.md item 14: a real handoff also revokes DRM master and reopens the
+/// former work-tracker item 14: a real handoff also revokes DRM master and reopens the
 /// input devices, which is that item's second piece.
 #[no_mangle]
 pub extern "C" fn fb_vt_scanout_revoke() {

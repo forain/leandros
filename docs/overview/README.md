@@ -26,7 +26,7 @@ The goal is that a Linux program cannot tell the difference. When LeandrOS and L
 - **KVM**: an aarch64 kernel built with `CONFIG_KVM=y` (default off) runs unmodified QEMU `-accel kvm` guests; the merge queue gates it with `RG_KCFG=kvm` ([testing](../development/testing.md)).
 - **Bluetooth**: `btd` and `bthid` in userland over a raw HCI node, with an `org.bluez` shim for the COSMIC Bluetooth applet.
 
-The dated record of how it got here is in [History](history.md); the live list of open work is [TODO.md](../../TODO.md).
+The dated record of how it got here is in [History](history.md); the live list of open work is the [project board](https://github.com/users/forain/projects/1).
 
 ## Architecture at a glance
 

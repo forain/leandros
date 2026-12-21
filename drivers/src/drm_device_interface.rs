@@ -81,7 +81,7 @@ const DRM_CAP_CURSOR_HEIGHT: u64 = 0x9;
 
 // ── Sync objects (DRM_IOCTL_SYNCOBJ_*) ───────────────────────────────────────
 //
-// WHY THESE EXIST AT ALL. `TODO.md:3251` recorded that syncobj was "not on the
+// WHY THESE EXIST AT ALL. former work-tracker line 3251 recorded that syncobj was "not on the
 // critical path — Mesa compiles the SIMULATE path unconditionally". That is
 // true of the **virtgpu** gallium/Venus driver and false of **v3d**:
 // `drm_v3d_submit_cl` carries `in_sync_bcl`, `in_sync_rcl` and `out_sync` as
@@ -318,7 +318,7 @@ const PROP_VRR_ENABLED: u32 = 62;
 const PROP_OUT_FENCE_PTR: u32 = 63;
 /// Connector `vrr_capable` (immutable range 0..1). Always 0: virtio-gpu has no
 /// variable-refresh scanout, and i915 does not yet parse the EDID range
-/// descriptor / DP MSA_TIMING_PAR_IGNORED (TODO.md "VRR").
+/// descriptor / DP MSA_TIMING_PAR_IGNORED (the former work tracker's "VRR").
 const PROP_VRR_CAPABLE: u32 = 71;
 const PROP_CONN_CRTC_ID: u32 = 70;
 /// Connector `EDID` (immutable blob): the primary connector's host EDID.
@@ -4516,7 +4516,7 @@ pub fn prime_import_blob(obj: u32, open_id: u32) -> Option<u32> {
 // them (`in_sync_bcl`, `in_sync_rcl`, `out_sync`) and has no simulate path.
 //
 // THE SHORTCUT NOT TAKEN. The virtgpu out-fence eventfd in this tree is
-// signalled *at creation* (TODO.md:3251). That is only correct because
+// signalled *at creation* (former work-tracker line 3251). That is only correct because
 // `VirtioGpu::submit` is a synchronous busy-spin, so every fence it hands out
 // is already retired when the ioctl returns. V3D submission is asynchronous by
 // construction, so a syncobj here carries a real fence id and a real,
@@ -5485,7 +5485,7 @@ fn v3d_va_free(va: u64) {
 
 // ── The stub submit queue ────────────────────────────────────────────────────
 //
-// THE THING THIS EXISTS NOT TO DO. `TODO.md:3251` records that virtgpu signals
+// THE THING THIS EXISTS NOT TO DO. former work-tracker line 3251 records that virtgpu signals
 // its EXECBUFFER out-fence at *creation* time. That is defensible there only
 // because `VirtioGpu::submit` is a synchronous busy-spin, so the work really is
 // finished before the ioctl returns. It is not defensible here and it is not

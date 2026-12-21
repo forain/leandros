@@ -55,7 +55,7 @@ The full list is in [kernel invariants](../kernel/invariants.md). In short:
 - Commit messages describe the change and its reason in the project's voice: a subsystem prefix (`sched:`, `drm:`, `ports/firefox:`, `notes:`) and a subject that states what was wrong or what now holds — for example `futex: FUTEX_WAIT_BITSET takes an absolute deadline, not an interval`.
 - Keep history clean and professional. No tool, assistant or session attribution in commit messages, trailers or authorship; check before pushing.
 - Merge lanes one at a time into an integration branch and build the merged tree on both architectures before `main` moves ([workflow](workflow.md#lanes-and-waves)).
-- Record investigations in `artifacts/notes/lane-<name>-<date>.md`; anything finished is deleted from [TODO.md](../../TODO.md), not marked done — `git log` is the record of what happened.
+- Record investigations in `artifacts/notes/lane-<name>-<date>.md`; work items live on the [project board](https://github.com/users/forain/projects/1) (see [workflow.md](workflow.md#work-items-and-the-board)): a finished item is moved to Done there, and `git log` is the record of what happened.
 - Use the latest major versions of any GitHub Actions a workflow references.
 
 ## Worktrees and shared state
