@@ -2165,13 +2165,14 @@ pub fn unregister(port: u32) {
 pub fn all() -> Vec<Arc<Serve>> { SERVES.read().iter().map(|e| e.1.clone()).collect() }
 /// True when `port` has a registered `Serve` (no Arc clone: read hot path).
 pub fn has(port: u32) -> bool { SERVES.read().iter().any(|e| e.0 == port) }
-/// Run `f` on the direct-capable `Serve` of `port` without an `Arc` clone (the registry read lock is held meanwhile).
+/// Run `f` on the direct-capable `Serve` of `port` (an `Arc` clone; the registry lock is not held during `f`).
 /// `with_direct` for the open and close of a mount that only allows those (`Serve::set_direct_open`).
 pub fn with_direct_open<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
-    let g = SERVES.read();
-    let sv = &g.iter().find(|e| e.0 == port)?.1;
+    // The Arc is cloned and the registry guard dropped before the call: a file system may sleep (XFS takes a sleeping mutex and
+    // waits for memory), which a spin::RwLock read guard forbids, and writers (register/unregister) must not spin behind it.
+    let sv = { let g = SERVES.read(); g.iter().find(|e| e.0 == port)?.1.clone() };
     if !sv.is_direct() && !sv.direct_open.load(Relaxed) { return None; }
-    Some(f(sv))
+    Some(f(&sv))
 }
 pub fn with_fastw<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
     let g = SERVES.read();
@@ -2180,10 +2181,9 @@ pub fn with_fastw<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
     Some(f(sv))
 }
 pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
-    let g = SERVES.read();
-    let sv = &g.iter().find(|e| e.0 == port)?.1;
+    let sv = { let g = SERVES.read(); g.iter().find(|e| e.0 == port)?.1.clone() };
     if !sv.is_direct() { return None; }
-    Some(f(sv))
+    Some(f(&sv))
 }
 /// Is `port` a served mount that takes the direct (message-free) calls?
 pub fn port_direct(port: u32) -> bool { SERVES.read().iter().find(|e| e.0 == port).map_or(false, |e| e.1.is_direct()) }
