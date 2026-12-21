@@ -33,19 +33,24 @@ SECTIONS {
         __rodata_start = .;
         *(.rodata*)
         /* No PHDRS here: a standalone SHT_NOTE section gets its own PT_LOAD
-         * in lld, so the build-id note and the (empty) ksymtab live inside
-         * .rodata. The symbols still delimit them. */
+         * in lld, so the build-id note lives inside .rodata. The symbols
+         * still delimit it. */
         . = ALIGN(8);
         __build_id_start = .;
         KEEP(*(.note.gnu.build-id))
         __build_id_end = .;
-        . = ALIGN(8);
+    }
+
+    /* SUBALIGN(8): the table is 16-byte entries; with -Z min-function-alignment=64 the input sections arrive 64-aligned and the linker
+     * would pad zero entries between them (ksymtab length != export count). Contiguous with .rodata, no program header of its own. */
+    . = ALIGN(8);
+    .ksymtab : AT(ADDR(.ksymtab) - KERNEL_VIRT) SUBALIGN(8) {
         __ksymtab_start = .;
         KEEP(*(.ksymtab))
         __ksymtab_end = .;
-        . = ALIGN(4096);
-        __rodata_end = .;
     }
+    . = ALIGN(4096);
+    __rodata_end = .;
 
 
     .data : AT(ADDR(.data) - KERNEL_VIRT) {
