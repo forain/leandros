@@ -31,6 +31,7 @@
 //!   class on other CPUs; every round must take exactly one page from the pool, with no wait (`raceat`: under a spin lock, no null)
 //! * `nofail pair SIZE`: two tasks call it at once; both are in a scope at the same time and each is served from its own pool
 //! * `nofail linger MS`: a scope held for MS milliseconds (the test kills the task meanwhile)
+//! * `nofail hiswap`: a pool of single pages gets blocks of order 3 back at the next refill (a quarter of it in chunks of 8 KiB or more)
 //! * `nofail low` / `nofail hilow`: `scope` / `scope_hi` refuse a pool below the level asked for (total / pages in chunks of order 1..=3), level unchanged
 //! * `nofail nohold 0|1`: scopes do not hold back a kill of their task group (the negative control of the exit_group probe)
 //! * `nofail 0|1`: scopes ignored / honoured (the negative control)
@@ -218,6 +219,14 @@ fn nofail_probe(tg: u32, what: Option<&[u8]>, size: Option<usize>, n: Option<usi
         let pool2 = Pool::new(2).ok_or(-12)?;
         let blocks = nofail::scope_hi(&pool2, 16, 8).is_ok() && pool2.level_hi() == 16;
         return bad(l0 != 16 || h0 != 0 || !refused || !entered || !blocks);
+    }
+    if what == b"hiswap" {
+        // A pool made of single pages: the next refill, with blocks back in the buddy, swaps single pages for blocks of order 3.
+        let pool = { arm_retry(tg, 3, huge); let p = Pool::new(2); ARMED.store(false, Relaxed); p.ok_or(-12)? };
+        let (l0, h0) = (pool.level(), pool.level_hi());
+        let r = pool.refill();
+        let swapped = nofail::scope_hi(&pool, 16, 4).is_ok();
+        return bad(l0 != 16 || h0 != 0 || r.is_err() || pool.level() != 16 || pool.level_hi() < 4 || !swapped);
     }
     if what == b"refill" || what == b"refillfrag" {
         let pool = Pool::new(2).ok_or(-12)?;

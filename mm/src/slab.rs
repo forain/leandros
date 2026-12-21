@@ -815,7 +815,7 @@ pub mod nofail {
             let mut frag = false;
             loop {
                 let need = self.want.saturating_sub(self.inner.lock().pages);
-                if need == 0 { return Ok(()); }
+                if need == 0 { self.upgrade(); return Ok(()); }
                 let o = if frag { 0 } else if need >= 8 { 3 } else { (usize::BITS - 1 - need.leading_zeros()) as usize };
                 let virt = match buddy::alloc(o) {
                     Some(p) => crate::phys_to_virt(p),
@@ -836,6 +836,31 @@ pub mod nofail {
                     None => return Err(NoMem),
                 };
                 if !self.push(virt, o, false) { buddy::free(crate::virt_to_phys(virt), o); return Ok(()); }
+            }
+        }
+        /// A pool made of single pages (refilled in fragmented memory) cannot serve a request of 8..=32 KiB. When the pages in
+        /// chunks of order 1..=3 are below a quarter of the pool and the buddy has a block of order 3 again, swap 8 single pages
+        /// of the pool for that block (the pool's size is unchanged). Best effort: no block, no swap.
+        #[cold]
+        fn upgrade(&self) {
+            while self.inner.lock().hi < self.want / 4 {
+                let Some(p) = buddy::alloc(3) else { return };
+                let virt = crate::phys_to_virt(p);
+                let mut singles = [0usize; 8];
+                {
+                    let mut g = self.inner.lock();
+                    let mut n = 0;
+                    while n < 8 && g.head[0] != 0 { let v = g.head[0]; g.head[0] = unsafe { next_of(v) }; singles[n] = v; n += 1; }
+                    if n < 8 {
+                        for &v in &singles[..n] { unsafe { set_next(v, g.head[0]); } g.head[0] = v; }
+                        drop(g);
+                        buddy::free(p, 3);
+                        return;
+                    }
+                    unsafe { set_next(virt, g.head[3]); }
+                    g.head[3] = virt; g.pages -= 8; g.pages += 8; g.hi += 8;
+                }
+                for v in singles { buddy::free(crate::virt_to_phys(v), 0); }
             }
         }
         /// A chunk of `order` (virtual address), split from the smallest free one that is big enough.
@@ -968,7 +993,8 @@ pub mod nofail {
     #[cold]
     pub fn scope_hi<'a>(p: &'a Pool, min_pages: usize, min_hi: usize) -> Result<Scope<'a>, PoolLow> {
         let h = hooks().expect("nofail scope before the scheduler is online");
-        assert!((h.can_wait)(), "nofail scope in a context that may not sleep");
+        // The caller checked `can_scope()` (one run-queue lookup per entry, not two).
+        debug_assert!((h.can_wait)(), "nofail scope in a context that may not sleep");
         let id = (h.task_id)();
         assert!(id != 0 && !SCOPE_ID.iter().any(|s| s.load(Ordering::Relaxed) == id), "nofail scopes do not nest");
         let (level, hi) = { let g = p.inner.lock(); (g.pages, g.hi) };

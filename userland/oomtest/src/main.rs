@@ -1236,6 +1236,7 @@ fn case_knofail() -> u32 {
     // scope() refuses a pool below the level asked for (the level stays), scope_hi() one with no chunk of order 1..=3.
     step("scope below the level", "nofail low", 0, Some(0), Some(0), 0);
     step("scope with single pages only", "nofail hilow", 0, Some(0), Some(0), 0);
+    step("single pages swapped for blocks", "nofail hiswap", 0, Some(0), Some(0), 0);
     // A wait for a block of order 3 in fragmented memory is counted once in FRAG_WAITS.
     {
         let a = get(&kmem(), "oom_nofail_fragwaits");
