@@ -63,6 +63,19 @@ def main():
     v = readv(p)
     p.wait(timeout=30)
     check("normal exit: tree removed", not os.path.exists(v))
+    # progress lines and the log tail on a timeout kill
+    code3 = (f"import sys,time,os;sys.path.insert(0,{HERE!r});import vartree\n"
+             f"v={repo!r}+'-fsmodvar-x86_64-'+str(os.getpid());os.makedirs(v)\n"
+             "open(v+'/kmodsuite-build.log','w').write(''.join('line %d\\n'%i for i in range(100)))\n"
+             f"vartree.guard(v,{repo!r},'x86_64',beat_s=1);print(v,flush=True);time.sleep(600)\n")
+    p = subprocess.Popen([sys.executable, "-c", code3], stdout=subprocess.PIPE, text=True)
+    v = readv(p)
+    time.sleep(2.5)
+    p.send_signal(signal.SIGTERM)
+    out = p.communicate(timeout=30)[0]
+    check("progress line streamed while building", out.count("variant build") >= 1 and "last line: line 99" in out)
+    check("SIGTERM prints the last 40 log lines", "line 99" in out and "line 60" in out and "line 59" not in out.split("last 40 lines")[-1])
+    check("SIGTERM with log: tree removed", not os.path.exists(v))
     subprocess.run(["rm", "-rf", tmp])
     print(("FAIL vartree: " + ", ".join(fails)) if fails else "PASS vartree")
     return 1 if fails else 0

@@ -1009,21 +1009,34 @@ pub fn invalidate_clean_range(key: u64, first: u64, last: u64) {
 
 // ── reclaim ───────────────────────────────────────────────────────────────────
 
+static DRY: AtomicUsize = AtomicUsize::new(0);
+const DRY_SKIP: usize = 1024;
+
 /// Before a fill of `n` pages: keep the cache under its cap and free memory
 /// above the low watermark, evicting as needed. False if the fill should be
 /// served uncached instead (`over_cap_ok`: a mapping's fault, which must be
 /// cached to share its frames, may exceed the cap and the hard floor).
 pub fn make_room(n: usize, over_cap_ok: bool) -> bool {
+    // A scan that freed nothing (every page dirty or pinned, e.g. tmpfs) lets the next DRY_SKIP pages
+    // through unscanned; the reserve gate in the allocator still applies. Fault/write callers only.
+    if over_cap_ok && DRY.load(Ordering::Relaxed) > 0 {
+        let d = DRY.load(Ordering::Relaxed);
+        DRY.store(d.saturating_sub(n), Ordering::Relaxed);
+        return true;
+    }
+    let mut scanned = false;
+    let mut freed = 0usize;
     let cap = cap_pages();
     let cached = CACHED.load(Ordering::Relaxed) + FILLING.load(Ordering::Relaxed);
     if cached + n > cap {
-        reclaim_pages(cached + n - cap + 64);
+        scanned = true; freed += reclaim_pages(cached + n - cap + 64);
     }
     let (low, high) = watermarks();
     let free = crate::buddy::free_pages();
     if free < low + n {
-        reclaim_pages((high + n).saturating_sub(free));
+        scanned = true; freed += reclaim_pages((high + n).saturating_sub(free));
     }
+    if over_cap_ok && scanned && freed == 0 { DRY.store(DRY_SKIP, Ordering::Relaxed); }
     // A fault must be cached (a shared mapping maps the cached frame
     // itself); only a failed frame allocation stops it.
     if over_cap_ok { return true; }

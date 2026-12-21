@@ -1,5 +1,5 @@
 //! sigtest — standalone regression coverage for LeandrOS signal handling
-//! (TODO.md Phase 2), including a direct regression test for the
+//! (former work-tracker Phase 2), including a direct regression test for the
 //! `SigAction` field-order bug found and fixed while building the Phase 8
 //! `timertest` suite: `sched::task::SigAction`'s `mask`/`restorer` fields
 //! were swapped relative to the real POSIX `struct sigaction` layout, so

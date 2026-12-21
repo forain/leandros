@@ -44,7 +44,7 @@
 //! Every static here is a zero image so the ~865 KB of cell buffers land in
 //! `.bss`. A single non-zero byte anywhere in the aggregate makes LLVM emit the
 //! whole thing as an explicit initialiser in `.data`, which is exactly the cost
-//! TODO.md item 15 recorded. Two fields would otherwise have non-zero defaults
+//! former work-tracker item 15 recorded. Two fields would otherwise have non-zero defaults
 //! and are encoded around it: foreground colour is stored XOR-inverted so the
 //! default white is zero (see [`FG_XOR`]), and the keyboard mode is stored
 //! biased by one so zero means "never set — `K_XLATE`".
@@ -994,7 +994,7 @@ static RESCUE: AtomicBool = AtomicBool::new(false);
 /// A `VT_PROCESS` client that never answers must not own the display forever.
 /// 5 s at the 100 Hz scheduler tick; long enough that no honest handshake trips
 /// it, short enough that a wedged compositor is recoverable by hand — which is
-/// the entire reason TODO.md item 14 was reopened.
+/// the entire reason former work-tracker item 14 was reopened.
 const HANDSHAKE_TIMEOUT_TICKS: u64 = 500;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -1627,7 +1627,7 @@ pub fn chord_key(code: u16, value: i32) -> bool {
 /// chord's key-down, which the caller must consume.
 ///
 /// WHY THIS EXISTS AND WHY IT IS NOT [`chord_key`]. `EVIOCGRAB` is enforced now
-/// (TODO.md item 20), and enforcing it is the one change in this tree whose
+/// (former work-tracker item 20), and enforcing it is the one change in this tree whose
 /// failure mode is a machine nobody can ask anything. The structural argument
 /// that Ctrl+Alt+Fn is safe — it runs ahead of all per-client routing, so no
 /// grab can swallow it — is an argument about the code as it stands today, and

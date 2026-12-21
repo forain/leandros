@@ -905,6 +905,15 @@ impl AddressSpace {
     /// so it must never be written through the direct map afterwards
     /// without the address-space lock.
     pub fn map_prefilled(&mut self, virt: usize, size: usize, flags: PageFlags, phys: usize) -> bool {
+        self.map_prefilled_prot(virt, size, flags, phys, PROT_READ | PROT_WRITE)
+    }
+
+    /// [`map_prefilled`](Self::map_prefilled) recording POSIX protection
+    /// `prot` at creation. A `prot` without any access right installs no
+    /// PTE at all (the frames stay owned by the VMA; a later mprotect maps
+    /// them), so no accessible entry ever exists for a PROT_NONE mapping.
+    pub fn map_prefilled_prot(&mut self, virt: usize, size: usize, flags: PageFlags, phys: usize, prot: u32) -> bool {
+        let install = prot & PROT_ACCESS != 0;
         if size == 0 { return note_fail(FAIL_ZERO_SIZE); }
 
         let slot = match self.alloc_vma_slot() {
@@ -928,6 +937,7 @@ impl AddressSpace {
         // node allocation), unmap the pages already installed and report
         // failure; the caller still owns (and frees) the block.
         for i in 0..pages {
+            if !install { break; }
             let ok = unsafe {
                 map_page(
                     self.page_table_root,
@@ -953,7 +963,7 @@ impl AddressSpace {
             lazy: false,
             lazy_pages: crate::pagevec::PageVec::new(),
             lazy_count: 0,
-            prot:      PROT_READ | PROT_WRITE,
+            prot,
             map_flags: MAP_ANONYMOUS | MAP_PRIVATE,
             file_cap:  0,
             file_off:  0,
@@ -2911,8 +2921,10 @@ impl AddressSpace {
         if r.file_cap == usize::MAX {
             for i in 0..old_pages { unsafe { unmap_page(pt, addr + i * PAGE_SIZE); } }
             tlb_flush_range(pt, addr, old_pages);
-            for i in 0..old_pages {
-                unsafe { map_page(pt, dest + i * PAGE_SIZE, r.phys + i * PAGE_SIZE, r.flags); }
+            if r.prot & PROT_ACCESS != 0 {
+                for i in 0..old_pages {
+                    unsafe { map_page(pt, dest + i * PAGE_SIZE, r.phys + i * PAGE_SIZE, r.flags); }
+                }
             }
             r.start = dest;
             r.end = new_end;
@@ -2922,12 +2934,13 @@ impl AddressSpace {
 
         if !r.try_make_lazy() { self.regions[idx] = Some(r); return -12; }
         let access = r.prot & PROT_ACCESS != 0;
+        // Every present page loses its old PTE whatever the protection says:
+        // a mapping without access rights may still have had PTEs installed
+        // (and the frames are freed once the new range goes away).
         let mut had_pte = false;
-        if access {
-            for (i, _) in r.lazy_pages.present() {
-                unsafe { unmap_page(pt, addr + i * PAGE_SIZE); }
-                had_pte = true;
-            }
+        for (i, _) in r.lazy_pages.present() {
+            unsafe { unmap_page(pt, addr + i * PAGE_SIZE); }
+            had_pte = true;
         }
         let mut tables: Vec<usize> = Vec::new();
         if !dontunmap {
@@ -3333,6 +3346,8 @@ impl AddressSpace {
                 _ => continue,
             };
 
+            // Device mappings keep their cache attributes across mprotect.
+            let new_flags = new_flags | (region.flags & (PageFlags::NOCACHE | PageFlags::WRITECOMBINE));
             region.prot  = prot;
             region.flags = new_flags;
             let no_access = prot & PROT_ACCESS == 0;

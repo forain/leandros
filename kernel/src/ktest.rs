@@ -3139,7 +3139,7 @@ fn kmodkapi_k2b(t: &mut T) {
     // page references: the checks below compare buddy::free_pages(), a global counter that every CPU moves. On aarch64
     // SMP the ktest thread runs while init and the servers still start (a 32-page allocation landed between two
     // reads), so wait until the counter has stood still for 3 samples 10 ms apart (bounded: 1.2 s, under the 2 s tick watchdog) before measuring.
-    // Busy-wait, not msleep: a sleeping ktest thread sometimes never came back on x86 KVM (see TODO.md).
+    // Busy-wait, not msleep: a sleeping ktest thread sometimes never came back on x86 KVM.
     {
         let (mut last, mut calm) = (mm::buddy::free_pages(), 0);
         for _ in 0..120 {

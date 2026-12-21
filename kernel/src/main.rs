@@ -1816,12 +1816,9 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     if cmdline_knob("sched.fsctx").map_or(false, |v| v == "0") { sched::fsctx::set_enabled(false); }
     if let Some(c) = cmdline_knob("mm.pagein_eio") { sched::set_pagein_eio(c); }
     sched::gdwake::set_log(cmdline_knob("sched.wakelog").map_or(false, |v| v != "0"));
-    if let Some(ms) = cmdline_knob("panic.test").and_then(|v| v.parse::<usize>().ok()) {
-        let _ = sched::spawn_with_arg(panic_test_thread, ms);
-    }
-    if cmdline_knob("sched.keyselftest").map_or(false, |v| v != "0") { sched::gdwake::key_selftest_start(); }
     #[cfg(target_arch = "x86_64")]
     if let Some(v) = cmdline_knob("tlb.ipicast") { arch_x86_64::paging::IPICAST_OFF.store(v == "0", core::sync::atomic::Ordering::Relaxed); }
+    if let Some(v) = cmdline_knob("tasktab.failgrow") { mm::tasktab::INJECT_FAIL.store(v.parse().unwrap_or(0), Ordering::Relaxed); }
     if let Some(v) = cmdline_knob("tlb.off") { mm::paging::TLB_OFF.store(v.parse().unwrap_or(0), Ordering::Relaxed); }
     sched::prof::set_enabled(cmdline_knob("sched.prof").map_or(false, |v| v != "0"));
     sched::gdwake::set_enabled(cmdline_knob("sched.wakestat").map_or(false, |v| v != "0"));
@@ -1933,6 +1930,11 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     // readable RTC, CLOCK_REALTIME counts from the boot instant.
     time_init();
     kfacil_init(hhdm_offset);
+    // Spawns need the task table that kfacil_init maps.
+    if let Some(ms) = cmdline_knob("panic.test").and_then(|v| v.parse::<usize>().ok()) {
+        let _ = sched::spawn_with_arg(panic_test_thread, ms);
+    }
+    if cmdline_knob("sched.keyselftest").map_or(false, |v| v != "0") { sched::gdwake::key_selftest_start(); }
     #[cfg(all(target_arch = "aarch64", not(any(feature = "rpi5", feature = "raspi4b"))))]
     a64_its_init();
     early_mark(13);
@@ -2338,10 +2340,12 @@ pub(crate) fn console_attach_fb(phys: u64, virt: usize, width: u32, height: u32,
 /// ACPI MCFG ECAM window for full PCI config space (x86_64).
 fn kfacil_init(hhdm_offset: u64) {
     if !mm::kva::init() {
-        serial_print_str("[KVA] could not create the ioremap/vmap window\n");
+        panic!("[KVA] could not create the ioremap/vmap window (task table needs it)");
     } else {
         mm::kstack::init();
         mm::kstack::set_extra_render(kstack_extra_render);
+        if !sched::tasktab_init() { panic!("[KERN] tasktab: cannot map the task-table window"); }
+        serial_print_str(&alloc::format!("[KERN] tasktab: cap {}/{}\n", mm::tasktab::cap(), sched::runqueue::MAX_TASKS));
     }
     early_stack_guard_install();
     #[cfg(target_arch = "x86_64")]

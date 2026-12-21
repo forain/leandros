@@ -109,9 +109,10 @@ impl PageStore for KStore {
         else { let t = sched::monotonic_ns() + 50_000; while sched::monotonic_ns() < t { core::hint::spin_loop(); } }
     }
     fn now_ns(&self) -> u64 { sched::monotonic_ns().max(1) }
-    fn mem_short(&self) -> bool { mm::buddy::below_reserve(64) }
+    fn fatal(&self) -> bool { sched::signal::fatal_signal_pending() }
     fn oom_stall(&self) -> bool {
-        if sched::signal::fatal_signal_pending() { return false; }
+        // The OOM policy switches tasks: never under a spin lock or with interrupts off.
+        if !sched::irqctx::can_sleep() || sched::signal::fatal_signal_pending() { return false; }
         sched::oom::on_fault_oom()
     }
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
@@ -124,6 +125,24 @@ impl PageStore for KStore {
     fn flush(&self, ptr: *mut u8, len: usize) { pc::clean_dcache(ptr as usize, len) }
     fn critical(&self, enter: bool) {
         if enter { sched::ksync::must_finish_begin() } else { sched::ksync::must_finish_end() }
+    }
+}
+
+/// The wait of a tmpfs write that found no memory (memfs and the VFS pool behind /tmp, /dev/shm and memfds). Call
+/// [`again`](OomWait::again) with NO lock held after each ENOMEM: true = the OOM policy acted or memory is back, retry.
+/// False: ~5 s are over, this task is being killed, nothing can be killed, or the failure is not a shortage of frames
+/// (memory is free and the write still fails: a page index the heap cannot hold).
+pub struct OomWait { end: u64, unshort: u32 }
+impl OomWait {
+    pub const fn new() -> Self { OomWait { end: 0, unshort: 0 } }
+    pub fn again(&mut self) -> bool {
+        let now = KSTORE.now_ns();
+        if self.end == 0 { self.end = now + 5_000_000_000; }
+        // Memory may come back between the refusal and this test, so a few such rounds are retried.
+        if mm::buddy::below_reserve(64) { self.unshort = 0; } else { self.unshort += 1; }
+        if self.unshort > 16 || now > self.end || !KSTORE.oom_stall() { return false; }
+        KSTORE.wait();
+        true
     }
 }
 

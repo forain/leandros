@@ -59,7 +59,7 @@ unsafe fn raw_symlink(target: *const u8, linkpath: *const u8) -> i32 {
     if r < 0 { set_errno(-r as i32); -1 } else { 0 }
 }
 
-// ── xattr(2) family + POSIX ACLs (TODO.md item: extended attributes) ───────
+// ── xattr(2) family + POSIX ACLs (former work-tracker item: extended attributes) ───────
 //
 // setxattr/getxattr/listxattr/removexattr and their l*/f* variants are not
 // (yet) wrapped by leandros-libc, so — following the raw_chroot/raw_symlink
