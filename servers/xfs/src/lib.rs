@@ -44,6 +44,7 @@ const BLOCK: usize = 4096;
 const ENOENT: i32 = -2;
 const EIO: i32 = -5;
 const ENXIO: i32 = -6;
+const EAGAIN: i32 = -11;
 const EBADF: i32 = -9;
 const ENOMEM: i32 = -12;
 const EACCES: i32 = -13;

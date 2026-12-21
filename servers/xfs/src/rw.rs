@@ -111,11 +111,27 @@ impl Rw {
     /// leave the scope, then the mutex. A pool that is too low sends the entry back to the refill with the mutex released.
     /// `strict`: a refill that cannot make the pool good gives ENOMEM, and nothing is dirty yet. Not strict (the paths that make
     /// memory clean: log force, unmount): they run with whatever the pool holds.
-    /// A task that is inside a scope already (a stacked mount) keeps its scope and its pool; one that may not sleep gets no scope.
+    /// A task that is inside a scope already (a file system stacked on a file of this or another one) keeps its scope and the
+    /// pool of the OUTER mount: the inner mount's pool and its minimum level are not used or checked for that hold.
+    /// A task that may not sleep gets no scope: `strict` callers get EAGAIN (nothing is dirty), the others run unguarded.
     pub(crate) fn locked<R>(&self, strict: bool, f: impl FnOnce(&mut Option<XLog<KDev>>) -> R) -> core::result::Result<R, i32> {
-        // A caller that may not sleep (fsync reaches the file system from one today) cannot refill or wait: it takes the mutex as before
-        // and its allocations are not covered (reported as an open item of lane xfsnofail).
-        if kenv::in_noscope() || !kenv::can_noscope() {
+        self.locked_mode(strict, strict, f)
+    }
+
+    /// `locked`, with `refuse` set separately: a caller that may not sleep gets EAGAIN instead of an unguarded hold.
+    fn locked_mode<R>(&self, strict: bool, refuse: bool, f: impl FnOnce(&mut Option<XLog<KDev>>) -> R) -> core::result::Result<R, i32> {
+        if kenv::in_noscope() {
+            let mut g = self.tx.lock();
+            return Ok(f(&mut g));
+        }
+        if !kenv::can_noscope() {
+            static LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                kenv::log("[XFS] transaction mutex taken by a task that may not sleep (");
+                kenv::log(kenv::nosleep_reason());
+                kenv::log("): no nofail scope for it\n");
+            }
+            if refuse && kenv::has_nofail() { return Err(EAGAIN); }
             let mut g = self.tx.lock();
             return Ok(f(&mut g));
         }
@@ -171,7 +187,7 @@ impl Rw {
 /// lifts the fence. Idempotent.
 pub(crate) fn end(rw: &Rw) {
     // Taken out under the scope, and the end runs inside it too: it writes the log and allocates like any transaction.
-    let _ = rw.locked(false, |g| end_locked(rw, g.take()));
+    let _ = rw.locked_mode(false, true, |g| end_locked(rw, g.take()));
 }
 
 fn end_locked(rw: &Rw, taken: Option<XLog<KDev>>) {
