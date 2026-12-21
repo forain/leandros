@@ -3,7 +3,7 @@
 pkg dbus-dev 1.16.6-r0 main Q1DRwZNZVGu9rqaT33INaq06KTRKI= a1eb2802e29520dc9b710afb2a85e3d3d57dccef76fa0d0024c75749df0c7d6a -
 pkg libdisplay-info-dev 0.3.0-r1 main Q1AW4kDdm5uH1kpP7UNzvj3CVIUVI= 1575c52a596dc21c29f7a56a4f8c687e94ab722bedcee5f54c41c4a0e28412b5 -
 pkg libevdev-dev 1.13.6-r0 community Q16nKfL1iAO8RS8filkFGZzB9BPyw= 11cba5a5b2c1987b9dcda2723f8a6f80360ac8323b5d824fcc5f19b21f4ea41a -
-pkg libinput-dev 1.33.0-r0 community Q1ZoU8KpA8QDATbA3Kl4VN2BPolYg= 3a8cc23eae0f1cbc92a392bb5a662f52452f0d4bb75c0f057736f74d231036c9 -
+pkg libinput-dev 1.33.1-r0 community Q1VpYk9uKcLI9R1GJoJoMcuScoBcQ= 1cfa0a48f51893472dd19459019c325766852e34eee7025bf1c576f9405143bf -
 pkg libxkbcommon-dev 1.13.2-r1 main Q1YomKfxvIHeHZA/mGzfWIVbIfC2M= 47c882c115607a761fd5a32b7daad6460f3c880e613246438b28516fdb07563a -
 pkg mesa-leandros-dev 26.3.2-r0 leandros Q1j1FfTwjfrLPcSz5qIN1wnuOcYCM= 15ccab84b57761c4dff4731ef918d41b5c14493c74d057116d01a3d07c01e529 -
 pkg mtdev-dev 1.1.7-r0 community Q1bWQpop1X59b9SzoF50rA5F2JmNg= b7a1138d9e0c9b3a66593c11c93cd3552519f857f9c31b8c9771a9b28b2a7e64 -
