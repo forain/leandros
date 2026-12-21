@@ -108,6 +108,8 @@ static PROG_NS: AtomicU64 = AtomicU64::new(0);
 const SETTLE_NS: u64 = 250_000_000;
 /// A victim that is itself the task waiting for memory cannot exit before it gets some: look for another one soon.
 const SELF_GRACE_NS: u64 = 500_000_000;
+/// The self-held case was logged (once per boot).
+static SELF_HELD_LOGGED: AtomicBool = AtomicBool::new(false);
 /// One task at a time judges victims; the others wait for its verdict instead of each killing one more.
 static PICKING: AtomicBool = AtomicBool::new(false);
 
@@ -118,6 +120,15 @@ fn victim_pending(me: Pid) -> bool {
     let now = unsafe { crate::arch_monotonic_ns() };
     let age = now.saturating_sub(PENDING_NS.load(Ordering::Relaxed));
     let gone = crate::proc_mem_of(p as Pid).is_none();
+    if !gone && p as Pid == me && age >= SELF_GRACE_NS && mm::slab::nofail::in_scope() {
+        // The victim is the task that waits for memory inside a nofail scope: its kill is held until the scope ends, which needs
+        // memory. Judging the next candidate here would kill process after process (each kill held back, or none) up to a panic;
+        // this task stops calling the OOM policy and waits (other tasks' steps still judge on their own).
+        if !SELF_HELD_LOGGED.swap(true, Ordering::Relaxed) {
+            put(b"oom: the victim is the task waiting for nofail memory inside a scope; its kill is held, waiting for memory instead of killing more\n");
+        }
+        return true;
+    }
     if !gone && age < if p as Pid == me { SELF_GRACE_NS } else { GRACE_NS } { return true; }
     if gone && age < 2 * GRACE_NS {
         // "No address space" is the start of the teardown, not its end: judging the next process here killed
