@@ -941,6 +941,8 @@ SUITES = {
     "pidwrap": ["/bin/pidwraptest"],
     # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
     "oomtest": ["/bin/oomtest"],
+    "oomfloor": ["/bin/oomtest tmpfs_floor_a", "/bin/oomtest tmpfs_floor_b", "/bin/oomtest tmpfs_wait", "/bin/oomtest tmpfs_pwrite"],  # lane bufwait: fast
+    "wrbench": ["/bin/oomtest wrbench"],  # lane bufwait perf gate: buffered write MB/s (tmpfs, f2fs), no pressure
     "oomkheap": ["/bin/oomtest kheap_pressure"],  # lane kallocpol: kernel-heap OOM with a hog holding the rest (1G guest, like oomtest)
     "oomkslow": ["/bin/oomtest kslow"],  # lane kallocpol: the allocator slow path fires (waits, kills the hog, succeeds) and stays out of atomic contexts (kmem.failinj=1, set below)
     "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing, run under quiet.sh hold
@@ -2096,7 +2098,7 @@ def main(argv, _claimed=False):
         os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
     if "taskmax" in suites:
         os.environ.setdefault("LEANDROS_QEMU_MEM", "16G")  # 5000 threads + 3000 processes at once (a forked process costs ~2.5 MiB here; 8G ran out)
-    if {"oomtest", "oomkheap", "oomkslow"} & set(suites):
+    if {"oomtest", "oomfloor", "oomkheap", "oomkslow"} & set(suites):
         os.environ.setdefault("LEANDROS_QEMU_MEM", "1G")  # small on purpose: the test exhausts it
     if "nitrox86" in suites or "nitrolevel" in suites:
         os.environ["LEANDROS_NITRO"] = "1"  # x86_64: no PIT/HPET/i8042/display device
