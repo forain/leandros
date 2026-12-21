@@ -932,6 +932,10 @@ pub mod nofail {
         match hooks() { Some(h) => pool_of(h).is_some() && (h.can_wait)(), None => false }
     }
 
+    /// May the running task enter a scope (it may sleep)? `scope` panics otherwise.
+    #[cold]
+    pub fn can_scope() -> bool { match hooks() { Some(h) => (h.can_wait)(), None => false } }
+
     /// Is the running task inside a scope now? (A file system stacked on a file of another one enters a second time.)
     #[cold]
     pub fn in_scope() -> bool {

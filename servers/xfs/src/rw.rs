@@ -111,9 +111,11 @@ impl Rw {
     /// leave the scope, then the mutex. A pool that is too low sends the entry back to the refill with the mutex released.
     /// `strict`: a refill that cannot make the pool good gives ENOMEM, and nothing is dirty yet. Not strict (the paths that make
     /// memory clean: log force, unmount): they run with whatever the pool holds.
-    /// A task that is inside a scope already (a stacked mount) keeps its scope and its pool.
+    /// A task that is inside a scope already (a stacked mount) keeps its scope and its pool; one that may not sleep gets no scope.
     pub(crate) fn locked<R>(&self, strict: bool, f: impl FnOnce(&mut Option<XLog<KDev>>) -> R) -> core::result::Result<R, i32> {
-        if kenv::in_noscope() {
+        // A caller that may not sleep (fsync reaches the file system from one today) cannot refill or wait: it takes the mutex as before
+        // and its allocations are not covered (reported as an open item of lane xfsnofail).
+        if kenv::in_noscope() || !kenv::can_noscope() {
             let mut g = self.tx.lock();
             return Ok(f(&mut g));
         }

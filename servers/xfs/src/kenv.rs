@@ -66,6 +66,9 @@ mod imp {
     /// Is the task inside a scope already (a file system stacked on a file of another one)?
     #[inline]
     pub fn in_noscope() -> bool { mm::slab::nofail::in_scope() }
+    /// May the task enter a scope (is it allowed to sleep)?
+    #[inline]
+    pub fn can_noscope() -> bool { mm::slab::nofail::can_scope() }
 
     /// Free physical memory in bytes (sizes the log-replay budget).
     #[inline]
@@ -125,6 +128,7 @@ mod imp {
     pub fn noscope<'a>(_p: &'a NoPool, _min: usize, _min_hi: usize) -> Option<NoScope<'a>> { None }
     pub fn noscope_taken(_s: &NoScope<'_>) -> usize { 0 }
     pub fn in_noscope() -> bool { false }
+    pub fn can_noscope() -> bool { false }
 
     /// Free physical memory in bytes (sizes the log-replay budget).
     #[inline]
