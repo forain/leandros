@@ -1,0 +1,45 @@
+# Inputs of mkfs-f2fs-populated.py that may be absent under LEANDROS_IMAGE_STRICT=1.
+# <*|x86_64|aarch64> <path pattern> -- <reason>
+# $ART = the artifacts tree, $TREE = this checkout, $SIB = the directory beside it; * also matches "/".
+# Only inputs that NO machine has belong here. One that is merely missing on this machine must be provided.
+
+# Session binaries that no port builds per tree: the packer checks the shared m6-session-bins/out next. The ones a port
+# does build (cosmic-files, cosmic-store, the panel applets, leandros-installer, ...) are NOT here on purpose: their
+# copy in the shared directory is an old version.
+* $TREE/target/m6-out/cosmic-applet-minimize-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-applet-tiling-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-applibrary-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-bg-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-comp-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-files-applet-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-greeter-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-idle-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-launcher-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-notifications-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-osd-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-panel-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-panel-button-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-randr-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-session-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-settings-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-term-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/cosmic-workspaces-* -- baseline binary from m6-session-bins/out
+* $TREE/target/m6-out/pop-launcher-* -- baseline binary from m6-session-bins/out
+
+# generated when absent
+* */cosmic-panel/data/default_schema/com.system76.CosmicPanel.*/v1/padding_overlap -- the packer writes the default
+* */cosmic-panel/data/default_schema/com.system76.CosmicPanel.*/v1/keep_style_on_maximize -- the packer writes the default
+* */cosmic-settings/resources/default_schema/com.system76.CosmicTheme.*/v2/list_button -- derived from v1 by the packer
+
+# not part of the configuration
+* $TREE/target/kmod/*/lib/modules -- no =m driver configured; scripts/kmod/bidcheck.py fails the build when a kernel lacks its modules
+* $TREE/target/final-*/kernel-direct-kvm -- only built with KVM=y as a second kernel
+
+# programs and data that were never staged anywhere
+* $ART/s1-musl-spike/target/*/release/tokioidle -- spike program, no build kept
+* $ART/nvk-tests/stage-*/usr/bin/nv* -- built on demand for the NVIDIA machine (ports/nvk-tests)
+aarch64 $ART/venus-lane/stage-aarch64/usr/bin/vkswap -- only built for x86_64
+aarch64 $ART/i915gltest/stage-aarch64/i915gltest -- Intel GPU test, x86_64 only
+* $SIB/brush-nofix-src/target/*/release/brush -- A/B shell of an old investigation
+* */cosmic-applets/cosmic-applet-a11y/data/icons -- upstream ships no icons for this applet
+* $ART/m6-session-bins/src/cosmic-initial-setup/res/icons/hicolor -- source not checked out; the program is not shipped

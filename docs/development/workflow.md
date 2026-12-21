@@ -28,7 +28,7 @@ Parallel work is organised into **lanes**. A lane is one question or one fix, wi
 - a declared set of files it owns, with overlaps with other lanes named up front — two lanes once fixed the same page-table leak independently because the overlap was not named;
 - a **lane note**, `artifacts/notes/lane-<name>-<date>.md`, recording the outcome (FIXED, PARTIAL or **REFUTED** — a refuted premise is a valid and common result), the commits, the evidence per architecture and accelerator with numbers, and what is left open.
 
-A **wave** is a set of lanes started from the same `main` and merged together. Lanes are merged one at a time into an integration branch, which is then rebuilt and verified on both architectures before `main` moves: each lane compiling alone does not mean they compile together (one wave caught two cross-lane compile breaks this way — a new enum variant against another lane's exhaustive `match`). Integration verification runs the regression suites on fresh images, a graphical session on every GPU path, and the scenario checks (VT switching, power-off and restart, privilege tests), and records a GO/NO-GO per architecture. Each wave ends with a reconciliation of [TODO.md](../../TODO.md) and a wave note (`artifacts/notes/wave-<date>.md`).
+A **wave** is a set of lanes started from the same `main` and merged together. Lanes are merged one at a time into an integration branch, which is then rebuilt and verified on both architectures before `main` moves: each lane compiling alone does not mean they compile together (one wave caught two cross-lane compile breaks this way — a new enum variant against another lane's exhaustive `match`). Integration verification runs the regression suites on fresh images, a graphical session on every GPU path, and the scenario checks (VT switching, power-off and restart, privilege tests), and records a GO/NO-GO per architecture. Each wave ends with a reconciliation of the [project board](https://github.com/users/forain/projects/1) and a wave note (`artifacts/notes/wave-<date>.md`).
 
 On a shared machine, only stop QEMU processes you started (by PID). Note that `pkill -f qemu-system-aarch64` run over ssh matches, and kills, the ssh command itself; use a pattern such as `qemu-system-aarch6[4]`.
 
@@ -53,13 +53,41 @@ Since the move off the Mac (2026-11-22) the Linux desktop is the development mac
 - *Small lanes, short reports, fresh agents.* A lane has a tool-call budget (150 since 2026-11-27, 60 before), keeps tool output tiny, and when it runs out writes a hand-off file (done, in progress, next steps, the exact lines to change) instead of continuing in a bloated context.
 - *Lanes test one architecture; both run once per merge batch on `main`.* A lane tests x86-64 (since 2026-11-20; it was AArch64 while the work was done on the Mac). An x86-64 or hardware claim is made on the machine that can make it ([the accelerator is not the arch](methodology.md#the-accelerator-is-not-the-architecture)).
 - *Lanes do not run the full x86-64 regress, and few farm runs at once.* The merge queue runs the full regress on both architectures, so a lane runs only the suites for the code it touched (`runtests.py --suite <name>` or a single command), and at most four lanes have farm test runs going at once (a rule of 2026-11-27, to keep the farm's load low enough for the timing-sensitive suites).
-- *Check the diff before queueing a lane.* Look at `git diff --stat` against the base and at `TODO.md` for duplicated entries: one lane's merge once reverted the move to Alpine edge, and two TODO merges left duplicate entries that had to be cleaned out.
+- *Check the diff before queueing a lane.* Look at `git diff --stat` against the base and at the project board for an existing item on the same topic: one lane's merge once reverted the move to Alpine edge, and a file-based tracker once collected duplicate entries that had to be cleaned out.
 - *Checking out in a primary checkout is forbidden.* A lane gets its own worktree slot; with no free slot it stops instead of using the main checkout.
 - *A lane worktree is about 4 GiB* (images are dense), and a full disk failed lanes twice. The ports' target cache grew to 236 GB once; check it first when the disk fills. The COSMIC cargo cache is pruned by deleting unit directories older than a few hours under `release/build/<crate>/`.
 - *Shared build outputs.* `build-all.sh` in a worktree (not the main checkout) uses a private, APFS-cloned `../leandros-artifacts/m5-session-ship-<worktree>` tree (sysbus/busd/fonts; override with `LEANDROS_M5_SHIP`); delete it with the worktree. The 19 GB m6 cargo targets stay shared: `m6-session-bins/build-rust.sh` takes a per-target-dir lock (`.buildlock-*`, stale-pid aware), and `LEANDROS_M6_TARGET=<dir>` opts into a private target.
 - *Never `git stash`* (the stash is shared by every worktree; a pop once applied another lane's work in progress) and never switch the branch of the main checkout: commit work in progress on the lane branch and merge `main` into it.
 - *Pushes are deliberate.* Before any push, scan the commit messages of the new range for tool-attribution trailers; one once reached the remote and had to be force-fixed.
 - Every tool call in a lane carries the lane name as a prefix in its description, so a log of many concurrent lanes can be read.
+
+## Work items and the board
+
+Open work lives on the GitHub project board <https://github.com/users/forain/projects/1>, not in a file of the repository (the former `the project board` was retired in favour of it). One board item is one bug, gap or feature; it is a draft item with a stable key (the hidden marker `<!-- key: slug -->` at the end of its body), a title, a body with the still-open facts (files, numbers, shas, design doc), and three single-select fields.
+
+**Status** (the kanban columns):
+
+- *Todo*: open, nobody is working on it. Includes watch items that are waiting for a repeat.
+- *In Progress*: a lane is working on it right now; the body names the lane.
+- *Done*: fixed and merged, or closed with a reason. Done items stay on the board as the record; `git log` and `artifacts/notes/lane-<name>-<date>.md` hold the evidence.
+
+**Severity** (priority tier, most severe first):
+
+- *Critical*: data loss, corruption, security.
+- *High*: crashes, hangs, panics, boot failures, wrong results.
+- *Medium*: intermittent test failures and functional gaps in supported features (f2fs, xfs, tmpfs, proc, sysfs, devtmpfs, FUSE, overlay first).
+- *Perf*: gaps against Linux, largest gap first.
+- *Features*: missing features; user goals first (filesystem completion, performance parity, farm host on bare metal, filesystems as kernel modules).
+- *Tooling*: tooling, docs and developer experience.
+
+**Area** is the subsystem (f2fs, xfs, fs, mm, kernel, net, drm, pi, laptop, aarch64, x86, kvm, apk, tests, tooling, docs, ...).
+
+Rules:
+
+- Put a new item on the board at the right severity; one item per bug or feature, and search the board first so there is no duplicate. When a lane starts an item, move it to In Progress; when it merges, move it to Done and trim the body to what is still open (open remainders become their own Todo item).
+- Keep bodies factual and public-safe: the board and repository can be public, so no secrets, credentials, serials, addresses or network names, and security items state the facts without an exploit recipe.
+- Things that are by design, upstream-blocked, out of scope or deferred by the user are not work items; they go to [known-limits.md](known-limits.md).
+- The tool is `orch/kanban/board.py` in the orchestration directory (`sync items.json`, `add`, `move KEY STATUS`, `edit KEY`, `list [--status]`, `show KEY`, `--dry-run`); it needs a `gh` token with the `project` scope.
 
 ## The QEMU driver
 

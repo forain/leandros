@@ -169,7 +169,7 @@ KWbPage.pgoff 8
 KWbPage.phys 16
 KWbPage.seq 24
 KWbPage.mapped 28
-KStoreOps size 272
+KStoreOps size 288
 KStoreOps.size 0
 KStoreOps._pad 4
 KStoreOps.read_cache_enabled 8
@@ -205,14 +205,17 @@ KStoreOps.wait 240
 KStoreOps.copy_raw 248
 KStoreOps.flush 256
 KStoreOps.critical 264
-KChrOps size 48
+KStoreOps.oom_stall 272
+KStoreOps.fatal 280
+KChrOps size 56
 KChrOps.size 0
-KChrOps._pad 4
+KChrOps.flags 4
 KChrOps.open 8
 KChrOps.read 16
 KChrOps.write 24
 KChrOps.poll 32
 KChrOps.close 40
+KChrOps.ioctl 48
 KChrFd size 16
 KChrFd.open_id 0
 KChrFd._pad 4
@@ -229,7 +232,7 @@ KLayer.read 48
 KLayer.notify 56
 KLayer.release 64
 KLayer.real 72
-KOvlStage size 184
+KOvlStage size 192
 KOvlStage.size 0
 KOvlStage.nlayers 4
 KOvlStage.has_upper 8

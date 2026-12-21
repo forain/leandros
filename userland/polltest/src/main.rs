@@ -1,4 +1,4 @@
-//! polltest — regression coverage for TODO.md Phase 9 (poll/select/epoll):
+//! polltest — regression coverage for former work-tracker Phase 9 (poll/select/epoll):
 //! real per-fd readiness (not the "always ready" stub this phase replaced),
 //! real epoll_wait blocking-until-ready-or-timeout, and the `epoll_event`
 //! ABI mismatch between the kernel and musl's userspace poll()/select()

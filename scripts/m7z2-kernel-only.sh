@@ -20,7 +20,7 @@ STD="target/build-$ARCH-standard"
 echo "=== [m7z2] building standard kernel for $ARCH ==="
 # -Zemit-stack-sizes + check-stack-frames.py: same gate build-all.sh applies.
 # This script is the one used to iterate on kernel changes, so it is the one
-# that has to catch an oversized frame — see TODO.md item 15.
+# that has to catch an oversized frame (former work-tracker item 15).
 RUSTFLAGS="-C link-arg=-T$LINKER -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -Z emit-stack-sizes" \
 cargo build -p kernel --target "$SPEC" --target-dir "$STD" --release \
     -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
@@ -33,11 +33,7 @@ python3 "$ROOT_DIR/scripts/check-stack-frames.py" "target/final-$ARCH/kernel" --
 echo "=== [m7z2] recreating boot image leandros-limine-$ARCH.img ==="
 IMG="leandros-limine-$ARCH.img"
 dd if=/dev/zero of="$IMG" bs=1M count=512 2>/dev/null
-if command -v sgdisk &> /dev/null; then
-    sgdisk -n 1:2048:0 -t 1:ef00 "$IMG" >/dev/null 2>&1
-else
-    printf "g\nn\n1\n2048\n\nt\n1\nw\n" | fdisk "$IMG" >/dev/null 2>&1 || true
-fi
+python3 "$ROOT_DIR/scripts/sparseimg.py" gpt "$IMG"
 TFAT="temp_fat_$ARCH.img"; rm -f "$TFAT"
 mkfs.fat -C "$TFAT" 491520 -F 32 -n LEANDROS >/dev/null 2>&1
 mmd -i "$TFAT" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
