@@ -412,7 +412,12 @@ pub fn is_orphan(key: u64) -> bool {
 /// Keys of orphaned files (background sweep).
 pub fn orphans(out: &mut Vec<u64>) {
     let c = cache_lock();
-    for (k, fe) in c.files.iter() { if fe.orphan { out.push(*k); } }
+    for (k, fe) in c.files.iter() {
+        if !fe.orphan { continue; }
+        // fallible growth: a failed reservation ends the sweep early (the next pass resumes)
+        if out.len() == out.capacity() && out.try_reserve(64).is_err() { break; }
+        out.push(*k);
+    }
 }
 
 /// [`drop_file`] for every cached file whose key lies in `lo..=hi` (a whole mount's key range).
@@ -1059,8 +1064,17 @@ pub fn reclaim_pages(want: usize) -> usize {
     // Scan budget: every entry twice (a referenced page gets one pass to
     // lose its bit, the next to go).
     let mut budget = 2 * (CACHED.load(Ordering::Relaxed) + FILLING.load(Ordering::Relaxed)) + BATCH;
-    let mut victims: Vec<(u64, u64)> = Vec::with_capacity(BATCH);
-    let mut frames: Vec<usize> = Vec::with_capacity(BATCH);
+    // The scan buffers come from a heap that may be fragmented or empty (this runs because memory is short): a
+    // smaller batch is taken when the full one cannot be had, and nothing is reclaimed when not even that fits.
+    let mut batch = BATCH;
+    let (mut victims, mut frames): (Vec<(u64, u64)>, Vec<usize>) = loop {
+        let mut v: Vec<(u64, u64)> = Vec::new();
+        let mut f: Vec<usize> = Vec::new();
+        if v.try_reserve_exact(batch).is_ok() && f.try_reserve_exact(batch).is_ok() { break (v, f); }
+        if batch <= 16 { return 0; }
+        batch /= 2;
+    };
+    let batch = batch;
     while freed < want && budget > 0 {
         victims.clear();
         frames.clear();
@@ -1069,7 +1083,7 @@ pub fn reclaim_pages(want: usize) -> usize {
             let mut c = cache_lock();
             if c.files.is_empty() { break; }
             let (mut hk, mut hp) = c.hand;
-            let need = (want - freed).min(BATCH);
+            let need = (want - freed).min(batch);
             let mut wraps = 0;
             loop {
                 let k = match c.files.range(hk..).next() {
@@ -1086,7 +1100,7 @@ pub fn reclaim_pages(want: usize) -> usize {
                 let orphan = fe.orphan;
                 let mut stopped = None;
                 for (&pg, p) in fe.pages.range_mut(hp..) {
-                    if scanned >= BATCH || victims.len() >= need { stopped = Some(pg); break; }
+                    if scanned >= batch || victims.len() >= need { stopped = Some(pg); break; }
                     scanned += 1;
                     if p.state != ST_UPTODATE { continue; }
                     if p.phys == 0 { victims.push((k, pg)); continue; }
@@ -1114,7 +1128,7 @@ pub fn reclaim_pages(want: usize) -> usize {
                     Some(n) => { hk = n; hp = 0; }
                     None => { hk = 0; hp = 0; wraps += 1; if wraps > 1 { break; } }
                 }
-                if scanned >= BATCH || victims.len() >= need { break; }
+                if scanned >= batch || victims.len() >= need { break; }
             }
             c.hand = (hk, hp);
             for &(k, pg) in victims.iter() {
@@ -1210,14 +1224,25 @@ static HOLES: AtomicUsize = AtomicUsize::new(0);
 /// Background housekeeping: drop the entries the emergency path emptied.
 pub fn purge() {
     if HOLES.swap(0, Ordering::Relaxed) == 0 { return; }
-    let mut c = cache_lock();
+    // Rounds of a small fixed buffer: the list of holes can be long and a growing vector fails on fragmented memory
+    // (and must not grow under the cache lock). A failed buffer or an unfinished round leaves HOLES set for the next pass.
+    const ROUND: usize = 256;
     let mut keys: Vec<(u64, u64)> = Vec::new();
-    for (&k, fe) in c.files.iter() {
-        for (&pg, p) in fe.pages.iter() {
-            if p.state == ST_UPTODATE && p.phys == 0 { keys.push((k, pg)); }
+    if keys.try_reserve_exact(ROUND).is_err() { HOLES.fetch_add(1, Ordering::Relaxed); return; }
+    loop {
+        let mut c = cache_lock();
+        let mut full = false;
+        'scan: for (&k, fe) in c.files.iter() {
+            for (&pg, p) in fe.pages.iter() {
+                if p.state == ST_UPTODATE && p.phys == 0 {
+                    if keys.len() == ROUND { full = true; break 'scan; }
+                    keys.push((k, pg));
+                }
+            }
         }
-    }
-    for (k, pg) in keys {
-        if let Some(fe) = c.files.get_mut(&k) { fe.pages.remove(&pg); }
+        for (k, pg) in keys.drain(..) {
+            if let Some(fe) = c.files.get_mut(&k) { fe.pages.remove(&pg); }
+        }
+        if !full { return; }
     }
 }

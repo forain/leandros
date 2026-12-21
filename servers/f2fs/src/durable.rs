@@ -509,7 +509,20 @@ fn dw_commit(dev: usize, blk: u64, buf: &[u8; BLOCK_SIZE]) -> bool {
 /// blocks when `zero`, and always the footer copy of the sealed commit block.
 fn write_tail(dev: usize, at: u64, cp: &[u8; BLOCK_SIZE], zero: bool, sums: Option<&[u8]>, cmds: &mut u32) -> bool {
     if sums.is_none() && !zero { *cmds += 1; return dw(dev, at + LINUX_TAIL as u64 - 1, cp); }
-    let mut t = alloc::vec![0u8; LINUX_TAIL as usize * BLOCK_SIZE];
+    let mut t: Vec<u8> = Vec::new();
+    if t.try_reserve_exact(LINUX_TAIL as usize * BLOCK_SIZE).is_err() {
+        // no contiguous buffer on fragmented memory: one block at a time from the stack
+        let mut ok = true;
+        for i in 0..LINUX_TAIL as usize - 1 {
+            let mut b = [0u8; BLOCK_SIZE];
+            if let Some(s) = sums { let lo = (i * BLOCK_SIZE).min(s.len()); let hi = ((i + 1) * BLOCK_SIZE).min(s.len()); b[..hi - lo].copy_from_slice(&s[lo..hi]); }
+            *cmds += 1;
+            ok &= dw(dev, at + i as u64, &b);
+        }
+        *cmds += 1;
+        return ok & dw(dev, at + LINUX_TAIL as u64 - 1, cp);
+    }
+    t.resize(LINUX_TAIL as usize * BLOCK_SIZE, 0);
     if let Some(s) = sums { t[..s.len()].copy_from_slice(s); }
     t[(LINUX_TAIL as usize - 1) * BLOCK_SIZE..].copy_from_slice(cp);
     dws(dev, at, &t, cmds)
@@ -1324,7 +1337,9 @@ fn jwrite_wb<'a>(job: &CpJob, wb: &mut WB<'a>, k0: u32, data: &'a [u8]) {
 fn tail_image(big: bool, at: u64, cp: &[u8; BLOCK_SIZE], zero: bool, sums: Option<&[u8]>) -> Option<(u64, Vec<u8>)> {
     if big { return None; }
     if sums.is_none() && !zero { return Some((at + LINUX_TAIL as u64 - 1, cp.to_vec())); }
-    let mut t = alloc::vec![0u8; LINUX_TAIL as usize * BLOCK_SIZE];
+    let mut t: Vec<u8> = Vec::new();
+    t.try_reserve_exact(LINUX_TAIL as usize * BLOCK_SIZE).ok()?; // None = no pre-image (the commit writes the tail itself)
+    t.resize(LINUX_TAIL as usize * BLOCK_SIZE, 0);
     if let Some(s) = sums { t[..s.len()].copy_from_slice(s); }
     t[(LINUX_TAIL as usize - 1) * BLOCK_SIZE..].copy_from_slice(cp);
     Some((at, t))

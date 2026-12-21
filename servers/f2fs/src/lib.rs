@@ -4118,7 +4118,10 @@ pub(crate) fn ssa_set_kind(ms: &mut MountState, seg: u32, node: bool) {
 /// pack has the data summaries at total-4 (node cursegs then come from the
 /// SSA area). So a non-umount tail is node, node, node, data, data, data.
 pub(crate) fn lx_tail_sums(ms: &mut MountState, logs: &LinuxLogs, umount: bool) -> Option<alloc::vec::Vec<u8>> {
-    let mut out = alloc::vec![0u8; 6 * BLOCK_SIZE];
+    // fallible: a checkpoint under memory pressure writes no tail summaries (None) instead of stopping the kernel
+    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    out.try_reserve_exact(6 * BLOCK_SIZE).ok()?;
+    out.resize(6 * BLOCK_SIZE, 0);
     for t in 0..6 {
         let blkno = ssa_blk(ms, logs[t].0)?;
         let slot = if umount { t } else { (t + 3) % 6 };
