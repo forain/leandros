@@ -176,7 +176,7 @@ def claim_run_id(who, run_id=None):
 # written by _prepare_qmp() at `start` time (or parsed out of a
 # caller-supplied LEANDROS_QEMU_EXTRA that already set -qmp) so later
 # `driver.py` invocations (cmd/screenshot/chord/qmp/...) can find it. See
-# TODO.md item 18 gap 1: driver.py had no QMP socket at all, so HMP
+# former work-tracker item 18 gap 1: driver.py had no QMP socket at all, so HMP
 # `mouse_move` (relative; our virtio-tablet is absolute-only) and HMP
 # `sendkey` (cannot hold a chord) were the only injection paths — meaning
 # Ctrl+Alt+Fn could not be injected at all.
@@ -2261,7 +2261,7 @@ def _monitor_send(command, timeout=10):
 
 
 # ────────────────────────────────────────────────────────────────────────────
-# QMP (TODO.md item 18 gap 1). Unlike the line-oriented HMP monitor above,
+# QMP (former work-tracker item 18 gap 1). Unlike the line-oriented HMP monitor above,
 # QMP speaks one JSON object per line and requires a greeting +
 # qmp_capabilities handshake before any real command. This is what makes
 # pointer injection correct (input-send-event with ABSOLUTE axes — HMP
@@ -2587,7 +2587,7 @@ def cmd_session(cmds, step_timeout=6):
     reedline/crossterm) that bail out when the CPR query goes unanswered.
     Prints the full raw transcript.
 
-    TODO.md item 18 gap 2: `pump()` used to burn the FULL step_timeout for
+    former work-tracker item 18 gap 2: `pump()` used to burn the FULL step_timeout for
     EVERY command regardless of how fast it finished, so `session 45 "pwd"
     "evsplit 60"` sent "evsplit 60" ~45s into the session while an injector
     timed to fire at +4s had already come and gone — a silent `STARVED`

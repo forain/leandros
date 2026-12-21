@@ -258,10 +258,13 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             // buddy block handed to the child carried `file_cap == usize::MAX`,
             // so neither teardown path would ever free it.
             let n_pages = (region.end - region.start) / PAGE_SIZE;
-            unsafe {
-                for i in 0..n_pages {
-                    map_page(new_page_table_root, region.start + i * PAGE_SIZE,
-                             region.phys + i * PAGE_SIZE, region.flags);
+            // A mapping without access rights gets no PTE.
+            if region.prot & crate::vmm::PROT_ACCESS != 0 {
+                unsafe {
+                    for i in 0..n_pages {
+                        map_page(new_page_table_root, region.start + i * PAGE_SIZE,
+                                 region.phys + i * PAGE_SIZE, region.flags);
+                    }
                 }
             }
             // The child's alias is one more mapping of the device range.

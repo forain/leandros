@@ -169,7 +169,7 @@ busd's Hello reply unread in its socket, because the kernel read
 `Condvar::wait_timeout`/`park_timeout` issue — as a relative interval, so every
 std timed wait lasted uptime plus the timeout. A compositor started a minute
 after boot never noticed; one started after a greeter login, three minutes in,
-stalled for minutes per backoff step. See TODO.md item 7 for the diagnosis and
+stalled for minutes per backoff step. See former work-tracker item 7 for the diagnosis and
 the Ctrl-T socket dump that pinned it. Kernel fix, no port change.
 
 Two things are known and harmless: the greeter's cosmic-comp logs

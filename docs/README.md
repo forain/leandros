@@ -81,5 +81,5 @@ New here? Read [Overview](overview/README.md), then [Getting started](getting-st
 
 ### Appendix
 - [Design records](design/README.md) — the original design documents, kept verbatim
-- [`TODO.md`](../TODO.md) — the live work tracker
+- [Project board](https://github.com/users/forain/projects/1) — the live work tracker (Todo / In Progress / Done); [development/known-limits.md](development/known-limits.md) — by-design limits and decisions
 - License: GPL-3.0 ([`LICENSE`](../LICENSE))

@@ -239,7 +239,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     let dev = if argc > 2 { atou(*argv.offset(2)) } else { 1 };
     // `evsplit <n> <dev> grab`: reader A takes EVIOCGRAB on its open. Linux
     // delivers to the grabbing open only, so the verdict flips: A must see the
-    // stream and B nothing (TODO.md item 20's unmeasured half — exclusive
+    // stream and B nothing (former work-tracker item 20's unmeasured half — exclusive
     // DELIVERY, not just the ioctl surface).
     let grab_mode = argc > 3 && {
         let p = *argv.offset(3);

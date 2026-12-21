@@ -18,4 +18,5 @@ How LeandrOS is developed, tested and debugged: the practices, the tools, and th
 
 - [Getting started](../getting-started/README.md) — building and booting.
 - [Design principles](../overview/design-principles.md)
-- [TODO.md](../../TODO.md) — open work.
+- [Project board](https://github.com/users/forain/projects/1) — open work; see [workflow.md](workflow.md#work-items-and-the-board) for the statuses and severities.
+- [known-limits.md](known-limits.md) — by-design limits, upstream-blocked items, decisions.

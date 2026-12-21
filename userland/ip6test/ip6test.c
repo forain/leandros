@@ -1217,7 +1217,7 @@ static void test_dad_static_and_dup(void) {
     CHECK("dad_static_tentative", r == 0 && first >= 0 && (first & 0x40));
     CHECK("dad_static_permanent", last == 0x80);
     nl_addr6(0, fresh, 64, 0);
-    /* duplicate -> DADFAILED: slirp does not answer an NS for fec0::2, so it is not testable here (TODO.md) */
+    /* duplicate -> DADFAILED: slirp does not answer an NS for fec0::2, so it is not testable here */
     /* IFA_F_NODAD skips it */
     r = nl_addr6(1, fresh, 64, 0x02);
     int fl = inet6_flags(fh);

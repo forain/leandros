@@ -445,7 +445,7 @@ PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
 # lane alonesuites 2026-12-19: tests that had no suite in the queue's regress run; each passed alone on x86_64.
 # One entry per line, alphabetical (merge-conflict hygiene). Not here on purpose: timing/perf (wakelat, starve, memfdbench, rawwrite,
 # usbisoch load-flaky), own kernel cmdline (taskmax, oomtest, nitro*, vrr, drm*, i915*, amdfake, cdev, x86exit), private =m builds (wifimod,
-# mt7921sim, nvmod, kexecblk), GPU/KVM/fixture/Pi-only suites, and failing ones (see TODO.md).
+# mt7921sim, nvmod, kexecblk), GPU/KVM/fixture/Pi-only suites, and failing ones.
 ALONENEW = [
                 "/bin/leakns 16",
                 "/bin/loshardtest 4",
@@ -509,7 +509,7 @@ ALONENIGHT = [
                 "host:xfsrecov.py",
 ]
 
-# Pass alone, fail in parallel runs (kmodkapi k2b free-page count on x86_64 only, rootstrict b/e/g/h on both arches): out of every gate until fixed (TODO.md).
+# Pass alone, fail in parallel runs (kmodkapi k2b free-page count on x86_64 only, rootstrict b/e/g/h on both arches): out of every gate until fixed.
 ALONEFLAKY = [
                 "host:kmodkapitest.py",
                 "host:rootstricttest.py",
@@ -578,7 +578,7 @@ SUITES = {
     "umountbusy": ["/bin/f2fstest umountbusy /home"],
     # lane fsquick: 8 processes open/close/stat/create/unlink on f2fs /home for 60 s, watchdog on a hang.
     "f2fsstress": ["/bin/f2fstest stress /home 60 8"],
-    "regress": ["/bin/vttest", "host:failevidtest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
+    "regress": ["/bin/vttest", "host:failevidtest.py", "host:oomsplittest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
                 "/bin/polltest", "/bin/fdmaxtest", "/bin/mqtest", "/bin/pipebw", "/bin/forktest", "/bin/shmtest", "/bin/exectest", "/bin/execdev", "/bin/memfdtest", "/bin/conmontest", "/bin/exitracetest", "/bin/pthreadtest", "/bin/futextest", "/bin/mmapfixrace", "/bin/tlbreuse 15",
                 "/bin/epolltest", "/bin/strtest", "/bin/floattest", "/bin/uinputtest", RAWLINE_CHECK, SYSFS_CHECK, "/bin/mnttest sysfsbind",
                 # Unlinked file held only by a mapping is reclaimed (lane f2fsfu).
@@ -935,10 +935,14 @@ SUITES = {
     "blank": ["host:blanktest.py"],
     # lane taskmax: kernel limits sized for a 32-core farm host (5000 threads, 3000 processes, 32 loops, 64 mounts, 64 ptys).
     "taskmax": ["/bin/taskmaxtest"],
+    # task-table grow failing half-way: rollback, EAGAIN, then growth again (cmdline tasktab.failgrow=100, set below).
+    "tasktabinj": ["/bin/taskmaxtest tasktabinj"],
     # lane pidwrap: kernel.pid_max sysctl, pid wrap to 300, no live pid/pgid/sid reuse, EAGAIN when full, clone3 set_tid.
     "pidwrap": ["/bin/pidwraptest"],
     # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
     "oomtest": ["/bin/oomtest"],
+    "oomfloor": ["/bin/oomtest tmpfs_floor_a", "/bin/oomtest tmpfs_floor_b", "/bin/oomtest tmpfs_wait", "/bin/oomtest tmpfs_pwrite"],  # lane bufwait: fast
+    "wrbench": ["/bin/oomtest wrbench"],  # lane bufwait perf gate: buffered write MB/s (tmpfs, f2fs), no pressure
     "oomkheap": ["/bin/oomtest kheap_pressure"],  # lane kallocpol: kernel-heap OOM with a hog holding the rest (1G guest, like oomtest)
     "oomkslow": ["/bin/oomtest kslow"],  # lane kallocpol: the allocator slow path fires (waits, kills the hog, succeeds) and stays out of atomic contexts (kmem.failinj=1, set below)
     "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing, run under quiet.sh hold
@@ -1919,13 +1923,69 @@ def filter_cmds(cmds, only_f=None, skip_f=None):
     return cmds
 
 
-def main(argv):
+class FootTap:
+    """stdout filter for a part of a split run: passes every line through, but takes the 'boots failed: a/b; overall: X'
+    footers out (the caller prints ONE combined footer: regress3.sh, batchq.sh and mergertlog.sh read just one)."""
+    RE = re.compile(r"boots failed: (\d+)/(\d+); overall: (\w+)$")
+
+    def __init__(self, f):
+        self.f, self.buf, self.foots = f, "", []
+
+    def write(self, s):
+        self.buf += s
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            m = self.RE.match(line)
+            if m:
+                self.foots.append((int(m[1]), int(m[2]), m[3]))
+            else:
+                self.f.write(line + "\n")
+        return len(s)
+
+    def flush(self):
+        self.f.flush()
+
+
+def run_oom_split(arch, tag, rest, others, cmds):
+    """oomtest exhausts a 1G guest, taskmax boots 16G, and every suite of one run shares one boot: run the other
+    suites/commands first, then oomtest in a boot of its own. The parts see the same environment (main() sets knobs
+    in os.environ for its suites: cmdline, image, RAM, machine type), results of the second go to tests-<tag>/oomtest."""
+    valued = ("--only", "--skip", "--gpu", "--repeat", "--timeout", "--mode", "--shards", "--cmdline")
+    opts, j = [], 0
+    while j < len(rest):
+        if rest[j] == "--suite":
+            j += 2
+        elif rest[j] in valued:
+            opts += rest[j:j + 2]; j += 2
+        else:
+            if rest[j].startswith("--"):
+                opts.append(rest[j])
+            j += 1
+    env0, rcs, foots = dict(os.environ), [], []
+    for t, names, cs in ((tag, others, cmds), (os.path.join(tag, "oomtest"), ["oomtest"], [])):
+        tap, real = FootTap(sys.stdout), sys.stdout
+        sys.stdout = tap
+        try:
+            rcs.append(main([arch, t] + opts + [y for x in names for y in ("--suite", x)] + cs, _claimed=True))
+        finally:
+            sys.stdout = real
+            if tap.buf:
+                real.write(tap.buf + "\n")
+            os.environ.clear()
+            os.environ.update(env0)
+        foots += tap.foots
+    ok = not any(rcs) and all(x == "PASS" for _, _, x in foots)
+    print(f"boots failed: {sum(a for a, _, _ in foots)}/{sum(b for _, b, _ in foots)}; overall: {'PASS' if ok else 'FAIL'}", flush=True)
+    return 0 if ok else 1
+
+
+def main(argv, _claimed=False):
     if len(argv) < 2 or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 2
     arch, tag = argv[0], argv[1]
     rest = argv[2:]
-    if "--list" not in rest:
+    if "--list" not in rest and not _claimed:
         driver.claim_run_id("runtests.py " + tag)
     gpu = "virgl" if os.environ.get("RUNTESTS_VIRGL") else "none"
     repeat, base_timeout, mode, keep = 1, 300.0, "uefi", False
@@ -1966,6 +2026,9 @@ def main(argv):
             cmds.append(a); i += 1
     if not cmds and not suites:
         suites = ["regress"]
+    others = [x for x in suites if x != "oomtest"]
+    if "oomtest" in suites and (others or cmds) and not list_only:
+        return run_oom_split(arch, tag, rest, others, cmds)
     if "straysweep" in suites and gpu == "none":
         gpu = "virgl"  # the test needs greetd up; without a GL renderer init leaves the graphical login off
     if suites == ["kvmgate"]:
@@ -2035,7 +2098,7 @@ def main(argv):
         os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
     if "taskmax" in suites:
         os.environ.setdefault("LEANDROS_QEMU_MEM", "16G")  # 5000 threads + 3000 processes at once (a forked process costs ~2.5 MiB here; 8G ran out)
-    if {"oomtest", "oomkheap", "oomkslow"} & set(suites):
+    if {"oomtest", "oomfloor", "oomkheap", "oomkslow"} & set(suites):
         os.environ.setdefault("LEANDROS_QEMU_MEM", "1G")  # small on purpose: the test exhausts it
     if "nitrox86" in suites or "nitrolevel" in suites:
         os.environ["LEANDROS_NITRO"] = "1"  # x86_64: no PIT/HPET/i8042/display device
@@ -2046,6 +2109,8 @@ def main(argv):
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
         cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1")) if n in suites)) or None
+    if "tasktabinj" in suites and cmdline is None:
+        cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
     if "vrr" in suites and cmdline is None:
