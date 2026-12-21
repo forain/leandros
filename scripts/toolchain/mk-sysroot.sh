@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mk-sysroot.sh <aarch64|x86_64>  -- build $TC_ROOT/<arch>/{sysroot,resource} from ports/alpine/toolchain.lock.
+# mk-sysroot.sh <aarch64|x86_64>  -- build $TC_ROOT/<arch>/ (TC_ROOT = <llvm-musl>/lock-<toolchain.lock sha12>){sysroot,resource} from ports/alpine/toolchain.lock.
 set -euo pipefail
 arch=${1:?usage: mk-sysroot.sh <aarch64|x86_64>}
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
@@ -11,6 +11,25 @@ major=$("$CLANG" --version | sed -n 's/.*version \([0-9]*\)\..*/\1/p;q')
 img=$(awk '$1=="pkg"&&$2=="musl"{print $3}' "$TC_REPO/ports/alpine/$arch.lock")
 tcm=$(python3 -I "$TC_SRC/toolchain-lock.py" print "$arch" musl)
 [ "$img" = "$tcm" ] || { echo "toolchain: toolchain.lock musl $tcm != ports/alpine/$arch.lock musl $img; run toolchain-lock.py refresh" >&2; exit 1; }
+rc=$("$CLANG" -print-resource-dir)
+want="clang=$("$CLANG" --version | head -1)
+resource=$rc
+lock=$(tc_sha256 "$TC_REPO/ports/alpine/toolchain.lock")
+lld=$LLD"
+# Several trees/shards build at once and there is no flock on macOS: serialise per toolchain.lock key with a
+# mkdir lock (tclock.py, stale-pid recovery). The up-to-date check below is repeated inside the lock.
+if [ -z "${TC_MK_LOCKED:-}" ]; then
+    if [ -f "$T/stamp" ] && [ "$(cat "$T/stamp")" = "$want" ] && { [ -x "$LLD" ] || [ "$LLD" != "$TC_ROOT/bin/ld.lld" ]; }; then
+        touch "$TC_ROOT" 2>/dev/null || true   # mark in use (tclock.py prune keeps dirs touched in the last 24 h)
+        echo "toolchain $arch: up to date"; exit 0
+    fi
+    mkdir -p "$TC_BASE"
+    export TC_MK_LOCKED=1
+    python3 -I "$TC_SRC/tclock.py" run "$TC_BASE/.mk-$TC_LOCK_KEY.lockd" -- "$TC_SRC/mk-sysroot.sh" "$arch" || exit $?
+    python3 -I "$TC_SRC/tclock.py" run "$TC_BASE/.prune.lockd" -- python3 -I "$TC_SRC/tclock.py" prune "$TC_BASE" "$TC_LOCK_KEY" || true
+    exit 0
+fi
+mkdir -p "$TC_ROOT"
 # rust-lld fallback when no ld.lld exists on this host
 if [ ! -x "$LLD" ] && [ "$LLD" = "$TC_ROOT/bin/ld.lld" ]; then
     rl=""
@@ -23,12 +42,7 @@ if [ ! -x "$LLD" ] && [ "$LLD" = "$TC_ROOT/bin/ld.lld" ]; then
     printf '#!/bin/sh\n# rust-lld fallback (no host ld.lld)\nexec "%s" -flavor gnu "$@"\n' "$rl" > "$TC_ROOT/bin/ld.lld"
     chmod +x "$TC_ROOT/bin/ld.lld"
 fi
-rc=$("$CLANG" -print-resource-dir)
-want="clang=$("$CLANG" --version | head -1)
-resource=$rc
-lock=$(tc_sha256 "$TC_REPO/ports/alpine/toolchain.lock")
-lld=$LLD"
-if [ -f "$T/stamp" ] && [ "$(cat "$T/stamp")" = "$want" ]; then echo "toolchain $arch: up to date"; exit 0; fi
+if [ -f "$T/stamp" ] && [ "$(cat "$T/stamp")" = "$want" ]; then touch "$TC_ROOT"; echo "toolchain $arch: up to date"; exit 0; fi
 tmp=$T.new.$$
 rm -rf "$tmp"; mkdir -p "$tmp/x" "$tmp/sysroot" "$tmp/resource"
 python3 -I "$TC_SRC/toolchain-lock.py" extract "$arch" "$tmp/x" >/dev/null
@@ -58,5 +72,5 @@ done
 ln -s "$rc/include" "$tmp/resource/include"
 rm -rf "$tmp/x"
 printf '%s\n' "$want" > "$tmp/stamp"
-rm -rf "$T"; mv "$tmp" "$T"
+rm -rf "$T"; mv "$tmp" "$T"; touch "$TC_ROOT"
 echo "toolchain $arch: built $T"
