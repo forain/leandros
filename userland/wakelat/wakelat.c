@@ -3,7 +3,7 @@
 // round trip between two tasks; the median is checked against a tick-quantisation
 // guard everywhere, and against the strict limits (fork+wait < 0.5 ms; pipe RTT and
 // pipe context switch < 60/80 us, regression guards ~2x the measured 25-30/35-45 us;
-// the lane target is pipe RTT < 20 us, still open, see TODO.md) when the machine is
+// the lane target is pipe RTT < 20 us, still open, see the project board) when the machine is
 // fast (KVM/HW: a null syscall under 1.5 us).
 // Output: "wakelat: <name>: PASS|FAIL median=<us> p90=<us>"; exit 0 iff all pass.
 #define _GNU_SOURCE

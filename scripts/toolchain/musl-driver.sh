@@ -34,6 +34,10 @@ done
 pre=(--no-default-config -Wno-unused-command-line-argument "--target=$arch-unknown-linux-musl" "--sysroot=$T/sysroot" "-resource-dir=$T/resource"
      "--ld-path=$LLD" --rtlib=compiler-rt -fno-pie)
 [ "$arch" = aarch64 ] && pre+=(-mno-outline-atomics)
+# Built-in defaults differ between builds of one clang version: Arch's turns on the stack protector and the build id,
+# the official release and Homebrew's do not. Say both, so that every machine makes the same code.
+pre+=(-fstack-protector-strong)
+((link)) && pre+=(-Wl,--build-id=sha1)
 ((opt)) && pre+=(-DNDEBUG)
 if [ "$lang" = c++ ]; then
     pre+=(-stdlib=libc++ --unwindlib=libunwind -nostdinc++ -isystem "$T/sysroot/usr/include/c++/v1")

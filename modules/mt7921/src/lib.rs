@@ -7,7 +7,7 @@
 //!   `/lib/firmware/mediatek/` (patch + RAM, staged by `ports/alpine/firmware.list`) and the mounted root.
 //! * PCI 14c3:0608 (and 14c3:7961): the module autoloads for the real card but stays DORMANT. It logs that the
 //!   card was found and returns -19, touching nothing. Real-hardware bring-up (BAR0 + below-4 GiB DMA glue) is
-//!   the bare-metal windows BM1/BM2 and needs the user's explicit OK (TODO.md, MT7921).
+//!   the bare-metal windows BM1/BM2 and needs the user's explicit OK (project board, MT7921).
 //!
 //! On success a `wifi` netif (driver `mt7921`, no radio yet) carries the `mt7921:` line, which the net server
 //! appends to `/proc/net/wifi` and `/proc/net/nic`. Unloading, rebooting and kexec run the shutdown order of

@@ -43,7 +43,7 @@ loop iteration so N builtin-only background loops cannot occupy all N tokio
 workers and freeze the shell.
 
 `0003-jobs-continue-and-signal-whole-process-groups-…` (lane/brush,
-2026-09-18): the three job-control bugs from TODO.md "Open work":
+2026-09-18): the three job-control bugs from the former work tracker's "Open work":
 
 * `fg`/`bg`/`kill %n` sent their signal to one pid; a stopped pipeline has
   every member stopped, so `fg` continued the leader only, then waited on

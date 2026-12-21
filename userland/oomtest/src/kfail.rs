@@ -7,7 +7,7 @@
 //! S in {4096, 65536}. A result is acceptable when the call succeeded (or returned a short count) or failed
 //! with ENOMEM/ENOBUFS/EAGAIN/EMFILE; the same errno as the unarmed baseline is acceptable too. Anything else
 //! (other errno, a signal, a hang) is a MISBEHAVE line; a kernel panic ends the boot, and the last
-//! `KFAIL-ARM <case> <N>` line names the attempt. Known panicking attempts (the crash list, TODO.md "kfail
+//! `KFAIL-ARM <case> <N>` line names the attempt. Known panicking attempts (the crash list, the board "kfail
 //! sites") are skipped so the suite stays green and regresses only on new ones; the boot cmdline knobs
 //! `kfail.skip=case:N,case:sS`, `kfail.only=case[,case]`, `kfail.max=K`, `kfail.size=1` (size mode, opt-in) and `kfail.noknown=1` (discovery: no skips, no cap) apply.
 
@@ -70,7 +70,7 @@ const ENOBUFS: i32 = 105;
 const HANG_SECS: u64 = 40;
 
 /// Known panicking attempts (the crash list), per arch: `case:N` or `case:sS`. Recorded by the kfailinj lane;
-/// each is a TODO.md "kfail" entry and leaves this list when its site is fixed.
+/// each is a board "kfail" item and leaves this list when its site is fixed.
 const KNOWN: &[&str] = &[
     "open:3", "open:4", "creat:4", "creat:5", "stat:3", "stat:4", "getdents:3", "getdents:4", "xattr:5", "xattr:6",
     "epoll:3", "epoll:4", "unixmsg:3", "unixmsg:4", "udp:2", "udp:3", "tcpsock:2", "tcpsock:3", "pipe:2", "pipe:3",

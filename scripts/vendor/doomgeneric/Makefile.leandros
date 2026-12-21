@@ -27,8 +27,13 @@ CC = clang
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
     # On macOS, we use rust-lld from the rust toolchain as a fallback for ld.lld
-    LD_PATH := $(shell find $$(rustc --print sysroot) -name rust-lld | head -n 1)
-    LD = $(LD_PATH) -flavor gnu
+    LD_PATH := $(shell command -v ld.lld)
+    ifneq ($(LD_PATH),)
+        LD = $(LD_PATH)
+    else
+        LD_PATH := $(shell find $$(rustc --print sysroot) -name rust-lld | head -n 1)
+        LD = $(LD_PATH) -flavor gnu
+    endif
 else
     LD = ld.lld
 endif

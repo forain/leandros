@@ -1864,7 +1864,7 @@ pub fn dispatch(
     // and network server runs in kernel context off the back of one. Checking
     // here costs a mask and a compare, and it is the difference between an
     // overflow being named at the syscall that caused it and it being a page
-    // fault somewhere else, minutes later, on a different task (TODO.md #15).
+    // fault somewhere else, minutes later, on a different task (former work-tracker item 15).
     if !sched::check_kernel_stack() {
         sched::report_stack_overflow(current_pid(), number);
         sched::exit_group(-1);
@@ -4984,11 +4984,10 @@ fn pwrite_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize, a
             return r;
         }
     }
-    // A block-device node: positional in the VFS itself, so threads sharing
-    // the descriptor cannot interleave their seeks (e2fsprogs reads bitmaps
-    // from several threads on one fd).
+    // A block-device node or a built-in tmpfs file: positional in the VFS
+    // itself, so threads sharing the descriptor cannot interleave their seeks.
     {
-        let m = make_vfs_msg(vfs::VFS_PWRITE, &[fd as u64, buf_ptr as u64, count as u64, offset as u64]);
+        let m = make_vfs_msg(vfs::VFS_PWRITE, &[fd as u64, buf_ptr as u64, count as u64, offset as u64, ap]);
         let r = vfs_reply_val(&vfs::handle(&m, pid));
         if r as i64 != vfs::ERR_NOT_POSITIONAL { return r; }
     }
@@ -15392,7 +15391,7 @@ fn vfs_close_all_for(pid: u32) {
     tty_server::vt::cleanup_pid(pid);
     // An EVIOCGRAB held by a process that just died would silence the node for
     // everyone, and a grabbed node produces no events for `broadcast` to
-    // self-heal on. See TODO.md item 20.
+    // self-heal on. See former work-tracker item 20.
     evdev_server::cleanup_pid(pid);
     stdio_flags_close_all(pid);
 }
@@ -15859,7 +15858,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // through `drm_device_interface::out_fence_register`; the DRM tick adds one
     // to it when the host retires that fence. It used to be minted pre-signalled,
     // which was true only while `submit` busy-spun for the reply — the
-    // dependency TODO.md's FENCE_FD_OUT note warned about, now paid.
+    // dependency the former work tracker's FENCE_FD_OUT note warned about, now paid.
     //
     // ORDERING follows upstream `virtio_gpu_execbuffer_ioctl`: reserve the out
     // fence BEFORE submitting, so a submission is never charged for an fd-table
