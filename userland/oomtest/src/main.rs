@@ -1162,6 +1162,41 @@ fn knob_cmd(c: &str) -> i32 {
     e
 }
 
+/// xfsnofail PATH: setattr and fsync of a file on a read-write XFS mount (lane xfsnofail), with the buddy refusing every order-0 block
+/// to this task while one call runs (`retry 4096`: memory is not short, the blocks are gone). Whatever the call needs from a new
+/// page inside the transaction mutex comes from the mount's nofail pool; the call ends with 0 or ENOMEM (from outside the mutex),
+/// never EIO (a shut down mount). The mount's holds are counted (`oom_nofail_entered`): at least one per call.
+fn case_xfsnofail(path: &str) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    const KNOB: &str = KFAIL_KNOB;
+    if std::fs::metadata(KNOB).is_err() { return fail("xfsnofail", format!("{KNOB} missing (boot with kmem.failinj=1)")); }
+    let get = |k: &Kmem, n: &str| k.ctr.get(n).copied().unwrap_or(-1);
+    let a = kmem();
+    if get(&a, "oom_nofail_entered") < 0 { return fail("xfsnofail", "oom_nofail_entered missing".to_string()); }
+    let f = match std::fs::OpenOptions::new().read(true).write(true).open(path) { Ok(f) => f, Err(e) => return fail("xfsnofail", format!("open {path}: {e}")) };
+    let (mut ok, mut enomem, mut bad) = (0u32, 0u32, 0u32);
+    for i in 0..300u32 {
+        let mode = if i % 2 == 0 { 0o600 } else { 0o640 };
+        knob_cmd("retry 4096 1000000");
+        let r = f.set_permissions(std::fs::Permissions::from_mode(mode)).and_then(|_| f.sync_all());
+        knob_cmd("0");
+        match r {
+            Ok(()) => ok += 1,
+            Err(e) if e.raw_os_error() == Some(ENOMEM) => enomem += 1,
+            Err(e) => { bad += 1; if bad < 4 { println!("xfsnofail: call {i}: {e}"); } }
+        }
+    }
+    let b = kmem();
+    let entered = get(&b, "oom_nofail_entered") - get(&a, "oom_nofail_entered");
+    let taken = get(&b, "oom_nofail_taken") - get(&a, "oom_nofail_taken");
+    // the mount still works and the last mode is the one asked for
+    let still = f.set_permissions(std::fs::Permissions::from_mode(0o644)).and_then(|_| f.sync_all()).is_ok()
+        && f.metadata().map(|m| m.permissions().mode() & 0o777 == 0o644).unwrap_or(false);
+    println!("xfsnofail: ok={ok} enomem={enomem} bad={bad} entered=+{entered} taken=+{taken} scopes={} mount alive={still}", get(&b, "oom_nofail_scopes"));
+    if bad == 0 && still && entered >= 300 && get(&b, "oom_nofail_scopes") == 0 { pass("xfsnofail", format!("{ok} ok, {enomem} ENOMEM, {entered} holds, {taken} blocks from the pool")) }
+    else { fail("xfsnofail", format!("bad={bad} alive={still} entered=+{entered}")) }
+}
+
 fn case_knofail() -> u32 {
     const KNOB: &str = KFAIL_KNOB;
     if std::fs::metadata(KNOB).is_err() { return fail("knofail", format!("{KNOB} missing (boot with kmem.failinj=1)")); }
@@ -1198,6 +1233,18 @@ fn case_knofail() -> u32 {
     // Pool empty, size class: the cache has to refill, the buddy fails 50 times, the request waits and then succeeds.
     step("empty class 2048", "nofail empty 2048 50", 0, Some(0), Some(1), 20);
     step("empty class 4096", "nofail empty 4096 50", 0, Some(0), Some(1), 20);
+    // scope() refuses a pool below the level asked for (the level stays), scope_hi() one with no chunk of order 1..=3.
+    step("scope below the level", "nofail low", 0, Some(0), Some(0), 0);
+    step("scope with single pages only", "nofail hilow", 0, Some(0), Some(0), 0);
+    // A wait for a block of order 3 in fragmented memory is counted once in FRAG_WAITS.
+    {
+        let a = get(&kmem(), "oom_nofail_fragwaits");
+        let e = cmd("nofail empty 32768 50");
+        let d = get(&kmem(), "oom_nofail_fragwaits") - a;
+        let ok = e == 0 && d == 1;
+        println!("knofail frag wait: {} errno={e} fragwaits=+{d}", if ok { "ok" } else { "BAD" });
+        if !ok { extra += 1; }
+    }
     // Other CPUs take objects of the class while the scope's refill hands it a pool page (4 KiB: one page = one object).
     for (name, c) in [("race class 4096", "nofail race 4096 4000"), ("race atomic 4096", "nofail raceat 4096 4000"), ("race class 2048", "nofail race 2048 1000")] {
         let size = c.split(' ').nth(2).unwrap();
@@ -1235,6 +1282,26 @@ fn case_knofail() -> u32 {
             Err(e) => { println!("knofail kill in scope: BAD spawn {e}"); extra += 1; }
         }
     }
+    // One thread of a child lingers in a scope, another calls exit_group: the exit waits for the scope to end.
+    let exit_probe = |name: &str, hold: bool, extra: &mut u32| {
+        cmd(if hold { "nofail nohold 0" } else { "nofail nohold 1" });
+        let t = Instant::now();
+        match std::process::Command::new("/bin/oomtest").arg("knofail-linger2").spawn() {
+            Ok(mut ch) => {
+                thread::sleep(Duration::from_millis(300));
+                let live = get(&kmem(), "oom_nofail_scopes");
+                let st = ch.wait();
+                let ms = t.elapsed().as_millis();
+                let after = get(&kmem(), "oom_nofail_scopes");
+                let ok = if hold { live == 1 && after == 0 && ms >= 1400 } else { live == 1 && after == 1 && ms < 1400 } && st.is_ok();
+                println!("knofail exit_group {name}: {} live={live} after={after} {ms} ms", if ok { "ok" } else { "BAD" });
+                if !ok { *extra += 1; }
+            }
+            Err(e) => { println!("knofail exit_group {name}: BAD spawn {e}"); *extra += 1; }
+        }
+        cmd("nofail nohold 0");
+    };
+    exit_probe("with the hold", true, &mut extra);
     // Negative control: scopes ignored, the same probes fail like the allocator did before.
     let off = cmd("nofail 0");
     step("off: used order 3", "nofail used 32768", ENOMEM, Some(0), Some(0), 0);
@@ -1244,8 +1311,10 @@ fn case_knofail() -> u32 {
     step("off: atomic, pool", "nofail atomic 8192", ENOMEM, Some(0), Some(0), 0);
     let on = cmd("nofail 1");
     if off != 0 || on != 0 { bad += 1; }
+    // Negative control of the exit_group probe, last: the scope it leaves behind stays until the next boot.
+    exit_probe("without the hold (control)", false, &mut extra);
     let bad = bad + extra;
-    if bad == 0 { pass("knofail", "20 probes".to_string()) } else { fail("knofail", format!("{bad} of 20 probes")) }
+    if bad == 0 { pass("knofail", "25 probes".to_string()) } else { fail("knofail", format!("{bad} of 25 probes")) }
 }
 
 fn case_after(base_free: i64) -> u32 {
@@ -1503,6 +1572,12 @@ fn case_klog() -> u32 {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("knofail-linger2") {
+        let h = thread::spawn(|| { knob_cmd("nofail linger 1500"); });
+        thread::sleep(Duration::from_millis(100));
+        std::process::exit(0);
+        #[allow(unreachable_code)] { let _ = h.join(); }
+    }
     if std::env::args().nth(1).as_deref() == Some("knofail-linger") { std::process::exit(knob_cmd("nofail linger 1500")); }
     if std::env::args().nth(1).as_deref() == Some("bench") { case_bench(); return; }
     if std::env::args().nth(1).as_deref() == Some("abench") { case_abench(); return; }
@@ -1531,6 +1606,7 @@ fn main() {
     if want.as_deref() == Some("kheap_pressure") { f += case_kheap_pressure(); }
     if want.as_deref() == Some("kslow") { f += case_kslow(); }
     if want.as_deref() == Some("knofail") { f += case_knofail(); }
+    if want.as_deref() == Some("xfsnofail") { f += case_xfsnofail(&std::env::args().nth(2).unwrap_or_default()); }
     // opt-in only (needs the mm.failinj=1 boot knob): runtests suite "oomfail"
     if want.as_deref() == Some("failinj") { f += case_failinj(); }
     if want.as_deref() == Some("klog") { f += case_klog(); }

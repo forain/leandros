@@ -31,6 +31,8 @@
 //!   class on other CPUs; every round must take exactly one page from the pool, with no wait (`raceat`: under a spin lock, no null)
 //! * `nofail pair SIZE`: two tasks call it at once; both are in a scope at the same time and each is served from its own pool
 //! * `nofail linger MS`: a scope held for MS milliseconds (the test kills the task meanwhile)
+//! * `nofail low` / `nofail hilow`: `scope` / `scope_hi` refuse a pool below the level asked for (total / pages in chunks of order 1..=3), level unchanged
+//! * `nofail nohold 0|1`: scopes do not hold back a kill of their task group (the negative control of the exit_group probe)
 //! * `nofail 0|1`: scopes ignored / honoured (the negative control)
 //!
 //! Errors: -12 the allocation gave null, -5 a counter or the pool level is not as it must be, -22 malformed.
@@ -198,6 +200,25 @@ fn nofail_probe(tg: u32, what: Option<&[u8]>, size: Option<usize>, n: Option<usi
     let huge = usize::MAX / 2;
     let bad = |c: bool| if c { Err(-5) } else { Ok(()) };
     let stats = || (nofail::TAKEN.load(Relaxed), nofail::WAITS.load(Relaxed));
+    if what == b"nohold" { nofail::NOHOLD.store(size.ok_or(-22)? != 0, Relaxed); return Ok(()); }
+    if what == b"low" {
+        // scope() refuses a pool below the level asked for and leaves the level as it was; at the level it enters.
+        let pool = Pool::new(2).ok_or(-12)?;
+        let l0 = pool.level();
+        let refused = matches!(nofail::scope(&pool, l0 + 1), Err(ref e) if e.level == l0 && e.need == l0 + 1);
+        let entered = nofail::scope(&pool, l0).is_ok();
+        return bad(!refused || !entered || pool.level() != l0);
+    }
+    if what == b"hilow" {
+        // A pool made of single pages (no block of order 1..=3 when it was filled) is refused by scope_hi; a pool of blocks is not.
+        let pool = { arm_retry(tg, 3, huge); let p = Pool::new(2); ARMED.store(false, Relaxed); p.ok_or(-12)? };
+        let (l0, h0) = (pool.level(), pool.level_hi());
+        let refused = matches!(nofail::scope_hi(&pool, l0, 1), Err(ref e) if e.hi == 0 && e.need_hi == 1);
+        let entered = nofail::scope_hi(&pool, l0, 0).is_ok();
+        let pool2 = Pool::new(2).ok_or(-12)?;
+        let blocks = nofail::scope_hi(&pool2, 16, 8).is_ok() && pool2.level_hi() == 16;
+        return bad(l0 != 16 || h0 != 0 || !refused || !entered || !blocks);
+    }
     if what == b"refill" || what == b"refillfrag" {
         let pool = Pool::new(2).ok_or(-12)?;
         let layout = core::alloc::Layout::from_size_align(8 * PAGE_SIZE, 8).map_err(|_| -22)?;

@@ -538,6 +538,8 @@ pub fn set_slow_hooks(h: &'static SlowHooks) { SLOW_HOOKS.store(h as *const _ as
 
 /// Longest one allocation waits for memory in total.
 const SLOW_LIMIT_NS: u64 = 10_000_000_000;
+/// A nofail wait for a block of order 1..=3 in fragmented memory this long is treated as a shortage (OOM kill, then panic).
+const NOFAIL_FRAG_LIMIT_NS: u64 = 30_000_000_000;
 /// Rounds after which a failure with memory above the reserve (fragmentation or a lost race, nothing to
 /// kill for) gives up.
 const BACK_ROUNDS: u32 = 4;
@@ -649,7 +651,8 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
             SLOW_RETRIES.fetch_add(1, Ordering::Relaxed);
             // Memory above the reserve but no block of this order: fragmentation, not a shortage. Killing does not cure it;
             // the request waits until blocks coalesce (a request of up to one page never gets here: the cache takes order 0).
-            let short = crate::buddy::below_reserve(64);
+            // A wait for a block of this order that outlasts NOFAIL_FRAG_LIMIT_NS counts as a shortage (kill, then panic if nothing is left).
+            let short = crate::buddy::below_reserve(64) || (order > 0 && (h.now_ns)().saturating_sub(t0) >= NOFAIL_FRAG_LIMIT_NS);
             if order > 0 && !short && !fragged { fragged = true; nofail::FRAG_WAITS.fetch_add(1, Ordering::Relaxed); }
             if short && !(h.on_oom)(order) { panic!("nofail pool empty"); }
             let now = (h.now_ns)();
@@ -718,6 +721,7 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
 pub mod nofail {
     use super::*;
 
+
     /// Pool of order-3 blocks (32 KiB). A block is split to the order a request asks for, the rest stays in the pool.
     /// Memory handed out goes back to the normal allocator when freed; only `refill` fills the pool.
     pub struct Pool {
@@ -731,12 +735,14 @@ pub mod nofail {
         /// Free chunks per order 0..=3 (HHDM address), chained through their first word.
         head: [usize; 4],
         pages: usize,
+        /// Pages held in chunks of order 1..=3 (what a request of 2..=8 pages can be served from).
+        hi: usize,
     }
     #[derive(Debug)]
     pub struct NoMem;
     /// `scope` refused: the pool holds fewer pages than the caller needs for one lock hold. Leave the lock, `refill`, retry.
     #[derive(Debug)]
-    pub struct PoolLow { pub level: usize, pub need: usize }
+    pub struct PoolLow { pub level: usize, pub need: usize, pub hi: usize, pub need_hi: usize }
 
     pub static TAKEN: AtomicUsize = AtomicUsize::new(0);
     pub static WAITS: AtomicUsize = AtomicUsize::new(0);
@@ -746,17 +752,21 @@ pub mod nofail {
     pub static FRAG_WAITS: AtomicUsize = AtomicUsize::new(0);
     /// Refills that had to use single pages because no block of order 1..=3 was free.
     pub static FRAG_REFILLS: AtomicUsize = AtomicUsize::new(0);
+    /// Scopes entered since boot (a file system's holds of its lock: the proof that its code runs in a scope).
+    pub static ENTERED: AtomicUsize = AtomicUsize::new(0);
+    /// Test knob (`nofail nohold 1`): a scope does not hold back a kill of its task group (the negative control).
+    pub static NOHOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     static LOWEST: AtomicUsize = AtomicUsize::new(usize::MAX);
     /// `kmem.failinj=1` + `nofail 0` (mm/src/kfail.rs): scopes are ignored, for the tests' negative control.
     pub static OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
     /// `[taken from the pool, lowest level seen (pages, 0 = no pool used), waits with an empty pool, scopes alive now,
-    /// waits for a block of a given order in fragmented memory, refills made of single pages]`.
+    /// waits for a block of a given order in fragmented memory, refills made of single pages, scopes entered]`.
     #[cold]
-    pub fn stats() -> [usize; 6] {
+    pub fn stats() -> [usize; 7] {
         let l = LOWEST.load(Ordering::Relaxed);
         [TAKEN.load(Ordering::Relaxed), if l == usize::MAX { 0 } else { l }, WAITS.load(Ordering::Relaxed), LIVE.load(Ordering::Relaxed),
-         FRAG_WAITS.load(Ordering::Relaxed), FRAG_REFILLS.load(Ordering::Relaxed)]
+         FRAG_WAITS.load(Ordering::Relaxed), FRAG_REFILLS.load(Ordering::Relaxed), ENTERED.load(Ordering::Relaxed)]
     }
 
     /// Sleep about `ms` milliseconds (test probes only).
@@ -772,23 +782,27 @@ pub mod nofail {
         /// A pool of `blocks` blocks of 32 KiB, or `None` if memory for them is not there (no waiting, no kill).
         #[cold]
         pub fn new(blocks: usize) -> Option<Pool> {
-            let p = Pool { inner: Mutex::new(Inner { head: [0; 4], pages: 0 }), want: blocks * 8, taken: AtomicUsize::new(0) };
+            let p = Pool { inner: Mutex::new(Inner { head: [0; 4], pages: 0, hi: 0 }), want: blocks * 8, taken: AtomicUsize::new(0) };
             p.fill(false).ok()?;
             Some(p)
         }
         /// Put a chunk of `order` into the pool. `false`: the pool is full already (a concurrent refill was faster), the
         /// caller gives the chunk back.
         #[cold]
-        fn push(&self, virt: usize, order: usize) -> bool {
+        fn push(&self, virt: usize, order: usize, force: bool) -> bool {
             let mut g = self.inner.lock();
-            if g.pages >= self.want { return false; }
+            if g.pages >= self.want || (!force && g.pages + (1 << order) > self.want) { return false; }
             unsafe { set_next(virt, g.head[order]); }
             g.head[order] = virt; g.pages += 1 << order;
+            if order > 0 { g.hi += 1 << order; }
             true
         }
         /// Pages in the pool now.
         #[cold]
         pub fn level(&self) -> usize { self.inner.lock().pages }
+        /// Pages in the pool held in chunks of order 1..=3.
+        #[cold]
+        pub fn level_hi(&self) -> usize { self.inner.lock().hi }
         /// Pages taken from the pool since it was made. A lock hold needs at most the difference of two readings.
         #[cold]
         pub fn taken_pages(&self) -> usize { self.taken.load(Ordering::Relaxed) }
@@ -802,10 +816,12 @@ pub mod nofail {
             loop {
                 let need = self.want.saturating_sub(self.inner.lock().pages);
                 if need == 0 { return Ok(()); }
-                let mut o = if frag { 0 } else if need >= 8 { 3 } else { (usize::BITS - 1 - need.leading_zeros()) as usize };
+                let o = if frag { 0 } else if need >= 8 { 3 } else { (usize::BITS - 1 - need.leading_zeros()) as usize };
                 let virt = match buddy::alloc(o) {
                     Some(p) => crate::phys_to_virt(p),
-                    None if o > 0 => {
+                    // Order 1..=3 failed. Fragmentation (memory above the reserve) is served with single pages; a plain shortage
+                    // (a refill that may wait) goes to the slow path below, which reclaims and kills.
+                    None if o > 0 && !(wait && crate::buddy::below_reserve(64)) => {
                         if !frag { frag = true; FRAG_REFILLS.fetch_add(1, Ordering::Relaxed); }
                         continue;
                     }
@@ -814,12 +830,12 @@ pub mod nofail {
                         let r = slow_path(8 * PAGE_SIZE);
                         if r.is_null() { return Err(NoMem); }
                         account(8 * PAGE_SIZE, -1); // the block is the pool's, not a live heap object
-                        o = 3;
-                        r as usize
+                        if !self.push(r as usize, 3, true) { buddy::free(crate::virt_to_phys(r as usize), 3); return Ok(()); }
+                        continue;
                     }
                     None => return Err(NoMem),
                 };
-                if !self.push(virt, o) { buddy::free(crate::virt_to_phys(virt), o); return Ok(()); }
+                if !self.push(virt, o, false) { buddy::free(crate::virt_to_phys(virt), o); return Ok(()); }
             }
         }
         /// A chunk of `order` (virtual address), split from the smallest free one that is big enough.
@@ -829,11 +845,13 @@ pub mod nofail {
             let mut o = (order..4).find(|&o| g.head[o] != 0)?;
             let v = g.head[o];
             g.head[o] = unsafe { next_of(v) };
+            if o > 0 { g.hi -= 1 << o; }
             while o > order {
                 o -= 1;
                 let b = v + (PAGE_SIZE << o);
                 unsafe { set_next(b, g.head[o]); }
                 g.head[o] = b;
+                if o > 0 { g.hi += 1 << o; }
             }
             g.pages -= 1 << order;
             self.taken.fetch_add(1 << order, Ordering::Relaxed);
@@ -856,6 +874,7 @@ pub mod nofail {
                 }
                 g.head[o] = 0;
             }
+            g.pages = 0; g.hi = 0;
         }
     }
 
@@ -913,9 +932,16 @@ pub mod nofail {
         match hooks() { Some(h) => pool_of(h).is_some() && (h.can_wait)(), None => false }
     }
 
+    /// Is the running task inside a scope now? (A file system stacked on a file of another one enters a second time.)
+    #[cold]
+    pub fn in_scope() -> bool {
+        match hooks() { Some(h) => { let id = (h.task_id)(); id != 0 && SCOPE_ID.iter().any(|s| s.load(Ordering::Relaxed) == id) } None => false }
+    }
+
     /// While alive, small allocations of the creating task are served from the pool and do not fail, and a kill of the
     /// task's group waits until the scope ends. `!Send` (the task id is the key), not nestable.
     pub struct Scope<'a> {
+        held: bool,
         slot: usize,
         pool: &'a Pool,
         taken0: usize,
@@ -931,23 +957,30 @@ pub mod nofail {
     /// `Pool::refill` and tries again. `min_pages` is what one lock hold takes at most (see `Scope::taken_pages`).
     /// Panics if the task may not sleep, is already in a scope, or the table is full.
     #[cold]
-    pub fn scope<'a>(p: &'a Pool, min_pages: usize) -> Result<Scope<'a>, PoolLow> {
+    pub fn scope<'a>(p: &'a Pool, min_pages: usize) -> Result<Scope<'a>, PoolLow> { scope_hi(p, min_pages, 0) }
+
+    /// Like `scope`, and the pool must also hold `min_hi` pages in chunks of order 1..=3: a pool refilled with single pages
+    /// (fragmented memory) cannot serve a request of 4..=32 KiB, which would then wait with the caller's lock held.
+    #[cold]
+    pub fn scope_hi<'a>(p: &'a Pool, min_pages: usize, min_hi: usize) -> Result<Scope<'a>, PoolLow> {
         let h = hooks().expect("nofail scope before the scheduler is online");
         assert!((h.can_wait)(), "nofail scope in a context that may not sleep");
         let id = (h.task_id)();
         assert!(id != 0 && !SCOPE_ID.iter().any(|s| s.load(Ordering::Relaxed) == id), "nofail scopes do not nest");
-        let level = p.level();
-        if level < min_pages { return Err(PoolLow { level, need: min_pages }); }
+        let (level, hi) = { let g = p.inner.lock(); (g.pages, g.hi) };
+        if level < min_pages || hi < min_hi { return Err(PoolLow { level, need: min_pages, hi, need_hi: min_hi }); }
         // A kill of the group waits for the end of the scope: otherwise the thread would leave its slot and pool behind.
-        (h.hold)(true);
+        let held = !NOHOLD.load(Ordering::Relaxed);
+        if held { (h.hold)(true); }
         for (i, s) in SCOPE_ID.iter().enumerate() {
             if s.compare_exchange(0, id, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
                 SCOPE_POOL[i].store(p as *const Pool as usize, Ordering::Release);
                 LIVE.fetch_add(1, Ordering::Relaxed);
-                return Ok(Scope { slot: i, pool: p, taken0: p.taken_pages(), _nosend: core::marker::PhantomData });
+                ENTERED.fetch_add(1, Ordering::Relaxed);
+                return Ok(Scope { held, slot: i, pool: p, taken0: p.taken_pages(), _nosend: core::marker::PhantomData });
             }
         }
-        (h.hold)(false);
+        if held { (h.hold)(false); }
         panic!("nofail scope table full");
     }
 
@@ -957,7 +990,7 @@ pub mod nofail {
             LIVE.fetch_sub(1, Ordering::Relaxed);
             SCOPE_POOL[self.slot].store(0, Ordering::Relaxed);
             SCOPE_ID[self.slot].store(0, Ordering::Release);
-            if let Some(h) = hooks() { (h.hold)(false); }
+            if self.held { if let Some(h) = hooks() { (h.hold)(false); } }
         }
     }
 }

@@ -56,8 +56,28 @@ impl BlockDev for SimDev {
     }
 }
 
+thread_local! {
+    /// Set while the simulated device runs a write: the allocations of the device itself (its journal copies the data) are the block
+    /// layer's, not the file system's (tests/oom.rs leaves them out of the sweep; the audit of the real block layer is owed).
+    #[allow(dead_code)]
+    pub static IN_DEV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+struct DevGuard;
+impl DevGuard {
+    fn new() -> DevGuard {
+        let _ = IN_DEV.try_with(|d| d.set(true));
+        DevGuard
+    }
+}
+impl Drop for DevGuard {
+    fn drop(&mut self) {
+        let _ = IN_DEV.try_with(|d| d.set(false));
+    }
+}
+
 impl LogDev for SimDev {
     fn write(&mut self, daddr: u64, data: &[u8], pre: bool, fua: bool) -> Result<()> {
+        let _dev = DevGuard::new();
         if self.fail_write == Some(self.nwrites) {
             return Err(LogError::Io);
         }

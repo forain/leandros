@@ -46,6 +46,27 @@ mod imp {
     /// The per-mount transaction mutex: a sleeping lock.
     pub type TxMutex<T> = sched::ksync::KMutex<T>;
 
+    // ── nofail memory of a read-write mount (lane xfsnofail, design orch/designs/xfslog-mem.md) ──
+    /// The mount's reserve of pages for the allocations made while its transaction mutex is held.
+    pub type NoPool = mm::slab::nofail::Pool;
+    /// While alive, small allocations of the task come from the pool or wait; they do not fail.
+    pub type NoScope<'a> = mm::slab::nofail::Scope<'a>;
+    /// A pool of `blocks` blocks of 32 KiB, or `None` (no memory).
+    #[inline]
+    pub fn nopool_new(blocks: usize) -> Option<NoPool> { NoPool::new(blocks) }
+    /// Bring the pool back to its size (may sleep, reclaim and kill: no lock held). False: it could not be.
+    #[inline]
+    pub fn nopool_refill(p: &NoPool) -> bool { p.refill().is_ok() }
+    /// Enter the scope if the pool holds `min` pages, `min_hi` of them in chunks of 8 KiB or more; `None` below that.
+    #[inline]
+    pub fn noscope<'a>(p: &'a NoPool, min: usize, min_hi: usize) -> Option<NoScope<'a>> { mm::slab::nofail::scope_hi(p, min, min_hi).ok() }
+    /// Pages the scope has taken from its pool so far.
+    #[inline]
+    pub fn noscope_taken(s: &NoScope<'_>) -> usize { s.taken_pages() }
+    /// Is the task inside a scope already (a file system stacked on a file of another one)?
+    #[inline]
+    pub fn in_noscope() -> bool { mm::slab::nofail::in_scope() }
+
     /// Free physical memory in bytes (sizes the log-replay budget).
     #[inline]
     pub fn free_bytes() -> usize { mm::buddy::free_pages().saturating_mul(4096) }
@@ -95,6 +116,15 @@ mod imp {
     pub fn blk_flush(_dev: usize) -> bool { false }
     pub fn realtime() -> (i64, u32) { (0, 0) }
     pub type TxMutex<T> = spin::Mutex<T>;
+
+    // The module build has no write path: the pool types exist so that rw.rs compiles; no mount ever makes one.
+    pub struct NoPool;
+    pub struct NoScope<'a>(core::marker::PhantomData<&'a NoPool>);
+    pub fn nopool_new(_blocks: usize) -> Option<NoPool> { None }
+    pub fn nopool_refill(_p: &NoPool) -> bool { false }
+    pub fn noscope<'a>(_p: &'a NoPool, _min: usize, _min_hi: usize) -> Option<NoScope<'a>> { None }
+    pub fn noscope_taken(_s: &NoScope<'_>) -> usize { 0 }
+    pub fn in_noscope() -> bool { false }
 
     /// Free physical memory in bytes (sizes the log-replay budget).
     #[inline]
