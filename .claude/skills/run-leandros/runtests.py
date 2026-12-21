@@ -626,6 +626,10 @@ SUITES = {
                 "/bin/sh -c 'f() { dd if=/dev/zero bs=1M count=1 2>/dev/null; }; [ \"$(f | wc -c)\" = 1048576 ]'",
                 "/bin/sh -c '{ i=0; while [ $i -lt 5000 ]; do echo 12345678; i=$((i+1)); done; } | while read l; do :; done; [ $? -eq 0 ]'",
                 "/bin/sh -c '[ \"$({ while :; do echo y; done; } | head -1)\" = y ]'",
+                # A pipeline element dying of SIGPIPE must not end the shell that runs the pipeline (last element writes to a closed pipe) (lane pipehang).
+                "/bin/sh -c 'f=/tmp/ph1.$$; rm -f $f; /bin/sh -c \"true | { sleep 1; while :; do echo y; done; }; echo after >$f\" | true; sleep 3; [ -s $f ]; r=$?; rm -f $f; [ $r -eq 0 ]'",
+                # With a PIPE trap a write to a closed pipe is a plain error, the loop goes on (bash: fail1 fail2 fail3) (lane pipehang).
+                "/bin/sh -c '[ \"$({ { trap \"\" PIPE; sleep 1; for i in 1 2 3; do echo y || echo fail$i >&2; done; } | true; } 2>&1 | grep -c ^fail)\" = 3 ]'",
                 "/bin/sh -c '/bin/kexec -l /boot/kexec --initrd=/boot/kexec-initrd --append=x && /bin/kexec -u'",
                 # ripgrep (rg): file match, recursive dir walk, stdin, exit codes 0/1.
                 "/bin/sh -c 'rg --version >/dev/null && rg -n root /etc/passwd >/dev/null && rg -l root /etc >/dev/null && echo foo | rg -q foo && { echo foo | rg -q zzz; [ $? -eq 1 ]; }'",

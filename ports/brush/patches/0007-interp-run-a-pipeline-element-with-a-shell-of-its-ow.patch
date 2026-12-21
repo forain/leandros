@@ -1,4 +1,4 @@
-From bc877c0f31b5c93376db8af7d4df246f5d735f13 Mon Sep 17 00:00:00 2001
+From 7aff34886b94f89640eef33d490408ae46c23efb Mon Sep 17 00:00:00 2001
 From: Leandro Forain <leandro.forain@instructure.com>
 Date: Sun, 20 Dec 2026 20:17:14 -0300
 Subject: [PATCH 7/7] interp: run a pipeline element with a shell of its own
@@ -7,14 +7,14 @@ Subject: [PATCH 7/7] interp: run a pipeline element with a shell of its own
  becomes its status
 
 ---
- brush-core/src/commands.rs      | 52 +++++++++++++++++++++++++++++++--
- brush-core/src/interp.rs        | 38 ++++++++++++++++++++++++
- brush-core/src/shell.rs         |  5 ++++
+ brush-core/src/commands.rs      | 61 +++++++++++++++++++++++++++++++--
+ brush-core/src/interp.rs        | 40 +++++++++++++++++++++
+ brush-core/src/shell.rs         |  5 +++
  brush-core/src/shell/builder.rs |  1 +
- 4 files changed, 94 insertions(+), 2 deletions(-)
+ 4 files changed, 104 insertions(+), 3 deletions(-)
 
 diff --git a/brush-core/src/commands.rs b/brush-core/src/commands.rs
-index 9bcd2b43efc..8ec3b942d1f 100644
+index 9bcd2b43efc..4b94e77b1a5 100644
 --- a/brush-core/src/commands.rs
 +++ b/brush-core/src/commands.rs
 @@ -20,7 +20,7 @@ use crate::{
@@ -26,7 +26,17 @@ index 9bcd2b43efc..8ec3b942d1f 100644
      sys, trace_categories, traps, variables,
  };
  
-@@ -513,6 +513,48 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
+@@ -476,7 +476,8 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
+             // Update $_ after command execution.
+             shell.update_last_arg_variable(last_arg);
+ 
+-            result
++            // The element's own control flow (ExitShell on EPIPE) ends the element, not the parent.
++            result.map(|r| ExecutionResult::from(r.exit_code))
+         });
+ 
+         ExecutionSpawnResult::StartedTask(join_handle)
+@@ -513,6 +514,48 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
          self,
          func_registration: functions::Registration,
      ) -> Result<ExecutionSpawnResult, error::Error> {
@@ -75,15 +85,21 @@ index 9bcd2b43efc..8ec3b942d1f 100644
          let mut shell = self.shell;
          let last_arg = Self::take_last_arg(&self.args);
  
-@@ -690,6 +732,7 @@ async fn execute_builtin_command<SE: extensions::ShellExtensions>(
+@@ -690,6 +733,13 @@ async fn execute_builtin_command<SE: extensions::ShellExtensions>(
  ) -> Result<ExecutionResult, error::Error> {
      // In POSIX mode, special builtins that return errors are to be treated as fatal.
      let mark_errors_fatal = builtin.special_builtin && context.shell.options().posix_mode;
-+    let sigpipe_fatal = context.shell.sigpipe_fatal;
++    // With a PIPE trap (ignore or handler) a write to a closed pipe is a plain error, as in bash.
++    let sigpipe_fatal = context.shell.sigpipe_fatal
++        && !context
++            .shell
++            .traps()
++            .iter_handlers()
++            .any(|(sig, _)| sig.as_str() == "SIGPIPE");
  
      match (builtin.execute_func)(context, args).await {
          Ok(result) => Ok(result),
-@@ -697,7 +740,12 @@ async fn execute_builtin_command<SE: extensions::ShellExtensions>(
+@@ -697,7 +747,12 @@ async fn execute_builtin_command<SE: extensions::ShellExtensions>(
              // Broken pipe errors should silently return the appropriate exit code
              if let Some(io_err) = e.as_io_error() {
                  if io_err.kind() == std::io::ErrorKind::BrokenPipe {
@@ -98,7 +114,7 @@ index 9bcd2b43efc..8ec3b942d1f 100644
              }
  
 diff --git a/brush-core/src/interp.rs b/brush-core/src/interp.rs
-index 8e5b3d1319a..43e8d079395 100644
+index 8e5b3d1319a..d9319c05511 100644
 --- a/brush-core/src/interp.rs
 +++ b/brush-core/src/interp.rs
 @@ -708,6 +708,35 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
@@ -137,7 +153,7 @@ index 8e5b3d1319a..43e8d079395 100644
                  Ok(compound
                      .execute(&mut pipeline_context.shell, &params)
                      .await?
-@@ -743,6 +772,15 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
+@@ -743,6 +772,17 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
      }
  }
  
@@ -145,7 +161,9 @@ index 8e5b3d1319a..43e8d079395 100644
 +/// maps to (141 for a broken pipe, 1 otherwise).
 +pub(crate) fn task_result(result: Result<ExecutionResult, error::Error>) -> ExecutionResult {
 +    match result {
-+        Ok(r) => r,
++        // Only the status leaves the element: its control flow (ExitShell on a broken pipe)
++        // must not reach the parent shell.
++        Ok(r) => ExecutionResult::from(r.exit_code),
 +        Err(e) => ExecutionExitCode::from(&e).into(),
 +    }
 +}
