@@ -7,7 +7,7 @@ pkg alsa-lib 1.2.16.1-r0 main Q1kbNVKb2J7msVHdlVghbn5BY1s+M= 4f4a471e85b2aec7255
 pkg alsa-ucm-conf 1.2.16.1-r1 main Q1MoEObg64eJYZ/fqWPTD6SoI2rEs= 72bb4e6e85852241441c7491994eac7e79b6ae60d53e7301832992593cf60a43 -
 pkg alsa-utils 1.2.16-r0 main Q1UrcE1Ah7TKUwBbRKAE6kl7sTGuA= 5de9d1ef6ff20cd9502187987300f36fcc262567f27567fd41536b116d054979 -
 pkg aom-libs 3.15.3-r1 main Q1TJOY9HutF4clKsXQliS0YiheGMQ= f0b7a8198cfb6c553ba4482f2f93b0e807241bade3da100f15c318029cc5dc52 -
-pkg apk-tools-static 3.0.13-r0 main Q1jrrcpEPpEhkP720m2rBk8vLvIhA= 591c710842dee94ca5758d3deb12b38a107f4c214388b7d902be184b2e903269 -
+pkg apk-tools-static 3.0.14-r0 main Q1niV601Id46PRSmE3ApcE9mq8LO8= cce95d226c270ee29d7bce199708a22c5eb9d6580dc97318c41205dd28b20e61 -
 pkg at-spi2-core 2.62.2-r0 main Q1VESJklRgJG3NM9DFXjOWWd98f/g= dfdf82ed9ee4112d5e7f8afe2b8664a2b199a90538fbdb7d3edec9b30122958a -
 pkg at-spi2-core-libs 2.62.2-r0 main Q1cAIrIEJNDDPmmk3JLCwmSwV2Q5o= 40060e892ff07613c25c53ca6ddccffb1db59549cf29b1466cb34ba6872f4c44 -
 pkg avahi-glib 0.9_rc5-r1 main Q1wLzSaVMqIC1/YZUYYYEle1DUSYs= f3dd63da7ace43ed00e887d31af5b7f5b724223495d5ef2ec381b9c03a4a7baf -
@@ -31,12 +31,12 @@ pkg cosmic-bg 1.12.0-r0 community Q1AZRRLcHIlTyCWN9emSZr3rewGkQ= c5c11f79ec97d1d
 pkg cosmic-comp-leandros 1.12.0-r0 leandros Q1MgqzjK/hLyOJazzQAKK/CFH2WKI= af8aeb4d79bd50d4ef8caae2327543d98b8474cae0a603c9e09c112d946561d8 -
 pkg cosmic-edit 1.12.0-r0 community Q1NAb7JOo6GsZqtPiT8APYWv61HP0= 630361c8ca30e04f5bbd2c016956327f367789fc8c0c5db320b1352454a3b9af -
 pkg cosmic-files-leandros 1.12.0-r0 leandros Q1M17FcpytNy3+FYWmLQ3Q1Dievfw= 585d741a29073013f9af29bd510b5455e96312dfc4b5492fa0547253b740e94d -
-pkg cosmic-greeter-leandros 1.12.0-r0 leandros Q1sTz9i0eaV8QDuTXqtKLOU77mgR0= ccf9c0fb92e9157bcda2b167de6fe44f610643036c7b69863ea5d3896cc0aa96 -
+pkg cosmic-greeter-leandros 1.12.0-r1 leandros Q1YY3vHC0NmEidyzbJBaGdF939W3Q= 079beebe191575f1f8faeeae79ad9e0179acf141bba28c5e7dbdc96e8674e4d4 -
 pkg cosmic-icons 1.12.0-r0 community Q1vxHiuOwnhyfMb5uR73bQ88fGq18= 8c0bdc9a809b4e110a9f38a9be11a54aad8db82545d662685a2b211e311ad77c -
 pkg cosmic-idle-leandros 1.12.0-r1 leandros Q1Fbs17IdOZJFMyLWtvJyRztTXmrQ= 6ff3a99cb89fc1766c17b586311b70a96221c58c76b21f7c47c2280710eb105d -
 pkg cosmic-initial-setup 1.12.0-r0 community Q1e+GH0FnHXF7drhn3Hz4KyQsZreY= c61fc2cfc4fe8542c69e853fe05839019f0e4242a05c9c7af25bc653dccd6ff3 -
 pkg cosmic-launcher 1.12.0-r0 community Q18M49PO3FFUdJrM8aQn/YS5Rp6DA= 84386b194206e525a029e9cb15c6b8534faa14d0390fb32538e553fe0cf663fd -
-pkg cosmic-leandros 1.12.0-r2 leandros Q1UlYfZMzlhmYa6ygehQOr6JbotGs= 8f31ca4497d9d4a3a3e15e248943a5ff1ac63938a0cae8c289391ff3d21799af -
+pkg cosmic-leandros 1.12.0-r3 leandros Q1mW2pjWLODJd+/pw2TVsfiZ30SM0= 4a4c8910dbd84ee99cedcfa227a3dab6b7e86f220feb931ec0ccd4eeaa9a9854 -
 pkg cosmic-monitor 1.12.0-r0 community Q1MO1v0b86+I4nizAqKwMvJgczxW4= 282a9544dcdcd1c0010b964bff2a7949b45a795b487840fd6bf45a9f8e049356 -
 pkg cosmic-notifications-leandros 1.12.0-r1 leandros Q1rSv4+ZgylUllp9UWKxIFFAYdkME= 18e65c487532c1470c214cc32fecf9ea990eb494732bdc77ad99794574deb576 -
 pkg cosmic-osd-leandros 1.12.0-r1 leandros Q1s+7wrmeumKJnp9es6/dQF5qIn0k= a7d8304d1ac29ccfee168b092005ac2c03cbe0694f51f97c5ae934585941e203 -
@@ -380,4 +380,4 @@ held so:libudev.so.1 libgudev
 held so:libudev.so.1 libinput-libs
 held so:libudev.so.1 rpi-ffmpeg9-libs
 held so:libudev.so.1 v4l-utils
-generated 4d65de5fd9373b5ba82ef0d4a3e2bf823ef4c18851aef326f7bc299c6eac6937
+generated fa09125bff40d656eb968089fa18c252e484d7bc8d05d0a9599c6e2b65f29c94
