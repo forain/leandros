@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""oomsplittest - runtests gives oomtest its own 1G boot (host-only, no boot).
+
+The VM is stubbed. Checks which commands run in which boot, the guest RAM and cmdline of each, the single combined
+footer, and that a failure or a failed boot in either part fails the run. Usage: oomsplittest.py [arch] (ignored)
+"""
+import contextlib, io, os, re, shutil, subprocess, sys, tempfile
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+tmp = tempfile.mkdtemp(prefix="oomsplittest-")
+for k in ("LEANDROS_QEMU_MEM", "LEANDROS_DISK_IMAGE", "LEANDROS_RUN_CMDLINE", "RUNTESTS_SHARDS", "RUNTESTS_VIRGL", "RUNTESTS_DURATIONS"):
+    os.environ.pop(k, None)
+os.environ["LEANDROS_RUN_ID"] = f"oomsplit{os.getpid()}"
+os.environ["FFSESSION_OUT"] = tmp
+import driver, runtests
+
+fails = 0
+def check(name, ok, info=""):
+    global fails
+    print(("PASS " if ok else "FAIL ") + name + ("" if ok else f" {info}"))
+    fails += not ok
+
+boots, bad_cmd, bad_mem = [], None, None
+def fake_boot(*a, **k):
+    mem = os.environ.get("LEANDROS_QEMU_MEM")
+    boots.append({"mem": mem, "cmdline": os.environ.get("LEANDROS_RUN_CMDLINE", ""), "cmds": []})
+    return mem != bad_mem or bad_mem is None
+def fake_serial(c, timeout=0, arch=None, raw=False):
+    if c.startswith("grep '^# sigfast'"):
+        return {"rc": 0, "status": "ok", "secs": 0.0, "output": "miss 0"}
+    boots[-1]["cmds"].append(c)
+    return {"rc": 1 if c == bad_cmd else 0, "status": "ok", "secs": 0.0, "output": "x\n"}
+class FakeSub:
+    def __getattr__(self, n): return getattr(subprocess, n)
+    @staticmethod
+    def run(*a, **k): return subprocess.CompletedProcess(a, 0, "", "")
+runtests.boot_and_login = fake_boot
+driver.serial_run = fake_serial
+driver._qemu_pid = lambda: 1
+runtests.subprocess = FakeSub()
+runtests.save_evidence = lambda *a, **k: None
+runtests.record_durations = lambda *a, **k: None
+
+def run(*args, arch="x86_64"):
+    boots.clear()
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = runtests.main([arch, "t"] + list(args), _claimed=True)
+    t = out.getvalue()
+    return rc, t, re.findall(r"^boots failed: .*$", t, re.M)
+
+try:
+    two = ("--suite", "taskmax", "--suite", "oomtest", "--suite", "pidwrap", "--suite", "cdev")
+    want = [c for s in ("taskmax", "pidwrap", "cdev") for c in runtests.SUITES[s]]
+    for a in ("x86_64", "aarch64"):
+        rc, t, foot = run(*two, arch=a)
+        check(f"{a} two boots, nothing dropped", [b["cmds"] for b in boots] == [want, ["/bin/oomtest"]], boots)
+        check(f"{a} RAM 16G then 1G", [b["mem"] for b in boots] == ["16G", "1G"], boots)
+        check(f"{a} cmdline of part 1 stays there", "cdev.selftest" in boots[0]["cmdline"] and "cdev.selftest" not in boots[1]["cmdline"], boots)
+        check(f"{a} one footer, PASS", rc == 0 and foot == ["boots failed: 0/2; overall: PASS"] and t.rstrip().endswith(foot[0]), foot)
+        check(f"{a} one === line per command", len(re.findall(r"^=== ", t, re.M)) == len(want) + 1, t)
+    check("results under the tag dir", os.path.exists(f"{tmp}/tests-t/results.txt") and os.path.exists(f"{tmp}/tests-t/oomtest/results.txt"))
+    check("environment restored", "LEANDROS_QEMU_MEM" not in os.environ and "LEANDROS_RUN_CMDLINE" not in os.environ)
+    for bad_cmd in ("/bin/pidwraptest", "/bin/oomtest"):
+        rc, t, foot = run(*two)
+        check(f"{bad_cmd} failing fails the run", rc != 0 and foot == ["boots failed: 0/2; overall: FAIL"], foot)
+    bad_cmd = None
+    for bad_mem in ("16G", "1G"):
+        rc, t, foot = run(*two)
+        check(f"failed {bad_mem} boot fails the run", rc != 0 and foot == ["boots failed: 1/2; overall: FAIL"], foot)
+    bad_mem = None
+    rc, t, foot = run("--suite", "oomtest")
+    check("oomtest alone", rc == 0 and len(boots) == 1 and boots[0]["mem"] == "1G" and boots[0]["cmds"] == ["/bin/oomtest"] and len(foot) == 1, boots)
+    rc, t, foot = run("--suite", "oomtest", "/bin/sigtest")
+    check("oomtest plus a raw command", rc == 0 and [b["cmds"] for b in boots] == [["/bin/sigtest"], ["/bin/oomtest"]], boots)
+    rc, t, foot = run(*two, "--list")
+    check("--list names every command, no boot", not boots and sorted(t.split("\n")[:-1]) == sorted(want + ["/bin/oomtest"]), t)
+    open(f"{tmp}/only", "w").write("/bin/oomtest\n")
+    rc, t, foot = run(*two, "--only", f"{tmp}/only")
+    check("--only", rc == 0 and [b["cmds"] for b in boots] == [["/bin/oomtest"]] and len(foot) == 1, boots)
+    rc, t, foot = run(*two, "--skip", f"{tmp}/only")
+    check("--skip", rc == 0 and [b["cmds"] for b in boots] == [want] and len(foot) == 1, boots)
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+print("OOMSPLITTEST: " + ("PASS" if not fails else f"FAIL {fails}"))
+sys.exit(1 if fails else 0)

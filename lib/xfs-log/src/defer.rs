@@ -214,7 +214,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             rmaps.push(RmapWork { op: RmapOp::Map, e: b.e, owner: b.ino, off: rmap_pack(b.off, flags) });
             delta = b.e.len as i64;
         } else {
-            let gone = fk.cut(b.off, b.e.len as u64);
+            let gone = fk.cut(b.off, b.e.len as u64)?;
             if gone.len() != 1 || gone[0].fsb != self.fsb(&b.e) || gone[0].len != b.e.len || gone[0].unw != b.unw {
                 return Err(LogError::Corrupt("bui: unmap does not match a mapping"));
             }

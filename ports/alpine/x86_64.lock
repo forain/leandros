@@ -67,9 +67,9 @@ pkg fd 10.5.1-r0 community Q1yb65zsZMl0F/q+Rt55JqLGwa+Yk= 6cc7e694aac74295a08de6
 pkg ffmpeg-libavcodec 9.1-r1 community Q1+XioEFMMTwBmxVrChCvcjzQlApM= b9509e5beaf8710361ddcd9adf145c24100fec7451bda83357312455fcf788d9 -
 pkg ffmpeg-libavutil 9.1-r1 community Q1AGwygrZEV2orzar3eUb3LW1wSPo= dea68905808318528c5a1dc917ac45fcd7d8299c360af095bb47c642edafaea2 -
 pkg ffmpeg-libswresample 9.1-r1 community Q1+Q1buu4MupgucHJ5KTy9wJ8sT1c= 879aac4f26f55560739232c2306753dac8e5c4fe8567992def6f0c258ba7e780 -
-pkg ffmpeg8-libavcodec 8.1.4-r0 community Q1UuQf9zicIhXbXlpYkkRQtyaWPM0= 2ac813bb9da761a61886181db952514fac0dd1d4a3b8f563580218fa7fe63de3 -
-pkg ffmpeg8-libavutil 8.1.4-r0 community Q1pW0me7Oea3SIbGjUI8yjGb/au4s= ec477e5e78f997b64d5d5e781b18283d5347d09b882fde6e0dadcf686818501f -
-pkg ffmpeg8-libswresample 8.1.4-r0 community Q1OxeZHarDwXz8eN+96KMzrxIen2I= d2dd026dbe8233888faf61b96586ba336fd040a1d7c66336d9d6be51f6120bd7 -
+pkg ffmpeg8-libavcodec 8.1.4-r1 community Q1DAe+3A8vHZnp/v5FnO9xye4wjpk= ecc99ea0594e0d0afc2ccb2f1e24eeaf78ca20976a87cefbca04998006170b34 -
+pkg ffmpeg8-libavutil 8.1.4-r1 community Q1Afe9Jn598aur3uDu/P9E31F1RCY= 4ffeee5e5f0b6f293700856552b8fee5fa79c0df621085ee9ada9708177bc39d -
+pkg ffmpeg8-libswresample 8.1.4-r1 community Q1HeuwBAH+bAEn+FnSFtgBHLKGy7s= b60f6cd3907a676f835985cae71895e170b49f292fb2aa7f3dc71ef463ad1c00 -
 pkg fftw-single-libs 3.3.11-r0 main Q14H8bBpwYobozwBJZzOVQXBtOMJo= 5982c6ef720e7cabfad3d56c7ab1b024db53be79e40f03d48e6e5ddbf5f2dc3a -
 pkg file 5.48-r0 main Q19jvcKtQsBf89SKXgAcfIj5BKesM= e6a970a657e0f766b0004e78a77a1b24ebb2ab04834570f88646edff96c4c807 -
 pkg firefox 162.0.1-r0 community Q1BGNfnP6wRtVdqPRIXsrKhh2iiHU= 414dee6e3c8576b549e4b44753c360c79d9e0633620e8a52589488cca4f0d2dd -
@@ -239,7 +239,7 @@ pkg libxt 1.3.1-r0 main Q1Cdj3DjjL3ovWwcMUP+3naIUEnyA= 59d24507e2929be8d29d77692
 pkg libxtst 1.2.6-r0 main Q1nla4pL4wAe3n7jSKhvYwwrI+xBY= 395f72ec79dc526dd1368f68f6054e86e1b77c2270842d13597ffdc7fbc38dc6 -
 pkg libxv 1.0.13-r0 main Q1PPOj2piHRZc8nddp3tRlXzxysHM= e0a6a0568ece70d61991d6f2fd2a2c2f64f5ce37422e723e558b15cfefa00f72 -
 pkg linux-pam 1.7.3-r0 main Q1gElDKqfQUKJoUMPrL5nC+dJjS2w= 4d6df64d6449b7fd13f618a9781641c71d746df1dd13f1f9635769383db00ce8 -
-pkg llvm23-libs 23.1.7-r1 main Q12vA1S5EXgiC6LEwpHzAbDkehXIo= 42a79021cca12f7fbcafa3152ec537b3ae4f53c16eef6fe088e8420578a034e1 -
+pkg llvm23-libs 23.1.8-r0 main Q1dBbf/rYxQ4jyb1iX2iirxBIjubA= 09a992e4bc9d9b47f0246808c3fc0e2e2e5d0efdb62ea747281aa032483b0522 -
 pkg lz4-libs 1.10.0-r1 main Q1rQ4N4dAIFFeH+QOR3IUw1ewbiWE= b726e9e6399219631d35cf23ddfbeab29e31cb93d64d0dad628a33246a1d7890 -
 pkg mesa-leandros 26.3.2-r0 leandros Q1IRkyyRwZLvtu6KbxxWf84jH/1Bs= e3dcbde8907953ec40640ad42931e8908facecedc0e697bfc263ea54e10275fb -
 pkg mesa-leandros-dri-gallium 26.3.2-r0 leandros Q1ob8S+xCYsB/XCU34/qRlW+XvYTo= 18345a323fc5850856220db80b84fb08e00fb29cb89110407e6661e968901d21 -
@@ -286,7 +286,7 @@ pkg rav1e-libs 0.8.1-r0 community Q1Mwixa1py40Cw5mUs450R9RwR4u8= 03d1c8d1e7ccba8
 pkg readline 8.3.3-r1 main Q1vkhXGViu0Rh/9cQPKCM/YkGCyiU= a0facde0de1a476438b099ffd85393aef0a2c1e0966dd6017941d44361803aed -
 pkg ripgrep 16.0.0-r0 community Q1aMh8LbWtLyFby0zNTbOeB2nCGjU= 3c918bb4a278c6aac55f7a08a6f9b70c59c7d34bcc1d42005e0a422a9bf689c5 -
 pkg runit 2.3.1-r0 community Q1QXDh3z2acp/RTJ9c/RSbDU0d80Y= f2180d0247f533fa56a04d0719cf37175b2192f428d4842307fbc0d16d25f698 -
-pkg scudo-malloc 23.1.7-r0 main Q16tB/TMX2pwpcm1Pl3BvAA78XnEo= e6c33f8adef55667e144f9a752bb8d7370cf2409339b713e58a6e6f7494aebf8 -
+pkg scudo-malloc 23.1.8-r0 main Q16266a02psxKt2xtykjAYQBEDTGA= bcf02497656736f80efbaebfb08912f46d5cb02cf910313ff83a6801dcd7423a -
 pkg shadow-libs 4.20.5-r0 community Q1zLuogxZ8fFtKYn3RRvs3UtUaItU= 29db9a95d298b3f5656a85aac0c07e9f1637b43f9021f97b2f96016ca2935ee1 -
 pkg shadow-subids 4.20.5-r0 community Q11DKNP1GvwvuSE4zypIqktcGU4CU= e4d4d92b79bc00b0ce39f82f10a88c4af81c2447fd76e9879ed4dbe4fe0ef757 -
 pkg shared-mime-info 2.4-r8 main Q1SesfC44tfeZc/C0wyh6cw+awui8= b01635754f4763d17cf7bde660a699f71df02d8c2b72d9be8234dda3ddce5087 post-deinstall,trigger
@@ -372,4 +372,4 @@ held so:libudev.so.1 cosmic-settings-daemon
 held so:libudev.so.1 libgudev
 held so:libudev.so.1 libinput-libs
 held so:libudev.so.1 v4l-utils
-generated fa09125bff40d656eb968089fa18c252e484d7bc8d05d0a9599c6e2b65f29c94
+generated 4d65de5fd9373b5ba82ef0d4a3e2bf823ef4c18851aef326f7bc299c6eac6937

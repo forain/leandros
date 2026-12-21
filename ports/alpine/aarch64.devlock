@@ -3,10 +3,10 @@
 pkg dbus-dev 1.16.6-r0 main Q1DRwZNZVGu9rqaT33INaq06KTRKI= a1eb2802e29520dc9b710afb2a85e3d3d57dccef76fa0d0024c75749df0c7d6a -
 pkg libdisplay-info-dev 0.3.0-r1 main Q1AW4kDdm5uH1kpP7UNzvj3CVIUVI= 1575c52a596dc21c29f7a56a4f8c687e94ab722bedcee5f54c41c4a0e28412b5 -
 pkg libevdev-dev 1.13.6-r0 community Q16nKfL1iAO8RS8filkFGZzB9BPyw= 11cba5a5b2c1987b9dcda2723f8a6f80360ac8323b5d824fcc5f19b21f4ea41a -
-pkg libinput-dev 1.32.0-r0 community Q1k/uqI3P7XRUdSY49KE7gY4cX+m0= 6dd12befd95fec91d6ff78306f9b6e511bea04c59bd949b9efad8b9776df9100 -
+pkg libinput-dev 1.33.0-r0 community Q1ZoU8KpA8QDATbA3Kl4VN2BPolYg= 3a8cc23eae0f1cbc92a392bb5a662f52452f0d4bb75c0f057736f74d231036c9 -
 pkg libxkbcommon-dev 1.13.2-r1 main Q1YomKfxvIHeHZA/mGzfWIVbIfC2M= 47c882c115607a761fd5a32b7daad6460f3c880e613246438b28516fdb07563a -
 pkg mesa-leandros-dev 26.3.2-r0 leandros Q1j1FfTwjfrLPcSz5qIN1wnuOcYCM= 15ccab84b57761c4dff4731ef918d41b5c14493c74d057116d01a3d07c01e529 -
 pkg mtdev-dev 1.1.7-r0 community Q1bWQpop1X59b9SzoF50rA5F2JmNg= b7a1138d9e0c9b3a66593c11c93cd3552519f857f9c31b8c9771a9b28b2a7e64 -
 pkg pixman-dev 0.46.4-r0 main Q1LHgaLkp7/s9FpoUmf9z53eJBJtA= 2c6cd2c1e397305868430c74ce347e21c385b30e0f3ca82a7eeb7e614bac1036 -
-pkg vulkan-headers 1.4.360-r0 main Q1vgsOcnw9bU5hfyTGFSK4Vb3NGLA= a851cf2c5ea3c3612957dea5f1b62338f0f1a28387178cf7a831f62416d3b9da -
-pkg vulkan-loader-dev 1.4.360-r0 main Q1ohXd1WUNLoNgC1vnEYHwmLkH2EQ= fcecc052b51df93370c98da217a2f463a99032d05e16f8661dbdee5896c9756a -
+pkg vulkan-headers 1.4.372-r0 main Q1YgYpuvS8v9YU2Cb1muJcvbcbsZQ= 059fdec19a0cc7d24ea54cf1497727e9e7de4320008b3ecf94c0fa1fdfd7c90f -
+pkg vulkan-loader-dev 1.4.372-r0 main Q1av8F8/2MGOJxjWtQrY8eD33qER4= 6f2dd364f071b3bdf147a4c8209f7b1dc561ea01c27e05ab1828b20378777a56 -

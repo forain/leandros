@@ -149,7 +149,7 @@ pub fn create<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], mode: u16, uid:
     let is_dir = kind == S_IFDIR;
     let dir = Dir::load(xl, dp)?;
     let ft = ftype_of_mode(mode);
-    dir.clone().add(DEnt { name: name.to_vec(), ino: WIDE, ftype: ft })?;
+    dir.try_clone()?.add(DEnt { name: name.to_vec(), ino: WIDE, ftype: ft })?;
     let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::create(xl, dp)?, Resv::Normal)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
@@ -177,7 +177,7 @@ pub fn create<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], mode: u16, uid:
             return Err(e);
         }
     };
-    let mut nd = dir.clone();
+    let mut nd = dir.try_clone()?;
     nd.add(DEnt { name: name.to_vec(), ino, ftype: ft })?;
     if is_dir {
         let empty = Dir::new_empty(a.xl, ino, dp)?;
@@ -207,7 +207,7 @@ pub fn link<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], ino: u64, now: No
         return Err(LogError::NotFound);
     }
     let dir = Dir::load(xl, dp)?;
-    let mut nd = dir.clone();
+    let mut nd = dir.try_clone()?;
     nd.add(DEnt { name: name.to_vec(), ino, ftype: ftype_of_mode(mode) })?;
     let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::link(xl, dp)?, Resv::Normal)?;
     let mut d = Dfops::new();
@@ -234,7 +234,7 @@ pub fn unlink<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Re
     if e.ftype == FT_DIR {
         return Err(LogError::IsDir);
     }
-    let mut nd = dir.clone();
+    let mut nd = dir.try_clone()?;
     nd.remove(name)?;
     let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::unlink(xl, dp)?, Resv::Free)?;
     let mut d = Dfops::new();
@@ -266,7 +266,7 @@ pub fn rmdir<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Res
     if !Dir::load(xl, e.ino)?.is_empty() {
         return Err(LogError::NotEmpty);
     }
-    let mut nd = dir.clone();
+    let mut nd = dir.try_clone()?;
     nd.remove(name)?;
     let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::unlink(xl, dp)?, Resv::Free)?;
     let mut d = Dfops::new();
@@ -294,7 +294,7 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
     let same = odp == ndp;
     let od = Dir::load(xl, odp)?;
     let src = od.lookup(oname).ok_or(LogError::NotFound)?;
-    let nd0 = if same { od.clone() } else { Dir::load(xl, ndp)? };
+    let nd0 = if same { od.try_clone()? } else { Dir::load(xl, ndp)? };
     let dst = nd0.lookup(nname);
     if same && oname == nname {
         return Ok(());
@@ -342,16 +342,16 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
         }
     }
     // plan every directory before the transaction dirties anything
-    let mut od1 = od.clone();
+    let mut od1 = od.try_clone()?;
     od1.remove(oname)?;
-    let mut nd1 = if same { od1.clone() } else { nd0.clone() };
+    let mut nd1 = if same { od1.try_clone()? } else { nd0.try_clone()? };
     if dst.is_some() {
         nd1.remove(nname)?;
     }
     nd1.add(DEnt { name: nname.to_vec(), ino: src.ino, ftype: src.ftype })?;
     let moved = if src_dir && !same {
         let s0 = Dir::load(xl, src.ino)?;
-        let mut s1 = s0.clone();
+        let mut s1 = s0.try_clone()?;
         if xl.dir_break != 5 {
             s1.set_parent(ndp)?;
         }

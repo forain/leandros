@@ -252,7 +252,11 @@ impl<T, R: RelaxStrategy> Once<T, R> {
             let finish = Finish {
                 status: &self.status,
             };
-            let val = match f() {
+            // The initialiser runs as a lock holder: everyone else spins until it is done.
+            crate::held::rw(true);
+            let r = f();
+            crate::held::rw(false);
+            let val = match r {
                 Ok(val) => val,
                 Err(err) => {
                     // If an error occurs, clean up everything and leave.

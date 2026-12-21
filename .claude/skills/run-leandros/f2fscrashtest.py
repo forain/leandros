@@ -69,6 +69,8 @@ os.environ["LEANDROS_RUN_ID"] = f"{caller}-f2fscr" if caller else "f2fscr"
 os.environ.pop("LEANDROS_USB_STICK", None)
 sys.path.insert(0, HERE)
 import driver  # noqa: E402
+import linuxtool  # noqa: E402
+linuxtool.install_infra_hook()
 
 
 def relabel(img):
@@ -108,33 +110,30 @@ def keep_failed(out, img, tag, seed, params, arch):
 
 
 def linux_recover(img, out, it):
-    """Hand the crashed image to Linux on the box; returns (ok, detail). The image is
-    replaced by Linux's recovered + unmounted result."""
-    sys.path.insert(0, os.path.join(REPO, "scripts", "f2fslx"))
-    import interop
-    interop.LOCK = os.environ.get("F2FSINTEROP_LOCK", interop.LOCK)
-    rd = f"/tmp/f2fscrlx-{os.getpid()}-{it}"
+    """Hand the crashed image to real Linux (linuxtool: native tools, a Linux VM for the mount); returns (ok, detail).
+    The image is replaced by Linux's recovered + unmounted result."""
+    f0 = img + ".f0"
     try:
-        interop.box(f"mkdir -p {rd}")
-        if not interop.push(img, f"{rd}/c.img"):
-            return False, "push failed"
-        rc, o = interop.box(f"""cd {rd}; cp --sparse=always c.img f0.img; timeout 300 fsck.f2fs --dry-run f0.img </dev/null >f0.txt 2>&1; echo FSCK0_RC=$?
-mkdir -p m; echo LXMARK_{os.getpid()}_{it} | sudo tee /dev/kmsg >/dev/null
-if sudo mount -o loop c.img m; then echo LX_MOUNT_OK; sync; sudo umount m && echo LX_UMOUNT_OK; else echo LX_MOUNT_FAIL; fi
-sudo dmesg | sed -n '/LXMARK_{os.getpid()}_{it}/,$p' > dm.txt; grep -E 'recover_|f2fs.*(error|corrupt|invalid|Failed)' dm.txt | head -6
-timeout 300 fsck.f2fs --dry-run c.img </dev/null >f1.txt 2>&1; echo FSCK1_RC=$?; grep -E '^\[FSCK\]|Fail|\[ASSERT\]' f1.txt | head -4""", 900)
+        subprocess.run(["cp", "--sparse=always", img, f0], check=True)
+        r0 = linuxtool.run(["fsck.f2fs", "--dry-run", f0], [f0])
+        m = linuxtool.mount_run(img, "f2fs", "true", writable=True)
+        rec = [l for l in m.kernel_log.splitlines() if re.search(r"recover_|f2fs.*(error|corrupt|invalid|Failed)", l)][:6]
+        r1 = linuxtool.run(["fsck.f2fs", "--dry-run", img], [img])
+        fl = [l for l in (r1.stdout + r1.stderr).splitlines() if re.search(r"^\[FSCK\]|Fail|\[ASSERT\]", l)][:4]
+        o = (f"FSCK0_RC={r0.rc}\n{'LX_MOUNT_OK' if 'LT_MOUNT_OK' in m.stdout else 'LX_MOUNT_FAIL'}\n"
+             f"{'LX_UMOUNT_OK' if 'LT_UMOUNT_OK' in m.stdout else 'LX_UMOUNT_FAIL'}\n" + "\n".join(rec + fl)
+             + f"\nFSCK1_RC={r1.rc}\n")
         print("    linux:", " | ".join(l.strip()[:110] for l in o.splitlines() if l.strip())[-420:], flush=True)
         with open(os.path.join(out, f"linux-{it}.txt"), "w") as f:
-            f.write(o)
+            f.write(o + "\n--- dmesg ---\n" + m.kernel_log + "\n--- fsck after ---\n" + r1.stdout + r1.stderr)
         if "LX_MOUNT_OK" not in o or "LX_UMOUNT_OK" not in o:
             return False, "Linux mount/umount failed"
-        if "FSCK1_RC=0" not in o:
+        if r1.rc != 0:
             return False, "fsck.f2fs after Linux recovery rc != 0"
-        if not interop.fetch(f"{rd}/c.img", img):
-            return False, "fetch failed"
         return True, ""
     finally:
-        interop.box(f"rm -rf {rd}")
+        if os.path.exists(f0):
+            os.unlink(f0)
 
 
 def unsplice(s):
@@ -349,15 +348,12 @@ def main(argv):
     if mkfs_v:
         sys.path.insert(0, os.path.join(REPO, "scripts", "f2fslx"))
         import interop
-        interop.LOCK = os.environ.get("F2FSINTEROP_LOCK", interop.LOCK)
         mo, _mnt, *sz = interop.VARIANTS[mkfs_v]
-        rd = f"/tmp/f2fscrmk-{os.getpid()}"
-        rc, o = interop.box(f"mkdir -p {rd}; cd {rd}; truncate -s {sz[0] if sz else '64M'} m.img; "
-                            f"mkfs.f2fs -q -f -l {LABEL} {mo} m.img")
-        if rc != 0 or not interop.fetch(f"{rd}/m.img", img):
-            interop.box(f"rm -rf {rd}")
-            sys.exit(f"mkfs variant {mkfs_v} failed: {o.strip()[-200:]}")
-        interop.box(f"rm -rf {rd}")
+        with open(img, "wb") as f:
+            f.truncate(int(sz[0][:-1]) << {"M": 20, "G": 30}[sz[0][-1]] if sz else 64 << 20)
+        r = linuxtool.run(["mkfs.f2fs", "-q", "-f", "-l", LABEL, *mo.split(), img], [img], writable=True)
+        if r.rc != 0:
+            sys.exit(f"mkfs variant {mkfs_v} failed: {(r.stdout + r.stderr).strip()[-200:]}")
         print(f"f2fscrashtest: volume from Linux mkfs.f2fs variant {mkfs_v} ({mo or 'defaults'})", flush=True)
     else:
         subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img,

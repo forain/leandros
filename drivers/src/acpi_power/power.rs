@@ -91,6 +91,11 @@ unsafe impl Send for Wrap {}
 
 fn log(s: &str) { crate::kdiag::emit_logonly(s); }
 /// Console + klog (the one-time discovery summary).
+/// EC reads that failed (the AML sees 0). Counted under STATE's lock, so a difference belongs to one evaluation.
+static EC_READ_FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Set once by `init`, so that asking for them never waits for a running evaluation.
+static N_BATS: AtomicUsize = AtomicUsize::new(0);
+static HAS_AC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static EC_FAIL_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 fn say(s: &str) { crate::kdiag::emit(s); }
 fn now_ns() -> u64 { crate::kdiag::now_ns() }
@@ -225,7 +230,7 @@ impl Host for KHost {
             aml::SPACE_EC => {
                 let mut v = 0u64;
                 for i in 0..(width / 8) as u64 {
-                    let b = match ec::read((addr + i) as u8) { Some(b) => b, None => { if !EC_FAIL_LOGGED.swap(true, Ordering::Relaxed) { say(&format!("acpi: EC read of {:#04x} FAILED (reads as 0; further failures counted in timeouts)\n", addr + i)); } 0 } };
+                    let b = match ec::read((addr + i) as u8) { Some(b) => b, None => { EC_READ_FAILS.fetch_add(1, Ordering::Relaxed); if !EC_FAIL_LOGGED.swap(true, Ordering::Relaxed) { say(&format!("acpi: EC read of {:#04x} FAILED (reads as 0; further failures counted in timeouts)\n", addr + i)); } 0 } };
                     v |= (b as u64) << (8 * i);
                 }
                 v
@@ -452,6 +457,8 @@ pub fn init(rsdp: u64, hhdm: u64) {
         if st.fixed_slp { String::from("fixed") } else { path(st.slpbtn, &ns) },
         path(st.video, &ns), st.levels.len(), pm1a_evt, gpe0, gpe0_len));
     st.ns = ns;
+    N_BATS.store(st.bats.len(), Ordering::Release);
+    HAS_AC.store(st.ac.is_some(), Ordering::Release);
     *STATE.lock() = Some(Wrap(st));
     if let Some(b) = battery(0) {
         say(&format!("acpi: BAT0 present={} status={} capacity={}% now={} full={} design={} rate={} mV={} model={:?} rechargeable={}\n",
@@ -479,13 +486,15 @@ pub fn with_ns<T>(f: impl FnOnce(&mut Ns, &mut dyn Host) -> T) -> Option<T> {
     with(|s, h| f(&mut s.ns, h))
 }
 
-pub fn battery_count() -> usize { with(|s, _| s.bats.len()).unwrap_or(0) }
-pub fn ac_present() -> bool { with(|s, _| s.ac.is_some()).unwrap_or(false) }
+pub fn battery_count() -> usize { N_BATS.load(Ordering::Acquire) }
+pub fn ac_present() -> bool { HAS_AC.load(Ordering::Acquire) }
 
 pub fn ac_online() -> Option<bool> {
     with(|s, h| {
         let a = s.ac?;
-        s.ns.eval_child(h, a, "_PSR", &[]).and_then(|v| v.as_int()).map(|v| v != 0)
+        let f0 = EC_READ_FAILS.load(Ordering::Relaxed);
+        let on = s.ns.eval_child(h, a, "_PSR", &[]).and_then(|v| v.as_int()).map(|v| v != 0);
+        if EC_READ_FAILS.load(Ordering::Relaxed) != f0 { None } else { on }
     }).flatten()
 }
 
@@ -511,9 +520,11 @@ pub fn battery(idx: usize) -> Option<BatteryInfo> {
     with(|s, h| {
         let b = s.bats.get_mut(idx)?;
         let dev = b.dev;
+        let f0 = EC_READ_FAILS.load(Ordering::Relaxed);
+        let ec_ok = || EC_READ_FAILS.load(Ordering::Relaxed) == f0;
         let sta = if s.ns.child(dev, "_STA").is_some() { s.ns.eval_child(h, dev, "_STA", &[]).and_then(|v| v.as_int()).unwrap_or(0x1F) } else { 0x1F };
         let mut out = BatteryInfo { present: sta & 0x10 != 0, ..Default::default() };
-        if !out.present { b.info = None; return Some(out); }
+        if !out.present { b.info = None; out.valid = ec_ok(); return Some(out); }
         if b.info.is_none() || now_ns().wrapping_sub(b.info_at) > 60_000_000_000 {
             let bix = if s.ns.child(dev, "_BIX").is_some() { s.ns.eval_child(h, dev, "_BIX", &[]).and_then(|v| v.elements()) } else { None };
             let (info, is_bix) = match bix {
@@ -524,7 +535,9 @@ pub fn battery(idx: usize) -> Option<BatteryInfo> {
             b.bix = is_bix;
             b.info_at = now_ns();
         }
-        let info = b.info.clone()?;
+        let Some(info) = b.info.clone() else { return Some(out) };
+        // Figures read through a failing EC are zeros: use them once at most, never for the next minute.
+        if !ec_ok() { b.info = None; }
         let o = if b.bix { 1 } else { 0 };
         let norm = |x: u64| if x >= 0xFFFF_FFFF { 0 } else { x * 1000 };
         out.energy_units = int_at(&mut s.ns, h, &info, o) == 0;
@@ -545,7 +558,8 @@ pub fn battery(idx: usize) -> Option<BatteryInfo> {
             // Some firmware reports a negative (16-bit two's complement) rate.
             let rate = if rate & 0x8000 != 0 && rate < 0x10000 { 0x10000 - rate } else { rate };
             out.rate = norm(rate);
-            out.now = norm(int_at(&mut s.ns, h, &bst, 2));
+            let remaining = int_at(&mut s.ns, h, &bst, 2);
+            out.now = norm(remaining);
             out.voltage_now = norm(int_at(&mut s.ns, h, &bst, 3));
             if out.full > 0 { out.capacity = ((out.now * 100 + out.full / 2) / out.full).min(100) as u32; }
             out.status = if state & 1 != 0 { ST_DISCHARGING }
@@ -553,6 +567,9 @@ pub fn battery(idx: usize) -> Option<BatteryInfo> {
                 else if out.full > 0 && out.capacity >= 95 { ST_FULL }
                 else if out.full > 0 { ST_NOT_CHARGING }
                 else { ST_UNKNOWN };
+            // 0xFFFFFFFF = "unknown" (ACPI 10.2.2.6), which `norm` turns into 0: not an empty battery.
+            out.valid = remaining < 0xFFFF_FFFF && ec_ok();
+            if remaining >= 0xFFFF_FFFF { out.status = ST_UNKNOWN; }
         }
         Some(out)
     }).flatten()
@@ -690,7 +707,15 @@ pub struct SleepAml {
     pub dropped: u32,
 }
 
-pub fn pause_poll(on: bool) { PAUSED.store(on, Ordering::Relaxed); }
+pub fn pause_poll(on: bool) {
+    PAUSED.store(on, Ordering::Relaxed);
+    // Back from sleep: the battery was read in another life (a charger may have come or gone since).
+    if !on { RESUMES.fetch_add(1, Ordering::Relaxed); crate::power_sysfs::invalidate(); SEQ.fetch_add(1, Ordering::Relaxed); }
+}
+static RESUMES: AtomicU64 = AtomicU64::new(0);
+/// Ends of a sleep transition so far.
+pub fn resumes() -> u64 { RESUMES.load(Ordering::Relaxed) }
+pub fn poll_paused() -> bool { PAUSED.load(Ordering::Relaxed) }
 
 fn snap() -> [u32; 48] { let mut a = [0u32; 48]; for (i, c) in CNT.iter().enumerate() { a[i] = c.load(Ordering::Relaxed); } a }
 

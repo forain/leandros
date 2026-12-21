@@ -3,7 +3,7 @@
 // the OS and not of the libc or the tool. Output: one JSON object per line.
 //   forkx <secs> [dyn-helper] [big-helper]: pinned/dynamic/big-image fork+exec rows (minflt_per_op); bignop
 //   syscall | ctxsw | futex | fork | exec | mmap | fault | clock | sleepjitter
-//   memcpy | stream [threads]
+//   memcpy | stream [threads] | thread <secs> | spawnk <secs> [n=1000]
 //   udprr-server P | udprr H P size secs | tcprr-server P | tcprr H P size secs
 //   tcpsrv P | tcp H P secs threads S|R
 //   udpsink P secs | udpblast H P size secs
@@ -272,6 +272,44 @@ static void b_forkmap(double d) {
     }
     if (n) emit("fork_filemap_wait", "\"us_per_op\":%.1f,\"sum\":%u", (double)(now_ns() - t0) / (double)n / 1000.0, sum);
     munmap((void *)m, len); close(fd);
+}
+
+static void *thr_nop(void *a) { return a; }
+static void b_thread(double d) {
+    uint64_t t0 = now_ns(), n = 0;
+    while (now_ns() - t0 < (uint64_t)(d * 1e9)) {
+        pthread_t t;
+        if (pthread_create(&t, 0, thr_nop, 0)) { emit("pthread_create_join", "\"error\":\"create failed\""); return; }
+        pthread_join(t, 0);
+        n++;
+    }
+    emit("pthread_create_join", "\"us_per_op\":%.1f", (double)(now_ns() - t0) / (double)n / 1000.0);
+}
+
+// spawnk: N processes alive at once (each parked in read()), then all released and reaped. Fixed N, so two kernels do the
+// same work; repeated for at least `d` seconds (one round minimum).
+static void b_spawnk(double d, int n) {
+    if (n <= 0) n = 1000;
+    pid_t *p = calloc((size_t)n, sizeof *p);
+    uint64_t tf = 0, tr = 0, rounds = 0, t0 = now_ns();
+    int fd[2], bad = !p;
+    while (!bad && (rounds == 0 || now_ns() - t0 < (uint64_t)(d * 1e9))) {
+        if (pipe(fd)) { bad = 1; break; }
+        uint64_t a = now_ns();
+        int k = 0;
+        for (; k < n; k++) {
+            if ((p[k] = fork()) == 0) { char c; close(fd[1]); while (read(fd[0], &c, 1) > 0) {} _exit(0); }
+            if (p[k] < 0) { bad = 1; break; }
+        }
+        uint64_t b = now_ns();
+        close(fd[1]); close(fd[0]);
+        for (int i = 0; i < k; i++) { int st; if (waitpid(p[i], &st, 0) != p[i] || st) bad = 1; }
+        tf += b - a; tr += now_ns() - b; rounds++;
+    }
+    free(p);
+    if (bad) { emit("spawnk", "\"error\":\"fork or wait failed\""); return; }
+    double ops = (double)rounds * n * 1000.0;
+    emit("spawnk", "\"n\":%d,\"us_per_op\":%.2f,\"fork_us_per_op\":%.2f,\"reap_us_per_op\":%.2f", n, (double)(tf + tr) / ops, (double)tf / ops, (double)tr / ops);
 }
 
 static void b_mmap(double d) {
@@ -1142,6 +1180,8 @@ int main(int argc, char **argv) {
     else if (IS("ctxsw_pinned")) ctxsw(dur_arg(argc > 2 ? argv[2] : 0), 1);
     else if (IS("futex")) b_futex(dur_arg(argc > 2 ? argv[2] : 0));
     else if (IS("fork")) { b_fork(dur_arg(argc > 2 ? argv[2] : 0), 0); b_fork(dur_arg(argc > 2 ? argv[2] : 0), 1); b_forkmap(dur_arg(argc > 2 ? argv[2] : 0)); }
+    else if (IS("thread")) b_thread(dur_arg(argc > 2 ? argv[2] : 0));
+    else if (IS("spawnk")) b_spawnk(dur_arg(argc > 2 ? argv[2] : 0), argc > 3 ? atoi(argv[3]) : 0);
     else if (IS("mmap")) b_mmap(dur_arg(argc > 2 ? argv[2] : 0));
     else if (IS("mmapmt")) b_mmapmt(dur_arg(argc > 2 ? argv[2] : 0), argc > 3 ? atoi(argv[3]) : 0);
     else if (IS("fault")) b_fault();

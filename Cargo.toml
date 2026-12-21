@@ -79,6 +79,7 @@ members = [
     "modules/virtio-blk",
     "modules/virtio-keyboard",
     "modules/usb-hid",
+    "modules/usbfs",
     "modules/usb-storage",
     "modules/bt",
     "modules/virtio-net",

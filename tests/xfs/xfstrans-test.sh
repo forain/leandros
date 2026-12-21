@@ -18,7 +18,13 @@ OUT="${OUT:-$W/results.txt}"; : > "$OUT"
 host="$(rustc -vV | sed -n 's/^host: //p')"
 ( cd "$XFS_HERE/../.." && cargo build -p xfs-log --example xfstrans --example xlog --release --target "$host" -q ) || xfs_die "build failed"
 T="$XFS_HERE/../../target/$host/release/examples"
-[ -f "$XFS_IMG_DIR/xs.img" ] && ( cd "$XFS_HERE/../.." && XFS_TEST_IMG="$XFS_IMG_DIR/xs.img" cargo test -p xfs-log --release --target "$host" -q 2>&1 | grep -E 'test result|FAILED|panicked' | sort | uniq -c ) 
+# the host tests need the populated image of factory.sh; on a bare mkfs image they are skipped (the crash matrix runs on either)
+hostrc=0
+if [ -f "$XFS_IMG_DIR/xs.img" ] && [ "$(xfs_db -r -c 'sb 0' -c 'p icount' "$XFS_IMG_DIR/xs.img" | awk '{print $3}')" -gt 64 ]; then
+  ( cd "$XFS_HERE/../.." && XFS_TEST_IMG="$XFS_IMG_DIR/xs.img" cargo test -p xfs-log --release --target "$host" --no-fail-fast -q > "$W/cargo-all.txt" 2>&1 ) || hostrc=1
+  grep -E 'test result|FAILED|panicked' "$W/cargo-all.txt" | sort | uniq -c
+  [ $hostrc = 0 ] || echo "FAIL: cargo test -p xfs-log"
+else echo "SKIP: host tests (no populated $XFS_IMG_DIR/xs.img, run factory.sh)"; fi
 export T W OUT XFS_HERE XFS_IMG_DIR
 xs0="$XFS_IMG_DIR/xs.img"; [ -f "$xs0" ] || "$XFS_HERE/mkimg.sh" xs "$xs0" >/dev/null
 # the crash base is a private copy in the Linux-normalised state (see xfs_normalize_img in lib.sh)
@@ -52,6 +58,7 @@ one() {
 # scenario case: SCEN SEED K MODE (K and MODE chosen by the generator below)
 scencase() {
   sc="$1"; s="$2"; k="$3"; mode="$4"; base="$xs"
+  case "$sc" in b*w) base="$wb";; esac   # the first checkpoint runs over the end of the log
   export XFSTRANS_SCEN="$sc"
   runcase "$s" "$base" "$sc" "$k" "-" "$mode" "$sc-$s-$k"
 }
@@ -113,13 +120,23 @@ for sd in 1 2; do
 done
 # k=6354 of lap seed 1 was a BadCrc refusal before the head search compared LSNs
 echo "lap 1 6354 1" >> "$SC"
+# AIL batches of 512 and checkpoints of several 32 KiB records: every journal event (BATCH_K="" skips)
+for sc in ${BATCH_K-b511w b512 b513w b1030w}; do
+  b="$xs"; case "$sc" in *w) b="$wb";; esac
+  ev="$(XFSTRANS_SCEN=$sc "$T/xfstrans" events "$b" 4 | awk '{print $2}')"
+  for k in $(seq 0 "$ev"); do echo "$sc 4 $k $((k % 3))" >> "$SC"; done
+done
+# the first records of a checkpoint that crosses the end of the log, torn in different ways (seeds 3, 7 and 11: 1 KiB records)
+if [ -n "${BATCH_K-x}" ]; then
+  for sc in b513w b1030w; do for sd in 2 3 6 7 8 9 10 11; do for k in 1 2 3 4 5 6 7 8; do echo "$sc $sd $k 1" >> "$SC"; done; done; done
+fi
 # equal lines (evenly spaced points of a short run) would race on the same image files
 awk '!seen[$0]++' "$SC" > "$SC.u" && mv "$SC.u" "$SC"
 NS=$(wc -l < "$SC")
 xargs -P "$JOBS" -L1 bash -c 'scencase "$@"' _ < "$SC"
 np=$(grep -c '^PASS seed' "$OUT"); nc=$(grep -c '^PASS clean' "$OUT")
 echo "crash matrix: Linux replays ours $np/$((N + NS)) ($N random + $NS scenario cases), clean unmount mounts clean + repair -n clean $nc/4"
-rc=0; grep -q -E '^(FAIL|ERR)' "$OUT" && rc=1
+rc=$hostrc; grep -q -E '^(FAIL|ERR)' "$OUT" && rc=1
 # a case that died without a line (an image that could not be unmounted) is not a pass
 [ "$np" = "$((N + NS))" ] && [ "$nc" = 4 ] || rc=1
 # lane xfsalloc: the same matrix over allocate/free workloads (own script, own work dir); XFSALLOC=0 skips
