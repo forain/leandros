@@ -71,6 +71,7 @@ extern "C" fn ks_copy_raw(dst: *mut u8, src: *const u8, len: usize) -> usize { u
 extern "C" fn ks_flush(p: *mut u8, len: usize) { KSTORE.flush(p, len) }
 extern "C" fn ks_critical(enter: u32) { KSTORE.critical(enter != 0) }
 extern "C" fn ks_oom_stall() -> u32 { KSTORE.oom_stall() as u32 }
+extern "C" fn ks_fatal() -> u32 { KSTORE.fatal() as u32 }
 
 static KSTORE_OPS: KStoreOps = KStoreOps {
     size: core::mem::size_of::<KStoreOps>() as u32, _pad: 0,
@@ -81,7 +82,7 @@ static KSTORE_OPS: KStoreOps = KStoreOps {
     take_dirty: ks_take_dirty, still_dirty: ks_still_dirty, mkclean: ks_mkclean, writeback_done: ks_writeback_done,
     dirty_pages: ks_dirty_pages, dirty_in: ks_dirty_in, invalidate_range: ks_invalidate_range,
     invalidate_clean_range: ks_invalidate_clean_range, dirty_limit: ks_dirty_limit, drop_file: ks_drop_file, wait: ks_wait,
-    copy_raw: ks_copy_raw, flush: ks_flush, critical: ks_critical, oom_stall: ks_oom_stall,
+    copy_raw: ks_copy_raw, flush: ks_flush, critical: ks_critical, oom_stall: ks_oom_stall, fatal: ks_fatal,
 };
 
 #[no_mangle]

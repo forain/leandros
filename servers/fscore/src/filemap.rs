@@ -110,10 +110,10 @@ pub trait PageStore: Sync {
     /// let the OOM policy act. True: retry; false: give up with ENOMEM (this task is being killed,
     /// or nothing can be killed).
     fn oom_stall(&self) -> bool { false }
+    /// This task has a fatal signal pending (a stalled writer must stop writing back and exit).
+    fn fatal(&self) -> bool { false }
     /// Monotonic nanoseconds (bounds the OOM stall); 0 = no clock, the stall then gives up at once.
     fn now_ns(&self) -> u64 { 0 }
-    /// Free memory is below the reserve: a refused fill is a real shortage, not a cache policy limit.
-    fn mem_short(&self) -> bool { true }
     /// Copy kernel -> user-or-kernel `dst` / user-or-kernel `src` -> kernel `dst`; bytes NOT copied.
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize;
     fn copy_from(&self, dst: *mut u8, src: *const u8, len: usize) -> usize;
@@ -462,7 +462,8 @@ fn fill_write(fm: &Fm, ino: Ino, key: u64, pg: u64, mode: Mode, poff: usize, src
     -> Result<usize, FillErr>
 {
     let st = fm.store;
-    if !st.make_room(1, false) { return Err(FillErr::NoRoom); }
+    // A write cannot be served uncached: it uses the fault policy (only a real shortage refuses).
+    if !st.make_room(1, true) { return Err(FillErr::NoRoom); }
     let (token, _) = st.begin_fill(key, pg, 1).ok_or(FillErr::Retry)?;
     let (base, got_pages) = st.alloc_run(1);
     if got_pages == 0 { st.abort_fill(key, token, pg, 1); return Err(FillErr::NoRoom); }
@@ -542,17 +543,17 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
                         Ok(c) => { prefilled = Some(c); continue; }
                         Err(FillErr::Retry) | Err(FillErr::Resize) | Err(FillErr::Eof) => { st.wait(); continue; }
                         Err(FillErr::NoRoom) => {
-                            // Throttle and write back, then let the OOM killer act instead of failing a
-                            // healthy writer; bounded, and ENOMEM once this task is itself the victim.
+                            // A real shortage (the reserve). tmpfs holds a spin lock around this write, so it
+                            // never waits here: memfs retries with nothing held. Others write back (the own
+                            // file too: a `Back` filesystem's `writepages` must never take the inode write
+                            // lock) and let the OOM killer act, bounded to ~5 s without progress. A killed
+                            // writer leaves at once: its memory may be what everyone waits for.
+                            if mem || st.fatal() { break Err(ENOMEM); }
                             attempts -= 1;
-                            balance_dirty(fm, Some(key));
+                            if writeback_sb(fm, WB_BATCH * 4).0 > 0 { stalls = 0; stall_end = 0; continue; }
                             st.wait();
                             stalls += 1;
                             if stalls > 8 {
-                                // A refusal by policy (cap / floor) or with memory above the reserve
-                                // gives the old answer; a real shortage waits for the OOM killer, but
-                                // only ~5 s: a victim blocked on this io_lock cannot exit.
-                                if mem || !st.mem_short() { break Err(ENOMEM); }
                                 let now = st.now_ns();
                                 if stall_end == 0 { stall_end = now + 5_000_000_000; }
                                 if now == 0 || now > stall_end || !st.oom_stall() { break Err(ENOMEM); }

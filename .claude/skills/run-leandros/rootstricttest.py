@@ -73,7 +73,8 @@ def make_stick(arch, path, guid, extra_mib=0):
     total = size + (2 + extra_mib) * MIB
     with open(path, "wb") as f:
         f.truncate(total)
-    subprocess.run(["sgdisk", "-n", "1:2048:0", "-t", "1:8300", "-u", f"1:{guid}", path],
+    subprocess.run([sys.executable, os.path.join(REPO, "scripts", "sparseimg.py"), "gpt", path,
+                    "--type", "0FC63DAF-8483-4772-8E79-3D69D8477DE4", "--part-guid", guid],
                    check=True, capture_output=True)
     copy_sparse(root, path, MIB)
 

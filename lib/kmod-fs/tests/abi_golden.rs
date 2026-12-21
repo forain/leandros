@@ -46,8 +46,8 @@ fn render() -> String {
     fields!(o, KStoreOps: size, _pad, read_cache_enabled, file_size, set_size, pin_run, unpin, page_ptr, ra_window, ra_window_read,
         make_room, begin_fill, alloc_run, free_run, end_fill, abort_fill, truncate, extend, note_size, update_cached, mark_dirty,
         take_dirty, still_dirty, mkclean, writeback_done, dirty_pages, dirty_in, invalidate_range, invalidate_clean_range,
-        dirty_limit, drop_file, wait, copy_raw, flush, critical);
-    fields!(o, KChrOps: size, _pad, open, read, write, poll, close);
+        dirty_limit, drop_file, wait, copy_raw, flush, critical, oom_stall, fatal);
+    fields!(o, KChrOps: size, flags, open, read, write, poll, close, ioctl);
     fields!(o, KChrFd: open_id, _pad, ctx);
     fields!(o, KLayer: size, port, ops, sb, fs_id, root, ctx, read, notify, release, real);
     fields!(o, KOvlStage: size, nlayers, has_upper, has_work, userxattr, want_ro, cx);

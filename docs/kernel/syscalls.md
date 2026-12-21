@@ -136,7 +136,7 @@ Kernel keyrings and `statmount`/`listmount` answer `ENOSYS` without a log line, 
 - No vDSO: `clock_gettime` and `gettimeofday` are real syscalls. On AArch64 a one-page `rt_sigreturn` trampoline is mapped at `0x7fff_ff00_0000` instead (musl installs handlers without `SA_RESTORER`).
 - `getcpu` reports CPU 0; `sched_setaffinity` is accepted and ignored ([scheduler.md](scheduler.md#affinity)).
 - Several pointer arguments are still validated only shallowly (ioctl `arg` for block/DRM/tty, `getdents64`/`getcwd` buffers checked for one byte, `mount`, the `memfd_create` name), and some server paths still dereference user memory under their own locks (lane uptrfault's list); a bad pointer there kills the caller instead of returning `EFAULT`.
-- epoll: nested-epoll `ELOOP` and `EPOLLEXCLUSIVE` `EINVAL` checks are missing (a nested registration does follow its instance across `dup`/`close`, see [event-loop.md](event-loop.md#nested-epoll-follows-the-instance-not-the-number)); `CLOSE_RANGE_UNSHARE` in a multithreaded caller lets siblings see the closes ([TODO.md](../../TODO.md)).
+- epoll: nested-epoll `ELOOP` and `EPOLLEXCLUSIVE` `EINVAL` checks are missing (a nested registration does follow its instance across `dup`/`close`, see [event-loop.md](event-loop.md#nested-epoll-follows-the-instance-not-the-number)); `CLOSE_RANGE_UNSHARE` in a multithreaded caller lets siblings see the closes (tracked on the [project board](https://github.com/users/forain/projects/1)).
 
 ## Code and tests
 

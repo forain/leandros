@@ -31,14 +31,28 @@ use crate::task::{self, DEFAULT_SIGACTION};
 fn report_task_table_full() {
     use core::sync::atomic::{AtomicBool, Ordering};
     static REPORTED: AtomicBool = AtomicBool::new(false);
-    if REPORTED.swap(true, Ordering::Relaxed) {
-        return;
-    }
     extern "C" {
         fn arch_serial_putc(c: u8);
         fn print_number(n: u32);
     }
     let (len, cap) = super::task_census();
+    if mm::tasktab::grow_fails() != 0 && cap < crate::runqueue::MAX_TASKS {
+        // A failed grow (out of memory), not MAX_TASKS: say so with its own
+        // once-per-boot latch, and leave REPORTED for a real MAX_TASKS hit.
+        static OOM_REPORTED: AtomicBool = AtomicBool::new(false);
+        if OOM_REPORTED.swap(true, Ordering::Relaxed) { return; }
+        for &b in b"\n[SCHED] task table full at " {
+            unsafe { arch_serial_putc(b) };
+        }
+        unsafe { print_number(len as u32) };
+        for &b in b" tasks: growing it failed (out of memory); fork/clone return EAGAIN\n" {
+            unsafe { arch_serial_putc(b) };
+        }
+        return;
+    }
+    if REPORTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
     for &b in b"\n[SCHED] task table FULL: " {
         unsafe { arch_serial_putc(b) };
     }
@@ -576,7 +590,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
 
         crate::prof::stamp(49);
         child.exit_signal = opts.exit_signal;
-        let mut rq = super::RUN_QUEUE.lock();
+        let mut rq = super::lock_rq_room(1);
         if opts.share_fs { join_fs_group(&mut rq, parent_pid, &mut child); }
         if let Some(p) = rq.find_pid(parent_pid) { child.seccomp.inherit_from(&p.seccomp); }
         if super::group_exiting_locked(&rq, parent_pid) {
@@ -953,7 +967,7 @@ pub fn clone_thread(
         // fork/vfork, anything for clone, 0 for none); a thread never does.
         child.mm_borrowed = flags & CLONE_THREAD == 0 && flags & CLONE_VM != 0;
         child.exit_signal = if flags & CLONE_THREAD == 0 { (flags & 0xff) as u8 } else { 0 };
-        let mut rq = super::RUN_QUEUE.lock();
+        let mut rq = super::lock_rq_room(1);
         if flags & CLONE_FS != 0 { join_fs_group(&mut rq, parent_pid, &mut child); }
         if let Some(p) = rq.find_pid(parent_pid) { child.seccomp.inherit_from(&p.seccomp); }
         if super::group_exiting_locked(&rq, parent_pid) {

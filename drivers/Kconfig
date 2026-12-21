@@ -79,7 +79,7 @@ config MT7921
 	  14c3:0608 / 14c3:7961. Without mt7921.sim=1 it stays dormant on a real card (identifies it, logs,
 	  touches nothing). mt7921.sim=1 runs the operational-mode bring-up against the in-kernel mock, which
 	  needs the MT7961 firmware files from ports/alpine/firmware.list on the root. Bare-metal bring-up is not
-	  enabled yet (TODO.md, MT7921).
+	  enabled yet (project board, MT7921).
 
 config WIFI_SIM
 	bool "Simulated Wi-Fi device (testing)"

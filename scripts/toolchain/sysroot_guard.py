@@ -25,7 +25,22 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 SCAN = ("userland", "servers", "lib", "ports")
 
 
-def toolchain_root():
+def lock_key(repo=None):
+    """First 12 hex of sha256(ports/alpine/toolchain.lock): the sysroot dir name suffix (env.sh TC_LOCK_KEY)."""
+    try:
+        with open(os.path.join(repo or REPO, "ports", "alpine", "toolchain.lock"), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:12]
+    except OSError:
+        return "missing"
+
+
+def toolchain_root(repo=None):
+    """<llvm-musl>/lock-<key>: one sysroot per toolchain.lock, so trees on different locks never share a dir."""
+    base = _toolchain_base()
+    return os.path.join(base, "lock-" + lock_key(repo)) if base else None
+
+
+def _toolchain_base():
     t = os.environ.get("LEANDROS_TOOLCHAIN")
     if t:
         return t
@@ -39,7 +54,7 @@ def toolchain_root():
 
 
 def _files(arch, repo):
-    tc = toolchain_root()
+    tc = toolchain_root(repo)
     out = []
     if tc:
         base = os.path.join(tc, arch)
