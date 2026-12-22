@@ -1913,7 +1913,9 @@ pub fn fd_table_shared(pid: u32) {
 /// its slot would go to the next open, and the call would read, write or store its position there. The last user frees it.
 pub struct PosGuard { file: Option<VnodeKind>, _lock: ofd::PosGuard }
 impl PosGuard {
-    pub const NONE: PosGuard = PosGuard { file: None, _lock: ofd::PosGuard::NONE };
+    // Not a constant: that would be copied as a block from read-only memory, for every read and write of a pipe.
+    #[inline(always)]
+    pub const fn none() -> PosGuard { PosGuard { file: None, _lock: ofd::PosGuard::NONE } }
     /// Take the reference (fd table lock held). The task must run on until it is dropped: `must_finish_begin`.
     fn hold(kind: VnodeKind) -> PosGuard {
         sched::ksync::must_finish_begin();
@@ -1951,29 +1953,31 @@ impl Drop for PosGuard {
 pub fn fd_pos_lock(pid: u32, fd: usize, dir: bool) -> Result<(PosGuard, bool), isize> {
     let mut tbls = TblSlot::new();
     match find_tbl(sched::tgid_of(pid), &mut tbls) {
-        Some(t) if t.fds.used(fd) => pos_enter(tbls, fd, dir),
-        _ => Ok((PosGuard::NONE, false)),
+        Some(t) if t.fds.used(fd) => pos_enter(&mut tbls, fd, dir),
+        _ => Ok((PosGuard::none(), false)),
     }
 }
 
-/// [`fd_pos_lock`] of the open descriptor `fd` of the table locked in `tbls`, which it unlocks.
+/// [`fd_pos_lock`] of the open descriptor `fd` of the table locked in `tbls`. It unlocks the table before it waits; when
+/// there is nothing to lock the table stays locked. `tbls` is not taken by value, nor the entry copied, before it is
+/// known that there is a position: a pipe would pay for both.
 #[inline(always)]
-fn pos_enter(mut tbls: TblSlot, fd: usize, dir: bool) -> Result<(PosGuard, bool), isize> {
+fn pos_enter(tbls: &mut TblSlot, fd: usize, dir: bool) -> Result<(PosGuard, bool), isize> {
     const O_NONBLOCK: u32 = 0o4000;
-    let none = |nb| Ok((PosGuard::NONE, nb));
     let tbl = tbls.get();
     let multi = tbl.multi;
-    let FdEntry { kind, flags, ofd: id, .. } = tbl.fds[fd];
-    let nb = flags & O_NONBLOCK != 0;
-    if !matches!(kind, VnodeKind::MountedFile { .. } | VnodeKind::TmpFile { .. } | VnodeKind::RamFile { .. } | VnodeKind::SysBlock { .. })
-        || !(dir || multi || ofd::pos_shared(id)) { return none(nb); }
-    let Some(l) = ofd::pos_pin(id) else { return none(nb) };
-    let mut g = if multi { PosGuard::hold(kind) } else { PosGuard::NONE };
-    drop(tbls);
+    let e = &tbl.fds[fd];
+    let nb = e.flags & O_NONBLOCK != 0;
+    if !matches!(e.kind, VnodeKind::MountedFile { .. } | VnodeKind::TmpFile { .. } | VnodeKind::RamFile { .. } | VnodeKind::SysBlock { .. })
+        || !(dir || multi || ofd::pos_shared(e.ofd)) { return Ok((PosGuard::none(), nb)); }
+    let kind = e.kind;
+    let Some(l) = ofd::pos_pin(e.ofd) else { return Ok((PosGuard::none(), nb)) };
+    let mut g = if multi { PosGuard::hold(kind) } else { PosGuard::none() };
+    tbls.release();
     if let VnodeKind::MountedFile { port, file_id } = kind {
         if fscore::fast::remote(port) && fscore::fast::open_flags(port, file_id as u64) & fscore::OpenFlags::STREAM != 0 {
             ofd::pos_unpin(l);
-            return none(nb);
+            return Ok((PosGuard::none(), nb));
         }
     }
     g._lock = ofd::pos_lock(l).ok_or(-4isize)?;
@@ -1993,7 +1997,8 @@ pub fn lseek(pid: u32, fd: usize, off: u64, whence: usize) -> isize {
     if alone && !matches!(kind, VnodeKind::MountedFile { .. }) {
         return reply_val(&lseek_in(&mut tbls, tgid, fd, off as i64, whence as u32)) as isize;
     }
-    let _pos = match pos_enter(tbls, fd, false) { Ok(g) => g, Err(e) => return e };
+    let _pos = match pos_enter(&mut tbls, fd, false) { Ok(g) => g, Err(e) => return e };
+    tbls.release(); // nothing to lock: still locked
     if let (VnodeKind::MountedFile { port, file_id }, true) = (kind, whence <= 1) {
         if let Some(Some(p)) = fscore::serve::with_direct_hit(port, |sv| sv.seek_fid(file_id as u64, off, whence == 1).map(Some), |_| None) { return p as isize; }
     }

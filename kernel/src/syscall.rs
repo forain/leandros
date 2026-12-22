@@ -8740,7 +8740,7 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: bool) -> isize
 
         _ => {
             trace_fd_route(fd, "vfs");
-            let (_pos, nonblock) = if held { (vfs::PosGuard::NONE, vfs::fd_nonblock(pid, fd)) }
+            let (_pos, nonblock) = if held { (vfs::PosGuard::none(), vfs::fd_nonblock(pid, fd)) }
                 else { match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e } };
             let _append = if held { None } else { append_lock_for(pid, fd).map(|m| m.lock()) };
             let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, count as u64]);
