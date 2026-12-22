@@ -123,7 +123,7 @@ def kernel_triggers(var, arch, env, clone):
     """Start a build after each edit and stop it when cargo begins with the kernel crate."""
     target = os.path.join(var, f"target/build-{arch}-standard")
     e = dict(os.environ, LEANDROS_APK_LOCKED="1", KMOD_ONLY="1", **env)
-    subprocess.run(["cp", "-pR", *clone, target, target + ".kept"], check=True)
+    subprocess.run([*clone, target, target + ".kept"], check=True)
     for kind, path, text, want in kernel_inputs(arch):
         with Edited(var, path, text, old=kind.startswith("aged_")):
             p = subprocess.Popen(["./scripts/build-all.sh", "--arch", arch], cwd=var, env=e, stdout=subprocess.PIPE,
@@ -140,7 +140,7 @@ def kernel_triggers(var, arch, env, clone):
         check(f"kernel_{'rebuilt_after' if want else 'kept_after'}_{kind}_change", hit == want and (hit or rc == 0), tail)
         if hit:   # the stopped compile left the crate dirty
             shutil.rmtree(target)
-            subprocess.run(["cp", "-pR", *clone, target + ".kept", target], check=True)
+            subprocess.run([*clone, target + ".kept", target], check=True)
     shutil.rmtree(target + ".kept")
 
 
@@ -183,8 +183,8 @@ def main(argv):
     os.makedirs(var)
     try:
         ents = [os.path.join(SRC, n) for n in sorted(os.listdir(SRC)) if n not in ("logs", ".git") and not n.startswith(".busy")]
-        clone = ["-c"] if sys.platform == "darwin" else ["--reflink=auto"]
-        r = subprocess.run(["cp", "-pR", *clone, *ents, var + "/"], capture_output=True, text=True, errors="replace")
+        clone = ["/bin/cp", "-pRc"] if sys.platform == "darwin" else ["cp", "-a", "--reflink=auto"]   # PATH may have GNU cp on a Mac
+        r = subprocess.run([*clone, *ents, var + "/"], capture_output=True, text=True, errors="replace")
         check("copy_of_the_tree", r.returncode == 0, r.stderr)
         if r.returncode:
             return 1
