@@ -191,7 +191,15 @@ def check(label, want, t):
     return data
 
 
-ok = False
+def host_reason(text):
+    """gpu-env's own verdict when the host GL cannot carry wgpu (GLES below 3.1 or no storage buffers), or None: it then starts
+    the apps on the CPU and every one of them is red for that single reason."""
+    m = re.findall(r"gpu-env: \S+ GLES (\S+) SSBO blocks (vs=\d+ fs=\d+) wgpu=0\b", text)
+    return m and ("host GL is GLES %s, SSBO blocks %s: wgpu needs GLES 3.1 with storage buffers, so gpu-env put the apps on the CPU. "
+                  "This host needs another QEMU (macOS: scripts/mac-qemu-gpu/build.sh --angle-vulkan)" % m[-1]) or None
+
+
+ok, reason = False, None
 try:
     log("start", cb.drv("start", ARCH, "--virgl")[-120:].replace("\n", " | "))
     log("login", cb.drv("login", "root", "root", timeout=900)[-60:].replace("\n", " | "))
@@ -218,6 +226,8 @@ try:
     data = check("session", SESSION, 120)
     cb.save("1-apps")
     red = [x for x in results if x[2]]
+    if red:
+        reason = host_reason(sh("grep -a 'wgpu=' /tmp/greeter.log", 30)["output"])
     ok = not red and bool(results)
     if NEG:
         neg = [p for p in (data or ([], {}))[0] if is_neg(p)]
@@ -233,5 +243,7 @@ except Exception as e:  # noqa: BLE001
     log("FAIL exception", repr(e))
 finally:
     log("stop", cb.drv("stop")[-60:].strip())
+    if reason and not ok:
+        log("REASON", reason)
     log("RESULT", "PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)
