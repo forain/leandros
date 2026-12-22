@@ -286,7 +286,7 @@ impl fscore::fast::FastFs for ServeFast {
     fn fsync_file(&self, port: u32, file_id: u64, datasync: bool) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
         match sv.file_info(file_id) {
-            Some((ino, false, fh, ..)) => match sv.fs.fsync(fscore::Ino(ino), fh, datasync) { Ok(()) => 0, Err(e) => e.neg() as isize },
+            Some((_, false, ..)) => match sv.fsync_fid(file_id, datasync) { Ok(()) => 0, Err(e) => e.neg() as isize },
             _ => -9,
         }
     }
@@ -298,6 +298,7 @@ impl fscore::fast::FastFs for ServeFast {
     }
     fn page_mkwrite_sleep(&self, port: u32, ino: u64, pgoff: u64) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -5 };
+        let _ch = sv.changing();
         if sv.is_ro() { return -30; } // a mapping that outlived the remount or the reboot's finalise
         match sv.fs.page_mkwrite(fscore::Ino(ino), pgoff, &fscore::Cx::root()) { Ok(()) => 0, Err(e) => e.neg() as isize }
     }
@@ -411,8 +412,10 @@ fn serve_mount_pinned(
     let remote = fs.info().features.has(fscore::FsFeatures::REMOTE);
     let fs_wpolicy_back = fs.info().wpolicy == fscore::WritePolicy::Back;
     let fs_rdonly = fs.info().features.has(fscore::FsFeatures::RDONLY);
+    let local_rw = !remote && !ro && !fs_rdonly && fs.info().wpolicy != fscore::WritePolicy::Memory;
     let fs_for_bind = fs.clone();
     let sv = fscore::serve::Serve::new(fs, mp);
+    if local_rw { sv.set_local_rw(); }
     fs_for_bind.bind_serve(Arc::downgrade(&sv) as alloc::sync::Weak<dyn core::any::Any + Send + Sync>);
     // xfs: the port handler is plain `Serve::handle`, so the VFS may open/stat/close without a message (knob `xfs.direct=0` = old path).
     // serve.fastw=0: pwrite/fstat of this mount's files take the message path again (A/B knob).
@@ -430,7 +433,7 @@ fn serve_mount_pinned(
     if remote { start_remote_flusher(); }
     // Writable local Back mounts (a server whose `writepages` writes the device) have their own flusher thread: a FUSE daemon
     // that does not answer must not stop them, nor a stuck disk the FUSE mounts.
-    if !remote && !ro && fs_wpolicy_back && !fs_rdonly { start_local_flusher(); }
+    if local_rw && fs_wpolicy_back { start_local_flusher(); }
     Ok(port)
 }
 
@@ -549,12 +552,13 @@ pub fn finalize_serve_mounts() -> Vec<(alloc::string::String, fscore::syncer::Ou
 }
 
 /// `RemountFn` of the generic Serve types: going read-only writes everything back and has the server finish (the same steps
-/// as an unmount, the mount stays); EBUSY with a file open for writing, and any error leaves the mount read-write.
+/// as an unmount, the mount stays); EBUSY with a file open for writing, and any error leaves the mount read-write. No type can
+/// go read-write yet: EROFS, so that the caller is not told of a change that did not happen.
 pub(crate) fn remount_serve(_prefix: &str, port: u32, ro: bool, _flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
-    if !ro { return None; } // no type can go read-write yet: the caller's answer is what it was without this hook
     let sv = fscore::serve::get(port)?;
+    if !ro { return Some(if sv.is_ro() { -30 } else { 0 }); }
     if sv.is_ro() || sv.info.features.has(fscore::FsFeatures::REMOTE) { return Some(0); }
-    Some(match sv.prepare_ro() { Ok(()) => 0, Err(e) => e.neg() as isize })
+    Some(match sv.prepare_ro() { Ok(()) => { vfs_server::set_mount_rdonly_by_port(port, true); 0 } Err(e) => e.neg() as isize })
 }
 
 /// Start the write-back task of REMOTE file systems (first remote mount).

@@ -269,6 +269,175 @@ fn a_fatal_signal_stops_sync_but_not_the_teardown() {
     assert_eq!(e.dirty_of(7), 0, "umount by a killed process loses nothing");
 }
 
+// ── data loss is reported, a busy writer does not hold the sync ───────────────────────────────
+
+/// One dirty page of file `f` (inode 2) of the mount, through the mount's own page-cache keys.
+fn dirty_f(ram: &Arc<RamFs>, st: &MemStore) {
+    let maps = Mappings::new();
+    let fm = Fm { store: st, aops: &**ram, maps: &maps, sb: SB, policy: WritePolicy::Back };
+    let buf = vec![3u8; P];
+    assert_eq!(filemap::write(&fm, Ino(2), &Cx::root(), 0, 0, buf.as_ptr(), P), P as isize);
+}
+
+#[test]
+fn a_page_that_cannot_be_written_fails_sync_finalize_and_remount_ro() {
+    let e = env(256);
+    e.dirty(7, 1);
+    e.ram.probe.wp_fail.store(ENOSPC.0, SeqCst);
+    assert_eq!(syncer::sync_mount(&e.fm(), &*e.ram, true), Err(ENOSPC), "the page is clean and lost: never Ok");
+    assert_eq!(e.dirty_of(7), 0);
+    assert_eq!(*e.log().last().unwrap(), "sync(wait)", "the rest is committed all the same");
+    assert_eq!(syncer::sync_mount(&e.fm(), &*e.ram, true), Ok(()), "nothing left to lose");
+    e.dirty(7, 1);
+    e.ram.probe.wp_fail.store(EIO.0, SeqCst);
+    assert_eq!(syncer::sync_mount_final(&e.fm(), &*e.ram), Err(EIO));
+    // reboot: reported, and the server is not told that the volume is complete
+    let (ram, sv, st) = serve_env();
+    dirty_f(&ram, &st);
+    ram.probe.wp_fail.store(EIO.0, SeqCst);
+    assert_eq!(sv.finalize_with(&st), Err(EIO));
+    assert_eq!(ram.probe.log.lock().clone(), vec!["wp", "sync(wait)"], "no finish");
+    // remount read-only: refused, still writable
+    let (ram, sv, st) = serve_env();
+    dirty_f(&ram, &st);
+    ram.probe.wp_fail.store(EIO.0, SeqCst);
+    assert_eq!(sv.prepare_ro_with(&st), Err(EIO));
+    assert!(!sv.is_ro());
+    assert!(!ram.probe.log.lock().contains(&"finish"));
+    // umount
+    dirty_f(&ram, &st);
+    assert_eq!(sv.umount_sync_with(&st), Err(EIO));
+}
+
+#[test]
+fn a_sync_ends_while_pages_are_dirtied_again_and_misses_none() {
+    // every write-back of inode 7 dirties its first 100 pages again (more than a batch); 7 has one more page behind them
+    let st = Arc::new(MemStore::new(1024));
+    let e = env(8);
+    let maps = Mappings::new();
+    let fm = Fm { store: &*st, aops: &*e.ram, maps: &maps, sb: SB, policy: WritePolicy::Back };
+    let buf = vec![1u8; 101 * P];
+    for (ino, n) in [(7, 101), (8, 1)] { assert_eq!(filemap::write(&fm, Ino(ino), &Cx::root(), 0, 0, buf.as_ptr(), n * P), (n * P) as isize); }
+    let (k7, k8) = (fm.key(Ino(7)).unwrap(), fm.key(Ino(8)).unwrap());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (s2, c2) = (st.clone(), calls.clone());
+    let phys: Vec<usize> = { let mut v = Vec::new(); st.take_dirty(k7, k7, true, 100, &mut v); for d in &v { st.writeback_done(d, false); } v.iter().map(|d| d.phys).collect() };
+    *e.ram.probe.on_wp.lock() = Some(Arc::new(move |ino, _| {
+        if c2.fetch_add(1, SeqCst) < 2000 && ino == 7 { for (pg, &ph) in phys.iter().enumerate() { s2.mark_dirty(k7, pg as u64, ph); } }
+    }));
+    assert_eq!(syncer::sync_mount(&fm, &*e.ram, true), Ok(()));
+    assert!(calls.load(SeqCst) <= 4, "each page once, not until the writer stops: {} calls", calls.load(SeqCst));
+    let mut left = Vec::new();
+    st.take_dirty_from(k7, 100, k8, 9, &mut left);
+    assert!(left.is_empty(), "the page behind the busy ones and the next file were written");
+    assert!(st.dirty_of(k7) > 0, "control: the busy pages are dirty again");
+}
+
+#[test]
+fn a_sync_ends_while_a_file_grows() {
+    let st = Arc::new(MemStore::new(4096));
+    let e = env(8);
+    let (ram2, s2, calls) = (e.ram.clone(), st.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let grow = move |n: u64| {
+        let maps = Mappings::new();
+        let fm = Fm { store: &*s2, aops: &*ram2, maps: &maps, sb: SB, policy: WritePolicy::Back };
+        let b = vec![1u8; P];
+        assert_eq!(filemap::write(&fm, Ino(7), &Cx::root(), n * P as u64, n * P as u64, b.as_ptr(), P), P as isize);
+    };
+    grow(0);
+    let c2 = calls.clone();
+    *e.ram.probe.on_wp.lock() = Some(Arc::new(move |_, _| { let n = c2.fetch_add(1, SeqCst) as u64; if n < 2000 { grow(n + 1); } }));
+    let maps = Mappings::new();
+    let fm = Fm { store: &*st, aops: &*e.ram, maps: &maps, sb: SB, policy: WritePolicy::Back };
+    assert_eq!(syncer::sync_mount(&fm, &*e.ram, true), Ok(()));
+    assert!(calls.load(SeqCst) <= 4, "{} calls", calls.load(SeqCst));
+}
+
+// ── fsync of one file ────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn fsync_writes_the_files_pages_and_reports_the_flushers_error_once_per_open() {
+    let (ram, sv, st) = serve_env();
+    sv.set_local_rw();
+    let a = sv.open_direct(&FakeHost, b"/f", 2, 1).unwrap() as u64;
+    let b = sv.open_direct(&FakeHost, b"/f", 2, 1).unwrap() as u64;
+    dirty_f(&ram, &st);
+    ram.probe.log.lock().clear();
+    assert_eq!(sv.fsync_with(&st, a, false), Ok(()));
+    assert_eq!(ram.probe.log.lock().clone(), vec!["wp", "fsync"], "data, then the server's commit");
+    // the flusher fails to write a page; nobody was told yet
+    dirty_f(&ram, &st);
+    ram.probe.wp_fail.store(EIO.0, SeqCst);
+    let mut fs = FlushState::new(0);
+    sv.flush_tick_with(&st, &mut fs, 5 * S);
+    assert_eq!(sv.flush_tick_with(&st, &mut fs, 10 * S), 1);
+    ram.probe.wp_fail.store(0, SeqCst);
+    assert_eq!(sv.fsync_with(&st, a, false), Err(EIO), "the data of an earlier write is gone");
+    assert_eq!(sv.fsync_with(&st, a, false), Ok(()), "once");
+    let c = sv.open_direct(&FakeHost, b"/f", 2, 1).unwrap() as u64;
+    assert_eq!(sv.fsync_with(&st, c, false), Ok(()), "opened after it was reported");
+    assert_eq!(sv.fsync_with(&st, b, true), Err(EIO), "every open file that was there gets it");
+    // an error of the fsync's own write-back is reported once, not again as the recorded one
+    dirty_f(&ram, &st);
+    ram.probe.wp_fail.store(ENOSPC.0, SeqCst);
+    assert_eq!(sv.fsync_with(&st, a, false), Err(ENOSPC));
+    ram.probe.wp_fail.store(0, SeqCst);
+    assert_eq!(sv.fsync_with(&st, a, false), Ok(()));
+    assert_eq!(sv.fsync_with(&st, 999, false), Err(EBADF));
+}
+
+// ── going read-only waits for the changes under way ──────────────────────────────────────────
+
+struct PathHost;
+impl Host for PathHost {
+    fn cred(&self, _: u32) -> xattr::Cred { xattr::Cred::ROOT }
+    fn cstr<'a>(&self, _: u64) -> &'a [u8] { b"/new" }
+    fn put(&self, _: u64, _: &[u8]) -> bool { true }
+    fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
+    fn write_statfs(&self, _: u64, _: &StatFs) {}
+    fn now_ns(&self) -> u64 { 0 }
+    fn strict_links(&self) -> bool { false }
+    fn redirect(&self, _: &[u8], _: &[u8]) {}
+}
+
+#[test]
+fn a_change_past_the_read_only_check_ends_before_finish() {
+    let (ram, sv, st) = serve_env();
+    sv.set_local_rw();
+    let st = Arc::new(st);
+    let (entered, inside) = mpsc::channel::<()>();
+    let (go, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let r2 = Arc::downgrade(&ram);
+    *ram.after_create.lock() = Some(Arc::new(move |_| {
+        let _ = entered.send(());
+        let _ = gate.lock().unwrap().recv();
+        r2.upgrade().unwrap().probe.log.lock().push("mkdir");
+    }));
+    let sv2 = sv.clone();
+    let mk = std::thread::spawn(move || { let mut m = ipc::Message::empty(); m.tag = fscore::proto::VFS_MKDIR; m.data[8] = 0o55; rv(&sv2.handle(&PathHost, &m, 1)) });
+    inside.recv().unwrap(); // the mkdir is past the check, inside the server
+    // a killed remount gives up and leaves the mount writable
+    st.fatal.store(true, SeqCst);
+    assert_eq!(sv.prepare_ro_with(&*st), Err(Errno(4)));
+    assert!(!sv.is_ro());
+    st.fatal.store(false, SeqCst);
+    let (sv3, s3) = (sv.clone(), st.clone());
+    let fin = std::thread::spawn(move || sv3.finalize_with(&*s3));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(sv.is_ro() && !fin.is_finished());
+    assert!(ram.probe.log.lock().is_empty(), "neither sync nor finish before the mkdir ended");
+    go.send(()).unwrap();
+    assert_eq!(mk.join().unwrap(), 0);
+    assert_eq!(fin.join().unwrap(), Ok(()));
+    assert_eq!(ram.probe.log.lock().clone(), vec!["mkdir", "sync(wait)", "finish"]);
+    *ram.after_create.lock() = None;
+    // from here on every change is refused, and refused ones do not leave the count raised
+    let mut m = ipc::Message::empty(); m.tag = fscore::proto::VFS_MKDIR;
+    assert_eq!(rv(&sv.handle(&PathHost, &m, 1)), EROFS.neg());
+    assert_eq!(sv.umount_sync_with(&*st), Ok(()));
+}
+
 // ── page_mkwrite ─────────────────────────────────────────────────────────────────────────────
 
 #[test]

@@ -33,7 +33,7 @@ pub struct RamFs { inner: Mutex<Inner>, /** test knob: unlink_x reports this ino
 /// Test knobs of [`RamFs`]: `back` makes it a `WritePolicy::Back` filesystem; `log` records the order of `writepages` ("wp"),
 /// `sync_fs` ("sync(wait)") and `finish` ("finish") calls; `sync_err` / `wp_fail` / `finish_err` make them fail with that errno.
 #[derive(Default)]
-pub struct Probe { pub back: core::sync::atomic::AtomicBool, pub log: Mutex<Vec<&'static str>>, pub sync_err: core::sync::atomic::AtomicI32, pub wp_fail: core::sync::atomic::AtomicI32, pub finish_err: core::sync::atomic::AtomicI32, pub mkwrite_on: core::sync::atomic::AtomicBool, pub mkwrite_err: core::sync::atomic::AtomicI32, pub mkwrite_calls: core::sync::atomic::AtomicUsize, /** runs inside `sync_fs` */ pub on_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> }
+pub struct Probe { pub back: core::sync::atomic::AtomicBool, pub log: Mutex<Vec<&'static str>>, pub sync_err: core::sync::atomic::AtomicI32, pub wp_fail: core::sync::atomic::AtomicI32, pub finish_err: core::sync::atomic::AtomicI32, pub mkwrite_on: core::sync::atomic::AtomicBool, pub mkwrite_err: core::sync::atomic::AtomicI32, pub mkwrite_calls: core::sync::atomic::AtomicUsize, /** runs inside `sync_fs` */ pub on_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>, /** runs inside `writepages` with the inode and the first page number */ pub on_wp: Mutex<Option<Arc<dyn Fn(u64, u64) + Send + Sync>>> }
 
 fn ns_idx(ns: XattrNs) -> u8 { match ns { XattrNs::User => 0, XattrNs::Trusted => 1, XattrNs::Security => 2, XattrNs::System => 3 } }
 fn ns_prefix(i: u8) -> &'static [u8] {
@@ -368,11 +368,13 @@ impl InodeOps for RamFs {
 }
 
 impl FileOps for RamFs {
-    fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { Ok(()) }
+    fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { self.probe.log.lock().push("fsync"); Ok(()) }
 }
 impl AddressSpaceOps for RamFs {
-    fn writepages(&self, _ino: Ino, _pages: &[DirtyPage]) -> R<()> {
+    fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
         self.probe.log.lock().push("wp");
+        let h = self.probe.on_wp.lock().clone();
+        if let Some(h) = h { h(ino.0, pages[0].pgoff); }
         match self.probe.wp_fail.load(core::sync::atomic::Ordering::Relaxed) { 0 => Ok(()), e => Err(Errno(e)) }
     }
     fn wants_page_mkwrite(&self) -> bool { self.probe.mkwrite_on.load(core::sync::atomic::Ordering::Relaxed) }

@@ -34,22 +34,30 @@ fn range(fm: &Fm) -> Option<(u64, u64)> {
     Some((crate::fast::key_of(fm.sb, 0)?, crate::fast::key_of(fm.sb, filemap::INO_MASK)?))
 }
 
-/// Write back every dirty page of the mount until none is left or a few rounds make no progress.
-/// Err(EIO): pages are still dirty (the filesystem kept deferring them); Err(EINTR): a fatal signal (`killable` only).
-pub fn write_back_all(fm: &Fm, killable: bool) -> R<()> {
-    if fm.policy != WritePolicy::Back { return Ok(()); }
-    let Some((lo, hi)) = range(fm) else { return Ok(()) };
-    let mut stuck = 0;
-    while fm.store.dirty_in(lo, hi) != 0 {
-        if killable && fm.store.fatal() { return Err(Errno(4)); }
-        let (w, f) = filemap::writeback(fm, lo, hi, usize::MAX, true);
-        if w + f == 0 {
-            stuck += 1;
-            if stuck >= 4 { return Err(EIO); }
-            fm.store.wait();
-        } else { stuck = 0; }
+/// Passes of [`write_back`] over pages the filesystem defers (EAGAIN), however many others it writes meanwhile.
+const MAX_PASSES: usize = 64;
+
+/// Write back the pages of the files with keys in `lo..=hi` that are dirty now. Pages dirtied after the start are the next
+/// sync's (Linux writes the pages it tagged at the start), so a task that keeps dirtying cannot hold the caller; only pages the
+/// filesystem deferred are tried again. Err: the first error of a page that could not be written (it is marked clean and its data
+/// is lost, as on Linux: the caller must not report success); EIO: pages stay deferred; EINTR: a fatal signal (`killable` only).
+pub fn write_back(fm: &Fm, lo: u64, hi: u64, killable: bool) -> R<()> {
+    let (mut stuck, mut first) = (0, None);
+    for _ in 0..MAX_PASSES {
+        let p = filemap::writeback_pass(fm, lo, hi, killable);
+        first = first.or(p.err);
+        if p.killed { return Err(Errno(4)); }
+        if p.deferred == 0 { return first.map_or(Ok(()), Err); }
+        stuck = if p.written + p.failed == 0 { stuck + 1 } else { 0 };
+        if stuck >= 4 { break; }
+        fm.store.wait();
     }
-    Ok(())
+    Err(first.unwrap_or(EIO))
+}
+
+/// [`write_back`] of the whole mount.
+pub fn write_back_all(fm: &Fm, killable: bool) -> R<()> {
+    match range(fm) { Some((lo, hi)) => write_back(fm, lo, hi, killable), None => Ok(()) }
 }
 
 /// sync(2) of one mount: dirty data first, then the server's `sync_fs(wait)`. `sync_fs` runs even when pages

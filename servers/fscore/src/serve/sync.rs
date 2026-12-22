@@ -11,7 +11,56 @@ const CLOSING: u32 = 1 << 31;
 struct Syncing<'a>(&'a Serve);
 impl Drop for Syncing<'_> { fn drop(&mut self) { self.0.syncs.fetch_sub(1, SeqCst); } }
 
+/// A change of the mount in progress ([`Serve::changing`]).
+pub struct Changing<'a>(Option<&'a Serve>);
+impl Drop for Changing<'_> { fn drop(&mut self) { if let Some(s) = self.0 { s.changes.fetch_sub(1, SeqCst); } } }
+
 impl Serve {
+    /// The mount writes a local medium (not memory-backed, not REMOTE; f2fs has its own handlers): changes are counted, so that
+    /// going read-only can wait for them, and open files sample the write-back error of their inode. Set before the first open.
+    pub fn set_local_rw(&self) { self.local_rw.store(true, SeqCst); }
+
+    /// Held around every operation that may change the mount, from BEFORE its [`is_ro`](Self::is_ro) check to the end of the
+    /// server call: after `set_ro(true)` and [`drain`](Self::drain) nothing that passed the check is still running. Nests.
+    pub fn changing(&self) -> Changing<'_> {
+        if !self.local_rw.load(Relaxed) { return Changing(None); }
+        self.changes.fetch_add(1, SeqCst);
+        core::sync::atomic::fence(SeqCst); // the count is visible before the read-only flag is read
+        Changing(Some(self))
+    }
+
+    /// Wait for the changes that passed the read-only check before `set_ro(true)`.
+    fn drain(&self, store: &dyn PageStore, killable: bool) -> R<()> {
+        core::sync::atomic::fence(SeqCst);
+        while self.changes.load(SeqCst) != 0 {
+            if killable && store.fatal() { return Err(Errno(4)); }
+            store.wait();
+        }
+        Ok(())
+    }
+
+    /// The write-back error sample of a new open file of `ino` (0: none recorded, or one nobody has seen yet).
+    pub(super) fn wb_sample(&self, ino: u64) -> u32 {
+        if !self.local_rw.load(Relaxed) { return 0; }
+        self.maps.peek(Ino(ino)).map_or(0, |m| m.err.sample())
+    }
+
+    /// fsync(2) / fdatasync(2) of open file `fid`. On a local `Back` mount its dirty pages (mapped ones too) are written first,
+    /// and a write-back error of the inode since this open, the flusher's included, is returned once; the server's commit runs
+    /// in any case.
+    pub fn fsync_with(&self, store: &dyn PageStore, fid: u64, datasync: bool) -> R<()> {
+        let (ino, dir, fh, ..) = self.file_info(fid).ok_or(EBADF)?;
+        let fm = if dir || self.info.wpolicy != WritePolicy::Back || !self.local_rw.load(Relaxed) { None } else { self.fm_with(store) };
+        let Some((fm, key)) = fm.and_then(|fm| fm.key(Ino(ino)).map(|k| (fm, k))) else { return self.fs.fsync(Ino(ino), fh, datasync) };
+        let data = syncer::write_back(&fm, key, key, true);
+        let meta = self.fs.fsync(Ino(ino), fh, datasync);
+        let seen = match self.maps.peek(Ino(ino)) {
+            Some(m) => match self.files.lock(fid).get_mut(fid as usize) { Some(Some(f)) if f.ino == ino => m.err.check(&mut f.wbseq), _ => Ok(()) },
+            None => Ok(()),
+        };
+        data.and(seen).and(meta)
+    }
+
     /// None: the mount is being torn down, whose own sync writes everything.
     fn sync_enter(&self) -> Option<Syncing<'_>> {
         let g = Syncing(self);
@@ -26,6 +75,7 @@ impl Serve {
     pub fn umount_sync_with(&self, store: &dyn PageStore) -> R<()> {
         self.syncs.fetch_or(CLOSING, SeqCst);
         while self.syncs.load(SeqCst) & !CLOSING != 0 { store.wait(); }
+        self.drain(store, false)?; // a change that looked the mount up before it left the registry
         if self.is_ro() || self.info.wpolicy != WritePolicy::Back || self.info.features.has(FsFeatures::REMOTE) { return Ok(()); }
         self.sync_all_with(store, true, false)
     }
@@ -78,6 +128,7 @@ impl Serve {
         let Some(_g) = self.sync_enter() else { return Ok(()) };
         if self.is_ro() { return Ok(()); }
         self.set_ro(true);
+        self.drain(store, false)?;
         self.sync_all_with(store, true, false)?;
         self.fs.finish()
     }
@@ -89,7 +140,8 @@ impl Serve {
         let Some(_g) = self.sync_enter() else { return Err(EBUSY) };
         if self.is_ro() { return Ok(()); }
         self.set_ro(true);
-        let r = if self.open_writers() != 0 { Err(EBUSY) } else { self.sync_all_with(store, true, true).and_then(|_| self.fs.finish()) };
+        // Writers are counted after the drain: an open for writing that passed the read-only check is in the table by then.
+        let r = self.drain(store, true).and_then(|_| if self.open_writers() != 0 { Err(EBUSY) } else { self.sync_all_with(store, true, true) }).and_then(|_| self.fs.finish());
         if r.is_err() { self.set_ro(false); }
         r
     }
@@ -105,7 +157,18 @@ impl Serve {
         if arg(msg, 1) == FSYNC_KIND_SYNCFS { self.syncfs_with(store, arg(msg, 0)) } else { self.sync_with(store, true) }
     }
 
-    /// umount / flusher / reboot / remount against the kernel page cache.
+    /// `VFS_FSYNC` of one file.
+    pub(super) fn fsync_msg(&self, fid: u64, datasync: bool) -> R<()> {
+        #[cfg(feature = "kstore")]
+        let store: &dyn PageStore = &crate::kstore::KSTORE;
+        #[cfg(not(feature = "kstore"))]
+        let store: &dyn PageStore = &NoStore;
+        self.fsync_with(store, fid, datasync)
+    }
+
+    /// fsync / umount / flusher / reboot / remount against the kernel page cache.
+    #[cfg(feature = "kstore")]
+    pub fn fsync_fid(&self, fid: u64, datasync: bool) -> R<()> { self.fsync_with(&crate::kstore::KSTORE, fid, datasync) }
     #[cfg(feature = "kstore")]
     pub fn umount_sync(&self) -> R<()> { self.umount_sync_with(&crate::kstore::KSTORE) }
     #[cfg(feature = "kstore")]

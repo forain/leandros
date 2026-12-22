@@ -850,6 +850,24 @@ pub fn take_dirty(lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<Dirt
     crate::pageref::inc_many(&pins);
 }
 
+/// [`take_dirty`] (mapped pages too) from page `pgoff` of file `key` on, in (key, page) order: a caller that goes on after the
+/// last page it got sees every page once, also when the ones behind it are dirtied again meanwhile.
+pub fn take_dirty_from(key: u64, pgoff: u64, hi: u64, max: usize, out: &mut Vec<DirtyPage>) {
+    if DIRTY.load(Ordering::Relaxed) == 0 || key > hi { return; }
+    let c = cache_lock();
+    let mut pins: Vec<usize> = Vec::new();
+    'files: for (&k, fe) in c.files.range(key..=hi) {
+        if fe.ndirty == 0 { continue; }
+        for (&pg, p) in fe.pages.range(if k == key { pgoff } else { 0 }..) {
+            if out.len() >= max { break 'files; }
+            if p.state != ST_UPTODATE || p.phys == 0 || p.flags & F_DIRTY == 0 { continue; }
+            out.push(DirtyPage { key: k, pgoff: pg, phys: p.phys, seq: p.seq, mapped: crate::pageref::get(p.phys) > 1 });
+            pins.push(p.phys);
+        }
+    }
+    crate::pageref::inc_many(&pins);
+}
+
 /// Is `d` still the dirty cached page it was when taken? (Checked by the
 /// filesystem under its lock right before it writes the page back: a file
 /// freed meanwhile dropped its pages under that same lock.)

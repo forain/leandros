@@ -87,6 +87,13 @@ pub trait PageStore: Sync {
     /// Dirty the cached page whatever its frame (None: unsupported).
     fn dirty_at(&self, _key: u64, _pg: u64) -> Option<bool> { None }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>);
+    /// [`take_dirty`](Self::take_dirty) (mapped pages too) from page `pg` of `key` on, in (key, page) order. The default filters
+    /// `take_dirty`: with `max` or more dirty pages before the cursor it finds none, a store used for whole-mount syncs has its own.
+    fn take_dirty_from(&self, key: u64, pg: u64, hi: u64, max: usize, out: &mut Vec<WbPage>) {
+        let mut v: Vec<WbPage> = Vec::new();
+        self.take_dirty(key, hi, true, max, &mut v);
+        for d in v { if d.key == key && d.pgoff < pg { self.writeback_done(&d, false) } else { out.push(d) } }
+    }
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool;
     /// Write-protect mapped pages before the data is copied (per file, no fs lock held).
     fn mkclean(&self, _batch: &[WbPage]) {}
@@ -624,6 +631,81 @@ pub fn invalidate_range(fm: &Fm, ino: Ino, off: u64, len: u64) {
 
 // ── writeback ───────────────────────────────────────────────────────────────────────────────
 
+/// Write one batch taken from the store (its pins are released). Returns (pages written, pages failed, pages the filesystem
+/// deferred with EAGAIN: still dirty); the first error of a failed page goes to `first` if that is empty.
+fn write_batch(fm: &Fm, batch: &mut [WbPage], first: &mut Option<Errno>) -> (usize, usize, usize) {
+    let st = fm.store;
+    let (mut written, mut failed, mut deferred) = (0usize, 0usize, 0usize);
+    batch.sort_unstable_by_key(|d| (d.key, d.pgoff));
+    st.mkclean(batch);
+    let mut i = 0usize;
+    while i < batch.len() {
+        let key = batch[i].key;
+        let mut j = i;
+        while j < batch.len() && batch[j].key == key { j += 1; }
+        let ino = Ino(key & INO_MASK);
+        let size = st.file_size(key).unwrap_or(0);
+        let mut pages: Vec<DirtyPage> = Vec::new();
+        let mut live: Vec<usize> = Vec::new();
+        for (k, d) in batch[i..j].iter().enumerate() {
+            let start = d.pgoff * PAGE;
+            if start >= size || !st.still_dirty(d.key, d.pgoff, d.phys) { continue; }
+            pages.push(DirtyPage { pgoff: d.pgoff, frame_va: st.page_ptr(d.phys) as usize,
+                                   len: (size - start).min(PAGE) as u32 });
+            live.push(i + k);
+        }
+        let res = if pages.is_empty() { Ok(()) } else { fm.aops.writepages(ino, &pages) };
+        for (k, d) in batch[i..j].iter().enumerate() {
+            let was_live = live.contains(&(i + k));
+            match &res {
+                // Linux: a failed page is marked clean with the error recorded (EAGAIN: retry later).
+                Err(e) if was_live && *e == EAGAIN => { deferred += 1; st.writeback_done(d, false); }
+                Err(e) if was_live => {
+                    first.get_or_insert(*e);
+                    fm.maps.get(ino).err.set(*e);
+                    fm.maps.sb.set(*e);
+                    st.writeback_done(d, true);
+                    failed += 1;
+                }
+                _ => { st.writeback_done(d, true); if was_live { written += 1; } }
+            }
+        }
+        i = j;
+    }
+    (written, failed, deferred)
+}
+
+/// What one [`writeback_pass`] did.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Pass { pub written: usize, pub failed: usize, pub deferred: usize, /** the first error of a failed page */ pub err: Option<Errno>, /** ended early by a fatal signal */ pub killed: bool }
+
+/// One pass over the files with keys in `lo..=hi`: every page that is dirty when the pass starts is written once (mapped ones
+/// too). It ends whatever other tasks do meanwhile: a page dirtied again behind the cursor waits for the next pass, a growing
+/// file is followed to the size it had when the pass reached it, and `2 * dirty_limit` pages on top of those dirty at the start
+/// is the end in any case (files created ahead of the cursor). `killable`: a fatal signal of the caller ends it early.
+pub fn writeback_pass(fm: &Fm, lo: u64, hi: u64, killable: bool) -> Pass {
+    let mut r = Pass::default();
+    if fm.policy != WritePolicy::Back { return r; }
+    let st = fm.store;
+    let mut budget = st.dirty_in(lo, hi).saturating_add(st.dirty_limit().saturating_mul(2));
+    let mut batch: Vec<WbPage> = Vec::new();
+    let (mut key, mut pg) = (lo, 0u64);
+    let mut end: Option<(u64, u64)> = None; // (file, its page count when the pass reached it)
+    while budget > 0 {
+        if killable && st.fatal() { r.killed = true; break; }
+        batch.clear();
+        st.take_dirty_from(key, pg, hi, WB_BATCH, &mut batch);
+        let Some(l) = batch.last() else { break };
+        (key, pg) = (l.key, l.pgoff + 1);
+        budget = budget.saturating_sub(batch.len());
+        let (w, f, d) = write_batch(fm, &mut batch, &mut r.err);
+        r.written += w; r.failed += f; r.deferred += d;
+        let n = match end { Some((k, n)) if k == key => n, _ => { let n = st.file_size(key).unwrap_or(0).div_ceil(PAGE); end = Some((key, n)); n } };
+        if pg >= n { if key == hi { break; } key += 1; pg = 0; }
+    }
+    r
+}
+
 /// Write back dirty pages of the files with keys in `lo..=hi` (at most about `max`; `mapped`: also
 /// pages a shared mapping holds). Returns (pages written, pages failed). Never holds a cache lock
 /// across a filesystem call.
@@ -637,43 +719,10 @@ pub fn writeback(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> (usize,
         batch.clear();
         st.take_dirty(lo, hi, mapped, WB_BATCH.min(max), &mut batch);
         if batch.is_empty() { break; }
-        batch.sort_unstable_by_key(|d| (d.key, d.pgoff));
-        st.mkclean(&batch);
-        let mut i = 0usize;
-        let (w0, f0) = (written, failed);
-        while i < batch.len() {
-            let key = batch[i].key;
-            let mut j = i;
-            while j < batch.len() && batch[j].key == key { j += 1; }
-            let ino = Ino(key & INO_MASK);
-            let size = st.file_size(key).unwrap_or(0);
-            let mut pages: Vec<DirtyPage> = Vec::new();
-            let mut live: Vec<usize> = Vec::new();
-            for (k, d) in batch[i..j].iter().enumerate() {
-                let start = d.pgoff * PAGE;
-                if start >= size || !st.still_dirty(d.key, d.pgoff, d.phys) { continue; }
-                pages.push(DirtyPage { pgoff: d.pgoff, frame_va: st.page_ptr(d.phys) as usize,
-                                       len: (size - start).min(PAGE) as u32 });
-                live.push(i + k);
-            }
-            let res = if pages.is_empty() { Ok(()) } else { fm.aops.writepages(ino, &pages) };
-            for (k, d) in batch[i..j].iter().enumerate() {
-                let was_live = live.contains(&(i + k));
-                match &res {
-                    // Linux: a failed page is marked clean with the error recorded (EAGAIN: retry later).
-                    Err(e) if was_live && *e == EAGAIN => { st.writeback_done(d, false); }
-                    Err(e) if was_live => {
-                        fm.maps.get(ino).err.set(*e);
-                        fm.maps.sb.set(*e);
-                        st.writeback_done(d, true);
-                        failed += 1;
-                    }
-                    _ => { st.writeback_done(d, true); if was_live { written += 1; } }
-                }
-            }
-            i = j;
-        }
-        if written == w0 && failed == f0 { progress_guard += 1; if progress_guard > 2 { break; } }
+        let (w, f, _) = write_batch(fm, &mut batch, &mut None);
+        written += w;
+        failed += f;
+        if w + f == 0 { progress_guard += 1; if progress_guard > 2 { break; } }
     }
     (written, failed)
 }

@@ -230,6 +230,18 @@ impl PageStore for MemStore {
         }
         for ph in pins { *g.refs.get_mut(&ph).unwrap() += 1; }
     }
+    fn take_dirty_from(&self, key: u64, pg: u64, hi: u64, max: usize, out: &mut Vec<WbPage>) {
+        let mut g = self.inner.lock();
+        let g = &mut *g;
+        for (&k, f) in g.files.range(key..=hi) {
+            for (&p0, p) in f.pages.range(if k == key { pg } else { 0 }..) {
+                if out.len() >= max { return; }
+                if p.filling || !p.dirty { continue; }
+                out.push(WbPage { key: k, pgoff: p0, phys: p.phys, seq: p.seq, mapped: false });
+                *g.refs.get_mut(&p.phys).unwrap() += 1;
+            }
+        }
+    }
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool {
         self.inner.lock().files.get(&key).and_then(|f| f.pages.get(&pg)).map_or(false, |p| !p.filling && p.phys == phys && p.dirty)
     }

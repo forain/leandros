@@ -75,6 +75,11 @@ impl PageStore for KStore {
         pc::take_dirty(lo, hi, mapped, max, &mut v);
         out.extend(v.iter().map(to_wb));
     }
+    fn take_dirty_from(&self, key: u64, pg: u64, hi: u64, max: usize, out: &mut Vec<WbPage>) {
+        let mut v: Vec<pc::DirtyPage> = Vec::new();
+        pc::take_dirty_from(key, pg, hi, max, &mut v);
+        out.extend(v.iter().map(to_wb));
+    }
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { pc::still_dirty(key, pg, phys) }
     fn mkclean(&self, batch: &[WbPage]) {
         let mut pgs: Vec<u64> = Vec::new();

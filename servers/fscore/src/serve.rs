@@ -270,7 +270,7 @@ impl Files {
     fn sum(&self, f: impl Fn(&FileTab) -> usize) -> usize { self.0[..FSHARDS].iter().map(|s| f(&s.0.lock())).sum() }
 }
 
-struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32, sbseq: u32 }
+struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32, sbseq: u32, /** sample of the inode's write-back error sequence (`Serve::fsync_with`) */ wbseq: u32 }
 
 /// Cache statistics (`/proc`-style counters for the perf notes).
 #[derive(Default)]
@@ -360,6 +360,9 @@ pub struct Serve {
     maps: crate::filemap::Mappings,
     /// Whole-mount syncs running now; the top bit: the mount is being torn down, no new one starts (`serve/sync.rs`).
     syncs: core::sync::atomic::AtomicU32,
+    /// The mount writes a local medium (`set_local_rw`): `changes` counts the operations changing it now (`changing`).
+    local_rw: core::sync::atomic::AtomicBool,
+    changes: core::sync::atomic::AtomicU32,
 }
 
 fn mk_buckets<T>(n: usize) -> Box<[Mutex<Bucket<T>>]> {
@@ -524,7 +527,7 @@ impl Serve {
             pcread: info.features.has(FsFeatures::PCREAD), nocache: Mutex::new(alloc::collections::BTreeSet::new()), nocache_any: core::sync::atomic::AtomicBool::new(false),
             port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
             owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), fastw: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false),
-            maps: crate::filemap::Mappings::new(), syncs: core::sync::atomic::AtomicU32::new(0),
+            maps: crate::filemap::Mappings::new(), syncs: core::sync::atomic::AtomicU32::new(0), local_rw: core::sync::atomic::AtomicBool::new(false), changes: core::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -1175,7 +1178,7 @@ impl Serve {
         let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
         let of = (flags & 3) as u64;
         let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).ok()?;
-        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample() }) {
+        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino) }) {
             Some(slot) => Some(slot as u64),
             None => { self.fs.release(Ino(ino), fh); None }
         }
@@ -1195,6 +1198,8 @@ impl Serve {
     pub fn truncate_fid(&self, host: &dyn Host, fid: u64, pid: u32) -> i64 {
         let Some((ino, dir, ..)) = self.file_info(fid) else { return erv(EBADF) };
         if dir || !self.fs.trait_mutations() { return 0; }
+        let _ch = self.changing();
+        if self.is_ro() { return erv(EROFS); }
         let lc = LazyCred::new(host, pid);
         if let Err(e) = self.kill_priv(host, ino, lc.cred(), lc.cx()) { return erv(e); }
         let r = self.fs.setattr(Ino(ino), &SetAttr { mask: sa::SIZE, size: 0, ..SetAttr::default() }, lc.cx());
@@ -1502,6 +1507,7 @@ impl Serve {
     }
 
     pub fn handle(&self, host: &dyn Host, msg: &Message, caller: u32) -> Message {
+        let _ch = if is_mutating(msg.tag) || msg.tag == VFS_OPEN { Some(self.changing()) } else { None };
         let ro = self.is_ro();
         if ro && is_mutating(msg.tag) { return er(EROFS); }
         // A close needs no credentials: it is not subject to the owner gate and no `mutate` arm takes it.
@@ -1674,6 +1680,7 @@ impl Serve {
     pub fn pwrite_fid(&self, pid: u32, c: &xattr::Cred, fid: u64, src: *const u8, len: usize, pos: u64, append: bool, now_ns: u64) -> Option<isize> {
         if !self.is_fastw() || !self.fs.trait_mutations() || self.owner_gate.load(Relaxed) != 0 { return None; }
         if len == 0 { return Some(0); }
+        let _ch = self.changing();
         if self.is_ro() { return Some(EROFS.neg() as isize); }
         let Some((ino, dir, fh, _, flags)) = self.file_info(fid) else { return Some(EBADF.neg() as isize) };
         if dir { return Some(EISDIR.neg() as isize); }
@@ -1865,6 +1872,7 @@ impl Serve {
     }
 
     fn open_finish_v(&self, host: &dyn Host, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8]) -> i64 {
+        let _ch = self.changing();
         let ro = self.is_ro();
         let acc = flags & O_ACCMODE;
         let kind = node.v.attr.kind();
@@ -1938,7 +1946,7 @@ impl Serve {
             if canon_path == b"/" { if p.is_empty() { p.push(b'/'); } } else { p.extend_from_slice(canon_path); }
             p
         } else { full.to_vec() };
-        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample() };
+        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(node.ino) };
        
        
         match self.add_file(f) {
