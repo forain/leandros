@@ -150,6 +150,7 @@ pub fn key_range_of_port(port: u32) -> Option<(u64, u64)> {
 pub fn pread(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, pid: u32) -> Option<isize> {
     find(port)?.1.pread(port, file_id, dst, len, pos, pid)
 }
+#[inline(always)] // pwrite(2) has no call more than before the overlay and the loop device used this too
 pub fn pwrite(port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> Option<isize> {
     find(port)?.1.pwrite(port, file_id, src, len, pos, append, pid)
 }
