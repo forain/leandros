@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+mod buildtag;
 mod init;
 #[cfg(feature = "drv-i2c-chardev")]
 mod i2c_dev;
@@ -90,14 +91,6 @@ core::arch::global_asm!(include_str!("entry_x86_64.s"));
 
 #[repr(C, align(4096))]
 pub struct PageAligned<const N: usize>([u8; N]);
-
-/// Build identity, printed in the boot banner and returned as `uname -v`
-/// ("#1 <tag>"). build-all.sh sets LEANDROS_KERNEL_TAG (git revision, dirty
-/// flag and build time); a plain cargo build says "dev".
-pub const BUILD_TAG: &str = match option_env!("LEANDROS_KERNEL_TAG") {
-    Some(t) => t,
-    None => "dev",
-};
 
 /// The boot CPU's stack for its whole life (kernel_main -> init -> the
 /// scheduler loop and every IRQ taken on it). It was 64 KiB and overflowed
@@ -2397,7 +2390,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         tty_server::vt::init();
 
         serial_print_str("\n[LEANDROS] Kernel starting... build ");
-        serial_print_str(BUILD_TAG);
+        serial_print_str(buildtag::build_tag());
         serial_print_str("\n");
         serial_print_str("[TRACE] boot_info_addr: ");
         serial_print_hex(boot_info_addr);

@@ -13,14 +13,13 @@ kill_tree() { # <pid>: TERM a process and all its descendants (no process groups
     for c in $(pgrep -P "$p" 2>/dev/null || true); do kill_tree "$c"; done
     kill -TERM "$p" 2>/dev/null || true
 }
-KROOT="${TMPDIR:-/tmp}/build-all-kernel.$$"
 PAR_PIDS=()
 cleanup_par() { # stop background steps still running, remove their scratch dirs
     local p
     for p in ${PAR_PIDS[@]+"${PAR_PIDS[@]}"}; do kill_tree "$p"; done
     for p in ${PAR_PIDS[@]+"${PAR_PIDS[@]}"}; do wait "$p" 2>/dev/null || true; done
     PAR_PIDS=()
-    rm -rf "${PAR_DIR:-/nonexistent}" "$KROOT"
+    rm -rf "${PAR_DIR:-/nonexistent}"
 }
 trap 'rc=$?; [[ $rc -ne 0 ]] && echo "BUILD FAILED: ${PHASE_CUR:-build-all.sh} (exit $rc)" >&2; cleanup_par' EXIT
 trap 'exit 130' INT
@@ -278,35 +277,71 @@ build_openrm() {
     "$ROOT_DIR/ports/openrm/build.sh"
 }
 
-# Build identity for the boot banner and `uname -v`, once per build (see build_kernel).
-KTAG_BASE=""
-if [[ -z "${LEANDROS_KERNEL_TAG:-}" ]]; then
-    _rev="$(git -C "$ROOT_DIR" rev-parse --short=10 HEAD 2>/dev/null || echo nogit)"; _dirty=""
-    git -C "$ROOT_DIR" diff --quiet HEAD -- 2>/dev/null || _dirty="-dirty"
-    KTAG_BASE="$_rev$_dirty-$(date -u +%Y%m%dT%H%MZ)"
-fi
+# Build identity for the boot banner and `uname -v`: revision, dirty flag, UTC build time. Set LEANDROS_KERNEL_TAG to
+# label a test kernel, e.g. LEANDROS_KERNEL_TAG=try-irqfix ./scripts/build-all.sh. scripts/kernel-tag.py writes the tag
+# into the linked kernel, so it is no compile input; a build that changes neither revision nor kernel keeps its tag.
+KTAG_REV="$(git -C "$ROOT_DIR" rev-parse --short=10 HEAD 2>/dev/null || echo nogit)"
+git -C "$ROOT_DIR" diff --quiet HEAD -- 2>/dev/null || KTAG_REV="$KTAG_REV-dirty"
+KTAG_TIME="$(date -u +%Y%m%dT%H%MZ)"
+
+# Cargo compares the content of the sources, not their times: a file put back with an old time (mv x.bak x, cp -p) would
+# otherwise leave the old binary, and a checkout that only renews times would compile everything again. Every cargo call
+# of the build takes this from the environment. Files that a build script tracks are still compared by time: the kernel's
+# linker scripts and libnvrm.a therefore go in as checksums (kernel_cargo).
+export CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true
+
+# nvrm_libs <arch>: where libnvrm.a (OpenRM) may be, as drivers/nvidia/build.rs and scripts/kmod/kmod-build.sh look for it
+nvrm_libs() {
+    [[ -z "${NVRM_LIB_DIR:-}" ]] || echo "$NVRM_LIB_DIR/libnvrm.a"
+    echo "${OPENRM_CACHE:-$HOME/.cache/leandros/openrm}/build-$1/libnvrm.a"
+}
+
+# module_digest <arch>: one hash over everything the loadable modules are made from
+module_digest() {
+    local a=() f
+    while IFS= read -r f; do a+=(--in "$f"); done < <(nvrm_libs "$1")   # linked into nvidia.kmod (modules/nvidia/link-extra)
+    [[ -z "${LEANDROS_BOOT_FILE:-}" ]] || a+=(--in "$LEANDROS_BOOT_FILE")
+    python3 "$ROOT_DIR/scripts/stepcache.py" digest --crate modules --in scripts/kmod --in rust-toolchain.toml \
+        --in "targets/$1-unknown-kernel.json" --in "target/kconfig-$1/kmod-list" "${a[@]}" \
+        --env KMOD_EXTRA --env KMOD_TEST --env KMOD_BOARD --env KMOD_AUTOLOAD --env KMOD_OPENRM
+}
+
+# kernel_cargo <target dir> <features argument> <linker script> [second linker script]: one kernel compile and link in
+# <target dir>. A second script gives a second kernel from the same objects (scripts/kernel-link.sh). Cargo decides what
+# is stale: sources, features, flags, the target spec and the compiler it knows; kernel/build.rs adds the linker
+# scripts and the wrapper by a checksum over their content, drivers/nvidia/build.rs libnvrm.a in the same way. Uses $arch, $target_spec.
+kernel_cargo() {
+    local sum nvrm="" f
+    if [[ "$2" == *nvidia* ]]; then
+        while IFS= read -r f; do [[ ! -f "$f" ]] || nvrm="$nvrm $(cksum < "$f")"; done < <(nvrm_libs "$arch")
+    fi
+    sum="$(cat "$3" ${4:+"$4"} "$ROOT_DIR/scripts/kernel-link.sh" | cksum)"
+    LEANDROS_KERNEL_LD="$3" LEANDROS_KERNEL_LD2="${4:-}" LEANDROS_KERNEL_LD_SUM="$sum" \
+    LEANDROS_NVRM_SUM="$nvrm" \
+    RUSTFLAGS="-C linker=$ROOT_DIR/scripts/kernel-link.sh -C link-arg=-T$3 -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
+    cargo build -p kernel $2 --target "$target_spec" --target-dir "$1" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
+}
+
+# second_kernel <release dir>: the kernel linked with the second script, beside the one cargo put at <release dir>/kernel
+second_kernel() {
+    local f
+    for f in "$1"/deps/kernel-*.direct; do
+        [[ -f "$f" ]] && cmp -s "${f%.direct}" "$1/kernel" && { echo "$f"; return 0; }
+    done
+    return 1
+}
 
 # Function to build kernel
 build_kernel() {
     local arch="$1"
     echo "🔧 Building $arch kernel..."
-    # Build identity for the boot banner and `uname -v` (kernel BUILD_TAG):
-    # revision, dirty flag, UTC build time. Set it yourself to label a test
-    # kernel, e.g. LEANDROS_KERNEL_TAG=try-irqfix ./scripts/build-all.sh.
-    # (computed once in the main shell before the architecture loop: KTAG_BASE / KTAG_AUTO)
-    local ktag="${LEANDROS_KERNEL_TAG:-$KTAG_BASE}"
-    [[ -z "${LEANDROS_KERNEL_TAG:-}" && "$arch" == "aarch64" && "$RPI5" == "true" && "${RPI5_USBROOT:-}" == "1" ]] && ktag="$ktag-usbroot"
-    export LEANDROS_KERNEL_TAG="$ktag"
-    echo "  build tag: $LEANDROS_KERNEL_TAG"
-    
     local target_triple
     target_triple=$([[ "$arch" == "aarch64" ]] && echo "aarch64-unknown-kernel" || echo "x86_64-unknown-kernel")
     local target_spec="$ROOT_DIR/targets/$arch-unknown-kernel.json"
     
-    # 1. Standard (Limine) kernel
-    echo "  Building standard kernel..."
     local target_root_std="target/build-$arch-standard"
     mkdir -p "$target_root_std"
+    rm -rf "target/build-$arch-direct"   # the separate direct-boot build of older trees
     local linker="$ROOT_DIR/linkers/$arch.ld"
     local features_arg=""
     if [[ "$arch" == "aarch64" && "$RPI5" == "true" ]]; then
@@ -340,101 +375,64 @@ build_kernel() {
         if [[ ${#all[@]} -gt 0 ]]; then features_arg="--features $(IFS=,; echo "${all[*]}")"; fi
     fi
     mkdir -p "target/final-$arch"
-    # The standard and the direct-boot kernel have their own target dirs and do not depend on each other: build
-    # them side by side (two fat-LTO links, one core each). When either fails the other is stopped (its whole
-    # process group) and the step fails; the direct kernel build used to run on after a failed standard one.
-    local kdir
-    mkdir -p "$KROOT"
-    kdir="$(mktemp -d "$KROOT/$arch.XXXXXX")"
-    _kernel_std() {
-        cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_std" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
-        RUSTFLAGS="-C link-arg=-T$linker -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
-        cargo build -p kernel $features_arg --target "$target_spec" --target-dir "$target_root_std" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
 
-        cp "$target_root_std/$target_triple/release/kernel" "target/final-$arch/kernel"
-
-        check_stack_frames "target/final-$arch/kernel" "$arch standard"
-    }
-    _kernel_direct() {
-        # 2. Direct boot kernel
-        echo "  Building direct-boot kernel..."
-        local target_root_dir="target/build-$arch-direct"
-        mkdir -p "$target_root_dir"
-        local direct_linker="$ROOT_DIR/linkers/$arch-direct.ld"
-        if [[ "$arch" == "aarch64" && "$RPI5" == "true" ]]; then
-            # Derive the RPi5 direct-boot linker from the generic one so the two
-            # cannot drift: KERNEL_PHYS is the only line that differs.
-            #
-            # The generic 0x40080000 is QEMU virt's RAM base, not a Pi address. On
-            # real hardware the VideoCore does the file loading and reaches only low
-            # memory, so a kernel_address up at 1GiB is refused before the file is
-            # even read -- the firmware log shows the "Loading 'kernel.img' to ..."
-            # line with no matching "Read kernel.img bytes ..." completion, and then
-            # nothing at all. 0x200000 is where the firmware loads its own kernel.
-            direct_linker="$ROOT_DIR/target/aarch64-direct-rpi5.ld"
-            mkdir -p "$ROOT_DIR/target"
-            sed 's/^KERNEL_PHYS = .*/KERNEL_PHYS = 0x00200000;/' \
-                "$ROOT_DIR/linkers/aarch64-direct.ld" > "$direct_linker"
-        fi
-        cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_dir" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
-        RUSTFLAGS="-C link-arg=-T$direct_linker -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
-        cargo build -p kernel $features_arg --target "$target_spec" --target-dir "$target_root_dir" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
-
-        cp "$target_root_dir/$target_triple/release/kernel" "target/final-$arch/kernel-direct"
-
-        check_stack_frames "target/final-$arch/kernel-direct" "$arch direct"
-
-        # 2b. Optional KVM sibling (BUILD_KVM_SIBLING=1, aarch64): the same direct
-        # kernel plus the drv-kvm feature, left next to the default one as
-        # kernel-direct-kvm. mkfs-f2fs-populated.py ships it as /boot/kexec-kvm so
-        # kexecel2test.py can chain non-KVM <-> KVM kernels in one image.
-        if [[ "$arch" == "aarch64" && "${BUILD_KVM_SIBLING:-0}" == "1" && ",$features_arg," != *drv-kvm* ]]; then
-            echo "  Building KVM sibling direct-boot kernel..."
-            local target_root_kvm="target/build-$arch-direct-kvm"
-            local kvm_features_arg="--features drv-kvm"
-            [[ -n "$features_arg" ]] && kvm_features_arg="$features_arg,drv-kvm"
-            mkdir -p "$target_root_kvm"
-            cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_kvm" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
-            RUSTFLAGS="-C link-arg=-T$direct_linker -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
-            cargo build -p kernel $kvm_features_arg --target "$target_spec" --target-dir "$target_root_kvm" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
-            cp "$target_root_kvm/$target_triple/release/kernel" "target/final-$arch/kernel-direct-kvm"
-        else
-            rm -f "target/final-$arch/kernel-direct-kvm"
-        fi
-    
-    }
-    # Both kernels at once need about two builds of memory: one after the other on a small machine or BUILD_JOBS=1.
-    local mem_kb serial=0
-    mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || true)"
-    [[ "${BUILD_JOBS:-1}" -le 1 ]] && serial=1
-    [[ -n "$mem_kb" && "$mem_kb" -lt 16000000 ]] && serial=1
-    local kp_std kp_dir="" kd_std="" kd_dir=""
-    if [[ $serial -eq 1 ]]; then
-        ( _kernel_std > "$kdir/std.log" 2>&1 && _kernel_direct > "$kdir/direct.log" 2>&1 ) &
-        kp_std=$!; kd_dir=1
-    else
-        _kernel_std > "$kdir/std.log" 2>&1 &
-        kp_std=$!
-        _kernel_direct > "$kdir/direct.log" 2>&1 &
-        kp_dir=$!
+    # The standard (Limine) and the direct-boot kernel: one compile and one fat LTO, linked with two linker scripts.
+    local direct_linker="$ROOT_DIR/linkers/$arch-direct.ld"
+    if [[ "$arch" == "aarch64" && "$RPI5" == "true" ]]; then
+        # Derive the RPi5 direct-boot linker from the generic one so the two
+        # cannot drift: KERNEL_PHYS is the only line that differs.
+        #
+        # The generic 0x40080000 is QEMU virt's RAM base, not a Pi address. On
+        # real hardware the VideoCore does the file loading and reaches only low
+        # memory, so a kernel_address up at 1GiB is refused before the file is
+        # even read -- the firmware log shows the "Loading 'kernel.img' to ..."
+        # line with no matching "Read kernel.img bytes ..." completion, and then
+        # nothing at all. 0x200000 is where the firmware loads its own kernel.
+        direct_linker="$ROOT_DIR/target/aarch64-direct-rpi5.ld"
+        sed 's/^KERNEL_PHYS = .*/KERNEL_PHYS = 0x00200000;/' \
+            "$ROOT_DIR/linkers/aarch64-direct.ld" > "$direct_linker.new"
+        # an unchanged script keeps its time: cargo links again when it changes
+        if cmp -s "$direct_linker.new" "$direct_linker"; then rm -f "$direct_linker.new"; else mv -f "$direct_linker.new" "$direct_linker"; fi
     fi
-    local krc=0
-    while [[ -z "$kd_std" || -z "$kd_dir" ]]; do
-        if [[ -z "$kd_std" ]] && ! kill -0 "$kp_std" 2>/dev/null; then wait "$kp_std" || krc=$?; kd_std=1; fi
-        if [[ -z "$kd_dir" ]] && ! kill -0 "$kp_dir" 2>/dev/null; then wait "$kp_dir" || krc=$?; kd_dir=1; fi
-        if [[ $krc -ne 0 ]]; then
-            # the failed sibling is stopped with all its children; `|| true` keeps errexit from skipping the report below
-            [[ -z "$kd_std" ]] && { kill_tree "$kp_std"; wait "$kp_std" 2>/dev/null || true; }
-            [[ -z "$kd_dir" ]] && { kill_tree "$kp_dir"; wait "$kp_dir" 2>/dev/null || true; }
-            break
-        fi
-        [[ -n "$kd_std" && -n "$kd_dir" ]] || sleep 1
-    done
-    cat "$kdir/std.log" "$kdir/direct.log"
-    rm -rf "$kdir"
-    if [[ $krc -ne 0 ]]; then
-        echo "❌ $arch kernel build failed (exit $krc)" >&2
-        return "$krc"
+    echo "  Building standard + direct-boot kernel..."
+    local rel="$target_root_std/$target_triple/release" direct
+    kernel_cargo "$target_root_std" "$features_arg" "$linker" "$direct_linker"
+    if ! direct="$(second_kernel "$rel")"; then
+        # cargo found its own output fresh, but the second kernel is gone (someone cleaned up): link again
+        rm -f "$rel"/deps/kernel-* "$rel/kernel"
+        kernel_cargo "$target_root_std" "$features_arg" "$linker" "$direct_linker"
+        direct="$(second_kernel "$rel")" || { echo "❌ $arch: no direct-boot kernel beside $rel/kernel" >&2; return 1; }
+    fi
+
+    local ktag="${LEANDROS_KERNEL_TAG:-}"
+    if [[ -z "$ktag" ]]; then
+        ktag="$(python3 "$ROOT_DIR/scripts/kernel-tag.py" pick "$rel/kernel" "$target_root_std/build-tag.json" "$KTAG_REV" "$KTAG_TIME")"
+        [[ "$arch" == "aarch64" && "$RPI5" == "true" && "${RPI5_USBROOT:-}" == "1" ]] && ktag="$ktag-usbroot"
+    fi
+    echo "  build tag: $ktag"
+    # Loadable modules: their sources go into the build-id, which names their directory (see kernel-tag.py).
+    local mods=""
+    if [[ -s "$ROOT_DIR/target/kconfig-$arch/kmod-list" || -n "${KMOD_EXTRA:-}" || "${KMOD_TEST:-}" == 1 ]]; then
+        mods="$(module_digest "$arch")"
+    fi
+    python3 "$ROOT_DIR/scripts/kernel-tag.py" set "$rel/kernel" "target/final-$arch/kernel" "$ktag" "$mods"
+    python3 "$ROOT_DIR/scripts/kernel-tag.py" set "$direct" "target/final-$arch/kernel-direct" "$ktag" "$mods"
+    check_stack_frames "target/final-$arch/kernel" "$arch"   # the direct kernel has the same functions
+
+    # Optional KVM sibling (BUILD_KVM_SIBLING=1, aarch64): the same direct
+    # kernel plus the drv-kvm feature, left next to the default one as
+    # kernel-direct-kvm. mkfs-f2fs-populated.py ships it as /boot/kexec-kvm so
+    # kexecel2test.py can chain non-KVM <-> KVM kernels in one image.
+    if [[ "$arch" == "aarch64" && "${BUILD_KVM_SIBLING:-0}" == "1" && ",$features_arg," != *drv-kvm* ]]; then
+        echo "  Building KVM sibling direct-boot kernel..."
+        local target_root_kvm="target/build-$arch-direct-kvm"
+        local kvm_features_arg="--features drv-kvm"
+        [[ -n "$features_arg" ]] && kvm_features_arg="$features_arg,drv-kvm"
+        mkdir -p "$target_root_kvm"
+        kernel_cargo "$target_root_kvm" "$kvm_features_arg" "$direct_linker"
+        python3 "$ROOT_DIR/scripts/kernel-tag.py" set "$target_root_kvm/$target_triple/release/kernel" "target/final-$arch/kernel-direct-kvm" "$ktag" "$mods"
+    else
+        rm -f "target/final-$arch/kernel-direct-kvm"
     fi
 
     # Generate flat binary and 32-bit ELF for direct boot
@@ -1360,8 +1358,7 @@ done
 # --- per-phase timing; BUILD_JOBS>1 runs the independent per-arch builds concurrently (see par_run) ---
 BUILD_T0=$SECONDS
 # Independent steps (the kernel, the ports of stage_dbus_session) run side by side: 2 jobs by default on a machine
-# with at least 4 CPUs; BUILD_JOBS=1 restores the one-after-another order of the steps, and the standard and
-# direct kernels then build one after the other too (as they do below 16 GB of RAM).
+# with at least 4 CPUs; BUILD_JOBS=1 restores the one-after-another order of the steps.
 if [[ -z "${BUILD_JOBS:-}" ]]; then
     BUILD_JOBS=1
     [[ "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)" -ge 4 ]] && BUILD_JOBS=2

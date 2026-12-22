@@ -9,6 +9,7 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rerun-if-env-changed=NVRM_LIB_DIR");
     println!("cargo:rerun-if-env-changed=OPENRM_CACHE");
+    println!("cargo:rerun-if-env-changed=LEANDROS_NVRM_SUM"); // the archive's checksum: one with an old time counts too
 
     // The module build (`kmod` backend) does not link libnvrm.a here: scripts/kmod/kmod-build.sh links it
     // into the final module ELF (modules/nvidia/link-extra) with the module linker script.
