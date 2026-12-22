@@ -1983,10 +1983,22 @@ class FootTap:
         self.f.flush()
 
 
-def run_oom_split(arch, tag, rest, others, cmds):
-    """oomtest exhausts a 1G guest, taskmax boots 16G, and every suite of one run shares one boot: run the other
-    suites/commands first, then oomtest in a boot of its own. The parts see the same environment (main() sets knobs
-    in os.environ for its suites: cmdline, image, RAM, machine type), results of the second go to tests-<tag>/oomtest."""
+# Suites that need a small guest, with its RAM. RAM is set for a whole boot, so such a suite never shares one with others:
+# in a 768M or 1G guest procmax runs out of memory and f2fstest trunc_cold outgrows the RAM-sized f2fs block cache.
+SMALL_RAM = {
+    "oomtest": "1G",
+    "oomfloor": "1G",
+    "oomkheap": "1G",
+    "oomkfrag": "1G",
+    "oomkslow": "1G",
+}
+
+
+def run_small_split(arch, tag, rest, others, small, cmds):
+    """Small-guest suites (SMALL_RAM) exhaust or fragment their guest, taskmax boots 16G, and every suite of one run
+    shares one boot: run the other suites/commands first, then each small suite in a boot of its own. The parts see the
+    same environment (main() sets knobs in os.environ for its suites: cmdline, image, RAM, machine type), results of a
+    small suite go to tests-<tag>/<suite>."""
     valued = ("--only", "--skip", "--gpu", "--repeat", "--timeout", "--mode", "--shards", "--cmdline")
     opts, j = [], 0
     while j < len(rest):
@@ -1999,7 +2011,9 @@ def run_oom_split(arch, tag, rest, others, cmds):
                 opts.append(rest[j])
             j += 1
     env0, rcs, foots = dict(os.environ), [], []
-    for t, names, cs in ((tag, others, cmds), (os.path.join(tag, "oomtest"), ["oomtest"], [])):
+    parts = [(tag, others, cmds)] if others or cmds else []
+    parts += [(os.path.join(tag, s), [s], []) for s in small]
+    for t, names, cs in parts:
         tap, real = FootTap(sys.stdout), sys.stdout
         sys.stdout = tap
         try:
@@ -2063,9 +2077,10 @@ def main(argv, _claimed=False):
             cmds.append(a); i += 1
     if not cmds and not suites:
         suites = ["regress"]
-    others = [x for x in suites if x != "oomtest"]
-    if "oomtest" in suites and (others or cmds) and not list_only:
-        return run_oom_split(arch, tag, rest, others, cmds)
+    others = [x for x in suites if x not in SMALL_RAM]
+    small = list(dict.fromkeys(x for x in suites if x in SMALL_RAM))
+    if small and (others or cmds or len(small) > 1) and not list_only:
+        return run_small_split(arch, tag, rest, others, small, cmds)
     if "straysweep" in suites and gpu == "none":
         gpu = "virgl"  # the test needs greetd up; without a GL renderer init leaves the graphical login off
     if suites == ["kvmgate"]:
@@ -2135,8 +2150,8 @@ def main(argv, _claimed=False):
         os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
     if "taskmax" in suites:
         os.environ.setdefault("LEANDROS_QEMU_MEM", "16G")  # 5000 threads + 3000 processes at once (a forked process costs ~2.5 MiB here; 8G ran out)
-    if {"oomtest", "oomfloor", "oomkheap", "oomkslow", "oomkfrag"} & set(suites):
-        os.environ.setdefault("LEANDROS_QEMU_MEM", "1G")  # small on purpose: the test exhausts it
+    if small:
+        os.environ.setdefault("LEANDROS_QEMU_MEM", SMALL_RAM[small[0]])  # small on purpose; one suite here, see the split above
     if "nitrox86" in suites or "nitrolevel" in suites:
         os.environ["LEANDROS_NITRO"] = "1"  # x86_64: no PIT/HPET/i8042/display device
     if "nitrolevel" in suites:
