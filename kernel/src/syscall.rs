@@ -4460,7 +4460,7 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
 /// sys_rt_sigsuspend(mask_ptr, sigsetsize) — atomically set signal mask and pause.
 ///
 /// Replaces the current signal mask, then sleeps until an unmasked signal runs
-/// a handler or ends the process.  Always returns -EINTR.
+/// a handler or ends the process.  User space always gets -EINTR.
 fn sys_rt_sigsuspend(mask_ptr: usize, _sigsetsize: usize) -> isize {
     if mask_ptr == 0 || !validate_user_buf(mask_ptr, 8) { return -14; } // EFAULT
     let new_mask = ur::<u64>(mask_ptr);
@@ -4501,9 +4501,11 @@ fn sigsuspend_with(new_mask: u64) -> isize {
     // return to user space — restoring first would leave it pending and
     // blocked, with the handler never run. `check_and_deliver_signals`
     // consumes the saved mask: into the handler frame's `uc_sigmask`, or
-    // straight back into `signal_mask` when nothing was deliverable after all.
+    // straight back into `signal_mask` when no handler ran (the process was
+    // stopped and continued). The call then starts again, as on Linux; user
+    // space sees EINTR only after a handler.
     sched::stash_sigsuspend_mask(old_mask);
-    -4 // EINTR
+    ERESTARTNOHAND
 }
 
 /// sys_rt_sigtimedwait(set_ptr, info_ptr, timeout_ptr, sigsetsize)
