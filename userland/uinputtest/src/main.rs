@@ -283,7 +283,7 @@ unsafe fn touchpad_test() -> i32 {
     // Two-finger scroll: down at (400,300)/(520,300), move down 3 steps, lift.
     let mut seq = [ev(0, 0, 0); 64];
     let mut n = 0;
-    let mut put = |seq: &mut [Ev; 64], n: &mut usize, e: &[Ev]| { for x in e { seq[*n] = *x; *n += 1; } };
+    let put = |seq: &mut [Ev; 64], n: &mut usize, e: &[Ev]| { for x in e { seq[*n] = *x; *n += 1; } };
     put(&mut seq, &mut n, &mtab(0, 10, 400, 300)); put(&mut seq, &mut n, &mtab(1, 11, 520, 300));
     put(&mut seq, &mut n, &[ev(1, 0x14a, 1), ev(1, 0x14d, 1), ev(0, 0, 0)]);
     put(&mut seq, &mut n, &mtab(0, 10, 400, 340)); put(&mut seq, &mut n, &mtab(1, 11, 520, 340));

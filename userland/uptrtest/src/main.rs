@@ -36,8 +36,6 @@
 #[path = "../../muslrt/rt.rs"]
 mod rt;
 
-use core::ffi::c_void;
-
 type c_int = i32;
 
 extern "C" {
@@ -609,7 +607,7 @@ unsafe fn verdict(name: &[u8], kind: Option<usize>, code: i32) {
     // must not splice into it (the harness parses `<name>: FAIL`).
     let mut line = [0u8; 200];
     let mut n = 0usize;
-    let mut put = |s: &[u8], line: &mut [u8; 200], n: &mut usize| {
+    let put = |s: &[u8], line: &mut [u8; 200], n: &mut usize| {
         let m = s.len().min(line.len() - 1 - *n);
         line[*n..*n + m].copy_from_slice(&s[..m]);
         *n += m;

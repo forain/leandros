@@ -10,7 +10,7 @@
 
 use leandros_libc::*;
 use leandros_libc::syscall::{nr, syscall0, syscall1, syscall4};
-use crate::churn::{errno, fill, out, out_dec, path};
+use crate::churn::{errno, fill, out, path};
 
 #[cfg(target_arch = "aarch64")]
 mod nrs { pub const FSYNC: usize = 82; pub const SYNC: usize = 81; pub const MODE_OFF: usize = 16; }
@@ -52,7 +52,7 @@ unsafe fn put(fd: i32, key: u64, from: usize, to: usize) -> bool {
         fill(&mut BUF[..n], key, off as u64);
         let mut o = 0;
         while o < n {
-            let w = write(fd, BUF.as_ptr().add(o), n - o);
+            let w = write(fd, (&raw const BUF).cast::<u8>().add(o), n - o);
             if w <= 0 { return false; }
             o += w as usize;
         }
@@ -67,7 +67,7 @@ unsafe fn chkrange(fd: i32, key: u64, from: usize, to: usize) -> Result<(), u64>
     let mut off = from;
     while off < to {
         let n = BUFSZ.min(to - off);
-        let r = read(fd, RBUF.as_mut_ptr(), n);
+        let r = read(fd, (&raw mut RBUF).cast::<u8>(), n);
         if r < 0 { return Err(errno()); }
         if r == 0 { return Err(5); }
         let r = r as usize;

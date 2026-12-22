@@ -159,7 +159,7 @@ extern "C" fn noop_handler(_s: i32) {}
 /// Install `noop_handler` for `sig` WITHOUT SA_RESTART (parked syscalls
 /// return EINTR).
 fn install_eintr_handler(sig: i32) {
-    let mut a = SigAction { handler: noop_handler as usize, mask: SigSet([0; 16]), flags: 0, restorer: 0 };
+    let mut a = SigAction { handler: noop_handler as *const () as usize, mask: SigSet([0; 16]), flags: 0, restorer: 0 };
     unsafe { sigemptyset(&mut a.mask); sigaction(sig, &a, core::ptr::null_mut()); }
 }
 
@@ -283,7 +283,7 @@ fn case_signals(c: &Ctx) -> bool {
     let rounds = if c.short { 300 } else { 3000 };
     let mut set = SigSet([0; 16]);
     unsafe { sigemptyset(&mut set); sigaddset(&mut set, SIGUSR1); sigprocmask(0 /* BLOCK */, &set, core::ptr::null_mut()); }
-    let a = SigAction { handler: usr1_handler as usize, mask: SigSet([0; 16]), flags: 0, restorer: 0 };
+    let a = SigAction { handler: usr1_handler as *const () as usize, mask: SigSet([0; 16]), flags: 0, restorer: 0 };
     unsafe { sigaction(SIGUSR1, &a, core::ptr::null_mut()); }
     let parent = unsafe { getpid() };
     let t0 = Instant::now();

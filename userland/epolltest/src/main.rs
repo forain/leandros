@@ -165,8 +165,10 @@ extern "C" {
     pub fn accept(fd: c_int, addr: *mut sockaddr_in, len: *mut u32) -> c_int;
     pub fn getsockname(fd: c_int, addr: *mut sockaddr_in, len: *mut u32) -> c_int;
     #[link_name = "bind"]
+    #[allow(clashing_extern_declarations)] // the same C function with the other sockaddr type
     pub fn bind_un(fd: c_int, addr: *const sockaddr_un, len: u32) -> c_int;
     #[link_name = "connect"]
+    #[allow(clashing_extern_declarations)] // the same C function with the other sockaddr type
     pub fn connect_un(fd: c_int, addr: *const sockaddr_un, len: u32) -> c_int;
     pub fn send(fd: c_int, buf: *const u8, len: usize, flags: c_int) -> isize;
     pub fn recv(fd: c_int, buf: *mut u8, len: usize, flags: c_int) -> isize;

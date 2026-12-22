@@ -17,7 +17,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const SETXATTR: usize = 5; pub const GETXATTR: usize = 8; pub const LISTXATTR: usize = 11; pub const REMOVEXATTR: usize = 14;
     pub const MMAP: usize = 222; pub const MUNMAP: usize = 215; pub const MSYNC: usize = 227; pub const GETDENTS64: usize = 61;
     pub const SOCKET: usize = 198; pub const BIND: usize = 200; pub const LISTEN: usize = 201; pub const CONNECT: usize = 203;
-    pub const FSTAT: usize = 80; pub const READ: usize = 63; pub const WRITE: usize = 64; pub const CLOSE: usize = 57;
+    pub const READ: usize = 63; pub const WRITE: usize = 64; pub const CLOSE: usize = 57;
     pub const O_TMPFILE: usize = 0o20040000; pub const O_DIRECTORY: usize = 0o40000;
     pub const MODE_OFF: usize = 16; pub const RDEV_OFF: usize = 32;
     pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const SETUID: usize = 146; pub const SETGID: usize = 144;
@@ -30,7 +30,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const SETXATTR: usize = 188; pub const GETXATTR: usize = 191; pub const LISTXATTR: usize = 194; pub const REMOVEXATTR: usize = 197;
     pub const MMAP: usize = 9; pub const MUNMAP: usize = 11; pub const MSYNC: usize = 26; pub const GETDENTS64: usize = 217;
     pub const SOCKET: usize = 41; pub const BIND: usize = 49; pub const LISTEN: usize = 50; pub const CONNECT: usize = 42;
-    pub const FSTAT: usize = 5; pub const READ: usize = 0; pub const WRITE: usize = 1; pub const CLOSE: usize = 3;
+    pub const READ: usize = 0; pub const WRITE: usize = 1; pub const CLOSE: usize = 3;
     pub const O_TMPFILE: usize = 0o20200000; pub const O_DIRECTORY: usize = 0o200000;
     pub const MODE_OFF: usize = 24; pub const RDEV_OFF: usize = 40;
     pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const SETUID: usize = 105; pub const SETGID: usize = 106;
@@ -38,7 +38,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
 use nr::*;
 
 const AT_FDCWD: usize = -100isize as usize;
-const O_RDONLY: usize = 0; const O_WRONLY: usize = 1; const O_RDWR: usize = 2; const O_CREAT: usize = 0o100; const O_EXCL: usize = 0o200;
+const O_RDONLY: usize = 0; const O_RDWR: usize = 2; const O_CREAT: usize = 0o100; const O_EXCL: usize = 0o200;
 const O_NONBLOCK: usize = 0o4000;
 const ENOSPC: isize = -28; const EEXIST: isize = -17; const ENAMETOOLONG: isize = -36; const EINVAL: isize = -22;
 

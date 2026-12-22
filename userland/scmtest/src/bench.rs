@@ -41,10 +41,10 @@ unsafe fn sysstat(tgid: u64, nrs: &[u64], out: &mut [(u64, u64, u64)]) {
     if fd < 0 { return; }
     let mut len = 0usize;
     loop {
-        let n = read(fd, STAT.as_mut_ptr().add(len), STAT.len() - len);
+        let n = read(fd, (&raw mut STAT).cast::<u8>().add(len), (1 << 20) - len);
         if n <= 0 { break; }
         len += n as usize;
-        if len == STAT.len() { break; }
+        if len == (1 << 20) { break; }
     }
     close(fd);
     let s = &STAT[..len];
@@ -72,7 +72,7 @@ unsafe fn send_all(fd: i32, len: usize, fds: &[i32]) -> bool {
     let mut off = 0usize;
     let mut first = true;
     while off < len {
-        let mut iov = iovec { iov_base: SBUF.as_mut_ptr().add(off), iov_len: len - off };
+        let mut iov = iovec { iov_base: (&raw mut SBUF).cast::<u8>().add(off), iov_len: len - off };
         let mut m: msghdr = core::mem::zeroed();
         m.msg_iov = &mut iov; m.msg_iovlen = 1;
         if first && !fds.is_empty() {
@@ -95,7 +95,7 @@ unsafe fn recv_all(fd: i32, len: usize) -> bool {
     let mut cm = CmsgBuf { b: [0; 32] };
     let mut off = 0usize;
     while off < len {
-        let mut iov = iovec { iov_base: RBUF.as_mut_ptr().add(off), iov_len: len - off };
+        let mut iov = iovec { iov_base: (&raw mut RBUF).cast::<u8>().add(off), iov_len: len - off };
         let mut m: msghdr = core::mem::zeroed();
         m.msg_iov = &mut iov; m.msg_iovlen = 1;
         m.msg_control = cm.b.as_mut_ptr(); m.msg_controllen = cm.b.len();
@@ -269,7 +269,7 @@ pub unsafe fn run(iters: usize, hogs: usize) -> i32 {
 pub(crate) unsafe fn lockstat(name: &[u8]) -> (u64, u64, u64) {
     let fd = open(b"/proc/lockstat\0".as_ptr(), 0, 0);
     if fd < 0 { return (0, 0, 0); }
-    let n = read(fd, STAT.as_mut_ptr(), 8192);
+    let n = read(fd, (&raw mut STAT).cast::<u8>(), 8192);
     close(fd);
     if n <= 0 { return (0, 0, 0); }
     for line in STAT[..n as usize].split(|&b| b == b'\n') {
@@ -383,7 +383,7 @@ unsafe fn stress_send(fd: i32, i: usize, len: usize, nfds: usize, mfd: i32) -> R
     let mut cm = CmsgBuf { b: [0; 32] };
     let mut off = 0usize;
     while off < len {
-        let mut iov = iovec { iov_base: SBUF.as_mut_ptr().add(off), iov_len: len - off };
+        let mut iov = iovec { iov_base: (&raw mut SBUF).cast::<u8>().add(off), iov_len: len - off };
         let mut m: msghdr = core::mem::zeroed();
         m.msg_iov = &mut iov; m.msg_iovlen = 1;
         if off == 0 && nfds > 0 {
@@ -407,7 +407,7 @@ unsafe fn stress_recv(fd: i32, i: usize, len: usize) -> Result<bool, isize> {
     let mut cm = CmsgBuf { b: [0; 32] };
     let mut off = 0usize;
     while off < len {
-        let mut iov = iovec { iov_base: RBUF.as_mut_ptr().add(off), iov_len: len - off };
+        let mut iov = iovec { iov_base: (&raw mut RBUF).cast::<u8>().add(off), iov_len: len - off };
         let mut m: msghdr = core::mem::zeroed();
         m.msg_iov = &mut iov; m.msg_iovlen = 1;
         m.msg_control = cm.b.as_mut_ptr(); m.msg_controllen = cm.b.len();

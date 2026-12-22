@@ -81,6 +81,7 @@ impl Dev {
 
     /// A window of `len` bytes at byte offset `base` of a node (a partition
     /// reached through its whole-disk node).
+    #[allow(dead_code)] // leandros-install, which includes this file
     pub fn open_window(path: &str, base: u64, len: u64, writable: bool) -> io::Result<Dev> {
         let file = OpenOptions::new().read(true).write(writable).open(path)?;
         Ok(Dev {

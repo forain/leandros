@@ -113,7 +113,7 @@ pub fn plan(prog: &str, args: &[String], is_dir: &dyn Fn(&str) -> bool) -> Plan 
                 Some((n, v)) => (n, Some(v.to_string())),
                 None => (long, None),
             };
-            let mut take = |i: &mut usize| -> Option<String> {
+            let take = |i: &mut usize| -> Option<String> {
                 if val.is_some() { return val.clone(); }
                 if *i < args.len() { *i += 1; Some(args[*i - 1].clone()) } else { None }
             };

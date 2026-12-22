@@ -18,8 +18,7 @@
 #[path = "../../muslrt/rt.rs"]
 mod rt;
 
-use core::ffi::c_void;
-
+#[allow(non_camel_case_types)]
 type c_int = i32;
 
 extern "C" {

@@ -87,10 +87,10 @@ const CLOCK_MONOTONIC: c_int = 1;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-struct timespec { tv_sec: i64, tv_nsec: i64 }
+pub struct timespec { tv_sec: i64, tv_nsec: i64 }
 
 #[repr(C)]
-struct pollfd { fd: c_int, events: i16, revents: i16 }
+pub struct pollfd { fd: c_int, events: i16, revents: i16 }
 
 #[repr(C)]
 #[derive(Default)]

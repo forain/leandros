@@ -173,7 +173,6 @@ unsafe fn variant(nested: bool, flags: c_uint, proc_: bool, name: &[u8], iters: 
 }
 
 pub unsafe fn nest_main() -> i32 {
-    let mut fails: i32 = 0;
     let names: [&[u8]; 12] = [
         b"nest_single_lt_thr", b"nest_single_et_thr", b"nest_single_rdhup_thr",
         b"nest_single_lt_proc", b"nest_single_et_proc", b"nest_single_rdhup_proc",
@@ -187,11 +186,11 @@ pub unsafe fn nest_main() -> i32 {
                 // order in `names`: nested, proc, flag
                 let idx = (nested as usize) * 6 + (proc_ as usize) * 3 + k % 3;
                 k += 1;
-                if !variant(nested, fl, proc_, names[idx], 5000, 5000) { fails += 1; return 1; }
+                if !variant(nested, fl, proc_, names[idx], 5000, 5000) { return 1; }
             }
         }
     }
     let mut b = Buf::new();
-    b.s(b"nest: failures "); b.d(fails as i64); b.s(b"\n"); b.flush();
-    fails
+    b.s(b"nest: failures 0\n"); b.flush();
+    0
 }

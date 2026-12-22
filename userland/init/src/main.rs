@@ -1147,8 +1147,9 @@ unsafe fn start_bthid_early() {
 /// sshd backoff when they exit.
 #[derive(Clone, Copy)]
 struct Daemon { pid: i32, started: u64, quick: u32, respawn_at: u64 }
-const DAEMON_NAMES: [&str; 7] = ["btd", "bthid", "netctl watch", "utmpd", "klogpersist", "wdtd", "runsvdir"];
-static mut DAEMONS: [Daemon; 7] = [Daemon { pid: 0, started: 0, quick: 0, respawn_at: 0 }; 7];
+const NDAEMONS: usize = 7;
+const DAEMON_NAMES: [&str; NDAEMONS] = ["btd", "bthid", "netctl watch", "utmpd", "klogpersist", "wdtd", "runsvdir"];
+static mut DAEMONS: [Daemon; NDAEMONS] = [Daemon { pid: 0, started: 0, quick: 0, respawn_at: 0 }; NDAEMONS];
 
 unsafe fn daemon_wanted(k: usize) -> bool {
     match k {
@@ -1189,7 +1190,7 @@ unsafe fn daemon_start(k: usize) {
 unsafe fn daemon_index(pid: i32) -> Option<usize> {
     if pid <= 0 { return None; }
     let mut k = 0;
-    while k < DAEMONS.len() {
+    while k < NDAEMONS {
         if DAEMONS[k].pid == pid { return Some(k); }
         k += 1;
     }
@@ -1229,7 +1230,7 @@ unsafe fn daemon_exited(k: usize, status: i32) {
 /// Idle tick: respawn daemons whose backoff has elapsed, when still wanted.
 unsafe fn daemon_tick() {
     let mut k = 0;
-    while k < DAEMONS.len() {
+    while k < NDAEMONS {
         let d = DAEMONS[k];
         if d.pid == 0 && d.respawn_at != 0 && monotonic_secs() >= d.respawn_at && daemon_wanted(k) {
             DAEMONS[k].respawn_at = 0;
@@ -2651,46 +2652,6 @@ unsafe fn mount_from_fstab() {
                       else { "  WARNING: mount failed\n" });
         }
     }
-}
-
-unsafe fn copy_file(src: &[u8], dst: &[u8]) -> bool {
-    let fd_in = open(src.as_ptr(), O_RDONLY, 0);
-    if fd_in < 0 {
-        return false;
-    }
-
-    let fd_out = open(dst.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o755);
-    if fd_out < 0 {
-        close(fd_in);
-        return false;
-    }
-
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = read(fd_in, buf.as_mut_ptr(), buf.len());
-        if n < 0 {
-            close(fd_in);
-            close(fd_out);
-            return false;
-        }
-        if n == 0 {
-            break;
-        }
-        let mut written = 0;
-        while written < n {
-            let w = write(fd_out, buf.as_ptr().add(written as usize), (n - written) as usize);
-            if w <= 0 {
-                close(fd_in);
-                close(fd_out);
-                return false;
-            }
-            written += w;
-        }
-    }
-
-    close(fd_in);
-    close(fd_out);
-    true
 }
 
 /// Write `data` to the (NUL-terminated) cgroupfs control file `path`.
