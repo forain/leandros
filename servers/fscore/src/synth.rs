@@ -12,6 +12,11 @@
 //! never tear a read) and `notify` bumps a version that `poll` reports as `POLLPRI|POLLERR` once the
 //! handle has read an older one (sysfs_notify).
 //!
+//! Text that grows with the system (maps, smaps, argument lists) is a [`Kind::Seq`] instead: made one page at a time while
+//! it is read, continuing at a record and not at a byte, like Linux's `seq_file`. A longer table that must come from one
+//! moment (mounts) is a [`Kind::Pages`]: a snapshot in page-sized pieces ([`crate::text::Text`]). Neither needs two pages in
+//! a row, and both answer ENOMEM when memory is short.
+//!
 //! Locking: one spin lock around the tables, never held across a callback.
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -20,6 +25,7 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 use crate::errno::*;
+use crate::text::Text;
 use crate::traits::*;
 use crate::types::*;
 
@@ -43,6 +49,16 @@ pub type Store = Arc<dyn Fn(&[u8], &Cx) -> R<usize> + Send + Sync>;
 pub type Gate = Arc<dyn Fn(Access, &Cx) -> R<u64> + Send + Sync>;
 /// [`ShowCx`] with the open-time gate token of the handle.
 pub type ShowTok = Arc<dyn Fn(&mut Vec<u8>, &Cx, u64) -> Result<(), Errno> + Send + Sync>;
+/// Where a reader of a [`Kind::Seq`] file stands. `pos` is the producer's own position (0 = the beginning), kept between reads;
+/// `aux` is a cache of the producer, dropped at the end of every read.
+#[derive(Default)]
+pub struct SeqCur { pub pos: u64, pub aux: Option<alloc::boxed::Box<dyn core::any::Any + Send>> }
+/// Appends the next whole records from `SeqCur::pos` on (about a page; a single longer record is allowed) and moves the position.
+/// `Ok(true)`: there may be more, `Ok(false)`: this was the end. Called with no lock held. After an error the position still
+/// names the first record that was not delivered, so the next read tries again.
+pub type SeqNext = Arc<dyn Fn(&mut SeqCur, &mut Vec<u8>, &Cx, u64) -> R<bool> + Send + Sync>;
+/// [`ShowTok`] into page-sized pieces; a text with `oom()` set fails the read with ENOMEM.
+pub type ShowPages = Arc<dyn Fn(&mut Text, &Cx, u64) -> R<()> + Send + Sync>;
 /// [`Store`] with the open-time gate token of the handle.
 pub type StoreTok = Arc<dyn Fn(&[u8], &Cx, u64) -> R<usize> + Send + Sync>;
 /// Computes a symlink target.
@@ -63,6 +79,10 @@ pub enum Kind {
     AttrCx { show: ShowCx, store: Option<Store>, size: u64 },
     /// Attribute file of a gated node: `show` / `store` get the token the gate returned at open.
     AttrTok { show: ShowTok, store: Option<StoreTok>, size: u64 },
+    /// Read-only file made piece by piece while it is read (see [`SeqNext`]).
+    Seq { next: SeqNext },
+    /// Read-only file whose snapshot is kept in page-sized pieces.
+    Pages { show: ShowPages },
     Link(LinkTarget),
     /// Fixed bytes (PCI config space, ACPI tables).
     Bin(Arc<[u8]>),
@@ -89,6 +109,8 @@ impl Spec {
     pub fn attr_tok(show: ShowTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: None, size: 0 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false } }
     /// Writable [`Spec::attr_tok`]: show and store both get the open-time gate token of the handle.
     pub fn attr_tok_rw(show: ShowTok, store: StoreTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: Some(store), size: 0 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    pub fn seq(next: SeqNext) -> Spec { Spec { kind: Kind::Seq { next }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    pub fn pages(show: ShowPages) -> Spec { Spec { kind: Kind::Pages { show }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false } }
     /// Attach a permission gate: asked at open (and, for directories and links, on every walk through the node).
     pub fn gated(mut self, g: Gate) -> Spec { self.gate = Some(g); self }
     /// With a gate: the gate alone decides write opens (the generic owner/mode check is skipped for them).
@@ -204,6 +226,8 @@ struct Node {
 struct Stamp { ino: core::sync::atomic::AtomicU64, v: core::sync::atomic::AtomicU64 }
 const MEMO_SLOTS: usize = 64;
 const RTOMBS_MAX: usize = 512;
+/// Longest directory whose complete listing is remembered with its node (a longer one would need one large block of memory).
+const LISTING_MAX: usize = 512;
 struct MemoTab { slot: [core::sync::atomic::AtomicPtr<Stamp>; MEMO_SLOTS] }
 #[inline] fn memo_idx(ino: u64) -> usize { ((ino ^ (ino >> 17) ^ (ino >> 31)) as usize) & (MEMO_SLOTS - 1) }
 /// Bumped whenever a provider node is retired (any synth mount): a handle opened at the current value knows its node was not retired since.
@@ -211,12 +235,28 @@ static RETIRE_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU
 #[inline] fn stamp_reset(n: &Node) { if let Some(s) = n.stamp { s.v.store(0, core::sync::atomic::Ordering::Release); } }
 
 /// The shared empty snapshot of a handle that has not read yet (one allocation, ever).
-fn empty_snap() -> Arc<Vec<u8>> {
-    static E: spin::Once<Arc<Vec<u8>>> = spin::Once::new();
-    E.call_once(|| Arc::new(Vec::new())).clone()
+fn empty_snap() -> Arc<Snap> {
+    static E: spin::Once<Arc<Snap>> = spin::Once::new();
+    E.call_once(|| Arc::new(Snap::Flat(Vec::new()))).clone()
 }
 
-struct Handle { snap: Arc<Vec<u8>>, have: bool, seen: u64, wr: bool, tok: u64, ino: u64, gen: u32, parent: u64, epoch: u64 }
+/// What a handle read at offset 0.
+enum Snap { Flat(Vec<u8>), Pages(Text), Bin(Arc<[u8]>) }
+impl Snap {
+    /// The bytes from `off` on that lie together; empty at the end.
+    fn at(&self, off: usize) -> &[u8] {
+        match self { Snap::Flat(v) => v.get(off..).unwrap_or(&[]), Snap::Pages(t) => t.at(off), Snap::Bin(b) => b.get(off..).unwrap_or(&[]) }
+    }
+}
+
+const SEQ_PIECE: usize = 4096;
+/// Read state of a [`Kind::Seq`] handle: `buf` is the text from file offset `base` on, `cur` stands behind it. Moved out of the
+/// handle while a read runs, so no lock is held over the producer or the copy; a second reader of the same descriptor at that
+/// moment starts from the beginning with a state of its own and goes forward to its offset.
+#[derive(Default)]
+struct SeqSt { cur: SeqCur, buf: Vec<u8>, base: u64, eof: bool }
+
+struct Handle { seq: Option<SeqSt>, snap: Arc<Snap>, have: bool, seen: u64, wr: bool, tok: u64, ino: u64, gen: u32, parent: u64, epoch: u64 }
 
 /// Open handles: a slab (no allocation per open once warm). A handle number is `generation << 32 | slot + 1`, so a stale number
 /// never reaches a handle that reused its slot.
@@ -472,6 +512,7 @@ impl Synth {
         let (fmt, size, nlink) = match &n.spec.kind {
             Kind::Dir(_) => (S_IFDIR, 0, 2 + n.kids.as_ref().map_or(0, |k| k.ndirs)),
             Kind::Attr { size, .. } | Kind::AttrCx { size, .. } | Kind::AttrTok { size, .. } => (S_IFREG, *size, 1),
+            Kind::Seq { .. } | Kind::Pages { .. } => (S_IFREG, 0, 1),
             Kind::Bin(b) => (S_IFREG, b.len() as u64, 1),
             Kind::Link(LinkTarget::Fixed(t)) => (S_IFLNK, t.len() as u64, 1),
             Kind::Link(LinkTarget::Dyn(f)) => { let mut v = Vec::new(); f(&mut v); (S_IFLNK, v.len() as u64, 1) }
@@ -711,25 +752,67 @@ impl Synth {
         match st.nodes.get(&ino) { Some(n) if n.gen == hgen => Ok(()), Some(_) => Err(ESRCH), None => Err(ESTALE) }
     }
 
-    fn snapshot(&self, ino: u64, cx: &Cx, tok: u64) -> R<(Vec<u8>, u64)> {
+    fn snapshot(&self, ino: u64, cx: &Cx, tok: u64) -> R<(Snap, u64)> {
         let (kind, ver) = { let st = self.st.lock(); let n = st.nodes.get(&ino).ok_or(ESTALE)?; (n.spec.kind.clone(), n.ver) };
         match kind {
-            Kind::Attr { show: Some(f), .. } => { let mut v = Vec::new(); f(&mut v); Ok((v, ver)) }
-            Kind::AttrCx { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx); Ok((v, ver)) }
-            Kind::AttrTok { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx, tok)?; Ok((v, ver)) }
+            Kind::Attr { show: Some(f), .. } => { let mut v = Vec::new(); f(&mut v); Ok((Snap::Flat(v), ver)) }
+            Kind::AttrCx { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx); Ok((Snap::Flat(v), ver)) }
+            Kind::AttrTok { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx, tok)?; Ok((Snap::Flat(v), ver)) }
+            Kind::Pages { show: f } => { let mut t = Text::new(); f(&mut t, cx, tok)?; if t.oom() { return Err(ENOMEM); } Ok((Snap::Pages(t), ver)) }
+            Kind::Seq { .. } => Err(EIO), // never read through a snapshot
             Kind::Attr { show: None, .. } => Err(EIO),
-            Kind::Bin(b) => Ok((b.to_vec(), ver)),
+            Kind::Bin(b) => Ok((Snap::Bin(b), ver)),
             Kind::Dir(_) => Err(EISDIR),
             Kind::Link(_) => Err(EINVAL),
         }
     }
 
-    fn read_window(&self, snap: &[u8], off: u64, dst: *mut u8, len: usize) -> R<usize> {
-        if off >= snap.len() as u64 { return Ok(0); }
-        let n = (snap.len() - off as usize).min(len);
-        let left = (self.copy_out)(dst, snap[off as usize..].as_ptr(), n);
-        if left >= n && n > 0 { return Err(EFAULT); }
-        Ok(n - left)
+    fn read_window(&self, snap: &Snap, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        let mut done = 0usize;
+        while done < len {
+            let part = snap.at((off as usize).saturating_add(done));
+            let n = part.len().min(len - done);
+            if n == 0 { break; }
+            let left = (self.copy_out)(dst.wrapping_add(done), part.as_ptr(), n);
+            done += n - left.min(n);
+            if left != 0 { if done == 0 { return Err(EFAULT); } break; }
+        }
+        Ok(done)
+    }
+
+    /// Producer of `ino` when it is a [`Kind::Seq`] file, with its version.
+    fn seq_of(&self, ino: u64) -> Option<(SeqNext, u64)> {
+        let st = self.st.lock();
+        match st.nodes.get(&ino) { Some(Node { spec: Spec { kind: Kind::Seq { next }, .. }, ver, .. }) => Some((next.clone(), *ver)), _ => None }
+    }
+
+    /// Read `len` bytes at `off` of a [`Kind::Seq`] file from the state `s`, which goes back to the beginning when it does not
+    /// stand at `off` (offset 0 always does: a new pass sees the present). ENOMEM and other errors only when nothing was read.
+    fn read_seq(&self, next: &SeqNext, s: &mut SeqSt, cx: &Cx, tok: u64, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        if off == 0 || off < s.base { s.cur = SeqCur::default(); s.buf.clear(); s.base = 0; s.eof = false; }
+        let (mut done, mut err) = (0usize, None);
+        while done < len {
+            let at = off + done as u64 - s.base;
+            if at < s.buf.len() as u64 {
+                let part = &s.buf[at as usize..];
+                let n = part.len().min(len - done);
+                let left = (self.copy_out)(dst.wrapping_add(done), part.as_ptr(), n);
+                done += n - left.min(n);
+                if left != 0 { err = Some(EFAULT); break; }
+                continue;
+            }
+            if s.eof { break; }
+            s.base += s.buf.len() as u64;
+            s.buf.clear();
+            if s.buf.capacity() > 2 * SEQ_PIECE { s.buf = Vec::new(); } // one long record does not keep its memory
+            if s.buf.try_reserve_exact(SEQ_PIECE).is_err() { err = Some(ENOMEM); break; }
+            match next(&mut s.cur, &mut s.buf, cx, tok) {
+                Ok(more) => s.eof = !more,
+                Err(e) => { s.buf.clear(); err = Some(e); break; }
+            }
+        }
+        s.cur.aux = None;
+        match err { Some(e) if done == 0 => Err(e), _ => Ok(done) }
     }
 }
 
@@ -883,6 +966,7 @@ impl InodeOps for Synth {
                     None => match st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(&*name)).copied() { Some(i) => i, None => { record = false; continue } },
                 };
                 let kind = Self::dirkind_of(&st, ino)?;
+                if acc.len() >= LISTING_MAX { record = false; acc = Vec::new(); }
                 if record { acc.push((name.clone(), ino, kind, cur)); }
                 if plus {
                     let e = self.entry_of(&st, ino)?;
@@ -946,7 +1030,7 @@ impl FileOps for Synth {
             // `opens` counts the handles of a retired node only (`retire_dyn` counts the ones open at that moment): a handle opened on a
             // live node whose epoch is still current at release needs no node lookup there. Epoch 0 = opened on a retired node (counted).
             let epoch = if n.dead { n.opens += 1; 0 } else { RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) };
-            break stm.handles.insert(Handle { snap: empty_snap(), have: false, seen: n.ver, wr, tok, ino: ino.0, gen: n.gen, parent: n.parent, epoch });
+            break stm.handles.insert(Handle { seq: None, snap: empty_snap(), have: false, seen: n.ver, wr, tok, ino: ino.0, gen: n.gen, parent: n.parent, epoch });
         };
         let due = st.dyn_new >= 16;
         drop(st);
@@ -967,7 +1051,7 @@ impl FileOps for Synth {
     fn poll_info(&self, ino: Ino, fh: Fh) -> Option<(u32, u64)> {
         let st = self.st.lock();
         let n = st.nodes.get(&ino.0)?;
-        if !matches!(n.spec.kind, Kind::Attr { .. } | Kind::AttrCx { .. } | Kind::AttrTok { .. } | Kind::Bin(_)) { return None; }
+        if !matches!(n.spec.kind, Kind::Attr { .. } | Kind::AttrCx { .. } | Kind::AttrTok { .. } | Kind::Seq { .. } | Kind::Pages { .. } | Kind::Bin(_)) { return None; }
         st.handles.get(&fh.0)?;
         Some((ino.0 as u32, n.ver))
     }
@@ -982,14 +1066,24 @@ impl FileOps for Synth {
     }
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         // One lock for the common case (snapshot already taken); the snapshot is shared, never cloned.
-        let (tok, hgen, hpar, hep);
-        let cached = { let st = self.st.lock(); match st.handles.get(&fh.0) {
-            Some(h) => { tok = h.tok; hgen = h.gen; hpar = h.parent; hep = h.epoch; if off == 0 || !h.have { None } else { Some(h.snap.clone()) } },
+        let (tok, hgen, hpar, hep, mut seq);
+        let cached = { let mut st = self.st.lock(); match st.handles.get_mut(&fh.0) {
+            Some(h) => { tok = h.tok; hgen = h.gen; hpar = h.parent; hep = h.epoch; seq = h.seq.take(); if off == 0 || !h.have { None } else { Some(h.snap.clone()) } },
             None => { drop(st); return self.read_user(ino, off, dst, len) } } };
         let snap = match cached {
             Some(s) => s,
             None => {
-                self.handle_current(ino.0, hgen, hpar, hep)?;
+                let current = self.handle_current(ino.0, hgen, hpar, hep);
+                if let Some((next, ver)) = self.seq_of(ino.0) {
+                    // The process went away in the middle of a pass: the text ends there.
+                    if let Err(e) = current { return if off == 0 { Err(e) } else { Ok(0) }; }
+                    let mut s = seq.take().unwrap_or_default();
+                    let r = self.read_seq(&next, &mut s, cx, tok, off, dst, len);
+                    let mut st = self.st.lock();
+                    if let Some(h) = st.handles.get_mut(&fh.0) { if off == 0 { h.seen = ver; } h.seq = Some(s); }
+                    return r;
+                }
+                current?;
                 let (snap, ver) = self.snapshot(ino.0, cx, tok)?;
                 let snap = Arc::new(snap);
                 let mut st = self.st.lock();
@@ -1005,6 +1099,7 @@ impl FileOps for Synth {
         // No handle, no gate token: a gated node is never read this way (page faults, exec); procfs files are not mappable.
         if self.st.lock().nodes.get(&ino.0).map_or(false, |n| n.spec.gate.is_some()) { return Err(EACCES); }
         let cx = self.caller_cx();
+        if let Some((next, _)) = self.seq_of(ino.0) { return self.read_seq(&next, &mut SeqSt::default(), &cx, 0, off, dst, len); }
         let (snap, _) = self.snapshot(ino.0, &cx, 0)?;
         self.read_window(&snap, off, dst, len)
     }

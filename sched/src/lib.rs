@@ -2052,7 +2052,9 @@ pub fn proc_stat_of(pid: Pid) -> Option<(Pid, Pid, Pid, u8)> {
 /// run-queue lock, so the address space outlives the read whatever its
 /// owner does; `busy` then orders the read against that owner's faults and
 /// mm syscalls. `f` must not block (the usual `busy` rule).
-fn with_process_as<R>(pid: Pid, f: impl FnOnce(&mm::vmm::AddressSpace) -> R) -> Option<(R, u32)> {
+fn with_process_as<R>(pid: Pid, f: impl FnOnce(&mm::vmm::AddressSpace) -> R) -> Option<(R, u32)> { with_process_as_n(pid, true, f) }
+/// `count` false: the thread count (a walk over all tasks) is not needed and reads 0; for callers that come back many times.
+fn with_process_as_n<R>(pid: Pid, count: bool, f: impl FnOnce(&mm::vmm::AddressSpace) -> R) -> Option<(R, u32)> {
     let (as_weak, threads) = {
         let rq = RUN_QUEUE.lock();
         let t = rq.find_pid(pid)?;
@@ -2062,9 +2064,11 @@ fn with_process_as<R>(pid: Pid, f: impl FnOnce(&mm::vmm::AddressSpace) -> R) -> 
             None => rq.find_pid(tgid)?.address_space.as_ref()?.clone(),
         };
         let mut n = 0u32;
-        for i in rq.live_slots() {
-            if let Some(x) = rq.get(i) {
-                if x.tgid == tgid && x.state != TaskState::Zombie { n += 1; }
+        if count {
+            for i in rq.live_slots() {
+                if let Some(x) = rq.get(i) {
+                    if x.tgid == tgid && x.state != TaskState::Zombie { n += 1; }
+                }
             }
         }
         (alloc::sync::Arc::downgrade(&a), n)
@@ -2156,23 +2160,25 @@ pub fn proc_mem_of(pid: Pid) -> Option<(mm::vmm::MemCounters, u32)> {
     with_process_as(pid, |a| a.mem_counters())
 }
 
-/// `/proc/<pid>/smaps`: one `emit` per VMA, in address order.
+/// `/proc/<pid>/maps`, `smaps`, `smaps_rollup`: one `emit` per VMA from `cur` on, in address order.
 ///
 /// Chunked: the target's AS lock is dropped (and an IRQ window opened) every
 /// few thousand pages, so a huge address space neither stalls its own faults
 /// nor holds this CPU IRQs-masked for the whole walk. `pages == false`
 /// (`maps`) skips per-page counting altogether.
-pub fn proc_vma_census(pid: Pid, pages: bool, emit: &mut dyn FnMut(&mm::vmm::VmaStat)) -> Option<bool> {
+///
+/// `Ok(true)`: `cur` is at the end. `Ok(false)`: `emit` asked to stop (it returned false), call again to go on.
+/// `Err(())`: the process or its address space is gone.
+pub fn proc_vma_census(pid: Pid, pages: bool, cur: &mut mm::vmm::CensusCursor, ahead: &mut mm::vmm::VmaAhead,
+                       emit: &mut dyn FnMut(&mm::vmm::VmaStat) -> bool) -> Result<bool, ()> {
     const CENSUS_CHUNK_PAGES: usize = 4096;
-    let mut cur = mm::vmm::CensusCursor::default();
-    let mut first = true;
+    let mut stop = false;
     loop {
-        match with_process_as(pid, |a| a.vma_census_from(&mut cur, CENSUS_CHUNK_PAGES, pages, emit)) {
-            Some((true, _)) => return if cur.oom { None } else { Some(true) },
-            Some((false, _)) => irq_window(),
-            None => return Some(!first),
+        match with_process_as_n(pid, false, |a| a.vma_census_from(cur, ahead, CENSUS_CHUNK_PAGES, pages, &mut |v| { stop = !emit(v); !stop })) {
+            Some((true, _)) => return Ok(true),
+            Some((false, _)) => { irq_window(); if stop { return Ok(false); } }
+            None => return Err(()),
         }
-        first = false;
     }
 }
 
@@ -5975,51 +5981,53 @@ pub fn set_arg_area(tgid: Pid, a: ArgArea) {
     ARG_AREAS.lock().insert(tgid, a);
 }
 
-/// Read `pid`'s argv (or, with `environ`, envp) strings as procfs shows them,
-/// at most `cap` bytes, into `out`. `None`: a kernel task or no such task
-/// (an empty file, as on Linux); `Some(false)`: a user process with no
-/// recorded area (the boot-loaded PID 1 never exec'd). Linux's setproctitle
+/// Read `pid`'s argv (or, with `environ`, envp) strings as procfs shows them.
+/// `None`: a kernel task or no such task
+/// (an empty file, as on Linux). Linux's setproctitle
 /// rule: when the argv area no longer ends in NUL, the title runs on into the
 /// env area up to its first NUL.
-pub fn read_proc_args(pid: Pid, environ: bool, cap: usize, out: &mut alloc::vec::Vec<u8>) -> Option<bool> {
+///
+/// One piece: the text from byte `off` on, at most up to the next `out.capacity()` bytes (the caller's allocation; `out` is
+/// overwritten). `Some(Some(more))`: `more` says whether text may follow the piece. `Some(None)`: a user process with no recorded
+/// area (the boot-loaded PID 1 never exec'd).
+pub fn read_proc_args(pid: Pid, environ: bool, off: usize, out: &mut alloc::vec::Vec<u8>) -> Option<Option<bool>> {
+    out.clear();
     let area = ARG_AREAS.lock().get(&tgid_of(pid)).copied();
     let area = match area {
         Some(a) => a,
-        None => return if is_kernel_task(pid) || proc_stat_of(pid).is_none() { None } else { Some(false) },
+        None => return if is_kernel_task(pid) || proc_stat_of(pid).is_none() { None } else { Some(None) },
     };
     // Linux `get_mm_cmdline`: an empty or inverted argv area reads empty, and
     // the title may only run on past arg_end when the env area starts right
     // there (prctl(PR_SET_MM) can move either one anywhere).
-    if !environ && area.arg_start >= area.arg_end { out.clear(); return Some(true); }
+    if !environ && area.arg_start >= area.arg_end { return Some(Some(false)); }
     let env_follows = area.env_start == area.arg_end && area.env_end >= area.env_start;
-    let (lo, hi) = if environ { (area.env_start, area.env_end) }
-                   else { (area.arg_start, if env_follows { area.env_end } else { area.arg_end }) };
-    let want = hi.saturating_sub(lo).min(cap);
-    out.clear();
-    out.resize(want, 0); // allocated before the address-space `busy` flag is taken
-    let got = with_process_as(pid, |a| {
+    let (lo, mut hi) = if environ { (area.env_start, area.env_end) }
+                       else { (area.arg_start, if env_follows { area.env_end } else { area.arg_end }) };
+    let cap = out.capacity();
+    let got = with_process_as_n(pid, false, |a| {
+        // setproctitle: when the argv area no longer ends in a NUL, the title may run past arg_end; it ends at a NUL.
+        let mut title = false;
+        if !environ {
+            let mut last = [1u8];
+            title = a.read_user_buf(area.arg_end - 1, &mut last) && last[0] != 0;
+            if !title { hi = area.arg_end; }
+        }
+        let want = hi.saturating_sub(lo).saturating_sub(off).min(cap);
+        out.resize(want, 0); // within the capacity: no allocation under the address-space `busy` flag
         let mut done = 0usize;
         while done < want {
-            let va = lo + done;
+            let va = lo + off + done;
             let chunk = (mm::buddy::PAGE_SIZE - va % mm::buddy::PAGE_SIZE).min(want - done);
             if !a.read_user_buf(va, &mut out[done..done + chunk]) { break; }
             done += chunk;
         }
-        done
+        out.truncate(done);
+        let mut more = done == want && done > 0 && lo + off + done < hi;
+        if title { if let Some(i) = out.iter().position(|&b| b == 0) { out.truncate(i + 1); more = false; } }
+        more
     });
-    let got = match got { Some((g, _)) => g, None => return None };
-    out.truncate(got);
-    if !environ {
-        let alen = area.arg_end.saturating_sub(area.arg_start).min(out.len());
-        if alen > 0 && out[alen - 1] == 0 {
-            out.truncate(alen);
-        } else {
-            // setproctitle: the title may run past arg_end; it ends at a NUL.
-            let e = out.iter().position(|&b| b == 0).map_or(out.len(), |i| i + 1);
-            out.truncate(e);
-        }
-    }
-    Some(true)
+    got.map(|(more, _)| Some(more))
 }
 
 /// Which field of the argv/envp area `prctl(PR_SET_MM, ...)` sets.

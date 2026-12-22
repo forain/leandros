@@ -14,7 +14,8 @@ use ipc::{port, Message};
 use spin::Mutex;
 
 use alloc::borrow::Cow;
-use fscore::synth::{DirEnt, Gate, Show, ShowCx, ShowTok, Spec, Synth};
+use fscore::synth::{DirEnt, Gate, SeqCur, SeqNext, Show, ShowCx, ShowPages, Spec, Synth};
+use fscore::text::Text;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static PIDDIRS: AtomicBool = AtomicBool::new(true);
@@ -120,22 +121,22 @@ impl fscore::synth::DirProvider for PidProv {
         if file == b"mountinfo" || file == b"mounts" {
             // The target's mount namespace is captured at open (token); reads format that namespace.
             let info = file == b"mountinfo";
-            let show: ShowTok = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| { vfs_server::proc_mnt_show(info, tok, o); Ok(()) });
+            let show: ShowPages = Arc::new(move |o: &mut Text, _cx: &fscore::types::Cx, tok: u64| { vfs_server::proc_mnt_show(info, tok, o); Ok(()) });
             let gate: Gate = Arc::new(move |a, _cx: &fscore::types::Cx| match a {
                 fscore::types::Access::Open(_) => vfs_server::proc_mnt_open(v.s(), t.as_ref().map(Nm::s)).map_err(errno),
                 _ => Ok(0),
             });
-            return Some(Spec::attr_tok(show).gated(gate).with_mode(0o444).owned(ou, og));
+            return Some(Spec::pages(show).gated(gate).with_mode(0o444).owned(ou, og));
         }
         if vfs_server::PROC_PID_GATED_FILES.contains(&file) {
             // environ, maps, smaps, smaps_rollup: `ptrace_may_access(READ_FSCREDS)` decided once at open; the handle keeps the
             // token (the target's address space) for every read.
-            let show: ShowTok = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| { vfs_server::proc_gated_show(file, tok, o).map_err(errno) });
+            let next: SeqNext = Arc::new(move |c: &mut SeqCur, o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| vfs_server::proc_gated_next(file, tok, c, o).map_err(errno));
             let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
                 fscore::types::Access::Open(_) => vfs_server::proc_gated_open(v.s(), t.as_ref().map(Nm::s), cx.pid).map_err(errno),
                 _ => Ok(0),
             });
-            return Some(Spec::attr_tok(show).gated(gate).with_mode(if file == b"environ" { 0o400 } else { 0o444 }).owned(ou, og));
+            return Some(Spec::seq(next).gated(gate).with_mode(if file == b"environ" { 0o400 } else { 0o444 }).owned(ou, og));
         }
         let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_pid_show(file, v.s(), t.as_ref().map(Nm::s), cx.pid, o); });
         let mut sp = if file == b"comm" {
@@ -308,7 +309,9 @@ fn build(fs: &Synth) {
         let _ = fs.add_path(name, Spec::link_cx(f));
     }
     for n in NAMES {
-        let spec = if *n == b"cmdline" || *n == b"mounts" {
+        let spec = if *n == b"mounts" {
+            Spec::pages(Arc::new(|o: &mut Text, cx: &fscore::types::Cx, _tok: u64| { vfs_server::proc_mounts_show(cx.pid, o); Ok(()) }))
+        } else if *n == b"cmdline" {
             let name: &'static [u8] = n;
             let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_show_cx(name, cx.pid, o); });
             let mut sp = Spec::attr_cx(show);

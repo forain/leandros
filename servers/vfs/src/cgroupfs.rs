@@ -15,6 +15,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use fscore::text::Text;
 use core::sync::atomic::{AtomicBool, Ordering};
 use sched::cgroup::{self, CgId, C_ALL, C_CPU, C_IO, C_MEMORY, C_PIDS, CTRL_NAMES, UNLIMITED};
 use alloc::collections::BTreeMap;
@@ -182,11 +183,22 @@ fn ctrl_text(mask: u8) -> String {
 }
 
 /// Current text of file `f` of `cg`.
-pub fn read(cg: CgId, f: F) -> Vec<u8> {
+pub fn read(cg: CgId, f: F) -> Text {
     let mut s = String::new();
     match f {
         F::Procs | F::Threads => {
-            for t in cgroup::direct_tgids(cg) { push_u(&mut s, t as u64); s.push('\n'); }
+            // Any number of processes: a batch of ids at a time, no lock held while the text grows.
+            let mut t = Text::new();
+            let mut ids: Vec<u32> = Vec::new();
+            if ids.try_reserve_exact(1024).is_err() { t.set_oom(); return t; }
+            ids.resize(1024, 0);
+            let mut after = 0;
+            loop {
+                let n = cgroup::next_tgids(cg, after, &mut ids);
+                if n == 0 || t.oom() { return t; }
+                for id in &ids[..n] { use core::fmt::Write; let _ = writeln!(t, "{id}"); }
+                after = ids[n - 1];
+            }
         }
         F::Controllers => s = ctrl_text(cgroup::controllers(cg)),
         F::SubtreeControl => s = ctrl_text(cgroup::subtree_control(cg)),
@@ -212,7 +224,9 @@ pub fn read(cg: CgId, f: F) -> Vec<u8> {
             None => s.push_str(knob_default(f)),
         },
     }
-    s.into_bytes()
+    let mut t = Text::new();
+    t.push_str(&s);
+    t
 }
 
 fn frozen_all(cg: CgId) -> bool {
@@ -373,7 +387,7 @@ pub fn stat(pid: u32, path: &[u8]) -> Option<(u32, u32, u64, u32, u32)> {
 }
 
 /// What an `open` resolves to.
-pub enum Open { Dir(CgId), Read(Vec<u8>), Write(CgId, F, Vec<u8>), Err(i32) }
+pub enum Open { Dir(CgId), Read(Text), Write(CgId, F, Text), Err(i32) }
 
 pub fn open(pid: u32, path: &[u8], flags: u32) -> Open {
     const O_ACC: u32 = 3;
@@ -383,7 +397,7 @@ pub fn open(pid: u32, path: &[u8], flags: u32) -> Open {
     match lookup(pid, path) {
         None => Open::Err(if flags & O_CREAT != 0 { -13 } else { -2 }),
         Some(_) if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) => Open::Err(-17),
-        Some(Node::Static(d)) => if wr { Open::Err(-13) } else { Open::Read(d.to_vec()) },
+        Some(Node::Static(d)) => if wr { Open::Err(-13) } else { { let mut t = Text::new(); t.extend_from_slice(d); Open::Read(t) } },
         Some(Node::Dir(cg)) => if wr { Open::Err(-21) } else { Open::Dir(cg) },
         Some(Node::File(cg, f)) => {
             if !wr {

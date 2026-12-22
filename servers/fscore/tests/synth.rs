@@ -167,3 +167,114 @@ fn gate_runs_once_per_open_and_token_reaches_reads() {
     assert!(matches!(s.read_user(Ino(ino), 0, b.as_mut_ptr(), 16), Err(e) if e == EACCES));
     assert_eq!(s.getattr(Ino(ino)).unwrap().attributes & ATTR_GATED, ATTR_GATED);
 }
+
+/// Records "<i>:xxxx\n" of different lengths; one page of them per call, whole records only.
+fn records(n: u64) -> (SeqNext, Vec<u8>, Arc<AtomicU64>) {
+    let rec = |i: u64| format!("{i}:{}\n", "x".repeat((i * 37 % 211) as usize)).into_bytes();
+    let all: Vec<u8> = (0..n).flat_map(rec).collect();
+    let calls = Arc::new(AtomicU64::new(0));
+    let c = calls.clone();
+    let next: SeqNext = Arc::new(move |cur, out, _cx, _tok| {
+        c.fetch_add(1, Ordering::SeqCst);
+        while cur.pos < n {
+            let r = rec(cur.pos);
+            if !out.is_empty() && out.len() + r.len() > 4096 { return Ok(true); }
+            out.extend_from_slice(&r);
+            cur.pos += 1;
+        }
+        Ok(false)
+    });
+    (next, all, calls)
+}
+
+fn rd(s: &Synth, ino: u64, fh: Fh, off: u64, len: usize) -> R<Vec<u8>> {
+    let mut b = vec![0u8; len];
+    let n = s.read_file(Ino(ino), fh, off, b.as_mut_ptr(), len, &Cx::root())?;
+    b.truncate(n);
+    Ok(b)
+}
+
+#[test]
+fn seq_reads_equal_the_whole_text_for_every_read_size() {
+    let s = Synth::new("proc");
+    let (next, all, calls) = records(700);
+    let ino = s.add(ROOT, b"maps", Spec::seq(next)).unwrap();
+    for size in [1usize, 7, 100, 4095, 4096, 4097, 65536, 1 << 20] {
+        let (fh, _) = s.open(Ino(ino), 0, &Cx::root()).unwrap();
+        calls.store(0, Ordering::SeqCst);
+        let mut got = Vec::new();
+        loop { let b = rd(&s, ino, fh, got.len() as u64, size).unwrap(); if b.is_empty() { break; } got.extend(b); }
+        assert!(got == all, "read size {size}");
+        assert!(calls.load(Ordering::SeqCst) <= all.len() as u64 / 3000 + 2, "a sequential pass makes every piece once (size {size})");
+        // pread at any offset, backwards and forwards, also past the end
+        for off in [0usize, 5, 9000, 4096, 1, all.len() - 1, 12345, all.len(), all.len() + 50, 77] {
+            let want = &all[off.min(all.len())..(off + 300).min(all.len())];
+            assert_eq!(rd(&s, ino, fh, off as u64, 300).unwrap(), want, "pread at {off}");
+        }
+        s.release(Ino(ino), fh);
+    }
+    let mut b = vec![0u8; 50];
+    let n = s.read_user(Ino(ino), 4090, b.as_mut_ptr(), 50).unwrap();
+    assert_eq!(&b[..n], &all[4090..4140]);
+}
+
+#[test]
+fn seq_errors_and_changes_during_the_read() {
+    let s = Synth::new("proc");
+    // Keys that come and go; the position is the next key wanted.
+    let keys = Arc::new(std::sync::Mutex::new((0u64..5000).step_by(10).collect::<std::collections::BTreeSet<_>>()));
+    let fail = Arc::new(AtomicU64::new(0));
+    let (k, f) = (keys.clone(), fail.clone());
+    let next: SeqNext = Arc::new(move |cur, out, _cx, _tok| {
+        if f.load(Ordering::SeqCst) != 0 { out.extend_from_slice(b"half a rec"); return Err(ENOMEM); }
+        let want: Vec<u64> = k.lock().unwrap().range(cur.pos..).take(300).copied().collect();
+        for i in &want {
+            if out.len() + 16 > 4096 { return Ok(true); }
+            out.extend_from_slice(format!("{i:015}\n").as_bytes());
+            cur.pos = i + 1;
+        }
+        Ok(want.len() == 300)
+    });
+    let ino = s.add(ROOT, b"maps", Spec::seq(next)).unwrap();
+    let (fh, _) = s.open(Ino(ino), 0, &Cx::root()).unwrap();
+    fail.store(1, Ordering::SeqCst);
+    assert!(matches!(rd(&s, ino, fh, 0, 100), Err(e) if e == ENOMEM));
+    fail.store(0, Ordering::SeqCst);
+    let mut got = rd(&s, ino, fh, 0, 4096).unwrap();
+    assert_eq!(got.len(), 4096);
+    // In the middle: an error is an error, and the read after it goes on where the last good one ended.
+    fail.store(1, Ordering::SeqCst);
+    assert!(matches!(rd(&s, ino, fh, 4096, 100), Err(e) if e == ENOMEM));
+    fail.store(0, Ordering::SeqCst);
+    { let mut k = keys.lock().unwrap(); for i in (0..5000).step_by(20) { k.remove(&i); } k.insert(4999); }
+    loop { let b = rd(&s, ino, fh, got.len() as u64, 100).unwrap(); if b.is_empty() { break; } got.extend(b); }
+    let seen: Vec<u64> = String::from_utf8(got).unwrap().lines().map(|l| l.parse().unwrap()).collect();
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "in order, nothing twice, no torn line");
+    assert!((10..5000).step_by(20).all(|i| seen.contains(&i)), "what was there all the time is listed");
+    assert!(seen.contains(&4999) && !seen.contains(&4980));
+}
+
+#[test]
+fn pages_snapshot_and_bin() {
+    let s = Synth::new("proc");
+    let n = Arc::new(AtomicU64::new(3000));
+    let m = n.clone();
+    let show: ShowPages = Arc::new(move |t, _cx, _tok| { for i in 0..m.load(Ordering::SeqCst) { t.extend_from_slice(format!("line {i}\n").as_bytes()); } Ok(()) });
+    let all: Vec<u8> = (0..3000).flat_map(|i| format!("line {i}\n").into_bytes()).collect();
+    let ino = s.add(ROOT, b"mounts", Spec::pages(show)).unwrap();
+    let (fh, _) = s.open(Ino(ino), 0, &Cx::root()).unwrap();
+    assert_eq!(rd(&s, ino, fh, 0, 10).unwrap(), &all[..10]);
+    n.store(5, Ordering::SeqCst); // the snapshot of offset 0 stays
+    assert_eq!(rd(&s, ino, fh, 4000, 9000).unwrap(), &all[4000..13000]);
+    assert_eq!(rd(&s, ino, fh, all.len() as u64 - 3, 100).unwrap(), &all[all.len() - 3..]);
+    assert_eq!(rd(&s, ino, fh, 0, 1000).unwrap().len(), 35);
+    let oom: ShowPages = Arc::new(|t, _cx, _tok| { t.push_str("part"); t.set_oom(); Ok(()) });
+    let i2 = s.add(ROOT, b"oom", Spec::pages(oom)).unwrap();
+    let (f2, _) = s.open(Ino(i2), 0, &Cx::root()).unwrap();
+    assert!(matches!(rd(&s, i2, f2, 0, 10), Err(e) if e == ENOMEM));
+    let table: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+    let i3 = s.add(ROOT, b"DSDT", Spec::bin(&table, 0o400)).unwrap();
+    let (f3, _) = s.open(Ino(i3), 0, &Cx::root()).unwrap();
+    assert!(rd(&s, i3, f3, 0, 300_000).unwrap() == table);
+    assert_eq!(rd(&s, i3, f3, 199_990, 100).unwrap(), &table[199_990..]);
+}

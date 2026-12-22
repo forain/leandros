@@ -383,19 +383,28 @@ pub fn fan_flush(inst: u32, mount: bool) {
     }
 }
 
-/// Pop up to `max` events: (mask, path, pid). Err(-11) when empty.
-pub fn fan_read(inst: u32, max: usize) -> Result<Vec<(u32, Vec<u8>, u32, u32, Id, bool)>, i32> {
+/// A fanotify event taken off the queue by its reader.
+pub struct FanEv { pub mask: u32, pub path: Vec<u8>, pub epid: u32, pub ino: Id, pub named: bool, wd: i32 }
+impl FanEv {
+    /// Id of the pending decision of a permission event, else 0.
+    pub fn permid(&self) -> u32 { if self.mask & FAN_PERM != 0 { (-self.wd) as u32 } else { 0 } }
+}
+
+/// Take the oldest event. Err(-11) when there is none.
+pub fn fan_read(inst: u32) -> Result<FanEv, i32> {
     let mut st = STATE.lock();
-    let i = match st.insts.get_mut(&inst) { Some(i) => i, None => return Err(-22) };
-    if i.queue.is_empty() { return Err(-11); }
-    let mut v = Vec::new();
-    while v.len() < max {
-        let Some(e) = i.queue.pop_front() else { break };
-        i.bytes = i.bytes.saturating_sub(24);
-        let permid = if e.mask & FAN_PERM != 0 { (-e.wd) as u32 } else { 0 };
-        v.push((e.mask, e.name, e.cookie, permid, e.ino, e.named));
-    }
-    Ok(v)
+    let i = st.insts.get_mut(&inst).ok_or(-22)?;
+    let e = i.queue.pop_front().ok_or(-11)?;
+    i.bytes = i.bytes.saturating_sub(24);
+    Ok(FanEv { mask: e.mask, path: e.name, epid: e.cookie, ino: e.ino, named: e.named, wd: e.wd })
+}
+
+/// Put an event back at the head of the queue (it did not fit the reader's buffer).
+pub fn fan_unread(inst: u32, e: FanEv) {
+    let mut st = STATE.lock();
+    let Some(i) = st.insts.get_mut(&inst) else { return };
+    i.bytes += 24;
+    i.queue.push_front(Ev { wd: e.wd, mask: e.mask, cookie: e.epid, name: e.path, ino: e.ino, named: e.named });
 }
 
 /// Does mount mark `w` cover an object whose mount is rooted at `root` on

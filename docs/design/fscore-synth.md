@@ -5,7 +5,7 @@ filesystems whose content is generated, not stored (Linux kernfs). `servers/sysf
 reuses it unchanged, so nothing sysfs-specific is in `synth`.
 
 ## synth
-* **Nodes**: `Kind::Dir(Option<DirProvider>)`, `Attr{show, store, size}`, `Link(Fixed | Dyn)`, `Bin(bytes)`. A `Spec` adds
+* **Nodes**: `Kind::Dir(Option<DirProvider>)`, `Attr{show, store, size}`, `Seq{next}`, `Pages{show}`, `Link(Fixed | Dyn)`, `Bin(bytes)`. A `Spec` adds
   permission bits and uid/gid; `chmod`/`chown` are stored per node (udev rules).
 * **Static tree**: `Synth::add / add_path / remove / remove_path / set_provider / notify`. Inode numbers are a
   never-reused counter; children are `BTreeMap<name, ino>` plus an insertion-order map, so lookup is O(log n) and the
@@ -19,6 +19,12 @@ reuses it unchanged, so nothing sysfs-specific is in `synth`.
   from that handle's snapshot, so a value changing between two `read(2)` calls never tears. Nothing regenerates a tree
   per read. Attributes report size 4096 (Linux), `Bin` the exact length, links the target length. Open files are
   `DIRECT_IO` (never page-cached). `read_user` (pread path) takes a fresh snapshot.
+* **Text that grows with the system** must not be one kernel block (that fails on fragmented memory). `Kind::Seq` makes it
+  while it is read, like Linux's `seq_file`: `next(cursor, piece)` appends the next whole records (about a page) and moves the
+  cursor, which the producer defines (maps: an address; argument lists: a byte). The handle keeps one piece; a small read, a
+  `pread` or an `lseek` is served from it or by making the text again up to the offset. A list that changes during the read
+  goes on at the next record. `Kind::Pages` is for a table that must come from one moment (mounts): a snapshot per handle in
+  page-sized pieces (`fscore::text::Text`). Both can fail: ENOMEM for the reader, or a short read when data was already copied.
 * **Writes**: `store(data, cx)`, only on attributes that have one (open for write is EACCES otherwise); other mutations are
   EPERM (`create/link/unlink/rename`). `setattr(SIZE)` is ignored (O_TRUNC redirects work, as in Linux kernfs). A write longer
   than 4096 is cut to 4096 (the count returned is what was taken). The sysfs `store`s require the initial userns and

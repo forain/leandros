@@ -26,6 +26,8 @@
 //!                restores the pool, a context that may not sleep gets the pool only; then the same probes with scopes switched
 //!                off must all fail (negative control)
 //!   kfail     -- opt-in (boot kmem.failinj=1): kernel-heap allocation failure injection over a syscall corpus (kfail.rs)
+//!   procseq   -- opt-in (boot kmem.failinj=1): /proc files made in page-sized pieces: maps, smaps, arguments, mount and socket
+//!                tables, fanotify reads: same text for any read size, nothing cut, ENOMEM and no panic (procseq.rs); procbench times them
 //!   kfrag     -- opt-in (runtests `oomkfrag`): memory fragmented into single pages, then paths that need a large
 //!                kernel block (socket table growth, big /proc files, poll over many fds, exec with big args, tmpfs mmap,
 //!                a process with over 4096 descriptors, /proc/self/maps with many mappings, epoll over many fds)
@@ -40,6 +42,7 @@
 //! usage: oomtest [case]    (default: all cases)
 
 mod kfail;
+mod procseq;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2279,6 +2282,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("bench") { case_bench(); return; }
     if std::env::args().nth(1).as_deref() == Some("abench") { case_abench(); return; }
     if std::env::args().nth(1).as_deref() == Some("openbench") { case_openbench(); return; }
+    if std::env::args().nth(1).as_deref() == Some("procbench") { procseq::bench(); return; }
+    if std::env::args().nth(1).as_deref() == Some("procseq-child") { procseq::child(&std::env::args().skip(2).collect::<Vec<_>>()); }
+    if std::env::args().nth(1).as_deref() == Some("procseq") { std::process::exit(procseq::run() as i32); }
     if std::env::args().nth(1).as_deref() == Some("kfail-leaf") { kfail::leaf(&std::env::args().skip(2).collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("kfail") {
         let f = kfail::run(std::env::args().nth(2).as_deref());

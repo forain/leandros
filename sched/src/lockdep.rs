@@ -251,7 +251,7 @@ fn report(o: &Out) {
 
 /// Render `/proc/lockdep`: summary, reports, classes with IRQ-usage flags,
 /// order edges.
-pub fn render(s: &mut alloc::string::String) {
+pub fn render(s: &mut impl core::fmt::Write) {
     let _ = writeln!(s, "lockdep {} classes {} edges {} overflow {} edge_full {} stack_overflow {} nonnested {} reports {}",
         match MODE.load(Relaxed) { 0 => "off", 1 => "log", _ => "strict" },
         CORE.nclasses(), CORE.nedges(), CORE.overflow(), CORE.edge_full(), CORE.stack_overflow(), CORE.nonnested(), CORE.nreports());
