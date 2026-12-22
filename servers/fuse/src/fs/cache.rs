@@ -86,11 +86,18 @@ impl AddressSpaceOps for FuseAs<'_> {
             let mut j = i;
             while j < pages.len() && pages[j].pgoff == start + (j - i) as u64 && data.len() + PG <= self.fs.max_io() {
                 // SAFETY: `frame_va` is a pinned page frame of `len` valid bytes (filemap::writeback).
+                if data.try_reserve(PG).is_err() { break; }
                 data.extend_from_slice(unsafe { core::slice::from_raw_parts(pages[j].frame_va as *const u8, (pages[j].len as usize).min(PG)) });
                 j += 1;
                 if (pages[j - 1].len as usize) < PG { break; }
             }
-            let w = match self.fs.wr(ino, fh, start * PG as u64, &data, WRITE_CACHE, &cr, kenv::monotonic_ns() + WB_DEADLINE_NS) {
+            // No memory for even one page: send that page from its (pinned) frame.
+            let data: &[u8] = if j > i { &data } else {
+                j = i + 1;
+                // SAFETY: as above.
+                unsafe { core::slice::from_raw_parts(pages[i].frame_va as *const u8, (pages[i].len as usize).min(PG)) }
+            };
+            let w = match self.fs.wr(ino, fh, start * PG as u64, data, WRITE_CACHE, &cr, kenv::monotonic_ns() + WB_DEADLINE_NS) {
                 Ok(w) => w,
                 // A signal never loses data: the pages stay dirty and the flush is retried.
                 Err(e) if e == Errno(4) => return Err(EAGAIN),
@@ -181,13 +188,17 @@ impl FuseFs {
 
     /// Write the dirty pages of `ino` back (WRITE with FUSE_WRITE_CACHE), report the errors recorded
     /// since handle `fh` last looked, then tell the daemon the kernel's mtime/ctime.
-    pub(super) fn flush_inode(&self, ino: Ino, fh: Option<Fh>) -> R<()> {
-        let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) else { return Ok(()) };
+    pub(super) fn flush_inode(&self, ino: Ino, fh: Option<Fh>) -> R<()> { self.flush_inode_all(ino, fh).0 }
+    /// [`flush_inode`](Self::flush_inode), and whether every page that was dirty at the call was dealt with (false:
+    /// the daemon's connection deferred some). Pages a writer dirtied since do not count.
+    fn flush_inode_all(&self, ino: Ino, fh: Option<Fh>) -> (R<()>, bool) {
+        let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) else { return (Ok(()), true) };
+        let mut all = true;
         let overlay = self.pc.local.lock().contains_key(&ino.0);
         let idle = KSTORE.dirty_in(key, key) == 0 && !overlay;
         // A failed write-back (an earlier msync(MS_ASYNC) or flusher round) leaves clean pages and a recorded error:
         // the handle still has to see it, so an idle inode only skips the write-back.
-        if !idle { self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, k| { filemap::writeback(fm, k, k, usize::MAX, true); }); }
+        if !idle { self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, k| { all = filemap::writeback_all(fm, k, k); }); }
         let mut res = Ok(());
         if let Some(fh) = fh {
             if let Some(m) = self.pc.maps.peek(ino) {
@@ -208,13 +219,33 @@ impl FuseFs {
                 self.sv.drop_inode(ino.0);
             }
         }
-        res
+        (res, all)
+    }
+    /// [`flush_inode`](Self::flush_inode) for fsync: pages that could not be written after a few rounds are EIO, never Ok.
+    pub(super) fn fsync_pages(&self, ino: Ino, fh: Fh) -> R<()> {
+        let (r, all) = self.flush_inode_all(ino, Some(fh));
+        r?;
+        if all { Ok(()) } else { Err(EIO) }
     }
     pub(super) fn flush_all(&self) {
         let keys: Vec<u64> = self.pc.keys.lock().iter().copied().collect();
-        for k in keys { let _ = self.flush_inode(Ino(k & filemap::INO_MASK), None); }
+        for k in keys {
+            // Deferred pages (EAGAIN) stay dirty: again, a bounded number of times, before the caller drops them.
+            for _ in 0..4 { if self.flush_inode_all(Ino(k & filemap::INO_MASK), None).1 { break; } }
+        }
     }
-    /// Unmount / drop_caches: write everything back, then forget every cached page.
+    /// drop_caches: write everything back, then forget the clean pages. A file that is open (or mapped: a mapping
+    /// holds a handle) keeps what a running writer dirtied meanwhile, its size and its error sequence.
+    pub(super) fn pc_drop_caches(&self) {
+        if !self.tr.dead() { self.flush_all(); }
+        let keys: Vec<u64> = self.pc.keys.lock().iter().copied().collect();
+        for k in keys {
+            let ino = Ino(k & filemap::INO_MASK);
+            let open = self.st.lock().handles.range((ino.0, 0)..=(ino.0, u64::MAX)).next().is_some();
+            if open { self.drop_clean_pages(ino); } else { self.pc_forget(ino); }
+        }
+    }
+    /// Unmount: write everything back, then forget every cached page.
     pub(super) fn pc_shutdown(&self) {
         if !self.tr.dead() { self.flush_all(); }
         let keys: Vec<u64> = core::mem::take(&mut *self.pc.keys.lock()).into_iter().collect();
@@ -239,9 +270,9 @@ impl FuseFs {
         let cached = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)).map_or(false, |k| self.pc.keys.lock().contains(&k));
         if !cached { return; }
         let _ = self.flush_inode(ino, None);
-        // Back: a dirty page a racing writer made meanwhile is written, not dropped.
-        let pol = if self.wb_on() { WritePolicy::Back } else { WritePolicy::Through };
-        self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, pol, |fm, _| filemap::invalidate_range(fm, ino, 0, u64::MAX));
+        // Back, also without FUSE_WRITEBACK_CACHE: a page that a racing store through a mapping dirtied meanwhile is
+        // written, not dropped.
+        self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, _| filemap::invalidate_range(fm, ino, 0, u64::MAX));
     }
     pub(super) fn pc_truncated(&self, ino: Ino, size: u64) {
         // The overlay must not keep a size the truncate just made stale.

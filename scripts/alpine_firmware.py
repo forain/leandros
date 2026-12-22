@@ -16,8 +16,13 @@ trailing `.zst` is decompressed at stage time, so the kernel (which has no zstd 
 plain files it always requested. Only the listed files are staged: linux-firmware-intel alone is 120 MB.
 These files are not tracked in the apk db of the image (they are not part of the world).
 
-firmware.lock: `# release vX.Y`, then `fw <arch> <name> <ver> <repo> <sha256 of the .apk>` and
-`lic <upstream tag> <file> <sha256>` lines (see below).
+firmware.lock: `# release vX.Y`, then `fw <arch> <name> <ver> <repo> <sha256 of the .apk>`,
+`file <arch> <dest> <sha256 of the plain file> <permanent URL | ->` and `lic <upstream tag> <file> <sha256>` lines (see below).
+
+When nobody serves the pinned apk any more (Alpine edge deletes old versions), the listed files come one by one from the
+`file` URLs instead: upstream linux-firmware at the package's tag, or the RPi-Distro commits Alpine builds the Pi files
+from. Both stay available, so no copy of the firmware is kept anywhere in our repositories. The sha256 is checked on
+both ways, so the image is the same whichever way was used.
 
 Licences: Alpine's linux-firmware-* subpackages ship no licence text, but the redistribution terms of most blobs
 require it to travel with them. So `stage` also materialises upstream linux-firmware's WHENCE and, for every
@@ -36,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -70,6 +76,7 @@ def read_list(arch=None):
 def read_lock():
     rel, pkgs = "", {}
     read_lock.lics = {}
+    read_lock.files = {}
     if not os.path.exists(LOCK):
         die("%s missing; run: alpine_firmware.py refresh" % LOCK)
     for line in open(LOCK):
@@ -82,6 +89,8 @@ def read_lock():
             pkgs[(t[1], t[2])] = {"name": t[2], "ver": t[3], "repo": t[4], "sha256": t[5]}
         elif t[0] == "lic":
             read_lock.lics[(t[1], t[2])] = t[3]
+        elif t[0] == "file":
+            read_lock.files[(t[1], t[2])] = (t[3], t[4])
     return rel, pkgs
 
 
@@ -175,6 +184,58 @@ def licences(arch, ents, pkgs):
     return res
 
 
+APORTS = "https://gitlab.alpinelinux.org/alpine/aports/-/raw"
+RPI = "https://raw.githubusercontent.com/RPi-Distro"
+
+
+def http_get(url):
+    """Bytes, or None when the server says the file does not exist."""
+    try:
+        return lk.netretry.retry(lambda: urllib.request.urlopen(
+            urllib.request.Request(url, headers={"User-Agent": "curl/8"}), timeout=60).read(), url)
+    except urllib.error.HTTPError as ex:
+        if ex.code == 404:
+            return None
+        die("cannot fetch %s: %s" % (url, ex))
+    except OSError as ex:
+        die("cannot fetch %s: %s" % (url, ex))
+
+
+def permanent_urls(tag, apkbuild, real):
+    """Candidate upstream URLs of a member path: the linux-firmware tag, then the RPi-Distro commits of the APKBUILD."""
+    rel = real[len("lib/firmware/"):]
+    rel = rel[:-4] if rel.endswith(".zst") else rel
+    out = ["%s/%s?h=%s" % (UPSTREAM, urllib.parse.quote(rel), tag)]
+    commit = dict(re.findall(r"^(_rpi_\w+)=([0-9a-f]{40})$", apkbuild, re.M))
+    plain = urllib.parse.quote(rel.replace(".rpiltd.", "."))   # Alpine renames a Pi file that collides with upstream
+    if "_rpi_brcm" in commit:
+        out.append("%s/firmware-nonfree/%s/debian/added-firmware/%s" % (RPI, commit["_rpi_brcm"], plain))
+    if "_rpi_bt" in commit:
+        out.append("%s/bluez-firmware/%s/debian/firmware/broadcom/%s" % (RPI, commit["_rpi_bt"], posixpath.basename(plain)))
+    return out
+
+
+def file_lines(arch, ents, fw):
+    """`file` lines for the listed files of the apks just pinned; a file no permanent source has gets `-` and a warning."""
+    apks = {n: lk.apk_path(arch, {"name": n, "ver": p["ver"]}) for n, p in fw.items()}
+    builds, out = {}, []
+    for e, real, data in unpack(ents, apks):
+        ver = fw[e["pkg"]]["ver"]
+        c = (lk.pkginfo(apks[e["pkg"]]).get("commit") or [""])[0]
+        if c not in builds:
+            builds[c] = (http_get("%s/%s/main/linux-firmware/APKBUILD" % (APORTS, c)) or b"").decode()
+        sha, url = hashlib.sha256(data).hexdigest(), "-"
+        for u in permanent_urls(ver.rsplit("-r", 1)[0], builds[c], real):
+            got = http_get(u)
+            if got is not None and hashlib.sha256(got).hexdigest() == sha:
+                url = u
+                break
+        if url == "-":
+            print("alpine_firmware: WARNING: no permanent source has %s (%s)" % (e["dest"], real), file=sys.stderr)
+        out.append("file %s %s %s %s" % (arch, e["dest"], sha, url))
+    return out
+
+
 def cmd_refresh(cached):
     rel = lk.lock_release("x86_64")
     if not rel or rel != lk.lock_release("aarch64"):
@@ -191,13 +252,7 @@ def cmd_refresh(cached):
             p = idx.get(n)
             if p is None:
                 die("%s not in Alpine %s/%s" % (n, rel, arch))
-            e = {"name": n, "ver": p["ver"]}
-            f = lk.apk_path(arch, e)
-            if not os.path.exists(f):
-                lk.download("%s/%s/%s/%s/%s" % (lk.MIRROR, rel, p["repo"], arch, lk.apk_name(e)), f)
-            c, _ = lk.control_info(f)
-            if c != p["C"]:
-                die("%s: control checksum %s != index %s" % (n, c, p["C"]))
+            f, _ = lk.fetch_listed(arch, {"name": n, "ver": p["ver"], "repo": p["repo"], "C": p["C"]})
             lines.append("fw %s %s %s %s %s" % (arch, n, p["ver"], p["repo"], lk.sha256_file(f)))
     npk = len(lines) - 2
     pins = {}
@@ -208,6 +263,9 @@ def cmd_refresh(cached):
         tag = upstream_tag({(arch, e["pkg"]): {"ver": l.split()[3]} for e in ents for l in lines if l.startswith("fw %s %s " % (arch, e["pkg"]))})
         for name in ["WHENCE"] + licence_names(upstream_fetch(tag, "WHENCE"), ents):
             pins[(tag, name)] = lk.sha256_file(upstream_fetch(tag, name))
+    for arch in lk.ARCHS:
+        fw = {l.split()[2]: {"ver": l.split()[3]} for l in lines if l.startswith("fw %s " % arch)}
+        lines += file_lines(arch, read_list(arch), fw) if fw else []
     lines += ["lic %s %s %s" % (t, n, h) for (t, n), h in sorted(pins.items())]
     open(LOCK, "w").write("\n".join(lines) + "\n")
     print("wrote %s (%d packages, %d licence files)" % (LOCK, npk, len(pins)))
@@ -215,22 +273,53 @@ def cmd_refresh(cached):
 
 def apk_file(arch, p):
     lk.REL = read_lock()[0]
-    e = {"name": p["name"], "ver": p["ver"]}
-    f = lk.apk_path(arch, e)
-    if not os.path.exists(f):
-        lk.download("%s/%s/%s/%s/%s" % (lk.MIRROR, lk.REL, p["repo"], arch, lk.apk_name(e)), f)
-    got = lk.sha256_file(f)
-    if got != p["sha256"]:
-        os.unlink(f)
-        die("%s: sha256 %s != lock %s (cache entry removed)" % (lk.apk_name(e), got, p["sha256"]))
-    return f
+    return lk.fetch_pinned(arch, p, "firmware.lock")
+
+
+def unpack(ents, apks):
+    """Yield (entry, resolved member path, plain bytes) of every listed file; apks = {package: .apk path}."""
+    members = {}
+    for n in sorted(apks):
+        segs = apkdb._apk_segments(open(apks[n], "rb").read())
+        tf = tarfile.open(fileobj=io.BytesIO(segs[2][1]))
+        for m in tf:
+            members[m.name] = (tf, m)
+
+    def resolve(path):
+        for _ in range(8):
+            if path not in members:
+                die("firmware member %s not found in the listed packages" % path)
+            tf, m = members[path]
+            if m.issym():
+                path = posixpath.normpath(posixpath.join(posixpath.dirname(path), m.linkname))
+            elif m.islnk():
+                path = m.linkname
+            else:
+                return tf, m, path
+        die("symlink loop at " + path)
+
+    for e in ents:
+        if e["dest"] == "-":   # "-" only pulls the package in (cross-package symlink targets)
+            continue
+        tf, m, real = resolve(e["src"])
+        data = tf.extractfile(m).read()
+        yield e, real, zstd_decompress(data) if real.endswith(".zst") else data
+
+
+def from_permanent(arch, files):
+    """Yield (entry, None, bytes) from the `file` URLs of the lock (hash checked by the caller)."""
+    for e in files:
+        url = read_lock.files.get((arch, e["dest"]), ("", "-"))[1]
+        if url == "-":
+            die("%s has no permanent source in firmware.lock" % e["dest"])
+        data = http_get(url)
+        if data is None:
+            die("%s: %s is gone too" % (e["dest"], url))
+        yield e, None, data
 
 
 def cmd_fetch(arch):
     _, pkgs = read_lock()
-    for (a, n), p in sorted(pkgs.items()):
-        if a == arch:
-            apk_file(arch, p)
     print("%s: %d firmware packages ok, %d files staged" % (arch, sum(1 for k in pkgs if k[0] == arch), len(stage(arch))))
 
 
@@ -242,7 +331,6 @@ def stage(arch):
     files = [e for e in ents if e["dest"] != "-"]   # "-" only pulls the package in (cross-package symlink targets)
     _, pkgs = read_lock()
     key = hashlib.sha256()
-    tars, members = {}, {}
     for n in sorted({e["pkg"] for e in ents}):
         p = pkgs.get((arch, n)) or die("%s not in firmware.lock; run refresh" % n)
         key.update(p["sha256"].encode())
@@ -250,33 +338,17 @@ def stage(arch):
     root = os.path.join(FWCACHE, arch, key.hexdigest()[:16])
     done = os.path.join(root, ".done")
     if not os.path.exists(done):
-        for n in sorted({e["pkg"] for e in ents}):
-            f = apk_file(arch, pkgs[(arch, n)])
-            segs = apkdb._apk_segments(open(f, "rb").read())
-            tf = tarfile.open(fileobj=io.BytesIO(segs[2][1]))
-            tars[n] = tf
-            for m in tf:
-                members[m.name] = (tf, m)
-
-        def resolve(path):
-            for _ in range(8):
-                if path not in members:
-                    die("firmware member %s not found in the listed packages" % path)
-                tf, m = members[path]
-                if m.issym():
-                    path = posixpath.normpath(posixpath.join(posixpath.dirname(path), m.linkname))
-                elif m.islnk():
-                    path = m.linkname
-                else:
-                    return tf, m, path
-            die("symlink loop at " + path)
-
+        try:
+            src = unpack(ents, {n: apk_file(arch, pkgs[(arch, n)]) for n in sorted({e["pkg"] for e in ents})})
+        except lk.PinGone as ex:
+            print("%s\nalpine_firmware: taking the %d listed files from their permanent sources instead" % (ex, len(files)), file=sys.stderr)
+            src = from_permanent(arch, files)
         shutil.rmtree(root, ignore_errors=True)
-        for e in files:
-            tf, m, real = resolve(e["src"])
-            data = tf.extractfile(m).read()
-            if real.endswith(".zst"):
-                data = zstd_decompress(data)
+        for e, _, data in src:
+            want = read_lock.files.get((arch, e["dest"]), ("", ""))[0] or die("%s not in firmware.lock; run refresh" % e["dest"])
+            got = hashlib.sha256(data).hexdigest()
+            if got != want:
+                die("%s: sha256 %s != firmware.lock %s" % (e["dest"], got, want))
             out = os.path.join(root, "lib/firmware", e["dest"])
             os.makedirs(os.path.dirname(out), exist_ok=True)
             with open(out, "wb") as fh:

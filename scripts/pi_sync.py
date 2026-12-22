@@ -45,7 +45,8 @@ S_IFMT, S_IFLNK, S_IFREG, S_IFDIR = 0o170000, 0o120000, 0o100000, 0o040000
 
 SKIP_PREFIXES = ("/boot/", "/proc/", "/dev/", "/tmp/", "/run/user/", "/mnt/", "/old_root/",
                  "/sys/")
-SKIP_EXACT = {"/boot", "/proc", "/dev", "/tmp", "/run/user", "/mnt", "/old_root", "/sys", "/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-"}
+SKIP_EXACT = {"/boot", "/proc", "/dev", "/tmp", "/run/user", "/mnt", "/old_root", "/sys", "/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-",
+              "/etc/machine-id"}   # the device's own id (created by the dbus service on its first boot)
 KEEP_PREFIXES = ("/etc/leandros/", "/home/", "/root/", "/var/")
 MERGE = {"/etc/passwd", "/etc/group"}
 XFIX = True    # the last duplicate manifest path wins (the image writes it last)

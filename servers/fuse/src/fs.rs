@@ -320,7 +320,7 @@ impl SuperOps for FuseFs {
     /// drop_caches: the generic layer forgot every dentry/inode, so every node the server was told
     /// about (except the root and nodes held by open handles) is FORGOTten with its exact count.
     fn drop_caches(&self, _level: u32) {
-        self.pc_shutdown();
+        self.pc_drop_caches();
         let v: Vec<(u64, u64)> = {
             let mut s = self.st.lock();
             let open: Vec<u64> = s.handles.keys().map(|k| k.0).collect();
@@ -669,7 +669,7 @@ impl FileOps for FuseFs {
         let mut b = [0u8; 16];
         p64(&mut b, 0, fh.0); p32(&mut b, 8, datasync as u32);
         let dir = self.is_dir(ino);
-        if !dir { self.flush_inode(ino, Some(fh))?; }
+        if !dir { self.fsync_pages(ino, fh)?; }
         match self.call(if dir { FSYNCDIR } else { FSYNC }, ino.0, &Self::cr(&Self::cx_now()), &[&b]) {
             Err(e) if e == ENOSYS => Ok(()),
             x => x.map(|_| ()),

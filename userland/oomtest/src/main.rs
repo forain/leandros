@@ -1731,15 +1731,125 @@ fn case_klog() -> u32 {
     if bad.is_empty() { pass("klog", format!("window {full}")) } else { fail("klog", bad.join("; ")) }
 }
 
+/// Page-cache / allocator A/B bench (lane pcirqoff gate): median of REPS repetitions per row, one line
+/// `BENCH pipe_ns=.. epoll_ns=.. fork_ns=.. forkexec_ns=.. unix_ns=.. tmpfs_ns=.. seqw256_ms=.. fsync4k_us=.. seqread2x_ms=.. msync_ms=..`
+/// (all lower-is-better). Big rows work on the root file system (F2FS); the read file is twice /proc/pcache cap_pages.
+fn case_pcbench() {
+    extern "C" {
+        fn socketpair(d: i32, t: i32, p: i32, sv: *mut i32) -> i32;
+        fn lseek(fd: i32, off: i64, wh: i32) -> i64;
+        fn epoll_create1(flags: i32) -> i32;
+        fn fsync(fd: i32) -> i32;
+        fn msync(addr: *mut u8, len: usize, flags: i32) -> i32;
+        fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize;
+    }
+    const REPS: usize = 9;
+    let t_start = Instant::now();
+    let med = |v: &mut Vec<u64>| -> u64 { v.sort(); v[v.len() / 2] };
+    // per-op rows: median over REPS chunks of n ops, ns/op
+    let chunk = |n: u32, f: &dyn Fn()| -> u64 {
+        for _ in 0..n / 4 { f(); }
+        let mut v: Vec<u64> = (0..REPS).map(|_| { let t = Instant::now(); for _ in 0..n { f(); } (t.elapsed().as_nanos() / n as u128) as u64 }).collect();
+        med(&mut v)
+    };
+    let pi = chunk(4000, &|| unsafe { let mut p = [0i32; 2]; pipe(p.as_mut_ptr()); close(p[0]); close(p[1]); });
+    let ep = chunk(4000, &|| unsafe { let e = epoll_create1(0); close(e); });
+    let fk = chunk(60, &|| unsafe { let c = fork(); if c == 0 { _exit(0); } reap(c); });
+    let fe = chunk(30, &|| { let _ = std::process::Command::new("/bin/true").status(); });
+    let mut sp = [0i32; 2];
+    unsafe { socketpair(1, 1, 0, sp.as_mut_ptr()); }
+    let un = chunk(10_000, &|| unsafe { let mut b = [0u8; 64]; write(sp[0], b.as_ptr(), 64); read(sp[1], b.as_mut_ptr(), 64); });
+    let _ = std::fs::write("/tmp/pcbench-t", [1u8; 4096]);
+    let tf = unsafe { open(c"/tmp/pcbench-t".as_ptr(), 2, 0) };
+    let tm = chunk(10_000, &|| unsafe { let b = [0u8; 64]; lseek(tf, 0, 0); write(tf, b.as_ptr(), 64); });
+    unsafe { close(tf); close(sp[0]); close(sp[1]); }
+    let _ = std::fs::remove_file("/tmp/pcbench-t");
+
+    // 256 MiB buffered sequential write + fsync, ms
+    const BIG: &std::ffi::CStr = c"/pcbench.dat";
+    let buf = vec![0x5au8; 1 << 20];
+    let mut w = Vec::new();
+    for _ in 0..REPS {
+        unsafe { unlink(BIG.as_ptr()); }
+        let fd = unsafe { open(BIG.as_ptr(), 0o102, 0o644) };
+        if fd < 0 { println!("pcbench: open failed errno {}", errno()); return; }
+        let t = Instant::now();
+        for _ in 0..256 { if unsafe { write(fd, buf.as_ptr(), buf.len()) } != buf.len() as isize { println!("pcbench: short write errno {}", errno()); return; } }
+        unsafe { fsync(fd); }
+        w.push(t.elapsed().as_millis() as u64);
+        unsafe { close(fd); }
+    }
+    let seqw = med(&mut w);
+
+    // 4 KiB write + fsync, p50 over 150 ops per repetition, us
+    let fd = unsafe { open(BIG.as_ptr(), 0o102, 0o644) };
+    let mut p50s = Vec::new();
+    for _ in 0..REPS {
+        let mut l: Vec<u64> = Vec::new();
+        for _ in 0..150 {
+            let t = Instant::now();
+            unsafe { write(fd, buf.as_ptr(), 4096); fsync(fd); }
+            l.push(t.elapsed().as_micros() as u64);
+        }
+        p50s.push(med(&mut l));
+    }
+    unsafe { close(fd); }
+
+    // read of a file twice the page cache: size = 2 * cap_pages, whole file read sequentially, ms (evicting)
+    let cap = kmem_pcache_cap().unwrap_or(65536); // pages
+    let size = ((cap * 2).clamp(8192, 131072) * 4096) as usize; // at most 512 MiB
+    unsafe { unlink(BIG.as_ptr()); }
+    let fd = unsafe { open(BIG.as_ptr(), 0o102, 0o644) };
+    let mut left = size;
+    while left > 0 { let n = left.min(buf.len()); unsafe { write(fd, buf.as_ptr(), n); } left -= n; }
+    unsafe { fsync(fd); close(fd); }
+    let mut rb = vec![0u8; 1 << 20];
+    let rd = unsafe { open(BIG.as_ptr(), 0, 0) };
+    let mut r = Vec::new();
+    for rep in 0..REPS + 1 {
+        let t = Instant::now();
+        let mut off = 0i64;
+        loop { let n = unsafe { pread(rd, rb.as_mut_ptr(), rb.len(), off) }; if n <= 0 { break; } off += n as i64; }
+        if rep > 0 { r.push(t.elapsed().as_millis() as u64); } // pass 0 reaches the evicting steady state
+    }
+    unsafe { close(rd); }
+    let seqr = med(&mut r);
+
+    // random overwrite of mapped pages + msync: 8192 pages (32 MiB) of the file, ms
+    let fd = unsafe { open(BIG.as_ptr(), 2, 0) };
+    const NP: usize = 8192;
+    let m = unsafe { mmap(std::ptr::null_mut(), NP * 4096, 3, 1, fd, 0) };
+    let mut ms = Vec::new();
+    if m as isize != -1 {
+        let mut x = 0x9e3779b97f4a7c15u64;
+        for rep in 0..REPS {
+            let t = Instant::now();
+            for _ in 0..NP { x ^= x << 13; x ^= x >> 7; x ^= x << 17; unsafe { *m.add((x as usize % NP) * 4096 + rep) = rep as u8 + 1; } }
+            unsafe { msync(m, NP * 4096, 4); }
+            ms.push(t.elapsed().as_millis() as u64);
+        }
+        unsafe { munmap(m, NP * 4096); }
+    } else { println!("pcbench: mmap failed errno {}", errno()); }
+    unsafe { close(fd); unlink(BIG.as_ptr()); }
+    let msy = if ms.is_empty() { 0 } else { med(&mut ms) };
+    println!("BENCH pipe_ns={pi} epoll_ns={ep} fork_ns={fk} forkexec_ns={fe} unix_ns={un} tmpfs_ns={tm} seqw256_ms={seqw} fsync4k_us={} seqread2x_ms={seqr} msync_ms={msy}", med(&mut p50s));
+    println!("pcbench: reps={REPS} readfile_mib={} total_s={:.1}", size >> 20, t_start.elapsed().as_secs_f32());
+}
+
+fn kmem_pcache_cap() -> Option<u64> {
+    let t = std::fs::read_to_string("/proc/pcache").ok()?;
+    t.lines().find_map(|l| l.trim().strip_prefix("cap_pages")?.split_whitespace().next()?.parse().ok())
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("knofail-linger2") {
-        let h = thread::spawn(|| { knob_cmd("nofail linger 4000"); });
+        thread::spawn(|| { knob_cmd("nofail linger 4000"); });
         scope_alive();
         thread::sleep(Duration::from_millis(100));
         std::process::exit(0);
-        #[allow(unreachable_code)] { let _ = h.join(); }
     }
     if std::env::args().nth(1).as_deref() == Some("knofail-linger") { std::process::exit(knob_cmd("nofail linger 4000")); }
+    if std::env::args().nth(1).as_deref() == Some("pcbench") { case_pcbench(); return; }
     if std::env::args().nth(1).as_deref() == Some("bench") { case_bench(); return; }
     if std::env::args().nth(1).as_deref() == Some("abench") { case_abench(); return; }
     if std::env::args().nth(1).as_deref() == Some("openbench") { case_openbench(); return; }

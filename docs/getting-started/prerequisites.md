@@ -90,7 +90,7 @@ Some large dependencies live outside this tree, as siblings of the repository ro
 | Path | Purpose |
 |---|---|
 | `../doomgeneric` | DOOM port |
-| `../cosmic-epoch` | COSMIC desktop sources (built unmodified) |
+| `../cosmic-epoch` | COSMIC desktop sources, needed only for `LEANDROS_COSMIC_FROM_SOURCE=1` (a normal build takes COSMIC from packages) |
 | `../brush` | The `brush` shell, at the pinned revision plus `ports/brush/patches` (`ports/brush/sync.sh apply ../brush`) |
 | `../crossterm` | The crossterm fork brush depends on |
 | `../coreutils` | uutils coreutils |

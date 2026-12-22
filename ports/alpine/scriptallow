@@ -6,5 +6,7 @@ podman post-install   # only prints rootless setup hints to stderr
 fuse-overlayfs post-install   # only runs modprobe fuse (no modules at mkfs time)
 slirp4netns post-install   # only runs modprobe tun (no modules at mkfs time)
 pinentry post-install   # only symlinks /usr/bin/pinentry (gpg is unused by the podman trace)
+geoclue pre-install   # only adds the geoclue system user/group; not run at mkfs time (cosmic-settings-daemon dependency)
+greetd pre-install   # only adds the greetd system user/group and puts it in video; not run at mkfs time (greeter runs as root here)
 dbus pre-install   # addgroup/adduser messagebus: mkfs writes messagebus (uid/gid 106) into /etc/passwd, group and shadow itself
 dbus post-install   # dbus-uuidgen --ensure=/etc/machine-id: the runit dbus service creates it at start

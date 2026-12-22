@@ -2,7 +2,7 @@
 //! `KStoreOps` table `kapi_kstore_ops` hands out. A module (FUSE, overlay, f2fs) uses it exactly like
 //! the in-kernel `fscore::kstore::KSTORE`.
 use alloc::vec::Vec;
-use fscore::filemap::{PageStore, Run, WbPage};
+use fscore::filemap::{PageStore, Run, WbPage, WbScan};
 
 use crate::abi::{KStoreOps, KWbPage};
 
@@ -14,8 +14,24 @@ fn from_k(k: &KWbPage) -> WbPage { WbPage { key: k.key, pgoff: k.pgoff, phys: k.
 
 impl ModKStore {
     pub const fn new(ops: &'static KStoreOps) -> Self { ModKStore { ops } }
+    /// The kernel's table has `wb_epoch` and `take_dirty_from`.
+    fn has_scan(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, take_dirty_from) + 8 }
     /// The kernel's table (module side only: needs the `kapi_kstore_ops` symbol).
     pub fn from_kernel() -> Self { ModKStore { ops: unsafe { &*crate::abi::sys_fsk::kapi_kstore_ops() } } }
+}
+
+/// Let `f(buffer, entries)` fill kernel entries and convert them into `out`. No allocation that can fail the call: the
+/// caller takes 0 for "nothing dirty". Fewer than asked is fine.
+fn with_buf(out: &mut [WbPage], f: impl FnOnce(*mut KWbPage, usize) -> usize) -> usize {
+    let mut small = [KWbPage::default(); 8];
+    let mut heap: Vec<KWbPage> = Vec::new();
+    let buf: &mut [KWbPage] = if out.len() > small.len() && heap.try_reserve_exact(out.len()).is_ok() {
+        heap.resize(out.len(), KWbPage::default());
+        &mut heap
+    } else { let n = out.len().min(small.len()); &mut small[..n] };
+    let n = f(buf.as_mut_ptr(), buf.len()).min(buf.len());
+    for (o, k) in out.iter_mut().zip(&buf[..n]) { *o = from_k(k); }
+    n
 }
 
 impl PageStore for ModKStore {
@@ -53,15 +69,41 @@ impl PageStore for ModKStore {
     fn update_cached(&self, key: u64, pos: u64, src: &[u8]) { (self.ops.update_cached)(key, pos, src.as_ptr(), src.len()) }
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { (self.ops.mark_dirty)(key, pg, phys) != 0 }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>) {
-        let cap = max.min(256);
-        let mut buf = alloc::vec![KWbPage::default(); cap];
-        let n = (self.ops.take_dirty)(lo, hi, mapped as u32, cap, buf.as_mut_ptr(), cap).min(cap);
-        out.extend(buf[..n].iter().map(from_k));
+        let mut b = [WbPage::EMPTY; 8];
+        let n = self.take_dirty_into(lo, hi, mapped, &mut b[..max.min(8)]);
+        out.extend_from_slice(&b[..n]);
+    }
+    fn take_dirty_into(&self, lo: u64, hi: u64, mapped: bool, out: &mut [WbPage]) -> usize {
+        with_buf(out, |b, n| (self.ops.take_dirty)(lo, hi, mapped as u32, n, b, n))
+    }
+    fn wb_epoch(&self) -> u64 { if self.has_scan() { (self.ops.wb_epoch)() } else { 0 } }
+    fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> Option<usize> {
+        if self.has_scan() {
+            return Some(with_buf(out, |b, n| (self.ops.take_dirty_from)(s.key, s.pgoff, s.end, s.hi, s.mapped as u32, s.epoch, b, n)));
+        }
+        // An older kernel has no scan: the first dirty pages from this file on, without those outside the position.
+        let n = self.take_dirty_into(s.key, s.hi, s.mapped, out);
+        let mut kept = 0;
+        for i in 0..n {
+            let d = out[i];
+            if d.key == s.key && (d.pgoff < s.pgoff || d.pgoff >= s.end) { self.writeback_done(&d, false); }
+            else { out[kept] = d; kept += 1; }
+        }
+        // Nothing but pages outside it: there may be more behind them that this kernel cannot show us.
+        if n > 0 && kept == 0 { None } else { Some(kept) }
     }
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { (self.ops.still_dirty)(key, pg, phys) != 0 }
     fn mkclean(&self, batch: &[WbPage]) {
-        let v: Vec<KWbPage> = batch.iter().map(to_k).collect();
-        (self.ops.mkclean)(v.as_ptr(), v.len())
+        let mut v: Vec<KWbPage> = Vec::new();
+        if v.try_reserve_exact(batch.len()).is_ok() {
+            v.extend(batch.iter().map(to_k));
+            return (self.ops.mkclean)(v.as_ptr(), v.len());
+        }
+        for c in batch.chunks(8) {
+            let mut b = [KWbPage::default(); 8];
+            for (d, w) in b.iter_mut().zip(c) { *d = to_k(w); }
+            (self.ops.mkclean)(b.as_ptr(), c.len());
+        }
     }
     fn writeback_done(&self, d: &WbPage, ok: bool) { let k = to_k(d); (self.ops.writeback_done)(&k, ok as u32) }
     fn dirty_pages(&self) -> usize { (self.ops.dirty_pages)() }

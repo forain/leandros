@@ -452,6 +452,8 @@ pub struct SlabAllocator;
 
 unsafe impl core::alloc::GlobalAlloc for SlabAllocator {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        // The background page-cache task has a reserve: it frees the memory everybody else waits for.
+        if let Some(p) = crate::failinj::bg_alloc(layout.size(), layout.align()) { return p; }
         // Hard-IRQ context: the atomic pool first (never blocks), then the
         // ordinary path as before if the pool cannot serve it.
         if crate::atomic_pool::in_irq_context() {
@@ -507,7 +509,7 @@ unsafe impl core::alloc::GlobalAlloc for SlabAllocator {
 //     It takes no sleeping mutex, so a sleeping lock the caller holds (vfs/fscore/f2fs mounts, an inode
 //     mutex) can never be re-acquired by the OOM path: no self-deadlock.
 // The heavier `shrink::shrink_all` is deliberately NOT called: the f2fs shrinker takes the sleeping
-// F2FS_MOUNTS lock, which the allocating caller may hold, and `pagecache::reclaim_pages` allocates.
+// F2FS_MOUNTS lock, which the allocating caller may hold.
 //
 // Recursion: anything the slow path allocates itself (the OOM report, signal delivery) re-enters
 // `GlobalAlloc::alloc`; that nested call is detected per task (`IN_SLOW`, keyed by task id so a

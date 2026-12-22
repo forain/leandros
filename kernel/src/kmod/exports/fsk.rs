@@ -47,17 +47,34 @@ extern "C" fn ks_update_cached(key: u64, pos: u64, src: *const u8, len: usize) {
 }
 extern "C" fn ks_mark_dirty(key: u64, pg: u64, phys: usize) -> u32 { KSTORE.mark_dirty(key, pg, phys) as u32 }
 extern "C" fn ks_take_dirty(lo: u64, hi: u64, mapped: u32, max: usize, out: *mut KWbPage, cap: usize) -> usize {
-    let mut v: Vec<WbPage> = Vec::new();
-    KSTORE.take_dirty(lo, hi, mapped != 0, max.min(cap), &mut v);
-    let n = v.len().min(cap);
-    for (i, w) in v.iter().take(n).enumerate() { unsafe { *out.add(i) = to_k(w); } }
-    n
+    let mut n = 0usize;
+    // SAFETY: `out` has room for `cap` entries and at most `cap` pages are handed over.
+    mm::pagecache::take_dirty_with(lo, hi, mapped != 0, max.min(cap), &mut |d| {
+        unsafe { *out.add(n) = KWbPage { key: d.key, pgoff: d.pgoff, phys: d.phys, seq: d.seq as u32, mapped: d.mapped as u32 }; }
+        n += 1;
+    })
+}
+extern "C" fn ks_wb_epoch() -> u64 { KSTORE.wb_epoch() }
+extern "C" fn ks_take_dirty_from(key: u64, pgoff: u64, end: u64, hi: u64, mapped: u32, epoch: u64, out: *mut KWbPage, cap: usize) -> usize {
+    let mut n = 0usize;
+    let s = mm::pagecache::DirtyScan { key, pgoff, end, hi, mapped: mapped != 0, epoch };
+    // SAFETY: `out` has room for `cap` entries and at most `cap` pages are handed over.
+    mm::pagecache::take_dirty_from(&s, cap, &mut |d| {
+        unsafe { *out.add(n) = KWbPage { key: d.key, pgoff: d.pgoff, phys: d.phys, seq: d.seq as u32, mapped: d.mapped as u32 }; }
+        n += 1;
+    })
 }
 extern "C" fn ks_still_dirty(key: u64, pg: u64, phys: usize) -> u32 { KSTORE.still_dirty(key, pg, phys) as u32 }
 extern "C" fn ks_mkclean(p: *const KWbPage, n: usize) {
     if n == 0 { return; }
-    let v: Vec<WbPage> = unsafe { core::slice::from_raw_parts(p, n) }.iter().map(from_k).collect();
-    KSTORE.mkclean(&v)
+    let s = unsafe { core::slice::from_raw_parts(p, n) };
+    let mut v: Vec<WbPage> = Vec::new();
+    if v.try_reserve_exact(n).is_ok() { v.extend(s.iter().map(from_k)); return KSTORE.mkclean(&v); }
+    for c in s.chunks(8) {
+        let mut b = [WbPage::EMPTY; 8];
+        for (d, k) in b.iter_mut().zip(c) { *d = from_k(k); }
+        KSTORE.mkclean(&b[..c.len()]);
+    }
 }
 extern "C" fn ks_writeback_done(p: *const KWbPage, ok: u32) { KSTORE.writeback_done(&from_k(unsafe { &*p }), ok != 0) }
 extern "C" fn ks_dirty_pages() -> usize { KSTORE.dirty_pages() }
@@ -83,6 +100,7 @@ static KSTORE_OPS: KStoreOps = KStoreOps {
     dirty_pages: ks_dirty_pages, dirty_in: ks_dirty_in, invalidate_range: ks_invalidate_range,
     invalidate_clean_range: ks_invalidate_clean_range, dirty_limit: ks_dirty_limit, drop_file: ks_drop_file, wait: ks_wait,
     copy_raw: ks_copy_raw, flush: ks_flush, critical: ks_critical, oom_stall: ks_oom_stall, fatal: ks_fatal,
+    wb_epoch: ks_wb_epoch, take_dirty_from: ks_take_dirty_from,
 };
 
 #[no_mangle]

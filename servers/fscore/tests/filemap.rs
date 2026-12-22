@@ -445,6 +445,41 @@ fn fsync_never_ok_with_dirty_pages_left() {
     assert_eq!(&e.fs.data(INO)[..3], b"abc");
 }
 
+/// No memory for the write-back buffers: fsync still writes every page, in small batches. (Other tests run in
+/// parallel with the flag up; their write-back must work just the same.)
+#[test]
+fn writeback_without_memory_writes_everything() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let d = pattern(203 * P + 17);
+    assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+    assert_eq!(e.st.dirty_pages(), 204);
+    WB_NOMEM.store(true, Relaxed);
+    let mut since = fm.maps.get(INO).err.sample();
+    let r = fsync(&fm, INO, None, &mut since, false);
+    WB_NOMEM.store(false, Relaxed);
+    assert_eq!(r, Ok(()));
+    assert_eq!(e.st.dirty_pages(), 0);
+    assert!(e.fs.wp_calls.load(Relaxed) >= 204 / WB_SMALL, "the small batch was used");
+    assert_eq!(e.fs.data(INO), d);
+}
+
+#[test]
+fn writeback_all_says_when_pages_are_left() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let d = pattern(100 * P);
+    assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+    let (lo, hi) = (0, u64::MAX);
+    e.fs.fail_eagain.store(true, Relaxed);
+    assert!(!writeback_all(&fm, lo, hi), "deferred pages are not 'written'");
+    assert_eq!(e.st.dirty_pages(), 100);
+    e.fs.fail_eagain.store(false, Relaxed);
+    assert!(writeback_all(&fm, lo, hi));
+    assert_eq!(e.st.dirty_pages(), 0);
+    assert_eq!(e.fs.data(INO), d);
+}
+
 #[test]
 fn errseq_unseen_error_reaches_a_later_opener_once() {
     let s = ErrSeq::new();
@@ -562,4 +597,134 @@ fn old_sample_never_equals_a_later_mappings_sequence() {
     let m3 = fm.maps.get(ino);
     m3.err.set(EIO);
     assert_eq!(m3.err.check(&mut fd_old), Err(EIO));
+}
+
+/// A filesystem under a writer that never stops: every `writepages` call is followed by a store to each of the first `hot`
+/// pages of `INO`, and with `spawn` by a new dirty file that sorts after every other one.
+struct BusyFs<'a> { e: &'a Env, hot: u64, spawn: bool, spawned: AtomicUsize }
+impl BusyFs<'_> {
+    fn dirty(&self, key: u64, pg: u64) {
+        let mut one = [0usize; 1];
+        assert_eq!(self.e.st.pin_run(key, pg, &mut one), Run::Hit(1));
+        assert!(self.e.st.mark_dirty(key, pg, one[0]));
+        self.e.st.unpin(&one);
+    }
+}
+impl AddressSpaceOps for BusyFs<'_> {
+    fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { self.e.fs.read_run(ino, off, buf) }
+    fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
+        self.e.fs.writepages(ino, pages)?;
+        let fm = self.e.fm(WritePolicy::Back);
+        for pg in 0..self.hot { self.dirty(fm.key(INO).unwrap(), pg); }
+        if self.spawn {
+            let n = self.spawned.fetch_add(1, Relaxed);
+            assert!(n < 1000, "the write-back follows files created while it runs");
+            wr_ino(&fm, Ino(100 + n as u64), &[1u8; 10]);
+        }
+        Ok(())
+    }
+}
+fn wr_ino(fm: &Fm, ino: Ino, d: &[u8]) { assert_eq!(write(fm, ino, &Cx::root(), 0, 0, d.as_ptr(), d.len()), d.len() as isize); }
+
+/// sync writes every page that is dirty when it starts, whatever a writer dirties again meanwhile: 200 pages that never
+/// stay clean must not keep it from the later pages of the same file, nor from a later file.
+#[test]
+fn sync_reaches_cold_pages_behind_hot_ones() {
+    for nomem in [false, true] {
+        let e = env(4096);
+        let fm = e.fm(WritePolicy::Back);
+        let (d, cold) = (pattern(300 * P), pattern(150 * P + 9));
+        assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+        wr_ino(&fm, Ino(9), &cold);
+        let busy = BusyFs { e: &e, hot: 200, spawn: false, spawned: AtomicUsize::new(0) };
+        let bfm = Fm { aops: &busy, ..e.fm(WritePolicy::Back) };
+        if nomem { WB_NOMEM.store(true, Relaxed); }
+        let r = writeback_all(&bfm, 0, u64::MAX);
+        if nomem { WB_NOMEM.store(false, Relaxed); }
+        assert!(r, "nothing was deferred");
+        assert!(e.fs.data(Ino(9)) == cold, "the later file (nomem {nomem})");
+        assert!(e.fs.data(INO) == d, "the later pages of the busy file (nomem {nomem})");
+        assert_eq!(e.st.dirty_of(fm.key(Ino(9)).unwrap()), 0);
+        assert_eq!(e.st.dirty_of(key(&fm)), 200, "only what was dirtied again");
+        assert_eq!(e.st.frames_in_use(), e.st.cached_of(key(&fm)) + e.st.cached_of(fm.key(Ino(9)).unwrap()), "no pin leaked");
+    }
+}
+
+/// fsync of a file that a writer keeps dirtying ends, with success: what was dirty at the call is written.
+#[test]
+fn fsync_of_a_busy_file_ends() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let d = pattern(300 * P);
+    assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+    let busy = BusyFs { e: &e, hot: 200, spawn: false, spawned: AtomicUsize::new(0) };
+    let bfm = Fm { aops: &busy, ..e.fm(WritePolicy::Back) };
+    let mut since = fm.maps.get(INO).err.sample();
+    assert_eq!(fsync(&bfm, INO, None, &mut since, false), Ok(()));
+    assert_eq!(e.fs.data(INO), d);
+    assert!(e.fs.wp_pages.load(Relaxed) <= 300, "every page once: {}", e.fs.wp_pages.load(Relaxed));
+}
+
+/// Files that appear while a sync runs are the next sync's, or it would never end.
+#[test]
+fn sync_does_not_follow_new_files() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    for i in 0..50u64 { wr_ino(&fm, Ino(10 + i), &pattern(P)); }
+    let busy = BusyFs { e: &e, hot: 0, spawn: true, spawned: AtomicUsize::new(0) };
+    let bfm = Fm { aops: &busy, ..e.fm(WritePolicy::Back) };
+    assert!(writeback_all(&bfm, 0, u64::MAX));
+    for i in 0..50u64 { assert!(e.fs.data(Ino(10 + i)) == pattern(P), "file {i}"); }
+    let n = busy.spawned.load(Relaxed) as u64;
+    assert_eq!(e.st.dirty_pages() as u64, n, "the new files wait");
+}
+
+/// A store to page 0 while the write-back of a later batch runs is not dropped with the pages: an invalidation gives
+/// up on a page that a writer keeps dirty, it never forgets the store.
+#[test]
+fn invalidate_keeps_a_store_made_during_the_write_back() {
+    struct LateStore<'a> { e: &'a Env, left: AtomicUsize }
+    impl AddressSpaceOps for LateStore<'_> {
+        fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { self.e.fs.read_run(ino, off, buf) }
+        fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
+            self.e.fs.writepages(ino, pages)?;
+            // After the batch with page 0 was written, `left` times.
+            if self.left.load(Relaxed) > 0 {
+                let n = self.left.fetch_sub(1, Relaxed);
+                let k = self.e.fm(WritePolicy::Back).key(INO).unwrap();
+                let mut one = [0usize; 1];
+                assert_eq!(self.e.st.pin_run(k, 0, &mut one), Run::Hit(1));
+                unsafe { *self.e.st.page_ptr(one[0]) = n as u8; }
+                assert!(self.e.st.mark_dirty(k, 0, one[0]));
+                self.e.st.unpin(&one);
+            }
+            Ok(())
+        }
+    }
+    for stores in [1usize, 3, 100_000] {
+        let e = env(4096);
+        let fm = e.fm(WritePolicy::Back);
+        let d = pattern(200 * P);
+        assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+        let late = LateStore { e: &e, left: AtomicUsize::new(stores) };
+        invalidate_range(&Fm { aops: &late, ..e.fm(WritePolicy::Back) }, INO, 0, u64::MAX);
+        let last = (late.left.load(Relaxed) + 1) as u8;
+        let cached = e.st.cached_of(key(&fm));
+        assert_eq!(rd(&fm, d.len() as u64, 0, 1)[0], last, "{stores} stores: a read finds the last one");
+        assert_eq!(cached, (stores > 100) as usize, "{stores} stores: the clean pages are gone");
+    }
+}
+
+/// A store that cannot tell what is left (a module on an older kernel): never "everything written".
+#[test]
+fn a_store_without_a_scan_is_not_done() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    assert_eq!(wr(&fm, 0, 0, b"abc"), 3);
+    e.st.scan_refused.store(true, Relaxed);
+    assert!(!writeback_all(&fm, 0, u64::MAX));
+    let mut since = fm.maps.get(INO).err.sample();
+    assert_eq!(fsync(&fm, INO, None, &mut since, false), Err(EIO));
+    e.st.scan_refused.store(false, Relaxed);
+    assert_eq!(fsync(&fm, INO, None, &mut since, false), Ok(()));
 }

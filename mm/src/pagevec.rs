@@ -105,6 +105,9 @@ impl PageVec {
             .filter(move |&(i, p)| p != 0 && i >= start)
     }
 
+    /// The table's chunks, in order (each at most one page of frames).
+    pub fn into_chunks(self) -> Vec<Vec<usize>> { self.chunks }
+
     /// Number of non-zero slots.
     pub fn count_present(&self) -> usize { self.present().count() }
 
