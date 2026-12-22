@@ -18,7 +18,7 @@
 #[path = "../../muslrt/rt.rs"]
 mod rt;
 
-#[allow(non_camel_case_types)]
+#[allow(non_camel_case_types)] // the C name
 type c_int = i32;
 
 extern "C" {

@@ -311,6 +311,10 @@ std = [
 ]
 verbose = []
 
-# LEANDROS: carried third-party code, its lints are upstream's business.
+# LEANDROS: off are only the lints that fire on upstream code because of the features we select (one medium makes a
+# match on it irrefutable) or its age; everything else is reported, also for our patches.
 [lints.rust]
-warnings = "allow"
+irrefutable_let_patterns = "allow"
+unreachable_patterns = "allow"
+mismatched_lifetime_syntaxes = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
