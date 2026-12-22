@@ -60,6 +60,7 @@ show_usage() {
     echo "                       (also LEANDROS_RESET_HOME=1). Without it the volume is kept"
     echo "                       across builds and only created when missing."
     echo "  --help               Show this help message"
+    echo "A compiler warning in our own code fails the build; CARGO_BUILD_WARNINGS=warn only prints it."
 }
 
 while [[ $# -gt 0 ]]; do
@@ -143,6 +144,9 @@ export LEANDROS_TC_SRC="$ROOT_DIR/scripts/toolchain"
 PINNED_TOOLCHAIN="+$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT_DIR/rust-toolchain.toml" | head -1)"
 # No rustup (a plain toolchain tarball, e.g. the self-host guest): there is no "+toolchain" syntax.
 command -v rustup >/dev/null 2>&1 || PINNED_TOOLCHAIN=""
+
+# A compiler warning in our own code fails the build (see the file).
+source "$ROOT_DIR/scripts/lib/deny-warnings.sh"
 
 # Host-side sshd userauth unit tests (fails the build on a test failure).
 "$ROOT_DIR/scripts/sshd-unit.sh" || { echo "sshd-unit tests failed"; exit 1; }
@@ -603,7 +607,7 @@ build_floattest() {
     local lld
     lld=$(find "$(rustc --print sysroot)" -name rust-lld | head -n 1)
     echo "🧮 Building $arch floattest..."
-    clang --target="$arch-unknown-none" -ffreestanding -nostdlib -fno-stack-protector -static -O2 \
+    DENIED_CC=clang cc_denied --target="$arch-unknown-none" -ffreestanding -nostdlib -fno-stack-protector -static -O2 \
         -c "$ROOT_DIR/userland/floattest-c/floattest.c" -o "$out/floattest-$arch.o" || return 1
     "$lld" -flavor gnu -static -nostdlib -o "$out/floattest-$arch" "$out/floattest-$arch.o" "$libc" || return 1
     if [[ "$arch" == "x86_64" && -z "${FLOATTEST_LIBC:-}" ]]; then
@@ -625,7 +629,7 @@ build_memcpybench() {
     mkdir -p "$out"
     local lld
     lld=$(find "$(rustc --print sysroot)" -name rust-lld | head -n 1)
-    clang --target="$arch-unknown-none" -ffreestanding -nostdlib -fno-stack-protector -static -O2 \
+    DENIED_CC=clang cc_denied --target="$arch-unknown-none" -ffreestanding -nostdlib -fno-stack-protector -static -O2 \
         -fno-builtin -c "$ROOT_DIR/userland/memcpybench-c/memcpybench.c" -o "$out/memcpybench-$arch.o" || return 1
     "$lld" -flavor gnu -static -nostdlib -o "$out/memcpybench-$arch" "$out/memcpybench-$arch.o" "$libc" || return 1
 }
@@ -730,7 +734,7 @@ build_portal() {
         echo "  up to date ($port/out/$arch)"
         return 0
     fi
-    stage_container_port "$port" "$arch" portal "the portal" PORTAL
+    CARGO_BUILD_WARNINGS=allow stage_container_port "$port" "$arch" portal "the portal" PORTAL   # other people's code
 }
 
 # Function to stage GStreamer (ports/gstreamer): Alpine 3.24 gstreamer (Alpine release of the image lock) +
@@ -891,7 +895,7 @@ build_bottom() {
     (
         cd "$bottom_dir" || exit 1
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no $(sysroot_cfg "$arch")" \
-        cargo $PINNED_TOOLCHAIN build --target "$target_triple" --release &&
+        CARGO_BUILD_WARNINGS=allow cargo $PINNED_TOOLCHAIN build --target "$target_triple" --release &&
         keep_sibling_program "$arch" "target/$target_triple/release/btm"
     )
 
@@ -931,7 +935,7 @@ build_coreutils() {
         env "$cc_var=$TOOLS_DIR/cc-$arch-musl.sh" \
             "$ar_var=$TOOLS_DIR/ar-musl.sh" \
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no $(sysroot_cfg "$arch")" \
-        cargo $PINNED_TOOLCHAIN build --target "$target_triple" --release \
+        CARGO_BUILD_WARNINGS=allow cargo $PINNED_TOOLCHAIN build --target "$target_triple" --release \
             --no-default-features --features feat_os_unix_musl &&
         keep_sibling_program "$arch" "target/$target_triple/release/coreutils"
     )
@@ -976,7 +980,7 @@ build_brush() {
     (
         cd "$brush_dir" || exit 1
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no $(sysroot_cfg "$arch")" \
-        cargo $PINNED_TOOLCHAIN build -p brush-shell --target "$target_triple" --release &&
+        CARGO_BUILD_WARNINGS=allow cargo $PINNED_TOOLCHAIN build -p brush-shell --target "$target_triple" --release &&
         keep_sibling_program "$arch" "target/$target_triple/release/brush"
     )
 }
@@ -1164,7 +1168,7 @@ build_sudo_rs() {
         echo "⚠️  ports/sudo-rs not found, skipping"
         return 0
     fi
-    "$ROOT_DIR/ports/sudo-rs/build.sh" "$arch"
+    CARGO_BUILD_WARNINGS=allow "$ROOT_DIR/ports/sudo-rs/build.sh" "$arch"
     # pam_rundir.so: the XDG_RUNTIME_DIR session module su/sudo's pam.d names.
     ARCHES="$arch" "$ROOT_DIR/ports/pam-rundir/build.sh"
 }
@@ -1253,7 +1257,7 @@ build_disktester() {
     (
         cd "$disks_dir" || exit 1
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no $(sysroot_cfg "$arch")" \
-        cargo $PINNED_TOOLCHAIN build -p disktester --target "$target_triple" --release --locked &&
+        CARGO_BUILD_WARNINGS=allow cargo $PINNED_TOOLCHAIN build -p disktester --target "$target_triple" --release --locked &&
         keep_sibling_program "$arch" "target/$target_triple/release/disktester"
     )
 }
@@ -1327,7 +1331,14 @@ stage_dbus_session() {
     par_wait || exit 1
 }
 _port_step() { # <port> <arch> <what is lost on failure>
-    ./ports/$1/build.sh "$2" || port_failed "$1" "$2" "$3"
+    local other=()   # other people's code: no word about its warnings
+    case "$1" in
+        sysbus|leandros-installer) ;;   # ours
+        # the key of the COSMIC binary cache holds every CARGO_* variable: a new one would rebuild all of them
+        cosmic-*) other=(env -u CARGO_UNSTABLE_WARNINGS -u CARGO_BUILD_WARNINGS) ;;
+        *) other=(env CARGO_BUILD_WARNINGS=allow) ;;
+    esac
+    ${other[@]+"${other[@]}"} "./ports/$1/build.sh" "$2" || port_failed "$1" "$2" "$3"
 }
 _dbus_ports() {
     _port_step busd "$1" "the staged busd would be stale"
