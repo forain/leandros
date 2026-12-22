@@ -516,20 +516,22 @@ fn write_tail(dev: usize, at: u64, cp: &[u8; BLOCK_SIZE], tail: Option<&mut Vec<
 }
 
 /// [`write_tail`] of the emergency commit, which has no memory to build a tail
-/// in: one block at a time from the stack. `sums`: the volume holds summaries.
+/// in: one block at a time from the stack, each tried twice as the batch of the
+/// normal commit does. `sums`: the volume holds summaries.
 fn write_tail_emerg(ms: &mut MountState, at: u64, cp: &[u8; BLOCK_SIZE], zero: bool, sums: bool, logs: &crate::LinuxLogs, umount: bool, cmds: &mut u32) -> bool {
     let dev = ms.dev;
+    let put = |blk: u64, b: &[u8; BLOCK_SIZE]| (0..2).any(|_| !mm::failinj::fail(mm::failinj::F2FS_TAIL_IO) && dw(dev, blk, b));
     let mut ok = true;
     if sums || zero {
         for slot in 0..LINUX_TAIL as usize - 1 {
             let mut b = [0u8; BLOCK_SIZE];
             if sums { crate::lx_tail_block(ms, logs, umount, slot, &mut b); }
             *cmds += 1;
-            ok &= !mm::failinj::fail(mm::failinj::F2FS_TAIL_IO) && dw(dev, at + slot as u64, &b);
+            ok &= put(at + slot as u64, &b);
         }
     }
     *cmds += 1;
-    ok & (!mm::failinj::fail(mm::failinj::F2FS_TAIL_IO) && dw(dev, at + LINUX_TAIL as u64 - 1, cp))
+    ok & put(at + LINUX_TAIL as u64 - 1, cp)
 }
 
 /// Write a sealed commit block `cp_buf` and the pack's Linux tail.
@@ -637,16 +639,28 @@ impl<'a> WB<'a> {
             self.cmds += c;
             return;
         }
-        if self.b.is_none() {
-            self.t0 = sched::monotonic_ns();
-            self.b = drivers::blkdev::Batch::new(self.dev);
-            if self.b.is_none() { self.ok = false; return; }
-        }
         let wb = wb_io_blocks(self.dev);
         for (p, piece) in data.chunks(wb * BLOCK_SIZE).enumerate() {
+            let at = blk + (p * wb) as u64;
+            // The list of pieces cannot grow: write what is queued and use its room again (nothing here is ordered
+            // before the flush that follows). No room at all: this piece alone.
+            if self.pieces.len() == self.pieces.capacity()
+                && (mm::failinj::fail(mm::failinj::F2FS_WB) || self.pieces.try_reserve(1).is_err()) {
+                self.finish();
+                if self.pieces.capacity() == 0 {
+                    let mut c = 0;
+                    self.ok &= dws(self.dev, at, piece, &mut c);
+                    self.cmds += c;
+                    continue;
+                }
+            }
+            if self.b.is_none() {
+                self.t0 = sched::monotonic_ns();
+                self.b = drivers::blkdev::Batch::new(self.dev);
+                if self.b.is_none() { self.ok = false; return; }
+            }
             self.cmds += 1;
             if !crash_pass(self.dev, (piece.len() / BLOCK_SIZE) as u64) { self.ok = false; continue; }
-            let at = blk + (p * wb) as u64;
             if !self.b.as_mut().unwrap().write(at, piece) { self.ok = false; }
             self.pieces.push((at, piece));
         }
@@ -1036,6 +1050,8 @@ pub(crate) struct CpJob {
     /// The whole Linux tail (LINUX_TAIL blocks), when more than the footer is written: the six summary
     /// blocks (SSA copies of the current logs, every commit) or zeros; the footer is filled in by `cp_write`.
     pub tail: Option<Vec<u8>>,
+    /// Room for the journal index blocks, reserved with the snapshot; `cp_write` fills it.
+    pub ixs: Vec<u8>,
     pub reg_blocks: [u32; REGS],
 }
 
@@ -1218,6 +1234,9 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
         t.resize(LINUX_TAIL as usize * BLOCK_SIZE, 0);
         tail = Some(t);
     }
+    let mut ixs: Vec<u8> = Vec::new();
+    if h > 0 && mm::failinj::fail(mm::failinj::F2FS_TAIL) { return Err(()); }
+    ixs.try_reserve_exact(h * BLOCK_SIZE).map_err(|_| ())?;
     let mut jimg: Vec<u8> = Vec::new();
     jimg.try_reserve_exact(j * BLOCK_SIZE).map_err(|_| ())?;
     let mut jhome: Vec<u32> = Vec::new();
@@ -1298,7 +1317,7 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     }
     Ok(CpJob {
         dev: ms.dev, ver: ms.cp.ver, direct, direct_reg, jhome, jimg,
-        pack_base: pack_base(ms, pack), pack_cap, ext, cp_blkno, cp_buf, big: ms.sb.big_cp(), payload: ms.sb.cp_payload, umount, reg_blocks, zero_tail, tail,
+        pack_base: pack_base(ms, pack), pack_cap, ext, cp_blkno, cp_buf, big: ms.sb.big_cp(), payload: ms.sb.cp_payload, umount, reg_blocks, zero_tail, tail, ixs,
     })
 }
 
@@ -1356,8 +1375,8 @@ pub(crate) fn cp_write(job: &mut CpJob, port: u32) -> CpIo {
     let j = job.jhome.len();
     let t = sched::monotonic_ns();
     let mut crc = 0u32;
-    // Journal index blocks, built up front (a batch borrows its buffers until `done`).
-    let mut ixs: Vec<u8> = Vec::new();
+    // Journal index blocks, built up front (a batch borrows its buffers until `done`), in the room `cp_prepare` reserved.
+    let mut ixs = core::mem::take(&mut job.ixs);
     if j > 0 {
         let mut ix = [0u8; BLOCK_SIZE];
         for chunk in job.jhome.chunks(JIX_PER_BLK) {
@@ -1514,7 +1533,7 @@ pub(crate) fn read_journal(dev: usize, sb: &SbInfo, base: u64, cpb: &[u8; BLOCK_
     let job_like = CpJob {
         dev, ver: 0, direct: Vec::new(), direct_reg: Vec::new(), jhome: Vec::new(), jimg: Vec::new(),
         pack_base: base + sb.cp_payload as u64, pack_cap: pack_blks - sb.cp_payload - 1 - cp_tail(cpb), ext, cp_blkno: 0, cp_buf: [0; BLOCK_SIZE], big: false, payload: 0,
-        umount: false, reg_blocks: [0; REGS], zero_tail: false, tail: None,
+        umount: false, reg_blocks: [0; REGS], zero_tail: false, tail: None, ixs: Vec::new(),
     };
     if total > job_like.pack_cap + 512 * next as u32 { return Err(()); }
     let h = (j + JIX_PER_BLK - 1) / JIX_PER_BLK;

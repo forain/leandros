@@ -284,6 +284,37 @@ mod batch_tests {
     }
 
     #[test]
+    fn no_memory_for_the_tables_writes_everything_anyway() {
+        // Every other block, then the gaps: requests, segments and bridges, none of whose tables may grow.
+        let d = Mock::new(true, true, 64 * 1024);
+        let bufs: Vec<Vec<u8>> = (0..240).map(|i| blk(i as u8 + 1)).collect();
+        let mut b = Core::new(&d, 16 << 20);
+        b.set_nomem(|| true);
+        for i in (0..240usize).step_by(2).chain((1..240).step_by(2)) { assert!(b.write(i as u64 * 8, &bufs[i]).is_some()); }
+        assert!(b.finish().is_ok());
+        let m = d.media.lock().unwrap();
+        for i in 0..240 { assert!(m[i * 4096..(i + 1) * 4096].iter().all(|&x| x == i as u8 + 1), "block {i}"); }
+        assert_eq!(b.counts.bytes, 240 * 4096);
+    }
+
+    #[test]
+    fn short_submits_when_only_the_long_tables_do_not_fit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static NOMEM: AtomicBool = AtomicBool::new(false);
+        let d = Mock::new(true, true, 64 * 1024);
+        let bufs: Vec<Vec<u8>> = (0..120).map(|i| blk(i as u8 + 1)).collect();
+        let mut b = Core::new(&d, 16 << 20);
+        b.set_nomem(|| NOMEM.load(Ordering::Relaxed));
+        for i in 0..120usize { b.write(i as u64 * 16, &bufs[i]); }
+        NOMEM.store(true, Ordering::Relaxed);
+        assert!(b.finish().is_ok());
+        let sizes: Vec<usize> = d.log.lock().unwrap().iter().map(|e| match e { Ev::Batch(v) => v.len(), _ => 0 }).collect();
+        assert_eq!(sizes, vec![32, 32, 32, 24]);
+        let m = d.media.lock().unwrap();
+        for i in 0..120 { assert!(m[i * 8192..i * 8192 + 4096].iter().all(|&x| x == i as u8 + 1), "block {i}"); }
+    }
+
+    #[test]
     fn flush_barrier_batch_never_spans_flush() {
         // The caller pattern: batch, finish, flush, batch, finish. The flush must see the whole
         // first batch complete before it, and nothing of the second before it.
@@ -398,7 +429,7 @@ mod batch_tests {
     fn fan_out_counts_missing_result_as_failure() {
         let m = vec![Merged { lba: 0, nsec: 8, segs: vec![(0usize, 8u64, ())] }, Merged { lba: 9, nsec: 8, segs: vec![(1, 8, ())] }];
         let mut f = vec![];
-        fan_out(&m, &[Ok(())], &mut f);
+        fan_out(&m, &[Ok(())], |o| f.push(o));
         assert_eq!(f, vec![1]);
     }
 }

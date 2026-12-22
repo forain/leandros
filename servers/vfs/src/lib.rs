@@ -3455,16 +3455,17 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
             Ok(count)
         }
         SysK::FailNth => {
-            // "N" (any site) or "N <site>" (pagevec fork written split bounce heap): only that site counts and fails.
+            // "N" (the mm sites) or "N <site>" (a name of mm::failinj): only that site counts and fails; "N+": all from the N-th.
             let t = trim_nl(&data[..count.min(31)]);
             let (ns, site) = match t.iter().position(|&c| c == b' ') { Some(i) => (&t[..i], Some(&t[i + 1..])), None => (t, None) };
+            let (ns, sticky) = match ns.strip_suffix(b"+") { Some(r) => (r, true), None => (ns, false) };
             let n = num(ns)? as usize;
             let mask = match site {
                 None => mm::failinj::ALL,
                 Some(s) => match mm::failinj::site_by_name(s) { Some(i) => 1usize << i, None => return Err(-22) },
             };
             let root = sched::with_address_space(pid, |a| a.root()).unwrap_or(0);
-            mm::failinj::arm(root, n, mask);
+            mm::failinj::arm(root, n, mask, sticky);
             Ok(count)
         }
         SysK::KFail => {

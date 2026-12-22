@@ -1,6 +1,8 @@
-//! `f2fstest tailinj DIR SITE N umount|sync`: files in rounds (each round deletes a third of the previous one's and ends
+//! `f2fstest tailinj DIR SITE N umount|sync|bigumount|bigsync`: files in rounds (each round deletes a third of the previous one's and ends
 //! with a checkpoint, so both checkpoint packs hold valid, different summaries), then one more round whose checkpoint
-//! runs with the N-th `SITE` failure of /proc/sys/vm/failnth armed (0: none). The host (f2fstailtest.py) checks the
+//! runs with the N-th `SITE` failure of /proc/sys/vm/failnth armed (0: none; `N+`: all from the N-th). The big ones add
+//! 2400 empty files to the first round and change the mode of every other one in the last: 1200 old inode blocks, none
+//! next to another, so the journal needs a second index block and the write batch 1200 pieces. The host (f2fstailtest.py) checks the
 //! volume with Linux. Prints `TAILINJ op=<result> fired=<failures>`.
 
 use leandros_libc::*;
@@ -14,6 +16,17 @@ const SYS_SYNCFS: usize = 306;
 const ROUNDS: usize = 5;
 const FILES: usize = 40;
 const BLOCKS: usize = 3;
+const BIG: usize = 2400;
+
+/// `DIR/e<i>` as a C string.
+fn big_name(b: &mut [u8; 256], dir: &[u8], i: usize) -> *const u8 {
+    let n = dir.len();
+    b[..n].copy_from_slice(dir);
+    b[n] = b'/'; b[n + 1] = b'e';
+    for (k, d) in [1000, 100, 10, 1].into_iter().enumerate() { b[n + 2 + k] = b'0' + (i / d % 10) as u8; }
+    b[n + 6] = 0;
+    b.as_ptr()
+}
 
 /// `DIR/f<r>_<i>` as a C string.
 fn name(b: &mut [u8; 256], dir: &[u8], r: usize, i: usize) -> *const u8 {
@@ -62,10 +75,20 @@ pub unsafe fn tailinj(dir: &[u8], site: &[u8], n: &[u8], op: &[u8]) -> i32 {
     let mut db = [0u8; 256];
     if dir.len() > 200 || site.len() + n.len() > 40 { return 2; }
     db[..dir.len()].copy_from_slice(dir);
+    let (big, op) = match op.strip_prefix(b"big") { Some(o) => (true, o), None => (false, op) };
+    let mut nb = [0u8; 256];
+    if big {
+        for i in 0..BIG {
+            let fd = open(big_name(&mut nb, dir, i), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+            if fd < 0 { out(b"TAILINJ setup failed\n"); return 2; }
+            close(fd);
+        }
+    }
     for r in 0..ROUNDS - 1 {
         if !round(dir, r) || syncfs(db.as_ptr()) != 0 { out(b"TAILINJ setup failed\n"); return 2; }
     }
     if !round(dir, ROUNDS - 1) { out(b"TAILINJ setup failed\n"); return 2; }
+    if big { for i in (0..BIG).step_by(2) { if chmod(big_name(&mut nb, dir, i), 0o600) != 0 { out(b"TAILINJ setup failed\n"); return 2; } } }
     let before = fired();
     if n != b"0" {
         let mut c = [0u8; 48];

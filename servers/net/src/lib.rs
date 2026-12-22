@@ -5237,17 +5237,17 @@ fn handle_listen(pid: u32, fd: usize, _backlog: usize) -> Message {
             // A non-initial netns: the listener lives on its own lo stack, if
             // that exists. With lo never brought up it is a table entry only
             // (port space, nothing reachable), as on Linux.
-            for sid in listen::stacks_for(lns, local) { listen::create(sid, lid, local, v6only); }
+            if listen::create_all(lns, lid, local, v6only).is_err() { return err_reply(-12); }
             tbl.socks[slot].state = SockState::InetListening { lid, local };
             share_state(&mut *tbls, pid, slot);
             return ok_reply();
         }
         listen::register(lid, local, v6only);
-        let mut any = false;
-        let mut stacks = 0usize;
-        for sid in listen::stacks_for(tbl.socks[slot].netns(), local) { stacks += 1; any |= listen::create(sid, lid, local, v6only); }
-        // ENETDOWN with no stack; ENOMEM when stacks exist but none could hold the entry
-        if !any { listen::destroy_all(lid); return err_reply(if stacks == 0 { -100 } else { -12 }); }
+        match listen::create_all(lns, lid, local, v6only) {
+            Ok(0) => { listen::destroy_all(lid); return err_reply(-100); } // ENETDOWN
+            Ok(_) => {}
+            Err(()) => return err_reply(-12),
+        }
 
         tbl.socks[slot].state = SockState::InetListening { lid, local };
         share_state(&mut *tbls, pid, slot);

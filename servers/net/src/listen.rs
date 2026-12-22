@@ -141,22 +141,34 @@ fn new_arm(set: &mut SocketSet<'static>, ep: IpListenEndpoint, fam: Option<IpVer
     Some(set.add(socket))
 }
 
-/// Put listener `lid` on stack `sid` and arm it. False when the stack does
-/// not exist or the endpoint cannot listen. Takes that stack's lock.
-pub(crate) fn create(sid: Sid, lid: u32, local: IpEndpoint, v6only: bool) -> bool {
+/// Put listener `lid` on stack `sid` and arm it. False when it is not there afterwards (see [`try_create`]).
+pub(crate) fn create(sid: Sid, lid: u32, local: IpEndpoint, v6only: bool) -> bool { try_create(sid, lid, local, v6only) == Ok(true) }
+
+/// Put listener `lid` on every stack of `ns` that `local` covers. `Ok(n)`: it is on all `n` that exist. Err: one had no
+/// memory for it; it is on none then, as a listener that some interface does not reach must not pass for one.
+pub(crate) fn create_all(ns: u16, lid: u32, local: IpEndpoint, v6only: bool) -> Result<usize, ()> {
+    let mut n = 0;
+    for sid in stacks_for(ns, local) {
+        match try_create(sid, lid, local, v6only) { Ok(there) => n += there as usize, Err(()) => { destroy_all(lid); return Err(()); } }
+    }
+    Ok(n)
+}
+
+/// `Ok(false)`: no such stack; `Err`: no memory. Takes that stack's lock.
+fn try_create(sid: Sid, lid: u32, local: IpEndpoint, v6only: bool) -> Result<bool, ()> {
     let mut stack = stack_for(sid);
-    let Some(s) = stack.as_mut() else { return false };
+    let Some(s) = stack.as_mut() else { return Ok(false) };
     // Idempotent: listen() and a late stack's `adopt` may both get here.
-    if s.listens.iter().any(|l| l.lid == lid) { return true; }
+    if s.listens.iter().any(|l| l.lid == lid) { return Ok(true); }
     let ep = listen_ep(local);
     let fam = wildcard_family(local.addr, v6only);
     // Room for the entry first: an armed socket without one would take SYNs for nobody.
-    if mm::failinj::fail(mm::failinj::NET_LISTEN) || s.listens.try_reserve(1).is_err() { return false; }
+    if mm::failinj::fail(mm::failinj::NET_LISTEN) || s.listens.try_reserve(1).is_err() { return Err(()); }
     // A failed arm (no memory) leaves the entry without one, as a full backlog does: `maintain_one` arms it later.
     let arm = new_arm(&mut s.socket_set, ep, fam, crate::shard::big_cap(sid));
     s.listens.push(Listen { lid, ep, fam, cap: crate::shard::big_cap(sid), arm, queue: alloc::vec::Vec::new(), seq: 0, seen: alloc::vec::Vec::new() });
     if let Some(b) = shard_bit(sid) { *SHARD_MASK.lock().entry(lid).or_insert(0) |= b; }
-    true
+    Ok(true)
 }
 
 /// Shard copies of each listener: bit k = a copy on shard k. A leaf lock, taken under a stack lock.

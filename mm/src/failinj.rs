@@ -7,7 +7,7 @@
 //! address space is the current one; `0` disarms. Reading prints the
 //! allocations left before the failure (0 = disarmed) and then the failures
 //! fired so far per site, in the order of `NAMES` (heap = a global-allocator request of 64 KiB or more).
-//! `N <site>` (a name of `NAMES`) counts and fails that site only.
+//! `N <site>` (a name of `NAMES`) counts and fails that site only; `N+ <site>` fails the N-th and every later one until disarmed.
 //! Disarmed, each site costs one relaxed load of `ARMED`.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -30,9 +30,13 @@ pub const EPOLL_KIDS: usize = 10;
 /// Network: a listener's table entry / a new UDP socket.
 pub const NET_LISTEN: usize = 11;
 pub const NET_UDP: usize = 12;
-pub const NSITES: usize = 13;
+/// f2fs write batch: its list of pieces cannot grow.
+pub const F2FS_WB: usize = 13;
+/// Block write batch (`drivers::batch`): one of its tables cannot grow.
+pub const BLK_BATCH: usize = 14;
+pub const NSITES: usize = 15;
 const NAMES: [&[u8]; NSITES] = [b"pagevec", b"fork", b"written", b"split", b"bounce", b"heap", b"f2fstail", b"f2fstailio",
-                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp"];
+                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch"];
 /// The sites that count and fail when no site is named: the mm allocations. The others are armed by name only.
 pub const ALL: usize = (1 << F2FS_TAIL) - 1;
 
@@ -100,6 +104,7 @@ pub fn wb_fail() -> bool {
 /// `mm.failinj=1` at boot: the control file exists.
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
 static ARMED: AtomicBool = AtomicBool::new(false);
+static STICKY: AtomicBool = AtomicBool::new(false);
 static ROOT: AtomicUsize = AtomicUsize::new(0);
 static MASK: AtomicUsize = AtomicUsize::new(ALL);
 static LEFT: AtomicUsize = AtomicUsize::new(0);
@@ -115,7 +120,7 @@ fn hit(site: usize) -> bool {
     if crate::paging::get_current_root() != ROOT.load(Relaxed) || MASK.load(Relaxed) & (1 << site) == 0 { return false; }
     match LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)) {
         Ok(1) => {
-            ARMED.store(false, Relaxed);
+            if STICKY.load(Relaxed) { LEFT.store(1, Relaxed); } else { ARMED.store(false, Relaxed); }
             FIRED[site % NSITES].fetch_add(1, Relaxed);
             true
         }
@@ -124,8 +129,10 @@ fn hit(site: usize) -> bool {
 }
 
 /// Arm (`n` > 0) for the address space rooted at `root`, or disarm (`n` = 0).
-pub fn arm(root: usize, n: usize, mask: usize) {
+/// `sticky`: every allocation from the N-th on fails, not only that one.
+pub fn arm(root: usize, n: usize, mask: usize, sticky: bool) {
     ARMED.store(false, Relaxed);
+    STICKY.store(sticky, Relaxed);
     MASK.store(mask, Relaxed);
     ROOT.store(root, Relaxed);
     LEFT.store(n, Relaxed);

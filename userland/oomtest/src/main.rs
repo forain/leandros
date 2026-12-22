@@ -38,6 +38,7 @@
 mod kfail;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1488,6 +1489,57 @@ fn case_failinj() -> u32 {
     if status == 0 && er == 0 { pass("failinj", m) } else { fail("failinj", m) }
 }
 
+/// sigfrag (suite "oomsig", 1G guest): signals are delivered when no two free pages are neighbours. The arm64 signal frame
+/// is 4688 bytes: built on the kernel heap it needed an 8 KiB block and stopped the kernel. The memory is held in regions
+/// of 32 MiB with a guard page each, so that none needs a large page table list of its own (card oomaudit-l3-l7).
+fn case_sigfrag() -> u32 {
+    extern "C" {
+        fn madvise(a: *mut u8, l: usize, adv: i32) -> i32;
+        fn sigaction(s: i32, new: *const [u64; 19], old: *mut [u64; 19]) -> i32;
+        fn raise(s: i32) -> i32;
+        fn sysinfo(b: *mut [u64; 14]) -> i32;
+    }
+    static HITS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn on_sig(_s: i32, _i: *mut u8, _c: *mut u8) { HITS.fetch_add(1, Ordering::Relaxed); }
+    const PG: usize = 4096;
+    const REGION: usize = 32 << 20;
+    const ROUNDS: usize = 8;
+    let (st, got, code, secs) = supervised(|| {
+        let free = || { let mut b = [0u64; 14]; unsafe { sysinfo(&mut b); } b[5] as i64 / PG as i64 }; // freeram
+        let floor = kmem().reserve + 128;
+        let mut sa = [0u64; 19];
+        sa[0] = on_sig as usize as u64;
+        sa[17] = 4; // SA_SIGINFO (musl: handler, 128-byte mask, flags)
+        if unsafe { sigaction(10, &sa, std::ptr::null_mut()) } != 0 || unsafe { raise(10) } != 0 || HITS.load(Ordering::Relaxed) != 1 { return (0, 1); }
+        let mut order = -1;
+        for round in 0..ROUNDS {
+            // Take all free memory page by page, then give every other page back.
+            let mut held: Vec<(*mut u8, usize)> = Vec::with_capacity(256);
+            'fill: loop {
+                let m = unsafe { mmap(std::ptr::null_mut(), REGION + PG, 3, 0x22, -1, 0) };
+                if m as isize == -1 { return (0, 2); }
+                unsafe { mprotect(m.add(REGION), PG, 0); }
+                held.push((m, 0));
+                for i in 0..REGION / PG {
+                    if i % 8 == 0 && free() <= floor { break 'fill; }
+                    unsafe { *m.add(i * PG) = 1; }
+                    held.last_mut().unwrap().1 = i + 1;
+                }
+            }
+            for &(m, n) in &held { for i in (1..n).step_by(2) { unsafe { madvise(m.add(i * PG), PG, 4); } } }
+            order = largest_free_order();
+            println!("sigfrag: round {round}, largest free order {order}, {} free pages", free());
+            if order == 0 { break; }
+        }
+        if order != 0 { return (0, 3); }
+        for _ in 0..2000 { if unsafe { raise(10) } != 0 { return (0, 4); } }
+        if largest_free_order() != 0 { return (HITS.load(Ordering::Relaxed), 5); }
+        (HITS.load(Ordering::Relaxed), 0)
+    });
+    let m = format!("signals={got} status={st:#x} code={code} (3: fragmentation not reached, 5: memory healed meanwhile) {secs:.1}s");
+    if st == 0 && code == 0 && got == 2001 { pass("sigfrag", m) } else { fail("sigfrag", m) }
+}
+
 /// Named injection sites of /proc/sys/vm/failnth (boot knob mm.failinj=1; suite "oomfail"): each fallback of a failed
 /// kernel allocation is taken on purpose and what follows must be right. Every case must fire.
 fn case_failsites() -> u32 {
@@ -1585,14 +1637,17 @@ fn case_failsites() -> u32 {
             let mut refused = 0;
             for n in 1..=12usize {
                 let sa = Sin { fam: 2, port: (21000 + n as u16).to_be(), addr: 0x0100007f, zero: [0; 8] };
+                // 0.0.0.0: an entry on every interface; whichever cannot be made, listen() must not claim success.
+                let any = Sin { fam: 2, port: sa.port, addr: 0, zero: [0; 8] };
                 let l = unsafe { socket(2, 1, 0) };
-                if unsafe { bind(l, &sa, 16) } != 0 { return Err(format!("bind errno {}", errno())); }
+                if unsafe { bind(l, &any, 16) } != 0 { return Err(format!("bind errno {}", errno())); }
                 let f1 = fired();
                 arm(n, "netlisten");
                 let r = unsafe { listen(l, 16) };
                 let e = errno();
                 off();
                 if r != 0 && e != ENOMEM { return Err(format!("n={n}: listen errno {e}")); }
+                if r == 0 && fired() != f1 { return Err(format!("n={n}: listen() succeeded without its entry on one interface")); }
                 for _ in 0..8 {
                     let c = unsafe { socket(2, 1, 0) };
                     let cr = unsafe { connect(c, &sa, 16) };
@@ -1933,6 +1988,7 @@ fn main() {
     // opt-in only (needs the mm.failinj=1 boot knob): runtests suite "oomfail"
     if want.as_deref() == Some("failinj") { f += case_failinj(); }
     if want.as_deref() == Some("failsites") { f += case_failsites(); }
+    if want.as_deref() == Some("sigfrag") { f += case_sigfrag(); }
     if want.as_deref() == Some("klog") { f += case_klog(); }
     // after the destructive cases on purpose: open() must survive the memory they fragment
     if on("trunc_big") { f += case_trunc_big(); }

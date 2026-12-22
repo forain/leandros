@@ -6,9 +6,13 @@ summaries of the open segments from the tail. A commit that lands on a stale tai
 with newer NAT/SIT blocks, or use stale summaries: a damaged volume. Each case has a 64 MiB volume of its own:
 `f2fstest tailinj` fills it in rounds, then the last checkpoint (umount, or syncfs and then a killed machine) runs with
 one failure injected through /proc/sys/vm/failnth:
-  f2fstail    the snapshot's tail buffer cannot be allocated: the emergency commit must write a full tail
+  f2fstail    a buffer of the snapshot cannot be allocated (1: the tail, 2: the journal index): the emergency commit must
+              write a full tail
+  f2fswb, blkbatch  the lists of the write batch cannot grow, in a checkpoint of over 1200 journaled blocks ("big"): it
+              must be written in parts
   f2fstailio  (boot with f2fs.cpfail=2, every commit is an emergency one) a write of a tail block fails: that commit must
-              not land; block 1 is a summary, block 7 the footer
+              not land when the retry fails too ("N+": the N-th and every later write; 1 is a summary, 7 the footer), and
+              must be whole when the retry works
 Then real Linux checks a copy: fsck.f2fs clean, and after a mount every file is there with the right content: the state
 after the last round if the operation said it succeeded, else that or the state before it. umount(2) does not report a
 failed last write (nor does it on Linux): there the kernel log must, and the volume may be at the state before. Site
@@ -34,25 +38,29 @@ import imgclone  # noqa: E402
 import linuxtool  # noqa: E402
 linuxtool.install_infra_hook()
 
-ROUNDS, FILES, BLOCKS = 5, 40, 3   # userland/f2fstest/src/tailinj.rs
+ROUNDS, FILES, BLOCKS, BIG = 5, 40, 3, 2400   # userland/f2fstest/src/tailinj.rs
 BOOTS = [
     ("mm.failinj=1", [("none", 0, "umount"), ("none", 0, "sync"), ("f2fstail", 1, "umount"), ("f2fstail", 1, "sync"),
-                      ("f2fstail", 2, "umount")]),
-    ("mm.failinj=1 f2fs.cpfail=2", [("none", 0, "umount"), ("f2fstailio", 1, "umount"), ("f2fstailio", 7, "umount"),
-                                    ("f2fstailio", 1, "sync"), ("f2fstailio", 7, "sync")]),
+                      ("f2fstail", 2, "umount"), ("f2fstail", 2, "bigsync"), ("f2fswb", "1+", "bigumount"), ("f2fswb", "8+", "bigsync"),
+                      ("blkbatch", "1+", "bigsync")]),
+    ("mm.failinj=1 f2fs.cpfail=2", [("none", 0, "umount"), ("f2fstailio", 7, "umount"), ("f2fstailio", 1, "sync"),
+                                    ("f2fstailio", "1+", "umount"), ("f2fstailio", "7+", "umount"),
+                                    ("f2fstailio", "1+", "sync"), ("f2fstailio", "7+", "sync")]),
 ]
-MAY_NOT_FIRE = {("f2fstail", 2)}   # a second allocation exists only in kernels that build the tail after the snapshot
 
 
-def state(rounds):
-    """{name: md5} after the first `rounds` rounds."""
+def state(rounds, big):
+    """{name: "mode md5"} after the first `rounds` rounds."""
     files = {}
+    if big:
+        empty = hashlib.md5(b"").hexdigest()
+        files = {f"e{i:04}": f"{600 if rounds == ROUNDS and i % 2 == 0 else 644} {empty}" for i in range(BIG)}
     for r in range(rounds):
         for i in range(0, FILES, 3) if r else ():
             del files[f"f{r - 1}_{i:02}"]
         for i in range(FILES):
             data = b"".join(bytes([(r * 31 + i * 7 + b * 3 + 1) & 0xff]) * 4096 for b in range(BLOCKS))
-            files[f"f{r}_{i:02}"] = hashlib.md5(data).hexdigest()
+            files[f"f{r}_{i:02}"] = "644 " + hashlib.md5(data).hexdigest()
     return files
 
 
@@ -64,7 +72,7 @@ def set_label(img, label):
             f.write(raw + bytes(1024 - len(raw)))
 
 
-def linux_check(img, op_ok):
+def linux_check(img, op_ok, big):
     """What Linux says about a copy of `img`: a list of problems."""
     copy = img + ".lx"
     subprocess.run(["cp", img, copy], check=True)
@@ -74,11 +82,11 @@ def linux_check(img, op_ok):
         if r.rc != 0:
             lines = [l.strip() for l in (r.stdout + r.stderr).splitlines() if re.search(r"ASSERT|Fail|FIX", l)]
             bad.append(f"fsck.f2fs rc {r.rc}: " + " | ".join(lines[:4])[:300])
-        m = linuxtool.mount_run(copy, "f2fs", 'cd /mnt/t && for f in $(find . -type f); do echo "SUM $f $(md5sum < $f)"; done', writable=True)
+        m = linuxtool.mount_run(copy, "f2fs", 'cd /mnt/t && for f in $(find . -type f); do echo "SUM $f $(stat -c %a $f) $(md5sum < $f)"; done', writable=True)
         if "LT_MOUNT_OK" not in m.stdout:
             return bad + ["Linux cannot mount it: " + m.kernel_log[-200:]]
-        got = {n: s for n, s in re.findall(r"^SUM \./(\S+) ([0-9a-f]{32})", m.stdout, re.M)}
-        new, old = state(ROUNDS), state(ROUNDS - 1)
+        got = {n: s for n, s in re.findall(r"^SUM \./(\S+) (\d+ [0-9a-f]{32})", m.stdout, re.M)}
+        new, old = state(ROUNDS, big), state(ROUNDS - 1, big)
         if got != new and (op_ok or got != old):
             miss = sorted(set(new) - set(got))
             wrong = sorted(n for n in got if got[n] != new.get(n))
@@ -118,7 +126,7 @@ def main():
         res = []
         logged = {}
         # The volumes left mounted last: a later umount's work must not hide what a syncfs case left on its disk.
-        for c, (site, n, op) in sorted(enumerate(cases), key=lambda e: e[1][2] == "sync"):
+        for c, (site, n, op) in sorted(enumerate(cases), key=lambda e: e[1][2].endswith("sync")):
             d = f"/mnt/t{c}"
             o = driver.serial_run(f"mkdir -p {d} && mount -t f2fs LABEL=tail{b}{c} {d} && /bin/f2fstest tailinj {d} {site} {n} {op}",
                                   timeout=300 * driver.wait_scale(arch), arch=arch)["output"]
@@ -136,14 +144,15 @@ def main():
             if not m:
                 bad = ["the guest part did not finish: " + o[-300:]]
             else:
-                lost = site == "f2fstailio" and op == "umount"
-                bad = linux_check(imgs[c], m.group(1) == "ok" and not lost)
+                io_fails = site == "f2fstailio" and str(n).endswith("+")
+                lost = io_fails and op == "umount"
+                bad = linux_check(imgs[c], m.group(1) == "ok" and not lost, op.startswith("big"))
                 if logged[c] != int(lost):
                     bad.append(f"{logged[c]} failed umount checkpoints in the kernel log, want {int(lost)}")
-                if n and m.group(2) == "0" and (site, n) not in MAY_NOT_FIRE:
+                if n and m.group(2) == "0":
                     bad.append("the failure was not injected")
-                if site != "f2fstailio" and m.group(1) != "ok":
-                    bad.append("the operation failed")
+                if m.group(1) != ("failed" if io_fails and not lost else "ok"):
+                    bad.append(f"the operation said {m.group(1)}")
             fails += bool(bad)
             names += [f"{site}/{n}/{op}"] if bad else []
             print(f"tail {site} n={n} {op}{' (emergency commits)' if b else ''}: {'FAIL ' + '; '.join(bad) if bad else 'PASS'}"
