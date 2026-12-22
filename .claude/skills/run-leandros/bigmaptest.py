@@ -32,6 +32,11 @@ def main():
             rc, out = drv(*step, timeout=900)
             if rc != 0:
                 print(f"FAIL: {step[0]}\n{out[-800:]}")
+                try:
+                    with open(driver.SERIAL_FULL_LOG, "rb") as f:
+                        print("serial: " + f.read()[-3000:].decode("utf-8", "replace"))
+                except OSError as e:
+                    print(f"no serial log: {e}")
                 return 1
         r = driver.serial_run("/bin/memtest bigmap", timeout=300 * scale, arch=arch)
         print(r["output"])
