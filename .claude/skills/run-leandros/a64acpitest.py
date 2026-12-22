@@ -38,7 +38,7 @@ def main(argv):
                      (os.path.join(REPO, f"f2fs-data0-{arch}.img"), root)):
         if subprocess.run([*imgclone.CPC, src, dst], capture_output=True).returncode != 0:
             imgclone.clone_file(src, dst)
-    r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, "acpi=force"], capture_output=True, text=True)
+    r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, "acpi=force"], capture_output=True, text=True, errors="replace")
     if r.returncode != 0:
         print(f"a64acpitest: could not set the command line: {r.stdout}{r.stderr}")
         return 1
@@ -64,11 +64,11 @@ def main(argv):
     log = ""
     try:
         subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
-        r = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, timeout=900)
+        r = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, errors="replace", timeout=900)
         if r.returncode != 0:
             print(f"a64acpitest: boot failed: {r.stdout[-400:]}{r.stderr[-400:]}")
         lg = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(90 * scale))],
-                            env=env, capture_output=True, text=True, timeout=900)
+                            env=env, capture_output=True, text=True, errors="replace", timeout=900)
         booted = r.returncode == 0 and lg.returncode == 0
         try:
             log = open(driver.SERIAL_FULL_LOG, errors="replace").read()

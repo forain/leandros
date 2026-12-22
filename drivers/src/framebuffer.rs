@@ -1476,7 +1476,7 @@ fn console_reclaim() {
 /// nothing at all. The panic text simply overwrites the compositor's last
 /// frame, which is the right outcome for a panic.
 pub fn console_force_reclaim() {
-    PANIC_FORCED.store(true, core::sync::atomic::Ordering::SeqCst);
+    NOWAIT.store(true, core::sync::atomic::Ordering::SeqCst);
     SCANOUT_OWNER.store(SCANOUT_UNOWNED, core::sync::atomic::Ordering::SeqCst);
     crate::gpu_kms::console_restore();
     // The panic text is console output, which is drawn only while VT 1 is on
@@ -1709,26 +1709,26 @@ fn fb_putc_locked(fb: &mut Framebuffer, c: u8) {
 
 /// Output a character to the global kernel framebuffer.
 ///
-/// `KERNEL_FB` for console paths once a panic has taken the scanout: the
-/// panicking context (or the one it interrupted) may hold the lock, so never
-/// block on it. Bounded retry, then `None` (serial and klog keep the text).
-fn fb_lock_panic() -> Option<spin::MutexGuard<'static, Framebuffer>> {
+/// `KERNEL_FB` for console paths in no-wait mode (`NOWAIT`): the panicking
+/// context, the one it interrupted or a stopped CPU may hold the lock, so
+/// never block on it. Bounded retry, then `None` (serial and klog keep the text).
+fn fb_lock_nowait() -> Option<spin::MutexGuard<'static, Framebuffer>> {
     // After one bounded failure the holder is presumed dead: one try per call.
-    let spins = if PANIC_FB_GAVE_UP.load(core::sync::atomic::Ordering::Relaxed) { 1 } else { 20_000 };
+    let spins = if NOWAIT_GAVE_UP.load(core::sync::atomic::Ordering::Relaxed) { 1 } else { 20_000 };
     for _ in 0..spins {
         if let Some(g) = KERNEL_FB.try_lock() { return Some(g); }
         core::hint::spin_loop();
     }
-    PANIC_FB_GAVE_UP.store(true, core::sync::atomic::Ordering::Relaxed);
+    NOWAIT_GAVE_UP.store(true, core::sync::atomic::Ordering::Relaxed);
     None
 }
-static PANIC_FB_GAVE_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static NOWAIT_GAVE_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// From IRQ context this never blocks: `KERNEL_FB` is held with IRQs on by
 /// task-context output, so a blocking take would spin forever. A failed
 /// `try_lock` parks the byte in `IRQ_RING`; the next holder draws it first.
 pub fn fb_putc(c: u8) {
-    if sched::irqctx::in_irq() && !PANIC_FORCED.load(core::sync::atomic::Ordering::Relaxed) {
+    if sched::irqctx::in_irq() && !NOWAIT.load(core::sync::atomic::Ordering::Relaxed) {
         match KERNEL_FB.try_lock() {
             Some(mut fb) => {
                 irq_ring_drain(&mut fb);
@@ -1740,8 +1740,8 @@ pub fn fb_putc(c: u8) {
         }
         return;
     }
-    let mut fb = if PANIC_FORCED.load(core::sync::atomic::Ordering::Relaxed) {
-        let Some(g) = fb_lock_panic() else { return };
+    let mut fb = if NOWAIT.load(core::sync::atomic::Ordering::Relaxed) {
+        let Some(g) = fb_lock_nowait() else { return };
         g
     } else { KERNEL_FB.lock() };
     irq_ring_drain(&mut fb);
@@ -1888,7 +1888,8 @@ impl Drop for FlushBatch {
     fn drop(&mut self) {
         // Drop-based so an early return or a panic mid-burst cannot strand the
         // counter above zero and silence the console permanently.
-        if FLUSH_DEFER.fetch_sub(1, core::sync::atomic::Ordering::SeqCst) == 1 {
+        if FLUSH_DEFER.fetch_sub(1, core::sync::atomic::Ordering::SeqCst)
+            <= FLUSH_DEFER_DEAD.load(core::sync::atomic::Ordering::Relaxed) + 1 {
             fb_flush();
         }
     }
@@ -1929,7 +1930,8 @@ fn rx_poll() {
 /// A no-op while a [`FlushBatch`] is live; that guard flushes on drop.
 #[no_mangle]
 pub fn fb_flush() {
-    if FLUSH_DEFER.load(core::sync::atomic::Ordering::SeqCst) != 0 { return; }
+    if FLUSH_DEFER.load(core::sync::atomic::Ordering::SeqCst)
+        > FLUSH_DEFER_DEAD.load(core::sync::atomic::Ordering::Relaxed) { return; }
     if HW_HOLD.load(core::sync::atomic::Ordering::SeqCst) {
         // The GPU driver owns the surface's memory path right now (see
         // `hw_hold`): keep drawing into the shadow, keep the dirty box, put
@@ -1941,18 +1943,18 @@ pub fn fb_flush() {
     // (`fb_putc` holds it with IRQs on) nor on VIRTIO_GPU / HOST_RENDERED
     // (`submit` holds them across `irq_window`). The dirty box stays in the
     // framebuffer and `FLUSH_PENDING` makes the next `fb_flush_deferred` kick
-    // (task context, every 40 ms) send it. A panic keeps the old forced path.
-    if sched::irqctx::in_irq() && !PANIC_FORCED.load(core::sync::atomic::Ordering::Relaxed) {
+    // (task context, every 40 ms) send it. In no-wait mode nothing blocks.
+    if sched::irqctx::in_irq() && !NOWAIT.load(core::sync::atomic::Ordering::Relaxed) {
         FLUSH_DEFERRED_IRQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
         return;
     }
     // Pull (and clear) the changed region under the KERNEL_FB lock, then release
     // it before taking the VIRTIO_GPU lock to preserve lock ordering.
-    let panicking = PANIC_FORCED.load(core::sync::atomic::Ordering::Relaxed);
+    let nowait = NOWAIT.load(core::sync::atomic::Ordering::Relaxed);
     let rect = {
-        let mut fb = if panicking {
-            let Some(g) = fb_lock_panic() else { return };
+        let mut fb = if nowait {
+            let Some(g) = fb_lock_nowait() else { return };
             g
         } else { KERNEL_FB.lock() };
         if fb.width == 0 || fb.height == 0 { return; }
@@ -1972,6 +1974,8 @@ pub fn fb_flush() {
     };
     if let Some((x, y, w, h)) = rect {
         publish_pixels();
+        // The surface has the text; the GPU driver could wait (see `NOWAIT`).
+        if nowait { return; }
         // Re-entry from inside a `VIRTIO_GPU` section on THIS CPU: a kernel
         // print made while the lock is held (the driver's own diagnostics, or
         // an IRQ/tick on top of a holder) stages its line and drains the
@@ -1982,22 +1986,6 @@ pub fn fb_flush() {
         // this CPU" means "held by this context or the one it interrupted":
         // put the rectangle back and let the next flush, or the periodic
         // `fb_flush_deferred` kick, send it.
-        if panicking {
-            // Never block on the device lock in a panic: the holder may be the
-            // context that died.
-            match crate::vgpu::try_lock_held() {
-                Some(mut g) => {
-                    if let Some(mut gpu) = g.dev() {
-                        gpu.flush(1, x as u32, y as u32, w as u32, h as u32);
-                    }
-                }
-                None => {
-                    // Keep the rectangle for the next panic flush.
-                    if let Some(mut fb) = fb_lock_panic() { fb.mark_dirty(x, y, w, h); }
-                }
-            }
-            return;
-        }
         if gpu_held_here() {
             KERNEL_FB.lock().mark_dirty(x, y, w, h);
             FLUSH_DEFERRED_REENTRY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2007,6 +1995,45 @@ pub fn fb_flush() {
         if let Some(mut gpu) = crate::vgpu::lock_held().dev() {
             gpu.flush(1, x as u32, y as u32, w as u32, h as u32);
         }
+    }
+}
+
+/// `stop.test_hold=fb`: take the console framebuffer for good, in a batch.
+pub fn test_hold() {
+    core::mem::forget(FlushBatch::new());
+    core::mem::forget(KERNEL_FB.lock());
+}
+
+/// Switch the console to no-wait mode for good (see `NOWAIT`). Call before the
+/// other CPUs are stopped.
+pub fn console_nowait() { NOWAIT.store(true, core::sync::atomic::Ordering::SeqCst); }
+
+/// Is the console in no-wait mode?
+pub fn nowait() -> bool { NOWAIT.load(core::sync::atomic::Ordering::Relaxed) }
+
+/// `FlushBatch`es open on CPUs that were stopped: nobody will close them.
+static FLUSH_DEFER_DEAD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The other CPUs are stopped: from now on only batches opened later defer a
+/// flush. One left open by a stopped CPU would keep the screen blank. A CPU that
+/// missed the stop may still close a batch counted here, so the count can fall
+/// below the mark: every comparison is an inequality.
+pub fn console_after_stop() {
+    use core::sync::atomic::Ordering::SeqCst;
+    FLUSH_DEFER_DEAD.store(FLUSH_DEFER.load(SeqCst), SeqCst);
+}
+
+/// Send the whole console surface to a virtio-gpu host after a panic (on every
+/// other display the text is already visible). Allocates, and so can wait for
+/// a stopped CPU: the panic path calls it when nothing is left to do.
+pub fn panic_present() {
+    let (w, h) = {
+        let Some(fb) = fb_lock_nowait() else { return };
+        (fb.width as u32, fb.height as u32)
+    };
+    if w == 0 || h == 0 { return; }
+    if let Some(mut g) = crate::vgpu::try_lock_held() {
+        if let Some(mut gpu) = g.dev() { gpu.flush(1, 0, 0, w, h); }
     }
 }
 
@@ -2025,8 +2052,12 @@ pub fn fb_cursor_tick() {
 
 /// Flushes taken out of IRQ context and left to the next task-context kick.
 pub static FLUSH_DEFERRED_IRQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// A panic took the scanout: IRQ-context flushes go through the blocking path again.
-static PANIC_FORCED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The console must not wait for any lock again: a panic took the scanout, or
+/// the other CPUs are being stopped (reboot, power-off, halt, kexec) and one
+/// of them may hold a lock for ever. Text still reaches the linear surface
+/// when `KERNEL_FB` is free, from any context; the GPU driver (its lock, and
+/// the heap behind it) is left out, see `panic_present`. Never cleared.
+static NOWAIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Flushes `fb_flush` put back because this CPU already held `VIRTIO_GPU`.
 pub static FLUSH_DEFERRED_REENTRY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

@@ -13,7 +13,7 @@ import runtests  # noqa: E402
 
 def run_list(*args):
     r = subprocess.run([sys.executable, os.path.join(HERE, "runtests.py"), "aarch64", "t", *args],
-                       capture_output=True, text=True, timeout=60)
+                       capture_output=True, text=True, errors="replace", timeout=60)
     return r.returncode, r.stdout.splitlines()
 
 

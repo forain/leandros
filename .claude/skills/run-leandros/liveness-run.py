@@ -184,7 +184,7 @@ def main():
         env["LEANDROS_AUDIO_WAV"] = wav_path
         if os.path.exists(wav_path): os.unlink(wav_path)
     subprocess.run([sys.executable, driver.__file__, "stop"], capture_output=True)
-    r = subprocess.run([sys.executable, driver.__file__, "start", arch, mode], env=env, capture_output=True, text=True)
+    r = subprocess.run([sys.executable, driver.__file__, "start", arch, mode], env=env, capture_output=True, text=True, errors="replace")
     if r.returncode != 0:
         log(f, f"START FAILED rc={r.returncode}\n{r.stdout}\n{r.stderr}")
         result["outcome"] = "boot-failed"; return finish(f, result, 1)

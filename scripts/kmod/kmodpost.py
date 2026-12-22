@@ -68,7 +68,7 @@ def slot(arch, name):
 
 
 def run(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, **kw)
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", cwd=ROOT, **kw)
 
 
 # Strong symbols a module's staticlib and a linked-in foreign archive (libnvrm.a) may both define: the libc-like
@@ -101,7 +101,7 @@ def nm_symbols(nm, archive):
 def check_lib(arch, crate, spec, archive, nm, extra=()):
     env = dict(os.environ, RUSTFLAGS="")
     r = subprocess.run(["cargo", "tree", "-p", crate, "-e", "normal", "--prefix", "none", "--target", spec,
-                        "-Zjson-target-spec"], capture_output=True, text=True, cwd=ROOT, env=env)
+                        "-Zjson-target-spec"], capture_output=True, text=True, errors="replace", cwd=ROOT, env=env)
     if r.returncode:
         die("deps", f"cargo tree failed: {r.stderr.strip().splitlines()[-1] if r.stderr else r.returncode}")
     names = {ln.split()[0] for ln in r.stdout.splitlines() if ln.strip()}

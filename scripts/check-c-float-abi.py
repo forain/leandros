@@ -47,7 +47,7 @@ def tool(name):
 def defined_float_syms(path):
     """{name: address} of defined float-ABI functions (aliases included)."""
     out = subprocess.run([tool("nm"), "--defined-only", path],
-                         capture_output=True, text=True).stdout
+                         capture_output=True, text=True, errors="replace").stdout
     syms = {}
     for line in out.splitlines():
         f = line.split()
@@ -60,7 +60,7 @@ def parse_functions(path):
     """{start address: instruction lines} for every disassembled function.
     Keyed by address: objdump prints only one name for aliased symbols."""
     out = subprocess.run([tool("objdump"), "-d", "--no-show-raw-insn", path],
-                         capture_output=True, text=True).stdout
+                         capture_output=True, text=True, errors="replace").stdout
     funcs, cur = {}, None
     for line in out.splitlines():
         m = re.match(r"^([0-9a-f]+) <[^>]+>:", line)

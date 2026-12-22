@@ -257,8 +257,28 @@ static PH_START: AtomicU64 = AtomicU64::new(0);
 fn phase(n: u8) {
     let now = sched::monotonic_ns();
     if n == PH_PREPARE { PH_START.store(now, Ordering::Relaxed); }
-    serial_print_str(&alloc::format!("[POWER] phase {} {} at +{} ms\n", n, PHASE_NAMES[n as usize],
+    say(format_args!("[POWER] phase {} {} at +{} ms\n", n, PHASE_NAMES[n as usize],
         now.saturating_sub(PH_START.load(Ordering::Relaxed)) / 1_000_000));
+}
+
+/// Print one line without the heap: what runs after `stop_other_cpus` must
+/// not allocate or free (a stopped CPU may hold the slab or buddy lock).
+/// Text past 256 bytes is cut.
+fn say(args: core::fmt::Arguments) {
+    struct Line { b: [u8; 256], n: usize }
+    impl core::fmt::Write for Line {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            // Whole characters only, so the buffer stays valid UTF-8.
+            let mut k = s.len().min(self.b.len() - self.n);
+            while !s.is_char_boundary(k) { k -= 1; }
+            self.b[self.n..self.n + k].copy_from_slice(&s.as_bytes()[..k]);
+            self.n += k;
+            Ok(())
+        }
+    }
+    let mut l = Line { b: [0; 256], n: 0 };
+    let _ = core::fmt::write(&mut l, args);
+    if let Ok(s) = core::str::from_utf8(&l.b[..l.n]) { serial_print_str(s); }
 }
 
 static PARKED: AtomicUsize = AtomicUsize::new(0);
@@ -276,6 +296,15 @@ fn stop_park_hook() {
     if unsafe { arch_aarch64::smp::arch_cpu_id() } == PANIC_CPU.load(Ordering::Acquire) { return; }
     stop_park()
 }
+/// `NMI_DIVERT` target. A panic and a reboot can stop each other's CPU at the
+/// same moment, and an NMI cannot be masked: the panicking CPU returns from it
+/// (the aarch64 one has the SGI masked), or both would park and nothing would
+/// be reported or reset.
+#[cfg(target_arch = "x86_64")]
+fn stop_park_nmi() {
+    if unsafe { arch_x86_64::smp::arch_cpu_id() } == PANIC_CPU.load(Ordering::Acquire) { return; }
+    stop_park()
+}
 #[cfg(target_arch = "x86_64")]
 fn stop_park() -> ! {
     unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
@@ -286,12 +315,21 @@ fn stop_park() -> ! {
 /// Stop every other CPU (no mask change in the caller). Bounded: gives up
 /// after 500 ms and names the CPUs that did not arrive. Call after all
 /// sync/flush work; never for kexec (it stops them itself).
+///
+/// The stop lands anywhere (an NMI even inside an IRQ-off section), so a
+/// stopped CPU may hold any lock, for ever. From here on this CPU must not
+/// wait for one: no heap (use `say`), no sleeping, no driver that locks. The
+/// console is switched over first (`console_nowait`): the UART and the klog
+/// ring have no lock, the screen is drawn only when its lock is free.
 fn stop_other_cpus() {
+    drivers::framebuffer::console_nowait();
     #[cfg(target_arch = "aarch64")]
     let (me, n) = (unsafe { arch_aarch64::smp::arch_cpu_id() }, arch_aarch64::smp::assigned());
     #[cfg(target_arch = "x86_64")]
     let (me, n) = (unsafe { arch_x86_64::smp::arch_cpu_id() }, arch_x86_64::cpus::assigned());
     if n <= 1 || n >= 64 { return; }
+    crate::stoptest::go();
+    crate::stoptest::report();
     #[cfg(target_arch = "aarch64")]
     {
         arch_aarch64::exception::IRQ_DIVERT.store(stop_park as fn() -> ! as usize, Ordering::Release);
@@ -302,9 +340,10 @@ fn stop_other_cpus() {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        arch_x86_64::idt::NMI_DIVERT.store(stop_park as fn() -> ! as usize, Ordering::Release);
+        arch_x86_64::idt::NMI_DIVERT.store(stop_park_nmi as fn() as usize, Ordering::Release);
         for i in 0..n { if i != me { unsafe { arch_x86_64::smp::arch_send_nmi(i); } } }
     }
+    crate::stoptest::stop_sent();
     let want = ((1usize << n) - 1) & !(1 << me);
     let t0 = sched::monotonic_ns();
     while PARKED.load(Ordering::Acquire) & want != want && sched::monotonic_ns().saturating_sub(t0) < 500_000_000 {
@@ -313,9 +352,14 @@ fn stop_other_cpus() {
     let got = PARKED.load(Ordering::Acquire) & want;
     #[cfg(target_arch = "x86_64")]
     arch_x86_64::idt::NMI_DIVERT.store(0, Ordering::Release);
-    serial_print_str(&alloc::format!("[POWER] other CPUs stopped: {} of {} in {} us{}\n",
-        got.count_ones(), want.count_ones(), sched::monotonic_ns().saturating_sub(t0) / 1000,
-        if got == want { alloc::string::String::new() } else { alloc::format!(" (missing mask {:#x})", want & !got) }));
+    crate::console_after_stop();
+    let us = sched::monotonic_ns().saturating_sub(t0) / 1000;
+    if got == want {
+        say(format_args!("[POWER] other CPUs stopped: {} of {} in {} us\n", got.count_ones(), want.count_ones(), us));
+    } else {
+        say(format_args!("[POWER] other CPUs stopped: {} of {} in {} us (missing mask {:#x})\n",
+            got.count_ones(), want.count_ones(), us, want & !got));
+    }
 }
 
 /// Panic-path variant of [`stop_other_cpus`]: no heap, no formatting, no
@@ -335,6 +379,7 @@ pub fn panic_stop_other_cpus() {
         core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
     }
     if n <= 1 || n >= 64 { return; }
+    crate::stoptest::panic_published();
     #[cfg(target_arch = "aarch64")]
     {
         arch_aarch64::exception::IRQ_DIVERT.store(stop_park as fn() -> ! as usize, Ordering::Release);
@@ -345,7 +390,7 @@ pub fn panic_stop_other_cpus() {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        arch_x86_64::idt::NMI_DIVERT.store(stop_park as fn() -> ! as usize, Ordering::Release);
+        arch_x86_64::idt::NMI_DIVERT.store(stop_park_nmi as fn() as usize, Ordering::Release);
         for i in 0..n { if i != me { unsafe { arch_x86_64::smp::arch_send_nmi(i); } } }
     }
     let want = ((1usize << n) - 1) & !(1 << me);
@@ -523,6 +568,7 @@ fn kernel_power_off() -> ! {
     let cfg = RebootCfg::from_cmdline();
     let bm = quiesce_phase1(&cfg, "power-off");
     serial_print_str("reboot: Power down\n");
+    crate::stoptest::arm();
     machine_prepare();
     quiesce_phase2(&cfg, &bm);
     device_shutdown_hooks();
@@ -621,6 +667,7 @@ fn kernel_restart() -> ! {
         ResetMethod::Kbd => arch_x86_64::power::Method::Kbd,
         ResetMethod::Triple => arch_x86_64::power::Method::Triple,
     })));
+    crate::stoptest::arm();
     machine_prepare();
     quiesce_phase2(&cfg, &bm);
     device_shutdown_hooks();
@@ -649,7 +696,7 @@ fn kernel_restart() -> ! {
         if drivers::rpi_misc::pm_ok() {
             let part = REBOOT_PARTITION.load(Ordering::Acquire);
             if drivers::rpi_pm::set_boot_partition(part) && part != 0 {
-                serial_print_str(&alloc::format!("reboot: boot partition {}\n", part));
+                say(format_args!("reboot: boot partition {}\n", part));
                 arch_aarch64::power::system_reset2_warm(part as u64);
             }
         }
@@ -690,6 +737,7 @@ fn kernel_kexec() -> isize {
     // decides which function keeps bus mastering (see quiesce_phase2).
     crate::kexec::devreset::plan(crate::kexec::handover_fb());
     serial_print_str("kexec_core: Starting new kernel\n");
+    crate::stoptest::arm();
     machine_prepare();
     let xhci = quiesce_phase2(&cfg, &bm);
     if cfg.quiesce { kexec_hooks(); }
@@ -709,6 +757,10 @@ fn kernel_kexec() -> isize {
         bad.extend(bus_bad);
     }
     serial_print_str(&kexec_quiesced_line(&ok, xhci, &bad));
+    crate::stoptest::go();
+    crate::stoptest::report();
+    // `exec_jump` logs on the UART alone; this covers a line from anything it calls.
+    drivers::framebuffer::console_nowait();
     crate::kexec::exec_jump()
 }
 
@@ -819,6 +871,7 @@ fn kernel_halt() -> ! {
         plog(&alloc::format!("audio: {}", audio));
     }
     serial_print_str("reboot: System halted\n");
+    crate::stoptest::arm();
     machine_prepare();
     phase(PH_STOPCPUS);
     stop_other_cpus();

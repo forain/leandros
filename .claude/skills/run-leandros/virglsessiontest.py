@@ -52,7 +52,7 @@ def run(argv, **kw):
 
 
 def drv(*a):
-    return subprocess.run([py, f"{HERE}/driver.py", *a], env=env, capture_output=True, text=True)
+    return subprocess.run([py, f"{HERE}/driver.py", *a], env=env, capture_output=True, text=True, errors="replace")
 
 
 if name == "audio":

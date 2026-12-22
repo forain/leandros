@@ -31,7 +31,7 @@ CHECKS = []
 
 
 def drv(*args, timeout=200, env=None):
-    p = subprocess.run(DRV + list(args), capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO)
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -81,7 +81,7 @@ def run(cmd, **kw):
     if cmd[0] in LINUX_TOOLS:
         imgs = [a for a in cmd[1:] if a.endswith((".img", ".loop")) and os.path.isfile(a)]
         return linuxtool.run(cmd, imgs, writable=cmd[0] in WRITERS, env=kw.get("env"), files=kw.get("files"))
-    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", **kw)
 
 
 LINUX_TOOLS = {"mkfs.xfs", "xfs_db", "xfs_repair", "xfs_logprint"}

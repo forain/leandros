@@ -36,7 +36,7 @@ DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 
 
 def drv(*args, timeout=200, env=None):
-    p = subprocess.run(DRV + list(args), capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO)
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -114,7 +114,7 @@ def main():
     if len(IMGS) < need:
         print(f"FAIL xfsrecov: only {len(IMGS)} images ({' '.join(IMGS)}), need {need} (recovimg.sh dropped some)"); return 1
     # parent pointers: host-side compare of our in-memory replay with the oracle's listing
-    host = subprocess.run(["rustc", "-vV"], capture_output=True, text=True).stdout
+    host = subprocess.run(["rustc", "-vV"], capture_output=True, text=True, errors="replace").stdout
     host = re.search(r"^host: (.*)$", host, re.M).group(1)
     xlog = os.path.join(REPO, "target", host, "release", "examples", "xlog")
     subprocess.run(["cargo", "build", "-p", "xfs-log", "--example", "xlog", "--release", "--target", host, "-q"], cwd=REPO, check=True)
@@ -123,7 +123,7 @@ def main():
         pp = f"{src}/oracle-{n}/pptrs.txt"
         if not os.path.exists(pp):
             print(f"FAIL xfsrecov pptrs {n}: oracle has no pptrs.txt"); ppbad = True; continue
-        r = subprocess.run([xlog, "pptrs", f"{src}/{n}.img", pp], capture_output=True, text=True)
+        r = subprocess.run([xlog, "pptrs", f"{src}/{n}.img", pp], capture_output=True, text=True, errors="replace")
         m = re.search(r"PPTRS paths (\d+) pointers (\d+) diff (\d+)", r.stdout)
         good = r.returncode == 0 and m is not None and m.group(3) == "0"
         print(f"{'PASS' if good else 'FAIL'} xfsrecov parent pointers {n}: {(m.group(0) if m else r.stdout.strip()[-200:])}")
@@ -144,8 +144,8 @@ def main():
         # server runs in the kernel, so each must be refused (EUCLEAN) without taking the guest down
         for k in CRAFT:
             subprocess.run(["cp", "--sparse=always", f"{src}/{IMGS[0]}.img", f"{tmp}/craft-{k}.img"], check=True)
-            r = subprocess.run([xlog, "craft", f"{tmp}/craft-{k}.img", k], capture_output=True, text=True)
-            r2 = subprocess.run([xlog, "refuses", f"{tmp}/craft-{k}.img"], capture_output=True, text=True)
+            r = subprocess.run([xlog, "craft", f"{tmp}/craft-{k}.img", k], capture_output=True, text=True, errors="replace")
+            r2 = subprocess.run([xlog, "refuses", f"{tmp}/craft-{k}.img"], capture_output=True, text=True, errors="replace")
             if r.returncode != 0 or r2.returncode != 0:
                 print(f"FAIL xfsrecov: host does not refuse crafted {k}: {r.stderr[-200:]} {r2.stdout}"); return 1
         man = os.path.join(tmp, "manifest.img")

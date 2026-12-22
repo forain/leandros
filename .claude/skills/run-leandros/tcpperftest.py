@@ -32,9 +32,9 @@ def main(argv):
     ok = False
     try:
         stop()
-        subprocess.run([sys.executable, DRV, "start", arch], capture_output=True, text=True, timeout=900)
+        subprocess.run([sys.executable, DRV, "start", arch], capture_output=True, text=True, errors="replace", timeout=900)
         lg = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(120 * scale))],
-                            capture_output=True, text=True, timeout=1200)
+                            capture_output=True, text=True, errors="replace", timeout=1200)
         B = "/bin/ec2bench"
         sh(f"({B} tcpsrv 5201 &) ; ({B} udprr-server 5202 &) ; ({B} tcprr-server 5203 &) ; sleep 1", 30)
         cmds = [f"{B} tcp 127.0.0.1 5201 {secs} 1 S", f"{B} tcp 127.0.0.1 5201 {secs} 1 R",

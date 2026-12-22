@@ -45,7 +45,7 @@ def main(argv):
 
     def sh(cmd, t=30):
         r = subprocess.run([sys.executable, DRV, "run", cmd, str(int(t * scale))],
-                           capture_output=True, text=True, timeout=t * scale + 60)
+                           capture_output=True, text=True, errors="replace", timeout=t * scale + 60)
         return r.stdout
 
     def linkmon():
@@ -57,9 +57,9 @@ def main(argv):
         return float(m.group(1)) if m else -1.0
 
     try:
-        st = subprocess.run([sys.executable, DRV, "start", arch], capture_output=True, text=True, timeout=900)
+        st = subprocess.run([sys.executable, DRV, "start", arch], capture_output=True, text=True, errors="replace", timeout=900)
         lg = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(120 * scale))],
-                            capture_output=True, text=True, timeout=1200)
+                            capture_output=True, text=True, errors="replace", timeout=1200)
         boot = f"start rc={st.returncode} {(st.stdout + st.stderr)[-300:]!r} login rc={lg.returncode} {(lg.stdout + lg.stderr)[-200:]!r}"
         t0 = time.time()
         nic = ""

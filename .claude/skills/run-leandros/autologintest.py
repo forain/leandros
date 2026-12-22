@@ -165,13 +165,13 @@ try:
     tgt = f"{OUT}/acct-target"
     r = subprocess.run(["cargo", "build", "--release", "--target", "x86_64-unknown-linux-gnu"],
                        cwd=f"{R}/ports/greetd/test/autologin-acct", env=dict(os.environ, CARGO_TARGET_DIR=tgt),
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, errors="replace")
     tool = f"{tgt}/x86_64-unknown-linux-gnu/release/autologin-acct"
     check("2 acct tool builds", r.returncode == 0 and os.path.exists(tool), r.stderr[-200:])
     for n in ETC:
         open(f"{d}/{n}", "wb").write(guest_file(f"/etc/{n}"))
     open(f"{d}/greetd.conf", "wb").write(guest_file("/etc/greetd/greetd.conf"))
-    r = subprocess.run([tool, d, NEW, CMD], capture_output=True, text=True)
+    r = subprocess.run([tool, d, NEW, CMD], capture_output=True, text=True, errors="replace")
     check("2 crate renames the account", r.returncode == 0 and r.stdout.strip() == f"{OLD} -> {NEW}", r.stdout + r.stderr)
     for n in ETC:
         push_file(open(f"{d}/{n}.new", "rb").read(), f"/etc/{n}")

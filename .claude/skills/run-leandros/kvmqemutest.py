@@ -252,7 +252,7 @@ MIGSH = MIGSH.replace("@KMSG_SH@", KMSG_SH)
 
 
 def drv(*args, timeout=300, env=None):
-    p = subprocess.run(DRV + list(args), capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO)
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -338,7 +338,7 @@ def selftest_kmsg():
         with tempfile.TemporaryDirectory() as d:
             open(d + "/s0.log", "w").write("\n".join(tick + lines) + "\n")
             sh = KMSG_SH + 'u=$(kmsg_up0 s0.log 5); echo "up0=$u"; kmsg_hits s0.log "$u"'
-            out = subprocess.run(["sh", "-c", sh], cwd=d, capture_output=True, text=True).stdout.splitlines()
+            out = subprocess.run(["sh", "-c", sh], cwd=d, capture_output=True, text=True, errors="replace").stdout.splitlines()
             n = len([l for l in out if not l.startswith("up0=")])
             ok = n == want and out and out[0] == "up0=56.72"
             bad += not ok

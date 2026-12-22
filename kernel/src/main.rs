@@ -27,6 +27,7 @@ mod thermal_acpi;
 #[cfg(all(target_arch = "x86_64", any(feature = "drv-intel-rapl", feature = "mod-intel-rapl")))]
 mod powercap_rapl;
 mod power;
+mod stoptest;
 mod pm;
 mod pm2;
 #[cfg(target_arch = "x86_64")]
@@ -980,6 +981,7 @@ pub fn console_drain_outbox() {
     loop {
         if budget == 0 || outbox_empty() { return; }
         let g = match CONSOLE_OUT_LOCK.try_lock() { Some(g) => g, None => return };
+        if kernel_lines_wait() { return; }
         let dropped = OUTBOX_DROPPED.swap(0, core::sync::atomic::Ordering::Relaxed);
         if dropped != 0 {
             let mut b = [0u8; 120];
@@ -1010,6 +1012,99 @@ pub fn console_drain_outbox() {
 
 fn outbox_len() -> usize {
     OUTBOX.lock().len
+}
+
+// ── Kernel lines wait for the end of a user line ────────────────────────────
+//
+// A kernel line lands between two user writes, never inside one, but a program
+// may print one line with several writes ("0", then "\n"; "login" of a shell
+// built-in, then the rest). A kernel line between them cut the user's line in
+// two, and a harness that looked for the whole line missed it. So queued kernel
+// lines wait while the last user write ended in mid-line, for at most
+// `USER_LINE_NS` after that write and `KLINE_WAIT_NS` in total: a prompt stays
+// open for ever. The next user write that ends its line, the next kernel line,
+// or the once-a-second kick of the iostat task then writes them out. The panic
+// path, `console_print_urgent` and the last step of a reboot
+// (`console_staging_disable_and_drain`) do not wait, and the klog ring always
+// has the line at once.
+const USER_LINE_NS: u64 = 500_000_000;
+const KLINE_WAIT_NS: u64 = 1_000_000_000;
+/// When a user write last left the UART in mid-line; 0 = it is at a line start.
+static USER_LINE_OPEN_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Where that write stopped inside an escape sequence: 0 none, 1 after ESC, 2 in a CSI.
+static USER_LINE_ESC: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// Since when kernel lines have been waiting; 0 = none are.
+static KLINE_SINCE_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Follow a user write (console lock held): only printed characters open a
+/// line, so a shell's escape sequences before a command's output do not.
+fn note_user_line(bytes: &[u8]) {
+    let mut open = USER_LINE_OPEN_NS.load(Ordering::Relaxed) != 0;
+    let mut esc = USER_LINE_ESC.load(Ordering::Relaxed);
+    let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| { open = false; esc = 0; i + 1 });
+    for &b in &bytes[start..] {
+        esc = match (esc, b) {
+            (_, 0x1b) => 1,
+            (1, b'[') => 2,
+            (1, _) => 0,
+            (2, 0x40..=0x7e) => 0,
+            (2, _) => 2,
+            (_, b'\r') => { open = false; 0 }
+            (_, 0..=0x1f) => 0,
+            _ => { open = true; 0 }
+        };
+    }
+    USER_LINE_ESC.store(esc, Ordering::Relaxed);
+    USER_LINE_OPEN_NS.store(if open { sched::monotonic_ns().max(1) } else { 0 }, Ordering::Relaxed);
+}
+
+/// The last user write ended in mid-line, and not long ago.
+fn user_line_open(now: u64) -> bool {
+    let t = USER_LINE_OPEN_NS.load(Ordering::Relaxed);
+    t != 0 && now.saturating_sub(t) < USER_LINE_NS
+}
+
+/// Whether the queued kernel lines have to wait (console lock held).
+fn kernel_lines_wait() -> bool {
+    let now = sched::monotonic_ns();
+    if user_line_open(now) && outbox_len() < OUTBOX_CAP / 2 {
+        let since = KLINE_SINCE_NS.load(Ordering::Relaxed);
+        if since == 0 { KLINE_SINCE_NS.store(now.max(1), Ordering::Relaxed); }
+        if since == 0 || now.saturating_sub(since) < KLINE_WAIT_NS { return true; }
+    }
+    KLINE_SINCE_NS.store(0, Ordering::Relaxed);
+    false
+}
+
+/// One whole line on the UART and in the klog ring, never on the screen: the
+/// self-tests' `[KTEST]` lines (`ktest::log`). They used to go out byte by byte
+/// with no lock and spliced with whatever another CPU was printing: `login: `
+/// or the test's own `PASS` was then on no line, and the harness waited for it
+/// until its limit. Waits for the console lock, bounded, because a test may
+/// print with interrupts off. It does not wait for the end of a user line: a
+/// `login: ` stays open, and many tests measure time. It does not drain the
+/// outbox: that can draw, and a test may hold the GPU's lock.
+pub fn console_test_line(bytes: &[u8]) {
+    klog::push_bytes(bytes);
+    let t0 = sched::monotonic_ns();
+    // Interrupts stay off while the lock is held: a user write spins for it with
+    // interrupts off, for ever if it had preempted the holder on this CPU.
+    let (guard, f) = loop {
+        let f = unsafe { arch_interrupt_save() };
+        if let Some(g) = CONSOLE_OUT_LOCK.try_lock() { break (Some(g), f); }
+        // A stopped CPU never gives the lock back: one try is enough then.
+        if drivers::framebuffer::nowait() || sched::monotonic_ns().saturating_sub(t0) >= KLINE_WAIT_NS { break (None, f); }
+        unsafe { arch_interrupt_restore(f) };
+        core::hint::spin_loop();
+    };
+    #[cfg(target_arch = "x86_64")]
+    use arch_x86_64::putc_patient as putc;
+    #[cfg(target_arch = "aarch64")]
+    use arch_aarch64::uart::putc_patient as putc;
+    if UART_LINE_OPEN.swap(false, Ordering::Relaxed) { unsafe { putc(b'\n') }; }
+    for &b in bytes { unsafe { putc(b) }; }
+    drop(guard);
+    unsafe { arch_interrupt_restore(f) };
 }
 
 /// A kernel diagnostic fragment (console + framebuffer): staged when staging
@@ -1077,18 +1172,34 @@ pub extern "C" fn kernel_set_console_enabled(enabled: bool) {
 /// trace's `/bin/brush`, which makes the host terminal open a print dialog.
 pub static CONSOLE_OUT_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
+/// The other CPUs are stopped, or being given up on (`power::stop_other_cpus`,
+/// panic): one of them may have been inside a console write and will never
+/// finish it, so drop the marks it left. `KERNEL_FB` itself still decides
+/// whether the screen can be drawn on.
+pub fn console_after_stop() {
+    FB_IN_WRITE.store(false, core::sync::atomic::Ordering::SeqCst);
+    drivers::framebuffer::console_after_stop();
+}
+
+/// `stop.test_hold=console` (`stoptest`): take the console's locks for good.
+pub fn console_test_hold() {
+    core::mem::forget(CONSOLE_OUT_LOCK.lock());
+    while FB_IN_WRITE.swap(true, Ordering::SeqCst) { core::hint::spin_loop(); }
+}
+
 /// Run `f` holding [`CONSOLE_OUT_LOCK`], but never block indefinitely.
 ///
 /// Kernel printing happens in interrupt context, where waiting on a lock a
 /// preempted thread holds would wedge the CPU. Past the spin budget we print
 /// anyway: a rare splice is a far better failure than a dead console.
 fn with_console_lock(f: impl FnOnce()) {
-    const SPIN_BUDGET: u32 = 100_000;
+    // A stopped CPU never gives the lock back: one try is enough then.
+    let budget: u32 = if drivers::framebuffer::nowait() { 1 } else { 100_000 };
     let mut spins: u32 = 0;
     let guard = loop {
         if let Some(g) = CONSOLE_OUT_LOCK.try_lock() { break Some(g); }
         spins += 1;
-        if spins >= SPIN_BUDGET { break None; }
+        if spins >= budget { break None; }
         core::hint::spin_loop();
     };
     f();
@@ -1172,6 +1283,7 @@ pub fn serial_write_raw(bytes: &[u8]) {
         #[cfg(target_arch = "aarch64")]
         unsafe { arch_aarch64::uart::putc_patient(b'\n'); }
     }
+    note_user_line(bytes);
     for (i, &b) in bytes.iter().enumerate() {
         serial_write_byte_patient_noklog(b);
         // The write runs with IRQs masked: keep the console RX FIFO moving
@@ -2379,6 +2491,7 @@ fn kfacil_init(hhdm_offset: u64) {
 /// check the report reaches serial with other CPUs running and IRQs live.
 extern "C" fn panic_test_thread(ms: usize) -> ! {
     sched::kthread::msleep(ms as u64);
+    stoptest::arm();
     panic!("panic.test: deliberate late panic");
 }
 
@@ -2450,8 +2563,11 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     drivers::framebuffer::console_force_reclaim();
     // Park the other CPUs so none can hold the slab or console lock the
     // report (or the heap) needs. Bounded, allocation-free.
+    stoptest::go();
     power::panic_stop_other_cpus();
+    console_after_stop();
     console_staging_disable_and_drain();
+    stoptest::report();
     serial_print_str("\n--- KERNEL PANIC ---\n");
     {
         // Format into a static buffer: no heap (the panic may be an OOM).
@@ -2500,6 +2616,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     }
     serial_print_str("\n--------------------\n");
     klog::flush_panic();
+    // Last on purpose: sending the text to a virtio-gpu host allocates, and a
+    // stopped CPU may hold the allocator. Serial and the log are complete here.
+    drivers::framebuffer::panic_present();
     fatal_end()
 }
 

@@ -109,7 +109,7 @@ def main():
     for (p, va), c in addrs.most_common(a.disasm):
         print(f'== {os.path.basename(p)}+{va:#x} ({c} samples)')
         r = subprocess.run(['objdump', '-d', '--no-show-raw-insn', f'--start-address={va-48:#x}',
-                            f'--stop-address={va+48:#x}', p], capture_output=True, text=True)
+                            f'--stop-address={va+48:#x}', p], capture_output=True, text=True, errors="replace")
         print('\n'.join(r.stdout.splitlines()[-30:]))
 
 if __name__ == '__main__': main()

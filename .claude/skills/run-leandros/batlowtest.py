@@ -86,7 +86,7 @@ def main():
                    check=True, stdout=subprocess.DEVNULL)
 
     def drv(*a, t=900):
-        return subprocess.run([sys.executable, DRV, *a], capture_output=True, text=True, timeout=t).returncode
+        return subprocess.run([sys.executable, DRV, *a], capture_output=True, text=True, errors="replace", timeout=t).returncode
 
     def login():
         return drv("login", "root", "root", str(int(120 * scale)), t=1200) == 0

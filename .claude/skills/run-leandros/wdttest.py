@@ -50,7 +50,7 @@ def main(argv):
 
     def login():
         lg = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(120 * scale))],
-                            env=env, capture_output=True, text=True, timeout=1200)
+                            env=env, capture_output=True, text=True, errors="replace", timeout=1200)
         return lg.returncode == 0
 
     def log_since(mark):
@@ -104,13 +104,13 @@ def main(argv):
         cenv = dict(os.environ)
         if os.environ.get("WDT_CARGO_TARGET_DIR"):
             cenv["CARGO_TARGET_DIR"] = os.environ["WDT_CARGO_TARGET_DIR"]
-        r = subprocess.run(cargo, cwd=os.path.join(REPO, "sched/wdtcore-tests"), capture_output=True, text=True, env=cenv)
+        r = subprocess.run(cargo, cwd=os.path.join(REPO, "sched/wdtcore-tests"), capture_output=True, text=True, errors="replace", env=cenv)
         verdict("hostlogic", r.returncode == 0, "" if r.returncode == 0 else (r.stdout[-1500:] + r.stderr[-800:]))
 
         if driver._qemu_pid() is not None:
             subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
         t0 = time.time()
-        r = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, timeout=900)
+        r = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, errors="replace", timeout=900)
         ok = r.returncode == 0 and login()
         verdict("boot1", ok, f"{time.time() - t0:.0f} s")
         if not ok:

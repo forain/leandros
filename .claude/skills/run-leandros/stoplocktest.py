@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""stoplocktest.py [aarch64|x86_64] [--only gpu,all,panic,cross] -- the machine goes down although a stopped CPU holds locks.
+
+Reboot, power-off, kexec and panic stop the other CPUs wherever they are (NMI / SGI). A CPU stopped inside the
+virtio-gpu lock used to hang the reboot for good: the next kernel line waited for that lock on its way to the
+screen (lane rebootlock). `stop.test_hold=<locks>` (kernel/src/stoptest.rs) makes another CPU take the named locks
+right before the stop. Own boots, each on a clone of the images:
+
+  gpu    hold=gpu:                  `reboot` reaches the next login, `poweroff` ends QEMU
+  all    hold=gpu,fb,console,heap:  the same after a kexec with the locks held
+  panic  hold=heap, then all four:  the panic report is complete on serial, location and backtrace included
+         no lock held:              the report is on the screen as well
+
+  cross  hold=panic (x86_64):       the reboot's stop NMI hits a CPU that is already panicking: it still reports
+
+Every step with a hold also requires the kernel's own `[STOPTEST] cpuNN holds <locks>` line: without it nothing was tested.
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
+sys.path.insert(0, HERE)
+import hostclean  # noqa: E402
+import imgclone  # noqa: E402
+
+CALLER = os.environ.get("LEANDROS_RUN_ID", "")
+RUN_ID = f"{CALLER}-stoplock" if CALLER else "stoplock"
+os.environ["LEANDROS_RUN_ID"] = RUN_ID  # before driver: it names its sockets and logs at import
+os.environ.pop("LEANDROS_NO_REBOOT", None)
+import driver  # noqa: E402
+
+DRV = [sys.executable, os.path.join(HERE, "driver.py")]
+PUSH = [sys.executable, os.path.join(REPO, "scripts/pi-serial-push.py"), "--port", "unix:" + driver.SERIAL_SOCK]
+ALL = "gpu,fb,console,heap"
+RES = []
+
+
+def verdict(name, ok, detail=""):
+    RES.append((name, bool(ok)))
+    print(f"[{'PASS' if ok else 'FAIL'}] {name} {detail}".rstrip(), flush=True)
+    return ok
+
+
+def drv(*args, timeout=900):
+    p = subprocess.run(DRV + list(args), env=os.environ, capture_output=True, text=True, errors="replace",
+                       timeout=timeout, cwd=REPO)
+    return p.returncode, p.stdout + p.stderr
+
+
+def log(mark=0):
+    try:
+        with open(driver.SERIAL_FULL_LOG, "rb") as f:
+            f.seek(mark)
+            return f.read().decode("latin-1")
+    except OSError:
+        return ""
+
+
+def size():
+    try:
+        return os.path.getsize(driver.SERIAL_FULL_LOG)
+    except OSError:
+        return 0
+
+
+def wait_for(cond, timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        v = cond()
+        if v:
+            return v
+        time.sleep(1)
+    return cond()
+
+
+def tail(text):
+    return "; last: " + " | ".join(l.strip() for l in text.splitlines() if l.strip())[-300:]
+
+
+def held(text, hold):
+    return re.search(r"\[STOPTEST\] cpu\d\d holds " + re.escape(hold) + r"\r?\n", text) is not None
+
+
+def stopped(text):
+    """The stop took, and the kernel still printed its next line."""
+    m = re.search(r"\[POWER\] other CPUs stopped: (\d+) of (\d+)", text)
+    return m and m.group(1) == m.group(2) and int(m.group(1)) >= 1 and "[POWER] phase 6" in text[m.end():]
+
+
+class Vm:
+    def __init__(self, arch, cmdline):
+        self.arch, self.tmp = arch, tempfile.mkdtemp(prefix="stoplock-")
+        hostclean.track(self.tmp)
+        img, root = os.path.join(self.tmp, "boot.img"), os.path.join(self.tmp, "root.img")
+        for src, dst in ((f"leandros-limine-{arch}.img", img), (f"f2fs-data0-{arch}.img", root)):
+            imgclone.clone_file(os.path.join(REPO, src), dst)
+        subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, cmdline], check=True, capture_output=True)
+        os.environ.update({"LEANDROS_DISK_IMAGE": img, "LEANDROS_ROOT_IMAGE": root})
+
+    def __enter__(self):
+        drv("stop", timeout=120)
+        self.rc, self.out = drv("start", self.arch)
+        return self
+
+    def __exit__(self, *_):
+        try:
+            drv("stop", timeout=120)
+        finally:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def login(scale):
+    return drv("login", "root", "root", str(int(120 * scale)), timeout=1200)[0] == 0
+
+
+def send(cmd, arch, scale):
+    try:
+        driver.serial_run(cmd, timeout=15 * scale, arch=arch)
+    except Exception:  # noqa: BLE001  (the shell dies with the system)
+        pass
+
+
+def reboot(name, arch, hold, scale):
+    m = size()
+    send("reboot", arch, scale)
+    ok = wait_for(lambda: "other CPUs stopped" in log(m) and "login:" in log(m).split("other CPUs stopped", 1)[1], 150 * scale)
+    t = log(m)
+    return verdict(f"{name} reboot", ok and held(t, hold) and stopped(t), "" if ok else tail(t)) and login(scale)
+
+
+def poweroff(name, arch, hold, scale):
+    m = size()
+    send("poweroff", arch, scale)
+    wait_for(lambda: driver._qemu_pid() is None, 60 * scale)
+    t = log(m)
+    gone = driver._qemu_pid() is None
+    return verdict(f"{name} poweroff", gone and held(t, hold) and stopped(t), "" if gone else tail(t))
+
+
+def kexec(name, arch, hold):
+    env = dict(os.environ, LEANDROS_PI_SERIAL="unix:" + driver.SERIAL_SOCK, LEANDROS_PI_LOGIN="root:root")
+
+    def push(*a):
+        r = subprocess.run(PUSH + list(a), capture_output=True, text=True, errors="replace", env=env)
+        return r.returncode, r.stdout + r.stderr
+    rc, out = push("--timeout", "120", "--cmd",
+                   f"/bin/kexec -l /boot/kexec --initrd=/boot/kexec-initrd --reuse-cmdline --append='kexec.gen=1 stop.test_hold={hold}'")
+    if rc != 0:
+        return verdict(f"{name} kexec", False, "load: " + out.strip()[-200:])
+    m = size()
+    rc, _ = push("--timeout", "240", "--kexec-exec", "kexec.gen=1")
+    t = log(m)
+    return verdict(f"{name} kexec", rc == 0 and held(t, hold), "" if rc == 0 else tail(t))
+
+
+def cycle(name, arch, hold, with_kexec):
+    with Vm(arch, f"stop.test_hold={hold}") as vm:
+        scale = driver.wait_scale(arch, "uefi")
+        if not verdict(f"{name} boot", vm.rc == 0 and login(scale), "" if vm.rc == 0 else vm.out[-200:]):
+            return
+        if with_kexec and not kexec(name, arch, hold):
+            return
+        if reboot(name, arch, hold, scale):
+            poweroff(name, arch, hold, scale)
+
+
+def on_screen(text, ppm, cw=8, ch=16):
+    """Is `text` a line of the console in the screenshot? Needs no font: 8x16 cells from column 0 match when two
+    of them are equal exactly where the characters are, and the cell after the text is blank."""
+    try:
+        with open(ppm, "rb") as f:
+            m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", d := f.read())
+    except OSError:
+        return False
+    if not m:
+        return False
+    w, h, px = int(m.group(1)), int(m.group(2)), d[m.end():]
+    want = text + " "
+    for y in range(0, h - ch + 1, ch):
+        cells = [b"".join(px[((y + r) * w + c * cw) * 3:((y + r) * w + (c + 1) * cw) * 3] for r in range(ch))
+                 for c in range(len(want))]
+        blank = cells[-1] == cells[-1][:3] * (cw * ch)
+        if blank and all((cells[i] == cells[j]) == (want[i] == want[j]) for i in range(len(want)) for j in range(i)):
+            return True
+    return False
+
+
+def screen_check(name):
+    d = tempfile.mkdtemp(prefix="stoplock-")
+    hostclean.track(d)
+    ppm = os.path.join(d, "screen.ppm")
+
+    def shot():
+        drv("screenshot", ppm, timeout=120)
+        return on_screen("--- KERNEL PANIC ---", ppm)
+    verdict(f"{name} on screen", wait_for(shot, 20))
+
+
+def report_end(text):
+    return re.compile(re.escape(text) + r".*?Location: .*?bt:( [0-9a-f]{16})+\r?\n-{20}", re.S)
+
+
+def cross(name, arch):
+    with Vm(arch, "stop.test_hold=panic") as vm:
+        scale = driver.wait_scale(arch, "uefi")
+        if not verdict(f"{name} boot", vm.rc == 0 and login(scale), "" if vm.rc == 0 else vm.out[-200:]):
+            return
+        m = size()
+        send("reboot", arch, scale)
+        end = report_end("stop.test_hold=panic: deliberate panic during the stop")
+        ok = wait_for(lambda: end.search(log(m)), 60 * scale)
+        t = log(m)
+        verdict(f"{name} report complete", ok and held(t, "panic"), "" if ok else tail(t))
+
+
+def panic(name, arch, hold):
+    text = "panic.test: deliberate late panic"
+    with Vm(arch, "panic.test=60000" + (f" stop.test_hold={hold}" if hold else "")):
+        scale = driver.wait_scale(arch, "uefi")
+        end = report_end(text)
+        ok = wait_for(lambda: end.search(log()), 240 * scale)
+        t = log()
+        verdict(f"{name} report complete", ok and (not hold or held(t, hold)), "" if ok else tail(t))
+        if ok and not hold:
+            screen_check(name)
+
+
+def main(argv):
+    arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), ["gpu", "all", "panic", "cross"]
+    it = iter(argv)
+    for a in it:
+        if a in ("aarch64", "x86_64"):
+            arch = a
+        elif a == "--only":
+            only = next(it).split(",")
+    if "gpu" in only:
+        cycle("gpu", arch, "gpu", False)
+    if "all" in only:
+        cycle("all", arch, ALL, True)
+    if "panic" in only:
+        panic("panic heap", arch, "heap")
+        panic("panic all", arch, ALL)
+        panic("panic free", arch, "")
+    if "cross" in only and arch == "x86_64":  # aarch64: the panicking CPU has the stop SGI masked
+        cross("cross", arch)
+    ok = bool(RES) and all(v for _, v in RES)
+    print(f"stoplocktest {arch}: {'PASS' if ok else 'FAIL ' + ', '.join(n for n, v in RES if not v)}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(hostclean.run(main, sys.argv[1:]))

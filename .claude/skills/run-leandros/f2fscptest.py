@@ -88,7 +88,7 @@ def recrc(buf):
 
 def fsck_out(img):
     r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), img],
-                       capture_output=True, text=True, timeout=600)
+                       capture_output=True, text=True, errors="replace", timeout=600)
     return r.returncode, r.stdout
 
 

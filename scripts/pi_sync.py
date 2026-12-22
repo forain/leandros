@@ -107,7 +107,7 @@ def build_manifest(out_dir, board, log, allow_missing=False, arch="aarch64"):
         # same per-worktree ship tree as build-all.sh, else a lane slot reads the shared (stale) one
         main_ship = os.path.join(home, "code/leandros-artifacts/m5-session-ship")
         gc = subprocess.run(["git", "-C", REPO, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                            capture_output=True, text=True).stdout.strip()
+                            capture_output=True, text=True, errors="replace").stdout.strip()
         if gc and os.path.realpath(REPO) != os.path.realpath(os.path.dirname(gc)) and os.path.isdir(main_ship):
             wt = f"{main_ship}-{os.path.basename(REPO)}"
             if os.path.isdir(wt):
@@ -512,7 +512,7 @@ def apply(t, R, acts):
 
 
 def _last_commit(paths):
-    r = subprocess.run(["git", "-C", REPO, "log", "-1", "--format=%ct", "--"] + paths, capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", REPO, "log", "-1", "--format=%ct", "--"] + paths, capture_output=True, text=True, errors="replace")
     try:
         return int(r.stdout.strip())
     except ValueError:

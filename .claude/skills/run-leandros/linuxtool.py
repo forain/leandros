@@ -584,7 +584,7 @@ def _announce_native(tool):
     if ("native", tool) not in Session._announced:
         Session._announced.add(("native", tool))
         try:
-            p = subprocess.run([tool, "-V"], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+            p = subprocess.run([tool, "-V"], capture_output=True, text=True, errors="replace", timeout=20, stdin=subprocess.DEVNULL)
             v = ((p.stdout or p.stderr).strip().splitlines() or [""])[0]
         except Exception as e:
             v = f"(version unknown: {e})"

@@ -24,7 +24,7 @@ BASE_DISKS = 3  # vda, vdb, vdc in the default config
 
 
 def drv(*args, timeout=200, env=None):
-    p = subprocess.run(DRV + list(args), capture_output=True, text=True,
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace",
                        timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
@@ -157,7 +157,7 @@ def main():
               f"{g3('CWDB_RC')} {g3('FDU2_RC')} {g3('FDU3_RC')} {out3.strip()[-200:] if 'DONE3' not in out3 else ''}")
         drv("stop", timeout=60)
         fr = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), os.path.join(tmp, "d0.img"), "--strict-links"],
-                            capture_output=True, text=True, timeout=300, cwd=REPO)
+                            capture_output=True, text=True, errors="replace", timeout=300, cwd=REPO)
         check("double_mount_fsck_clean", fr.returncode == 0, (fr.stdout + fr.stderr).strip()[-200:])
         if fails: print(out.strip()[-900:])
     finally:

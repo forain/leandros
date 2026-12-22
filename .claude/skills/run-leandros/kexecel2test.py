@@ -45,7 +45,7 @@ def check(name, ok, detail=""):
 
 
 def guest(cmd, timeout=120):
-    r = subprocess.run(PUSH + ["--timeout", str(timeout), "--cmd", cmd], capture_output=True, text=True, env=ENV)
+    r = subprocess.run(PUSH + ["--timeout", str(timeout), "--cmd", cmd], capture_output=True, text=True, errors="replace", env=ENV)
     return r.returncode, r.stdout + r.stderr
 
 
@@ -60,7 +60,7 @@ def log_from(m):
 
 
 def drv(*args, env=None, timeout=600):
-    p = subprocess.run(DRV + list(args), capture_output=True, text=True, timeout=timeout, env=env or os.environ, cwd=REPO)
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace", timeout=timeout, env=env or os.environ, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -108,7 +108,7 @@ class Chain:
         if rc != 0:
             return False
         m = mark()
-        rc = subprocess.run(PUSH + ["--timeout", "300", "--kexec-exec", marker], capture_output=True, text=True, env=ENV).returncode
+        rc = subprocess.run(PUSH + ["--timeout", "300", "--kexec-exec", marker], capture_output=True, text=True, errors="replace", env=ENV).returncode
         lg = log_from(m)
         check(f"{tag}: kexec -e reaches the new kernel", rc == 0, lg[-200:].replace("\n", " | "))
         if rc != 0:

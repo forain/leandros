@@ -28,7 +28,7 @@ LINK = "/dev/disk/by-id/nvme-QEMU_NVMe_Ctrl_" + SERIAL
 
 
 def drv(*args, timeout=200, env=None):
-    p = subprocess.run(DRV + list(args), capture_output=True, text=True,
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace",
                        timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
