@@ -11706,9 +11706,26 @@ const MS_NOSUID_BIT: usize = 2;
 /// type wants one (or `source` names `/dev/...`), build the superblock through the type's `get_tree`
 /// (under the module gate) and serve it through the generic Serve mount.
 pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
-    fn any_dev(_: usize) -> bool { true }
     let ty = match crate::fstype::get(c.fstype) { Some(t) => t, None => return -19 };
     let Some(fst) = ty.def().module.clone() else { return -22 };
+    mount_fstype(c, &ty, &*fst)
+}
+
+/// `vfat` / `exfat` built into the kernel (CONFIG_FAT_FS=y): the same `FsType` the loadable module registers, mounted by
+/// the module path (device resolved from the source, read-only only, device fenced).
+#[cfg(feature = "drv-fat-fs")]
+pub(crate) fn mount_vfat(c: &MountCall<'_>) -> isize {
+    let ty = match crate::fstype::get("vfat") { Some(t) => t, None => return -19 };
+    mount_fstype(c, &ty, &fat_server::FatType::VFAT)
+}
+#[cfg(feature = "drv-fat-fs")]
+pub(crate) fn mount_exfat(c: &MountCall<'_>) -> isize {
+    let ty = match crate::fstype::get("exfat") { Some(t) => t, None => return -19 };
+    mount_fstype(c, &ty, &fat_server::FatType::EXFAT)
+}
+
+fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore::FsType) -> isize {
+    fn any_dev(_: usize) -> bool { true }
     let fl = fst.flags();
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
     let (dev, read_only, mount_point) = if fl.has(fscore::FsTypeFlags::REQUIRES_DEV) || c.source.starts_with("/dev/") {
@@ -11729,7 +11746,7 @@ pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
             None => ctx.params.push((alloc::string::String::from(opt), None)),
         }
     }
-    match crate::fstype::serve_mount(&ty, dev, mount_point, read_only, ro_only,
+    match crate::fstype::serve_mount(ty, dev, mount_point, read_only, ro_only,
                                      |_port| fst.get_tree(&ctx).map_err(|e| -e.0)) {
         Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); vfs::set_mount_noexec(mount_point, c.flags & 8 != 0); 0 }
         Err(e) => e as isize,

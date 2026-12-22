@@ -190,6 +190,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "fat-core"
+version = "0.1.0"
+
+[[package]]
+name = "fat-server"
+version = "0.1.0"
+dependencies = [
+ "drivers",
+ "fat-core",
+ "fscore",
+ "kmod-fs",
+ "kmod-rt",
+ "mm",
+ "spin",
+]
+
+[[package]]
 name = "fscore"
 version = "0.1.0"
 dependencies = [
@@ -267,6 +284,7 @@ dependencies = [
  "elf",
  "evdev-server",
  "f2fs-server",
+ "fat-server",
  "fscore",
  "fuse-server",
  "ipc",
@@ -412,6 +430,18 @@ dependencies = [
  "kmod-kapi",
  "kmod-rt",
  "leandros-lib",
+ "spin",
+]
+
+[[package]]
+name = "kmod-fat"
+version = "0.1.0"
+dependencies = [
+ "fat-server",
+ "fscore",
+ "kmod-fs",
+ "kmod-kapi",
+ "kmod-rt",
  "spin",
 ]
 

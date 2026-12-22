@@ -49,6 +49,18 @@ config XFS_FS
 	  MODULES=y): mount -t xfs autoloads it; the xfs.* kernel command line knobs do not apply to the
 	  module (norecovery is a mount option), and rmmod is EBUSY while a volume is mounted.
 
+config FAT_FS
+	tristate "FAT12/16/32 (vfat) and exFAT read-only file systems (fat-server)"
+	default y
+	help
+	  Mount FAT sticks, cards and images (mount -t vfat, mount -t exfat, or mount without a type through
+	  blkid). Read-only by construction: a read-write mount is refused with EROFS (mount(8) falls back to
+	  read-only), the server has no write path, the device is fenced against every other writer while it
+	  is mounted, and not even the dirty flag is written. Linux mount options: uid, gid, umask, fmask,
+	  dmask, utf8, iocharset=utf8, codepage=437, shortname, showexec, tz=UTC, time_offset, quiet, errors.
+	  Both types live in one module: =m builds fat.ko (needs MODULES=y), mount -t vfat|exfat autoloads
+	  it, and rmmod is EBUSY while a volume is mounted.
+
 config FUSE_FS
 	tristate "FUSE (filesystem in userspace): /dev/fuse and mount -t fuse"
 	default y
