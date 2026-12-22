@@ -37,7 +37,7 @@
 //! SHARED MAPPINGS. A MAP_SHARED file mapping maps the cached frame itself,
 //! read-only until its first write; the write fault marks the page DIRTY
 //! (`mark_dirty`) and makes it writable. Dirty pages are never evicted and
-//! are written back through the filesystem (`take_dirty` / `writeback_done`)
+//! are written back through the filesystem (`take_dirty_from` / `writeback_done`)
 //! by msync, fsync/sync, and the background task once no mapping holds them.
 //! Write-back write-protects the page in every mapping first (a walk of every
 //! address space, `sched::wrprotect_cache_all`: there is no reverse map), so
@@ -116,12 +116,24 @@ struct FileEnt {
     /// due).
     atime_ok: u64,
     ndirty: u32,
+    /// [`WB_EPOCH`] when `ndirty` last went from 0 to 1: a write-back pass that began later (a higher
+    /// epoch) has to look at the file, an earlier one does not.
+    dirty_epoch: u32,
 }
 
 impl FileEnt {
     const fn new() -> Self {
         FileEnt { pages: BTreeMap::new(), size: 0, size_known: false, orphan: false, users: 0,
-                  ra_next: u64::MAX, ra_win: 0, rd_next: u64::MAX, rd_win: 0, atime_ok: 0, ndirty: 0 }
+                  ra_next: u64::MAX, ra_win: 0, rd_next: u64::MAX, rd_win: 0, atime_ok: 0, ndirty: 0, dirty_epoch: 0 }
+    }
+}
+
+impl FileEnt {
+    /// One more dirty page (cache lock held).
+    fn note_dirty(&mut self) {
+        if self.ndirty == 0 { self.dirty_epoch = WB_EPOCH.load(Ordering::SeqCst); }
+        self.ndirty += 1;
+        DIRTY.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -738,8 +750,7 @@ pub fn mark_dirty(key: u64, pgoff: u64, phys: usize) -> bool {
     p.seq = p.seq.wrapping_add(1);
     if p.flags & F_DIRTY == 0 {
         p.flags |= F_DIRTY;
-        fe.ndirty += 1;
-        DIRTY.fetch_add(1, Ordering::Relaxed);
+        fe.note_dirty();
     }
     true
 }
@@ -758,8 +769,7 @@ pub fn write_copy(key: u64, pgoff: u64, poff: usize, src: &[u8]) -> bool {
     p.flags |= F_REF;
     if p.flags & F_DIRTY == 0 {
         p.flags |= F_DIRTY;
-        fe.ndirty += 1;
-        DIRTY.fetch_add(1, Ordering::Relaxed);
+        fe.note_dirty();
     }
     true
 }
@@ -773,8 +783,7 @@ pub fn dirty_at(key: u64, pgoff: u64) -> bool {
     p.seq = p.seq.wrapping_add(1);
     if p.flags & F_DIRTY == 0 {
         p.flags |= F_DIRTY;
-        fe.ndirty += 1;
-        DIRTY.fetch_add(1, Ordering::Relaxed);
+        fe.note_dirty();
     }
     true
 }
@@ -792,6 +801,50 @@ pub struct DirtyPage {
     /// A mapping held the frame when taken: its PTEs must be write-protected
     /// (`sched::wrprotect_cache_all`) before the data is copied.
     pub mapped: bool,
+}
+
+/// Counts write-back passes ([`wb_epoch_next`]).
+static WB_EPOCH: AtomicU32 = AtomicU32::new(0);
+
+/// A write-back pass begins: its number. Files that become dirty from now on are not older than it, so
+/// [`take_dirty_from`] leaves them out.
+pub fn wb_epoch_next() -> u32 { WB_EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1) }
+
+/// Where a write-back pass continues: see [`take_dirty_from`].
+#[derive(Clone, Copy)]
+pub struct DirtyScan {
+    /// The next page to look at, and the page of that same file at which the pass stops in it.
+    pub key: u64, pub pgoff: u64, pub end: u64,
+    /// The last file of the pass.
+    pub hi: u64,
+    /// Also pages a mapping still holds.
+    pub mapped: bool,
+    /// The pass's [`wb_epoch_next`].
+    pub epoch: u32,
+}
+
+/// [`take_dirty_with`] for a pass that must end while others keep dirtying pages: in (key, page) order from the
+/// scan's position on, only files that were dirty before the pass began. A caller that continues behind the last
+/// page it got sees every page that was dirty at the start, and none twice.
+pub fn take_dirty_from(s: &DirtyScan, max: usize, out: &mut dyn FnMut(DirtyPage)) -> usize {
+    if DIRTY.load(Ordering::Relaxed) == 0 || max == 0 || s.key > s.hi { return 0; }
+    let mut n = 0usize;
+    let c = cache_lock();
+    for (&key, fe) in c.files.range(s.key..=s.hi) {
+        if fe.ndirty == 0 || fe.dirty_epoch.wrapping_sub(s.epoch) as i32 >= 0 { continue; }
+        let (from, to) = if key == s.key { (s.pgoff, s.end) } else { (0, u64::MAX) };
+        if from >= to { continue; }
+        for (&pg, p) in fe.pages.range(from..to) {
+            if p.state != ST_UPTODATE || p.phys == 0 || p.flags & F_DIRTY == 0 { continue; }
+            let held = crate::pageref::get(p.phys) > 1;
+            if !s.mapped && held { continue; }
+            crate::pageref::inc(p.phys);
+            out(DirtyPage { key, pgoff: pg, phys: p.phys, seq: p.seq, mapped: held });
+            n += 1;
+            if n >= max { return n; }
+        }
+    }
+    n
 }
 
 /// Pin up to `max` dirty pages of the files with keys in `lo..=hi` for write-back and hand each to `out`

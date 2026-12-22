@@ -598,3 +598,83 @@ fn old_sample_never_equals_a_later_mappings_sequence() {
     m3.err.set(EIO);
     assert_eq!(m3.err.check(&mut fd_old), Err(EIO));
 }
+
+/// A filesystem under a writer that never stops: every `writepages` call is followed by a store to each of the first `hot`
+/// pages of `INO`, and with `spawn` by a new dirty file that sorts after every other one.
+struct BusyFs<'a> { e: &'a Env, hot: u64, spawn: bool, spawned: AtomicUsize }
+impl BusyFs<'_> {
+    fn dirty(&self, key: u64, pg: u64) {
+        let mut one = [0usize; 1];
+        assert_eq!(self.e.st.pin_run(key, pg, &mut one), Run::Hit(1));
+        assert!(self.e.st.mark_dirty(key, pg, one[0]));
+        self.e.st.unpin(&one);
+    }
+}
+impl AddressSpaceOps for BusyFs<'_> {
+    fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { self.e.fs.read_run(ino, off, buf) }
+    fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
+        self.e.fs.writepages(ino, pages)?;
+        let fm = self.e.fm(WritePolicy::Back);
+        for pg in 0..self.hot { self.dirty(fm.key(INO).unwrap(), pg); }
+        if self.spawn {
+            let n = self.spawned.fetch_add(1, Relaxed);
+            assert!(n < 1000, "the write-back follows files created while it runs");
+            wr_ino(&fm, Ino(100 + n as u64), &[1u8; 10]);
+        }
+        Ok(())
+    }
+}
+fn wr_ino(fm: &Fm, ino: Ino, d: &[u8]) { assert_eq!(write(fm, ino, &Cx::root(), 0, 0, d.as_ptr(), d.len()), d.len() as isize); }
+
+/// sync writes every page that is dirty when it starts, whatever a writer dirties again meanwhile: 200 pages that never
+/// stay clean must not keep it from the later pages of the same file, nor from a later file.
+#[test]
+fn sync_reaches_cold_pages_behind_hot_ones() {
+    for nomem in [false, true] {
+        let e = env(4096);
+        let fm = e.fm(WritePolicy::Back);
+        let (d, cold) = (pattern(300 * P), pattern(150 * P + 9));
+        assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+        wr_ino(&fm, Ino(9), &cold);
+        let busy = BusyFs { e: &e, hot: 200, spawn: false, spawned: AtomicUsize::new(0) };
+        let bfm = Fm { aops: &busy, ..e.fm(WritePolicy::Back) };
+        if nomem { WB_NOMEM.store(true, Relaxed); }
+        let r = writeback_all(&bfm, 0, u64::MAX);
+        if nomem { WB_NOMEM.store(false, Relaxed); }
+        assert!(r, "nothing was deferred");
+        assert!(e.fs.data(Ino(9)) == cold, "the later file (nomem {nomem})");
+        assert!(e.fs.data(INO) == d, "the later pages of the busy file (nomem {nomem})");
+        assert_eq!(e.st.dirty_of(fm.key(Ino(9)).unwrap()), 0);
+        assert_eq!(e.st.dirty_of(key(&fm)), 200, "only what was dirtied again");
+        assert_eq!(e.st.frames_in_use(), e.st.cached_of(key(&fm)) + e.st.cached_of(fm.key(Ino(9)).unwrap()), "no pin leaked");
+    }
+}
+
+/// fsync of a file that a writer keeps dirtying ends, with success: what was dirty at the call is written.
+#[test]
+fn fsync_of_a_busy_file_ends() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let d = pattern(300 * P);
+    assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+    let busy = BusyFs { e: &e, hot: 200, spawn: false, spawned: AtomicUsize::new(0) };
+    let bfm = Fm { aops: &busy, ..e.fm(WritePolicy::Back) };
+    let mut since = fm.maps.get(INO).err.sample();
+    assert_eq!(fsync(&bfm, INO, None, &mut since, false), Ok(()));
+    assert_eq!(e.fs.data(INO), d);
+    assert!(e.fs.wp_pages.load(Relaxed) <= 300, "every page once: {}", e.fs.wp_pages.load(Relaxed));
+}
+
+/// Files that appear while a sync runs are the next sync's, or it would never end.
+#[test]
+fn sync_does_not_follow_new_files() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    for i in 0..50u64 { wr_ino(&fm, Ino(10 + i), &pattern(P)); }
+    let busy = BusyFs { e: &e, hot: 0, spawn: true, spawned: AtomicUsize::new(0) };
+    let bfm = Fm { aops: &busy, ..e.fm(WritePolicy::Back) };
+    assert!(writeback_all(&bfm, 0, u64::MAX));
+    for i in 0..50u64 { assert!(e.fs.data(Ino(10 + i)) == pattern(P), "file {i}"); }
+    let n = busy.spawned.load(Relaxed) as u64;
+    assert_eq!(e.st.dirty_pages() as u64, n, "the new files wait");
+}

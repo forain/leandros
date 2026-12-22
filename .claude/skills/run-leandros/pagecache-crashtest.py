@@ -73,7 +73,7 @@ boot()
 run("rm -f /root/pc_w /root/pc_m* /root/pc_h* /root/pc_r1 /root/pc_nosync /root/pc_dur.bin; sync; echo SETUP_OK")
 # msync(MS_SYNC) and fsync of written data (pcachetest's own cases).
 r = run("/bin/pcachetest quick", 600)
-for case in ("fsync_durable", "fork_writeback", "fork_truncate", "mprotect_wb"):
+for case in ("fsync_durable", "fork_writeback", "fork_truncate", "mprotect_wb", "sync_hot_pages"):
     expect(r, f"{case}: PASS", f"pcachetest quick {case}")
 # Plain write (write-through to f2fs) + per-file fsync.
 run("echo W1 > /root/pc_w && sync -d /root/pc_w && echo W_DONE")
@@ -105,6 +105,13 @@ if failinj:
             fails.append(f"injection never fired: {k}")
 # Control: a mapped store nobody synced (may be lost; must not corrupt).
 run("(/bin/pcachetest mmaphold /root/pc_nosync N1 120 > /dev/null 2>&1 &); sleep 1; echo NOSYNC_STORED")
+# Pages that a running process keeps dirtying: going read-only would lose them, so it is refused (EBUSY) and the volume stays writable.
+r = run("(/bin/pcachetest mmaphot /root/pc_hot 15 > /tmp/hot.out 2>&1 &); sleep 3; cat /tmp/hot.out; "
+        "mount -o remount,ro / && echo RO_TAKEN || echo RO_$((1+0))_REFUSED; echo RW > /root/pc_rw && echo STILL_$((1+0))_RW; "
+        "for i in $(seq 1 30); do grep -q MMAPHOT_DONE /tmp/hot.out && break; sleep 1; done; cat /tmp/hot.out; rm -f /root/pc_hot /root/pc_rw")
+expect(r, "RO_1_REFUSED", "remount read-only under a busy shared mapping is refused")
+expect(r, "STILL_1_RW", "the volume is still writable after the refused remount")
+expect(r, "MMAPHOT_DONE", "the busy writer ran to its end")
 # Dirty through a live mapping, then the volume goes read-only: written before, or the remount fails.
 r = run("(/bin/pcachetest mmaphold /root/pc_r1 R1 120 > /tmp/r1.out 2>&1 &); sleep 2; "
         "cat /tmp/r1.out; mount -o remount,ro / && echo RO_$((1+1))")

@@ -986,8 +986,8 @@ pub(crate) fn fm_msync(port: u32, ino: u32) -> isize {
 pub(crate) fn fm_writeback_key(port: u32, key: u64) -> bool {
     let aops = F2fsAs { port };
     let fm = fm_of(port, &aops, WritePolicy::Back);
-    let (w, f) = fscore::filemap::writeback(&fm, key, key, usize::MAX, true);
-    f == 0 && (w != 0 || mm::pagecache::dirty_in(key, key) == 0)
+    let p = fscore::filemap::writeback_pass(&fm, key, key, usize::MAX, true);
+    p.failed == 0 && p.deferred == 0
 }
 
 /// Per open file (port, `Fh`): the superblock errseq sample (sample 0 = the absent entry).
@@ -1000,13 +1000,14 @@ pub(crate) fn flush_bg(port: u32, mapped: bool, max: usize) {
     let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return };
     let aops = F2fsAs { port };
     let fm = fm_of(port, &aops, WritePolicy::Back);
-    // Like Linux's sync: what was dirty at entry (plus slack), never a process re-dirtying a shared mapping forever.
-    let max = max.min(fm.store.dirty_in(lo, hi).saturating_add(64));
-    fscore::filemap::writeback(&fm, lo, hi, max, mapped);
+    // One pass: what was dirty at entry, never a process that keeps dirtying a shared mapping.
+    let _ = fscore::filemap::writeback_pass(&fm, lo, hi, max, mapped);
 }
 
 /// Write back every dirty page of the mount (mapped ones too) through `writepages`. Takes `run_mutating`, so it must
-/// never run under `lock_mounts()` (umount calls it before taking the lock). False: some pages are still dirty.
+/// never run under `lock_mounts()` (umount calls it before taking the lock). False: some of the pages that were dirty
+/// at the call are not written. True says nothing about pages dirtied since: a caller that is about to refuse writes
+/// asks [`has_dirty`].
 #[must_use]
 pub(crate) fn flush_all(port: u32) -> bool {
     let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return true };

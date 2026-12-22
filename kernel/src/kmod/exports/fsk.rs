@@ -54,6 +54,16 @@ extern "C" fn ks_take_dirty(lo: u64, hi: u64, mapped: u32, max: usize, out: *mut
         n += 1;
     })
 }
+extern "C" fn ks_wb_epoch() -> u32 { KSTORE.wb_epoch() }
+extern "C" fn ks_take_dirty_from(key: u64, pgoff: u64, end: u64, hi: u64, mapped: u32, epoch: u32, out: *mut KWbPage, cap: usize) -> usize {
+    let mut n = 0usize;
+    let s = mm::pagecache::DirtyScan { key, pgoff, end, hi, mapped: mapped != 0, epoch };
+    // SAFETY: `out` has room for `cap` entries and at most `cap` pages are handed over.
+    mm::pagecache::take_dirty_from(&s, cap, &mut |d| {
+        unsafe { *out.add(n) = KWbPage { key: d.key, pgoff: d.pgoff, phys: d.phys, seq: d.seq as u32, mapped: d.mapped as u32 }; }
+        n += 1;
+    })
+}
 extern "C" fn ks_still_dirty(key: u64, pg: u64, phys: usize) -> u32 { KSTORE.still_dirty(key, pg, phys) as u32 }
 extern "C" fn ks_mkclean(p: *const KWbPage, n: usize) {
     if n == 0 { return; }
@@ -90,6 +100,7 @@ static KSTORE_OPS: KStoreOps = KStoreOps {
     dirty_pages: ks_dirty_pages, dirty_in: ks_dirty_in, invalidate_range: ks_invalidate_range,
     invalidate_clean_range: ks_invalidate_clean_range, dirty_limit: ks_dirty_limit, drop_file: ks_drop_file, wait: ks_wait,
     copy_raw: ks_copy_raw, flush: ks_flush, critical: ks_critical, oom_stall: ks_oom_stall, fatal: ks_fatal,
+    wb_epoch: ks_wb_epoch, take_dirty_from: ks_take_dirty_from,
 };
 
 #[no_mangle]

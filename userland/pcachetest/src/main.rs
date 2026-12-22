@@ -36,6 +36,8 @@
 //!                   a page past the new end is SIGBUS
 //!   mprotect_wb     written back while the mapping is read-only (mprotect): a
 //!                   store after it is writable again reaches the disk
+//!   sync_hot_pages  sync(2) while a process keeps dirtying the pages of a file
+//!                   that sorts first: a page of a later file is on the disk
 //!
 //! Prints `<case>: PASS|FAIL` lines, exit status = number of failures.
 
@@ -54,6 +56,7 @@ mod nr {
     pub const FSYNC: usize = 82;
     pub const MSYNC: usize = 227;
     pub const MPROTECT: usize = 226;
+    pub const KILL: usize = 129;
 }
 #[cfg(not(target_arch = "aarch64"))]
 mod nr {
@@ -63,6 +66,7 @@ mod nr {
     pub const FSYNC: usize = 74;
     pub const MSYNC: usize = 26;
     pub const MPROTECT: usize = 10;
+    pub const KILL: usize = 62;
 }
 
 const PROT_READ: i32 = 1;
@@ -859,7 +863,7 @@ unsafe fn t_bg_writeback_mapped() -> bool {
     report(name, true)
 }
 
-// ── write-back against fork and mprotect ─────────────────────────
+// ── write-back against fork, mprotect and a busy writer ─────────────────────────
 /// Write `s` to `/proc` file `path`. False: refused.
 unsafe fn poke(path: &[u8], s: &[u8]) -> bool {
     let fd = open(path.as_ptr(), O_RDWR, 0);
@@ -995,6 +999,89 @@ unsafe fn t_mprotect_wb() -> bool {
     report(name, true)
 }
 
+unsafe fn t_sync_hot_pages() -> bool {
+    let name = b"sync_hot_pages";
+    if !shared_maps_cached(name) { return true; }
+    #[cfg(target_arch = "aarch64")]
+    const SYS_SYNC: usize = 81;
+    #[cfg(not(target_arch = "aarch64"))]
+    const SYS_SYNC: usize = 162;
+    const HOT: usize = 200; // pages; both write-back batch sizes (64 and 8) fit several times
+    const COLD: usize = 600;
+    let hot = b"/root/pc_hot.bin\0";
+    let cold = b"/root/pc_cold.bin\0";
+    // The page cache walks the files by inode number: the hot one must have the lower number.
+    let ino = |fd: i32| { let mut st = [0u8; 256]; syscall2(NR_FSTAT, fd as usize, st.as_mut_ptr() as usize); u64::from_le_bytes(st[8..16].try_into().unwrap()) };
+    let a = mkfile(hot, 1, 72);
+    let b = mkfile(cold, 1, 73);
+    if a < 0 || b < 0 { return why(name, b"create", 0); }
+    let (hfd, cfd, cpath) = if ino(a) < ino(b) { (a, b, &cold[..]) } else { (b, a, &hot[..]) };
+    if ftruncate(hfd, HOT * PS) != 0 || ftruncate(cfd, COLD * PS) != 0 { return why(name, b"ftruncate", 0); }
+    let m = mmap(core::ptr::null_mut(), HOT * PS, PROT_READ | PROT_WRITE, MAP_SHARED, hfd, 0);
+    let c = mmap(core::ptr::null_mut(), COLD * PS, PROT_READ | PROT_WRITE, MAP_SHARED, cfd, 0);
+    if m as isize == -1 || c as isize == -1 { return why(name, b"mmap", get_errno() as u64); }
+    let w = hot_writers(m, HOT);
+    msleep(50);
+    let (mut left, mut slow) = (0u64, 0u64);
+    for round in 0..5u8 {
+        for i in 0..COLD { core::ptr::write_volatile(c.add(i * PS + 5), 0x40 + round); }
+        let mut t0 = timespec { tv_sec: 0, tv_nsec: 0 };
+        let mut t1 = timespec { tv_sec: 0, tv_nsec: 0 };
+        clock_gettime(1, &mut t0);
+        syscall2(SYS_SYNC, 0, 0);
+        clock_gettime(1, &mut t1);
+        left = left.max(pcache_val(b"dirty_pages").unwrap_or(u64::MAX));
+        slow = slow.max(((t1.tv_sec as i64 - t0.tv_sec as i64) * 1000 + (t1.tv_nsec as i64 - t0.tv_nsec as i64) / 1_000_000) as u64);
+    }
+    // fsync of the busy file itself ends, and says it worked.
+    let hr = fsync(hfd);
+    for w in w { syscall2(nr::KILL, w as usize, 9); let mut st = 0i32; wait4(w, &mut st, 0, core::ptr::null_mut()); }
+    munmap(m, HOT * PS); munmap(c, COLD * PS);
+    fsync(cfd);
+    close(a); close(b);
+    let d = disk_byte(cpath, (COLD - 1) * PS + 5);
+    unlink(hot.as_ptr()); unlink(cold.as_ptr());
+    say(name); say(b": slowest sync "); say_num(slow); say(b" ms, dirty pages after a sync "); say_num(left); say(b"\n");
+    // The writers can have their own HOT pages dirty again (and the system a few); the COLD ones must be written.
+    if left >= (HOT + 200) as u64 { return why(name, b"sync left the cold pages dirty, dirty pages", left); }
+    if hr != 0 { return why(name, b"fsync of the busy file", 0); }
+    if d != Some(0x44) { return why(name, b"cold page on disk", d.unwrap_or(0) as u64); }
+    report(name, true)
+}
+
+/// Two processes that dirty the `pages` pages at `m` for ever, so that one is running while a sync works.
+unsafe fn hot_writers(m: *mut u8, pages: usize) -> [i32; 2] {
+    let mut w = [0i32; 2];
+    for (k, w) in w.iter_mut().enumerate() {
+        *w = fork();
+        if *w == 0 {
+            let mut v = 0u8;
+            loop { v = v.wrapping_add(1); for i in 0..pages { core::ptr::write_volatile(m.add(i * PS + 16 + k), v); } }
+        }
+    }
+    w
+}
+
+/// `pcachetest mmaphot <path> <secs>`: the pages of `path` stay dirty through a mapping for that long (crash-test helper:
+/// a remount read-only meanwhile must fail, not lose them).
+unsafe fn hot_helper(argc: i32, argv: *const *const u8) -> i32 {
+    if argc < 4 { say(b"usage: pcachetest mmaphot <path> <secs>\n"); return 2; }
+    const N: usize = 200;
+    let fd = open(*argv.add(2), O_CREAT | O_RDWR, 0o644);
+    if fd < 0 || ftruncate(fd, N * PS) != 0 { say(b"mmaphot: open failed\n"); return 1; }
+    let m = mmap(core::ptr::null_mut(), N * PS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if m as isize == -1 { say(b"mmaphot: mmap failed\n"); return 1; }
+    let a = *argv.add(3);
+    let (mut secs, mut i) = (0i64, 0);
+    while (*a.add(i)).is_ascii_digit() { secs = secs * 10 + (*a.add(i) - b'0') as i64; i += 1; }
+    let w = hot_writers(m, N);
+    say(b"MMAPHOT_READY\n");
+    msleep(secs * 1000);
+    for w in w { syscall2(nr::KILL, w as usize, 9); let mut st = 0i32; wait4(w, &mut st, 0, core::ptr::null_mut()); }
+    say(b"MMAPHOT_DONE\n");
+    0
+}
+
 /// `pcachetest verify`: after a hard reset, the fsync'd/msync'd file of
 /// `fsync_durable` must hold exactly what was committed.
 unsafe fn verify_durable() -> i32 {
@@ -1080,13 +1167,14 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         let arg = core::slice::from_raw_parts(a, n);
         if arg == b"verify" { return verify_durable(); }
         if arg == b"mmapsync" { return mmap_helper(argc, argv, false); }
+        if arg == b"mmaphot" { return hot_helper(argc, argv); }
         if arg == b"mmaphold" { return mmap_helper(argc, argv, true); }
         if arg == b"quick" {
             let mut f = 0;
             for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
                       t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
                       t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces,
-                      t_fork_writeback, t_fork_truncate, t_mprotect_wb] {
+                      t_fork_writeback, t_fork_truncate, t_mprotect_wb, t_sync_hot_pages] {
                 if !t() { f += 1; }
             }
             say(b"--- pcachetest done ---\n");
@@ -1097,7 +1185,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
               t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
               t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces,
-              t_fork_writeback, t_fork_truncate, t_mprotect_wb, t_big_evict] {
+              t_fork_writeback, t_fork_truncate, t_mprotect_wb, t_sync_hot_pages, t_big_evict] {
         if !t() { failures += 1; }
     }
     let (a, c) = (pcache_val(b"cache_lock_acq").unwrap_or(0), pcache_val(b"cache_lock_contended").unwrap_or(0));

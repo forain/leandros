@@ -25,11 +25,17 @@ It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the
   the new tail is zeroed, fills in flight are doomed; `invalidate_range` flushes dirty pages first then drops the
   file's cache (fallocate PUNCH/COLLAPSE, remote invalidate). Writeback clips each page to the cache size and
   skips pages gone since `take_dirty`; the fs `writepages` must also clip to its own i_size under its lock.
-* **Writeback / errors**: `writeback(lo, hi, max, mapped)` batches `take_dirty`, `mkclean` (write-protects
+* **Writeback / errors**: `writeback_pass(lo, hi, max, mapped)` batches `take_dirty_from`, `mkclean` (write-protects
   mapped PTEs), calls `writepages` once per inode with contiguous-sorted `DirtyPage`s. On error the pages are
   marked clean and the errno is recorded in the inode's `Mapping.err` (`ErrSeq`, Linux errseq semantics: each
   open file samples at open and sees each later error once on `fsync`/`msync`); EAGAIN keeps pages dirty and
   records nothing. `fsync` = writeback of the file (mapped pages too) + `FileOps::fsync` + errseq check.
+  A pass writes every page that was dirty when it began, once, and ends whatever others dirty meanwhile (Linux tags
+  the pages first): it only moves forward in (file, page) order, leaves out files that became dirty after its start
+  (`wb_epoch`, per file) and stops in a growing file at the size it had when the pass came to it. `writeback_all`
+  (sync, fsync, umount) repeats it only for pages the filesystem deferred. A caller that is about to refuse writes
+  (f2fs remount read-only) must look for pages dirtied since; that remount is EBUSY unless no page becomes dirty
+  for 10 ms.
   `worker_step`/`worker_loop` are the per-mount writeback worker body (the kernel thread that runs it lands
   with the first writable user, f2fs2/xfs writer).
 * **Dirty throttle** (`balance_dirty`, at the start of each Back write and on cache-full): above
@@ -61,7 +67,7 @@ State of `mmap(MAP_SHARED)` on a mounted file system, by case:
 | any, `pcache=0` | all | eager private copy (the A/B knob). |
 
 Write-back of a dirty shared page: `msync(MS_SYNC)`, `fsync`/`fdatasync`/`syncfs`/`sync`, munmap + the background task. The file
-system takes the dirty batch (`pagecache::take_dirty`), write-protects the page in every address space
+system takes the dirty batch (`pagecache::take_dirty_from`), write-protects the page in every address space
 (`sched::wrprotect_cache_all`, no reverse map), writes it through its `AddressSpaceOps::writepages` and `writeback_done`s it, so a later
 store faults again and re-dirties. Truncate / punch hole drop the cached pages (`pagecache::truncate` / `invalidate_range`) and the
 fault path returns SIGBUS for a page wholly past EOF (`MAP_EOF_SIGBUS`), zeros for the tail of the EOF page. A page cached only because
@@ -108,4 +114,4 @@ writable (copy on write).
 
 Tests: `pcachetest` cases `mmap_coherent`, `mmap_clean`, `mmap_fork`, `truncate`, `shared_two_procs`, `munmap_fsync_private`,
 `truncate_sigbus`, `seek_after_mmap` (f2fs root); `memfstest` mmap cases (tmpfs); `xfsrotest` (read-only mapping of the factory images); `pcachetest` `mprotect_eacces` (f2fs + tmpfs); `fusetest` phase 5 `fuse5_*` (FUSE, keys `fuse` / `fusemod`);
-the crash half (store + msync / munmap + fsync, then power cut and verify) is `pagecache-crashtest.py`.
+`sync_hot_pages` (sync under a writer that never stops); the crash half (store + msync / munmap + fsync, then power cut and verify) is `pagecache-crashtest.py`.
