@@ -678,3 +678,53 @@ fn sync_does_not_follow_new_files() {
     let n = busy.spawned.load(Relaxed) as u64;
     assert_eq!(e.st.dirty_pages() as u64, n, "the new files wait");
 }
+
+/// A store to page 0 while the write-back of a later batch runs is not dropped with the pages: an invalidation gives
+/// up on a page that a writer keeps dirty, it never forgets the store.
+#[test]
+fn invalidate_keeps_a_store_made_during_the_write_back() {
+    struct LateStore<'a> { e: &'a Env, left: AtomicUsize }
+    impl AddressSpaceOps for LateStore<'_> {
+        fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { self.e.fs.read_run(ino, off, buf) }
+        fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
+            self.e.fs.writepages(ino, pages)?;
+            // After the batch with page 0 was written, `left` times.
+            if self.left.load(Relaxed) > 0 {
+                let n = self.left.fetch_sub(1, Relaxed);
+                let k = self.e.fm(WritePolicy::Back).key(INO).unwrap();
+                let mut one = [0usize; 1];
+                assert_eq!(self.e.st.pin_run(k, 0, &mut one), Run::Hit(1));
+                unsafe { *self.e.st.page_ptr(one[0]) = n as u8; }
+                assert!(self.e.st.mark_dirty(k, 0, one[0]));
+                self.e.st.unpin(&one);
+            }
+            Ok(())
+        }
+    }
+    for stores in [1usize, 3, 100_000] {
+        let e = env(4096);
+        let fm = e.fm(WritePolicy::Back);
+        let d = pattern(200 * P);
+        assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+        let late = LateStore { e: &e, left: AtomicUsize::new(stores) };
+        invalidate_range(&Fm { aops: &late, ..e.fm(WritePolicy::Back) }, INO, 0, u64::MAX);
+        let last = (late.left.load(Relaxed) + 1) as u8;
+        let cached = e.st.cached_of(key(&fm));
+        assert_eq!(rd(&fm, d.len() as u64, 0, 1)[0], last, "{stores} stores: a read finds the last one");
+        assert_eq!(cached, (stores > 100) as usize, "{stores} stores: the clean pages are gone");
+    }
+}
+
+/// A store that cannot tell what is left (a module on an older kernel): never "everything written".
+#[test]
+fn a_store_without_a_scan_is_not_done() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    assert_eq!(wr(&fm, 0, 0, b"abc"), 3);
+    e.st.scan_refused.store(true, Relaxed);
+    assert!(!writeback_all(&fm, 0, u64::MAX));
+    let mut since = fm.maps.get(INO).err.sample();
+    assert_eq!(fsync(&fm, INO, None, &mut since, false), Err(EIO));
+    e.st.scan_refused.store(false, Relaxed);
+    assert_eq!(fsync(&fm, INO, None, &mut since, false), Ok(()));
+}

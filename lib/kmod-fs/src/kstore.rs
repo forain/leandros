@@ -76,13 +76,12 @@ impl PageStore for ModKStore {
     fn take_dirty_into(&self, lo: u64, hi: u64, mapped: bool, out: &mut [WbPage]) -> usize {
         with_buf(out, |b, n| (self.ops.take_dirty)(lo, hi, mapped as u32, n, b, n))
     }
-    fn wb_epoch(&self) -> u32 { if self.has_scan() { (self.ops.wb_epoch)() } else { 0 } }
-    fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> usize {
+    fn wb_epoch(&self) -> u64 { if self.has_scan() { (self.ops.wb_epoch)() } else { 0 } }
+    fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> Option<usize> {
         if self.has_scan() {
-            return with_buf(out, |b, n| (self.ops.take_dirty_from)(s.key, s.pgoff, s.end, s.hi, s.mapped as u32, s.epoch, b, n));
+            return Some(with_buf(out, |b, n| (self.ops.take_dirty_from)(s.key, s.pgoff, s.end, s.hi, s.mapped as u32, s.epoch, b, n)));
         }
-        // An older kernel has no scan: the first dirty pages from this file on, without those behind the position.
-        // With a batch or more of them it finds nothing further, so the pass ends early.
+        // An older kernel has no scan: the first dirty pages from this file on, without those outside the position.
         let n = self.take_dirty_into(s.key, s.hi, s.mapped, out);
         let mut kept = 0;
         for i in 0..n {
@@ -90,7 +89,8 @@ impl PageStore for ModKStore {
             if d.key == s.key && (d.pgoff < s.pgoff || d.pgoff >= s.end) { self.writeback_done(&d, false); }
             else { out[kept] = d; kept += 1; }
         }
-        kept
+        // Nothing but pages outside it: there may be more behind them that this kernel cannot show us.
+        if n > 0 && kept == 0 { None } else { Some(kept) }
     }
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { (self.ops.still_dirty)(key, pg, phys) != 0 }
     fn mkclean(&self, batch: &[WbPage]) {

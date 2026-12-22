@@ -36,6 +36,8 @@ It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the
   (sync, fsync, umount) repeats it only for pages the filesystem deferred. A caller that is about to refuse writes
   (f2fs remount read-only) must look for pages dirtied since; that remount is EBUSY unless no page becomes dirty
   for 10 ms.
+  Because a pass does not wait for a clean file, whoever drops pages after a write-back drops only the clean ones
+  (`invalidate_clean_range`; `invalidate_range` repeats both up to 8 times and leaves what a writer keeps dirty).
   `worker_step`/`worker_loop` are the per-mount writeback worker body (the kernel thread that runs it lands
   with the first writable user, f2fs2/xfs writer).
 * **Dirty throttle** (`balance_dirty`, at the start of each Back write and on cache-full): above

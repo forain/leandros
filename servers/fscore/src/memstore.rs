@@ -9,13 +9,13 @@ use crate::filemap::*;
 
 #[derive(Clone, Copy)]
 struct P { phys: usize, token: u32, filling: bool, stale: bool, dirty: bool, seq: u16 }
-struct F { dirty_epoch: u32, size: Option<u64>, pages: BTreeMap<u64, P>, ra_next: u64, ra_win: usize }
+struct F { dirty_epoch: u64, size: Option<u64>, pages: BTreeMap<u64, P>, ra_next: u64, ra_win: usize }
 struct Inner {
     files: BTreeMap<u64, F>,
     used: Vec<bool>,
     refs: BTreeMap<usize, u32>,
     next_token: u32,
-    epoch: u32,
+    epoch: u64,
 }
 
 pub struct MemStore {
@@ -26,6 +26,8 @@ pub struct MemStore {
     pub dirty_limit: core::sync::atomic::AtomicUsize,
     /// Fault injection: `copy_from` copies half and reports the rest as not copied.
     pub fail_copy_from: core::sync::atomic::AtomicBool,
+    /// Test knob: `take_dirty_from` cannot tell (a module on an old kernel).
+    pub scan_refused: core::sync::atomic::AtomicBool,
     pub stat_fills: core::sync::atomic::AtomicUsize,
     pub stat_fill_pages: core::sync::atomic::AtomicUsize,
 }
@@ -37,7 +39,7 @@ impl MemStore {
         let base = (arena.as_ptr() as usize + PG - 1) & !(PG - 1);
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
             refs: BTreeMap::new(), next_token: 1, epoch: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
-            fail_copy_from: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
+            fail_copy_from: Default::default(), scan_refused: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
     }
     fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
     fn unref(&self, g: &mut Inner, phys: usize) {
@@ -232,8 +234,9 @@ impl PageStore for MemStore {
         }
         for ph in pins { *g.refs.get_mut(&ph).unwrap() += 1; }
     }
-    fn wb_epoch(&self) -> u32 { let mut g = self.inner.lock(); g.epoch += 1; g.epoch }
-    fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> usize {
+    fn wb_epoch(&self) -> u64 { let mut g = self.inner.lock(); g.epoch += 1; g.epoch }
+    fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> Option<usize> {
+        if self.scan_refused.load(core::sync::atomic::Ordering::Relaxed) { return None; }
         let mut g = self.inner.lock();
         let g = &mut *g;
         let mut n = 0;
@@ -251,7 +254,7 @@ impl PageStore for MemStore {
                 n += 1;
             }
         }
-        n
+        Some(n)
     }
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool {
         self.inner.lock().files.get(&key).and_then(|f| f.pages.get(&pg)).map_or(false, |p| !p.filling && p.phys == phys && p.dirty)
@@ -280,6 +283,19 @@ impl PageStore for MemStore {
                 f.pages.remove(&k);
                 gone.push(p.phys);
             }
+        }
+        self.free_pages_of(&mut g, gone);
+    }
+    fn invalidate_clean_range(&self, key: u64, first: u64, last: u64) {
+        let mut g = self.inner.lock();
+        let mut gone = Vec::new();
+        if let Some(f) = g.files.get_mut(&key) {
+            f.pages.retain(|&k, p| {
+                if k < first || k > last || p.dirty { return true; }
+                if p.filling { p.stale = true; return true; }
+                gone.push(p.phys);
+                false
+            });
         }
         self.free_pages_of(&mut g, gone);
     }

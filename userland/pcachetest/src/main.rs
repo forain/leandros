@@ -34,6 +34,11 @@
 //!                   reaches the disk (read back after drop_caches)
 //!   fork_truncate   the same window, the file is truncated: the child's touch of
 //!                   a page past the new end is SIGBUS
+//!   fork_sealed     the same window with write-back and with a truncate of a file: a memfd that
+//!                   was mapped writable before F_SEAL_FUTURE_WRITE stays writable in the child
+//!   memfd_future_seal  F_SEAL_FUTURE_WRITE: the old mapping writes on, also to a page it never
+//!                   touched; a new writable shared mapping is EPERM, mprotect of a new
+//!                   read-only one is EACCES, write(2) is EPERM
 //!   mprotect_wb     written back while the mapping is read-only (mprotect): a
 //!                   store after it is writable again reaches the disk
 //!   sync_hot_pages  sync(2) while a process keeps dirtying the pages of a file
@@ -903,8 +908,8 @@ unsafe fn disk_byte(path: &[u8], off: usize) -> Option<u8> {
 }
 
 /// A process with a written page of a shared file mapping forks; `op` runs in a third process while the fork
-/// is between its copy and the child's enqueue. Then the child stores 0xB7 at byte 9. Returns the child's status.
-unsafe fn fork_window(path: &[u8], op: unsafe fn(i32) -> isize) -> Result<i32, (&'static [u8], u64)> {
+/// is between its copy and the child's enqueue. Then the child runs `child` with the mapping. Returns its status.
+unsafe fn fork_window(path: &[u8], op: unsafe fn(i32) -> isize, child: unsafe fn(*mut u8)) -> Result<i32, (&'static [u8], u64)> {
     let fd = mkfile(path, 1, 70);
     if fd < 0 { return Err((b"create", 0)); }
     if fsync(fd) != 0 { return Err((b"first fsync", 0)); }
@@ -928,7 +933,7 @@ unsafe fn fork_window(path: &[u8], op: unsafe fn(i32) -> isize) -> Result<i32, (
     write(go[1], b"g".as_ptr(), 1);
     let pid = fork();
     if pid == 0 {
-        core::ptr::write_volatile(map.add(9), 0xB7);
+        child(map);
         exit(0);
     }
     clock_gettime(1, &mut t1);
@@ -943,11 +948,13 @@ unsafe fn fork_window(path: &[u8], op: unsafe fn(i32) -> isize) -> Result<i32, (
     Ok(st)
 }
 
+unsafe fn store_b7(map: *mut u8) { core::ptr::write_volatile(map.add(9), 0xB7); }
+
 unsafe fn t_fork_writeback() -> bool {
     let name = b"fork_writeback";
     if !shared_maps_cached(name) { return true; }
     let path = b"/root/pc_fwb.bin\0";
-    match fork_window(path, |fd| fsync(fd)) {
+    match fork_window(path, |fd| fsync(fd), store_b7) {
         Err((w, v)) => return why(name, w, v),
         Ok(0) => {}
         Ok(st) => return why(name, b"child status", st as u64),
@@ -967,13 +974,81 @@ unsafe fn t_fork_truncate() -> bool {
     let name = b"fork_truncate";
     if !shared_maps_cached(name) { return true; }
     let path = b"/root/pc_ftr.bin\0";
-    let r = fork_window(path, |fd| ftruncate(fd, 0));
+    let r = fork_window(path, |fd| ftruncate(fd, 0), store_b7);
     unlink(path.as_ptr());
     match r {
         Err((w, v)) => why(name, w, v),
         Ok(st) if sig_of(st) == 7 => report(name, true),
         Ok(st) => why(name, b"the child kept a page past the end of the file, status", st as u64),
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+const NR_MEMFD_CREATE: usize = 279;
+#[cfg(not(target_arch = "aarch64"))]
+const NR_MEMFD_CREATE: usize = 319;
+#[cfg(target_arch = "aarch64")]
+const NR_FCNTL: usize = 25;
+#[cfg(not(target_arch = "aarch64"))]
+const NR_FCNTL: usize = 72;
+
+static mut SEALED: *mut u8 = core::ptr::null_mut();
+
+/// A two-page memfd mapped shared and writable, page 0 stored to, then sealed against future writes. (fd, mapping)
+unsafe fn sealed_memfd() -> Option<(i32, *mut u8)> {
+    let fd = syscall2(NR_MEMFD_CREATE, b"pcseal\0".as_ptr() as usize, 2) as i32; // MFD_ALLOW_SEALING
+    if fd < 0 || ftruncate(fd, 2 * PS) != 0 { return None; }
+    let m = mmap(core::ptr::null_mut(), 2 * PS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if m as isize == -1 { return None; }
+    core::ptr::write_volatile(m, 1);
+    if syscall3(NR_FCNTL, fd as usize, 1033, 0x10) != 0 { return None; } // F_ADD_SEALS, F_SEAL_FUTURE_WRITE
+    Some((fd, m))
+}
+
+unsafe fn t_fork_sealed() -> bool {
+    let name = b"fork_sealed";
+    if !shared_maps_cached(name) { return true; }
+    let path = b"/root/pc_fsl.bin\0";
+    let ops: [(&[u8], unsafe fn(i32) -> isize); 2] = [(b"write-back: child status", |fd| fsync(fd)), (b"truncate: child status", |fd| ftruncate(fd, 0))];
+    for (what, op) in ops {
+        let Some((fd, m)) = sealed_memfd() else { return why(name, b"sealed memfd", get_errno() as u64) };
+        SEALED = m;
+        let r = fork_window(path, op, |_| core::ptr::write_volatile(SEALED.add(1), 0xC8));
+        unlink(path.as_ptr());
+        let seen = core::ptr::read_volatile(m.add(1));
+        munmap(m, 2 * PS);
+        close(fd);
+        match r {
+            Err((w, v)) => return why(name, w, v),
+            Ok(0) => {}
+            Ok(st) => return why(name, what, st as u64),
+        }
+        if seen != 0xC8 { return why(name, b"child's store not seen by the parent", seen as u64); }
+    }
+    report(name, true)
+}
+
+unsafe fn t_memfd_future_seal() -> bool {
+    let name = b"memfd_future_seal";
+    let Some((fd, m)) = sealed_memfd() else { return why(name, b"sealed memfd", get_errno() as u64) };
+    // In a child: a refused store is SIGBUS.
+    let pid = fork();
+    if pid == 0 { core::ptr::write_volatile(m.add(PS + 3), 0xD9); exit(0); }
+    let mut st = 0i32;
+    wait4(pid, &mut st, 0, core::ptr::null_mut());
+    if st != 0 { return why(name, b"store through the old mapping to a new page, status", st as u64); }
+    if core::ptr::read_volatile(m.add(PS + 3)) != 0xD9 { return why(name, b"the store is not in the file", 0); }
+    let w = mmap(core::ptr::null_mut(), PS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if w as isize != -1 || get_errno() != 1 { return why(name, b"a new writable mapping is not EPERM", get_errno() as u64); }
+    let r = mmap(core::ptr::null_mut(), PS, PROT_READ, MAP_SHARED, fd, 0);
+    if r as isize == -1 { return why(name, b"a new read-only mapping", get_errno() as u64); }
+    let e = syscall3(nr::MPROTECT, r as usize, PS, (PROT_READ | PROT_WRITE) as usize);
+    if e != -13 { return why(name, b"mprotect of it to writable is not EACCES", (-e) as u64); }
+    if pwrite(fd, b"x".as_ptr(), 1, 0) != -1 { return why(name, b"write(2) accepted", 0); }
+    munmap(r, PS);
+    munmap(m, 2 * PS);
+    close(fd);
+    report(name, true)
 }
 
 unsafe fn t_mprotect_wb() -> bool {
@@ -1174,7 +1249,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
                       t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
                       t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces,
-                      t_fork_writeback, t_fork_truncate, t_mprotect_wb, t_sync_hot_pages] {
+                      t_fork_writeback, t_fork_truncate, t_fork_sealed, t_memfd_future_seal, t_mprotect_wb, t_sync_hot_pages] {
                 if !t() { f += 1; }
             }
             say(b"--- pcachetest done ---\n");
@@ -1185,7 +1260,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
               t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
               t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces,
-              t_fork_writeback, t_fork_truncate, t_mprotect_wb, t_sync_hot_pages, t_big_evict] {
+              t_fork_writeback, t_fork_truncate, t_fork_sealed, t_memfd_future_seal, t_mprotect_wb, t_sync_hot_pages, t_big_evict] {
         if !t() { failures += 1; }
     }
     let (a, c) = (pcache_val(b"cache_lock_acq").unwrap_or(0), pcache_val(b"cache_lock_contended").unwrap_or(0));

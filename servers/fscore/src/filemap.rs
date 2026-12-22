@@ -57,7 +57,7 @@ pub struct WbScan {
     /// Also pages a shared mapping holds.
     pub mapped: bool,
     /// The pass's [`PageStore::wb_epoch`].
-    pub epoch: u32,
+    pub epoch: u64,
 }
 
 /// The page cache as the filemap needs it. Frames are physical addresses (any unique `usize` for a
@@ -111,10 +111,10 @@ pub trait PageStore: Sync {
     }
     /// A write-back pass begins: a number above every earlier one. Files that become dirty from now on are not the
     /// pass's: [`take_dirty_from`](Self::take_dirty_from) leaves them out.
-    fn wb_epoch(&self) -> u32;
+    fn wb_epoch(&self) -> u64;
     /// Pin dirty pages in (key, page) order from the scan's position on, only of files that were dirty before its
-    /// epoch began. The same rule as [`take_dirty_into`](Self::take_dirty_into): 0 means there are none left.
-    fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> usize;
+    /// epoch began. `Some(0)` means there are none left; None: the store cannot tell (an old kernel under a module).
+    fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> Option<usize>;
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool;
     /// Write-protect mapped pages before the data is copied (per file, no fs lock held).
     fn mkclean(&self, _batch: &[WbPage]) {}
@@ -644,14 +644,22 @@ pub fn truncate(fm: &Fm, ino: Ino, size: u64) {
     fm.aops.invalidate(ino, size, u64::MAX - size);
 }
 
+/// Rounds of [`invalidate_range`].
+const INVAL_TRIES: u32 = 8;
+
 /// Drop the cached pages of `[off, off+len)` (punch / collapse / insert / remote invalidate): dirty
 /// data is written first, then just those pages go (the file entry, size and readahead state stay).
+/// Only clean pages are dropped: a store made while the write-back ran is written by the next round, and a page
+/// that a writer keeps dirty through all rounds stays cached (Linux: `invalidate_inode_pages2` is EBUSY).
 pub fn invalidate_range(fm: &Fm, ino: Ino, off: u64, len: u64) {
     let Some(key) = fm.key(ino) else { return };
-    if fm.policy == WritePolicy::Back { let _ = writeback(fm, key, key, usize::MAX, true); }
     if fm.policy != WritePolicy::Memory && len > 0 {
         let last = off.saturating_add(len - 1) / PAGE;
-        fm.store.invalidate_range(key, off / PAGE, last);
+        for _ in 0..INVAL_TRIES {
+            let all = writeback_all(fm, key, key);
+            fm.store.invalidate_clean_range(key, off / PAGE, last);
+            if !all || fm.policy != WritePolicy::Back || fm.store.dirty_in(key, key) == 0 { break; }
+        }
     }
     fm.aops.invalidate(ino, off, len);
 }
@@ -710,7 +718,8 @@ fn pass_in(fm: &Fm, mut scan: WbScan, max: usize, buf: &mut [WbPage], pages: &mu
     // The file the position is in, once the pass has begun to write it.
     let mut cur = None;
     while r.written + r.failed < max {
-        let n = fm.store.take_dirty_from(&scan, &mut buf[..cap]);
+        // Not "done": the caller must not report pages as written that were never looked at.
+        let Some(n) = fm.store.take_dirty_from(&scan, &mut buf[..cap]) else { r.deferred += 1; break };
         if n == 0 { break; }
         let last = buf[n - 1];
         if cur != Some(last.key) {

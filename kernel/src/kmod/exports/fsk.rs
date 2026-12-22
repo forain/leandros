@@ -54,8 +54,8 @@ extern "C" fn ks_take_dirty(lo: u64, hi: u64, mapped: u32, max: usize, out: *mut
         n += 1;
     })
 }
-extern "C" fn ks_wb_epoch() -> u32 { KSTORE.wb_epoch() }
-extern "C" fn ks_take_dirty_from(key: u64, pgoff: u64, end: u64, hi: u64, mapped: u32, epoch: u32, out: *mut KWbPage, cap: usize) -> usize {
+extern "C" fn ks_wb_epoch() -> u64 { KSTORE.wb_epoch() }
+extern "C" fn ks_take_dirty_from(key: u64, pgoff: u64, end: u64, hi: u64, mapped: u32, epoch: u64, out: *mut KWbPage, cap: usize) -> usize {
     let mut n = 0usize;
     let s = mm::pagecache::DirtyScan { key, pgoff, end, hi, mapped: mapped != 0, epoch };
     // SAFETY: `out` has room for `cap` entries and at most `cap` pages are handed over.

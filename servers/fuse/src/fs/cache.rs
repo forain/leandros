@@ -234,7 +234,18 @@ impl FuseFs {
             for _ in 0..4 { if self.flush_inode_all(Ino(k & filemap::INO_MASK), None).1 { break; } }
         }
     }
-    /// Unmount / drop_caches: write everything back, then forget every cached page.
+    /// drop_caches: write everything back, then forget the clean pages. A file that is open (or mapped: a mapping
+    /// holds a handle) keeps what a running writer dirtied meanwhile, its size and its error sequence.
+    pub(super) fn pc_drop_caches(&self) {
+        if !self.tr.dead() { self.flush_all(); }
+        let keys: Vec<u64> = self.pc.keys.lock().iter().copied().collect();
+        for k in keys {
+            let ino = Ino(k & filemap::INO_MASK);
+            let open = self.st.lock().handles.range((ino.0, 0)..=(ino.0, u64::MAX)).next().is_some();
+            if open { self.drop_clean_pages(ino); } else { self.pc_forget(ino); }
+        }
+    }
+    /// Unmount: write everything back, then forget every cached page.
     pub(super) fn pc_shutdown(&self) {
         if !self.tr.dead() { self.flush_all(); }
         let keys: Vec<u64> = core::mem::take(&mut *self.pc.keys.lock()).into_iter().collect();
@@ -259,9 +270,9 @@ impl FuseFs {
         let cached = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)).map_or(false, |k| self.pc.keys.lock().contains(&k));
         if !cached { return; }
         let _ = self.flush_inode(ino, None);
-        // Back: a dirty page a racing writer made meanwhile is written, not dropped.
-        let pol = if self.wb_on() { WritePolicy::Back } else { WritePolicy::Through };
-        self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, pol, |fm, _| filemap::invalidate_range(fm, ino, 0, u64::MAX));
+        // Back, also without FUSE_WRITEBACK_CACHE: a page that a racing store through a mapping dirtied meanwhile is
+        // written, not dropped.
+        self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, _| filemap::invalidate_range(fm, ino, 0, u64::MAX));
     }
     pub(super) fn pc_truncated(&self, ino: Ino, size: u64) {
         // The overlay must not keep a size the truncate just made stale.

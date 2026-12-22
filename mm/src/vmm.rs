@@ -1492,15 +1492,25 @@ impl AddressSpace {
             // First write to a page of a shared file mapping: the frame is
             // the file's cached page, so the write goes to it in place — mark
             // it dirty for write-back and make this PTE writable. A frame the
-            // cache no longer holds (truncated away) is detached: still this
-            // mapping's to write, it just no longer reaches the file.
+            // cache no longer holds (invalidated or truncated; the walk that
+            // drops it here is on its way) must not take the store, which
+            // would go with it: drop it now, the retried access finds the
+            // file's page or SIGBUS.
             if is_write && region.map_flags & MAP_SHARED != 0 && is_file_backed(region.file_cap)
                 && region.flags.contains(PageFlags::WRITABLE) && region.clean_file_page(page_idx)
             {
                 if !region.reserve_written(page_idx) { return FaultPlan::Done(Fault::Oom); }
                 if let Some(pg) = region.cache_pgoff(page_idx) {
                     if !file_mkwrite_ok(region.file_cap, pg) { return FaultPlan::Done(Fault::Bus); }
-                    crate::pagecache::mark_dirty(file_key(region.file_cap), pg, lazy_phys);
+                    let key = file_key(region.file_cap);
+                    if !crate::pagecache::mark_dirty(key, pg, lazy_phys) && key != 0 {
+                        region.lazy_pages[page_idx] = 0;
+                        region.lazy_count = region.lazy_count.saturating_sub(1);
+                        unsafe { unmap_page(page_table_root, page_va); }
+                        tlb_flush_range(page_table_root, page_va, 1);
+                        crate::pageref::unref_or_free(lazy_phys, 0);
+                        return FaultPlan::Done(Fault::Handled);
+                    }
                 }
                 if !unsafe { map_page(page_table_root, page_va, lazy_phys, region.flags) } {
                     return FaultPlan::Done(Fault::Segv);
@@ -1628,7 +1638,11 @@ impl AddressSpace {
                             crate::pageref::unref_or_free(phys, 0);
                             return FaultPlan::Done(Fault::Bus);
                         }
-                        crate::pagecache::mark_dirty(key, pg0, phys);
+                        if !crate::pagecache::mark_dirty(key, pg0, phys) {
+                            // Dropped from the cache since the lookup: the retried access reads it again.
+                            crate::pageref::unref_or_free(phys, 0);
+                            return FaultPlan::Done(Fault::Handled);
+                        }
                     }
                     if !region.install_cached(page_table_root, page_idx, phys, shared_w) {
                         // No table slot, bitmap word or page table: out of memory.
@@ -1700,8 +1714,7 @@ impl AddressSpace {
                     {
                         let pg = match region.cache_pgoff(page_idx + i) { Some(g) => g, None => break };
                         let phys = match crate::pagecache::lookup(key, pg, exec) { Some(p) => p, None => break };
-                        let w = wa && file_wnear_ok(region.file_cap, pg);
-                        if w { crate::pagecache::mark_dirty(key, pg, phys); }
+                        let w = wa && file_wnear_ok(region.file_cap, pg) && crate::pagecache::mark_dirty(key, pg, phys);
                         if !region.install_cached(page_table_root, page_idx + i, phys, w) {
                             crate::pageref::unref_or_free(phys, 0);
                             break;
@@ -1919,11 +1932,15 @@ impl AddressSpace {
                             crate::pageref::unref_or_free(phys, 0);
                             return Fault::Bus;
                         }
-                        crate::pagecache::mark_dirty(p.key, pg, phys);
+                        if !crate::pagecache::mark_dirty(p.key, pg, phys) {
+                            // Dropped from the cache since the lookup: read again, as below.
+                            crate::pageref::unref_or_free(phys, 0);
+                            self.nocache_miss = true;
+                            return Fault::Handled;
+                        }
                     } else if wa && i > 0 && file_wnear_ok(region.file_cap, pg) {
                         // Fault-around neighbour of a write fault on a memory-backed file: writable at once.
-                        crate::pagecache::mark_dirty(p.key, pg, phys);
-                        shared_w = true;
+                        shared_w = crate::pagecache::mark_dirty(p.key, pg, phys);
                     }
                     if !region.install_cached(page_table_root, idx, phys, shared_w) {
                         crate::pageref::unref_or_free(phys, 0);
@@ -3063,7 +3080,7 @@ impl AddressSpace {
         self.wrprotect_if(Some((key, pgoffs)))
     }
 
-    /// [`wrprotect_cached`](Self::wrprotect_cached) for every page of every file: for the child of a fork that a
+    /// [`wrprotect_cached`](Self::wrprotect_cached) for every page of every file with write-back: for the child of a fork that a
     /// write-back walk missed (`sched::aswalk`).
     pub fn wrprotect_all_cached(&mut self) -> usize { self.wrprotect_if(None) }
 
@@ -3078,7 +3095,11 @@ impl AddressSpace {
             if !r.lazy || r.map_flags & MAP_SHARED == 0 || !is_file_backed(r.file_cap)
                 || r.written.iter().all(|&w| w == 0)
             { continue; }
-            if only.map_or(false, |(key, _)| file_key(r.file_cap) != key) { continue; }
+            match only {
+                Some((key, _)) => if file_key(r.file_cap) != key { continue; },
+                // Never written back: its pages are the data, and stay writable.
+                None => if file_wfault_around(r.file_cap) { continue; },
+            }
             // A mapping that is read-only now (mprotect) has no writable PTE, but its pages must be forgotten as
             // written all the same: mprotect back to writable installs a writable PTE for a written page.
             let writable = r.flags.contains(PageFlags::WRITABLE);

@@ -65,7 +65,7 @@
 extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use spin::Mutex;
 use crate::buddy::PAGE_SIZE;
 
@@ -118,7 +118,7 @@ struct FileEnt {
     ndirty: u32,
     /// [`WB_EPOCH`] when `ndirty` last went from 0 to 1: a write-back pass that began later (a higher
     /// epoch) has to look at the file, an earlier one does not.
-    dirty_epoch: u32,
+    dirty_epoch: u64,
 }
 
 impl FileEnt {
@@ -804,11 +804,11 @@ pub struct DirtyPage {
 }
 
 /// Counts write-back passes ([`wb_epoch_next`]).
-static WB_EPOCH: AtomicU32 = AtomicU32::new(0);
+static WB_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// A write-back pass begins: its number. Files that become dirty from now on are not older than it, so
 /// [`take_dirty_from`] leaves them out.
-pub fn wb_epoch_next() -> u32 { WB_EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1) }
+pub fn wb_epoch_next() -> u64 { WB_EPOCH.fetch_add(1, Ordering::SeqCst) + 1 }
 
 /// Where a write-back pass continues: see [`take_dirty_from`].
 #[derive(Clone, Copy)]
@@ -820,7 +820,7 @@ pub struct DirtyScan {
     /// Also pages a mapping still holds.
     pub mapped: bool,
     /// The pass's [`wb_epoch_next`].
-    pub epoch: u32,
+    pub epoch: u64,
 }
 
 /// [`take_dirty_with`] for a pass that must end while others keep dirtying pages: in (key, page) order from the
@@ -831,7 +831,7 @@ pub fn take_dirty_from(s: &DirtyScan, max: usize, out: &mut dyn FnMut(DirtyPage)
     let mut n = 0usize;
     let c = cache_lock();
     for (&key, fe) in c.files.range(s.key..=s.hi) {
-        if fe.ndirty == 0 || fe.dirty_epoch.wrapping_sub(s.epoch) as i32 >= 0 { continue; }
+        if fe.ndirty == 0 || fe.dirty_epoch >= s.epoch { continue; }
         let (from, to) = if key == s.key { (s.pgoff, s.end) } else { (0, u64::MAX) };
         if from >= to { continue; }
         for (&pg, p) in fe.pages.range(from..to) {

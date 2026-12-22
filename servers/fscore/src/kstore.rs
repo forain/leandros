@@ -79,11 +79,11 @@ impl PageStore for KStore {
         let mut n = 0usize;
         pc::take_dirty_with(lo, hi, mapped, out.len(), &mut |d| { out[n] = to_wb(&d); n += 1; })
     }
-    fn wb_epoch(&self) -> u32 { pc::wb_epoch_next() }
-    fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> usize {
+    fn wb_epoch(&self) -> u64 { pc::wb_epoch_next() }
+    fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> Option<usize> {
         let mut n = 0usize;
         let s = pc::DirtyScan { key: s.key, pgoff: s.pgoff, end: s.end, hi: s.hi, mapped: s.mapped, epoch: s.epoch };
-        pc::take_dirty_from(&s, out.len(), &mut |d| { out[n] = to_wb(&d); n += 1; })
+        Some(pc::take_dirty_from(&s, out.len(), &mut |d| { out[n] = to_wb(&d); n += 1; }))
     }
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { pc::still_dirty(key, pg, phys) }
     fn mkclean(&self, batch: &[WbPage]) {

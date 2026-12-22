@@ -320,7 +320,7 @@ impl SuperOps for FuseFs {
     /// drop_caches: the generic layer forgot every dentry/inode, so every node the server was told
     /// about (except the root and nodes held by open handles) is FORGOTten with its exact count.
     fn drop_caches(&self, _level: u32) {
-        self.pc_shutdown();
+        self.pc_drop_caches();
         let v: Vec<(u64, u64)> = {
             let mut s = self.st.lock();
             let open: Vec<u64> = s.handles.keys().map(|k| k.0).collect();

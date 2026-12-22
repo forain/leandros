@@ -73,8 +73,10 @@ boot()
 run("rm -f /root/pc_w /root/pc_m* /root/pc_h* /root/pc_r1 /root/pc_nosync /root/pc_dur.bin; sync; echo SETUP_OK")
 # msync(MS_SYNC) and fsync of written data (pcachetest's own cases).
 r = run("/bin/pcachetest quick", 600)
-for case in ("fsync_durable", "fork_writeback", "fork_truncate", "mprotect_wb", "sync_hot_pages"):
+for case in ("fsync_durable", "fork_writeback", "fork_truncate", "fork_sealed", "memfd_future_seal", "mprotect_wb", "sync_hot_pages"):
     expect(r, f"{case}: PASS", f"pcachetest quick {case}")
+    if f"{case}: PASS" not in r["output"]:
+        fails.append("; ".join(l.strip() for l in r["output"].splitlines() if l.strip().startswith(case))[:300])
 # Plain write (write-through to f2fs) + per-file fsync.
 run("echo W1 > /root/pc_w && sync -d /root/pc_w && echo W_DONE")
 # Dirty mapped pages, synced by the mapping process itself, still mapped.
