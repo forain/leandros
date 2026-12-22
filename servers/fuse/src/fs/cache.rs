@@ -115,6 +115,11 @@ impl AddressSpaceOps for FuseAs<'_> {
 pub(super) struct AppendGate<'a> { fs: &'a FuseFs, ino: u64 }
 impl Drop for AppendGate<'_> { fn drop(&mut self) { self.fs.pc.busy.lock().remove(&self.ino); kenv::wake_poll(); } }
 
+/// A read, write or notification still running at the unmount can cache pages after `pc_shutdown`; each holds the
+/// file system, so what they left goes with the last of them.
+#[cfg(feature = "kernel")]
+impl Drop for FuseFs { fn drop(&mut self) { self.pc_shutdown(); } }
+
 impl FuseFs {
     #[cfg(feature = "kernel")]
     pub fn set_port(&self, p: u32) { self.sv.set_port(p); }
@@ -245,9 +250,10 @@ impl FuseFs {
             if open { self.drop_clean_pages(ino); } else { self.pc_forget(ino); }
         }
     }
-    /// Unmount: write everything back, then forget every cached page.
-    pub(super) fn pc_shutdown(&self) {
-        if !self.tr.dead() { self.flush_all(); }
+    /// The mount is gone (its files are closed, what could be written back is): forget every cached page, also those of
+    /// files that were open at a forced unmount or whose daemon died. A module's mount: the kernel drops the key range.
+    #[cfg(feature = "kernel")]
+    pub(crate) fn pc_shutdown(&self) {
         let keys: Vec<u64> = core::mem::take(&mut *self.pc.keys.lock()).into_iter().collect();
         for k in keys { KSTORE.drop_file(k); self.pc.maps.forget(Ino(k & filemap::INO_MASK)); }
         self.pc.local.lock().clear();

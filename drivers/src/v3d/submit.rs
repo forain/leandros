@@ -828,7 +828,7 @@ mod hw {
             // is off and IRQs are masked), and poll idle again.
             r.hub_w(super::super::regs::GMP_CFG, super::super::regs::GMP_CFG_STOP_REQ);
             for _ in 0..200_000 {
-                if r.hub_r(super::super::regs::GMP_STATUS) & super::super::queue::GMP_STATUS_BUSY == 0 { break; }
+                if r.hub_r(super::super::regs::GMP_STATUS) & super::super::regs::GMP_STATUS_BUSY == 0 { break; }
                 core::hint::spin_loop();
             }
             r.sms_w(super::super::regs::SMS_REE_CS, super::super::regs::SMS_STATE_RESET_REQ);
@@ -843,7 +843,7 @@ mod hw {
             // Let the GMP's AXI traffic drain before the next kernel's SMS reset.
             r.hub_w(super::super::regs::GMP_CFG, super::super::regs::GMP_CFG_STOP_REQ);
             for _ in 0..200_000 {
-                if r.hub_r(super::super::regs::GMP_STATUS) & super::super::queue::GMP_STATUS_BUSY == 0 { break; }
+                if r.hub_r(super::super::regs::GMP_STATUS) & super::super::regs::GMP_STATUS_BUSY == 0 { break; }
                 core::hint::spin_loop();
             }
             r.hub_w(mmu::MMU_CTL, 0);

@@ -251,7 +251,7 @@ unsafe fn atomic_mode() -> i32 {
     // we then wait until /proc/<waiter>/stat shows it asleep (S) while the
     // holder is still alive: with nothing else for it to sleep on, that is the
     // write lock.
-    signal(10, on_usr1 as usize);
+    signal(10, on_usr1 as *const () as usize);
     siginterrupt(10, 1); // musl's signal() is SA_RESTART: undo it
     let mut pf = [0i32; 2];
     pipe(pf.as_mut_ptr());
@@ -384,7 +384,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     }
     let mut o = [0u8; 160];
     let mut n = 0;
-    let mut add = |o: &mut [u8; 160], n: &mut usize, s: &[u8]| { o[*n..*n + s.len()].copy_from_slice(s); *n += s.len(); };
+    let add = |o: &mut [u8; 160], n: &mut usize, s: &[u8]| { o[*n..*n + s.len()].copy_from_slice(s); *n += s.len(); };
     add(&mut o, &mut n, b"CONLOSS-DONE lines=");
     n += fmt_u(&mut o[n..], lines);
     for (name, i) in [(&b" bytes="[..], 0usize), (&b" calls="[..], 1), (&b" short="[..], 2), (&b" retry="[..], 3)] {

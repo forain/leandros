@@ -164,8 +164,12 @@ unsafe fn now_ms() -> i64 {
     ts.tv_sec * 1000 + ts.tv_nsec / 1_000_000
 }
 
+/// Tests reported as passed (the summary line).
+static mut PASSED: i32 = 0;
+
 fn report(name: &[u8], ok: bool, elapsed: i64) -> bool {
     unsafe {
+        if ok { PASSED += 1; }
         let mut line = [0u8; 96];
         let mut p = 0usize;
         for &b in name { line[p] = b; p += 1; }
@@ -191,6 +195,7 @@ fn report(name: &[u8], ok: bool, elapsed: i64) -> bool {
 //   wrote<0  || wrote~WINDOW       -> writer's sleep stranded (deadline path)
 fn report_x(name: &[u8], ok: bool, elapsed: i64, n: i32, wrote: i64) -> bool {
     unsafe {
+        if ok { PASSED += 1; }
         let mut line = [0u8; 128];
         let mut p = 0usize;
         macro_rules! put { ($s:expr) => { for &b in $s { line[p] = b; p += 1; } } }
@@ -793,6 +798,7 @@ unsafe fn run_stress() -> i32 {
             else { pat[i] = b'.'; }
         }
         total_fails += fails;
+        PASSED += ITERS as i32 - fails as i32;
         BUSY_WRITER = false;
         // "STRESS <label> [......X.....] fails=<f>/<ITERS> worst=<worst>ms"
         let mut line = [0u8; 96]; let mut p = 0usize;
@@ -1074,9 +1080,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_pipe_close_wakes_reader() { failures += 1; }
     if !test_pipe_close_wakes_writer() { failures += 1; }
 
-    // SUMMARY pass=<P> fail=<F>  (P is informational; the exit code is the
-    // failure count — 0 means every wake path is clean.)
-    let total: i32 = 30 + 8 + 2 + 5;
+    // SUMMARY pass=<P> fail=<F>  (P counts the stress rounds and single tests that passed; the exit
+    // code is the failure count — 0 means every wake path is clean.)
     let mut line = [0u8; 48];
     let mut p = 0;
     macro_rules! put { ($s:expr) => { for &b in $s { line[p] = b; p += 1; } } }
@@ -1086,7 +1091,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
         while e > 0 { d[k] = b'0' + (e % 10) as u8; e /= 10; k += 1; }
         while k > 0 { k -= 1; line[p] = d[k]; p += 1; }
     }} }
-    put!(b"SUMMARY pass="); num!(total - failures);
+    put!(b"SUMMARY pass="); num!(PASSED);
     put!(b" fail="); num!(failures);
     line[p] = b'\n'; p += 1; line[p] = 0;
     puts(line.as_ptr());

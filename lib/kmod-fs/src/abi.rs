@@ -536,6 +536,7 @@ pub type FdChrdevFn = unsafe extern "C" fn(i32, i64, *mut KChrFd) -> i32;
 
 pub mod sys_fsk {
     use super::*;
+    #[allow(improper_ctypes)] // `Cred` is repr(C); what is left is its id map's `(u32, u32, u32)`
     extern "C" {
         /// The kernel's page cache table. Never null; valid forever.
         pub fn kapi_kstore_ops() -> *const KStoreOps;

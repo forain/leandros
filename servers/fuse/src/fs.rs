@@ -3,7 +3,9 @@
 //! server sends is checked before it reaches the generic layer (unknown node ids, type changes,
 //! generation changes, malformed names, symlink targets with NUL, over-long replies).
 use alloc::collections::BTreeMap;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
+#[cfg(feature = "kernel")]
+use alloc::sync::Weak;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use fscore::*;

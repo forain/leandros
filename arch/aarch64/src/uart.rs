@@ -71,6 +71,7 @@ const ICR:  usize = 0x044;
 const RSR:  usize = 0x004; // RSR on read, ECR on write
 const IFLS: usize = 0x034;
 /// LCRH.FEN: enable the 32-entry FIFOs. Without it the PL011 holds ONE byte.
+#[cfg(feature = "rpi5")]
 const LCRH_FEN: u32 = 1 << 4;
 /// DR error bits that travel with each received byte.
 const DR_OE: u32 = 1 << 11;

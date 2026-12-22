@@ -24,6 +24,12 @@ fn smbus_arg(m: &Mem, at: usize, rw: u8, cmd: u8, sz: u32, data: &[u8]) {
     m.put(at + 64, data);
 }
 
+/// `DEV_WRITE` (the write policy) and the adapter table are shared: one test at a time.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static M: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    M.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn stub() -> std::sync::Arc<Adapter> {
     let nr = register("stub", true, 0, Box::new(Stub::new())).unwrap();
     get(nr).unwrap()
@@ -31,6 +37,7 @@ fn stub() -> std::sync::Arc<Adapter> {
 
 #[test]
 fn policy_matrix() {
+    let _s = serial();
     // SPD and 0x08-0x0B: refused for every origin, knob or not.
     for dw in [false, true] {
         assert_eq!(smbus_policy(true, Origin::User, dw, 0x50, SMBUS_WRITE, size::BYTE_DATA), EPERM);
@@ -56,6 +63,7 @@ fn policy_matrix() {
 
 #[test]
 fn ioctl_funcs_and_slave() {
+    let _s = serial();
     let a = stub();
     let m = Mem::new();
     let mut st = OpenState::default();
@@ -77,6 +85,7 @@ fn ioctl_funcs_and_slave() {
 
 #[test]
 fn smbus_reads_and_refused_writes() {
+    let _s = serial();
     let a = stub();
     let m = Mem::new();
     let mut st = OpenState::default();
@@ -126,6 +135,7 @@ fn smbus_reads_and_refused_writes() {
 
 #[test]
 fn rdwr_and_raw_need_i2c_func() {
+    let _s = serial();
     let a = stub();
     let m = Mem::new();
     let mut st = OpenState::default();
@@ -142,6 +152,7 @@ fn rdwr_and_raw_need_i2c_func() {
 
 #[test]
 fn unregister_gives_enodev() {
+    let _s = serial();
     let a = stub();
     let m = Mem::new();
     let mut st = OpenState::default();
@@ -165,6 +176,7 @@ impl Ops for Raw {
 
 #[test]
 fn emulation_message_shapes() {
+    let _s = serial();
     let r = Raw { log: Default::default() };
     let mut d: SmbusData = [0; 34];
     assert_eq!(crate::smbus::emulate(&r, 0x2c, 0, SMBUS_READ, 0x10, size::WORD_DATA, &mut d), 0);
@@ -185,6 +197,7 @@ fn emulation_message_shapes() {
 
 #[test]
 fn raw_write_policy() {
+    let _s = serial();
     let a = Msg { addr: 0x50, flags: 0, buf: vec![1, 2] };
     assert_eq!(msgs_policy(true, Origin::User, true, &[a]), EPERM);
     let r = Msg { addr: 0x50, flags: M_RD, buf: vec![0; 2] };
@@ -214,6 +227,7 @@ fn rdwr_msg(m: &Mem, addr: u16, flags: u16, len: u16) {
 
 #[test]
 fn rdwr_flag_whitelist() {
+    let _s = serial();
     let nr = register("raw", false, 0, Box::new(RawOps)).unwrap();
     let a = get(nr).unwrap();
     let m = Mem::new();
@@ -246,6 +260,7 @@ fn rdwr_flag_whitelist() {
 
 #[test]
 fn smbus_owned_write_busy_and_copy_sizes() {
+    let _s = serial();
     let a = stub();
     let m = Mem::new();
     let mut st = OpenState::default();

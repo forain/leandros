@@ -280,6 +280,41 @@ unsafe fn perf4() {
     }
 }
 
+/// `Cached:` of /proc/meminfo in kB (page cache of every file system).
+unsafe fn cached_kb() -> i64 {
+    let mut b = [0u8; 2048];
+    let n = slurp(b"/proc/meminfo\0", &mut b).max(0) as usize;
+    let k = b"\nCached:";
+    let Some(at) = b[..n].windows(k.len()).position(|w| w == k) else { return -1 };
+    let mut i = at + k.len();
+    while i < n && b[i] == b' ' { i += 1; }
+    num_at(&b, &mut i) as i64
+}
+
+/// The pages of a file that is open when its mount is detached, or whose daemon is dead, go with the mount.
+unsafe fn umount_frees_cache() {
+    // Filled here: in .data it would make this program too big for the exec tests' `BINBUF`.
+    static mut CH: [u8; 1 << 20] = [0; 1 << 20];
+    (*(&raw mut CH)).fill(0x5a);
+    for (name, dead) in [(&b"fuse4_detach_open_file_frees_cache"[..], false), (&b"fuse4_umount_dead_daemon_frees_cache"[..], true)] {
+        let Some(p) = mount4(MB, true, 2) else { verdict(name, false); continue };
+        let c0 = cached_kb();
+        let f = open_in(MB, b"big", O_RDWR);
+        let mut ok = f >= 0;
+        for _ in 0..32 { ok &= write(f, (&raw const CH).cast::<u8>(), 1 << 20) == 1 << 20; }
+        ok &= syscall1(nr4::FSYNC, f as usize) == 0;
+        let c1 = cached_kb();
+        if dead { kill_child(p); }
+        let u = umount2(b"/tmp/fusemnt4b\0".as_ptr(), 2);
+        close(f);
+        if !dead { kill_child(p); }
+        let mut c2 = cached_kb();
+        for _ in 0..50 { if c2 < c0 + 8192 { break; } usleep(100_000); c2 = cached_kb(); }
+        say(b"  cached kB before="); num(c0); say(b" written="); num(c1); say(b" after umount="); num(c2); say(b"\n");
+        verdict(name, ok && u == 0 && c1 > c0 + 24576 && c2 < c0 + 8192);
+    }
+}
+
 pub unsafe fn phase4() {
     // The binary the daemon serves for the exec tests (this very program).
     let n = slurp(b"/bin/fusetest\0", &mut *(&raw mut BINBUF));
@@ -541,6 +576,7 @@ pub unsafe fn phase4() {
         kill_child(pc);
         umount2(b"/tmp/fusemnt4a\0".as_ptr(), 0);
     } }
+    umount_frees_cache();
     perf4();
     let _ = syscall3;
 }

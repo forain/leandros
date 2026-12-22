@@ -1,5 +1,6 @@
 //! CMP / TEST flag semantics of the D4 emulator against the host CPU: every case is also executed natively
 //! (inline asm + pushfq) and the six arithmetic status flags must be identical, for 8/16/32/64-bit operands.
+#![cfg(target_arch = "x86_64")] // the reference is the host CPU itself
 use kvm::x86::emul::*;
 
 struct Rng(u64);
