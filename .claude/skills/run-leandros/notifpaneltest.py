@@ -64,9 +64,9 @@ try:
     cb.SER = cb.Serial()
     sh("mkdir -p /usr/libexec/lrf", 15)
     if os.environ.get("NP_WRAP_PANEL", "1") == "1":   # exec wrappers: timestamped RUST_LOG=info logs of both handshake ends
-      sh("[ -e /usr/libexec/lrf/cosmic-panel ] || mv /bin/cosmic-panel /usr/libexec/lrf/cosmic-panel; "
-       "printf '#!/bin/sh\\nRUST_LOG=info exec /usr/libexec/lrf/cosmic-panel \"$@\" >>/tmp/cosmic-panel-$(id -u).log 2>&1\\n' > /bin/cosmic-panel; "
-       "chmod 755 /bin/cosmic-panel", 30)
+      sh("P=$(command -v cosmic-panel); [ -e /usr/libexec/lrf/cosmic-panel ] || mv $P /usr/libexec/lrf/cosmic-panel; "
+       "printf '#!/bin/sh\\nRUST_LOG=info exec /usr/libexec/lrf/cosmic-panel \"$@\" >>/tmp/cosmic-panel-$(id -u).log 2>&1\\n' > $P; "
+       "chmod 755 $P", 30)
     if os.environ.get("NP_WRAP_DAEMON", "1") == "1":
       sh("A=$(command -v cosmic-notifications); echo NDAEMON=$A; [ -e /usr/libexec/lrf/cosmic-notifications ] || mv $A /usr/libexec/lrf/cosmic-notifications; "
        "printf '#!/bin/sh\\nRUST_LOG=info exec /usr/libexec/lrf/cosmic-notifications \"$@\" >>/tmp/cosmic-notifications-$(id -u).log 2>&1\\n' > $A; chmod 755 $A; ls -l $A", 30)

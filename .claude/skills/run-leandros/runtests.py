@@ -63,7 +63,7 @@ Options:
                              kexecsteal host:kexecstealtest.py alone (x86_64 KVM: pv steal/kvmclock records disarmed across a 3-hop kexec chain)
                              kexectryboot host:kexectrybootest.py alone (a kexec'd kernel ignores an inherited leandros.tryboot=1; --reuse-cmdline drops it)
                              kexecacpi host:kexecacpitest.py alone (x86_64: ACPI tables in Reserved RAM > 2 GiB after kexec, own boot)
-                             autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|minimize|notifpanel|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
+                             autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|minimize|notifpanel|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
                              busdact  busd activation contract, no portal (slow service waited for, exit -> Spawn.ChildExited, never claims -> TimedOut at 120 s); ~2.5 min
                              portalshot host:portalshottest.py alone (live COSMIC session: portal Screenshot returns response 0 and a non-empty PNG)
                              stoplock host:stoplocktest.py alone (reboot / power-off / kexec / panic while a stopped CPU holds the GPU, console and heap locks)
@@ -247,6 +247,26 @@ E2FS_CHECK = (
     "t size_restored 'dumpe2fs -h /tmp/e2.img 2>/dev/null | grep -qx \"$__b\"'; "
     "rm -f /tmp/e2.img /tmp/e2.undo; test $__f = 0"
 )
+
+# lane cosmicapkfix: the apk-based COSMIC set. icons: every Icon= of a packaged .desktop resolves through an indexed theme;
+# machine-id: created by the dbus service at boot, same copy under /var/lib/dbus; upgrade: `apk upgrade --simulate` against the
+# live repos leaves our packages alone; reinstall: every package owning a path the image keeps as its own (_ours_win in
+# mkfs-f2fs-populated.py) can be reinstalled (apk fix --reinstall) without "trying to overwrite ... owned by leandros-base";
+# setup: Initial Setup does not autostart, the geoclue user exists. Needs network (apk).
+# The image has no sed, awk, cmp or getent: only brush built-ins, grep, tr, head, tail and cat here.
+_CA_TESTS = (
+    ("icons", r"""dirs=; for x in /usr/share/icons/*/index.theme; do th=${x%/index.theme}; for k in Directories ScaledDirectories; do l=$(grep -m 1 "^$k=" $x | tr -d '\r'); for sd in $(echo "${l#*=}" | tr , ' '); do [ -d $th/$sd ] && dirs="$dirs $th/$sd"; done; done; done; n=0; c=0; for d in /usr/share/applications/*.desktop; do grep -q '^NoDisplay=true' $d && continue; i=$(grep -m 1 '^Icon=' $d); i=${i#Icon=}; [ -n "$i" ] || continue; c=$((c+1)); case $i in /*) [ -e $i ] || { echo MISS $i; n=1; }; continue;; esac; f=0; for sd in $dirs /usr/share/pixmaps; do for e in svg png xpm; do [ -e $sd/$i.$e ] && { f=1; break 2; }; done; done; [ $f = 1 ] || { echo MISS $i; n=1; }; done; echo "$c icons checked"; test $n = 0 && test $c -ge 10"""),
+    ("machine_id", r"""m=$(cat /etc/machine-id); echo "$m" | grep -Eq '^[0-9a-f]{32}$' && [ "$m" = "$(cat /var/lib/dbus/machine-id)" ]"""),
+    ("hicolor_index", r"""test -s /usr/share/icons/hicolor/index.theme"""),
+    ("upgrade_sim", r"""apk update >/dev/null 2>&1; o=$(apk upgrade --simulate 2>&1); echo "$o" | tail -n 3; ! echo "$o" | grep -E '(Upgrading|Installing|Replacing|Purging) (xdg-desktop-portal-leandros|mesa-leandros|cosmic-[a-z-]+-leandros|e2fsprogs-leandros|rpi-ffmpeg|libfprint-validity)'"""),
+    ("portal_version", r"""grep -A1 '^P:xdg-desktop-portal-leandros$' /lib/apk/db/installed | grep -q '^V:1.22.1-'"""),
+    ("reinstall", r"""n=0; for p in cosmic-session xdg-desktop-portal-leandros dbus cosmic-panel cosmic-initial-setup at-spi2-core iso-codes; do o=$(apk fix --reinstall $p 2>&1); r=$?; if [ $r != 0 ] || ! echo "$o" | grep -q "Reinstalling $p " || echo "$o" | grep -q 'trying to overwrite'; then echo "$p rc=$r: $(echo "$o" | tail -n 3)"; n=1; fi; done; test $n = 0"""),
+    ("setup", r"""grep -q '^geoclue:' /etc/passwd && grep -q '^geoclue:' /etc/group"""),
+    ("initial_setup_closed", r"""grep -q '^Hidden=true' /etc/xdg/autostart/com.system76.CosmicInitialSetup.desktop"""),
+)
+import shlex as _shlex
+COSMICAPK_CHECK = ("__f=0; t() { __o=$(eval \"$2\" 2>&1) && echo \"cosmicapk: $1: PASS\" || { echo \"cosmicapk: $1: FAIL: $(echo $__o | tail -c 400)\"; __f=1; }; }; "
+                   + " ".join(f"t {n} {_shlex.quote(c)};" for n, c in _CA_TESTS) + " test $__f = 0")
 
 # lane svc: runit (runsvdir started by init) supervises /etc/service. sshd is up under it; SIGKILL on its supervised pid
 # brings a new one within SVC_N seconds; a service that exits at once is restarted at most about once a second
@@ -542,6 +562,7 @@ SUITES = {
     "svc": [SVC_CHECK],
     "sysbus": [SYSBUS_CHECK],
     "e2fs": [E2FS_CHECK],
+    "cosmicapk": [COSMICAPK_CHECK],
     "priv": ["/bin/privtest"],
     "memtest5": ["/bin/memtest"] * 5,
     "memtest25": ["/bin/memtest"] * 25,
@@ -982,6 +1003,8 @@ SUITES = {
     "ccterm": ["host:virglsessiontest.py ccterm"],
     "bttest": ["host:virglsessiontest.py bttest"],
     "udevhot": ["host:virglsessiontest.py udevhot"],
+    "gpuev": ["host:virglsessiontest.py gpuev"],
+    "gpuevneg": ["host:virglsessiontest.py gpuevneg"],
     "autologin": ["host:autologintest.py"],
     "minimize": ["host:virglsessiontest.py minimize"],
     "notifpanel": ["host:virglsessiontest.py notifpanel"],

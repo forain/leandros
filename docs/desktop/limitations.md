@@ -82,8 +82,8 @@ this page is the explanation.
   a device and the clients fall back to tiny-skia with a banner; the compositor still renders
   on the GPU. The Mac's default QEMU now provides GLES 3.1, so this is a fallback for unusual
   hosts rather than the Mac's normal path.
-- **No Xwayland.** It is not shipped, and cosmic-comp is always started with
-  `--no-xwayland`.
+- **No Xwayland.** The package is in the image as a dependency of cosmic-session, but it is
+  switched off (`COSMIC_DISABLE_XWAYLAND=1` in the session profile, `--no-xwayland` for the greeter).
 - **A virgl client that hits `EMFILE` while submitting loses its GPU context**, as on Linux.
   The defence is fd headroom (512 descriptors per process), not a different failure mode.
 
