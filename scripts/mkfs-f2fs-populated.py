@@ -10,6 +10,8 @@ import struct
 import sys
 import os
 import subprocess
+import stepcache
+stepcache.trace()   # build-all.sh skips the packer when nothing it read or looked for has changed
 import imgmanifest
 import soundfont
 import cosmicapk_check

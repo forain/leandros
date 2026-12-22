@@ -48,6 +48,8 @@ Options:
                              failevid  host:failevidtest.py (failing suites leave <out>/fail/<NN>-<name>/ evidence)
                              kerneltag host:kerneltagtest.py (the build tag is written after the link: every kernel file, uname -v, banner; one boot)
                              fastbuild host:fastbuildtest.py (host only: a second build compiles nothing and takes seconds; every kind of kernel input compiles the kernel again, nothing else does)
+                             fastbuildfull host:fastbuildtest.py --full (the same with every program and the root image; build machines only)
+                             stepaudit host:stepaudittest.py (Linux build machines: every build step under strace reads only what it declared as input)
                              harness   host:harnesstest.py (line-buffering, auto -D on host tracing, quoted-command survival)
                              nvmeebs  host:nvmeebstest.py alone (Amazon EBS NVMe quirks via nvme.quirks=amzn: by-id links, writable root, 300 s stall cap)
                              stdev    host:stdevtest.py alone (two cloned f2fs mounts: distinct st_dev, cp -a works)
@@ -980,6 +982,9 @@ SUITES = {
     "kerneltag": ["host:kerneltagtest.py"],
     # lane fastbuild: an unchanged tree compiles nothing, each kind of kernel input does (private copy of the tree, no boot, ~8 min).
     "fastbuild": ["host:fastbuildtest.py"],
+    "fastbuildfull": ["host:fastbuildtest.py --full"],
+    # a file a build step reads but does not declare would let a stale output through (strace of a build, ~20 min: nightly).
+    "stepaudit": ["host:stepaudittest.py"],
     "failevid": ["host:failevidtest.py"],
     "stdev": ["host:stdevtest.py"],
     "f2fsnid": ["host:f2fsnidtest.py"],
@@ -1247,6 +1252,7 @@ HOST_TIMEOUTS = {"usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsrecov.py": 1800,
                  "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 HOST_TIMEOUTS["stoplocktest.py"] = 1500
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
+HOST_TIMEOUTS["stepaudittest.py"] = 7200
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["fatmodtest.py"] = 5400
 HOST_TIMEOUTS["batlowtest.py"] = 1500  # own line: the table above conflicts in every merge

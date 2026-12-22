@@ -2,19 +2,24 @@
 """An unchanged tree builds in seconds, and a change builds only what depends on it (lane fastbuild). Host only, no boot.
 
 In a private copy of the tree (the tree under test is not touched):
-  * a build, then a second one: it compiles nothing, leaves the kernels as they were and stays under LIMIT
+  * scripts/stepcache_test.py: every kind of input and output damage runs a step again
+  * a build, then a second one: it compiles nothing, runs no step, leaves every image as it was and stays under LIMIT
   * a new build tag (what a commit of tests or docs changes): no compile and no link
-  * one kernel source touched: only the kernel crate compiles
+  * one kernel source touched: only the kernel crate compiles, only the images that hold the kernel are made again
   * each kind of kernel input (source, assembly, embedded file, both linker scripts, target spec, linker wrapper, a
     dependency's manifest) compiles the kernel again, also when the changed file has an old time, and a
     changed direct-boot linker script reaches the shipped file; a new time alone, a
     document or a program does not. The compile is stopped at once
   * the build-id of a build with modules follows every kind of module input; a missing direct-boot kernel is linked again
-KMOD_ONLY=1 (kernel, modules, initrd, boot image) is what any machine with a built tree can do.
-Usage: fastbuildtest.py [aarch64|x86_64]
+  * with --full also: one line in one program: only that program and the root image are built, and for one file of each
+    kind exactly the expected steps would run
+The default form uses KMOD_ONLY=1 (kernel, modules, initrd, boot image), which any machine with a built tree can do;
+--full builds everything and needs the sibling checkouts of a build machine.
+Usage: fastbuildtest.py [--full] [aarch64|x86_64]
 """
 import hashlib
 import os
+import json
 import re
 import shutil
 import signal
@@ -38,13 +43,14 @@ def check(name, ok, detail=""):
 class Build:
     n = 0
 
-    def __init__(self, var, arch, **env):
+    def __init__(self, var, arch, full, **env):
         Build.n += 1
         log = os.path.join(var, f"fastbuild-{Build.n}.log")
         e = dict(os.environ, LEANDROS_APK_LOCKED="1", BUILD_JOBS="2", **env)
-        for k in ("KMOD_TEST", "KMOD_EXTRA"):
+        for k in ("KMOD_ONLY", "KMOD_TEST", "KMOD_EXTRA", "LEANDROS_STEP_CACHE"):
             e.pop(k, None)
-        e["KMOD_ONLY"] = "1"
+        if not full:
+            e["KMOD_ONLY"] = "1"
         t = time.time()
         with open(log, "w") as f:
             self.rc = subprocess.run(["./scripts/build-all.sh", "--arch", arch], cwd=var, env=e, stdout=f,
@@ -53,7 +59,8 @@ class Build:
         with open(log, errors="replace") as f:
             self.log = f.read()
         self.crates = sorted(set(re.findall(r"^ +Compiling (\S+) v", self.log, re.M)))
-        print(f"  build {Build.n}: rc {self.rc}, {self.secs:.0f} s, compiled {self.crates}", flush=True)
+        self.steps = sorted(set(re.findall(rf"^  (\S+)-{arch}: runs \(", self.log, re.M)))
+        print(f"  build {Build.n}: rc {self.rc}, {self.secs:.0f} s, compiled {self.crates}, steps {self.steps}", flush=True)
         if self.rc:
             print(self.log[-1500:])
 
@@ -67,7 +74,8 @@ def digest(f):
 
 def images(var, arch):
     out = {}
-    for f in (f"target/final-{arch}/kernel", f"target/final-{arch}/kernel-direct", f"target/final-{arch}/kernel-direct.bin"):
+    for f in (f"target/final-{arch}/kernel", f"target/final-{arch}/kernel-direct", f"target/final-{arch}/kernel-direct.bin",
+              f"initrd-{arch}.cpio", f"leandros-limine-{arch}.img", f"f2fs-data0-{arch}.img"):
         p = os.path.join(var, f)
         if os.path.isfile(p):
             with open(p, "rb") as fh:
@@ -254,8 +262,62 @@ def nvidia_archive(var):
     check("nvidia_crate_rebuilt_after_other_content_with_an_old_time", compiles())
 
 
+def step_triggers(var, arch):
+    """Which recorded steps would run after one file changed, against what depends on that file."""
+    every = sorted(f[:-5] for f in os.listdir(os.path.join(var, "target/steps")) if f.endswith(f"-{arch}.json"))
+
+    def due():
+        out = set()
+        for n in every:
+            with open(os.path.join(var, "target/steps", n + ".json")) as f:
+                rec = json.load(f)["inputs"]["env"]
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("LEANDROS_", "CARGO_", "RUST", "CC"))}
+            env.update({k: v for k, v in rec.items() if v is not None})
+            r = subprocess.run([sys.executable, "scripts/stepcache.py", "why", n], cwd=var, env=env, capture_output=True, text=True,
+                               errors="replace")
+            if r.stdout.strip() != "nothing changed":
+                out.add(n[:-len(arch) - 1])
+        return out
+    check("no_step_is_due_after_a_build", not due(), due())
+    patch = "ports/busd/" + sorted(f for f in os.listdir(os.path.join(var, "ports/busd")) if f.endswith(".patch"))[0]
+    names = {n[:-len(arch) - 1] for n in every}
+    for kind, path, want in (
+            ("program_source", "userland/sshd/src/main.rs", {"sshd"}),
+            ("program_lock_file", "userland/nmtest/Cargo.lock", {"nmtest"}),
+            ("program_build_script", "userland/blanktest/build.sh", {"blanktest"}),
+            ("shared_library_source", "lib/instsetup/src/lib.rs", {"leandros-install", "userland"}),
+            ("c_source", "userland/udptest/udptest.c", {"userland"}),
+            ("c_header", "userland/vcpucanary.h", {"userland"}),
+            ("c_source_elsewhere", "scripts/ec2bench/ec2bench.c", {"userland"}),
+            ("embedded_file_elsewhere", "drivers/src/rpi_hevc/testdata/intra.crc", {"userland"}),
+            ("patch", patch, {"dbus", "root"}),
+            ("session_bus_file", "ports/dbus/session-pkg/session.conf", {"dbus", "root"}),
+            ("sysbus_source", "ports/sysbus/src/main.rs", {"dbus", "root"}),
+            ("package_lock", f"ports/alpine/{arch}.lock", {"root"}),
+            ("packer", "scripts/apkdb.py", {"root"}),
+            ("packed_file", "ports/sudo-rs/data/sudoers", {"root"}),
+            ("kernel_file", f"target/final-{arch}/kernel", {"disk", "root"}),
+            ("initrd", f"initrd-{arch}.cpio", {"disk", "root"}),
+            ("boot_config", "limine/limine.conf", {"disk"}),
+            ("linker_wrapper", f"scripts/linker-{arch}-musl.sh", names),
+            ("toolchain_pin", "rust-toolchain.toml", names),
+            ("build_script", "scripts/build-all.sh", names),
+            ("kernel_source", "kernel/src/syscall.rs", set()),
+            ("document", "docs/kernel/boot.md", set()),
+            ("host_test", ".claude/skills/run-leandros/harnesstest.py", set())):
+        with Edited(var, path, "\n"):
+            got = due()
+        check(f"steps_due_after_{kind}_change", got == want, f"due {sorted(got)}, want {sorted(want)}")
+
+
 def main(argv):
-    arch = argv[0] if argv else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
+    full = "--full" in argv
+    rest = [a for a in argv if a != "--full"]
+    arch = rest[0] if rest else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
+    r = subprocess.run([sys.executable, os.path.join(SRC, "scripts/stepcache_test.py")], capture_output=True, text=True, errors="replace")
+    check("step_cache_rules", r.returncode == 0, "\n".join(l for l in (r.stdout + r.stderr).splitlines() if not l.startswith("PASS")))
+    r = subprocess.run([os.path.join(SRC, "scripts/test-build-guards.sh")], capture_output=True, text=True, errors="replace")
+    check("build_script_guards", r.returncode == 0, r.stdout + r.stderr)
 
     # beside the tree: on the same disk (reflink) and with the same siblings
     var = os.path.join(os.path.dirname(SRC), f".{os.path.basename(SRC)}-fastbuild-{os.environ.get('LEANDROS_RUN_ID', os.getpid())}")
@@ -269,27 +331,35 @@ def main(argv):
         if r.returncode:
             return 1
         env = {"LEANDROS_KERNEL_TAG": "fastbuild-1"}
-        b = Build(var, arch, **env)
+        if full and "LEANDROS_M5_SHIP" not in os.environ:   # not the ship tree other builds write to
+            ship = os.path.join(var, ".m5-ship")
+            shutil.copytree(os.path.expanduser("~/code/leandros-artifacts/m5-session-ship"), ship, symlinks=True)
+            env["LEANDROS_M5_SHIP"] = ship
+        b = Build(var, arch, full, **env)
         check("first_build", b.rc == 0)
         if b.rc:
             return 1
         before = images(var, arch)
-        b = Build(var, arch, **env)
+        b = Build(var, arch, full, **env)
         check("second_build_compiles_nothing", b.rc == 0 and not b.crates, b.crates)
+        check("second_build_runs_no_step", not b.steps, b.steps)
         check(f"second_build_under_{LIMIT}_s", b.secs < LIMIT, f"{b.secs:.0f} s")
-        check("second_build_leaves_the_kernels", images(var, arch) == before)
+        check("second_build_leaves_the_images", images(var, arch) == before)
 
+        holders = ["disk"] + (["root"] if full else [])   # the images with a kernel in them
         env["LEANDROS_KERNEL_TAG"] = "fastbuild-2"
         append(var, "docs/kernel/boot.md", "\n")
         append(var, ".claude/skills/run-leandros/harnesstest.py", "\n")
-        b = Build(var, arch, **env)
+        b = Build(var, arch, full, **env)
         check("new_tag_compiles_nothing", b.rc == 0 and not b.crates, b.crates)
+        check("new_tag_makes_only_images", b.steps == holders, b.steps)
         with open(os.path.join(var, f"target/final-{arch}/kernel"), "rb") as f:
             check("new_tag_is_in_the_kernel", b"fastbuild-2\0" in f.read())
 
         append(var, "kernel/src/buildtag.rs", "\n// touched\n")
-        b = Build(var, arch, **env)
+        b = Build(var, arch, full, **env)
         check("kernel_change_compiles_only_the_kernel", b.rc == 0 and b.crates == ["kernel"], b.crates)
+        check("kernel_change_makes_only_images", set(b.steps) <= set(holders), b.steps)
         kernel_triggers(var, arch, env, clone)
         module_digest(var, arch)
         kept_tree_modules(var, arch)
@@ -299,17 +369,24 @@ def main(argv):
         deps = os.path.join(var, f"target/build-{arch}-standard/{arch}-unknown-kernel/release/deps")
         for f in [f for f in os.listdir(deps) if f.endswith(".direct")]:
             os.unlink(os.path.join(deps, f))
-        b = Build(var, arch, **env)
+        b = Build(var, arch, full, **env)
         check("missing_direct_kernel_is_linked_again", b.rc == 0 and b.crates == ["kernel"] and images(var, arch) == before, b.crates)
+        if full:
+            step_triggers(var, arch)
+            append(var, "userland/grep/src/main.rs", "\n// touched\n")
+            b = Build(var, arch, full, **env)
+            check("program_change_compiles_only_the_program", b.rc == 0 and len(b.crates) == 1, b.crates)
+            check("program_change_runs_only_its_steps", set(b.steps) <= {"grep", "root"} and "grep" in b.steps, b.steps)
         # The standard kernel stays the same here: the shipped direct kernel has to be the one of the new script all the same.
         direct = f"target/final-{arch}/kernel-direct"
         with Edited(var, f"linkers/{arch}-direct.ld", "\nfastbuild_probe = 0x1234;\n"):
-            b = Build(var, arch, **env)
+            b = Build(var, arch, full, **env)
             now = images(var, arch)
+            want = sorted([direct, direct + ".bin"] + ([f"f2fs-data0-{arch}.img"] if full else []))   # its build-id changes too
             changed = sorted(f for f in before if now.get(f) != before[f])
             with open(os.path.join(var, direct), "rb") as f:
                 check("direct_linker_script_change_reaches_the_shipped_kernel", b.rc == 0 and b"fastbuild_probe" in f.read()
-                      and changed == [direct, direct + ".bin"], changed)   # its build-id differs, so the flat file does too
+                      and changed == want, changed)
     finally:
         shutil.rmtree(var, ignore_errors=True)
     print("fastbuildtest: " + ("FAIL" if fails else "PASS"))

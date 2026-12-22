@@ -229,12 +229,8 @@ create_initrd() {
         cp -R "$ROOT_DIR/target/kmod/$arch/initrd/." "$temp_dir/"
     fi
 
-    (
-        cd "$temp_dir" || exit 1
-        find . -print0 | cpio -0 -o -H newc > "$ROOT_DIR/$initrd_name"
-        # gzip -c "$ROOT_DIR/$initrd_name" > "$ROOT_DIR/$initrd_name.gz"
-        cp "$ROOT_DIR/$initrd_name" "$ROOT_DIR/$initrd_name.gz"
-    )
+    python3 "$ROOT_DIR/scripts/mkinitrd.py" "$temp_dir" "$ROOT_DIR/$initrd_name"
+    cp "$ROOT_DIR/$initrd_name" "$ROOT_DIR/$initrd_name.gz"   # not compressed: the kernel's parser reads plain cpio only
 
     rm -rf "$temp_dir"
 }
@@ -519,7 +515,12 @@ create_disk_image() {
     rm -f "$temp_fat"
     
     if [[ "$arch" == "x86_64" ]]; then
-        "$limine_dir/limine" bios-install "$image_name" >/dev/null 2>&1 || true
+        if [[ ! -x "$limine_dir/limine" ]]; then   # the binary release has its source only; step() sees the tool appear
+            echo "  no $limine_dir/limine: $image_name boots with UEFI only"
+        elif ! "$limine_dir/limine" bios-install "$image_name" >/dev/null 2>&1; then
+            echo "⚠️  limine bios-install failed: $image_name boots with UEFI only"
+            [[ -z "${STEP_NAME:-}" ]] || : > "$ROOT_DIR/target/steps/$STEP_NAME.failed"
+        fi
     fi
 
     convert_to_vdi "$arch"
@@ -638,6 +639,7 @@ port_failed() {
     case ",${LEANDROS_OPTIONAL_PORTS:-}," in
         *",$port,"*)
             echo "⚠️  port $port FAILED for $arch ($why); allowed by LEANDROS_OPTIONAL_PORTS"
+            [[ -z "${STEP_NAME:-}" ]] || : > "$ROOT_DIR/target/steps/$STEP_NAME.failed"   # step() records no success
             return 0 ;;
     esac
     echo "❌❌ build-all: port '$port' FAILED for $arch ($why)." >&2
@@ -1301,7 +1303,12 @@ stage_dbus_session() {
     # One job per port (BUILD_JOBS>1 runs them concurrently; they are independent builds with their own
     # target dirs). busd then sysbus stay in one job: sysbus's .service files land in the busd package dir.
     echo "🚌 Building + staging D-Bus session package ($arch)..."
-    par_run port_busd_sysbus _dbus_ports "$arch"
+    local ship="${LEANDROS_M5_SHIP:-$HOME/code/leandros-artifacts/m5-session-ship}/$arch/usr"
+    par_run port_busd_sysbus step "dbus-$arch" --own ports/sysbus/target --own ports/busd/.work/busd-0.5.0 --in ports/busd --in ports/dbus --crate ports/sysbus \
+        --depinfo "ports/sysbus/target/$arch-unknown-linux-musl/release/*.d" \
+        --out "$ship/libexec/busd" --out "$ship/bin/dbus-run-session" --out "$ship/share/dbus-1" \
+        --out "$ship/libexec/leandros-sysbus" --out "$ship/libexec/leandros-pk-helper" --out "$ship/bin/busctl" --out "$ship/bin/pkcon" \
+        -- _dbus_ports "$arch"
     # Alpine appstream snapshot for cosmic-store's PackageKit backend (kept when fresh or offline).
     par_run port_appstream _port_step appstream-alpine "$arch" "cosmic-store would list no Alpine apps"
     # COSMIC itself comes from Alpine/leandros-apk packages (ports/alpine/world: cosmic-leandros). The per-component
@@ -1344,8 +1351,14 @@ for _tc_arch in aarch64 x86_64; do
     python3 -I ./scripts/toolchain/sysroot_guard.py wipe "$_tc_arch" "$ROOT_DIR" || { echo "❌ sysroot guard failed for $_tc_arch" >&2; exit 1; }
 done
 
+# The compilers and the sysroot are inputs of every step below and do not change from here on: looked at once.
+unset LEANDROS_STEP_TOOLCHAIN   # not one from outside
+LEANDROS_STEP_TOOLCHAIN="$(python3 "$ROOT_DIR/scripts/stepcache.py" toolchain)"
+export LEANDROS_STEP_TOOLCHAIN
+
 # --- per-phase timing; BUILD_JOBS>1 runs the independent per-arch builds concurrently (see par_run) ---
 BUILD_T0=$SECONDS
+rm -f "$ROOT_DIR/target/steps/audit-failed"
 # Independent steps (the kernel, the ports of stage_dbus_session) run side by side: 2 jobs by default on a machine
 # with at least 4 CPUs; BUILD_JOBS=1 restores the one-after-another order of the steps.
 if [[ -z "${BUILD_JOBS:-}" ]]; then
@@ -1360,6 +1373,56 @@ phase() { # <name> <cmd...>: run it, print its wall time (the status is the comm
     # With errexit live the first failing command aborts the build; the EXIT trap names $PHASE_CUR.
     "$@"
     echo "⏱ phase $n: $((SECONDS - t))s (rc=0, build total $((SECONDS - BUILD_T0))s)"
+}
+# step <name> <options> -- <cmd...>: run <cmd> unless its inputs and outputs are those of its last good run
+# (scripts/stepcache.py has the options and the rules).
+# --own DIR (repeatable) names a build directory only this step uses.
+# LEANDROS_STEP_AUDIT=1 (Linux, suite stepaudit) empties the --own directories, runs every step under strace and fails
+# the build at its end when a step read a file it does not declare: such a file could change without the step running again.
+step() {
+    local STEP_NAME="$1" opts=() own=(); shift
+    while [[ "$1" != "--" ]]; do
+        if [[ "$1" == --own ]]; then own+=("$2"); else opts+=("$1" "$2"); fi
+        shift 2
+    done
+    shift
+    if [[ "${LEANDROS_STEP_AUDIT:-}" == 1 ]]; then
+        step_audit "$@"
+        return
+    fi
+    if python3 "$ROOT_DIR/scripts/stepcache.py" check "$STEP_NAME" "${opts[@]}" -- "$@"; then return 0; fi
+    LEANDROS_STEP_TRACE="$ROOT_DIR/target/steps/$STEP_NAME.trace" "$@"
+    step_record
+}
+step_record() { # a failure the build goes on after (an optional port, limine bios-install) is no good run: try again next time
+    if [[ -f "$ROOT_DIR/target/steps/$STEP_NAME.failed" ]]; then
+        rm -f "$ROOT_DIR/target/steps/$STEP_NAME.failed"
+        echo "  $STEP_NAME: not recorded, a part that may fail did"
+    else
+        python3 "$ROOT_DIR/scripts/stepcache.py" record "$STEP_NAME"
+    fi
+}
+step_audit() {
+    local d log="$ROOT_DIR/target/steps/$STEP_NAME.strace"
+    for d in ${own[@]+"${own[@]}"}; do rm -rf "${ROOT_DIR:?}/$d"; done
+    local LEANDROS_PORTS_CACHE="$ROOT_DIR/target/steps/ports-cache-$STEP_NAME"   # the shared build directories start empty too
+    export LEANDROS_PORTS_CACHE
+    rm -rf "$LEANDROS_PORTS_CACHE"
+    LEANDROS_STEP_CACHE=0 python3 "$ROOT_DIR/scripts/stepcache.py" check "$STEP_NAME" "${opts[@]}" -- "$@" || true
+    # the step is a function of this script: a new shell under strace gets the functions and variables of this one
+    { declare -p | grep -vE '^declare -[-a-zA-Z]*r|^declare -[-a-zA-Z]* (BASH|FUNCNAME|DIRSTACK|GROUPS|PIPESTATUS|EPOCH|SECONDS|RANDOM|SRANDOM|LINENO|_=)'
+      declare -f; echo 'set -eo pipefail; "$@"'; } > "$log.sh"
+    LEANDROS_STEP_TRACE="$ROOT_DIR/target/steps/$STEP_NAME.trace" \
+        strace -f --seccomp-bpf -qq -y -s 4096 -e signal=none -e trace=open,openat,creat,execve,rename,renameat,renameat2,link,linkat,symlink,symlinkat,mkdir,mkdirat,stat,lstat,newfstatat,statx,access,faccessat,faccessat2,readlink,readlinkat \
+        -o "$log" bash "$log.sh" "$@"
+    step_record
+    python3 "$ROOT_DIR/scripts/stepcache.py" audit "$STEP_NAME" "$log" || echo "$STEP_NAME" >> "$ROOT_DIR/target/steps/audit-failed"
+    rm -f "$log" "$log.sh"
+}
+# crate_step <dir> <cmd...>: step for a musl program with a package and a target directory of its own
+crate_step() {
+    local t="$1/target/$arch-unknown-linux-musl/release"
+    step "$(basename "$1")-$arch" --crate "$1" --depinfo "$t/*.d" --out "$t/*" --own "$1/target" -- "${@:2}"
 }
 PAR_DIR="${TMPDIR:-/tmp}/build-all-par.$$"; PAR_NAMES=()
 par_run() { # <name> <cmd...>: like phase, but in the background when BUILD_JOBS > 1 (log shown by par_wait)
@@ -1415,7 +1478,12 @@ for arch in "${ARCHS[@]}"; do
     # The kernel reads no userland or port output (create_initrd, later, does): it builds in the background from
     # the start, and par_wait (end of stage_dbus_session) collects it. It is the longest single step.
     par_run kernel build_kernel "$arch"
-    phase build_userland build_userland "$arch"
+    # packages under userland/ with a build.sh of their own are no members of the userland workspace
+    ul_opts=(); for f in userland/*/build.sh; do ul_opts+=(--except "$(dirname "$f")"); done
+    [[ "$arch" == x86_64 ]] && ul_opts+=(--out "userland/target/x86_64-unknown-leandros/release/*")
+    phase build_userland step "userland-$arch" --crate userland "${ul_opts[@]}" --in scripts/ec2bench --in targets --own userland/target \
+        --depinfo "userland/target/$arch-unknown-none/release/*.d" --depinfo "userland/target/$arch-unknown-linux-musl/release/*.d" \
+        --out "userland/target/$arch-unknown-none/release/*" -- build_userland "$arch"
     phase build_doom build_doom "$arch"
     phase build_floattest build_floattest "$arch"
     phase build_memcpybench build_memcpybench "$arch"
@@ -1429,29 +1497,29 @@ for arch in "${ARCHS[@]}"; do
     phase build_bottom build_bottom "$arch"
     phase build_brush build_brush "$arch"
     phase build_coreutils build_coreutils "$arch"
-    phase build_spawnwedge build_spawnwedge "$arch"
-    phase build_killmt build_killmt "$arch"
-    phase build_futextest build_futextest "$arch"
-    phase build_mmapfixrace build_mmapfixrace "$arch"
-    phase build_tlbreuse build_tlbreuse "$arch"
-    phase build_schedstress build_schedstress "$arch"
-    phase build_nmtest build_nmtest "$arch"
-    phase build_procmax build_procmax "$arch"
-    phase build_taskmaxtest build_taskmaxtest "$arch"
-    phase build_pidwraptest build_pidwraptest "$arch"
-    phase build_oomtest build_oomtest "$arch"
-    phase build_blanktest build_blanktest "$arch"
-    phase build_mintest build_mintest "$arch"
-    phase build_greetdlogin build_greetdlogin "$arch"
-    phase build_claude_run build_claude_run "$arch"
+    phase build_spawnwedge crate_step userland/spawnwedge build_spawnwedge "$arch"
+    phase build_killmt crate_step userland/killmt build_killmt "$arch"
+    phase build_futextest crate_step userland/futextest build_futextest "$arch"
+    phase build_mmapfixrace crate_step userland/mmapfixrace build_mmapfixrace "$arch"
+    phase build_tlbreuse crate_step userland/tlbreuse build_tlbreuse "$arch"
+    phase build_schedstress crate_step userland/schedstress build_schedstress "$arch"
+    phase build_nmtest crate_step userland/nmtest build_nmtest "$arch"
+    phase build_procmax crate_step userland/procmax build_procmax "$arch"
+    phase build_taskmaxtest crate_step userland/taskmaxtest build_taskmaxtest "$arch"
+    phase build_pidwraptest crate_step userland/pidwraptest build_pidwraptest "$arch"
+    phase build_oomtest crate_step userland/oomtest build_oomtest "$arch"
+    phase build_blanktest crate_step userland/blanktest build_blanktest "$arch"
+    phase build_mintest crate_step userland/mintest build_mintest "$arch"
+    phase build_greetdlogin crate_step userland/greetdlogin build_greetdlogin "$arch"
+    phase build_claude_run crate_step userland/claude-run build_claude_run "$arch"
     phase build_sudo_rs build_sudo_rs "$arch"
     phase build_sudotest build_sudotest "$arch"
-    phase build_sshd build_sshd "$arch"
-    phase build_espctl build_espctl "$arch"
-    phase build_shadowfix build_shadowfix "$arch"
-    phase build_leandros_install build_leandros_install "$arch"
+    phase build_sshd crate_step userland/sshd build_sshd "$arch"
+    phase build_espctl crate_step userland/espctl build_espctl "$arch"
+    phase build_shadowfix crate_step userland/shadowfix build_shadowfix "$arch"
+    phase build_leandros_install crate_step userland/leandros-install build_leandros_install "$arch"
     phase build_disktester build_disktester "$arch"
-    phase build_grep build_grep "$arch"
+    phase build_grep crate_step userland/grep build_grep "$arch"
     phase stage_dbus_session stage_dbus_session "$arch"
   fi
     # The initrd is built after the kernel: module blobs are linked against the
@@ -1471,7 +1539,10 @@ for arch in "${ARCHS[@]}"; do
     phase create_initrd create_initrd "$arch"
     # Fail the build when a shipped kernel variant has no lib/modules/<its build-id> (any =m set).
     python3 "$ROOT_DIR/scripts/kmod/bidcheck.py" build "$arch"
-    phase create_disk_image create_disk_image "$arch" "$LIMINE_DIR"
+    disk_out=(--out "leandros-limine-$arch.img"); command -v VBoxManage >/dev/null 2>&1 && disk_out+=(--out "leandros-limine-$arch.vdi")
+    phase create_disk_image step "disk-$arch" --in "target/final-$arch/kernel" --in "initrd-$arch.cpio" --in limine/limine.conf \
+        --in scripts/sparseimg.py --in "$LIMINE_DIR" --in "${LEANDROS_REMOTE_KEY:-$HOME/.ssh/leandros_remote}.pub" \
+        "${disk_out[@]}" -- create_disk_image "$arch" "$LIMINE_DIR"
     [[ "${KMOD_ONLY:-}" == "1" ]] && continue
     echo "💾 Creating populated F2FS images for $arch..."
     # target dirs created by this build carry no stamp yet: they were linked with the current sysroot
@@ -1480,7 +1551,12 @@ for arch in "${ARCHS[@]}"; do
     if [[ "$COSMIC_FROM_SOURCE" != 1 ]]; then
         python3 scripts/alpine-lock.py match "$arch" || { PHASE_CUR="alpine-lock match $arch"; echo "BUILD FAILED: $PHASE_CUR" >&2; exit 1; }
     fi
-    phase mkfs_f2fs_populated python3 scripts/mkfs-f2fs-populated.py "f2fs-data0-$arch.img" "$arch"
+    # The packer reports what it read. The image also names the revision (aarch64 /boot/pi/*/info).
+    root_out=(--out "f2fs-data0-$arch.img" --out "f2fs-data0-$arch.img.gpu")
+    [[ "${LEANDROS_IMAGE_STRICT:-0}" == 0 ]] || root_out+=(--out "f2fs-data0-$arch.img.files")
+    LEANDROS_BUILD_REV="$KTAG_REV" phase mkfs_f2fs_populated step "root-$arch" --trace yes --in "target/final-$arch" --in scripts/f2fslx \
+        "${root_out[@]}" -- \
+        python3 scripts/mkfs-f2fs-populated.py "f2fs-data0-$arch.img" "$arch"
     # The persistent /home volume (vdc): user data, so never rewritten by a
     # build. Created when missing (8 GiB sparse), replaced once when it is an
     # old /data root clone, recreated only on --reset-home.
@@ -1493,5 +1569,9 @@ for arch in "${ARCHS[@]}"; do
         [[ -s "$ROOT_DIR/$f" ]] || { PHASE_CUR="missing final artifact $f"; echo "BUILD FAILED: $PHASE_CUR" >&2; exit 1; }
     done
 done
+
+if [[ -s "$ROOT_DIR/target/steps/audit-failed" ]]; then
+    PHASE_CUR="undeclared inputs of $(tr '\n' ' ' < "$ROOT_DIR/target/steps/audit-failed")"; exit 1
+fi
 
 echo "🎉 Build Complete!"

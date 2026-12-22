@@ -34,13 +34,16 @@ def stage(arch):
     lock, _, _ = lk.read_lock(arch)
     entries, stanzas, pkgs = [], [], []
     owner = {}
-    for name in sorted(lock):
+    names = sorted(lock)
+    for name in names:
+        if not os.path.exists(lk.apk_path(arch, lock[name])):
+            sys.exit("alpinepkgs: %s not in the cache; run alpine-lock.py fetch %s" % (lk.apk_name(lock[name]), arch))
+    unpacked = apkdb.unpack_all([lk.apk_path(arch, lock[n]) for n in names])
+    for name, segs in zip(names, unpacked):
         p = lock[name]
         f = lk.apk_path(arch, p)
-        if not os.path.exists(f):
-            sys.exit("alpinepkgs: %s not in the cache; run alpine-lock.py fetch %s" % (lk.apk_name(p), arch))
         tree = lk.extract_one(arch, p)
-        _size, _gz, _info, members = apkdb.read_apk(f, content=False)
+        _size, _gz, _info, members = apkdb.read_apk(f, content=False, segs=segs)
         for m, _ in members:
             path = "/" + m.name.rstrip("/")
             # linux-pam (via shadow-libs): unix_chkpwd is root:shadow (gid 42 on 3.x, 148 on edge) setgid; no PAM here, image owner stays root
@@ -71,8 +74,8 @@ def stage(arch):
                 else:
                     e.update(kind="file", host=os.path.join(tree, m.name), size=m.size)
             entries.append(e)
-        stanzas.append((name, apkdb.apk_stanza(f)))
-        scripts, globs = apkdb.control_files(f)
+        stanzas.append((name, apkdb.apk_stanza(f, segs=segs)))
+        scripts, globs = apkdb.control_files(f, segs=segs)
         pkgs.append({"name": name, "ver": p["ver"], "chk": p["C"], "scripts": scripts, "globs": globs})
     for e in entries:
         if e["kind"] == "dir" and e["path"] in owner:
