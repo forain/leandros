@@ -977,6 +977,13 @@ pub fn pcp_enable() { PCP_READY.store(true, Ordering::Release); }
 /// `mm.pcp=0`: back to the global lists only (A/B switch).
 pub fn pcp_disable() { PCP_OFF.store(true, Ordering::Release); pcp_drain_all(); }
 
+/// `stop.test_hold=heap`: per-CPU lists off (every allocation needs the
+/// global lists), then take the global lists' lock for good.
+pub fn test_hold() {
+    pcp_disable();
+    core::mem::forget(FREE_LISTS.lock());
+}
+
 fn pcp_pages() -> usize {
     let mut t = 0;
     for p in PCP.iter() { t += p.n.load(Ordering::Relaxed); }

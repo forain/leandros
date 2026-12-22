@@ -3,12 +3,14 @@
 
 The default image has every driver built in, so this test first makes a private variant of the tree
 (reflink copy next to it), writes CONFIG_MODULES=y + VIRTIO_NET/NVME/IWLWIFI/BRCMF=m into the copy's .config and
-builds it (CONFIG_ENA/R8169=m too; QEMU has neither NIC, so they get the load-only smoke) (KMOD_EXTRA=sdhci adds the Pi-only SDHCI module as a load-only fixture). The default build and the
+builds it (CONFIG_ENA/R8169=m too; QEMU has neither NIC, so they get the load-only smoke) (aarch64: KMOD_EXTRA adds the Raspberry Pi modules). The default build and the
 images of the tree under test are never touched. Then, in a QEMU guest with an extra NVMe disk:
   virtio_net  3 unload/load cycles: eth0 gone after rmmod, back after load, DHCP + ping of the gateway each time
   nvme        load, read a known block of the QEMU nvme disk, rmmod refused (EBUSY) while an fd is open,
               rmmod after close, 3 cycles
-  iwlwifi / brcmf / ena / r8169 / nvidia / sdhci   load-only smoke without a device: load, listed with refcount 0, rmmod, gone (x2)
+  Pi modules  aarch64: sdhci, v3d, rpi_hevc, bcm2711_thermal, macb, hdmi_audio on this non-Pi machine, with 4 GiB (the
+              Pi 4 registers are RAM) and in a second boot with 1 GiB (they are nothing): ENODEV and no access
+  iwlwifi / brcmf / ena / r8169 / nvidia   load-only smoke without a device: load, listed with refcount 0, rmmod, gone (x2)
               (nvidia: x86_64 with libnvrm.a only, CONFIG_NVIDIA=m; ENODEV without a GPU; "skipped" line otherwise)
   whole run   no panic / oops / data abort / Zombie in the console log
 Usage: kmodsuitetest.py [arch]   (default $LEANDROS_TEST_ARCH)
@@ -29,6 +31,13 @@ import vartree  # noqa: E402
 vartree.guard(VAR, REPO, arch, keep=False)
 MAGIC = b"KMODSUITE-NVME-BLOCK1-OK"
 fails = []
+# Modules for the Raspberry Pi's fixed register blocks (sdhci as its Pi 4 variant, whose registers are at 0xFE300000).
+# The guest is QEMU `virt`: each has to refuse to load before it touches an address.
+PI_MODS = ("sdhci", "v3d", "rpi_hevc", "bcm2711_thermal", "macb", "hdmi_audio")
+SDHCI_PI4 = 0xFE300000
+# The ones that check the board themselves (macb and hdmi_audio wait for a device the kernel announces). Their ENODEV alone
+# proves nothing: a read of an address with no device can return 0 (HVF, KVM), and the driver then gives up with ENODEV too.
+PI_CHECKED = ("sdhci", "v3d", "rpi_hevc", "bcm2711_thermal")
 
 
 def openrm_lib():
@@ -82,7 +91,7 @@ def build():
         os.unlink(stale)
     with open(os.path.join(VAR, ".config"), "w") as f:
         f.write("CONFIG_MODULES=y\nCONFIG_VIRTIO_NET=m\nCONFIG_NVME=m\nCONFIG_IWLWIFI=m\nCONFIG_BRCMF=m\nCONFIG_ENA=m\nCONFIG_R8169=m\n" + ("CONFIG_NVIDIA=m\n" if NVIDIA_MOD else ""))
-    env = dict(os.environ, KMOD_ONLY="1", KMOD_EXTRA="sdhci" if arch == "aarch64" else "", KMOD_BOARD="raspi4b" if arch == "aarch64" else "", LEANDROS_RUN_ID=f"{rid}-var")
+    env = dict(os.environ, KMOD_ONLY="1", KMOD_EXTRA=" ".join(PI_MODS) if arch == "aarch64" else "", KMOD_BOARD="raspi4b" if arch == "aarch64" else "", LEANDROS_RUN_ID=f"{rid}-var")
     env.pop("KMOD_TEST", None)
     with open(os.path.join(VAR, "kmodsuite-build.log"), "w") as lg:
         r = subprocess.run(["./scripts/build-all.sh", "--arch", arch], cwd=VAR, env=env, stdout=lg,
@@ -124,7 +133,55 @@ def main():
         print("    | " + o.strip().replace("\n", " / ")[-400:], flush=True)
         return o
 
+    def phys(addr, words):
+        """Guest physical memory through the QEMU monitor, or None where the machine has nothing at `addr`."""
+        o = d("qmp", "human-monitor-command", '{"command-line": "xp /%dwx 0x%x"}' % (words, addr), timeout=60)[1]
+        w = [int(x, 16) for x in re.findall(r"\b0x([0-9a-f]{8})\b", o)]
+        return w if len(w) == words else None
+
+    def pi4_untouched(what):
+        """4G: RAM at the Pi 4 SD host's registers without the driver's bring-up values. An ENODEV alone proves nothing: the
+        driver also gave up with ENODEV after it had written reset 0x01 (+0x2F) and clock divider 0xFF (+0x2D) there."""
+        w = phys(SDHCI_PI4, 16)
+        check(f"4G: no SD host register write in the RAM at 0x{SDHCI_PI4:x} {what}", w is not None and w[11] & 0xFF00FF00 != 0x0100FF00,
+              " ".join(f"{x:08x}" for x in w[8:]) if w else "no memory there")
+
+    def pi_mods(mem):
+        """Load every Pi module twice. sdhci reaches the Pi 4 registers through the kernel's RAM mapping: with 1G there is no
+        RAM and an access faults, with 4G it is ordinary RAM and a write goes unnoticed. It is in modules/BOOT, so the boot
+        has already loaded it once. The Pi 5 addresses of the others are never RAM here and an access need not fault: the
+        proof for them is the board check's log line, which it writes before the driver maps anything."""
+        if mem == "4G":
+            pi4_untouched("after the boot-time load")
+        else:
+            check(f"{mem}: nothing at 0x{SDHCI_PI4:x}", phys(SDHCI_PI4, 16) is None)
+        for mod in PI_MODS:
+            for i in (1, 2):
+                refused = f"dmesg | grep -c '.kmod {mod}. .*wrong board: .*no register touched'"
+                o = run(f"a=$({refused}); kmodctl load {mod}; echo LD_RC=$?; n=$(grep '^{mod} ' /proc/modules | wc -l); b=$({refused}); "
+                        "echo REFUSED=$((b-a)); echo LISTED=$((n)); echo SM_END")
+                check(f"{mem}: {mod} #{i} on a machine that is no Pi: ENODEV, not listed",
+                      "No such device" in o and "LISTED=0" in o, o.strip()[-300:])
+                if "LISTED=" not in o:
+                    return   # the guest died in the load: do not wait out the timeouts of the rest
+                if mod in PI_CHECKED:
+                    check(f"{mem}: {mod} #{i} refused by its board check", re.search(r"REFUSED=1\b", o) is not None, o.strip()[-120:])
+                if mod == "sdhci" and mem == "4G":
+                    pi4_untouched(f"after load #{i}")
+        o = run("cat /proc/uptime; echo ALIVE_END")
+        check(f"{mem}: guest alive after the Pi modules", re.search(r"^\d+\.\d+ ", o, re.M) is not None, o.strip()[-120:])
+
+    def console_clean(what):
+        log = d("log", timeout=60)[1]
+        bad = [l for l in log.splitlines() if re.search(r"panic|PANIC|Oops|Data abort|ZOMBIE|STALE REACHED", l)]
+        for l in [l for l in log.splitlines() if "[kmod]" in l][-40:]:
+            open("/tmp/kmodsuite-diag.txt", "a").write("kmodlog " + l.strip()[:200] + "\n")
+            print("    kmod-log: " + l.strip()[:200])
+        check(f"no panic / oops / data abort / Zombie in the console log{what}", not bad, "; ".join(bad[:3]))
+
     try:
+        if arch == "aarch64":
+            env["LEANDROS_QEMU_MEM"] = "4G"   # the Pi 4 peripheral window lies in RAM
         rc, out = d("start", arch, timeout=300)
         if rc:
             print("FAIL: boot\n" + out[-600:])
@@ -202,7 +259,7 @@ def main():
         # ---- hardware-less modules: load-only smoke
         if arch == "x86_64" and not NVIDIA_MOD:
             print("  skipped nvidia smoke: libnvrm.a not found (build ports/openrm or set NVRM_LIB_DIR); not a failure", flush=True)
-        for mod in ("iwlwifi", "brcmf", "ena", "r8169") + (("nvidia",) if NVIDIA_MOD else ()) + (("sdhci",) if arch == "aarch64" else ()):
+        for mod in ("iwlwifi", "brcmf", "ena", "r8169") + (("nvidia",) if NVIDIA_MOD else ()):
             for i in (1, 2):
                 o = run(f"kmodctl load {mod}; echo LD_RC=$?; n=$(grep '^{mod} ' /proc/modules | wc -l); echo LISTED=$((n)); echo SM_END")
                 # Without the device the init probes and answers ENODEV (or, if it stays loaded, must be rmmod-able
@@ -237,12 +294,19 @@ def main():
         check("modprobe: no device -> ENODEV; unknown module: FATAL not found, -q silent, exit 1", "ND_RC=1" in o and "No such device" in o and "NF_RC=1" in o and "not found in directory" in o and "NFQ_RC=1" in o, o.strip()[-250:])
         o = run("modprobe nvme; sleep 2; exec 3</dev/nvme0n1; modprobe -r nvme; echo BUSY_RC=$?; exec 3<&-; echo MT9_END")
         check("modprobe -r of a busy module fails (EBUSY)", "BUSY_RC=1" in o, o.strip()[-250:])
-        log = d("log", timeout=60)[1]
-        bad = [l for l in log.splitlines() if re.search(r"panic|PANIC|Oops|Data abort|ZOMBIE|STALE REACHED", l)]
-        for l in [l for l in log.splitlines() if "[kmod]" in l][-40:]:
-            open("/tmp/kmodsuite-diag.txt", "a").write("kmodlog " + l.strip()[:200] + "\n")
-            print("    kmod-log: " + l.strip()[:200])
-        check("no panic / oops / data abort / Zombie in the console log", not bad, "; ".join(bad[:3]))
+        if arch == "aarch64":
+            pi_mods("4G")
+        console_clean("")
+        if arch == "aarch64":
+            d("stop", timeout=60)
+            env["LEANDROS_QEMU_MEM"] = "1G"   # RAM ends at 0x80000000: nothing behind the Pi 4 window
+            rc, out = d("start", arch, timeout=300)
+            if rc == 0:
+                rc, out = d("login", "root", "root", "180", timeout=400)
+            check("1G: boot and login", rc == 0, out[-300:] if rc else "")
+            if rc == 0:
+                pi_mods("1G")
+                console_clean(" (1G)")
     finally:
         try:
             d("stop", timeout=60)

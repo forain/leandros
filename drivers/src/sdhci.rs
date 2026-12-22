@@ -206,6 +206,11 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "rpi5")]
 const SDHCI_BASE: usize = 0x1000_fff000;
+/// The SoC `SDHCI_BASE` belongs to; `init` touches nothing on any other board.
+#[cfg(feature = "rpi5")]
+const SDHCI_SOC: u32 = kmod_abi::plat::board_soc::BCM2712;
+#[cfg(feature = "raspi4b")]
+const SDHCI_SOC: u32 = kmod_abi::plat::board_soc::BCM2711;
 
 /// QEMU `-M raspi4b` (BCM2711). **0xfe300000, not 0xfe340000** — see the
 /// top-of-file note: this is the controller QEMU actually plugs the `-drive
@@ -2841,6 +2846,9 @@ fn decide_grant(_d: &SdhciDevice) -> bool {
 }
 
 pub fn init() {
+    // The address is a constant of this build, but the module can be loaded into any kernel: on QEMU `virt` the Pi 4
+    // address is ordinary RAM (or unmapped). Ask for the board first; no device is registered then (module: -ENODEV).
+    if !crate::kenv::board_is(SDHCI_SOC) { return; }
     let virt_base = mm::phys_to_virt(SDHCI_BASE);
     // The table is built locally and published at the end (the descriptors
     // are Copy): `DEVICES` is never held across bring-up I/O. `HOST` owns

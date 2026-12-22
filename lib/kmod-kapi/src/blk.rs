@@ -40,6 +40,7 @@ pub struct BarSizing {
 
 pub mod env {
     pub use crate::mm;
+    pub use crate::plat::board_is;
 
     pub fn serial_raw(s: &str) { crate::pci::serial_debug(s) }
     pub fn sleep_until(ns: u64) { crate::sys_common::sleep_until(ns) }
