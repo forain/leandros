@@ -92,7 +92,7 @@ def main():
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out)
     hostclean.track(out, glob="/tmp/f2fstail-*")
-    fails = 0
+    fails, names = 0, []
     base_extra = os.environ.get("LEANDROS_QEMU_EXTRA", "")
     for b, (cmdline, cases) in enumerate(BOOTS):
         extra, imgs = base_extra, []
@@ -137,9 +137,10 @@ def main():
                 if site != "f2fstailio" and m.group(1) != "ok":
                     bad.append("the operation failed")
             fails += bool(bad)
+            names += [f"{site}/{n}/{op}"] if bad else []
             print(f"tail {site} n={n} {op}{' (emergency commits)' if b else ''}: {'FAIL ' + '; '.join(bad) if bad else 'PASS'}"
                   + (f" ({m.group(0)})" if m else ""), flush=True)
-    print("F2FSTAIL: " + ("PASS" if not fails else f"FAIL {fails}"))
+    print("F2FSTAIL: " + ("PASS" if not fails else f"FAIL {fails}: " + " ".join(names)))
     return 1 if fails else 0
 
 
