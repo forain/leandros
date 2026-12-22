@@ -640,6 +640,11 @@ SUITES = {
                 "/bin/epolltest churn 20 tfork",
                 # Nested-epoll lost-wakeup stress, panel shape (lane nestep).
                 "/bin/epolltest nest",
+                # One open file used by several threads and processes at once: every
+                # byte, record and directory entry exactly once (lane fpos).
+                "mkdir -p /home/fpos && /bin/fpostest /home/fpos", "mkdir -p /tmp/fpos && /bin/fpostest /tmp/fpos",
+                "mkdir -p /home/fposo/l /home/fposo/u /home/fposo/w /home/fposo/m && mount -t overlay overlay -o lowerdir=/home/fposo/l,upperdir=/home/fposo/u,workdir=/home/fposo/w /home/fposo/m && { /bin/fpostest /home/fposo/m; r=$?; umount /home/fposo/m; test $r = 0; }",
+                "/bin/fpostest -l /home/fpos /tmp/fpos",
                 # 5000 spawn/join + 2500 detached threads: VMAs/VmSize/RSS stay flat (lane threadleak).
                 "/bin/pthreadtest churn 5000",
                 # kmscube on the v3d UAPI stub (lane kmscube2, openbugs L11.8):

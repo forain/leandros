@@ -49,6 +49,7 @@ extern "C" {
     fn splice(fd_in: i32, off_in: *mut i64, fd_out: i32, off_out: *mut i64, len: usize, flags: u32) -> isize;
     fn syscall(n: i64, ...) -> i64;
     fn dup(fd: i32) -> i32;
+    fn socketpair(domain: i32, ty: i32, proto: i32, fds: *mut i32) -> i32;
     fn ioctl(fd: i32, req: u64, ...) -> i32;
     fn alarm(s: u32) -> u32;
 }
@@ -434,18 +435,32 @@ fn bench(dir: &str) {
     write_all(fd, &vec![7u8; 1 << 20]);
     let mut b = vec![0u8; 4096];
     let mut line = String::from("BENCH");
+    let (mut pi, mut sk) = ([0i32; 2], [0i32; 2]);
+    assert!(unsafe { pipe(pi.as_mut_ptr()) == 0 && socketpair(1, 1, 0, sk.as_mut_ptr()) == 0 }, "pipe or socketpair: errno {}", errno());
     let mut round = |name: &str| {
-        for (what, len, wr) in [("read1", 1usize, false), ("read4k", 4096, false), ("write4k", 4096, true), ("lseek", 0, false)] {
+        for what in ["read1", "read4k", "write1", "write4k", "lseek", "pread1", "pread4k", "pwrite1", "pwrite4k", "pipe", "sock"] {
+            let len = if what.ends_with("4k") { 4096 } else { 1 };
             let mut best = f64::MAX;
             for _ in 0..15 {
                 let mut ns = 0u128;
                 let mut calls = 0u32;
-                while calls < 20480 {
+                while calls < 10240 {
                     unsafe { lseek(fd, 0, 0); }
                     let t = std::time::Instant::now();
-                    for _ in 0..256 {
-                        let r = unsafe { if len == 0 { lseek(fd, 1, 1) as isize } else if wr { write(fd, b.as_ptr(), len) } else { read(fd, b.as_mut_ptr(), len) } };
-                        assert!(r > 0, "{what}: {r} errno {}", errno());
+                    for i in 0..256i64 {
+                        let (r, w) = (b.as_mut_ptr(), b.as_ptr());
+                        let n = unsafe {
+                            match what {
+                                "read1" | "read4k" => read(fd, r, len),
+                                "write1" | "write4k" => write(fd, w, len),
+                                "pread1" | "pread4k" => pread(fd, r, len, i * len as i64),
+                                "pwrite1" | "pwrite4k" => pwrite(fd, w, len, i * len as i64),
+                                "pipe" => write(pi[1], w, 1).min(read(pi[0], r, 1)),
+                                "sock" => write(sk[1], w, 1).min(read(sk[0], r, 1)),
+                                _ => lseek(fd, 1, 1) as isize,
+                            }
+                        };
+                        assert!(n > 0, "{what}: {n} errno {}", errno());
                     }
                     ns += t.elapsed().as_nanos();
                     calls += 256;
