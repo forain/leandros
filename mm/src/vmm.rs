@@ -909,7 +909,7 @@ impl AddressSpace {
     /// frame table). It is only tried, quietly: no page-cache reclaim, no dip
     /// into the reserve, no failure message. Otherwise per-page frames, so a
     /// fragmented machine with enough free memory still serves the mapping.
-    /// `go_on` is called every 256 allocations of that second way (the caller
+    /// `go_on` is called at least every 256 allocations of that second way (the caller
     /// opens an interrupt window there); false gives everything back.
     pub fn alloc_prefill(size: usize, go_on: &mut dyn FnMut() -> bool) -> Option<Prefill> {
         if size == 0 { return None; }
@@ -946,27 +946,32 @@ impl AddressSpace {
     /// pages), so a fragmented machine with plenty of free memory still
     /// serves it. The table itself is a `PageVec` (one-page chunks), for the
     /// same reason. All or nothing: on failure everything taken is returned,
-    /// and a fill that cannot finish is refused before it takes a frame (and
-    /// again every 256 allocations, when others took memory meanwhile): it
-    /// must not push other processes into the OOM killer on its way to ENOMEM.
+    /// and a fill that cannot finish is refused before it takes a frame. That is
+    /// asked again every `CHECK_PAGES` pages taken, as others (a second fill)
+    /// take memory meanwhile: it must not push other processes into the OOM
+    /// killer on its way to ENOMEM.
     /// Contents are not zeroed. Publish with [`map_prefilled_pages`](Self::map_prefilled_pages)
     /// or release with [`free_prefill_pages`](Self::free_prefill_pages).
     fn alloc_prefill_pages(size: usize, go_on: &mut dyn FnMut() -> bool) -> Option<crate::pagevec::PageVec> {
         if size == 0 { return None; }
         let pages = size.div_ceil(PAGE_SIZE);
-        if !crate::buddy::user_fill_fits(pages) { return None; }
+        const CHECK_PAGES: usize = 1024; // 4 MiB, also the largest run taken at once
+        if !crate::buddy::user_fill_fits(pages, go_on) { return None; }
         let mut out = crate::pagevec::PageVec::new();
         if !out.try_prepare(0, pages) { return None; }
         // Highest order still worth trying; lowered when an attempt fails so a
         // fragmented heap is probed once per order, not once per block.
-        let mut cap = 18usize;
+        let mut cap = CHECK_PAGES.trailing_zeros() as usize;
         let mut have = 0usize;
-        let mut calls = 0usize;
+        let (mut calls, mut checked) = (0usize, 0usize); // allocations and pages at the last check
         while have < pages {
             calls += 1;
-            if calls % 256 == 0 && !(go_on() && crate::buddy::user_fill_fits(pages - have)) {
-                Self::free_prefill_pages(&out);
-                return None;
+            if calls == 256 || have - checked >= CHECK_PAGES {
+                (calls, checked) = (0, have);
+                if !(go_on() && crate::buddy::user_fill_fits(pages - have, go_on)) {
+                    Self::free_prefill_pages(&out);
+                    return None;
+                }
             }
             let rem = pages - have;
             let mut order = ((usize::BITS - 1 - rem.leading_zeros()) as usize).min(cap);

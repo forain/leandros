@@ -69,6 +69,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             if !test_private_tmpfs_ops() { f += 1; }
             if !test_prot_none_per_page() { f += 1; } // checks its own 3 maps
             if !test_private_map_refused_early() { f += 1; }
+            if !test_two_private_maps_at_once() { f += 1; }
+            if !test_private_map_takes_stale_cache() { f += 1; }
             return f;
         }
         // `memtest vmreuse`: only the VA-reuse and page-table-pruning checks.
@@ -4384,6 +4386,111 @@ unsafe fn test_private_map_refused_early() -> bool {
     unlink(path.as_ptr());
     report(name, ok)
 }
+
+/// Two processes map a 240 MiB tmpfs file each at the same moment with about 300 MiB free in 1 MiB holes: one map or none
+/// fits. Whoever cannot finish must get ENOMEM before free memory is down at the reserve (`oom_user_refused`), and
+/// nothing may be killed (`oom_kills`).
+unsafe fn test_two_private_maps_at_once() -> bool {
+    const MIB: usize = 1 << 20;
+    const CHUNK: usize = 256 * PAGE;
+    let name = b"two_private_maps_at_once\0";
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    let path = b"/tmp/.bigtwo\0";
+    let fd = open(path.as_ptr(), 0x40 | 0x2 | 0x200, 0o600);
+    if fd < 0 { say(b"  open failed\0"); return report(name, false); }
+    let len = 240 * MIB;
+    let mut ok = syscall2(SYS_FTRUNCATE_NR, fd as usize, len) == 0;
+    // [0] go, [1..3] results: 0 pending, 1 mapped, 2 ENOMEM, 3 other; [3] done
+    let sh = mmap(core::ptr::null_mut(), PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0) as *mut u64;
+    let free = free_ram();
+    if sh as isize == -1 || free < 420 * MIB { say(b"  not enough free RAM\0"); close(fd); unlink(path.as_ptr()); return report(name, false); }
+    // Touch 2h, give back every other MiB: about 300 MiB stay free.
+    let x = (2 * (free - 300 * MIB)).min(free - 40 * MIB) & !(2 * CHUNK - 1);
+    let hog = mmap(core::ptr::null_mut(), x, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if hog as isize == -1 { say(b"  hog map failed\0"); close(fd); unlink(path.as_ptr()); return report(name, false); }
+    let mut o = 0;
+    while o < x { core::ptr::write_volatile(hog.add(o), 1); o += PAGE; }
+    let mut o = 0;
+    while o < x { munmap(hog.add(o) as _, CHUNK); o += 2 * CHUNK; }
+    say_kb(b"  free_mib=", free_ram() >> 20);
+    let (ref0, kill0) = (kmemstat(b"oom_user_refused "), kmemstat(b"oom_kills "));
+    let mut kids = [0i32; 2];
+    for i in 0..2 {
+        kids[i] = fork();
+        if kids[i] == 0 {
+            while core::ptr::read_volatile(sh) == 0 { core::hint::spin_loop(); }
+            let r = mmap(core::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, fd, 0) as isize;
+            core::ptr::write_volatile(sh.add(1 + i), if r == -1 { 2 } else { 1 });
+            while core::ptr::read_volatile(sh.add(3)) == 0 { core::hint::spin_loop(); } // hold the map until both have answered
+            exit(0);
+        }
+        if kids[i] < 0 { ok = false; }
+    }
+    core::ptr::write_volatile(sh, 1);
+    let t0 = now_ns();
+    while (core::ptr::read_volatile(sh.add(1)) == 0 || core::ptr::read_volatile(sh.add(2)) == 0) && now_ns() - t0 < 60_000_000_000 { core::hint::spin_loop(); }
+    let (ref1, kill1) = (kmemstat(b"oom_user_refused "), kmemstat(b"oom_kills "));
+    core::ptr::write_volatile(sh.add(3), 1);
+    for k in kids { if k > 0 { let mut st = 0i32; wait4(k, &mut st as *mut i32, 0, core::ptr::null_mut()); if st != 0 { say(b"  a child died\0"); ok = false; } } }
+    let (a, b) = (core::ptr::read_volatile(sh.add(1)) as usize, core::ptr::read_volatile(sh.add(2)) as usize);
+    say_kb(b" results=", a); say_kb(b",", b);
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    if a == 0 || b == 0 || (a == 1 && b == 1) { say(b"  wrong answers\0"); ok = false; }
+    if ref0.is_none() || ref0 != ref1 { say(b"  memory was taken down to the reserve\0"); ok = false; }
+    if kill0.is_none() || kill0 != kill1 { say(b"  the OOM killer ran\0"); ok = false; }
+    munmap(hog as _, x);
+    munmap(sh as _, PAGE);
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, ok)
+}
+
+/// Page cache left by a program that mapped it and exited is free for the taking: with 120 MiB free and 160 MiB of such
+/// cache a private map of a 200 MiB tmpfs file succeeds.
+unsafe fn test_private_map_takes_stale_cache() -> bool {
+    const MIB: usize = 1 << 20;
+    let name = b"private_map_takes_stale_cache\0";
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    let (cpath, path) = (b"/home/.bigstale\0", b"/tmp/.bigover\0");
+    let cfd = open(cpath.as_ptr(), 0x40 | 0x2 | 0x200, 0o600);
+    let fd = open(path.as_ptr(), 0x40 | 0x2 | 0x200, 0o600);
+    if cfd < 0 || fd < 0 { say(b"  open failed\0"); return report(name, false); }
+    let (clen, len) = (160 * MIB, 200 * MIB);
+    let mut ok = syscall2(SYS_FTRUNCATE_NR, fd as usize, len) == 0;
+    static BUF: [u8; 65536] = [0x5A; 65536];
+    for _ in 0..clen / BUF.len() { if write(cfd, BUF.as_ptr(), BUF.len()) != BUF.len() as _ { say(b"  write failed\0"); ok = false; break; } }
+    let _ = syscall2(SYS_FSYNC_NR, cfd as usize, 0);
+    let k = fork();
+    if k == 0 {
+        let p = mmap(core::ptr::null_mut(), clen, PROT_READ, MAP_PRIVATE, cfd, 0) as *mut u8;
+        if p as isize == -1 { exit(1); }
+        let mut o = 0;
+        while o < clen { core::ptr::read_volatile(p.add(o)); o += PAGE; }
+        exit(0);
+    }
+    let mut st = -1i32;
+    wait4(k, &mut st as *mut i32, 0, core::ptr::null_mut());
+    if st != 0 { say(b"  the mapping child failed\0"); ok = false; }
+    let x = free_ram().saturating_sub(120 * MIB) & !(PAGE - 1);
+    let hog = if x == 0 { core::ptr::null_mut() } else { mmap(core::ptr::null_mut(), x, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8 };
+    if hog as isize == -1 { say(b"  hog map failed\0"); return report(name, false); }
+    let mut o = 0;
+    while o < x { core::ptr::write_volatile(hog.add(o), 1); o += PAGE; }
+    say_kb(b"  free_mib=", free_ram() >> 20);
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    if free_ram() > 160 * MIB { say(b"  too much free RAM: the map would need no cache\0"); ok = false; }
+    let p = mmap(core::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if p as isize == -1 { say(b"  ENOMEM although the cache could be given back\0"); ok = false; } else { munmap(p, len); }
+    if x != 0 { munmap(hog as _, x); }
+    close(fd); close(cfd);
+    unlink(path.as_ptr()); unlink(cpath.as_ptr());
+    report(name, ok)
+}
+
+#[cfg(target_arch = "x86_64")]
+const SYS_FSYNC_NR: usize = 74;
+#[cfg(target_arch = "aarch64")]
+const SYS_FSYNC_NR: usize = 82;
 
 /// `memtest mapbench`: median microseconds (101, 41 and 21 rounds) for mmap, touching every page (read, then one store each) and munmap of a
 /// private tmpfs file of 1, 16 and 64 MiB. One `[mapbench]` line per size.

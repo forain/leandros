@@ -41,7 +41,8 @@ def main():
                 return 1
         r = driver.serial_run("/bin/memtest bigmap", timeout=300 * scale, arch=arch)
         print(r["output"])
-        ok = r["rc"] == 0 and "private_tmpfs_per_page_path" in r["output"] and "private_map_refused_early" in r["output"]
+        ok = r["rc"] == 0 and all(n in r["output"] for n in (
+            "private_tmpfs_per_page_path", "private_map_refused_early", "two_private_maps_at_once", "private_map_takes_stale_cache"))
         print("RESULT:", "PASS" if ok else f"FAIL (rc {r['rc']}, {r['status']})")
         return 0 if ok else 1
     finally:
