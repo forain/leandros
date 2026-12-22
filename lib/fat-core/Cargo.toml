@@ -1,0 +1,20 @@
+# FAT12/16/32 and exFAT on-disk formats, read side: boot sector and geometry checks, FAT chains,
+# directory iteration, long and 8.3 names, exFAT bitmap / upcase / entry sets / checksums, timestamps.
+# no_std + alloc, no unsafe, no panics, bounded on every untrusted value.
+#
+# Written from the public Microsoft FAT and exFAT specifications and from behaviour observed on
+# images made by mkfs.vfat / mkfs.exfat / mtools (black-box oracles). No Linux or dosfstools
+# source was read or copied.
+#
+# Host tests (the repo's .cargo config defaults to the kernel target):
+#   cargo test -p fat-core --target x86_64-unknown-linux-gnu
+# Needs mkfs.vfat, mkfs.exfat, mtools, fsck.exfat; a missing tool FAILS the test unless
+# FATCORE_SKIP_MISSING=1 is set (then it prints a visible SKIP line).
+[package]
+name = "fat-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[dependencies]
