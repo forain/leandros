@@ -1191,6 +1191,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     // home volume attached, /home is the root's own and they run there.
     mkdir(F2FS_DIR.as_ptr(), 0o755);
 
+    if !test_pipe_epipe(b"pipe_epipe_sigpipe\0") { failures += 1; }
+    if !test_writev_sigpipe(b"writev_pipe_sigpipe\0") { failures += 1; }
+    if !test_socket_sigpipe(b"socket_sigpipe\0") { failures += 1; }
     if !test_fifo_f2fs() { failures += 1; }
     if !test_dup2_last_ref_mounted(b"dup2_last_ref_mounted\0") { failures += 1; }
     if !test_export_vs_sibling_close(b"export_vs_sibling_close\0") { failures += 1; }
@@ -6082,5 +6085,139 @@ unsafe fn test_partial_fault_pipe() -> bool {
     if r != -1 || get_errno() != EFAULT { ok = false; ps_fail(b"pfault", b"pipe write inside hole is EFAULT", r); }
     close(p[0]); close(p[1]);
     munmap(b, 8192);
+    report(name, ok)
+}
+
+/// Wait up to `ms` for `pid`; the wstatus, or None after a SIGKILL of a child that is still blocked.
+unsafe fn pipe_wait_timeout(pid: i32, ms: u32) -> Option<i32> {
+    let mut st: i32 = -1;
+    let mut waited = 0;
+    while waited < ms {
+        if wait4(pid, &mut st as *mut i32, 1 /* WNOHANG */, core::ptr::null_mut()) == pid { return Some(st); }
+        usleep(10_000);
+        waited += 10;
+    }
+    syscall2(SYS_KILL_, pid as usize, 9);
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    None
+}
+
+unsafe fn pipe_sigpipe_disp(ignore: bool) {
+    let mut act = [0u64; 4];
+    act[0] = if ignore { 1 } else { 0 };
+    syscall4(SYS_RT_SIGACTION_, 13, act.as_ptr() as usize, 0, 8);
+}
+
+/// Pipe write with no reader: EPIPE + SIGPIPE (default action kills; SIG_IGN leaves EPIPE only; POLLERR on the
+/// write end), also for a writer blocked on a full pipe whose last reader (a forked child holding the end) then exits.
+/// Every case runs in a forked child with a timeout, so a writer that blocks forever fails instead of hanging the suite.
+unsafe fn test_pipe_epipe(name: &[u8]) -> bool {
+    let mut ok = true;
+    // which: 0 write after the reader closed, 1 blocked write woken by the last reader exiting; x ignore
+    for which in 0..2u32 {
+        for ignore in [false, true] {
+            let pid = fork();
+            if pid == 0 {
+                pipe_sigpipe_disp(ignore);
+                let mut fds = [0i32; 2];
+                if pipe(fds.as_mut_ptr()) != 0 { exit(2); }
+                let buf = [0x41u8; 4096];
+                if which == 0 {
+                    close(fds[0]);
+                    if poll1_(fds[1], 4) & 0x8 == 0 { exit(3); } // POLLERR on the write end
+                } else {
+                    let rd = fork();
+                    if rd == 0 { close(fds[1]); usleep(200_000); exit(0); } // the only reader left after the parent closes
+                    close(fds[0]);
+                }
+                let mut r = 0isize;
+                let mut total = 0usize;
+                while total < 1 << 20 {
+                    r = write(fds[1], buf.as_ptr(), buf.len());
+                    if r < 0 { break; }
+                    total += r as usize;
+                }
+                // SIG_IGN (or no signal yet): EPIPE after the reader is gone, never a short count forever.
+                exit(if r == -1 && get_errno() == EPIPE && (which == 1 || total == 0) { 0 } else { 1 });
+            }
+            let st = pipe_wait_timeout(pid, 5000);
+            let good = match st {
+                None => false,
+                Some(s) => if ignore { s == 0 } else { (s & 0x7f) == 13 },
+            };
+            if !good { ok = false; }
+        }
+    }
+    report(name, ok)
+}
+
+#[cfg(target_arch = "aarch64")] const SYS_SENDTO_X: usize = 206;
+#[cfg(target_arch = "x86_64")]  const SYS_SENDTO_X: usize = 44;
+
+/// writev of at most PIPE_BUF to a pipe with no reader (the atomic fast path): SIGPIPE kills by default, SIG_IGN
+/// leaves EPIPE; both also for a two-iovec vector. Each case is a forked child with a timeout.
+unsafe fn test_writev_sigpipe(name: &[u8]) -> bool {
+    let mut ok = true;
+    for ignore in [false, true] {
+        let pid = fork();
+        if pid == 0 {
+            pipe_sigpipe_disp(ignore);
+            let mut fds = [0i32; 2];
+            if pipe(fds.as_mut_ptr()) != 0 { exit(2); }
+            close(fds[0]);
+            let a = [0x41u8; 100];
+            let b = [0x42u8; 200];
+            let iov = [[a.as_ptr() as usize, a.len()], [b.as_ptr() as usize, b.len()]];
+            let r = syscall3(SYS_WRITEV_, fds[1] as usize, iov.as_ptr() as usize, 2) as isize;
+            exit(if r == -(EPIPE as isize) || (r == -1 && get_errno() == EPIPE) { 0 } else { 1 });
+        }
+        let good = match pipe_wait_timeout(pid, 5000) {
+            None => false,
+            Some(s) => if ignore { s == 0 } else { (s & 0x7f) == 13 },
+        };
+        if !good { ok = false; }
+    }
+    report(name, ok)
+}
+
+/// Stream socket whose peer is gone: write and send raise SIGPIPE; send with MSG_NOSIGNAL (0x4000) does not
+/// (EPIPE only); a datagram socketpair never raises it.
+unsafe fn test_socket_sigpipe(name: &[u8]) -> bool {
+    let mut ok = true;
+    // mode: 0 write, 1 send flags 0, 2 send MSG_NOSIGNAL, 3 stream writev
+    for mode in 0..4u32 {
+        let pid = fork();
+        if pid == 0 {
+            pipe_sigpipe_disp(false);
+            let mut sv = [0i32; 2];
+            if syscall4(SYS_SOCKETPAIR_, 1, 1, 0, sv.as_mut_ptr() as usize) != 0 { exit(2); }
+            close(sv[1]);
+            let buf = [0x41u8; 64];
+            let r = match mode {
+                0 => write(sv[0], buf.as_ptr(), buf.len()),
+                1 => syscall6(SYS_SENDTO_X, sv[0] as usize, buf.as_ptr() as usize, buf.len(), 0, 0, 0) as isize,
+                2 => syscall6(SYS_SENDTO_X, sv[0] as usize, buf.as_ptr() as usize, buf.len(), 0x4000, 0, 0) as isize,
+                _ => { let iov = [[buf.as_ptr() as usize, buf.len()]]; syscall3(SYS_WRITEV_, sv[0] as usize, iov.as_ptr() as usize, 1) as isize }
+            };
+            exit(if r == -(EPIPE as isize) || (r == -1 && get_errno() == EPIPE) { 0 } else { 1 });
+        }
+        let good = match pipe_wait_timeout(pid, 5000) {
+            None => false,
+            Some(s) => if mode == 2 { s == 0 } else { (s & 0x7f) == 13 },
+        };
+        if !good { ok = false; }
+    }
+    // datagram pair, peer closed: no signal whatever the result
+    let pid = fork();
+    if pid == 0 {
+        pipe_sigpipe_disp(false);
+        let mut sv = [0i32; 2];
+        if syscall4(SYS_SOCKETPAIR_, 1, 2, 0, sv.as_mut_ptr() as usize) != 0 { exit(2); }
+        close(sv[1]);
+        let buf = [0x41u8; 64];
+        let _ = write(sv[0], buf.as_ptr(), buf.len());
+        exit(0);
+    }
+    if !matches!(pipe_wait_timeout(pid, 5000), Some(0)) { ok = false; }
     report(name, ok)
 }

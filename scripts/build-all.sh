@@ -8,7 +8,23 @@ set -e  # Exit on any error
 # failed kernel compile (set -e), but callers that pipe it (`build-all.sh | tail`,
 # `| tee`) see the pipe's last status; use `set -o pipefail` or PIPESTATUS there.
 PHASE_CUR=""
-trap 'rc=$?; [[ $rc -ne 0 ]] && echo "BUILD FAILED: ${PHASE_CUR:-build-all.sh} (exit $rc)" >&2' EXIT
+kill_tree() { # <pid>: TERM a process and all its descendants (no process groups: timeout and Ctrl-C reach them too)
+    local p="$1" c
+    for c in $(pgrep -P "$p" 2>/dev/null || true); do kill_tree "$c"; done
+    kill -TERM "$p" 2>/dev/null || true
+}
+KROOT="${TMPDIR:-/tmp}/build-all-kernel.$$"
+PAR_PIDS=()
+cleanup_par() { # stop background steps still running, remove their scratch dirs
+    local p
+    for p in ${PAR_PIDS[@]+"${PAR_PIDS[@]}"}; do kill_tree "$p"; done
+    for p in ${PAR_PIDS[@]+"${PAR_PIDS[@]}"}; do wait "$p" 2>/dev/null || true; done
+    PAR_PIDS=()
+    rm -rf "${PAR_DIR:-/nonexistent}" "$KROOT"
+}
+trap 'rc=$?; [[ $rc -ne 0 ]] && echo "BUILD FAILED: ${PHASE_CUR:-build-all.sh} (exit $rc)" >&2; cleanup_par' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # macOS: pick an SDK whose libSystem the linker can read (see darwin-sdk.sh).
 source "$(dirname "${BASH_SOURCE[0]}")/darwin-sdk.sh"
 
@@ -141,7 +157,12 @@ command -v rustup >/dev/null 2>&1 || PINNED_TOOLCHAIN=""
 # the resulting corruption surfaces somewhere else entirely. That is how
 # former work-tracker item 15 spent a day looking like a host-dependent boot failure.
 # The section is non-alloc: ~10 KB of file, nothing at runtime.
-STACK_SIZES_FLAG="-Z emit-stack-sizes"
+# Every kernel function starts on a 64-byte line: where the hot code sits in cache lines and pages no longer depends on what is
+# linked before it (lane nofail2: unrelated kernel changes moved the fork benchmark by 4-8 %). Text grows about 4 %.
+# This variable is the single place for the kernel's codegen flags: normal, direct-boot and rpi5 builds all use it. Kernel modules
+# (.kmod) are built with RUSTFLAGS= on purpose: they are relocatable objects placed by the loader, own their section alignment,
+# and no kernel hot path runs through them, so they neither need nor take the flag. Userland never gets it.
+STACK_SIZES_FLAG="-Z emit-stack-sizes -Z min-function-alignment=64"
 # Ceiling for a single frame. The largest legitimate frame in the tree is
 # ~34 KB (`vfs_close_all_for`, inflated by LTO inlining the VFS/net/epoll
 # teardown into it), so this leaves real headroom while still catching the
@@ -250,6 +271,14 @@ build_openrm() {
     "$ROOT_DIR/ports/openrm/build.sh"
 }
 
+# Build identity for the boot banner and `uname -v`, once per build (see build_kernel).
+KTAG_BASE=""
+if [[ -z "${LEANDROS_KERNEL_TAG:-}" ]]; then
+    _rev="$(git -C "$ROOT_DIR" rev-parse --short=10 HEAD 2>/dev/null || echo nogit)"; _dirty=""
+    git -C "$ROOT_DIR" diff --quiet HEAD -- 2>/dev/null || _dirty="-dirty"
+    KTAG_BASE="$_rev$_dirty-$(date -u +%Y%m%dT%H%MZ)"
+fi
+
 # Function to build kernel
 build_kernel() {
     local arch="$1"
@@ -257,14 +286,10 @@ build_kernel() {
     # Build identity for the boot banner and `uname -v` (kernel BUILD_TAG):
     # revision, dirty flag, UTC build time. Set it yourself to label a test
     # kernel, e.g. LEANDROS_KERNEL_TAG=try-irqfix ./scripts/build-all.sh.
-    if [[ -z "${LEANDROS_KERNEL_TAG:-}" ]]; then
-        local rev dirty=""
-        rev="$(git -C "$ROOT_DIR" rev-parse --short=10 HEAD 2>/dev/null || echo nogit)"
-        git -C "$ROOT_DIR" diff --quiet HEAD -- 2>/dev/null || dirty="-dirty"
-        LEANDROS_KERNEL_TAG="$rev$dirty-$(date -u +%Y%m%dT%H%MZ)"
-        [[ "$arch" == "aarch64" && "$RPI5" == "true" && "${RPI5_USBROOT:-}" == "1" ]] && LEANDROS_KERNEL_TAG="$LEANDROS_KERNEL_TAG-usbroot"
-    fi
-    export LEANDROS_KERNEL_TAG
+    # (computed once in the main shell before the architecture loop: KTAG_BASE / KTAG_AUTO)
+    local ktag="${LEANDROS_KERNEL_TAG:-$KTAG_BASE}"
+    [[ -z "${LEANDROS_KERNEL_TAG:-}" && "$arch" == "aarch64" && "$RPI5" == "true" && "${RPI5_USBROOT:-}" == "1" ]] && ktag="$ktag-usbroot"
+    export LEANDROS_KERNEL_TAG="$ktag"
     echo "  build tag: $LEANDROS_KERNEL_TAG"
     
     local target_triple
@@ -307,61 +332,104 @@ build_kernel() {
         for f in "${kcf[@]}"; do [[ ",$have," == *",$f,"* ]] || all+=("$f"); done
         if [[ ${#all[@]} -gt 0 ]]; then features_arg="--features $(IFS=,; echo "${all[*]}")"; fi
     fi
-    cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_std" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
-    RUSTFLAGS="-C link-arg=-T$linker -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
-    cargo build -p kernel $features_arg --target "$target_spec" --target-dir "$target_root_std" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
-
     mkdir -p "target/final-$arch"
-    cp "$target_root_std/$target_triple/release/kernel" "target/final-$arch/kernel"
+    # The standard and the direct-boot kernel have their own target dirs and do not depend on each other: build
+    # them side by side (two fat-LTO links, one core each). When either fails the other is stopped (its whole
+    # process group) and the step fails; the direct kernel build used to run on after a failed standard one.
+    local kdir
+    mkdir -p "$KROOT"
+    kdir="$(mktemp -d "$KROOT/$arch.XXXXXX")"
+    _kernel_std() {
+        cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_std" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
+        RUSTFLAGS="-C link-arg=-T$linker -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
+        cargo build -p kernel $features_arg --target "$target_spec" --target-dir "$target_root_std" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
 
-    check_stack_frames "target/final-$arch/kernel" "$arch standard"
+        cp "$target_root_std/$target_triple/release/kernel" "target/final-$arch/kernel"
 
-    # 2. Direct boot kernel
-    echo "  Building direct-boot kernel..."
-    local target_root_dir="target/build-$arch-direct"
-    mkdir -p "$target_root_dir"
-    local direct_linker="$ROOT_DIR/linkers/$arch-direct.ld"
-    if [[ "$arch" == "aarch64" && "$RPI5" == "true" ]]; then
-        # Derive the RPi5 direct-boot linker from the generic one so the two
-        # cannot drift: KERNEL_PHYS is the only line that differs.
-        #
-        # The generic 0x40080000 is QEMU virt's RAM base, not a Pi address. On
-        # real hardware the VideoCore does the file loading and reaches only low
-        # memory, so a kernel_address up at 1GiB is refused before the file is
-        # even read -- the firmware log shows the "Loading 'kernel.img' to ..."
-        # line with no matching "Read kernel.img bytes ..." completion, and then
-        # nothing at all. 0x200000 is where the firmware loads its own kernel.
-        direct_linker="$ROOT_DIR/target/aarch64-direct-rpi5.ld"
-        mkdir -p "$ROOT_DIR/target"
-        sed 's/^KERNEL_PHYS = .*/KERNEL_PHYS = 0x00200000;/' \
-            "$ROOT_DIR/linkers/aarch64-direct.ld" > "$direct_linker"
-    fi
-    cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_dir" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
-    RUSTFLAGS="-C link-arg=-T$direct_linker -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
-    cargo build -p kernel $features_arg --target "$target_spec" --target-dir "$target_root_dir" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
-
-    cp "$target_root_dir/$target_triple/release/kernel" "target/final-$arch/kernel-direct"
-
-    check_stack_frames "target/final-$arch/kernel-direct" "$arch direct"
-
-    # 2b. Optional KVM sibling (BUILD_KVM_SIBLING=1, aarch64): the same direct
-    # kernel plus the drv-kvm feature, left next to the default one as
-    # kernel-direct-kvm. mkfs-f2fs-populated.py ships it as /boot/kexec-kvm so
-    # kexecel2test.py can chain non-KVM <-> KVM kernels in one image.
-    if [[ "$arch" == "aarch64" && "${BUILD_KVM_SIBLING:-0}" == "1" && ",$features_arg," != *drv-kvm* ]]; then
-        echo "  Building KVM sibling direct-boot kernel..."
-        local target_root_kvm="target/build-$arch-direct-kvm"
-        local kvm_features_arg="--features drv-kvm"
-        [[ -n "$features_arg" ]] && kvm_features_arg="$features_arg,drv-kvm"
-        mkdir -p "$target_root_kvm"
-        cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_kvm" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
+        check_stack_frames "target/final-$arch/kernel" "$arch standard"
+    }
+    _kernel_direct() {
+        # 2. Direct boot kernel
+        echo "  Building direct-boot kernel..."
+        local target_root_dir="target/build-$arch-direct"
+        mkdir -p "$target_root_dir"
+        local direct_linker="$ROOT_DIR/linkers/$arch-direct.ld"
+        if [[ "$arch" == "aarch64" && "$RPI5" == "true" ]]; then
+            # Derive the RPi5 direct-boot linker from the generic one so the two
+            # cannot drift: KERNEL_PHYS is the only line that differs.
+            #
+            # The generic 0x40080000 is QEMU virt's RAM base, not a Pi address. On
+            # real hardware the VideoCore does the file loading and reaches only low
+            # memory, so a kernel_address up at 1GiB is refused before the file is
+            # even read -- the firmware log shows the "Loading 'kernel.img' to ..."
+            # line with no matching "Read kernel.img bytes ..." completion, and then
+            # nothing at all. 0x200000 is where the firmware loads its own kernel.
+            direct_linker="$ROOT_DIR/target/aarch64-direct-rpi5.ld"
+            mkdir -p "$ROOT_DIR/target"
+            sed 's/^KERNEL_PHYS = .*/KERNEL_PHYS = 0x00200000;/' \
+                "$ROOT_DIR/linkers/aarch64-direct.ld" > "$direct_linker"
+        fi
+        cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_dir" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
         RUSTFLAGS="-C link-arg=-T$direct_linker -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
-        cargo build -p kernel $kvm_features_arg --target "$target_spec" --target-dir "$target_root_kvm" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
-        cp "$target_root_kvm/$target_triple/release/kernel" "target/final-$arch/kernel-direct-kvm"
-    else
-        rm -f "target/final-$arch/kernel-direct-kvm"
-    fi
+        cargo build -p kernel $features_arg --target "$target_spec" --target-dir "$target_root_dir" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
+
+        cp "$target_root_dir/$target_triple/release/kernel" "target/final-$arch/kernel-direct"
+
+        check_stack_frames "target/final-$arch/kernel-direct" "$arch direct"
+
+        # 2b. Optional KVM sibling (BUILD_KVM_SIBLING=1, aarch64): the same direct
+        # kernel plus the drv-kvm feature, left next to the default one as
+        # kernel-direct-kvm. mkfs-f2fs-populated.py ships it as /boot/kexec-kvm so
+        # kexecel2test.py can chain non-KVM <-> KVM kernels in one image.
+        if [[ "$arch" == "aarch64" && "${BUILD_KVM_SIBLING:-0}" == "1" && ",$features_arg," != *drv-kvm* ]]; then
+            echo "  Building KVM sibling direct-boot kernel..."
+            local target_root_kvm="target/build-$arch-direct-kvm"
+            local kvm_features_arg="--features drv-kvm"
+            [[ -n "$features_arg" ]] && kvm_features_arg="$features_arg,drv-kvm"
+            mkdir -p "$target_root_kvm"
+            cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_kvm" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
+            RUSTFLAGS="-C link-arg=-T$direct_linker -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
+            cargo build -p kernel $kvm_features_arg --target "$target_spec" --target-dir "$target_root_kvm" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
+            cp "$target_root_kvm/$target_triple/release/kernel" "target/final-$arch/kernel-direct-kvm"
+        else
+            rm -f "target/final-$arch/kernel-direct-kvm"
+        fi
     
+    }
+    # Both kernels at once need about two builds of memory: one after the other on a small machine or BUILD_JOBS=1.
+    local mem_kb serial=0
+    mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || true)"
+    [[ "${BUILD_JOBS:-1}" -le 1 ]] && serial=1
+    [[ -n "$mem_kb" && "$mem_kb" -lt 16000000 ]] && serial=1
+    local kp_std kp_dir="" kd_std="" kd_dir=""
+    if [[ $serial -eq 1 ]]; then
+        ( _kernel_std > "$kdir/std.log" 2>&1 && _kernel_direct > "$kdir/direct.log" 2>&1 ) &
+        kp_std=$!; kd_dir=1
+    else
+        _kernel_std > "$kdir/std.log" 2>&1 &
+        kp_std=$!
+        _kernel_direct > "$kdir/direct.log" 2>&1 &
+        kp_dir=$!
+    fi
+    local krc=0
+    while [[ -z "$kd_std" || -z "$kd_dir" ]]; do
+        if [[ -z "$kd_std" ]] && ! kill -0 "$kp_std" 2>/dev/null; then wait "$kp_std" || krc=$?; kd_std=1; fi
+        if [[ -z "$kd_dir" ]] && ! kill -0 "$kp_dir" 2>/dev/null; then wait "$kp_dir" || krc=$?; kd_dir=1; fi
+        if [[ $krc -ne 0 ]]; then
+            # the failed sibling is stopped with all its children; `|| true` keeps errexit from skipping the report below
+            [[ -z "$kd_std" ]] && { kill_tree "$kp_std"; wait "$kp_std" 2>/dev/null || true; }
+            [[ -z "$kd_dir" ]] && { kill_tree "$kp_dir"; wait "$kp_dir" 2>/dev/null || true; }
+            break
+        fi
+        [[ -n "$kd_std" && -n "$kd_dir" ]] || sleep 1
+    done
+    cat "$kdir/std.log" "$kdir/direct.log"
+    rm -rf "$kdir"
+    if [[ $krc -ne 0 ]]; then
+        echo "❌ $arch kernel build failed (exit $krc)" >&2
+        return "$krc"
+    fi
+
     # Generate flat binary and 32-bit ELF for direct boot
     local sysroot
     sysroot=$(rustc --print sysroot)
@@ -567,31 +635,9 @@ build_memcpybench() {
     "$lld" -flavor gnu -static -nostdlib -o "$out/memcpybench-$arch" "$out/memcpybench-$arch.o" "$libc" || return 1
 }
 
-# Function to build MAME
-build_mame() {
-    local arch="$1"
-    echo "🕹️  Building $arch MAME..."
-    local mame_dir="${LEANDROS_MAME_DIR:-$(sibling_dir mame)}"
-    if [[ ! -d "$mame_dir" ]]; then
-        echo "⚠️  MAME source not found at $mame_dir, skipping"
-        return 0
-    fi
-    (
-        ulimit -n 65536 2>/dev/null || true
-        cd "$mame_dir" || exit 1
-        # The sibling tree (and its build/ dir) is shared by concurrent runs (box farm):
-        # serialize the make with flock where available so runs cannot clobber each other.
-        local lock=()
-        command -v flock >/dev/null 2>&1 && lock=(flock "$mame_dir/../.mame-build.lock")
-        "${lock[@]}" make -f Makefile.leandros ARCH="$arch" \
-            LEANDROS_ROOT="$ROOT_DIR" \
-        || port_failed mame "$arch" "MAME build"
-    )
-}
-
 # A per-port build failure is fatal: exit non-zero naming the port. Ports that
 # may legitimately fail on a given machine are listed explicitly in
-# LEANDROS_OPTIONAL_PORTS (comma separated port names, e.g. "mame,cosmic-apps");
+# LEANDROS_OPTIONAL_PORTS (comma separated port names, e.g. "cosmic-apps");
 # those only warn. Nothing is skipped silently.
 port_failed() {
     local port="$1" arch="$2" why="$3"
@@ -1262,8 +1308,7 @@ stage_dbus_session() {
     par_run port_cosmic_apps _port_step cosmic-apps "$arch" "no Files/Edit/Screenshot apps"
     par_run port_installer _port_step leandros-installer "$arch" "no installer GUI"
     par_run port_applets_panel _port_step cosmic-applets-panel "$arch" "no Time/Battery/Notifications/... applets"
-    # the kernel does not read any port output (create_initrd, later, does): build it alongside
-    par_run kernel build_kernel "$arch"
+    # (the kernel build runs since the start of this architecture's build, see the loop below)
     par_wait || exit 1
 }
 _port_step() { # <port> <arch> <what is lost on failure>
@@ -1293,6 +1338,13 @@ done
 
 # --- per-phase timing; BUILD_JOBS>1 runs the independent per-arch builds concurrently (see par_run) ---
 BUILD_T0=$SECONDS
+# Independent steps (the kernel, the ports of stage_dbus_session) run side by side: 2 jobs by default on a machine
+# with at least 4 CPUs; BUILD_JOBS=1 restores the one-after-another order of the steps, and the standard and
+# direct kernels then build one after the other too (as they do below 16 GB of RAM).
+if [[ -z "${BUILD_JOBS:-}" ]]; then
+    BUILD_JOBS=1
+    [[ "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)" -ge 4 ]] && BUILD_JOBS=2
+fi
 phase() { # <name> <cmd...>: run it, print its wall time (the status is the command's)
     local n=$1 t=$SECONDS; shift
     PHASE_CUR=$n
@@ -1302,7 +1354,7 @@ phase() { # <name> <cmd...>: run it, print its wall time (the status is the comm
     "$@"
     echo "⏱ phase $n: $((SECONDS - t))s (rc=0, build total $((SECONDS - BUILD_T0))s)"
 }
-PAR_DIR="${TMPDIR:-/tmp}/build-all-par.$$"; PAR_PIDS=(); PAR_NAMES=()
+PAR_DIR="${TMPDIR:-/tmp}/build-all-par.$$"; PAR_NAMES=()
 par_run() { # <name> <cmd...>: like phase, but in the background when BUILD_JOBS > 1 (log shown by par_wait)
     local n=$1; shift
     if [[ "${BUILD_JOBS:-1}" -le 1 ]]; then phase "$n" "$@"; return; fi
@@ -1353,11 +1405,13 @@ for arch in "${ARCHS[@]}"; do
   if [[ "${KMOD_ONLY:-}" == "1" ]]; then
     phase build_kernel build_kernel "$arch"  # no `|| ...`: that context turns errexit off inside build_kernel (a failed cargo build then shipped the stale kernel with rc 0)
   else
+    # The kernel reads no userland or port output (create_initrd, later, does): it builds in the background from
+    # the start, and par_wait (end of stage_dbus_session) collects it. It is the longest single step.
+    par_run kernel build_kernel "$arch"
     phase build_userland build_userland "$arch"
     phase build_doom build_doom "$arch"
     phase build_floattest build_floattest "$arch"
     phase build_memcpybench build_memcpybench "$arch"
-    phase build_mame build_mame "$arch"
     phase build_portal build_portal "$arch"
     phase build_pipewire build_pipewire "$arch"
     phase build_gstreamer build_gstreamer "$arch"

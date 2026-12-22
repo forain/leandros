@@ -15,7 +15,7 @@ cd "$SRC"
 SYSROOT=$(rustc --print sysroot)
 CH="${CARGO_HOME:-$HOME/.cargo}"
 REMAP="--remap-path-prefix=$SRC=/leandros --remap-path-prefix=$CH=/cargo --remap-path-prefix=$SYSROOT=/sysroot"
-export RUSTFLAGS="-C link-arg=-T$SRC/linkers/$ARCH.ld -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -Z emit-stack-sizes $REMAP"
+export RUSTFLAGS="-C link-arg=-T$SRC/linkers/$ARCH.ld -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -Z emit-stack-sizes -Z min-function-alignment=64 $REMAP"
 # shellcheck disable=SC2086
 exec cargo build ${KERNEL_CARGO_FLAGS:-} ${JOBS:+-j "$JOBS"} -p kernel \
     --target "$SRC/targets/$ARCH-unknown-kernel.json" --target-dir "$TD" --release \

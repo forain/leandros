@@ -93,6 +93,20 @@ for arch in ("x86_64",):
     check("flake_one_result_line", sum(l.startswith("=== flakycmd") for l in out.splitlines()) == 1 and "--- retry flakycmd: attempt 1/2" in out)
     led = open(os.environ["RUNTESTS_FLAKE_LEDGER"]).read() if os.path.exists(os.environ["RUNTESTS_FLAKE_LEDGER"]) else ""
     check("flake_ledger_line", led.count("flakycmd") == 1)
+    # lane flakeevid: the failed first attempt's output survives in <rdir>/flaky/<nn>-<suite>.txt, named in the retry line
+    kdir = os.path.join(tmp, f"tests-fe-{arch}", "flaky")
+    kfiles = sorted(os.listdir(kdir)) if os.path.isdir(kdir) else []
+    kf = [f for f in kfiles if f.endswith("-flakycmd.txt")]
+    check("flaky_file_written", len(kf) == 1 and "01-badcmd.txt" in kfiles)
+    check("flaky_path_in_retry_line", any(l.startswith("--- retry flakycmd") and os.path.join(kdir, kf[0]) in l for l in out.splitlines()))
+    kt = open(os.path.join(kdir, kf[0])).read() if kf else ""
+    check("flaky_file_header", "suite: flakycmd" in kt and "attempt: 1" in kt and "forced-first-fail" in kt)
+    big = "".join(f"line{i}\n" for i in range(1000)).replace("line10\n", "tlbreuse: FAIL (MemFree 1 -> 2 kB)\n")
+    kp = runtests.flaky_evidence(os.path.join(tmp, "kb"), "/bin/tlbreuse 15", 1, {"rc": 1, "status": "ok", "secs": 2, "output": big}, ["tlbreuse"])
+    kb = open(kp).read() if kp else ""
+    check("flaky_bounded_keeps_fail", kp is not None and kp.endswith("01-bin_tlbreuse_15.txt") and "MemFree 1 -> 2 kB" in kb
+          and "line999" in kb and "line600\n" in kb and "line599\n" not in kb and "line11\n" not in kb and kb.count("\n") < 420)
+    check("flaky_unwritable_ok", runtests.flaky_evidence("/proc/nope", "x", 1, {"rc": 1, "output": "o"}, []) is None)
     runtests._ev.update(used=0, n=0)
     rc, out = run_main(arch, ["badcmd"], {"badcmd": {"rc": 1, "status": "ok", "secs": 1.0, "output": "fails=1 x\n"}})
     ents = os.listdir(fdir) if os.path.isdir(fdir) else []
