@@ -32,7 +32,9 @@ SECTIONS
     } :kernel
 
     . = ALIGN(8);
-    .ksymtab : AT(ADDR(.ksymtab) - KERNEL_OFFSET) {
+    /* SUBALIGN(8): the table is 16-byte entries; with -Z min-function-alignment=64 the input sections arrive 64-aligned and the linker
+     * would pad zero entries between them (ksymtab length != export count). */
+    .ksymtab : AT(ADDR(.ksymtab) - KERNEL_OFFSET) SUBALIGN(8) {
         __ksymtab_start = .;
         KEEP(*(.ksymtab))
         __ksymtab_end = .;
