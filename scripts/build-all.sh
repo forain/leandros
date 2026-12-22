@@ -1413,7 +1413,7 @@ step_audit() {
     { declare -p | grep -vE '^declare -[-a-zA-Z]*r|^declare -[-a-zA-Z]* (BASH|FUNCNAME|DIRSTACK|GROUPS|PIPESTATUS|EPOCH|SECONDS|RANDOM|SRANDOM|LINENO|_=)'
       declare -f; echo 'set -eo pipefail; "$@"'; } > "$log.sh"
     LEANDROS_STEP_TRACE="$ROOT_DIR/target/steps/$STEP_NAME.trace" \
-        strace -f --seccomp-bpf -qq -y -s 4096 -e signal=none -e trace=open,openat,creat,execve,rename,renameat,renameat2,link,linkat,symlink,symlinkat,mkdir,mkdirat,stat,lstat,newfstatat,statx,access,faccessat,faccessat2,readlink,readlinkat \
+        strace -f --seccomp-bpf -qq -y -s 4096 -e signal=none -e trace=chdir,fchdir,clone,clone3,fork,vfork,open,openat,creat,execve,rename,renameat,renameat2,link,linkat,symlink,symlinkat,mkdir,mkdirat,stat,lstat,newfstatat,statx,access,faccessat,faccessat2,readlink,readlinkat \
         -o "$log" bash "$log.sh" "$@"
     step_record
     python3 "$ROOT_DIR/scripts/stepcache.py" audit "$STEP_NAME" "$log" || echo "$STEP_NAME" >> "$ROOT_DIR/target/steps/audit-failed"

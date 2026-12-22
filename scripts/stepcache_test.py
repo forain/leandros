@@ -196,6 +196,10 @@ def rules(top):
                        cwd=t.top, capture_output=True, text=True, env={**t.env, "PATH": t.ext + "/fake:" + t.env["PATH"]})
     check("libraries_of_a_macos_program", r.stdout.strip() == "['libA.dylib', 'libB.dylib']", r.stdout + r.stderr)
 
+    t.write(t.ext + "/noldd/ldd", "#!/bin/sh\nexit 1\n", 0o755)
+    p = t.tool("toolchain", PATH=t.ext + "/noldd:" + t.env["PATH"])
+    check("warns_when_ldd_names_nothing", sys.platform == "darwin" or p.returncode == 0 and "WARNING: ldd names no library" in p.stderr, p.stderr)
+
     # a sibling checkout behind an entry link: another target is another sibling
     beside = os.path.dirname(os.path.realpath(top))
     for n in ("sib1", "sib2"):
@@ -293,7 +297,7 @@ def rules(top):
             t.tool("check", "au", *opts, "--out", "au.out", "--", cmd)
             log = t.path("target/steps/au.strace")
             subprocess.run(["strace", "-f", "-qq", "-y", "-s", "4096", "-e", "signal=none", "-e",
-                            "trace=open,openat,creat,execve,rename,renameat,renameat2,link,linkat,symlink,symlinkat,mkdir,mkdirat,"
+                            "trace=chdir,fchdir,clone,clone3,fork,vfork,open,openat,creat,execve,rename,renameat,renameat2,link,linkat,symlink,symlinkat,mkdir,mkdirat,"
                                 "stat,lstat,newfstatat,statx,access,faccessat,faccessat2,readlink,readlinkat",
                             "-o", log, "bash", "-c", cmd], cwd=t.top, check=True)
             t.tool("record", "au")
@@ -311,6 +315,9 @@ def rules(top):
         check("audit_finds_a_file_read_and_then_written", rc2 == 1 and "input: data/both" in out2, out2)
         rc2, out2 = audited("test -e data/list; test -e data/golden.txt; echo y > au.out")
         check("audit_finds_an_existence_check", rc2 == 1 and "input: data/golden.txt (looked at)" in out2, out2)
+        t.write("extra2/tool.sh", f"#!{shutil.which('bash')}\necho z\n", 0o755)
+        rc2, out2 = audited("(cd data && ../extra2/tool.sh) > au.out")
+        check("audit_finds_a_program_named_relative_to_another_directory", rc2 == 1 and "input: extra2/tool.sh" in out2, out2)
         check("audit_follows_a_change_of_directory", rc == 1 and "input: data/golden.txt" in out, out)
 
     big = t.path("data/big")   # hashed in pieces

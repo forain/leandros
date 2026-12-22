@@ -313,10 +313,11 @@ def tools(files):
     programs.update(p for d in rust for p in glob.glob(d + "/lib/rustlib/*/bin/rust-lld"))
     if not rust:
         programs.update(p for p in map(shutil.which, ("rustc", "cargo")) if p)
-    paths, said = set(), {}
+    paths, said, libraries = set(), {}, set()
     for p in sorted(programs):
         real = os.path.realpath(p)
-        paths.update([p, real, *loaded_libraries(real)])
+        libraries |= loaded_libraries(real)
+        paths.update([p, real])
         if os.path.isfile(real) and os.path.basename(p) != "rust-lld":
             try:
                 said[p] = subprocess.run([p, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace").stdout
@@ -326,6 +327,11 @@ def tools(files):
         r = subprocess.run([d, "-print-resource-dir"], capture_output=True, text=True, errors="replace")
         if os.path.isdir(r.stdout.strip() + "/include"):
             paths.update(walk(os.path.realpath(r.stdout.strip() + "/include")))
+    if not libraries:
+        print("stepcache: WARNING: %s names no library of any compiler, so a changed libLLVM would not run the steps again; run one "
+              "build with LEANDROS_STEP_CACHE=0 after an update of the compilers" % ("otool" if sys.platform == "darwin" else "ldd"),
+              file=sys.stderr)
+    paths |= libraries
     return [platform.platform() if sys.platform == "darwin" else "", said, files.hash_all(sorted(paths))]
 
 
@@ -493,8 +499,8 @@ AUDIT_OK = {
     "*/.git": "git looks for a repository in every directory above; the revision is an input of the step that packs it",
     "*/HEAD": "the same",
     ROOT + "/target/steps/*": "this file's own records",
-    ROOT + "/lib/src*": "cargo loads the package lib/ when it looks for the workspace of lib/*; only its manifest counts, an input",
-    ROOT + "/lib/[tebR]*": "the same: tests, examples, benches, build.rs, README",
+    **{ROOT + "/lib/" + n: "cargo loads the package lib/ when it looks for the workspace of lib/*; only its manifest counts, an input"
+       for n in ("src/lib.rs", "src/main.rs", "src/bin", "build.rs", "tests", "examples", "benches", "README", "README.md", "README.txt")},
     "*/leandros-artifacts": "scripts/toolchain/env.sh: another choice gives another sysroot, which the toolchain digest sees",
     "*/.work/.cargo*": "a build directory of the port, made by it",
     "*/.work/busd-*.new": "the same",
@@ -526,7 +532,7 @@ def audit(name, log):
     sys.path.insert(0, os.path.join(ROOT, "scripts", "toolchain"))
     import sysroot_guard
     sysroot = sysroot_guard.toolchain_root(ROOT) or "/nothing"
-    tops = [absolute(p) for p in COMMON + opts["in"]] + [d for c in opts["crate"] for d in crate_dirs(c, without)]
+    tops = [absolute(p) for p in COMMON + opts["in"]] + [d for c in opts["crate"] for d in crate_dirs(c, without, named=not opts["depinfo"])]
 
     def below_a_top(p):   # a file that is not there would count as soon as it is
         if p.startswith(sysroot + "/"):
@@ -545,9 +551,18 @@ def audit(name, log):
     resumed = re.compile(r'^(\d+) +<\.\.\. (\w+) resumed>(.*)\) += +(\S+)(?: (\w+))?')
     text = re.compile(r'"((?:[^"\\]|\\.)*)"')
     at = re.compile(r'(?:AT_FDCWD|\d+)<((?:[^>\\]|\\.)*)>')
+    at_fd = re.compile(r'\d+<((?:[^>\\]|\\.)*)>')
     looks = {"stat", "lstat", "newfstatat", "statx", "access", "faccessat", "faccessat2", "readlink", "readlinkat"}
     opens = {"open", "openat", "execve"}
+    forks = {"clone", "clone3", "fork", "vfork"}
     pending, made, used = {}, set(), {}
+    cwd = {}   # process -> working directory; the step starts in the tree
+
+    def directory(pid):
+        if pid not in cwd:   # its first line can come before its parent's clone returns
+            parent = next((q for q, (fn, _) in reversed(pending.items()) if fn in forks), None)
+            cwd[pid] = cwd.get(parent, ROOT)
+        return cwd[pid]
 
     def plain(p):
         return p.encode("latin1", "replace").decode("unicode_escape").encode("latin1", "replace").decode(errors="surrogateescape")
@@ -563,16 +578,23 @@ def audit(name, log):
                 fn, args, rc, error = m.group(2), m.group(3), m.group(4), m.group(5)
             else:
                 continue
-            gone = rc.startswith("-")
+            gone, pid = rc.startswith("-"), line.split(None, 1)[0]
+            if fn in forks:
+                if not gone:
+                    cwd.setdefault(rc, directory(pid))
+                continue
+            if fn in ("chdir", "fchdir"):
+                to = [plain(x) for x in (text if fn == "chdir" else at_fd).findall(args)]
+                if to and not gone:
+                    cwd[pid] = os.path.normpath(os.path.join(directory(pid), to[0]))
+                continue
             if gone and (error not in ("ENOENT", "ENOTDIR") or fn not in looks | opens):
                 continue
             # strace -y names the directory of a relative path and the file behind a returned descriptor
             dirs, paths = [plain(d) for d in at.findall(args)], [plain(t) for t in text.findall(args)]
             if not paths or not paths[0]:
                 continue
-            if not dirs and not paths[0].startswith("/"):
-                continue   # execve of a relative path: its interpreter opens a script
-            full = [named_by_root(os.path.normpath(os.path.join(dirs[min(i, len(dirs) - 1)] if dirs else "/", p))) for i, p in enumerate(paths)]
+            full = [named_by_root(os.path.normpath(os.path.join(dirs[min(i, len(dirs) - 1)] if dirs else directory(pid), p))) for i, p in enumerate(paths)]
             p = full[0]
             if fn in opens and fn != "execve" and not gone and re.search(r"O_WRONLY|O_RDWR|O_CREAT|O_TRUNC", args):
                 made.update((p, real_of(p)))
