@@ -1499,7 +1499,7 @@ fn kmodplat_checks(t: &mut T) {
     use crate::kmod::{exports, registry};
     use drivers::platform::{self, PlatDev};
     use kmod_abi::{KmodId, RegKind};
-    for n in ["kapi_plat_register", "kapi_plat_unregister", "kapi_dtb_blob", "kapi_board_mac", "kapi_soc_stepping",
+    for n in ["kapi_plat_register", "kapi_plat_unregister", "kapi_dtb_blob", "kapi_board_mac", "kapi_soc_stepping", "kapi_board_soc",
               "kapi_serror_checkpoint", "kapi_vmap", "kapi_vunmap", "kapi_dma_quiesce_register",
               "kapi_dma40_claim", "kapi_dma40_release", "kapi_dma40_start_cyclic", "kapi_dma40_stop", "kapi_dma40_position",
               "kapi_dma40_periods", "kapi_dma40_poll", "kapi_dma40_polled", "kapi_hdmi_sink_info", "kapi_pi5_pins"] {
@@ -1555,6 +1555,8 @@ fn kmodplat_checks(t: &mut T) {
     #[cfg(not(all(target_arch = "aarch64", feature = "rpi5")))]
     { t.check(exports::kapi_board_mac(0, m.as_mut_ptr()) == -19, "board_mac off the Pi 5 -> -19");
       t.check(exports::kapi_soc_stepping() == -19, "soc_stepping off the Pi 5 -> -19"); }
+    #[cfg(not(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"))))]
+    t.check(exports::kapi_board_soc() == kmod_abi::plat::board_soc::NONE, "board_soc on a machine that is no Pi -> none");
     let mut n = 99usize;
     let p = exports::kapi_dtb_blob(&mut n);
     t.check(p.is_null() == (n == 0), "dtb_blob pointer and length agree");
