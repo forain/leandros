@@ -30,7 +30,6 @@ import hashlib
 import os
 import random
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -116,11 +115,9 @@ def main(argv):
         return True
 
     def hard_kill():
-        pid = driver._qemu_pid()
-        if pid:
-            os.kill(pid, signal.SIGKILL)
-            time.sleep(1)
-        driver.cmd_stop()
+        why = driver.hard_kill()
+        if why:
+            fails.append(why)
 
     def type_until(cmd, marker, secs=180):
         ser = driver._Serial()
@@ -369,7 +366,7 @@ def main(argv):
         print(f"R2-D4: {'PASS' if ok else 'FAIL'} (acks {n}, rf_audit {au}, in-place msgs {inplace}, fsck {'ok' if fk else 'FAIL'})", flush=True)
         if not ok:
             fails.append(f"R2-D4: acks {n} rf_audit {au} in-place {inplace} fsck {ftxt}")
-    hard_kill()
+    driver.cmd_stop()   # still up when the mount failed
 
     if os.path.exists(boot_copy):
         os.unlink(boot_copy)

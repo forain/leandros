@@ -55,7 +55,6 @@ import hostclean
 import random
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -385,12 +384,10 @@ def main(argv):
         r = driver.serial_run(c, timeout=t, arch=arch)
         return r
 
-    def hard_kill():
-        pid = driver._qemu_pid()
-        if pid:
-            os.kill(pid, signal.SIGKILL)
-            time.sleep(1)
-        driver.cmd_stop()
+    def hard_kill(meanwhile=None):
+        why = driver.hard_kill(meanwhile)
+        if why:
+            fails.append(why)
 
     prev = None   # (dir, claims) to verify on the next boot
     pk = {}       # --keep-fail: pre-recovery artefacts of the iteration awaiting its check
@@ -511,17 +508,15 @@ def main(argv):
             # (Z) of the tail was never seen and the checker blamed LeandrOS for "zeroed, older than fsynced"
             # (lane f2fslxzero: f2fscrashlxv lx2g/lxdir, 24 lost gens, the last line cut mid-word).
             if how == "kill":
-                pid = driver._qemu_pid()
-                if pid:
-                    os.kill(pid, signal.SIGKILL)
-                    ser.pump(15)
+                hard_kill(lambda: ser.pump(15))
             text = unsplice(driver._lrc_clean(ser.buf[start:], True))
             if os.environ.get("F2FSCR_OUT"):
                 with open(os.path.join(os.environ["F2FSCR_OUT"], f"raw-{it}.bin"), "wb") as f:
                     f.write(bytes(ser.buf[max(0, start - 400):]))
         finally:
             ser.close()
-        hard_kill()
+        if how != "kill":
+            hard_kill()
         if os.environ.get("F2FSCR_OUT") or linux:
             with open(os.path.join(os.environ.get("F2FSCR_OUT") or out, f"work-{it}.txt"), "w") as f:
                 f.write(text)

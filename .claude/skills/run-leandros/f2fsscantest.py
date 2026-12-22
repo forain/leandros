@@ -14,7 +14,6 @@ Exit 0 iff everything passes.
 import hashlib
 import os
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -97,11 +96,9 @@ def main(argv):
         return True
 
     def hard_kill():
-        pid = driver._qemu_pid()
-        if pid:
-            os.kill(pid, signal.SIGKILL)
-            time.sleep(1)
-        driver.cmd_stop()
+        why = driver.hard_kill()
+        if why:
+            fails.append(why)
 
     def type_until(cmd, marker, secs=180):
         ser = driver._Serial()

@@ -15,10 +15,8 @@ acknowledged file was gone. Exit 0 iff the claim survived.
 import imgclone
 import os
 import hostclean
-import signal
 import subprocess
 import sys
-import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -114,11 +112,9 @@ def main(argv):
         text = driver._lrc_clean(ser.buf[start:], True)
     finally:
         ser.close()
-    pid = driver._qemu_pid()
-    if pid:
-        os.kill(pid, signal.SIGKILL)
-        time.sleep(1)
-    driver.cmd_stop()
+    why = driver.hard_kill()
+    if why:
+        fails.append(why)
     claimed = "CLAIM b" in text
     print("  workload: " + " | ".join(l.strip() for l in text.splitlines() if l.strip())[-200:], flush=True)
     check("boot1: the fsync of b was acknowledged", claimed)

@@ -34,10 +34,8 @@ import os
 import hostclean
 import re
 import shutil
-import signal
 import subprocess
 import sys
-import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -149,11 +147,9 @@ def _main(argv):
         return driver.serial_run(c, timeout=t, arch=arch)["output"]
 
     def hard_kill():
-        pid = driver._qemu_pid()
-        if pid:
-            os.kill(pid, signal.SIGKILL)
-            time.sleep(1)
-        driver.cmd_stop()
+        why = driver.hard_kill()
+        if why:
+            fails.append(why)
 
     def mount():
         o = run(f"mkdir -p /mnt/ck && mount -t f2fs LABEL={LABEL} /mnt/ck && echo MOUNT_OK", 120)
