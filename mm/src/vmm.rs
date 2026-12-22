@@ -309,6 +309,58 @@ fn file_mkwrite_ok(file_cap: usize, pgoff: u64) -> bool {
     f(file_cap, pgoff)
 }
 
+/// The sleeping `page_mkwrite` (xfsrw-wiring W3): a file system that must allocate or reserve blocks before a clean page of a
+/// shared mapping becomes writable. `gate(cap, pgoff)` replaces the plain hook above when set and is asked under the
+/// address-space lock (no sleep, one lookup): 0 = writable, 1 = SIGBUS, 2 = call `call(cap, pgoff)` first. On 2 the fault returns
+/// [`FaultPlan::Mkwrite`]; the caller runs `call` with NO address-space lock held (false: SIGBUS), locks again and calls
+/// [`AddressSpace::finish_mkwrite`], which plans the fault anew and dirties the page in the same lock hold. The permission is
+/// never stored: nobody else can use it and it cannot go stale.
+pub type FileMkwriteGateFn = fn(file_cap: usize, pgoff: u64) -> u8;
+pub type FileMkwriteSleepFn = fn(file_cap: usize, pgoff: u64) -> bool;
+static FILE_MKWRITE_GATE_HOOK: AtomicUsize = AtomicUsize::new(0);
+static FILE_MKWRITE_SLEEP_HOOK: AtomicUsize = AtomicUsize::new(0);
+pub fn set_file_mkwrite_sleep_hooks(gate: FileMkwriteGateFn, call: FileMkwriteSleepFn) {
+    FILE_MKWRITE_SLEEP_HOOK.store(call as usize, Ordering::Release);
+    FILE_MKWRITE_GATE_HOOK.store(gate as usize, Ordering::Release);
+}
+/// Run the sleeping `page_mkwrite` (task context, no lock held). True: the page may become writable.
+pub fn file_mkwrite_sleep(file_cap: usize, pgoff: u64) -> bool {
+    let f = FILE_MKWRITE_SLEEP_HOOK.load(Ordering::Acquire);
+    if f == 0 { return true; }
+    let f: FileMkwriteSleepFn = unsafe { core::mem::transmute(f) };
+    f(file_cap, pgoff)
+}
+/// `Gone`: the frame is not the cached one any more (dropped, truncated): a store into it would be lost, the access is retried.
+enum MkGate { Ok, Bus, Sleep(MkwriteFault), Gone }
+/// The `page_mkwrite` decision of a write fault on page `pg` (frame `phys`, cache key `key`) of a shared mapping of `file_cap`;
+/// on `Ok` the page has been marked dirty. `grant` is the completed sleeping call this fault is the second half of: it counts
+/// only for exactly this page, and only if the page did not go clean (written back, dropped) since the call started.
+fn mkwrite_gate(file_cap: usize, key: u64, pg: u64, phys: usize, grant: Option<&MkwriteFault>) -> MkGate {
+    use crate::pagecache as pc;
+    let g = FILE_MKWRITE_GATE_HOOK.load(Ordering::Acquire);
+    let r = if g == 0 { !file_mkwrite_ok(file_cap, pg) as u8 } else {
+        let g: FileMkwriteGateFn = unsafe { core::mem::transmute(g) };
+        g(file_cap, pg)
+    };
+    match r {
+        0 => if pc::mark_dirty(key, pg, phys) || key == 0 { MkGate::Ok } else { MkGate::Gone },
+        2 => {
+            if let Some(p) = grant.filter(|p| p.cap == file_cap && p.pgoff == pg) {
+                match pc::mark_dirty_granted(key, pg, phys, p.stamp) {
+                    pc::Granted::Dirtied => return MkGate::Ok,
+                    pc::Granted::Gone => return if key == 0 { MkGate::Ok } else { MkGate::Gone },
+                    pc::Granted::Stale => {}
+                }
+            }
+            match pc::page_stamp(key, pg, phys) {
+                Some(stamp) => MkGate::Sleep(MkwriteFault { cap: file_cap, pgoff: pg, stamp }),
+                None => if key == 0 { MkGate::Ok } else { MkGate::Gone },
+            }
+        }
+        _ => MkGate::Bus,
+    }
+}
+
 /// May a write fault of a shared writable mapping of `file_cap` map the fault-around neighbours writable at once
 /// (each neighbour still goes through `page_mkwrite`)? True for memory-backed files (no write-back to pay for).
 pub type FileWfaultAroundFn = fn(file_cap: usize) -> bool;
@@ -503,6 +555,17 @@ pub enum FaultPlan {
     Done(Fault),
     Read(FileFault),
     Vmo(VmoFault),
+    /// A write to a clean page of a shared mapping whose file system wants a sleeping `page_mkwrite`: the caller unlocks the
+    /// address space, calls [`file_mkwrite_sleep`], locks again and calls [`AddressSpace::finish_mkwrite`].
+    Mkwrite(MkwriteFault),
+}
+
+/// The page a sleeping `page_mkwrite` is needed for.
+#[derive(Clone, Copy, Debug)]
+pub struct MkwriteFault {
+    pub cap: usize, pub pgoff: u64,
+    /// `pagecache::page_stamp` before the call.
+    stamp: u64,
 }
 
 /// VFS reference counting of the tmpfs/memfd object a VMA names, so the object
@@ -1531,6 +1594,8 @@ impl AddressSpace {
             // reach these pages through the unlocked path (prefault_range
             // stops at them), so only a stray locked caller lands here.
             FaultPlan::Vmo(_) => Fault::Bus,
+            // The sleeping page_mkwrite cannot run under `busy`: the same stray-locked-caller case.
+            FaultPlan::Mkwrite(_) => Fault::Bus,
         }
     }
 
@@ -1615,7 +1680,19 @@ impl AddressSpace {
     ///     reuse it in place if we're already the sole remaining owner) and
     ///     remap it writable in this address space only.
     ///   - Backed, anything else: a real protection violation.
+    #[inline]
     pub fn plan_user_page_fault(&mut self, fault_va: usize, is_write: bool) -> FaultPlan {
+        self.plan_fault(fault_va, is_write, None)
+    }
+
+    /// Second half of a [`FaultPlan::Mkwrite`] whose sleeping call succeeded (address space locked again). The address space may
+    /// have changed completely meanwhile, so the fault is planned anew; a page that went clean since the call started, or a
+    /// plan that needs the lock dropped, is left to the retried access (`Handled`).
+    pub fn finish_mkwrite(&mut self, fault_va: usize, p: &MkwriteFault) -> Fault {
+        match self.plan_fault(fault_va, true, Some(p)) { FaultPlan::Done(f) => f, _ => Fault::Handled }
+    }
+
+    fn plan_fault(&mut self, fault_va: usize, is_write: bool, grant: Option<&MkwriteFault>) -> FaultPlan {
         let page_va = fault_va & !(PAGE_SIZE - 1);
         let page_table_root = self.page_table_root;
         {
@@ -1661,15 +1738,18 @@ impl AddressSpace {
             {
                 if !region.reserve_written(page_idx) { return FaultPlan::Done(Fault::Oom); }
                 if let Some(pg) = region.cache_pgoff(page_idx) {
-                    if !file_mkwrite_ok(region.file_cap, pg) { return FaultPlan::Done(Fault::Bus); }
-                    let key = file_key(region.file_cap);
-                    if !crate::pagecache::mark_dirty(key, pg, lazy_phys) && key != 0 {
-                        region.lazy_pages[page_idx] = 0;
-                        region.lazy_count = region.lazy_count.saturating_sub(1);
-                        unsafe { unmap_page(page_table_root, page_va); }
-                        tlb_flush_range(page_table_root, page_va, 1);
-                        crate::pageref::unref_or_free(lazy_phys, 0);
-                        return FaultPlan::Done(Fault::Handled);
+                    match mkwrite_gate(region.file_cap, file_key(region.file_cap), pg, lazy_phys, grant) {
+                        MkGate::Ok => {}
+                        MkGate::Bus => return FaultPlan::Done(Fault::Bus),
+                        MkGate::Sleep(p) => return FaultPlan::Mkwrite(p),
+                        MkGate::Gone => {
+                            region.lazy_pages[page_idx] = 0;
+                            region.lazy_count = region.lazy_count.saturating_sub(1);
+                            unsafe { unmap_page(page_table_root, page_va); }
+                            tlb_flush_range(page_table_root, page_va, 1);
+                            crate::pageref::unref_or_free(lazy_phys, 0);
+                            return FaultPlan::Done(Fault::Handled);
+                        }
                     }
                 }
                 if !unsafe { map_page(page_table_root, page_va, lazy_phys, region.flags) } {
@@ -1794,14 +1874,22 @@ impl AddressSpace {
                     let shared_w = is_write && region.map_flags & MAP_SHARED != 0
                         && region.flags.contains(PageFlags::WRITABLE);
                     if shared_w {
-                        if !file_mkwrite_ok(region.file_cap, pg0) {
-                            crate::pageref::unref_or_free(phys, 0);
-                            return FaultPlan::Done(Fault::Bus);
-                        }
-                        if !crate::pagecache::mark_dirty(key, pg0, phys) {
+                        match mkwrite_gate(region.file_cap, key, pg0, phys, grant) {
+                            MkGate::Ok => {}
+                            MkGate::Bus => { crate::pageref::unref_or_free(phys, 0); return FaultPlan::Done(Fault::Bus); }
                             // Dropped from the cache since the lookup: the retried access reads it again.
-                            crate::pageref::unref_or_free(phys, 0);
-                            return FaultPlan::Done(Fault::Handled);
+                            MkGate::Gone => { crate::pageref::unref_or_free(phys, 0); return FaultPlan::Done(Fault::Handled); }
+                            MkGate::Sleep(p) => {
+                                // Mapped read-only first: the mapping's reference keeps the page in the cache while the
+                                // filesystem sleeps, so the second half finds it.
+                                if !region.install_cached(page_table_root, page_idx, phys, false) {
+                                    crate::pageref::unref_or_free(phys, 0);
+                                    return FaultPlan::Done(Fault::Oom);
+                                }
+                                #[cfg(target_arch = "aarch64")]
+                                if exec { unsafe { core::arch::asm!("ic ialluis", "dsb ish", "isb"); } }
+                                return FaultPlan::Mkwrite(p);
+                            }
                         }
                     }
                     if !region.install_cached(page_table_root, page_idx, phys, shared_w) {
@@ -2088,15 +2176,14 @@ impl AddressSpace {
                 if let Some(phys) = crate::pagecache::lookup(p.key, pg, exec) {
                     let mut shared_w = shared && i == 0 && p.write && region.flags.contains(PageFlags::WRITABLE);
                     if shared_w {
-                        if !file_mkwrite_ok(region.file_cap, pg) {
-                            crate::pageref::unref_or_free(phys, 0);
-                            return Fault::Bus;
-                        }
-                        if !crate::pagecache::mark_dirty(p.key, pg, phys) {
+                        match mkwrite_gate(region.file_cap, p.key, pg, phys, None) {
+                            MkGate::Ok => {}
+                            MkGate::Bus => { crate::pageref::unref_or_free(phys, 0); return Fault::Bus; }
                             // Dropped from the cache since the lookup: read again, as below.
-                            crate::pageref::unref_or_free(phys, 0);
-                            self.nocache_miss = true;
-                            return Fault::Handled;
+                            MkGate::Gone => { crate::pageref::unref_or_free(phys, 0); self.nocache_miss = true; return Fault::Handled; }
+                            // Cannot sleep here (address space held). Mapped read-only, the page cannot be evicted: the
+                            // retried store takes the planned path with the page present, never this read again.
+                            MkGate::Sleep(_) => shared_w = false,
                         }
                     } else if wa && i > 0 && file_wnear_ok(region.file_cap, pg) {
                         // Fault-around neighbour of a write fault on a memory-backed file: writable at once.
@@ -2172,6 +2259,20 @@ impl AddressSpace {
         }
 
         Fault::Handled
+    }
+
+    /// Is `va` a resident clean page of a shared writable mapping whose filesystem wants its sleeping `page_mkwrite` before a
+    /// store? Such a page becomes writable only through the unlocked fault path.
+    pub fn wants_mkwrite(&self, va: usize) -> bool {
+        let g = FILE_MKWRITE_GATE_HOOK.load(Ordering::Acquire);
+        if g == 0 { return false; }
+        let g: FileMkwriteGateFn = unsafe { core::mem::transmute(g) };
+        self.find(va).map_or(false, |r| {
+            let idx = (va - r.start) / PAGE_SIZE;
+            r.map_flags & MAP_SHARED != 0 && r.flags.contains(PageFlags::WRITABLE)
+                && r.lazy_pages.get(idx).copied().unwrap_or(0) != 0 && r.clean_file_page(idx)
+                && r.cache_pgoff(idx).map_or(false, |pg| g(r.file_cap, pg) == 2)
+        })
     }
 
     /// Is `va` a resident, still-unwritten page of a writable private file
@@ -2259,7 +2360,8 @@ impl AddressSpace {
     /// safely write to user buffers without taking a kernel-mode page fault.
     ///
     /// Never reads a file: it stops at the first absent page of a file-backed
-    /// VMA and returns its address. The caller (it holds this address space)
+    /// VMA (or a clean page of a shared mapping whose filesystem wants its
+    /// sleeping `page_mkwrite`) and returns its address. The caller (it holds this address space)
     /// must drop the lock, fault that page in through the unlocked fault path
     /// (`sched::prefault_user_page`) and call again from the next page —
     /// `sched::prefault_current_range` is that loop. `None`: the whole range
@@ -2283,9 +2385,8 @@ impl AddressSpace {
                 let _ = self.unshare_cow_page(va, true);
                 // Same promise for a clean private file page, whose PTE is
                 // read-only until its first write (see `VmaRegion::written`).
-                if self.is_clean_writable_file_page(va) {
-                    self.handle_user_page_fault(va, true);
-                }
+                if self.is_clean_writable_file_page(va)
+                    && !self.handle_user_page_fault(va, true) && self.wants_mkwrite(va) { return Some(va); }
             }
             va += PAGE_SIZE;
         }
@@ -3444,9 +3545,10 @@ impl AddressSpace {
             if self.is_shared_readonly_file_page(va) { return false; }
             // A store through the HHDM bypasses the read-only PTE of a clean
             // file page: account it as written, as the user's store would.
-            if self.is_clean_writable_file_page(va) {
-                self.handle_user_page_fault(va, true);
-            }
+            // If it cannot become writable (ENOSPC, a sleeping page_mkwrite the
+            // caller did not prefault) nothing is stored: a page changed but
+            // not dirty would lose the data without a word.
+            if self.is_clean_writable_file_page(va) && !self.handle_user_page_fault(va, true) { return false; }
             let phys = match self.virt_to_phys(va) {
                 Some(p) => p,
                 None => return false,
@@ -3657,6 +3759,8 @@ impl AddressSpace {
         let missing = if write { self.prefault_range(hva, PAGE_SIZE) }
                       else { self.prefault_range_ro(hva, PAGE_SIZE) };
         if missing.is_some() { return None; }
+        // A device or guest store through the pin would not be noticed on a page that could not be made writable.
+        if write && self.is_clean_writable_file_page(hva) { return None; }
         // Under COW_LOCK: a concurrent fork's share decision (clone_as_step)
         // either sees this pin (and copies for the child) or ran first (and
         // the write prefault below re-checks the mapping).

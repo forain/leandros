@@ -755,6 +755,44 @@ pub fn mark_dirty(key: u64, pgoff: u64, phys: usize) -> bool {
     true
 }
 
+/// What [`mark_dirty_granted`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Granted {
+    /// The page is dirty: the store may go ahead.
+    Dirtied,
+    /// `phys` is no longer the cached frame (truncated, punched away or dropped): a store into it would be lost.
+    Gone,
+    /// The page was written back (or dropped and read again) since the stamp: `page_mkwrite` must be asked again.
+    Stale,
+}
+
+/// Identity of the cached page (`key`, `pgoff`) while a sleeping `page_mkwrite` runs: it changes when the page is dirtied,
+/// cleaned, or dropped and filled again. None: `phys` is not the cached frame.
+pub fn page_stamp(key: u64, pgoff: u64, phys: usize) -> Option<u64> {
+    let c = cache_lock();
+    let p = c.files.get(&key)?.pages.get(&pgoff)?;
+    if p.state != ST_UPTODATE || p.phys != phys { return None; }
+    Some((p.token as u64) << 16 | p.seq as u64)
+}
+
+/// [`mark_dirty`] after a sleeping `page_mkwrite` that started when the page had `stamp`. The check and the dirtying are one
+/// step under the cache lock: a page that went clean in between is not dirtied behind the filesystem's back. A page that is
+/// dirty now has been through the filesystem (its own `page_mkwrite` or `write_begin`) and needs no second call.
+pub fn mark_dirty_granted(key: u64, pgoff: u64, phys: usize, stamp: u64) -> Granted {
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return Granted::Gone };
+    let p = match fe.pages.get_mut(&pgoff) { Some(p) => p, None => return Granted::Gone };
+    if p.state != ST_UPTODATE || p.phys != phys { return Granted::Gone; }
+    let clean = p.flags & F_DIRTY == 0;
+    if clean && (p.token as u64) << 16 | p.seq as u64 != stamp { return Granted::Stale; }
+    p.seq = p.seq.wrapping_add(1);
+    if clean {
+        p.flags |= F_DIRTY;
+        fe.note_dirty();
+    }
+    Granted::Dirtied
+}
+
 /// Write the kernel bytes `src` at offset `poff` of the cached, up-to-date page (`key`, `pgoff`) and
 /// mark it dirty, all under the one cache lock (no pin). False: the page is not cached (or not up to
 /// date): take the slow path.
@@ -896,6 +934,7 @@ pub fn writeback_done(d: &DirtyPage, ok: bool) {
                 // Two references: the cache's and this write-back's pin.
                 if ok && p.phys == d.phys && p.flags & F_DIRTY != 0 && p.seq == d.seq {
                     p.flags &= !F_DIRTY;
+                    p.seq = p.seq.wrapping_add(1); // a `page_mkwrite` in flight sees that the page went clean
                     fe.ndirty = fe.ndirty.saturating_sub(1);
                     DIRTY.fetch_sub(1, Ordering::Relaxed);
                 }

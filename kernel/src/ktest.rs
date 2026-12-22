@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 22] = ["msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback"];
+const EXTRA: [&str; 23] = ["mkwrite", "msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -98,6 +98,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             #[cfg(feature = "drv-virtio-gpu")]
             "gpulock" => t_gpulock(),
             "kvmmem" => t_kvmmem(),
+            "mkwrite" => t_mkwrite(),
             "blkbatch" => t_blkbatch(),
             "blkfua" => t_blkfua(),
             "pinrace" => t_pinrace(),
@@ -3388,6 +3389,94 @@ fn t_pinrace() -> T {
 // Opt-in (`ktest=kvmmem`). Uses a private AddressSpace (never installed), so it
 // needs no user process: pages fault in through the same code the fault path uses.
 static KVMMEM_CALLS: AtomicUsize = AtomicUsize::new(0);
+/// A file system that wants its sleeping `page_mkwrite` (no server behind it; the test calls the mm side by hand).
+struct MkFs;
+static MKFS: MkFs = MkFs;
+impl fscore::fast::FastFs for MkFs {
+    fn pread(&self, _port: u32, _fid: u64, _dst: *mut u8, _len: usize, _pos: u64, _pid: u32) -> Option<isize> { None }
+    fn page_mkwrite_sleeps(&self, _port: u32, _ino: u64) -> bool { true }
+}
+
+/// `ktest=mkwrite`: the two halves of a write fault that needs a sleeping `page_mkwrite`, with everything that can happen
+/// to the page and the mapping in between.
+fn t_mkwrite() -> T {
+    use mm::pagecache as pc;
+    use mm::paging::PageFlags;
+    use mm::vmm::{AddressSpace, Fault, FaultPlan};
+    extern "C" { fn arch_alloc_page_table_root() -> usize; }
+    const P: usize = 4096;
+    let mut t = T::new("mkwrite");
+    let root = unsafe { arch_alloc_page_table_root() };
+    let port = ipc::port::create(0).unwrap_or(0);
+    if root == 0 || port == 0 { t.skip("no page table root or port"); return t; }
+    let sb = fscore::SbId(0x7f_fff0);
+    fscore::fast::attach(port, sb, &MKFS);
+    let Some(cap) = crate::syscall::mmap_file_register(port, sb, 5) else { t.check(false, "register the file"); return t };
+    let key = fscore::fast::key_of(sb, 5).unwrap_or(0);
+    pc::set_size(key, 4 * P as u64);
+    let fill = |pg: u64| -> bool {
+        let Some((tok, 1)) = pc::begin_fill(key, pg, 1) else { return false };
+        match mm::buddy::alloc(0) { Some(f) => pc::end_fill(key, tok, pg, &[f], P) == 1, None => false }
+    };
+    let clean = || { let mut v = Vec::new(); pc::take_dirty(key, key, true, 16, &mut v); for d in &v { pc::writeback_done(d, true); } };
+    t.check(fill(0) && fill(1) && fill(2), "three cached pages");
+    let mut a = AddressSpace::new(root);
+    let base = 0x5000_0000usize;
+    let flags = PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE;
+    t.check(a.map_shared_file(base, 4 * P, flags, cap, 0), "shared mapping of 4 pages");
+
+    let plan = |a: &mut AddressSpace, va: usize| match a.plan_user_page_fault(va, true) { FaultPlan::Mkwrite(p) => Some(p), _ => None };
+    let p = plan(&mut a, base);
+    t.check(p.is_some() && pc::dirty_in(key, key) == 0, "first store asks the file system, page clean");
+    t.check(plan(&mut a, base).is_some(), "a second thread is asked too (no permission is left behind)");
+    t.check(p.map_or(false, |p| a.finish_mkwrite(base, &p) == Fault::Handled) && pc::dirty_in(key, key) == 1, "second half dirties the page");
+
+    clean();
+    a.wrprotect_cached(key, &[0]);
+    t.check(pc::dirty_in(key, key) == 0, "written back");
+    let p = plan(&mut a, base);
+    let frame = a.virt_to_phys(base).unwrap_or(0) & !(P - 1);
+    t.check(p.is_some() && pc::mark_dirty(key, 0, frame), "asked again; dirtied by someone else meanwhile");
+    clean();
+    t.check(p.map_or(false, |p| a.finish_mkwrite(base, &p) == Fault::Handled) && pc::dirty_in(key, key) == 0, "cleaned in between: the old answer does not count");
+    let p = plan(&mut a, base);
+    t.check(p.map_or(false, |p| a.finish_mkwrite(base, &p) == Fault::Handled) && pc::dirty_in(key, key) == 1, "asked once more, then dirty");
+    // a page dirtied before the call and cleaned during it
+    a.wrprotect_cached(key, &[0]);
+    let p = plan(&mut a, base);
+    clean();
+    t.check(p.map_or(false, |p| a.finish_mkwrite(base, &p) == Fault::Handled) && pc::dirty_in(key, key) == 0, "dirty at the start, cleaned during the call: not dirtied");
+
+    let p = plan(&mut a, base + P);
+    t.check(p.map_or(false, |p| a.finish_mkwrite(base, &p) == Fault::Handled) && pc::dirty_in(key, key) == 0, "the answer for one page does not serve another");
+    let p = plan(&mut a, base + P);
+    a.unmap_range(base + P, P);
+    t.check(p.map_or(false, |p| a.finish_mkwrite(base + P, &p) == Fault::Segv) && pc::dirty_in(key, key) == 0, "unmapped during the call: SIGSEGV");
+    let p = plan(&mut a, base + 2 * P);
+    pc::truncate(key, 2 * P as u64);
+    t.check(p.map_or(false, |p| a.finish_mkwrite(base + 2 * P, &p) == Fault::Handled) && pc::dirty_in(key, key) == 0, "truncated during the call: nothing dirty in the file");
+
+    pc::set_size(key, 4 * P as u64);
+    let va = base + 3 * P;
+    let r = match a.plan_user_page_fault(va, true) { FaultPlan::Read(r) => Some(r), _ => None };
+    t.check(r.is_some() && fill(3), "uncached page: read first");
+    let data = alloc::vec![0u8; P];
+    t.check(r.map_or(false, |r| a.install_file_fault(&r, &data, P as isize) == Fault::Handled) && !a.nocache_miss
+        && a.virt_to_phys(va).is_some() && pc::dirty_in(key, key) == 0, "the read maps it read-only, clean");
+    t.check(a.prefault_range(va, 8) == Some(va) && a.prefault_range_ro(va, 8).is_none(), "prefault for a kernel store hands it to the unlocked path");
+    t.check(!a.write_user_buf(va, &[1, 2, 3]) && pc::dirty_in(key, key) == 0, "a locked kernel store is refused, not lost");
+    let p = plan(&mut a, va);
+    t.check(p.map_or(false, |p| a.finish_mkwrite(va, &p) == Fault::Handled) && a.write_user_buf(va, &[1, 2, 3]) && pc::dirty_in(key, key) == 1, "after the call it goes through, page dirty");
+
+    clean();
+    drop(a);
+    crate::syscall::mmap_file_ref(cap, false);
+    pc::drop_file(key);
+    fscore::fast::detach(port);
+    ipc::port::close(port);
+    t
+}
+
 static KVMMEM_AS: AtomicUsize = AtomicUsize::new(0);
 static KVMMEM_BYTES: AtomicUsize = AtomicUsize::new(0);
 fn kvmmem_hook(as_id: usize, _va: usize, len: usize) {

@@ -137,7 +137,7 @@ pub fn ftruncate(pid: u32, fd: usize, len: u64) -> Result<(), i32> {
 }
 
 pub fn fsync(pid: u32, fd: usize) -> Result<(), i32> {
-    call(pid, VFS_FSYNC, &[fd as u64, 0]).map(|_| ())
+    call(pid, VFS_FSYNC, &[fd as u64, fscore::proto::FSYNC_KIND_FILE]).map(|_| ())
 }
 
 pub fn symlink(pid: u32, target: &[u8], linkpath: &[u8]) -> Result<(), i32> {

@@ -90,7 +90,9 @@ def main():
         # that fail under host contention (images silently dropped), so use a complete shared set when there is one.
         src = os.path.join(REPO, "xfsrecov-img")
         if complete(src) < need:
-            for c in (os.path.join(os.environ.get("XFS_IMG_DIR", os.path.expanduser("~/xfsimg")), "xfsrecov-set"),
+            # the directory tests/xfs/lib.sh picks: recovimg.sh below takes its factory images from there
+            imgdir = os.environ.get("XFS_IMG_DIR") or os.environ.get("XFSIMG") or os.path.expanduser("~/xfsimg")
+            for c in (os.path.join(imgdir, "xfsrecov-set"),
                       os.path.join(os.path.expanduser("~"), "code", "leandros", "xfsrecov-img")):
                 if complete(c) >= need:
                     src = c

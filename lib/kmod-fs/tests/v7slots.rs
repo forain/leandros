@@ -1,0 +1,75 @@
+//! ABI v7 (lane xfsw3): the `finish` and `page_mkwrite` slots, the `KFSI_MKWRITE` opt-in, the fallbacks of a table without them,
+//! and the shim over a filesystem that wants them.
+use fscore::testfs::RamFs;
+use fscore::*;
+use kmod_fs::abi::*;
+use kmod_fs::adapter::ModFs;
+use kmod_fs::shim::OPS;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::Arc;
+
+extern "C" fn info(_sb: usize, out: *mut KFsInfo) { unsafe { *out = KFsInfo::default(); } }
+extern "C" fn info_mk(_sb: usize, out: *mut KFsInfo) { unsafe { *out = KFsInfo { flags: KFSI_MKWRITE, ..KFsInfo::default() }; } }
+extern "C" fn kill(_sb: usize) {}
+static MK: AtomicU64 = AtomicU64::new(0);
+extern "C" fn mkw(_sb: usize, ino: u64, pg: u64) -> i32 { MK.store(ino * 1000 + pg, SeqCst); if pg == 9 { -28 } else { 0 } }
+extern "C" fn fin(_sb: usize) -> i32 { -5 }
+
+fn table(i: extern "C" fn(usize, *mut KFsInfo)) -> KFsOps {
+    let mut o = KFsOps::EMPTY;
+    o.info = Some(i); o.kill_sb = Some(kill);
+    o
+}
+
+#[test]
+fn page_mkwrite_is_opt_in_and_errors_pass() {
+    let mut t = table(info_mk);
+    t.page_mkwrite = Some(mkw);
+    let ops = Box::leak(Box::new(t));
+    let fs = ModFs::new("v7mk", KSb { ops, sb: 0x7100 }, None).unwrap();
+    assert!(fs.wants_page_mkwrite());
+    assert_eq!(fs.page_mkwrite(Ino(3), 4, &Cx::root()), Ok(()));
+    assert_eq!(MK.load(SeqCst), 3004);
+    assert_eq!(fs.page_mkwrite(Ino(3), 9, &Cx::root()), Err(ENOSPC), "ENOSPC reaches the caller (SIGBUS)");
+    // negative control: a slot without the info flag is never called
+    let mut t = table(info);
+    t.page_mkwrite = Some(mkw);
+    let ops = Box::leak(Box::new(t));
+    let fs = ModFs::new("v7nomk", KSb { ops, sb: 0x7200 }, None).unwrap();
+    MK.store(0, SeqCst);
+    assert!(!fs.wants_page_mkwrite());
+    assert_eq!(fs.page_mkwrite(Ino(3), 9, &Cx::root()), Ok(()));
+    assert_eq!(MK.load(SeqCst), 0);
+    // the flag without the slot (an old table) is not "wants"
+    let ops = Box::leak(Box::new(table(info_mk)));
+    let fs = ModFs::new("v7noslot", KSb { ops, sb: 0x7300 }, None).unwrap();
+    assert!(!fs.wants_page_mkwrite());
+}
+
+#[test]
+fn finish_slot_and_fallback() {
+    let mut t = table(info);
+    t.finish = Some(fin);
+    let ops = Box::leak(Box::new(t));
+    let fs = ModFs::new("v7fin", KSb { ops, sb: 0x7400 }, None).unwrap();
+    assert_eq!(fs.finish(), Err(EIO));
+    let ops = Box::leak(Box::new(table(info)));
+    let fs = ModFs::new("v7fin2", KSb { ops, sb: 0x7500 }, None).unwrap();
+    assert_eq!(fs.finish(), Ok(()), "an empty slot has nothing to finish");
+}
+
+#[test]
+fn shim_forwards_both_to_the_filesystem() {
+    let ram = RamFs::new();
+    ram.probe.mkwrite_on.store(true, SeqCst);
+    let ram: Arc<dyn Fs> = ram;
+    let sb = Box::into_raw(Box::new(ram)) as usize;
+    let fs = ModFs::new("v7shim", KSb { ops: &OPS, sb }, None).unwrap();
+    assert!(fs.wants_page_mkwrite(), "the shim declares KFSI_MKWRITE for a filesystem that wants it");
+    assert_eq!(fs.page_mkwrite(Ino(1), 2, &Cx::root()), Ok(()));
+    assert_eq!(fs.finish(), Ok(()));
+    let ram2: Arc<dyn Fs> = RamFs::new();
+    let sb2 = Box::into_raw(Box::new(ram2)) as usize;
+    let fs2 = ModFs::new("v7shim2", KSb { ops: &OPS, sb: sb2 }, None).unwrap();
+    assert!(!fs2.wants_page_mkwrite());
+}

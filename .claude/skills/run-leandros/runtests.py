@@ -70,6 +70,7 @@ Options:
                              irqpanic host:irqpanictest.py alone (ktest=irqpanic lockdep=strict: panic from IRQ context reaches the console; opt-in)
                              sleepstress host:sleepstresstest.py alone (ktest=sleepstress: timed sleepers never stall; opt-in)
                              ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
+                             mkwrite  host:mkwritetest.py alone (ktest=mkwrite: the sleeping page_mkwrite protocol of shared file mappings; opt-in)
                              kstackguard host:kstackguardtest.py alone (ktest=kstackguard: guarded kernel stacks; opt-in)
                              kvalow   host:kvalowtest.py alone (ktest=kvalow: kva page tables under memory pressure with an unmap parked; opt-in)
                              kmodflush host:kmodflushtest.py alone (ktest=kmodflush: module window unmap from a process root flushes every CPU; opt-in)
@@ -500,6 +501,7 @@ ALONENEW = [
                 "host:linkmontest.py",
                 "host:bigmaptest.py",
                 "host:mcfgsegtest.py",
+                "host:mkwritetest.py",
                 "host:netidletest.py",
                 "host:netmetrictest.py",
                 "host:nettxtest.py --shape eth0:20000:20000:64:256:2",
@@ -1087,6 +1089,8 @@ SUITES = {
     "sleepstress": ["host:sleepstresstest.py"],
     # lane ksyncsleep: ktest=ksyncsleep (IRQ-completion waits under a spin::Mutex sleep, not spin). Opt-in.
     "ksyncsleep": ["host:ksyncsleeptest.py"],
+    # lane xfsw3: a write fault that needs the file system's sleeping page_mkwrite (ktest=mkwrite). Opt-in.
+    "mkwrite": ["host:mkwritetest.py"],
     # lane stackguard: guarded kernel stacks (ktest=kstackguard) and a deliberate overflow report (ktest=stackoverflow). Opt-in.
     "kstackguard": ["host:kstackguardtest.py"],
     "stackoverflow": ["host:stackoverflowtest.py"],
@@ -1098,6 +1102,9 @@ SUITES = {
     "irqctx": ["host:irqctxtest.py"],  # ktest=irqctx: sleep-context checks, the OOM pick and nofail scopes. Also in regress.
     # lane testflakes: the short boot self-tests many times over, for a verdict or a login prompt that gets lost now and then. Opt-in.
     "ktestrep": ["host:ksynctest.py", "host:pinmemtest.py", "host:kvalowtest.py", "host:blkbatchtest.py"] * 8,
+    # lane testflakes2: conloss_atomic and the split lines, for damage that shows only now and then. Opt-in.
+    "futexrep": ["/bin/futextest"] * 10,
+    "conlossrep": ["host:conlossnoisetest.py"] * 10,
     # lane irqleft: ktest=irqpanic + lockdep=strict (panic from IRQ context reaches the console, no lockdep finding). Opt-in.
     "irqpanic": ["host:irqpanictest.py"],
     # Dead local LAPIC tick (lane deadtimer): the kernel stalls 15 ms inside the one-shot -> periodic
@@ -2424,6 +2431,12 @@ def main(argv, _claimed=False):
                         print("    --- last lines of host:" + c[len("host:"):] + " (full: logs/" + lname + ".log)\n"
                               + "\n".join("    | " + l for l in tail) if tail else
                               f"    --- host:{c[len('host:'):]} printed nothing (rc={rc})", flush=True)
+                elif not ok or fails:
+                    # a guest command: what each failed check said (the evidence directory does not outlive a farm task)
+                    lines = [l for l in r["output"].splitlines() if l.strip()]
+                    names = [f for f in fails if len(f) > 3]
+                    said = [l for l in lines if "FAIL" in l or any(f in l for f in names)][-12:] or lines[-8:]
+                    print("\n".join("    | " + l[:400] for l in said), flush=True)
                 res.write(f"=== {c}: RC={rc} [{r['status']}, {r['secs']}s]\n{r['output']}\n")
                 res.flush()
                 entry["results"].append({"cmd": c, "rc": r["rc"], "status": r["status"],

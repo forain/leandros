@@ -228,6 +228,11 @@ fn shutdown_prepare(state: u8) {
     // Shutdown notifiers: none are registered in this kernel.
     // Device shutdown: the block layer (see the module comment).
     crate::syscall::sync_all();
+    // Generic served mounts (xfs, modules): stop mutations, write back, tell the server to finish. Time-limited:
+    // a stuck mount is reported and left, it must not hold the reboot (f2fs has its own `shutdown_all` below).
+    for (name, o) in crate::fstype::finalize_serve_mounts() {
+        plog(&alloc::format!("finalize {}: {:?}", name, o));
+    }
     let n = f2fs_server::shutdown_all();
     serial_print_str("[POWER] filesystems synced; ");
     crate::print_number(n as u32);
@@ -545,7 +550,9 @@ fn quiesce_phase2(cfg: &RebootCfg, bm: &[drivers::pci::PciFunction]) -> usize {
 fn machine_prepare() {
     phase(PH_MACHINE);
     sched::mark_system_down();
-    crate::console_drain_outbox();
+    // One call writes a part of a full outbox. What is left after these goes out
+    // without the console lock, next to whatever another CPU prints.
+    for _ in 0..8 { crate::console_drain_outbox(); }
     crate::console_staging_disable_and_drain();
     crate::klog::flush_final();
     let t = drivers::blkdev::flush_all_disks_tally();

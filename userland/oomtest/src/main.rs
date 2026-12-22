@@ -1205,10 +1205,15 @@ fn case_xfsnofail(path: &str) -> u32 {
     }
     let forced = get(&kmem(), "oom_nofail_taken") - forced0;
     // fstat of an open file whose inode left every cache (the host script checks that the mount never logged a caller that may not sleep).
-    let _ = std::fs::write("/proc/sys/vm/drop_caches", "3\n");
+    // The call must miss: it enters the mount's scope to read the inode.
+    let drop_ok = std::fs::write("/proc/sys/vm/drop_caches", "3\n");
+    let in0 = get(&kmem(), "oom_nofail_entered");
     let mut stbuf = [0u64; 64];
     let fst = unsafe { fstat(std::os::fd::AsRawFd::as_raw_fd(&f), stbuf.as_mut_ptr() as *mut u8) };
-    if fst != 0 { bad += 1; println!("xfsnofail.fstat(errno={}): FAIL", errno()); }
+    let fst_errno = if fst != 0 { errno() } else { 0 };
+    let miss = get(&kmem(), "oom_nofail_entered") - in0;
+    println!("xfsnofail fstat after drop_caches: errno={fst_errno} scope entries=+{miss} drop_caches={drop_ok:?}");
+    if fst != 0 || miss < 1 || drop_ok.is_err() { bad += 1; println!("xfsnofail.fstat(errno={fst_errno},miss={miss},dropped={}): FAIL", drop_ok.is_ok()); }
     // Fragmented memory: the pool gets single pages only. For 400 ms: the calls wait and succeed. For longer than the mount waits
     // (2 s): ENOMEM, not at once, nothing damaged.
     let chmod = |m: u32| -> i32 { f.set_permissions(std::fs::Permissions::from_mode(m)).err().and_then(|e| e.raw_os_error()).unwrap_or(0) };

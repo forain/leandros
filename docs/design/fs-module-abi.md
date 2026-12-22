@@ -265,6 +265,8 @@ of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers)
 
 **msync(MS_ASYNC) write-back (lane fusemsync, appended after the v6 slots).** `flush_pages(sb, ino)` is appended after `writeback` (slot 62) and is `FileOps::flush_pages`: start write-back of the inode's dirty mapped pages, with no error result and without consuming any open handle's writeback-error sample (the error stays for a later fsync / MS_SYNC / close). An empty slot does nothing.
 
+**Finish and mkwrite (lane xfsw3, appended after `flush_pages`).** `finish(sb) -> 0 | -errno` is `SuperOps::finish`: at reboot, poweroff, kexec and remount read-only, after every dirty page was written back, commit and leave the medium clean; it may sleep; an empty slot has nothing to finish. `page_mkwrite(sb, ino, pgoff) -> 0 | -errno` is `AddressSpaceOps::page_mkwrite`: called, sleeping and with no kernel lock held, before a clean page of a shared mapping becomes writable; an error (ENOSPC) is the store's SIGBUS. It is called only when the module's `info` set `KFSI_MKWRITE` (64) and the slot is present. The minor version counts the two new slots.
+
 ## ABI v6 (lane fsabi6)
 
 Design: orch/designs/fsmodabi.md. Build-id pairing stays the load-time guarantee; there is no cross-build compatibility promise.

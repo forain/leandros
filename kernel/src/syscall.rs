@@ -339,7 +339,7 @@ static MMAP_FILES: spin::Mutex<MmapFiles> = spin::Mutex::new(MmapFiles {
 });
 
 /// Cap for (SbId, ino) on the mount at `port`, taking one reference (the caller's creation ref).
-fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64) -> Option<usize> {
+pub(crate) fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64) -> Option<usize> {
     let sb = sb.0;
     let mut tbl = MMAP_FILES.lock();
     if let Some(&i) = tbl.by_key.get(&(sb, ino)) {
@@ -442,6 +442,25 @@ fn exec_file_mkwrite(cap: usize, pgoff: u64) -> bool {
     fscore::fast::page_mkwrite(e.port, e.ino, pgoff)
 }
 
+/// mm hook (under the address-space lock, must not sleep): the `page_mkwrite` gate of an inode-backed cap, one table lookup:
+/// 0 writable, 1 SIGBUS, 2 the file system wants its sleeping `page_mkwrite` first (see `mm::vmm::set_file_mkwrite_sleep_hooks`).
+fn exec_file_mkwrite_gate(cap: usize, pgoff: u64) -> u8 {
+    if cap < MMAP_CAP_BASE { return 0; }
+    let i = cap - MMAP_CAP_BASE;
+    if i >= MAX_MMAP_FILES { return 0; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return 0 };
+    fscore::fast::page_mkwrite_gate(e.port, e.ino, pgoff)
+}
+
+/// mm hook, no lock held: the sleeping `page_mkwrite`; false (it failed, ENOSPC and the like) is the store's SIGBUS.
+fn exec_file_mkwrite_sleep(cap: usize, pgoff: u64) -> bool {
+    if cap < MMAP_CAP_BASE { return true; }
+    let i = cap - MMAP_CAP_BASE;
+    if i >= MAX_MMAP_FILES { return true; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return true };
+    fscore::fast::page_mkwrite_sleep(e.port, e.ino, pgoff) >= 0
+}
+
 /// mm hook: may a fault-around neighbour be mapped writable now (its page is already charged)?
 fn exec_file_wnear(cap: usize, pgoff: u64) -> bool {
     if cap < MMAP_CAP_BASE { return false; }
@@ -465,7 +484,7 @@ pub(crate) fn mmap_files_on_port(port: u32) -> bool {
     MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port)
 }
 
-fn mmap_file_ref(cap: usize, inc: bool) {
+pub(crate) fn mmap_file_ref(cap: usize, inc: bool) {
     let i = cap - MMAP_CAP_BASE;
     if i >= MAX_MMAP_FILES { return; }
     let mut tbl = MMAP_FILES.lock();
@@ -557,6 +576,7 @@ pub fn init_exec_file_backing() {
                                   drivers::drm_device_interface::hostvis_vma_release);
     mm::vmm::set_file_key_hook(exec_file_key);
     mm::vmm::set_file_mkwrite_hook(exec_file_mkwrite);
+    mm::vmm::set_file_mkwrite_sleep_hooks(exec_file_mkwrite_gate, exec_file_mkwrite_sleep);
     mm::vmm::set_file_wfault_around_hook(exec_file_wfault_around);
     mm::vmm::set_file_wnear_hook(exec_file_wnear);
     mm::vmm::set_vmo_page_hook(vfs::vmo_fault_frames);
@@ -4512,7 +4532,7 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
 /// sys_rt_sigsuspend(mask_ptr, sigsetsize) — atomically set signal mask and pause.
 ///
 /// Replaces the current signal mask, then sleeps until an unmasked signal runs
-/// a handler or ends the process.  Always returns -EINTR.
+/// a handler or ends the process.  User space always gets -EINTR.
 fn sys_rt_sigsuspend(mask_ptr: usize, _sigsetsize: usize) -> isize {
     if mask_ptr == 0 || !validate_user_buf(mask_ptr, 8) { return -14; } // EFAULT
     let new_mask = ur::<u64>(mask_ptr);
@@ -4553,9 +4573,11 @@ fn sigsuspend_with(new_mask: u64) -> isize {
     // return to user space — restoring first would leave it pending and
     // blocked, with the handler never run. `check_and_deliver_signals`
     // consumes the saved mask: into the handler frame's `uc_sigmask`, or
-    // straight back into `signal_mask` when nothing was deliverable after all.
+    // straight back into `signal_mask` when no handler ran (the process was
+    // stopped and continued). The call then starts again, as on Linux; user
+    // space sees EINTR only after a handler.
     sched::stash_sigsuspend_mask(old_mask);
-    -4 // EINTR
+    ERESTARTNOHAND
 }
 
 /// sys_rt_sigtimedwait(set_ptr, info_ptr, timeout_ptr, sigsetsize)
@@ -5234,7 +5256,17 @@ fn rw_vectored(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usiz
 fn sys_fsync(fd: usize, kind: u64) -> isize {
     let pid = current_pid();
     let msg = make_vfs_msg(vfs::VFS_FSYNC, &[fd as u64, kind]);
-    vfs_reply_val(&vfs::handle(&msg, pid))
+    let mut r = vfs_reply_val(&vfs::handle(&msg, pid));
+    // An overlay holds no data of its own: syncfs goes to the mounts of its layers (Linux `ovl_sync_fs`).
+    if kind == vfs::FSYNC_KIND_SYNCFS && r == 0 {
+        if let Some(vfs::VnodeKind::MountedFile { port, .. }) = vfs::vfs_get_node_kind(pid, fd) {
+            let mut ports = OVL_MOUNTS.lock().iter().find(|m| m.1 == port).map_or(Vec::new(), |m| m.2.clone());
+            ports.sort_unstable();
+            ports.dedup();
+            for p in ports { let e = vfs::sync_port(p) as isize; if e < 0 && r == 0 { r = e; } }
+        }
+    }
+    r
 }
 
 /// sync_file_range(2). With a WAIT flag the caller is told that the range was written, so the whole file is (as
@@ -8299,14 +8331,44 @@ pub(crate) fn console_poll_tag(input: bool) -> sched::PollTag {
 /// full byte stream.  A query split across two `write` calls is not recognised
 /// and falls back to the old behaviour (an attached terminal answers it).
 ///
-/// `bytes` MUST already live in kernel memory: the whole call runs under
+/// `bytes` MUST already live in kernel memory: each piece is written under
 /// `CONSOLE_OUT_LOCK`, and touching user memory under a spinlock can take a
 /// demand-page fault that re-enters the scheduler and freezes every vCPU.
+///
+/// A long buffer goes out in pieces with interrupts let in between them. A
+/// syscall runs with interrupts masked and a UART byte costs 20-90 us, so one
+/// 64 KiB write(2) kept its CPU without a timer tick for more than 2 s: the
+/// watchdog reported it, into the middle of the text. A piece ends after a
+/// newline where it can, so a kernel line that is printed between two pieces
+/// does not cut a user line. The caller holds the tty's write lock
+/// (`console_write_lock`), so no other writer gets in between.
 fn console_write_user(bytes: &[u8]) {
-    console_write_user_locked(bytes);
-    // Kernel diagnostic lines queued while this write held the lock go out
-    // now, between this write and the next — see `console_drain_outbox`.
-    crate::console_drain_outbox();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (piece, tail) = rest.split_at(console_piece(rest));
+        console_write_user_locked(piece);
+        // Kernel diagnostic lines queued while this write held the lock go out
+        // now, between this write and the next — see `console_drain_outbox`.
+        crate::console_drain_outbox();
+        rest = tail;
+        if bytes.len() >= CONSOLE_PIECE { sched::kthread::cond_resched(); }
+    }
+}
+
+/// Most bytes written to the console with interrupts masked (~90 ms on a real
+/// 115200-baud UART, as `console_drain_outbox`).
+const CONSOLE_PIECE: usize = 1024;
+
+/// How much of `b` (not empty) to write next: all of it if it is short, else
+/// up to the last newline, else a full piece that does not split an escape.
+fn console_piece(b: &[u8]) -> usize {
+    if b.len() <= CONSOLE_PIECE { return b.len(); }
+    let p = &b[..CONSOLE_PIECE];
+    if let Some(i) = p.iter().rposition(|&c| c == b'\n') { return i + 1; }
+    if console_ends_mid_escape(p) {
+        if let Some(i) = p.iter().rposition(|&c| c == 0x1b) { if i > 0 { return i; } }
+    }
+    CONSOLE_PIECE
 }
 
 fn console_write_user_locked(bytes: &[u8]) {
@@ -11138,11 +11200,12 @@ fn do_mount(
             }
             None => return -22, // EINVAL: not a mount point
         };
-        // A remount's flags replace the old ones, nosuid included.
-        vfs::set_mount_nosuid(entry.prefix, flags & MS_NOSUID != 0);
-        let ty = match crate::fstype::get(entry.fstype) { Some(t) => t, None => return 0 };
-        let Some(remount) = ty.def().remount else { return 0 }; // proc and the like: nothing to commit
-        return remount(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
+        // proc and the like have no handler: nothing to commit.
+        let r = crate::fstype::get(entry.fstype).and_then(|ty| ty.def().remount)
+            .and_then(|f| f(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data)).unwrap_or(0);
+        // A remount's flags replace the old ones, nosuid included; a refused one changes nothing.
+        if r == 0 { vfs::set_mount_nosuid(entry.prefix, flags & MS_NOSUID != 0); }
+        return r;
     }
     const MS_BIND: usize = 4096;
     // The mount point is a real path — resolve it against the cwd (and the

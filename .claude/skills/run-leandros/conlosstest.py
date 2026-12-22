@@ -25,6 +25,7 @@ import driver  # noqa: E402
 
 N = int(os.environ.get("CONLOSS_LINES", "20000"))
 SLEEP_MS = int(os.environ.get("CONLOSS_SLEEP_MS", "0"))
+NOISE = False  # conlossnoisetest: kernel lines are printed during every run
 ROW = re.compile(rb"CONLOSS (\d{6}) x{40}\r?\n")
 def gaps(buf: bytes, n: int):
     seen = {int(m.group(1)) for m in ROW.finditer(buf)}
@@ -71,19 +72,36 @@ def atomic_blocks(buf: bytes):
     return runs
 
 
+LATE_TICK_LIMIT_MS = 1000  # the kernel lets interrupts in after every 1 KiB (90 ms on a 115200-baud UART)
+
+
+def late_tick_ms(arch, ser):
+    """The longest time a busy CPU took no timer tick since the last call; -1 if unknown."""
+    out = driver.serial_run("grep '^# mm ' /proc/sysstat", timeout=30, arch=arch, ser=ser).get("output", "")
+    m = re.search(r"late_tick_max_ms (\d+)", out)
+    return int(m.group(1)) if m else -1
+
+
 def atomic_check(arch, ser):
-    """Two 64 KiB console writes must not interleave (console write lock)."""
+    """Two 64 KiB console writes must not interleave (console write lock), and the CPU that writes them must keep
+    taking its timer tick: it had none for the whole write, more than 2 s on a slow host."""
+    late_tick_ms(arch, ser)  # reading resets it
     start = len(ser.buf)
     r = driver.serial_run("/bin/conloss atomic", timeout=300, arch=arch, ser=ser)
     ser.pump(2.0)
     sock = ser.buf[start:]
+    late = late_tick_ms(arch, ser)
     runs = atomic_blocks(sock)
     ok = (r["status"] == "ok" and b"CONATOM-DONE bad=0" in sock and len(runs) == 2
-          and all(c == 1024 for _, c in runs))
-    print(f"conloss_atomic: {'PASS' if ok else 'FAIL'} (status {r['status']}, runs {[(w.decode(), c) for w, c in runs][:8]})")
+          and all(c == 1024 for _, c in runs) and 0 <= late <= LATE_TICK_LIMIT_MS)
+    print(f"conloss_atomic: {'PASS' if ok else 'FAIL'} (status {r['status']}, runs {[(w.decode(), c) for w, c in runs][:8]}, "
+          f"longest time without a timer tick {late} ms, limit {LATE_TICK_LIMIT_MS})")
     if not ok:
         # Why: the guest's own notes, and every line of the two writes that is not whole.
-        odd = [ln[:200] for ln in sock.split(b"\n") if b"CONATOM" in ln and not ATOM.fullmatch(ln + b"\n")]
+        # One changed or cut line also leaves a stretch of `y` that is not 53 long.
+        known = re.compile(rb"CONATOM (?:after-kill|probe) write\r?|(?:CONATOM [AB] )?y{53}\r?|z{63}\r?|w{256}\r?")
+        odd = [ln[:200] for ln in sock.split(b"\n") if (b"CONATOM" in ln or b"yyyy" in ln) and not known.fullmatch(ln)]
+        # Large writes that a kill cut short end anywhere, so `z` stretches are not listed.
         print(f"  guest notes and damaged lines {len(odd)}: {odd[:8]!r}")
     return ok
 
@@ -91,8 +109,9 @@ def atomic_check(arch, ser):
 SPLIT = re.compile(rb"CONSPLT (\d{6}) s{16}\r?")
 
 
-def split_check(arch, ser, lines=5000):
-    """Lines printed with several write(2) calls stay whole: a kernel line waits for the end of a user line."""
+def split_check(arch, ser, lines=20000):
+    """Lines printed with several write(2) calls stay whole: a kernel line waits for the end of a user line.
+    Only conlossnoisetest runs it (it has a source of kernel lines): with no kernel line it proves nothing and fails."""
     start = len(ser.buf)
     r = driver.serial_run(f"/bin/conloss split {lines}", timeout=300, arch=arch, ser=ser)
     sock = ser.buf[start:]
@@ -102,7 +121,7 @@ def split_check(arch, ser, lines=5000):
     whole = {int(m.group(1)) for m in map(SPLIT.fullmatch, rows) if m}
     bad = [ln[:200] for ln in rows if (b"CONSPLT" in ln or b"ssss" in ln) and not SPLIT.fullmatch(ln)]
     klines = sum(1 for ln in rows if re.match(rb"\[ *\d+\.\d+\] ", ln))
-    ok = r["status"] == "ok" and len(whole) == lines and not bad
+    ok = r["status"] == "ok" and len(whole) == lines and not bad and klines > 0
     print(f"conloss_split: {'PASS' if ok else 'FAIL'} (status {r['status']}, whole lines {len(whole)}/{lines}, "
           f"cut lines {len(bad)}, kernel lines between them {klines})" + (f" {bad[:4]!r}" if bad else ""))
     return ok
@@ -166,7 +185,7 @@ def main():
               f"qemu-log gaps {len(gf)} {gf[:10]} (bytes socket {len(seg_s)} log {len(seg_f)}); {md.group(0) if md else 'no # uartdrop line'})")
         if not atomic_check(arch, ser):
             fails.append("atomic")
-        if not split_check(arch, ser):
+        if NOISE and not split_check(arch, ser):
             fails.append("split")
         if not ok:
             fails.append("lossless")

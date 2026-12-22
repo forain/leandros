@@ -30,6 +30,8 @@ pub mod kstore;
 #[cfg(feature = "kernel")]
 pub mod serve;
 pub mod stack;
+#[cfg(feature = "kernel")]
+pub mod syncer;
 pub mod synth;
 pub mod traits;
 pub mod types;

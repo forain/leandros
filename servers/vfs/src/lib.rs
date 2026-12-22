@@ -8438,12 +8438,13 @@ fn gen_sysstat() -> Option<VnodeKind> {
     }
     // Console UART RX health (openbugs #101): longest RX-unserviced stretch
     // of a console write, longest cpu0 tick lateness, bytes pulled out of the
-    // RX FIFO during IRQ-masked sections, hardware overruns. aarch64 only.
+    // RX FIFO during IRQ-masked sections, hardware overruns, and the longest
+    // stretch without the host's share (`uart.gapcyc=1` only). aarch64 only.
     {
         extern "C" { fn kernel_uart_rx_stats(out: *mut u64); }
-        let mut u = [0u64; 4];
+        let mut u = [0u64; 5];
         unsafe { kernel_uart_rx_stats(u.as_mut_ptr()); }
-        let _ = writeln!(s, "# uart txgap_us {} irqlate_us {} rescued {} overruns {}", u[0], u[1], u[2], u[3]);
+        let _ = writeln!(s, "# uart txgap_us {} irqlate_us {} rescued {} overruns {} txgap_cpu_us {}", u[0], u[1], u[2], u[3], u[4]);
     }
     // Console bytes dropped on the UART (all writers / user write(2) only):
     // user bytes must stay 0 (conlosstest).
@@ -17126,6 +17127,19 @@ fn handle_sync() -> Message {
         let _ = call_port(port, proxy);
     }
     ok_reply()
+}
+
+/// sync(2) of the one mount on `port` (syncfs of an overlay syncs its layers with it). 0 or -errno.
+/// Port 0 is no mount server but the built-in memory file systems (/tmp, /dev/shm): nothing to write. A REMOTE mount (FUSE)
+/// takes the message as the fsync of its open file 0, so its `sync_fs` is called instead.
+pub fn sync_port(port: u32) -> i64 {
+    if port == 0 { return 0; }
+    if let Some(sv) = fscore::serve::get(port).filter(|sv| sv.info.features.has(fscore::FsFeatures::REMOTE)) {
+        return match sv.fs.sync_fs(true) { Ok(()) => 0, Err(e) => e.neg() };
+    }
+    let mut m = Message::empty();
+    m.tag = VFS_FSYNC;
+    reply_val(&call_port(port, m))
 }
 
 // NOTE — every handler below asks `tmpfs_path()` *before* `find_mount_port()`.
