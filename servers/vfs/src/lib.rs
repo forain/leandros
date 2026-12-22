@@ -8471,12 +8471,13 @@ fn gen_sysstat() -> Option<VnodeKind> {
     }
     // Console UART RX health (openbugs #101): longest RX-unserviced stretch
     // of a console write, longest cpu0 tick lateness, bytes pulled out of the
-    // RX FIFO during IRQ-masked sections, hardware overruns. aarch64 only.
+    // RX FIFO during IRQ-masked sections, hardware overruns, and the longest
+    // stretch without the host's share (`uart.gapcyc=1` only). aarch64 only.
     {
         extern "C" { fn kernel_uart_rx_stats(out: *mut u64); }
-        let mut u = [0u64; 4];
+        let mut u = [0u64; 5];
         unsafe { kernel_uart_rx_stats(u.as_mut_ptr()); }
-        let _ = writeln!(s, "# uart txgap_us {} irqlate_us {} rescued {} overruns {}", u[0], u[1], u[2], u[3]);
+        let _ = writeln!(s, "# uart txgap_us {} irqlate_us {} rescued {} overruns {} txgap_cpu_us {}", u[0], u[1], u[2], u[3], u[4]);
     }
     // Console bytes dropped on the UART (all writers / user write(2) only):
     // user bytes must stay 0 (conlosstest).
@@ -20587,7 +20588,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
 }
 
 enum FdInfo { Static(&'static [u8]), Pipe(usize), RamData(*const u8), TmpIdx(usize),
-              Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgId), SysDir(u16, u8), Bad }
+              Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgId), SysDir(u16, u8), Dev(u32, u32), Bad }
 
 fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize) -> Message {
     if buf_ptr == 0 || buf_len == 0 { return err_reply(-14); }
@@ -20677,11 +20678,23 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize) -> Messag
             VnodeKind::SysBlock { dev, level, .. } => FdInfo::SysDir(*dev, *level),
             VnodeKind::SockAlias { .. } => FdInfo::Static(b"socket:[0]"),
             VnodeKind::EpollFd { .. } => FdInfo::Static(b"anon_inode:[eventpoll]"),
+            VnodeKind::SignalFd { .. } => FdInfo::Static(b"anon_inode:[signalfd]"),
+            VnodeKind::Inotify { .. } => FdInfo::Static(b"anon_inode:inotify"),
+            // A server-backed device node (/dev/dri/card0, /dev/input/eventN) names the node it was registered as;
+            // the registry is read below, with no fd table held.
+            VnodeKind::DynamicDevice { port, dev_id, .. } => FdInfo::Dev(*port, *dev_id),
             _ => FdInfo::Bad,
         }
     };
     match info {
         FdInfo::Bad => err_reply(-9),
+        FdInfo::Dev(port, dev_id) => {
+            // Unregistered while open (a hot-unplugged input device): the node is gone.
+            let p = cdev::path_of_port(port, dev_id).map_or(&b"/dev/unknown (deleted)"[..], |p| p.as_bytes());
+            let c = p.len().min(buf_len);
+            unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, p.as_ptr(), c); }
+            val_reply(c as u64)
+        }
         FdInfo::SysDir(dev, level) => {
             let _ = (dev, level);
             let p: Option<Vec<u8>> = None;

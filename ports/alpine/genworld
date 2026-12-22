@@ -1,0 +1,10 @@
+# Tools of the container that makes the generated tar (scripts/alpine-lock.py generated): it installs the image's packages into a
+# scratch root, runs their triggers and renders the icon subset. <arch>.genlock pins them with their dependencies, the container has
+# no network, so every machine makes the same bytes. Vanilla Alpine only; never part of the image.
+python3
+gtk+3.0
+gtk-update-icon-cache
+adwaita-icon-theme
+rsvg-convert
+busybox
+busybox-binsh

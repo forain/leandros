@@ -9297,23 +9297,35 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
 }
 
 
+/// How long no page may become dirty before a volume goes read-only.
+const RO_QUIET_MS: u32 = 10;
+
 /// Switch the mount whose IPC port is `port` to read-only (`ro`) or back to
 /// read-write — `mount -o remount,ro|rw`. Going read-only flushes everything
 /// and commits a clean-unmount checkpoint first, exactly what Linux's
 /// `f2fs_remount` does via `f2fs_sync_fs` + the umount checkpoint, so a volume
 /// left read-only (the root fs at shutdown) is clean even if it is never
 /// unmounted. Dirty pages of shared mappings are written first: once the volume is read-only they could not be.
-/// Returns 0, -22 (no f2fs volume behind `port`) or -5 (not everything reached the medium, or going read-only could
+/// Returns 0, -22 (no f2fs volume behind `port`), -16 (a writer keeps dirtying pages through a shared mapping; they
+/// would be lost, so the mount stays read-write) or -5 (not everything reached the medium, or going read-only could
 /// not commit its checkpoint: the mount then stays read-write and is not marked clean, Linux `f2fs_remount`).
+/// Linux refuses whenever a file is open for writing or mapped shared and writable. We do not: a store that comes
+/// later than [`RO_QUIET_MS`] through such a mapping cannot be written, its fsync/msync reports EIO.
 pub fn remount_by_port(port: u32, ro: bool) -> isize {
     let mut tries = 0;
     let mut mounts = loop {
         if ro && !fsimpl::flush_all(port) { return -5; }
         let g = lock_mounts();
-        // A store between the write-back and the lock: again, a few times (a busy writer cannot hold the remount).
-        tries += 1;
-        if !ro || tries >= 4 || !fsimpl::has_dirty(port) { break g; }
+        if !ro || g.iter().flatten().any(|m| m.port == port && m.read_only) { break g; }
+        // Not one clean instant, which a busy writer has between two stores, but clean for a while: a store through a
+        // mapping needs no lock of ours, so whoever stores all the time shows up here.
+        let mut quiet = 0;
+        while quiet < RO_QUIET_MS && !fsimpl::has_dirty(port) { sched::kthread::msleep(1); quiet += 1; }
+        if quiet == RO_QUIET_MS && !fsimpl::has_dirty(port) { break g; }
         drop(g);
+        // A store between the write-back and now: again, a few times (a busy writer cannot hold the caller).
+        tries += 1;
+        if tries >= 16 { return -16; }
     };
     let mut found = false;
     let mut rc: isize = 0;

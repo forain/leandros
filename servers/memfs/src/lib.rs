@@ -411,11 +411,12 @@ impl MemFs {
         Ok(())
     }
     /// A shared mapping stores into page `pg` of `ino`: charge it (a page past EOF or past `size=`
-    /// is SIGBUS), so `st_blocks`, SEEK_DATA and `statfs` see mapped writes.
+    /// is SIGBUS), so `st_blocks`, SEEK_DATA and `statfs` see mapped writes. F_SEAL_FUTURE_WRITE does not concern a
+    /// mapping that exists: `deny_map` kept every later one from being writable.
     fn page_mkwrite(&self, ino: u64, pg: u64) -> bool {
         if self.ro.load(Ordering::Relaxed) { return false; }
         let mut s = self.st.lock();
-        match s.nodes.get(&ino) { Some(n) if n.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) == 0 && pg.saturating_mul(PG) < n.attr.size => {}, _ => return false }
+        match s.nodes.get(&ino) { Some(n) if n.seals & SEAL_WRITE == 0 && pg.saturating_mul(PG) < n.attr.size => {}, _ => return false }
         s.charge_all(ino, pg, pg).is_ok()
     }
     /// Is page `pg` of `ino` already charged and writable by mapping (no new charge needed)?
@@ -423,7 +424,7 @@ impl MemFs {
         if self.ro.load(Ordering::Relaxed) { return false; }
         let s = self.st.lock();
         match s.nodes.get(&ino) {
-            Some(n) => n.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) == 0 && pg.saturating_mul(PG) < n.attr.size && n.ext.hole_from(pg, pg).is_none(),
+            Some(n) => n.seals & SEAL_WRITE == 0 && pg.saturating_mul(PG) < n.attr.size && n.ext.hole_from(pg, pg).is_none(),
             None => false,
         }
     }
@@ -1249,7 +1250,7 @@ impl fscore::fast::FastFs for MemFast {
         let Some(m) = mnt_by_port(port) else { return false };
         let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return false };
         let g = m.fs.st.lock();
-        let r = g.nodes.get(&ino).map_or(false, |n| n.seals & SEAL_WRITE != 0);
+        let r = g.nodes.get(&ino).map_or(false, |n| n.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) != 0);
         r
     }
     fn memfd_name(&self, port: u32, file_id: u64) -> Option<([u8; 32], usize)> {

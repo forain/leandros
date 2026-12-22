@@ -212,7 +212,7 @@ greetd is staged by a hash of its source inputs: `greetd-lane/<arch>/<srchash>/{
   212960 bytes goes through, a larger one is `EMSGSIZE`, as on Linux); `prctl(PR_SET_PDEATHSIG)` is accepted and does nothing; cosmic-comp's
   argument order is load-bearing (the kiosk child is the *first* argument, so
   `cosmic-comp --no-xwayland <exec>` tries to spawn `--no-xwayland`).
-- **`--no-xwayland` is not optional.** Xwayland is not shipped, and smithay's
+- **`--no-xwayland` is not optional.** The session does not use Xwayland, and smithay's
   Xwayland-socket bind-error path leaked fds into an `EMFILE` that crashed the first
   scanout.
 - Two harmless log lines are known: the greeter's cosmic-comp logs

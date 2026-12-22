@@ -45,6 +45,12 @@
 //!                           teardown steps and before thread_children_on_exit,
 //!                           the robust-futex release and its clear_child_tid
 //!                           write; once, auto-disarms after 10 s;
+//!   `forkhold <tgid> <us>`  the next fork(2) of `tgid` (a copy, not CLONE_VM)
+//!                           sleeps `us` (<= 2 s) after it copied the address
+//!                           space and before the child is in the run queue:
+//!                           the window in which nothing that looks for address
+//!                           spaces by pid can find the child's; once,
+//!                           auto-disarms after 10 s;
 //!   `dropdelay <tgid> <us>` (us <= 2000) the dispatch loop holds the drop of a
 //!                           removed member of `tgid` open for `us` after it
 //!                           released RUN_QUEUE (the window in which
@@ -95,6 +101,10 @@ static OVERLAPS: AtomicU64 = AtomicU64::new(0);
 static HOLD_PID: AtomicU32 = AtomicU32::new(0);
 static HOLD_US: AtomicU64 = AtomicU64::new(0);
 static HOLD_DEADLINE: AtomicU64 = AtomicU64::new(0);
+// `forkhold`: one fork of FORK_PID sleeps between the copy and the enqueue.
+static FORK_PID: AtomicU32 = AtomicU32::new(0);
+static FORK_US: AtomicU64 = AtomicU64::new(0);
+static FORK_DEADLINE: AtomicU64 = AtomicU64::new(0);
 // Lane lateleader knobs.
 static RACE_PID: AtomicU32 = AtomicU32::new(0);
 static RACE_N: AtomicU32 = AtomicU32::new(0);
@@ -129,7 +139,10 @@ fn refresh_any() {
     if HOLD_PID.load(Ordering::Relaxed) != 0 && now >= HOLD_DEADLINE.load(Ordering::Relaxed) {
         HOLD_PID.store(0, Ordering::Relaxed);
     }
-    ANY.store(RACE_PID.load(Ordering::Relaxed) != 0 || HOLD_PID.load(Ordering::Relaxed) != 0 || DELAY_PID.load(Ordering::Relaxed) != 0
+    if FORK_PID.load(Ordering::Relaxed) != 0 && now >= FORK_DEADLINE.load(Ordering::Relaxed) {
+        FORK_PID.store(0, Ordering::Relaxed);
+    }
+    ANY.store(RACE_PID.load(Ordering::Relaxed) != 0 || HOLD_PID.load(Ordering::Relaxed) != 0 || FORK_PID.load(Ordering::Relaxed) != 0 || DELAY_PID.load(Ordering::Relaxed) != 0
         || LEGACY_PID.load(Ordering::Relaxed) != 0 || PAUSE_PID.load(Ordering::Relaxed) != 0
         || GATE_PID.load(Ordering::Relaxed) != 0 || ARMED_SPACE.load(Ordering::Relaxed) != 0, Ordering::Relaxed);
 }
@@ -207,6 +220,21 @@ pub fn exit_hold(pid: Pid, tgid: Pid) {
     if HOLD_PID.compare_exchange(tgid, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
     let us = HOLD_US.load(Ordering::Relaxed);
     while crate::monotonic_ns().saturating_sub(t0) < us * 1000 {
+        if crate::irqctx::can_sleep() { crate::kthread::msleep(1); }
+        else { crate::irq_window(); core::hint::spin_loop(); }
+    }
+}
+
+/// `forkhold`: the forking thread of `tgid`, child complete but not in the run
+/// queue yet. Task context, no lock held. Call only after `any_armed()`.
+pub fn fork_hold(tgid: Pid) {
+    if FORK_PID.load(Ordering::Relaxed) != tgid { return; }
+    let t0 = crate::monotonic_ns();
+    if FORK_PID.compare_exchange(tgid, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
+    let live = t0 < FORK_DEADLINE.load(Ordering::Relaxed);
+    let us = FORK_US.load(Ordering::Relaxed);
+    refresh_any();
+    while live && crate::monotonic_ns().saturating_sub(t0) < us * 1000 {
         if crate::irqctx::can_sleep() { crate::kthread::msleep(1); }
         else { crate::irq_window(); core::hint::spin_loop(); }
     }
@@ -298,6 +326,8 @@ pub fn render(s: &mut alloc::string::String) {
     let _ = writeln!(s, "ll_race_enter {}", LL_RACE_ENTER.load(Ordering::Relaxed));
     let _ = writeln!(s, "ll_race_skip {}", LL_RACE_SKIP.load(Ordering::Relaxed));
     let _ = writeln!(s, "ll_exit_reaps {}", LL_EXIT_REAPS.load(Ordering::Relaxed));
+    let _ = writeln!(s, "forks_reprotected {}", crate::aswalk::FORKS_REDONE[0].load(Ordering::Relaxed));
+    let _ = writeln!(s, "forks_rezapped {}", crate::aswalk::FORKS_REDONE[1].load(Ordering::Relaxed));
     for (n, t, p, q) in v { let _ = writeln!(s, "{} {} {} {}", n, t, p, q); }
 }
 
@@ -344,6 +374,15 @@ pub fn control(cmd: &str) -> i32 {
             HOLD_US.store(us, Ordering::Relaxed);
             HOLD_DEADLINE.store(crate::monotonic_ns().saturating_add(AUTO_RELEASE_NS), Ordering::Relaxed);
             HOLD_PID.store(pid, Ordering::Release);
+            ANY.store(true, Ordering::Relaxed);
+            0
+        }
+        Some("forkhold") => {
+            if crate::task_as(pid).is_none() { return -3; }
+            let us = match num(it.next()) { Some(u) if u >= 1 && u <= 2_000_000 => u, _ => return -22 };
+            FORK_US.store(us, Ordering::Relaxed);
+            FORK_DEADLINE.store(crate::monotonic_ns().saturating_add(AUTO_RELEASE_NS), Ordering::Relaxed);
+            FORK_PID.store(pid, Ordering::Release);
             ANY.store(true, Ordering::Relaxed);
             0
         }

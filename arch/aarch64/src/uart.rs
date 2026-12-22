@@ -477,11 +477,113 @@ fn gap_mark() {
     if last == 0 { return; }
     let now = unsafe { cntvct_raw() };
     TXGAP_MAX_TICKS.fetch_max(now.wrapping_sub(last), Relaxed);
+    if GAPCYC_ON.load(Relaxed) {
+        let c = unsafe { ccnt() };
+        GAPCYC_MAX.fetch_max(c.wrapping_sub(GAPCYC_LAST.swap(c, Relaxed)), Relaxed);
+    }
     TXGAP_LAST.store(now, Relaxed);
 }
 
 pub fn tx_window_begin() {
-    TXGAP_LAST.store(unsafe { cntvct_raw() } | 1, core::sync::atomic::Ordering::Relaxed);
+    use core::sync::atomic::Ordering::Relaxed;
+    if GAPCYC_ON.load(Relaxed) { unsafe { gapcyc_window(); } }
+    TXGAP_LAST.store(unsafe { cntvct_raw() } | 1, Relaxed);
+    let late = GAP_TEST_US.load(Relaxed);
+    if late != 0 && GAP_TEST_US.swap(0, Relaxed) != 0 { unsafe { spin_us(late); } }
+}
+
+// `uart.gapcyc=1` (uartgaptest): the same gap in CPU cycles. In a KVM guest the
+// wall-clock gap also holds the time the host did not run this vCPU, or spent
+// emulating its UART. KVM's cycle counter stands still then, so this one holds
+// the kernel's own work only: a late host and a late kernel are told apart. Off
+// by default, because every access to the counter traps to the hypervisor.
+static GAPCYC_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static GAPCYC_LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static GAPCYC_MAX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Cycles per millisecond, the highest seen (`gapcyc_calibrate`).
+static GAPCYC_PER_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// `uart.gaptest=<us>`: the next console write spins this long, once. A kernel
+/// that is late on purpose, to prove that the measurement sees it.
+static GAP_TEST_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+unsafe fn ccnt() -> u64 {
+    let v: u64;
+    core::arch::asm!("isb", "mrs {}, pmccntr_el0", out(reg) v, options(nomem, nostack));
+    v
+}
+
+unsafe fn spin_us(us: u64) {
+    let f: u64;
+    core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f, options(nomem, nostack));
+    let (t0, n) = (cntvct_raw(), us * f / 1_000_000);
+    while cntvct_raw().wrapping_sub(t0) < n { core::hint::spin_loop(); }
+}
+
+/// Start this CPU's cycle counter if it stands still.
+unsafe fn ccnt_start() {
+    // PMCNTENSET has no defined reset value (KVM starts with many bits set), so
+    // look at the main switch, PMCR.E, which starts at 0.
+    let en: u64;
+    core::arch::asm!("mrs {}, pmcr_el0", out(reg) en, options(nomem, nostack));
+    if en & 1 == 0 {
+        core::arch::asm!(
+            "msr pmccfiltr_el0, xzr", // count EL1 and EL0
+            "mrs {t}, pmcr_el0",
+            "orr {t}, {t}, #0x40",    // LC (64 bit)
+            "orr {t}, {t}, #1",       // E
+            "msr pmcr_el0, {t}",
+            "msr pmcntenset_el0, {b}",
+            "isb", t = out(reg) _, b = in(reg) 1u64 << 31, options(nomem, nostack));
+    }
+}
+
+/// Open a window. It runs with interrupts masked, so it stays on this CPU.
+unsafe fn gapcyc_window() {
+    ccnt_start();
+    GAPCYC_LAST.store(ccnt(), core::sync::atomic::Ordering::Relaxed);
+}
+
+/// `uart.gapcyc=1`; false when the CPU has no cycle counter.
+pub fn gapcyc_enable(test_us: u64) -> bool {
+    let d: u64;
+    unsafe { core::arch::asm!("mrs {}, id_aa64dfr0_el1", out(reg) d, options(nomem, nostack)); }
+    if matches!((d >> 8) & 0xf, 0 | 0xf) { return false; }
+    GAP_TEST_US.store(test_us.min(20_000), core::sync::atomic::Ordering::Relaxed);
+    GAPCYC_ON.store(true, core::sync::atomic::Ordering::Release);
+    true
+}
+
+/// Cycles per millisecond: the best of 20 short spins. The host can only take
+/// cycles away from a spin, so the highest rate is the CPU's own clock.
+fn gapcyc_calibrate() -> u64 {
+    use core::sync::atomic::Ordering::Relaxed;
+    for _ in 0..20 {
+        unsafe {
+            let daif: u64;
+            core::arch::asm!("mrs {}, daif", "msr daifset, #2", out(reg) daif, options(nomem, nostack));
+            ccnt_start();
+            let c = ccnt();
+            spin_us(100);
+            GAPCYC_PER_MS.fetch_max(ccnt().wrapping_sub(c) * 10, Relaxed);
+            core::arch::asm!("msr daif, {}", in(reg) daif, options(nomem, nostack));
+        }
+    }
+    GAPCYC_PER_MS.load(Relaxed)
+}
+
+/// `[pmcr_el0, pmcntenset_el0, cycles per ms]` of this CPU, for the test's report.
+pub fn gapcyc_diag() -> [u64; 3] {
+    let r = gapcyc_calibrate();
+    let (a, b): (u64, u64);
+    unsafe { core::arch::asm!("mrs {}, pmcr_el0", "mrs {}, pmcntenset_el0", out(reg) a, out(reg) b, options(nomem, nostack)); }
+    [a, b, r]
+}
+
+/// The longest gap in microseconds of this CPU's own work; 0 = not measured.
+pub fn gapcyc_us() -> u64 {
+    if !GAPCYC_ON.load(core::sync::atomic::Ordering::Relaxed) { return 0; }
+    let max = GAPCYC_MAX.load(core::sync::atomic::Ordering::Relaxed);
+    match gapcyc_calibrate() { 0 => 0, r => (max as u128 * 1000 / r as u128) as u64 }
 }
 
 pub fn tx_window_end() {

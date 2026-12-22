@@ -19,7 +19,7 @@ def check(cond, what):
 for p in ("/etc/shadow", "/etc/gshadow", "/etc/leandros/wifi.conf", "/etc/leandros/network/profiles.a",
           "/root/.ssh/authorized_keys", "/home/leandro/.ssh/id_ed25519", "/etc/ssh/ssh_host_ed25519_key",
           "/boot/pi/good/kernel", "/boot/kexec", "/tmp/x", "/run/user/0", "/sys/class/block/vda/dev",
-          "/sys/dev/char/226:0/uevent", "/proc/self"):
+          "/sys/dev/char/226:0/uevent", "/proc/self", "/etc/machine-id"):
     check(S.classify(p) == "skip", f"skip {p}")
 for p in ("/etc/leandros/network.conf", "/home/leandro/.config/x", "/root/.profile", "/var/log/x"):
     check(S.classify(p) == "keep", f"keep {p}")

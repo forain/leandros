@@ -4,8 +4,8 @@ LeandrOS boots, on both architectures, to a graphical login that hands off to a 
 [COSMIC](https://github.com/pop-os/cosmic-epoch) desktop: wallpaper, a panel bar and a
 dock with real applets, a launcher, Settings, a terminal emulator on a kernel PTY, D-Bus
 activation, an xdg-desktop-portal, PipeWire audio, and Shut Down / Restart that really
-power the machine off. COSMIC itself is built from the upstream `epoch-1.3.0` sources
-with build-configuration flags only; everything beneath it — kernel, servers, libc
+power the machine off. COSMIC itself comes from Alpine edge packages (a few rebuilt in
+[forain/leandros-apk](https://github.com/forain/leandros-apk) with GPU rendering or small patches); everything beneath it — kernel, servers, libc
 choices, shims, launchers and system services — is LeandrOS.
 
 This section describes how the desktop is put together and why. The pages below it go
@@ -63,13 +63,15 @@ user stack matching the Linux default, and shared tmpfs/memfd pages for `wl_shm`
 [../kernel/memory.md](../kernel/memory.md)). The C-library side of that decision is in
 [../userland/libc.md](../userland/libc.md#musl).
 
-Each COSMIC binary is cross-built from the pinned `../cosmic-epoch` checkout with one
-toolchain (`build-rust.sh` in the artifacts tree, `cargo +nightly`, musl targets, Rust
-dependencies static, `DT_NEEDED` limited to the C libraries that really are shared:
-`libc.so`, `libxkbcommon`, `libinput`, `libseat`, `libudev`, `libgbm`, `libpixman`,
-`libdisplay-info`, plus whatever is `dlopen`ed at run time). `scripts/mkfs-f2fs-populated.py`
-stages them into `/bin` under the exact names `cosmic-session` spawns them by (for example
-`cosmic-app-library`, whose built file is `cosmic-applibrary`).
+The COSMIC programs are packages named in `ports/alpine/<arch>.lock`. The meta package
+`cosmic-leandros` in `ports/alpine/world` pins the whole set at one version: vanilla Alpine
+packages, plus `-leandros` rebuilds of cosmic-comp, cosmic-idle and the programs Alpine builds
+without GPU rendering, always at the version of their Alpine counterpart.
+`scripts/alpine-lock.py match` stops the build when the lock mixes versions.
+`scripts/mkfs-f2fs-populated.py` installs them where the packages put them (`/usr/bin`) and adds
+`/bin` symlinks for the LeandrOS launch scripts. The LeandrOS installer is still cross-built
+in this tree. `LEANDROS_COSMIC_FROM_SOURCE=1` selects the old way, cross-building COSMIC from the
+`../cosmic-epoch` checkout with the toolkit in the artifacts tree; it is kept for one release cycle.
 
 ### Rendering: the GPU, verified, never a silent software fallback
 
@@ -92,8 +94,7 @@ softpipe is reachable only by explicit opt-in (`LEANDROS_RENDERER=software`, a
 `LEANDROS_RENDERER=zink|virgl` forces one path, still verified.
 
 The clients render on the GPU too. The libcosmic applications are built with libcosmic's
-`wgpu` feature ([ports/cosmic-wgpu/build-wgpu-clients.sh](../../ports/cosmic-wgpu/build-wgpu-clients.sh),
-feature flags only), and `gpu-env` exports `ICED_BACKEND=wgpu` plus
+`wgpu` feature (by Alpine, or by the `-leandros` rebuild where Alpine leaves it out), and `gpu-env` exports `ICED_BACKEND=wgpu` plus
 `WGPU_BACKEND=vulkan` (Zink path) or `gl` (virgl path). The CPU fallback (`wgpu,tiny-skia`)
 is used only where wgpu cannot get a context — a host GL below GLES 3.1 or without four
 SSBO blocks per stage, where `gpuprobe` reports `GL_WGPU=0` and a banner explains it.
@@ -118,14 +119,15 @@ The graphics side of this (Venus, virgl, Zink, Mesa, KMS) is documented in
 
 ## Design decisions
 
-### Almost no COSMIC source patches
+### Few COSMIC source patches
 
 The project rule is that temporary debug edits to COSMIC are fine and permanent ones are
 not: every permanent fix belongs on the LeandrOS side — kernel, shims, launchers or
 staging. A COSMIC symptom is treated as evidence about LeandrOS until proved otherwise,
 and that has been right far more often than not.
 
-Two permanent patches once existed and both are retired:
+The patches that remain (three in cosmic-comp, one in cosmic-idle) live in the
+`forain/leandros-apk` recipes. Two others once existed and both are retired:
 
 - **cosmic-greeter** carried `0001-locker-idle-without-logind.patch`. It went by a
   staging decision instead: the binary is staged as `/bin/cosmic-greeter-login`, so

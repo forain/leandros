@@ -187,21 +187,21 @@ pub extern "C" fn kernel_uart_tx_drops(out: *mut u64) {
     unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), out, 2); }
 }
 
-/// `[txgap_us, irqlate_us, rescued, overruns]` for /proc/sysstat's `# uart`
+/// `[txgap_us, irqlate_us, rescued, overruns, txgap_cpu_us]` for /proc/sysstat's `# uart`
 /// line (servers/vfs `gen_sysstat`). Zeros where there is no PL011 console.
 #[no_mangle]
 pub extern "C" fn kernel_uart_rx_stats(out: *mut u64) {
     if out.is_null() { return; }
     #[allow(unused_mut)]
-    let mut v = [0u64; 4];
+    let mut v = [0u64; 5];
     #[cfg(target_arch = "aarch64")]
     {
         use core::sync::atomic::Ordering::Relaxed;
         let (g, l) = arch_aarch64::uart::irqoff_stats_us();
         v = [g, l, arch_aarch64::uart::UART_RX_RESCUED.load(Relaxed),
-             arch_aarch64::uart::UART_RX_OVERRUNS.load(Relaxed)];
+             arch_aarch64::uart::UART_RX_OVERRUNS.load(Relaxed), arch_aarch64::uart::gapcyc_us()];
     }
-    unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), out, 4); }
+    unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), out, 5); }
 }
 
 /// Appends the virtio-gpu / DRM half of `/proc/pollfds` to `buf` (cap `cap`);

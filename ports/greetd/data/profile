@@ -137,6 +137,12 @@ export COSMIC_BACKEND COSMIC_RENDER_DEVICE
 # session command is NOT run — see the end of this file. softpipe only with an
 # explicit opt-in (/etc/leandros/allow-software-render), and loudly.
 . /bin/gpu-env
+# cosmic-comp >= 1.5 takes the first non-flag argument as the kiosk child and hands everything after it to that child, so
+# `cosmic-comp <exec> --no-xwayland` no longer disables Xwayland (the Xwayland-socket bind-error path leaks fds -> EMFILE ->
+# a crash at first scanout). COSMIC_DISABLE_XWAYLAND is the comp's own switch for both the greeter and the session.
+COSMIC_DISABLE_XWAYLAND=1
+export COSMIC_DISABLE_XWAYLAND
+
 COSMIC_DISABLE_SYNCOBJ=1
 # Clients (greeter, applets, launcher, settings, ...) draw their widgets with
 # iced's wgpu renderer on the same GPU path: gpu-env exports ICED_BACKEND=wgpu

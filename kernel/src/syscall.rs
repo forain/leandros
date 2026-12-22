@@ -3090,6 +3090,16 @@ struct MmapTrace {
     bytes: usize,
 }
 
+/// Is `fd` a memfd sealed against new writable shared mappings (F_SEAL_WRITE, F_SEAL_FUTURE_WRITE)?
+fn shared_write_sealed(fd: usize) -> bool {
+    let pid = current_pid();
+    match vfs::vfs_get_node_kind(pid, fd) {
+        Some(vfs::VnodeKind::MountedFile { port, file_id }) => fscore::fast::deny_map(port, file_id as u64, true),
+        Some(vfs::VnodeKind::TmpFile { .. }) => vfs::memfd_seals_of_fd(pid, fd) & 0x18 != 0,
+        _ => false,
+    }
+}
+
 fn sys_mmap(addr: usize, len: usize, prot: usize,
             flags: usize, fd: usize, off: usize) -> isize {
     let mut tr = MmapTrace::default();
@@ -3108,7 +3118,7 @@ fn sys_mmap(addr: usize, len: usize, prot: usize,
     // A MAP_SHARED mapping of a file that was not opened for writing can never become writable (Linux clears
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
     if r > 0 && flags & 0x20 == 0 && flags & 0x01 != 0 && fd != usize::MAX && len != 0
-        && vfs::fd_flags(current_pid(), fd).map_or(false, |f| f & 3 == 0) {
+        && (vfs::fd_flags(current_pid(), fd).map_or(false, |f| f & 3 == 0) || (prot & 2 == 0 && shared_write_sealed(fd))) {
         if with_current_address_space_mut(|as_| as_.mark_nomaywrite(r as usize, len)) != Some(true) { r = -12; }
     }
     let dt = monotonic_ns().wrapping_sub(t0);
@@ -3521,7 +3531,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
 
     const PROT_WRITE_SEAL: usize = 0x2;
     if matches!(kind, Some(vfs::VnodeKind::TmpFile { .. })) && flags & MAP_SHARED != 0 && prot & PROT_WRITE_SEAL != 0
-        && vfs::memfd_seals_of_fd(pid, fd) & 0x8 != 0 { return -1; } // F_SEAL_WRITE: no new writable shared mapping
+        && vfs::memfd_seals_of_fd(pid, fd) & 0x18 != 0 { return -1; } // F_SEAL_WRITE, F_SEAL_FUTURE_WRITE: no new writable shared mapping
     // ── Shared tmpfs/memfd mmap (K1 shared VMO) ───────────────────────────────
     // MAP_SHARED of a tmpfs/memfd file aliases the file's VMO frames rather
     // than copying them, so two mappings — or a mapping and read()/write() — of
@@ -3684,7 +3694,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     }
     if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
         if fscore::fast::no_map(port, file_id as u64) { return -19; } // ENODEV: generated procfs file
-        // F_SEAL_WRITE: no new writable shared mapping.
+        // F_SEAL_WRITE, F_SEAL_FUTURE_WRITE: no new writable shared mapping.
         if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && fscore::fast::deny_map(port, file_id as u64, true) { return -1; }
     }
     let shared_cached = flags & MAP_SHARED != 0 && acc_rdwr && mm::pagecache::read_cache_enabled();
@@ -4502,7 +4512,7 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
 /// sys_rt_sigsuspend(mask_ptr, sigsetsize) — atomically set signal mask and pause.
 ///
 /// Replaces the current signal mask, then sleeps until an unmasked signal runs
-/// a handler or ends the process.  Always returns -EINTR.
+/// a handler or ends the process.  User space always gets -EINTR.
 fn sys_rt_sigsuspend(mask_ptr: usize, _sigsetsize: usize) -> isize {
     if mask_ptr == 0 || !validate_user_buf(mask_ptr, 8) { return -14; } // EFAULT
     let new_mask = ur::<u64>(mask_ptr);
@@ -4543,9 +4553,11 @@ fn sigsuspend_with(new_mask: u64) -> isize {
     // return to user space — restoring first would leave it pending and
     // blocked, with the handler never run. `check_and_deliver_signals`
     // consumes the saved mask: into the handler frame's `uc_sigmask`, or
-    // straight back into `signal_mask` when nothing was deliverable after all.
+    // straight back into `signal_mask` when no handler ran (the process was
+    // stopped and continued). The call then starts again, as on Linux; user
+    // space sees EINTR only after a handler.
     sched::stash_sigsuspend_mask(old_mask);
-    -4 // EINTR
+    ERESTARTNOHAND
 }
 
 /// sys_rt_sigtimedwait(set_ptr, info_ptr, timeout_ptr, sigsetsize)
@@ -8294,14 +8306,44 @@ pub(crate) fn console_poll_tag(input: bool) -> sched::PollTag {
 /// full byte stream.  A query split across two `write` calls is not recognised
 /// and falls back to the old behaviour (an attached terminal answers it).
 ///
-/// `bytes` MUST already live in kernel memory: the whole call runs under
+/// `bytes` MUST already live in kernel memory: each piece is written under
 /// `CONSOLE_OUT_LOCK`, and touching user memory under a spinlock can take a
 /// demand-page fault that re-enters the scheduler and freezes every vCPU.
+///
+/// A long buffer goes out in pieces with interrupts let in between them. A
+/// syscall runs with interrupts masked and a UART byte costs 20-90 us, so one
+/// 64 KiB write(2) kept its CPU without a timer tick for more than 2 s: the
+/// watchdog reported it, into the middle of the text. A piece ends after a
+/// newline where it can, so a kernel line that is printed between two pieces
+/// does not cut a user line. The caller holds the tty's write lock
+/// (`console_write_lock`), so no other writer gets in between.
 fn console_write_user(bytes: &[u8]) {
-    console_write_user_locked(bytes);
-    // Kernel diagnostic lines queued while this write held the lock go out
-    // now, between this write and the next — see `console_drain_outbox`.
-    crate::console_drain_outbox();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (piece, tail) = rest.split_at(console_piece(rest));
+        console_write_user_locked(piece);
+        // Kernel diagnostic lines queued while this write held the lock go out
+        // now, between this write and the next — see `console_drain_outbox`.
+        crate::console_drain_outbox();
+        rest = tail;
+        if bytes.len() >= CONSOLE_PIECE { sched::kthread::cond_resched(); }
+    }
+}
+
+/// Most bytes written to the console with interrupts masked (~90 ms on a real
+/// 115200-baud UART, as `console_drain_outbox`).
+const CONSOLE_PIECE: usize = 1024;
+
+/// How much of `b` (not empty) to write next: all of it if it is short, else
+/// up to the last newline, else a full piece that does not split an escape.
+fn console_piece(b: &[u8]) -> usize {
+    if b.len() <= CONSOLE_PIECE { return b.len(); }
+    let p = &b[..CONSOLE_PIECE];
+    if let Some(i) = p.iter().rposition(|&c| c == b'\n') { return i + 1; }
+    if console_ends_mid_escape(p) {
+        if let Some(i) = p.iter().rposition(|&c| c == 0x1b) { if i > 0 { return i; } }
+    }
+    CONSOLE_PIECE
 }
 
 fn console_write_user_locked(bytes: &[u8]) {
@@ -12682,9 +12724,13 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
     }
     let range = fscore::fast::key_range_of_port(port);
     // Pages that could not be written back would be dropped with the volume: keep it mounted and say so.
-    if !f2fs_server::flush_all(port) && !force { return Some(-5); }
-    // A holder that appeared during the (sleeping) flush: still EBUSY, nothing torn down.
-    if plain && busy() { return Some(-16); }
+    // Again while a holder that is gone by now dirtied pages during the write-back: nobody is left to do so.
+    for _ in 0..4 {
+        if !f2fs_server::flush_all(port) && !force { return Some(-5); }
+        // A holder that appeared during the (sleeping) flush: still EBUSY, nothing torn down.
+        if plain && busy() { return Some(-16); }
+        if !range.map_or(false, |(lo, hi)| mm::pagecache::dirty_in(lo, hi) != 0) { break; }
+    }
     match f2fs_server::unmount_ex(target_str) {
         Some(0) => {
             // The old superblock's cached pages are dead; drop_file detaches frames a mapping still holds.

@@ -144,6 +144,13 @@ unsafe fn pread1(f: i32, off: usize) -> i32 {
     if syscall4(nr5::PREAD64, f as usize, b.as_mut_ptr() as usize, 1, off) == 1 { b[0] as i32 } else { -1 }
 }
 unsafe fn msync5(p: *mut u8, len: usize, fl: usize) -> isize { syscall3(nr5::MSYNC, p as usize, len, fl) }
+/// ppoll of one descriptor (fd, events) without waiting.
+unsafe fn poll0(p: *mut i32) -> isize {
+    #[cfg(target_arch = "x86_64")] const PPOLL: usize = 271;
+    #[cfg(target_arch = "aarch64")] const PPOLL: usize = 73;
+    let zero = [0u64; 2];
+    syscall4(PPOLL, p as usize, 1, zero.as_ptr() as usize, 0)
+}
 unsafe fn ctl5(c: u8) -> bool {
     let f = open5(b"ctl", O_WRONLY);
     if f < 0 { return false; }
@@ -254,6 +261,51 @@ pub unsafe fn phase5() {
         }
         close(f);
         verdict(b"fuse5_two_processes_see_each_others_stores", ok);
+    }
+
+    // A process that stores all the time while another one opens the file (no KEEP_CACHE: each open drops the cached
+    // pages) and drops the caches: no store may go back to what the daemon had before.
+    for (what, drop) in [(&b"fuse5_store_survives_opens"[..], false), (&b"fuse5_store_survives_drop_caches"[..], true)] {
+        let f = open5(b"mm", O_RDWR);
+        let p = mmap(core::ptr::null_mut(), SZ5, 3, 1, f, 0);
+        let mut ok = ok_map(p);
+        if ok {
+            let mut s = [0i32; 2];
+            pipe(s.as_mut_ptr());
+            let pid = fork();
+            if pid == 0 {
+                let w = p.add(4096) as *mut u32;
+                let mut fds = [s[0], 1]; // struct pollfd { fd, events = POLLIN, revents }
+                let mut v = 0u32;
+                loop {
+                    for _ in 0..500 {
+                        v = v.wrapping_add(1);
+                        core::ptr::write_volatile(w, v);
+                        for _ in 0..50 { if core::ptr::read_volatile(w) != v { exit(5); } }
+                    }
+                    fds[1] = 1;
+                    if poll0(fds.as_mut_ptr()) > 0 { break; }
+                }
+                core::ptr::write_volatile(p.add(900), b'W');
+                exit(if msync5(p, SZ5, 4) == 0 { 0 } else { 6 });
+            }
+            for _ in 0..if drop { 30 } else { 400 } {
+                if drop {
+                    let d = open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_RDWR, 0);
+                    ok = ok && d >= 0 && write(d, b"3".as_ptr(), 1) == 1;
+                    close(d);
+                    usleep(2_000);
+                } else { close(open5(b"mm", O_RDONLY)); }
+            }
+            write(s[1], b"x".as_ptr(), 1);
+            let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut());
+            say(b"  fuse5 storing child status="); num(st as i64); say(b"\n");
+            ok = ok && st == 0 && peek(b"peek", 900) == b'W' as i32;
+            close(s[0]); close(s[1]);
+            munmap(p, SZ5);
+        }
+        close(f);
+        verdict(what, ok);
     }
 
     // MAP_PRIVATE stays private: the store is local, read(2) and shared mappers see the file's byte, and nothing is written back

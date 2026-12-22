@@ -251,6 +251,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     if !test_alarm_wakes_pause() { failures += 1; }
     if !test_setitimer_wakes_sigsuspend() { failures += 1; }
     if !test_sigsuspend_ignored_signal_sleeps_on() { failures += 1; }
+    if !test_sigsuspend_stop_cont_sleeps_on() { failures += 1; }
     if !test_timer_create_rt_sigwaitinfo() { failures += 1; }
     if !test_timer_create_sigev_value() { failures += 1; }
     if !test_timer_create_sigev_thread_id() { failures += 1; }
@@ -1822,6 +1823,46 @@ unsafe fn test_sigsuspend_ignored_signal_sleeps_on() -> bool {
     print_kv(b"  ignored_signal_sigsuspend_elapsed_us=\0", el.max(0) as u64 / 1000);
     report(name, pid > 0 && r == -1 && err == EINTR
         && SIGALRM_COUNT.load(Ordering::SeqCst) == 1 && el >= 200_000_000)
+}
+
+/// SIGSTOP and SIGCONT to a process in sigsuspend: no handler runs, so the call
+/// goes on (Linux ERESTARTNOHAND) until the SIGALRM 400 ms after the start.
+/// It used to return EINTR after the SIGCONT.
+unsafe fn test_sigsuspend_stop_cont_sleeps_on() -> bool {
+    let name = b"sigsuspend_stop_cont_sleeps_on\0";
+    if !install_sigalrm_handler() { return report(name, false); }
+    let mut old: sigset_t = 0;
+    let blk = bit(SIGALRM);
+    sigprocmask(SIG_BLOCK, &blk, &mut old);
+    let pid = fork();
+    if pid == 0 {
+        SIGALRM_COUNT.store(0, Ordering::SeqCst);
+        let v = itimerval {
+            it_interval: timeval { tv_sec: 0, tv_usec: 0 },
+            it_value:    timeval { tv_sec: 0, tv_usec: 400_000 },
+        };
+        let t0 = now_ns();
+        setitimer(ITIMER_REAL, &v, core::ptr::null_mut());
+        let empty: sigset_t = 0;
+        let r = sigsuspend(&empty);
+        let err = *__errno_location();
+        let el = now_ns() - t0;
+        let mut after: sigset_t = 0;
+        sigprocmask(SIG_SETMASK, &old, &mut after);
+        let ok = r == -1 && err == EINTR && SIGALRM_COUNT.load(Ordering::SeqCst) == 1
+            && el >= 400_000_000 && after & blk != 0;
+        _exit(if ok { 0 } else { 1 });
+    }
+    sigprocmask(SIG_SETMASK, &old, core::ptr::null_mut());
+    if pid < 0 { return report(name, false); }
+    sleep_ms(100);
+    kill(pid, 19); // SIGSTOP
+    let mut st = 0;
+    let stopped = waitpid(pid, &mut st, 2) == pid && st & 0xff == 0x7f; // WUNTRACED
+    sleep_ms(50);
+    kill(pid, 18); // SIGCONT
+    let ended = waitpid(pid, &mut st, 0) == pid;
+    report(name, stopped && ended && st == 0)
 }
 
 /// timer_create(SIGEV_SIGNAL, real-time signal) + sigwaitinfo on it while

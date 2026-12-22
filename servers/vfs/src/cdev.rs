@@ -138,6 +138,11 @@ pub fn number_of_port(port: u32, dev_id: u32) -> Option<(u32, u32)> {
     tab().by_num.iter().find(port_match(port, dev_id)).map(|(k, _)| *k)
 }
 
+/// The /dev path the port-backed device `(port, dev_id)` is registered under.
+pub fn path_of_port(port: u32, dev_id: u32) -> Option<&'static str> {
+    tab().by_num.iter().find(port_match(port, dev_id)).map(|(_, e)| e.path)
+}
+
 /// Port-backed entry registered under `path`: `(major, minor, notify_open)`.
 pub fn port_by_path(path: &[u8]) -> Option<(u32, u32, bool)> {
     tab().by_num.iter().find_map(|(k, e)| match e.ops {

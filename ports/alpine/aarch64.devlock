@@ -1,6 +1,6 @@
 # release edge
 # build-time -dev packages for the cross sysroot; scripts/alpine-dev.py lock
-pkg dbus-dev 1.16.6-r0 main Q1DRwZNZVGu9rqaT33INaq06KTRKI= a1eb2802e29520dc9b710afb2a85e3d3d57dccef76fa0d0024c75749df0c7d6a -
+pkg dbus-dev 1.16.6-r1 main Q1YkCu5cLg5jRsPY1kdYoR8Z333Xg= cce02f8a4a80c40682893b3e71ead95b11a3335c13f2b3a2c900146def897398 -
 pkg libdisplay-info-dev 0.3.0-r1 main Q1AW4kDdm5uH1kpP7UNzvj3CVIUVI= 1575c52a596dc21c29f7a56a4f8c687e94ab722bedcee5f54c41c4a0e28412b5 -
 pkg libevdev-dev 1.13.6-r0 community Q16nKfL1iAO8RS8filkFGZzB9BPyw= 11cba5a5b2c1987b9dcda2723f8a6f80360ac8323b5d824fcc5f19b21f4ea41a -
 pkg libinput-dev 1.33.1-r0 community Q1VpYk9uKcLI9R1GJoJoMcuScoBcQ= 1cfa0a48f51893472dd19459019c325766852e34eee7025bf1c576f9405143bf -
