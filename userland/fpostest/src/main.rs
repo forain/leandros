@@ -497,7 +497,7 @@ fn main() {
         _ => ("", &a[..]),
     };
     if let (Some("-x"), Some(f)) = (a.first().map(|s| s.as_str()), a.get(1)) {
-        let fd = opn(f, O_RDONLY);
+        let fd = f.parse().unwrap_or_else(|_| opn(f, O_RDONLY)); // a number: an inherited descriptor
         std::thread::scope(|s| for _ in 0..WORKERS { s.spawn(|| { let mut b = [0u8; 16]; unsafe { read(fd, b.as_mut_ptr(), 16) } }); });
         return;
     }

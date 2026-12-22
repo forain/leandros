@@ -36,16 +36,27 @@ pub unsafe fn phase9() {
     say(b" holder killed="); num(gone as i64); say(b" next went on="); num(went_on as i64); say(b"\n");
     verdict(b"fpos_hung_reader_waiters", f >= 0 && held && waits && died && gone && went_on);
 
-    // threads of one process, one holds the lock, the others wait: the process still dies at once
-    let p = child(|| {
-        let av = [b"fpostest\0".as_ptr(), b"-x\0".as_ptr(), b"/tmp/fusemnt9/rhang\0".as_ptr(), core::ptr::null()];
-        execve(b"/bin/fpostest\0".as_ptr(), av.as_ptr(), [core::ptr::null()].as_ptr());
-        2
-    });
-    let stuck = wait_ms(p, 1000) == -1;
-    syscall2(SYS_KILL, p as usize, 9);
-    let r = wait_ms(p, 3000);
-    verdict(b"fpos_hung_reader_threads_die", stuck && r != -1);
+    // threads of one process: one holds the lock and the others wait, or a process outside holds it and all wait. A kill
+    // ends the process at once
+    let mut num3 = [b'0' + (f / 100 % 10) as u8, b'0' + (f / 10 % 10) as u8, b'0' + (f % 10) as u8, 0];
+    let holder = child(|| read1(f));
+    let outside = wait_ms(holder, 300) == -1;
+    let mut ok = f >= 0 && outside;
+    for (i, arg) in [b"/tmp/fusemnt9/rhang\0".as_ptr(), num3.as_mut_ptr() as *const u8].into_iter().enumerate() {
+        let p = child(|| {
+            let av = [b"fpostest\0".as_ptr(), b"-x\0".as_ptr(), arg, core::ptr::null()];
+            execve(b"/bin/fpostest\0".as_ptr(), av.as_ptr(), [core::ptr::null()].as_ptr());
+            2
+        });
+        let early = wait_ms(p, 1000);
+        syscall2(SYS_KILL, p as usize, 9);
+        let r = if early == -1 { wait_ms(p, 3000) } else { early };
+        say(b"  threads, holder "); say(if i == 0 { b"inside" } else { b"outside" });
+        say(b": ended early="); num(early as i64); say(b" ended after kill="); num(r as i64); say(b"\n");
+        ok &= early == -1 && r != -1;
+    }
+    verdict(b"fpos_hung_reader_threads_die", ok && wait_ms(holder, 1) == -1);
+    syscall2(SYS_KILL, holder as usize, 9); wait_ms(holder, 3000);
 
     // a stream: a write goes through while a read hangs
     let s = open(b"/tmp/fusemnt9/stream\0".as_ptr(), O_RDWR, 0);

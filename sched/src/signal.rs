@@ -159,7 +159,7 @@ pub fn stop_or_exit_pending() -> bool {
 //   T.stop_pending || T.saved_sigmask.is_some()
 //   || T.signal_pending & !T.signal_mask != 0
 //   || leader.shared_signal_pending & !T.signal_mask != 0
-//   || leader.group_exit_owner not in {0, T.pid}
+//   || leader.group_exit_owner not in {0, T.pid}   (all of it `group_exiting_locked`)
 // Dispositions are deliberately not part of it (a pending SIG_IGN'd signal
 // still has to be dequeued), so `sigaction` needs no hint update.
 //
@@ -273,6 +273,10 @@ pub(crate) fn has_deliverable_signal_locked(
     pid: super::task::Pid,
 ) -> bool {
     let t = match rq.find_pid(pid) { Some(t) => t, None => return false };
+    // Another thread is ending the process (or runs execve) and waits for this one to leave the kernel: Linux's
+    // zap_other_threads sends each thread a SIGKILL. Without it a FUSE read that holds the position lock of a shared
+    // file waited on for a daemon that never answers, and the process could not die.
+    if super::group_exiting_locked(rq, pid) { return true; }
     // Include signals parked at the *process* level by `deliver_signal_process`
     // (its "every thread masked it" path stores them on the leader's
     // `shared_signal_pending`). This thread may be the one that has the signal
