@@ -13,6 +13,8 @@
 //!   seekread         half the workers seek, half read: the ranges do not overlap and add up
 //!   mapread          one worker reads with read(2) while the others map the file through the same descriptor
 //!   pread, pwrite    at offsets of their own, all on one descriptor: the right bytes, and the position stays
+//!   closerace        a thread closes the descriptor and opens another file while a second one reads or writes with it:
+//!                    the late call neither moves the position of the new file nor reads or writes the new file
 //!   getdents         every name of a directory exactly once
 //!   sendfile, splice, copyrange   without offsets, from the shared description. Linux takes no lock for these,
 //!                    so they are run and counted (`INFO`), not judged
@@ -21,8 +23,12 @@
 //!        fpostest -r <file>...      only the reading cases, on a file of any content (read-only file systems)
 //!        fpostest -d <dir>...       only getdents, on an existing directory
 //!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory (root)
+//!        fpostest -L <dir>...       the same, the file opened with O_DSYNC (the write takes another way in the kernel)
 //!        fpostest -b <dir>          cost of read, write and lseek with nobody else at it (`BENCH alone_read1=...`, ns)
-//!        fpostest -x <file>         read it once from every thread and end (fusetest: a file that never answers)
+//!        fpostest -x <file|fd> [how]  read it once from every thread and end (fusetest: a file that never answers).
+//!                                   how: after 0.3 s, with the threads still in read, the first thread does `exit`
+//!                                   (status 7), `exec` (the new program ends with 9) or `close` (of the descriptor,
+//!                                   then it sleeps); `texec`: another thread does the exec
 //!        fpostest -c <case> <dir>   one case
 //! Prints `<dir> <case> <threads|procs>: PASS|FAIL ...`, then `FPOSTEST: PASS` or `FPOSTEST: FAIL n`.
 
@@ -63,6 +69,7 @@ const O_RDWR: i32 = 2;
 const O_CREAT: i32 = 0o100;
 const O_TRUNC: i32 = 0o1000;
 const O_APPEND: i32 = 0o2000;
+const O_DSYNC: i32 = 0o10000;
 #[cfg(target_arch = "x86_64")]
 const SYS_GETDENTS64: i64 = 217;
 #[cfg(target_arch = "aarch64")]
@@ -405,13 +412,63 @@ fn any_file(o: &mut Out, p: &str, procs: bool, how: &str) {
           format!("{} calls returned {got} bytes of {}, content {}, errno {err}", sh.ctl(4).load(SeqCst), want.len(), if gsum == sum { "equal" } else { "DIFFERENT" }));
 }
 
+/// One thread reads (or writes) with a descriptor while another closes it and opens a second file, which may get the
+/// same descriptor number and the same places in the kernel's tables. With `plug` something else takes the number, so
+/// the late call can never rightly touch the new file.
+fn close_race(o: &mut Out, dir: &str, wr: bool, plug: bool) {
+    const N: usize = 4000;
+    const LEN: usize = 256 * 1024;
+    let (pa, pb) = (format!("{dir}/fpos-a"), format!("{dir}/fpos-b"));
+    std::fs::write(&pa, vec![b'A'; LEN]).unwrap();
+    std::fs::write(&pb, vec![b'B'; LEN]).unwrap();
+    let (turn, done, shared_fd, wrong) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU32::new(0), AtomicU32::new(0));
+    let (mut moved, mut hit) = (0, 0);
+    let late = AtomicU32::new(0); // did the call end after the close, on the old file
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut b = vec![b'a'; LEN];
+            for i in 1..=N as u64 {
+                while turn.load(SeqCst) < i { std::hint::spin_loop(); }
+                let fd = shared_fd.load(SeqCst) as i32;
+                let r = unsafe { if wr { write(fd, b.as_ptr(), 64 * 1024) } else { read(fd, b.as_mut_ptr(), LEN) } };
+                // the new file's bytes through the old descriptor: wrong only if the number was not given out again
+                let got_b = !wr && r > 0 && b[..r as usize].contains(&b'B');
+                if got_b && plug { wrong.fetch_add(1, SeqCst); }
+                late.store((r > 0 && !got_b) as u32, SeqCst);
+                done.store(i, SeqCst);
+            }
+        });
+        for i in 1..=N as u64 {
+            let fd = opn(&pa, O_RDWR);
+            shared_fd.store(fd as u32, SeqCst);
+            turn.store(i, SeqCst);
+            for _ in 0..(i % 97) * 40 { std::hint::spin_loop(); }
+            unsafe { close(fd); }
+            let hold = if plug { opn("/dev/null", O_RDWR) } else { -1 };
+            let running = done.load(SeqCst) < i;
+            let nfd = opn(&pb, O_RDWR);
+            while done.load(SeqCst) < i { std::hint::spin_loop(); }
+            // Without the plug the late call may rightly have used the new file (the same number): then it is no evidence.
+            let judged = plug || (!wr && late.load(SeqCst) == 1);
+            if running && late.load(SeqCst) == 1 { hit += 1; }
+            if judged && unsafe { lseek(nfd, 0, 1) } != 0 { moved += 1; }
+            unsafe { close(nfd); if hold >= 0 { close(hold); } }
+        }
+    });
+    let spoiled = plug && slurp(&pb).iter().any(|&c| c != b'B');
+    let wrong = wrong.load(SeqCst);
+    o.say(moved == 0 && wrong == 0 && !spoiled, &format!("{dir} closerace {}{}", if wr { "write" } else { "read" }, if plug { "" } else { " same number" }), "threads",
+          format!("{N} rounds, {hit} with the call still running: {moved} moved the new file's position, {wrong} read the new file, new file {}", if spoiled { "WRITTEN" } else { "untouched" }));
+    let _ = (std::fs::remove_file(&pa), std::fs::remove_file(&pb));
+}
+
 /// A loop device on a file in `dir`: its reads and writes all go through the one description it holds of that file.
-fn loop_dev(o: &mut Out, dir: &str) {
+fn loop_dev(o: &mut Out, dir: &str, fl: i32) {
     const LOOP_SET_FD: u64 = 0x4C00;
     const LOOP_CLR_FD: u64 = 0x4C01;
     const LOOP_CTL_GET_FREE: u64 = 0x4C82;
     let img = format!("{dir}/fpos-img");
-    let ifd = opn(&img, O_RDWR | O_CREAT | O_TRUNC);
+    let ifd = opn(&img, O_RDWR | O_CREAT | O_TRUNC | fl);
     write_all(ifd, &(0..RECS as u64).flat_map(rec).collect::<Vec<u8>>());
     let ctl = opn("/dev/loop-control", O_RDWR);
     let n = unsafe { ioctl(ctl, LOOP_CTL_GET_FREE, 0usize) };
@@ -485,26 +542,40 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 16] = ["read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 17] = ["closerace", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Out { bad: 0 };
     unsafe { alarm(600); }
     let (mode, rest) = match a.first().map(|s| s.as_str()) {
-        Some(m @ ("-r" | "-d" | "-l" | "-b")) => (m, &a[1..]),
+        Some(m @ ("-r" | "-d" | "-l" | "-L" | "-b")) => (m, &a[1..]),
         Some("-c") if a.len() >= 3 => ("-c", &a[2..]),
         _ => ("", &a[..]),
     };
     if let (Some("-x"), Some(f)) = (a.first().map(|s| s.as_str()), a.get(1)) {
         let fd = f.parse().unwrap_or_else(|_| opn(f, O_RDONLY)); // a number: an inherited descriptor
-        std::thread::scope(|s| for _ in 0..WORKERS { s.spawn(|| { let mut b = [0u8; 16]; unsafe { read(fd, b.as_mut_ptr(), 16) } }); });
+        let rd = move || { let mut b = [0u8; 16]; unsafe { read(fd, b.as_mut_ptr(), 16) } };
+        let ts: Vec<_> = (0..WORKERS).map(|_| std::thread::spawn(rd)).collect();
+        if let Some(how) = a.get(2) {
+            let exec = || { use std::os::unix::process::CommandExt; let e = std::process::Command::new("/bin/fpostest").arg("-9").exec(); panic!("exec: {e}"); };
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            match how.as_str() {
+                "exit" => std::process::exit(7),
+                "exec" => exec(),
+                "texec" => { let _ = std::thread::spawn(exec).join(); }
+                "close" => { unsafe { close(fd); } loop { std::thread::sleep(std::time::Duration::from_secs(60)); } }
+                _ => {} // wait for the threads; the caller ends the process
+            }
+        }
+        for t in ts { let _ = t.join(); }
         return;
     }
-    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -c case dir... | dir...]"); std::process::exit(2); }
+    if a.first().map(|s| s.as_str()) == Some("-9") { std::process::exit(9); }
+    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -L dir... | -c case dir... | dir...]"); std::process::exit(2); }
     for d in rest {
         if mode == "-b" { bench(d); continue; }
-        if mode == "-l" { loop_dev(&mut o, d); continue; }
+        if mode == "-l" || mode == "-L" { loop_dev(&mut o, d, if mode == "-L" { O_DSYNC } else { 0 }); continue; }
         for (procs, how) in [(false, "threads"), (true, "procs")] {
             match mode {
                 "-r" => any_file(&mut o, d, procs, how),
@@ -518,6 +589,7 @@ fn main() {
                     unsafe { close(fd); }
                     for c in CASES.iter().filter(|c| only.is_empty() || **c == only) {
                         match *c {
+                            "closerace" => if !procs { for wr in [false, true] { for plug in [true, false] { close_race(&mut o, d, wr, plug); } } },
                             "seek" | "seekread" => seek_case(&mut o, d, c, procs, how),
                             "pread" | "pwrite" => at_case(&mut o, d, c, None, procs, how),
                             "getdents" => {

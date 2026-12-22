@@ -36,27 +36,49 @@ pub unsafe fn phase9() {
     say(b" holder killed="); num(gone as i64); say(b" next went on="); num(went_on as i64); say(b"\n");
     verdict(b"fpos_hung_reader_waiters", f >= 0 && held && waits && died && gone && went_on);
 
-    // threads of one process: one holds the lock and the others wait, or a process outside holds it and all wait. A kill
-    // ends the process at once
-    let mut num3 = [b'0' + (f / 100 % 10) as u8, b'0' + (f / 10 % 10) as u8, b'0' + (f % 10) as u8, 0];
+    // threads of one process: one holds the lock and the others wait, or a process outside holds it and all wait. The
+    // process ends at once: killed, by a signal, by exit_group or execve of a thread (the first or another one)
+    let num3 = [b'0' + (f / 100 % 10) as u8, b'0' + (f / 10 % 10) as u8, b'0' + (f % 10) as u8, 0];
+    let threads = |arg: *const u8, how: &[u8]| child(|| {
+        let av = [b"fpostest\0".as_ptr(), b"-x\0".as_ptr(), arg, how.as_ptr(), core::ptr::null()];
+        execve(b"/bin/fpostest\0".as_ptr(), av.as_ptr(), [core::ptr::null()].as_ptr());
+        2
+    });
     let holder = child(|| read1(f));
     let outside = wait_ms(holder, 300) == -1;
     let mut ok = f >= 0 && outside;
-    for (i, arg) in [b"/tmp/fusemnt9/rhang\0".as_ptr(), num3.as_mut_ptr() as *const u8].into_iter().enumerate() {
-        let p = child(|| {
-            let av = [b"fpostest\0".as_ptr(), b"-x\0".as_ptr(), arg, core::ptr::null()];
-            execve(b"/bin/fpostest\0".as_ptr(), av.as_ptr(), [core::ptr::null()].as_ptr());
-            2
-        });
-        let early = wait_ms(p, 1000);
-        syscall2(SYS_KILL, p as usize, 9);
-        let r = if early == -1 { wait_ms(p, 3000) } else { early };
-        say(b"  threads, holder "); say(if i == 0 { b"inside" } else { b"outside" });
-        say(b": ended early="); num(early as i64); say(b" ended after kill="); num(r as i64); say(b"\n");
-        ok &= early == -1 && r != -1;
+    for (i, arg) in [b"/tmp/fusemnt9/rhang\0".as_ptr(), num3.as_ptr()].into_iter().enumerate() {
+        // (what the threads' process does, signal from here, exit status; a signal reads as status 0)
+        for (how, sig, want) in [(&b"kill\0"[..], 9, 0), (b"term\0", 15, 0), (b"exit\0", 0, 7), (b"exec\0", 0, 9), (b"texec\0", 0, 9)] {
+            let p = threads(arg, how);
+            let early = wait_ms(p, 250);
+            if sig != 0 { usleep(200_000); syscall2(SYS_KILL, p as usize, sig); }
+            let r = if early == -1 { wait_ms(p, 4000) } else { early };
+            let good = early == -1 && r == want;
+            say(b"  threads, holder "); say(if i == 0 { b"inside, " } else { b"outside, " }); say(&how[..how.len() - 1]);
+            say(b": ended early="); num(early as i64); say(b" status="); num(r as i64); say(if good { b"\n" } else { b" FAIL\n" });
+            if r == -1 { syscall2(SYS_KILL, p as usize, 9); wait_ms(p, 1000); }
+            ok &= good;
+        }
     }
     verdict(b"fpos_hung_reader_threads_die", ok && wait_ms(holder, 1) == -1);
     syscall2(SYS_KILL, holder as usize, 9); wait_ms(holder, 3000);
+
+    // a call goes on after its descriptor was closed: it still counts as a user of the position. Two processes share
+    // the description, one has threads that hang in read and closes its descriptor; the other, now the only one with a
+    // descriptor, waits all the same
+    let g = open(b"/tmp/fusemnt9/rhang\0".as_ptr(), O_RDWR, 0);
+    let gs = [b'0' + (g / 100 % 10) as u8, b'0' + (g / 10 % 10) as u8, b'0' + (g % 10) as u8, 0];
+    let p = threads(gs.as_ptr(), b"close\0");
+    let seeker = child(|| { usleep(1_000_000); if lseek(g, 0, 1) == 0 { 0 } else { 1 } });
+    close(g);
+    let r = wait_ms(seeker, 1800);
+    syscall2(SYS_KILL, p as usize, 9);
+    let pd = wait_ms(p, 3000);
+    let after = wait_ms(seeker, 3000);
+    say(b"  closed during read: other process waits="); num((r == -1) as i64); say(b" reader killed="); num((pd != -1) as i64);
+    say(b" other went on="); num((after == 0) as i64); say(b"\n");
+    verdict(b"fpos_closed_during_read_counts", g >= 0 && r == -1 && pd != -1 && after == 0);
 
     // a stream: a write goes through while a read hangs
     let s = open(b"/tmp/fusemnt9/stream\0".as_ptr(), O_RDWR, 0);
