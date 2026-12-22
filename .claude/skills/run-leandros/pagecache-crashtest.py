@@ -72,7 +72,9 @@ def expect(r, want, what):
 boot()
 run("rm -f /root/pc_w /root/pc_m* /root/pc_h* /root/pc_r1 /root/pc_nosync /root/pc_dur.bin; sync; echo SETUP_OK")
 # msync(MS_SYNC) and fsync of written data (pcachetest's own cases).
-expect(run("/bin/pcachetest quick", 600), "fsync_durable: PASS", "pcachetest quick")
+r = run("/bin/pcachetest quick", 600)
+for case in ("fsync_durable", "fork_writeback", "fork_truncate", "mprotect_wb"):
+    expect(r, f"{case}: PASS", f"pcachetest quick {case}")
 # Plain write (write-through to f2fs) + per-file fsync.
 run("echo W1 > /root/pc_w && sync -d /root/pc_w && echo W_DONE")
 # Dirty mapped pages, synced by the mapping process itself, still mapped.

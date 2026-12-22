@@ -345,6 +345,8 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             super::free_kstack(stack_base_virt);
             return -3; // ESRCH — the task exited while the clone was unlocked
         }
+        // Still under the parent's `busy`: which walks over all address spaces the child is up to date with.
+        let walks = crate::aswalk::ForkMark::take();
         unsafe { super::unlock_address_space(as_raw_ptr); }
         if quiesced { super::unquiesce_thread_group(); }
         FORK_HOLDS.store(holds, core::sync::atomic::Ordering::Relaxed);
@@ -587,10 +589,31 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // Give the caller its chance to set up per-child kernel state (VFS
         // fd table) while the child is still invisible to other CPUs.
         before_enqueue(child_pid);
+        if crate::asfree::any_armed() { crate::asfree::fork_hold(parent_tgid); }
 
         crate::prof::stamp(49);
         child.exit_signal = opts.exit_signal;
-        let mut rq = super::lock_rq_room(1);
+        let (mut protected, mut zapped) = (false, false);
+        let mut rq = loop {
+            let rq = super::lock_rq_room(1);
+            use crate::aswalk::{Kind, FORKS_REDONE};
+            let protect = !protected && walks.missed(Kind::Protect);
+            let zap = !zapped && walks.missed(Kind::Zap);
+            if !(protect || zap) { break rq; }
+            // A write-back or a truncate went through all processes while this child was in none of them. Do to the
+            // whole child what the walk did to its pages; after that no walk of that kind has anything to do in it.
+            drop(rq);
+            if let Some(a) = child.address_space.as_ref() {
+                // SAFETY: nobody else can reach the child's space: it is in no slot and never ran.
+                let a = unsafe { &mut *(alloc::sync::Arc::as_ptr(a) as *mut mm::vmm::AddressSpace) };
+                if protect { a.wrprotect_all_cached(); }
+                if zap { a.zap_all_refaultable(); }
+            }
+            protected |= protect;
+            zapped |= zap;
+            if protect { FORKS_REDONE[Kind::Protect as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
+            if zap { FORKS_REDONE[Kind::Zap as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
+        };
         if opts.share_fs { join_fs_group(&mut rq, parent_pid, &mut child); }
         if let Some(p) = rq.find_pid(parent_pid) { child.seccomp.inherit_from(&p.seccomp); }
         if super::group_exiting_locked(&rq, parent_pid) {

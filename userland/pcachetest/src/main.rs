@@ -28,6 +28,15 @@
 //!                   0 and the bytes read back (the reboot half of the
 //!                   crash check is host-driven)
 //!
+//!   fork_writeback  another process writes the file back while a fork has copied
+//!                   the address space but its child is not in the run queue yet
+//!                   (`forkhold` widens that window): the child's store after it
+//!                   reaches the disk (read back after drop_caches)
+//!   fork_truncate   the same window, the file is truncated: the child's touch of
+//!                   a page past the new end is SIGBUS
+//!   mprotect_wb     written back while the mapping is read-only (mprotect): a
+//!                   store after it is writable again reaches the disk
+//!
 //! Prints `<case>: PASS|FAIL` lines, exit status = number of failures.
 
 #![no_std]
@@ -850,6 +859,142 @@ unsafe fn t_bg_writeback_mapped() -> bool {
     report(name, true)
 }
 
+// ── write-back against fork and mprotect ─────────────────────────
+/// Write `s` to `/proc` file `path`. False: refused.
+unsafe fn poke(path: &[u8], s: &[u8]) -> bool {
+    let fd = open(path.as_ptr(), O_RDWR, 0);
+    if fd < 0 { return false; }
+    let ok = write(fd, s.as_ptr(), s.len()) == s.len() as isize;
+    let c = close(fd) == 0;
+    ok && c
+}
+/// Arm `forkhold` for this process: its next fork sleeps `us` before the child exists for the rest of the kernel.
+unsafe fn arm_forkhold(us: u64) -> bool {
+    let mut b = [0u8; 48];
+    let mut n = 0;
+    for &c in b"forkhold " { b[n] = c; n += 1; }
+    for (v, sep) in [(getpid() as u64, b' '), (us, b'\n')] {
+        let mut d = [0u8; 20];
+        let mut i = 20;
+        let mut v = v;
+        loop { i -= 1; d[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+        for &c in &d[i..] { b[n] = c; n += 1; }
+        b[n] = sep; n += 1;
+    }
+    poke(b"/proc/leandros_asfree\0", &b[..n])
+}
+unsafe fn msleep(ms: i64) {
+    let ts = timespec { tv_sec: (ms / 1000) as _, tv_nsec: ((ms % 1000) * 1_000_000) as _ };
+    nanosleep(&ts, core::ptr::null_mut());
+}
+/// Byte `off` of `path` as the disk has it: no mapping may be left, the clean pages are dropped first.
+unsafe fn disk_byte(path: &[u8], off: usize) -> Option<u8> {
+    if !poke(b"/proc/sys/vm/drop_caches\0", b"1") { return None; }
+    let fd = open(path.as_ptr(), O_RDONLY, 0);
+    if fd < 0 { return None; }
+    let mut b = [0u8; 1];
+    let n = pread(fd, b.as_mut_ptr(), 1, off);
+    close(fd);
+    if n == 1 { Some(b[0]) } else { None }
+}
+
+/// A process with a written page of a shared file mapping forks; `op` runs in a third process while the fork
+/// is between its copy and the child's enqueue. Then the child stores 0xB7 at byte 9. Returns the child's status.
+unsafe fn fork_window(path: &[u8], op: unsafe fn(i32) -> isize) -> Result<i32, (&'static [u8], u64)> {
+    let fd = mkfile(path, 1, 70);
+    if fd < 0 { return Err((b"create", 0)); }
+    if fsync(fd) != 0 { return Err((b"first fsync", 0)); }
+    // The third process has no mapping of the file: only the forking one and its child do.
+    let mut go = [0i32; 2];
+    if pipe(go.as_mut_ptr()) != 0 { return Err((b"pipe", 0)); }
+    let helper = fork();
+    if helper == 0 {
+        let mut c = [0u8; 1];
+        if read(go[0], c.as_mut_ptr(), 1) != 1 { exit(9); }
+        msleep(300);
+        exit(if op(fd) == 0 { 0 } else { 8 });
+    }
+    let map = mmap(core::ptr::null_mut(), PS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if map as isize == -1 { return Err((b"mmap", get_errno() as u64)); }
+    core::ptr::write_volatile(map.add(8), 0xA6); // the PTE is writable, the page dirty
+    if !arm_forkhold(1_000_000) { return Err((b"forkhold refused", 0)); }
+    let mut t0 = timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut t1 = timespec { tv_sec: 0, tv_nsec: 0 };
+    clock_gettime(1, &mut t0);
+    write(go[1], b"g".as_ptr(), 1);
+    let pid = fork();
+    if pid == 0 {
+        core::ptr::write_volatile(map.add(9), 0xB7);
+        exit(0);
+    }
+    clock_gettime(1, &mut t1);
+    let ms = (t1.tv_sec as i64 - t0.tv_sec as i64) * 1000 + (t1.tv_nsec as i64 - t0.tv_nsec as i64) / 1_000_000;
+    let (mut st, mut hs) = (0i32, 0i32);
+    wait4(pid, &mut st, 0, core::ptr::null_mut());
+    wait4(helper, &mut hs, 0, core::ptr::null_mut());
+    munmap(map, PS);
+    close(go[0]); close(go[1]); close(fd);
+    if hs != 0 { return Err((b"helper status", hs as u64)); }
+    if ms < 900 { return Err((b"the fork was not held (ms)", ms as u64)); }
+    Ok(st)
+}
+
+unsafe fn t_fork_writeback() -> bool {
+    let name = b"fork_writeback";
+    if !shared_maps_cached(name) { return true; }
+    let path = b"/root/pc_fwb.bin\0";
+    match fork_window(path, |fd| fsync(fd)) {
+        Err((w, v)) => return why(name, w, v),
+        Ok(0) => {}
+        Ok(st) => return why(name, b"child status", st as u64),
+    }
+    let fd = open(path.as_ptr(), O_RDWR, 0);
+    let r = fsync(fd);
+    close(fd);
+    let (a, b) = (disk_byte(path, 8), disk_byte(path, 9));
+    unlink(path.as_ptr());
+    if r != 0 { return why(name, b"fsync", 0); }
+    if a != Some(0xA6) { return why(name, b"parent's store not on disk", a.unwrap_or(0) as u64); }
+    if b != Some(0xB7) { return why(name, b"child's store lost, disk has", b.unwrap_or(0) as u64); }
+    report(name, true)
+}
+
+unsafe fn t_fork_truncate() -> bool {
+    let name = b"fork_truncate";
+    if !shared_maps_cached(name) { return true; }
+    let path = b"/root/pc_ftr.bin\0";
+    let r = fork_window(path, |fd| ftruncate(fd, 0));
+    unlink(path.as_ptr());
+    match r {
+        Err((w, v)) => why(name, w, v),
+        Ok(st) if sig_of(st) == 7 => report(name, true),
+        Ok(st) => why(name, b"the child kept a page past the end of the file, status", st as u64),
+    }
+}
+
+unsafe fn t_mprotect_wb() -> bool {
+    let name = b"mprotect_wb";
+    if !shared_maps_cached(name) { return true; }
+    let path = b"/root/pc_mpw.bin\0";
+    let fd = mkfile(path, 1, 71);
+    if fd < 0 { return why(name, b"create", 0); }
+    let map = mmap(core::ptr::null_mut(), PS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if map as isize == -1 { close(fd); return why(name, b"mmap", get_errno() as u64); }
+    core::ptr::write_volatile(map.add(8), 0xA6);
+    syscall3(nr::MPROTECT, map as usize, PS, PROT_READ as usize);
+    let r1 = fsync(fd);
+    let r2 = syscall3(nr::MPROTECT, map as usize, PS, (PROT_READ | PROT_WRITE) as usize);
+    core::ptr::write_volatile(map.add(9), 0xB7);
+    let r3 = fsync(fd);
+    munmap(map, PS);
+    close(fd);
+    let b = disk_byte(path, 9);
+    unlink(path.as_ptr());
+    if r1 != 0 || r2 != 0 || r3 != 0 { return why(name, b"fsync or mprotect", 0); }
+    if b != Some(0xB7) { return why(name, b"store after mprotect lost, disk has", b.unwrap_or(0) as u64); }
+    report(name, true)
+}
+
 /// `pcachetest verify`: after a hard reset, the fsync'd/msync'd file of
 /// `fsync_durable` must hold exactly what was committed.
 unsafe fn verify_durable() -> i32 {
@@ -940,7 +1085,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             let mut f = 0;
             for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
                       t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
-                      t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces] {
+                      t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces,
+                      t_fork_writeback, t_fork_truncate, t_mprotect_wb] {
                 if !t() { f += 1; }
             }
             say(b"--- pcachetest done ---\n");
@@ -950,7 +1096,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     let mut failures = 0;
     for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
               t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
-              t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces, t_big_evict] {
+              t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces,
+              t_fork_writeback, t_fork_truncate, t_mprotect_wb, t_big_evict] {
         if !t() { failures += 1; }
     }
     let (a, c) = (pcache_val(b"cache_lock_acq").unwrap_or(0), pcache_val(b"cache_lock_contended").unwrap_or(0));
