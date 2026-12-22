@@ -9,8 +9,9 @@ right before the stop. Own boots, each on a clone of the images:
   gpu    hold=gpu:                  `reboot` reaches the next login, `poweroff` ends QEMU
   all    hold=gpu,fb,console,heap:  the same after a kexec with the locks held
   panic  hold=heap, then all four:  the panic report is complete on serial, location and backtrace included
+         no lock held:              the report is on the screen as well
 
-Every step also requires the kernel's own `[STOPTEST] cpuNN holds <locks>` line: without it nothing was tested.
+Every step with a hold also requires the kernel's own `[STOPTEST] cpuNN holds <locks>` line: without it nothing was tested.
 """
 import os
 import re
@@ -167,14 +168,48 @@ def cycle(name, arch, hold, with_kexec):
             poweroff(name, arch, hold, scale)
 
 
+def on_screen(text, ppm, cw=8, ch=16):
+    """Is `text` a line of the console in the screenshot? Needs no font: 8x16 cells from column 0 match when two
+    of them are equal exactly where the characters are, and the cell after the text is blank."""
+    try:
+        with open(ppm, "rb") as f:
+            m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", d := f.read())
+    except OSError:
+        return False
+    if not m:
+        return False
+    w, h, px = int(m.group(1)), int(m.group(2)), d[m.end():]
+    want = text + " "
+    for y in range(0, h - ch + 1, ch):
+        cells = [b"".join(px[((y + r) * w + c * cw) * 3:((y + r) * w + (c + 1) * cw) * 3] for r in range(ch))
+                 for c in range(len(want))]
+        blank = cells[-1] == cells[-1][:3] * (cw * ch)
+        if blank and all((cells[i] == cells[j]) == (want[i] == want[j]) for i in range(len(want)) for j in range(i)):
+            return True
+    return False
+
+
+def screen_check(name):
+    d = tempfile.mkdtemp(prefix="stoplock-")
+    hostclean.track(d)
+    ppm = os.path.join(d, "screen.ppm")
+
+    def shot():
+        drv("screenshot", ppm, timeout=120)
+        return on_screen("--- KERNEL PANIC ---", ppm)
+    verdict(f"{name} on screen", wait_for(shot, 20))
+
+
 def panic(name, arch, hold):
     text = "panic.test: deliberate late panic"
-    with Vm(arch, f"panic.test=60000 stop.test_hold={hold}"):
+    with Vm(arch, "panic.test=60000" + (f" stop.test_hold={hold}" if hold else "")):
         scale = driver.wait_scale(arch, "uefi")
         end = re.compile(re.escape(text) + r".*?Location: .*?bt:( [0-9a-f]{16})+\r?\n-{20}", re.S)
         ok = wait_for(lambda: end.search(log()), 240 * scale)
         t = log()
-        verdict(f"{name} report complete", ok and held(t, hold), "" if ok else tail(t))
+        verdict(f"{name} report complete", ok and (not hold or held(t, hold)), "" if ok else tail(t))
+        if ok and not hold:
+            screen_check(name)
 
 
 def main(argv):
@@ -192,6 +227,7 @@ def main(argv):
     if "panic" in only:
         panic("panic heap", arch, "heap")
         panic("panic all", arch, ALL)
+        panic("panic free", arch, "")
     ok = bool(RES) and all(v for _, v in RES)
     print(f"stoplocktest {arch}: {'PASS' if ok else 'FAIL ' + ', '.join(n for n, v in RES if not v)}")
     return 0 if ok else 1
