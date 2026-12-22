@@ -222,6 +222,20 @@ pub fn alloc_user(order: usize) -> Option<usize> {
     alloc(order)
 }
 
+/// Could a user-driven fill of `pages` frames finish without dipping into the
+/// reserve, counting the page cache that can be given back? Asked before a
+/// large all-or-nothing fill: one that cannot finish would take every frame
+/// down to the reserve first, and another process's fault in that window would
+/// start the OOM killer. An estimate (others allocate meanwhile), so the fill
+/// still handles a refusal by [`alloc_user`].
+pub fn user_fill_fits(pages: usize) -> bool {
+    let need = reserve_pages() + pages;
+    let fits = || free_pages() + crate::pagecache::reclaimable_pages() >= need;
+    if fits() { return true; }
+    drain_kernel_parked();
+    fits()
+}
+
 /// How many of `want` frames a user-driven bulk fill (page-cache run) may take
 /// without dipping into the reserve: `want` when `free >= reserve + want` (one
 /// load and compare), otherwise after one reclaim attempt whatever surplus

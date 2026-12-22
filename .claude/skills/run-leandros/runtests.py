@@ -473,6 +473,7 @@ ALONENEW = [
                 "host:ksyncsleeptest.py",
                 "host:ksynctest.py",
                 "host:linkmontest.py",
+                "host:bigmaptest.py",
                 "host:mcfgsegtest.py",
                 "host:netidletest.py",
                 "host:netmetrictest.py",
@@ -539,7 +540,7 @@ SUITES = {
     "priv": ["/bin/privtest"],
     "memtest5": ["/bin/memtest"] * 5,
     "memtest25": ["/bin/memtest"] * 25,
-    "bigmap": ["/bin/memtest bigmap"] * 3,  # private tmpfs maps on fully fragmented memory, per-page copy path required (768M guest, small enough to fragment all of it: SMALL_RAM)
+    "bigmap": ["host:bigmaptest.py"],  # memtest bigmap in its own 768M guest: private tmpfs maps on fully fragmented memory, per-page copy path required (also in regress)
     "timertest5": ["/bin/timertest"] * 5,
     "schedstress3": ["/bin/schedstress short"] * 3,
     "devmem": ["/bin/devmemtest"],
@@ -1984,9 +1985,8 @@ class FootTap:
 
 
 # Suites that need a small guest, with its RAM. RAM is set for a whole boot, so such a suite never shares one with others:
-# in a 768M or 1G guest procmax runs out of memory and f2fstest trunc_cold outgrows the RAM-sized f2fs block cache.
+# in a 1G guest procmax runs out of memory and f2fstest trunc_cold outgrows the RAM-sized f2fs block cache.
 SMALL_RAM = {
-    "bigmap": "768M",
     "oomtest": "1G",
     "oomfloor": "1G",
     "oomkheap": "1G",

@@ -945,12 +945,16 @@ impl AddressSpace {
     /// opportunistic larger blocks, taken quietly, and the rest from single
     /// pages), so a fragmented machine with plenty of free memory still
     /// serves it. The table itself is a `PageVec` (one-page chunks), for the
-    /// same reason. All or nothing: on failure everything taken is returned.
+    /// same reason. All or nothing: on failure everything taken is returned,
+    /// and a fill that cannot finish is refused before it takes a frame (and
+    /// again every 256 allocations, when others took memory meanwhile): it
+    /// must not push other processes into the OOM killer on its way to ENOMEM.
     /// Contents are not zeroed. Publish with [`map_prefilled_pages`](Self::map_prefilled_pages)
     /// or release with [`free_prefill_pages`](Self::free_prefill_pages).
     fn alloc_prefill_pages(size: usize, go_on: &mut dyn FnMut() -> bool) -> Option<crate::pagevec::PageVec> {
         if size == 0 { return None; }
         let pages = size.div_ceil(PAGE_SIZE);
+        if !crate::buddy::user_fill_fits(pages) { return None; }
         let mut out = crate::pagevec::PageVec::new();
         if !out.try_prepare(0, pages) { return None; }
         // Highest order still worth trying; lowered when an attempt fails so a
@@ -960,7 +964,10 @@ impl AddressSpace {
         let mut calls = 0usize;
         while have < pages {
             calls += 1;
-            if calls % 256 == 0 && !go_on() { Self::free_prefill_pages(&out); return None; }
+            if calls % 256 == 0 && !(go_on() && crate::buddy::user_fill_fits(pages - have)) {
+                Self::free_prefill_pages(&out);
+                return None;
+            }
             let rem = pages - have;
             let mut order = ((usize::BITS - 1 - rem.leading_zeros()) as usize).min(cap);
             let mut got = None;

@@ -3794,6 +3794,12 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         let r = vfs_reply_val(&vfs::handle(&seek_msg, pid));
         if r < 0 { return r as isize; }
     }
+    // Put the descriptor back where it was: on every way out from here, mmap(2) leaves its position alone.
+    let restore_pos = || if saved_pos >= 0 {
+        let restore = make_vfs_msg(vfs::VFS_LSEEK,
+            &[fd as u64, saved_pos as u64, 0 /* SEEK_SET */]);
+        let _ = vfs_reply_val(&vfs::handle(&restore, pid));
+    };
 
     // Step 2: map the VMA eagerly.  We temporarily use WRITABLE | PRESENT so
     // the copy in step 4 lands in physical memory regardless of prot bits.
@@ -3804,7 +3810,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // installed with its final protection right away (no temporary WRITABLE
     // + mprotect fixup: on x86_64/TCG that second locked pass with its TLB
     // shootdown cost 0.5-1.7 s per map during session start).
-    if eager_too_big { return -22; }
+    if eager_too_big { restore_pos(); return -22; }
     tr.kind = 4;
     // Allocate and FILL the block before the VMA exists, then publish it.
     // The old order (map, drop the address-space lock, read the file into the
@@ -3824,8 +3830,8 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     });
     let mut fill = match got {
         Some(p) => p,
-        None if killed => return -4, // EINTR, never seen by user space
-        None    => return enomem_map_site("mmap/file-backed"),
+        None if killed => { restore_pos(); return -4; } // EINTR, never seen by user space
+        None    => { restore_pos(); return enomem_map_site("mmap/file-backed"); }
     };
     tr.map_ns = monotonic_ns().wrapping_sub(tm);
     let block_len = len.div_ceil(mm::buddy::PAGE_SIZE) * mm::buddy::PAGE_SIZE;
@@ -3875,12 +3881,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     tr.io_ns += monotonic_ns().wrapping_sub(tio);
     tr.bytes = filled;
 
-    // Restore the descriptor's original file position — mmap(2) leaves it alone.
-    if saved_pos >= 0 {
-        let restore = make_vfs_msg(vfs::VFS_LSEEK,
-            &[fd as u64, saved_pos as u64, 0 /* SEEK_SET */]);
-        let _ = vfs_reply_val(&vfs::handle(&restore, pid));
-    }
+    restore_pos();
 
     if n < 0 {
         fill.free();

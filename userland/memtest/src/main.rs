@@ -58,16 +58,17 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         // `memtest bigmap`: only the private tmpfs map tests; in a guest small enough to fragment completely
         // (runtests suite `bigmap`, 768M) the per-page copy must have been used.
         if *a == b'b' && *a.add(1) == b'i' && *a.add(2) == b'g' {
-            let before = prefill_paged();
             let mut f = 0;
+            let before = prefill_paged();
             if !test_private_tmpfs_fragmented() { f += 1; }
-            if !test_private_tmpfs_ops() { f += 1; }
-            if !test_prot_none_per_page() { f += 1; }
+            // 1 map of 64 MiB and 2 of 48 MiB; read before anything else adds to the count.
             let used = match (before, prefill_paged()) { (Some(a), Some(b)) => b - a, _ => 0 };
             say_kb(b"per-page copies: ", used);
             write(STDOUT_FILENO, b"\n".as_ptr(), 1);
-            // 1 map of 64 MiB and 2 of 48 MiB.
             if !report(b"private_tmpfs_per_page_path\0", used >= 3) { f += 1; }
+            if !test_private_tmpfs_ops() { f += 1; }
+            if !test_prot_none_per_page() { f += 1; } // checks its own 3 maps
+            if !test_private_map_refused_early() { f += 1; }
             return f;
         }
         // `memtest vmreuse`: only the VA-reuse and page-table-pruning checks.
@@ -4341,11 +4342,47 @@ unsafe fn test_mincore_hole_huge_munmap() -> bool {
 }
 
 /// `prefill_paged` of /proc/kmemstat: private file copies made of single frames (None: the kernel does not count them).
-unsafe fn prefill_paged() -> Option<usize> {
+unsafe fn prefill_paged() -> Option<usize> { kmemstat(b"prefill_paged ") }
+
+/// The number after `key` at the start of a line of /proc/kmemstat.
+unsafe fn kmemstat(key: &[u8]) -> Option<usize> {
     static mut BUF: [u8; 32768] = [0; 32768];
     let buf = &mut *core::ptr::addr_of_mut!(BUF);
     let n = slurp(b"/proc/kmemstat\0", buf);
-    buf[..n].split(|&b| b == b'\n').find_map(|l| l.strip_prefix(b"prefill_paged ").and_then(parse_num))
+    buf[..n].split(|&b| b == b'\n').find_map(|l| l.strip_prefix(key).and_then(parse_num))
+}
+
+/// A private map of a 240 MiB tmpfs file with about 120 MiB free: ENOMEM before a frame is taken. A fill that ran
+/// into the reserve first (`oom_user_refused` counts it) would let any other process's fault start the OOM killer.
+/// The descriptor keeps its position.
+unsafe fn test_private_map_refused_early() -> bool {
+    const MIB: usize = 1 << 20;
+    let name = b"private_map_refused_early\0";
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    let path = b"/tmp/.bigref\0";
+    let fd = open(path.as_ptr(), 0x40 | 0x2 | 0x200, 0o600);
+    if fd < 0 { say(b"  open failed\0"); return report(name, false); }
+    let len = 240 * MIB;
+    let mut ok = true;
+    if syscall2(SYS_FTRUNCATE_NR, fd as usize, len) != 0 { say(b"  ftruncate failed\0"); ok = false; }
+    let free = free_ram();
+    if free < 128 * MIB { say(b"  not enough free RAM\0"); close(fd); unlink(path.as_ptr()); return report(name, false); }
+    let x = (free - 120 * MIB) & !(PAGE - 1);
+    let hog = mmap(core::ptr::null_mut(), x, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if hog as isize == -1 { say(b"  hog map failed\0"); close(fd); unlink(path.as_ptr()); return report(name, false); }
+    let mut o = 0;
+    while o < x { core::ptr::write_volatile(hog.add(o), 1); o += PAGE; }
+    lseek(fd, 123, SEEK_SET);
+    let before = kmemstat(b"oom_user_refused ");
+    let p = mmap(core::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, fd, 0);
+    let after = kmemstat(b"oom_user_refused ");
+    if p as isize != -1 { say(b"  the map succeeded\0"); ok = false; munmap(p, len); }
+    if before.is_none() || before != after { say(b"  memory was taken down to the reserve first\0"); ok = false; }
+    if lseek(fd, 0, SEEK_CUR) != 123 { say(b"  fd position moved\0"); ok = false; }
+    munmap(hog as _, x);
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, ok)
 }
 
 /// `memtest mapbench`: median microseconds (101, 41 and 21 rounds) for mmap, touching every page (read, then one store each) and munmap of a
@@ -4409,7 +4446,7 @@ unsafe fn test_prot_none_per_page() -> bool {
     lseek(fd, (5 * PAGE) as _, 0);
     if write(fd, mark.as_ptr(), 8) != 8 { ok = false; }
     let free = free_ram();
-    if free < 256 * MIB { say(b"  skipped: not enough free RAM\0"); close(fd); unlink(path.as_ptr()); return report(name, ok); }
+    if free < 256 * MIB { say(b"  not enough free RAM\0"); close(fd); unlink(path.as_ptr()); return report(name, false); }
     let x = ((free - 40 * MIB).min(640 * MIB)) & !(2 * CHUNK - 1);
     let frag = mmap(core::ptr::null_mut(), x, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
     if frag as isize == -1 { say(b"  frag map failed\0"); close(fd); unlink(path.as_ptr()); return report(name, false); }
@@ -4452,8 +4489,8 @@ unsafe fn test_prot_none_per_page() -> bool {
     }
     // The per-page copy must have served these maps (3 maps of 48 MiB), or the test says nothing about that path.
     match (paged0, prefill_paged()) {
-        (Some(x0), Some(x1)) if x1 > x0 => {}
-        _ => { say(b"  prefill_paged missing or did not rise: the per-page path was not taken\0"); ok = false; }
+        (Some(x0), Some(x1)) if x1 >= x0 + 3 => {}
+        _ => { say(b"  prefill_paged missing or did not rise by 3: the per-page path was not taken by every map\0"); ok = false; }
     }
     munmap(frag as _, x);
     close(fd);
@@ -4487,9 +4524,9 @@ unsafe fn test_private_tmpfs_fragmented() -> bool {
     // Fragment: touch everything but 40 MiB of free RAM, give back every other 1 MiB chunk.
     let free = free_ram();
     if free < 256 * MIB {
-        say(b"  skipped: not enough free RAM\0");
+        say(b"  not enough free RAM\0");
         close(fd); unlink(path.as_ptr());
-        return report(name, ok);
+        return report(name, false);
     }
     let x = ((free - 40 * MIB).min(640 * MIB)) & !(2 * CHUNK - 1);
     let frag = mmap(core::ptr::null_mut(), x, PROT_READ | PROT_WRITE,
