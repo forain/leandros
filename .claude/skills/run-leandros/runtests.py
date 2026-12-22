@@ -1064,6 +1064,7 @@ SUITES = {
     # lane testflakes: the short boot self-tests many times over, for a verdict or a login prompt that gets lost now and then. Opt-in.
     "ktestrep": ["host:ksynctest.py", "host:pinmemtest.py", "host:kvalowtest.py", "host:blkbatchtest.py"] * 8,
     # lane testflakes2: conloss_atomic and the split lines, for damage that shows only now and then. Opt-in.
+    "futexrep": ["/bin/futextest"] * 10,
     "conlossrep": ["host:conlossnoisetest.py"] * 10,
     # lane irqleft: ktest=irqpanic + lockdep=strict (panic from IRQ context reaches the console, no lockdep finding). Opt-in.
     "irqpanic": ["host:irqpanictest.py"],
@@ -2376,6 +2377,12 @@ def main(argv, _claimed=False):
                         print("    --- last lines of host:" + c[len("host:"):] + " (full: logs/" + lname + ".log)\n"
                               + "\n".join("    | " + l for l in tail) if tail else
                               f"    --- host:{c[len('host:'):]} printed nothing (rc={rc})", flush=True)
+                elif not ok or fails:
+                    # a guest command: what each failed check said (the evidence directory does not outlive a farm task)
+                    lines = [l for l in r["output"].splitlines() if l.strip()]
+                    names = [f for f in fails if len(f) > 3]
+                    said = [l for l in lines if "FAIL" in l or any(f in l for f in names)][-12:] or lines[-8:]
+                    print("\n".join("    | " + l[:400] for l in said), flush=True)
                 res.write(f"=== {c}: RC={rc} [{r['status']}, {r['secs']}s]\n{r['output']}\n")
                 res.flush()
                 entry["results"].append({"cmd": c, "rc": r["rc"], "status": r["status"],
