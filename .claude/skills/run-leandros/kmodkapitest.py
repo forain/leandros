@@ -65,6 +65,13 @@ def main():
             if f"[KTEST] {KT} PASS" in log or f"[KTEST] {KT} FAIL" in log or "[WDOG]" in log:
                 break
             time.sleep(5)
+        else:
+            # No verdict: slow, hung, or a line that never came out? The name ends in .log and holds the run id,
+            # so that runtests keeps the file with the evidence.
+            state = f"/tmp/leandros-{env['LEANDROS_RUN_ID']}-state.log"
+            _, out = drv("state", state, timeout=120, env=env)
+            last = [l for l in log.splitlines() if "KTEST" in l][-4:]
+            print(f"no verdict within 240 s; guest state in {state}\n{out.strip()}\nlast [KTEST] lines: {last}")
         if EXPECT:
             check(f"{KT}: expected report /{EXPECT}/", re.search(EXPECT, log) is not None, log[-300:])
             check("no [WDOG] tick warning during the test", "[WDOG]" not in log)

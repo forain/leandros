@@ -16,6 +16,8 @@ Usage:
   driver.py status                    Check if QEMU is running
   driver.py ssh-target                Print `<host> <port>` of the guest sshd
   driver.py log                       Dump accumulated serial log
+  driver.py state <file>              Save the state of a guest that gives no answer: registers of every CPU
+                                      (QEMU monitor) and the kernel's task list (Ctrl-T on the serial line)
   driver.py session <step_s> <cmd>... Pump one command per step_s seconds over
                                        one held serial connection (see
                                        cmd_session's docstring for the timing
@@ -2675,6 +2677,42 @@ def cmd_session(cmds, step_timeout=6):
     sys.stdout.write(transcript.decode("utf-8", errors="replace"))
 
 
+def cmd_state(path):
+    """Write to `path` what a guest that stopped answering is doing, and print one line per CPU with its PC.
+    The registers are read twice, 2 s apart: a CPU whose PC stays the same hangs or idles, one that moves works."""
+    try:
+        mark = os.path.getsize(SERIAL_FULL_LOG)
+    except OSError:
+        mark = 0
+    regs = []
+    for i in range(2):
+        regs.append(_monitor_send("info registers -a", timeout=20))
+        time.sleep(2 if i == 0 else 0)
+    s = _connect_with_retry(SERIAL_SOCK)
+    if s is not None:
+        s.sendall(b"\x14")
+        end = time.time() + 8
+        while time.time() < end:       # keep reading: an unread socket stalls the guest's UART
+            if select.select([s], [], [], 0.2)[0] and not s.recv(65536):
+                break
+        s.close()
+    try:
+        with open(SERIAL_FULL_LOG, "rb") as f:
+            f.seek(mark)
+            tasks = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        tasks = "(no serial log)"
+    with open(path, "w") as f:
+        f.write(f"=== registers\n{regs[0]}\n=== registers 2 s later\n{regs[1]}\n=== serial output after Ctrl-T\n{tasks}\n")
+    pcs = [re.findall(r"\b(?:PC|RIP)\s*=\s*([0-9a-fA-F]+)", r) for r in regs]
+    for i, pc in enumerate(pcs[0]):
+        print(f"cpu{i} pc {pc} -> {pcs[1][i] if i < len(pcs[1]) else '?'}")
+    busy = [ln.strip() for ln in tasks.splitlines() if "[TASKS] pid=" in ln and (" Running" in ln or " Ready" in ln)]
+    print(f"{tasks.count('[TASKS] pid=')} tasks, running or ready: {len(busy)}")
+    for ln in busy[:6]:
+        print(ln[:200])
+
+
 def cmd_log():
     try:
         with open(SERIAL_LOG, "rb") as f:
@@ -2737,6 +2775,10 @@ if __name__ == "__main__":
         cmd_ssh_target()
     elif sub == "log":
         cmd_log()
+    elif sub == "state":
+        if len(args) < 2:
+            sys.exit("Usage: driver.py state <file>")
+        cmd_state(args[1])
     elif sub == "session":
         # driver.py session <step_timeout_s> <cmd1> [<cmd2> ...]
         if len(args) < 3:
