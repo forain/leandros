@@ -59,10 +59,27 @@ pub(crate) struct Rw {
     pub ifree: AtomicU64,
     pub fdblocks: AtomicU64,
     pub avail: AtomicU64,
+    /// The reserve behind every hold of the mutex: small allocations made under it do not fail (`kenv::noscope`).
+    pool: kenv::NoPool,
+    /// The largest number of pages one hold of the mutex took from the pool (the measure behind `HOLD_MIN_PAGES`).
+    max_hold: AtomicUsize,
+    /// Entries that found the pool too low and had to refill first.
+    refills: AtomicUsize,
 }
 
+/// The pool of a read-write mount: 32 blocks of 32 KiB (1 MiB, 256 pages).
+pub(crate) const POOL_BLOCKS: usize = 32;
+/// A hold of the mutex starts only with this many pages in the pool (half of it: the bound of one hold), ...
+const HOLD_MIN_PAGES: usize = POOL_BLOCKS * 8 / 2;
+/// ... of which this many in chunks of 8 KiB or more, so that a request of 8..=32 KiB never waits for a block.
+const HOLD_MIN_HI: usize = POOL_BLOCKS * 8 / 4;
+/// How long one entry waits for a good pool before it gives up with ENOMEM (nothing is dirty then). A refill that finds only single
+/// pages succeeds at once although memory is free, so the retries are paced: 1, 2, 4 .. 64 ms, with page cache given back in between.
+const ENTER_WAIT_NS: u64 = 2_000_000_000;
+const ENTER_PAUSE_MAX_MS: u64 = 64;
+
 impl Rw {
-    pub(crate) fn new(xl: XLog<KDev>) -> Rw {
+    pub(crate) fn new(xl: XLog<KDev>, pool: kenv::NoPool) -> Rw {
         let state = xl.state();
         let rw = Rw {
             tx: kenv::TxMutex::new(None),
@@ -71,6 +88,9 @@ impl Rw {
             ifree: AtomicU64::new(0),
             fdblocks: AtomicU64::new(0),
             avail: AtomicU64::new(0),
+            pool,
+            max_hold: AtomicUsize::new(0),
+            refills: AtomicUsize::new(0),
         };
         rw.publish(&xl);
         *rw.tx.lock() = Some(xl);
@@ -88,22 +108,82 @@ impl Rw {
         }
     }
 
+    /// The ONE place that takes the transaction mutex (rule R1 of the design; `tests/xfs/fence-test.sh` greps for others).
+    /// Order: refill the pool with no lock held, take the mutex, enter the scope (the pool must hold `HOLD_MIN_PAGES`), run `f`,
+    /// leave the scope, then the mutex. A pool that is too low sends the entry back to the refill with the mutex released.
+    /// `strict`: a refill that cannot make the pool good gives ENOMEM, and nothing is dirty yet. Not strict (the paths that make
+    /// memory clean: log force, unmount): they run with whatever the pool holds.
+    /// A task that is inside a scope already (a file system stacked on a file of this or another one) keeps its scope and the
+    /// pool of the OUTER mount: the inner mount's pool and its minimum level are not used or checked for that hold.
+    /// A task that may not sleep gets no scope: `strict` callers and the unmount get EAGAIN (nothing is dirty) when the task is past its own exit; every other caller
+    /// that may not sleep runs unguarded and the reason is logged once (open, close and fstat come without the mount registry's
+    /// spin guard: `fscore::serve::with_*` clone the Arc). Known: a tmpfs write whose source is a mapping of a file of this mount
+    /// faults under the tmpfs inode's `io` guard.
+    pub(crate) fn locked<R>(&self, strict: bool, f: impl FnOnce(&mut Option<XLog<KDev>>) -> R) -> core::result::Result<R, i32> {
+        self.locked_mode(strict, strict, f)
+    }
+
+    /// `locked`, with `refuse` set separately: a caller that may not sleep gets EAGAIN instead of an unguarded hold.
+    fn locked_mode<R>(&self, strict: bool, refuse: bool, f: impl FnOnce(&mut Option<XLog<KDev>>) -> R) -> core::result::Result<R, i32> {
+        if kenv::in_noscope() || !kenv::can_noscope() {
+            if !kenv::in_noscope() {
+                static LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, Ordering::Relaxed) {
+                    kenv::log("[XFS] transaction mutex taken by a task that may not sleep (");
+                    kenv::log(kenv::nosleep_reason());
+                    kenv::log("): no nofail scope for it\n");
+                }
+                // Only a task past its own exit is refused: a caller that holds a spin guard (no sleeping, no
+                // scope possible) must keep working, unguarded.
+                if refuse && kenv::has_nofail() && kenv::nosleep_is_exit() { return Err(EAGAIN); }
+            }
+            let mut g = self.tx.lock();
+            return Ok(f(&mut g));
+        }
+        let (mut waited, mut pause) = (0u64, 1u64);
+        loop {
+            let refilled = kenv::nopool_refill(&self.pool);
+            let mut g = self.tx.lock();
+            let (min, hi) = if strict { (HOLD_MIN_PAGES, HOLD_MIN_HI) } else { (0, 0) };
+            match kenv::noscope(&self.pool, min, hi) {
+                Some(sc) => {
+                    let r = f(&mut g);
+                    self.max_hold.fetch_max(kenv::noscope_taken(&sc), Ordering::Relaxed);
+                    drop(sc);
+                    return Ok(r);
+                }
+                None => {
+                    drop(g);
+                    self.refills.fetch_add(1, Ordering::Relaxed);
+                    if !refilled || waited >= ENTER_WAIT_NS { return Err(ENOMEM); }
+                    waited += kenv::nopool_coalesce(&self.pool, pause);
+                    pause = (pause * 2).min(ENTER_PAUSE_MAX_MS);
+                }
+            }
+        }
+    }
+
     /// Run `f` as the one transaction user. EIO after a shutdown (checked before the mutex is taken) and after umount.
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
+        self.with_mode(true, f)
+    }
+
+    fn with_mode<R>(&self, strict: bool, f: impl FnOnce(&mut XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
         if self.state.is_shutdown() { return Err(EIO); }
-        let mut g = self.tx.lock();
-        let Some(xl) = g.as_mut() else { return Err(EIO) };
-        if xl.is_shutdown() { return Err(EIO); }
-        let r = f(xl).map_err(|e| -xfs_log::ops_ns::errno(&e));
-        if xl.is_shutdown() {
-            kenv::log("[XFS] read-write mount SHUT DOWN (I/O error or damaged metadata): changes are refused until it is mounted again, the log stays dirty\n");
-        }
-        r
+        self.locked(strict, |g| {
+            let Some(xl) = g.as_mut() else { return Err(EIO) };
+            if xl.is_shutdown() { return Err(EIO); }
+            let r = f(xl).map_err(|e| -xfs_log::ops_ns::errno(&e));
+            if xl.is_shutdown() {
+                kenv::log("[XFS] read-write mount SHUT DOWN (I/O error or damaged metadata): changes are refused until it is mounted again, the log stays dirty\n");
+            }
+            r
+        })?
     }
 
     /// Force the log and flush the device: everything committed so far is durable when this returns Ok.
     pub(crate) fn force(&self) -> core::result::Result<(), i32> {
-        self.with(|xl| {
+        self.with_mode(false, |xl| {
             xl.log_force()?;
             xl.dev.flush()
         })
@@ -113,7 +193,11 @@ impl Rw {
 /// End of the mount (umount): the clean unmount record, or the log as it is after a shutdown. Drops the log writer, which
 /// lifts the fence. Idempotent.
 pub(crate) fn end(rw: &Rw) {
-    let taken = rw.tx.lock().take();
+    // Taken out under the scope, and the end runs inside it too: it writes the log and allocates like any transaction.
+    let _ = rw.locked_mode(false, true, |g| end_locked(rw, g.take()));
+}
+
+fn end_locked(rw: &Rw, taken: Option<XLog<KDev>>) {
     let Some(mut xl) = taken else { return };
     let ended = if xl.tx_count() == 0 && !xl.is_shutdown() { xfs_log::rwgate::Ended::Clean } else { xfs_log::rwgate::end_mount(&mut xl) };
     match ended {
@@ -121,4 +205,11 @@ pub(crate) fn end(rw: &Rw) {
         xfs_log::rwgate::Ended::Dirty => kenv::log("[XFS] read-write mount ended with the log DIRTY (shutdown or failed unmount): the next mount replays it\n"),
     }
     drop(xl);
+    kenv::log("[XFS] nofail pool: largest hold ");
+    kenv::log_dec(rw.max_hold.load(Ordering::Relaxed) as u64);
+    kenv::log(" pages of ");
+    kenv::log_dec((POOL_BLOCKS * 8) as u64);
+    kenv::log(", entries sent to a refill ");
+    kenv::log_dec(rw.refills.load(Ordering::Relaxed) as u64);
+    kenv::log("\n");
 }

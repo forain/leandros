@@ -489,6 +489,7 @@ ALONENEW = [
                 "host:blkzctest.py",
                 "host:droptest.py",
                 "host:ec2inittest.py",
+                "host:irqctxtest.py",
                 "host:irqpanictest.py",
                 "host:kexecacpitest.py",
                 "host:kexecfdttest.py",
@@ -952,6 +953,8 @@ SUITES = {
     "fatmod": ["host:fatmodtest.py"],
     # lane xfsw7a: read-write mount of a volume that passes the gate (setattr only), fence, umount record, xfs.rw=0 unchanged.
     "xfsrwmnt": ["host:xfsrwmnt.py"],
+    # lane xfsnofail: the rw mount's transaction mutex holds run in a nofail scope (pool of 1 MiB); chmod+fsync with order-0 blocks refused, no EIO
+    "xfsnofail": ["host:xfsnofailtest.py"],
     # lane colddrop: drop_caches makes f2fs and xfs reads cold (diskstats sectors), keeps fds/mmaps/inotify intact.
     "droptest": ["host:droptest.py"],
     "xfsrecov": ["host:xfsrecov.py"],
@@ -1013,6 +1016,8 @@ SUITES = {
     "oomkfrag": ["/bin/oomtest kfrag"],  # lane kpanic78k: fragmented memory + kernel heap pressure: socket table growth, big /proc reads, poll, exec, mmap answer data or ENOMEM, no panic  # NAMED ONLY (not in the default oomtest set): the worker still often dies of SIGSEGV when its map passes 340 MiB (87040 pages): the PageVec chunk table then needs more than one contiguous page = card oomaudit-l3-l7 (L6)
     "oomsig": ["/bin/oomtest sigorder"],  # signals while no two pages in a row can be allocated (kmem.failinj=1, set below); also in regress
     "oomkslow": ["/bin/oomtest kslow"],  # lane kallocpol: the allocator slow path fires (waits, kills the hog, succeeds) and stays out of atomic contexts (kmem.failinj=1, set below)
+    "oomknofail": ["/bin/oomtest knofail"],  # lane nofailmm: the nofail scope: pool used / empty / refill fails / atomic context, and the same probes with scopes off must fail (kmem.failinj=1, set below)
+    "openbench": ["/bin/oomtest openbench"],  # lane xfsnofail A/B microbench: open+close, fstat, stat from 1 process and from one per CPU; timing only (perfhost.sh)
     "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing, run under quiet.sh hold
     "kallocsmoke": ["/bin/forktest", "/bin/exectest", "/bin/pipebw", "/bin/epolltest", "/bin/mqtest"],  # lane kallocpol: fork/exec, pipe, epoll, mq without the whole regress
     "oomkfail": ["/bin/oomtest kfail"],   # kernel-heap fault injection over a syscall corpus (kmem.failinj=1, set below)
@@ -1118,6 +1123,7 @@ SUITES = {
     "tlback": ["host:tlbacktest.py"],  # lane tlbfix: ktest=tlback, the TLB-flush ack runs with IRQs masked (x86_64). Opt-in.
     "kstackrace": ["host:kstackracetest.py"],  # lane kstackrace: ktest=kstackrace, concurrent first map of a fresh kstack region. Opt-in.
     "ksync": ["host:ksynctest.py"],
+    "irqctx": ["host:irqctxtest.py"],  # ktest=irqctx: sleep-context checks, the OOM pick and nofail scopes. Also in regress.
     # lane testflakes: the short boot self-tests many times over, for a verdict or a login prompt that gets lost now and then. Opt-in.
     "ktestrep": ["host:ksynctest.py", "host:pinmemtest.py", "host:kvalowtest.py", "host:blkbatchtest.py"] * 8,
     # lane testflakes2: conloss_atomic and the split lines, for damage that shows only now and then. Opt-in.
@@ -1253,7 +1259,7 @@ SUITES = {
 
 # Host scripts that boot their own VM and take longer than one command:
 # their timeout (seconds, before scaling) when it exceeds --timeout.
-HOST_TIMEOUTS = {"f2fstailtest.py": 1800, "usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "f2fsownertest.py": 3600, "wdttest.py": 900,
+HOST_TIMEOUTS = {"f2fstailtest.py": 1800, "usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsnofailtest.py": 1800, "xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "f2fsownertest.py": 3600, "wdttest.py": 900,
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "f2fsumlazytest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
                  "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 HOST_TIMEOUTS["stoplocktest.py"] = 1500
@@ -2239,6 +2245,7 @@ def main(argv, _claimed=False):
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
         cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1")) if n in suites)) or None
+    if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "tasktabinj" in suites and cmdline is None:
         cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs
     if "pidnszap" in suites and cmdline is None:

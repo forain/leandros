@@ -38,16 +38,37 @@ fn is_victim(pid: Pid) -> bool {
 
 struct Pick { pid: Pid, score: i64, anon: usize, file: usize, shmem: usize, adj: i32, vm: usize }
 
+/// Process groups whose kill is held by a nofail scope that cannot end before memory comes: those with a task that waits in a
+/// scope with its pool empty, and the caller's own group when it is inside a scope. Killing one frees nothing now. A group whose
+/// scope is only passing by stays a candidate: its kill is held for the rest of one transaction (else a memory hog that writes
+/// to such a file system would escape and an innocent process would die for it).
+fn held_groups() -> ([Pid; 17], usize) {
+    let mut ids = [0usize; 16];
+    let mut n = mm::slab::nofail::waiting_ids(&mut ids);
+    let mut g = [0 as Pid; 17];
+    for i in 0..n { g[i] = crate::tgid_of(ids[i] as Pid); }
+    if mm::slab::nofail::in_scope() { g[n] = crate::current_tgid(); n += 1; }
+    (g, n)
+}
+
+/// Self test (kernel tests): inside a scope, the running task's group is a held group and `pick` does not choose it.
+pub fn scoped_group_is_skipped() -> (bool, bool) {
+    let me = crate::current_tgid();
+    let (g, n) = held_groups();
+    (g[..n].contains(&me), pick().map_or(true, |p| p.pid != me))
+}
+
 fn pick() -> Option<Pick> {
     let total = mm::buddy::total_pages() as i64;
     let mut best: Option<Pick> = None;
+    let (held, nheld) = held_groups();
     let mut from: Pid = 2; // pid 1 is never a candidate
     let mut buf = [0 as Pid; 512];
     loop {
         let n = crate::process_pids_from(from, &mut buf);
         if n == 0 { break; }
         for &pid in &buf[..n] {
-            if is_victim(pid) { continue; }
+            if is_victim(pid) || held[..nheld].contains(&pid) { continue; }
             let adj = {
                 let rq = crate::RUN_QUEUE.lock();
                 match rq.find_pid(pid) {
@@ -108,6 +129,8 @@ static PROG_NS: AtomicU64 = AtomicU64::new(0);
 const SETTLE_NS: u64 = 250_000_000;
 /// A victim that is itself the task waiting for memory cannot exit before it gets some: look for another one soon.
 const SELF_GRACE_NS: u64 = 500_000_000;
+/// The self-held case was logged (once per boot).
+static SELF_HELD_LOGGED: AtomicBool = AtomicBool::new(false);
 /// One task at a time judges victims; the others wait for its verdict instead of each killing one more.
 static PICKING: AtomicBool = AtomicBool::new(false);
 
@@ -118,6 +141,16 @@ fn victim_pending(me: Pid) -> bool {
     let now = unsafe { crate::arch_monotonic_ns() };
     let age = now.saturating_sub(PENDING_NS.load(Ordering::Relaxed));
     let gone = crate::proc_mem_of(p as Pid).is_none();
+    if !gone && p as Pid == me && age >= SELF_GRACE_NS && mm::slab::nofail::in_scope() {
+        // The victim is the task that waits for memory inside a nofail scope: its kill is held until the scope ends, which needs
+        // memory. Give the victim up (it stays condemned) and judge again: pick() skips groups stuck in a scope (`held_groups`), so
+        // another process is chosen, or nothing is left and the allocator panics ("nofail pool empty") instead of waiting forever.
+        if !SELF_HELD_LOGGED.swap(true, Ordering::Relaxed) {
+            put(b"oom: the victim is the task waiting for nofail memory inside a scope; its kill is held, judging another one\n");
+        }
+        let _ = PENDING.compare_exchange(p, 0, Ordering::Relaxed, Ordering::Relaxed);
+        return false;
+    }
     if !gone && age < if p as Pid == me { SELF_GRACE_NS } else { GRACE_NS } { return true; }
     if gone && age < 2 * GRACE_NS {
         // "No address space" is the start of the teardown, not its end: judging the next process here killed
@@ -137,9 +170,13 @@ fn victim_pending(me: Pid) -> bool {
     false
 }
 
-/// One step of the OOM policy: false only when nothing can be killed. `order`: the failed kernel allocation.
-fn step(order: Option<usize>) -> bool {
-    let back = || !mm::buddy::below_reserve(64);
+/// One step of the OOM policy: false only when nothing can be killed. `order`: the failed kernel allocation. `frag`: judge although
+/// frames are not short (they are too fragmented for that order). The limit of that wait starts again at every kill, whoever caused
+/// it: the memory just freed gets the same time to give a block before one more process dies.
+fn step(order: Option<usize>, frag: bool) -> bool {
+    let recent = || KILLS.load(Ordering::Relaxed) != 0
+        && unsafe { crate::arch_monotonic_ns() }.saturating_sub(PENDING_NS.load(Ordering::Relaxed)) < mm::slab::nofail::frag_limit_ns();
+    let back = || !mm::buddy::below_reserve(64) && (!frag || recent());
     let me = crate::current_tgid();
     if back() || victim_pending(me) { return true; }
     // The judge may park on a foreign address space: a group kill must not reap it with the flag set.
@@ -170,7 +207,7 @@ fn step(order: Option<usize>) -> bool {
 /// victim was just chosen), false when nothing at all can be killed.
 pub fn on_fault_oom() -> bool {
     if !mm::buddy::below_reserve(64) { return true; }
-    if !step(None) { return false; }
+    if !step(None, false) { return false; }
     crate::yield_now("oom: waiting for the victim");
     true
 }
@@ -183,4 +220,6 @@ pub fn on_fault_oom() -> bool {
 /// nothing may exit here: the victim gets SIGKILL (asynchronous), even when it is the current task. That
 /// one cannot die before its allocation ends, so the next candidate is judged after `SELF_GRACE_NS`; any
 /// other victim stuck behind a lock the caller holds costs `GRACE_NS`. The allocator bounds the whole wait.
-pub fn on_kalloc_oom(order: usize) -> bool { step(Some(order)) }
+///
+/// `frag`: memory is free, but no block of `order` came within the limit of a nofail wait: a victim is judged all the same.
+pub fn on_kalloc_oom(order: usize, frag: bool) -> bool { step(Some(order), frag) }

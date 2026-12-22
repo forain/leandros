@@ -46,6 +46,42 @@ mod imp {
     /// The per-mount transaction mutex: a sleeping lock.
     pub type TxMutex<T> = sched::ksync::KMutex<T>;
 
+    // ── nofail memory of a read-write mount (lane xfsnofail, design orch/designs/xfslog-mem.md) ──
+    /// The mount's reserve of pages for the allocations made while its transaction mutex is held.
+    pub type NoPool = mm::slab::nofail::Pool;
+    /// While alive, small allocations of the task come from the pool or wait; they do not fail.
+    pub type NoScope<'a> = mm::slab::nofail::Scope<'a>;
+    /// A pool of `blocks` blocks of 32 KiB, or `None` (no memory).
+    #[inline]
+    pub fn nopool_new(blocks: usize) -> Option<NoPool> { NoPool::new(blocks) }
+    /// Bring the pool back to its size (may sleep, reclaim and kill: no lock held). False: it could not be.
+    #[inline]
+    pub fn nopool_refill(p: &NoPool) -> bool { p.refill().is_ok() }
+    /// The refill left too few larger chunks (fragmented memory): reclaim and sleep about `ms` milliseconds, no lock held. Time taken in ns.
+    #[inline]
+    pub fn nopool_coalesce(p: &NoPool, ms: u64) -> u64 { p.coalesce(ms) }
+    /// Enter the scope if the pool holds `min` pages, `min_hi` of them in chunks of 8 KiB or more; `None` below that.
+    #[inline]
+    pub fn noscope<'a>(p: &'a NoPool, min: usize, min_hi: usize) -> Option<NoScope<'a>> { mm::slab::nofail::scope_hi(p, min, min_hi).ok() }
+    /// Pages the scope has taken from its pool so far.
+    #[inline]
+    pub fn noscope_taken(s: &NoScope<'_>) -> usize { s.taken_pages() }
+    /// Is the task inside a scope already (a file system stacked on a file of another one)?
+    #[inline]
+    pub fn in_noscope() -> bool { mm::slab::nofail::in_scope() }
+    /// This build has nofail scopes.
+    #[inline]
+    pub fn has_nofail() -> bool { true }
+    /// Why the task may not enter a scope (for the log): the scheduler's reason, else a task past its own exit or a reader/writer lock.
+    #[inline]
+    pub fn nosleep_reason() -> &'static str { sched::kalloc_wait_forbidden_reason().unwrap_or("may sleep") }
+    /// The task is past its own exit (a zombie closing files): the only no-scope case in which the mount refuses work.
+    #[inline]
+    pub fn nosleep_is_exit() -> bool { sched::kalloc_wait_forbidden_reason() == Some(sched::KALLOC_PAST_EXIT) }
+    /// May the task enter a scope (is it allowed to sleep)?
+    #[inline]
+    pub fn can_noscope() -> bool { mm::slab::nofail::can_scope() }
+
     /// Free physical memory in bytes (sizes the log-replay budget).
     #[inline]
     pub fn free_bytes() -> usize { mm::buddy::free_pages().saturating_mul(4096) }
@@ -95,6 +131,21 @@ mod imp {
     pub fn blk_flush(_dev: usize) -> bool { false }
     pub fn realtime() -> (i64, u32) { (0, 0) }
     pub type TxMutex<T> = spin::Mutex<T>;
+
+    // The module build has no write path: the pool types exist so that rw.rs compiles; no mount ever makes one.
+    pub struct NoPool;
+    pub struct NoScope<'a>(core::marker::PhantomData<&'a NoPool>);
+    pub fn nopool_new(_blocks: usize) -> Option<NoPool> { None }
+    pub fn nopool_refill(_p: &NoPool) -> bool { false }
+    pub fn nopool_coalesce(_p: &NoPool, ms: u64) -> u64 { ms.max(1) * 1_000_000 }
+    pub fn noscope<'a>(_p: &'a NoPool, _min: usize, _min_hi: usize) -> Option<NoScope<'a>> { None }
+    pub fn noscope_taken(_s: &NoScope<'_>) -> usize { 0 }
+    pub fn in_noscope() -> bool { false }
+    pub fn can_noscope() -> bool { false }
+    /// The loadable module has no nofail scopes at all: nothing is refused for lack of one.
+    pub fn has_nofail() -> bool { false }
+    pub fn nosleep_is_exit() -> bool { false }
+    pub fn nosleep_reason() -> &'static str { "no nofail scopes in the module build" }
 
     /// Free physical memory in bytes (sizes the log-replay budget).
     #[inline]
