@@ -29,6 +29,8 @@ pub enum DriverError { NotFound, Io, Unsupported, InvalidParameter, Busy, Errno(
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 fn init() -> i32 {
+    // Fixed BCM2712 addresses (hub, core, SMS, PM, mailbox): nothing is mapped or touched on another board.
+    if !kmod_kapi::plat::board_is(kmod_kapi::plat::board_soc::BCM2712) { return -19; }
     if STARTED.swap(true, Ordering::SeqCst) { return -16; }
     // A checkpoint left by an earlier boot stage is not ours.
     let _ = kmod_kapi::plat::serror_checkpoint();
