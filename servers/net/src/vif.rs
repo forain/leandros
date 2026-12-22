@@ -204,6 +204,8 @@ pub(crate) fn forget_ifctl(ns: u16, name: &[u8; 16]) {
 }
 
 fn reap(ns: u16) {
+    // Before the id can be taken again: the next namespace with it must not start with these rules.
+    crate::nfnl::forget(ns);
     let Some(st) = NETNS.lock().remove(&ns) else { return };
     // Veth ends in this namespace take their peers (any namespace) with them.
     let mut peers: Vec<(u16, Sid)> = Vec::new();

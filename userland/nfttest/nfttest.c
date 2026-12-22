@@ -5,9 +5,12 @@
  * handles. Also checks idempotent re-add, teardown by handle, and insert /
  * position ordering. Needs Alpine's nft (/usr/sbin/nft).
  */
+#define _GNU_SOURCE
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "nfttest-data.h"
 
@@ -219,6 +222,24 @@ int main(void)
     run("nft add table inet t && nft add chain inet t c", out, sizeof out);
     CHECK("unsupported expression refused (limit)", run("nft add rule inet t c limit rate 1/second accept 2>&1", out, sizeof out) != 0);
     run("nft flush ruleset 2>&1", out, sizeof out);
+
+    /* a new network namespace starts without rules, also when it gets the id of one that died with some. */
+    int leaked = 0, made = 0;
+    for (int i = 0; i < 6; i++) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (unshare(CLONE_NEWNET) != 0) _exit(3);
+            if (run("nft list ruleset 2>&1", got, sizeof got) != 0) _exit(3);
+            if (strstr(got, "table")) _exit(2);
+            _exit(run("nft add table inet leftover 2>&1", got, sizeof got) == 0 ? 0 : 3);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 0) made++;
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 2) leaked++;
+    }
+    CHECK("new netns: no rules of a dead one with the same id", made == 6 && leaked == 0);
+    if (made != 6) printf("made %d leaked %d\n", made, leaked);
 
     printf("nfttest: %d passed, %d failed\n", npass, nfail);
     return nfail ? 1 : 0;
