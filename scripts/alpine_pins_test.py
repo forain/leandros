@@ -10,6 +10,7 @@ import importlib.util
 import io
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -355,14 +356,115 @@ class Signatures(Base):
             lk.control_info(f)
 
 
-class MissingGenerated(Base):
-    def test_message_names_the_remedies(self):
+class Generated(Base):
+    """The generated tar is made on this machine when the cache does not have it, and used only with the locked hash. A script
+    plays podman: `run` copies $FAKE_TAR to the /out mount."""
+    TAR = b"generated files"
+    WANT = hashlib.sha256(TAR).hexdigest()
+
+    def setUp(self):
+        super().setUp()
+        self.old = lk.ADIR, lk.cmd_fetch, lk.fetch_pinned
+        self.adir = lk.ADIR = os.path.join(self.td.name, "ports-alpine")
+        os.mkdir(self.adir)
+        lk.cmd_fetch = lambda arch: None
+        self.fetched = []
+        lk.fetch_pinned = lambda arch, p, lock=None: self.fetched.append((p["name"], lock))
+        self.write("held", "")
+        self.write("x86_64.lock", "# release edge\npkg foo 1.0 main Q1x %s -\ngenerated %s\n" % ("0" * 64, self.WANT))
+        self.write("x86_64.genlock", "# release edge\n" + "".join(
+            "pkg %s 1.0 main Q1x %s -\n" % (n, "0" * 64) for n in ("busybox", "busybox-binsh", "musl", "python3")))
+        self.tool, self.log = os.path.join(self.td.name, "podman"), os.path.join(self.td.name, "podman.log")
+        with open(self.tool, "w") as f:
+            f.write('#!/bin/sh\necho "$*" >> "$FAKE_LOG"\ncase $1 in image) echo "$FAKE_ARCH"; exit 0;; run) ;; *) exit 0;; esac\n'
+                    'for a; do case $a in *:/out) o=${a%:/out};; esac; done\ncp "$o/tools.txt" "$FAKE_LOG.tools"; cp "$FAKE_TAR" "$o/generated.tar"\n')
+        os.chmod(self.tool, 0o755)
+        self.tar = os.path.join(self.td.name, "made.tar")
+        with open(self.tar, "wb") as f:
+            f.write(self.TAR)
+        self.env = unittest.mock.patch.dict(os.environ, {"LEANDROS_CONTAINER": "podman", "PATH": self.td.name + ":" + os.environ["PATH"], "FAKE_LOG": self.log, "FAKE_ARCH": "amd64",
+                                                         "FAKE_TAR": self.tar})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        lk.ADIR, lk.cmd_fetch, lk.fetch_pinned = self.old
+        super().tearDown()
+
+    def write(self, name, text):
+        with open(os.path.join(self.adir, name), "w") as f:
+            f.write(text)
+
+    def tars(self):
+        return sorted(f for f in os.listdir(lk.adir("x86_64")) if f.startswith("generated-"))
+
+    def runs(self):
+        with open(self.log) as f:
+            return [x for x in f.read().splitlines() if x.startswith("run ")]
+
+    def make(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return lk.generated_tar("x86_64")
+
+    def test_made_when_missing_and_only_then(self):
+        with open(self.make(), "rb") as f:
+            self.assertEqual(f.read(), self.TAR)
+        self.assertEqual(self.tars(), ["generated-%s.tar" % self.WANT])
+        self.make()
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_locked_tools_and_no_network(self):
+        self.make()
+        self.assertIn("--network none", self.runs()[0])
+        with open(self.log + ".tools") as f:
+            self.assertEqual(f.read().split(), ["busybox-1.0.apk", "busybox-binsh-1.0.apk", "musl-1.0.apk", "python3-1.0.apk"])
+        self.assertIn(("python3", "x86_64.genlock"), self.fetched)
+        self.assertNotIn("--no-cache", lk.CONTAINER_SH)
+        for line in lk.CONTAINER_SH.replace("\\\n", "").splitlines():
+            if line.startswith("apk add"):
+                self.assertIn("--repositories-file /dev/null", line)
+
+    def test_damaged_cached_tar_is_made_again(self):
+        with open(os.path.join(lk.adir("x86_64"), "generated-%s.tar" % self.WANT), "wb") as f:
+            f.write(b"half")
+        self.make()
+        self.assertEqual(len(self.runs()), 1)
+        self.assertEqual(lk.sha256_file(self.make()), self.WANT)
+
+    def test_other_hash_stops(self):
+        with open(self.tar, "wb") as f:
+            f.write(b"something else")
+        with self.assertRaises(SystemExit) as c:
+            self.make()
+        self.assertIn(self.WANT, str(c.exception))
+        self.assertIn(hashlib.sha256(b"something else").hexdigest(), str(c.exception))
+        self.assertEqual(self.tars(), [])
+
+    def test_no_container_tool(self):
+        os.environ["LEANDROS_CONTAINER"] = "none"
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as c:
+            self.make()
+        self.assertIn("Install podman", str(c.exception))
+        self.assertIn("nothing has to be copied", str(c.exception))
+
+    def test_alpinepkgs_makes_it_too(self):
         import alpinepkgs
-        with unittest.mock.patch.object(alpinepkgs.lk, "read_lock", lambda arch: ({}, [], "ab12")), \
-             unittest.mock.patch.object(alpinepkgs.lk, "CACHE", self.td.name), self.assertRaises(SystemExit) as c:
+        with unittest.mock.patch.object(alpinepkgs.lk, "generated_tar", side_effect=SystemExit("made here")) as g, \
+             unittest.mock.patch.object(alpinepkgs.lk, "read_lock", lambda arch: ({}, [], self.WANT)), self.assertRaises(SystemExit):
             alpinepkgs.generated_entries("x86_64")
-        for part in (os.path.join(self.td.name, "x86_64", "generated-ab12.tar"), "copy that file", "alpine-lock.py generated x86_64"):
-            self.assertIn(part, str(c.exception))
+        g.assert_called_once_with("x86_64")
+
+    def test_interrupt_removes_the_container(self):
+        real = subprocess.run
+
+        def run(cmd, *a, **k):
+            if cmd[1:2] == ["run"]:
+                raise KeyboardInterrupt
+            return real(cmd, *a, **k)
+        with unittest.mock.patch.object(lk.subprocess, "run", run), self.assertRaises(KeyboardInterrupt):
+            self.make()
+        with open(self.log) as f:
+            self.assertIn("rm -f apkpkgs-gen-x86_64-%d" % os.getpid(), f.read())
 
 
 class Versions(unittest.TestCase):
@@ -390,7 +492,7 @@ class Follow(Base):
         lk.pkginfo = lambda f: self.info.get(os.path.basename(f), {})
         lk.KEYDIR, lk.ALPINE_KEYDIR = trust(self.td.name)
         self.generated = []
-        lk.cmd_generated = lambda arch: self.generated.append(arch)
+        lk.cmd_generated = self.generate
         fw.LOCK = os.path.join(self.adir, "firmware.lock")
         self.write("firmware.lock", "# release edge\n")
         tl = unittest.mock.Mock()
@@ -403,8 +505,20 @@ class Follow(Base):
         self.write("held", "")
         self.write("devworld", "")
         self.write("scriptallow", "")
+        self.write("genworld", "")
         for a in self.ARCHS:
             self.write(a + ".devlock", "# release edge\n# build-time -dev packages for the cross sysroot; scripts/alpine-dev.py lock\n")
+            self.write(a + ".genlock", self.genlock())
+
+    @staticmethod
+    def genlock(*pkgs):
+        return "# release edge\n# tools of the container that makes the generated tar (genworld); scripts/alpine-lock.py genlock\n" + "".join(
+            "pkg %s %s main Q1%s-%s.apk %s -\n" % (n, v, n, v, hashlib.sha256(apkbytes(n, v)).hexdigest()) for n, v in pkgs)
+
+    def generate(self, arch):
+        self.generated.append(arch)
+        pkgs, held, _ = lk.read_lock(arch)
+        lk.write_lock(arch, pkgs, held, "b" * 64)
 
     def tearDown(self):
         (lk.ADIR, lk.REPOS, lk.LEANDROS_URL, lk.control_info, lk.pkginfo, lk.KEYDIR, lk.ALPINE_KEYDIR, lk.cmd_generated,
@@ -436,7 +550,7 @@ class Follow(Base):
             lines = ["# release edge", "# test"]
             for n, v, r in sorted(pkgs):
                 lines.append("pkg %s %s %s Q1%s-%s.apk %s -" % (n, v, r, n, v, hashlib.sha256(apkbytes(n, v)).hexdigest()))
-            self.write(a + ".lock", "\n".join(lines + ["held %s %s" % h for h in held]) + "\n")
+            self.write(a + ".lock", "\n".join(lines + ["held %s %s" % h for h in held] + ["generated " + "a" * 64]) + "\n")
 
     def follow(self, **kw):
         out = io.StringIO()
@@ -578,8 +692,6 @@ class Follow(Base):
 
     def old_generated(self):
         self.lock(self.LOCK)
-        for a in self.ARCHS:
-            self.write(a + ".lock", self.read(a + ".lock") + "generated " + "a" * 64 + "\n")
         return {f: self.read(f) for f in os.listdir(self.adir)}
 
     def test_failed_generated_step_restores_every_lock(self):
@@ -610,6 +722,14 @@ class Follow(Base):
             with unittest.mock.patch.object(pins, name, side_effect=err), self.assertRaises(err):
                 self.follow()
             self.assertEqual({f: self.read(f) for f in os.listdir(self.adir)}, before)
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            lk.cmd_generated = lambda arch: os.kill(os.getpid(), sig)
+            handler = signal.getsignal(sig)
+            with self.assertRaises(SystemExit) as c:
+                self.follow()
+            self.assertEqual(c.exception.code, 128 + sig)
+            self.assertEqual({f: self.read(f) for f in os.listdir(self.adir)}, before)
+            self.assertEqual(signal.getsignal(sig), handler)
         lk.control_info = lambda f: ("Q1" + os.path.basename(f), ["post-install"])
         with self.assertRaises(SystemExit) as c:
             self.follow()
@@ -626,6 +746,10 @@ class Follow(Base):
         self.assertIn("tool: locked 1.5, offered 1.0", str(c.exception))
         self.assertIn("OLDER", str(c.exception))
         self.assertEqual({f: self.read(f) for f in os.listdir(self.adir)}, before)
+        self.write("pins", "tool 1.2\n")            # the cap allows 1.2, not whatever is older
+        with self.assertRaises(SystemExit) as c:
+            self.follow()
+        self.assertIn("tool: locked 1.5, offered 1.0", str(c.exception))
         self.write("pins", "tool 1.0\n")            # a withdrawn build, capped on purpose
         self.follow()
         self.assertEqual(self.names()["tool"], "1.0")
@@ -637,6 +761,41 @@ class Follow(Base):
         with unittest.mock.patch.object(pins, "snapshot", side_effect=[old, new]), self.assertRaises(SystemExit) as c:
             self.follow()
         self.assertIn("musl-dev: locked 1.2, offered 1.1 (toolchain x86_64)", str(c.exception))
+
+    def test_missing_generated_hash_is_made(self):
+        """What a killed follow leaves: every pin is served, one lock names no generated tar. Also offline."""
+        self.lock(self.LOCK)
+        self.alpine(self.BASE)
+        for offline in (False, True):
+            self.generated.clear()
+            self.write("aarch64.lock", self.read("aarch64.lock").split("generated ")[0])
+            if offline:
+                Handler.files = {}
+            self.assertEqual(self.ensure()[0], 0)
+            self.assertEqual(self.generated, ["aarch64"])
+            self.assertEqual(lk.read_lock("aarch64")[2], "b" * 64)
+        self.write("aarch64.lock", self.read("aarch64.lock").split("generated ")[0])
+        self.alpine(self.BASE)
+        self.follow()
+        self.assertEqual(self.generated, ["aarch64", "aarch64"])
+
+    def test_generator_tools_follow_alpine(self):
+        """A new version of a tool moves the genlock and makes the tar again, though no package of the image changed."""
+        self.write("genworld", "gen\n")
+        self.lock(self.LOCK)
+        for a in self.ARCHS:
+            self.write(a + ".genlock", self.genlock(("gen", "1.0"), ("genlib", "1.0")))
+        self.alpine(self.BASE + [entry("gen", "1.1", "genlib"), entry("genlib", "1.0")])
+        rc, out, _ = self.ensure()
+        self.assertEqual(rc, 0)
+        self.assertEqual({n: p["ver"] for n, p in lk.read_genlock("x86_64").items()}, {"gen": "1.1", "genlib": "1.0"})
+        self.assertEqual(sorted(self.generated), ["aarch64", "x86_64"])
+        self.assertRegex(out, r"gen\s+1\.0\s+1\.1")
+        self.assertNotIn("gen", self.names())
+        self.alpine(self.BASE + [entry("gen", "1.0", "genlib"), entry("genlib", "1.0")])
+        with self.assertRaises(SystemExit) as c:
+            self.follow()
+        self.assertIn("gen: locked 1.1, offered 1.0", str(c.exception))
 
     def test_undo_names_only_the_changed_locks(self):
         self.lock(self.LOCK)

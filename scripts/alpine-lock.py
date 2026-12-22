@@ -5,6 +5,7 @@
   alpine-lock.py fetch   <arch>
   alpine-lock.py verify  <arch>
   alpine-lock.py generated <arch>   make the generated tar of the current lock again (container) and record its hash
+  alpine-lock.py genlock <arch>     pin the tools of that container (ports/alpine/genworld) in ports/alpine/<arch>.genlock
   alpine-lock.py match   <arch>     COSMIC set version-match rule over the lock (exit 1 when mixed)
   alpine-lock.py check   <arch>     exit 1 when latest-stable or any locked package is newer
   alpine-lock.py mirror  <arch>     copy the leandros index + locked leandros .apk files to
@@ -19,6 +20,9 @@ Alpine APKINDEX (main + community) and writes ports/alpine/<arch>.lock:
   held <dep> <requirer>
   generated <sha256 of the generated tar>
 
+The generated tar holds what the packages' install triggers write. It is made in a container without network from
+locked files only, so any machine gets the bytes the lock names; a build makes it when its cache does not have it.
+
 fetch (offline when the cache is warm) downloads cache misses (fetch_pinned: cache, then the package repository;
 scripts/alpine-pins.py check lists the pins Alpine no longer serves, follow moves every lock to what it serves), verifies the sha256 and the control checksum, and unpacks each .apk once into
 <cache>/<arch>/x/<sha256>/. The cache is ~/.cache/leandros/apk
@@ -27,16 +31,19 @@ scripts/alpine-pins.py check lists the pins Alpine no longer serves, follow move
 afterwards the lock's sha256 is the pin.
 """
 import contextlib
+import fcntl
 import hashlib
 import io
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import urllib.request
 import zlib
 
@@ -65,7 +72,6 @@ CACHE = os.environ.get("LEANDROS_APK_CACHE", os.path.expanduser(os.path.join(os.
 SCRIPT_NAMES = (".pre-install", ".post-install", ".pre-upgrade", ".post-upgrade",
                 ".pre-deinstall", ".post-deinstall", ".trigger")
 ARCHS = ("aarch64", "x86_64")
-DOCKER_PLATFORM = {"aarch64": "linux/arm64", "x86_64": "linux/amd64"}
 
 
 def die(msg):
@@ -493,11 +499,21 @@ def locks_kept(paths, always=False):
                 saved[p] = f.read()
         except FileNotFoundError:
             saved[p] = None
+    # Ctrl-C is an exception already; make a plain kill and a closed terminal one as well (a signal nohup ignores stays ignored)
+    def stop(sig, _frame):
+        raise SystemExit(128 + sig)
+    old = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(sig) != signal.SIG_IGN:
+                old[sig] = signal.signal(sig, stop)
     done = False
     try:
         yield saved
         done = True
     finally:
+        for sig in old:
+            signal.signal(sig, signal.SIG_IGN)     # nothing interrupts the restore
         if always or not done:
             for p, b in saved.items():
                 if b is None:
@@ -508,6 +524,8 @@ def locks_kept(paths, always=False):
                     same = f.read() == b
                 if not same:
                     write_atomic(p, b)
+        for sig, h in old.items():
+            signal.signal(sig, h)
 
 
 def write_lock(arch, pkgs, held, gen):
@@ -575,9 +593,9 @@ def fetch_listed(arch, p):
 
 def refuse_downgrades(rows):
     """rows: (name, old version, new version, where). A package below its locked version means a stale or rolled-back
-    mirror; only a cap in ports/alpine/pins (a withdrawn build) may go down."""
+    mirror; only a cap in ports/alpine/pins (a withdrawn build) may bring it down, and not below the cap."""
     caps = read_pins()
-    low = [r for r in rows if r[0] not in caps and vcmp(r[2], r[1]) < 0]
+    low = [r for r in rows if vcmp(r[2], r[1]) < 0 and not (r[0] in caps and vcmp(r[2], caps[r[0]]) >= 0)]
     if low:
         die("the package repository offers OLDER versions than the locks have, so its state is stale or rolled back:\n%s\n"
             "  Alpine: %s   leandros: %s\n"
@@ -628,11 +646,15 @@ def cmd_refresh(arch, cached, generated):
     bad = policy_violations(pkgs)
     if bad:
         die("maintainer scripts not allowed (ports/alpine/scriptallow): " + "; ".join(bad))
-    with locks_kept([lock_path(arch)]):
-        write_lock(arch, pkgs, [(d, r) for d, r in heldrec], None if generated else gen)
+    keep = gen if old_rel == _rel and pkgs == old and not generated else None
+    with locks_kept([lock_path(arch), genlock_path(arch)]):
+        write_lock(arch, pkgs, [(d, r) for d, r in heldrec], keep)
         print("%s: %d packages, %d held references" % (arch, len(pkgs), len(heldrec)))
         if generated:
+            write_genlock(arch, gen_tools(arch, idx))
             cmd_generated(arch)
+        elif not keep:
+            print("%s: the packages changed, so the lock names no generated tar now; run alpine-lock.py generated %s" % (arch, arch))
 
 
 COSMIC_META = "cosmic-leandros"
@@ -864,12 +886,13 @@ def apkdb_gzip(b):
     return gzip.compress(b, mtime=0)
 
 
+# Tools and packages are locked files; the container has no network. pipefail: a failed install must not make a tar.
 CONTAINER_SH = r"""
-set -eu
-apk add --no-cache python3 gtk+3.0 gtk-update-icon-cache adwaita-icon-theme rsvg-convert >/dev/null
-mkdir -p /R /G
-apk add --root /R --initdb --keys-dir /etc/apk/keys --repositories-file /etc/apk/repositories busybox busybox-binsh >/dev/null
+set -euo pipefail
 cd /pkgs
+apk add --allow-untrusted --repositories-file /dev/null $(cat /out/tools.txt) >/out/tools.log 2>&1 || { tail -n 20 /out/tools.log; exit 1; }
+mkdir -p /R /G
+apk add --root /R --initdb --allow-untrusted --keys-dir /etc/apk/keys --repositories-file /dev/null $(cat /out/scaffold.txt) >/dev/null
 apk add --root /R --allow-untrusted --keys-dir /etc/apk/keys --repositories-file /dev/null \
   $(cat /out/apklist.txt) /out/leandros-held-1-r0.apk 2>&1 | tail -n 5
 mkdir -p /out/db
@@ -880,35 +903,141 @@ python3 /s/alpine-lock.py _unowned /R /G
 python3 /s/alpine-lock.py _icons /icons.txt /G
 python3 /s/alpine-lock.py _tar /G /out/generated.tar
 """
+SCAFFOLD = ("musl", "busybox", "busybox-binsh")   # the scratch root's /bin/sh, for the packages' scripts
+
+
+def genlock_path(arch):
+    return os.path.join(ADIR, arch + ".genlock")
+
+
+def read_genlock(arch):
+    out = {}
+    try:
+        lines = open(genlock_path(arch)).read().splitlines()
+    except FileNotFoundError:
+        die("%s missing; run: alpine-lock.py genlock %s" % (genlock_path(arch), arch))
+    for line in lines:
+        t = line.split()
+        if t and t[0] == "pkg":
+            out[t[1]] = {"name": t[1], "ver": t[2], "repo": t[3], "C": t[4], "sha256": t[5], "scripts": []}
+    return out
+
+
+def gen_tools(arch, idx):
+    """Pins of ports/alpine/genworld and its dependencies, from Alpine's own packages only; an unchanged package keeps its pin."""
+    idx = {n: p for n, p in idx.items() if p["repo"] != "leandros"}
+    old = read_genlock(arch) if os.path.exists(genlock_path(arch)) else {}
+    chosen, _ = resolve(idx, read_list(os.path.join(ADIR, "genworld")), set())
+    refuse_downgrades([(n, old[n]["ver"], p["ver"], arch) for n, p in sorted(chosen.items()) if n in old])
+    out = {}
+    for n, p in sorted(chosen.items()):
+        if n in old and old[n]["ver"] == p["ver"] and old[n]["C"] == p["C"]:
+            out[n] = old[n]
+            continue
+        e = {"name": n, "ver": p["ver"], "repo": p["repo"], "C": p["C"], "sha256": "", "scripts": []}
+        e["sha256"] = sha256_file(fetch_listed(arch, e)[0])
+        out[n] = e
+    return out
+
+
+def write_genlock(arch, pkgs):
+    text = "# release %s\n# tools of the container that makes the generated tar (genworld); scripts/alpine-lock.py genlock\n" % REL
+    for n, p in sorted(pkgs.items()):
+        text += "pkg %s %s %s %s %s -\n" % (n, p["ver"], p["repo"], p["C"], p["sha256"])
+    write_atomic(genlock_path(arch), text.encode())
+
+
+def cmd_genlock(arch):
+    global REL
+    REL = lock_release(arch)
+    pkgs = gen_tools(arch, load_index(arch, True))
+    write_genlock(arch, pkgs)
+    print("%s: %d generator tool packages" % (arch, len(pkgs)))
+
+
+def container_tool(arch):
+    """(podman|docker, image tag of the release for arch), chosen as the container ports do (scripts/container-lib.sh)."""
+    sh = 'ROOT=$1; . "$1/scripts/container-lib.sh" >&2 && { leandros_pick_container >&2 || { echo "$CT_WHY"; exit 9; }; } && ' \
+         'i=$(leandros_alpine_image "$2") && printf "%s\\n%s\\n" "$CT" "$i"'
+    r = subprocess.run(["bash", "-c", sh, "bash", ROOT, arch], stdout=subprocess.PIPE, text=True)
+    if r.returncode == 9:
+        die("%s: the generated tar (what the packages' install triggers write) is not in the cache, and making it needs a container "
+            "tool: %s. Install podman (on macOS also `podman machine init` and `podman machine start`), or docker, and build again; "
+            "nothing has to be copied from another machine." % (arch, r.stdout.strip() or "none found"))
+    if r.returncode:
+        die("%s: no Alpine %s container image (see above)" % (arch, REL))
+    return r.stdout.split()
+
+
+def make_generated(arch, out):
+    """Make <out>/generated.tar from the locked packages and tools; -> its sha256."""
+    pkgs, tools = read_lock(arch)[0], read_genlock(arch)
+    missing = [n for n in SCAFFOLD if n not in tools]
+    if missing:
+        die("%s: %s not in %s; run alpine-lock.py genlock %s" % (arch, ", ".join(missing), genlock_path(arch), arch))
+    ct, image = container_tool(arch)
+    for name, ps in (("apklist.txt", pkgs.values()), ("tools.txt", tools.values()), ("scaffold.txt", [tools[n] for n in SCAFFOLD])):
+        with open(os.path.join(out, name), "w") as f:
+            f.write("\n".join(sorted(apk_name(p) for p in ps)) + "\n")
+    make_stub_apk(os.path.join(out, "leandros-held-1-r0.apk"), _held_provides(arch))
+    cmd_fetch(arch)
+    for p in tools.values():
+        fetch_pinned(arch, p, arch + ".genlock")
+    print("%s: making the generated tar (%s, no network)" % (arch, os.path.basename(ct)), flush=True)
+    name = "apkpkgs-gen-%s-%d" % (arch, os.getpid())
+    try:
+        r = subprocess.run(
+            [ct, "run", "--rm", "--name", name, "--network", "none", "--pids-limit", "512",
+             "-v", os.path.join(adir(arch), REL) + ":/pkgs:ro", "-v", out + ":/out", "-v", HERE + ":/s:ro",
+             "-v", os.path.join(ROOT, "ports", "firefox", "icons.txt") + ":/icons.txt:ro", image, "sh", "-c", CONTAINER_SH])
+    except BaseException:       # interrupted: the container would go on without its client
+        subprocess.run([ct, "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        raise
+    if r.returncode:
+        die("container run failed (%d)" % r.returncode)
+    return sha256_file(os.path.join(out, "generated.tar"))
+
+
+def store_generated(arch, out, sha):
+    dst = os.path.join(adir(arch), "generated-%s.tar" % sha)
+    tmp = "%s.tmp.%d" % (dst, os.getpid())
+    shutil.copy(os.path.join(out, "generated.tar"), tmp)
+    os.replace(tmp, dst)
+    return dst
+
+
+def generated_tar(arch):
+    """Path of the generated tar the lock names. Not in the cache: made here, and used only when it has the locked hash."""
+    want = read_lock(arch)[2]
+    if not want:
+        die("%s.lock names no generated tar; run alpine-lock.py generated %s and commit the lock" % (arch, arch))
+    dst = os.path.join(adir(arch), "generated-%s.tar" % want)
+
+    def good():
+        return os.path.exists(dst) and sha256_file(dst) == want
+    if good():
+        return dst
+    with open(os.path.join(adir(arch), ".generated.lock"), "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)       # parallel builds: one makes it, the others use it
+        if good():
+            return dst
+        with tempfile.TemporaryDirectory(prefix="alpgen-") as out:
+            sha = make_generated(arch, out)
+            if sha != want:
+                die("%s: the generated tar made here has sha256 %s, the lock wants %s; it is not used. The lock, its .genlock or the "
+                    "scripts that make it do not belong together: run alpine-lock.py generated %s and commit the lock." % (arch, sha, want, arch))
+            return store_generated(arch, out, sha)
 
 
 def cmd_generated(arch):
-    ct = shutil.which("docker") or shutil.which("podman")
-    if not ct:
-        die("no container tool (docker or podman) available for --generated")
-    pkgs, held, _ = read_lock(arch)
-    out = tempfile.mkdtemp(prefix="alpgen-")
-    try:
-        open(os.path.join(out, "apklist.txt"), "w").write(
-            "\n".join(apk_name(p) for _, p in sorted(pkgs.items())) + "\n")
-        make_stub_apk(os.path.join(out, "leandros-held-1-r0.apk"), _held_provides(arch))
-        cmd_fetch(arch)
-        r = subprocess.run(
-            [ct, "run", "--rm", "--name", "apkpkgs-gen-" + arch, "--pids-limit", "512", "--platform", DOCKER_PLATFORM[arch],
-             "-v", os.path.join(adir(arch), REL) + ":/pkgs:ro", "-v", out + ":/out", "-v", HERE + ":/s:ro",
-             "-v", os.path.join(ROOT, "ports", "firefox", "icons.txt") + ":/icons.txt:ro",
-             ("docker.io/library/" if ct.endswith("podman") else "") + "alpine:" + REL.lstrip("v"), "sh", "-c", CONTAINER_SH])
-        if r.returncode:
-            die("container run failed (%d)" % r.returncode)
-        tpath = os.path.join(out, "generated.tar")
-        sha = sha256_file(tpath)
-        shutil.copy(tpath, os.path.join(adir(arch), "generated-%s.tar" % sha))
+    with tempfile.TemporaryDirectory(prefix="alpgen-") as out:
+        sha = make_generated(arch, out)
+        f = store_generated(arch, out, sha)
+        pkgs, held, _ = read_lock(arch)
         write_lock(arch, pkgs, held, sha)
-        print("%s: generated-%s.tar (%d bytes)" % (arch, sha[:12], os.path.getsize(tpath)))
+        print("%s: generated-%s.tar (%d bytes)" % (arch, sha[:12], os.path.getsize(f)))
         import alpinepkgs
         alpinepkgs.crosscheck(arch, os.path.join(out, "db"))
-    finally:
-        shutil.rmtree(out, ignore_errors=True)
 
 
 # ---- container-side helpers (run inside alpine:<release> with python3) -------------------------
@@ -1069,12 +1198,13 @@ def main(argv):
     if c == "_tar":
         return _tar(argv[2], argv[3])
     if len(argv) < 3 or argv[2] not in ARCHS:
-        die("usage: alpine-lock.py refresh|fetch|verify|generated|match|check|mirror <aarch64|x86_64> [--cached] [--generated]")
+        die("usage: alpine-lock.py refresh|fetch|verify|generated|genlock|match|check|mirror <aarch64|x86_64> [--cached] [--generated]")
     arch, flags = argv[2], argv[3:]
     if c == "refresh":
         cmd_refresh(arch, "--cached" in flags, "--generated" in flags)
     elif c == "fetch":
         cmd_fetch(arch)
+        generated_tar(arch)
     elif c == "check":
         cmd_check(arch)
     elif c == "match":
@@ -1083,6 +1213,8 @@ def main(argv):
         cmd_mirror(arch)
     elif c == "generated":
         cmd_generated(arch)
+    elif c == "genlock":
+        cmd_genlock(arch)
     elif c == "verify":
         cmd_fetch(arch, verify_only=True)
     else:

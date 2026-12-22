@@ -90,7 +90,7 @@ release, no release is hard-coded). [alpinepkgs.py](../../scripts/alpinepkgs.py)
 install them host-side with no container: every file lands in the image, and
 `/lib/apk/db/{installed,triggers,scripts.tar.gz}` get one real record per package (checked against apk's
 own records by `alpinepkgs.py crosscheck`). Maintainer scripts are recorded, not run: trigger outputs
-(gschemas, mime db, icon caches, fonts.dir) come from the lock's *generated tar*, owned by leandros-base.
+(gschemas, mime db, icon caches, fonts.dir) come from the lock's *generated tar*, owned by leandros-base. Every machine makes it itself when its cache does not have it (`alpine-lock.py fetch`, which `build-all.sh` runs, needs podman or docker for that): a container without network installs the locked packages with the tools pinned in `ports/alpine/<arch>.genlock` (named in `genworld`, moved by `alpine-pins.py follow`), so the bytes are the same everywhere, and a tar with another hash than the lock's stops the build.
 `/etc/apk/world` is `leandros-base`, `musl=<ver>` and the lock's world names.
 
 `leandros-base` owns the rest: the LeandrOS binaries and data, `/bin/firefox` (the launcher; a

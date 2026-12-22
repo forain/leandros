@@ -84,15 +84,7 @@ def generated_entries(arch):
     fonts.dir, the Firefox icon subset), owned by leandros-base. Busybox applet symlinks
     that the scaffolding's busybox post-install left behind are skipped."""
     _, _, gen = lk.read_lock(arch)
-    if not gen:
-        sys.exit("alpinepkgs: %s.lock has no generated tar; run alpine-lock.py refresh %s --generated" % (arch, arch))
-    f = os.path.join(lk.adir(arch), "generated-%s.tar" % gen)
-    if not os.path.exists(f):
-        sys.exit("alpinepkgs: %s is missing. It holds what the packages' install triggers generate (schemas, MIME and icon "
-                 "caches), is made in a container and is in no package repository. Either copy that file from the apk cache of a "
-                 "machine that has it to the same path here, or, with docker or podman on this machine, run "
-                 "`scripts/alpine-lock.py generated %s`, which makes it from the current lock (and may record a new hash "
-                 "in ports/alpine/%s.lock: commit it)." % (f, arch, arch))
+    f = lk.generated_tar(arch)       # made here when the cache does not have it
     d = os.path.join(lk.adir(arch), "x", "gen-" + gen)
     if not os.path.exists(os.path.join(d, ".done")):
         shutil.rmtree(d, ignore_errors=True)

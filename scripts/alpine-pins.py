@@ -57,6 +57,8 @@ def all_pins():
             t = line.split()
             if t and t[0] == "pkg":
                 add(arch + ".devlock", arch, dict(zip(("name", "ver", "repo", "C", "sha256"), t[1:6])))
+        for p in lk.read_genlock(arch).values():
+            add(arch + ".genlock", arch, p)
         for p in tl.read()[1].get(arch, {}).values():
             add("toolchain.lock", arch, p)
         for (a, _), p in fw.read_lock()[1].items():
@@ -271,8 +273,9 @@ def new_lock(arch, chosen, old):
 
 
 def follow_lock(arch, notes):
-    """Rewrite <arch>.lock when it changed (and regenerate its generated tar); -> True when it did."""
-    old, oldheld, _ = lk.read_lock(arch)
+    """Rewrite <arch>.lock and <arch>.genlock when they changed, and make the generated tar again when either did or the
+    lock names none; -> True when it did."""
+    old, oldheld, gen = lk.read_lock(arch)
     idx = lk.load_index(arch, True)
     chosen, heldrec = resolve_keep(arch, idx, lk.world_for(arch), set(lk.read_list(os.path.join(lk.ADIR, "held"))),
                                    old, read_holdback(), notes)
@@ -280,11 +283,13 @@ def follow_lock(arch, notes):
     lk.refuse_downgrades([(n, old[n]["ver"], p["ver"], arch) for n, p in sorted(chosen.items()) if n in old])
     pkgs = new_lock(arch, chosen, old)
     heldrec = sorted(set(heldrec))
-    if pkgs == old and heldrec == sorted(set(oldheld)):
+    tools = lk.gen_tools(arch, idx)
+    if gen and pkgs == old and heldrec == sorted(set(oldheld)) and tools == lk.read_genlock(arch):
         return False
     bad = lk.policy_violations(pkgs)
     if bad:
         lk.die("maintainer scripts not allowed (ports/alpine/scriptallow): " + "; ".join(bad))
+    lk.write_genlock(arch, tools)
     lk.write_lock(arch, pkgs, heldrec, None)   # the old generated tar does not belong to these packages
     lk.cmd_generated(arch)
     return True
@@ -336,7 +341,7 @@ def snapshot():
 
 
 def lock_files():
-    return [os.path.join(lk.ADIR, f) for f in sorted(os.listdir(lk.ADIR)) if f.endswith((".lock", ".devlock"))]
+    return [os.path.join(lk.ADIR, f) for f in sorted(os.listdir(lk.ADIR)) if f.endswith((".lock", ".devlock", ".genlock"))]
 
 
 def table(before, after):
@@ -409,8 +414,11 @@ def cmd_ensure():
         r = cmd_status()
         if r == 3:
             print("alpine-pins: WARNING: offline or Alpine does not answer; building the committed locks with the cache", file=sys.stderr)
-            return 0
-        if r == 0:
+        if r in (0, 3):
+            for arch in lk.ARCHS:
+                if not lk.read_lock(arch)[2]:
+                    print("alpine-pins: %s.lock names no generated tar (an interrupted follow or refresh): making it" % arch)
+                    lk.cmd_generated(arch)
             return 0
         print("alpine-pins: following Alpine: every lock moves to the versions it serves now; the packages below are UPGRADED "
               "in this build")
