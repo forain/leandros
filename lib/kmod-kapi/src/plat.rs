@@ -3,7 +3,7 @@
 
 use kmod_abi::plat::{sys_plat, KDmaQuiesceFn, KPlatProbeFn};
 
-pub use kmod_abi::plat::{pi5_pins, board_mac, dma_dir, quiesce_stage};
+pub use kmod_abi::plat::{board_soc, pi5_pins, board_mac, dma_dir, quiesce_stage};
 pub use kmod_abi::KPlatDev;
 
 /// Register a driver for the NUL-free `compats`; every already-announced unclaimed device is offered to `probe` now.
@@ -26,6 +26,9 @@ pub fn mac(which: u32) -> Option<[u8; 6]> {
 }
 /// BCM2712 stepping: 0 C0, 1 D0, 2 unknown. None on other boards.
 pub fn soc_stepping() -> Option<u32> { match unsafe { sys_plat::kapi_soc_stepping() } { v if v >= 0 => Some(v as u32), _ => None } }
+/// Is this kernel's board built around `soc` (`board_soc::*`)? A driver with fixed register addresses must ask before it
+/// touches one: on any other machine they are RAM or nothing.
+pub fn board_is(soc: u32) -> bool { unsafe { sys_plat::kapi_board_soc() == soc } }
 /// Pending SError syndrome since the last checkpoint.
 pub fn serror_checkpoint() -> Option<u64> { match unsafe { sys_plat::kapi_serror_checkpoint() } { 0 => None, s => Some(s) } }
 /// Contiguous alias of `pages` (page addresses). cache: 0 UC, 1 WC, 2 WB.

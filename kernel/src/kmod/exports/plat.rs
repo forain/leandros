@@ -80,6 +80,10 @@ pub extern "C" fn kapi_soc_stepping() -> i32 {
     -19
 }
 
+/// The SoC of this kernel's board, `kmod_abi::plat::board_soc::*`.
+#[no_mangle]
+pub extern "C" fn kapi_board_soc() -> u32 { drivers::kenv::BOARD_SOC }
+
 /// Consume a pending SError and return its syndrome; 0 when clean (and always off aarch64).
 #[no_mangle]
 pub extern "C" fn kapi_serror_checkpoint() -> u64 {
