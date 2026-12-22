@@ -10,6 +10,7 @@
 # Output: target/kmod/<arch>/{initrd,rootfs}/lib/modules/<build-id>/{<name>.kmod,modules.alias}
 # A no-op (before any cargo work) when there is nothing to build.
 set -euo pipefail
+export CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true   # sources by content, not by time (see scripts/build-all.sh)
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 arch="$1"
 HERE="$ROOT/scripts/kmod"
@@ -173,6 +174,8 @@ for v in "${variants[@]}"; do
     fi
     rm -f "$OUT/softdep-$v"
 done
+# Every source the compiler read has to be in the digest that names the modules' directory (digest.sh).
+"$HERE/digest.sh" "$arch" --covers "$ROOT/target/kmod-build/$arch-unknown-kernel/release/libkmod_*.d" || failed="$failed (undeclared module inputs)"
 echo "kmod-build: staged $OUT"
 if [[ -n "$failed" ]]; then echo "kmod-build: FAILED ($arch):$failed" >&2; exit 1; fi
 echo "kmod-build: OK ($arch):" $names

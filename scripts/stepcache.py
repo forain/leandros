@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
 """Content hashes of build inputs (scripts/build-all.sh).
 
-  stepcache.py digest [--in PATH]... [--crate DIR]... [--env NAME]...
+  stepcache.py digest [--covers GLOB]... [--in PATH]... [--crate DIR]... [--env NAME]...
                               print one hash over the content of these inputs
       --in PATH      file or directory. In a directory every file counts, except build output (target, out, .work,
                      .git, __pycache__). An absent path is an input too: its appearing counts.
-      --crate DIR    like --in for a cargo package or workspace, plus every `path = "..."` dependency, recursively
+      --crate DIR    like --in for a cargo package or workspace, plus every `path = "..."` dependency and every file its
+                     sources name with #[path], include!, include_str! or include_bytes!, recursively
       --env NAME     environment variable
+      --covers GLOB  cargo dep-info files (<artifact>.d) of what was built from these inputs: fail (exit 1) and name the
+                     files of this tree that the compiler read and the options above do not cover
 
 A file is not read again while its size, inode, modification and change time are those of the time it was hashed
 (target/steps/files.json).
 """
 import concurrent.futures
+import functools
+import glob
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 
@@ -123,7 +129,7 @@ def crate_dirs(top):
     """`top` and the directories of every path dependency of the packages in it, recursively."""
     import tomllib
     seen, todo = [], [absolute(top)]
-    while todo:
+    while todo or (todo := named_sources(seen)):   # then the sources of other packages compiled as part of these
         d = todo.pop()
         if any(d == s or d.startswith(s + "/") for s in seen):
             continue
@@ -155,10 +161,54 @@ def crate_dirs(top):
     return seen + sorted(set(above))
 
 
+NAMED = re.compile(r'\bpath\s*=\s*"([^"]+\.rs)"|\binclude(?:_str|_bytes)?!\s*\(\s*"([^"]+)"\s*,?\s*\)')
+
+
+@functools.cache
+def names_in(source):
+    """[(is it a module, path)] of the files one Rust source names."""
+    try:
+        with open(source, encoding="utf-8", errors="replace") as f:
+            found = NAMED.finditer(f.read())
+    except OSError:
+        return []
+    return [(bool(m.group(1)), os.path.normpath(os.path.join(os.path.dirname(source), m.group(1) or m.group(2)))) for m in found]
+
+
+def named_sources(tops):
+    """What the Rust files below `tops` name outside them. A module file stands for its submodules too: mod.rs for its
+    directory, x.rs for x/."""
+    out = set()
+    for f in {f for t in tops for f in walk(t) if f.endswith(".rs")}:
+        for module, p in names_in(f):
+            if any(p == t or p.startswith(t + "/") for t in tops):
+                continue
+            if module and os.path.basename(p) == "mod.rs":
+                out.add(os.path.dirname(p))
+            else:
+                out.add(p)
+                if module and os.path.isdir(p[:-3]):
+                    out.add(p[:-3])
+    return sorted(out)
+
+
+def depinfo_files(patterns):
+    """Files named by cargo's <artifact>.d ("target: dep dep ...", spaces escaped)."""
+    out = set()
+    for pat in patterns:
+        for d in glob.glob(absolute(pat)):
+            with open(d) as f:
+                for line in f:
+                    _, sep, deps = line.partition(": ")
+                    if sep:
+                        out.update(x.replace("\\ ", " ") for x in re.findall(r"(?:\\ |\S)+", deps))
+    return {absolute(p) for p in out}
+
+
 def main(argv):
     if argv[:1] != ["digest"]:
         sys.exit(__doc__)
-    opts = {"in": [], "crate": [], "env": []}
+    opts = {"in": [], "crate": [], "env": [], "covers": []}
     it = iter(argv[1:])
     for a in it:
         if a[:2] != "--" or a[2:] not in opts:
@@ -166,7 +216,16 @@ def main(argv):
         opts[a[2:]].append(next(it))
     files = Files()
     tops = [absolute(p) for p in opts["in"]] + [d for c in opts["crate"] for d in crate_dirs(c)]
-    found = files.hash_all(sorted({f for t in tops for f in walk(t)}))
+    paths = {f for t in tops for f in walk(t)}
+    if opts["covers"]:
+        read = depinfo_files(opts["covers"])
+        missing = sorted(p for p in read if p.startswith(ROOT + "/") and not p.startswith(ROOT + "/target/") and p not in paths and os.path.exists(p))
+        for p in missing:
+            print("stepcache: the compiler read %s, which is no declared input" % os.path.relpath(p, ROOT), file=sys.stderr)
+        if not read:
+            sys.exit("stepcache: no dep-info in %s" % " ".join(opts["covers"]))
+        return 1 if missing else 0
+    found = files.hash_all(sorted(paths))
     files.save()
     env = {k: os.environ.get(k, "") for k in opts["env"]}
     text = json.dumps([{os.path.relpath(p, ROOT): h for p, h in found.items()}, env], sort_keys=True)

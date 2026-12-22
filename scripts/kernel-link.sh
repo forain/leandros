@@ -16,4 +16,6 @@ for a in "$@"; do
     args+=("$a"); prev="$a"
 done
 [ -n "$out" ] && [ "$scripts" -eq 1 ] || { echo "kernel-link.sh: want one -o and one -T<script>, got '$out' and $scripts" >&2; exit 1; }
+rm -f "$out.direct.sum"
 "$lld" "${args[@]}"
+printf '%s\n' "${LEANDROS_KERNEL_LD_SUM:-}" > "$out.direct.sum"   # which scripts this file was linked with

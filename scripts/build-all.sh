@@ -286,47 +286,34 @@ KTAG_TIME="$(date -u +%Y%m%dT%H%MZ)"
 
 # Cargo compares the content of the sources, not their times: a file put back with an old time (mv x.bak x, cp -p) would
 # otherwise leave the old binary, and a checkout that only renews times would compile everything again. Every cargo call
-# of the build takes this from the environment. Files that a build script tracks are still compared by time: the kernel's
+# of the build takes this from the environment (scripts that are also run alone set it too). Files that a build script tracks are still compared by time: the kernel's
 # linker scripts and libnvrm.a therefore go in as checksums (kernel_cargo).
 export CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true
 
-# nvrm_libs <arch>: where libnvrm.a (OpenRM) may be, as drivers/nvidia/build.rs and scripts/kmod/kmod-build.sh look for it
-nvrm_libs() {
-    [[ -z "${NVRM_LIB_DIR:-}" ]] || echo "$NVRM_LIB_DIR/libnvrm.a"
-    echo "${OPENRM_CACHE:-$HOME/.cache/leandros/openrm}/build-$1/libnvrm.a"
-}
-
-# module_digest <arch>: one hash over everything the loadable modules are made from
-module_digest() {
-    local a=() f
-    while IFS= read -r f; do a+=(--in "$f"); done < <(nvrm_libs "$1")   # linked into nvidia.kmod (modules/nvidia/link-extra)
-    [[ -z "${LEANDROS_BOOT_FILE:-}" ]] || a+=(--in "$LEANDROS_BOOT_FILE")
-    python3 "$ROOT_DIR/scripts/stepcache.py" digest --crate modules --in scripts/kmod --in rust-toolchain.toml \
-        --in "targets/$1-unknown-kernel.json" --in "target/kconfig-$1/kmod-list" "${a[@]}" \
-        --env KMOD_EXTRA --env KMOD_TEST --env KMOD_BOARD --env KMOD_AUTOLOAD --env KMOD_OPENRM
-}
+# kernel_ld_sum <linker script> [second linker script]: checksum over what the kernel's links read beside the objects
+kernel_ld_sum() { cat "$@" "$ROOT_DIR/scripts/kernel-link.sh" | cksum; }
 
 # kernel_cargo <target dir> <features argument> <linker script> [second linker script]: one kernel compile and link in
 # <target dir>. A second script gives a second kernel from the same objects (scripts/kernel-link.sh). Cargo decides what
 # is stale: sources, features, flags, the target spec and the compiler it knows; kernel/build.rs adds the linker
 # scripts and the wrapper by a checksum over their content, drivers/nvidia/build.rs libnvrm.a in the same way. Uses $arch, $target_spec.
 kernel_cargo() {
-    local sum nvrm="" f
-    if [[ "$2" == *nvidia* ]]; then
-        while IFS= read -r f; do [[ ! -f "$f" ]] || nvrm="$nvrm $(cksum < "$f")"; done < <(nvrm_libs "$arch")
-    fi
-    sum="$(cat "$3" ${4:+"$4"} "$ROOT_DIR/scripts/kernel-link.sh" | cksum)"
+    local sum nvrm=""
+    [[ "$2" != *nvidia* ]] || nvrm="$("$ROOT_DIR/ports/openrm/libnvrm-paths.sh" "$arch" --sum)"
+    sum="$(kernel_ld_sum "$3" ${4:+"$4"})"
     LEANDROS_KERNEL_LD="$3" LEANDROS_KERNEL_LD2="${4:-}" LEANDROS_KERNEL_LD_SUM="$sum" \
     LEANDROS_NVRM_SUM="$nvrm" \
     RUSTFLAGS="-C linker=$ROOT_DIR/scripts/kernel-link.sh -C link-arg=-T$3 -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
     cargo build -p kernel $2 --target "$target_spec" --target-dir "$1" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
 }
 
-# second_kernel <release dir>: the kernel linked with the second script, beside the one cargo put at <release dir>/kernel
+# second_kernel <release dir> <checksum>: the kernel linked with the second script, beside the one cargo put at
+# <release dir>/kernel. A tree has several (feature sets, a copy of a tree from another path): the right one belongs to
+# this very kernel and was linked with scripts of this checksum (kernel-link.sh writes it to <output>.direct.sum).
 second_kernel() {
     local f
     for f in "$1"/deps/kernel-*.direct; do
-        [[ -f "$f" ]] && cmp -s "${f%.direct}" "$1/kernel" && { echo "$f"; return 0; }
+        [[ -f "$f" && "$(cat "$f.sum" 2>/dev/null)" == "$2" ]] && cmp -s "${f%.direct}" "$1/kernel" && { echo "$f"; return 0; }
     done
     return 1
 }
@@ -395,13 +382,14 @@ build_kernel() {
         if cmp -s "$direct_linker.new" "$direct_linker"; then rm -f "$direct_linker.new"; else mv -f "$direct_linker.new" "$direct_linker"; fi
     fi
     echo "  Building standard + direct-boot kernel..."
-    local rel="$target_root_std/$target_triple/release" direct
+    local rel="$target_root_std/$target_triple/release" direct ldsum
+    ldsum="$(kernel_ld_sum "$linker" "$direct_linker")"
     kernel_cargo "$target_root_std" "$features_arg" "$linker" "$direct_linker"
-    if ! direct="$(second_kernel "$rel")"; then
+    if ! direct="$(second_kernel "$rel" "$ldsum")"; then
         # cargo found its own output fresh, but the second kernel is gone (someone cleaned up): link again
         rm -f "$rel"/deps/kernel-* "$rel/kernel"
         kernel_cargo "$target_root_std" "$features_arg" "$linker" "$direct_linker"
-        direct="$(second_kernel "$rel")" || { echo "❌ $arch: no direct-boot kernel beside $rel/kernel" >&2; return 1; }
+        direct="$(second_kernel "$rel" "$ldsum")" || { echo "❌ $arch: no direct-boot kernel beside $rel/kernel" >&2; return 1; }
     fi
 
     local ktag="${LEANDROS_KERNEL_TAG:-}"
@@ -413,7 +401,7 @@ build_kernel() {
     # Loadable modules: their sources go into the build-id, which names their directory (see kernel-tag.py).
     local mods=""
     if [[ -s "$ROOT_DIR/target/kconfig-$arch/kmod-list" || -n "${KMOD_EXTRA:-}" || "${KMOD_TEST:-}" == 1 ]]; then
-        mods="$(module_digest "$arch")"
+        mods="$("$ROOT_DIR/scripts/kmod/digest.sh" "$arch")"
     fi
     python3 "$ROOT_DIR/scripts/kernel-tag.py" set "$rel/kernel" "target/final-$arch/kernel" "$ktag" "$mods"
     python3 "$ROOT_DIR/scripts/kernel-tag.py" set "$direct" "target/final-$arch/kernel-direct" "$ktag" "$mods"

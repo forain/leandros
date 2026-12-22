@@ -6,7 +6,8 @@ In a private copy of the tree (the tree under test is not touched):
   * a new build tag (what a commit of tests or docs changes): no compile and no link
   * one kernel source touched: only the kernel crate compiles
   * each kind of kernel input (source, assembly, embedded file, both linker scripts, target spec, linker wrapper, a
-    dependency's manifest) compiles the kernel again, also when the changed file has an old time; a new time alone, a
+    dependency's manifest) compiles the kernel again, also when the changed file has an old time, and a
+    changed direct-boot linker script reaches the shipped file; a new time alone, a
     document or a program does not. The compile is stopped at once
   * the build-id of a build with modules follows every kind of module input; a missing direct-boot kernel is linked again
 KMOD_ONLY=1 (kernel, modules, initrd, boot image) is what any machine with a built tree can do.
@@ -145,33 +146,72 @@ def kernel_triggers(var, arch, env, clone):
 
 
 def module_digest(var, arch):
-    """The part of the build-id that names the modules follows every kind of module input."""
-    script = ("eval \"$(awk '/^(nvrm_libs|module_digest)\\(\\) \\{/{p=1} p{print} p&&/^}/{p=0}' scripts/build-all.sh)\"; "
-              f"ROOT_DIR=$PWD; module_digest {arch}")
+    """The part of the build-id that names the modules follows every kind of module input. (That no input is missing is
+    checked by scripts/kmod/kmod-build.sh itself, against what the compiler read, for each module it builds.)"""
     nvrm = os.path.join(var, "nvrm-test")
     os.makedirs(nvrm, exist_ok=True)
 
-    def digest_with(**env):
-        r = subprocess.run(["bash", "-ec", script], cwd=var, capture_output=True, text=True, errors="replace",
+    def digest_with(*args, **env):
+        r = subprocess.run(["scripts/kmod/digest.sh", arch, *args], cwd=var, capture_output=True, text=True, errors="replace",
                            env={**{k: v for k, v in os.environ.items() if not k.startswith("KMOD_")}, "NVRM_LIB_DIR": nvrm, **env})
-        return r.stdout.strip() if r.returncode == 0 else f"error {r.stderr[-200:]}"
+        out = r.stdout.strip()
+        if not args and not re.fullmatch(r"[0-9a-f]{64}", out):   # an error is no digest, and must not pass for a changed one
+            raise SystemExit(f"FAIL digest.sh: rc {r.returncode} {out[-200:]} {r.stderr[-300:]}")
+        return out if not args else (r.returncode, r.stderr)
     base = digest_with()
-    check("module_digest_is_stable", len(base) == 64 and base == digest_with(), base)
+    check("module_digest_is_stable", base == digest_with(), base)
     for kind, path, text in (("module_source", "modules/kvm/src/lib.rs", "\n"), ("driver_source", "drivers/src/lib.rs", "\n"),
+                             ("source_of_another_crate", "arch/aarch64/src/kvm/vgic_hw.rs", "\n"),
+                             ("module_file_of_another_crate", "kernel/src/kvm/mod.rs", "\n"),
                              ("boot_list", "modules/BOOT", "\n# x\n"), ("module_linker_script", "scripts/kmod/kmod.ld", "\n"),
                              ("target_spec", f"targets/{arch}-unknown-kernel.json", "\n"), ("toolchain_pin", "rust-toolchain.toml", "\n")):
         with Edited(var, path, text, old=True):
             check(f"module_digest_follows_{kind}", digest_with() != base)
-    with open(os.path.join(nvrm, "libnvrm.a"), "w") as f:
+    lib = os.path.join(nvrm, "libnvrm.a")
+    with open(lib, "w") as f:
         f.write("1")
     one = digest_with()
-    with open(os.path.join(nvrm, "libnvrm.a"), "w") as f:
+    with open(lib, "w") as f:
         f.write("2")
-    check("module_digest_follows_the_nvidia_archive", base != one != digest_with() != base)
-    check("module_digest_follows_the_module_choice", digest_with(KMOD_EXTRA="hello") != digest_with())
+    check("module_digest_follows_the_nvidia_archive", len({base, one, digest_with()}) == 3)
+    os.unlink(lib)
+    check("module_digest_follows_the_module_choice", digest_with(KMOD_EXTRA="hello") != base)
     with Edited(var, "docs/kernel/boot.md", "\n"):
-        os.unlink(os.path.join(nvrm, "libnvrm.a"))
         check("module_digest_ignores_a_document", digest_with() == base)
+    dep = os.path.join(var, "target", "fastbuild-test.d")
+    for name, path, want in (("accepts_a_covered_source", "kernel/src/kvm/mod.rs", 0), ("names_an_uncovered_source", "userland/init/src/main.rs", 1)):
+        with open(dep, "w") as f:
+            f.write(f"x: {os.path.join(var, path)}\n")
+        rc, err = digest_with("--covers", dep)
+        check(f"module_coverage_check_{name}", rc == want and (path in err) == bool(want), err)
+
+
+def nvidia_archive(var):
+    """drivers/nvidia compiles again when libnvrm.a has other content, whatever its time, and only then."""
+    lib = os.path.join(var, "nvrm-test", "libnvrm.a")
+    env = {**os.environ, "NVRM_LIB_DIR": os.path.dirname(lib), "CARGO_UNSTABLE_CHECKSUM_FRESHNESS": "true"}
+
+    def archive(member, when):
+        with open(lib, "wb") as f:   # an ar file with one member
+            f.write(b"!<arch>\n" + f"{'x.txt/':16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(member):<10}`\n".encode() + member)
+        os.utime(lib, (when, when))
+
+    def compiles():
+        env["LEANDROS_NVRM_SUM"] = subprocess.run(["ports/openrm/libnvrm-paths.sh", "x86_64", "--sum"], cwd=var, env=env,
+                                                  capture_output=True, text=True, check=True).stdout
+        r = subprocess.run(["cargo", "build", "-p", "nvidia-rm", "--release", "--target", "targets/x86_64-unknown-kernel.json",
+                            "--target-dir", "target/nvrm-test", "-Zbuild-std=core,alloc", "-Zjson-target-spec"], cwd=var, env=env,
+                           capture_output=True, text=True, errors="replace")
+        if r.returncode:
+            raise SystemExit("FAIL nvidia-rm does not build: " + r.stderr[-600:])
+        return bool(re.search(r"^ +Compiling nvidia-rm v", r.stderr, re.M))
+    archive(b"1234", 1_700_000_000)
+    check("nvidia_crate_first_build", compiles())
+    check("nvidia_crate_kept_when_nothing_changed", not compiles())
+    archive(b"1234", time.time())
+    check("nvidia_crate_kept_after_a_new_time", not compiles())
+    archive(b"5678", 1_600_000_000)
+    check("nvidia_crate_rebuilt_after_other_content_with_an_old_time", compiles())
 
 
 def main(argv):
@@ -212,12 +252,23 @@ def main(argv):
         check("kernel_change_compiles_only_the_kernel", b.rc == 0 and b.crates == ["kernel"], b.crates)
         kernel_triggers(var, arch, env, clone)
         module_digest(var, arch)
+        if arch == "x86_64":
+            nvidia_archive(var)
         before = images(var, arch)
         deps = os.path.join(var, f"target/build-{arch}-standard/{arch}-unknown-kernel/release/deps")
         for f in [f for f in os.listdir(deps) if f.endswith(".direct")]:
             os.unlink(os.path.join(deps, f))
         b = Build(var, arch, **env)
         check("missing_direct_kernel_is_linked_again", b.rc == 0 and b.crates == ["kernel"] and images(var, arch) == before, b.crates)
+        # The standard kernel stays the same here: the shipped direct kernel has to be the one of the new script all the same.
+        direct = f"target/final-{arch}/kernel-direct"
+        with Edited(var, f"linkers/{arch}-direct.ld", "\nfastbuild_probe = 0x1234;\n"):
+            b = Build(var, arch, **env)
+            now = images(var, arch)
+            changed = sorted(f for f in before if now.get(f) != before[f])
+            with open(os.path.join(var, direct), "rb") as f:
+                check("direct_linker_script_change_reaches_the_shipped_kernel", b.rc == 0 and b"fastbuild_probe" in f.read()
+                      and changed == [direct, direct + ".bin"], changed)   # its build-id differs, so the flat file does too
     finally:
         shutil.rmtree(var, ignore_errors=True)
     print("fastbuildtest: " + ("FAIL" if fails else "PASS"))

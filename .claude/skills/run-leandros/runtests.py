@@ -513,6 +513,7 @@ ALONENEW = [
                 "host:psklogtest.py",
                 "host:rootpicktest.py",
                 "host:rpi5checktest.py",
+                "host:fastbuildtest.py",
                 "host:sleepstresstest.py",
                 "host:stackoverflowtest.py",
                 "host:stdevtest.py",
