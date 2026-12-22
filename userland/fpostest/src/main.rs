@@ -20,6 +20,9 @@
 //!                    began on the old file does all of it there
 //!   closewait        a third thread is in a long call on the same descriptor, the second one waits for the position; then
 //!                    the descriptor is closed and its number goes to another file: the waiting call still uses the old file
+//!   moved            a thread waits in write, writev (full pipe) or read (empty pipe) and another one does dup2 onto that
+//!                    descriptor, which is thereby never closed: no error, and every byte is in exactly one place
+//!   killcopy         SIGKILL ends a sendfile of a huge file in a process with threads at once
 //!   seekneg          lseek to before the start or past the largest offset: EINVAL, and the position stays
 //!                    (the close cases print in how many rounds the call was really running at the close, and fail when
 //!                    that was hardly ever so)
@@ -64,6 +67,9 @@ extern "C" {
     fn splice(fd_in: i32, off_in: *mut i64, fd_out: i32, off_out: *mut i64, len: usize, flags: u32) -> isize;
     fn syscall(n: i64, ...) -> i64;
     fn dup(fd: i32) -> i32;
+    fn dup2(from: i32, to: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn socketpair(domain: i32, ty: i32, proto: i32, fds: *mut i32) -> i32;
     fn ioctl(fd: i32, req: u64, ...) -> i32;
     fn alarm(s: u32) -> u32;
@@ -652,6 +658,100 @@ fn close_wait(o: &mut Out, dir: &str, what: &str) {
     for p in [&pa, &pb, &ps] { let _ = std::fs::remove_file(p); }
 }
 
+/// A call waits on a pipe under a number that dup2 gives to something else meanwhile. Linux finishes on the old pipe,
+/// LeandrOS starts the call again on the new object when it has moved nothing yet: both are right for a descriptor that
+/// was open all the time, an error or a lost byte is not.
+fn moved(o: &mut Out, dir: &str, what: &str, len: usize) {
+    const N: u64 = 100;
+    const O_NONBLOCK: i32 = 0o4000;
+    let p = format!("{dir}/fpos-moved");
+    let rd = what == "read";
+    let (t, fdn, ret) = (Turn::new(), AtomicU32::new(0), AtomicU64::new(0));
+    let (mut hit, mut fail, mut lost, mut last) = (0, 0, 0, 0i64);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut b = vec![b'w'; len];
+            t.serve(N, || {
+                let fd = fdn.load(SeqCst) as i32;
+                let r = unsafe {
+                    match what {
+                        "read" => read(fd, b.as_mut_ptr(), len),
+                        "write" => write(fd, b.as_ptr(), len),
+                        _ => { let iov = pieces(&mut b, len / 2); writev(fd, iov.as_ptr(), 2) }
+                    }
+                };
+                ret.store(if r < 0 { -(errno() as i64) } else { r as i64 } as u64, SeqCst);
+            });
+        });
+        while t.tid.load(SeqCst) == 0 { std::thread::yield_now(); }
+        for i in 1..=N {
+            let mut pi = [0i32; 2];
+            assert!(unsafe { pipe(pi.as_mut_ptr()) } == 0, "pipe: errno {}", errno());
+            let (old, other) = if rd { (pi[0], pi[1]) } else { (pi[1], pi[0]) };
+            std::fs::write(&p, if rd { vec![b'n'; len] } else { Vec::new() }).unwrap();
+            let new = opn(&p, O_RDWR);
+            if !rd { // fill the pipe
+                unsafe { fcntl(old, 4, O_NONBLOCK); }
+                for n in [4096usize, 1] { while unsafe { write(old, vec![b'f'; n].as_ptr(), n) } > 0 {} }
+                unsafe { fcntl(old, 4, 0); }
+            }
+            fdn.store(old as u32, SeqCst);
+            t.start(i);
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            let mut slept = false;
+            while !slept && t.running(i) && std::time::Instant::now() < end { slept = t.asleep(); }
+            // a copy keeps the old pipe's end open, so that nobody sees its other end vanish
+            let keep = unsafe { dup(old) };
+            assert!(unsafe { dup2(new, old) } == old, "dup2: errno {}", errno());
+            if slept && t.running(i) { hit += 1; }
+            let mut marks = 0; // 'w' found in the old pipe
+            if rd { assert!(unsafe { write(other, vec![b'o'; len].as_ptr(), len) } == len as isize); t.wait(i); }
+            else {
+                unsafe { fcntl(other, 4, O_NONBLOCK); }
+                let mut b = vec![0u8; 4096];
+                loop {
+                    let over = !t.running(i); // asked before the read: what the call wrote is in the pipe then
+                    let n = unsafe { read(other, b.as_mut_ptr(), b.len()) };
+                    if n > 0 { marks += b[..n as usize].iter().filter(|&&c| c == b'w').count(); }
+                    else if over { break; } else { std::thread::yield_now(); }
+                }
+                marks += slurp(&p).iter().filter(|&&c| c == b'w').count();
+            }
+            let r = ret.load(SeqCst) as i64;
+            if r <= 0 { fail += 1; last = r; } else if !rd && marks != r as usize { lost += 1; }
+            unsafe { close(old); close(keep); close(other); close(new); }
+        }
+    });
+    close_say(o, format!("{dir} moved {what} {len}"), N as usize, hit, &[(fail, "failed"), (lost, "with bytes lost or doubled")]);
+    if fail > 0 { println!("  last failure: errno {}", -last); }
+    let _ = std::fs::remove_file(&p);
+}
+
+/// SIGKILL during a sendfile of 64 GiB of holes, in a process with a second thread.
+fn kill_copy(o: &mut Out, dir: &str) {
+    let p = format!("{dir}/fpos-huge");
+    let f = std::fs::File::create(&p).unwrap();
+    if let Err(e) = f.set_len(64 << 30) { o.say(true, &format!("{dir} killcopy"), "threads", format!("no file of 64 GiB here: {e}")); let _ = std::fs::remove_file(&p); return; }
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        std::thread::spawn(|| loop { std::thread::sleep(std::time::Duration::from_secs(1)); });
+        let (i, n) = (opn(&p, O_RDONLY), opn("/dev/null", O_RDWR));
+        while unsafe { sendfile(n, i, std::ptr::null_mut(), 64 << 30) } > 0 {}
+        unsafe { _exit(3); }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let mut st = 0;
+    let early = unsafe { waitpid(pid, &mut st, 1) } != 0;
+    let t = std::time::Instant::now();
+    unsafe { kill(pid, 9); }
+    let mut gone = early;
+    while !gone && t.elapsed().as_millis() < 1500 { gone = unsafe { waitpid(pid, &mut st, 1) } == pid; std::thread::sleep(std::time::Duration::from_millis(5)); }
+    let ms = t.elapsed().as_millis();
+    o.say(!early && gone, &format!("{dir} killcopy"), "threads", if early { format!("the copy ended by itself, status {st:#x}") } else if gone { format!("ended {ms} ms after SIGKILL") } else { "still copying 1500 ms after SIGKILL".into() });
+    if !gone { let _ = f.set_len(0); unsafe { waitpid(pid, &mut st, 0); } } // the end of the file ends the copy
+    let _ = std::fs::remove_file(&p);
+}
+
 /// lseek to an offset that cannot be: EINVAL, and the position stays. A file and a directory.
 fn seek_neg(o: &mut Out, dir: &str) {
     let p = format!("{dir}/fpos-neg");
@@ -754,7 +854,7 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 21] = ["pwritesync", "seekneg", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 23] = ["pwritesync", "seekneg", "moved", "killcopy", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -805,6 +905,8 @@ fn main() {
                             "closerace" => if !procs { for wr in [false, true] { for plug in [true, false] { close_race(&mut o, d, wr, plug); } } },
                             "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { close_vec(&mut o, d, w); } },
                             "closewait" => if !procs { for w in ["write", "read", "writev", "readv", "sendfile to", "sendfile from"] { close_wait(&mut o, d, w); } },
+                            "moved" => if !procs { for (w, n) in [("write", 100), ("write", 100_000), ("writev", 100), ("writev", 20_000), ("read", 100)] { moved(&mut o, d, w, n); } },
+                            "killcopy" => if !procs { kill_copy(&mut o, d); },
                             "seekneg" => if !procs { seek_neg(&mut o, d); },
                             "seek" | "seekread" => seek_case(&mut o, d, c, procs, how),
                             "pread" | "pwrite" | "pwritesync" => at_case(&mut o, d, c, None, procs, how),
