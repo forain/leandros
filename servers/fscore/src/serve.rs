@@ -1706,6 +1706,17 @@ impl Serve {
         Some(np)
     }
 
+    /// Inode and attributes of open file `fid` when the inode view cache has them (what `iview` would answer); memory only.
+    fn fstat_hit(&self, host: &dyn Host, fid: u64) -> Option<(u64, Attr)> {
+        if self.owner_gate.load(Relaxed) != 0 { return None; }
+        let (ino, ..) = self.file_info(fid)?;
+        let ep = self.epoch();
+        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        let e = b.v.iter().find(|e| e.ino == ino)?;
+        if e.epoch != ep || !(e.expires == TTL_FOREVER || host.now_ns() < e.expires) { return None; }
+        self.stats.ihit.fetch_add(1, Relaxed);
+        Some((ino, e.attr))
+    }
     /// `fstat(2)` of open file `fid` without the message round trip (`handle(VFS_FSTAT)`); `None` = take the message path.
     pub fn fstat_fid(&self, host: &dyn Host, fid: u64, out: u64) -> Option<i64> {
         if !self.is_fastw() || self.owner_gate.load(Relaxed) != 0 { return None; }
@@ -2141,6 +2152,7 @@ impl Serve {
 }
 
 // ── registry by port (the vfs asks for handle resolution) ─────────────────────────────────────
+// No file-system call under this lock: a caller clones the Arc and drops the guard first (a file system may sleep).
 static SERVES: spin::RwLock<Vec<(u32, Arc<Serve>)>> = spin::RwLock::new(Vec::new());
 
 pub fn register(port: u32, s: Arc<Serve>) {
@@ -2181,28 +2193,53 @@ pub fn unregister(port: u32) {
 pub fn all() -> Vec<Arc<Serve>> { SERVES.read().iter().map(|e| e.1.clone()).collect() }
 /// True when `port` has a registered `Serve` (no Arc clone: read hot path).
 pub fn has(port: u32) -> bool { SERVES.read().iter().any(|e| e.0 == port) }
-/// Run `f` on the direct-capable `Serve` of `port` without an `Arc` clone (the registry read lock is held meanwhile).
+/// Run `f` on the direct-capable `Serve` of `port` (an `Arc` clone; the registry lock is not held during `f`).
 /// `with_direct` for the open and close of a mount that only allows those (`Serve::set_direct_open`).
 pub fn with_direct_open<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
-    let g = SERVES.read();
-    let sv = &g.iter().find(|e| e.0 == port)?.1;
-    if !sv.is_direct() && !sv.direct_open.load(Relaxed) { return None; }
-    Some(f(sv))
+    let sv = find_if(port, |sv| sv.is_direct() || sv.direct_open.load(Relaxed))?;
+    Some(f(&sv))
 }
-pub fn with_fastw<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
+/// The `Serve` of `port` if `ok`. The Arc is cloned and the registry guard dropped before any file-system call: a file system may sleep
+/// (XFS takes a sleeping mutex and waits for memory), which a spin::RwLock read guard forbids, and writers (register/unregister) must
+/// not spin behind it.
+#[inline]
+fn find_if(port: u32, ok: impl FnOnce(&Serve) -> bool) -> Option<Arc<Serve>> {
     let g = SERVES.read();
     let sv = &g.iter().find(|e| e.0 == port)?.1;
-    if !sv.is_fastw() { return None; }
-    Some(f(sv))
+    if ok(sv) { Some(sv.clone()) } else { None }
+}
+/// `fstat(2)` of open file `fid` without the message round trip; `None` = take the message path. A cached inode view is answered from
+/// under the registry guard (no file-system call, no reference count); the buffer is written, and a miss is served, without it.
+pub fn fstat_fast(port: u32, host: &dyn Host, fid: u64, out: u64) -> Option<i64> {
+    let sv = {
+        let g = SERVES.read();
+        let sv = &g.iter().find(|e| e.0 == port)?.1;
+        if !sv.is_fastw() { return None; }
+        if let Some((ino, attr)) = sv.fstat_hit(host, fid) {
+            drop(g);
+            host.write_stat(out, ino, &attr);
+            return Some(0);
+        }
+        sv.clone()
+    };
+    sv.fstat_fid(host, fid, out)
+}
+/// `with_direct` that first asks `hit` under the registry guard: `hit` answers from memory only (`Serve::stat_peek`), it calls no file
+/// system, takes no sleeping lock and touches no user memory. So the common case takes no reference; `f` runs without the guard.
+pub fn with_direct_hit<R>(port: u32, hit: impl FnOnce(&Serve) -> Option<R>, f: impl FnOnce(&Serve) -> R) -> Option<R> {
+    let sv = {
+        let g = SERVES.read();
+        let sv = &g.iter().find(|e| e.0 == port)?.1;
+        if !sv.is_direct() { return None; }
+        if let Some(r) = hit(sv) { return Some(r); }
+        sv.clone()
+    };
+    Some(f(&sv))
 }
 pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
-    let g = SERVES.read();
-    let sv = &g.iter().find(|e| e.0 == port)?.1;
-    if !sv.is_direct() { return None; }
-    Some(f(sv))
+    let sv = find_if(port, |sv| sv.is_direct())?;
+    Some(f(&sv))
 }
-/// Is `port` a served mount that takes the direct (message-free) calls?
-pub fn port_direct(port: u32) -> bool { SERVES.read().iter().find(|e| e.0 == port).map_or(false, |e| e.1.is_direct()) }
 /// The one mount whose files report readiness through `Serve::poll_file` (sysfs); 0 = none. Every other mounted file stays
 /// "always ready" in the VFS poll probe, which only compares its port with this number.
 static POLL_PORT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

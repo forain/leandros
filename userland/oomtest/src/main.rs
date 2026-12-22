@@ -21,6 +21,10 @@
 //!   kslow     -- opt-in (runtests `oomkslow`, boot kmem.failinj=1): the kernel allocator's slow path fires: a small
 //!                allocation the buddy cannot serve waits, gets the hog OOM-killed and succeeds; a large one, one made
 //!                under a spin lock, and one with the slow path switched off return null without a kill
+//!   knofail   -- opt-in (runtests `oomknofail`, boot kmem.failinj=1): the nofail scope (mm::slab::nofail): small requests are served
+//!                from the pool (pool used), wait when it is empty (pool empty), a refill that fails is an error and a later one
+//!                restores the pool, a context that may not sleep gets the pool only; then the same probes with scopes switched
+//!                off must all fail (negative control)
 //!   kfail     -- opt-in (boot kmem.failinj=1): kernel-heap allocation failure injection over a syscall corpus (kfail.rs)
 //!   kfrag     -- opt-in (runtests `oomkfrag`): memory fragmented into single pages, then paths that need a large
 //!                kernel block (socket table growth, big /proc files, poll over many fds, exec with big args, tmpfs mmap,
@@ -46,6 +50,7 @@ use std::time::{Duration, Instant};
 extern "C" {
     fn fork() -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn fstat(fd: i32, st: *mut u8) -> i32;
     fn pipe(fds: *mut i32) -> i32;
     fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
     fn write(fd: i32, buf: *const u8, n: usize) -> isize;
@@ -1264,6 +1269,26 @@ fn case_kfrag() -> u32 {
 }
 
 /// this process) and checked against the counters in /proc/kmemstat. `(what, errno, kills, ms, counter deltas)`.
+/// A child with 200 MiB and oom_score_adj 1000, the one process the OOM killer must choose; returns once its memory is in use.
+fn spawn_hog() -> i32 {
+    let mut hp = [0i32; 2];
+    unsafe { pipe(hp.as_mut_ptr()); }
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+        const LEN: usize = 200 << 20;
+        let p = unsafe { mmap(std::ptr::null_mut(), LEN, 3, 0x22, -1, 0) };
+        if p as isize == -1 { unsafe { _exit(9); } }
+        let mut o = 0;
+        while o < LEN { unsafe { *p.add(o) = 1; } o += 4096; }
+        unsafe { write(hp[1], b"h".as_ptr(), 1); }
+        loop { thread::sleep(Duration::from_secs(1)); }
+    }
+    let mut b = 0u8;
+    unsafe { close(hp[1]); read(hp[0], &mut b, 1); close(hp[0]); }
+    pid
+}
+
 fn case_kslow() -> u32 {
     const KNOB: &str = "/proc/sys/vm/kfail";
     const CTR: [&str; 5] = ["oom_kslow_entered", "oom_kslow_retries", "oom_kslow_recovered", "oom_kslow_null", "oom_kslow_nowait"];
@@ -1284,21 +1309,7 @@ fn case_kslow() -> u32 {
     let mut step = |name: &str, c: &str, hog: bool, want_e: i32, want_kill: bool, check: &dyn Fn(&[i64; 5], u128) -> bool| {
         let mut pid = 0;
         if hog {
-            let mut hp = [0i32; 2];
-            unsafe { pipe(hp.as_mut_ptr()); }
-            pid = unsafe { fork() };
-            if pid == 0 {
-                let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
-                const LEN: usize = 200 << 20;
-                let p = unsafe { mmap(std::ptr::null_mut(), LEN, 3, 0x22, -1, 0) };
-                if p as isize == -1 { unsafe { _exit(9); } }
-                let mut o = 0;
-                while o < LEN { unsafe { *p.add(o) = 1; } o += 4096; }
-                unsafe { write(hp[1], b"h".as_ptr(), 1); }
-                loop { thread::sleep(Duration::from_secs(1)); }
-            }
-            let mut b = 0u8;
-            unsafe { close(hp[1]); read(hp[0], &mut b, 1); close(hp[0]); }
+            pid = spawn_hog();
         }
         // With page cache around, the background reclaimer may bring the memory back before anyone has to die.
         if want_kill && std::fs::write("/proc/sys/vm/drop_caches", "3\n").is_err() { println!("kslow {name}: drop_caches failed"); }
@@ -1341,6 +1352,277 @@ fn case_kslow() -> u32 {
     let on = cmd("slow 1");
     if off != 0 || on != 0 { bad += 1; }
     if bad == 0 { pass("kslow", "11 probes".to_string()) } else { fail("kslow", format!("{bad} of 11 probes")) }
+}
+
+const KFAIL_KNOB: &str = "/proc/sys/vm/kfail";
+
+fn knob_cmd(c: &str) -> i32 {
+    let path = std::ffi::CString::new(KFAIL_KNOB).unwrap();
+    let fd = unsafe { open(path.as_ptr(), 1, 0) };
+    if fd < 0 { return errno(); }
+    let r = unsafe { write(fd, c.as_ptr(), c.len()) };
+    let e = if r < 0 { errno() } else { 0 };
+    unsafe { close(fd); }
+    e
+}
+
+/// xfsnofail PATH: setattr and fsync of a file on a read-write XFS mount (lane xfsnofail), with the buddy refusing every order-0 block
+/// to this task while one call runs (`retry 4096`: memory is not short, the blocks are gone). Whatever the call needs from a new
+/// page inside the transaction mutex comes from the mount's nofail pool; the call ends with 0 or ENOMEM (from outside the mutex),
+/// never EIO (a shut down mount). The mount's holds are counted (`oom_nofail_entered`): at least one per call.
+fn case_xfsnofail(path: &str) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    const KNOB: &str = KFAIL_KNOB;
+    if std::fs::metadata(KNOB).is_err() { return fail("xfsnofail", format!("{KNOB} missing (boot with kmem.failinj=1)")); }
+    let get = |k: &Kmem, n: &str| k.ctr.get(n).copied().unwrap_or(-1);
+    let a = kmem();
+    if get(&a, "oom_nofail_entered") < 0 { return fail("xfsnofail", "oom_nofail_entered missing".to_string()); }
+    let f = match std::fs::File::open(path) /* read-only: the mount takes no data writes; fchmod and fsync work on it */ { Ok(f) => f, Err(e) => return fail("xfsnofail", format!("open {path}: {e}")) };
+    let (mut ok, mut enomem, mut bad) = (0u32, 0u32, 0u32);
+    for i in 0..300u32 {
+        let mode = if i % 2 == 0 { 0o600 } else { 0o640 };
+        if knob_cmd("order 0") != 0 { return fail("xfsnofail", "the injection was refused".to_string()); }
+        let r = f.set_permissions(std::fs::Permissions::from_mode(mode)).and_then(|_| f.sync_all());
+        knob_cmd("0");
+        let _ = f.sync_all(); // without the injection: the pool is refilled for the next round
+        match r {
+            Ok(()) => ok += 1,
+            Err(e) if e.raw_os_error() == Some(ENOMEM) => enomem += 1,
+            Err(e) => { bad += 1; if bad < 4 { println!("xfsnofail: call {i}: {e}"); } }
+        }
+    }
+    // The caches serve those calls' small requests without a page, so the pool was not asked. Now every 4th request made under the mount's
+    // lock comes from the pool: the calls succeed and the pages were taken.
+    let forced0 = get(&kmem(), "oom_nofail_taken");
+    for i in 0..100u32 {
+        if knob_cmd("nofail force 4") != 0 { return fail("xfsnofail", "nofail force was refused".to_string()); }
+        let r = f.set_permissions(std::fs::Permissions::from_mode(if i % 2 == 0 { 0o600 } else { 0o640 })).and_then(|_| f.sync_all());
+        knob_cmd("0");
+        if let Err(e) = r { bad += 1; println!("xfsnofail.forced(i={i},errno={}): FAIL", e.raw_os_error().unwrap_or(0)); break; }
+    }
+    let forced = get(&kmem(), "oom_nofail_taken") - forced0;
+    // fstat of an open file whose inode left every cache (the host script checks that the mount never logged a caller that may not sleep).
+    // The call must miss: it enters the mount's scope to read the inode.
+    let drop_ok = std::fs::write("/proc/sys/vm/drop_caches", "3\n");
+    let in0 = get(&kmem(), "oom_nofail_entered");
+    let mut stbuf = [0u64; 64];
+    let fst = unsafe { fstat(std::os::fd::AsRawFd::as_raw_fd(&f), stbuf.as_mut_ptr() as *mut u8) };
+    let fst_errno = if fst != 0 { errno() } else { 0 };
+    let miss = get(&kmem(), "oom_nofail_entered") - in0;
+    println!("xfsnofail fstat after drop_caches: errno={fst_errno} scope entries=+{miss} drop_caches={drop_ok:?}");
+    if fst != 0 || miss < 1 || drop_ok.is_err() { bad += 1; println!("xfsnofail.fstat(errno={fst_errno},miss={miss},dropped={}): FAIL", drop_ok.is_ok()); }
+    // Fragmented memory: the pool gets single pages only. For 400 ms: the calls wait and succeed. For longer than the mount waits
+    // (2 s): ENOMEM, not at once, nothing damaged.
+    let chmod = |m: u32| -> i32 { f.set_permissions(std::fs::Permissions::from_mode(m)).err().and_then(|e| e.raw_os_error()).unwrap_or(0) };
+    for (name, ms, call) in [("chmod", 400, 0), ("stat", 400, 1), ("chmod_long", 20000, 0)] {
+        if call == 1 { let _ = std::fs::write("/proc/sys/vm/drop_caches", "3\n"); }
+        knob_cmd(&format!("nofail singles {ms}"));
+        let t = Instant::now();
+        let e = if call == 0 { chmod(0o600) } else { std::fs::metadata(path).err().and_then(|e| e.raw_os_error()).unwrap_or(0) };
+        let took = t.elapsed().as_millis();
+        knob_cmd("nofail singles 0");
+        let good = if ms == 400 { e == 0 && took >= 300 } else { e == ENOMEM && (1500..15000).contains(&took) && chmod(0o640) == 0 };
+        println!("xfsnofail fragmented {name}: {} errno={e} {took} ms", if good { "ok" } else { "BAD" });
+        if !good { bad += 1; println!("xfsnofail.frag_{name}(errno={e},ms={took}): FAIL"); }
+    }
+    let b = kmem();
+    let entered = get(&b, "oom_nofail_entered") - get(&a, "oom_nofail_entered");
+    let taken = get(&b, "oom_nofail_taken") - get(&a, "oom_nofail_taken");
+    // the mount still works and the last mode is the one asked for
+    let still = f.set_permissions(std::fs::Permissions::from_mode(0o644)).and_then(|_| f.sync_all()).is_ok()
+        && f.metadata().map(|m| m.permissions().mode() & 0o777 == 0o644).unwrap_or(false);
+    println!("xfsnofail: forced=+{forced} ok={ok} enomem={enomem} bad={bad} entered=+{entered} taken=+{taken} scopes={} mount alive={still}", get(&b, "oom_nofail_scopes"));
+    if bad == 0 && ok > 0 && forced >= 100 && still && entered >= 300 && get(&b, "oom_nofail_scopes") == 0 { pass("xfsnofail", format!("{ok} ok, {enomem} ENOMEM, {entered} holds, {taken} blocks from the pool")) }
+    else { fail("xfsnofail", format!("ok={ok} taken=+{taken} forced=+{forced} bad={bad} alive={still} entered=+{entered}")) }
+}
+
+/// Name a failed probe and its numbers in one word: the runner's result line carries only the names of failed cases.
+fn knofail_bad(probe: &str, vals: String) { println!("knofail.{}({}): FAIL", probe.replace([' ', ',', ':'], "_"), vals); }
+
+/// Wait (up to 20 s, a slow machine needs seconds to start the child) until a scope is alive; the number of scopes.
+fn scope_alive() -> i64 {
+    let mut n = 0;
+    for _ in 0..2000 {
+        n = kmem().ctr.get("oom_nofail_scopes").copied().unwrap_or(-1);
+        if n != 0 { break; }
+        thread::sleep(Duration::from_millis(10));
+    }
+    n
+}
+
+fn case_knofail() -> u32 {
+    const KNOB: &str = KFAIL_KNOB;
+    if std::fs::metadata(KNOB).is_err() { return fail("knofail", format!("{KNOB} missing (boot with kmem.failinj=1)")); }
+    let cmd = |c: &str| -> i32 { knob_cmd(c) };
+    let get = |k: &Kmem, n: &str| k.ctr.get(n).copied().unwrap_or(-1);
+    let mut bad = 0;
+    let mut extra = 0;
+    // (name, command, errno, taken delta wanted (None: >= 1), waits delta wanted (None: >= 1))
+    let mut step = |name: &str, c: &str, want_e: i32, taken: Option<i64>, waits: Option<i64>, min_ms: u128| {
+        let a = kmem();
+        let t = Instant::now();
+        let e = cmd(c);
+        let ms = t.elapsed().as_millis();
+        let b = kmem();
+        let dt = get(&b, "oom_nofail_taken") - get(&a, "oom_nofail_taken");
+        let dw = get(&b, "oom_nofail_waits") - get(&a, "oom_nofail_waits");
+        let ok = e == want_e && taken.map_or(dt >= 1, |x| dt == x) && waits.map_or(dw >= 1, |x| dw == x) && ms >= min_ms
+            && get(&b, "oom_nofail_taken") >= 0;
+        println!("knofail {name}: {} errno={e} taken=+{dt} waits=+{dw} {ms} ms lowest={}", if ok { "ok" } else { "BAD" }, get(&b, "oom_nofail_lowest"));
+        if !ok { bad += 1; knofail_bad(name, format!("errno={e},taken={dt},waits={dw},ms={ms}")); }
+    };
+    // Pool used: the buddy has no block, the pool serves (orders 3, 1 and a size class).
+    step("used order 3", "nofail used 32768", 0, Some(1), Some(0), 0);
+    step("used order 1", "nofail used 8192", 0, Some(1), Some(0), 0);
+    step("used class 2048", "nofail used 2048", 0, None, Some(0), 0);
+    // Pool empty: waits (the buddy fails 50 times, a pause each), then succeeds.
+    step("empty", "nofail empty 8192 50", 0, Some(0), Some(1), 20);
+    // Refill fails: an error, the level stays; refill without the failure restores it.
+    step("refill", "nofail refill", 0, None, Some(0), 0);
+    step("refill, fragmented", "nofail refillfrag", 0, None, Some(0), 0);
+    // Context that may not sleep: pool only, no wait; with an empty pool null at once.
+    step("atomic, pool", "nofail atomic 8192", 0, Some(1), Some(0), 0);
+    step("atomic, no pool", "nofail atomic0 8192", ENOMEM, Some(0), Some(0), 0);
+    // Pool empty, size class: the cache has to refill, the buddy fails 50 times, the request waits and then succeeds.
+    // The wait counter is the proof. No minimum time: an object of the class freed by another task ends the wait before the 50th
+    // failure (seen: 2 ms); the block sizes ("empty" above) have no such source and keep theirs.
+    step("empty class 2048", "nofail empty 2048 50", 0, Some(0), Some(1), 0);
+    step("empty class 4096", "nofail empty 4096 50", 0, Some(0), Some(1), 0);
+    // scope() refuses a pool below the level asked for (the level stays), scope_hi() one with no chunk of order 1..=3.
+    step("scope below the level", "nofail low", 0, Some(0), Some(0), 0);
+    step("scope with single pages only", "nofail hilow", 0, Some(0), Some(0), 0);
+    step("single pages swapped for blocks", "nofail hiswap", 0, Some(0), Some(0), 0);
+    // A wait for a block of order 3 in fragmented memory is counted once in FRAG_WAITS.
+    {
+        let a = get(&kmem(), "oom_nofail_fragwaits");
+        let e = cmd("nofail empty 32768 50");
+        let d = get(&kmem(), "oom_nofail_fragwaits") - a;
+        let ok = e == 0 && d == 1;
+        println!("knofail frag wait: {} errno={e} fragwaits=+{d}", if ok { "ok" } else { "BAD" });
+        if !ok { extra += 1; knofail_bad("frag wait", format!("errno={e},fragwaits={d}")); }
+    }
+    // The same wait past its limit (30 s, 300 ms here): memory is free, so only the limit can start a kill. The hog must die, once;
+    // the buddy stops failing when it has (or after 5 s).
+    {
+        cmd("nofail fraglimit 300");
+        let pid = spawn_hog();
+        let a = get(&kmem(), "oom_kills");
+        let stopper = thread::spawn(move || {
+            let (mut st, mut died) = (0, false);
+            for _ in 0..1000 {
+                if unsafe { waitpid(pid, &mut st, 1) } == pid { died = signaled(st) == Some(SIGKILL); break; }
+                thread::sleep(Duration::from_millis(5));
+            }
+            knob_cmd("nofail stop");
+            if !died { unsafe { kill(pid, SIGKILL); } reap(pid); }
+            died
+        });
+        let t = Instant::now();
+        let e = cmd("nofail empty 32768 100000000");
+        let ms = t.elapsed().as_millis();
+        let died = stopper.join().unwrap_or(false);
+        let kills = get(&kmem(), "oom_kills") - a;
+        cmd("nofail fraglimit 0");
+        let ok = e == 0 && died && kills == 1 && ms >= 290;
+        println!("knofail frag limit: {} errno={e} kills=+{kills} hog_killed={died} {ms} ms", if ok { "ok" } else { "BAD" });
+        if !ok { extra += 1; knofail_bad("frag limit", format!("errno={e},kills={kills},died={died},ms={ms}")); }
+    }
+    // No block comes after the first kill either: the next victim may die only after the whole limit again (2 s here), not as soon as
+    // the first one's teardown is over (0.25 s).
+    {
+        cmd("nofail fraglimit 2000");
+        let pids = [spawn_hog(), spawn_hog()];
+        let a = get(&kmem(), "oom_kills");
+        let watcher = thread::spawn(move || {
+            let (t, mut first, mut gap) = (Instant::now(), None, 0);
+            while t.elapsed().as_secs() < 15 {
+                let k = kmem().ctr.get("oom_kills").copied().unwrap_or(-1) - a;
+                if k >= 1 && first.is_none() { first = Some(Instant::now()); }
+                if k >= 2 { gap = first.unwrap().elapsed().as_millis(); break; }
+                thread::sleep(Duration::from_millis(5));
+            }
+            knob_cmd("nofail stop");
+            gap
+        });
+        let e = cmd("nofail empty 32768 100000000");
+        let gap = watcher.join().unwrap_or(0);
+        let kills = get(&kmem(), "oom_kills") - a;
+        cmd("nofail fraglimit 0");
+        for pid in pids { unsafe { kill(pid, SIGKILL); } reap(pid); }
+        // 1500: the watcher may see the first kill late
+        let ok = e == 0 && kills == 2 && gap >= 1500;
+        println!("knofail two victims: {} errno={e} kills=+{kills} {gap} ms apart", if ok { "ok" } else { "BAD" });
+        if !ok { extra += 1; knofail_bad("two victims", format!("errno={e},kills={kills},gap={gap}")); }
+    }
+    // Other CPUs take objects of the class while the scope's refill hands it a pool page (4 KiB: one page = one object).
+    for (name, c) in [("race class 4096", "nofail race 4096 4000"), ("race atomic 4096", "nofail raceat 4096 4000"), ("race class 2048", "nofail race 2048 1000")] {
+        let size = c.split(' ').nth(2).unwrap();
+        let hammers: Vec<_> = (0..3).map(|_| { let h = format!("nofail hammer {size} 4000000"); thread::spawn(move || knob_cmd(&h)) }).collect();
+        thread::sleep(Duration::from_millis(100));
+        step(name, c, 0, None, Some(0), 0);
+        for h in hammers { let _ = h.join(); }
+    }
+    // Two owners at once: both scopes are alive together, each is served from its own pool.
+    {
+        let a = kmem();
+        let hs: Vec<_> = (0..2).map(|_| thread::spawn(|| knob_cmd("nofail pair 8192"))).collect();
+        let r: Vec<i32> = hs.into_iter().map(|h| h.join().unwrap_or(-1)).collect();
+        let b = kmem();
+        let dt = get(&b, "oom_nofail_taken") - get(&a, "oom_nofail_taken");
+        let ok = r == [0, 0] && dt == 2 && get(&b, "oom_nofail_scopes") == 0;
+        println!("knofail two owners: {} errno={r:?} taken=+{dt} scopes={}", if ok { "ok" } else { "BAD" }, get(&b, "oom_nofail_scopes"));
+        if !ok { extra += 1; knofail_bad("two owners", format!("errno={}/{},taken={dt},scopes={}", r[0], r[1], get(&b, "oom_nofail_scopes"))); }
+    }
+    // A task killed inside a scope: the kill waits for the end of the scope, the slot is released.
+    {
+        let t = Instant::now();
+        match std::process::Command::new("/bin/oomtest").arg("knofail-linger").spawn() {
+            Ok(mut ch) => {
+                let live = scope_alive();
+                let _ = ch.kill();
+                let st = ch.wait();
+                let ms = t.elapsed().as_millis();
+                let after = get(&kmem(), "oom_nofail_scopes");
+                let ok = live == 1 && after == 0 && ms >= 3900 && st.is_ok();
+                println!("knofail kill in scope: {} live={live} after={after} {ms} ms status={:?}", if ok { "ok" } else { "BAD" }, st.ok());
+                if !ok { extra += 1; knofail_bad("kill in scope", format!("live={live},after={after},ms={ms}")); }
+            }
+            Err(e) => { println!("knofail kill in scope: BAD spawn {e}"); extra += 1; }
+        }
+    }
+    // One thread of a child lingers in a scope, another calls exit_group: the exit waits for the scope to end.
+    let exit_probe = |name: &str, hold: bool, extra: &mut u32| {
+        cmd(if hold { "nofail nohold 0" } else { "nofail nohold 1" });
+        let t = Instant::now();
+        match std::process::Command::new("/bin/oomtest").arg("knofail-linger2").spawn() {
+            Ok(mut ch) => {
+                let live = scope_alive();
+                let seen = Instant::now();
+                let st = ch.wait();
+                let ms = if hold { t.elapsed() } else { seen.elapsed() }.as_millis();
+                let after = get(&kmem(), "oom_nofail_scopes");
+                let ok = if hold { live == 1 && after == 0 && ms >= 3900 } else { live == 1 && after == 1 && ms < 3000 } && st.is_ok();
+                println!("knofail exit_group {name}: {} live={live} after={after} {ms} ms", if ok { "ok" } else { "BAD" });
+                if !ok { *extra += 1; knofail_bad(&format!("exit_group {name}"), format!("live={live},after={after},ms={ms}")); }
+            }
+            Err(e) => { println!("knofail exit_group {name}: BAD spawn {e}"); *extra += 1; }
+        }
+        cmd("nofail nohold 0");
+    };
+    exit_probe("with the hold", true, &mut extra);
+    // Negative control: scopes ignored, the same probes fail like the allocator did before.
+    let off = cmd("nofail 0");
+    step("off: used order 3", "nofail used 32768", ENOMEM, Some(0), Some(0), 0);
+    step("off: used class 2048", "nofail used 2048", ENOMEM, Some(0), Some(0), 0);
+    step("off: empty", "nofail empty 8192 50", ENOMEM, Some(0), Some(0), 0);
+    step("off: refill", "nofail refill", ENOMEM, Some(0), Some(0), 0);
+    step("off: atomic, pool", "nofail atomic 8192", ENOMEM, Some(0), Some(0), 0);
+    let on = cmd("nofail 1");
+    if off != 0 || on != 0 { bad += 1; }
+    // Negative control of the exit_group probe, last: the scope it leaves behind stays until the next boot.
+    exit_probe("without the hold (control)", false, &mut extra);
+    let bad = bad + extra;
+    if bad == 0 { pass("knofail", "27 probes".to_string()) } else { fail("knofail", format!("{bad} of 27 probes")) }
 }
 
 fn case_after(base_free: i64) -> u32 {
@@ -1487,6 +1769,60 @@ fn case_failinj() -> u32 {
     let _ = std::fs::write(P, "0\n");
     let m = format!("fired={cnt} errno={er} status={status:#x} {secs:.1}s sites={:?}", st());
     if status == 0 && er == 0 { pass("failinj", m) } else { fail("failinj", m) }
+}
+
+/// oomtest openbench: ns per call of open+close, fstat and stat of a cached file on the root mount, from 1 process and from one
+/// process per CPU (each with a file of its own; the mount's shared state is what they share). Median of 9 rounds of 200 ms.
+/// Timing only (perfhost.sh), no verdict.
+fn case_openbench() {
+    use std::os::unix::fs::MetadataExt;
+    let cpus = thread::available_parallelism().map_or(1, |n| n.get());
+    let path = |i: usize| format!("/home/.openbench{i}");
+    for i in 0..cpus { let _ = std::fs::write(path(i), b"x"); }
+    let round = |n: usize, op: usize| -> f64 {
+        let mut p = [0i32; 2];
+        unsafe { pipe(p.as_mut_ptr()); }
+        let mut pids = Vec::new();
+        for i in 0..n {
+            let pid = unsafe { fork() };
+            if pid == 0 {
+                let name = std::ffi::CString::new(path(i)).unwrap();
+                let f = std::fs::File::open(path(i)).unwrap();
+                let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
+                let mut st = [0u64; 64];
+                let (t, mut k) = (Instant::now(), 0u64);
+                let ns = loop {
+                    for _ in 0..64 {
+                        match op {
+                            0 => unsafe { close(open(name.as_ptr(), 0, 0)); },
+                            1 => unsafe { fstat(fd, st.as_mut_ptr() as *mut u8); },
+                            _ => { let _ = std::hint::black_box(std::fs::metadata(path(i)).map(|m| m.ino())); }
+                        }
+                    }
+                    k += 64;
+                    let e = t.elapsed().as_nanos() as u64;
+                    if e >= 200_000_000 { break e * 1000 / k; }
+                };
+                unsafe { write(p[1], &ns as *const u64 as *const u8, 8); _exit(0); }
+            }
+            pids.push(pid);
+        }
+        let mut sum = 0u64;
+        for _ in 0..n { let mut v = 0u64; unsafe { read(p[0], &mut v as *mut u64 as *mut u8, 8); } sum += v; }
+        for pid in pids { reap(pid); }
+        unsafe { close(p[0]); close(p[1]); }
+        sum as f64 / n as f64 / 1000.0
+    };
+    let mut line = "BENCH".to_string();
+    for (op, name) in ["openclose", "fstat", "stat"].iter().enumerate() {
+        for (n, tag) in [(1, "one"), (cpus, "all")] {
+            let mut v: Vec<f64> = (0..9).map(|_| round(n, op)).collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            line += &format!(" {name}_{tag}={:.1}", v[4]);
+        }
+    }
+    println!("{line}");
+    for i in 0..cpus { let _ = std::fs::remove_file(path(i)); }
 }
 
 /// sigorder (boot knob kmem.failinj=1): signals are delivered while every kernel allocation of two pages or more fails
@@ -1932,9 +2268,17 @@ fn kmem_pcache_cap() -> Option<u64> {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("knofail-linger2") {
+        thread::spawn(|| { knob_cmd("nofail linger 4000"); });
+        scope_alive();
+        thread::sleep(Duration::from_millis(100));
+        std::process::exit(0);
+    }
+    if std::env::args().nth(1).as_deref() == Some("knofail-linger") { std::process::exit(knob_cmd("nofail linger 4000")); }
     if std::env::args().nth(1).as_deref() == Some("pcbench") { case_pcbench(); return; }
     if std::env::args().nth(1).as_deref() == Some("bench") { case_bench(); return; }
     if std::env::args().nth(1).as_deref() == Some("abench") { case_abench(); return; }
+    if std::env::args().nth(1).as_deref() == Some("openbench") { case_openbench(); return; }
     if std::env::args().nth(1).as_deref() == Some("kfail-leaf") { kfail::leaf(&std::env::args().skip(2).collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("kfail") {
         let f = kfail::run(std::env::args().nth(2).as_deref());
@@ -1959,6 +2303,8 @@ fn main() {
     // opt-in only (runtests suite "oomkheap"): the kernel heap runs dry while a hog holds the rest
     if want.as_deref() == Some("kheap_pressure") { f += case_kheap_pressure(); }
     if want.as_deref() == Some("kslow") { f += case_kslow(); }
+    if want.as_deref() == Some("knofail") { f += case_knofail(); }
+    if want.as_deref() == Some("xfsnofail") { f += case_xfsnofail(&std::env::args().nth(2).unwrap_or_default()); }
     if want.as_deref() == Some("kfrag") { f += case_kfrag(); }
     // opt-in only (needs the mm.failinj=1 boot knob): runtests suite "oomfail"
     if want.as_deref() == Some("failinj") { f += case_failinj(); }

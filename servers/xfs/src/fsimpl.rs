@@ -42,14 +42,16 @@ impl XfsFs {
 fn attrs(m: &XMount, ip: &Inode) -> R<Vec<xfs_core::read::AttrEnt>> {
     if let Some(rw) = &m.rw {
         if ip.d.has_attr_fork() && ip.d.aformat != xfs_core::inode::FMT_LOCAL {
-            let g = rw.tx.lock();
-            let Some(xl) = g.as_ref() else { return Err(fscore::EIO) };
-            match xfs_log::attr::attr_list(xl, ip.ino) {
-                Ok(v) => return Ok(v.into_iter().map(|a| xfs_core::read::AttrEnt { name: a.name, value: a.value, flags: a.flags }).collect()),
-                // a form the writer does not know (da-node, btree fork): it refuses to change it, so the home blocks are current
-                Err(LogError::Unsupported(_)) => {}
-                Err(e) => return Err(Errno(xfs_log::ops_ns::errno(&e))),
-            }
+            let r = rw.locked(true, |g| {
+                let Some(xl) = g.as_ref() else { return Err(fscore::EIO) };
+                match xfs_log::attr::attr_list(xl, ip.ino) {
+                    Ok(v) => Ok(Some(v.into_iter().map(|a| xfs_core::read::AttrEnt { name: a.name, value: a.value, flags: a.flags }).collect())),
+                    // a form the writer does not know (da-node, btree fork): it refuses to change it, so the home blocks are current
+                    Err(LogError::Unsupported(_)) => Ok(None),
+                    Err(e) => Err(Errno(xfs_log::ops_ns::errno(&e))),
+                }
+            }).map_err(|e| Errno(-e))??;
+            if let Some(v) = r { return Ok(v); }
         }
     }
     m.fs.attr_list(ip).map_err(ferr)

@@ -1045,9 +1045,9 @@ pub(crate) fn attach(port: u32, mount_point: &'static str, ro: bool) {
 }
 
 /// First half of the unmount's detach, run BEFORE F2FS_MOUNTS is taken: the mount leaves the fscore registry.
-/// `unregister` takes the registry's write lock, which an open in flight holds for reading while it waits for
-/// F2FS_MOUNTS (`with_direct_open` -> `Serve::open_direct` -> `FileOps::open` -> `with_mount`): calling it under
-/// F2FS_MOUNTS deadlocked an unmount against any concurrent open.
+/// An open in flight (`with_direct_open` -> `Serve::open_direct` -> `FileOps::open` -> `with_mount`) waits for F2FS_MOUNTS.
+/// It once held the registry's read lock meanwhile, and `unregister` (a writer) under F2FS_MOUNTS deadlocked against it. It
+/// holds only an Arc now; the order stays, so that no new open finds the mount once its teardown starts.
 pub(crate) fn unregister_early(port: u32) -> Option<Arc<fscore::serve::Serve>> {
     let sv = fscore::serve::get(port)?;
     fscore::serve::unregister(port);

@@ -310,12 +310,20 @@ def step_triggers(var, arch):
         check(f"steps_due_after_{kind}_change", got == want, f"due {sorted(got)}, want {sorted(want)}")
 
 
+def rules_result(proc):
+    out = proc.communicate()[0].splitlines()
+    for l in out:
+        if l.startswith("NOT RUN"):
+            print(l, flush=True)
+    check("step_cache_rules", proc.returncode == 0, "\n".join(l for l in out if not l.startswith(("PASS", "NOT RUN"))))
+
+
 def main(argv):
     full = "--full" in argv
     rest = [a for a in argv if a != "--full"]
     arch = rest[0] if rest else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
-    r = subprocess.run([sys.executable, os.path.join(SRC, "scripts/stepcache_test.py")], capture_output=True, text=True, errors="replace")
-    check("step_cache_rules", r.returncode == 0, "\n".join(l for l in (r.stdout + r.stderr).splitlines() if not l.startswith("PASS")))
+    rules = subprocess.Popen([sys.executable, os.path.join(SRC, "scripts/stepcache_test.py")], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, errors="replace")   # beside the first build
     r = subprocess.run([os.path.join(SRC, "scripts/test-build-guards.sh")], capture_output=True, text=True, errors="replace")
     check("build_script_guards", r.returncode == 0, r.stdout + r.stderr)
 
@@ -337,6 +345,7 @@ def main(argv):
             env["LEANDROS_M5_SHIP"] = ship
         b = Build(var, arch, full, **env)
         check("first_build", b.rc == 0)
+        rules_result(rules)
         if b.rc:
             return 1
         before = images(var, arch)
@@ -356,6 +365,13 @@ def main(argv):
         with open(os.path.join(var, f"target/final-{arch}/kernel"), "rb") as f:
             check("new_tag_is_in_the_kernel", b"fastbuild-2\0" in f.read())
 
+        if not full:
+            # From here on without link-time optimisation: a kernel takes 5 to 15 s in place of 50. What cargo and the build
+            # script compile and link again does not depend on it. --full keeps the shipped profile all the way.
+            env["CARGO_PROFILE_RELEASE_LTO"] = "off"
+            if arch == "x86_64":   # arch/x86_64/src/cpufreq.rs names local labels of its global_asm!: one object file
+                env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "1"
+            check("build_without_lto", Build(var, arch, full, **env).rc == 0)
         append(var, "kernel/src/buildtag.rs", "\n// touched\n")
         b = Build(var, arch, full, **env)
         check("kernel_change_compiles_only_the_kernel", b.rc == 0 and b.crates == ["kernel"], b.crates)
@@ -388,6 +404,9 @@ def main(argv):
                 check("direct_linker_script_change_reaches_the_shipped_kernel", b.rc == 0 and b"fastbuild_probe" in f.read()
                       and changed == want, changed)
     finally:
+        if rules.returncode is None:
+            rules.kill()
+            rules.wait()
         shutil.rmtree(var, ignore_errors=True)
     print("fastbuildtest: " + ("FAIL" if fails else "PASS"))
     return 1 if fails else 0

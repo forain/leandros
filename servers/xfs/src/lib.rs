@@ -32,7 +32,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 use xfs_log::{LogError, XLog};
 use xfs_core::attr::{ATTR_INCOMPLETE, ATTR_PARENT, ATTR_ROOT, ATTR_SECURE};
@@ -44,6 +44,7 @@ const BLOCK: usize = 4096;
 const ENOENT: i32 = -2;
 const EIO: i32 = -5;
 const ENXIO: i32 = -6;
+const EAGAIN: i32 = -11;
 const EBADF: i32 = -9;
 const ENOMEM: i32 = -12;
 const EACCES: i32 = -13;
@@ -329,12 +330,13 @@ impl XMount {
             // home yet), so a miss reads it as the log writer sees it, and inserts the snapshot BEFORE it lets the
             // mutex go: a setattr replaces the snapshot under the same mutex, so a stale copy can never land after it.
             if self.fs.sb.agcount == 0 { return Err(EUCLEAN); }
-            let mut g = rw.tx.lock();
-            let Some(xl) = g.as_mut() else { return Err(EIO) };
-            let raw = xl.inode_view(ino).map_err(|e| -xfs_log::ops_ns::errno(&e))?;
-            let ip = Arc::new(Inode::from_view(&self.fs.sb, ino, raw).map_err(errno_of)?);
-            self.cache_put(ino, ip.clone());
-            return Ok(ip);
+            return rw.locked(true, |g| {
+                let Some(xl) = g.as_mut() else { return Err(EIO) };
+                let raw = xl.inode_view(ino).map_err(|e| -xfs_log::ops_ns::errno(&e))?;
+                let ip = Arc::new(Inode::from_view(&self.fs.sb, ino, raw).map_err(errno_of)?);
+                self.cache_put(ino, ip.clone());
+                Ok(ip)
+            })?;
         }
         let ip = Arc::new(self.fs.iget_unchecked(ino).map_err(errno_of)?);
         self.cache_put(ino, ip.clone());
@@ -426,6 +428,11 @@ fn get_tree_rw(dev_idx: usize, knobs: Knobs) -> core::result::Result<Mounted, i3
     }
     // The owned fence goes up before the gate reads anything: from here on nobody else can change the volume. It is
     // lifted by `Drop` of the log writer (or of this token) on every path below that does not end in a mount.
+    // The reserve for the allocations made under the transaction mutex (design orch/designs/xfslog-mem.md): no memory, no mount.
+    let Some(pool) = kenv::nopool_new(rw::POOL_BLOCKS) else {
+        kenv::log("[XFS] read-write mount refused: no memory for the transaction reserve\n");
+        return Err(ENOMEM);
+    };
     let owner = kenv::fence_owned(dev_idx);
     let blk = SharedBlk::new(dev_idx, knobs.cache_mb, BTreeMap::new());
     let sb = match xfs_log::rwgate::rw_gate(&blk) {
@@ -451,7 +458,7 @@ fn get_tree_rw(dev_idx: usize, knobs: Knobs) -> core::result::Result<Mounted, i3
         kenv::log("[XFS] read-write mount refused: the unlinked lists cannot be processed\n");
         return Err(EROFS);
     }
-    let m = Arc::new(XMount { fs, rw: Some(rw::Rw::new(xl)), icache: Mutex::new(BTreeMap::new()), chunks: Mutex::new(BTreeMap::new()) });
+    let m = Arc::new(XMount { fs, rw: Some(rw::Rw::new(xl, pool)), icache: Mutex::new(BTreeMap::new()), chunks: Mutex::new(BTreeMap::new()) });
     kenv::log("[XFS] mounted READ-WRITE (xfs.rw=1), ");
     kenv::log_dec(m.fs.sb.agcount as u64);
     kenv::log(" AGs, owned write fence up\n");

@@ -104,6 +104,7 @@ import select
 import threading
 import platform
 import shutil
+import signal
 
 # LEANDROS_RUN_ID scopes every host-side path this driver owns, so two trees
 # (or two agents) can each drive their own QEMU on one machine. Unset, the
@@ -1448,12 +1449,24 @@ def _pid_alive(pid):
         return True
 
 
+_started = {}   # pid -> Popen of every QEMU this process started
+
+
+def _exit_code(pid):
+    """Exit code of a QEMU that this process started and that has ended (negative: the signal), else None. Asking reaps
+    it: without /proc (macOS) a dead child looks alive until then."""
+    return _started[pid].poll() if pid in _started else None
+
+
+def _ended(pid):
+    return _exit_code(pid) is not None or not _pid_alive(pid)
+
+
 def _qemu_pid():
     try:
         with open(PID_FILE) as f:
             pid = int(f.read().strip())
-        os.kill(pid, 0)
-        return pid if _pid_alive(pid) else None
+        return None if _ended(pid) else pid
     except (FileNotFoundError, ProcessLookupError, ValueError, PermissionError):
         return None
 
@@ -1594,6 +1607,7 @@ def cmd_start(arch="aarch64", mode="uefi", venus=False, virgl=False):
         close_fds=True,
         env=_qemu_env(qemu_cmd),
     )
+    _started[proc.pid] = proc
     with open(PID_FILE, "w") as f:
         f.write(str(proc.pid))
     _hold_host_awake(proc.pid)
@@ -2236,8 +2250,16 @@ def cmd_run(command, timeout=120, arch=None):
     sys.exit(124 if r["status"] == "timeout" else 125)
 
 
+class MonitorLost(ConnectionError):
+    """QEMU closed its monitor. `sent`: the command had been handed over before that."""
+    def __init__(self, command, sent):
+        super().__init__(f"QEMU closed its monitor {'during' if sent else 'before'} the command {command!r}")
+        self.sent = sent
+
+
 def _monitor_send(command, timeout=10):
-    """Send a QEMU monitor command, return stripped response."""
+    """Send a QEMU monitor command, return stripped response. MonitorLost when QEMU closes the connection before the
+    answer is complete."""
     s = _connect_with_retry(MONITOR_SOCK)
     if s is None:
         return "ERROR: cannot connect to monitor"
@@ -2247,12 +2269,13 @@ def _monitor_send(command, timeout=10):
     time.sleep(0.4)
     try:
         while select.select([s], [], [], 0.2)[0]:
-            s.recv(4096)
-    except Exception:
-        pass
-
-    s.setblocking(True)
-    s.sendall((command + "\n").encode())
+            if not s.recv(4096):
+                raise MonitorLost(command, False)
+        s.setblocking(True)
+        s.sendall((command + "\n").encode())
+    except (BrokenPipeError, ConnectionResetError, MonitorLost):
+        s.close()
+        raise MonitorLost(command, False) from None
     s.setblocking(False)
 
     buf = b""
@@ -2262,12 +2285,15 @@ def _monitor_send(command, timeout=10):
             try:
                 chunk = s.recv(4096)
                 if not chunk:
-                    break
+                    raise ConnectionResetError
                 buf += chunk
                 if b"(qemu)" in _strip_ansi(buf):
                     break
             except BlockingIOError:
                 pass
+            except ConnectionResetError:
+                s.close()
+                raise MonitorLost(command, True) from None
     s.close()
     cleaned = _strip_ansi(buf).decode("utf-8", errors="replace")
     # Remove the echoed command from the response
@@ -2554,27 +2580,78 @@ def _vnc_grab_ppm(port, path, timeout=30):
         f.write(fb)
 
 
+def _wait_ended(pid, secs):
+    end = time.time() + secs
+    while not _ended(pid):
+        if time.time() > end:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def _own_end(pid):
+    """What is known about a QEMU that ended without being told to."""
+    code = _exit_code(pid)
+    how = "" if code is None else f", {'signal ' + str(-code) if code < 0 else 'exit code ' + str(code)}"
+    try:
+        with open(QEMU_STDERR_LOG, "rb") as f:
+            err = f.read()[-600:].decode(errors="replace").strip()
+    except OSError:
+        err = ""
+    return f"QEMU (PID {pid}) ended by itself{how}" + (f"; its stderr: {err}" if err else "")
+
+
+def hard_kill(meanwhile=None):
+    """Cut the power: SIGKILL, then wait until QEMU has ended (it holds the locks on the images until its last thread is
+    done, which takes seconds on a host with a slow disk). meanwhile: called right after the kill.
+    Returns None, or the reason why this was no power cut: QEMU had ended by itself before. The caller has to fail then.
+
+    Not followed by cmd_stop(): the monitor of a killed QEMU still accepts a connection while the last threads end, and
+    then drops it (BrokenPipeError, ConnectionResetError on the Pis)."""
+    try:
+        with open(PID_FILE) as f:
+            pid = int(f.read().strip())
+    except (FileNotFoundError, ValueError):
+        return "no QEMU to kill: none was started, or it was stopped before"
+    ours = False
+    if not _ended(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+            ours = True
+        except ProcessLookupError:
+            pass
+    if meanwhile:
+        meanwhile()
+    if not _wait_ended(pid, 60):
+        raise RuntimeError(f"QEMU (PID {pid}) still runs 60 s after SIGKILL")
+    try:
+        os.unlink(PID_FILE)
+    except FileNotFoundError:
+        pass
+    # A QEMU that was already on its way out keeps its own exit code, also when the SIGKILL still reached it.
+    return None if ours and _exit_code(pid) in (None, -signal.SIGKILL) else _own_end(pid)
+
+
 def cmd_stop():
     pid = _qemu_pid()
     if pid is None:
         print("QEMU not running.")
         return
-    _monitor_send("quit")
+    try:
+        told = not _monitor_send("quit").startswith("ERROR: cannot connect")
+    except MonitorLost as e:
+        told = e.sent   # a connection closed after `quit` is the answer to it
     # Wait for QEMU to really exit: it holds the write lock on the disk images
     # until then, and the next boot of the same image fails with 'Failed to get
     # "write" lock'.
-    def _gone():
-        return not _pid_alive(pid)
     for sig, wait in ((None, 10), (15, 10), (9, 10)):
         if sig:
+            told = True
             try:
                 os.kill(pid, sig)
             except ProcessLookupError:
                 break
-        end = time.time() + wait
-        while time.time() < end and not _gone():
-            time.sleep(0.1)
-        if _gone():
+        if _wait_ended(pid, wait):
             break
     for f in [PID_FILE, _scratch_home("aarch64"), _scratch_home("x86_64")]:
         try:
@@ -2582,6 +2659,8 @@ def cmd_stop():
         except FileNotFoundError:
             pass
     _cleanup_socks()
+    if not told:
+        raise RuntimeError(_own_end(pid) + ", before it was told to quit")
     print("QEMU stopped.")
 
 

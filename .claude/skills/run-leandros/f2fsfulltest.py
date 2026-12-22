@@ -14,7 +14,7 @@ Exit 0 iff all pass.
 console text, the scan output and a directory listing of the missing keys under DIR.
 """
 import imgclone
-import os, random, re, shutil, signal, subprocess, sys, time
+import os, random, re, shutil, subprocess, sys, time
 import hostclean
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -96,10 +96,9 @@ def main(argv):
         return driver.serial_run(c, timeout=t, arch=arch)["output"]
 
     def hard_kill():
-        pid = driver._qemu_pid()
-        if pid:
-            os.kill(pid, signal.SIGKILL); time.sleep(1)
-        driver.cmd_stop()
+        why = driver.hard_kill()
+        if why:
+            fails.append(why)
 
     def mount():
         return "MOUNT_OK" in run(f"mkdir -p /mnt/cr && mount -t f2fs LABEL={cr.LABEL} /mnt/cr && echo MOUNT_OK", 120)

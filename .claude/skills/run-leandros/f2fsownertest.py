@@ -30,10 +30,8 @@ import os
 import hostclean
 import re
 import shutil
-import signal
 import subprocess
 import sys
-import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -140,11 +138,9 @@ def _main(argv):
         return driver.serial_run(c, timeout=t, arch=arch)["output"]
 
     def hard_kill():
-        pid = driver._qemu_pid()
-        if pid:
-            os.kill(pid, signal.SIGKILL)
-            time.sleep(1)
-        driver.cmd_stop()
+        why = driver.hard_kill()
+        if why:
+            fails.append(why)
 
     def mount():
         o = run(f"mkdir -p /mnt/ck && mount -t f2fs LABEL={LABEL} /mnt/ck && echo MOUNT_OK", 120)
@@ -487,7 +483,7 @@ def _main(argv):
                 fails.append(f"ro: poweroff did not log the failed umount checkpoint: {text[-300:]!r}")
         else:
             fails.append("ro: mount failed")
-        hard_kill()
+        driver.hard_kill()   # its result does not matter: after `poweroff` QEMU may have ended by itself
         cmdline("")
         ok, detail = fsck(img)
         if re.search(r"checkpoint ver (?!1 )\d+ \(clean\)", detail):   # ver 1 = mkfs; nothing may have been committed

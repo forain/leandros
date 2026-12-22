@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Host test of stepcache.py: every kind of input and every kind of damage to an output runs the step again, and nothing
-else does. Works in a small tree of its own. Usage: stepcache_test.py"""
+else does. Works in a small tree of its own. A check that this system cannot do is printed as NOT RUN with the reason.
+Usage: stepcache_test.py"""
+import concurrent.futures
+import contextlib
+import io
 import os
 import re
 import shutil
@@ -8,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 fails = 0
@@ -15,8 +20,12 @@ fails = 0
 
 def check(name, ok, detail=""):
     global fails
-    print(("PASS " if ok else "FAIL ") + name + ("" if ok else ": " + str(detail)[-400:]), flush=True)
+    print(("PASS " if ok else "FAIL ") + name + ("" if ok else ": " + (str(detail).strip()[-400:] or "no output")), flush=True)
     fails += not ok
+
+
+def not_run(name, reason):
+    print(f"NOT RUN {name}: {reason}", flush=True)
 
 
 class Tree:
@@ -85,17 +94,31 @@ class Tree:
 
 
 def main():
+    global fails
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as d:
         d = os.path.realpath(d)
-        os.mkdir(d + "/plain")
-        rules(d + "/plain")
+        os.makedirs(d + "/a/plain")
         # The farm enters a tree through a link: the steps get that name, cargo and getcwd() give the real one.
-        os.mkdir(d + "/real")
-        os.symlink("real", d + "/link")
-        print("the same in a tree behind a link:")
-        rules(d + "/link")
+        os.makedirs(d + "/b/real")
+        os.symlink("real", d + "/b/link")
+        with concurrent.futures.ProcessPoolExecutor(2) as pool:   # nearly all the time is Python starting
+            for title, r in [(None, pool.submit(told, d + "/a/plain")),
+                             ("the same in a tree behind a link:", pool.submit(told, d + "/b/link"))]:
+                text, bad = r.result()
+                print("\n".join(filter(None, (title, text.rstrip()))), flush=True)
+                fails += bad
     print("stepcache_test: " + ("FAIL" if fails else "PASS"))
     return 1 if fails else 0
+
+
+def told(top):
+    """rules() in a process of its own -> (what it printed, number of failures)"""
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        try:
+            rules(top)
+        except Exception:   # what was printed until then must not be lost
+            check("rules_run_to_the_end", False, traceback.format_exc())
+    return out.getvalue(), fails
 
 
 def rules(top):
@@ -187,6 +210,22 @@ def rules(top):
             ran, out = t.step()
             check("runs_after_a_library_of_the_compiler_changed", ran is True and "compiler" in out, out)
             check("then_skipped_again_library", t.step()[0] is False)
+    else:   # a program cannot be copied away from its libraries here: otool says what it is told
+        t.write(t.ext + "/lib/libLLVM.dylib", "1")
+        t.write(t.ext + "/tools/otool", f"#!/bin/sh\necho \"$2:\"\ncase \"$2\" in */clang) printf '\\t{t.ext}/lib/libLLVM.dylib (compatibility version 1.0.0)\\n';; esac\n", 0o755)
+        t.step()
+        check("skipped_with_a_library", t.step()[0] is False)
+        t.write(t.ext + "/lib/libLLVM.dylib", "2")
+        ran, out = t.step()
+        check("runs_after_a_library_of_the_compiler_changed", ran is True and "compiler" in out, out)
+        check("then_skipped_again_library", t.step()[0] is False)
+        real = subprocess.run(["rustup", "which", "rustc"], cwd=os.path.dirname(HERE), capture_output=True, text=True, errors="replace").stdout.strip() if shutil.which("rustup") else ""
+        if real:
+            r = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {HERE!r}); import stepcache; print(stepcache.loaded_libraries({os.path.realpath(real)!r}))"],
+                               capture_output=True, text=True, errors="replace")
+            check("the_libraries_of_the_real_rustc_are_found", "librustc_driver" in r.stdout, r.stdout + r.stderr)
+        else:
+            not_run("the_libraries_of_the_real_rustc_are_found", "no rustup")
     t.write(t.ext + "/fake/otool", "#!/bin/sh\necho \"$2:\"\ncase \"$2\" in */prog) printf '\\t@rpath/libA.dylib (compatibility version 1.0.0)\\n"
             "\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\\n';; */libA.dylib) printf '\\t@loader_path/libB.dylib (compatibility version 1.0.0)\\n';; esac\n", 0o755)
     for f in ("mac/bin/prog", "mac/lib/libA.dylib", "mac/lib/libB.dylib"):
@@ -277,22 +316,29 @@ def rules(top):
         if meanwhile:
             meanwhile()
         r = t.tool("record", "pack", **env)
-        return True if not (r.stdout + r.stderr).strip() else r.stdout + r.stderr
-    check("traced_first_run", pack() is True)
+        return r.returncode or r.stdout + r.stderr   # what `record` said, "" when all is well
+
+    def packs(name, **env):
+        said = pack(**env)
+        check(name, said is not False and not str(said).strip(), "the step was skipped" if said is False else said)
+    packs("traced_first_run")
     check("traced_second_is_skipped", pack() is False)
     for name, change in (("read_file", edit("data/a", "2\n")), ("absent_file_appears", edit("data/b")),
                          ("directory_listing", edit("data/list/y")), ("own_source", lambda: open(t.path("packer.py"), "a").write("#\n"))):
         change()
-        check(f"traced_runs_after_{name}", pack() is True)
+        packs(f"traced_runs_after_{name}")
         check(f"traced_skipped_again_{name}", pack() is False)
     t.write("data/a", "3\n")
     check("traced_change_during_the_run_is_not_recorded", "not recorded" in str(pack(meanwhile=edit("data/a", "4\n"))))
     check("traced_removal_during_the_run_is_not_recorded", "not recorded" in str(pack(meanwhile=lambda: os.unlink(t.path("data/a")))))
     t.write("data/a", "3\n")
-    check("traced_run_after_that", pack() is True)
-    check("traced_runs_after_variable", pack(PACK="1") is True)
+    packs("traced_run_after_that")
+    packs("traced_runs_after_variable", PACK="1")
 
-    if shutil.which("strace"):   # the audit names what a step read and did not declare, and only that
+    if not shutil.which("strace"):
+        not_run("audit_*", "strace is Linux only, and so is LEANDROS_STEP_AUDIT; steps are recorded without it"
+                if sys.platform == "darwin" else "no strace")
+    else:   # the audit names what a step read and did not declare, and only that
         def audited(cmd, *opts):
             t.tool("check", "au", *opts, "--out", "au.out", "--", cmd)
             log = t.path("target/steps/au.strace")
