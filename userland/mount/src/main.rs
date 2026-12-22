@@ -115,6 +115,8 @@ unsafe fn cmd_mount_all() {
 
 /// mount(2) MS_RDONLY.
 const MS_RDONLY: usize = 1;
+/// mount(2) MS_NOSUID.
+const MS_NOSUID: usize = 2;
 /// errno EROFS.
 const EROFS: i32 = 30;
 /// errno EACCES.
@@ -184,7 +186,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             rw_explicit = true;
         } else if ceq(a, b"-o\0") && i + 1 < argc {
             i += 1;
-            // Comma-separated: ro, rw, remount.
+            // Comma-separated: ro, rw, remount, nosuid, suid.
             let mut o = arg(argv, argc, i);
             loop {
                 let mut n = 0usize;
@@ -193,6 +195,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 if w == b"ro" { flags |= MS_RDONLY; }
                 else if w == b"rw" { flags &= !MS_RDONLY; rw_explicit = true; }
                 else if w == b"remount" { flags |= MS_REMOUNT; }
+                else if w == b"nosuid" { flags |= MS_NOSUID; }
+                else if w == b"suid" { flags &= !MS_NOSUID; }
                 else if n == 0 {
                     // an empty word ("ro," or "a,,b") is skipped, as mount(8) does
                 } else {

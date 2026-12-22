@@ -22,7 +22,7 @@ oracle() { # NAME: Linux-replayed reference of $out/NAME.img
   echo "$n ready"
 }
 for i in 1 2 3; do
-  [ -f "$XFS_IMG_DIR/xdirty-$i.img" ] || continue
+  [ -f "$XFS_IMG_DIR/xdirty-$i.img" ] || { echo "xdirty-$i: no $XFS_IMG_DIR/xdirty-$i.img, left out"; continue; }
   cp --sparse=always "$XFS_IMG_DIR/xdirty-$i.img" "$out/xdirty-$i.img"; oracle "xdirty-$i"
 done
 # crash images

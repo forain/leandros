@@ -1,7 +1,7 @@
 # Shared helpers for the XFS image factory and oracles (design: orch/designs/xfs.md, G0).
 # Linux tools are oracles only; nothing here is part of the OS.
 set -u
-XFS_IMG_DIR="${XFS_IMG_DIR:-$HOME/xfsimg}"
+XFS_IMG_DIR="${XFS_IMG_DIR:-${XFSIMG:-$HOME/xfsimg}}"
 XFS_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Version string of the real /data (read-only xfs_info/xfs_db, 2026-12-06).
 XFS_VERSION_EXPECT='V5,NLINK,DIRV2,ATTR,ALIGN,LOGV2,EXTFLG,MOREBITS,LAZYSBCOUNT,PROJID32BIT,CRC,FTYPE,FINOBT,SPARSE_INODES,RMAPBT,REFLINK,INOBTCNT,BIGTIME,NREXT64,EXCHANGE,PARENT'

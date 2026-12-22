@@ -676,9 +676,10 @@ pub static WB_NOMEM: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 /// Pages per batch without memory for the buffers: the arrays live on the stack.
 pub const WB_SMALL: usize = 8;
 
-/// What one [`writeback_pass`] did, in pages. `deferred`: the filesystem wants them later (EAGAIN), they stay dirty.
+/// What one [`writeback_pass`] did, in pages. `deferred`: the filesystem wants them later (EAGAIN), they stay dirty. `err`: the
+/// first error of a failed page (it is clean now, its data is lost). `killed`: a fatal signal ended a killable pass early.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct Pass { pub written: usize, pub failed: usize, pub deferred: usize }
+pub struct Pass { pub written: usize, pub failed: usize, pub deferred: usize, pub err: Option<Errno>, pub killed: bool }
 
 /// One pass over the files with keys in `lo..=hi`: every page that is dirty when it begins is written once (at most
 /// about `max`; `mapped`: also pages a shared mapping holds). Never holds a cache lock across a filesystem call.
@@ -689,7 +690,9 @@ pub struct Pass { pub written: usize, pub failed: usize, pub deferred: usize }
 /// cannot keep it from the colder ones after them.
 ///
 /// Needs no memory: without any for the full batch it works in batches of [`WB_SMALL`].
-pub fn writeback_pass(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> Pass {
+pub fn writeback_pass(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> Pass { pass(fm, lo, hi, max, mapped, false) }
+
+fn pass(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool, killable: bool) -> Pass {
     if fm.policy != WritePolicy::Back || max == 0 { return Pass::default(); }
     // The common fsync: nothing, or a few pages, are dirty. Neither needs the 64-page heap buffers (two 2 KiB
     // allocations and their clearing for every call); the stack batch of WB_SMALL is the same code.
@@ -701,10 +704,10 @@ pub fn writeback_pass(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> Pa
         if !wb_nomem() && hb.try_reserve_exact(WB_BATCH).is_ok() && hp.try_reserve_exact(WB_BATCH).is_ok() {
             hb.resize(WB_BATCH, WbPage::EMPTY);
             hp.resize(WB_BATCH, NO_PAGE);
-            return pass_in(fm, scan, max, &mut hb, &mut hp);
+            return pass_in(fm, scan, max, killable, &mut hb, &mut hp);
         }
     }
-    pass_in(fm, scan, max, &mut [WbPage::EMPTY; WB_SMALL], &mut [NO_PAGE; WB_SMALL])
+    pass_in(fm, scan, max, killable, &mut [WbPage::EMPTY; WB_SMALL], &mut [NO_PAGE; WB_SMALL])
 }
 
 const NO_PAGE: DirtyPage = DirtyPage { pgoff: 0, frame_va: 0, len: 0 };
@@ -712,12 +715,13 @@ const NO_PAGE: DirtyPage = DirtyPage { pgoff: 0, frame_va: 0, len: 0 };
 const _: () = assert!(WB_BATCH <= 64);
 
 /// [`writeback_pass`] with the caller's buffers (equally long, at most 64).
-fn pass_in(fm: &Fm, mut scan: WbScan, max: usize, buf: &mut [WbPage], pages: &mut [DirtyPage]) -> Pass {
+fn pass_in(fm: &Fm, mut scan: WbScan, max: usize, killable: bool, buf: &mut [WbPage], pages: &mut [DirtyPage]) -> Pass {
     let mut r = Pass::default();
     let cap = buf.len().min(max);
     // The file the position is in, once the pass has begun to write it.
     let mut cur = None;
     while r.written + r.failed < max {
+        if killable && fm.store.fatal() { r.killed = true; break; }
         // Not "done": the caller must not report pages as written that were never looked at.
         let Some(n) = fm.store.take_dirty_from(&scan, &mut buf[..cap]) else { r.deferred += 1; break };
         if n == 0 { break; }
@@ -760,6 +764,7 @@ fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], r: &mut Pass)
                 // Linux: a failed page is marked clean with the error recorded (EAGAIN: retry later).
                 Err(e) if was_live && *e == EAGAIN => { st.writeback_done(d, false); r.deferred += 1; }
                 Err(e) if was_live => {
+                    r.err.get_or_insert(*e);
                     fm.maps.get(ino).err.set(*e);
                     fm.maps.sb.set(*e);
                     st.writeback_done(d, true);
@@ -795,16 +800,25 @@ const MAX_PASSES: usize = 64;
 /// some of the pages are not written because the filesystem kept deferring them; the caller must report an error and
 /// must not drop them.
 #[must_use]
-pub fn writeback_all(fm: &Fm, lo: u64, hi: u64) -> bool {
+pub fn writeback_all(fm: &Fm, lo: u64, hi: u64) -> bool { writeback_all_pass(fm, lo, hi, false).deferred == 0 }
+
+/// [`writeback_all`] with what became of the pages: `deferred` not 0: the filesystem kept deferring some; `err`: pages that could
+/// not be written; `killable`: a fatal signal of the caller ends it (`killed`).
+pub fn writeback_all_pass(fm: &Fm, lo: u64, hi: u64, killable: bool) -> Pass {
+    let mut r = Pass::default();
     let mut stuck = 0u32;
     for _ in 0..MAX_PASSES {
-        let p = writeback_pass(fm, lo, hi, usize::MAX, true);
-        if p.deferred == 0 { return true; }
+        let p = pass(fm, lo, hi, usize::MAX, true, killable);
+        r.written += p.written;
+        r.failed += p.failed;
+        r.err = r.err.or(p.err);
+        (r.deferred, r.killed) = (p.deferred, p.killed);
+        if p.deferred == 0 || p.killed { break; }
         stuck = if p.written + p.failed == 0 { stuck + 1 } else { 0 };
-        if stuck >= 4 { return false; }
+        if stuck >= 4 { break; }
         fm.store.wait();
     }
-    false
+    r
 }
 
 /// Writeback of every file of the mount (the background worker's unit of work).
