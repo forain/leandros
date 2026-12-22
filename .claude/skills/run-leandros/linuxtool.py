@@ -29,7 +29,7 @@ MIRROR = "https://dl-cdn.alpinelinux.org/alpine"
 ROOTS = ["busybox-static", "attr", "acl", "musl", "f2fs-tools", "xfsprogs", "xfsprogs-extra", "e2fsprogs", "e2fsprogs-extra"]
 SKIP_PKGS = {"busybox", "busybox-binsh", "alpine-baselayout", "alpine-baselayout-data", "alpine-keys", "apk-tools",
              "alpine-release", "scanelf", "ssl_client"}
-MODULES = ["virtio_pci", "virtio_blk", "f2fs", "xfs", "ext4", "loop"]
+MODULES = ["virtio_pci", "virtio_blk", "f2fs", "xfs", "ext4", "loop", "vfat", "exfat", "nls_cp437", "nls_utf8", "nls_ascii", "nls_iso8859_1"]
 CONSOLE = {"x86_64": "ttyS0", "aarch64": "ttyAMA0"}
 
 
@@ -232,7 +232,7 @@ def prepare(arch=None):
     if not files:
         raise InfraError(f"no lock entry for {arch}")
     key = hashlib.sha256(json.dumps(files, sort_keys=True).encode() + hashlib.sha256(INIT.encode()).digest()
-                         + b"v1").hexdigest()[:16]
+                         + ",".join(MODULES).encode() + b"v1").hexdigest()[:16]
     d = os.path.join(CACHE, arch)
     os.makedirs(d, exist_ok=True)
     kern, ird, info = (os.path.join(d, f"vmlinuz-{key}"), os.path.join(d, f"initramfs-{key}.gz"),
