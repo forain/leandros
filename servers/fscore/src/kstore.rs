@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use mm::pagecache as pc;
 
-use crate::filemap::{PageStore, Run, WbPage, PG};
+use crate::filemap::{PageStore, Run, WbPage, WbScan, PG};
 
 pub struct KStore;
 pub static KSTORE: KStore = KStore;
@@ -78,6 +78,12 @@ impl PageStore for KStore {
     fn take_dirty_into(&self, lo: u64, hi: u64, mapped: bool, out: &mut [WbPage]) -> usize {
         let mut n = 0usize;
         pc::take_dirty_with(lo, hi, mapped, out.len(), &mut |d| { out[n] = to_wb(&d); n += 1; })
+    }
+    fn wb_epoch(&self) -> u64 { pc::wb_epoch_next() }
+    fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> Option<usize> {
+        let mut n = 0usize;
+        let s = pc::DirtyScan { key: s.key, pgoff: s.pgoff, end: s.end, hi: s.hi, mapped: s.mapped, epoch: s.epoch };
+        Some(pc::take_dirty_from(&s, out.len(), &mut |d| { out[n] = to_wb(&d); n += 1; }))
     }
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { pc::still_dirty(key, pg, phys) }
     fn mkclean(&self, batch: &[WbPage]) {

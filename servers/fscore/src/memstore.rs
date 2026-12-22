@@ -9,12 +9,13 @@ use crate::filemap::*;
 
 #[derive(Clone, Copy)]
 struct P { phys: usize, token: u32, filling: bool, stale: bool, dirty: bool, seq: u16 }
-struct F { size: Option<u64>, pages: BTreeMap<u64, P>, ra_next: u64, ra_win: usize }
+struct F { dirty_epoch: u64, size: Option<u64>, pages: BTreeMap<u64, P>, ra_next: u64, ra_win: usize }
 struct Inner {
     files: BTreeMap<u64, F>,
     used: Vec<bool>,
     refs: BTreeMap<usize, u32>,
     next_token: u32,
+    epoch: u64,
 }
 
 pub struct MemStore {
@@ -25,6 +26,8 @@ pub struct MemStore {
     pub dirty_limit: core::sync::atomic::AtomicUsize,
     /// Fault injection: `copy_from` copies half and reports the rest as not copied.
     pub fail_copy_from: core::sync::atomic::AtomicBool,
+    /// Test knob: `take_dirty_from` cannot tell (a module on an old kernel).
+    pub scan_refused: core::sync::atomic::AtomicBool,
     pub stat_fills: core::sync::atomic::AtomicUsize,
     pub stat_fill_pages: core::sync::atomic::AtomicUsize,
 }
@@ -35,8 +38,8 @@ impl MemStore {
         let arena = alloc::vec![0u8; (pages + 1) * PG];
         let base = (arena.as_ptr() as usize + PG - 1) & !(PG - 1);
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
-            refs: BTreeMap::new(), next_token: 1 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
-            fail_copy_from: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
+            refs: BTreeMap::new(), next_token: 1, epoch: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
+            fail_copy_from: Default::default(), scan_refused: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
     }
     fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
     fn unref(&self, g: &mut Inner, phys: usize) {
@@ -63,7 +66,7 @@ impl PageStore for MemStore {
     fn file_size(&self, key: u64) -> Option<u64> { self.inner.lock().files.get(&key).and_then(|f| f.size) }
     fn set_size(&self, key: u64, size: u64) {
         let mut g = self.inner.lock();
-        let f = g.files.entry(key).or_insert(F { size: None, pages: BTreeMap::new(), ra_next: u64::MAX, ra_win: 0 });
+        let f = g.files.entry(key).or_insert(F { dirty_epoch: 0, size: None, pages: BTreeMap::new(), ra_next: u64::MAX, ra_win: 0 });
         f.size = Some(size);
     }
     fn note_size(&self, key: u64, size: u64) {
@@ -206,8 +209,11 @@ impl PageStore for MemStore {
     }
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool {
         let mut g = self.inner.lock();
-        let Some(p) = g.files.get_mut(&key).and_then(|f| f.pages.get_mut(&pg)) else { return false };
-        if p.filling || p.phys != phys { return false; }
+        let epoch = g.epoch;
+        let Some(f) = g.files.get_mut(&key) else { return false };
+        if !f.pages.get(&pg).map_or(false, |p| !p.filling && p.phys == phys) { return false; }
+        if !f.pages.values().any(|p| p.dirty) { f.dirty_epoch = epoch; }
+        let p = f.pages.get_mut(&pg).unwrap();
         p.seq = p.seq.wrapping_add(1);
         p.dirty = true;
         true
@@ -227,6 +233,28 @@ impl PageStore for MemStore {
             }
         }
         for ph in pins { *g.refs.get_mut(&ph).unwrap() += 1; }
+    }
+    fn wb_epoch(&self) -> u64 { let mut g = self.inner.lock(); g.epoch += 1; g.epoch }
+    fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> Option<usize> {
+        if self.scan_refused.load(core::sync::atomic::Ordering::Relaxed) { return None; }
+        let mut g = self.inner.lock();
+        let g = &mut *g;
+        let mut n = 0;
+        'files: for (&key, f) in g.files.range(s.key..=s.hi) {
+            if f.dirty_epoch >= s.epoch { continue; }
+            for (&pg, p) in f.pages.iter() {
+                if n == out.len() { break 'files; }
+                if key == s.key && (pg < s.pgoff || pg >= s.end) { continue; }
+                let r = g.refs.get_mut(&p.phys);
+                if p.filling || !p.dirty { continue; }
+                let r = r.unwrap();
+                if *r > 1 && !s.mapped { continue; }
+                *r += 1;
+                out[n] = WbPage { key, pgoff: pg, phys: p.phys, seq: p.seq, mapped: false };
+                n += 1;
+            }
+        }
+        Some(n)
     }
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool {
         self.inner.lock().files.get(&key).and_then(|f| f.pages.get(&pg)).map_or(false, |p| !p.filling && p.phys == phys && p.dirty)
@@ -255,6 +283,19 @@ impl PageStore for MemStore {
                 f.pages.remove(&k);
                 gone.push(p.phys);
             }
+        }
+        self.free_pages_of(&mut g, gone);
+    }
+    fn invalidate_clean_range(&self, key: u64, first: u64, last: u64) {
+        let mut g = self.inner.lock();
+        let mut gone = Vec::new();
+        if let Some(f) = g.files.get_mut(&key) {
+            f.pages.retain(|&k, p| {
+                if k < first || k > last || p.dirty { return true; }
+                if p.filling { p.stale = true; return true; }
+                gone.push(p.phys);
+                false
+            });
         }
         self.free_pages_of(&mut g, gone);
     }
