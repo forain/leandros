@@ -387,7 +387,7 @@ pub fn init(env: &BootEnv) {
     // From here until card0 answers as nouveau (uapi::init) or the bring-up
     // gives up (device::finish), userspace sees /proc/nvrm_state = probing.
     if opts.start && gpu.is_some() && opts.testdev.is_none() {
-        sched::nvrm_state::set(sched::nvrm_state::PROBING);
+        let _ = sched::nvrm_state::set(sched::nvrm_state::PROBING);
     }
     *PENDING.lock() = Some((opts, gpu));
 }

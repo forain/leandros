@@ -8,6 +8,10 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
+[features]
+# Named by the shared driver source; the module does not need it.
+virtio-gpu = []
+
 [dependencies]
 kmod-rt = { path = "../../lib/kmod-rt" }
 kmod-kapi = { path = "../../lib/kmod-kapi" }

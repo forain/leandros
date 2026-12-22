@@ -13,6 +13,7 @@ mod kenv {
 }
 
 #[path = "../../../drivers/src/i2c_i801_hw.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod hw;
 
 use core::sync::atomic::{AtomicU32, Ordering};

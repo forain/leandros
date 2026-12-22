@@ -24,10 +24,13 @@ mod platform {
 #[path = "../../../drivers/usb/src/transport.rs"]
 mod transport;
 #[path = "../../../drivers/usb/src/msc/mod.rs"]
+#[allow(dead_code, unused_imports)] // shared source: the kernel build checks it
 mod msc;
 #[path = "../../../drivers/src/blockdev.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod blockdev;
 #[path = "../../../drivers/src/blkmod.rs"]
+#[allow(dead_code, unused_imports)] // shared source: the kernel build checks it
 mod blkdev;
 
 use blockdev::{BlkErr, BlockDevice};

@@ -3,6 +3,7 @@
 //! through `env::register`. Every MSR access goes through the kernel's allowlisted exports (`env::rdmsr` / `env::wrmsr`:
 //! reads of the RAPL / residency / thermal MSRs, writes of the RAPL power-limit MSRs only); the sysfs server checks
 //! CAP_SYS_ADMIN before it calls `set_limit_uw`. `rapl.sim=1` swaps the MSR backend for a fake one (QEMU has no RAPL).
+use super::detect::{is_intel, sim_requested};
 use super::env;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use kmod_abi::powercap::{KPowercapOps, DOM_COUNT};
@@ -76,18 +77,6 @@ extern "C" fn set_limit_uw(_ctx: usize, dom: u32, uw: u64) -> i32 {
     match wr(msr, (old & !PL1_MASK) | units) { Ok(()) => 0, Err(e) => if e == -11 { EAGAIN } else { EIO } }
 }
 
-fn is_intel() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    { let r = core::arch::x86_64::__cpuid_count(0, 0); (r.ebx, r.edx, r.ecx) == (0x756e_6547, 0x4965_6e69, 0x6c65_746e) } // "GenuineIntel"
-    #[cfg(not(target_arch = "x86_64"))]
-    { false }
-}
-
-/// True when this machine should have RAPL (an Intel CPU, or `rapl.sim=1`): the module announcement condition.
-pub fn wanted(cmdline: &str) -> bool { sim_requested(cmdline) || is_intel() }
-
-fn sim_requested(cmdline: &str) -> bool { cmdline.split_ascii_whitespace().any(|t| t == "rapl.sim=1") }
-
 /// Probe the MSRs and register. 0, or -ENODEV without RAPL (QEMU TCG, most VMs, non-Intel), -errno from the core.
 pub fn init() -> i32 {
     SIM.store(sim_requested(env::cmdline()) as u32, Ordering::Relaxed);
@@ -110,4 +99,5 @@ pub fn init() -> i32 {
     r
 }
 
+#[allow(dead_code)] // unload: only the =m build has one
 pub fn exit() { env::unregister(); DOMAINS.store(0, Ordering::Release); }
