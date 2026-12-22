@@ -13188,10 +13188,7 @@ fn fstatat_general(dirfd: usize, path_ptr: usize, statbuf_ptr: usize, flags: usi
 pub(crate) fn sys_lseek_pub(fd: usize, offset: usize, whence: usize) -> isize { sys_lseek(fd, offset, whence) }
 
 fn sys_lseek(fd: usize, offset: usize, whence: usize) -> isize {
-    let pid = current_pid();
-    let (_pos, _) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
-    let msg = make_vfs_msg(vfs::VFS_LSEEK, &[fd as u64, offset as u64, whence as u64]);
-    vfs_reply_val(&vfs::handle(&msg, pid))
+    vfs::lseek(current_pid(), fd, offset as u64, whence)
 }
 
 // ── Hardwired console fds (0/1/2): per-pid fcntl flags ────────────────────────

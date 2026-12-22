@@ -1694,6 +1694,18 @@ impl Serve {
         Some(match r { Ok(n) => n as isize, Err(e) => e.neg() as isize })
     }
 
+    /// SEEK_SET (`cur` false) or SEEK_CUR of open file `fid`: the new position. `None` = take the message path (an unknown
+    /// slot, an owner-gated mount, a negative result).
+    pub fn seek_fid(&self, fid: u64, off: u64, cur: bool) -> Option<u64> {
+        if self.owner_gate.load(Relaxed) != 0 { return None; }
+        let mut g = self.files.lock(fid);
+        let f = g.get_mut(fid as usize)?.as_mut()?;
+        let np = if cur { f.pos.wrapping_add(off) } else { off };
+        if (np as i64) < 0 { return None; }
+        f.pos = np;
+        Some(np)
+    }
+
     /// `fstat(2)` of open file `fid` without the message round trip (`handle(VFS_FSTAT)`); `None` = take the message path.
     pub fn fstat_fid(&self, host: &dyn Host, fid: u64, out: u64) -> Option<i64> {
         if !self.is_fastw() || self.owner_gate.load(Relaxed) != 0 { return None; }

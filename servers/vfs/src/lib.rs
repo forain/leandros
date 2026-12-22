@@ -1949,11 +1949,19 @@ impl Drop for PosGuard {
 ///     (`dir`) the lock is therefore always taken.
 /// The lock comes before every file system lock and before the append lock. Err(-4): killed while waiting.
 pub fn fd_pos_lock(pid: u32, fd: usize, dir: bool) -> Result<(PosGuard, bool), isize> {
+    let mut tbls = TblSlot::new();
+    match find_tbl(sched::tgid_of(pid), &mut tbls) {
+        Some(t) if t.fds.used(fd) => pos_enter(tbls, fd, dir),
+        _ => Ok((PosGuard::NONE, false)),
+    }
+}
+
+/// [`fd_pos_lock`] of the open descriptor `fd` of the table locked in `tbls`, which it unlocks.
+#[inline(always)]
+fn pos_enter(mut tbls: TblSlot, fd: usize, dir: bool) -> Result<(PosGuard, bool), isize> {
     const O_NONBLOCK: u32 = 0o4000;
     let none = |nb| Ok((PosGuard::NONE, nb));
-    let mut tbls = TblSlot::new();
-    let Some(tbl) = find_tbl(sched::tgid_of(pid), &mut tbls) else { return none(false) };
-    if !tbl.fds.used(fd) { return none(false); }
+    let tbl = tbls.get();
     let multi = tbl.multi;
     let FdEntry { kind, flags, ofd: id, .. } = tbl.fds[fd];
     let nb = flags & O_NONBLOCK != 0;
@@ -1970,6 +1978,29 @@ pub fn fd_pos_lock(pid: u32, fd: usize, dir: bool) -> Result<(PosGuard, bool), i
     }
     g._lock = ofd::pos_lock(l).ok_or(-4isize)?;
     Ok((g, nb))
+}
+
+/// lseek(2). A file on a mount: the table is looked up once for the position lock and the slot, and SEEK_SET/SEEK_CUR
+/// are one step under the slot's lock, without a message.
+pub fn lseek(pid: u32, fd: usize, off: u64, whence: usize) -> isize {
+    let mut tbls = TblSlot::new();
+    let tgid = sched::tgid_of(pid);
+    let (kind, alone) = match find_tbl(tgid, &mut tbls) {
+        Some(t) if t.fds.used(fd) => (t.fds[fd].kind, !t.multi && !ofd::pos_shared(t.fds[fd].ofd)),
+        _ => return -9,
+    };
+    // Nobody else at it, and the VFS's own object: it needs no lock and answers under this table lock.
+    if alone && !matches!(kind, VnodeKind::MountedFile { .. }) {
+        return reply_val(&lseek_in(&mut tbls, tgid, fd, off as i64, whence as u32)) as isize;
+    }
+    let _pos = match pos_enter(tbls, fd, false) { Ok(g) => g, Err(e) => return e };
+    if let (VnodeKind::MountedFile { port, file_id }, true) = (kind, whence <= 1) {
+        if let Some(Some(p)) = fscore::serve::with_direct(port, |sv| sv.seek_fid(file_id as u64, off, whence == 1)) { return p as isize; }
+    }
+    let mut m = Message::empty();
+    m.tag = VFS_LSEEK;
+    for (i, a) in [fd as u64, off, whence as u64].iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&a.to_le_bytes()); }
+    reply_val(&handle(&m, pid)) as isize
 }
 
 /// Whether `fd` can honour preadv2/pwritev2's RWF_NOWAIT (Linux: the file has
@@ -13372,13 +13403,17 @@ fn handle_close(pid: u32, fd: usize) -> Message {
 }
 
 fn handle_lseek(pid: u32, fd: usize, offset: i64, whence: u32) -> Message {
+    lseek_in(&mut TblSlot::new(), pid, fd, offset, whence)
+}
+
+/// [`handle_lseek`] with the caller's table slot, which may already hold the table.
+fn lseek_in(tbls: &mut TblSlot, pid: u32, fd: usize, offset: i64, whence: u32) -> Message {
     const SEEK_SET: u32 = 0;
     const SEEK_CUR: u32 = 1;
     const SEEK_END: u32 = 2;
     const SEEK_DATA: u32 = 3;
     const SEEK_HOLE: u32 = 4;
-    let mut tbls = TblSlot::new();
-    let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
+    let tbl = match find_tbl(pid, tbls) { Some(t) => t, None => return err_reply(-9) };
     if !tbl.fds.used(fd) { return err_reply(-9); }
     // A directory's cursor and a static file's offset are the description's
     // (`desc_pos`), so the seek moves every dup/fork copy along with it.
@@ -13498,7 +13533,7 @@ fn handle_lseek(pid: u32, fd: usize, offset: i64, whence: u32) -> Message {
         }
         VnodeKind::MountedFile { port, file_id } => {
             let port = *port; let file_id = *file_id;
-            drop(tbls);
+            tbls.release();
             let mut proxy = Message::empty();
             proxy.tag = VFS_LSEEK;
             proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
