@@ -25,6 +25,7 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REAL_ROOT = os.path.realpath(ROOT)   # a tree may be entered through a link; cargo writes real paths
 STATE = os.path.join(ROOT, "target", "steps")
 FORMAT = 1
 SKIP_DIRS = {"target", "out", ".work", ".git", "__pycache__"}
@@ -110,6 +111,14 @@ def write_json(path, value):
 
 def absolute(p):
     return os.path.normpath(os.path.join(ROOT, os.path.expanduser(p)))
+
+
+def short(p):
+    """Relative to the tree when it is in the tree, by whichever name; other paths as they are."""
+    for root in (ROOT + "/", REAL_ROOT + "/"):
+        if p.startswith(root):
+            return p[len(root):]
+    return p
 
 
 def walk(top, skip=SKIP_DIRS):
@@ -218,17 +227,19 @@ def main(argv):
     tops = [absolute(p) for p in opts["in"]] + [d for c in opts["crate"] for d in crate_dirs(c)]
     paths = {f for t in tops for f in walk(t)}
     if opts["covers"]:
-        read = depinfo_files(opts["covers"])
-        missing = sorted(p for p in read if p.startswith(ROOT + "/") and not p.startswith(ROOT + "/target/") and p not in paths and os.path.exists(p))
+        read = {short(p) for p in depinfo_files(opts["covers"])}
+        known = {short(p) for p in paths}
+        ours = {p for p in read if not p.startswith(("/", "target/"))}
+        if not ours:
+            sys.exit("stepcache: %s names no file of this tree" % " ".join(opts["covers"]))
+        missing = sorted(p for p in ours - known if os.path.exists(absolute(p)))
         for p in missing:
-            print("stepcache: the compiler read %s, which is no declared input" % os.path.relpath(p, ROOT), file=sys.stderr)
-        if not read:
-            sys.exit("stepcache: no dep-info in %s" % " ".join(opts["covers"]))
+            print("stepcache: the compiler read %s, which is no declared input" % p, file=sys.stderr)
         return 1 if missing else 0
     found = files.hash_all(sorted(paths))
     files.save()
     env = {k: os.environ.get(k, "") for k in opts["env"]}
-    text = json.dumps([{os.path.relpath(p, ROOT): h for p, h in found.items()}, env], sort_keys=True)
+    text = json.dumps([{short(p): h for p, h in found.items()}, env], sort_keys=True)
     print(hashlib.sha256(text.encode()).hexdigest())
     return 0
 

@@ -403,6 +403,7 @@ build_kernel() {
     if [[ -s "$ROOT_DIR/target/kconfig-$arch/kmod-list" || -n "${KMOD_EXTRA:-}" || "${KMOD_TEST:-}" == 1 ]]; then
         mods="$("$ROOT_DIR/scripts/kmod/digest.sh" "$arch")"
     fi
+    echo "$mods" > "$ROOT_DIR/target/kconfig-$arch/module-digest"   # compared again after the modules are built
     python3 "$ROOT_DIR/scripts/kernel-tag.py" set "$rel/kernel" "target/final-$arch/kernel" "$ktag" "$mods"
     python3 "$ROOT_DIR/scripts/kernel-tag.py" set "$direct" "target/final-$arch/kernel-direct" "$ktag" "$mods"
     check_stack_frames "target/final-$arch/kernel" "$arch"   # the direct kernel has the same functions
@@ -1462,6 +1463,11 @@ for arch in "${ARCHS[@]}"; do
     # Rust modules (CONFIG_X=m, $KMOD_EXTRA); a no-op when there is nothing to build.
     KMOD_BOARD="${KMOD_BOARD:-$([[ "$arch" == "aarch64" && "$RPI5" == "true" ]] && echo rpi5 || { [[ "$arch" == "aarch64" && "${RASPI4B:-}" == "true" ]] && echo raspi4b; } || true)}" \
         phase kmod_build "$ROOT_DIR/scripts/kmod/kmod-build.sh" "$arch"
+    # The build-id holds the digest of the module sources from before their compile: they must still be the same.
+    mods="$(cat "$ROOT_DIR/target/kconfig-$arch/module-digest")"
+    if [[ -n "$mods" && "$mods" != "$("$ROOT_DIR/scripts/kmod/digest.sh" "$arch")" ]]; then
+        PHASE_CUR="kmod_build: a source of the $arch modules changed during the build, build again"; exit 1
+    fi
     phase create_initrd create_initrd "$arch"
     # Fail the build when a shipped kernel variant has no lib/modules/<its build-id> (any =m set).
     python3 "$ROOT_DIR/scripts/kmod/bidcheck.py" build "$arch"

@@ -184,6 +184,46 @@ def module_digest(var, arch):
             f.write(f"x: {os.path.join(var, path)}\n")
         rc, err = digest_with("--covers", dep)
         check(f"module_coverage_check_{name}", rc == want and (path in err) == bool(want), err)
+    # FleetCI enters a tree through a link, and cargo writes real paths: the check must still see the tree's files.
+    link = var + ".link"
+    os.symlink(var, link)
+    try:
+        for name, path, want in (("covered", "kernel/src/kvm/mod.rs", 0), ("uncovered", "userland/init/src/main.rs", 1)):
+            with open(dep, "w") as f:
+                f.write(f"x: {os.path.realpath(os.path.join(var, path))}\n")
+            r = subprocess.run(["scripts/kmod/digest.sh", arch, "--covers", dep], cwd=link, capture_output=True, text=True, errors="replace",
+                               env={**os.environ, "PWD": link})
+            r2 = subprocess.run([f"{link}/scripts/kmod/digest.sh", arch, "--covers", dep], capture_output=True, text=True, errors="replace")
+            check(f"module_coverage_check_through_a_link_{name}", r.returncode == r2.returncode == want
+                  and (path in r2.stderr) == bool(want), r2.stderr)
+        same = subprocess.run([f"{link}/scripts/kmod/digest.sh", arch], capture_output=True, text=True, errors="replace").stdout
+        check("module_digest_is_the_same_through_a_link", same == subprocess.run(["scripts/kmod/digest.sh", arch], cwd=var, capture_output=True,
+                                                                                 text=True, errors="replace").stdout and len(same) == 65, same)
+    finally:
+        os.unlink(link)
+    with open(dep, "w") as f:
+        f.write("x: /somewhere/else/lib.rs\n")
+    check("module_coverage_check_fails_when_it_sees_no_file_of_the_tree", digest_with("--covers", dep)[0] not in (0, 10))
+
+
+def kept_tree_modules(var, arch):
+    """A module that is no longer built leaves its dep-info file behind; a correct build must not trip over it."""
+    release = os.path.join(var, f"target/kmod-build/{arch}-unknown-kernel/release")
+    env = {**os.environ, "KMOD_EXTRA": "hello", "KMOD_OUT": os.path.join(var, "target/kmod-test")}
+
+    def build(**more):
+        r = subprocess.run(["scripts/kmod/kmod-build.sh", arch], cwd=var, env={**env, **more}, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, errors="replace")
+        return r.returncode, r.stdout
+    rc, out = build()
+    check("module_builds", rc == 0 and "hello" in out, out)
+    with open(os.path.join(release, "libkmod_removed.d"), "w") as f:
+        f.write(f"x: {os.path.realpath(var)}/userland/init/src/main.rs\n")
+    rc, out = build()
+    check("module_removed_in_a_kept_tree_is_no_error", rc == 0, out)
+    with Edited(var, "modules/hello/src/lib.rs", '\nconst _: &str = include_str!(concat!("../../../userland/init/", "Cargo.toml"));\n'):
+        rc, out = build()
+        check("module_with_an_undeclared_source_fails", rc != 0 and "userland/init/Cargo.toml" in out, out)
 
 
 def nvidia_archive(var):
@@ -252,6 +292,7 @@ def main(argv):
         check("kernel_change_compiles_only_the_kernel", b.rc == 0 and b.crates == ["kernel"], b.crates)
         kernel_triggers(var, arch, env, clone)
         module_digest(var, arch)
+        kept_tree_modules(var, arch)
         if arch == "x86_64":
             nvidia_archive(var)
         before = images(var, arch)
