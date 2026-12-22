@@ -753,6 +753,17 @@ pub fn console_staging_enable() {
     if cmdline_knob("printk.time").map_or(false, |v| v == "0") {
         PRINTK_TIME.store(false, core::sync::atomic::Ordering::Relaxed);
     }
+    // `uart.gapcyc=1` [`uart.gaptest=<us>`]: see `arch_aarch64::uart` (uartgaptest).
+    #[cfg(target_arch = "aarch64")]
+    if cmdline_knob("uart.gapcyc") == Some("1") {
+        let late = cmdline_knob("uart.gaptest").and_then(parse_num).unwrap_or(0);
+        if arch_aarch64::uart::gapcyc_enable(late) {
+            let d = arch_aarch64::uart::gapcyc_diag();
+            serial_print_str(&alloc::format!("[uart] gapcyc: pmcr {:#x} enabled {:#x}, {} cycles per ms\n", d[0], d[1], d[2]));
+        } else {
+            serial_print_str("[uart] no cycle counter, gapcyc is off\n");
+        }
+    }
     STAGING_ON.store(true, core::sync::atomic::Ordering::Release);
 }
 

@@ -8434,12 +8434,13 @@ fn gen_sysstat() -> Option<VnodeKind> {
     }
     // Console UART RX health (openbugs #101): longest RX-unserviced stretch
     // of a console write, longest cpu0 tick lateness, bytes pulled out of the
-    // RX FIFO during IRQ-masked sections, hardware overruns. aarch64 only.
+    // RX FIFO during IRQ-masked sections, hardware overruns, and the longest
+    // stretch without the host's share (`uart.gapcyc=1` only). aarch64 only.
     {
         extern "C" { fn kernel_uart_rx_stats(out: *mut u64); }
-        let mut u = [0u64; 4];
+        let mut u = [0u64; 5];
         unsafe { kernel_uart_rx_stats(u.as_mut_ptr()); }
-        let _ = writeln!(s, "# uart txgap_us {} irqlate_us {} rescued {} overruns {}", u[0], u[1], u[2], u[3]);
+        let _ = writeln!(s, "# uart txgap_us {} irqlate_us {} rescued {} overruns {} txgap_cpu_us {}", u[0], u[1], u[2], u[3], u[4]);
     }
     // Console bytes dropped on the UART (all writers / user write(2) only):
     // user bytes must stay 0 (conlosstest).
