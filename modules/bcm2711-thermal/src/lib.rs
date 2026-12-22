@@ -15,6 +15,7 @@ mod bcm2711;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use kmod_kapi::mm::kva::{ioremap, CacheMode};
+use kmod_kapi::plat::{board_is, board_soc};
 
 const AVS_PHYS: u64 = 0x10_7D54_2000;
 static AVS_VIRT: AtomicUsize = AtomicUsize::new(0);
@@ -34,6 +35,8 @@ kmod_rt::module! {
 }
 
 fn init() -> i32 {
+    // The AVS address is the BCM2712's: on another machine the read is an abort, or the value of something else.
+    if !board_is(board_soc::BCM2712) { return -19; }
     let Some(v) = ioremap(AVS_PHYS, 0x1000, CacheMode::Uncached) else { return -19 };
     AVS_VIRT.store(v, Ordering::Release);
     if read_mc().is_none() { return -19; }
