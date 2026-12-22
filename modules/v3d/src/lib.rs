@@ -14,7 +14,7 @@ mod v3d_ops_abi;
 mod v3d_class { pub use crate::v3d_ops_abi::KV3dOps; }
 
 #[path = "../../../drivers/src/v3d/mod.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)] // shared source: the kernel build checks it
 mod v3d;
 
 kmod_rt::module! {

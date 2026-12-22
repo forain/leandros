@@ -191,10 +191,10 @@ static void bench(void) {
     if (chdir("/tmp/mb") != 0) return;
     struct stat st;
     for (int round = 0; round < 3; round++) {
-        long long t0 = now_ns(); int n = 0;
-        for (int i = 0; i < 20000; i++) for (int k = 0; k < 5; k++) { stat(paths[k], &st); n++; }
+        long long t0 = now_ns();
+        for (int i = 0; i < 20000; i++) for (int k = 0; k < 5; k++) stat(paths[k], &st);
         long long t1 = now_ns();
-        for (int i = 0; i < 20000; i++) { stat("d/../d", &st); stat("d", &st); n += 2; }
+        for (int i = 0; i < 20000; i++) { stat("d/../d", &st); stat("d", &st); }
         long long t2 = now_ns();
         printf("bench round %d: abs %lld ns/op, rel %lld ns/op\n", round, (t1 - t0) / 100000, (t2 - t1) / 40000);
     }
@@ -3695,9 +3695,9 @@ static int drm_getdev_rd(const char *p, char *b, size_t n) {
     ssize_t k = read(f, b, n - 1); close(f); if (k < 0) return -2; b[k] = 0; return (int)k;
 }
 /* The DRM device's PCI identity reads the same under every sysfs spelling Linux
- * serves (udev/libdrm/Mesa walk /sys/class/drm/<node>/device/*): vendor, device,
+ * serves (udev/libdrm/Mesa walk /sys/class/drm/<node>/device/...): vendor, device,
  * subsystem_*, class and uevent through class/drm/card0 and renderD128 must equal
- * /sys/dev/char/226:N/device/*, and the ids must be real (non-zero, 0x-prefixed). */
+ * /sys/dev/char/226:N/device/..., and the ids must be real (non-zero, 0x-prefixed). */
 static int drm_pci_ids_spellings_case(int m) {
     static const char *F[] = { "vendor", "device", "subsystem_vendor", "subsystem_device", "class", "uevent" };
     static const char *N[] = { "card0", "renderD128" };
@@ -5214,8 +5214,8 @@ static void sysfsmodparam_suite(void) {
     fd = open("/proc/cmdline", O_RDONLY); n = fd >= 0 ? read(fd, b, sizeof b - 1) : 0; if (fd >= 0) close(fd); if (n < 0) n = 0; b[n] = 0;
     for (char *tok = strtok(b, " \n"); tok; tok = strtok(NULL, " \n")) {
         char *eq = strchr(tok, '='), *dot = strchr(tok, '.');
-        if (!eq || !dot || dot > eq || strchr(dot + 1, '.') < eq && strchr(dot + 1, '.') ) continue;
-        if (dot == tok || strchr(tok, '/') && strchr(tok, '/') < eq) continue;
+        if (!eq || !dot || dot > eq || (strchr(dot + 1, '.') < eq && strchr(dot + 1, '.'))) continue;
+        if (dot == tok || (strchr(tok, '/') && strchr(tok, '/') < eq)) continue;
         char m[64], p[64], v[128], got[160];
         if ((size_t)(dot - tok) >= sizeof m || (size_t)(eq - dot - 1) >= sizeof p || strlen(eq + 1) >= sizeof v) continue;
         memcpy(m, tok, dot - tok); m[dot - tok] = 0; for (char *c = m; *c; c++) if (*c == '-') *c = '_';

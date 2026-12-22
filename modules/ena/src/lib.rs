@@ -14,6 +14,7 @@ mod kenv {
 }
 
 #[path = "../../../drivers/src/ena_hw.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod ena_hw;
 #[path = "../../../drivers/src/ena.rs"]
 mod ena;

@@ -372,7 +372,7 @@ pub(crate) fn proc_igmp(out: &mut alloc::string::String) {
     let mut sids: alloc::vec::Vec<(Sid, alloc::string::String)> = alloc::vec![(LO, "lo".into())];
     for n in drivers::netdev::iter() { sids.push((iface::sid_of(n.id), n.name().into())); }
     for (sid, name) in sids {
-        let mut ver = 2u8;
+        let ver;
         let groups: alloc::vec::Vec<[u8; 4]> = {
             let mut stack = stack_for(sid);
             let Some(s) = stack.as_mut() else { continue };

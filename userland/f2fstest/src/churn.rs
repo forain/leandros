@@ -101,7 +101,7 @@ unsafe fn check_file(p: *const u8, key: u64, size: u64) -> bool {
     let mut off = 0u64;
     let mut ok = true;
     loop {
-        let n = read(fd, RBUF.as_mut_ptr(), PIECE);
+        let n = read(fd, (&raw mut RBUF).cast::<u8>(), PIECE);
         if n < 0 { ok = false; out(b"churn: read failed errno="); out_dec(errno()); out(b"\n"); break; }
         if n == 0 { break; }
         let n = n as usize;
@@ -193,7 +193,7 @@ pub unsafe fn churn(dir: &[u8], factor: u64) -> i32 {
                 any = true;
                 let n = (sizes[k] - off).min(PIECE as u64) as usize;
                 fill(&mut BUF[..n], key_of(pick[k], slots[pick[k]].gen), off);
-                let r = write(fds[k], BUF.as_ptr(), n);
+                let r = write(fds[k], (&raw const BUF).cast::<u8>(), n);
                 if r != n as isize {
                     let e = errno();
                     let bfree = statfs_blocks(dirp).map_or(0, |v| v.1);
@@ -226,7 +226,7 @@ pub unsafe fn churn(dir: &[u8], factor: u64) -> i32 {
                 let at = (rng.below(slots[s].size / PIECE as u64)) * PIECE as u64;
                 let n = (slots[s].size - at).min(PIECE as u64) as usize;
                 fill(&mut BUF[..n], key_of(s, slots[s].gen), at);
-                if lseek(fd, at as off_t, SEEK_SET) != at as off_t || write(fd, BUF.as_ptr(), n) != n as isize {
+                if lseek(fd, at as off_t, SEEK_SET) != at as off_t || write(fd, (&raw const BUF).cast::<u8>(), n) != n as isize {
                     out(b"churn: FAIL in-place rewrite errno="); out_dec(errno()); out(b"\n"); close(fd); return 1;
                 }
             }

@@ -122,7 +122,7 @@ pub struct pollfd { fd: c_int, events: i16, revents: i16 }
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-struct timespec { tv_sec: i64, tv_nsec: i64 }
+pub struct timespec { tv_sec: i64, tv_nsec: i64 }
 
 
 /// `name=<decimal>` on one line. Used to publish the raw timestamp-resolution

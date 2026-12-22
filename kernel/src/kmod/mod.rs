@@ -10,7 +10,7 @@ pub mod registry;
 pub mod sys;
 
 pub use load::{load_image, KmodErr, Source};
-pub use registry::{for_each, note_registration, registrations, ModInfo, State};
+pub use registry::{for_each, State};
 
 use core::sync::atomic::{AtomicBool, Ordering};
 

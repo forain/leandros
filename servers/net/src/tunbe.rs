@@ -17,7 +17,6 @@
 use super::*;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use syngate::{Frames, GateRx};
 use tundev::TunHandle;
 use vif::{VIFS, NETNS};
 use vifsel::{NetNsState, Vif, VifKind, NO_TUN, NO_PEER, RXQ_CAP, ns_sid_cap};

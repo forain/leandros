@@ -110,9 +110,6 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         Alloc { xl, tp }
     }
 
-    fn bs(&self) -> usize {
-        self.xl.sb.blocksize as usize
-    }
     fn bb(&self) -> u32 {
         self.xl.sb.blocksize / 512
     }

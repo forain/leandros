@@ -157,7 +157,7 @@ pub fn stub_disable() { EL2_OFF.store(true, core::sync::atomic::Ordering::Relaxe
 /// Physical-equals-virtual-offset free view of the stub table in the kernel image.
 pub fn stub_vectors_va() -> usize {
     #[cfg(target_arch = "aarch64")]
-    { unsafe { core::ptr::addr_of!(el2_stub_vectors) as usize } }
+    { core::ptr::addr_of!(el2_stub_vectors) as usize }
     #[cfg(not(target_arch = "aarch64"))]
     { 0 }
 }
@@ -178,7 +178,7 @@ pub fn ping() -> bool { hvc_stub(HVC_LEANDROS_PING, 0, 0, 0, 0) == HVC_PING_REPL
 /// at its landing pad (returns -1) instead of faulting the kernel.
 pub fn hvc_fixup(elr: usize) -> Option<usize> {
     #[cfg(target_arch = "aarch64")]
-    unsafe {
+    {
         if elr == core::ptr::addr_of!(el2_hvc_insn) as usize { return Some(core::ptr::addr_of!(el2_hvc_trap) as usize); }
     }
     let _ = elr;

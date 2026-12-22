@@ -22,7 +22,6 @@ use super::timing::Mode;
 
 struct B {
     mode: Mode,
-    sink_hdmi: bool,
     /// (base, units, handle) of the UPM reservation.
     upm: (u32, u32, u32),
     cur: usize,
@@ -175,7 +174,7 @@ pub fn modeset(m: &Mode) -> Result<(), DriverError> {
         return Err(DriverError::Io);
     };
     request_irq_once();
-    *BS.lock() = Some(B { mode: sink, sink_hdmi: hdmi, upm, cur: head, cur_len: 1, cur_obj: 0, pend: 0, pend_obj: 0, pending: false, ev: 0, issued_ns: 0,
+    *BS.lock() = Some(B { mode: sink, upm, cur: head, cur_len: 1, cur_obj: 0, pend: 0, pend_obj: 0, pending: false, ev: 0, issued_ns: 0,
         extra: Vec::new(), stale: Vec::new(), retire: Vec::new(), frames: 0, last_hd: hd1_count(),
         slots: plane::SlotSet::new(), upm_stale: Vec::new(), last_prim: None, pend_len: 0, cur_ov: [0; plane::SLOTS], pend_ov: [0; plane::SLOTS],
         cur_cursor: None, pend_cursor: None });
@@ -552,6 +551,7 @@ pub fn queue(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32) -> Result
     let comp = compose(b, &p)?;
     let comp_head = comp.head;
     install(b, comp, &p, false);
+    b.ev = ev;
     PENDING_B.store(true, Ordering::Release);
     let n = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
     drop(g);

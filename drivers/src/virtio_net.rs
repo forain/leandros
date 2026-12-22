@@ -9,7 +9,9 @@ use core::sync::atomic::Ordering;
 // Kernel APIs come through `kenv` so the same source builds as a module (kmod-kapi shim).
 use crate::kenv::pci::{PciDevice, find_all_devices, pci_read_config_8, pci_read_config_16, pci_read_config_32, pci_write_config_16};
 use crate::kenv::{irq, mm, sched};
-use crate::virtio::{bar64, find_isr};
+use crate::virtio::bar64;
+#[cfg(target_arch = "aarch64")]
+use crate::virtio::find_isr;
 use leandros_lib::mmio::{MmioRd, MmioWr};
 
 const VIRTIO_PCI_VENDOR: u16 = 0x1af4;
@@ -144,12 +146,6 @@ impl VirtQueue {
         self.num_free -= 1;
         (*d).addr = addr; (*d).len = len; (*d).flags = flags; (*d).next = 0;
         id
-    }
-
-    unsafe fn chain(&mut self, from: u16, to: u16) {
-        let d = self.desc.add(from as usize);
-        (*d).flags |= VIRTQ_DESC_F_NEXT;
-        (*d).next = to;
     }
 
     unsafe fn submit(&mut self, head: u16) {

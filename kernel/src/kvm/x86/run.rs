@@ -6,7 +6,6 @@ use ::kvm::x86::emul::{self, CpuMode, Emul, Outcome, WalkEnv};
 use ::kvm::x86::events;
 use ::kvm::x86::vmcb::{self, exit as xc, int_ctl, w3, VmcbSeg};
 use ::kvm::x86::walk::GuestPhys;
-use super::super::kenv::x86::svm;
 
 const KVM_EXIT_IO_IN: u8 = 0;
 const KVM_EXIT_IO_OUT: u8 = 1;
@@ -508,7 +507,7 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -
                 let chk = *st.vmcb();
                 serial_print_str(&alloc::format!("[KVM] VMEXIT_INVALID: {:?}\n", vmcb::check(&chk, st.maxphys() as u32, 8)));
             }
-            unsafe { exit_u64(run, 0, 0xffff_ffff); exit_u32(run, 8, unsafe { kenv::cpu_id() } as u32); set_exit(run, kx::KVM_EXIT_FAIL_ENTRY); }
+            unsafe { exit_u64(run, 0, 0xffff_ffff); exit_u32(run, 8, kenv::cpu_id() as u32); set_exit(run, kx::KVM_EXIT_FAIL_ENTRY); }
             Flow::User(0)
         }
         _ => internal_error(run, SUBERR_EMULATION, &[code, i1, i2, st.vmcb().save.rip]),

@@ -44,10 +44,7 @@ pub struct PmTestReq {
     pub buf_len: u64,
 }
 
-type Hook = fn(u32) -> Result<String, String>;
-
-struct PmDev { name: &'static str, suspend: Hook, resume: Hook }
-
+#[cfg(not(target_arch = "x86_64"))]
 pub(crate) fn none(_: u32) -> Result<String, String> { Ok(String::from("not present")) }
 
 #[cfg(target_arch = "x86_64")]
@@ -121,6 +118,7 @@ pub(crate) fn line(out: &mut String, s: &str) {
 
 /// Run every device suspend hook in order; stops at the first failure and
 /// returns (hooks that succeeded, all ok). Used by the real S3 path.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn devs_suspend(flags: u32, out: &mut String) -> (usize, bool) {
     let mut done = 0usize;
     let steps = crate::pm2::suspend_steps();
@@ -140,6 +138,7 @@ pub(crate) fn devs_suspend(flags: u32, out: &mut String) -> (usize, bool) {
 }
 
 /// Resume the first `done` hooks in reverse order.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn devs_resume(done: usize, flags: u32, out: &mut String) -> bool {
     let mut ok = true;
     let steps = STEPS.lock();
@@ -223,6 +222,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8};
 use vfs_server::sysclass::Ops;
 
 const LEVELS: [&str; 6] = ["none", "core", "processors", "platform", "devices", "freezer"];
+#[cfg(target_arch = "x86_64")]
 const LV_CORE: u8 = 1;
 const LV_DEVICES: u8 = 4;
 const LV_FREEZER: u8 = 5;

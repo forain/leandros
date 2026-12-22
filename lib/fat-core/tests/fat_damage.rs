@@ -5,7 +5,6 @@ use common::*;
 use fat_core::entry::DirEntry;
 use fat_core::fat::*;
 use fat_core::name::str_to_utf16;
-use fat_core::stream::Volume;
 use fat_core::*;
 use std::sync::OnceLock;
 

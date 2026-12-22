@@ -382,6 +382,7 @@ static DMA_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::ne
 fn dma_mode() -> DmaMode {
     match DMA_MODE.load(Ordering::Relaxed) { 1 => DmaMode::Dev, 2 => DmaMode::Cmo, 3 => DmaMode::Coh, _ => DmaMode::Nc }
 }
+#[cfg(target_arch = "aarch64")]
 fn dma_mode_name(m: DmaMode) -> &'static str {
     match m { DmaMode::Nc => "nc", DmaMode::Dev => "dev", DmaMode::Cmo => "cmo", DmaMode::Coh => "coh" }
 }

@@ -6,7 +6,6 @@ pub mod v3d {
     use core::cell::UnsafeCell;
     use kmod_kapi::v3d as sys;
     pub use kmod_kapi::irq::{IrqReturn, IrqSource};
-    pub use kmod_kapi::mm::{buddy, kva, phys_to_virt};
     pub use kmod_kapi::pci::serial_debug;
     pub use crate::DriverError;
 
@@ -17,7 +16,7 @@ pub mod v3d {
     pub fn iounmap(va: usize, len: usize) { kmod_kapi::sys_common::iounmap(va, len) }
 
     #[derive(Debug, Clone, Copy)]
-    pub enum MboxError { Err(i64) }
+    pub enum MboxError { Err(#[allow(dead_code)] i64) } // only printed
 
     struct Reply(UnsafeCell<[u32; 36]>);
     unsafe impl Sync for Reply {}
@@ -57,14 +56,15 @@ pub mod v3d {
     pub fn alloc_fence_id() -> u64 { sys::fence_alloc() }
     pub fn fence_signalled(f: u64) -> bool { sys::fence_done(f) }
     pub fn syncobj_retire_fence(f: u64) { sys::fence_retire(f) }
-    pub fn yield_now(_why: &'static str) { kmod_kapi::sys_common::yield_now() }
 
+    /// An installed interrupt; permanent.
+    pub struct IrqHandle;
     /// GIC SPI interrupt (`kapi_irq_request_spi`); `IrqSource::Line(n)` is the intid.
-    pub fn request_irq(src: IrqSource, h: kmod_kapi::irq::IrqHandler, ctx: usize) -> Result<(), DriverError> {
+    pub fn request_irq(src: IrqSource, h: kmod_kapi::irq::IrqHandler, ctx: usize) -> Result<IrqHandle, DriverError> {
         let IrqSource::Line(n) = src;
         // SAFETY: IrqReturn is repr(u32) 0/1, same shape as KIrqHandler's u32.
         let raw: kmod_abi::KIrqHandler = unsafe { core::mem::transmute(h) };
-        sys::irq_request_spi(n, raw, ctx).map(|_| ()).map_err(|e| if e == -16 { DriverError::Busy } else { DriverError::NotFound })
+        sys::irq_request_spi(n, raw, ctx).map(|_| IrqHandle).map_err(|e| if e == -16 { DriverError::Busy } else { DriverError::NotFound })
     }
 
     pub fn copy_from_user(src: usize, buf: &mut [u8]) -> bool { kmod_kapi::sys_common::copy_from_user(buf, src).is_ok() }

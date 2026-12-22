@@ -4,10 +4,8 @@ use super::*;
 // ── e1000e-class exports (L6a): PCI enable/caps, IRQs, wait queue, netdev, pm hooks ──────
 
 use alloc::boxed::Box;
-use alloc::string::String;
-use alloc::sync::Arc;
 use core::sync::atomic::AtomicU64;
-use kmod_abi::{KIrqHandler, KNetifOps, KPmFn, KNET_WIFI};
+use kmod_abi::KIrqHandler;
 
 pub(super) fn func_of(bdf: u32) -> drivers::pci::PciFunction {
     let (b, d, f) = unbdf(bdf);
@@ -38,6 +36,7 @@ pub(super) fn irq_errno(e: drivers::irq::IrqError) -> i64 {
 }
 
 /// The handler must return 0 (not ours) or 1 (handled): that is `IrqReturn`'s repr.
+#[cfg(all(target_arch = "aarch64", feature = "rpi5"))] // rp1.rs
 pub(super) fn irq_handler(h: KIrqHandler) -> drivers::irq::IrqHandler {
     unsafe { core::mem::transmute::<KIrqHandler, drivers::irq::IrqHandler>(h) }
 }

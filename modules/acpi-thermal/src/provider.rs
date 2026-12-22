@@ -14,7 +14,8 @@ const ENODEV: i32 = -19;
 const EIO: i32 = -5;
 
 struct ZoneCtx { handle: i64, id: AtomicI32 }
-struct Zone { ctx: Box<ZoneCtx>, zone_id: i32, notify: i64 }
+/// `_ctx` keeps the context alive that the core's and the notify callbacks point to.
+struct Zone { _ctx: Box<ZoneCtx>, zone_id: i32, notify: i64 }
 
 static ZONES: spin::Mutex<Vec<Zone>> = spin::Mutex::new(Vec::new());
 
@@ -95,13 +96,14 @@ pub fn init() -> i32 {
         if id < 0 { err = id; env::log(&format!("acpitz: {} not registered: {}", path, id)); continue; }
         ctx.id.store(id, Ordering::Release);
         let nid = env::notify_register(h, on_notify, &*ctx as *const ZoneCtx as usize);
-        ZONES.lock().push(Zone { ctx, zone_id: id, notify: if nid > 0 { nid } else { 0 } });
+        ZONES.lock().push(Zone { _ctx: ctx, zone_id: id, notify: if nid > 0 { nid } else { 0 } });
     }
     if ZONES.lock().is_empty() { return err; }
     0
 }
 
 /// Unregister every zone (unload). The core drops the zone after its in-flight `get_temp` calls drain.
+#[allow(dead_code)] // unload: only the =m build has one
 pub fn exit() {
     let zs: Vec<Zone> = core::mem::take(&mut *ZONES.lock());
     for z in &zs {

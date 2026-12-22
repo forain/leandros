@@ -2,7 +2,6 @@ use super::*;
 
 #[cfg(feature = "socket-icmp")]
 use crate::socket::icmp;
-use crate::socket::AnySocket;
 
 use crate::phy::PacketMeta;
 use crate::wire::*;

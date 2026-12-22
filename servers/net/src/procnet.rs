@@ -255,11 +255,6 @@ fn mask_of(prefix: u8) -> [u8; 4] {
     m.to_be_bytes()
 }
 
-fn v4(a: IpAddress) -> [u8; 4] {
-    #[allow(unreachable_patterns)]
-    match a { IpAddress::Ipv4(x) => x.0, _ => [0; 4] }
-}
-
 /// /proc/net/route: the main table, which is each interface's default route
 /// plus its lease's on-link subnet (the loopback stack's 127/8 is in Linux's
 /// local table, not here).

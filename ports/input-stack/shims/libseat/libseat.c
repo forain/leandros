@@ -210,15 +210,12 @@ static void trc(const char *fmt, ...) {
 
 /* -------- logging (accepted, effectively silent by default) -------- */
 
-static libseat_log_func g_log_handler = NULL;
-static enum libseat_log_level g_log_level = LIBSEAT_LOG_LEVEL_SILENT;
-
 void libseat_set_log_handler(libseat_log_func handler) {
-	g_log_handler = handler;
+	(void)handler;
 }
 
 void libseat_set_log_level(enum libseat_log_level level) {
-	g_log_level = level;
+	(void)level;
 }
 
 /* -------- VT probing -------- */

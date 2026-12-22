@@ -16,7 +16,6 @@ mod rt;
 use core::ffi::c_void;
 
 type c_int = i32;
-type c_uint = u32;
 type c_ulong = u64;
 type size_t = usize;
 

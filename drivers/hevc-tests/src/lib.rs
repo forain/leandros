@@ -18,6 +18,7 @@ mod sand30_tests;
 #[cfg(test)]
 mod tests {
     use super::job::*;
+    use super::sizing::{pu_coeff_sizes, round_up_size};
     use super::regs::*;
 
     fn sps(w: u32, h: u32) -> Sps {

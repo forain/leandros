@@ -28,6 +28,7 @@ const TX_TL: usize = 0x3C;
 const CLR_INTR: usize = 0x40;
 const CLR_TX_ABRT: usize = 0x54;
 const ENABLE: usize = 0x6C;
+#[cfg(target_arch = "aarch64")]
 const STATUS: usize = 0x70;
 const TXFLR: usize = 0x74;
 const RXFLR: usize = 0x78;

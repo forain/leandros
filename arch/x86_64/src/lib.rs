@@ -255,8 +255,8 @@ pub(crate) unsafe fn enable_sse(bsp: bool) {
 /// CPUID.(EAX=7,ECX=0):EBX bit 7 (SMEP) and bit 20 (SMAP).
 fn smep_smap() -> (bool, bool) {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
-    if unsafe { __cpuid(0) }.eax < 7 { return (false, false); }
-    let ebx = unsafe { __cpuid_count(7, 0) }.ebx;
+    if __cpuid(0).eax < 7 { return (false, false); }
+    let ebx = __cpuid_count(7, 0).ebx;
     (ebx & (1 << 7) != 0, ebx & (1 << 20) != 0)
 }
 

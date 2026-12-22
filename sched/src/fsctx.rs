@@ -53,7 +53,6 @@ struct Cell {
 unsafe impl Sync for Cell {}
 
 impl Cell {
-    const fn new() -> Cell { Cell { lock: AtomicU32::new(0), valid: AtomicBool::new(false), d: UnsafeCell::new(None) } }
     #[inline]
     fn lock(&self) {
         while self.lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {

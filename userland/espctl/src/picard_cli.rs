@@ -111,9 +111,6 @@ impl Sys for Real {
     fn good_initrd(&self) -> io::Result<Vec<u8>> {
         std::fs::read("/boot/pi/good/initrd")
     }
-    fn now(&self) -> String {
-        String::new()
-    }
 }
 
 const USAGE: &str = "usage: espctl pi <status|setup|stage|try|commit|abort|rollback> [--dev /dev/vdc] [--dry-run]

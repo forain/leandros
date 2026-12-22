@@ -87,7 +87,7 @@ struct SubmitCsd {
 }
 
 #[derive(Clone, Copy)]
-struct Bo { fd: c_int, handle: u32, va: u32, map: *mut u8, size: usize }
+struct Bo { handle: u32, va: u32, map: *mut u8, size: usize }
 
 unsafe fn errno() -> i32 { *__errno_location() }
 unsafe fn now_ms() -> u64 {
@@ -144,7 +144,7 @@ unsafe fn create_bo(fd: c_int, size: usize) -> Option<Bo> {
     if ioctl(fd, IOCTL_V3D_CREATE_BO, &mut c as *mut _) != 0 { return None; }
     let map = map_bo(fd, c.handle, size);
     if map.is_null() { return None; }
-    Some(Bo { fd, handle: c.handle, va: c.offset, map, size })
+    Some(Bo { handle: c.handle, va: c.offset, map, size })
 }
 
 unsafe fn fill(bo: &Bo, v: u32) {

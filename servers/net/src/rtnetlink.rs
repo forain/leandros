@@ -72,7 +72,6 @@ const IFA_FLAGS: u16 = 8;
 pub const IFA_F_NODAD: u32 = 0x02;
 pub const IFA_F_PERMANENT: u32 = 0x80;
 pub const IFA_F_NOPREFIXROUTE: u32 = 0x200;
-const RTPROT_RA: u8 = 9;
 
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_BROADCAST: u16 = 2;

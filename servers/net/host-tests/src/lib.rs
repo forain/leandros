@@ -12,14 +12,18 @@ mod vifsel;
 #[path = "../../src/rxpolicy.rs"]
 pub mod rxpolicy;
 #[path = "../../src/dhcp6time.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub mod dhcp6time;
 #[path = "../../src/latestack.rs"]
 pub mod latestack;
 #[path = "../../src/lotap.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 pub(crate) mod lotap;
 #[path = "../../src/pollwake.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod pollwake;
 #[path = "../../src/sockfree.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod sockfree;
 
 #[cfg(test)]

@@ -185,7 +185,7 @@ struct drm_mode_fb_dirty_cmd {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct pollfd {
+pub struct pollfd {
     fd: c_int,
     events: i16,
     revents: i16,

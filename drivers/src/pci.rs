@@ -491,6 +491,7 @@ fn probe_function(c: &mut ScanCtx, bus: u8, dev: u8, func: u8, recurse: bool) {
             }
 
             let is_64 = (orig & 0x6) == 0x4; // memory BAR type bits == 10b
+            #[cfg(target_arch = "aarch64")]
             let already_assigned = (orig & 0xFFFF_FFF0) != 0
                 || (is_64 && unsafe { pci_read_config(bus, dev, func, off + 4) } != 0);
 
@@ -702,6 +703,7 @@ impl PciFunction {
     #[cfg(target_arch = "x86_64")]
     fn ecam_key(&self) -> u32 { boot::acpi_a64::function_key(self.segment, self.bus, (self.dev << 3) | self.func) }
 
+    #[cfg(target_arch = "aarch64")]
     #[inline]
     fn bdf(&self) -> u16 { ((self.bus as u16) << 8) | ((self.dev as u16) << 3) | self.func as u16 }
 

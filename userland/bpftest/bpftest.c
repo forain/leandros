@@ -122,7 +122,6 @@ static int by_id(uint32_t id) {
     return (int)sb(GET_FD_BY_ID, a, sizeof a);
 }
 
-static int cgn;
 static char cgpath[64];
 static int mkcg(const char *sub, int *fd) {
     snprintf(cgpath, sizeof cgpath, CGR "/bpft_%d_%s", (int)getpid(), sub);

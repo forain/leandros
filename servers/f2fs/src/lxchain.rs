@@ -4,7 +4,9 @@
 
 pub const BLOCK: usize = 4096;
 /// Footer offsets inside a node block (struct node_footer, 24 bytes at 4072).
+#[allow(dead_code)] // on-disk format
 pub const FT_NID: usize = 4072;
+#[allow(dead_code)] // on-disk format
 pub const FT_INO: usize = 4076;
 pub const FT_FLAG: usize = 4080;
 pub const FT_CP_VER: usize = 4084;

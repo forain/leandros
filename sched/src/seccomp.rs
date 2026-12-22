@@ -171,7 +171,6 @@ const ESRCH: isize = 3;
 
 const SIGKILL: u32 = 9;
 const SIGSYS: u32 = 31;
-const EPERM: isize = 1;
 const EACCES: isize = 13;
 const EFAULT: isize = 14;
 const EINVAL: isize = 22;

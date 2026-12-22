@@ -5,6 +5,7 @@
 //! The IRQ/atomic-pool calls are read-only or per-call and carry no owner (irq/lockwatch ones check it); under any other config
 //! they are stubs (no new code in a kernel that has the driver built in).
 use super::*;
+#[cfg(feature = "mod-virtio-gpu")]
 use crate::kmod::{gate, registry};
 
 #[cfg(feature = "mod-virtio-gpu")]
@@ -23,8 +24,6 @@ fn is_vg(_owner: KmodId) -> bool { false }
 /// Process-context check that also binds the cache (shared / register).
 #[cfg(feature = "mod-virtio-gpu")]
 fn vg_bind(owner: KmodId) -> bool { VG_CACHE.bind(owner) }
-#[cfg(not(feature = "mod-virtio-gpu"))]
-fn vg_bind(_owner: KmodId) -> bool { false }
 
 pub(super) fn unbind_owner(_id: KmodId) {
     #[cfg(feature = "mod-virtio-gpu")]

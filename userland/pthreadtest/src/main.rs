@@ -772,7 +772,7 @@ unsafe fn test_futex_pi_contended() -> bool {
             let n = t.len().min(self.0.len() - self.1); self.0[self.1..self.1 + n].copy_from_slice(&t.as_bytes()[..n]); self.1 += n; Ok(()) } }
         let mut b = B([0; 200], 0);
         let _ = write!(b, "[futex_pi_contended] counter={} errors={} final={:#x} kernel_locks={} first_err kind={} detail={} word={:#x}\n",
-            PI_COUNTER, PI_ERRORS.load(SeqCst), PI_WORD.load(SeqCst), PI_KERNEL_LOCKS.load(SeqCst), f >> 56, ((f >> 32) & 0xffff) as i16, f as u32);
+            { PI_COUNTER }, PI_ERRORS.load(SeqCst), PI_WORD.load(SeqCst), PI_KERNEL_LOCKS.load(SeqCst), f >> 56, ((f >> 32) & 0xffff) as i16, f as u32);
         say(&b.0[..b.1]);
     }
     report(name, ok)
