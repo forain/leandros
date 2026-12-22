@@ -11101,11 +11101,12 @@ fn do_mount(
             }
             None => return -22, // EINVAL: not a mount point
         };
-        // A remount's flags replace the old ones, nosuid included.
-        vfs::set_mount_nosuid(entry.prefix, flags & MS_NOSUID != 0);
-        let ty = match crate::fstype::get(entry.fstype) { Some(t) => t, None => return 0 };
-        let Some(remount) = ty.def().remount else { return 0 }; // proc and the like: nothing to commit
-        return remount(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
+        // proc and the like have no handler: nothing to commit.
+        let r = crate::fstype::get(entry.fstype).and_then(|ty| ty.def().remount)
+            .and_then(|f| f(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data)).unwrap_or(0);
+        // A remount's flags replace the old ones, nosuid included; a refused one changes nothing.
+        if r == 0 { vfs::set_mount_nosuid(entry.prefix, flags & MS_NOSUID != 0); }
+        return r;
     }
     const MS_BIND: usize = 4096;
     // The mount point is a real path — resolve it against the cwd (and the

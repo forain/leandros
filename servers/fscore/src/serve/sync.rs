@@ -6,6 +6,8 @@ use crate::syncer;
 use crate::traits::AddressSpaceOps;
 
 const CLOSING: u32 = 1 << 31;
+/// How long going read-only, finalise and umount wait for changes under way: one that is stuck (a lost device) must not hold them.
+pub const DRAIN_LIMIT_NS: u64 = 3_000_000_000;
 
 /// A whole-mount sync in progress: the teardown of the mount waits for it ([`Serve::umount_sync_with`]).
 struct Syncing<'a>(&'a Serve);
@@ -16,24 +18,32 @@ pub struct Changing<'a>(Option<&'a Serve>);
 impl Drop for Changing<'_> { fn drop(&mut self) { if let Some(s) = self.0 { s.changes.fetch_sub(1, SeqCst); } } }
 
 impl Serve {
-    /// The mount writes a local medium (not memory-backed, not REMOTE; f2fs has its own handlers): changes are counted, so that
+    /// The mount writes a local medium of its own (not memory-backed, not REMOTE, not an overlay, whose calls may sleep for a
+    /// FUSE layer and which has nothing to finish; f2fs has its own handlers): changes are counted, so that
     /// going read-only can wait for them, and open files sample the write-back error of their inode. Set before the first open.
     pub fn set_local_rw(&self) { self.local_rw.store(true, SeqCst); }
 
-    /// Held around every operation that may change the mount, from BEFORE its [`is_ro`](Self::is_ro) check to the end of the
-    /// server call: after `set_ro(true)` and [`drain`](Self::drain) nothing that passed the check is still running. Nests.
-    pub fn changing(&self) -> Changing<'_> {
-        if !self.local_rw.load(Relaxed) { return Changing(None); }
+    /// The read-only check of every operation that changes the mount (an open for writing too: it adds a writer). None: read-only,
+    /// refuse. Else the change is counted until the guard is dropped, after the server call: once `set_ro(true)` and
+    /// [`drain`](Self::drain) are through, nothing that passed the check is still running. A refused call is not counted (beyond
+    /// the moment of the second look), so callers that keep trying cannot hold the drain; nor is anything that only reads.
+    pub fn changing(&self) -> Option<Changing<'_>> {
+        if self.is_ro() { return None; }
+        if !self.local_rw.load(Relaxed) { return Some(Changing(None)); }
         self.changes.fetch_add(1, SeqCst);
-        core::sync::atomic::fence(SeqCst); // the count is visible before the read-only flag is read
-        Changing(Some(self))
+        let g = Changing(Some(self));
+        core::sync::atomic::fence(SeqCst); // the count is visible before the read-only flag is read again
+        if self.is_ro() { None } else { Some(g) }
     }
 
-    /// Wait for the changes that passed the read-only check before `set_ro(true)`.
+    /// Wait for the changes that passed the read-only check before `set_ro(true)`. EBUSY: one is still running after
+    /// [`DRAIN_LIMIT_NS`], the server must not be told to finish; EINTR: a fatal signal (`killable`).
     fn drain(&self, store: &dyn PageStore, killable: bool) -> R<()> {
         core::sync::atomic::fence(SeqCst);
+        let t0 = store.now_ns();
         while self.changes.load(SeqCst) != 0 {
             if killable && store.fatal() { return Err(Errno(4)); }
+            if store.now_ns().saturating_sub(t0) > DRAIN_LIMIT_NS { return Err(EBUSY); }
             store.wait();
         }
         Ok(())
@@ -75,9 +85,10 @@ impl Serve {
     pub fn umount_sync_with(&self, store: &dyn PageStore) -> R<()> {
         self.syncs.fetch_or(CLOSING, SeqCst);
         while self.syncs.load(SeqCst) & !CLOSING != 0 { store.wait(); }
-        self.drain(store, false)?; // a change that looked the mount up before it left the registry
-        if self.is_ro() || self.info.wpolicy != WritePolicy::Back || self.info.features.has(FsFeatures::REMOTE) { return Ok(()); }
-        self.sync_all_with(store, true, false)
+        // A change that looked the mount up before it left the registry; what the others wrote is synced even if one is stuck.
+        let drained = self.drain(store, false);
+        if self.is_ro() || self.info.wpolicy != WritePolicy::Back || self.info.features.has(FsFeatures::REMOTE) { return drained; }
+        drained.and(self.sync_all_with(store, true, false))
     }
 
     /// Bind the superblock id the page-cache keys of this mount use (the kernel's fast-path table does it at attach).
@@ -128,8 +139,8 @@ impl Serve {
         let Some(_g) = self.sync_enter() else { return Ok(()) };
         if self.is_ro() { return Ok(()); }
         self.set_ro(true);
-        self.drain(store, false)?;
-        self.sync_all_with(store, true, false)?;
+        let drained = self.drain(store, false);
+        drained.and(self.sync_all_with(store, true, false))?; // a stuck change: the rest is written, no finish
         self.fs.finish()
     }
 

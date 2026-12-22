@@ -27,6 +27,9 @@ pub struct MemStore {
     pub fail_copy_from: core::sync::atomic::AtomicBool,
     /// Fault injection: a fatal signal is pending.
     pub fatal: core::sync::atomic::AtomicBool,
+    /// Fake clock: `wait` advances it by `tick_ns` (0, the default: no clock).
+    pub tick_ns: core::sync::atomic::AtomicU64,
+    now: core::sync::atomic::AtomicU64,
     pub stat_fills: core::sync::atomic::AtomicUsize,
     pub stat_fill_pages: core::sync::atomic::AtomicUsize,
 }
@@ -38,7 +41,7 @@ impl MemStore {
         let base = (arena.as_ptr() as usize + PG - 1) & !(PG - 1);
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
             refs: BTreeMap::new(), next_token: 1 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
-            fail_copy_from: Default::default(), fatal: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
+            fail_copy_from: Default::default(), fatal: Default::default(), tick_ns: Default::default(), now: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
     }
     fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
     fn unref(&self, g: &mut Inner, phys: usize) {
@@ -280,7 +283,8 @@ impl PageStore for MemStore {
         // Fills in flight must not publish into a recreated entry: they find no placeholder and free.
         self.free_pages_of(&mut g, v);
     }
-    fn wait(&self) { core::hint::spin_loop(); }
+    fn wait(&self) { core::hint::spin_loop(); self.now.fetch_add(self.tick_ns.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::Relaxed); }
+    fn now_ns(&self) -> u64 { self.now.load(core::sync::atomic::Ordering::Relaxed) }
     fn fatal(&self) -> bool { self.fatal.load(core::sync::atomic::Ordering::Relaxed) }
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
         unsafe { core::ptr::copy_nonoverlapping(src, dst, len); } 0

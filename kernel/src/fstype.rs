@@ -304,8 +304,7 @@ impl fscore::fast::FastFs for ServeFast {
     }
     fn page_mkwrite_sleep(&self, port: u32, ino: u64, pgoff: u64) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -5 };
-        let _ch = sv.changing();
-        if sv.is_ro() { return -30; } // a mapping that outlived the remount or the reboot's finalise
+        let Some(_ch) = sv.changing() else { return -30 }; // a mapping that outlived the remount or the reboot's finalise
         match sv.fs.page_mkwrite(fscore::Ino(ino), pgoff, &fscore::Cx::root()) { Ok(()) => 0, Err(e) => e.neg() as isize }
     }
     fn flush_file(&self, port: u32, file_id: u64) -> isize {
@@ -418,7 +417,8 @@ fn serve_mount_pinned(
     let remote = fs.info().features.has(fscore::FsFeatures::REMOTE);
     let fs_wpolicy_back = fs.info().wpolicy == fscore::WritePolicy::Back;
     let fs_rdonly = fs.info().features.has(fscore::FsFeatures::RDONLY);
-    let local_rw = !remote && !ro && !fs_rdonly && fs.info().wpolicy != fscore::WritePolicy::Memory;
+    // Not an overlay: it has no medium of its own to finish, and a call that sleeps for a FUSE layer must not hold its umount.
+    let local_rw = !remote && !ro && !fs_rdonly && ty.name() != "overlay" && fs.info().wpolicy != fscore::WritePolicy::Memory;
     let fs_for_bind = fs.clone();
     let sv = fscore::serve::Serve::new(fs, mp);
     if local_rw { sv.set_local_rw(); }

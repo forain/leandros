@@ -438,6 +438,73 @@ fn a_change_past_the_read_only_check_ends_before_finish() {
     assert_eq!(sv.umount_sync_with(&*st), Ok(()));
 }
 
+#[test]
+fn a_stuck_change_does_not_hold_the_reboot_the_remount_or_the_umount() {
+    let (ram, sv, st) = serve_env();
+    sv.set_local_rw();
+    st.tick_ns.store(100_000_000, SeqCst);
+    let stuck = sv.changing().unwrap();
+    assert_eq!(sv.prepare_ro_with(&st), Err(EBUSY));
+    assert!(!sv.is_ro() && ram.probe.log.lock().is_empty(), "nothing happened to the mount");
+    dirty_f(&ram, &st);
+    assert_eq!(sv.finalize_with(&st), Err(EBUSY));
+    assert_eq!(ram.probe.log.lock().clone(), vec!["wp", "sync(wait)"], "what is there is written; no finish under a change");
+    drop(stuck);
+    let (ram, sv, st) = serve_env();
+    sv.set_local_rw();
+    st.tick_ns.store(100_000_000, SeqCst);
+    let _stuck = sv.changing().unwrap();
+    dirty_f(&ram, &st);
+    assert_eq!(sv.umount_sync_with(&st), Err(EBUSY));
+    assert_eq!(ram.probe.log.lock().clone(), vec!["wp", "sync(wait)"]);
+}
+
+#[test]
+fn only_real_changes_are_counted() {
+    // tasks that keep opening for reading do not hold a remount
+    let (ram, sv, st) = serve_env();
+    sv.set_local_rw();
+    st.tick_ns.store(2 * fscore::serve::DRAIN_LIMIT_NS, SeqCst); // the first wait of a drain is already its limit
+    let (n, stop) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let hammer = |f: fn(&Serve)| -> Vec<std::thread::JoinHandle<()>> { (0..4).map(|_| { let (sv, n, stop) = (sv.clone(), n.clone(), stop.clone()); std::thread::spawn(move || {
+        while !stop.load(SeqCst) { f(&sv); n.fetch_add(1, SeqCst); }
+    }) }).collect() };
+    let ts = hammer(|sv| { let f = sv.open_direct(&FakeHost, b"/f", 0, 1).unwrap(); assert!(f >= 0); sv.close(f as u64); });
+    while n.load(SeqCst) < 100 { std::hint::spin_loop(); }
+    for _ in 0..200 { assert_eq!(sv.prepare_ro_with(&st), Ok(())); sv.set_ro(false); }
+    stop.store(true, SeqCst);
+    for t in ts { t.join().unwrap(); }
+    // nor do tasks that keep trying to change the mount once it is read-only: a real change is under way, finalise waits for it
+    // while the others are refused, and ends when it does
+    stop.store(false, SeqCst);
+    st.tick_ns.store(0, SeqCst);
+    let real = sv.changing().unwrap();
+    let st = Arc::new(st);
+    let (sv2, st2) = (sv.clone(), st.clone());
+    let fin = std::thread::spawn(move || sv2.finalize_with(&*st2));
+    while !sv.is_ro() { std::hint::spin_loop(); }
+    n.store(0, SeqCst);
+    let ts = hammer(|sv| { let mut m = ipc::Message::empty(); m.tag = fscore::proto::VFS_MKDIR; assert_eq!(rv(&sv.handle(&PathHost, &m, 1)), EROFS.neg()); });
+    while n.load(SeqCst) < 100 { std::hint::spin_loop(); }
+    assert!(!fin.is_finished());
+    drop(real);
+    let t = Instant::now();
+    while !fin.is_finished() && t.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(1)); }
+    assert!(fin.is_finished(), "held by calls that are refused");
+    let r = fin.join().unwrap();
+    stop.store(true, SeqCst);
+    for t in ts { t.join().unwrap(); }
+    assert!(r == Ok(()), "{r:?}");
+    assert_eq!(*ram.probe.log.lock().last().unwrap(), "finish");
+    // an open for writing is a change
+    let (_ram, sv, _st) = serve_env();
+    sv.set_local_rw();
+    sv.set_ro(true);
+    assert_eq!(sv.open_direct(&FakeHost, b"/f", 2, 1), Some(EROFS.neg()));
+    assert!(sv.open_direct(&FakeHost, b"/f", 0, 1).unwrap() >= 0);
+    assert!(sv.changing().is_none());
+}
+
 // ── page_mkwrite ─────────────────────────────────────────────────────────────────────────────
 
 #[test]

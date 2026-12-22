@@ -478,7 +478,7 @@ impl Serve {
         let flags = arg(msg, 1);
         let r: Result<i64, Wr> = (|| {
             if flags & O_ACCMODE_ == 0 { return Err(Wr::E(EINVAL)); }
-            if self.is_ro() { return Err(Wr::E(EROFS)); }
+            let Some(_ch) = self.changing() else { return Err(Wr::E(EROFS)) };
             if !self.fs.trait_mutations() { return Err(Wr::E(EOPNOTSUPP)); }
             let d = self.walk(host, rel(self.pfx(), full), full, true, c, cx)?;
             if !d.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
@@ -505,7 +505,7 @@ impl Serve {
             let v = self.iview(host, ino, None, None)?;
             let acc = flags & O_ACCMODE_;
             if (acc != 1 && !Self::may(c, &v, xattr::MAY_READ)) || (acc != 0 && !Self::may(c, &v, xattr::MAY_WRITE)) { return Err(Wr::E(EACCES)); }
-            if acc != 0 && self.is_ro() { return Err(Wr::E(EROFS)); }
+            let _ch = if acc != 0 { Some(self.changing().ok_or(Wr::E(EROFS))?) } else { None };
             let of = flags & !(0o20000000 | 0o200000 | O_CREAT | O_EXCL | O_TRUNC);
             let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).map_err(Wr::E)?;
             match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino) }) {
@@ -529,6 +529,7 @@ impl Serve {
         let a = |n| arg(msg, n);
         let flags = a(1);
         let r: Result<Option<i64>, Wr> = (|| {
+            let _ch = self.changing().ok_or(Wr::E(EROFS))?;
             let Pw { p, name, trailing, .. } = self.parent_walk(host, full, c, cx, true)?;
             if trailing { return Err(Wr::E(EISDIR)); }
             self.dir_wx(c, &p)?;
