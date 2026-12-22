@@ -4512,7 +4512,7 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
 /// sys_rt_sigsuspend(mask_ptr, sigsetsize) — atomically set signal mask and pause.
 ///
 /// Replaces the current signal mask, then sleeps until an unmasked signal runs
-/// a handler or ends the process.  Always returns -EINTR.
+/// a handler or ends the process.  User space always gets -EINTR.
 fn sys_rt_sigsuspend(mask_ptr: usize, _sigsetsize: usize) -> isize {
     if mask_ptr == 0 || !validate_user_buf(mask_ptr, 8) { return -14; } // EFAULT
     let new_mask = ur::<u64>(mask_ptr);
@@ -4553,9 +4553,11 @@ fn sigsuspend_with(new_mask: u64) -> isize {
     // return to user space — restoring first would leave it pending and
     // blocked, with the handler never run. `check_and_deliver_signals`
     // consumes the saved mask: into the handler frame's `uc_sigmask`, or
-    // straight back into `signal_mask` when nothing was deliverable after all.
+    // straight back into `signal_mask` when no handler ran (the process was
+    // stopped and continued). The call then starts again, as on Linux; user
+    // space sees EINTR only after a handler.
     sched::stash_sigsuspend_mask(old_mask);
-    -4 // EINTR
+    ERESTARTNOHAND
 }
 
 /// sys_rt_sigtimedwait(set_ptr, info_ptr, timeout_ptr, sigsetsize)
@@ -8299,14 +8301,44 @@ pub(crate) fn console_poll_tag(input: bool) -> sched::PollTag {
 /// full byte stream.  A query split across two `write` calls is not recognised
 /// and falls back to the old behaviour (an attached terminal answers it).
 ///
-/// `bytes` MUST already live in kernel memory: the whole call runs under
+/// `bytes` MUST already live in kernel memory: each piece is written under
 /// `CONSOLE_OUT_LOCK`, and touching user memory under a spinlock can take a
 /// demand-page fault that re-enters the scheduler and freezes every vCPU.
+///
+/// A long buffer goes out in pieces with interrupts let in between them. A
+/// syscall runs with interrupts masked and a UART byte costs 20-90 us, so one
+/// 64 KiB write(2) kept its CPU without a timer tick for more than 2 s: the
+/// watchdog reported it, into the middle of the text. A piece ends after a
+/// newline where it can, so a kernel line that is printed between two pieces
+/// does not cut a user line. The caller holds the tty's write lock
+/// (`console_write_lock`), so no other writer gets in between.
 fn console_write_user(bytes: &[u8]) {
-    console_write_user_locked(bytes);
-    // Kernel diagnostic lines queued while this write held the lock go out
-    // now, between this write and the next — see `console_drain_outbox`.
-    crate::console_drain_outbox();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (piece, tail) = rest.split_at(console_piece(rest));
+        console_write_user_locked(piece);
+        // Kernel diagnostic lines queued while this write held the lock go out
+        // now, between this write and the next — see `console_drain_outbox`.
+        crate::console_drain_outbox();
+        rest = tail;
+        if bytes.len() >= CONSOLE_PIECE { sched::kthread::cond_resched(); }
+    }
+}
+
+/// Most bytes written to the console with interrupts masked (~90 ms on a real
+/// 115200-baud UART, as `console_drain_outbox`).
+const CONSOLE_PIECE: usize = 1024;
+
+/// How much of `b` (not empty) to write next: all of it if it is short, else
+/// up to the last newline, else a full piece that does not split an escape.
+fn console_piece(b: &[u8]) -> usize {
+    if b.len() <= CONSOLE_PIECE { return b.len(); }
+    let p = &b[..CONSOLE_PIECE];
+    if let Some(i) = p.iter().rposition(|&c| c == b'\n') { return i + 1; }
+    if console_ends_mid_escape(p) {
+        if let Some(i) = p.iter().rposition(|&c| c == 0x1b) { if i > 0 { return i; } }
+    }
+    CONSOLE_PIECE
 }
 
 fn console_write_user_locked(bytes: &[u8]) {

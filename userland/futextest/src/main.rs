@@ -806,22 +806,31 @@ fn rq_row(tag: &str) -> Option<Vec<u64>> {
 /// every parker whose mask shares the key's 1-of-64 bloom bit (keyed wake)
 /// or every parked task (widen). 32 threads park in epoll_wait on 16 idle
 /// eventfds each (their masks cover ~14 bloom bits apiece).
+///
+/// The wakes go to KEYS eventfds in turn. The index is a hash of the key (64 x
+/// 256 rows), so a key shares a row with some of the 32 parkers by chance: 0.5
+/// of them on average. With one key the limit of 2 was passed in 2 % of the
+/// runs (one unlucky key, computed with the kernel's hash), with 20 keys the
+/// average stays under it. A walk over every parker still costs 32.
 fn kwake_scan_indexed() -> bool {
     const T: usize = 32;
     const K: usize = 16;
     const N: u64 = 300;
+    const KEYS: usize = 20;
     static PARKED: AtomicU32 = AtomicU32::new(0);
     PARKED.store(0, SeqCst);
     let stop = unsafe { eventfd(0, 0x800) };
-    let (e, ep2) = unsafe { (eventfd(0, 0x800), epoll_create1(0)) };
+    let ep2 = unsafe { epoll_create1(0) };
+    let es: Vec<i32> = (0..KEYS).map(|_| unsafe { eventfd(0, 0x800) }).collect();
     let one = 1u64.to_ne_bytes();
     let mut buf = [0u8; 8];
     let mut measure = || {
         let kb = rq_row("# kwake ");
-        for _ in 0..N { unsafe { c_write(e, one.as_ptr(), 8); c_read(e, buf.as_mut_ptr(), 8); } }
+        for i in 0..N { let e = es[i as usize % KEYS]; unsafe { c_write(e, one.as_ptr(), 8); c_read(e, buf.as_mut_ptr(), 8); } }
         let ka = rq_row("# kwake ");
         let wb = rq_row("# widen ");
-        for _ in 0..N {
+        for i in 0..N {
+            let e = es[i as usize % KEYS];
             let mut ev = EpEvent { events: 1, data: 0 };
             unsafe { epoll_ctl(ep2, 1, e, &mut ev); epoll_ctl(ep2, 2, e, &mut ev); }
         }
@@ -860,7 +869,8 @@ fn kwake_scan_indexed() -> bool {
     let m = measure();
     unsafe { c_write(stop, one.as_ptr(), 8); }
     for h in hs { let _ = h.join(); }
-    unsafe { close(e); close(ep2); close(stop); }
+    for &e in &es { unsafe { close(e); } }
+    unsafe { close(ep2); close(stop); }
     let (bkp, bwp) = base.map(|b| (b.1, b.4)).unwrap_or((0.0, 0.0));
     let (bkp, bwp) = (if bkp == f64::MAX { 0.0 } else { bkp }, bwp);
     let (ok, detail) = match rates(&m) {
@@ -984,17 +994,26 @@ fn poll_lost_wake_run(drop_one: bool) -> bool {
         }
     }
     let t0 = Instant::now();
+    // When each side last finished writing its token (ns since t0). Tells a lost wake (the
+    // token had been there for the whole wait) from a peer that did not get to write.
+    let sent: Arc<Vec<[AtomicU64; 2]>> = Arc::new(pairs.iter().map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect());
+    // [before the spawn call, first line of the thread] of each side, ms since t0.
+    let born: Arc<Vec<[[AtomicU64; 2]; 2]>> = Arc::new(pairs.iter().map(|_| Default::default()).collect());
     let mut hs = Vec::new();
-    for &(a, b) in &pairs {
+    for (pi, &(a, b)) in pairs.iter().enumerate() {
         for (side, init) in [(a, true), (b, false)] {
+            let (sent, born) = (sent.clone(), born.clone());
+            born[pi][!init as usize][0].store(t0.elapsed().as_millis() as u64, SeqCst);
             let (done, lost, trips) = (done.clone(), lost.clone(), trips.clone());
             let (delayed, canary, drop_armed) = (delayed.clone(), canary.clone(), drop_armed.clone());
             hs.push(thread::spawn(move || unsafe {
                 let tok = 1u64.to_ne_bytes();
                 let mut buf = [0u8; 64];
+                born[pi][!init as usize][1].store(t0.elapsed().as_millis() as u64, SeqCst);
+                let (mine, peer) = (&sent[pi][!init as usize], &sent[pi][init as usize]);
                 for it in 0..N {
                     if init && it == N / 2 && drop_armed.swap(false, SeqCst) { /* dropped wake */ }
-                    else if init { c_write(side.wfd, tok.as_ptr(), 8); }
+                    else if init { c_write(side.wfd, tok.as_ptr(), 8); mine.store(t0.elapsed().as_nanos() as u64, SeqCst); }
                     loop {
                         if done.load(SeqCst) { return; }
                         let w0 = Instant::now();
@@ -1006,6 +1025,12 @@ fn poll_lost_wake_run(drop_one: bool) -> bool {
                             c_poll(&mut pf, 1, 2000)
                         };
                         if r == 0 || w0.elapsed().as_millis() >= 1000 {
+                            let mut pf = PollFd { fd: side.rfd, events: 1, revents: 0 };
+                            let ready = c_poll(&mut pf, 1, 0) > 0;
+                            let age = t0.elapsed().as_nanos() as i64 - peer.load(SeqCst) as i64;
+                            println!("poll_lost_wake_stress: pair {} side {} trip {}: wait of {} ms returned {}, token {}, peer wrote last {} ms ago; spawned/began at ms: A {:?} B {:?}, now {}",
+                                     pi, if init { 'A' } else { 'B' }, it, w0.elapsed().as_millis(), r,
+                                     if ready { "is there" } else { "is NOT there" }, age / 1_000_000, born[pi][0], born[pi][1], t0.elapsed().as_millis());
                             // A wait the canary proves the host stalled for is not a lost
                             // wake: only the time the vCPU did run counts against the 1 s
                             // budget. A lost wake leaves the spinner running: no excuse.
@@ -1021,7 +1046,7 @@ fn poll_lost_wake_run(drop_one: bool) -> bool {
                         }
                         if r > 0 && c_read(side.rfd, buf.as_mut_ptr(), 64) > 0 { break; }
                     }
-                    if !init { c_write(side.wfd, tok.as_ptr(), 8); } else { trips.fetch_add(1, SeqCst); }
+                    if !init { c_write(side.wfd, tok.as_ptr(), 8); mine.store(t0.elapsed().as_nanos() as u64, SeqCst); } else { trips.fetch_add(1, SeqCst); }
                 }
             }));
         }
