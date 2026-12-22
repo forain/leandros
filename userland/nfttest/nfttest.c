@@ -6,6 +6,8 @@
  * position ordering. Needs Alpine's nft (/usr/sbin/nft).
  */
 #define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -240,6 +242,38 @@ int main(void)
     }
     CHECK("new netns: no rules of a dead one with the same id", made == 6 && leaked == 0);
     if (made != 6) printf("made %d leaked %d\n", made, leaked);
+
+    /* The death of a namespace with a high id leaves the rules of every other one alone: a table in the initial
+       namespace and one in a live namespace survive 600 dead ids (all kinds share one id space, UTS is the cheapest). */
+    CHECK("host table added", run("nft add table inet hostkeep 2>&1", out, sizeof out) == 0);
+    int up[2], go[2], st = 0;
+    if (pipe(up) || pipe(go)) return 1;
+    pid_t live = fork();
+    if (live == 0) {
+        char c = 0;
+        close(go[1]);
+        if (unshare(CLONE_NEWNET) != 0 || run("nft add table inet livekeep 2>&1", got, sizeof got) != 0) _exit(3);
+        if (write(up[1], "u", 1) != 1 || read(go[0], &c, 1) != 1) _exit(3);
+        _exit(run("nft list table inet livekeep 2>&1", got, sizeof got) == 0 ? 0 : 2);
+    }
+    close(up[1]);
+    char c = 0;
+    CHECK("live netns has its table", read(up[0], &c, 1) == 1);
+    pid_t churn = fork();
+    if (churn == 0) {
+        for (int i = 0; i < 600; i++)
+            if (unshare(CLONE_NEWUTS) != 0 || open("/proc/self/ns/uts", O_RDONLY) < 0) { printf("uts %d: errno %d\n", i, errno); fflush(stdout); _exit(1); }
+        _exit(0);
+    }
+    waitpid(churn, &st, 0);
+    CHECK("600 namespaces alive at once", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    int kept = 1;
+    for (int i = 0; i < 10; i++) { usleep(100000); if (run("nft list table inet hostkeep 2>&1", got, sizeof got) != 0) kept = 0; }
+    CHECK("host table survives the death of other namespaces", kept);
+    if (write(go[1], "g", 1) != 1) return 1;
+    waitpid(live, &st, 0);
+    CHECK("table of a live netns survives the death of other namespaces", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    run("nft flush ruleset 2>&1", out, sizeof out);
 
     printf("nfttest: %d passed, %d failed\n", npass, nfail);
     return nfail ? 1 : 0;

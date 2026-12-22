@@ -14,7 +14,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::iface::{Sid, FIRST_DYN};
@@ -52,12 +52,19 @@ pub(crate) fn owner_userns(ns: u16) -> u16 { sched::ns::owner_userns(1, ns) }
 pub(crate) static VIFS: Mutex<VifTable> = Mutex::new([const { None }; MAX_STACKS]);
 pub(crate) static NETNS: Mutex<BTreeMap<u16, NetNsState>> = Mutex::new(BTreeMap::new());
 
-static GONE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// One bit per namespace id that died and is not reaped yet.
+static GONE: [AtomicU64; sched::ns::NS_MAX / 64] = [const { AtomicU64::new(0) }; sched::ns::NS_MAX / 64];
+/// Set after a bit of `GONE`: the daemon looks at the words only then.
+static ANY_GONE: AtomicBool = AtomicBool::new(false);
+/// Held while the state kept under a dead id is removed, together with taking its `GONE` bit: a new owner of
+/// the id (`claim`) either does that itself or waits until the daemon has. Taken before every other lock here.
+static REAP: Mutex<()> = Mutex::new(());
 
 /// `sched::ns` hook: the last reference to flat namespace `id` dropped. Runs
 /// in any context, so it only records the id.
 fn on_ns_gone(id: sched::ns::NsId) {
-    GONE[(id as usize / 64) & 3].fetch_or(1 << (id % 64), Ordering::AcqRel);
+    GONE[id as usize / 64].fetch_or(1 << (id % 64), Ordering::AcqRel);
+    ANY_GONE.store(true, Ordering::Release);
 }
 
 /// Install the hook (once, from the daemon's start).
@@ -106,8 +113,7 @@ pub(crate) fn lo_up_sid(ns: u16) -> Option<Sid> {
 /// A previous owner of namespace id `ns` may not have been reaped yet: do it
 /// now, before the new owner creates or looks up any state under the id.
 pub(crate) fn claim(ns: u16) {
-    let (w, b) = (ns as usize / 64 & 3, ns % 64);
-    if GONE[w].fetch_and(!(1 << b), Ordering::AcqRel) & (1 << b) != 0 { reap(ns); }
+    if reap(ns) { finish_dying(false); }
 }
 
 /// Bring `ns`'s `lo` up or down. The first up allocates its stack (127.0.0.1/8,
@@ -156,16 +162,18 @@ pub(crate) fn set_lo(ns: u16, up: bool) {
 }
 
 /// Daemon pass: free the vifs and stacks of every namespace that died. A
-/// reused id cannot race: the bit is cleared before the state is looked up,
-/// and a new owner of the id creates its state afresh.
+/// reused id cannot race: its new owner calls `claim` before it creates any
+/// state, and `REAP` makes that wait for a removal already under way.
 pub(crate) fn daemon_pass() {
     // A closed or exited process's netlink socket still holds its netns.
     crate::nlsock::prune();
-    for w in 0..4 {
-        if GONE[w].load(Ordering::Acquire) == 0 { continue; }
-        let bits = GONE[w].swap(0, Ordering::AcqRel);
-        for b in 0..64 {
-            if bits & (1 << b) != 0 { reap((w * 64 + b) as u16); }
+    if ANY_GONE.swap(false, Ordering::AcqRel) {
+        for (w, word) in GONE.iter().enumerate() {
+            let mut bits = word.load(Ordering::Acquire);
+            while bits != 0 {
+                reap((w * 64) as u16 + bits.trailing_zeros() as u16);
+                bits &= bits - 1;
+            }
         }
     }
     finish_dying(false);
@@ -203,10 +211,14 @@ pub(crate) fn forget_ifctl(ns: u16, name: &[u8; 16]) {
     sched::ns::ifctl_forget(ns, &name[..n]);
 }
 
-fn reap(ns: u16) {
-    // Before the id can be taken again: the next namespace with it must not start with these rules.
+/// Remove what is kept under id `ns` if its owner died (its `GONE` bit is set). True when stacks were
+/// handed to `finish_dying`.
+fn reap(ns: u16) -> bool {
+    let bit = 1u64 << (ns % 64);
+    let _r = REAP.lock();
+    if GONE[ns as usize / 64].fetch_and(!bit, Ordering::AcqRel) & bit == 0 { return false; }
     crate::nfnl::forget(ns);
-    let Some(st) = NETNS.lock().remove(&ns) else { return };
+    let Some(st) = NETNS.lock().remove(&ns) else { return false };
     // Veth ends in this namespace take their peers (any namespace) with them.
     let mut peers: Vec<(u16, Sid)> = Vec::new();
     {
@@ -221,11 +233,11 @@ fn reap(ns: u16) {
             }
         }
     }
-    // The namespace id is free for reuse from here on (its NETNS entry is
+    // Nothing is kept under the namespace id any more (its NETNS entry is
     // gone); its stacks and those of the veth peers it takes along live on
     // in DYING until their TCP traffic has drained (`finish_dying`).
     DYING.lock().push(Dying { sids: st.sids, peers, deadline: sched::ticks() + REAP_GRACE_TICKS, hard: sched::ticks() + REAP_HARD_TICKS, mark: usize::MAX });
-    finish_dying(false);
+    true
 }
 
 /// A dead namespace whose stacks are not freed yet.
