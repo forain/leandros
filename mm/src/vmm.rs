@@ -314,7 +314,8 @@ pub fn file_mkwrite_sleep(file_cap: usize, pgoff: u64) -> bool {
     let f: FileMkwriteSleepFn = unsafe { core::mem::transmute(f) };
     f(file_cap, pgoff)
 }
-enum MkGate { Ok, Bus, Sleep(MkwriteFault) }
+/// `Gone`: the frame is not the cached one any more (dropped, truncated): a store into it would be lost, the access is retried.
+enum MkGate { Ok, Bus, Sleep(MkwriteFault), Gone }
 /// The `page_mkwrite` decision of a write fault on page `pg` (frame `phys`, cache key `key`) of a shared mapping of `file_cap`;
 /// on `Ok` the page has been marked dirty. `grant` is the completed sleeping call this fault is the second half of: it counts
 /// only for exactly this page, and only if the page did not go clean (written back, dropped) since the call started.
@@ -326,14 +327,18 @@ fn mkwrite_gate(file_cap: usize, key: u64, pg: u64, phys: usize, grant: Option<&
         g(file_cap, pg)
     };
     match r {
-        0 => { pc::mark_dirty(key, pg, phys); MkGate::Ok }
+        0 => if pc::mark_dirty(key, pg, phys) || key == 0 { MkGate::Ok } else { MkGate::Gone },
         2 => {
             if let Some(p) = grant.filter(|p| p.cap == file_cap && p.pgoff == pg) {
-                if pc::mark_dirty_granted(key, pg, phys, p.stamp) != pc::Granted::Stale { return MkGate::Ok; }
+                match pc::mark_dirty_granted(key, pg, phys, p.stamp) {
+                    pc::Granted::Dirtied => return MkGate::Ok,
+                    pc::Granted::Gone => return if key == 0 { MkGate::Ok } else { MkGate::Gone },
+                    pc::Granted::Stale => {}
+                }
             }
             match pc::page_stamp(key, pg, phys) {
                 Some(stamp) => MkGate::Sleep(MkwriteFault { cap: file_cap, pgoff: pg, stamp }),
-                None => MkGate::Ok, // a detached frame: the store does not reach the file
+                None => if key == 0 { MkGate::Ok } else { MkGate::Gone },
             }
         }
         _ => MkGate::Bus,
@@ -1564,8 +1569,10 @@ impl AddressSpace {
             // First write to a page of a shared file mapping: the frame is
             // the file's cached page, so the write goes to it in place — mark
             // it dirty for write-back and make this PTE writable. A frame the
-            // cache no longer holds (truncated away) is detached: still this
-            // mapping's to write, it just no longer reaches the file.
+            // cache no longer holds (invalidated or truncated; the walk that
+            // drops it here is on its way) must not take the store, which
+            // would go with it: drop it now, the retried access finds the
+            // file's page or SIGBUS.
             if is_write && region.map_flags & MAP_SHARED != 0 && is_file_backed(region.file_cap)
                 && region.flags.contains(PageFlags::WRITABLE) && region.clean_file_page(page_idx)
             {
@@ -1575,6 +1582,14 @@ impl AddressSpace {
                         MkGate::Ok => {}
                         MkGate::Bus => return FaultPlan::Done(Fault::Bus),
                         MkGate::Sleep(p) => return FaultPlan::Mkwrite(p),
+                        MkGate::Gone => {
+                            region.lazy_pages[page_idx] = 0;
+                            region.lazy_count = region.lazy_count.saturating_sub(1);
+                            unsafe { unmap_page(page_table_root, page_va); }
+                            tlb_flush_range(page_table_root, page_va, 1);
+                            crate::pageref::unref_or_free(lazy_phys, 0);
+                            return FaultPlan::Done(Fault::Handled);
+                        }
                     }
                 }
                 if !unsafe { map_page(page_table_root, page_va, lazy_phys, region.flags) } {
@@ -1702,6 +1717,8 @@ impl AddressSpace {
                         match mkwrite_gate(region.file_cap, key, pg0, phys, grant) {
                             MkGate::Ok => {}
                             MkGate::Bus => { crate::pageref::unref_or_free(phys, 0); return FaultPlan::Done(Fault::Bus); }
+                            // Dropped from the cache since the lookup: the retried access reads it again.
+                            MkGate::Gone => { crate::pageref::unref_or_free(phys, 0); return FaultPlan::Done(Fault::Handled); }
                             MkGate::Sleep(p) => {
                                 // Mapped read-only first: the mapping's reference keeps the page in the cache while the
                                 // filesystem sleeps, so the second half finds it.
@@ -1785,8 +1802,7 @@ impl AddressSpace {
                     {
                         let pg = match region.cache_pgoff(page_idx + i) { Some(g) => g, None => break };
                         let phys = match crate::pagecache::lookup(key, pg, exec) { Some(p) => p, None => break };
-                        let w = wa && file_wnear_ok(region.file_cap, pg);
-                        if w { crate::pagecache::mark_dirty(key, pg, phys); }
+                        let w = wa && file_wnear_ok(region.file_cap, pg) && crate::pagecache::mark_dirty(key, pg, phys);
                         if !region.install_cached(page_table_root, page_idx + i, phys, w) {
                             crate::pageref::unref_or_free(phys, 0);
                             break;
@@ -2003,14 +2019,15 @@ impl AddressSpace {
                         match mkwrite_gate(region.file_cap, p.key, pg, phys, None) {
                             MkGate::Ok => {}
                             MkGate::Bus => { crate::pageref::unref_or_free(phys, 0); return Fault::Bus; }
+                            // Dropped from the cache since the lookup: read again, as below.
+                            MkGate::Gone => { crate::pageref::unref_or_free(phys, 0); self.nocache_miss = true; return Fault::Handled; }
                             // Cannot sleep here (address space held). Mapped read-only, the page cannot be evicted: the
                             // retried store takes the planned path with the page present, never this read again.
                             MkGate::Sleep(_) => shared_w = false,
                         }
                     } else if wa && i > 0 && file_wnear_ok(region.file_cap, pg) {
                         // Fault-around neighbour of a write fault on a memory-backed file: writable at once.
-                        crate::pagecache::mark_dirty(p.key, pg, phys);
-                        shared_w = true;
+                        shared_w = crate::pagecache::mark_dirty(p.key, pg, phys);
                     }
                     if !region.install_cached(page_table_root, idx, phys, shared_w) {
                         crate::pageref::unref_or_free(phys, 0);
@@ -3145,6 +3162,14 @@ impl AddressSpace {
         n
     }
 
+    /// Every page of every cached file or tmpfs object that this space can fault in again is dropped: all pages
+    /// of shared mappings (the object holds the data), clean pages of private ones. For the child of a fork that
+    /// a truncate or invalidation walk missed (`sched::aswalk`). A private page already copied on write stays, also
+    /// past a new end of file (Linux drops those too; no data of the file is in them).
+    pub fn zap_all_refaultable(&mut self) -> usize {
+        self.zap_backing_if(0, u64::MAX, |r| r.vmo != 0 || (is_file_backed(r.file_cap) && file_key(r.file_cap) != 0), true)
+    }
+
     /// Write-back of the page-cache pages `pgoffs` (sorted) of file `key` is
     /// about to copy them: make every PTE of this address space that maps
     /// one of them writable read-only again and forget that it was written,
@@ -3153,34 +3178,56 @@ impl AddressSpace {
     /// Returns the number of PTEs write-protected.
     pub fn wrprotect_cached(&mut self, key: u64, pgoffs: &[u64]) -> usize {
         if key == 0 || pgoffs.is_empty() { return 0; }
-        let (lo, hi) = (pgoffs[0], pgoffs[pgoffs.len() - 1]);
+        self.wrprotect_if(Some((key, pgoffs)))
+    }
+
+    /// [`wrprotect_cached`](Self::wrprotect_cached) for every page of every file with write-back: for the child of a fork that a
+    /// write-back walk missed (`sched::aswalk`).
+    pub fn wrprotect_all_cached(&mut self) -> usize { self.wrprotect_if(None) }
+
+    fn wrprotect_if(&mut self, only: Option<(u64, &[u64])>) -> usize {
         let pt = self.page_table_root;
-        let mut flush: Vec<(usize, usize)> = Vec::new();
+        // Fixed list, no allocation: write-back runs when memory is short, and the address space is locked here.
+        let mut flush = [(0usize, 0usize); 16];
+        let mut nf = 0usize;
         let mut n = 0usize;
         for i in 0..self.regions.len() {
             let r = match self.regions[i].as_mut() { Some(r) => r, None => continue };
             if !r.lazy || r.map_flags & MAP_SHARED == 0 || !is_file_backed(r.file_cap)
-                || !r.flags.contains(PageFlags::WRITABLE) || r.written.iter().all(|&w| w == 0)
+                || r.written.iter().all(|&w| w == 0)
             { continue; }
-            if file_key(r.file_cap) != key { continue; }
+            match only {
+                Some((key, _)) => if file_key(r.file_cap) != key { continue; },
+                // Never written back: its pages are the data, and stay writable.
+                None => if file_wfault_around(r.file_cap) { continue; },
+            }
+            // A mapping that is read-only now (mprotect) has no writable PTE, but its pages must be forgotten as
+            // written all the same: mprotect back to writable installs a writable PTE for a written page.
+            let writable = r.flags.contains(PageFlags::WRITABLE);
             let (mut first, mut last) = (usize::MAX, 0usize);
             for idx in 0..r.file_pages().min(r.lazy_pages.len()) {
                 if !r.is_written(idx) { continue; }
                 let phys = r.lazy_pages[idx];
                 if phys == 0 { continue; }
-                let pg = match r.cache_pgoff(idx) { Some(pg) => pg, None => continue };
-                if pg < lo || pg > hi || pgoffs.binary_search(&pg).is_err() { continue; }
-                let va = r.start + idx * PAGE_SIZE;
+                if let Some((_, pgoffs)) = only {
+                    match r.cache_pgoff(idx) { Some(pg) if pgoffs.binary_search(&pg).is_ok() => {} _ => continue }
+                }
                 r.set_written(idx, false);
+                if !writable { continue; }
+                let va = r.start + idx * PAGE_SIZE;
                 let fl = r.install_flags(idx, r.flags) & !PageFlags::WRITABLE;
                 unsafe { map_page(pt, va, phys, fl); }
                 first = first.min(va);
                 last = last.max(va);
                 n += 1;
             }
-            if first != usize::MAX { flush.push((first, (last - first) / PAGE_SIZE + 1)); }
+            if first != usize::MAX {
+                if nf == flush.len() { for &(va, k) in &flush { tlb_flush_range(pt, va, k); } nf = 0; }
+                flush[nf] = (first, (last - first) / PAGE_SIZE + 1);
+                nf += 1;
+            }
         }
-        for (va, k) in flush { tlb_flush_range(pt, va, k); }
+        for &(va, k) in &flush[..nf] { tlb_flush_range(pt, va, k); }
         n
     }
 

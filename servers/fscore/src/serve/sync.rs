@@ -213,6 +213,8 @@ impl PageStore for NoStore {
     fn update_cached(&self, _: u64, _: u64, _: &[u8]) {}
     fn mark_dirty(&self, _: u64, _: u64, _: usize) -> bool { false }
     fn take_dirty(&self, _: u64, _: u64, _: bool, _: usize, _: &mut Vec<crate::filemap::WbPage>) {}
+    fn wb_epoch(&self) -> u64 { 0 }
+    fn take_dirty_from(&self, _: &crate::filemap::WbScan, _: &mut [crate::filemap::WbPage]) -> Option<usize> { Some(0) }
     fn still_dirty(&self, _: u64, _: u64, _: usize) -> bool { false }
     fn writeback_done(&self, _: &crate::filemap::WbPage, _: bool) {}
     fn dirty_pages(&self) -> usize { 0 }

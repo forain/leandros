@@ -2865,7 +2865,8 @@ fn dispatch_inner(
         EXIT_GROUP => sched::exit_group(a0 as i32),
 
         // ── File advise / range operations (advisory — safe to no-op) ────────
-        POSIX_FADVISE | SYNC_FILE_RANGE | READAHEAD => 0,
+        POSIX_FADVISE | READAHEAD => 0,
+        SYNC_FILE_RANGE => sys_sync_file_range(a0, a1 as i64, a2 as i64, a3),
 
         // ── inotify (valid fd, watches accepted, events never fire — K2) ───────
         INOTIFY_INIT1     => sys_inotify_init1(a0),
@@ -3109,6 +3110,16 @@ struct MmapTrace {
     bytes: usize,
 }
 
+/// Is `fd` a memfd sealed against new writable shared mappings (F_SEAL_WRITE, F_SEAL_FUTURE_WRITE)?
+fn shared_write_sealed(fd: usize) -> bool {
+    let pid = current_pid();
+    match vfs::vfs_get_node_kind(pid, fd) {
+        Some(vfs::VnodeKind::MountedFile { port, file_id }) => fscore::fast::deny_map(port, file_id as u64, true),
+        Some(vfs::VnodeKind::TmpFile { .. }) => vfs::memfd_seals_of_fd(pid, fd) & 0x18 != 0,
+        _ => false,
+    }
+}
+
 fn sys_mmap(addr: usize, len: usize, prot: usize,
             flags: usize, fd: usize, off: usize) -> isize {
     let mut tr = MmapTrace::default();
@@ -3127,7 +3138,7 @@ fn sys_mmap(addr: usize, len: usize, prot: usize,
     // A MAP_SHARED mapping of a file that was not opened for writing can never become writable (Linux clears
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
     if r > 0 && flags & 0x20 == 0 && flags & 0x01 != 0 && fd != usize::MAX && len != 0
-        && vfs::fd_flags(current_pid(), fd).map_or(false, |f| f & 3 == 0) {
+        && (vfs::fd_flags(current_pid(), fd).map_or(false, |f| f & 3 == 0) || (prot & 2 == 0 && shared_write_sealed(fd))) {
         if with_current_address_space_mut(|as_| as_.mark_nomaywrite(r as usize, len)) != Some(true) { r = -12; }
     }
     let dt = monotonic_ns().wrapping_sub(t0);
@@ -3540,7 +3551,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
 
     const PROT_WRITE_SEAL: usize = 0x2;
     if matches!(kind, Some(vfs::VnodeKind::TmpFile { .. })) && flags & MAP_SHARED != 0 && prot & PROT_WRITE_SEAL != 0
-        && vfs::memfd_seals_of_fd(pid, fd) & 0x8 != 0 { return -1; } // F_SEAL_WRITE: no new writable shared mapping
+        && vfs::memfd_seals_of_fd(pid, fd) & 0x18 != 0 { return -1; } // F_SEAL_WRITE, F_SEAL_FUTURE_WRITE: no new writable shared mapping
     // ── Shared tmpfs/memfd mmap (K1 shared VMO) ───────────────────────────────
     // MAP_SHARED of a tmpfs/memfd file aliases the file's VMO frames rather
     // than copying them, so two mappings — or a mapping and read()/write() — of
@@ -3703,7 +3714,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     }
     if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
         if fscore::fast::no_map(port, file_id as u64) { return -19; } // ENODEV: generated procfs file
-        // F_SEAL_WRITE: no new writable shared mapping.
+        // F_SEAL_WRITE, F_SEAL_FUTURE_WRITE: no new writable shared mapping.
         if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && fscore::fast::deny_map(port, file_id as u64, true) { return -1; }
     }
     let shared_cached = flags & MAP_SHARED != 0 && acc_rdwr && mm::pagecache::read_cache_enabled();
@@ -5213,6 +5224,16 @@ fn sys_fsync(fd: usize, kind: u64) -> isize {
         }
     }
     r
+}
+
+/// sync_file_range(2). With a WAIT flag the caller is told that the range was written, so the whole file is (as
+/// fdatasync: more than Linux promises, and an error is reported). WRITE alone only starts write-back, which the
+/// background task does anyway.
+fn sys_sync_file_range(fd: usize, off: i64, len: i64, flags: usize) -> isize {
+    const WAIT: usize = 1 | 4; // WAIT_BEFORE | WAIT_AFTER
+    if flags & !7 != 0 || off < 0 || len < 0 || off.checked_add(len).is_none() { return -22; }
+    if flags & WAIT == 0 { return 0; }
+    sys_fsync(fd, vfs::FSYNC_KIND_DATA)
 }
 
 /// sync() — flush every mounted filesystem. Cannot fail.
@@ -12647,9 +12668,14 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
         }
     }
     let range = fscore::fast::key_range_of_port(port);
-    f2fs_server::flush_all(port);
-    // A holder that appeared during the (sleeping) flush: still EBUSY, nothing torn down.
-    if plain && busy() { return Some(-16); }
+    // Pages that could not be written back would be dropped with the volume: keep it mounted and say so.
+    // Again while a holder that is gone by now dirtied pages during the write-back: nobody is left to do so.
+    for _ in 0..4 {
+        if !f2fs_server::flush_all(port) && !force { return Some(-5); }
+        // A holder that appeared during the (sleeping) flush: still EBUSY, nothing torn down.
+        if plain && busy() { return Some(-16); }
+        if !range.map_or(false, |(lo, hi)| mm::pagecache::dirty_in(lo, hi) != 0) { break; }
+    }
     match f2fs_server::unmount_ex(target_str) {
         Some(0) => {
             // The old superblock's cached pages are dead; drop_file detaches frames a mapping still holds.

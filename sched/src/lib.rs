@@ -25,6 +25,7 @@ extern crate alloc;
 pub mod clone;
 pub mod oom;
 pub mod asfree;
+pub mod aswalk;
 pub mod wedge;
 pub mod wdtcore;
 pub mod wdtdev;
@@ -2186,14 +2187,7 @@ pub fn zap_backing_all(file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
     // Before any address space is visited: a fault that read the old bytes
     // unlocked and installs after we pass its address space must see this.
     mm::vmm::backing_shrink_begin();
-    let mut pids: alloc::vec::Vec<Pid> = alloc::vec![0; runqueue::MAX_TASKS];
-    let n = process_pids_from(1, &mut pids);
-    let mut total = 0usize;
-    for &pid in &pids[..n] {
-        total += with_address_space_mut(pid, |a| a.zap_backing(file_cap, vmo, from, to))
-            .unwrap_or(0);
-    }
-    total
+    aswalk::for_each(aswalk::Kind::Zap, |a| a.zap_backing(file_cap, vmo, from, to))
 }
 
 /// Drop the resident pages of every file mapping of page-cache key `key` whose file bytes start in
@@ -2201,31 +2195,20 @@ pub fn zap_backing_all(file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
 /// must not keep a detached frame. Same locking rules as [`zap_backing_all`].
 pub fn zap_cached_key_all(key: u64, from: u64, to: u64) -> usize {
     mm::vmm::backing_shrink_begin();
-    let mut pids: alloc::vec::Vec<Pid> = alloc::vec![0; runqueue::MAX_TASKS];
-    let n = process_pids_from(1, &mut pids);
-    let mut total = 0usize;
-    for &pid in &pids[..n] {
-        total += with_address_space_mut(pid, |a| a.zap_cached_key(key, from, to)).unwrap_or(0);
-    }
-    total
+    aswalk::for_each(aswalk::Kind::Zap, |a| a.zap_cached_key(key, from, to))
 }
 
 /// Write-back is about to copy the page-cache pages `pgoffs` (sorted) of file
 /// `key`: write-protect them in every address space that maps them writable
 /// ([`mm::vmm::AddressSpace::wrprotect_cached`]), so a store after the copy
 /// faults and marks the page dirty again. There is no reverse map, so every
-/// process is visited (as [`zap_backing_all`]); callers only come here for
-/// pages a mapping holds. Must be called with no filesystem lock and no
-/// address-space lock held. Returns the PTEs write-protected.
+/// process is visited ([`aswalk`], also for the child of a fork that is not in
+/// the run queue yet); callers only come here for pages a mapping holds. Must
+/// be called with no filesystem lock and no address-space lock held. Needs no
+/// memory. Returns the PTEs write-protected.
 pub fn wrprotect_cache_all(key: u64, pgoffs: &[u64]) -> usize {
     if pgoffs.is_empty() { return 0; }
-    let mut pids: alloc::vec::Vec<Pid> = alloc::vec![0; runqueue::MAX_TASKS];
-    let n = process_pids_from(1, &mut pids);
-    let mut total = 0usize;
-    for &pid in &pids[..n] {
-        total += with_address_space_mut(pid, |a| a.wrprotect_cached(key, pgoffs)).unwrap_or(0);
-    }
-    total
+    aswalk::for_each(aswalk::Kind::Protect, |a| a.wrprotect_cached(key, pgoffs))
 }
 
 /// Pids of every process (thread-group leader, zombies included) that is

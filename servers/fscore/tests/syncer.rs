@@ -328,8 +328,8 @@ fn a_sync_ends_while_pages_are_dirtied_again_and_misses_none() {
     assert_eq!(syncer::sync_mount(&fm, &*e.ram, true), Ok(()));
     assert!(calls.load(SeqCst) <= 4, "each page once, not until the writer stops: {} calls", calls.load(SeqCst));
     let mut left = Vec::new();
-    st.take_dirty_from(k7, 100, k8, 9, &mut left);
-    assert!(left.is_empty(), "the page behind the busy ones and the next file were written");
+    st.take_dirty(k7, k8, true, 1000, &mut left);
+    assert!(left.iter().all(|d| d.key == k7 && d.pgoff < 100), "the page behind the busy ones and the next file were written");
     assert!(st.dirty_of(k7) > 0, "control: the busy pages are dirty again");
 }
 
@@ -351,6 +351,45 @@ fn a_sync_ends_while_a_file_grows() {
     let fm = Fm { store: &*st, aops: &*e.ram, maps: &maps, sb: SB, policy: WritePolicy::Back };
     assert_eq!(syncer::sync_mount(&fm, &*e.ram, true), Ok(()));
     assert!(calls.load(SeqCst) <= 4, "{} calls", calls.load(SeqCst));
+}
+
+#[test]
+fn a_sync_writes_the_last_file_while_new_ones_are_dirtied_before_it() {
+    // every write-back dirties one more new file between the position and the last file, far more than the dirty limit
+    let st = Arc::new(MemStore::new(4096));
+    st.dirty_limit.store(1, SeqCst);
+    let e = env(8);
+    let (ram2, s2, calls) = (e.ram.clone(), st.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let dirty = move |ino: u64| {
+        let maps = Mappings::new();
+        let fm = Fm { store: &*s2, aops: &*ram2, maps: &maps, sb: SB, policy: WritePolicy::Through };
+        let key = fm.key(Ino(ino)).unwrap();
+        s2.set_size(key, P as u64);
+        let (tok, n) = s2.begin_fill(key, 0, 1).unwrap();
+        let (ph, got) = s2.alloc_run(n);
+        assert_eq!((n, got), (1, 1));
+        s2.end_fill(key, tok, 0, &[ph], P);
+        assert!(s2.mark_dirty(key, 0, ph));
+    };
+    dirty(7);
+    dirty(100_000);
+    let c2 = calls.clone();
+    *e.ram.probe.on_wp.lock() = Some(Arc::new(move |ino, _| { let n = c2.fetch_add(1, SeqCst) as u64; if ino < 100_000 && n < 2000 { dirty(8 + n); } }));
+    let maps = Mappings::new();
+    let fm = Fm { store: &*st, aops: &*e.ram, maps: &maps, sb: SB, policy: WritePolicy::Back };
+    assert_eq!(syncer::sync_mount(&fm, &*e.ram, true), Ok(()));
+    assert_eq!(st.dirty_of(fm.key(Ino(100_000)).unwrap()), 0, "dirty at the start: written before sync says Ok");
+    assert_eq!(calls.load(SeqCst), 2, "the files dirtied meanwhile are the next sync's");
+    assert_eq!(st.dirty_of(fm.key(Ino(8)).unwrap()), 1);
+}
+
+#[test]
+fn a_store_that_cannot_tell_fails_the_sync() {
+    let e = env(256);
+    e.dirty(7, 3);
+    e.st.scan_refused.store(true, SeqCst);
+    assert_eq!(syncer::sync_mount(&e.fm(), &*e.ram, true), Err(EIO));
+    assert_eq!(e.dirty_of(7), 3);
 }
 
 // ── fsync of one file ────────────────────────────────────────────────────────────────────────
