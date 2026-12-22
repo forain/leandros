@@ -1011,9 +1011,10 @@ SUITES = {
     "wrbench": ["/bin/oomtest wrbench"],  # lane bufwait perf gate: buffered write MB/s (tmpfs, f2fs), no pressure
     "oomkheap": ["/bin/oomtest kheap_pressure"],  # lane kallocpol: kernel-heap OOM with a hog holding the rest (1G guest, like oomtest)
     "oomkfrag": ["/bin/oomtest kfrag"],  # lane kpanic78k: fragmented memory + kernel heap pressure: socket table growth, big /proc reads, poll, exec, mmap answer data or ENOMEM, no panic  # NAMED ONLY (not in the default oomtest set): the worker still often dies of SIGSEGV when its map passes 340 MiB (87040 pages): the PageVec chunk table then needs more than one contiguous page = card oomaudit-l3-l7 (L6)
-    # the position of one open file used by several threads and forked processes at once: f2fs, tmpfs, an overlay
+    # the position of one open file used by several threads and forked processes at once: f2fs, tmpfs, an overlay, a loop device
     "fpos": ["mkdir -p /home/fpos && /bin/fpostest /home/fpos", "mkdir -p /tmp/fpos && /bin/fpostest /tmp/fpos",
-             "mkdir -p /home/fposo/l /home/fposo/u /home/fposo/w /home/fposo/m && mount -t overlay overlay -o lowerdir=/home/fposo/l,upperdir=/home/fposo/u,workdir=/home/fposo/w /home/fposo/m && { /bin/fpostest /home/fposo/m; r=$?; umount /home/fposo/m; test $r = 0; }"],
+             "mkdir -p /home/fposo/l /home/fposo/u /home/fposo/w /home/fposo/m && mount -t overlay overlay -o lowerdir=/home/fposo/l,upperdir=/home/fposo/u,workdir=/home/fposo/w /home/fposo/m && { /bin/fpostest /home/fposo/m; r=$?; umount /home/fposo/m; test $r = 0; }",
+             "/bin/fpostest -l /home/fpos /tmp/fpos"],
     "oomsig": ["/bin/oomtest sigorder"],  # signals while no two pages in a row can be allocated (kmem.failinj=1, set below); also in regress
     "oomkslow": ["/bin/oomtest kslow"],  # lane kallocpol: the allocator slow path fires (waits, kills the hog, succeeds) and stays out of atomic contexts (kmem.failinj=1, set below)
     "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing, run under quiet.sh hold
