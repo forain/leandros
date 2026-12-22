@@ -19,13 +19,13 @@ SKIP = {"mm/buddy-tests"}
 
 def crates():
     out = subprocess.run(["git", "ls-files", "*-tests/Cargo.toml", "kernel/memtest/Cargo.toml"], cwd=REPO,
-                         capture_output=True, text=True, check=True).stdout.split()
+                         capture_output=True, text=True, errors="replace", check=True).stdout.split()
     return sorted(os.path.dirname(p) for p in out)
 
 
 def main():
     args = [a for a in sys.argv[1:] if a not in ("x86_64", "aarch64")]
-    host = re.search(r"^host: (\S+)", subprocess.run(["rustc", "-vV"], cwd=REPO, capture_output=True, text=True).stdout, re.M)[1]
+    host = re.search(r"^host: (\S+)", subprocess.run(["rustc", "-vV"], cwd=REPO, capture_output=True, text=True, errors="replace").stdout, re.M)[1]
     target = os.environ.get("HOSTUNIT_TARGET_DIR", os.path.join(REPO, "target/host-unit"))
     todo = args or [c for c in crates() if c not in SKIP]
     if not todo:
