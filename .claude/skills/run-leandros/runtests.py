@@ -1063,6 +1063,8 @@ SUITES = {
     "ksync": ["host:ksynctest.py"],
     # lane testflakes: the short boot self-tests many times over, for a verdict or a login prompt that gets lost now and then. Opt-in.
     "ktestrep": ["host:ksynctest.py", "host:pinmemtest.py", "host:kvalowtest.py", "host:blkbatchtest.py"] * 8,
+    # lane testflakes2: conloss_atomic and the split lines, for damage that shows only now and then. Opt-in.
+    "conlossrep": ["host:conlossnoisetest.py"] * 10,
     # lane irqleft: ktest=irqpanic + lockdep=strict (panic from IRQ context reaches the console, no lockdep finding). Opt-in.
     "irqpanic": ["host:irqpanictest.py"],
     # Dead local LAPIC tick (lane deadtimer): the kernel stalls 15 ms inside the one-shot -> periodic
