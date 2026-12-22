@@ -171,9 +171,12 @@ fn victim_pending(me: Pid) -> bool {
 }
 
 /// One step of the OOM policy: false only when nothing can be killed. `order`: the failed kernel allocation. `frag`: judge although
-/// frames are not short (they are too fragmented for that order).
+/// frames are not short (they are too fragmented for that order). The limit of that wait starts again at every kill, whoever caused
+/// it: the memory just freed gets the same time to give a block before one more process dies.
 fn step(order: Option<usize>, frag: bool) -> bool {
-    let back = || !frag && !mm::buddy::below_reserve(64);
+    let recent = || KILLS.load(Ordering::Relaxed) != 0
+        && unsafe { crate::arch_monotonic_ns() }.saturating_sub(PENDING_NS.load(Ordering::Relaxed)) < mm::slab::nofail::frag_limit_ns();
+    let back = || !mm::buddy::below_reserve(64) && (!frag || recent());
     let me = crate::current_tgid();
     if back() || victim_pending(me) { return true; }
     // The judge may park on a foreign address space: a group kill must not reap it with the flag set.

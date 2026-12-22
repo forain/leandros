@@ -661,7 +661,7 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
             // the request waits until blocks coalesce (a request of up to one page never gets here: the cache takes order 0).
             // A wait for a block of this order that outlasts NOFAIL_FRAG_LIMIT_NS is treated as a shortage, or it would hold the
             // file system's lock for ever: a kill first (the memory of a whole process nearly always holds such a block, and one
-            // process lost is better than the machine), the panic only when nothing is left to kill.
+            // process lost is better than the machine), the next one only a whole limit later, the panic when nothing is left to kill.
             let stuck = order > 0 && (h.now_ns)().saturating_sub(t0) >= nofail::frag_limit_ns();
             let short = stuck || crate::buddy::below_reserve(64);
             if order > 0 && !short && !fragged { fragged = true; nofail::FRAG_WAITS.fetch_add(1, Ordering::Relaxed); }
@@ -771,8 +771,9 @@ pub mod nofail {
     static LOWEST: AtomicUsize = AtomicUsize::new(usize::MAX);
     /// Test knob (`nofail fraglimit MS`): `NOFAIL_FRAG_LIMIT_NS` in milliseconds, 0 = the built-in value.
     pub static FRAG_LIMIT_MS: AtomicUsize = AtomicUsize::new(0);
+    /// How long a wait for a block of order 1..=3 lasts before a kill, and the least time between two such kills (`sched::oom::step`).
     #[cold]
-    pub(super) fn frag_limit_ns() -> u64 {
+    pub fn frag_limit_ns() -> u64 {
         match FRAG_LIMIT_MS.load(Ordering::Relaxed) { 0 => NOFAIL_FRAG_LIMIT_NS, ms => ms as u64 * 1_000_000 }
     }
     /// Test knob (`nofail singles MS`): until this time (monotonic ns, 0 = off) every refill finds single pages only and breaks up
