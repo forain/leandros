@@ -229,12 +229,8 @@ create_initrd() {
         cp -R "$ROOT_DIR/target/kmod/$arch/initrd/." "$temp_dir/"
     fi
 
-    (
-        cd "$temp_dir" || exit 1
-        find . -print0 | cpio -0 -o -H newc > "$ROOT_DIR/$initrd_name"
-        # gzip -c "$ROOT_DIR/$initrd_name" > "$ROOT_DIR/$initrd_name.gz"
-        cp "$ROOT_DIR/$initrd_name" "$ROOT_DIR/$initrd_name.gz"
-    )
+    python3 "$ROOT_DIR/scripts/mkinitrd.py" "$temp_dir" "$ROOT_DIR/$initrd_name"
+    cp "$ROOT_DIR/$initrd_name" "$ROOT_DIR/$initrd_name.gz"   # not compressed: the kernel's parser reads plain cpio only
 
     rm -rf "$temp_dir"
 }
