@@ -9952,7 +9952,9 @@ fn sys_close_range(first: usize, last: usize, flags: usize) -> isize {
     // Walked in bounded steps so a table of many descriptors needs no large buffer.
     let mut from = first;
     while from <= end {
-        let open = vfs::open_fds_from(tgid, from, 256);
+        let mut buf = [0usize; 64];
+        let n = vfs::open_fds_from(tgid, from, &mut buf);
+        let open = &buf[..n];
         let Some(&lastfd) = open.last() else { break };
         for &fd in open.iter().filter(|&&fd| fd <= end) {
             // sys_fcntl is called directly, past `fd_handle_args`: a socket's or

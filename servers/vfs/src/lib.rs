@@ -2262,14 +2262,15 @@ pub fn find_alias_fd(pid: u32, kind: &VnodeKind, except: usize) -> Option<usize>
     found
 }
 
-/// Up to `max` open fds of `pid`'s process at or above `from`, ascending
-/// (close_range walks the table in bounded steps), every kind.
-pub fn open_fds_from(pid: u32, from: usize, max: usize) -> alloc::vec::Vec<usize> {
+/// The open fds of `pid`'s process at or above `from`, ascending, as many as
+/// fit in `out`; returns how many (close_range walks the table in bounded
+/// steps), every kind.
+pub fn open_fds_from(pid: u32, from: usize, out: &mut [usize]) -> usize {
     let pid = sched::tgid_of(pid);
     let mut tbls = TblSlot::new();
     match find_tbl(pid, &mut tbls) {
-        Some(t) => t.fds.used_fds_from(from, max),
-        None => alloc::vec::Vec::new(),
+        Some(t) => t.fds.used_fds_from(from, out),
+        None => 0,
     }
 }
 
@@ -4798,34 +4799,24 @@ impl FdVec {
         })
     }
 
-    /// Up to `max` in-use fd numbers at or above `from`, ascending (a bounded
-    /// snapshot: callers that mutate the table while walking it use this, and
-    /// ask again from the last number + 1). The buffer is small and fixed
-    /// by `max`, so a table of many descriptors needs no large allocation.
-    fn used_fds_from(&self, from: usize, max: usize) -> alloc::vec::Vec<usize> {
-        let mut v = alloc::vec::Vec::new();
-        if v.try_reserve_exact(max.min(self.count)).is_err() { return v; }
+    /// The in-use fd numbers at or above `from`, ascending, as many as fit in
+    /// `out`; returns how many (a bounded snapshot: callers that mutate the
+    /// table while walking it use this, and ask again from the last number +
+    /// 1). Nothing is allocated, so a walk cannot stop early for want of memory.
+    fn used_fds_from(&self, from: usize, out: &mut [usize]) -> usize {
+        let mut n = 0;
         let mut ci = from / FD_CHUNK;
-        while ci < self.bits.len() && v.len() < v.capacity() {
+        while ci < self.bits.len() && n < out.len() {
             let mut w = self.bits[ci];
             if ci == from / FD_CHUNK { w &= !0u64 << (from % FD_CHUNK); }
             for b in BitIter(w) {
-                if v.len() == v.capacity() { break; }
-                v.push(ci * FD_CHUNK + b);
+                if n == out.len() { break; }
+                out[n] = ci * FD_CHUNK + b;
+                n += 1;
             }
             ci += 1;
         }
-        v
-    }
-
-    /// Remove up to `n` entries, lowest fd first, returning them.
-    /// Every used entry removed without the per-object reference drops: the caller drops each entry's (`fdref_release`).
-    fn drain_counted_n(&mut self, n: usize) -> alloc::vec::Vec<(usize, FdEntry)> {
-        let fds = self.used_fds_from(0, n);
-        let mut out = alloc::vec::Vec::new();
-        let _ = out.try_reserve_exact(fds.len());
-        for fd in fds { out.push((fd, self.clear_counted(fd))); }
-        out
+        n
     }
 }
 
@@ -13881,17 +13872,21 @@ fn handle_close_all(pid: u32) -> Message {
             g.dead = true;
             g.owner
         };
-        // Drained in small steps so a table of many descriptors needs no
-        // large buffer; the table is dead, nothing is installed meanwhile.
+        // One entry at a time, closed with the table unlocked: no buffer, so
+        // an exit under memory pressure closes every descriptor. The table is
+        // dead, nothing is installed meanwhile.
+        let mut from = 0;
         loop {
-            let entries = t.lock().fds.drain_counted_n(32);
-            if entries.is_empty() { break; }
-            for (_, e) in entries.iter() { ofd::put(e.ofd); }
-            // Close them all properly
-            for (_, e) in entries {
-                let last = fdref_release(&e.kind);
-                release_vnode(e.kind, owner, last);
-            }
+            let e = {
+                let mut g = t.lock();
+                let mut fd = [0usize; 1];
+                if g.fds.used_fds_from(from, &mut fd) == 0 { break; }
+                from = fd[0] + 1;
+                g.fds.clear_counted(fd[0])
+            };
+            ofd::put(e.ofd);
+            let last = fdref_release(&e.kind);
+            release_vnode(e.kind, owner, last);
         }
         drop(t);
     }
@@ -14716,15 +14711,16 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
                               else if dir_is_tmp { proc_pid_fd_dir(dir_path) } else { None };
     if let Some(tp) = fd_tgt {
         let from = pos - 2;
-        // One bounded step of the listing: at most 256 descriptors from
-        // `from`; the cursor resumes after the last one listed.
-        let collect = |t: &mut ProcFdTable| -> Vec<usize> {
-            let mut fds = t.fds.used_fds_from(from, 256);
-            if fds.try_reserve(3).is_ok() {
-                for c in (0..3usize).rev() { if c >= from && t.fds.implicit_console(c) { fds.insert(0, c); } }
-            }
-            fds.sort_unstable();
-            fds
+        // One bounded step of the listing: at most FD_STEP descriptors from
+        // `from` (and the console's); the cursor resumes after the last one
+        // listed. On the stack: a listing never ends early for want of memory.
+        const FD_STEP: usize = 64;
+        let mut fdbuf = [0usize; FD_STEP + 3];
+        let mut collect = |t: &mut ProcFdTable| -> usize {
+            let mut n = t.fds.used_fds_from(from, &mut fdbuf[..FD_STEP]);
+            for c in from..3 { if t.fds.implicit_console(c) { fdbuf[n] = c; n += 1; } }
+            fdbuf[..n].sort_unstable();
+            n
         };
         let tgt = sched::tgid_of(tp);
         // A group whose leader has exited has no table (Linux: `files` is
@@ -14737,12 +14733,12 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
         let thread_view = own && tp == sched::current_pid() && tp != tgt;
         // Another table is read with ours released (no lock ordering
         // between two tables).
-        let mine: Vec<usize> = if !lless && thread_view { collect(tbl) } else { Vec::new() };
+        let mine = if !lless && thread_view { collect(tbl) } else { 0 };
         drop(tbls);
-        let mut fds: Vec<usize> = if !lless && !thread_view {
-            with_tbl_raw(leader_key(tgt), collect).unwrap_or_default()
+        let nfds = if !lless && !thread_view {
+            with_tbl_raw(leader_key(tgt), &mut collect).unwrap_or(0)
         } else { mine };
-        fds.retain(|&f| f >= from);
+        let fds = &fdbuf[..nfds];
         let mut tbls2 = TblSlot::new();
         let Some(tbl) = find_tbl(pid, &mut tbls2) else { return err_reply(-9) };
         let mut next = from;
