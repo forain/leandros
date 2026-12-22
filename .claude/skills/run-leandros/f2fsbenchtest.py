@@ -91,7 +91,7 @@ def main(argv):
         print(f"{name}: {'PASS' if ok else 'FAIL'} {detail}".rstrip(), flush=True)
 
     def drv(*args, timeout=600):
-        return subprocess.run([sys.executable, DRV, *args], env=env, capture_output=True, text=True,
+        return subprocess.run([sys.executable, DRV, *args], env=env, capture_output=True, text=True, errors="replace",
                               timeout=timeout)
 
     def run(cmd, timeout):

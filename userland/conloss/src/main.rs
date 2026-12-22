@@ -9,6 +9,10 @@
 //!
 //!     CONLOSS-DONE lines=N bytes=B calls=C short=S retry=R
 //!
+//! `conloss split [lines]` prints lines of the same shape, each with three
+//! write(2) calls: `CONSPLT `, the number, the rest with the newline. A kernel
+//! line must wait for the end of such a line instead of cutting it in two.
+//!
 //! The host (`conlosstest.py`) checks the stream for a gap in the sequence.
 
 #![no_std]
@@ -335,9 +339,25 @@ unsafe fn atomic_mode() -> i32 {
     bad
 }
 
+/// `conloss split`: see the head of this file.
+unsafe fn split_mode(lines: u64) -> i32 {
+    for i in 1..=lines {
+        let mut num = [b'0'; 7];
+        num[6] = b' ';
+        let mut d = i;
+        for j in (0..6).rev() { num[j] = b'0' + (d % 10) as u8; d /= 10; }
+        put_all(b"CONSPLT ");
+        put_all(&num);
+        put_all(b"ssssssssssssssss\n");
+    }
+    put_all(b"CONSPLT-DONE\n");
+    0
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     if argc > 1 && *(*argv.offset(1)) == b'a' { return atomic_mode(); }
+    if argc > 1 && *(*argv.offset(1)) == b's' { return split_mode(arg(argc, argv, 2, 5000)); }
     let lines = arg(argc, argv, 1, 20000);
     let burst = arg(argc, argv, 2, 40).clamp(1, 100);
     let slp = arg(argc, argv, 3, 0);

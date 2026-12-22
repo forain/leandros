@@ -42,7 +42,7 @@ import os
 if os.environ.get("SEAMCHECK_OBJDUMP_TEXT"):   # selftest: a canned objdump listing instead of an ELF
     class p: stdout = open(os.environ["SEAMCHECK_OBJDUMP_TEXT"]).read()
 else:
-    p = subprocess.run(["objdump", "-d", "--no-show-raw-insn", "-w", elf], capture_output=True, text=True, check=True)
+    p = subprocess.run(["objdump", "-d", "--no-show-raw-insn", "-w", elf], capture_output=True, text=True, errors="replace", check=True)
 hashre = re.compile(r"17h[0-9a-f]{16}E")
 v0re = re.compile(r"C[sc][0-9A-Za-z]*_")      # v0-mangling crate disambiguators change whenever a crate's contents do
 sufre = re.compile(r"\.[0-9]+(?![0-9A-Za-z_])")  # rustc/llvm ".1234" local-copy suffixes renumber with unrelated edits

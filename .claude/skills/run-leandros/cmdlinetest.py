@@ -81,7 +81,7 @@ def main():
                          (os.path.join(REPO, f"f2fs-data0-{arch}.img"), root)):
             if subprocess.run([*imgclone.CPC, src, dst], capture_output=True).returncode != 0:
                 imgclone.clone_file(src, dst)
-        r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, line], capture_output=True, text=True)
+        r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, line], capture_output=True, text=True, errors="replace")
         if r.returncode != 0:
             return None, None, r.stdout + r.stderr
         env = dict(os.environ)

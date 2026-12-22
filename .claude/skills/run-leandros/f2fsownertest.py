@@ -65,7 +65,7 @@ def sha(path):
 
 def fsck(img):
     r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), img, "--strict-links"],
-                       capture_output=True, text=True, timeout=600)
+                       capture_output=True, text=True, errors="replace", timeout=600)
     tail = [l for l in r.stdout.splitlines() if l.startswith(("ERROR", "warning", "checkpoint", "fsck", "note"))]
     return r.returncode == 0, "\n    ".join(tail[-8:])
 
@@ -74,14 +74,14 @@ def linux_fsck(img):
     """(clean, summary); None when fsck.f2fs is not installed."""
     if not shutil.which("fsck.f2fs"):
         return None, "fsck.f2fs not installed"
-    r = subprocess.run(["fsck.f2fs", "--dry-run", img], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+    r = subprocess.run(["fsck.f2fs", "--dry-run", img], capture_output=True, text=True, errors="replace", timeout=600, stdin=subprocess.DEVNULL)
     bad = [l for l in (r.stdout + r.stderr).splitlines() if "[ASSERT]" in l or "[Fail]" in l or "unreachable" in l]
     return r.returncode == 0 and not bad, "; ".join(bad[:4])
 
 
 def owner_count(img):
     r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), "--owner-check", img],
-                       capture_output=True, text=True, timeout=600)
+                       capture_output=True, text=True, errors="replace", timeout=600)
     m = re.search(r"owner-check: (\d+) NAT", r.stdout)
     return int(m.group(1)) if m else -1
 

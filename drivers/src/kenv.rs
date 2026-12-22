@@ -46,6 +46,13 @@ pub fn klog_flush_sync() -> bool {
 
 /// Uncached (Device) MMIO mapping of a physical range.
 pub fn ioremap_uc(pa: u64, len: usize) -> Option<usize> { ::mm::kva::ioremap(pa, len, ::mm::kva::CacheMode::Uncached) }
+/// The SoC this kernel is built for (`kmod_abi::plat::board_soc`); modules ask through `kapi_board_soc`.
+pub const BOARD_SOC: u32 = if !cfg!(target_arch = "aarch64") { kmod_abi::plat::board_soc::NONE }
+    else if cfg!(feature = "rpi5") { kmod_abi::plat::board_soc::BCM2712 }
+    else if cfg!(feature = "raspi4b") { kmod_abi::plat::board_soc::BCM2711 }
+    else { kmod_abi::plat::board_soc::NONE };
+/// Is this kernel's board built around `soc`? Drivers with fixed register addresses ask before the first access.
+pub fn board_is(soc: u32) -> bool { BOARD_SOC == soc }
 /// Factory Ethernet MAC of the board (Pi 5 OTP); the module build calls `kapi_board_mac`.
 pub fn board_eth_mac() -> Option<[u8; 6]> { crate::bcm2712_otp::eth_mac() }
 /// The recorded boot DTB; the module build calls `kapi_dtb_blob`.

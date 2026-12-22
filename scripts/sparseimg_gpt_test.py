@@ -40,9 +40,9 @@ def main():
                 with open(a, "wb") as f:
                     f.truncate(sz)
                 subprocess.run(["sgdisk", "-n", "1:2048:0", "-t", "1:ef00", a], check=True, capture_output=True)
-                v = subprocess.run(["sgdisk", "-v", b], capture_output=True, text=True).stdout
+                v = subprocess.run(["sgdisk", "-v", b], capture_output=True, text=True, errors="replace").stdout
                 assert "No problems found" in v, v
-                keep = lambda p: [l for l in subprocess.run(["sgdisk", "-i", "1", p], capture_output=True, text=True).stdout.splitlines()
+                keep = lambda p: [l for l in subprocess.run(["sgdisk", "-i", "1", p], capture_output=True, text=True, errors="replace").stdout.splitlines()
                                   if "GUID:" not in l or "type" in l]
                 assert keep(a) == keep(b), (keep(a), keep(b))
         s1 = os.path.join(tmp, "s1.img"); s2 = os.path.join(tmp, "s2.img")

@@ -30,7 +30,7 @@ INIT_LINE = "LeandrOS Init (PID 1) starting"
 
 
 def drv(*args, timeout=200, env=None):
-    p = subprocess.run(DRV + list(args), capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO)
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -82,10 +82,10 @@ def make_stick(arch, path, guid, extra_mib=0):
 def unit_tests(tmp):
     exe = os.path.join(tmp, "rootspec_test")
     src = os.path.join(REPO, "userland", "init", "src", "rootspec.rs")
-    p = subprocess.run(["rustc", "--edition", "2021", "--test", src, "-o", exe], capture_output=True, text=True)
+    p = subprocess.run(["rustc", "--edition", "2021", "--test", src, "-o", exe], capture_output=True, text=True, errors="replace")
     if p.returncode != 0:
         return False, p.stderr[-400:]
-    p = subprocess.run([exe], capture_output=True, text=True)
+    p = subprocess.run([exe], capture_output=True, text=True, errors="replace")
     return p.returncode == 0, p.stdout[-300:]
 
 
@@ -132,7 +132,7 @@ class T:
     def up_async(self, arch, env):
         drv("stop", timeout=60, env=env)
         return subprocess.Popen(DRV + ["start", arch], env=env, cwd=REPO, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True)
+                                stderr=subprocess.STDOUT, text=True, errors="replace")
 
     def login(self, env):
         rc, out = drv("login", "root", "root", "240", timeout=400, env=env)

@@ -43,7 +43,7 @@ def build():
     # The farm's rw tree also holds logs/ (with every shard's tree and this variant's own directory): skip it.
     os.makedirs(VAR, exist_ok=True)
     ents = [os.path.join(src, n) for n in sorted(os.listdir(src)) if n != "logs" and not n.startswith(".busy")]
-    r = subprocess.run(["cp", "-a", "--reflink=auto", *ents, VAR + "/"], capture_output=True, text=True)
+    r = subprocess.run(["cp", "-a", "--reflink=auto", *ents, VAR + "/"], capture_output=True, text=True, errors="replace")
     if r.returncode:
         print("FAIL: cp of tree: " + r.stderr[-300:])
         return False
@@ -63,7 +63,7 @@ def build():
     if r.returncode:
         print(f"FAIL: variant build rc={r.returncode}")
         print(subprocess.run(["tail", "-n", "25", os.path.join(VAR, "mt7921sim-build.log")],
-                             capture_output=True, text=True).stdout)
+                             capture_output=True, text=True, errors="replace").stdout)
         return False
     return True
 
@@ -76,7 +76,7 @@ def main():
         shutil.rmtree(VAR, ignore_errors=True)
         return 0
     img = os.path.join(VAR, f"leandros-limine-{arch}.img")
-    r = subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), img, "mt7921.sim=1"], capture_output=True, text=True)
+    r = subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), img, "mt7921.sim=1"], capture_output=True, text=True, errors="replace")
     if r.returncode:
         print("FAIL: set-image-cmdline: " + r.stderr[-300:])
         return 1
@@ -86,7 +86,7 @@ def main():
     drv = [sys.executable, os.path.join(VAR, ".claude/skills/run-leandros/driver.py")]
 
     def d(*a, timeout=300):
-        p = subprocess.run(drv + list(a), capture_output=True, text=True, timeout=timeout, env=env, cwd=VAR)
+        p = subprocess.run(drv + list(a), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=VAR)
         return p.returncode, p.stdout + p.stderr
 
     def run(cmd, to=120):

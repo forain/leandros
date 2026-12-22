@@ -16,6 +16,8 @@ Usage:
   driver.py status                    Check if QEMU is running
   driver.py ssh-target                Print `<host> <port>` of the guest sshd
   driver.py log                       Dump accumulated serial log
+  driver.py state <file>              Save the state of a guest that gives no answer: registers of every CPU
+                                      (QEMU monitor) and the kernel's task list (Ctrl-T on the serial line)
   driver.py session <step_s> <cmd>... Pump one command per step_s seconds over
                                        one held serial connection (see
                                        cmd_session's docstring for the timing
@@ -452,7 +454,7 @@ def _gpu_request(args):
 def _venus_capable_qemu(name):
     try:
         out = subprocess.run([_qemu_bin(name), "-device", "virtio-gpu-gl-pci,help"],
-                             capture_output=True, text=True, timeout=20)
+                             capture_output=True, text=True, errors="replace", timeout=20)
         return "venus=" in out.stdout + out.stderr
     except Exception:
         return False
@@ -462,8 +464,8 @@ def _gl_capable_qemu(name):
     """This host's QEMU has a virgl device and an egl-headless display."""
     try:
         exe = _qemu_bin(name)
-        devs = subprocess.run([exe, "-device", "help"], capture_output=True, text=True, timeout=20)
-        disp = subprocess.run([exe, "-display", "help"], capture_output=True, text=True, timeout=20)
+        devs = subprocess.run([exe, "-device", "help"], capture_output=True, text=True, errors="replace", timeout=20)
+        disp = subprocess.run([exe, "-display", "help"], capture_output=True, text=True, errors="replace", timeout=20)
         return ("virtio-gpu-gl-pci" in devs.stdout + devs.stderr
                 and "egl-headless" in disp.stdout + disp.stderr)
     except Exception:
@@ -488,11 +490,11 @@ def _virgl_usable():
         return False
     try:
         devs = subprocess.run([_qemu_bin("qemu-system-x86_64"), "-device", "help"],
-                              capture_output=True, text=True, timeout=20)
+                              capture_output=True, text=True, errors="replace", timeout=20)
         if "virtio-vga-gl" not in (devs.stdout + devs.stderr):
             return False
         disp = subprocess.run([_qemu_bin("qemu-system-x86_64"), "-display", "help"],
-                              capture_output=True, text=True, timeout=20)
+                              capture_output=True, text=True, errors="replace", timeout=20)
         return "egl-headless" in (disp.stdout + disp.stderr)
     except Exception:
         return False
@@ -1430,14 +1432,18 @@ def _build_raspi4b_cmd():
 
 
 def _pid_alive(pid):
-    """True while pid is a live process; a zombie (killed, parent not yet reaped it) is gone for our purposes."""
+    """True while pid is a live process; a zombie (killed, parent not yet reaped it) is gone for our purposes,
+    but only when its other threads are gone too: the first thread of a killed QEMU can be a zombie while the
+    others still exit, and the disk images stay locked until the last one has closed them."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     try:
         with open(f"/proc/{pid}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+            if f.read().rsplit(")", 1)[1].split()[0] != "Z":
+                return True
+        return len(os.listdir(f"/proc/{pid}/task")) > 1
     except (OSError, IndexError):
         return True
 
@@ -1502,6 +1508,9 @@ def _read_serial_until(sentinel, timeout=120, at_prompt=False):
                         return buf.decode("utf-8", errors="replace")
                 except BlockingIOError:
                     pass
+                except ConnectionResetError:
+                    print("serial connection reset (QEMU exited)", file=sys.stderr)
+                    break
             elif _qemu_pid() is None:
                 print("ERROR: QEMU died during boot", file=sys.stderr)
                 return None
@@ -1534,6 +1543,14 @@ def _hold_host_awake(qemu_pid):
                          stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         pass
+
+
+def _emit(data: bytes):
+    """Print guest bytes as valid UTF-8. A tail cut inside a character (the
+    boot output is full of box drawing) used to go out raw, and a caller that
+    read this driver's output with text=True died of UnicodeDecodeError."""
+    sys.stdout.write(data.decode("utf-8", errors="replace"))
+    sys.stdout.flush()
 
 
 def cmd_start(arch="aarch64", mode="uefi", venus=False, virgl=False):
@@ -1658,8 +1675,7 @@ def cmd_start(arch="aarch64", mode="uefi", venus=False, virgl=False):
     # Print last 1 KB of boot output so the caller can see the prompt
     try:
         with open(SERIAL_LOG, "rb") as lf:
-            sys.stdout.buffer.write(lf.read()[-1024:])
-            print()
+            _emit(lf.read()[-1024:] + b"\n")
     except Exception:
         pass
 
@@ -2661,10 +2677,46 @@ def cmd_session(cmds, step_timeout=6):
     sys.stdout.write(transcript.decode("utf-8", errors="replace"))
 
 
+def cmd_state(path):
+    """Write to `path` what a guest that stopped answering is doing, and print one line per CPU with its PC.
+    The registers are read twice, 2 s apart: a CPU whose PC stays the same hangs or idles, one that moves works."""
+    try:
+        mark = os.path.getsize(SERIAL_FULL_LOG)
+    except OSError:
+        mark = 0
+    regs = []
+    for i in range(2):
+        regs.append(_monitor_send("info registers -a", timeout=20))
+        time.sleep(2 if i == 0 else 0)
+    s = _connect_with_retry(SERIAL_SOCK)
+    if s is not None:
+        s.sendall(b"\x14")
+        end = time.time() + 8
+        while time.time() < end:       # keep reading: an unread socket stalls the guest's UART
+            if select.select([s], [], [], 0.2)[0] and not s.recv(65536):
+                break
+        s.close()
+    try:
+        with open(SERIAL_FULL_LOG, "rb") as f:
+            f.seek(mark)
+            tasks = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        tasks = "(no serial log)"
+    with open(path, "w") as f:
+        f.write(f"=== registers\n{regs[0]}\n=== registers 2 s later\n{regs[1]}\n=== serial output after Ctrl-T\n{tasks}\n")
+    pcs = [re.findall(r"\b(?:PC|RIP)\s*=\s*([0-9a-fA-F]+)", r) for r in regs]
+    for i, pc in enumerate(pcs[0]):
+        print(f"cpu{i} pc {pc} -> {pcs[1][i] if i < len(pcs[1]) else '?'}")
+    busy = [ln.strip() for ln in tasks.splitlines() if "[TASKS] pid=" in ln and (" Running" in ln or " Ready" in ln)]
+    print(f"{tasks.count('[TASKS] pid=')} tasks, running or ready: {len(busy)}")
+    for ln in busy[:6]:
+        print(ln[:200])
+
+
 def cmd_log():
     try:
         with open(SERIAL_LOG, "rb") as f:
-            sys.stdout.buffer.write(f.read())
+            _emit(f.read())
     except FileNotFoundError:
         print("No log file yet.")
 
@@ -2723,6 +2775,10 @@ if __name__ == "__main__":
         cmd_ssh_target()
     elif sub == "log":
         cmd_log()
+    elif sub == "state":
+        if len(args) < 2:
+            sys.exit("Usage: driver.py state <file>")
+        cmd_state(args[1])
     elif sub == "session":
         # driver.py session <step_timeout_s> <cmd1> [<cmd2> ...]
         if len(args) < 3:

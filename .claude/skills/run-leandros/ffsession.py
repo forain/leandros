@@ -115,7 +115,7 @@ def typ(s):
 
 
 def drv(*a, t=400):
-    r = subprocess.run([sys.executable, DRV, *a], capture_output=True, text=True, timeout=t)
+    r = subprocess.run([sys.executable, DRV, *a], capture_output=True, text=True, errors="replace", timeout=t)
     log("driver", a[0], "rc", r.returncode, (r.stdout + r.stderr)[-400:])
     global LAST_OUT
     LAST_OUT = r.stdout + r.stderr
@@ -773,7 +773,7 @@ def main():
     if "--hostpost" in A:
         # Host-side command (chords, screenshots) while the session is live.
         hp = subprocess.run(opt("--hostpost", ""), shell=True, capture_output=True,
-                            text=True, timeout=1500)
+                            text=True, errors="replace", timeout=1500)
         open(f"{OUT}/hostpost.txt", "w").write(hp.stdout + hp.stderr); log(hp.stdout[-4000:])
         o = sh("cat /proc/vtstat", 30)  # the guest has no grep; filter on the host
         open(f"{OUT}/vtstat-end.txt", "w").write(o)

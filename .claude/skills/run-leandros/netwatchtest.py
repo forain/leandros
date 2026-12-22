@@ -90,7 +90,7 @@ def main(argv):
         # 1: no NIC
         if want("nonic"):
             env["LEANDROS_NIC"] = "none"
-            r0 = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, timeout=900)
+            r0 = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, errors="replace", timeout=900)
             if r0.returncode != 0:
                 print("start failed:", (r0.stdout + r0.stderr)[-600:])
             pid = driver._qemu_pid()
@@ -111,9 +111,9 @@ def main(argv):
         # 2: with a NIC
         if want("withnic"):
             env.pop("LEANDROS_NIC", None)
-            r = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, timeout=900)
+            r = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, errors="replace", timeout=900)
             lg = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(120 * scale))],
-                                env=env, capture_output=True, text=True, timeout=1200)
+                                env=env, capture_output=True, text=True, errors="replace", timeout=1200)
             up = 0
             t0 = time.time()
             while time.time() - t0 < 200 * scale:
@@ -136,11 +136,11 @@ def main(argv):
                 os.remove(driver.SERIAL_FULL_LOG)
             except FileNotFoundError:
                 pass
-            rs = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, timeout=900)
+            rs = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, errors="replace", timeout=900)
             if rs.returncode != 0:
                 print("loss: driver start failed (missing f2fs-data*.img in this worktree?): " + (rs.stdout + rs.stderr)[-200:])
             lg = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(120 * scale))],
-                                env=env, capture_output=True, text=True, timeout=1200)
+                                env=env, capture_output=True, text=True, errors="replace", timeout=1200)
             pid = driver._qemu_pid()
             t0 = time.time()
             while time.time() - t0 < 120 * scale and "[NET] DHCP configured" not in log():

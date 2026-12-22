@@ -51,7 +51,7 @@ def build():
     src = os.path.dirname(os.path.realpath(os.path.join(REPO, "scripts")))
     os.makedirs(VAR, exist_ok=True)
     ents = [os.path.join(src, n) for n in sorted(os.listdir(src)) if n != "logs" and not n.startswith(".busy")]
-    r = subprocess.run(["cp", "-a", "--reflink=auto", *ents, VAR + "/"], capture_output=True, text=True)
+    r = subprocess.run(["cp", "-a", "--reflink=auto", *ents, VAR + "/"], capture_output=True, text=True, errors="replace")
     if r.returncode:
         print("FAIL: cp of tree: " + r.stderr[-300:])
         return False
@@ -69,7 +69,7 @@ def build():
         r = subprocess.run(["./scripts/build-all.sh", "--arch", arch], cwd=VAR, env=env, stdout=lg, stderr=subprocess.STDOUT)
     if r.returncode:
         print(f"FAIL: variant build rc={r.returncode}")
-        print(subprocess.run(["tail", "-n", "25", os.path.join(VAR, "nvmod-build.log")], capture_output=True, text=True).stdout)
+        print(subprocess.run(["tail", "-n", "25", os.path.join(VAR, "nvmod-build.log")], capture_output=True, text=True, errors="replace").stdout)
         return False
     return True
 
@@ -95,7 +95,7 @@ class Guest:
         self.drv = [sys.executable, os.path.join(VAR, ".claude/skills/run-leandros/driver.py")]
 
     def d(self, *a, timeout=300):
-        p = subprocess.run(self.drv + list(a), capture_output=True, text=True, timeout=timeout, env=self.env, cwd=VAR)
+        p = subprocess.run(self.drv + list(a), capture_output=True, text=True, errors="replace", timeout=timeout, env=self.env, cwd=VAR)
         return p.returncode, p.stdout + p.stderr
 
     def run(self, cmd, to=120):

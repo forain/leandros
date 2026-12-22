@@ -4479,8 +4479,8 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
 
 /// sys_rt_sigsuspend(mask_ptr, sigsetsize) — atomically set signal mask and pause.
 ///
-/// Replaces the current signal mask, then yields until any unmasked signal
-/// arrives.  Always returns -EINTR.
+/// Replaces the current signal mask, then sleeps until an unmasked signal runs
+/// a handler or ends the process.  Always returns -EINTR.
 fn sys_rt_sigsuspend(mask_ptr: usize, _sigsetsize: usize) -> isize {
     if mask_ptr == 0 || !validate_user_buf(mask_ptr, 8) { return -14; } // EFAULT
     let new_mask = ur::<u64>(mask_ptr);
@@ -4498,17 +4498,22 @@ fn sys_pause() -> isize {
 
 fn sigsuspend_with(new_mask: u64) -> isize {
     let old_mask = replace_signal_mask(new_mask);
-    // Park until a signal arrives that is not blocked by new_mask. Every
-    // delivery path (`deliver_signal`, `deliver_signal_process`) ends in a
+    // Park until a signal arrives that new_mask does not block and that does
+    // something. A signal the process ignores (SIG_IGN, or SIGCHLD and SIGURG
+    // by default) must not end the wait: Linux drops it when it is sent. Here
+    // it stays pending until the next return to user space, and the test used
+    // to count it: the SIGCHLD of a child reaped just before made sigsuspend
+    // return at once, with no handler run (timertest setitimer_wakes_sigsuspend).
+    // Every delivery path (`deliver_signal`, `deliver_signal_process`) ends in a
     // `wake_poll` broadcast, so the poll wait-channel is the wake source;
     // three-phase, re-checking the pending set after publishing Blocked.
     // Thread-directed and process-directed instances both count (the latter
     // sit on the leader until the syscall-exit pass claims them).
-    let wakeable = || (pending_signals() | sched::shared_pending_signals()) & !new_mask != 0;
+    // `interrupted` looks at both under the mask installed above.
     loop {
-        if wakeable() { break; }
+        if interrupted() { break; }
         sched::block_on_poll_prepare_masked(u64::MAX, sched::signal_wake_tag(sched::current_tgid()));
-        if wakeable() { sched::block_on_poll_cancel(); break; }
+        if interrupted() { sched::block_on_poll_cancel(); break; }
         sched::block_on_poll_commit();
     }
     // The old mask is NOT put back here: the signal that ended the wait is

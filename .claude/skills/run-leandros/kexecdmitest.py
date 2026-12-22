@@ -26,12 +26,12 @@ D = "/sys/class/dmi/id"
 
 
 def drv(*a, timeout=300):
-    p = subprocess.run(DRV + list(a), capture_output=True, text=True, timeout=timeout, cwd=REPO)
+    p = subprocess.run(DRV + list(a), capture_output=True, text=True, errors="replace", timeout=timeout, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
 
 def guest(cmd, timeout=120):
-    r = subprocess.run(PUSH + ["--timeout", str(timeout), "--cmd", cmd], capture_output=True, text=True, env=ENV)
+    r = subprocess.run(PUSH + ["--timeout", str(timeout), "--cmd", cmd], capture_output=True, text=True, errors="replace", env=ENV)
     return r.returncode, r.stdout + r.stderr
 
 
@@ -70,7 +70,7 @@ def main():
         verify("gen0")
         rc, out = guest(f"{KX} --reuse-cmdline --append='kexec.gen=1'")
         check("gen0 load", rc == 0, out.strip()[-80:])
-        r = subprocess.run(PUSH + ["--timeout", "240", "--kexec-exec", "kexec.gen=1"], capture_output=True, text=True, env=ENV)
+        r = subprocess.run(PUSH + ["--timeout", "240", "--kexec-exec", "kexec.gen=1"], capture_output=True, text=True, errors="replace", env=ENV)
         check("gen0 -> gen1", r.returncode == 0, (r.stdout + r.stderr).strip()[-120:])
         verify("gen1")
     finally:

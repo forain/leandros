@@ -112,7 +112,7 @@ RUNV = run_case(2, "qv.log", extra="-drive file=disk.img,if=none,format=raw,id=d
 
 
 def drv(*args, timeout=300, env=None):
-    p = subprocess.run(DRV + list(args), capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO)
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
 

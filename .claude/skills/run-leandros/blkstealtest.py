@@ -56,7 +56,7 @@ BENCHCMD = (
 
 def drv(*args, timeout=200, env=None):
     try:
-        p = subprocess.run(DRV + list(args), capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO)
+        p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=REPO)
     except subprocess.TimeoutExpired:
         return 124, f"driver {args[0]} timed out after {timeout}s"
     return p.returncode, p.stdout + p.stderr

@@ -68,7 +68,7 @@ def typ(s):
 
 
 def drv(*a, t=900):
-    r = subprocess.run([sys.executable, DRV, *a], capture_output=True, text=True, timeout=t)
+    r = subprocess.run([sys.executable, DRV, *a], capture_output=True, text=True, errors="replace", timeout=t)
     log("driver", a[0], "rc", r.returncode, (r.stdout + r.stderr)[-200:])
     return r.returncode
 

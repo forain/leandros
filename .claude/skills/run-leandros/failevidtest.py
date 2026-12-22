@@ -136,5 +136,22 @@ check("slice_head_and_body", "NEWSTUFF" in s and "old299999" in s and "old299000
 os.unlink(driver.SERIAL_FULL_LOG)
 import glob
 for p in glob.glob(f"/tmp/leandros-{os.environ['LEANDROS_RUN_ID']}*"): os.unlink(p)
+# A subprocess read with text=True and no errors= dies of UnicodeDecodeError on the first guest byte that is no UTF-8
+# (blkzctest, netmetrictest): every script in this directory must say errors="replace".
+import ast
+def strict_text_calls():
+    bad = []
+    for p in sorted(glob.glob(os.path.join(HERE, "**/*.py"), recursive=True)):
+        with open(p, "rb") as f:
+            src = f.read()
+        if b"text=True" not in src and b"universal_newlines=True" not in src:
+            continue
+        for n in ast.walk(ast.parse(src)):
+            kw = {k.arg: k.value for k in n.keywords} if isinstance(n, ast.Call) else {}
+            if any(getattr(kw.get(a), "value", None) is True for a in ("text", "universal_newlines")) and "errors" not in kw:
+                bad.append(f"{os.path.relpath(p, HERE)}:{n.lineno}")
+    return bad
+bad = strict_text_calls()
+check("host_scripts_decode_leniently" + (f" (no errors= in {', '.join(bad[:10])})" if bad else ""), not bad)
 print(f"failevidtest: {'FAIL' if fails else 'PASS'} ({fails} failed)")
 sys.exit(1 if fails else 0)

@@ -91,7 +91,7 @@ def guest(line, timeout=20):
     """Send one line to the already-running brush shell, return filtered text."""
     r = subprocess.run(
         ["python3", DRIVER, "cmd", line, str(timeout)],
-        capture_output=True, text=True, timeout=timeout + 15,
+        capture_output=True, text=True, errors="replace", timeout=timeout + 15,
     )
     raw = r.stdout
     lines = [l for l in raw.splitlines() if not NOISE_RE.search(l)]

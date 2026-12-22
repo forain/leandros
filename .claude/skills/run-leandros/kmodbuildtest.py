@@ -28,7 +28,7 @@ bad = 0
 for name, extra in runs:
     env = dict(os.environ, KMOD_STRICT="1", KMOD_OUT=os.path.join(REPO, "target", "kmod-check", arch), **extra)
     r = subprocess.run([os.path.join(REPO, "scripts/kmod/kmod-build.sh"), arch], cwd=REPO, env=env,
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     if r.returncode:
         bad += 1
         print(f"FAIL kmodbuild_{arch}_{name}")
