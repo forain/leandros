@@ -437,6 +437,10 @@ pub struct KStoreOps {
     pub oom_stall: extern "C" fn() -> u32,
     /// 1: the current task has a fatal signal pending (a stalled writer gives up).
     pub fatal: extern "C" fn() -> u32,
+    /// `PageStore::wb_epoch`: a write-back pass begins. (This and the next: check `size`, older kernels end above.)
+    pub wb_epoch: extern "C" fn() -> u64,
+    /// `PageStore::take_dirty_from`: (key, pgoff, end, hi, mapped, epoch, out, cap) -> count written.
+    pub take_dirty_from: extern "C" fn(u64, u64, u64, u64, u32, u64, *mut KWbPage, usize) -> usize,
 }
 
 /// Character-device operations a module serves (`kapi_chrdev_register`). `open_id` is the kernel's
