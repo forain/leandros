@@ -1889,7 +1889,7 @@ impl Drop for FlushBatch {
         // Drop-based so an early return or a panic mid-burst cannot strand the
         // counter above zero and silence the console permanently.
         if FLUSH_DEFER.fetch_sub(1, core::sync::atomic::Ordering::SeqCst)
-            == FLUSH_DEFER_DEAD.load(core::sync::atomic::Ordering::Relaxed) + 1 {
+            <= FLUSH_DEFER_DEAD.load(core::sync::atomic::Ordering::Relaxed) + 1 {
             fb_flush();
         }
     }
@@ -1931,7 +1931,7 @@ fn rx_poll() {
 #[no_mangle]
 pub fn fb_flush() {
     if FLUSH_DEFER.load(core::sync::atomic::Ordering::SeqCst)
-        != FLUSH_DEFER_DEAD.load(core::sync::atomic::Ordering::Relaxed) { return; }
+        > FLUSH_DEFER_DEAD.load(core::sync::atomic::Ordering::Relaxed) { return; }
     if HW_HOLD.load(core::sync::atomic::Ordering::SeqCst) {
         // The GPU driver owns the surface's memory path right now (see
         // `hw_hold`): keep drawing into the shadow, keep the dirty box, put
@@ -2015,7 +2015,9 @@ pub fn nowait() -> bool { NOWAIT.load(core::sync::atomic::Ordering::Relaxed) }
 static FLUSH_DEFER_DEAD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// The other CPUs are stopped: from now on only batches opened later defer a
-/// flush. One left open by a stopped CPU would keep the screen blank.
+/// flush. One left open by a stopped CPU would keep the screen blank. A CPU that
+/// missed the stop may still close a batch counted here, so the count can fall
+/// below the mark: every comparison is an inequality.
 pub fn console_after_stop() {
     use core::sync::atomic::Ordering::SeqCst;
     FLUSH_DEFER_DEAD.store(FLUSH_DEFER.load(SeqCst), SeqCst);

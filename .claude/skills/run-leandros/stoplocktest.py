@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""stoplocktest.py [aarch64|x86_64] [--only gpu,all,panic] -- the machine goes down although a stopped CPU holds locks.
+"""stoplocktest.py [aarch64|x86_64] [--only gpu,all,panic,cross] -- the machine goes down although a stopped CPU holds locks.
 
 Reboot, power-off, kexec and panic stop the other CPUs wherever they are (NMI / SGI). A CPU stopped inside the
 virtio-gpu lock used to hang the reboot for good: the next kernel line waited for that lock on its way to the
@@ -10,6 +10,8 @@ right before the stop. Own boots, each on a clone of the images:
   all    hold=gpu,fb,console,heap:  the same after a kexec with the locks held
   panic  hold=heap, then all four:  the panic report is complete on serial, location and backtrace included
          no lock held:              the report is on the screen as well
+
+  cross  hold=panic (x86_64):       the reboot's stop NMI hits a CPU that is already panicking: it still reports
 
 Every step with a hold also requires the kernel's own `[STOPTEST] cpuNN holds <locks>` line: without it nothing was tested.
 """
@@ -200,11 +202,28 @@ def screen_check(name):
     verdict(f"{name} on screen", wait_for(shot, 20))
 
 
+def report_end(text):
+    return re.compile(re.escape(text) + r".*?Location: .*?bt:( [0-9a-f]{16})+\r?\n-{20}", re.S)
+
+
+def cross(name, arch):
+    with Vm(arch, "stop.test_hold=panic") as vm:
+        scale = driver.wait_scale(arch, "uefi")
+        if not verdict(f"{name} boot", vm.rc == 0 and login(scale), "" if vm.rc == 0 else vm.out[-200:]):
+            return
+        m = size()
+        send("reboot", arch, scale)
+        end = report_end("stop.test_hold=panic: deliberate panic during the stop")
+        ok = wait_for(lambda: end.search(log(m)), 60 * scale)
+        t = log(m)
+        verdict(f"{name} report complete", ok and held(t, "panic"), "" if ok else tail(t))
+
+
 def panic(name, arch, hold):
     text = "panic.test: deliberate late panic"
     with Vm(arch, "panic.test=60000" + (f" stop.test_hold={hold}" if hold else "")):
         scale = driver.wait_scale(arch, "uefi")
-        end = re.compile(re.escape(text) + r".*?Location: .*?bt:( [0-9a-f]{16})+\r?\n-{20}", re.S)
+        end = report_end(text)
         ok = wait_for(lambda: end.search(log()), 240 * scale)
         t = log()
         verdict(f"{name} report complete", ok and (not hold or held(t, hold)), "" if ok else tail(t))
@@ -213,7 +232,7 @@ def panic(name, arch, hold):
 
 
 def main(argv):
-    arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), ["gpu", "all", "panic"]
+    arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), ["gpu", "all", "panic", "cross"]
     it = iter(argv)
     for a in it:
         if a in ("aarch64", "x86_64"):
@@ -228,6 +247,8 @@ def main(argv):
         panic("panic heap", arch, "heap")
         panic("panic all", arch, ALL)
         panic("panic free", arch, "")
+    if "cross" in only and arch == "x86_64":  # aarch64: the panicking CPU has the stop SGI masked
+        cross("cross", arch)
     ok = bool(RES) and all(v for _, v in RES)
     print(f"stoplocktest {arch}: {'PASS' if ok else 'FAIL ' + ', '.join(n for n, v in RES if not v)}")
     return 0 if ok else 1

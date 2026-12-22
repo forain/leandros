@@ -8,6 +8,8 @@
 //!   fb       `KERNEL_FB`, inside a `FlushBatch`
 //!   console  `CONSOLE_OUT_LOCK` and `FB_IN_WRITE`
 //!   heap     the buddy free lists and the slab caches
+//!   panic    alone, no lock: the other CPU panics, and the stop reaches it
+//!            once it has announced itself as the panicking CPU
 
 use core::mem::forget;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -40,6 +42,7 @@ fn holder(list: &'static str) {
     READY.store(unsafe { sched::cpu_id() } + 1, Ordering::Release);
     while !GO.load(Ordering::Acquire) { core::hint::spin_loop(); }
     let has = |n: &str| list.split(',').any(|t| t == n);
+    if has("panic") { panic!("stop.test_hold=panic: deliberate panic during the stop"); }
     if has("gpu") { forget(drivers::vgpu::lock_held()); }
     if has("fb") { drivers::framebuffer::test_hold(); }
     if has("console") { crate::console_test_hold(); }
@@ -58,12 +61,29 @@ fn holder(list: &'static str) {
 
 /// Right before the other CPUs are stopped: have the locks taken now.
 pub fn go() {
-    if READY.load(Ordering::Acquire) == 0 { return; }
+    let cpu = READY.load(Ordering::Acquire);
+    if cpu == 0 || cpu == unsafe { sched::cpu_id() } + 1 { return; }
     GO.store(true, Ordering::Release);
     let t0 = sched::monotonic_ns();
     while !HELD.load(Ordering::Acquire) && sched::monotonic_ns().saturating_sub(t0) < 1_000_000_000 {
         core::hint::spin_loop();
     }
+}
+
+/// `panic`: the stop has been sent to every other CPU.
+static SENT: AtomicBool = AtomicBool::new(false);
+pub fn stop_sent() { SENT.store(true, Ordering::Release); }
+
+/// `panic`: called by a panicking CPU between naming itself and stopping the
+/// others. The holder waits here for the stop that the reboot sends it.
+pub fn panic_published() {
+    if READY.load(Ordering::Acquire) != unsafe { sched::cpu_id() } + 1 { return; }
+    HELD.store(true, Ordering::Release);
+    let t0 = sched::monotonic_ns();
+    while !SENT.load(Ordering::Acquire) && sched::monotonic_ns().saturating_sub(t0) < 1_000_000_000 {
+        core::hint::spin_loop();
+    }
+    sched::kthread::udelay(1000); // the NMI itself may still be on its way
 }
 
 /// Say on the UART alone (it has no lock) that the locks are held. Only once
