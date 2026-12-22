@@ -22,7 +22,7 @@ fn try_zeroed(n: usize) -> Option<Vec<u8>> {
 use crate::{serial_print_str, serial_write_raw, BOOT_INFO_PTR, init};
 use ipc::{Message, port};
 use sched::{
-    fork_current, clone_thread,
+    clone_thread,
     sys_sigaction, sys_sigprocmask, sys_sigaltstack, restore_signal_frame,
     current_pid, current_ppid,
     ticks, yield_now, irq_window, exit, spawn_user,
@@ -2460,7 +2460,7 @@ fn dispatch_inner(
             // on SMP another CPU can run the child immediately, and its
             // first fd-allocating syscall would otherwise see an empty table.
             let mut child = 0u32;
-            let ret = fork_current(frame_ptr, |child_pid| {
+            let ret = sched::fork_current(frame_ptr, |child_pid| {
                 child = child_pid;
                 fork_dup_tables(parent_pid, child_pid);
             });
@@ -3657,7 +3657,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                         // On success the VMA owns the transferred pins.
                         Some(true)  => virt as isize,
                         // map_shared_frames released the pins itself on failure.
-                        Some(false) => enomem_map_site(("mmap/shared-vmo")),
+                        Some(false) => enomem_map_site("mmap/shared-vmo"),
                         // No current address space: release the pins ourselves.
                         None => { vfs::vmo_release_frames(&frames); enomem_site("mmap/shared-vmo/no-address-space") }
                     };
@@ -4995,7 +4995,7 @@ fn pread_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize) ->
     if let Some(fl) = vfs::fd_regular_flags(pid, fd) {
         if fl & O_PATH != 0 || fl & 3 == O_WRONLY { return -9; }
     }
-    if let Some((port, file_id, flags)) = vfs::mounted_file_of(pid, fd) {
+    if let Some((port, file_id, _)) = vfs::mounted_file_of(pid, fd) {
         if let Some(r) = fscore::fast::pread(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64, pid) { return r; }
         // The filesystem has no direct path: seek/read/seek-back below.
     }
@@ -6435,7 +6435,7 @@ fn sys_arch_prctl(code: usize, addr: usize) -> isize {
             ARCH_GET_GS => {
                 if !validate_user_ptr_aligned(addr, 8, 8) { return -14; }
                 let base = sched::get_user_gs_base();
-                unsafe { let _ = sched::uaccess::write_user::<u64>(addr, base); }
+                let _ = sched::uaccess::write_user::<u64>(addr, base);
                 0
             }
             ARCH_SET_FS => {
@@ -6453,7 +6453,7 @@ fn sys_arch_prctl(code: usize, addr: usize) -> isize {
             ARCH_GET_FS => {
                 if !validate_user_ptr_aligned(addr, 8, 8) { return -14; }
                 let base = get_fs_base();
-                unsafe { let _ = sched::uaccess::write_user::<u64>(addr, base); }
+                let _ = sched::uaccess::write_user::<u64>(addr, base);
                 0
             }
             _ => -22, // EINVAL
@@ -6545,7 +6545,7 @@ fn sys_brk(new_end: usize) -> isize {
     let r = with_current_address_space_mut(|as_| as_.brk(new_end))
         .unwrap_or_else(|| enomem_site("brk/no-address-space"));
     if new_end != 0 && r >= 0 && (r as usize) < new_end {
-        let _ = enomem_map_site(("brk/refused"));
+        let _ = enomem_map_site("brk/refused");
     }
     r
 }
@@ -7933,7 +7933,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // (the first few call frames of ld.so / _start, which would otherwise
     // each take a fault straight away).
     let prefault_lo = user_sp.saturating_sub(STACK_PREFAULT).max(USER_STACK_TOP - stack_size);
-    new_as.prefault_range(prefault_lo, USER_STACK_TOP - prefault_lo);
+    let _ = new_as.prefault_range(prefault_lo, USER_STACK_TOP - prefault_lo); // anonymous stack: never stops at a file page
 
     // Build the frame [user_sp, USER_STACK_TOP) in a kernel buffer, then copy
     // it in page by page (the stack's frames are no longer one contiguous
@@ -9520,7 +9520,7 @@ fn sys_sched_getparam(pid: usize, param_ptr: usize) -> isize {
     if let Err(e) = sched::pidns::arg(pid as u32) { return e; }
     // struct sched_param { int sched_priority; } = 4 bytes
     if param_ptr != 0 && validate_user_buf(param_ptr, 4) {
-        unsafe { let _ = sched::uaccess::write_user::<i32>(param_ptr, 0); }
+        let _ = sched::uaccess::write_user::<i32>(param_ptr, 0);
     }
     0
 }
@@ -9595,7 +9595,7 @@ fn sys_sched_getaffinity(pid: usize, cpusetsize: usize, mask_ptr_user: usize) ->
 /// which need kernel support this kernel does not enable).
 fn linux_hwcap() -> u64 {
     #[cfg(target_arch = "x86_64")]
-    { unsafe { core::arch::x86_64::__cpuid(1).edx as u64 } }
+    { core::arch::x86_64::__cpuid(1).edx as u64 }
     #[cfg(target_arch = "aarch64")]
     {
         let (isar0, isar1, pfr0): (u64, u64, u64);
@@ -9639,11 +9639,11 @@ fn sys_getcpu(cpu_ptr: usize, node_ptr: usize, _tcache: usize) -> isize {
     if cpu_ptr != 0 {
         if !validate_user_buf(cpu_ptr, 4) { return -14; }
         let cpu = unsafe { sched::cpu_id() } as u32;
-        unsafe { let _ = sched::uaccess::write_user::<u32>(cpu_ptr, cpu); }
+        let _ = sched::uaccess::write_user::<u32>(cpu_ptr, cpu);
     }
     if node_ptr != 0 {
         if !validate_user_buf(node_ptr, 4) { return -14; }
-        unsafe { let _ = sched::uaccess::write_user::<u32>(node_ptr, 0); }
+        let _ = sched::uaccess::write_user::<u32>(node_ptr, 0);
     }
     0
 }
@@ -12854,16 +12854,14 @@ fn sys_blkdev_info(index: usize, out_ptr: usize) -> isize {
         Some(i) => i,
         None => return -19, // ENODEV
     };
-    unsafe {
-        let _ = sched::uaccess::write_user::<u64>(out_ptr, info.total_blocks);
-        let _ = sched::uaccess::write_user::<u32>((out_ptr + 8), info.block_size);
-        let fstype = info.fstype.unwrap_or("");
-        let _ = sched::uaccess::write_user::<u8>((out_ptr + 12), if fstype.is_empty() { 0 } else { 1 });
-        let mut name_buf = [0u8; 8];
-        let n = fstype.len().min(8);
-        name_buf[..n].copy_from_slice(&fstype.as_bytes()[..n]);
-        let _ = sched::uaccess::write_user::<[u8; 8]>(out_ptr + 13, name_buf);
-    }
+    let _ = sched::uaccess::write_user::<u64>(out_ptr, info.total_blocks);
+    let _ = sched::uaccess::write_user::<u32>(out_ptr + 8, info.block_size);
+    let fstype = info.fstype.unwrap_or("");
+    let _ = sched::uaccess::write_user::<u8>(out_ptr + 12, if fstype.is_empty() { 0 } else { 1 });
+    let mut name_buf = [0u8; 8];
+    let n = fstype.len().min(8);
+    name_buf[..n].copy_from_slice(&fstype.as_bytes()[..n]);
+    let _ = sched::uaccess::write_user::<[u8; 8]>(out_ptr + 13, name_buf);
     0
 }
 
@@ -12889,16 +12887,14 @@ fn sys_pcidev_info(index: usize, out_ptr: usize) -> isize {
         Some(d) => d,
         None => return -19, // ENODEV
     };
-    unsafe {
-        let _ = sched::uaccess::write_user::<u8>(out_ptr, dev.bus);
-        let _ = sched::uaccess::write_user::<u8>((out_ptr + 1), dev.dev);
-        let _ = sched::uaccess::write_user::<u8>((out_ptr + 2), dev.func);
-        let _ = sched::uaccess::write_user::<u16>((out_ptr + 4), dev.vendor_id);
-        let _ = sched::uaccess::write_user::<u16>((out_ptr + 6), dev.device_id);
-        let _ = sched::uaccess::write_user::<u8>((out_ptr + 8), dev.class);
-        let _ = sched::uaccess::write_user::<u8>((out_ptr + 9), dev.subclass);
-        let _ = sched::uaccess::write_user::<u8>((out_ptr + 10), dev.prog_if);
-    }
+    let _ = sched::uaccess::write_user::<u8>(out_ptr, dev.bus);
+    let _ = sched::uaccess::write_user::<u8>(out_ptr + 1, dev.dev);
+    let _ = sched::uaccess::write_user::<u8>(out_ptr + 2, dev.func);
+    let _ = sched::uaccess::write_user::<u16>(out_ptr + 4, dev.vendor_id);
+    let _ = sched::uaccess::write_user::<u16>(out_ptr + 6, dev.device_id);
+    let _ = sched::uaccess::write_user::<u8>(out_ptr + 8, dev.class);
+    let _ = sched::uaccess::write_user::<u8>(out_ptr + 9, dev.subclass);
+    let _ = sched::uaccess::write_user::<u8>(out_ptr + 10, dev.prog_if);
     0
 }
 
@@ -12912,16 +12908,14 @@ fn sys_usbdev_info(index: usize, out_ptr: usize) -> isize {
         Some(i) => i,
         None => return -19, // ENODEV
     };
-    unsafe {
-        let _ = sched::uaccess::write_user::<u8>(out_ptr, info.bus);
-        let _ = sched::uaccess::write_user::<u8>((out_ptr + 1), info.address);
-        let _ = sched::uaccess::write_user::<u16>((out_ptr + 4), info.vendor_id);
-        let _ = sched::uaccess::write_user::<u16>((out_ptr + 6), info.product_id);
-        let _ = sched::uaccess::write_user::<u8>((out_ptr + 8), info.class);
-        let _ = sched::uaccess::write_user::<u8>((out_ptr + 9), info.role);
-        let _ = sched::uaccess::write_user::<u8>((out_ptr + 10), info.port);
-        let _ = sched::uaccess::write_user::<u8>((out_ptr + 11), info.speed);
-    }
+    let _ = sched::uaccess::write_user::<u8>(out_ptr, info.bus);
+    let _ = sched::uaccess::write_user::<u8>(out_ptr + 1, info.address);
+    let _ = sched::uaccess::write_user::<u16>(out_ptr + 4, info.vendor_id);
+    let _ = sched::uaccess::write_user::<u16>(out_ptr + 6, info.product_id);
+    let _ = sched::uaccess::write_user::<u8>(out_ptr + 8, info.class);
+    let _ = sched::uaccess::write_user::<u8>(out_ptr + 9, info.role);
+    let _ = sched::uaccess::write_user::<u8>(out_ptr + 10, info.port);
+    let _ = sched::uaccess::write_user::<u8>(out_ptr + 11, info.speed);
     0
 }
 
@@ -12935,22 +12929,20 @@ fn sys_mounts_info(index: usize, out_ptr: usize) -> isize {
         Some(e) => e,
         None => return -19, // ENODEV
     };
-    unsafe {
-        let mut mp = [0u8; 32];
-        let n = entry.prefix.len().min(32);
-        mp[..n].copy_from_slice(&entry.prefix.as_bytes()[..n]);
-        if !sched::uaccess::write_user::<[u8; 32]>(out_ptr, mp) { return -14; }
+    let mut mp = [0u8; 32];
+    let n = entry.prefix.len().min(32);
+    mp[..n].copy_from_slice(&entry.prefix.as_bytes()[..n]);
+    if !sched::uaccess::write_user::<[u8; 32]>(out_ptr, mp) { return -14; }
 
-        let mut dev = [0u8; 16];
-        let n = entry.device.len().min(16);
-        dev[..n].copy_from_slice(&entry.device.as_bytes()[..n]);
-        if !sched::uaccess::write_user::<[u8; 16]>(out_ptr + 32, dev) { return -14; }
+    let mut dev = [0u8; 16];
+    let n = entry.device.len().min(16);
+    dev[..n].copy_from_slice(&entry.device.as_bytes()[..n]);
+    if !sched::uaccess::write_user::<[u8; 16]>(out_ptr + 32, dev) { return -14; }
 
-        let mut fst = [0u8; 8];
-        let n = entry.fstype.len().min(8);
-        fst[..n].copy_from_slice(&entry.fstype.as_bytes()[..n]);
-        if !sched::uaccess::write_user::<[u8; 8]>(out_ptr + 48, fst) { return -14; }
-    }
+    let mut fst = [0u8; 8];
+    let n = entry.fstype.len().min(8);
+    fst[..n].copy_from_slice(&entry.fstype.as_bytes()[..n]);
+    if !sched::uaccess::write_user::<[u8; 8]>(out_ptr + 48, fst) { return -14; }
     0
 }
 
@@ -13734,7 +13726,7 @@ fn sys_utimensat(dirfd: usize, path_ptr: usize, times_ptr: usize, flags: usize) 
 /// seconds). NULL times = now.
 #[cfg(not(target_arch = "aarch64"))]
 fn sys_utimes(dirfd: usize, path_ptr: usize, times_ptr: usize, is_utime: bool) -> isize {
-    let mut ts = [0i64; 4];
+    let ts: [i64; 4];
     if times_ptr != 0 {
         let n = if is_utime { 16 } else { 32 };
         if !validate_user_buf(times_ptr, n) { return -14; }
@@ -18795,7 +18787,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
     let mut gd_woke = 0u64;
     let mut churn = 0u32;
     let mut woke = false; // a real sleep ended since the last park (EP_USELESS)
-    let mut woke_ring = false; // that wake named registrations (else: an unattributed full re-probe)
+    let mut woke_ring; // that wake named registrations (else: an unattributed full re-probe)
     let mut last_ring = sched::WakeRing::EMPTY; // that wake's ring (EP_NAMELESS)
     let st = ws::ep_stat(c.inst, sched::current_tgid(), epfd as u32);
     loop {
@@ -20478,7 +20470,7 @@ const TFD_TIMER_CANCEL_ON_SET: usize = 2;
 fn sys_timerfd_settime(fd: usize, flags: usize, new_ptr: usize, old_ptr: usize) -> isize {
     if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 { return -22; } // EINVAL
     if new_ptr == 0 || !validate_user_buf(new_ptr, 32) { return -14; } // EFAULT
-    let (value_ns, interval_ns) = unsafe {
+    let (value_ns, interval_ns) = {
         let iv_sec  = ur::<i64>(new_ptr);      // interval.tv_sec
         let iv_nsec = ur::<i64>(new_ptr + 8);  // interval.tv_nsec
         let vl_sec  = ur::<i64>(new_ptr + 16); // value.tv_sec
@@ -20913,7 +20905,7 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) ->
     }
 
     if offset_ptr != 0 {
-        unsafe { let _ = sched::uaccess::write_user::<u64>(offset_ptr, pos + transferred as u64); }
+        let _ = sched::uaccess::write_user::<u64>(offset_ptr, pos + transferred as u64);
     }
     if err != 0 { return err; }
     transferred as isize

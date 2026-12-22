@@ -5646,7 +5646,7 @@ fn udp_stack(ns: u16, local: Option<IpAddress>, dest: Option<IpAddress>, scope: 
             None => false,
         }) { return Ok(sid); }
     }
-    if let Some(d) = dest.filter(|d| ip6::needs_scope(*d)) { return ip6::scope_sid(ns, scope); }
+    if dest.is_some_and(ip6::needs_scope) { return ip6::scope_sid(ns, scope); }
     match dest {
         Some(d) => iface::route_select(ns, d).ok_or_else(no_route_err),
         None => iface::default_sid().ok_or(-100),
@@ -8990,7 +8990,7 @@ fn ipv6_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optle
         }
         _ => {}
     }
-    let v = match (if optlen < 4 { None } else { sched::uaccess::read_user::<i32>(optval_ptr) }) {
+    let v = match if optlen < 4 { None } else { sched::uaccess::read_user::<i32>(optval_ptr) } {
         Some(v) => v,
         None => return err_reply(if optlen < 4 { -22 } else { -14 }),
     };
@@ -9793,7 +9793,6 @@ fn handle_exec_cloexec(pid: u32) -> Message {
             let _ = handle_close(pid, SOCK_FD_BASE + slot);
         }
     }
-    ok_reply()
 }
 
 /// fcntl(F_SETFL): only O_NONBLOCK (0x800) is meaningful for socket rings.

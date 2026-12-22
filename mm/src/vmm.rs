@@ -3419,7 +3419,7 @@ impl AddressSpace {
         for r in self.regions.iter().flatten() {
             if !r.lazy { continue; }
             let shared_obj = r.map_flags & MAP_SHARED != 0 && (r.vmo != 0 || r.shm.is_some() || is_file_backed(r.file_cap));
-            for (idx, phys) in r.lazy_pages.present() {
+            for (_, phys) in r.lazy_pages.present() {
                 let owned = shared_obj; // private file pages may be plain copies (no cache reference): not auditable
                 f(phys, owned);
             }
