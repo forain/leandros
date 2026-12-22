@@ -36,6 +36,10 @@
 //! the lowest free ones (bitmap) and the batch takes the highest cached ones,
 //! so live stacks stay together in few groups.
 //!
+//! A stack is one buddy block. When memory has no free block of that size it is
+//! made of single pages, linked through their first word while nobody maps
+//! them; the mapping, the guard and everything above work the same.
+//!
 //! The stack is zeroed at allocation, so the lowest non-zero word of a dead
 //! stack is its high-water mark: [`free`] probes it (512 B steps) and keeps
 //! the maximum per kind for `/proc/kstackstat`.
@@ -120,6 +124,10 @@ static MAX_DEPTH: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static ALLOCS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static FREES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static EVICTIONS: AtomicUsize = AtomicUsize::new(0);
+/// Test hook: as if the page allocator had no block for a stack.
+static NO_BLOCKS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn set_no_blocks(on: bool) { NO_BLOCKS.store(on, Relaxed); }
+static SCATTERED_STACKS: AtomicUsize = AtomicUsize::new(0);
 static TABLES_FREED: AtomicUsize = AtomicUsize::new(0);
 static LEAKED_SLOTS: AtomicUsize = AtomicUsize::new(0); // never incremented any more: unacked batches are parked
 static FALLBACKS: AtomicUsize = AtomicUsize::new(0);
@@ -201,24 +209,67 @@ pub fn ready() -> bool { STATE.lock().ready }
 #[inline]
 pub fn in_region(va: usize) -> bool { va >= BASE && va < BASE + REGION }
 
+/// `phys` of a stack made of single pages: this bit, and as the address the first page of a list ([`free_mem`]), or 0 while mapped.
+const SCATTERED: usize = 1;
+
+/// Single pages for one stack, linked through their first word. `None`: not enough memory.
+fn alloc_scattered(kind: Kind) -> Option<usize> {
+    let mut head = 0usize;
+    for _ in 0..kind.size() / PAGE {
+        let Some(p) = crate::buddy::alloc(0) else { free_mem(head | SCATTERED, kind); return None };
+        unsafe { (crate::phys_to_virt(p) as *mut usize).write(head); }
+        head = p;
+    }
+    SCATTERED_STACKS.fetch_add(1, Relaxed);
+    Some(head | SCATTERED)
+}
+
+/// Free the memory of a stack that is not mapped: a block, or a list of single pages.
+fn free_mem(phys: usize, kind: Kind) {
+    if phys & SCATTERED == 0 { crate::buddy::free(phys, kind.order()); return; }
+    let mut p = phys & !SCATTERED;
+    while p != 0 {
+        let next = unsafe { (crate::phys_to_virt(p) as *const usize).read() };
+        crate::buddy::free(p, 0);
+        p = next;
+    }
+}
+
+/// Map `phys` into the slot. A failure leaves nothing mapped and never was visible: all entries of a slot lie in one page
+/// table, so only the first can fail, for want of that table.
 fn map_slot(idx: usize, phys: usize, kind: Kind) -> bool {
     let root = crate::paging::get_kernel_root();
     let va = stack_base(idx);
-    let pages = kind.size() / PAGE;
-    let flags = PageFlags::PRESENT | PageFlags::WRITABLE;
-    for i in 0..pages {
-        if !unsafe { crate::paging::map_page(root, va + i * PAGE, phys + i * PAGE, flags) } {
-            for j in 0..i { unsafe { crate::paging::unmap_page(root, va + j * PAGE); } }
+    let mut p = phys & !SCATTERED;
+    for i in 0..kind.size() / PAGE {
+        let next = if phys & SCATTERED == 0 { p + PAGE } else { unsafe { (crate::phys_to_virt(p) as *const usize).read() } };
+        if !unsafe { crate::paging::map_page(root, va + i * PAGE, p, PageFlags::PRESENT | PageFlags::WRITABLE) } {
+            assert!(i == 0, "kstack: slot {} maps only in part", idx);
             return false;
         }
+        p = next;
     }
     true
 }
 
-fn unmap_slot(idx: usize, kind: Kind) {
+/// Unmap the slot. Returns its memory for [`free_mem`], after the flush.
+fn unmap_slot(idx: usize, phys: usize, kind: Kind) -> usize {
     let root = crate::paging::get_kernel_root();
     let va = stack_base(idx);
+    let mut mem = phys;
+    if phys & SCATTERED != 0 {
+        // Link the pages again: nobody uses the stack any more.
+        let mut head = 0usize;
+        for i in 0..kind.size() / PAGE {
+            let p = (crate::paging::leaf_pte(root, va + i * PAGE) & 0x0000_FFFF_FFFF_F000) as usize;
+            assert!(p != 0, "kstack: page {} of slot {} is not mapped", i, idx);
+            unsafe { (crate::phys_to_virt(p) as *mut usize).write(head); }
+            head = p;
+        }
+        mem = head | SCATTERED;
+    }
     for i in 0..kind.size() / PAGE { unsafe { crate::paging::unmap_page(root, va + i * PAGE); } }
+    mem
 }
 
 /// Bytes of a (zeroed-at-allocation) stack that were ever written, from the
@@ -260,12 +311,14 @@ pub fn alloc(kind: Kind) -> Option<usize> {
         }
     }
     if mapped.is_none() {
-        let phys = match crate::buddy::alloc(kind.order()) {
+        let refused = NO_BLOCKS.load(Relaxed) || crate::kfail::fail_order(kind.order());
+        let block = if refused { None } else { crate::buddy::try_alloc(kind.order()) };
+        let phys = match block.or_else(|| alloc_scattered(kind)) {
             Some(p) => p,
             None => { give_back_idx(idx); return None; }
         };
         if !map_slot(idx, phys, kind) {
-            crate::buddy::free(phys, kind.order());
+            free_mem(phys, kind);
             give_back_idx(idx);
             return None;
         }
@@ -273,7 +326,7 @@ pub fn alloc(kind: Kind) -> Option<usize> {
         // `free` (only the part that was used), so cached ones are clean.
         unsafe { (stack_base(idx) as *mut u8).write_bytes(0, kind.size()); }
         let mut st = STATE.lock();
-        st.phys[idx] = phys;
+        st.phys[idx] = if phys & SCATTERED != 0 { SCATTERED } else { phys };
         st.kind[idx] = kind as u8;
     }
     let base = stack_base(idx);
@@ -330,10 +383,10 @@ pub fn free(base: usize) -> bool {
     true
 }
 
-/// What a batch gives back after its flush: a slot (`usize::MAX`: none) and a block (`phys` 0: none).
-type Part = (usize, usize, usize); // (idx, phys, order)
-fn release(&(idx, phys, order): &Part) {
-    if phys != 0 { crate::buddy::free(phys, order); }
+/// What a batch gives back after its flush: a slot (`usize::MAX`: none) and memory (`phys` 0: none; `None`: one page).
+type Part = (usize, usize, Option<Kind>); // (idx, phys, kind of stack)
+fn release(&(idx, phys, kind): &Part) {
+    match kind { Some(k) => free_mem(phys, k), None if phys != 0 => crate::buddy::free(phys, 0), None => {} }
     if idx != usize::MAX { give_back_idx(idx); }
 }
 
@@ -380,9 +433,9 @@ fn evict_batch(idxs: &[u16]) {
             st.phys[i] = 0;
         }
     }
+    let kind_of = |k: usize| if k == Kind::Cpu as usize { Kind::Cpu } else { Kind::Task };
     for (k, &i) in idxs.iter().enumerate() {
-        let kind = if phys[k].1 == Kind::Cpu as usize { Kind::Cpu } else { Kind::Task };
-        unmap_slot(i as usize, kind);
+        phys[k].0 = unmap_slot(i as usize, phys[k].0, kind_of(phys[k].1));
     }
     // Groups with no mapped slot left. Their free slots are taken until the flush is confirmed, so nobody maps there meanwhile.
     let mut taken = [0u16; EVICT * (GROUP - 1)];
@@ -415,11 +468,10 @@ fn evict_batch(idxs: &[u16]) {
     let mut t = crate::paging::tlb_shootdown_kernel_start();
     let acked = crate::paging::flush_wait(&mut t);
     EVICTIONS.fetch_add(idxs.len(), Relaxed);
-    let order_of = |k: usize| if phys[k].1 == Kind::Cpu as usize { Kind::Cpu.order() } else { Kind::Task.order() };
     // Tables first: a slot that is free again may get a new one at once.
-    let parts = || tables[..n_groups].iter().map(|&t| (usize::MAX, t, 0))
-        .chain(idxs.iter().enumerate().map(|(k, &i)| (i as usize, phys[k].0, order_of(k))))
-        .chain(taken[..n_taken].iter().map(|&s| (s as usize, 0, 0)));
+    let parts = || tables[..n_groups].iter().map(|&t| (usize::MAX, t, None))
+        .chain(idxs.iter().enumerate().map(|(k, &i)| (i as usize, phys[k].0, Some(kind_of(phys[k].1)))))
+        .chain(taken[..n_taken].iter().map(|&s| (s as usize, 0, None)));
     if acked {
         parts().for_each(|p| release(&p));
         drain(false);
@@ -519,6 +571,9 @@ pub fn tables() -> (usize, usize) {
     (n, unused)
 }
 
+/// Stacks made of single pages so far.
+pub fn scattered() -> usize { SCATTERED_STACKS.load(Relaxed) }
+
 /// Leaf page tables given back so far.
 pub fn tables_freed() -> usize { TABLES_FREED.load(Relaxed) }
 
@@ -554,6 +609,7 @@ pub fn render(out: &mut alloc::string::String) {
     let _ = writeln!(out, "tables {}", tables);
     let _ = writeln!(out, "tables_unused {}", unused);
     let _ = writeln!(out, "tables_freed {}", TABLES_FREED.load(Relaxed));
+    let _ = writeln!(out, "scattered_stacks {}", SCATTERED_STACKS.load(Relaxed));
     let _ = writeln!(out, "leaked_slots {}", LEAKED_SLOTS.load(Relaxed));
     let _ = writeln!(out, "parked_slots {}", PARKED_SLOTS.load(Relaxed));
     let _ = writeln!(out, "unguarded_fallbacks {}", FALLBACKS.load(Relaxed));

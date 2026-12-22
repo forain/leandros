@@ -204,8 +204,13 @@ fn t_kstackguard() -> T {
     }
     // Page tables of slots that are all free go back, and come back with their guards.
     let (tf0, own0) = (mm::kstack::tables_freed(), kstack_pages());
-    for round in 0..3 {
+    for round in 0..4 {
+        // Rounds 2 and 3: no contiguous block for a stack.
+        mm::kstack::set_no_blocks(round >= 2);
+        let s0 = mm::kstack::scattered();
         let held = kstack_churn(&mut t);
+        let made = mm::kstack::scattered() - s0;
+        t.check(if round < 2 { made == 0 } else { made >= 800 }, &format!("round {}: {} stacks made of single pages", round, made));
         let ok = held.iter().all(|&b| {
             let size = mm::kstack::TASK_SIZE;
             for a in (b + 8..b + size).step_by(4096) { unsafe { (a as *mut usize).write_volatile(a); } }
@@ -215,10 +220,17 @@ fn t_kstackguard() -> T {
         t.check(ok, &format!("round {}: {} stacks work, nothing is mapped below and above them", round, held.len()));
         for b in held { mm::kstack::free(b); }
     }
+    // A CPU stack (256 KiB) made of single pages.
+    let cpu = mm::kstack::alloc_cpu();
+    t.check(cpu.map_or(false, |b| mm::kstack::in_region(b) && mm::paging::leaf_pte(root, b) != 0
+        && mm::paging::leaf_pte(root, b + mm::kstack::CPU_SIZE - 8) != 0 && mm::paging::leaf_pte(root, b - 8) == 0),
+        "a guarded CPU stack made of single pages");
+    if let Some(b) = cpu { mm::kstack::free_cpu(b); }
+    mm::kstack::set_no_blocks(false);
     mm::kstack::drain(true);
     let (tf, lost) = (mm::kstack::tables_freed() - tf0, kstack_pages() - own0);
     // 800 stacks need 200 tables; at most 64 stacks stay cached.
-    t.check(tf >= 3 * 100, &format!("page tables given back ({})", tf));
+    t.check(tf >= 4 * 100, &format!("page tables given back ({})", tf));
     // The cache keeps up to 64 stacks; the boot goes on beside this test, so some new tasks may be there too.
     t.check(lost <= 128 * 32, &format!("pages held by kernel stacks: {} more than before", lost));
     t.check(mm::kstack::parked() == 0 && mm::kstack::tables().1 <= 4, &format!("no stack parked, {:?} page tables (all, unused)", mm::kstack::tables()));
@@ -263,7 +275,8 @@ fn so_recurse(depth: usize) -> usize {
 fn t_stackoverflow() -> T {
     let mut t = T::new("stackoverflow");
     say!("stackoverflow: recursing on a {} KiB kernel stack until the guard (the kernel should stop with a stack-overflow report)", sched::KERNEL_STACK_SIZE / 1024);
-    // On a stack in a group whose page table was given back and made again.
+    // On a stack of single pages, in a group whose page table was given back and made again.
+    mm::kstack::set_no_blocks(true);
     let tf0 = mm::kstack::tables_freed();
     let _held = kstack_churn(&mut t);
     say!("stackoverflow: {} page tables were given back before", mm::kstack::tables_freed() - tf0);

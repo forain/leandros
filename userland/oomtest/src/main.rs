@@ -1162,9 +1162,27 @@ fn case_kscatter() -> u32 {
             if !q.is_null() && unsafe { munmap(q, 3000 * 4096) } != 0 { wrong += 1; }
         }
         note(wrong == 0, format!("table growth with a refused page: {failed} of 6 failed cleanly, {wrong} wrongly"));
-        knob_cmd("0");
         let e = unsafe { munmap(p, VMAS * 4096) };
         note(e == 0, "unmapped".to_string());
+        // 300 processes at once: their kernel stacks have to be made anew, from single pages.
+        let stacks = || std::fs::read_to_string("/proc/kstackstat").unwrap_or_default().lines()
+            .find_map(|l| l.strip_prefix("scattered_stacks ").and_then(|v| v.trim().parse::<i64>().ok())).unwrap_or(-1);
+        let s0 = stacks();
+        let mut hold = [0i32; 2];
+        unsafe { pipe(hold.as_mut_ptr()); }
+        let mut kids = Vec::new();
+        for _ in 0..300 {
+            let c = unsafe { fork() };
+            if c == 0 { unsafe { close(hold[1]); let mut b = [0u8; 1]; read(hold[0], b.as_mut_ptr(), 1); _exit(5); } }
+            if c < 0 { break; }
+            kids.push(c);
+        }
+        unsafe { close(hold[1]); }
+        let n = kids.len();
+        let good = kids.into_iter().filter(|&c| reap(c) == 5 << 8).count();
+        unsafe { close(hold[0]); }
+        note(good == 300 && stacks() - s0 >= 200, format!("300 processes at once: {n} made, {good} ended well, {} kernel stacks of single pages", stacks() - s0));
+        knob_cmd("0");
         (bad, 0)
     });
     knob_cmd("0");
