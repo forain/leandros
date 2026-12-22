@@ -712,7 +712,7 @@ static void reap(long r)
 }
 
 
-/* ---- L2: /proc/<pid>/{uid_map,gid_map,setgroups}, /proc/<pid>/ns/* ---- */
+/* ---- L2: /proc/<pid>/{uid_map,gid_map,setgroups}, /proc/<pid>/ns/ files ---- */
 static int wr(const char *path, const char *txt)
 {
     int fd = open(path, O_WRONLY);
