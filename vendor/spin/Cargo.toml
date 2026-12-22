@@ -70,3 +70,9 @@ use_ticket_mutex = [
     "mutex",
     "ticket_mutex",
 ]
+
+# LEANDROS: off is only the lint upstream's age trips (`fn lock(&self) -> MutexGuard<T>`), and `lock_api1` is
+# upstream's way to disable an impl; everything else is reported, also for our patches.
+[lints.rust]
+mismatched_lifetime_syntaxes = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("lock_api1"))'] }

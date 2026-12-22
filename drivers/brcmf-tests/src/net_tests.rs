@@ -1182,7 +1182,7 @@ fn sae_join_ignores_the_stale_disassoc_before_ext_auth_req() {
         vec![evf(ev::MGMT_FRAME_TXSTATUS, 0, 0, 0, &data[28..32])]
     }));
     let req = JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(b"pw".to_vec()) };
-    let r = d.join(req, &mut NoObserver, 300);
+    let _ = d.join(req, &mut NoObserver, 300);
     let joins = d.fw.calls.iter().filter(|c| matches!(c, Call::IovarSet(n, _) if n == "join")).count();
     assert_eq!(joins, 2, "the join is re-issued once after the stale leave");
     assert!(!d.rx.tx_status.is_empty(), "the SAE commit was never sent");

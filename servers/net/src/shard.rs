@@ -9,7 +9,6 @@
 //! when first picked and never freed; lowering K only stops new placements.
 
 use super::*;
-use core::fmt::Write as _;
 use core::sync::atomic::AtomicU32;
 
 /// Bit k: shard k is built (its `STACKS` slot holds a stack).

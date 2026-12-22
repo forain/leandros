@@ -841,7 +841,7 @@ fn load_and_spawn_elf(elf_data: &[u8]) -> u32 {
     );
     if !ok { panic!("failed to map userspace stack"); }
     as_.stack_top = stack_top;
-    as_.prefault_range(stack_top - 4096, 4096);
+    let _ = as_.prefault_range(stack_top - 4096, 4096); // anonymous stack: never stops at a file page
 
     // ── Initialize userspace stack with zeros ───────────────────────────────
     let zero = [0u8; 64];
@@ -916,7 +916,6 @@ fn scan_memory_for_initrd() -> Option<(usize, usize)> {
 #[cfg(all(target_arch = "x86_64", feature = "mod-sensors-coretemp"))]
 fn coretemp_supported() -> bool {
     use core::arch::x86_64::__cpuid_count;
-    // SAFETY: CPUID is always available on x86_64.
-    let (v, l6) = unsafe { (__cpuid_count(0, 0), __cpuid_count(6, 0)) };
+    let (v, l6) = (__cpuid_count(0, 0), __cpuid_count(6, 0));
     v.ebx == 0x756e_6547 && v.edx == 0x4965_6e69 && v.ecx == 0x6c65_746e && v.eax >= 6 && l6.eax & ((1 << 0) | (1 << 6)) != 0
 }

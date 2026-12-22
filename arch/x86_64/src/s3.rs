@@ -296,7 +296,7 @@ pub unsafe fn prepare_wake(beep: bool) -> Result<(), &'static str> {
     page_w32(PARAM + 4, flags);
     page_w32(PARAM + 8, root as u32);
     page_w32(PARAM + 0xC, (root >> 32) as u32);
-    let r = pm_s3_resume64 as usize as u64;
+    let r = pm_s3_resume64 as *const () as u64;
     page_w32(PARAM + 0x10, r as u32);
     page_w32(PARAM + 0x14, (r >> 32) as u32);
     page_w32(PARAM + 0x18, c.misc_enable as u32);

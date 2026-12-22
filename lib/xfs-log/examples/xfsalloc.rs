@@ -290,7 +290,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     let scen = scen();
     let mut gen = 0u64;
     let mut marks: Vec<usize> = Vec::new();
-    let mut fault_at = if scen == "fault" { 30 + (seed * 37 % 200) as usize } else { usize::MAX };
+    let fault_at = if scen == "fault" { 30 + (seed * 37 % 200) as usize } else { usize::MAX };
     let mut faulted = false;
     if seed % 4 == 3 {
         xl.iclog_bytes = 2048;
@@ -347,7 +347,6 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
             5 => true,
             _ => r < 8,
         };
-        let cp_before = xl.stats.checkpoints;
         let mut tp = xl.trans_alloc(65536).expect("trans_alloc");
         let mut d = Dfops::new();
         d.force_after_intents = rng.below(4) == 0;

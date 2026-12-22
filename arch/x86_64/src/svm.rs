@@ -54,11 +54,11 @@ pub fn raw() -> Raw {
 pub fn selftest_counts() -> (u32, u32) { (SELFTEST_OK.load(Ordering::Relaxed), SELFTEST_FAIL.load(Ordering::Relaxed)) }
 
 fn read_raw() -> Raw {
-    let max_ext = unsafe { __cpuid_count(0x8000_0000, 0) }.eax;
-    let ext1 = if max_ext >= 0x8000_0001 { unsafe { __cpuid_count(0x8000_0001, 0) }.ecx } else { 0 };
+    let max_ext = __cpuid_count(0x8000_0000, 0).eax;
+    let ext1 = if max_ext >= 0x8000_0001 { __cpuid_count(0x8000_0001, 0).ecx } else { 0 };
     let (mut eax, mut ebx, mut edx) = (0, 0, 0);
     if ext1 & (1 << 2) != 0 && max_ext >= 0x8000_000A {
-        let r = unsafe { __cpuid_count(0x8000_000A, 0) };
+        let r = __cpuid_count(0x8000_000A, 0);
         eax = r.eax; ebx = r.ebx; edx = r.edx;
     }
     let vm_cr = if ext1 & (1 << 2) != 0 { rdmsr_safe(MSR_VM_CR).unwrap_or(0) } else { 0 };

@@ -611,7 +611,7 @@ SUITES = {
     "f2fsstress": ["/bin/f2fstest stress /home 60 8"],
     "regress": ["/bin/vttest", "host:failevidtest.py", "host:oomsplittest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
                 "/bin/polltest", "/bin/fdmaxtest", "/bin/mqtest", "/bin/pipebw", "/bin/forktest", "/bin/shmtest", "/bin/exectest", "/bin/execdev", "/bin/memfdtest", "/bin/conmontest", "/bin/exitracetest", "/bin/pthreadtest", "/bin/futextest", "/bin/mmapfixrace", "/bin/tlbreuse 15",
-                "/bin/epolltest", "/bin/strtest", "/bin/floattest", "/bin/uinputtest", RAWLINE_CHECK, SYSFS_CHECK, "/bin/mnttest sysfsbind",
+                "/bin/epolltest", "/bin/wakepolltest", "/bin/strtest", "/bin/floattest", "/bin/uinputtest", RAWLINE_CHECK, SYSFS_CHECK, "/bin/mnttest sysfsbind",
                 # Unlinked file held only by a mapping is reclaimed (lane f2fsfu).
                 "/bin/f2fstest mmaporphan /root",
                 # Truncate of a file with cold node blocks: one fetch round (lane f2fshang).
@@ -807,6 +807,8 @@ SUITES = {
     # Nested epoll sets on the ready list: correctness, then the cost bench
     # (`epolltest costbench` prints µs per call, probes and useless wakes).
     "epollcost": ["/bin/epolltest cost", "/bin/epolltest costbench"],
+    # Cross-thread wakes of poll/epoll/futex waiters (eventfd, pipe, AF_UNIX, timerfd) and blocking pipes.
+    "wakepoll": ["/bin/wakepolltest"],
     # lane epollabi: epoll_ctl EINVAL/ELOOP/EPOLLEXCLUSIVE rules, and the
     # poll() cost bench (`pollbench`: ns per call, probes per woken call).
     "epollabi": ["/bin/epolltest abi", "/bin/polltest", "/bin/epolltest pollbench"],

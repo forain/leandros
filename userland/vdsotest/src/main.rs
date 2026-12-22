@@ -25,10 +25,10 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, AtomicI32, Ordering};
 
 #[cfg(target_arch = "x86_64")]
-mod nr { pub const CGT: i64 = 228; pub const GTOD: i64 = 96; pub const TIME: i64 = 201; pub const CGR: i64 = 229;
+mod nr { pub const CGT: i64 = 228; pub const CGR: i64 = 229;
          pub const CLOCK_SETTIME: i64 = 227; pub const SETTOD: i64 = 164; }
 #[cfg(target_arch = "aarch64")]
-mod nr { pub const CGT: i64 = 113; pub const GTOD: i64 = 169; pub const TIME: i64 = 0; pub const CGR: i64 = 114;
+mod nr { pub const CGT: i64 = 113; pub const CGR: i64 = 114;
          pub const CLOCK_SETTIME: i64 = 112; pub const SETTOD: i64 = 170; }
 
 #[cfg(target_arch = "x86_64")] const WRITE: i64 = 1;
@@ -302,7 +302,6 @@ static PP_TB: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn pp_worker(arg: *mut c_void) -> *mut c_void {
     let cpu = arg as usize as u32;
-    let v = vd();
     let m = 1u64 << cpu;
     unsafe { rt::raw_syscall(SETAFF, [0, 8, &m as *const u64 as i64, 0, 0, 0]); }
     for i in 1..=2000u64 {

@@ -9,7 +9,7 @@ extern "C" fn info(_sb: usize, out: *mut KFsInfo) { unsafe { *out = KFsInfo::def
 extern "C" fn kill(_sb: usize) {}
 extern "C" fn create_open(_sb: usize, dir: u64, _n: *const u8, nlen: usize, mode: u32, flags: u32, _cx: *const Cx, out: *mut Entry, ret: *mut KCreateOpen) -> i32 {
     if nlen == 0 { return -17; }
-    unsafe { let mut e = unsafe { std::mem::zeroed::<Entry>() }; e.ino = Ino(dir + 100); e.attr.mode = mode; *out = e; *ret = KCreateOpen { fh: 77, open_flags: flags, has_open: (nlen == 1) as u32 }; }
+    unsafe { let mut e = std::mem::zeroed::<Entry>(); e.ino = Ino(dir + 100); e.attr.mode = mode; *out = e; *ret = KCreateOpen { fh: 77, open_flags: flags, has_open: (nlen == 1) as u32 }; }
     0
 }
 extern "C" fn poll(_sb: usize, ino: u64, fh: u64, ev: u32) -> i64 { if ino == 0 { -5 } else { (ev & 1) as i64 + fh as i64 } }
@@ -34,7 +34,7 @@ extern "C" fn wpages(_sb: usize, _i: u64, p: *const KDirtyPage, n: usize) -> i32
 extern "C" fn gattr(_sb: usize, ino: u64, a: *mut Attr, ttl: *mut u64) -> i32 { unsafe { (*a).size = ino; *ttl = 1234; } 0 }
 extern "C" fn look2(_sb: usize, dir: u64, _n: *const u8, nlen: usize, _cx: *const Cx, out: *mut Entry, neg: *mut KNegTtl) -> i32 {
     match nlen {
-        0 => { unsafe { let mut e = unsafe { std::mem::zeroed::<Entry>() }; e.ino = Ino(dir); *out = e; } 0 }
+        0 => { unsafe { let mut e = std::mem::zeroed::<Entry>(); e.ino = Ino(dir); *out = e; } 0 }
         1 => { unsafe { *neg = KNegTtl { ttl_ns: 42, has_ttl: 1, _pad: 0 }; } 1 }
         2 => { unsafe { *neg = KNegTtl::default(); } 1 }
         _ => -13,

@@ -635,7 +635,7 @@ mod tests {
         let n = w.n;
         let t = String::from_utf8(b[..n].to_vec()).unwrap();
         assert!(t.contains("power: throttled=0x50005 live=0x5 sticky=0x5 undervolt_events=1 last_event_s=7"), "{t}");
-        let mut off = uvolt::Monitor::new(true);
+        let off = uvolt::Monitor::new(true);
         let mut b2 = [0u8; 64];
         let mut w2 = Buf::new(&mut b2);
         off.report(&mut w2);

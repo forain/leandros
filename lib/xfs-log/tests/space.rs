@@ -287,7 +287,6 @@ fn open_pieces(xl: &mut XLog<SimDev>, full: &Full, shape: Shape, kind: Resv, wan
     // the extents of that AG, biggest first
     let mut exts: Vec<Extent> = full.held.iter().filter(|e| e.agno == ag).copied().collect();
     exts.sort_by_key(|e| std::cmp::Reverse(e.len));
-    let mut given = 0u64;
     let mut pieces: Vec<(u32, u32)> = Vec::new(); // (start, len) to free
     match shape {
         Shape::Contig | Shape::OtherAg => {
@@ -296,11 +295,11 @@ fn open_pieces(xl: &mut XLog<SimDev>, full: &Full, shape: Shape, kind: Resv, wan
                 let n = (target as u32).min(e.len);
                 if n > 0 {
                     pieces.push((e.agbno + e.len - n, n));
-                    given = n as u64;
                 }
             }
         }
         Shape::Frag => {
+            let mut given = 0u64;
             'o: for e in &exts {
                 let mut p = 0;
                 while p < e.len {

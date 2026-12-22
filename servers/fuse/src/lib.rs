@@ -24,6 +24,7 @@ pub mod fs;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+#[cfg(feature = "kernel")]
 use core::sync::atomic::{AtomicU32, Ordering};
 #[cfg(feature = "kernel")]
 use ipc::{port, Message};
@@ -35,16 +36,16 @@ pub(crate) const ENOTCONN: i32 = -107;
 /// Credentials a request is sent with.
 pub struct Cr { pub uid: u32, pub gid: u32, pub pid: u32 }
 
+#[cfg_attr(not(feature = "kernel"), allow(dead_code))] // ops.rs
 pub(crate) struct OFile {
     pub nodeid: u64,
     pub fh: u64,
     pub dir: bool,
-    pub writable: bool,
-    pub append: bool,
     pub pos: u64,
     pub path: Vec<u8>,
 }
 
+#[cfg_attr(not(feature = "kernel"), allow(dead_code))] // some fields are only read by the built-in server (ops.rs)
 pub(crate) struct Conn {
     pub open_id: u32,
     pub mounted: bool,
@@ -203,6 +204,7 @@ fn build(op: u32, unique: u64, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Vec<u8> 
 }
 
 /// Queue a request that gets no reply (FORGET, INTERRUPT).
+#[cfg(feature = "kernel")]
 pub(crate) fn post(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) { post_g(ci, None, op, nodeid, c, parts) }
 
 /// `conn_mut` that also insists on the connection generation (`open_id`) a transport was built
@@ -227,6 +229,7 @@ pub(crate) fn post_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, 
 /// Poll class of FUSE (`sched::poll_class::FUSE`): index 0 pollers of FUSE files, index 1 FUSE's own POLL traffic.
 pub const POLL_CLASS: u32 = 31;
 
+#[cfg(feature = "kernel")]
 pub(crate) fn push(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<u64, i32> { push_g(ci, None, op, nodeid, c, parts) }
 
 pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<u64, i32> {
@@ -247,6 +250,7 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, 
 }
 
 /// Park until the daemon answers `unique`. `Ok(body)` or `Err(-errno)`.
+#[cfg(feature = "kernel")]
 pub(crate) fn wait(ci: usize, unique: u64, c: &Cr) -> Result<Vec<u8>, i32> { wait_g(ci, None, unique, c) }
 
 pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, c: &Cr) -> Result<Vec<u8>, i32> { wait_dl(ci, gen, unique, c, 0, false) }
@@ -289,6 +293,7 @@ pub(crate) fn notify_reply_g(ci: usize, gen: Option<u32>, unique: u64, nodeid: u
 }
 
 /// Send a request and park until the daemon answers. `Ok(body)` or `Err(-errno)`.
+#[cfg(feature = "kernel")]
 pub(crate) fn call(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<Vec<u8>, i32> {
     let u = push(ci, op, nodeid, c, parts)?;
     wait(ci, u, c)

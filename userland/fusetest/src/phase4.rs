@@ -86,10 +86,11 @@ unsafe fn num_at(s: &[u8], i: &mut usize) -> u64 {
 unsafe fn notify4(fd: i32, code: i32, head: &[u8], data: &[u8]) {
     static mut M: [u8; 70000] = [0; 70000];
     let n = 16 + head.len() + data.len();
-    p32(&mut M, 0, n as u32); p32(&mut M, 4, code as u32); p64(&mut M, 8, 0);
-    M[16..16 + head.len()].copy_from_slice(head);
-    M[16 + head.len()..n].copy_from_slice(data);
-    write(fd, M.as_ptr(), n);
+    let m = &mut *(&raw mut M);
+    p32(m, 0, n as u32); p32(m, 4, code as u32); p64(m, 8, 0);
+    m[16..16 + head.len()].copy_from_slice(head);
+    m[16 + head.len()..n].copy_from_slice(data);
+    write(fd, m.as_ptr(), n);
 }
 /// "S n off len" store, "R n off len" retrieve, "I n off len" inval, "M" content change.
 unsafe fn ctl(fd: i32, cmd: &[u8]) {
@@ -120,12 +121,12 @@ unsafe fn daemon4(fd: i32, wb: bool) -> ! {
     static mut REQ: [u8; 70000] = [0; 70000];
     static mut OUT: [u8; 70000] = [0; 70000];
     loop {
-        let n = read(fd, REQ.as_mut_ptr(), REQ.len());
+        let n = read(fd, (&raw mut REQ).cast::<u8>(), 70000);
         if n < 40 { exit(0); }
         let rq = &REQ[..n as usize];
         let op = u32at(rq, 4); let uniq = u64at(rq, 8); let node = u64at(rq, 16); let uid = u32at(rq, 24);
         let body = &rq[40..];
-        let out = &mut OUT;
+        let out = &mut *(&raw mut OUT);
         let mut err: i32 = 0; let mut blen = 0usize;
         match op {
             26 => {
@@ -166,10 +167,10 @@ unsafe fn daemon4(fd: i32, wb: bool) -> ! {
             16 => {
                 let (off, sz, wf) = (u64at(body, 8), u32at(body, 16) as usize, u32at(body, 20));
                 let data = &body[40..40 + sz];
-                if FAILW && node == WB { err = -5; p32(&mut out[16..], 0, 0); blen = 0; p32(out, 0, 16); p32(out, 4, err as u32); p64(out, 8, uniq); write(fd, out.as_ptr(), 16); continue; }
+                if FAILW && node == WB { err = -5; p32(&mut out[16..], 0, 0); p32(out, 0, 16); p32(out, 4, err as u32); p64(out, 8, uniq); write(fd, out.as_ptr(), 16); continue; }
                 if node == CTL { ctl(fd, data); } else if node == BIG { if off + sz as u64 > BIGSZ { BIGSZ = off + sz as u64; } } else {
                     D4[WRITES] += 1; D4[WUID] = uid; if wf & 1 != 0 { D4[WCACHE] += 1; }
-                    let (buf, sizep): (&mut [u8], &mut u64) = if node == WB { (&mut WBBUF[..], &mut WBSZ) } else { (&mut APPBUF[..], &mut APPSZ) };
+                    let (buf, sizep): (&mut [u8], &mut u64) = if node == WB { (&mut WBBUF[..], &mut *(&raw mut WBSZ)) } else { (&mut APPBUF[..], &mut *(&raw mut APPSZ)) };
                     if node == APP && off < *sizep && !wb { D4[APPOVL] += 1; }
                     if node == WB && wb && off == 0 { D4[WBPOP] += 1; }
                     if (off as usize) + sz <= buf.len() && (node == WB || node == APP) {
@@ -269,7 +270,7 @@ unsafe fn perf4() {
         static mut MB1: [u8; 65536] = [0; 65536];
         let mut tot = 0isize;
         let t2 = now_ns();
-        for _ in 0..8 { let f = open_in(MP, b"perf", O_RDONLY); if f >= 0 { loop { let n = read(f, MB1.as_mut_ptr(), 65536); if n <= 0 { break; } tot += n; } close(f); } }
+        for _ in 0..8 { let f = open_in(MP, b"perf", O_RDONLY); if f >= 0 { loop { let n = read(f, (&raw mut MB1).cast::<u8>(), 65536); if n <= 0 { break; } tot += n; } close(f); } }
         let t3 = now_ns();
         say(if legacy { b"  perf fuse1(fscore=0):" } else { b"  perf fuse2(fscore):   " });
         say(b" open+read+close ns/op="); num((t1 - t0) / 300);
@@ -281,7 +282,7 @@ unsafe fn perf4() {
 
 pub unsafe fn phase4() {
     // The binary the daemon serves for the exec tests (this very program).
-    let n = slurp(b"/bin/fusetest\0", &mut BINBUF);
+    let n = slurp(b"/bin/fusetest\0", &mut *(&raw mut BINBUF));
     BINLEN = if n > 0 { n as usize } else { 0 };
 
     // ═══ mount A: write-through page cache ═══
@@ -510,7 +511,7 @@ pub unsafe fn phase4() {
       static mut CH: [u8; 1 << 20] = [0; 1 << 20];
       CH[0] = 0x5a; CH[4096] = 0x5a;
       let mut i = 0u32;
-      while ok && i < 384 { let n = write(f, CH.as_ptr(), 1 << 20); ok = n == (1 << 20); if !ok { say(b"  big write n="); num(n as i64); say(b" errno="); num(get_errno() as i64); say(b"\n"); } i += 1; }
+      while ok && i < 384 { let n = write(f, (&raw const CH).cast::<u8>(), 1 << 20); ok = n == (1 << 20); if !ok { say(b"  big write n="); num(n as i64); say(b" errno="); num(get_errno() as i64); say(b"\n"); } i += 1; }
       let r = if f >= 0 { syscall1(nr4::FSYNC, f as usize) } else { -1 };
       if f >= 0 { close(f); }
       verdict(b"fuse4_writeback_big_file_no_enomem", ok && r == 0); }

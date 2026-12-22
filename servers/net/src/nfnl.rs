@@ -392,6 +392,7 @@ fn is_mutating(msg: u16) -> bool {
 
 /// Handle one send(2) worth of netlink data from netns `ns`; returns reply datagrams.
 pub fn handle(ns: u16, pid: u32, admin: bool, data: &[u8]) -> Vec<Vec<u8>> {
+    crate::vif::claim(ns); // the rules of a dead namespace that had this id go first
     let mut msgs: Vec<Hdr> = Vec::new();
     let mut off = 0usize;
     while off + 16 <= data.len() {

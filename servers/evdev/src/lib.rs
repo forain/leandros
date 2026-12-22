@@ -2582,7 +2582,7 @@ fn hp_handle(msg: &Message) -> Message {
             unsafe { arch_interrupt_restore(f); }
             let r = match rec { Some(r) => r, None => return err_reply(-11) }; // EAGAIN
             let n = hp_format(&r, &mut line).min(count);
-            let ok = sched::with_current_address_space_mut(|as_| unsafe {
+            let ok = sched::with_current_address_space_mut(|as_| {
                 as_.write_user_buf(buf_ptr, &line[..n])
             }).unwrap_or(false);
             if !ok { return err_reply(-14); }

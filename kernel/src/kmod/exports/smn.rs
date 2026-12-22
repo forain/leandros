@@ -1,6 +1,5 @@
 //! kapi export: read-only AMD SMN access (lane k10temp). Address allow-list and the index/data lock live in
 //! `drivers::amd_smn`; this only forwards.
-use super::*;
 
 /// Read the 32-bit SMN register `addr` of `node` (0 only) into `*out`. 0, -19 (no AMD root complex), -22.
 #[no_mangle]

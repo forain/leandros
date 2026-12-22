@@ -11,6 +11,7 @@ mod kenv {
 }
 
 #[path = "../../../drivers/src/thermal/pch_hw.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod pch_hw;
 #[path = "../../../drivers/src/thermal/pch.rs"]
 mod pch;

@@ -738,7 +738,7 @@ struct SdhciDevice {
 
 impl SdhciDevice {
     /// Whether `n` blocks at `blk` may be transferred.
-    fn allowed(&self, is_write: bool, blk: u64, n: u64) -> bool {
+    fn allowed(&self, blk: u64, n: u64) -> bool {
         self.limit_blocks == 0 || blk.checked_add(n).map_or(false, |e| e <= self.limit_blocks)
     }
 }
@@ -821,6 +821,7 @@ fn irq_usable() -> bool {
         && sched::current_pid() != 0 && !sched::irqctx::in_irq()
 }
 
+#[cfg(feature = "rpi5")]
 extern "C" fn sdhci_irq(_ctx: usize) -> crate::kenv::irq::IrqReturn {
     use core::sync::atomic::Ordering::{Relaxed, SeqCst};
     let h0 = sched::monotonic_ns();
@@ -862,7 +863,9 @@ fn irq_arm() {
 /// atomic against the interrupt (`wfi` wakes on a pending masked IRQ); IRQ
 /// state is preserved, a masked caller gets a window with preemption off.
 fn park_until_irq(done: impl Fn() -> bool) -> bool {
+    #[cfg(target_arch = "aarch64")]
     use core::sync::atomic::Ordering::SeqCst;
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
     let mut halted = false;
     let cpu = crate::kenv::ipi::cpu_id();
     let bit = if cpu < 64 { 1u64 << cpu } else { 0 };
@@ -2964,7 +2967,7 @@ pub fn device_count() -> usize {
 pub fn read_block(dev_idx: usize, blk: u64, buf: &mut [u8; BLOCK_SIZE]) -> bool {
     maybe_sdtest();
     let dev = match dev_at(dev_idx) { Some(d) => d, None => return false };
-    if !dev.allowed(false, blk, 1) { return false; }
+    if !dev.allowed(blk, 1) { return false; }
     let _host = match host_lock(false) { Some(h) => h, None => return false };
     dev.do_io_span(false, blk, 1, buf.as_mut_ptr())
 }
@@ -3033,7 +3036,7 @@ fn span_io(dev_idx: usize, is_write: bool, blk: u64, buf: *mut u8, len: usize, t
     if write_refused(is_write) { return false; }
     let total = len / BLOCK_SIZE;
     match dev_at(dev_idx) {
-        Some(d) if d.allowed(is_write, blk, total as u64) => {}
+        Some(d) if d.allowed(blk, total as u64) => {}
         _ => return false,
     }
     // busy_range takes the DEVICES lock itself (a short, I/O-free hold).
@@ -3121,7 +3124,7 @@ pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; BLOCK_SIZE]) -> bool {
     if write_refused(true) { return false; }
     if whole_write_blocked(dev_idx, blk, 1) { return false; }
     let dev = match dev_at(dev_idx) { Some(d) => d, None => return false };
-    if !dev.allowed(true, blk, 1) { return false; }
+    if !dev.allowed(blk, 1) { return false; }
     let _host = match host_lock(false) { Some(h) => h, None => return false };
     dev.do_io_span(true, blk, 1, buf.as_ptr() as *mut u8)
 }

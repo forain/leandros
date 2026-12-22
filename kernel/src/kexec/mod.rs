@@ -46,9 +46,6 @@ const INITRD_PHYS: u64 = 0x1000_0000;
 #[cfg(all(target_arch = "aarch64", not(feature = "rpi5")))]
 const INITRD_PHYS: u64 = 0x4800_0000;
 
-#[cfg(target_arch = "x86_64")]
-const MB2_BOOTLOADER_MAGIC: u64 = 0x36d7_6289;
-
 /// Includes the NUL, as `kexec_file_load` passes it (Linux COMMAND_LINE_SIZE).
 const CMDLINE_MAX: usize = boot::COMMAND_LINE_SIZE;
 
@@ -57,7 +54,6 @@ struct Image {
     entry: u64,
     bootinfo: u64,
     head: u64,
-    regs: [u64; 2],
     footprint: Vec<(u64, u64)>,
     /// The final-log buffer handed to the next kernel (`prevlog`).
     prevlog: u64,
@@ -81,9 +77,6 @@ pub struct Loaded {
     pub bootinfo: u64,
     /// Physical address of the first indirection page.
     pub head: u64,
-    /// Registers to set: x86_64 `[EAX, EBX]` = `[0x36d76289, MBI]`;
-    /// aarch64 `[x0, 0]` = `[FDT, 0]`.
-    pub regs: [u64; 2],
     /// Every physical range the copy writes, plus the boot info (cache clean).
     pub footprint: Vec<(u64, u64)>,
     /// Physical address of the final-log buffer (`prevlog`), 0 = none.
@@ -96,7 +89,6 @@ pub fn loaded() -> Option<Loaded> {
         entry: i.entry,
         bootinfo: i.bootinfo,
         head: i.head,
-        regs: i.regs,
         footprint: i.footprint.clone(),
         prevlog: i.prevlog,
     })
@@ -233,6 +225,7 @@ fn do_load(kfd: usize, initrd_fd: Option<usize>, cmdline: &[u8]) -> Result<Image
             }
         }
     }
+    #[cfg_attr(target_arch = "aarch64", allow(unused_mut))]
     let mut forbidden = footprint.clone();
     #[cfg(target_arch = "x86_64")]
     forbidden.push((0, 0x10_0000));
@@ -285,14 +278,10 @@ fn stage_all(a: &mut Alloc, segs: &[elf::Seg], entry: u64, kfd: usize, initrd_fd
     };
     let bootinfo = info::build(bi, map, &inp, a)?;
 
+    #[cfg_attr(target_arch = "x86_64", allow(unused_mut))]
     let mut fp: Vec<(u64, u64)> = footprint.to_vec();
     #[cfg(target_arch = "aarch64")]
     fp.push((bootinfo, bootinfo + (4096u64 << 2)));
-
-    #[cfg(target_arch = "x86_64")]
-    let regs = [MB2_BOOTLOADER_MAGIC, bootinfo];
-    #[cfg(target_arch = "aarch64")]
-    let regs = [bootinfo, 0];
 
     let pages: usize = a.owned.iter().map(|&(_, o)| 1usize << o).sum();
     let blocks = core::mem::take(&mut a.owned);
@@ -309,7 +298,7 @@ fn stage_all(a: &mut Alloc, segs: &[elf::Seg], entry: u64, kfd: usize, initrd_fd
     }
     crate::serial_print_str(&alloc::format!("[KEXEC]   final-log buffer: {}-{}\n",
         hex(prevlog), hex(prevlog + prevlog::SIZE as u64)));
-    Ok(Image { entry, bootinfo, head: list.head, regs, footprint: fp, prevlog, blocks })
+    Ok(Image { entry, bootinfo, head: list.head, footprint: fp, prevlog, blocks })
 }
 
 #[allow(dead_code)]
@@ -337,10 +326,11 @@ pub fn exec_prepare() -> Result<(), isize> {
     r
 }
 
-/// The framebuffer the staged MBI hands over (x86_64), recomputed the way
-/// `info::build` decided it, for the device-reset plan.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn acpi_resvd() -> bool { ACPI_RESVD.load(Ordering::SeqCst) }
 
+/// The framebuffer the staged MBI hands over (x86_64), recomputed the way
+/// `info::build` decided it, for the device-reset plan.
 pub fn handover_fb() -> Option<u64> {
     let bi_ptr = crate::BOOT_INFO_PTR.load(Ordering::SeqCst);
     if bi_ptr == 0 { return None; }

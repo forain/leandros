@@ -5,7 +5,9 @@
 //! resets the machine through the firmware.
 
 /// PSCI 0.2 function IDs (SMC32 convention; these take no arguments).
+#[cfg(not(feature = "raspi4b"))]
 const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
+#[cfg(not(feature = "raspi4b"))]
 const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
 
 /// PSCI SYSTEM_OFF. Returns only if the firmware refused (no PSCI).

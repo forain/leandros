@@ -369,7 +369,7 @@ fn free_slot(b: &[BDev; MAX_BDEV]) -> Option<usize> {
 /// Drop the nodes of disks the backend removed, and their partitions.
 fn retire_removed(b: &mut [BDev; MAX_BDEV], o: &DiskOps) {
     use core::sync::atomic::Ordering;
-    let mut retire = |b: &mut [BDev; MAX_BDEV], i: usize| {
+    let retire = |b: &mut [BDev; MAX_BDEV], i: usize| {
         b[i].in_use = false;
         crate::devtmpfs::mark_dirty();
         if i < 64 { RETIRED.fetch_or(1 << i, Ordering::AcqRel); }

@@ -180,35 +180,33 @@ pub fn init() {
 /// Gates and CPUID.5 validation for MWAIT; fills `USABLE`.
 fn probe_mwait() -> Result<(), &'static str> {
     use core::arch::x86_64::__cpuid;
-    unsafe {
-        let guest = super::apic::under_hypervisor();
-        let force = guest && FORCE.load(Ordering::Relaxed);
-        if guest && !force { return Err("refused: hypervisor guest, staying on hlt"); }
-        let v = __cpuid(0);
-        let l1 = __cpuid(1);
-        if l1.ecx & (1 << 3) == 0 { return Err("no MONITOR/MWAIT"); }
-        if !force {
-            if !(v.ebx == 0x756e_6547 && v.edx == 0x4965_6e69 && v.ecx == 0x6c65_746e) { return Err("not Intel, no model table"); }
-            let fam = (l1.eax >> 8) & 0xF;
-            let model = ((l1.eax >> 4) & 0xF) | (((l1.eax >> 16) & 0xF) << 4);
-            if fam != 6 || !matches!(model, 0x4E | 0x5E | 0x8E | 0x9E) { return Err("model not in the C-state table"); }
-        }
-        if v.eax < 5 { return Err("no CPUID.5"); }
-        let l5 = __cpuid(5);
-        if l5.ecx & 3 != 3 { return Err("CPUID.5 lacks interrupt-break extension"); }
-        if (l5.ebx & 0xFFFF) > 64 { return Err("monitor line larger than 64 bytes"); }
-        let deep_ok = !force && v.eax >= 6 && __cpuid(6).eax & (1 << 2) != 0 && timer::tsc_invariant();
-        let mut u = 0u32;
-        for (i, s) in TABLE.iter().enumerate() {
-            let sub = (s.hint >> 4) as u32;
-            let n = (l5.edx >> ((sub + 1) * 4)) & 0xF;
-            if ((s.hint & 0xF) as u32) >= n { continue; }
-            if s.deep && !deep_ok { continue; }
-            u |= 1 << (i + 1);
-        }
-        if u & 2 == 0 { return Err("C1 not enumerated"); }
-        USABLE.store(u, Ordering::Release);
+    let guest = super::apic::under_hypervisor();
+    let force = guest && FORCE.load(Ordering::Relaxed);
+    if guest && !force { return Err("refused: hypervisor guest, staying on hlt"); }
+    let v = __cpuid(0);
+    let l1 = __cpuid(1);
+    if l1.ecx & (1 << 3) == 0 { return Err("no MONITOR/MWAIT"); }
+    if !force {
+        if !(v.ebx == 0x756e_6547 && v.edx == 0x4965_6e69 && v.ecx == 0x6c65_746e) { return Err("not Intel, no model table"); }
+        let fam = (l1.eax >> 8) & 0xF;
+        let model = ((l1.eax >> 4) & 0xF) | (((l1.eax >> 16) & 0xF) << 4);
+        if fam != 6 || !matches!(model, 0x4E | 0x5E | 0x8E | 0x9E) { return Err("model not in the C-state table"); }
     }
+    if v.eax < 5 { return Err("no CPUID.5"); }
+    let l5 = __cpuid(5);
+    if l5.ecx & 3 != 3 { return Err("CPUID.5 lacks interrupt-break extension"); }
+    if (l5.ebx & 0xFFFF) > 64 { return Err("monitor line larger than 64 bytes"); }
+    let deep_ok = !force && v.eax >= 6 && __cpuid(6).eax & (1 << 2) != 0 && timer::tsc_invariant();
+    let mut u = 0u32;
+    for (i, s) in TABLE.iter().enumerate() {
+        let sub = (s.hint >> 4) as u32;
+        let n = (l5.edx >> ((sub + 1) * 4)) & 0xF;
+        if ((s.hint & 0xF) as u32) >= n { continue; }
+        if s.deep && !deep_ok { continue; }
+        u |= 1 << (i + 1);
+    }
+    if u & 2 == 0 { return Err("C1 not enumerated"); }
+    USABLE.store(u, Ordering::Release);
     Ok(())
 }
 

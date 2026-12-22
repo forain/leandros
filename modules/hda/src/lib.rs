@@ -9,8 +9,6 @@ use spin::Mutex;
 
 mod kenv {
     pub use kmod_kapi::{mm, pci, sched, serial_raw};
-    #[derive(Debug, Clone, Copy)]
-    pub enum DriverError { NotFound, Io, Unsupported }
 }
 
 #[path = "../../../drivers/src/hda.rs"]

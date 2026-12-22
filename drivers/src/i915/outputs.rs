@@ -72,12 +72,12 @@ struct Port {
 
 /// What the extra-pipe sequencer needs to know about a DDI (lane lapmulti-hdmi).
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PortInfo { pub ddi: u8, pub aux: u8, pub dp: bool, pub hdmi: bool, pub level: Option<u32>, pub max_tmds_khz: u32, pub lane_rev: bool, pub iboost: Option<u32> }
+pub(super) struct PortInfo { pub aux: u8, pub level: Option<u32>, pub max_tmds_khz: u32, pub lane_rev: bool, pub iboost: Option<u32> }
 
 /// The VBT-described port of DDI `ddi` (1 = B, 2 = C).
 pub(super) fn port_info(ddi: u8) -> Option<PortInfo> {
     PORTS.lock().iter().find(|p| p.ddi == ddi)
-        .map(|p| PortInfo { ddi: p.ddi, aux: p.aux, dp: p.dp, hdmi: p.hdmi, level: p.level.map(|l| l as u32), max_tmds_khz: p.max_tmds, lane_rev: p.lane_rev, iboost: p.iboost })
+        .map(|p| PortInfo { aux: p.aux, level: p.level.map(|l| l as u32), max_tmds_khz: p.max_tmds, lane_rev: p.lane_rev, iboost: p.iboost })
 }
 
 /// The first connected HDMI-capable connector's (index, info) on DDI `ddi`.
@@ -245,9 +245,6 @@ fn force_hpd(ddi: u32, ev: u32) {
         match ev { 5 => "off", 6 => "on", 7 => "release", _ => "inject" }, HPD_FORCE.load(Ordering::Relaxed));
     HPD_WAKE.up();
 }
-
-/// Whether a simulated sink is plugged on DDI `ddi`.
-pub(super) fn sim_plugged(ddi: u32) -> bool { SIM_PLUG.load(Ordering::Relaxed) & (1 << ddi) != 0 }
 
 /// (DDI, is_dp) of extra connector `idx`.
 pub(super) fn conn_ddi(idx: usize) -> Option<(u8, bool)> {

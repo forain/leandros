@@ -356,7 +356,7 @@ fn init_timer() {
     if freq < MIN_FREQ || freq > MAX_FREQ {
         // Don't panic, just log if possible
     }
-    unsafe { timer::init(); }
+    timer::init();
 }
 
 /// Scheduler hook: detect and repair a local virtual timer that stopped

@@ -50,7 +50,6 @@ const DRM_IOCTL_MODE_GETPROPERTY: u32 = 0xC04064AA;       // _IOWR('d',0xAA, drm
 // crtc/connector/encoder are all id 1; the plane + its "type" property take
 // distinct ids. crtc index 0 => possible_crtcs bit 0.
 const DRM_PLANE_ID: u32 = 30;
-const DRM_PLANE_TYPE_PROP_ID: u32 = 40;
 const DRM_PLANE_TYPE_PRIMARY: u32 = 1; // drm PlaneType: Overlay=0, Primary=1, Cursor=2
 const DRM_IOCTL_PRIME_HANDLE_TO_FD: u32 = 0xC00C642D;
 const DRM_IOCTL_PRIME_FD_TO_HANDLE: u32 = 0xC00C642E;
@@ -280,7 +279,7 @@ const DRM_CONNECTOR_ID: u32 = 1;
 
 // Property ids. Ranges are deliberately disjoint per object class:
 //   40..=51 plane, 60..=61 crtc, 70 connector.
-const PROP_TYPE: u32 = 40; // == DRM_PLANE_TYPE_PROP_ID
+const PROP_TYPE: u32 = 40; // the plane "type" property
 const PROP_PLANE_CRTC_ID: u32 = 41;
 const PROP_FB_ID: u32 = 42;
 const PROP_SRC_X: u32 = 43;
@@ -607,7 +606,7 @@ const VIRTGPU_PARAM_RESOURCE_BLOB: u64 = 3;
 const VIRTGPU_PARAM_HOST_VISIBLE: u64 = 4;
 const VIRTGPU_PARAM_CROSS_DEVICE: u64 = 5;
 const VIRTGPU_PARAM_CONTEXT_INIT: u64 = 6;
-const VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs: u64 = 7;
+const VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS: u64 = 7;
 const VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME: u64 = 8;
 
 /// LeandrOS-PRIVATE debug param — NOT upstream ABI, and deliberately not in the
@@ -1413,13 +1412,6 @@ struct drm_virtgpu_get_caps {
 struct drm_virtgpu_getparam {
     param: u64,
     value: u64,
-}
-
-#[repr(C)]
-struct drm_virtgpu_map {
-    offset: u64,
-    handle: u32,
-    pad: u32,
 }
 
 #[repr(C)]
@@ -8708,9 +8700,7 @@ impl DrmDeviceInterface {
         let ptr_planes = uread::<u64>(arg)?;
         let cap = unsafe { ptr::read_unaligned((arg + 8) as *const u32) };
         if ptr_planes != 0 && cap as usize >= planes.len() {
-            unsafe {
-                ucp_out(ptr_planes as u64, planes.as_ptr() as *const u8, planes.len() * 4);
-            }
+            ucp_out(ptr_planes as u64, planes.as_ptr() as *const u8, planes.len() * 4);
         }
         unsafe { ptr::write_unaligned((arg + 8) as *mut u32, planes.len() as u32); }
         Ok(0)
@@ -8756,7 +8746,7 @@ impl DrmDeviceInterface {
         let cap = unsafe { ptr::read_unaligned((arg + 20) as *const u32) };
         let fmt_ptr = unsafe { ptr::read_unaligned((arg + 24) as *const u64) };
         if fmt_ptr != 0 && cap as usize >= formats.len() {
-            unsafe { ucp_out(fmt_ptr as u64, formats.as_ptr() as *const u8, formats.len() * 4); }
+            ucp_out(fmt_ptr as u64, formats.as_ptr() as *const u8, formats.len() * 4);
         }
         unsafe { ptr::write_unaligned((arg + 20) as *mut u32, formats.len() as u32); }
         Ok(0)
@@ -8823,9 +8813,7 @@ impl DrmDeviceInterface {
         // must always be the real one — and identical on both passes, because
         // drm-ffi does Vec::set_len from the *second* call's count.
         if values_ptr != 0 && in_count >= count && count > 0 {
-            unsafe {
-                ucp_out(values_ptr as u64, values.as_ptr() as *const u8, count as usize * 8);
-            }
+            ucp_out(values_ptr as u64, values.as_ptr() as *const u8, count as usize * 8);
         }
         unsafe {
             ptr::write_unaligned((arg + 56) as *mut u32, count);
@@ -8934,10 +8922,8 @@ impl DrmDeviceInterface {
 
         let mut objs = vec![0u32; count_objs];
         let mut counts = vec![0u32; count_objs];
-        unsafe {
-            ucp_in(objs.as_mut_ptr() as *mut u8, objs_ptr as u64, count_objs * 4);
-            ucp_in(counts.as_mut_ptr() as *mut u8, counts_ptr as u64, count_objs * 4);
-        }
+        ucp_in(objs.as_mut_ptr() as *mut u8, objs_ptr as u64, count_objs * 4);
+        ucp_in(counts.as_mut_ptr() as *mut u8, counts_ptr as u64, count_objs * 4);
 
         let mut total = 0usize;
         for &c in &counts {
@@ -8950,10 +8936,8 @@ impl DrmDeviceInterface {
         let mut pids = vec![0u32; total];
         let mut pvals = vec![0u64; total];
         if total > 0 {
-            unsafe {
-                ucp_in(pids.as_mut_ptr() as *mut u8, props_ptr as u64, total * 4);
-                ucp_in(pvals.as_mut_ptr() as *mut u8, vals_ptr as u64, total * 8);
-            }
+            ucp_in(pids.as_mut_ptr() as *mut u8, props_ptr as u64, total * 4);
+            ucp_in(pvals.as_mut_ptr() as *mut u8, vals_ptr as u64, total * 8);
         }
 
         // ── Fold the flattened (obj, prop, value) triples into a request ──
@@ -10628,9 +10612,7 @@ impl DrmDeviceInterface {
             }
             let n = exec.num_bo_handles as usize;
             let mut v = vec![0u32; n];
-            unsafe {
-                ucp_in(v.as_mut_ptr() as *mut u8, exec.bo_handles as u64, n * 4);
-            }
+            ucp_in(v.as_mut_ptr() as *mut u8, exec.bo_handles as u64, n * 4);
             v
         } else {
             Vec::new()
@@ -10775,9 +10757,7 @@ impl DrmDeviceInterface {
         // a user page can demand-fault, and faulting under the device spinlock is
         // the 82d0cc3 all-vCPU freeze class.
         let mut cmds = vec![0u8; size];
-        unsafe {
-            ucp_in(cmds.as_mut_ptr(), exec.command as u64, size);
-        }
+        ucp_in(cmds.as_mut_ptr(), exec.command as u64, size);
 
         let fence = {
             let mut guard = crate::vgpu::lock_held();
@@ -10860,9 +10840,7 @@ impl DrmDeviceInterface {
         };
         // … and copy it out only after the lock is released.
         let n = blob.len().min(want);
-        unsafe {
-            ucp_out(caps.addr as u64, blob.as_ptr(), n);
-        }
+        ucp_out(caps.addr as u64, blob.as_ptr(), n);
         Ok(0)
     }
 
@@ -11024,7 +11002,7 @@ impl DrmDeviceInterface {
                 VIRTGPU_PARAM_CONTEXT_INIT => {
                     gpu.has_feature(vg::VIRTIO_GPU_F_CONTEXT_INIT) as u64
                 }
-                VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs => {
+                VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS => {
                     let n = gpu.num_capsets().min(16);
                     let mut mask = 0u64;
                     for i in 0..n {
@@ -11185,7 +11163,7 @@ impl DrmDeviceInterface {
                 return Err(DriverError::InvalidParameter);
             }
             let mut cmds = vec![0u8; req.cmd_size as usize];
-            unsafe { ucp_in(cmds.as_mut_ptr(), req.cmd, cmds.len()); }
+            ucp_in(cmds.as_mut_ptr(), req.cmd, cmds.len());
             let sub = {
                 let mut guard = crate::vgpu::lock_held();
                 match guard.dev() { Some(mut gpu) => gpu.submit_3d(ctx, &cmds, None), None => Err(crate::vgpu::Submit3dErr::Other) }

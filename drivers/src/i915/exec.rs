@@ -596,7 +596,6 @@ pub(super) fn init(d: &Device, sseu: &hw::Sseu, retire: fn(&[Retired])) -> bool 
                 for (i, &v) in wa_bb.iter().enumerate() { b.wr(i, v); }
                 c.indirect_ctx = bb_ggtt as u32 | (wa_bb.len() as u32 * 4 / 64);
                 ilog!("rcs0: indirect context workaround batch, {} dwords at GGTT 0x{:x} (i915.ctxfix=0 disables)", wa_bb.len(), bb_ggtt);
-                core::mem::forget(b);
             }
             None => log("exec: no memory for the indirect context workaround batch; continuing without"),
         }

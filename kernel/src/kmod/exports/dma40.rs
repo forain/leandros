@@ -1,5 +1,4 @@
 //! kapi exports: BCM2712 dma40 channel handles and the HDMI sink facts (kmodpi H1).
-use super::*;
 use drivers::bcm2712_dma40::handles as h;
 
 #[no_mangle]

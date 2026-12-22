@@ -41,6 +41,7 @@ static int fails;
 
 static uint64_t MMIO_ADDR = QEMU_MMIO_ADDR, RAM_ADDR = QEMU_RAM_ADDR;
 static uint32_t MMIO_MASK = QEMU_MMIO_MASK, MMIO_WANT = QEMU_MMIO_WANT;
+#if defined(__aarch64__)
 static uint64_t LOWEST_RAM = LOW_RAM_ADDR;
 static int is_pi;
 
@@ -56,6 +57,7 @@ static int dt_is_pi(void)
     b[n] = 0;
     return strstr(b, "bcm2712") != NULL;
 }
+#endif
 
 static int ram_refused(int fd, char *b, uint64_t a, const char *what)
 {

@@ -456,10 +456,6 @@ impl Drop for ChildStartup {
     }
 }
 
-fn set_comm(name: &[u8]) {
-    unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr() as libc::c_ulong, 0, 0, 0) };
-}
-
 static LOG: OnceLock<Mutex<Box<dyn Write + Send>>> = OnceLock::new();
 
 /// Set in the unprivileged network child: `log` then writes to the monitor's

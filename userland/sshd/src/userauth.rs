@@ -18,6 +18,7 @@ const MSG_USERAUTH_REQUEST: u8 = 50;
 /// connection per `sshd -R` process.
 static SESSION_ID: OnceLock<Vec<u8>> = OnceLock::new();
 
+#[allow(dead_code)] // read by the unit tests (unit/)
 pub fn recorded_session_id() -> Option<&'static [u8]> {
     SESSION_ID.get().map(|v| v.as_slice())
 }

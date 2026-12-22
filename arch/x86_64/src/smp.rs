@@ -33,7 +33,6 @@
 //!   +0x18 (u64): kernel stack top for the AP being started
 
 use super::{apic, cpus};
-use mm::buddy;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 // ── Online CPU accounting ─────────────────────────────────────────────────────
@@ -125,9 +124,9 @@ fn smt_shift() -> usize {
     if cached != usize::MAX { return cached; }
 
     let mut shift = 0usize;
-    let max_leaf = unsafe { core::arch::x86_64::__cpuid(0) }.eax;
+    let max_leaf = core::arch::x86_64::__cpuid(0).eax;
     if max_leaf >= 0xB {
-        let topo = unsafe { core::arch::x86_64::__cpuid_count(0xB, 0) };
+        let topo = core::arch::x86_64::__cpuid_count(0xB, 0);
         // ECX[15:8] = level type; 1 = SMT.  EBX = logical CPUs at level
         // (0 ⇒ leaf unsupported on this part).
         if (topo.ecx >> 8) & 0xFF == 1 && topo.ebx != 0 {

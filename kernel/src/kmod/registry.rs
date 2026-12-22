@@ -74,8 +74,6 @@ pub fn ungated_left(id: KmodId) -> usize {
     REGS.lock().iter().filter(|r| r.0 == id && r.1 != RegKind::KTHREAD && r.1 != RegKind::TICK).count()
 }
 
-pub fn name_exists(name: &[u8; 32]) -> bool { ENTRIES.lock().iter().any(|m| name_eq(&m.name, name)) }
-
 pub fn set_state(id: KmodId, s: State) {
     vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::MODULE);
     if let Some(m) = ENTRIES.lock().iter_mut().find(|m| m.id == id) { m.state = s; }
@@ -106,8 +104,10 @@ pub fn name_of(id: KmodId) -> [u8; 32] {
 /// (a plain `ENTRIES` lock) is not allowed. `bind` runs in process context (name check, once); `is` is one
 /// atomic load. `registry::remove` calls `unbind` before the entry goes away; KmodIds are never reused (gate D1),
 /// so a cleared cache cannot match a later, different module.
+#[cfg(any(feature = "mod-kvm", feature = "mod-virtio-gpu"))]
 pub struct OwnerCache { id: AtomicU16, name: &'static str }
 
+#[cfg(any(feature = "mod-kvm", feature = "mod-virtio-gpu"))]
 impl OwnerCache {
     pub const fn new(name: &'static str) -> Self { Self { id: AtomicU16::new(0), name } }
     /// Process context only. True when `owner` (normalised through the running generation) is the module `name`.

@@ -79,7 +79,6 @@ pub struct Ent {
     pub first: u32,
     pub size: u32,
     pub lba: u64,
-    pub idx: usize,
 }
 pub struct Dir {
     pub ents: Vec<Ent>,
@@ -240,7 +239,6 @@ impl<D: Disk> Fat<D> {
                         first: ((le16(x, 20) << 16) | le16(x, 26)) as u32,
                         size: le32(x, 28) as u32,
                         lba,
-                        idx: i,
                     });
                 }
             }
@@ -639,7 +637,6 @@ pub trait Sys {
     fn reboot_try(&self) -> R<()>;
     fn reboot_plain(&self) -> R<()>;
     fn good_initrd(&self) -> R<Vec<u8>>;
-    fn now(&self) -> String;
 }
 
 // ---------------------------------------------------------------- setup

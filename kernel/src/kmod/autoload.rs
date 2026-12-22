@@ -150,7 +150,7 @@ pub fn boot() {
     crate::klog::on_disk_registered();
 }
 
-pub use kmod_abi::alias::{match_char, match_fs, match_of, match_pci, match_sdio, parse_aliases, Alias};
+pub use kmod_abi::alias::{match_char, match_fs, match_of, match_pci, parse_aliases, Alias};
 
 /// The initrd's parsed `modules.alias`, read once on first use.
 static ALIASES: spin::Mutex<Option<Vec<Alias>>> = spin::Mutex::new(None);
@@ -216,13 +216,6 @@ pub fn of_hook(compat: &str) {
     if super::disabled() || opt("kmod") == Some("0") { return; }
     let Some(Some(name)) = with_aliases(|al| match_of(al, compat).map(String::from)) else { return };
     load_logged(&alloc::format!("of {}", compat), &name);
-}
-
-/// SDIO hook: function-1 manfid of a card no built-in driver claimed.
-pub fn sdio_hook(vid: u16, did: u16) {
-    if super::disabled() || opt("kmod") == Some("0") { return; }
-    let Some(Some(name)) = with_aliases(|al| match_sdio(al, vid, did).map(String::from)) else { return };
-    load_logged(&alloc::format!("sdio {:04x}:{:04x}", vid, did), &name);
 }
 
 /// `usb.alias_selftest=1`: run the enumerate-time hook against a synthetic video-streaming

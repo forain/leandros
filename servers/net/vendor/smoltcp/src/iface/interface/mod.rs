@@ -41,10 +41,9 @@ use super::neighbor::{Answer as NeighborAnswer, Cache as NeighborCache};
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
 use super::neighbor::{neighbor_stat, NS_PENDING, NS_PROBE, NS_STALE};
 use super::socket_set::{Kind, SocketSet};
-use crate::config::{
-    IFACE_MAX_ADDR_COUNT, IFACE_MAX_MULTICAST_GROUP_COUNT,
-    IFACE_MAX_SIXLOWPAN_ADDRESS_CONTEXT_COUNT,
-};
+#[cfg(feature = "proto-sixlowpan")]
+use crate::config::IFACE_MAX_SIXLOWPAN_ADDRESS_CONTEXT_COUNT;
+use crate::config::{IFACE_MAX_ADDR_COUNT, IFACE_MAX_MULTICAST_GROUP_COUNT};
 use crate::iface::Routes;
 use crate::phy::PacketMeta;
 use crate::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -811,6 +810,7 @@ impl Interface {
 
         enum EgressError {
             Exhausted,
+            #[allow(dead_code)] // only logged, and the log macros are off
             Dispatch(DispatchError),
         }
 

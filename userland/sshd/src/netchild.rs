@@ -201,7 +201,8 @@ pub fn run(cfg: Config, public: PublicKey, tcp: RawFd, sign: RawFd, ctl: RawFd, 
     rt.block_on(async move {
         let std_stream = unsafe { std::net::TcpStream::from_raw_fd(tcp) };
         let Ok(stream) = TcpStream::from_std(std_stream) else { die(1) };
-        let Ok(afd) = AsyncFd::new(Raw(ctl)) else { die(1) };
+        // SAFETY: the control socket stays open for the life of this process.
+        let Ok(afd) = (unsafe { AsyncFd::register(Raw(ctl)) }) else { die(1) };
         let ctl = Arc::new(Ctl {
             fd: ctl,
             afd,
@@ -217,7 +218,6 @@ pub fn run(cfg: Config, public: PublicKey, tcp: RawFd, sign: RawFd, ctl: RawFd, 
         let authed = Arc::new(AtomicBool::new(false));
         let net = Net {
             ctl,
-            cfg: Arc::new(cfg),
             peer,
             authed,
             no_pty: false,
@@ -252,7 +252,6 @@ struct NChan {
 
 struct Net {
     ctl: Arc<Ctl>,
-    cfg: Arc<Config>,
     peer: SocketAddr,
     authed: Arc<AtomicBool>,
     no_pty: bool,
@@ -312,7 +311,8 @@ async fn finish_info(handle: &russh::server::Handle, id: ChannelId, e: ExitInfo)
 
 fn reg(fd: i32) -> Result<Arc<AsyncFd<DupFd>>, String> {
     let o = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
-    AsyncFd::new(DupFd(o)).map(Arc::new).map_err(|e| format!("epoll: {e}"))
+    // SAFETY: `DupFd` owns the descriptor and never replaces it.
+    unsafe { AsyncFd::register(DupFd(o)) }.map(Arc::new).map_err(|e| format!("epoll: {e}"))
 }
 
 impl Net {

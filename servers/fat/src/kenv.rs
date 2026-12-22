@@ -11,9 +11,6 @@ mod imp {
     /// (logical sector size, length in bytes) of block device `dev`.
     #[inline]
     pub fn blk_geometry(dev: usize) -> Option<(u32, u64)> { drivers::blkdev::raw_geometry(dev) }
-    /// Free physical memory in bytes.
-    #[inline]
-    pub fn free_bytes() -> usize { mm::buddy::free_pages().saturating_mul(4096) }
     /// Console log line (no newline added).
     pub fn log(s: &str) { for b in s.bytes() { unsafe { arch_serial_putc(b); } } }
     /// Decimal number on the console log.
@@ -44,10 +41,6 @@ mod imp {
         if unsafe { kmod_fs::abi::sys_fs::kapi_blk_info(dev as u64, &mut i) } != 0 { return None; }
         Some((i.sector_size, i.bytes))
     }
-    /// Free physical memory in bytes.
-    #[inline]
-    pub fn free_bytes() -> usize { unsafe { kmod_fs::abi::sys_fs::kapi_free_bytes() as usize } }
-
     static LINE: spin::Mutex<alloc::string::String> = spin::Mutex::new(alloc::string::String::new());
     /// Console log text; the module log is line based, so the text is held until a newline.
     pub fn log(s: &str) {

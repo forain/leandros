@@ -10,10 +10,13 @@ mod kenv {
 }
 
 #[path = "../../../drivers/src/blockdev.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod blockdev;
 #[path = "../../../drivers/src/blkmod.rs"]
+#[allow(dead_code, unused_imports)] // shared source: the kernel build checks it
 mod blkdev;
 #[path = "../../../drivers/src/virtio_blk.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod virtio_blk;
 
 kmod_rt::module! {
