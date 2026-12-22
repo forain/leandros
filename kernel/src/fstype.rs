@@ -167,6 +167,12 @@ pub fn init() {
     let _ = register(def("fuseblk", HIDDEN, None, None, None));
     #[cfg(feature = "drv-xfs-fs")]
     let _ = register(def("xfs", 0, Some(sc::mount_xfs), Some(umount_serve), None));
+    // FAT12/16/32 and exFAT, read-only (lane fatread): both types are served by `fat-server` through the module-style mount.
+    #[cfg(feature = "drv-fat-fs")]
+    {
+        let _ = register(def("vfat", 0, Some(sc::mount_vfat), Some(umount_serve), None));
+        let _ = register(def("exfat", 0, Some(sc::mount_exfat), Some(umount_serve), None));
+    }
     let _ = register(def("f2fs", 0, Some(sc::mount_f2fs), Some(sc::umount_f2fs), Some(sc::remount_f2fs)));
     for n in ["proc", "sysfs", "devtmpfs", "devpts", "mqueue", "cgroup2"] {
         // Alias-mounted trees: do_mount's alias path serves them; listed here for /proc/filesystems and fsopen.
