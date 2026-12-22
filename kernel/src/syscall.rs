@@ -650,9 +650,11 @@ fn prefault_user_ro(ptr: usize, len: usize) {
 /// delivers at most PIPE_READ_MAX and a pipe write accepts at most the ring,
 /// so prefaulting a 1 MiB buffer per call is pure overhead (256 pages x VMA scans).
 fn pipe_prefault_len(pid: u32, fd: usize, count: usize, write: bool) -> usize {
-    if vfs::is_handle(fd) { return count; }
+    // One lookup less for every small read and write: nothing to cut there.
+    let most = if write { vfs::PIPE_RING_SIZE } else { vfs::PIPE_READ_MAX };
+    if count <= most || vfs::is_handle(fd) { return count; }
     match vfs::pipe_end_of(pid, fd) {
-        Some(_) => count.min(if write { vfs::PIPE_RING_SIZE } else { vfs::PIPE_READ_MAX }),
+        Some(_) => most,
         None => count,
     }
 }
@@ -8463,7 +8465,7 @@ fn read_input_byte() -> Option<u8> {
 /// sys_write(fd, buf, count) — write bytes to a file descriptor.
 ///
 /// fd 1/2 write directly to serial.  All other fds route through VFS.
-/// O_APPEND serialisation (see `vfs::fd_append_lock_key`). Every write to an
+/// O_APPEND serialisation (see `vfs::PosGuard::append_key`). Every write to an
 /// O_APPEND regular file takes one of these sleeping locks, and `sys_writev`
 /// holds it across the whole vector, so no other append can land between two
 /// of its iovecs. Hashed: unrelated files may share a lock, which only costs
@@ -8471,9 +8473,8 @@ fn read_input_byte() -> Option<u8> {
 static APPEND_LOCKS: [sched::ksync::KMutex<()>; 16] =
     [const { sched::ksync::KMutex::new(()) }; 16];
 
-fn append_lock_for(pid: u32, fd: usize) -> Option<&'static sched::ksync::KMutex<()>> {
-    if fd >= net_server::SOCK_FD_BASE { return None; }
-    vfs::fd_append_lock_key(pid, fd).map(|k| {
+fn append_lock_for(g: &vfs::PosGuard) -> Option<&'static sched::ksync::KMutex<()>> {
+    g.append_key().map(|k| {
         let h = k.wrapping_mul(0x9E37_79B9) >> 28;
         &APPEND_LOCKS[h as usize & 15]
     })
@@ -8740,9 +8741,10 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: bool) -> isize
 
         _ => {
             trace_fd_route(fd, "vfs");
-            let (_pos, nonblock) = if held { (vfs::PosGuard::none(), vfs::fd_nonblock(pid, fd)) }
-                else { match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e } };
-            let _append = if held { None } else { append_lock_for(pid, fd).map(|m| m.lock()) };
+            // Used where the lookup wrote it: moving it out would copy it. Under `held` it has no append key.
+            let pos = if held { Ok((vfs::PosGuard::none(), vfs::fd_nonblock(pid, fd))) } else { vfs::fd_pos_lock(pid, fd, false) };
+            let (g, nonblock) = match &pos { Ok((g, nb)) => (g, *nb), Err(e) => return *e };
+            let _append = append_lock_for(g).map(|m| m.lock());
             let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, count as u64]);
             // A full pipe answers EAGAIN. Blocking fds must wait for the reader
             // to drain rather than surface it (mirroring the EAGAIN loop in
@@ -9012,7 +9014,8 @@ fn sys_read_impl(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> is
             // end closes — but only for blocking fds. O_NONBLOCK readers (e.g.
             // an evdev poll loop) must see EAGAIN, or a single read() call
             // never returns while the device stays empty.
-            let (_pos, nonblock) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
+            let pos = vfs::fd_pos_lock(pid, fd, false); // used in place, not moved out
+            let nonblock = match &pos { Ok((_, nb)) => *nb, Err(e) => return *e };
             block_until_ready(nonblock,
                 || vfs_reply_val(&vfs::handle(&msg, pid)),
                 || vfs_block_hint(pid, fd, false))
@@ -9124,8 +9127,8 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
     // one contiguous append (it used to be one independent append per
     // iovec, and a concurrent appender could land between them). The same
     // holds for the position of a shared description.
-    let (_pos, _) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
-    let _append = append_lock_for(pid, fd).map(|m| m.lock());
+    let (pos, _) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
+    let _append = append_lock_for(&pos).map(|m| m.lock());
     let mut total: isize = sock_skip as isize;
     let mut taken = 0usize; // vector bytes consumed, for the MAX_RW_COUNT clamp
     for i in 0..iovcnt {
