@@ -545,7 +545,9 @@ fn quiesce_phase2(cfg: &RebootCfg, bm: &[drivers::pci::PciFunction]) -> usize {
 fn machine_prepare() {
     phase(PH_MACHINE);
     sched::mark_system_down();
-    crate::console_drain_outbox();
+    // One call writes a part of a full outbox. What is left after these goes out
+    // without the console lock, next to whatever another CPU prints.
+    for _ in 0..8 { crate::console_drain_outbox(); }
     crate::console_staging_disable_and_drain();
     crate::klog::flush_final();
     let t = drivers::blkdev::flush_all_disks_tally();

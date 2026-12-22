@@ -773,8 +773,18 @@ pub fn console_staging_disable_and_drain() {
     if !STAGING_ON.swap(false, core::sync::atomic::Ordering::AcqRel) { return; }
     let mut out = [0u16; POP_CAP];
     // The outbox lock may be held by this very CPU (a panic inside
-    // `stage_bytes`) — skip the queued lines rather than deadlock the panic.
-    while !OUTBOX.is_locked() {
+    // `stage_bytes`) or by a stopped one — skip the queued lines rather than
+    // deadlock the panic. A running CPU holds it for one line's copy only, so
+    // wait a moment for it.
+    let free = || {
+        let t0 = sched::monotonic_ns();
+        while OUTBOX.is_locked() {
+            if sched::monotonic_ns().saturating_sub(t0) > 10_000_000 { return false; }
+            core::hint::spin_loop();
+        }
+        true
+    };
+    while free() {
         let n = outbox_pop_line(&mut out);
         if n == 0 { break; }
         write_tagged(&out[..n]);
@@ -1031,13 +1041,13 @@ fn outbox_len() -> usize {
 // may print one line with several writes ("0", then "\n"; "login" of a shell
 // built-in, then the rest). A kernel line between them cut the user's line in
 // two, and a harness that looked for the whole line missed it. So queued kernel
-// lines wait while the last user write ended in mid-line, for at most
-// `USER_LINE_NS` after that write and `KLINE_WAIT_NS` in total: a prompt stays
-// open for ever. The next user write that ends its line, the next kernel line,
-// or the once-a-second kick of the iostat task then writes them out. The panic
-// path, `console_print_urgent` and the last step of a reboot
-// (`console_staging_disable_and_drain`) do not wait, and the klog ring always
-// has the line at once.
+// lines wait while the last user write ended in mid-line. A prompt stays open
+// for ever, so the wait is over `USER_LINE_NS` after that write or
+// `KLINE_WAIT_NS` after it began. Nothing runs at that moment: the next user
+// write, the next kernel line, or the once-a-second kick of the iostat task
+// writes them out, so a line can be up to about 2 s late. The panic path,
+// `console_print_urgent` and a system that is going down do not wait, and the
+// klog ring always has the line at once.
 const USER_LINE_NS: u64 = 500_000_000;
 const KLINE_WAIT_NS: u64 = 1_000_000_000;
 /// When a user write last left the UART in mid-line; 0 = it is at a line start.
@@ -1077,6 +1087,7 @@ fn user_line_open(now: u64) -> bool {
 
 /// Whether the queued kernel lines have to wait (console lock held).
 fn kernel_lines_wait() -> bool {
+    if power::shutting_down() || drivers::framebuffer::nowait() { return false; }
     let now = sched::monotonic_ns();
     if user_line_open(now) && outbox_len() < OUTBOX_CAP / 2 {
         let since = KLINE_SINCE_NS.load(Ordering::Relaxed);

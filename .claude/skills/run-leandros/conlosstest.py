@@ -25,6 +25,7 @@ import driver  # noqa: E402
 
 N = int(os.environ.get("CONLOSS_LINES", "20000"))
 SLEEP_MS = int(os.environ.get("CONLOSS_SLEEP_MS", "0"))
+NOISE = False  # conlossnoisetest: kernel lines are printed during every run
 ROW = re.compile(rb"CONLOSS (\d{6}) x{40}\r?\n")
 def gaps(buf: bytes, n: int):
     seen = {int(m.group(1)) for m in ROW.finditer(buf)}
@@ -91,8 +92,9 @@ def atomic_check(arch, ser):
 SPLIT = re.compile(rb"CONSPLT (\d{6}) s{16}\r?")
 
 
-def split_check(arch, ser, lines=5000):
-    """Lines printed with several write(2) calls stay whole: a kernel line waits for the end of a user line."""
+def split_check(arch, ser, lines=20000):
+    """Lines printed with several write(2) calls stay whole: a kernel line waits for the end of a user line.
+    Only conlossnoisetest runs it (it has a source of kernel lines): with no kernel line it proves nothing and fails."""
     start = len(ser.buf)
     r = driver.serial_run(f"/bin/conloss split {lines}", timeout=300, arch=arch, ser=ser)
     sock = ser.buf[start:]
@@ -102,7 +104,7 @@ def split_check(arch, ser, lines=5000):
     whole = {int(m.group(1)) for m in map(SPLIT.fullmatch, rows) if m}
     bad = [ln[:200] for ln in rows if (b"CONSPLT" in ln or b"ssss" in ln) and not SPLIT.fullmatch(ln)]
     klines = sum(1 for ln in rows if re.match(rb"\[ *\d+\.\d+\] ", ln))
-    ok = r["status"] == "ok" and len(whole) == lines and not bad
+    ok = r["status"] == "ok" and len(whole) == lines and not bad and klines > 0
     print(f"conloss_split: {'PASS' if ok else 'FAIL'} (status {r['status']}, whole lines {len(whole)}/{lines}, "
           f"cut lines {len(bad)}, kernel lines between them {klines})" + (f" {bad[:4]!r}" if bad else ""))
     return ok
@@ -166,7 +168,7 @@ def main():
               f"qemu-log gaps {len(gf)} {gf[:10]} (bytes socket {len(seg_s)} log {len(seg_f)}); {md.group(0) if md else 'no # uartdrop line'})")
         if not atomic_check(arch, ser):
             fails.append("atomic")
-        if not split_check(arch, ser):
+        if NOISE and not split_check(arch, ser):
             fails.append("split")
         if not ok:
             fails.append("lossless")
