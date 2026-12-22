@@ -461,6 +461,7 @@ ALONENEW = [
                 "host:blkzctest.py",
                 "host:droptest.py",
                 "host:ec2inittest.py",
+                "host:irqctxtest.py",
                 "host:irqpanictest.py",
                 "host:kexecacpitest.py",
                 "host:kexecfdttest.py",
@@ -1052,6 +1053,7 @@ SUITES = {
     "tlback": ["host:tlbacktest.py"],  # lane tlbfix: ktest=tlback, the TLB-flush ack runs with IRQs masked (x86_64). Opt-in.
     "kstackrace": ["host:kstackracetest.py"],  # lane kstackrace: ktest=kstackrace, concurrent first map of a fresh kstack region. Opt-in.
     "ksync": ["host:ksynctest.py"],
+    "irqctx": ["host:irqctxtest.py"],  # ktest=irqctx: sleep-context checks, the OOM pick and nofail scopes. Also in regress.
     # lane irqleft: ktest=irqpanic + lockdep=strict (panic from IRQ context reaches the console, no lockdep finding). Opt-in.
     "irqpanic": ["host:irqpanictest.py"],
     # Dead local LAPIC tick (lane deadtimer): the kernel stalls 15 ms inside the one-shot -> periodic
