@@ -10,6 +10,7 @@
 # Output: target/kmod/<arch>/{initrd,rootfs}/lib/modules/<build-id>/{<name>.kmod,modules.alias}
 # A no-op (before any cargo work) when there is nothing to build.
 set -euo pipefail
+export CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true   # sources by content, not by time (see scripts/build-all.sh)
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 arch="$1"
 HERE="$ROOT/scripts/kmod"
@@ -112,6 +113,7 @@ build_one() { # build_one <name>: 0 = staged; any failure returns 1 after saying
     fi
     lib="$ROOT/target/kmod-build/$arch-unknown-kernel/release/libkmod_${name}.a"
     [[ -f "$lib" ]] || { echo "kmod-build: $lib missing" >&2; return 1; }
+    covers+=(--covers "${lib%.a}.d")
     # kvm: the kapi_kvm_* exports exist only in a kernel built with CONFIG_KVM=m (feature mod-kvm); against any other
     # kernel the module can be compiled (checked above) but not linked.
     if [[ "$dash" == "kvm" ]] && ! grep -q 'kapi_kvm_register' "$OUT/ksyms-${variants[0]}.ld"; then
@@ -143,6 +145,7 @@ PY
 }
 
 failed=""
+covers=()   # dep-info of the modules compiled now (a kept tree also has those of modules it no longer builds)
 for name in $names; do
     build_one "$name" || failed="$failed $name"
 done
@@ -173,6 +176,8 @@ for v in "${variants[@]}"; do
     fi
     rm -f "$OUT/softdep-$v"
 done
+# Every source the compiler read has to be in the digest that names the modules' directory (digest.sh).
+if [[ ${#covers[@]} -gt 0 ]] && ! "$HERE/digest.sh" "$arch" "${covers[@]}"; then failed="$failed (undeclared module inputs)"; fi
 echo "kmod-build: staged $OUT"
 if [[ -n "$failed" ]]; then echo "kmod-build: FAILED ($arch):$failed" >&2; exit 1; fi
 echo "kmod-build: OK ($arch):" $names

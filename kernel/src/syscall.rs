@@ -9343,10 +9343,10 @@ fn sys_uname(buf_ptr_user: usize) -> isize {
 
 
     let names = sched::ns::uts_names(sched::ns::utsns_of(current_pid()));
-    // version: "#1 <build tag>" (crate::BUILD_TAG, set by build-all.sh), so
+    // version: "#1 <build tag>" (crate::buildtag, set by build-all.sh), so
     // `uname -v` tells which kernel image is running.
     let mut version = [0u8; 65];
-    let tag = crate::BUILD_TAG.as_bytes();
+    let tag = crate::buildtag::build_tag().as_bytes();
     version[..3].copy_from_slice(b"#1 ");
     let tn = tag.len().min(61);
     version[3..3 + tn].copy_from_slice(&tag[..tn]);

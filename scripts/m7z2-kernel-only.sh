@@ -4,6 +4,7 @@
 # and re-embeds it into leandros-limine-<arch>.img. Does NOT touch userland,
 # initrd, or the f2fs data image.
 set -e
+export CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true   # sources by content, not by time (see scripts/build-all.sh)
 ROOT_DIR="$PWD"
 ARCH="${1:-aarch64}"
 LIMINE_DIR="$ROOT_DIR/.limine-cache/limine-11.4.1-binary"

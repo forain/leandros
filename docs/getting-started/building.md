@@ -76,7 +76,7 @@ When no container tool answers within `LEANDROS_CT_TIMEOUT` seconds (default 20)
 | `LEANDROS_BRUSH_DIR` | Build brush from another checkout |
 | `LEANDROS_BRUSH_UNCHECKED=1` | Build an off-pin brush (local brush development) |
 | `RPI5_USBROOT=1` (with `--rpi5`) | Build the Pi 5 profile without the SD driver (`configs/rpi5_usbroot_defconfig`) for a USB-stick root; the kernel tag gets a `-usbroot` suffix |
-| `LEANDROS_KERNEL_TAG=<tag>` | Replace the default build tag (revision, dirty flag, UTC time) that appears in `uname -v`; the device update script looks for it |
+| `LEANDROS_KERNEL_TAG=<tag>` | Replace the default build tag (revision, dirty flag, UTC time) that appears in `uname -v` (at most 103 characters; `uname -v` shows the first 61); the device update script looks for it. `scripts/kernel-tag.py` writes it into the linked kernel, so another tag compiles nothing |
 | `LEANDROS_LIBFLATPAK_REBUILD=1`, `LEANDROS_SKIP_LIBFLATPAK=1` | Force or skip staging the `libflatpak` port that `cosmic-store` links |
 | `LEANDROS_ARTIFACTS` | The out-of-tree staging directory (default `~/code/leandros-artifacts`) |
 
@@ -85,6 +85,16 @@ The brush pin check exists because an unpatched `../brush` once shipped a `/bin/
 ## SoundFont
 
 When the DOOM sibling checkout is present, the build downloads the pinned [Fluid R3 3.1 SoundFont source archive](https://deb.debian.org/debian/pool/main/f/fluid-soundfont/) (about 129 MiB) for General MIDI music. The 142 MiB `FluidR3_GM.sf2`, its original MIT licence (`COPYING`) and attribution (`README`) are cached under `${XDG_CACHE_HOME:-$HOME/.cache}/leandros/soundfonts` and installed in `/usr/share/soundfonts` on both architectures. Cached files are SHA256-verified; later builds need no download. To stage them separately, run `python3 scripts/soundfont.py`.
+
+## Kernel builds
+
+The standard (Limine) and the direct-boot kernel are one compile and one fat LTO: `scripts/kernel-link.sh`, the linker of the kernel builds, links the same objects a second time with the direct-boot linker script (`<output>.direct` beside cargo's binary). Cargo decides whether anything is stale; `kernel/build.rs` tells it about the linker scripts, which rustc does not track. With unchanged kernel sources nothing is compiled or linked.
+
+Every cargo call of the build compares sources by content (`CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true`, set by `build-all.sh` and by the scripts that are also run alone: `sshd-unit.sh`, `kmod-build.sh`, `m7z2-kernel-only.sh`, `ports/openrm/build-kernel.sh`), so a file put back with an old time is noticed and a new time alone compiles nothing. What a `build.rs` names with `rerun-if-changed` still goes by time; the kernel's linker scripts and `libnvrm.a` are passed as checksums for that reason. A cargo call typed by hand goes by times unless you set the variable.
+
+The build tag is no compile input. It is a fixed 104-byte field (`kernel/src/buildtag.rs`) that `scripts/kernel-tag.py set` fills in after the link; the flat binary and the ELF32 are made from the tagged ELF. A build that changes neither the revision nor the kernel keeps its tag, so the images stay the same too. A kernel built with plain `cargo build` says `dev`.
+
+The GNU build-id is computed by the linker before the tag is written, so **two commits with the same kernel code have the same build-id**: it names the code and its addresses, which is what a module is linked against, not the commit (`uname -v` names that). When a build has loadable modules, a digest of everything they are made from (`scripts/kmod/digest.sh`; `kmod-build.sh` fails when the compiler read a file it does not cover) is mixed into the id, because the modules live in `/lib/modules/<build-id>/` on the root disk and a device must not go on using old files of the same directory.
 
 ## Stale-output guards (December 2026)
 
