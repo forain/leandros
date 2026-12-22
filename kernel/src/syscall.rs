@@ -2845,7 +2845,8 @@ fn dispatch_inner(
         EXIT_GROUP => sched::exit_group(a0 as i32),
 
         // ── File advise / range operations (advisory — safe to no-op) ────────
-        POSIX_FADVISE | SYNC_FILE_RANGE | READAHEAD => 0,
+        POSIX_FADVISE | READAHEAD => 0,
+        SYNC_FILE_RANGE => sys_sync_file_range(a0, a1 as i64, a2 as i64, a3),
 
         // ── inotify (valid fd, watches accepted, events never fire — K2) ───────
         INOTIFY_INIT1     => sys_inotify_init1(a0),
@@ -5224,6 +5225,16 @@ fn sys_fsync(fd: usize, kind: u64) -> isize {
     let pid = current_pid();
     let msg = make_vfs_msg(vfs::VFS_FSYNC, &[fd as u64, kind]);
     vfs_reply_val(&vfs::handle(&msg, pid))
+}
+
+/// sync_file_range(2). With a WAIT flag the caller is told that the range was written, so the whole file is (as
+/// fdatasync: more than Linux promises, and an error is reported). WRITE alone only starts write-back, which the
+/// background task does anyway.
+fn sys_sync_file_range(fd: usize, off: i64, len: i64, flags: usize) -> isize {
+    const WAIT: usize = 1 | 4; // WAIT_BEFORE | WAIT_AFTER
+    if flags & !7 != 0 || off < 0 || len < 0 || off.checked_add(len).is_none() { return -22; }
+    if flags & WAIT == 0 { return 0; }
+    sys_fsync(fd, vfs::FSYNC_KIND_DATA)
 }
 
 /// sync() — flush every mounted filesystem. Cannot fail.
@@ -12670,7 +12681,8 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
         }
     }
     let range = fscore::fast::key_range_of_port(port);
-    f2fs_server::flush_all(port);
+    // Pages that could not be written back would be dropped with the volume: keep it mounted and say so.
+    if !f2fs_server::flush_all(port) && !force { return Some(-5); }
     // A holder that appeared during the (sleeping) flush: still EBUSY, nothing torn down.
     if plain && busy() { return Some(-16); }
     match f2fs_server::unmount_ex(target_str) {

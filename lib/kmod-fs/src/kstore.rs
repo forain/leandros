@@ -53,15 +53,34 @@ impl PageStore for ModKStore {
     fn update_cached(&self, key: u64, pos: u64, src: &[u8]) { (self.ops.update_cached)(key, pos, src.as_ptr(), src.len()) }
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { (self.ops.mark_dirty)(key, pg, phys) != 0 }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>) {
-        let cap = max.min(256);
-        let mut buf = alloc::vec![KWbPage::default(); cap];
-        let n = (self.ops.take_dirty)(lo, hi, mapped as u32, cap, buf.as_mut_ptr(), cap).min(cap);
-        out.extend(buf[..n].iter().map(from_k));
+        let mut b = [WbPage::EMPTY; 8];
+        let n = self.take_dirty_into(lo, hi, mapped, &mut b[..max.min(8)]);
+        out.extend_from_slice(&b[..n]);
+    }
+    fn take_dirty_into(&self, lo: u64, hi: u64, mapped: bool, out: &mut [WbPage]) -> usize {
+        // No allocation that can fail the call: the caller takes 0 for "nothing dirty". Fewer than asked is fine.
+        let mut small = [KWbPage::default(); 8];
+        let mut heap: Vec<KWbPage> = Vec::new();
+        let buf: &mut [KWbPage] = if out.len() > small.len() && heap.try_reserve_exact(out.len()).is_ok() {
+            heap.resize(out.len(), KWbPage::default());
+            &mut heap
+        } else { let n = out.len().min(small.len()); &mut small[..n] };
+        let n = (self.ops.take_dirty)(lo, hi, mapped as u32, buf.len(), buf.as_mut_ptr(), buf.len()).min(buf.len());
+        for (o, k) in out.iter_mut().zip(&buf[..n]) { *o = from_k(k); }
+        n
     }
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { (self.ops.still_dirty)(key, pg, phys) != 0 }
     fn mkclean(&self, batch: &[WbPage]) {
-        let v: Vec<KWbPage> = batch.iter().map(to_k).collect();
-        (self.ops.mkclean)(v.as_ptr(), v.len())
+        let mut v: Vec<KWbPage> = Vec::new();
+        if v.try_reserve_exact(batch.len()).is_ok() {
+            v.extend(batch.iter().map(to_k));
+            return (self.ops.mkclean)(v.as_ptr(), v.len());
+        }
+        for c in batch.chunks(8) {
+            let mut b = [KWbPage::default(); 8];
+            for (d, w) in b.iter_mut().zip(c) { *d = to_k(w); }
+            (self.ops.mkclean)(b.as_ptr(), c.len());
+        }
     }
     fn writeback_done(&self, d: &WbPage, ok: bool) { let k = to_k(d); (self.ops.writeback_done)(&k, ok as u32) }
     fn dirty_pages(&self) -> usize { (self.ops.dirty_pages)() }

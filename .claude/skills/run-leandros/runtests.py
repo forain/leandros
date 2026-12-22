@@ -1022,6 +1022,10 @@ SUITES = {
     "nvmemsix": ["host:nvmemsixtest.py"],
     "zen4boot": ["host:zen4boottest.py"],
     "pagecache-crash": ["host:pagecache-crashtest.py"],
+    "pcachetest": ["/bin/pcachetest"],
+    # Own boots with mm.failinj=2 / 3: the page-cache flusher / every write-back gets no memory, nothing may be lost.
+    "pcachebgfail": ["host:pagecache-crashtest.py --failinj 2"],
+    "pagecache-nomem": ["host:pagecache-crashtest.py --failinj 3"],
     "powerctl": ["host:powerctltest.py"],
     "batlow": ["host:batlowtest.py"],  # lane battlow: critical battery -> warning levels, grace period, clean power-off (x86_64 fake battery; aarch64 SKIP)
     "reboot": ["host:reboottest.py"],

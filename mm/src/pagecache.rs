@@ -412,12 +412,10 @@ pub fn is_orphan(key: u64) -> bool {
 /// Keys of orphaned files (background sweep).
 pub fn orphans(out: &mut Vec<u64>) {
     let c = cache_lock();
-    for (k, fe) in c.files.iter() {
-        if !fe.orphan { continue; }
-        // fallible growth: a failed reservation ends the sweep early (the next pass resumes)
-        if out.len() == out.capacity() && out.try_reserve(64).is_err() { break; }
-        out.push(*k);
-    }
+    // Fallible: without memory the sweep is skipped. Missed keys are found by the next one.
+    let n = c.files.values().filter(|fe| fe.orphan).count();
+    if out.try_reserve(n).is_err() { return; }
+    for (k, fe) in c.files.iter() { if fe.orphan { out.push(*k); } }
 }
 
 /// [`drop_file`] for every cached file whose key lies in `lo..=hi` (a whole mount's key range).
@@ -796,25 +794,31 @@ pub struct DirtyPage {
     pub mapped: bool,
 }
 
-/// Pin up to `max` dirty pages of the files with keys in `lo..=hi` for
-/// write-back. Pages a mapping still holds are included only with `mapped`.
-pub fn take_dirty(lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<DirtyPage>) {
-    if DIRTY.load(Ordering::Relaxed) == 0 { return; }
+/// Pin up to `max` dirty pages of the files with keys in `lo..=hi` for write-back and hand each to `out`
+/// (called under the cache lock: it must only store it). Pages a mapping still holds are included only with
+/// `mapped`. Allocates nothing and cannot fail, so fewer than `max` means there are no more.
+pub fn take_dirty_with(lo: u64, hi: u64, mapped: bool, max: usize, out: &mut dyn FnMut(DirtyPage)) -> usize {
+    if DIRTY.load(Ordering::Relaxed) == 0 || max == 0 { return 0; }
+    let mut n = 0usize;
     let c = cache_lock();
-    let mut pins: Vec<usize> = Vec::new();
     for (&key, fe) in c.files.range(lo..=hi) {
         if fe.ndirty == 0 { continue; }
         for (&pg, p) in fe.pages.iter() {
-            if out.len() >= max { break; }
             if p.state != ST_UPTODATE || p.phys == 0 || p.flags & F_DIRTY == 0 { continue; }
             let held = crate::pageref::get(p.phys) > 1;
             if !mapped && held { continue; }
-            out.push(DirtyPage { key, pgoff: pg, phys: p.phys, seq: p.seq, mapped: held });
-            pins.push(p.phys);
+            crate::pageref::inc(p.phys);
+            out(DirtyPage { key, pgoff: pg, phys: p.phys, seq: p.seq, mapped: held });
+            n += 1;
+            if n >= max { return n; }
         }
-        if out.len() >= max { break; }
     }
-    crate::pageref::inc_many(&pins);
+    n
+}
+
+/// [`take_dirty_with`] into a `Vec` (tests; it grows under the cache lock, so not for write-back).
+pub fn take_dirty(lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<DirtyPage>) {
+    take_dirty_with(lo, hi, mapped, max.saturating_sub(out.len()), &mut |d| out.push(d));
 }
 
 /// Is `d` still the dirty cached page it was when taken? (Checked by the
@@ -1059,22 +1063,15 @@ pub fn maybe_reclaim() {
 /// Clock eviction of up to `want` pages. Normal context only (it edits the
 /// index, which allocates and frees heap memory). Returns pages freed.
 pub fn reclaim_pages(want: usize) -> usize {
-    const BATCH: usize = 512;
+    // Fixed-size batches on the stack (3 KiB of a 128 KiB kernel stack): this runs exactly when memory is
+    // short, so it must not allocate.
+    const BATCH: usize = 128;
     let mut freed = 0usize;
     // Scan budget: every entry twice (a referenced page gets one pass to
     // lose its bit, the next to go).
     let mut budget = 2 * (CACHED.load(Ordering::Relaxed) + FILLING.load(Ordering::Relaxed)) + BATCH;
-    // The scan buffers come from a heap that may be fragmented or empty (this runs because memory is short): a
-    // smaller batch is taken when the full one cannot be had, and nothing is reclaimed when not even that fits.
-    let mut batch = BATCH;
-    let (mut victims, mut frames): (Vec<(u64, u64)>, Vec<usize>) = loop {
-        let mut v: Vec<(u64, u64)> = Vec::new();
-        let mut f: Vec<usize> = Vec::new();
-        if v.try_reserve_exact(batch).is_ok() && f.try_reserve_exact(batch).is_ok() { break (v, f); }
-        if batch <= 16 { return 0; }
-        batch /= 2;
-    };
-    let batch = batch;
+    let mut victims = FixedVec::<(u64, u64), BATCH>::new();
+    let mut frames = FixedVec::<usize, BATCH>::new();
     while freed < want && budget > 0 {
         victims.clear();
         frames.clear();
@@ -1083,7 +1080,7 @@ pub fn reclaim_pages(want: usize) -> usize {
             let mut c = cache_lock();
             if c.files.is_empty() { break; }
             let (mut hk, mut hp) = c.hand;
-            let need = (want - freed).min(batch);
+            let need = (want - freed).min(BATCH);
             let mut wraps = 0;
             loop {
                 let k = match c.files.range(hk..).next() {
@@ -1100,7 +1097,7 @@ pub fn reclaim_pages(want: usize) -> usize {
                 let orphan = fe.orphan;
                 let mut stopped = None;
                 for (&pg, p) in fe.pages.range_mut(hp..) {
-                    if scanned >= batch || victims.len() >= need { stopped = Some(pg); break; }
+                    if scanned >= BATCH || victims.len() >= need { stopped = Some(pg); break; }
                     scanned += 1;
                     if p.state != ST_UPTODATE { continue; }
                     if p.phys == 0 { victims.push((k, pg)); continue; }
@@ -1128,10 +1125,10 @@ pub fn reclaim_pages(want: usize) -> usize {
                     Some(n) => { hk = n; hp = 0; }
                     None => { hk = 0; hp = 0; wraps += 1; if wraps > 1 { break; } }
                 }
-                if scanned >= batch || victims.len() >= need { break; }
+                if scanned >= BATCH || victims.len() >= need { break; }
             }
             c.hand = (hk, hp);
-            for &(k, pg) in victims.iter() {
+            for &(k, pg) in victims.as_slice() {
                 let fe = match c.files.get_mut(&k) { Some(f) => f, None => continue };
                 if let Some(p) = fe.pages.remove(&pg) {
                     if p.phys != 0 {
@@ -1143,12 +1140,23 @@ pub fn reclaim_pages(want: usize) -> usize {
             }
         }
         budget = budget.saturating_sub(scanned.max(1));
-        for &phys in frames.iter() { crate::buddy::free(phys, 0); }
+        for &phys in frames.as_slice() { crate::buddy::free(phys, 0); }
         freed += frames.len();
         bump(&COUNTERS.evicted, frames.len());
         if scanned == 0 { break; }
     }
     freed
+}
+
+/// A `Vec` with inline storage and a fixed capacity: `push` past it is a no-op (callers size
+/// their batches to the capacity). No allocation.
+struct FixedVec<T: Copy + Default, const N: usize> { a: [T; N], n: usize }
+impl<T: Copy + Default, const N: usize> FixedVec<T, N> {
+    fn new() -> Self { Self { a: [T::default(); N], n: 0 } }
+    fn clear(&mut self) { self.n = 0; }
+    fn len(&self) -> usize { self.n }
+    fn push(&mut self, v: T) { if self.n < N { self.a[self.n] = v; self.n += 1; } }
+    fn as_slice(&self) -> &[T] { &self.a[..self.n] }
 }
 
 /// Recursion guard for [`emergency_reclaim`].

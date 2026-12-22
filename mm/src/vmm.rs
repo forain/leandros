@@ -3235,7 +3235,9 @@ impl AddressSpace {
         if key == 0 || pgoffs.is_empty() { return 0; }
         let (lo, hi) = (pgoffs[0], pgoffs[pgoffs.len() - 1]);
         let pt = self.page_table_root;
-        let mut flush: Vec<(usize, usize)> = Vec::new();
+        // Fixed list, no allocation: write-back runs when memory is short, and the address space is locked here.
+        let mut flush = [(0usize, 0usize); 16];
+        let mut nf = 0usize;
         let mut n = 0usize;
         for i in 0..self.regions.len() {
             let r = match self.regions[i].as_mut() { Some(r) => r, None => continue };
@@ -3258,9 +3260,13 @@ impl AddressSpace {
                 last = last.max(va);
                 n += 1;
             }
-            if first != usize::MAX { flush.push((first, (last - first) / PAGE_SIZE + 1)); }
+            if first != usize::MAX {
+                if nf == flush.len() { for &(va, k) in &flush { tlb_flush_range(pt, va, k); } nf = 0; }
+                flush[nf] = (first, (last - first) / PAGE_SIZE + 1);
+                nf += 1;
+            }
         }
-        for (va, k) in flush { tlb_flush_range(pt, va, k); }
+        for &(va, k) in &flush[..nf] { tlb_flush_range(pt, va, k); }
         n
     }
 
