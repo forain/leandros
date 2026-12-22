@@ -65,6 +65,21 @@ pub const XFS: &[FsParam] = &[
     p("grpid", Flag), p("nogrpid", Flag), p("bsdgroups", Flag), p("sysvgroups", Flag),
     p("dax", Enum(&["always", "never", "inode"])), p("filestreams", Flag), p("ro", Flag),
 ];
+/// vfat (lane fatread): the Linux options of fs/fat; every one is parsed again by the server (EINVAL for what it does not know).
+pub const VFAT: &[FsParam] = &[
+    p("uid", Uid), p("gid", Gid), p("umask", Mode), p("dmask", Mode), p("fmask", Mode), p("allow_utime", Mode),
+    p("check", Str), p("codepage", U64), p("conv", Str), p("debug", Flag), p("discard", Flag), p("dos1xfloppy", Flag),
+    p("errors", Enum(&["continue", "panic", "remount-ro"])), p("fat", U64), p("iocharset", Str), p("nfs", Str),
+    p("tz", Str), p("time_offset", Str), p("quiet", Flag), p("rodir", Flag), p("showexec", Flag), p("sys_immutable", Flag),
+    p("flush", Flag), p("usefree", Flag), p("dots", Flag), p("nodots", Flag), p("dotsOK", Str), p("shortname", Enum(&["lower", "win95", "winnt", "mixed"])),
+    p("utf8", Str), p("uni_xlate", Flag), p("nonumtail", Str), p("sys_tz", Flag),
+];
+/// exfat (lane fatread).
+pub const EXFAT: &[FsParam] = &[
+    p("uid", Uid), p("gid", Gid), p("umask", Mode), p("dmask", Mode), p("fmask", Mode), p("allow_utime", Mode),
+    p("iocharset", Str), p("errors", Enum(&["continue", "panic", "remount-ro"])), p("discard", Flag),
+    p("keep_last_dots", Flag), p("sys_tz", Flag), p("time_offset", Str),
+];
 pub const FUSE: &[FsParam] = &[
     p("fd", U64), p("rootmode", Mode), p("user_id", Uid), p("group_id", Gid), p("default_permissions", Flag),
     p("allow_other", Flag), p("max_read", U64), p("blksize", U64),
@@ -96,6 +111,8 @@ pub const BUILTIN: &[TypeEntry] = &[
     TypeEntry { name: "overlay", flags: FsTypeFlags::USERNS_MOUNT, params: OVERLAY },
     TypeEntry { name: "f2fs", flags: FsTypeFlags::REQUIRES_DEV, params: F2FS },
     TypeEntry { name: "xfs", flags: FsTypeFlags::REQUIRES_DEV, params: XFS },
+    TypeEntry { name: "vfat", flags: FsTypeFlags::REQUIRES_DEV, params: VFAT },
+    TypeEntry { name: "exfat", flags: FsTypeFlags::REQUIRES_DEV, params: EXFAT },
     TypeEntry { name: "fuse", flags: FsTypeFlags::USERNS_MOUNT, params: FUSE },
     TypeEntry { name: "fuseblk", flags: FsTypeFlags::USERNS_MOUNT | FsTypeFlags::REQUIRES_DEV, params: FUSE },
 ];

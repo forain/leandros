@@ -1,0 +1,28 @@
+# FAT12/16/32 (vfat) and exFAT file system server, read-only (lane fatread). It links the read-only `fat-core` parsers,
+# reads the disk through `drivers::blkdev::raw_read` only, and the mount fences the device against every writer
+# (`RDONLY_ONLY`). Nothing is ever written to the device, not even the dirty flag.
+[package]
+name = "fat-server"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = ["kernel"]
+# Built into the kernel: kenv.rs calls the block layer and mm directly.
+kernel = ["dep:mm", "dep:drivers"]
+# Built as the loadable module modules/fat: kenv.rs calls the kapi_* file-system group (kmod-fs).
+module = ["dep:kmod-fs", "dep:kmod-rt"]
+
+[dependencies]
+# kernel crates: named by src/kenv.rs only (the module seam)
+mm         = { path = "../../mm", optional = true }
+drivers    = { path = "../../drivers", optional = true }
+spin       = "0.9"
+kmod-fs    = { path = "../../lib/kmod-fs", optional = true }
+kmod-rt    = { path = "../../lib/kmod-rt", optional = true }
+# module-facing subset only: no fast table, serve, filemap or kstore (the kernel owns those)
+fscore     = { path = "../fscore", default-features = false }
+fat-core   = { path = "../../lib/fat-core" }
