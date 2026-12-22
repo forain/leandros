@@ -75,6 +75,12 @@ for tag, how in (("M1", "fsync"), ("M2", "fdatasync"), ("M3", "syncfs"), ("M4", 
     r = run(f"(/bin/pcachetest mmapsync /root/pc_{tag.lower()} {tag} {how} > /tmp/{tag}.out 2>&1 &); "
             f"sleep 3; cat /tmp/{tag}.out")
     expect(r, "MMAPSYNC_DONE", f"mmapsync {how} returned")
+    if "MMAPSYNC_DONE" not in r["output"]:
+        # Still a failure; say whether the call was late (and by how much), returned an error, or hangs.
+        late = run(f"for i in $(seq 1 20); do grep -q MMAPSYNC_DONE /tmp/{tag}.out && break; sleep 1; done; "
+                   f"echo late=$i; cat /tmp/{tag}.out; ps -ef | grep mmapsync; "
+                   "for p in $(pidof pcachetest); do cat /proc/$p/wchan /proc/$p/stat; echo; done; cat /proc/pcache")
+        fails.append(f"{how} after 3 s more detail: " + " | ".join(late["output"].split("\n"))[:1500])
 # Dirty mapped pages held by another process, synced from outside.
 r = run("(/bin/pcachetest mmaphold /root/pc_h1 H1 120 > /tmp/h1.out 2>&1 &); sleep 2; "
         "cat /tmp/h1.out; sync -d /root/pc_h1 && echo H1_SYNCED")
