@@ -26,6 +26,7 @@ def run(cmd, *a, **k):
 
 
 driver.serial_run = run
+conlosstest.NOISE = True
 _seg = conlosstest.segment
 
 
