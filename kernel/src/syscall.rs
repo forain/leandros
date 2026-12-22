@@ -8774,14 +8774,16 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<&vfs::F
 
         _ => {
             trace_fd_route(fd, "vfs");
-            let (pos, nonblock) = match held {
-                Some(r) => (vfs::PosGuard::none(), r.flags().map_or_else(|| vfs::fd_nonblock(pid, fd), |f| f & 0o4000 != 0)),
-                None => match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e },
-            };
-            let file: &vfs::FileRef = held.unwrap_or(&pos);
-            let _append = if held.is_some() { None } else { append_lock_for(&pos).map(|m| m.lock()) };
-            let r = vfs_write(pid, fd, file, nonblock, buf_ptr, count);
-            if r == -9 && held.is_none() && vfs::fd_moved(pid, fd, file) { FD_MOVED } else { r }
+            if let Some(r) = held {
+                let nonblock = r.flags().map_or_else(|| vfs::fd_nonblock(pid, fd), |f| f & 0o4000 != 0);
+                return vfs_write(pid, fd, r, nonblock, buf_ptr, count);
+            }
+            // The guard stays where the lookup wrote it: moving it out would be block copies in every pipe write.
+            let got = vfs::fd_pos_lock(pid, fd, false);
+            let (g, nonblock) = match &got { Ok((g, nb)) => (g, *nb), Err(e) => return *e };
+            let _append = append_lock_for(g).map(|m| m.lock());
+            let r = vfs_write(pid, fd, g, nonblock, buf_ptr, count);
+            if r == -9 && vfs::fd_moved(pid, fd, g) { FD_MOVED } else { r }
         }
     }
 }
@@ -9059,11 +9061,12 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
             // end closes — but only for blocking fds. O_NONBLOCK readers (e.g.
             // an evdev poll loop) must see EAGAIN, or a single read() call
             // never returns while the device stays empty.
-            let (file, nonblock) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
+            let got = vfs::fd_pos_lock(pid, fd, false); // borrowed, not moved out: see sys_write_inner
+            let (file, nonblock) = match &got { Ok((g, nb)) => (&**g, *nb), Err(e) => return *e };
             let r = block_until_ready(nonblock,
-                || vfs_reply_val(&vfs::handle_held(&msg, pid, &file)),
-                || vfs_block_hint(pid, fd, &file, false));
-            if r == -9 && vfs::fd_moved(pid, fd, &file) { FD_MOVED } else { r }
+                || vfs_reply_val(&vfs::handle_held(&msg, pid, file)),
+                || vfs_block_hint(pid, fd, file, false));
+            if r == -9 && vfs::fd_moved(pid, fd, file) { FD_MOVED } else { r }
         }
     }
 }
