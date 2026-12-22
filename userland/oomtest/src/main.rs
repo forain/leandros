@@ -2451,7 +2451,13 @@ fn kmem_pcache_cap() -> Option<u64> {
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("knofail-linger2") {
-        thread::spawn(|| { knob_cmd("nofail linger 4000"); });
+        // With a descriptor table of its own: in a shared one the write itself holds the file position lock, a sleeping lock
+        // that a kill waits for as well, and the scope would not be what is tested.
+        thread::spawn(|| {
+            extern "C" { fn unshare(flags: i32) -> i32; }
+            if unsafe { unshare(0x400) } != 0 { println!("knofail-linger2: unshare(CLONE_FILES): errno {}", errno()); std::process::exit(9); }
+            knob_cmd("nofail linger 4000");
+        });
         scope_alive();
         thread::sleep(Duration::from_millis(100));
         std::process::exit(0);
