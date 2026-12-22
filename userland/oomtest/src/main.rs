@@ -1194,6 +1194,16 @@ fn case_xfsnofail(path: &str) -> u32 {
             Err(e) => { bad += 1; if bad < 4 { println!("xfsnofail: call {i}: {e}"); } }
         }
     }
+    // The caches serve those calls' small requests without a page, so the pool was not asked. Now every 4th request made under the mount's
+    // lock comes from the pool: the calls succeed and the pages were taken.
+    let forced0 = get(&kmem(), "oom_nofail_taken");
+    for i in 0..100u32 {
+        if knob_cmd("nofail force 4") != 0 { return fail("xfsnofail", "nofail force was refused".to_string()); }
+        let r = f.set_permissions(std::fs::Permissions::from_mode(if i % 2 == 0 { 0o600 } else { 0o640 })).and_then(|_| f.sync_all());
+        knob_cmd("0");
+        if let Err(e) = r { bad += 1; println!("xfsnofail.forced(i={i},errno={}): FAIL", e.raw_os_error().unwrap_or(0)); break; }
+    }
+    let forced = get(&kmem(), "oom_nofail_taken") - forced0;
     // fstat of an open file whose inode left every cache (the host script checks that the mount never logged a caller that may not sleep).
     let _ = std::fs::write("/proc/sys/vm/drop_caches", "3\n");
     let mut stbuf = [0u64; 64];
@@ -1219,9 +1229,9 @@ fn case_xfsnofail(path: &str) -> u32 {
     // the mount still works and the last mode is the one asked for
     let still = f.set_permissions(std::fs::Permissions::from_mode(0o644)).and_then(|_| f.sync_all()).is_ok()
         && f.metadata().map(|m| m.permissions().mode() & 0o777 == 0o644).unwrap_or(false);
-    println!("xfsnofail: ok={ok} enomem={enomem} bad={bad} entered=+{entered} taken=+{taken} scopes={} mount alive={still}", get(&b, "oom_nofail_scopes"));
-    if bad == 0 && ok > 0 && taken > 0 && still && entered >= 300 && get(&b, "oom_nofail_scopes") == 0 { pass("xfsnofail", format!("{ok} ok, {enomem} ENOMEM, {entered} holds, {taken} blocks from the pool")) }
-    else { fail("xfsnofail", format!("ok={ok} taken=+{taken} bad={bad} alive={still} entered=+{entered}")) }
+    println!("xfsnofail: forced=+{forced} ok={ok} enomem={enomem} bad={bad} entered=+{entered} taken=+{taken} scopes={} mount alive={still}", get(&b, "oom_nofail_scopes"));
+    if bad == 0 && ok > 0 && forced >= 100 && still && entered >= 300 && get(&b, "oom_nofail_scopes") == 0 { pass("xfsnofail", format!("{ok} ok, {enomem} ENOMEM, {entered} holds, {taken} blocks from the pool")) }
+    else { fail("xfsnofail", format!("ok={ok} taken=+{taken} forced=+{forced} bad={bad} alive={still} entered=+{entered}")) }
 }
 
 /// Name a failed probe and its numbers in one word: the runner's result line carries only the names of failed cases.

@@ -458,7 +458,7 @@ unsafe impl core::alloc::GlobalAlloc for SlabAllocator {
         // buddy-order injection is recognised in `slow_path`: like Linux's failslab, an injected failure
         // skips reclaim, the retry loop and the OOM killer, so the injection stays a faithful "the
         // allocation failed" and the callers' error paths are what get exercised.
-        if crate::kfail::fail_heap(layout.size()) { return core::ptr::null_mut(); }
+        if let Some(p) = crate::kfail::injected(layout.size()) { return p; }
         match alloc(layout.size()) {
             Some(p) => p,
             None => slow_path(layout.size()),
@@ -980,6 +980,15 @@ pub mod nofail {
                 Some(v as *mut u8)
             }
         }
+    }
+
+    /// Test knob (`nofail force N`): serve a request of the scoped running task from its pool although the caches could. `None`: not in
+    /// a scope that covers it, or the pool cannot; the allocation goes the normal way.
+    #[cold]
+    pub fn serve_forced(size: usize) -> Option<*mut u8> {
+        if !covers_heap(size) { return None; }
+        let order = if size_class_idx(size).is_some() { 0 } else { pages_to_order((size + PAGE_SIZE - 1) / PAGE_SIZE)? };
+        serve(size, order, pool_of(hooks()?)?)
     }
 
     const SLOTS: usize = SLOW_SLOTS;

@@ -37,6 +37,7 @@
 //! * `nofail fraglimit MS`: how long a scope waits for a block of order 1..=3 in fragmented memory before it kills (0: the built-in value)
 //! * `nofail stop`: the buddy stops failing for a probe that runs in another thread
 //! * `nofail singles MS`: for MS milliseconds every pool refill gives single pages only and breaks up larger chunks (0: off)
+//! * `nofail force N`: every Nth small request the calling process makes inside a scope comes from the pool (until the next command)
 //! * `nofail 0|1`: scopes ignored / honoured (the negative control)
 //!
 //! Errors: -12 the allocation gave null, -5 a counter or the pool level is not as it must be, -22 malformed.
@@ -73,9 +74,20 @@ fn tgid() -> u32 {
     f()
 }
 
-/// Should this heap allocation of `size` bytes fail now? Call right before allocating.
+/// The answer an injection gives to this heap allocation of `size` bytes: null (it fails) or a block from the pool of the task's nofail
+/// scope; `None`: allocate as usual. Call right before allocating.
 #[inline(always)]
-pub fn fail_heap(size: usize) -> bool { ARMED.load(Relaxed) && hit(size, usize::MAX) }
+pub fn injected(size: usize) -> Option<*mut u8> { if ARMED.load(Relaxed) { injected_slow(size) } else { None } }
+#[cold]
+#[inline(never)]
+fn injected_slow(size: usize) -> Option<*mut u8> {
+    if MODE.load(Relaxed) == 5 {
+        if tgid() != TGID.load(Relaxed) || !crate::slab::nofail::covers_heap(size) { return None; }
+        if LEFT.fetch_add(1, Relaxed) % ORDER.load(Relaxed).max(1) != 0 { return None; }
+        return crate::slab::nofail::serve_forced(size);
+    }
+    if hit(size, usize::MAX) { Some(core::ptr::null_mut()) } else { None }
+}
 
 /// Should this kernel-class buddy allocation of `order` fail now?
 #[inline(always)]
@@ -115,6 +127,7 @@ fn hit(size: usize, order: usize) -> bool {
         // Exactly the probe's order (>= 1), so a slab refill made by the OOM killer on the way is served.
         3 => return order != usize::MAX && (order == ORDER.load(Relaxed) || ORDER.load(Relaxed) == usize::MAX) && LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)).is_ok(),
         4 => return order == ORDER.load(Relaxed) && crate::buddy::below_reserve(64),
+        5 => return false, // `nofail force`: see `injected_slow`
         _ => order != usize::MAX && order >= ORDER.load(Relaxed),
     };
     if go {
@@ -207,6 +220,13 @@ fn nofail_probe(tg: u32, what: Option<&[u8]>, size: Option<usize>, n: Option<usi
     if what == b"nohold" { nofail::NOHOLD.store(size.ok_or(-22)? != 0, Relaxed); return Ok(()); }
     if what == b"fraglimit" { nofail::FRAG_LIMIT_MS.store(size.ok_or(-22)?, Relaxed); return Ok(()); }
     if what == b"singles" { nofail::set_singles_ms(size.ok_or(-22)? as u64); return Ok(()); }
+    if what == b"force" {
+        let every = size.ok_or(-22)?.max(1);
+        ARMED.store(false, Relaxed);
+        MODE.store(5, Relaxed); TGID.store(tg, Relaxed); ORDER.store(every, Relaxed); LEFT.store(0, Relaxed);
+        ARMED.store(true, Relaxed);
+        return Ok(());
+    }
     if what == b"stop" { LEFT.store(0, Relaxed); return Ok(()); }
     if what == b"low" {
         // scope() refuses a pool below the level asked for and leaves the level as it was; at the level it enters.
