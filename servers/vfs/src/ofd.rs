@@ -98,13 +98,15 @@ fn pos_ensure(n: usize) -> bool {
 }
 
 #[inline]
-fn pos_refs(i: usize, n: u32) { if let Some(p) = pos_of(i) { p.refs.store(n, Relaxed); } }
+fn pos_refs(i: usize, n: u32) { if let Some(p) = pos_of(i) { p.refs.store(n, Release); } }
 
-/// Is `id` named by more than one descriptor or queued copy? Lock-free; the caller holds the fd table lock over a
+/// Is `id` named by more than one descriptor or queued copy, or in use by a call that is still running (whose own
+/// descriptor another thread may have closed meanwhile)? The Acquire makes the pin of such a call visible to who sees
+/// the count after that close. Lock-free; the caller holds the fd table lock over a
 /// descriptor of `id`, so the description is alive.
 #[inline]
 pub(crate) fn pos_shared(id: u32) -> bool {
-    split(id).and_then(|(i, _)| pos_of(i)).map_or(false, |p| p.refs.load(Relaxed) > 1)
+    split(id).and_then(|(i, _)| pos_of(i)).map_or(false, |p| p.refs.load(Acquire) > 1 || p.pins.load(Relaxed) != 0)
 }
 
 /// The position lock of `id`, its slot pinned; [`pos_lock`] takes it and drops the pin. Caller as for [`pos_shared`].

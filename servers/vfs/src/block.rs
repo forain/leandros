@@ -796,11 +796,12 @@ fn backing_write(kind: VnodeKind, off: u64, buf: &[u8]) -> bool {
         VnodeKind::MountedFile { port, file_id } => {
             let mut done = 0usize;
             while done < buf.len() {
-                match fscore::fast::pwrite(port, file_id as u64, unsafe { buf.as_ptr().add(done) }, buf.len() - done,
-                                           off + done as u64, false, sched::current_pid()) {
-                    Some(n) if n > 0 => done += n as usize,
-                    _ => return false,
-                }
+                let (p, left, at) = (unsafe { buf.as_ptr().add(done) }, buf.len() - done, off + done as u64);
+                // None: the mount takes this write only as a message (O_SYNC file, `serve.fastw=0`), positional too.
+                let n = fscore::fast::pwrite(port, file_id as u64, p, left, at, false, sched::current_pid())
+                    .unwrap_or_else(|| reply_val(&mount_write_msg(port, file_id, p as usize, left, false, Some(at))) as isize);
+                if n <= 0 { return false; }
+                done += n as usize;
             }
             true
         }

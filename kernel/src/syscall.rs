@@ -3809,8 +3809,9 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // Step 1: mmap(2) reads from the file *offset argument*, never from the
     // descriptor's position, and must leave that position alone, also for the
     // other threads and processes that use it meanwhile: positional reads.
-    // An object without a position cannot be mapped.
-    {
+    // An object without a position cannot be mapped. A file has one: it is not asked, which would
+    // wait for a read that is under way through the same description (Linux's mmap takes no position lock).
+    if !matches!(kind, Some(vfs::VnodeKind::MountedFile { .. } | vfs::VnodeKind::TmpFile { .. } | vfs::VnodeKind::RamFile { .. } | vfs::VnodeKind::SysBlock { .. })) {
         let r = sys_lseek(fd, 0, 1 /* SEEK_CUR */);
         if r < 0 { return r; }
     }
@@ -8739,7 +8740,7 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: bool) -> isize
 
         _ => {
             trace_fd_route(fd, "vfs");
-            let (_pos, nonblock) = if held { (vfs::ofd::PosGuard::NONE, vfs::fd_nonblock(pid, fd)) }
+            let (_pos, nonblock) = if held { (vfs::PosGuard::NONE, vfs::fd_nonblock(pid, fd)) }
                 else { match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e } };
             let _append = if held { None } else { append_lock_for(pid, fd).map(|m| m.lock()) };
             let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, count as u64]);

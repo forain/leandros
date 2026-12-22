@@ -151,6 +151,7 @@ Output: $FFSESSION_OUT (default /tmp/ffsession)/tests-<tag>/
   ledger RUNTESTS_FLAKE_LEDGER (default /data/bq-logs/flake-ledger.tsv: date, suite, arch, ref, tries).
   A failed attempt leaves no fail/ evidence of its own: a pass on retry leaves only the ledger row; if the last attempt
   fails too, its single fail/<NN>-<name>/ dir holds attempts-tail.txt (the earlier attempts' last 60 lines).
+  Commands in NO_RETRY (fpostest) are never retried: one failed attempt is the verdict.
   RUNTESTS_FORCE_FAIL_ONCE=<regex> (tests only) fails the first attempt of matching commands.
 Exit status 0 iff every command returned 0 with a known status.
 LEANDROS_RUN_ID defaults to "runtests" (scopes driver.py's sockets/logs).
@@ -1273,6 +1274,11 @@ HOST_TIMEOUTS["stepaudittest.py"] = 7200
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["fatmodtest.py"] = 5400
 HOST_TIMEOUTS["batlowtest.py"] = 1500  # own line: the table above conflicts in every merge
+
+
+# A failure of these is never load: they count lost and repeated bytes of races, so one bad attempt is a bug and a pass
+# on the retry must not hide it.
+NO_RETRY = re.compile(r"/bin/fpostest\b")
 
 
 def flaky_evidence(rdir, cmd, attempt, r, fails):
@@ -2412,6 +2418,7 @@ def main(argv, _claimed=False):
                     ok = False; r["rc"] = 1; fails = ["forced-first-fail"]
                 tries = 1
                 prev_tails = []
+                if NO_RETRY.search(c): _nretry = 0
                 while not ok and tries <= _nretry and r["status"] != "skip":
                     # inline retry (lane qflake): same image, fresh boot when the suite needs it. No fail/ evidence dir for
                     # a failed attempt (lane flakeevid): its output is bounded and kept in <rdir>/flaky/<nn>-<suite>.txt, so
