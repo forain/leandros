@@ -734,8 +734,8 @@ fn moved(o: &mut Out, dir: &str, what: &str, len: usize) {
 
 /// A long writev holds the position; a second task waits for it with `what`; then O_APPEND is turned on and other
 /// descriptions append at the same time. `procs`: writer and waiter are processes without threads that share the
-/// description by fork. Judged are the rounds in which the long call had
-/// the position first and outlasted the fcntl.
+/// description by fork. Judged are the rounds in which the long call
+/// outlasted the fcntl.
 fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
     const N: u64 = 50;
     const BIG: usize = 16 << 20;
@@ -762,14 +762,17 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
         }
     };
     let (mut hit, mut lost, mut short) = (0, 0, 0);
+    let head = || { let mut b = [0u8]; unsafe { pread(add, b.as_mut_ptr(), 1, 0); } b[0] };
     let mut rounds = || {
         let (long, t) = (sh.turn(0), sh.turn(1));
         while long.tid.load(SeqCst) == 0 || t.tid.load(SeqCst) == 0 { std::thread::yield_now(); }
         for i in 1..=N {
             unsafe { fcntl(fd, 4, 0); lseek(fd, 0, 0); }
             std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(BIG as u64).unwrap();
+            assert!(unsafe { pwrite(fd, b"A".as_ptr(), 1, 0) } == 1, "pwrite: errno {}", errno());
             long.start(i);
-            for _ in 0..200 { std::hint::spin_loop(); }
+            // Its first byte is there: it has the position.
+            while head() == b'A' && long.running(i) { std::hint::spin_loop(); }
             t.start(i);
             let since = std::time::Instant::now(); // Linux spins for the lock before it sleeps
             while since.elapsed().as_micros() < 300 && long.running(i) && !t.asleep() {}
@@ -781,9 +784,7 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
                 n += 1;
             }
             long.wait(i);
-            let mut first = [0u8];
-            unsafe { pread(add, first.as_mut_ptr(), 1, 0); }
-            if !held || first[0] != b'c' { continue; } // 'w': the waiting call came before the long one
+            if !held { continue; }
             hit += 1;
             if ret.load(SeqCst) != LEN as u64 { short += 1; }
             let mut end = vec![0u8; LEN + n * 64 + 1]; // one byte more than there should be
