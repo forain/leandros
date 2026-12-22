@@ -292,6 +292,8 @@ fn stop_other_cpus() {
     #[cfg(target_arch = "x86_64")]
     let (me, n) = (unsafe { arch_x86_64::smp::arch_cpu_id() }, arch_x86_64::cpus::assigned());
     if n <= 1 || n >= 64 { return; }
+    crate::stoptest::go();
+    crate::stoptest::report();
     #[cfg(target_arch = "aarch64")]
     {
         arch_aarch64::exception::IRQ_DIVERT.store(stop_park as fn() -> ! as usize, Ordering::Release);
@@ -523,6 +525,7 @@ fn kernel_power_off() -> ! {
     let cfg = RebootCfg::from_cmdline();
     let bm = quiesce_phase1(&cfg, "power-off");
     serial_print_str("reboot: Power down\n");
+    crate::stoptest::arm();
     machine_prepare();
     quiesce_phase2(&cfg, &bm);
     device_shutdown_hooks();
@@ -621,6 +624,7 @@ fn kernel_restart() -> ! {
         ResetMethod::Kbd => arch_x86_64::power::Method::Kbd,
         ResetMethod::Triple => arch_x86_64::power::Method::Triple,
     })));
+    crate::stoptest::arm();
     machine_prepare();
     quiesce_phase2(&cfg, &bm);
     device_shutdown_hooks();
@@ -690,6 +694,7 @@ fn kernel_kexec() -> isize {
     // decides which function keeps bus mastering (see quiesce_phase2).
     crate::kexec::devreset::plan(crate::kexec::handover_fb());
     serial_print_str("kexec_core: Starting new kernel\n");
+    crate::stoptest::arm();
     machine_prepare();
     let xhci = quiesce_phase2(&cfg, &bm);
     if cfg.quiesce { kexec_hooks(); }
@@ -709,6 +714,8 @@ fn kernel_kexec() -> isize {
         bad.extend(bus_bad);
     }
     serial_print_str(&kexec_quiesced_line(&ok, xhci, &bad));
+    crate::stoptest::go();
+    crate::stoptest::report();
     crate::kexec::exec_jump()
 }
 
@@ -819,6 +826,7 @@ fn kernel_halt() -> ! {
         plog(&alloc::format!("audio: {}", audio));
     }
     serial_print_str("reboot: System halted\n");
+    crate::stoptest::arm();
     machine_prepare();
     phase(PH_STOPCPUS);
     stop_other_cpus();

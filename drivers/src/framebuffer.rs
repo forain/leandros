@@ -2010,6 +2010,12 @@ pub fn fb_flush() {
     }
 }
 
+/// `stop.test_hold=fb`: take the console framebuffer for good, in a batch.
+pub fn test_hold() {
+    core::mem::forget(FlushBatch::new());
+    core::mem::forget(KERNEL_FB.lock());
+}
+
 /// Blink tick for the text cursor (called every 200 ms from the console kick):
 /// flip the phase and put the change on screen. Does nothing while the cursor
 /// is hidden or the console is not on screen.
