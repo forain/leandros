@@ -27,6 +27,7 @@ mod thermal_acpi;
 #[cfg(all(target_arch = "x86_64", any(feature = "drv-intel-rapl", feature = "mod-intel-rapl")))]
 mod powercap_rapl;
 mod power;
+mod stoptest;
 mod pm;
 mod pm2;
 #[cfg(target_arch = "x86_64")]
@@ -1077,18 +1078,34 @@ pub extern "C" fn kernel_set_console_enabled(enabled: bool) {
 /// trace's `/bin/brush`, which makes the host terminal open a print dialog.
 pub static CONSOLE_OUT_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
+/// The other CPUs are stopped, or being given up on (`power::stop_other_cpus`,
+/// panic): one of them may have been inside a console write and will never
+/// finish it, so drop the marks it left. `KERNEL_FB` itself still decides
+/// whether the screen can be drawn on.
+pub fn console_after_stop() {
+    FB_IN_WRITE.store(false, core::sync::atomic::Ordering::SeqCst);
+    drivers::framebuffer::console_after_stop();
+}
+
+/// `stop.test_hold=console` (`stoptest`): take the console's locks for good.
+pub fn console_test_hold() {
+    core::mem::forget(CONSOLE_OUT_LOCK.lock());
+    while FB_IN_WRITE.swap(true, Ordering::SeqCst) { core::hint::spin_loop(); }
+}
+
 /// Run `f` holding [`CONSOLE_OUT_LOCK`], but never block indefinitely.
 ///
 /// Kernel printing happens in interrupt context, where waiting on a lock a
 /// preempted thread holds would wedge the CPU. Past the spin budget we print
 /// anyway: a rare splice is a far better failure than a dead console.
 fn with_console_lock(f: impl FnOnce()) {
-    const SPIN_BUDGET: u32 = 100_000;
+    // A stopped CPU never gives the lock back: one try is enough then.
+    let budget: u32 = if drivers::framebuffer::nowait() { 1 } else { 100_000 };
     let mut spins: u32 = 0;
     let guard = loop {
         if let Some(g) = CONSOLE_OUT_LOCK.try_lock() { break Some(g); }
         spins += 1;
-        if spins >= SPIN_BUDGET { break None; }
+        if spins >= budget { break None; }
         core::hint::spin_loop();
     };
     f();
@@ -2379,6 +2396,7 @@ fn kfacil_init(hhdm_offset: u64) {
 /// check the report reaches serial with other CPUs running and IRQs live.
 extern "C" fn panic_test_thread(ms: usize) -> ! {
     sched::kthread::msleep(ms as u64);
+    stoptest::arm();
     panic!("panic.test: deliberate late panic");
 }
 
@@ -2450,8 +2468,11 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     drivers::framebuffer::console_force_reclaim();
     // Park the other CPUs so none can hold the slab or console lock the
     // report (or the heap) needs. Bounded, allocation-free.
+    stoptest::go();
     power::panic_stop_other_cpus();
+    console_after_stop();
     console_staging_disable_and_drain();
+    stoptest::report();
     serial_print_str("\n--- KERNEL PANIC ---\n");
     {
         // Format into a static buffer: no heap (the panic may be an OOM).
@@ -2500,6 +2521,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     }
     serial_print_str("\n--------------------\n");
     klog::flush_panic();
+    // Last on purpose: sending the text to a virtio-gpu host allocates, and a
+    // stopped CPU may hold the allocator. Serial and the log are complete here.
+    drivers::framebuffer::panic_present();
     fatal_end()
 }
 
