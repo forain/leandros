@@ -13,7 +13,7 @@ crashtest.py.
 task gets no heap memory (2), nor does the write-back of fsync/msync/sync/remount (3). Everything above must
 still hold: written, or an error, never "done" with the data gone after the kill.
 """
-import os, re, shutil, subprocess, sys, time, signal
+import os, re, shutil, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 WT = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
 
@@ -54,11 +54,9 @@ def run(c, t=180):
 
 
 def hard_kill():
-    pid = driver._qemu_pid()
-    if pid:
-        os.kill(pid, signal.SIGKILL)
-        time.sleep(1)
-    driver.cmd_stop()
+    why = driver.hard_kill()
+    if why:
+        fails.append(why)
 
 
 def expect(r, want, what):

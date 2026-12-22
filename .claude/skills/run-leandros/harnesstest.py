@@ -3,11 +3,12 @@
 
  * piped output is line-buffered without `python3 -u`
  * host tracing (-d / -trace) gets `-D <log>` automatically
+ * stopping and killing a VM: which lost monitor connections are normal, and a QEMU that ended by itself is reported
  * a quoted command with arguments survives runtests parsing and the
    box/regress.sh -> ssh quoting (printf %q round trip)
 Usage: harnesstest.py [arch]   (arch ignored)
 """
-import os, subprocess, sys
+import contextlib, io, os, shutil, signal, socket, subprocess, sys, tempfile, threading
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import driver
@@ -60,4 +61,94 @@ calls.clear()
 os.environ.pop("RUNTESTS_AUTO_HOSTFWD")  # user-pinned rule: no silent re-pick
 check("hostfwd_pinned_not_retried", not runtests.boot_and_login("aarch64", "tcg", "none", 1, 1) and sum(1 for c in calls if c[0] == "start") == 2)
 runtests.subprocess.run = _real_run
+
+# The monitor of a QEMU that ends: a fake one, with a real process in the place of QEMU.
+tmp = tempfile.mkdtemp(prefix="hmon")
+for name in ("MONITOR_SOCK", "PID_FILE", "QEMU_STDERR_LOG", "SERIAL_SOCK"):
+    setattr(driver, name, os.path.join(tmp, name))
+driver._scratch_home = lambda arch: os.path.join(tmp, "home-" + arch)
+
+
+def fake_qemu(end, code="import time; time.sleep(60)"):
+    """A process as QEMU and a monitor that takes one connection. end: what the monitor does with it."""
+    proc = subprocess.Popen([sys.executable, "-c", code])
+    driver._started[proc.pid] = proc
+    with open(driver.PID_FILE, "w") as f:
+        f.write(str(proc.pid))
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(driver.MONITOR_SOCK)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(driver.MONITOR_SOCK)
+    srv.listen(1)
+
+    def serve():
+        c, _ = srv.accept()
+        with srv, c:
+            end(c, proc)
+    threading.Thread(target=serve, daemon=True).start()
+    return proc
+
+
+def answer(c, proc):
+    c.sendall(b"QEMU 10 monitor\r\n(qemu) ")
+    c.recv(100)
+    c.sendall(b"info x\r\nfine\r\n(qemu) ")
+
+
+def reset_after_command(c, proc):   # closing with unread bytes in the socket resets a unix connection
+    c.sendall(b"QEMU 10 monitor\r\n(qemu) ")
+    c.recv(1)
+    proc.kill()
+
+
+def close_after_command(c, proc):
+    c.sendall(b"QEMU 10 monitor\r\n(qemu) ")
+    c.recv(100)
+    proc.kill()
+
+
+def close_before_command(c, proc):
+    proc.terminate()
+
+
+def outcome(fn, *a):
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        try:
+            return fn(*a), out.getvalue()
+        except (Exception, SystemExit) as e:
+            return e, out.getvalue()
+
+
+def lost(r, sent):
+    return isinstance(r, driver.MonitorLost) and r.sent == sent
+
+
+fake_qemu(answer).kill()
+check("monitor_answer_is_returned", outcome(driver._monitor_send, "info x")[0] == "fine")
+for name, end in (("reset", reset_after_command), ("close", close_after_command)):
+    fake_qemu(end)
+    r, out = outcome(driver.cmd_stop)
+    check(f"stop_accepts_a_{name}_after_quit", r is None and "QEMU stopped." in out and not os.path.exists(driver.PID_FILE))
+    fake_qemu(end)
+    check(f"{name}_during_another_command_is_an_error", lost(outcome(driver._monitor_send, "system_reset")[0], True))
+fake_qemu(close_before_command)
+r, _ = outcome(driver.cmd_stop)
+check("stop_reports_a_monitor_closed_before_quit", isinstance(r, RuntimeError) and "ended by itself, signal 15" in str(r))
+check("and_leaves_nothing_behind", not os.path.exists(driver.PID_FILE) and not os.path.exists(driver.MONITOR_SOCK))
+fake_qemu(close_before_command)
+check("closed_before_another_command_is_an_error", lost(outcome(driver._monitor_send, "info x")[0], False))
+
+p = fake_qemu(answer)
+seen = []
+check("hard_kill_of_a_running_qemu", driver.hard_kill(lambda: seen.append(1)) is None and seen == [1] and p.returncode == -signal.SIGKILL)
+check("stop_after_a_hard_kill_has_nothing_to_do", outcome(driver.cmd_stop) == (None, "QEMU not running.\n"))
+with open(driver.QEMU_STDERR_LOG, "w") as f:
+    f.write("assertion failed")
+for name, code, want in (("that_powered_off", "", "exit code 0"), ("that_crashed", "import os; os.abort()", "signal 6")):
+    p = fake_qemu(answer, code)
+    p.wait()
+    r = driver.hard_kill()
+    check(f"hard_kill_reports_a_qemu_{name}", f"ended by itself, {want}" in str(r) and "assertion failed" in str(r))
+check("hard_kill_reports_that_none_was_started", "no QEMU to kill" in str(driver.hard_kill()))
+shutil.rmtree(tmp)
 sys.exit(1 if fails else 0)

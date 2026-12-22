@@ -22,10 +22,8 @@ import hashlib
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
-import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -137,11 +135,12 @@ def main():
                 logged[c] = f.read().count(b"unmount: umount checkpoint failed") - sum(logged.values())
             m = re.search(r"TAILINJ op=(\w+) fired=(\d+)", o)
             res.append((c, m, o))
-        pid = driver._qemu_pid()
-        if pid:
-            os.kill(pid, signal.SIGKILL)
-            time.sleep(1)
-        driver.cmd_stop()
+        why = driver.hard_kill()
+        if why:
+            fails += 1
+            names.append("hard kill")
+            failed.append("FAIL " + why)
+            print(failed[-1], flush=True)
         for c, m, o in res:
             site, n, op = cases[c]
             if not m:

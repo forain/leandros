@@ -14,10 +14,8 @@ Exit 0 iff every claim survived and the log lines were present.
 import imgclone
 import os
 import hostclean
-import signal
 import subprocess
 import sys
-import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -142,11 +140,9 @@ def main(argv):
             else:
                 check("nvme sent a Flush command", "first Flush command" in log, log.strip()[-120:])
                 check("nvme set FUA on a write", "first FUA write" in log, log.strip()[-120:])
-        pid = driver._qemu_pid()
-        if pid:
-            os.kill(pid, signal.SIGKILL)
-            time.sleep(1)
-        driver.cmd_stop()
+        why = driver.hard_kill()
+        if why:
+            fails.append(why)
         check(f"iter{it}: the fsync was acknowledged", "CLAIM b" in text, text.strip()[-80:])
     print("blkflushtest: " + ("PASS" if not fails else f"FAIL {fails}"))
     return 0 if not fails else 1

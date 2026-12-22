@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""hostunittest - `cargo test` of every stand-alone host test crate (drivers/*-tests, servers/*-tests, ...).
+"""hostunittest - `cargo test` of every stand-alone host test crate (drivers/*-tests, servers/*-tests, ...), and
+harnesstest.py, the unit tests of the harness itself.
 
 These crates include kernel sources verbatim and are in no workspace, so no build compiles them: four of them had
 stopped compiling unnoticed. Host only, no boot.
@@ -39,6 +40,12 @@ def main():
         ok = r.returncode == 0 and n > 0
         print(f"{'PASS' if ok else 'FAIL'} hostunit_{c.replace('/', '_')} ({n} passed)", flush=True)
         if not ok:
+            bad += 1
+            print(r.stdout[-2500:] + r.stderr[-1500:])
+    if not args:
+        r = subprocess.run([sys.executable, os.path.join(HERE, "harnesstest.py")], capture_output=True, text=True, errors="replace")
+        print(f"{'PASS' if r.returncode == 0 else 'FAIL'} hostunit_harnesstest ({r.stdout.count(chr(10) + 'PASS ')} passed)", flush=True)
+        if r.returncode:
             bad += 1
             print(r.stdout[-2500:] + r.stderr[-1500:])
     return 1 if bad else 0
