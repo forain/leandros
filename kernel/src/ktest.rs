@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 23] = ["mkwrite", "msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback"];
+const EXTRA: [&str; 24] = ["vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -103,6 +103,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "blkfua" => t_blkfua(),
             "pinrace" => t_pinrace(),
             "kvalow" => t_kvalow(),
+            "vheap" => t_vheap(),
             "kmodflush" => t_kmodflush(),
             "tlback" => t_tlback(),
             "irqpanic" => t_irqpanic(),
@@ -1374,6 +1375,134 @@ fn t_kvalow() -> T {
     if let Some(b) = big { kva::iounmap(b); }
     kva::drain(true);
     t.check(kva::parked_frames() == base, "the parked unmap is released by the drain");
+    t
+}
+
+// ── vheap: heap blocks made of scattered pages ─────────────────────────────
+
+static VH_PTR: AtomicUsize = AtomicUsize::new(0);
+static VH_IRQ: AtomicU32 = AtomicU32::new(0);
+const VH_IRQ_SIZE: usize = 300 * 4096;
+/// In IRQ context: a new block is refused, giving one back works.
+extern "C" fn vh_irq_cb(_c: usize) {
+    let refused = mm::vheap::alloc(8192).is_none();
+    let p = VH_PTR.swap(0, Ordering::AcqRel);
+    if p != 0 { unsafe { mm::vheap::free(p as *mut u8, VH_IRQ_SIZE); } }
+    VH_IRQ.store(1 | (refused as u32) << 1, Ordering::Release);
+}
+
+static VH_BAD: AtomicU32 = AtomicU32::new(0);
+static VH_DONE: AtomicU32 = AtomicU32::new(0);
+/// Blocks of changing size, each word of each page stamped and checked: a stale translation or a block given out twice shows.
+fn vh_stress(id: usize) {
+    for round in 0..1000usize {
+        let n = 2 + (round * 7 + id * 3) % 15;
+        let Some(p) = mm::vheap::alloc(n * 4096) else { VH_BAD.fetch_add(1, Ordering::Relaxed); continue };
+        let w = p as *mut usize;
+        let stamp = |i: usize| id << 48 | round << 24 | i;
+        for i in (0..n * 512).step_by(64) { unsafe { w.add(i).write_volatile(stamp(i)); } }
+        if round % 16 == 0 { kthread::yield_now(); }
+        for i in (0..n * 512).step_by(64) { if unsafe { w.add(i).read_volatile() } != stamp(i) { VH_BAD.fetch_add(1, Ordering::Relaxed); break; } }
+        unsafe { mm::vheap::free(p, n * 4096); }
+    }
+    VH_DONE.fetch_add(1, Ordering::Release);
+}
+
+fn t_vheap() -> T {
+    use mm::vheap::{self, phys_of};
+    const P: usize = 4096;
+    let mut t = T::new("vheap");
+    let settle = || { let t0 = now(); while { vheap::purge(true); vheap::stats()[6] != 0 } && now() - t0 < 5_000_000_000 { kthread::msleep(2); } };
+    // Pages the window's code holds, whatever the rest of the system does meanwhile.
+    let own = || { let mut n = 0isize; mm::buddy::site_census(&mut |f, _, live, _| if f.ends_with("vheap.rs") { n += live; }); n };
+    settle();
+    let base = vheap::stats();
+    // Contents, addresses, guard page. A neighbour of the block's pages is held so that they are not all adjacent.
+    let mut held = Vec::new();
+    let mut found = None;
+    for _ in 0..64 {
+        let Some(p) = vheap::alloc(4 * P + 1) else { break };
+        let v = p as usize;
+        if (1..5).any(|i| phys_of(v + i * P) != phys_of(v).map(|a| a + i * P)) { found = Some(v); break; }
+        held.push(p);
+        held.push(vheap::alloc(P).unwrap_or(core::ptr::null_mut()));
+    }
+    t.check(found.is_some(), "a block of 5 pages that are not adjacent");
+    let Some(v) = found else { return t };
+    for i in 0..5 * 512 { unsafe { (v as *mut usize).add(i).write_volatile(i ^ 0x5a5a); } }
+    t.check((0..5 * 512).all(|i| phys_of(v + i * 8).map_or(false, |a| unsafe { (mm::phys_to_virt(a) as *const usize).read_volatile() } == i ^ 0x5a5a)),
+        "each page is where the page tables say");
+    t.check(phys_of(v + 5 * P).is_none(), "an unmapped page follows the block");
+    let r0 = vheap::stats()[7];
+    t.check(mm::virt_to_phys_range(v + P + 16, 100) == phys_of(v + P + 16), "physical address of a range inside one page");
+    t.check(vheap::stats()[7] == r0, "that is not refused");
+    t.check(mm::virt_to_phys_range(v, 5 * P).is_none() && vheap::stats()[7] == r0 + 1, "a range over pages that are not adjacent is refused and counted");
+    t.check(crate::kmod::exports::virt_to_phys_for_test(v) == u64::MAX && vheap::stats()[7] == r0 + 2, "a module gets no physical address");
+    // Free: nothing comes back before the flush is confirmed.
+    vheap::set_hold(true);
+    unsafe { vheap::free(v as *mut u8, 4 * P + 1); }
+    vheap::purge(true);
+    let pend = vheap::stats()[6];
+    let other = vheap::alloc(4 * P + 1);
+    t.check(phys_of(v).is_none() && pend >= 5 && other.map_or(false, |o| o as usize != v),
+        "until the flush is confirmed the pages stay and the address is not used again");
+    vheap::set_hold(false);
+    if let Some(o) = other { unsafe { vheap::free(o, 4 * P + 1); } }
+    for (i, p) in held.drain(..).enumerate() { if !p.is_null() { unsafe { vheap::free(p, if i % 2 == 0 { 4 * P + 1 } else { P }); } } }
+    settle();
+    t.check(vheap::stats()[6] == 0 && vheap::stats()[2] == base[2], "all given back after the flush");
+    // Interrupt context.
+    let big = vheap::alloc(VH_IRQ_SIZE);
+    t.check(big.is_some(), "a block of 300 pages");
+    VH_PTR.store(big.map_or(0, |p| p as usize), Ordering::Release);
+    let tm = HrTimer::new(vh_irq_cb, 0, TimerMode::Irq);
+    tm.start(2_000_000, 0);
+    let t0 = now();
+    while VH_IRQ.load(Ordering::Acquire) == 0 && now() - t0 < 1_000_000_000 { kthread::msleep(2); }
+    let s = vheap::stats();
+    t.check(VH_IRQ.load(Ordering::Acquire) == 3 && s[5] == base[5] + 1, "in an interrupt: a new block is refused and counted, freeing works");
+    // Freeing with a spin lock held does not sleep, and the pages do not pile up although nobody there may wait for a flush.
+    {
+        let l = KSpinLock::new(0u32);
+        let v0 = irqctx::sleep_violations();
+        let late = || mm::paging::tlbstat::TIMEOUTS.load(Ordering::Relaxed);
+        let (l0, mut most) = (late(), 0);
+        for _ in 0..40 {
+            let Some(p) = vheap::alloc(VH_IRQ_SIZE) else { break };
+            let g = l.lock();
+            unsafe { vheap::free(p, VH_IRQ_SIZE); }
+            drop(g);
+            most = most.max(vheap::stats()[6]);
+            kthread::msleep(1);
+        }
+        t.check(irqctx::sleep_violations() == v0 && (most <= 900 || late() != l0),
+            &format!("40 x 300 pages freed under a spin lock: no sleep, at most {} pages wait ({} flushes a CPU did not answer in time)", most, late() - l0));
+    }
+    settle();
+    t.check(vheap::stats()[6] == 0, "blocks freed in atomic context are collected later");
+    // The window is limited: the last requests fail, and work again after blocks are given back.
+    let f0 = vheap::stats()[4];
+    let mut all = Vec::new();
+    // About 1 GiB of memory nobody touched before (the host may have to find each page) and back: in steps, others run in between.
+    while let Some(p) = vheap::alloc(16 << 20) { all.push(p); if all.len() == 1024 { break; } kthread::msleep(1); }
+    let n = all.len();
+    t.check(n > 0 && n < 1024 && vheap::stats()[4] > f0, &format!("the window or memory runs out with an ordinary failure ({} x 16 MiB)", n));
+    for p in all { unsafe { vheap::free(p, 16 << 20); } kthread::msleep(1); }
+    settle();
+    let again = vheap::alloc(16 << 20);
+    t.check(again.is_some(), "after that a large block works again");
+    if let Some(p) = again { unsafe { vheap::free(p, 16 << 20); } }
+    settle();
+    // Four threads, 1000 rounds each.
+    let own0 = own();
+    for id in 1..=4usize { if kthread::spawn("vheapt", move || vh_stress(id)).is_none() { VH_DONE.fetch_add(1, Ordering::Release); VH_BAD.fetch_add(1, Ordering::Relaxed); } }
+    let t0 = now();
+    while VH_DONE.load(Ordering::Acquire) < 4 && now() - t0 < 60_000_000_000 { kthread::msleep(5); }
+    settle();
+    let (bad, done, s) = (VH_BAD.load(Ordering::Relaxed), VH_DONE.load(Ordering::Acquire), vheap::stats());
+    let lost = own() - own0;
+    t.check(bad == 0 && done == 4, &format!("4 threads x 1000 rounds: contents right ({} wrong, {} threads done)", bad, done));
+    t.check(s[2] == base[2] && s[6] == 0 && lost == 0, &format!("no page lost ({} live, {} pending, {} more pages in use)", s[2] as isize - base[2] as isize, s[6], lost));
     t
 }
 

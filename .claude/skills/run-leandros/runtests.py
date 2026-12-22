@@ -76,6 +76,7 @@ Options:
                              ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
                              mkwrite  host:mkwritetest.py alone (ktest=mkwrite: the sleeping page_mkwrite protocol of shared file mappings; opt-in)
                              kstackguard host:kstackguardtest.py alone (ktest=kstackguard: guarded kernel stacks; opt-in)
+                             vheap    host:vheaptest.py alone (ktest=vheap: heap blocks made of scattered pages; opt-in)
                              kvalow   host:kvalowtest.py alone (ktest=kvalow: kva page tables under memory pressure with an unmap parked; opt-in)
                              kmodflush host:kmodflushtest.py alone (ktest=kmodflush: module window unmap from a process root flushes every CPU; opt-in)
                              tlback   host:tlbacktest.py alone (ktest=tlback: the TLB-flush ack runs with IRQs masked; opt-in)
@@ -501,6 +502,7 @@ ALONENEW = [
                 "host:kstackracetest.py",
                 "host:tlbacktest.py",
                 "host:kvalowtest.py",
+                "host:vheaptest.py",
                 "host:ksyncsleeptest.py",
                 "host:ksynctest.py",
                 "host:linkmontest.py",
@@ -1028,6 +1030,8 @@ SUITES = {
     "killmt": ["/bin/killmt 40 proclife", "/bin/pthreadtest churn 5000", "/bin/futextest", "/bin/sigtest", "/bin/sigtest2"],  # threads killed or exec'd while siblings are inside the kernel
     "fposbench": ["/bin/fpostest -b /home"],  # speed test: ns per read/write/lseek/dup/close/fork/mmap/pipe on f2fs, alone, with a dup, with a second thread
     "oomsig": ["/bin/oomtest sigorder"],  # signals while no two pages in a row can be allocated (kmem.failinj=1, set below); also in regress
+    "oomkfragrep": ["/bin/oomtest kfrag"] * 10,  # ten times in one boot: each round starts with the fragmentation the last one left. Opt-in.
+    "oomkscatter": ["/bin/oomtest kscatter"],  # lane memfrag: no contiguous block for the kernel heap: VMA table above 512 KiB, fork, 1000 rounds, every page of a block refused once (kmem.failinj=1, set below)
     "oomkslow": ["/bin/oomtest kslow"],  # lane kallocpol: the allocator slow path fires (waits, kills the hog, succeeds) and stays out of atomic contexts (kmem.failinj=1, set below)
     "oomknofail": ["/bin/oomtest knofail"],  # lane nofailmm: the nofail scope: pool used / empty / refill fails / atomic context, and the same probes with scopes off must fail (kmem.failinj=1, set below)
     "procseq": ["/bin/oomtest procseq"],  # lane procbuf: /proc files made in page-sized pieces: same text for any read size, long tables whole, ENOMEM not panic (kmem.failinj=1, set below); also in regress
@@ -1134,6 +1138,7 @@ SUITES = {
     # lane stackguard: guarded kernel stacks (ktest=kstackguard) and a deliberate overflow report (ktest=stackoverflow). Opt-in.
     "kstackguard": ["host:kstackguardtest.py"],
     "stackoverflow": ["host:stackoverflowtest.py"],
+    "vheap": ["host:vheaptest.py"],  # lane memfrag: ktest=vheap, heap blocks made of scattered pages (mm::vheap). Opt-in.
     "kvalow": ["host:kvalowtest.py"],  # lane tlbfix: ktest=kvalow, kva page tables under memory pressure with an unmap parked. Opt-in.
     "kmodflush": ["host:kmodflushtest.py"],  # lane tlbfix: ktest=kmodflush, module window unmap from a process root reaches CPUs idling on the kernel root. Opt-in.
     "tlback": ["host:tlbacktest.py"],  # lane tlbfix: ktest=tlback, the TLB-flush ack runs with IRQs masked (x86_64). Opt-in.
@@ -2095,6 +2100,8 @@ SMALL_RAM = {
     "oomfloor": "1G",
     "oomkheap": "1G",
     "oomkfrag": "1G",
+    "oomkfragrep": "1G",
+    "oomkscatter": "1G",
     "oomkslow": "1G",
 }
 
@@ -2265,7 +2272,7 @@ def main(argv, _claimed=False):
         cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
-        cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1")) if n in suites)) or None
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "tasktabinj" in suites and cmdline is None:
         cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs

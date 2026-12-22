@@ -511,7 +511,7 @@ fn chain_alloc(order: usize) -> Option<usize> {
         if order != 0 { return None; }
         let p = crate::kenv::mm::atomic_pool::alloc(4096, 4096)?;
         unsafe { core::ptr::write_bytes(p, 0, 4096); }
-        return Some(crate::kenv::mm::virt_to_phys(p as usize));
+        return crate::kenv::mm::virt_to_phys_range(p as usize, 4096);
     }
     crate::kenv::mm::buddy::alloc(order)
 }

@@ -8568,6 +8568,9 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     for (n, v) in ["taken", "lowest", "waits", "scopes", "fragwaits", "fragrefills", "entered"].iter().zip(mm::slab::nofail::stats()) {
         w.s("\noom_nofail_"); w.s(n); w.s(" "); w.i(v as isize);
     }
+    for (n, v) in ["blocks", "bytes", "live_pages", "peak_pages", "failures", "irq_refused", "pending_pages", "phys_refused"].iter().zip(mm::vheap::stats()) {
+        w.s("\nscattered_heap_"); w.s(n); w.s(" "); w.i(v as isize);
+    }
     w.s("\nlargest_free_order "); w.i(mm::buddy::largest_free_order().map_or(-1, |o| o as isize));
     w.s("\nreserve_pages "); w.i(mm::buddy::reserve_pages() as isize);    w.s("\ntmpfs_pages "); w.i(tmpfs_used_pages() as isize);
     w.s("\ntmpfs_budget_pages "); w.i(tmpfs_budget_pages() as isize);

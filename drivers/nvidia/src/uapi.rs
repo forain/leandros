@@ -904,14 +904,15 @@ fn gem_new(arg: u64, open_id: u32) -> Result<usize, DriverError> {
                 return Err(err(rm_errno(e)));
             }
         };
-        if mm::kva::in_window(cpu) {
+        let phys = if mm::kva::in_window(cpu) { None } else { mm::virt_to_phys_range(cpu, size as usize) };
+        let Some(phys) = phys else {
             // Not the direct map: no single physical base to hand to mmap.
             uerr!("open {}: GEM_NEW sysmem {} KiB is not physically contiguous", open_id, size >> 10);
             let _ = o.c.unmap_cpu(o.dev, mem, cpu as *mut u8);
             let _ = o.c.free(o.dev, mem);
             return Err(err(ENOMEM));
-        }
-        let phys = mm::virt_to_phys(cpu) as u64;
+        };
+        let phys = phys as u64;
         // The direct-map alias stays valid; the RM mapping is not needed.
         let _ = o.c.unmap_cpu(o.dev, mem, cpu as *mut u8);
         (mem, phys)
