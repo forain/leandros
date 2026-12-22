@@ -1430,14 +1430,18 @@ def _build_raspi4b_cmd():
 
 
 def _pid_alive(pid):
-    """True while pid is a live process; a zombie (killed, parent not yet reaped it) is gone for our purposes."""
+    """True while pid is a live process; a zombie (killed, parent not yet reaped it) is gone for our purposes,
+    but only when its other threads are gone too: the first thread of a killed QEMU can be a zombie while the
+    others still exit, and the disk images stay locked until the last one has closed them."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     try:
         with open(f"/proc/{pid}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+            if f.read().rsplit(")", 1)[1].split()[0] != "Z":
+                return True
+        return len(os.listdir(f"/proc/{pid}/task")) > 1
     except (OSError, IndexError):
         return True
 
@@ -1502,6 +1506,9 @@ def _read_serial_until(sentinel, timeout=120, at_prompt=False):
                         return buf.decode("utf-8", errors="replace")
                 except BlockingIOError:
                     pass
+                except ConnectionResetError:
+                    print("serial connection reset (QEMU exited)", file=sys.stderr)
+                    break
             elif _qemu_pid() is None:
                 print("ERROR: QEMU died during boot", file=sys.stderr)
                 return None
