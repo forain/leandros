@@ -9,7 +9,7 @@ one failure injected through /proc/sys/vm/failnth:
   f2fstail    a buffer of the snapshot cannot be allocated (1: the tail, 2: the journal index): the emergency commit must
               write a full tail
   f2fswb, blkbatch  the lists of the write batch cannot grow, in a checkpoint of over 1200 journaled blocks ("big"): it
-              must be written in parts
+              must be written in parts. On an NVMe disk: only a device that queues writes gets a batch
   f2fstailio  (boot with f2fs.cpfail=2, every commit is an emergency one) a write of a tail block fails: that commit must
               not land when the retry fails too ("N+": the N-th and every later write; 1 is a summary, 7 the footer), and
               must be whole when the retry works
@@ -40,7 +40,7 @@ linuxtool.install_infra_hook()
 
 ROUNDS, FILES, BLOCKS, BIG = 5, 40, 3, 2400   # userland/f2fstest/src/tailinj.rs
 BOOTS = [
-    ("mm.failinj=1", [("none", 0, "umount"), ("none", 0, "sync"), ("f2fstail", 1, "umount"), ("f2fstail", 1, "sync"),
+    ("mm.failinj=1 nvme.rw=1", [("none", 0, "umount"), ("none", 0, "sync"), ("f2fstail", 1, "umount"), ("f2fstail", 1, "sync"),
                       ("f2fstail", 2, "umount"), ("f2fstail", 2, "bigsync"), ("f2fswb", "1+", "bigumount"), ("f2fswb", "8+", "bigsync"),
                       ("blkbatch", "1+", "bigsync")]),
     ("mm.failinj=1 f2fs.cpfail=2", [("none", 0, "umount"), ("f2fstailio", 7, "umount"), ("f2fstailio", 1, "sync"),
@@ -102,7 +102,7 @@ def main():
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out)
     hostclean.track(out, glob="/tmp/f2fstail-*")
-    fails, names = 0, []
+    fails, names, failed = 0, [], []
     base_extra = os.environ.get("LEANDROS_QEMU_EXTRA", "")
     for b, (cmdline, cases) in enumerate(BOOTS):
         extra, imgs = base_extra, []
@@ -111,7 +111,10 @@ def main():
             subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img, "--size", "64M"],
                            check=True, stdout=subprocess.DEVNULL)
             set_label(img, f"tail{b}{c}")
-            pci = f"virtio-blk-pci,drive=tl{c}" + (",disable-legacy=on" if arch == "aarch64" else "")
+            if cases[c][0] in ("f2fswb", "blkbatch"):
+                pci = f"nvme,drive=tl{c},serial=tail{c}"
+            else:
+                pci = f"virtio-blk-pci,drive=tl{c}" + (",disable-legacy=on" if arch == "aarch64" else "")
             extra += f" -drive if=none,id=tl{c},format=raw,file={img} -device {pci}"
             imgs.append(img)
         os.environ["LEANDROS_QEMU_EXTRA"] = extra.strip()
@@ -155,8 +158,13 @@ def main():
                     bad.append(f"the operation said {m.group(1)}")
             fails += bool(bad)
             names += [f"{site}/{n}/{op}"] if bad else []
-            print(f"tail {site} n={n} {op}{' (emergency commits)' if b else ''}: {'FAIL ' + '; '.join(bad) if bad else 'PASS'}"
-                  + (f" ({m.group(0)})" if m else ""), flush=True)
+            # Failures again at the end: the harness shows only the last lines.
+            line = (f"tail {site} n={n} {op}{' (emergency commits)' if b else ''}: {'FAIL ' + '; '.join(bad) if bad else 'PASS'}"
+                    + (f" ({m.group(0)})" if m else ""))
+            print(line, flush=True)
+            if bad:
+                failed.append(line)
+    print("\n".join(failed))
     print("F2FSTAIL: " + ("PASS" if not fails else f"FAIL {fails}: " + " ".join(names)))
     return 1 if fails else 0
 

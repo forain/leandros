@@ -645,7 +645,7 @@ SUITES = {
                 "if [ \"$(uname -m)\" = aarch64 ]; then drmsmoke --arm-v3d && MESA_LOADER_DRIVER_OVERRIDE=v3d kmscube -c 30; __k=$?; drmsmoke --disarm-v3d; test $__k = 0; fi",
                 "/bin/timertest", "/bin/vdsotest", "/bin/jobtest", "/bin/waittest",
                 "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/tcpresv", "/bin/pcachetest",
-                "/bin/oomtest failsites",
+                "/bin/oomtest failsites", "/bin/oomtest sigorder",
                 "/bin/procmax", "/bin/syscalltest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", OVLREUSE, "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
                 # A real GLib GFileMonitor (musl, ports/pipewire/gfilemon.c) over inotify on tmpfs + f2fs (lane filemon).
                 "/usr/bin/gfilemon /run /root",
@@ -995,7 +995,7 @@ SUITES = {
     "wrbench": ["/bin/oomtest wrbench"],  # lane bufwait perf gate: buffered write MB/s (tmpfs, f2fs), no pressure
     "oomkheap": ["/bin/oomtest kheap_pressure"],  # lane kallocpol: kernel-heap OOM with a hog holding the rest (1G guest, like oomtest)
     "oomkfrag": ["/bin/oomtest kfrag"],  # lane kpanic78k: fragmented memory + kernel heap pressure: socket table growth, big /proc reads, poll, exec, mmap answer data or ENOMEM, no panic  # NAMED ONLY (not in the default oomtest set): the worker still often dies of SIGSEGV when its map passes 340 MiB (87040 pages): the PageVec chunk table then needs more than one contiguous page = card oomaudit-l3-l7 (L6)
-    "oomsig": ["/bin/oomtest sigfrag"],  # 2000 signals with no two free pages next to each other (the arm64 signal frame is larger than a page)
+    "oomsig": ["/bin/oomtest sigorder"],  # signals while no two pages in a row can be allocated (kmem.failinj=1, set below); also in regress
     "oomkslow": ["/bin/oomtest kslow"],  # lane kallocpol: the allocator slow path fires (waits, kills the hog, succeeds) and stays out of atomic contexts (kmem.failinj=1, set below)
     "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing, run under quiet.sh hold
     "kallocsmoke": ["/bin/forktest", "/bin/exectest", "/bin/pipebw", "/bin/epolltest", "/bin/mqtest"],  # lane kallocpol: fork/exec, pipe, epoll, mq without the whole regress
@@ -2050,7 +2050,6 @@ SMALL_RAM = {
     "oomfloor": "1G",
     "oomkheap": "1G",
     "oomkfrag": "1G",
-    "oomsig": "1G",
     "oomkslow": "1G",
 }
 
@@ -2221,7 +2220,7 @@ def main(argv, _claimed=False):
         cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
-        cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1")) if n in suites)) or None
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1")) if n in suites)) or None
     if "tasktabinj" in suites and cmdline is None:
         cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs
     if "pidnszap" in suites and cmdline is None:
@@ -2252,7 +2251,7 @@ def main(argv, _claimed=False):
     if ("vdec" in suites or "v4l2comp" in suites or "regress" in suites) and "vdec.test" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "vdec.test=1") if x)
     if "regress" in suites and "mm.failinj" not in (cmdline or ""):
-        cmdline = " ".join(x for x in (cmdline, "mm.failinj=1") if x)  # /proc/sys/vm/failnth for oomtest failsites; idle until written
+        cmdline = " ".join(x for x in (cmdline, "mm.failinj=1 kmem.failinj=1") if x)  # the files oomtest failsites and sigorder write; idle until then
     if "uvc" in suites and "uvc.fake" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "uvc.fake=1 modules.load=uvc") if x)
     if "i915infence" in suites and cmdline is None:
