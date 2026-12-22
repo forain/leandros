@@ -35,6 +35,9 @@ fails = []
 # The guest is QEMU `virt`: each has to refuse to load before it touches an address.
 PI_MODS = ("sdhci", "v3d", "rpi_hevc", "bcm2711_thermal", "macb", "hdmi_audio")
 SDHCI_PI4 = 0xFE300000
+# The ones that check the board themselves (macb and hdmi_audio wait for a device the kernel announces). Their ENODEV alone
+# proves nothing: a read of an address with no device can return 0 (HVF, KVM), and the driver then gives up with ENODEV too.
+PI_CHECKED = ("sdhci", "v3d", "rpi_hevc", "bcm2711_thermal")
 
 
 def openrm_lib():
@@ -144,19 +147,25 @@ def main():
               " ".join(f"{x:08x}" for x in w[8:]) if w else "no memory there")
 
     def pi_mods(mem):
-        """Load every Pi module twice. 1G: nothing is behind the Pi 4 registers, so any access is a fault. 4G: they are
-        ordinary RAM, where a write goes unnoticed. sdhci is in modules/BOOT, so the boot has already loaded it once."""
+        """Load every Pi module twice. sdhci reaches the Pi 4 registers through the kernel's RAM mapping: with 1G there is no
+        RAM and an access faults, with 4G it is ordinary RAM and a write goes unnoticed. It is in modules/BOOT, so the boot
+        has already loaded it once. The Pi 5 addresses of the others are never RAM here and an access need not fault: the
+        proof for them is the board check's log line, which it writes before the driver maps anything."""
         if mem == "4G":
             pi4_untouched("after the boot-time load")
         else:
             check(f"{mem}: nothing at 0x{SDHCI_PI4:x}", phys(SDHCI_PI4, 16) is None)
         for mod in PI_MODS:
             for i in (1, 2):
-                o = run(f"kmodctl load {mod}; echo LD_RC=$?; n=$(grep '^{mod} ' /proc/modules | wc -l); echo LISTED=$((n)); echo SM_END")
+                refused = f"dmesg | grep -c '.kmod {mod}. .*wrong board: .*no register touched'"
+                o = run(f"a=$({refused}); kmodctl load {mod}; echo LD_RC=$?; n=$(grep '^{mod} ' /proc/modules | wc -l); b=$({refused}); "
+                        "echo REFUSED=$((b-a)); echo LISTED=$((n)); echo SM_END")
                 check(f"{mem}: {mod} #{i} on a machine that is no Pi: ENODEV, not listed",
                       "No such device" in o and "LISTED=0" in o, o.strip()[-300:])
                 if "LISTED=" not in o:
                     return   # the guest died in the load: do not wait out the timeouts of the rest
+                if mod in PI_CHECKED:
+                    check(f"{mem}: {mod} #{i} refused by its board check", re.search(r"REFUSED=1\b", o) is not None, o.strip()[-120:])
                 if mod == "sdhci" and mem == "4G":
                     pi4_untouched(f"after load #{i}")
         o = run("cat /proc/uptime; echo ALIVE_END")

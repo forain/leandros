@@ -2848,10 +2848,7 @@ fn decide_grant(_d: &SdhciDevice) -> bool {
 pub fn init() {
     // The address is a constant of this build, but the module can be loaded into any kernel: on QEMU `virt` the Pi 4
     // address is ordinary RAM (or unmapped). Ask for the board first; no device is registered then (module: -ENODEV).
-    if !crate::kenv::board_is(SDHCI_SOC) {
-        crate::kenv::pci::serial_debug("[sdhci] not this driver's board: no register touched\n");
-        return;
-    }
+    if !crate::kenv::board_is(SDHCI_SOC) { return; }
     let virt_base = mm::phys_to_virt(SDHCI_BASE);
     // The table is built locally and published at the end (the descriptors
     // are Copy): `DEVICES` is never held across bring-up I/O. `HOST` owns
