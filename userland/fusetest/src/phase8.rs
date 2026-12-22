@@ -21,8 +21,9 @@ unsafe fn ovl_syncfs(opts: &[u8]) -> isize {
     r
 }
 
-/// A daemon whose root holds the file "hang" (node 2); it never answers the OPEN of it.
-unsafe fn daemon8(fd: i32) -> ! {
+/// A daemon whose root holds the files "hang" (node 2: its OPEN is never answered), "rhang" (3: its READs are never
+/// answered) and "stream" (4: the same, opened with FOPEN_STREAM; WRITEs are answered).
+pub(super) unsafe fn daemon8(fd: i32) -> ! {
     static mut REQ: [u8; 70000] = [0; 70000];
     static mut OUT: [u8; 256] = [0; 256];
     let at = |b: &mut [u8], n: u64| { p64(b, 0, n); p32(b, 60, if n == 1 { 0o040755 } else { 0o100644 }); p32(b, 64, 1); p32(b, 80, 4096); };
@@ -37,9 +38,12 @@ unsafe fn daemon8(fd: i32) -> ! {
         match op {
             26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 31); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 20, 65536); blen = 64; }
             2 | 36 | 42 => continue,
-            1 => if node == 1 && &rq[40..] == b"hang\0" { p64(&mut out[16..], 0, 2); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000); at(&mut out[56..], 2); blen = 128; } else { err = -2; },
+            1 => if let (1, Some(i)) = (node, [&b"hang\0"[..], b"rhang\0", b"stream\0"].iter().position(|x| *x == &rq[40..])) { p64(&mut out[16..], 0, 2 + i as u64); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000); at(&mut out[56..], 2 + i as u64); blen = 128; } else { err = -2; },
             3 => { p64(&mut out[16..], 0, 1000); at(&mut out[32..], node); blen = 104; }
             14 if node == 2 => continue,
+            15 => continue,
+            16 => { p32(&mut out[16..], 0, u32at(rq, 40 + 16)); blen = 8; }
+            14 if node >= 3 => { p64(&mut out[16..], 0, 1); p32(&mut out[16..], 8, if node == 4 { 1 | 16 } else { 1 }); blen = 16; }
             14 | 27 => { p64(&mut out[16..], 0, 1); blen = 16; }
             17 => { p32(&mut out[16..], 40, 4096); p32(&mut out[16..], 44, 255); blen = 80; }
             28 | 25 | 18 | 29 | 38 => {}
@@ -51,7 +55,7 @@ unsafe fn daemon8(fd: i32) -> ! {
 }
 
 /// Wait for a child for at most `ms`; its exit status, or -1 (still running).
-unsafe fn wait_ms(pid: i32, ms: u32) -> i32 {
+pub(super) unsafe fn wait_ms(pid: i32, ms: u32) -> i32 {
     let mut st = 0i32;
     for _ in 0..ms / 10 { if wait4(pid, &mut st, 1, core::ptr::null_mut()) == pid { return (st >> 8) & 0xff; } usleep(10_000); }
     -1

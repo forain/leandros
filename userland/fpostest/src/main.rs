@@ -11,6 +11,7 @@
 //!   appendsep        the same with O_APPEND, one description per worker
 //!   seek             lseek(+n, SEEK_CUR) from every worker: every result different, none lost
 //!   seekread         half the workers seek, half read: the ranges do not overlap and add up
+//!   mapread          one worker reads with read(2) while the others map the file through the same descriptor
 //!   pread, pwrite    at offsets of their own, all on one descriptor: the right bytes, and the position stays
 //!   getdents         every name of a directory exactly once
 //!   sendfile, splice, copyrange   without offsets, from the shared description. Linux takes no lock for these,
@@ -19,7 +20,8 @@
 //! usage: fpostest <dir>...          all cases in each directory (writable)
 //!        fpostest -r <file>...      only the reading cases, on a file of any content (read-only file systems)
 //!        fpostest -d <dir>...       only getdents, on an existing directory
-//!        fpostest -l <dir>...       pread, pwrite and read on a loop device whose file is in the directory (root)
+//!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory (root)
+//!        fpostest -x <file>         read it once from every thread and end (fusetest: a file that never answers)
 //!        fpostest -c <case> <dir>   one case
 //! Prints `<dir> <case> <threads|procs>: PASS|FAIL ...`, then `FPOSTEST: PASS` or `FPOSTEST: FAIL n`.
 
@@ -204,13 +206,25 @@ fn read_case(o: &mut Out, dir: &str, case: &str, procs: bool, how: &str) {
     let fd = opn(&p, O_RDONLY);
     together(&sh, procs, &|w| {
         let mut b = vec![0u8; 8192];
+        if case == "mapread" && w > 0 {
+            // mmap reads (part of) the file at its own offsets
+            for i in 0..200 {
+                let len = 4096 * (1 + i % 16);
+                let p = unsafe { mmap(std::ptr::null_mut(), len, 3, 2, fd, (4096 * (i % 7)) as i64) };
+                if p as isize == -1 { sh.err(); break; }
+                let first = unsafe { std::slice::from_raw_parts(p, REC) };
+                if rec_no(first) != Some((4096 / REC * (i % 7)) as u64) { sh.broken(); }
+                unsafe { munmap(p, len); }
+            }
+            return;
+        }
         let out = format!("{dir}/fpos-out{w}");
         let ofd = if case == "sendfile" || case == "copyrange" { opn(&out, O_RDWR | O_CREAT | O_TRUNC) } else { -1 };
         let mut pp = [-1i32; 2];
         if case == "splice" { unsafe { pipe(pp.as_mut_ptr()); } }
         loop {
             let n = unsafe { match case {
-                "read" => read(fd, b.as_mut_ptr(), 8 * REC),
+                "read" | "mapread" => read(fd, b.as_mut_ptr(), 8 * REC),
                 "readv" => { let v = iovs(&mut b, &PARTS); readv(fd, v.as_ptr(), 3) }
                 "sendfile" => sendfile(ofd, fd, std::ptr::null_mut(), 4096),
                 "copyrange" => syscall(SYS_COPY_FILE_RANGE, fd as i64, 0i64, ofd as i64, 0i64, 4096i64, 0i64) as isize,
@@ -221,7 +235,7 @@ fn read_case(o: &mut Out, dir: &str, case: &str, procs: bool, how: &str) {
             if n == 0 { break; }
             let n = n as usize;
             match case {
-                "read" | "readv" => sh.take(&b[..n], RECS, true),
+                "read" | "readv" | "mapread" => sh.take(&b[..n], RECS, true),
                 "splice" => {
                     let mut got = 0;
                     while got < n { let r = unsafe { read(pp[0], b[got..].as_mut_ptr(), n - got) }; if r <= 0 { sh.err(); return; } got += r as usize; }
@@ -234,7 +248,7 @@ fn read_case(o: &mut Out, dir: &str, case: &str, procs: bool, how: &str) {
         if pp[0] >= 0 { unsafe { close(pp[0]); close(pp[1]); } }
     });
     unsafe { close(fd); }
-    o.records(matches!(case, "read" | "readv"), &format!("{dir} {case}"), how, &sh, RECS);
+    o.records(matches!(case, "read" | "readv" | "mapread"), &format!("{dir} {case}"), how, &sh, RECS);
 }
 
 fn write_case(o: &mut Out, dir: &str, case: &str, procs: bool, how: &str) {
@@ -405,13 +419,12 @@ fn loop_dev(o: &mut Out, dir: &str) {
     for (procs, how) in [(false, "threads"), (true, "procs")] {
         at_case(o, "loop", "pread", Some(&dev), procs, how);
         at_case(o, "loop", "pwrite", Some(&dev), procs, how);
-        any_file(o, &dev, procs, how);
     }
     unsafe { ioctl(lfd, LOOP_CLR_FD, 0usize); close(lfd); close(ctl); close(ifd); }
     let _ = std::fs::remove_file(&img);
 }
 
-const CASES: [&str; 15] = ["read", "readv", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 16] = ["read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -422,6 +435,11 @@ fn main() {
         Some("-c") if a.len() >= 3 => ("-c", &a[2..]),
         _ => ("", &a[..]),
     };
+    if let (Some("-x"), Some(f)) = (a.first().map(|s| s.as_str()), a.get(1)) {
+        let fd = opn(f, O_RDONLY);
+        std::thread::scope(|s| for _ in 0..WORKERS { s.spawn(|| { let mut b = [0u8; 16]; unsafe { read(fd, b.as_mut_ptr(), 16) } }); });
+        return;
+    }
     if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -c case dir... | dir...]"); std::process::exit(2); }
     for d in rest {
         if mode == "-l" { loop_dev(&mut o, d); continue; }

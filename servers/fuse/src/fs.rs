@@ -656,6 +656,7 @@ fn open_flags(fl: u32, dio_mmap: bool) -> OpenFlags {
     if fl & 1 != 0 { f |= OpenFlags::DIRECT_IO; if dio_mmap { f |= OpenFlags::DIO_MMAP; } }
     if fl & 2 != 0 { f |= OpenFlags::KEEP_CACHE; }
     if fl & 4 != 0 { f |= OpenFlags::NONSEEKABLE; }
+    if fl & 16 != 0 { f |= OpenFlags::STREAM; }
     OpenFlags(f)
 }
 

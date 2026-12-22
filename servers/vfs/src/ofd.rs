@@ -24,7 +24,13 @@
 //! Leaf lock: taken under FD_TABLES / SOCK_TABLES, never held while taking
 //! another lock. The release hook runs after it is dropped.
 
+//!
+//! Position lock (Linux `f_pos_lock`): [`PosLock`], one per slot, held over every call that uses the file position of
+//! a description more than one task can reach (`crate::fd_pos_lock`). It lives outside the table, in chunks that are
+//! never freed, so it can be held across a sleep; a holder or waiter pins the slot against reuse.
+
 use spin::Mutex;
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 
 /// Slots. A full COSMIC session holds a few thousand fds in total; the
 /// table only has to cover the live ones. It grows on demand (OFD_GROW slots
@@ -58,6 +64,75 @@ struct Table {
 
 static OFDS: Mutex<Table> = Mutex::new(Table { s: alloc::vec::Vec::new(), cursor: 0, live: 0 });
 
+pub struct PosLock {
+    m: sched::ksync::KRawMutex,
+    /// Copy of `Slot::refs`, readable without the table lock.
+    refs: AtomicU32,
+    /// Holders and waiters of `m`: the slot is not handed out again before they are gone.
+    pins: AtomicU32,
+}
+
+/// Locks per chunk: one page, the largest size the allocator has without needing several free pages in a row.
+const POS_CHUNK: usize = 4096 / core::mem::size_of::<PosLock>();
+static POS: [AtomicPtr<PosLock>; MAX_OFDS / POS_CHUNK + 1] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_OFDS / POS_CHUNK + 1];
+
+#[inline]
+fn pos_of(i: usize) -> Option<&'static PosLock> {
+    let p = POS.get(i / POS_CHUNK)?.load(Acquire);
+    if p.is_null() { None } else { Some(unsafe { &*p.add(i % POS_CHUNK) }) }
+}
+
+/// Make the locks of slots `..n` exist (table lock held). False: no memory.
+fn pos_ensure(n: usize) -> bool {
+    for c in POS[..n.div_ceil(POS_CHUNK)].iter() {
+        if !c.load(Relaxed).is_null() { continue; }
+        let mut v: alloc::vec::Vec<PosLock> = alloc::vec::Vec::new();
+        if v.try_reserve_exact(POS_CHUNK).is_err() { return false; }
+        for _ in 0..POS_CHUNK {
+            v.push(PosLock { m: sched::ksync::KRawMutex::new(), refs: AtomicU32::new(0), pins: AtomicU32::new(0) });
+        }
+        c.store(v.leak().as_mut_ptr(), Release);
+    }
+    true
+}
+
+#[inline]
+fn pos_refs(i: usize, n: u32) { if let Some(p) = pos_of(i) { p.refs.store(n, Relaxed); } }
+
+/// Is `id` named by more than one descriptor or queued copy? Lock-free; the caller holds the fd table lock over a
+/// descriptor of `id`, so the description is alive.
+#[inline]
+pub(crate) fn pos_shared(id: u32) -> bool {
+    split(id).and_then(|(i, _)| pos_of(i)).map_or(false, |p| p.refs.load(Relaxed) > 1)
+}
+
+/// The position lock of `id`, its slot pinned; [`pos_lock`] takes it and drops the pin. Caller as for [`pos_shared`].
+#[inline]
+pub(crate) fn pos_pin(id: u32) -> Option<&'static PosLock> {
+    let p = pos_of(split(id)?.0)?;
+    p.pins.fetch_add(1, Relaxed);
+    Some(p)
+}
+
+/// Drop the pin of a lock that is not taken after all.
+pub(crate) fn pos_unpin(p: &'static PosLock) { p.pins.fetch_sub(1, Release); }
+
+/// Holds a description's position lock (or nothing, when it was not needed).
+pub struct PosGuard(Option<&'static PosLock>);
+impl PosGuard { pub const NONE: PosGuard = PosGuard(None); }
+impl Drop for PosGuard {
+    #[inline]
+    fn drop(&mut self) { if let Some(p) = self.0 { p.m.unlock(); p.pins.fetch_sub(1, Release); } }
+}
+
+/// Take the lock [`pos_pin`] returned. None: the caller was killed while waiting.
+pub(crate) fn pos_lock(p: &'static PosLock) -> Option<PosGuard> {
+    if p.m.lock_killable() { return Some(PosGuard(Some(p))); }
+    pos_unpin(p);
+    None
+}
+
 static RELEASE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Install the function the last `put` of a watched description calls (the
@@ -86,13 +161,13 @@ fn alloc_with(mnt: u32, mfl: u8) -> u32 {
     let mut t = OFDS.lock();
     // Slot 0 is id 0 ("none") and is never handed out: it stays busy.
     if t.s.is_empty() {
-        if t.s.try_reserve(OFD_GROW).is_err() { return 0; }
+        if t.s.try_reserve(OFD_GROW).is_err() || !pos_ensure(1) { return 0; }
         t.s.push(Slot { refs: u32::MAX, gen: 0, watched: false, pos: 0, mnt: 0, mns: 0, mfl: 0 });
     }
     let n = t.s.len();
     // Every slot busy (slot 0 included): grow instead of a full rescan.
-    if t.live + 1 >= n && n < MAX_OFDS && t.s.try_reserve(OFD_GROW).is_ok() {
-        let m = (n + OFD_GROW).min(MAX_OFDS);
+    let m = (n + OFD_GROW).min(MAX_OFDS);
+    if t.live + 1 >= n && n < MAX_OFDS && t.s.try_reserve(OFD_GROW).is_ok() && pos_ensure(m) {
         t.s.resize(m, Slot { refs: 0, gen: 0, watched: false, pos: 0, mnt: 0, mns: 0, mfl: 0 });
     }
     let n = t.s.len();
@@ -100,8 +175,9 @@ fn alloc_with(mnt: u32, mfl: u8) -> u32 {
         let start = if t.cursor >= 1 && t.cursor < n { t.cursor } else { 1 };
         let mut i = start;
         loop {
-            if t.s[i].refs == 0 {
+            if t.s[i].refs == 0 && pos_of(i).map_or(true, |p| p.pins.load(Acquire) == 0) {
                 t.s[i].refs = 1;
+                pos_refs(i, 1);
                 t.s[i].watched = false;
                 t.s[i].pos = 0;
                 t.s[i].mnt = mnt; t.s[i].mfl = mfl;
@@ -126,7 +202,7 @@ fn alloc_with(mnt: u32, mfl: u8) -> u32 {
 pub fn get(id: u32) {
     if let Some((i, g)) = split(id) {
         let mut t = OFDS.lock();
-        if let Some(e) = t.s.get_mut(i) { if e.gen == g && e.refs != 0 { e.refs += 1; } }
+        if let Some(e) = t.s.get_mut(i) { if e.gen == g && e.refs != 0 { e.refs += 1; pos_refs(i, e.refs); } }
     }
 }
 
@@ -151,6 +227,7 @@ pub fn put_deferred(id: u32) -> (bool, bool) {
     let Some(e) = t.s.get_mut(i) else { return (false, false) };
     if e.gen != g || e.refs == 0 { return (false, false); }
     e.refs -= 1;
+    pos_refs(i, e.refs);
     if e.refs != 0 { return (false, false); }
     e.gen = e.gen.wrapping_add(1) & GEN_MASK;
     let w = core::mem::replace(&mut e.watched, false);
