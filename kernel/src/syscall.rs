@@ -4974,10 +4974,11 @@ fn pread_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize) ->
     // Opened without read access (O_WRONLY), or O_PATH: EBADF on every filesystem.
     const O_WRONLY: u32 = 1;
     const O_PATH: u32 = 0o10000000;
-    if let Some(fl) = vfs::fd_regular_flags(pid, fd) {
-        if fl & O_PATH != 0 || fl & 3 == O_WRONLY { return -9; }
-    }
-    if let Some((port, file_id, _)) = vfs::mounted_file_of(pid, fd) {
+    let closed = |fl: u32| fl & O_PATH != 0 || fl & 3 == O_WRONLY;
+    // One lookup gives a mounted file's slot and flags; only another object is looked up again.
+    let file = vfs::mounted_file_of(pid, fd);
+    if file.map(|f| f.2).or_else(|| vfs::fd_regular_flags(pid, fd)).map_or(false, closed) { return -9; }
+    if let Some((port, file_id, _)) = file {
         if let Some(r) = fscore::fast::pread(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64, pid) { return r; }
         // The filesystem has no direct path: seek/read/seek-back below.
     }

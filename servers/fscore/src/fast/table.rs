@@ -147,6 +147,7 @@ pub fn key_range_of_port(port: u32) -> Option<(u64, u64)> {
     Some((key_of(sb, 0)?, key_of(sb, (1u64 << 40) - 1)?))
 }
 
+#[inline(always)] // as for pwrite
 pub fn pread(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, pid: u32) -> Option<isize> {
     find(port)?.1.pread(port, file_id, dst, len, pos, pid)
 }
