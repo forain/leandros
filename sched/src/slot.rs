@@ -155,26 +155,6 @@ pub struct SchedSlot {
 unsafe impl Sync for SchedSlot {}
 
 impl SchedSlot {
-    const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(0), sb_slow: AtomicU8::new(0), yl: AtomicU8::new(0), on_cpu: AtomicU32::new(0),
-            cpu: AtomicU32::new(0), on_rq: AtomicU32::new(0), gen: AtomicU32::new(0),
-            q_gen: AtomicU32::new(0), weight: AtomicU32::new(0),
-            m_pid: AtomicU32::new(0), m_tgid: AtomicU32::new(0), m_pidns: AtomicU32::new(0),
-            vr: AtomicU64::new(0), vd: AtomicU64::new(0),
-            m_ctx: AtomicUsize::new(0), m_kst: AtomicUsize::new(0), m_pt: AtomicUsize::new(0),
-            m_as: AtomicUsize::new(0), m_sighint: AtomicUsize::new(0), m_seccomp: AtomicUsize::new(0), m_gs: AtomicU64::new(0),
-            m_rseq_addr: AtomicUsize::new(0), m_rseq_sig: AtomicU32::new(0), m_reply: AtomicU32::new(0),
-            ready_since: AtomicU64::new(0), cpu_ns: AtomicU64::new(0), sys_ns: AtomicU64::new(0),
-            sc_ns: AtomicU64::new(0), sc_t0: AtomicU64::new(0), sc_nr: AtomicU32::new(0),
-            run: RunAcct { run_t0: AtomicU64::new(0), run_steal0: AtomicU64::new(0), run_cpu: AtomicU32::new(0), hw: AtomicU64::new(0) },
-            nvcsw: AtomicU64::new(0), nivcsw: AtomicU64::new(0), minflt: AtomicU64::new(0),
-            majflt: AtomicU64::new(0), mm_borrowed: core::sync::atomic::AtomicBool::new(false), io_rd: AtomicU64::new(0), aff: AtomicU64::new(0),
-            ep_cache: core::cell::UnsafeCell::new(None),
-            lm_full: AtomicU8::new(0),
-            lm: core::cell::UnsafeCell::new((0, crate::WakeRing::EMPTY)),
-        }
-    }
 }
 
 /// All zero: lands in .bss (`on_insert` sets the non-zero defaults).

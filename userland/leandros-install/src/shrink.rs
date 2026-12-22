@@ -382,7 +382,7 @@ fn high_files(dev: &str, files: &[(u64, String)], limit: u64, dir: &str) -> Resu
         let mut cur = 0u64;
         let mut max = 0u64;
         let mut noext = vec![];
-        let mut flush = |cur: u64, max: u64, hits: &mut Vec<(u64, String)>| {
+        let flush = |cur: u64, max: u64, hits: &mut Vec<(u64, String)>| {
             if cur != 0 && max >= limit {
                 if let Some((i, p)) = chunk.iter().find(|(i, _)| *i == cur) {
                     hits.push((*i, p.clone()));

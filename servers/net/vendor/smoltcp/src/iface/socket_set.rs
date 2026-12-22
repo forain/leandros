@@ -54,6 +54,7 @@ pub(crate) struct Sched {
 pub(crate) enum Kind {
     Raw = 0,
     Icmp = 1,
+    #[allow(dead_code)] // needs `socket-dns`
     Dns = 2,
     Dhcp = 3,
 }

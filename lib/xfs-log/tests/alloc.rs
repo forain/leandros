@@ -3,7 +3,6 @@
 //! tests/xfs/xfsalloc-test.sh.
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use xfs_core::allocfmt::*;
 use xfs_core::sb::Superblock;
 use xfs_log::*;
 

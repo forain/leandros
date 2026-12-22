@@ -11,8 +11,9 @@
 //! user memory and never blocks), so no hit uses a dead `Serve`.
 //!
 //! Knob `vfs.fast`: 0 off (default), 1 on, 2 verify (the kernel runs the general path on every hit and compares).
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, Release, SeqCst}};
+#[cfg(feature = "kernel")]
+use core::{cell::UnsafeCell, sync::atomic::{AtomicBool, Ordering::Release}};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, SeqCst}};
 
 #[cfg(feature = "kernel")]
 use crate::serve::{Host, Serve};

@@ -94,9 +94,11 @@ pub struct VirtioGpuDevice {
     /// The ISR status byte (`VIRTIO_PCI_CAP_ISR_CFG`). Reading it returns and
     /// clears the queue/config interrupt bits and deasserts INTx; null when
     /// the device did not expose one.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))] // the INTx path
     isr_cfg: *mut u8,
     /// GIC INTID the device's INTx pin is armed on (aarch64), `None` when
     /// completion is left to the tick poller.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))] // the INTx path
     intx: Option<u32>,
     /// Monotonically increasing fence id.  Never reused, never zero: the host
     /// treats fence_id 0 as "no fence" on some paths.
@@ -993,6 +995,7 @@ pub static INTX_SPURIOUS: core::sync::atomic::AtomicU64 = core::sync::atomic::At
 static INTX_INTID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// The ISR status byte, published for the handler, which must reach it without
 /// the device lock (the lock holder is often the very task it interrupted).
+#[cfg(target_arch = "aarch64")]
 static INTX_ISR_PTR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// The INTx handler: a `crate::kenv::irq` line sharer (the PCIe INTx SPIs are
@@ -1443,7 +1446,7 @@ fn wait_sync_unlocked(head: u16, hdr_type: u32) -> bool {
 }
 
 fn wait_sync_unlocked_inner(head: u16, self_reaped: &mut bool, parks: &mut u32) -> bool {
-    use core::sync::atomic::Ordering::{Relaxed, Release, SeqCst};
+    use core::sync::atomic::Ordering::{Relaxed, SeqCst};
     let h = head as usize;
     if h >= CTRLQ_MAX { return false; }
     let window = SpinWindow::new();

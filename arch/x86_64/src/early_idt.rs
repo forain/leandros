@@ -349,7 +349,7 @@ pub unsafe fn fill_hhdm(ranges: &[(u64, u64)], gib_ok: bool, alloc: &mut dyn FnM
 
 /// CPUID.80000001h:EDX[26] -- 1 GiB pages.
 pub fn gib_pages_supported() -> bool {
-    let r = unsafe { core::arch::x86_64::__cpuid(0x8000_0001) };
+    let r = core::arch::x86_64::__cpuid(0x8000_0001);
     r.edx & (1 << 26) != 0
 }
 

@@ -90,7 +90,9 @@ enum HandleKind {
 /// What backs an MSI vector: an x86_64 IDT vector or an aarch64 ITS LPI.
 #[derive(Clone, Copy, Debug)]
 enum MsiId {
+    #[cfg(target_arch = "x86_64")]
     Vec(u8),
+    #[cfg(target_arch = "aarch64")]
     Lpi(u32),
 }
 
@@ -99,6 +101,7 @@ impl IrqHandle {
     pub fn vector(&self) -> Option<u8> {
         match self.kind {
             HandleKind::Vector { vector } => Some(vector),
+            #[cfg(target_arch = "x86_64")]
             HandleKind::Msi { id: MsiId::Vec(v), .. } | HandleKind::MsiX { id: MsiId::Vec(v), .. } => Some(v),
             _ => None,
         }
@@ -110,6 +113,7 @@ impl IrqHandle {
     /// The ITS LPI INTID (aarch64 MSI / MSI-X), if any.
     pub fn lpi(&self) -> Option<u32> {
         match self.kind {
+            #[cfg(target_arch = "aarch64")]
             HandleKind::Msi { id: MsiId::Lpi(l), .. } | HandleKind::MsiX { id: MsiId::Lpi(l), .. } => Some(l),
             _ => None,
         }
@@ -499,8 +503,7 @@ extern "C" {
 #[cfg(target_arch = "aarch64")]
 extern "C" {
     fn arch_its_available() -> bool;
-    fn arch_its_alloc_msi(rid: u32, addr: *mut u64, data: *mut u32, lpi: *mut u32) -> bool;
-    /// Same, with the LPI's collection set to CPU index `cpu` (false: cannot be delivered there).
+    /// Allocate an LPI for requester `rid`, its collection set to CPU index `cpu` (false: cannot be delivered there).
     fn arch_its_alloc_msi_cpu(rid: u32, cpu: u32, addr: *mut u64, data: *mut u32, lpi: *mut u32) -> bool;
     fn arch_its_free_msi(lpi: u32);
 }
@@ -545,14 +548,13 @@ fn msi_prepare(func: PciFunction, handler: IrqHandler, ctx: usize, cpu: usize) -
 
 fn msi_release(id: MsiId) {
     match id {
+        #[cfg(target_arch = "x86_64")]
         MsiId::Vec(v) => free_vector(v),
-        MsiId::Lpi(_l) => {
-            #[cfg(target_arch = "aarch64")]
-            {
-                let i = _l.wrapping_sub(LPI_BASE) as usize;
-                if i < NUM_LPIS { LPIS[i].handler.store(0, Ordering::Release); }
-                unsafe { arch_its_free_msi(_l) };
-            }
+        #[cfg(target_arch = "aarch64")]
+        MsiId::Lpi(l) => {
+            let i = l.wrapping_sub(LPI_BASE) as usize;
+            if i < NUM_LPIS { LPIS[i].handler.store(0, Ordering::Release); }
+            unsafe { arch_its_free_msi(l) };
         }
     }
 }

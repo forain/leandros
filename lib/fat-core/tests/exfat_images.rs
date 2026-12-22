@@ -7,7 +7,7 @@ use fat_core::exfat::*;
 use fat_core::name::str_to_utf16;
 use fat_core::stream::{Storage, Stream};
 use fat_core::Error;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 fn tools() -> bool {

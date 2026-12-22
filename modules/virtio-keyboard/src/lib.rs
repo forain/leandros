@@ -6,7 +6,7 @@
 extern crate alloc;
 
 mod kenv {
-    pub use kmod_kapi::{input, irq, mm, pci, sched, serial_raw};
+    pub use kmod_kapi::{input, irq, mm, pci};
 }
 
 #[path = "../../../drivers/src/virtio.rs"]

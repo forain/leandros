@@ -7,7 +7,7 @@ extern crate alloc;
 use spin::Mutex;
 
 mod kenv {
-    pub use kmod_kapi::{mm, pci, sched, serial_raw};
+    pub use kmod_kapi::{mm, pci, sched};
     #[derive(Debug, Clone, Copy)]
     pub enum DriverError { NotFound, Io, Unsupported }
 }

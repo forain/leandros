@@ -616,7 +616,7 @@ impl Host {
 }
 
 fn daemon() -> i32 {
-    let mut bt = loop {
+    let bt = loop {
         match Btd::open() {
             Ok(b) => break b,
             Err(_) => sleep_ms(1000), // btd still starting
@@ -751,6 +751,6 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         while *p.add(n) != 0 { n += 1; }
         args.push(core::slice::from_raw_parts(p, n));
     }
-    let _ = (syscall4 as usize, Role::Gamepad);
+    let _ = (syscall4, Role::Gamepad);
     cli(&args)
 }

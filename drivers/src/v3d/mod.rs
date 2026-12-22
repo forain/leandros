@@ -96,7 +96,7 @@ mod hw {
     use crate::kenv::v3d::serial_debug;
     use leandros_lib::mmio::{MmioRd, MmioWr};
     use crate::kenv::v3d::mm::kva::{ioremap, CacheMode};
-    use crate::kenv::v3d::{mm, sched};
+    use crate::kenv::v3d::sched;
     use spin::Mutex;
 
     /// MMIO implementation of [`V3dRegs`] over ioremapped (Device) windows.

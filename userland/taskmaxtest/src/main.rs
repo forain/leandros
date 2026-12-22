@@ -20,7 +20,6 @@
 //!
 //! usage: taskmaxtest [case]    (default: all cases)
 
-use std::ffi::CString;
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;

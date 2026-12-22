@@ -273,15 +273,16 @@ fn drm_errno(cmd: u32, e: drivers::DriverError) -> i32 {
 /// Handle DRM device requests
 fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
     let interface = unsafe {
-        if INTERFACE.is_none() {
+        let slot = &mut *(&raw mut INTERFACE);
+        if slot.is_none() {
             let mut i = DrmDeviceInterface::new();
             if i.probe().is_ok() {
-                INTERFACE = Some(i);
+                *slot = Some(i);
             } else {
                 return err_reply(-19); // ENODEV
             }
         }
-        INTERFACE.as_mut().unwrap()
+        slot.as_mut().unwrap()
     };
 
     // Handle VFS ioctl messages

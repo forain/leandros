@@ -7,8 +7,9 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use fscore::synth::{DirProvider, Show, Spec, Store, Synth};
-use fscore::{Errno, EACCES, EINVAL};
+use fscore::synth::{DirProvider, Spec, Synth};
+#[cfg(target_arch = "x86_64")]
+use fscore::{synth::{Show, Store}, Errno, EACCES, EINVAL};
 
 #[cfg(target_arch = "x86_64")]
 extern "C" {
@@ -34,7 +35,9 @@ fn mask() -> u32 { let m = unsafe { arch_powercap_domains() }; if m & 1 == 0 { 0
 #[cfg(not(target_arch = "x86_64"))]
 fn mask() -> u32 { 0 }
 
+#[cfg(target_arch = "x86_64")]
 const CAP_SYS_ADMIN: u64 = 1 << 21;
+#[cfg(target_arch = "x86_64")]
 fn is_admin(cx: &fscore::Cx) -> bool { cx.userns == 0 && cx.caps & CAP_SYS_ADMIN != 0 }
 
 #[cfg(target_arch = "x86_64")]

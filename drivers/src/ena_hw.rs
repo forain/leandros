@@ -640,12 +640,6 @@ impl<B: EnaBus> Ena<B> {
         Ok(out)
     }
 
-    fn ctrl_fill(cmd: &mut [u8; ADMIN_ENTRY], pa: u64, len: u32) {
-        cmd[4..8].copy_from_slice(&len.to_le_bytes());
-        cmd[8..12].copy_from_slice(&(pa as u32).to_le_bytes());
-        cmd[12..14].copy_from_slice(&((pa >> 32) as u16).to_le_bytes());
-    }
-
     /// GET_FEATURE. The answer is the union of `struct ena_admin_get_feat_resp`
     /// (Linux drivers/net/ethernet/amazon/ena/ena_admin_defs.h): it follows
     /// the 8-byte completion header, no control buffer is used (real EC2,

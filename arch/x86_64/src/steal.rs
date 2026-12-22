@@ -32,14 +32,12 @@ pub fn set_allowed(on: bool) { ALLOWED.store(on, Ordering::Relaxed); }
 /// KVM_FEATURE_STEAL_TIME (CPUID.40000001H:EAX bit 5) on a KVM host.
 fn available() -> bool {
     use core::arch::x86_64::__cpuid;
-    unsafe {
-        if __cpuid(1).ecx & (1 << 31) == 0 { return false; }
-        let hv = __cpuid(0x4000_0000);
-        if hv.ebx != 0x4b4d_564b || hv.ecx != 0x564b_4d56 || hv.edx != 0x4d { return false; }
-        // Old KVM reports 0 as the top leaf and still has the features leaf (Linux does the same).
-        if hv.eax != 0 && hv.eax < 0x4000_0001 { return false; }
-        __cpuid(0x4000_0001).eax & (1 << 5) != 0
-    }
+    if __cpuid(1).ecx & (1 << 31) == 0 { return false; }
+    let hv = __cpuid(0x4000_0000);
+    if hv.ebx != 0x4b4d_564b || hv.ecx != 0x564b_4d56 || hv.edx != 0x4d { return false; }
+    // Old KVM reports 0 as the top leaf and still has the features leaf (Linux does the same).
+    if hv.eax != 0 && hv.eax < 0x4000_0001 { return false; }
+    __cpuid(0x4000_0001).eax & (1 << 5) != 0
 }
 
 fn base() -> Option<usize> {

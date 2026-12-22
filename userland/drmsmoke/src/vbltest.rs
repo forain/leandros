@@ -254,7 +254,7 @@ pub unsafe fn run(path: &[u8]) -> u32 {
     report(b"vbl_close_releases_refs", refs0.is_none() || back, &mut f);
 
     // EINTR: a signal wakes a blocked wait.
-    signal(10, on_usr1 as usize);
+    signal(10, on_usr1 as *const () as usize);
     let me = getpid();
     let pid = fork();
     if pid == 0 {
@@ -323,7 +323,7 @@ pub unsafe fn seqtest(fd: c_int, crtc: u32, f: &mut u32) {
     let g1 = get_seq(fd, crtc);
     report(b"seq_get_advances", matches!(g1, Ok(g) if g.sequence > s0 && g.sequence_ns > g0.map_or(0, |x| x.sequence_ns)), f);
     report(b"seq_get_bad_crtc_einval", matches!(get_seq(fd, 0x7777), Err(EINVAL)), f);
-    report(b"seq_refs_released_get", (crtc != 1 || stat(b"refs").map_or(true, |r| r == 0)), f);
+    report(b"seq_refs_released_get", crtc != 1 || stat(b"refs").map_or(true, |r| r == 0), f);
 
     // Relative queue: the event comes at the target with user_data, time and 64-bit sequence.
     let cur = get_seq(fd, crtc).map_or(0, |g| g.sequence);
@@ -333,7 +333,7 @@ pub unsafe fn seqtest(fd: c_int, crtc: u32, f: &mut u32) {
     report(b"seq_queue_event_pending_not_early", !readable_now(fd, 0), f);
     let ev = read_seq_ev(fd, 1000);
     report(b"seq_event_delivered", matches!(ev, Some((3, 32, 0xABCD_1234_5678, ns, sq)) if ns > 0 && sq >= tgt && sq <= tgt + 2), f);
-    report(b"seq_refs_released_queue", (crtc != 1 || stat(b"refs").map_or(true, |r| r == 0)), f);
+    report(b"seq_refs_released_queue", crtc != 1 || stat(b"refs").map_or(true, |r| r == 0), f);
 
     // Absolute target in the past with NEXT_ON_MISS: moved to the next vblank.
     let cur = get_seq(fd, crtc).map_or(0, |g| g.sequence);
@@ -350,7 +350,7 @@ pub unsafe fn seqtest(fd: c_int, crtc: u32, f: &mut u32) {
     let e1 = read_seq_ev(fd, 1000);
     let e2 = read_seq_ev(fd, 1000);
     report(b"seq_two_events_ordered", a.is_ok() && b.is_ok() && matches!((e1, e2), (Some((3, _, 11, _, s1)), Some((3, _, 22, _, s2))) if s2 > s1), f);
-    report(b"seq_refs_released_events", (crtc != 1 || stat(b"refs").map_or(true, |r| r == 0)), f);
+    report(b"seq_refs_released_events", crtc != 1 || stat(b"refs").map_or(true, |r| r == 0), f);
 
     // A queued event of a closing open is dropped with its reference.
     if crtc != 1 { return; }

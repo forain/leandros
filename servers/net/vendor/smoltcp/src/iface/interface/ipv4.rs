@@ -8,7 +8,6 @@ use crate::socket::icmp;
 use crate::socket::tcp;
 #[cfg(feature = "socket-udp")]
 use crate::socket::udp;
-use crate::socket::AnySocket;
 
 use crate::phy::{Medium, TxToken};
 use crate::time::Instant;

@@ -34,7 +34,7 @@ pub extern "C" fn kapi_v3d_bo_fence(h: u32, open_id: u32, f: u64) { v3d_gate!({ 
 #[no_mangle]
 pub extern "C" fn kapi_v3d_queue_wait(deadline: u64) -> i32 { v3d_gate!({ real::drm::v3d_queue_wait(deadline) as i32 }, { let _ = deadline; 1 }) }
 #[no_mangle]
-pub extern "C" fn kapi_v3d_fence_alloc() -> u64 { v3d_gate!({ real::drm::v3d_alloc_fence_id() }, { 0 }) }
+pub extern "C" fn kapi_v3d_fence_alloc() -> u64 { v3d_gate!({ real::drm::v3d_alloc_fence_id() }, 0) }
 #[no_mangle]
 pub extern "C" fn kapi_v3d_fence_done(f: u64) -> i32 { v3d_gate!({ real::drm::v3d_fence_signalled(f) as i32 }, { let _ = f; 1 }) }
 #[no_mangle]
@@ -82,7 +82,7 @@ pub extern "C" fn kapi_mbox_property(words: *const u32, n: usize, out: *mut u32,
 }
 
 #[no_mangle]
-pub extern "C" fn kapi_pm_base() -> u64 { v3d_gate!({ drivers::rpi_pm::base().unwrap_or(0) as u64 }, { 0 }) }
+pub extern "C" fn kapi_pm_base() -> u64 { v3d_gate!({ drivers::rpi_pm::base().unwrap_or(0) as u64 }, 0) }
 
 /// GIC SPI `intid` for the module (`kapi_irq_request_line` always takes the PCI INTx instead).
 #[no_mangle]

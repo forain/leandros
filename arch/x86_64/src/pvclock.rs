@@ -91,14 +91,12 @@ fn ns_to_cycles(ns: i128, s: &Snap) -> i128 {
 /// KVM with the paravirtual clock and its stability promise.
 pub fn available() -> bool {
     use core::arch::x86_64::__cpuid;
-    unsafe {
-        if __cpuid(1).ecx & (1 << 31) == 0 { return false; }
-        let hv = __cpuid(0x4000_0000);
-        if hv.ebx != 0x4b4d_564b || hv.ecx != 0x564b_4d56 || hv.edx != 0x4d { return false; }
-        if hv.eax < 0x4000_0001 { return false; }
-        let f = __cpuid(0x4000_0001).eax;
-        f & (1 << 3) != 0 && f & (1 << 24) != 0
-    }
+    if __cpuid(1).ecx & (1 << 31) == 0 { return false; }
+    let hv = __cpuid(0x4000_0000);
+    if hv.ebx != 0x4b4d_564b || hv.ecx != 0x564b_4d56 || hv.edx != 0x4d { return false; }
+    if hv.eax < 0x4000_0001 { return false; }
+    let f = __cpuid(0x4000_0001).eax;
+    f & (1 << 3) != 0 && f & (1 << 24) != 0
 }
 
 fn register(cpu: usize) {

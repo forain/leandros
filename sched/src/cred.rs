@@ -130,7 +130,7 @@ pub fn kill_pgrp_checked(pgid: Pid, sig: u32, info: task::SigInfo) -> isize {
     if targets.try_reserve_exact(runqueue::MAX_TASKS).is_err() { return -12; } // ENOMEM
     let mut found = false;
     let mut dropped = false;
-    let mut sn = 0;
+    let sn;
     {
         let rq = RUN_QUEUE.lock();
         let c = match caller(&rq) { Some(c) => c, None => return ESRCH };

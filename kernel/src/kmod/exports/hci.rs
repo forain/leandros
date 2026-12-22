@@ -19,9 +19,6 @@ use usb::xhci::btusb::{BtPoll, BtUsb};
 static HCI_OWNER: AtomicU64 = AtomicU64::new(0);
 static HCI_NEXT: AtomicU64 = AtomicU64::new(1);
 
-/// True while a module transport owns /dev/hci0 (ktest).
-pub fn hci_registered() -> bool { HCI_OWNER.load(Ordering::Acquire) != 0 }
-
 /// Claim /dev/hci0 for a transport: creates the port and registers the node. Returns the transport
 /// handle (> 0), -16 when another transport owns it, -5 when no port could be created. Task context.
 #[no_mangle]
@@ -91,9 +88,6 @@ struct BtEntry { d: BtUsb, q: VecDeque<(bool, Vec<u8>)>, resets: u32 }
 /// (pipe handle, function handle, boxed `BtEntry`)
 static BTS: spin::Mutex<Vec<(u64, u64, usize)>> = spin::Mutex::new(Vec::new());
 static BT_NEXT: AtomicU64 = AtomicU64::new(1);
-
-/// Number of open BT USB pipes held by modules (ktest).
-pub fn usb_bt_pipes() -> usize { BTS.lock().len() }
 
 fn bt_ptr(p: u64) -> Option<*mut BtEntry> { BTS.lock().iter().find(|e| e.0 == p).map(|e| e.2 as *mut BtEntry) }
 

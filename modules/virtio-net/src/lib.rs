@@ -17,6 +17,7 @@ mod kenv {
 #[allow(dead_code)]
 mod virtio;
 #[path = "../../../drivers/src/virtio_net.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod virtio_net;
 
 kmod_rt::module! {

@@ -91,7 +91,6 @@ impl Vgic {
 
     fn attr_access(&mut self, group: u32, attr: u64, val: &mut u64, write: bool) -> Result<(), i32> {
         self.attr_has(group, attr)?;
-        let v3 = self.version == Version::V3;
         match group {
             GRP_ADDR => {
                 self.addr_access(attr, val, write)?;

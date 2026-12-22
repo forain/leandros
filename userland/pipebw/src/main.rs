@@ -15,8 +15,6 @@
 #[path = "../../muslrt/rt.rs"]
 mod rt;
 
-use core::ffi::c_void;
-
 extern "C" {
     pub fn fork() -> i32;
     pub fn waitpid(pid: i32, stat_loc: *mut i32, options: i32) -> i32;

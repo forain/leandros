@@ -2,8 +2,10 @@
 //! (`modules/acpi-thermal/src/provider.rs`) over direct calls into the kapi exports (owner 0 = the kernel).
 //! `=m` builds `modules/acpi-thermal` instead (feature `mod-acpi-thermal`), which the platform announcement
 //! `leandros,acpi-thermal` autoloads once the namespace has a ThermalZone.
+#[cfg(feature = "drv-acpi-thermal")]
 use drivers::thermal::acpi as decode;
 
+#[cfg(feature = "drv-acpi-thermal")]
 mod env {
     use alloc::format;
     use kmod_abi::thermal::KTzOps;
@@ -17,16 +19,19 @@ mod env {
         match x::kapi_acpi_eval_int(h, n.as_ptr(), &mut v) { 0 => Ok(v), e => Err(e) }
     }
     pub fn notify_register(h: i64, cb: extern "C" fn(usize, u32), ctx: usize) -> i64 { x::kapi_acpi_notify_register(KmodId(0), h, cb, ctx) }
+    #[allow(dead_code)] // unload: only the =m build has one
     pub fn notify_unregister(id: i64) { x::kapi_acpi_notify_unregister(KmodId(0), id); }
     pub fn zone_register(ops: &KTzOps) -> i32 {
         x::kapi_thermal_zone_register(KmodId(0), ops as *const _ as *const u8, core::mem::size_of::<KTzOps>())
     }
+    #[allow(dead_code)] // unload: only the =m build has one
     pub fn zone_unregister(id: u32) { x::kapi_thermal_zone_unregister(KmodId(0), id); }
     pub fn update(id: u32) { x::kapi_thermal_update(id) }
     pub fn trips_changed(id: u32) { x::kapi_thermal_trips_changed(id) }
     pub fn log(s: &str) { crate::serial_print_str(&format!("{}\n", s)); }
 }
 
+#[cfg(feature = "drv-acpi-thermal")]
 #[path = "../../modules/acpi-thermal/src/provider.rs"]
 mod provider;
 

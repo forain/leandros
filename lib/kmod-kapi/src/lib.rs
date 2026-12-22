@@ -444,14 +444,16 @@ pub mod sched {
             (*f)();
         }
 
-        /// A kernel thread running `f`; `Some(())` when it started.
-        pub fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) -> Option<()> {
+        /// A started kernel thread (it cannot be joined).
+        pub struct KThread;
+        /// A kernel thread running `f`; `None` when it did not start.
+        pub fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) -> Option<KThread> {
             let arg = Box::into_raw(Box::new(Box::new(f) as Box<dyn FnOnce() + Send>)) as *mut u8;
             let r = unsafe { sys::kapi_kthread_spawn(name.as_ptr(), name.len(), tramp, arg, owner()) };
             if r < 0 {
                 drop(unsafe { Box::from_raw(arg as *mut Box<dyn FnOnce() + Send>) });
                 None
-            } else { Some(()) }
+            } else { Some(KThread) }
         }
     }
 
@@ -506,7 +508,7 @@ pub mod irq {
     }
 
     /// An installed interrupt; permanent (modules never free it in v1).
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Debug)]
     pub struct IrqHandle { vector: Option<u8>, line: Option<u32>, lpi: Option<u32>, key: u64 }
     impl IrqHandle {
         pub fn vector(&self) -> Option<u8> { self.vector }

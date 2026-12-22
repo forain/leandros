@@ -8,7 +8,6 @@
 #[allow(unused_imports)]
 use leandros_lib::mmio::{MmioRd, MmioWr};
 use core::sync::atomic::AtomicU64;
-use core::fmt::Write as _;
 use crate::kenv::pci::{PciDevice, find_all_devices, pci_read_config_8, pci_read_config_16, pci_read_config_32, pci_write_config_16};
 use crate::kenv::{mm, sched};
 
@@ -365,6 +364,7 @@ static BLK_ISR: [core::sync::atomic::AtomicUsize; MAX_BLK_DEVICES] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; MAX_BLK_DEVICES];
 static BLK_INTID: [core::sync::atomic::AtomicU32; MAX_BLK_DEVICES] =
     [const { core::sync::atomic::AtomicU32::new(0) }; MAX_BLK_DEVICES];
+#[cfg(target_arch = "aarch64")]
 static BLK_ARMED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Set when completions keep arriving with no interrupt (line masked by the
@@ -645,6 +645,7 @@ struct VirtioBlkDevice {
     /// A completion interrupt is armed (MSI-X on x86_64, shared INTx SPI on
     /// aarch64): a waiter parks the CPU instead of spinning the used ring.
     irq_armed: bool,
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))] // the INTx path
     isr_cfg: Option<*const u8>,
 }
 

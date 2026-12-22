@@ -85,7 +85,6 @@ struct PendingPic {
     user_id: u32,
     slices: Vec<(Vec<u8>, SliceHeader, hevcparse::dpb::RefLists)>,
     bytes: usize,
-    ts: Ts,
 }
 
 /// Per-session state (the large `Sequencer` is passed in by the caller).
@@ -104,8 +103,6 @@ pub struct Front {
 impl Default for Front {
     fn default() -> Self { Self::new() }
 }
-
-fn align(x: u32, a: u32) -> u32 { x.saturating_add(a - 1) / a * a }
 
 fn geom_of(sps: &hevcparse::Sps) -> Geom {
     let [l, r, t, b] = sps.conf_win;
@@ -291,7 +288,7 @@ impl Front {
                 if start.missing_refs > 0 { out.damaged = true; }
                 self.note_info(user_id, ts, start.missing_refs > 0);
                 self.drain_out(seq, be);
-                self.pic = Some(PendingPic { slot: start.slot, user_id, slices: alloc::vec![(nal.to_vec(), ev.hdr, ev.lists)], bytes: nal.len(), ts });
+                self.pic = Some(PendingPic { slot: start.slot, user_id, slices: alloc::vec![(nal.to_vec(), ev.hdr, ev.lists)], bytes: nal.len() });
             }
             Ok(NalEvent::EndOfSequence) | Ok(NalEvent::ParamSet) | Ok(NalEvent::Ignored) | Ok(NalEvent::Skipped) => {
                 self.drain_out(seq, be);

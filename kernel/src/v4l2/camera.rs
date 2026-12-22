@@ -261,7 +261,7 @@ pub(super) fn handle(msg: &Message, _caller: u32, _target: u32) -> Message {
         }
         VFS_POLL => {
             let revents = {
-                let mut g = STREAM.lock();
+                let g = STREAM.lock();
                 match g.as_ref() {
                     Some(c) => {
                         let f = c.ops.stream_poll(c.ctx);

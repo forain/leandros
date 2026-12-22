@@ -605,7 +605,6 @@ static AS_OK: AtomicU32 = AtomicU32::new(0);
 static AS_BAD: AtomicU32 = AtomicU32::new(0);
 static AS_MAP_FAIL: AtomicU32 = AtomicU32::new(0);
 static AS_OP_MAX_US: AtomicU32 = AtomicU32::new(0);
-static AS_X: AtomicU32 = AtomicU32::new(0); // unused placeholder
 static mut AS_XADDR: usize = 0;
 static mut AS_YADDR: usize = 0;
 static mut AS_FD: c_int = -1;
