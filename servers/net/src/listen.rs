@@ -42,7 +42,6 @@
 
 use super::*;
 use smoltcp::wire::{IpListenEndpoint, IpVersion};
-use core::fmt::Write as _;
 
 /// Connections a listener holds before accept() takes them (handshakes in
 /// progress included), per stack. A SYN beyond that gets an RST.

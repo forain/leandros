@@ -1571,7 +1571,6 @@ struct CpInfo {
     cur_node_blkoff:  u16,
     cur_data_segno:   u32,
     cur_data_blkoff:  u16,
-    pack_total:       u32,
     next_free_nid:    u32,
     /// Checkpoint `valid_inode_count` (lx volumes maintain it).
     valid_inodes:     u32,
@@ -1594,7 +1593,6 @@ impl CpInfo {
             cur_node_blkoff: r16(blk, CP_CUR_NODE_BLKOFF),
             cur_data_segno:  r32(blk, CP_CUR_DATA_SEGNO),
             cur_data_blkoff: r16(blk, CP_CUR_DATA_BLKOFF),
-            pack_total:      r32(blk, CP_PACK_TOTAL),
             next_free_nid:   r32(blk, CP_NEXT_FREE_NID),
             valid_inodes:    r32(blk, CP_VALID_INODE_CNT),
             valid_blocks:    r64(blk, CP_VALID_BLOCK_CNT),
@@ -2864,21 +2862,15 @@ fn data_changed(ms: &MountState, ino: u32) {
 // freed). Only regular files are cached; directories and symlinks are read
 // as before.
 //
-// A file's position is no longer kept in its open-file slot but in
-// `SLOT_FAST`, next to a per-slot sleeping lock (Linux's f_pos_lock): a read
-// that hits the cache must not need F2FS_MOUNTS just to learn and advance the
-// offset. Every request that uses or moves the offset (read, write, lseek,
-// getdents) holds that slot's lock around the whole request, so offset
-// updates stay atomic per descriptor; the lock is always taken before
-// F2FS_MOUNTS, never under it.
+// A file's position is kept by fscore (`serve.rs`, `OFile`), not here. What a
+// request must learn about an open slot without F2FS_MOUNTS is in `SLOT_FAST`.
 
-/// Per open-file slot: the offset, the inode (0: slot not open), and the
-/// lock that serialises offset users. Indexed like `CP_SEQ` (mount) and
-/// `open_files` (slot).
+/// Per open-file slot: the inode (0: slot not open) and how it was opened.
+/// Indexed like `CP_SEQ` (mount) and `open_files` (slot). A cache line each:
+/// opens and closes on other CPUs write the neighbours.
+#[repr(align(64))]
 struct SlotFast {
-    lock: sched::ksync::KRawMutex,
     ino: atomic::AtomicU32,
-    pos: atomic::AtomicU64,
     /// Opened with O_DIRECT: read/write bypass the page cache (lane odirect).
     dio: atomic::AtomicBool,
     /// Magazine state of the slot (`slotmag::ST_*`): NONE for an ordinary slot.
@@ -2887,16 +2879,15 @@ struct SlotFast {
 
 impl SlotFast {
     const fn new() -> Self {
-        SlotFast { lock: sched::ksync::KRawMutex::new(), ino: atomic::AtomicU32::new(0),
-                   pos: atomic::AtomicU64::new(0), dio: atomic::AtomicBool::new(false),
+        SlotFast { ino: atomic::AtomicU32::new(0), dio: atomic::AtomicBool::new(false),
                    state: atomic::AtomicU8::new(slotmag::ST_NONE) }
     }
 }
 
 /// `SLOT_FAST[mount][chunk]`: a leaked `[SlotFast; OF_CHUNK]`, or null until
 /// the mount's open-file table first grows into that chunk. Never freed, so
-/// a `&'static SlotFast` stays valid for good (a slot lock may be held across
-/// a request while the table grows under F2FS_MOUNTS).
+/// a `&'static SlotFast` stays valid for good (while the table grows under
+/// F2FS_MOUNTS too).
 static SLOT_FAST: [[atomic::AtomicPtr<[SlotFast; OF_CHUNK]>; OF_CHUNKS]; MAX_MOUNTS] =
     [const { [const { atomic::AtomicPtr::new(core::ptr::null_mut()) }; OF_CHUNKS] }; MAX_MOUNTS];
 
@@ -2923,11 +2914,10 @@ fn slot_fast(port: u32, slot: usize) -> Option<&'static SlotFast> {
     Some(unsafe { &(*p)[slot % OF_CHUNK] })
 }
 
-/// Slot `slot` of the mount at `port` now names `ino`, at offset 0 (a
+/// Slot `slot` of the mount at `port` now names `ino` (a
 /// completed open). Called under F2FS_MOUNTS from the final round.
 fn slot_opened(port: u32, slot: usize, ino: u32, dio: bool) {
     if let Some(s) = slot_fast(port, slot) {
-        s.pos.store(0, atomic::Ordering::Relaxed);
         s.dio.store(dio, atomic::Ordering::Relaxed);
         s.ino.store(ino, atomic::Ordering::Release);
     }
@@ -3036,7 +3026,6 @@ fn mag_take_claim(ms: &mut MountState, c: MagClaim) {
         ok
     };
     if !ok { mag_bad(); }
-    sf.pos.store(0, atomic::Ordering::Relaxed);
     sf.dio.store(c.dio, atomic::Ordering::Relaxed);
     if c.convert {
         sf.state.store(slotmag::ST_NONE, atomic::Ordering::Release);
@@ -7530,7 +7519,7 @@ impl MountState {
 // ── VFS handler implementations ───────────────────────────────────────────────
 
 // read(2), write(2) and lseek(2) on a mounted file are served by
-// `f2fs_dispatch` (offset in `SLOT_FAST`, data through the page cache).
+// fscore (offset in its `OFile`, data through the page cache).
 
 fn handle_close(ms: &mut MountState, file_id: u64) -> Message {
     let slot = file_id as usize;

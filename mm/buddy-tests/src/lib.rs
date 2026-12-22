@@ -25,6 +25,20 @@ pub mod lockprof {
 
 pub mod pagecache {
     pub fn emergency_reclaim(_pages: usize) -> usize { 0 }
+    pub fn reclaimable_pages() -> usize { 0 }
+    pub fn cached_pages() -> usize { 0 }
+    pub fn dirty_pages() -> usize { 0 }
+}
+
+// Nothing is parked, pinned or failed on purpose here.
+pub mod kva { pub fn drain(_wait: bool) {} }
+pub mod kstack { pub fn drain(_wait: bool) {} }
+pub mod kmodwin { pub fn try_drain() {} }
+pub mod slab { pub fn mag_drain_all() {} }
+pub mod kfail { pub fn fail_order(_order: usize) -> bool { false } }
+pub mod pageref {
+    pub fn any_pinned(_phys: usize, _len: usize) -> bool { false }
+    pub fn array_nonzero(_phys: usize, _len: usize) -> bool { false }
 }
 
 #[no_mangle]
@@ -45,6 +59,11 @@ mod tests {
     const PAGE: u64 = 4096;
     const GIB: u64 = 1 << 30;
     const SPAN: usize = 80 << 30;
+
+    extern "C" { fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
+    const PROT_READ_WRITE: i32 = 1 | 2;
+    /// MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+    const MAP_FLAGS: i32 = if cfg!(target_os = "macos") { 0x2 | 0x1000 | 0x40 } else { 0x2 | 0x20 | 0x4000 };
 
     struct Rng(u64);
     impl Rng {
@@ -82,10 +101,10 @@ mod tests {
 
     #[test]
     fn buddy_on_sanitized_hostile_map() {
-        // Lazily committed host memory standing in for 80 GiB of physical space.
-        let layout = std::alloc::Layout::from_size_align(SPAN, 1 << 21).unwrap();
-        let base = unsafe { std::alloc::alloc_zeroed(layout) };
-        assert!(!base.is_null(), "could not reserve the simulated physical span");
+        // Lazily committed host memory standing in for 80 GiB of physical space. mmap and not alloc_zeroed: with an
+        // alignment above 16 that one writes the whole span. NORESERVE: hosts with less RAM than the span.
+        let base = unsafe { mmap(std::ptr::null_mut(), SPAN, PROT_READ_WRITE, MAP_FLAGS, -1, 0) };
+        assert!(base as isize != -1, "could not reserve the simulated physical span");
         HHDM.store(base as usize, Ordering::Relaxed);
 
         let input = hostile_map();

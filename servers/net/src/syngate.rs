@@ -91,7 +91,6 @@ impl LoopDev {
     /// Allow or forbid placed segments for frames sent from now on; frames already queued
     /// are copied in by the interface when they are received while this is false.
     pub(crate) fn set_placed_ok(&mut self, ok: bool) { self.placed_ok = ok; }
-    pub(crate) fn placed_ok(&self) -> bool { self.placed_ok }
     #[cfg(test)]
     pub(crate) fn queued(&self) -> usize { self.queue.len() }
 }
