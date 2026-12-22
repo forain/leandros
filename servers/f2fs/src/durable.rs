@@ -505,27 +505,31 @@ fn dw_commit(dev: usize, blk: u64, buf: &[u8; BLOCK_SIZE]) -> bool {
 }
 
 /// Write `data` (whole blocks) at `blk` in requests of `WB_IO_BLOCKS`.
-/// Write a pack's Linux tail at `at` (LINUX_TAIL blocks): six zero summary
-/// blocks when `zero`, and always the footer copy of the sealed commit block.
-fn write_tail(dev: usize, at: u64, cp: &[u8; BLOCK_SIZE], zero: bool, sums: Option<&[u8]>, cmds: &mut u32) -> bool {
-    if sums.is_none() && !zero { *cmds += 1; return dw(dev, at + LINUX_TAIL as u64 - 1, cp); }
-    let mut t: Vec<u8> = Vec::new();
-    if t.try_reserve_exact(LINUX_TAIL as usize * BLOCK_SIZE).is_err() {
-        // no contiguous buffer on fragmented memory: one block at a time from the stack
-        let mut ok = true;
-        for i in 0..LINUX_TAIL as usize - 1 {
-            let mut b = [0u8; BLOCK_SIZE];
-            if let Some(s) = sums { let lo = (i * BLOCK_SIZE).min(s.len()); let hi = ((i + 1) * BLOCK_SIZE).min(s.len()); b[..hi - lo].copy_from_slice(&s[lo..hi]); }
-            *cmds += 1;
-            ok &= dw(dev, at + i as u64, &b);
-        }
-        *cmds += 1;
-        return ok & dw(dev, at + LINUX_TAIL as u64 - 1, cp);
+/// Write a pack's Linux tail at `at`: the whole of it from `tail` (LINUX_TAIL
+/// blocks: the six summary or zero blocks, the last one is filled in here), or
+/// only the footer copy of the sealed commit block when there is none.
+fn write_tail(dev: usize, at: u64, cp: &[u8; BLOCK_SIZE], tail: Option<&mut Vec<u8>>, cmds: &mut u32) -> bool {
+    match tail {
+        Some(t) => { t[(LINUX_TAIL as usize - 1) * BLOCK_SIZE..].copy_from_slice(cp); dws(dev, at, t, cmds) }
+        None => { *cmds += 1; dw(dev, at + LINUX_TAIL as u64 - 1, cp) }
     }
-    t.resize(LINUX_TAIL as usize * BLOCK_SIZE, 0);
-    if let Some(s) = sums { t[..s.len()].copy_from_slice(s); }
-    t[(LINUX_TAIL as usize - 1) * BLOCK_SIZE..].copy_from_slice(cp);
-    dws(dev, at, &t, cmds)
+}
+
+/// [`write_tail`] of the emergency commit, which has no memory to build a tail
+/// in: one block at a time from the stack. `sums`: the volume holds summaries.
+fn write_tail_emerg(ms: &mut MountState, at: u64, cp: &[u8; BLOCK_SIZE], zero: bool, sums: bool, logs: &crate::LinuxLogs, umount: bool, cmds: &mut u32) -> bool {
+    let dev = ms.dev;
+    let mut ok = true;
+    if sums || zero {
+        for slot in 0..LINUX_TAIL as usize - 1 {
+            let mut b = [0u8; BLOCK_SIZE];
+            if sums { crate::lx_tail_block(ms, logs, umount, slot, &mut b); }
+            *cmds += 1;
+            ok &= !mm::failinj::fail(mm::failinj::F2FS_TAIL_IO) && dw(dev, at + slot as u64, &b);
+        }
+    }
+    *cmds += 1;
+    ok & (!mm::failinj::fail(mm::failinj::F2FS_TAIL_IO) && dw(dev, at + LINUX_TAIL as u64 - 1, cp))
 }
 
 /// Write a sealed commit block `cp_buf` and the pack's Linux tail.
@@ -535,44 +539,26 @@ fn write_tail(dev: usize, at: u64, cp: &[u8; BLOCK_SIZE], zero: bool, sums: Opti
 /// (Linux only needs the footer's version and CRC): the footer goes first and
 /// is flushed, then the commit block, with the area zeroed (= every SIT/NAT
 /// block is in copy 0) and resealed. The commit block stays the atomic step.
-fn commit_pack(dev: usize, big: bool, cp_blkno: u64, payload: u32, cp_buf: &[u8; BLOCK_SIZE], tail_at: u64, zero: bool,
-                sums: Option<&[u8]>, pre_tail: bool, cmds: &mut u32) -> (bool, bool) {
+fn commit_pack(dev: usize, big: bool, cp_blkno: u64, payload: u32, cp_buf: &[u8; BLOCK_SIZE],
+                pre_tail: bool, cmds: &mut u32, tail: impl FnOnce(&[u8; BLOCK_SIZE], &mut u32) -> bool) -> (bool, bool) {
     if !big {
-        // The tail and footer went out with the journal, before its flush
-        // (`pre_tail_write`), so the commit block never lands on a stale tail.
+        // The tail and footer went out with the journal, before its flush,
+        // so the commit block never lands on a stale tail.
         return (dw_commit(dev, cp_blkno, cp_buf), pre_tail);
     }
     // cp_payload blocks hold Linux's SIT version bitmap: all zero = every SIT
     // block is in copy 0 (rewritten each time: the other pack may hold the
     // bits a Linux checkpoint left there).
-    if payload > 0 {
-        let n = payload as usize * BLOCK_SIZE;
-        let mut z: Vec<u8> = Vec::new();
-        if z.try_reserve_exact(n).is_ok() {
-            z.resize(n, 0);
-            if !dws(dev, cp_blkno + 1, &z, cmds) { return (false, false); }
-        } else {
-            // no contiguous buffer on fragmented memory: one block at a time from the stack
-            let z = [0u8; BLOCK_SIZE];
-            for i in 0..payload as u64 {
-                *cmds += 1;
-                if !dw(dev, cp_blkno + 1 + i, &z) { return (false, false); }
-            }
-        }
+    static ZEROS: [u8; 8 * BLOCK_SIZE] = [0; 8 * BLOCK_SIZE];
+    let mut at = 0;
+    while at < payload as usize {
+        let n = (payload as usize - at).min(8);
+        if !dws(dev, cp_blkno + 1 + at as u64, &ZEROS[..n * BLOCK_SIZE], cmds) { return (false, false); }
+        at += n;
     }
-    if !(write_tail(dev, tail_at, cp_buf, zero, sums, cmds) && dflush(dev)) { return (false, false); }
+    if !(tail(cp_buf, cmds) && dflush(dev)) { return (false, false); }
     let real = crate::lxchain::head_block(cp_buf, true);
     (dw_commit(dev, cp_blkno, &real), true)
-}
-
-/// Non-big_cp volumes: seal the commit block and write the pack's tail and
-/// footer in the batch of the journal writes, ahead of the flush that precedes
-/// the commit block. (A big_cp volume writes its own tail inside `commit_pack`.)
-fn pre_tail_write(dev: usize, big: bool, crc: u32, cp_buf: &mut [u8; BLOCK_SIZE], tail_at: u64, zero: bool,
-                  sums: Option<&[u8]>, cmds: &mut u32) -> bool {
-    w32(cp_buf, CPJ_CRC_OFF, crc);
-    cp_seal(cp_buf);
-    big || write_tail(dev, tail_at, cp_buf, zero, sums, cmds)
 }
 
 /// Blocks per write request of a checkpoint's write phase. The 120 KiB of
@@ -1047,8 +1033,9 @@ pub(crate) struct CpJob {
     /// Zero the six summary blocks of the Linux tail with this commit (the
     /// footer copy of the commit block is written every time).
     pub zero_tail: bool,
-    /// lx: the six summary blocks (SSA copies of the current logs), written every commit.
-    pub tail_sums: Option<Vec<u8>>,
+    /// The whole Linux tail (LINUX_TAIL blocks), when more than the footer is written: the six summary
+    /// blocks (SSA copies of the current logs, every commit) or zeros; the footer is filled in by `cp_write`.
+    pub tail: Option<Vec<u8>>,
     pub reg_blocks: [u32; REGS],
 }
 
@@ -1220,7 +1207,17 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     if ext_n > 0 && !pick_ext(ms, &mut ext_arr, ext_n) { return Err(()); }
     let ext_segs = &ext_arr[..ext_n];
     let logs = crate::linux_logs(ms, ext_segs);
-    // Buffers (all allocations before any slot changes).
+    // Buffers (all allocations before any slot changes; none is left for `cp_write`).
+    let pack = 1 - ms.dur.durable_pack;
+    let sums = crate::lx_tail_ok(ms, &logs);
+    let mut tail: Option<Vec<u8>> = None;
+    if sums || ms.dur.tail_dirty[pack as usize] {
+        let mut t: Vec<u8> = Vec::new();
+        if mm::failinj::fail(mm::failinj::F2FS_TAIL) { return Err(()); }
+        t.try_reserve_exact(LINUX_TAIL as usize * BLOCK_SIZE).map_err(|_| ())?;
+        t.resize(LINUX_TAIL as usize * BLOCK_SIZE, 0);
+        tail = Some(t);
+    }
     let mut jimg: Vec<u8> = Vec::new();
     jimg.try_reserve_exact(j * BLOCK_SIZE).map_err(|_| ())?;
     let mut jhome: Vec<u32> = Vec::new();
@@ -1265,7 +1262,6 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
         ms.cache.set_flags(i, false, true);
     }
     // Commit block.
-    let pack = 1 - ms.dur.durable_pack;
     let (cp_blkno, mut cp_buf) = build_cp_block(ms, umount, pack, &logs);
     w32(&mut cp_buf, CPJ_MAGIC_OFF, CPJ_MAGIC);
     w32(&mut cp_buf, CPJ_INCOMPAT_OFF, if rf_enabled() { CPJ_INCOMPAT_RF } else { 0 });
@@ -1295,10 +1291,14 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     ms.dur.lx_freed_inflight.extend(fr);
     let ext = ext_segs.iter().map(|&s| ms.sb.main_blkaddr as u64 + s as u64 * ms.sb.blocks_per_seg as u64).collect();
     let zero_tail = core::mem::replace(&mut ms.dur.tail_dirty[pack as usize], false);
-    let tail_sums = crate::lx_tail_sums(ms, &logs, umount);
+    if let Some(t) = tail.as_mut().filter(|_| sums) {
+        for (slot, d) in t.chunks_exact_mut(BLOCK_SIZE).take(LINUX_TAIL as usize - 1).enumerate() {
+            crate::lx_tail_block(ms, &logs, umount, slot, d);
+        }
+    }
     Ok(CpJob {
         dev: ms.dev, ver: ms.cp.ver, direct, direct_reg, jhome, jimg,
-        pack_base: pack_base(ms, pack), pack_cap, ext, cp_blkno, cp_buf, big: ms.sb.big_cp(), payload: ms.sb.cp_payload, umount, reg_blocks, zero_tail, tail_sums,
+        pack_base: pack_base(ms, pack), pack_cap, ext, cp_blkno, cp_buf, big: ms.sb.big_cp(), payload: ms.sb.cp_payload, umount, reg_blocks, zero_tail, tail,
     })
 }
 
@@ -1344,18 +1344,6 @@ fn jwrite_wb<'a>(job: &CpJob, wb: &mut WB<'a>, k0: u32, data: &'a [u8]) {
     }
 }
 
-/// The image `write_tail` writes for `pre_tail_write`: (block, bytes); None on a big_cp volume.
-fn tail_image(big: bool, at: u64, cp: &[u8; BLOCK_SIZE], zero: bool, sums: Option<&[u8]>) -> Option<(u64, Vec<u8>)> {
-    if big { return None; }
-    if sums.is_none() && !zero { return Some((at + LINUX_TAIL as u64 - 1, cp.to_vec())); }
-    let mut t: Vec<u8> = Vec::new();
-    t.try_reserve_exact(LINUX_TAIL as usize * BLOCK_SIZE).ok()?; // None = no pre-image (the commit writes the tail itself)
-    t.resize(LINUX_TAIL as usize * BLOCK_SIZE, 0);
-    if let Some(s) = sums { t[..s.len()].copy_from_slice(s); }
-    t[(LINUX_TAIL as usize - 1) * BLOCK_SIZE..].copy_from_slice(cp);
-    Some((at, t))
-}
-
 pub(crate) struct CpIo { pub ok: bool, pub home_ok: bool, pub commit_sent: bool, pub reg_ns: [u64; REGS], pub reg_cmds: [u32; REGS], pub flush_ns: u64 }
 
 /// Phase 2 (no filesystem lock needed): direct blocks and the journal, flush,
@@ -1385,7 +1373,9 @@ pub(crate) fn cp_write(job: &mut CpJob, port: u32) -> CpIo {
     }
     w32(&mut job.cp_buf, CPJ_CRC_OFF, crc);
     cp_seal(&mut job.cp_buf);
-    let tail = tail_image(job.big, job.pack_base + 1 + job.pack_cap as u64, &job.cp_buf, job.zero_tail, job.tail_sums.as_deref());
+    // A big_cp volume writes its tail inside `commit_pack`.
+    let tail_at = job.pack_base + 1 + job.pack_cap as u64;
+    if let Some(t) = job.tail.as_mut() { t[(LINUX_TAIL as usize - 1) * BLOCK_SIZE..].copy_from_slice(&job.cp_buf); }
     let pre_t;
     {
         let mut wb = WB::new(dev);
@@ -1398,11 +1388,13 @@ pub(crate) fn cp_write(job: &mut CpJob, port: u32) -> CpIo {
             jwrite_wb(job, &mut wb, (ixs.len() / BLOCK_SIZE) as u32, &job.jimg);
         }
         let cp_cmds = wb.cmds - data_cmds;
-        if let Some((at, t)) = &tail { wb.add(*at, t); }
+        if !job.big {
+            match &job.tail { Some(t) => wb.add(tail_at, t), None => wb.add(tail_at + LINUX_TAIL as u64 - 1, &job.cp_buf) }
+        }
         let tail_cmds = wb.cmds - data_cmds - cp_cmds;
         let (ok, _) = wb.done();
         io.ok &= ok;
-        pre_t = job.big || tail.is_some() && ok;
+        pre_t = job.big || ok;
         // Stats: commands per region; the batch's time split by blocks (data) vs the rest.
         let el = sched::monotonic_ns().saturating_sub(t_data);
         let total_blocks = (data_blocks + ((ixs.len() + job.jimg.len()) / BLOCK_SIZE) as u64).max(1);
@@ -1429,8 +1421,10 @@ pub(crate) fn cp_write(job: &mut CpJob, port: u32) -> CpIo {
     io.commit_sent = true;
     // Linux's view of the pack, in the same flush as the commit block. Only a
     // big_cp volume reads it back, so elsewhere a failed write does not fail the commit.
-    let (c_ok, t_ok) = commit_pack(dev, job.big, job.cp_blkno, job.payload, &job.cp_buf, job.pack_base + 1 + job.pack_cap as u64,
-                                   job.zero_tail, job.tail_sums.as_deref(), pre_t, &mut io.reg_cmds[REG_CP]);
+    let (big, cp_blkno, payload) = (job.big, job.cp_blkno, job.payload);
+    let tail = job.tail.as_mut();
+    let (c_ok, t_ok) = commit_pack(dev, big, cp_blkno, payload, &job.cp_buf, pre_t, &mut io.reg_cmds[REG_CP],
+                                   |cp, cmds| write_tail(dev, tail_at, cp, tail, cmds));
     io.ok &= c_ok;
     io.home_ok &= t_ok;
     let tf = sched::monotonic_ns();
@@ -1494,6 +1488,8 @@ pub(crate) fn cp_finish(ms: &mut MountState, job: &CpJob, io: &CpIo) {
             }
         }
     }
+    // The zeros of a failed commit may not be on the medium: write them again next time.
+    if !io.ok && job.zero_tail { ms.dur.tail_dirty = [true; 2]; }
     if !io.ok { ms.dirty_writes = ms.dirty_writes.max(1); }
     if io.commit_sent && !io.ok { ms.dur.commit_unknown = true; ms.dur.rf_end = 0; ms.cache.eseal.armed = false; }
     settle(ms);
@@ -1518,7 +1514,7 @@ pub(crate) fn read_journal(dev: usize, sb: &SbInfo, base: u64, cpb: &[u8; BLOCK_
     let job_like = CpJob {
         dev, ver: 0, direct: Vec::new(), direct_reg: Vec::new(), jhome: Vec::new(), jimg: Vec::new(),
         pack_base: base + sb.cp_payload as u64, pack_cap: pack_blks - sb.cp_payload - 1 - cp_tail(cpb), ext, cp_blkno: 0, cp_buf: [0; BLOCK_SIZE], big: false, payload: 0,
-        umount: false, reg_blocks: [0; REGS], zero_tail: false, tail_sums: None,
+        umount: false, reg_blocks: [0; REGS], zero_tail: false, tail: None,
     };
     if total > job_like.pack_cap + 512 * next as u32 { return Err(()); }
     let h = (j + JIX_PER_BLK - 1) / JIX_PER_BLK;
@@ -2528,7 +2524,9 @@ fn cp_emergency_in(ms: &mut MountState, umount: bool, a: &mut Vec<u32>, b: &mut 
     // Commit block and the snapshot bookkeeping, in cp_prepare's order.
     let pack = 1 - ms.dur.durable_pack;
     let (cp_blkno, mut cp_buf) = build_cp_block(ms, umount, pack, &logs);
-    let sums = crate::lx_tail_sums(ms, &logs, umount);
+    // The summaries are written from the cache at the end: read them in now, before any state changes.
+    let sums = crate::lx_tail_ok(ms, &logs);
+    if sums { let mut b = [0u8; BLOCK_SIZE]; for slot in 0..LINUX_TAIL as usize - 1 { crate::lx_tail_block(ms, &logs, umount, slot, &mut b); } }
     w32(&mut cp_buf, CPJ_MAGIC_OFF, CPJ_MAGIC);
     w32(&mut cp_buf, CPJ_INCOMPAT_OFF, if rf_enabled() { CPJ_INCOMPAT_RF } else { 0 });
     put_orphans(ms, &mut cp_buf);
@@ -2586,15 +2584,19 @@ fn cp_emergency_in(ms: &mut MountState, umount: bool, a: &mut Vec<u32>, b: &mut 
     }
     let zero = ok && core::mem::replace(&mut ms.dur.tail_dirty[pack as usize], false);
     let mut cmds = 0;
-    let pre_t = ok && pre_tail_write(dev, ms.sb.big_cp(), crc, &mut cp_buf, pbase + pack_room(ms) as u64, zero, sums.as_deref(), &mut cmds);
+    let (big, payload, tail_at) = (ms.sb.big_cp(), ms.sb.cp_payload, pbase + pack_room(ms) as u64);
+    w32(&mut cp_buf, CPJ_CRC_OFF, crc);
+    cp_seal(&mut cp_buf);
+    // (A big_cp volume writes its own tail inside `commit_pack`.)
+    let pre_t = ok && (big || write_tail_emerg(ms, tail_at, &cp_buf, zero, sums, &logs, umount, &mut cmds));
     ok &= dflush(dev);
     if !ok && zero { ms.dur.tail_dirty[pack as usize] = true; }
     let mut sent = false;
     if ok {
         // Phase 2: the commit block.
         sent = true;
-        let (c_ok, t_ok) = commit_pack(dev, ms.sb.big_cp(), cp_blkno, ms.sb.cp_payload, &cp_buf, pbase + pack_room(ms) as u64, zero,
-                                       sums.as_deref(), pre_t, &mut cmds);
+        let (c_ok, t_ok) = commit_pack(dev, big, cp_blkno, payload, &cp_buf, pre_t, &mut cmds,
+                                       |cp, cmds| write_tail_emerg(ms, tail_at, cp, zero, sums, &logs, umount, cmds));
         ok &= c_ok;
         if !t_ok { ms.dur.tail_dirty[pack as usize] = true; }
         ok &= dflush(dev);

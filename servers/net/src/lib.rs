@@ -3043,6 +3043,7 @@ fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize) -> Option<tcp::Socke
 /// HTTP/3) arrives in trains of tens of datagrams, and the old 8/16-slot
 /// buffers dropped the rest of a train before the reader ran.
 fn new_udp_socket() -> Option<udp::Socket<'static>> {
+    if mm::failinj::fail(mm::failinj::NET_UDP) { return None; }
     let rxb = alloc_net_buf(UDP_RX_BUF, 64 * 1024)?;
     let txb = alloc_net_buf(UDP_TX_BUF, 64 * 1024)?;
     let rx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 512], rxb);
@@ -6034,22 +6035,24 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
             }
         };
 
-        let reply = {
+        // No plain return in here: the old socket may be gone already (above), and `share_state` below tells the other
+        // holders of the description, which would keep its handle.
+        let reply = 'r: {
         let mut stack = stack_for(sid);
         if let Some(ref mut s) = *stack {
             if sock_type == SOCK_STREAM as u8 {
-                let Some(mut socket) = new_tcp_socket(&s.socket_set, shard::big_cap(sid)) else { return err_reply(-12) };
+                let Some(mut socket) = new_tcp_socket(&s.socket_set, shard::big_cap(sid)) else { break 'r err_reply(-12) };
 
                 // A caller-supplied address must never panic the kernel: an
                 // unroutable or malformed endpoint is EINVAL, not unwrap().
                 if socket.connect(s.interface.context(), remote_endpoint, local_port).is_err() {
-                    return err_reply(-22);
+                    break 'r err_reply(-22);
                 }
                 // Options set before connect(); after it, because connect()
                 // resets the socket's timers. The keepalive timeout waits for
                 // the handshake (tcp_connect_status).
                 apply_tcp_opts(&mut socket, sock_opts(tbl.socks[slot].ofd), false);
-                if !s.socket_set.try_reserve_slot() { return err_reply(-12); }
+                if !s.socket_set.try_reserve_slot() { break 'r err_reply(-12); }
                 let handle = s.socket_set.add(socket);
                 tbl.socks[slot].state = SockState::InetConnected {
                     socket_handle: handle, remote_endpoint: Some(remote_endpoint), sid };
@@ -6058,13 +6061,13 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
             } else {
                 // UDP connect: smoltcp hands this socket only its peer's
                 // datagrams from now on (`udp::Socket::set_peer`).
-                let Some(mut socket) = new_udp_socket() else { return err_reply(-12) };
-                if socket.bind(local_port).is_err() { return err_reply(-22); }
+                let Some(mut socket) = new_udp_socket() else { break 'r err_reply(-12) };
+                if socket.bind(local_port).is_err() { break 'r err_reply(-22); }
                 socket.set_peer(Some(remote_endpoint));
                 socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
                 socket.set_owner(tbl.socks[slot].ofd);
         { let so = sock_opts(tbl.socks[slot].ofd); socket.set_recverr(so.recv & RECV_ERR != 0 || so.recv6 & RECV6_ERR != 0); }
-                if !s.socket_set.try_reserve_slot() { return err_reply(-12); }
+                if !s.socket_set.try_reserve_slot() { break 'r err_reply(-12); }
                 let handle = s.socket_set.add(socket);
                 tbl.socks[slot].state = SockState::InetConnected {
                     socket_handle: handle, remote_endpoint: Some(remote_endpoint), sid };

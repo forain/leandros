@@ -471,7 +471,7 @@ impl FileFault {
     /// not even one page.
     pub fn bounce(&mut self) -> Option<Vec<u8>> {
         let mut v: Vec<u8> = Vec::new();
-        if v.try_reserve_exact(self.len).is_err() {
+        if (self.len > PAGE_SIZE && crate::failinj::fail(crate::failinj::FAULT_WIN)) || v.try_reserve_exact(self.len).is_err() {
             if self.len <= PAGE_SIZE { return None; }
             self.len = PAGE_SIZE;
             self.window = 1;

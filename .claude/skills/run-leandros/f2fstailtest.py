@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""f2fstailtest.py [aarch64|x86_64] -- the Linux tail of a checkpoint pack when memory or a write fails.
+
+Linux takes the newest checkpoint pack only if its footer (the pack's last block) matches the commit block, and loads the
+summaries of the open segments from the tail. A commit that lands on a stale tail makes Linux fall back to the older pack
+with newer NAT/SIT blocks, or use stale summaries: a damaged volume. Each case has a 64 MiB volume of its own:
+`f2fstest tailinj` fills it in rounds, then the last checkpoint (umount, or syncfs and then a killed machine) runs with
+one failure injected through /proc/sys/vm/failnth:
+  f2fstail    the snapshot's tail buffer cannot be allocated: the emergency commit must write a full tail
+Then real Linux checks a copy: fsck.f2fs clean, and after a mount every file is there with the right content: the state
+after the last round if the operation said it succeeded, else that or the state before it. Site "none" is the control.
+"""
+import hashlib
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+caller = os.environ.get("LEANDROS_RUN_ID", "")
+os.environ["LEANDROS_RUN_ID"] = f"{caller}-f2fstail" if caller else "f2fstail"
+sys.path.insert(0, HERE)
+import driver  # noqa: E402
+import hostclean  # noqa: E402
+import imgclone  # noqa: E402
+import linuxtool  # noqa: E402
+linuxtool.install_infra_hook()
+
+ROUNDS, FILES, BLOCKS = 5, 40, 3   # userland/f2fstest/src/tailinj.rs
+BOOTS = [
+    ("mm.failinj=1", [("none", 0, "umount"), ("none", 0, "sync"), ("f2fstail", 1, "umount"), ("f2fstail", 1, "sync"),
+                      ("f2fstail", 2, "umount")]),
+]
+MAY_NOT_FIRE = {("f2fstail", 2)}   # a second allocation exists only in kernels that build the tail after the snapshot
+
+
+def state(rounds):
+    """{name: md5} after the first `rounds` rounds."""
+    files = {}
+    for r in range(rounds):
+        for i in range(0, FILES, 3) if r else ():
+            del files[f"f{r - 1}_{i:02}"]
+        for i in range(FILES):
+            data = b"".join(bytes([(r * 31 + i * 7 + b * 3 + 1) & 0xff]) * 4096 for b in range(BLOCKS))
+            files[f"f{r}_{i:02}"] = hashlib.md5(data).hexdigest()
+    return files
+
+
+def set_label(img, label):
+    raw = label.encode("utf-16-le")
+    with open(img, "r+b") as f:
+        for base in (0, 4096):
+            f.seek(base + 1024 + 124)
+            f.write(raw + bytes(1024 - len(raw)))
+
+
+def linux_check(img, op_ok):
+    """What Linux says about a copy of `img`: a list of problems."""
+    copy = img + ".lx"
+    subprocess.run(["cp", img, copy], check=True)
+    try:
+        bad = []
+        r = linuxtool.run(["fsck.f2fs", "--dry-run", copy], [copy])
+        if r.rc != 0:
+            lines = [l.strip() for l in (r.stdout + r.stderr).splitlines() if re.search(r"ASSERT|Fail|FIX", l)]
+            bad.append(f"fsck.f2fs rc {r.rc}: " + " | ".join(lines[:4])[:300])
+        m = linuxtool.mount_run(copy, "f2fs", 'cd /mnt/t && for f in $(find . -type f); do echo "SUM $f $(md5sum < $f)"; done', writable=True)
+        if "LT_MOUNT_OK" not in m.stdout:
+            return bad + ["Linux cannot mount it: " + m.kernel_log[-200:]]
+        got = {n: s for n, s in re.findall(r"^SUM \./(\S+) ([0-9a-f]{32})", m.stdout, re.M)}
+        new, old = state(ROUNDS), state(ROUNDS - 1)
+        if got != new and (op_ok or got != old):
+            miss = sorted(set(new) - set(got))
+            wrong = sorted(n for n in got if got[n] != new.get(n))
+            bad.append(f"Linux sees {len(got)} files, {len(miss)} missing {miss[:3]}, {len(wrong)} wrong or stale {wrong[:3]}")
+        return bad
+    finally:
+        os.unlink(copy)
+
+
+def main():
+    arch = next((a for a in sys.argv[1:] if a in ("aarch64", "x86_64")), os.environ.get("LEANDROS_TEST_ARCH", "aarch64"))
+    out = f"/tmp/f2fstail-{arch}{('-' + caller) if caller else ''}"
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    hostclean.track(out, glob="/tmp/f2fstail-*")
+    fails = 0
+    base_extra = os.environ.get("LEANDROS_QEMU_EXTRA", "")
+    for b, (cmdline, cases) in enumerate(BOOTS):
+        extra, imgs = base_extra, []
+        for c in range(len(cases)):
+            img = os.path.join(out, f"b{b}c{c}.img")
+            subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img, "--size", "64M"],
+                           check=True, stdout=subprocess.DEVNULL)
+            set_label(img, f"tail{b}{c}")
+            pci = f"virtio-blk-pci,drive=tl{c}" + (",disable-legacy=on" if arch == "aarch64" else "")
+            extra += f" -drive if=none,id=tl{c},format=raw,file={img} -device {pci}"
+            imgs.append(img)
+        os.environ["LEANDROS_QEMU_EXTRA"] = extra.strip()
+        boot = os.path.join(out, "boot.img")
+        if os.path.exists(boot):
+            os.unlink(boot)
+        imgclone.clone_file(os.path.join(REPO, f"leandros-limine-{arch}.img"), boot)
+        subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), boot, cmdline], check=True, stdout=subprocess.DEVNULL)
+        os.environ["LEANDROS_DISK_IMAGE"] = boot
+        driver.cmd_start(arch)
+        driver.cmd_login("root", "root", timeout=int(90 * driver.wait_scale(arch)))
+        res = []
+        # The volumes left mounted last: a later umount's work must not hide what a syncfs case left on its disk.
+        for c, (site, n, op) in sorted(enumerate(cases), key=lambda e: e[1][2] == "sync"):
+            d = f"/mnt/t{c}"
+            o = driver.serial_run(f"mkdir -p {d} && mount -t f2fs LABEL=tail{b}{c} {d} && /bin/f2fstest tailinj {d} {site} {n} {op}",
+                                  timeout=300 * driver.wait_scale(arch), arch=arch)["output"]
+            m = re.search(r"TAILINJ op=(\w+) fired=(\d+)", o)
+            res.append((c, m, o))
+        pid = driver._qemu_pid()
+        if pid:
+            os.kill(pid, signal.SIGKILL)
+            time.sleep(1)
+        driver.cmd_stop()
+        for c, m, o in res:
+            site, n, op = cases[c]
+            if not m:
+                bad = ["the guest part did not finish: " + o[-300:]]
+            else:
+                bad = linux_check(imgs[c], m.group(1) == "ok")
+                if n and m.group(2) == "0" and (site, n) not in MAY_NOT_FIRE:
+                    bad.append("the failure was not injected")
+                if site != "f2fstailio" and m.group(1) != "ok":
+                    bad.append("the operation failed")
+            fails += bool(bad)
+            print(f"tail {site} n={n} {op}{' (emergency commits)' if b else ''}: {'FAIL ' + '; '.join(bad) if bad else 'PASS'}"
+                  + (f" ({m.group(0)})" if m else ""), flush=True)
+    print("F2FSTAIL: " + ("PASS" if not fails else f"FAIL {fails}"))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

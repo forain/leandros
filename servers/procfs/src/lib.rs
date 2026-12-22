@@ -120,7 +120,7 @@ impl fscore::synth::DirProvider for PidProv {
         if file == b"mountinfo" || file == b"mounts" {
             // The target's mount namespace is captured at open (token); reads format that namespace.
             let info = file == b"mountinfo";
-            let show: ShowTok = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| { vfs_server::proc_mnt_show(info, tok, o); });
+            let show: ShowTok = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| { vfs_server::proc_mnt_show(info, tok, o); Ok(()) });
             let gate: Gate = Arc::new(move |a, _cx: &fscore::types::Cx| match a {
                 fscore::types::Access::Open(_) => vfs_server::proc_mnt_open(v.s(), t.as_ref().map(Nm::s)).map_err(errno),
                 _ => Ok(0),
@@ -130,7 +130,7 @@ impl fscore::synth::DirProvider for PidProv {
         if vfs_server::PROC_PID_GATED_FILES.contains(&file) {
             // environ, maps, smaps, smaps_rollup: `ptrace_may_access(READ_FSCREDS)` decided once at open; the handle keeps the
             // token (the target's address space) for every read.
-            let show: ShowTok = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| { vfs_server::proc_gated_show(file, tok, o); });
+            let show: ShowTok = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| { vfs_server::proc_gated_show(file, tok, o).map_err(errno) });
             let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
                 fscore::types::Access::Open(_) => vfs_server::proc_gated_open(v.s(), t.as_ref().map(Nm::s), cx.pid).map_err(errno),
                 _ => Ok(0),

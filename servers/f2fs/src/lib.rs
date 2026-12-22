@@ -4109,27 +4109,23 @@ pub(crate) fn ssa_set_kind(ms: &mut MountState, seg: u32, node: bool) {
     ms.cache.get_mut(ms.dev, blkno)[SSA_FOOTER] = node as u8;
 }
 
-/// The six summary blocks of a checkpoint pack tail: the cached SSA block of
-/// each current log, footer by log class. None when the volume cannot hold
-/// summaries (the tail stays zero).
+/// Can the volume hold the six summary blocks of a checkpoint pack tail? No:
+/// the tail stays zero.
+pub(crate) fn lx_tail_ok(ms: &MountState, logs: &LinuxLogs) -> bool { logs.iter().all(|l| ssa_blk(ms, l.0).is_some()) }
+
+/// Summary block `slot` (0..6) of a checkpoint pack tail into `d`: the cached
+/// SSA block of a current log, footer by log class (`lx_tail_ok` holds).
+/// Nothing is allocated here.
 ///
 /// Where Linux reads them (`sum_blk_addr`): a umount pack has the three data
 /// summaries at total-7 and the three node summaries at total-4; any other
 /// pack has the data summaries at total-4 (node cursegs then come from the
 /// SSA area). So a non-umount tail is node, node, node, data, data, data.
-pub(crate) fn lx_tail_sums(ms: &mut MountState, logs: &LinuxLogs, umount: bool) -> Option<alloc::vec::Vec<u8>> {
-    // fallible: a checkpoint under memory pressure writes no tail summaries (None) instead of stopping the kernel
-    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    out.try_reserve_exact(6 * BLOCK_SIZE).ok()?;
-    out.resize(6 * BLOCK_SIZE, 0);
-    for t in 0..6 {
-        let blkno = ssa_blk(ms, logs[t].0)?;
-        let slot = if umount { t } else { (t + 3) % 6 };
-        let d = &mut out[slot * BLOCK_SIZE..(slot + 1) * BLOCK_SIZE];
-        d.copy_from_slice(ms.cache.read(ms.dev, blkno));
-        d[SSA_FOOTER] = (t >= 3) as u8;
-    }
-    Some(out)
+pub(crate) fn lx_tail_block(ms: &mut MountState, logs: &LinuxLogs, umount: bool, slot: usize, d: &mut [u8]) {
+    let t = if umount { slot } else { (slot + 3) % 6 };
+    let Some(blkno) = ssa_blk(ms, logs[t].0) else { d.fill(0); return };
+    d.copy_from_slice(ms.cache.read(ms.dev, blkno));
+    d[SSA_FOOTER] = (t >= 3) as u8;
 }
 
 /// `alloc_data_block` for a block owned by node `nid` at slot `ofs`.

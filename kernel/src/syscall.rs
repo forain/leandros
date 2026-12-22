@@ -18402,7 +18402,8 @@ fn ep_merge(a: &mut sched::WakeRing, b: &sched::WakeRing) {
 fn ep_diff(ents: &mut alloc::vec::Vec<EpEnt>, interests: &[EpollInterest], hi: usize,
            mut cand: Option<&mut alloc::vec::Vec<bool>>) -> Option<bool> {
     if ents.len() < hi {
-        if ents.try_reserve(hi - ents.len()).is_err() { return None; }
+        let site = if cand.is_some() { mm::failinj::EPOLL } else { mm::failinj::EPOLL_KIDS };
+        if mm::failinj::fail(site) || ents.try_reserve(hi - ents.len()).is_err() { return None; }
         ents.resize(hi, EpEnt::NONE);
     }
     if let Some(c) = cand.as_deref_mut() {
@@ -18444,12 +18445,12 @@ fn ep_diff(ents: &mut alloc::vec::Vec<EpEnt>, interests: &[EpollInterest], hi: u
 
 /// Diff a nested registration's kids against its inner instance (`ep` held).
 /// A slot that holds another instance now starts the kids over.
-fn ep_diff_kids(k: &mut EpKids, ep: &[EpollInstance]) -> bool {
-    let Some(inner) = ep.get(k.slot) else { k.ents.clear(); return true; };
+/// None: no memory for the kids (one that is ready may be missing from them).
+fn ep_diff_kids(k: &mut EpKids, ep: &[EpollInstance]) -> Option<bool> {
+    let Some(inner) = ep.get(k.slot) else { k.ents.clear(); return Some(true); };
     if inner.id != k.inst { k.ents.clear(); k.inst = inner.id; }
     let hi = if inner.in_use { (inner.hi as usize).min(inner.interests.len()) } else { 0 };
-    // Could not grow: report a change, so the registration is probed again.
-    ep_diff(&mut k.ents, &inner.interests, hi, None).unwrap_or(true)
+    ep_diff(&mut k.ents, &inner.interests, hi, None)
 }
 
 /// Must a nested registration's kids be looked at on this pass? (`ring`:
@@ -18688,12 +18689,13 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
                 let ks = e.tag.nested as usize - 1;
                 let k = e.kids.get_or_insert_with(|| alloc::boxed::Box::new(
                     EpKids { slot: ks, inst: 0, ents: alloc::vec::Vec::new() }));
-                if ep_diff_kids(k, &ep[..]) { cand[i] = true; }
+                match ep_diff_kids(k, &ep[..]) { Some(ch) => if ch { cand[i] = true; }, None => oom = true }
             }
         }
         if oom {
-            // The snapshot could not be grown: keep it, report ENOMEM.
-            sched::poll_listen_store(Some(c));
+            // The snapshot could not be grown: report ENOMEM. The wakes this call has taken out of the listener
+            // (`why`, `carry`, `recheck`) go with it, so the snapshot is dropped too: the next call probes everything.
+            sched::poll_listen_store(None);
             return -12;
         }
         // ---- CANDIDATES ----

@@ -1224,25 +1224,9 @@ static HOLES: AtomicUsize = AtomicUsize::new(0);
 /// Background housekeeping: drop the entries the emergency path emptied.
 pub fn purge() {
     if HOLES.swap(0, Ordering::Relaxed) == 0 { return; }
-    // Rounds of a small fixed buffer: the list of holes can be long and a growing vector fails on fragmented memory
-    // (and must not grow under the cache lock). A failed buffer or an unfinished round leaves HOLES set for the next pass.
-    const ROUND: usize = 256;
-    let mut keys: Vec<(u64, u64)> = Vec::new();
-    if keys.try_reserve_exact(ROUND).is_err() { HOLES.fetch_add(1, Ordering::Relaxed); return; }
-    loop {
-        let mut c = cache_lock();
-        let mut full = false;
-        'scan: for (&k, fe) in c.files.iter() {
-            for (&pg, p) in fe.pages.iter() {
-                if p.state == ST_UPTODATE && p.phys == 0 {
-                    if keys.len() == ROUND { full = true; break 'scan; }
-                    keys.push((k, pg));
-                }
-            }
-        }
-        for (k, pg) in keys.drain(..) {
-            if let Some(fe) = c.files.get_mut(&k) { fe.pages.remove(&pg); }
-        }
-        if !full { return; }
+    let mut c = cache_lock();
+    // In place (no key list): removing never allocates, so this works with no free memory.
+    for (_, fe) in c.files.iter_mut() {
+        fe.pages.retain(|_, p| !(p.state == ST_UPTODATE && p.phys == 0));
     }
 }

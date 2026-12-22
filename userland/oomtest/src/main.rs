@@ -1127,6 +1127,7 @@ fn case_kfrag() -> u32 {
         println!("kfrag: held {} pieces ({} MiB of {} MiB), largest free order {lo}{}", chunks.len(),
             chunks.iter().map(|c| c.1).sum::<usize>() >> 20, k.total * 4 / 1024,
             if (0..=4).contains(&lo) { "" } else { " (fragmentation not reached)" });
+        note("fragmentation", (0..=4).contains(&lo), format!("not reached, largest free order {lo}: the rest proves nothing"));
         let okerr = |e: i32| e == ENOMEM || e == 105 || e == 24 || e == 23 || e == EAGAIN || e == 7;
         // 2. /proc files whose text can pass 32 KiB
         for f in ["/proc/kmemstat", "/proc/sysstat", "/proc/pollfds"] {
@@ -1372,7 +1373,7 @@ fn case_failinj() -> u32 {
     }
     fn fired() -> usize { st().iter().skip(1).sum() }
     fn arm(n: usize) -> bool { std::fs::write(P, format!("{n}\n")).is_ok() }
-    if st().len() != 7 { return fail("failinj", format!("{P} missing or malformed (boot with mm.failinj=1): {:?}", st())); }
+    if st().len() < 7 { return fail("failinj", format!("{P} missing or malformed (boot with mm.failinj=1): {:?}", st())); }
     const PG: usize = 4096;
     let (status, cnt, er, secs) = supervised(|| {
         let mut total = 0usize;
@@ -1487,6 +1488,201 @@ fn case_failinj() -> u32 {
     if status == 0 && er == 0 { pass("failinj", m) } else { fail("failinj", m) }
 }
 
+/// Named injection sites of /proc/sys/vm/failnth (boot knob mm.failinj=1; suite "oomfail"): each fallback of a failed
+/// kernel allocation is taken on purpose and what follows must be right. Every case must fire.
+fn case_failsites() -> u32 {
+    #[repr(C)] struct Sin { fam: u16, port: u16, addr: u32, zero: [u8; 8] }
+    extern "C" {
+        fn bind(fd: i32, a: *const Sin, l: u32) -> i32; fn listen(fd: i32, n: i32) -> i32;
+        fn connect(fd: i32, a: *const Sin, l: u32) -> i32; fn accept(fd: i32, a: *mut u8, l: *mut u32) -> i32;
+        fn fsync(fd: i32) -> i32;
+    }
+    const P: &str = "/proc/sys/vm/failnth";
+    fn st() -> Vec<usize> { std::fs::read_to_string(P).unwrap_or_default().split_whitespace().filter_map(|v| v.parse().ok()).collect() }
+    fn fired() -> usize { st().iter().skip(1).sum() }
+    fn arm(n: usize, site: &str) -> bool { std::fs::write(P, format!("{n} {site}")).is_ok() }
+    fn off() { let _ = std::fs::write(P, "0\n"); }
+    fn wait_in(fd: i32, ms: i32) -> bool { let mut p = [0u8; 8]; p[..4].copy_from_slice(&fd.to_le_bytes()); p[4] = 1; unsafe { poll(p.as_mut_ptr(), 1, ms) > 0 } }
+    let add = |ep: i32, fd: i32| -> bool { let mut ev = [0u8; 16]; ev[0] = 1; unsafe { epoll_ctl(ep, 1, fd, ev.as_mut_ptr()) == 0 } };
+    let ewait = |ep: i32, ms: i32| -> (i32, i32) { let mut o = [0u8; 16 * 8]; let r = unsafe { epoll_wait(ep, o.as_mut_ptr(), 8, ms) }; (r, if r < 0 { errno() } else { 0 }) };
+    let mkpipe = || { let mut p = [0i32; 2]; assert!(unsafe { pipe(p.as_mut_ptr()) } == 0); p };
+    if st().len() < 14 { return fail("failsites", format!("{P} lacks the named sites (boot with mm.failinj=1): {:?}", st())); }
+    unsafe { setrlimit(7, &[4096, 4096]); }
+    let mut bad: Vec<String> = Vec::new();
+    let mut verdict = |name: &str, f0: usize, r: Result<String, String>| {
+        off();
+        let r = if fired() == f0 { Err(format!("the failure never fired ({r:?})")) } else { r };
+        match r { Ok(m) => println!("failsites: {name} ok {m}"), Err(m) => { println!("failsites: FAIL {name}: {m}"); bad.push(name.to_string()); } }
+    };
+    // faultwin: the read window of a file fault does not fit, one page is read instead; the data must be the file's.
+    {
+        let f0 = fired();
+        let path = c"/home/.oomtest-faultwin";
+        let run = || -> Result<String, String> {
+            let data: Vec<u8> = (0..64 * 4096usize).map(|i| (i / 4096 * 3 + i % 251) as u8).collect();
+            std::fs::write("/home/.oomtest-faultwin", &data).map_err(|e| e.to_string())?;
+            let fd = unsafe { open(path.as_ptr(), 0, 0) };
+            unsafe { fsync(fd); }
+            for n in 1..=4 {
+                std::fs::write("/proc/sys/vm/drop_caches", "1").map_err(|e| e.to_string())?;
+                let m = unsafe { mmap(std::ptr::null_mut(), data.len(), 1, 2, fd, 0) };
+                if m as isize == -1 { return Err(format!("mmap errno {}", errno())); }
+                if !arm(n, "faultwin") { return Err("cannot arm".into()); }
+                let same = unsafe { std::slice::from_raw_parts(m, data.len()) } == &data[..];
+                off();
+                unsafe { munmap(m, data.len()); }
+                if !same { return Err(format!("wrong data, n={n}")); }
+            }
+            unsafe { close(fd); }
+            Ok(String::new())
+        };
+        let r = run();
+        unsafe { unlink(path.as_ptr()); }
+        verdict("faultwin", f0, r);
+    }
+    // epoll: a descriptor turns ready, then the wait fails to grow its snapshot. The next wait must report it.
+    {
+        let f0 = fired();
+        let ep = unsafe { epoll_create1(0) };
+        let a = mkpipe();
+        let mut all = vec![a];
+        add(ep, a[0]);
+        let first = ewait(ep, 30);
+        for _ in 0..200 { let p = mkpipe(); add(ep, p[0]); all.push(p); }
+        unsafe { write(a[1], b"x".as_ptr(), 1); }
+        arm(1, "epoll");
+        let r1 = ewait(ep, 0);
+        off();
+        let r2 = ewait(ep, 3000);
+        verdict("epoll", f0, if first.0 == 0 && r1 == (-1, ENOMEM) && r2.0 >= 1 { Ok(String::new()) }
+                else { Err(format!("first {first:?}, with the failure {r1:?} (want ENOMEM), after it {r2:?} (want the ready pipe)")) });
+        unsafe { for p in all { close(p[0]); close(p[1]); } close(ep); }
+    }
+    // epollkids: an epoll fd inside another; a ready descriptor joins the inner one while its list cannot grow.
+    {
+        let f0 = fired();
+        let (o, i) = unsafe { (epoll_create1(0), epoll_create1(0)) };
+        let a = mkpipe();
+        add(i, a[0]); add(o, i);
+        let first = (ewait(o, 30), ewait(o, 30));
+        let b = mkpipe();
+        let mut all = vec![a, b];
+        for _ in 0..100 { let p = mkpipe(); add(i, p[0]); all.push(p); }
+        unsafe { write(b[1], b"x".as_ptr(), 1); }
+        add(i, b[0]);
+        arm(1, "epollkids");
+        let r1 = ewait(o, 3000);
+        off();
+        let r2 = ewait(o, 3000);
+        verdict("epollkids", f0, if first == ((0, 0), (0, 0)) && r1 == (-1, ENOMEM) && r2.0 >= 1 { Ok(String::new()) }
+                else { Err(format!("first {first:?}, with the failure {r1:?} (want ENOMEM), after it {r2:?} (want the inner epoll)")) });
+        unsafe { for p in all { close(p[0]); close(p[1]); } close(i); close(o); }
+    }
+    // netlisten: listen() without room for its entry. Refused: nobody may answer on the port. Accepted: connections reach accept().
+    {
+        let f0 = fired();
+        let run = || -> Result<String, String> {
+            let mut refused = 0;
+            for n in 1..=12usize {
+                let sa = Sin { fam: 2, port: (21000 + n as u16).to_be(), addr: 0x0100007f, zero: [0; 8] };
+                let l = unsafe { socket(2, 1, 0) };
+                if unsafe { bind(l, &sa, 16) } != 0 { return Err(format!("bind errno {}", errno())); }
+                let f1 = fired();
+                arm(n, "netlisten");
+                let r = unsafe { listen(l, 16) };
+                let e = errno();
+                off();
+                if r != 0 && e != ENOMEM { return Err(format!("n={n}: listen errno {e}")); }
+                for _ in 0..8 {
+                    let c = unsafe { socket(2, 1, 0) };
+                    let cr = unsafe { connect(c, &sa, 16) };
+                    if r != 0 && cr == 0 { return Err(format!("n={n}: listen() failed but a connection was taken")); }
+                    if r == 0 {
+                        if cr != 0 { return Err(format!("n={n}: connect errno {}", errno())); }
+                        if !wait_in(l, 3000) { return Err(format!("n={n}: a connection never reached accept()")); }
+                        let a = unsafe { accept(l, std::ptr::null_mut(), std::ptr::null_mut()) };
+                        unsafe { close(a); }
+                    }
+                    unsafe { close(c); }
+                }
+                unsafe { close(l); }
+                if r != 0 { refused += 1; }
+                if fired() == f1 { return Ok(format!("(stopped at n={n}, {refused} refused)")); }
+            }
+            Ok(format!("({refused} refused)"))
+        };
+        let r = run();
+        verdict("netlisten", f0, r);
+    }
+    // netudp: a connected UDP socket moves to another interface and the new one cannot be made; a process sharing the
+    // descriptor must not be left with the removed socket.
+    {
+        let f0 = fired();
+        let run = || -> Result<String, String> {
+            let lo = Sin { fam: 2, port: 9999u16.to_be(), addr: 0x0100007f, zero: [0; 8] };
+            let out = Sin { fam: 2, port: 9999u16.to_be(), addr: u32::from_le_bytes([10, 0, 2, 2]), zero: [0; 8] };
+            let s = unsafe { socket(2, 2, 0) };
+            if unsafe { connect(s, &lo, 16) } != 0 { return Err(format!("connect errno {}", errno())); }
+            let (go, done) = (mkpipe(), mkpipe());
+            let p = unsafe { fork() };
+            if p == 0 {
+                let mut b = [0u8; 1];
+                for _ in 0..2 {
+                    unsafe { read(go[0], b.as_mut_ptr(), 1); }
+                    let r = unsafe { write(s, b"hello".as_ptr(), 5) };
+                    b[0] = if r == 5 { 0 } else { errno() as u8 };
+                    unsafe { write(done[1], b.as_ptr(), 1); }
+                }
+                unsafe { _exit(0); }
+            }
+            let child = || -> u8 { let mut b = [0u8; 1]; unsafe { write(go[1], b"g".as_ptr(), 1); read(done[0], b.as_mut_ptr(), 1); } b[0] };
+            arm(1, "netudp");
+            let r = unsafe { connect(s, &out, 16) };
+            let e = errno();
+            off();
+            let c1 = child(); // any answer will do, the kernel must survive it
+            let r2 = unsafe { connect(s, &out, 16) };
+            let e2 = errno();
+            let c2 = child();
+            let cst = reap(p);
+            unsafe { close(s); for q in [go, done] { close(q[0]); close(q[1]); } }
+            if r != -1 || e != ENOMEM { return Err(format!("connect with the failure: {r} errno {e}, want ENOMEM")); }
+            if r2 != 0 { return Err(format!("the next connect: errno {e2}")); }
+            if c2 != 0 || cst != 0 { return Err(format!("the other holder: send errno {c2}, exit {cst:#x}")); }
+            Ok(format!("(send while unconnected: errno {c1})"))
+        };
+        let r = run();
+        verdict("netudp", f0, r);
+    }
+    // heap: the text of /proc/self/maps outgrows its buffer: ENOMEM or all of it, never an empty or short file.
+    {
+        let f0 = fired();
+        let run = || -> Result<String, String> {
+            let m = unsafe { mmap(std::ptr::null_mut(), 6000 * 4096, 3, 0x22, -1, 0) };
+            for i in (0..6000).step_by(2) { unsafe { mprotect(m.add(i * 4096), 4096, 1); } }
+            let full = std::fs::read("/proc/self/maps").map_err(|e| e.to_string())?.iter().filter(|&&b| b == b'\n').count();
+            if full < 6000 { return Err(format!("only {full} lines without a failure")); }
+            let mut refused = 0;
+            for n in 1..=6 {
+                arm(n, "heap");
+                let r = std::fs::File::open("/proc/self/maps").and_then(|mut f| { use std::io::Read; let mut v = Vec::with_capacity(1 << 20); f.read_to_end(&mut v)?; Ok(v) });
+                off();
+                match r {
+                    Ok(v) => { let l = v.iter().filter(|&&b| b == b'\n').count(); if l + 64 < full { return Err(format!("n={n}: {l} of {full} lines and no error")); } }
+                    Err(e) if e.raw_os_error() == Some(ENOMEM) => refused += 1,
+                    Err(e) => return Err(format!("n={n}: {e}")),
+                }
+            }
+            unsafe { munmap(m, 6000 * 4096); }
+            if refused == 0 { return Err("no read was refused".into()); }
+            Ok(format!("({refused} refused)"))
+        };
+        let r = run();
+        verdict("maps", f0, r);
+    }
+    if bad.is_empty() { pass("failsites", format!("sites={:?}", st())) } else { fail("failsites", bad.join(" ")) }
+}
+
 /// Perf gate for the kfail knob (disarmed cost): best-of-5 ns per op of open+close, stat and a pipe write+read
 /// (each allocates on the kernel heap). `oomtest bench` prints `BENCH open_close=<ns> stat=<ns> pipe=<ns>`.
 /// Kernel allocator A/B microbench (lane kallocpol): best-of-5 ns per op of syscalls that allocate and free kernel
@@ -1565,7 +1761,7 @@ fn case_klog() -> u32 {
         println!("klog: {tag} total {total} len {} lines {}", b.len(), nums.len());
     }
     let full = rd().map(|b| b.len()).unwrap_or(0);
-    if st().len() != 7 {
+    if st().len() < 7 {
         bad.push(format!("{P} missing (boot with mm.failinj=1)"));
     } else {
         let arm_site = |n: usize, site: &str| { let _ = std::fs::write(P, format!("{n} {site}\n")); };
@@ -1625,6 +1821,7 @@ fn main() {
     if want.as_deref() == Some("kfrag") { f += case_kfrag(); }
     // opt-in only (needs the mm.failinj=1 boot knob): runtests suite "oomfail"
     if want.as_deref() == Some("failinj") { f += case_failinj(); }
+    if want.as_deref() == Some("failsites") { f += case_failsites(); }
     if want.as_deref() == Some("klog") { f += case_klog(); }
     // after the destructive cases on purpose: open() must survive the memory they fragment
     if on("trunc_big") { f += case_trunc_big(); }

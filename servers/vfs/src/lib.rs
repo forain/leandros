@@ -3265,16 +3265,17 @@ pub fn proc_gated_open(vname: &[u8], tname: Option<&[u8]>, caller: u32) -> Resul
 }
 
 /// Text of a [`PROC_PID_GATED_FILES`] file for the handle token `tok` (see [`proc_ptrace_gate`]); empty when the target is gone
-/// or exec'd since the open.
-pub fn proc_gated_show(file: &[u8], tok: u64, out: &mut alloc::vec::Vec<u8>) {
-    let Some(tg) = proc_tok_target(tok) else { return };
-    match file {
-        b"environ" => proc_args_text(tg, true, out),
-        b"maps" => { let _ = proc_maps_text(tg, MapsKind::Maps, out); }
-        b"smaps" => { let _ = proc_maps_text(tg, MapsKind::Smaps, out); }
-        b"smaps_rollup" => { let _ = proc_maps_text(tg, MapsKind::Rollup, out); }
-        _ => {}
-    }
+/// or exec'd since the open. ENOMEM when the text could not be built, never an empty file.
+pub fn proc_gated_show(file: &[u8], tok: u64, out: &mut alloc::vec::Vec<u8>) -> Result<(), i32> {
+    let Some(tg) = proc_tok_target(tok) else { return Ok(()) };
+    let kind = match file {
+        b"environ" => { proc_args_text(tg, true, out); return Ok(()); }
+        b"maps" => MapsKind::Maps,
+        b"smaps" => MapsKind::Smaps,
+        b"smaps_rollup" => MapsKind::Rollup,
+        _ => return Ok(()),
+    };
+    proc_maps_text(tg, kind, out).map(|_| ()).ok_or(-12)
 }
 
 /// Owner a stat of a file of `/proc/<vname>[/task/<tname>]` reports (the task's dump owner).
@@ -9982,7 +9983,7 @@ enum MapsKind { Maps, Smaps, Rollup }
 /// `smaps` named nothing but the heap and stack.
 fn gen_proc_maps(pid: u32, kind: MapsKind) -> Option<VnodeKind> {
     let mut v = alloc::vec::Vec::new();
-    if !proc_maps_text(pid, kind, &mut v) { return None; }
+    if proc_maps_text(pid, kind, &mut v) != Some(true) { return None; }
     proc_snapshot(match kind {
         MapsKind::Maps => b"/tmp/.proc_maps",
         MapsKind::Smaps => b"/tmp/.proc_smaps",
@@ -9990,8 +9991,9 @@ fn gen_proc_maps(pid: u32, kind: MapsKind) -> Option<VnodeKind> {
     }, &v, false)
 }
 
-/// The text of `maps` / `smaps` / `smaps_rollup` of `pid` appended to `out`; false when the process has no address space.
-fn proc_maps_text(pid: u32, kind: MapsKind, out: &mut alloc::vec::Vec<u8>) -> bool {
+/// The text of `maps` / `smaps` / `smaps_rollup` of `pid` appended to `out`; `Some(false)`: the process has no address
+/// space; None: no memory for the text.
+fn proc_maps_text(pid: u32, kind: MapsKind, out: &mut alloc::vec::Vec<u8>) -> Option<bool> {
     // Far above any real process (Firefox: a few thousand VMAs); a bound so a
     // pathological one cannot take the heap with it.
     const MAPS_MAX: usize = 16 << 20;
@@ -10022,12 +10024,13 @@ fn proc_maps_text(pid: u32, kind: MapsKind, out: &mut alloc::vec::Vec<u8>) -> bo
     let ok = sched::proc_vma_census(pid, !matches!(kind, MapsKind::Maps), &mut |v: &mm::vmm::VmaStat| {
         if stats.try_reserve(1).is_ok() { stats.push(*v); } else { census_oom = true; }
     });
-    if !ok || census_oom { return false; }
+    if census_oom { return None; }
+    if !ok { return Some(false); }
 
     let mut w = W { buf: core::mem::take(out), full: false, oom: false };
     let mut tot = mm::vmm::VmaStat::default();
     let mut lo = usize::MAX; let mut hi = 0usize;
-    let Some(mut name) = try_zeroed(HOST_PATH_MAX) else { return false };
+    let mut name = try_zeroed(HOST_PATH_MAX)?;
     for v in &stats {
         lo = lo.min(v.start); hi = hi.max(v.end);
         tot.rss += v.rss; tot.anon += v.anon; tot.shared_pages += v.shared_pages;
@@ -10084,9 +10087,9 @@ fn proc_maps_text(pid: u32, kind: MapsKind, out: &mut alloc::vec::Vec<u8>) -> bo
         w.kb(b"SwapPss:        ", 0);
         w.kb(b"Locked:         ", 0);
     }
-    if w.oom { return false; }
+    if w.oom { return None; }
     *out = w.buf;
-    true
+    Some(true)
 }
 
 /// Open of the directory `/proc/<pid>`: an ephemeral pool directory whose
