@@ -396,9 +396,11 @@ fn straggler_entry() -> ! {
         loop { let _ = unsafe { arch_aarch64::uart::getc() }; core::hint::spin_loop(); }
     }
     if straggler_mode("lock") && STRAGGLER.load(Ordering::Relaxed) != usize::MAX
-        && !LOCK_HELD.swap(true, Ordering::AcqRel)
+        && !LOCK_TAKEN.swap(true, Ordering::AcqRel)
     {
         core::mem::forget(LOCK.lock());
+        // Only now: the straggler locks as soon as it sees this, and must find the lock taken.
+        LOCK_HELD.store(true, Ordering::Release);
     }
     if straggler_mode("rq") && STRAGGLER.load(Ordering::Relaxed) != usize::MAX
         && !RQ_TAKEN.swap(true, Ordering::AcqRel)
@@ -416,6 +418,8 @@ static RQ_TAKEN: AtomicBool = AtomicBool::new(false);
 static RQ_HELD: AtomicBool = AtomicBool::new(false);
 static RQ_IDX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static LOCK: spin::Mutex<()> = spin::Mutex::new(());
+/// Claims the one CPU that takes `LOCK`; `LOCK_HELD` is set once it has it.
+static LOCK_TAKEN: AtomicBool = AtomicBool::new(false);
 static LOCK_HELD: AtomicBool = AtomicBool::new(false);
 
 fn straggler_mode(m: &str) -> bool {
