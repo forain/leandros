@@ -8,6 +8,7 @@ use core::mem::offset_of;
 /// Host ID-register snapshot, read once at KVM init. `id[crm][op2]` holds the
 /// raw host value of the ID register op0=3 op1=0 crn=0 crm=`crm` op2=`op2`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct HostRegs {
     pub id: [[u64; 8]; 8],
     /// CCSIDR_EL1 per CSSELR_EL1 value 0..16 (level<<1 | InD).

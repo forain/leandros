@@ -158,13 +158,11 @@ pub fn cpu_topo(cpu: usize) -> Option<[u32; 4]> {
     let apic = cpus::apic_id_of(cpu);
     if apic == cpus::NO_APIC || cpu >= cpus::assigned() { return None; }
     let (mut smt_bits, mut pkg_bits) = (0u32, 0u32);
-    unsafe {
-        if core::arch::x86_64::__cpuid(0).eax >= 0xB {
-            let l0 = core::arch::x86_64::__cpuid_count(0xB, 0);
-            let l1 = core::arch::x86_64::__cpuid_count(0xB, 1);
-            if (l0.ecx >> 8) & 0xFF == 1 && l0.ebx != 0 { smt_bits = l0.eax & 0x1F; }
-            pkg_bits = if (l1.ecx >> 8) & 0xFF == 2 && l1.ebx != 0 { l1.eax & 0x1F } else { smt_bits };
-        }
+    if core::arch::x86_64::__cpuid(0).eax >= 0xB {
+        let l0 = core::arch::x86_64::__cpuid_count(0xB, 0);
+        let l1 = core::arch::x86_64::__cpuid_count(0xB, 1);
+        if (l0.ecx >> 8) & 0xFF == 1 && l0.ebx != 0 { smt_bits = l0.eax & 0x1F; }
+        pkg_bits = if (l1.ecx >> 8) & 0xFF == 2 && l1.ebx != 0 { l1.eax & 0x1F } else { smt_bits };
     }
     let mask = |b: u32| if b >= 32 { u32::MAX } else { (1u32 << b) - 1 };
     Some([apic, apic & mask(smt_bits), (apic >> smt_bits) & mask(pkg_bits - smt_bits.min(pkg_bits)),

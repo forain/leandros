@@ -22,7 +22,6 @@ use super::timing::Mode;
 
 struct B {
     mode: Mode,
-    sink_hdmi: bool,
     /// (base, units, handle) of the UPM reservation.
     upm: (u32, u32, u32),
     cur: usize,
@@ -175,7 +174,7 @@ pub fn modeset(m: &Mode) -> Result<(), DriverError> {
         return Err(DriverError::Io);
     };
     request_irq_once();
-    *BS.lock() = Some(B { mode: sink, sink_hdmi: hdmi, upm, cur: head, cur_len: 1, cur_obj: 0, pend: 0, pend_obj: 0, pending: false, ev: 0, issued_ns: 0,
+    *BS.lock() = Some(B { mode: sink, upm, cur: head, cur_len: 1, cur_obj: 0, pend: 0, pend_obj: 0, pending: false, ev: 0, issued_ns: 0,
         extra: Vec::new(), stale: Vec::new(), retire: Vec::new(), frames: 0, last_hd: hd1_count(),
         slots: plane::SlotSet::new(), upm_stale: Vec::new(), last_prim: None, pend_len: 0, cur_ov: [0; plane::SLOTS], pend_ov: [0; plane::SLOTS],
         cur_cursor: None, pend_cursor: None });

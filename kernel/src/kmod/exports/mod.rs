@@ -10,8 +10,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::AtomicU64;
-use kmod_abi::{BUS_USB, KCameraOps, KIrqHandler, KNetifOps, KSndOps, KPciDev, KPmFn, KTickFn, KUsbDetachFn, KUsbIf, KUsbProbeFn,
-               KmodDevId, KMAP_MMIO, KMAP_WC, KMAP_WRITABLE, KNET_WIFI};
+use kmod_abi::{BUS_USB, KIrqHandler, KNetifOps, KSndOps, KPciDev, KUsbDetachFn, KUsbIf, KUsbProbeFn, KmodDevId, KNET_WIFI};
 
 fn log(s: &str) { drivers::pci::serial_debug(s); }
 
@@ -81,6 +80,7 @@ pub use vgpu::*;
 pub use v4l2::*;
 pub use i2c::*;
 pub use usbfn::*;
+#[cfg(target_arch = "x86_64")]
 pub use msr::*;
 pub use powercap::*;
 pub use hci::*;

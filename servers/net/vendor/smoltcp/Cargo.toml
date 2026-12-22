@@ -310,3 +310,7 @@ std = [
     "alloc",
 ]
 verbose = []
+
+# LEANDROS: carried third-party code, its lints are upstream's business.
+[lints.rust]
+warnings = "allow"

@@ -628,7 +628,6 @@ pub fn build_plan(sps: &Sps, pps: &Pps, dpb: &[DpbEntry], scaling: Option<&Scali
     })
 }
 
-pub use super::sizing::{pu_coeff_sizes, round_up_size};
 pub fn sizing_colmv(w: u32, h: u32) -> usize { super::sizing::colmv_picsize(w, h) }
 
 include!("prob_table.in");

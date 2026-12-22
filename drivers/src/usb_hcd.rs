@@ -543,13 +543,16 @@ pub fn quiesce_all(hcrst: bool, vbus_off: bool) -> alloc::vec::Vec<alloc::string
 
 /// A fixed-size line buffer: the early handoff runs before the heap is
 /// trusted for anything, so it formats on the stack.
+#[cfg(target_arch = "x86_64")]
 struct LineBuf { b: [u8; 200], n: usize }
+#[cfg(target_arch = "x86_64")]
 impl core::fmt::Write for LineBuf {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         for &c in s.as_bytes() { if self.n < self.b.len() { self.b[self.n] = c; self.n += 1; } }
         Ok(())
     }
 }
+#[cfg(target_arch = "x86_64")]
 fn early_line(args: core::fmt::Arguments) {
     use core::fmt::Write as _;
     let mut l = LineBuf { b: [0; 200], n: 0 };

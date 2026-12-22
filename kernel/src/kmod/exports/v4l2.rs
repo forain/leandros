@@ -3,7 +3,7 @@ use super::*;
 
 // ── uvc-class exports (L7a): V4L2 camera registration, USB class drivers, tick callbacks ──
 
-use kmod_abi::{KCameraOps, KTickFn, KUsbDetachFn, KUsbIf, KUsbProbeFn, KmodDevId, BUS_USB};
+use kmod_abi::{KCameraOps, KTickFn};
 
 /// Register a camera with the V4L2 layer; it appears as /dev/video0 candidate at once.
 /// 0 ok, -22 bad table or description.

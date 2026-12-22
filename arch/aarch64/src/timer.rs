@@ -360,10 +360,8 @@ pub fn check_alive() -> bool {
     let n = REARMS[cpu].fetch_add(1, Ordering::Relaxed) + 1;
     let ctl: u64;
     let cval: u64;
-    unsafe {
-        ctl = read_ctl();
-        cval = read_cval();
-    }
+    ctl = read_ctl();
+    cval = read_cval();
     let iv = interval();
     let grid = GRID_CPU[cpu].load(Ordering::Relaxed);
     // First grid point strictly after now (≤ one interval away).

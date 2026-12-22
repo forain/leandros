@@ -7,6 +7,7 @@
 //!    (ioctl/mmap fall through to the VFS, no /dev/kvm). The hook trampolines below are what the kernel
 //!    installs into sched/mm/vfs/ipc on the module's behalf (`kapi_kvm_hook`); they call the table without a gate.
 //!  * neither: inert stubs.
+#[cfg(any(feature = "drv-kvm", feature = "mod-kvm"))]
 use crate::syscall::MmapCand;
 
 #[cfg(feature = "drv-kvm")]
@@ -77,11 +78,8 @@ mod imp {
 
 #[cfg(not(any(feature = "drv-kvm", feature = "mod-kvm")))]
 mod imp {
-    use super::*;
     #[inline(always)] pub fn init() {}
     #[inline(always)] pub fn intercept(_pid: u32, _fd: usize, _cmd: usize, _arg: usize) -> Option<isize> { None }
-    #[inline(always)]
-    pub fn mmap_vcpu(_pid: u32, _fd: usize, _len: usize, _off: usize, _flags: usize, _prot: usize, _virt: usize, _place: MmapCand) -> Option<isize> { None }
 }
 
 pub use imp::*;

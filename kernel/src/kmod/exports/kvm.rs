@@ -5,6 +5,7 @@
 //! flat `extern "C"` call; the module-side kenv forwards to these. Read-only / per-exit services carry no owner;
 //! everything that changes kernel state or touches the world switch checks the lock-free `OwnerCache`.
 use super::*;
+#[cfg(feature = "mod-kvm")]
 use crate::kmod::registry;
 
 #[cfg(feature = "mod-kvm")]
@@ -355,8 +356,6 @@ mod imp {
     }
 
 }
-#[cfg(feature = "mod-kvm")]
-pub use imp::*;
 
 /// The exports, appended to the kernel's `.ksymtab` input section (the linker concatenates it with the core table).
 #[cfg(feature = "mod-kvm")]

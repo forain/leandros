@@ -67,9 +67,6 @@ static CATCH_UP_TICKS: AtomicU64 = AtomicU64::new(0);
 static CPU0_TIMER_IRQS: AtomicU64 = AtomicU64::new(0);
 static CPU0_DEADLINE_EARLY: AtomicU64 = AtomicU64::new(0);
 static UART_DRAINS: AtomicU64 = AtomicU64::new(0);
-/// TSC of the last UART RX drain (cpu0): the early-return deadline path drains
-/// too once 1 ms has passed, so RX latency does not depend on the LAPIC mode.
-static LAST_DRAIN_TSC: AtomicU64 = AtomicU64::new(0);
 
 /// `[ticks, timer irqs, deadline-only irqs that returned early, uart drains,
 /// uart rx bytes]`.
@@ -140,10 +137,8 @@ pub fn clock_params() -> Option<(u64, u64, u32)> {
 
 /// The TSC is architecturally invariant (CPUID.80000007H:EDX[8]).
 pub fn tsc_invariant() -> bool {
-    unsafe {
-        core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0007
-            && core::arch::x86_64::__cpuid(0x8000_0007).edx & (1 << 8) != 0
-    }
+    core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0007
+        && core::arch::x86_64::__cpuid(0x8000_0007).edx & (1 << 8) != 0
 }
 
 /// TSC of this CPU's next timer event: the earlier of the next global-grid

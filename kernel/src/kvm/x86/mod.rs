@@ -12,7 +12,7 @@ mod state;
 mod time;
 pub(super) mod uapi;
 
-pub(super) use state::{Pending, XState};
+pub(super) use state::XState;
 
 /// Nested page table format of this backend: x86-64 4-level, 4 KiB leaves, GPAs capped at 48 bits.
 pub type S2Fmt = Npt4;

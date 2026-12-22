@@ -105,7 +105,6 @@ pub struct VirtioKeyboardDevice {
     _pci_dev: PciDevice,
     common_cfg: *mut VirtioPciCommonCfg,
     notify_cfg: *mut u32,
-    device_cfg: *mut u8,
     notify_off_multiplier: u32,
     /// evdev node this instance feeds (0 = keyboard, 1 = tablet), decided by
     /// probing the device's EV_ABS capability.
@@ -296,7 +295,6 @@ impl VirtioKeyboardDevice {
             _pci_dev: dev,
             common_cfg,
             notify_cfg,
-            device_cfg,
             notify_off_multiplier,
             evdev_index,
             queue: None,
@@ -550,7 +548,6 @@ static EVENTS_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 fn events_seen() -> u64 { EVENTS_SEEN.load(core::sync::atomic::Ordering::Relaxed) }
 
 fn stats_hook(w: &mut dyn core::fmt::Write) {
-    use core::fmt::Write as _;
     use core::sync::atomic::Ordering::Relaxed;
     let _ = writeln!(w, "virtio_input_irqs {} tick_poll_found {} irq_armed {}",
         VIRTIO_INPUT_IRQS.load(Relaxed), POLL_FOUND.load(Relaxed), IRQ_ARMED.load(Relaxed) as u8);

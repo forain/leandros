@@ -199,7 +199,7 @@ fn suspend_inner(core_only: bool) -> i32 {
         if let Some(n) = rtc::epoch_secs() { sched::set_realtime_ns(n * 1_000_000_000); }
         crate::vdso::publish();
     }
-    let cn = unsafe { addr_of_mut!(CANARY) as *mut u64 };
+    let cn = addr_of_mut!(CANARY) as *mut u64;
     let bad = (0..512).filter(|&i| unsafe { cn.add(i).read_volatile() } != CANARY_PAT ^ i as u64).count();
     if bad != 0 {
         // Memory was scribbled on: never let the block layer see this kernel.

@@ -208,7 +208,7 @@ fn reap(ns: u16) {
     // Veth ends in this namespace take their peers (any namespace) with them.
     let mut peers: Vec<(u16, Sid)> = Vec::new();
     {
-        let mut v = VIFS.lock();
+        let v = VIFS.lock();
         for &sid in st.sids.iter() {
             if let Some(x) = v[sid as usize].as_ref() {
                 if x.kind == VifKind::Veth && x.peer != NO_PEER {

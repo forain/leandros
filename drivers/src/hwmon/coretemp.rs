@@ -26,8 +26,7 @@ static ZONE_ID: AtomicI32 = AtomicI32::new(-1);
 static CHIP_ID: AtomicI32 = AtomicI32::new(-1);
 
 fn cpuid(leaf: u32, sub: u32) -> core::arch::x86_64::CpuidResult {
-    // SAFETY: CPUID is always available on x86_64.
-    unsafe { core::arch::x86_64::__cpuid_count(leaf, sub) }
+    core::arch::x86_64::__cpuid_count(leaf, sub)
 }
 
 fn is_intel() -> bool {

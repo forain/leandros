@@ -70,3 +70,7 @@ use_ticket_mutex = [
     "mutex",
     "ticket_mutex",
 ]
+
+# LEANDROS: carried third-party code, its lints are upstream's business.
+[lints.rust]
+warnings = "allow"

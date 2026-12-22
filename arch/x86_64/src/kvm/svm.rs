@@ -58,7 +58,7 @@ const B_SPEC: u32 = 256; const B_IBPB: u32 = 512; const B_AIBRS: u32 = 1024; con
 const B_XSAVE: u32 = 4096; const B_SSBD: u32 = 8192; const B_OK: u32 = 1 << 31;
 
 fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
-    let r = unsafe { core::arch::x86_64::__cpuid_count(leaf, sub) };
+    let r = core::arch::x86_64::__cpuid_count(leaf, sub);
     (r.eax, r.ebx, r.ecx, r.edx)
 }
 

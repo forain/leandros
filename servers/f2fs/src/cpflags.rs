@@ -2,14 +2,20 @@
 //! Values are Linux's (`include/f2fs_fs.h`, `CP_*_FLAG`). Kept free of any
 //! device access so the host tests in `servers/f2fs-tests` include it verbatim.
 
+#[allow(dead_code)] // on-disk format
 pub const CP_UMOUNT_FLAG: u32 = 0x0000_0001;
+#[allow(dead_code)] // on-disk format
 pub const CP_ORPHAN_PRESENT_FLAG: u32 = 0x0000_0002;
+#[allow(dead_code)] // on-disk format
 pub const CP_COMPACT_SUM_FLAG: u32 = 0x0000_0004;
 pub const CP_ERROR_FLAG: u32 = 0x0000_0008;
 pub const CP_FSCK_FLAG: u32 = 0x0000_0010;
+#[allow(dead_code)] // on-disk format
 pub const CP_FASTBOOT_FLAG: u32 = 0x0000_0020;
 pub const CP_CRC_RECOVERY_FLAG: u32 = 0x0000_0040;
+#[allow(dead_code)] // on-disk format
 pub const CP_NAT_BITS_FLAG: u32 = 0x0000_0080;
+#[allow(dead_code)] // on-disk format
 pub const CP_TRIMMED_FLAG: u32 = 0x0000_0100;
 /// fsck.f2fs sets it after a fix: node footers carry only the low 32 bits of cp_ver.
 pub const CP_NOCRC_RECOVERY_FLAG: u32 = 0x0000_0200;
@@ -50,6 +56,7 @@ pub fn chain_matches(want: u64, node_ver: u64, flags: u32) -> bool {
 }
 
 pub const NODE_FLAG_FSYNC: u32 = 0x2;
+#[allow(dead_code)] // on-disk format
 pub const NODE_FLAG_DENT: u32 = 0x4;
 
 /// Linux's `find_fsync_dnodes` records a chain node only when its FSYNC bit is
