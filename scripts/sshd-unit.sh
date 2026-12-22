@@ -34,7 +34,7 @@ trap 'rm -f "$LOG"' EXIT
 if cargo $PLUS test --release --target "$HOST" --manifest-path "$ROOT_DIR/userland/sshd/unit/Cargo.toml" >"$LOG" 2>&1; then
     grep -E "^test result" "$LOG" | head -1
 else
-    grep -E "FAILED|^error|panicked" "$LOG" | head -20
+    grep -E "FAILED|^error|^ *--> |panicked" "$LOG" | head -20
     echo "sshd-unit: FAILED"
     exit 1
 fi

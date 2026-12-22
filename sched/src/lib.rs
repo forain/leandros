@@ -1201,6 +1201,7 @@ extern "C" {
     /// x86-64: the user GS.base the next return to user mode on this CPU
     /// loads. AArch64: no-op.
     fn arch_set_user_gs(base: u64);
+    #[cfg(not(target_arch = "x86_64"))]
     fn arch_cpu_id() -> usize;
     fn arch_timer_check_alive() -> bool;
     /// Park this CPU until an interrupt (or a monitored-line write); IRQs masked on entry and exit.
@@ -3893,7 +3894,7 @@ pub fn no_new_privs() -> bool {
 pub fn exec_commit_ids(euid: Option<u32>, egid: Option<u32>, secure: bool) {
     let pid = current_pid();
     let mut rq = RUN_QUEUE.lock();
-    let mut changed = false;
+    let mut changed;
     let tgid = match rq.find_pid_mut(pid) {
         Some(t) => {
             changed = euid.is_some_and(|u| u != t.euid) || egid.is_some_and(|g| g != t.egid);
@@ -8231,6 +8232,7 @@ mod dump_raw {
 /// deadlock the dump exists to diagnose.
 /// Ctrl-T (x86_64): return addresses of cosmic-term threads parked in
 /// epoll_pwait/futex, for offline symbolisation (diagnostic, off by default).
+#[cfg(target_arch = "x86_64")]
 const DUMP_X86_RET: bool = false;
 
 pub fn dump_tasks() {
@@ -9998,10 +10000,6 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
 }
 
 pub fn exit(code: i32) -> ! {
-    extern "C" {
-        fn serial_print(s: *const u8, len: usize);
-        fn print_number(n: u32);
-    }
     let pid = current_pid();
     errtrace_exit(pid, code, 0, "thread");
     // A kernel thread is not a process: defensive diversion.

@@ -42,9 +42,8 @@ mod mutate;
 mod sync;
 pub use sync::DRAIN_LIMIT_NS;
 
-/// `sched::LINK_REDIRECT_ERR` and `VFS_ELINKRACE` as wire replies.
+/// `sched::LINK_REDIRECT_ERR` as a wire reply.
 pub const LINK_REDIRECT_ERR: i64 = -4101;
-const ELINKRACE: i64 = -4100;
 const MAX_LINKS: u32 = 40;
 
 const O_ACCMODE: u64 = 3;
@@ -719,10 +718,7 @@ impl Serve {
         let b = self.dc[fnv(parent, name) % DBUCKETS].lock();
         b.v.iter().any(|e| e.parent == parent && &*e.name == name && e.expires == TTL_FOREVER)
     }
-    fn dput(&self, parent: u64, name: &[u8], ino: u64, neg: bool, expires: u64, epoch: u64) {
-        self.dput_if(parent, name, ino, neg, expires, epoch, None);
-    }
-    /// `dput`, optionally conditional on `inval_seq` still being `seq`, checked UNDER the bucket lock.
+    /// Insert a dentry, optionally conditional on `inval_seq` still being `seq`, checked UNDER the bucket lock.
     /// Invariant: `inval_entry` bumps `inval_seq` before it takes the bucket lock to drop the dentry, so a
     /// fill whose check passes under the lock is either before the bump (and the invalidation then removes
     /// what we inserted, after we release the lock) or after it (and the check fails). A check made outside
@@ -751,10 +747,7 @@ impl Serve {
     }
 
     // ── icache ──────────────────────────────────────────────────────────────────────────────
-    fn iput(&self, ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64, hint: Option<(u64, &[u8])>) {
-        self.iput_if(ino, attr, acl, expires, epoch, hint, None);
-    }
-    /// `iput`; with `fill = Some((seq, now))` the insert is dropped when `inval_seq` moved or a live entry exists
+    /// Insert an inode's attributes; with `fill = Some((seq, now))` the insert is dropped when `inval_seq` moved or a live entry exists
     /// (both checked under the bucket lock, like `dput_if`).
     fn iput_if(&self, ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64, hint: Option<(u64, &[u8])>, fill: Option<(u64, u64, bool, bool)>) {
         self.cgen.fetch_add(1, SeqCst);

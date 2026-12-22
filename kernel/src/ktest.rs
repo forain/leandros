@@ -210,6 +210,7 @@ fn t_kstackguard() -> T {
     t
 }
 
+#[allow(unconditional_recursion)] // runs into the stack guard on purpose (ktest=stackoverflow)
 #[inline(never)]
 fn so_recurse(depth: usize) -> usize {
     let mut buf = [0u8; 1024];
@@ -408,10 +409,15 @@ fn t_kvmswitch() -> T {
 
 // ── svmswitch (x86 SVM world switch, lane svmhost) ─────────────────────────
 
+#[cfg(all(target_arch = "x86_64", feature = "drv-kvm"))]
 static SVM_STOP: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "x86_64", feature = "drv-kvm"))]
 static SVM_RUN_CPU: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(target_arch = "x86_64", feature = "drv-kvm"))]
 static SVM_NMI_SENT: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(target_arch = "x86_64", feature = "drv-kvm"))]
 static SVM_KICK_SENT: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(target_arch = "x86_64", feature = "drv-kvm"))]
 static SVM_HELPERS: AtomicU32 = AtomicU32::new(0);
 
 /// Real-mode guest without nested paging (guest physical = host physical): `mov dx,0x80; mov al,0x42;
@@ -432,7 +438,6 @@ fn t_svmswitch() -> T {
         // Pure ASID generation logic: 3 guest ASIDs of nasid=4, then the generation advances with a full flush.
         {
             let st = svm::AsidCpu::new();
-            let mut slot = svm::AsidSlot::default();
             let mut seen = Vec::new();
             for _ in 0..3 {
                 let (s, tlb) = svm::asid_assign(&st, 0, svm::AsidSlot::default(), 4, true, false);
@@ -440,7 +445,7 @@ fn t_svmswitch() -> T {
             }
             t.check(seen == [(1, 1, 0), (2, 1, 0), (3, 1, 0)], &format!("asids 1,2,3 in generation 1 ({:?})", seen));
             let (s, tlb) = svm::asid_assign(&st, 0, svm::AsidSlot::default(), 4, true, false);
-            slot = s;
+            let slot = s;
             t.check(slot.asid == 1 && slot.gen == 2 && tlb == 1, &format!("exhaustion: generation 2, asid 1, flush all ({:?} tlb {})", slot, tlb));
             let (s2, tlb2) = svm::asid_assign(&st, 0, slot, 4, true, false);
             t.check(s2 == slot && tlb2 == 0, "same CPU and generation keeps the asid, no flush");
@@ -574,7 +579,8 @@ fn t_svmswitch() -> T {
                     exit::IOIO => {
                         if rd!(control.exit_info_1) >> 16 != 0x80 || rd!(control.exit_info_1) & 1 != 0 || rd!(control.exit_info_2) != 6 || rd!(save.rax) & 0xFF != 0x42 { bad_exit += 1; break 'iter; }
                         if hw.gpr[2] != 0xAAAA_BBBB_CCCC_0080 { gpr_ok = false; }
-                        unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!((*vp).save.rip), rd!(control.exit_info_2)); }
+                        let next = rd!(control.exit_info_2);
+                        unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!((*vp).save.rip), next); }
                     }
                     exit::VMMCALL => { if rd!(save.rip) != 6 { bad_exit += 1; break 'iter; } unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!((*vp).save.rip), 9); } }
                     _ => {}
@@ -1969,6 +1975,10 @@ fn kmodkapi_l7a(t: &mut T) {
     let vreg = sym!("kapi_v4l2_register", sys::V4l2RegisterFn);
     let treg = sym!("kapi_tick_register", sys::TickRegisterFn);
     let creg = sym!("kapi_usb_class_register", sys::UsbClassRegisterFn);
+    let (uctrl, ualt, ucfg) = (sym!("kapi_usb_ctrl", sys::UsbCtrlFn), sym!("kapi_usb_set_alt", sys::UsbSetAltFn),
+                               sym!("kapi_usb_cfg", sys::UsbCfgFn));
+    let (uopen, usub, urap, ucls) = (sym!("kapi_usb_isoch_open", sys::UsbIsochOpenFn), sym!("kapi_usb_isoch_submit", sys::UsbIsochSubmitFn),
+                                     sym!("kapi_usb_isoch_reap", sys::UsbIsochReapFn), sym!("kapi_usb_isoch_close", sys::UsbIsochCloseFn));
     let owner = KmodId(60003);
     let _g7 = crate::kmod::gate::create(owner);
     unsafe {
@@ -2013,21 +2023,17 @@ fn kmodkapi_l7a(t: &mut T) {
         crate::kmod::registry::registrations(owner, &mut |k, _| if k == kmod_abi::RegKind::USB_CLASS { seen = true });
         t.check(seen, "USB_CLASS registration recorded");
         // L7b: handle-based USB calls reject handles nobody owns.
-        let (uctrl, ualt, ucfg) = (sym!("kapi_usb_ctrl", sys::UsbCtrlFn), sym!("kapi_usb_set_alt", sys::UsbSetAltFn),
-                                   sym!("kapi_usb_cfg", sys::UsbCfgFn));
-        let (uopen, usub, urap, ucls) = (sym!("kapi_usb_isoch_open", sys::UsbIsochOpenFn), sym!("kapi_usb_isoch_submit", sys::UsbIsochSubmitFn),
-                                         sym!("kapi_usb_isoch_reap", sys::UsbIsochReapFn), sym!("kapi_usb_isoch_close", sys::UsbIsochCloseFn));
         let setup = kmod_abi::KUsbSetup { request_type: 0x80, request: 6, value: 0x0100, index: 0, length: 4 };
         let mut b4 = [0u8; 4];
-        t.check(unsafe { uctrl(0xdead, &setup, b4.as_mut_ptr(), 4, 100) } == -19, "usb_ctrl bad handle -> -19");
-        t.check(unsafe { uctrl(0xdead, core::ptr::null(), b4.as_mut_ptr(), 4, 100) } == -22, "usb_ctrl null setup -> -22");
-        t.check(unsafe { uctrl(0xdead, &setup, b4.as_mut_ptr(), 2, 100) } == -22, "usb_ctrl short buffer -> -22");
-        t.check(unsafe { ualt(0xdead, 1, 1) } == -19, "usb_set_alt bad handle -> -19");
-        t.check(unsafe { ucfg(0xdead, b4.as_mut_ptr(), 4) } == -19, "usb_cfg bad handle -> -19");
-        t.check(unsafe { uopen(0xdead, 1, 1, 0x81, 4096, 64, true) } == -19, "usb_isoch_open bad handle -> -19");
-        t.check(unsafe { usub(0xdead) } == 1, "usb_isoch_submit bad pipe -> busy");
-        t.check(unsafe { urap(0xdead, b4.as_mut_ptr(), 4) } == -11, "usb_isoch_reap bad pipe -> -11");
-        unsafe { ucls(0xdead) };
+        t.check(uctrl(0xdead, &setup, b4.as_mut_ptr(), 4, 100) == -19, "usb_ctrl bad handle -> -19");
+        t.check(uctrl(0xdead, core::ptr::null(), b4.as_mut_ptr(), 4, 100) == -22, "usb_ctrl null setup -> -22");
+        t.check(uctrl(0xdead, &setup, b4.as_mut_ptr(), 2, 100) == -22, "usb_ctrl short buffer -> -22");
+        t.check(ualt(0xdead, 1, 1) == -19, "usb_set_alt bad handle -> -19");
+        t.check(ucfg(0xdead, b4.as_mut_ptr(), 4) == -19, "usb_cfg bad handle -> -19");
+        t.check(uopen(0xdead, 1, 1, 0x81, 4096, 64, true) == -19, "usb_isoch_open bad handle -> -19");
+        t.check(usub(0xdead) == 1, "usb_isoch_submit bad pipe -> busy");
+        t.check(urap(0xdead, b4.as_mut_ptr(), 4) == -11, "usb_isoch_reap bad pipe -> -11");
+        ucls(0xdead);
         t.check(exports::usb_claimed() == 0 && exports::usb_pipes() == 0, "no handles leaked");
     }
 }
@@ -2173,7 +2179,6 @@ fn t_kmodload() -> T {
     let bid = kmod::buildid::build_id();
     let slot_a = (kmodwin::BASE + kmodwin::TEST_SLOT_OFF) as u64;
     let slot_b = slot_a + kmodwin::SLOT_ALIGN as u64;
-    let base_pages = kmodwin::present_pages();
     let ping = exports::lookup("kapi_ktest_ping");
     t.check(ping.is_some(), "kapi_ktest_ping found by KSYMTAB walk");
     let ping = ping.unwrap_or(0) as u64;
@@ -2279,7 +2284,7 @@ fn t_kmodload() -> T {
     // negatives: each leaves present_pages unchanged
     let pp = kmodwin::present_pages();
     let good = |name: &str, base: u64| kmod_elf::synth(M, bid, base, name, &tc, &rodata, &[0; 8], 0);
-    let mut neg = |t: &mut T, what: &str, img: &[u8], want: fn(&KmodErr) -> bool| {
+    let neg = |t: &mut T, what: &str, img: &[u8], want: fn(&KmodErr) -> bool| {
         let r = kmod::load_image(img, Source::Ktest);
         let ok = matches!(&r, Err(e) if want(e));
         t.check(ok && kmodwin::present_pages() == pp, what);

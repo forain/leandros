@@ -14,6 +14,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
+CARGO = os.path.join(HERE, "../../../scripts/lib/deny-warnings/cargo")   # shows a denied warning as an error
 
 
 def crates():
@@ -30,16 +31,18 @@ def main():
     if not todo:
         print("FAIL hostunit: no test crate found (not a git checkout?)")
         return 1
+    # a compiler warning fails the test (see scripts/lib/deny-warnings.sh): no build compiles these crates
+    env = {"CARGO_BUILD_WARNINGS": "deny", **os.environ, "CARGO_UNSTABLE_WARNINGS": "true"}
     bad = 0
     for c in todo:
-        r = subprocess.run(["cargo", "test", "--manifest-path", os.path.join(REPO, c, "Cargo.toml"), "--target", host,
-                            "--target-dir", target], cwd=REPO, capture_output=True, text=True, errors="replace")
+        r = subprocess.run([CARGO, "test", "--manifest-path", os.path.join(REPO, c, "Cargo.toml"), "--target", host,
+                            "--target-dir", target], cwd=REPO, env=env, capture_output=True, text=True, errors="replace")
         n = sum(int(x) for x in re.findall(r"^test result: \w+\. (\d+) passed", r.stdout, re.M))
         ok = r.returncode == 0 and n > 0
         print(f"{'PASS' if ok else 'FAIL'} hostunit_{c.replace('/', '_')} ({n} passed)", flush=True)
         if not ok:
             bad += 1
-            print(r.stdout[-2500:] + r.stderr[-1500:])
+            print(r.stdout[-2500:] + r.stderr[-3000:])
     if not args:
         r = subprocess.run([sys.executable, os.path.join(HERE, "harnesstest.py")], capture_output=True, text=True, errors="replace")
         print(f"{'PASS' if r.returncode == 0 else 'FAIL'} hostunit_harnesstest ({r.stdout.count(chr(10) + 'PASS ')} passed)", flush=True)

@@ -17,11 +17,20 @@ esac
 [[ -x "$M6/build-rust.sh" ]] || { echo "leandros-installer: no m6 toolchain at $M6" >&2; exit 1; }
 [[ -e "$HERE/target" ]] || ln -s "$M6/src/cosmic-files/target" "$HERE/target"
 sh "$M6/gen-cargo-config.sh" "$HERE" > /dev/null
+. "$HERE/../../scripts/lib/deny-warnings.sh"
+# The pinned nightly, not the "+nightly" of build-rust.sh: that is whatever the machine installed last, with lints of its own.
+PIN=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$HERE/../../rust-toolchain.toml")
+[[ -n "$PIN" ]] || { echo "leandros-installer: no channel in rust-toolchain.toml" >&2; exit 1; }
+export LEANDROS_CARGO_PIN="$PIN"
 for arch in "${ARCHES[@]}"; do
-  cosmic_cache_build leandros-installer "$arch" "$HERE" "--no-default-features --features wgpu,wayland" "" \
+  # Our own code: a warning fails the build (scripts/lib/deny-warnings.sh). build-rust.sh does not always pass cargo's
+  # status on, and cargo leaves a program behind when it denies a warning: this build's own log says what happened.
+  log="$(dirname "$M6_OUT")/leandros-installer-build-$arch.log"   # not below $HERE: the cache key covers all of that
+  cosmic_cache_build leandros-installer "$arch" "$HERE" "--no-default-features --features wgpu,wayland +$PIN" "" \
     "$HERE/target/$arch-unknown-linux-musl/release/leandros-installer|leandros-installer-$arch" -- \
-    sh -c '"$0" "$@" > /dev/null' "$M6/build-rust.sh" "$HERE" "$arch" --no-default-features --features wgpu,wayland || {
-    echo "leandros-installer: build failed for $arch (log: $M6/logs/leandros-installer-$arch.log)" >&2
+    sh -c 'log=$1; shift; "$@" > "$log" 2>&1 && ! grep -q "^error: " "$log"' sh "$log" "$M6/build-rust.sh" "$HERE" "$arch" --no-default-features --features wgpu,wayland || {
+    grep -E '^error' -A8 "$log" 2>/dev/null | head -n 60 >&2
+    echo "leandros-installer: build failed for $arch (log: $log)" >&2
     exit 1
   }
   echo "leandros-installer: $arch -> $M6_OUT/leandros-installer-$arch"
