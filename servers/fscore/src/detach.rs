@@ -45,6 +45,8 @@ pub fn dev_busy(dev: usize) -> bool {
 }
 /// A mount is leaving its list and will be finalized by the caller (plain umount): the device stays fenced meanwhile.
 pub fn finalizing_begin(dev: Option<usize>) { if let Some(d) = dev { FINALIZING.lock().push(d); } }
+/// Unmounts of block-device mounts under way (plain umount or reaper).
+pub fn finalizing() -> bool { !FINALIZING.lock().is_empty() }
 pub fn finalizing_end(dev: Option<usize>) {
     if let Some(d) = dev { let mut f = FINALIZING.lock(); if let Some(i) = f.iter().position(|x| *x == d) { f.remove(i); } }
 }

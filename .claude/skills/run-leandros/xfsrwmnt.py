@@ -201,10 +201,13 @@ def main():
             "mount -t xfs $A /mnt/a2 2>/dev/null; echo A_SECOND=$?; mount -t xfs -o ro $A /mnt/a2 2>/dev/null; echo A_SECOND_RO=$?; "
             "S=$(findl rws); dd if=/dev/zero of=$S bs=512 count=1 seek=100 conv=notrunc 2>/dev/null; echo S_RAW=$?; "
             "echo A_DF=\"$(df /mnt/a | tail -1)\"; "
+            # remount: read-only is real and shown; back to read-write does not exist, so it must fail and the mount still says ro
+            "mount -o remount,ro /mnt/a; echo A_RRO=$?; echo A_ROFLAG=\"$(grep ' /mnt/a ' /proc/mounts | grep -c ' ro[ ,]')\"; chmod 644 /mnt/a/f1 2>/dev/null; echo A_ROCHMOD=$?; "
+            "mount -o remount,rw /mnt/a 2>/dev/null; echo A_RRW=$?; echo A_ROFLAG2=\"$(grep ' /mnt/a ' /proc/mounts | grep -c ' ro[ ,]')\"; chmod 644 /mnt/a/f1 2>/dev/null; echo A_ROCHMOD2=$?; "
             "umount /mnt/a; echo A_UMNT=$?; "
-            # B: volume not listed; D: parent pointers
-            "B=$(findl rwb); mkdir -p /mnt/b; mount -t xfs $B /mnt/b 2>/dev/null; echo B_RW=$?; mount -t xfs -o ro $B /mnt/b; echo B_RO=$?;echo B_LS=\"$(ls /mnt/b | wc -l)\"; umount /mnt/b; "
-            "D=$(findl rwd); mkdir -p /mnt/d; mount -t xfs $D /mnt/d 2>/dev/null; echo D_RW=$?; mount -t xfs -o ro $D /mnt/d; echo D_RO=$?; umount /mnt/d; "
+            # B: volume not listed; D: parent pointers (-o rw: without it mount(8) tries again read-only after EROFS)
+            "B=$(findl rwb); mkdir -p /mnt/b; mount -t xfs -o rw $B /mnt/b 2>/dev/null; echo B_RW=$?; mount -t xfs -o ro $B /mnt/b; echo B_RO=$?;echo B_LS=\"$(ls /mnt/b | wc -l)\"; umount /mnt/b; "
+            "D=$(findl rwd); mkdir -p /mnt/d; mount -t xfs -o rw $D /mnt/d 2>/dev/null; echo D_RW=$?; mount -t xfs -o ro $D /mnt/d; echo D_RO=$?; umount /mnt/d; "
             "echo K=\"$(dmesg | grep -E 'XFS\\] (mounted|read-write|unmounted)' | grep -v cmdline)\"; echo END_BOOT1",
             timeout=300)
         print(out.strip()[-3500:])
@@ -224,6 +227,10 @@ def main():
         check("A a raw write to the device under the rw mount is refused", val(out, "A_RAW") not in (None, "0"), out)
         check("A a second mount (rw or ro) is refused", val(out, "A_SECOND") not in (None, "0") and val(out, "A_SECOND_RO") not in (None, "0"), out)
         check("control: the same raw write to an unmounted volume works", val(out, "S_RAW") == "0", out)
+        check("A remount,ro succeeds, is shown in /proc/mounts and stops changes",
+              val(out, "A_RRO") == "0" and val(out, "A_ROFLAG") == "1" and val(out, "A_ROCHMOD") not in (None, "0"), out)
+        check("A remount,rw is refused and /proc/mounts still says ro",
+              val(out, "A_RRW") not in (None, "0") and val(out, "A_ROFLAG2") == "1" and val(out, "A_ROCHMOD2") not in (None, "0"), out)
         check("A statfs answers", "A_DF=" in out and val(out, "A_UMNT") == "0", out)
         check("B (uuid not listed): rw refused, ro works", val(out, "B_RW") not in (None, "0") and val(out, "B_RO") == "0" and val(out, "B_LS") == "4", out)
         check("D (parent pointers): rw refused, ro works", val(out, "D_RW") not in (None, "0") and val(out, "D_RO") == "0", out)
@@ -276,8 +283,10 @@ def main():
             return 1
         out = guest(
             "A=$(findl rwa); B=$(findl rwb); mkdir -p /mnt/a /mnt/b; "
-            "mount -t xfs $A /mnt/a 2>/dev/null; echo K_A_RW=$?; mount -t xfs $B /mnt/b 2>/dev/null; echo K_B_RW=$?; "
-            "mount -t xfs -o ro $A /mnt/a; echo K_A_RO=$?;echo K_READ=\"$(cat /mnt/a/f1)\"; chmod 600 /mnt/a/f1 2>/dev/null; echo K_CHMOD=$?; umount /mnt/a; "
+            "mount -t xfs -o rw $A /mnt/a 2>/dev/null; echo K_A_RW=$?; mount -t xfs -o rw $B /mnt/b 2>/dev/null; echo K_B_RW=$?; "
+            "mount -t xfs -o ro,nosuid $A /mnt/a; echo K_A_RO=$?;echo K_READ=\"$(cat /mnt/a/f1)\"; chmod 600 /mnt/a/f1 2>/dev/null; echo K_CHMOD=$?; "
+            "mount -o remount,rw /mnt/a 2>/dev/null; echo K_RRW=$?; echo K_ROFLAG=\"$(grep ' /mnt/a ' /proc/mounts | grep -c ' ro,nosuid[ ,]')\"; "
+            "mount -o remount,ro /mnt/a; echo K_RRO=$?; echo K_SUID=\"$(grep ' /mnt/a ' /proc/mounts | grep -c nosuid)\"; umount /mnt/a; "
             "echo K=\"$(dmesg | grep -E 'XFS\\] (mounted|read-write)')\"; echo END_BOOT2", timeout=240)
         print(out.strip()[-1500:])
         try:
@@ -286,6 +295,8 @@ def main():
             pass
         check("xfs.rw=0: rw mounts are refused, ro works, chmod refused", val(out, "K_A_RW") not in (None, "0") and val(out, "K_B_RW") not in (None, "0")
               and val(out, "K_A_RO") == "0" and val(out, "K_READ") == "one" and val(out, "K_CHMOD") not in (None, "0") and "READ-WRITE" not in out, out)
+        check("xfs.rw=0: remount,rw of a ro mount is refused and changes nothing (still ro,nosuid)", val(out, "K_RRW") not in (None, "0") and val(out, "K_ROFLAG") == "1", out)
+        check("control: a remount that succeeds replaces nosuid", val(out, "K_RRO") == "0" and val(out, "K_SUID") == "0", out)
         check("xfs.rw=0: the images are bit-identical afterwards", same(fresh_a + ".pre", fresh_a) and same(fresh_b + ".pre", fresh_b), "")
         ok = all(CHECKS)
     finally:

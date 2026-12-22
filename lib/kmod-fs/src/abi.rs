@@ -21,6 +21,8 @@ pub const KFSI_DIRECT: u32 = 8;
 pub const KFSI_FLUSH_BACK: u32 = 16;
 /// ABI v6: the module vouches for `ATTR_GATED` / `ATTR_GATE_WR` (opt-in): without it the bits are scrubbed from everything it returns.
 pub const KFSI_GATE: u32 = 32;
+/// ABI v7: the module wants its `page_mkwrite` slot called before a clean page of a shared mapping becomes writable (opt-in).
+pub const KFSI_MKWRITE: u32 = 64;
 
 /// Plain-data mirror of `fscore::FsInfo` (the name is the type's, copied into kernel memory at register).
 #[repr(C)]
@@ -300,6 +302,13 @@ kfs_ops! {
     // (lane fusemsync, after ABI v6)
     /// (sb, ino) -> (): `FileOps::flush_pages` (msync(MS_ASYNC) starts write-back; no error, no handle sample consumed).
     flush_pages: fn(usize, u64);
+    // (lane xfsw3, after ABI v6 + fusemsync)
+    /// (sb) -> 0 or -errno: `SuperOps::finish`, called at reboot, poweroff, kexec and remount read-only after every dirty page was
+    /// written back: commit and leave the medium clean. May sleep. Empty: nothing to finish.
+    finish: fn(usize) -> i32;
+    /// (sb, ino, pgoff) -> 0 or -errno: `AddressSpaceOps::page_mkwrite` before a clean page of a shared mapping becomes writable.
+    /// May sleep; an error is the store's SIGBUS. Called only when the module set `KFSI_MKWRITE`; no kernel lock held.
+    page_mkwrite: fn(usize, u64, u64) -> i32;
 }
 
 /// `gate` access kinds.
