@@ -360,7 +360,7 @@ pub fn identify<R: V3dRegs>(regs: &R, rep: &mut ProbeReport) -> Result<(), Power
 pub fn gmp_quiesce<R: V3dRegs, E: PowerEnv>(regs: &R, env: &mut E) {
     regs.hub_w(GMP_CFG, GMP_CFG_STOP_REQ);
     for _ in 0..1000 {
-        if regs.hub_r(GMP_STATUS) & super::queue::GMP_STATUS_BUSY == 0 { return; }
+        if regs.hub_r(GMP_STATUS) & GMP_STATUS_BUSY == 0 { return; }
         env.delay_us(1);
     }
 }

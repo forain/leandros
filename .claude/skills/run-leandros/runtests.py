@@ -732,6 +732,8 @@ SUITES = {
                 "host:blkhangtest.py",
                 # Virtio-blk I/O error completion (blkdebug inject-error): mapped fault = SIGBUS, read() = EIO, system alive (~22 s; lane blkfaultfix).
                 "host:blkfaulttest.py",
+                # cargo test of every stand-alone host test crate, which no build compiles (host only, no boot; ~40 s cold).
+                "host:hostunittest.py",
                 # Every loadable module builds, links against the kernel export table and validates (host only, no boot; ~30 s warm; lane i915mod).
                 "host:kmodbuildtest.py",
                 # Private =m kernel: kmodctl load/unload of virtio_net, nvme (EBUSY while open), iwlwifi/brcmf (+sdhci on aarch64); booted build-id checked (~3 min; lane kmodint).
@@ -949,6 +951,8 @@ SUITES = {
     "rpi5check": ["host:rpi5checktest.py"],
     # Pi 5 HDMI audio pure logic: cargo test of drivers/hdmi-audio-tests (host only, no boot).
     "hdmiaud": ["host:hdmiaudtest.py"],
+    # All stand-alone host test crates (drivers/*-tests, servers/*-tests, ...), hdmi-audio-tests included.
+    "hostunit": ["host:hostunittest.py"],
     # every loadable module builds + links against the kernel export table (kapi drift guard, host only).
     "kmodbuild": ["host:kmodbuildtest.py"],
     # lane kmodsuite: private =m variant build; kmodctl load/unload of virtio_net x3, nvme (+EBUSY), iwlwifi/brcmf/ena/r8169/sdhci smoke.
