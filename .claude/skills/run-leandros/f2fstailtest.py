@@ -7,6 +7,8 @@ with newer NAT/SIT blocks, or use stale summaries: a damaged volume. Each case h
 `f2fstest tailinj` fills it in rounds, then the last checkpoint (umount, or syncfs and then a killed machine) runs with
 one failure injected through /proc/sys/vm/failnth:
   f2fstail    the snapshot's tail buffer cannot be allocated: the emergency commit must write a full tail
+  f2fstailio  (boot with f2fs.cpfail=2, every commit is an emergency one) a write of a tail block fails: that commit must
+              not land; block 1 is a summary, block 7 the footer
 Then real Linux checks a copy: fsck.f2fs clean, and after a mount every file is there with the right content: the state
 after the last round if the operation said it succeeded, else that or the state before it. Site "none" is the control.
 """
@@ -34,6 +36,8 @@ ROUNDS, FILES, BLOCKS = 5, 40, 3   # userland/f2fstest/src/tailinj.rs
 BOOTS = [
     ("mm.failinj=1", [("none", 0, "umount"), ("none", 0, "sync"), ("f2fstail", 1, "umount"), ("f2fstail", 1, "sync"),
                       ("f2fstail", 2, "umount")]),
+    ("mm.failinj=1 f2fs.cpfail=2", [("none", 0, "umount"), ("f2fstailio", 1, "umount"), ("f2fstailio", 7, "umount"),
+                                    ("f2fstailio", 1, "sync"), ("f2fstailio", 7, "sync")]),
 ]
 MAY_NOT_FIRE = {("f2fstail", 2)}   # a second allocation exists only in kernels that build the tail after the snapshot
 

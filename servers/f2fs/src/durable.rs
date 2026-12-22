@@ -2589,6 +2589,7 @@ fn cp_emergency_in(ms: &mut MountState, umount: bool, a: &mut Vec<u32>, b: &mut 
     cp_seal(&mut cp_buf);
     // (A big_cp volume writes its own tail inside `commit_pack`.)
     let pre_t = ok && (big || write_tail_emerg(ms, tail_at, &cp_buf, zero, sums, &logs, umount, &mut cmds));
+    ok &= pre_t; // Linux drops a pack with a stale footer: a tail that did not reach the disk stops the commit
     ok &= dflush(dev);
     if !ok && zero { ms.dur.tail_dirty[pack as usize] = true; }
     let mut sent = false;
