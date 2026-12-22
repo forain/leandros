@@ -1184,9 +1184,10 @@ fn case_xfsnofail(path: &str) -> u32 {
     let (mut ok, mut enomem, mut bad) = (0u32, 0u32, 0u32);
     for i in 0..300u32 {
         let mode = if i % 2 == 0 { 0o600 } else { 0o640 };
-        knob_cmd("retry 4096 1000000");
+        if knob_cmd("order 0") != 0 { return fail("xfsnofail", "the injection was refused".to_string()); }
         let r = f.set_permissions(std::fs::Permissions::from_mode(mode)).and_then(|_| f.sync_all());
         knob_cmd("0");
+        let _ = f.sync_all(); // without the injection: the pool is refilled for the next round
         match r {
             Ok(()) => ok += 1,
             Err(e) if e.raw_os_error() == Some(ENOMEM) => enomem += 1,
@@ -1219,8 +1220,8 @@ fn case_xfsnofail(path: &str) -> u32 {
     let still = f.set_permissions(std::fs::Permissions::from_mode(0o644)).and_then(|_| f.sync_all()).is_ok()
         && f.metadata().map(|m| m.permissions().mode() & 0o777 == 0o644).unwrap_or(false);
     println!("xfsnofail: ok={ok} enomem={enomem} bad={bad} entered=+{entered} taken=+{taken} scopes={} mount alive={still}", get(&b, "oom_nofail_scopes"));
-    if bad == 0 && still && entered >= 300 && get(&b, "oom_nofail_scopes") == 0 { pass("xfsnofail", format!("{ok} ok, {enomem} ENOMEM, {entered} holds, {taken} blocks from the pool")) }
-    else { fail("xfsnofail", format!("bad={bad} alive={still} entered=+{entered}")) }
+    if bad == 0 && ok > 0 && taken > 0 && still && entered >= 300 && get(&b, "oom_nofail_scopes") == 0 { pass("xfsnofail", format!("{ok} ok, {enomem} ENOMEM, {entered} holds, {taken} blocks from the pool")) }
+    else { fail("xfsnofail", format!("ok={ok} taken=+{taken} bad={bad} alive={still} entered=+{entered}")) }
 }
 
 /// Name a failed probe and its numbers in one word: the runner's result line carries only the names of failed cases.

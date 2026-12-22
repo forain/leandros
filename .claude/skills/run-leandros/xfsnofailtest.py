@@ -32,12 +32,14 @@ def main():
         out = X.guest("A=$(findl nfa); mkdir -p /mnt/a; mount -t xfs $A /mnt/a; echo MNT=$?; "
                       "/bin/oomtest xfsnofail /mnt/a/f1; echo OOMRC=$?; "
                       "umount /mnt/a; echo UMNT=$?; sleep 3; "
-                      # without the timestamps: X.guest() drops lines that start with one
-                      "echo K=\"$(dmesg | sed 's/^\\[ *[0-9.]*\\] *//' | grep -E 'XFS\\] (mounted|read-write|nofail|unmounted|transaction mutex)|SHUT DOWN|nofail\\]' | grep -v cmdline)\"; echo END", timeout=600)
+                      # each line behind "K=": X.guest() drops lines that start with a timestamp (the guest has no sed)
+                      "dmesg | grep -E 'XFS\\] (mounted|read-write|nofail|unmounted|transaction mutex)|SHUT DOWN|nofail\\]' | grep -v cmdline "
+                      "| while read -r l; do echo \"K=$l\"; done; echo END", timeout=600)
         print(out.strip()[-2500:])
         X.check("rw mount, umount succeed", X.val(out, "MNT") == "0" and X.val(out, "UMNT") == "0", out)
         X.check("oomtest xfsnofail passes (no EIO, holds counted, mount alive)", "xfsnofail: PASS" in out and X.val(out, "OOMRC") == "0", out)
-        X.check("no call reached the transaction mutex from a context that may not sleep (fstat after drop_caches)", "K=" in out and "may not sleep" not in out, out)
+        X.check("the kernel log lines of the mount were read", re.search(r"^K=.*\[XFS\] mounted READ-WRITE", out, re.M) is not None, out)
+        X.check("no call reached the transaction mutex from a context that may not sleep (fstat after drop_caches)", "may not sleep" not in out, out)
         X.check("the mount was never shut down", "SHUT DOWN" not in out, out)
         m = re.search(r"nofail pool: largest hold (\d+) pages of (\d+)", out)
         # the umount line comes when the mount object is dropped, which can be later than the umount call: checked when it is there
