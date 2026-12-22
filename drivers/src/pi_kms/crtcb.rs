@@ -551,6 +551,7 @@ pub fn queue(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32) -> Result
     let comp = compose(b, &p)?;
     let comp_head = comp.head;
     install(b, comp, &p, false);
+    b.ev = ev;
     PENDING_B.store(true, Ordering::Release);
     let n = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
     drop(g);
