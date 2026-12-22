@@ -296,6 +296,15 @@ fn stop_park_hook() {
     if unsafe { arch_aarch64::smp::arch_cpu_id() } == PANIC_CPU.load(Ordering::Acquire) { return; }
     stop_park()
 }
+/// `NMI_DIVERT` target. A panic and a reboot can stop each other's CPU at the
+/// same moment, and an NMI cannot be masked: the panicking CPU returns from it
+/// (the aarch64 one has the SGI masked), or both would park and nothing would
+/// be reported or reset.
+#[cfg(target_arch = "x86_64")]
+fn stop_park_nmi() {
+    if unsafe { arch_x86_64::smp::arch_cpu_id() } == PANIC_CPU.load(Ordering::Acquire) { return; }
+    stop_park()
+}
 #[cfg(target_arch = "x86_64")]
 fn stop_park() -> ! {
     unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
@@ -331,9 +340,10 @@ fn stop_other_cpus() {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        arch_x86_64::idt::NMI_DIVERT.store(stop_park as fn() -> ! as usize, Ordering::Release);
+        arch_x86_64::idt::NMI_DIVERT.store(stop_park_nmi as fn() as usize, Ordering::Release);
         for i in 0..n { if i != me { unsafe { arch_x86_64::smp::arch_send_nmi(i); } } }
     }
+    crate::stoptest::stop_sent();
     let want = ((1usize << n) - 1) & !(1 << me);
     let t0 = sched::monotonic_ns();
     while PARKED.load(Ordering::Acquire) & want != want && sched::monotonic_ns().saturating_sub(t0) < 500_000_000 {
@@ -369,6 +379,7 @@ pub fn panic_stop_other_cpus() {
         core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
     }
     if n <= 1 || n >= 64 { return; }
+    crate::stoptest::panic_published();
     #[cfg(target_arch = "aarch64")]
     {
         arch_aarch64::exception::IRQ_DIVERT.store(stop_park as fn() -> ! as usize, Ordering::Release);
@@ -379,7 +390,7 @@ pub fn panic_stop_other_cpus() {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        arch_x86_64::idt::NMI_DIVERT.store(stop_park as fn() -> ! as usize, Ordering::Release);
+        arch_x86_64::idt::NMI_DIVERT.store(stop_park_nmi as fn() as usize, Ordering::Release);
         for i in 0..n { if i != me { unsafe { arch_x86_64::smp::arch_send_nmi(i); } } }
     }
     let want = ((1usize << n) - 1) & !(1 << me);
