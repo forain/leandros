@@ -61,11 +61,11 @@ def reboot(arch):
     env = dict(os.environ)
     arch = arch or "aarch64"
     subprocess.run([sys.executable, drv, "stop"], env=env, capture_output=True, timeout=120)
-    r = subprocess.run([sys.executable, drv, "start", arch], env=env, capture_output=True, text=True, timeout=900)
+    r = subprocess.run([sys.executable, drv, "start", arch], env=env, capture_output=True, text=True, errors="replace", timeout=900)
     if r.returncode != 0:
         return False
     lg = subprocess.run([sys.executable, drv, "login", "root", "root", str(int(120 * driver.wait_scale(arch, "uefi")))],
-                        env=env, capture_output=True, text=True, timeout=1200)
+                        env=env, capture_output=True, text=True, errors="replace", timeout=1200)
     return lg.returncode == 0
 
 

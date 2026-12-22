@@ -47,7 +47,7 @@ def running_arch():
     pid = driver._qemu_pid()
     if pid is None:
         return None
-    r = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
+    r = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, errors="replace")
     if "qemu-system-x86_64" in r.stdout:
         return "x86_64"
     if "qemu-system-aarch64" in r.stdout:
@@ -84,7 +84,7 @@ def main(argv):
     if subprocess.run([*imgclone.CPC, src, img], capture_output=True).returncode != 0:
         imgclone.clone_file(src, img)
     r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, f"wifisim.selftest={level}"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, errors="replace")
     if r.returncode != 0:
         print(f"wifisimtest: could not set the command line: {r.stdout}{r.stderr}")
         return 1
@@ -107,7 +107,7 @@ def main(argv):
         if driver._qemu_pid() is not None:
             subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
         t0 = time.time()
-        r = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, timeout=900)
+        r = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, errors="replace", timeout=900)
         if r.returncode != 0:
             print(f"wifisimtest: boot failed: {r.stdout[-500:]}{r.stderr[-500:]}")
             return 1
@@ -134,7 +134,7 @@ def main(argv):
         ok = verdict is not None and verdict.startswith("PASS")
         # Userland view: /proc/net/wifi lists the simulated APs.
         lg = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(60 * scale))],
-                            env=env, capture_output=True, text=True, timeout=900)
+                            env=env, capture_output=True, text=True, errors="replace", timeout=900)
         if lg.returncode == 0:
             res = driver.serial_run("cat /proc/net/wifi", timeout=60 * scale, arch=arch)
             out = res.get("output", "")

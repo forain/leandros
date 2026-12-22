@@ -156,8 +156,12 @@ struct CacheTable([Cache; NUM_CLASSES]);
 unsafe impl Send for CacheTable {}
 unsafe impl Sync for CacheTable {}
 
-/// `stop.test_hold=heap`: take the slab lock for good.
-pub fn test_hold() { core::mem::forget(CACHES.lock()); }
+/// `stop.test_hold=heap`: per-CPU magazines off (every allocation needs the
+/// global caches), then take the global caches' lock for good.
+pub fn test_hold() {
+    mag_disable();
+    core::mem::forget(CACHES.lock());
+}
 
 static CACHES: Mutex<CacheTable> = Mutex::new(CacheTable([
     Cache::new(16),   Cache::new(32),   Cache::new(64),

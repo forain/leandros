@@ -28,10 +28,10 @@ check("trace_nofile_adds_D", driver.ensure_trace_log(["-trace", "enable=a"], "/x
 
 # regress.sh quotes runtests args with printf %q before the ssh hop.
 args = ["--suite", "/bin/sh -c 'echo a b'"]
-q = subprocess.run(["bash", "-c", 'printf "%q " "$@"', "_"] + args, capture_output=True, text=True).stdout
-out = subprocess.run(["bash", "-c", 'printf "[%s]" ' + q], capture_output=True, text=True).stdout
+q = subprocess.run(["bash", "-c", 'printf "%q " "$@"', "_"] + args, capture_output=True, text=True, errors="replace").stdout
+out = subprocess.run(["bash", "-c", 'printf "[%s]" ' + q], capture_output=True, text=True, errors="replace").stdout
 check("quoted_cmd_survives_shell_hop", out == "[--suite][/bin/sh -c 'echo a b']")
-bad = subprocess.run(["bash", "-c", 'printf "[%s]" ' + " ".join(args)], capture_output=True, text=True).stdout
+bad = subprocess.run(["bash", "-c", 'printf "[%s]" ' + " ".join(args)], capture_output=True, text=True, errors="replace").stdout
 check("unquoted_join_splits (documents old bug)", bad != out)
 # hostfwd port clash: boot_and_login re-picks the auto port and relaunches (<= 5 times).
 import runtests

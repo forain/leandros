@@ -23,7 +23,7 @@ CMDLINE = f"virtio_blk.inject_delay={NTH}:3000 virtio_blk.slow_ms=1000 mm.pagein
 
 def drv(*args, timeout=200, env=None):
     try:
-        p = subprocess.run(DRV + list(args), capture_output=True, text=True,
+        p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace",
                            timeout=timeout, env=env, cwd=REPO)
     except subprocess.TimeoutExpired:
         return 124, f"driver {args[0]} timed out after {timeout}s"

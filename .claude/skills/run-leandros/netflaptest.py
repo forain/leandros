@@ -46,9 +46,9 @@ def main(argv):
 
     try:
         stop()
-        r0 = subprocess.run([sys.executable, DRV, "start", arch], capture_output=True, text=True, timeout=900)
+        r0 = subprocess.run([sys.executable, DRV, "start", arch], capture_output=True, text=True, errors="replace", timeout=900)
         lg = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(120 * scale))],
-                            capture_output=True, text=True, timeout=1200)
+                            capture_output=True, text=True, errors="replace", timeout=1200)
         t0 = time.time()
         while time.time() - t0 < 120 * scale and "dhcp: bound" not in sh("cat /proc/net/nic"):
             time.sleep(2)

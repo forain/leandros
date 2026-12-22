@@ -68,7 +68,7 @@ def mkrepo(root, name, lock):
 
 def mk(repo, arch, env):
     return subprocess.Popen(["bash", os.path.join(repo, "scripts", "toolchain", "mk-sysroot.sh"), arch],
-                            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
 
 
 def main():
@@ -84,8 +84,8 @@ def main():
         env.pop("TC_MK_LOCKED", None)
         ra = mkrepo(tmp, "treeA", "toolchain lock r6\n")
         rb = mkrepo(tmp, "treeB", "toolchain lock r7\n")
-        ka = subprocess.check_output(["bash", "-c", ". %s/scripts/toolchain/env.sh; echo $TC_LOCK_KEY" % ra], env=env, text=True).strip()
-        kb = subprocess.check_output(["bash", "-c", ". %s/scripts/toolchain/env.sh; echo $TC_LOCK_KEY" % rb], env=env, text=True).strip()
+        ka = subprocess.check_output(["bash", "-c", ". %s/scripts/toolchain/env.sh; echo $TC_LOCK_KEY" % ra], env=env, text=True, errors="replace").strip()
+        kb = subprocess.check_output(["bash", "-c", ". %s/scripts/toolchain/env.sh; echo $TC_LOCK_KEY" % rb], env=env, text=True, errors="replace").strip()
         check("different locks give different keys", ka != kb and len(ka) == 12)
 
         ps = [(r, a, mk(r, a, env)) for r in (ra, rb) for a in ("aarch64", "x86_64")]
@@ -98,7 +98,7 @@ def main():
                 except OSError:
                     st = ""
                 check("%s/%s stamp names its own lock" % (os.path.basename(r), a),
-                      "lock=" + subprocess.check_output(["sha256sum", os.path.join(r, "ports/alpine/toolchain.lock")], text=True)[:64] in st)
+                      "lock=" + subprocess.check_output(["sha256sum", os.path.join(r, "ports/alpine/toolchain.lock")], text=True, errors="replace")[:64] in st)
         check("no leftover .new dirs", not [n for d, ds, _ in os.walk(tc) for n in ds if ".new." in n])
         check("no leftover lock dirs", not [n for n in os.listdir(tc) if n.endswith(".lockd")])
 
@@ -113,13 +113,13 @@ def main():
         d = os.path.join(tc, "lock-" + ka)
         old = time.time() - 30 * 86400
         os.utime(d, (old, old))
-        r = subprocess.run(["bash", os.path.join(ra, "scripts/toolchain/check.sh"), "x86_64"], env=env, capture_output=True, text=True)
+        r = subprocess.run(["bash", os.path.join(ra, "scripts/toolchain/check.sh"), "x86_64"], env=env, capture_output=True, text=True, errors="replace")
         check("check.sh passes on the built sysroot", r.returncode == 0)
         check("check.sh touches the sysroot dir it validated", time.time() - os.stat(d).st_mtime < 60)
 
         # a dead run's tmp sibling is removed, never left or nested
         rd = mkrepo(tmp, "treeD", "toolchain lock r9\n")
-        kd = subprocess.check_output(["bash", "-c", ". %s/scripts/toolchain/env.sh; echo $TC_LOCK_KEY" % rd], env=env, text=True).strip()
+        kd = subprocess.check_output(["bash", "-c", ". %s/scripts/toolchain/env.sh; echo $TC_LOCK_KEY" % rd], env=env, text=True, errors="replace").strip()
         dead_tmp = os.path.join(tc, "lock-" + kd, "x86_64.new.99999")
         os.makedirs(os.path.join(dead_tmp, "sysroot"))
         r = mk(rd, "x86_64", env); out = r.communicate()[0]

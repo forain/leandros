@@ -551,6 +551,7 @@ Build time: ~3–5 minutes clean, ~30s incremental.
 | `HVF assertion failed` | Do not add `-accel hvf`; TCG is the correct mode here |
 | `serial socket did not appear` | Check QEMU stderr: `2>/tmp/qemu-err.log`; usually a missing firmware path |
 | Shell prompt never appears | Run `driver.py log` to check for kernel panics |
+| Guest runs but gives no answer | `driver.py state <file>` saves the registers of every CPU (twice) and the kernel's task list |
 | `screendump` produces 0-byte file | VirtIO GPU not initialized; check boot log for `[GPU] VirtIO GPU initialized` |
 | `cmd` returns empty output | Shell may have exited; run `start` again |
 

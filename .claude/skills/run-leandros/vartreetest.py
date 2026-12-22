@@ -47,7 +47,7 @@ def main():
     code = (f"import sys,time,os;sys.path.insert(0,{HERE!r});import vartree\n"
             f"v={repo!r}+'-ovlmodvar-x86_64-'+str(os.getpid());os.makedirs(v+'/build')\n"
             f"vartree.guard(v,{repo!r},'x86_64');print(v,flush=True);time.sleep(600)\n")
-    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, errors="replace")
     v = readv(p)
     check("variant tree exists while running", os.path.isdir(v))
     check("stale dead-pid sibling swept", not os.path.exists(stale))
@@ -59,7 +59,7 @@ def main():
     check("SIGTERM: tree removed", not os.path.exists(v))
     check("SIGTERM: killed by the re-raised signal", rc == -signal.SIGTERM)
     code2 = code.replace("time.sleep(600)", "pass")
-    p = subprocess.Popen([sys.executable, "-c", code2], stdout=subprocess.PIPE, text=True)
+    p = subprocess.Popen([sys.executable, "-c", code2], stdout=subprocess.PIPE, text=True, errors="replace")
     v = readv(p)
     p.wait(timeout=30)
     check("normal exit: tree removed", not os.path.exists(v))
@@ -68,7 +68,7 @@ def main():
              f"v={repo!r}+'-fsmodvar-x86_64-'+str(os.getpid());os.makedirs(v)\n"
              "open(v+'/kmodsuite-build.log','w').write(''.join('line %d\\n'%i for i in range(100)))\n"
              f"vartree.guard(v,{repo!r},'x86_64',beat_s=1);print(v,flush=True);time.sleep(600)\n")
-    p = subprocess.Popen([sys.executable, "-c", code3], stdout=subprocess.PIPE, text=True)
+    p = subprocess.Popen([sys.executable, "-c", code3], stdout=subprocess.PIPE, text=True, errors="replace")
     v = readv(p)
     time.sleep(2.5)
     p.send_signal(signal.SIGTERM)

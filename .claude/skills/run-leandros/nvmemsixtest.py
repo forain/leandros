@@ -31,7 +31,7 @@ WORKLOAD = f"dd if=/dev/nvme1n1 bs=4k count={BLOCKS} 2>/dev/null | sha256sum"
 
 
 def drv(*args, timeout=200, env=None):
-    p = subprocess.run(DRV + list(args), capture_output=True, text=True,
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace",
                        timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 

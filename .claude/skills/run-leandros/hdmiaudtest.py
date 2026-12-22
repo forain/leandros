@@ -12,7 +12,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
 r = subprocess.run(["cargo", "test", "--release", "--target", "x86_64-unknown-linux-gnu"],
-                   cwd=os.path.join(REPO, "drivers/hdmi-audio-tests"), capture_output=True, text=True)
+                   cwd=os.path.join(REPO, "drivers/hdmi-audio-tests"), capture_output=True, text=True, errors="replace")
 if r.returncode:
     print("FAIL hdmiaud_host_tests")
     print(r.stdout[-3000:] + r.stderr[-1000:])

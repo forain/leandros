@@ -29,20 +29,13 @@ const EXTRA: [&str; 22] = ["msrcall", "blkbatch", "blkfua", "kstackguard", "ksta
 /// make that CPU's own `[GPU]` diagnostics drain these lines into a flush
 /// that needs the lock it holds (seen on x86_64 TCG during development).
 ///
-/// Bytes go out through the PATIENT putc (process-context bound, 200 ms, own latch), not `serial_debug`'s
-/// IRQ-context putc: that one waits 5 ms for the UART and then latches TX_WEDGED, dropping every byte until
-/// the host reader catches up. A test thread prints a burst of lines ~1 ms apart, and the QEMU chardev socket
-/// takes only ~280 bytes before the host reader must be scheduled, so on a loaded host the rest of the run
-/// (up to and including `[KTEST] ... PASS`) vanished while the thread ran to completion (lane sleepwake:
+/// A line goes out whole, under the console lock, through the PATIENT putc (process-context bound, 200 ms, own
+/// latch), not `serial_debug`'s IRQ-context putc: that one waits 5 ms for the UART and then latches TX_WEDGED,
+/// dropping every byte until the host reader catches up. A test thread prints a burst of lines ~1 ms apart, and the
+/// QEMU chardev socket takes only ~280 bytes before the host reader must be scheduled, so on a loaded host the rest
+/// of the run (up to and including `[KTEST] ... PASS`) vanished while the thread ran to completion (lane sleepwake:
 /// the "kthread never wakes" stall of `ktest=kmodkapi`).
-fn log(s: &str) {
-    for &b in s.as_bytes() {
-        #[cfg(target_arch = "x86_64")]
-        unsafe { arch_x86_64::putc_patient(b); }
-        #[cfg(target_arch = "aarch64")]
-        unsafe { arch_aarch64::uart::putc_patient(b); }
-    }
-}
+fn log(s: &str) { crate::console_test_line(s.as_bytes()); }
 macro_rules! say { ($($a:tt)*) => { log(&format!("[KTEST] {}\n", format!($($a)*))) }; }
 
 struct T { name: &'static str, fails: u32, skipped: bool }
@@ -3541,12 +3534,13 @@ fn t_blkbatch() -> T {
     let t0 = sched::monotonic_ns();
     for i in 0..n { let _ = blkdev::write_blocks(idx, 20000 + i, &big[i as usize]); }
     let t1 = sched::monotonic_ns();
-    {
+    let ok = {
         let mut b = blkdev::Batch::new(idx).unwrap();
         for i in 0..n { b.write(20000 + i, &big[i as usize]); }
-        t.check(b.finish().is_ok(), "16 MiB batch ok");
-    }
+        b.finish().is_ok()
+    };
     let t2 = sched::monotonic_ns();
+    t.check(ok, "16 MiB batch ok"); // after t2: printing takes time
     verify(&mut t, 20000, n, 5, "16 MiB batch");
     let (ser, bat) = (t1 - t0, t2 - t1);
     say!("blkbatch: 16 MiB as 4 KiB writes: serial {} ms, batch {} ms", ser / 1_000_000, bat / 1_000_000);

@@ -34,7 +34,7 @@ def main():
                          (os.path.join(REPO, f"f2fs-data0-{arch}.img"), root)):
             if subprocess.run([*imgclone.CPC, src, dst], capture_output=True).returncode != 0:
                 imgclone.clone_file(src, dst)
-        r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, "ktest=irqpanic lockdep=strict"], capture_output=True, text=True)
+        r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, "ktest=irqpanic lockdep=strict"], capture_output=True, text=True, errors="replace")
         check("cmdline set", r.returncode == 0, r.stdout + r.stderr)
         rid = f"{caller}-irqpanic" if caller else "irqpanic"
         env.update({"LEANDROS_RUN_ID": rid, "LEANDROS_DISK_IMAGE": img, "LEANDROS_ROOT_IMAGE": root})

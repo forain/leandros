@@ -2,12 +2,15 @@
 """Page fault on a dead virtio-blk must raise SIGBUS (lane f2fsfu, L4.11 item 6).
 
 A file on an F2FS volume (a second virtio-blk disk behind QEMU's blkdebug
-driver) is mapped. The blkdebug config then switches to a state in which every
-read_aio completes with EIO (a write after MAPPED triggers the switch), and the
-process touches the mapped pages. The fault cannot be served: the device
-reports an I/O error and the process must die of SIGBUS (shell status 135).
-Reading zeros or garbage instead (READ_OK / status 0) is data corruption; no
-answer at all is a hang.
+driver) is mapped, and every read of that file's own data blocks completes with
+EIO. The fault cannot be served: the device reports an I/O error and the process
+must die of SIGBUS (shell status 135). Reading zeros or garbage instead
+(READ_OK / status 0) is data corruption; no answer at all is a hang.
+
+Only the data blocks fail: the host finds them in the image by their content.
+Until 2026-12-22 the first write after the mapping made EVERY read fail, also
+the reads that this write itself needed (a directory or node block not in the
+cache), and the test then ended with "trigger write failed" now and then.
 
 A hung device (`break read_aio`) is deliberately NOT used: since commit
 80fc911e the driver never abandons a slow request while the device is alive.
@@ -23,7 +26,7 @@ LABEL = "f2fsbf-test"
 
 
 def drv(*args, timeout=200, env=None):
-    p = subprocess.run(DRV + list(args), capture_output=True, text=True,
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace",
                        timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
@@ -36,6 +39,21 @@ def relabel(img):
             f.write(name + bytes(1024 - len(name)))
 
 
+def data_blocks(img, fills):
+    """Numbers of the image's 4 KiB blocks that hold only one of the bytes in `fills`: {byte: [block, ...]}."""
+    found = {b: [] for b in fills}
+    want = {bytes([b]) * 4096: b for b in fills}
+    with open(img, "rb") as f:
+        n = 0
+        while True:
+            blk = f.read(4096)
+            if not blk:
+                return found
+            if blk in want:
+                found[want[blk]].append(n)
+            n += 1
+
+
 def main():
     arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
     run_id = os.environ.get("LEANDROS_RUN_ID", "x")
@@ -46,14 +64,10 @@ def main():
                     "--size", "64M"], check=True, stdout=subprocess.DEVNULL)
     relabel(img)
     cfg = os.path.join(REPO, f"blkfault-{run_id}.blkdebug")
-    with open(cfg, "w") as f:
-        f.write('[set-state]\nstate = "1"\nevent = "write_aio"\nnew_state = "2"\n\n'
-                '[inject-error]\nevent = "read_aio"\nstate = "2"\nerrno = "5"\n'
-                'immediately = "off"\nonce = "off"\n')
     dev = "-device virtio-blk-pci,drive=hang" + (",disable-legacy=on" if arch == "aarch64" else "")
     penv = dict(os.environ)
-    # Phase 1 (plain disk): populate the volume. The error injection must not
-    # exist yet, or the setup writes would trip the state change.
+    # Phase 1 (plain disk): populate the volume. The error injection cannot
+    # exist yet: the blocks it aims at are not written.
     penv["LEANDROS_QEMU_EXTRA"] = f"-drive if=none,id=hang,driver=raw,file={img} " + dev
     env = dict(os.environ)
     env["LEANDROS_QEMU_EXTRA"] = (
@@ -73,12 +87,21 @@ def main():
             print("FAIL: login\n" + out[-800:]); return 1
         rc, out = drv("run",
                       f"mkdir -p /mnt/bf && mount -t f2fs LABEL={LABEL} /mnt/bf && "
-                      "dd if=/dev/urandom of=/mnt/bf/f bs=4096 count=256 && dd if=/dev/urandom of=/mnt/bf/g bs=4096 count=64 && sync && umount /mnt/bf && echo PREP_OK", "120", timeout=200)
+                      "dd if=/dev/zero bs=4096 count=256 | tr '\\0' F >/mnt/bf/f && dd if=/dev/zero bs=4096 count=64 | tr '\\0' G >/mnt/bf/g && sync && umount /mnt/bf && echo PREP_OK", "120", timeout=200)
         print(out.strip()[-300:])
         if "PREP_OK" not in out:
             print("FAIL: could not prepare the volume"); return 1
         drv("stop", timeout=60)
-        # Phase 2: same disk behind blkdebug, state 1 (reads fine) until the trigger write.
+        blocks = data_blocks(img, b"FG")
+        nf, ng = len(blocks[ord("F")]), len(blocks[ord("G")])
+        print(f"data blocks in the image: f {nf}, g {ng}")
+        if nf < 256 or ng < 64:
+            print("FAIL: the files' data blocks are not all in the image"); return 1
+        with open(cfg, "w") as f:
+            for b in blocks[ord("F")] + blocks[ord("G")]:
+                f.write(f'[inject-error]\nevent = "read_aio"\niotype = "read"\nsector = "{b * 8}"\nerrno = "5"\n'
+                        'immediately = "off"\nonce = "off"\n\n')
+        # Phase 2: same disk behind blkdebug; reads of f's and g's data fail, everything else works.
         rc, out = drv("start", arch, timeout=300, env=env)
         if rc != 0:
             print("FAIL: boot 2\n" + out[-800:]); return 1
@@ -89,7 +112,7 @@ def main():
         print(out.strip()[-200:])
         if "MOUNT_OK" not in out:
             print("FAIL: could not mount the volume"); return 1
-        drv("run", "sh -c '/bin/f2fstest mmapfault /mnt/bf/f 10 > /tmp/fo 2>&1; "
+        drv("run", "sh -c '/bin/f2fstest mmapfault /mnt/bf/f 1 > /tmp/fo 2>&1; "
                    "echo FRC=$? > /tmp/frc' </dev/null >/dev/null 2>&1 & true", "20")
         mapped = False
         t0 = time.time()
@@ -100,11 +123,6 @@ def main():
             time.sleep(1)
         if not mapped:
             print("FAIL: mmapfault did not map\n" + out[-300:]); return 1
-        # A write after MAPPED moves blkdebug to state 2: reads now fail with EIO.
-        _, out = drv("run", "dd if=/dev/zero of=/mnt/bf/trigger bs=4096 count=8 conv=fsync 2>&1; echo TRIGRC=$?", "60")
-        print("error injection armed:", out.strip()[-60:])
-        if "TRIGRC=0" not in out:
-            print("FAIL: trigger write failed"); return 1
         frc = None
         t0 = time.time()
         while time.time() - t0 < 100:

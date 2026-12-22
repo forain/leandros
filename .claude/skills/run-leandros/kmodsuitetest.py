@@ -66,7 +66,7 @@ def check(name, ok, detail=""):
 
 def build_id(path):
     """GNU build-id (hex) of an ELF, or None."""
-    r = subprocess.run(["readelf", "-n", path], capture_output=True, text=True)
+    r = subprocess.run(["readelf", "-n", path], capture_output=True, text=True, errors="replace")
     m = re.search(r"Build ID:\s*([0-9a-f]+)", r.stdout)
     return m.group(1) if m else None
 
@@ -79,7 +79,7 @@ def build():
     # The farm's rw tree also holds logs/ (with every shard's tree and this variant's own directory): skip it.
     os.makedirs(VAR, exist_ok=True)
     ents = [os.path.join(src, n) for n in sorted(os.listdir(src)) if n != "logs" and not n.startswith(".busy")]
-    r = subprocess.run(["cp", "-a", "--reflink=auto", *ents, VAR + "/"], capture_output=True, text=True)
+    r = subprocess.run(["cp", "-a", "--reflink=auto", *ents, VAR + "/"], capture_output=True, text=True, errors="replace")
     if r.returncode:
         print("FAIL: cp of tree: " + r.stderr[-300:])
         return False
@@ -99,7 +99,7 @@ def build():
     if r.returncode:
         print(f"FAIL: variant build rc={r.returncode}")
         print(subprocess.run(["tail", "-n", "25", os.path.join(VAR, "kmodsuite-build.log")],
-                             capture_output=True, text=True).stdout)
+                             capture_output=True, text=True, errors="replace").stdout)
         return False
     return True
 
@@ -121,7 +121,7 @@ def main():
     drv = [sys.executable, os.path.join(VAR, ".claude/skills/run-leandros/driver.py")]
 
     def d(*a, timeout=300):
-        p = subprocess.run(drv + list(a), capture_output=True, text=True, timeout=timeout, env=env, cwd=VAR)
+        p = subprocess.run(drv + list(a), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=VAR)
         return p.returncode, p.stdout + p.stderr
 
     def run(cmd, to=120):

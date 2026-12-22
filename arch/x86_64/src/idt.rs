@@ -323,9 +323,10 @@ fn fatal_ist(frame: &InterruptStackFrame, vector: u64, error_code: u64) -> ! {
     loop { unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)); } }
 }
 
-/// kexec hand-off (`kernel/src/kexec/exec_x86_64.rs`): when non-zero, every
-/// NMI calls this `fn() -> !` first. NMIs stay blocked until an IRET, which
-/// never comes. It runs on this CPU's NMI IST stack.
+/// kexec hand-off (`kernel/src/kexec/exec_x86_64.rs`) and the stop of the other
+/// CPUs (`kernel/src/power.rs`): when non-zero, every NMI calls this `fn()`
+/// first, on this CPU's NMI IST stack. It normally never returns, so NMIs stay
+/// blocked; when it does return (the panicking CPU), the NMI is done.
 pub static NMI_DIVERT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// NMIs that were neither a watchdog probe nor the kexec divert.
@@ -407,9 +408,10 @@ extern "x86-interrupt" fn exc_nmi(frame: InterruptStackFrame) {
         // A CPU leaving for good (kexec, reboot, panic stop) must not keep SVM on or GIF clear.
         super::kvm::svm::emergency_disable();
         super::pv_disable_self();
-        // SAFETY: only ever set from a `fn() -> !`.
-        let f: fn() -> ! = unsafe { core::mem::transmute::<usize, fn() -> !>(divert) };
+        // SAFETY: only ever set from a `fn()` or a `fn() -> !`, one ABI.
+        let f: fn() = unsafe { core::mem::transmute::<usize, fn()>(divert) };
         f();
+        return;
     }
     let cpu = unsafe { crate::smp::arch_cpu_id() };
     if super::kvm::svm::nmi_hook(cpu) { return; }

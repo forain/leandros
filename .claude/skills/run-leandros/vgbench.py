@@ -21,7 +21,7 @@ def boot(tree, tag, out, runs, iters):
     env = dict(os.environ, LEANDROS_RUN_ID=tag, FFSESSION_OUT=os.path.join(out, tag))
     cmds = [f"/bin/drmsmoke --bench {iters}"] * runs
     p = subprocess.run([sys.executable, rt, "x86_64", tag, "--virgl"] + cmds, cwd=tree, env=env,
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, errors="replace")
     text = ""
     for root, _, files in os.walk(os.path.join(out, tag)):
         if "results.txt" in files:

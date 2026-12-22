@@ -59,11 +59,11 @@ def boot():
     os.environ["LEANDROS_DISK_IMAGE"] = img
     drv = [sys.executable, os.path.join(HERE, "driver.py")]
     subprocess.run(drv + ["stop"], capture_output=True, timeout=120, cwd=repo)
-    p = subprocess.run(drv + ["start", arch], capture_output=True, text=True, timeout=400, cwd=repo)
+    p = subprocess.run(drv + ["start", arch], capture_output=True, text=True, errors="replace", timeout=400, cwd=repo)
     if p.returncode != 0:
         print("FAIL: boot\n" + (p.stdout + p.stderr)[-800:])
         return 1, drv, repo
-    p = subprocess.run(drv + ["login", "root", "root", "240"], capture_output=True, text=True, timeout=300, cwd=repo)
+    p = subprocess.run(drv + ["login", "root", "root", "240"], capture_output=True, text=True, errors="replace", timeout=300, cwd=repo)
     if p.returncode != 0:
         print("FAIL: root login")
         return 1, drv, repo

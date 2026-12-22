@@ -166,7 +166,7 @@ def qemu_threads(pid):
 
 def render_server_pids():
     try:
-        return [int(p) for p in subprocess.run(["pgrep", "-f", "virgl_render_server"], capture_output=True, text=True).stdout.split()]
+        return [int(p) for p in subprocess.run(["pgrep", "-f", "virgl_render_server"], capture_output=True, text=True, errors="replace").stdout.split()]
     except Exception:
         return []
 

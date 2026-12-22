@@ -11,7 +11,7 @@ DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 CYCLES = 36  # 2 events each: > MAX_QUEUED (64)
 
 def drv(*a, timeout=200, env=None):
-    p = subprocess.run(DRV + list(a), capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO)
+    p = subprocess.run(DRV + list(a), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 def sh(c, t=60): return drv("run", c, str(t), timeout=t + 60)[1]
 def qmp(op, **kw): return drv("qmp", op, json.dumps(kw), timeout=60)[1]

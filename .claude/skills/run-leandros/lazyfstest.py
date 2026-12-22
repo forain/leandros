@@ -17,7 +17,7 @@ BASE_DISKS = 3
 
 
 def drv(*args, timeout=200, env=None):
-    p = subprocess.run(DRV + list(args), capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO)
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -112,7 +112,7 @@ def main():
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass
         if os.path.exists(img):
-            r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), img, "--strict-leaks", "--strict-links"], capture_output=True, text=True)
+            r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), img, "--strict-leaks", "--strict-links"], capture_output=True, text=True, errors="replace")
             check("fsck-f2fs.py --strict finds the volume consistent after all the lazy / double mounts", r.returncode == 0, (r.stdout + r.stderr)[-200:])
         shutil.rmtree(tmp, ignore_errors=True)
     print("PASS lazyfs" if not fails else f"FAIL lazyfs {fails}")

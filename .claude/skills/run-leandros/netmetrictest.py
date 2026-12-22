@@ -41,7 +41,7 @@ def main(argv):
                      (os.path.join(REPO, f"f2fs-data0-{arch}.img"), root)):
         if subprocess.run([*imgclone.CPC, src, dst], capture_output=True).returncode != 0:
             imgclone.clone_file(src, dst)
-    r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, CMDLINE], capture_output=True, text=True)
+    r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, CMDLINE], capture_output=True, text=True, errors="replace")
     if r.returncode != 0:
         print(f"netmetrictest: could not set the command line: {r.stdout}{r.stderr}")
         return 1
@@ -75,12 +75,12 @@ def main(argv):
 
     try:
         subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
-        r = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, timeout=900)
+        r = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, errors="replace", timeout=900)
         if r.returncode != 0:
             print(f"netmetrictest: boot failed: {r.stdout[-400:]}{r.stderr[-400:]}")
             return 1
         lg = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(90 * scale))],
-                            env=env, capture_output=True, text=True, timeout=900)
+                            env=env, capture_output=True, text=True, errors="replace", timeout=900)
         if lg.returncode != 0:
             print("netmetrictest: login failed")
             return 1

@@ -618,12 +618,12 @@ def selftest():
             p = os.path.join(d, f"f{ft}.img")
             build_fat(p, tree, ft, 512, {12: 1, 16: 4, 32: 1}[ft], {12: 2, 16: 64, 32: 40}[ft])
             if shutil.which("fsck.vfat"):
-                r = subprocess.run(["fsck.vfat", "-n", p], capture_output=True, text=True)
+                r = subprocess.run(["fsck.vfat", "-n", p], capture_output=True, text=True, errors="replace")
                 print(ft, r.returncode, r.stdout[-300:])
         p = os.path.join(d, "x.img")
         build_exfat(p, tree)
         if shutil.which("fsck.exfat"):
-            r = subprocess.run(["fsck.exfat", p], capture_output=True, text=True)
+            r = subprocess.run(["fsck.exfat", p], capture_output=True, text=True, errors="replace")
             print("exfat", r.returncode, (r.stdout + r.stderr)[-300:])
     finally:
         shutil.rmtree(d)

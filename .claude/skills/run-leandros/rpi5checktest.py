@@ -12,7 +12,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
 r = subprocess.run([os.path.join(REPO, "scripts/check-rpi5.sh")], cwd=REPO,
-                   capture_output=True, text=True)
+                   capture_output=True, text=True, errors="replace")
 if r.returncode:
     print("FAIL rpi5_kernel_compiles")
     print(r.stdout[-3000:] + r.stderr[-1000:])

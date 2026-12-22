@@ -76,7 +76,8 @@ def main():
         os.environ[var] = img
     try:
         if nms.drv("start", arch, "--virgl", t=900) != 0:
-            return step("boot", False, "boot failed")
+            step("boot", False, "boot failed; console tail:\n" + log_since(max(0, log_size() - 1500)))
+            return 1
         run(arch, scale)
     finally:
         nms.drv("stop", t=60)
