@@ -3,6 +3,7 @@
 # build machine (Mac or Linux), no QEMU. Fails on a test failure; skips with a
 # message only when the pinned toolchain is not installed.
 set -euo pipefail
+export CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true   # sources by content, not by time (see scripts/build-all.sh)
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TC="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT_DIR/rust-toolchain.toml" | head -1)"
 PLUS="+$TC"; command -v rustup >/dev/null 2>&1 || PLUS=""   # no rustup: the toolchain on PATH is the pin

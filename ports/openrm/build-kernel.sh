@@ -5,6 +5,7 @@
 #   ports/openrm/build-kernel.sh nvidia     -> kernel + OpenRM (needs build.sh first)
 # Output: target/final-$ARCH/kernel (+ .sha256 printed).
 set -euo pipefail
+export CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true   # sources by content, not by time (see scripts/build-all.sh)
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 FEATURES="${1:-}"
