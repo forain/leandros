@@ -21,6 +21,7 @@
 //!        fpostest -r <file>...      only the reading cases, on a file of any content (read-only file systems)
 //!        fpostest -d <dir>...       only getdents, on an existing directory
 //!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory (root)
+//!        fpostest -b <dir>          cost of read, write and lseek with nobody else at it (`BENCH alone_read1=...`, ns)
 //!        fpostest -x <file>         read it once from every thread and end (fusetest: a file that never answers)
 //!        fpostest -c <case> <dir>   one case
 //! Prints `<dir> <case> <threads|procs>: PASS|FAIL ...`, then `FPOSTEST: PASS` or `FPOSTEST: FAIL n`.
@@ -47,6 +48,7 @@ extern "C" {
     fn sendfile(out: i32, inp: i32, off: *mut i64, n: usize) -> isize;
     fn splice(fd_in: i32, off_in: *mut i64, fd_out: i32, off_out: *mut i64, len: usize, flags: u32) -> isize;
     fn syscall(n: i64, ...) -> i64;
+    fn dup(fd: i32) -> i32;
     fn ioctl(fd: i32, req: u64, ...) -> i32;
     fn alarm(s: u32) -> u32;
 }
@@ -424,6 +426,50 @@ fn loop_dev(o: &mut Out, dir: &str) {
     let _ = std::fs::remove_file(&img);
 }
 
+/// Cost of one call in ns (the fastest of 15 rounds), one user at a time: `alone` one descriptor in a process without
+/// threads, `dup` a second descriptor of the same description, `thr` a second thread in the process.
+fn bench(dir: &str) {
+    let p = format!("{dir}/fpos-bench");
+    let fd = opn(&p, O_RDWR | O_CREAT | O_TRUNC);
+    write_all(fd, &vec![7u8; 1 << 20]);
+    let mut b = vec![0u8; 4096];
+    let mut line = String::from("BENCH");
+    let mut round = |name: &str| {
+        for (what, len, wr) in [("read1", 1usize, false), ("read4k", 4096, false), ("write4k", 4096, true), ("lseek", 0, false)] {
+            let mut best = f64::MAX;
+            for _ in 0..15 {
+                let mut ns = 0u128;
+                let mut calls = 0u32;
+                while calls < 20480 {
+                    unsafe { lseek(fd, 0, 0); }
+                    let t = std::time::Instant::now();
+                    for _ in 0..256 {
+                        let r = unsafe { if len == 0 { lseek(fd, 1, 1) as isize } else if wr { write(fd, b.as_ptr(), len) } else { read(fd, b.as_mut_ptr(), len) } };
+                        assert!(r > 0, "{what}: {r} errno {}", errno());
+                    }
+                    ns += t.elapsed().as_nanos();
+                    calls += 256;
+                }
+                best = best.min(ns as f64 / calls as f64);
+            }
+            line += &format!(" {name}_{what}={best:.1}");
+        }
+    };
+    round("alone");
+    let d = unsafe { dup(fd) };
+    round("dup");
+    unsafe { close(d); }
+    let stop = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let s2 = stop.clone();
+    let t = std::thread::spawn(move || { s2.wait(); });
+    round("thr");
+    stop.wait();
+    let _ = t.join();
+    unsafe { close(fd); }
+    let _ = std::fs::remove_file(&p);
+    println!("{line}");
+}
+
 const CASES: [&str; 16] = ["read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
@@ -431,7 +477,7 @@ fn main() {
     let mut o = Out { bad: 0 };
     unsafe { alarm(600); }
     let (mode, rest) = match a.first().map(|s| s.as_str()) {
-        Some(m @ ("-r" | "-d" | "-l")) => (m, &a[1..]),
+        Some(m @ ("-r" | "-d" | "-l" | "-b")) => (m, &a[1..]),
         Some("-c") if a.len() >= 3 => ("-c", &a[2..]),
         _ => ("", &a[..]),
     };
@@ -442,6 +488,7 @@ fn main() {
     }
     if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -c case dir... | dir...]"); std::process::exit(2); }
     for d in rest {
+        if mode == "-b" { bench(d); continue; }
         if mode == "-l" { loop_dev(&mut o, d); continue; }
         for (procs, how) in [(false, "threads"), (true, "procs")] {
             match mode {
