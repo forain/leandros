@@ -4,7 +4,7 @@
 Private CONFIG_MODULES=y CONFIG_XFS_FS=m variant of the tree. One XFS factory image ($XFSIMG/xs.img, copied) is attached as a
 virtio disk. In the guest:
   no xfs         at boot: no xfs in /proc/modules or /proc/filesystems
-  autoload       mount -t xfs -o ro loads xfs.ko (alias `fs xfs xfs`); the tree reads; a read-write mount is refused (EROFS)
+  autoload       mount -t xfs -o ro loads xfs.ko (alias `fs xfs xfs`); the tree reads; a read-write mount ends read-only (mount(8) retry after EROFS)
   EBUSY          rmmod while mounted; after `umount -l` with an open fd; with an mmap; module stays Live each time
   unload         once the holder is gone the lazily detached mount dies and rmmod works
   reload x3      load / mount / hash the tree / umount / rmmod, three times, same hash
@@ -139,8 +139,10 @@ def main():
             return 1
         dev = dev.group(1)
         check("no xfs in /proc/modules or /proc/filesystems at boot", re.search(r"\n0\s*\n0\s*\nPRE_END", o) is not None, o.strip()[-80:])
-        o = run("mount -t xfs -o rw %s /mnt/x; echo RW_RC=$?; grep -c ' /mnt/x ' /proc/mounts; echo RW_END" % dev)
-        check("read-write mount is refused (the type autoloaded)", re.search(r"RW_RC=[1-9]", o) is not None and "\n0\nRW_END" in o, o.strip()[-120:])
+        # mount(8) retries a read-write mount that fails with EROFS read-only (message "write-protected, mounting read-only"):
+        # the type autoloads, the mount ends read-only, and the module is busy until the umount.
+        o = run("mount -t xfs %s /mnt/x; echo RW_RC=$?; grep -c ' /mnt/x ' /proc/mounts; grep ' /mnt/x ' /proc/mounts | grep -c -E '[ ,]ro[ ,]'; umount /mnt/x; echo RW_UM=$?; echo RW_END" % dev)
+        check("read-write mount of the read-only xfs ends read-only (the type autoloaded)", "RW_RC=0" in o and "mounting read-only" in o and "\n1\n1\n" in o.replace("\r", "") and "RW_UM=0" in o, o.strip()[-160:])
         o = run("mount -t xfs -o ro,bogusopt %s /mnt/x; echo BAD_RC=$?; echo BAD_END" % dev)
         check("unknown option refused", re.search(r"BAD_RC=[1-9]", o) is not None, o.strip()[-120:])
         o = run("kmodctl rmmod xfs; echo RM0_RC=$?; grep -c '^xfs ' /proc/modules; echo RM0_END")

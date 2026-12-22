@@ -48,3 +48,4 @@ intel_rapl 545 1
 intel_pch_thermal 541 1
 coretemp 540 1
 k10temp 542 1
+fat 376 8
