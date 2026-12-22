@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# The real cargo (scripts/lib/deny-warnings.sh puts this directory first in PATH). Where warnings are denied, a warning of
+# rustc is shown as the error it is: "error: denied warning: ...". FleetCI hides warnings in logs and names the first
+# error as the reason of a failure. On a terminal cargo writes itself, with its colours.
+real=""
+IFS=: read -r -a dirs <<< "$PATH"
+for d in "${dirs[@]}"; do
+    [[ "$d" != */scripts/lib/deny-warnings ]] || continue   # this one, or that of another tree
+    if [[ -x "$d/cargo" && ! -d "$d/cargo" ]]; then real="$d/cargo"; break; fi
+done
+[[ -n "$real" ]] || { echo "cargo: not found" >&2; exit 127; }
+# LEANDROS_CARGO_PIN=<toolchain>: used in place of the "+toolchain" a script outside this tree asks for
+if [[ -n "${LEANDROS_CARGO_PIN:-}" && "${1:-}" == +* ]]; then set -- "+$LEANDROS_CARGO_PIN" "${@:2}"; fi
+if [[ "${CARGO_BUILD_WARNINGS:-}" != deny || -t 2 ]]; then exec "$real" "$@"; fi
+# rustc's warnings have the place in the second line; others (cargo's own) stay as they are.
+{ "$real" "$@" 2>&1 >&3 3>&- | awk '
+    held != "" { if ($0 ~ /^ *--> /) sub(/^warning(\[[^]]*\])?: /, "error: denied warning: ", held); print held; held = "" }
+    /^warning(\[[^]]*\])?: / { held = $0; next }
+    { print; fflush() }
+    END { if (held != "") print held }' >&2 3>&-; rc=${PIPESTATUS[0]}; } 3>&1
+exit "$rc"

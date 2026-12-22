@@ -1,6 +1,7 @@
 //! Simulated block device for the write-side tests: reads see the base image plus every write
 //! issued so far; writes and cache flushes are journaled so a crash can be rebuilt at any point
 //! with the volatile-cache rules of `LogDev` (see `crash_image`).
+#![allow(dead_code)] // every test program includes this file and uses a part of it
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;

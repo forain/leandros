@@ -5,6 +5,7 @@ set -euo pipefail
 # macOS: pick an SDK whose libSystem the linker can read (see darwin-sdk.sh).
 source "$(dirname "${BASH_SOURCE[0]}")/darwin-sdk.sh"
 cd "$(dirname "$0")/.."
+source scripts/lib/deny-warnings.sh   # a compiler warning fails the build
 
 TARGET="aarch64-unknown-none"
 MODE="debug"
@@ -98,7 +99,7 @@ case "$TARGET" in
     *)                    ZT=x86_64-linux-musl ;;
 esac
 if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
-    CCT="$PWD/scripts/toolchain/${ZT}-cc"
+    CCT=cc_denied; DENIED_CC="$PWD/scripts/toolchain/${ZT}-cc"   # clang with -Werror (scripts/lib/deny-warnings.sh)
     # memcpybench-musl: memcpybench built against the static musl (Alpine musl mem*), to compare with the libc/musl-dynamic mem* (lane relibcmem).
     "$CCT" -O2 -fno-builtin -s -o "${OUT}/memcpybench-musl" userland/memcpybench-c/memcpybench.c
     # sysbench: null-syscall (getppid) ns/call, median of 5 (lane a64ret).
