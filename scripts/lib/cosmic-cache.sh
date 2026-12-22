@@ -52,7 +52,7 @@ _cc_manifest() { # <label> <arch> <srcdir> <extra text> <extra files> -> the exa
     [ -f "$src/.cargo/config.toml" ] && echo "cfg $(sha1sum < "$src/.cargo/config.toml" | cut -c1-40)"
     rustc +nightly -vV 2>&1; cargo +nightly -V 2>&1
     env | grep -E '^(CARGO|RUST|CC|CXX|AR|CFLAGS|CXXFLAGS|LDFLAGS|PKG_CONFIG|SDKROOT|DYN_|LEANDROS_WGPU)' \
-      | grep -v '^CARGO_HOME=\|^RUSTUP_HOME=' | LC_ALL=C sort
+      | grep -v '^CARGO_HOME=\|^RUSTUP_HOME=\|^CARGO_BUILD_JOBS=\|^CARGO_TERM_' | LC_ALL=C sort
     echo "sysroot"
     # By CONTENT, not mtimes: alpine-dev.py re-extracts files and re-creates
     # symlinks (and rewrites its stamp) on every build even when nothing
