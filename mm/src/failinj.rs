@@ -56,8 +56,10 @@ fn bg_task() -> bool {
 #[inline(never)]
 fn is_bg(pid: usize) -> bool {
     let f = BG_CUR.load(Relaxed);
+    // An interrupt taken in the task's own `cond_resched` window runs with its pid but is not the task: it
+    // keeps the hard-IRQ rule (atomic pool first), never the slab locks first.
     // SAFETY: `BG_CUR` holds a `fn() -> u32` stored before `BG_PID` was published.
-    f != 0 && unsafe { core::mem::transmute::<usize, fn() -> u32>(f) }() as usize == pid
+    f != 0 && !crate::atomic_pool::in_irq_context() && unsafe { core::mem::transmute::<usize, fn() -> u32>(f) }() as usize == pid
 }
 /// Heap allocation of the background page-cache task (Linux PF_MEMALLOC): this task is what gives memory
 /// back, so when the heap is empty it gets an object of the atomic pool (<= 4 KiB, returned by `dealloc`).
