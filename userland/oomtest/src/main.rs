@@ -1234,8 +1234,10 @@ fn case_knofail() -> u32 {
     step("atomic, pool", "nofail atomic 8192", 0, Some(1), Some(0), 0);
     step("atomic, no pool", "nofail atomic0 8192", ENOMEM, Some(0), Some(0), 0);
     // Pool empty, size class: the cache has to refill, the buddy fails 50 times, the request waits and then succeeds.
-    step("empty class 2048", "nofail empty 2048 50", 0, Some(0), Some(1), 20);
-    step("empty class 4096", "nofail empty 4096 50", 0, Some(0), Some(1), 20);
+    // The wait counter is the proof. No minimum time: an object of the class freed by another task ends the wait before the 50th
+    // failure (seen: 2 ms); the block sizes ("empty" above) have no such source and keep theirs.
+    step("empty class 2048", "nofail empty 2048 50", 0, Some(0), Some(1), 0);
+    step("empty class 4096", "nofail empty 4096 50", 0, Some(0), Some(1), 0);
     // scope() refuses a pool below the level asked for (the level stays), scope_hi() one with no chunk of order 1..=3.
     step("scope below the level", "nofail low", 0, Some(0), Some(0), 0);
     step("scope with single pages only", "nofail hilow", 0, Some(0), Some(0), 0);
