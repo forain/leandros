@@ -1911,7 +1911,8 @@ pub fn fd_table_shared(pid: u32) {
 /// The open file one call works on, looked up once (Linux `fdget`). In a table that several threads use it is a reference:
 /// another thread may close the descriptor meanwhile and its number may go to another file, but the call goes on with this
 /// one, whose slot no open gets before the call is over; the last user frees it. For a descriptor that is no file it only
-/// remembers which description was meant, and the handlers answer EBADF when the number names another one by then. In a
+/// remembers which description was meant, and the handlers answer EBADF when the number names another one by then
+/// ([`fd_moved`]). In a
 /// table with one user nobody can close it: no reference.
 pub struct FileRef { e: Option<FdEntry>, held: bool, /** the description has a reference too */ desc: bool, pin: Option<&'static ofd::PosLock> }
 /// What a handler gets: the call's own file, or None = look the number up.
@@ -1985,6 +1986,16 @@ pub fn fd_ref(pid: u32, fd: usize) -> FileRef {
         Some(t) if t.fds.used(fd) => FileRef::new(t.fds[fd], t.multi),
         _ => FileRef::none(),
     }
+}
+
+/// After an EBADF: did the call without a reference to `r` only miss because the number `fd` names another description now
+/// (a dup2 while it waited)? Then the descriptor was never closed for the program: a call that has moved nothing yet
+/// starts again. It has no reference to a pipe or device on purpose: that would keep a waiting task from being stopped.
+pub fn fd_moved(pid: u32, fd: usize, r: &FileRef) -> bool {
+    let Some(x) = &r.e else { return false };
+    if r.held || x.ofd == 0 { return false; }
+    let mut tbls = TblSlot::new();
+    find_tbl(sched::tgid_of(pid), &mut tbls).map_or(false, |t| t.fds.used(fd) && t.fds[fd].ofd != x.ofd)
 }
 
 /// The entry a handler works on: the call's own one (a copy in `own`), or the one of `fd` in the table, which stays locked
