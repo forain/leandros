@@ -1053,6 +1053,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     // AF_UNIX / timerfd edges arriving while parked are exercised too.
     BUSY_WRITER = false;
     if !test_probe_eventfd() { failures += 1; }
+    if !test_xthread_eventfd_level() { failures += 1; }
+    if !test_xthread_eventfd_et() { failures += 1; }
     if !test_xthread_futex_timed_wake() { failures += 1; }
     if !test_futex_bitset_abs_deadline() { failures += 1; }
     if !test_xthread_pipe_level() { failures += 1; }
