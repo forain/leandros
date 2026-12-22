@@ -333,10 +333,8 @@ impl Synth {
     // ── tree building ───────────────────────────────────────────────────────────────────────
 
     /// Inode number and generation for a new node `name` in `dir`: a removed name comes back with its old number and
-    /// a bumped generation, a fresh name gets a fresh number.
-    fn alloc(st: &mut St, dir: u64, name: &[u8]) -> (u64, u32) { Self::alloc_ino(st, dir, name, 0) }
-
-    /// [`Synth::alloc`] with a wanted inode number (0 = any); a number already taken by another node is not honoured.
+    /// a bumped generation, a fresh name gets a fresh number. `want`: the wanted inode number (0 = any); a number
+    /// already taken by another node is not honoured.
     fn alloc_ino(st: &mut St, dir: u64, name: &[u8], want: u64) -> (u64, u32) {
         if want != 0 {
             let gen = st.tombs.remove(&(dir, name.to_vec())).map_or(1, |(_, g)| g + 1);
@@ -984,9 +982,7 @@ impl FileOps for Synth {
     }
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         // One lock for the common case (snapshot already taken); the snapshot is shared, never cloned.
-        let mut tok = 0u64;
-        let mut hgen = 0u32;
-        let (mut hpar, mut hep) = (0u64, 0u64);
+        let (tok, hgen, hpar, hep);
         let cached = { let st = self.st.lock(); match st.handles.get(&fh.0) {
             Some(h) => { tok = h.tok; hgen = h.gen; hpar = h.parent; hep = h.epoch; if off == 0 || !h.have { None } else { Some(h.snap.clone()) } },
             None => { drop(st); return self.read_user(ino, off, dst, len) } } };

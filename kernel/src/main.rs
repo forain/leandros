@@ -1498,7 +1498,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
                 #[cfg(feature = "rpi5")]
                 if boot::kexec_prevlog().is_some() && cmdline_knob("pcie.early_reset") != Some("0") {
                     use drivers::brcmstb_pcie::{early_reset_identity, EarlyReset};
-                    match unsafe { early_reset_identity() } {
+                    match early_reset_identity() {
                         EarlyReset::AlreadyInReset =>
                             serial_print_str("[pcie] early reset: RC held in reset before mm init (bridge was already in reset)\n"),
                         EarlyReset::Reset { held: true } =>
@@ -3719,7 +3719,7 @@ fn a64_bbm(slot: *mut u64, d: u64, base: u64, size: u64) -> bool {
     let inside = |va: u64| a64_pa(va).map_or(true, |p| p >= base && p - base < size);
     let sp: u64;
     unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack)); }
-    let pc = a64_bbm as usize as u64;
+    let pc = a64_bbm as *const () as u64;
     if inside(sp) || inside(sp.wrapping_sub(256)) || inside(pc) || inside(pc + 0x400) || inside(slot as u64) {
         return false;
     }

@@ -372,7 +372,7 @@ fn rf_verify_enabled() -> bool { drivers::nvidia_probe::cmdline_opt("f2fs.rfveri
 pub(crate) use vfs_server::{F2FS_RF_FLUSH as RF_FLUSH, F2FS_RF_SEAL as RF_SEAL, F2FS_RF_DCRC_BLOCKS as RF_DCRC_BLOCKS,
                       F2FS_RF_FLUSHED_MODE as RF_FLUSHED_MODE, F2FS_RF_DROP as RF_DROP,
                       F2FS_RF_EVICT_SEAL as RF_EVICT_SEAL, F2FS_RF_AUDIT as RF_AUDIT};
-pub(crate) use vfs_server::{F2FS_CP_TOTAL as CP_TOTAL, F2FS_LX_CHAINED as LX_CHAINED,
+pub(crate) use vfs_server::{F2FS_LX_CHAINED as LX_CHAINED,
                       F2FS_LX_FALLBACK as LX_FALLBACK, F2FS_LX_NODES as LX_NODES};
 
 /// `f2fs.crashpt=N` (crash-consistency test only): on the volume mounted
@@ -1331,24 +1331,7 @@ fn jaddr_raw(pack_base: u64, pack_cap: u32, ext: &[u64], k: u32) -> u64 {
     }
 }
 
-/// Write `data` as journal blocks from logical `k0`, split at area ends.
-fn jwrite(job: &CpJob, k0: u32, data: &[u8], cmds: &mut u32) -> bool {
-    let mut ok = true;
-    let mut k = k0;
-    let mut off = 0usize;
-    let n = (data.len() / BLOCK_SIZE) as u32;
-    while k < k0 + n {
-        let room = if k < job.pack_cap { job.pack_cap - k } else { 512 - (k - job.pack_cap) % 512 };
-        let take = room.min(k0 + n - k);
-        let bytes = take as usize * BLOCK_SIZE;
-        ok &= dws(job.dev, jaddr(job, k), &data[off..off + bytes], cmds);
-        off += bytes;
-        k += take;
-    }
-    ok
-}
-
-/// `jwrite` into a write batch.
+/// Add `data` to a write batch as journal blocks from logical `k0`, split at area ends.
 fn jwrite_wb<'a>(job: &CpJob, wb: &mut WB<'a>, k0: u32, data: &'a [u8]) {
     let mut k = k0;
     let mut off = 0usize;
@@ -1980,8 +1963,8 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
     if ok && wb.ok && has_chain {
         wb.add(p1.chain_at, &p1.chain);
         if lx_torn_hit(p1.dev) {
-            ok &= wb.finish();
-            ok &= dflush(p1.dev);
+            wb.finish();
+            dflush(p1.dev);
             dbg_str("[F2FS] lxtorn hit\n");
             torn = true;
             ok = false;
@@ -1990,9 +1973,8 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
     if ok && wb.ok && !p1.rec.is_empty() {
         wb.add(p1.at, &p1.rec);
     }
-    let (wok, wcmds) = wb.done();
+    let (wok, _) = wb.done();
     ok &= wok;
-    cmds += wcmds;
     if ok && (has_chain || !p1.rec.is_empty() || (!p1.runs.is_empty() && !p1.flushed_mode)) {
         RF_FLUSH.fetch_add(1, atomic::Ordering::Relaxed);
         ok &= dflush(p1.dev);
