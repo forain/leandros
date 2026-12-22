@@ -45,6 +45,14 @@ fn holder(list: &'static str) {
     if has("console") { crate::console_test_hold(); }
     if has("heap") { mm::slab::test_hold(); mm::buddy::test_hold(); }
     HELD.store(true, Ordering::Release);
+    // Interrupts on: the aarch64 stop is an SGI, and with them masked a real
+    // holder would have released its lock before taking it.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("sti", options(nomem, nostack));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("msr daifclr, #2", options(nomem, nostack));
+    }
     loop { core::hint::spin_loop(); }
 }
 
