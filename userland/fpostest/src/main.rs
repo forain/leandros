@@ -22,6 +22,8 @@
 //!                    the descriptor is closed and its number goes to another file: the waiting call still uses the old file
 //!   moved            a thread waits in write, writev (full pipe) or read (empty pipe) and another one does dup2 onto that
 //!                    descriptor, which is thereby never closed: no error, and every byte is in exactly one place
+//!   setappend        a writer waits for the position while O_APPEND is turned on and a second description appends: it
+//!                    appends too (Linux reads the flag after the wait), and no byte lands on another one
 //!   killcopy         SIGKILL ends a sendfile of a huge file in a process with threads at once
 //!   seekneg          lseek to before the start or past the largest offset: EINVAL, and the position stays
 //!                    (the close cases print in how many rounds the call was really running at the close, and fail when
@@ -132,6 +134,8 @@ impl Shared {
     }
     /// 0: workers ready, 1: go, 2: broken records, 3: first errno, 4: calls, 5: free for the case
     fn ctl(&self, i: usize) -> &AtomicU64 { unsafe { &*(self.p as *const AtomicU64).add(i) } }
+    /// Two of them, for workers that may be processes (zeros = `Turn::new()`).
+    fn turn(&self, i: usize) -> &Turn { unsafe { &*(self.p.add(1024 * (i + 1)) as *const Turn) } }
     /// How often record `i` was seen.
     fn seen(&self, i: usize) -> &AtomicU32 { assert!(4096 + i * 4 < self.len); unsafe { &*(self.p.add(4096) as *const AtomicU32).add(i) } }
     fn count(&self, n: usize) -> (usize, usize) {
@@ -512,7 +516,8 @@ impl Turn {
     fn wait(&self, i: u64) { while self.running(i) { std::thread::yield_now(); } }
     /// The thread sleeps in the kernel (its own code never does).
     fn asleep(&self) -> bool {
-        let t = std::fs::read_to_string(format!("/proc/self/task/{}/stat", self.tid.load(SeqCst))).unwrap_or_default();
+        let tid = self.tid.load(SeqCst);
+        let t = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).or_else(|_| std::fs::read_to_string(format!("/proc/{tid}/stat"))).unwrap_or_default();
         t.rsplit(") ").next().map_or(false, |r| r.starts_with('S') || r.starts_with('D'))
     }
 }
@@ -727,6 +732,88 @@ fn moved(o: &mut Out, dir: &str, what: &str, len: usize) {
     let _ = std::fs::remove_file(&p);
 }
 
+/// A long writev holds the position; a second task waits for it with `what`; then O_APPEND is turned on and other
+/// descriptions append at the same time. `procs`: writer and waiter are processes without threads that share the
+/// description by fork. Judged are the rounds in which the long call had
+/// the position first and outlasted the fcntl.
+fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
+    const N: u64 = 50;
+    const BIG: usize = 16 << 20;
+    const LEN: usize = 4096;
+    const ADDS: usize = 200;
+    let p = format!("{dir}/fpos-setapp");
+    std::fs::write(&p, vec![b'A'; BIG]).unwrap();
+    let fd = opn(&p, O_RDWR); // one description for all rounds, as forked workers cannot get a new one
+    let add = opn(&p, O_RDWR | O_APPEND);
+    let sh = Shared::new(1);
+    let ret = sh.ctl(6);
+    let work = |w: usize| {
+        if w == 0 {
+            let mut c = vec![b'c'; 64 * 1024];
+            let iov = vec![pieces(&mut c, 64 * 1024)[0]; BIG / (64 * 1024)];
+            sh.turn(0).serve(N, || { unsafe { writev(fd, iov.as_ptr(), iov.len() as i32); } });
+        } else {
+            let mut b = vec![b'w'; LEN];
+            let iov = pieces(&mut b, LEN / 2);
+            sh.turn(1).serve(N, || {
+                let r = unsafe { if what == "write" { write(fd, iov[0].base, LEN) } else { writev(fd, iov.as_ptr(), 2) } };
+                ret.store(r as u64, SeqCst);
+            });
+        }
+    };
+    let (mut hit, mut lost, mut short) = (0, 0, 0);
+    let mut rounds = || {
+        let (long, t) = (sh.turn(0), sh.turn(1));
+        while long.tid.load(SeqCst) == 0 || t.tid.load(SeqCst) == 0 { std::thread::yield_now(); }
+        for i in 1..=N {
+            unsafe { fcntl(fd, 4, 0); lseek(fd, 0, 0); }
+            std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(BIG as u64).unwrap();
+            long.start(i);
+            for _ in 0..200 { std::hint::spin_loop(); }
+            t.start(i);
+            let since = std::time::Instant::now(); // Linux spins for the lock before it sleeps
+            while since.elapsed().as_micros() < 300 && long.running(i) && !t.asleep() {}
+            assert!(unsafe { fcntl(fd, 4, O_APPEND) } == 0, "F_SETFL: errno {}", errno());
+            let held = long.running(i) && t.running(i);
+            let mut n = 0;
+            while n < ADDS || t.running(i) { // appends before, while and after the waiting call writes
+                assert!(unsafe { write(add, [b'x'; 64].as_ptr(), 64) } == 64, "append: errno {}", errno());
+                n += 1;
+            }
+            long.wait(i);
+            let mut first = [0u8];
+            unsafe { pread(add, first.as_mut_ptr(), 1, 0); }
+            if !held || first[0] != b'c' { continue; } // 'w': the waiting call came before the long one
+            hit += 1;
+            if ret.load(SeqCst) != LEN as u64 { short += 1; }
+            let mut end = vec![0u8; LEN + n * 64 + 1]; // one byte more than there should be
+            let got = unsafe { pread(add, end.as_mut_ptr(), end.len(), BIG as i64) }.max(0) as usize;
+            end.truncate(got);
+            let count = |c: u8| end.iter().filter(|&&b| b == c).count();
+            let whole = end.windows(LEN).any(|w| w.iter().all(|&b| b == b'w'));
+            if got != LEN + n * 64 || count(b'w') != LEN || count(b'x') != n * 64 || !whole { lost += 1; }
+        }
+    };
+    if procs {
+        let mut pids = Vec::new();
+        for w in 0..2 {
+            let c = unsafe { fork() };
+            assert!(c >= 0, "fork: errno {}", errno());
+            if c == 0 { unsafe { alarm(300); } work(w); unsafe { _exit(0) } }
+            pids.push(c);
+        }
+        rounds();
+        for c in pids { let mut st = 0; if unsafe { waitpid(c, &mut st, 0) } != c || st != 0 { short += 1; } }
+    } else {
+        std::thread::scope(|s| { for w in 0..2 { let work = &work; s.spawn(move || work(w)); } rounds(); });
+    }
+    let few = hit * 100 < N as usize;
+    o.say(!few && lost == 0 && short == 0, &format!("{dir} setappend {what}"), how,
+          format!("{N} rounds, {hit} with the call running at the fcntl{}: {lost} with bytes lost or not appended, {short} short", if few { " (TOO FEW)" } else { "" }));
+    unsafe { close(fd); close(add); }
+    let _ = std::fs::remove_file(&p);
+}
+
 /// SIGKILL during a sendfile of 64 GiB of holes, in a process with a second thread.
 fn kill_copy(o: &mut Out, dir: &str) {
     let p = format!("{dir}/fpos-huge");
@@ -854,7 +941,7 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 23] = ["pwritesync", "seekneg", "moved", "killcopy", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 24] = ["pwritesync", "seekneg", "moved", "setappend", "killcopy", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -906,6 +993,7 @@ fn main() {
                             "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { close_vec(&mut o, d, w); } },
                             "closewait" => if !procs { for w in ["write", "read", "writev", "readv", "sendfile to", "sendfile from"] { close_wait(&mut o, d, w); } },
                             "moved" => if !procs { for (w, n) in [("write", 100), ("write", 100_000), ("writev", 100), ("writev", 20_000), ("read", 100)] { moved(&mut o, d, w, n); } },
+                            "setappend" => for w in ["write", "writev"] { set_append(&mut o, d, w, procs, how); },
                             "killcopy" => if !procs { kill_copy(&mut o, d); },
                             "seekneg" => if !procs { seek_neg(&mut o, d); },
                             "seek" | "seekread" => seek_case(&mut o, d, c, procs, how),
