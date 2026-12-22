@@ -11,7 +11,12 @@ Usage: harnesstest.py [arch]   (arch ignored)
 import contextlib, io, os, shutil, signal, socket, subprocess, sys, tempfile, threading
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+# A run id of its own, before driver is imported: this also runs beside a live VM of the caller (suite hostunit), and
+# stopping the fake QEMU below must not remove that VM's sockets.
+caller = os.environ.get("LEANDROS_RUN_ID", "")
+os.environ["LEANDROS_RUN_ID"] = f"{caller}-harness{os.getpid()}".lstrip("-")
 import driver
+had_qmp = os.path.exists(f"/tmp/leandros-{caller}-qmp-sockpath")
 
 fails = 0
 def check(name, ok):
@@ -64,7 +69,7 @@ runtests.subprocess.run = _real_run
 
 # The monitor of a QEMU that ends: a fake one, with a real process in the place of QEMU.
 tmp = tempfile.mkdtemp(prefix="hmon")
-for name in ("MONITOR_SOCK", "PID_FILE", "QEMU_STDERR_LOG", "SERIAL_SOCK"):
+for name in ("MONITOR_SOCK", "PID_FILE", "QEMU_STDERR_LOG", "SERIAL_SOCK", "QMP_SOCK_FILE"):
     setattr(driver, name, os.path.join(tmp, name))
 driver._scratch_home = lambda arch: os.path.join(tmp, "home-" + arch)
 
@@ -151,4 +156,8 @@ for name, code, want in (("that_powered_off", "", "exit code 0"), ("that_crashed
     check(f"hard_kill_reports_a_qemu_{name}", f"ended by itself, {want}" in str(r) and "assertion failed" in str(r))
 check("hard_kill_reports_that_none_was_started", "no QEMU to kill" in str(driver.hard_kill()))
 shutil.rmtree(tmp)
+
+# None of this may touch the files of a VM the caller has running.
+if caller:
+    check("the_callers_vm_keeps_its_qmp_socket", os.path.exists(f"/tmp/leandros-{caller}-qmp-sockpath") == had_qmp)
 sys.exit(1 if fails else 0)
