@@ -5652,7 +5652,10 @@ fn poll_wait_listen(pid: u32, fds_ptr: usize, nfds: usize, deadline: u64, mask: 
         sched::poll_retag_gen() != retag0 || (nested && epoll_ctl_gen() != ctl0)
     };
     let park_deadline = if infinite { u64::MAX } else { deadline };
-    let mut tags = alloc::vec![sched::PollTag::NONE; nfds];
+    // nfds * 48 bytes can pass the slab classes: reserve fallibly, EINVAL-class limits already bound nfds.
+    let mut tags: Vec<sched::PollTag> = Vec::new();
+    if tags.try_reserve_exact(nfds).is_err() { return -12; }
+    tags.resize(nfds, sched::PollTag::NONE);
     let mut full = true;
     let mut ring = sched::WakeRing::EMPTY;
     let mut lid = match pre {
@@ -7935,7 +7938,9 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // Build the frame [user_sp, USER_STACK_TOP) in a kernel buffer, then copy
     // it in page by page (the stack's frames are no longer one contiguous
     // physical block).
-    let mut frame: Vec<u8> = alloc::vec![0u8; USER_STACK_TOP - user_sp];
+    let Some(mut frame) = try_zeroed(USER_STACK_TOP - user_sp) else {
+        drop(new_as); return enomem_site("execve/stack-frame");
+    };
     let fb = frame.as_mut_ptr();
     let write64 = |off: usize, val: u64| unsafe {
         core::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), fb.add(off), 8);
@@ -10073,12 +10078,20 @@ fn sys_close_range(first: usize, last: usize, flags: usize) -> isize {
     if !cloexec && !fd_private() { epoll_drop_range(ep_cur(), first, end); }
     // One table holds every kind of descriptor (sockets and epoll fds are
     // entries in it), so one listing covers them all.
-    let open: alloc::vec::Vec<usize> = vfs::open_fds(tgid).into_iter()
-        .filter(|&fd| (first..=end).contains(&fd)).collect();
-    for fd in open {
-        // sys_fcntl is called directly, past `fd_handle_args`: a socket's or
-        // an epoll fd's close-on-exec flag lives on its handle.
-        if cloexec { let _ = sys_fcntl(fd_handle(fd), F_SETFD, FD_CLOEXEC); } else { let _ = sys_close(fd); }
+    // Walked in bounded steps so a table of many descriptors needs no large buffer.
+    let mut from = first;
+    while from <= end {
+        let mut buf = [0usize; 64];
+        let n = vfs::open_fds_from(tgid, from, &mut buf);
+        let open = &buf[..n];
+        let Some(&lastfd) = open.last() else { break };
+        for &fd in open.iter().filter(|&&fd| fd <= end) {
+            // sys_fcntl is called directly, past `fd_handle_args`: a socket's or
+            // an epoll fd's close-on-exec flag lives on its handle.
+            if cloexec { let _ = sys_fcntl(fd_handle(fd), F_SETFD, FD_CLOEXEC); } else { let _ = sys_close(fd); }
+        }
+        if lastfd >= end { break; }
+        from = lastfd + 1;
     }
     0
 }
@@ -18519,11 +18532,20 @@ fn ep_merge(a: &mut sched::WakeRing, b: &sched::WakeRing) {
 /// Diff a snapshot's entries against `interests[..hi]` (the per-pass DIFF):
 /// new or re-pointed registrations become unknown, MODified ones are marked
 /// for a re-probe (`ready`, and `cand` when given) and, if the filter does
-/// not hold them, unknown too. Returns whether anything needs a probe.
+/// not hold them, unknown too. Returns whether anything needs a probe, or
+/// None when the snapshot vectors could not be grown (nothing is changed then).
 fn ep_diff(ents: &mut alloc::vec::Vec<EpEnt>, interests: &[EpollInterest], hi: usize,
-           mut cand: Option<&mut alloc::vec::Vec<bool>>) -> bool {
-    if ents.len() < hi { ents.resize(hi, EpEnt::NONE); }
-    if let Some(c) = cand.as_deref_mut() { c.clear(); c.resize(ents.len(), false); }
+           mut cand: Option<&mut alloc::vec::Vec<bool>>) -> Option<bool> {
+    if ents.len() < hi {
+        let site = if cand.is_some() { mm::failinj::EPOLL } else { mm::failinj::EPOLL_KIDS };
+        if mm::failinj::fail(site) || ents.try_reserve(hi - ents.len()).is_err() { return None; }
+        ents.resize(hi, EpEnt::NONE);
+    }
+    if let Some(c) = cand.as_deref_mut() {
+        c.clear();
+        if c.try_reserve(ents.len()).is_err() { return None; }
+        c.resize(ents.len(), false);
+    }
     let mut any = false;
     for i in 0..ents.len() {
         let e = &mut ents[i];
@@ -18553,13 +18575,14 @@ fn ep_diff(ents: &mut alloc::vec::Vec<EpEnt>, interests: &[EpollInterest], hi: u
             e.armed = it.armed;
         }
     }
-    any
+    Some(any)
 }
 
 /// Diff a nested registration's kids against its inner instance (`ep` held).
 /// A slot that holds another instance now starts the kids over.
-fn ep_diff_kids(k: &mut EpKids, ep: &[EpollInstance]) -> bool {
-    let Some(inner) = ep.get(k.slot) else { k.ents.clear(); return true; };
+/// None: no memory for the kids (one that is ready may be missing from them).
+fn ep_diff_kids(k: &mut EpKids, ep: &[EpollInstance]) -> Option<bool> {
+    let Some(inner) = ep.get(k.slot) else { k.ents.clear(); return Some(true); };
     if inner.id != k.inst { k.ents.clear(); k.inst = inner.id; }
     let hi = if inner.in_use { (inner.hi as usize).min(inner.interests.len()) } else { 0 };
     ep_diff(&mut k.ents, &inner.interests, hi, None)
@@ -18778,6 +18801,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
     loop {
         let gen0 = EPOLL_CTL_GEN.load(Ordering::Acquire);
         let mut dirty = false;
+        let mut oom = false;
         // ---- DIFF ---- the instance against the snapshot: new, re-pointed
         // and MODified registrations are (re-)probed; removed ones dropped.
         {
@@ -18789,18 +18813,25 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
                 c.ents.clear(); c.inst = inst.id; why = EpWhy::All;
             }
             let hi = if inst.in_use { (inst.hi as usize).min(inst.interests.len()) } else { 0 };
-            ep_diff(&mut c.ents, &inst.interests, hi, Some(&mut cand));
+            if ep_diff(&mut c.ents, &inst.interests, hi, Some(&mut cand)).is_none() { oom = true; }
             // Nested registrations: diff their kids too (no probe, no IPC);
             // a new or MODified kid makes the registration a candidate.
             let kids_on = EPOLL_KIDS.load(Relaxed);
             for i in 0..c.ents.len() {
+                if oom { break; }
                 let e = &mut c.ents[i];
                 if !kids_on || !e.used || !e.known || e.tag.nested == 0 { continue; }
                 let ks = e.tag.nested as usize - 1;
                 let k = e.kids.get_or_insert_with(|| alloc::boxed::Box::new(
                     EpKids { slot: ks, inst: 0, ents: alloc::vec::Vec::new() }));
-                if ep_diff_kids(k, &ep[..]) { cand[i] = true; }
+                match ep_diff_kids(k, &ep[..]) { Some(ch) => if ch { cand[i] = true; }, None => oom = true }
             }
+        }
+        if oom {
+            // The snapshot could not be grown: report ENOMEM. The wakes this call has taken out of the listener
+            // (`why`, `carry`, `recheck`) go with it, so the snapshot is dropped too: the next call probes everything.
+            sched::poll_listen_store(None);
+            return -12;
         }
         // ---- CANDIDATES ----
         let full = matches!(why, EpWhy::All);

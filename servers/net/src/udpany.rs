@@ -26,10 +26,12 @@ use super::*;
 /// Mirrors: smaller receive buffers than a primary's, but room for the
 /// largest datagram both ways (a send leaves through the mirror on the
 /// destination's interface; with 32 KiB a 64 KiB datagram never fit).
-fn new_mirror_socket() -> udp::Socket<'static> {
-    let rx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 64], alloc_net_buf(128 * 1024, 16 * 1024));
-    let tx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 32], alloc_net_buf(128 * 1024, 8 * 1024));
-    udp::Socket::new(rx, tx)
+fn new_mirror_socket() -> Option<udp::Socket<'static>> {
+    let rxb = alloc_net_buf(128 * 1024, 16 * 1024)?;
+    let txb = alloc_net_buf(128 * 1024, 8 * 1024)?;
+    let rx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 64], rxb);
+    let tx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 32], txb);
+    Some(udp::Socket::new(rx, tx))
 }
 
 /// Per description: the socket on each stack, primary included.
@@ -70,11 +72,12 @@ pub(crate) fn adopt(sid: Sid) -> usize {
             let h = {
                 let mut stack = stack_for(sid);
                 let Some(s) = stack.as_mut() else { return false };
-                let mut socket = new_mirror_socket();
+                let Some(mut socket) = new_mirror_socket() else { return false };
                 if socket.bind(port).is_err() { return false; }
                 if fam.is_some() { socket.set_family(fam); }
                 socket.set_reuseport(sock_opts(ofd).reuseport);
                 socket.set_owner(ofd);
+                if !s.socket_set.try_reserve_slot() { return false; }
                 s.socket_set.add(socket)
             };
             // Commit only into a server that is still a wildcard one and
@@ -140,12 +143,13 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: 
         if sid == psid { continue; }
         let mut stack = stack_for(sid);
         let Some(s) = stack.as_mut() else { continue };
-        let mut socket = new_mirror_socket();
+        let Some(mut socket) = new_mirror_socket() else { continue };
         if socket.bind(port).is_err() { continue; }
         if fam.is_some() { socket.set_family(fam); }
         // SO_REUSEPORT: the group's unicast spreading (smoltcp's demux).
         socket.set_reuseport(sock_opts(ofd).reuseport);
         socket.set_owner(ofd);
+        if !s.socket_set.try_reserve_slot() { continue; }
         hs[sid as usize] = Some(s.socket_set.add(socket));
     }
     { let mut m = MIRRORS.lock(); m.insert(ofd, hs); MIRRORS_N.store(m.len(), core::sync::atomic::Ordering::Release); }

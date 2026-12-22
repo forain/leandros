@@ -146,7 +146,7 @@ fn gate_runs_once_per_open_and_token_reaches_reads() {
     let c2 = calls.clone();
     // Allowed only for pid 7; the token names the opener.
     let g: Gate = Arc::new(move |a, cx| { c2.fetch_add(1, Ordering::SeqCst); if cx.pid == 7 { let _ = a; Ok(1000 + cx.pid as u64) } else { Err(EACCES) } });
-    let show: ShowTok = Arc::new(|o, _cx, tok| o.extend_from_slice(format!("tok={tok}\n").as_bytes()));
+    let show: ShowTok = Arc::new(|o, _cx, tok| { o.extend_from_slice(format!("tok={tok}\n").as_bytes()); Ok(()) });
     let ino = s.add(ROOT, b"environ", Spec::attr_tok(show).gated(g)).unwrap();
     let mut cx = Cx::root(); cx.pid = 7;
     let (fh, _) = s.open(Ino(ino), 0, &cx).unwrap();

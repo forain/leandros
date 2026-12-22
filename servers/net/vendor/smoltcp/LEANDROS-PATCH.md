@@ -350,3 +350,7 @@ generation and pin rules, wraparound, partial return, reset/close with loans
 outstanding, buffer-full fallback, 64-loan bound, 4-span truncation).
 
 The loan code is behind the `tcp-loan` cargo feature (off by default, not enabled by servers/net): with it off the hot paths are the pre-loan code (net-server and smoltcp assembly identical to the base apart from panic line numbers). Test with `--features tcp-loan` (661 tests; 637 without).
+
+## SocketSet::try_reserve_slot (fallible growth)
+
+`SocketSet::try_reserve_slot(&mut self) -> bool` (`src/iface/socket_set.rs`, `alloc` feature) makes room for one more socket without aborting when memory is short: it reserves the `added` list and every per-kind list, and the owned socket vector when no slot is free. A true answer means the next `add` cannot allocate; false means no memory (a borrowed slice that is full also answers false). The daemon calls it before building and adding a socket and answers ENOMEM on false; `add` itself still grows infallibly and is only called after a successful reservation.

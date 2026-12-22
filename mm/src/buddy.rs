@@ -244,7 +244,7 @@ pub fn user_fill_fits(pages: usize, go_on: &mut dyn FnMut() -> bool) -> bool {
         let free = free_pages();
         if free + pc::cached_pages().saturating_sub(pc::dirty_pages()) < need { return false; }
         // Nothing freed: the rest is mapped, or another CPU holds the cache (try again, but not forever).
-        if pc::emergency_reclaim((need - free).min(4096)) == 0 { idle += 1; if idle == 3 { return false; } }
+        if pc::emergency_reclaim(need.saturating_sub(free).clamp(1, 4096)) == 0 { idle += 1; if idle == 3 { return false; } }
         if !go_on() { return false; }
     }
     true

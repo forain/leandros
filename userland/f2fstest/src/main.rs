@@ -22,6 +22,7 @@ mod odirect;
 mod ogen;
 mod mag;
 mod stress;
+mod tailinj;
 mod orphan;
 mod orphanreuse;
 mod ostree;
@@ -98,6 +99,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 return fsx::fsx(dir, num(3, 10000).max(1), num(4, 0x9E3779B97F4A7C15));
             }
             b"trunc_cold" => return trunc::trunc_cold(dir),
+            b"tailinj" if argc >= 6 => return tailinj::tailinj(dir, arg(argv, 3), arg(argv, 4), arg(argv, 5)),
             b"odirect" => return odirect::odirect(dir),
             b"ogen" => return ogen::ogen(dir),
             b"mag" | b"magspin" => {

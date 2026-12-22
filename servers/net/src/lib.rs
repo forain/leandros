@@ -2986,16 +2986,16 @@ pub(crate) const TCP_BIG_SOCKETS: usize = 48;
 const TCP_RX_WIN_INIT: usize = 64 * 1024;
 
 /// A zeroed buffer of `want` bytes, or the largest power-of-two fraction of
-/// it down to `min` that the allocator can give.
-fn alloc_net_buf(want: usize, min: usize) -> alloc::vec::Vec<u8> {
+/// it down to `min` that the allocator can give; None when not even `min` fits (the caller answers ENOMEM).
+fn alloc_net_buf(want: usize, min: usize) -> Option<alloc::vec::Vec<u8>> {
     let mut size = want;
     loop {
         let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         if v.try_reserve_exact(size).is_ok() {
             v.resize(size, 0);
-            return v;
+            return Some(v);
         }
-        if size <= min { return alloc::vec![0; min]; }
+        if size <= min { return None; }
         size /= 2;
     }
 }
@@ -3005,11 +3005,13 @@ impl NetStack {
     /// Free a socket: now, or once its last ring reservation commits when it
     /// is pinned. The only way to remove one (see `sockfree`).
     /// Add a raw ICMP socket: an observer of this stack's frames (`lotap`).
-    pub fn add_raw(&mut self, socket: icmp::Socket<'static>) -> SocketHandle {
+    /// None when the socket table cannot grow (memory short): ENOMEM for the caller.
+    pub fn try_add_raw(&mut self, socket: icmp::Socket<'static>) -> Option<SocketHandle> {
+        if !self.socket_set.try_reserve_slot() { return None; }
         let h = self.socket_set.add(socket);
         self.lo_tap.note_open(h);
         if self.loopback_dev.is_some() { lotap::obs_add(); }
-        h
+        Some(h)
     }
 
     /// No raw socket or tap observes this loopback stack's frames (the gate for placed segments).
@@ -3022,11 +3024,11 @@ impl NetStack {
     }
 }
 
-fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize) -> tcp::Socket<'static> {
+fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize) -> Option<tcp::Socket<'static>> {
     let ntcp = set.iter().filter(|(_, sk)| matches!(sk, smoltcp::socket::Socket::Tcp(_))).count();
     let (rx, tx) = if ntcp < big_cap { (TCP_RX_BUF, tcp_tx_buf()) } else { (TCP_RX_BUF_SMALL, TCP_TX_BUF_SMALL) };
-    let rxb = alloc_net_buf(rx, TCP_BUF_MIN);
-    let txb = alloc_net_buf(tx, TCP_BUF_MIN / 4);
+    let rxb = alloc_net_buf(rx, TCP_BUF_MIN)?;
+    let txb = alloc_net_buf(tx, TCP_BUF_MIN / 4)?;
     procnet::TCP_RXBUF_LAST.store(rxb.len() as u64, Ordering::Relaxed);
     let mut s = tcp::Socket::new(tcp::SocketBuffer::new(rxb), tcp::SocketBuffer::new(txb));
     // Receive-window autotuning: advertise TCP_RX_WIN_INIT first and grow
@@ -3034,16 +3036,19 @@ fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize) -> tcp::Socket<'stat
     // sender's slow start cannot overshoot a slow link's queue (a 256-frame
     // driver RX queue, an AP) by the whole 2 MiB.
     s.set_rx_autotune(Some(TCP_RX_WIN_INIT));
-    s
+    Some(s)
 }
 
 /// A new UDP socket. The receive side holds a burst: QUIC (YouTube over
 /// HTTP/3) arrives in trains of tens of datagrams, and the old 8/16-slot
 /// buffers dropped the rest of a train before the reader ran.
-fn new_udp_socket() -> udp::Socket<'static> {
-    let rx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 512], alloc_net_buf(UDP_RX_BUF, 64 * 1024));
-    let tx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 128], alloc_net_buf(UDP_TX_BUF, 64 * 1024));
-    udp::Socket::new(rx, tx)
+fn new_udp_socket() -> Option<udp::Socket<'static>> {
+    if mm::failinj::fail(mm::failinj::NET_UDP) { return None; }
+    let rxb = alloc_net_buf(UDP_RX_BUF, 64 * 1024)?;
+    let txb = alloc_net_buf(UDP_TX_BUF, 64 * 1024)?;
+    let rx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 512], rxb);
+    let tx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 128], txb);
+    Some(udp::Socket::new(rx, tx))
 }
 
 /// A UDP socket's payload buffers (SO_RCVBUF / SO_SNDBUF report them).
@@ -4926,7 +4931,7 @@ fn handle_socket(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> 
                 let rx_buffer = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 16], alloc::vec![0; 16384]);
                 let tx_buffer = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 4], alloc::vec![0; 2048]);
                 let mut socket = icmp::Socket::new(rx_buffer, tx_buffer);
-                if socket.bind(icmp::Endpoint::Raw).is_ok() { made = Some(s.add_raw(socket)); }
+                if socket.bind(icmp::Endpoint::Raw).is_ok() { made = s.try_add_raw(socket); }
             }
             drop(stack);
             if let Some(socket_handle) = made {
@@ -5232,15 +5237,17 @@ fn handle_listen(pid: u32, fd: usize, _backlog: usize) -> Message {
             // A non-initial netns: the listener lives on its own lo stack, if
             // that exists. With lo never brought up it is a table entry only
             // (port space, nothing reachable), as on Linux.
-            for sid in listen::stacks_for(lns, local) { listen::create(sid, lid, local, v6only); }
+            if listen::create_all(lns, lid, local, v6only).is_err() { return err_reply(-12); }
             tbl.socks[slot].state = SockState::InetListening { lid, local };
             share_state(&mut *tbls, pid, slot);
             return ok_reply();
         }
         listen::register(lid, local, v6only);
-        let mut any = false;
-        for sid in listen::stacks_for(tbl.socks[slot].netns(), local) { any |= listen::create(sid, lid, local, v6only); }
-        if !any { listen::destroy_all(lid); return err_reply(-100); } // ENETDOWN
+        match listen::create_all(lns, lid, local, v6only) {
+            Ok(0) => { listen::destroy_all(lid); return err_reply(-100); } // ENETDOWN
+            Ok(_) => {}
+            Err(()) => return err_reply(-12),
+        }
 
         tbl.socks[slot].state = SockState::InetListening { lid, local };
         share_state(&mut *tbls, pid, slot);
@@ -5573,12 +5580,13 @@ fn udp_migrate(pid: u32, fd: usize, handle: SocketHandle, from: Sid, to: Sid) ->
     let new_handle = {
         let mut new = stack_for(to);
         let Some(s) = new.as_mut() else { return false };
-        let mut socket = new_udp_socket();
+        let Some(mut socket) = new_udp_socket() else { return false };
         if socket.bind(port).is_err() { return false; }
         socket.set_peer(remote);
         socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
         socket.set_owner(tbl.socks[slot].ofd);
         { let so = sock_opts(tbl.socks[slot].ofd); socket.set_recverr(so.recv & RECV_ERR != 0 || so.recv6 & RECV6_ERR != 0); }
+        if !s.socket_set.try_reserve_slot() { return false; }
         s.socket_set.add(socket)
     };
     {
@@ -5693,7 +5701,7 @@ fn udp_materialize(pid: u32, slot: usize, dest: Option<IpAddress>, scope: u32, s
     let handle = {
         let mut stack = stack_for(sid);
         let s = stack.as_mut().ok_or(-100i32)?; // ENETDOWN
-        let mut socket = new_udp_socket();
+        let Some(mut socket) = new_udp_socket() else { return Err(-12) };
         let ep = smoltcp::wire::IpListenEndpoint {
             addr: local_addr.filter(|a| !a.is_unspecified()),
             port,
@@ -5703,6 +5711,7 @@ fn udp_materialize(pid: u32, slot: usize, dest: Option<IpAddress>, scope: u32, s
         socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
         socket.set_owner(tbl.socks[slot].ofd);
         { let so = sock_opts(tbl.socks[slot].ofd); socket.set_recverr(so.recv & RECV_ERR != 0 || so.recv6 & RECV6_ERR != 0); }
+        if !s.socket_set.try_reserve_slot() { return Err(-12); }
         s.socket_set.add(socket)
     };
     tbl.socks[slot].bound_port = port;
@@ -5988,7 +5997,13 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
                     }
                     // None of its sockets was on that stack, and all are
                     // gone now: one is made below.
-                    Some(None) => {}
+                    Some(None) => {
+                        // The old socket is gone: until a new one is made the socket is
+                        // bound but unmaterialized, so an ENOMEM below leaves no dead handle.
+                        { let e = &mut tbl.socks[slot]; let (d, t, bp) = (e.domain, e.sock_type, e.bound_port);
+                          e.state = SockState::InetBound { domain: d, sock_type: t, local_endpoint: IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), bp) };
+                          e.connecting = false; }
+                    }
                     None => {
                         if was == sid {
                             udp_set_peer(sid, socket_handle, Some(remote_endpoint));
@@ -6001,6 +6016,12 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
                         // through to create one on the new stack.
                         let mut old = stack_for(was);
                         if let Some(ref mut s) = *old { s.remove_socket(socket_handle); }
+                        drop(old);
+                        // The old socket is gone: until a new one is made the socket is
+                        // bound but unmaterialized, so an ENOMEM below leaves no dead handle.
+                        { let e = &mut tbl.socks[slot]; let (d, t, bp) = (e.domain, e.sock_type, e.bound_port);
+                          e.state = SockState::InetBound { domain: d, sock_type: t, local_endpoint: IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), bp) };
+                          e.connecting = false; }
                     }
                 }
             }
@@ -6014,21 +6035,24 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
             }
         };
 
-        let reply = {
+        // No plain return in here: the old socket may be gone already (above), and `share_state` below tells the other
+        // holders of the description, which would keep its handle.
+        let reply = 'r: {
         let mut stack = stack_for(sid);
         if let Some(ref mut s) = *stack {
             if sock_type == SOCK_STREAM as u8 {
-                let mut socket = new_tcp_socket(&s.socket_set, shard::big_cap(sid));
+                let Some(mut socket) = new_tcp_socket(&s.socket_set, shard::big_cap(sid)) else { break 'r err_reply(-12) };
 
                 // A caller-supplied address must never panic the kernel: an
                 // unroutable or malformed endpoint is EINVAL, not unwrap().
                 if socket.connect(s.interface.context(), remote_endpoint, local_port).is_err() {
-                    return err_reply(-22);
+                    break 'r err_reply(-22);
                 }
                 // Options set before connect(); after it, because connect()
                 // resets the socket's timers. The keepalive timeout waits for
                 // the handshake (tcp_connect_status).
                 apply_tcp_opts(&mut socket, sock_opts(tbl.socks[slot].ofd), false);
+                if !s.socket_set.try_reserve_slot() { break 'r err_reply(-12); }
                 let handle = s.socket_set.add(socket);
                 tbl.socks[slot].state = SockState::InetConnected {
                     socket_handle: handle, remote_endpoint: Some(remote_endpoint), sid };
@@ -6037,12 +6061,13 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
             } else {
                 // UDP connect: smoltcp hands this socket only its peer's
                 // datagrams from now on (`udp::Socket::set_peer`).
-                let mut socket = new_udp_socket();
-                if socket.bind(local_port).is_err() { return err_reply(-22); }
+                let Some(mut socket) = new_udp_socket() else { break 'r err_reply(-12) };
+                if socket.bind(local_port).is_err() { break 'r err_reply(-22); }
                 socket.set_peer(Some(remote_endpoint));
                 socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
                 socket.set_owner(tbl.socks[slot].ofd);
         { let so = sock_opts(tbl.socks[slot].ofd); socket.set_recverr(so.recv & RECV_ERR != 0 || so.recv6 & RECV6_ERR != 0); }
+                if !s.socket_set.try_reserve_slot() { break 'r err_reply(-12); }
                 let handle = s.socket_set.add(socket);
                 tbl.socks[slot].state = SockState::InetConnected {
                     socket_handle: handle, remote_endpoint: Some(remote_endpoint), sid };
@@ -6188,7 +6213,7 @@ fn handle_send(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
         let seg = fd_ofd(pid, fd).map_or(0, |o| sock_opts(o).gso) as usize;
         if seg != 0 && len > seg && inet_dgram(pid, fd) {
             if len > UDP_MAX_PAYLOAD && len > udp_dgram_limit(pid, fd, addr_ptr, addrlen) { return err_reply(-90); } // EMSGSIZE
-            let mut data = alloc::vec![0u8; len];
+            let Some(mut data) = try_zeroed_vec(len) else { return err_reply(-12) };
             if !ucopy_in(&mut data, buf_ptr) { return err_reply(-14); }
             return udp_send_gso(pid, fd, addr_ptr, addrlen, data, seg);
         }
@@ -6628,7 +6653,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 Some(d) => d,
                 None => {
                     if len > icmp_max_len(sock_domain) { return err_reply(-90); } // EMSGSIZE, before allocating
-                    let mut d = alloc::vec![0u8; len];
+                    let Some(mut d) = try_zeroed_vec(len) else { return err_reply(-12) };
                     if !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
                     d
                 }
@@ -6655,6 +6680,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             if ttl != 0 { socket.set_hop_limit(Some(ttl)); }
             let raw6 = sock_is_raw;
             if socket.bind(if raw6 { icmp::Endpoint::Raw } else { icmp::Endpoint::Ident(ident) }).is_err() { return err_reply(-22); }
+            if !s.socket_set.try_reserve_slot() { return err_reply(-12); }
             let socket_handle = s.socket_set.add(socket);
             let result = s.socket_set.get_mut::<icmp::Socket>(socket_handle).send_slice(&data, dest_ip);
             drop(stack);
@@ -6699,7 +6725,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 Some(d) => d,
                 None => {
                     if len > icmp_max_len(sock_domain) { return err_reply(-90); } // EMSGSIZE, before allocating
-                    let mut d = alloc::vec![0u8; len];
+                    let Some(mut d) = try_zeroed_vec(len) else { return err_reply(-12) };
                     if !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
                     d
                 }
@@ -6734,7 +6760,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                             let rx_buffer = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 16], alloc::vec![0; 16384]);
                             let tx_buffer = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 4], alloc::vec![0; 2048]);
                             let mut ns2 = icmp::Socket::new(rx_buffer, tx_buffer);
-                            if ns2.bind(icmp::Endpoint::Raw).is_ok() { made = Some(s2.add_raw(ns2)); }
+                            if ns2.bind(icmp::Endpoint::Raw).is_ok() { made = s2.try_add_raw(ns2); }
                         }
                         drop(st2);
                         if let Some(h2) = made {
@@ -7288,6 +7314,14 @@ fn wr_user<T: Copy>(p: usize, v: T) -> bool { sched::uaccess::write_user(p, v) }
 
 /// Fault-tolerant copy of a caller buffer (user, or a kernel buffer from an
 /// in-kernel caller) into `dst`; false if it could not all be read.
+/// A zero-filled buffer of `n` bytes, or None when memory cannot be had (callers answer ENOMEM).
+pub(crate) fn try_zeroed_vec(n: usize) -> Option<alloc::vec::Vec<u8>> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, 0);
+    Some(v)
+}
+
 /// A `Vec<u8>` of length `n` with unspecified contents, for a buffer that is
 /// overwritten in full before anything reads it (a 128 KiB memset per segment
 /// was a visible share of loopback TCP).

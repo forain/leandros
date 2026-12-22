@@ -57,7 +57,16 @@ pub enum Add {
     Full,
 }
 
-/// Pure merge planner.
+/// Room for `n` more in `v`. False: no memory (or `nomem`, the tests' failure injection, says so).
+fn room<T>(v: &mut Vec<T>, n: usize, nomem: fn() -> bool) -> bool {
+    v.capacity() - v.len() >= n || (!nomem() && v.try_reserve(n).is_ok())
+}
+
+/// Requests per `submit_batch` when there is no memory for the tables of a longer one (each then fits one page).
+const SHORT_SUBMIT: usize = 32;
+
+/// Pure merge planner. It never needs memory it cannot do without: a table that cannot grow answers `Full` (submit
+/// and start over) or keeps a write as a request of its own.
 pub struct Merger<S> {
     pub reqs: Vec<Merged<S>>,
     max_sectors: u64,
@@ -65,12 +74,14 @@ pub struct Merger<S> {
     ss: usize,
     limit_bytes: usize,
     limit_reqs: usize,
+    /// Asked whenever a table must grow; true = pretend there is no memory.
+    pub nomem: fn() -> bool,
 }
 
 impl<S> Merger<S> {
     /// `max_bytes`: the largest merged request; `ss`: sector size.
     pub fn new(ss: usize, max_bytes: usize, limit_bytes: usize, limit_reqs: usize) -> Self {
-        Self { reqs: Vec::new(), max_sectors: (max_bytes / ss).max(1) as u64, bytes: 0, ss, limit_bytes, limit_reqs }
+        Self { reqs: Vec::new(), max_sectors: (max_bytes / ss).max(1) as u64, bytes: 0, ss, limit_bytes, limit_reqs, nomem: || false }
     }
     pub fn is_empty(&self) -> bool { self.reqs.is_empty() }
     /// Queue `nsec` sectors at `lba` for origin `origin`.
@@ -88,7 +99,9 @@ impl<S> Merger<S> {
         }
         // The new write exactly fills the gap between two queued requests: join all three.
         if let (Some(i), Some(j)) = (back, front) {
-            if i != j && self.reqs[i].nsec + nsec + self.reqs[j].nsec <= self.max_sectors {
+            let more = self.reqs[j].segs.len() + 1;
+            if i != j && self.reqs[i].nsec + nsec + self.reqs[j].nsec <= self.max_sectors
+                && room(&mut self.reqs[i].segs, more, self.nomem) {
                 let mut tail = self.reqs.remove(j);
                 let i = if j < i { i - 1 } else { i };
                 let r = &mut self.reqs[i];
@@ -99,14 +112,14 @@ impl<S> Merger<S> {
                 return Add::Bridged;
             }
         }
-        if let Some(i) = back {
+        if let Some(i) = back.filter(|&i| room(&mut self.reqs[i].segs, 1, self.nomem)) {
             let r = &mut self.reqs[i];
             r.nsec += nsec;
             r.segs.push((origin, nsec, seg));
             self.bytes += nb;
             return Add::Merged;
         }
-        if let Some(i) = front {
+        if let Some(i) = front.filter(|&i| room(&mut self.reqs[i].segs, 1, self.nomem)) {
             let r = &mut self.reqs[i];
             r.lba = lba;
             r.nsec += nsec;
@@ -115,6 +128,7 @@ impl<S> Merger<S> {
             return Add::Merged;
         }
         if self.reqs.len() >= self.limit_reqs { return Add::Full; }
+        if !self.reqs.is_empty() && !room(&mut self.reqs, 1, self.nomem) { return Add::Full; }
         self.reqs.push(Merged { lba, nsec, segs: alloc::vec![(origin, nsec, seg)] });
         self.bytes += nb;
         Add::New
@@ -127,11 +141,11 @@ impl<S> Merger<S> {
 }
 
 /// Error fan-out: the origins of every merged request that failed.
-pub fn fan_out<S>(merged: &[Merged<S>], results: &[Result<(), BlkErr>], failed: &mut Vec<usize>) {
+pub fn fan_out<S>(merged: &[Merged<S>], results: &[Result<(), BlkErr>], mut fail: impl FnMut(usize)) {
     for (i, m) in merged.iter().enumerate() {
         // A missing result counts as a failure (a driver that returned too few).
         if !matches!(results.get(i), Some(Ok(()))) {
-            for s in &m.segs { failed.push(s.0); }
+            for s in &m.segs { fail(s.0); }
         }
     }
 }
@@ -156,6 +170,8 @@ pub struct Core<'a> {
     next: usize,
     /// Origins whose write failed.
     pub failed: Vec<usize>,
+    /// Failed writes `failed` had no room for: (the first one, how many).
+    unlisted: Option<(usize, usize)>,
     pub counts: Counts,
     submits: u64,
     finished: bool,
@@ -169,7 +185,7 @@ impl<'a> Core<'a> {
         let serial = !(dev.queued() && dev.has_volatile_cache());
         let mx = dev.max_transfer().max(ss);
         Self { dev, ss, serial, m: Merger::new(ss, mx, limit_bytes.min(MAX_BATCH_BYTES), MAX_BATCH_REQS), next: 0,
-               failed: Vec::new(), counts: Counts::default(), submits: 0, finished: false }
+               failed: Vec::new(), unlisted: None, counts: Counts::default(), submits: 0, finished: false }
     }
     pub fn is_serial(&self) -> bool { self.serial }
     /// How many `submit_batch` calls reached the device.
@@ -182,7 +198,7 @@ impl<'a> Core<'a> {
         if self.serial {
             match self.dev.write_sectors(lba, buf) {
                 Ok(()) => { self.counts.ios += 1; self.counts.bytes += buf.len() as u64; }
-                Err(_) => self.failed.push(origin),
+                Err(_) => self.fail(origin),
             }
             return Some(origin);
         }
@@ -199,10 +215,22 @@ impl<'a> Core<'a> {
             }
         }
     }
+    /// Asked whenever a table must grow; true = pretend there is no memory (failure injection).
+    pub fn set_nomem(&mut self, f: fn() -> bool) { self.m.nomem = f; }
+    fn fail(&mut self, origin: usize) {
+        if room(&mut self.failed, 1, self.m.nomem) { self.failed.push(origin); return; }
+        let (first, n) = self.unlisted.unwrap_or((origin, 0));
+        self.unlisted = Some((first.min(origin), n + 1));
+    }
     /// Submit what is queued and wait for all of it.
     pub fn submit(&mut self) {
         let merged = self.m.take();
         if merged.is_empty() { return; }
+        // The tables here and in the driver grow with the number of requests (up to about 64 bytes each).
+        let step = if merged.len() <= SHORT_SUBMIT || room(&mut Vec::<[u64; 8]>::new(), merged.len(), self.m.nomem) { merged.len() } else { SHORT_SUBMIT };
+        for part in merged.chunks(step) { self.submit_part(part); }
+    }
+    fn submit_part(&mut self, merged: &[Merged<&'a [u8]>]) {
         let segv: Vec<Vec<&[u8]>> = merged.iter().map(|m| m.segs.iter().map(|s| s.2).collect()).collect();
         let mut reqs: Vec<BlkReq<'_>> = merged.iter().zip(segv.iter())
             .map(|(m, v)| BlkReq { lba: m.lba, buf: if v.len() == 1 { BlkBuf::Write(v[0]) } else { BlkBuf::WriteV(v) } })
@@ -216,16 +244,16 @@ impl<'a> Core<'a> {
                 self.counts.bytes += m.nsec * self.ss as u64;
             }
         }
-        fan_out(&merged, &res, &mut self.failed);
+        fan_out(merged, &res, |origin| self.fail(origin));
     }
     /// Finish: every queued write completed (or failed) when this returns.
     /// `Err(first failed origin, number failed)`.
     pub fn finish(&mut self) -> Result<(), (usize, usize)> {
         self.finished = true;
         self.submit();
-        if self.failed.is_empty() { return Ok(()); }
-        let first = *self.failed.iter().min().unwrap();
-        Err((first, self.failed.len()))
+        let (first, n) = self.unlisted.unwrap_or((usize::MAX, 0));
+        if self.failed.is_empty() && n == 0 { return Ok(()); }
+        Err((self.failed.iter().copied().min().unwrap_or(first).min(first), self.failed.len() + n))
     }
 }
 
@@ -234,6 +262,7 @@ impl Drop for Core<'_> {
         if self.finished { return; }
         DROPPED_UNFINISHED.fetch_add(1, Ordering::Relaxed);
         self.submit();
-        if !self.failed.is_empty() { DROPPED_ERRORS.fetch_add(self.failed.len() as u64, Ordering::Relaxed); }
+        let n = self.failed.len() + self.unlisted.map_or(0, |u| u.1);
+        if n != 0 { DROPPED_ERRORS.fetch_add(n as u64, Ordering::Relaxed); }
     }
 }

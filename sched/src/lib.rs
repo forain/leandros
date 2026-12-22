@@ -2162,15 +2162,15 @@ pub fn proc_mem_of(pid: Pid) -> Option<(mm::vmm::MemCounters, u32)> {
 /// few thousand pages, so a huge address space neither stalls its own faults
 /// nor holds this CPU IRQs-masked for the whole walk. `pages == false`
 /// (`maps`) skips per-page counting altogether.
-pub fn proc_vma_census(pid: Pid, pages: bool, emit: &mut dyn FnMut(&mm::vmm::VmaStat)) -> bool {
+pub fn proc_vma_census(pid: Pid, pages: bool, emit: &mut dyn FnMut(&mm::vmm::VmaStat)) -> Option<bool> {
     const CENSUS_CHUNK_PAGES: usize = 4096;
     let mut cur = mm::vmm::CensusCursor::default();
     let mut first = true;
     loop {
         match with_process_as(pid, |a| a.vma_census_from(&mut cur, CENSUS_CHUNK_PAGES, pages, emit)) {
-            Some((true, _)) => return true,
+            Some((true, _)) => return if cur.oom { None } else { Some(true) },
             Some((false, _)) => irq_window(),
-            None => return !first,
+            None => return Some(!first),
         }
         first = false;
     }
@@ -7871,11 +7871,12 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             unsafe { unlock_address_space(as_ptr); }
             f
         }
-        mm::vmm::FaultPlan::Read(p) => {
+        mm::vmm::FaultPlan::Read(mut p) => {
             pk = prof::F_FILE;
             mm::vmm::file_retain(p.cap);
             unsafe { unlock_address_space(as_ptr); }
-            let mut bounce: alloc::vec::Vec<u8> = alloc::vec![0u8; p.len];
+            // No memory for even one page: the OOM policy below decides (it never aborts the kernel).
+            if let Some(mut bounce) = p.bounce() {
             // Major only if the read reached a device: a page-cache hit (or
             // a memory-backed file) is a minor fault, as on Linux.
             let mut attempt = 0u32;
@@ -7920,6 +7921,10 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             drop(bounce);
             mm::vmm::file_release(p.cap);
             f
+            } else {
+                mm::vmm::file_release(p.cap);
+                mm::vmm::Fault::Oom
+            }
         }
         mm::vmm::FaultPlan::Mkwrite(p) => {
             // The file system's page_mkwrite may sleep (block allocation, ENOSPC): never with the address space locked.

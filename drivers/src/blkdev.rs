@@ -805,7 +805,9 @@ impl<'a> Batch<'a> {
     pub fn with_limit(dev_idx: usize, limit_bytes: usize) -> Option<Batch<'a>> {
         let io = io_enter();
         let e = get(dev_idx)?;
-        Some(Batch { idx: dev_idx, e, core: crate::batch::Core::new(e.dev, limit_bytes), refused: 0,
+        let mut core = crate::batch::Core::new(e.dev, limit_bytes);
+        core.set_nomem(|| mm::failinj::fail(mm::failinj::BLK_BATCH));
+        Some(Batch { idx: dev_idx, e, core, refused: 0,
                      accounted: crate::batch::Counts::default(), t0: sched::monotonic_ns(), done: false, _io: io })
     }
     /// True when writes really overlap (else every `write` completes before it returns).

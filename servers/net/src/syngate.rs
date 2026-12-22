@@ -44,13 +44,18 @@ mod frame_pool {
     static POOL: Mutex<Pool> = Mutex::new(Pool { free: [Vec::new(), Vec::new(), Vec::new(), Vec::new()] });
 
     /// A buffer of exactly `len` bytes with unspecified contents (callers fill all of it).
-    pub(super) fn take(len: usize) -> Vec<u8> {
-        let Some(c) = CLASS_CAP.iter().position(|&cap| len <= cap) else { return crate::uninit_vec(len) };
-        let got = POOL.lock().free[c].pop();
-        let mut v = got.unwrap_or_else(|| Vec::with_capacity(CLASS_CAP[c]));
+    /// None when memory for a new buffer cannot be had.
+    pub(super) fn take(len: usize) -> Option<Vec<u8>> {
+        let mut v = match CLASS_CAP.iter().position(|&cap| len <= cap) {
+            Some(c) => match POOL.lock().free[c].pop() {
+                Some(v) => v,
+                None => { let mut v = Vec::new(); v.try_reserve_exact(CLASS_CAP[c]).ok()?; v }
+            },
+            None => { let mut v = Vec::new(); v.try_reserve_exact(len).ok()?; v }
+        };
         // SAFETY: u8 has no invalid bit patterns; the capacity covers `len`; callers fill all len bytes.
         unsafe { v.set_len(len); }
-        v
+        Some(v)
     }
 
     /// Return a frame buffer; buffers whose capacity matches no class (or a full class) are freed.
@@ -100,7 +105,14 @@ impl<'a> LoopTx<'a> {
     fn emit<R, F>(self, len: usize, placed: Option<smoltcp::phy::PlacedSpan>, f: F) -> R where F: FnOnce(&mut [u8]) -> R {
         // smoltcp's emit writes the whole frame (a placed segment's payload room stays
         // unwritten): no zeroing.
-        let mut buf = frame_pool::take(len);
+        let Some(mut buf) = frame_pool::take(len) else {
+            // No memory for a frame: the segment is written into a static scratch frame and dropped,
+            // which the sender sees as packet loss (it retransmits once memory is back).
+            static SCRATCH: spin::Mutex<[u8; 65535 + 14 + 64]> = spin::Mutex::new([0; 65535 + 14 + 64]);
+            let mut sc = SCRATCH.lock();
+            let n = len.min(sc.len());
+            return f(&mut sc[..n]);
+        };
         let pt = if sched::prof::on() { sched::prof::cyc() } else { 0 };
         let r = f(&mut buf);
         if pt != 0 { sched::prof::nadd(14, sched::prof::cyc().wrapping_sub(pt)); }

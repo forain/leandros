@@ -242,7 +242,7 @@ fn do_write(buf: usize, count: usize, open_id: u32) -> Message {
         }
     };
     if count > 65535 { return err(22); }
-    let mut data = alloc::vec![0u8; count];
+    let Some(mut data) = crate::try_zeroed_vec(count) else { return err(12) };
     if count > 0 && (buf == 0 || !sched::with_current_address_space(|a| a.read_user_buf(buf, &mut data)).unwrap_or(false)) {
         return err(14);
     }

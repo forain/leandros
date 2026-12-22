@@ -85,8 +85,9 @@ fn attr(kind: u32, id: u32, name: &str, mode: u32) -> Spec {
     let show: ShowTok = Arc::new({
         let n = n.clone();
         move |out: &mut Vec<u8>, _cx: &fscore::Cx, tok: u64| {
-            if tok != live_gen(kind, id) { return; }
+            if tok != live_gen(kind, id) { return Ok(()); }
             if let Ok(t) = text(kind, id, &n) { out.extend_from_slice(&t); }
+            Ok(())
         }
     });
     let mut spec = if mode & 0o200 != 0 {
