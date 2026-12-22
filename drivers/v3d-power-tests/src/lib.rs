@@ -253,7 +253,8 @@ mod tests {
         regs.ree_stuck = true;
         let (e, _) = power_on(regs, &mut env).err().expect("must fail");
         assert_eq!(e, PowerError::Timeout { step: Step::SmsReset, last: SMS_STATE_RESETTING });
-        assert!(!log.borrow().iter().any(|e| matches!(e, Ev::HubR(_) | Ev::CoreR(_))));
+        // The GMP is drained before the reset (`gmp_quiesce`); nothing else is touched.
+        assert!(!log.borrow().iter().any(|e| matches!(e, Ev::HubR(r) if *r != GMP_STATUS) || matches!(e, Ev::CoreR(_))));
     }
 
     #[test]

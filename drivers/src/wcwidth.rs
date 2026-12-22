@@ -102,22 +102,27 @@ pub fn compose(base: u32, mark: u32) -> Option<u32> {
     None
 }
 
-/// Tab stops for up to 256 columns, one bit per column.
+/// Columns that can have a tab stop: every console width (the widest font cell is 8 pixels).
+const TAB_COLS: usize = 1024;
+
+/// Tab stops, one bit per column. `repr(transparent)`: the text mirror hands a VT's stops to the framebuffer
+/// console through `fb_vt_repaint_end`.
 #[derive(Clone, Copy)]
-pub struct TabStops(pub [u64; 4]);
+#[repr(transparent)]
+pub struct TabStops(pub [u64; TAB_COLS / 64]);
 
 impl TabStops {
     /// A stop every 8 columns (columns 8, 16, ...; column 0 is never a stop).
     pub const fn default_stops() -> Self {
-        let mut w = [0u64; 4];
+        let mut w = [0u64; TAB_COLS / 64];
         let mut c = 8;
-        while c < 256 { w[c / 64] |= 1 << (c % 64); c += 8; }
+        while c < TAB_COLS { w[c / 64] |= 1 << (c % 64); c += 8; }
         TabStops(w)
     }
-    pub fn set(&mut self, col: usize) { if col < 256 { self.0[col / 64] |= 1 << (col % 64); } }
-    pub fn clear(&mut self, col: usize) { if col < 256 { self.0[col / 64] &= !(1 << (col % 64)); } }
-    pub fn clear_all(&mut self) { self.0 = [0; 4]; }
-    fn is_set(&self, col: usize) -> bool { col < 256 && self.0[col / 64] >> (col % 64) & 1 != 0 }
+    pub fn set(&mut self, col: usize) { if col < TAB_COLS { self.0[col / 64] |= 1 << (col % 64); } }
+    pub fn clear(&mut self, col: usize) { if col < TAB_COLS { self.0[col / 64] &= !(1 << (col % 64)); } }
+    pub fn clear_all(&mut self) { self.0 = [0; TAB_COLS / 64]; }
+    fn is_set(&self, col: usize) -> bool { col < TAB_COLS && self.0[col / 64] >> (col % 64) & 1 != 0 }
     /// The column `n` stops to the right of `col`, clamped to `cols - 1`.
     pub fn next(&self, col: usize, n: usize, cols: usize) -> usize {
         let mut c = col;

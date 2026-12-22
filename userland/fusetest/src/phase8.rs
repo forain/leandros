@@ -27,11 +27,11 @@ unsafe fn daemon8(fd: i32) -> ! {
     static mut OUT: [u8; 256] = [0; 256];
     let at = |b: &mut [u8], n: u64| { p64(b, 0, n); p32(b, 60, if n == 1 { 0o040755 } else { 0o100644 }); p32(b, 64, 1); p32(b, 80, 4096); };
     loop {
-        let n = read(fd, REQ.as_mut_ptr(), REQ.len());
+        let n = read(fd, (&raw mut REQ).cast::<u8>(), 70000);
         if n < 40 { exit(0); }
         let rq = &REQ[..n as usize];
         let (op, uniq, node) = (u32at(rq, 4), u64at(rq, 8), u64at(rq, 16));
-        let out = &mut OUT;
+        let out = &mut *(&raw mut OUT);
         for x in out.iter_mut() { *x = 0; }
         let (mut err, mut blen) = (0i32, 0usize);
         match op {

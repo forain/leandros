@@ -305,7 +305,7 @@ fn run_base(out: &mut Vec<u8>, base: &[u8], tag: &str) {
         let mut small = [0u8; 16];
         let mut nm2 = alloc::string::String::new();
         nm2.push_str(what);
-        let mut ck = |out: &mut Vec<u8>, n: &str, ok: bool| {
+        let ck = |out: &mut Vec<u8>, n: &str, ok: bool| {
             let mut full = alloc::string::String::new();
             full.push_str(tag); full.push_str(":xattr-"); full.push_str(&nm2);
             full.push('-'); full.push_str(n);

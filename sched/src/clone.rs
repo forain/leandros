@@ -424,8 +424,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         }
 
         // ── Step 6: gather parent credentials ────────────────────────────────
-        let mut rlimits = crate::task::RLIMIT_DEFAULTS;
-        let mut affinity = 0u64;
+        let (rlimits, affinity);
         // One run-queue hold for all the inherited ids (this used to be nine).
         let (pmm, caps, puser, oom_adj, persona, pnet, pipc, pmnt, putsns) = {
             let rq = super::RUN_QUEUE.lock();
@@ -821,8 +820,7 @@ pub fn clone_thread(
         }
 
         // ── Collect parent credentials and page table ─────────────────────────
-        let mut rlimits = crate::task::RLIMIT_DEFAULTS;
-        let mut affinity = 0u64;
+        let (rlimits, affinity);
         let pmm = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| t.mm_userns.id()).unwrap_or(0);
         let (caps, puser) = super::RUN_QUEUE.lock().find_pid(parent_pid)
             .map(|t| (t.caps, t.userns.id())).unwrap_or((crate::caps::ROOT_CAPS, 0));

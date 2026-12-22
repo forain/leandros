@@ -14,7 +14,6 @@ use kmod_fs::abi::*;
 
 // ── page cache table ─────────────────────────────────────────────────────────────────────────
 
-fn to_k(w: &WbPage) -> KWbPage { KWbPage { key: w.key, pgoff: w.pgoff, phys: w.phys, seq: w.seq as u32, mapped: w.mapped as u32 } }
 fn from_k(k: &KWbPage) -> WbPage { WbPage { key: k.key, pgoff: k.pgoff, phys: k.phys, seq: k.seq as u16, mapped: k.mapped != 0 } }
 
 extern "C" fn ks_read_cache_enabled() -> u32 { KSTORE.read_cache_enabled() as u32 }
@@ -135,7 +134,7 @@ pub extern "C" fn kapi_cred_of(pid: u32, out: *mut xattr::Cred, size: usize) -> 
 /// A mount's `Serve` held for one module-initiated callback. The task is marked "in a module callback" while it lives, so when
 /// this turns out to be the last reference (the mount went away meanwhile) `ModFs::drop` defers the module's `kill_sb` out of
 /// the module's own call stack (U7); the kernel reaps it promptly.
-struct ServeRef(Option<Arc<fscore::serve::Serve>>, kmod_fs::adapter::CallbackGuard);
+struct ServeRef(Option<Arc<fscore::serve::Serve>>, #[allow(dead_code)] kmod_fs::adapter::CallbackGuard); // held for its drop
 impl core::ops::Deref for ServeRef {
     type Target = fscore::serve::Serve;
     fn deref(&self) -> &fscore::serve::Serve { self.0.as_deref().unwrap() }

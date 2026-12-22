@@ -81,6 +81,8 @@ fn with<R>(id: usize, f: impl FnOnce(&mut D6) -> R) -> R {
 pub(crate) fn attach(id: u8, set: &mut smoltcp::iface::SocketSet<'static>) {
     let rx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 4], alloc::vec![0u8; 4096]);
     let tx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 2], alloc::vec![0u8; 1024]);
+    // No slot to be had: the NIC runs without the DHCPv6 client rather than abort.
+    if !set.try_reserve_slot() { return; }
     let mut s = udp::Socket::new(rx, tx);
     let _ = s.bind(546);
     SOCK.lock()[id as usize] = Some(set.add(s));

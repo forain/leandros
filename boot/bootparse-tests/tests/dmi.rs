@@ -75,20 +75,32 @@ fn short_structures_hide_fields() {
     assert_eq!(d.field(BIOS_VENDOR), None);
 }
 
+/// Make the bytes of `b` sum to 0, with the checksum at `at`.
+fn seal(b: &mut [u8], at: usize) {
+    b[at] = 0;
+    b[at] = b.iter().fold(0u8, |a, x| a.wrapping_add(*x)).wrapping_neg();
+}
+
 #[test]
 fn entry_points() {
     let mut e3 = vec![0u8; 24];
     e3[..5].copy_from_slice(b"_SM3_");
-    e3[7] = 3; e3[8] = 4;
+    e3[6] = 24; e3[7] = 3; e3[8] = 4;
     e3[12..16].copy_from_slice(&0x200u32.to_le_bytes());
     e3[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+    assert_eq!(entry(&e3), None, "no checksum");
+    seal(&mut e3, 5);
     assert_eq!(entry(&e3), Some((0x0304, 0x7000_0000, 0x200)));
     let mut e2 = vec![0u8; 31];
     e2[..4].copy_from_slice(b"_SM_");
-    e2[6] = 2; e2[7] = 8;
+    e2[5] = 31; e2[6] = 2; e2[7] = 8;
     e2[16..21].copy_from_slice(b"_DMI_");
     e2[22..24].copy_from_slice(&0x100u16.to_le_bytes());
     e2[24..28].copy_from_slice(&0x1000u32.to_le_bytes());
+    seal(&mut e2, 4);
+    assert_eq!(entry(&e2), None, "no checksum over the _DMI_ part");
+    seal(&mut e2[16..], 5);
+    seal(&mut e2, 4);
     assert_eq!(entry(&e2), Some((0x0208, 0x1000, 0x100)));
     assert_eq!(entry(&[0u8; 32]), None);
 }

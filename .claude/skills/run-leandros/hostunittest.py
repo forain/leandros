@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""hostunittest - `cargo test` of every stand-alone host test crate (drivers/*-tests, servers/*-tests, ...).
+
+These crates include kernel sources verbatim and are in no workspace, so no build compiles them: four of them had
+stopped compiling unnoticed. Host only, no boot.
+Usage: hostunittest.py [arch] [crate directory ...]   (arch ignored; default: all; REPO=<checkout> for another tree,
+       HOSTUNIT_TARGET_DIR for the build output, default target/host-unit)
+"""
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
+# Not listed here: mm/buddy-tests (does not compile, card host-unit-tests-dont-compile; mm/src/buddy.rs is being changed).
+SKIP = {"mm/buddy-tests"}
+
+
+def crates():
+    out = subprocess.run(["git", "ls-files", "*-tests/Cargo.toml", "kernel/memtest/Cargo.toml"], cwd=REPO,
+                         capture_output=True, text=True, errors="replace", check=True).stdout.split()
+    return sorted(os.path.dirname(p) for p in out)
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a not in ("x86_64", "aarch64")]
+    host = re.search(r"^host: (\S+)", subprocess.run(["rustc", "-vV"], cwd=REPO, capture_output=True, text=True, errors="replace").stdout, re.M)[1]
+    target = os.environ.get("HOSTUNIT_TARGET_DIR", os.path.join(REPO, "target/host-unit"))
+    todo = args or [c for c in crates() if c not in SKIP]
+    if not todo:
+        print("FAIL hostunit: no test crate found (not a git checkout?)")
+        return 1
+    bad = 0
+    for c in todo:
+        r = subprocess.run(["cargo", "test", "--manifest-path", os.path.join(REPO, c, "Cargo.toml"), "--target", host,
+                            "--target-dir", target], cwd=REPO, capture_output=True, text=True, errors="replace")
+        n = sum(int(x) for x in re.findall(r"^test result: \w+\. (\d+) passed", r.stdout, re.M))
+        ok = r.returncode == 0 and n > 0
+        print(f"{'PASS' if ok else 'FAIL'} hostunit_{c.replace('/', '_')} ({n} passed)", flush=True)
+        if not ok:
+            bad += 1
+            print(r.stdout[-2500:] + r.stderr[-1500:])
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

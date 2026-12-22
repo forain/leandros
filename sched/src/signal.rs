@@ -1717,7 +1717,7 @@ mod aarch64 {
 
         // Build the signal frame in a kernel buffer (zeroed — the null
         // _aarch64_ctx terminator at RESERVED_OFFSET falls in naturally).
-        let mut buf = alloc::vec![0u8; SIGFRAME_SIZE];
+        let mut buf = [0u8; SIGFRAME_SIZE]; // on the stack: a signal must not need heap memory
 
         // siginfo: si_signo/si_code/si_pid/si_uid/si_status.
         super::write_siginfo(&mut buf, SI_OFFSET, sig, info);
@@ -1792,7 +1792,7 @@ mod aarch64 {
         // On rt_sigreturn the user SP points at the sigframe set at delivery.
         let sigframe_virt = user_frame.sp_el0 as usize;
 
-        let mut buf = alloc::vec![0u8; SIGFRAME_SIZE];
+        let mut buf = [0u8; SIGFRAME_SIZE]; // on the stack: a signal must not need heap memory
 
         // Read the frame via TGID leader's address space (handles HHDM and
         // non-contiguous lazy pages), under the per-address-space lock.
@@ -2012,7 +2012,7 @@ mod x86_64 {
         let new_sp = aligned - 8;
         if new_sp >= 0x0000_8000_0000_0000 { return false; }
 
-        let mut buf = alloc::vec![0u8; SIGFRAME_SIZE];
+        let mut buf = [0u8; SIGFRAME_SIZE]; // on the stack: a signal must not need heap memory
 
         // pretcode — popped by the handler's implicit `ret`.
         buf[PRETCODE_OFFSET..PRETCODE_OFFSET + 8]
@@ -2026,7 +2026,7 @@ mod x86_64 {
             .copy_from_slice(&old_mask.to_le_bytes());
 
         // uc_mcontext.gregs: save current user register state.
-        let wreg = |buf: &mut alloc::vec::Vec<u8>, i: usize, v: u64| {
+        let wreg = |buf: &mut [u8], i: usize, v: u64| {
             let o = greg_off(i);
             buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
         };
@@ -2104,14 +2104,14 @@ mod x86_64 {
 
         let sigframe_virt = (user_frame.rsp as usize).wrapping_sub(8);
 
-        let mut buf = alloc::vec![0u8; SIGFRAME_SIZE];
+        let mut buf = [0u8; SIGFRAME_SIZE]; // on the stack: a signal must not need heap memory
 
         let ok = super::super::with_address_space(pid, |as_| {
             as_.read_user_buf(sigframe_virt, &mut buf)
         }).unwrap_or(false);
         if !ok { super::super::exit_group_signal(super::SIGSEGV); }
 
-        let rreg = |buf: &alloc::vec::Vec<u8>, i: usize| -> u64 {
+        let rreg = |buf: &[u8], i: usize| -> u64 {
             let o = greg_off(i);
             u64::from_le_bytes(buf[o..o + 8].try_into().unwrap())
         };

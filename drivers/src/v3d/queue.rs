@@ -46,11 +46,6 @@ pub const POLL_MAX_ITERS: u32 = 200_000;
 
 /// `SLCACTL`: TVCCS | TDCCS | UCC | ICC, every slice.
 pub const SLCACTL_INVALIDATE_ALL: u32 = 0x0F0F_0F0F;
-/// Linux v3d_regs.h `V3D_GMP_STATUS_*`: outstanding reads/writes and config busy.
-pub const GMP_STATUS_RD_COUNT_MASK: u32 = 0x007f_0000;
-pub const GMP_STATUS_WR_COUNT_MASK: u32 = 0x7f00_0000;
-pub const GMP_STATUS_CFG_BUSY: u32 = 1 << 3;
-pub const GMP_STATUS_BUSY: u32 = GMP_STATUS_RD_COUNT_MASK | GMP_STATUS_WR_COUNT_MASK | GMP_STATUS_CFG_BUSY;
 
 /// Outcome of the job-start page-table switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

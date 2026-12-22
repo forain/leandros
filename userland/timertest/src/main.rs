@@ -1451,7 +1451,7 @@ unsafe fn pin(cpu: usize) -> bool {
 /// cannot reproduce the dead tick (its timer model re-arms differently).
 #[cfg(target_arch = "x86_64")]
 fn under_kvm() -> bool {
-    let r = unsafe { core::arch::x86_64::__cpuid(0x4000_0000) };
+    let r = core::arch::x86_64::__cpuid(0x4000_0000);
     let mut sig = [0u8; 12];
     sig[0..4].copy_from_slice(&r.ebx.to_le_bytes());
     sig[4..8].copy_from_slice(&r.ecx.to_le_bytes());
@@ -1539,7 +1539,6 @@ unsafe fn test_dead_local_tick() -> bool {
     let consumed = stat(b"stall_consumed").unwrap_or(0);
     // Absolute: the stall hits during early boot tests, before this one starts.
     let rec = stat(b"dead_recovered").unwrap_or(0);
-    let rec_per = statn(b"recovered_by_state", 0).unwrap_or(99);
     print_kv(b"dead_local_tick: irqs in 1s = \0", rate);
     print_kv(b"dead_local_tick: stall_consumed = \0", consumed);
     print_kv(b"dead_local_tick: dead_recovered = \0", rec);

@@ -192,15 +192,15 @@ pub extern "C" fn kernel_uart_tx_drops(out: *mut u64) {
 #[no_mangle]
 pub extern "C" fn kernel_uart_rx_stats(out: *mut u64) {
     if out.is_null() { return; }
-    #[allow(unused_mut)]
-    let mut v = [0u64; 5];
+    #[cfg(not(target_arch = "aarch64"))]
+    let v = [0u64; 5];
     #[cfg(target_arch = "aarch64")]
-    {
+    let v = {
         use core::sync::atomic::Ordering::Relaxed;
         let (g, l) = arch_aarch64::uart::irqoff_stats_us();
-        v = [g, l, arch_aarch64::uart::UART_RX_RESCUED.load(Relaxed),
-             arch_aarch64::uart::UART_RX_OVERRUNS.load(Relaxed), arch_aarch64::uart::gapcyc_us()];
-    }
+        [g, l, arch_aarch64::uart::UART_RX_RESCUED.load(Relaxed),
+         arch_aarch64::uart::UART_RX_OVERRUNS.load(Relaxed), arch_aarch64::uart::gapcyc_us()]
+    };
     unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), out, 5); }
 }
 

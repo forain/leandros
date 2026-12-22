@@ -42,7 +42,7 @@ pub type Store = Arc<dyn Fn(&[u8], &Cx) -> R<usize> + Send + Sync>;
 /// every read (an fd passed to another process keeps working, as Linux). `Search`, `Readlink` and `Follow` ignore the token.
 pub type Gate = Arc<dyn Fn(Access, &Cx) -> R<u64> + Send + Sync>;
 /// [`ShowCx`] with the open-time gate token of the handle.
-pub type ShowTok = Arc<dyn Fn(&mut Vec<u8>, &Cx, u64) + Send + Sync>;
+pub type ShowTok = Arc<dyn Fn(&mut Vec<u8>, &Cx, u64) -> Result<(), Errno> + Send + Sync>;
 /// [`Store`] with the open-time gate token of the handle.
 pub type StoreTok = Arc<dyn Fn(&[u8], &Cx, u64) -> R<usize> + Send + Sync>;
 /// Computes a symlink target.
@@ -718,7 +718,7 @@ impl Synth {
         match kind {
             Kind::Attr { show: Some(f), .. } => { let mut v = Vec::new(); f(&mut v); Ok((v, ver)) }
             Kind::AttrCx { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx); Ok((v, ver)) }
-            Kind::AttrTok { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx, tok); Ok((v, ver)) }
+            Kind::AttrTok { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx, tok)?; Ok((v, ver)) }
             Kind::Attr { show: None, .. } => Err(EIO),
             Kind::Bin(b) => Ok((b.to_vec(), ver)),
             Kind::Dir(_) => Err(EISDIR),

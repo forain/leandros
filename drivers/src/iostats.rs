@@ -9,8 +9,8 @@
 //! Linux `update_io_ticks`/`part_stat_*` do. Completed counts are incremented
 //! on success only; time and in-flight cover failed requests as well.
 //!
-//! The layer never merges requests and has no discard path, so the merge and
-//! discard fields stay 0 (correct, not unimplemented).
+//! The block layer merges adjacent writes ([`IoStats::account_merges`]) but has no
+//! discard path, so the discard fields stay 0 (correct, not unimplemented).
 
 use core::sync::atomic::{AtomicU64, Ordering};
 

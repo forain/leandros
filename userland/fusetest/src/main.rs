@@ -79,12 +79,12 @@ unsafe fn daemon(fd: i32) -> ! {
     h.used = true; h.name[..5].copy_from_slice(b"hello"); h.nlen = 5;
     let msg = b"Hello, FUSE!\n"; h.data[..msg.len()].copy_from_slice(msg); h.len = msg.len();
     loop {
-        let n = read(fd, REQ.as_mut_ptr(), REQ.len());
+        let n = read(fd, (&raw mut REQ).cast::<u8>(), 8192);
         if n < 40 { exit(0); }
         let rq = &REQ[..n as usize];
         let op = u32at(rq, 4); let uniq = u64at(rq, 8); let node = u64at(rq, 16);
         let body = &rq[40..];
-        let out = &mut OUT;
+        let out = &mut *(&raw mut OUT);
         let mut err: i32 = 0; let mut blen = 0usize;
         match op {
             26 => { // INIT: major, minor, max_readahead, flags, ..., max_write at +20
@@ -400,13 +400,13 @@ unsafe fn daemon2(fd: i32) -> ! {
     static mut REQ: [u8; 70000] = [0; 70000];
     static mut OUT: [u8; 70000] = [0; 70000];
     loop {
-        let n = read(fd, REQ.as_mut_ptr(), REQ.len());
+        let n = read(fd, (&raw mut REQ).cast::<u8>(), 70000);
         if n < 40 { exit(0); }
         let rq = &REQ[..n as usize];
         let op = u32at(rq, 4); let uniq = u64at(rq, 8); let node = u64at(rq, 16);
         let (uid, gid, pid) = (u32at(rq, 24), u32at(rq, 28), u32at(rq, 32));
         let body = &rq[40..];
-        let out = &mut OUT;
+        let out = &mut *(&raw mut OUT);
         let mut err: i32 = 0; let mut blen = 0usize;
         match op {
             26 => { // INIT: accept READDIRPLUS only
@@ -488,7 +488,7 @@ unsafe fn daemon2(fd: i32) -> ! {
                 match VICN.iter().position(|v| *v == nm) { Some(i) if node == 1 && GONE & (1 << i) == 0 => GONE |= 1 << i, _ => err = -2 }
                 p32(out, 0, 16); p32(out, 4, err as u32); p64(out, 8, uniq);
                 write(fd, out.as_ptr(), 16);
-                if PEND_LEN > 0 { p64(&mut PEND, 8, PEND_UNIQ); write(fd, PEND.as_ptr(), PEND_LEN); PEND_LEN = 0; }
+                if PEND_LEN > 0 { p64(&mut *(&raw mut PEND), 8, PEND_UNIQ); write(fd, (&raw const PEND).cast::<u8>(), PEND_LEN); PEND_LEN = 0; }
                 continue;
             }
             5 => { // READLINK of elink: a NUL inside the target
@@ -534,7 +534,7 @@ unsafe fn daemon2(fd: i32) -> ! {
             _ => err = -38,
         }
         p32(out, 0, (16 + blen) as u32); p32(out, 4, err as u32); p64(out, 8, uniq);
-        if op == 44 && node == 1 && HOLD && 16 + blen <= PEND.len() {
+        if op == 44 && node == 1 && HOLD && 16 + blen <= 8192 {
             HOLD = false; PEND[..16 + blen].copy_from_slice(&out[..16 + blen]); PEND_LEN = 16 + blen; PEND_UNIQ = uniq;
             continue;
         }
@@ -806,12 +806,12 @@ unsafe fn daemon3(fd: i32) -> ! {
     static mut OUT: [u8; 70000] = [0; 70000];
     t3init();
     loop {
-        let n = read(fd, REQ.as_mut_ptr(), REQ.len());
+        let n = read(fd, (&raw mut REQ).cast::<u8>(), 70000);
         if n < 40 { exit(0); }
         let rq = &REQ[..n as usize];
         let op = u32at(rq, 4); let uniq = u64at(rq, 8); let node = u64at(rq, 16);
         let body = &rq[40..];
-        let out = &mut OUT;
+        let out = &mut *(&raw mut OUT);
         let mut err: i32 = 0; let mut blen = 0usize;
         match op {
             26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 40); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 20, 65536); blen = 64; }

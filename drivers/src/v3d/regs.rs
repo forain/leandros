@@ -69,6 +69,11 @@ pub const HUB_INT_GMPV: u32 = bit(6);
 
 /// GMP moved to the hub on 7.1.
 pub const GMP_STATUS: u32 = 0x0600;
+/// Linux v3d_regs.h `V3D_GMP_STATUS_*`: outstanding reads/writes and config busy.
+pub const GMP_STATUS_RD_COUNT_MASK: u32 = 0x007f_0000;
+pub const GMP_STATUS_WR_COUNT_MASK: u32 = 0x7f00_0000;
+pub const GMP_STATUS_CFG_BUSY: u32 = 1 << 3;
+pub const GMP_STATUS_BUSY: u32 = GMP_STATUS_RD_COUNT_MASK | GMP_STATUS_WR_COUNT_MASK | GMP_STATUS_CFG_BUSY;
 pub const GMP_CFG: u32 = 0x0604;
 pub const GMP_CFG_STOP_REQ: u32 = bit(1);
 

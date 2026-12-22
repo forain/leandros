@@ -61,7 +61,7 @@ fn raw_sockets_are_added_through_add_raw() {
         let text = std::fs::read_to_string(dir.join(name)).unwrap();
         for (n, line) in text.lines().enumerate() {
             let code = line.split("//").next().unwrap();
-            let raw_bind = code.contains("Endpoint::Raw).is_ok() { made = Some(");
+            let raw_bind = code.contains("Endpoint::Raw).is_ok() { made = ");
             let icmpany_add = name == "icmpany.rs" && code.contains("socket_set.add(");
             if (raw_bind && !code.contains("add_raw(")) || icmpany_add {
                 bad.push(format!("{}:{}: {}", name, n + 1, line.trim()));
