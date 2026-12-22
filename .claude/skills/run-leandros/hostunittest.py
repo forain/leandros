@@ -13,8 +13,6 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
-# Not listed here: mm/buddy-tests (does not compile, card host-unit-tests-dont-compile; mm/src/buddy.rs is being changed).
-SKIP = {"mm/buddy-tests"}
 
 
 def crates():
@@ -27,7 +25,7 @@ def main():
     args = [a for a in sys.argv[1:] if a not in ("x86_64", "aarch64")]
     host = re.search(r"^host: (\S+)", subprocess.run(["rustc", "-vV"], cwd=REPO, capture_output=True, text=True, errors="replace").stdout, re.M)[1]
     target = os.environ.get("HOSTUNIT_TARGET_DIR", os.path.join(REPO, "target/host-unit"))
-    todo = args or [c for c in crates() if c not in SKIP]
+    todo = args or crates()
     if not todo:
         print("FAIL hostunit: no test crate found (not a git checkout?)")
         return 1
