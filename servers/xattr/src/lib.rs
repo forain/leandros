@@ -111,6 +111,7 @@ pub const MAP_EXT: usize = 5;
 /// `sched::ns::IdView`): `ext[kind]` holds `(upper_first, lower_kuid, count)`
 /// extents, kind 0 = uid, 1 = gid. `ns == 0` is the identity (host) view.
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct IdView {
     pub ns: u16,
     pub n: [u8; 2],
@@ -150,7 +151,9 @@ impl IdView {
 /// `egid` OR any supplementary group — there is exactly one place that
 /// answers "is the caller in group g", [`Cred::in_group`], so an evaluator
 /// can never consult the egid alone by accident.
+/// `repr(C)`: the kernel fills it for separately compiled modules (`kapi_cred_of`).
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct Cred {
     pub euid: u32,
     pub egid: u32,

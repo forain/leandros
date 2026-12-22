@@ -1018,7 +1018,7 @@ unsafe fn reads_some(path: *const u8) -> bool {
 unsafe fn dir_lists(path: *const u8, want: &[u8]) -> bool {
     let fd = open(path, O_DIRECTORY_X, 0);
     if fd < 0 { return false; }
-    let buf = BUF_B.as_mut_ptr();
+    let buf = (&raw mut BUF_B).cast::<u8>();
     let mut found = false;
     loop {
         let r = syscall3(SYS_GETDENTS64, fd as usize, buf as usize, 4096);
@@ -2596,16 +2596,6 @@ unsafe fn mono_ns() -> i64 {
     t.tv_sec * 1_000_000_000 + t.tv_nsec
 }
 
-/// Child of a FIFO test: run `f`, exit 0 when it returns true.
-unsafe fn in_child(f: unsafe fn(*const u8, *const u8) -> bool, a: *const u8, b: *const u8) -> bool {
-    let pid = fork();
-    if pid < 0 { return false; }
-    if pid == 0 { exit(if f(a, b) { 0 } else { 1 }); }
-    let mut st: i32 = -1;
-    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
-    st == 0
-}
-
 unsafe fn fifo_child_writer(p: *const u8, msg: *const u8) -> bool {
     usleep(200_000);
     let w = open(p, O_WRONLY, 0); // blocking: the parent is already waiting as the reader
@@ -2810,10 +2800,10 @@ extern "C" fn fifo_sig_handler(_s: i32) {}
 /// SIGUSR1 handler with or without SA_RESTART.
 unsafe fn fifo_sigusr1(restart: bool) {
     let mut act = [0u64; 4];
-    act[0] = fifo_sig_handler as usize as u64;
+    act[0] = fifo_sig_handler as *const () as u64;
     act[1] = if restart { 0x1000_0000 } else { 0 };
     #[cfg(target_arch = "x86_64")]
-    { act[1] |= 0x0400_0000; act[2] = vt_fifo_sigrestore as usize as u64; }
+    { act[1] |= 0x0400_0000; act[2] = vt_fifo_sigrestore as *const () as u64; }
     syscall4(SYS_RT_SIGACTION_, 10, act.as_ptr() as usize, 0, 8);
 }
 
@@ -3408,7 +3398,7 @@ unsafe fn fill_pat(fd: i32, base: usize, total: usize, chunk: usize) -> bool {
     while done < total {
         let n = chunk.min(total - done).min(65536);
         for i in 0..n { BUF_A[i] = pat(base + done + i); }
-        if write(fd, BUF_A.as_ptr(), n) != n as isize { return false; }
+        if write(fd, (&raw const BUF_A).cast::<u8>(), n) != n as isize { return false; }
         done += n;
     }
     true
@@ -3418,13 +3408,13 @@ unsafe fn check_pat(fd: i32, base: usize, total: usize) -> bool {
     let mut done = 0;
     while done < total {
         let want = (total - done).min(65536);
-        let r = read(fd, BUF_B.as_mut_ptr(), want);
+        let r = read(fd, (&raw mut BUF_B).cast::<u8>(), want);
         if r <= 0 { return false; }
         for i in 0..r as usize { if BUF_B[i] != pat(base + done + i) { return false; } }
         done += r as usize;
     }
     // ...and EOF right after.
-    read(fd, BUF_B.as_mut_ptr(), 1) == 0
+    read(fd, (&raw mut BUF_B).cast::<u8>(), 1) == 0
 }
 
 /// 3 MiB — about a hundred times the old 32 KiB cap — written in one 1 MiB
@@ -3472,7 +3462,7 @@ unsafe fn test_tmpfs_sparse_hole() -> bool {
     ok = ok && raw_fsize(fd) == Some(((off + 1) as u64, 8)); // one page
     // The hole reads back as zeros, in one read across many pages.
     ok = ok && lseek(fd, (off - 40000) as i64, 0) >= 0;
-    ok = ok && read(fd, BUF_B.as_mut_ptr(), 40001) == 40001;
+    ok = ok && read(fd, (&raw mut BUF_B).cast::<u8>(), 40001) == 40001;
     for i in 0..40000 { if ok && BUF_B[i] != 0 { ok = false; } }
     ok = ok && BUF_B[40000] == b'X';
     ok = ok && lseek(fd, 0, SEEK_DATA) == (8 << 20);
@@ -3501,7 +3491,7 @@ unsafe fn test_tmpfs_truncate() -> bool {
     ok = ok && raw_fsize(fd) == Some((5000, 16)); // pages 0 and 1
     ok = ok && raw_ftruncate(fd, 70_000) == 0;
     ok = ok && raw_fsize(fd).map(|s| s.0) == Some(70_000);
-    ok = ok && lseek(fd, 0, 0) == 0 && read(fd, BUF_B.as_mut_ptr(), 65536) == 65536;
+    ok = ok && lseek(fd, 0, 0) == 0 && read(fd, (&raw mut BUF_B).cast::<u8>(), 65536) == 65536;
     for i in 0..65536 {
         let want = if i < 5000 { pat(i) } else { 0 };
         if ok && BUF_B[i] != want { ok = false; }
@@ -3583,10 +3573,10 @@ unsafe fn copy_file(src: *const u8, dst: *const u8) -> Option<usize> {
     if d < 0 { close(s); return None; }
     let mut total = 0usize;
     let ok = loop {
-        let r = read(s, BUF_A.as_mut_ptr(), 65536);
+        let r = read(s, (&raw mut BUF_A).cast::<u8>(), 65536);
         if r < 0 { break false; }
         if r == 0 { break true; }
-        if write(d, BUF_A.as_ptr(), r as usize) != r { break false; }
+        if write(d, (&raw const BUF_A).cast::<u8>(), r as usize) != r { break false; }
         total += r as usize;
     };
     close(s);
@@ -3661,7 +3651,7 @@ unsafe fn test_getdents_efault() -> bool {
             off += (*(gbuf.add(off + 16) as *const u16)) as usize;
         }
         // Retry with a good buffer until the directory is exhausted.
-        let good = BUF_B.as_mut_ptr();
+        let good = (&raw mut BUF_B).cast::<u8>();
         loop {
             let r2 = syscall3(SYS_GETDENTS64, fd as usize, good as usize, 4096);
             if r2 <= 0 { break; }
@@ -3699,7 +3689,7 @@ unsafe fn test_tmpfs_mmap_sparse() -> bool {
     if ok {
         for i in (0..len).step_by(997) { if *m.add(i) != 0 { ok = false; } }
         *m.add(200_000) = 0x5a;
-        ok = ok && lseek(fd, 200_000, 0) == 200_000 && read(fd, BUF_B.as_mut_ptr(), 1) == 1 && BUF_B[0] == 0x5a;
+        ok = ok && lseek(fd, 200_000, 0) == 200_000 && read(fd, (&raw mut BUF_B).cast::<u8>(), 1) == 1 && BUF_B[0] == 0x5a;
         ok = ok && raw_pwrite(fd, b"Q".as_ptr(), 1, 70_000) == 1 && *m.add(70_000) == b'Q';
         munmap(m, len);
     }
@@ -3722,7 +3712,7 @@ unsafe fn test_tmpfs_enospc() -> bool {
     let mut written = 0usize;
     let mut errno = 0;
     loop {
-        let r = write(fd, BUF_A.as_ptr(), 65536);
+        let r = write(fd, (&raw const BUF_A).cast::<u8>(), 65536);
         if r < 0 { errno = get_errno(); break; }
         written += r as usize;
         if r < 65536 { continue; } // short at the limit; the next one fails
@@ -3731,7 +3721,7 @@ unsafe fn test_tmpfs_enospc() -> bool {
     let full = tmp_bfree().unwrap_or(u64::MAX);
     let mut ok = errno == ENOSPC && written as u64 / 4096 + 64 >= before && full < 64;
     let p = open(b"/proc/meminfo\0".as_ptr(), O_RDONLY, 0);
-    ok = ok && p >= 0 && read(p, BUF_B.as_mut_ptr(), 512) > 0;
+    ok = ok && p >= 0 && read(p, (&raw mut BUF_B).cast::<u8>(), 512) > 0;
     if p >= 0 { close(p); }
     close(fd);
     ok = ok && unlink(path) == 0;
@@ -3943,16 +3933,16 @@ unsafe fn test_fallocate_tmpfs() -> bool {
     ok = ok && raw_fsize(fd) == Some((100_000, 27 * 8));
     // Allocated range reads back as zeros.
     ok = ok && lseek(fd, 0, 0) == 0;
-    ok = ok && read(fd, BUF_B.as_mut_ptr(), 65536) == 65536;
+    ok = ok && read(fd, (&raw mut BUF_B).cast::<u8>(), 65536) == 65536;
     for i in 0..65536 { if ok && BUF_B[i] != 0 { ok = false; } }
     // Punch: fill 3 pages with 0xFF, punch the middle one plus 100 bytes on
     // either side.
     for i in 0..12288 { BUF_A[i] = 0xFF; }
-    ok = ok && raw_pwrite(fd, BUF_A.as_ptr(), 12288, 0) == 12288;
+    ok = ok && raw_pwrite(fd, (&raw const BUF_A).cast::<u8>(), 12288, 0) == 12288;
     ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 4096 - 100, 4096 + 200) == 0;
     ok = ok && raw_fsize(fd) == Some((100_000, 26 * 8));
     ok = ok && lseek(fd, 0, 0) == 0;
-    ok = ok && read(fd, BUF_B.as_mut_ptr(), 12288) == 12288;
+    ok = ok && read(fd, (&raw mut BUF_B).cast::<u8>(), 12288) == 12288;
     for i in 0..12288 {
         let want = if (3996..8292).contains(&i) { 0 } else { 0xFF };
         if ok && BUF_B[i] != want { ok = false; }
@@ -3992,7 +3982,7 @@ unsafe fn test_fallocate_f2fs() -> bool {
     ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == 0;
     ok = ok && raw_fsize(fd).map(|s| s.0) == Some(50_000);
     ok = ok && lseek(fd, 0, 0) == 0;
-    ok = ok && read(fd, BUF_B.as_mut_ptr(), 8) == 8 && &BUF_B[..8] == b"\0\0\0\0\0\0\0\0";
+    ok = ok && read(fd, (&raw mut BUF_B).cast::<u8>(), 8) == 8 && &BUF_B[..8] == b"\0\0\0\0\0\0\0\0";
     close(fd);
     unlink(path);
     report(name, ok)
@@ -4030,7 +4020,7 @@ unsafe fn slurp_b(path: &[u8]) -> usize {
     if fd < 0 { return 0; }
     let mut n = 0usize;
     loop {
-        let r = read(fd, BUF_B.as_mut_ptr().add(n), 65536 - n);
+        let r = read(fd, (&raw mut BUF_B).cast::<u8>().add(n), 65536 - n);
         if r <= 0 { break; }
         n += r as usize;
         if n == 65536 { break; }
@@ -4686,7 +4676,7 @@ unsafe fn check_range(fd: i32, off: usize, n: usize, want: &dyn Fn(usize) -> u8)
     let mut at = 0;
     while at < n {
         let c = (n - at).min(65536);
-        let r = leandros_libc::syscall::syscall4(SYS_PREAD64_X, fd as usize, BUF_B.as_mut_ptr() as usize, c, off + at);
+        let r = leandros_libc::syscall::syscall4(SYS_PREAD64_X, fd as usize, (&raw mut BUF_B).cast::<u8>() as usize, c, off + at);
         if r != c as isize { return false; }
         for i in 0..c { if BUF_B[i] != want(off + at + i) { return false; } }
         at += c;
@@ -4739,7 +4729,7 @@ unsafe fn test_falloc_punch() -> bool {
     ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 10 * 4096, 4096) == 0;
     ok = ok && raw_fsize(fd).map(|s| s.0) == Some(6 * 4096);
     // Rewriting a punched block works.
-    ok = ok && raw_pwrite(fd, BUF_A.as_ptr(), 16, 2 * 4096) == 16;
+    ok = ok && raw_pwrite(fd, (&raw const BUF_A).cast::<u8>(), 16, 2 * 4096) == 16;
     // The same through tmpfs.
     close(fd);
     unlink(F2D.as_ptr());
@@ -5161,7 +5151,7 @@ unsafe fn test_falloc_reserve_f2fs() -> bool {
     ok = ok && (b1 - b2).abs() <= 1;
     // A write into the reservation consumes it: free space and st_blocks stay.
     for i in 0..16 { BUF_A[i] = 0x5a; }
-    ok = ok && raw_pwrite(fd, BUF_A.as_ptr(), 16, 3 * 4096) == 16;
+    ok = ok && raw_pwrite(fd, (&raw const BUF_A).cast::<u8>(), 16, 3 * 4096) == 16;
     let b3 = home_bfree().unwrap_or(0);
     ok = ok && (b2 - b3).abs() <= 1;
     ok = ok && raw_fsize(fd).map_or(false, |(_, st)| st == st1);

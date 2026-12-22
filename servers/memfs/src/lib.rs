@@ -1356,7 +1356,7 @@ fn dev_remove(path: &[u8], is_blk: bool, rdev: u64) -> bool {
     let comps = dev_comps(path);
     if comps.is_empty() { return false; }
     let mut keys: Vec<u64> = Vec::new();
-    let mut done = false;
+    let done;
     {
         let mut s = m.fs.st.lock();
         let Some((parent, ino)) = dev_walk(&s, &comps) else { return false };
