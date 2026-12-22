@@ -152,14 +152,14 @@ class Port:
 
 def check_exclusive(dev):
     try:
-        out = subprocess.run(["lsof", "-t", dev], capture_output=True, text=True).stdout.split()
+        out = subprocess.run(["lsof", "-t", dev], capture_output=True, text=True, errors="replace").stdout.split()
     except FileNotFoundError:
         return
     pids = [p for p in out if p.strip() and int(p) != os.getpid()]
     if pids:
         desc = []
         for p in pids:
-            c = subprocess.run(["ps", "-o", "command=", "-p", p], capture_output=True, text=True).stdout.strip()
+            c = subprocess.run(["ps", "-o", "command=", "-p", p], capture_output=True, text=True, errors="replace").stdout.strip()
             desc.append(f"{p} ({c[:60]})")
         die(f"{dev} is open by: {', '.join(desc)}\n"
             f"  This tool needs the port exclusively. Stop the serial logger first "

@@ -51,12 +51,12 @@ def exact_cmd(n):
 
 
 def guest(cmd, timeout=120):
-    r = subprocess.run(PUSH + ["--timeout", str(timeout), "--cmd", cmd], capture_output=True, text=True, env=ENV)
+    r = subprocess.run(PUSH + ["--timeout", str(timeout), "--cmd", cmd], capture_output=True, text=True, errors="replace", env=ENV)
     return r.returncode, (r.stdout + r.stderr)
 
 
 def kexec_exec(extra):
-    r = subprocess.run(PUSH + ["--timeout", "240", "--kexec-exec", extra], capture_output=True, text=True, env=ENV)
+    r = subprocess.run(PUSH + ["--timeout", "240", "--kexec-exec", extra], capture_output=True, text=True, errors="replace", env=ENV)
     return r.returncode
 
 

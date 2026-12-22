@@ -88,7 +88,7 @@ def locked(kind, argv):
 
 
 def box(script, timeout=1800):
-    r = subprocess.run(locked("box", SSH + ["bash", "-s"]), input=script, capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run(locked("box", SSH + ["bash", "-s"]), input=script, capture_output=True, text=True, errors="replace", timeout=timeout)
     return r.returncode, r.stdout + r.stderr
 
 
@@ -197,7 +197,7 @@ def guest(imgs, cmds, tag, cmdline=None):
     else:
         env.pop("LEANDROS_DISK_IMAGE", None)
     r = subprocess.run(locked("qemu", [sys.executable, os.path.abspath(__file__), "--guest", json.dumps(imgs)]),
-                       input=json.dumps(cmds), capture_output=True, text=True, env=env, timeout=3000)
+                       input=json.dumps(cmds), capture_output=True, text=True, errors="replace", env=env, timeout=3000)
     for l in r.stdout.splitlines():
         if l.startswith("@@JSON@@"):
             outs = json.loads(l[8:])
@@ -655,7 +655,7 @@ def e_scenario(tmp, sc):
     name, ops, minmark = sc["name"], sc["ops"], sc["minmark"]
     v = f"E-{name}"
     img, snap = os.path.join(tmp, f"e-{name}.img"), os.path.join(tmp, f"e-{name}.crash")
-    r = subprocess.run([sys.executable, os.path.join(REPO, "scripts/mkfs-f2fs-home.py"), "create", img, "--size", "256M"], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, os.path.join(REPO, "scripts/mkfs-f2fs-home.py"), "create", img, "--size", "256M"], capture_output=True, text=True, errors="replace")
     if not step(v, "E.mkfs", r.returncode == 0, "mkfs-f2fs-home create"):
         return
     base = ("mkdir -p t; dd if=/dev/urandom of=t/big bs=4k count=150 2>/dev/null; echo keepme > t/k; sync; cd /; "
@@ -689,7 +689,7 @@ def e_scenario(tmp, sc):
     xv = re.search(r"XV ([0-9a-f]{32})", out2)
     shutil.copyfile(img, snap)
     fl = cp_flags(snap)
-    cd = subprocess.run([sys.executable, os.path.join(HERE, "chaindump.py"), snap, "--quiet"] + (["--strict"] if ECMD else []), capture_output=True, text=True)
+    cd = subprocess.run([sys.executable, os.path.join(HERE, "chaindump.py"), snap, "--quiet"] + (["--strict"] if ECMD else []), capture_output=True, text=True, errors="replace")
     m = [int(x.split("=")[1]) for x in cd.stdout.split() if x.startswith("marked=")]
     marked = m[0] if m else -1
     step(v, "E.chain", not fl & 1 and marked >= minmark and (marked >= 1 or minmark == 0) and cd.returncode == 0,
@@ -756,7 +756,7 @@ def direction_b(tmp):
     v = "home"
     img = os.path.join(tmp, "home.img")
     r = subprocess.run([sys.executable, os.path.join(REPO, "scripts/mkfs-f2fs-home.py"), "create", img, "--size", "256M"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, errors="replace")
     if not step(v, "B.lx-mkfs", r.returncode == 0, "mkfs-f2fs-home create" if r.returncode == 0 else r.stderr.strip()[-100:]):
         return
     W = ("cd /mnt/h && mkdir -p w/d1/d2 w/many && dd if=/dev/urandom of=w/big bs=4096 count=3000 2>/dev/null && "
@@ -832,7 +832,7 @@ def direction_fsckfix(tmp):
     v = "fsckfix"
     img = os.path.join(tmp, "fsckfix.img")
     r = subprocess.run([sys.executable, os.path.join(REPO, "scripts/mkfs-f2fs-home.py"), "create", img, "--size", "256M"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, errors="replace")
     if not step(v, "F.lx-mkfs", r.returncode == 0, "mkfs-f2fs-home create" if r.returncode == 0 else r.stderr.strip()[-100:]):
         return
     W = ("cd /mnt/h && mkdir -p w && dd if=/dev/urandom of=w/big bs=4096 count=1500 2>/dev/null && "

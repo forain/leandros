@@ -72,7 +72,7 @@ def main(argv):
         subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
 
     def remote(*args, timeout=600):
-        p = subprocess.run([sys.executable, REMOTE, *args], env=env, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run([sys.executable, REMOTE, *args], env=env, capture_output=True, text=True, errors="replace", timeout=timeout)
         return p.returncode, p.stdout + p.stderr
 
     def deploy(*extra, reboot=True):
@@ -91,13 +91,13 @@ def main(argv):
 
     try:
         stop()
-        subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, timeout=900)
+        subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, errors="replace", timeout=900)
         subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(120 * scale))],
-                       env=env, capture_output=True, text=True, timeout=1200)
+                       env=env, capture_output=True, text=True, errors="replace", timeout=1200)
         wait_for(lambda: remote("status", timeout=60)[0] == 0, 180 * scale, 5)
         deploy("--promote")
         subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(180 * scale))],
-                       env=env, capture_output=True, text=True, timeout=1200)
+                       env=env, capture_output=True, text=True, errors="replace", timeout=1200)
         wait_for(lambda: remote("status", timeout=60)[0] == 0, 180 * scale, 5)
         mark = len(log())
         rc, out = deploy("--append", "espctl.fault_boot=1")
@@ -114,7 +114,7 @@ def main(argv):
         verdict("fault", slot == "good", f"next boot: {slot}")
 
         subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(180 * scale))],
-                       env=env, capture_output=True, text=True, timeout=1200)
+                       env=env, capture_output=True, text=True, errors="replace", timeout=1200)
         wait_for(lambda: remote("status", timeout=60)[0] == 0, 180 * scale, 5)
         rc, out = deploy("--append", "leandros.testhang=1", reboot=False)
         mark = len(log())

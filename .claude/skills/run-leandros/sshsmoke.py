@@ -63,7 +63,7 @@ def step(name, ok, detail=""):
 
 def target():
     r = subprocess.run([sys.executable, os.path.join(HERE, "driver.py"), "ssh-target"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, errors="replace")
     if r.returncode != 0:
         sys.exit(f"sshsmoke: no ssh target: {r.stdout}{r.stderr}")
     host, port = r.stdout.split()
@@ -169,7 +169,7 @@ def pty_session(ssh, user, password, script, rows=24, cols=80, resize=None, time
 
 def quick(ssh, user, pw):
     r = subprocess.run(["ssh-keyscan", "-T", "15", "-t", "ed25519", "-p", str(ssh.port), ssh.host],
-                       capture_output=True, text=True, timeout=60)
+                       capture_output=True, text=True, errors="replace", timeout=60)
     m = re.search(r"ssh-ed25519 (\S+)", r.stdout)
     step("hostkey", bool(m), m.group(1)[:24] + "..." if m else (r.stderr.strip()[-200:]))
     rc, out, err = ssh.run(user, 'id -un; id -u; echo "$HOME"; echo "$PATH"; echo "$SSH_CONNECTION"', password=pw)
@@ -1834,7 +1834,7 @@ def privsep_hooks(ssh, user, pw, tmp):
         set_keys(ssh, user, pw, open(key + ".pub").read().strip() + "\n" + open(ssh.key + ".pub").read().strip())
         r = subprocess.run(["ssh", "-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
                             "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=20", "-p", str(lp), f"{user}@127.0.0.1", "id -u"],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, errors="replace", timeout=60)
         _, lg, _ = sudo_sh(ssh, user, pw, "cat /tmp/sshdcfg.log")
         procs = sshd_procs(ssh, user, pw)
         listener_up = listener_pid(procs) is not None

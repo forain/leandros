@@ -44,7 +44,7 @@ def main():
                          (os.path.join(REPO, f"f2fs-data0-{arch}.img"), root)):
             if subprocess.run([*imgclone.CPC, src, dst], capture_output=True).returncode != 0:
                 imgclone.clone_file(src, dst)
-        r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, (f"ktest={KT} " + os.environ.get("KTEST_CMDLINE", "")).strip()], capture_output=True, text=True)
+        r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, (f"ktest={KT} " + os.environ.get("KTEST_CMDLINE", "")).strip()], capture_output=True, text=True, errors="replace")
         check("cmdline set", r.returncode == 0, r.stdout + r.stderr)
         env.update({"LEANDROS_RUN_ID": f"{caller}-{KT}" if caller else KT,
                     "LEANDROS_DISK_IMAGE": img, "LEANDROS_ROOT_IMAGE": root})
@@ -65,6 +65,13 @@ def main():
             if f"[KTEST] {KT} PASS" in log or f"[KTEST] {KT} FAIL" in log or "[WDOG]" in log:
                 break
             time.sleep(5)
+        else:
+            # No verdict: slow, hung, or a line that never came out? The name ends in .log and holds the run id,
+            # so that runtests keeps the file with the evidence.
+            state = f"/tmp/leandros-{env['LEANDROS_RUN_ID']}-state.log"
+            _, out = drv("state", state, timeout=120, env=env)
+            last = [l for l in log.splitlines() if "KTEST" in l][-4:]
+            print(f"no verdict within 240 s; guest state in {state}\n{out.strip()}\nlast [KTEST] lines: {last}")
         if EXPECT:
             check(f"{KT}: expected report /{EXPECT}/", re.search(EXPECT, log) is not None, log[-300:])
             check("no [WDOG] tick warning during the test", "[WDOG]" not in log)

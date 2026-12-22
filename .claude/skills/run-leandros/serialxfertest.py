@@ -25,7 +25,7 @@ PUSH = [sys.executable, os.path.join(REPO, "scripts/pi-serial-push.py"), "--port
 
 def run(cmd, env=None, timeout=1800):
     t0 = time.time()
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", env=env, timeout=timeout)
     tail = (r.stdout + r.stderr).replace("\r", "\n").strip().splitlines()[-4:]
     print(f"  [{time.time() - t0:.0f}s rc={r.returncode}] " + " | ".join(tail), flush=True)
     return r.returncode

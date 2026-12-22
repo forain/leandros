@@ -250,6 +250,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     if !test_itimer_subtick_arms_never_early() { failures += 1; }
     if !test_alarm_wakes_pause() { failures += 1; }
     if !test_setitimer_wakes_sigsuspend() { failures += 1; }
+    if !test_sigsuspend_ignored_signal_sleeps_on() { failures += 1; }
     if !test_timer_create_rt_sigwaitinfo() { failures += 1; }
     if !test_timer_create_sigev_value() { failures += 1; }
     if !test_timer_create_sigev_thread_id() { failures += 1; }
@@ -1783,6 +1784,44 @@ unsafe fn test_setitimer_wakes_sigsuspend() -> bool {
         && SIGALRM_COUNT.load(Ordering::SeqCst) == 1
         && SIGUSR1_COUNT.load(Ordering::SeqCst) == 0
         && el >= 20_000_000 && el < 500_000_000)
+}
+
+/// Signals that the process ignores by default (SIGURG, and SIGCHLD of a child
+/// that exits) arrive while it sleeps in sigsuspend: only the SIGALRM 200 ms
+/// after the start may end the wait. The kernel used to return EINTR for them
+/// with no handler run, so a SIGCHLD that came late (the child of the watchdog
+/// of the test before) made setitimer_wakes_sigsuspend fail now and then.
+unsafe fn test_sigsuspend_ignored_signal_sleeps_on() -> bool {
+    const SIGURG: c_int = 23;
+    let name = b"sigsuspend_ignored_signal_sleeps_on\0";
+    if !install_sigalrm_handler() { return report(name, false); }
+    SIGALRM_COUNT.store(0, Ordering::SeqCst);
+    let mut old: sigset_t = 0;
+    let blk = bit(SIGALRM);
+    sigprocmask(SIG_BLOCK, &blk, &mut old);
+    let v = itimerval {
+        it_interval: timeval { tv_sec: 0, tv_usec: 0 },
+        it_value:    timeval { tv_sec: 0, tv_usec: 200_000 },
+    };
+    let t0 = now_ns();
+    setitimer(ITIMER_REAL, &v, core::ptr::null_mut());
+    let parent = getpid();
+    let pid = fork();
+    if pid == 0 {
+        sleep_ms(50);
+        kill(parent, SIGURG);
+        _exit(0);
+    }
+    let empty: sigset_t = 0;
+    let r = sigsuspend(&empty);
+    let err = *__errno_location();
+    let el = now_ns() - t0;
+    disarm_itimer();
+    if pid > 0 { let mut st = 0; waitpid(pid, &mut st, 0); }
+    sigprocmask(SIG_SETMASK, &old, core::ptr::null_mut());
+    print_kv(b"  ignored_signal_sigsuspend_elapsed_us=\0", el.max(0) as u64 / 1000);
+    report(name, pid > 0 && r == -1 && err == EINTR
+        && SIGALRM_COUNT.load(Ordering::SeqCst) == 1 && el >= 200_000_000)
 }
 
 /// timer_create(SIGEV_SIGNAL, real-time signal) + sigwaitinfo on it while

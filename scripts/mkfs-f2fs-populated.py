@@ -32,7 +32,7 @@ def sibling_dir(name):
         try:
             common = subprocess.check_output(
                 ["git", "-C", here, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                stderr=subprocess.DEVNULL, text=True).strip()
+                stderr=subprocess.DEVNULL, text=True, errors="replace").strip()
             c = os.path.join(os.path.dirname(os.path.dirname(common)), name)
             if os.path.isdir(c):
                 d = c
@@ -339,7 +339,7 @@ def _find_cosmic_epoch():
     cands.append(os.path.join(os.path.dirname(here), "cosmic-epoch"))
     try:
         common = subprocess.run(["git", "-C", here, "rev-parse", "--git-common-dir"],
-                                capture_output=True, text=True, check=True).stdout.strip()
+                                capture_output=True, text=True, errors="replace", check=True).stdout.strip()
         main = os.path.dirname(os.path.normpath(os.path.join(here, common)))
         cands.append(os.path.join(os.path.dirname(main), "cosmic-epoch"))
     except Exception:
@@ -1117,7 +1117,7 @@ def main():
             if arch == "aarch64":
                 import subprocess as _sp, tempfile as _tf, time as _tm
                 try:
-                    _rev = _sp.check_output(["git", "rev-parse", "--short=8", "HEAD"], text=True).strip()
+                    _rev = _sp.check_output(["git", "rev-parse", "--short=8", "HEAD"], text=True, errors="replace").strip()
                 except Exception:
                     _rev = "unknown"
                 _info = _tf.NamedTemporaryFile("w", suffix=".info", delete=False)

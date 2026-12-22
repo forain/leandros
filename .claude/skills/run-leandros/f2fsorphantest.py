@@ -63,7 +63,7 @@ def relabel(img, label=LABEL):
 
 def fsck_out(img, strict=False):
     r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), img]
-                       + (["--strict-leaks"] if strict else []), capture_output=True, text=True, timeout=600)
+                       + (["--strict-leaks"] if strict else []), capture_output=True, text=True, errors="replace", timeout=600)
     return r.returncode, r.stdout
 
 
@@ -193,7 +193,7 @@ def main(argv):
     driver.cmd_stop()
     rc, o = fsck_out(img2, strict=True)
     rc2, o2 = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), img2, "--strict-links"],
-                             capture_output=True, text=True, timeout=600).returncode, ""
+                             capture_output=True, text=True, errors="replace", timeout=600).returncode, ""
     check("orphanreuse: fsck --strict-leaks", rc == 0, o.strip()[-300:])
     check("orphanreuse: fsck --strict-links", rc2 == 0, "")
 

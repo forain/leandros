@@ -81,6 +81,30 @@ def atomic_check(arch, ser):
     ok = (r["status"] == "ok" and b"CONATOM-DONE bad=0" in sock and len(runs) == 2
           and all(c == 1024 for _, c in runs))
     print(f"conloss_atomic: {'PASS' if ok else 'FAIL'} (status {r['status']}, runs {[(w.decode(), c) for w, c in runs][:8]})")
+    if not ok:
+        # Why: the guest's own notes, and every line of the two writes that is not whole.
+        odd = [ln[:200] for ln in sock.split(b"\n") if b"CONATOM" in ln and not ATOM.fullmatch(ln + b"\n")]
+        print(f"  guest notes and damaged lines {len(odd)}: {odd[:8]!r}")
+    return ok
+
+
+SPLIT = re.compile(rb"CONSPLT (\d{6}) s{16}\r?")
+
+
+def split_check(arch, ser, lines=5000):
+    """Lines printed with several write(2) calls stay whole: a kernel line waits for the end of a user line."""
+    start = len(ser.buf)
+    r = driver.serial_run(f"/bin/conloss split {lines}", timeout=300, arch=arch, ser=ser)
+    sock = ser.buf[start:]
+    i = sock.find(b"CONSPLT 0")
+    sock = sock[max(i, 0):sock.find(b"CONSPLT-DONE")]
+    rows = sock.split(b"\n")
+    whole = {int(m.group(1)) for m in map(SPLIT.fullmatch, rows) if m}
+    bad = [ln[:200] for ln in rows if (b"CONSPLT" in ln or b"ssss" in ln) and not SPLIT.fullmatch(ln)]
+    klines = sum(1 for ln in rows if re.match(rb"\[ *\d+\.\d+\] ", ln))
+    ok = r["status"] == "ok" and len(whole) == lines and not bad
+    print(f"conloss_split: {'PASS' if ok else 'FAIL'} (status {r['status']}, whole lines {len(whole)}/{lines}, "
+          f"cut lines {len(bad)}, kernel lines between them {klines})" + (f" {bad[:4]!r}" if bad else ""))
     return ok
 
 
@@ -142,6 +166,8 @@ def main():
               f"qemu-log gaps {len(gf)} {gf[:10]} (bytes socket {len(seg_s)} log {len(seg_f)}); {md.group(0) if md else 'no # uartdrop line'})")
         if not atomic_check(arch, ser):
             fails.append("atomic")
+        if not split_check(arch, ser):
+            fails.append("split")
         if not ok:
             fails.append("lossless")
             for name, g, b in (("qemu-log", gf, full), ("socket", gs, sock)):

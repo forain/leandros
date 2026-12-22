@@ -39,12 +39,12 @@ DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 
 
 def drv(*a, timeout=300):
-    p = subprocess.run(DRV + list(a), capture_output=True, text=True, timeout=timeout, cwd=REPO)
+    p = subprocess.run(DRV + list(a), capture_output=True, text=True, errors="replace", timeout=timeout, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
 
 def guest(cmd, timeout=120):
-    r = subprocess.run(PUSH + ["--timeout", str(timeout), "--cmd", cmd], capture_output=True, text=True, env=ENV)
+    r = subprocess.run(PUSH + ["--timeout", str(timeout), "--cmd", cmd], capture_output=True, text=True, errors="replace", env=ENV)
     return r.returncode, r.stdout + r.stderr
 
 

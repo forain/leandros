@@ -92,15 +92,15 @@ def main(argv):
         subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
 
     def remote(*args, timeout=600):
-        p = subprocess.run([sys.executable, REMOTE, *args], env=env, capture_output=True, text=True,
+        p = subprocess.run([sys.executable, REMOTE, *args], env=env, capture_output=True, text=True, errors="replace",
                            timeout=timeout)
         return p.returncode, p.stdout + p.stderr
 
     try:
         stop()
-        subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, timeout=900)
+        subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, errors="replace", timeout=900)
         lg = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(120 * scale))],
-                            env=env, capture_output=True, text=True, timeout=1200)
+                            env=env, capture_output=True, text=True, errors="replace", timeout=1200)
         pid = driver._qemu_pid()
         wait_for(lambda: remote("status", timeout=60)[0] == 0, 180 * scale, 5)
         # seed: promote a first kernel so a `good` slot exists, as on the laptop
@@ -110,7 +110,7 @@ def main(argv):
                 break
             time.sleep(10)
         subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(180 * scale))],
-                       env=env, capture_output=True, text=True, timeout=1200)
+                       env=env, capture_output=True, text=True, errors="replace", timeout=1200)
         wait_for(lambda: remote("status", timeout=60)[0] == 0, 180 * scale, 5)
         rc, st = remote("espctl", "status", timeout=120)
         print(f"seed rc={rc} {st.strip()[-200:]!r}", flush=True)
@@ -172,7 +172,7 @@ def loss_case(scale, pid, env, log, wait_for, remote, verdict, text):
     booted = wait_for(lambda: log().count("Starting init") > text.count("Starting init")
                       or log().count("Welcome") > text.count("Welcome"), 180 * scale)
     lg2 = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(180 * scale))],
-                         env=env, capture_output=True, text=True, timeout=1200)
+                         env=env, capture_output=True, text=True, errors="replace", timeout=1200)
     wait_for(lambda: remote("status", timeout=60)[0] == 0, 180 * scale, 5)
     rc, st = remote("espctl", "status", timeout=120)
     slot = re.search(r"booted_slot=(\S+)", st)

@@ -72,7 +72,7 @@ def stopped_qemus():
     """QEMU processes in state T (stopped): the usual staller."""
     try:
         out = subprocess.run(["ps", "-axo", "pid=,stat=,command="], capture_output=True,
-                             text=True, timeout=5).stdout
+                             text=True, errors="replace", timeout=5).stdout
     except Exception:
         return []
     return [l.strip()[:120] for l in out.splitlines()

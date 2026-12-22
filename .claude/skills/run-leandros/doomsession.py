@@ -99,7 +99,7 @@ def typ(s):
 
 
 def drv(*a, t=400):
-    r = subprocess.run([sys.executable, DRV, *a], capture_output=True, text=True, timeout=t)
+    r = subprocess.run([sys.executable, DRV, *a], capture_output=True, text=True, errors="replace", timeout=t)
     log("driver", a[0], "rc", r.returncode, (r.stdout + r.stderr)[-300:])
     return r.returncode
 
@@ -307,7 +307,7 @@ def main():
     analyse("desktop-doom-menu-vs-prev", km, d1)
     analyse("desktop-doom-newgame-vs-menu", kg, km)
     open(f"{OUT}/doom.log", "w").write(sh("cat /tmp/doom.log", 30))
-    fps_check(open(f"{OUT}/doom.log").read())
+    fps_check(open(f"{OUT}/doom.log", errors="replace").read())
     # Screendump-free verdicts: DOOM's own fps counter (above) and the captured
     # audio. The changed_frac photos are informational (a virgl session may not
     # be photographable by screendump).

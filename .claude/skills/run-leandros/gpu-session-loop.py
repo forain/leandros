@@ -27,7 +27,7 @@ def key(k): driver._monitor_send(f"sendkey {k}"); time.sleep(0.25)
 def typ(s):
     for ch in s: key(ch)
 def faults(since):
-    o = subprocess.run(["journalctl", "-k", "--no-pager", "--since", since], capture_output=True, text=True).stdout
+    o = subprocess.run(["journalctl", "-k", "--no-pager", "--since", since], capture_output=True, text=True, errors="replace").stdout
     return [l for l in o.splitlines() if "amdgpu" in l and ("fault" in l or "timeout" in l or "wedged" in l or "reset" in l)]
 tot = 0
 for i in range(N):
