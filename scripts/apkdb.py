@@ -8,6 +8,8 @@ provides the sonames and Alpine packages the image already contains. See
 docs/userland/ports.md "Live-root apk". Stdlib only.
 """
 import base64
+import collections
+import concurrent.futures
 import hashlib
 import os
 import re
@@ -152,10 +154,13 @@ def _b64sha1(data):
     return "Q1" + base64.b64encode(hashlib.sha1(data).digest()).decode()
 
 
-def _apk_segments(data):
-    """Split an .apk (concatenated gzip members) -> list of (gz bytes, plain bytes)."""
+def _apk_segments(data, plain_count=None):
+    """Split an .apk (concatenated gzip members) -> list of (gz bytes, plain bytes). With `plain_count` only that many
+    members are unpacked; what follows them is the last entry, with None for its plain bytes."""
     segs = []
     while data:
+        if plain_count == len(segs):
+            return segs + [(data, None)]
         o = zlib.decompressobj(31)
         plain = o.decompress(data)
         n = len(data) - len(o.unused_data)
@@ -164,11 +169,28 @@ def _apk_segments(data):
     return segs
 
 
-def read_apk(apk_path, content=True):
+def unpack_all(paths, workers=8):
+    """The segments of every .apk of `paths`, in order. A few are unpacked at once (zlib runs without the interpreter
+    lock) and only that many are held in memory."""
+    def one(path):
+        with open(path, "rb") as f:
+            return _apk_segments(f.read())
+    with concurrent.futures.ThreadPoolExecutor(min(workers, os.cpu_count() or 1)) as ex:
+        ahead = collections.deque()
+        for path in paths:
+            ahead.append(ex.submit(one, path))
+            if len(ahead) > workers:
+                yield ahead.popleft().result()
+        while ahead:
+            yield ahead.popleft().result()
+
+
+def read_apk(apk_path, content=True, segs=None):
     """Returns (size, control_gz, pkginfo{key: [values]}, [(tarinfo, content bytes)]);
-    with content=False the member contents are left empty (headers only)."""
-    raw = open(apk_path, "rb").read()
-    segs = _apk_segments(raw)
+    with content=False the member contents are left empty (headers only).
+    segs: the file's segments when the caller has unpacked it already."""
+    if segs is None:
+        segs = _apk_segments(open(apk_path, "rb").read())
     if len(segs) != 3:
         raise ValueError("%s: expected signature+control+data segments, got %d" % (apk_path, len(segs)))
     ctl_gz, ctl = segs[1]
@@ -182,7 +204,7 @@ def read_apk(apk_path, content=True):
     d = tarfile.open(fileobj=io.BytesIO(segs[2][1]))
     for m in d:
         members.append((m, d.extractfile(m).read() if content and m.isreg() else b""))
-    return len(raw), ctl_gz, info, members
+    return sum(len(gz) for gz, _ in segs), ctl_gz, info, members
 
 
 def apk_file(apk_path, name):
@@ -204,11 +226,11 @@ def index_checksum(index_tar_gz, pkg):
     raise KeyError(pkg)
 
 
-def apk_stanza(apk_path, index_tar_gz=None):
+def apk_stanza(apk_path, index_tar_gz=None, segs=None):
     """Installed-db record of a real .apk (what `apk add` would have written).
     With index_tar_gz, asserts C: equals the repo index's (so apk sees the
     repository package as identical to the installed one)."""
-    size, ctl_gz, info, members = read_apk(apk_path)
+    size, ctl_gz, info, members = read_apk(apk_path, segs=segs)
     chk = _b64sha1(ctl_gz)
     pkg = info["pkgname"][0]
     if index_tar_gz:
@@ -306,9 +328,9 @@ def build_installed(files, dir_meta, provides, arch, build_time, depends=(), mus
 
 
 # ---- vanilla packages: scripts, triggers, dependency satisfaction ------------------------
-def control_files(apk_path):
+def control_files(apk_path, segs=None):
     """({name: bytes} of the control tar's maintainer scripts, [trigger globs])."""
-    segs = _apk_segments(open(apk_path, "rb").read())
+    segs = segs or _apk_segments(open(apk_path, "rb").read(), 2)
     t = tarfile.open(fileobj=io.BytesIO(segs[1][1]))
     scripts = {m.name[1:]: t.extractfile(m).read() for m in t
                if m.name in (".pre-install", ".post-install", ".pre-upgrade", ".post-upgrade",

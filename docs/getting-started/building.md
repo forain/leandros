@@ -27,11 +27,11 @@ Once per run it downloads and caches the Limine bootloader binaries (version 11.
 
 1. **In-tree userland** (`scripts/build-userland.sh --release`): the programs and regression suites under `userland/`, plus the C conformance test `nettest` (the build runs `scripts/toolchain/ensure.sh <arch>` first and fails with a fix-it line if the clang/lld toolchain or its locked musl sysroot is missing; see [prerequisites](prerequisites.md#the-clanglld-musl-cross-toolchain)).
 2. **Ported software**: DOOM, MAME, Firefox, the desktop portal, PipeWire, `bottom`, brush, coreutils, mkfs.fat, mkfs.xfs, `spawnwedge`, `killmt`, disks-rs's `disktester`, then the D-Bus session package (busd, `dbus-run-session`, `session.conf`), the system-bus services (`ports/sysbus`) and the iso-codes data.
-3. **initrd** — a `newc` CPIO holding `/bin/init` and, for any driver configured `=m`, `lib/modules/<build-id>/` ([loadable modules](../kernel/modules.md)); everything else comes from the root file system. It is written uncompressed (`initrd-<arch>.cpio`) and copied to `initrd-<arch>.cpio.gz`, because the kernel's initrd parser does not decompress.
-4. **Kernel**, built twice with `-Z build-std=core,alloc` against the custom target spec `targets/<arch>-unknown-kernel.json`:
+3. **initrd** — a `newc` CPIO holding `/bin/init` and, for any driver configured `=m`, `lib/modules/<build-id>/` ([loadable modules](../kernel/modules.md)); everything else comes from the root file system. It is written uncompressed (`initrd-<arch>.cpio`) and copied to `initrd-<arch>.cpio.gz`, because the kernel's initrd parser does not decompress. `scripts/mkinitrd.py` writes it: the same files always give the same bytes.
+4. **Kernel**, compiled once and linked twice ([below](#kernel-builds)) with `-Z build-std=core,alloc` against the custom target spec `targets/<arch>-unknown-kernel.json`:
    - the **standard** kernel, linked with `linkers/<arch>.ld`, booted by Limine → `target/final-<arch>/kernel`;
    - the **direct-boot** kernel, linked with `linkers/<arch>-direct.ld` → `target/final-<arch>/kernel-direct`, plus a flat binary `kernel-direct.bin` (and, on x86-64, a 32-bit ELF `kernel-direct-32.elf`) when `llvm-objcopy`/`rust-objcopy` is installed.
-5. **Boot image** `leandros-limine-<arch>.img` — 512 MiB, one GPT EFI system partition (FAT32, label `LEANDROS`) holding Limine's EFI loader, `kernel.elf`, the initrd and [`limine/limine.conf`](../../limine/limine.conf). On x86-64 Limine's BIOS stage is installed as well, and a `.vdi` copy is written when `VBoxManage` exists.
+5. **Boot image** `leandros-limine-<arch>.img` — 512 MiB, one GPT EFI system partition (FAT32, label `LEANDROS`) holding Limine's EFI loader, `kernel.elf`, the initrd and [`limine/limine.conf`](../../limine/limine.conf). On x86-64 Limine's BIOS stage is installed as well when the host tool `.limine-cache/limine-<version>-binary/limine` exists (the release has only its source; the build does not make it), and a `.vdi` copy is written when `VBoxManage` exists.
 6. **Root volume** `f2fs-data0-<arch>.img`, written by [`scripts/mkfs-f2fs-populated.py`](../../scripts/mkfs-f2fs-populated.py): the full userland — shell, coreutils, test binaries, Mesa, the COSMIC session set, Firefox, accounts in `/etc/shadow`. It is sized from its content and then doubled, so it ships about half free (roughly 3.5 GiB per architecture with everything staged).
 7. **Home volume** `f2fs-data1-<arch>.img` — the persistent `/home` (f2fs label `leandros-home`, written by [`scripts/mkfs-f2fs-home.py`](../../scripts/mkfs-f2fs-home.py)): 8 GiB sparse, seeded with the home skeleton (`/home/leandro`, `/home/cosmic-greeter`). Created only when missing and **never rewritten by a build**, so Claude Code credentials, the Firefox profile and COSMIC settings survive rebuilds. An old-layout data1 (a clone of the root, mounted at `/data` before 2026-10-15) is replaced once, with a message. `--reset-home` (or `LEANDROS_RESET_HOME=1`) recreates it.
 
@@ -73,6 +73,7 @@ When no container tool answers within `LEANDROS_CT_TIMEOUT` seconds (default 20)
 | `LEANDROS_APK_URL`, `LEANDROS_APK_MIRROR`, `LEANDROS_APK_CACHE` | Where the `leandros` APK repository is read from (default the public one, or a `file://` mirror), where `alpine-lock.py mirror` writes one, and the `.apk` cache |
 | `LEANDROS_F2FS_SIZE_MIB=<n>`, `LEANDROS_OVERLAY=<json>` | Force the exact root image size (a partition-sized image, as the Pi's 16 GiB root) and carry device-specific files into a fresh root |
 | `KMOD_ONLY=1` | Rebuild only the loadable modules; a kernel compile error still fails the build (`scripts/test-build-kernel-error.sh` injects one and checks the exit code) |
+| `LEANDROS_STEP_CACHE=0` | Run every build step, also those with unchanged inputs ([below](#what-an-unchanged-tree-costs)) |
 | `LEANDROS_BRUSH_DIR` | Build brush from another checkout |
 | `LEANDROS_BRUSH_UNCHECKED=1` | Build an off-pin brush (local brush development) |
 | `RPI5_USBROOT=1` (with `--rpi5`) | Build the Pi 5 profile without the SD driver (`configs/rpi5_usbroot_defconfig`) for a USB-stick root; the kernel tag gets a `-usbroot` suffix |
@@ -85,6 +86,18 @@ The brush pin check exists because an unpatched `../brush` once shipped a `/bin/
 ## SoundFont
 
 When the DOOM sibling checkout is present, the build downloads the pinned [Fluid R3 3.1 SoundFont source archive](https://deb.debian.org/debian/pool/main/f/fluid-soundfont/) (about 129 MiB) for General MIDI music. The 142 MiB `FluidR3_GM.sf2`, its original MIT licence (`COPYING`) and attribution (`README`) are cached under `${XDG_CACHE_HOME:-$HOME/.cache}/leandros/soundfonts` and installed in `/usr/share/soundfonts` on both architectures. Cached files are SHA256-verified; later builds need no download. To stage them separately, run `python3 scripts/soundfont.py`.
+
+## What an unchanged tree costs
+
+A second build of the same tree takes under 10 seconds: every step asks `scripts/stepcache.py` whether one of its inputs changed and is skipped when none did. The log says `<step>: nothing changed`, or `<step>: runs (<the first difference>)`; `python3 scripts/stepcache.py why <step>-<arch>` answers the same question later, and `ls target/steps` lists the steps.
+
+- **Inputs are compared by content**, never by time alone: the step's sources, with every `path =` dependency of a cargo package and every file cargo's dep-info names; the build scripts, compiler wrappers, `rust-toolchain.toml`, the musl sysroot; the compilers themselves with the shared libraries they load; and the environment variables that can matter (`LEANDROS_*`, `CARGO_*`, `RUST*`, `CC*` and similar). The packer of the root image has inputs all over the machine, so it records what it opened, looked for and listed: a file that was missing and is there now counts as a change.
+- **Outputs are compared too.** A step whose output is missing or was modified (a guest wrote to the image) runs again, so deleting an image always means "build it".
+- A step that runs too often only costs time: cargo and the port scripts then find nothing to do. `LEANDROS_STEP_CACHE=0` runs every step.
+- A new step in `build-all.sh` that reads anything outside these inputs must name it (`--in`, `--crate`, `--env`; `scripts/stepcache.py` has the list). **The host suite `stepaudit` finds a forgotten one:** it runs `LEANDROS_STEP_AUDIT=1 ./scripts/build-all.sh` on a copy of the tree, where every step starts with empty build directories (`--own`) under `strace`, and fails when a step opened, looked at or looked for a file of the tree, its siblings, the artifacts or the caches that is no declared input and that it had not made itself before. Environment variables are not seen by it.
+- A port failure that `LEANDROS_OPTIONAL_PORTS` allows is not recorded: the next build tries again.
+
+The host suite `fastbuild` builds twice and fails when the second build compiles anything, runs a step or takes a minute, and checks every kind of kernel input; `fastbuildfull` does it with every program and checks which steps one changed file makes due. `scripts/stepcache_test.py` checks each kind of change in a small tree.
 
 ## Kernel builds
 
