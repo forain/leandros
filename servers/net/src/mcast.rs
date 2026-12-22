@@ -365,7 +365,6 @@ pub(crate) fn release(ofd: u32) {
 /// all-systems group 224.0.0.1 included, as Linux lists it) with how many
 /// sockets joined each.
 pub(crate) fn proc_igmp(out: &mut impl core::fmt::Write) {
-    use core::fmt::Write;
     // Socket counts first: `GROUPS` is never taken under a stack lock.
     let counts: alloc::vec::Vec<(G, Sid)> = GROUPS.lock().values().flatten().copied().collect();
     let _ = out.write_str("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
@@ -395,7 +394,6 @@ pub(crate) fn proc_igmp(out: &mut impl core::fmt::Write) {
 /// addresses. Flags: 4 (no report) for the groups MLD never reports, 2
 /// (loaded) for the others.
 pub(crate) fn proc_igmp6(out: &mut impl core::fmt::Write) {
-    use core::fmt::Write;
     let counts: alloc::vec::Vec<(G, Sid)> = GROUPS.lock().values().flatten().copied().collect();
     let mut sids: alloc::vec::Vec<(Sid, alloc::string::String)> = alloc::vec![(LO, "lo".into())];
     for n in drivers::netdev::iter() { sids.push((iface::sid_of(n.id), n.name().into())); }

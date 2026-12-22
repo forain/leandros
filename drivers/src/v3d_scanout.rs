@@ -18,8 +18,6 @@
 //! A present first waits for the BO's last job: the GPU is not coherent with the copy.
 
 use alloc::collections::BTreeMap;
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
