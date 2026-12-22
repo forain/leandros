@@ -97,8 +97,12 @@ fn ranges(t: &[u8]) -> Result<Vec<(usize, usize)>, String> {
     }).collect()
 }
 
+/// Failures, printed at once: a kernel panic later in the test must not hide them.
+struct Bad(u32);
+impl Bad { fn push(&mut self, m: String) { println!("procseq: FAIL {m}"); self.0 += 1; } }
+
 pub fn run() -> u32 {
-    let mut bad: Vec<String> = Vec::new();
+    let mut bad = Bad(0);
     unsafe { setrlimit(7, &[4096, 4096]); }
     const N: usize = 4000;
     let Some(m) = mapped_child(N) else { println!("procseq: FAIL no child"); return 1 };
@@ -187,7 +191,7 @@ pub fn run() -> u32 {
 
     for c in &mounts[..made] { unsafe { umount2(c.as_ptr(), 2); } }
     let _ = std::fs::remove_dir_all("/tmp/procseq.mnt");
-    if bad.is_empty() { println!("procseq: PASS"); 0 } else { for b in &bad { println!("procseq: FAIL {b}"); } 1 }
+    if bad.0 == 0 { println!("procseq: PASS"); 0 } else { println!("procseq: {} checks failed", bad.0); 1 }
 }
 
 const MARKS: usize = 600;
@@ -276,9 +280,12 @@ fn fanotify() -> Result<(), String> {
     out
 }
 
-fn knob(fd: i32, cmd: &str) { unsafe { lseek(fd, 0, 0); write(fd, cmd.as_ptr(), cmd.len()); } }
+/// `nth N` can hit the write that disarms it: that write fails, the injection is used up, the second one gets through.
+fn knob(fd: i32, cmd: &str) {
+    for _ in 0..2 { if unsafe { lseek(fd, 0, 0); write(fd, cmd.as_ptr(), cmd.len()) } == cmd.len() as isize { return; } }
+}
 
-fn inject(dir: &str, bad: &mut Vec<String>) {
+fn inject(dir: &str, bad: &mut Bad) {
     let kf = { let c = CString::new(KNOB).unwrap(); unsafe { open(c.as_ptr(), 2 | 0o2000000, 0) } };
     if kf < 0 { bad.push(format!("{KNOB}: errno {}", err())); return; }
     let mut socks = Vec::new();
@@ -292,60 +299,59 @@ fn inject(dir: &str, bad: &mut Vec<String>) {
     let mut b = vec![0u8; 16 << 20];
     b.fill(1); // present before anything is refused
     let seq = ["maps", "smaps", "smaps_rollup", "environ", "mountinfo"].map(|f| format!("{dir}/{f}"));
-    for p in &seq {
-        let Ok(all) = whole(p, 1 << 20) else { continue };
-        let Ok(fd) = fd_of(p) else { continue };
-        knob(kf, "size 8193\n");
-        let r = drain_into(fd, 1 << 20, &mut b);
-        knob(kf, "0\n");
-        if r != Ok(all.len()) || b[..all.len()] != all[..] { bad.push(format!("{p}: with at most two pages in a row: {r:?}, want {} bytes", all.len())); }
-        unsafe { lseek(fd, 0, 0); }
-        knob(kf, "size 4096\n");
-        let r = drain_into(fd, 65536, &mut b);
-        knob(kf, "0\n");
-        if r != Err(ENOMEM) { bad.push(format!("{p}: without a page: {r:?}, want ENOMEM")); }
-        // and it works again on the same descriptor
-        unsafe { lseek(fd, 0, 0); }
-        if drain_into(fd, 65536, &mut b) != Ok(all.len()) { bad.push(format!("{p}: the read after ENOMEM is not whole")); }
-        // the N-th allocation of the read, one after the other
-        if p.ends_with("/maps") || p.ends_with("/smaps") || p.ends_with("/environ") {
-            for n in 1..60 {
-                unsafe { lseek(fd, 0, 0); }
-                knob(kf, &format!("nth {n}\n"));
-                let r = unsafe { read(fd, b.as_mut_ptr(), 20000) };
-                let e = err();
-                knob(kf, "0\n");
-                if r < 0 && e != ENOMEM { bad.push(format!("{p}: allocation {n} refused: errno {e}")); }
-                if r >= 0 && b[..r as usize] != all[..r as usize] { bad.push(format!("{p}: allocation {n} refused: wrong text")); }
-                if r >= 0 && r as usize == all.len().min(20000) && n > 20 { break; }
-            }
-        }
-        unsafe { close(fd); }
-    }
-    // Snapshot files: whole or ENOMEM, and never a panic. The socket table's own list may need more than two pages.
-    for (f, must) in [("/proc/net/udp", false), ("/proc/net/tcp", false), ("/proc/net/unix", false), ("/proc/kmemstat", true), ("/proc/pcsample", true),
-                      ("/proc/mounts", true), ("/proc/lockstat", true), ("/proc/lockdep", true), ("/proc/klog", true), ("/sys/fs/cgroup/cgroup.procs", true),
-                      ("/proc/kmod_initrd", true), ("/proc/pollfds", false), ("/proc/sysstat", false), ("/proc/rqhold", false)] {
-        let plain = whole(f, 1 << 20).map(|t| t.len());
-        if plain == Err(2) { continue; } // not on this machine
-        for cmd in ["size 8193\n", "size 4096\n"] {
+    // Requests above 32 KiB are the ones the kernel heap really refuses when memory is fragmented (up to there it waits and kills).
+    // Then nothing above two pages, then not even a page. Snapshot files: whole or ENOMEM; the list of sockets is one block.
+    for (cmd, all_must) in [("size 32769\n", true), ("size 8193\n", false), ("size 4096\n", false)] {
+        let page = cmd == "size 4096\n";
+        for p in &seq {
+            let Ok(all) = whole(p, 1 << 20) else { continue };
+            let Ok(fd) = fd_of(p) else { continue };
             knob(kf, cmd);
-            let r = fd_of_nofail(f).and_then(|fd| { let r = drain_into(fd, 1 << 20, &mut b); unsafe { close(fd); } r });
+            let r = drain_into(fd, 1 << 20, &mut b);
             knob(kf, "0\n");
-            let ok = match r { Ok(n) => n > 0, Err(e) => e == ENOMEM && !(must && cmd == "size 8193\n") };
+            if page && r != Err(ENOMEM) { bad.push(format!("{p}: without a page: {r:?}, want ENOMEM")); }
+            if !page && (r != Ok(all.len()) || b[..all.len()] != all[..]) { bad.push(format!("{p} ({}): {r:?}, want {} bytes", cmd.trim(), all.len())); }
+            // and it works again on the same descriptor
+            unsafe { lseek(fd, 0, 0); }
+            if drain_into(fd, 65536, &mut b) != Ok(all.len()) { bad.push(format!("{p}: the read after an ENOMEM is not whole")); }
+            unsafe { close(fd); }
+        }
+        for (f, must) in [("/proc/kmemstat", true), ("/proc/pcsample", true), ("/proc/mounts", true), ("/proc/lockstat", true), ("/proc/lockdep", true),
+                          ("/proc/klog", true), ("/sys/fs/cgroup/cgroup.procs", true), ("/proc/kmod_initrd", true), ("/proc/rqhold", false),
+                          ("/proc/sysstat", false), ("/proc/pollfds", false), ("/proc/net/udp", false), ("/proc/net/tcp", false), ("/proc/net/unix", false)] {
+            let plain = whole(f, 1 << 20).map(|t| t.len());
+            if plain == Err(2) { continue; } // not on this machine
+            knob(kf, cmd);
+            let r = fd_of(f).and_then(|fd| { let r = drain_into(fd, 1 << 20, &mut b); unsafe { close(fd); } r });
+            knob(kf, "0\n");
+            let refused_ok = page || !(must || all_must && f == "/proc/net/tcp");
+            let ok = match r { Ok(n) => n > 0, Err(e) => e == ENOMEM && refused_ok };
             if !ok { bad.push(format!("{f} ({}): {r:?}, plain read {plain:?}", cmd.trim())); }
         }
     }
     if let Ok(t) = whole("/proc/net/udp", 4096) {
-        let k = String::from_utf8_lossy(&t).lines().filter(|l| l.contains(": 0100007F:7") ).count();
+        let k = String::from_utf8_lossy(&t).lines().filter(|l| l.contains(": 0100007F:7")).count();
         if k < socks.len() { bad.push(format!("/proc/net/udp: {k} of {} sockets", socks.len())); }
     }
     for fd in socks { unsafe { close(fd); } }
+    // The N-th allocation of a read, one after the other. Harsher than the real allocator, which waits for small requests.
+    for p in &seq {
+        if !(p.ends_with("/maps") || p.ends_with("/smaps") || p.ends_with("/environ")) { continue; }
+        let Ok(all) = whole(p, 1 << 20) else { continue };
+        let Ok(fd) = fd_of(p) else { continue };
+        for n in 1..60 {
+            unsafe { lseek(fd, 0, 0); }
+            knob(kf, &format!("nth {n}\n"));
+            let r = unsafe { read(fd, b.as_mut_ptr(), 20000) };
+            let e = err();
+            knob(kf, "0\n");
+            if r < 0 && e != ENOMEM { bad.push(format!("{p}: allocation {n} refused: errno {e}")); }
+            if r >= 0 && b[..r as usize] != all[..r as usize] { bad.push(format!("{p}: allocation {n} refused: wrong text")); }
+        }
+        unsafe { close(fd); }
+    }
     unsafe { close(kf); }
 }
-/// [`fd_of`] with the path built before (CString::new allocates in user space only).
-fn fd_of_nofail(path: &str) -> Result<i32, i32> { fd_of(path) }
-
 /// ns per whole read: this process' maps, the maps of a process with 4000 mappings, smaps, and /proc/self/stat.
 pub fn bench() {
     let Some(m) = mapped_child(4000) else { return };

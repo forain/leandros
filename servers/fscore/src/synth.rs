@@ -1117,7 +1117,9 @@ impl FileOps for Synth {
             }
         };
         let len = len.min(4096);
-        let mut buf = alloc::vec![0u8; len];
+        let mut buf: Vec<u8> = Vec::new();
+        buf.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+        buf.resize(len, 0);
         if (self.copy_in)(buf.as_mut_ptr(), src, len) != 0 { return Err(EFAULT); }
         let r = match (store, tstore) { (Some(f), _) => f(&buf, cx)?, (_, Some(f)) => f(&buf, cx, tok)?, _ => return Err(EACCES) };
         self.notify(ino.0);
