@@ -1922,7 +1922,8 @@ fn is_file(k: &VnodeKind) -> bool {
 }
 
 impl FileRef {
-    pub const NONE: FileRef = FileRef { e: None, held: false, desc: false, pin: None };
+    #[inline(always)]
+    pub const fn none() -> FileRef { FileRef { e: None, held: false, desc: false, pin: None } }
     /// For the entry `e` of a table with (`multi`) or without other users, whose lock is held. The task must run on until
     /// the reference is dropped: `must_finish_begin`.
     fn new(e: FdEntry, multi: bool) -> FileRef {
@@ -1976,13 +1977,13 @@ impl FileRef {
     }
 }
 
-/// The open file behind `fd`, for a call that uses it more than once. A closed `fd`: [`FileRef::NONE`].
+/// The open file behind `fd`, for a call that uses it more than once. A closed `fd`: [`FileRef::none`].
 #[inline]
 pub fn fd_ref(pid: u32, fd: usize) -> FileRef {
     let mut tbls = TblSlot::new();
     match find_tbl(sched::tgid_of(pid), &mut tbls) {
         Some(t) if t.fds.used(fd) => FileRef::new(t.fds[fd], t.multi),
-        _ => FileRef::NONE,
+        _ => FileRef::none(),
     }
 }
 
@@ -1998,14 +1999,32 @@ fn entry_of<'a>(pid: u32, fd: usize, h: Held, tbls: &'a mut TblSlot, own: &'a mu
     Some(e)
 }
 
-/// What [`fd_pos_lock`] returns: the position lock and the open file it belongs to.
-pub struct PosGuard { file: FileRef, _lock: ofd::PosGuard } // in this order: nobody can wait for the lock of a file this frees
+/// What [`fd_pos_lock`] returns: the position lock and the open file it belongs to. The lock goes first: the file keeps
+/// the description's slot, and freeing it may take long.
+pub struct PosGuard { _lock: ofd::PosGuard, append: Option<u32>, file: FileRef }
 impl PosGuard {
-    pub const NONE: PosGuard = PosGuard { file: FileRef::NONE, _lock: ofd::PosGuard::NONE };
+    // Not a constant: that would be copied as a block from read-only memory, for every read and write of a pipe.
+    #[inline(always)]
+    pub const fn none() -> PosGuard { PosGuard { _lock: ofd::PosGuard::NONE, append: None, file: FileRef::none() } }
     /// The file to work on under a lock from [`fd_pos_lock_on`]`(.., r)`.
     pub fn on<'a>(&'a self, r: &'a FileRef) -> &'a FileRef { if r.e.is_some() { r } else { &self.file } }
+    /// For an O_APPEND regular file, what its appends must be serialised against: the tmpfs inode, or the whole mount (a
+    /// mount's open-file slot is per open, not per inode). The kernel's writev holds the matching append lock across all
+    /// its iovecs so the vector lands as one contiguous append, as POSIX requires.
+    #[inline]
+    pub fn append_key(&self) -> Option<u32> { self.append }
 }
 impl core::ops::Deref for PosGuard { type Target = FileRef; #[inline] fn deref(&self) -> &FileRef { &self.file } }
+
+#[inline(always)]
+fn append_key_of(e: &FdEntry) -> Option<u32> {
+    if e.flags & O_APPEND == 0 { return None; }
+    match e.kind {
+        VnodeKind::TmpFile { idx, .. } => Some(idx as u32),
+        VnodeKind::MountedFile { port, .. } => Some(port ^ 0x8000_0000),
+        _ => None,
+    }
+}
 
 /// Enter a call that uses the file position of `fd` (Linux `fdget_pos`): the lock of its open file description, to be
 /// held until the new position is stored, and whether `fd` is O_NONBLOCK. As on Linux
@@ -2015,34 +2034,42 @@ impl core::ops::Deref for PosGuard { type Target = FileRef; #[inline] fn deref(&
 ///     (`dir`) the lock is therefore always taken.
 /// The lock comes before every file system lock and before the append lock. Err(-4): killed while waiting.
 pub fn fd_pos_lock(pid: u32, fd: usize, dir: bool) -> Result<(PosGuard, bool), isize> {
-    let mut tbls = TblSlot::new();
-    match find_tbl(sched::tgid_of(pid), &mut tbls) {
-        Some(t) if t.fds.used(fd) => pos_enter(tbls, fd, dir),
-        _ => Ok((PosGuard::NONE, false)),
-    }
-}
-
-/// [`fd_pos_lock`] of the open descriptor `fd` of the table locked in `tbls`, which it unlocks.
-#[inline(always)]
-fn pos_enter(mut tbls: TblSlot, fd: usize, dir: bool) -> Result<(PosGuard, bool), isize> {
     const O_NONBLOCK: u32 = 0o4000;
-    let tbl = tbls.get();
-    let multi = tbl.multi;
-    let e = tbl.fds[fd];
-    let nb = e.flags & O_NONBLOCK != 0;
-    if !multi && !(is_file(&e.kind) && (dir || ofd::pos_shared(e.ofd))) { return Ok((PosGuard::NONE, nb)); }
-    let mut g = PosGuard { file: if multi { FileRef::new(e, true) } else { FileRef::NONE }, _lock: ofd::PosGuard::NONE };
-    let l = if is_file(&e.kind) { ofd::pos_pin(e.ofd) } else { None };
-    drop(tbls);
-    if let Some(l) = l { g._lock = pos_lock_of(&e.kind, l)?; }
-    Ok((g, nb))
+    let mut tbls = TblSlot::new();
+    if let Some(t) = find_tbl(sched::tgid_of(pid), &mut tbls) {
+        if t.fds.used(fd) {
+            let multi = t.multi;
+            let e = &t.fds[fd];
+            let nb = e.flags & O_NONBLOCK != 0;
+            if multi || is_file(&e.kind) { return pos_enter(&mut tbls, fd, dir).map(|g| (g, nb)); }
+            return Ok((PosGuard::none(), nb));
+        }
+    }
+    Ok((PosGuard::none(), false))
 }
 
-/// The pinned lock `l` of a file of `kind`; nothing for a FUSE stream.
+/// [`fd_pos_lock`] of the open descriptor `fd` of the table locked in `tbls`, which it unlocks before it waits.
+#[inline(always)]
+fn pos_enter(tbls: &mut TblSlot, fd: usize, dir: bool) -> Result<PosGuard, isize> {
+    let t = tbls.get();
+    let multi = t.multi;
+    let e = &t.fds[fd];
+    let mut g = PosGuard::none();
+    g.append = append_key_of(e);
+    if !multi && !(dir || ofd::pos_shared(e.ofd)) { return Ok(g); }
+    let e = *e;
+    if multi { g.file = FileRef::new(e, true); }
+    let l = if is_file(&e.kind) { ofd::pos_of_id(e.ofd) } else { None };
+    tbls.release();
+    if let Some(l) = l { g._lock = pos_lock_of(&e.kind, l)?; }
+    Ok(g)
+}
+
+/// The lock `l` of a file of `kind`; nothing for a FUSE stream. The description stays: this call has a reference
+/// ([`FileRef`]), or a descriptor that nobody else can close.
 fn pos_lock_of(kind: &VnodeKind, l: &'static ofd::PosLock) -> Result<ofd::PosGuard, isize> {
     if let VnodeKind::MountedFile { port, file_id } = *kind {
         if fscore::fast::remote(port) && fscore::fast::open_flags(port, file_id as u64) & fscore::OpenFlags::STREAM != 0 {
-            ofd::pos_unpin(l);
             return Ok(ofd::PosGuard::NONE);
         }
     }
@@ -2052,9 +2079,12 @@ fn pos_lock_of(kind: &VnodeKind, l: &'static ofd::PosLock) -> Result<ofd::PosGua
 /// [`fd_pos_lock`] for a call that already has its file `r`; what to work on then: [`PosGuard::on`].
 pub fn fd_pos_lock_on(pid: u32, fd: usize, r: &FileRef) -> Result<PosGuard, isize> {
     if !r.held { return fd_pos_lock(pid, fd, false).map(|g| g.0); }
-    let Some(e) = r.e else { return Ok(PosGuard::NONE) };
-    let lock = match ofd::pos_pin(e.ofd) { Some(l) => pos_lock_of(&e.kind, l)?, None => ofd::PosGuard::NONE };
-    Ok(PosGuard { file: FileRef::NONE, _lock: lock })
+    let mut g = PosGuard::none();
+    if let Some(e) = &r.e {
+        g.append = append_key_of(e);
+        if let Some(l) = ofd::pos_of_id(e.ofd) { g._lock = pos_lock_of(&e.kind, l)?; }
+    }
+    Ok(g)
 }
 
 /// lseek(2). A file on a mount: the table is looked up once for the position lock and the slot, and SEEK_SET/SEEK_CUR
@@ -2070,7 +2100,10 @@ pub fn lseek(pid: u32, fd: usize, off: u64, whence: usize) -> isize {
     if alone && !matches!(kind, VnodeKind::MountedFile { .. }) {
         return reply_val(&lseek_in(&mut tbls, tgid, fd, off as i64, whence as u32, None)) as isize;
     }
-    let g = match pos_enter(tbls, fd, false) { Ok(g) => g.0, Err(e) => return e };
+    let g = if alone { PosGuard::none() } else {
+        match pos_enter(&mut tbls, fd, false) { Ok(g) => g, Err(e) => return e }
+    };
+    tbls.release();
     seek_file(pid, fd, &kind, &g, off, whence)
 }
 
@@ -2132,23 +2165,6 @@ pub fn fd_flags(pid: u32, fd: usize) -> Option<u32> {
     let mut tbls = TblSlot::new();
     let tbl = find_tbl(pid, &mut tbls)?;
     if tbl.fds.used(fd) { Some(tbl.fds[fd].flags) } else { None }
-}
-
-/// If `fd` is an O_APPEND regular file (tmpfs or a mounted volume), a key
-/// naming what its appends must be serialised against: the tmpfs inode, or
-/// the whole mount (a mount's open-file slot is per open, not per inode).
-/// The kernel's writev holds the matching append lock across all its iovecs
-/// so the vector lands as one contiguous append, as POSIX requires.
-pub fn fd_append_lock_key(pid: u32, fd: usize, r: &FileRef) -> Option<u32> {
-    let pid = sched::tgid_of(pid);
-    let (mut tbls, mut own) = (TblSlot::new(), None);
-    let e = entry_of(pid, fd, Some(r), &mut tbls, &mut own)?;
-    if e.flags & O_APPEND == 0 { return None; }
-    match e.kind {
-        VnodeKind::TmpFile { idx, .. } => Some(idx as u32),
-        VnodeKind::MountedFile { port, .. } => Some(port ^ 0x8000_0000),
-        _ => None,
-    }
 }
 
 /// `(mount port, open-file slot, open flags)` of `fd` if it is a file on a

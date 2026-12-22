@@ -650,9 +650,11 @@ fn prefault_user_ro(ptr: usize, len: usize) {
 /// delivers at most PIPE_READ_MAX and a pipe write accepts at most the ring,
 /// so prefaulting a 1 MiB buffer per call is pure overhead (256 pages x VMA scans).
 fn pipe_prefault_len(pid: u32, fd: usize, count: usize, write: bool) -> usize {
-    if vfs::is_handle(fd) { return count; }
+    // One lookup less for every small read and write: nothing to cut there.
+    let most = if write { vfs::PIPE_RING_SIZE } else { vfs::PIPE_READ_MAX };
+    if count <= most || vfs::is_handle(fd) { return count; }
     match vfs::pipe_end_of(pid, fd) {
-        Some(_) => count.min(if write { vfs::PIPE_RING_SIZE } else { vfs::PIPE_READ_MAX }),
+        Some(_) => most,
         None => count,
     }
 }
@@ -5183,7 +5185,7 @@ fn rw_vectored(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usiz
     }
     if iovcnt == 0 { return 0; }
     // One open file for all pieces (and the sync), whatever becomes of the descriptor meanwhile.
-    let file = if is_sock_handle(fd) { vfs::FileRef::NONE } else { vfs::fd_ref(pid, fd) };
+    let file = if is_sock_handle(fd) { vfs::FileRef::none() } else { vfs::fd_ref(pid, fd) };
     let mut total: isize = 0;
     if pos == -1 && !nowait {
         // The descriptor's own position, blocking as the descriptor says.
@@ -8474,7 +8476,7 @@ fn read_input_byte() -> Option<u8> {
 /// sys_write(fd, buf, count) — write bytes to a file descriptor.
 ///
 /// fd 1/2 write directly to serial.  All other fds route through VFS.
-/// O_APPEND serialisation (see `vfs::fd_append_lock_key`). Every write to an
+/// O_APPEND serialisation (see `vfs::PosGuard::append_key`). Every write to an
 /// O_APPEND regular file takes one of these sleeping locks, and `sys_writev`
 /// holds it across the whole vector, so no other append can land between two
 /// of its iovecs. Hashed: unrelated files may share a lock, which only costs
@@ -8482,9 +8484,8 @@ fn read_input_byte() -> Option<u8> {
 static APPEND_LOCKS: [sched::ksync::KMutex<()>; 16] =
     [const { sched::ksync::KMutex::new(()) }; 16];
 
-fn append_lock_for(pid: u32, fd: usize, r: &vfs::FileRef) -> Option<&'static sched::ksync::KMutex<()>> {
-    if fd >= net_server::SOCK_FD_BASE { return None; }
-    vfs::fd_append_lock_key(pid, fd, r).map(|k| {
+fn append_lock_for(g: &vfs::PosGuard) -> Option<&'static sched::ksync::KMutex<()>> {
+    g.append_key().map(|k| {
         let h = k.wrapping_mul(0x9E37_79B9) >> 28;
         &APPEND_LOCKS[h as usize & 15]
     })
@@ -8753,11 +8754,11 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<&vfs::F
         _ => {
             trace_fd_route(fd, "vfs");
             let (pos, nonblock) = match held {
-                Some(_) => (vfs::PosGuard::NONE, !is_file && vfs::fd_nonblock(pid, fd)),
+                Some(_) => (vfs::PosGuard::none(), !is_file && vfs::fd_nonblock(pid, fd)),
                 None => match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e },
             };
             let file: &vfs::FileRef = held.unwrap_or(&pos);
-            let _append = if held.is_some() { None } else { append_lock_for(pid, fd, file).map(|m| m.lock()) };
+            let _append = if held.is_some() { None } else { append_lock_for(&pos).map(|m| m.lock()) };
             let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, count as u64]);
             // A full pipe answers EAGAIN. Blocking fds must wait for the reader
             // to drain rather than surface it (mirroring the EAGAIN loop in
@@ -9040,7 +9041,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> isize {
 }
 
 /// sys_writev(fd, iov, iovcnt) — scatter-gather write.
-fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize { writev_on(fd, &vfs::FileRef::NONE, iov_ptr, iovcnt) }
+fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize { writev_on(fd, &vfs::FileRef::none(), iov_ptr, iovcnt) }
 
 /// [`sys_writev`] on the open file `r` when the call has it already.
 fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isize {
@@ -9144,7 +9145,7 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // holds for the position of a shared description.
     let pos = match vfs::fd_pos_lock_on(pid, fd, r) { Ok(g) => g, Err(e) => return e };
     let file = pos.on(r);
-    let _append = append_lock_for(pid, fd, file).map(|m| m.lock());
+    let _append = append_lock_for(&pos).map(|m| m.lock());
     let mut total: isize = sock_skip as isize;
     let mut taken = 0usize; // vector bytes consumed, for the MAX_RW_COUNT clamp
     for i in 0..iovcnt {
