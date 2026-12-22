@@ -238,7 +238,7 @@ def nvidia_archive(var):
 
     def compiles():
         env["LEANDROS_NVRM_SUM"] = subprocess.run(["ports/openrm/libnvrm-paths.sh", "x86_64", "--sum"], cwd=var, env=env,
-                                                  capture_output=True, text=True, check=True).stdout
+                                                  capture_output=True, text=True, errors="replace", check=True).stdout
         r = subprocess.run(["cargo", "build", "-p", "nvidia-rm", "--release", "--target", "targets/x86_64-unknown-kernel.json",
                             "--target-dir", "target/nvrm-test", "-Zbuild-std=core,alloc", "-Zjson-target-spec"], cwd=var, env=env,
                            capture_output=True, text=True, errors="replace")
