@@ -1599,6 +1599,7 @@ impl Serve {
                     2 if !dir => match self.iview(host, ino, None, None) { Ok(v) => v.attr.size.wrapping_add(off), Err(e) => return er(e) },
                     _ => return er(EINVAL),
                 };
+                if (np as i64) < 0 { return er(EINVAL); } // before the start, or past the largest offset
                 if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = np; }
                 reply(np as i64)
             }
@@ -1796,6 +1797,14 @@ impl Serve {
         self.fs.release(Ino(f.ino), f.fh);
         release_hook();
         match r { Ok(()) => 0, Err(e) => e.neg() }
+    }
+
+    /// The flush of a close(2) that is not the last one of open file `fid`: 0 or a negative errno.
+    pub fn flush_fid(&self, fid: u64) -> i64 {
+        match self.file_info(fid) {
+            Some((ino, false, fh, ..)) => match self.fs.flush(Ino(ino), fh) { Ok(()) => 0, Err(e) => e.neg() },
+            _ => 0,
+        }
     }
 
     fn legacy(&self, msg: &Message, cx: &Cx) -> Message {

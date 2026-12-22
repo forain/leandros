@@ -1879,7 +1879,7 @@ fn set_size(dev: u16, size: u64) {
 pub(crate) fn fd_path_kernel(pid: u32, fd: usize, out: &mut [u8; 128]) -> Option<usize> {
     let ptr = out.as_mut_ptr() as usize;
     let len = out.len();
-    let r = reply_val(&handle_fd_path(pid, fd, ptr, len));
+    let r = reply_val(&handle_fd_path(pid, fd, ptr, len, None));
     if r <= 0 { None } else { Some((r as usize).min(len)) }
 }
 
