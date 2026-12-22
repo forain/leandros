@@ -56,13 +56,8 @@ def dev_entries(arch, lock, idx, old=None, behind=None):
         for b, v in off:
             lk.die("%s %s is out of step with locked %s %s; refresh the lock" % (n, q["ver"], b, v))
         e = {"name": n, "ver": q["ver"], "repo": q["repo"], "C": q["C"], "sha256": "", "scripts": []}
-        f = lk.apk_path(arch, e)
-        if not os.path.exists(f):
-            lk.download("%s/%s" % (lk.repo_url(q["repo"], arch), lk.apk_name(e)), f)
+        f, e["scripts"] = lk.fetch_listed(arch, e)
         e["sha256"] = lk.sha256_file(f)
-        c, e["scripts"] = lk.control_info(f)
-        if c != q["C"]:
-            lk.die("%s: control checksum %s != index %s" % (n, c, q["C"]))
         if e["scripts"]:
             lk.die("%s has maintainer scripts" % n)
         out[n] = e

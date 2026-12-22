@@ -252,13 +252,7 @@ def cmd_refresh(cached):
             p = idx.get(n)
             if p is None:
                 die("%s not in Alpine %s/%s" % (n, rel, arch))
-            e = {"name": n, "ver": p["ver"]}
-            f = lk.apk_path(arch, e)
-            if not os.path.exists(f):
-                lk.download("%s/%s/%s/%s/%s" % (lk.MIRROR, rel, p["repo"], arch, lk.apk_name(e)), f)
-            c, _ = lk.control_info(f)
-            if c != p["C"]:
-                die("%s: control checksum %s != index %s" % (n, c, p["C"]))
+            f, _ = lk.fetch_listed(arch, {"name": n, "ver": p["ver"], "repo": p["repo"], "C": p["C"]})
             lines.append("fw %s %s %s %s %s" % (arch, n, p["ver"], p["repo"], lk.sha256_file(f)))
     npk = len(lines) - 2
     pins = {}

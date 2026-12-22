@@ -54,12 +54,8 @@ def refresh():
             q = idx.get(n) or A.die("%s not in %s/%s" % (n, rel, arch))
             if n in ("musl", "musl-dev") and q["ver"] != img["musl"]["ver"]:
                 A.die("%s %s in the index != image musl %s" % (n, q["ver"], img["musl"]["ver"]))
-            p = {"name": n, "ver": q["ver"], "repo": q["repo"]}
-            f = A.apk_path(arch, p)
-            if not os.path.exists(f):
-                A.download("%s/%s/%s/%s/%s" % (A.MIRROR, rel, q["repo"], arch, A.apk_name(p)), f)
-            c, _ = A.control_info(f)
-            out.append("pkg %s %s %s %s %s %s" % (arch, n, q["ver"], q["repo"], c, A.sha256_file(f)))
+            f, _ = A.fetch_listed(arch, {"name": n, "ver": q["ver"], "repo": q["repo"], "C": q["C"]})
+            out.append("pkg %s %s %s %s %s %s" % (arch, n, q["ver"], q["repo"], q["C"], A.sha256_file(f)))
     open(LOCK, "w").write("\n".join(out) + "\n")
     print("wrote", LOCK)
 

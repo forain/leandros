@@ -9,6 +9,8 @@ import http.server
 import importlib.util
 import io
 import os
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -194,16 +196,182 @@ def entry(name, ver, deps="", prov="", repo="main"):
     return dict(name=name, ver=ver, deps=deps, prov=prov, repo=repo)
 
 
-def make_index(entries):
-    text = "".join("C:Q1%s-%s.apk\nP:%s\nV:%s\nD:%s\np:%s\n\n" % (e["name"], e["ver"], e["name"], e["ver"], e["deps"], e["prov"])
-                   for e in entries)
+KEYS = tempfile.TemporaryDirectory()
+
+
+def key(name):
+    """Path of a throw-away private key; <path>.rsa.pub is its public half."""
+    p = os.path.join(KEYS.name, name)
+    if not os.path.exists(p):
+        subprocess.run(["openssl", "genrsa", "-out", p, "2048"], check=True, capture_output=True)
+        subprocess.run(["openssl", "rsa", "-in", p, "-pubout", "-out", p + ".rsa.pub"], check=True, capture_output=True)
+    return p
+
+
+def tar_gz(files, eof=True):
+    """One gzip member with a tar of {name: bytes}; eof=False leaves out the end blocks, as abuild-sign and abuild do."""
     bio = io.BytesIO()
-    with tarfile.open(fileobj=bio, mode="w:gz") as t:
-        data = text.encode()
-        ti = tarfile.TarInfo("APKINDEX")
-        ti.size = len(data)
-        t.addfile(ti, io.BytesIO(data))
-    return bio.getvalue()
+    with tarfile.open(fileobj=bio, mode="w") as t:
+        for n, data in files.items():
+            ti = tarfile.TarInfo(n)
+            ti.size = len(data)
+            t.addfile(ti, io.BytesIO(data))
+        end = t.offset
+    return gzip.compress(bio.getvalue() if eof else bio.getvalue()[:end], mtime=0)
+
+
+def sign(body, keyname="good", claim=None, extra=None):
+    sig = subprocess.run(["openssl", "dgst", "-sha1", "-sign", key(keyname)], input=body, check=True, capture_output=True).stdout
+    return tar_gz(dict({".SIGN.RSA.%s.rsa.pub" % (claim or keyname): sig}, **(extra or {})), eof=False) + body
+
+
+def index_text(entries):
+    return "".join("C:Q1%s-%s.apk\nP:%s\nV:%s\nD:%s\np:%s\n\n" % (e["name"], e["ver"], e["name"], e["ver"], e["deps"], e["prov"])
+                   for e in entries).encode()
+
+
+def make_index(entries, **kw):
+    return sign(tar_gz({"APKINDEX": index_text(entries)}), **kw)
+
+
+def make_apk(files=None, datahash=None):
+    """A complete .apk: signature, control and data members."""
+    data = tar_gz(files or {"usr/bin/foo": b"foo"})
+    info = "pkgname = foo\npkgver = 1.0-r0\ndatahash = %s\n" % (datahash or hashlib.sha256(data).hexdigest())
+    ctl = tar_gz({".PKGINFO": info.encode()}, eof=False)
+    return sign(ctl) + data
+
+
+def trust(td):
+    """Key directories that trust only the key "good": lk.KEYDIR, lk.ALPINE_KEYDIR."""
+    d = os.path.join(td, "keys")
+    for sub in ("", "x86_64", "aarch64"):
+        os.makedirs(os.path.join(d, sub), exist_ok=True)
+        shutil.copy(key("good") + ".rsa.pub", os.path.join(d, sub))
+    return d, d
+
+
+class Signatures(Base):
+    """The Alpine and leandros indexes count only when a trusted key signed them; a package only with its own data segment."""
+    BODY = [entry("foo", "1.0-r0")]
+
+    def setUp(self):
+        super().setUp()
+        self.keys = lk.KEYDIR, lk.ALPINE_KEYDIR
+        lk.KEYDIR, lk.ALPINE_KEYDIR = trust(self.td.name)
+
+    def tearDown(self):
+        lk.KEYDIR, lk.ALPINE_KEYDIR = self.keys
+        super().tearDown()
+
+    def read(self, data, repo="main"):
+        p = os.path.join(self.td.name, "idx")
+        with open(p, "wb") as f:
+            f.write(data)
+        return lk.signed_index(p, repo, "x86_64")
+
+    def refused(self, data, why, repo="main"):
+        with self.assertRaises(lk.BadSignature) as c:
+            self.read(data, repo)
+        self.assertIn(why, str(c.exception))
+
+    def test_good(self):
+        self.assertIn("P:foo", self.read(make_index(self.BODY)))
+        self.assertIn("P:foo", self.read(make_index(self.BODY), "leandros"))
+
+    def test_changed_index(self):
+        good, evil = make_index(self.BODY), tar_gz({"APKINDEX": index_text([entry("foo", "0.9-r0")])})
+        self.refused(good[:len(good) - len(tar_gz({"APKINDEX": index_text(self.BODY)}))] + evil, "does not verify")
+
+    def test_other_key(self):
+        self.refused(make_index(self.BODY, keyname="evil"), "not a trusted key")
+        self.refused(make_index(self.BODY, keyname="evil", claim="good"), "does not verify")
+        self.refused(make_index(self.BODY, claim="../keys/good"), "not a trusted key")
+
+    def test_unsigned(self):
+        self.refused(tar_gz({"APKINDEX": index_text(self.BODY)}), "not a signed APKINDEX")
+        self.refused(b"<html>captive portal</html>", "not a signed APKINDEX")
+
+    def test_index_smuggled_into_the_signature_member(self):
+        evil = index_text([entry("foo", "0.9-r0")])
+        text = self.read(make_index(self.BODY, extra={"APKINDEX": evil}))
+        self.assertIn("V:1.0-r0", text)
+        self.assertNotIn("0.9", text)
+        self.refused(make_index(self.BODY) + tar_gz({"APKINDEX": evil}), "3 gzip members")
+
+    def test_bad_index_never_replaces_the_cached_one(self):
+        repos, lk.REPOS = lk.REPOS, ("main",)
+        try:
+            url = "/alpine/edge/main/x86_64/APKINDEX.tar.gz"
+            Handler.files = {url: make_index(self.BODY)}
+            self.assertEqual(lk.load_index("x86_64", False)["foo"]["ver"], "1.0-r0")
+            Handler.files = {url: make_index([entry("foo", "2.0-r0")], keyname="evil")}
+            for get in (lambda: lk.load_index("x86_64", False), lambda: pins.fetch_index("main", "x86_64")):
+                with self.assertRaises(lk.BadSignature):
+                    get()
+                self.assertEqual(lk.load_index("x86_64", True)["foo"]["ver"], "1.0-r0")
+                self.assertEqual(os.listdir(lk.adir("x86_64")), ["APKINDEX-edge-main.tar.gz"])
+        finally:
+            lk.REPOS = repos
+
+    def test_repo_keys_are_alpines(self):
+        for a, k in (("x86_64", "6165ee59"), ("aarch64", "616ae350")):
+            self.assertEqual([f for f in os.listdir(os.path.join(self.keys[1], a))], ["alpine-devel@lists.alpinelinux.org-%s.rsa.pub" % k])
+
+    def listed(self, apk, cached=None):
+        """fetch_listed() of a package whose index entry was made from the true build."""
+        segs = lk.apkdb._apk_segments(make_apk())
+        p = dict(PKG, C=lk.apkdb._b64sha1(segs[1][0]))
+        if cached is not None:
+            self.cached(cached)
+        Handler.files = {ALPINE: apk}
+        return lk.fetch_listed("x86_64", p)
+
+    def swapped(self):
+        true = make_apk()
+        data = lk.apkdb._apk_segments(true)[2][0]
+        return true[:-len(data)] + tar_gz({"usr/bin/foo": b"something else"})
+
+    def test_package(self):
+        f, scripts = self.listed(make_apk())
+        self.assertEqual(scripts, [])
+        self.assertTrue(os.path.exists(f))
+
+    def test_swapped_data_segment(self):
+        """Signature and control member (all that C: covers) are the true ones."""
+        with self.assertRaises(lk.BadSignature) as c:
+            self.listed(self.swapped())
+        self.assertIn("datahash", str(c.exception))
+        self.assertFalse(os.path.exists(self.cached()))
+
+    def test_changed_control_segment(self):
+        with self.assertRaises(lk.BadSignature) as c:
+            self.listed(make_apk({"usr/bin/foo": b"something else"}))
+        self.assertIn("control checksum", str(c.exception))
+
+    def test_bad_cached_package_is_fetched_again(self):
+        for bad in (self.swapped(), b"garbage"):
+            f, _ = self.listed(make_apk(), cached=bad)
+            lk.control_info(f)
+
+
+class MissingGenerated(Base):
+    def test_message_names_the_remedies(self):
+        import alpinepkgs
+        with unittest.mock.patch.object(alpinepkgs.lk, "read_lock", lambda arch: ({}, [], "ab12")), \
+             unittest.mock.patch.object(alpinepkgs.lk, "CACHE", self.td.name), self.assertRaises(SystemExit) as c:
+            alpinepkgs.generated_entries("x86_64")
+        for part in (os.path.join(self.td.name, "x86_64", "generated-ab12.tar"), "copy that file", "alpine-lock.py generated x86_64"):
+            self.assertIn(part, str(c.exception))
+
+
+class Versions(unittest.TestCase):
+    def test_order(self):
+        """Results of `apk version -t`."""
+        for a, b in (("1.1.1", "1.1.1w"), ("1.1.1a", "1.1.1.1"), ("1.0", "1.0.0"), ("1.09", "1.1"), ("1.9", "1.10"), ("1.01", "1.1"),
+                     ("1.0", "1.0_p1"), ("1.0_rc1", "1.0"), ("1.2-r1", "1.2-r10"), ("2026c-r0", "2026d-r0"), ("1.9.1", "1.10"),
+                     ("0.0.1_git20240101", "0.0.1_git20250101"), ("9.1a", "9.1b"), ("1.010", "1.09")):
+            self.assertEqual((lk.vcmp(a, b), lk.vcmp(b, a), lk.vcmp(a, a)), (-1, 1, 0), (a, b))
 
 
 class Follow(Base):
@@ -214,13 +382,13 @@ class Follow(Base):
         super().setUp()
         self.adir = os.path.join(self.td.name, "ports-alpine")
         os.mkdir(self.adir)
-        self.old = (lk.ADIR, lk.REPOS, lk.LEANDROS_URL, lk.control_info, lk.pkginfo, lk.verify_index_signature, lk.cmd_generated,
+        self.old = (lk.ADIR, lk.REPOS, lk.LEANDROS_URL, lk.control_info, lk.pkginfo, lk.KEYDIR, lk.ALPINE_KEYDIR, lk.cmd_generated,
                     fw.LOCK, pins.toolchain_lock, pins.follow_toolchain, pins.follow_firmware, lk.policy_violations)
         lk.ADIR, lk.REPOS, lk.LEANDROS_URL = self.adir, ("main", "leandros"), self.url + "/leandros"
         lk.control_info = lambda f: ("Q1" + os.path.basename(f), [])
         self.info = {}
         lk.pkginfo = lambda f: self.info.get(os.path.basename(f), {})
-        lk.verify_index_signature = lambda p: None
+        lk.KEYDIR, lk.ALPINE_KEYDIR = trust(self.td.name)
         self.generated = []
         lk.cmd_generated = lambda arch: self.generated.append(arch)
         fw.LOCK = os.path.join(self.adir, "firmware.lock")
@@ -239,7 +407,7 @@ class Follow(Base):
             self.write(a + ".devlock", "# release edge\n# build-time -dev packages for the cross sysroot; scripts/alpine-dev.py lock\n")
 
     def tearDown(self):
-        (lk.ADIR, lk.REPOS, lk.LEANDROS_URL, lk.control_info, lk.pkginfo, lk.verify_index_signature, lk.cmd_generated,
+        (lk.ADIR, lk.REPOS, lk.LEANDROS_URL, lk.control_info, lk.pkginfo, lk.KEYDIR, lk.ALPINE_KEYDIR, lk.cmd_generated,
          fw.LOCK, pins.toolchain_lock, pins.follow_toolchain, pins.follow_firmware, lk.policy_violations) = self.old
         super().tearDown()
 
@@ -369,6 +537,113 @@ class Follow(Base):
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as c:
             pins.follow()
         self.assertIn("never mixed", str(c.exception))
+
+    def cache(self, *pkgs):
+        for n, v in pkgs:
+            for a in self.ARCHS:
+                with open(lk.apk_path(a, {"name": n, "ver": v}), "wb") as f:
+                    f.write(apkbytes(n, v))
+
+    def llvm(self):
+        """Alpine moved llvm to a new soname; our mesa was built with the old one. `viewer` moved to the new one as well."""
+        self.write("world", "mesa-leandros\nviewer\napp\n")
+        self.lock([("app", "1.0", "main"), ("llvm-libs", "23.1.8", "main"), ("mesa-leandros", "1.0", "leandros"), ("viewer", "1.0", "main"),
+                   ("zlib", "1.0", "main")])
+        self.info["llvm-libs-23.1.8.apk"] = {"provides": ["so:libLLVM.so.23.1=23.1"], "depend": ["so:libz.so.1"]}
+        self.info["zlib-1.0.apk"] = {"provides": ["so:libz.so.1=1.0"]}
+        self.info["viewer-1.0.apk"] = {"depend": ["so:libLLVM.so.23.1"]}
+        self.alpine([entry("app", "1.1"), entry("llvm-libs", "23.2.0", "so:libz.so.2", "so:libLLVM.so.23.2=23.2"),
+                     entry("zlib", "2.0", prov="so:libz.so.2=2.0"), entry("viewer", "1.1", "so:libLLVM.so.23.2"),
+                     entry("mesa-leandros", "1.0", "so:libLLVM.so.23.1", repo="leandros")])
+
+    def test_own_package_behind_a_soname_bump(self):
+        """The provider of the old soname stays, with what it needs itself, and so does the Alpine package that moved on."""
+        self.llvm()
+        self.cache(("llvm-libs", "23.1.8"), ("zlib", "1.0"), ("viewer", "1.0"))
+        out = self.follow()
+        self.assertEqual(self.names(), {"app": "1.1", "llvm-libs": "23.1.8", "mesa-leandros": "1.0", "viewer": "1.0", "zlib": "1.0"})
+        self.assertIn("own package behind: mesa-leandros needs so:libLLVM.so.23.1, Alpine has 23.2.0; kept llvm-libs 23.1.8 (x86_64)", out)
+        self.assertIn("kept viewer 1.0: 1.1 needs so:libLLVM.so.23.2", out)
+
+    def test_own_package_behind_a_soname_bump_and_the_old_provider_is_lost(self):
+        self.llvm()
+        before = self.read("x86_64.lock")
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as c:
+            pins.follow()
+        for part in ("mesa-leandros", "so:libLLVM.so.23.1", "llvm-libs 23.1.8", "Rebuild mesa-leandros"):
+            self.assertIn(part, str(c.exception))
+        self.assertEqual(self.read("x86_64.lock"), before)
+
+    UP = [entry("app", "1.0", "libfoo"), entry("tool", "1.0"), entry("libfoo", "1.1")]
+
+    def old_generated(self):
+        self.lock(self.LOCK)
+        for a in self.ARCHS:
+            self.write(a + ".lock", self.read(a + ".lock") + "generated " + "a" * 64 + "\n")
+        return {f: self.read(f) for f in os.listdir(self.adir)}
+
+    def test_failed_generated_step_restores_every_lock(self):
+        """The container step fails for the second architecture: nothing stays changed, and a retry does the whole work."""
+        before = self.old_generated()
+        self.alpine(self.UP)
+        works = lk.cmd_generated
+
+        def fails(arch):
+            self.assertIsNone(lk.read_lock(arch)[2])     # a run killed here leaves a lock no build accepts, not the old hash
+            if arch == self.ARCHS[0]:
+                raise SystemExit("container run failed (125)")
+        lk.cmd_generated = fails
+        for _ in range(2):
+            with self.assertRaises(SystemExit) as c:
+                self.ensure()
+            self.assertIn("container run failed", str(c.exception))
+            self.assertEqual({f: self.read(f) for f in os.listdir(self.adir)}, before)
+        lk.cmd_generated = works
+        self.assertEqual(self.ensure()[0], 0)
+        self.assertEqual(sorted(self.generated), ["aarch64", "x86_64"])
+        self.assertEqual(self.names()["libfoo"], "1.1")
+
+    def test_interrupt_and_policy_restore_too(self):
+        before = self.old_generated()
+        self.alpine(self.UP)
+        for name, err in (("follow_toolchain", KeyboardInterrupt), ("follow_firmware", SystemExit)):
+            with unittest.mock.patch.object(pins, name, side_effect=err), self.assertRaises(err):
+                self.follow()
+            self.assertEqual({f: self.read(f) for f in os.listdir(self.adir)}, before)
+        lk.control_info = lambda f: ("Q1" + os.path.basename(f), ["post-install"])
+        with self.assertRaises(SystemExit) as c:
+            self.follow()
+        self.assertIn("scriptallow", str(c.exception))
+        self.assertEqual({f: self.read(f) for f in os.listdir(self.adir)}, before)
+
+    def test_downgrade_is_refused(self):
+        """A stale mirror: tool 1.5 is locked, the index still has 1.0."""
+        self.lock([("app", "1.0", "main"), ("libfoo", "1.0", "main"), ("tool", "1.5", "main")])
+        before = {f: self.read(f) for f in os.listdir(self.adir)}
+        self.alpine(self.UP)
+        with self.assertRaises(SystemExit) as c:
+            self.ensure()
+        self.assertIn("tool: locked 1.5, offered 1.0", str(c.exception))
+        self.assertIn("OLDER", str(c.exception))
+        self.assertEqual({f: self.read(f) for f in os.listdir(self.adir)}, before)
+        self.write("pins", "tool 1.0\n")            # a withdrawn build, capped on purpose
+        self.follow()
+        self.assertEqual(self.names()["tool"], "1.0")
+
+    def test_downgrade_in_the_other_locks_is_refused(self):
+        self.lock(self.LOCK)
+        self.alpine(self.BASE)
+        old, new = {("toolchain.lock", "x86_64", "musl-dev"): "1.2"}, {("toolchain.lock", "x86_64", "musl-dev"): "1.1"}
+        with unittest.mock.patch.object(pins, "snapshot", side_effect=[old, new]), self.assertRaises(SystemExit) as c:
+            self.follow()
+        self.assertIn("musl-dev: locked 1.2, offered 1.1 (toolchain x86_64)", str(c.exception))
+
+    def test_undo_names_only_the_changed_locks(self):
+        self.lock(self.LOCK)
+        self.alpine(self.UP)
+        _, out, _ = self.ensure()
+        undo = [x for x in out.splitlines() if "git checkout" in x][0].split(" -- ")[1].split()
+        self.assertEqual(sorted(os.path.basename(p) for p in undo), ["aarch64.lock", "x86_64.lock"])
 
     def test_held_back_package(self):
         self.lock(self.LOCK)

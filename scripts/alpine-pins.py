@@ -21,7 +21,6 @@ import fcntl
 import importlib.util
 import os
 import sys
-import tarfile
 import time
 import urllib.error
 import urllib.request
@@ -71,11 +70,16 @@ def all_pins():
 
 
 # ---- the indexes ---------------------------------------------------------------------------------
-def fetch_index(url, dest):
+def fetch_index(repo, arch):
     """True when `dest` now holds the current index (downloaded, or the server says it did not change), False: no answer."""
+    url, dest = "%s/APKINDEX.tar.gz" % lk.repo_url(repo, arch), lk.index_path(repo, arch)
     hdr = {"User-Agent": "curl/8"}
     if os.path.exists(dest):
-        hdr["If-Modified-Since"] = email.utils.formatdate(os.path.getmtime(dest), usegmt=True)
+        try:
+            lk.signed_index(dest, repo, arch)
+            hdr["If-Modified-Since"] = email.utils.formatdate(os.path.getmtime(dest), usegmt=True)
+        except lk.BadSignature:
+            os.unlink(dest)          # ask for a whole new one
 
     def go():
         try:
@@ -86,12 +90,17 @@ def fetch_index(url, dest):
                 return
             raise
         tmp = "%s.part.%d" % (dest, os.getpid())
-        with open(tmp, "wb") as f:
-            f.write(data)
-        if lm:
-            t = email.utils.parsedate_to_datetime(lm).timestamp()
-            os.utime(tmp, (t, t))
-        os.replace(tmp, dest)
+        try:
+            with open(tmp, "wb") as f:
+                f.write(data)
+            lk.signed_index(tmp, repo, arch, url)   # ends the run: a server that answers with a wrong index is not "offline"
+            if lm:
+                t = email.utils.parsedate_to_datetime(lm).timestamp()
+                os.utime(tmp, (t, t))
+            os.replace(tmp, dest)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
     try:
         lk.netretry.retry(go, url)
@@ -106,8 +115,7 @@ def fetch_indexes():
     ok = True
     for arch in lk.ARCHS:
         for repo in lk.REPOS:
-            dest = os.path.join(lk.adir(arch), "APKINDEX-%s-%s.tar.gz" % (lk.REL, repo))
-            ok = fetch_index("%s/APKINDEX.tar.gz" % lk.repo_url(repo, arch), dest) and ok
+            ok = fetch_index(repo, arch) and ok
     return ok
 
 
@@ -115,12 +123,12 @@ def served(arch):
     """{repo: {(name, version)}} listed by the cached indexes (Alpine's, plus the leandros repository's superseded builds)."""
     out = {}
     for repo in lk.REPOS:
-        p = os.path.join(lk.adir(arch), "APKINDEX-%s-%s.tar.gz" % (lk.REL, repo))
+        p = lk.index_path(repo, arch)
         s = out[repo] = set()
         if not os.path.exists(p):
             continue
         name = None
-        for line in tarfile.open(p).extractfile("APKINDEX").read().decode().split("\n"):
+        for line in lk.signed_index(p, repo, arch).split("\n"):
             if line.startswith("P:"):
                 name = line[2:]
             elif line.startswith("V:"):
@@ -159,11 +167,36 @@ def read_holdback():
     return out
 
 
+def offers(p, name, op, ver):
+    """Does the index record `p` satisfy the dependency (by its own name, or by a provided name or soname)?"""
+    return (p["name"] == name and lk.satisfies(p["ver"], op, ver)) or any(
+        b == name and lk.satisfies(v or None, op, ver) for b, _, v in (x.partition("=") for x in p["prov"]))
+
+
+def locked_provider(arch, dep, old, idx, keep):
+    """(name, [lost]) of the locked package that satisfies `dep`, by name or by what it provides (so:libLLVM.so.23.1). Only
+    packages the index has in another version can: the others' provides are in the index. lost: files nobody has any more."""
+    _, name, op, ver = lk.parse_dep(dep)
+    if name in old and name not in keep and lk.satisfies(old[name]["ver"], op, ver):
+        return name, []
+    lost = []
+    for n, p in sorted(old.items()):
+        q = idx.get(n)
+        if n in keep or (q is not None and q["ver"] == p["ver"] and q["C"] == p["C"]):
+            continue
+        try:
+            if offers(lk.index_entry(arch, p), name, op, ver):
+                return n, []
+        except lk.PinGone:
+            lost.append("%s %s" % (n, p["ver"]))
+    return None, lost
+
+
 def resolve_keep(arch, idx, world, held, old, hold, notes):
     """lk.resolve() over `idx`; a locked package that must stay (held back, or needed by one of our own packages that is
     behind Alpine) replaces what the index offers. -> (chosen, held records)."""
     keep = {n: old[n] for n in hold if n in old}
-    for _ in range(100):
+    for _ in range(len(old) + 1):
         use = dict(idx)
         for n, p in keep.items():
             try:
@@ -175,13 +208,28 @@ def resolve_keep(arch, idx, world, held, old, hold, notes):
         try:
             return lk.resolve(use, world, held)
         except lk.NoProvider as ex:
+            req, cand = use.get(ex.req), old.get(ex.req)
             _, name, op, ver = lk.parse_dep(ex.dep)
-            req, cand = use.get(ex.req), old.get(name)
-            if req is None or req["repo"] != "leandros" or cand is None or name in keep or not lk.satisfies(cand["ver"], op, ver):
+            if req is None:
                 raise
-            keep[name] = cand
-            notes.append("own package behind: %s needs %s %s, Alpine has %s; kept %s %s (%s)" % (
-                ex.req, name, ver or "", idx[name]["ver"] if name in idx else "no such package", name, cand["ver"], arch))
+            if req["repo"] == "leandros" or req.get("kept"):   # our package, or an old one kept for it, needs an old package
+                n, lost = locked_provider(arch, ex.dep, old, idx, keep)
+                if n is None and lost:
+                    lk.die("%s: %s %s needs %s, which Alpine no longer has: our own package is behind Alpine. The locked package "
+                           "that provides it is gone from Alpine and not in the cache (one of: %s). Rebuild %s in "
+                           "forain/leandros-apk first." % (arch, ex.req, req["ver"], ex.dep, ", ".join(lost), ex.req))
+                if n is None:
+                    raise
+                keep[n] = old[n]
+                notes.append("own package behind: %s needs %s, Alpine has %s; kept %s %s (%s)" % (
+                    ex.req, ex.dep if name != n else (name + " " + (ver or "")).strip(),
+                    idx[n]["ver"] if n in idx else "no such package", n, old[n]["ver"], arch))
+            elif cand is not None and cand["ver"] != req["ver"] and any(n in idx and offers(idx[n], name, op, ver) for n in keep):
+                keep[ex.req] = cand      # Alpine's new version needs the new version of a package that stays: it stays too
+                notes.append("kept %s %s: %s needs %s, and its provider stays at the locked version (%s)" % (
+                    ex.req, cand["ver"], req["ver"], ex.dep, arch))
+            else:
+                raise
     lk.die("%s: the own-package/hold-back loop does not end" % arch)
 
 
@@ -216,32 +264,28 @@ def new_lock(arch, chosen, old):
             pkgs[n] = o
             continue
         e = {"name": n, "ver": p["ver"], "repo": p["repo"], "C": p["C"], "sha256": "", "scripts": []}
-        f = lk.apk_path(arch, e)
-        if not os.path.exists(f):
-            lk.download("%s/%s" % (lk.repo_url(p["repo"], arch), lk.apk_name(e)), f)
+        f, e["scripts"] = lk.fetch_listed(arch, e)
         e["sha256"] = lk.sha256_file(f)
-        c, e["scripts"] = lk.control_info(f)
-        if c != p["C"]:
-            lk.die("%s: control checksum %s != index %s" % (n, c, p["C"]))
         pkgs[n] = e
     return pkgs
 
 
 def follow_lock(arch, notes):
     """Rewrite <arch>.lock when it changed (and regenerate its generated tar); -> True when it did."""
-    old, oldheld, gen = lk.read_lock(arch)
+    old, oldheld, _ = lk.read_lock(arch)
     idx = lk.load_index(arch, True)
     chosen, heldrec = resolve_keep(arch, idx, lk.world_for(arch), set(lk.read_list(os.path.join(lk.ADIR, "held"))),
                                    old, read_holdback(), notes)
     notes += behind_notes(arch, chosen, idx)
+    lk.refuse_downgrades([(n, old[n]["ver"], p["ver"], arch) for n, p in sorted(chosen.items()) if n in old])
     pkgs = new_lock(arch, chosen, old)
     heldrec = sorted(set(heldrec))
     if pkgs == old and heldrec == sorted(set(oldheld)):
         return False
-    lk.write_lock(arch, pkgs, heldrec, gen)
     bad = lk.policy_violations(pkgs)
     if bad:
         lk.die("maintainer scripts not allowed (ports/alpine/scriptallow): " + "; ".join(bad))
+    lk.write_lock(arch, pkgs, heldrec, None)   # the old generated tar does not belong to these packages
     lk.cmd_generated(arch)
     return True
 
@@ -317,9 +361,8 @@ def follow(dry=False, fetch=True, listfile=None):
     if fetch and not fetch_indexes():
         lk.die("no complete answer from Alpine; the locks stay as they are (both architectures need the same index state)")
     before = snapshot()
-    saved = {f: open(f, "rb").read() for f in lock_files()}
     notes = []
-    try:
+    with lk.locks_kept(lock_files(), always=dry) as saved:   # any failure puts every lock back: a retry starts from the old state
         for step in (lambda a: follow_lock(a, notes), lambda a: follow_dev(a, notes)):
             for arch in lk.ARCHS:
                 lk.REL = rel
@@ -329,12 +372,9 @@ def follow(dry=False, fetch=True, listfile=None):
         lk.REL = rel
         follow_firmware()
         after = snapshot()
-    finally:
-        if dry:
-            for f, b in saved.items():
-                with open(f, "wb") as fh:
-                    fh.write(b)
-    rows = table(before, after)
+        rows = table(before, after)
+        lk.refuse_downgrades([r for r in rows if "-" not in (r[1], r[2])])
+        changed = [os.path.relpath(f, lk.ROOT) for f, b in saved.items() if open(f, "rb").read() != b]
     if rows:
         w = max(len(r[0]) for r in rows)
         print("%-*s  %-18s %-18s %s" % (w, "package", "old", "new", "where"))
@@ -354,7 +394,7 @@ def follow(dry=False, fetch=True, listfile=None):
                 f.write("%s\t%s\t%s\t%s\n" % (n, a, b, wh))
             for n in sorted(set(notes)):
                 f.write("# %s\n" % n)
-    return 0
+    return [] if dry else changed
 
 
 # ---- build hook ----------------------------------------------------------------------------------
@@ -373,8 +413,10 @@ def cmd_ensure():
         if r == 0:
             return 0
         print("alpine-pins: following Alpine: every lock moves to the versions it serves now; the packages below are UPGRADED "
-              "in this build (the working tree's ports/alpine changed; commit it, or `git checkout ports/alpine` to undo)")
-        follow(fetch=False)
+              "in this build")
+        changed = follow(fetch=False)
+        if changed:
+            print("alpine-pins: changed in the working tree: commit these lock files, or undo with\n  git checkout -- %s" % " ".join(changed))
     return 0
 
 
@@ -433,7 +475,8 @@ def main(argv):
         return cmd_ensure()
     if c == "follow":
         lst = rest[rest.index("--list") + 1] if "--list" in rest else None
-        return follow("--dry-run" in rest, True, lst)
+        follow("--dry-run" in rest, True, lst)
+        return 0
     lk.die(__doc__)
 
 
