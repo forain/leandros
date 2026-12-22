@@ -1046,7 +1046,7 @@ def cmd_pi_deploy(t, a):
         print(f"--safe: the trial resets the Pi if not confirmed within {a.safe} s (pi-promote confirms it)")
     t.run(f"mkdir -p {PI_DIR}/trial")
     upload(t, [(k, f"{PI_DIR}/trial/kernel", None), (i, f"{PI_DIR}/trial/initrd", None)])
-    rev = subprocess.run(["git", "-C", REPO, "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True).stdout.strip()
+    rev = subprocess.run(["git", "-C", REPO, "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True, errors="replace").stdout.strip()
     t.run(f"echo {shlex.quote(rev + ' ' + time.strftime('%Y-%m-%dT%H:%M:%S'))} > {PI_DIR}/trial/info && sync")
     if a.no_exec:
         print(f"staged in {PI_DIR}/trial (not booted)")

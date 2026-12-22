@@ -86,7 +86,7 @@ def objcopy_binary(elf_path):
     tool = shutil.which("llvm-objcopy") or shutil.which("rust-objcopy")
     if not tool:
         try:
-            sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
+            sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, errors="replace").stdout.strip()
             for root, _d, files in os.walk(os.path.join(sysroot, "lib", "rustlib")):
                 if "llvm-objcopy" in files:
                     tool = os.path.join(root, "llvm-objcopy")

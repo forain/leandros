@@ -46,7 +46,7 @@ def log(*a):
 
 
 def drv(*a, timeout=600):
-    r = subprocess.run([sys.executable, DRV, *a], capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run([sys.executable, DRV, *a], capture_output=True, text=True, errors="replace", timeout=timeout)
     return r.stdout + r.stderr
 
 
@@ -208,7 +208,7 @@ def _cputime_s(pid):
         except Exception:
             return None
     try:
-        out = subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        out = subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True, errors="replace").stdout.strip()
     except Exception:
         return None
     if not out:
@@ -225,7 +225,7 @@ def _cputime_s(pid):
 
 
 def _mtl_pids():
-    out = subprocess.run(["pgrep", "-f", "MTLCompilerService.xpc"], capture_output=True, text=True).stdout
+    out = subprocess.run(["pgrep", "-f", "MTLCompilerService.xpc"], capture_output=True, text=True, errors="replace").stdout
     return [int(x) for x in out.split()]
 
 

@@ -95,7 +95,7 @@ def main():
         dt, p = timed(t.ssh_argv(f"head -c {n} /dev/urandom"))
         ups.append(len(p.stdout) * 8 / 1048576 / dt if p.returncode == 0 and len(p.stdout) == n else 0.0)
     os.unlink(blob)
-    ping = subprocess.run(["ping", "-c", str(a.ping), "-i", "0.2", t.host], capture_output=True, text=True)
+    ping = subprocess.run(["ping", "-c", str(a.ping), "-i", "0.2", t.host], capture_output=True, text=True, errors="replace")
     pm = re.search(r"([\d.]+)% packet loss", ping.stdout)
     rtt = re.search(r"= ([\d.]+)/([\d.]+)/([\d.]+)", ping.stdout)
     n1, w1 = nic_wifi(t), wifi_tx(t)

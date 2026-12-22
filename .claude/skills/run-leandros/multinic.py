@@ -108,13 +108,13 @@ def main(argv):
 
     if driver._qemu_pid() is not None:
         subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
-    r = subprocess.run([sys.executable, DRV, "start", arch, mode], capture_output=True, text=True, timeout=900)
+    r = subprocess.run([sys.executable, DRV, "start", arch, mode], capture_output=True, text=True, errors="replace", timeout=900)
     if r.returncode != 0:
         print(r.stdout[-2000:], r.stderr[-2000:])
         step("boot", False, "start failed")
         return 1
     lg = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(60 * scale))],
-                        capture_output=True, text=True, timeout=900)
+                        capture_output=True, text=True, errors="replace", timeout=900)
     if lg.returncode != 0:
         step("boot", False, "login failed")
         return 1

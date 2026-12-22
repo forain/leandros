@@ -24,7 +24,7 @@ LINE = "[el] running at EL2 (VHE)"
 
 
 def drv(*args, timeout=300, env=None):
-    p = subprocess.run(DRV + list(args), capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO)
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -54,7 +54,7 @@ def main():
                     imgclone.clone_file(src, dst)
             if ktest:
                 r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, "ktest=elcheck"],
-                                   capture_output=True, text=True)
+                                   capture_output=True, text=True, errors="replace")
                 if r.returncode != 0:
                     return None, r.stdout + r.stderr
             env.update(LEANDROS_DISK_IMAGE=img, LEANDROS_ROOT_IMAGE=root)

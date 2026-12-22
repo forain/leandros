@@ -83,11 +83,11 @@ def main(argv):
     ok, detail = False, "no sample"
     try:
         stop()
-        stt = subprocess.run([sys.executable, DRV, "start", arch], capture_output=True, text=True, timeout=900)
+        stt = subprocess.run([sys.executable, DRV, "start", arch], capture_output=True, text=True, errors="replace", timeout=900)
         if stt.returncode != 0:
             print("start failed: " + (stt.stdout + stt.stderr)[-600:], flush=True)
         lg = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(120 * scale))],
-                            capture_output=True, text=True, timeout=1200)
+                            capture_output=True, text=True, errors="replace", timeout=1200)
         t0 = time.time()
         while time.time() - t0 < 120 * scale and "dhcp: bound" not in sh("cat /proc/net/nic"):
             time.sleep(2)

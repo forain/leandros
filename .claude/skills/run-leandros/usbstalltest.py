@@ -40,7 +40,7 @@ def rtt_bound(arch):
 
 
 def drv(*args, timeout=200, env=None):
-    p = subprocess.run(DRV + list(args), capture_output=True, text=True,
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace",
                        timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 

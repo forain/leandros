@@ -29,12 +29,12 @@ DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 
 
 def drv(*a, timeout=300):
-    p = subprocess.run(DRV + list(a), capture_output=True, text=True, timeout=timeout, cwd=REPO)
+    p = subprocess.run(DRV + list(a), capture_output=True, text=True, errors="replace", timeout=timeout, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
 
 def guest(cmd, timeout=120):
-    r = subprocess.run(PUSH + ["--timeout", str(timeout), "--cmd", cmd], capture_output=True, text=True, env=ENV)
+    r = subprocess.run(PUSH + ["--timeout", str(timeout), "--cmd", cmd], capture_output=True, text=True, errors="replace", env=ENV)
     return r.returncode, r.stdout + r.stderr
 
 
@@ -59,7 +59,7 @@ def main():
         rc, out = guest(f"{KX} --reuse-cmdline --append='kexec.gen=1 kexec.test=acpiresvd{NOFIX}'")
         check("gen0 load", rc == 0, out.strip()[-80:])
         m = os.path.getsize(driver.SERIAL_FULL_LOG)
-        r = subprocess.run(PUSH + ["--timeout", "240", "--kexec-exec", "kexec.gen=1"], capture_output=True, text=True, env=ENV)
+        r = subprocess.run(PUSH + ["--timeout", "240", "--kexec-exec", "kexec.gen=1"], capture_output=True, text=True, errors="replace", env=ENV)
         check("gen0 -> gen1", r.returncode == 0, (r.stdout + r.stderr).strip()[-120:])
         with open(driver.SERIAL_FULL_LOG, "rb") as f:
             f.seek(m)

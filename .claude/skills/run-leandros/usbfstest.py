@@ -24,7 +24,7 @@ PAT = "USBFSPATTERN-0123"
 
 
 def drv(*args, timeout=200, env=None):
-    p = subprocess.run(DRV + list(args), capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO)
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -106,7 +106,7 @@ def run(arch, which, run_id):
             sh(f"sh -c 'usbfstest kbd {kb} > /tmp/kbd.out 2>&1 &' ; true", 20)
             t0 = time.time()
             while time.time() - t0 < 30 and "KBD_READY" not in sh("cat /tmp/kbd.out", 20): time.sleep(1)
-            hk = subprocess.run([sys.executable, os.path.join(HERE, "hidkeytest.py")], env=env, cwd=REPO, capture_output=True, text=True)
+            hk = subprocess.run([sys.executable, os.path.join(HERE, "hidkeytest.py")], env=env, cwd=REPO, capture_output=True, text=True, errors="replace")
             print("hidkeytest:", (hk.stdout + hk.stderr).strip()[-200:])
             t0 = time.time()
             while time.time() - t0 < 15 and "KBD_DONE" not in sh("cat /tmp/kbd.out", 20): time.sleep(1)

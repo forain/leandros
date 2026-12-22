@@ -452,7 +452,7 @@ def _gpu_request(args):
 def _venus_capable_qemu(name):
     try:
         out = subprocess.run([_qemu_bin(name), "-device", "virtio-gpu-gl-pci,help"],
-                             capture_output=True, text=True, timeout=20)
+                             capture_output=True, text=True, errors="replace", timeout=20)
         return "venus=" in out.stdout + out.stderr
     except Exception:
         return False
@@ -462,8 +462,8 @@ def _gl_capable_qemu(name):
     """This host's QEMU has a virgl device and an egl-headless display."""
     try:
         exe = _qemu_bin(name)
-        devs = subprocess.run([exe, "-device", "help"], capture_output=True, text=True, timeout=20)
-        disp = subprocess.run([exe, "-display", "help"], capture_output=True, text=True, timeout=20)
+        devs = subprocess.run([exe, "-device", "help"], capture_output=True, text=True, errors="replace", timeout=20)
+        disp = subprocess.run([exe, "-display", "help"], capture_output=True, text=True, errors="replace", timeout=20)
         return ("virtio-gpu-gl-pci" in devs.stdout + devs.stderr
                 and "egl-headless" in disp.stdout + disp.stderr)
     except Exception:
@@ -488,11 +488,11 @@ def _virgl_usable():
         return False
     try:
         devs = subprocess.run([_qemu_bin("qemu-system-x86_64"), "-device", "help"],
-                              capture_output=True, text=True, timeout=20)
+                              capture_output=True, text=True, errors="replace", timeout=20)
         if "virtio-vga-gl" not in (devs.stdout + devs.stderr):
             return False
         disp = subprocess.run([_qemu_bin("qemu-system-x86_64"), "-display", "help"],
-                              capture_output=True, text=True, timeout=20)
+                              capture_output=True, text=True, errors="replace", timeout=20)
         return "egl-headless" in (disp.stdout + disp.stderr)
     except Exception:
         return False
@@ -1536,6 +1536,14 @@ def _hold_host_awake(qemu_pid):
         pass
 
 
+def _emit(data: bytes):
+    """Print guest bytes as valid UTF-8. A tail cut inside a character (the
+    boot output is full of box drawing) used to go out raw, and a caller that
+    read this driver's output with text=True died of UnicodeDecodeError."""
+    sys.stdout.write(data.decode("utf-8", errors="replace"))
+    sys.stdout.flush()
+
+
 def cmd_start(arch="aarch64", mode="uefi", venus=False, virgl=False):
     if _qemu_pid() is not None:
         print("QEMU already running. Run 'stop' first.")
@@ -1658,8 +1666,7 @@ def cmd_start(arch="aarch64", mode="uefi", venus=False, virgl=False):
     # Print last 1 KB of boot output so the caller can see the prompt
     try:
         with open(SERIAL_LOG, "rb") as lf:
-            sys.stdout.buffer.write(lf.read()[-1024:])
-            print()
+            _emit(lf.read()[-1024:] + b"\n")
     except Exception:
         pass
 
@@ -2664,7 +2671,7 @@ def cmd_session(cmds, step_timeout=6):
 def cmd_log():
     try:
         with open(SERIAL_LOG, "rb") as f:
-            sys.stdout.buffer.write(f.read())
+            _emit(f.read())
     except FileNotFoundError:
         print("No log file yet.")
 

@@ -67,7 +67,7 @@ def fsck(img, strict_leaks):
     args = [sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), img, "--strict-links"]
     if strict_leaks:
         args.append("--strict-leaks")
-    r = subprocess.run(args, capture_output=True, text=True, timeout=600)
+    r = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=600)
     tail = [l for l in r.stdout.splitlines() if l.startswith(("ERROR", "warning", "checkpoint", "fsck", "note"))]
     return r.returncode == 0, "\n    ".join(tail[-8:])
 

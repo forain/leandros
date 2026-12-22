@@ -1230,7 +1230,7 @@ def flake_ledger(c, arch, tries):
     """Append a suite that failed and then passed on the inline retry to the flake ledger (tsv: date, suite, arch, ref)."""
     path = os.environ.get("RUNTESTS_FLAKE_LEDGER", "/data/bq-logs/flake-ledger.tsv")
     try:
-        ref = subprocess.run(["git", "-C", REPO, "rev-parse", "--short=8", "HEAD"], capture_output=True, text=True).stdout.strip()
+        ref = subprocess.run(["git", "-C", REPO, "rev-parse", "--short=8", "HEAD"], capture_output=True, text=True, errors="replace").stdout.strip()
         with open(path, "a") as f:
             f.write(f"{time.strftime('%F %T')}\t{c}\t{arch}\t{ref}\t{tries - 1}/{tries}\n")
     except Exception:  # noqa: BLE001
@@ -1763,7 +1763,7 @@ def run_meta(arch, tag, subs, k):
             env = dict(os.environ, LEANDROS_RUN_ID=f"{rid}-{s}", FFSESSION_OUT=sd, TMPDIR=os.path.join(sd, "tmp"))
             p = subprocess.Popen([sys.executable, os.path.join(tree, ".claude", "skills", "run-leandros", "runtests.py"),
                                   arch, f"{tag}-{s}", "--suite", s], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 text=True, bufsize=1, env=env, cwd=tree)
+                                 text=True, errors="replace", bufsize=1, env=env, cwd=tree)
             n = 0
             for line in p.stdout:
                 line = line.rstrip("\n")
@@ -1893,7 +1893,7 @@ def run_sharded(arch, tag, cmds, k, gpu, mode, base_timeout, cmdline, keep, repe
             argv.append("--keep")
         argv += b
         procs.append((j, b, sd, subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                                 text=True, bufsize=1, env=env, cwd=tree)))
+                                                 text=True, errors="replace", bufsize=1, env=env, cwd=tree)))
         return procs[-1]
 
     def pump(j, p):

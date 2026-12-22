@@ -21,7 +21,7 @@ def main():
     if not tsc or "(kvmclock)" not in tsc[-1]:
         ok = False; print("FAIL: TSC frequency not from kvmclock")
     r = subprocess.run([sys.executable, os.path.join(HERE, "clockdrift.py"), "20", "nitrolevel"],
-                       capture_output=True, text=True, timeout=120)
+                       capture_output=True, text=True, errors="replace", timeout=120)
     out = (r.stdout or "").strip(); print(out, (r.stderr or "")[-200:])
     m = re.search(r"err=([-+0-9.]+)", out)
     if not m or abs(float(m.group(1))) >= 0.1:
