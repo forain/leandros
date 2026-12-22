@@ -99,8 +99,9 @@ extern "C" {
     /// `row`. Blank cells are skipped — `fb_vt_repaint_begin` already blanked.
     fn fb_vt_paint_row(row: u32, cells: *const u64, len: u32);
     /// Park the console cursor at `(col, row)`, restore the SGR foreground and
-    /// reset the escape parser, then flush the whole repaint in one transfer.
-    fn fb_vt_repaint_end(col: u32, row: u32, fg: u32, sgr: u64);
+    /// the tab stops, reset the escape parser, then flush the whole repaint in
+    /// one transfer.
+    fn fb_vt_repaint_end(col: u32, row: u32, fg: u32, sgr: u64, tabs: &crate::wcwidth::TabStops);
     /// Enable or disable framebuffer console output. No clear, no banner.
     fn fb_vt_console_gate(enabled: bool);
     /// True while a DRM open holds the scanout.
@@ -180,7 +181,7 @@ struct Screen {
     /// UTF-8 continuation bytes still expected, and the accumulator.
     utf8_left: u8,
     utf8_acc: u32,
-    /// Tab stops (`ESC H`, `CSI g`); every 8 columns until changed.
+    /// Tab stops (`ESC H`, `CSI g`); every 8 columns until changed, and after `ESC c`.
     tabs: crate::wcwidth::TabStops,
     /// Last printed graphic character, for `CSI n b` (REP); 0 = none.
     last_char: u32,
@@ -376,7 +377,8 @@ impl Screen {
                     b']' => ESC_OSC,
                     b'(' | b')' => { self.cs_target = c; ESC_DISCARD1 }
                     b'*' | b'+' | b'#' | b'%' => { self.cs_target = 0; ESC_DISCARD1 }
-                    b'c' => { self.g0_gfx = false; self.g1_gfx = false; self.shift_out = false; self.cursor_hidden = false; ESC_GROUND }
+                    b'c' => { self.g0_gfx = false; self.g1_gfx = false; self.shift_out = false; self.cursor_hidden = false;
+                              self.tabs = crate::wcwidth::TabStops::default_stops(); ESC_GROUND }
                     b'7' => { self.saved_col = self.cur_col; self.saved_row = self.cur_row; ESC_GROUND }
                     b'8' => { self.cur_col = self.saved_col; self.cur_row = self.saved_row; ESC_GROUND }
                     // ESC M — reverse index.
@@ -1162,16 +1164,16 @@ fn repaint(idx: usize) {
         }
         unsafe { fb_vt_paint_row(r as u32, row_buf.as_ptr(), cols as u32) };
     }
-    let (col, row, fg, sgr) = {
+    let (col, row, fg, sgr, tabs) = {
         let s = SCREENS.lock();
         let t = &s[idx];
         let sgr = ((t.sfg ^ FG_XOR) as u64) | (t.sbg as u64) << 24 | (t.bold as u64) << 32
             | (t.rev as u64) << 33 | (t.g0_gfx as u64) << 34 | (t.g1_gfx as u64) << 35
             | (t.shift_out as u64) << 36 | (t.dim as u64) << 37 | (t.ul as u64) << 38
             | (t.blink as u64) << 39 | (t.cursor_hidden as u64) << 40;
-        (t.cur_col, t.cur_row, t.fg_enc ^ FG_XOR, sgr)
+        (t.cur_col, t.cur_row, t.fg_enc ^ FG_XOR, sgr, t.tabs)
     };
-    unsafe { fb_vt_repaint_end(col, row, fg, sgr) };
+    unsafe { fb_vt_repaint_end(col, row, fg, sgr, &tabs) };
 }
 
 /// Apply the console gate: the framebuffer console paints iff the active VT is

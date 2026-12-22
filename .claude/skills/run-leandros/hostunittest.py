@@ -27,8 +27,12 @@ def main():
     args = [a for a in sys.argv[1:] if a not in ("x86_64", "aarch64")]
     host = re.search(r"^host: (\S+)", subprocess.run(["rustc", "-vV"], cwd=REPO, capture_output=True, text=True).stdout, re.M)[1]
     target = os.environ.get("HOSTUNIT_TARGET_DIR", os.path.join(REPO, "target/host-unit"))
+    todo = args or [c for c in crates() if c not in SKIP]
+    if not todo:
+        print("FAIL hostunit: no test crate found (not a git checkout?)")
+        return 1
     bad = 0
-    for c in args or [c for c in crates() if c not in SKIP]:
+    for c in todo:
         r = subprocess.run(["cargo", "test", "--manifest-path", os.path.join(REPO, c, "Cargo.toml"), "--target", host,
                             "--target-dir", target], cwd=REPO, capture_output=True, text=True, errors="replace")
         n = sum(int(x) for x in re.findall(r"^test result: \w+\. (\d+) passed", r.stdout, re.M))

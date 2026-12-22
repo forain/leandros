@@ -2257,14 +2257,36 @@ unsafe fn t_fb_tab_stops(tty0: c_int) -> bool {
     };
     let cht = lit(0, 5) != 0 && lit(0, 8) == 0;
     let cbt = lit(1, 5) != 0 && lit(1, 16) == 0;
-    out(b"  cht="); out_num(cht as usize); out(b" cbt="); out_num(cbt as usize); out(b"\n");
+    // Another VT keeps its own stops (every 8 columns), and this one still has the one at column 5 afterwards.
+    let other = if free == 6 { 5 } else { 6 };
+    let opath = [b'/', b'd', b'e', b'v', b'/', b't', b't', b'y', b'0' + other as u8, 0];
+    let ofd = open(opath.as_ptr(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    let osid = login_pause(ofd);
+    let mut swapped = ofd >= 0 && switch_to(tty0, other);
+    sleep_ms(300);
+    let msg = b"\x1b[2J\x1b[1;1H\x1b[IX\x1b[5;1H";
+    write(ofd, msg.as_ptr() as *const c_void, msg.len());
+    sleep_ms(500);
+    let away = lit(0, 8) != 0 && lit(0, 5) == 0;
+    login_resume(osid);
+    close(ofd);
+    swapped &= switch_to(tty0, free as usize);
+    sleep_ms(300);
+    // ESC c puts the default stops back.
+    let msg = b"\x1b[3;1H\x1b[IX\x1bc\x1b[4;1H\x1b[IX\x1b[6;1H";
+    write(fd, msg.as_ptr() as *const c_void, msg.len());
+    sleep_ms(500);
+    let back = lit(2, 5) != 0 && lit(2, 8) == 0;
+    let ris = lit(3, 8) != 0 && lit(3, 5) == 0;
+    out(b"  cht="); out_num(cht as usize); out(b" cbt="); out_num(cbt as usize); out(b" other_vt="); out_num(away as usize);
+    out(b" back="); out_num(back as usize); out(b" reset="); out_num(ris as usize); out(b"\n");
     reset_tabs(fd);
     switch_to(tty0, 1);
     sleep_ms(100);
     login_resume(sid);
     close(fd);
     close(fb);
-    report(name, shown && cht && cbt)
+    report(name, shown && swapped && cht && cbt && away && back && ris)
 }
 
 /// Narrow non-ASCII code points must draw their real Unifont glyph (precomposed

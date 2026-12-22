@@ -474,7 +474,8 @@ impl Framebuffer {
                     // Charset / DEC selectors take one more byte: ESC ( B, ESC # 8, …
                     b'(' | b')' => { self.cs_target = c; EscState::Discard1 }
                     b'*' | b'+' | b'#' | b'%' => { self.cs_target = 0; EscState::Discard1 }
-                    b'c' => { self.g0_gfx = false; self.g1_gfx = false; self.shift_out = false; self.cur_hidden = false; EscState::Ground }
+                    b'c' => { self.g0_gfx = false; self.g1_gfx = false; self.shift_out = false; self.cur_hidden = false;
+                              self.tabs = crate::wcwidth::TabStops::default_stops(); EscState::Ground }
                     b'7' => { self.saved_cursor = (self.cursor_x, self.cursor_y); EscState::Ground }
                     b'8' => { let (x, y) = self.saved_cursor;
                               self.cursor_x = x; self.cursor_y = y; EscState::Ground }
@@ -1555,13 +1556,13 @@ pub extern "C" fn fb_vt_paint_row(row: u32, cells: *const u64, len: u32) {
 }
 
 /// Finish a VT repaint: park the console cursor on the restored VT's cell,
-/// restore its SGR foreground, resync the escape parser and transfer once.
+/// restore its SGR foreground and tab stops, resync the escape parser and transfer once.
 ///
 /// The parser reset matters: a switch can land between the `ESC [` and the
 /// final byte of a sequence the outgoing VT was mid-way through, and a console
 /// left in `Csi` swallows the incoming VT's next few characters as parameters.
 #[no_mangle]
-pub extern "C" fn fb_vt_repaint_end(col: u32, row: u32, fg: u32, sgr: u64) {
+pub extern "C" fn fb_vt_repaint_end(col: u32, row: u32, fg: u32, sgr: u64, tabs: &crate::wcwidth::TabStops) {
     {
         let mut fb = KERNEL_FB.lock();
         if fb.char_width == 0 || fb.char_height == 0 { return; }
@@ -1589,6 +1590,7 @@ pub extern "C" fn fb_vt_repaint_end(col: u32, row: u32, fg: u32, sgr: u64) {
         fb.fg = efg;
         fb.bgi = ebg;
         fb.bg = palette(ebg);
+        fb.tabs = *tabs;
         fb.esc = EscState::Ground;
         fb.params_len = 0;
     }

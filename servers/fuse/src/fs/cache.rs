@@ -115,6 +115,11 @@ impl AddressSpaceOps for FuseAs<'_> {
 pub(super) struct AppendGate<'a> { fs: &'a FuseFs, ino: u64 }
 impl Drop for AppendGate<'_> { fn drop(&mut self) { self.fs.pc.busy.lock().remove(&self.ino); kenv::wake_poll(); } }
 
+/// A read, write or notification still running at the unmount can cache pages after `pc_shutdown`; each holds the
+/// file system, so what they left goes with the last of them.
+#[cfg(feature = "kernel")]
+impl Drop for FuseFs { fn drop(&mut self) { self.pc_shutdown(); } }
+
 impl FuseFs {
     #[cfg(feature = "kernel")]
     pub fn set_port(&self, p: u32) { self.sv.set_port(p); }

@@ -754,7 +754,7 @@ fn kernel_kexec() -> isize {
     // left running writes into pages the next kernel calls free (Pi 5 RP1
     // GEM, 2026-10-27). Then config-space bus mastering off everywhere, and
     // last the bus resets (PCIe PERST# + bridge), after which the RC is gone.
-    #[cfg_attr(target_arch = "aarch64", allow(unused_mut))]
+    #[cfg_attr(target_arch = "aarch64", allow(unused_mut))] // extended by the Bus stage below, not on aarch64
     let (mut ok, mut bad) = drivers::dma_shutdown::run(drivers::dma_shutdown::Stage::Device);
     quiesce_all_pci();
     // aarch64: the Bus stage runs later, from `final_cpu0` once every other
