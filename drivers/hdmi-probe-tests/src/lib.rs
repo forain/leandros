@@ -2,6 +2,7 @@
 //! exercise exactly the code the kernel runs.
 
 #[path = "../../src/edid_len.rs"]
+#[cfg_attr(not(test), allow(dead_code))]
 mod edid_len;
 
 #[path = "../../src/hdmi_probe/decode.rs"]
@@ -181,6 +182,7 @@ mod tests {
 }
 
 #[path = "../../src/edid_vrr.rs"]
+#[allow(dead_code)]
 mod edid_vrr;
 
 #[cfg(test)]

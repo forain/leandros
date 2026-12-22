@@ -45,22 +45,6 @@ fn pat(ino: u64, off: u64, gen: u64, bs: usize) -> Vec<u8> {
     v
 }
 
-struct RwFile(File);
-impl BlockDev for RwFile {
-    fn read(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
-        buf.fill(0);
-        self.0.read_at(buf, daddr * 512).map_err(|_| LogError::Io)?;
-        Ok(())
-    }
-}
-impl LogDev for RwFile {
-    fn write(&mut self, daddr: u64, data: &[u8], _p: bool, _f: bool) -> Result<()> {
-        self.0.write_all_at(data, daddr * 512).map_err(|_| LogError::Io)
-    }
-    fn flush(&mut self) -> Result<()> {
-        self.0.sync_data().map_err(|_| LogError::Io)
-    }
-}
 struct Raw<'a>(&'a File);
 impl BlockDev for Raw<'_> {
     fn read(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
@@ -82,19 +66,6 @@ impl xfs_core::read::BlockDev for View {
                 self.f.read_at(buf, daddr * 512).map_err(|_| xfs_core::Error::Io)?;
                 Ok(())
             }
-        }
-    }
-}
-
-struct OvR {
-    f: File,
-    rec: Option<std::rc::Rc<Recovered>>,
-}
-impl BlockDev for OvR {
-    fn read(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
-        match &self.rec {
-            Some(r) => r.read(&Raw(&self.f), daddr, buf),
-            None => Raw(&self.f).read(daddr, buf),
         }
     }
 }

@@ -380,7 +380,7 @@ mod tests {
             s.event(ICR_RXT0);
             assert_eq!(s.msis, 1);
             let mut step = 0;
-            let mut maybe_inject = |s: &mut SimIrq, ring: &mut u32, step: &mut usize| {
+            let maybe_inject = |s: &mut SimIrq, ring: &mut u32, step: &mut usize| {
                 if *step == inject_at { *ring += 1; s.event(ICR_RXT0); }
                 *step += 1;
             };
