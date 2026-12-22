@@ -38,12 +38,16 @@ fn is_victim(pid: Pid) -> bool {
 
 struct Pick { pid: Pid, score: i64, anon: usize, file: usize, shmem: usize, adj: i32, vm: usize }
 
-/// Process groups with a task inside a nofail scope: their kill is held until the scope ends, so killing one frees nothing now.
-fn held_groups() -> ([Pid; 16], usize) {
+/// Process groups whose kill is held by a nofail scope that cannot end before memory comes: those with a task that waits in a
+/// scope with its pool empty, and the caller's own group when it is inside a scope. Killing one frees nothing now. A group whose
+/// scope is only passing by stays a candidate: its kill is held for the rest of one transaction (else a memory hog that writes
+/// to such a file system would escape and an innocent process would die for it).
+fn held_groups() -> ([Pid; 17], usize) {
     let mut ids = [0usize; 16];
-    let n = mm::slab::nofail::scoped_ids(&mut ids);
-    let mut g = [0 as Pid; 16];
+    let mut n = mm::slab::nofail::waiting_ids(&mut ids);
+    let mut g = [0 as Pid; 17];
     for i in 0..n { g[i] = crate::tgid_of(ids[i] as Pid); }
+    if mm::slab::nofail::in_scope() { g[n] = crate::current_tgid(); n += 1; }
     (g, n)
 }
 
@@ -139,7 +143,7 @@ fn victim_pending(me: Pid) -> bool {
     let gone = crate::proc_mem_of(p as Pid).is_none();
     if !gone && p as Pid == me && age >= SELF_GRACE_NS && mm::slab::nofail::in_scope() {
         // The victim is the task that waits for memory inside a nofail scope: its kill is held until the scope ends, which needs
-        // memory. Give the victim up (it stays condemned) and judge again: pick() skips groups whose kill is held by a scope, so
+        // memory. Give the victim up (it stays condemned) and judge again: pick() skips groups stuck in a scope (`held_groups`), so
         // another process is chosen, or nothing is left and the allocator panics ("nofail pool empty") instead of waiting forever.
         if !SELF_HELD_LOGGED.swap(true, Ordering::Relaxed) {
             put(b"oom: the victim is the task waiting for nofail memory inside a scope; its kill is held, judging another one\n");

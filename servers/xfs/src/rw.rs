@@ -114,7 +114,8 @@ impl Rw {
     /// A task that is inside a scope already (a file system stacked on a file of this or another one) keeps its scope and the
     /// pool of the OUTER mount: the inner mount's pool and its minimum level are not used or checked for that hold.
     /// A task that may not sleep gets no scope: `strict` callers and the unmount get EAGAIN (nothing is dirty) when the task is past its own exit; every other caller
-    /// that may not sleep (the VFS holds a spin::RwLock guard on open and fsync) runs unguarded and the reason is logged once.
+    /// that may not sleep runs unguarded and the reason is logged once (open and close reach here without the mount registry's
+    /// spin guard since `fscore::serve::with_direct` clones the Arc, so none is known).
     pub(crate) fn locked<R>(&self, strict: bool, f: impl FnOnce(&mut Option<XLog<KDev>>) -> R) -> core::result::Result<R, i32> {
         self.locked_mode(strict, strict, f)
     }
@@ -129,8 +130,8 @@ impl Rw {
                     kenv::log(kenv::nosleep_reason());
                     kenv::log("): no nofail scope for it\n");
                 }
-                // Only a task past its own exit is refused: the VFS open and fsync paths hold a spin::RwLock guard (no sleeping, no
-                // scope possible) and must keep working, unguarded as before.
+                // Only a task past its own exit is refused: a caller that holds a spin guard (no sleeping, no
+                // scope possible) must keep working, unguarded.
                 if refuse && kenv::has_nofail() && kenv::nosleep_is_exit() { return Err(EAGAIN); }
             }
             let mut g = self.tx.lock();

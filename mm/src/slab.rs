@@ -647,7 +647,7 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
             reclaim();
             if let Some(p) = alloc(size) { res = p; break; }
             if let Some(p) = nofail::serve(size, order, pl) { res = p; break; }
-            if !waited { waited = true; nofail::WAITS.fetch_add(1, Ordering::Relaxed); }
+            if !waited { waited = true; nofail::WAITS.fetch_add(1, Ordering::Relaxed); nofail::set_waiting(id, true); }
             SLOW_RETRIES.fetch_add(1, Ordering::Relaxed);
             // Memory above the reserve but no block of this order: fragmentation, not a shortage. Killing does not cure it;
             // the request waits until blocks coalesce (a request of up to one page never gets here: the cache takes order 0).
@@ -668,6 +668,7 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
             }
             (h.pause)();
         }
+        if waited { nofail::set_waiting(id, false); }
     } else if order > COSTLY_ORDER {
         // Fragmentation is not cured by killing: one retry after reclaim, then null.
         reclaim();
@@ -930,6 +931,8 @@ pub mod nofail {
     const SLOTS: usize = SLOW_SLOTS;
     static SCOPE_ID: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
     static SCOPE_POOL: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+    /// The scope's task waits for memory with its pool empty (`slow_wait`).
+    static SCOPE_WAIT: [core::sync::atomic::AtomicBool; SLOTS] = [const { core::sync::atomic::AtomicBool::new(false) }; SLOTS];
 
     #[cold]
 
@@ -961,13 +964,21 @@ pub mod nofail {
     #[cold]
     pub fn can_scope() -> bool { match hooks() { Some(h) => (h.can_wait)(), None => false } }
 
-    /// Task ids that are inside a scope now (their group's kill is held until the scope ends); returns how many were stored.
+    /// The scoped task `id` starts or stops waiting for memory with its pool empty.
     #[cold]
-    pub fn scoped_ids(out: &mut [usize]) -> usize {
+    pub(super) fn set_waiting(id: usize, on: bool) {
+        if let Some(i) = SCOPE_ID.iter().position(|s| s.load(Ordering::Relaxed) == id) { SCOPE_WAIT[i].store(on, Ordering::Relaxed); }
+    }
+
+    /// Ids of the tasks that wait for memory inside a scope with its pool empty: a kill of their group is held until the scope
+    /// ends, and the scope ends only once memory comes. A scope that is not waiting ends soon and is not listed. Returns how
+    /// many were stored.
+    #[cold]
+    pub fn waiting_ids(out: &mut [usize]) -> usize {
         let mut n = 0;
-        for s in SCOPE_ID.iter() {
+        for (s, w) in SCOPE_ID.iter().zip(SCOPE_WAIT.iter()) {
             let id = s.load(Ordering::Relaxed);
-            if id != 0 && n < out.len() { out[n] = id; n += 1; }
+            if id != 0 && w.load(Ordering::Relaxed) && n < out.len() { out[n] = id; n += 1; }
         }
         n
     }
@@ -1030,6 +1041,7 @@ pub mod nofail {
         fn drop(&mut self) {
             LIVE.fetch_sub(1, Ordering::Relaxed);
             SCOPE_POOL[self.slot].store(0, Ordering::Relaxed);
+            SCOPE_WAIT[self.slot].store(false, Ordering::Relaxed);
             SCOPE_ID[self.slot].store(0, Ordering::Release);
             if self.held { if let Some(h) = hooks() { (h.hold)(false); } }
         }
