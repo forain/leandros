@@ -10,7 +10,9 @@ one failure injected through /proc/sys/vm/failnth:
   f2fstailio  (boot with f2fs.cpfail=2, every commit is an emergency one) a write of a tail block fails: that commit must
               not land; block 1 is a summary, block 7 the footer
 Then real Linux checks a copy: fsck.f2fs clean, and after a mount every file is there with the right content: the state
-after the last round if the operation said it succeeded, else that or the state before it. Site "none" is the control.
+after the last round if the operation said it succeeded, else that or the state before it. umount(2) does not report a
+failed last write (nor does it on Linux): there the kernel log must, and the volume may be at the state before. Site
+"none" is the control.
 """
 import hashlib
 import os
@@ -114,11 +116,14 @@ def main():
         driver.cmd_start(arch)
         driver.cmd_login("root", "root", timeout=int(90 * driver.wait_scale(arch)))
         res = []
+        logged = {}
         # The volumes left mounted last: a later umount's work must not hide what a syncfs case left on its disk.
         for c, (site, n, op) in sorted(enumerate(cases), key=lambda e: e[1][2] == "sync"):
             d = f"/mnt/t{c}"
             o = driver.serial_run(f"mkdir -p {d} && mount -t f2fs LABEL=tail{b}{c} {d} && /bin/f2fstest tailinj {d} {site} {n} {op}",
                                   timeout=300 * driver.wait_scale(arch), arch=arch)["output"]
+            with open(driver.SERIAL_FULL_LOG, "rb") as f:
+                logged[c] = f.read().count(b"unmount: umount checkpoint failed") - sum(logged.values())
             m = re.search(r"TAILINJ op=(\w+) fired=(\d+)", o)
             res.append((c, m, o))
         pid = driver._qemu_pid()
@@ -131,7 +136,10 @@ def main():
             if not m:
                 bad = ["the guest part did not finish: " + o[-300:]]
             else:
-                bad = linux_check(imgs[c], m.group(1) == "ok")
+                lost = site == "f2fstailio" and op == "umount"
+                bad = linux_check(imgs[c], m.group(1) == "ok" and not lost)
+                if logged[c] != int(lost):
+                    bad.append(f"{logged[c]} failed umount checkpoints in the kernel log, want {int(lost)}")
                 if n and m.group(2) == "0" and (site, n) not in MAY_NOT_FIRE:
                     bad.append("the failure was not injected")
                 if site != "f2fstailio" and m.group(1) != "ok":
