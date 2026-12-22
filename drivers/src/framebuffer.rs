@@ -20,7 +20,7 @@ struct FramebufferInfo {
     pitch:  u32,
 }
 
-pub static BOOT_FB: Mutex<Option<FramebufferInfo>> = Mutex::new(None);
+static BOOT_FB: Mutex<Option<FramebufferInfo>> = Mutex::new(None);
 
 /// Record framebuffer parameters discovered from boot information.
 ///
@@ -745,11 +745,6 @@ impl Framebuffer {
             b'E' => { let bo = self.region().1; let m = if self.row() < bo { bo - 1 } else { rows - 1 }; row = (row + p(0, 1)).min(m); col = 0; } // CNL
             b'F' => { let t = self.region().0; row = row.saturating_sub(p(0, 1)); if row < t && self.row() >= t { row = t; } col = 0; } // CPL
             b'G' | b'`' => col = p(0, 1).saturating_sub(1).min(cols - 1),    // CHA
-            b'I' => col = ((col / 8 + p(0, 1)) * 8).min(cols - 1),           // CHT
-            b'Z' => {                                                        // CBT
-                let n = p(0, 1);
-                col = if col % 8 == 0 { col.saturating_sub(8 * n) } else { (col / 8).saturating_sub(n - 1) * 8 };
-            }
             b'd' => row = self.abs_row(p(0, 1).saturating_sub(1)),           // VPA
             b'r' => {                                                        // DECSTBM
                 let (t, b) = (p(0, 1).max(1), p(1, rows).max(1));

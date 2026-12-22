@@ -2221,6 +2221,52 @@ unsafe fn t_wide_glyphs(tty0: c_int) -> bool {
     report(b"wide_glyphs", ok)
 }
 
+/// CHT and CBT on the screen itself follow the stops set with HTS, like the text mirror the cursor report answers
+/// from (`emu_tab_stops`): one stop at column 5, a letter written after each, read back through /dev/fb0.
+unsafe fn t_fb_tab_stops(tty0: c_int) -> bool {
+    let name = b"fb_tab_stops";
+    let fb = open(b"/dev/fb0\0".as_ptr(), 0);
+    if fb < 0 { out(b"  fb0 open failed\n"); return report(name, false); }
+    let mut info = [0u32; 8];
+    if ioctl(fb, 0x4600, info.as_mut_ptr() as *mut c_void) != 0 || info[6] != 32 {
+        out(b"  FBIOGET_VSCREENINFO failed\n"); close(fb); return report(name, false);
+    }
+    let pitch = info[7] as i64;
+    let mut free: c_int = -1;
+    ioctl(tty0, VT_OPENQRY, &mut free as *mut c_int as *mut c_void);
+    if !(2..=6).contains(&free) { free = 6; }
+    let path = [b'/', b'd', b'e', b'v', b'/', b't', b't', b'y', b'0' + free as u8, 0];
+    let fd = open(path.as_ptr(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if fd < 0 { close(fb); return report(name, false); }
+    let sid = login_pause(fd);
+    let shown = switch_to(tty0, free as usize);
+    sleep_ms(300);
+    let msg = b"\x1b[2J\x1b[1;1H\x1b[3g\x1b[6G\x1bH\r\x1b[IX\x1b[2;20H\x1b[ZY\x1b[5;1H";
+    write(fd, msg.as_ptr() as *const c_void, msg.len());
+    sleep_ms(500);
+    // Lit pixels of the 8x16 cell at (row, col).
+    let lit = |row: usize, col: usize| {
+        let mut n = 0usize;
+        for y in 0..16 {
+            let mut px = [0u32; 8];
+            lseek(fb, (row * 16 + y) as i64 * pitch + col as i64 * 32, 0);
+            read(fb, px.as_mut_ptr() as *mut c_void, 32);
+            n += px.iter().filter(|&&p| p & 0xFFFFFF != 0).count();
+        }
+        n
+    };
+    let cht = lit(0, 5) != 0 && lit(0, 8) == 0;
+    let cbt = lit(1, 5) != 0 && lit(1, 16) == 0;
+    out(b"  cht="); out_num(cht as usize); out(b" cbt="); out_num(cbt as usize); out(b"\n");
+    reset_tabs(fd);
+    switch_to(tty0, 1);
+    sleep_ms(100);
+    login_resume(sid);
+    close(fd);
+    close(fb);
+    report(name, shown && cht && cbt)
+}
+
 /// Narrow non-ASCII code points must draw their real Unifont glyph (precomposed
 /// Latin, Cyrillic, Greek) or the box-drawing line, not an ASCII stand-in.
 /// One sample per text row on a free VT; each 8x16 cell is read back through
@@ -2411,7 +2457,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     out(b"vttest: virtual consoles\n");
     let mut passed = 0usize;
-    let total = 55usize;
+    let total = 56usize;
 
     if t_open_and_state(tty0) { passed += 1; }
     if t_activate(tty0) { passed += 1; }
@@ -2467,6 +2513,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if t_attr_switch(tty0) { passed += 1; }
     if t_wide_glyphs(tty0) { passed += 1; }
     if t_latin_glyphs(tty0) { passed += 1; }
+    if t_fb_tab_stops(tty0) { passed += 1; }
     if t_text_cursor(tty0) { passed += 1; }
 
     // Whatever happened, leave the machine usable: VT 1, text mode, the
