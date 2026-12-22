@@ -7311,10 +7311,6 @@ fn wr_user<T: Copy>(p: usize, v: T) -> bool { sched::uaccess::write_user(p, v) }
 
 /// Fault-tolerant copy of a caller buffer (user, or a kernel buffer from an
 /// in-kernel caller) into `dst`; false if it could not all be read.
-/// A `Vec<u8>` of length `n` with unspecified contents, for a buffer that is
-/// overwritten in full before anything reads it (a 128 KiB memset per segment
-/// was a visible share of loopback TCP).
-#[inline]
 /// A zero-filled buffer of `n` bytes, or None when memory cannot be had (callers answer ENOMEM).
 pub(crate) fn try_zeroed_vec(n: usize) -> Option<alloc::vec::Vec<u8>> {
     let mut v = alloc::vec::Vec::new();
@@ -7323,6 +7319,10 @@ pub(crate) fn try_zeroed_vec(n: usize) -> Option<alloc::vec::Vec<u8>> {
     Some(v)
 }
 
+/// A `Vec<u8>` of length `n` with unspecified contents, for a buffer that is
+/// overwritten in full before anything reads it (a 128 KiB memset per segment
+/// was a visible share of loopback TCP).
+#[inline]
 pub(crate) fn uninit_vec(n: usize) -> alloc::vec::Vec<u8> {
     let mut v = alloc::vec::Vec::with_capacity(n);
     // SAFETY: u8 has no invalid bit patterns; callers fill all n bytes (checked by their length results).
