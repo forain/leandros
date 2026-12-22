@@ -203,8 +203,8 @@ def main():
             "echo A_DF=\"$(df /mnt/a | tail -1)\"; "
             "umount /mnt/a; echo A_UMNT=$?; "
             # B: volume not listed; D: parent pointers
-            "B=$(findl rwb); mkdir -p /mnt/b; mount -t xfs $B /mnt/b 2>/dev/null; echo B_RW=$?; mount -t xfs -o ro $B /mnt/b; echo B_RO=$?;echo B_LS=\"$(ls /mnt/b | wc -l)\"; umount /mnt/b; "
-            "D=$(findl rwd); mkdir -p /mnt/d; mount -t xfs $D /mnt/d 2>/dev/null; echo D_RW=$?; mount -t xfs -o ro $D /mnt/d; echo D_RO=$?; umount /mnt/d; "
+            "B=$(findl rwb); mkdir -p /mnt/b; mount -o rw -t xfs $B /mnt/b 2>/dev/null; echo B_RW=$?; mount -t xfs -o ro $B /mnt/b; echo B_RO=$?;echo B_LS=\"$(ls /mnt/b | wc -l)\"; umount /mnt/b; "
+            "D=$(findl rwd); mkdir -p /mnt/d; mount -o rw -t xfs $D /mnt/d 2>/dev/null; echo D_RW=$?; mount -t xfs -o ro $D /mnt/d; echo D_RO=$?; umount /mnt/d; "
             "echo K=\"$(dmesg | grep -E 'XFS\\] (mounted|read-write|unmounted)' | grep -v cmdline)\"; echo END_BOOT1",
             timeout=300)
         print(out.strip()[-3500:])
