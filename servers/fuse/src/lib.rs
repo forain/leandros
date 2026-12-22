@@ -607,10 +607,12 @@ pub fn unmount(prefix: &str, force: bool) -> isize {
     let mut g = CONNS.lock();
     let cn = conn_mut(&mut g, ci).unwrap();
     if let Some(sv) = cn.serve.take() { fscore::serve::unregister(p); sv.shutdown(); }
-    cn.fsx = None;
+    let fsx = cn.fsx.take();
     cn.mounted = false;
     cn.files.clear();
     let drop_it = cn.dead;
     if drop_it { g[ci] = None; }
+    drop(g);
+    if let Some(x) = fsx { x.pc_shutdown(); }
     0
 }
