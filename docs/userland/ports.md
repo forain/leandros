@@ -354,14 +354,17 @@ uses a pinned SoundFont. x86_64 audio clipping, from DOOM's own mixing, is open.
 
 ## MAME
 
-MAME is built from the sibling `../mame` with a LeandrOS OSD (`src/osd/leandros/`) and
-`Makefile.leandros`: GENie project generation, the clang/lld musl wrappers
-(`scripts/toolchain/<arch>-linux-musl-{cc,c++}`: libc++, libc++abi and libunwind linked statically) as the C/C++ toolchain, compiled against Alpine's musl headers. Points worth
-knowing before touching it: GENie needs `--PLATFORM` even for non-Android builds and an empty
-`ARCH=` in the sub-make; `USE_QTDEBUG` must be forced to 0 before `modules.lua` runs, with a
-stub `qtdbg_leandros` project satisfying the unconditional link; musl's `PAGE_SIZE` macro
-collides with MAME member names; version symbols need `extern const char[]`. The unstripped
-binary is ~2.8 GB. ROM sets are zips in `/` (`mame -rompath / <game>`).
+MAME is the `mame-leandros` apk from [forain/leandros-apk](https://github.com/forain/leandros-apk) (listed in
+`ports/alpine/world`; nothing is compiled by `build-all.sh`). The recipe is Alpine's `testing/mame` APKBUILD at Alpine's
+version (0.285 today; autoupdate follows Alpine) plus our patch series: a musl case for bx, the LeandrOS OSD
+(`src/osd/leandros/`: Wayland window or KMS page flips, evdev/`wl_keyboard` input, gamepads, PipeWire sound), an ALSA stub
+header and a `drawbgfx` guard. Alpine's own mame (SDL OSD) does not run here: it links desktop `libGL.so.1`, which
+`mesa-leandros` (EGL/GLES only) does not ship. The package is one static non-PIE binary with no runtime dependencies and
+CI builds it per arch with a ccache that survives re-runs (a cold build needs more than one run).
+Points worth knowing before touching the OSD: GENie needs `--PLATFORM` and an empty `ARCH=` in the sub-make; `USE_QTDEBUG`
+must be forced to 0 before `modules.lua` runs, with a stub `qtdbg_leandros` project satisfying the unconditional link;
+musl's `PAGE_SIZE` macro collides with MAME member names; version symbols need `extern const char[]`. ROM sets are zips in
+`/` (`mame -rompath / <game>`); the image builder copies a local `roms/captcomm.zip` for the tests, no ROM is in any repo.
 
 MAME's sound driver writes PCM to the kernel audio server over IPC (port discovered from the
 auxv). Getting clean audio found two real bugs, neither the predicted throughput problem: no

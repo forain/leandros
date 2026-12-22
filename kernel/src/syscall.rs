@@ -2688,8 +2688,8 @@ fn dispatch_inner(
         MEMFD_CREATE => sys_memfd_create(a0, a1),
         // splice(2) moves file -> pipe -> stdout for uutils `cat`; see
         // sys_splice for why it returns short counts instead of looping.
-        SPLICE       => sys_splice(a0, a1, a2, a3, a4, a5),
-        TEE          => sys_tee(a0, a1, a2, a3),
+        SPLICE       => { let r = sys_splice(a0, a1, a2, a3, a4, a5); if r == -32 && !vfs::is_handle(a2) { sigpipe_if(a2, r, 0) } else { r } }
+        TEE          => sigpipe_if(a1, sys_tee(a0, a1, a2, a3), 0),
         VMSPLICE     => sys_vmsplice(a0, a1, a2, a3),
         SETITIMER    => sys_setitimer(a0, a1, a2),
         GETITIMER    => sys_getitimer(a0, a1),
@@ -8596,7 +8596,31 @@ fn console_writev_from_user(pid: u32, fd: usize, iov_ptr: usize, iovcnt: usize) 
 }
 
 /// `append_held`: the caller (writev) already holds this fd's append lock.
+/// write(2) on a pipe or FIFO whose last reader is gone: EPIPE, and SIGPIPE to
+/// the writing thread (default action kills it; SIG_IGN or a blocked signal
+/// leaves only the EPIPE, as on Linux).
 fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, append_held: bool) -> isize {
+    let r = sys_write_inner(fd, buf_ptr, count, append_held);
+    sigpipe_if(fd, r, 0)
+}
+
+/// SIGPIPE for an EPIPE result `r` of a write to `fd`: a pipe end, or a
+/// stream/seqpacket socket unless `flags` has MSG_NOSIGNAL. Call once per
+/// syscall on the way out; returns `r`.
+fn sigpipe_if(fd: usize, r: isize, flags: usize) -> isize {
+    const MSG_NOSIGNAL: usize = 0x4000;
+    if r != -32 { return r; }
+    let pid = current_pid();
+    let hit = if is_sock_handle(fd) {
+        flags & MSG_NOSIGNAL == 0 && !net_server::sock_is_dgram(pid, fd)
+    } else {
+        vfs::pipe_end_of(pid, fd).is_some()
+    };
+    if hit { let _ = sched::deliver_signal(pid, 13, sched::task::SigInfo::KERNEL); }
+    r
+}
+
+fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, append_held: bool) -> isize {
     let count = rw_clamp(buf_ptr, count);
     if count == 0 { return 0; }
 
@@ -8968,6 +8992,7 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
             &[fd as u64, 0, 0, iov_ptr as u64, iovcnt as u64]);
         let r = net_blocking_op(pid, fd, 0, true, &msg);
         if r != -38 {
+            if r == -32 { return sigpipe_if(fd, r, 0); }
             // A stream socket may take only part of the vector. A blocking fd
             // goes on writing the rest (as the per-iovec loop below always did);
             // records are all-or-nothing and never get here short.
@@ -9008,9 +9033,10 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
             }
             let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, kbuf.as_ptr() as u64, total as u64]);
             let nonblock = vfs::fd_nonblock(pid, fd);
-            return block_until_ready(nonblock,
+            let r = block_until_ready(nonblock,
                 || vfs_reply_val(&vfs::handle(&msg, pid)),
                 || vfs_block_hint(pid, fd, true));
+            return sigpipe_if(fd, r, 0);
         }
     }
     // Everything else: one sys_write per iovec, which already routes sockets,
@@ -16851,7 +16877,8 @@ fn sys_sendto(sockfd: usize, buf_ptr: usize, len: usize,
         msg.data[48..56].copy_from_slice(&(k.ptr() as u64).to_le_bytes());
         msg.data[56..64].copy_from_slice(&(k.bytes().len() as u64).to_le_bytes());
     }
-    net_blocking_op(pid, sockfd, flags, true, &msg)
+    let r = net_blocking_op(pid, sockfd, flags, true, &msg);
+    sigpipe_if(sockfd, r, flags)
 }
 
 fn sys_recvfrom(sockfd: usize, buf_ptr: usize, len: usize,
@@ -16886,7 +16913,7 @@ fn sys_sendmsg(sockfd: usize, msghdr_ptr: usize, flags: usize) -> isize {
     }
     let r = net_blocking_op(pid, sockfd, flags, true, &msg);
     if r > 0 { uxtrace("SND", pid, sockfd, r); }
-    r
+    sigpipe_if(sockfd, r, flags)
 }
 
 fn sys_recvmsg(sockfd: usize, msghdr_ptr: usize, flags: usize) -> isize {
