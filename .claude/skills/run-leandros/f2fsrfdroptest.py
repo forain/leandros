@@ -366,7 +366,7 @@ def main(argv):
         print(f"R2-D4: {'PASS' if ok else 'FAIL'} (acks {n}, rf_audit {au}, in-place msgs {inplace}, fsck {'ok' if fk else 'FAIL'})", flush=True)
         if not ok:
             fails.append(f"R2-D4: acks {n} rf_audit {au} in-place {inplace} fsck {ftxt}")
-    hard_kill()
+    driver.cmd_stop()   # still up when the mount failed
 
     if os.path.exists(boot_copy):
         os.unlink(boot_copy)
