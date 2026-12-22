@@ -1,0 +1,400 @@
+//! fpostest -- the position of an open file, used by several threads or processes at once.
+//!
+//! dup, fork and threads share one open file description and so one position. Linux holds a lock (`f_pos_lock`)
+//! over every call that uses it: two reads never return the same bytes, two writes never land on each other, no
+//! seek is lost. Each case starts the workers together, once as threads and once as forked processes, and then
+//! accounts for every record.
+//!
+//!   read, readv      every record of a file is returned exactly once; one readv is one contiguous piece
+//!   write, writev    every record written is in the file exactly once; one writev is one contiguous piece
+//!   append, appendv  the same with O_APPEND, one description
+//!   appendsep        the same with O_APPEND, one description per worker
+//!   seek             lseek(+n, SEEK_CUR) from every worker: every result different, none lost
+//!   seekread         half the workers seek, half read: the ranges do not overlap and add up
+//!   getdents         every name of a directory exactly once
+//!   sendfile, splice, copyrange   without offsets, from the shared description. Linux takes no lock for these,
+//!                    so they are run and counted (`INFO`), not judged
+//!
+//! usage: fpostest <dir>...          all cases in each directory (writable)
+//!        fpostest -r <file>...      only the reading cases, on a file of any content (read-only file systems)
+//!        fpostest -d <dir>...       only getdents, on an existing directory
+//!        fpostest -c <case> <dir>   one case
+//! Prints `<dir> <case> <threads|procs>: PASS|FAIL ...`, then `FPOSTEST: PASS` or `FPOSTEST: FAIL n`.
+
+use std::ffi::CString;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+
+extern "C" {
+    fn fork() -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn _exit(code: i32) -> !;
+    fn open(path: *const std::ffi::c_char, flags: i32, mode: u32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
+    fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+    fn readv(fd: i32, iov: *const Iov, cnt: i32) -> isize;
+    fn writev(fd: i32, iov: *const Iov, cnt: i32) -> isize;
+    fn lseek(fd: i32, off: i64, whence: i32) -> i64;
+    fn pipe(fds: *mut i32) -> i32;
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn sendfile(out: i32, inp: i32, off: *mut i64, n: usize) -> isize;
+    fn splice(fd_in: i32, off_in: *mut i64, fd_out: i32, off_out: *mut i64, len: usize, flags: u32) -> isize;
+    fn syscall(n: i64, ...) -> i64;
+    fn alarm(s: u32) -> u32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Iov { base: *mut u8, len: usize }
+
+const O_RDONLY: i32 = 0;
+const O_RDWR: i32 = 2;
+const O_CREAT: i32 = 0o100;
+const O_TRUNC: i32 = 0o1000;
+const O_APPEND: i32 = 0o2000;
+#[cfg(target_arch = "x86_64")]
+const SYS_GETDENTS64: i64 = 217;
+#[cfg(target_arch = "aarch64")]
+const SYS_GETDENTS64: i64 = 61;
+#[cfg(target_arch = "x86_64")]
+const SYS_COPY_FILE_RANGE: i64 = 326;
+#[cfg(target_arch = "aarch64")]
+const SYS_COPY_FILE_RANGE: i64 = 285;
+
+const WORKERS: usize = 4;
+/// One record: 64 bytes, the first 8 its number, the rest derived from it.
+const REC: usize = 64;
+const RECS: usize = 48 * 1024; // 3 MiB
+const WRECS: usize = 6000; // per worker
+const SEEKS: usize = 20000; // per worker
+const NAMES: usize = 3000;
+
+fn errno() -> i32 { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) }
+
+fn rec(n: u64) -> [u8; REC] {
+    let mut r = [0u8; REC];
+    r[..8].copy_from_slice(&(n + 1).to_le_bytes());
+    for i in 8..REC { r[i] = (n as u8).wrapping_mul(31).wrapping_add(i as u8); }
+    r
+}
+/// The number of the record in `b`, None if it is not a whole one.
+fn rec_no(b: &[u8]) -> Option<u64> {
+    let n = u64::from_le_bytes(b[..8].try_into().unwrap()).checked_sub(1)?;
+    (rec(n)[..] == b[..REC]).then_some(n)
+}
+
+/// Memory all workers see, also after a fork.
+struct Shared { p: *mut u8, len: usize }
+unsafe impl Sync for Shared {}
+impl Shared {
+    fn new(counts: usize) -> Shared {
+        let len = 4096 + counts * 4;
+        let p = unsafe { mmap(std::ptr::null_mut(), len, 3, 0x21, -1, 0) };
+        assert!(p as isize != -1, "mmap shared: errno {}", errno());
+        Shared { p, len }
+    }
+    /// 0: workers ready, 1: go, 2: broken records, 3: first errno, 4: calls, 5: free for the case
+    fn ctl(&self, i: usize) -> &AtomicU64 { unsafe { &*(self.p as *const AtomicU64).add(i) } }
+    /// How often record `i` was seen.
+    fn seen(&self, i: usize) -> &AtomicU32 { assert!(4096 + i * 4 < self.len); unsafe { &*(self.p.add(4096) as *const AtomicU32).add(i) } }
+    fn count(&self, n: usize) -> (usize, usize) {
+        let (mut missing, mut twice) = (0, 0);
+        for i in 0..n { match self.seen(i).load(SeqCst) { 0 => missing += 1, 1 => {} _ => twice += 1 } }
+        (missing, twice)
+    }
+    fn broken(&self) { self.ctl(2).fetch_add(1, SeqCst); }
+    fn err(&self) { let _ = self.ctl(3).compare_exchange(0, errno().max(1) as u64, SeqCst, SeqCst); }
+    /// Account for the whole records in `b`; a run must be consecutive when `run` is set.
+    fn take(&self, b: &[u8], n: usize, run: bool) {
+        self.ctl(4).fetch_add(1, SeqCst);
+        if b.len() % REC != 0 { self.broken(); }
+        let mut prev = None;
+        for c in b.chunks_exact(REC) {
+            match rec_no(c) {
+                Some(r) if (r as usize) < n => {
+                    if run && prev.map_or(false, |p| p + 1 != r) { self.broken(); }
+                    prev = Some(r);
+                    self.seen(r as usize).fetch_add(1, SeqCst);
+                }
+                _ => self.broken(),
+            }
+        }
+    }
+}
+impl Drop for Shared { fn drop(&mut self) { unsafe { munmap(self.p, self.len); } } }
+
+/// Run `f(worker)` in WORKERS threads or processes that start together.
+fn together(sh: &Shared, procs: bool, f: &(dyn Fn(usize) + Sync)) {
+    let start = |w: usize| {
+        sh.ctl(0).fetch_add(1, SeqCst);
+        while sh.ctl(1).load(SeqCst) == 0 { std::thread::yield_now(); }
+        f(w);
+    };
+    let go = || {
+        while sh.ctl(0).load(SeqCst) < WORKERS as u64 { std::thread::yield_now(); }
+        sh.ctl(1).store(1, SeqCst);
+    };
+    if procs {
+        let mut pids = Vec::new();
+        for w in 0..WORKERS {
+            let p = unsafe { fork() };
+            assert!(p >= 0, "fork: errno {}", errno());
+            if p == 0 { unsafe { alarm(120); } start(w); unsafe { _exit(0) } }
+            pids.push(p);
+        }
+        go();
+        for p in pids {
+            let mut st = 0;
+            if unsafe { waitpid(p, &mut st, 0) } != p || st != 0 { sh.broken(); println!("  worker {p}: status {st:#x}"); }
+        }
+    } else {
+        std::thread::scope(|s| {
+            for w in 0..WORKERS { let start = &start; s.spawn(move || start(w)); }
+            go();
+        });
+    }
+}
+
+fn opn(p: &str, fl: i32) -> i32 {
+    let c = CString::new(p).unwrap();
+    let fd = unsafe { open(c.as_ptr(), fl, 0o600) };
+    assert!(fd >= 0, "open {p}: errno {}", errno());
+    fd
+}
+fn write_all(fd: i32, mut b: &[u8]) {
+    while !b.is_empty() {
+        let n = unsafe { write(fd, b.as_ptr(), b.len()) };
+        assert!(n > 0, "write: {n} errno {}", errno());
+        b = &b[n as usize..];
+    }
+}
+fn slurp(p: &str) -> Vec<u8> { std::fs::read(p).unwrap_or_else(|e| panic!("read {p}: {e}")) }
+
+struct Out { bad: u32 }
+impl Out {
+    fn say(&mut self, ok: bool, what: &str, how: &str, m: String) {
+        println!("{what} {how}: {} {m}", if ok { "PASS" } else { self.bad += 1; "FAIL" });
+    }
+    /// The verdict of a record case: nothing missing, nothing twice, nothing broken, no error.
+    fn records(&mut self, judge: bool, what: &str, how: &str, sh: &Shared, n: usize) {
+        let (missing, twice) = sh.count(n);
+        let (broken, err) = (sh.ctl(2).load(SeqCst), sh.ctl(3).load(SeqCst));
+        let ok = missing == 0 && twice == 0 && broken == 0 && err == 0;
+        let m = format!("{n} records, {} calls: {missing} missing, {twice} more than once, {broken} broken, errno {err}", sh.ctl(4).load(SeqCst));
+        if judge || err != 0 { self.say(ok, what, how, m); } else { println!("{what} {how}: INFO {m}"); }
+    }
+}
+
+fn iovs(b: &mut [u8], parts: &[usize]) -> Vec<Iov> {
+    let mut o = 0;
+    parts.iter().map(|&l| { let v = Iov { base: b[o..].as_mut_ptr(), len: l }; o += l; v }).collect()
+}
+
+const PARTS: [usize; 3] = [40, 200, 80]; // 5 records, the borders inside records
+
+fn read_case(o: &mut Out, dir: &str, case: &str, procs: bool, how: &str) {
+    let p = format!("{dir}/fpos-src");
+    let sh = Shared::new(RECS);
+    let fd = opn(&p, O_RDONLY);
+    together(&sh, procs, &|w| {
+        let mut b = vec![0u8; 8192];
+        let out = format!("{dir}/fpos-out{w}");
+        let ofd = if case == "sendfile" || case == "copyrange" { opn(&out, O_RDWR | O_CREAT | O_TRUNC) } else { -1 };
+        let mut pp = [-1i32; 2];
+        if case == "splice" { unsafe { pipe(pp.as_mut_ptr()); } }
+        loop {
+            let n = unsafe { match case {
+                "read" => read(fd, b.as_mut_ptr(), 8 * REC),
+                "readv" => { let v = iovs(&mut b, &PARTS); readv(fd, v.as_ptr(), 3) }
+                "sendfile" => sendfile(ofd, fd, std::ptr::null_mut(), 4096),
+                "copyrange" => syscall(SYS_COPY_FILE_RANGE, fd as i64, 0i64, ofd as i64, 0i64, 4096i64, 0i64) as isize,
+                "splice" => splice(fd, std::ptr::null_mut(), pp[1], std::ptr::null_mut(), 4096, 0),
+                _ => unreachable!(),
+            } };
+            if n < 0 { sh.err(); break; }
+            if n == 0 { break; }
+            let n = n as usize;
+            match case {
+                "read" | "readv" => sh.take(&b[..n], RECS, true),
+                "splice" => {
+                    let mut got = 0;
+                    while got < n { let r = unsafe { read(pp[0], b[got..].as_mut_ptr(), n - got) }; if r <= 0 { sh.err(); return; } got += r as usize; }
+                    sh.take(&b[..n], RECS, true);
+                }
+                _ => {}
+            }
+        }
+        if ofd >= 0 { unsafe { close(ofd); } sh.take(&slurp(&out), RECS, false); let _ = std::fs::remove_file(&out); }
+        if pp[0] >= 0 { unsafe { close(pp[0]); close(pp[1]); } }
+    });
+    unsafe { close(fd); }
+    o.records(matches!(case, "read" | "readv"), &format!("{dir} {case}"), how, &sh, RECS);
+}
+
+fn write_case(o: &mut Out, dir: &str, case: &str, procs: bool, how: &str) {
+    let p = format!("{dir}/fpos-dst");
+    let total = WORKERS * WRECS;
+    let sh = Shared::new(total);
+    let app = if case.starts_with("append") { O_APPEND } else { 0 };
+    let fd = opn(&p, O_RDWR | O_CREAT | O_TRUNC | app);
+    let vec = case == "writev" || case == "appendv";
+    let k = if vec { 5 } else { 1 }; // records per call
+    together(&sh, procs, &|w| {
+        let fd = if case == "appendsep" { opn(&p, O_RDWR | O_APPEND) } else { fd };
+        let mut i = 0;
+        while i < WRECS {
+            let mut b: Vec<u8> = (0..k).flat_map(|j| rec((w * WRECS + i + j) as u64)).collect();
+            let n = unsafe { if vec { let v = iovs(&mut b, &PARTS); writev(fd, v.as_ptr(), 3) } else { write(fd, b.as_ptr(), b.len()) } };
+            if n != b.len() as isize { sh.err(); break; }
+            i += k;
+        }
+    });
+    unsafe { close(fd); }
+    let all = slurp(&p);
+    sh.take(&all, total, false);
+    if vec {
+        // one writev, one piece
+        for c in all.chunks_exact(REC * k) {
+            let n: Vec<_> = c.chunks_exact(REC).map(rec_no).collect();
+            if n.windows(2).any(|x| x[0].map(|v| v + 1) != x[1]) { sh.broken(); }
+        }
+    }
+    let what = format!("{dir} {case}");
+    if all.len() != total * REC { println!("  {what} {how}: file has {} bytes, written {}", all.len(), total * REC); sh.broken(); }
+    o.records(true, &what, how, &sh, total);
+    let _ = std::fs::remove_file(&p);
+}
+
+fn seek_case(o: &mut Out, dir: &str, case: &str, procs: bool, how: &str) {
+    let total = WORKERS * SEEKS;
+    let sh = Shared::new(total + 1);
+    let fd = opn(&format!("{dir}/fpos-src"), O_RDONLY);
+    let mix = case == "seekread";
+    together(&sh, procs, &|w| {
+        let mut b = [0u8; REC];
+        for _ in 0..if mix { RECS / WORKERS / 2 } else { SEEKS } {
+            if mix && w % 2 == 0 {
+                let n = unsafe { read(fd, b.as_mut_ptr(), REC) };
+                if n < 0 { sh.err(); break; }
+                match rec_no(&b) { Some(r) if n as usize == REC => { sh.seen(r as usize).fetch_add(1, SeqCst); } _ => sh.broken() }
+            } else {
+                let r = unsafe { lseek(fd, REC as i64, 1) };
+                if r < 0 { sh.err(); break; }
+                // the seek went from r - REC to r: it owns that record
+                let i = r as usize / REC;
+                if i == 0 || i > total { sh.broken(); } else { sh.seen(i - 1).fetch_add(1, SeqCst); }
+            }
+            sh.ctl(4).fetch_add(1, SeqCst);
+        }
+    });
+    let n = if mix { RECS / WORKERS / 2 * WORKERS } else { total };
+    let end = unsafe { lseek(fd, 0, 1) };
+    unsafe { close(fd); }
+    if end != (n * REC) as i64 { println!("  {dir} {case} {how}: position {end}, expected {}", n * REC); sh.broken(); }
+    o.records(true, &format!("{dir} {case}"), how, &sh, n);
+}
+
+fn dents(fd: i32, sh: &Shared, name: &(dyn Fn(&str) -> Option<usize> + Sync), size: usize) {
+    let mut b = vec![0u64; size / 8];
+    loop {
+        let n = unsafe { syscall(SYS_GETDENTS64, fd as i64, b.as_mut_ptr(), size) };
+        if n < 0 { sh.err(); return; }
+        if n == 0 { return; }
+        sh.ctl(4).fetch_add(1, SeqCst);
+        let v = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u8, n as usize) };
+        let mut o = 0;
+        while o < v.len() {
+            let l = u16::from_le_bytes([v[o + 16], v[o + 17]]) as usize;
+            let nm = &v[o + 19..o + l];
+            let nm = &nm[..nm.iter().position(|&c| c == 0).unwrap_or(nm.len())];
+            match std::str::from_utf8(nm).ok().and_then(|s| name(s)) { Some(i) => { sh.seen(i).fetch_add(1, SeqCst); } None => sh.broken() }
+            o += l;
+        }
+    }
+}
+
+fn dir_case(o: &mut Out, d: &str, procs: bool, how: &str) {
+    let mut names: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.push(".".into()); names.push("..".into());
+    names.sort();
+    let sh = Shared::new(names.len());
+    let fd = opn(d, O_RDONLY);
+    together(&sh, procs, &|_| dents(fd, &sh, &|s| names.binary_search_by(|x| x.as_str().cmp(s)).ok(), 512));
+    unsafe { close(fd); }
+    o.records(true, &format!("{d} getdents"), how, &sh, names.len());
+}
+
+/// The reading cases on a file of any content: compare the pieces with what one reader gets.
+fn any_file(o: &mut Out, p: &str, procs: bool, how: &str) {
+    let want = slurp(p);
+    const PIECE: usize = 512;
+    let n = want.len().div_ceil(PIECE);
+    let sh = Shared::new(n);
+    let fd = opn(p, O_RDONLY);
+    // The number of the piece is not in the data: the sum over all pieces tells whether each came once.
+    let hash = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3)) >> 8;
+    together(&sh, procs, &|_| {
+        let mut b = [0u8; PIECE];
+        loop {
+            let r = unsafe { read(fd, b.as_mut_ptr(), PIECE) };
+            if r < 0 { sh.err(); break; }
+            if r == 0 { break; }
+            sh.ctl(4).fetch_add(1, SeqCst);
+            sh.ctl(5).fetch_add(r as u64, SeqCst);
+            sh.ctl(6).fetch_add(hash(&b[..r as usize]), SeqCst);
+        }
+    });
+    unsafe { close(fd); }
+    let sum = want.chunks(PIECE).fold(0u64, |s, c| s.wrapping_add(hash(c)));
+    let (got, gsum, err) = (sh.ctl(5).load(SeqCst), sh.ctl(6).load(SeqCst), sh.ctl(3).load(SeqCst));
+    o.say(got == want.len() as u64 && gsum == sum && err == 0, &format!("{p} read"), how,
+          format!("{} calls returned {got} bytes of {}, content {}, errno {err}", sh.ctl(4).load(SeqCst), want.len(), if gsum == sum { "equal" } else { "DIFFERENT" }));
+}
+
+const CASES: [&str; 13] = ["read", "readv", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "getdents", "sendfile", "splice", "copyrange"];
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let mut o = Out { bad: 0 };
+    unsafe { alarm(600); }
+    let (mode, rest) = match a.first().map(|s| s.as_str()) {
+        Some(m @ ("-r" | "-d")) => (m, &a[1..]),
+        Some("-c") if a.len() >= 3 => ("-c", &a[2..]),
+        _ => ("", &a[..]),
+    };
+    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -c case dir... | dir...]"); std::process::exit(2); }
+    for d in rest {
+        for (procs, how) in [(false, "threads"), (true, "procs")] {
+            match mode {
+                "-r" => any_file(&mut o, d, procs, how),
+                "-d" => dir_case(&mut o, d, procs, how),
+                _ => {
+                    let only = if mode == "-c" { a[1].as_str() } else { "" };
+                    let src = format!("{d}/fpos-src");
+                    let fd = opn(&src, O_RDWR | O_CREAT | O_TRUNC);
+                    let all: Vec<u8> = (0..RECS as u64).flat_map(rec).collect();
+                    write_all(fd, &all);
+                    unsafe { close(fd); }
+                    for c in CASES.iter().filter(|c| only.is_empty() || **c == only) {
+                        match *c {
+                            "seek" | "seekread" => seek_case(&mut o, d, c, procs, how),
+                            "getdents" => {
+                                let dd = format!("{d}/fpos-dir");
+                                let _ = std::fs::remove_dir_all(&dd);
+                                std::fs::create_dir(&dd).unwrap();
+                                for i in 0..NAMES { std::fs::write(format!("{dd}/name-{i}"), b"").unwrap(); }
+                                dir_case(&mut o, &dd, procs, how);
+                                let _ = std::fs::remove_dir_all(&dd);
+                            }
+                            "write" | "writev" | "append" | "appendv" | "appendsep" => write_case(&mut o, d, c, procs, how),
+                            _ => read_case(&mut o, d, c, procs, how),
+                        }
+                    }
+                    let _ = std::fs::remove_file(&src);
+                }
+            }
+        }
+    }
+    if o.bad == 0 { println!("FPOSTEST: PASS"); } else { println!("FPOSTEST: FAIL {}", o.bad); std::process::exit(1); }
+}

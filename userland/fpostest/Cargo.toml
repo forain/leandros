@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "fpostest"
+version = "0.1.0"
+edition = "2021"
+description = "file position shared by threads and forked processes: nothing read twice, nothing overwritten"
+
+# Standalone, outside the userland workspace.
+[[bin]]
+name = "fpostest"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
