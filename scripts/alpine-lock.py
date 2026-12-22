@@ -567,7 +567,8 @@ def control_info(path):
     """(C:, scripts) of an .apk whose data segment is the one its control segment names (datahash)."""
     try:
         with open(path, "rb") as f:
-            segs = apkdb._apk_segments(f.read())
+            # the data stays packed: the control segment names the hash of its packed bytes, which is compared below
+            segs = apkdb._apk_segments(f.read(), 2)
         if len(segs) != 3:
             raise BadSignature("alpine-lock: %s: unexpected segment count %d" % (path, len(segs)))
         info = _pkginfo(segs)
@@ -672,7 +673,7 @@ COSMIC_META = "cosmic-leandros"
 def pkginfo(path):
     """{key: [values]} of the .PKGINFO of a .apk (depend, provides, ...)."""
     with open(path, "rb") as f:
-        return _pkginfo(apkdb._apk_segments(f.read()))
+        return _pkginfo(apkdb._apk_segments(f.read(), 2))
 
 
 def _pkginfo(segs):
