@@ -90,7 +90,7 @@ fn one_negative_per_variant() {
         neg(m, |v| { p64(v, ph(2) + 16, 0xffff_ffff_ffff_f000); p64(v, ph(2) + 40, 0x2000); }, ElfErr::Overflow);
         neg(m, |v| p32(v, ph(0) + 4, 5), ElfErr::NoHeader);
         neg(m, |v| v[H] ^= 1, ElfErr::Magic);
-        neg(m, |v| p32(v, H + 8, 2), ElfErr::AbiVersion);
+        neg(m, |v| p32(v, H + 8, kmod_abi::KMOD_ABI_VERSION + 1), ElfErr::AbiVersion);
         neg(m, |v| p64(v, H + 64, 0), ElfErr::InitNotRx);
     }
     // outside-window and build-id come from the expectation

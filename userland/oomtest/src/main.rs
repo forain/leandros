@@ -982,13 +982,13 @@ fn hog_hold(wfd: i32, reserve: i64, margin: i64) -> ! {
 /// (ENOMEM/ENOBUFS) of the kernel ends it too. Returns (iterations, errno, 0 = ran its course).
 fn grow_kernel(reserve: i64) -> (usize, i32) {
     #[repr(C)] struct SockAddrIn { fam: u16, port: u16, addr: u32, zero: [u8; 8] }
-    extern "C" { fn bind(fd: i32, a: *const SockAddrIn, l: u32) -> i32; fn listen(fd: i32, n: i32) -> i32; fn connect(fd: i32, a: *const SockAddrIn, l: u32) -> i32; }
+    extern "C" { fn bind(fd: i32, a: *const u8, l: u32) -> i32; fn listen(fd: i32, n: i32) -> i32; fn connect(fd: i32, a: *const SockAddrIn, l: u32) -> i32; }
     unsafe { setrlimit(7, &[1 << 20, 1 << 20]); } // RLIMIT_NOFILE
     let ep = unsafe { epoll_create1(0) };
     if ep < 0 { return (0, errno()); }
     let sa = SockAddrIn { fam: 2, port: 0x3a1f, addr: 0x0100007f, zero: [0; 8] }; // 127.0.0.1:8000 + (network order)
     let ls = unsafe { socket(2, 1, 0) };
-    unsafe { bind(ls, &sa, 16); listen(ls, 4096); }
+    unsafe { bind(ls, (&raw const sa).cast(), 16); listen(ls, 4096); }
     let buf = vec![0xa5u8; 1 << 20];
     let t0 = Instant::now();
     let (mut n, mut after) = (0usize, 0usize);
@@ -1099,7 +1099,7 @@ fn largest_free_order() -> i64 {
 fn case_kfrag() -> u32 {
     const MIB: usize = 1 << 20;
     #[repr(C)] struct SockAddrIn { fam: u16, port: u16, addr: u32, zero: [u8; 8] }
-    extern "C" { fn bind(fd: i32, a: *const SockAddrIn, l: u32) -> i32; fn listen(fd: i32, n: i32) -> i32; fn connect(fd: i32, a: *const SockAddrIn, l: u32) -> i32; fn madvise(a: *mut u8, l: usize, adv: i32) -> i32; }
+    extern "C" { fn bind(fd: i32, a: *const u8, l: u32) -> i32; fn listen(fd: i32, n: i32) -> i32; fn connect(fd: i32, a: *const SockAddrIn, l: u32) -> i32; fn madvise(a: *mut u8, l: usize, adv: i32) -> i32; }
     let base = kmem();
     let (st, nbad, _, secs) = supervised(|| {
         let mut bad = 0usize;
@@ -1145,7 +1145,7 @@ fn case_kfrag() -> u32 {
         unsafe { setrlimit(7, &[1 << 20, 1 << 20]); }
         let sa = SockAddrIn { fam: 2, port: 0x3b1f, addr: 0x0100007f, zero: [0; 8] };
         let ls = unsafe { socket(2, 1, 0) };
-        let bound = unsafe { bind(ls, &sa, 16) } == 0 && unsafe { listen(ls, 4096) } == 0;
+        let bound = unsafe { bind(ls, (&raw const sa).cast(), 16) } == 0 && unsafe { listen(ls, 4096) } == 0;
         let mut socks = vec![ls];
         let (mut made, mut refused) = (0, 0);
         for _ in 0..700 {
@@ -1837,7 +1837,7 @@ fn case_sigorder() -> u32 {
     extern "C" fn on_sig(_s: i32, _i: *mut u8, _c: *mut u8) { HITS.fetch_add(1, Ordering::Relaxed); }
     const N: usize = 2000;
     let mut sa = [0u64; 19];
-    sa[0] = on_sig as usize as u64;
+    sa[0] = on_sig as *const () as u64;
     sa[17] = 4; // SA_SIGINFO (handler, 128 bytes of mask, flags)
     if unsafe { sigaction(10, &sa, std::ptr::null_mut()) } != 0 { return fail("sigorder", format!("sigaction errno {}", errno())); }
     let fd = unsafe { open(c"/proc/sys/vm/kfail".as_ptr(), 2, 0) };
@@ -1856,7 +1856,7 @@ fn case_sigorder() -> u32 {
 fn case_failsites() -> u32 {
     #[repr(C)] struct Sin { fam: u16, port: u16, addr: u32, zero: [u8; 8] }
     extern "C" {
-        fn bind(fd: i32, a: *const Sin, l: u32) -> i32; fn listen(fd: i32, n: i32) -> i32;
+        fn bind(fd: i32, a: *const u8, l: u32) -> i32; fn listen(fd: i32, n: i32) -> i32;
         fn connect(fd: i32, a: *const Sin, l: u32) -> i32; fn accept(fd: i32, a: *mut u8, l: *mut u32) -> i32;
         fn fsync(fd: i32) -> i32;
     }
@@ -1951,7 +1951,7 @@ fn case_failsites() -> u32 {
                 // 0.0.0.0: an entry on every interface; whichever cannot be made, listen() must not claim success.
                 let any = Sin { fam: 2, port: sa.port, addr: 0, zero: [0; 8] };
                 let l = unsafe { socket(2, 1, 0) };
-                if unsafe { bind(l, &any, 16) } != 0 { return Err(format!("bind errno {}", errno())); }
+                if unsafe { bind(l, (&raw const any).cast(), 16) } != 0 { return Err(format!("bind errno {}", errno())); }
                 let f1 = fired();
                 arm(n, "netlisten");
                 let r = unsafe { listen(l, 16) };

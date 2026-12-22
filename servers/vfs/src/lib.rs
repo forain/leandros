@@ -501,7 +501,7 @@ const F_SEAL_GROW:   u32   = 0x0004;
 const F_SEAL_WRITE:  u32   = 0x0008;
 const F_SEAL_FUTURE_WRITE: u32 = 0x0010;
 const F_SEAL_EXEC:   u32   = 0x0020;
-const F_SEAL_KNOWN:  u32   = 0x003f;
+const F_SEAL_KNOWN:  u32   = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_EXEC;
 
 /// Frames currently owned by non-borrowed tmpfs VMOs (see the accounting note
 /// above `TmpVmo`).
@@ -11367,7 +11367,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
     // Mount servers re-read the path from the pointer they are handed, so a
     // rewritten path is forwarded from `root_buf` (NUL-terminated).
     // Allocated only for /proc/<pid>/root: an unconditional 8 KiB zeroed Vec was ~7 % of an open/close.
-    let mut root_buf: Vec<u8> = Vec::new();
+    let mut root_buf: Vec<u8>;
     let mut fwd_ptr = path_ptr;
     if let Some(rest) = proc_pid_root_rest(path) {
         root_buf = match try_zeroed(HOST_PATH_MAX) { Some(b) => b, None => return err_reply(-12) };
@@ -11420,7 +11420,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
     }
     let kind = if let Some(l) = self_link {
         VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0 }
-    } else if let Some(lookup_path) = (if dev_pre.is_some() { None } else { should_lookup_ramfs(path).filter(|_| !mount_only_path(path) && !proc_open_on_synth(path, flags)) }) {
+    } else if let Some(lookup_path) = if dev_pre.is_some() { None } else { should_lookup_ramfs(path).filter(|_| !mount_only_path(path) && !proc_open_on_synth(path, flags)) } {
         if let Some((maj, min)) = cdev::builtin_by_path(lookup_path) {
             // Built-in character devices (null, zero, mem, tty, console, ttyN, fb0, ...):
             // the device cgroup was checked above; /dev/fb0 is root:video 0660.
@@ -12946,7 +12946,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             drop(tbls);
             let ofd = match kind { VnodeKind::TmpFile { ofd, .. } => ofd, _ => 0 };
             // A writable /proc/<tid>/comm snapshot: the bytes are the new name.
-            let mut setid = false;
+            let setid;
             let comm_tid = {
                 let tmp = TMP_FILES.lock();
                 setid = tmp_has_setid(&tmp, idx);
@@ -14483,7 +14483,6 @@ fn handle_fcntl_lock(pid: u32, kind: VnodeKind, ofd: u32, cmd: usize, arg: usize
     const F_GETLK:  usize = 5;
     const F_SETLK:  usize = 6;
     const F_OFD_GETLK: usize = 36;
-    const F_OFD_SETLK: usize = 37;
     // OFD commands are the POSIX ones owned by the open file description.
     let is_ofd = cmd >= F_OFD_GETLK;
     let cmd = if is_ofd { cmd - F_OFD_GETLK + F_GETLK } else { cmd }; // 36/37/38 -> 5/6/7
@@ -16270,13 +16269,6 @@ pub fn fh_ident_flags(path: &[u8], fid: bool) -> Option<(u64, u64)> {
 }
 
 pub fn fh_ident(path: &[u8]) -> Option<(u64, u64)> { fh_ident_flags(path, false) }
-
-/// Does `path` lie on an f2fs mount (handles decode by inode number there)?
-fn is_f2fs_path(path: &[u8]) -> bool {
-    if is_tmp_path(path) { return false; }
-    let port = match find_mount_port(path) { Some(p) => p, None => return false };
-    MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && e.fstype == "f2fs")
-}
 
 /// f2fs-only VFS tag: inode number -> mount-relative path + i_generation.
 const VFS_INO_PATH_F2FS: u64 = VFS_INO_PATH;
@@ -18097,13 +18089,6 @@ fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32) -> Message {
     }
 }
 
-fn push_decimal(buf: &mut Vec<u8>, mut n: u32) {
-    let mut tmp = [0u8; 10];
-    let mut i = tmp.len();
-    loop { i -= 1; tmp[i] = b'0' + (n % 10) as u8; n /= 10; if n == 0 { break; } }
-    buf.extend_from_slice(&tmp[i..]);
-}
-
 // ── AF_UNIX socket nodes (called from the net server) ────────────────────────
 //
 // A pathname AF_UNIX bind creates a real S_IFSOCK node on tmpfs; connect
@@ -18304,7 +18289,7 @@ fn mounted_sock_resolve(pid: u32, rpath: &[u8]) -> i64 {
     // gid are mapped in the caller's user namespace; never "euid 0 in any namespace").
     let meta = xattr::FileMeta { mode: mode as u16, uid, gid };
     if !xattr::may_access(&meta, &cred, None, xattr::MAY_WRITE) { return -13; }
-    let mut t = MOUNTED_SOCKS.lock();
+    let t = MOUNTED_SOCKS.lock();
     match t.iter().position(|e| e.0 == port && e.1 == ino) {
         Some(i) => t[i].2 as i64,
         None => -111, // stale node: no listener
@@ -18461,7 +18446,7 @@ fn handle_readlink(path_ptr: usize, buf_ptr: usize, buf_len: usize) -> Message {
         let tgv = pv(sched::tgid_of(me));
         let mut tmp = [0u8; 48];
         let mut n = 0;
-        let mut put = |v: u32, tmp: &mut [u8; 48], n: &mut usize| {
+        let put = |v: u32, tmp: &mut [u8; 48], n: &mut usize| {
             let mut d = [0u8; 10]; let mut k = 0; let mut x = v;
             loop { d[k] = b'0' + (x % 10) as u8; k += 1; x /= 10; if x == 0 { break; } }
             while k > 0 { k -= 1; tmp[*n] = d[k]; *n += 1; }
@@ -20006,7 +19991,7 @@ pub fn write_statfs(buf_ptr: usize, v: &StatfsVals) {
         // Built in a kernel buffer, then one PAN-safe copy out.
         let mut kb = [0u8; STATFS_SIZE];
         let p = kb.as_mut_ptr();
-        let mut put = |idx: usize, val: u64| {
+        let put = |idx: usize, val: u64| {
             (p.add(idx * STATFS_WORD) as *mut u64).write_unaligned(val);
         };
         put(0, v.f_type);
@@ -20691,7 +20676,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
         // tmpfs directories.
         if let Some(tpath) = tmpfs_path(path) {
             let tmp = TMP_FILES.lock();
-            if let Some((idx, e)) = tmp_find(&tmp, tpath).map(|i| (i, &tmp[i])).filter(|(_, e)| e.is_dir) {
+            if let Some(e) = tmp_find(&tmp, tpath).map(|i| &tmp[i]).filter(|e| e.is_dir) {
                 // The slot's inode, the number fstat on an open directory
                 // reports. It used to be a hash of the path, so stat and
                 // fstat of one directory disagreed, and a program checking

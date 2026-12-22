@@ -41,37 +41,17 @@ use xfs_core::{Error, Result};
 
 const BLOCK: usize = 4096;
 
-const ENOENT: i32 = -2;
 const EIO: i32 = -5;
-const ENXIO: i32 = -6;
 const EAGAIN: i32 = -11;
-const EBADF: i32 = -9;
 const ENOMEM: i32 = -12;
-const EACCES: i32 = -13;
-const EFAULT: i32 = -14;
-const EBUSY: i32 = -16;
-const ENOTDIR: i32 = -20;
-const EISDIR: i32 = -21;
 const EINVAL: i32 = -22;
-const EMFILE: i32 = -24;
-const ENAMETOOLONG: i32 = -36;
-const ELOOP: i32 = -40;
 const EROFS: i32 = -30;
-const ERANGE: i32 = -34;
-const ENODATA: i32 = -61;
 const EUCLEAN: i32 = -117;
 
 const O_ACCMODE: u64 = 3;
-const O_CREAT: u64 = 0o100;
-const O_TRUNC: u64 = 0o1000;
-const O_NOFOLLOW: u64 = 0o400000;
-const O_DIRECTORY: u64 = 0o200000;
 const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
 
 const S_IFMT: u16 = 0o170000;
-const S_IFDIR: u16 = 0o040000;
-const S_IFREG: u16 = 0o100000;
-const S_IFLNK: u16 = 0o120000;
 
 // ── Knobs (kernel command line, parsed by the kernel and passed to `mount_with`) ──────────────
 

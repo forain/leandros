@@ -148,7 +148,7 @@ def _greetd_stage_dir(arch):
                          "..", "ports", "greetd", "build.sh")
     print(f"greetd for {arch} ({_greetd_src_hash()[:12]}) not staged; "
           f"running ports/greetd/build.sh", file=sys.stderr)
-    r = subprocess.run(["bash", build], env=dict(os.environ, ARCHES=arch))
+    r = subprocess.run(["bash", build], env=dict(os.environ, ARCHES=arch, CARGO_BUILD_WARNINGS="allow"))
     if r.returncode != 0 or not os.path.exists(os.path.join(d, "greetd")):
         sys.exit(f"error: ports/greetd/build.sh failed for {arch}; "
                  f"expected {d}/greetd")

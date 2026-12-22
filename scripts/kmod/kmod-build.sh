@@ -12,6 +12,7 @@
 set -euo pipefail
 export CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true   # sources by content, not by time (see scripts/build-all.sh)
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+source "$ROOT/scripts/lib/deny-warnings.sh"   # a compiler warning fails the build
 arch="$1"
 HERE="$ROOT/scripts/kmod"
 OUT="${KMOD_OUT:-$ROOT/target/kmod/$arch}"   # KMOD_OUT: stage elsewhere (the kmodbuild regress check)
@@ -109,7 +110,7 @@ build_one() { # build_one <name>: 0 = staged; any failure returns 1 after saying
     fi
     if ! RUSTFLAGS= cargo build -q -p "kmod-$dash" $feat --target "$SPEC" --target-dir "$ROOT/target/kmod-build" --release \
         -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec >"$OUT/cargo-$name.log" 2>&1; then
-        grep -E '^error' -A3 "$OUT/cargo-$name.log" | head -n 30 >&2; echo "kmod-build: cargo build of kmod-$dash failed (log: $OUT/cargo-$name.log)" >&2; return 1
+        grep -E '^error' -A8 "$OUT/cargo-$name.log" | head -n 60 >&2; echo "kmod-build: cargo build of kmod-$dash failed (log: $OUT/cargo-$name.log)" >&2; return 1
     fi
     lib="$ROOT/target/kmod-build/$arch-unknown-kernel/release/libkmod_${name}.a"
     [[ -f "$lib" ]] || { echo "kmod-build: $lib missing" >&2; return 1; }

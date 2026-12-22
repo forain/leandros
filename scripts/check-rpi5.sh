@@ -10,6 +10,7 @@
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
+source scripts/lib/deny-warnings.sh   # a compiler warning fails the check
 board="${CHECK_FEATURE:-rpi5}"
 # CHECK_PROFILE=usbroot: Pi 5 with no SD driver (configs/rpi5_usbroot_defconfig).
 profile="$board"
@@ -35,10 +36,12 @@ cargo check -p kernel --features "$feats" --target "$spec" \
     --target-dir "target/check-aarch64-$profile" --release \
     -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec \
     >"$kdir/check.log" 2>&1 || rc=$?
+# the errors first, denied warnings among them: the tail may hold only the last one
+[[ "$rc" == 0 ]] || { grep -E '^error' -A8 "$kdir/check.log" | head -n 60 || true; }
 tail -n "${CHECK_TAIL:-20}" "$kdir/check.log"
 # Host unit tests of the Pi logic (PM_RSTS boot partition, RESTART2 "[N] [tryboot]",
 # SD MBR F2FS-root pick): the module is self-contained, so plain rustc --test.
-if rustc --edition 2021 --test "$ROOT_DIR/drivers/src/rpi_misc_logic.rs" -o "$kdir/rpi_misc_logic-test" >"$kdir/hosttest.log" 2>&1 \
+if rustc --edition 2021 -D warnings --test "$ROOT_DIR/drivers/src/rpi_misc_logic.rs" -o "$kdir/rpi_misc_logic-test" >"$kdir/hosttest.log" 2>&1 \
    && "$kdir/rpi_misc_logic-test" -q >>"$kdir/hosttest.log" 2>&1; then
     echo "check-rpi5: rpi_misc_logic host tests ok"
 else
@@ -55,6 +58,6 @@ if RUSTFLAGS= cargo build -p kmod-hdmi-audio --target "$spec" --target-dir "$ROO
     -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec >"$kdir/kmod-hdmi-audio.log" 2>&1; then
     echo "check-rpi5: kmod-hdmi-audio builds"
 else
-    grep -E '^error' -A6 "$kdir/kmod-hdmi-audio.log" | head -n 30; echo "check-rpi5: kmod-hdmi-audio build FAILED"; rc=1
+    grep -E '^error' -A8 "$kdir/kmod-hdmi-audio.log" | head -n 60; echo "check-rpi5: kmod-hdmi-audio build FAILED"; rc=1
 fi
 exit "$rc"
