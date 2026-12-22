@@ -32,8 +32,9 @@ def main():
         out = X.guest("A=$(findl nfa); mkdir -p /mnt/a; mount -t xfs $A /mnt/a; echo MNT=$?; "
                       "/bin/oomtest xfsnofail /mnt/a/f1; echo OOMRC=$?; "
                       "umount /mnt/a; echo UMNT=$?; sleep 3; "
+                      # "[ ]": the kernel log also holds the console's echo of this command, which must not look like a shutdown
                       # each line behind "K=": X.guest() drops lines that start with a timestamp (the guest has no sed)
-                      "dmesg | grep -E 'XFS\\] (mounted|read-write|nofail|unmounted|transaction mutex)|SHUT DOWN|nofail\\]' | grep -v cmdline "
+                      "dmesg | grep -E 'XFS\\] (mounted|read-write|nofail|unmounted|transaction mutex)|SHUT[ ]DOWN|nofail\\]' | grep -v cmdline "
                       "| while read -r l; do echo \"K=$l\"; done; echo END", timeout=600)
         print(out.strip()[-2500:])
         X.check("rw mount, umount succeed", X.val(out, "MNT") == "0" and X.val(out, "UMNT") == "0", out)
