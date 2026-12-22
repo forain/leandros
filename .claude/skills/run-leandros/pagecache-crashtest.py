@@ -34,6 +34,11 @@ if failinj:
         shutil.copyfile(src, bimg)
     subprocess.run([os.path.join(WT, "scripts", "set-image-cmdline.sh"), bimg,
                     f"mm.failinj={failinj} ksync.atomic_sleep=strict"], check=True, stdout=subprocess.DEVNULL)
+    # The copy must be on the host's disk before the boot: else the guest's first flush writes all of it out, which
+    # takes many seconds on a slow disk (Pi) and looks like a sync that does not return.
+    fd = os.open(bimg, os.O_RDWR)
+    os.fsync(fd)
+    os.close(fd)
     os.environ["LEANDROS_DISK_IMAGE"] = bimg
 
 
@@ -79,7 +84,7 @@ for tag, how in (("M1", "fsync"), ("M2", "fdatasync"), ("M3", "syncfs"), ("M4", 
         # Still a failure; say whether the call was late (and by how much), returned an error, or hangs.
         late = run(f"for i in $(seq 1 20); do grep -q MMAPSYNC_DONE /tmp/{tag}.out && break; sleep 1; done; "
                    f"echo late=$i; cat /tmp/{tag}.out; ps -ef | grep mmapsync; "
-                   "for p in $(pidof pcachetest); do cat /proc/$p/wchan /proc/$p/stat; echo; done; cat /proc/pcache")
+                   "cat /proc/pcache")
         fails.append(f"{how} after 3 s more detail: " + " | ".join(late["output"].split("\n"))[:1500])
 # Dirty mapped pages held by another process, synced from outside.
 r = run("(/bin/pcachetest mmaphold /root/pc_h1 H1 120 > /tmp/h1.out 2>&1 &); sleep 2; "
