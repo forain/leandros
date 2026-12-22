@@ -591,10 +591,7 @@ def main():
         bin_files.append(("btm", p, 0o100755))
         bin_files.append(("bottom", p, 0o100755))
 
-    mame_dir = os.environ.get("LEANDROS_MAME_DIR", "../mame")
-    p = f"{mame_dir}/mame-{arch}"
-    if os.path.exists(p):
-        bin_files.append(("mame", p, 0o100755))
+    # MAME itself is the mame-leandros apk (ports/alpine/world.<arch>), not a file copied in here.
 
     brush_target = "aarch64-unknown-linux-musl" if arch == "aarch64" else "x86_64-unknown-linux-musl"
     p = sibling_program(arch, "brush", os.path.join(os.environ.get("LEANDROS_BRUSH_DIR", "../brush"),
@@ -633,7 +630,7 @@ def main():
     if os.path.exists(p):
         root_files.append(("car-horn.wav", p, 0o100644))
 
-    # MAME ROM sets as zips in / — run with `mame -rompath / <game>`.
+    # Local test ROM set (MAME's own roms/ dir, never in the repo) as a zip in / — run with `mame -rompath / <game>`.
     # A zip sidesteps this script's flat directory model (no nested
     # /roms/<game>/ dirs needed); MAME's util/unzip.cpp reads it directly.
     p = f"{os.environ.get('LEANDROS_MAME_DIR', '../mame')}/roms/captcomm.zip"

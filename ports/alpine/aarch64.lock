@@ -244,6 +244,7 @@ pkg libzmq 4.3.5-r2 main Q1ecuIVBH9Ec2AnPW78fGVU3xdtDo= 4d825382f4d44fdcf944d6c3
 pkg lilv-libs 0.28.0-r0 community Q1ox/BRBEncEw7/xGUiAvqoEci2cs= f4136fc15125a0b25fe3c5b569ab5bea7e1c2bb496496a3af4005040e11015ad -
 pkg linux-pam 1.7.3-r0 main Q1uQzS8ag7YNX4kBJpuWLLtkCoxc0= 1409ddd96cc6145ffbfc1506d4d78668dcab49e89b06210424c4d4f94a986f48 -
 pkg lz4-libs 1.10.0-r1 main Q1qQ5XwvW4WHq+D4uuk2YWyAlE1lw= adbd186f20db6eccd78151115fcdec2876fbea82af33adb1be99949b4117e2c5 -
+pkg mame-leandros 0.285-r2 leandros Q1s2xMXYWE3IzEOv/V2sK4MAuWKCY= dd5db63ae52bee4e3cfe32263a17aac13e2674257f3fb64270fe7050a8a0548b -
 pkg mbedtls3 3.6.8-r0 community Q1CZnJ+q/0Rh8YX/DfPPxRsH0Gzuk= 18ab3b0d57098a45c9c6407a753f5c5e91ca1d764b33bb637f27ae2e80eb6f48 -
 pkg mesa-leandros 26.3.2-r0 leandros Q1KdwRlDvWw2yZnh22mxZRTD6eMpc= 05748be683b76eda5634c54f198953ba3b5cf6ec9754cdb2fe9bed1f57c0ed42 -
 pkg mesa-leandros-dri-gallium 26.3.2-r0 leandros Q1PjsvxJWFC6L0e9sQYeSHYpje3rg= 5d62fcf60b033643c7be16dea41e3fb1ec1fc557df387ee5ef31a1b3906f74de -
