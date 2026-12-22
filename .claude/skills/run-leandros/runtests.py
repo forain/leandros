@@ -620,6 +620,16 @@ SUITES = {
                 # kexec tool: load + unload only (non-destructive).
                 # A blocking pipe write of >PIPE_BUF delivers every byte (lane pipefix).
                 "/bin/sh -c '[ \"$(dd if=/dev/zero bs=1M count=2 2>/dev/null | wc -c)\" = 2097152 ]'",
+                # A brace group / subshell in a pipeline runs concurrently with its reader: more output than the pipe holds must not deadlock (lane pipehang).
+                "/bin/sh -c '[ \"$({ dd if=/dev/zero bs=1M count=1 2>/dev/null; } | wc -c)\" = 1048576 ] && [ \"$( (dd if=/dev/zero bs=1M count=1 2>/dev/null | cat) | wc -c)\" = 1048576 ]'",
+                # A function as a pipeline element (own task), a 45 KB builtin echo loop into `while read` (blocking builtins must not starve the runtime: also with LEANDROS_SMP=1), and a builtin loop ended by the reader closing (EPIPE ends the group, status 141) (lane pipehang).
+                "/bin/sh -c 'f() { dd if=/dev/zero bs=1M count=1 2>/dev/null; }; [ \"$(f | wc -c)\" = 1048576 ]'",
+                "/bin/sh -c '{ i=0; while [ $i -lt 5000 ]; do echo 12345678; i=$((i+1)); done; } | while read l; do :; done; [ $? -eq 0 ]'",
+                "/bin/sh -c '[ \"$({ while :; do echo y; done; } | head -1)\" = y ]'",
+                # A pipeline element dying of SIGPIPE must not end the shell that runs the pipeline (last element writes to a closed pipe) (lane pipehang).
+                "/bin/sh -c 'f=/tmp/ph1.$$; rm -f $f; /bin/sh -c \"true | { sleep 1; while :; do echo y; done; }; echo after >$f\" | true; sleep 3; [ -s $f ]; r=$?; rm -f $f; [ $r -eq 0 ]'",
+                # With a PIPE trap a write to a closed pipe is a plain error, the loop goes on (bash: fail1 fail2 fail3) (lane pipehang).
+                "/bin/sh -c '[ \"$({ { trap \"\" PIPE; sleep 1; for i in 1 2 3; do echo y || echo fail$i >&2; done; } | true; } 2>&1 | grep -c ^fail)\" = 3 ]'",
                 "/bin/sh -c '/bin/kexec -l /boot/kexec --initrd=/boot/kexec-initrd --append=x && /bin/kexec -u'",
                 # ripgrep (rg): file match, recursive dir walk, stdin, exit codes 0/1.
                 "/bin/sh -c 'rg --version >/dev/null && rg -n root /etc/passwd >/dev/null && rg -l root /etc >/dev/null && echo foo | rg -q foo && { echo foo | rg -q zzz; [ $? -eq 1 ]; }'",
@@ -1174,6 +1184,32 @@ HOST_TIMEOUTS = {"usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsrecov.py": 1800,
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "f2fsumlazytest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
                  "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 HOST_TIMEOUTS["batlowtest.py"] = 1500  # own line: the table above conflicts in every merge
+
+
+def flaky_evidence(rdir, cmd, attempt, r, fails):
+    """Keep the output of a failed attempt that is about to be retried: <rdir>/flaky/<nn>-<suite>.txt, bounded to
+    the last 400 lines plus every line containing FAIL. Returns the path (None when it cannot be written)."""
+    try:
+        d = os.path.join(rdir, "flaky")
+        os.makedirs(d, exist_ok=True)
+        nn = len(os.listdir(d)) + 1
+        name = re.sub(r"[^A-Za-z0-9_.-]+", "_", cmd).strip("_")[:60] or "suite"
+        lines = (r.get("output") or "").splitlines()
+        keep = set(range(max(0, len(lines) - 400), len(lines)))
+        keep |= {i for i, l in enumerate(lines) if "FAIL" in l}
+        path = os.path.join(d, f"{nn:02d}-{name}.txt")
+        with open(path, "w") as f:
+            f.write(f"suite: {cmd}\nattempt: {attempt}\nrc: {r.get('rc')} status: {r.get('status')} secs: {r.get('secs')} fails: {fails}\n"
+                    f"output: {len(keep)} of {len(lines)} lines (last 400 + every FAIL line)\n---\n")
+            prev = None
+            for i in sorted(keep):
+                if prev is not None and i != prev + 1:
+                    f.write("[...]\n")
+                f.write(lines[i] + "\n")
+                prev = i
+        return path
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def flake_ledger(c, arch, tries):
@@ -2271,10 +2307,13 @@ def main(argv, _claimed=False):
                 tries = 1
                 prev_tails = []
                 while not ok and tries <= _nretry and r["status"] != "skip":
-                    # inline retry (lane qflake): same image, fresh boot when the suite needs it. No evidence dir for a
-                    # failed attempt: a pass on retry leaves only the flake ledger line; if the last attempt fails too,
-                    # its single evidence dir carries the earlier attempts' output tails (attempts-tail.txt).
-                    print(f"--- retry {c}: attempt {tries}/{_nretry + 1} failed (rc={r['rc']} {r['status']} fails={fails}), retrying", flush=True)
+                    # inline retry (lane qflake): same image, fresh boot when the suite needs it. No fail/ evidence dir for
+                    # a failed attempt (lane flakeevid): its output is bounded and kept in <rdir>/flaky/<nn>-<suite>.txt, so
+                    # a pass on retry still leaves the evidence besides the flake ledger line; if the last attempt fails
+                    # too, its single evidence dir carries the earlier attempts' output tails (attempts-tail.txt).
+                    _fpath = flaky_evidence(rdir, c, tries, r, fails)
+                    print(f"--- retry {c}: attempt {tries}/{_nretry + 1} failed (rc={r['rc']} {r['status']} fails={fails}), retrying"
+                          + (f" (output kept: {_fpath})" if _fpath else ""), flush=True)
                     _tail = "".join(r["output"].splitlines(True)[-60:])
                     prev_tails.append(f"--- attempt {tries} (rc={r['rc']} {r['status']} fails={fails}), last 60 lines ---\n{_tail}\n")
                     if not self_boots(c) and not c.startswith(("host:", "rawline:")) and driver._qemu_pid() is not None:

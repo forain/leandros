@@ -204,7 +204,11 @@ core::arch::global_asm!(r#"
 // caches on; a physical AP would need cache maintenance before the
 // non-cacheable reads below.  QEMU TCG does not model that incoherence.
 
+// 64-byte aligned: rustc is told every function symbol (this one is declared as an
+// extern fn) starts on a 64-byte line (-Z min-function-alignment=64) and folds
+// `va & 0xfff` of its address into `va & 0xfc0`, which broke the physical entry address.
 .section .text
+.balign 64
 .global aarch64_ap_entry
 .type   aarch64_ap_entry, %function
 aarch64_ap_entry:
@@ -425,6 +429,7 @@ aarch64_ap_entry:
     br    x3
 
 // ── Executing at kernel-virtual addresses from here on ───────────────────────
+.balign 64
 .global aarch64_ap_entry_high
 .type   aarch64_ap_entry_high, %function
 aarch64_ap_entry_high:

@@ -10014,6 +10014,17 @@ pub fn open_sock_fds(pid: u32) -> alloc::vec::Vec<usize> {
     }
 }
 
+/// Whether `fd` is a datagram socket (SOCK_DGRAM or SOCK_RAW): an EPIPE from
+/// one never raises SIGPIPE, as on Linux (stream and seqpacket only).
+pub fn sock_is_dgram(pid: u32, fd: usize) -> bool {
+    let pid = sched::tgid_of(pid);
+    let Some(slot) = fd_to_slot(fd) else { return false };
+    let tbls = SOCK_TABLES.read();
+    tbls.iter().find(|t| t.in_use && t.pid == tk(pid))
+        .map_or(false, |t| slot < t.socks.len() && t.socks[slot].in_use
+            && matches!(t.socks[slot].sock_type & 0xf, x if x == SOCK_DGRAM as u8 || x == 3))
+}
+
 pub fn sock_is_open(pid: u32, fd: usize) -> bool {
     let pid = sched::tgid_of(pid);
     let Some(slot) = fd_to_slot(fd) else { return false };
