@@ -1237,6 +1237,17 @@ fn case_xfsnofail(path: &str) -> u32 {
 /// Name a failed probe and its numbers in one word: the runner's result line carries only the names of failed cases.
 fn knofail_bad(probe: &str, vals: String) { println!("knofail.{}({}): FAIL", probe.replace([' ', ',', ':'], "_"), vals); }
 
+/// Wait (up to 20 s, a slow machine needs seconds to start the child) until a scope is alive; the number of scopes.
+fn scope_alive() -> i64 {
+    let mut n = 0;
+    for _ in 0..2000 {
+        n = kmem().ctr.get("oom_nofail_scopes").copied().unwrap_or(-1);
+        if n != 0 { break; }
+        thread::sleep(Duration::from_millis(10));
+    }
+    n
+}
+
 fn case_knofail() -> u32 {
     const KNOB: &str = KFAIL_KNOB;
     if std::fs::metadata(KNOB).is_err() { return fail("knofail", format!("{KNOB} missing (boot with kmem.failinj=1)")); }
@@ -1338,13 +1349,12 @@ fn case_knofail() -> u32 {
         let t = Instant::now();
         match std::process::Command::new("/bin/oomtest").arg("knofail-linger").spawn() {
             Ok(mut ch) => {
-                thread::sleep(Duration::from_millis(300));
-                let live = get(&kmem(), "oom_nofail_scopes");
+                let live = scope_alive();
                 let _ = ch.kill();
                 let st = ch.wait();
                 let ms = t.elapsed().as_millis();
                 let after = get(&kmem(), "oom_nofail_scopes");
-                let ok = live == 1 && after == 0 && ms >= 1400 && st.is_ok();
+                let ok = live == 1 && after == 0 && ms >= 3900 && st.is_ok();
                 println!("knofail kill in scope: {} live={live} after={after} {ms} ms status={:?}", if ok { "ok" } else { "BAD" }, st.ok());
                 if !ok { extra += 1; knofail_bad("kill in scope", format!("live={live},after={after},ms={ms}")); }
             }
@@ -1357,12 +1367,12 @@ fn case_knofail() -> u32 {
         let t = Instant::now();
         match std::process::Command::new("/bin/oomtest").arg("knofail-linger2").spawn() {
             Ok(mut ch) => {
-                thread::sleep(Duration::from_millis(300));
-                let live = get(&kmem(), "oom_nofail_scopes");
+                let live = scope_alive();
+                let seen = Instant::now();
                 let st = ch.wait();
-                let ms = t.elapsed().as_millis();
+                let ms = if hold { t.elapsed() } else { seen.elapsed() }.as_millis();
                 let after = get(&kmem(), "oom_nofail_scopes");
-                let ok = if hold { live == 1 && after == 0 && ms >= 1400 } else { live == 1 && after == 1 && ms < 1400 } && st.is_ok();
+                let ok = if hold { live == 1 && after == 0 && ms >= 3900 } else { live == 1 && after == 1 && ms < 3000 } && st.is_ok();
                 println!("knofail exit_group {name}: {} live={live} after={after} {ms} ms", if ok { "ok" } else { "BAD" });
                 if !ok { *extra += 1; knofail_bad(&format!("exit_group {name}"), format!("live={live},after={after},ms={ms}")); }
             }
@@ -1696,12 +1706,13 @@ fn case_klog() -> u32 {
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("knofail-linger2") {
-        let h = thread::spawn(|| { knob_cmd("nofail linger 1500"); });
+        let h = thread::spawn(|| { knob_cmd("nofail linger 4000"); });
+        scope_alive();
         thread::sleep(Duration::from_millis(100));
         std::process::exit(0);
         #[allow(unreachable_code)] { let _ = h.join(); }
     }
-    if std::env::args().nth(1).as_deref() == Some("knofail-linger") { std::process::exit(knob_cmd("nofail linger 1500")); }
+    if std::env::args().nth(1).as_deref() == Some("knofail-linger") { std::process::exit(knob_cmd("nofail linger 4000")); }
     if std::env::args().nth(1).as_deref() == Some("bench") { case_bench(); return; }
     if std::env::args().nth(1).as_deref() == Some("abench") { case_abench(); return; }
     if std::env::args().nth(1).as_deref() == Some("openbench") { case_openbench(); return; }

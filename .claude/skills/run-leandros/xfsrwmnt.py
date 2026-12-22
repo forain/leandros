@@ -267,6 +267,7 @@ def main():
         check("control: a chmod that was NOT fsynced is not in the log (so the fsync is what made the other one durable)", ln is not None and re.search(r"^644 .*f2$", ln or "", re.M) and val(out, "C_CHMOD2") == "0" and val(out, "C_ST2") == "700", str(ln) + out)
         check("C: xfs_repair -n clean after Linux replayed the log", r is not None and r.returncode == 0, (r.stdout + r.stderr) if r else "")
         # ---------------- boot 2: xfs.rw=0 (default) ----------------
+        # an explicit `-o rw`: mount(8) retries a plain mount read-only after EROFS
         fresh_a = os.path.join(tmp, "a0.img")
         uu["a0"] = mkimg(fresh_a, "rwa", 0)
         fresh_b = imgs["b"]
@@ -276,7 +277,7 @@ def main():
             return 1
         out = guest(
             "A=$(findl rwa); B=$(findl rwb); mkdir -p /mnt/a /mnt/b; "
-            "mount -t xfs $A /mnt/a 2>/dev/null; echo K_A_RW=$?; mount -t xfs $B /mnt/b 2>/dev/null; echo K_B_RW=$?; "
+            "mount -o rw -t xfs $A /mnt/a 2>/dev/null; echo K_A_RW=$?; mount -o rw -t xfs $B /mnt/b 2>/dev/null; echo K_B_RW=$?; "
             "mount -t xfs -o ro $A /mnt/a; echo K_A_RO=$?;echo K_READ=\"$(cat /mnt/a/f1)\"; chmod 600 /mnt/a/f1 2>/dev/null; echo K_CHMOD=$?; umount /mnt/a; "
             "echo K=\"$(dmesg | grep -E 'XFS\\] (mounted|read-write)')\"; echo END_BOOT2", timeout=240)
         print(out.strip()[-1500:])
