@@ -102,7 +102,7 @@ unsafe fn stat_chk(dfd: isize, p: &[u8], disp: &[u8], fmt: u32) -> [u64; 20] {
 unsafe fn write_all(fd: i32, n: usize, disp: &[u8]) {
     let mut o = 0;
     while o < n {
-        let w = write(fd, BUF.as_ptr().add(o), n - o);
+        let w = write(fd, (&raw const BUF).cast::<u8>().add(o), n - o);
         if w <= 0 { fail(b"write", disp, errno()); }
         o += w as usize;
     }
@@ -242,7 +242,7 @@ unsafe fn list(fd: i32, disp: &[u8]) -> usize {
     let mut n = 0;
     lseek(fd, 0, 0);
     loop {
-        let r = getdents64(fd, DBUF.as_mut_ptr(), DBUF.len());
+        let r = getdents64(fd, (&raw mut DBUF).cast::<u8>(), 8192);
         if r < 0 { fail(b"getdents", disp, errno()); }
         if r == 0 { break; }
         let mut o = 0usize;
@@ -266,7 +266,7 @@ unsafe fn read_at(fd: i32, off: usize, n: usize, disp: &[u8]) {
     lseek(fd, off as i64, 0);
     let mut got = 0;
     while got < n {
-        let r = read(fd, RBUF.as_mut_ptr().add(got), n - got);
+        let r = read(fd, (&raw mut RBUF).cast::<u8>().add(got), n - got);
         if r <= 0 { fail(b"read-big", disp, errno()); }
         got += r as usize;
     }
@@ -321,7 +321,7 @@ unsafe fn walk(dir: &[u8], remove: bool) -> u64 {
             }
             let mut got = 0;
             while got < sz {
-                let r = read(fd, RBUF.as_mut_ptr().add(got), sz - got);
+                let r = read(fd, (&raw mut RBUF).cast::<u8>().add(got), sz - got);
                 if r <= 0 { fail(b"read", &full[..fl], errno()); }
                 got += r as usize;
             }

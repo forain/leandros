@@ -2911,7 +2911,6 @@ unsafe fn ll_case(name: &[u8], nw: usize, lead_waits: bool, race: Option<(usize,
     let before = asfree_count(pid).unwrap_or(99);
     let c_before = { let mut x = asfree_new(); asfree_read(&mut x); (x.ll_recheck, x.ll_full, x.ll_tmo, x.ll_exit, x.ll_settle, x.ll_enter, x.ll_skip) };
     let rc_before = c_before.0;
-    let mut ll_rc_delta = 0usize;
     let mut armed = true;
     if !lead_waits { usleep(200_000); } // the leader is gone and parked
     if let Some((n, m)) = race { armed &= ll_knob(b"exitrace", pid, n, m); }
@@ -2924,7 +2923,7 @@ unsafe fn ll_case(name: &[u8], nw: usize, lead_waits: bool, race: Option<(usize,
     // a group nobody reported. `sig_first = false` is the poll-only variant.
     let mut sigs = 0usize; let mut stray = 0usize; let mut pollin = false; let mut gone = true;
     let mut st = -1i32;
-    let mut r: isize = 0;
+    let mut r: isize;
     if ign {
         gone = false;
         while ll_now_ms() - t1 <= 3000 {
@@ -2974,7 +2973,7 @@ unsafe fn ll_case(name: &[u8], nw: usize, lead_waits: bool, race: Option<(usize,
     let c_after = { let mut x = asfree_new(); asfree_read(&mut x); (x.ll_recheck, x.ll_full, x.ll_tmo, x.ll_exit, x.ll_settle, x.ll_enter, x.ll_skip) };
     let rc_after = c_after.0;
     if race.is_some() && (sig_first || ign) { ok &= rc_after == rc_before + 1; }
-    ll_rc_delta = rc_after.wrapping_sub(rc_before);
+    let ll_rc_delta = rc_after.wrapping_sub(rc_before);
     let (d_full, d_tmo, d_exit) = (c_after.1.wrapping_sub(c_before.1), c_after.2.wrapping_sub(c_before.2), c_after.3.wrapping_sub(c_before.3));
     // The race must have been real: every thread of the group met at the barrier
     // (a group kill that reaps a member mid-barrier makes the case vacuous).
@@ -3197,6 +3196,7 @@ unsafe fn test_asfree_vfork_body() -> bool {
 }
 
 #[repr(align(16))]
+#[allow(dead_code)] // used by address
 struct CloneStack([u8; 4096]);
 static mut CLONE_STACK: CloneStack = CloneStack([0; 4096]);
 

@@ -17196,6 +17196,19 @@ fn handle_sync() -> Message {
     ok_reply()
 }
 
+/// sync(2) of the one mount on `port` (syncfs of an overlay syncs its layers with it). 0 or -errno.
+/// Port 0 is no mount server but the built-in memory file systems (/tmp, /dev/shm): nothing to write. A REMOTE mount (FUSE)
+/// takes the message as the fsync of its open file 0, so its `sync_fs` is called instead.
+pub fn sync_port(port: u32) -> i64 {
+    if port == 0 { return 0; }
+    if let Some(sv) = fscore::serve::get(port).filter(|sv| sv.info.features.has(fscore::FsFeatures::REMOTE)) {
+        return match sv.fs.sync_fs(true) { Ok(()) => 0, Err(e) => e.neg() };
+    }
+    let mut m = Message::empty();
+    m.tag = VFS_FSYNC;
+    reply_val(&call_port(port, m))
+}
+
 // NOTE — every handler below asks `tmpfs_path()` *before* `find_mount_port()`.
 // See the comment on `tmpfs_path` for why the reverse order silently routed
 // all of /tmp's mutating operations at the pivoted-root F2FS mount.

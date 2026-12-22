@@ -35,7 +35,6 @@ pub const C_PIDS: u8 = 8;
 pub const C_ALL: u8 = C_CPU | C_IO | C_MEMORY | C_PIDS;
 pub const CTRL_NAMES: [&str; 4] = ["cpu", "io", "memory", "pids"];
 
-const E_PERM: isize = -1;
 const E_NOENT: isize = -2;
 const E_SRCH: isize = -3;
 const E_AGAIN: isize = -11;

@@ -4,7 +4,6 @@
 //! check that what it writes is valid.
 use super::*;
 use fat_core::exfat::*;
-use fat_core::Fs as _;
 
 use std::path::Path;
 

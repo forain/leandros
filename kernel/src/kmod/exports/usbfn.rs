@@ -263,9 +263,6 @@ pub extern "C" fn kapi_usb_class_register(owner: KmodId, ids: *const KmodDevId, 
 /// An open interrupt pipe with the reports its last poll harvested.
 pub(super) struct IntrEntry { pipe: usb::xhci::intr::IntrPipe, reports: usb::xhci::intr::Reports, next: usize }
 
-/// Number of open interrupt pipes held by modules (ktest).
-pub fn usb_intr_pipes() -> usize { INTRS.lock().len() }
-
 /// Open the interrupt-IN endpoint `ep` (a boot HID interface in the function's configuration):
 /// the endpoint is configured and report TDs are queued. Protocol, idle and LED requests are the
 /// driver's, over `kapi_usb_ctrl`. `max` is the largest report the caller reads (<= 64).
@@ -339,9 +336,6 @@ pub extern "C" fn kapi_usb_intr_close(pipe: u64) {
 
 /// Open bulk-only transports: (pipe, function handle, boxed `XhciBulk`).
 static BULKS: spin::Mutex<alloc::vec::Vec<(u64, u64, usize)>> = spin::Mutex::new(alloc::vec::Vec::new());
-
-/// Number of open bulk pipes held by modules (ktest).
-pub fn usb_bulk_pipes() -> usize { BULKS.lock().len() }
 
 /// Configure the bulk-only interface `iface` of the function's configuration (SET_CONFIGURATION is
 /// done): both bulk endpoints get rings and the alternate setting is selected. Returns the pipe

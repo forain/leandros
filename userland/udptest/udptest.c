@@ -882,7 +882,7 @@ static void udp_pmtud(void) {
         memset(m, 0, sizeof m);
         m[0] = 3; m[1] = 4; m[6] = 1000 >> 8; m[7] = 1000 & 255;
         uint8_t *ip = m + 8;
-        ip[0] = 0x45; ip[3] = 28 + 1500; ip[2] = (28 + 1500) >> 8; ip[6] = 0x40; ip[8] = 64; ip[9] = 17;
+        ip[0] = 0x45; ip[3] = (28 + 1500) & 255; ip[2] = (28 + 1500) >> 8; ip[6] = 0x40; ip[8] = 64; ip[9] = 17;
         uint32_t src = htonl(INADDR_LOOPBACK);
         memcpy(ip + 12, &src, 4); memcpy(ip + 16, &ra.sin_addr, 4);
         uint16_t c = pmtu_csum(ip, 20); ip[10] = c >> 8; ip[11] = c & 255;

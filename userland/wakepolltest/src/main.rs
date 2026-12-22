@@ -893,8 +893,8 @@ unsafe fn test_pipe_writer_blocks() -> bool {
     let c0 = thread_cpu_ms();
     let mut sent = 0usize;
     while sent < XFER_BYTES {
-        let want = (XFER_BYTES - sent).min(XFER_BUF.len());
-        let n = write(wfd, XFER_BUF.as_ptr(), want);
+        let want = (XFER_BYTES - sent).min(65536);
+        let n = write(wfd, (&raw const XFER_BUF).cast::<u8>(), want);
         if n <= 0 { break; }
         sent += n as usize;
     }
@@ -913,7 +913,7 @@ unsafe fn test_pipe_writer_blocks() -> bool {
 unsafe fn fill_pipe(wfd: c_int) -> usize {
     let mut filled = 0usize;
     loop {
-        let n = write(wfd, XFER_BUF.as_ptr(), PIPE_BUF);
+        let n = write(wfd, (&raw const XFER_BUF).cast::<u8>(), PIPE_BUF);
         if n <= 0 { break; }
         filled += n as usize;
         if filled > 1 << 24 { break; } // never full: give up (the test fails below)
@@ -968,9 +968,9 @@ unsafe fn test_pipe_buf_atomic() -> bool {
     let filled = fill_pipe(wfd);
     let mut buf = [0u8; 100];
     let got = read(rfd, buf.as_mut_ptr(), buf.len());
-    let w1 = write(wfd, XFER_BUF.as_ptr(), 4096);
-    let w2 = write(wfd, XFER_BUF.as_ptr(), 8192);
-    let w3 = write(wfd, XFER_BUF.as_ptr(), 50);
+    let w1 = write(wfd, (&raw const XFER_BUF).cast::<u8>(), 4096);
+    let w2 = write(wfd, (&raw const XFER_BUF).cast::<u8>(), 8192);
+    let w3 = write(wfd, (&raw const XFER_BUF).cast::<u8>(), 50);
     close(rfd); close(wfd);
     let ok = filled > 0 && got == 100 && w1 < 0 && w2 == 100 && w3 < 0;
     report_x(name, ok, filled as i64, w1 as i32, w2 as i64)
@@ -1021,7 +1021,7 @@ unsafe fn test_pipe_close_wakes_writer() -> bool {
     let mut filled = 0usize;
     while filled < cap as usize {
         let want = (cap as usize - filled).min(PIPE_BUF);
-        let n = write(wfd, XFER_BUF.as_ptr(), want);
+        let n = write(wfd, (&raw const XFER_BUF).cast::<u8>(), want);
         if n <= 0 { return report(name, false, filled as i64); }
         filled += n as usize;
     }
@@ -1032,7 +1032,7 @@ unsafe fn test_pipe_close_wakes_writer() -> bool {
         return report(name, false, 0);
     }
     let t0 = now_ms();
-    let n = write(wfd, XFER_BUF.as_ptr(), 1); // full: parks until the reader closes
+    let n = write(wfd, (&raw const XFER_BUF).cast::<u8>(), 1); // full: parks until the reader closes
     let el = now_ms() - t0;
     pthread_join(th, core::ptr::null_mut());
     close(wfd);
@@ -1053,6 +1053,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     // AF_UNIX / timerfd edges arriving while parked are exercised too.
     BUSY_WRITER = false;
     if !test_probe_eventfd() { failures += 1; }
+    if !test_xthread_eventfd_level() { failures += 1; }
+    if !test_xthread_eventfd_et() { failures += 1; }
     if !test_xthread_futex_timed_wake() { failures += 1; }
     if !test_futex_bitset_abs_deadline() { failures += 1; }
     if !test_xthread_pipe_level() { failures += 1; }

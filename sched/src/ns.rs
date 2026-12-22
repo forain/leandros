@@ -505,7 +505,7 @@ pub fn utsns_of(pid: u32) -> NsId {
 /// Does the caller hold CAP_SYS_ADMIN over its own UTS namespace, i.e. in the
 /// owning user namespace (its own, or an ancestor of the owner)?
 pub fn uts_admin() -> bool {
-    let (caps, mut u, uts) = match crate::RUN_QUEUE.lock().find_pid(crate::current_pid()) {
+    let (caps, u, uts) = match crate::RUN_QUEUE.lock().find_pid(crate::current_pid()) {
         Some(t) => (t.caps[0], t.userns.id(), t.utsns.id()),
         None => return false,
     };

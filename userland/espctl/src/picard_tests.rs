@@ -62,9 +62,6 @@ impl Sys for TSys {
     fn good_initrd(&self) -> R<Vec<u8>> {
         Ok(self.good_initrd.clone())
     }
-    fn now(&self) -> String {
-        String::new()
-    }
 }
 fn sys(words: &[&'static str], tag: &str, initrd: &[u8]) -> TSys {
     TSys { words: words.to_vec(), tag: tag.into(), good_initrd: initrd.to_vec(), held: 0.into(), confirmed: 0.into(), tried: 0.into() }

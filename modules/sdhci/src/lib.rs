@@ -10,7 +10,6 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 mod kenv {
     pub use kmod_kapi::blk::env::*;
-    pub const IN_KMOD: bool = true;
 
     static QUIESCE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     extern "C" fn quiesce_tramp(_ctx: usize) -> bool {
@@ -35,6 +34,7 @@ mod kdiag {
 #[cfg(feature = "rpi5")]
 mod bcm2712_gpio {
     #[derive(Clone, Copy, PartialEq, Eq)]
+    #[allow(dead_code)] // the kernel's variants
     pub enum Chip { Gio, GioAon }
     pub fn gpio_get(chip: Chip, line: u32) -> Result<bool, i32> {
         if chip != Chip::GioAon { return Err(-19); }
@@ -46,17 +46,22 @@ mod bcm2712_gpio {
     }
 }
 #[path = "../../../drivers/src/blockdev.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod blockdev;
 #[path = "../../../drivers/src/partscan.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod partscan;
 #[path = "../../../drivers/src/flush_logic.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod flush_logic;
 #[path = "../../../drivers/src/blkmod.rs"]
+#[allow(dead_code, unused_imports)] // shared source: the kernel build checks it
 mod blkdev;
 #[path = "../../../drivers/src/rpi_misc_logic.rs"]
 #[allow(dead_code)]
 mod rpi_misc_logic;
 #[path = "../../../drivers/src/sdhci.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod sdhci;
 
 /// What `sdhci::info` returns on the kernel side (`drivers::BlkDevInfo`).

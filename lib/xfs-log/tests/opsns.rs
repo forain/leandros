@@ -6,7 +6,7 @@
 use std::fs::File;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::RwLock;
-use xfs_core::inode::{S_IFIFO, S_IFMT};
+use xfs_core::inode::S_IFIFO;
 use xfs_log::ops_ns::*;
 use xfs_log::ops_ns::{link, rename, rmdir, unlink};
 use xfs_log::*;

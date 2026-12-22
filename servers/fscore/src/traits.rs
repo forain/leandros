@@ -46,6 +46,10 @@ pub trait SuperOps {
     /// `drop_block_caches` and reports nothing.
     fn drop_block_caches_counted(&self) -> (usize, usize) { self.drop_block_caches(); (0, 0) }
     fn shutdown(&self) {}
+    /// Finish the volume for reboot, poweroff, kexec and remount read-only: everything dirty is already written back
+    /// (the generic layer did `writepages`), now commit it and leave the medium clean (unmount record, log covered).
+    /// The mount stays usable read-only afterwards. May sleep. Default: nothing to finish.
+    fn finish(&self) -> R<()> { Ok(()) }
     /// The filesystem implements the mutating operations through the traits (`create`, `unlink`,
     /// `rename`, `setattr`, `write_file`, ...) and `fscore::serve` routes mutating requests to them
     /// (no `legacy`). Default false.
@@ -248,6 +252,13 @@ pub trait AddressSpaceOps {
     /// `WritePolicy::Back`.
     fn writepages(&self, _ino: Ino, _pages: &[DirtyPage]) -> R<()> { Err(EOPNOTSUPP) }
     fn invalidate(&self, _ino: Ino, _off: u64, _len: u64) {}
+    /// This filesystem wants [`page_mkwrite`](Self::page_mkwrite) before a clean page of a shared mapping becomes
+    /// writable (default no: the page is dirtied at once, as before).
+    fn wants_page_mkwrite(&self) -> bool { false }
+    /// A store to clean page `pgoff` of a shared writable mapping of `ino`: allocate or reserve its blocks. May sleep and may
+    /// fail; ENOSPC (any error) becomes SIGBUS. Called with no address-space lock and no spinlock held. May be called again for
+    /// the same page (it was written back before the store came through) and for a page that stays clean: it must be repeatable.
+    fn page_mkwrite(&self, _ino: Ino, _pgoff: u64, _cx: &Cx) -> R<()> { Ok(()) }
 }
 
 pub trait RemapOps {

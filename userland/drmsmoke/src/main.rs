@@ -431,7 +431,7 @@ struct DrmEventVblank {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct pollfd {
+pub struct pollfd {
     fd: c_int,
     events: i16,
     revents: i16,
@@ -829,7 +829,7 @@ unsafe fn fb0_census(width: usize, want_r: u8) -> (u64, u64, bool) {
     let mut row_ok = false;
 
     loop {
-        let n = read(fd, FB_BUF.as_mut_ptr() as *mut c_void, FB_CHUNK);
+        let n = read(fd, (&raw mut FB_BUF).cast::<u8>() as *mut c_void, FB_CHUNK);
         if n <= 0 { break; }
         let n = n as usize;
         if first {
@@ -2422,7 +2422,7 @@ unsafe fn crtc2_mode() -> i32 {
     let mut r2 = DrmModeCardRes::default();
     r2.crtc_id_ptr = ids.as_mut_ptr() as u64; r2.count_crtcs = 2;
     let ok1 = ok0 && ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut r2 as *mut _) == 0 && ids[0] == 1 && ids[1] == 2;
-    let mut pl = |id: u32| -> u32 {
+    let pl = |id: u32| -> u32 {
         let mut g = C2GetPlane { plane_id: id, ..Default::default() };
         if ioctl(fd, DRM_IOCTL_MODE_GETPLANE_C2, &mut g as *mut _) != 0 { 0xFF } else { g.possible_crtcs }
     };
@@ -3700,8 +3700,6 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     conn.connector_id = connector_id;
     ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut conn as *mut _);
     let mut modes = [DrmModeModeinfo::default(); 1];
-    conn.modes_ptr = modes.as_mut_ptr() as u64;
-    conn.count_modes = 1;
     let mut conn2 = DrmModeGetConnector::default();
     conn2.connector_id = connector_id;
     conn2.modes_ptr = modes.as_mut_ptr() as u64;
@@ -4002,16 +4000,14 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     // DIRTYFB — flush CPU render to host
     let mut dirty = DrmModeFbDirtyCmd::default();
     dirty.fb_id = fb.fb_id;
-    let dirty_ok = if master_conflict {
+    if master_conflict {
         report_skip(b"DIRTYFB");
         skips += 1;
-        false
     } else {
         let ok = ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &mut dirty as *mut _) == 0;
         let err = errno();
         if !report_errno(b"DIRTYFB", ok, err) { failures += 1; }
-        ok
-    };
+    }
 
     // PAGE_FLIP with a completion event, then poll + read the drm_event_vblank.
     // This exercises the K4 event channel (commit 3): the flip queues an event,

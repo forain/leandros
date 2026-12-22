@@ -81,9 +81,6 @@ const FG_XOR: u32 = 0x00FF_FFFF;
 /// Blank cell: no glyph, default colour. Zero, which is the whole point.
 const BLANK: u64 = 0;
 
-#[inline]
-fn is_wide_cell(c: u64) -> bool { let ch = c as u32; ch >= 0x1100 && unsafe { glyph_wide(ch) } }
-
 fn cell(ch: u32, fg_enc: u32) -> u64 { ((fg_enc as u64) << 32) | ch as u64 }
 
 // ── Framebuffer bridge ────────────────────────────────────────────────────────
@@ -108,8 +105,6 @@ extern "C" {
     fn fb_vt_console_gate(enabled: bool);
     /// True while a DRM open holds the scanout.
     fn fb_vt_scanout_owned() -> bool;
-    /// East-Asian Wide / emoji: two cells (drivers::glyphs::wide).
-    fn glyph_wide(u: u32) -> bool;
     /// Drop any DRM scanout claim, unconditionally.
     fn fb_vt_scanout_revoke();
     fn drm_vt_graphics_restore(vt: u32);
@@ -329,11 +324,6 @@ impl Screen {
         let fg = self.fg_enc;
         let i = row * VT_COLS + col;
         self.cells[i] = cell(ch, fg);
-    }
-
-    /// The right half of a wide glyph: blank, so a repaint draws nothing there.
-    fn put_cell_blank(&mut self, col: usize, row: usize) {
-        if col < VT_COLS && row < VT_ROWS { let b = self.blank_cell(); self.cells[row * VT_COLS + col] = b; }
     }
 
     /// Blank `[c0, c1)` of `row`.

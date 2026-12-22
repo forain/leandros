@@ -5,7 +5,6 @@
 #![no_std]
 
 mod kenv {
-    pub use kmod_kapi::{mm, pci, sched};
     pub mod coretemp {
         use kmod_abi::thermal::{KHwmonOps, KTzOps};
         pub fn zone_register(o: &KTzOps) -> i32 { kmod_kapi::thermal::zone_register(o) }

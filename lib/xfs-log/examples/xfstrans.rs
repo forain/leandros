@@ -234,7 +234,8 @@ fn workload(base: &str, seed: u64, unmount: bool, fail: Option<usize>) -> Run {
     macro_rules! ack {
         () => {{
             if xl.stats.checkpoints != cpseen {
-                cpseen = xl.stats.checkpoints;
+                #[allow(unused_assignments)] // the last use of the macro
+                { cpseen = xl.stats.checkpoints; }
                 acks.push((xl.dev.journal.len(), commits));
             }
         }};

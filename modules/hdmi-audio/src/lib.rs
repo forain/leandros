@@ -11,6 +11,7 @@ use kmod_abi::KPlatDev;
 use kmod_kapi::snd::KSndOps;
 
 #[allow(dead_code)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(unused_imports))] // the driver body is aarch64 only
 mod kenv {
     pub mod hdmi {
         use kmod_kapi::dma40 as sys;

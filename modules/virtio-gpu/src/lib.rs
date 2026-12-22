@@ -15,6 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 mod kenv;
 
 #[path = "../../../drivers/src/vgpu_abi.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod vgpu_abi;
 #[path = "../../../drivers/src/edid_len.rs"]
 #[allow(dead_code)]

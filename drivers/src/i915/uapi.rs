@@ -2056,4 +2056,3 @@ pub(super) fn kms_bo_wait(obj: u32, timeout_ns: u64) -> bool {
     f.wait(timeout_ns).is_ok()
 }
 
-pub(super) fn is_fake() -> bool { mode() == Mode::Fake }

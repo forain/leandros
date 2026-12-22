@@ -2,7 +2,6 @@
 //! reclaimable cache, in a fixed top-down order: dentry/inode (0), page cache (1), fs metadata (2), block layer (3).
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use spin::Mutex;
-use core::fmt::Write as _;
 
 pub const DROP_PAGECACHE: u32 = 1;
 pub const DROP_SLAB: u32 = 2;

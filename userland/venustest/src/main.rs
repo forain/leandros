@@ -55,7 +55,6 @@ mod rt;
 use core::ffi::c_void;
 
 type c_int = i32;
-type c_uint = u32;
 type c_ulong = u64;
 type size_t = usize;
 
@@ -83,7 +82,7 @@ const VIRTGPU_PARAM_CAPSET_QUERY_FIX: u64 = 2;
 const VIRTGPU_PARAM_RESOURCE_BLOB: u64 = 3;
 const VIRTGPU_PARAM_HOST_VISIBLE: u64 = 4;
 const VIRTGPU_PARAM_CONTEXT_INIT: u64 = 6;
-const VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs: u64 = 7;
+const VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS: u64 = 7;
 /// LeandrOS-private (NOT upstream): the 3D context id bound to the calling
 /// open, 0 if that open has none. See drivers/src/drm_device_interface.rs.
 const VIRTGPU_PARAM_LEANDROS_CTX_ID: u64 = 0x1000_0001;
@@ -1053,7 +1052,7 @@ unsafe fn phase7_simulate_syncobj(fd: c_int) -> i32 {
     }
     if !report(b"phase7_fence_fd_signals_within_2s", all_signalled) { failures += 1; }
 
-    let mut ud_start = u64::MAX;
+    let ud_start;
     // ── 2b. Out-of-order retirement: the newer fence signals while the older is held ──
     // Park two fences, release only the NEWER one: its out-fence must signal at
     // once while the older stays pending (the lock-free retired-ahead path),
@@ -1550,7 +1549,6 @@ unsafe fn phase7_simulate_syncobj(fd: c_int) -> i32 {
         let ctl = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
         let old_drain = if ctl >= 0 { ctx_drain_override(ctl, 0) } else { u64::MAX - 1 };
         let knob = old_drain != u64::MAX - 1;
-        let base_inflight = ctrlq_stat(ctl, 3);
         let orph0 = ctrlq_stat(ctl, 7);
         let aband0 = ctrlq_stat(ctl, 2);
         let wo0 = ctrlq_stat(ctl, 8);
@@ -1878,7 +1876,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     let p_blob = getparam(fd, VIRTGPU_PARAM_RESOURCE_BLOB, b"RESOURCE_BLOB");
     let p_hv = getparam(fd, VIRTGPU_PARAM_HOST_VISIBLE, b"HOST_VISIBLE");
     let p_ctx = getparam(fd, VIRTGPU_PARAM_CONTEXT_INIT, b"CONTEXT_INIT");
-    let p_caps = getparam(fd, VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs, b"SUPPORTED_CAPSET_IDs");
+    let p_caps = getparam(fd, VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS, b"SUPPORTED_CAPSET_IDs");
     // p_hv is asserted in section 4c, against the window geometry it claims.
 
     if !report(b"getparam_3d_features", p_3d == 1) { failures += 1; }

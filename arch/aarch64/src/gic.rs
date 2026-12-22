@@ -98,12 +98,14 @@ const GICD_SGIR:        usize = 0xF00; // software-generated interrupt register
 // GICv3-only distributor registers.
 const GICD_IGROUPR:     usize = 0x080; // interrupt group (1 bit / IRQ; 1 = Group 1)
 const GICD_IROUTER:     usize = 0x6100; // affinity routing (8 bytes / SPI), ARE=1 only
+#[cfg(not(any(feature = "rpi5", feature = "raspi4b")))]
 const GICD_PIDR2_V2:    usize = 0xFE8; // GICv2 location; ArchRev in bits [7:4] (v3 keeps it at 0xFFE8)
 const GICD_CTLR_ARE:    u32 = 1 << 4;  // affinity routing enable (ARE / ARE_NS)
 const GICD_CTLR_RWP:    u32 = 1 << 31; // register write pending
 
 // GICv3 redistributor: RD frame, then the SGI frame 64 KiB above it.
 const GICR_CTLR:        usize = 0x000;
+#[cfg(not(any(feature = "rpi5", feature = "raspi4b")))]
 const GICR_TYPER:       usize = 0x008; // 64-bit; [63:32] affinity, bit 4 Last
 const GICR_WAKER:       usize = 0x014; // bit 1 ProcessorSleep, bit 2 ChildrenAsleep
 const GICR_CTLR_RWP:    u32 = 1 << 3;
@@ -243,11 +245,6 @@ pub fn ppi_set_enabled(id: u32, on: bool) {
 /// Extra banked enables only a KVM build turns on (SGI 2 and the maintenance PPI).
 pub const KVM_ENABLE_MASK: u32 = if cfg!(feature = "kvm") { (1 << SGI_KVM_KICK) | (1 << PPI_KVM_MAINT) } else { 0 };
 
-/// PPI carrying the EL1 *virtual* timer (CNTV) — the tick this kernel runs on.
-const PPI_VIRT_TIMER_DEFAULT: u32 = 27;
-/// PPI carrying the EL1 *physical* timer (CNTP). Not enabled by us, but
-/// firmware/QEMU can leave it live, so it is dispatched to the same handler.
-const PPI_PHYS_TIMER_DEFAULT: u32 = 30;
 /// The console PL011's INTID. QEMU virt: SPI 1 / INTID 33.
 #[cfg(not(any(feature = "rpi5", feature = "raspi4b")))]
 pub const SPI_PL011: u32 = 33;
@@ -378,6 +375,7 @@ fn read_mpidr() -> u64 {
 
 /// `MPIDR_EL1` → the 32-bit affinity value `GICR_TYPER[63:32]` reports
 /// (Aff3:Aff2:Aff1:Aff0, one byte each).
+#[cfg(not(any(feature = "rpi5", feature = "raspi4b")))]
 fn mpidr_to_typer_affinity(mpidr: u64) -> u32 {
     ((mpidr & 0x00FF_FFFF) | ((mpidr >> 32 & 0xFF) << 24)) as u32
 }
@@ -1296,7 +1294,9 @@ pub fn irq_id(iar: u32) -> u32 {
 // ── kexec ─────────────────────────────────────────────────────────────────
 
 const GICD_ICACTIVER0: usize = 0x380;
+#[cfg(not(any(feature = "rpi5", feature = "raspi4b")))]
 const GICR_ICPENDR0:   usize = 0x280;
+#[cfg(not(any(feature = "rpi5", feature = "raspi4b")))]
 const GICR_ICACTIVER0: usize = 0x380;
 
 /// Leave the GIC as a fresh boot would find it (kexec, last CPU standing):

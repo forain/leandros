@@ -295,7 +295,7 @@ impl Gpt {
         used.sort();
         let mut out = Vec::new();
         let mut cur = self.first_usable;
-        let mut push = |from: u64, to_excl: u64, out: &mut Vec<(u64, u64)>| {
+        let push = |from: u64, to_excl: u64, out: &mut Vec<(u64, u64)>| {
             let f = (from + al - 1) / al * al;
             let e = to_excl / al * al; // exclusive, aligned down
             if e > f && (e - f) * self.ss >= ALIGN_BYTES { out.push((f, e - 1)); }

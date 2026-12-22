@@ -23,7 +23,6 @@
 //!   through it needs the i915 side (ELD/audio enable, N/M) and is not done.
 
 use super::*;
-use core::fmt::Write as _;
 
 const CAP_TAG: u8 = 2;
 const PINCAP_IN: u32 = 1 << 5;

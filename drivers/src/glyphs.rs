@@ -340,11 +340,6 @@ pub fn narrow_glyph(u: u32) -> Option<[u8; 16]> {
     None
 }
 
-/// C ABI for the VT text plane (`servers/tty/src/vt.rs`), which mirrors the
-/// console's cell layout and must agree on which characters take two cells.
-#[no_mangle]
-pub extern "C" fn glyph_wide(u: u32) -> bool { wide(u) }
-
 /// Bitmap for a combining mark drawn over the previous cell: `(rows, below)`.
 /// Marks above the letter are two rows tall; `below` marks (cedilla) go under
 /// the baseline instead.

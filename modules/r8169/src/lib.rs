@@ -14,6 +14,7 @@ mod kenv {
     pub mod firmware {
         use alloc::vec::Vec;
         #[derive(Debug)]
+        #[allow(dead_code)] // the kernel's variants; the driver only prints it
         pub enum FwError { NoRoot, TooBig, Fs(i32) }
         pub fn root_ready() -> bool { kmod_kapi::sys_common::fw_root_ready() }
         pub struct Firmware { h: usize, p: *const u8, len: usize }
@@ -25,6 +26,7 @@ mod kenv {
                 None => Err(FwError::Fs(-2)),
             }
         }
+        #[allow(dead_code)] // the kernel's interface
         impl Firmware {
             pub fn len(&self) -> usize { self.len }
             pub fn map(&mut self) -> Option<usize> { Some(self.p as usize) }

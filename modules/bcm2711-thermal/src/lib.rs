@@ -9,6 +9,7 @@ mod kenv {
 }
 
 #[path = "../../../drivers/src/rpi_misc_logic.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod rpi_misc_logic;
 #[path = "../../../drivers/src/thermal/bcm2711.rs"]
 mod bcm2711;

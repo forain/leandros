@@ -18,14 +18,19 @@ mod irq {
 }
 
 #[path = "../../../drivers/src/blockdev.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod blockdev;
 #[path = "../../../drivers/src/partscan.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod partscan;
 #[path = "../../../drivers/src/flush_logic.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod flush_logic;
 #[path = "../../../drivers/src/blkmod.rs"]
+#[allow(dead_code, unused_imports)] // shared source: the kernel build checks it
 mod blkdev;
 #[path = "../../../drivers/src/nvme.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod nvme;
 
 kmod_rt::module! {

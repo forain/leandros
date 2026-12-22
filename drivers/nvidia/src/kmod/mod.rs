@@ -7,7 +7,7 @@ mod prims;
 
 pub mod drivers {
     use alloc::vec::Vec;
-    pub use kmod_gpu::{cmdline_known, cmdline_opt, cmdline_word, DriverError};
+    pub use kmod_gpu::DriverError;
     pub mod irq {
         pub use kmod_kapi::irq::*;
     }
@@ -46,7 +46,6 @@ pub mod drivers {
         }
         impl Firmware {
             pub fn len(&self) -> usize { self.n }
-            pub fn is_empty(&self) -> bool { self.n == 0 }
             pub fn crc32(&self) -> u32 { self.crc }
             pub fn compute_crc32(&self) -> u32 { crc32_of(unsafe { core::slice::from_raw_parts(self.p, self.n) }) }
             /// Kernel virtual address of the contiguous image.
@@ -132,18 +131,14 @@ pub mod mm {
         pub fn stats() -> (usize, usize, usize) { let s = kmod_kapi::nv::kva_stats(); (s[0] as usize, s[1] as usize, s[2] as usize) }
     }
     pub mod buddy {
-        pub use kmod_kapi::mm::buddy::{alloc, alloc_below, free, free_pages, total_pages};
+        pub use kmod_kapi::mm::buddy::{alloc, alloc_below, free, free_pages};
         pub const MAX_ORDER: usize = 11;
         pub fn phys_end() -> usize { kmod_kapi::nv::phys_end() as usize }
-    }
-    pub mod atomic_pool {
-        pub fn alloc(size: usize, align: usize) -> *mut u8 { kmod_kapi::nv::atomic_alloc(size, align) }
-        pub fn free(p: *mut u8) -> bool { kmod_kapi::nv::atomic_free(p) }
     }
 }
 
 pub mod sched {
-    pub use super::prims::{deadline_after, hrtimer, kthread, monotonic_ns, workqueue};
+    pub use super::prims::{hrtimer, kthread, monotonic_ns, workqueue};
     pub use kmod_kapi::sched::random;
     pub use kmod_kapi::nv::{active_cpu_count, current_euid, current_tgid, realtime_ns};
     pub use kmod_kapi::nv::nvrm_state;

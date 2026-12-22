@@ -519,7 +519,6 @@ mod irq_model {
 
     struct Chip {
         proto: Proto,
-        en: u16,
         status: u16,
         mask: u16,
         line: bool,
@@ -541,7 +540,7 @@ mod irq_model {
     impl Chip {
         fn new(proto: Proto, seed: u64) -> Chip {
             let en = if proto == Proto::New { EN } else { OLD_EN };
-            let mut c = Chip { proto, en, status: 0, mask: 0, line: false, msis: 0, serviced: 0, kicked: false,
+            let mut c = Chip { proto, status: 0, mask: 0, line: false, msis: 0, serviced: 0, kicked: false,
                                in_isr: false, rng: seed | 1, p_event: 40, p_isr: 60, events_on: true,
                                script: None, accesses: 0 };
             c.mask = en;

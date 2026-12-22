@@ -54,7 +54,6 @@ const SIGSTOP: c_int = 19;
 const SIG_BLOCK: c_int = 0;
 const SIG_UNBLOCK: c_int = 1;
 
-const SA_RESTORER: c_int = 0x0400_0000;
 const SA_SIGINFO:  c_int = 0x0000_0004;
 const SA_RESTART:  c_int = 0x1000_0000;
 
@@ -476,7 +475,7 @@ extern "C" fn vreg_clobber_handler(_sig: c_int) {
 // upper 128 bits must survive signal delivery and preemptive switches.
 #[cfg(target_arch = "x86_64")]
 fn cpu_has_avx() -> bool {
-    unsafe { core::arch::x86_64::__cpuid(1).ecx & (1 << 28) != 0 }
+    core::arch::x86_64::__cpuid(1).ecx & (1 << 28) != 0
 }
 
 #[cfg(target_arch = "x86_64")]

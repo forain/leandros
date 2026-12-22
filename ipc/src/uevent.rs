@@ -24,7 +24,7 @@ pub fn set_sink(f: Sink) { *SINK.lock() = Some(f); }
 /// the caller's properties and SEQNUM, each NUL-terminated.
 pub fn encode(action: &str, devpath: &str, props: &[(&str, String)], seq: u64) -> Vec<u8> {
     let mut m = Vec::with_capacity(160);
-    let mut kv = |m: &mut Vec<u8>, k: &str, v: &str| {
+    let kv = |m: &mut Vec<u8>, k: &str, v: &str| {
         m.extend_from_slice(k.as_bytes());
         m.push(b'=');
         m.extend_from_slice(v.as_bytes());

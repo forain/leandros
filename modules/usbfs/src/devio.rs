@@ -7,7 +7,7 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering};
 use kmod_abi::{KUsbDevInfo, KUsbIf, KUsbSetup, KmodDevId, BUS_USB};
 use kmod_fs::abi::{KChrOps, CHR_KEYED_POLL};
 use spin::Mutex;
@@ -15,7 +15,6 @@ use spin::Mutex;
 use super::kenv::{sched::kthread, sys_common as sc, sys_fsk, usb};
 
 const USB_MAJOR: u32 = 189;
-const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
 const ENODEV: i64 = -19;
 const EINVAL: i64 = -22;
@@ -254,6 +253,7 @@ pub fn init() -> i32 {
     0
 }
 
+#[allow(dead_code)] // unload: only the =m build has one
 pub fn exit() {
     // Unload runs with no open description (the character devices keep the module busy). The class
     // teardown has already detached every claimed function; drop what is left of their nodes.

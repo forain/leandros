@@ -17,6 +17,7 @@ use kmod_kapi::{hci, usb as kusb};
 #[path = "../../../drivers/src/bt/btintel.rs"]
 mod btintel;
 #[path = "../../../drivers/src/bt/usb_reasm.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
 mod usb_reasm;
 
 use usb_reasm::{Reasm, H4_ACL, H4_EVENT};
@@ -106,7 +107,7 @@ fn run(pipe: u64, vid: u16, fw: bool) {
         match btintel::setup(&mut link, &mut |n| load_fw(n)) {
             Ok(r) => blog!("intel set-up done in {} ms ({}{} DDC records)", now_ms() - t,
                            if r.already_operational { "firmware already running, " } else { "" }, r.ddc_records),
-            Err(e) => { blog!("fail stage=intel {}", e.describe()); return park(); }
+            Err(e) => { blog!("fail stage=intel {}", e.describe()); park(); }
         }
     }
     let leftover = link.q.len();
@@ -114,7 +115,7 @@ fn run(pipe: u64, vid: u16, fw: bool) {
     rx.ev.reset(); rx.acl.reset();
     let h = match hci::register() {
         Ok(h) => h,
-        Err(e) => { blog!("/dev/hci0 not available ({})", e); return park(); }
+        Err(e) => { blog!("/dev/hci0 not available ({})", e); park(); }
     };
     blog!("/dev/hci0 ready ({} stale set-up events dropped)", leftover);
     pump(&mut rx, h)

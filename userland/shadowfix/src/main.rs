@@ -46,8 +46,6 @@ use std::path::Path;
 #[path = "../../../lib/shadowhash/shadowhash.rs"]
 mod shadowhash;
 
-const FULL_COLONS: usize = 8;
-
 fn xatol(s: &[u8], i: &mut usize) {
     if matches!(s.get(*i), Some(b':') | Some(b'\n')) {
         return;

@@ -242,8 +242,8 @@ unsafe fn slurp(p: *const u8, buf: &mut [u8]) -> Option<usize> {
     Some(n)
 }
 
-/// Does `b` (a whole marked file or block) hold gen `g` of `key` at `off`?
-fn check_marked(b: &[u8], key: u64, g: u64, off: u64) -> bool {
+/// Does `b` (a whole marked file or block) hold the data of `key` (which includes the generation) at `off`?
+fn check_marked(b: &[u8], key: u64, off: u64) -> bool {
     for (i, c) in b.chunks(8).enumerate().skip(1) {
         let w = word(key, off / 8 + i as u64).to_le_bytes();
         if c != &w[..c.len()] { return false; }
@@ -294,7 +294,7 @@ pub unsafe fn crashscan(dir: &[u8]) -> i32 {
                     let blk = &big[b * 4096..(b + 1) * 4096];
                     if blk.iter().all(|&c| c == 0) { line(b"SO", &[k as u64, b as u64, ZGEN]); continue; }
                     match gen_of(blk) {
-                        Some(g) if check_marked(blk, okey(k, g), g, b as u64 * 4096) => line(b"SO", &[k as u64, b as u64, g]),
+                        Some(g) if check_marked(blk, okey(k, g), b as u64 * 4096) => line(b"SO", &[k as u64, b as u64, g]),
                         _ => line(b"SO_BAD", &[k as u64, b as u64]),
                     }
                 }
@@ -328,8 +328,8 @@ pub unsafe fn crashscan(dir: &[u8]) -> i32 {
             let n = slurp(path(&mut pb, dir, &nm[..1], Some(id)), big).unwrap_or(0);
             let g = gen_of(&big[..n]);
             let ok = match (nm[0], g) {
-                (b'n', Some(g)) => g == id && check_marked(&big[..n], nkey(id), g, 0),
-                (b'r', Some(g)) => check_marked(&big[..n], rkey(id as usize, g), g, 0),
+                (b'n', Some(g)) => g == id && check_marked(&big[..n], nkey(id), 0),
+                (b'r', Some(g)) => check_marked(&big[..n], rkey(id as usize, g), 0),
                 _ => false,
             };
             let tag: &[u8] = if nm[0] == b'n' { if ok { b"SN" } else { b"SN_BAD" } } else if ok { b"SR" } else { b"SR_BAD" };

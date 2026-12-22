@@ -1292,7 +1292,7 @@ static int kuid0_not_nsroot(void)
 }
 
 
-/* ---- idsig: signals, rlimits, priorities and /proc/<pid>/ns/* across user namespaces -- */
+/* ---- idsig: signals, rlimits, priorities and /proc/<pid>/ns/ files across user namespaces -- */
 
 /* Fork a helper that waits for `go`, becomes `uid` (>= 0) and then sleeps; writes 'r' when ready. */
 static pid_t spawn_sleeper(int uid, int *go)
@@ -1437,7 +1437,7 @@ static int nsroot_opens_ns_of_mapped_user(void)
     return fin(c, go);
 }
 
-/* An unprivileged user cannot open root's /proc/1/ns/*; its own is fine. */
+/* An unprivileged user cannot open root's /proc/1/ns/ files; its own is fine. */
 static int ns_open_needs_ptrace_access(void)
 {
     if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) return 98;
@@ -2100,7 +2100,6 @@ static int peercred_view(void)
 }
 
 /* ---- idacl: POSIX ACL named entries are stored as kuids ------------------ */
-static const char *acl_dir;
 static char acl_path[64];
 static void acl_put(unsigned char *b, int i, unsigned tag, unsigned perm, unsigned id)
 {

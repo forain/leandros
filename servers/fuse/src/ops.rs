@@ -59,7 +59,7 @@ fn lookup(ci: usize, parent: u64, name: &[u8], c: &Cr, looked: &mut Vec<u64>) ->
     Ok((id, Attr::from(&r[40..])))
 }
 
-enum Hit { Found { dir: u64, name: Vec<u8>, id: u64, attr: Attr }, Parent { dir: u64, name: Vec<u8> } }
+enum Hit { Found { id: u64, attr: Attr }, Parent { dir: u64, name: Vec<u8> } }
 
 /// Walk `path` (mount-relative). `want_parent`: stop before the last component.
 fn walk(ci: usize, path: &[u8], follow: bool, want_parent: bool, c: &Cr, looked: &mut Vec<u64>) -> Result<Hit, i32> {
@@ -81,13 +81,13 @@ fn walk(ci: usize, path: &[u8], follow: bool, want_parent: bool, c: &Cr, looked:
             for s in t.split(|&b| b == b'/').rev() { comps.push_front(s.to_vec()); }
             continue;
         }
-        if last { return Ok(Hit::Found { dir, name: cp, id, attr }); }
+        if last { return Ok(Hit::Found { id, attr }); }
         if !attr.is_dir() { return Err(-20); }
         stack.push(id);
     }
     if want_parent { return Err(-22); }
     let a = getattr(ci, 1, None, c)?;
-    Ok(Hit::Found { dir: 1, name: Vec::new(), id: 1, attr: a })
+    Ok(Hit::Found { id: 1, attr: a })
 }
 
 fn parent_of(ci: usize, path: &[u8], c: &Cr, looked: &mut Vec<u64>) -> Result<(u64, Vec<u8>), i32> {
@@ -311,7 +311,7 @@ fn run(ci: usize, prefix: &str, msg: &Message, c: &Cr, looked: &mut Vec<u64>) ->
         }
         VFS_READLINK => {
             let id = match rc(walk(ci, rel(prefix, cstr(a(0))), false, false, c, looked))? {
-                Hit::Found { id, attr, .. } => { if !attr.is_lnk() { return Err(e(-22)); } id }
+                Hit::Found { id, attr } => { if !attr.is_lnk() { return Err(e(-22)); } id }
                 _ => return Err(e(-2)),
             };
             let t = rc(call(ci, READLINK, id, c, &[]))?;
@@ -496,9 +496,8 @@ fn open(ci: usize, prefix: &str, path: &[u8], flags: u64, mode: u64, c: &Cr, loo
     let writable = acc != 0;
     let nofollow = flags & O_NOFOLLOW != 0;
     let mut open_flags = (acc | (flags & O_APPEND)) as u32;
-    let mut keep: Option<u64> = None; // node whose lookup the open file keeps
     let (id, fh, dir) = match walk(ci, rp, !nofollow, false, c, looked) {
-        Ok(Hit::Found { id, attr, .. }) => {
+        Ok(Hit::Found { id, attr }) => {
             if flags & O_CREAT != 0 && flags & O_EXCL != 0 { return Err(e(-17)); }
             if attr.is_lnk() { return Err(e(-40)); }
             let dir = attr.is_dir();
@@ -511,7 +510,6 @@ fn open(ci: usize, prefix: &str, path: &[u8], flags: u64, mode: u64, c: &Cr, loo
             if dir { open_flags = 0; }
             oi[0..4].copy_from_slice(&open_flags.to_le_bytes());
             let r = rc(call(ci, if dir { OPENDIR } else { OPEN }, id, c, &[&oi]))?;
-            keep = Some(id);
             (id, u64_at(&r, 0), dir)
         }
         Err(-2) if flags & O_CREAT != 0 => {
@@ -522,16 +520,16 @@ fn open(ci: usize, prefix: &str, path: &[u8], flags: u64, mode: u64, c: &Cr, loo
             let r = rc(call(ci, CREATE, pd, c, &[&ci_, &nul(&name)]))?;
             if r.len() < ENTRY_SZ + 16 { return Err(e(-5)); }
             let id = u64_at(&r, 0);
-            keep = Some(id);
             (id, u64_at(&r, ENTRY_SZ), false)
         }
         Err(x) => return Err(e(x)),
         Ok(_) => return Err(e(-2)),
     };
-    if let Some(k) = keep { if let Some(i) = looked.iter().position(|&x| x == k) { looked.remove(i); } }
+    // The open file keeps this node's lookup.
+    if let Some(i) = looked.iter().position(|&x| x == id) { looked.remove(i); }
     let mut p = Vec::from(path);
     if p.is_empty() { p.push(b'/'); }
-    Ok(reply(alloc_file(ci, OFile { nodeid: id, fh, dir, writable, append: flags & O_APPEND != 0, pos: 0, path: p })))
+    Ok(reply(alloc_file(ci, OFile { nodeid: id, fh, dir, pos: 0, path: p })))
 }
 
 fn close(ci: usize, fid: usize, c: &Cr) -> Message {

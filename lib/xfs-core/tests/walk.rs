@@ -340,14 +340,13 @@ fn db_extents(img: &Path, inodes: &[u64]) -> HashMap<u64, (Vec<Ext>, Vec<Ext>)> 
             cmds.push("bmap".to_string());
         }
         let text = common::xfs_db(img, &cmds);
-        let (mut cur, mut attr) = (0u64, false);
+        let mut cur = 0u64;
         for l in text.lines() {
             if let Some(r) = l.strip_prefix("@D ") {
                 cur = r.trim().parse().unwrap();
-                attr = false;
                 out.insert(cur, (vec![], vec![]));
             } else if l.contains("startblock") {
-                attr = l.starts_with("attr ");
+                let attr = l.starts_with("attr ");
                 let t: Vec<&str> = l.split_whitespace().collect();
                 let p = |k: &str| -> u64 {
                     let i = t.iter().position(|x| *x == k).unwrap();

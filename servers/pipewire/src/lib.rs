@@ -25,7 +25,6 @@ use ipc::{Message, port};
 use drivers::snd::VirtioSnd;
 use drivers::hda::Hda;
 mod hdmi_ops;
-use drivers::Driver;
 use drivers::pci;
 use kmod_abi::{KSndOps, KSND_CAPTURE};
 

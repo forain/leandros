@@ -86,7 +86,6 @@ static MAP: KSpinLock<([(u32, u32, u32); MAX_MAP], usize)> = KSpinLock::new(([(0
 struct Dev {
     devid: u32,
     used: bool,
-    itt_phys: usize,
     /// Allocated EventIDs.
     events: u32,
 }
@@ -389,7 +388,7 @@ unsafe fn init_inner(its_pa: u64) -> bool {
     let mut st = State {
         base: b, cmd: cq_va, cmd_phys: cq_pa, wr: 0, conf: conf_va, alt: 0, rdbase, pta, coll: [0; crate::smp::MAX_CPUS], lpi_icid: [0; LPI_COUNT], itt_esz,
         devid_max: (1u32 << devbits) - 1,
-        devs: [Dev { devid: 0, used: false, itt_phys: 0, events: 0 }; MAX_DEVS],
+        devs: [Dev { devid: 0, used: false, events: 0 }; MAX_DEVS],
         lpis: [0; LPI_COUNT / 64],
         owner: [(0, 0); LPI_COUNT],
     };
@@ -552,7 +551,7 @@ fn selftest() -> bool {
     let Some(st) = g.as_mut() else { return false };
     // A real DeviceID (the ENA's 0x28, as Linux uses), not the top of the range.
     let devid = 0x28u32.min(st.devid_max);
-    let (mut hp, mut ir) = (false, false);
+    let (hp, ir);
     let daif: u64;
     unsafe {
         core::arch::asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack));
@@ -764,7 +763,7 @@ pub fn alloc_msi_cpu(rid: u32, cpu: usize) -> Option<Msi> {
             mm::buddy::free(itt_pa, order_for(bytes));
             return None;
         }
-        st.devs[free] = Dev { devid, used: true, itt_phys: itt_pa, events: 0 };
+        st.devs[free] = Dev { devid, used: true, events: 0 };
         slot = free;
     }
     let ev = (0..EVENTS_PER_DEV).find(|&e| st.devs[slot].events & (1 << e) == 0)?;
@@ -819,16 +818,8 @@ pub fn free_msi(lpi: u32) {
 #[no_mangle]
 pub extern "C" fn arch_its_available() -> bool { available() }
 
-/// Allocate an MSI for requester ID `rid`; on success fills `addr`, `data`,
+/// Allocate an MSI for requester ID `rid`, delivered to CPU index `cpu`; on success fills `addr`, `data`,
 /// `lpi` and returns true.
-#[no_mangle]
-pub unsafe extern "C" fn arch_its_alloc_msi(rid: u32, addr: *mut u64, data: *mut u32, lpi: *mut u32) -> bool {
-    match alloc_msi(rid) {
-        Some(m) => { *addr = m.addr; *data = m.data; *lpi = m.lpi; true }
-        None => false,
-    }
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn arch_its_alloc_msi_cpu(rid: u32, cpu: u32, addr: *mut u64, data: *mut u32, lpi: *mut u32) -> bool {
     match alloc_msi_cpu(rid, cpu as usize) {

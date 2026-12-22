@@ -119,7 +119,7 @@ extern "C" fn fn_tramp(p: usize) {
 
 pub mod workqueue {
     use super::*;
-    pub use super::{Work, WorkFn};
+    pub use super::Work;
 
     enum Kind { Own(nv::WorkQueue), System }
     pub struct WorkQueue(Kind);
@@ -174,16 +174,14 @@ pub mod hrtimer {
             self.t.arm(delay_ns);
             true
         }
-        pub fn start_at(&self, at: u64, period_ns: u64) -> bool { self.start(at.saturating_sub(monotonic_ns()), period_ns) }
         pub fn cancel(&self) -> bool { self.period.store(0, Ordering::Release); self.t.cancel(); self.armed.swap(false, Ordering::AcqRel) }
-        pub fn is_armed(&self) -> bool { self.armed.load(Ordering::Acquire) }
     }
 }
 
 // ---- kernel threads with a join ----
 pub mod kthread {
     use super::*;
-    pub use kmod_kapi::sched::kthread::{msleep, should_stop};
+    pub use kmod_kapi::sched::kthread::msleep;
     pub struct KThread { done: Arc<AtomicBool> }
     impl KThread {
         pub fn join(&self) { while !self.done.load(Ordering::Acquire) { nv::sleep_ns(100_000) } }

@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 mod kenv;
 
 #[path = "../../../drivers/src/rpi_hevc/mod.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)] // shared source: the kernel build checks it
 mod rpi_hevc;
 #[path = "../../../drivers/src/hevc_ops_abi.rs"]
 mod hevc_ops_abi;

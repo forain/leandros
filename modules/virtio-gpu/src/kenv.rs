@@ -1,6 +1,4 @@
 //! The module's `kenv`: the names `drivers/src/virtio_gpu.rs` reaches for, over the kmod-kapi shim.
-//! Everything not listed here comes from the shared storage-module environment.
-pub use kmod_kapi::blk::env::*;
 
 /// True in the loadable-module build.
 pub const IN_KMOD: bool = true;
@@ -59,7 +57,6 @@ pub mod sched {
     pub unsafe fn cpu_id() -> usize { kmod_kapi::blk::env::ipi::cpu_id() }
     pub mod irqctx {
         pub fn in_interrupt() -> bool { kmod_kapi::vgpu::in_interrupt() }
-        pub fn can_sleep() -> bool { kmod_kapi::sys_common::can_sleep() }
     }
 
     /// `L_VIRTIO_GPU`'s contention accounting over the kapi. Same shape as the kernel's `TrackedMutex`: a spin
@@ -121,6 +118,7 @@ pub mod irq {
     pub use kmod_kapi::irq::{IrqHandler, IrqReturn};
 
     #[derive(Clone, Copy, Debug)]
+    #[allow(dead_code)] // `Line` is the aarch64 INTx path; the kernel derives its INTID itself
     pub enum IrqSource { Vector(u8), Line(u32) }
     #[derive(Debug)]
     pub struct IrqHandle;
@@ -144,7 +142,6 @@ pub mod irq {
     pub fn free_vector(v: u8) { kmod_kapi::vgpu::free_vector(v) }
     pub fn msi_message(v: u8) -> Option<(u64, u32)> { kmod_kapi::vgpu::msi_message(v) }
     pub fn line_masked(id: u32) -> bool { kmod_kapi::vgpu::line_masked(id) }
-    pub fn dispatch_line(id: u32) -> bool { kmod_kapi::vgpu::dispatch_line(id) }
 }
 
 pub mod fb {

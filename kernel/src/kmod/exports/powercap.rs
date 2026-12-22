@@ -1,6 +1,7 @@
 //! kapi exports: the powercap (RAPL) provider (lane thermdrv2). The kernel only forwards to `drivers::powercap_shim`; the
 //! registration is recorded against the owner (`RegKind::POWERCAP`) and withdrawn on unload or failed init.
 use super::*;
+#[cfg(target_arch = "x86_64")]
 use kmod_abi::powercap::KPowercapOps;
 
 /// Register the provider table (copied). 0, -17 taken, -22 short table, -38 off x86_64.

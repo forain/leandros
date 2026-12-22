@@ -339,7 +339,7 @@ static MMAP_FILES: spin::Mutex<MmapFiles> = spin::Mutex::new(MmapFiles {
 });
 
 /// Cap for (SbId, ino) on the mount at `port`, taking one reference (the caller's creation ref).
-fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64) -> Option<usize> {
+pub(crate) fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64) -> Option<usize> {
     let sb = sb.0;
     let mut tbl = MMAP_FILES.lock();
     if let Some(&i) = tbl.by_key.get(&(sb, ino)) {
@@ -442,6 +442,25 @@ fn exec_file_mkwrite(cap: usize, pgoff: u64) -> bool {
     fscore::fast::page_mkwrite(e.port, e.ino, pgoff)
 }
 
+/// mm hook (under the address-space lock, must not sleep): the `page_mkwrite` gate of an inode-backed cap, one table lookup:
+/// 0 writable, 1 SIGBUS, 2 the file system wants its sleeping `page_mkwrite` first (see `mm::vmm::set_file_mkwrite_sleep_hooks`).
+fn exec_file_mkwrite_gate(cap: usize, pgoff: u64) -> u8 {
+    if cap < MMAP_CAP_BASE { return 0; }
+    let i = cap - MMAP_CAP_BASE;
+    if i >= MAX_MMAP_FILES { return 0; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return 0 };
+    fscore::fast::page_mkwrite_gate(e.port, e.ino, pgoff)
+}
+
+/// mm hook, no lock held: the sleeping `page_mkwrite`; false (it failed, ENOSPC and the like) is the store's SIGBUS.
+fn exec_file_mkwrite_sleep(cap: usize, pgoff: u64) -> bool {
+    if cap < MMAP_CAP_BASE { return true; }
+    let i = cap - MMAP_CAP_BASE;
+    if i >= MAX_MMAP_FILES { return true; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return true };
+    fscore::fast::page_mkwrite_sleep(e.port, e.ino, pgoff) >= 0
+}
+
 /// mm hook: may a fault-around neighbour be mapped writable now (its page is already charged)?
 fn exec_file_wnear(cap: usize, pgoff: u64) -> bool {
     if cap < MMAP_CAP_BASE { return false; }
@@ -465,7 +484,7 @@ pub(crate) fn mmap_files_on_port(port: u32) -> bool {
     MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port)
 }
 
-fn mmap_file_ref(cap: usize, inc: bool) {
+pub(crate) fn mmap_file_ref(cap: usize, inc: bool) {
     let i = cap - MMAP_CAP_BASE;
     if i >= MAX_MMAP_FILES { return; }
     let mut tbl = MMAP_FILES.lock();
@@ -557,6 +576,7 @@ pub fn init_exec_file_backing() {
                                   drivers::drm_device_interface::hostvis_vma_release);
     mm::vmm::set_file_key_hook(exec_file_key);
     mm::vmm::set_file_mkwrite_hook(exec_file_mkwrite);
+    mm::vmm::set_file_mkwrite_sleep_hooks(exec_file_mkwrite_gate, exec_file_mkwrite_sleep);
     mm::vmm::set_file_wfault_around_hook(exec_file_wfault_around);
     mm::vmm::set_file_wnear_hook(exec_file_wnear);
     mm::vmm::set_vmo_page_hook(vfs::vmo_fault_frames);
@@ -5236,7 +5256,17 @@ fn rw_vectored(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usiz
 fn sys_fsync(fd: usize, kind: u64) -> isize {
     let pid = current_pid();
     let msg = make_vfs_msg(vfs::VFS_FSYNC, &[fd as u64, kind]);
-    vfs_reply_val(&vfs::handle(&msg, pid))
+    let mut r = vfs_reply_val(&vfs::handle(&msg, pid));
+    // An overlay holds no data of its own: syncfs goes to the mounts of its layers (Linux `ovl_sync_fs`).
+    if kind == vfs::FSYNC_KIND_SYNCFS && r == 0 {
+        if let Some(vfs::VnodeKind::MountedFile { port, .. }) = vfs::vfs_get_node_kind(pid, fd) {
+            let mut ports = OVL_MOUNTS.lock().iter().find(|m| m.1 == port).map_or(Vec::new(), |m| m.2.clone());
+            ports.sort_unstable();
+            ports.dedup();
+            for p in ports { let e = vfs::sync_port(p) as isize; if e < 0 && r == 0 { r = e; } }
+        }
+    }
+    r
 }
 
 /// sync_file_range(2). With a WAIT flag the caller is told that the range was written, so the whole file is (as
@@ -11183,11 +11213,12 @@ fn do_mount(
             }
             None => return -22, // EINVAL: not a mount point
         };
-        // A remount's flags replace the old ones, nosuid included.
-        vfs::set_mount_nosuid(entry.prefix, flags & MS_NOSUID != 0);
-        let ty = match crate::fstype::get(entry.fstype) { Some(t) => t, None => return 0 };
-        let Some(remount) = ty.def().remount else { return 0 }; // proc and the like: nothing to commit
-        return remount(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
+        // proc and the like have no handler: nothing to commit.
+        let r = crate::fstype::get(entry.fstype).and_then(|ty| ty.def().remount)
+            .and_then(|f| f(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data)).unwrap_or(0);
+        // A remount's flags replace the old ones, nosuid included; a refused one changes nothing.
+        if r == 0 { vfs::set_mount_nosuid(entry.prefix, flags & MS_NOSUID != 0); }
+        return r;
     }
     const MS_BIND: usize = 4096;
     // The mount point is a real path — resolve it against the cwd (and the

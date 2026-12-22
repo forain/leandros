@@ -124,11 +124,6 @@ static int link_get(int s, const char *name, int *peer, int *kindveth) {
     }
     return ifi->ifi_index;
 }
-/* Poll (up to 1 s) until `name` is gone: namespace teardown is lazy. */
-static int wait_gone(int s, const char *name) {
-    for (int w = 0; w < 1000; w++) { if (!link_get(s, name, NULL, NULL)) { printf("gone after %d ms\n", w * 20); return 1; } usleep(20000); }
-    return 0;
-}
 /* Count links named veth* in a full dump. */
 static int count_veth(int s) {
     struct { struct nlmsghdr h; struct rtgenmsg g; } r;
@@ -911,7 +906,6 @@ static void accept_ns(void) {
 
 /* ---- bridge_l2: two netns behind br0 ------------------------------------- */
 static const char *g_ip;
-static int g_peer_is_client;
 static int br_conf_eth0(void) {
     int s = nl_sock();
     int idx = link_get(s, "eth0", NULL, NULL);
@@ -1025,7 +1019,7 @@ static void bridge_l2(void) {
     int cA[2] = { ctl[0], ctl[1] }, dA[2] = { done_[0], done_[1] };
     g_ip = "10.98.0.3";
     pid_t cb = spawn_ns(br_client_body);
-    int cB[2] = { ctl[0], ctl[1] }, dB[2] = { done_[0], done_[1] };
+    int cB[2] = { ctl[0], ctl[1] };
     CHECK("bridge_l2: netns A and B spawned", ca > 0 && cb > 0);
     if (ca <= 0 || cb <= 0) return;
     int fa = netns_fd_of(ca), fb = netns_fd_of(cb);

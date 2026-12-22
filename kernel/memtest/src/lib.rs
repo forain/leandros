@@ -2,6 +2,7 @@
 //! source/destination misalignment 0..8, overlap in both directions at every
 //! distance, and DF left clear afterwards. Compared against a byte reference.
 //! The same cases run against kernel/src/mem_a64.rs on an aarch64 host.
+#![cfg(test)]
 
 #[cfg(target_arch = "x86_64")]
 #[path = "../../src/mem_x86.rs"]

@@ -32,7 +32,7 @@ static int pmtu_inject4(const struct in_addr *dst, uint8_t proto, uint16_t mtu) 
     memset(m, 0, sizeof m);
     m[0] = 3; m[1] = 4; m[6] = mtu >> 8; m[7] = mtu & 255;
     uint8_t *ip = m + 8;
-    ip[0] = 0x45; ip[3] = 28 + 1500 - 28; ip[2] = (1500) >> 8; ip[6] = 0x40; ip[8] = 64; ip[9] = proto;
+    ip[0] = 0x45; ip[3] = 1500 & 255; ip[2] = (1500) >> 8; ip[6] = 0x40; ip[8] = 64; ip[9] = proto;
     uint32_t src; inet_pton(AF_INET, pmtu_qsrc, &src);
     memcpy(ip + 12, &src, 4); memcpy(ip + 16, dst, 4);
     uint16_t c = pmtu_csum(ip, 20); ip[10] = c >> 8; ip[11] = c & 255;
@@ -293,7 +293,7 @@ static void pmtud_want_child(int wfd, int tun) {
     memcpy(m + 12, &peer, 4); memcpy(m + 16, &me, 4);
     uint16_t c = pmtu_csum(m, 20); m[10] = c >> 8; m[11] = c & 255;
     uint8_t *ic = m + 20; ic[0] = 3; ic[1] = 4; ic[6] = pmtu >> 8; ic[7] = pmtu & 255;
-    uint8_t *q = ic + 8; q[0] = 0x45; q[3] = 28 + 3000 > 65535 ? 0 : 20 + 8 + 3000 - 0; q[2] = (20 + 8 + 3000) >> 8; q[3] = (20 + 8 + 3000) & 255;
+    uint8_t *q = ic + 8; q[0] = 0x45; q[2] = (20 + 8 + 3000) >> 8; q[3] = (20 + 8 + 3000) & 255;
     q[6] = 0x40; q[8] = 63; q[9] = 17; memcpy(q + 12, &me, 4); memcpy(q + 16, &peer, 4);
     c = pmtu_csum(q, 20); q[10] = c >> 8; q[11] = c & 255;
     memcpy(q + 20, &la.sin_port, 2); memcpy(q + 22, &pa.sin_port, 2);

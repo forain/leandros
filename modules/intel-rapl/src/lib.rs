@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+mod detect;
 mod provider;
 
 mod env {

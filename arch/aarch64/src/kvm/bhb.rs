@@ -3,7 +3,6 @@
 //! is passed to `kvm_enter_raw` and stored in the switch frame.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU32, Ordering};
 use kvm_hw::bhb::{self, Mitigation};
 
 static TABLE: bhb::PerCpu<{ crate::smp::MAX_CPUS }> = bhb::PerCpu::new();

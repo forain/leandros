@@ -46,12 +46,12 @@ unsafe fn daemon7(fd: i32) -> ! {
     static mut REQ: [u8; 70000] = [0; 70000];
     static mut OUT: [u8; 70000] = [0; 70000];
     loop {
-        let n = read(fd, REQ.as_mut_ptr(), REQ.len());
+        let n = read(fd, (&raw mut REQ).cast::<u8>(), 70000);
         if n < 40 { exit(0); }
         let rq = &REQ[..n as usize];
         let op = u32at(rq, 4); let uniq = u64at(rq, 8); let node = u64at(rq, 16);
         let body = &rq[40..];
-        let out = &mut OUT;
+        let out = &mut *(&raw mut OUT);
         let mut err: i32 = 0; let mut blen = 0usize;
         match op {
             26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 40); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 12, 0); p32(&mut out[16..], 20, 65536); blen = 64; }

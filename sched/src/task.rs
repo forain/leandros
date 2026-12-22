@@ -753,14 +753,6 @@ impl Drop for Task {
 }
 
 impl Task {
-    /// The ONLY writer of `state` (lane percpu): keeps the `SchedSlot`
-    /// mirror and the pidfd-readiness generation in step with it.
-    ///
-    /// Call under TASKS. A transition out of Ready by anyone but the task's
-    /// owner (itself, or its switch-back) takes the task's queue lock (rule
-    /// R4, see `slot::note_state`), so the caller must not hold an RQ lock.
-    #[inline]
-    #[track_caller]
     /// State as user space sees it: a task whose `exit` already marked it
     /// Zombie stays one while a late sleeping lock has it parked Blocked.
     #[inline]
@@ -768,6 +760,12 @@ impl Task {
         if self.zombie_marked { TaskState::Zombie } else { self.state }
     }
 
+    /// The ONLY writer of `state` (lane percpu): keeps the `SchedSlot`
+    /// mirror and the pidfd-readiness generation in step with it.
+    ///
+    /// Call under TASKS. A transition out of Ready by anyone but the task's
+    /// owner (itself, or its switch-back) takes the task's queue lock (rule
+    /// R4, see `slot::note_state`), so the caller must not hold an RQ lock.
     pub fn set_state(&mut self, new: TaskState) {
         let old = self.state;
         if old == TaskState::Zombie && new == TaskState::Blocked { crate::percpu::bump(&crate::percpu::ZOMB_BLOCKED); }
@@ -885,7 +883,7 @@ impl Task {
         page_table: usize,
     ) -> alloc::boxed::Box<Self> {
         // Create task struct directly using Box::new for clean, single allocation
-        let mut temp_task = Task {
+        let temp_task = Task {
             pid,
             state: TaskState::Ready,
             priority: 0,
@@ -1347,7 +1345,7 @@ impl Task {
 
         let kernel_stack_virt = kernel_stack_base;
 
-        let mut task = Task {
+        let task = Task {
             pid,
             state: TaskState::Ready,
             priority: 0,

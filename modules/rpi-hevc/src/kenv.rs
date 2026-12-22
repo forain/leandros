@@ -61,7 +61,7 @@ pub mod hevc {
     }
 
     #[derive(Debug, Clone, Copy)]
-    pub enum MboxError { Err(i64) }
+    pub enum MboxError { Err(#[allow(dead_code)] i64) } // only printed
     struct Reply(UnsafeCell<[u32; 36]>);
     unsafe impl Sync for Reply {}
     static REPLY: Reply = Reply(UnsafeCell::new([0; 36]));

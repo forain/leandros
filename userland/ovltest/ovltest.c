@@ -208,7 +208,6 @@ static int has_name(const char *rel, const char *name, int *count_out)
 
 static void build_tree(void)
 {
-    char c[256];
     rmtree(B);
     mkdir(B, 0755);
     mkdir(MPT, 0755);
@@ -431,7 +430,7 @@ static int rw_mount(int flags)
 }
 static void build_rw_tree(void)
 {
-    char c[256], p[256];
+    char p[256];
     for (int i = 0; i < 4; i++) if (umount2(MPT, MNT_DETACH)) break;   /* a mount leaked by a failed test */
     rmtree(B);
     mkdir(B, 0755); mkdir(MPT, 0755);
@@ -864,7 +863,7 @@ static void rw_groups(const char *base, const char *tag)
 {
     snprintf(B, sizeof B, "%s/.ovl2", base);
     for (UX = 0; UX < 2; UX++) { group_C(tag); group_N(tag); group_S(tag); group_D(tag); }
-    char c[256]; rmtree(B);
+    rmtree(B);
 }
 
 static void ovl_groups(const char *base, const char *tag)
@@ -875,7 +874,7 @@ static void ovl_groups(const char *base, const char *tag)
     group_L(tag);
     group_R(tag);
     rw_groups(base, tag);
-    char c[256]; rmtree(B);
+    rmtree(B);
 }
 
 /* OVLBENCH=1: ns per 4 KiB pread of a warm overlay file (perf A/B of the overlay read path) */

@@ -235,7 +235,7 @@ static IP_ID: AtomicU32 = AtomicU32::new(1);
 /// Send `recs` in as many reports as the size limit needs; false when the
 /// device took none of them (try again later).
 fn send<D: Device>(s: &mut NetStack, dev: &mut D, ts: Instant, recs: &[Rec]) -> bool {
-    let HardwareAddress::Ethernet(EthernetAddress(mac)) = s.interface.hardware_addr() else { return true };
+    let HardwareAddress::Ethernet(EthernetAddress(mac)) = s.interface.hardware_addr();
     let ip = s.interface.ipv4_addr().map_or([0; 4], |a| a.0);
     let mut i = 0;
     while i < recs.len() {
@@ -262,7 +262,8 @@ pub(crate) fn tick<D: Device>(s: &mut NetStack, dev: &mut D, sid: Sid, ts: Insta
     if lo && crate::iface::is_lo0(sid) && (sid != crate::LO || !LO_DIRTY.swap(false, core::sync::atomic::Ordering::AcqRel)) { return; }
     let v3 = s.interface.igmp_version(ts) == 3 && !lo;
     let mut recs: Vec<Rec> = Vec::new();
-    let (mut chg, mut rep) = (false, 0usize);
+    let mut chg = false;
+    let rep;
     {
         let mut v = V3.lock();
         let Some(st) = v.get_mut(&sid) else { return };

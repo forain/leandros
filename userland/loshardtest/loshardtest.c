@@ -47,11 +47,6 @@ static int read_file(const char *p, char *buf, int cap) {
     while (n < cap - 1 && (r = read(fd, buf + n, cap - 1 - n)) > 0) n += r;
     buf[n] = 0; close(fd); return n;
 }
-static int count_in(const char *p, const char *needle) {
-    int n = read_file(p, big, sizeof big); if (n < 0) return -1;
-    int c = 0; for (char *q = big; (q = strstr(q, needle)); q++) c++;
-    return c;
-}
 // Sum of the per-shard TCP socket counts and of the listener copies in /proc/net/loshard.
 static void shard_counts(int *tcp, int *listens) {
     *tcp = *listens = 0;

@@ -4,7 +4,7 @@ use super::*;
 use ::kvm::x86::abi::*;
 use ::kvm::x86::cpuid::{self, Entry};
 use ::kvm::x86::msr::{self, HostMsrs, MsrFeatures, MsrFile};
-use ::kvm::x86::vmcb::{self, exit as xc, int_ctl, w3, w4, Vmcb, VmcbSeg};
+use ::kvm::x86::vmcb::{self, int_ctl, w3, w4, Vmcb, VmcbSeg};
 use super::super::kenv::x86::svm;
 
 pub const EINTR: isize = 4;
@@ -94,7 +94,7 @@ pub const FP_MASK_ALL: u64 = 7;
 pub const PAUSE_FILTER_COUNT: u16 = 3000;
 
 pub fn host_cpuid(f: u32, i: u32) -> [u32; 4] {
-    let r = unsafe { core::arch::x86_64::__cpuid_count(f, i) };
+    let r = core::arch::x86_64::__cpuid_count(f, i);
     [r.eax, r.ebx, r.ecx, r.edx]
 }
 

@@ -29,14 +29,14 @@ pub unsafe fn fsyncbench(dir: &[u8], n: u64) -> i32 {
     let mut ops = 0u64;
     let t0 = now_us();
     for i in 0..n {
-        if write(fd, BUF.as_ptr(), 4096) != 4096
+        if write(fd, (&raw const BUF).cast::<u8>(), 4096) != 4096
             || leandros_libc::syscall::syscall1(SYS_FSYNC, fd as usize) != 0 {
             out(b"BENCH_FAIL append\n"); return 1;
         }
         ops += 1;
         let f = open(path(&mut pb, dir, b"n", Some(i)), O_CREAT | O_RDWR | O_TRUNC, 0o644);
         if f < 0 { out(b"BENCH_FAIL create\n"); return 1; }
-        if write(f, BUF.as_ptr(), 4096) != 4096
+        if write(f, (&raw const BUF).cast::<u8>(), 4096) != 4096
             || leandros_libc::syscall::syscall1(SYS_FSYNC, f as usize) != 0 {
             out(b"BENCH_FAIL newfile\n"); return 1;
         }

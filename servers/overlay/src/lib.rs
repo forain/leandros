@@ -69,8 +69,6 @@ pub struct OvlFs {
     pub(crate) mu: Mutex<()>,
     /// Drops the cached pages `(ino, off, len)` of the overlay's own page cache (installed by the kernel glue).
     pub(crate) inval: Mutex<Option<Arc<dyn Fn(u64, u64, u64) + Send + Sync>>>,
-    /// Patches the cached pages of `(ino, off, bytes)` with data just written through the overlay.
-    pub(crate) patch: Mutex<Option<Arc<dyn Fn(u64, u64, &[u8]) + Send + Sync>>>,
     /// Module build: `(sb, ino, off, len)` page-cache invalidation through the kernel superblock handle, armed by `bind_kernel_serve`.
     pub(crate) inval_sb: Mutex<Option<Arc<dyn Fn(usize, u64, u64, u64) + Send + Sync>>>,
 }
@@ -93,26 +91,6 @@ impl OvlFs {
 
     /// Module glue: the invalidation routed through the kernel's superblock handle; `bind_kernel_serve(sb)` turns it into `set_inval`.
     pub fn set_inval_sb(&self, f: Arc<dyn Fn(usize, u64, u64, u64) + Send + Sync>) { *self.inval_sb.lock() = Some(f); }
-
-    pub fn set_patch(&self, f: Arc<dyn Fn(u64, u64, &[u8]) + Send + Sync>) { *self.patch.lock() = Some(f); }
-
-    pub(crate) fn do_patch(&self, ino: u64, off: u64, src: *const u8, n: usize) {
-        let f = self.patch.lock().clone();
-        if let Some(f) = f {
-            // `src` is the caller's (kernel or current-address-space user) buffer; copy through a bounce buffer.
-            let mut b = Vec::new();
-            if b.try_reserve_exact(n.min(1 << 20)).is_err() { self.do_inval(ino, off, n as u64); return; }
-            let mut done = 0;
-            while done < n {
-                let c = (n - done).min(1 << 20);
-                b.clear();
-                b.resize(c, 0);
-                unsafe { core::ptr::copy_nonoverlapping(src.add(done), b.as_mut_ptr(), c); }
-                f(ino, off + done as u64, &b);
-                done += c;
-            }
-        }
-    }
 
     pub(crate) fn do_inval(&self, ino: u64, off: u64, len: u64) {
         let f = self.inval.lock().clone();
@@ -139,7 +117,7 @@ impl OvlFs {
             };
         }
         let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, redirect_on: AtomicBool::new(false), redirect_follow: AtomicBool::new(true), samefs, cx: mounter, st: Mutex::new(St::default()),
-            seq: AtomicU64::new(1), mu: Mutex::new(()), inval: Mutex::new(None), patch: Mutex::new(None), inval_sb: Mutex::new(None) });
+            seq: AtomicU64::new(1), mu: Mutex::new(()), inval: Mutex::new(None), inval_sb: Mutex::new(None) });
         if let (true, Some(w)) = (rw, &work) {
             // `work` was made behind the upper fs's dentry cache, which may hold a negative `(workdir, work)`: one left by
             // an earlier directory with the same (recycled) inode number, or by a lookup before this mount.

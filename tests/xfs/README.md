@@ -12,7 +12,7 @@ own images only; never a device, never the real /data). Linux and xfsprogs are o
 - `oracle.sh version|repair|logstate|dump|log|tree|replay|all IMG [OUTDIR]`
 - `factory.sh [NDIRTY]` end to end (XFS_XL=1 adds xl).
 
-Images go to `$XFS_IMG_DIR` (default `~/xfsimg`), never into the repo. Not done here:
+Images go to `$XFS_IMG_DIR` (default `$XFSIMG`, the variable of the run-leandros suites, else `~/xfsimg`), never into the repo. Not done here:
 aged images, Linux KVM guest and XFS_DEBUG kernel, `xmeta` (needs the user's OK for the freeze).
 
 `fmt-test.sh` runs the `lib/xfs-core` host tests (on-disk format crate, lane xfsfmt): every

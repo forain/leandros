@@ -136,7 +136,7 @@ pub mod hw {
     // Job core: phase 1 (hardware bitstream parse into PU/coefficient streams) + phase 2
     // (reconstruction), polled. Addresses given to the hardware are bus addresses >> 6.
     // ------------------------------------------------------------------------------------
-    use super::job::{Plan, RpiCmd};
+    use super::job::Plan;
     pub use super::api::{upload_cmds, Core, DmaBuf, PicBufs, RunError, SerrorCheck};
 
     /// Set after a DMA overrun or a decoder timeout (the hardware may still be writing): every
