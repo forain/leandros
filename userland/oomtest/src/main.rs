@@ -1325,6 +1325,33 @@ fn case_knofail() -> u32 {
         println!("knofail frag limit: {} errno={e} kills=+{kills} hog_killed={died} {ms} ms", if ok { "ok" } else { "BAD" });
         if !ok { extra += 1; knofail_bad("frag limit", format!("errno={e},kills={kills},died={died},ms={ms}")); }
     }
+    // No block comes after the first kill either: the next victim may die only after the whole limit again (2 s here), not as soon as
+    // the first one's teardown is over (0.25 s).
+    {
+        cmd("nofail fraglimit 2000");
+        let pids = [spawn_hog(), spawn_hog()];
+        let a = get(&kmem(), "oom_kills");
+        let watcher = thread::spawn(move || {
+            let (t, mut first, mut gap) = (Instant::now(), None, 0);
+            while t.elapsed().as_secs() < 15 {
+                let k = kmem().ctr.get("oom_kills").copied().unwrap_or(-1) - a;
+                if k >= 1 && first.is_none() { first = Some(Instant::now()); }
+                if k >= 2 { gap = first.unwrap().elapsed().as_millis(); break; }
+                thread::sleep(Duration::from_millis(5));
+            }
+            knob_cmd("nofail stop");
+            gap
+        });
+        let e = cmd("nofail empty 32768 100000000");
+        let gap = watcher.join().unwrap_or(0);
+        let kills = get(&kmem(), "oom_kills") - a;
+        cmd("nofail fraglimit 0");
+        for pid in pids { unsafe { kill(pid, SIGKILL); } reap(pid); }
+        // 1500: the watcher may see the first kill late
+        let ok = e == 0 && kills == 2 && gap >= 1500;
+        println!("knofail two victims: {} errno={e} kills=+{kills} {gap} ms apart", if ok { "ok" } else { "BAD" });
+        if !ok { extra += 1; knofail_bad("two victims", format!("errno={e},kills={kills},gap={gap}")); }
+    }
     // Other CPUs take objects of the class while the scope's refill hands it a pool page (4 KiB: one page = one object).
     for (name, c) in [("race class 4096", "nofail race 4096 4000"), ("race atomic 4096", "nofail raceat 4096 4000"), ("race class 2048", "nofail race 2048 1000")] {
         let size = c.split(' ').nth(2).unwrap();
@@ -1393,7 +1420,7 @@ fn case_knofail() -> u32 {
     // Negative control of the exit_group probe, last: the scope it leaves behind stays until the next boot.
     exit_probe("without the hold (control)", false, &mut extra);
     let bad = bad + extra;
-    if bad == 0 { pass("knofail", "26 probes".to_string()) } else { fail("knofail", format!("{bad} of 26 probes")) }
+    if bad == 0 { pass("knofail", "27 probes".to_string()) } else { fail("knofail", format!("{bad} of 27 probes")) }
 }
 
 fn case_after(base_free: i64) -> u32 {
