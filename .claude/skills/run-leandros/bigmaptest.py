@@ -24,7 +24,7 @@ def drv(*a, timeout=400):
 
 
 def main():
-    arch = sys.argv[1] if len(sys.argv) > 1 else "x86_64"
+    arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
     scale = driver.wait_scale(arch)
     drv("stop", timeout=120)
     try:
