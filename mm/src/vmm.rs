@@ -464,6 +464,24 @@ pub struct FileFault {
     pub seq:     u64,
 }
 
+impl FileFault {
+    /// The zeroed read buffer. When the whole window needs a contiguous block
+    /// fragmented memory cannot give, the fault shrinks to its own page: the
+    /// pages around it were only a bonus and fault on their own later. None:
+    /// not even one page.
+    pub fn bounce(&mut self) -> Option<Vec<u8>> {
+        let mut v: Vec<u8> = Vec::new();
+        if v.try_reserve_exact(self.len).is_err() {
+            if self.len <= PAGE_SIZE { return None; }
+            self.len = PAGE_SIZE;
+            self.window = 1;
+            v.try_reserve_exact(self.len).ok()?;
+        }
+        v.resize(self.len, 0);
+        Some(v)
+    }
+}
+
 /// An absent page of a MAP_SHARED tmpfs/memfd VMA: the object's frame is
 /// looked up with the address space unlocked (the tmpfs locks never nest
 /// under `busy`), then [`AddressSpace::install_vmo_fault`] maps it.
@@ -1358,10 +1376,9 @@ impl AddressSpace {
     pub fn user_page_fault(&mut self, fault_va: usize, is_write: bool) -> Fault {
         match self.plan_user_page_fault(fault_va, is_write) {
             FaultPlan::Done(f) => f,
-            FaultPlan::Read(p) => {
-                let mut bounce: Vec<u8> = Vec::new();
-                if (p.len != 0 && crate::failinj::fail(crate::failinj::BOUNCE)) || bounce.try_reserve_exact(p.len).is_err() { return Fault::Oom; }
-                bounce.resize(p.len, 0);
+            FaultPlan::Read(mut p) => {
+                if p.len != 0 && crate::failinj::fail(crate::failinj::BOUNCE) { return Fault::Oom; }
+                let Some(mut bounce) = p.bounce() else { return Fault::Oom };
                 let got = if p.len == 0 { 0 } else {
                     file_read(p.cap, p.pos, bounce.as_mut_ptr(), p.len)
                 };
