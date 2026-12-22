@@ -2123,7 +2123,7 @@ def main():
     m6_pw_lib = os.path.expanduser(f"~/code/leandros-artifacts/pipewire-gap/lib/{arch}")
     _portal_pw = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "..", "ports", "portal", "out", arch, "usr", "lib")
-    if os.path.isfile(os.path.join(_portal_pw, "libpipewire-0.3.so.0")):
+    if COSMIC_SRC and os.path.isfile(os.path.join(_portal_pw, "libpipewire-0.3.so.0")):   # packaged portal: ports/portal stages nothing
         m6_pw_lib = os.path.normpath(_portal_pw)
     # ports/pipewire stages the REAL libpipewire (same ABI the stub was
     # generated from); when it is staged the stub is not packed at all, and the
@@ -2658,7 +2658,9 @@ def main():
     # and the session keeps its "portal ServiceUnknown" warnings.
     _xdp_root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                               "..", "ports", "portal", "out", arch))
-    if (os.path.isfile(os.path.join(_xdp_root, "usr", "libexec", "xdg-desktop-portal"))
+    if not COSMIC_SRC:
+        print("  xdg-desktop-portal: from the Alpine packages")
+    elif (os.path.isfile(os.path.join(_xdp_root, "usr", "libexec", "xdg-desktop-portal"))
             and os.path.isfile(os.path.join(_xdp_root, "usr", "libexec", "xdg-desktop-portal-cosmic"))):
         _xdp_n, _xdp_bytes, _xdp_won = _overlay_port_tree(_xdp_root)
         print(f"  xdg-desktop-portal: {_xdp_n} file(s), {_xdp_bytes // (1024 * 1024)} MiB "
@@ -3080,6 +3082,8 @@ def main():
     for _d, _n, _p in m4_share_files:
         if "/icons/" in _d and _n.endswith((".svg", ".png")):
             _icon_stems.add(_n[:-4])
+    _icon_stems.update(os.path.basename(e["path"])[:-4] for e in _ap_entries + _ap_gen
+                       if "/icons/" in e["path"] and e["path"].endswith((".svg", ".png")))
     _missing_icons = {}
     for _d, _n, _p in m4_share_files:
         if _d != "/usr/share/applications" or not _n.endswith(".desktop"):
