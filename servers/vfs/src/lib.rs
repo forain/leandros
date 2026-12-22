@@ -9448,6 +9448,9 @@ fn gen_pcache() -> Option<VnodeKind> {
     put("write_through", st.wrote_through);
     put("written_back", st.written_back);
     put("mkclean_ptes", mm::pagecache::MKCLEAN_PTES.load(core::sync::atomic::Ordering::Relaxed));
+    put("wb_refused", mm::failinj::WB_HITS.load(core::sync::atomic::Ordering::Relaxed));
+    put("bg_refused", mm::failinj::BG_HITS.load(core::sync::atomic::Ordering::Relaxed));
+    put("bg_reserve", mm::failinj::BG_RESERVE.load(core::sync::atomic::Ordering::Relaxed));
     put("cache_lock_acq", mm::pagecache::LOCK_ACQ.load(core::sync::atomic::Ordering::Relaxed));
     put("cache_lock_contended", mm::pagecache::LOCK_CONTENDED.load(core::sync::atomic::Ordering::Relaxed));
     put("uncached_reads", st.bypass);

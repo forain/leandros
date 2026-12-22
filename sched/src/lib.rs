@@ -2219,13 +2219,34 @@ pub fn zap_cached_key_all(key: u64, from: u64, to: u64) -> usize {
 /// address-space lock held. Returns the PTEs write-protected.
 pub fn wrprotect_cache_all(key: u64, pgoffs: &[u64]) -> usize {
     if pgoffs.is_empty() { return 0; }
-    let mut pids: alloc::vec::Vec<Pid> = alloc::vec![0; runqueue::MAX_TASKS];
-    let n = process_pids_from(1, &mut pids);
     let mut total = 0usize;
-    for &pid in &pids[..n] {
-        total += with_address_space_mut(pid, |a| a.wrprotect_cached(key, pgoffs)).unwrap_or(0);
+    let mut pids: alloc::vec::Vec<Pid> = alloc::vec::Vec::new();
+    if !mm::failinj::wb_fail() && pids.try_reserve_exact(runqueue::MAX_TASKS).is_ok() {
+        pids.resize(runqueue::MAX_TASKS, 0);
+        let n = process_pids_from(1, &mut pids);
+        for &pid in &pids[..n] {
+            total += with_address_space_mut(pid, |a| a.wrprotect_cached(key, pgoffs)).unwrap_or(0);
+        }
+        return total;
     }
-    total
+    // No memory for the list: one process at a time, ascending. None may be skipped: a store through a PTE
+    // left writable would not mark the page dirty again and would be lost.
+    let mut from: Pid = 1;
+    loop {
+        let next = {
+            let rq = RUN_QUEUE.lock();
+            let mut best: Option<Pid> = None;
+            for i in rq.live_slots() {
+                if let Some(t) = rq.get(i) {
+                    if t.pid == t.tgid && t.pid >= from && best.map_or(true, |b| t.pid < b) { best = Some(t.pid); }
+                }
+            }
+            best
+        };
+        let Some(pid) = next else { return total };
+        total += with_address_space_mut(pid, |a| a.wrprotect_cached(key, pgoffs)).unwrap_or(0);
+        from = match pid.checked_add(1) { Some(p) => p, None => return total };
+    }
 }
 
 /// Pids of every process (thread-group leader, zombies included) that is
