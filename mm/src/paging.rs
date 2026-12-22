@@ -51,6 +51,7 @@ extern "C" {
     fn arch_map_page(page_table_root: usize, virt: usize, phys: usize, flags: u64) -> bool;
     /// Arch-provided: remove the mapping for `virt` and flush the TLB entry.
     fn arch_unmap_page(page_table_root: usize, virt: usize);
+    fn arch_unmap_range(page_table_root: usize, virt: usize, pages: usize);
     /// Arch-provided: broadcast TLB invalidation for all user-space entries to
     /// all CPUs (inner-shareable TLBI on AArch64; CR3 reload on x86-64).
     fn arch_tlb_shootdown_all();
@@ -141,6 +142,13 @@ pub unsafe fn map_page(
 /// Unmap a virtual page and flush the TLB entry on the current CPU.
 pub unsafe fn unmap_page(page_table_root: usize, virt: usize) {
     arch_unmap_page(page_table_root, virt);
+}
+
+/// [`unmap_page`] for `pages` consecutive pages from `virt` (page aligned),
+/// walking down to each leaf table once instead of once per page. The caller
+/// flushes the range on every CPU, as after `unmap_page`.
+pub unsafe fn unmap_pages(page_table_root: usize, virt: usize, pages: usize) {
+    arch_unmap_range(page_table_root, virt, pages);
 }
 
 /// Punch a stack guard page out of the kernel image's mapping (the page must
