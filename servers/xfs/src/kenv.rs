@@ -57,6 +57,9 @@ mod imp {
     /// Bring the pool back to its size (may sleep, reclaim and kill: no lock held). False: it could not be.
     #[inline]
     pub fn nopool_refill(p: &NoPool) -> bool { p.refill().is_ok() }
+    /// The refill left too few larger chunks (fragmented memory): reclaim and sleep about `ms` milliseconds, no lock held. Time taken in ns.
+    #[inline]
+    pub fn nopool_coalesce(p: &NoPool, ms: u64) -> u64 { p.coalesce(ms) }
     /// Enter the scope if the pool holds `min` pages, `min_hi` of them in chunks of 8 KiB or more; `None` below that.
     #[inline]
     pub fn noscope<'a>(p: &'a NoPool, min: usize, min_hi: usize) -> Option<NoScope<'a>> { mm::slab::nofail::scope_hi(p, min, min_hi).ok() }
@@ -134,6 +137,7 @@ mod imp {
     pub struct NoScope<'a>(core::marker::PhantomData<&'a NoPool>);
     pub fn nopool_new(_blocks: usize) -> Option<NoPool> { None }
     pub fn nopool_refill(_p: &NoPool) -> bool { false }
+    pub fn nopool_coalesce(_p: &NoPool, ms: u64) -> u64 { ms.max(1) * 1_000_000 }
     pub fn noscope<'a>(_p: &'a NoPool, _min: usize, _min_hi: usize) -> Option<NoScope<'a>> { None }
     pub fn noscope_taken(_s: &NoScope<'_>) -> usize { 0 }
     pub fn in_noscope() -> bool { false }

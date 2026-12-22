@@ -6662,7 +6662,7 @@ pub const KALLOC_PAST_EXIT: &str = "task past its exit";
 /// Why the running task may not wait for memory in a kernel allocation (`None`: it may). Same tests as `kalloc_can_wait`.
 pub fn kalloc_wait_forbidden_reason() -> Option<&'static str> {
     if let Some(r) = irqctx::sleep_forbidden_reason() { return Some(r); }
-    if spinheld::rw_held() != 0 { return Some("inside a spin::RwLock guard (VFS open and fsync paths)"); }
+    if spinheld::rw_held() != 0 { return Some("inside a spin::RwLock guard"); }
     if !RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.state != TaskState::Zombie || t.group_killed) { return Some(KALLOC_PAST_EXIT); }
     None
 }
@@ -6671,7 +6671,7 @@ pub fn kalloc_wait_forbidden_reason() -> Option<&'static str> {
 static KALLOC_SLOW_HOOKS: mm::slab::SlowHooks = mm::slab::SlowHooks {
     can_wait: kalloc_can_wait,
     task_id: || current_pid() as usize,
-    on_oom: |order| oom::on_kalloc_oom(order),
+    on_oom: |order, frag| oom::on_kalloc_oom(order, frag),
     // A timed sleep, not a yield: a SCHED_FIFO task yielding to itself would starve the victim. If the
     // caller had already marked itself Blocked for a wait of its own, this sleep replaces that park and the
     // caller's yield returns at once, a spurious wake every wait loop re-checks.

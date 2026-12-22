@@ -523,8 +523,9 @@ pub struct SlowHooks {
     pub can_wait: fn() -> bool,
     /// A non-zero id of the running task (thread id).
     pub task_id: fn() -> usize,
-    /// `sched::oom::on_kalloc_oom(order)`: false = no victim left and nothing to wait for.
-    pub on_oom: fn(order: usize) -> bool,
+    /// `sched::oom::on_kalloc_oom(order, frag)`: false = no victim left and nothing to wait for. `frag`: memory is free but no
+    /// block of the order came for too long; kill although memory is not short.
+    pub on_oom: fn(order: usize, frag: bool) -> bool,
     /// Sleep about a millisecond (the victim needs the CPU to exit).
     pub pause: fn(),
     /// Entering (true) / leaving (false) code that must run to completion even if the task's group is killed.
@@ -651,10 +652,13 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
             SLOW_RETRIES.fetch_add(1, Ordering::Relaxed);
             // Memory above the reserve but no block of this order: fragmentation, not a shortage. Killing does not cure it;
             // the request waits until blocks coalesce (a request of up to one page never gets here: the cache takes order 0).
-            // A wait for a block of this order that outlasts NOFAIL_FRAG_LIMIT_NS counts as a shortage (kill, then panic if nothing is left).
-            let short = crate::buddy::below_reserve(64) || (order > 0 && (h.now_ns)().saturating_sub(t0) >= nofail::frag_limit_ns());
+            // A wait for a block of this order that outlasts NOFAIL_FRAG_LIMIT_NS is treated as a shortage, or it would hold the
+            // file system's lock for ever: a kill first (the memory of a whole process nearly always holds such a block, and one
+            // process lost is better than the machine), the panic only when nothing is left to kill.
+            let stuck = order > 0 && (h.now_ns)().saturating_sub(t0) >= nofail::frag_limit_ns();
+            let short = stuck || crate::buddy::below_reserve(64);
             if order > 0 && !short && !fragged { fragged = true; nofail::FRAG_WAITS.fetch_add(1, Ordering::Relaxed); }
-            if short && !(h.on_oom)(order) { panic!("nofail pool empty"); }
+            if short && !(h.on_oom)(order, stuck) { panic!("nofail pool empty"); }
             let now = (h.now_ns)();
             if now.saturating_sub(last_log) >= 10_000_000_000 {
                 last_log = now;
@@ -687,7 +691,7 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
                 if frag >= BACK_ROUNDS { break; }
             } else {
                 frag = 0;
-                if !(h.on_oom)(order) { break; }
+                if !(h.on_oom)(order, false) { break; }
             }
             if late() { break; }
             (h.pause)();
@@ -715,8 +719,8 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
 // Use (lane D): the pool must hold what one hold of the lock takes. `scope(pool, min)` returns `Err(PoolLow)` below `min`
 // pages: leave the lock, `Pool::refill()`, enter again. `Scope::taken_pages()` measures a hold; `min` is the largest
 // value seen. A scope also holds back a kill of the task's group until it ends.
-// What can still wait without end: a request of 2..=8 pages (order 1..=3) when the pool has no chunk of that order and
-// memory is free but no such block is (fragmentation; counted in `FRAG_WAITS`, logged as "no free block of order").
+// A request of 2..=8 pages (order 1..=3) when the pool has no chunk of that order and memory is free but no such block is
+// (fragmentation; counted in `FRAG_WAITS`, logged as "no free block of order") waits `NOFAIL_FRAG_LIMIT_NS`, then kills.
 // Requests of up to one page do not wait for a block: the pool refill falls back to single pages (`FRAG_REFILLS`) and
 // the size-class caches take order 0. A real shortage with nothing to kill is a panic ("nofail pool empty").
 pub mod nofail {
@@ -828,6 +832,23 @@ pub mod nofail {
         /// Bring the pool back to its size. May sleep, reclaim and kill: call outside any scope and with no lock held.
         #[cold]
         pub fn refill(&self) -> Result<(), NoMem> { self.fill(true) }
+        /// After a refill that left too few chunks of order 1..=3 (fragmented memory): free clean page cache and cached heap pages so
+        /// that blocks can coalesce, and sleep about `ms` milliseconds. Returns the time it took (ns, at least `ms`). Same place as
+        /// `refill`: outside any scope and with no lock of the file system held.
+        #[cold]
+        pub fn coalesce(&self, ms: u64) -> u64 {
+            let least = ms.max(1) * 1_000_000;
+            let Some(h) = hooks() else { return least };
+            if !(h.can_wait)() { return least; }
+            let t0 = (h.now_ns)();
+            // A kill of the group waits: the caller may hold sleeping locks of the layers above.
+            (h.hold)(true);
+            crate::pagecache::emergency_reclaim((64 * ms as usize).clamp(64, 1024));
+            mag_drain_all();
+            while (h.now_ns)().saturating_sub(t0) < least { (h.pause)(); }
+            (h.hold)(false);
+            (h.now_ns)().saturating_sub(t0).max(least)
+        }
         /// Chunks of order 3 while the buddy has them, single pages when it has no block of order 1..=3 (fragmented memory).
         #[cold]
         fn fill(&self, wait: bool) -> Result<(), NoMem> {

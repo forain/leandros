@@ -73,8 +73,10 @@ pub(crate) const POOL_BLOCKS: usize = 32;
 const HOLD_MIN_PAGES: usize = POOL_BLOCKS * 8 / 2;
 /// ... of which this many in chunks of 8 KiB or more, so that a request of 8..=32 KiB never waits for a block.
 const HOLD_MIN_HI: usize = POOL_BLOCKS * 8 / 4;
-/// Refill attempts of one entry before it gives up with ENOMEM (nothing is dirty then).
-const ENTER_TRIES: usize = 8;
+/// How long one entry waits for a good pool before it gives up with ENOMEM (nothing is dirty then). A refill that finds only single
+/// pages succeeds at once although memory is free, so the retries are paced: 1, 2, 4 .. 64 ms, with page cache given back in between.
+const ENTER_WAIT_NS: u64 = 2_000_000_000;
+const ENTER_PAUSE_MAX_MS: u64 = 64;
 
 impl Rw {
     pub(crate) fn new(xl: XLog<KDev>, pool: kenv::NoPool) -> Rw {
@@ -114,8 +116,9 @@ impl Rw {
     /// A task that is inside a scope already (a file system stacked on a file of this or another one) keeps its scope and the
     /// pool of the OUTER mount: the inner mount's pool and its minimum level are not used or checked for that hold.
     /// A task that may not sleep gets no scope: `strict` callers and the unmount get EAGAIN (nothing is dirty) when the task is past its own exit; every other caller
-    /// that may not sleep runs unguarded and the reason is logged once (open and close reach here without the mount registry's
-    /// spin guard since `fscore::serve::with_direct` clones the Arc, so none is known).
+    /// that may not sleep runs unguarded and the reason is logged once (open, close and fstat come without the mount registry's
+    /// spin guard: `fscore::serve::with_*` clone the Arc). Known: a tmpfs write whose source is a mapping of a file of this mount
+    /// faults under the tmpfs inode's `io` guard.
     pub(crate) fn locked<R>(&self, strict: bool, f: impl FnOnce(&mut Option<XLog<KDev>>) -> R) -> core::result::Result<R, i32> {
         self.locked_mode(strict, strict, f)
     }
@@ -137,7 +140,8 @@ impl Rw {
             let mut g = self.tx.lock();
             return Ok(f(&mut g));
         }
-        for _ in 0..ENTER_TRIES {
+        let (mut waited, mut pause) = (0u64, 1u64);
+        loop {
             let refilled = kenv::nopool_refill(&self.pool);
             let mut g = self.tx.lock();
             let (min, hi) = if strict { (HOLD_MIN_PAGES, HOLD_MIN_HI) } else { (0, 0) };
@@ -151,11 +155,12 @@ impl Rw {
                 None => {
                     drop(g);
                     self.refills.fetch_add(1, Ordering::Relaxed);
-                    if !refilled { return Err(ENOMEM); }
+                    if !refilled || waited >= ENTER_WAIT_NS { return Err(ENOMEM); }
+                    waited += kenv::nopool_coalesce(&self.pool, pause);
+                    pause = (pause * 2).min(ENTER_PAUSE_MAX_MS);
                 }
             }
         }
-        Err(ENOMEM)
     }
 
     /// Run `f` as the one transaction user. EIO after a shutdown (checked before the mutex is taken) and after umount.

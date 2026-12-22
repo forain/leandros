@@ -170,9 +170,10 @@ fn victim_pending(me: Pid) -> bool {
     false
 }
 
-/// One step of the OOM policy: false only when nothing can be killed. `order`: the failed kernel allocation.
-fn step(order: Option<usize>) -> bool {
-    let back = || !mm::buddy::below_reserve(64);
+/// One step of the OOM policy: false only when nothing can be killed. `order`: the failed kernel allocation. `frag`: judge although
+/// frames are not short (they are too fragmented for that order).
+fn step(order: Option<usize>, frag: bool) -> bool {
+    let back = || !frag && !mm::buddy::below_reserve(64);
     let me = crate::current_tgid();
     if back() || victim_pending(me) { return true; }
     // The judge may park on a foreign address space: a group kill must not reap it with the flag set.
@@ -203,7 +204,7 @@ fn step(order: Option<usize>) -> bool {
 /// victim was just chosen), false when nothing at all can be killed.
 pub fn on_fault_oom() -> bool {
     if !mm::buddy::below_reserve(64) { return true; }
-    if !step(None) { return false; }
+    if !step(None, false) { return false; }
     crate::yield_now("oom: waiting for the victim");
     true
 }
@@ -216,4 +217,6 @@ pub fn on_fault_oom() -> bool {
 /// nothing may exit here: the victim gets SIGKILL (asynchronous), even when it is the current task. That
 /// one cannot die before its allocation ends, so the next candidate is judged after `SELF_GRACE_NS`; any
 /// other victim stuck behind a lock the caller holds costs `GRACE_NS`. The allocator bounds the whole wait.
-pub fn on_kalloc_oom(order: usize) -> bool { step(Some(order)) }
+///
+/// `frag`: memory is free, but no block of `order` came within the limit of a nofail wait: a victim is judged all the same.
+pub fn on_kalloc_oom(order: usize, frag: bool) -> bool { step(Some(order), frag) }

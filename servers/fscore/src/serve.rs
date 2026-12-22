@@ -2125,6 +2125,7 @@ impl Serve {
 }
 
 // ── registry by port (the vfs asks for handle resolution) ─────────────────────────────────────
+// No file-system call under this lock: a caller clones the Arc and drops the guard first (a file system may sleep).
 static SERVES: spin::RwLock<Vec<(u32, Arc<Serve>)>> = spin::RwLock::new(Vec::new());
 
 pub fn register(port: u32, s: Arc<Serve>) {
@@ -2174,11 +2175,11 @@ pub fn with_direct_open<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> 
     if !sv.is_direct() && !sv.direct_open.load(Relaxed) { return None; }
     Some(f(&sv))
 }
+/// The same for `fstat` of an open file (a miss of the inode view asks the file system, which may sleep: no registry guard here either).
 pub fn with_fastw<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
-    let g = SERVES.read();
-    let sv = &g.iter().find(|e| e.0 == port)?.1;
+    let sv = { let g = SERVES.read(); g.iter().find(|e| e.0 == port)?.1.clone() };
     if !sv.is_fastw() { return None; }
-    Some(f(sv))
+    Some(f(&sv))
 }
 pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
     let sv = { let g = SERVES.read(); g.iter().find(|e| e.0 == port)?.1.clone() };
