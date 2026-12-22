@@ -8,6 +8,7 @@ stage(arch) returns the image entries and the per-package installed-db stanzas
 that mkfs-f2fs-populated.py packs. Nothing runs in a container; the extracted
 trees come from `alpine-lock.py fetch` (the cache). Stdlib only.
 """
+import fcntl
 import importlib.util
 import os
 import shutil
@@ -79,6 +80,30 @@ def stage(arch):
     return entries, stanzas, pkgs
 
 
+def unpack_once(f, d):
+    """Unpack the tar `f` as the directory `d` unless it is there complete (.done). Parallel builds: one unpacks, into a
+    directory of its own that gets its name when it is whole; the others wait and use it."""
+    done = os.path.join(d, ".done")
+    if os.path.exists(done):
+        return
+    os.makedirs(os.path.dirname(d), exist_ok=True)
+    with open(d + ".lock", "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if os.path.exists(done):
+            return
+        tmp = "%s.tmp.%d" % (d, os.getpid())
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            os.makedirs(tmp)
+            with tarfile.open(f) as t:
+                t.extractall(tmp, filter="tar")
+            open(os.path.join(tmp, ".done"), "w").close()
+            shutil.rmtree(d, ignore_errors=True)     # an incomplete tree: nobody uses one without .done
+            os.rename(tmp, d)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 def generated_entries(arch):
     """Entries of the lock's generated tar (trigger outputs: gschemas, mime db, icon caches,
     fonts.dir, the Firefox icon subset), owned by leandros-base. Busybox applet symlinks
@@ -86,12 +111,7 @@ def generated_entries(arch):
     _, _, gen = lk.read_lock(arch)
     f = lk.generated_tar(arch)       # made here when the cache does not have it
     d = os.path.join(lk.adir(arch), "x", "gen-" + gen)
-    if not os.path.exists(os.path.join(d, ".done")):
-        shutil.rmtree(d, ignore_errors=True)
-        os.makedirs(d)
-        with tarfile.open(f) as t:
-            t.extractall(d, filter="tar")
-        open(os.path.join(d, ".done"), "w").close()
+    unpack_once(f, d)
     out, dirs = [], set()
     with tarfile.open(f) as t:
         for m in t:

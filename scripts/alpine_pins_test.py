@@ -16,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 import unittest.mock
 
@@ -453,6 +454,78 @@ class Generated(Base):
              unittest.mock.patch.object(alpinepkgs.lk, "read_lock", lambda arch: ({}, [], self.WANT)), self.assertRaises(SystemExit):
             alpinepkgs.generated_entries("x86_64")
         g.assert_called_once_with("x86_64")
+
+    def test_unremovable_rest_is_no_failure(self):
+        """/out/db of a rootful docker belongs to root: played by a directory without write permission."""
+        with open(self.tool, "a") as f:
+            f.write('mkdir "$o/db" && : > "$o/db/installed" && chmod 555 "$o/db"; echo "$o" > "$FAKE_LOG.out"\n')
+        if os.getuid() == 0:
+            self.skipTest("root removes everything")
+        real = os.chmod
+
+        def chmod(path, *a, **k):            # only its owner may change it
+            if isinstance(path, int) or k.get("dir_fd") is not None or "alpgen-" in str(path):   # tempfile's removal uses either
+                raise PermissionError(path)
+            real(path, *a, **k)
+        with unittest.mock.patch.object(os, "chmod", chmod):
+            self.make()
+        with open(self.log + ".out") as f:
+            out = f.read().strip()
+        os.chmod(os.path.join(out, "db"), 0o755)
+        shutil.rmtree(out)
+        self.assertIn("mkdir -m 777 /out/db", lk.CONTAINER_SH)
+
+    def test_kill_leaves_no_container_and_no_directory(self):
+        """A real SIGTERM to a process that waits for the container."""
+        with open(self.tool, "w") as f:
+            f.write('#!/bin/sh\necho "$*" >> "$FAKE_LOG"\ncase $1 in image) echo amd64;; run) for a; do case $a in *:/out) echo "${a%:/out}" '
+                    '> "$FAKE_LOG.out";; esac; done; mv "$FAKE_LOG.out" "$FAKE_LOG.up"; exec sleep 60;; esac\n')
+        code = ("import importlib.util, sys\ns = importlib.util.spec_from_file_location('a', sys.argv[1])\nlk = importlib.util.module_from_spec(s)\n"
+                "s.loader.exec_module(lk)\nlk.ADIR, lk.CACHE = sys.argv[2:4]\nlk.cmd_fetch = lambda a: None\n"
+                "lk.fetch_pinned = lambda *a: None\nlk.generated_tar('x86_64')\n")
+        p = subprocess.Popen([sys.executable, "-c", code, os.path.join(HERE, "alpine-lock.py"), self.adir, self.td.name],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(200):
+                if os.path.exists(self.log + ".up"):
+                    break
+                time.sleep(0.05)
+            with open(self.log + ".up") as f:
+                out = f.read().strip()
+            self.assertTrue(os.path.isdir(out))
+            p.send_signal(signal.SIGTERM)
+            self.assertEqual(p.wait(20), 128 + signal.SIGTERM)
+        finally:
+            p.kill()
+            p.wait()
+        self.assertFalse(os.path.exists(out))
+        with open(self.log) as f:
+            self.assertIn("rm -f apkpkgs-gen-x86_64-%d" % p.pid, f.read())
+
+    def test_parallel_unpacks(self):
+        """Cold tree, or an incomplete one: every process succeeds and the tree is whole."""
+        src = os.path.join(self.td.name, "gen.tar")
+        with tarfile.open(src, "w") as t:
+            for i in range(400):
+                ti = tarfile.TarInfo("usr/share/d%d/f%d" % (i % 20, i))
+                ti.size = 5
+                t.addfile(ti, io.BytesIO(b"hello"))
+        d = os.path.join(self.td.name, "x", "gen-1")
+        code = "import sys\nsys.path.insert(0, sys.argv[1])\nimport alpinepkgs\nsys.stdin.read()\nalpinepkgs.unpack_once(*sys.argv[2:])\n"
+        for start in ("cold", "incomplete", "cold"):
+            shutil.rmtree(d, ignore_errors=True)
+            if start == "incomplete":
+                os.makedirs(os.path.join(d, "usr", "share", "d1", "f1"))      # a directory where a file belongs
+            ps = [subprocess.Popen([sys.executable, "-c", code, HERE, src, d], stdin=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(4)]
+            time.sleep(0.5)
+            for p in ps:
+                p.stdin.close()                                              # all start now
+            for p in ps:
+                err = p.stderr.read()
+                p.stderr.close()
+                self.assertEqual(p.wait(), 0, err.decode()[-400:])
+            self.assertEqual(sum(len(f) for _, _, f in os.walk(d)), 401)       # the files and .done
+            self.assertEqual(sorted(os.listdir(os.path.dirname(d))), ["gen-1", "gen-1.lock"])
 
     def test_interrupt_removes_the_container(self):
         real = subprocess.run

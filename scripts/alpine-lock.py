@@ -490,6 +490,24 @@ def write_atomic(path, data):
 
 
 @contextlib.contextmanager
+def kill_raises():
+    """Ctrl-C is an exception already; make a plain kill and a closed terminal one as well, so that `finally` and `with` clean
+    up. A signal that is ignored (nohup) stays ignored."""
+    def stop(sig, _frame):
+        raise SystemExit(128 + sig)
+    old = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(sig) != signal.SIG_IGN:
+                old[sig] = signal.signal(sig, stop)
+    try:
+        yield old
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
+
+
+@contextlib.contextmanager
 def locks_kept(paths, always=False):
     """Put the lock files back as they were when the block fails (always: also when it succeeds, a dry run)."""
     saved = {}
@@ -499,33 +517,24 @@ def locks_kept(paths, always=False):
                 saved[p] = f.read()
         except FileNotFoundError:
             saved[p] = None
-    # Ctrl-C is an exception already; make a plain kill and a closed terminal one as well (a signal nohup ignores stays ignored)
-    def stop(sig, _frame):
-        raise SystemExit(128 + sig)
-    old = {}
-    if threading.current_thread() is threading.main_thread():
-        for sig in (signal.SIGTERM, signal.SIGHUP):
-            if signal.getsignal(sig) != signal.SIG_IGN:
-                old[sig] = signal.signal(sig, stop)
     done = False
-    try:
-        yield saved
-        done = True
-    finally:
-        for sig in old:
-            signal.signal(sig, signal.SIG_IGN)     # nothing interrupts the restore
-        if always or not done:
-            for p, b in saved.items():
-                if b is None:
-                    if os.path.exists(p):
-                        os.unlink(p)
-                    continue
-                with open(p, "rb") as f:
-                    same = f.read() == b
-                if not same:
-                    write_atomic(p, b)
-        for sig, h in old.items():
-            signal.signal(sig, h)
+    with kill_raises() as caught:
+        try:
+            yield saved
+            done = True
+        finally:
+            for sig in caught:
+                signal.signal(sig, signal.SIG_IGN)     # nothing interrupts the restore
+            if always or not done:
+                for p, b in saved.items():
+                    if b is None:
+                        if os.path.exists(p):
+                            os.unlink(p)
+                        continue
+                    with open(p, "rb") as f:
+                        same = f.read() == b
+                    if not same:
+                        write_atomic(p, b)
 
 
 def write_lock(arch, pkgs, held, gen):
@@ -895,7 +904,7 @@ mkdir -p /R /G
 apk add --root /R --initdb --allow-untrusted --keys-dir /etc/apk/keys --repositories-file /dev/null $(cat /out/scaffold.txt) >/dev/null
 apk add --root /R --allow-untrusted --keys-dir /etc/apk/keys --repositories-file /dev/null \
   $(cat /out/apklist.txt) /out/leandros-held-1-r0.apk 2>&1 | tail -n 5
-mkdir -p /out/db
+mkdir -m 777 /out/db
 cp /R/lib/apk/db/installed /out/db/installed
 cp /R/lib/apk/db/triggers /out/db/triggers 2>/dev/null || :
 cp /R/lib/apk/db/scripts.tar* /out/db/ 2>/dev/null || :   # apk-tools 3 writes scripts.tar.gz
@@ -969,6 +978,14 @@ def container_tool(arch):
     return r.stdout.split()
 
 
+@contextlib.contextmanager
+def gen_dir():
+    """The container's /out. Removed also when this process is killed. What a rootful docker leaves there belongs to root: the
+    container opens its directory for everybody, and a rest that cannot be removed is no reason to fail."""
+    with kill_raises(), tempfile.TemporaryDirectory(prefix="alpgen-", ignore_cleanup_errors=True) as out:
+        yield out
+
+
 def make_generated(arch, out):
     """Make <out>/generated.tar from the locked packages and tools; -> its sha256."""
     pkgs, tools = read_lock(arch)[0], read_genlock(arch)
@@ -1021,7 +1038,7 @@ def generated_tar(arch):
         fcntl.flock(lf, fcntl.LOCK_EX)       # parallel builds: one makes it, the others use it
         if good():
             return dst
-        with tempfile.TemporaryDirectory(prefix="alpgen-") as out:
+        with gen_dir() as out:
             sha = make_generated(arch, out)
             if sha != want:
                 die("%s: the generated tar made here has sha256 %s, the lock wants %s; it is not used. The lock, its .genlock or the "
@@ -1030,7 +1047,7 @@ def generated_tar(arch):
 
 
 def cmd_generated(arch):
-    with tempfile.TemporaryDirectory(prefix="alpgen-") as out:
+    with gen_dir() as out:
         sha = make_generated(arch, out)
         f = store_generated(arch, out, sha)
         pkgs, held, _ = read_lock(arch)
