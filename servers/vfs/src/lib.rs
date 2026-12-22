@@ -19932,7 +19932,7 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
     // ENOTDIR and broke fd-based traversal — `rm -r`, `du`, GNU fts.
     if let VnodeKind::MountedFile { port, file_id } = kind {
         // Serve mounts with `serve.fastw`: answered from the inode view without the message round trip.
-        if let Some(Some(0)) = fscore::serve::with_fastw(port, |sv| sv.fstat_fid(&FSCORE_HOST, file_id as u64, stat_ptr as u64)) {
+        if let Some(0) = fscore::serve::fstat_fast(port, &FSCORE_HOST, file_id as u64, stat_ptr as u64) {
             *dev_out = Some(mount_dev_by_port(port));
             return ok_reply();
         }
@@ -20882,11 +20882,10 @@ pub mod op {
         let under = |d: &[u8]| path.starts_with(d) && (path.len() == d.len() || path[d.len()] == b'/');
         if under(b"/dev") || under(b"/proc") || under(b"/sys") || is_tmp_path(path) || !reaches_mount_table(path) { return OpenRes::Slow; }
         let Some(rt) = reg().route_port(path) else { return OpenRes::Slow };
-        // Routes that are not direct pay nothing more.
-        if !fscore::serve::port_direct(rt.port) { return OpenRes::Slow; }
         if devtmpfs::on() && devtmpfs::pending() { return OpenRes::Slow; }
         if inotify::armed() || mnt::orphan_dirty() || sched::bpfcg::ATTACHED.load(core::sync::atomic::Ordering::Acquire) != 0 { return OpenRes::Slow; }
         let pid = sched::tgid_of(sched::current_pid());
+        // (A route that is not direct is refused by `with_direct` itself, before anything is counted or opened.)
         let Some(Some(v)) = fscore::serve::with_direct(rt.port, |sv| sv.open_direct(&FSCORE_HOST, path, flags as u64, pid)) else {
             return OpenRes::Slow;
         };
@@ -20956,7 +20955,11 @@ pub mod op {
         let Some(rt) = reg().route_port(path) else { return StatRes::Slow };
         let pid = sched::current_pid();
         let on = fscore::vfast::mode() != 0;
-        let Some(Some((v, sp, rl))) = fscore::serve::with_direct(rt.port, |sv| {
+        let Some(Some((v, sp, rl))) = fscore::serve::with_direct_hit(rt.port, |sv| {
+            // The per-CPU path cache has it: what `stat_direct` would answer, without a reference on the mount.
+            let rel = sv.rel_of(path);
+            sv.stat_peek(&FSCORE_HOST, rel, out as u64).map(|v| Some((v, sv as *const fscore::serve::Serve, if on { rel } else { &path[..0] })))
+        }, |sv| {
             sv.stat_direct(&FSCORE_HOST, path, follow, pid, out as u64)
                 .map(|v| (v, sv as *const fscore::serve::Serve, if on { sv.rel_of(path) } else { &path[..0] }))
         }) else {
