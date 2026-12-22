@@ -1229,12 +1229,14 @@ fn case_kfrag() -> u32 {
         {
             let us = unsafe { socket(2, 2, 0) };
             let da = SockAddrIn { fam: 2, port: 0x2707, addr: 0x0100007f, zero: [0; 8] };
+            // The socket itself may be refused (a clean ENOMEM is a right answer); sendto on it would then say EBADF.
+            if us < 0 { let e = errno(); note("udp socket", okerr(e), format!("errno {e}")); }
             let big = vec![0x5au8; 60000];
-            for _ in 0..30 {
+            for _ in 0..if us < 0 { 0 } else { 30 } {
                 let r = unsafe { sendto(us, big.as_ptr(), big.len(), 0, &da as *const SockAddrIn as *const u8, 16) };
                 if r < 0 { let e = errno(); note("udp sendto", okerr(e) || e == 111, format!("errno {e}")); break; }
             }
-            unsafe { close(us); }
+            if us >= 0 { unsafe { close(us); } }
             if let Some(&c) = socks.get(1) {
                 for _ in 0..8 {
                     let r = unsafe { write(c, big.as_ptr(), big.len()) };
