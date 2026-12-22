@@ -808,7 +808,7 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
     } else {
         std::thread::scope(|s| { for w in 0..2 { let work = &work; s.spawn(move || work(w)); } rounds(); });
     }
-    let few = hit * 100 < N as usize;
+    let few = hit * 2 < N as usize;
     o.say(!few && lost == 0 && short == 0, &format!("{dir} setappend {what}"), how,
           format!("{N} rounds, {hit} with the call running at the fcntl{}: {lost} with bytes lost or not appended, {short} short", if few { " (TOO FEW)" } else { "" }));
     unsafe { close(fd); close(add); }

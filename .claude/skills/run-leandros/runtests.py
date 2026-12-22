@@ -2488,7 +2488,7 @@ def main(argv, _claimed=False):
                 else:
                     # how often a race test met its race: says what the PASS is worth
                     for l in r["output"].splitlines():
-                        if "with the call running at the close" in l: print("    | " + l[:400], flush=True)
+                        if "with the call running at the" in l: print("    | " + l[:400], flush=True)
                 res.write(f"=== {c}: RC={rc} [{r['status']}, {r['secs']}s]\n{r['output']}\n")
                 res.flush()
                 entry["results"].append({"cmd": c, "rc": r["rc"], "status": r["status"],
