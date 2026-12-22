@@ -1197,6 +1197,9 @@ fn case_xfsnofail(path: &str) -> u32 {
     else { fail("xfsnofail", format!("bad={bad} alive={still} entered=+{entered}")) }
 }
 
+/// Name a failed probe and its numbers in one word: the runner's result line carries only the names of failed cases.
+fn knofail_bad(probe: &str, vals: String) { println!("knofail.{}({}): FAIL", probe.replace([' ', ',', ':'], "_"), vals); }
+
 fn case_knofail() -> u32 {
     const KNOB: &str = KFAIL_KNOB;
     if std::fs::metadata(KNOB).is_err() { return fail("knofail", format!("{KNOB} missing (boot with kmem.failinj=1)")); }
@@ -1216,7 +1219,7 @@ fn case_knofail() -> u32 {
         let ok = e == want_e && taken.map_or(dt >= 1, |x| dt == x) && waits.map_or(dw >= 1, |x| dw == x) && ms >= min_ms
             && get(&b, "oom_nofail_taken") >= 0;
         println!("knofail {name}: {} errno={e} taken=+{dt} waits=+{dw} {ms} ms lowest={}", if ok { "ok" } else { "BAD" }, get(&b, "oom_nofail_lowest"));
-        if !ok { bad += 1; }
+        if !ok { bad += 1; knofail_bad(name, format!("errno={e},taken={dt},waits={dw},ms={ms}")); }
     };
     // Pool used: the buddy has no block, the pool serves (orders 3, 1 and a size class).
     step("used order 3", "nofail used 32768", 0, Some(1), Some(0), 0);
@@ -1244,7 +1247,7 @@ fn case_knofail() -> u32 {
         let d = get(&kmem(), "oom_nofail_fragwaits") - a;
         let ok = e == 0 && d == 1;
         println!("knofail frag wait: {} errno={e} fragwaits=+{d}", if ok { "ok" } else { "BAD" });
-        if !ok { extra += 1; }
+        if !ok { extra += 1; knofail_bad("frag wait", format!("errno={e},fragwaits={d}")); }
     }
     // Other CPUs take objects of the class while the scope's refill hands it a pool page (4 KiB: one page = one object).
     for (name, c) in [("race class 4096", "nofail race 4096 4000"), ("race atomic 4096", "nofail raceat 4096 4000"), ("race class 2048", "nofail race 2048 1000")] {
@@ -1263,7 +1266,7 @@ fn case_knofail() -> u32 {
         let dt = get(&b, "oom_nofail_taken") - get(&a, "oom_nofail_taken");
         let ok = r == [0, 0] && dt == 2 && get(&b, "oom_nofail_scopes") == 0;
         println!("knofail two owners: {} errno={r:?} taken=+{dt} scopes={}", if ok { "ok" } else { "BAD" }, get(&b, "oom_nofail_scopes"));
-        if !ok { extra += 1; }
+        if !ok { extra += 1; knofail_bad("two owners", format!("errno={}/{},taken={dt},scopes={}", r[0], r[1], get(&b, "oom_nofail_scopes"))); }
     }
     // A task killed inside a scope: the kill waits for the end of the scope, the slot is released.
     {
@@ -1278,7 +1281,7 @@ fn case_knofail() -> u32 {
                 let after = get(&kmem(), "oom_nofail_scopes");
                 let ok = live == 1 && after == 0 && ms >= 1400 && st.is_ok();
                 println!("knofail kill in scope: {} live={live} after={after} {ms} ms status={:?}", if ok { "ok" } else { "BAD" }, st.ok());
-                if !ok { extra += 1; }
+                if !ok { extra += 1; knofail_bad("kill in scope", format!("live={live},after={after},ms={ms}")); }
             }
             Err(e) => { println!("knofail kill in scope: BAD spawn {e}"); extra += 1; }
         }
@@ -1296,7 +1299,7 @@ fn case_knofail() -> u32 {
                 let after = get(&kmem(), "oom_nofail_scopes");
                 let ok = if hold { live == 1 && after == 0 && ms >= 1400 } else { live == 1 && after == 1 && ms < 1400 } && st.is_ok();
                 println!("knofail exit_group {name}: {} live={live} after={after} {ms} ms", if ok { "ok" } else { "BAD" });
-                if !ok { *extra += 1; }
+                if !ok { *extra += 1; knofail_bad(&format!("exit_group {name}"), format!("live={live},after={after},ms={ms}")); }
             }
             Err(e) => { println!("knofail exit_group {name}: BAD spawn {e}"); *extra += 1; }
         }
