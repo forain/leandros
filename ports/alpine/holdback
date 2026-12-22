@@ -1,0 +1,3 @@
+# One line per package that must stay at its locked version while Alpine moves on (scripts/alpine-pins.py follow):
+#   <package> <YYYY-MM-DD> <reason>
+# The package keeps the version the lock has now. Every follow report lists the line until it is removed.

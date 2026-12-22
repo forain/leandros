@@ -18,8 +18,8 @@ Alpine APKINDEX (main + community) and writes ports/alpine/<arch>.lock:
   held <dep> <requirer>
   generated <sha256 of the generated tar>
 
-fetch (offline when the cache is warm) downloads cache misses, verifies the
-sha256 and the control checksum, and unpacks each .apk once into
+fetch (offline when the cache is warm) downloads cache misses (fetch_pinned: cache, then the package repository;
+scripts/alpine-pins.py check lists the pins Alpine no longer serves, follow moves every lock to what it serves), verifies the sha256 and the control checksum, and unpacks each .apk once into
 <cache>/<arch>/x/<sha256>/. The cache is ~/.cache/leandros/apk
 ($LEANDROS_APK_CACHE). The mirror is trusted over TLS at refresh time only;
 afterwards the lock's sha256 is the pin.
@@ -98,20 +98,17 @@ def adir(arch):
     return d
 
 
-def download(url, dest, sha256=None):
-    """Fetch url to dest. The temp name is per pid (concurrent builds share the cache), the bytes are checked
-    against sha256 when given, and only then renamed into place (atomic): a half or wrong file never appears."""
+def try_download(url, dest):
+    """Fetch url into dest (atomic); returns None, or the last exception."""
     last = None
-    part = "%s.part.%d" % (dest, os.getpid())
+    part = "%s.part.%d" % (dest, os.getpid())   # parallel builds share the cache
 
     def fetch():
-        h = hashlib.sha256()
         with urllib.request.urlopen(url, timeout=60) as r, open(part, "wb") as f:
-            for blk in iter(lambda: r.read(1 << 20), b""):
-                h.update(blk)
-                f.write(blk)
-        if sha256 and h.hexdigest() != sha256:
-            raise ValueError("sha256 %s != %s" % (h.hexdigest(), sha256))
+            shutil.copyfileobj(r, f)
+            want = r.headers.get("Content-Length")
+            if want is not None and f.tell() != int(want):
+                raise OSError("short read: %d of %s bytes" % (f.tell(), want))
         os.replace(part, dest)
 
     # netretry retries only transient failures (DNS, connect, timeout, 429/5xx) with backoff;
@@ -119,14 +116,80 @@ def download(url, dest, sha256=None):
     for _ in range(3):
         try:
             netretry.retry(fetch, url)
-            return
+            return None
         except Exception as e:  # noqa: BLE001
             last = e
-            if getattr(e, "code", 0) == 404:
-                break
+            if getattr(e, "code", 0) == 404 or netretry.is_transient(e) or _no_file(e):
+                break               # gone, or netretry already used its attempts
     if os.path.exists(part):
         os.unlink(part)
-    die("cannot fetch %s (%s)%s" % (url, last, "; rerun refresh" if getattr(last, "code", 0) == 404 else ""))
+    return last
+
+
+def _no_file(e):
+    return isinstance(getattr(e, "reason", None), FileNotFoundError)   # file:// URL
+
+
+def download(url, dest):
+    """Unpinned files (indexes) and refresh; a pinned .apk goes through fetch_pinned()."""
+    last = try_download(url, dest)
+    if last is not None:
+        die("cannot fetch %s (%s)%s" % (url, last, "; rerun refresh" if getattr(last, "code", 0) == 404 else ""))
+
+
+# ---- pinned packages ------------------------------------------------------------------------
+class NoProvider(SystemExit):
+    """resolve(): `req` depends on `dep` and no package of the index provides it (a plain exit message otherwise)."""
+    def __init__(self, req, dep):
+        super().__init__("alpine-lock: %s: dependency %s has no provider (add to ports/alpine/held if the base provides it)" % (req, dep))
+        self.req, self.dep = req, dep
+
+
+class PinGone(SystemExit):
+    """No source has the pinned bytes. Uncaught it ends the build with its message, like die()."""
+
+
+def fetch_pinned(arch, p, lock=None):
+    """Path of the cached .apk of a lock entry. The lock's sha256 decides: the cache, then the package repository; a file
+    with another hash is never used and never reaches the cache. Raises PinGone when nobody has it."""
+    f, want = apk_path(arch, p), p["sha256"]
+    tried = []
+    if os.path.exists(f):
+        got = sha256_file(f)
+        if got == want:
+            return f
+        tried.append(("cache", "sha256 %s" % got))
+        print("alpine-lock: cached %s has sha256 %s, the lock wants %s; fetching it again" % (apk_name(p), got, want), file=sys.stderr)
+    tmp = "%s.new.%d" % (f, os.getpid())
+    url = "%s/%s" % (repo_url(p["repo"], arch), apk_name(p))
+    err = try_download(url, tmp)
+    if err is None:
+        got = sha256_file(tmp)
+        if got == want:
+            os.replace(tmp, f)
+            return f
+        os.unlink(tmp)
+        err = "wrong file: sha256 %s" % got
+    tried.append((url, err))
+    if os.path.exists(f) and sha256_file(f) != want:
+        os.unlink(f)
+    lock = lock or "%s.lock" % arch
+    raise PinGone("""alpine-lock: %s (%s, %s) cannot be fetched with the pinned sha256 %s
+%s
+  Alpine edge deletes a version when the next one is published, and the cache does not have it.
+  Run `scripts/alpine-pins.py follow` to move every lock to what Alpine serves now (a normal build-all.sh does that by
+  itself; LEANDROS_APK_LOCKED=1, used by the farm and the merge queue, builds the committed lock as it is and stops here).
+  `scripts/alpine-pins.py check` lists every pin Alpine no longer serves.""" % (
+        apk_name(p), arch, lock, want, "\n".join("  - %s: %s" % t for t in tried)))
+
+
+def index_entry(arch, p):
+    """An index-style record ({name, ver, repo, C, deps, prov, iif, k}) of a LOCKED package, read from its cached .apk
+    (its own .PKGINFO): follow keeps such a package when the index offers nothing that fits."""
+    info = pkginfo(fetch_pinned(arch, p))
+    return {"name": p["name"], "ver": p["ver"], "repo": p["repo"], "C": p["C"], "deps": info.get("depend", []),
+            "prov": info.get("provides", []), "iif": info.get("install_if", []),
+            "k": int((info.get("provider_priority") or ["0"])[0]), "kept": True}
 
 
 # ---- versions (apk order, close enough) -------------------------------------
@@ -301,7 +364,7 @@ def resolve(idx, world, held):
             heldrec.append((dep, req))
             return
         if not cands:
-            die("%s: dependency %s has no provider (add to ports/alpine/held if the base provides it)" % (req, dep))
+            raise NoProvider(req, dep)
         names = sorted({p["name"] for p, _ in cands})
         pick = None
         have = [n for n in names if n in chosen]
@@ -531,7 +594,7 @@ def cmd_match(arch):
     warn = []
     try:
         idx = load_index(arch, True)
-    except Exception:
+    except (Exception, SystemExit):   # only feeds the warning; die() raises SystemExit
         idx = {}
     for n, v in sorted(held.items()):
         base = n[:-len("-leandros")] if n.endswith("-leandros") else n
@@ -611,14 +674,13 @@ def cmd_fetch(arch, verify_only=False):
     pkgs, _, _ = read_lock(arch)
     for n, p in sorted(pkgs.items()):
         f = apk_path(arch, p)
-        if not os.path.exists(f):
-            if verify_only:
+        if verify_only:
+            if not os.path.exists(f):
                 die("%s missing from the cache" % apk_name(p))
-            download("%s/%s" % (repo_url(p["repo"], arch), apk_name(p)), f, p["sha256"])
-        got = sha256_file(f)
-        if got != p["sha256"]:
-            os.unlink(f)
-            die("%s: sha256 %s != lock %s (cache entry removed)" % (apk_name(p), got, p["sha256"]))
+            if sha256_file(f) != p["sha256"]:
+                die("%s: sha256 in the cache differs from the lock %s; run fetch" % (apk_name(p), p["sha256"]))
+        else:
+            fetch_pinned(arch, p)
         c, scripts = control_info(f)
         if c != p["C"] or scripts != p["scripts"]:
             die("%s: control data differs from the lock" % apk_name(p))
@@ -644,11 +706,7 @@ def cmd_mirror(arch):
     for name, p in sorted(pkgs.items()):
         if p["repo"] != "leandros":
             continue
-        f = apk_path(arch, p)
-        if not os.path.exists(f):
-            download("%s/%s" % (repo_url("leandros", arch), apk_name(p)), f)
-        if sha256_file(f) != p["sha256"]:
-            die("%s: sha256 differs from the lock" % apk_name(p))
+        f = fetch_pinned(arch, p)
         shutil.copyfile(f, os.path.join(d, apk_name(p)))
         n += 1
     print("%s: leandros index + %d package(s) mirrored to %s" % (arch, n, d))
@@ -717,8 +775,9 @@ python3 /s/alpine-lock.py _tar /G /out/generated.tar
 
 
 def cmd_generated(arch):
-    if not shutil.which("docker"):
-        die("no container tool (docker) available for --generated")
+    ct = shutil.which("docker") or shutil.which("podman")
+    if not ct:
+        die("no container tool (docker or podman) available for --generated")
     pkgs, held, _ = read_lock(arch)
     out = tempfile.mkdtemp(prefix="alpgen-")
     try:
@@ -727,10 +786,10 @@ def cmd_generated(arch):
         make_stub_apk(os.path.join(out, "leandros-held-1-r0.apk"), _held_provides(arch))
         cmd_fetch(arch)
         r = subprocess.run(
-            ["docker", "run", "--rm", "--name", "apkpkgs-gen-" + arch, "--pids-limit", "512", "--platform", DOCKER_PLATFORM[arch],
+            [ct, "run", "--rm", "--name", "apkpkgs-gen-" + arch, "--pids-limit", "512", "--platform", DOCKER_PLATFORM[arch],
              "-v", os.path.join(adir(arch), REL) + ":/pkgs:ro", "-v", out + ":/out", "-v", HERE + ":/s:ro",
              "-v", os.path.join(ROOT, "ports", "firefox", "icons.txt") + ":/icons.txt:ro",
-             "alpine:" + REL.lstrip("v"), "sh", "-c", CONTAINER_SH])
+             ("docker.io/library/" if ct.endswith("podman") else "") + "alpine:" + REL.lstrip("v"), "sh", "-c", CONTAINER_SH])
         if r.returncode:
             die("container run failed (%d)" % r.returncode)
         tpath = os.path.join(out, "generated.tar")

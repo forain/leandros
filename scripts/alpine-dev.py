@@ -38,13 +38,22 @@ def out_of_step(n, ver, q, lock):
     return [(b, lock[b]["ver"]) for b in bases(q) if b in lock and lock[b]["ver"] != ver]
 
 
-def cmd_lock(arch):
-    lock, _, _ = lk.read_lock(arch)
-    idx = lk.load_index(arch, True)
+def dev_entries(arch, lock, idx, old=None, behind=None):
+    """{name: pin} of ports/alpine/devworld for the index `idx`. A -dev package whose base package is locked at another
+    version is an error, unless `old` (the current devlock) still has it: then the old pin stays and its name goes into
+    `behind` (our own package is behind Alpine's)."""
     out = {}
     for n in lk.read_list(os.path.join(lk.ADIR, "devworld")):
         q = idx.get(n) or lk.die("devworld package %s is not in the index" % n)
-        for b, v in out_of_step(n, q["ver"], q, lock):
+        off = out_of_step(n, q["ver"], q, lock)
+        if off and old is not None and n in old:
+            behind.append("%s %s: Alpine has %s %s, locked %s %s" % (n, old[n]["ver"], n, q["ver"], off[0][0], off[0][1]))
+            out[n] = old[n]
+            continue
+        if old is not None and n in old and old[n]["ver"] == q["ver"] and old[n]["C"] == q["C"]:
+            out[n] = old[n]                       # same version, same hash: the entry stays
+            continue
+        for b, v in off:
             lk.die("%s %s is out of step with locked %s %s; refresh the lock" % (n, q["ver"], b, v))
         e = {"name": n, "ver": q["ver"], "repo": q["repo"], "C": q["C"], "sha256": "", "scripts": []}
         f = lk.apk_path(arch, e)
@@ -57,11 +66,27 @@ def cmd_lock(arch):
         if e["scripts"]:
             lk.die("%s has maintainer scripts" % n)
         out[n] = e
+    return out
+
+
+def write_devlock(arch, out):
+    text = "# release %s\n# build-time -dev packages for the cross sysroot; scripts/alpine-dev.py lock\n" % lk.REL
+    for n in sorted(out):
+        p = out[n]
+        text += "pkg %s %s %s %s %s -\n" % (n, p["ver"], p["repo"], p["C"], p["sha256"])
+    try:
+        if open(devlock_path(arch)).read() == text:
+            return                    # same versions and hashes: the file stays as it is
+    except OSError:
+        pass
     with open(devlock_path(arch), "w") as f:
-        f.write("# release %s\n# build-time -dev packages for the cross sysroot; scripts/alpine-dev.py lock\n" % lk.REL)
-        for n in sorted(out):
-            p = out[n]
-            f.write("pkg %s %s %s %s %s -\n" % (n, p["ver"], p["repo"], p["C"], p["sha256"]))
+        f.write(text)
+
+
+def cmd_lock(arch):
+    lock, _, _ = lk.read_lock(arch)
+    out = dev_entries(arch, lock, lk.load_index(arch, True))
+    write_devlock(arch, out)
     print("%s: %d -dev packages" % (arch, len(out)))
 
 
@@ -80,27 +105,19 @@ def read_devlock(arch):
 def trees(arch):
     """[(pkg, extracted dir)] : the -dev packages and the locked runtime packages they pair with."""
     lock, dev = read_devlock(arch)
-    idx = lk.load_index(arch, True)
-    if any(n not in idx for n in dev):   # a cached index older than the devlock (new package published since)
-        idx = lk.load_index(arch, False)
     want = {}
     for n, p in dev.items():
-        f = lk.apk_path(arch, p)
-        if not os.path.exists(f):
-            lk.download("%s/%s" % (lk.repo_url(p["repo"], arch), lk.apk_name(p)), f)
-        if lk.sha256_file(f) != p["sha256"]:
-            sys.exit("alpine-dev: %s sha256 differs from %s" % (lk.apk_name(p), devlock_path(arch)))
-        for b, v in out_of_step(n, p["ver"], idx[n], lock):   # a stale devlock must not stage headers of another version than the image's libraries
-            sys.exit("alpine-dev: %s %s in %s is out of step with locked %s %s; run alpine-dev.py lock %s" % (n, p["ver"], devlock_path(arch), b, v, arch))
+        f = lk.fetch_pinned(arch, p, arch + ".devlock")
         want[n] = p
-        for b in bases(idx[n]):
+        q = {"deps": lk.pkginfo(f).get("depend", [])}   # the pinned package's own metadata, not today's index
+        for b, v in out_of_step(n, p["ver"], q, lock):   # a stale devlock must not stage headers of another version than the image's libraries
+            sys.exit("alpine-dev: %s %s in %s is out of step with locked %s %s; run alpine-dev.py lock %s" % (n, p["ver"], devlock_path(arch), b, v, arch))
+        for b in bases(q):
             if b in lock:
                 want[b] = lock[b]
     for n, p in lock.items():  # fetch the runtime halves the same way the image does
         if n in want:
-            f = lk.apk_path(arch, p)
-            if not os.path.exists(f):
-                lk.download("%s/%s" % (lk.repo_url(p["repo"], arch), lk.apk_name(p)), f)
+            lk.fetch_pinned(arch, p)
     return [(n, lk.extract_one(arch, want[n])) for n in sorted(want)]
 
 

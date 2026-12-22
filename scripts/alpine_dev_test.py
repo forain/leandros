@@ -33,10 +33,10 @@ def run(dev_ver, lock_ver):
     lock = {"libinput": {"name": "libinput", "ver": lock_ver, "repo": "community", "C": "Q1y", "sha256": "0", "scripts": []}}
     idx = {"libinput-dev": {"deps": ["libinput=" + dev_ver, "so:libc.musl-x86_64.so.1"]}}
     ad.read_devlock = lambda arch: (lock, dev)
-    ad.lk.load_index = lambda arch, cached: idx
+    ad.lk.pkginfo = lambda path: {"depend": idx["libinput-dev"]["deps"]}
     ad.lk.apk_path = lambda arch, p: f if p["name"] == "libinput-dev" else os.path.join(tmp, "none.apk")
     ad.lk.extract_one = lambda arch, p: "/x/" + p["name"]
-    ad.lk.download = lambda *a: None
+    ad.lk.fetch_pinned = lambda arch, p, lock=None: f
     try:
         return [n for n, _ in ad.trees("x86_64")]
     except SystemExit as e:
