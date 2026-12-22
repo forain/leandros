@@ -1521,6 +1521,60 @@ fn case_failinj() -> u32 {
     if status == 0 && er == 0 { pass("failinj", m) } else { fail("failinj", m) }
 }
 
+/// oomtest openbench: ns per call of open+close, fstat and stat of a cached file on the root mount, from 1 process and from one
+/// process per CPU (each with a file of its own; the mount's shared state is what they share). Median of 9 rounds of 200 ms.
+/// Timing only (perfhost.sh), no verdict.
+fn case_openbench() {
+    use std::os::unix::fs::MetadataExt;
+    let cpus = thread::available_parallelism().map_or(1, |n| n.get());
+    let path = |i: usize| format!("/home/.openbench{i}");
+    for i in 0..cpus { let _ = std::fs::write(path(i), b"x"); }
+    let round = |n: usize, op: usize| -> f64 {
+        let mut p = [0i32; 2];
+        unsafe { pipe(p.as_mut_ptr()); }
+        let mut pids = Vec::new();
+        for i in 0..n {
+            let pid = unsafe { fork() };
+            if pid == 0 {
+                let name = std::ffi::CString::new(path(i)).unwrap();
+                let f = std::fs::File::open(path(i)).unwrap();
+                let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
+                let mut st = [0u64; 64];
+                let (t, mut k) = (Instant::now(), 0u64);
+                let ns = loop {
+                    for _ in 0..64 {
+                        match op {
+                            0 => unsafe { close(open(name.as_ptr(), 0, 0)); },
+                            1 => unsafe { fstat(fd, st.as_mut_ptr() as *mut u8); },
+                            _ => { let _ = std::hint::black_box(std::fs::metadata(path(i)).map(|m| m.ino())); }
+                        }
+                    }
+                    k += 64;
+                    let e = t.elapsed().as_nanos() as u64;
+                    if e >= 200_000_000 { break e * 1000 / k; }
+                };
+                unsafe { write(p[1], &ns as *const u64 as *const u8, 8); _exit(0); }
+            }
+            pids.push(pid);
+        }
+        let mut sum = 0u64;
+        for _ in 0..n { let mut v = 0u64; unsafe { read(p[0], &mut v as *mut u64 as *mut u8, 8); } sum += v; }
+        for pid in pids { reap(pid); }
+        unsafe { close(p[0]); close(p[1]); }
+        sum as f64 / n as f64 / 1000.0
+    };
+    let mut line = "BENCH".to_string();
+    for (op, name) in ["openclose", "fstat", "stat"].iter().enumerate() {
+        for (n, tag) in [(1, "one"), (cpus, "all")] {
+            let mut v: Vec<f64> = (0..9).map(|_| round(n, op)).collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            line += &format!(" {name}_{tag}={:.1}", v[4]);
+        }
+    }
+    println!("{line}");
+    for i in 0..cpus { let _ = std::fs::remove_file(path(i)); }
+}
+
 /// Perf gate for the kfail knob (disarmed cost): best-of-5 ns per op of open+close, stat and a pipe write+read
 /// (each allocates on the kernel heap). `oomtest bench` prints `BENCH open_close=<ns> stat=<ns> pipe=<ns>`.
 /// Kernel allocator A/B microbench (lane kallocpol): best-of-5 ns per op of syscalls that allocate and free kernel
@@ -1639,6 +1693,7 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("knofail-linger") { std::process::exit(knob_cmd("nofail linger 1500")); }
     if std::env::args().nth(1).as_deref() == Some("bench") { case_bench(); return; }
     if std::env::args().nth(1).as_deref() == Some("abench") { case_abench(); return; }
+    if std::env::args().nth(1).as_deref() == Some("openbench") { case_openbench(); return; }
     if std::env::args().nth(1).as_deref() == Some("kfail-leaf") { kfail::leaf(&std::env::args().skip(2).collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("kfail") {
         let f = kfail::run(std::env::args().nth(2).as_deref());
