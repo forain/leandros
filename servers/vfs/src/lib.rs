@@ -2024,6 +2024,10 @@ impl PosGuard {
     /// its iovecs so the vector lands as one contiguous append, as POSIX requires.
     #[inline]
     pub fn append_key(&self) -> Option<u32> { self.append }
+    /// The append argument (`ap`) of a VFS_WRITE under this guard: the write appends exactly when the append lock was
+    /// taken, whatever another thread or process does to O_APPEND after that.
+    #[inline]
+    pub fn append_arg(&self) -> u64 { if self.append.is_some() { 2 } else { 1 } }
 }
 impl core::ops::Deref for PosGuard { type Target = FileRef; #[inline] fn deref(&self) -> &FileRef { &self.file } }
 
@@ -2052,7 +2056,7 @@ pub fn fd_pos_lock(pid: u32, fd: usize, dir: bool) -> Result<(PosGuard, bool), i
             let multi = t.multi;
             let e = &t.fds[fd];
             let nb = e.flags & O_NONBLOCK != 0;
-            if multi || is_file(&e.kind) { return pos_enter(&mut tbls, fd, dir).map(|g| (g, nb)); }
+            if multi || is_file(&e.kind) { return pos_enter(&mut tbls, sched::tgid_of(pid), fd, dir).map(|g| (g, nb)); }
             return Ok((PosGuard::none(), nb));
         }
     }
@@ -2061,7 +2065,7 @@ pub fn fd_pos_lock(pid: u32, fd: usize, dir: bool) -> Result<(PosGuard, bool), i
 
 /// [`fd_pos_lock`] of the open descriptor `fd` of the table locked in `tbls`, which it unlocks before it waits.
 #[inline(always)]
-fn pos_enter(tbls: &mut TblSlot, fd: usize, dir: bool) -> Result<PosGuard, isize> {
+fn pos_enter(tbls: &mut TblSlot, tgid: u32, fd: usize, dir: bool) -> Result<PosGuard, isize> {
     let t = tbls.get();
     let multi = t.multi;
     let e = &t.fds[fd];
@@ -2072,19 +2076,28 @@ fn pos_enter(tbls: &mut TblSlot, fd: usize, dir: bool) -> Result<PosGuard, isize
     if multi { g.file = FileRef::new(e, true); }
     let l = if is_file(&e.kind) { ofd::pos_of_id(e.ofd) } else { None };
     tbls.release();
-    if let Some(l) = l { g._lock = pos_lock_of(&e.kind, l)?; }
+    if let Some(l) = l { g.lock(tgid, fd, &e, l)?; }
     Ok(g)
 }
 
-/// The lock `l` of a file of `kind`; nothing for a FUSE stream. The description stays: this call has a reference
-/// ([`FileRef`]), or a descriptor that nobody else can close.
-fn pos_lock_of(kind: &VnodeKind, l: &'static ofd::PosLock) -> Result<ofd::PosGuard, isize> {
-    if let VnodeKind::MountedFile { port, file_id } = *kind {
-        if fscore::fast::remote(port) && fscore::fast::open_flags(port, file_id as u64) & fscore::OpenFlags::STREAM != 0 {
-            return Ok(ofd::PosGuard::NONE);
+impl PosGuard {
+    /// Take the lock `l` of the open file `e`; nothing for a FUSE stream. The description stays: this call has a reference
+    /// ([`FileRef`]), or a descriptor that nobody else can close. Linux reads O_APPEND after this lock: it may have changed
+    /// during the wait. A number that names something else by now says nothing about this file.
+    fn lock(&mut self, tgid: u32, fd: usize, e: &FdEntry, l: &'static ofd::PosLock) -> Result<(), isize> {
+        if let VnodeKind::MountedFile { port, file_id } = e.kind {
+            if fscore::fast::remote(port) && fscore::fast::open_flags(port, file_id as u64) & fscore::OpenFlags::STREAM != 0 { return Ok(()); }
         }
+        let (g, waited) = ofd::pos_lock(l).ok_or(-4isize)?;
+        self._lock = g;
+        if waited {
+            let mut tbls = TblSlot::new();
+            if let Some(t) = find_tbl(tgid, &mut tbls) {
+                if t.fds.used(fd) && t.fds[fd].ofd == e.ofd { self.append = append_key_of(&t.fds[fd]); }
+            }
+        }
+        Ok(())
     }
-    ofd::pos_lock(l).ok_or(-4)
 }
 
 /// [`fd_pos_lock`] for a call that already has its file `r`; what to work on then: [`PosGuard::on`].
@@ -2093,7 +2106,7 @@ pub fn fd_pos_lock_on(pid: u32, fd: usize, r: &FileRef) -> Result<PosGuard, isiz
     let mut g = PosGuard::none();
     if let Some(e) = &r.e {
         g.append = append_key_of(e);
-        if let Some(l) = ofd::pos_of_id(e.ofd) { g._lock = pos_lock_of(&e.kind, l)?; }
+        if let Some(l) = ofd::pos_of_id(e.ofd) { g.lock(sched::tgid_of(pid), fd, e, l)?; }
     }
     Ok(g)
 }
@@ -2112,7 +2125,7 @@ pub fn lseek(pid: u32, fd: usize, off: u64, whence: usize) -> isize {
         return reply_val(&lseek_in(&mut tbls, tgid, fd, off as i64, whence as u32, None)) as isize;
     }
     let g = if alone { PosGuard::none() } else {
-        match pos_enter(&mut tbls, fd, false) { Ok(g) => g, Err(e) => return e }
+        match pos_enter(&mut tbls, tgid, fd, false) { Ok(g) => g, Err(e) => return e }
     };
     tbls.release();
     seek_file(pid, fd, &kind, &g, off, whence)

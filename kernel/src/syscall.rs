@@ -8704,7 +8704,7 @@ fn console_writev_from_user(pid: u32, fd: usize, iov_ptr: usize, iovcnt: usize) 
 /// write(2) on a pipe or FIFO whose last reader is gone: EPIPE, and SIGPIPE to
 /// the writing thread (default action kills it; SIG_IGN or a blocked signal
 /// leaves only the EPIPE, as on Linux).
-fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, held: Option<&vfs::FileRef>) -> isize {
+fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::FileRef, u64)>) -> isize {
     let mut r = sys_write_inner(fd, buf_ptr, count, held);
     while r == FD_MOVED { r = sys_write_inner(fd, buf_ptr, count, held); }
     sigpipe_if(fd, r, 0)
@@ -8730,8 +8730,8 @@ fn sigpipe_if(fd: usize, r: isize, flags: usize) -> isize {
 /// something else while it waited (`vfs::fd_moved`): begin again. Never returned to user space.
 const FD_MOVED: isize = -1012;
 
-/// `held`: the caller (writev) holds the position and append locks, and this is the open file.
-fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<&vfs::FileRef>) -> isize {
+/// `held`: the caller (writev) holds the position and append locks; the open file, and `PosGuard::append_arg`.
+fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::FileRef, u64)>) -> isize {
     let count = rw_clamp(buf_ptr, count);
     if count == 0 { return 0; }
 
@@ -8742,7 +8742,7 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<&vfs::F
     // never-touched page (e.g. a .rodata string of a demand-paged binary).
     prefault_user(buf_ptr, pipe_prefault_len(current_pid(), fd, count, true));
     let pid = current_pid();
-    let is_file = held.map_or(false, |r| r.is_held()); // then the number says nothing
+    let is_file = held.map_or(false, |r| r.0.is_held()); // then the number says nothing
     match fd {
         // Only take the serial fast path if this fd hasn't been dup2'd to a
         // real VFS target (e.g. Command::output()'s pipe capture) — otherwise
@@ -8774,23 +8774,23 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<&vfs::F
 
         _ => {
             trace_fd_route(fd, "vfs");
-            if let Some(r) = held {
+            if let Some((r, ap)) = held {
                 let nonblock = r.flags().map_or_else(|| vfs::fd_nonblock(pid, fd), |f| f & 0o4000 != 0);
-                return vfs_write(pid, fd, r, nonblock, buf_ptr, count);
+                return vfs_write(pid, fd, r, ap, nonblock, buf_ptr, count);
             }
             // The guard stays where the lookup wrote it: moving it out would be block copies in every pipe write.
             let got = vfs::fd_pos_lock(pid, fd, false);
             let (g, nonblock) = match &got { Ok((g, nb)) => (g, *nb), Err(e) => return *e };
             let _append = append_lock_for(g).map(|m| m.lock());
-            let r = vfs_write(pid, fd, g, nonblock, buf_ptr, count);
+            let r = vfs_write(pid, fd, g, g.append_arg(), nonblock, buf_ptr, count);
             if r == -9 && vfs::fd_moved(pid, fd, g) { FD_MOVED } else { r }
         }
     }
 }
 
-/// The write itself, on the open file `file`; blocks as `nonblock` says.
-fn vfs_write(pid: u32, fd: usize, file: &vfs::FileRef, nonblock: bool, buf_ptr: usize, count: usize) -> isize {
-    let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, count as u64]);
+/// The write itself, on the open file `file`; appends as `ap` says (`PosGuard::append_arg`), blocks as `nonblock` says.
+fn vfs_write(pid: u32, fd: usize, file: &vfs::FileRef, ap: u64, nonblock: bool, buf_ptr: usize, count: usize) -> isize {
+    let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, count as u64, ap]);
     // A full pipe answers EAGAIN. Blocking fds must wait for the reader
     // to drain rather than surface it (mirroring the EAGAIN loop in
     // sys_read), or any pipeline carrying more than one ring's worth of
@@ -8804,14 +8804,14 @@ fn vfs_write(pid: u32, fd: usize, file: &vfs::FileRef, nonblock: bool, buf_ptr: 
         while done < count {
             let rem = count - done;
             prefault_user(buf_ptr + done, rem.min(vfs::PIPE_RING_SIZE));
-            let m = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, (buf_ptr + done) as u64, rem as u64]);
+            let m = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, (buf_ptr + done) as u64, rem as u64, ap]);
             let mut n = block_until_ready(false,
                 || vfs_reply_val(&vfs::handle_held(&m, pid, file)),
                 || vfs_block_hint(pid, fd, file, true));
             if n == -14 || n == 0 {
                 // Unreadable tail: write the readable prefix (slow path only).
                 let (n2, _, short) = write_retry_prefix(n, buf_ptr + done, rem, &mut |l| {
-                    let m2 = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, (buf_ptr + done) as u64, l as u64]);
+                    let m2 = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, (buf_ptr + done) as u64, l as u64, ap]);
                     block_until_ready(false,
                         || vfs_reply_val(&vfs::handle_held(&m2, pid, file)),
                         || vfs_block_hint(pid, fd, file, true))
@@ -8833,7 +8833,7 @@ fn vfs_write(pid: u32, fd: usize, file: &vfs::FileRef, nonblock: bool, buf_ptr: 
         // PROT_NONE tail writes the readable prefix (short count),
         // EFAULT only for 0 bytes. Computed only after the copy failed.
         return write_retry_prefix(r, buf_ptr, count, &mut |l| {
-            let m2 = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, l as u64]);
+            let m2 = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, l as u64, ap]);
             block_until_ready(nonblock,
                 || vfs_reply_val(&vfs::handle_held(&m2, pid, file)),
                 || vfs_block_hint(pid, fd, file, true))
@@ -9196,7 +9196,7 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
         if len == 0 { if taken == MAX_RW_COUNT { break; } continue; }
         if sock_skip >= len { sock_skip -= len; continue; }
         base += sock_skip; len -= sock_skip; sock_skip = 0;
-        let n = sys_write_impl(fd, base, len, Some(file));
+        let n = sys_write_impl(fd, base, len, Some((file, pos.append_arg())));
         if n == -9 && total == 0 && vfs::fd_moved(pid, fd, file) { return FD_MOVED; }
         if n < 0 { return if total > 0 { total } else { n }; }
         total = total.saturating_add(n);
