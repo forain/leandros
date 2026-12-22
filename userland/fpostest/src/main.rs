@@ -13,6 +13,7 @@
 //!   seekread         half the workers seek, half read: the ranges do not overlap and add up
 //!   mapread          one worker reads with read(2) while the others map the file through the same descriptor
 //!   pread, pwrite    at offsets of their own, all on one descriptor: the right bytes, and the position stays
+//!   pwritesync       the same with O_DSYNC, which takes another way through the kernel (few records)
 //!   closerace        a thread closes the descriptor and opens another file while a second one reads or writes with it:
 //!                    the late call neither moves the position of the new file nor reads or writes the new file
 //!   getdents         every name of a directory exactly once
@@ -23,7 +24,6 @@
 //!        fpostest -r <file>...      only the reading cases, on a file of any content (read-only file systems)
 //!        fpostest -d <dir>...       only getdents, on an existing directory
 //!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory (root)
-//!        fpostest -L <dir>...       the same, the file opened with O_DSYNC (the write takes another way in the kernel)
 //!        fpostest -b <dir>          cost of read, write and lseek with nobody else at it (`BENCH alone_read1=...`, ns)
 //!        fpostest -x <file|fd> [how]  read it once from every thread and end (fusetest: a file that never answers).
 //!                                   how: after 0.3 s, with the threads still in read, the first thread does `exit`
@@ -329,13 +329,15 @@ fn seek_case(o: &mut Out, dir: &str, case: &str, procs: bool, how: &str) {
 /// `dev`: do it on this block device of at least RECS records instead of a file.
 fn at_case(o: &mut Out, dir: &str, case: &str, dev: Option<&str>, procs: bool, how: &str) {
     let sh = Shared::new(RECS);
-    let wr = case == "pwrite";
+    let wr = case != "pread";
+    let sync = case == "pwritesync";
+    let n = if sync { 400 } else { RECS };
     let p = dev.map_or_else(|| format!("{dir}/{}", if wr { "fpos-dst" } else { "fpos-src" }), String::from);
-    let fd = if dev.is_some() { opn(&p, O_RDWR) } else if wr { opn(&p, O_RDWR | O_CREAT | O_TRUNC) } else { opn(&p, O_RDONLY) };
+    let fd = if dev.is_some() { opn(&p, O_RDWR) } else if wr { opn(&p, O_RDWR | O_CREAT | O_TRUNC | if sync { O_DSYNC } else { 0 }) } else { opn(&p, O_RDONLY) };
     let start = unsafe { lseek(fd, 777 * REC as i64, 0) };
     together(&sh, procs, &|w| {
         let mut b = [0u8; REC];
-        for i in (w..RECS).step_by(WORKERS) {
+        for i in (w..n).step_by(WORKERS) {
             let r = if wr { b = rec(i as u64); unsafe { pwrite(fd, b.as_ptr(), REC, (i * REC) as i64) } }
                     else { unsafe { pread(fd, b.as_mut_ptr(), REC, (i * REC) as i64) } };
             sh.ctl(4).fetch_add(1, SeqCst);
@@ -347,12 +349,12 @@ fn at_case(o: &mut Out, dir: &str, case: &str, dev: Option<&str>, procs: bool, h
     unsafe { close(fd); }
     if wr {
         let all = slurp(&p);
-        if all.len() != RECS * REC { println!("  {dir} {case} {how}: file has {} bytes, written {}", all.len(), RECS * REC); sh.broken(); }
-        for (i, c) in all.chunks_exact(REC).enumerate() { if i < RECS && rec_no(c) == Some(i as u64) { sh.seen(i).fetch_add(1, SeqCst); } else { sh.broken(); } }
+        if all.len() != n * REC { println!("  {dir} {case} {how}: file has {} bytes, written {}", all.len(), n * REC); sh.broken(); }
+        for (i, c) in all.chunks_exact(REC).enumerate() { if i < n && rec_no(c) == Some(i as u64) { sh.seen(i).fetch_add(1, SeqCst); } else { sh.broken(); } }
         if dev.is_none() { let _ = std::fs::remove_file(&p); }
     }
     if end != start { println!("  {dir} {case} {how}: position {end}, was {start}"); sh.broken(); }
-    o.records(true, &format!("{dir} {case}"), how, &sh, RECS);
+    o.records(true, &format!("{dir} {case}"), how, &sh, n);
 }
 
 fn dents(fd: i32, sh: &Shared, name: &(dyn Fn(&str) -> Option<usize> + Sync), size: usize) {
@@ -463,12 +465,12 @@ fn close_race(o: &mut Out, dir: &str, wr: bool, plug: bool) {
 }
 
 /// A loop device on a file in `dir`: its reads and writes all go through the one description it holds of that file.
-fn loop_dev(o: &mut Out, dir: &str, fl: i32) {
+fn loop_dev(o: &mut Out, dir: &str) {
     const LOOP_SET_FD: u64 = 0x4C00;
     const LOOP_CLR_FD: u64 = 0x4C01;
     const LOOP_CTL_GET_FREE: u64 = 0x4C82;
     let img = format!("{dir}/fpos-img");
-    let ifd = opn(&img, O_RDWR | O_CREAT | O_TRUNC | fl);
+    let ifd = opn(&img, O_RDWR | O_CREAT | O_TRUNC);
     write_all(ifd, &(0..RECS as u64).flat_map(rec).collect::<Vec<u8>>());
     let ctl = opn("/dev/loop-control", O_RDWR);
     let n = unsafe { ioctl(ctl, LOOP_CTL_GET_FREE, 0usize) };
@@ -542,14 +544,14 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 17] = ["closerace", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 18] = ["pwritesync", "closerace", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Out { bad: 0 };
     unsafe { alarm(600); }
     let (mode, rest) = match a.first().map(|s| s.as_str()) {
-        Some(m @ ("-r" | "-d" | "-l" | "-L" | "-b")) => (m, &a[1..]),
+        Some(m @ ("-r" | "-d" | "-l" | "-b")) => (m, &a[1..]),
         Some("-c") if a.len() >= 3 => ("-c", &a[2..]),
         _ => ("", &a[..]),
     };
@@ -572,10 +574,10 @@ fn main() {
         return;
     }
     if a.first().map(|s| s.as_str()) == Some("-9") { std::process::exit(9); }
-    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -L dir... | -c case dir... | dir...]"); std::process::exit(2); }
+    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -c case dir... | dir...]"); std::process::exit(2); }
     for d in rest {
         if mode == "-b" { bench(d); continue; }
-        if mode == "-l" || mode == "-L" { loop_dev(&mut o, d, if mode == "-L" { O_DSYNC } else { 0 }); continue; }
+        if mode == "-l" { loop_dev(&mut o, d); continue; }
         for (procs, how) in [(false, "threads"), (true, "procs")] {
             match mode {
                 "-r" => any_file(&mut o, d, procs, how),
@@ -591,7 +593,7 @@ fn main() {
                         match *c {
                             "closerace" => if !procs { for wr in [false, true] { for plug in [true, false] { close_race(&mut o, d, wr, plug); } } },
                             "seek" | "seekread" => seek_case(&mut o, d, c, procs, how),
-                            "pread" | "pwrite" => at_case(&mut o, d, c, None, procs, how),
+                            "pread" | "pwrite" | "pwritesync" => at_case(&mut o, d, c, None, procs, how),
                             "getdents" => {
                                 let dd = format!("{d}/fpos-dir");
                                 let _ = std::fs::remove_dir_all(&dd);
