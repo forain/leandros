@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 extern "C" {
     fn fork() -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn fstat(fd: i32, st: *mut u8) -> i32;
     fn pipe(fds: *mut i32) -> i32;
     fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
     fn write(fd: i32, buf: *const u8, n: usize) -> isize;
@@ -1071,6 +1072,26 @@ fn case_kheap_pressure() -> u32 {
 
 /// The slow path of `GlobalAlloc::alloc`, driven by the probes of mm/src/kfail.rs (the buddy really has no block for
 /// this process) and checked against the counters in /proc/kmemstat. `(what, errno, kills, ms, counter deltas)`.
+/// A child with 200 MiB and oom_score_adj 1000, the one process the OOM killer must choose; returns once its memory is in use.
+fn spawn_hog() -> i32 {
+    let mut hp = [0i32; 2];
+    unsafe { pipe(hp.as_mut_ptr()); }
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+        const LEN: usize = 200 << 20;
+        let p = unsafe { mmap(std::ptr::null_mut(), LEN, 3, 0x22, -1, 0) };
+        if p as isize == -1 { unsafe { _exit(9); } }
+        let mut o = 0;
+        while o < LEN { unsafe { *p.add(o) = 1; } o += 4096; }
+        unsafe { write(hp[1], b"h".as_ptr(), 1); }
+        loop { thread::sleep(Duration::from_secs(1)); }
+    }
+    let mut b = 0u8;
+    unsafe { close(hp[1]); read(hp[0], &mut b, 1); close(hp[0]); }
+    pid
+}
+
 fn case_kslow() -> u32 {
     const KNOB: &str = "/proc/sys/vm/kfail";
     const CTR: [&str; 5] = ["oom_kslow_entered", "oom_kslow_retries", "oom_kslow_recovered", "oom_kslow_null", "oom_kslow_nowait"];
@@ -1091,21 +1112,7 @@ fn case_kslow() -> u32 {
     let mut step = |name: &str, c: &str, hog: bool, want_e: i32, want_kill: bool, check: &dyn Fn(&[i64; 5], u128) -> bool| {
         let mut pid = 0;
         if hog {
-            let mut hp = [0i32; 2];
-            unsafe { pipe(hp.as_mut_ptr()); }
-            pid = unsafe { fork() };
-            if pid == 0 {
-                let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
-                const LEN: usize = 200 << 20;
-                let p = unsafe { mmap(std::ptr::null_mut(), LEN, 3, 0x22, -1, 0) };
-                if p as isize == -1 { unsafe { _exit(9); } }
-                let mut o = 0;
-                while o < LEN { unsafe { *p.add(o) = 1; } o += 4096; }
-                unsafe { write(hp[1], b"h".as_ptr(), 1); }
-                loop { thread::sleep(Duration::from_secs(1)); }
-            }
-            let mut b = 0u8;
-            unsafe { close(hp[1]); read(hp[0], &mut b, 1); close(hp[0]); }
+            pid = spawn_hog();
         }
         // With page cache around, the background reclaimer may bring the memory back before anyone has to die.
         if want_kill && std::fs::write("/proc/sys/vm/drop_caches", "3\n").is_err() { println!("kslow {name}: drop_caches failed"); }
@@ -1186,6 +1193,25 @@ fn case_xfsnofail(path: &str) -> u32 {
             Err(e) => { bad += 1; if bad < 4 { println!("xfsnofail: call {i}: {e}"); } }
         }
     }
+    // fstat of an open file whose inode left every cache (the host script checks that the mount never logged a caller that may not sleep).
+    let _ = std::fs::write("/proc/sys/vm/drop_caches", "3\n");
+    let mut stbuf = [0u64; 64];
+    let fst = unsafe { fstat(std::os::fd::AsRawFd::as_raw_fd(&f), stbuf.as_mut_ptr() as *mut u8) };
+    if fst != 0 { bad += 1; println!("xfsnofail.fstat(errno={}): FAIL", errno()); }
+    // Fragmented memory: the pool gets single pages only. For 400 ms: the calls wait and succeed. For longer than the mount waits
+    // (2 s): ENOMEM, not at once, nothing damaged.
+    let chmod = |m: u32| -> i32 { f.set_permissions(std::fs::Permissions::from_mode(m)).err().and_then(|e| e.raw_os_error()).unwrap_or(0) };
+    for (name, ms, call) in [("chmod", 400, 0), ("stat", 400, 1), ("chmod_long", 20000, 0)] {
+        if call == 1 { let _ = std::fs::write("/proc/sys/vm/drop_caches", "3\n"); }
+        knob_cmd(&format!("nofail singles {ms}"));
+        let t = Instant::now();
+        let e = if call == 0 { chmod(0o600) } else { std::fs::metadata(path).err().and_then(|e| e.raw_os_error()).unwrap_or(0) };
+        let took = t.elapsed().as_millis();
+        knob_cmd("nofail singles 0");
+        let good = if ms == 400 { e == 0 && took >= 300 } else { e == ENOMEM && (1500..15000).contains(&took) && chmod(0o640) == 0 };
+        println!("xfsnofail fragmented {name}: {} errno={e} {took} ms", if good { "ok" } else { "BAD" });
+        if !good { bad += 1; println!("xfsnofail.frag_{name}(errno={e},ms={took}): FAIL"); }
+    }
     let b = kmem();
     let entered = get(&b, "oom_nofail_entered") - get(&a, "oom_nofail_entered");
     let taken = get(&b, "oom_nofail_taken") - get(&a, "oom_nofail_taken");
@@ -1250,6 +1276,32 @@ fn case_knofail() -> u32 {
         let ok = e == 0 && d == 1;
         println!("knofail frag wait: {} errno={e} fragwaits=+{d}", if ok { "ok" } else { "BAD" });
         if !ok { extra += 1; knofail_bad("frag wait", format!("errno={e},fragwaits={d}")); }
+    }
+    // The same wait past its limit (30 s, 300 ms here): memory is free, so only the limit can start a kill. The hog must die, once;
+    // the buddy stops failing when it has (or after 5 s).
+    {
+        cmd("nofail fraglimit 300");
+        let pid = spawn_hog();
+        let a = get(&kmem(), "oom_kills");
+        let stopper = thread::spawn(move || {
+            let (mut st, mut died) = (0, false);
+            for _ in 0..1000 {
+                if unsafe { waitpid(pid, &mut st, 1) } == pid { died = signaled(st) == Some(SIGKILL); break; }
+                thread::sleep(Duration::from_millis(5));
+            }
+            knob_cmd("nofail stop");
+            if !died { unsafe { kill(pid, SIGKILL); } reap(pid); }
+            died
+        });
+        let t = Instant::now();
+        let e = cmd("nofail empty 32768 100000000");
+        let ms = t.elapsed().as_millis();
+        let died = stopper.join().unwrap_or(false);
+        let kills = get(&kmem(), "oom_kills") - a;
+        cmd("nofail fraglimit 0");
+        let ok = e == 0 && died && kills == 1 && ms >= 290;
+        println!("knofail frag limit: {} errno={e} kills=+{kills} hog_killed={died} {ms} ms", if ok { "ok" } else { "BAD" });
+        if !ok { extra += 1; knofail_bad("frag limit", format!("errno={e},kills={kills},died={died},ms={ms}")); }
     }
     // Other CPUs take objects of the class while the scope's refill hands it a pool page (4 KiB: one page = one object).
     for (name, c) in [("race class 4096", "nofail race 4096 4000"), ("race atomic 4096", "nofail raceat 4096 4000"), ("race class 2048", "nofail race 2048 1000")] {
@@ -1320,7 +1372,7 @@ fn case_knofail() -> u32 {
     // Negative control of the exit_group probe, last: the scope it leaves behind stays until the next boot.
     exit_probe("without the hold (control)", false, &mut extra);
     let bad = bad + extra;
-    if bad == 0 { pass("knofail", "25 probes".to_string()) } else { fail("knofail", format!("{bad} of 25 probes")) }
+    if bad == 0 { pass("knofail", "26 probes".to_string()) } else { fail("knofail", format!("{bad} of 26 probes")) }
 }
 
 fn case_after(base_free: i64) -> u32 {

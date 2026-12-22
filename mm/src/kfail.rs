@@ -34,6 +34,9 @@
 //! * `nofail hiswap`: a pool of single pages gets blocks of order 3 back at the next refill (a quarter of it in chunks of 8 KiB or more)
 //! * `nofail low` / `nofail hilow`: `scope` / `scope_hi` refuse a pool below the level asked for (total / pages in chunks of order 1..=3), level unchanged
 //! * `nofail nohold 0|1`: scopes do not hold back a kill of their task group (the negative control of the exit_group probe)
+//! * `nofail fraglimit MS`: how long a scope waits for a block of order 1..=3 in fragmented memory before it kills (0: the built-in value)
+//! * `nofail stop`: the buddy stops failing for a probe that runs in another thread
+//! * `nofail singles MS`: for MS milliseconds every pool refill gives single pages only and breaks up larger chunks (0: off)
 //! * `nofail 0|1`: scopes ignored / honoured (the negative control)
 //!
 //! Errors: -12 the allocation gave null, -5 a counter or the pool level is not as it must be, -22 malformed.
@@ -202,6 +205,9 @@ fn nofail_probe(tg: u32, what: Option<&[u8]>, size: Option<usize>, n: Option<usi
     let bad = |c: bool| if c { Err(-5) } else { Ok(()) };
     let stats = || (nofail::TAKEN.load(Relaxed), nofail::WAITS.load(Relaxed));
     if what == b"nohold" { nofail::NOHOLD.store(size.ok_or(-22)? != 0, Relaxed); return Ok(()); }
+    if what == b"fraglimit" { nofail::FRAG_LIMIT_MS.store(size.ok_or(-22)?, Relaxed); return Ok(()); }
+    if what == b"singles" { nofail::set_singles_ms(size.ok_or(-22)? as u64); return Ok(()); }
+    if what == b"stop" { LEFT.store(0, Relaxed); return Ok(()); }
     if what == b"low" {
         // scope() refuses a pool below the level asked for and leaves the level as it was; at the level it enters.
         let pool = Pool::new(2).ok_or(-12)?;

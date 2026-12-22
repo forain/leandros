@@ -5,7 +5,8 @@ Boots the guest once with `xfs.rw=1 xfs.rw_uuid=<A> kmem.failinj=1` on a private
 volume read-write and runs `oomtest xfsnofail`: 300 times chmod + fsync of a file with the buddy refusing every order-0 block to the task
 for the duration of the call. Expected: every call ends with 0 or ENOMEM (never EIO, the mount stays alive), the mount's holds of the
 transaction mutex are counted by the nofail scope (`oom_nofail_entered`, one per call at least), the umount line reports the largest
-hold, and afterwards on the host `xfs_repair -n` is clean and the log is clean. Image FILES only.
+hold. Then fstat of the open file after drop_caches (no spin guard may be held on the way to the mutex) and chmod/stat with a pool of
+single pages (fragmented memory: they wait, bounded). Afterwards on the host `xfs_repair -n` is clean and the log is clean. Image FILES only.
 Usage: LEANDROS_RUN_ID=<lane> python3 xfsnofailtest.py [aarch64|x86_64]
 """
 import os, re, shutil, subprocess, sys
@@ -31,10 +32,12 @@ def main():
         out = X.guest("A=$(findl nfa); mkdir -p /mnt/a; mount -t xfs $A /mnt/a; echo MNT=$?; "
                       "/bin/oomtest xfsnofail /mnt/a/f1; echo OOMRC=$?; "
                       "umount /mnt/a; echo UMNT=$?; sleep 3; "
-                      "echo K=\"$(dmesg | grep -E 'XFS\\] (mounted|read-write|nofail|unmounted)|SHUT DOWN|nofail\\]' | grep -v cmdline)\"; echo END", timeout=600)
+                      # without the timestamps: X.guest() drops lines that start with one
+                      "echo K=\"$(dmesg | sed 's/^\\[ *[0-9.]*\\] *//' | grep -E 'XFS\\] (mounted|read-write|nofail|unmounted|transaction mutex)|SHUT DOWN|nofail\\]' | grep -v cmdline)\"; echo END", timeout=600)
         print(out.strip()[-2500:])
         X.check("rw mount, umount succeed", X.val(out, "MNT") == "0" and X.val(out, "UMNT") == "0", out)
         X.check("oomtest xfsnofail passes (no EIO, holds counted, mount alive)", "xfsnofail: PASS" in out and X.val(out, "OOMRC") == "0", out)
+        X.check("no call reached the transaction mutex from a context that may not sleep (fstat after drop_caches)", "K=" in out and "may not sleep" not in out, out)
         X.check("the mount was never shut down", "SHUT DOWN" not in out, out)
         m = re.search(r"nofail pool: largest hold (\d+) pages of (\d+)", out)
         # the umount line comes when the mount object is dropped, which can be later than the umount call: checked when it is there

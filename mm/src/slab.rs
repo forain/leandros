@@ -652,7 +652,7 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
             // Memory above the reserve but no block of this order: fragmentation, not a shortage. Killing does not cure it;
             // the request waits until blocks coalesce (a request of up to one page never gets here: the cache takes order 0).
             // A wait for a block of this order that outlasts NOFAIL_FRAG_LIMIT_NS counts as a shortage (kill, then panic if nothing is left).
-            let short = crate::buddy::below_reserve(64) || (order > 0 && (h.now_ns)().saturating_sub(t0) >= NOFAIL_FRAG_LIMIT_NS);
+            let short = crate::buddy::below_reserve(64) || (order > 0 && (h.now_ns)().saturating_sub(t0) >= nofail::frag_limit_ns());
             if order > 0 && !short && !fragged { fragged = true; nofail::FRAG_WAITS.fetch_add(1, Ordering::Relaxed); }
             if short && !(h.on_oom)(order) { panic!("nofail pool empty"); }
             let now = (h.now_ns)();
@@ -758,6 +758,24 @@ pub mod nofail {
     /// Test knob (`nofail nohold 1`): a scope does not hold back a kill of its task group (the negative control).
     pub static NOHOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     static LOWEST: AtomicUsize = AtomicUsize::new(usize::MAX);
+    /// Test knob (`nofail fraglimit MS`): `NOFAIL_FRAG_LIMIT_NS` in milliseconds, 0 = the built-in value.
+    pub static FRAG_LIMIT_MS: AtomicUsize = AtomicUsize::new(0);
+    #[cold]
+    pub(super) fn frag_limit_ns() -> u64 {
+        match FRAG_LIMIT_MS.load(Ordering::Relaxed) { 0 => NOFAIL_FRAG_LIMIT_NS, ms => ms as u64 * 1_000_000 }
+    }
+    /// Test knob (`nofail singles MS`): until this time (monotonic ns, 0 = off) every refill finds single pages only and breaks up
+    /// the pool's larger chunks, as if physical memory were fragmented.
+    static SINGLES_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    #[cold]
+    pub fn set_singles_ms(ms: u64) {
+        if let Some(h) = hooks() { SINGLES_UNTIL.store(if ms == 0 { 0 } else { (h.now_ns)() + ms * 1_000_000 }, Ordering::Relaxed); }
+    }
+    #[cold]
+    fn singles_only() -> bool {
+        let t = SINGLES_UNTIL.load(Ordering::Relaxed);
+        t != 0 && hooks().map_or(false, |h| (h.now_ns)() < t)
+    }
     /// `kmem.failinj=1` + `nofail 0` (mm/src/kfail.rs): scopes are ignored, for the tests' negative control.
     pub static OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -813,7 +831,8 @@ pub mod nofail {
         /// Chunks of order 3 while the buddy has them, single pages when it has no block of order 1..=3 (fragmented memory).
         #[cold]
         fn fill(&self, wait: bool) -> Result<(), NoMem> {
-            let mut frag = false;
+            let mut frag = singles_only();
+            if frag { self.split_all(); }
             loop {
                 let need = self.want.saturating_sub(self.inner.lock().pages);
                 if need == 0 { self.upgrade(); return Ok(()); }
@@ -839,11 +858,25 @@ pub mod nofail {
                 if !self.push(virt, o, false) { buddy::free(crate::virt_to_phys(virt), o); return Ok(()); }
             }
         }
+        /// Break every chunk of the pool into single pages (test knob `singles`).
+        #[cold]
+        fn split_all(&self) {
+            let mut g = self.inner.lock();
+            for o in 1..4 {
+                while g.head[o] != 0 {
+                    let v = g.head[o];
+                    g.head[o] = unsafe { next_of(v) };
+                    for i in 0..1usize << o { let p = v + i * PAGE_SIZE; unsafe { set_next(p, g.head[0]); } g.head[0] = p; }
+                }
+            }
+            g.hi = 0;
+        }
         /// A pool made of single pages (refilled in fragmented memory) cannot serve a request of 8..=32 KiB. When the pages in
         /// chunks of order 1..=3 are below a quarter of the pool and the buddy has a block of order 3 again, swap 8 single pages
         /// of the pool for that block (the pool's size is unchanged). Best effort: no block, no swap.
         #[cold]
         fn upgrade(&self) {
+            if singles_only() { return; }
             while self.inner.lock().hi < self.want / 4 {
                 let Some(p) = buddy::alloc(3) else { return };
                 let virt = crate::phys_to_virt(p);
