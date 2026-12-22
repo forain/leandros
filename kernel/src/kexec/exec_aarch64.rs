@@ -354,13 +354,15 @@ fn straggler_entry() -> ! {
     let me = unsafe { arch_aarch64::smp::arch_cpu_id() };
     if me == STRAGGLER.load(Ordering::Relaxed) && !STRAGGLER_IN.swap(true, Ordering::AcqRel) {
         log("[KEXEC] test: straggler spinning in uart::getc with IRQs masked\n");
-        // From now on a divert is the normal park.
-        arch_aarch64::exception::IRQ_DIVERT.store(on_ipi as fn() -> ! as usize, Ordering::Release);
+        // From here on a divert is the normal park. "lock" and "rq" switch only once the other CPU holds the lock: a CPU
+        // that diverts after the switch parks without passing the code below that takes it.
+        let park_from_now = || arch_aarch64::exception::IRQ_DIVERT.store(on_ipi as fn() -> ! as usize, Ordering::Release);
         if straggler_mode("lock") {
             // Two-CPU variant: another CPU forgot LOCK and parks; this CPU spins on
             // it with IRQs masked and must still park via spin's relax() hook.
             log("[KEXEC] test: straggler spinning on a spin::Mutex held by a parked CPU\n");
             while !LOCK_HELD.load(Ordering::Acquire) { core::hint::spin_loop(); }
+            park_from_now();
             let _g = LOCK.lock();
             loop { core::hint::spin_loop(); }
         }
@@ -369,9 +371,11 @@ fn straggler_entry() -> ! {
             // masked in cpuq::lock): only tlb_service_pending() reaches the park hook.
             log("[KEXEC] test: straggler spinning on a run-queue lock held by a parked CPU\n");
             while !RQ_HELD.load(Ordering::Acquire) { core::hint::spin_loop(); }
+            park_from_now();
             let _g = sched::cpuq::lock(RQ_IDX.load(Ordering::Relaxed));
             loop { core::hint::spin_loop(); }
         }
+        park_from_now();
         if straggler_mode("busy") {
             // The brcmf service() loop: a spin::Mutex held with IRQs masked, looping
             // on a pass that never sleeps; its only poll point is masked_poll_point().
