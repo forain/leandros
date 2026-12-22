@@ -2161,15 +2161,15 @@ pub fn proc_mem_of(pid: Pid) -> Option<(mm::vmm::MemCounters, u32)> {
 /// few thousand pages, so a huge address space neither stalls its own faults
 /// nor holds this CPU IRQs-masked for the whole walk. `pages == false`
 /// (`maps`) skips per-page counting altogether.
-pub fn proc_vma_census(pid: Pid, pages: bool, emit: &mut dyn FnMut(&mm::vmm::VmaStat)) -> bool {
+pub fn proc_vma_census(pid: Pid, pages: bool, emit: &mut dyn FnMut(&mm::vmm::VmaStat)) -> Option<bool> {
     const CENSUS_CHUNK_PAGES: usize = 4096;
     let mut cur = mm::vmm::CensusCursor::default();
     let mut first = true;
     loop {
         match with_process_as(pid, |a| a.vma_census_from(&mut cur, CENSUS_CHUNK_PAGES, pages, emit)) {
-            Some((true, _)) => return true,
+            Some((true, _)) => return if cur.oom { None } else { Some(true) },
             Some((false, _)) => irq_window(),
-            None => return !first,
+            None => return Some(!first),
         }
         first = false;
     }

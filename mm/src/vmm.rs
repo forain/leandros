@@ -4295,8 +4295,10 @@ impl AddressSpace {
     /// between calls it is skipped.
     pub fn vma_census_from(&self, cur: &mut CensusCursor, budget_pages: usize, pages: bool,
                            emit: &mut dyn FnMut(&VmaStat)) -> bool {
-        let mut order: Vec<(usize, usize)> = self.regions.iter().enumerate()
-            .filter_map(|(i, r)| r.as_ref().map(|r| (r.start, i))).collect();
+        // Large with many VMAs (64 KiB at 4096): without memory the census ends with `cur.oom` set.
+        let mut order: Vec<(usize, usize)> = Vec::new();
+        if order.try_reserve_exact(self.regions.iter().filter(|r| r.is_some()).count()).is_err() { cur.oom = true; return true; }
+        order.extend(self.regions.iter().enumerate().filter_map(|(i, r)| r.as_ref().map(|r| (r.start, i))));
         order.sort_unstable();
         let mut spent = 0usize;
         for (start, i) in order {
@@ -4370,6 +4372,8 @@ impl AddressSpace {
 /// Where a resumable [`AddressSpace::vma_census_from`] stands.
 #[derive(Default)]
 pub struct CensusCursor {
+    /// No memory for the list of VMAs: what was emitted is incomplete.
+    pub oom: bool,
     pub next_start: usize,
     pub page: usize,
     pub partial: Option<VmaStat>,

@@ -10027,7 +10027,7 @@ fn proc_maps_text(pid: u32, kind: MapsKind, out: &mut alloc::vec::Vec<u8>) -> Op
     let mut census_oom = false;
     let ok = sched::proc_vma_census(pid, !matches!(kind, MapsKind::Maps), &mut |v: &mm::vmm::VmaStat| {
         if stats.try_reserve(1).is_ok() { stats.push(*v); } else { census_oom = true; }
-    });
+    })?;
     if census_oom { return None; }
     if !ok { return Some(false); }
 
