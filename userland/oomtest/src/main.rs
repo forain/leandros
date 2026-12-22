@@ -1216,7 +1216,7 @@ fn case_kfrag() -> u32 {
             maps.push(m);
         }
         for _ in 0..10 {
-            if let Err(e) = std::fs::read("/proc/self/maps") { let e = e.raw_os_error().unwrap_or(0); note("read maps", okerr(e), format!("errno {e}")); }
+            if let Err(e) = std::fs::read("/proc/self/maps") { let e = e.raw_os_error().unwrap_or(if e.kind() == std::io::ErrorKind::OutOfMemory { 12 } else { 0 }); note("read maps", okerr(e), format!("errno {e}")); }
         }
         for m in maps { unsafe { munmap(m, 4096); } }
         // 9. epoll over every pipe made above

@@ -62,8 +62,9 @@ fn whole(path: &str, size: usize) -> Result<Vec<u8>, i32> {
 
 /// A process with a known, unchanging map: `n` one-page mappings with alternating protection, side by side.
 struct Mapped { child: std::process::Child, base: usize }
-fn mapped_child(n: usize) -> Option<Mapped> {
-    let mut child = std::process::Command::new("/proc/self/exe").args(["procseq-child", &n.to_string()])
+fn mapped_child(n: usize) -> Option<Mapped> { spawn_child(&n.to_string()) }
+fn spawn_child(what: &str) -> Option<Mapped> {
+    let mut child = std::process::Command::new("/proc/self/exe").args(["procseq-child", what])
         .stdout(std::process::Stdio::piped()).spawn().ok()?;
     let mut l = String::new();
     BufReader::new(child.stdout.as_mut()?).read_line(&mut l).ok()?;
@@ -73,6 +74,7 @@ impl Drop for Mapped { fn drop(&mut self) { let _ = self.child.kill(); let _ = s
 
 /// `oomtest procseq-child <n>`: make the mappings, print where, wait to be killed.
 pub fn child(args: &[String]) -> ! {
+    if args.first().is_some_and(|a| a == "churn") { churn(); }
     let n: usize = args.first().and_then(|a| a.parse().ok()).unwrap_or(0);
     let p = unsafe { mmap(std::ptr::null_mut(), (n + 2) * PG, 0, 0x22, -1, 0) };
     for i in 0..n {
@@ -188,46 +190,43 @@ pub fn run() -> u32 {
     if bad.is_empty() { println!("procseq: PASS"); 0 } else { for b in &bad { println!("procseq: FAIL {b}"); } 1 }
 }
 
-/// A thread maps and unmaps around fixed markers while the list is read in small pieces.
-fn changing() -> Result<(), String> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    const M: usize = 600;
-    // [marker][hole] pairs; the thread fills and empties the holes, which also splits and merges neighbours
-    let base = unsafe { mmap(std::ptr::null_mut(), 2 * M * PG, 0, 0x22, -1, 0) } as usize;
-    for i in 0..M { unsafe { munmap((base + (2 * i + 1) * PG) as *mut u8, PG); mprotect((base + 2 * i * PG) as *mut u8, PG, 1); } }
-    static STOP: AtomicBool = AtomicBool::new(false);
-    STOP.store(false, Ordering::SeqCst);
-    let t = std::thread::spawn(move || {
-        let mut k = 0usize;
-        while !STOP.load(Ordering::Relaxed) {
-            let a = (base + (2 * (k * 7 % M) + 1) * PG) as *mut u8;
-            unsafe {
-                if k / M % 2 == 0 { mmap(a, PG, if k % 3 == 0 { 1 } else { 3 }, 0x32, -1, 0); } else { munmap(a, PG); }
-            }
-            k += 1;
+const MARKS: usize = 600;
+/// `oomtest procseq-child churn`: fixed one-page markers, and the holes between them filled and emptied for ever, which splits and
+/// merges neighbours. A process of its own that allocates nothing here: a hole must not become part of anybody's heap.
+fn churn() -> ! {
+    let base = unsafe { mmap(std::ptr::null_mut(), 2 * MARKS * PG, 0, 0x22, -1, 0) } as usize;
+    println!("{base:x}");
+    for i in 0..MARKS { unsafe { munmap((base + (2 * i + 1) * PG) as *mut u8, PG); mprotect((base + 2 * i * PG) as *mut u8, PG, 1); } }
+    let mut k = 0usize;
+    loop {
+        let a = (base + (2 * (k * 7 % MARKS) + 1) * PG) as *mut u8;
+        unsafe {
+            if k / MARKS % 2 == 0 { mmap(a, PG, if k % 3 == 0 { 1 } else { 3 }, 0x32, -1, 0); } else { munmap(a, PG); }
         }
-        k
-    });
-    let mut res = Ok(());
-    let mut passes = 0;
-    let t0 = Instant::now();
-    while res.is_ok() && t0.elapsed().as_secs() < 5 {
-        let b = match whole("/proc/self/maps", [57, 1000, 4096, 65536][passes % 4]) { Ok(b) => b, Err(e) => { res = Err(format!("maps while it changes: errno {e}")); break; } };
-        passes += 1;
-        res = ranges(&b).and_then(|v| {
-            if let Some(w) = v.windows(2).find(|w| w[0].1 > w[1].0) { return Err(format!("maps while it changes: {:x} after {:x}-{:x}", w[1].0, w[0].0, w[0].1)); }
-            for i in 0..M {
-                let a = base + 2 * i * PG;
-                if !v.iter().any(|r| r.0 <= a && a < r.1) { return Err(format!("maps while it changes: marker {i} is missing")); }
-            }
-            Ok(())
-        });
+        k += 1;
     }
-    STOP.store(true, Ordering::SeqCst);
-    let k = t.join().unwrap_or(0);
-    unsafe { munmap(base as *mut u8, 2 * M * PG); }
-    println!("procseq: {passes} passes while {k} mappings changed");
-    res
+}
+
+/// The list of a process that maps and unmaps all the time, read in pieces of several sizes.
+fn changing() -> Result<(), String> {
+    let m = spawn_child("churn").ok_or("no churning child")?;
+    let path = format!("/proc/{}/maps", m.child.id());
+    let (mut passes, mut sizes) = (0, std::collections::BTreeSet::new());
+    let t0 = Instant::now();
+    while t0.elapsed().as_secs() < 5 {
+        let b = whole(&path, [57, 1000, 4096, 65536][passes % 4]).map_err(|e| format!("maps while it changes: errno {e}"))?;
+        passes += 1;
+        sizes.insert(b.len());
+        let v = ranges(&b)?;
+        if let Some(w) = v.windows(2).find(|w| w[0].1 > w[1].0) { return Err(format!("maps while it changes: {:x} after {:x}-{:x}", w[1].0, w[0].0, w[0].1)); }
+        for i in 0..MARKS {
+            let a = m.base + 2 * i * PG;
+            if !v.iter().any(|r| r.0 <= a && a < r.1) { return Err(format!("maps while it changes: marker {i} is missing")); }
+        }
+    }
+    println!("procseq: {passes} passes, {} different lengths while mappings changed", sizes.len());
+    if sizes.len() < 2 { return Err("the map list did not change during the test".into()); }
+    Ok(())
 }
 
 fn fanotify() -> Result<(), String> {
