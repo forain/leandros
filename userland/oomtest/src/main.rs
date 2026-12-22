@@ -278,7 +278,14 @@ fn case_forkbomb() -> u32 {
         for &p in &pids { reap(p); }
         (n, e)
     });
-    verdict("forkbomb", st, cnt, er, secs, "forked")
+    // The page tables of the thousands of kernel stacks went with them (they split large free blocks, lane memfrag).
+    let txt = std::fs::read_to_string("/proc/kstackstat").unwrap_or_default();
+    let get = |n: &str| txt.lines().find_map(|l| l.strip_prefix(n)?.trim().parse::<i64>().ok()).unwrap_or(-1);
+    let (tables, unused, freed) = (get("tables "), get("tables_unused "), get("tables_freed "));
+    let m = format!("{tables} stack page tables, {unused} of them unused, {freed} given back; largest free order {}", largest_free_order());
+    let ok = (0..=16).contains(&unused) && freed > 0;
+    let r = if ok { pass("forkbomb.tables", m) } else { fail("forkbomb.tables", m) };
+    r + verdict("forkbomb", st, cnt, er, secs, "forked")
 }
 
 fn case_hog() -> u32 {
