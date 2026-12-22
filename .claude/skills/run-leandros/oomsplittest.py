@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oomsplittest - runtests gives oomtest its own 1G boot (host-only, no boot).
+"""oomsplittest - runtests gives every small-guest suite (SMALL_RAM) a boot of its own (host-only, no boot).
 
 The VM is stubbed. Checks which commands run in which boot, the guest RAM and cmdline of each, the single combined
 footer, and that a failure or a failed boot in either part fails the run. Usage: oomsplittest.py [arch] (ignored)
@@ -80,6 +80,13 @@ try:
     check("--only", rc == 0 and [b["cmds"] for b in boots] == [["/bin/oomtest"]] and len(foot) == 1, boots)
     rc, t, foot = run(*two, "--skip", f"{tmp}/only")
     check("--skip", rc == 0 and [b["cmds"] for b in boots] == [want] and len(foot) == 1, boots)
+    os.environ.pop("LEANDROS_QEMU_MEM", None)  # a run of one suite sets it for good (one process per run outside this test)
+    for s, mem in runtests.SMALL_RAM.items():
+        rc, t, foot = run("--suite", "pidwrap", "--suite", s)
+        check(f"{s} beside another suite: own boot, the other keeps the default RAM", rc == 0 and [(b["mem"], b["cmds"]) for b in boots]
+              == [(None, runtests.SUITES["pidwrap"]), (mem, runtests.SUITES[s])], boots)
+    rc, t, foot = run("--suite", "oomfloor", "--suite", "oomkheap")
+    check("two small suites, two boots", rc == 0 and [b["cmds"] for b in boots] == [runtests.SUITES["oomfloor"], runtests.SUITES["oomkheap"]], boots)
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 print("OOMSPLITTEST: " + ("PASS" if not fails else f"FAIL {fails}"))

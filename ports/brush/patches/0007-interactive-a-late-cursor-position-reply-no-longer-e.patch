@@ -1,0 +1,46 @@
+From 4ea914432b27d984583b3f5b73f219f3bff36547 Mon Sep 17 00:00:00 2001
+From: Leandro Forain <forain@gmail.com>
+Date: Sun, 20 Dec 2026 09:00:59 -0300
+Subject: [PATCH 7/7] interactive: a late cursor position reply no longer ends
+ the shell
+
+---
+ .../src/reedline/input_backend.rs              | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/brush-interactive/src/reedline/input_backend.rs b/brush-interactive/src/reedline/input_backend.rs
+index 733e33d1dbe..220d609bf5d 100644
+--- a/brush-interactive/src/reedline/input_backend.rs
++++ b/brush-interactive/src/reedline/input_backend.rs
+@@ -155,7 +155,16 @@ impl InputBackend for ReedlineInputBackend {
+         prompt: InteractivePrompt,
+     ) -> Result<ReadResult, ShellError> {
+         if let Some(reedline) = &mut self.reedline {
+-            match reedline.read_line(&prompt) {
++            let signal = loop {
++                match reedline.read_line(&prompt) {
++                    // The terminal did not answer the cursor position query in time: a terminal emulator still busy
++                    // starting up on a loaded machine. It is alive (a closed one gives EOF or EIO), so ask again
++                    // instead of ending the shell; whatever was typed meanwhile is still queued.
++                    Err(err) if is_cursor_query_timeout(&err) => {}
++                    signal => break signal,
++                }
++            };
++            match signal {
+                 Ok(reedline::Signal::Success(s)) => {
+                     if edit_mode::is_reedline_host_command(s.as_str()) {
+                         Ok(ReadResult::BoundCommand(s))
+@@ -198,6 +207,13 @@ impl InputBackend for ReedlineInputBackend {
+     }
+ }
+ 
++/// Whether reading failed only because the terminal was slow to report its cursor position.
++/// crossterm has no error kind of its own for it, just this text.
++fn is_cursor_query_timeout(err: &std::io::Error) -> bool {
++    err.to_string()
++        .contains("cursor position could not be read within a normal duration")
++}
++
+ fn compose_key_bindings(completion_menu_name: &str) -> reedline::Keybindings {
+     let mut key_bindings = reedline::default_emacs_keybindings();
+ 

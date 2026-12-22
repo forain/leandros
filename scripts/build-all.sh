@@ -81,6 +81,13 @@ echo "🚀 LeandrOS Build Process Started"
 echo "🏗️  Architecture(s): $ARCH"
 
 ROOT_DIR="$PWD"
+# Alpine packages: compare the locks with Alpine's current indexes (a few requests). A pinned version Alpine no longer
+# serves is followed (every lock moves to what Alpine serves now, the upgraded packages are listed) in a normal build;
+# LEANDROS_APK_LOCKED=1 (farm, merge queue, speed tests) builds the committed locks exactly; offline: lock + cache.
+python3 "$ROOT_DIR/scripts/alpine-pins.py" ensure || exit 1
+# COSMIC from Alpine/leandros-apk packages (default); 1 = cross-build it from source (m6-session-bins, ../cosmic-epoch)
+COSMIC_FROM_SOURCE="${LEANDROS_COSMIC_FROM_SOURCE:-0}"
+export LEANDROS_COSMIC_FROM_SOURCE="$COSMIC_FROM_SOURCE"
 
 # Per-worktree m5 ship tree (sysbus/busd outputs, fonts): concurrent worktree
 # builds used to overwrite each other's ../leandros-artifacts/m5-session-ship
@@ -714,6 +721,14 @@ stage_container_port() {
 # skips it.
 build_portal() {
     local arch="$1"
+    if [[ "$COSMIC_FROM_SOURCE" != 1 ]]; then
+        echo "🚪 xdg-desktop-portal(-cosmic) come from the Alpine lock (xdg-desktop-portal-leandros, cosmic-leandros); skipping ports/portal"
+        # nothing of ports/portal ships in this mode: drop any staged/old tree (mkfs overlays ports/portal/out/<arch>) and
+        # leave a fresh empty stamp so the farm's portstage check does not read the skipped port as a stale tree
+        rm -rf "$ROOT_DIR/ports/portal/out/$arch"
+        mkdir -p "$ROOT_DIR/ports/portal/out/$arch" && touch "$ROOT_DIR/ports/portal/out/$arch/.stamp"
+        return 0
+    fi
     echo "🚪 Staging $arch xdg-desktop-portal..."
     if [[ "${LEANDROS_SKIP_PORTAL:-0}" == 1 ]]; then
         echo "⚠️  LEANDROS_SKIP_PORTAL=1, skipping"
@@ -1274,7 +1289,9 @@ build_grep() {
 # out-of-repo build dependencies below.
 build_input_stack_shims() {
     echo "🔌 Building input-stack shims (libseat, libudev)..."
-    ./ports/input-stack/build-shims.sh
+    # the arches whose musl toolchain this run set up (a stale sysroot of the other arch must not skip the step);
+    # required: falling back to the old m4-input-ship libudev blob loses input hotplug
+    LEANDROS_SHIMS_REQUIRED=1 ./ports/input-stack/build-shims.sh $_tc_arches
 }
 
 
@@ -1300,14 +1317,18 @@ stage_dbus_session() {
     par_run port_busd_sysbus _dbus_ports "$arch"
     # Alpine appstream snapshot for cosmic-store's PackageKit backend (kept when fresh or offline).
     par_run port_appstream _port_step appstream-alpine "$arch" "cosmic-store would list no Alpine apps"
-    # The panel's Network applet (talks to `leandros-sysbus networkmanager`); needs the m6 cross toolchain.
-    par_run port_applet_network _port_step cosmic-applet-network "$arch" "no Network applet"
-    # The panel's Bluetooth applet (bluer -> libdbus-1 -> `leandros-sysbus bluez`).
-    par_run port_applet_bluetooth _port_step cosmic-applet-bluetooth "$arch" "no Bluetooth applet"
-    par_run port_applet_power _port_step cosmic-applet-power "$arch" "no Power applet"
-    par_run port_cosmic_apps _port_step cosmic-apps "$arch" "no Files/Edit/Screenshot apps"
+    # COSMIC itself comes from Alpine/leandros-apk packages (ports/alpine/world: cosmic-leandros). The per-component
+    # cross-builds below run only for LEANDROS_COSMIC_FROM_SOURCE=1 (the old m6-session-bins path, unchanged).
+    if [[ "$COSMIC_FROM_SOURCE" == 1 ]]; then
+        # The panel's Network applet (talks to `leandros-sysbus networkmanager`); needs the m6 cross toolchain.
+        par_run port_applet_network _port_step cosmic-applet-network "$arch" "no Network applet"
+        # The panel's Bluetooth applet (bluer -> libdbus-1 -> `leandros-sysbus bluez`).
+        par_run port_applet_bluetooth _port_step cosmic-applet-bluetooth "$arch" "no Bluetooth applet"
+        par_run port_applet_power _port_step cosmic-applet-power "$arch" "no Power applet"
+        par_run port_cosmic_apps _port_step cosmic-apps "$arch" "no Files/Edit/Screenshot apps"
+        par_run port_applets_panel _port_step cosmic-applets-panel "$arch" "no Time/Battery/Notifications/... applets"
+    fi
     par_run port_installer _port_step leandros-installer "$arch" "no installer GUI"
-    par_run port_applets_panel _port_step cosmic-applets-panel "$arch" "no Time/Battery/Notifications/... applets"
     # (the kernel build runs since the start of this architecture's build, see the loop below)
     par_wait || exit 1
 }
@@ -1464,6 +1485,10 @@ for arch in "${ARCHS[@]}"; do
     echo "💾 Creating populated F2FS images for $arch..."
     # target dirs created by this build carry no stamp yet: they were linked with the current sysroot
     python3 -I ./scripts/toolchain/sysroot_guard.py stamp "$arch" "$ROOT_DIR" || exit 1
+    # COSMIC set version-match rule: stops the build when the lock mixes versions of the set, warns when Alpine is newer
+    if [[ "$COSMIC_FROM_SOURCE" != 1 ]]; then
+        python3 scripts/alpine-lock.py match "$arch" || { PHASE_CUR="alpine-lock match $arch"; echo "BUILD FAILED: $PHASE_CUR" >&2; exit 1; }
+    fi
     phase mkfs_f2fs_populated python3 scripts/mkfs-f2fs-populated.py "f2fs-data0-$arch.img" "$arch"
     # The persistent /home volume (vdc): user data, so never rewritten by a
     # build. Created when missing (8 GiB sparse), replaced once when it is an

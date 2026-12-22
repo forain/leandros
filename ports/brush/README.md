@@ -81,6 +81,13 @@ from root's 0700 `/root` (where an SSH root login lands) made every command
 fail with EACCES; bash just runs the child in the inherited directory. The
 child now changes directory only when the process is not already there.
 
+`0007-interactive-a-late-cursor-position-reply-…`: before each prompt the
+line editor asks the terminal for the cursor position and crossterm gives up
+after 10 s. A terminal emulator still starting up on a loaded machine (first
+login, emulated aarch64) answers later than that; brush then ended, and
+cosmic-term closed with it. The query is repeated instead. A closed terminal
+still ends the shell (EOF/EIO).
+
 ## Known limits (upstream architecture, not regressions)
 
 * A background job whose first command is a builtin, a function body that

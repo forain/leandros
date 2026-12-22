@@ -58,8 +58,8 @@ impl fscore::detach::Detached for F2fsDetached {
         fscore::serve::get(self.port).map_or(false, |s| s.open_files() > 0) || crate::syscall::mmap_files_on_port(self.port)
     }
     fn finalize(&self) {
-        f2fs_server::flush_all(self.port);
-        if f2fs_server::unmount(self.key) {
+        // Pages that could not be written back keep the volume: a later reap retries.
+        if f2fs_server::flush_all(self.port) && f2fs_server::unmount(self.key) {
             fscore::fast::detach(self.port); // the registry entry left earlier with its fast table kept
             if let Some((lo, hi)) = self.range { mm::pagecache::drop_range(lo, hi); }
         } else {

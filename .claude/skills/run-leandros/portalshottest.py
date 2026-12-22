@@ -29,7 +29,11 @@ bus = "unix:path=/run/user/1000/bus"
 post = (f"su leandro -c 'DBUS_SESSION_BUS_ADDRESS={bus} DBUS_SYSTEM_BUS_ADDRESS={bus} "
         f"XDG_RUNTIME_DIR=/run/user/1000 /usr/libexec/leandros-sysbus portal screenshot {t}' "
         "> /tmp/portalshot.out 2>&1; echo PORTALSHOT_RC=$?; grep -E '^(PASS|FAIL|PORTAL_PROBE)' /tmp/portalshot.out; "
-        "ls -l /tmp/screenshot-*.png")
+        "ls -l /tmp/screenshot-*.png; "
+        # on failure keep the frontend's own stderr (dbus-activated it is lost): run it by hand once
+        "if ! grep -q '^PASS Screenshot' /tmp/portalshot.out; then echo PORTALDBG-BEGIN; "
+        f"su leandro -c 'DBUS_SESSION_BUS_ADDRESS={bus} XDG_RUNTIME_DIR=/run/user/1000 G_MESSAGES_DEBUG=all "
+        "timeout 10 /usr/libexec/xdg-desktop-portal -r -v' 2>&1 | tail -n 40; echo PORTALDBG-END; fi")
 # runtests gives this script HOST_TIMEOUTS["portalshottest.py"] (900) * driver.wait_scale(arch);
 # finish ~30 s under it so ffsession is killed here (log kept, QEMU stopped).
 budget = float(os.environ.get("PORTALSHOT_BUDGET", 900 * driver.wait_scale(arch) - 30))

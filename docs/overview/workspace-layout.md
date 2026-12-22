@@ -68,7 +68,7 @@ Large dependencies live outside this tree, as siblings of the repository root (`
 | `../brush` | The `brush` shell. Must be the pinned revision plus `ports/brush/patches` — `ports/brush/sync.sh apply ../brush` sets it up; the build refuses an off-pin checkout unless `LEANDROS_BRUSH_UNCHECKED=1`. Path overridable with `LEANDROS_BRUSH_DIR`. |
 | `../crossterm` | The crossterm fork brush builds against through `[patch.crates-io]` |
 | `../coreutils` | uutils coreutils |
-| `../cosmic-epoch` | COSMIC desktop sources (built unmodified) and the source of `xdg-desktop-portal-cosmic` |
+| `../cosmic-epoch` | COSMIC desktop sources, needed only for `LEANDROS_COSMIC_FROM_SOURCE=1` (a normal build takes COSMIC and its portal from packages) |
 | `../doomgeneric` | DOOM port; also triggers the SoundFont download |
 | `../mame` | MAME (or the directory in `$LEANDROS_MAME_DIR`) |
 | `../bottom-leandros` | The `bottom` process monitor |

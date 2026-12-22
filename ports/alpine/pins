@@ -1,0 +1,3 @@
+# <name> <highest version considered>. The leandros repo index also lists superseded/withdrawn builds; alpine-lock keeps the
+# highest version per name, so a cap is how a withdrawn build is dropped. The portal rebuild must match Alpine's xdg-desktop-portal.
+xdg-desktop-portal-leandros 1.22.1-r1

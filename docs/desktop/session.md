@@ -281,12 +281,10 @@ instead of hanging the plugin.
 - **Frontend:** the `xdg-desktop-portal-leandros` package (xdg-desktop-portal 1.22, from the
   public `forain/leandros-apk` repository: Alpine's build plus a fix for a Camera-teardown crash
   where a PipeWire loop was freed while the main thread held its recursive mutex) and
-  `xdg-permission-store`, installed in a container of the target architecture (Alpine 3.24) and
-  ELF-fixed like the Firefox port (libc soname rewrite, the `__stack_chk_guard` shim). Its GLib
-  closure is about 9 MB. Repackaging was chosen over cross-building a GLib C stack.
-- **Backend:** `xdg-desktop-portal-cosmic`, cross-built **unmodified** from the pinned
-  cosmic-epoch with the same toolchain as the rest of COSMIC (GLib/GIO taken from Alpine's
-  `glib-dev`, because the portal hardcodes cosmic-files' `gvfs` feature).
+  `xdg-permission-store`, installed from the image lock like every other package. It stays at the
+  version of Alpine's own xdg-desktop-portal (`ports/alpine/pins`).
+- **Backend:** Alpine's `xdg-desktop-portal-cosmic` package, unmodified, at the version of the
+  rest of the COSMIC set.
 - **Interfaces:** Access, FileChooser, Screenshot and Settings. ScreenCast is advertised
   only when the real PipeWire port is staged (its `cosmic.portal` overrides the portal
   port's ScreenCast-less copy); with it, a ScreenCast stream delivered 46–47 fps at full

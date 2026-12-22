@@ -76,9 +76,9 @@ try:
     cb.log("login", cb.drv("login", "root", "root", timeout=240)[-80:].replace("\n", " | "))
     cb.SER = cb.Serial()
     # Wrap cosmic-panel so its Wayland wire trace is kept (before the session starts).
-    cb.SER.cmd("mkdir -p /usr/libexec/lrf; [ -e /usr/libexec/lrf/cosmic-panel ] || mv /bin/cosmic-panel /usr/libexec/lrf/cosmic-panel; "
-               "printf '#!/bin/sh\\nWAYLAND_DEBUG=1 exec /usr/libexec/lrf/cosmic-panel \"$@\" >>/tmp/cosmic-panel-$(id -u).log 2>&1\\n' > /bin/cosmic-panel; "
-               "chmod 755 /bin/cosmic-panel; ls -l /bin/mintest | cut -c1-60", 30)
+    cb.SER.cmd("mkdir -p /usr/libexec/lrf; P=$(command -v cosmic-panel); [ -e /usr/libexec/lrf/cosmic-panel ] || mv $P /usr/libexec/lrf/cosmic-panel; "
+               "printf '#!/bin/sh\\nWAYLAND_DEBUG=1 exec /usr/libexec/lrf/cosmic-panel \"$@\" >>/tmp/cosmic-panel-$(id -u).log 2>&1\\n' > $P; "
+               "chmod 755 $P; ls -l /bin/mintest | cut -c1-60", 30)
     t0 = time.time()
     while "cosmic-greeter" not in cb.SER.cmd("cat /proc/[0-9]*/comm", 30) and time.time() - t0 < 240:
         time.sleep(3)

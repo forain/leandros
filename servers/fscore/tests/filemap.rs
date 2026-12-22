@@ -445,6 +445,41 @@ fn fsync_never_ok_with_dirty_pages_left() {
     assert_eq!(&e.fs.data(INO)[..3], b"abc");
 }
 
+/// No memory for the write-back buffers: fsync still writes every page, in small batches. (Other tests run in
+/// parallel with the flag up; their write-back must work just the same.)
+#[test]
+fn writeback_without_memory_writes_everything() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let d = pattern(203 * P + 17);
+    assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+    assert_eq!(e.st.dirty_pages(), 204);
+    WB_NOMEM.store(true, Relaxed);
+    let mut since = fm.maps.get(INO).err.sample();
+    let r = fsync(&fm, INO, None, &mut since, false);
+    WB_NOMEM.store(false, Relaxed);
+    assert_eq!(r, Ok(()));
+    assert_eq!(e.st.dirty_pages(), 0);
+    assert!(e.fs.wp_calls.load(Relaxed) >= 204 / WB_SMALL, "the small batch was used");
+    assert_eq!(e.fs.data(INO), d);
+}
+
+#[test]
+fn writeback_all_says_when_pages_are_left() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let d = pattern(100 * P);
+    assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+    let (lo, hi) = (0, u64::MAX);
+    e.fs.fail_eagain.store(true, Relaxed);
+    assert!(!writeback_all(&fm, lo, hi), "deferred pages are not 'written'");
+    assert_eq!(e.st.dirty_pages(), 100);
+    e.fs.fail_eagain.store(false, Relaxed);
+    assert!(writeback_all(&fm, lo, hi));
+    assert_eq!(e.st.dirty_pages(), 0);
+    assert_eq!(e.fs.data(INO), d);
+}
+
 #[test]
 fn errseq_unseen_error_reaches_a_later_opener_once() {
     let s = ErrSeq::new();

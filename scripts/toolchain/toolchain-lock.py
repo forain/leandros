@@ -54,12 +54,8 @@ def refresh():
             q = idx.get(n) or A.die("%s not in %s/%s" % (n, rel, arch))
             if n in ("musl", "musl-dev") and q["ver"] != img["musl"]["ver"]:
                 A.die("%s %s in the index != image musl %s" % (n, q["ver"], img["musl"]["ver"]))
-            p = {"name": n, "ver": q["ver"], "repo": q["repo"]}
-            f = A.apk_path(arch, p)
-            if not os.path.exists(f):
-                A.download("%s/%s/%s/%s/%s" % (A.MIRROR, rel, q["repo"], arch, A.apk_name(p)), f)
-            c, _ = A.control_info(f)
-            out.append("pkg %s %s %s %s %s %s" % (arch, n, q["ver"], q["repo"], c, A.sha256_file(f)))
+            f, _ = A.fetch_listed(arch, {"name": n, "ver": q["ver"], "repo": q["repo"], "C": q["C"]})
+            out.append("pkg %s %s %s %s %s %s" % (arch, n, q["ver"], q["repo"], q["C"], A.sha256_file(f)))
     open(LOCK, "w").write("\n".join(out) + "\n")
     print("wrote", LOCK)
 
@@ -70,13 +66,7 @@ def extract(arch, dest):
     os.makedirs(dest, exist_ok=True)
     for n in PKGS:
         p = ent[arch][n]
-        f = A.apk_path(arch, p)
-        if not os.path.exists(f):
-            A.download("%s/%s/%s/%s/%s" % (A.MIRROR, rel, p["repo"], arch, A.apk_name(p)), f, p["sha256"])
-        got = A.sha256_file(f)
-        if got != p["sha256"]:
-            os.unlink(f)
-            A.die("%s: sha256 %s != toolchain.lock (cache entry removed)" % (A.apk_name(p), got))
+        A.fetch_pinned(arch, p, "toolchain.lock")
         d = A.extract_one(arch, p)
         # one dir per package under <dest>/<name>; mk-sysroot.sh merges them
         os.system("rm -rf '%s/%s' && mkdir -p '%s/%s' && cp -R '%s/.' '%s/%s/' && rm -f '%s/%s/.done'"

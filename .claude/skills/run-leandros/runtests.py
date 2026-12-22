@@ -63,7 +63,7 @@ Options:
                              kexecsteal host:kexecstealtest.py alone (x86_64 KVM: pv steal/kvmclock records disarmed across a 3-hop kexec chain)
                              kexectryboot host:kexectrybootest.py alone (a kexec'd kernel ignores an inherited leandros.tryboot=1; --reuse-cmdline drops it)
                              kexecacpi host:kexecacpitest.py alone (x86_64: ACPI tables in Reserved RAM > 2 GiB after kexec, own boot)
-                             autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|minimize|notifpanel|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
+                             autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|minimize|notifpanel|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
                              busdact  busd activation contract, no portal (slow service waited for, exit -> Spawn.ChildExited, never claims -> TimedOut at 120 s); ~2.5 min
                              portalshot host:portalshottest.py alone (live COSMIC session: portal Screenshot returns response 0 and a non-empty PNG)
                              stoplock host:stoplocktest.py alone (reboot / power-off / kexec / panic while a stopped CPU holds the GPU, console and heap locks)
@@ -247,6 +247,26 @@ E2FS_CHECK = (
     "t size_restored 'dumpe2fs -h /tmp/e2.img 2>/dev/null | grep -qx \"$__b\"'; "
     "rm -f /tmp/e2.img /tmp/e2.undo; test $__f = 0"
 )
+
+# lane cosmicapkfix: the apk-based COSMIC set. icons: every Icon= of a packaged .desktop resolves through an indexed theme;
+# machine-id: created by the dbus service at boot, same copy under /var/lib/dbus; upgrade: `apk upgrade --simulate` against the
+# live repos leaves our packages alone; reinstall: every package owning a path the image keeps as its own (_ours_win in
+# mkfs-f2fs-populated.py) can be reinstalled (apk fix --reinstall) without "trying to overwrite ... owned by leandros-base";
+# setup: Initial Setup does not autostart, the geoclue user exists. Needs network (apk).
+# The image has no sed, awk, cmp or getent: only brush built-ins, grep, tr, head, tail and cat here.
+_CA_TESTS = (
+    ("icons", r"""dirs=; for x in /usr/share/icons/*/index.theme; do th=${x%/index.theme}; for k in Directories ScaledDirectories; do l=$(grep -m 1 "^$k=" $x | tr -d '\r'); for sd in $(echo "${l#*=}" | tr , ' '); do [ -d $th/$sd ] && dirs="$dirs $th/$sd"; done; done; done; n=0; c=0; for d in /usr/share/applications/*.desktop; do grep -q '^NoDisplay=true' $d && continue; i=$(grep -m 1 '^Icon=' $d); i=${i#Icon=}; [ -n "$i" ] || continue; c=$((c+1)); case $i in /*) [ -e $i ] || { echo MISS $i; n=1; }; continue;; esac; f=0; for sd in $dirs /usr/share/pixmaps; do for e in svg png xpm; do [ -e $sd/$i.$e ] && { f=1; break 2; }; done; done; [ $f = 1 ] || { echo MISS $i; n=1; }; done; echo "$c icons checked"; test $n = 0 && test $c -ge 10"""),
+    ("machine_id", r"""m=$(cat /etc/machine-id); echo "$m" | grep -Eq '^[0-9a-f]{32}$' && [ "$m" = "$(cat /var/lib/dbus/machine-id)" ]"""),
+    ("hicolor_index", r"""test -s /usr/share/icons/hicolor/index.theme"""),
+    ("upgrade_sim", r"""apk update >/dev/null 2>&1; o=$(apk upgrade --simulate 2>&1); echo "$o" | tail -n 3; ! echo "$o" | grep -E '(Upgrading|Installing|Replacing|Purging) (xdg-desktop-portal-leandros|mesa-leandros|cosmic-[a-z-]+-leandros|e2fsprogs-leandros|rpi-ffmpeg|libfprint-validity)'"""),
+    ("portal_version", r"""grep -A1 '^P:xdg-desktop-portal-leandros$' /lib/apk/db/installed | grep -q '^V:1.22.1-'"""),
+    ("reinstall", r"""n=0; for p in cosmic-session xdg-desktop-portal-leandros dbus cosmic-panel cosmic-initial-setup at-spi2-core iso-codes; do o=$(apk fix --reinstall $p 2>&1); r=$?; if [ $r != 0 ] || ! echo "$o" | grep -q "Reinstalling $p " || echo "$o" | grep -q 'trying to overwrite'; then echo "$p rc=$r: $(echo "$o" | tail -n 3)"; n=1; fi; done; test $n = 0"""),
+    ("setup", r"""grep -q '^geoclue:' /etc/passwd && grep -q '^geoclue:' /etc/group"""),
+    ("initial_setup_closed", r"""grep -q '^Hidden=true' /etc/xdg/autostart/com.system76.CosmicInitialSetup.desktop"""),
+)
+import shlex as _shlex
+COSMICAPK_CHECK = ("__f=0; t() { __o=$(eval \"$2\" 2>&1) && echo \"cosmicapk: $1: PASS\" || { echo \"cosmicapk: $1: FAIL: $(echo $__o | tail -c 400)\"; __f=1; }; }; "
+                   + " ".join(f"t {n} {_shlex.quote(c)};" for n, c in _CA_TESTS) + " test $__f = 0")
 
 # lane svc: runit (runsvdir started by init) supervises /etc/service. sshd is up under it; SIGKILL on its supervised pid
 # brings a new one within SVC_N seconds; a service that exits at once is restarted at most about once a second
@@ -477,6 +497,7 @@ ALONENEW = [
                 "host:ksyncsleeptest.py",
                 "host:ksynctest.py",
                 "host:linkmontest.py",
+                "host:bigmaptest.py",
                 "host:mcfgsegtest.py",
                 "host:netidletest.py",
                 "host:netmetrictest.py",
@@ -542,9 +563,11 @@ SUITES = {
     "svc": [SVC_CHECK],
     "sysbus": [SYSBUS_CHECK],
     "e2fs": [E2FS_CHECK],
+    "cosmicapk": [COSMICAPK_CHECK],
     "priv": ["/bin/privtest"],
     "memtest5": ["/bin/memtest"] * 5,
     "memtest25": ["/bin/memtest"] * 25,
+    "bigmap": ["host:bigmaptest.py"],  # memtest bigmap in its own 768M guest: private tmpfs maps on fully fragmented memory, per-page copy path required (also in regress)
     "timertest5": ["/bin/timertest"] * 5,
     "schedstress3": ["/bin/schedstress short"] * 3,
     "devmem": ["/bin/devmemtest"],
@@ -982,6 +1005,8 @@ SUITES = {
     "ccterm": ["host:virglsessiontest.py ccterm"],
     "bttest": ["host:virglsessiontest.py bttest"],
     "udevhot": ["host:virglsessiontest.py udevhot"],
+    "gpuev": ["host:virglsessiontest.py gpuev"],
+    "gpuevneg": ["host:virglsessiontest.py gpuevneg"],
     "autologin": ["host:autologintest.py"],
     "minimize": ["host:virglsessiontest.py minimize"],
     "notifpanel": ["host:virglsessiontest.py notifpanel"],
@@ -1018,6 +1043,10 @@ SUITES = {
     "nvmemsix": ["host:nvmemsixtest.py"],
     "zen4boot": ["host:zen4boottest.py"],
     "pagecache-crash": ["host:pagecache-crashtest.py"],
+    "pcachetest": ["/bin/pcachetest"],
+    # Own boots with mm.failinj=2 / 3: the page-cache flusher / every write-back gets no memory, nothing may be lost.
+    "pcachebgfail": ["host:pagecache-crashtest.py --failinj 2"],
+    "pagecache-nomem": ["host:pagecache-crashtest.py --failinj 3"],
     "powerctl": ["host:powerctltest.py"],
     "batlow": ["host:batlowtest.py"],  # lane battlow: critical battery -> warning levels, grace period, clean power-off (x86_64 fake battery; aarch64 SKIP)
     "reboot": ["host:reboottest.py"],
@@ -2002,10 +2031,21 @@ class FootTap:
         self.f.flush()
 
 
-def run_oom_split(arch, tag, rest, others, cmds):
-    """oomtest exhausts a 1G guest, taskmax boots 16G, and every suite of one run shares one boot: run the other
-    suites/commands first, then oomtest in a boot of its own. The parts see the same environment (main() sets knobs
-    in os.environ for its suites: cmdline, image, RAM, machine type), results of the second go to tests-<tag>/oomtest."""
+# Suites that need a small guest, with its RAM. RAM is set for a whole boot, so such a suite never shares one with others:
+# in a 1G guest procmax runs out of memory and f2fstest trunc_cold outgrows the RAM-sized f2fs block cache.
+SMALL_RAM = {
+    "oomtest": "1G",
+    "oomfloor": "1G",
+    "oomkheap": "1G",
+    "oomkslow": "1G",
+}
+
+
+def run_small_split(arch, tag, rest, others, small, cmds):
+    """Small-guest suites (SMALL_RAM) exhaust or fragment their guest, taskmax boots 16G, and every suite of one run
+    shares one boot: run the other suites/commands first, then each small suite in a boot of its own. The parts see the
+    same environment (main() sets knobs in os.environ for its suites: cmdline, image, RAM, machine type), results of a
+    small suite go to tests-<tag>/<suite>."""
     valued = ("--only", "--skip", "--gpu", "--repeat", "--timeout", "--mode", "--shards", "--cmdline")
     opts, j = [], 0
     while j < len(rest):
@@ -2018,7 +2058,9 @@ def run_oom_split(arch, tag, rest, others, cmds):
                 opts.append(rest[j])
             j += 1
     env0, rcs, foots = dict(os.environ), [], []
-    for t, names, cs in ((tag, others, cmds), (os.path.join(tag, "oomtest"), ["oomtest"], [])):
+    parts = [(tag, others, cmds)] if others or cmds else []
+    parts += [(os.path.join(tag, s), [s], []) for s in small]
+    for t, names, cs in parts:
         tap, real = FootTap(sys.stdout), sys.stdout
         sys.stdout = tap
         try:
@@ -2082,9 +2124,10 @@ def main(argv, _claimed=False):
             cmds.append(a); i += 1
     if not cmds and not suites:
         suites = ["regress"]
-    others = [x for x in suites if x != "oomtest"]
-    if "oomtest" in suites and (others or cmds) and not list_only:
-        return run_oom_split(arch, tag, rest, others, cmds)
+    others = [x for x in suites if x not in SMALL_RAM]
+    small = list(dict.fromkeys(x for x in suites if x in SMALL_RAM))
+    if small and (others or cmds or len(small) > 1) and not list_only:
+        return run_small_split(arch, tag, rest, others, small, cmds)
     if "straysweep" in suites and gpu == "none":
         gpu = "virgl"  # the test needs greetd up; without a GL renderer init leaves the graphical login off
     if suites == ["kvmgate"]:
@@ -2154,8 +2197,8 @@ def main(argv, _claimed=False):
         os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
     if "taskmax" in suites:
         os.environ.setdefault("LEANDROS_QEMU_MEM", "16G")  # 5000 threads + 3000 processes at once (a forked process costs ~2.5 MiB here; 8G ran out)
-    if {"oomtest", "oomfloor", "oomkheap", "oomkslow"} & set(suites):
-        os.environ.setdefault("LEANDROS_QEMU_MEM", "1G")  # small on purpose: the test exhausts it
+    if small:
+        os.environ.setdefault("LEANDROS_QEMU_MEM", SMALL_RAM[small[0]])  # small on purpose; one suite here, see the split above
     if "nitrox86" in suites or "nitrolevel" in suites:
         os.environ["LEANDROS_NITRO"] = "1"  # x86_64: no PIT/HPET/i8042/display device
     if "nitrolevel" in suites:

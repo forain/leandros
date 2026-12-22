@@ -86,11 +86,18 @@ impl AddressSpaceOps for FuseAs<'_> {
             let mut j = i;
             while j < pages.len() && pages[j].pgoff == start + (j - i) as u64 && data.len() + PG <= self.fs.max_io() {
                 // SAFETY: `frame_va` is a pinned page frame of `len` valid bytes (filemap::writeback).
+                if data.try_reserve(PG).is_err() { break; }
                 data.extend_from_slice(unsafe { core::slice::from_raw_parts(pages[j].frame_va as *const u8, (pages[j].len as usize).min(PG)) });
                 j += 1;
                 if (pages[j - 1].len as usize) < PG { break; }
             }
-            let w = match self.fs.wr(ino, fh, start * PG as u64, &data, WRITE_CACHE, &cr, kenv::monotonic_ns() + WB_DEADLINE_NS) {
+            // No memory for even one page: send that page from its (pinned) frame.
+            let data: &[u8] = if j > i { &data } else {
+                j = i + 1;
+                // SAFETY: as above.
+                unsafe { core::slice::from_raw_parts(pages[i].frame_va as *const u8, (pages[i].len as usize).min(PG)) }
+            };
+            let w = match self.fs.wr(ino, fh, start * PG as u64, data, WRITE_CACHE, &cr, kenv::monotonic_ns() + WB_DEADLINE_NS) {
                 Ok(w) => w,
                 // A signal never loses data: the pages stay dirty and the flush is retried.
                 Err(e) if e == Errno(4) => return Err(EAGAIN),
@@ -210,9 +217,23 @@ impl FuseFs {
         }
         res
     }
+    fn pages_dirty(&self, ino: Ino) -> bool {
+        self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)).map_or(false, |k| KSTORE.dirty_in(k, k) != 0)
+    }
+    /// [`flush_inode`](Self::flush_inode) for fsync: pages still dirty after a few rounds are EIO, never Ok.
+    pub(super) fn fsync_pages(&self, ino: Ino, fh: Fh) -> R<()> {
+        for _ in 0..4 {
+            self.flush_inode(ino, Some(fh))?;
+            if !self.pages_dirty(ino) { return Ok(()); }
+        }
+        Err(EIO)
+    }
     pub(super) fn flush_all(&self) {
         let keys: Vec<u64> = self.pc.keys.lock().iter().copied().collect();
-        for k in keys { let _ = self.flush_inode(Ino(k & filemap::INO_MASK), None); }
+        for k in keys {
+            // Deferred pages (EAGAIN) stay dirty: again, a bounded number of times, before the caller drops them.
+            for _ in 0..4 { let _ = self.flush_inode(Ino(k & filemap::INO_MASK), None); if KSTORE.dirty_in(k, k) == 0 { break; } }
+        }
     }
     /// Unmount / drop_caches: write everything back, then forget every cached page.
     pub(super) fn pc_shutdown(&self) {
