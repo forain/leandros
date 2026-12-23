@@ -46,7 +46,7 @@ use super::{idump, ilog};
 
 // ── memory ───────────────────────────────────────────────────────────────────
 
-const LOW4G: usize = 1 << 32;
+pub(super) const LOW4G: usize = 1 << 32;
 
 /// Page-table pages from the buddy allocator, accessed through the HHDM.
 pub(super) struct KStore;

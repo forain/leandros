@@ -61,10 +61,10 @@ fn the_sums_follow_every_charge() {
 #[test]
 fn select_takes_one_context_or_one_open() {
     let mut l = Ledger::new();
-    for k in [(1, 1, 0), (1, 1, 1), (1, 2, 0), (2, 1, 0)] { assert!(l.admit(0, k, 0, KIB, ALL)); }
+    for k in [(1, 1, 0), (1, 1, 1), (1, 1, 1 << 8), (1, 2, 0), (2, 1, 0)] { assert!(l.admit(0, k, 0, KIB, ALL)); }
     l.admit(1, (1, 1, 0), 0, KIB, ALL);
-    assert_eq!(l.select(0, 1, Some(1)), [(1, 1, 0), (1, 1, 1)]);
-    assert_eq!(l.select(0, 1, None), [(1, 1, 0), (1, 1, 1), (1, 2, 0)]);
+    assert_eq!(l.select(0, 1, Some(1)), [(1, 1, 0), (1, 1, 1), (1, 1, 256)]);
+    assert_eq!(l.select(0, 1, None), [(1, 1, 0), (1, 1, 1), (1, 1, 256), (1, 2, 0)]);
     assert_eq!(l.select(2, 1, None), []);
 }
 

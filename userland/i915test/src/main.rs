@@ -710,6 +710,50 @@ unsafe fn ctx_engine_slots(fd: c_int) {
     let _ = (gem_close(fd, bh), gem_close(fd, dh));
 }
 
+/// A new engine map gives a context new logical contexts, also while requests of
+/// the old ones wait: the next request does not see their registers.
+unsafe fn ctx_new_engine_map(fd: c_int) {
+    const GPR0: u32 = 0x2600; // RCS CS_GPR0 (low dword)
+    const OLD: u32 = 0xE0E0_0005;
+    let mut engines = [0u16; 8]; // u64 extensions, then (class, instance) x2: rcs0, rcs0
+    let mut cc = CtxCreateExt::default();
+    let (bh, dh) = (gem_create(fd, 4096), gem_create(fd, 4096));
+    let (bp, dp) = (map(fd, bh, 4096), map(fd, dh, 4096));
+    if io(fd, I915_GEM_CONTEXT_CREATE_EXT, &mut cc).is_err() || bh == 0 || dh == 0 || bp.is_null() || dp.is_null() {
+        report(b"ctx_new_engine_map", false);
+        return;
+    }
+    let mut set = || {
+        let mut p = CtxParam { ctx: cc.id, size: 16, param: 0xa, value: engines.as_mut_ptr() as u64 };
+        io(fd, I915_GEM_CONTEXT_SETPARAM, &mut p).is_ok()
+    };
+    for (k, v) in [(0x22 << 23) | 1, GPR0, OLD, 0x0A << 23].into_iter().enumerate() { *bp.add(k) = v; }
+    for (n, at) in [(0u64, 64usize), (1, 128)] {
+        let va = DST_VA + n * 4;
+        for (k, v) in [(0x24 << 23) | 2, GPR0, va as u32, (va >> 32) as u32, 0x0A << 23].into_iter().enumerate() { *bp.add(at + k) = v; }
+    }
+    *dp = 0;
+    *dp.add(1) = OLD;
+    let run = |start: u32| {
+        let mut objs = [obj(bh, CB_VA, false), obj(dh, DST_VA, true)];
+        let mut eb = Execbuf2 { buffers: objs.as_mut_ptr() as u64, count: 2, start,
+            flags: EXEC_NO_RELOC | EXEC_BATCH_FIRST, rsvd1: cc.id as u64, ..Default::default() };
+        io(fd, I915_GEM_EXECBUFFER2_WR, &mut eb).is_ok()
+    };
+    let mut ok = set();
+    for _ in 0..200 { ok &= run(0); }
+    ok &= run(256) && set() && run(512) && wait_bo(fd, dh);
+    let (old, new) = (core::ptr::read_volatile(dp), core::ptr::read_volatile(dp.add(1)));
+    note(b"  CS_GPR0 before the new map", old as u64);
+    note(b"  CS_GPR0 after it", new as u64);
+    report(b"ctx_new_engine_map", ok && old == OLD && new != OLD);
+    let mut cd = HandleVal { handle: cc.id, val: 0 };
+    let _ = io(fd, I915_GEM_CONTEXT_DESTROY, &mut cd);
+    munmap(bp as *mut c_void, 4096);
+    munmap(dp as *mut c_void, 4096);
+    let _ = (gem_close(fd, bh), gem_close(fd, dh));
+}
+
 // ── wakebench (lane/gpuwake) ─────────────────────────────────────────────────
 //
 // `i915test wakebench [N]`: a forked waiter parks in TIMELINE_WAIT
@@ -1445,7 +1489,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     churn(fd, CHURN_ITERS);
 
-    if exec_ran { coherency(fd); ctx_limit(); }
+    if exec_ran { coherency(fd); ctx_new_engine_map(fd); ctx_limit(); }
 
     // ── teardown ─────────────────────────────────────────────────────────────
     if !bp.is_null() { munmap(bp as *mut c_void, 4096); }

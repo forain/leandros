@@ -13,7 +13,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-/// (`uapi::Open::gen`, context id, engine-map slot), as `exec::Key`.
+/// (`uapi::Open::gen`, context id, engine map and slot), as `exec::Key`.
 pub type Key = (u32, u32, u32);
 
 /// Context memory of all clients, KiB, on a machine with `ram` KiB. It lies

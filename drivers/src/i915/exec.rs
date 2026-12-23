@@ -88,6 +88,10 @@ const KERNEL: Key = (0, u32::MAX, 0);
 /// every later render batch drew nothing and blitted nothing (boot 16,
 /// i915gltest comp-*: the first batch rendered, everything after the first
 /// glFinish — which flushes the compute batch — read back zeros).
+///
+/// Above the slot (8 bits) stands how often the engine map was set: new logical
+/// contexts then, while the old ones may still have requests to run. A key is
+/// never used again after its `release`.
 pub(super) type Key = (u32, u32, u32);
 
 /// A request that left the engine: `guilty` is set when it hung.
@@ -99,7 +103,7 @@ struct Lrc { slot: Option<usize>, ctxo: Bo, ring: Bo, ring_size: u32, tail: u32,
 struct Req { key: Key, seq: u64, pml4: u64, ring_size: u32, pre: Vec<u32>, batch: Option<(u64, bool)> }
 
 /// `t0`: when the context went to the ELSP (busy-time accounting).
-struct Flight { req: Req, hc: HangCheck, t0: u64, done_ns: Option<u64>, idle: bool, warned: bool }
+struct Flight { req: Req, hc: HangCheck, t0: u64, done_ns: Option<u64>, idle: bool }
 
 struct Eng {
     d: &'static EngineDesc,
@@ -114,6 +118,13 @@ struct Eng {
     /// its image may not be saved yet, so it stays as it is until a later
     /// request has finished.
     unsaved: Option<Key>,
+    /// Until when its own next request waits for the event: starting it edits
+    /// the image.
+    unsaved_until: u64,
+    watch: hw::IdleWatch,
+    /// Requests that finished without the event, and events that came later.
+    no_event: u64,
+    late: u64,
     /// How many requests of a context are queued or in flight.
     pending: BTreeMap<Key, u32>,
     lrcs: BTreeMap<Key, Lrc>,
@@ -134,6 +145,8 @@ struct Core {
     eng: Vec<Eng>,
     budget_ns: u64,
     stall_ns: u64,
+    /// How long to wait for the active->idle event of a finished request.
+    idle_ns: u64,
     resets: u32,
     /// GGTT address | cachelines of the rcs indirect context workaround
     /// batch every render context image points at (0: none, `i915.ctxfix=0`).
@@ -156,14 +169,21 @@ pub(super) fn admit(eng: usize, key: Key, uid: u32, ring_size: u32) -> Result<()
     let ring = clamp_ring(ring_size);
     let kib = [hw::context_size(DESCS[eng].class) as u64, ring as u64].iter().map(|&s| 4usize << gt::order_for(s)).sum();
     let total = ctxslots::total(crate::kenv::mm::buddy::total_pages() * 4);
-    let mut g = CORE.lock();
-    if !LEDGER.lock().admit(eng, key, uid, kib, total) { return Err(12); }
-    let Some(c) = g.as_mut() else { return Ok(()) };
-    // In use again after its engine map was set anew: it stays.
-    c.eng[eng].dead.remove(&key);
-    if c.lrc(eng, key, ring, 0).is_ok() { return Ok(()); }
-    if !c.busy(eng, key) { LEDGER.lock().put(eng, key); }
-    Err(12)
+    // The image is one block of 128 KiB below 4 GiB. Page-cache pages there
+    // are given back in growing numbers until it is found: 1, 8 and 64 MiB.
+    let mut reclaim = [256usize, 2048, 16384].into_iter();
+    loop {
+        {
+            let mut g = CORE.lock();
+            if !LEDGER.lock().admit(eng, key, uid, kib, total) { return Err(12); }
+            let Some(c) = g.as_mut() else { return Ok(()) };
+            if c.lrc(eng, key, ring, 0).is_ok() { return Ok(()); }
+            if !c.busy(eng, key) { LEDGER.lock().put(eng, key); }
+        }
+        // Not under CORE: this takes a while, and the other clients go on.
+        let Some(want) = reclaim.next() else { return Err(12) };
+        if crate::kenv::mm::pagecache::reclaim_below(want, gt::LOW4G) == 0 { return Err(12); }
+    }
 }
 static READY: AtomicBool = AtomicBool::new(false);
 /// Kernel VA of each engine's status-page seqno dword (0: not ready), for
@@ -348,7 +368,10 @@ impl Core {
     /// context cannot be set up completes at once as guilty (`failed`).
     fn pump(&mut self, e: usize) {
         while self.eng[e].flight.is_none() {
-            let Some(req) = self.eng[e].queue.pop_front() else { return };
+            let eng = &mut self.eng[e];
+            let Some(next) = eng.queue.front().map(|r| r.key) else { return };
+            if eng.unsaved == Some(next) && now_ns() < eng.unsaved_until { return; }
+            let Some(req) = eng.queue.pop_front() else { return };
             if let Err(why) = self.lrc(e, req.key, req.ring_size, req.pml4).and_then(|_| self.bind(e, req.key)) {
                 ilog!("{}: request {} of context {:?} dropped: {}", self.eng[e].d.name, req.seq, req.key, why);
                 if req.key != KERNEL { self.eng[e].failed.push(Retired { eng: e, seq: req.seq, guilty: Some(req.key) }); }
@@ -360,6 +383,8 @@ impl Core {
     }
 
     fn start(&mut self, e: usize, req: Req) {
+        // What comes from now on is not older than this request.
+        self.drain_csb(e);
         let d = self.eng[e].d;
         let hwsp = self.eng[e].hwsp;
         let scratch = (hwsp.ggtt + HWS_SCRATCH as u64 * 4) as u32;
@@ -378,28 +403,38 @@ impl Core {
             l.ctxo.wr(rd(ctx::PDP0_LDW), req.pml4 as u32);
             l.pml4 = req.pml4;
         }
-        let desc = hw::ctx_descriptor(l.ctxo.ggtt as u32, 0x100 + l.slot.expect("slot") as u32, true, l.fresh);
+        let (lrca, fresh) = (l.ctxo.ggtt as u32, l.fresh);
         l.fresh = false;
+        let desc = hw::ctx_descriptor(lrca, self.eng[e].watch.start(), true, fresh);
         self.eng[e].last = Some(req.key);
         fence(Ordering::SeqCst);
         for w in hw::elsp_writes(desc, 0) { self.m.w(d.mmio_base + reg::RING_ELSP, w); }
         let now = now_ns();
-        self.eng[e].flight = Some(Flight { req, hc: HangCheck::new(now, self.budget_ns, self.stall_ns), t0: now, done_ns: None, idle: false, warned: false });
+        self.eng[e].flight = Some(Flight { req, hc: HangCheck::new(now, self.budget_ns, self.stall_ns), t0: now, done_ns: None, idle: false });
     }
 
-    /// Read the CSB events since the last call; true if one is active->idle.
+    /// Read the CSB events since the last call; true if the engine has saved
+    /// the running context. The late event of an earlier one ends its hold.
     fn drain_csb(&mut self, e: usize) -> bool {
         let eng = &mut self.eng[e];
         let wr = eng.hwsp.rd(hw::HWS_CSB_WRITE_INDEX) & 7;
-        if wr >= hw::CSB_ENTRIES { return false; }
-        let mut idle = false;
+        if wr >= hw::CSB_ENTRIES || wr == eng.csb_head { return false; }
+        fence(Ordering::Acquire);
+        let (mut idle, mut earlier) = (false, false);
         for i in hw::csb_pending(eng.csb_head, wr) {
-            let st = eng.hwsp.rd(hw::HWS_CSB_BUF0_INDEX + 2 * i as usize);
-            if st & hw::CSB_ACTIVE_IDLE != 0 { idle = true; }
+            let at = hw::HWS_CSB_BUF0_INDEX + 2 * i as usize;
+            match eng.watch.event(eng.hwsp.rd(at), eng.hwsp.rd(at + 1)) {
+                hw::Idle::Running => idle = true,
+                hw::Idle::Earlier => earlier = true,
+                hw::Idle::No => {}
+            }
         }
-        if wr != eng.csb_head {
-            eng.csb_head = wr;
-            self.m.w(eng.d.mmio_base + reg::RING_CONTEXT_STATUS_PTR, (0x700 << 16) | (wr << 8));
+        eng.csb_head = wr;
+        self.m.w(eng.d.mmio_base + reg::RING_CONTEXT_STATUS_PTR, (0x700 << 16) | (wr << 8));
+        if earlier {
+            eng.late += 1;
+            if eng.late.is_power_of_two() { ilog!("{}: {} active->idle events came late", eng.d.name, eng.late); }
+            self.set_unsaved(e, None);
         }
         idle
     }
@@ -407,7 +442,11 @@ impl Core {
     /// Advance engine `e`: retire, detect hangs, start the next request.
     fn poll(&mut self, e: usize, out: &mut Vec<Retired>) {
         out.append(&mut self.eng[e].failed);
-        if self.eng[e].flight.is_none() { self.pump(e); return; }
+        if self.eng[e].flight.is_none() {
+            if self.eng[e].unsaved.is_some() { self.drain_csb(e); }
+            self.pump(e);
+            return;
+        }
         let idle = self.drain_csb(e);
         let now = now_ns();
         let hw_seq = self.eng[e].hwsp.rd(hw::HWS_SEQNO_INDEX);
@@ -444,19 +483,22 @@ impl Core {
                                        self.r(e, reg::RING_CONTEXT_STATUS_PTR));
         let f = self.eng[e].flight.as_mut().expect("flight");
         let Some(t) = f.done_ns else { return };
-        if !f.idle && now.wrapping_sub(t) > 100_000_000 {
-            // The breadcrumb landed 100 ms ago but no active->idle event
-            // arrived: log once and go on (the request is complete).
-            if !f.warned {
-                ilog!("{}: no active->idle CSB event 100 ms after request {} (EXECLIST_STATUS=0x{:08x}_{:08x} CSB_PTR=0x{:08x}); continuing",
-                    name, f.req.seq, st_hi, st_lo, csb_ptr);
+        let saved = f.idle;
+        if saved || now.wrapping_sub(t) >= self.idle_ns {
+            let (key, seq) = (f.req.key, f.req.seq);
+            if !saved {
+                // The breadcrumb landed a while ago but no active->idle event
+                // arrived: go on, the request is complete.
+                self.eng[e].no_event += 1;
+                let n = self.eng[e].no_event;
+                if n.is_power_of_two() {
+                    ilog!("{}: no active->idle CSB event {} ms after request {} (EXECLIST_STATUS=0x{:08x}_{:08x} CSB_PTR=0x{:08x}; {} so far); continuing",
+                        name, self.idle_ns / 1_000_000, seq, st_hi, st_lo, csb_ptr, n);
+                }
             }
-            f.warned = true;
-            f.idle = true;
-        }
-        if f.idle {
-            let (key, saved) = (f.req.key, !f.warned);
             self.eng[e].flight = None;
+            self.eng[e].watch.end(saved);
+            self.eng[e].unsaved_until = t + self.idle_ns.max(100_000_000);
             self.set_unsaved(e, if saved { None } else { Some(key) });
             self.left(e, key);
             self.pump(e);
@@ -477,6 +519,7 @@ impl Core {
             // The hung breadcrumb never landed; later ones carry larger seqnos.
         }
         if f.req.key != KERNEL { self.free_lrc(e, f.req.key); }
+        self.eng[e].watch.reset();
         self.set_unsaved(e, None);
         self.left(e, f.req.key);
     }
@@ -630,6 +673,8 @@ pub(super) fn init(d: &Device, sseu: &hw::Sseu, retire: fn(&[Retired])) -> bool 
         m, g, slot_base, places: ctxslots::Places::new(NSLOTS), evictions: 0, eng: Vec::new(),
         budget_ns: opt("i915.batch_ms").unwrap_or(20_000).clamp(100, 600_000) * 1_000_000,
         stall_ns: opt("i915.hang_ms").unwrap_or(3_000).clamp(50, 60_000) * 1_000_000,
+        // `i915.idle_ms=0` (testing): no wait, so that most events come late.
+        idle_ns: opt("i915.idle_ms").unwrap_or(100).min(10_000) * 1_000_000,
         resets: 0, indirect_ctx: 0, rps: None,
     };
     // Slots 0..NENG hold the engines' status pages (one page each).
@@ -639,7 +684,7 @@ pub(super) fn init(d: &Device, sseu: &hw::Sseu, retire: fn(&[Retired])) -> bool 
             Some(b) => b,
             None => { log("exec: out of memory"); forcewake_put(&m); return false; }
         };
-        c.eng.push(Eng { d: desc, hwsp, csb_head: hw::CSB_ENTRIES - 1, queue: VecDeque::new(), flight: None, last: None, unsaved: None,
+        c.eng.push(Eng { d: desc, hwsp, csb_head: hw::CSB_ENTRIES - 1, queue: VecDeque::new(), flight: None, last: None, unsaved: None, unsaved_until: 0, watch: Default::default(), no_event: 0, late: 0,
                          pending: BTreeMap::new(), lrcs: BTreeMap::new(), dead: BTreeSet::new(), default: None, failed: Vec::new() });
     }
     m.w(reg::GFX_FLSH_CNTL_GEN6, 1);

@@ -472,6 +472,9 @@ struct Vm {
 struct Ctx {
     vm: u32,
     engines: Option<Vec<(u16, u16)>>,
+    /// How many times the engine map was set anew (24 bits): each time the
+    /// context gets new logical contexts.
+    maps: u32,
     priority: i64,
     recoverable: bool,
     bannable: bool,
@@ -535,7 +538,8 @@ static MMAP_TOKENS: spin::Mutex<BTreeMap<u64, u64>> = spin::Mutex::new(BTreeMap:
 /// only — it breaks iris).
 fn lrc_key(gen: u32, ctx_id: u32, ctx: &Ctx, slot: u32) -> super::exec::Key {
     let slot = if ctx.engines.is_some() && super::opt("i915.ctxslot") != Some(0) { slot } else { 0 };
-    (gen, ctx_id, slot)
+    // A map has at most 64 entries (I915_EXEC_RING_MASK).
+    (gen, ctx_id, ctx.maps << 8 | slot)
 }
 
 /// Forget the fake-mode register files of an open's contexts (`ctx` None:
@@ -545,7 +549,7 @@ fn st_drop_fake_regs(gen: u32, ctx: Option<u32>) {
 }
 
 fn new_ctx(vm: u32) -> Ctx {
-    Ctx { vm, engines: None, priority: 0, recoverable: true, bannable: true, persistence: true, ringsize: 16 << 10,
+    Ctx { vm, engines: None, maps: 0, priority: 0, recoverable: true, bannable: true, persistence: true, ringsize: 16 << 10,
           banned: false, guilty: 0 }
 }
 
@@ -1249,10 +1253,12 @@ fn ctx_setparam_ioctl(a: u64, open_id: u32) -> Result<usize, i32> {
     let mut st = STATE.lock();
     let mut ctx = st.ctx(open_id, p.ctx_id)?.clone();
     apply_param(&mut st, open_id, &mut ctx, &p, &bytes)?;
+    if p.param == CONTEXT_PARAM_ENGINES { ctx.maps = (ctx.maps + 1) & 0xFF_FFFF; }
     *st.ctx(open_id, p.ctx_id)? = ctx;
     if p.param == CONTEXT_PARAM_ENGINES {
         // Linux replaces the context's engines with new logical contexts
-        // (fresh state); ours are created again at the next submission.
+        // (fresh state). So do we: `lrc_key` names new ones from now on, and the
+        // old ones go when their requests are done.
         let gen = st.open(open_id)?.gen;
         // Under STATE: not between another thread's `admit` and `submit`.
         super::exec::release(gen, Some(p.ctx_id));

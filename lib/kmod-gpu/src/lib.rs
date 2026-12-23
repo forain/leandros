@@ -134,6 +134,7 @@ pub mod mm {
         pub fn largest_free_order() -> Option<usize> { None }
     }
     pub use kmod_kapi::mm::pageref;
+    pub mod pagecache { pub use kmod_kapi::nv::page_reclaim_below as reclaim_below; }
 }
 
 /// May the caller do what Linux reserves for `cap` in the initial user namespace?

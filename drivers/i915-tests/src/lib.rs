@@ -644,6 +644,58 @@ mod tests {
         assert_eq!(csb_status_str(0), "none");
     }
 
+    const IDLE: u32 = CSB_ACTIVE_IDLE | CSB_COMPLETE;
+
+    #[test]
+    fn an_idle_event_ends_the_request_it_belongs_to() {
+        let mut w = IdleWatch::default();
+        let a = w.start();
+        assert_eq!(w.event(CSB_IDLE_ACTIVE, a), Idle::No);
+        assert_eq!(w.event(IDLE, a), Idle::Running);
+        w.end(true);
+        assert_eq!(w.event(IDLE, a), Idle::No, "nothing runs");
+    }
+
+    #[test]
+    fn a_late_idle_event_is_not_for_the_next_request() {
+        let mut w = IdleWatch::default();
+        let a = w.start();
+        w.end(false);
+        let b = w.start();
+        assert_ne!(a, b);
+        assert_eq!(w.event(IDLE, a), Idle::Earlier);
+        assert_eq!(w.event(IDLE, b), Idle::Running);
+        // Before the next request starts.
+        w.end(false);
+        assert_eq!(w.event(IDLE, b), Idle::Earlier);
+        // An unknown id does not end a request while an earlier one is open.
+        w.start();
+        w.end(false);
+        let d = w.start();
+        assert_eq!(w.event(IDLE, 0), Idle::No);
+        // The end of this one ends the wait for the earlier one too.
+        assert_eq!(w.event(IDLE, d), Idle::Running);
+        w.end(true);
+        let e = w.start();
+        assert_eq!(w.event(IDLE, e), Idle::Running);
+    }
+
+    #[test]
+    fn a_reset_forgets_and_ids_stay_in_their_field() {
+        let mut w = IdleWatch::default();
+        w.start();
+        w.end(false);
+        w.start();
+        w.reset();
+        assert_eq!(w.event(IDLE, 0x100), Idle::No);
+        let mut before = 0;
+        for _ in 0..(1u32 << 21) + 10 {
+            let id = w.start();
+            assert!(id >= 0x100 && id < 1 << 21 && id != before);
+            before = id;
+        }
+    }
+
     // ── hang detector ───────────────────────────────────────────────────────
 
     #[test]
