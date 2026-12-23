@@ -86,9 +86,17 @@ static void sb_hidden_ns0(void) {
 
 /* Counters: no mount namespace may exist at baseline, and CLONE_NEWNS is
  *  */
+/* Is no mount namespace waiting to be freed? The counters stand below all the rows of /proc/mntselftest. */
+static int in_ns_dying0(void) {
+    static char buf[8192];
+    int n = -1;
+    char *q = slurp("/proc/mntselftest", buf, sizeof buf) > 0 ? strstr(buf, "ns_dying=") : NULL;
+    if (!q || sscanf(q, "ns_dying=%d", &n) != 1) { printf("  /proc/mntselftest: no ns_dying in %zu bytes\n", strlen(buf)); return 0; }
+    return n == 0;
+}
+
 static void ns0_invariants(void) {
-    static char buf[1024];
-    int ok = slurp("/proc/mntselftest", buf, sizeof buf) > 0 && strstr(buf, "ns_dying=0") != NULL;
+    int ok = in_ns_dying0();
     report("no_dying_ns", ok);
     char cwd[256];
     report("getcwd_ns0", getcwd(cwd, sizeof cwd) != NULL);
@@ -474,11 +482,6 @@ static void newns_suite(void) {
 #define MS_SLAVE_ (1UL << 19)
 #define MS_SHARED_ (1UL << 20)
 #endif
-
-static int in_ns_dying0(void) {
-    static char buf[1024];
-    return slurp("/proc/mntselftest", buf, sizeof buf) > 0 && strstr(buf, "ns_dying=0") != NULL;
-}
 
 static int vm_child(void *arg) {
     (void)arg;
