@@ -30,7 +30,7 @@
 //! never freed, so it can be held across a sleep; a holder or waiter pins the slot against reuse.
 
 use spin::Mutex;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use alloc::{boxed::Box, vec::Vec};
 
 /// Slots. A full COSMIC session holds a few thousand fds in total; the
@@ -227,7 +227,41 @@ pub fn alloc_dev(dev: DevAt, name: Option<&[u8]>) -> u32 {
             Some(Box::new(v.into_boxed_slice()))
         }
     };
+    PORTS.fetch_or(1 << (dev.port % 64), Release);
     alloc_with(0, 0, dev, name)
+}
+
+/// Ports (mod 64) of mounts through whose nodes a device was ever opened.
+static PORTS: AtomicU64 = AtomicU64::new(0);
+
+/// In the mount at `port`, `old` became `new` (and with `exchange` the other way round): descriptions of devices opened by such a
+/// path, or by one below it, get the new one. `bare`: the inodes that were `old` and `new` where that is the name
+/// the kind of the device tells, so that their descriptions have none (else 0). Locks one block of slots at a time. Without memory a description keeps the old name.
+pub(crate) fn renamed(port: u32, bare: [u64; 2], old: &[u8], new: &[u8], exchange: bool) {
+    if PORTS.load(Acquire) & 1 << (port % 64) == 0 { return; }
+    fn moved(p: &[u8], from: &[u8], to: &[u8]) -> Option<Option<Box<Box<[u8]>>>> {
+        let rest = p.strip_prefix(from).filter(|r| r.is_empty() || r[0] == b'/')?;
+        let mut v = Vec::new();
+        if v.try_reserve_exact(to.len() + rest.len()).is_err() { return Some(None); }
+        v.extend_from_slice(to);
+        v.extend_from_slice(rest);
+        Some(Some(Box::new(v.into_boxed_slice())))
+    }
+    for s in &OFDS {
+        for b in 0..SHARD_BLOCKS {
+            let mut t = s.0.lock();
+            let Some(slots) = t.b[b].as_mut() else { break };
+            for e in slots.iter_mut().filter(|e| e.refs != 0 && e.dev.ino != 0 && e.dev.port == port) {
+                let to = match e.name.as_ref() {
+                    None if bare[0] == e.dev.ino => moved(old, old, new),
+                    None if exchange && bare[1] == e.dev.ino => moved(new, new, old),
+                    None => None,
+                    Some(n) => moved(n, old, new).or_else(|| if exchange { moved(n, new, old) } else { None }),
+                };
+                if let Some(Some(n)) = to { e.name = Some(n); }
+            }
+        }
+    }
 }
 
 /// The node a device's description was opened through.

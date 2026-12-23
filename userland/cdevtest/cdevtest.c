@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
@@ -238,6 +239,50 @@ static void dev_open_warm(void) {
         CHECK(unlink(p) == 0 && mknod(p, S_IFCHR | 0666, makedev(1, 3)) == 0 && chmod(p, 0666) == 0);
     }
     CHECK(unlink(p) == 0);
+}
+
+/* The name follows a rename of the node, of a directory above it and an exchange; other open nodes keep theirs. */
+static void dev_fd_rename(const char *dir) {
+    char d[96], d2[96], a[128], b[128], l[160], want[160];
+    snprintf(d, sizeof d, "%s/cdt_ren.%d", dir, (int)getpid());
+    snprintf(d2, sizeof d2, "%s_2", d);
+    CHECK(mkdir(d, 0700) == 0);
+    snprintf(a, sizeof a, "%s/a", d); snprintf(b, sizeof b, "%s/b", d);
+    CHECK(mknod(a, S_IFCHR | 0600, makedev(1, 3)) == 0 && mknod(b, S_IFCHR | 0600, makedev(1, 5)) == 0);
+    int fa = open(a, O_RDWR), fb = open(b, O_RDWR);
+    CHECK(fa >= 0 && fb >= 0);
+    snprintf(want, sizeof want, "%s/c", d);
+    CHECK(rename(a, want) == 0);
+    fd_name(fa, l, sizeof l);
+    if (strcmp(l, want)) { printf("cdevtest: FAIL renamed '%s' want '%s'\n", l, want); fails++; }
+    fd_name(fb, l, sizeof l);
+    if (strcmp(l, b)) { printf("cdevtest: FAIL not renamed '%s' want '%s'\n", l, b); fails++; }
+    if (syscall(SYS_renameat2, AT_FDCWD, want, AT_FDCWD, b, 2 /* RENAME_EXCHANGE */) == 0) {
+        fd_name(fa, l, sizeof l); CHECK(strcmp(l, b) == 0);
+        fd_name(fb, l, sizeof l); CHECK(strcmp(l, want) == 0);
+        CHECK(syscall(SYS_renameat2, AT_FDCWD, want, AT_FDCWD, b, 2) == 0);
+    } else printf("cdevtest: %s: no RENAME_EXCHANGE (errno %d)\n", dir, errno);
+    CHECK(rename(d, d2) == 0);
+    snprintf(want, sizeof want, "%s/c", d2);
+    fd_name(fa, l, sizeof l);
+    if (strcmp(l, want)) { printf("cdevtest: FAIL directory renamed '%s' want '%s'\n", l, want); fails++; }
+    CHECK(unlink(want) == 0);
+    strcat(want, " (deleted)");
+    fd_name(fa, l, sizeof l); CHECK(strcmp(l, want) == 0);
+    snprintf(want, sizeof want, "%s/b", d2);
+    fd_name(fb, l, sizeof l); CHECK(strcmp(l, want) == 0 && unlink(want) == 0 && rmdir(d2) == 0);
+    close(fa); close(fb);
+}
+
+/* A descriptor opened as /dev/full, whose name is not stored, follows too. */
+static void dev_fd_rename_kind(void) {
+    char l[64];
+    int f = open("/dev/full", O_RDONLY);
+    CHECK(f >= 0 && rename("/dev/full", "/dev/cdt_full") == 0);
+    fd_name(f, l, sizeof l); CHECK(strcmp(l, "/dev/cdt_full") == 0);
+    CHECK(rename("/dev/cdt_full", "/dev/full") == 0);
+    fd_name(f, l, sizeof l); CHECK(strcmp(l, "/dev/full") == 0);
+    close(f);
 }
 
 /* Default owner/mode (udev/Linux): console root 0600, ttyN root:tty 0620, media nodes root:video 0660;
@@ -473,6 +518,9 @@ int main(int argc, char **argv) {
     dev_fd_identity();
     dev_fd_copy("/home");
     dev_fd_copy("/dev");
+    dev_fd_rename("/home");
+    dev_fd_rename("/dev");
+    dev_fd_rename_kind();
     dev_open_warm();
     open_cache_cases();
     printf("cdevtest: %s\n", fails ? "FAIL" : "PASS");

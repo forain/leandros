@@ -17910,6 +17910,11 @@ fn dev_kind_name(kind: &VnodeKind) -> Option<&'static [u8]> {
     })
 }
 
+/// Is `path` a name that [`dev_kind_name`] tells?
+fn is_kind_name(path: &[u8]) -> bool {
+    path.strip_prefix(b"/dev/").is_some_and(|n| matches!(n, b"null" | b"zero" | b"full" | b"mem" | b"watchdog" | b"urandom" | [b't', b't', b'y', b'0'..=b'6']))
+}
+
 /// Open the device behind a node that the mount at `from.0` answered (`from`: port, node, path; None: a node of the tmpfs pool).
 /// The description remembers the node, so that fstat and /proc/self/fd tell the one that was opened, as on Linux: a copy
 /// made by mknod has attributes and a name of its own.
@@ -20949,6 +20954,11 @@ impl fscore::serve::Host for FscoreHost {
     fn fifo_busy(&self, port: u32, payload: u64) -> bool {
         let key = payload | (1u64 << 63);
         PIPE_RINGS.lock().iter().any(|r| r.fifo == key && r.fifo_port == port && (r.readers > 0 || r.writers > 0 || r.count > 0 || r.reserved > 0))
+    }
+    fn dev_renamed(&self, port: u32, inos: [u64; 2], old: &[u8], new: &[u8], exchange: bool) {
+        // A description that was opened by the name its kind tells has none stored: it is found by its inode.
+        let bare = |ino, name| if is_kind_name(name) { ino } else { 0 };
+        ofd::renamed(port, [bare(inos[0], old), bare(inos[1], new)], old, new, exchange);
     }
     fn cred(&self, pid: u32) -> xattr::Cred { cred_of(pid) }
     fn real_cred(&self, pid: u32) -> xattr::Cred { real_cred_of(pid) }
