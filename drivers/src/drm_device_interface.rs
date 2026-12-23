@@ -5641,6 +5641,21 @@ pub fn v3d_set_enabled(on: bool) {
     V3D_ENABLED.store(on, Ordering::Relaxed);
 }
 
+/// The open that armed the backend through `SET_CLIENT_CAP`, 0 for none.
+static V3D_ARMED_BY: AtomicU32 = AtomicU32::new(0);
+
+/// The client's switch. The flag is the whole device's, so changing it takes
+/// CAP_SYS_ADMIN, or the open that armed it. Asking for what is already so, or
+/// for a real GPU to be disarmed (ignored), changes nothing and is allowed.
+fn v3d_switch(on: bool, open_id: u32) -> Result<(), DriverError> {
+    if on == v3d_active() || (!on && v3d_hw_armed()) { return Ok(()); }
+    let owner = !on && open_id != 0 && V3D_ARMED_BY.load(Ordering::Relaxed) == open_id;
+    if !owner && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return Err(DriverError::Access); }
+    V3D_ARMED_BY.store(if on { open_id } else { 0 }, Ordering::Relaxed);
+    v3d_set_enabled(on);
+    Ok(())
+}
+
 /// Set once by the Pi 5 probe (`v3d::hw::probe_boot`, phase F) when the real GPU's MMU and
 /// CL queue are up. Never set on QEMU virt: that probe is `rpi5`-only.
 static V3D_HW_ARMED: AtomicBool = AtomicBool::new(false);
@@ -7596,7 +7611,7 @@ impl DrmDeviceInterface {
             DRM_IOCTL_WAIT_VBLANK => Self::std_wait_vblank(arg, open_id),
             DRM_IOCTL_CRTC_GET_SEQUENCE => Self::std_crtc_get_sequence(arg),
             DRM_IOCTL_CRTC_QUEUE_SEQUENCE => Self::std_crtc_queue_sequence(arg, open_id),
-            DRM_IOCTL_SET_CLIENT_CAP => self.std_handle_set_client_cap(arg),
+            DRM_IOCTL_SET_CLIENT_CAP => self.std_handle_set_client_cap(arg, open_id),
             DRM_IOCTL_SET_MASTER => master_set(open_id),
             DRM_IOCTL_DROP_MASTER => master_drop(open_id),
             DRM_IOCTL_GET_MAGIC => self.std_handle_get_magic(arg),
@@ -7808,6 +7823,7 @@ impl DrmDeviceInterface {
     /// prints a banner. `open_id` 0 means "no open identity" and releases
     /// unconditionally.
     pub fn release(&mut self, open_id: u32) {
+        let _ = V3D_ARMED_BY.compare_exchange(open_id, 0, Ordering::Relaxed, Ordering::Relaxed);
         crate::framebuffer::drm_scanout_release(open_id);
         if crate::framebuffer::scanout_owner() == 0 && crate::gpu_kms::extra_crtcs() > 0
             && (open_id == 0 || EXT_OWNER.load(Ordering::Relaxed) == open_id) {
@@ -8782,7 +8798,7 @@ impl DrmDeviceInterface {
 
     /// DRM_IOCTL_SET_CLIENT_CAP — refuse ATOMIC so Smithay selects the legacy
     /// (non-atomic) KMS path we implement; accept UNIVERSAL_PLANES and others.
-    fn std_handle_set_client_cap(&mut self, arg: usize) -> Result<usize, DriverError> {
+    fn std_handle_set_client_cap(&mut self, arg: usize, open_id: u32) -> Result<usize, DriverError> {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         let cap = uread::<drm_set_client_cap>(arg)?;
         match cap.capability {
@@ -8798,7 +8814,7 @@ impl DrmDeviceInterface {
             // accepted-and-ignored so nothing existing can be broken by adding
             // one, and no Mesa/libdrm caller sets a capability above 6.
             DRM_CLIENT_CAP_LEANDROS_V3D => {
-                v3d_set_enabled(cap.value != 0);
+                v3d_switch(cap.value != 0, open_id)?;
                 crate::pci::serial_debug(if cap.value != 0 {
                     "[DRM] v3d backend ARMED (card0 and renderD128 now report \"v3d\")\n"
                 } else {

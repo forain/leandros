@@ -5163,6 +5163,21 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         // checks below submit garbage command lists, which a real GPU would run (and hang on),
         // so they are skipped on hardware.
         let v3d_hw = feat_read && feat[1] == 1;
+        // The switch is the whole device's: another user may ask for what is so, not change it.
+        // Real hardware stays armed and ignores the request.
+        let child = fork();
+        if child == 0 {
+            let o = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+            if o < 0 || setuid(54321) != 0 { _exit(2); }
+            let mut cc = DrmSetClientCap { capability: DRM_CLIENT_CAP_LEANDROS_V3D, value: 1 };
+            if ioctl(o, DRM_IOCTL_SET_CLIENT_CAP, &mut cc as *mut _) != 0 { _exit(3); }
+            cc.value = 0;
+            let r = ioctl(o, DRM_IOCTL_SET_CLIENT_CAP, &mut cc as *mut _);
+            _exit(if v3d_hw { (r != 0) as c_int * 4 } else if r == -1 && errno() == 13 { 0 } else { 5 });
+        }
+        let mut st: c_int = -1;
+        let ok = child > 0 && waitpid(child, &mut st, 0) == child && st == 0;
+        if !report(b"V3D_SWITCH_OWNER_ONLY", ok) { failures += 1; }
         if v3d_hw {
             report_skip(b"V3D_SUBMIT_CL (garbage CL, real hardware)");
             report_skip(b"V3D_DISARM_RESTORES_IDENTITY (latched, real hardware)");
