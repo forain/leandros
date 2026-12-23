@@ -6287,6 +6287,18 @@ pub fn exec_text_set(which: usize, text: Option<ExeText>) {
     drop(old); // after the lock
 }
 
+/// The address space an exec is filling, and its reference to a file that no mapping in there holds yet.
+pub struct ExecImage { pub space: Option<alloc::boxed::Box<mm::vmm::AddressSpace>>, pub file: Option<TaskKept> }
+impl ExecImage { pub const NONE: ExecImage = ExecImage { space: None, file: None }; }
+/// Keep `image` in the calling thread's `Task`; what was there comes back. For the parts of an exec that may wait: a thread
+/// that dies there never drops its locals, and the image and the files it maps would stay for good. While the image is
+/// changed it is with the exec, in a `ksync::must_finish` section, so that nobody frees one that is half changed.
+pub fn exec_image_swap(mut image: ExecImage) -> ExecImage {
+    let pid = current_pid();
+    if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) { core::mem::swap(&mut t.exec_image, &mut image); }
+    image
+}
+
 struct ExePaths {
     /// The path, the mount it was run from (the VFS's `MntRec`), and the (st_dev, st_ino) of the file, when exec knew it,
     /// and the hold on the file.
@@ -11583,7 +11595,9 @@ pub fn set_clear_child_tid(tidptr: usize) {
     }
 }
 
+/// `stay`: the caller's section around `new_as`. It ends when the new space is the task's and the old one is freed.
 pub fn replace_address_space(
+    stay: ksync::MustFinish,
     new_as: mm::vmm::AddressSpace,
     pt_root: usize,
     heap_start: usize,
@@ -11710,6 +11724,7 @@ pub fn replace_address_space(
             }
             drop(old);
         }
+        drop(stay);
         prof::stamp(54);
 
         // A non-canonical ELF entry would #GP the iretq in ring 0.

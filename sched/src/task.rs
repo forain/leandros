@@ -758,6 +758,9 @@ pub struct Task {
     /// The files an exec of this thread keeps from being written to while it loads them (`crate::exec_text_set`). Here
     /// because a thread that dies in its exec does not unwind; dropped with the task.
     pub exec_text: [Option<crate::ExeText>; 2],
+    /// What an exec of this thread has built so far, while it waits for something (`crate::exec_image_swap`). Here for the same
+    /// reason; dropped with the task.
+    pub exec_image: crate::ExecImage,
     /// What a task killed inside a file-system call had borrowed (`fsctx::borrow_cred`), put here when it leaves its slot so
     /// that the reaper drops it outside every lock. Nothing reads it.
     pub borrowed_cred: Option<alloc::sync::Arc<xattr::Cred>>,
@@ -1047,6 +1050,7 @@ impl Task {
             ep_cache: None,
             kept: None,
             exec_text: [None, None],
+            exec_image: crate::ExecImage::NONE,
             borrowed_cred: None,
             slot: crate::slot::NO_SLOT,
             magic: crate::slot::TASK_MAGIC,
@@ -1366,6 +1370,7 @@ impl Task {
         core::ptr::write((dest as usize + core::mem::offset_of!(Task, kept)) as *mut Option<crate::TaskKept>, None);
         let exec_text_ptr = (dest as usize + core::mem::offset_of!(Task, exec_text)) as *mut [Option<crate::ExeText>; 2];
         core::ptr::write(exec_text_ptr, [None, None]);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, exec_image)) as *mut crate::ExecImage, crate::ExecImage::NONE);
         core::ptr::write((dest as usize + core::mem::offset_of!(Task, borrowed_cred)) as *mut Option<alloc::sync::Arc<xattr::Cred>>, None);
 
         let msg2 = b"Task::new_kernel_inplace: completed\r\n";
@@ -1511,6 +1516,7 @@ impl Task {
             ep_cache: None,
             kept: None,
             exec_text: [None, None],
+            exec_image: crate::ExecImage::NONE,
             borrowed_cred: None,
             slot: crate::slot::NO_SLOT,
             magic: crate::slot::TASK_MAGIC,

@@ -183,6 +183,38 @@ struct ExecFileEntry {
     refs:    u32,
 }
 
+/// Change the file of the image that the calling exec has in its `Task`. In a `must_finish` section.
+fn exec_file_swap(file: Option<sched::TaskKept>) -> Option<sched::TaskKept> {
+    let mut image = sched::exec_image_swap(sched::ExecImage::NONE);
+    let old = core::mem::replace(&mut image.file, file);
+    drop(sched::exec_image_swap(image));
+    old
+}
+
+/// The new image of the calling exec is in the thread's `Task` (`sched::exec_image_swap`) while this lives, as the exec may
+/// wait and the thread may be killed there. An exec that fails meanwhile drops this and with it the image.
+struct ExecParked(());
+impl ExecParked {
+    fn new(stay: sched::ksync::MustFinish, space: alloc::boxed::Box<mm::vmm::AddressSpace>) -> ExecParked {
+        drop(sched::exec_image_swap(sched::ExecImage { space: Some(space), file: None }));
+        drop(stay);
+        ExecParked(())
+    }
+    /// The image again, to change it, and the reference [`interp_lazy`] left with it. A kill waits until the first is dropped.
+    fn back(self) -> (sched::ksync::MustFinish, alloc::boxed::Box<mm::vmm::AddressSpace>, Option<sched::TaskKept>) {
+        let stay = sched::ksync::must_finish();
+        core::mem::forget(self);
+        let image = sched::exec_image_swap(sched::ExecImage::NONE);
+        (stay, image.space.expect("exec: the image is in the Task"), image.file)
+    }
+}
+impl Drop for ExecParked {
+    fn drop(&mut self) {
+        let _stay = sched::ksync::must_finish();
+        drop(sched::exec_image_swap(sched::ExecImage::NONE));
+    }
+}
+
 const MAX_EXEC_FILES: usize = 64;
 static EXEC_FILES: spin::Mutex<[Option<ExecFileEntry>; MAX_EXEC_FILES]> =
     spin::Mutex::new([None; MAX_EXEC_FILES]);
@@ -199,7 +231,8 @@ fn exec_file_register(port: u32, file_id: u32, mnt: (u16, u32)) -> Option<usize>
         // the VMA); it is released from a sleepable context (`drain_map_holds`), so there is no per-open fallback here.
         let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
         let cap = mmap_file_register(port, sb, ino, MapVia { mnt, port })?;
-        if !mmap_file_adopt(cap, port, file_id as u64) { fscore::fast::close(port, file_id as u64); }
+        // Closing one more handle waits for the daemon, and the exec cannot be killed here.
+        if !mmap_file_adopt(cap, port, file_id as u64) { MAP_HOLD_DROP.lock().push((port, file_id as u64)); }
         return Some(cap);
     }
     if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
@@ -8024,14 +8057,23 @@ fn exec_header_held(key: u32, fd: usize, tmp: bool, first: &[u8]) -> Option<allo
 /// private-mmap registry cap (one reference, the caller's) naming its inode.
 /// None when its mount cannot do that (or the registry is full): the caller
 /// falls back to the eager loader.
+/// The reference to the registry entry stays in the `Task`, for [`ExecParked::back`]: the caller has the image there.
 fn interp_lazy(p: &ExecProbe, kp: &KPath) -> Option<(usize, alloc::vec::Vec<u8>)> {
     let Some(vfs::VnodeKind::MountedFile { port, file_id }) = vfs::vfs_get_node_kind(p.key, p.fd) else { return None };
     if !exec_lazy_ok(port, file_id as u64) { return None; }
     let hdr = exec_header_held(p.key, p.fd, false, &p.buf)?;
     let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
-    let cap = mmap_file_register(port, sb, ino, MapVia { mnt: exec_mnt(p.key, p.fd, kp), port })?;
+    let via = MapVia { mnt: exec_mnt(p.key, p.fd, kp), port };
+    let stay = sched::ksync::must_finish();
+    let cap = mmap_file_register(port, sb, ino, via)?;
+    drop(exec_file_swap(Some(sched::TaskKept::new(|cap, _| exec_file_release(cap as usize), cap as u64, 0))));
+    drop(stay);
     // A remote file's mappings need an open handle of their own.
-    if fscore::fast::remote(port) && !mmap_file_hold(cap, port, file_id as u64, p.pid, 0, false) { mmap_file_ref(cap, false); return None; }
+    if fscore::fast::remote(port) && !mmap_file_hold(cap, port, file_id as u64, p.pid, 0, false) {
+        let _stay = sched::ksync::must_finish();
+        drop(exec_file_swap(None));
+        return None;
+    }
     Some((cap, hdr))
 }
 
@@ -8315,6 +8357,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // Fallback: the eager whole-file loader, for ramfs/initrd binaries and
     // for anything the header probe rejects.
     let mut exec_cap: usize = 0;
+    // From the moment something is made that only this frame knows, a kill waits, until it is in the `Task` (`ExecParked`).
+    let mut stay = None;
     let mut header_data: Option<alloc::vec::Vec<u8>> = None;
     let probe_kind = probe.as_ref().and_then(|p| vfs::vfs_get_node_kind(p.key, p.fd));
     let mounted = matches!(probe_kind, Some(vfs::VnodeKind::MountedFile { .. }));
@@ -8328,6 +8372,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     if let Some((key, fd, hdr)) = main_hdr {
         // The private table is only ours: the steal cannot see another file.
         let mnt = exec_mnt(key, fd, &kpath);
+        stay = Some(sched::ksync::must_finish());
         match vfs::steal_mounted_file(key, fd) {
             Some((port, file_id)) => match exec_file_register(port, file_id, mnt) {
                 Some(cap) => {
@@ -8337,11 +8382,12 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
                 }
                 None => {
                     // Registry full — close the stolen mount file, fall back.
+                    stay = None;
                     fscore::fast::close(port, file_id as u64);
                     stolen_lost = true; // the held handle is gone: the eager read opens the path again
                 }
             },
-            None => {}
+            None => stay = None,
         }
     }
 
@@ -8431,6 +8477,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // BEFORE argv/envp are collected. The new address space is
     // private to this call until replace_address_space, so no lock is needed.
     // ── Load ELF into fresh address space ─────────────────────────────────────
+    let stay = stay.unwrap_or_else(sched::ksync::must_finish);
     let pt_root = unsafe { arch_alloc_page_table_root() };
     if pt_root == 0 {
         if exec_cap != 0 { exec_file_release(exec_cap); }
@@ -8511,12 +8558,11 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // static-PIE (ET_DYN, no PT_INTERP) binaries have no interpreter: the kernel
     // enters their own entry directly and AT_BASE stays 0 (musl's rcrt1
     // self-relocates from AT_PHDR).
+    let mut parked = ExecParked::new(stay, new_as);
     let mut entry   = elf_info.entry;   // no-interp default: jump straight in
     let mut at_base = 0u64;
     if let Some((ioff, ilen)) = elf_info.interp {
-        if ilen == 0 || ioff.saturating_add(ilen) > elf_bytes.len() {
-            drop(new_as); return -8;
-        }
+        if ilen == 0 || ioff.saturating_add(ilen) > elf_bytes.len() { return -8; }
         let raw = &elf_bytes[ioff..ioff + ilen];
         let plen = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
         // Copy the path out of the header buffer so nothing borrows it across
@@ -8526,17 +8572,17 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         // musl, not the image's libc (a different musl build/revision and
         // file). For an unjailed task this is the same absolute path as
         // before.
-        if plen == 0 || plen >= KPATH_MAX { drop(new_as); return -8; }
+        if plen == 0 || plen >= KPATH_MAX { return -8; }
         // In a mount namespace the interpreter's symlinks resolve in
         // namespace space too (an absolute link is anchored at the pivoted
         // root, never at the host volume).
         let interp_kp = match resolve_ns(&raw[..plen]).and_then(KPath::from_ns).and_then(ns_follow_links) {
             Ok(k) => k,
-            Err(e) => { drop(new_as); return e; }
+            Err(e) => return e,
         };
         let interp_path = match core::str::from_utf8(interp_kp.bytes()) {
             Ok(s) => s,
-            Err(_) => { drop(new_as); return -8; }
+            Err(_) => return -8,
         };
 
         // Preferred: demand-paged, like the main image. The interpreter is
@@ -8554,33 +8600,35 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
                     serial_print_str(interp_path);
                     serial_print_str("\n");
                 }
-                drop(new_as); return e;
+                return e;
             }
         };
         nodump |= ip.unreadable;
         if let Some((icap, ihdr)) = interp_lazy(&ip, &interp_kp) {
+            let (stay, mut new_as, file) = parked.back();
             let r = elf::load_lazy(&ihdr, &mut new_as, icap, INTERP_BASE);
-            mmap_file_ref(icap, false); // the VMAs hold their own references
+            drop(file); // the VMAs hold their own references
+            parked = ExecParked::new(stay, new_as);
             match r {
                 Ok(ii) => { entry = ii.entry; at_base = INTERP_BASE as u64; }
-                Err(e) => { drop(new_as); return interp_errno(e); }
+                Err(e) => return interp_errno(e),
             }
         } else {
         match held_whole(ip.key, ip.fd) {
-            Some(ibytes) => match elf::load(&ibytes, &mut new_as, INTERP_BASE) {
-                Ok(ii) => { entry = ii.entry; at_base = INTERP_BASE as u64; }
-                Err(e) => { drop(new_as); return interp_errno(e); }
-            },
-            None => { drop(new_as); return -5; } // EIO
+            Some(ibytes) => {
+                let (stay, mut new_as, _) = parked.back();
+                let r = elf::load(&ibytes, &mut new_as, INTERP_BASE);
+                parked = ExecParked::new(stay, new_as);
+                match r {
+                    Ok(ii) => { entry = ii.entry; at_base = INTERP_BASE as u64; }
+                    Err(e) => return interp_errno(e),
+                }
+            }
+            None => return -5, // EIO
         }
         }
     }
     sched::prof::stamp(36);
-    // Pin the heap to the main image regardless of whether the interpreter load
-    // moved it.
-    new_as.heap_start = main_heap;
-    new_as.heap_end   = main_heap;
-
     // The loaders are done with the file bytes (eager: copied into the new
     // address space; lazy: only the header was ever read).  Free the buffers
     // explicitly: replace_address_space below never returns, so destructors
@@ -8653,6 +8701,12 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // at every exec — ~8 MiB of untouched RSS per process.
     let stack_flags = PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE;
     let stack_size = exec_stack_size();
+    // From here to the finished stack nothing waits for anybody.
+    let (stay, mut new_as, _) = parked.back();
+    // Pin the heap to the main image regardless of whether the interpreter load
+    // moved it.
+    new_as.heap_start = main_heap;
+    new_as.heap_end   = main_heap;
     if !new_as.map_lazy(USER_STACK_TOP - stack_size, stack_size, stack_flags, false) {
         let r = enomem_map_site("execve/user-stack");
         drop(new_as); return r;
@@ -8867,6 +8921,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // its current tid (the dethread may give it the leader's), the killed
     // siblings' lists right after, both while the old address space is
     // still mapped (Linux: exec_mm_release).
+    let parked = ExecParked::new(stay, new_as);
     sched::robust::release_current();
     sched::prof::stamp(56);
     let old_tid = current_pid();
@@ -8913,7 +8968,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     if fd_err < 0 {
         // No memory for the copy, and no way back to the old image: the process ends, as on Linux, rather than run the
         // new one with descriptors missing or shared.
-        drop(new_as);
+        drop(parked);
         drop(kpath);
         drop(memfd_ref);
         sched::exit_group_signal(11);
@@ -9003,13 +9058,14 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // `Box` still alive in this frame is never deallocated — `*new_as` as the
     // argument moved the value out but left the 56-byte box allocation to a
     // scope end that never comes, one slab object per exec.
-    let new_as: mm::vmm::AddressSpace = { let b = new_as; *b };
+    let (stay, new_as, _) = parked.back();
+    let new_as: mm::vmm::AddressSpace = *new_as;
     // `replace_address_space` never returns, so nothing this frame still owns
     // is ever dropped: the resolved path (one or two small Vecs) leaked on
     // every successful exec until 2026-10-23 (openbugs L1.9).
     drop(kpath);
     sched::prof::stamp(40);
-    replace_address_space(new_as, pt_root, heap_start, entry, user_sp);
+    replace_address_space(stay, new_as, pt_root, heap_start, entry, user_sp);
 }
 
 // ── I/O syscalls ──────────────────────────────────────────────────────────────

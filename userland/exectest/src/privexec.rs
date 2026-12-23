@@ -488,9 +488,10 @@ unsafe fn test_errnos() -> c_int {
             if !expect(b"exec_after_writer_mapping\0", run_as_user(p, b"--exit0\0", nothing), 0) { f += 1; }
         }
         if !write_to_running(p) { f += 1; }
-        if !write_after_exec_race(p) { f += 1; }
+        if !write_after_exec_race(p, 300, b"write_after_exec_race\0") { f += 1; }
         unlink(p.as_ptr());
     }
+    if !umount_after_exec_race() { f += 1; }
     f
 }
 
@@ -503,10 +504,10 @@ extern "C" fn race_exec(_: *mut c_void) -> *mut c_void {
 }
 /// Threads exec `p` at the same time, and the process ends under them, by its own _exit or by SIGKILL: the execs that never
 /// come to an end must not leave the file busy.
-unsafe fn write_after_exec_race(p: &[u8]) -> bool {
+unsafe fn write_after_exec_race(p: &[u8], rounds: u32, name: &[u8]) -> bool {
     RACE_PATH = p.as_ptr();
     let (mut bad, mut started) = (0, 0);
-    for round in 0..300u32 {
+    for round in 0..rounds {
         let child = fork();
         if child == 0 {
             let mut t = 0usize;
@@ -532,7 +533,25 @@ unsafe fn write_after_exec_race(p: &[u8]) -> bool {
         }
         if bad != 0 { break; }
     }
-    expect(b"write_after_exec_race\0", Some((bad != 0 || started < 250) as c_int), 0)
+    expect(name, Some((bad != 0 || started < rounds as i32 * 5 / 6) as c_int), 0)
+}
+
+/// The same execs from a mount of their own: what they had mapped so far goes with them, else the mount stays busy.
+unsafe fn umount_after_exec_race() -> bool {
+    let (d, p) = (b"/home/.privexec-mnt\0", b"/home/.privexec-mnt/x\0");
+    mkdir(d.as_ptr(), 0o755);
+    if mount(d.as_ptr(), d.as_ptr(), core::ptr::null(), MS_BIND, core::ptr::null()) != 0 { rmdir(d.as_ptr()); return fail_at(b"umount_after_exec_race\0", 1); }
+    let ran = stage_copy(p, 0o755, false) && write_after_exec_race(p, 120, b"write_after_exec_race_bind\0");
+    unlink(p.as_ptr());
+    let mut e = 0;
+    // A dead thread may be freed a moment after its process was reported.
+    for _ in 0..200 {
+        if umount(d.as_ptr()) == 0 { e = 0; break; }
+        e = *__errno_location();
+        nap();
+    }
+    rmdir(d.as_ptr());
+    expect(b"umount_after_exec_race\0", Some(e), 0) && ran
 }
 
 /// While `p` runs it can be read but neither opened for writing nor truncated; once it ended it can.
