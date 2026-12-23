@@ -309,7 +309,8 @@ fn journal_replays_metadata_and_superblock() {
 
 #[test]
 fn journal_fast_commits_and_unknown_features_are_refused() {
-    let mk = |inc: u32, tid: Option<u32>| {
+    // The journal has 30 blocks, 4 of them for fast commits: the ring ends before block 26, the first fast commit is in block 27.
+    let mk_at = |inc: u32, tid: Option<u32>, at: u32| {
         let mut im = Img::new(1024, 400, true);
         im.dir(2, 2, &[]);
         let mut j = Jnl::new(&mut im, 30, 1, inc, 0);
@@ -319,10 +320,12 @@ fn journal_fast_commits_and_unknown_features_are_refused() {
             p16(&mut b, 0, 9);
             p16(&mut b, 2, 8);
             p32(&mut b, 8, j.seq.wrapping_add(t));
-            im.write(j.start + 26, &b);
+            im.write(j.start + at, &b);
         }
         open(&im.finish()).err()
     };
+    let mk = |inc, tid| mk_at(inc, tid, 27);
+    assert_eq!(mk_at(0x31, Some(0), 26), None, "the block between the ring and the fast commits is not used");
     assert_eq!(mk(0x31, None), None);
     assert_eq!(mk(0x31, Some(u32::MAX)), None, "left over from an older transaction");
     assert!(matches!(mk(0x31, Some(0)), Some(Error::Unsupported(_))));

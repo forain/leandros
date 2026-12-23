@@ -187,7 +187,9 @@ impl ExtFs {
         }
         let ip = Arc::new(self.fs.inode(n).map_err(|e| self.err(e))?);
         let mut g = self.icache.lock();
-        let old = if g.len() >= ICACHE_MAX { core::mem::take(&mut *g) } else { BTreeMap::new() };
+        // an inode can be as large as a block of 64 KiB on the volume, and is kept as it is there: at most 8 MiB of them
+        let max = ICACHE_MAX.min((8 << 20) / (300 + self.fs.sb.inode_size as usize));
+        let old = if g.len() >= max { core::mem::take(&mut *g) } else { BTreeMap::new() };
         g.insert(n, ip.clone());
         drop(g);
         drop(old);
