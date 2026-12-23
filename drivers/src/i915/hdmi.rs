@@ -47,9 +47,11 @@ pub const TMDS_165: u32 = 165_000;
 /// Highest TMDS clock (kHz) of the DP++ adaptor on a dual-mode port, 0 = no adaptor in the way.
 /// `regs`: the first 32 bytes at DDC address 0x40, None when nothing answered. As Linux
 /// `intel_hdmi_dp_dual_mode_detect`: a type 1 DVI adaptor need not answer, so silence on a port the
-/// VBT calls dual-mode counts as one.
+/// VBT calls dual-mode counts as one; on a native HDMI port whatever answers there is part of the sink or
+/// the cable and sets no limit.
 pub fn dual_mode_max_khz(regs: Option<&[u8; 32]>, vbt_dual: bool) -> u32 {
-    let Some(r) = regs else { return if vbt_dual { TMDS_165 } else { 0 } };
+    if !vbt_dual { return 0; }
+    let Some(r) = regs else { return TMDS_165 };
     // Type 2: ADAPTOR_ID (0x10) is 0xA0 (type) | 0 (revision), the limit in 2.5 MHz at 0x1D.
     if r[0x10] == 0xA0 && r[0x1D] != 0 && r[0x1D] != 0xFF { return r[0x1D] as u32 * 2500; }
     TMDS_165
@@ -194,13 +196,17 @@ mod tests {
         assert_eq!(dual_mode_max_khz(None, true), TMDS_165);
         let mut r = [0u8; 32];
         r[..16].copy_from_slice(b"DP-HDMI ADAPTOR\x04");
-        assert_eq!(dual_mode_max_khz(Some(&r), false), TMDS_165);
+        assert_eq!(dual_mode_max_khz(Some(&r), true), TMDS_165);
         r[0x10] = 0xA0;
-        assert_eq!(dual_mode_max_khz(Some(&r), false), TMDS_165);
+        assert_eq!(dual_mode_max_khz(Some(&r), true), TMDS_165);
         r[0x1D] = 120;
-        assert_eq!(dual_mode_max_khz(Some(&r), false), 300_000);
+        assert_eq!(dual_mode_max_khz(Some(&r), true), 300_000);
         r[0x1D] = 0xFF;
-        assert_eq!(dual_mode_max_khz(Some(&r), false), TMDS_165);
+        assert_eq!(dual_mode_max_khz(Some(&r), true), TMDS_165);
+        // A native HDMI port: 4K30 (297 MHz) stays available whatever answers at the adaptor's address.
+        assert_eq!(dual_mode_max_khz(Some(&r), false), 0);
+        r[0x1D] = 120;
+        assert_eq!(dual_mode_max_khz(Some(&r), false), 0);
         assert!(vbt_dual_mode(0x60D6) && !vbt_dual_mode(0x60D2) && !vbt_dual_mode(0x68C6));
     }
 }
