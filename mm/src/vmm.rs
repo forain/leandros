@@ -3319,16 +3319,18 @@ impl AddressSpace {
     }
 
     fn zap_backing_if(&mut self, from: u64, to: u64, sel: impl Fn(&VmaRegion) -> bool, keep_cow: bool) -> usize {
+        self.zap_backing_by(from, to, |r| sel(r).then_some(if keep_cow { u64::MAX } else { 0 }))
+    }
+
+    /// Drop the pages with file bytes in `[from, to)` of every lazy mapping for which `sel` gives a value; private pages the
+    /// mapper has written go only from that file offset on.
+    fn zap_backing_by(&mut self, from: u64, to: u64, sel: impl Fn(&VmaRegion) -> Option<u64>) -> usize {
         let pt = self.page_table_root;
         let mut released: Vec<usize> = Vec::new();
         let mut flush: Vec<(usize, usize)> = Vec::new();
         let mut peak_noted = false;
         for i in 0..self.regions.len() {
-            let hit = match self.regions[i].as_ref() {
-                Some(r) => r.lazy && sel(r),
-                None => false,
-            };
-            if !hit { continue; }
+            let Some(cow_from) = self.regions[i].as_ref().filter(|r| r.lazy).and_then(&sel) else { continue };
             if !peak_noted { self.update_hiwater(); peak_noted = true; }
             let r = self.regions[i].as_mut().unwrap();
             let base = r.file_off;
@@ -3341,7 +3343,7 @@ impl AddressSpace {
                 if off < from || off >= to || (idx * PAGE_SIZE) as u64 >= extent { continue; }
                 // Linux keeps a private page the mapper already CoW'd.
                 if r.tracks_cow_vmo() && r.is_written(idx) { continue; }
-                if keep_cow && r.map_flags & MAP_SHARED == 0 && r.is_written(idx) { continue; }
+                if off < cow_from && r.map_flags & MAP_SHARED == 0 && r.is_written(idx) { continue; }
                 let phys = core::mem::replace(&mut r.lazy_pages[idx], 0);
                 unsafe { unmap_page(pt, r.start + idx * PAGE_SIZE); }
                 r.set_written(idx, false);
@@ -3359,10 +3361,19 @@ impl AddressSpace {
 
     /// Every page of every cached file or tmpfs object that this space can fault in again is dropped: all pages
     /// of shared mappings (the object holds the data), clean pages of private ones. For the child of a fork that
-    /// a truncate or invalidation walk missed (`sched::aswalk`). A private page already copied on write stays, also
-    /// past a new end of file (Linux drops those too; no data of the file is in them).
+    /// a truncate or invalidation walk missed (`sched::aswalk`). A private page already copied on write goes only when
+    /// it lies past the end its file has now, as the truncate's own walk does. A truncate changes the size in the page
+    /// cache before it walks, so the size read here is the one the missed walk was for, or a newer one. Not known here,
+    /// and so left alone: the size of a tmpfs object (`vmo`), and that a file shrank and grew again since.
     pub fn zap_all_refaultable(&mut self) -> usize {
-        self.zap_backing_if(0, u64::MAX, |r| r.vmo != 0 || (is_file_backed(r.file_cap) && file_key(r.file_cap) != 0), true)
+        self.zap_backing_by(0, u64::MAX, |r| {
+            if r.vmo != 0 { return Some(u64::MAX); }
+            if !is_file_backed(r.file_cap) { return None; }
+            let key = file_key(r.file_cap);
+            if key == 0 { return None; }
+            if r.map_flags & MAP_SHARED != 0 { return Some(u64::MAX); }
+            Some(crate::pagecache::file_size(key).map_or(u64::MAX, |size| size.div_ceil(PAGE_SIZE as u64).saturating_mul(PAGE_SIZE as u64)))
+        })
     }
 
     /// Write-back of the page-cache pages `pgoffs` (sorted) of file `key` is

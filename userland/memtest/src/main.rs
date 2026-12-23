@@ -85,6 +85,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             let mut f = 0;
             if !test_truncate_mapped_sigbus() { f += 1; }
             if !test_truncate_followups() { f += 1; }
+            if !test_fork_truncate_private_copy() { f += 1; }
             if !test_mremap_linux_semantics() { f += 1; }
             if !test_prot_none_moves_nothing_behind() { f += 1; }
             if !test_proc_maps_names() { f += 1; }
@@ -195,6 +196,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_munmap_frees_page_tables() { failures += 1; }
     if !test_truncate_mapped_sigbus() { failures += 1; }
     if !test_truncate_followups() { failures += 1; }
+    if !test_fork_truncate_private_copy() { failures += 1; }
     if !test_mremap_linux_semantics() { failures += 1; }
     if !test_prot_none_moves_nothing_behind() { failures += 1; }
     if !test_proc_maps_names() { failures += 1; }
@@ -3544,6 +3546,59 @@ unsafe fn child_signal(f: impl FnOnce()) -> i32 {
     let pid = fork();
     if pid == 0 { f(); exit(0); }
     wait_status(pid) & 0x7f
+}
+
+/// A fork races an ftruncate of a file whose pages past the new end the parent has private copies of. Once both are done
+/// neither the parent nor the child may still have such a page: SIGBUS, and the copies below the new end stay.
+unsafe fn test_fork_truncate_private_copy() -> bool {
+    let name = b"fork_truncate_private_copy\0";
+    const PAGES: usize = 512;
+    const KEEP: usize = 8;
+    let path = b"/root/.memtest-forktrunc\0";
+    let fd = pc_make_file(path, KEEP, 9);
+    if fd < 0 { return report(name, false); }
+    let flags = mmap(core::ptr::null_mut(), PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0) as *mut u32;
+    if flags as isize == -1 { close(fd); unlink(path.as_ptr()); return report(name, false); }
+    let (go, done) = (flags, flags.add(1));
+    let (mut kept, mut lost, mut broken) = (0usize, 0usize, false);
+    for round in 0..200usize {
+        if syscall2(SYS_FTRUNCATE_NR, fd as usize, PAGES * PAGE) != 0 { broken = true; break; }
+        let p = mmap(core::ptr::null_mut(), PAGES * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
+        if p as isize == -1 { broken = true; break; }
+        for pg in 0..PAGES { core::ptr::write_volatile(p.add(pg * PAGE), 0xC0); }
+        core::ptr::write_volatile(go, 0);
+        core::ptr::write_volatile(done, 0);
+        let cutter = fork();
+        if cutter == 0 {
+            while core::ptr::read_volatile(go) == 0 { core::hint::spin_loop(); }
+            for _ in 0..round * 200 { core::hint::spin_loop(); } // move the truncate through the fork
+            let ok = syscall2(SYS_FTRUNCATE_NR, fd as usize, KEEP * PAGE) == 0;
+            core::ptr::write_volatile(done, 1);
+            exit(if ok { 0 } else { 1 });
+        }
+        if cutter < 0 { broken = true; munmap(p as _, PAGES * PAGE); break; }
+        core::ptr::write_volatile(go, 1);
+        let child = fork();
+        if child == 0 {
+            while core::ptr::read_volatile(done) == 0 { core::hint::spin_loop(); }
+            if (0..KEEP).any(|pg| core::ptr::read_volatile(p.add(pg * PAGE)) != 0xC0) { exit(2); }
+            let _ = core::ptr::read_volatile(p.add((KEEP + round % (PAGES - KEEP)) * PAGE));
+            exit(0); // the copy past the end is still there
+        }
+        let st = wait_status(child);
+        if child < 0 || wait_status(cutter) != 0 { broken = true; }
+        if st & 0x7f != 7 { if st == 0 { kept += 1; } else { lost += 1; } }
+        if child_signal(|| { let _ = core::ptr::read_volatile(p.add((PAGES - 1) * PAGE)); }) != 7 { kept += 1; }
+        munmap(p as _, PAGES * PAGE);
+        if broken { break; }
+    }
+    if broken { puts(b"  setup failed\0".as_ptr()); }
+    if kept != 0 { puts(b"  a private copy past the new end survived\0".as_ptr()); }
+    if lost != 0 { puts(b"  a private copy below the new end was lost\0".as_ptr()); }
+    munmap(flags as _, PAGE);
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, !broken && kept == 0 && lost == 0)
 }
 
 /// Write `byte` over page `pg` of `fd` through write(2).
