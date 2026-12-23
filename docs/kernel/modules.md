@@ -190,7 +190,7 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 
 ## FAT as fat.kmod
 
-`FAT_FS` is a `tristate` (default `y`). `CONFIG_MODULES=y` + `CONFIG_FAT_FS=m` builds `modules/fat` from the same `servers/fat` crate as the built-in server, with its `kenv.rs` seam over `kapi_blk_raw_read`, `kapi_blk_info` and `kapi_free_bytes` (the module is read-only, so it uses no write call). One module registers both `vfat` and `exfat` (aliases `fs vfat` and `fs exfat`), so `mount -t vfat` and `mount -t exfat` autoload it; `rmmod fat` is EBUSY while a volume is mounted. Both types are `RDONLY_ONLY`: a read-write mount request answers `EROFS` and the system `mount` reports a read-only device. Test: `runtests --suite fatmod` (private `=m` build, as `fsmod`); `scripts/kmod/kmodpost.py` allows the `fat-server` and `fat-core` crates as module dependencies.
+`FAT_FS` is a `tristate` (default `y`). `CONFIG_MODULES=y` + `CONFIG_FAT_FS=m` builds `modules/fat` from the same `servers/fat` crate as the built-in server, with its `kenv.rs` seam over `kapi_blk_raw_read`, `kapi_blk_info` and `kapi_free_bytes` (the module is read-only, so it uses no write call; `fat.rw=1` applies to the built-in server only). One module registers both `vfat` and `exfat` (aliases `fs vfat` and `fs exfat`), so `mount -t vfat` and `mount -t exfat` autoload it; `rmmod fat` is EBUSY while a volume is mounted. Both types are `RDONLY_ONLY`: a read-write mount request answers `EROFS` and the system `mount` reports a read-only device. Test: `runtests --suite fatmod` (private `=m` build, as `fsmod`); `scripts/kmod/kmodpost.py` allows the `fat-server` and `fat-core` crates as module dependencies.
 
 ## Unloading modules
 

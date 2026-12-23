@@ -15,6 +15,9 @@ mod phase6;
 mod phase7;
 mod phase8;
 mod phase9;
+mod phase10;
+mod phase11;
+mod phase12;
 
 #[cfg(target_arch = "aarch64")] const SYS_NEWFSTATAT: usize = 79;
 #[cfg(target_arch = "x86_64")]  const SYS_NEWFSTATAT: usize = 262;
@@ -195,6 +198,7 @@ unsafe fn slurp(path: &[u8], buf: &mut [u8]) -> isize {
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *const u8) -> i32 {
     if let Some(c) = phase4::exec_child_main(argc, argv) { return c; }
+    if argc >= 2 && **argv.add(1) == b'n' { return 0; } // "nothing" (phase 11)
     if argc >= 2 { let p = *argv.add(1); if *p == b'b' && *p.add(1) == b'e' { bench(false); bench(true); return 0; } }
     // FUSE_FS=m: /dev/fuse does not exist before the module's first load; the first open of a 10:229 node loads it.
     #[cfg(target_arch = "x86_64")] const SYS_MKNODAT: usize = 259;
@@ -307,6 +311,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     phase5::phase5_dio_mmap();
     phase6::phase6();
     phase7::phase7();
+    phase10::phase10();
+    phase11::phase11();
+    phase12::phase12();
     if unsafe { FAILS } != 0 { 1 } else { 0 }
 }
 

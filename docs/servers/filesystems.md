@@ -8,7 +8,7 @@ LeandrOS stores its root and data volumes on a real, read-write **F2FS** impleme
 |---|---|---|---|
 | `f2fs` | `/`, `/home` | a block device (virtio-blk, USB mass storage, or SD on the Raspberry Pi) — real persistent storage | `servers/f2fs`, one instance per volume, answered through [fscore](fscore.md) by default |
 | `xfs` | any mount point (`mount -t xfs`) | a block device; read-only (log replayed in memory); read-write only with `xfs.rw=1` on a volume that passes the gate ([below](#xfs)), setattr only so far | `servers/xfs` on fscore; optional module ([below](#xfs)) |
-| `vfat`, `exfat` | any mount point (`mount -t vfat`, `mount -t exfat`) | a block device; **read-only only**, the device is never written, not even the dirty flag ([below](#fat)) | `servers/fat` on fscore (FAT12/16/32 and exFAT, one `fat.ko`); built in by default (`CONFIG_FAT_FS=y`), loadable with `=m` |
+| `vfat`, `exfat` | any mount point (`mount -t vfat`, `mount -t exfat`) | a block device; read-only (the device is never written, not even the dirty flag); read-write only with `fat.rw=1` ([below](#fat)) | `servers/fat` on fscore (FAT12/16/32 and exFAT, one `fat.ko`); built in by default (`CONFIG_FAT_FS=y`), loadable with `=m` |
 | `overlay` | any mount point | stacked mounts (`lowerdir`, `upperdir`, `workdir`) | `servers/overlay` on fscore; optional module ([below](#overlayfs)) |
 | FUSE | any mount point | a userspace daemon on `/dev/fuse` | `servers/fuse` on fscore; optional module |
 | `tmpfs` | `/tmp`, `/dev/shm`, `/run/user` (and `/run/user/<uid>`) | anonymous memory, page-shared across processes | `servers/memfs` on fscore, one hidden superblock per mount ([vfs.md](vfs.md#tmpfs)) |
@@ -140,6 +140,7 @@ All are read once, from the kernel command line (`/proc/cmdline`, the stick's `l
 | `fscore.pcache=` | `1` | per-CPU path cache: `0` off, `verify` compares every hit with a fresh walk |
 | `tmpfs.memfs=`, `procfs.synth=` | `1` | `0` restores the previous VFS-served tmpfs, `/proc` arms |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=`, `xfs.rw=`, `xfs.rw_uuid=` | `0`, `recover`, `8`, `0`, none | see [xfs](#xfs) |
+| `fat.rw=` | `0` | `1`: `vfat` and `exfat` may be mounted read-write, see [FAT](#fat) |
 | `pcache=0` | on | no page cache for `read(2)`; mappings cache only for their lifetime. See [memory.md](../kernel/memory.md#the-unified-page-cache) |
 | `pcache.max_mb=N` | half of RAM | page-cache cap |
 | `usbms.wryield=0` | on | one FIFO disk queue instead of reads-first ([pc.md](../hardware/pc.md#reads-before-writes-and-the-slow-stick-emulation)) |
@@ -164,7 +165,7 @@ Since December 2026 f2fs requests are answered by the generic [fscore](fscore.md
 
 ## FAT
 
-`servers/fat` reads FAT12, FAT16, FAT32 (`-t vfat`) and exFAT (`-t exfat`) on fscore, on top of `lib/fat-core`. Both types live in one module, `fat.ko` (`CONFIG_FAT_FS`, default `y`; `=m` makes `/proc/modules` show `fat` and `mount -t vfat` autoload it through the `fs vfat` and `fs exfat` aliases). Mounting is **read-only only**: the types carry `RDONLY_ONLY`, so a read-write request answers `EROFS`, as the man page of mount(2) describes for a file system that can only be read; the system `mount` then prints `mount: <dev> is write-protected, mounting read-only` and retries with `MS_RDONLY`, as mount(8) does (a caller that uses mount(2) directly, such as a future udisks, must retry the same way). Linux 7.3 itself mounts a write-protected block device read-only without an error; that is not done here, because the other read-only types answer `EROFS` too. Nothing is ever written to the device, not even the volume-dirty flag. `mount` without `-t` works through blkid. While mounted the block device is fenced against raw writes, and `umount` with an open file or a mapping gives `EBUSY`.
+`servers/fat` reads FAT12, FAT16, FAT32 (`-t vfat`) and exFAT (`-t exfat`) on fscore, on top of `lib/fat-core`. Both types live in one module, `fat.ko` (`CONFIG_FAT_FS`, default `y`; `=m` makes `/proc/modules` show `fat` and `mount -t vfat` autoload it through the `fs vfat` and `fs exfat` aliases). Mounting is **read-only by default** (writing: [below](#writing-to-fat)): the types carry `RDONLY_ONLY`, so a read-write request answers `EROFS`, as the man page of mount(2) describes for a file system that can only be read; the system `mount` then prints `mount: <dev> is write-protected, mounting read-only` and retries with `MS_RDONLY`, as mount(8) does (a caller that uses mount(2) directly, such as a future udisks, must retry the same way). Linux 7.3 itself mounts a write-protected block device read-only without an error; that is not done here, because the other read-only types answer `EROFS` too. Nothing is ever written to the device, not even the volume-dirty flag. `mount` without `-t` works through blkid. While mounted the block device is fenced against raw writes, and `umount` with an open file or a mapping gives `EBUSY`.
 
 - **Mount options** (Linux names): `uid`, `gid`, `umask`, `fmask`, `dmask`, `utf8`, `iocharset=utf8`, `codepage=437`, `shortname=lower|win95|winnt|mixed`, `showexec`, `rodir`, `usefree`, `quiet`, `errors=continue|remount-ro|panic`, `time_offset=<minutes>`, `tz=UTC`, and the generic `ro`/`nosuid`/`nodev`/`noexec`/... flags. exFAT takes `uid`, `gid`, `umask`, `fmask`, `dmask`, `iocharset`, `errors`, `time_offset`, `discard`, `keep_last_dots`, `sys_tz`, `allow_utime`. Any other option (a different code page or charset, a FAT-only option on exFAT, a malformed number) is `EINVAL`.
 - **Names**: long names and 8.3 aliases both resolve; lookup is case-insensitive and the listing keeps the on-disk spelling. A lookup under another spelling gets a zero entry TTL, so the dentry cache never holds a second spelling. Names are UTF-8 (umlauts, CJK, emoji in surrogate pairs).
@@ -173,7 +174,21 @@ Since December 2026 f2fs requests are answered by the generic [fscore](fscore.md
 - **Data path**: the page cache reads through `read_run` (so `mmap` and `read` share it); the read-ahead window is the shared file map's (it doubles up to 1 MiB); `fat-core` turns each run of adjacent clusters into one device read, so a contiguous file costs one request per window, not one per cluster (300 MiB cold: 76 956 requests before, about 390 after). A small bounded chunk cache serves only FAT and directory reads and is dropped under memory pressure. Direct reads are aligned to 4 KiB, so devices that need 4 KiB-multiple requests work. A file fragmented on every cluster still costs one request per cluster (a batch read needs a new module ABI slot).
 - **Untrusted images**: every length and chain is bounded; a damaged image gives errors (`EIO`, `ENOENT`), never a panic and never a large infallible allocation. A cluster chain that loops, a directory that contains one of its own ancestors (`ELOOP`, depth bound 1024) and a damaged exFAT entry set (skipped and counted) do not hang the mount.
 - **Tests**: suite `fatro` (host-built FAT12/16/32 and exFAT images with 512 and 4096 byte sectors, 5000 files in one directory, a 300 MiB file, hash-compared against the host), `fatmod` (module load, unload, autoload), and the Linux comparison through `linuxtool.py`.
-- **Not there yet**: any write (create, write, rename, unlink, chmod, timestamps), `dirty` flag handling, other code pages and `iocharset` values, `nfs=`/`fat=` behaviour (accepted and ignored).
+- **Not there yet**: other code pages and `iocharset` values, `nfs=`/`fat=` behaviour (accepted and ignored).
+
+### Writing to FAT
+
+`fat.rw=1` on the kernel command line allows read-write mounts of the built-in server (`fat.ko` has no block writes). The writer is `fat_core::rw` for both formats, `servers/fat/src/rwfs.rs` connects it to fscore; the mount owns the device's write fence.
+
+- **Order of writes.** There is no journal. Changes of names, sizes, the FAT and the bitmap collect in memory and are written every 5 s, on `fsync`, `sync`, unmount, and when an operation needs something the device still has to forget. One such commit writes, with a cache flush between the steps that are not empty: dirty flag and new clusters, links to them, directory entries, removed names and shortened chains, freed clusters and FSInfo. File data goes out before the entry that shows it. Freed clusters are not used again before the commit is through.
+- **Pulling the stick** therefore leaves lost clusters, a chain longer than its file, or, for a move between two directory sectors, both names (as Linux); never a file that contains another one's data. `fsck.fat -a` or `fsck.exfat -y` repairs it.
+- **Dirty flag**: set before the first change, cleared by unmount, remount read-only and after 5 s without a change. A volume that was dirty when mounted is mounted with a warning in the log and stays marked until fsck clears it. A failed write stops all writing: further changes get `EROFS`, `fsync` gets `EIO`.
+- **Data**: a write allocates its clusters at once (`ENOSPC` comes from `write`, not from the write-back) and leaves the pages dirty. The part of a file that was never written reads as zeros; exFAT stores that length, on FAT the zeros are written before the size is. The largest file on FAT is 4 GiB - 1 (`EFBIG`).
+- **Names**: long names with a generated 8.3 alias (`~1` to `~9`, then a hash); a name that differs only in case is the same file, and a rename may change the case. `" * / : < > ? \ |` and control characters are `EINVAL`, trailing dots are dropped.
+- **Attributes**: `chmod` can only set or clear all write bits (the read-only attribute), other changes are ignored; `chown` to another owner is `EPERM` (ignored with `quiet`). No hard links, symlinks or special files (`EPERM`), no `RENAME_EXCHANGE`, no `FALLOC_FL_KEEP_SIZE`.
+- **Refused read-write** (`EROFS`): a write-protected device, exFAT with two FATs (TexFAT) or a fragmented allocation bitmap.
+- **Not there yet**: the options `flush` and `discard` have no effect, and a read-only mount cannot be remounted read-write.
+- **Tests**: `cargo test -p fat-core` (random operations against a model, power cuts at every write, full disk, failing device, `fsck.fat` and `fsck.exfat` as judges) and suite `fatrw`.
 
 ## xfs
 
@@ -271,7 +286,7 @@ The Pi 5's SD driver ([`drivers/src/sdhci.rs`](../../drivers/src/sdhci.rs)) neve
 ### Limitations
 
 - Unplug retires the entries: when a USB stick is pulled its disk and partition entries are marked gone (requests fail with `EIO`, the `/dev` nodes are removed, a mounted file system on it can be unmounted). The registry slots themselves are never reused, so a replugged stick gets a new index; 128 entries in total (`MAX_ENTRIES` in `drivers/src/blkdev.rs`).
-- XFS mounts (see [xfs](#xfs)) and FAT/exFAT mount read-only (see [FAT](#fat)); there is no writer for FAT or exFAT yet. `/proc/partitions` is generated in Linux's format from the block registry, and `BLKRRPART` and `BLKPG_DEL_PARTITION` return `EBUSY` while a partition is open.
+- XFS mounts (see [xfs](#xfs)) and FAT/exFAT mount read-only (see [FAT](#fat)) unless `xfs.rw=1` or `fat.rw=1` allows more. `/proc/partitions` is generated in Linux's format from the block registry, and `BLKRRPART` and `BLKPG_DEL_PARTITION` return `EBUSY` while a partition is open.
 - BLKPG and loop ioctls are gated only by the device open (Linux additionally wants `CAP_SYS_ADMIN` for BLKPG).
 - On the Raspberry Pi the SDHCI path is compile-time and does not support runtime registration.
 

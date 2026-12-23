@@ -50,6 +50,9 @@ pub trait SuperOps {
     /// (the generic layer did `writepages`), now commit it and leave the medium clean (unmount record, log covered).
     /// The mount stays usable read-only afterwards. May sleep. Default: nothing to finish.
     fn finish(&self) -> R<()> { Ok(()) }
+    /// umount(2) with MNT_FORCE, before anything else: end every wait for a server that may never answer. What is not written
+    /// is lost. May not sleep for the server.
+    fn umount_begin(&self) {}
     /// The filesystem implements the mutating operations through the traits (`create`, `unlink`,
     /// `rename`, `setattr`, `write_file`, ...) and `fscore::serve` routes mutating requests to them
     /// (no `legacy`). Default false.
@@ -97,6 +100,12 @@ pub trait InodeOps {
     fn lookup2(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Lookup> {
         match self.lookup(dir, name, cx) { Ok(e) => Ok(Lookup::Pos(e)), Err(e) if e == ENOENT => Ok(Lookup::Neg(None)), Err(e) => Err(e) }
     }
+    /// Keep inode number `ino` from being freed and given to another file until [`unpin_inode`](Self::unpin_inode). The serve layer
+    /// brackets every change of an inode it knows by number (from a path walk) with the two, so the change cannot reach a file made
+    /// since the walk. `Ok(true)`: pinned, unpin is due. `Ok(false)` (the default): the filesystem does not pin. ESTALE: the inode
+    /// is gone already, or its number has another generation than `gen`.
+    fn pin_inode(&self, _ino: Ino, _gen: Gen) -> R<bool> { Ok(false) }
+    fn unpin_inode(&self, _ino: Ino) {}
     fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr>;
     /// `setattr` called through open handle `fh` (ftruncate): remote filesystems pass the handle (FUSE FATTR_FH). Default: `setattr`.
     fn setattr_fh(&self, ino: Ino, _fh: Fh, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.setattr(ino, sa, cx) }
@@ -251,6 +260,9 @@ pub trait AddressSpaceOps {
     fn write_through(&self, _ino: Ino, _off: u64, _src: &[u8]) -> R<usize> { Err(EOPNOTSUPP) }
     /// `WritePolicy::Back`.
     fn writepages(&self, _ino: Ino, _pages: &[DirtyPage]) -> R<()> { Err(EOPNOTSUPP) }
+    /// `writepages` for a caller that a fatal signal may end (fsync): a filesystem that can be busy for long before it gets to the
+    /// pages asks `killed` meanwhile and answers EAGAIN, which leaves the pages dirty.
+    fn writepages_killable(&self, ino: Ino, pages: &[DirtyPage], _killed: &dyn Fn() -> bool) -> R<()> { self.writepages(ino, pages) }
     fn invalidate(&self, _ino: Ino, _off: u64, _len: u64) {}
     /// This filesystem wants [`page_mkwrite`](Self::page_mkwrite) before a clean page of a shared mapping becomes
     /// writable (default no: the page is dirtied at once, as before).

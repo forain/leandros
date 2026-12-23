@@ -108,6 +108,7 @@ def main():
         r = driver.serial_run(f"echo {b} | base64 -d > /tmp/flatpak-guest.sh; /bin/sh /tmp/flatpak-guest.sh 2>&1 | grep -v '^\\[ *[0-9]' | tail -n 200",
                               timeout=900, arch=arch, ser=ser)
     finally:
+        driver.print_abi_answers(ser, arch)
         ser.close()
     out = r.get("output", "")
     print(out.strip()[-2500:])

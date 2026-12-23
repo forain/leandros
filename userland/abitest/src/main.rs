@@ -1,0 +1,217 @@
+//! abitest — system calls that take an option number (setsockopt, prctl,
+//! madvise, fcntl) answer for one this kernel does not have the way Linux does:
+//! with an errno, so that the caller takes the fallback it has.
+//!
+//!   abitest              all cases
+//!
+//! Each case prints "<name>: PASS" or "<name>: FAIL (got N, want M)"; the exit
+//! status is the number of failures. All values are the raw kernel's -errno.
+
+#![no_std]
+#![no_main]
+#![feature(c_variadic)]
+
+#[path = "../../muslrt/rt.rs"]
+mod rt;
+use rt::raw_syscall;
+
+extern "C" {
+    fn printf(f: *const u8, ...) -> i32;
+    fn exit(status: i32) -> !;
+}
+
+#[cfg(target_arch = "x86_64")]
+mod nr {
+    pub const MMAP: i64 = 9;
+    pub const CLOSE: i64 = 3;
+    pub const MADVISE: i64 = 28;
+    pub const SOCKET: i64 = 41;
+    pub const SETSOCKOPT: i64 = 54;
+    pub const GETSOCKOPT: i64 = 55;
+    pub const PRCTL: i64 = 157;
+    pub const FCNTL: i64 = 72;
+    pub const OPENAT: i64 = 257;
+    pub const PRIO_MAX: i64 = 146;
+    pub const PRIO_MIN: i64 = 147;
+}
+#[cfg(target_arch = "aarch64")]
+mod nr {
+    pub const MMAP: i64 = 222;
+    pub const CLOSE: i64 = 57;
+    pub const MADVISE: i64 = 233;
+    pub const SOCKET: i64 = 198;
+    pub const SETSOCKOPT: i64 = 208;
+    pub const GETSOCKOPT: i64 = 209;
+    pub const PRCTL: i64 = 167;
+    pub const FCNTL: i64 = 25;
+    pub const OPENAT: i64 = 56;
+    pub const PRIO_MAX: i64 = 125;
+    pub const PRIO_MIN: i64 = 126;
+}
+
+const ENOENT: i64 = -2;
+const EBADF: i64 = -9;
+const EFAULT: i64 = -14;
+const EINVAL: i64 = -22;
+const ENOPROTOOPT: i64 = -92;
+const EOPNOTSUPP: i64 = -95;
+
+const AF_UNIX: i64 = 1;
+const AF_INET: i64 = 2;
+const AF_INET6: i64 = 10;
+const SOCK_STREAM: i64 = 1;
+const SOCK_DGRAM: i64 = 2;
+const SOL_IP: i64 = 0;
+const SOL_SOCKET: i64 = 1;
+const SOL_TCP: i64 = 6;
+const SOL_UDP: i64 = 17;
+const SOL_IPV6: i64 = 41;
+const SOL_TLS: i64 = 282;
+
+static mut FAILED: i32 = 0;
+
+unsafe fn sc(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 { raw_syscall(n, [a, b, c, d, e, 0]) }
+
+/// `name` is NUL-terminated.
+unsafe fn check(name: &[u8], got: i64, want: i64) {
+    if got == want {
+        printf(b"%s: PASS\n\0".as_ptr(), name.as_ptr());
+    } else {
+        FAILED += 1;
+        printf(b"%s: FAIL (got %ld, want %ld)\n\0".as_ptr(), name.as_ptr(), got, want);
+    }
+}
+
+/// setsockopt with an argument of `len` zero-padded bytes.
+unsafe fn set(fd: i64, level: i64, opt: i64, val: &[u8], len: usize) -> i64 {
+    let mut b = [0u8; 256];
+    b[..val.len()].copy_from_slice(val);
+    sc(nr::SETSOCKOPT, fd, level, opt, b.as_ptr() as i64, len as i64)
+}
+
+unsafe fn sockets() {
+    let tcp = sc(nr::SOCKET, AF_INET, SOCK_STREAM, 0, 0, 0);
+    let tcp6 = sc(nr::SOCKET, AF_INET6, SOCK_STREAM, 0, 0, 0);
+    let udp = sc(nr::SOCKET, AF_INET, SOCK_DGRAM, 0, 0, 0);
+    let unix = sc(nr::SOCKET, AF_UNIX, SOCK_STREAM, 0, 0, 0);
+    check(b"sock_open\0", (tcp < 0 || tcp6 < 0 || udp < 0 || unix < 0) as i64, 0);
+
+    // A protocol name that is not registered.
+    check(b"tcp_ulp_name\0", set(tcp, SOL_TCP, 31, b"abitest", 7), ENOENT);
+    check(b"tcp_ulp_empty\0", set(tcp, SOL_TCP, 31, b"", 0), EINVAL);
+    let mut buf = [0xffu8; 16];
+    let mut len: i32 = 16;
+    let r = sc(nr::GETSOCKOPT, tcp, SOL_TCP, 31, buf.as_mut_ptr() as i64, &mut len as *mut i32 as i64);
+    check(b"tcp_ulp_get\0", if r == 0 { len as i64 } else { r }, 0);
+    check(b"tls_level_tcp\0", set(tcp, SOL_TLS, 1, b"", 40), ENOPROTOOPT);
+    check(b"tls_level_tcp6\0", set(tcp6, SOL_TLS, 2, b"", 40), ENOPROTOOPT);
+    check(b"tls_level_udp\0", set(udp, SOL_TLS, 1, b"", 40), ENOPROTOOPT);
+    check(b"tls_level_unix\0", set(unix, SOL_TLS, 1, b"", 40), EOPNOTSUPP);
+    check(b"tls_level_badfd\0", set(999, SOL_TLS, 1, b"", 40), EBADF);
+    // What still works has to.
+    check(b"tcp_nodelay\0", set(tcp, SOL_TCP, 1, &[1, 0, 0, 0], 4), 0);
+    check(b"tcp_nodelay_fault\0", sc(nr::SETSOCKOPT, tcp, SOL_TCP, 1, 8, 4), EFAULT);
+    check(b"ip_policy\0", set(tcp, SOL_IP, 17, b"", 168), ENOPROTOOPT);
+    check(b"ipv6_policy\0", set(tcp6, SOL_IPV6, 35, b"", 168), ENOPROTOOPT);
+    // Options with an effect that is not there.
+    for (name, fd, level, opt, want) in [
+        (&b"so_bindtodevice\0"[..], udp, SOL_SOCKET, 25, ENOPROTOOPT),
+        (&b"so_detach_filter\0"[..], udp, SOL_SOCKET, 27, ENOENT),
+        (&b"so_peek_off\0"[..], tcp, SOL_SOCKET, 42, EOPNOTSUPP),
+        (&b"so_attach_bpf\0"[..], udp, SOL_SOCKET, 50, ENOPROTOOPT),
+        (&b"so_zerocopy\0"[..], tcp, SOL_SOCKET, 60, ENOPROTOOPT),
+        (&b"so_type_readonly\0"[..], tcp, SOL_SOCKET, 3, ENOPROTOOPT),
+        (&b"ip_transparent\0"[..], tcp, SOL_IP, 19, ENOPROTOOPT),
+        (&b"ip_hdrincl\0"[..], udp, SOL_IP, 3, ENOPROTOOPT),
+        (&b"ipv6_hopopts\0"[..], tcp6, SOL_IPV6, 54, ENOPROTOOPT),
+        (&b"tcp_md5sig\0"[..], tcp, SOL_TCP, 14, ENOPROTOOPT),
+        (&b"tcp_repair\0"[..], tcp, SOL_TCP, 19, ENOPROTOOPT),
+        (&b"udp_cork\0"[..], udp, SOL_UDP, 1, ENOPROTOOPT),
+        // Hints: accepted.
+        (&b"so_priority\0"[..], udp, SOL_SOCKET, 12, 0),
+        (&b"so_rcvbuf\0"[..], unix, SOL_SOCKET, 8, 0),
+        (&b"so_linger\0"[..], tcp, SOL_SOCKET, 13, 0),
+        (&b"tcp_cork\0"[..], tcp, SOL_TCP, 3, 0),
+        (&b"tcp_quickack\0"[..], tcp, SOL_TCP, 12, 0),
+        (&b"ip_freebind\0"[..], udp, SOL_IP, 15, 0),
+    ] {
+        check(name, set(fd, level, opt, &[1, 0, 0, 0], 8), want);
+    }
+    // No device name: not bound to one.
+    check(b"so_bindtodevice_none\0", set(udp, SOL_SOCKET, 25, b"", 0), 0);
+    check(b"fcntl_sock_getlease\0", sc(nr::FCNTL, tcp, 1025, 0, 0, 0), 2);
+    check(b"fcntl_sock_setown\0", sc(nr::FCNTL, tcp, 8, 0, 0, 0), 0);
+    check(b"fcntl_sock_getpipe\0", sc(nr::FCNTL, tcp, 1032, 0, 0, 0), EBADF);
+    for fd in [tcp, tcp6, udp, unix] { sc(nr::CLOSE, fd, 0, 0, 0, 0); }
+}
+
+unsafe fn madvise() {
+    // Two private anonymous pages, read+write.
+    let p = raw_syscall(nr::MMAP, [0, 8192, 3, 0x22, -1, 0]);
+    check(b"mmap\0", (p < 0) as i64, 0);
+    if p < 0 { return; }
+    for (name, advice) in [
+        (&b"madv_remove\0"[..], 9), (&b"madv_wipeonfork\0"[..], 18), (&b"madv_keeponfork\0"[..], 19), (&b"madv_populate_read\0"[..], 22),
+        (&b"madv_populate_write\0"[..], 23), (&b"madv_guard_install\0"[..], 102), (&b"madv_guard_remove\0"[..], 103),
+    ] {
+        check(name, sc(nr::MADVISE, p, 4096, advice, 0, 0), EINVAL);
+    }
+    *(p as *mut u8) = 7;
+    check(b"madv_dontneed\0", sc(nr::MADVISE, p, 4096, 4, 0, 0), 0);
+    check(b"madv_dontneed_zero\0", core::ptr::read_volatile(p as *const u8) as i64, 0);
+    check(b"madv_collapse\0", sc(nr::MADVISE, p, 4096, 25, 0, 0), EINVAL);
+    check(b"madv_hugepage\0", sc(nr::MADVISE, p, 4096, 14, 0, 0), 0);
+    check(b"madv_unaligned\0", sc(nr::MADVISE, p + 1, 4096, 14, 0, 0), EINVAL);
+    check(b"madv_len0\0", sc(nr::MADVISE, p, 0, 4, 0, 0), 0);
+    check(b"madv_willneed\0", sc(nr::MADVISE, p, 4096, 3, 0, 0), 0);
+    check(b"madv_free\0", sc(nr::MADVISE, p, 4096, 8, 0, 0), 0);
+}
+
+unsafe fn prctl() {
+    check(b"prctl_user_dispatch\0", sc(nr::PRCTL, 59, 1, 0, 0, 0), EINVAL);
+    check(b"prctl_set_mdwe\0", sc(nr::PRCTL, 65, 1, 0, 0, 0), EINVAL);
+    check(b"prctl_tagged_addr\0", sc(nr::PRCTL, 56, 0, 0, 0, 0), EINVAL);
+    check(b"prctl_sched_core\0", sc(nr::PRCTL, 62, 1, 0, 0, 0), EINVAL);
+    check(b"prctl_set_timerslack\0", sc(nr::PRCTL, 29, 1, 0, 0, 0), 0);
+    check(b"prctl_get_timerslack\0", (sc(nr::PRCTL, 30, 0, 0, 0, 0) > 0) as i64, 1);
+    check(b"prctl_thp_disable\0", sc(nr::PRCTL, 41, 1, 0, 0, 0), 0);
+}
+
+unsafe fn fcntl() {
+    let fd = sc(nr::OPENAT, -100, b"/dev/null\0".as_ptr() as i64, 2, 0, 0);
+    check(b"open_null\0", (fd < 0) as i64, 0);
+    check(b"fcntl_setlease\0", sc(nr::FCNTL, fd, 1024, 0, 0, 0), EINVAL);
+    check(b"fcntl_getlease\0", sc(nr::FCNTL, fd, 1025, 0, 0, 0), 2);
+    check(b"fcntl_notify\0", sc(nr::FCNTL, fd, 1026, 1, 0, 0), EINVAL);
+    check(b"fcntl_get_rw_hint\0", sc(nr::FCNTL, fd, 1035, 8, 0, 0), EINVAL);
+    check(b"fcntl_badfd\0", sc(nr::FCNTL, 999, 1024, 0, 0, 0), EBADF);
+    sc(nr::CLOSE, fd, 0, 0, 0, 0);
+}
+
+/// sched_get_priority_max/min by policy, as on Linux.
+unsafe fn priorities() {
+    for (name, policy, max, min) in [
+        (&b"prio_other\0"[..], 0, 0, 0), (&b"prio_fifo\0"[..], 1, 99, 1), (&b"prio_rr\0"[..], 2, 99, 1),
+        (&b"prio_idle\0"[..], 5, 0, 0), (&b"prio_unknown\0"[..], 77, EINVAL, EINVAL),
+    ] {
+        check(name, sc(nr::PRIO_MAX, policy, 0, 0, 0, 0), max);
+        check(name, sc(nr::PRIO_MIN, policy, 0, 0, 0, 0), min);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
+    sockets();
+    madvise();
+    prctl();
+    fcntl();
+    priorities();
+    let n = FAILED;
+    printf(b"abitest: %d failed\n\0".as_ptr(), n);
+    n
+}
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    unsafe { exit(134) }
+}

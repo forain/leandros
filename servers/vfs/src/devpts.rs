@@ -70,12 +70,13 @@ pub fn create(data: &[u8], to_k: &dyn Fn(bool, u32) -> Option<u32>) -> Result<u3
             _ => {}
         }
     }
-    let mut t = INST.lock();
-    if t.len() >= MAX_INST { return Err(-28); }
-    let (id, _) = mnt::sb_create("devpts", Some(sb_destroyed));
-    // One small leak per instance: directory vnodes carry a 'static path.
-    let path: &'static [u8] = alloc::boxed::Box::leak(backing(id).into_boxed_slice());
-    t.push((id, o, path));
+    if INST.lock().len() >= MAX_INST { return Err(-28); }
+    let (id, _) = mnt::sb_create("devpts", Some(sb_destroyed)).map_err(|e| e as isize)?;
+    match fscore::room::lock_room(&INST, 1) {
+        // One small leak per instance: directory vnodes carry a 'static path.
+        Ok(mut t) => t.push((id, o, alloc::boxed::Box::leak(backing(id).into_boxed_slice()))),
+        Err(e) => { discard(id); return Err(e as isize); }
+    }
     Ok(id)
 }
 

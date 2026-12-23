@@ -156,6 +156,17 @@ fn case_queries() {
     q.cap = 1;
     q.buf = big.as_mut_ptr() as u64;
     check!("query_small_stride", n.ioctl(NETCTL_GET_IFACES, &mut q) == Err(EINVAL));
+    // The largest stride is a page.
+    let mut page = [0u8; 4096];
+    let mut stride = |size: u32| {
+        let mut q = NcQuery::new();
+        q.elem_size = size;
+        q.cap = 1;
+        q.buf = page.as_mut_ptr() as u64;
+        n.ioctl(NETCTL_GET_IFACES, &mut q)
+    };
+    let (last, above, max) = (stride(4096), stride(4097), stride(u32::MAX));
+    check!("query_large_stride", last.is_ok() && above == Err(EINVAL) && max == Err(EINVAL), "{:?} {:?} {:?}", last, above, max);
     let mut one = [NcIface::default(); 1];
     let r = n.query(NETCTL_GET_IFACES, 0, &mut one);
     check!("query_cap", matches!(r, Ok((1, c, _)) if c >= 2), "{:?}", r);

@@ -792,6 +792,7 @@ def main():
     ff = [l for l in o.splitlines() if "firefox" in l and not l.startswith("==>")]
     log(f"{len(ff)} firefox processes")
     log("\n".join(l[:160] for l in ff)[-3000:])
+    driver.print_abi_answers(SER, ARCH)
     SER.close()
     if WHEEL:
         json.dump(WHEELRES, open(f"{OUT}/wheel.json", "w"), indent=1)

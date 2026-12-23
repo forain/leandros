@@ -1,0 +1,14 @@
+# Which options of setsockopt, prctl, madvise and fcntl are known, and the
+# answer for each that has no implementation. Constants and counters only: no
+# dependencies.
+#
+# Host tests (the repo's .cargo config defaults to the kernel target):
+#   cargo test -p abi-noop --target x86_64-unknown-linux-gnu
+[package]
+name = "abi-noop"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[dependencies]

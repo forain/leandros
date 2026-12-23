@@ -194,6 +194,14 @@ fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
     // the same file. The open-file slot is released. The per-open table
     // below is only the fallback when the inode registry cannot take it.
     if !fscore::fast::can_exec(port) { return None; }
+    if fscore::fast::remote(port) {
+        // The image's page faults read through the very handle that exec opened and checked (Linux keeps the struct file in
+        // the VMA); it is released from a sleepable context (`drain_map_holds`), so there is no per-open fallback here.
+        let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
+        let cap = mmap_file_register(port, sb, ino)?;
+        if !mmap_file_adopt(cap, port, file_id as u64) { fscore::fast::close(port, file_id as u64); }
+        return Some(cap);
+    }
     if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
         .and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
     {
@@ -223,6 +231,15 @@ fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
     let cap = mmap_file_register(port, sb, ino)?;
     fscore::fast::close(port, file_id as u64);
     Some(cap)
+}
+
+/// Can the open file `file_id` back a demand-paged executable image? On a REMOTE mount (FUSE) not when it is a DIRECT_IO file,
+/// whose reads bypass the page cache (as in `sys_mmap`), or when the mount has no open-file table.
+fn exec_lazy_ok(port: u32, file_id: u64) -> bool {
+    if !fscore::fast::can_exec(port) { return false; }
+    if !fscore::fast::remote(port) { return true; }
+    let of = fscore::fast::open_flags(port, file_id);
+    (of & fscore::OpenFlags::DIRECT_IO == 0 || of & fscore::OpenFlags::DIO_MMAP != 0) && fscore::fast::ino_of(port, file_id).is_some()
 }
 
 /// mm file-read hook.  Runs in page-fault context: everything below is a
@@ -399,6 +416,15 @@ fn mmap_file_hold(cap: usize, port: u32, file_id: u64, pid: u32, acc: u32, want_
     };
     if old != 0 { MAP_HOLD_DROP.lock().push((port, old - 1)); }
     true
+}
+
+/// Hand the open file `file_id` (read access) over to registry entry `cap` of a REMOTE mount as the handle its faults read
+/// through. False: the entry has one already, the caller closes this one.
+fn mmap_file_adopt(cap: usize, port: u32, file_id: u64) -> bool {
+    match MMAP_FILES.lock().v.get_mut(cap - MMAP_CAP_BASE) {
+        Some(Some(e)) if e.hold == 0 && e.port == port => { e.hold = file_id + 1; e.hold_w = false; true }
+        _ => false,
+    }
 }
 
 /// msync(MS_SYNC) of the shared mappings of cache key `key` on a REMOTE mount: fsync through the held handle.
@@ -971,6 +997,7 @@ mod nr {
     pub const FACCESSAT:      usize = 48;
     pub const FACCESSAT2:     usize = 439;
     pub const FCHMODAT2:      usize = 452;
+    pub const FUTEX_WAITV:    usize = 449;
     pub const STATFS:         usize = 43;
     pub const FSTATFS:        usize = 44;
     pub const FSYNC:          usize = 82;
@@ -980,7 +1007,7 @@ mod nr {
     pub const MKNOD:          usize = 33;
     pub const MKNODAT:        usize = 33;  // same on AArch64
     // poll / select / epoll (AArch64)
-    pub const SELECT:         usize = 270;
+    // No select here: only pselect6.
     pub const PSELECT6:       usize = 72;
     pub const EPOLL_CREATE1:  usize = 20;
     pub const EPOLL_CTL:      usize = 21;
@@ -1265,6 +1292,7 @@ mod nr {
     pub const FACCESSAT:      usize = 269;
     pub const FACCESSAT2:     usize = 439;
     pub const FCHMODAT2:      usize = 452;
+    pub const FUTEX_WAITV:    usize = 449;
     pub const STATFS:         usize = 137;
     pub const FSTATFS:        usize = 138;
     pub const FSYNC:          usize = 74;
@@ -1505,7 +1533,7 @@ const ERESTARTNOHAND: isize = -514;
 const ERESTART_RESTARTBLOCK: isize = -516;
 
 /// `restart_block[0]` kinds (0 = nothing to resume).
-const RB_FUTEX:     u64 = 1; // [uaddr, val, private, deadline, realtime?, realtime deadline]
+const RB_FUTEX:     u64 = 1; // [uaddr, val, private, deadline, realtime?, realtime deadline, mask]
 const RB_NANOSLEEP: u64 = 2; // [deadline, rmtp]
 const RB_POLL:      u64 = 3; // [fds_ptr, nfds, deadline (u64::MAX = none), sigmask, wb]
 const RB_SELECT:    u64 = 4; // [nfds, rfds, wfds, efds, deadline (u64::MAX = none), sigmask, wb]
@@ -1538,7 +1566,7 @@ fn sys_restart_syscall() -> isize {
                 let cur = ur::<u32>(uaddr);
                 return if cur != val { -11 } else { -110 }; // EAGAIN / ETIMEDOUT
             }
-            futex_wait_timed(uaddr, val, b[3] != 0, deadline, rt)
+            futex_wait_timed(uaddr, val, b[3] != 0, deadline, rt, b[7] as u32)
         }
         RB_NANOSLEEP => {
             if monotonic_ns() >= b[1] { return 0; }
@@ -2495,6 +2523,7 @@ fn dispatch_inner(
         // ── Threads ────────────────────────────────────────────────────────────
         SET_TID_ADDR => sys_set_tid_address(a0),
         FUTEX        => sys_futex(a0, a1, a2, a3, a4, a5),
+        FUTEX_WAITV  => sys_futex_waitv(a0, a1, a2, a3, a4),
         RESTART_SYSCALL => sys_restart_syscall(),
         SET_ROBUST_LIST => sched::robust::set(a0, a1),
         GET_ROBUST_LIST => sys_get_robust_list(a0, a1, a2),
@@ -2746,6 +2775,7 @@ fn dispatch_inner(
         TIME         => sys_time(a0),
 
         // ── poll / select / epoll (Phase 9) ───────────────────────────────────
+        #[cfg(not(target_arch = "aarch64"))]
         SELECT   => sys_select(a0, a1, a2, a3, a4, false, 0),
         PSELECT6 => sys_select(a0, a1, a2, a3, a4, true, a5),
         EPOLL_CREATE1  => sys_epoll_create1(a0),
@@ -2768,7 +2798,12 @@ fn dispatch_inner(
         SCHED_GETPARAM     => sys_sched_getparam(a0, a1),
         SCHED_SETAFFINITY  => sys_sched_setaffinity(a0, a1, a2),
         SCHED_GETAFFINITY  => sys_sched_getaffinity(a0, a1, a2),
-        SCHED_GET_PRIORITY_MAX | SCHED_GET_PRIORITY_MIN => 0,
+        // FIFO and RR have 1 to 99, the other classes only 0.
+        SCHED_GET_PRIORITY_MAX | SCHED_GET_PRIORITY_MIN => match a0 as i32 {
+            1 | 2 => if number == SCHED_GET_PRIORITY_MAX { 99 } else { 1 },
+            0 | 3 | 5 | 6 => 0,
+            _ => -22,
+        },
         SETPRIORITY        => sys_setpriority(a0, a1, a2),
         GETPRIORITY        => sys_getpriority(a0, a1),
         GETCPU             => sys_getcpu(a0, a1, a2),
@@ -4840,7 +4875,7 @@ fn sys_getrandom(buf_ptr: usize, count: usize, flags: usize) -> isize {
 /// sys_prctl(option, arg2..5) — process control.
 ///
 /// PR_SET_NAME (15) / PR_GET_NAME (16): per-thread name (sched::set_comm/comm_of).
-/// All others: return 0 (silently ignore).
+/// An option without an arm gets its answer from the table in `abi_noop`.
 fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isize {
     const PR_GET_SECCOMP: usize = 21;
     const PR_SET_SECCOMP: usize = 22;
@@ -4863,6 +4898,11 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
     const PR_SET_CHILD_SUBREAPER: usize = 36;
     const PR_GET_CHILD_SUBREAPER: usize = 37;
     const PR_CAP_AMBIENT: usize = 47;
+    const PR_GET_TIMING: usize = 13;
+    const PR_SET_TIMING: usize = 14;
+    const PR_GET_TIMERSLACK: usize = 30;
+    const PR_MCE_KILL_GET: usize = 34;
+    const PR_GET_THP_DISABLE: usize = 42;
     match option {
         PR_GET_KEEPCAPS => sched::caps::keepcaps(),
         PR_SET_KEEPCAPS => sched::caps::set_keepcaps(arg2),
@@ -4932,6 +4972,13 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
         // real one, so its page_size() was 0 and bottom showed every
         // process's memory as 0 B. On EINVAL it reads /proc/self/auxv.
         PR_GET_AUXV => -22,
+        // Statistical timing (0) is the only kind, here as on Linux.
+        PR_GET_TIMING => 0,
+        PR_SET_TIMING => if arg2 == 0 { 0 } else { -22 },
+        // The default of Linux in nanoseconds; setting it has no effect.
+        PR_GET_TIMERSLACK => 50_000,
+        PR_MCE_KILL_GET => 2, // PR_MCE_KILL_DEFAULT
+        PR_GET_THP_DISABLE => 0,
         // Accepted silently before set-ID exec existed; now that execve can
         // grant privileges it has to be honoured (exec_setid). Linux: only
         // the value 1 with the remaining arguments zero, and never unset.
@@ -4955,7 +5002,7 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
             2 => sched::seccomp::set_mode_filter(0, a3),
             _ => -22,
         },
-        _ => 0, // silently accept anything else
+        _ => abi_noop::prctl(option) as isize,
     }
 }
 
@@ -6198,18 +6245,29 @@ fn sys_set_tid_address(tidptr: usize) -> isize {
 ///
 /// `realtime` is the original absolute CLOCK_REALTIME deadline of a
 /// FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME wait: the restart re-translates
-/// it onto the monotonic clock instead of reusing `deadline`.
-fn futex_wait_timed(uaddr: usize, val: u32, private: bool, deadline: u64, realtime: Option<u64>) -> isize {
+/// it onto the monotonic clock instead of reusing `deadline`. `mask` is the
+/// waiter's bit set (all ones for FUTEX_WAIT).
+fn futex_wait_timed(uaddr: usize, val: u32, private: bool, deadline: u64, realtime: Option<u64>, mask: u32) -> isize {
     // A wall-clock deadline follows clock steps while parked.
-    let r = match realtime {
-        Some(rt) => sched::futex_wait_intr_realtime(uaddr, val, rt, private),
-        None => sched::futex_wait_intr(uaddr, val, Some(deadline), private),
-    };
+    let r = sched::futex_wait_bitset(uaddr, val, Some(deadline), realtime, private, mask);
     if r != sched::FUTEX_INTERRUPTED { return r; }
     sched::set_restart_block([RB_FUTEX, uaddr as u64, val as u64, private as u64, deadline,
-                              realtime.is_some() as u64, realtime.unwrap_or(0), 0]);
+                              realtime.is_some() as u64, realtime.unwrap_or(0), mask as u64]);
     ERESTART_RESTARTBLOCK
 }
+
+/// Is `uaddr` an address for a futex word? It has to be in user space even for a
+/// wake, which doesn't read it: the kernel's own futexes have keys as well. NULL is
+/// left to the access, since a private wake on it is no error.
+fn futex_word_ok(uaddr: usize) -> Result<(), isize> {
+    if uaddr & 3 != 0 { return Err(-22); }
+    if !ua::user_range_ok(uaddr, 4) { return Err(-14); }
+    Ok(())
+}
+
+/// How many waiters FUTEX_WAKE and its relatives release for the count `n`:
+/// Linux compares after each wake, so 0 and negative counts stand for one.
+fn futex_wake_count(n: u32) -> u32 { (n as i32).max(1) as u32 }
 
 fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: usize, val3: usize) -> isize {
     // Strip FUTEX_PRIVATE_FLAG (128) and FUTEX_CLOCK_REALTIME (256). The
@@ -6228,11 +6286,11 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
     // reuses freed ranges per address space two processes running the same
     // code lay their heaps out at the same addresses (lane vmreuse2).
     let private = op & FUTEX_PRIVATE_FLAG != 0;
+    if let Err(e) = futex_word_ok(uaddr) { return e; }
     match cmd {
-        // FUTEX_WAIT and FUTEX_WAIT_BITSET: the bitset form is only ever
-        // called with FUTEX_BITSET_MATCH_ANY by the libcs in this tree (musl,
-        // musl, Rust std), so the mask itself is not filtered on — the extra
-        // uaddr2/val3 args aren't even consulted for it.
+        // FUTEX_WAIT and FUTEX_WAIT_BITSET. The bitset form has a mask in
+        // val3 that FUTEX_WAKE_BITSET compares with its own; the libcs pass
+        // FUTEX_BITSET_MATCH_ANY, which waits exactly like FUTEX_WAIT.
         //
         // The two differ in what the timeout MEANS, and that difference is
         // load-bearing: FUTEX_WAIT takes a RELATIVE interval, FUTEX_WAIT_BITSET
@@ -6262,7 +6320,8 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
             // deliberately does NOT happen under the FUTEX_TABLE lock: the
             // read can take a demand-paging fault, and `handle_page_fault`
             // re-enters the scheduler.  See the sched::futex module docs.
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
+            let mask = if cmd == FUTEX_WAIT_BITSET { val3 as u32 } else { u32::MAX };
+            if mask == 0 { return -22; }
             // timeout_ptr is a `struct timespec`; NULL means no timeout (block
             // indefinitely). Converted to an absolute `monotonic_ns` deadline.
             let mut realtime = None;
@@ -6297,8 +6356,8 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
             // Timed, either form: EINTR if a handler runs, else a restart on
             // the same absolute deadline (a CLOCK_REALTIME BITSET one is
             // re-translated from the wall clock on the restart).
-            if let Some(d) = deadline { return futex_wait_timed(uaddr, val as u32, private, d, realtime); }
-            let r = sched::futex_wait_intr(uaddr, val as u32, deadline, private);
+            if let Some(d) = deadline { return futex_wait_timed(uaddr, val as u32, private, d, realtime, mask); }
+            let r = sched::futex_wait_bitset(uaddr, val as u32, None, None, private, mask);
             if r != sched::FUTEX_INTERRUPTED { return r; }
             // Released by a deliverable signal with no wake claimed
             // (futex_wait_intr decides that under the same FUTEX_TABLE hold
@@ -6321,12 +6380,56 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
         }
         1 => {
             // FUTEX_WAKE: wake up to `val` tasks sleeping on `uaddr`.
-            sched::futex_wake_keyed(uaddr, val as u32, private) as isize
+            sched::futex_wake_keyed(uaddr, futex_wake_count(val as u32), private)
+        }
+        10 => {
+            // FUTEX_WAKE_BITSET: only waiters whose mask meets val3.
+            if val3 as u32 == 0 { return -22; }
+            sched::futex_wake_bitset(uaddr, futex_wake_count(val as u32), private, val3 as u32)
+        }
+        5 => {
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
+            futex_wake_op(uaddr, uaddr2, val as u32, timeout_ptr as u32, val3 as u32, private)
+        }
+        11 => {
+            // FUTEX_WAIT_REQUEUE_PI: the timeout is absolute, as for
+            // FUTEX_WAIT_BITSET.
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
+            if uaddr == uaddr2 { return -22; }
+            let mut realtime = None;
+            let mut deadline = None;
+            if timeout_ptr != 0 {
+                let ns = match read_user_timespec(timeout_ptr) { Ok(n) => n, Err(e) => return e };
+                if op & FUTEX_CLOCK_REALTIME != 0 { realtime = Some(ns); }
+                let d = if realtime.is_some() { sched::realtime_to_monotonic_ns(ns) } else { ns };
+                if d <= monotonic_ns() {
+                    return match ua::load_user_u32(uaddr) { None => -14, Some(v) if v != val as u32 => -11, _ => -110 };
+                }
+                deadline = Some(d);
+            }
+            match sched::futex_wait_requeue_pi(uaddr, val as u32, deadline, realtime, private, uaddr2) {
+                sched::FUTEX_HANDOFF => 0,
+                sched::FUTEX_REQUEUED => match futex_lock_pi(uaddr2, private, deadline, false) {
+                    // Not restartable any more: the caller has to look at its condition again.
+                    ERESTARTSYS => -11,
+                    r => r,
+                },
+                // A plain wake, without the lock.
+                0 => -11,
+                sched::FUTEX_INTERRUPTED => ERESTARTSYS,
+                r => r,
+            }
+        }
+        12 => {
+            // FUTEX_CMP_REQUEUE_PI: wakes exactly one, moves up to val2 more.
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
+            if val as u32 != 1 || (timeout_ptr as i32) < 0 || uaddr == uaddr2 { return -22; }
+            futex_cmp_requeue_pi(uaddr, uaddr2, timeout_ptr as u32, val3 as u32, private)
         }
         3 | 4 => {
             // FUTEX_REQUEUE = 3, FUTEX_CMP_REQUEUE = 4
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
-            if !validate_user_ptr_aligned(uaddr2, 4, 4) { return -14; }
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
+            if (val as i32) < 0 || (timeout_ptr as i32) < 0 { return -22; }
             if cmd == 4 {
                 let current = match sched::uaccess::read_user::<u32>(uaddr) { Some(v) => v, None => return -14 };
                 if current != val3 as u32 {
@@ -6338,7 +6441,6 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
         // FUTEX_LOCK_PI = 6, FUTEX_UNLOCK_PI = 7, FUTEX_TRYLOCK_PI = 8,
         // FUTEX_LOCK_PI2 = 13: see futex_lock_pi.
         6 | 13 => {
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
             // LOCK_PI's timeout is an absolute CLOCK_REALTIME instant (the
             // flag is implied); LOCK_PI2's is CLOCK_MONOTONIC unless
             // FUTEX_CLOCK_REALTIME is passed.
@@ -6355,14 +6457,110 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
             futex_lock_pi(uaddr, private, deadline, false)
         }
         8 => {
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
             futex_lock_pi(uaddr, private, None, true)
         }
         7 => {
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
             futex_unlock_pi(uaddr, private)
         }
         _ => -38, // ENOSYS
+    }
+}
+
+/// FUTEX_WAKE_OP: change the word at `uaddr2` as `enc` says, wake up to `n`
+/// waiters of `uaddr`, and up to `n2` of `uaddr2` if the old value compares.
+///
+/// Linux holds both hash buckets over all of it. Here the change comes first
+/// and with no lock held; whoever waited before it is queued by then, so the
+/// same waiters are found.
+fn futex_wake_op(uaddr: usize, uaddr2: usize, n: u32, n2: u32, enc: u32, private: bool) -> isize {
+    // op:4 (bit 3: shift the operand), cmp:4, oparg:12 and cmparg:12, both signed.
+    let sext12 = |v: u32| ((v << 20) as i32) >> 20;
+    let mut arg = sext12(enc >> 12);
+    if enc >> 31 != 0 { arg = 1i32 << (arg & 31); }
+    // Bad addresses are reported before anything is changed.
+    if let Err(e) = sched::futex_key(uaddr, private) { return e; }
+    if let Err(e) = sched::futex_key(uaddr2, private) { return e; }
+    // Killed after the change and before the wakes, the caller would leave the
+    // waiters of another process asleep. The exchange has a bound, since the
+    // word can be changed all the time; outside of the section it goes on.
+    let mut tries = 0u32;
+    sched::ksync::must_finish_begin();
+    let r = loop {
+        if tries == 1 << 17 { break -11; }
+        tries += 1;
+        if tries % 128 == 0 {
+            sched::ksync::must_finish_end();
+            sched::kthread::cond_resched();
+            if sched::signal::stop_or_exit_pending() { return -11; }
+            sched::ksync::must_finish_begin();
+        }
+        let Some(old) = ua::load_user_u32(uaddr2) else { break -14 };
+        let new = match (enc >> 28) & 7 {
+            0 => arg as u32,
+            1 => old.wrapping_add(arg as u32),
+            2 => old | arg as u32,
+            3 => old & !(arg as u32),
+            4 => old ^ arg as u32,
+            _ => break -38,
+        };
+        match ua::cmpxchg_user_u32(uaddr2, old, new) {
+            None => break -14,
+            Some(seen) if seen == old => {}
+            Some(_) => continue,
+        }
+        break futex_wake_op_wakes(uaddr, uaddr2, n, n2, old as i32, enc, private);
+    };
+    sched::ksync::must_finish_end();
+    r
+}
+
+/// The second half of [`futex_wake_op`], with the word's `old` value.
+fn futex_wake_op_wakes(uaddr: usize, uaddr2: usize, n: u32, n2: u32, old: i32, enc: u32, private: bool) -> isize {
+    let cmparg = ((enc << 20) as i32) >> 20;
+    let hit = match (enc >> 24) & 15 {
+        0 => old == cmparg,
+        1 => old != cmparg,
+        2 => old < cmparg,
+        3 => old <= cmparg,
+        4 => old > cmparg,
+        5 => old >= cmparg,
+        _ => return -38,
+    };
+    let a = sched::futex_wake_keyed(uaddr, futex_wake_count(n), private);
+    if a < 0 || !hit { return a; }
+    let b = sched::futex_wake_keyed(uaddr2, futex_wake_count(n2), private);
+    if b < 0 { a } else { a + b }
+}
+
+/// futex_waitv(2): wait on up to 128 futexes at once. Returns the index of one
+/// that was woken; EAGAIN if a word doesn't have its expected value. The
+/// timeout is absolute on `clockid`.
+fn sys_futex_waitv(waiters: usize, nr: usize, flags: usize, timeout_ptr: usize, clockid: usize) -> isize {
+    const WAITV_MAX: usize = 128;
+    const FUTEX2_SIZE_U32: u32 = 2;
+    const FUTEX2_PRIVATE: u32 = 128;
+    let nr = nr as u32 as usize;
+    if flags as u32 != 0 || nr == 0 || nr > WAITV_MAX || waiters == 0 { return -22; }
+    let (mut deadline, mut realtime) = (None, None);
+    if timeout_ptr != 0 {
+        let clockid = clockid as i32;
+        if clockid != 0 && clockid != 1 { return -22; } // CLOCK_REALTIME, CLOCK_MONOTONIC
+        let ns = match read_user_timespec(timeout_ptr) { Ok(n) => n, Err(e) => return e };
+        if clockid == 0 { realtime = Some(ns); } else { deadline = Some(ns); }
+    }
+    let mut ents = [sched::WaitvEntry::EMPTY; WAITV_MAX];
+    for (i, e) in ents[..nr].iter_mut().enumerate() {
+        // struct futex_waitv { u64 val; u64 uaddr; u32 flags; u32 __reserved; }
+        let Some([val, uaddr, fl]) = ua::read_user::<[u64; 3]>(waiters + i * 24) else { return -14 };
+        // __reserved is the upper half. Only 32-bit words, no NUMA variant.
+        if fl >> 32 != 0 || fl as u32 & !FUTEX2_PRIVATE != FUTEX2_SIZE_U32 || val > u32::MAX as u64 { return -22; }
+        if uaddr & 3 != 0 { return -22; }
+        if !validate_user_buf(uaddr as usize, 4) { return -14; }
+        *e = sched::WaitvEntry::new(uaddr as usize, val as u32, fl as u32 & FUTEX2_PRIVATE != 0);
+    }
+    match sched::futex_wait_multiple(&mut ents[..nr], deadline, realtime) {
+        sched::FUTEX_INTERRUPTED => ERESTARTSYS,
+        r => r,
     }
 }
 
@@ -6409,7 +6607,14 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
     let cas = |old: u32, new: u32| -> Result<bool, isize> {
         match ua::cmpxchg_user_u32(uaddr, old, new) { Some(s) => Ok(s == old), None => Err(-14) }
     };
+    let mut rounds = 0u32;
     loop {
+        // The word can be changed all the time: stay interruptible.
+        rounds = rounds.wrapping_add(1);
+        if rounds % 128 == 0 {
+            sched::kthread::cond_resched();
+            if sched::has_deliverable_signal() || sched::signal::stop_or_exit_pending() { return ERESTARTSYS; }
+        }
         let w = match ua::load_user_u32(uaddr) { Some(v) => v, None => return -14 };
         let owner = w & FUTEX_TID_MASK;
         if owner == 0 {
@@ -6458,6 +6663,59 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
             r => return r,
         }
     }
+}
+
+/// Make the owner of the PI lock word at `uaddr` unlock through the kernel.
+/// `Ok(false)`: nobody owns it. ESRCH if the owner's TID names no task, EAGAIN if
+/// the word kept changing.
+fn futex_pi_mark(uaddr: usize) -> Result<bool, isize> {
+    for _ in 0..128 {
+        let w = ua::load_user_u32(uaddr).ok_or(-14isize)?;
+        let owner = w & FUTEX_TID_MASK;
+        if owner == 0 { return Ok(false); }
+        if !sched::futex_task_exists(sched::pidns::from_cur(owner)?) {
+            // As in futex_lock_pi: only if the word still names it.
+            if ua::load_user_u32(uaddr).ok_or(-14isize)? == w { return Err(-3); }
+            continue;
+        }
+        if w & FUTEX_WAITERS != 0 { return Ok(true); }
+        if ua::cmpxchg_user_u32(uaddr, w, w | FUTEX_WAITERS).ok_or(-14isize)? == w { return Ok(true); }
+    }
+    Err(-11)
+}
+
+/// FUTEX_CMP_REQUEUE_PI: the waiters of FUTEX_WAIT_REQUEUE_PI on `uaddr` become
+/// lockers of the PI lock at `uaddr2`, so that each returns owning it, one after
+/// the other. Returns how many were moved.
+///
+/// The lock word can't be read under the futex table's lock, so it is looked at
+/// after the move: a held lock gets FUTEX_WAITERS, and its owner's unlock hands
+/// it to the first locker; for a free one the first locker is woken and takes
+/// it. An unlock that ran in between either found the moved waiters or wakes one
+/// of them after it has released the word (`sched::futex_unlock_pi`).
+fn futex_cmp_requeue_pi(uaddr: usize, uaddr2: usize, nr_requeue: u32, cmp: u32, private: bool) -> isize {
+    match ua::load_user_u32(uaddr) {
+        None => return -14,
+        Some(v) if v != cmp => return -11,
+        _ => {}
+    }
+    if !sched::futex_has_waiters(uaddr, private, 0) { return 0; }
+    // Errors of the lock word are reported before anybody is moved.
+    if let Err(e) = futex_pi_mark(uaddr2) { return e; }
+    // A kill between the move and the wake would leave the others asleep.
+    sched::ksync::must_finish_begin();
+    let (moved, err) = sched::futex_requeue_pi(uaddr, uaddr2, nr_requeue.saturating_add(1), private);
+    if moved > 0 {
+        let wake = match futex_pi_mark(uaddr2) {
+            Ok(true)  => 0,
+            Ok(false) => 1,
+            // Each of them gets the error from its own attempt to lock.
+            Err(_)    => u32::MAX,
+        };
+        if wake > 0 { sched::futex_wake_keyed(uaddr2, wake, private); }
+    }
+    sched::ksync::must_finish_end();
+    if err != 0 { err } else { moved as isize }
 }
 
 /// FUTEX_UNLOCK_PI: EPERM unless the caller owns the word; otherwise hand it
@@ -6533,12 +6791,18 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
 }
 
 /// `madvise(2)`. MADV_DONTNEED really drops the pages (see
-/// `AddressSpace::discard_range`); every other advice is a hint this kernel
-/// may ignore, MADV_FREE included (its contract allows the old data to stay).
+/// `AddressSpace::discard_range`). Advice without an implementation gets its
+/// answer from `abi_noop`: hints are accepted (MADV_FREE included, its contract
+/// allows the old data to stay), advice with a promised effect is EINVAL.
 fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
     const MADV_DONTNEED: usize = 4;
     const MADV_DONTFORK: usize = 10;
     const MADV_DOFORK: usize = 11;
+    // Linux looks at the advice before the range.
+    if !matches!(advice, 0..=2 | MADV_DONTNEED | MADV_DONTFORK | MADV_DOFORK) {
+        let r = abi_noop::madvise(advice);
+        return if r != 0 { r as isize } else if addr & 0xFFF != 0 { -22 } else { 0 };
+    }
     if addr & 0xFFF != 0 { return -22; } // EINVAL
     // Linux: a DONTFORK range is not inherited by the child, DOFORK restores it.
     if (advice == MADV_DONTFORK || advice == MADV_DOFORK) && len != 0 {
@@ -6555,7 +6819,7 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
             None    => -22,
         };
     }
-    if advice != MADV_DONTNEED || len == 0 { return 0; }
+    if len == 0 { return 0; }
     match with_current_address_space_mut(|as_| as_.discard_range(addr, len)) {
         Some(true)  => 0,
         Some(false) => -12, // ENOMEM: part of the range is not mapped
@@ -7262,10 +7526,13 @@ fn read_fd_whole(fd_usize: usize) -> Option<alloc::vec::Vec<u8>> {
 /// falls back to the eager loader.
 fn interp_lazy(p: &ExecProbe) -> Option<(usize, alloc::vec::Vec<u8>)> {
     let Some(vfs::VnodeKind::MountedFile { port, file_id }) = vfs::vfs_get_node_kind(p.key, p.fd) else { return None };
-    if !fscore::fast::can_exec(port) { return None; }
+    if !exec_lazy_ok(port, file_id as u64) { return None; }
     let hdr = exec_header_held(p.key, p.fd, false, &p.buf)?;
     let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
-    Some((mmap_file_register(port, sb, ino)?, hdr))
+    let cap = mmap_file_register(port, sb, ino)?;
+    // A remote file's mappings need an open handle of their own.
+    if fscore::fast::remote(port) && !mmap_file_hold(cap, port, file_id as u64, p.pid, 0, false) { mmap_file_ref(cap, false); return None; }
+    Some((cap, hdr))
 }
 
 /// A host-absolute *namespace* path as the calling task sees it: the chroot
@@ -7536,8 +7803,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     let probe_kind = probe.as_ref().and_then(|p| vfs::vfs_get_node_kind(p.key, p.fd));
     let mounted = matches!(probe_kind, Some(vfs::VnodeKind::MountedFile { .. }));
     let tmpkind = matches!(probe_kind, Some(vfs::VnodeKind::TmpFile { .. }));
-    // A mount that cannot back a demand-paged image (FUSE) keeps its held handle for the eager read.
-    let can_lazy = match probe_kind { Some(vfs::VnodeKind::MountedFile { port, .. }) => fscore::fast::can_exec(port), _ => false };
+    // A file that cannot back a demand-paged image (FUSE with DIRECT_IO) keeps its held handle for the eager read.
+    let can_lazy = match probe_kind { Some(vfs::VnodeKind::MountedFile { port, file_id }) => exec_lazy_ok(port, file_id as u64), _ => false };
     let mut stolen_lost = false;
     let main_hdr = if mounted && can_lazy {
         probe.as_ref().and_then(|p| exec_header_held(p.key, p.fd, false, &p.buf).map(|h| (p.key, p.fd, h)))
@@ -7579,7 +7846,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         }
     }
     let lazy_hdr = exec_cap != 0 || tmp_img.is_some();
-    // Eager fallback (overlay, xfs, FUSE, devtmpfs, ...): read the image THROUGH
+    // Eager fallback (FUSE with DIRECT_IO, devtmpfs, ...): read the image THROUGH
     // the held handle, the very inode whose permissions and set-id bits were
     // checked, so a swap on the path can neither run another file nor lend it
     // set-id. Without a probe (initrd) the path is read and no set-id is given.
@@ -9098,6 +9365,48 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
     loop { let r = writev_on(fd, &vfs::FileRef::none(), iov_ptr, iovcnt); if r != FD_MOVED { return r; } }
 }
 
+/// `(major, minor)` of /dev/fuse, and the largest message a daemon can write to it.
+const FUSE_DEV: (u32, u32) = (10, 229);
+const FUSE_MSG_MAX: usize = 4 << 20;
+
+/// There is no memory for the FUSE reply of `total` bytes in this iovec array. The daemon will not send it again, so the one
+/// who asked gets ENOMEM instead of waiting for ever: the reply's header alone, with that error.
+#[cold]
+fn fuse_reply_nomem(pid: u32, fd: usize, r: &vfs::FileRef, iov_ptr: usize, total: usize) {
+    let Some([base, len]) = ua::read_user::<[usize; 2]>(iov_ptr) else { return };
+    // fuse_out_header { u32 len; i32 error; u64 unique }. Daemons send it as one piece.
+    if len < 16 || !validate_user_buf(base, 16) { return; }
+    let Some([lens, unique]) = ua::read_user::<[u64; 2]>(base) else { return };
+    if lens as u32 as usize != total || unique == 0 { return; }
+    let m = [16 | ((-12i32) as u32 as u64) << 32, unique];
+    let _ = vfs_write(pid, fd, r, 0, true, m.as_ptr() as usize, 16);
+}
+
+/// Sum of the lengths of an iovec array; None: EFAULT.
+fn iov_total(iov_ptr: usize, iovcnt: usize) -> Option<usize> {
+    let mut total = 0usize;
+    for i in 0..iovcnt { total = total.saturating_add(ua::read_user::<[usize; 2]>(iov_ptr + i * 16)?[1]); }
+    Some(total)
+}
+
+/// The `total` bytes an iovec array names (`iov_total`), in one kernel buffer.
+fn gather_iov(iov_ptr: usize, iovcnt: usize, total: usize) -> Result<Vec<u8>, isize> {
+    let mut kbuf = try_zeroed(total).ok_or(-12isize)?;
+    let mut off = 0usize;
+    for i in 0..iovcnt {
+        let [base, len] = ua::read_user::<[usize; 2]>(iov_ptr + i * 16).ok_or(-14isize)?;
+        if len == 0 { continue; }
+        // The array changed since it was added up.
+        if len > total - off { return Err(-14); }
+        if !validate_user_buf(base, len) { return Err(-14); }
+        prefault_user(base, len);
+        let to = &mut kbuf[off..off + len];
+        if !with_current_address_space(|as_| as_.read_user_buf(base, to)).unwrap_or(false) { return Err(-14); }
+        off += len;
+    }
+    Ok(kbuf)
+}
+
 /// [`sys_writev`] on the open file `r` when the call has it already.
 fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isize {
     if iovcnt == 0 { return 0; }
@@ -9133,10 +9442,23 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // gathered iovecs as a single record (a tap frame, a datagram, a message):
     // pasta writes each tap frame as three iovecs (eth, IP, TCP header), and
     // one write per iovec delivered three runt frames.
-    if let (false, Some(tp)) = (r.is_held(), net_server::tundev::device_port()) {
-        if let Some(vfs::VnodeKind::DynamicDevice { port, open_id, .. }) = vfs::vfs_get_node_kind(pid, fd) {
-            if port == tp {
+    if !r.is_held() {
+        if let Some(vfs::VnodeKind::DynamicDevice { port, open_id, dev_id }) = vfs::vfs_get_node_kind(pid, fd) {
+            if net_server::tundev::device_port() == Some(port) {
                 return vfs_reply_val(&net_server::tundev::writev(open_id, iov_ptr, iovcnt));
+            }
+            // A reply of a FUSE daemon: header and data in one message.
+            if vfs::dynamic_device_number(port, dev_id) == Some(FUSE_DEV) {
+                let total = match iov_total(iov_ptr, iovcnt) { Some(n) => n, None => return -14 };
+                if total > FUSE_MSG_MAX { return -22; }
+                let kbuf = match gather_iov(iov_ptr, iovcnt, total) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if e == -12 { fuse_reply_nomem(pid, fd, r, iov_ptr, total); }
+                        return e;
+                    }
+                };
+                return vfs_write(pid, fd, r, 0, true, kbuf.as_ptr() as usize, total);
             }
         }
     }
@@ -9161,30 +9483,9 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // A pipe write of at most PIPE_BUF bytes is atomic: gather it and hand the
     // ring one write, so another writer's bytes cannot land between iovecs.
     if !r.is_held() && matches!(vfs::pipe_end_of(pid, fd), Some((_, true))) {
-        let mut total = 0usize;
-        let mut ok = iovcnt <= 1024;
-        if ok {
-            for i in 0..iovcnt {
-                match ua::read_user::<[usize; 2]>(iov_ptr + i * 16) {
-                    Some([_, len]) => total = total.saturating_add(len),
-                    None => return -14,
-                }
-            }
-            ok = total > 0 && total <= vfs::PIPE_BUF;
-        }
-        if ok {
-            let Some(mut kbuf) = try_zeroed(total) else { return -12 };
-            let mut off = 0usize;
-            for i in 0..iovcnt {
-                let [base, len] = match ua::read_user::<[usize; 2]>(iov_ptr + i * 16) { Some(v) => v, None => return -14 };
-                if len == 0 { continue; }
-                if !validate_user_buf(base, len) { return -14; }
-                prefault_user(base, len);
-                let o = off;
-                let good = with_current_address_space(|as_| as_.read_user_buf(base, &mut kbuf[o..o + len])).unwrap_or(false);
-                if !good { return -14; }
-                off += len;
-            }
+        let total = match iov_total(iov_ptr, iovcnt) { Some(n) => n, None => return -14 };
+        if total > 0 && total <= vfs::PIPE_BUF {
+            let kbuf = match gather_iov(iov_ptr, iovcnt, total) { Ok(b) => b, Err(e) => return e };
             let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, kbuf.as_ptr() as u64, total as u64]);
             let now;
             let file = if r.is_none() { now = vfs::fd_ref(pid, fd); &now } else { r };
@@ -11329,7 +11630,7 @@ fn do_mount(
         let r = crate::fstype::get(entry.fstype).and_then(|ty| ty.def().remount)
             .and_then(|f| f(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data)).unwrap_or(0);
         // A remount's flags replace the old ones, nosuid included; a refused one changes nothing.
-        if r == 0 { vfs::set_mount_nosuid(entry.prefix, flags & MS_NOSUID != 0); }
+        if r == 0 { set_mount_flags(entry.prefix, flags); }
         return r;
     }
     const MS_BIND: usize = 4096;
@@ -11489,7 +11790,14 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
 
 #[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn mount_fuse(c: &MountCall<'_>) -> isize {
-    sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex)
+    fn any_dev(_: usize) -> bool { true }
+    // `fuseblk`: the source is a block device, and the mount claims it (Linux `get_tree_bdev`).
+    let dev = if c.fstype == "fuseblk" || c.fstype.starts_with("fuseblk.") {
+        let d = match blk_mount_args(c, any_dev) { Ok((d, ..)) => d, Err(e) => return e };
+        if f2fs_server::dev_mounted(d) || f2fs_server::dev_detached(d) || crate::fstype::dev_mounted(d) { return -16; } // EBUSY
+        Some(d)
+    } else { None };
+    sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex, dev)
 }
 
 /// Resolve the block device of a block-backed mount (`probe` = the type's superblock test), apply
@@ -11790,7 +12098,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
             }));
             for p in &ports { fscore::stack::pin_port(*p); }
             OVL_MOUNTS.lock().push((mp, port, ports, mid));
-            vfs::set_mount_nosuid(mp, c.flags & MS_NOSUID_BIT != 0);
+            set_mount_flags(mp, c.flags);
             0
         }
         Err(e) => { vfs::ovl::unregister(mid); e as isize }
@@ -11909,8 +12217,8 @@ pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
     ovl_prune_stale();
     let t = target.trim_end_matches('/');
     // By port, not by index: another overlay may be mounted or unmounted while this umount sleeps.
-    let port = OVL_MOUNTS.lock().iter().find(|m| m.0 == t).map(|m| m.1)?;
-    let r = crate::fstype::umount_serve(target, flags)?;
+    let port = OVL_MOUNTS.lock().iter().rev().find(|m| m.0 == t).map(|m| m.1)?;
+    let r = crate::fstype::umount_serve_port(target, port, flags)?;
     if r == 0 {
         // Lazily detached with open files: the overlay lives on in the detach registry, so its layers stay pinned (and keep
         // authorizing redirects); the entry gets a private key so the path can be mounted again, and `ovl_prune_stale` drops
@@ -11947,11 +12255,18 @@ pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
             fs: m.fs, ro: Some(m.ro), fence: Some(!m.owns_fence),
         })
     }) {
-        Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); 0 }
+        Ok(_) => { set_mount_flags(mount_point, c.flags); 0 }
         Err(e) => e as isize,
     }
 }
 const MS_NOSUID_BIT: usize = 2;
+
+/// Record the nosuid, nodev and noexec bits of a mount(2) flags word for the new or remounted mount at `prefix`.
+fn set_mount_flags(prefix: &str, flags: usize) {
+    vfs::set_mount_nosuid(prefix, flags & MS_NOSUID_BIT != 0);
+    vfs::set_mount_nodev(prefix, flags & 4 != 0);
+    vfs::set_mount_noexec(prefix, flags & 8 != 0);
+}
 
 /// mount(2) of a type a loadable module registered (`kapi_fs_register`): resolve the device when the
 /// type wants one (or `source` names `/dev/...`), build the superblock through the type's `get_tree`
@@ -11959,23 +12274,29 @@ const MS_NOSUID_BIT: usize = 2;
 pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get(c.fstype) { Some(t) => t, None => return -19 };
     let Some(fst) = ty.def().module.clone() else { return -22 };
-    mount_fstype(c, &ty, &*fst)
+    mount_fstype(c, &ty, &*fst, None)
 }
 
 /// `vfat` / `exfat` built into the kernel (CONFIG_FAT_FS=y): the same `FsType` the loadable module registers, mounted by
-/// the module path (device resolved from the source, read-only only, device fenced).
+/// the module path (device resolved from the source, read-only only, device fenced). With `fat.rw=1` on the kernel command line
+/// a read-write request is served too; the file system then owns the device's write fence.
 #[cfg(feature = "drv-fat-fs")]
 pub(crate) fn mount_vfat(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("vfat") { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, &fat_server::FatType::VFAT)
+    mount_fstype(c, &ty, &fat_server::FatType::VFAT, fat_rw().then_some(&|d, x| fat_server::get_tree_rw(d, x, false)))
 }
 #[cfg(feature = "drv-fat-fs")]
 pub(crate) fn mount_exfat(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("exfat") { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, &fat_server::FatType::EXFAT)
+    mount_fstype(c, &ty, &fat_server::FatType::EXFAT, fat_rw().then_some(&|d, x| fat_server::get_tree_rw(d, x, true)))
 }
+#[cfg(feature = "drv-fat-fs")]
+fn fat_rw() -> bool { crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "fat.rw=1") }
 
-fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore::FsType) -> isize {
+/// Builds the read-write instance of a type that is `RDONLY_ONLY` without it, on the block device given; it owns the device's write fence.
+type RwTree<'a> = &'a dyn Fn(usize, &fscore::FsContext) -> fscore::R<alloc::sync::Arc<dyn fscore::Fs>>;
+
+fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore::FsType, rw: Option<RwTree<'_>>) -> isize {
     fn any_dev(_: usize) -> bool { true }
     let fl = fst.flags();
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
@@ -11985,7 +12306,8 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
         (None, c.flags & 1 != 0, mount_point_static(c.target_str))
     };
     let ro_only = fl.has(fscore::FsTypeFlags::RDONLY_ONLY);
-    if ro_only && !read_only { return -30; } // EROFS
+    let rw = rw.filter(|_| !read_only).zip(dev);
+    if ro_only && !read_only && rw.is_none() { return -30; } // EROFS
     let mut ctx = fscore::FsContext::new(c.fstype);
     ctx.source = Some(alloc::string::String::from(c.source));
     ctx.rdonly = read_only;
@@ -11997,9 +12319,13 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
             None => ctx.params.push((alloc::string::String::from(opt), None)),
         }
     }
-    match crate::fstype::serve_mount(ty, dev, mount_point, read_only, ro_only,
-                                     |_port| fst.get_tree(&ctx).map_err(|e| -e.0)) {
-        Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); vfs::set_mount_noexec(mount_point, c.flags & 8 != 0); 0 }
+    let r = match rw {
+        Some((tree, d)) => crate::fstype::serve_mount_ex(ty, dev, mount_point, false, false,
+            |_port| tree(d, &ctx).map(|fs| crate::fstype::ServeBuilt { fs, ro: None, fence: Some(false) }).map_err(|e| -e.0)),
+        None => crate::fstype::serve_mount(ty, dev, mount_point, read_only, ro_only, |_port| fst.get_tree(&ctx).map_err(|e| -e.0)),
+    };
+    match r {
+        Ok(_) => { set_mount_flags(mount_point, c.flags); 0 }
         Err(e) => e as isize,
     }
 }
@@ -12007,7 +12333,8 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
-    if f2fs_server::dev_detached(dev_idx) { return -16; } // a lazily unmounted volume still holds the device
+    // a lazily unmounted volume still holds the device, or another type has it (fuseblk takes any)
+    if f2fs_server::dev_detached(dev_idx) || crate::fstype::dev_mounted(dev_idx) { return -16; }
     // One volume, one instance (Linux get_tree_bdev reuses the superblock): a second mount of a mounted device with the
     // same read-only state shows the same instance at the new mount point; the opposite state is EBUSY. The decision
     // and the attachment are made under the f2fs mount-table lock.
@@ -12017,7 +12344,7 @@ pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     }
     match f2fs_server::mount_shared(dev_idx, mount_point, c.target.ns_bytes(), read_only, c.flags & MS_NOSUID_BIT != 0, data) {
         f2fs_server::MountRes::New(_) => {
-            vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0);
+            set_mount_flags(mount_point, c.flags);
             0
         }
         f2fs_server::MountRes::Attached => 0,
@@ -12581,13 +12908,13 @@ fn tmpfs_new_instance(flags: usize, data_m: MStr, ex: &MountExtra) -> Result<(u3
         // tmpfs on the fscore traits, behind a hidden superblock root: each mount-namespace copy keeps its instance.
         let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
         let mo = core::str::from_utf8(&data[..end]).map_err(|_| fscore::EINVAL).and_then(memfs_server::parse_opts).map_err(|e| e.neg() as isize)?;
-        let (sb, root) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy));
+        let (sb, root) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy)).map_err(|e| e as isize)?;
         let r = memfs_server::mount_hidden(sb, &root, &mo, uid, gid, flags & 1 != 0, flags & 4 != 0, flags & 2 != 0, flags & 8 != 0);
         if r != 0 { vfs::mnt::sb_put(sb); return Err(r); }
         return Ok((sb, root));
     }
     let mode = o.mode.unwrap_or(0o1777);
-    let (sb, _) = vfs::mnt::sb_create("tmpfs", Some(vfs::tmpfs_instance_destroy));
+    let (sb, _) = vfs::mnt::sb_create("tmpfs", Some(vfs::tmpfs_instance_destroy)).map_err(|e| e as isize)?;
     let root = match vfs::tmpfs_instance_create(sb, uid, gid, mode) {
         Ok(r) => r,
         Err(e) => { vfs::mnt::sb_put(sb); return Err(e as isize); }
@@ -12731,7 +13058,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
 
 /// mount(2) of a FUSE filesystem: `data` names the daemon's /dev/fuse fd.
 #[cfg(feature = "drv-fuse-fs")]
-fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra) -> isize {
+fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra, dev: Option<usize>) -> isize {
     const MS_RDONLY: usize = 1;
     const MS_NOSUID: usize = 2;
     let data = if data_m.is_null() { Vec::new() } else { match data_m.short() { Ok(v) => v, Err(e) => return e } };
@@ -12754,9 +13081,9 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     };
     let source: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(source).into_boxed_str());
     let fst: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(fstype).into_boxed_str());
-    let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0);
+    let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0, dev);
     if r == 0 { crate::fstype::start_remote_flusher(); }
-    if r == 0 { vfs::set_mount_nosuid(prefix, flags & MS_NOSUID != 0); vfs::set_mount_noexec(prefix, flags & 8 != 0); }
+    if r == 0 { set_mount_flags(prefix, flags); }
     r
 }
 
@@ -12810,7 +13137,7 @@ pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isiz
     if !memfs_server::is_mounted(t) { return None; }
     let r = memfs_server::unmount(t, umount_flags & 1 != 0, umount_flags & 2 != 0);
     if r == 0 {
-        vfs::set_mount_noexec(t, false); vfs::inotify_unmounted(target_str.as_bytes());
+        vfs::inotify_unmounted(target_str.as_bytes());
         if fscore::detach::count() != 0 { crate::fsdetach::start_reaper(); crate::fstype::reap_detached(); } // a detached memfs is reaped by the shared reaper too
     }
     Some(r)
@@ -12818,12 +13145,11 @@ pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isiz
 
 #[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize> {
-    if !vfs::mount_at_prefix(target_str).is_some_and(|e| e.fstype.starts_with("fuse")) { return None; }
+    if !vfs::top_mount_at(target_str).is_some_and(|e| e.fstype.starts_with("fuse")) { return None; }
     // The handles unmapped files kept open count as open files: release them first.
     if umount_flags & 3 == 0 { drain_map_holds(); }
     // MNT_FORCE (1) | MNT_DETACH (2)
-    let r = fuse_server::unmount(target_str, umount_flags & 3 != 0);
-    if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); }
+    let r = fuse_server::unmount(target_str, umount_flags & 1 != 0, umount_flags & 2 != 0, &crate::fstype::spawn_unmount);
     if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
     Some(r)
 }
@@ -12862,7 +13188,6 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
         drain_map_holds();
         if (fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port))
             && crate::fsdetach::detach_f2fs(target_str, port) {
-            vfs::set_mount_noexec(target_str.trim_end_matches('/'), false);
             vfs::inotify_unmounted(target_str.as_bytes());
             crate::fstype::reap_detached(); // the last holder may have gone in the meantime
             return Some(0);
@@ -13393,6 +13718,16 @@ fn net_fd_nonblock(pid: u32, fd: usize) -> bool {
     v >= 0 && v & 0x800 != 0
 }
 
+/// fcntl commands that a socket, an epoll or the console descriptor has no arm for.
+fn fcntl_rest(cmd: usize) -> isize {
+    match cmd {
+        1025 => 2,             // F_GETLEASE: F_UNLCK, there are no leases
+        1031 | 1032 => -9,     // F_SETPIPE_SZ / F_GETPIPE_SZ: not a pipe
+        1033 | 1034 => -22,    // F_ADD_SEALS / F_GET_SEALS: not a memfd
+        _ => abi_noop::fcntl(cmd) as isize,
+    }
+}
+
 fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     let pid = current_pid();
     if is_epoll_handle(fd) {
@@ -13445,7 +13780,7 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
                 let msg = make_vfs_msg(net_server::NET_GETFD, &[fd as u64]);
                 net_reply_val(&net_server::handle(&msg, pid))
             }
-            _ => 0,
+            _ => fcntl_rest(cmd),
         };
     }
     // Only the implicit console has the per-process stdio flags; an fd 0-2
@@ -13472,7 +13807,7 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
                 stdio_flags(sched::tgid_of(pid)) as isize
             }
             F_SETFL => { set_stdio_flags(pid, arg as u32); 0 }
-            _ => 0, // F_GETFD/F_SETFD/etc: no real close-on-exec semantics needed for stdio
+            _ => fcntl_rest(cmd), // F_GETFD/F_SETFD among them: no real close-on-exec semantics needed for stdio
         };
     }
     // F_GETFL/F_SETFL carry open(2) status flags: translate them between the
@@ -17969,7 +18304,7 @@ fn epoll_fcntl(epfd: usize, cmd: usize, arg: usize) -> isize {
                 None => -24, // EMFILE
             }
         }
-        _ => if EPOLL_FDS.lock().held(i, tgid).is_some() { 0 } else { -9 }, // F_GETFL/F_SETFL
+        _ => if EPOLL_FDS.lock().held(i, tgid).is_some() { fcntl_rest(cmd) } else { -9 }, // F_GETFL/F_SETFL among them
     }
 }
 
@@ -20169,14 +20504,15 @@ fn select_any_ready(pid: u32, nfds: usize, rfds: usize, wfds: usize, efds: usize
 /// (VFS for fd < `net_server::SOCK_FD_BASE`, net otherwise) or, for fd 0-2,
 /// the same evdev/serial/always-writable checks the console already used.
 /// Returns the fd's true POLLIN/POLLOUT/POLLERR/POLLHUP/POLLNVAL state.
-fn poll_fd_state(pid: u32, fd: usize) -> u32 { poll_fd_state_nested(pid, fd, 0) }
+fn poll_fd_state(pid: u32, fd: usize) -> u32 { poll_fd_state_nested(pid, fd, 0, 0) }
 
 /// `poll_fd_state` with the nested-epoll recursion depth threaded through.
 /// `depth` is 0 for a poll/select/epoll_wait interest named directly by
-/// userspace, and one higher for each epoll fd traversed to reach it.
-fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32) -> u32 {
+/// userspace, and one higher for each epoll fd traversed to reach it. `events`: what the caller waits for (0: not known),
+/// for a file system that passes it on; the answer is the whole state.
+fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32, events: u32) -> u32 {
     // An ordinary descriptor: one fd-table pass (`vfs::poll_fd_direct`).
-    if let Some((ev, _, _)) = vfs::poll_fd_direct(pid, fd, 0) { return ev; }
+    if let Some((ev, _, _)) = vfs::poll_fd_direct(pid, fd, 0, events) { return ev; }
     let fd = vfs::resolve_fd(pid, fd);
     const POLLIN:   u32 = 0x0001;
     const POLLOUT:  u32 = 0x0004;
@@ -20269,7 +20605,7 @@ fn probe_fd_events_nested(pid: u32, fd: usize, requested: u32, depth: u32) -> u3
     const POLLERR:  u32 = 0x0008;
     const POLLHUP:  u32 = 0x0010;
     const POLLNVAL: u32 = 0x0020;
-    let state = poll_fd_state_nested(pid, fd, depth);
+    let state = poll_fd_state_nested(pid, fd, depth, requested);
     (state & requested) | (state & (POLLERR | POLLHUP | POLLNVAL))
 }
 
@@ -20308,7 +20644,7 @@ fn probe_fd_events_seq_inner(pid: u32, fd: usize, requested: u32, depth: u32, wa
     const POLLNVAL_D: u32 = 0x0020;
     // An ordinary descriptor: one fd-table pass (`vfs::poll_fd_direct`),
     // answered as the VFS_POLL arm at the bottom would.
-    if let Some((state, seq, tag)) = vfs::poll_fd_direct(pid, fd, want_ofd) {
+    if let Some((state, seq, tag)) = vfs::poll_fd_direct(pid, fd, want_ofd, requested) {
         let masked = (state & requested) | (state & (POLLERR_D | POLLHUP_D | POLLNVAL_D));
         return Some((masked, Some(seq), tag));
     }

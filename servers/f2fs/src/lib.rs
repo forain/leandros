@@ -1803,6 +1803,8 @@ struct MountState {
     mag_want:     bool,
     /// `unmount_ex` is tearing this volume down (lane f2fsdblmnt2): a further mount of the device is EBUSY meanwhile.
     unmounting:   bool,
+    /// The mount is in this table, but not registered with the VFS yet: an umount now would leave a dead registration, so it is EBUSY.
+    mounting:     bool,
 }
 
 /// One bit per block of a segment (f2fs segments are 512 blocks).
@@ -7659,7 +7661,7 @@ fn discard_new_inode(ms: &mut MountState, ino: u32) {
     durable::node_freed(ms, ino);
 }
 
-/// Inodes pinned by the kernel's private file mappings (`pin_inode`): a
+/// Inodes pinned by a change that runs (`InodeOps::pin_inode`) and by the kernel's private file mappings (`pin_inode`): a
 /// mapping outlives the descriptor it was made from, and its pages are read
 /// on first touch, so the inode must survive an unlink/rename-over exactly as
 /// an open descriptor makes it. One entry per mapped inode (the kernel
@@ -7677,6 +7679,14 @@ pub fn page_cache_key(port: u32, ino: u32) -> u64 {
 /// Pin inode `ino` of the mount on `port` against reclaim (see MMAP_PINS).
 pub fn pin_inode(port: u32, ino: u32) {
     MMAP_PINS.lock().push((port, ino));
+}
+
+/// `pin_inode` for a request: false when there is no memory for the pin.
+fn try_pin_inode(port: u32, ino: u32) -> bool {
+    let mut pins = MMAP_PINS.lock();
+    if pins.try_reserve(1).is_err() { return false; }
+    pins.push((port, ino));
+    true
 }
 
 /// Drop one pin taken by `pin_inode`.
@@ -8568,6 +8578,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         let mounts = lock_mounts();
         if let Some(r) = shared_outcome(&mounts, dev_idx, read_only, share) { *shared_out = Some(r); return None; }
     }
+    // A place in the mount table before the volume is touched.
+    let slot = match vfs_server::mount_slot() { Ok(s) => s, Err(e) => { *shared_out = Some(MountRes::Failed(e as isize)); return None; } };
     // Read and parse superblock
     let mut block0 = [0u8; BLOCK_SIZE];
     if !virtio_blk::read_block(dev_idx, 0, &mut block0) { return None; }
@@ -8843,6 +8855,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).mag_claim).write(MagClaim::NONE);
         core::ptr::addr_of_mut!((*p).mag_want).write(false);
         core::ptr::addr_of_mut!((*p).unmounting).write(false);
+        core::ptr::addr_of_mut!((*p).mounting).write(true);
         let _ = mag_enabled();
         core::ptr::addr_of_mut!((*p).ino_mod).write(alloc::vec![0u64; INO_MOD_SLOTS]);
         core::ptr::addr_of_mut!((*p).mod_global).write(0);
@@ -8957,10 +8970,11 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let device_str = virtio_blk::dev_path(dev_idx);
     fsimpl::attach(port, mount_point, read_only);
     vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::F2FS);
-    vfs_server::register_mount(mount_point, port, device_str, "f2fs");
+    vfs_server::register_mount(slot, mount_point, port, device_str, "f2fs");
     vfs_server::set_mount_rdonly_by_port(port, read_only);
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &F2FS_FAST); }
     ownerfix::at_mount(port);
+    if let Some(ms) = lock_mounts().iter_mut().flatten().find(|m| m.port == port) { ms.mounting = false; }
 
     Some(port)
 }
@@ -9127,7 +9141,7 @@ pub fn port_of_prefix(prefix: &str) -> Option<u32> {
 }
 
 /// Is the volume mounted at `prefix` also shown at another mount point (`mount_shared`)?
-pub fn has_other_mounts(prefix: &str) -> bool { !vfs_server::alias::f2fs_mounts_of(prefix.as_bytes()).is_empty() }
+pub fn has_other_mounts(prefix: &str) -> bool { vfs_server::alias::any_f2fs_mount_of(prefix.as_bytes()) }
 
 /// True when a lazily unmounted (detached) volume still holds block device `dev_idx`: a second mount of it would run two
 /// independent instances over one device, so the mount is refused (EBUSY).
@@ -9142,7 +9156,7 @@ pub fn detach_rekey(prefix: &str) -> Option<&'static str> {
     let ms = g.iter_mut().flatten().find(|m| m.mount_prefix == prefix)?;
     // Under the lock: an alias that joined since the caller's unlocked `has_other_mounts` check keeps the volume
     // attached to its mount point (the caller leaves the shared instance instead).
-    if ms.unmounting || !vfs_server::alias::f2fs_mounts_of(prefix.as_bytes()).is_empty() { return None; }
+    if ms.unmounting || ms.mounting || vfs_server::alias::any_f2fs_mount_of(prefix.as_bytes()) { return None; }
     // Keep the "/mnt/" family (it selects the test nid cap) when re-keying.
     let key = alloc::format!("{}/.leandros-detached/p{}", if prefix.starts_with("/mnt/") { "/mnt" } else { "" }, ms.port);
     let key: &'static str = alloc::boxed::Box::leak(key.into_boxed_str());
@@ -9166,8 +9180,9 @@ pub fn unmount(mount_point: &str) -> bool { unmount_ex(mount_point) == Some(0) }
 pub fn leave_shared(mount_point: &str) -> Option<isize> {
     let mut mounts = lock_mounts();
     let slot_idx = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point))?;
-    let others = vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes());
-    if others.is_empty() { return None; }
+    let mut others = vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).into_iter().peekable();
+    if others.peek().is_none() { return None; }
+    if mounts[slot_idx].as_ref().map_or(false, |m| m.mounting) { return Some(-16); }
     // The volume's root and a volume with mounts nested inside it cannot change place.
     if mount_point == "/"
         || vfs_server::mounts().any(|e| e.prefix != mount_point && vfs_server::alias::under(e.prefix.as_bytes(), mount_point.as_bytes()))
@@ -9186,11 +9201,11 @@ pub fn leave_shared(mount_point: &str) -> Option<isize> {
         if moved { return Some(0); }
     }
     // The other mounts are all gone or refused to take over: if one still stands, the volume stays.
-    if vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() { None } else { Some(-16) }
+    if vfs_server::alias::any_f2fs_mount_of(mount_point.as_bytes()) { Some(-16) } else { None }
 }
 
 /// [`unmount`] with the errno: None = no volume is mounted at `mount_point`; Some(0) = unmounted; Some(-16) = another
-/// mount of the volume appeared since `leave_shared` (the volume stays mounted; use that first).
+/// mount of the volume appeared since `leave_shared` (the volume stays mounted; use that first), or the mount is still being made.
 pub fn unmount_ex(mount_point: &str) -> Option<isize> {
     // The mount leaves the fscore registry before F2FS_MOUNTS is taken (see `fsimpl::unregister_early`). Once the lock
     // is held the mount at the prefix must still be the one that was unregistered; if it changed meanwhile (another
@@ -9203,7 +9218,7 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
             let mut g = lock_mounts();
             match g.iter_mut().flatten().find(|m| m.mount_prefix == mount_point) {
                 Some(m) => {
-                    if !vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() { return Some(-16); }
+                    if m.mounting || vfs_server::alias::any_f2fs_mount_of(mount_point.as_bytes()) { return Some(-16); }
                     m.unmounting = true;
                     Some(m.port)
                 }
@@ -9219,7 +9234,7 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
     };
     if let Some(slot_idx) = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point)) {
         // Unreachable while `unmounting` holds new mounts off; kept as a guard. The Serve goes back OUTSIDE the lock.
-        if !vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() {
+        if vfs_server::alias::any_f2fs_mount_of(mount_point.as_bytes()) {
             let port = mounts[slot_idx].as_deref_mut().map(|ms| { ms.unmounting = false; ms.port });
             drop(mounts);
             if let (Some(sv), Some(port)) = (early_sv, port) { fscore::serve::register(port, sv); }
@@ -9278,7 +9293,7 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
             // Close IPC port (implicitly unregisters handler)
             port::close(ms.port);
             // Unregister from VFS
-            vfs_server::unregister_mount(mount_point);
+            vfs_server::unregister_mount(mount_point, ms.port);
             return Some(0);
         }
     }

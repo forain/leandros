@@ -7,12 +7,13 @@
 //! * Routing reads the current snapshot without taking any lock: readers register in one
 //!   of two epoch counters, writers (mount/umount, rare) build a fresh immutable snapshot,
 //!   swap the pointer, then wait for the readers of the old epoch to drain before freeing.
-//!   A mount/umount therefore costs a Vec clone; a path lookup costs two atomic RMWs.
+//!   A mount/umount therefore costs a copy of the table; a path lookup costs two atomic RMWs. The memory for the copy is taken
+//!   before the writer lock and in pieces of one page at most, so an umount does not depend on a large block.
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::SeqCst};
-use spin::Mutex;
+use spin::{Mutex, MutexGuard};
 
 use crate::traits::Fs;
 use crate::types::{FsInfo, SbId};
@@ -90,12 +91,57 @@ impl Mount {
 
 /// Immutable routing table, longest prefix first.
 pub struct Snapshot {
-    pub mounts: Vec<Arc<Mount>>,
+    /// The first `PIECE` mounts: all of them on nearly every system, and a lookup is a scan of one array.
+    first: Vec<Arc<Mount>>,
+    /// Prefix length of each mount in `first`: for a path, most mounts are out by it alone, without a look at the mount.
+    lens: Vec<u32>,
+    /// The others, `PIECE` each but for the last one.
+    more: Vec<Vec<Arc<Mount>>>,
 }
 
+/// Mounts per piece of a [`Snapshot`].
+const PIECE: usize = crate::room::BLOCK / core::mem::size_of::<Arc<Mount>>();
+
 impl Snapshot {
+    /// Empty, with room for `n` mounts.
+    fn with_room(n: usize) -> Box<Snapshot> {
+        Box::new(Snapshot {
+            first: Vec::with_capacity(n.min(PIECE)),
+            lens: Vec::with_capacity(n.min(PIECE)),
+            more: (1..n.div_ceil(PIECE)).map(|i| Vec::with_capacity((n - i * PIECE).min(PIECE))).collect(),
+        })
+    }
+    /// Append `m`; there must be room.
+    fn put(&mut self, m: Arc<Mount>) {
+        if self.first.len() < self.first.capacity().min(self.lens.capacity()) { self.lens.push(m.prefix.len() as u32); self.first.push(m); }
+        else if let Some(p) = self.more.iter_mut().find(|p| p.len() < p.capacity()) { p.push(m); } else { debug_assert!(false); }
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<Mount>> { self.first.iter().chain(self.more.iter().flatten()) }
+    /// `iter().find(f)` for the lookups.
+    #[inline]
+    fn find(&self, mut f: impl FnMut(&Mount) -> bool) -> Option<&Arc<Mount>> {
+        match self.first.iter().find(|m| f(m)) {
+            None if !self.more.is_empty() => self.find_more(&mut f),
+            m => m,
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn find_more(&self, f: &mut dyn FnMut(&Mount) -> bool) -> Option<&Arc<Mount>> { self.more.iter().flatten().find(|m| f(m)) }
+    /// The first mount that covers `path`; `served`: that has a port.
+    #[inline]
+    fn covering(&self, path: &[u8], served: bool) -> Option<&Arc<Mount>> {
+        // A prefix ends where a component of the path ends.
+        let ends = |n: usize| n == 1 || match path.get(n) { Some(&c) => c == b'/', None => n == path.len() };
+        for (i, &n) in self.lens.iter().enumerate() {
+            if !ends(n as usize) { continue; }
+            if let Some(m) = self.first.get(i).filter(|m| (!served || m.port != 0) && m.covers(path)) { return Some(m); }
+        }
+        if self.more.is_empty() { None } else { self.find_more(&mut |m| (!served || m.port != 0) && m.covers(path)) }
+    }
+    pub fn len(&self) -> usize { self.first.len() + self.more.iter().map(|p| p.len()).sum::<usize>() }
     pub fn route(&self, path: &[u8]) -> Option<Route> {
-        self.mounts.iter().find(|m| m.covers(path)).map(|m| m.route())
+        self.covering(path, false).map(|m| m.route())
     }
 }
 
@@ -129,7 +175,7 @@ pub struct Registry {
     retired: Mutex<Vec<usize>>,
 }
 
-static EMPTY: Snapshot = Snapshot { mounts: Vec::new() };
+static EMPTY: Snapshot = Snapshot { first: Vec::new(), lens: Vec::new(), more: Vec::new() };
 
 impl Registry {
     pub const fn new() -> Self {
@@ -171,7 +217,7 @@ impl Registry {
     pub fn sole_port_at(&self, prefix: &[u8], ignore: impl Fn(&[u8]) -> bool) -> Option<u32> {
         self.read(|s| {
             let mut port = None;
-            for m in s.mounts.iter() {
+            for m in s.iter() {
                 if m.prefix == prefix {
                     if m.claim.is_some() { return None; }
                     if port.is_none() && m.port != 0 { port = Some(m.port); }
@@ -181,19 +227,19 @@ impl Registry {
         })
     }
     pub fn by_port(&self, port: u32) -> Option<Route> {
-        self.read(|s| s.mounts.iter().find(|m| m.port == port && port != 0).map(|m| m.route()))
+        self.read(|s| s.find(|m| m.port == port && port != 0).map(|m| m.route()))
     }
     pub fn by_dev(&self, dev: u64) -> Option<Route> {
-        self.read(|s| s.mounts.iter().find(|m| m.dev == dev && m.claim.is_none()).map(|m| m.route()))
+        self.read(|s| s.find(|m| m.dev == dev && m.claim.is_none()).map(|m| m.route()))
     }
     pub fn by_prefix(&self, prefix: &[u8]) -> Option<Route> {
-        self.read(|s| s.mounts.iter().find(|m| m.prefix == prefix).map(|m| m.route()))
+        self.read(|s| s.find(|m| m.prefix == prefix).map(|m| m.route()))
     }
-    pub fn len(&self) -> usize { self.read(|s| s.mounts.len()) }
+    pub fn len(&self) -> usize { self.read(|s| s.len()) }
 
-    /// Publish `list` (already sorted) as the new snapshot and retire the old one.
-    fn publish(&self, list: Vec<Arc<Mount>>) {
-        let new = Box::into_raw(Box::new(Snapshot { mounts: list }));
+    /// Publish `new` (already sorted) as the snapshot and retire the old one.
+    fn publish(&self, new: Box<Snapshot>) {
+        let new = Box::into_raw(new);
         let old = self.cur.swap(new, SeqCst);
         self.epoch.fetch_add(1, SeqCst);
         // A routing input changed: every `vfast` memo made before this is dead (after the swap, so a filler that
@@ -214,15 +260,47 @@ impl Registry {
         for p in retired.drain(..) { drop(unsafe { Box::from_raw(p as *mut Snapshot) }); }
     }
 
-    fn current(&self) -> Vec<Arc<Mount>> {
-        // Writers are serialized by `w`, so reading the pointer plainly is fine.
-        let p = self.cur.load(SeqCst);
-        if p.is_null() { Vec::new() } else { unsafe { (*p).mounts.clone() } }
+    /// Start a change: the writer lock, the current snapshot and an empty one with room for it and `extra` more mounts.
+    fn begin(&self, extra: usize) -> (MutexGuard<'_, Writer>, &Snapshot, Box<Snapshot>) {
+        loop {
+            let n = self.len() + extra;
+            let new = Snapshot::with_room(n);
+            let w = self.w.lock();
+            let p = self.cur.load(SeqCst);
+            // SAFETY: only a writer frees a snapshot, and writers are serialized by `w`, which the caller holds as long as the reference.
+            let cur = if p.is_null() { &EMPTY } else { unsafe { &*p } };
+            if cur.len() + extra <= n { return (w, cur, new); }
+        }
     }
 
-    fn sorted(mut v: Vec<Arc<Mount>>) -> Vec<Arc<Mount>> {
-        v.sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()));
-        v
+    /// `cur` and `m` in front of the mounts with an equal prefix length: the newest entry wins among equal prefixes. (`publish` frees
+    /// `cur`, so it is the caller that calls it, once nothing refers to `cur`.)
+    fn added(cur: &Snapshot, mut new: Box<Snapshot>, m: Arc<Mount>) -> Box<Snapshot> {
+        let mut m = Some(m);
+        for x in cur.iter() {
+            if let Some(m) = m.take_if(|m| x.prefix.len() <= m.prefix.len()) { new.put(m); }
+            new.put(x.clone());
+        }
+        if let Some(m) = m { new.put(m); }
+        new
+    }
+
+    fn blank(prefix: &[u8], port: u32, fstype: &'static str, mnt_flags: u32, claim: Option<fn(&[u8]) -> bool>) -> Arc<Mount> {
+        Arc::new(Mount {
+            id: SbId(0), mnt_id: 0, port, dev: 0, fsid: [0; 2], mnt_flags, prefix: prefix.to_vec(), fstype,
+            fs: None, info: None, dcache: None, icache: None, anon: false, claim,
+        })
+    }
+    /// Give `m` its numbers: `dev`, or an anonymous one.
+    fn number(w: &mut Writer, m: &mut Arc<Mount>, dev: Option<u64>) -> Route {
+        let (dev, anon) = match dev { Some(d) => (d, false), None => (Self::anon_alloc(w), true) };
+        let (maj, min) = dev_major_minor(dev);
+        if let Some(m) = Arc::get_mut(m) { // always: nobody else has it yet
+            (m.id, m.mnt_id, m.dev, m.fsid, m.anon) = (SbId(w.next_sb), w.next_mnt, dev, [maj, min], anon);
+        }
+        w.next_sb += 1;
+        w.next_mnt += 1;
+        m.route()
     }
 
     fn anon_alloc(w: &mut Writer) -> u64 {
@@ -253,22 +331,11 @@ impl Registry {
     /// number (kept as given when no other mount uses it); `None`, 0, or a clash allocates an
     /// anonymous minor. The newest entry wins among equal prefixes.
     pub fn add(&self, prefix: &[u8], port: u32, fstype: &'static str, dev: Option<u64>, mnt_flags: u32) -> Route {
-        let mut w = self.w.lock();
-        let mut list = self.current();
-        let (dev, anon) = match dev.filter(|&d| d != 0 && !list.iter().any(|m| m.dev == d)) {
-            Some(d) => (d, false),
-            None => (Self::anon_alloc(&mut w), true),
-        };
-        let id = w.next_sb; w.next_sb += 1;
-        let mnt_id = w.next_mnt; w.next_mnt += 1;
-        let (maj, min) = dev_major_minor(dev);
-        let m = Arc::new(Mount {
-            id: SbId(id), mnt_id, port, dev, fsid: [maj, min], mnt_flags, prefix: prefix.to_vec(), fstype,
-            fs: None, info: None, dcache: None, icache: None, anon, claim: None,
-        });
-        let r = m.route();
-        list.insert(0, m);
-        self.publish(Self::sorted(list));
+        let mut m = Self::blank(prefix, port, fstype, mnt_flags, None);
+        let (mut w, cur, new) = self.begin(1);
+        let r = Self::number(&mut w, &mut m, dev.filter(|&d| d != 0 && !cur.iter().any(|m| m.dev == d)));
+        let new = Self::added(cur, new, m);
+        self.publish(new);
         r
     }
 
@@ -276,42 +343,43 @@ impl Registry {
     /// prefix (one superblock to userspace), without becoming the target of [`Registry::by_dev`]. Falls back to an
     /// anonymous device when no such mount exists.
     pub fn add_claim(&self, prefix: &[u8], port: u32, fstype: &'static str, mnt_flags: u32, claim: fn(&[u8]) -> bool) -> Route {
-        let mut w = self.w.lock();
-        let mut list = self.current();
-        let parent = list.iter().find(|m| m.prefix == prefix && m.claim.is_none()).map(|m| m.dev);
-        let (dev, anon) = match parent { Some(d) => (d, false), None => (Self::anon_alloc(&mut w), true) };
-        let id = w.next_sb; w.next_sb += 1;
-        let mnt_id = w.next_mnt; w.next_mnt += 1;
-        let (maj, min) = dev_major_minor(dev);
-        let m = Arc::new(Mount {
-            id: SbId(id), mnt_id, port, dev, fsid: [maj, min], mnt_flags, prefix: prefix.to_vec(), fstype,
-            fs: None, info: None, dcache: None, icache: None, anon, claim: Some(claim),
-        });
-        let r = m.route();
-        list.insert(0, m);
-        self.publish(Self::sorted(list));
+        let mut m = Self::blank(prefix, port, fstype, mnt_flags, Some(claim));
+        let (mut w, cur, new) = self.begin(1);
+        let r = Self::number(&mut w, &mut m, cur.iter().find(|m| m.prefix == prefix && m.claim.is_none()).map(|m| m.dev));
+        let new = Self::added(cur, new, m);
+        self.publish(new);
         r
     }
 
     /// Drop the mount at `prefix` served on `port`, returning its anonymous minor to the pool.
     pub fn remove(&self, prefix: &[u8], port: u32) -> bool {
-        let mut w = self.w.lock();
-        let mut list = self.current();
-        let Some(i) = list.iter().position(|m| m.prefix == prefix && m.port == port) else { return false };
-        let old = list.remove(i);
-        if old.anon { Self::anon_release(&mut w, old.dev); }
-        self.publish(list);
+        let (mut w, cur, mut new) = self.begin(0);
+        let Some(i) = cur.iter().position(|m| m.prefix == prefix && m.port == port) else { return false };
+        for (k, m) in cur.iter().enumerate() {
+            if k != i { new.put(m.clone()); } else if m.anon { Self::anon_release(&mut w, m.dev); }
+        }
+        self.publish(new);
         true
     }
 
     /// Rebuild the entry at `prefix`/`port` with `f` applied (flags, new prefix after pivot_root).
     fn edit(&self, prefix: &[u8], port: u32, f: impl Fn(&Mount) -> Mount) -> bool {
-        let _w = self.w.lock();
-        let mut list = self.current();
-        let Some(i) = list.iter().position(|m| m.prefix == prefix && m.port == port) else { return false };
-        list[i] = Arc::new(f(&list[i]));
-        self.publish(Self::sorted(list));
-        true
+        loop {
+            let Some(old) = self.read(|s| s.iter().find(|m| m.prefix == prefix && m.port == port).cloned()) else { return false };
+            let m = Arc::new(f(&old));
+            let (_w, cur, mut new) = self.begin(0);
+            if !cur.iter().any(|x| Arc::ptr_eq(x, &old)) { continue; } // changed meanwhile
+            // Its place among equal lengths: the one it had, first when it got shorter, last when it got longer.
+            let (was, len, mut m) = (old.prefix.len(), m.prefix.len(), Some(m));
+            for x in cur.iter() {
+                if Arc::ptr_eq(x, &old) { if was == len { if let Some(m) = m.take() { new.put(m); } } continue; }
+                if was != len && (x.prefix.len() < len || (x.prefix.len() == len && was > len)) { if let Some(m) = m.take() { new.put(m); } }
+                new.put(x.clone());
+            }
+            if let Some(m) = m { new.put(m); }
+            self.publish(new);
+            return true;
+        }
     }
 
     fn clone_with(o: &Mount, prefix: Vec<u8>, mnt_flags: u32) -> Mount {
@@ -330,13 +398,12 @@ impl Registry {
     }
     /// Update the mount flags of every mount served on `port`.
     pub fn set_flags_port(&self, port: u32, mnt_flags: u32) -> bool {
-        let _w = self.w.lock();
-        let mut list = self.current();
+        let (_w, cur, mut new) = self.begin(0);
         let mut hit = false;
-        for m in list.iter_mut().filter(|m| m.port == port && port != 0) {
-            *m = Arc::new(Self::clone_with(m, m.prefix.clone(), mnt_flags)); hit = true;
+        for m in cur.iter() {
+            new.put(if m.port == port && port != 0 { hit = true; Arc::new(Self::clone_with(m, m.prefix.clone(), mnt_flags)) } else { m.clone() });
         }
-        if hit { self.publish(list); }
+        if hit { self.publish(new); }
         hit
     }
     /// Move a mount to a new prefix (pivot_root).
@@ -345,7 +412,7 @@ impl Registry {
     }
     /// Longest-prefix route over the mounts served by a port (legacy filesystem servers).
     pub fn route_port(&self, path: &[u8]) -> Option<Route> {
-        self.read(|s| s.mounts.iter().find(|m| m.port != 0 && m.covers(path)).map(|m| m.route()))
+        self.read(|s| s.covering(path, true).map(|m| m.route()))
     }
 }
 
@@ -376,6 +443,92 @@ mod tests {
         assert_eq!(r.by_port(11).unwrap().id, mnt.id);
         assert_eq!(r.by_dev(mnt.dev).unwrap().port, 11);
         assert_eq!(mnt.fsid, [254, 2]);
+    }
+
+    /// The order after every kind of change is the one a stable sort by falling prefix length gives.
+    #[test]
+    fn order_of_the_table() {
+        let r = Registry::new();
+        let list = |r: &Registry| r.read(|s| s.iter().map(|m| (m.prefix.clone(), m.port)).collect::<Vec<_>>());
+        let mut want: Vec<(Vec<u8>, u32)> = Vec::new();
+        let sort = |v: &mut Vec<(Vec<u8>, u32)>| v.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        for i in 0..60u32 {
+            let p = alloc::format!("/{}", "x".repeat((i * 7 % 5) as usize)).into_bytes();
+            r.add(&p, i, "x", None, 0);
+            want.insert(0, (p, i));
+            sort(&mut want);
+            assert_eq!(list(&r), want);
+        }
+        for i in 0..60u32 {
+            let k = want.iter().position(|e| e.1 == i).unwrap();
+            let old = want[k].0.clone();
+            if i % 3 == 0 { assert!(r.remove(&old, i)); want.remove(k); }
+            else {
+                let p = alloc::format!("/{}", "y".repeat((i % 6) as usize)).into_bytes();
+                assert!(r.rename(&old, i, &p) && r.set_flags(&p, i, i) && r.set_flags_port(i, i));
+                want[k].0 = p;
+                sort(&mut want);
+            }
+            assert_eq!(list(&r), want);
+        }
+    }
+
+    /// The search by prefix length finds the mount that asking every one finds.
+    #[test]
+    fn covering_is_the_first_that_covers() {
+        let r = Registry::new();
+        let paths: Vec<Vec<u8>> = (0..400u32).map(|i| {
+            let mut p = Vec::new();
+            for k in 0..i % 5 { p.push(b'/'); p.extend((0..=(i >> (2 * k)) % 3).map(|j| b'a' + ((i >> (k + j)) & 1) as u8)); }
+            if p.is_empty() || i % 7 == 0 { p.push(b'/'); }
+            p
+        }).chain([b"".to_vec(), b"a".to_vec(), b"ab/a".to_vec()]).collect();
+        let check = |r: &Registry| r.read(|s| {
+            assert!(s.lens.iter().copied().eq(s.first.iter().map(|m| m.prefix.len() as u32)));
+            for p in &paths { for served in [false, true] {
+                let want = s.iter().find(|m| (!served || m.port != 0) && m.covers(p)).map(|m| m.mnt_id);
+                assert_eq!(s.covering(p, served).map(|m| m.mnt_id), want, "{:?}", core::str::from_utf8(p));
+            } }
+        });
+        check(&r);
+        for (i, p) in paths.iter().step_by(3).enumerate() {
+            r.add(p, i as u32 % 4, "x", None, 0);
+            if i % 5 == 0 { r.add_claim(p, 9, "x", 0, |rest| rest.len() % 2 == 0); }
+            if i % 9 == 0 { check(&r); }
+        }
+        for (i, p) in paths.iter().step_by(3).enumerate() { if i % 2 == 0 { r.remove(p, i as u32 % 4); } else { r.rename(p, i as u32 % 4, b"/moved"); } }
+        check(&r);
+    }
+
+    /// The first piece takes `PIECE` mounts, the next one starts the second; every lookup finds both ends.
+    #[test]
+    fn at_the_size_of_a_piece() {
+        let (r, name) = (Registry::new(), |i: usize| alloc::format!("/{i:06}").into_bytes());
+        let shape = |r: &Registry| r.read(|s| (s.first.len(), s.more.iter().map(|p| p.len()).sum::<usize>(), s.more.len()));
+        let ends = |r: &Registry, n: usize| for i in [0, 1, n - 1] {
+            let port = i as u32 + 1;
+            assert_eq!([r.route(&name(i)), r.route_port(&name(i)), r.by_port(port), r.by_prefix(&name(i))].map(|x| x.unwrap().port), [port; 4]);
+        };
+        for i in 0..PIECE { r.add(&name(i), i as u32 + 1, "x", None, 0); }
+        assert_eq!((shape(&r), r.len()), ((PIECE, 0, 0), PIECE));
+        ends(&r, PIECE);
+        assert!(r.by_port(PIECE as u32 + 1).is_none());
+        r.add(&name(PIECE), PIECE as u32 + 1, "x", None, 0);
+        assert_eq!((shape(&r), r.len()), ((PIECE, 1, 1), PIECE + 1));
+        ends(&r, PIECE + 1);
+        assert!(r.set_flags(&name(0), 1, 5) && r.remove(&name(PIECE), PIECE as u32 + 1));
+        let (first, more, _) = shape(&r); // the second piece may stay, empty
+        assert_eq!((first, more, r.by_port(1).unwrap().port), (PIECE, 0, 1));
+    }
+
+    /// No piece is above one page, and the pieces are one list.
+    #[test]
+    fn long_tables_are_in_pieces() {
+        let r = Registry::new();
+        for i in 0..PIECE + 10 { r.add(alloc::format!("/{i:06}").as_bytes(), i as u32 + 1, "x", None, 0); }
+        r.read(|s| assert!(s.more.len() == 1 && s.first.len() == PIECE && s.more[0].capacity() <= PIECE));
+        assert!(r.remove(b"/000005", 6) && r.route(b"/000005/a").is_none());
+        assert_eq!((r.len(), r.route(b"/000006/a").unwrap().port), (PIECE + 9, 7));
     }
 
     #[test]

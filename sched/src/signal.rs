@@ -80,6 +80,7 @@ pub(crate) fn default_terminates(sig: u32) -> bool {
 }
 
 // Signal numbers used for default-terminate calculation.
+const SIGBUS:  u32 = 7;
 const SIGSEGV: u32 = 11;
 const SIGCHLD: u32 = 17;
 
@@ -1141,6 +1142,21 @@ pub fn fatal_signal_pending() -> bool {
     false
 }
 
+/// The calling process ends as soon as this thread is back in user space: [`fatal_signal_pending`], or a signal it can take now
+/// whose action is the default one and ends the process (Linux's `complete_signal` makes a SIGKILL of that at once, so its
+/// `fatal_signal_pending` is true for a Ctrl-C too), or another thread runs execve.
+pub fn ending_signal_pending() -> bool {
+    if !has_deliverable_signal() { return fatal_signal_pending(); }
+    if fatal_signal_pending() { return true; }
+    let pid = super::current_pid();
+    let rq = super::RUN_QUEUE.lock();
+    if super::group_exiting_locked(&rq, pid) { return true; }
+    let Some(t) = rq.find_pid(pid) else { return true };
+    let Some(l) = rq.find_pid(t.tgid) else { return true };
+    let set = (t.signal_pending | l.shared_signal_pending) & !t.signal_mask;
+    (1..=64u32).any(|s| set & (1u64 << (s - 1)) != 0 && l.signal_actions[s as usize - 1].handler == 0 && default_terminates(s))
+}
+
 /// SIGCHLD to the parent of process `tgid` for a stop/continue, honouring
 /// the parent's SA_NOCLDSTOP. Runs with no locks held.
 pub(crate) fn notify_parent_state_change(tgid: super::task::Pid, ppid: super::task::Pid,
@@ -1186,10 +1202,14 @@ pub(crate) fn notify_parent_state_change(tgid: super::task::Pid, ppid: super::ta
 /// The payload overwrites any earlier pending instance of the same signal:
 /// a fault's `si_addr` is what the handler is about to inspect, and a stale
 /// `kill(2)` payload for the same number would misdirect it.
+///
+/// A SIGBUS of a process that is about to end is dropped: the read of the page may have failed only because the signal that ends
+/// the process stopped the wait for it, and that signal is the one to report (Linux's `fault_signal_pending`).
 pub fn fault_signal(sig: u32, si_code: i32, addr: usize) -> bool {
     if sig == 0 || sig > 64 { return false; }
     let pid = super::current_pid();
     if pid == 0 { return false; }
+    if sig == SIGBUS && ending_signal_pending() { return true; }
     let bit = 1u64 << (sig - 1);
     let mut rq = super::RUN_QUEUE.lock();
     let (tgid, mask) = match rq.find_pid(pid) {
