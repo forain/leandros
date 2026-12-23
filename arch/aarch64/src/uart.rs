@@ -464,7 +464,12 @@ pub fn rx_poll() {
 /// masked, so this is the IRQ-off window the console output path imposes on
 /// RX; it must stay well under one RX FIFO (32 bytes = ~2.8 ms at 115200).
 /// CNTVCT ticks; 0 = no window open.
+///
+/// Only the CPU that opened the window counts (`TXGAP_CPU`). Others come through `gap_mark` too, for a line of their own
+/// or while they draw on the screen; their cycle counters are not in step with this one's, and one reading of each once
+/// gave a gap of 2^64 cycles.
 static TXGAP_LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TXGAP_CPU: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 static TXGAP_MAX_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Longest cpu0 timer-interrupt lateness (the tick fired this long after its
 /// grid point): an upper bound on any IRQ-masked section on the CPU the RX
@@ -474,8 +479,8 @@ pub static IRQ_LATE_MAX_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomi
 #[inline(always)]
 fn gap_mark() {
     use core::sync::atomic::Ordering::Relaxed;
-    let last = TXGAP_LAST.load(Relaxed);
-    if last == 0 { return; }
+    let last = TXGAP_LAST.load(core::sync::atomic::Ordering::Acquire);
+    if last == 0 || TXGAP_CPU.load(Relaxed) != unsafe { crate::smp::arch_cpu_id() } { return; }
     let now = unsafe { cntvct_raw() };
     TXGAP_MAX_TICKS.fetch_max(now.wrapping_sub(last), Relaxed);
     if GAPCYC_ON.load(Relaxed) {
@@ -488,7 +493,9 @@ fn gap_mark() {
 pub fn tx_window_begin() {
     use core::sync::atomic::Ordering::Relaxed;
     if GAPCYC_ON.load(Relaxed) { unsafe { gapcyc_window(); } }
-    TXGAP_LAST.store(unsafe { cntvct_raw() } | 1, Relaxed);
+    TXGAP_CPU.store(unsafe { crate::smp::arch_cpu_id() }, Relaxed);
+    // Last: until here no other CPU may take the window for its own.
+    TXGAP_LAST.store(unsafe { cntvct_raw() } | 1, core::sync::atomic::Ordering::Release);
     let late = GAP_TEST_US.load(Relaxed);
     if late != 0 && GAP_TEST_US.swap(0, Relaxed) != 0 { unsafe { spin_us(late); } }
 }
