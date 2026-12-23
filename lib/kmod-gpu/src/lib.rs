@@ -308,6 +308,7 @@ pub mod kms {
         wait_frame: Option<extern "C" fn(usize, u32, u64, *mut u64) -> bool>,
         vblank_enable: Option<extern "C" fn(usize, bool) -> bool>,
         queue_fenced: Option<extern "C" fn(usize, u32, u32, u32, u32, *const u64, usize) -> i32>,
+        flip_check: Option<extern "C" fn(usize, u32, u32, u32, bool) -> i32>,
     }
     #[repr(C)] #[derive(Clone, Copy)]
     struct KCursorOps {
@@ -341,6 +342,7 @@ pub mod kms {
         wait_frame: Option<extern "C" fn(usize, u32, u64, *mut u64) -> bool>,
         vblank_enable: Option<extern "C" fn(usize, bool) -> bool>,
         console_restore: Option<extern "C" fn(usize)>,
+        flip_check: Option<extern "C" fn(usize, u32, u32, u32) -> i32>,
     }
     #[repr(C)] #[derive(Clone, Copy, Default)]
     struct KPipeSlot { on: bool, conn_idx: usize, timing: KTiming }
@@ -418,6 +420,9 @@ pub mod kms {
         let v: &[u64] = if n == 0 { &[] } else { unsafe { core::slice::from_raw_parts(ids, n) } };
         match g!(FL).queue_fenced { Some(f) => st(f(t, sx, sy, ev, v)), None => -22 }
     }
+    extern "C" fn f_flip_check(_: usize, t: u32, sx: u32, sy: u32, asyn: bool) -> i32 {
+        match g!(FL).flip_check { Some(f) => st(f(t, sx, sy, asyn)), None => 0 }
+    }
     extern "C" fn f_vblank_enable(_: usize, on: bool) -> bool {
         match g!(FL).vblank_enable { Some(f) => f(on), None => false }
     }
@@ -469,6 +474,7 @@ pub mod kms {
         }
     }
     extern "C" fn p_vblank_enable(c: usize, on: bool) -> bool { match gx!(c).vblank_enable { Some(f) => f(on), None => false } }
+    extern "C" fn p_flip_check(c: usize, t: u32, sx: u32, sy: u32) -> i32 { match gx!(c).flip_check { Some(f) => st(f(t, sx, sy)), None => 0 } }
     extern "C" fn p_restore(c: usize) { if let Some(f) = gx!(c).console_restore { f() } }
 
     fn cfg_of(c: *const KPipeSlot) -> KmsPipeCfg {
@@ -505,7 +511,8 @@ pub mod kms {
             frame: if g!(FL).frame.is_some() { Some(f_frame) } else { None },
             wait_frame: if g!(FL).wait_frame.is_some() { Some(f_wait_frame) } else { None },
             vblank_enable: if g!(FL).vblank_enable.is_some() { Some(f_vblank_enable) } else { None },
-            queue_fenced: if g!(FL).queue_fenced.is_some() { Some(f_queue_fenced) } else { None } }));
+            queue_fenced: if g!(FL).queue_fenced.is_some() { Some(f_queue_fenced) } else { None },
+            flip_check: if g!(FL).flip_check.is_some() { Some(f_flip_check) } else { None } }));
     }
     fn reg_cursor<const N: usize>(c: &'static KmsCursor, kind: u32) {
         CU[N].store(c as *const _ as *mut _, Ordering::Release);
@@ -530,6 +537,7 @@ pub mod kms {
             wait_frame: if p.wait_frame.is_some() { Some(p_wait_frame) } else { None },
             vblank_enable: if p.vblank_enable.is_some() { Some(p_vblank_enable) } else { None },
             console_restore: if p.console_restore.is_some() { Some(p_restore) } else { None },
+            flip_check: if p.flip_check.is_some() { Some(p_flip_check) } else { None },
         });
         note(kd::kms_register(if slot == 0 { kd::KMS_PIPE2 } else { kd::KMS_PIPE3 }, t as *const _ as *const u8, slot));
     }

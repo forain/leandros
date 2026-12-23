@@ -73,15 +73,22 @@ fn disable<const N: usize>() {
     if ev != 0 { crate::kenv::drm::ext_event_complete(ev, ST[N].frame.load(Ordering::Acquire), now_ns()); }
 }
 
-fn queue<const N: usize>(token: u32, _sx: u32, _sy: u32, ev: u32) -> Result<(), DriverError> {
-    if super::pipeb::real_on() && !super::pipeb::sim_active() { super::pipeb::real_flip(N as u32 + 1, token); }
+fn real() -> bool { super::pipeb::real_on() && !super::pipeb::sim_active() }
+
+/// On the real pipes only a framebuffer the plane can show is accepted; the stub shows nothing.
+fn flip_check<const N: usize>(token: u32, sx: u32, sy: u32) -> Result<(), DriverError> {
+    if real() { super::pipeb::real_flip_regs(N as u32 + 1, token, sx, sy).map(|_| ()) } else { Ok(()) }
+}
+
+fn queue<const N: usize>(token: u32, sx: u32, sy: u32, ev: u32) -> Result<(), DriverError> {
+    if real() { super::pipeb::real_flip(N as u32 + 1, token, sx, sy)?; }
     ST[N].flips.fetch_add(1, Ordering::Relaxed);
     event::<N>(ev);
     Ok(())
 }
 
-fn queue_fenced<const N: usize>(token: u32, _sx: u32, _sy: u32, ev: u32, ids: &[u64]) -> Result<(), DriverError> {
-    if super::pipeb::real_on() && !super::pipeb::sim_active() { super::pipeb::real_flip(N as u32 + 1, token); }
+fn queue_fenced<const N: usize>(token: u32, sx: u32, sy: u32, ev: u32, ids: &[u64]) -> Result<(), DriverError> {
+    if real() { super::pipeb::real_flip(N as u32 + 1, token, sx, sy)?; }
     ST[N].flips.fetch_add(1, Ordering::Relaxed);
     *ST[N].fenced.lock() = Some((ev, ids.to_vec()));
     Ok(())
@@ -116,7 +123,7 @@ macro_rules! pipe { ($n:literal) => { KmsPipe {
     name: "stub", modeset: modeset::<$n>, disable: disable::<$n>, queue: queue::<$n>, event: event::<$n>, busy: busy::<$n>,
     wait_idle: wait_idle::<$n>, cursor: None, mode: mode::<$n>, dumb_ok: true,
     queue_fenced: Some(queue_fenced::<$n>), frame: Some(frame::<$n>), wait_frame: None,
-    vblank_enable: Some(vblank_enable::<$n>), console_restore: None, flip_check: None,
+    vblank_enable: Some(vblank_enable::<$n>), console_restore: None, flip_check: Some(flip_check::<$n>),
 } }; }
 static PIPE_B: KmsPipe = pipe!(0);
 static PIPE_C: KmsPipe = pipe!(1);

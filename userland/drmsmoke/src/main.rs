@@ -2869,6 +2869,8 @@ const MC_MULTI: u32 = 2;
 /// Commit user_data values the stub backend reads as fault knobs (drivers/src/drm_device_interface.rs).
 const MC_KNOB_C_QUEUE: u64 = 0x4B4D_5052_4543_4B01;
 const MC_KNOB_C_EVENT: u64 = 0x4B4D_5052_4543_4B02;
+const MC_KNOB_A_CHECK: u64 = 0x4B4D_5052_4543_4B03;
+const MC_KNOB_OV_SET: u64 = 0x4B4D_5052_4543_4B04;
 const MC_EXTOUT: u32 = 4;
 const MC_BOTH: u32 = 8;
 const MC_MIRROR: u32 = 16;
@@ -3078,6 +3080,37 @@ unsafe fn multi_mode(sel: u32) -> i32 {
             kn += 1;
         }
         if !report(b"ATOMIC_MULTI_PRECHECK", kok && kn == 2) { failures += 1; }
+
+        // Pipe A refusing its flip (fault knob) in a commit that also flips B: refused as a whole,
+        // B's flip is not queued. A framebuffer id that does not exist on A: the same, with no knob.
+        let mut aok = true;
+        for (fb_a, knob) in [(fba, MC_KNOB_A_CHECK), (0x7FFF_FFF0, 0)] {
+            let mut k = Ab::new();
+            k.plane(32, 2, fb1, 1280, 720).plane(30, 1, fb_a, 1280, 720);
+            let r = k.go_ud(fd, FL, knob);
+            let q = poll(&mut pfk as *mut _, 1, 150) == 0;
+            let mut bn = Ab::new();
+            bn.plane(32, 2, fb0, 1280, 720);
+            if r == 0 || !q || bn.go(fd, FL) != 0 || mc_events(fd, 1) != 0b010 { aok = false; }
+        }
+        if !report(b"ATOMIC_A_REFUSED_B_QUIET", aok) { failures += 1; }
+
+        // An overlay the driver refuses after the checks passed (fault knob). Nothing else in the
+        // commit: it fails and no event comes. With a flip of B already queued it succeeds, and B's
+        // event is delivered exactly once.
+        let ovl = |a: &mut Ab| {
+            a.obj(0x44);
+            let v: [u64; 10] = [2, fbo as u64, 0, 0, 64 << 16, 64 << 16, 10, 10, 64, 64];
+            for i in 0..10 { a.prop(MC_PP[i], v[i]); }
+        };
+        let mut o1 = Ab::new();
+        ovl(&mut o1);
+        let alone = o1.go_ud(fd, FL, MC_KNOB_OV_SET) != 0 && poll(&mut pfk as *mut _, 1, 150) == 0;
+        let mut o2 = Ab::new();
+        o2.plane(32, 2, fb1, 1280, 720);
+        ovl(&mut o2);
+        let late = o2.go_ud(fd, FL, MC_KNOB_OV_SET) == 0 && mc_events(fd, 1) == 0b010 && poll(&mut pfk as *mut _, 1, 150) == 0;
+        if !report(b"ATOMIC_OVERLAY_LATE_FAIL", alone && late) { failures += 1; }
 
         // 600 flips across A, B and C: each event carries its CRTC, sequences never go back.
         let (mut last, mut bad, mut n) = ([0u32; 3], false, 0u32);
@@ -4286,13 +4319,20 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         // Reply-needing commands: ADDFB2 over a fresh dumb buffer issues
         // RESOURCE_CREATE_2D and ATTACH_BACKING synchronously (the reply is
         // checked before the fb exists).
-        let mut sd = DrmModeCreateDumb::default();
-        sd.width = 64; sd.height = 64; sd.bpp = 32;
-        let mut sd_ok = ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut sd as *mut _) == 0;
+        // Even with no spin the host may answer before the first look at
+        // the ring, and that wait has nothing to park for: repeated until
+        // one parked, at most 64 times.
+        let mut sd_ok = true;
         let mut spin_saved: u64 = 0;
         let spin_forced = ioctl(fd, DRM_IOCTL_LEANDROS_GPU_PARK_SPIN, &mut spin_saved as *mut u64) == 0;
         let sync_t0 = monotonic_ns();
-        if sd_ok {
+        let mut sync_rounds = 0u64;
+        while sd_ok && sync_rounds < 64 {
+            sync_rounds += 1;
+            let mut sd = DrmModeCreateDumb::default();
+            sd.width = 64; sd.height = 64; sd.bpp = 32;
+            sd_ok = ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut sd as *mut _) == 0;
+            if !sd_ok { break; }
             let mut sfb = DrmModeFbCmd2::default();
             sfb.width = 64;
             sfb.height = 64;
@@ -4306,6 +4346,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
             }
             let mut dd = sd.handle;
             let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dd as *mut u32);
+            let mut st = [0u64; 8];
+            if ioctl(fd, DRM_IOCTL_LEANDROS_GPU_IRQ_STATS, st.as_mut_ptr()) != 0 || st[3] != st0[3] { break; }
         }
         let sync_us = monotonic_ns().wrapping_sub(sync_t0) / 1000;
         if spin_forced {
@@ -4315,6 +4357,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         print_dec(b"  GPU_IRQ park_spin_forced_to_0=", spin_forced as u64);
         print_dec(b"  GPU_IRQ park_spin_restored_us=", spin_saved);
         print_dec(b"  GPU_IRQ sync_addfb_rmfb_us=", sync_us);
+        print_dec(b"  GPU_IRQ sync_rounds=", sync_rounds);
 
         let mut st1 = [0u64; 8];
         let st1_ok = ioctl(fd, DRM_IOCTL_LEANDROS_GPU_IRQ_STATS, st1.as_mut_ptr()) == 0;
