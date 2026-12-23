@@ -2671,9 +2671,9 @@ fn dispatch_inner(
         #[cfg(not(target_arch = "aarch64"))]
         ACCESS      => sys_faccessat(AT_FDCWD, a0, a1, 0),
 
-        MOUNT       => sys_mount(a0, a1, a2, a3, a4),
-        UMOUNT2     => sys_umount2(a0, a1),
-        PIVOT_ROOT  => sys_pivot_root(a0, a1),
+        MOUNT       => mnt_event(sys_mount(a0, a1, a2, a3, a4)),
+        UMOUNT2     => mnt_event(sys_umount2(a0, a1)),
+        PIVOT_ROOT  => mnt_event(sys_pivot_root(a0, a1)),
 
         // ── Socket syscalls ───────────────────────────────────────────────────
         SOCKET      => sys_socket(a0, a1, a2),
@@ -2893,8 +2893,8 @@ fn dispatch_inner(
         // New mount API: open_tree/move_mount/mount_setattr, and the fs_context
         // calls fsopen/fsconfig/fsmount/fspick (docs/design/fscore-mount.md).
         OPEN_TREE => sys_open_tree(a0, a1, a2),
-        MOVE_MOUNT => sys_move_mount(a0, a1, a2, a3, a4),
-        MOUNT_SETATTR => sys_mount_setattr(a0, a1, a2, a3, a4),
+        MOVE_MOUNT => mnt_event(sys_move_mount(a0, a1, a2, a3, a4)),
+        MOUNT_SETATTR => mnt_event(sys_mount_setattr(a0, a1, a2, a3, a4)),
         FSOPEN => sys_fsopen(a0, a1),
         FSCONFIG => sys_fsconfig(a0, a1, a2, a3, a4),
         FSMOUNT => sys_fsmount(a0, a1, a2),
@@ -11221,6 +11221,13 @@ fn nsfd_bind_source(source_m: MStr) -> Option<Vec<u8>> {
     vfs::nsfd_bind_source(current_pid(), fd?)
 }
 
+/// Result `r` of a syscall that changes the caller's mount table (nothing propagates to other namespaces): success wakes whoever
+/// polls the `mountinfo` or `mounts` file of a process in it.
+fn mnt_event(r: isize) -> isize {
+    if r == 0 { procfs_server::mounts_changed(sched::current_mntns()); }
+    r
+}
+
 fn sys_mount(source_ptr: usize, target_ptr: usize, fstype_ptr: usize, flags: usize, data_ptr: usize) -> isize {
     do_mount(MStr::User(source_ptr), MStr::User(target_ptr), MStr::User(fstype_ptr), flags, MStr::User(data_ptr), &MountExtra::current())
 }
@@ -11486,7 +11493,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     const MS_RDONLY: usize = 1;
     // Source forms: `/dev/root` (resolved now — see blkdev::resolve_root),
     // `/dev/<registry name>` (vdb, sda2, …), `LABEL=`/`PARTUUID=`, or a bare
-    // registry index.
+    // registry slot number.
     let dev_idx = if source_str == "/dev/root" {
         match drivers::blkdev::resolve_root(crate::boot_cmdline(), crate::boot_disk()) {
             Ok(i) => {
@@ -11520,13 +11527,13 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
             Some(i) => i,
             None => return Err(-6), // ENXIO, as an out-of-range /dev/vdX always was
         }
-    } else if let Ok(idx) = source_str.parse::<usize>() {
-        idx
+    } else if let Ok(slot) = source_str.parse::<usize>() {
+        match drivers::blkdev::id_at(slot) { Some(i) => i, None => return Err(-6) } // ENXIO
     } else {
         return Err(-22); // EINVAL
     };
 
-    if dev_idx >= drivers::blkdev::device_count() {
+    if drivers::blkdev::describe(dev_idx).map_or(true, |d| d.gone) {
         return Err(-6); // ENXIO
     }
 
@@ -12453,7 +12460,10 @@ fn fsctx_setattr(cid: u32, set: u8, clr: u8, prop: usize, rec: bool) -> isize {
             if ns == 0 { return newmnt_ns0(); }
             vfs::mnt::reap();
             if id == 0 { return -22; }
-            match vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) { Ok(()) => 0, Err(e) => e as isize }
+            match vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) {
+                Ok(()) => { if ns != sched::current_mntns() { procfs_server::mounts_changed(ns); } 0 }
+                Err(e) => e as isize,
+            }
         }
         Some(Err(e)) => e,
         None => -9,
@@ -12933,7 +12943,8 @@ const BLKDEV_INFO_SIZE: usize = 24;
 
 fn sys_blkdev_info(index: usize, out_ptr: usize) -> isize {
     if !validate_user_buf(out_ptr, BLKDEV_INFO_SIZE) { return -14; } // EFAULT
-    let info = match drivers::blkdev::info(index) {
+    // User space counts slots (SYS_BLKDEV_COUNT of them); an empty one is ENODEV.
+    let info = match drivers::blkdev::id_at(index).and_then(drivers::blkdev::info) {
         Some(i) => i,
         None => return -19, // ENODEV
     };
@@ -12949,8 +12960,8 @@ fn sys_blkdev_info(index: usize, out_ptr: usize) -> isize {
 }
 
 fn sys_blkdev_name(index: usize, out_ptr: usize) -> isize {
-    let d = match drivers::blkdev::describe(index) {
-        Some(d) if !d.gone => d,
+    let d = match drivers::blkdev::id_at(index).and_then(drivers::blkdev::describe) {
+        Some(d) => d,
         _ => return -19, // ENODEV (never registered, or unplugged)
     };
     let name = d.name();

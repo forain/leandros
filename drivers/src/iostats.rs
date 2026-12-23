@@ -18,6 +18,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// `[read ios, read sectors, write ios, write sectors, read ms, write ms,
 /// flush ios, flush ms, in flight, io ms, weighted ms]`; sectors are 512-byte units.
 pub const NSTAT: usize = 11;
+/// Position of the in-flight gauge in [`IoStats::get`]; the others only grow.
+pub const IN_FLIGHT: usize = 8;
 
 const RIOS: usize = 0;
 const RSEC: usize = 1;

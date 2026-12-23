@@ -24,7 +24,7 @@
 //!    is counted (`DROPPED_UNFINISHED`), and a failure it hides is counted (`DROPPED_ERRORS`).
 //!    Callers must call `finish` and check it before any flush/commit that depends on the writes.
 
-use crate::blockdev::{BlkBuf, BlkErr, BlkReq, BlockDevice};
+use crate::blockdev::{BlkBuf, BlkErr, BlkReq, DevRef};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -163,7 +163,7 @@ pub struct Counts {
 
 /// The batch engine over one device. `lba` arguments are absolute device sectors.
 pub struct Core<'a> {
-    dev: &'a dyn BlockDevice,
+    dev: DevRef<'a>,
     ss: usize,
     serial: bool,
     m: Merger<&'a [u8]>,
@@ -180,7 +180,8 @@ pub struct Core<'a> {
 impl<'a> Core<'a> {
     /// `max_bytes` caps a merged request (callers pass `dev.max_transfer()`); `limit_bytes` caps
     /// the whole batch. Serial when the device neither queues nor has a volatile cache.
-    pub fn new(dev: &'a dyn BlockDevice, limit_bytes: usize) -> Self {
+    pub fn new(dev: impl Into<DevRef<'a>>, limit_bytes: usize) -> Self {
+        let dev = dev.into();
         let ss = dev.sector_size() as usize;
         let serial = !(dev.queued() && dev.has_volatile_cache());
         let mx = dev.max_transfer().max(ss);

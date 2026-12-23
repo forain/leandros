@@ -14,7 +14,7 @@
 //! more than its uid already has.
 //!
 //! On the system bus (lane fp-bus) the caller is usually a `system-bus-name`; its uid comes from the
-//! broker. fprintd's verify/enroll actions are granted to any local uid, see `authorize`.
+//! broker. fprintd's verify/enroll actions and mounting removable media are granted to any local uid, see `authorize`.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -88,7 +88,16 @@ fn is_user_uid(uid: u32) -> bool {
     (1000..60000).contains(&uid)
 }
 
-/// Static rule table. polkit always authorizes root. fprintd's actions: verifying and enrolling are granted to
+/// What udisks2 asks before a user at the machine mounts, ejects or switches off a stick or a card (Linux's default rule: yes
+/// for the active local session). Disks that are built in ask `filesystem-mount-system` instead, which stays root-only, as do
+/// formatting and mounting at a place of one's own choice; so nobody opens the EFI partition or another system this way.
+const REMOVABLE_MEDIA: [&str; 3] = [
+    "org.freedesktop.udisks2.filesystem-mount",
+    "org.freedesktop.udisks2.eject-media",
+    "org.freedesktop.udisks2.power-off-drive",
+];
+
+/// Static rule table. Removable media: see [`REMOVABLE_MEDIA`]. polkit always authorizes root. fprintd's actions: verifying and enrolling are granted to
 /// root and regular user uids only (not nobody, greeter-style or system uids). Enroll acts on the caller's own
 /// prints: fprintd only acts on another user after `setusername`, which stays root-only, so a non-root caller can
 /// never enroll for someone else. Everything else: root only.
@@ -96,6 +105,7 @@ fn authorize(action_id: &str, uid: Option<u32>) -> bool {
     match (action_id, uid) {
         (_, Some(0)) => true,
         ("net.reactivated.fprint.device.verify" | "net.reactivated.fprint.device.enroll", Some(u)) => is_user_uid(u),
+        (a, Some(u)) if REMOVABLE_MEDIA.contains(&a) => is_user_uid(u),
         _ => false,
     }
 }
@@ -244,6 +254,19 @@ mod tests {
         assert!(subject_uid(&proc_subject(pid, Some(st))).is_some());
         assert_eq!(subject_uid(&proc_subject(pid, Some(st + 1))), None);
         assert_eq!(subject_uid(&proc_subject(pid, None)), None);
+    }
+
+    #[test]
+    fn users_may_mount_removable_media_only() {
+        let u = Some(1000);
+        for a in ["filesystem-mount", "eject-media", "power-off-drive"] {
+            let a = format!("org.freedesktop.udisks2.{a}");
+            assert!(authorize(&a, u) && authorize(&a, Some(0)));
+            assert!(!authorize(&a, Some(65534)) && !authorize(&a, None));
+        }
+        for a in ["filesystem-mount-system", "filesystem-mount-other-seat", "filesystem-fstab", "modify-device", "modify-device-system", "open-device"] {
+            assert!(!authorize(&format!("org.freedesktop.udisks2.{a}"), u));
+        }
     }
 
     #[test]

@@ -280,13 +280,14 @@ b = bytearray(8 * 1024 * 1024)
 b[3 * 512:3 * 512 + 16] = b"KMODSTOR-BLOCK3\n"
 open(sys.argv[1], "wb").write(b)
 PY
-    export LEANDROS_QEMU_EXTRA="-drive if=none,id=stk0,file=$IMG,format=raw -device qemu-xhci,id=xhs -device usb-storage,bus=xhs.0,drive=stk0,id=stick0"
-    python3 "$RT" "$arch" alt1 "cat /proc/modules" "sh -c 'dd if=/dev/sda bs=512 skip=3 count=1 2>/dev/null | head -c 15; echo'" > /dev/null 2>&1 || true
+    export LEANDROS_QEMU_EXTRA="-drive if=none,id=stk0,file=$IMG,format=raw -device qemu-xhci,id=xhs -device usb-storage,bus=xhs.0,drive=stk0,id=stick0,removable=on"
+    python3 "$RT" "$arch" alt1 "cat /proc/modules" "sh -c 'echo SYSDIR=\$(readlink -f /sys/class/block/sda) RMB=\$(cat /sys/class/block/sda/removable) MODEL=\$(cat /sys/class/block/sda/device/model)'" "sh -c 'dd if=/dev/sda bs=512 skip=3 count=1 2>/dev/null | head -c 15; echo'" > /dev/null 2>&1 || true
     L=/tmp/ffsession/tests-alt1/serial-full.log
     check "$L" '\[kmod\] usb_storage loaded id' "usb_storage loaded"
     check "$L" '\[USB-MSC\] interface 0 LUN 0: 16384 x 512-byte sectors' "disk probed by the module"
     check "$L" '^usb_storage [0-9]* [0-9]* - Live' "listed in /proc/modules"
     check "$L" 'KMODSTOR-BLOCK3' "known block 3 reads back through /dev/sda"
+    check "$L" '^SYSDIR=/sys/devices/platform/usb[0-9]*/[0-9.-]*/[0-9.-]*:1\.0/block/sda RMB=1 MODEL=QEMU' "the disk is below its USB interface, with the removable bit and the model"
     python3 "$RT" "$arch" alt2 --cmdline "modules.blacklist=usb_storage" "cat /proc/modules" > /dev/null 2>&1 || true
     L=/tmp/ffsession/tests-alt2/serial-full.log
     if grep -aq '\[kmod\] usb_storage loaded' "$L"; then echo "FAIL blacklisted module loaded"; fail=1; else echo "ok   blacklist refuses the load"; fi

@@ -16,13 +16,15 @@ struct ModDisk {
     class: &'static str,
     name: Option<&'static str>,
     gate: Option<alloc::sync::Arc<crate::kmod::gate::Gate>>,
+    /// `BlockDevice::sys_parent`, vendor and model of a disk on USB; empty for others.
+    place: (String, String, String),
 }
 
 fn cstr(b: &[u8]) -> &[u8] { &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())] }
 
-fn leak_str(b: &[u8]) -> Option<&'static str> {
+fn keep_str(b: &[u8]) -> Option<&'static str> {
     let s = core::str::from_utf8(cstr(b)).ok()?;
-    if s.is_empty() { None } else { Some(Box::leak(String::from(s).into_boxed_str())) }
+    if s.is_empty() { None } else { drivers::blkdev::intern_name(s) }
 }
 
 fn err(r: i32) -> Result<(), BlkErr> {
@@ -74,6 +76,8 @@ impl BlockDevice for ModDisk {
         }
     }
     fn flush(&self) -> Result<(), BlkErr> { err(self.up(|| (self.ops.flush)(self.ctx))) }
+    fn sys_parent(&self) -> &str { &self.place.0 }
+    fn product(&self) -> (&str, &str) { (&self.place.1, &self.place.2) }
     fn removable(&self) -> bool { self.removable }
     fn name_class(&self) -> &'static str { self.class }
     fn read_only(&self) -> bool { self.read_only }
@@ -84,8 +88,14 @@ impl BlockDevice for ModDisk {
 #[no_mangle]
 pub extern "C" fn kapi_blk_register(owner: KmodId, desc: *const KBlkDesc, ops: *const KBlkOps, ctx: usize) -> i64 {
     if desc.is_null() || ops.is_null() { return -22; }
-    let d = unsafe { *desc };
-    if (d.size as usize) < core::mem::size_of::<KBlkDesc>() || unsafe { (*ops).size as usize } < kmod_abi::KBLK_OPS_V0_SIZE { return -22; }
+    let dsize = unsafe { (*desc).size as usize };
+    if dsize < kmod_abi::KBLK_DESC_V0_SIZE || unsafe { (*ops).size as usize } < kmod_abi::KBLK_OPS_V0_SIZE { return -22; }
+    // A descriptor from before `usb_handle` is shorter: copy what the module has, the rest is 0.
+    let d = {
+        let mut d = KBlkDesc::zeroed();
+        unsafe { core::ptr::copy_nonoverlapping(desc as *const u8, &mut d as *mut KBlkDesc as *mut u8, dsize.min(core::mem::size_of::<KBlkDesc>())); }
+        d
+    };
     // A table from before `rw_pages` is shorter: read the rest of it only when `size` says it is there.
     // Copy only the `size` bytes the module's (older, shorter) table has; the fields it lacks are None.
     let o = {
@@ -96,18 +106,19 @@ pub extern "C" fn kapi_blk_register(owner: KmodId, desc: *const KBlkDesc, ops: *
         // the V0 prefix checked above.
         unsafe { m.assume_init() }
     };
-    let Some(class) = leak_str(&d.class) else { return -22 };
+    let Some(class) = keep_str(&d.class) else { return -22 };
     let owner = crate::kmod::gate::owner(owner);
     let Some(gate) = crate::kmod::gate::get(owner) else {
         crate::kmod::log(&alloc::format!("[kmod] blk register refused: owner {} has no gate (-19)\n", owner.0));
         return -19;
     };
     let gate = Some(gate);
-    let md: &'static ModDisk = Box::leak(Box::new(ModDisk {
+    let md = alloc::sync::Arc::new(ModDisk {
         ops: o, ctx, ss: d.sector_size, nsectors: d.nsectors, removable: d.removable != 0,
-        read_only: d.read_only != 0, class, name: leak_str(&d.name), gate,
-    }));
-    match drivers::blkdev::register(md) {
+        read_only: d.read_only != 0, class, name: keep_str(&d.name), gate,
+        place: if d.usb_handle == 0 { Default::default() } else { super::usbfn::disk_place(d.usb_handle).unwrap_or_default() },
+    });
+    match drivers::blkdev::register_plugged(md) {
         Ok(idx) => {
             crate::kmod::registry::note_registration(owner, RegKind::BLK, idx as u64);
             crate::kmod::log(&alloc::format!("[kmod] blk registered idx {} owner {}\n", idx, owner.0));
@@ -121,12 +132,15 @@ pub extern "C" fn kapi_blk_register(owner: KmodId, desc: *const KBlkDesc, ops: *
     }
 }
 
-/// Unplug a disk registered through `kapi_blk_register` (its index stays taken, I/O fails).
+/// How long `kapi_blk_remove` waits for the requests inside the module.
+const REMOVE_WAIT_MS: u64 = 5000;
+
+/// Unplug a disk registered through `kapi_blk_register` (its index names no other disk, I/O fails). 0: no request is
+/// inside the module's functions for it any more and none will come, `ctx` may be freed. 1: one is still there.
 #[no_mangle]
 pub extern "C" fn kapi_blk_remove(idx: i64) -> i32 {
     if idx < 0 { return -22; }
-    drivers::blkdev::remove_disk(idx as usize);
-    0
+    !drivers::blkdev::remove_disk_sync(idx as usize, REMOVE_WAIT_MS).1 as i32
 }
 
 #[no_mangle]

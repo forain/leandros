@@ -197,7 +197,7 @@ uses `READ/WRITE(10)` or `(16)` past 2^32 sectors in chunks of at most 120 KiB, 
 three more; `ILLEGAL REQUEST`, `DATA PROTECT` and `Disconnected` are not retried.
 
 [usb_storage.rs](../../drivers/src/usb_storage.rs) wraps each LUN as a `BlockDevice` named `sdX`,
-flagged removable, and registers it with `blkdev`, which scans its partitions (`sda1`, `sda2`, …).
+flagged removable when the device says so (INQUIRY RMB: sticks and card readers, not USB hard disks), and registers it with `blkdev`, which scans its partitions (`sda1`, `sda2`, …).
 It runs in the kernel init task after `usb_hcd::init()`, so the stick is registered before init's
 first `/dev/root` attempt.
 
