@@ -39,7 +39,7 @@ use nr::*;
 
 const AT_FDCWD: usize = -100isize as usize;
 const O_RDONLY: usize = 0; const O_RDWR: usize = 2; const O_CREAT: usize = 0o100; const O_EXCL: usize = 0o200;
-const O_NONBLOCK: usize = 0o4000;
+const O_NONBLOCK: usize = 0o4000; const O_APPEND: usize = 0o2000; const EFAULT: isize = -14;
 const ENOSPC: isize = -28; const EEXIST: isize = -17; const ENAMETOOLONG: isize = -36; const EINVAL: isize = -22;
 
 fn say(s: &[u8]) { unsafe { write(1, s.as_ptr(), s.len()); } }
@@ -607,6 +607,96 @@ unsafe fn truncate_race() {
     umnt(M2);
 }
 
+/// The source of a write is not all there: what can be read is written, the size follows, and a page that only has to be
+/// brought in (injected with `mm.failinj=1`: every copy under the inode's lock meets an absent page) costs nothing but time.
+unsafe fn write_absent_source() {
+    if !fresh(b"\0") { verdict(b"absent_src_mount", false); return; }
+    let p = syscall6(MMAP, 0, 4 * 4096, 3, 0x22, usize::MAX, 0);
+    if p <= 0 { verdict(b"absent_src_mmap", false); return; }
+    let src = p as *mut u8;
+    for i in 0..4 * 4096usize { *src.add(i) = (i as u8) ^ (i >> 8) as u8; }
+    let pat = |i: usize| (i as u8) ^ (i >> 8) as u8;
+    syscall3(nr::MUNMAP, p as usize + 2 * 4096, 4096, 0);
+    let size = || stat(b"/tmp/memfsmnt2/a\0").map_or(u64::MAX, |s| s.1);
+    let fd = openp(b"/tmp/memfsmnt2/a\0", O_CREAT | O_RDWR | O_APPEND, 0o644);
+    let wr = |off: usize, len: usize| syscall3(WRITE, fd as usize, p as usize + off, len);
+    verdict(b"absent_src_append_short", wr(0, 3 * 4096) == 8192 && size() == 8192);
+    verdict(b"absent_src_append_again", wr(4096, 2 * 4096) == 4096 && size() == 12288);
+    verdict(b"absent_src_mid_page", wr(8192 - 100, 200) == 100 && size() == 12388);
+    verdict(b"absent_src_efault", wr(8192, 10) == EFAULT && size() == 12388);
+    let mut b = [0u8; 4096];
+    let ok = |fd: isize, at: u64, from: usize, len: usize, b: &mut [u8; 4096]| {
+        let mut d = 0usize;
+        while d < len {
+            let n = prd(fd, &mut b[..(len - d).min(4096)], at + d as u64);
+            if n <= 0 { return false; }
+            for k in 0..n as usize { if b[k] != pat(from + d + k) { return false; } }
+            d += n as usize;
+        }
+        true
+    };
+    verdict(b"absent_src_data", ok(fd, 0, 0, 8192, &mut b) && ok(fd, 8192, 4096, 4096, &mut b) && ok(fd, 12288, 8192 - 100, 100, &mut b));
+    closef(fd);
+    let inj = openp(b"/proc/sys/vm/failnth\0", 1, 0);
+    if inj >= 0 {
+        let fd = openp(b"/tmp/memfsmnt2/i\0", O_CREAT | O_RDWR, 0o644);
+        let ap = openp(b"/tmp/memfsmnt2/i\0", O_RDWR | O_APPEND, 0);
+        syscall3(WRITE, inj as usize, b"1+ uaccess".as_ptr() as usize, 10);
+        let w1 = syscall4(PWRITE, fd as usize, p as usize, 8000, 1000);
+        let w2 = syscall3(WRITE, ap as usize, p as usize + 77, 8000);
+        let w3 = syscall4(PWRITE, fd as usize, p as usize + 3, 5000, 3000);
+        syscall3(WRITE, inj as usize, b"0".as_ptr() as usize, 1);
+        verdict(b"absent_src_injected_counts", w1 == 8000 && w2 == 8000 && w3 == 5000);
+        verdict(b"absent_src_injected_data", ok(fd, 1000, 0, 2000, &mut b) && ok(fd, 3000, 3, 5000, &mut b)
+            && ok(fd, 8000, 7000, 1000, &mut b) && ok(fd, 9000, 77, 8000, &mut b));
+        closef(fd); closef(ap); closef(inj);
+    }
+    syscall3(nr::MUNMAP, p as usize, 4 * 4096, 0);
+    umnt(M2);
+}
+
+/// A write that waits for a page someone else fills holds no lock and dies when it is killed (`mm.failinj=1`: every page
+/// the child wants is busy, for as long as it lives). It used to sleep under the inode's spin lock, then fail with EIO.
+unsafe fn write_busy_page() {
+    let inj = openp(b"/proc/sys/vm/failnth\0", 1, 0);
+    if inj < 0 { skip(b"busy_page"); return; }
+    if !fresh(b"\0") { closef(inj); verdict(b"busy_page_mount", false); return; }
+    let fd = openp(b"/tmp/memfsmnt2/b\0", O_CREAT | O_RDWR, 0o644);
+    let f2 = openp(b"/tmp/memfsmnt2/p\0", O_CREAT | O_RDWR, 0o644);
+    // Two whole pages allocated and not cached: the edges of a punch have to be written.
+    let child = |punch: bool| -> i32 {
+        let pid = fork();
+        if pid == 0 {
+            if syscall3(WRITE, inj as usize, b"1+ pgbusy".as_ptr() as usize, 9) != 9 { exit(3); }
+            let r = if punch { syscall4(FALLOCATE, f2 as usize, 3, 100, 200) } else { pwr(fd, b"child", 0) };
+            exit(if r < 0 { 4 } else { 0 });
+        }
+        pid
+    };
+    let nap = || { let ts = [0i64, 200_000_000]; syscall3(leandros_libc::syscall::nr::NANOSLEEP, ts.as_ptr() as usize, 0, 0); };
+    let end = |pid: i32| -> bool {
+        let mut st = 0i32;
+        let still = wait4(pid, &mut st, 1, core::ptr::null_mut()) == 0;
+        syscall3(leandros_libc::syscall::nr::KILL, pid as usize, 9, 0);
+        if still { sig_of(waitst(pid)) == 9 } else { note(b"child ended", st as i64); false }
+    };
+    let pid = child(false);
+    nap();
+    let mut b = [0u8; 6];
+    let w = pwr(fd, b"parent", 0);
+    let r = prd(fd, &mut b, 0);
+    verdict(b"busy_page_lock_free", w == 6 && r == 6 && &b == b"parent");
+    verdict(b"busy_page_killed", end(pid));
+    verdict(b"busy_page_alloc", syscall4(FALLOCATE, f2 as usize, 0, 0, 8192) == 0);
+    let pid = child(true);
+    nap();
+    verdict(b"busy_punch_lock_free", pwr(f2, b"x", 5000) == 1);
+    verdict(b"busy_punch_killed", end(pid));
+    syscall3(WRITE, inj as usize, b"0".as_ptr() as usize, 1);
+    closef(inj); closef(fd); closef(f2);
+    verdict(b"busy_page_umount", umnt(M2) == 0);
+}
+
 unsafe fn setgid_strip() {
     if !fresh(b"\0") { verdict(b"setgid_mount", false); return; }
     mkdir(b"/tmp/memfsmnt2/sg\0", 0o777);
@@ -798,7 +888,7 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const 
         many_files(); rename_special();
         big_file(); xattrs(); acl_inherit();
         size_enospc(); nr_inodes(); options(); punch_frees();
-        symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); setgid_strip(); xattr_budget();
+        symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); write_absent_source(); write_busy_page(); setgid_strip(); xattr_budget();
         umount_pins(); umount_lazy(); remount_ro(); remount_size(); nodev_open(); punch_mapped();
     } else {
         for n in [&b"many_files"[..], b"rename_exchange_whiteout", b"big_file", b"xattrs", b"acl_inherit", b"size_enospc", b"nr_inodes", b"options", b"punch_frees"] { skip(n); }

@@ -34,6 +34,7 @@ pub mod pagecache {
 pub mod kva { pub fn drain(_wait: bool) {} }
 pub mod kstack { pub fn drain(_wait: bool) {} }
 pub mod kmodwin { pub fn try_drain() {} }
+pub mod vmm { pub fn drain_deferred_pages(_wait: bool) {} }
 pub mod slab { pub fn mag_drain_all() {} }
 pub mod kfail { pub fn fail_order(_order: usize) -> bool { false } }
 pub mod pageref {

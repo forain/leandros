@@ -57,7 +57,7 @@ pub fn account(acquired: bool) {
 
 /// `HELD` packs two counts so that `yield_now` carries both with one load: held `spin::Mutex`es in the low
 /// half, `spin::RwLock` guards and running `spin::Once` initialisers in the high half. The second one only
-/// answers the allocator slow path ([`rw_held`]): some holders legitimately sleep (memfs `io`, a served
+/// answers the allocator slow path ([`rw_held`]): some holders legitimately sleep (a served
 /// mount's direct calls), so it must not make `might_sleep` complain.
 const MUTEX: u32 = 0xffff;
 const RW_ONE: u32 = 0x1_0000;

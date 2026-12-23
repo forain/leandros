@@ -561,6 +561,8 @@ impl FuseFs {
     fn do_open(&self, ino: Ino, flags: u32, cx: &Cx, dir: bool) -> R<(Fh, OpenFlags)> {
         self.known(ino)?;
         let isdir = dir || self.is_dir(ino);
+        // The open truncates: a writer that extends the file waits, as for a truncate (see `setattr_x`).
+        let _g = if !isdir && flags & O_TRUNC != 0 { Some(self.gate(ino)?) } else { None };
         // Dirty pages reach the daemon before an O_TRUNC open empties the file under them.
         if !isdir && flags & O_TRUNC != 0 { let _ = self.flush_inode(ino, None); }
         let noop = { let s = self.st.lock(); if isdir { s.no_opendir } else { s.no_open } };
@@ -790,9 +792,14 @@ impl FileOps for FuseFs {
     fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
         self.known(ino)?;
         if self.cfg.rdonly { return Err(EROFS); }
-        // Extending writers of a writeback-cache file serialise like i_rwsem (size read + write are one step).
-        let _g = if self.wb_on() { Some(self.gate(ino)?) } else { None };
-        let size = self.cur_size(ino)?;
+        // Extending writers serialise like i_rwsem (size read + write are one step), with each other and with a truncate;
+        // so does every writer of a writeback-cache file, whose size the kernel keeps.
+        let mut size = self.cur_size(ino)?;
+        let _g = if self.wb_on() || off.saturating_add(len as u64) > size {
+            let g = self.gate(ino)?;
+            size = self.cur_size(ino)?;
+            Some(g)
+        } else { None };
         self.write_at(ino, fh, off, src, len, cx, size)
     }
 }
@@ -800,6 +807,10 @@ impl FileOps for FuseFs {
 impl FuseFs {
     fn setattr_x(&self, ino: Ino, fh: Option<Fh>, sa: &SetAttr, cx: &Cx) -> R<Attr> {
         self.known(ino)?;
+        // A size change and the cache's truncate are one step for every writer that can extend the file (Linux: i_rwsem).
+        // Without that a write that began before the truncate gave the file its old size back, and the truncate's walk
+        // could drop a page that a mapping had dirtied after the file grew again.
+        let _g = if sa.mask & sa::SIZE != 0 { Some(self.gate(ino)?) } else { None };
         let _ = self.flush_inode(ino, None);
         let mut b = [0u8; 88];
         let mut v = 0u32;
