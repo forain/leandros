@@ -3032,7 +3032,7 @@ fn fb_detach_scanout(device: &mut DrmDevice, fb: &DrmFramebuffer, why: &str) {
     }
     let _ = LAST_PRIMARY_FB.compare_exchange(id.0, 0, Ordering::Relaxed, Ordering::Relaxed);
     for f in SHOWN_FB.lock().iter_mut() { if f.0 == id.0 { f.0 = 0; } }
-    let _ = LAST_CURSOR_FB.compare_exchange(id.0, 0, Ordering::Relaxed, Ordering::Relaxed);
+    for c in LAST_CURSOR_FB.iter() { let _ = c.compare_exchange(id.0, 0, Ordering::Relaxed, Ordering::Relaxed); }
     let res = if fb.blob_res != 0 { fb.blob_res } else { fb.handles[0] };
     // Resource 1 is the console's own surface, never a client framebuffer's.
     if res == 0 || res == 1 { return; }
@@ -4358,7 +4358,7 @@ pub fn atomic_client() -> bool {
 
 /// Framebuffer id whose pixels are currently loaded into the host cursor
 /// resource. A commit naming this same id needs no upload.
-static LAST_CURSOR_FB: AtomicU32 = AtomicU32::new(0);
+static LAST_CURSOR_FB: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 static CURSOR_UPDATES: AtomicU64 = AtomicU64::new(0);
 static CURSOR_MOVES: AtomicU64 = AtomicU64::new(0);
 /// Atomic commits actually applied (TEST_ONLY validations are not counted).
@@ -4443,6 +4443,7 @@ fn ext_extras_off() {
     *OV_STATE.lock() = [crate::gpu_kms::KmsOverlayReq { token: 0, src: [Fx16::ZERO; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0 }; OV_TOTAL];
     EXT_OWNER.store(0, Ordering::Relaxed);
     for f in SHOWN_FB.lock().iter_mut().skip(1) { f.0 = 0; }
+    for c in LAST_CURSOR_FB.iter().skip(1) { c.store(0, Ordering::Relaxed); }
     for c in CRTC_ACTIVE.iter().skip(1) { c.store(0, Ordering::Relaxed); }
     for c in CRTC_MODE_BLOB.iter().skip(1) { c.store(0, Ordering::Relaxed); }
     for c in EXT_CONN_CRTC.iter() { c.store(0, Ordering::Relaxed); }
@@ -6406,8 +6407,8 @@ static EXT_EBUSY: AtomicU64 = AtomicU64::new(0);
 /// How long a blocking commit / SETCRTC waits for the flip in flight.
 const EXT_BLOCKING_WAIT_NS: u64 = 250_000_000;
 /// Last hardware-cursor position (x << 32 | y, both as u32): a commit that
-/// names only one coordinate keeps the other.
-static EXT_CURSOR_POS: AtomicU64 = AtomicU64::new(0);
+/// names only one coordinate keeps the other. Per CRTC, as `LAST_CURSOR_FB`.
+static EXT_CURSOR_POS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Test fault knob (lane kmsprecheck): a commit whose user_data is `KMS_KNOB_C_QUEUE` / `KMS_KNOB_C_EVENT`
 /// makes the stub backend's pipe C (xi 2) fail its flip queue / event allocation. Stub backend only.
@@ -9837,6 +9838,15 @@ impl DrmDeviceInterface {
             OV_STATE.lock()[oi] = q;
             OV_CRTC[oi].store(crtc_id, Ordering::Relaxed);
         }
+        // The extra pipes' cursors, after the picture they lie on.
+        for xi in 1..=nx {
+            if !touch_x[xi] { continue; }
+            let (Some(c), q) = (crate::gpu_kms::pipe_x(xi).and_then(|p| p.cursor), &cursor_x[xi]) else { continue };
+            if xs[xi].act != 0 { Self::commit_cursor_plane_ext(c, q, xi, xs[xi].changes); }
+            // Dark: remembered for the modeset that lights the pipe again.
+            else if q.crtc_id == Some(0) || q.fb_id == Some(0) { LAST_CURSOR_FB[xi].store(0, Ordering::Relaxed); }
+            else if let Some(fb) = q.fb_id { LAST_CURSOR_FB[xi].store(fb, Ordering::Relaxed); }
+        }
         for xi in 1..=nx {
             let ev_x = ev_pre[xi].replace(0);
             if ev_x != 0 { if let Some(px) = crate::gpu_kms::pipe_x(xi) { (px.event)(ev_x); } }
@@ -9958,7 +9968,7 @@ impl DrmDeviceInterface {
         }
 
         match crate::gpu_kms::cursor() {
-            Some(c) => Self::commit_cursor_plane_ext(c, &cursor),
+            Some(c) => Self::commit_cursor_plane_ext(c, &cursor, 0, a_timing.is_some()),
             None => Self::commit_cursor_plane(&cursor),
         }
         if DRM_STATS { ATOMIC_COMMITS.fetch_add(1, Ordering::Relaxed); }
@@ -9995,7 +10005,7 @@ impl DrmDeviceInterface {
     }
 
     /// The old configuration was brought back after a modeset that failed: a pipe that was lit again scans out
-    /// its driver's black buffer, so the picture each pipe had (primary and overlays) is flipped back. The
+    /// its driver's black buffer, so the picture each pipe had (primary, overlays, cursor) is put back. The
     /// client learns from the error that its commit was not applied and draws nothing by itself.
     fn reshow(old_cfg: &crate::gpu_kms::KmsPipeCfg, pipe_a: bool, open_id: u32) {
         let shown = *SHOWN_FB.lock();
@@ -10012,6 +10022,8 @@ impl DrmDeviceInterface {
                 (px.queue)(ext_fb_token(fb), x, y, 0)
             } else { Ok(()) };
             if let Err(e) = r { commit_late_fail("picture after a failed modeset", ci, &e); }
+            let cur = if ci == 0 { crate::gpu_kms::cursor() } else { crate::gpu_kms::pipe_x(ci).and_then(|p| p.cursor) };
+            if let Some(c) = cur { Self::commit_cursor_plane_ext(c, &AtomicPlaneReq::default(), ci, true); }
             let Some(o) = crate::gpu_kms::overlay() else { continue };
             let ovs = *OV_STATE.lock();
             for (oi, q) in ovs.iter().enumerate().filter(|(oi, q)| ov_crtc_index(*oi) == ci && q.token != 0) {
@@ -10032,7 +10044,7 @@ impl DrmDeviceInterface {
         // Unbinding the plane (either the crtc or the fb going to 0) hides it.
         let unbound = req.crtc_id == Some(0) || req.fb_id == Some(0);
         if unbound {
-            LAST_CURSOR_FB.store(0, Ordering::Relaxed);
+            LAST_CURSOR_FB[0].store(0, Ordering::Relaxed);
             crate::vgpu::cursor_hide();
             return;
         }
@@ -10046,7 +10058,7 @@ impl DrmDeviceInterface {
         match req.fb_id {
             // A framebuffer we have not uploaded yet: copy its pixels into the
             // cursor resource and publish it.
-            Some(fb_id) if fb_id != LAST_CURSOR_FB.load(Ordering::Relaxed) => {
+            Some(fb_id) if fb_id != LAST_CURSOR_FB[0].load(Ordering::Relaxed) => {
                 let (px, w, h, _hold) = {
                     let dev = get_drm_device();
                     let g = dev.lock();
@@ -10074,7 +10086,7 @@ impl DrmDeviceInterface {
                 }
                 let src = unsafe { slice::from_raw_parts(img.as_ptr() as *const u8, img.len() * 4) };
                 if crate::vgpu::cursor_update(src, 0, 0, x, y) {
-                    LAST_CURSOR_FB.store(fb_id, Ordering::Relaxed);
+                    LAST_CURSOR_FB[0].store(fb_id, Ordering::Relaxed);
                     if DRM_STATS { CURSOR_UPDATES.fetch_add(1, Ordering::Relaxed); }
                 }
             }
@@ -10094,18 +10106,22 @@ impl DrmDeviceInterface {
     /// pixels move only when a different framebuffer is named; a position
     /// change is a register write. Coordinates keep their sign (the hardware
     /// clips a cursor hanging off the top/left edge).
-    fn commit_cursor_plane_ext(c: &crate::gpu_kms::KmsCursor, req: &AtomicPlaneReq) {
+    fn commit_cursor_plane_ext(c: &crate::gpu_kms::KmsCursor, req: &AtomicPlaneReq, ci: usize, relit: bool) {
+        let (shown, pos) = (&LAST_CURSOR_FB[ci], &EXT_CURSOR_POS[ci]);
+        // A modeset leaves the pipe without its cursor: load the image again, the old one if none is named.
+        let again = if relit { shown.swap(0, Ordering::Relaxed) } else { 0 };
+        let req = &AtomicPlaneReq { fb_id: req.fb_id.or((again != 0).then_some(again)), ..*req };
         if req.crtc_id == Some(0) || req.fb_id == Some(0) {
-            LAST_CURSOR_FB.store(0, Ordering::Relaxed);
+            shown.store(0, Ordering::Relaxed);
             (c.hide)();
             return;
         }
-        let last = EXT_CURSOR_POS.load(Ordering::Relaxed);
+        let last = pos.load(Ordering::Relaxed);
         let x = req.crtc_x.unwrap_or((last >> 32) as i32);
         let y = req.crtc_y.unwrap_or(last as u32 as i32);
-        EXT_CURSOR_POS.store((x as u32 as u64) << 32 | y as u32 as u64, Ordering::Relaxed);
+        pos.store((x as u32 as u64) << 32 | y as u32 as u64, Ordering::Relaxed);
         match req.fb_id {
-            Some(fb_id) if fb_id != LAST_CURSOR_FB.load(Ordering::Relaxed) => {
+            Some(fb_id) if fb_id != shown.load(Ordering::Relaxed) => {
                 let (src, _hold) = {
                     let dev = get_drm_device();
                     let g = dev.lock();
@@ -10125,7 +10141,7 @@ impl DrmDeviceInterface {
                     return;
                 }
                 if (c.set)(&src, x, y) {
-                    LAST_CURSOR_FB.store(fb_id, Ordering::Relaxed);
+                    shown.store(fb_id, Ordering::Relaxed);
                     if DRM_STATS { CURSOR_UPDATES.fetch_add(1, Ordering::Relaxed); }
                 }
             }
