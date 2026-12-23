@@ -256,8 +256,8 @@ fn serve_dispatch(msg: &ipc::Message, caller: u32, port: u32) -> ipc::Message {
 /// Fast path of every Serve mount: reads go to the file system's `read_user` (page cache in the
 /// kernel; a hit never reaches the type's code). Read-only types keep the default EBADF pwrite.
 /// `map`: demand-paged mmap allowed. `remote`: a REMOTE file system (FUSE) answers from a daemon: reads/writes go through
-/// its own `read_file`/`write_file` with the caller's credentials, a mapping keeps an open handle of its own (a page fault
-/// sleeps for the daemon) and an executable image is not demand-paged.
+/// its own `read_file`/`write_file` with the caller's credentials, and a mapping or a running image keeps an open handle of its
+/// own (a page fault sleeps for the daemon).
 struct ServeFast { map: bool, remote: bool }
 static SERVE_FAST: ServeFast = ServeFast { map: true, remote: false };
 static SERVE_FAST_REMOTE: ServeFast = ServeFast { map: true, remote: true };
@@ -293,7 +293,7 @@ impl fscore::fast::FastFs for ServeFast {
         Self::read_fid(port, file_id, dst, len, pos, sched::current_pid() as u32)
     }
     fn can_map(&self) -> bool { self.map }
-    fn can_exec(&self) -> bool { self.map && !self.remote }
+    fn can_exec(&self) -> bool { self.map }
     fn remote(&self) -> bool { self.remote }
     fn hold_open(&self, port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> {
         if !self.remote { return None; }

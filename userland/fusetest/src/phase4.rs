@@ -13,7 +13,7 @@ const MB: &[u8] = b"/tmp/fusemnt4b";
 const SZ: u64 = 65536;
 // Node ids.
 const NOKEEP: u64 = 2; const KEEP: u64 = 3; const DIO: u64 = 4; const WB: u64 = 5; const APP: u64 = 6; const SPARSE: u64 = 7;
-const HUGE: u64 = 16; const PERF: u64 = 15; const T0: u64 = 13; const BIG: u64 = 14; const NOLSEEK: u64 = 8; const FA: u64 = 9; const STATS: u64 = 10; const CTL: u64 = 11; const BIN: u64 = 12;
+const HUGE: u64 = 16; const HUGEDIO: u64 = 17; const PERF: u64 = 15; const T0: u64 = 13; const BIG: u64 = 14; const NOLSEEK: u64 = 8; const FA: u64 = 9; const STATS: u64 = 10; const CTL: u64 = 11; const BIN: u64 = 12;
 
 static mut GEN: u8 = 0;
 static mut BINBUF: [u8; 1 << 20] = [0; 1 << 20];
@@ -35,12 +35,12 @@ const SETM: usize = 12; const FSYNCS: usize = 13; const APPOVL: usize = 14; cons
 fn pat(i: u64) -> u8 { (((i * 7 + 13) & 0xff) as u8) ^ unsafe { GEN } }
 fn node_of(name: &[u8]) -> u64 {
     match name { b"nokeep" => NOKEEP, b"keep" => KEEP, b"dio" => DIO, b"wb" => WB, b"app" => APP, b"sparse" => SPARSE,
-                 b"nolseek" => NOLSEEK, b"fa" => FA, b"stats" => STATS, b"ctl" => CTL, b"bin" => BIN, b"t0" => T0, b"perf" => PERF, b"huge" => HUGE, b"big" => BIG, _ => 0 }
+                 b"nolseek" => NOLSEEK, b"fa" => FA, b"stats" => STATS, b"ctl" => CTL, b"bin" => BIN, b"t0" => T0, b"perf" => PERF, b"huge" => HUGE, b"hugedio" => HUGEDIO, b"big" => BIG, _ => 0 }
 }
 unsafe fn size_of(n: u64) -> u64 {
-    match n { 1 => 4096, NOKEEP | KEEP | DIO | FA => SZ, WB => WBSZ, APP => APPSZ, SPARSE | NOLSEEK => 16384, STATS => 512, CTL => 0, BIN => BINLEN as u64, HUGE => 1u64 << 41, T0 => 65536, PERF => 1 << 20, BIG => BIGSZ, _ => 0 }
+    match n { 1 => 4096, NOKEEP | KEEP | DIO | FA => SZ, WB => WBSZ, APP => APPSZ, SPARSE | NOLSEEK => 16384, STATS => 512, CTL => 0, BIN => BINLEN as u64, HUGE | HUGEDIO => 1u64 << 41, T0 => 65536, PERF => 1 << 20, BIG => BIGSZ, _ => 0 }
 }
-fn mode_of(n: u64) -> u32 { match n { 1 => 0o040755, BIN | HUGE => 0o100755, WB | APP | CTL | BIG => 0o100666, _ => 0o100644 } }
+fn mode_of(n: u64) -> u32 { match n { 1 => 0o040755, BIN | HUGE | HUGEDIO => 0o100755, WB | APP | CTL | BIG => 0o100666, _ => 0o100644 } }
 unsafe fn attr4(b: &mut [u8], n: u64) {
     p64(b, 0, n); p64(b, 8, size_of(n)); p64(b, 16, (size_of(n) + 511) / 512);
     p32(b, 60, mode_of(n)); p32(b, 64, if n == 1 { 2 } else { 1 }); p32(b, 80, 4096);
@@ -50,13 +50,13 @@ unsafe fn ent4(b: &mut [u8], n: u64) {
     p64(b, 0, n); p64(b, 16, 1000); p64(b, 24, if n == STATS || n == CTL || n == T0 { 0 } else { 1000 });
     attr4(&mut b[40..], n);
 }
-unsafe fn open_flags4(n: u64) -> u32 { match n { KEEP | FA => 2, DIO | STATS | CTL => 1, _ => 0 } }
+unsafe fn open_flags4(n: u64) -> u32 { match n { KEEP | FA => 2, DIO | STATS | CTL | HUGEDIO => 1, _ => 0 } }
 unsafe fn content(n: u64, off: u64, dst: &mut [u8]) {
     for (k, d) in dst.iter_mut().enumerate() {
         let i = off + k as u64;
         *d = match n {
             BIN => BINBUF[i as usize],
-            HUGE => if (i as usize) < BINLEN { BINBUF[i as usize] } else { 0 },
+            HUGE | HUGEDIO => if (i as usize) < BINLEN { BINBUF[i as usize] } else { 0 },
             FA => if i >= PUNCH.0 && i < PUNCH.1 { 0 } else { pat(i) },
             WB => WBBUF[i as usize],
             APP => APPBUF[i as usize],
@@ -633,13 +633,16 @@ pub unsafe fn phase4() {
     punch_and_mapped_store();
     kill_child(pb);
     umount2(b"/tmp/fusemnt4b\0".as_ptr(), 0);
-    // A daemon claiming a 2 TiB executable must not take the exec down with an allocation abort.
+    // A 2 TiB executable runs: its pages come on demand. Opened with DIRECT_IO it cannot be mapped and is read whole: the
+    // exec is refused, not taken down by the allocation.
     if BINLEN > 0 { if let Some(pc) = mount4(MA, false, 2) {
-        let mut bp = [0u8; 80]; pth(&mut bp, MA, b"huge");
-        let pid = fork();
-        if pid == 0 { let a: [*const u8; 2] = [bp.as_ptr(), core::ptr::null()]; let e: [*const u8; 1] = [core::ptr::null()]; let r = execve(bp.as_ptr(), a.as_ptr(), e.as_ptr()); exit(if r < 0 { 55 } else { 56 }); }
-        let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut());
-        verdict(b"fuse4_huge_size_exec_capped", (st >> 8) & 0xff == 55);
+        for (name, want, what) in [(&b"huge"[..], 77, &b"fuse4_exec_demand_paged"[..]), (b"hugedio", 55, b"fuse4_huge_size_exec_capped")] {
+            let mut bp = [0u8; 80]; pth(&mut bp, MA, name);
+            let pid = fork();
+            if pid == 0 { let a: [*const u8; 3] = [bp.as_ptr(), b"f4x\0".as_ptr(), core::ptr::null()]; let e: [*const u8; 1] = [core::ptr::null()]; let r = execve(bp.as_ptr(), a.as_ptr(), e.as_ptr()); exit(if r < 0 { 55 } else { 56 }); }
+            let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut());
+            verdict(what, (st >> 8) & 0xff == want);
+        }
         kill_child(pc);
         umount2(b"/tmp/fusemnt4a\0".as_ptr(), 0);
     } }
