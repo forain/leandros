@@ -156,6 +156,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_stack_demand_paged() { failures += 1; }
     if !test_mincore_hole_huge_munmap() { failures += 1; }
     if !test_range_calls() { failures += 1; }
+    if !test_range_moves() { failures += 1; }
     if !test_big_private_file_map() { failures += 1; }
     if !test_private_tmpfs_fragmented() { failures += 1; }
     if !test_private_tmpfs_ops() { failures += 1; }
@@ -4464,6 +4465,121 @@ unsafe fn range_calls() -> bool {
     for (l, &ns) in labels.iter().zip(best.iter()) { say_kb(l, (ns / 1000) as usize); }
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     check(best.iter().all(|&ns| ns < LIMIT_NS), b"  large: too slow\0");
+    report(name, ok)
+}
+
+/// The same for what takes page-table entries or VMAs along: munmap of a shared mapping, a shrinking break, mremap, and a fork while
+/// somebody else looks at this address space all the time.
+unsafe fn test_range_moves() -> bool { bounded_isolated(b"range_moves\0", range_moves, 60) }
+
+unsafe fn range_moves() -> bool {
+    let name = b"range_moves\0";
+    let mut ok = true;
+    let mut check = |c: bool, m: &[u8]| { if !c { ok = false; puts(m.as_ptr()); } };
+    const RW: i32 = PROT_READ | PROT_WRITE;
+    const N: usize = 9000;
+    let val = |i: usize| (i % 251) as u8 + 1;
+    let same = |p: *mut u8, lo: usize, hi: usize| (lo..hi).all(|i| core::ptr::read_volatile(p.add(i * PAGE)) == val(i));
+    // mprotect of a page that isn't mapped is ENOMEM.
+    let gone = |p: *mut u8, n: usize| (0..n).step_by(511).chain([n - 1]).all(|i| mprotect_raw(p.add(i * PAGE), PAGE, PROT_READ) == -12);
+
+    // 1. munmap in the middle of a mapping of a memfd: the ends stay, and so does the object.
+    let mfd = syscall2(SYS_MEMFD_CREATE_NR, b"memtest-range\0".as_ptr() as usize, 0) as i32;
+    if mfd < 0 { return report(name, false); }
+    syscall2(SYS_FTRUNCATE_NR, mfd as usize, N * PAGE);
+    let s = mmap(core::ptr::null_mut(), N * PAGE, RW, MAP_SHARED, mfd, 0) as *mut u8;
+    if s as isize == -1 { return report(name, false); }
+    for i in 0..N { *s.add(i * PAGE) = val(i); }
+    check(munmap(s.add(3 * PAGE) as _, (N - 6) * PAGE) == 0, b"  shared: munmap failed\0");
+    check(same(s, 0, 3) && same(s, N - 3, N), b"  shared: a page outside the range changed\0");
+    check(gone(s.add(3 * PAGE), N - 6), b"  shared: a part of the range is still mapped\0");
+    munmap(s as _, N * PAGE);
+
+    // 2. The same object moved whole, then grown by many pages; still the same object.
+    let s = mmap(core::ptr::null_mut(), N * PAGE, RW, MAP_SHARED, mfd, 0) as *mut u8;
+    let room = mmap(core::ptr::null_mut(), 2 * N * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if s as isize == -1 || room as isize == -1 { return report(name, false); }
+    check(same(s, 0, N), b"  shared: contents lost\0");
+    for i in 0..2 * N { *room.add(i * PAGE) = 0xEE; }
+    syscall2(SYS_FTRUNCATE_NR, mfd as usize, 2 * N * PAGE);
+    let q = syscall5(nr::MREMAP, s as usize, N * PAGE, 2 * N * PAGE, MREMAP_MAYMOVE | MREMAP_FIXED, room as usize) as *mut u8;
+    check(q == room, b"  shared: mremap failed\0");
+    if q == room {
+        check(same(q, 0, N), b"  shared: wrong after the move\0");
+        check((N..2 * N).all(|i| *q.add(i * PAGE) == 0), b"  shared: the new pages are not empty\0");
+        check(gone(s, N), b"  shared: the old range is still mapped\0");
+        *q.add((2 * N - 1) * PAGE) = 0x5A;
+        let mut b = 0u8;
+        check(pread_all(mfd, (2 * N - 1) * PAGE, &mut b, 1) && b == 0x5A, b"  shared: a new page is not the object's\0");
+    }
+    munmap(room as _, 2 * N * PAGE);
+    close(mfd);
+
+    // 3. Private pages shared copy-on-write with a child move; each side keeps its own.
+    let p = mmap(core::ptr::null_mut(), N * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    let wall = mmap(p.add(N * PAGE), PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | 0x10_0000, -1, 0);
+    if p as isize == -1 { return report(name, false); }
+    for i in 0..N { *p.add(i * PAGE) = val(i); }
+    let pid = fork();
+    if pid == 0 {
+        let q = syscall5(nr::MREMAP, p as usize, N * PAGE, (N + 8) * PAGE, MREMAP_MAYMOVE, 0) as *mut u8;
+        if (q as isize) < 0 { exit(2); }
+        if !same(q, 0, N) || *q.add((N + 7) * PAGE) != 0 { exit(3); }
+        if !gone(p, N) { exit(4); }
+        for i in 0..N { *q.add(i * PAGE) = 0x77; }
+        if (0..N).any(|i| *q.add(i * PAGE) != 0x77) { exit(5); }
+        exit(0);
+    }
+    check(wait_status(pid) == 0, b"  private: wrong in the child\0");
+    check(same(p, 0, N), b"  private: a store of the child is seen here\0");
+
+    // 4. The break up and down again.
+    let old = syscall3(nr::BRK, 0, 0, 0) as usize;
+    let new = (old + PAGE - 1 & !(PAGE - 1)) + N * PAGE;
+    if syscall3(nr::BRK, new, 0, 0) as usize == new {
+        let h = (new - N * PAGE) as *mut u8;
+        for i in 0..N { *h.add(i * PAGE) = val(i); }
+        check(syscall3(nr::BRK, h as usize + PAGE, 0, 0) as usize == h as usize + PAGE, b"  brk: the shrink failed\0");
+        check(same(h, 0, 1) && gone(h.add(PAGE), N - 1), b"  brk: wrong after the shrink\0");
+        check(syscall3(nr::BRK, new, 0, 0) as usize == new, b"  brk: does not grow again\0");
+        check((1..N).all(|i| *h.add(i * PAGE) == 0), b"  brk: old contents after growing again\0");
+        syscall3(nr::BRK, old, 0, 0);
+    } else { check(false, b"  brk: no room\0"); }
+
+    // 5. fork while two other processes read this one's /proc files.
+    let mut path = [0u8; 32];
+    let me = getpid() as usize;
+    let mut readers = [0i32; 2];
+    for (k, r) in readers.iter_mut().enumerate() {
+        *r = fork();
+        if *r == 0 {
+            let mut n = 0;
+            for &c in b"/proc/" { path[n] = c; n += 1; }
+            let mut div = 1; while me / div >= 10 { div *= 10; }
+            while div > 0 { path[n] = b'0' + (me / div % 10) as u8; n += 1; div /= 10; }
+            for &c in if k == 0 { &b"/smaps\0"[..] } else { &b"/status\0"[..] } { path[n] = c; n += 1; }
+            let mut buf = [0u8; 4096];
+            loop {
+                let fd = open(path.as_ptr(), 0, 0);
+                if fd < 0 { exit(0); }
+                while read(fd, buf.as_mut_ptr(), buf.len()) > 0 {}
+                close(fd);
+            }
+        }
+    }
+    for round in 0..20u8 {
+        *p.add(5 * PAGE + 1) = round;
+        let pid = fork();
+        if pid == 0 {
+            if !same(p, 0, N) || *p.add(5 * PAGE + 1) != round { exit(1); }
+            for i in 0..N { *p.add(i * PAGE) = 0x33; }
+            exit(0);
+        }
+        if wait_status(pid) != 0 || !same(p, 0, N) { check(false, b"  fork: wrong while the address space is being read\0"); break; }
+    }
+    for r in readers { if r > 0 { syscall2(nr::KILL, r as usize, 9); wait_status(r); } }
+    munmap(p as _, N * PAGE);
+    if wall as isize != -1 { munmap(wall, PAGE); }
     report(name, ok)
 }
 

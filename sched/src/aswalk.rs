@@ -27,8 +27,8 @@
 //!    the list was made, so the enqueuing hold, which comes later, sees it.
 //!  * Enqueued after, mark taken during the walk: `ACTIVE` was not 0.
 //!  * Mark taken after the walk ended: the walk visited the parent before the
-//!    fork copied it (both hold the parent's `busy`, and a walk between two
-//!    chunks of the copy restarts it), or the parent was itself such a child
+//!    fork copied it (both hold the parent's `busy`; a walk between two chunks
+//!    of the copy restarts it, or comes after a mark taken before the copy), or the parent was itself such a child
 //!    and has been treated: the copy is right.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
@@ -59,7 +59,8 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 static ASKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static COPIED: AtomicBool = AtomicBool::new(false);
 
-/// Taken by a fork under the parent's `busy`, when the copy is complete; dropped as soon as the child is enqueued or given
+/// Taken by a fork under the parent's `busy`, when the copy is complete, or before it begins if other lockers do not restart it
+/// (then the VMAs stay the same until its end); dropped as soon as the child is enqueued or given
 /// up, before the parent waits for anything the child does. A thread killed in between finishes this first.
 pub struct ForkMark { gen: [u64; 2], walking: [bool; 2], epoch: u64 }
 
