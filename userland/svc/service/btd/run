@@ -1,5 +1,5 @@
 #!/bin/sh
-# Bluetooth host daemon (init starts it today when /dev/hci0 exists)
+# Bluetooth host daemon (init starts it when /dev/hci0 appears; runit has no such trigger and would have to poll)
 # Disabled by default (`down` file): remove it to enable. Missing binary: stay down instead of looping.
 exec 2>&1
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
