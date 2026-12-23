@@ -137,7 +137,7 @@ impl Vm {
         let mut tags = [0u8; GRANULES];
         while left > 0 {
             kenv::preempt_check(); // up to 2 GiB of guest memory
-            if kenv::fatal_signal_pending() { ret = -4; break; }
+            if left % (64 * 4096) == 0 && kenv::fatal_signal_pending() { ret = -4; break; }
             let Some((hva, _)) = self.slots.lock().gpa_to_hva(ipa) else { ret = -14; break };
             let Some(pa) = kenv::a64::pin_user_page(hva as usize, !from_guest) else {
                 // The fault may read a file or wait for memory; the page may be gone again before the next pin.

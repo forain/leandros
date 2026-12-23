@@ -87,7 +87,7 @@ mod imp {
     #[no_mangle] pub extern "C" fn kapi_kvm_preempt_check() { sched::preempt_check() }
     /// A deliverable signal, the exit of the thread group, or a group stop.
     #[no_mangle] pub extern "C" fn kapi_kvm_has_signal() -> bool { sched::signal::has_deliverable_signal() || sched::signal::stop_or_exit_pending() }
-    #[no_mangle] pub extern "C" fn kapi_kvm_fatal_signal() -> bool { sched::signal::fatal_signal_pending() }
+    #[no_mangle] pub extern "C" fn kapi_kvm_fatal_signal() -> bool { sched::signal::fatal_signal_pending_fast() }
     /// Begin / end a section that a kill or stop of the group waits for (balanced by the module, on one thread).
     #[no_mangle] pub extern "C" fn kapi_kvm_must_finish(on: bool) { if on { sched::ksync::must_finish_begin() } else { sched::ksync::must_finish_end() } }
     #[no_mangle] pub extern "C" fn kapi_kvm_cpu_id() -> usize { unsafe { sched::cpu_id() } }

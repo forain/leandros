@@ -37,6 +37,8 @@ pub struct RunState {
     wfi: bool,
     /// Inject a virtual SError on the next entry.
     vse: bool,
+    /// The guest's memory has to be cleaned from the caches from here on (`flush_guest_memory`) before the next entry.
+    flush: Option<(usize, u64)>,
     /// `device_irq_level` last given to userspace (kernel-irqchip=off).
     last_dev_level: u64,
     /// Timer lines last pushed into the in-kernel vGIC (PPI 27 / PPI 30).
@@ -162,22 +164,24 @@ fn vcpu_irq_pending(vm: &Vm, v: &Vcpu) -> bool {
     match vm.vgic.lock().as_ref() { Some(g) => g.pending(v.id as usize), None => false }
 }
 
-/// Clean and invalidate every page of the guest's memory slots that stage 2 maps (Linux `stage2_flush_vm`). A page mapped
-/// later is cleaned when it is mapped.
-fn flush_guest_memory(vm: &Vm) {
+/// Clean and invalidate every page of the guest's memory slots that stage 2 maps (Linux `stage2_flush_vm`), from `at` (slot,
+/// address) on. A page mapped later is cleaned when it is mapped. `Some` = a signal is waiting: go on from there before the
+/// guest runs again. It must not hold up a signal.
+fn flush_guest_memory(vm: &Vm, at: (usize, u64)) -> Option<(usize, u64)> {
     let mut pas = [0u64; 64];
-    for i in 0..KVM_NR_MEMSLOTS as usize {
+    for i in at.0..KVM_NR_MEMSLOTS as usize {
         let Some(s) = vm.slots.lock().get(i) else { continue };
-        let (mut ipa, end) = (s.gpa, s.gpa + s.size);
+        let (mut ipa, end) = (if i == at.0 { at.1.max(s.gpa) } else { s.gpa }, s.gpa + s.size);
         while ipa < end {
             let (n, next) = vm.s2.lock().leaves(ipa, end, &mut pas);
             // Outside the lock: a page that is unmapped and freed meanwhile is still ordinary memory, cleaning it is harmless.
             for &pa in &pas[..n] { clean_to_poc(pa as usize); }
             ipa = next;
             kenv::preempt_check();
-            if kenv::fatal_signal_pending() { return; }
+            if kenv::signal_pending() { return Some((i, ipa)); }
         }
     }
+    None
 }
 
 fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isize {
@@ -186,6 +190,12 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
         if unsafe { (*run).immediate_exit } != 0 || kenv::signal_pending() {
             set_exit(run, KVM_EXIT_INTR);
             return -EINTR;
+        }
+        let flush = v.run.lock().flush;
+        if let Some(at) = flush {
+            let rest = flush_guest_memory(vm, at);
+            v.run.lock().flush = rest;
+            continue;
         }
         // The guest queued more ITS commands than one pass runs, or switched LPIs on: go on with it.
         if vm.arch.its_more.load(Ordering::Relaxed) && its_pass(vm, v) { continue; }
@@ -321,7 +331,7 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
 fn its_pass(vm: &Vm, v: &Vcpu) -> bool {
     let Some(_its) = vm.arch.its_lock.try_lock() else { return false };
     let Some(mut cell) = super::vgicdev::VmVgic::new(vm) else { return false };
-    let mut mem = super::vgicdev::VmMem(vm, Some(v));
+    let mut mem = super::vgicdev::VmMem::new(vm, Some(v));
     cell.lpi_pending_sync(&mut mem);
     cell.its_step(&mut mem);
     super::kick::kick_mask(vm, cell.finish() & !(1u64 << v.id));
@@ -484,7 +494,7 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
             }
             match sysreg::trap(hw, esr::iss(raw.esr)) {
                 TrapResult::Handled => {}
-                TrapResult::FlushMemory => flush_guest_memory(vm),
+                TrapResult::FlushMemory => v.run.lock().flush = Some((0, 0)),
                 TrapResult::Undef => inject_undef(hw),
             }
             Flow::Resume
@@ -520,7 +530,7 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
             let vg = if its {
                 let Some(_its) = vm.arch.its_lock.lock_intr() else { return Flow::Resume };
                 super::vgicdev::VmVgic::new(vm).map(|mut cell| {
-                    cell.its_mmio_write(da.ipa, len, val, &mut super::vgicdev::VmMem(vm, Some(v)));
+                    cell.its_mmio_write(da.ipa, len, val, &mut super::vgicdev::VmMem::new(vm, Some(v)));
                     cell.finish()
                 })
             } else {

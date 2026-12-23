@@ -89,9 +89,11 @@ pub fn pv_msr_write(st: &mut XState, idx: u32, val: u64) {
 
 /// Publish the pvclock records that changed (called before every entry, on the vCPU's own thread, VMM address space).
 pub fn pv_update(vm: &Arc<Vm>, v: &Vcpu, st: &mut XState) {
-    publish(vm, v, st);
-    // Writing the record may have faulted and come back on another CPU.
-    if st.pv_cpu != unsafe { kenv::cpu_id() } { publish(vm, v, st); }
+    // Writing the record may fault and come back on another CPU: then once more, for that one.
+    loop {
+        publish(vm, v, st);
+        if st.pv_time & 1 == 0 || st.pv_cpu == unsafe { kenv::cpu_id() } { return; }
+    }
 }
 
 fn publish(vm: &Arc<Vm>, v: &Vcpu, st: &mut XState) {
