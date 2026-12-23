@@ -13,7 +13,8 @@ mod batpolicy;
 /// did not do it (hung or gone), and the kernel asks for the power-off itself (SIGUSR2 to init, then its own fallback).
 /// init needs 20 s of grace and up to ~10 s to stop everything; `hw_protection_poweroff` waits 20 s more before it
 /// powers off itself, so the path ends after 80 s: about 1 Wh at 45 W, what 2 % of a 50 Wh battery holds. A shutdown
-/// that has begun is watched too: one that hangs is cut off after 110 s.
+/// that has begun is watched too: one that has not ended after 110 s is cut off, also
+/// if its sync is only slow (at most 5 s more for the kernel log).
 const BAT_BACKSTOP_MS: u64 = 60_000;
 
 struct BatWatch { pol: batpolicy::Policy, next_ms: u64 }

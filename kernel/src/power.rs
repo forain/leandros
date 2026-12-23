@@ -650,7 +650,8 @@ fn machine_power_off() -> ! {
 /// to init (its orderly power-off request: stop the session, remount read-only, reboot(2) power-off) and arm
 /// a fallback thread that calls `kernel_power_off` after `thermal.emergency_ms` (default 20000) if no
 /// shutdown has begun by then. Without a running init the fallback alone does it. A shutdown that hangs (a disk
-/// or a mount that never answers a sync), init's or the fallback's, is cut off `HW_CUT_MS` later.
+/// or a mount that never answers a sync), init's or the fallback's, is cut off `HW_CUT_MS` later. The cut does not ask
+/// whether the sync still makes progress: heat or an empty battery ends the machine anyway, and f2fs recovers from a cut.
 pub fn hw_protection_poweroff(reason: &str) {
     const HW_CUT_MS: u64 = 30_000;
     static ARMED: AtomicBool = AtomicBool::new(false);
