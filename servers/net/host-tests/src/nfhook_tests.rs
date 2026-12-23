@@ -1,7 +1,7 @@
 //! The packet filter of a stack (`nfhook.rs`): which frames pass. The flow table
 //! itself is tested in `nftrack_tests`.
 
-use crate::nfeval::{Ifc, Pkt, CT_EST, CT_REL, H_FWD, H_IN, H_OUT, H_POST, H_PRE};
+use crate::nfeval::{Ifc, Pkt, CT_EST, CT_NEW, CT_REL, CT_UNTRACKED, H_FWD, H_IN, H_OUT, H_POST, H_PRE};
 use crate::nfhook::Gate;
 use crate::nfnl::{forget, forward, handle};
 use crate::nfnl_tests::*;
@@ -32,6 +32,20 @@ fn then(mut m: Vec<Vec<u8>>, v: i32) -> Vec<Vec<u8>> { m.push(verdict(v, None));
 /// The usual firewall: answers and port 22 come in, everything goes out.
 fn firewall(ns: u16, hook: u32) {
     assert_eq!(batch(ns, &[table(), base_policy("in", hook, 0), rule("in", &state(CT_EST | CT_REL, 1)), rule("in", &then(dport(22), 1))]), 0);
+}
+
+/// Neighbour discovery has no flow: it is neither new nor related, and passes only by a rule of its own.
+#[test]
+fn neighbour_discovery_needs_a_rule() {
+    let _one = NS0.lock();
+    for ns in [0, 141] {
+        for (more, passes) in [(0, false), (CT_UNTRACKED, true)] {
+            assert_eq!(batch(ns, &[table(), base_policy("out", H_OUT, 0), rule("out", &state(CT_NEW | CT_EST | CT_REL | more, 1))]), 0);
+            for ty in [135, 136] { assert_eq!(tx(ns, 1, &icmp(true, ME, PEER, ty, &[0; 20])), passes); }
+            assert!(tx(ns, 1, &udp(true, (ME, 4000), (PEER, 53))));
+            forget(ns);
+        }
+    }
 }
 
 #[test]
