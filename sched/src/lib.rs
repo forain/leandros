@@ -558,6 +558,20 @@ fn log_exit_q(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_
 /// reaped means a waiter has consumed the leader's exit, or the leader is gone
 /// from the run queue altogether.
 pub fn process_exit_state(tgid: Pid) -> (bool, bool) {
+    let (exited, reaped, _) = exit_state_and_start(tgid);
+    (exited, reaped)
+}
+
+/// [`process_exit_state`] of the process that started at `start_ns` ([`process_is`]): once it has been reaped the answer stays
+/// `(true, true)`, whoever has the number.
+pub fn process_exit_state_of(pid: Pid, start_ns: u64) -> (bool, bool) {
+    let reused = PIDS_REUSED.load(Ordering::Acquire);
+    let (exited, reaped, start) = exit_state_and_start(pid);
+    if reused && start != start_ns { (true, true) } else { (exited, reaped) }
+}
+
+/// [`process_exit_state`], and the start time of the process that has the number (0: nobody).
+fn exit_state_and_start(tgid: Pid) -> (bool, bool, u64) {
     // Lane percpu: pidfd probes (~9 k/s on the laptop desktop) answered from
     // the generation-tagged cache without RUN_QUEUE; one in 256 fast answers
     // is re-derived under the lock as a check (`pexit_miss`, must stay 0).
@@ -566,7 +580,9 @@ pub fn process_exit_state(tgid: Pid) -> (bool, bool) {
     if let Some((a, false)) = fast { return a; }
     let rq = RUN_QUEUE.lock();
     let gen = percpu::pexit_gen();
-    let a = process_exit_state_locked(&rq, tgid);
+    let (exited, reaped) = process_exit_state_locked(&rq, tgid);
+    let start = rq.find_pid(tgid).map(|t| t.start_ns).or_else(|| exit_logged_start(tgid)).unwrap_or(0);
+    let a = (exited, reaped, start);
     match fast {
         Some((f, true)) => percpu::pexit_check(f, a, gen_then, gen),
         _ => percpu::pexit_store(tgid, gen, a),
@@ -6615,7 +6631,11 @@ pub fn process_start_ns(tgid: Pid) -> Option<u64> {
     let rq = RUN_QUEUE.lock();
     if let Some(t) = rq.find_pid(tgid) { return Some(t.start_ns); }
     drop(rq);
-    // An exited, unreaped process (a zombie) keeps the identity it had.
+    exit_logged_start(tgid)
+}
+
+/// An exited, unreaped process (a zombie) keeps the identity it had.
+fn exit_logged_start(tgid: Pid) -> Option<u64> {
     let mut hit = None;
     EXIT_LOG.lock().any_pending(|e| { if e.pid == tgid && e.is_process && !e.consumed && e.start_ns != 0 { hit = Some(e.start_ns); true } else { false } });
     hit
@@ -6624,7 +6644,7 @@ pub fn process_start_ns(tgid: Pid) -> Option<u64> {
 /// Is `pid` still the process that started at `start_ns` ([`process_start_ns`])? A pid number may be given out again once its
 /// process has been reaped; the pair is never the same twice. A zombie nobody has waited for is still the process.
 pub fn process_is(pid: Pid, start_ns: u64) -> bool {
-    !PIDS_REUSED.load(Ordering::Acquire) || process_start_ns(pid) == Some(start_ns)
+    !PIDS_REUSED.load(Ordering::Acquire) || start_ns != 0 && exit_state_and_start(pid).2 == start_ns
 }
 
 /// Set before a pid number can be handed out a second time. Until then a number alone names one process.

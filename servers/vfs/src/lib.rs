@@ -17007,7 +17007,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
             // interest (tokio's reaper registers this way) fires exactly once.
             let pid = *pid;
             // Another process with that number: ours was reaped before.
-            let (exited, reaped) = if sched::process_is(pid, *start) { sched::process_exit_state(pid) } else { (true, true) };
+            let (exited, reaped) = sched::process_exit_state_of(pid, *start);
             let ev = if reaped { POLLIN | POLLHUP } else if exited { POLLIN } else { 0 };
             (ev, exited as u64, sched::poll_tag(sched::poll_class::PIDFD, pid))
         }
