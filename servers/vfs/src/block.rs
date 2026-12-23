@@ -1785,7 +1785,7 @@ fn loop_ioctl(pid: u32, n: u8, dev: u16, cmd: usize, arg: usize) -> isize {
             // Take our own reference on the file rather than borrowing the
             // caller's fd: the caller closes it the moment `attach` returns.
             let mut path = [0u8; 128];
-            let plen = match fd_path_kernel(pid, backing_fd, &mut path) {
+            let plen = match fd_path_kernel(pid, backing_fd, &mut path, None) {
                 Some(l) => l,
                 None => return -9, // EBADF
             };
@@ -1876,10 +1876,10 @@ fn set_size(dev: u16, size: u64) {
 /// runs in the caller's address space (`ipc::port::send` dispatches
 /// registered handlers synchronously on this thread), so a kernel pointer is
 /// just another valid address.
-pub(crate) fn fd_path_kernel(pid: u32, fd: usize, out: &mut [u8; 128]) -> Option<usize> {
+pub(crate) fn fd_path_kernel(pid: u32, fd: usize, out: &mut [u8; 128], h: Held) -> Option<usize> {
     let ptr = out.as_mut_ptr() as usize;
     let len = out.len();
-    let r = reply_val(&handle_fd_path(pid, fd, ptr, len, None));
+    let r = reply_val(&handle_fd_path(pid, fd, ptr, len, h));
     if r <= 0 { None } else { Some((r as usize).min(len)) }
 }
 

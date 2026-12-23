@@ -1031,7 +1031,7 @@ SUITES = {
     "sockrace": ["/bin/sockrace"],  # a socket closed by one thread while another is inside a call on it: no other socket is touched
     "socknomem": ["/bin/sockrace -c nomem"],  # sockets closed by close, exit and the collector while the heap refuses 1 KiB and more (kmem.failinj=1, set below)
     "sockbench": ["/bin/sockrace -b"],  # speed test: ns per send+recv, alone, with a second thread, and a round trip between two threads
-    "fposbench": ["/bin/fpostest -b /home"],  # speed test: ns per read/write/lseek on f2fs, alone, with a dup, with a second thread
+    "fposbench": ["/bin/fpostest -b /home"],  # speed test: ns per read/write/lseek/dup/close/fork/mmap/pipe on f2fs, alone, with a dup, with a second thread
     "oomsig": ["/bin/oomtest sigorder"],  # signals while no two pages in a row can be allocated (kmem.failinj=1, set below); also in regress
     "oomkslow": ["/bin/oomtest kslow"],  # lane kallocpol: the allocator slow path fires (waits, kills the hog, succeeds) and stays out of atomic contexts (kmem.failinj=1, set below)
     "oomknofail": ["/bin/oomtest knofail"],  # lane nofailmm: the nofail scope: pool used / empty / refill fails / atomic context, and the same probes with scopes off must fail (kmem.failinj=1, set below)

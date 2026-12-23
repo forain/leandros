@@ -28,6 +28,17 @@
 //!   seekneg          lseek to before the start or past the largest offset: EINVAL, and the position stays
 //!                    (the close cases print in how many rounds the call was really running at the close, and fail when
 //!                    that was hardly ever so)
+//!   dupclose         a descriptor is copied (dup, dup2, fork, recvmsg, open of /dev/stdin and /proc/self/fd/N) while another thread closes it and opens something
+//!                    else: the copy names the old file or pipe, whole, and shares nothing with the new one
+//!   closechange      a thread closes the descriptor and opens another file while a second one does ftruncate, fallocate,
+//!                    fchmod, fchown, futimens, fsetxattr or fremovexattr with it: the new file stays as it is
+//!   mapswap          a thread maps a descriptor whose number goes to another file (dup2) meanwhile: the mapping, its access
+//!                    rights and the checks (open mode, seals, noexec mount) are all of the one file or all of the other
+//!   mapaccess        mmap by descriptors opened O_RDONLY, O_WRONLY, O_RDWR, O_PATH: refused or not, as on Linux
+//!   punchmap         a range of a mapped file is punched out or zeroed, also by a process that is killed half way: the
+//!                    mapping shows what the file holds, and a private page that was written stays
+//!   pipefail         pipe() fails (no number free, one free, bad address) more often than there are pipes in the system:
+//!                    nothing stays behind, and the next one works
 //!   getdents         every name of a directory exactly once
 //!   sendfile, splice, copyrange   without offsets, from the shared description. Linux takes no lock for these,
 //!                    so they are run and counted (`INFO`), not judged
@@ -36,13 +47,16 @@
 //!        fpostest -r <file>...      only the reading cases, on a file of any content (read-only file systems)
 //!        fpostest -d <dir>...       only getdents, on an existing directory
 //!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory (root)
-//!        fpostest -b <dir>          cost of read, write and lseek with nobody else at it (`BENCH alone_read1=...`, ns)
+//!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork, mmap, pipe with nobody else at it (`BENCH alone_read1=...`, ns)
 //!        fpostest -x <file|fd> [how]  read it once from every thread and end (fusetest: a file that never answers).
 //!                                   how: after 0.3 s, with the threads still in read, the first thread does `exit`
 //!                                   (status 7), `exec` (the new program ends with 9) or `close` (of the descriptor,
 //!                                   then it sleeps; `pclose`: the same with pread); `texec`: another thread does the exec
 //!        fpostest -c <case> <dir>   one case
 //! Prints `<dir> <case> <threads|procs>: PASS|FAIL ...`, then `FPOSTEST: PASS` or `FPOSTEST: FAIL n`.
+
+mod dup;
+mod map;
 
 use std::ffi::CString;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -449,6 +463,12 @@ fn close_say(o: &mut Out, what: String, n: usize, hit: usize, bad: &[(usize, &st
           format!("{n} rounds, {hit} with the call running at the close{}: {}", if few { " (TOO FEW)" } else { "" }, v.join(", ")));
 }
 
+/// The time one read or write of `len` bytes of 'A' takes.
+fn call_ns(fd: i32, wr: bool, len: usize) -> u64 {
+    let mut b = vec![b'A'; len];
+    dup::cost(|| { unsafe { if wr { pwrite(fd, b.as_ptr(), len, 0) } else { pread(fd, b.as_mut_ptr(), len, 0) }; } 0 })
+}
+
 /// One thread reads (or writes) with a descriptor while another closes it and opens a second file, which may get the
 /// same descriptor number and the same places in the kernel's tables. With `plug` something else takes the number, so
 /// the late call can never rightly touch the new file.
@@ -459,6 +479,7 @@ fn close_race(o: &mut Out, dir: &str, wr: bool, plug: bool) {
     std::fs::write(&pa, vec![b'A'; LEN]).unwrap();
     std::fs::write(&pb, vec![b'B'; LEN]).unwrap();
     let keep = opn(&pa, O_RDWR); // to see and undo what a write did to the old file
+    let ns = call_ns(keep, wr, LEN); // the closes come at any time during the call, however slow the machine is
     let (turn, done, shared_fd, wrong) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU32::new(0), AtomicU32::new(0));
     let (mut moved, mut hit) = (0, 0);
     let late = AtomicU32::new(0); // did the call work on the old file
@@ -482,7 +503,7 @@ fn close_race(o: &mut Out, dir: &str, wr: bool, plug: bool) {
             let fd = opn(&pa, O_RDWR);
             shared_fd.store(fd as u32, SeqCst);
             turn.store(i, SeqCst);
-            for _ in 0..(i % 97) * 40 { std::hint::spin_loop(); }
+            dup::spin(i % 97 * ns / 97);
             unsafe { close(fd); }
             let running = done.load(SeqCst) < i;
             let hold = if plug { opn("/dev/null", O_RDWR) } else { -1 };
@@ -538,6 +559,7 @@ fn close_vec(o: &mut Out, dir: &str, what: &str) {
     std::fs::write(&pa, vec![b'A'; LEN]).unwrap();
     std::fs::write(&pb, vec![b'B'; LEN]).unwrap();
     std::fs::write(&ps, vec![b'a'; LEN]).unwrap(); // sendfile's other end
+    let ns = { let f = opn(&pa, O_RDWR); let v = call_ns(f, wr, LEN); unsafe { close(f); } v };
     let (t, fdn, ret) = (Turn::new(), AtomicU32::new(0), AtomicU64::new(0));
     let (mut hit, mut split, mut short, mut moved) = (0, 0, 0, 0);
     let mut buf = vec![b'a'; LEN];
@@ -570,7 +592,7 @@ fn close_vec(o: &mut Out, dir: &str, what: &str) {
             let fd = opn(&pa, O_RDWR);
             fdn.store(fd as u32, SeqCst);
             t.start(i);
-            for _ in 0..(i % 97) * 40 { std::hint::spin_loop(); }
+            dup::spin(i % 97 * ns / 97);
             unsafe { close(fd); }
             let nfd = opn(&pb, O_RDWR);
             let running = t.running(i);
@@ -941,14 +963,18 @@ fn bench(dir: &str) {
     let s2 = stop.clone();
     let t = std::thread::spawn(move || { s2.wait(); });
     round("thr");
+    dup::bench(&p, "thr", &mut line);
+    map::bench(&p, "thr", &mut line);
     stop.wait();
     let _ = t.join();
+    dup::bench(&p, "alone", &mut line);
+    map::bench(&p, "alone", &mut line);
     unsafe { close(fd); }
     let _ = std::fs::remove_file(&p);
     println!("{line}");
 }
 
-const CASES: [&str; 24] = ["pwritesync", "seekneg", "moved", "setappend", "killcopy", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 30] = ["punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -980,6 +1006,7 @@ fn main() {
     }
     if a.first().map(|s| s.as_str()) == Some("-9") { std::process::exit(9); }
     if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -c case dir... | dir...]"); std::process::exit(2); }
+    if mode == "-c" && !CASES.contains(&a[1].as_str()) { eprintln!("fpostest: no case {}", a[1]); std::process::exit(2); }
     for d in rest {
         if mode == "-b" { bench(d); continue; }
         if mode == "-l" { loop_dev(&mut o, d); continue; }
@@ -997,6 +1024,17 @@ fn main() {
                     for c in CASES.iter().filter(|c| only.is_empty() || **c == only) {
                         match *c {
                             "closerace" => if !procs { for wr in [false, true] { for plug in [true, false] { close_race(&mut o, d, wr, plug); } } },
+                            "dupclose" => if !procs {
+                                for how in ["dup", "dup2", "fork"] { for pipes in [false, true] { dup::dup_race(&mut o, d, how, pipes); } }
+                                for how in ["std", "procfd"] { dup::dup_race(&mut o, d, how, true); }
+                                dup::recv_race(&mut o, d);
+                                for listening in [false, true] { dup::sock_race(&mut o, listening); }
+                            },
+                            "closechange" => if !procs { for w in ["ftruncate", "fallocate", "fchmod", "fchown", "futimens", "fsetxattr", "fremovexattr"] { dup::change_race(&mut o, d, w); } },
+                            "mapswap" => if !procs { map::swaps(&mut o, d); },
+                            "mapaccess" => if !procs { map::access(&mut o, d); },
+                            "punchmap" => if !procs { map::punch(&mut o, d); map::punch_kill(&mut o, d); },
+                            "pipefail" => if !procs { map::pipe_fail(&mut o); },
                             "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { close_vec(&mut o, d, w); } },
                             "closewait" => if !procs { for w in ["write", "read", "writev", "readv", "sendfile to", "sendfile from"] { close_wait(&mut o, d, w); } },
                             "moved" => if !procs { for (w, n) in [("write", 100), ("write", 100_000), ("writev", 100), ("writev", 20_000), ("pwritev2 dsync", 100), ("pwritev2 dsync", 20_000), ("read", 100)] { moved(&mut o, d, w, n); } },

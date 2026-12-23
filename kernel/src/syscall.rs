@@ -551,11 +551,11 @@ fn exec_file_name(cap: usize, out: &mut [u8]) -> usize {
 }
 
 /// Record the path of `fd` as the name of `cap` (first mapping of a file).
-fn file_name_from_fd(cap: usize, pid: u32, fd: usize) {
+fn file_name_from_fd(cap: usize, pid: u32, fd: usize, file: &vfs::FileRef) {
     if file_name_known(cap) { return; }
     let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return };
     let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[fd as u64, kb.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
-    let n = vfs_reply_val(&vfs::handle(&msg, pid));
+    let n = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
     if n > 0 { file_name_note(cap, &kb[..(n as usize).min(HOST_PATH_MAX)]); }
 }
 
@@ -566,6 +566,17 @@ fn mmap_cap_get(sb: fscore::SbId, ino: u64) -> Option<usize> {
     let i = *tbl.by_key.get(&(sb.0, ino))?;
     tbl.v.get_mut(i)?.as_mut()?.refs += 1;
     Some(MMAP_CAP_BASE + i)
+}
+
+/// The registry entries the mappings of open file `file_id` can be under, each with a reference: the file's own and, on a
+/// stacking file system, the real file's (what mmap maps there).
+fn mmap_caps_get(port: u32, file_id: u64) -> [Option<usize>; 2] {
+    let own = fscore::fast::ino_of(port, file_id).and_then(|(sb, ino)| mmap_cap_get(sb, ino));
+    let real = match fscore::fast::real_target(port, file_id, false) {
+        Some(Ok(Some(fscore::stack::RealTarget::Ino { sb, ino, .. }))) => mmap_cap_get(sb, ino),
+        _ => None,
+    };
+    [own, real]
 }
 
 /// Wire the mm crate's file-backed-VMA hooks to the registry above.
@@ -3052,12 +3063,23 @@ const FILE_LAZY_MAP_MAX_BYTES: usize = 64 * 1024 * 1024 * 1024;
 /// address-space hold that created the mapping: `mprotect` to NONE drops
 /// every installed PTE and flushes the range, and lazy mappings (no PTE yet)
 /// only need their protection recorded so the fault path refuses them.
-fn mmap_none_fixup(as_: &mut mm::vmm::AddressSpace, at: usize, len: usize, prot: usize, ok: bool) -> bool {
-    if !ok || prot & 7 != 0 { return ok; }
-    if as_.mprotect(at, len, 0) { return true; }
-    // Cannot happen (no split, no W^X); never leave the fresh mapping accessible.
+///
+/// `bars` is recorded there too: once the hold ends another thread may mprotect the mapping.
+fn mmap_fixup(as_: &mut mm::vmm::AddressSpace, at: usize, len: usize, prot: usize, bars: MmapBars, ok: bool) -> bool {
+    if !ok { return false; }
+    if (prot & 7 != 0 || as_.mprotect(at, len, 0)) && bars.set(as_, at, len) { return true; }
+    // Cannot happen (the range is one whole mapping: no split, no W^X); never leave the fresh mapping accessible.
     as_.unmap_range(at, len);
     false
+}
+
+/// What mprotect may never give a new mapping, because of the file and how it was opened.
+#[derive(Clone, Copy)]
+struct MmapBars { exec: bool, write: bool }
+impl MmapBars {
+    fn set(self, as_: &mut mm::vmm::AddressSpace, at: usize, len: usize) -> bool {
+        (!self.exec || as_.mark_noexec_mount(at, len)) && (!self.write || as_.mark_nomaywrite(at, len))
+    }
 }
 
 /// Translate Linux `mmap(2)` `prot` bits to kernel `PageFlags`.
@@ -3112,37 +3134,48 @@ struct MmapTrace {
     bytes: usize,
 }
 
-/// Is `fd` a memfd sealed against new writable shared mappings (F_SEAL_WRITE, F_SEAL_FUTURE_WRITE)?
-fn shared_write_sealed(fd: usize) -> bool {
-    let pid = current_pid();
-    match vfs::vfs_get_node_kind(pid, fd) {
+/// Is it a memfd sealed against new writable shared mappings (F_SEAL_WRITE, F_SEAL_FUTURE_WRITE)?
+fn shared_write_sealed(kind: Option<vfs::VnodeKind>) -> bool {
+    match kind {
         Some(vfs::VnodeKind::MountedFile { port, file_id }) => fscore::fast::deny_map(port, file_id as u64, true),
-        Some(vfs::VnodeKind::TmpFile { .. }) => vfs::memfd_seals_of_fd(pid, fd) & 0x18 != 0,
+        Some(vfs::VnodeKind::TmpFile { idx, .. }) => vfs::memfd_seals_of(idx) & 0x18 != 0,
         _ => false,
     }
 }
 
 fn sys_mmap(addr: usize, len: usize, prot: usize,
             flags: usize, fd: usize, off: usize) -> isize {
+    if flags & 0x20 != 0 { return sys_mmap_of(addr, len, prot, flags, fd, off, &vfs::FileRef::none()); }
+    // One lookup for the whole call: another thread may give the number to another file meanwhile, and the checks
+    // must be those of the file that is mapped. The reference goes when the mapping has one of its own.
+    let pid = current_pid();
+    loop {
+        let file = vfs::fd_ref(pid, fd);
+        let r = sys_mmap_of(addr, len, prot, flags, fd, off, &file);
+        if r != -9 || !vfs::fd_moved(pid, fd, &file) { return r; }
+    }
+}
+
+/// [`sys_mmap`] of `file`, which `fd` named (nothing for MAP_ANONYMOUS).
+fn sys_mmap_of(addr: usize, len: usize, prot: usize,
+               flags: usize, fd: usize, off: usize, file: &vfs::FileRef) -> isize {
     let mut tr = MmapTrace::default();
     let t0 = monotonic_ns();
     // A file on a noexec mount cannot be mapped executable (Linux: EPERM),
     // private or shared. The VMA remembers it so mprotect refuses too.
-    let noexec_file = flags & 0x20 == 0 && prot & 4 != 0
-        && vfs::fd_on_noexec_mount(current_pid(), fd);
-    if noexec_file { return -1; } // EPERM
-    let mut r = sys_mmap_inner(addr, len, prot, flags, fd, off, &mut tr);
-    if r > 0 && flags & 0x20 == 0 && fd != usize::MAX && len != 0
-        && vfs::fd_on_noexec_mount(current_pid(), fd) {
-        // The new VMA is exactly [r, r+len): marking never needs a split, so this holds.
-        if with_current_address_space_mut(|as_| as_.mark_noexec_mount(r as usize, len)) != Some(true) { r = -12; }
-    }
+    let noexec_file = !file.is_none() && vfs::fd_on_noexec_mount(current_pid(), fd, file);
+    if noexec_file && prot & 4 != 0 { return -1; } // EPERM
     // A MAP_SHARED mapping of a file that was not opened for writing can never become writable (Linux clears
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
-    if r > 0 && flags & 0x20 == 0 && flags & 0x01 != 0 && fd != usize::MAX && len != 0
-        && (vfs::fd_flags(current_pid(), fd).map_or(false, |f| f & 3 == 0) || (prot & 2 == 0 && shared_write_sealed(fd))) {
-        if with_current_address_space_mut(|as_| as_.mark_nomaywrite(r as usize, len)) != Some(true) { r = -12; }
-    }
+    let bars = MmapBars {
+        exec: noexec_file,
+        write: flags & 0x01 != 0 && !file.is_none()
+            && (file.open_flags() & 3 == 0 || (prot & 2 == 0 && shared_write_sealed(file.kind()))),
+    };
+    let mut r = sys_mmap_inner(addr, len, prot, flags, fd, off, file, bars, &mut tr);
+    // These two are mapped as anonymous memory or by the KVM module, which know no bars.
+    if r > 0 && matches!(file.kind(), Some(vfs::VnodeKind::DevZero | vfs::VnodeKind::KvmObj { .. }))
+        && with_current_address_space_mut(|as_| bars.set(as_, r as usize, len)) != Some(true) { r = -12; }
     let dt = monotonic_ns().wrapping_sub(t0);
     if CHURN_STATS { churn_note(0, tr.kind, len, (flags as u32) | ((prot as u32) << 24), dt, 0); }
     // Every big file mapping, however fast: the per-mmap latency of the
@@ -3231,7 +3264,7 @@ fn mmap_anon(virt: usize, len: usize, place: MmapCand, flags: usize,
 static MMAP_DRM_REFUSED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
-            flags: usize, fd: usize, off: usize, tr: &mut MmapTrace) -> isize {
+            flags: usize, fd: usize, off: usize, file: &vfs::FileRef, bars: MmapBars, tr: &mut MmapTrace) -> isize {
     // Linux mmap flags.
     const MAP_SHARED:    usize = 0x01;
     const MAP_FIXED:     usize = 0x10;
@@ -3307,7 +3340,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
 
     // KVM vCPU fd: the kvm_run page (drv-kvm / mod-kvm; inert for every other fd).
     #[cfg(any(feature = "drv-kvm", feature = "mod-kvm"))]
-    if flags & MAP_ANONYMOUS == 0 {
+    if let Some(vfs::VnodeKind::KvmObj { .. }) = file.kind() {
         if let Some(r) = crate::kvm_slot::mmap_vcpu(sched::current_pid(), fd, len, off, flags, prot, virt, place) { return r; }
     }
 
@@ -3336,10 +3369,21 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
 
     let pid = current_pid();
 
+    const PROT_WRITE: usize = 0x2;
+    const O_ACCMODE: u32 = 3;
+    const O_WRONLY: u32 = 1;
+    const O_RDWR: u32 = 2;
+    const O_PATH: u32 = 0o10000000;
+    let kind = file.kind();
+    let acc = file.open_flags() & O_ACCMODE;
+    // As Linux, whatever the file system: a mapping needs a file that may be read, a writable shared one a file that
+    // may be written too.
+    if file.is_file() {
+        if file.open_flags() & O_PATH != 0 { return -9; } // EBADF
+        if acc == O_WRONLY || flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && acc != O_RDWR { return -13; } // EACCES
+    }
+
     // Step 1: Check if the fd is a device supporting direct mmap via ioctl 0x1007
-    let tk = monotonic_ns();
-    let kind = vfs::vfs_get_node_kind(pid, fd);
-    tr.io_ns = monotonic_ns().wrapping_sub(tk);
     // /dev/zero maps as anonymous memory (the offset is ignored), as on
     // Linux. It used to take the eager private-copy path below: a MAP_SHARED
     // /dev/zero region was neither shared across fork nor demand-paged.
@@ -3527,7 +3571,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                     as_.map_shared_frames(at, frames, dev_flags)
                 }
             };
-            let ok = mmap_none_fixup(as_, at, len, prot, ok);
+            let ok = mmap_fixup(as_, at, len, prot, bars, ok);
             Some((ok, at))
         });
         if let Some(f) = &pinned { if !pins_consumed { release_pins(f); } }
@@ -3551,9 +3595,8 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         return ret;
     }
 
-    const PROT_WRITE_SEAL: usize = 0x2;
-    if matches!(kind, Some(vfs::VnodeKind::TmpFile { .. })) && flags & MAP_SHARED != 0 && prot & PROT_WRITE_SEAL != 0
-        && vfs::memfd_seals_of_fd(pid, fd) & 0x18 != 0 { return -1; } // F_SEAL_WRITE, F_SEAL_FUTURE_WRITE: no new writable shared mapping
+    // F_SEAL_WRITE, F_SEAL_FUTURE_WRITE: no new writable shared mapping.
+    if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && shared_write_sealed(kind) { return -1; }
     // ── Shared tmpfs/memfd mmap (K1 shared VMO) ───────────────────────────────
     // MAP_SHARED of a tmpfs/memfd file aliases the file's VMO frames rather
     // than copying them, so two mappings — or a mapping and read()/write() — of
@@ -3581,7 +3624,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
             // 4 MiB map is O(1) here instead of 1024 allocs + zeroing + PTEs.
             // Dmabuf/borrowed objects and ranges past EOF keep the eager path.
             if flags & MAP_SHARED != 0 {
-                if let Some(vmo_id) = vfs::vmo_lazy_prepare(pid, fd, off, len) {
+                if let Some(vmo_id) = vfs::tmp_lazy_prepare(idx, off, len) {
                     if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
                     let placed = with_current_address_space_mut(|as_| {
                         let at = if flags & MAP_FIXED != 0 {
@@ -3591,7 +3634,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                             match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
                         };
                         let ok = as_.map_shared_vmo_lazy(at, len, page_flags, vmo_id, off as u64);
-                        Some((mmap_none_fixup(as_, at, len, prot, ok), at))
+                        Some((mmap_fixup(as_, at, len, prot, bars, ok), at))
                     });
                     return match placed {
                         Some(Some((true, at))) => at as isize,
@@ -3601,12 +3644,12 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                 }
             }
             let ta = monotonic_ns();
-            let acquired = vfs::vmo_acquire_frames(pid, fd, off, len);
+            let acquired = vfs::vmo_acquire_frames(idx, off, len);
             tr.io_ns += monotonic_ns().wrapping_sub(ta);
             match acquired {
                 Some((frames, vmo_id)) => {
                     // i915.ptecheck: a dma-buf mmap must alias the object's own pages.
-                    if let Some(obj) = vfs::dmabuf_obj_of(sched::tgid_of(pid), fd) {
+                    if let Some(obj) = vfs::dmabuf_obj(idx) {
                         drivers::i915::ptecheck_dmabuf_mmap(obj, off as u64, &frames);
                     }
                     // [GAP2] snapshot before the frames are consumed by the map.
@@ -3629,7 +3672,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                         };
                         // Named by its object: truncation, mremap growth and
                         // /proc/<pid>/maps find it through this.
-                        let ok = mmap_none_fixup(as_, at, len, prot, ok);
+                        let ok = mmap_fixup(as_, at, len, prot, bars, ok);
                         if ok { as_.set_vmo(at, vmo_id, off as u64); }
                         Some((ok, at))
                     });
@@ -3690,18 +3733,10 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // page is the file's page-cache frame itself, so a store through the
     // mapping is what read(2) and every other mapping see, and reaches the
     // file through write-back (msync, fsync, munmap + the background task).
-    // A writable MAP_SHARED needs O_RDWR (EACCES otherwise, as on Linux);
-    // a read-only one from an O_RDONLY descriptor stays a private mapping —
+    // A writable MAP_SHARED needs O_RDWR (checked above); a read-only one from an O_RDONLY descriptor stays a private mapping —
     // it can never write the file, whatever mprotect later asks. With
     // `pcache=0` a writable MAP_SHARED is the old eager private copy.
-    const PROT_WRITE: usize = 0x2;
-    const O_ACCMODE: u32 = 3;
-    const O_RDWR: u32 = 2;
-    let mounted = matches!(kind, Some(vfs::VnodeKind::MountedFile { .. }));
-    let acc_rdwr = mounted && vfs::fd_flags(pid, fd).map_or(false, |f| f & O_ACCMODE == O_RDWR);
-    if mounted && flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && !acc_rdwr {
-        return -13; // EACCES
-    }
+    let acc_rdwr = file.mounted().is_some() && acc == O_RDWR;
     // A REMOTE file system (FUSE): a DIRECT_IO file cannot be shared-mapped (Linux: ENODEV, unless the daemon negotiated
     // FUSE_DIRECT_IO_ALLOW_MMAP, which sets DIO_MMAP) and a private map of one stays an eager copy (its reads bypass the cache).
     let mut remote_port = None;
@@ -3716,8 +3751,6 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     }
     if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
         if fscore::fast::no_map(port, file_id as u64) { return -19; } // ENODEV: generated procfs file
-        // F_SEAL_WRITE, F_SEAL_FUTURE_WRITE: no new writable shared mapping.
-        if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && fscore::fast::deny_map(port, file_id as u64, true) { return -1; }
     }
     let shared_cached = flags & MAP_SHARED != 0 && acc_rdwr && mm::pagecache::read_cache_enabled();
     if (flags & MAP_SHARED == 0 || prot & PROT_WRITE == 0 || shared_cached) && off % page == 0 && !remote_dio {
@@ -3753,7 +3786,6 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                 // A remote file's mapping keeps a handle of its own: faults read through it and write-back
                 // finds it after the descriptor is closed (Linux keeps the struct file in the VMA).
                 if remote_port == Some(port) {
-                    let acc = vfs::fd_flags(pid, fd).map_or(0, |f| f & O_ACCMODE);
                     if !mmap_file_hold(cap, port, file_id as u64, pid, acc, shared_cached && prot & PROT_WRITE != 0) {
                         mmap_file_ref(cap, false);
                         return enomem_site("mmap/remote-hold");
@@ -3776,10 +3808,10 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                         match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
                     };
                     let ok = map(as_, at);
-                    Some((mmap_none_fixup(as_, at, len, prot, ok), at))
+                    Some((mmap_fixup(as_, at, len, prot, bars, ok), at))
                 });
                 tr.map_ns = monotonic_ns().wrapping_sub(tm);
-                if matches!(mapped, Some(Some((true, _)))) { file_name_from_fd(cap, pid, fd); }
+                if matches!(mapped, Some(Some((true, _)))) { file_name_from_fd(cap, pid, fd, file); }
                 mmap_file_ref(cap, false); // drop the creation reference
                 return match mapped {
                     Some(Some((true, at))) => at as isize,
@@ -3813,9 +3845,10 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // other threads and processes that use it meanwhile: positional reads.
     // An object without a position cannot be mapped. A file has one: it is not asked, which would
     // wait for a read that is under way through the same description (Linux's mmap takes no position lock).
-    if !matches!(kind, Some(vfs::VnodeKind::MountedFile { .. } | vfs::VnodeKind::TmpFile { .. } | vfs::VnodeKind::RamFile { .. } | vfs::VnodeKind::SysBlock { .. })) {
+    if !file.is_file() {
         let r = sys_lseek(fd, 0, 1 /* SEEK_CUR */);
         if r < 0 { return r; }
+        if file.is_none() { return -9; } // opened only after the lookup
     }
 
     // Step 2: map the VMA eagerly.  We temporarily use WRITABLE | PRESENT so
@@ -3873,7 +3906,6 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // syscall 9` report. Nothing is held between chunks, so the window may
     // also reschedule; the CPU is simply no longer deaf for all of it.
     let mut kill_at: usize = 4 << 20;
-    let file = vfs::fd_ref(pid, fd);
     while filled < len {
         // SIGKILL: do not finish a copy of up to 256 MiB for a dying process.
         if filled >= kill_at {
@@ -3887,13 +3919,12 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         let (phys, run) = fill.run(filled / mm::buddy::PAGE_SIZE, MMAP_READ_CHUNK / mm::buddy::PAGE_SIZE + 1);
         let want = (len - filled).min(MMAP_READ_CHUNK).min(run * mm::buddy::PAGE_SIZE - in_page);
         let dst = mm::phys_to_virt(phys) as usize + in_page;
-        let r = pread_at(pid, fd, &file, dst, want, off + filled);
+        let r = pread_at(pid, fd, file, dst, want, off + filled);
         if r < 0 { n = r; break; }
         if r == 0 { break; } // genuine EOF; the rest of the mapping stays zero
         filled += (r as usize).min(want);
         irq_window();
     }
-    drop(file);
     if n >= 0 { n = filled as isize; }
     tr.io_ns += monotonic_ns().wrapping_sub(tio);
     tr.bytes = filled;
@@ -3956,6 +3987,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         if !as_.map_prefill(at, len, page_flags, &mut fill, prot as u32) { return None; }
         as_.set_prot(at, prot as u32);
         as_.mark_file_copy(at);
+        if !mmap_fixup(as_, at, len, prot, bars, true) { return None; }
         Some(at)
     });
     tr.map_ns += monotonic_ns().wrapping_sub(tm);
@@ -5271,19 +5303,20 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
 /// fdatasync is still treated like fsync: the checkpoint is all-or-nothing,
 /// so collapsing them is conservative, never wrong.
 fn sys_fsync(fd: usize, kind: u64) -> isize {
-    let pid = current_pid();
-    let msg = make_vfs_msg(vfs::VFS_FSYNC, &[fd as u64, kind]);
-    let mut r = vfs_reply_val(&vfs::handle(&msg, pid));
-    // An overlay holds no data of its own: syncfs goes to the mounts of its layers (Linux `ovl_sync_fs`).
-    if kind == vfs::FSYNC_KIND_SYNCFS && r == 0 {
-        if let Some(vfs::VnodeKind::MountedFile { port, .. }) = vfs::vfs_get_node_kind(pid, fd) {
-            let mut ports = OVL_MOUNTS.lock().iter().find(|m| m.1 == port).map_or(Vec::new(), |m| m.2.clone());
-            ports.sort_unstable();
-            ports.dedup();
-            for p in ports { let e = vfs::sync_port(p) as isize; if e < 0 && r == 0 { r = e; } }
+    on_file(fd, |pid, file| {
+        let msg = make_vfs_msg(vfs::VFS_FSYNC, &[fd as u64, kind]);
+        let mut r = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
+        // An overlay holds no data of its own: syncfs goes to the mounts of its layers (Linux `ovl_sync_fs`).
+        if kind == vfs::FSYNC_KIND_SYNCFS && r == 0 {
+            if let Some((port, _)) = file.mounted() {
+                let mut ports = OVL_MOUNTS.lock().iter().find(|m| m.1 == port).map_or(Vec::new(), |m| m.2.clone());
+                ports.sort_unstable();
+                ports.dedup();
+                for p in ports { let e = vfs::sync_port(p) as isize; if e < 0 && r == 0 { r = e; } }
+            }
         }
-    }
-    r
+        r
+    })
 }
 
 /// sync_file_range(2). With a WAIT flag the caller is told that the range was written, so the whole file is (as
@@ -5313,10 +5346,13 @@ pub(crate) fn sync_all() {
 
 /// sys_ftruncate(fd, length) — set tmpfs file size.
 fn sys_ftruncate(fd: usize, length: usize) -> isize {
-    let pid = current_pid();
+    on_file(fd, |pid, file| ftruncate_on(pid, fd, file, length))
+}
+
+fn ftruncate_on(pid: u32, fd: usize, file: &vfs::FileRef, length: usize) -> isize {
     // RLIMIT_FSIZE: growing a file past it is SIGXFSZ + EFBIG (Linux
     // inode_newsize_ok). Only regular files have a size to limit.
-    if (length as isize) >= 0 && fd_is_regular_file(pid, fd) {
+    if (length as isize) >= 0 && file.regular_flags().is_some() {
         let lim = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
         if lim != sched::task::RLIM_INFINITY && length as u64 > lim {
             let _ = sched::fsize_check(pid, lim, u64::MAX, 0);
@@ -5329,14 +5365,10 @@ fn sys_ftruncate(fd: usize, length: usize) -> isize {
     // kept the frame the page cache had just dropped (a private copy that
     // no longer was the file). Growing leaves nothing to drop: pages past
     // the old end were never resident.
-    let mapped = match vfs::vfs_get_node_kind(pid, fd) {
-        Some(vfs::VnodeKind::MountedFile { port, file_id }) =>
-            fscore::fast::ino_of(port, file_id as u64).and_then(|(sb, ino)| mmap_cap_get(sb, ino)),
-        _ => None,
-    };
+    let mapped = file.mounted().map_or([None; 2], |(port, id)| mmap_caps_get(port, id as u64));
     let msg = make_vfs_msg(vfs::VFS_FTRUNCATE, &[fd as u64, length as u64]);
-    let r = vfs_reply_val(&vfs::handle(&msg, pid));
-    if let Some(cap) = mapped {
+    let r = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
+    for cap in mapped.into_iter().flatten() {
         if r == 0 {
             let from = (length as u64).saturating_add(4095) & !4095;
             sched::zap_backing_all(cap, 0, from, u64::MAX);
@@ -5346,45 +5378,40 @@ fn sys_ftruncate(fd: usize, length: usize) -> isize {
     r
 }
 
-/// Is `fd` a regular file (f2fs or tmpfs)? Size limits apply to nothing else.
-fn fd_is_regular_file(pid: u32, fd: usize) -> bool {
-    if fd >= net_server::SOCK_FD_BASE { return false; }
-    matches!(vfs::vfs_get_node_kind(pid, fd),
-             Some(vfs::VnodeKind::MountedFile { .. }) | Some(vfs::VnodeKind::TmpFile { .. }))
-}
-
 /// fallocate(fd, mode, offset, len) — see vfs::handle_fallocate for the
 /// supported modes. This used to answer 0 without doing anything, so
 /// posix_fallocate reported success and left the file at its old size.
 fn sys_fallocate(fd: usize, mode: usize, offset: usize, len: usize) -> isize {
     // Sockets and epoll instances live outside the VFS fd table.
     if fd >= net_server::SOCK_FD_BASE { return -29; } // ESPIPE
-    let pid = current_pid();
+    on_file(fd, |pid, file| fallocate_on(pid, fd, file, mode, offset, len))
+}
+
+fn fallocate_on(pid: u32, fd: usize, file: &vfs::FileRef, mode: usize, offset: usize, len: usize) -> isize {
     // RLIMIT_FSIZE, as for ftruncate (Linux checks offset + len whatever
     // the mode).
-    if (offset as isize) >= 0 && (len as isize) > 0 && fd_is_regular_file(pid, fd) {
+    if (offset as isize) >= 0 && (len as isize) > 0 && file.regular_flags().is_some() {
         let lim = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
         if lim != sched::task::RLIM_INFINITY && (offset as u64).saturating_add(len as u64) > lim {
             let _ = sched::fsize_check(pid, lim, u64::MAX, 0);
             return -27;
         }
     }
-    // A punched range of a mapped file drops out of every mapping (next touch re-faults a zero page).
-    let punch_cap = if mode & 2 != 0 {
-        match vfs::vfs_get_node_kind(pid, fd) {
-            Some(vfs::VnodeKind::MountedFile { port, file_id }) =>
-                fscore::fast::ino_of(port, file_id as u64).and_then(|(sb, ino)| mmap_cap_get(sb, ino)),
-            _ => None,
-        }
-    } else { None };
+    // What was punched, zeroed or moved in a mapped file drops out of every mapping (the next touch faults the file's page
+    // in). Also when the call failed: it may have done a part. Nothing is lost by dropping too much: stores are in the
+    // cached page, and a private page that was written stays.
+    const KEEP_SIZE: usize = 1;
+    const MOVES: usize = 0x08 | 0x20; // COLLAPSE_RANGE, INSERT_RANGE: everything behind the offset
+    let punched = match file.mounted() {
+        Some((port, id)) if mode & !KEEP_SIZE != 0 => mmap_caps_get(port, id as u64),
+        _ => [None; 2],
+    };
     let msg = make_vfs_msg(vfs::VFS_FALLOCATE, &[fd as u64, mode as u64, offset as u64, len as u64]);
-    let r = vfs_reply_val(&vfs::handle(&msg, pid));
-    if let Some(cap) = punch_cap {
-        if r == 0 {
-            let from = (offset as u64).saturating_add(4095) & !4095;
-            let to = (offset as u64).saturating_add(len as u64) & !4095;
-            sched::zap_backing_all(cap, 0, from, to);
-        }
+    let r = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
+    for cap in punched.into_iter().flatten() {
+        let from = (offset as u64).saturating_add(4095) & !4095;
+        let to = if mode & MOVES != 0 { u64::MAX } else { (offset as u64).saturating_add(len as u64) & !4095 };
+        sched::zap_cached_key_all(exec_file_key(cap), from, to);
         mmap_file_ref(cap, false);
     }
     r
@@ -6484,28 +6511,17 @@ fn sys_arch_prctl(code: usize, addr: usize) -> isize {
 
 fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     if addr == 0 || len == 0 { return -22; }
-    // PROT_EXEC on a mapping of a file from a noexec mount: EPERM.
-    if prot & 4 != 0
-        && with_current_address_space_mut(|as_| as_.range_noexec_mount(addr, len)) == Some(true) {
-        return -1;
-    }
-    if prot & 2 != 0
-        && with_current_address_space_mut(|as_| as_.range_nomaywrite(addr, len)) == Some(true) {
-        return -13; // EACCES
-    }
-    // A split that cannot get a VMA slot (table full / heap exhausted) is ENOMEM,
-    // reported before the protection changes.
     let a0 = addr & !(4096 - 1);
     let e0 = a0.saturating_add((len + 4095) & !4095);
-    if with_current_address_space_mut(|as_| as_.reserve_vma_slots(a0, e0)) == Some(false) { return -12; }
-    let ok = with_current_address_space_mut(|as_| as_.mprotect(addr, len, prot as u32));
-    match ok {
-        Some(true)  =>  0,
-        // A false return is EINVAL unless the slots it needed vanished since the check above (race): ENOMEM.
-        Some(false) if with_current_address_space_mut(|as_| as_.reserve_vma_slots(a0, e0)) == Some(false) => -12,
-        Some(false) => -22, // EINVAL
-        None        => -1,
-    }
+    // One hold for the checks and the change: another thread may put a mapping with other limits there in between.
+    with_current_address_space_mut(|as_| {
+        // PROT_EXEC on a mapping of a file from a noexec mount: EACCES (mmap itself says EPERM).
+        if prot & 4 != 0 && as_.range_noexec_mount(addr, len) { return -13; }
+        if prot & 2 != 0 && as_.range_nomaywrite(addr, len) { return -13; }
+        // A split that cannot get a VMA slot (table full / heap exhausted) is ENOMEM, reported before the protection changes.
+        if !as_.reserve_vma_slots(a0, e0) { return -12; }
+        if as_.mprotect(addr, len, prot as u32) { 0 } else { -22 } // EINVAL
+    }).unwrap_or(-1)
 }
 
 /// `madvise(2)`. MADV_DONTNEED really drops the pages (see
@@ -8734,6 +8750,18 @@ fn sigpipe_if(fd: usize, r: isize, flags: usize) -> isize {
 /// something else while it waited (`vfs::fd_moved`): begin again. Never returned to user space.
 const FD_MOVED: isize = -1012;
 
+/// A call on the file `fd` names now: `f` works on that file to its end, also when another thread closes the number
+/// meanwhile and it (or the file's place in a server's table) goes to something else.
+fn on_file(fd: usize, f: impl Fn(u32, &vfs::FileRef) -> isize) -> isize {
+    let pid = current_pid();
+    loop {
+        let file = vfs::fd_ref(pid, fd);
+        if file.is_none() { return -9; }
+        let r = f(pid, &file);
+        if r != -9 || !vfs::fd_moved(pid, fd, &file) { return r; }
+    }
+}
+
 /// `held`: the caller (writev) holds the position and append locks; the open file, and `PosGuard::append_arg`.
 fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::FileRef, u64)>) -> isize {
     let count = rw_clamp(buf_ptr, count);
@@ -10255,9 +10283,7 @@ fn vfs_open_resolved(path_ptr: usize, flags: usize, mode: usize) -> isize {
     const O_TRUNC: usize = 0o1000;
     if fd >= 0 && flags & O_TRUNC != 0 {
         if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = vfs::vfs_get_node_kind(pid, fd as usize) {
-            if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
-                .and_then(|(sb, ino)| mmap_cap_get(sb, ino))
-            {
+            for cap in mmap_caps_get(port, file_id as u64).into_iter().flatten() {
                 sched::zap_backing_all(cap, 0, 0, u64::MAX);
                 mmap_file_ref(cap, false);
             }
@@ -13433,9 +13459,8 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
 }
 
 fn sys_fchmod(fd: usize, mode: usize) -> isize {
-    let pid = current_pid();
     let msg = make_vfs_msg(vfs::VFS_FCHMOD, &[fd as u64, mode as u64]);
-    vfs_reply_val(&vfs::handle(&msg, pid))
+    on_file(fd, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file)))
 }
 
 /// fchmodat2(dirfd, path, mode, flags): fchmodat with the flags argument the
@@ -13545,6 +13570,7 @@ fn sys_setxattr(
         vfs::VFS_SETXATTR
     };
     let msg = make_vfs_msg(tag, &[arg0, kname.as_ptr() as u64, kval.as_ptr() as u64, size as u64, flags as u64]);
+    if is_fd { return on_file(target, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file))); }
     vfs_reply_val(&vfs::handle(&msg, pid))
 }
 
@@ -13638,6 +13664,7 @@ fn sys_removexattr(target: usize, name: usize, is_fd: bool, nofollow: bool) -> i
         vfs::VFS_REMOVEXATTR
     };
     let msg = make_vfs_msg(tag, &[arg0, kname.as_ptr() as u64]);
+    if is_fd { return on_file(target, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file))); }
     vfs_reply_val(&vfs::handle(&msg, pid))
 }
 
@@ -13648,9 +13675,8 @@ fn sys_fchown(fd: usize, uid: usize, gid: usize) -> isize {
 
 /// fchown with ids already translated by `chown_kids`.
 fn fchown_kids(fd: usize, uid: usize, gid: usize) -> isize {
-    let pid = current_pid();
     let msg = make_vfs_msg(vfs::VFS_FCHOWN, &[fd as u64, uid as u64, gid as u64]);
-    vfs_reply_val(&vfs::handle(&msg, pid))
+    on_file(fd, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file)))
 }
 
 /// chown family ids are taken in the caller's namespace view; an id with no
@@ -13749,6 +13775,7 @@ fn utimens_send(tag: u64, target: u64, at: (i64, i64, bool), mt: (i64, i64, bool
     if at.2 || mt.2 { flags |= vfs::UTIMENS_EXPLICIT; }
     let pid = current_pid();
     let msg = make_vfs_msg(tag, &[target, at.0 as u64, at.1 as u64, mt.0 as u64, mt.1 as u64, flags]);
+    if tag == vfs::VFS_FUTIMENS { return on_file(target as usize, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file))); }
     vfs_reply_val(&vfs::handle(&msg, pid))
 }
 
@@ -15841,9 +15868,10 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
 
     // File-range ioctls (lane fsrange): chattr flags, FIEMAP and the reflink family on a regular file.
     if matches!(cmd, 0x8008_6601 | 0x4008_6602 | 0xc020_660b | 0x4004_9409 | 0x4020_940d | 0xc018_9436) {
-        if let Some(vfs::VnodeKind::MountedFile { .. } | vfs::VnodeKind::TmpFile { .. }) = vfs::vfs_get_node_kind(pid, fd) {
+        let file = vfs::fd_ref(pid, fd);
+        if file.regular_flags().is_some() {
             let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);
-            return vfs_reply_val(&vfs::handle(&msg, pid));
+            return vfs_reply_val(&vfs::handle_held(&msg, pid, &file));
         }
     }
 
@@ -15873,8 +15901,10 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     if !is_evdev && !is_drm && fd < net_server::SOCK_FD_BASE && cmd != 0x541B && cmd != 0x5450 && cmd != 0x5451 {
         if let Some(vfs::VnodeKind::MountedFile { port, .. }) = vfs::vfs_get_node_kind(pid, fd) {
             if vfs::fuse_port(port) {
+                let file = vfs::fd_ref(pid, fd);
+                if file.mounted().map_or(true, |(p, _)| !vfs::fuse_port(p)) { return -9; } // closed since
                 let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);
-                return vfs_reply_val(&vfs::handle(&msg, pid));
+                return vfs_reply_val(&vfs::handle_held(&msg, pid, &file));
             }
         }
     }
