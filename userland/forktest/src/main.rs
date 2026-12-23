@@ -1245,7 +1245,16 @@ unsafe fn test_clone_files_exec_share() -> bool {
             execve(b"/bin/forktest\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
             _exit(99);
         }
-        if reap_code(owner) != 0 { bad += 1; }
+        let rc = reap_code(owner);
+        if rc != 0 {
+            bad += 1;
+            // Which check it was: the exit codes above, 255 for an end without one.
+            let mut l = *b"  round 00: code 000\n";
+            let (r, c) = (round as u8, rc as u8);
+            (l[8], l[9]) = (b'0' + r / 10, b'0' + r % 10);
+            (l[17], l[18], l[19]) = (b'0' + c / 100, b'0' + c / 10 % 10, b'0' + c % 10);
+            write(1, l.as_ptr() as *const c_void, l.len());
+        }
     }
     report(name, bad == 0)
 }

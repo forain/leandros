@@ -223,8 +223,9 @@ static PI_QUEUED: AtomicUsize = AtomicUsize::new(0);
 /// What a wait needs besides a plain slot.
 enum Extra<'a> {
     None,
-    /// FUTEX_LOCK_PI: the task that has the lock.
-    Owner(u32),
+    /// FUTEX_LOCK_PI: the task that has the lock. The caller may have kept a slot
+    /// of an earlier wait (see [`end_wait`]).
+    Owner(u32, bool),
     /// An `EXT_WAITERS` slot, counted for this user.
     Ext(&'a WaitAux, u32),
 }
@@ -335,12 +336,31 @@ impl FutexTable {
     }
 
     /// Free the slot that task `pid` kept on the PI lock `key` (see [`end_wait`]).
-    fn leave(&mut self, key: &FutexKey, pid: u32) {
+    /// False if there is none.
+    fn leave(&mut self, key: &FutexKey, pid: u32) -> bool {
         let mut i = self.head[bucket(key)];
         while i != NIL {
             let cur = i as usize;
             i = self.next[cur];
-            if self.slot[cur].is_some_and(|w| w.pid == pid && w.pi & PI_LOCKER != 0 && w.key == *key) { self.free(cur); }
+            if self.slot[cur].is_some_and(|w| w.pid == pid && w.pi & PI_LOCKER != 0 && w.key == *key) {
+                self.free(cur);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Free the slot that task `pid` kept, whatever its key: `key`, if the mapping of
+    /// the lock is still the same. A task keeps one slot at most.
+    fn leave_kept(&mut self, key: Option<&FutexKey>, pid: u32) {
+        if key.is_some_and(|k| self.leave(k, pid)) { return; }
+        for k in 0..self.used.len() {
+            let mut bits = self.used[k];
+            while bits != 0 {
+                let i = k * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if self.slot[i].is_some_and(|w| w.pid == pid && w.pi & PI_LOCKER != 0) { self.free(i); return; }
+            }
         }
     }
 
@@ -472,9 +492,10 @@ pub const FUTEX_HANDOFF: isize = 1;
 /// [`futex_wait_intr`] for FUTEX_LOCK_PI: the waiter is a candidate for
 /// [`futex_unlock_pi`]'s hand-off, and returns [`FUTEX_HANDOFF`] when it got
 /// the lock that way. `owner` has the lock; the wait ends with 0 when it dies.
-pub fn futex_wait_pi(uaddr: usize, expected: u32, deadline: Option<u64>, private: bool, owner: u32) -> isize {
+/// `kept`: the call has waited before. It ends with [`futex_pi_leave`].
+pub fn futex_wait_pi(uaddr: usize, expected: u32, deadline: Option<u64>, private: bool, owner: u32, kept: bool) -> isize {
     match futex_key(uaddr, private) {
-        Ok(key) => wait_key(key, uaddr, expected, deadline, None, PI_LOCKER, Extra::Owner(owner)),
+        Ok(key) => wait_key(key, uaddr, expected, deadline, None, PI_LOCKER, Extra::Owner(owner, kept)),
         Err(e)  => e,
     }
 }
@@ -510,6 +531,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
     // again instead of returning a spurious 0 — Linux's `goto retry` in
     // futex_wait. The value re-check on the next pass still ends it with
     // EAGAIN if the word moved meanwhile.
+    let mut kept = matches!(extra, Extra::Owner(_, true));
     loop { unsafe {
         let pid = current_pid();
         // A wall-clock deadline is re-read every pass (a clock step may
@@ -532,7 +554,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
                     Some(i) => i,
                     None    => return -11, // table full — let the caller retry
                 },
-                Extra::Owner(o) => match { tbl.leave(&key, pid); tbl.insert(w) } {
+                Extra::Owner(o, _) => match { if kept { tbl.leave_kept(Some(&key), pid); } kept = true; tbl.insert(w) } {
                     Some(i) => {
                         PI_QUEUED.fetch_add(1, Ordering::SeqCst);
                         PI_OWNER[i].store(o, Ordering::Relaxed);
@@ -558,7 +580,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
         let mut current = crate::uaccess::load_user_u32(uaddr);
         // The owner of a PI lock that died before the slot was there woke nobody.
         let mut gone = false;
-        if let Extra::Owner(o) = extra { if !owner_alive(o) { gone = true; current = None; } }
+        if let Extra::Owner(o, _) = extra { if !owner_alive(o) { gone = true; current = None; } }
 
         // ── Phase 3: commit ────────────────────────────────────────────────
         let handing = {
@@ -889,19 +911,12 @@ fn end_wait(tbl: &mut FutexTable, idx: usize, pid: u32, claimed: bool) {
     if w.pi == PI_LOCKER || (w.pi == PI_REQUEUED && claimed && w.handoff == 0) { w.woken = true; } else { tbl.free(idx); }
 }
 
-/// The caller's FUTEX_LOCK_PI, which has waited, ends: free the slot it kept. By
-/// the task, not by the key, as the lock's mapping may have changed.
-pub fn futex_pi_leave() {
+/// The caller's FUTEX_LOCK_PI on `uaddr`, which has waited, ends: free the slot it
+/// kept.
+pub fn futex_pi_leave(uaddr: usize, private: bool) {
     let pid = current_pid();
-    let mut tbl = FUTEX_TABLE.lock();
-    for k in 0..tbl.used.len() {
-        let mut bits = tbl.used[k];
-        while bits != 0 {
-            let i = k * 64 + bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if tbl.slot[i].is_some_and(|w| w.pid == pid && w.pi & PI_LOCKER != 0) { tbl.free(i); }
-        }
-    }
+    let key = futex_key(uaddr, private);
+    FUTEX_TABLE.lock().leave_kept(key.ok().as_ref(), pid);
 }
 
 /// Wake up to `n` tasks waiting on `uaddr` (a non-private futex, or a kernel
@@ -1401,10 +1416,8 @@ pub fn futex_requeue_pi(uaddr: usize, uaddr2: usize, max: u32, private: bool) ->
             continue;
         };
         let parked = t.state == TaskState::Blocked && t.blocked_futex != 0;
-        if parked {
-            t.blocked_futex = uaddr2;
-            tbl.rekey(cur, key2, uaddr2);
-        }
+        if parked { t.blocked_futex = uaddr2; }
+        tbl.rekey(cur, key2, uaddr2);
         if let Some(slot) = tbl.slot[cur].as_mut() {
             slot.pi = PI_REQUEUED;
             PI_QUEUED.fetch_add(1, Ordering::SeqCst);
