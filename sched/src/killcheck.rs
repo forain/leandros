@@ -9,6 +9,7 @@
 //! * `forkwait <tgid> <ms>`: its forks sleep before the child is in the run queue, in turn on a wait queue and a semaphore;
 //! * `forkyield <tgid> <ms>`: its forks take a counted lock, yield, let go and yield, over and over; and the killer of the
 //!   group waits 1 ms between its look at a member and the mark;
+//! * `forkhold <tgid> <ms>`: its forks sleep in a `must_finish` section;
 //! * `killwake <tgid>`: wake whoever is left on that wait queue and semaphore.
 //!
 //! With nothing armed a fork, a kill and an exit pay the one load of `asfree::any_armed`.
@@ -24,6 +25,7 @@ static ENTERED: AtomicU64 = AtomicU64::new(0);
 static TGID: AtomicU32 = AtomicU32::new(0);
 static UNTIL: AtomicU64 = AtomicU64::new(0);
 static YIELD: AtomicBool = AtomicBool::new(false);
+static HOLD: AtomicBool = AtomicBool::new(false);
 static WQ: KWaitQueue = KWaitQueue::new();
 static SEM: KSemaphore = KSemaphore::new(0);
 
@@ -55,7 +57,11 @@ pub(crate) fn fork_point(tgid: Pid) {
     if !armed_for(tgid) || !crate::irqctx::can_sleep() { return; }
     let until = UNTIL.load(Relaxed);
     let n = ENTERED.fetch_add(1, Relaxed);
-    if YIELD.load(Relaxed) {
+    if HOLD.load(Relaxed) {
+        crate::ksync::must_finish_begin();
+        while crate::monotonic_ns() < until { crate::kthread::sleep_ns(10_000_000); }
+        crate::ksync::must_finish_end();
+    } else if YIELD.load(Relaxed) {
         while crate::monotonic_ns() < until {
             crate::ksync::must_finish_begin();
             crate::yield_now("killcheck");
@@ -79,9 +85,10 @@ pub(crate) fn kill_gap(tgid: Pid) {
     }
 }
 
-fn arm(tgid: Pid, ms: Option<u64>, yields: bool) -> i32 {
+fn arm(tgid: Pid, ms: Option<u64>, yields: bool, hold: bool) -> i32 {
     let Some(ms) = ms.filter(|ms| (1..=MAX_MS).contains(ms)) else { return -22 };
     YIELD.store(yields, Relaxed);
+    HOLD.store(hold, Relaxed);
     UNTIL.store(crate::monotonic_ns().saturating_add(ms * 1_000_000), Relaxed);
     TGID.store(tgid, Relaxed);
     0
@@ -90,8 +97,9 @@ fn arm(tgid: Pid, ms: Option<u64>, yields: bool) -> i32 {
 /// A command of this file, or None.
 pub(crate) fn control(verb: Option<&str>, tgid: Pid, arg: Option<u64>) -> Option<i32> {
     Some(match verb? {
-        "forkwait" => arm(tgid, arg, false),
-        "forkyield" => arm(tgid, arg, true),
+        "forkwait" => arm(tgid, arg, false, false),
+        "forkyield" => arm(tgid, arg, true, false),
+        "forkhold" => arm(tgid, arg, false, true),
         "killwake" => {
             WQ.wake_all();
             for _ in 0..64 { if SEM.has_waiters() { SEM.up(); } }
@@ -103,6 +111,9 @@ pub(crate) fn control(verb: Option<&str>, tgid: Pid, arg: Option<u64>) -> Option
 }
 
 pub(crate) fn render(s: &mut alloc::string::String) {
+    let left = UNTIL.load(Relaxed).saturating_sub(crate::monotonic_ns()) / 1_000_000;
+    let hold = if HOLD.load(Relaxed) && left > 0 { TGID.load(Relaxed) } else { 0 };
+    let _ = writeln!(s, "kill_hold_for {}\nkill_hold_left_ms {}", hold, left);
     let _ = writeln!(s, "kill_stale_nodes {}\nkill_pinned_reaped {}\nkill_fork_waits {}",
                      STALE_NODES.load(Relaxed), PINNED_REAPED.load(Relaxed), ENTERED.load(Relaxed));
 }

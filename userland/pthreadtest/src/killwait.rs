@@ -4,6 +4,8 @@
 //!   nodes are on their kernel stacks: freed with a node still linked, the next wake walks freed memory;
 //! * `killwait_lock`: threads that take and let go of a counted lock while the killer looks at them: none may be reaped with
 //!   the lock held. The kernel widens the window (`forkyield`), and the test needs a second CPU to hit it;
+//! * `killwait_other_pid`: a process ends at once while an unrelated one, whose pid differs by a multiple of 4096, sits in a
+//!   section that a kill waits for;
 //! * `killwait_flock`, `killwait_setlkw`, `killwait_recv`: kill -9 of a process that waits for a file lock or for a message
 //!   on a kernel port;
 //! * `killwait_*_eintr`, `killwait_*_restart`: a handled signal in a wait for a file lock, without and with SA_RESTART.
@@ -14,9 +16,9 @@ use super::*;
 use core::ptr::{read_volatile, write_volatile};
 
 #[cfg(target_arch = "x86_64")]
-pub mod nr { pub const KILL: i64 = 62; pub const FLOCK: i64 = 73; pub const CLONE: i64 = 56; pub const EXIT_GROUP: i64 = 231; pub const FCNTL: i64 = 72; pub const GETPID: i64 = 39; }
+pub mod nr { pub const KILL: i64 = 62; pub const FLOCK: i64 = 73; pub const CLONE: i64 = 56; pub const EXIT_GROUP: i64 = 231; pub const FCNTL: i64 = 72; pub const GETPID: i64 = 39; pub const GETTID: i64 = 186; }
 #[cfg(target_arch = "aarch64")]
-pub mod nr { pub const KILL: i64 = 129; pub const FLOCK: i64 = 32; pub const CLONE: i64 = 220; pub const EXIT_GROUP: i64 = 94; pub const FCNTL: i64 = 25; pub const GETPID: i64 = 172; }
+pub mod nr { pub const KILL: i64 = 129; pub const FLOCK: i64 = 32; pub const CLONE: i64 = 220; pub const EXIT_GROUP: i64 = 94; pub const FCNTL: i64 = 25; pub const GETPID: i64 = 172; pub const GETTID: i64 = 178; }
 const PORT_SEND: i64 = 511;
 const PORT_RECV: i64 = 512;
 const PORT_CREATE: i64 = 514;
@@ -140,6 +142,57 @@ unsafe fn test_lock() -> bool {
     report(b"killwait_lock\0", ok && waits >= ROUNDS as i64 && bad == 0)
 }
 
+/// The kernel's lock counts used to be shared by pids that differ by a multiple of this.
+const OLD_INDEX: i64 = 4096;
+static mut TID: i64 = 0;
+
+extern "C" fn sleeper(_arg: *mut c_void) -> *mut c_void {
+    unsafe { write_volatile(core::ptr::addr_of_mut!(TID), syscall(nr::GETTID)); }
+    loop { unsafe { usleep(100_000); } }
+}
+
+/// A process with a thread exits at once although another process, whose pid differs from the thread's by a multiple of
+/// `OLD_INDEX`, sits in a section that a kill waits for.
+unsafe fn test_other_pid() -> bool {
+    let holder = fork();
+    if holder == 0 {
+        while !armed_hold() { usleep(5_000); }
+        if syscall(nr::CLONE, 17i64, 0i64, 0i64, 0i64, 0i64) == 0 { syscall(nr::EXIT_GROUP, 0i64); }
+        exit(0);
+    }
+    let (mut st, mut took, mut met) = (-1, -1, false);
+    for _ in 0..3 * OLD_INDEX {
+        let child = fork();
+        if child == 0 {
+            // Its thread gets the next pid.
+            if (syscall(nr::GETPID) + 1 - holder as i64) % OLD_INDEX != 0 { syscall(nr::EXIT_GROUP, 1i64); }
+            let mut t: pthread_t = core::ptr::null_mut();
+            if pthread_create(&mut t, core::ptr::null(), sleeper, core::ptr::null_mut()) != 0 { exit(2); }
+            while read_volatile(core::ptr::addr_of!(TID)) == 0 { usleep(1_000); }
+            if (read_volatile(core::ptr::addr_of!(TID)) - holder as i64) % OLD_INDEX != 0 { syscall(nr::EXIT_GROUP, 1i64); }
+            // The holder's fork begins its 2 s, then this process ends.
+            if !knob(b"forkhold", holder as i64, 2_000) { exit(3); }
+            usleep(200_000);
+            syscall(nr::EXIT_GROUP, 0i64);
+        }
+        if child < 0 { break; }
+        // Most end at once; the right one is timed from its own 200 ms.
+        if waitpid(child, &mut st, 0) == child && st == 0 {
+            met = true;
+            took = counter(KNOB, b"kill_hold_left_ms");
+            break;
+        }
+        if st != 1 << 8 { break; }
+    }
+    syscall(nr::KILL, holder as i64, 9i64);
+    waitpid(holder, &mut st, 0);
+    ll_print(b"killwait hold_left_ms=", took);
+    report(b"killwait_other_pid\0", met && took >= 500)
+}
+
+/// Has `forkhold` been written for this process?
+unsafe fn armed_hold() -> bool { counter(KNOB, b"kill_hold_for") == syscall(nr::GETPID) }
+
 /// Wait for the whole file `fd`: flock, or fcntl(F_SETLKW) for `posix`. 0 or -1, as the call.
 unsafe fn lock(fd: i32, posix: bool) -> i64 {
     if !posix { return syscall(nr::FLOCK, fd as i64, LOCK_EX); }
@@ -236,7 +289,7 @@ unsafe fn test_recv() -> bool {
 }
 
 pub unsafe fn test_killwait() -> bool {
-    let r = [test_nodes(), test_lock(), test_file_lock(false, b"killwait_flock\0"),
+    let r = [test_nodes(), test_lock(), test_other_pid(), test_file_lock(false, b"killwait_flock\0"),
              test_file_lock(true, b"killwait_setlkw\0"),
              test_lock_signal(false, false, b"killwait_flock_eintr\0"), test_lock_signal(false, true, b"killwait_flock_restart\0"),
              test_lock_signal(true, false, b"killwait_setlkw_eintr\0"), test_lock_signal(true, true, b"killwait_setlkw_restart\0"),

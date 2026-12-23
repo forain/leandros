@@ -57,7 +57,7 @@
 //!                           `AS_DROP_TGID` is set), and the leader of `tgid`
 //!                           waits `us` once before its final yield. Both
 //!                           disarm with `release <tgid>` or after 10 s.
-//!   `forkwait`, `forkyield`, `killwake`: see `killcheck.rs`.
+//!   `forkwait`, `forkyield`, `forkhold`, `killwake`: see `killcheck.rs`.
 //! `busyhold` is gated on the exit itself: the kernel observer takes `busy`
 //! (IRQs masked, like real holders) when the pid's exit has decided to close
 //! and keeps it until the closer of the SAME space is seen waiting
