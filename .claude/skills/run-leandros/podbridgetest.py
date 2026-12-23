@@ -17,7 +17,9 @@ Exit status 0 iff every check passed.
 import http.server
 import os
 import re
+import socket
 import socketserver
+import struct
 import sys
 import threading
 
@@ -33,6 +35,25 @@ class _S6(socketserver.ThreadingTCPServer):
     import socket as _so
     address_family = _so.AF_INET6
     daemon_threads = True
+
+
+class _D6(socketserver.ThreadingUDPServer):
+    """A DNS server for one answer: every question gets the AAAA record DNS6_ANSWER."""
+    address_family = socket.AF_INET6
+    daemon_threads = True
+
+
+DNS6_ANSWER = "2001:db8::6b17"
+
+
+class _Dh(socketserver.BaseRequestHandler):
+    def handle(self):
+        q, sock = self.request
+        end = q.find(b"\0", 12) + 5  # the name, type and class
+        if len(q) < 17 or end < 17 or end > len(q):
+            return
+        rr = b"\xc0\x0c" + struct.pack(">HHIH", 28, 1, 60, 16) + socket.inet_pton(socket.AF_INET6, DNS6_ANSWER)
+        sock.sendto(q[:2] + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0) + q[12:end] + rr, self.client_address)
 
 
 class _H(http.server.BaseHTTPRequestHandler):
@@ -64,6 +85,12 @@ def main():
         threading.Thread(target=srv6.serve_forever, daemon=True).start()
     except OSError:
         srv6, port6 = None, 0
+    try:
+        dsrv6 = _D6(("::", 0), _Dh)
+        dport6 = dsrv6.server_address[1]
+        threading.Thread(target=dsrv6.serve_forever, daemon=True).start()
+    except OSError:
+        dport6 = 0
     res = []
 
     def run(cmd, timeout=240):
@@ -71,6 +98,11 @@ def main():
         # Drop kernel log lines ([FORK], [SYSCALL] ...) interleaved on the console.
         lines = [l for l in r.get("output", "").splitlines() if not re.match(r"^(0x)*\[", l)]
         return r.get("rc"), "\n".join(lines)
+
+    def run_whole(cmd):
+        # The output in one write at the end: traceroute6 prints a hop in parts and waits in between, and a kernel log
+        # line in the middle of the hop made it unreadable.
+        return run(f"{cmd} >/tmp/pb.out 2>&1; r=$?; cat /tmp/pb.out; (exit $r)")
 
     def check(name, ok, detail=""):
         res.append(ok)
@@ -255,12 +287,25 @@ def main():
             print("podman_v6_ping_diag7: " + dg.strip().replace("\n", " | ")[:1200], flush=True)
             print("podman_v6_ping_diag4: " + dg.strip().replace("\n", " | "), flush=True)
             print("podman_v6_ping_diag3: " + dg.strip().replace("\n", " | ")[-300:], flush=True)
-        rc, out = run(f"podman run --rm --network pb6 {IMG} nslookup -type=AAAA example.com {dns6} 2>&1")
-        check6("podman_v6_dns_udp", rc == 0 and re.search(r"Address.*:.*:", out) is not None, f"rc={rc} " + out.strip()[-160:].replace("\n", " | "))
+        # UDP through NAT66 to a server of this test: needs no resolver of the machine that runs the VM.
+        if dport6 and v6ok:
+            rc, out = run_whole(f"podman run --rm --network pb6 {IMG} sh -c 'sleep 2; nslookup -type=AAAA example.com [{gw6}]:{dport6}'")
+            check6("podman_v6_udp", rc == 0 and DNS6_ANSWER in out, f"rc={rc} " + out.strip()[-160:].replace("\n", " | "))
+        # slirp's DNS address leads to an IPv6 resolver of that machine. If it has none, the same question from the host
+        # namespace gets no answer either, and there is nothing to test.
+        rc, out = run_whole(f"podman run --rm --network pb6 {IMG} sh -c 'sleep 2; nslookup -type=AAAA example.com {dns6}'")
+        dns_ok = rc == 0 and re.search(r"Address.*:.*:", out) is not None
+        rc2 = 0
+        if not dns_ok:
+            rc2, _ = run_whole(f"podman run --rm --network=host {IMG} nslookup -type=AAAA example.com {dns6}")
+        if rc2 != 0:
+            print(f"podman_v6_dns_udp: SKIP {dns6} does not answer the host namespace either")
+        else:
+            check6("podman_v6_dns_udp", dns_ok, f"rc={rc} " + out.strip()[-160:].replace("\n", " | "))
         if port6 and v6ok:
             rc, out = run(f"podman run --rm --network pb6 {IMG} sh -c 'sleep 2; wget -T 10 -qO- http://[{gw6}]:{port6}/ | grep -q hello-from-host-podbridge' 2>&1")
             check6("podman_v6_tcp", rc == 0, f"rc={rc} " + out.strip()[-160:].replace("\n", " | "))
-        rc, out = run(f"podman run --rm --network pb6 --cap-add=NET_RAW {IMG} sh -c 'sleep 2; traceroute6 -n -m 1 -q 1 -w 4 2001:4860:4860::8888' 2>&1")
+        rc, out = run_whole(f"podman run --rm --network pb6 --cap-add=NET_RAW {IMG} sh -c 'sleep 2; traceroute6 -n -m 1 -q 1 -w 4 2001:4860:4860::8888'")
         # Time Exceeded for a forwarded flow (fwd6::time_exceeded) reaches traceroute6's raw ICMPv6 socket,
         # which never sent anything itself: the first hop prints an address.
         te_ok = re.search(r"^\s*1\s+[0-9a-f]+:[0-9a-f:]+\s", out, re.M) is not None
@@ -268,7 +313,7 @@ def main():
         # Port Unreachable for a forwarded UDP flow (fwd6::icmp6_err_rx): traceroute6's UDP probe to a closed port on the
         # gateway (hop 1 is the bridge's Time Exceeded, hop 2 the NAT66'd probe the host refuses) comes back translated to
         # the container's addresses, or traceroute6 cannot match it to its probe and prints "*" for hop 2.
-        rc, out = run(f"podman run --rm --network pb6 --cap-add=NET_RAW {IMG} sh -c 'sleep 2; traceroute6 -n -m 2 -q 1 -w 4 {gw6}' 2>&1")
+        rc, out = run_whole(f"podman run --rm --network pb6 --cap-add=NET_RAW {IMG} sh -c 'sleep 2; traceroute6 -n -m 2 -q 1 -w 4 {gw6}'")
         # slirp answers from its link-local address, so the hop prints as fe80::2%N.
         pu = re.search(r"^\s*2\s+([0-9a-f]+:[0-9a-f:]+(?:%\S+)?)\s+\d", out, re.M)
         check6("podman_v6_port_unreach", pu is not None,
