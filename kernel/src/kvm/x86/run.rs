@@ -2,7 +2,7 @@
 use super::state::*;
 use super::*;
 use ::kvm::abi::exit as kx;
-use ::kvm::x86::emul::{self, CpuMode, Emul, Outcome, WalkEnv};
+use ::kvm::x86::emul::{self, CpuMode, Emul, KernelBudget, Outcome, WalkEnv};
 use ::kvm::x86::events;
 use ::kvm::x86::vmcb::{self, exit as xc, int_ctl, w3, VmcbSeg};
 use ::kvm::x86::walk::GuestPhys;
@@ -120,7 +120,10 @@ fn complete_pending(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmR
 }
 
 fn finish_emul(vm: &Arc<Vm>, st: &mut XState, run: *mut KvmRun, v: &Arc<Vcpu>, mut emul: Emul, mut regs: emul::Regs, mut o: Outcome) -> Flow {
+    // Over the budget the guest goes on from the registers reached so far: the run loop sees signals.
+    let mut budget = KernelBudget::default();
     loop {
+        if matches!(&o, Outcome::Io(req) if budget.stop_before(req)) { o = Outcome::Restart; }
         match o {
             Outcome::Done | Outcome::Restart => { st.apply_emul_regs(&regs); return Flow::Resume; }
             Outcome::Exception(e) => {
@@ -135,7 +138,7 @@ fn finish_emul(vm: &Arc<Vm>, st: &mut XState, run: *mut KvmRun, v: &Arc<Vcpu>, m
                 let isio = |gpa: u64| is_mmio(vm, gpa);
                 let mut env = WalkEnv { mem: &mut mem, cfg, is_mmio: &isio };
                 o = emul.resume(&mut regs, &mut env, 0);
-                continue;
+                budget.served(&req);
             }
             Outcome::Io(req) if !req.pio && apic_mmio(vm, st, req.addr) => {
                 let data = apic_mmio_access(vm, st, &req);
@@ -144,6 +147,7 @@ fn finish_emul(vm: &Arc<Vm>, st: &mut XState, run: *mut KvmRun, v: &Arc<Vcpu>, m
                 let isio = |gpa: u64| is_mmio(vm, gpa);
                 let mut env = WalkEnv { mem: &mut mem, cfg, is_mmio: &isio };
                 o = emul.resume(&mut regs, &mut env, data);
+                budget.served(&req);
             }
             Outcome::Io(req) => {
                 st.apply_emul_regs(&regs);
@@ -473,7 +477,8 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -
         xc::IRET => { st.nmi_masked = false; st.vmcb().control.intercepts[vmcb::W3] &= !w3::IRET; Flow::Resume }
         xc::XSETBV => {
             let val = (st.gpr(2) << 32) | (st.gpr(0) & 0xffff_ffff);
-            if st.gpr(1) as u32 != 0 || val & 1 == 0 || val & !::kvm::x86::cpuid::XCR0_SUPPORTED != 0 || (val & 4 != 0 && val & 2 == 0) {
+            // The intercept comes before the CPL check.
+            if st.vmcb().save.cpl != 0 || st.gpr(1) as u32 != 0 || !::kvm::x86::cpuid::xcr0_valid(val, host_xcr0()) {
                 st.queue_exception(13, Some(0));
             } else {
                 st.xcr0 = val;
@@ -503,7 +508,8 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -
         0x41 => { st.queue_exception(1, None); Flow::Resume }          // #DB: reflect
         0x51 => { st.queue_exception(17, Some(0)); Flow::Resume }      // #AC: reflect
         xc::INVALID => {
-            if st.unknown_msr_logged < 4 {
+            if st.invalid_logged < 4 {
+                st.invalid_logged += 1;
                 let chk = *st.vmcb();
                 serial_print_str(&alloc::format!("[KVM] VMEXIT_INVALID: {:?}\n", vmcb::check(&chk, st.maxphys() as u32, 8)));
             }
@@ -564,15 +570,18 @@ fn emulate(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -> Fl
         }
         Err(e) => {
             let rip = st.vmcb().save.rip;
-            serial_print_str(&alloc::format!("[KVM] emulation failed at rip {:#x}: {:?}\n", rip, e));
+            if st.emul_logged < 8 {
+                st.emul_logged += 1;
+                serial_print_str(&alloc::format!("[KVM] emulation failed at rip {:#x}: {:?}\n", rip, e));
+            }
             return internal_error(run, SUBERR_EMULATION, &[rip, 1]);
         }
     };
     let mut regs = regs;
     let isio = |gpa: u64| is_mmio(vm, gpa);
     let mut env = WalkEnv { mem: &mut mem, cfg, is_mmio: &isio };
-    let mut o = em.run(&mut regs, &mut env);
-    while matches!(o, Outcome::Restart) { o = em.run(&mut regs, &mut env); }
+    // Restart (a batch of a long REP is done) goes back into the guest, not round here.
+    let o = em.run(&mut regs, &mut env);
     finish_emul(vm, st, run, v, em, regs, o)
 }
 

@@ -267,6 +267,12 @@ pub fn excess_features(set: &[Entry], supported: &[Entry]) -> Vec<Excess> {
     out
 }
 
+/// May a guest XCR0 of `v` be loaded on a host whose own XCR0 is `host`? x87 always on, AVX only with SSE, and nothing the
+/// host kernel does not have enabled itself.
+pub fn xcr0_valid(v: u64, host: u64) -> bool {
+    v & 1 != 0 && v & !(XCR0_SUPPORTED & host) == 0 && !(v & 4 != 0 && v & 2 == 0)
+}
+
 /// Per-vCPU dynamic inputs of the guest CPUID filter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Dyn {

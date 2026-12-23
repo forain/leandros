@@ -76,7 +76,10 @@ pub struct XState {
     pub irq_pending: Option<u8>,
     pub pending: Pending,
     pub mce_cap: u64,
+    /// Log lines this vCPU has caused, a budget for each kind.
     pub unknown_msr_logged: u32,
+    pub invalid_logged: u32,
+    pub emul_logged: u32,
     pub mp_state: u32,
     pub fault_once: bool,
     /// The CPU saves the next RIP on instruction intercepts (NRIPS).
@@ -108,6 +111,8 @@ pub fn host_osxsave() -> bool {
     unsafe { core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)); }
     cr4 & (1 << 18) != 0
 }
+/// The XCR0 bits a guest may enable: what the host itself runs with (without XSAVE: x87 and SSE, stored only).
+pub fn host_xcr0() -> u64 { if host_osxsave() { xgetbv0() } else { 3 } }
 /// Mask of the XSAVE components the FP swap covers (x87, SSE, YMM_Hi128 where the host enabled AVX); 0 = FXSAVE only.
 pub fn fp_mask() -> u64 { if host_osxsave() { xgetbv0() & FP_MASK_ALL } else { 0 } }
 
@@ -120,6 +125,15 @@ pub unsafe fn fp_load(buf: *const u8) {
     let m = fp_mask();
     if m != 0 { core::arch::asm!("xrstor64 [{}]", in(reg) buf, in("eax") m as u32, in("edx") 0u32, options(nostack)); }
     else { core::arch::asm!("fxrstor64 [{}]", in(reg) buf, options(nostack)); }
+}
+
+/// The CPU's MXCSR_MASK (0 on CPUs from before DAZ).
+pub fn mxcsr_mask() -> u32 {
+    #[repr(C, align(16))]
+    struct Fx([u32; 128]);
+    let mut b = Fx([0; 128]);
+    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) b.0.as_mut_ptr(), options(nostack)); }
+    b.0[7]
 }
 
 pub fn rdtsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
@@ -136,7 +150,7 @@ impl XState {
             vmcb, iopm, msrpm, fp_guest, fp_host, hw: Hw(hw), cpuid: Vec::new(), msrs: MsrFile::new(&HostMsrs::default()),
             mf: MsrFeatures::default(), efer: 0, apic_base: 0xfee0_0900 | if id == 0 { 0 } else { 0 }, xcr0: 1, dr: [0; 4],
             tsc_khz: 0, tsc_adjust: 0, pv_time: 0, pv_ver: 0, pv_stamp: 0, pv_gen: 0, pv_dirty: false, guest_stopped: false, wall_gpa: 0, wall_dirty: false, ev: KvmVcpuEvents::default(), nmi_pending: 0, nmi_masked: false, irq_pending: None,
-            pending: Pending::None, mce_cap: msr::MCG_CTL_P | msr::DEFAULT_MCE_BANKS, unknown_msr_logged: 0,
+            pending: Pending::None, mce_cap: msr::MCG_CTL_P | msr::DEFAULT_MCE_BANKS, unknown_msr_logged: 0, invalid_logged: 0, emul_logged: 0,
             mp_state: KVM_MP_STATE_RUNNABLE, fault_once: false, nrips: true, id, halted: false, eoi_exit: None,
         });
         if let Some(c) = kenv::x86::caps() {
@@ -381,7 +395,7 @@ impl XState {
             };
         }
         match self.msrs.write(idx, val, host, &self.mf) {
-            Ok(Effect::Ibpb) => { unsafe { core::arch::asm!("wrmsr", in("ecx") 0x49u32, in("eax") 1u32, in("edx") 0u32, options(nomem, nostack)); } return Ok(()); }
+            Ok(Effect::Ibpb) => { if kenv::x86::caps().map_or(false, |c| c.ibpb) { unsafe { core::arch::asm!("wrmsr", in("ecx") 0x49u32, in("eax") 1u32, in("edx") 0u32, options(nomem, nostack)); } } return Ok(()); }
             Ok(Effect::None) => {
                 if idx == msr::MSR_SPEC_CTRL {
                     self.hw.0.spec_ctrl = val;
@@ -419,7 +433,8 @@ impl XState {
                     msr::MSR_FS_BASE => { if !canon(val) { return Err(()); } s.fs.base = val }
                     msr::MSR_GS_BASE => { if !canon(val) { return Err(()); } s.gs.base = val }
                     msr::MSR_KERNEL_GS_BASE => { if !canon(val) { return Err(()); } s.kernel_gs_base = val }
-                    msr::MSR_TSC_AUX => self.hw.0.tsc_aux = val,
+                    // AMD has no upper half: a write drops it (Linux too).
+                    msr::MSR_TSC_AUX => self.hw.0.tsc_aux = val as u32 as u64,
                     msr::MSR_SYSENTER_CS => s.sysenter_cs = val,
                     msr::MSR_SYSENTER_ESP => s.sysenter_esp = val,
                     msr::MSR_SYSENTER_EIP => s.sysenter_eip = val,

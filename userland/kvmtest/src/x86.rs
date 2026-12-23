@@ -1861,12 +1861,146 @@ unsafe fn ph_splitreplay() -> bool {
     pass(n, b"QEMU split-mode setup replayed: caps, SPLIT_IRQCHIP(24) (25 and late enable refused), 24 MSI routes, MP_STATE, GET/SET_LAPIC equal to Linux's reset pages, IRQ_LINE_STATUS")
 }
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 33] = [
+/// The MXCSR bits of this CPU: a guest image may use exactly these.
+fn mxcsr_mask() -> u32 {
+    #[repr(C, align(16))] struct Fx([u32; 128]);
+    let mut b = Fx([0; 128]);
+    unsafe { core::arch::asm!("fxsave64 ({})", in(reg) b.0.as_mut_ptr(), options(att_syntax, nostack)); }
+    if b.0[7] == 0 { 0xffbf } else { b.0[7] }
+}
+
+/// Values from the VMM that the host loads into its own registers.
+unsafe fn ph_hostregs() -> bool {
+    let n = b"hostregs";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, code!(g_basic_s, g_basic_e)) else { return false };
+    let mask = mxcsr_mask();
+    // A reserved MXCSR bit is refused. Every bit the CPU has is accepted.
+    static mut BUF: [u32; 1024] = [0; 1024];
+    let buf = core::ptr::addr_of_mut!(BUF) as *mut u32;
+    if ioctl(x.vcpu, KVM_GET_XSAVE_, buf) != 0 { return fail(n, b"GET_XSAVE errno", errno() as u64); }
+    for bit in 0..32 {
+        buf.add(6).write(1 << bit);
+        let rc = ioctl(x.vcpu, KVM_SET_XSAVE_, buf);
+        if mask & (1 << bit) != 0 { if rc != 0 { return fail(n, b"SET_XSAVE refuses a valid MXCSR bit", bit); } }
+        else if rc != -1 || errno() != EINVAL_ { return fail(n, b"SET_XSAVE accepts a reserved MXCSR bit", bit); }
+    }
+    buf.add(6).write(0x1f80);
+    if ioctl(x.vcpu, KVM_SET_XSAVE_, buf) != 0 { return fail(n, b"SET_XSAVE errno", errno() as u64); }
+    let mut f: Fpu = core::mem::zeroed();
+    ioctl(x.vcpu, KVM_GET_FPU, &mut f as *mut Fpu);
+    f.mxcsr = 0xffff_ffff;
+    if ioctl(x.vcpu, KVM_SET_FPU, &f as *const Fpu) != 0 { return fail(n, b"SET_FPU errno", errno() as u64); }
+    ioctl(x.vcpu, KVM_GET_FPU, &mut f as *mut Fpu);
+    if f.mxcsr != mask { return fail(n, b"MXCSR after SET_FPU of all ones is not the CPU's mask", f.mxcsr as u64); }
+    let mut m = Msrs { n: 1, pad: 0, e: [MsrEnt { index: 0xc000_0103, res: 0, data: u64::MAX }; 8] };
+    if ioctl(x.vcpu, KVM_SET_MSRS, &mut m as *mut Msrs) != 1 { return fail(n, b"SET_MSRS(TSC_AUX)", errno() as u64); }
+    ioctl(x.vcpu, KVM_GET_MSRS, &mut m as *mut Msrs);
+    if m.e[0].data != 0xffff_ffff { return fail(n, b"TSC_AUX keeps 32 bits", m.e[0].data); }
+    // All of it is loaded for the guest here.
+    if !expect_io(n, &x, b"guest with these values", 0x80, true, 1) { return false; }
+    pass(n, b"SET_XSAVE takes exactly the MXCSR bits of the CPU, SET_FPU drops the others, TSC_AUX has 32 bits, the guest runs with them")
+}
+
+/// XSETBV is a kernel instruction: at CPL 3 it is #GP, and the guest's XCR0 stays.
+unsafe fn ph_xsetbvcpl() -> bool {
+    let n = b"xsetbvcpl";
+    if core::arch::x86_64::__cpuid(1).ecx & (1 << 27) == 0 { return skip(n, b"the host does not use XSAVE"); }
+    for cpl in [0u8, 3] {
+        let kvm = open_kvm();
+        if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+        // xsetbv; out %al, $0x80; hlt. No IDT: the #GP ends in a shutdown.
+        let Some(x) = setup_x(n, kvm, &[0x0f, 0x01, 0xd1, 0xe6, 0x80, 0xf4]) else { return false };
+        if !long_regs(&x) { return fail(n, b"long-mode sregs errno", errno() as u64); }
+        let p = x.ram as *mut u64;
+        for t in [0x3000, 0x4000, 0x5000] { *p.add(t / 8) |= 4; } // user pages
+        let mut s: Sregs = core::mem::zeroed();
+        ioctl(x.vcpu, KVM_GET_SREGS, &mut s as *mut Sregs);
+        s.cr4 |= 1 << 18;
+        s.cs.dpl = cpl; s.cs.selector = 8 | cpl as u16;
+        s.ss.dpl = cpl; s.ss.selector = 16 | cpl as u16;
+        if ioctl(x.vcpu, KVM_SET_SREGS, &s as *const Sregs) != 0 { return fail(n, b"SET_SREGS errno", errno() as u64); }
+        let mut c: Xcrs = core::mem::zeroed();
+        c.n = 1; c.x[0].value = 3;
+        if ioctl(x.vcpu, KVM_SET_XCRS, &c as *const Xcrs) != 0 { return fail(n, b"SET_XCRS errno", errno() as u64); }
+        let mut r = get_regs(&x);
+        r.rax = 1; r.rcx = 0; r.rdx = 0; r.rflags = 0x3002; // IOPL 3: the OUT works at either level
+        ioctl(x.vcpu, KVM_SET_REGS, &r as *const Regs);
+        if cpl == 0 {
+            if !expect_io(n, &x, b"XSETBV at CPL 0", 0x80, true, 1) { return false; }
+            ioctl(x.vcpu, KVM_GET_XCRS, &mut c as *mut Xcrs);
+            if c.x[0].value != 1 { return fail(n, b"XCR0 after XSETBV at CPL 0", c.x[0].value); }
+        } else if !expect(n, &x, b"XSETBV at CPL 3 (want a shutdown by #GP)", X_SHUTDOWN) { return false; }
+        close(kvm);
+    }
+    pass(n, b"XSETBV sets XCR0 at CPL 0 and is #GP at CPL 3")
+}
+
+/// A long REP string on a device the kernel serves itself: KVM_RUN still answers signals.
+unsafe fn ph_repdev() -> bool {
+    let n = b"repdev";
+    const DEV: u64 = 1 << 39;  // 512 GiB of guest addresses, every page the LAPIC page
+    const MEM: u64 = 2 << 39;  // 512 GiB of guest addresses, every page the RAM page 0x20000
+    const COUNT: u64 = 1 << 36;
+    const KVM_IOEVENTFD_: usize = 0x4040_ae79;
+    #[repr(C)] struct IoEv { datamatch: u64, addr: u64, len: u32, fd: c_int, flags: u32, pad: [u8; 36] }
+    signal(SIGUSR1, on_usr1 as *const () as usize);
+    // (step, code, RSI, RDI, bytes per iteration)
+    let cases: [(&[u8], [u8; 3], u64, u64, u64); 4] = [
+        (b"REP STOS to the LAPIC page", [0xf3, 0xab, 0xf4], 0, DEV, 4),
+        (b"REP MOVS from the LAPIC page to RAM", [0xf3, 0xa5, 0xf4], DEV, MEM, 4),
+        (b"REP MOVS from the LAPIC page to itself", [0xf3, 0xa5, 0xf4], DEV, DEV, 4),
+        (b"REP OUTS to an ioeventfd", [0xf3, 0x6e, 0xf4], MEM, 0, 1),
+    ];
+    for (step, code, rsi, rdi, sz) in cases {
+        let kvm = open_kvm();
+        if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+        let Some((vm, ram, xs)) = split_vm(n, kvm, &code, 1) else { return false };
+        let x = xs[0].as_ref().unwrap();
+        if !long_regs(x) { return fail(n, b"long-mode sregs errno", errno() as u64); }
+        let p = ram as *mut u64;
+        for (slot, t, leaf) in [(1usize, 0x10000u64, 0xfee0_0000u64 | 0x13), (2, 0x13000, 0x20000 | 3)] {
+            p.add(0x3000 / 8 + slot).write(t | 3);
+            for (lvl, e) in [(0u64, t + 0x1000 | 3), (1, t + 0x2000 | 3), (2, leaf)] {
+                for i in 0..512 { p.add((t + lvl * 0x1000) as usize / 8 + i).write(e); }
+            }
+        }
+        let fd = eventfd(0, EFD_NONBLOCK);
+        let e = IoEv { datamatch: 0, addr: 0x99, len: 1, fd, flags: 2, pad: [0; 36] }; // PIO
+        if ioctl(vm, KVM_IOEVENTFD_, &e as *const IoEv) != 0 { return fail(n, b"IOEVENTFD errno", errno() as u64); }
+        let mut r = get_regs(x);
+        r.rax = 0; r.rcx = COUNT; r.rdx = 0x99; r.rsi = rsi; r.rdi = rdi;
+        ioctl(x.vcpu, KVM_SET_REGS, &r as *const Regs);
+        let mut left = COUNT;
+        for _ in 0..2 {
+            KICK_TARGET = pthread_self();
+            let mut t = 0usize;
+            pthread_create(&mut t, null(), kick_thread, null_mut());
+            let t0 = now_ns();
+            let (rc, e) = xrun(x);
+            let dt = (now_ns() - t0) / 1_000_000;
+            pthread_join(t, null_mut());
+            if rc != -1 || e != EINTR_ { Line::new().s(step).flush(); return fail(n, b"KVM_RUN after SIGUSR1 (want EINTR), exit reason", exit_reason(x) as u64); }
+            if dt > 1500 { Line::new().s(step).flush(); return fail(n, b"ms until the signal ended KVM_RUN", dt); }
+            // Registers of a whole number of iterations.
+            let g = get_regs(x);
+            let done = COUNT - g.rcx;
+            if g.rcx >= left || g.rip != CODE { Line::new().s(step).flush(); return fail(n, b"no progress, or RIP moved; RCX", g.rcx); }
+            if (rsi != 0 && g.rsi != rsi + done * sz) || (rdi != 0 && g.rdi != rdi + done * sz) { Line::new().s(step).flush(); return fail(n, b"RSI/RDI do not match RCX, iterations", done); }
+            left = g.rcx;
+        }
+        close(fd); close(x.vcpu); close(vm); close(kvm);
+    }
+    pass(n, b"a signal ends KVM_RUN in REP STOS/MOVS on the LAPIC page and REP OUTS to an ioeventfd with 2^36 iterations, registers consistent")
+}
+
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 36] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
     (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
     (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
     (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi), (b"splitreplay", ph_splitreplay),
-    (b"specctrl", ph_specctrl),
+    (b"specctrl", ph_specctrl), (b"hostregs", ph_hostregs), (b"xsetbvcpl", ph_xsetbvcpl), (b"repdev", ph_repdev),
 ];
 

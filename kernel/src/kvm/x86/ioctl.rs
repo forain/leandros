@@ -136,7 +136,7 @@ fn fpu_set(st: &XState, f: &KvmFpu) {
     b[6..8].copy_from_slice(&f.last_opcode.to_le_bytes());
     b[8..16].copy_from_slice(&f.last_ip.to_le_bytes());
     b[16..24].copy_from_slice(&f.last_dp.to_le_bytes());
-    b[24..28].copy_from_slice(&(f.mxcsr & 0xffbf).to_le_bytes());
+    b[24..28].copy_from_slice(&(f.mxcsr & ::kvm::x86::xsave::mxcsr_mask_or_default(mxcsr_mask())).to_le_bytes());
     for i in 0..8 { b[32 + i * 16..48 + i * 16].copy_from_slice(&f.fpr[i]); }
     for i in 0..16 { b[160 + i * 16..176 + i * 16].copy_from_slice(&f.xmm[i]); }
     // x87 and SSE state is now live in the area.
@@ -182,7 +182,8 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
             let mut buf = [0u8; 4096];
             if unsafe { ua::copy_from_user(buf.as_mut_ptr(), arg, 4096) } != 0 { return Some(-EFAULT); }
             let bv = u64::from_le_bytes(buf[512..520].try_into().unwrap());
-            if bv & !::kvm::x86::xsave::SUPPORTED_XFEATURES != 0 { return Some(-EINVAL); }
+            let mxcsr = u32::from_le_bytes(buf[24..28].try_into().unwrap());
+            if !::kvm::x86::xsave::loadable(mxcsr, bv, mxcsr_mask(), fp_mask()) { return Some(-EINVAL); }
             buf[520..576].fill(0); // XCOMP_BV and the reserved header: standard format only
             unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), st.fp_guest.va(), 4096); }
             0
@@ -195,7 +196,7 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
         KVM_SET_XCRS => match rd::<KvmXcrs>(arg) {
             Ok(x) => {
                 for e in x.xcrs.iter().take(x.nr_xcrs.min(16) as usize) {
-                    if e.xcr != 0 || e.value & !cpuid::XCR0_SUPPORTED != 0 || e.value & 1 == 0 || (e.value & 4 != 0 && e.value & 2 == 0) { return Some(-EINVAL); }
+                    if e.xcr != 0 || !cpuid::xcr0_valid(e.value, host_xcr0()) { return Some(-EINVAL); }
                     st.xcr0 = e.value;
                     if st.hw.0.xcr0 != 0 { st.hw.0.xcr0 = e.value; }
                 }
@@ -212,6 +213,11 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
             if n != 0 && unsafe { ua::copy_from_user(k.as_mut_ptr() as *mut u8, arg + 8, n as usize * core::mem::size_of::<KvmCpuidEntry2>()) } != 0 { return Some(-EFAULT); }
             let t: Vec<Entry> = k.iter().map(|e| Entry { function: e.function, index: e.index, flags: e.flags, eax: e.eax, ebx: e.ebx, ecx: e.ecx, edx: e.edx }).collect();
             st.mf = msr::MsrFeatures::from_cpuid(&t);
+            // Without SPEC_CTRL in the host the value is only stored, any combination is harmless.
+            if kenv::x86::caps().map_or(false, |c| c.spec_ctrl) {
+                let ebx = if host_cpuid(0x8000_0000, 0)[0] >= 0x8000_0008 { host_cpuid(0x8000_0008, 0)[1] } else { 0 };
+                st.mf.limit_to_host(ebx);
+            }
             st.cpuid = t;
             0
         }

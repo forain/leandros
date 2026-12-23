@@ -83,6 +83,14 @@ The x86 backend (`kernel/src/kvm/x86/`, world switch in `arch/x86_64/src/kvm/{sv
 - **`VIRT_SPEC_CTRL` / VIRT_SSBD** (Fn8000_0008 EBX[25], offered when the host has `SPEC_CTRL.SSBD`): bit 2 of MSR `0xC001011F` is ORed into the `SPEC_CTRL` the guest runs with, and is never visible in the guest's own `SPEC_CTRL`. A guest that uses both at once loses its own SSBD bit if it clears VIRT_SSBD later (Linux guests pick one).
 - **`kvm.srso=ibpb_exit|off`** (kernel command line, **default `ibpb_exit`**): IBPB on every #VMEXIT, issued in `vmrun.s` right after the host state is back and before any host return can run on guest-trained predictors. Zen 3/4 are SRSO-affected and this kernel has no safe-RET return thunks, so the per-exit IBPB is what protects the host.
 
+### Values the host loads for a guest
+
+Values of the guest and the VMM that the host loads into registers are checked first: an FP image (`KVM_SET_XSAVE`, `KVM_SET_FPU`) must have an MXCSR and an XSTATE_BV this CPU can load; the `SPEC_CTRL` and `PRED_CMD` bits are those the host CPU has, whatever `KVM_SET_CPUID2` says; `TSC_AUX` keeps 32 bits. XCR0 (`XSETBV` and `KVM_SET_XCRS`) may hold only components the host itself has enabled, and `XSETBV` works at CPL 0 only.
+
+A REP string instruction on a device inside the kernel (LAPIC page, ioeventfd) goes back to the run loop after 64 device accesses, reads and writes together (one more if the 64th was the read of a `MOVS` or `OUTS`), and after 1024 iterations on RAM. The registers then stand between two iterations. So the longest work between two checks for a signal does not depend on the guest's count (`emul::KernelBudget`).
+
+Guest tests: `kvmtest hostregs`, `xsetbvcpl`, `repdev`.
+
 ### Trust model
 
 - **Default (`ibpb_exit`)**: guests are treated as untrusted. A guest cannot steer the host's or another guest's indirect branches or returns through predictor state it trained. Use this for anything that runs code you do not control.

@@ -164,6 +164,16 @@ impl MsrFeatures {
         m
     }
 
+    /// Drop the speculation controls the host CPU does not have (`ebx` = the host's Fn8000_0008 EBX).
+    pub fn limit_to_host(&mut self, ebx: u32) {
+        self.ibpb &= ebx & (1 << 12) != 0;
+        self.ibrs &= ebx & (1 << 14) != 0;
+        self.stibp &= ebx & (1 << 15) != 0;
+        self.ssbd &= ebx & (1 << 24) != 0;
+        self.psfd &= ebx & (1 << 28) != 0;
+        self.virt_ssbd &= ebx & (1 << 24) != 0; // the host turns it into SPEC_CTRL.SSBD
+    }
+
     fn spec_ctrl_mask(&self) -> u64 {
         (if self.ibrs { SPEC_CTRL_IBRS } else { 0 }) | (if self.stibp { SPEC_CTRL_STIBP } else { 0 })
             | (if self.ssbd { SPEC_CTRL_SSBD } else { 0 }) | (if self.psfd { SPEC_CTRL_PSFD } else { 0 })

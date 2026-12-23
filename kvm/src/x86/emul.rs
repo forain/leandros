@@ -525,6 +525,31 @@ enum Pend {
     Retire,
 }
 
+/// Device accesses of one instruction that may be served inside the kernel before the vCPU loop gets control back.
+pub const MAX_KERNEL_ACCESSES: u32 = 64;
+
+/// Bounds the work of one REP string instruction on devices inside the kernel (LAPIC page, ioeventfd)
+/// between two returns to the vCPU loop.
+#[derive(Default)]
+pub struct KernelBudget {
+    n: u32,
+    /// The last access was a read: a write that follows may store its value, and going back would read twice.
+    read: bool,
+}
+
+impl KernelBudget {
+    /// Go back to the vCPU loop instead of performing `req`? Only where the registers stand at the start of an
+    /// iteration, so the guest can execute the instruction again from there.
+    pub fn stop_before(&self, req: &IoReq) -> bool {
+        self.n >= MAX_KERNEL_ACCESSES && !(req.write && self.read)
+    }
+    /// `req` was served inside the kernel.
+    pub fn served(&mut self, req: &IoReq) {
+        self.n = self.n.saturating_add(1);
+        self.read = !req.write;
+    }
+}
+
 /// A decoded instruction plus the progress needed to resume after an I/O exit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Emul {
