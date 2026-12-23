@@ -18,7 +18,7 @@ use crate::mt76::op;
 /// BAR0 is 1 MiB and every register offset the driver uses is below that.
 const BAR_MIN: u64 = 0x10_0000;
 
-struct Bar {
+pub struct Bar {
     va: usize,
 }
 
@@ -44,7 +44,7 @@ impl Mmio for Bar {
     }
 }
 
-struct LowPages;
+pub struct LowPages;
 
 impl Pages for LowPages {
     fn alloc(&mut self, order: usize) -> Option<u32> {
@@ -103,7 +103,7 @@ fn open(f: &PciFunction) -> Option<Bar> {
     Some(Bar { va })
 }
 
-type RealDev = Dev<Bar, PagePool<LowPages>>;
+pub type RealDev = Dev<Bar, PagePool<LowPages>>;
 
 fn run(d: &mut RealDev, stage: Stage, patch: &[u8], ram: &[u8]) -> Result<(), op::OpErr> {
     if stage == Stage::Identify {
@@ -125,6 +125,44 @@ fn run(d: &mut RealDev, stage: Stage, patch: &[u8], ram: &[u8]) -> Result<(), op
     kmod_rt::kinfo!("mt7921: scan: {} BSS ({} on 2.4 GHz, {} on 5 GHz), strongest {} dBm",
         l.len(), on(1, 14), on(32, 177), l.iter().map(|b| b.rssi).max().unwrap_or(0));
     Ok(())
+}
+
+/// The function the card in use sits on, for `off`.
+static CARD: spin::Mutex<Option<PciFunction>> = spin::Mutex::new(None);
+
+/// Off the bus: no DMA after this, so its pages may go back.
+pub fn off() {
+    if let Some(f) = CARD.lock().take() {
+        f.set_bus_master(false);
+    }
+}
+
+/// The card with its firmware running, for `net.rs`. On an error it is handed back.
+pub fn bring_up(dev: &PciDevice, patch: &[u8], ram: &[u8]) -> Option<(RealDev, op::HwInfo)> {
+    if cfg!(not(target_arch = "x86_64")) {
+        kmod_rt::kerr!("mt7921: only for machines with DMA-coherent memory (x86_64)");
+        return None;
+    }
+    let f = dev.function();
+    let Some(bar) = open(&f) else {
+        kmod_rt::kerr!("mt7921: BAR0 not usable");
+        return None;
+    };
+    f.enable_mem_and_bus_master();
+    let mut d = Dev::new(bar, PagePool::new(LowPages), Layout::default());
+    *CARD.lock() = Some(f);
+    match op::bring_up(&mut d, patch, ram) {
+        Ok(info) => {
+            kmod_rt::kinfo!("{}", info.proc_line());
+            Some((d, info))
+        }
+        Err(e) => {
+            let end = op::shutdown(&mut d);
+            off();
+            kmod_rt::kerr!("mt7921: bring-up failed: {:?}, hand-back {:?}", e, end);
+            None
+        }
+    }
 }
 
 /// One trial on the real card. The module never stays loaded after it.

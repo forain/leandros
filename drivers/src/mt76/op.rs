@@ -68,6 +68,8 @@ pub struct HwInfo {
     pub fw_build: String,
     /// Patch build date (patch header).
     pub patch_build: String,
+    /// Spatial streams (1 or 2), one antenna each.
+    pub nss: u8,
 }
 
 impl HwInfo {
@@ -128,8 +130,16 @@ pub fn run_firmware<B: Mmio, P: DmaPool>(d: &mut Dev<B, P>, patch: &[u8], ram: &
     let rep = d.mcu_cmd(mcu::mcu_ce_query(ce::GET_NIC_CAPAB), &[])?;
     let cap = mcu::parse_nic_capab(&rep.payload).map_err(|e| OpErr::Dma(DmaErr::Mcu(e)))?;
     let mac = cap.mac_addr.ok_or(OpErr::NoMac)?;
-    let info = HwInfo { chip, rev, mac, fw_ver: trim(&rinfo.fw_ver), fw_build: trim(&rinfo.build_date), patch_build: trim(&pinfo.build_date) };
+    let info = HwInfo { chip, rev, mac, fw_ver: trim(&rinfo.fw_ver), fw_build: trim(&rinfo.build_date), patch_build: trim(&pinfo.build_date), nss: nss(&cap) };
     Ok((info, cap))
+}
+
+/// `mt76_connac_mcu_parse_phy_cap`: the fifth byte counts the streams; a card that names none has two.
+fn nss(cap: &mcu::NicCapab) -> u8 {
+    match cap.phy.as_ref().and_then(|p| p.get(4)) {
+        Some(1) => 1,
+        _ => 2,
+    }
 }
 
 /// `mt792x_load_firmware` waits 1500 ms for the firmware; one poll is 1 ms on the real bus.
@@ -222,6 +232,21 @@ pub fn world_channels() -> Vec<(u8, u8)> {
     (1..=13).map(|c| (1, c)).chain(five.map(|c| (2, c))).collect()
 }
 
+/// `__mt7921_start`: the MAC on, the channel list, the receive path on channel 1, and a receive
+/// filter that passes what is addressed to us (the firmware's own default).
+fn start_mac<B: Mmio, P: DmaPool>(d: &mut Dev<B, P>, nss: u8) -> Result<(), OpErr> {
+    d.mcu_cmd(mcu::mcu_ext_cmd(ext::MAC_INIT_CTRL), &mcu::mac_enable(0, true))?;
+    set_world_domain(d)?;
+    d.mcu_cmd(mcu::mcu_ext_cmd(ext::SET_RX_PATH), &mcu::rx_path(1, 0, chains(nss)))?;
+    d.mcu_send(mcu::mcu_ce_cmd(ce::SET_RX_FILTER), &mcu::rx_filter(1 << 31), false)?;
+    Ok(())
+}
+
+/// The antenna mask for a number of streams.
+pub fn chains(nss: u8) -> u8 {
+    (1u8 << nss.clamp(1, 2)) - 1
+}
+
 /// The station interface (`bss_idx`, `omac_idx`, ... all 0).
 pub const STA_VIF: VifLink = VifLink { bss_idx: 0, omac_idx: 0, band_idx: 0, wmm_idx: 0, link_idx: 0 };
 
@@ -231,7 +256,7 @@ pub const STA_VIF: VifLink = VifLink { bss_idx: 0, omac_idx: 0, band_idx: 0, wmm
 pub fn bring_up<B: Mmio, P: DmaPool>(d: &mut Dev<B, P>, patch: &[u8], ram: &[u8]) -> Result<HwInfo, OpErr> {
     let (info, cap) = run_firmware(d, patch, ram)?;
     init_hardware(d, ram, &cap)?;
-    set_world_domain(d)?;
+    start_mac(d, info.nss)?;
     // add_interface: the station's own device and BSS records.
     d.mcu_cmd(mcu::mcu_uni_cmd(uni::DEV_INFO_UPDATE), &mcu::uni_dev_info(&STA_VIF, &info.mac, true))?;
     d.mcu_cmd(mcu::mcu_uni_cmd(uni::BSS_INFO_UPDATE), &mcu::uni_bss_basic_sta(&STA_VIF, 19, true))?;
@@ -295,17 +320,43 @@ pub fn parse_beacon(f: &[u8], chan: u8, rssi: i8) -> Option<Bss> {
 /// Most BSSs one scan keeps.
 const MAX_BSS: usize = 256;
 
-/// `mt76_connac_mcu_hw_scan` and its completion: start an offloaded scan,
-/// collect beacons and probe responses until the firmware's SCAN_DONE with our
-/// sequence number. After `polls` pauses without it the scan is cancelled and
-/// the call fails. `seq` is the interface's scan sequence number. Frames of
-/// other types are dropped (there is no connection yet); other MCU events stay
-/// queued in `d.unsol`.
+/// `scan_frames` with the BSSs of the beacons and probe responses as the result.
 pub fn hw_scan<B: Mmio, P: DmaPool>(d: &mut Dev<B, P>, seq: &mut u8, req: &mcu::ScanReq, polls: u32) -> Result<Vec<Bss>, OpErr> {
+    let mut out: Vec<Bss> = Vec::new();
+    scan_frames(d, seq, req, polls, &|| false, &mut |f, chan, rssi| {
+        let Some(b) = parse_beacon(f, chan, rssi) else { return };
+        match out.iter().position(|o| o.bssid == b.bssid && o.chan == b.chan) {
+            Some(i) => {
+                let o = &mut out[i];
+                if b.rssi > o.rssi || (o.ssid().is_empty() && !b.ssid().is_empty()) {
+                    *o = b;
+                }
+            }
+            None if out.len() < MAX_BSS => out.push(b),
+            None => {}
+        }
+    })?;
+    Ok(out)
+}
+
+/// `mt76_connac_mcu_hw_scan` and its completion: start an offloaded scan and
+/// give `heard` every frame (with channel and dBm) until the firmware's
+/// SCAN_DONE with our sequence number. After `polls` pauses without it, or
+/// when `stop` says so, the scan is cancelled and the call fails (`stop`: with
+/// `Ok(false)`). `seq` is the interface's scan sequence number. Other MCU
+/// events stay queued in `d.unsol`.
+pub fn scan_frames<B: Mmio, P: DmaPool>(
+    d: &mut Dev<B, P>,
+    seq: &mut u8,
+    req: &mcu::ScanReq,
+    polls: u32,
+    stop: &dyn Fn() -> bool,
+    heard: &mut dyn FnMut(&[u8], u8, i8),
+) -> Result<bool, OpErr> {
     *seq = (*seq + 1) & 0x7f;
     let id = *seq | (STA_VIF.band_idx << 7);
     d.mcu_send(mcu::mcu_ce_cmd(ce::START_HW_SCAN), &mcu::hw_scan(id, STA_VIF.bss_idx, req), false)?;
-    let mut out: Vec<Bss> = Vec::new();
+    let mut stopped = false;
     for _ in 0..polls {
         d.irq_poll();
         d.service_rx();
@@ -315,28 +366,25 @@ pub fn hw_scan<B: Mmio, P: DmaPool>(d: &mut Dev<B, P>, seq: &mut u8, req: &mcu::
                 continue;
             }
             let rssi = rx.rssi.map_or(-128, |r| r[0].max(r[1]));
-            let Some(b) = parse_beacon(rx.frame(&p), rx.chfreq, rssi) else { continue };
-            match out.iter().position(|o| o.bssid == b.bssid && o.chan == b.chan) {
-                Some(i) => {
-                    let o = &mut out[i];
-                    if b.rssi > o.rssi || (o.ssid().is_empty() && !b.ssid().is_empty()) {
-                        *o = b;
-                    }
-                }
-                None if out.len() < MAX_BSS => out.push(b),
-                None => {}
-            }
+            heard(rx.frame(&p), rx.chfreq, rssi);
         }
         if let Some(i) = d.unsol.iter().position(|e| mcu::parse_scan_done(e) == Some(id)) {
             d.unsol.remove(i);
-            return Ok(out);
+            return Ok(true);
         }
         if d.fw_assert {
             return Err(DmaErr::FwAssert.into());
         }
+        if stop() {
+            stopped = true;
+            break;
+        }
         d.r.bus.pause();
     }
     d.mcu_send(mcu::mcu_ce_cmd(ce::CANCEL_HW_SCAN), &mcu::cancel_hw_scan(id), false)?;
+    if stopped {
+        return Ok(false);
+    }
     Err(DmaErr::PollTimeout("scan done").into())
 }
 

@@ -10,6 +10,8 @@ and are staged for x86_64 only). The default build and the images of the tree un
   shutdown  `kmodctl rmmod mt7921` succeeds, the console says `mt7921: shutdown clean (driver-own, DMA cleanup,
             WFSYS reset, firmware-own)`, the line is gone from /proc/net/wifi and the netif from /proc/net/nic
   re-probe  load + unload again: the chip came back from the reset (the warm-reset property of design 2.1 step 8)
+  radio     a second boot with `mt7921.sim=1 mt7921.net=1`: the mock's radio is registered with the connection
+            manager, and rmmod ends the manager and hands the card back, twice
   whole run no panic / oops / data abort / Zombie in the console log
 Usage: mt7921simtest.py [arch]   (default $LEANDROS_TEST_ARCH; aarch64 is build-only: no firmware is staged there)
 """
@@ -129,6 +131,22 @@ def main():
         check("console reports a clean shutdown (own, DMA cleanup, WFSYS reset, firmware-own) per unload", n_clean >= 2, f"seen {n_clean}")
         bad = [l for l in log.splitlines() if re.search(r"panic|PANIC|Oops|Data abort|ZOMBIE|STALE REACHED", l)]
         check("no panic / oops / data abort / Zombie in the console log", not bad, "; ".join(bad[:3]))
+
+        d("stop", timeout=60)
+        r = subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), img, "mt7921.sim=1 mt7921.net=1"],
+                           capture_output=True, text=True, errors="replace")
+        check("radio: kernel command line set", r.returncode == 0, r.stderr[-300:])
+        up = d("start", arch, timeout=300)[0] == 0 and d("login", "root", "root", "180", timeout=400)[0] == 0
+        check("radio: boot and login", up)
+        for i in (1, 2) if up else ():
+            o = run("kmodctl load mt7921; echo LD_RC=$?; sleep 3; cat /proc/net/nic | grep -a mt7921; echo NIC_END", 150)
+            check(f"radio load #{i}: rc 0", "LD_RC=0" in o, o.strip()[-200:])
+            check(f"radio load #{i}: the radio runs", re.search(r"mt7921_state: (up|scanning)", o) is not None, o.strip()[-300:])
+            o = run("kmodctl rmmod mt7921; echo RM_RC=$?; n=$(grep '^mt7921 ' /proc/modules | wc -l); echo LISTED=$((n))", 150)
+            check(f"radio unload #{i}: rmmod rc 0 and gone", "RM_RC=0" in o and "LISTED=0" in o, o.strip()[-200:])
+        log = d("log", timeout=60)[1]
+        bad = [l for l in log.splitlines() if re.search(r"panic|PANIC|Oops|Data abort|ZOMBIE|STALE REACHED|shutdown FAILED", l)]
+        check("radio: clean console log", not bad, "; ".join(bad[:3]))
     finally:
         try:
             d("stop", timeout=60)

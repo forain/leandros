@@ -714,6 +714,7 @@ dependencies = [
  "kmod-kapi",
  "kmod-rt",
  "leandros-lib",
+ "netctl-abi",
  "spin",
 ]
 

@@ -29,11 +29,11 @@
 //! Anything the host does wrong is recorded as a `SimErr` (read them with
 //! `errors()`), never panics: tests assert the list is empty.
 //!
-//! Not modelled yet (later lanes extend it with their own tests): the RXV
-//! rate bits of RX frames (RCPI only; `RxExtra::prxv0` can set them), beacon
-//! offload, TXS (TX status) packets, the 802.11 HT/VHT/HE IEs of an association response, and
-//! the PSK / SAE / EAPOL authenticator side of the air (plug `wifi_sim`'s in
-//! through the `Air` trait in the lane that has the data path, `mtconn`).
+//! Not modelled: the RXV rate bits of RX frames (RCPI only; `RxExtra::prxv0`
+//! can set them), beacon offload, TXS (TX status) packets, encryption (the air
+//! sees frames as the host queued them; `deliver` hands over decrypted ones),
+//! and an access point's side of a handshake (the tests plug one in through
+//! the `Air` trait).
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -654,6 +654,8 @@ pub struct Sim<M: DmaMem> {
     dl: Option<Download>,
     dl_bytes_total: u64,
     cur_chan: u8,
+    /// The operating channel of the BSS, 0 = none.
+    bss_chan: u8,
 
     dev: Option<DevState>,
     bss: BTreeMap<u8, BssState>,
@@ -755,6 +757,10 @@ pub struct RxExtra {
     /// `SEC_MODE` = CCMP and the PN, most significant byte first (the
     /// hardware block holds it reversed: block byte `i` = `pn[5 - i]`).
     pub ccmp_pn: Option<[u8; 6]>,
+    /// `RXD1.KEY_ID` of a decrypted frame.
+    pub key_id: u8,
+    /// `RXD4.PAYLOAD_FORMAT`: 3 first, 2 middle, 1 last subframe of an A-MSDU.
+    pub amsdu: u8,
     /// GROUP_2: TSF timestamp.
     pub timestamp: Option<u32>,
     /// Unicast to me (`RXD3.ADDR_TYPE = U2M`).
@@ -793,7 +799,7 @@ pub fn mk_rx_frame_ext(frame: &[u8], rssi: i8, chan: u8, x: &RxExtra) -> Vec<u8>
         hdr.extend_from_slice(&g);
     }
     if let Some(pn) = x.ccmp_pn {
-        rxd1 |= RXD1_GROUP_1 | (CIPHER_AES_CCMP << 16);
+        rxd1 |= RXD1_GROUP_1 | (CIPHER_AES_CCMP << 16) | (x.key_id as u32 & 3) << 21;
         let mut g = [0u8; 16];
         for i in 0..6 {
             g[i] = pn[5 - i];
@@ -821,6 +827,7 @@ pub fn mk_rx_frame_ext(frame: &[u8], rssi: i8, chan: u8, x: &RxExtra) -> Vec<u8>
     hdr[4..8].copy_from_slice(&rxd1.to_le_bytes());
     hdr[8..12].copy_from_slice(&rxd2.to_le_bytes());
     hdr[12..16].copy_from_slice(&rxd3.to_le_bytes());
+    hdr[16..20].copy_from_slice(&(x.amsdu as u32 & 3).to_le_bytes());
     let mut b = hdr;
     b.extend_from_slice(frame);
     b
@@ -865,6 +872,7 @@ impl<M: DmaMem> Sim<M> {
             dl: None,
             dl_bytes_total: 0,
             cur_chan: 0,
+            bss_chan: 0,
             dev: None,
             bss: BTreeMap::new(),
             sta: BTreeMap::new(),
@@ -1064,6 +1072,11 @@ impl<M: DmaMem> Sim<M> {
     pub fn inject_beacon_loss(&mut self, bss_idx: u8) {
         let ev = mk_event(mcu::event::BSS_BEACON_LOSS, 0, 0, 0, 0, &[bss_idx, 1, 0, 0, 0, 0, 0, 0]);
         self.push_event(ev);
+    }
+
+    /// A received packet as the hardware builds it (`mk_rx_frame_ext`).
+    pub fn inject_rx(&mut self, pkt: Vec<u8>) {
+        self.push_frame(pkt);
     }
 
     // ---- events and RX ------------------------------------------------------------
@@ -1288,6 +1301,7 @@ impl<M: DmaMem> Sim<M> {
         self.free_q.clear();
         self.tokens.clear();
         self.cur_chan = 0;
+        self.bss_chan = 0;
     }
 
     // ---- download accounting (ROM) ------------------------------------------------------
@@ -1714,8 +1728,12 @@ impl<M: DmaMem> Sim<M> {
         let bss_idx = p[0];
         let tl = self.tlvs(p, 4);
         for (tag, t) in tl {
+            if tag == mcu::UNI_BSS_INFO_RLM && t.len() >= 16 {
+                self.bss_chan = t[4];
+                self.cur_chan = t[4];
+            }
             if tag != mcu::UNI_BSS_INFO_BASIC {
-                continue; // RLM/HE/QoS/... accepted once their lanes build them
+                continue; // the others change nothing here
             }
             if t.len() < 32 {
                 self.errors.push(SimErr::BadTlv { tag });
@@ -1771,7 +1789,8 @@ impl<M: DmaMem> Sim<M> {
                             return self.fail("STA_REC moves a station to another BSS");
                         }
                     }
-                    if conn_state == mcu::CONN_STATE_PORT_SECURE && s.conn_state == mcu::CONN_STATE_DISCONNECT {
+                    // Linux creates a station as PORT_SECURE at once, marked as new.
+                    if conn_state == mcu::CONN_STATE_PORT_SECURE && s.conn_state == mcu::CONN_STATE_DISCONNECT && extra & mcu::EXTRA_INFO_NEW == 0 {
                         return self.fail("PORT_SECURE before CONNECT");
                     }
                     if conn_state == mcu::CONN_STATE_DISCONNECT && extra & mcu::EXTRA_INFO_NEW == 0 {
@@ -1792,6 +1811,10 @@ impl<M: DmaMem> Sim<M> {
                     let Some(s) = st.as_mut() else { return self.fail("STA_REC state without a station record") };
                     s.state = t[8];
                 }
+                // The group station of the BSS has no BASIC record: its table entry makes it.
+                mcu::STA_REC_WTBL if t.len() >= 23 && t[5] == mcu::WTBL_RESET_AND_SET && self.bss.get(&bss_idx).map(|b| b.bmc_wlan_idx) == Some(wlan) => {
+                    st = Some(StaState { bss_idx, conn_type: mcu::CONNECTION_INFRA_BC, conn_state: mcu::CONN_STATE_CONNECT, aid: 0, peer: t[16..22].try_into().unwrap(), state: 0, keys: Vec::new() });
+                }
                 mcu::STA_REC_KEY_V2 => {
                     // struct sta_rec_sec: add, n_cipher, rsv[2], key[2] {cipher_id, cipher_len, key_id, key_len, key[32]}
                     if t.len() < 8 {
@@ -1802,7 +1825,8 @@ impl<M: DmaMem> Sim<M> {
                     if s.conn_state == mcu::CONN_STATE_DISCONNECT {
                         return self.fail("key install on a disconnected station");
                     }
-                    let (add, n) = (t[4] != 0, t[5] as usize);
+                    // `enum set_key_cmd`: SET_KEY is 0, DISABLE_KEY 1.
+                    let (add, n) = (t[4] == 0, t[5] as usize);
                     if n > 2 || t.len() < 8 + n * 36 {
                         self.errors.push(SimErr::BadTlv { tag });
                         return 22;
@@ -1863,6 +1887,7 @@ impl<M: DmaMem> Sim<M> {
                     Some(r) if r.bss_idx == t[4] && r.token == t[5] => {
                         self.roc = None;
                         self.timers.retain(|x| !matches!(x.act, Act::RocGrant { .. }));
+                        self.cur_chan = self.bss_chan;
                         0
                     }
                     _ => self.fail("ROC abort without a matching ROC"),

@@ -162,6 +162,19 @@ pub const fn band_reg(base0: u32, band: u32) -> u32 {
     base0 + band * 0x1_0000
 }
 pub const TMAC_CTCR0: u32 = 0x820e_40f4;
+/// CCK and OFDM timeouts: PLCP in bits 0-15, CCA in 16-31.
+pub const TMAC_CDTR: u32 = 0x820e_4090;
+pub const TMAC_ODTR: u32 = 0x820e_4094;
+/// EIFS bits 0-8, RIFS 10-14, SIFS 16-22, slot 24-30.
+pub const TMAC_ICR0: u32 = 0x820e_40a4;
+pub const AGG_ACR0: u32 = 0x820e_2084;
+pub const AGG_ACR_CFEND_RATE: u32 = 0x3fff;
+/// `MT792x_CFEND_RATE_DEFAULT` (OFDM 24M) and `_11B` (long preamble 11M).
+pub const CFEND_RATE_DEFAULT: u32 = 0x49;
+pub const CFEND_RATE_11B: u32 = 0x03;
+pub const ARB_SCR: u32 = 0x820e_3080;
+pub const ARB_SCR_TX_DISABLE: u32 = 1 << 8;
+pub const ARB_SCR_RX_DISABLE: u32 = 1 << 9;
 pub const TMAC_CTCR0_INS_DDLMT_REFTIME: u32 = 0x3f;
 pub const TMAC_CTCR0_INS_DDLMT_EN: u32 = 1 << 17;
 pub const TMAC_CTCR0_INS_DDLMT_VHT_SMPDU_EN: u32 = 1 << 18;

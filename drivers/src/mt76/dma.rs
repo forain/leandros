@@ -696,8 +696,12 @@ impl<B: Mmio, P: DmaPool> Dev<B, P> {
         let len = ((d[1] & CTL_SD_LEN0) >> CTL_SD_LEN0_SHIFT) as usize;
         let more = d[1] & CTL_LAST_SEC0 == 0;
         let slot = self.rings[q as usize].as_ref().unwrap().slots[tail as usize];
-        let mut out = alloc::vec![0u8; len.min(slot.len as usize)];
-        if !self.pool.read(slot.buf as u64, &mut out) {
+        let mut out = Vec::new();
+        // Without memory the packet is lost, its buffer is not.
+        if out.try_reserve_exact(len.min(slot.len as usize)).is_ok() {
+            out.resize(len.min(slot.len as usize), 0);
+        }
+        if !out.is_empty() && !self.pool.read(slot.buf as u64, &mut out) {
             self.stats.dma_faults += 1;
             out.clear();
         }
@@ -723,11 +727,14 @@ impl<B: Mmio, P: DmaPool> Dev<B, P> {
     }
 
     /// Drain RX rings 0 (events), 4 (TX-free) and 2 (data) and dispatch like
-    /// `mt7921_queue_rx_skb`. Returns the number of packets handled.
+    /// `mt7921_queue_rx_skb`. Returns the number of packets handled, at most
+    /// `RX_BUDGET` per ring: a ring filled as fast as it is read must not hold
+    /// the caller.
     pub fn service_rx(&mut self) -> u32 {
         let mut n = 0;
         for q in [Q::RxMcu, Q::RxWa, Q::RxData] {
-            while let Some(p) = self.rx_dequeue(q) {
+            for _ in 0..RX_BUDGET {
+                let Some(p) = self.rx_dequeue(q) else { break };
                 n += 1;
                 if !p.is_empty() {
                     self.rx_dispatch(p);
@@ -752,7 +759,7 @@ impl<B: Mmio, P: DmaPool> Dev<B, P> {
                         self.tx_cleanup(Q::TxData, false);
                         for e in list {
                             let known = self.release_token(e.token);
-                            self.tx_done.push_back(TxDone { known, ..e });
+                            push_capped(&mut self.tx_done, TxDone { known, ..e }, TX_DONE_MAX);
                         }
                     }
                     Err(_) => self.stats.rx_dropped += 1,
@@ -765,22 +772,22 @@ impl<B: Mmio, P: DmaPool> Dev<B, P> {
                     return;
                 };
                 match mcu::classify_rx_event(&rxd) {
-                    RxClass::Response => self.res_q.push_back(p),
+                    RxClass::Response => { push_capped(&mut self.res_q, p, EVENTS_MAX); }
                     c => {
                         if (c == RxClass::Unsolicited && rxd.eid == event::COREDUMP) || (c == RxClass::UniUnsolicited && rxd.eid == event::UNI_COREDUMP) {
                             self.fw_assert = true;
                         }
-                        self.unsol.push_back(p);
+                        self.stats.rx_dropped += push_capped(&mut self.unsol, p, EVENTS_MAX) as u32;
                     }
                 }
             }
             PKT_TYPE_TXS => {
                 self.stats.rx_txs += 1;
-                self.txs.push_back(p);
+                push_capped(&mut self.txs, p, TXS_MAX);
             }
             PKT_TYPE_NORMAL | PKT_TYPE_NORMAL_MCU => {
                 self.stats.rx_frames += 1;
-                self.frames.push_back(p);
+                self.stats.rx_dropped += push_capped(&mut self.frames, p, FRAMES_MAX) as u32;
             }
             _ => self.stats.rx_dropped += 1,
         }
@@ -1042,6 +1049,8 @@ pub struct RxFrame {
     /// Hardware decrypted (`RX_FLAG_DECRYPTED`): `SEC_MODE != 0` and not CM/CLM.
     pub decrypted: bool,
     pub icv_err: bool,
+    /// The Michael check of a TKIP frame failed.
+    pub mic_err: bool,
     pub fcs_err: bool,
     pub hdr_trans: bool,
     /// `RXD4.PAYLOAD_FORMAT` (A-MSDU position).
@@ -1069,6 +1078,27 @@ impl RxFrame {
     pub fn frame<'a>(&self, pkt: &'a [u8]) -> &'a [u8] {
         &pkt[self.frame_off..self.frame_off + self.frame_len]
     }
+}
+
+/// Most packets one `service_rx` takes from one ring.
+const RX_BUDGET: usize = 1024;
+/// Most packets that wait for a reader; the oldest goes first.
+const FRAMES_MAX: usize = 4096;
+const EVENTS_MAX: usize = 256;
+const TXS_MAX: usize = 64;
+const TX_DONE_MAX: usize = 2 * TOKEN_SIZE;
+
+/// Append `v`; true when the oldest entry had to go, or `v` for want of memory.
+fn push_capped<T>(q: &mut VecDeque<T>, v: T, max: usize) -> bool {
+    let full = q.len() >= max;
+    if full {
+        q.pop_front();
+    }
+    if q.try_reserve(1).is_err() {
+        return true;
+    }
+    q.push_back(v);
+    full
 }
 
 pub const RXD1_BAND_IDX: u32 = 1 << 28;
@@ -1106,6 +1136,7 @@ pub fn parse_rx_normal(b: &[u8]) -> Result<RxFrame, DmaErr> {
         sec_mode,
         decrypted: sec_mode != 0 && !(cm || clm),
         icv_err: rxd1 & (1 << 25) != 0,
+        mic_err: rxd1 & (1 << 26) != 0,
         fcs_err: rxd1 & (1 << 27) != 0,
         hdr_trans,
         amsdu: (rxd4 & 3) as u8,

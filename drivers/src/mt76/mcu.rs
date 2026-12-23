@@ -19,8 +19,9 @@
 //! License (BSD-3-Clause-Clear): the full notice, conditions and disclaimer
 //! are in drivers/src/mt76/LICENSE.mt76 and apply to this file.
 //!
-//! The HE TLVs of STA_REC and BSS_INFO are in `wifi_he.rs`. Not yet covered:
-//! the 802.11 TXD, the rate power limits, scheduled scans and power save.
+//! The HE TLVs of STA_REC and BSS_INFO are in `wifi_he.rs`. The 802.11
+//! TXD is in `sta.rs`. Not covered: the rate power limits, scheduled scans and
+//! power save.
 
 use alloc::vec::Vec;
 
@@ -918,6 +919,28 @@ pub fn parse_clc_info(p: &[u8]) -> Option<u8> {
     p.get(8).copied()
 }
 
+/// `mt76_connac_mcu_set_mac_enable` (`EXT_CMD(MAC_INIT_CTRL)`).
+pub fn mac_enable(band: u8, enable: bool) -> Vec<u8> {
+    alloc::vec![enable as u8, band, 0, 0]
+}
+
+/// `mt7921_mcu_set_chan_info` as `EXT_CMD(SET_RX_PATH)`: 20 MHz on `ch`, `chains` the antenna
+/// mask, `band` the nl80211 number.
+pub fn rx_path(ch: u8, band: u8, chains: u8) -> Vec<u8> {
+    let mut o = alloc::vec![0u8; 76];
+    o[..5].copy_from_slice(&[ch, ch, CMD_CBW_20MHZ, chains.count_ones() as u8, chains]);
+    o[10] = band;
+    o
+}
+
+/// `mt7921_mcu_set_rxfilter` with a whole filter word (`CE_CMD(SET_RX_FILTER)`, not answered).
+pub fn rx_filter(fif: u32) -> Vec<u8> {
+    let mut o = alloc::vec![0u8; 68];
+    o[4] = 1;
+    o[8..12].copy_from_slice(&fif.to_le_bytes());
+    o
+}
+
 // ---- scan --------------------------------------------------------------------------
 
 /// What `hw_scan` asks for.
@@ -1050,6 +1073,57 @@ pub fn set_edca(bss_idx: u8, wmm_idx: u8, qos: bool, ac: &[Edca; 4]) -> Vec<u8> 
     o
 }
 
+/// `PHY_MODE_*` (`mt76_connac_get_phy_mode`).
+pub const PHY_MODE_A: u8 = 1 << 0;
+pub const PHY_MODE_B: u8 = 1 << 1;
+pub const PHY_MODE_G: u8 = 1 << 2;
+pub const PHY_MODE_GN: u8 = 1 << 3;
+pub const PHY_MODE_AN: u8 = 1 << 4;
+pub const PHY_MODE_AC: u8 = 1 << 5;
+
+/// The BSS a station joins (or leaves), for `uni_bss_link`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BssLink {
+    pub bssid: [u8; 6],
+    pub beacon_int: u16,
+    pub dtim: u8,
+    /// `PHY_MODE_*` of our own radio on this band.
+    pub phymode: u8,
+    /// `PHY_TYPE_*` of the same.
+    pub basic_phy: u8,
+    pub qos: bool,
+}
+
+/// `mt76_connac_mcu_uni_add_bss`, first message, station: BASIC and QBSS. The BSS stays active
+/// when the station leaves; only `conn_state` tells the two apart.
+pub fn uni_bss_link(v: &VifLink, wcid_idx: u16, b: &BssLink, connected: bool) -> Vec<u8> {
+    let mut o = uni_bss_basic_sta(v, wcid_idx, true);
+    o[16] = !connected as u8;
+    o[18..24].copy_from_slice(&b.bssid);
+    o[26..28].copy_from_slice(&b.beacon_int.to_le_bytes());
+    o[28] = b.dtim;
+    o[29] = b.phymode;
+    o[32..34].copy_from_slice(&(b.basic_phy as u16).to_le_bytes());
+    o.extend_from_slice(&bss_qos(b.qos));
+    o
+}
+
+pub const UNI_BSS_INFO_BCNFT: u16 = 22;
+
+/// `mt7921_mcu_uni_bss_bcnft`: the beacon timing the firmware watches for losses.
+pub fn uni_bss_bcnft(bss_idx: u8, beacon_int: u16, dtim: u8) -> Vec<u8> {
+    let mut o = alloc::vec![bss_idx, 0, 0, 0];
+    tlv_hdr(&mut o, UNI_BSS_INFO_BCNFT, 8);
+    o.extend_from_slice(&beacon_int.to_le_bytes());
+    o.extend_from_slice(&[dtim, 0]);
+    o
+}
+
+/// `mt7921_mcu_set_bss_pm(enable = false)`: `CE_CMD(SET_BSS_ABORT)`, not answered.
+pub fn bss_abort(bss_idx: u8) -> Vec<u8> {
+    alloc::vec![bss_idx, 0, 0, 0]
+}
+
 // ---- connection: STA_REC -------------------------------------------------------------
 
 pub const STA_REC_RA: u16 = 1;
@@ -1127,8 +1201,17 @@ pub fn sta_rec_ba_rx(tid: u8, enable: bool, ssn: u16, winsize: u16, amsdu: bool)
     o.extend_from_slice(&winsize.to_le_bytes());
     o
 }
+const BA_TYPE_ORIGINATOR: u8 = 1;
 const BA_TYPE_RECIPIENT: u8 = 2;
 
+/// A transmit block-ack session, the second message of `mt76_connac_mcu_sta_ba`.
+pub fn sta_rec_ba_tx(tid: u8, enable: bool, ssn: u16, winsize: u16) -> Vec<u8> {
+    let mut o = sta_rec_ba_rx(tid, enable, ssn, winsize, false);
+    o[5] = BA_TYPE_ORIGINATOR;
+    o
+}
+
+pub const CIPHER_TKIP: u8 = 4;
 pub const CIPHER_AES_CCMP: u8 = 5;
 pub const CIPHER_GCMP: u8 = 7;
 pub const CIPHER_GCMP_256: u8 = 8;
@@ -1141,7 +1224,8 @@ fn sec_key(o: &mut Vec<u8>, cipher: u8, key_id: u8, key: &[u8]) {
     o.resize(o.len() + 32 - key.len(), 0);
 }
 
-/// `mt76_connac_mcu_sta_key_tlv`, SET_KEY of one pairwise or group key (not TKIP, WEP or BIP).
+/// `mt76_connac_mcu_sta_key_tlv`, SET_KEY of one pairwise or group key (not WEP or BIP).
+/// TKIP takes the 32 bytes in the order of the GTK KDE: Linux swaps the two Michael keys twice on the way.
 pub fn sta_rec_key(cipher: u8, key_id: u8, key: &[u8]) -> Vec<u8> {
     let mut o = Vec::new();
     tlv_hdr(&mut o, STA_REC_KEY_V2, 44);
@@ -1228,11 +1312,16 @@ pub fn wtbl_ht(ht_cap: u16, ampdu_factor: u8, ampdu_density: u8, vht_cap: Option
         o.extend_from_slice(&[(c >> 4 & 1) as u8, 0, 1, 0, 0, 0, 0, 0]);
         out.push(o);
     }
+    out.push(wtbl_smps());
+    out
+}
+
+/// SM power save off, the one entry of `mt76_connac_mcu_wtbl_ht_tlv` a peer without HT gets.
+pub fn wtbl_smps() -> Vec<u8> {
     let mut o = Vec::new();
     tlv_hdr(&mut o, WTBL_SMPS, 8);
     o.extend_from_slice(&[0; 4]);
-    out.push(o);
-    out
+    o
 }
 
 /// `mt76_connac_mcu_wtbl_ba_tlv`, receive side: the first message of a receive block-ack session.
@@ -1243,5 +1332,17 @@ pub fn wtbl_ba_rx(peer: &[u8; 6], tid: u8, enable: bool, winsize: u16) -> Vec<u8
     o.extend_from_slice(&(if enable { winsize } else { 0 }).to_le_bytes());
     o.extend_from_slice(peer);
     o.extend_from_slice(&[tid, 0, 1, 0, 0, 0, 0, 0]); // rst_ba_tid, RST_BA_MAC_TID_MATCH, rst_ba_sb
+    o
+}
+
+/// The same, transmit side.
+pub fn wtbl_ba_tx(tid: u8, enable: bool, ssn: u16, winsize: u16) -> Vec<u8> {
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, WTBL_BA, 28);
+    o.extend_from_slice(&[tid, BA_TYPE_ORIGINATOR, 0, 0]);
+    o.extend_from_slice(&(if enable { ssn } else { 0 }).to_le_bytes());
+    o.extend_from_slice(&[enable as u8, 0]);
+    o.extend_from_slice(&(if enable { winsize } else { 0 }).to_le_bytes());
+    o.extend_from_slice(&[0; 14]);
     o
 }

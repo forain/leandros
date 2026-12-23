@@ -70,7 +70,7 @@ wifi-stack-api = []
 iwlwifi = ["wifi-stack"]
 wifi-sim = ["wifi-stack", "virtio-net"]
 brcmf = ["wifi-stack"]
-# MediaTek MT7921 (mt76 connac2), orch/designs/mt7921.md: firmware parsers, DMA, MCU commands, bring-up and scan.
+# MediaTek MT7921 (mt76 connac2), orch/designs/mt7921.md: firmware parsers, DMA, MCU commands, bring-up, scan and station.
 mt7921 = ["wifi-stack"]
 
 [dependencies]

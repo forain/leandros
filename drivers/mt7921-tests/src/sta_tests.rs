@@ -14,6 +14,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// The same access point behind the simulated card (`mt76/sta.rs`).
+mod card;
+
 const AP: [u8; 6] = [0x02, 0, 0, 0, 0, 1];
 const STA: [u8; 6] = [0x02, 0, 0, 0, 0, 2];
 const SSID: &[u8] = b"LeandrOS-Net";
@@ -55,10 +58,12 @@ struct ApCfg {
     /// Never sends message 1.
     no_msg1: bool,
     td: Option<u8>,
+    /// Further elements of the association response.
+    resp_ies: Vec<u8>,
 }
 
 impl ApCfg {
-    fn new(sec: Sec) -> Self { ApCfg { sec, pw: PSK.to_vec(), auth_status: 0, assoc_status: 0, silent: false, no_msg1: false, td: None } }
+    fn new(sec: Sec) -> Self { ApCfg { sec, pw: PSK.to_vec(), auth_status: 0, assoc_status: 0, silent: false, no_msg1: false, td: None, resp_ies: vec![] } }
     fn rsne(&self) -> Vec<u8> {
         match self.sec {
             Sec::Open => vec![],
@@ -220,7 +225,7 @@ impl StaHw for Fake {
                     let kf = sae::confirm_frame(&ap.confirm_body().unwrap());
                     self.air.pmk = ap.pmk;
                     self.air.sae = Some(ap);
-                    let (c, k) = (wf::build_auth_frame(&STA, &AP, &cf), wf::build_auth_frame(&STA, &AP, &kf));
+                    let (c, k) = (self.from_ap(wf::fc::STYPE_AUTH, &cf), self.from_ap(wf::fc::STYPE_AUTH, &kf));
                     self.q_mgmt.push_back(SaeWait::Frame(c));
                     self.q_mgmt.push_back(SaeWait::Frame(k));
                 }
@@ -231,6 +236,7 @@ impl StaHw for Fake {
             b.extend_from_slice(&self.air.cfg.assoc_status.to_le_bytes());
             b.extend_from_slice(&(0xc000u16 | 7).to_le_bytes());
             b.extend_from_slice(&[1, 4, 0x8c, 0x12, 0x98, 0x24]);
+            b.extend_from_slice(&self.air.cfg.resp_ies);
             let f = self.from_ap(wf::fc::STYPE_ASSOC_RESP, &b);
             self.q_mgmt.push_back(SaeWait::Frame(f));
             if self.air.cfg.assoc_status == 0 && self.air.cfg.sec != Sec::Open && !self.air.cfg.no_msg1 { self.send_msg1(); }
