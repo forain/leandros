@@ -2829,6 +2829,14 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Resu
     }
 }
 
+fn reopen_cgroup(pid: u32, c: cgroupfs::Ctl, accmode: u32) -> Result<VnodeKind, i32> {
+    let (c, text) = cgroupfs::reopen(pid, c)?;
+    match gen_cgroup_writable(pid, c, &text) {
+        Some(VnodeKind::TmpFile { idx, pos, ofd, .. }) => Ok(VnodeKind::TmpFile { idx, pos, writable: accmode != 0, ofd }),
+        _ => Err(if text.oom() { -12 } else { -23 }),
+    }
+}
+
 fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
     let accmode = flags & 0x3;
     let want_read = accmode != O_WRONLY;
@@ -2837,19 +2845,14 @@ fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
     let cred = cred_of(pid);
     let snap = TMP_FILES.lock()[idx].snap();
     match snap {
-        Snap::Set(SnapSet::Cgroup(c)) if want_write => {
-            let (c, text) = cgroupfs::reopen(pid, c)?;
-            return match gen_cgroup_writable(pid, c, &text) {
-                Some(VnodeKind::TmpFile { idx, pos, ofd, .. }) => Ok(VnodeKind::TmpFile { idx, pos, writable: accmode != 0, ofd }),
-                _ => Err(if text.oom() { -12 } else { -23 }),
-            };
-        }
+        Snap::Set(SnapSet::Cgroup(c)) if want_write => return reopen_cgroup(pid, c, accmode),
         // Another descriptor to write to it is for who could have opened the file itself.
         Snap::Set(w) if want_write => {
             let Some(me) = sched::ns::opener(pid) else { return Err(-13) };
             if !SNAP_OPENERS.lock()[idx].as_ref().is_some_and(|op| snap_right(w, &me, op)) { return Err(-13); }
         }
-        Snap::Proc | Snap::System | Snap::Cgroup if want_write => return Err(-13),
+        Snap::Cgroup(Some(c)) if want_write => return reopen_cgroup(pid, c, accmode),
+        Snap::Proc | Snap::System | Snap::Cgroup(_) if want_write => return Err(-13),
         _ => {}
     }
     let mut tmp = TMP_FILES.lock();
@@ -11523,7 +11526,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             match cgroupfs::open(pid, lookup_path, flags) {
                 cgroupfs::Open::Err(e) => return err_reply(e),
                 cgroupfs::Open::Dir(cg) => VnodeKind::SysBlock { dev: cgroupfs::DEV_BASE | cg, level: cgroupfs::LVL, pos: 0 },
-                cgroupfs::Open::Read(d) => match snap_of(b"/tmp/.cgr", &d, Snap::Cgroup) {
+                cgroupfs::Open::Read(c, d) => match snap_of(b"/tmp/.cgr", &d, Snap::Cgroup(c)) {
                     Some(v) => v,
                     None => return err_reply(-12),
                 },
@@ -13035,7 +13038,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             match snap {
                 Snap::No => {}
                 Snap::Set(w) => return snap_write(pid, idx, w, buf, count),
-                Snap::Proc | Snap::System | Snap::Cgroup => return err_reply(-9),
+                Snap::Proc | Snap::System | Snap::Cgroup(_) => return err_reply(-9),
             }
             // RLIMIT_FSIZE (RUN_QUEUE: before the tmpfs locks).
             let fsize = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
@@ -18760,8 +18763,17 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
         VnodeKind::TmpFile { idx, .. } => {
             let cred = cred_of(pid);
             let mut tmp = TMP_FILES.lock();
+            if let Snap::Cgroup(Some(c)) | Snap::Set(SnapSet::Cgroup(c)) = tmp[idx].snap() {
+                drop(tmp); // the file, not the text that was made of it
+                let r = cgroupfs::fchown_file(pid, c, uid, gid);
+                return if r < 0 { err_reply(r as i32) } else { ok_reply() };
+            }
             let o = tmp_owner(&tmp, idx);
             apply_chown(&mut tmp, o, &cred, uid, gid)
+        }
+        VnodeKind::SysBlock { dev, .. } if cgroupfs::is_dev(dev) => {
+            let r = cgroupfs::fchown_dir(pid, cgroupfs::dev_cg(dev), uid, gid);
+            if r < 0 { err_reply(r as i32) } else { ok_reply() }
         }
         VnodeKind::MountedFile { port, file_id } => {
             let mut proxy = Message::empty();
@@ -20056,7 +20068,7 @@ fn handle_fstatfs(pid: u32, fd: usize, buf_ptr: usize) -> Message {
         // A /proc snapshot is procfs, not tmpfs: crun checks fstatfs(procfd).f_type == PROC_SUPER_MAGIC.
         match tmp[idx].snap() {
             Snap::No => {}
-            Snap::Cgroup | Snap::Set(SnapSet::Cgroup(..)) => is_cg = true,
+            Snap::Cgroup(_) | Snap::Set(SnapSet::Cgroup(..)) => is_cg = true,
             Snap::Proc | Snap::System | Snap::Set(_) => is_proc = true,
         }
     }

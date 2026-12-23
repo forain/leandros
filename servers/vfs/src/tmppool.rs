@@ -59,8 +59,8 @@ pub(crate) enum Snap {
     /// Text or directory of /proc; `System`: `PSYS_ORIGIN` has its path.
     Proc,
     System,
-    /// Text of a cgroup file.
-    Cgroup,
+    /// Text of a cgroup file (`None`: one of no cgroup, below /sys/kernel/cgroup).
+    Cgroup(Option<crate::cgroupfs::Ctl>),
     /// A file of /proc or of a cgroup opened for writing: what a write sets.
     Set(SnapSet),
 }

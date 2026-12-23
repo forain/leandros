@@ -567,6 +567,7 @@ static int t_cg_userns_rights(void)
     CHECK(mnt() == 0);
     if (geteuid() != 0) { printf("  not root, skipped\n"); return 0; }
     CHECK(mkdir(CGR "/cgt_u", 0755) == 0 && mkdir(CGR "/cgt_v", 0755) == 0);
+    CHECK(mkdir(CGR "/cgt_w", 0755) == 0 && chown(CGR "/cgt_w", 100000, 0) == 0);
     CHECK(chown(CGR "/cgt_u", 1000, 1000) == 0);
     int up[2], dn[2], st;
     char z, q[64];
@@ -576,6 +577,8 @@ static int t_cg_userns_rights(void)
         close(up[0]); close(dn[1]);
         if (wr(CGR "/cgt_u/cgroup.procs", "0") || setgroups(0, NULL) || setgid(1000) || setuid(1000)) _exit(1);
         if (unshare(CLONE_NEWUSER) != 0) _exit(77);
+        /* no maps yet: whose would it be? */
+        if (mkdir(CGR "/cgt_u/early", 0755) == 0 || errno != EOVERFLOW) _exit(15);
         if (write(up[1], "r", 1) != 1 || read(dn[0], &z, 1) != 1) _exit(2);
         if (geteuid() != 0) _exit(3);
         /* its own directory goes to another id of the namespace, and stays writable for the namespace's root */
@@ -600,6 +603,20 @@ static int t_cg_userns_rights(void)
         if (chown(CGR "/cgt_v", 0, 0) == 0 || errno != EPERM) _exit(11);
         if (mkdir(CGR "/cgt_v/in", 0755) == 0 || errno != EACCES) _exit(12);
         if (wr(CGR "/cgt_u/cgroup.max.depth", "7") != -EACCES) _exit(13);               /* limits stay with their owner */
+        /* a mapped owner with a group that is not mapped */
+        if (wr(CGR "/cgt_w/cgroup.procs", "0") != -EACCES) _exit(16);
+        if (chown(CGR "/cgt_w", 0, 0) == 0 || errno != EPERM) _exit(17);
+        if (mkdir(CGR "/cgt_w/in", 0755) == 0 || errno != EACCES) _exit(18);
+        /* the same through descriptors */
+        int d = open(CGR "/cgt_u/sub", O_RDONLY | O_DIRECTORY), f = open(CGR "/cgt_u/sub/cgroup.procs", O_RDONLY);
+        if (d < 0 || f < 0 || fchown(d, 2, 2) || fchown(f, 3, 3)) _exit(19);
+        if (stat(CGR "/cgt_u/sub", &s) || s.st_uid != 2 || s.st_gid != 2) _exit(20);
+        if (stat(CGR "/cgt_u/sub/cgroup.procs", &s) || s.st_uid != 3 || s.st_gid != 3) _exit(21);
+        close(d); close(f);
+        d = open(CGR "/cgt_w", O_RDONLY | O_DIRECTORY); f = open(CGR "/cgt_w/cgroup.procs", O_RDONLY);
+        if (d < 0 || f < 0) _exit(22);
+        if (fchown(d, 0, 0) == 0 || errno != EPERM || fchown(f, 0, 0) == 0 || errno != EPERM) _exit(23);
+        close(d); close(f);
         if (rmdir_retry(CGR "/cgt_u/sub")) _exit(14);
         _exit(0);
     }
@@ -615,7 +632,7 @@ static int t_cg_userns_rights(void)
     CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st));
     if (WEXITSTATUS(st) == 77) printf("  no user namespaces here, skipped\n");
     else if (WEXITSTATUS(st)) { printf("  user namespace: step %d\n", WEXITSTATUS(st)); return 1; }
-    CHECK(rmdir_retry(CGR "/cgt_u") == 0 && rmdir_retry(CGR "/cgt_v") == 0);
+    CHECK(rmdir_retry(CGR "/cgt_u") == 0 && rmdir_retry(CGR "/cgt_v") == 0 && rmdir_retry(CGR "/cgt_w") == 0);
     return 0;
 }
 

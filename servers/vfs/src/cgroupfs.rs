@@ -320,7 +320,7 @@ fn parse_cpu_max(d: &[u8]) -> Option<(u64, Option<u64>)> {
 pub fn write(pid: u32, by: &xattr::Cred, c: Ctl, data: &[u8]) -> isize {
     let Ctl { cg, f, gen, root } = c;
     let _one = CHANGE.lock(); // the cgroup stays the one that was opened until the write is done
-    if !cgroup::alive(cg) || cgroup::generation(cg) != gen { return -19; } // ENODEV
+    if !cgroup::alive(cg) || cgroup::generation(cg) != gen { return -19; } // ENODEV: another cgroup, or none
     if read_only(f) { return -13; }
     if !may_write(by, file_owner(cg, f)) { return -13; }
     // The limits of the cgroup a namespace starts at come from outside (Linux: nsdelegate).
@@ -477,7 +477,7 @@ pub fn stat(pid: u32, path: &[u8]) -> Option<(u32, u32, u64, u32, u32)> {
 pub struct Ctl { cg: CgId, f: F, gen: u32, root: CgId }
 
 /// What an `open` resolves to.
-pub enum Open { Dir(CgId), Read(Text), Write(Ctl, Text), Err(i32) }
+pub enum Open { Dir(CgId), Read(Option<Ctl>, Text), Write(Ctl, Text), Err(i32) }
 
 pub fn open(pid: u32, path: &[u8], flags: u32) -> Open {
     const O_ACC: u32 = 3;
@@ -487,27 +487,31 @@ pub fn open(pid: u32, path: &[u8], flags: u32) -> Open {
     match lookup(pid, path) {
         None => Open::Err(if flags & O_CREAT != 0 { -13 } else { -2 }),
         Some(_) if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) => Open::Err(-17),
-        Some(Node::Static(d)) => if wr { Open::Err(-13) } else { { let mut t = Text::new(); t.extend_from_slice(d); Open::Read(t) } },
+        Some(Node::Static(d)) => if wr { Open::Err(-13) } else { let mut t = Text::new(); t.extend_from_slice(d); Open::Read(None, t) },
         Some(Node::Dir(cg)) => if wr { Open::Err(-21) } else { Open::Dir(cg) },
         Some(Node::File(cg, f)) => {
+            let c = Ctl { cg, f, gen: cgroup::generation(cg), root: view_root(pid) };
             if !wr {
                 if f == F::Kill { return Open::Err(-22); }
-                return Open::Read(read(pid, cg, f));
+                return Open::Read(Some(c), read(pid, cg, f));
             }
             if read_only(f) || !may_write(&crate::cred_of(pid), file_owner(cg, f)) {
                 return Open::Err(-13);
             }
-            Open::Write(Ctl { cg, f, gen: cgroup::generation(cg), root: view_root(pid) }, read(pid, cg, f))
+            Open::Write(c, read(pid, cg, f))
         }
     }
 }
+
+/// Is the file `c` was opened as still there?
+fn there(c: Ctl) -> bool { cgroup::alive(c.cg) && cgroup::generation(c.cg) == c.gen && ctrl_of(c.f) & !cgroup::controllers(c.cg) == 0 }
 
 /// A new open for writing, by `pid`, of the file `c` was opened as (/proc/<pid>/fd/N): the rights and the namespace are those of
 /// `pid` now, nothing is taken over from the first open. The new text comes along.
 pub fn reopen(pid: u32, c: Ctl) -> Result<(Ctl, Text), i32> {
     let _one = CHANGE.lock();
     let Ctl { cg, f, gen, .. } = c;
-    if !cgroup::alive(cg) || cgroup::generation(cg) != gen || ctrl_of(f) & !cgroup::controllers(cg) != 0 { return Err(-19); } // ENODEV
+    if !there(c) { return Err(-19); } // ENODEV
     if read_only(f) || !may_write(&crate::cred_of(pid), file_owner(cg, f)) { return Err(-13); }
     Ok((Ctl { cg, f, gen, root: view_root(pid) }, read(pid, cg, f)))
 }
@@ -529,6 +533,7 @@ pub fn mkdir(pid: u32, path: &[u8]) -> isize {
     };
     let who = crate::cred_of(pid);
     if !may_write(&who, cgroup::dir_owner(cg)) { return -13; }
+    if !who.owner_mapped() { return -75; } // EOVERFLOW: it would belong to nobody the namespace knows
     let Ok(n) = core::str::from_utf8(name) else { return -22 };
     // A name that collides with a control file of the parent is EEXIST.
     if file_by_name(cg, name).is_some() { return -17; }
@@ -554,20 +559,41 @@ pub fn rmdir(pid: u32, path: &[u8]) -> isize {
 pub fn chown(pid: u32, path: &[u8], uid: u32, gid: u32) -> isize {
     let who = crate::cred_of(pid);
     let _one = CHANGE.lock(); // what is looked up is not removed before it is used
-    let cg = match lookup(pid, path) {
-        None => return -2,
-        Some(Node::File(c, f)) => {
-            let (u, g) = file_owner(c, f);
-            let r = may_chown(&who, (u, g), uid, gid);
-            if r != 0 || (uid == u32::MAX || uid == u) && (gid == u32::MAX || gid == g) { return r; }
-            FILE_OWNERS.lock().insert((c, f as u8), (if uid == u32::MAX { u } else { uid }, if gid == u32::MAX { g } else { gid }));
-            return 0;
-        }
-        Some(Node::Static(_)) => return -1,
-        Some(Node::Dir(c)) => c,
-    };
+    match lookup(pid, path) {
+        None => -2,
+        Some(Node::File(c, f)) => chown_file(&who, c, f, uid, gid),
+        Some(Node::Static(_)) => -1,
+        Some(Node::Dir(c)) => chown_dir(&who, c, uid, gid),
+    }
+}
+
+/// fchown of a directory's descriptor.
+pub fn fchown_dir(pid: u32, cg: CgId, uid: u32, gid: u32) -> isize {
+    let who = crate::cred_of(pid);
+    let _one = CHANGE.lock();
+    if !cgroup::alive(cg) { return -2; }
+    chown_dir(&who, cg, uid, gid)
+}
+
+/// fchown of a control file's descriptor, whatever it was opened for.
+pub fn fchown_file(pid: u32, c: Ctl, uid: u32, gid: u32) -> isize {
+    let who = crate::cred_of(pid);
+    let _one = CHANGE.lock();
+    if !there(c) { return -19; } // ENODEV
+    chown_file(&who, c.cg, c.f, uid, gid)
+}
+
+fn chown_file(who: &xattr::Cred, c: CgId, f: F, uid: u32, gid: u32) -> isize {
+    let (u, g) = file_owner(c, f);
+    let r = may_chown(who, (u, g), uid, gid);
+    if r != 0 || (uid == u32::MAX || uid == u) && (gid == u32::MAX || gid == g) { return r; }
+    FILE_OWNERS.lock().insert((c, f as u8), (if uid == u32::MAX { u } else { uid }, if gid == u32::MAX { g } else { gid }));
+    0
+}
+
+fn chown_dir(who: &xattr::Cred, cg: CgId, uid: u32, gid: u32) -> isize {
     let (u, g) = cgroup::dir_owner(cg);
-    let r = may_chown(&who, (u, g), uid, gid);
+    let r = may_chown(who, (u, g), uid, gid);
     if r != 0 { return r; }
     cgroup::set_dir_owner(cg, if uid == u32::MAX { u } else { uid }, if gid == u32::MAX { g } else { gid });
     0
