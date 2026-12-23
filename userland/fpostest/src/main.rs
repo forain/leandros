@@ -35,6 +35,9 @@
 //!   mapswap          a thread maps a descriptor whose number goes to another file (dup2) meanwhile: the mapping, its access
 //!                    rights and the checks (open mode, seals, noexec mount) are all of the one file or all of the other
 //!   mapaccess        mmap by descriptors opened O_RDONLY, O_WRONLY, O_RDWR, O_PATH: refused or not, as on Linux
+//!   openmode         every call that reads or changes contents, by descriptors opened O_RDONLY, O_WRONLY, O_RDWR, with access
+//!                    mode 3 and O_PATH, each with and without O_CREAT, by root and by uid 1000: done or refused as on
+//!                    Linux, and a refused call changes nothing
 //!   punchmap         a range of a mapped file is punched out or zeroed, also by a process that is killed half way: the
 //!                    mapping shows what the file holds, and a private page that was written stays
 //!   pipefail         pipe() fails (no number free, one free, bad address) more often than there are pipes in the system:
@@ -57,6 +60,7 @@
 
 mod dup;
 mod map;
+mod mode;
 
 use std::ffi::CString;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -974,7 +978,7 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 30] = ["punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 31] = ["openmode", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -1033,6 +1037,7 @@ fn main() {
                             "closechange" => if !procs { for w in ["ftruncate", "fallocate", "fchmod", "fchown", "futimens", "fsetxattr", "fremovexattr"] { dup::change_race(&mut o, d, w); } },
                             "mapswap" => if !procs { map::swaps(&mut o, d); },
                             "mapaccess" => if !procs { map::access(&mut o, d); },
+                            "openmode" => if !procs { mode::modes(&mut o, d); },
                             "punchmap" => if !procs { map::punch(&mut o, d); map::punch_kill(&mut o, d); },
                             "pipefail" => if !procs { map::pipe_fail(&mut o); },
                             "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { close_vec(&mut o, d, w); } },

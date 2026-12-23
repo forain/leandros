@@ -1926,7 +1926,30 @@ fn is_file(k: &VnodeKind) -> bool {
     matches!(k, VnodeKind::MountedFile { .. } | VnodeKind::TmpFile { .. } | VnodeKind::RamFile { .. } | VnodeKind::SysBlock { .. })
 }
 
+/// Descriptors made by a call of their own (pipe, eventfd, socket, ...) or standing for the raw console: their flags hold no
+/// access mode, and what they can do follows from what they are.
+fn no_access_mode(k: &VnodeKind) -> bool {
+    matches!(k, VnodeKind::Pipe { .. } | VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::SignalFd { .. }
+        | VnodeKind::Inotify { .. } | VnodeKind::SockAlias { .. } | VnodeKind::EpollFd { .. } | VnodeKind::PidFd { .. }
+        | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::NsFd { .. } | VnodeKind::FsCtx { .. }
+        | VnodeKind::None)
+}
+
+/// May a call read (or, with `write`, change) the contents of what `kind` is through a descriptor with these flags? The one
+/// place that decides it, for every kind of file: the handlers of read, write, pread, pwrite, ftruncate and fallocate ask
+/// here, and with them all calls that are made of those (sendfile, splice, copy_file_range, an overlay's own files). As on Linux, O_PATH allows neither, and nor does access mode 3 (such a descriptor is for ioctl only).
+#[inline]
+fn mode_allows(kind: &VnodeKind, flags: u32, write: bool) -> bool {
+    if flags & O_PATH != 0 { return false; }
+    if no_access_mode(kind) { return true; }
+    if let (true, VnodeKind::TmpFile { writable: false, .. }) = (write, kind) { return false; }
+    match flags & 3 { O_RDWR => true, O_WRONLY => write, 0 => !write, _ => false }
+}
+
 impl FileRef {
+    /// [`mode_allows`] for this file. True without one: the handler answers for a number that is not open.
+    #[inline]
+    pub fn allows(&self, write: bool) -> bool { self.e.map_or(true, |e| mode_allows(&e.kind, e.flags, write)) }
     #[inline(always)]
     pub const fn none() -> FileRef { FileRef { e: None, held: false, desc: false, pin: None } }
     /// For the entry `e` of a table with (`multi`) or without other users, whose lock is held. The task must run on until
@@ -1965,8 +1988,7 @@ impl FileRef {
     pub fn mounted(&self) -> Option<(u32, u32)> {
         match self.e { Some(FdEntry { kind: VnodeKind::MountedFile { port, file_id }, .. }) => Some((port, file_id)), _ => None }
     }
-    /// The open flags when it is a regular file (a mounted volume's, a tmpfs file): what pread/pwrite check the access mode
-    /// and O_PATH against.
+    /// The open flags when it is a regular file (a mounted volume's, a tmpfs file).
     #[inline]
     pub fn regular_flags(&self) -> Option<u32> {
         match self.e { Some(FdEntry { kind: VnodeKind::MountedFile { .. } | VnodeKind::TmpFile { .. }, flags, .. }) => Some(flags), _ => None }
@@ -2393,6 +2415,12 @@ pub fn fd_is_console_stdio(pid: u32, fd: usize) -> bool {
     }
 }
 
+/// Is `fd` the console, open for reading (or, with `write`, for writing)? What read(2) and write(2) ask before they take
+/// their own way to it; when not, the handlers answer.
+pub fn fd_console_may(pid: u32, fd: usize, write: bool) -> bool {
+    fd_is_console_stdio(pid, fd) && entry_copy(sched::tgid_of(pid), fd, None).map_or(true, |e| mode_allows(&e.kind, e.flags, write))
+}
+
 /// Transfer ownership of a mounted-file fd out of `pid`'s FD table.
 ///
 /// Frees the fd slot WITHOUT proxying VFS_CLOSE to the mount, so the
@@ -2786,8 +2814,8 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Resu
             // A served mount reopens the inode by handle: an unlinked file has no path to walk, and the access
             // check is the inode's for the new mode (Linux re-runs may_open), not the descriptor's.
             if let Some(sv) = fscore::serve::get(port) {
-                // O_TRUNC runs only after the check that `fd` still names this file (see below).
-                if let Some(v) = sv.reopen_fid(&FSCORE_HOST, file_id as u64, (flags & !O_TRUNC) as u64, pid) {
+                // It asks for the right to truncate; that runs only after the check that `fd` still names this file.
+                if let Some(v) = sv.reopen_fid(&FSCORE_HOST, file_id as u64, flags as u64, pid) {
                     if v < 0 { return Err(v as i32); }
                     // The target may have closed `fd` (and the slot been reused) while we reopened: the new open must
                     // still be of the file `fd` named when we looked.
@@ -2795,7 +2823,7 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Resu
                         sv.close(v as u64);
                         return Err(-2);
                     }
-                    if flags & O_TRUNC != 0 && flags & 0x3 != 0 {
+                    if flags & (O_TRUNC | O_PATH) == O_TRUNC {
                         let t = sv.truncate_fid(&FSCORE_HOST, v as u64, pid);
                         if t < 0 { sv.close(v as u64); return Err(t as i32); }
                     }
@@ -2824,7 +2852,8 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Resu
 fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
     let accmode = flags & 0x3;
     let want_read = accmode != O_WRONLY;
-    let want_write = accmode == O_WRONLY || accmode == O_RDWR;
+    let trunc = flags & (O_TRUNC | O_PATH) == O_TRUNC;
+    let want_write = accmode != 0 || trunc; // mode 3 needs both permissions
     let cred = cred_of(pid);
     let mut tmp = TMP_FILES.lock();
     let (e, xa) = (&tmp[idx], tmp.xattr(idx));
@@ -2834,8 +2863,8 @@ fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
     if !xattr::access_check(&meta, &cred, acl, want_read, want_write, false) {
         return Err(-13); // EACCES
     }
-    // O_TRUNC of the reopened inode (a write open, as on a path open).
-    if flags & O_TRUNC != 0 && want_write && !tmp[idx].is_link {
+    // O_TRUNC of the reopened inode (as on a path open).
+    if trunc && !tmp[idx].is_link {
         tmp_kill_setid(&mut tmp, idx, &cred);
         if tmp[idx].len != 0 {
             let mut vmos = TMP_VMOS.lock();
@@ -2848,7 +2877,7 @@ fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
             if let Some(id) = zap { sched::zap_backing_all(0, id, 0, u64::MAX); }
         }
     }
-    Ok(VnodeKind::TmpFile { idx, pos: 0, writable: want_write, ofd: 0 })
+    Ok(VnodeKind::TmpFile { idx, pos: 0, writable: accmode == O_WRONLY || accmode == O_RDWR, ofd: 0 })
 }
 
 /// Identify the kind of a vnode from a process's FD table.
@@ -6011,7 +6040,7 @@ pub fn init(owner_pid: u32) -> Option<u32> {
     let mut tbls = TblSlot::new();
     let slot = get_or_create(1, &mut tbls)?;
     for fd in 0..3 {
-        slot.fds.set(fd, FdEntry { kind: VnodeKind::DevNull, flags: 0, in_use: true, ofd: ofd::alloc() });
+        slot.fds.set(fd, FdEntry { kind: VnodeKind::DevNull, flags: O_RDWR, in_use: true, ofd: ofd::alloc() });
     }
     Some(port_id)
 }
@@ -6559,7 +6588,7 @@ fn inotify_fd_ofd(pid: u32, fd: usize, h: Held) -> Option<(u32, bool)> {
     let e = entry_of(pid, fd, h, &mut tbls, &mut own)?;
     let w = match &e.kind {
         VnodeKind::TmpFile { writable, .. } => *writable,
-        VnodeKind::MountedFile { .. } => e.flags & 3 != 0,
+        VnodeKind::MountedFile { .. } => matches!(e.flags & 3, O_WRONLY | O_RDWR),
         _ => return None,
     };
     if e.ofd == 0 { None } else { Some((e.ofd, w)) }
@@ -11320,7 +11349,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             VnodeKind::Pty { pair: n as u16, is_master: false }
         } else if is_tmp_path(path) && !is_tmpfs_root(path) {
             // ── Writable tmpfs file (/tmp, /dev/shm, /run/user) ──────────────────
-            let writable = flags & (O_WRONLY | O_RDWR) != 0;
+            let writable = matches!(flags & 3, O_WRONLY | O_RDWR);
             let create   = flags & O_CREAT  != 0;
             let trunc    = flags & O_TRUNC  != 0;
             // O_EXCL only has meaning together with O_CREAT, and then it means
@@ -11334,7 +11363,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             let want_read  = accmode != O_WRONLY;
             // O_TRUNC destroys content, so it needs write permission even on
             // an O_RDONLY open (Linux may_open: O_TRUNC implies MAY_WRITE).
-            let want_write = accmode == O_WRONLY || accmode == O_RDWR || trunc;
+            // Access mode 3 needs both permissions, and allows neither read nor write.
+            let want_write = accmode != 0 || trunc;
             let cred = cred_of(pid);
 
             let mut tmp = TMP_FILES.lock();
@@ -11415,7 +11445,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     let pos = if writable && trunc { 0 }
                               else if flags & O_APPEND != 0 { tmp[idx].len }
                               else { 0 };
-                    VnodeKind::TmpFile { idx, pos, writable: writable || create, ofd: 0 }
+                    VnodeKind::TmpFile { idx, pos, writable, ofd: 0 }
                     }
                 }
                 None if create => {
@@ -11442,7 +11472,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                             tmp[idx].gid      = cred.egid;
                             let (m, um) = xattr::unpack_create_mode(mode as u64);
                             tmp_init_created(&mut tmp, idx, path, m, um, false);
-                            VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: 0 }
+                            VnodeKind::TmpFile { idx, pos: 0, writable, ofd: 0 }
                         }
                         None => { drop(tmp); tmpfs_pool_full(); return err_reply(-28) } // ENOSPC: tmpfs full
                     }
@@ -12059,7 +12089,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         fifo_wait_encode(&mut m, w);
         return m;
     }
-    let mut aliased = false;
+    let (mut aliased, mut flags) = (false, flags);
     let installed = {
         let mut tbls = TblSlot::new();
         match get_or_create(pid, &mut tbls) {
@@ -12069,6 +12099,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     if tbl.fds[t].in_use && !matches!(tbl.fds[t].kind,
                         VnodeKind::DevStdio { .. } | VnodeKind::DevVt { .. } | VnodeKind::None) {
                         kind = tbl.fds[t].kind;
+                        // The same open file: this open checked no permission, so it gives no access the first one lacks.
+                        if !no_access_mode(&kind) { flags = flags & !3 | tbl.fds[t].flags & 3; }
                         aliased = true;
                     }
                 }
@@ -12142,8 +12174,7 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
     if count == 0 { return val_reply(0); }
     let (mut tbls, mut own) = (TblSlot::new(), None);
     let Some(ent) = entry_of(pid, fd, h, &mut tbls, &mut own) else { return err_reply(-9) };
-    // An O_PATH descriptor carries no access rights — POSIX/Linux answer EBADF.
-    if ent.flags & O_PATH != 0 { return err_reply(-9); }
+    if !mode_allows(&ent.kind, ent.flags, false) { return err_reply(-9); }
     let buf = buf_ptr as *mut u8;
     if let VnodeKind::RamFile { data, is_dir, .. } = ent.kind {
         // read(2) on a directory is EISDIR. For a RAMFS_DIRS entry `data`
@@ -12580,7 +12611,7 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
 fn handle_pio(pid: u32, fd: usize, buf_ptr: usize, count: usize, off: u64, write: bool, ap: u64, h: Held) -> Message {
     let (mut tbls, mut own) = (TblSlot::new(), None);
     let Some(ent) = entry_of(pid, fd, h, &mut tbls, &mut own) else { return err_reply(-9) };
-    if ent.flags & O_PATH != 0 { return err_reply(-9); }
+    if !mode_allows(&ent.kind, ent.flags, write) { return err_reply(-9); }
     let d = match ent.kind {
         VnodeKind::BlockDev { dev, .. } => dev,
         // The write may sleep for memory: a seek, write, seek back would let another thread move the offset meanwhile.
@@ -12623,8 +12654,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
     if count == 0 { return val_reply(0); }
     let (mut tbls, mut own) = (TblSlot::new(), None);
     let Some(ent) = entry_of(pid, fd, h, &mut tbls, &mut own) else { return err_reply(-9) };
-    // See handle_read: O_PATH grants no access rights.
-    if ent.flags & O_PATH != 0 { return err_reply(-9); }
+    if !mode_allows(&ent.kind, ent.flags, true) { return err_reply(-9); }
     let buf = buf_ptr as *const u8;
     match &mut ent.kind {
         VnodeKind::DevFull => err_reply(-28), // ENOSPC
@@ -12770,8 +12800,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             }
             val_reply(n as u64)
         }
-        VnodeKind::TmpFile { writable, .. } => {
-            if !*writable { return err_reply(-9); } // not open for writing
+        VnodeKind::TmpFile { .. } => {
             let kind = ent.kind;
             let idx = tmp_idx_of(&kind);
             let append = match ap { 1 => false, 2 => true, _ => ent.flags & O_APPEND != 0 };
@@ -13650,7 +13679,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
             if replaced.is_some() { tbl.fds.clear_counted(newfd); }
             tbl.fds.set(newfd, FdEntry {
                 kind:   VnodeKind::DevStdio { target_fd: oldfd },
-                flags:  if cloexec { O_CLOEXEC } else { 0 },
+                flags:  O_RDWR | if cloexec { O_CLOEXEC } else { 0 },
                 in_use: true,
                 ofd:    ofd::alloc(),
             });
@@ -14097,9 +14126,8 @@ pub fn copy_facts(pid: u32, fd: usize) -> Option<CopyFacts> {
 pub fn copy_facts_on(r: &FileRef) -> Option<CopyFacts> { r.e.and_then(|e| copy_facts_of(e.kind, e.flags)) }
 
 fn copy_facts_of(kind: VnodeKind, flags: u32) -> Option<CopyFacts> {
-    let acc = flags & 3;
-    let mut f = CopyFacts { regular: false, readable: acc != 1 && flags & 0o10000000 == 0,
-                            writable: acc != 0 && flags & 0o10000000 == 0, append: flags & 0o2000 != 0,
+    let mut f = CopyFacts { regular: false, readable: mode_allows(&kind, flags, false),
+                            writable: mode_allows(&kind, flags, true), append: flags & 0o2000 != 0,
                             sb: 0, ino: 0, size: 0, iflags: 0 };
     match kind {
         VnodeKind::TmpFile { idx, .. } => {
@@ -14590,7 +14618,7 @@ fn dup_fd_min(pid: u32, oldfd: usize, minfd: usize, cloexec: bool) -> Message {
         if tbl.fds.implicit_console(oldfd) {
             tbl.fds.set(newfd, FdEntry {
                 kind:   VnodeKind::DevStdio { target_fd: oldfd },
-                flags:  if cloexec { O_CLOEXEC } else { 0 },
+                flags:  O_RDWR | if cloexec { O_CLOEXEC } else { 0 },
                 in_use: true,
                 ofd:    ofd::alloc(),
             });
@@ -14652,9 +14680,9 @@ pub fn pty_get_peer(pid: u32, master_fd: usize, open_flags: u32) -> isize {
                 tbl.fds.set(f, FdEntry {
                     kind: VnodeKind::Pty { pair: pair as u16, is_master: false },
                     // Only the two flags the caller can meaningfully ask for
-                    // here; the access mode is implicit (a pty end is always
-                    // read-write) and the rest are creation flags.
-                    flags: open_flags & (O_CLOEXEC | O_NONBLOCK_FL),
+                    // here; a pty end made this way is always read-write, and
+                    // the rest are creation flags.
+                    flags: open_flags & (O_CLOEXEC | O_NONBLOCK_FL) | O_RDWR,
                     in_use: true,
                     ofd: ofd::alloc(),
                 });
@@ -17085,6 +17113,8 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
 fn handle_ftruncate(pid: u32, fd: usize, new_len: usize, h: Held) -> Message {
     let (mut tbls, mut own) = (TblSlot::new(), None);
     let Some(ent) = entry_of(pid, fd, h, &mut tbls, &mut own) else { return err_reply(-9) };
+    if ent.flags & O_PATH != 0 { return err_reply(-9); }
+    if !mode_allows(&ent.kind, ent.flags, true) { return err_reply(-22); } // EINVAL, not EBADF, as on Linux
     match ent.kind {
         VnodeKind::TmpFile { idx, .. } => {
             drop(tbls);
@@ -17138,7 +17168,6 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64, h: He
     use fscore::range as rg;
     let Some(FdEntry { kind, flags, .. }) = entry_copy(pid, fd, h) else { return err_reply(-9) };
     if flags & O_PATH != 0 { return err_reply(-9); }
-    let acc = flags & 3;
     let punch = mode == FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
     let (is_dir, is_reg, supported) = match kind {
         VnodeKind::TmpFile { idx, .. } => {
@@ -17151,7 +17180,7 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64, h: He
         VnodeKind::Pipe { .. } => return err_reply(-29), // ESPIPE
         _ => return err_reply(-19), // ENODEV — not a regular file
     };
-    let writable = match kind { VnodeKind::MountedFile { .. } => true, _ => acc != 0 };
+    let writable = mode_allows(&kind, flags, true);
     // tmpfs has no chattr flags; a mounted volume's come from its inode (it checks again itself).
     let iflags = match kind { VnodeKind::MountedFile { port, file_id } => mounted_iflags(port, file_id), _ => 0 };
     let t = rg::Target { writable, is_dir, is_regular: is_reg, iflags, swapfile: false };
@@ -17159,12 +17188,11 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64, h: He
     let end = (offset as u64 + len as u64) as usize; // validated: no overflow, <= i64::MAX
     let offset = offset as usize;
     match kind {
-        VnodeKind::TmpFile { writable, .. } => {
+        VnodeKind::TmpFile { .. } => {
             let idx = tmp_idx_of(&kind);
             let kcred = cred_of(pid);
             let mut tmp = TMP_FILES.lock();
             if tmp[idx].is_dir { return err_reply(-21); } // EISDIR
-            if !writable { return err_reply(-9); }
             if end > MAX_TMP_FILE_SIZE { return err_reply(-27); } // EFBIG
             tmp_kill_setid(&mut tmp, idx, &kcred); // Linux file_modified
             let mut vmos = TMP_VMOS.lock();
@@ -17768,6 +17796,7 @@ fn fifo_open_ring(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKin
     // `id` = inode generation << 32 | inode: a reused inode number is a different FIFO.
     if exec_regular_only() { return Err(-13); } // kernel exec open: regular files only, no open side effect
     let acc = flags & 3;
+    if acc == 3 { return Err(-22); } // neither end (Linux fifo_open)
     let nonblock = flags & O_NONBLOCK_FLAG != 0;
     let is_write = acc == 1;
     let key = id | (1u64 << 63);
@@ -19220,7 +19249,7 @@ fn blockdev_meta(dev: u16) -> xattr::FileMeta {
 /// The access an open(2) with `flags` asks for (O_ACCMODE).
 fn open_mask(flags: u32) -> u8 {
     match flags & 3 {
-        0 => xattr::MAY_READ,
+        0 if flags & (O_TRUNC | O_PATH) != O_TRUNC => xattr::MAY_READ,
         1 => xattr::MAY_WRITE,
         _ => xattr::MAY_READ | xattr::MAY_WRITE,
     }
