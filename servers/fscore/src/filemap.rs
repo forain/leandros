@@ -22,7 +22,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::errno::*;
@@ -203,6 +203,10 @@ pub struct Mapping { pub err: ErrSeq }
 /// At most this many mappings per mount hold an unreported error (enforced by the sweeper, never by `get`).
 pub const MAP_CAP: usize = 4096;
 
+/// Live mappings of all mounts (`/proc/f2fsstat` `filemaps`): what a drop forgets shows up here.
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+pub fn live_mappings() -> usize { LIVE.load(Ordering::Relaxed) }
+
 /// The inodes of one mount that have a [`Mapping`].
 pub struct Mappings {
     m: Mutex<BTreeMap<u64, Arc<Mapping>>>,
@@ -218,10 +222,18 @@ impl Mappings {
     pub fn get(&self, ino: Ino) -> Arc<Mapping> {
         let mut g = self.m.lock();
         let base = self.gen.load(Ordering::Acquire);
-        g.entry(ino.0).or_insert_with(|| Arc::new(Mapping { err: ErrSeq::with_base(base) })).clone()
+        g.entry(ino.0).or_insert_with(|| {
+            LIVE.fetch_add(1, Ordering::Relaxed);
+            Arc::new(Mapping { err: ErrSeq::with_base(base) })
+        }).clone()
     }
     pub fn peek(&self, ino: Ino) -> Option<Arc<Mapping>> { self.m.lock().get(&ino.0).cloned() }
-    fn dropped(&self, m: &Mapping) { self.gen.fetch_max((m.err.count().wrapping_add(1)) & 0x7fff_ffff, Ordering::AcqRel); }
+    /// Forget every mapping (the mount is gone).
+    pub fn clear(&self) {
+        let old = core::mem::take(&mut *self.m.lock());
+        for m in old.values() { self.dropped(m); }
+    }
+    fn dropped(&self, m: &Mapping) { LIVE.fetch_sub(1, Ordering::Relaxed); self.gen.fetch_max((m.err.count().wrapping_add(1)) & 0x7fff_ffff, Ordering::AcqRel); }
     pub fn forget(&self, ino: Ino) {
         if let Some(m) = self.m.lock().remove(&ino.0) { self.dropped(&m); }
     }
@@ -242,6 +254,10 @@ impl Mappings {
         if v.try_reserve_exact(g.len()).is_ok() { v.extend(g.keys().copied()); }
         v
     }
+}
+
+impl Drop for Mappings {
+    fn drop(&mut self) { self.clear(); }
 }
 
 // ── context ───────────────────────────────────────────────────────────────────────────────────

@@ -9671,6 +9671,8 @@ fn gen_f2fsstat(drop: bool) -> Option<VnodeKind> {
     put("fsync_delayed", F2FS_FSYNC_DELAYED.load(Relaxed));
     put("fsync_undelayed", F2FS_FSYNC_UNDELAYED.load(Relaxed));
     put("cp_ewma_us", F2FS_CP_EWMA_US.load(Relaxed));
+    // Per-inode write-back error records alive, all fscore mounts.
+    put("filemaps", fscore::filemap::live_mappings() as u64);
     proc_snapshot(b"/tmp/.f2fsstat", &out, false)
 }
 
