@@ -4085,7 +4085,7 @@ fn t_kvmmem_writeback(t: &mut T, a: &mut mm::vmm::AddressSpace, told: impl Fn() 
     if port == 0 { t.check(false, "a port"); return; }
     let sb = fscore::SbId(0x7f_fff1);
     fscore::fast::attach(port, sb, &MKFS);
-    let Some(cap) = crate::syscall::mmap_file_register(port, sb, 6) else { t.check(false, "register the file"); return };
+    let Some(cap) = crate::syscall::mmap_file_register(port, sb, 6, crate::syscall::MapVia { mnt: (0, 0), port }) else { t.check(false, "register the file"); return };
     let key = fscore::fast::key_of(sb, 6).unwrap_or(0);
     pc::set_size(key, 3 * P as u64);
     let filled = (0..3).all(|pg| match (pc::begin_fill(key, pg, 1), mm::buddy::alloc(0)) {

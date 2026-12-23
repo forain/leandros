@@ -629,17 +629,17 @@ fn write_run(fm: &Fm, key: u64, pg: u64, src: *const u8, want: usize) -> usize {
     // (or no file there yet) instead of waiting for a fill of our own.
     for i in 0..want {
         let mut b = 0u8;
-        if st.copy_from(&mut b, unsafe { src.add(i * PG) }, 1) != 0 { return 0; }
+        if user_in(fm, &mut b, unsafe { src.add(i * PG) }, 1) != 0 { return 0; }
     }
     if !st.make_room(want, true) { return 0; }
-    let Some((token, n)) = st.begin_fill(key, pg, want) else { return 0 };
+    st.critical(true); // as in `fill`
+    let Some((token, n)) = st.begin_fill(key, pg, want) else { st.critical(false); return 0 };
     let (base, got) = st.alloc_run(n);
     if got < n { st.abort_fill(key, token, pg + got as u64, n - got); }
-    if got == 0 { return 0; }
-    st.critical(true);
+    if got == 0 { st.critical(false); return 0; }
     let ptr = st.page_ptr(base);
     // SAFETY: `got` contiguous frames that are ours until published or freed.
-    let left = st.copy_from(ptr, src, got * PG);
+    let left = user_in(fm, ptr, src, got * PG);
     let whole = (got * PG - left.min(got * PG)) / PG;
     if whole < got {
         // Only whole pages are published: the rest of a frame holds whatever was there before.
