@@ -746,7 +746,7 @@ impl Application for App {
                             if let Some(g) = self.gates.iter().find(|g| g.0 == "W2") {
                                 col = col.push(widget::text::body(g.3.replace(" (--erase-windows-boot accepts that)", "")));
                             }
-                            let mut c = widget::checkbox(self.windows).label("Erase it all the same: that Windows will not start any more");
+                            let mut c = widget::checkbox(self.windows).label("Erase it all the same: a Windows on another disk may not start any more");
                             if self.dry_ok || !self.error.is_empty() {
                                 c = c.on_toggle(Message::Windows);
                             }
@@ -755,6 +755,8 @@ impl Application for App {
                             col = col.push(widget::text::title3(self.error.clone())).push(self.gates_view());
                         } else if !self.dry_ok {
                             col = col.push(widget::text::body("Checking (dry run)..."));
+                        } else {
+                            col = col.push(self.gates_view());
                         }
                     }
                     Mode::Shrink => {

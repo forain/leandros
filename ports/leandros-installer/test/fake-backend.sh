@@ -98,7 +98,7 @@ install)
     *" --erase-windows-boot "*) gate W2 Windows pass "accepted: a Windows on sdb p2 will not start any more" ;;
     *) if [ -n "$FAKE_WINDOWS" ]; then
          gate W2 Windows fail "a Windows on sdb p2 will not start any more (--erase-windows-boot accepts that)"
-         echo '{"ev":"error","msg":"nothing was written: a Windows on another disk starts from this disk"}'; exit 1
+         echo '{"ev":"error","msg":"nothing was written: a Windows on another disk may start from this disk"}'; exit 1
        fi
        gate W2 Windows na "no Windows on another disk starts from this one" ;;
     esac

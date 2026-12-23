@@ -162,19 +162,24 @@ fn windows_state(disk: &mut File, g: &Gpt, target: &str) -> crate::windows::Verd
 /// W2, before the whole disk `target` is erased: does its EFI partition start a Windows that is on another disk? Then the
 /// person has to agree, with `--erase-windows-boot` or at the terminal.
 pub fn erase_gate(o: &Opts, target: &str, out: &Out) -> Result<(), String> {
-    use crate::windows::{self, OtherDisk};
+    use crate::windows::{self, Erase, OtherDisk};
     let mut gate = Gate { out, failed: Vec::new() };
-    // Without a valid partition table no firmware starts anything from this disk.
-    let lost = read_gpt(target).ok().and_then(|(mut disk, g)| {
-        let boots = starts_windows(target, &g);
-        if boots == Ok(false) { return None; }
-        let others: Vec<OtherDisk> = other_disks(target).into_iter().map(|(name, size)| {
-            let starts_itself = read_gpt(&crate::disks::node(&name)).is_ok_and(|(_, g)| starts_windows(&crate::disks::node(&name), &g) == Ok(true));
-            OtherDisk { check: check_disk(&name, size), name, starts_itself }
-        }).collect();
-        windows::lost_by_erasing(&windows::check(&mut disk, &g), boots, &others)
-    });
-    let Some(m) = lost else { gate.na("W2", "Windows", "no Windows on another disk starts from this one"); return Ok(()) };
+    let found = match read_gpt(target) {
+        Ok((mut disk, g)) => {
+            let boots = starts_windows(target, &g);
+            let others: Vec<OtherDisk> = if boots == Ok(false) { Vec::new() } else { other_disks(target).into_iter().map(|(name, size)| {
+                let starts_itself = read_gpt(&crate::disks::node(&name)).is_ok_and(|(_, g)| starts_windows(&crate::disks::node(&name), &g) == Ok(true));
+                OtherDisk { check: check_disk(&name, size), name, starts_itself }
+            }).collect() };
+            windows::lost_by_erasing(&windows::check(&mut disk, &g), boots, &others)
+        }
+        Err(why) => {
+            let mut s0 = [0u8; 4096]; // whole sectors of either size
+            let r = File::open(target).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut s0)).map_err(|e| e.to_string());
+            windows::erase_without_gpt(r.map(|_| &s0[..]), &why)
+        }
+    };
+    let m = match found { Erase::Ask(m) => m, Erase::Fine(m) => { gate.na("W2", "Windows", &m); return Ok(()) } };
     if o.erase_windows_boot {
         gate.pass("W2", "Windows", &format!("accepted: {m}"));
         return Ok(());
@@ -186,7 +191,7 @@ pub fn erase_gate(o: &Opts, target: &str, out: &Out) -> Result<(), String> {
         let mut l = String::new();
         if std::io::stdin().read_line(&mut l).is_ok() && l.trim() == "yes" { return Ok(()); }
     }
-    Err("nothing was written: a Windows on another disk starts from this disk".into())
+    Err("nothing was written: a Windows on another disk may start from this disk".into())
 }
 
 fn windows_gate(gate: &mut Gate, v: crate::windows::Verdict) {

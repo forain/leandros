@@ -81,7 +81,8 @@ The gate names every Windows it looked at (disk, partition, volume name, size), 
 reason. An old Windows can satisfy it while the disk of the one in use is not connected: compare the names.
 
 Gate `W2` runs before a whole disk is erased. When its ESP starts a Windows that is on another disk (or on one that is not
-connected), that Windows would not start any more: the gate names it and fails. `--erase-windows-boot` accepts that; at a
+connected), that Windows would not start any more: the gate names it and fails. It also fails when it cannot tell: the
+disk has an MBR and no GPT (a Windows that starts through the BIOS keeps its boot partition there), or it cannot be read. `--erase-windows-boot` accepts that; at a
 terminal the installer asks, and the GUI, which does a dry run in this mode too, shows a check box.
 `shrink` has no such gate: it changes only a Linux ext4 file system and not the partition table.
 

@@ -108,10 +108,27 @@ pub struct OtherDisk {
     pub check: Result<Check, String>,
 }
 
+/// What to say before a whole disk is erased.
+#[derive(Debug, PartialEq)]
+pub enum Erase { Fine(String), Ask(String) }
+
+/// No valid GPT (`why`) on the disk to erase; `sector0`: its first sector. A Windows that starts the old way (BIOS) keeps its
+/// boot partition on such a disk and may itself be on another one, so only a disk without any partition table is fine.
+pub fn erase_without_gpt(sector0: Result<&[u8], String>, why: &str) -> Erase {
+    let what = match sector0 {
+        Ok(s) if s.get(510..512) != Some(&[0x55, 0xAA]) => return Erase::Fine("no Windows starts from this disk: it has no partition table".into()),
+        Ok(s) if (0..4).any(|i| s[446 + 16 * i + 4] == 0xEE) => format!("its partition table is damaged: {why}"),
+        Ok(_) => "it has an MBR and no GPT, and may hold the boot partition of a Windows that starts through the BIOS".into(),
+        Err(e) => format!("it cannot be read: {e}"),
+    };
+    Erase::Ask(format!("cannot tell whether a Windows on another disk starts from this one ({what}); that Windows would not start any more"))
+}
+
 /// Which Windows on another disk will not start any more when the disk `target` is erased, because the ESP that starts it is
-/// there? `esp` as for [`verdict`]. None: none. A Windows on the erased disk itself goes with it, which the person knows.
-pub fn lost_by_erasing(target: &Check, esp: Result<bool, String>, others: &[OtherDisk]) -> Option<String> {
-    if esp == Ok(false) { return None; }
+/// there? `esp` as for [`verdict`]. A Windows on the erased disk itself goes with it, which the person knows.
+pub fn lost_by_erasing(target: &Check, esp: Result<bool, String>, others: &[OtherDisk]) -> Erase {
+    let none = "no Windows on another disk starts from this one";
+    if esp == Ok(false) { return Erase::Fine(none.into()); }
     let mut on = Vec::new();
     for o in others.iter().filter(|o| !o.starts_itself) {
         match &o.check {
@@ -125,11 +142,15 @@ pub fn lost_by_erasing(target: &Check, esp: Result<bool, String>, others: &[Othe
     let after = "will not start any more once this disk is erased; its files stay, but its start has to be repaired with a Windows setup medium";
     if !on.is_empty() {
         let may = if esp.is_ok() { "holds Windows' boot manager" } else { "cannot be read and may hold Windows' boot manager" };
-        return Some(format!("the EFI partition of this disk {may}: a Windows on {} {after}", on.join(" and on ")));
+        return Erase::Ask(format!("the EFI partition of this disk {may}: a Windows on {} {after}", on.join(" and on ")));
     }
     let known = !target.systems.is_empty() || !target.problems.is_empty()
         || others.iter().any(|o| o.check.as_ref().is_ok_and(|c| !c.systems.is_empty()));
-    (esp == Ok(true) && !known).then(|| format!("the EFI partition of this disk holds Windows' boot manager, but no connected disk has its Windows: a Windows on a disk that is not connected {after}"))
+    match esp {
+        Err(e) => Erase::Fine(format!("not certain: {e}; but no Windows was found on another connected disk")),
+        Ok(_) if known => Erase::Fine(none.into()),
+        Ok(_) => Erase::Ask(format!("the EFI partition of this disk holds Windows' boot manager, but no connected disk has its Windows: a Windows on a disk that is not connected {after}")),
+    }
 }
 
 /// [`check`] for a disk that may have no GPT: a Windows started by UEFI is never on one of those.
@@ -277,19 +298,34 @@ mod tests {
     fn erasing_the_disk_that_starts_another_ones_windows() {
         let c = |s: &[&str], p: &[&str]| Check { clean: s.len(), systems: s.iter().map(|v| v.to_string()).collect(), problems: p.iter().map(|v| v.to_string()).collect() };
         let other = |starts_itself, check| [OtherDisk { name: "sdb".into(), starts_itself, check }];
+        let ask = |e: Erase| match e { Erase::Ask(m) => m, Erase::Fine(m) => panic!("fine: {m}") };
+        let fine = |e: Erase| match e { Erase::Fine(m) => m, Erase::Ask(m) => panic!("asks: {m}") };
         let (none, win) = (c(&[], &[]), c(&["p2 \"OS\""], &[]));
-        assert!(lost_by_erasing(&none, Ok(true), &other(false, Ok(win.clone()))).unwrap().contains("sdb p2 \"OS\""));
-        assert!(lost_by_erasing(&win, Ok(true), &other(false, Ok(win.clone()))).is_some());
-        assert!(lost_by_erasing(&none, Ok(true), &other(false, Ok(c(&[], &["p2: encrypted"])))).unwrap().contains("encrypted"));
-        assert!(lost_by_erasing(&none, Ok(true), &other(false, Err("read error".into()))).unwrap().contains("read error"));
-        assert!(lost_by_erasing(&none, Err("bad FAT".into()), &other(false, Ok(win.clone()))).unwrap().contains("may hold"));
+        assert!(ask(lost_by_erasing(&none, Ok(true), &other(false, Ok(win.clone())))).contains("sdb p2 \"OS\""));
+        ask(lost_by_erasing(&win, Ok(true), &other(false, Ok(win.clone()))));
+        assert!(ask(lost_by_erasing(&none, Ok(true), &other(false, Ok(c(&[], &["p2: encrypted"]))))).contains("encrypted"));
+        assert!(ask(lost_by_erasing(&none, Ok(true), &other(false, Err("read error".into())))).contains("read error"));
+        assert!(ask(lost_by_erasing(&none, Err("bad FAT".into()), &other(false, Ok(win.clone())))).contains("may hold"));
         // Its disk is not connected.
-        assert!(lost_by_erasing(&none, Ok(true), &other(false, Ok(none.clone()))).unwrap().contains("not connected"));
+        assert!(ask(lost_by_erasing(&none, Ok(true), &other(false, Ok(none.clone())))).contains("not connected"));
         // The other disk starts by itself; the only Windows is on the erased disk; no Windows starts from here.
-        assert_eq!(lost_by_erasing(&none, Ok(true), &other(true, Ok(win.clone()))), None);
-        assert_eq!(lost_by_erasing(&win, Ok(true), &other(false, Ok(none.clone()))), None);
-        assert_eq!(lost_by_erasing(&none, Ok(false), &other(false, Ok(win))), None);
-        assert_eq!(lost_by_erasing(&none, Err("bad FAT".into()), &other(false, Ok(none.clone()))), None);
+        fine(lost_by_erasing(&none, Ok(true), &other(true, Ok(win.clone()))));
+        fine(lost_by_erasing(&win, Ok(true), &other(false, Ok(none.clone()))));
+        fine(lost_by_erasing(&none, Ok(false), &other(false, Ok(win))));
+        assert!(fine(lost_by_erasing(&none, Err("bad FAT".into()), &other(false, Ok(none.clone())))).contains("not certain: bad FAT"));
+    }
+
+    #[test]
+    fn erasing_a_disk_without_gpt() {
+        let mut s = [0u8; 512];
+        assert!(matches!(erase_without_gpt(Ok(&s), "x"), Erase::Fine(_)));
+        let asks = |s: Result<&[u8], String>, want: &str| matches!(erase_without_gpt(s, "bad CRC"), Erase::Ask(m) if m.contains("cannot tell") && m.contains(want));
+        s[510..].copy_from_slice(&[0x55, 0xAA]);
+        s[446 + 4] = 7;
+        assert!(asks(Ok(&s), "BIOS"));
+        s[446 + 4] = 0xEE;
+        assert!(asks(Ok(&s), "bad CRC"));
+        assert!(asks(Err("read error".into()), "read error"));
     }
 
     #[test]
