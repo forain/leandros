@@ -280,10 +280,7 @@ fn fanotify() -> Result<(), String> {
     out
 }
 
-/// `nth N` can hit the write that disarms it: that write fails, the injection is used up, the second one gets through.
-fn knob(fd: i32, cmd: &str) {
-    for _ in 0..2 { if unsafe { lseek(fd, 0, 0); write(fd, cmd.as_ptr(), cmd.len()) } == cmd.len() as isize { return; } }
-}
+fn knob(fd: i32, cmd: &str) { unsafe { lseek(fd, 0, 0); write(fd, cmd.as_ptr(), cmd.len()); } }
 
 fn inject(dir: &str, bad: &mut Bad) {
     let kf = { let c = CString::new(KNOB).unwrap(); unsafe { open(c.as_ptr(), 2 | 0o2000000, 0) } };
@@ -334,7 +331,12 @@ fn inject(dir: &str, bad: &mut Bad) {
         if k < socks.len() { bad.push(format!("/proc/net/udp: {k} of {} sockets", socks.len())); }
     }
     for fd in socks { unsafe { close(fd); } }
-    // The N-th allocation of a read, one after the other. Harsher than the real allocator, which waits for small requests.
+    // The N-th allocation of a read, one after the other. Harsher than the real allocator, which waits for small requests. A read
+    // that needs fewer than N leaves the injection armed: more reads of maps use it up, so that it never hits the write that
+    // disarms the knob (the sysctl code takes small blocks it cannot be refused).
+    let Ok(spare) = fd_of(&seq[0]) else { bad.push("maps: no descriptor for the sweep".into()); return };
+    let Ok(first) = whole(&seq[0], 1 << 20) else { bad.push("maps: no text for the sweep".into()); return };
+    let mut refused = 0;
     for p in &seq {
         if !(p.ends_with("/maps") || p.ends_with("/smaps") || p.ends_with("/environ")) { continue; }
         let Ok(all) = whole(p, 1 << 20) else { continue };
@@ -342,14 +344,21 @@ fn inject(dir: &str, bad: &mut Bad) {
         for n in 1..60 {
             unsafe { lseek(fd, 0, 0); }
             knob(kf, &format!("nth {n}\n"));
-            let r = unsafe { read(fd, b.as_mut_ptr(), 20000) };
-            let e = err();
+            for (k, (fd, all)) in std::iter::once((fd, &all)).chain(std::iter::repeat_n((spare, &first), 60)).enumerate() {
+                if k > 0 { unsafe { lseek(fd, 0, 0); } }
+                let r = unsafe { read(fd, b.as_mut_ptr(), 20000) };
+                let e = err();
+                if r < 0 && e == ENOMEM { refused += 1; continue; }
+                if r < 0 { bad.push(format!("{p}: allocation {n} refused: errno {e}")); break; }
+                if r == 0 || b[..r as usize] != all[..r as usize] { bad.push(format!("{p}: allocation {n} refused: wrong text")); break; }
+            }
             knob(kf, "0\n");
-            if r < 0 && e != ENOMEM { bad.push(format!("{p}: allocation {n} refused: errno {e}")); }
-            if r >= 0 && b[..r as usize] != all[..r as usize] { bad.push(format!("{p}: allocation {n} refused: wrong text")); }
         }
         unsafe { close(fd); }
     }
+    println!("procseq: {refused} reads got ENOMEM in the sweep");
+    if refused == 0 { bad.push("the sweep refused nothing".into()); }
+    unsafe { close(spare); }
     unsafe { close(kf); }
 }
 /// ns per whole read: this process' maps, the maps of a process with 4000 mappings, smaps, and /proc/self/stat.
