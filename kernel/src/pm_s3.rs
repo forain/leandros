@@ -195,6 +195,7 @@ fn suspend_inner(core_only: bool) -> i32 {
             if let Some(io) = io.as_ref() { s3::resume_irq_hw(io); } else { arch_x86_64::apic::init(); }
             delta = s3::rebase_clock(mono);
             s3::restart_timer();
+            s3::restore_user_gs_base();
         }
         if let Some(n) = rtc::epoch_secs() { sched::set_realtime_ns(n * 1_000_000_000); }
         crate::vdso::publish();

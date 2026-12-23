@@ -339,9 +339,13 @@ pub unsafe extern "C" fn s3_restore_cpu() {
     let c = &*addr_of!(S3_CTX);
     wrmsr(MSR_FS_BASE, c.fs_base);
     wrmsr(MSR_GS_BASE, c.gs_base);
-    wrmsr(MSR_KGS_BASE, c.kgs_base);
-    super::smp::seed_cpu_id_fastpath();
+    super::smp::seed_cpu_id_fastpath(); // KERNEL_GS_BASE too: see `restore_user_gs_base`
 }
+
+/// Put back the `KERNEL_GS_BASE` of `save_ctx`: the GS base of the program that asked for the sleep, or this CPU's block,
+/// as `PerCpuSyscall::user_gs` says, which the sleep leaves alone. Every `seed_cpu_id_fastpath` writes the CPU's block there
+/// (`s3_restore_cpu`, `apic::init`), so this comes after the last of them, interrupts still off.
+pub unsafe fn restore_user_gs_base() { wrmsr(MSR_KGS_BASE, (*addr_of!(S3_CTX)).kgs_base); }
 
 /// The exact same restore, called without a firmware round trip (`pm_test=core`).
 pub unsafe fn restore_cpu_in_place() { s3_restore_cpu(); }

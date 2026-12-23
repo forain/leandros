@@ -187,6 +187,11 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if argc >= 2 && arg_eq(argv, 1, b"gkexit_effects") {
         return if test_group_kill_exiting_sibling_effects() { 0 } else { 1 };
     }
+    // Mode `pthreadtest s3gs <core|none>`: the GS base over a suspend. Needs `nosmp pm.s3=1`.
+    #[cfg(target_arch = "x86_64")]
+    if argc >= 3 && arg_eq(argv, 1, b"s3gs") {
+        return if test_gs_over_suspend(*argv.offset(2)) { 0 } else { 1 };
+    }
     if argc >= 3 && arg_eq(argv, 1, b"late_leader_churn") {
         return churn_barrier_exit(arg_num(argv, 2));
     }
@@ -398,6 +403,42 @@ unsafe fn test_user_wrgsbase() -> bool {
         write(1, msg.as_ptr(), msg.len());
     }
     report(name, bad == 0)
+}
+
+/// The thread that asks for the suspend has a GS base of its own, loaded with ARCH_SET_GS and then with `wrgsbase`: after the
+/// resume it is still there, and never a kernel address. `level` goes to /sys/power/pm_test: `core` = everything but the sleep
+/// itself, `none` = a real S3 of a few seconds.
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_gs_over_suspend(level: *const u8) -> bool {
+    let name = b"gs_over_suspend\0";
+    let put = |path: &[u8], v: *const u8| -> bool {
+        let fd = open(path.as_ptr(), 1);
+        if fd < 0 { return false; }
+        let mut n = 0;
+        while *v.add(n) != 0 { n += 1; }
+        let ok = write(fd, v, n) == n as isize;
+        close(fd);
+        ok
+    };
+    let base = || { let v: u64; core::arch::asm!("rdgsbase {}", out(reg) v, options(nomem, nostack)); v };
+    let cell = core::ptr::addr_of!(GS_CELL_MAIN) as u64;
+    if !put(b"/sys/power/pm_test\0", level) { return report(name, false); }
+    let has = core::arch::x86_64::__cpuid(0).eax >= 7 && core::arch::x86_64::__cpuid_count(7, 0).ebx & 1 != 0;
+    for own in [false, true] {
+        if own && !has { break; }
+        syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, if own { 0 } else { cell });
+        if own { wrgsbase(cell); }
+        put(b"/sys/class/rtc/rtc0/wakealarm\0", b"0\0".as_ptr());
+        let slept = put(b"/sys/class/rtc/rtc0/wakealarm\0", b"+6\0".as_ptr()) && put(b"/sys/power/state\0", b"mem\0".as_ptr());
+        let mut got = 0u64;
+        let known = syscall(SYS_ARCH_PRCTL, ARCH_GET_GS, &mut got as *mut u64) == 0 && got == cell;
+        if !slept || !known || (has && base() != cell) || gs_read_u64() != GS_CELL_MAIN {
+            put(b"/sys/power/pm_test\0", b"none\0".as_ptr());
+            return report(name, false);
+        }
+    }
+    put(b"/sys/power/pm_test\0", b"none\0".as_ptr());
+    report(name, true)
 }
 
 #[cfg(target_arch = "x86_64")]
