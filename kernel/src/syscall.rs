@@ -1853,7 +1853,10 @@ pub fn dispatch(
         let focus = if f != 0 && tg == f { 1u8 } else if f2 != 0 && tg == f2 { 2 } else { 0 };
         (pid, focus, if focus != 0 { monotonic_ns() } else { 0 })
     } else { (0, 0u8, 0) };
-    let ret = dispatch_inner(number, a0, a1, a2, a3, a4, a5, frame_ptr);
+    // Out here: every call would pay for the hold's end in each of the dispatcher's returns.
+    let (h0, h1, h2, held) = fd_handle_args(number, a0, a1, a2);
+    let ret = dispatch_inner(number, h0, h1, h2, a3, a4, a5, frame_ptr);
+    drop(held);
     if gd_stats() {
         gd_inc(K_SC);
         gd_scn(number);
@@ -2376,13 +2379,13 @@ fn log_enosys(number: usize) -> isize {
     -38
 }
 
+/// `a0`, `a1` and `a2` have gone through [`fd_handle_args`].
 fn dispatch_inner(
     number: usize,
     a0: usize, a1: usize, a2: usize,
     a3: usize, a4: usize, a5: usize,
     frame_ptr: usize,
 ) -> isize {
-    let (a0, a2) = fd_handle_args(number, a0, a2);
     if let Some(e) = not_a_socket(number, a0) { return e; }
     // Calls that make the kernel allocate on a user's behalf without bound
     // (pipe/socket/eventfd/epoll/... objects) fail with ENOMEM once only the
@@ -2520,6 +2523,7 @@ fn dispatch_inner(
         NEWFSTATAT  => sys_newfstatat(a0, a1, a2, a3),
         LSEEK       => sys_lseek(a0, a1, a2),
         IOCTL       => sys_ioctl(a0, a1, a2, frame_ptr),
+        FCNTL if is_dupfd(a1) => sys_dupfd(a0, a1, a2),
         FCNTL       => sys_fcntl(a0, a1, a2),
         PIPE2       => sys_pipe2(a0, a1),
         FLOCK       => sys_flock(a0, a1),
@@ -2542,9 +2546,9 @@ fn dispatch_inner(
         EPOLL_WAIT  => sys_epoll_wait(a0, a1, a2, a3),
         GETDENTS64  => sys_getdents64(a0, a1, a2),
         DUP         => sys_dup(a0),
-        DUP3        => sys_dup3(a0, a1, a2),
+        DUP3        => user_dup3(a0, a1, a2),
         #[cfg(not(target_arch = "aarch64"))]
-        DUP2        => sys_dup3(a0, a1, 0),  // dup2(old,new) == dup3(old,new,0)
+        DUP2        => user_dup2(a0, a1),
         READLINKAT  => sys_readlinkat(a0, a1, a2, a3),
         PPOLL       => sys_ppoll(a0, a1, a2, a3, a4),
         #[cfg(not(target_arch = "aarch64"))]
@@ -2983,6 +2987,9 @@ fn sys_recv(port_id: usize, msg_ptr: usize) -> isize {
                     block_on_port_cancel();
                     return -9; // EBADF — port was closed
                 }
+                // A killed process must not stay here for a message that never comes. The scan of its threads only when this
+                // one has signal work at all: a kill marks and wakes every thread.
+                if !sched::current_sig_quiet() && sched::signal::fatal_signal_pending() { block_on_port_cancel(); return -4; }
                 block_on_port_commit();
                 // After being woken (either by a send or by release_by_owner),
                 // re-check port existence before looping back to recv_as.
@@ -3145,6 +3152,7 @@ fn shared_write_sealed(kind: Option<vfs::VnodeKind>) -> bool {
 
 fn sys_mmap(addr: usize, len: usize, prot: usize,
             flags: usize, fd: usize, off: usize) -> isize {
+    let fd = int_arg(fd);
     if flags & 0x20 != 0 { return sys_mmap_of(addr, len, prot, flags, fd, off, &vfs::FileRef::none()); }
     // One lookup for the whole call: another thread may give the number to another file meanwhile, and the checks
     // must be those of the file that is mapped. The reference goes when the mapping has one of its own.
@@ -5449,6 +5457,7 @@ fn sys_times(buf_ptr: usize) -> isize {
 /// sys_poll(fds_ptr, nfds, timeout_ms) — old-style poll syscall.
 #[cfg(not(target_arch = "aarch64"))]
 fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: isize) -> isize {
+    let nfds = nfds as u32 as usize; // `unsigned int`
     // `poll(NULL, 0, ms)` is a portable sleep: nothing to probe, but the
     // timeout still has to elapse (it used to return 0 at once).
     if nfds > vfs::fd_limit(current_pid()) { return -22; } // EINVAL: > RLIMIT_NOFILE
@@ -5477,6 +5486,7 @@ fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: isize) -> isize {
 /// block-then-ppoll(unblocking mask) pattern: the signal stayed blocked and
 /// the wait ran to its timeout.
 fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize, sigmask_ptr: usize, sigsetsize: usize) -> isize {
+    let nfds = nfds as u32 as usize; // `unsigned int`
     if nfds > vfs::fd_limit(current_pid()) { return -22; } // EINVAL: > RLIMIT_NOFILE
     let sz = nfds.saturating_mul(8);
     if nfds != 0 && !user_readable(fds_ptr, sz) { return -14; }
@@ -8099,41 +8109,31 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // still mapped (Linux: exec_mm_release).
     sched::robust::release_current();
     sched::prof::stamp(56);
-    let pre_tid = current_pid();
     sched::dethread_current_group();
+    // A table of the caller's own is named by its tid, which may be a new one now.
+    let my_tid = current_pid();
     sched::prof::stamp(41);
     // exec unshares: an owner whose table CLONE_FILES children share keeps a
     // private copy (they keep the original); a task on someone else's table
     // (or a private one shared with other processes) leaves it with a copy.
     let exec_tgid = sched::current_tgid();
     if sched::fdkey::any() {
-        match sched::fdkey::override_of(pre_tid) {
-            None => {
-                if let Some(n) = fd_detach_sharers(exec_tgid) {
-                    if vfs::copy_fd_table(n, exec_tgid, exec_tgid) { fd_redup_handles(exec_tgid, n, exec_tgid); }
-                }
-            }
+        match sched::fdkey::override_of(my_tid) {
+            None => { fd_leave_to_sharers(exec_tgid); }
+            // The caller's table is not the one named by the tgid. With the
+            // other threads gone that one is used by CLONE_FILES children only,
+            // who take it over, or by nobody.
             Some(k) => {
-                let _g = FD_RENAME.lock();
-                let k = sched::fdkey::override_of(pre_tid).unwrap_or(k); // its owner may have left it meanwhile
-                let shared = if k & sched::fdkey::FD_KEY_PRIVATE != 0 { sched::fdkey::users(k, exec_tgid) > 1 }
-                             else { k != exec_tgid };
-                if shared && vfs::copy_fd_table(k, exec_tgid, exec_tgid) {
-                    let _ = sched::fdkey::drop(pre_tid);
-                    fd_redup_handles(exec_tgid, k, exec_tgid);
-                }
+                if fd_detach_sharers(exec_tgid).is_none() { close_table(exec_tgid); }
+                // A private table that only the caller names moves as it is: nobody else can join it.
+                let sole = k & sched::fdkey::FD_KEY_PRIVATE != 0 && sched::fdkey::users(k, exec_tgid) == 1;
+                let new = if sole { Some(k) } else { fd_copy_own(exec_tgid, false) };
+                // First the new table gets its name: a kill during the close below finds it as the process's own.
+                if let Some(n) = new { fd_rename_table(n, exec_tgid); }
+                // Named until here, so the table outlived its copy; its other users may have gone meanwhile.
+                if sole { let _ = sched::fdkey::drop(my_tid); } else { close_own_table(my_tid); }
             }
         }
-    }
-    if let Some((key, tgid, _)) = sched::fdkey::drop(pre_tid) {
-        let nm = make_vfs_msg(net_server::NET_CLOSE_ALL, &[tgid as u64]);
-        let _ = net_server::handle(&nm, tgid);
-        epoll_close_all(tgid);
-        let m = make_vfs_msg(vfs::VFS_CLOSE_ALL, &[tgid as u64]);
-        let _ = vfs::handle(&m, tgid);
-        vfs::rekey_table(key, tgid);
-        net_server::rekey_table(key, tgid);
-        epoll_rekey(key, tgid);
     }
     sched::prof::stamp(42);
     sched::robust::release_orphans(sched::current_tgid());
@@ -10016,27 +10016,60 @@ fn fd_private() -> bool {
 fn fd_redup_handles(tid: u32, src: u32, dst: u32) {
     for (fd, h) in vfs::handle_fds(tid) {
         let d = dup_handle_across(src, dst, h);
-        if d >= 0 { let _ = vfs::install_handle_at(tid, fd, d as usize); }
-        else { let m = make_vfs_msg(vfs::VFS_CLOSE, &[fd as u64]); let _ = vfs::handle(&m, tid); }
+        vfs::renumber_handle(tid, fd, (d >= 0).then_some(d as usize));
     }
 }
 
-/// Held while a table that others name changes its key, and while a sharer copies the table to leave it: the key read for
-/// the copy stays that table's until the end of it.
+/// The table `from`, with its sockets and epoll descriptors, becomes `to`.
+fn fd_rename_table(from: u32, to: u32) {
+    vfs::rekey_table(from, to);
+    net_server::rekey_table(from, to);
+    epoll_rekey(from, to);
+}
+
+/// Held while a table that others name changes its key, and while a table is copied: the copy finds all of it.
 static FD_RENAME: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
 
 /// The owner of the plain process table `tgid` stops owning it while CLONE_FILES
 /// children still share it: the table moves to a private key those children
-/// now name (and the last of them frees). Returns that key.
+/// now name (and the last of them frees). Returns that key; the table may be
+/// gone by then.
 fn fd_detach_sharers(tgid: u32) -> Option<u32> {
     if !sched::fdkey::any() || !sched::fdkey::has_sharers(tgid) { return None; }
     let _g = FD_RENAME.lock();
     let n = sched::fdkey::alloc_key();
-    vfs::rekey_table(tgid, n);
-    net_server::rekey_table(tgid, n);
-    epoll_rekey(tgid, n);
+    fd_rename_table(tgid, n);
     if sched::fdkey::rekey_shared(tgid, n) { Some(n) }
-    else { vfs::rekey_table(n, tgid); net_server::rekey_table(n, tgid); epoll_rekey(n, tgid); None }
+    else { fd_rename_table(n, tgid); None }
+}
+
+/// Copy the calling thread's table, whatever its key is, into a new one that
+/// nobody names yet. The caller must still use its table, by its entry in
+/// `fdkey` or as the owner, so that no other user's end closes it meanwhile.
+/// `spare`: it may never be used. Until `fd_rename_table` it doesn't belong to
+/// the process then, whose record locks its end would release.
+fn fd_copy_own(tgid: u32, spare: bool) -> Option<u32> {
+    let _g = FD_RENAME.lock();
+    let n = sched::fdkey::alloc_key();
+    if !vfs::copy_fd_table(tgid, n, if spare { n } else { tgid }) { return None; }
+    fd_redup_handles(n, vfs::tbl_key(tgid), n);
+    Some(n)
+}
+
+/// The single thread of process `tgid` leaves the process's table to the
+/// CLONE_FILES children that share it and goes on with a copy. false: none does.
+fn fd_leave_to_sharers(tgid: u32) -> bool {
+    if !sched::fdkey::has_sharers(tgid) { return false; }
+    // First the copy: once the children have the table, their end closes it.
+    let new = fd_copy_own(tgid, true);
+    let left = fd_detach_sharers(tgid).is_some();
+    match new {
+        Some(n) if left => fd_rename_table(n, tgid),
+        // The children went meanwhile: the table is the caller's alone.
+        Some(n) => close_table(n),
+        None => {}
+    }
+    left
 }
 
 /// CLONE_FILES for a non-thread child: it names the creator's fd table.
@@ -10050,24 +10083,22 @@ fn fd_unshare_current() -> isize {
     let old = vfs::tbl_key(tgid);
     // The owner of a table CLONE_FILES children share: they keep the original,
     // the caller continues on a copy.
-    if old == tgid && sched::fdkey::thread_group_single(tgid) {
-        if let Some(n) = fd_detach_sharers(tgid) {
-            if vfs::copy_fd_table(n, tgid, tgid) { fd_redup_handles(tgid, n, tgid); }
-            return 0;
-        }
+    if old == tgid && sched::fdkey::thread_group_single(tgid) && fd_leave_to_sharers(tgid) { return 0; }
+    // The owner may have left the table meanwhile: its key and its users belong together.
+    let users = {
+        let _g = FD_RENAME.lock();
+        let old = vfs::tbl_key(tgid);
+        let owner = if old & sched::fdkey::FD_KEY_PRIVATE != 0 { tgid } else { old };
+        sched::fdkey::users(old, owner)
+    };
+    if users <= 1 { return 0; }
+    let Some(new) = fd_copy_own(tgid, false) else { return 0 };
+    match sched::fdkey::replace(tid, new, tgid) {
+        None => { close_table(new); return -12; }
+        // The other users of a private table went meanwhile.
+        Some((k, true)) if k & sched::fdkey::FD_KEY_PRIVATE != 0 => close_table(k),
+        Some(_) => {}
     }
-    let _g = FD_RENAME.lock();
-    let old = vfs::tbl_key(tgid); // the owner may have left the table meanwhile
-    let owner = if old & sched::fdkey::FD_KEY_PRIVATE != 0 { tgid } else { old };
-    if sched::fdkey::users(old, owner) <= 1 { return 0; }
-    let new = sched::fdkey::alloc_key();
-    if !vfs::copy_fd_table(tgid, new, tgid) { return 0; }
-    if !sched::fdkey::set(tid, new, tgid) {
-        let m = make_vfs_msg(vfs::VFS_CLOSE_ALL, &[new as u64]);
-        let _ = vfs::handle(&m, tid);
-        return -12;
-    }
-    fd_redup_handles(tid, old, new);
     0
 }
 
@@ -10985,9 +11016,10 @@ fn resolve_scoped(dirfd: usize, raw: &[u8], resolve: u64, follow_final: bool) ->
 /// the caller's to remove). epoll_ctl on an alias registers the socket it
 /// names (see `sock_alias_args`), so those registrations are keyed by the
 /// hidden number: drop them first, before the number can be reused.
-fn close_sock_alias_target(pid: u32, sock: usize) {
+/// `maybe_held`: a running call may hold the socket (`vfs::take_handle`).
+fn close_sock_alias_target(pid: u32, sock: usize, maybe_held: bool) {
     if !fd_private() { epoll_release_fd(pid, ep_cur(), sock); }
-    let msg = make_vfs_msg(net_server::NET_CLOSE, &[sock as u64]);
+    let msg = make_vfs_msg(net_server::NET_CLOSE, &[sock as u64, !maybe_held as u64]);
     let _ = net_server::handle(&msg, pid);
 }
 
@@ -11004,21 +11036,31 @@ fn sys_close(fd: usize) -> isize {
     // close is EBADF, and the next open may reuse it, as on Linux.
     if fd <= 2 && !vfs::fd_redirected(pid, fd) {
         if !fd_private() { epoll_release_fd(pid, ep_cur(), fd); }
-        vfs::close_console(pid, fd);
-        return 0;
+        // False: another thread put a file there or closed it since the look above.
+        if vfs::close_console(pid, fd) || !vfs::fd_redirected(pid, fd) { return 0; }
     }
     if is_sock_handle(h) || is_epoll_handle(h) {
-        // A socket or epoll fd: the handle behind it first (its epoll
-        // registrations, keyed by the handle, go with it), then the entry.
-        close_handle(pid, h);
-    } else {
+        // A socket or epoll fd: the entry first, so that no other thread can
+        // reach the handle by this number any more (`fd_handle_held`) or
+        // close it a second time, then the handle (its epoll registrations,
+        // keyed by the handle, go with it).
+        let _end = MustFinish::new();
+        if let Some((h, maybe_held)) = vfs::take_handle(pid, fd) {
+            close_handle(pid, h, maybe_held);
+            return 0;
+        }
+        // Not a socket any more: closed by another thread, or a file that its
+        // dup2 put there, which is closed below.
+    }
+    if !fd_private() {
         // The fd's epoll registrations go BEFORE the close: once the VFS frees
         // the number, a sibling thread can be handed it for a new file and
         // register that — a forget after the close would then delete the
         // newcomer's registration (measured: a notify/mio waker lost that way
         // hung cosmic-term's exit in tokio's blocking-pool shutdown).
-        if !fd_private() { epoll_release_fd(pid, ep_cur(), fd); }
+        epoll_release_fd(pid, ep_cur(), fd);
     }
+    // Also closes a socket that a dup2 of another thread put there after the look above.
     vfs::op::close(pid, fd)
 }
 
@@ -12053,7 +12095,7 @@ fn sys_open_tree(dfd: usize, path_ptr: usize, flags: usize) -> isize {
         if flags & AT_EMPTY_PATH != 0 && copy_user_path(path_ptr).map_or(false, |p| p.is_empty()) {
             let fd = dfd as u32 as i32;
             if fd < 0 { return -9; }
-            return sys_fcntl(fd as usize, if flags & OPEN_TREE_CLOEXEC != 0 { 1030 } else { 0 }, 0);
+            return sys_dupfd(fd as usize, if flags & OPEN_TREE_CLOEXEC != 0 { F_DUPFD_CLOEXEC } else { F_DUPFD }, 0);
         }
         return sys_openat(dfd, path_ptr, of, 0);
     }
@@ -13369,35 +13411,19 @@ fn net_fd_nonblock(pid: u32, fd: usize) -> bool {
     v >= 0 && v & 0x800 != 0
 }
 
+/// (F_DUPFD and F_DUPFD_CLOEXEC: [`sys_dupfd`].)
 fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     let pid = current_pid();
-    if is_epoll_handle(fd) {
-        const F_DUPFD: usize = 0;
-        const F_DUPFD_CLOEXEC: usize = 1030;
-        let r = epoll_fcntl(fd, cmd, arg);
-        // F_DUPFD{,_CLOEXEC} made a new epoll handle: give it a descriptor.
-        if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && r >= 0 {
-            return publish_handle(pid, r as usize, arg);
-        }
-        return r;
-    }
+    let cmd = cmd as u32 as usize;
+    // F_SETFD, F_SETFL, F_SETPIPE_SZ and F_ADD_SEALS take an `int`; the other commands a pointer or a pid.
+    let arg = if matches!(cmd, 2 | 4 | 1031 | 1033) { arg as u32 as usize } else { arg };
+    if is_epoll_handle(fd) { return epoll_fcntl(fd, cmd, arg); }
     if is_sock_handle(fd) {
-        const F_DUPFD: usize = 0;
         const F_GETFD: usize = 1;
         const F_SETFD: usize = 2;
         const F_GETFL: usize = 3;
         const F_SETFL: usize = 4;
-        const F_DUPFD_CLOEXEC: usize = 1030;
         return match cmd {
-            F_DUPFD | F_DUPFD_CLOEXEC => {
-                // Linux checks the minimum before duplicating anything.
-                if arg >= vfs::fd_limit(pid) { return -22; } // EINVAL
-                let msg = make_vfs_msg(net_server::NET_DUP,
-                    &[fd as u64, (cmd == F_DUPFD_CLOEXEC) as u64]);
-                let d = net_reply_val(&net_server::handle(&msg, pid));
-                if d < 0 { return d; }
-                publish_handle(pid, d as usize, arg)
-            }
             // Status flags in the caller's layout, as for a VFS fd below.
             F_SETFL => {
                 let msg = make_vfs_msg(net_server::NET_SETFL, &[fd as u64, open_flags_from_user(arg) as u64]);
@@ -13429,17 +13455,6 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     if fd <= 2 && !vfs::fd_redirected(pid, fd) {
         const F_GETFL: usize = 3;
         const F_SETFL: usize = 4;
-        const F_DUPFD:         usize = 0;
-        const F_DUPFD_CLOEXEC: usize = 1030;
-        // Duplicating stdio must produce a real new fd (a /dev/std* proxy in
-        // the VFS), not the 0 the catch-all below returns. std's
-        // `BorrowedFd::try_clone_to_owned` is F_DUPFD_CLOEXEC, and answering it
-        // with "0" hands the caller a second alias for stdin that it will later
-        // close — which is how a redirect could wedge the shell's own console.
-        if cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC {
-            let msg = make_vfs_msg(vfs::VFS_FCNTL, &[fd as u64, cmd as u64, arg as u64]);
-            return vfs_reply_val(&vfs::handle(&msg, pid));
-        }
         return match cmd {
             F_GETFL => {
                 // STDIO_FLAGS is per-process (TGID); F_SETFL's set_stdio_flags
@@ -13864,13 +13879,20 @@ fn sys_pipe2(pipefd_ptr: usize, flags: usize) -> isize {
     // stores both fds with FD_TABLES held, so it is handed a kernel buffer;
     // the pair is copied out here, with nothing held. A bad pointer is EFAULT
     // and both new ends are closed again, as on Linux.
+    const O_CLOEXEC:  usize = 0o2000000;
+    const O_NONBLOCK: usize = 0o4000;
+    const O_DIRECT:   usize = 0o40000;
+    const O_EXCL:     usize = 0o200; // O_NOTIFICATION_PIPE
+    // pipe2's O_DIRECT is one of the bits whose value differs on aarch64.
+    let oflags = open_flags_from_user(flags as u32 as usize);
+    if oflags & !(O_CLOEXEC | O_NONBLOCK | O_DIRECT | O_EXCL) != 0 { return -22; }
+    if oflags & O_EXCL != 0 { return -65; } // ENOPKG: Linux without watch queues
     if pipefd_ptr == 0 || !validate_user_buf(pipefd_ptr, 8) { return -14; }
     let mut fds = [0u32; 2];
     let rfd_ptr = fds.as_mut_ptr() as usize;
     let wfd_ptr = rfd_ptr + 4;
     let pid = current_pid();
-    // pipe2's O_DIRECT is one of the bits whose value differs on aarch64.
-    let msg = make_vfs_msg(vfs::VFS_PIPE, &[rfd_ptr as u64, wfd_ptr as u64, open_flags_from_user(flags) as u64]);
+    let msg = make_vfs_msg(vfs::VFS_PIPE, &[rfd_ptr as u64, wfd_ptr as u64, oflags as u64]);
     let r = vfs_reply_val(&vfs::handle(&msg, pid));
     if r >= 0 && !sched::uaccess::write_user(pipefd_ptr, fds) {
         sys_close(fds[0] as usize);
@@ -13903,26 +13925,68 @@ fn is_sock_handle(h: usize) -> bool { (net_server::SOCK_FD_BASE..net_server::SOC
 #[inline]
 fn is_epoll_handle(h: usize) -> bool { (EPOLL_FD_BASE..EPOLL_FD_BASE + MAX_EPOLL_FDS).contains(&h) }
 
+/// The sockets a call holds (Linux `fdget`, `net_server::hold`): when several threads share the fd table, another one may
+/// close the descriptor while the call runs or sleeps. The socket and its handle stay until the call is over.
+struct SockHold([usize; 2]);
+impl Drop for SockHold {
+    #[inline]
+    fn drop(&mut self) { for h in self.0 { if h != 0 { net_server::unhold(h); } } }
+}
+
+/// [`fd_handle`], and the call's hold on that socket (0: no need to).
+#[inline]
+fn fd_handle_held(fd: usize) -> (usize, usize) { vfs::resolve_held(sched::current_tgid(), fd, false, net_server::hold) }
+
+/// The value of a C `int` argument: the low half of its register, sign-extended.
+#[inline]
+fn int_arg(v: usize) -> usize { v as i32 as isize as usize }
+
 /// Translate the fd arguments of the syscalls that take a descriptor and act
 /// on what it names (I/O, socket calls, fcntl/ioctl/fstat, epoll) into the
-/// handle they name, once, at the boundary. close, dup and dup2/dup3 are not
-/// translated here: they act on the descriptor number itself.
+/// handle they name, once, at the boundary. close, dup, dup2/dup3
+/// and fcntl(F_DUPFD) are not translated here: they act on the descriptor number itself.
 /// poll/select readiness is translated per fd in the probe functions.
-fn fd_handle_args(number: usize, a0: usize, a2: usize) -> (usize, usize) {
+///
+/// In the calls listed here a descriptor (and AT_FDCWD) is a C `int`: only the
+/// low half of its register counts, whatever a raw caller left in the upper one
+/// (`int_arg`; `sys_mmap` does its own). Not listed, so still the whole
+/// register: fanotify_mark, move_mount, fsconfig, mq_*.
+#[inline]
+fn fd_handle_args(number: usize, a0: usize, a1: usize, a2: usize) -> (usize, usize, usize, SockHold) {
+    let int = int_arg;
+    let none = || SockHold([0; 2]);
     match number {
+        FCNTL if is_dupfd(a1 as u32 as usize) => (int(a0), a1 as u32 as usize, a2 as u32 as usize, none()),
         READ | WRITE | READV | WRITEV | PREAD64 | PWRITE64 | PREADV | PWRITEV | PREADV2
         | PWRITEV2 | FSTAT | LSEEK | IOCTL
         | FCNTL | FLOCK | FSYNC | FDATASYNC | FTRUNCATE | FSTATFS | FCHMOD | FCHOWN
-        | NEWFSTATAT | STATX | SENDFILE | FALLOCATE
+        | NEWFSTATAT | STATX | FALLOCATE
         | BIND | LISTEN | ACCEPT | ACCEPT4 | CONNECT | SENDTO | RECVFROM | SENDMSG
         | RECVMSG | SENDMMSG | RECVMMSG | SHUTDOWN | GETSOCKNAME | GETPEERNAME | SETSOCKOPT | GETSOCKOPT
         | EPOLL_PWAIT | EPOLL_PWAIT2 | VMSPLICE
-            => (fd_handle(a0), a2),
+            => { let (h, held) = fd_handle_held(int(a0)); (h, a1, a2, SockHold([held, 0])) }
+        SENDFILE => { let (h, held) = fd_handle_held(int(a0)); (h, int(a1), a2, SockHold([held, 0])) }
         // splice(fd_in, off_in, fd_out, ...): either end may be a socket.
-        EPOLL_CTL | SPLICE => (fd_handle(a0), fd_handle(a2)),
+        EPOLL_CTL | SPLICE => {
+            let ((h0, held0), (h2, held2)) = (fd_handle_held(int(a0)), fd_handle_held(int(a2)));
+            (h0, a1, h2, SockHold([held0, held2]))
+        }
         #[cfg(not(target_arch = "aarch64"))]
-        EPOLL_WAIT => (fd_handle(a0), a2),
-        _ => (a0, a2),
+        EPOLL_WAIT => (fd_handle(int(a0)), a1, a2, none()),
+        CLOSE | DUP | GETDENTS64 | FCHDIR | SYNCFS | SIGNALFD4 | TIMERFD_SETTIME | TIMERFD_GETTIME
+        | PIDFD_SEND_SIGNAL | SETNS | FSETXATTR | FGETXATTR | FLISTXATTR | FREMOVEXATTR
+        | OPENAT | OPENAT2 | READLINKAT | MKDIRAT | UNLINKAT | MKNODAT | FACCESSAT | FACCESSAT2
+        | FCHMODAT | FCHMODAT2 | FCHOWNAT | UTIMENSAT | EXECVEAT | NAME_TO_HANDLE_AT | OPEN_BY_HANDLE_AT
+        | INOTIFY_ADD_WATCH | INOTIFY_RM_WATCH | POSIX_FADVISE | READAHEAD | SYNC_FILE_RANGE | FINIT_MODULE
+            => (int(a0), a1, a2, none()),
+        #[cfg(not(target_arch = "aarch64"))]
+        GETDENTS | FUTIMESAT => (int(a0), a1, a2, none()),
+        DUP3 | TEE | PIDFD_GETFD => (int(a0), int(a1), a2, none()),
+        #[cfg(not(target_arch = "aarch64"))]
+        DUP2 => (int(a0), int(a1), a2, none()),
+        SYMLINKAT => (a0, int(a1), a2, none()),
+        COPY_FILE_RANGE | LINKAT | RENAMEAT | RENAMEAT2 => (int(a0), a1, int(a2), none()),
+        _ => (a0, a1, a2, none()),
     }
 }
 
@@ -13932,17 +13996,34 @@ fn fd_handle_args(number: usize, a0: usize, a2: usize) -> (usize, usize) {
 /// return the result.
 fn publish_handle(pid: u32, h: usize, min: usize) -> isize {
     let fd = vfs::install_handle(pid, h, min);
-    if fd < 0 { close_handle(pid, h); }
+    if fd < 0 { close_handle(pid, h, true); }
     fd
 }
 
-/// Close a socket or epoll handle that no descriptor names (any more).
-fn close_handle(pid: u32, h: usize) {
+/// While it lives, a sibling's exit_group or execve waits for this thread instead of removing it: a handle that is out of the
+/// fd table but not closed yet would stay open for good. Only for stretches that end by themselves.
+struct MustFinish;
+impl MustFinish {
+    fn new() -> Self { sched::ksync::must_finish_begin(); Self }
+}
+impl Drop for MustFinish {
+    fn drop(&mut self) { sched::ksync::must_finish_end(); }
+}
+
+/// Close a socket or epoll handle that no descriptor names (any more); `maybe_held` as for `close_sock_alias_target`.
+fn close_handle(pid: u32, h: usize, maybe_held: bool) {
     if is_epoll_handle(h) {
         let _ = sys_epoll_close(h);
     } else if is_sock_handle(h) {
-        close_sock_alias_target(pid, h);
+        close_sock_alias_target(pid, h, maybe_held);
     }
+}
+
+/// [`close_handle`] for the VFS, whose close and dup2 can find a socket or
+/// epoll fd that another thread put at the number. Only for the caller's own
+/// table: `sys_epoll_close` closes in the calling process.
+fn close_displaced(pid: u32, h: usize, maybe_held: bool) {
+    if sched::tgid_of(pid) == sched::current_tgid() { close_handle(pid, h, maybe_held); }
 }
 
 /// Is handle `h` still open in thread group `tgid` (after an exec sweep or a
@@ -14002,27 +14083,88 @@ fn not_a_socket(number: usize, fd: usize) -> Option<isize> {
     Some(if vfs::fd_ofd(current_pid(), fd).is_some() { -88 } else { -9 }) // ENOTSOCK / EBADF
 }
 
+/// Did a dup of `oldfd`, seen as `h`, answer EBADF only because another thread
+/// put a file of another kind there meanwhile? Then the caller looks again:
+/// Linux finds the old file or the new one, never none.
+#[cold]
+fn dup_source_moved(oldfd: usize, h: usize) -> bool {
+    fd_handle(oldfd) != h
+}
+
+/// dup2(oldfd, newfd): dup3 without flags, but a descriptor may be put onto
+/// itself. A negative `newfd` is past every limit: EBADF.
+#[cfg(not(target_arch = "aarch64"))]
+fn user_dup2(oldfd: usize, newfd: usize) -> isize {
+    if oldfd != newfd && newfd >= vfs::fd_limit(current_pid()) { return -9; }
+    sys_dup3(oldfd, newfd, 0)
+}
+
+/// dup3(oldfd, newfd, flags) as user space calls it: its argument checks, in
+/// Linux's order.
+fn user_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
+    const O_CLOEXEC: usize = 0x8_0000;
+    let flags = flags as u32 as usize;
+    if flags & !O_CLOEXEC != 0 || oldfd == newfd { return -22; }
+    if newfd >= vfs::fd_limit(current_pid()) { return -9; }
+    sys_dup3(oldfd, newfd, flags)
+}
+
 fn sys_dup(oldfd: usize) -> isize {
     let pid = current_pid();
-    // A socket or epoll fd duplicates as a new handle on the same object,
-    // published at the lowest free number.
-    let h = fd_handle(oldfd);
-    if is_sock_handle(h) || is_epoll_handle(h) {
-        let d = dup_handle(pid, h, false);
-        if d < 0 { return d; }
-        return publish_handle(pid, d as usize, 0);
+    loop {
+        // A socket or epoll fd duplicates as a new handle on the same object,
+        // published at the lowest free number.
+        let (h, held) = fd_handle_held(oldfd);
+        let _held = SockHold([held, 0]);
+        let r = if is_sock_handle(h) || is_epoll_handle(h) {
+            let d = dup_handle(pid, h, false);
+            if d >= 0 { return publish_handle(pid, d as usize, 0); }
+            d
+        } else {
+            // dup() picks the lowest free fd — that's VFS_ALLOC_FD. (VFS_DUP2 targets a
+            // specific newfd and rejects the u64::MAX "any" sentinel as out of range.)
+            let msg = make_vfs_msg(vfs::VFS_ALLOC_FD, &[oldfd as u64]);
+            vfs_reply_val(&vfs::handle(&msg, pid))
+        };
+        if r != -9 || !dup_source_moved(oldfd, h) { return r; }
     }
-    // dup() picks the lowest free fd — that's VFS_ALLOC_FD. (VFS_DUP2 targets a
-    // specific newfd and rejects the u64::MAX "any" sentinel as out of range.)
-    let msg = make_vfs_msg(vfs::VFS_ALLOC_FD, &[oldfd as u64]);
-    vfs_reply_val(&vfs::handle(&msg, pid))
+}
+
+const F_DUPFD: usize = 0;
+const F_DUPFD_CLOEXEC: usize = 1030;
+
+/// Is `cmd` one of the fcntl commands that duplicate the descriptor?
+#[inline]
+fn is_dupfd(cmd: usize) -> bool { cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC }
+
+/// fcntl(fd, F_DUPFD or F_DUPFD_CLOEXEC, min) on the descriptor number itself:
+/// the lowest free number from `min` on. The console (an unredirected fd 0-2)
+/// gives a real new descriptor too, a /dev/std* proxy in the VFS: std's
+/// `BorrowedFd::try_clone_to_owned` relies on it.
+fn sys_dupfd(fd: usize, cmd: usize, min: usize) -> isize {
+    let pid = current_pid();
+    loop {
+        let (h, held) = fd_handle_held(fd);
+        let _held = SockHold([held, 0]);
+        let r = if is_sock_handle(h) || is_epoll_handle(h) {
+            // Linux checks the minimum before duplicating anything.
+            if min >= vfs::fd_limit(pid) { return -22; } // EINVAL
+            let d = dup_handle(pid, h, cmd == F_DUPFD_CLOEXEC);
+            if d >= 0 { return publish_handle(pid, d as usize, min); }
+            d
+        } else {
+            let msg = make_vfs_msg(vfs::VFS_FCNTL, &[fd as u64, cmd as u64, min as u64]);
+            vfs_reply_val(&vfs::handle(&msg, pid))
+        };
+        if r == -9 && dup_source_moved(fd, h) { continue; }
+        trace_fd("fcntl", fd, cmd, min, r);
+        return r;
+    }
 }
 
 /// A second handle on the object socket/epoll handle `h` names, with its own
 /// FD_CLOEXEC (`cloexec`). The caller gives it a descriptor (or closes it).
 fn dup_handle(pid: u32, h: usize, cloexec: bool) -> isize {
-    const F_DUPFD: usize = 0;
-    const F_DUPFD_CLOEXEC: usize = 1030;
     if is_epoll_handle(h) {
         return epoll_fcntl(h, if cloexec { F_DUPFD_CLOEXEC } else { F_DUPFD }, 0);
     }
@@ -14041,50 +14183,43 @@ fn dup_handle(pid: u32, h: usize, cloexec: bool) -> isize {
 fn sys_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
     let pid = current_pid();
     const O_CLOEXEC: usize = 0x8_0000;
-    if newfd != usize::MAX {
-        let old = fd_handle(oldfd);
-        if oldfd == newfd {
-            // dup2(fd, fd) is a no-op on an open fd; let the VFS answer it
-            // (it also knows the untracked console fds).
-        } else if is_sock_handle(old) || is_epoll_handle(old) {
+    // newfd == u64::MAX: any free number, as sys_dup.
+    if newfd == usize::MAX { return sys_dup(oldfd); }
+    loop {
+        let (old, held) = fd_handle_held(oldfd);
+        let _held = SockHold([held, 0]);
+        // Whatever sits on newfd goes in the same step in which the new entry
+        // comes: the VFS closes it, a socket or epoll fd with its handle. The
+        // epoll registrations of an ordinary file, keyed by the number, go
+        // before that (Linux keys them by file, and the file that lands on
+        // newfd was never registered).
+        let forget = || if !fd_private() { epoll_release_fd(pid, ep_cur(), newfd); };
+        let r = if oldfd != newfd && (is_sock_handle(old) || is_epoll_handle(old)) {
             // A socket or epoll fd onto `newfd`: a new handle on the same
             // object, installed there. (Firefox's child launch: dup2(ipc_socket,
             // 3), then execve; a failed dup2 there is `_exit(127)`.)
             if newfd >= vfs::fd_limit(pid) { return -9; } // EBADF: past RLIMIT_NOFILE
-            let cloexec = flags & O_CLOEXEC != 0;
-            let dup = dup_handle(pid, old, cloexec);
-            if dup < 0 { return dup; }
-            // Whatever sat on newfd goes, as dup2 does: a socket or epoll fd
-            // with its handle, an ordinary file with its epoll registrations.
-            let target = fd_handle(newfd);
-            if target != newfd { close_handle(pid, target); }
-            else if vfs::vfs_get_node_kind(pid, newfd).is_some() {
-                if !fd_private() { epoll_release_fd(pid, ep_cur(), newfd); }
+            let _end = MustFinish::new();
+            let dup = dup_handle(pid, old, flags & O_CLOEXEC != 0);
+            if dup >= 0 {
+                forget();
+                let r = vfs::install_handle_at(pid, newfd, dup as usize);
+                if r < 0 { close_handle(pid, dup as usize, true); }
+                trace_fd("dup3 handle", oldfd, newfd, flags, r);
+                return r;
             }
-            let r = vfs::install_handle_at(pid, newfd, dup as usize);
-            if r < 0 { close_handle(pid, dup as usize); }
-            trace_fd("dup3 handle", oldfd, newfd, flags, r);
-            return r;
-        } else if vfs::vfs_get_node_kind(pid, oldfd).is_some()
-            || (oldfd <= 2 && !vfs::fd_redirected(pid, oldfd)) {
-            // Overwriting a socket or epoll fd with an ordinary one: its
-            // handle goes too.
-            let target = fd_handle(newfd);
-            if target != newfd && newfd < vfs::fd_limit(pid) { close_handle(pid, target); }
-        }
+            dup
+        } else {
+            // dup2(fd, fd) is a no-op on an open fd; the VFS answers it too
+            // (it knows the untracked console fds).
+            if newfd != oldfd && vfs::vfs_get_node_kind(pid, oldfd).is_some() { forget(); }
+            let msg = make_vfs_msg(vfs::VFS_DUP2, &[oldfd as u64, newfd as u64, flags as u64]);
+            vfs_reply_val(&vfs::handle(&msg, pid))
+        };
+        if r == -9 && dup_source_moved(oldfd, old) { continue; }
+        trace_fd("dup3", oldfd, newfd, flags, r);
+        return r;
     }
-    // If newfd == u64::MAX this is sys_dup (allocate any free fd).
-    let tag = if newfd == usize::MAX { vfs::VFS_ALLOC_FD } else { vfs::VFS_DUP2 };
-    // dup2/dup3 onto an open newfd closes the file that was there: its epoll
-    // registrations go with it, before the number is reused (Linux keys them
-    // by file, and the file that lands on newfd was never registered).
-    if newfd != usize::MAX && newfd != oldfd && vfs::vfs_get_node_kind(pid, oldfd).is_some() {
-        if !fd_private() { epoll_release_fd(pid, ep_cur(), newfd); }
-    }
-    let msg = make_vfs_msg(tag, &[oldfd as u64, newfd as u64, flags as u64]);
-    let r = vfs_reply_val(&vfs::handle(&msg, pid));
-    trace_fd("dup3", oldfd, newfd, flags, r);
-    r
 }
 
 fn sys_getdents64(fd: usize, buf_ptr: usize, count: usize) -> isize {
@@ -15616,6 +15751,9 @@ fn read_user_short_str(ptr: usize) -> Result<Vec<u8>, isize> {
 /// no knowledge of the VFS, which is why this goes through a function pointer.
 pub fn init_exit_teardown() {
     sched::register_exit_teardown_hook(vfs_close_all_for);
+    sched::register_group_settled_hook(net_server::drop_holds);
+    vfs::set_handle_close_hook(close_displaced);
+    sched::register_own_table_hook(close_own_table);
     sched::register_session_leader_exit_hook(tty_server::pty::session_leader_exited);
 }
 
@@ -15635,18 +15773,25 @@ fn undo_unborn_child(child: u32) {
     sched::clear_exe_path(child);
 }
 
-fn vfs_close_all_for(pid: u32) {
-    // A thread's private fd table dies with its last user.
-    if let Some((key, _tgid, last)) = sched::fdkey::drop(pid) {
+/// Close every descriptor of table `key` (a tgid or a private id) and the table.
+fn close_table(key: u32) {
+    let nm = make_vfs_msg(net_server::NET_CLOSE_ALL, &[key as u64]);
+    let _ = net_server::handle(&nm, key);
+    epoll_close_all(key);
+    let m = make_vfs_msg(vfs::VFS_CLOSE_ALL, &[key as u64]);
+    let _ = vfs::handle(&m, key);
+}
+
+/// Thread `tid` ends, or is gone: its private fd table dies with its last user.
+fn close_own_table(tid: u32) {
+    if let Some((key, _tgid, last)) = sched::fdkey::drop(tid) {
         // (A plain key names another process's table: its owner frees it.)
-        if last && key & sched::fdkey::FD_KEY_PRIVATE != 0 {
-            let nm = make_vfs_msg(net_server::NET_CLOSE_ALL, &[key as u64]);
-            let _ = net_server::handle(&nm, pid);
-            epoll_close_all(key);
-            let m = make_vfs_msg(vfs::VFS_CLOSE_ALL, &[key as u64]);
-            let _ = vfs::handle(&m, pid);
-        }
+        if last && key & sched::fdkey::FD_KEY_PRIVATE != 0 { close_table(key); }
     }
+}
+
+fn vfs_close_all_for(pid: u32) {
+    close_own_table(pid);
     // CLONE_FILES children still on this process's table take it over.
     let handed_over = sched::tgid_of(pid) == pid && fd_detach_sharers(pid).is_some();
     if !handed_over {
@@ -16717,15 +16862,31 @@ fn sys_socket(domain: usize, sock_type: usize, protocol: usize) -> isize {
     publish_handle(pid, h as usize, 0)
 }
 
-/// The backing path a pathname `sockaddr_un` names, resolved like every other
+/// An AF_UNIX address read from the caller (once), with a pathname resolved.
+struct KUnixAddr { name: [u8; 108], len: usize, host: Option<KPath> }
+
+impl KUnixAddr {
+    fn for_server(&self) -> net_server::UnixAddr<'_> {
+        net_server::UnixAddr { name: self.name, len: self.len, host: self.host.as_ref().map(|k| k.bytes()) }
+    }
+}
+
+/// The message argument naming `ua`, which the caller keeps until the net
+/// server has answered.
+fn unix_addr_word(ua: &Option<net_server::UnixAddr<'_>>) -> u64 {
+    ua.as_ref().map_or(0, |u| u as *const net_server::UnixAddr as u64)
+}
+
+/// A `sockaddr_un` of the caller: its name and the backing path a pathname has, resolved like every other
 /// path the task passes: relative to its cwd, under its chroot, through alias
-/// mounts. `Ok(None)` for anything else (another family, an abstract or empty
-/// name, a short address), which the net server handles as before.
+/// mounts. An abstract name has no path; `Ok(None)` for anything else (another
+/// family, a short address). This is the only read of the name: the net server
+/// uses what is returned here.
 ///
 /// The net server used sun_path verbatim, as a host-absolute path, so a
 /// chrooted tmux (or ssh-agent, or dbus) bound `/tmp/tmux-0/default` in the
 /// host's /tmp, not its own, and a relative name never resolved at all.
-fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Result<Option<KPath>, isize> {
+fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Result<Option<KUnixAddr>, isize> {
     const AF_UNIX: u16 = 1;
     const SUN_PATH_MAX: usize = 108;
     if addrlen < 3 { return Ok(None); }
@@ -16740,7 +16901,10 @@ fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Resul
     let mut raw = [0u8; 2 + SUN_PATH_MAX];
     let n = addrlen.min(raw.len());
     if !read(&mut raw[..n]) { return Err(-14); }
-    if u16::from_ne_bytes([raw[0], raw[1]]) != AF_UNIX || raw[2] == 0 { return Ok(None); }
+    if u16::from_ne_bytes([raw[0], raw[1]]) != AF_UNIX { return Ok(None); }
+    let mut ua = KUnixAddr { name: [0; SUN_PATH_MAX], len: addrlen - 2, host: None };
+    ua.name[..n - 2].copy_from_slice(&raw[2..n]);
+    if raw[2] == 0 { return Ok(Some(ua)); }
     let name = &raw[2..n];
     let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
     // connect("/proc/self/fd/N") where N is an O_PATH descriptor of the socket
@@ -16750,24 +16914,23 @@ fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Resul
     if let Some((fd, below)) = proc_own_fd(name) {
         if below.is_empty() && fd < net_server::SOCK_FD_BASE {
             if let Some(host) = fd_host_path(fd) {
-                if !host.ends_with(b" (deleted)") { return Ok(Some(KPath::raw(&host))); }
+                if !host.ends_with(b" (deleted)") { ua.host = Some(KPath::raw(&host)); return Ok(Some(ua)); }
             }
         }
     }
     // Mount-namespace tasks: links resolve in namespace space (bind names the
     // node itself, so its final component is not followed).
-    Ok(Some(ns_follow_links_ex(KPath::from_ns(resolve_ns(name)?)?, follow)?))
+    ua.host = Some(ns_follow_links_ex(KPath::from_ns(resolve_ns(name)?)?, follow)?);
+    Ok(Some(ua))
 }
 
 /// NET_BIND / NET_CONNECT for `sockfd`, carrying the resolved pathname (see
-/// `unix_sockaddr_backing`) in args 3-4.
+/// `unix_sockaddr_backing`) in arg 3.
 fn net_addr_call(tag: u64, sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
     let host = match unix_sockaddr_backing(addr_ptr, addrlen, tag != net_server::NET_BIND) { Ok(h) => h, Err(e) => return e };
-    let (hp, hl) = match &host { Some(k) => (k.ptr() as u64, k.bytes().len() as u64), None => (0, 0) };
-    let msg = make_vfs_msg(tag, &[sockfd as u64, addr_ptr as u64, addrlen as u64, hp, hl]);
-    let r = net_reply_val(&net_server::handle(&msg, current_pid()));
-    drop(host);
-    r
+    let ua = host.as_ref().map(|k| k.for_server());
+    let msg = make_vfs_msg(tag, &[sockfd as u64, addr_ptr as u64, addrlen as u64, unix_addr_word(&ua)]);
+    net_reply_val(&net_server::handle(&msg, current_pid()))
 }
 
 fn sys_bind(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
@@ -17064,15 +17227,13 @@ fn sys_sendto(sockfd: usize, buf_ptr: usize, len: usize,
     let mut msg = make_vfs_msg(net_server::NET_SEND,
         &[sockfd as u64, buf_ptr as u64, len as u64,
           flags as u64, addr_ptr as u64, addrlen as u64]);
-    // A pathname AF_UNIX destination travels as its resolved host path
-    // (args 6-7), as for connect(): a chrooted sender reaches /dev/log.
+    // An AF_UNIX destination travels as read and resolved here (arg 6), as
+    // for connect(): a chrooted sender reaches /dev/log.
     let host = if addr_ptr != 0 && addrlen >= 3 && addrlen <= 128 {
         match unix_sockaddr_backing(addr_ptr, addrlen, true) { Ok(h) => h, Err(e) => return e }
     } else { None };
-    if let Some(k) = &host {
-        msg.data[48..56].copy_from_slice(&(k.ptr() as u64).to_le_bytes());
-        msg.data[56..64].copy_from_slice(&(k.bytes().len() as u64).to_le_bytes());
-    }
+    let ua = host.as_ref().map(|k| k.for_server());
+    msg.data[48..56].copy_from_slice(&unix_addr_word(&ua).to_le_bytes());
     let r = net_blocking_op(pid, sockfd, flags, true, &msg);
     sigpipe_if(sockfd, r, flags)
 }
@@ -17093,7 +17254,7 @@ fn sys_sendmsg(sockfd: usize, msghdr_ptr: usize, flags: usize) -> isize {
     let pid = current_pid();
     let mut msg = make_vfs_msg(net_server::NET_SENDMSG,
         &[sockfd as u64, msghdr_ptr as u64, flags as u64]);
-    // msg_name of a pathname AF_UNIX destination, as its resolved host path.
+    // msg_name of an AF_UNIX destination, as read and resolved here.
     let host = {
         let mut h = [0u8; 12];
         let ok = unsafe { sched::uaccess::copy_from_user(h.as_mut_ptr(), msghdr_ptr, h.len()) } == 0;
@@ -17103,10 +17264,8 @@ fn sys_sendmsg(sockfd: usize, msghdr_ptr: usize, flags: usize) -> isize {
             match unix_sockaddr_backing(np, nl, true) { Ok(h) => h, Err(e) => return e }
         } else { None }
     };
-    if let Some(k) = &host {
-        msg.data[48..56].copy_from_slice(&(k.ptr() as u64).to_le_bytes());
-        msg.data[56..64].copy_from_slice(&(k.bytes().len() as u64).to_le_bytes());
-    }
+    let ua = host.as_ref().map(|k| k.for_server());
+    msg.data[48..56].copy_from_slice(&unix_addr_word(&ua).to_le_bytes());
     let r = net_blocking_op(pid, sockfd, flags, true, &msg);
     if r > 0 { uxtrace("SND", pid, sockfd, r); }
     sigpipe_if(sockfd, r, flags)
@@ -17204,25 +17363,17 @@ fn sys_getpeername(sockfd: usize, addr_ptr: usize, addrlen_ptr: usize) -> isize 
 fn sys_socketpair(domain: usize, sock_type: usize, protocol: usize, sv_ptr: usize) -> isize {
     if !validate_user_buf(sv_ptr, 8) { return -14; } // int sv[2]
     let pid = current_pid();
-    let msg = make_vfs_msg(net_server::NET_SOCKETPAIR,
-        &[domain as u64, sock_type as u64, protocol as u64, sv_ptr as u64]);
+    let msg = make_vfs_msg(net_server::NET_SOCKETPAIR, &[domain as u64, sock_type as u64, protocol as u64]);
     let r = net_reply_val(&net_server::handle(&msg, pid));
     if r < 0 { return r; }
-    // The net server wrote the two socket handles; replace them with
-    // descriptors. Either failing closes both.
-    let (ha, hb) = match (sched::uaccess::read_user::<u32>(sv_ptr), sched::uaccess::read_user::<u32>(sv_ptr + 4)) {
-        (Some(a), Some(b)) => (a as usize, b as usize),
-        _ => return -14,
-    };
+    // The two socket handles, replaced with descriptors. Either failing
+    // closes both.
+    let (ha, hb) = (r as usize & 0xffff_ffff, r as usize >> 32);
     let fa = publish_handle(pid, ha, 0);
-    if fa < 0 { close_handle(pid, hb); return fa; }
+    if fa < 0 { close_handle(pid, hb, true); return fa; }
     let fb = publish_handle(pid, hb, 0);
     if fb < 0 { let _ = sys_close(fa as usize); return fb; }
-    let sv = [fa as u32, fb as u32];
-    let ok = with_current_address_space_mut(|as_| {
-        as_.write_user_buf(sv_ptr, unsafe { core::slice::from_raw_parts(sv.as_ptr() as *const u8, 8) })
-    }).unwrap_or(false);
-    if !ok { let _ = sys_close(fa as usize); let _ = sys_close(fb as usize); return -14; }
+    if !sched::uaccess::write_user(sv_ptr, [fa as u32, fb as u32]) { let _ = sys_close(fa as usize); let _ = sys_close(fb as usize); return -14; }
     0
 }
 
@@ -17502,6 +17653,13 @@ impl EpollFdTable {
             .filter(|(_, e)| e.in_use && e.tgid == tgid).map(|(i, e)| (i, e.cloexec)).collect();
         v.extend(self.extra.iter().filter(|h| h.tgid == tgid).map(|h| (h.idx as usize, h.cloexec)));
         v
+    }
+
+    /// The lowest number from `from` on that `tgid` holds.
+    fn next_held_by(&self, tgid: u32, from: usize) -> Option<usize> {
+        let own = self.t.iter().enumerate().skip(from).find(|(_, e)| e.in_use && e.tgid == tgid).map(|(i, _)| i);
+        let copy = self.extra.iter().filter(|h| h.tgid == tgid && h.idx as usize >= from).map(|h| h.idx as usize).min();
+        own.into_iter().chain(copy).min()
     }
 
     /// Some holder of any number on instance `slot` (to re-home an instance
@@ -17839,8 +17997,13 @@ fn epoll_rehome(inst: &mut EpollInstance, slot: usize, t: &EpollFdTable, gone: u
 /// closing its epoll fds would leak instance slots (there are only
 /// MAX_EPOLL_INSTANCES of them for the whole system).
 fn epoll_close_all(tgid: u32) {
-    let held = { EPOLL_FDS.lock().held_by(tgid) };
-    for (i, _) in held { let _ = epoll_fd_drop(i, tgid); }
+    // One at a time: a process also ends when there is no memory for a list.
+    let mut from = 0;
+    loop {
+        let Some(i) = EPOLL_FDS.lock().next_held_by(tgid, from) else { return };
+        let _ = epoll_fd_drop(i, tgid);
+        from = i + 1;
+    }
 }
 
 /// One serial line per table, the first time a global epoll table runs dry.
@@ -20779,7 +20942,8 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
     use fscore::range as rg;
     let pid = current_pid();
     if flags != 0 { return -22; }
-    if fd_in >= net_server::SOCK_FD_BASE || fd_out >= net_server::SOCK_FD_BASE { return -22; }
+    // Negative, or a raw handle number: no descriptor.
+    if fd_in >= net_server::SOCK_FD_BASE || fd_out >= net_server::SOCK_FD_BASE { return -9; }
     let (fin, fout) = (vfs::fd_ref(pid, fd_in), vfs::fd_ref(pid, fd_out));
     let (fi, fo) = match (vfs::copy_facts_on(&fin), vfs::copy_facts_on(&fout)) {
         (Some(a), Some(b)) => (a, b),

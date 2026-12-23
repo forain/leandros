@@ -1324,6 +1324,49 @@ static int nat_bindable(int p) {
     close(fd);
     return r == 0;
 }
+/* Bursts of echo requests from many ping sockets at once: the replies fill the NIC's receive queue
+ * with frames that all go on to this container. The kernel took each of them one call deeper, and
+ * 64 in a row did not fit on its stack. Every reply must still come in the order it was asked for. */
+static int g_fwd_burst;
+#define BURST_SOCKS 48
+#define BURST_EACH 4
+static int fwd_burst(const char *gw) {
+    static int fd[BURST_SOCKS];
+    struct sockaddr_in to = { .sin_family = AF_INET };
+    inet_pton(AF_INET, gw, &to.sin_addr);
+    int ok = 1, got = 0, sent = 0, order = 1;
+    for (int i = 0; i < BURST_SOCKS; i++) {
+        fd[i] = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, IPPROTO_ICMP);
+        if (fd[i] < 0) { printf("DETAIL burst: socket %d errno %d\n", i, errno); ok = 0; }
+    }
+    for (int round = 0; ok && round < 25; round++) {
+        int out = 0, in = 0, last[BURST_SOCKS];
+        for (int i = 0; i < BURST_SOCKS; i++) last[i] = -1;
+        for (int k = 0; k < BURST_EACH; k++)
+            for (int i = 0; i < BURST_SOCKS; i++) {
+                unsigned char pk[8] = { 8, 0, 0, 0, 0x55, i, round, k };
+                if (sendto(fd[i], pk, 8, 0, (struct sockaddr *)&to, sizeof to) == 8) out++;
+            }
+        struct pollfd p[BURST_SOCKS];
+        for (int i = 0; i < BURST_SOCKS; i++) p[i] = (struct pollfd){ fd[i], POLLIN, 0 };
+        /* A lost reply ends the round after the timeout: ICMP may lose frames under load. */
+        while (in < out && poll(p, BURST_SOCKS, 1000) > 0)
+            for (int i = 0; i < BURST_SOCKS; i++) {
+                unsigned char rb[64];
+                while ((p[i].revents & POLLIN) && recv(fd[i], rb, sizeof rb, 0) >= 8) {
+                    if (rb[0] != 0 || rb[6] != round) continue; /* late reply of an earlier round */
+                    if (rb[7] <= last[i]) order = 0;
+                    last[i] = rb[7];
+                    in++;
+                }
+            }
+        sent += out; got += in;
+    }
+    for (int i = 0; i < BURST_SOCKS; i++) if (fd[i] >= 0) close(fd[i]);
+    printf("DETAIL burst: %d requests, %d replies, order %s\n", sent, got, order ? "kept" : "BROKEN");
+    /* and forwarding still works afterwards */
+    return ok && order && got > 0 && got >= sent / 2 && icmp_ping(gw);
+}
 static int fwd_body(void) {
     g_ip = "10.97.0.2";
     int s = nl_sock();
@@ -1386,7 +1429,7 @@ static int fwd_body(void) {
         close(fd);
         ok = 1;
     }
-    else { char gw[32]; fwd_gateway(gw); ok = icmp_ping(gw); }
+    else { char gw[32]; fwd_gateway(gw); ok = icmp_ping(gw); if (ok && g_fwd_burst) ok = fwd_burst(gw); }
     return ok == g_fwd_expect ? 0 : 4 + ok;
 }
 /* Attacker netns: takes the victim's MAC and the victim-network address, then pings the bridge to get learned. */
@@ -2076,6 +2119,13 @@ static void nftnat_internal(void) { g_fwd_nft = FN_RULES_FMT_A; g_fwd_expect_ovr
 static void nftnat_masq_ok(void) { g_fwd_nft = FN_RULES_FMT_B; fwd_case("nftnat_masq_ok", 0, 1); g_fwd_nft = NULL; }
 static void fwd_udp(void) { fwd_case("fwd_udp", 0, 1); }
 static void fwd_ping(void) { fwd_case("fwd_ping", 1, 1); }
+static void fwd_burst_ping(void) {
+    g_fwd_burst = 1; g_fwd_msg = "bursts of echo requests are answered through NAT, in order";
+    fwd_case("fwd_burst", 1, 1);
+    g_fwd_burst = 0; g_fwd_msg = NULL;
+    /* 64 is the most the kernel takes in one go; how close a run gets depends on the host. */
+    printf("fwd_burst: longest run of forwarded frames in one receive: %ld\n", stat_get("rx_run"));
+}
 static void fwd_off(void) { fwd_case("fwd_off", 0, 0); }
 static void fwd_icmperr(void) { fwd_case("fwd_icmperr", 3, 1); }
 static void fwd_tcp(void) { fwd_case("fwd_tcp", 2, 1); }
@@ -2805,6 +2855,7 @@ int main(int argc, char **argv) {
     if (want("routed_l3_off")) routed_off();
     if (want("ifctl_recreate")) ifctl_recreate();
     if (want("fwd_ping")) fwd_ping();
+    if (want("fwd_burst")) fwd_burst_ping();
     if (want("fwd_off")) fwd_off();
     if (want("fwd_icmperr")) fwd_icmperr();
     if (want("fwd_tcp")) fwd_tcp();

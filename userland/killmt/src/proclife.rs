@@ -16,6 +16,11 @@
 //!                 child's pid; no image may survive (the report pipe reaches
 //!                 EOF) or run under another pid, and no second record may
 //!                 appear.
+//!   own_table   — a thread with a descriptor table of its own
+//!                 (unshare(CLONE_FILES)) spins in user mode when its process
+//!                 is killed, exits or execs, or execs itself, or is the
+//!                 leader and ends before the others: the files that only
+//!                 this table had are closed, or kept for its new image.
 //!   exec_state  — a non-leader execve: the new image must find the process
 //!                 pid and tgid, the cwd, umask, ignored signal, reset
 //!                 handler and pending alarm set before the threads were
@@ -72,7 +77,7 @@ fn disposition(sig: i32) -> u64 {
 
 extern "C" fn usr2_handler(_: i32) {}
 
-pub const NAMES: [&str; 12] = ["exit_settle", "exec_kill", "exec_clone", "exec_sibfault", "exec_sibkill", "exec_sibterm", "exec_tidkill", "exec_tidterm", "exec_exit", "exec_state", "leaderless_exit", "exec_leaderless"];
+pub const NAMES: [&str; 13] = ["own_table", "exit_settle", "exec_kill", "exec_clone", "exec_sibfault", "exec_sibkill", "exec_sibterm", "exec_tidkill", "exec_tidterm", "exec_exit", "exec_state", "leaderless_exit", "exec_leaderless"];
 
 /// Run proclife mode `name` for `iters` iterations; prints PASS/FAIL.
 pub fn run(name: &str, iters: usize) -> bool {
@@ -88,6 +93,7 @@ pub fn run(name: &str, iters: usize) -> bool {
         "exec_clone" => exec_clone(iters.max(300)),
         "exec_state" => exec_state(iters.min(20)),
         "leaderless_exit" => leaderless_exit(iters.min(20)),
+        "own_table" => own_table(iters.max(100)),
         "exec_leaderless" => exec_leaderless(iters.min(20)),
         _ => Err(format!("unknown mode {}", name)),
     };
@@ -877,6 +883,142 @@ fn exec_state(iters: usize) -> Result<String, String> {
         if text.trim() != "OK" || !wifexited(st) || wexitstatus(st) != 42 {
             return Err(format!("it {}: report {:?} status 0x{:x}", it, text.trim(), st));
         }
+    }
+    Ok(format!("{}/{}", iters, iters))
+}
+
+#[cfg(target_arch = "x86_64")]  const SYS_UNSHARE: u64 = 272;
+#[cfg(target_arch = "aarch64")] const SYS_UNSHARE: u64 = 97;
+const CLONE_FILES: u64 = 0x400;
+#[cfg(target_arch = "x86_64")]  const SYS_CLONE: u64 = 56;
+#[cfg(target_arch = "aarch64")] const SYS_CLONE: u64 = 220;
+const OWN_TABLE: [&str; 9] = ["SIGKILL", "exit_group by the leader", "execve by the leader",
+                              "execve by the thread with its own table", "execve while the leader has its own table",
+                              "execve by such a thread while a CLONE_FILES child has the other table",
+                              "execve by such a thread while a CLONE_FILES child that shares its table ends",
+                              "execve by the leader while a CLONE_FILES child ends",
+                              "pthread_exit of the leader with its own table"];
+
+/// A CLONE_FILES child that ends some time in the next 3 ms, so around the execve of its parent.
+fn short_sharer(res: i32) {
+    let c = unsafe { syscall4(SYS_CLONE, CLONE_FILES | 17 /* SIGCHLD */, 0, 0, 0) };
+    if c == 0 { unsafe { spin_for(Duration::from_micros(getpid() as u64 * 37 % 3000)); _exit(0) } }
+    if c < 0 { say(res, "clone failed "); }
+}
+
+/// `--own-table keep gone res`: the image own_table's child execs. It writes to `keep`, which its table must have, checks
+/// that the number `gone` names nothing, and lives until it is killed.
+pub fn own_table_main(args: &[String]) -> ! {
+    let n = |i: usize| -> i32 { args.get(i).and_then(|s| s.parse().ok()).unwrap_or(-1) };
+    let (keep, gone, res) = (n(2), n(3), n(4));
+    if unsafe { write(keep, b"K".as_ptr(), 1) } != 1 { say(res, "the new image lost a file "); }
+    if unsafe { fcntl(gone, F_GETFD) } != -1 { say(res, "the new image has a file of another thread's table "); }
+    say(res, "up");
+    unsafe { close(res); }
+    park_forever()
+}
+
+fn say(fd: i32, s: &str) { unsafe { write(fd, s.as_ptr(), s.len()); } }
+
+fn own_table_exec(keep: i32, gone: i32, res: i32) -> ! {
+    let path = cstr("/bin/killmt");
+    let args = [cstr("killmt"), cstr("--own-table"), cstr(&keep.to_string()), cstr(&gone.to_string()), cstr(&res.to_string())];
+    let argv: [*const u8; 6] = [args[0].as_ptr(), args[1].as_ptr(), args[2].as_ptr(), args[3].as_ptr(), args[4].as_ptr(), core::ptr::null()];
+    let envp: [*const u8; 1] = [core::ptr::null()];
+    unsafe { execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()); }
+    say(res, "execve failed ");
+    unsafe { _exit(99) }
+}
+
+/// Pipe write ends: only the thread with its own table keeps `own`, only the table of the others keeps `rest`. `go`: the
+/// parent's word to the CLONE_FILES child.
+fn own_table_child(variant: usize, own: i32, rest: i32, res: i32, go: i32) -> ! {
+    let leader_has = variant == 4 || variant == 8;
+    let step = Arc::new(AtomicUsize::new(0));
+    let split = move || {
+        if unsafe { syscall1(SYS_UNSHARE, CLONE_FILES) } != 0 { say(res, "unshare failed "); unsafe { _exit(98) } }
+        unsafe { close(rest); }
+    };
+    let st = step.clone();
+    thread::spawn(move || {
+        if !leader_has { split(); } else { while st.load(Ordering::SeqCst) < 1 { std::hint::spin_loop(); } unsafe { close(own); } }
+        st.fetch_add(1, Ordering::SeqCst);
+        while st.load(Ordering::SeqCst) < 2 { std::hint::spin_loop(); }
+        spin_for(Duration::from_millis(1));
+        match variant { 3 | 5 => own_table_exec(own, rest, res), 4 => own_table_exec(rest, own, res),
+            6 => { short_sharer(res); own_table_exec(own, rest, res) }
+            // The process goes on without its leader and has its files.
+            8 => { if unsafe { write(rest, b"K".as_ptr(), 1) } != 1 { say(res, "the process lost a file "); } say(res, "up"); spin_forever() }
+            _ => spin_forever() }
+    });
+    if leader_has {
+        split();
+        step.fetch_add(1, Ordering::SeqCst);
+        if variant == 8 { unsafe { syscall1(SYS_EXIT_THREAD, 0); } }
+        spin_forever();
+    }
+    while step.load(Ordering::SeqCst) < 1 { std::hint::spin_loop(); }
+    unsafe { close(own); }
+    if variant == 5 {
+        let c = unsafe { syscall4(SYS_CLONE, CLONE_FILES | 17 /* SIGCHLD */, 0, 0, 0) };
+        if c == 0 {
+            // A process of its own on the table of the leader: that table must outlive the execve.
+            let mut b = 0u8;
+            unsafe { if read(go, &mut b, 1) == 1 { write(rest, b"C".as_ptr(), 1); } _exit(0) }
+        }
+        if c < 0 { say(res, "clone failed "); }
+    }
+    step.fetch_add(1, Ordering::SeqCst);
+    spin_for(Duration::from_millis(2));
+    match variant {
+        0 => { say(res, "up"); unsafe { close(res); } spin_forever() }
+        1 => { unsafe { syscall1(nr::EXIT_GROUP, 0); } }
+        2 => own_table_exec(rest, own, res),
+        7 => { short_sharer(res); own_table_exec(rest, own, res) }
+        _ => {}
+    }
+    spin_forever()
+}
+
+/// Every end of a process with such a thread. The table must go also when its thread was running on a CPU at that moment:
+/// the peer of a file that only it had must see the end while the parent, and in the exec cases the new image, live on. With
+/// more rounds than there can be such tables (64), a table that stays also makes unshare fail.
+fn own_table(iters: usize) -> Result<String, String> {
+    for it in 0..iters {
+        let variant = it % OWN_TABLE.len();
+        let fail = |what: String| Err(format!("it {}, {}: {}", it, OWN_TABLE[variant], what));
+        let (mut own, mut rest, mut rp, mut go) = ([0i32; 2], [0i32; 2], [0i32; 2], [0i32; 2]);
+        unsafe { pipe(own.as_mut_ptr()); pipe(rest.as_mut_ptr()); pipe(rp.as_mut_ptr()); pipe(go.as_mut_ptr()); }
+        let pid = unsafe { fork() };
+        if pid < 0 { return fail("fork failed".to_string()); }
+        if pid == 0 { unsafe { close(own[0]); close(rest[0]); close(rp[0]); close(go[1]); } own_table_child(variant, own[1], rest[1], rp[1], go[0]); }
+        unsafe { close(own[1]); close(rest[1]); close(rp[1]); close(go[0]); }
+        // Up to the end of `res`: another table's copy of it goes with that table.
+        let mut rep = String::new();
+        if variant != 1 {
+            let t0 = Instant::now();
+            while !rep.ends_with("up") && t0.elapsed() < Duration::from_secs(20) {
+                let mut b = 0u8;
+                if unsafe { read(rp[0], &mut b, 1) } != 1 { break; }
+                rep.push(b as char);
+            }
+        }
+        if variant == 0 { unsafe { kill(pid, SIGKILL); } }
+        if variant == 5 { unsafe { write(go[1], b"g".as_ptr(), 1); } }
+        // The new image holds one of the two, and has written to it.
+        let (held, closed) = match variant { 3 | 5 | 6 => (Some(own[0]), rest[0]), 2 | 4 | 7 | 8 => (Some(rest[0]), own[0]), _ => (None, own[0]) };
+        let (text, eof) = drain(closed, Duration::from_secs(10));
+        let kept = held.map_or(true, |fd| { let mut b = 0u8; unsafe { read(fd, &mut b, 1) == 1 && b == b'K' } });
+        if variant >= 2 { unsafe { kill(pid, SIGKILL); } }
+        let st = wait_bounded(pid, 0, Duration::from_secs(20));
+        let (_, end) = drain(rp[0], Duration::from_secs(10));
+        for fd in [own[0], rest[0], rp[0], go[1]] { unsafe { close(fd); } }
+        if st.is_none() { return fail(format!("not reaped ({})", proc_diag(pid))); }
+        if variant != 1 && rep != "up" { return fail(format!("{:?}", rep)); }
+        if variant == 5 && text != "C" { return fail("the CLONE_FILES child lost its files".to_string()); }
+        if !eof { return fail("a file that only the ended thread's table had is still open".to_string()); }
+        if !kept { return fail("the new image does not have the file of its thread".to_string()); }
+        if !end { return fail("a pipe that the whole process had is still open after its end".to_string()); }
     }
     Ok(format!("{}/{}", iters, iters))
 }

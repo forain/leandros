@@ -60,7 +60,7 @@ config R8169
 	depends on PCI
 	default y
 	help
-	  =m builds modules/r8169, loaded by the PCI alias 10ec:8168/8161/8136/8169/8167. The PHY firmware
+	  =m builds modules/r8169, loaded by the PCI alias 10ec:8168/8161/8136/8169/8167/8125. The PHY firmware
 	  patch is requested from the mounted root, as for =y.
 
 config IWLWIFI

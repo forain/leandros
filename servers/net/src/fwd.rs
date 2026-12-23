@@ -87,7 +87,7 @@ pub(crate) static INQ_N: AtomicUsize = AtomicUsize::new(0);
 /// Diagnostic counters (/proc/net/nic "fwd_stats:"): where a forwarded UDP/ICMP flow is lost.
 /// Order: ing_udp ing_ttl ing_noroute ing_nft_drop ing_nopick emit arp_hit arp_miss pend_exp
 /// arp_learn arp_flush nicrx_udp nicrx_udp_hit nicrx_udp_miss icmperr_rx
-pub(crate) static STAT: [AtomicUsize; 35] = [const { AtomicUsize::new(0) }; 35];
+pub(crate) static STAT: [AtomicUsize; 36] = [const { AtomicUsize::new(0) }; 36];
 /// icmp_error_rx rejection reasons live at STAT[15 + n]; the last quoted tuple that found no conntrack entry is kept here.
 pub(crate) static LASTQ: [core::sync::atomic::AtomicU64; 2] = [core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)];
 fn rej(n: usize) -> bool { STAT[15 + n].fetch_add(1, Ordering::Relaxed); false }
@@ -121,6 +121,9 @@ pub(crate) const S6_RX_HIT: usize = 31;
 pub(crate) const S6_RX_MISS: usize = 32;
 pub(crate) const S_NONAT: usize = 33;
 const S_PARKED: usize = 34;
+const S_RX_RUN: usize = 35;
+/// `n` frames in a row went elsewhere in one receive of a NIC's stack ("rx_run": the longest run).
+pub(crate) fn note_rx_run(n: usize) { if n > 1 { STAT[S_RX_RUN].fetch_max(n, Ordering::Relaxed); } }
 #[inline] pub(crate) fn stat6(i: usize) { STAT[i].fetch_add(1, Ordering::Relaxed); }
 #[inline] fn stat(i: usize) { STAT[i].fetch_add(1, Ordering::Relaxed); }
 
@@ -128,7 +131,7 @@ pub(crate) fn dump_stats(w: &mut dyn core::fmt::Write) {
     let _ = write!(w, "fwd_stats:");
     for (n, i) in ["ing_udp", "ing_ttl", "ing_noroute", "ing_nft_drop", "ing_nopick", "emit", "arp_hit", "arp_miss", "pend_exp",
                    "arp_learn", "arp_flush", "nicrx_udp", "nicrx_hit", "nicrx_miss", "icmperr_rx",
-                   "rej_hdr", "rej_frag", "rej_qhdr", "rej_proto", "rej_noct", "rej_odst", "icmperr_queued", "v6_nat", "v6_noroute", "v6_nomac", "v6_emit", "v6_nd_hit", "v6_nd_miss", "v6_nd_learn", "v6_rx", "v6_rx_l4", "v6_rx_hit", "v6_rx_miss", "route_nonat", "parked"].iter().zip(STAT.iter()) {
+                   "rej_hdr", "rej_frag", "rej_qhdr", "rej_proto", "rej_noct", "rej_odst", "icmperr_queued", "v6_nat", "v6_noroute", "v6_nomac", "v6_emit", "v6_nd_hit", "v6_nd_miss", "v6_nd_learn", "v6_rx", "v6_rx_l4", "v6_rx_hit", "v6_rx_miss", "route_nonat", "parked", "rx_run"].iter().zip(STAT.iter()) {
         let _ = write!(w, " {}={}", n, i.load(Ordering::Relaxed));
     }
     let _ = writeln!(w);

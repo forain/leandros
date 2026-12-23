@@ -221,6 +221,11 @@ uses `target_addr`.
 - `has_ip_addr`: an interface holding any IPv4 address in 127.0.0.0/8 owns the
   whole block (Linux lo); `get_source_address_ipv4` returns a loopback
   destination as its own source.
+- `lookup_hardware_addr`: a packet to that block goes to the interface's own
+  MAC, without ARP. The request to itself did not count as progress in `poll`,
+  so it lay in the loopback device until the socket's one-second timer, and a
+  second address within a second waited for the request rate limit on top
+  (nettest `raw_close_delivers` with loopback shards).
 - `raw::Socket::send_pending` / `icmp::Socket::send_pending` (like udp), so the
   net server keeps a closed raw/ICMP socket as an orphan until its queued
   packet left.

@@ -1105,6 +1105,14 @@ build_fpostest() {
     "$ROOT_DIR/userland/fpostest/build.sh" "$arch"
 }
 
+# Function to build sockrace -- a socket closed while another thread uses it
+# (userland/sockrace). Same shape as oomtest.
+build_sockrace() {
+    local arch="$1"
+    echo "Building $arch sockrace..."
+    "$ROOT_DIR/userland/sockrace/build.sh" "$arch"
+}
+
 # Function to build greetd-login -- start a desktop session from a root
 # shell over greetd IPC (userland/greetdlogin). Same shape as procmax.
 build_greetdlogin() {
@@ -1528,6 +1536,7 @@ for arch in "${ARCHS[@]}"; do
     phase build_pidwraptest crate_step userland/pidwraptest build_pidwraptest "$arch"
     phase build_oomtest crate_step userland/oomtest build_oomtest "$arch"
     phase build_fpostest crate_step userland/fpostest build_fpostest "$arch"
+    phase build_sockrace crate_step userland/sockrace build_sockrace "$arch"
     phase build_blanktest crate_step userland/blanktest build_blanktest "$arch"
     phase build_mintest crate_step userland/mintest build_mintest "$arch"
     phase build_greetdlogin crate_step userland/greetdlogin build_greetdlogin "$arch"
