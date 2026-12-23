@@ -41,6 +41,8 @@ Before the child is enqueued (the `before_enqueue` hook), the per-process kernel
 
 `CLONE_VFORK` parks the parent on `VFORK_WAIT_CHANNEL` (three-phase, so a release that lands between the check and the park is not lost) until `vfork_complete` runs at the child's successful `execve` or exit. Signals do not interrupt this wait, as on Linux. Before 2026-09-16 the parent yield-spun, burning one CPU for every spawn's exec window.
 
+`CLONE_PARENT` makes the new process a sibling: it gets the parent and the exit signal of the caller's process (the signal in the flags is not looked at), read in the `RUN_QUEUE` hold that enqueues it, so a parent that ends meanwhile hands both to the same new one. An init, of a PID namespace or the first process, gets `EINVAL`: nobody would collect its siblings.
+
 `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID` and `CLONE_SETTLS` are honoured; the tid words are written through the VMA tables before the child becomes runnable (no user-memory access under `RUN_QUEUE`, see [invariants.md](invariants.md)), after `sys_clone_or_fork` has prefaulted them with no lock held. The `CLONE_PARENT_SETTID` story is in [threads-and-futex.md](threads-and-futex.md#clone_parent_settid-and-the-musl-thread-list-lock).
 
 Parentage: a child's `ppid` is the *thread* that forked it. Everything that cares about the parent *process* goes through the tgid: `getppid` reports the leader's parent as a tgid, `wait_scan` matches children forked from any thread of the caller, and the `EXIT_LOG` record stores `parent_tgid` resolved at exit time (the forking thread may itself die first).

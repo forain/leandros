@@ -24393,7 +24393,8 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
         if req.set_tid.is_some() { return -22; }
     }
     if flags & (CLONE_THREAD | CLONE_PARENT) != 0 && cur_pidns_child != cur_pidns { return -22; }
-    if flags & CLONE_PARENT != 0 && cur_pidns != 0 && sched::pidns::self_v(sched::current_tgid()) == 1 { return -22; }
+    // An init, the first process included: nobody would collect its siblings.
+    if flags & CLONE_PARENT != 0 && (sched::pidns::self_v(sched::current_tgid()) == 1 || sched::parent_of_caller() == 0) { return -22; }
     if req.set_tid.is_some() && cur_pidns_child != 0 { return -22; }
     // The SEM_UNDO list names semaphores of the parent's namespace.
     if flags & CLONE_NEWIPC != 0 && flags & CLONE_SYSVSEM != 0 { return -22; }
@@ -24558,6 +24559,7 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
             exit_signal: (flags & CSIGNAL) as u8,
             set_tid: req.set_tid,
             share_fs: flags & CLONE_FS != 0,
+            sibling: flags & CLONE_PARENT != 0,
             userns: req.userns,
             pidns: req.pidns,
             netns: req.netns,

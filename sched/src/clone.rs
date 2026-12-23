@@ -188,6 +188,8 @@ pub struct ForkOpts {
     pub set_tid: Option<u32>,
     /// CLONE_FS: share cwd, root and umask with the parent.
     pub share_fs: bool,
+    /// CLONE_PARENT: the child is the caller's sibling, see [`join_siblings`].
+    pub sibling: bool,
     /// CLONE_NEWUSER: the pre-created user namespace id for the child (0 = inherit).
     pub userns: crate::ns::NsId,
     /// CLONE_NEWPID: the pre-created pid namespace id for the child (0 = pid_for_children).
@@ -211,8 +213,25 @@ pub struct ForkOpts {
 
 impl Default for ForkOpts {
     fn default() -> Self {
-        ForkOpts { vfork: false, child_stack: 0, tls: None, exit_signal: 17, set_tid: None, share_fs: false, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, mntns: 0, cgns: 0, ptid: 0, set_ctid: 0, clear_ctid: 0 }
+        ForkOpts { vfork: false, child_stack: 0, tls: None, exit_signal: 17, set_tid: None, share_fs: false, sibling: false, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, mntns: 0, cgns: 0, ptid: 0, set_ctid: 0, clear_ctid: 0 }
     }
+}
+
+/// The real parent of the calling process, as its leader has it (a thread's own `ppid` names the thread that made it).
+/// 0: none, the first process.
+pub fn parent_of_caller() -> u32 {
+    let rq = super::RUN_QUEUE.lock();
+    rq.find_pid(super::current_pid()).map_or(0, |t| rq.find_pid(t.tgid).unwrap_or(t).ppid)
+}
+
+/// Under RUN_QUEUE, just before `child` is enqueued: CLONE_PARENT gives it the parent of `caller`'s process (one that ended
+/// since has handed the caller to another parent under this lock), and it ends with the signal the caller's process ends with.
+fn join_siblings(rq: &crate::runqueue::RunQueue, caller: u32, child: &mut task::Task) {
+    let Some(t) = rq.find_pid(caller) else { return };
+    let l = rq.find_pid(t.tgid).unwrap_or(t);
+    child.ppid = l.ppid;
+    child.parent_exec_id = l.parent_exec_id;
+    child.exit_signal = l.exit_signal;
 }
 
 /// Under RUN_QUEUE, just before `child` is enqueued: CLONE_FS makes it a
@@ -722,6 +741,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             child.exec_id = p.exec_id;
             child.parent_exec_id = p.exec_id;
         }
+        if opts.sibling { join_siblings(&rq, parent_pid, &mut child); }
         if super::group_exiting_locked(&rq, parent_pid) {
             // Lane exitexec: see `group_exiting_locked`.
             drop(rq);
@@ -841,6 +861,7 @@ pub fn clone_thread(
     #[allow(dead_code)]
     const CLONE_SETTLS:         usize = 0x0008_0000;
     const CLONE_THREAD:         usize = 0x0001_0000;
+    const CLONE_PARENT:         usize = 0x0000_8000;
     const CLONE_VM:             usize = 0x0000_0100;
     const CLONE_PARENT_SETTID:  usize = 0x0010_0000;
     const CLONE_CHILD_SETTID:   usize = 0x0100_0000;
@@ -1101,6 +1122,7 @@ pub fn clone_thread(
             child.exec_id = p.exec_id;
             child.parent_exec_id = if flags & CLONE_THREAD == 0 { p.exec_id } else { p.parent_exec_id };
         }
+        if flags & (CLONE_PARENT | CLONE_THREAD) == CLONE_PARENT { join_siblings(&rq, parent_pid, &mut child); }
         if super::group_exiting_locked(&rq, parent_pid) {
             // Lane exitexec: see `group_exiting_locked`.
             drop(rq);
