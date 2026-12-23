@@ -223,6 +223,12 @@ def main():
         # With `bind` as well: the flags of that one mount, nosuid too.
         for tag in ("S_sda", "E_sda", "E_dup"): flags2(tag, set(), True, True)
         flags2("S_dup", {"nosuid"}, True, True)
+        # The first mount is nosuid, the second is not: a set-user-ID program gets the owner's id at the second one only.
+        rc, outs = drv("run", f"mount -t f2fs -o nosuid /dev/{da} /mnt/sda && mount -t f2fs /dev/{da} /mnt/dup; cp /bin/mountopt /mnt/sda/s; "
+                       "chown 0:0 /mnt/sda/s; chmod 4755 /mnt/sda/s; for m in sda dup; do /bin/mountopt as-user /mnt/$m/s; echo SUID_$m=$?; done; "
+                       "rm -f /mnt/sda/s; umount /mnt/dup; umount /mnt/sda; echo DONES", "120", timeout=200)
+        gs = lambda tag: (re.search(rf"^{tag}=(.*)$", outs, re.M) or [None, ""])[1].strip()
+        check("second_mount_own_suid", gs("SUID_sda") == "1" and gs("SUID_dup") == "0" and "DONES" in outs, outs.strip()[-300:])
         check("second_mount_flags_done", "DONE5" in out5, out5.strip()[-200:] if "DONE5" not in out5 else "")
         # Each mount is a mount of its own (card f2fs-double-mount-leftovers): the volume's device number in mountinfo, own
         # flags, `ro` of the volume shown at both, files opened through one keep that one busy and not the other, and the

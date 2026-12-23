@@ -4903,6 +4903,10 @@ fn path_mnt_flags(path: &[u8]) -> u8 {
     mount_of_path(path).map_or(0, |e| mount_flags(&e) & !mnt::MNT_RDONLY)
 }
 pub fn path_on_nosuid_mount(path: &[u8]) -> bool { path_mnt_flags(path) & mnt::MNT_NOSUID != 0 }
+/// The same for a path that leads through the mount `id` of namespace 0: a further mount of the volume has its own nosuid.
+pub fn path_nosuid_via(path: &[u8], id: u32) -> bool {
+    path_on_nosuid_mount(path) && !mount_of_path(path).is_some_and(|e| alias::suid_volume(id, e.prefix.as_bytes()))
+}
 /// Is the file system backing path `path` lives on mounted read-only? (The flags of the mount of a namespace the path was
 /// reached through are the caller's to ask for.)
 pub fn path_on_rdonly_mount(path: &[u8]) -> bool { tmpfs_path(path).is_none() && mount_of_path(path).is_some_and(|e| e.rdonly) }
@@ -4957,12 +4961,18 @@ fn tmpfs_st_flags(path: &[u8]) -> u64 { mnt_to_st(tmpfs_flags_of(path)) }
 
 /// `MNT_NOSUID | MNT_NODEV | MNT_NOEXEC` of the mount an open file is on, whatever became of its name. A bind or alias mount of
 /// namespace 0 that the file was opened through decides alone (it took over the flags of the file system when it was made), except
-/// that the file system's nosuid holds everywhere; for a mount of a namespace the file system's flags count too. A file on no mount
+/// that the file system's nosuid holds everywhere but on a further mount of the volume, which has its own; for a mount of a namespace the file system's flags count too. A file on no mount
 /// (a memfd, a dma-buf) is nosuid and nothing else, as on Linux, where its mount is in no namespace.
 fn desc_mount_flags(kind: &VnodeKind, ofd: u32) -> u8 {
     let own = own_mount_flags(kind);
     let f = match ofd::mnt_rec(ofd) {
-        Some(m) if m.0 == u16::MAX && alias::is_gen(m.1) => mnt_rec_flags(m) | own & mnt::MNT_NOSUID,
+        Some(m) if m.0 == u16::MAX && alias::is_gen(m.1) => {
+            let suid = own & mnt::MNT_NOSUID != 0 && match *kind {
+                VnodeKind::MountedFile { port, .. } => mount_prefix_by_port(port).is_some_and(|p| alias::suid_volume(m.1, p.as_bytes())),
+                _ => false,
+            };
+            mnt_rec_flags(m) | if suid { 0 } else { own & mnt::MNT_NOSUID }
+        }
         Some(m) => mnt_rec_flags(m) | own,
         None => own,
     };

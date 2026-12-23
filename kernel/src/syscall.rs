@@ -7936,7 +7936,8 @@ fn exec_permitted(kp: &KPath, pid: u32) -> isize {
 fn path_ignores_setid(kp: &KPath) -> bool {
     let mut crossed = false;
     let _ = backing_walk(kp.ns_bytes(), &mut crossed);
-    crossed || mnt_exec_flags(kp.via).1 || kp.tree().0 != sched::current_mntns() || vfs::path_on_nosuid_mount(kp.bytes())
+    crossed || mnt_exec_flags(kp.via).1 || kp.tree().0 != sched::current_mntns()
+        || vfs::path_nosuid_via(kp.bytes(), kp.mnt0.map_or(0, |m| m.0))
 }
 
 /// The ids a set-user-ID / set-group-ID file grants on exec, unless its mount is nosuid (`path_ignores_setid`): `(Some(owner),

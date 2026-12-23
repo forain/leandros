@@ -1732,6 +1732,11 @@ fn main() {
         exit(0);
     }
     if args.len() == 6 && args[1] == "fresh" { exit(fresh(&args[2], &args[3], &args[4], &args[5])); }
+    // As user 1000 run a copy of this program: 0 when it has the user id 0 (set-user-ID root and honoured), else 1.
+    if args.len() == 3 && args[1] == "as-user" {
+        if unsafe { setgroups(0, std::ptr::null()) != 0 || setgid(1000) != 0 || setuid(1000) != 0 } { exit(3); }
+        exit(Command::new(&args[2]).arg("euid").status().ok().and_then(|s| s.code()).unwrap_or(4));
+    }
     if args.len() == 4 && args[1] == "child-ns" { exit(child_ns(&args[2], &args[3])); }
     if unsafe { geteuid() } != 0 { println!("mountopt: SKIP (not root)"); return; }
     um_all();

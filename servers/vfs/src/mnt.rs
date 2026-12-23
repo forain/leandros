@@ -2329,6 +2329,11 @@ pub fn honours_suid(id: u32) -> bool {
     SELF_BINDS.lock().iter().find(|m| m.2 == id).map_or(false, |m| m.1 & super::MNT_NOSUID == 0)
 }
 
+/// Is `id` a further mount of the f2fs volume mounted at `prefix`, and do set-ID bits count on it?
+pub fn suid_volume(id: u32, prefix: &[u8]) -> bool {
+    ALIASES.lock().iter().any(|a| a.gen == id && a.fstype == "f2fs" && a.source == prefix && a.suid && a.flags & super::MNT_NOSUID == 0)
+}
+
 /// The mount point of the alias whose mount point is exactly `path`.
 pub fn is_mountpoint(path: &[u8]) -> bool {
     if ACTIVE.load(Ordering::Acquire) == 0 { return SELF_BINDS.lock().iter().any(|m| m.0.as_slice() == path); }
