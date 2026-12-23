@@ -7,8 +7,8 @@
 //! only patches an already cached one).
 //!
 //! Written pages wait for the daemon without a limit, as on Linux; an error answer or the end of the connection fails them.
-//! Only who needs the result waits: fsync, close, a throttled writer, umount. Everybody else (the flusher, sync(2), msync
-//! MS_ASYNC, the handle of an unmapped file) sends the WRITE with a copy of the pages and goes on; [`Late`] tracks it until
+//! Only who needs the result waits: fsync, close, umount. Everybody else (the flusher, sync(2), msync MS_ASYNC, a
+//! throttled writer, the handle of an unmapped file) sends the WRITE with a copy of the pages and goes on; [`Late`] tracks it until
 //! the answer. The process that waits can be killed: its WRITE stays in `Late`, its handle in `closing`.
 use super::*;
 use alloc::collections::BTreeSet;
@@ -67,7 +67,7 @@ impl AddressSpaceOps for FuseAs<'_> {
         let mut done = 0usize;
         while done < buf.len() {
             let n = (buf.len() - done).min(self.fs.max_io());
-            let r = match self.fs.rd(ino, self.fh, off + done as u64, n, &self.cr) { Ok(r) => r, Err(e) => return if done > 0 { Ok(done) } else { Err(e) } };
+            let r = match self.fs.rd(ino, self.fh, off + done as u64, n, &self.cr, true) { Ok(r) => r, Err(e) => return if done > 0 { Ok(done) } else { Err(e) } };
             buf[done..done + r.len()].copy_from_slice(&r);
             done += r.len();
             if r.len() < n { break; }
@@ -107,7 +107,12 @@ impl AddressSpaceOps for FuseAs<'_> {
                 // SAFETY: as above.
                 unsafe { core::slice::from_raw_parts(pages[i].frame_va as *const u8, (pages[i].len as usize).min(PG)) }
             };
-            if !self.fs.wr_cached(ino, fh, start * PG as u64, data, &cr, self.wait)? && self.wait {
+            let mut r = self.fs.wr_cached(ino, fh, start * PG as u64, data, &cr, self.wait);
+            if r == Err(Errno(12)) && j > i + 1 {
+                j = i + 1;
+                r = self.fs.wr_cached(ino, fh, start * PG as u64, &data[..PG], &cr, self.wait);
+            }
+            if !r? && self.wait {
                 self.gave_up.store(true, Relaxed);
                 if j < pages.len() { return Err(EAGAIN); }
             }
@@ -132,37 +137,38 @@ fn wb_errno(e: i32) -> Errno { match eno(e) { Errno(4) | EAGAIN => EIO, e => e }
 
 impl FuseFs {
     /// One writeback WRITE. True: the daemon has written it all. False: it is on its way, `late_done` gets the answer
-    /// (`wait`: the caller is ending). EAGAIN: not sent.
+    /// (`wait`: the caller is ending). EAGAIN: not sent; ENOMEM: neither, `data` is too much for now (never for one page).
     fn wr_cached(&self, ino: Ino, fh: Fh, off: u64, data: &[u8], cr: &Cr, wait: bool) -> R<bool> {
         let end = off + data.len() as u64;
         let mut wi = [0u8; 40];
         p64(&mut wi, 0, fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32); p32(&mut wi, 20, WRITE_CACHE);
-        let how = Wait { nosig: wait, nowait: !wait, keep: false };
+        let how = Wait { nosig: wait, nowait: !wait, ..Wait::default() };
         // (the node may be forgotten already, the handle holds it)
         let pin = self.pin(ino.0).ok();
+        let msg = crate::message(WRITE, ino.0, cr, &[&wi, data]).map_err(eno)?;
         let u = loop {
             {
                 // Entered before the answer can come: `late_done` waits for this lock.
                 let mut l = self.pc.late.lock();
                 if !l.values().any(|x| x.ino == ino.0 && x.off < end && off < x.end) {
-                    let u = self.tr.push(WRITE, ino.0, cr, &[&wi, data], [pin.as_ref().map_or(0, |p| p.id), 0], &how).map_err(|e| wb_errno(e))?;
+                    let u = self.tr.push(msg, [pin.as_ref().map_or(0, |p| p.id), 0], &how).map_err(|e| wb_errno(e))?;
                     l.insert(u, Late { ino: ino.0, fh: fh.0, off, end });
                     self.pc.nlate.store(l.len(), Relaxed);
                     break u;
                 }
             }
             if !wait { return Err(EAGAIN); }
-            self.late_wait(ino, off, end, &|| kenv::store().fatal()).map_err(|_| EAGAIN)?;
+            self.late_wait(ino, off, end, &kenv::fatal).map_err(|_| EAGAIN)?;
         };
         if !wait { core::mem::forget(pin); return Ok(false); }
-        let r = self.tr.wait(u, cr, &how);
+        let r = self.tr.wait(u, &how);
         if matches!(&r, Err(f) if f.left) { core::mem::forget(pin); return Ok(false); }
         self.late_take(u);
         match r {
             Ok(r) if r.len() >= 8 && u32_at(&r, 0) as usize == data.len() => Ok(true),
             Ok(_) => Err(EIO),
             // Taken back before the daemon read it. (An answer -4 is an error: the caller is not ending then.)
-            Err(f) if f.err == -4 && kenv::store().fatal() => Err(EAGAIN),
+            Err(f) if f.err == -4 && kenv::fatal() => Err(EAGAIN),
             Err(f) => Err(wb_errno(f.err)),
         }
     }
@@ -321,8 +327,15 @@ impl FuseFs {
     /// since handle `fh` last looked, then tell the daemon the kernel's mtime/ctime.
     pub(super) fn flush_inode(&self, ino: Ino, fh: Option<Fh>) -> R<()> { self.flush_inode_all(ino, fh, true).0 }
     /// [`flush_inode`](Self::flush_inode) before a request that must come after the pages: EINTR when the caller is ending
-    /// and the daemon does not have them all.
-    pub(super) fn flush_first(&self, ino: Ino) -> R<()> { if self.flush_inode_all(ino, None, true).1 || !kenv::store().fatal() { Ok(()) } else { Err(Errno(4)) } }
+    /// and the daemon does not have them all. Pages that were deferred are tried until it has them: written later they would
+    /// overtake the request, and bring back what a truncate cut off.
+    pub(super) fn flush_first(&self, ino: Ino) -> R<()> {
+        while !self.flush_inode_all(ino, None, true).1 {
+            if kenv::fatal() { return Err(Errno(4)); }
+            kenv::store().wait();
+        }
+        Ok(())
+    }
     /// [`flush_inode`](Self::flush_inode), and whether the daemon has every page that was dirty at the call (false: the caller
     /// is ending). Pages a writer dirtied since do not count. Not `wait`: send what there is room for; true: nothing is
     /// left, no answer either.
@@ -345,7 +358,7 @@ impl FuseFs {
         // the handle still has to see it, so an idle inode only skips the write-back.
         if !idle { self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, k| { all = filemap::writeback_all(fm, k, k); });
             // Those that others sent, before the errors are looked at.
-            if self.late_wait(ino, 0, u64::MAX, &|| kenv::store().fatal()).is_err() { all = false; }
+            if self.late_wait(ino, 0, u64::MAX, &kenv::fatal).is_err() { all = false; }
         }
         let mut res = Ok(());
         if let Some(fh) = fh {
@@ -370,14 +383,9 @@ impl FuseFs {
         let mut since = self.pc.maps.sb.sample();
         let mut left = false;
         for k in keys {
-            // Pages that another write-back holds just now are deferred: again, a bounded number of times.
-            let mut done = false;
-            for _ in 0..if wait { 4 } else { 1 } {
-                done = self.flush_inode_all(Ino(k & filemap::INO_MASK), None, wait).1;
-                if done { break; }
-                if wait && kenv::store().fatal() { return Err(Errno(4)); }
-            }
-            left |= !done;
+            let ino = Ino(k & filemap::INO_MASK);
+            // An umount drops what is still dirty after this.
+            if wait { self.flush_first(ino)?; } else { left |= !self.flush_inode_all(ino, None, false).1; }
         }
         self.finish_closing();
         if wait { return self.pc.maps.sb.check(&mut since); }
@@ -485,10 +493,16 @@ impl FuseFs {
         let back = self.wb_on();
         let policy = if back { WritePolicy::Back } else { WritePolicy::Through };
         if back {
-            // balance_dirty never writes back the inode being written (the flusher does only every 5 s),
-            // so a single big file would fill the cache with dirty pages: throttle it here.
-            if let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) {
-                if KSTORE.dirty_in(key, key) + len / PG + 2 > KSTORE.dirty_limit() { let _ = self.flush_inode(ino, None); }
+            // The mount's share of dirty pages: send this file's, then the others', and wait for room.
+            let max = filemap::remote_dirty_max(kenv::store());
+            let n = (len / PG + 2).min(max / 2);
+            let range = self.with_fm(ino, fh, Self::cr(cx), policy, |fm, _| fm.key_range()).flatten();
+            let over = || range.map_or(false, |(lo, hi)| KSTORE.dirty_in(lo, hi) + n > max);
+            while over() && !self.tr.dead() {
+                if kenv::fatal() { return Some(Err(Errno(4))); }
+                let _ = self.flush_inode_all(ino, None, false);
+                if over() { let _ = self.flush_all(false); }
+                if over() { kenv::store().wait(); }
             }
         }
         let r = self.with_fm(ino, fh, Self::cr(cx), policy, |fm, key| {
@@ -515,7 +529,7 @@ impl FuseFs {
         loop {
             if self.pc.busy.lock().insert(ino.0) { return Ok(AppendGate { fs: self, ino: ino.0 }); }
             if self.tr.dead() { return Err(ENOTCONN); }
-            if kenv::has_signal() { return Err(Errno(4)); }
+            if kenv::fatal() { return Err(Errno(4)); }
             kenv::poll_prepare_until(kenv::monotonic_ns() + 1_000_000);
             if !self.pc.busy.lock().contains(&ino.0) { kenv::poll_cancel(); continue; }
             kenv::poll_commit();

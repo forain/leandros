@@ -24,6 +24,8 @@ mod imp {
     #[inline] pub fn wake_poll() { sched::wake_poll() }
     #[inline] pub fn wake_class(class: u32, index: u32) { sched::wake_poll_tagged(sched::poll_tag(class, index)) }
     #[inline] pub fn has_signal() -> bool { sched::has_deliverable_signal() }
+    /// The calling process is ending (`sched::signal::ending_signal_pending`).
+    #[inline] pub fn fatal() -> bool { sched::signal::ending_signal_pending() }
     #[inline] pub fn poll_prepare_until(ns: u64) { sched::block_on_poll_prepare_until(ns) }
     #[inline] pub fn poll_commit() { sched::block_on_poll_commit() }
     #[inline] pub fn poll_cancel() { sched::block_on_poll_cancel() }
@@ -108,6 +110,8 @@ mod imp {
     #[inline] pub fn wake_poll() { unsafe { k::kapi_poll_wake() } }
     #[inline] pub fn wake_class(class: u32, index: u32) { unsafe { k::kapi_poll_wake_class(class, index) } }
     #[inline] pub fn has_signal() -> bool { unsafe { k::kapi_has_signal() != 0 } }
+    /// The calling process is ending (`sched::signal::ending_signal_pending`).
+    #[inline] pub fn fatal() -> bool { unsafe { k::kapi_has_signal() & 2 != 0 } }
     #[inline] pub fn poll_prepare_until(ns: u64) { unsafe { k::kapi_poll_prepare_until(ns) } }
     #[inline] pub fn poll_commit() { unsafe { k::kapi_poll_commit() } }
     #[inline] pub fn poll_cancel() { unsafe { k::kapi_poll_cancel() } }
