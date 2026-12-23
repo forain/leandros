@@ -1965,6 +1965,8 @@ impl FileRef {
     pub fn mounted(&self) -> Option<(u32, u32)> {
         match self.e { Some(FdEntry { kind: VnodeKind::MountedFile { port, file_id }, .. }) => Some((port, file_id)), _ => None }
     }
+    /// The mount it was opened through, if recorded ([`ofd::mnt_of`]).
+    pub fn mnt(&self) -> Option<(u16, u32)> { self.e.as_ref().and_then(|e| ofd::mnt_of(e.ofd)) }
     /// The open flags when it is a regular file (a mounted volume's, a tmpfs file): what pread/pwrite check the access mode
     /// and O_PATH against.
     #[inline]

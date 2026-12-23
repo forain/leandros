@@ -2197,6 +2197,12 @@ pub fn zap_backing_all(file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
     aswalk::for_each(aswalk::Kind::Zap, |a| a.zap_backing(file_cap, vmo, from, to))
 }
 
+/// [`zap_backing_all`] for every file mapping of page-cache key `key`, whichever cap it has (a file mapped by way of several mounts).
+pub fn zap_backing_key_all(key: u64, from: u64, to: u64) -> usize {
+    mm::vmm::backing_shrink_begin();
+    aswalk::for_each(aswalk::Kind::Zap, |a| a.zap_backing_key(key, from, to))
+}
+
 /// Shared mappings of the files `caps` (sorted) in any process that are or can become writable
 /// ([`mm::vmm::AddressSpace::shared_may_write`]). Same locking rules as [`zap_backing_all`].
 pub fn shared_may_write_all(caps: &[usize]) -> usize {

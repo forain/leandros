@@ -187,7 +187,7 @@ const MAX_EXEC_FILES: usize = 64;
 static EXEC_FILES: spin::Mutex<[Option<ExecFileEntry>; MAX_EXEC_FILES]> =
     spin::Mutex::new([None; MAX_EXEC_FILES]);
 
-fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
+fn exec_file_register(port: u32, file_id: u32, mnt: (u16, u32)) -> Option<usize> {
     // By inode first, like a private file mapping: one registry entry per
     // executable however many processes run it, and its pages shared
     // through the page cache (`mm::pagecache`) with every other mapping of
@@ -195,7 +195,7 @@ fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
     // below is only the fallback when the inode registry cannot take it.
     if !fscore::fast::can_exec(port) { return None; }
     if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
-        .and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
+        .and_then(|(sb, ino)| mmap_file_register(port, sb, ino, MapVia { mnt, port }))
     {
         fscore::fast::close(port, file_id as u64);
         return Some(cap);
@@ -220,7 +220,7 @@ fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
         crate::serial_print_str("\n[EXEC] EXEC_FILES full: further exec images are backed by inode (MMAP_FILES)\n");
     }
     let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
-    let cap = mmap_file_register(port, sb, ino)?;
+    let cap = mmap_file_register(port, sb, ino, MapVia { mnt, port })?;
     fscore::fast::close(port, file_id as u64);
     Some(cap)
 }
@@ -295,8 +295,19 @@ const MMAP_CAP_BASE: usize = 0x1_0000;
 // up in `MmapFiles::by_key` rather than scanning the table.
 const MAX_MMAP_FILES: usize = 1 << 20;
 
+/// Where a mapped file was opened, which its mapping keeps busy after the descriptor is closed (Linux: the VMA's `struct file`
+/// holds the mount). An inode mapped by way of two mounts has two registry entries, with one page-cache key.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct MapVia {
+    /// The mount the open recorded, as `vfs::ofd::mnt_of` says it; (0, 0): none, the file system's own mount.
+    pub mnt:  (u16, u32),
+    /// The mount port of the open file: another one than the inode's when an overlay maps a layer's file.
+    pub port: u32,
+}
+
 #[derive(Clone, Copy)]
 struct MmapFileEntry {
+    via:  MapVia,
     port: u32,
     sb:   u32,
     ino:  u64,
@@ -312,8 +323,8 @@ struct MmapFileEntry {
 
 struct MmapFiles {
     v:      alloc::vec::Vec<Option<MmapFileEntry>>,
-    /// (SbId, ino) -> index of its live entry.
-    by_key: alloc::collections::BTreeMap<(u32, u64), usize>,
+    /// (SbId, ino, where it was opened) -> index of its live entry.
+    by_key: alloc::collections::BTreeMap<(u32, u64, MapVia), usize>,
     /// Indexes of `None` entries, for reuse.
     free:   alloc::vec::Vec<usize>,
 }
@@ -327,10 +338,16 @@ impl MmapFiles {
     /// Clear entry `i` (its last reference went).
     fn remove(&mut self, i: usize) {
         if let Some(Some(e)) = self.v.get(i).copied() {
-            self.by_key.remove(&(e.sb, e.ino));
+            self.by_key.remove(&(e.sb, e.ino, e.via));
             self.v[i] = None;
             self.free.push(i);
         }
+    }
+    /// The live entries of an inode, one for each mount it is mapped by way of.
+    fn of_inode(&self, sb: u32, ino: u64) -> impl Iterator<Item = usize> + '_ {
+        const LO: MapVia = MapVia { mnt: (0, 0), port: 0 };
+        const HI: MapVia = MapVia { mnt: (u16::MAX, u32::MAX), port: u32::MAX };
+        self.by_key.range((sb, ino, LO)..=(sb, ino, HI)).map(|(_, &i)| i)
     }
 }
 
@@ -338,11 +355,11 @@ static MMAP_FILES: spin::Mutex<MmapFiles> = spin::Mutex::new(MmapFiles {
     v: alloc::vec::Vec::new(), by_key: alloc::collections::BTreeMap::new(), free: alloc::vec::Vec::new(),
 });
 
-/// Cap for (SbId, ino) on the mount at `port`, taking one reference (the caller's creation ref).
-pub(crate) fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64) -> Option<usize> {
+/// Cap for (SbId, ino) on the mount at `port`, opened by way of `via`, taking one reference (the caller's creation ref).
+pub(crate) fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64, via: MapVia) -> Option<usize> {
     let sb = sb.0;
     let mut tbl = MMAP_FILES.lock();
-    if let Some(&i) = tbl.by_key.get(&(sb, ino)) {
+    if let Some(&i) = tbl.by_key.get(&(sb, ino, via)) {
         if let Some(e) = tbl.v[i].as_mut() { e.refs += 1; }
         return Some(MMAP_CAP_BASE + i);
     }
@@ -355,8 +372,8 @@ pub(crate) fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64) -> Optio
         }
     };
     let Some(key) = fscore::fast::key_of(fscore::SbId(sb), ino) else { tbl.free.push(i); return None; };
-    tbl.v[i] = Some(MmapFileEntry { port, sb, ino, key, refs: 1, hold: 0, hold_w: false });
-    tbl.by_key.insert((sb, ino), i);
+    tbl.v[i] = Some(MmapFileEntry { via, port, sb, ino, key, refs: 1, hold: 0, hold_w: false });
+    tbl.by_key.insert((sb, ino, via), i);
     fscore::fast::pin(port, ino);
     drop(tbl);
     mm::pagecache::key_get(key);
@@ -506,9 +523,19 @@ fn f2fs_has_writers(port: u32) -> bool {
     sched::shared_may_write_all(&caps) > 0 || f2fs_server::has_held_orphans(port)
 }
 
-/// True when a live mapping (or one being set up) still names a file of the mount on `port`.
+/// True when a live mapping (or one being set up) still names a file of the mount on `port`, or one an overlay on `port` opened.
 pub(crate) fn mmap_files_on_port(port: u32) -> bool {
-    MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port)
+    MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port || e.via.port == port)
+}
+
+/// Is a file mapped that was opened through mount `mnt` of namespace `ns` (`vfs::ofd::mnt_of`), its descriptor closed or not?
+fn mmap_files_through(ns: u16, mnt: u32) -> bool {
+    MMAP_FILES.lock().v.iter().flatten().any(|e| e.via.mnt == (ns, mnt))
+}
+
+/// Is a file of the f2fs volume on `port` mapped that was not opened through one of its further mounts (ns-0 ids `further`)?
+fn mmap_files_of_first_mount(port: u32, further: &[u32]) -> bool {
+    MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port && !(e.via.mnt.0 == u16::MAX && further.contains(&e.via.mnt.1)))
 }
 
 pub(crate) fn mmap_file_ref(cap: usize, inc: bool) {
@@ -586,13 +613,25 @@ fn file_name_from_fd(cap: usize, pid: u32, fd: usize, file: &vfs::FileRef) {
     if n > 0 { file_name_note(cap, &kb[..(n as usize).min(HOST_PATH_MAX)]); }
 }
 
-/// The registered cap of inode (port, ino) with a reference taken, if
-/// anything maps it (`mmap_file_ref(cap, false)` releases it).
+/// A registered cap of inode (sb, ino) with a reference taken, if
+/// anything maps it (`mmap_file_ref(cap, false)` releases it). There may be more of them: see [`mmap_zap`].
 fn mmap_cap_get(sb: fscore::SbId, ino: u64) -> Option<usize> {
     let mut tbl = MMAP_FILES.lock();
-    let i = *tbl.by_key.get(&(sb.0, ino))?;
+    let i = tbl.of_inode(sb.0, ino).next()?;
     tbl.v.get_mut(i)?.as_mut()?.refs += 1;
     Some(MMAP_CAP_BASE + i)
+}
+
+/// The file behind `cap` ([`mmap_cap_get`]) lost its bytes from `from` on: no mapping of it keeps such a page.
+fn mmap_zap(cap: usize, from: u64) {
+    let more = {
+        let tbl = MMAP_FILES.lock();
+        tbl[cap - MMAP_CAP_BASE].filter(|e| tbl.of_inode(e.sb, e.ino).nth(1).is_some()).map(|e| e.key)
+    };
+    match more {
+        Some(key) => sched::zap_backing_key_all(key, from, u64::MAX),
+        None => sched::zap_backing_all(cap, 0, from, u64::MAX),
+    };
 }
 
 /// The registry entries the mappings of open file `file_id` can be under, each with a reference: the file's own and, on a
@@ -3805,11 +3844,12 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                 Some(Err(e)) => return e,
                 None => {}
             }
+            let via = MapVia { mnt: file.mnt().or_else(|| vfs::fd_mnt(pid, fd)).unwrap_or((0, 0)), port };
             let (port, cap_src) = match tgt {
                 Some((rp, sb, ino)) => (rp, Some((sb, ino))),
                 None => (port, fscore::fast::ino_of(port, file_id as u64)),
             };
-            if let Some(cap) = cap_src.and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
+            if let Some(cap) = cap_src.and_then(|(sb, ino)| mmap_file_register(port, sb, ino, via))
             {
                 // A remote file's mapping keeps a handle of its own: faults read through it and write-back
                 // finds it after the descriptor is closed (Linux keeps the struct file in the VMA).
@@ -5399,7 +5439,7 @@ fn ftruncate_on(pid: u32, fd: usize, file: &vfs::FileRef, length: usize) -> isiz
     for cap in mapped.into_iter().flatten() {
         if r == 0 {
             let from = (length as u64).saturating_add(4095) & !4095;
-            sched::zap_backing_all(cap, 0, from, u64::MAX);
+            mmap_zap(cap, from);
         }
         mmap_file_ref(cap, false);
     }
@@ -6970,10 +7010,11 @@ fn held_inode_perm(p: &mut ExecProbe, pid: u32) -> isize {
 }
 /// Host path of the held file (VFS_FD_PATH through the private table): where the open actually landed, symlinks
 /// resolved.
-fn held_host_path(p: &ExecProbe) -> Option<alloc::vec::Vec<u8>> {
+fn held_host_path(p: &ExecProbe) -> Option<alloc::vec::Vec<u8>> { open_host_path(p.key, p.fd) }
+fn open_host_path(key: u32, fd: usize) -> Option<alloc::vec::Vec<u8>> {
     let mut out = try_zeroed(HOST_PATH_MAX)?;
-    let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[p.fd as u64, out.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
-    let n = vfs_reply_val(&vfs::handle(&msg, p.key));
+    let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[fd as u64, out.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
+    let n = vfs_reply_val(&vfs::handle(&msg, key));
     if n <= 0 || n as usize > HOST_PATH_MAX || out[0] != b'/' { return None; }
     out.truncate(n as usize);
     Some(out)
@@ -6985,6 +7026,15 @@ fn held_on_noexec(p: &ExecProbe, kp: &KPath) -> bool {
         Some((id, fl)) if vfs::alias::holds_landed(id, kp.bytes(), &h) => fl & vfs::mnt::MNT_NOEXEC != 0,
         _ => vfs::path_on_noexec_mount(&h),
     })
+}
+/// The mount of a program image for [`MapVia`]: `fd` of table `key` was opened by the backing path of `kp`, so the open itself
+/// recorded none.
+fn exec_mnt(key: u32, fd: usize, kp: &KPath) -> (u16, u32) {
+    match kp.mnt0 {
+        Some((id, _)) if vfs::alias::is_gen(id) && open_host_path(key, fd).map_or(false, |h| vfs::alias::holds_landed(id, kp.bytes(), &h)) => (u16::MAX, id),
+        None if kp.mnt_id != 0 => (sched::current_mntns(), kp.mnt_id),
+        _ => (0, 0),
+    }
 }
 /// MS_NOEXEC of the mount `kp` lies in: a bind mount or a further mount of a volume has its own answer.
 fn kpath_noexec(kp: &KPath) -> bool {
@@ -7363,12 +7413,12 @@ fn read_fd_whole(fd_usize: usize) -> Option<alloc::vec::Vec<u8>> {
 /// private-mmap registry cap (one reference, the caller's) naming its inode.
 /// None when it is not an f2fs file (or the registry is full): the caller
 /// falls back to the eager loader.
-fn open_interp_lazy(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)> {
+fn open_interp_lazy(path: &str, pid: u32, kp: &KPath) -> Option<(usize, alloc::vec::Vec<u8>)> {
     let (fd, hdr) = open_exec_header(path, pid)?;
     let cap = match vfs::vfs_get_node_kind(pid, fd) {
         Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::can_exec(port) =>
             fscore::fast::ino_of(port, file_id as u64)
-                .and_then(|(sb, ino)| mmap_file_register(port, sb, ino)),
+                .and_then(|(sb, ino)| mmap_file_register(port, sb, ino, MapVia { mnt: exec_mnt(pid, fd, kp), port })),
         _ => None,
     };
     let _ = sys_close(fd);
@@ -7429,6 +7479,7 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
         if nx.map_or(false, |f| f & vfs::mnt::MNT_NOEXEC != 0) { return -13; }
         let mut kp = KPath::raw(&host);
         if let (Some((u16::MAX, m)), Some(f)) = (rec, nx) { if vfs::alias::is_gen(m) { kp.mnt0 = Some((m, f)); } }
+        if let Some((n, m)) = rec { if n != 0 && n == sched::current_mntns() { kp.mnt_id = m; } }
         return sys_execve_kp(kp, argv_ptr, envp_ptr, cloexec & 1 != 0);
     }
     let kp = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
@@ -7601,8 +7652,9 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     } else { None };
     if let Some((key, fd, hdr)) = main_hdr {
         // The private table is only ours: the steal cannot see another file.
+        let mnt = exec_mnt(key, fd, &kpath);
         match vfs::steal_mounted_file(key, fd) {
-            Some((port, file_id)) => match exec_file_register(port, file_id) {
+            Some((port, file_id)) => match exec_file_register(port, file_id, mnt) {
                 Some(cap) => {
                     file_name_note(cap, kpath.bytes());
                     exec_cap = cap;
@@ -7806,7 +7858,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         // of them, no open-file slot held) rather than EXEC_FILES. Nothing is
         // read here beyond its headers; the eager whole-file read and copy
         // below (~1 MiB of libc per exec) is only the fallback.
-        if let Some((icap, ihdr)) = open_interp_lazy(interp_path, pid) {
+        if let Some((icap, ihdr)) = open_interp_lazy(interp_path, pid, &interp_kp) {
             let r = elf::load_lazy(&ihdr, &mut new_as, icap, INTERP_BASE);
             mmap_file_ref(icap, false); // the VMAs hold their own references
             match r {
@@ -10320,7 +10372,7 @@ fn vfs_open_resolved(path_ptr: usize, flags: usize, mode: usize) -> isize {
     if fd >= 0 && flags & O_TRUNC != 0 {
         if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = vfs::vfs_get_node_kind(pid, fd as usize) {
             for cap in mmap_caps_get(port, file_id as u64).into_iter().flatten() {
-                sched::zap_backing_all(cap, 0, 0, u64::MAX);
+                mmap_zap(cap, 0);
                 mmap_file_ref(cap, false);
             }
         }
@@ -12806,14 +12858,16 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     if flags & MNT_EXPIRE != 0 && flags & (MNT_FORCE | MNT_DETACH) != 0 { return -22; }
     if flags & MNT_EXPIRE != 0 { return -22; }
     let target = match resolve_user_path(target_ptr).and_then(|p| ns_follow_links_ex(p, flags & UMOUNT_NOFOLLOW == 0)) { Ok(p) => p, Err(e) => return e };
-    // Any mount is busy while a file opened through it is open. A tmpfs mount is also busy while a task of this namespace has
-    // its cwd or root inside, and the last mount of an instance while a file of it is mapped.
+    // Any mount is busy while a file opened through it is open or mapped. A tmpfs mount is also busy while a task of this
+    // namespace has its cwd or root inside.
     if flags & MNT_FORCE != 0 && sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) && vfs::mnt::may_umount(mns, target.ns_bytes()) {
         umount_force_begin(&target, true);
     }
     if flags & MNT_DETACH == 0 {
         let t = target.ns_bytes();
-        if vfs::mnt::opened_at(mns, t) { return -16; }
+        if let Some(id) = vfs::mnt::umountable_at(mns, t) {
+            if vfs::ofd::opened_through(mns, id) || mmap_files_through(mns, id) { return -16; }
+        }
         if t != b"/" && vfs::mnt::tmpfs_mounted_at(mns, t) && (sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns)) { return -16; }
         if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, t) {
             if local == 1 && memfs_server::sb_busy(sb) { return -16; }
@@ -12876,9 +12930,12 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     // ends the waiting calls; a local file system in use stays EBUSY, as on Linux.
     let lazy = umount_flags & 2 != 0;
     if umount_flags & 1 != 0 { umount_force_begin(&target_path, vfs::alias::is_mountpoint(target_path.ns_bytes())); }
-    // An alias mount (bind, tmpfs, devpts, a further f2fs mount) is busy while a file opened through it is open. Mappings of
-    // files that are closed by now carry no mount: only the last mount of a tmpfs instance sees those (`sb_busy`).
-    if !lazy && vfs::alias::opened_at(target_path.ns_bytes()) != 0 { return -16; }
+    // An alias mount (bind, tmpfs, devpts, a further f2fs mount) is busy while a file opened through it is open or mapped.
+    if !lazy {
+        if let Some(id) = vfs::alias::id_at(target_path.ns_bytes()) {
+            if vfs::alias::open_refs(id) != 0 || mmap_files_through(u16::MAX, id) { return -16; }
+        }
+    }
     // A mount of a tmpfs instance is also busy while a task's cwd or root is inside.
     if !lazy {
         if let Some((sb, refs)) = vfs::alias::tmpfs_sb_at(target_path.ns_bytes()) {
@@ -12970,8 +13027,9 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
             if sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns) { return Some(-16); }
             // Open files record the further mount they were opened through; the rest came through this one. Program
             // images record none: not counted. The further mounts first: a close in between then only hides a file.
-            let others = vfs::alias::opened_through_f2fs_mounts_of(target_str.as_bytes()) + exec_files_on_port(port);
-            if fscore::serve::get(port).map_or(0, |s| s.open_files()) > others { return Some(-16); }
+            let further = vfs::alias::f2fs_ids_of(target_str.as_bytes());
+            let others = further.iter().map(|&id| vfs::alias::open_refs(id)).sum::<usize>() + exec_files_on_port(port);
+            if fscore::serve::get(port).map_or(0, |s| s.open_files()) > others || mmap_files_of_first_mount(port, &further) { return Some(-16); }
         }
         if let Some(r) = f2fs_server::leave_shared(target_str) {
             if r == 0 { left(); }

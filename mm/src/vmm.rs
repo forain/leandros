@@ -3339,6 +3339,12 @@ impl AddressSpace {
         self.zap_backing_if(from, to, |r| (file_cap != 0 && r.file_cap == file_cap) || (vmo != 0 && r.vmo == vmo), false)
     }
 
+    /// [`zap_backing`](Self::zap_backing) for every file mapping of page-cache key `key`, private copies included.
+    pub fn zap_backing_key(&mut self, key: u64, from: u64, to: u64) -> usize {
+        if key == 0 || from >= to { return 0; }
+        self.zap_backing_if(from, to, |r| is_file_backed(r.file_cap) && r.vmo == 0 && file_key(r.file_cap) == key, false)
+    }
+
     /// [`zap_backing`](Self::zap_backing) for every file mapping of page-cache key `key` (the file's
     /// cached pages `[from, to)` bytes were invalidated): the next touch refaults the fresh page.
     /// A private mapping keeps the page it already copied on write.

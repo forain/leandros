@@ -700,7 +700,35 @@ unsafe fn umount_bind_open(own_ns: bool) {
     let other = umnt(M2);
     if other != 0 { note(b"umount_other_rc", other as i64); }
     verdict(name(b"umount_other_with_open_file", b"ns_umount_other_with_open_file"), other == 0);
+    // Mapped by way of both mounts: the mapping alone holds the mount its file was opened through, and a truncate reaches both.
+    let again = syscall5(MOUNT, B.as_ptr() as usize, M2.as_ptr() as usize, 0, 4096 /* MS_BIND */, 0);
+    let fd2 = openp(b"/tmp/memfsmnt2/kept\0", O_RDWR, 0);
+    pwr(fd, &[7u8; 8192], 0);
+    let p = syscall6(MMAP, 0, 8192, 3, 1, fd as usize, 0);
+    let q = syscall6(MMAP, 0, 8192, 3, 1, fd2 as usize, 0);
+    let set = again == 0 && fd2 >= 0 && p > 0 && q > 0;
+    let mut same = false;
+    if set {
+        core::ptr::write_volatile(p as *mut u8, 9);
+        core::ptr::write_volatile((q as *mut u8).add(4096), 8);
+        same = core::ptr::read_volatile(q as *const u8) == 9 && core::ptr::read_volatile((p as *const u8).add(4096)) == 8;
+        syscall3(FTRUNCATE, fd as usize, 4096, 0);
+        for m in [p, q] {
+            let kid = fork();
+            if kid == 0 { core::ptr::read_volatile((m as *const u8).add(4096)); exit(0); }
+            same &= sig_of(waitst(kid)) == 7; // SIGBUS
+        }
+        closef(fd2);
+    }
     if fd >= 0 { closef(fd); }
+    verdict(name(b"umount_mapped_setup", b"ns_umount_mapped_setup"), set);
+    verdict(name(b"umount_two_mounts_one_file", b"ns_umount_two_mounts_one_file"), same);
+    let mapped = (umnt(B), umnt(M2));
+    if mapped != (EBUSY, EBUSY) { note(b"umount_mapped_bind_rc", mapped.0 as i64); note(b"umount_mapped_other_rc", mapped.1 as i64); }
+    verdict(name(b"umount_bind_ebusy_with_mapping", b"ns_umount_bind_ebusy_with_mapping"), mapped == (EBUSY, EBUSY));
+    if q > 0 { syscall3(nr::MUNMAP, q as usize, 8192, 0); }
+    verdict(name(b"umount_other_with_mapping", b"ns_umount_other_with_mapping"), umnt(M2) == 0);
+    if p > 0 { syscall3(nr::MUNMAP, p as usize, 8192, 0); }
     verdict(name(b"umount_bind_after_close", b"ns_umount_bind_after_close"), umnt(B) == 0);
     syscall3(UNLINKAT, AT_FDCWD, B.as_ptr() as usize, 0x200);
 }

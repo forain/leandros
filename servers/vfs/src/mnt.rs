@@ -857,15 +857,12 @@ pub fn fully_visible(ns: NsId, fstype: &str, new_flags: u8) -> bool {
     })
 }
 
-/// Is a file still open that was opened through the mount at exactly `target` in namespace `ns`? Mappings of files that are
-/// closed by now carry no mount and are not seen. False for a mount [`umount`] refuses with EINVAL anyway.
-pub fn opened_at(ns: NsId, target: &[u8]) -> bool {
-    let id = {
-        let g = NS.lock();
-        let Some(n) = g.get(&ns) else { return false };
-        match walk_idx(&n.mnts, target) { Some((i, off)) if off == target.len() && n.mnts[i].parent != 0 && n.mnts[i].locked & LOCK_MNT == 0 => n.mnts[i].id, _ => return false }
-    };
-    crate::ofd::opened_through(ns, id)
+/// The id of the mount at exactly `target` in namespace `ns`, as open files record it. None for a mount [`umount`] refuses with
+/// EINVAL anyway.
+pub fn umountable_at(ns: NsId, target: &[u8]) -> Option<u32> {
+    let g = NS.lock();
+    let n = g.get(&ns)?;
+    match walk_idx(&n.mnts, target) { Some((i, off)) if off == target.len() && n.mnts[i].parent != 0 && n.mnts[i].locked & LOCK_MNT == 0 => Some(n.mnts[i].id), _ => None }
 }
 
 /// Is the mount at exactly `target` in namespace `ns` one of a tmpfs instance?
@@ -1798,19 +1795,17 @@ pub fn f2fs_source_at(mountpoint: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Open file descriptions opened through the alias with generation `gen`.
-fn open_refs(gen: u32) -> usize { MREFS.lock().get(gen).map_or(0, |d| d.0 as usize) }
+pub fn open_refs(gen: u32) -> usize { MREFS.lock().get(gen).map_or(0, |d| d.0 as usize) }
 
-/// Open file descriptions opened through the alias or self-bind mounted exactly at `mountpoint` (the one `remove` takes away).
-pub fn opened_at(mountpoint: &[u8]) -> usize {
+/// The generation of the alias or self-bind mounted exactly at `mountpoint` (the one `remove` takes away).
+pub fn id_at(mountpoint: &[u8]) -> Option<u32> {
     let own = SELF_BINDS.lock().iter().find(|m| m.0.as_slice() == mountpoint).map(|m| m.2);
-    let gen = own.or_else(|| ALIASES.lock().iter().find(|a| a.mountpoint == mountpoint).map(|a| a.gen));
-    gen.map_or(0, open_refs)
+    own.or_else(|| ALIASES.lock().iter().find(|a| a.mountpoint == mountpoint).map(|a| a.gen))
 }
 
-/// Open file descriptions opened through any further mount of the f2fs instance at `source`.
-pub fn opened_through_f2fs_mounts_of(source: &[u8]) -> usize {
-    let gens: Vec<u32> = ALIASES.lock().iter().filter(|a| a.fstype == "f2fs" && a.source == source).map(|a| a.gen).collect();
-    gens.into_iter().map(open_refs).sum()
+/// The generations of the further mounts of the f2fs instance at `source`.
+pub fn f2fs_ids_of(source: &[u8]) -> Vec<u32> {
+    ALIASES.lock().iter().filter(|a| a.fstype == "f2fs" && a.source == source).map(|a| a.gen).collect()
 }
 
 /// The f2fs instance at `source` went read-only or read-write: its further mounts say the same.
