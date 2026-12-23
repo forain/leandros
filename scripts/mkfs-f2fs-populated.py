@@ -2925,7 +2925,8 @@ def main():
         if not same:
             _sh["diff"] += 1
             if _deny.search(n):
-                sys.exit(f"apk-shadow: {d}/{n} differs from the Alpine package {e['pkg']}'s copy")
+                sys.exit(f"apk-shadow: {d}/{n} differs from the Alpine package {e['pkg']}'s copy ({h}): the port that staged it "
+                         "was built with another version of the package; delete its out/ tree and build again")
         return True
     for _d, _lst in (("/bin", bin_files), ("/lib", lib_files), ("/usr/lib", usr_lib_files),
                      ("/usr/lib/gbm", gbm_files), ("/", root_files), ("/etc", etc_files)):

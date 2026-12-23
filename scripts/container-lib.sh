@@ -128,13 +128,16 @@ leandros_port_record() {
 # leandros_port_fresh PORTDIR ARCH: true iff out/ARCH is provably current: its
 # .srchash equals the port's current source hash (works across checkouts and
 # machines, e.g. trees shipped to the box); a tree without .srchash falls back to
-# "stamp newer than every file of the port" (valid only inside one checkout).
+# "stamp newer than every file of the port" (valid only inside one checkout, and not for an Alpine-staged port).
 leandros_port_fresh() {
   [ -f "$1/out/$2/.stamp" ] || return 1
   if [ -f "$1/out/$2/.srchash" ]; then
     [ "$(cat "$1/out/$2/.srchash")" = "$(leandros_port_srchash "$1")" ]
     return
   fi
+  # What an Alpine-staged port installs is not in its own directory (ports/alpine/<arch>.portlock): times prove nothing, and
+  # a tree of an older package version would pass here and stop the image build much later.
+  [ ! -f "$1/build-in-alpine.sh" ] || return 1
   [ -z "$(find "$1" -path "$1/out" -prune -o -type f -newer "$1/out/$2/.stamp" -print 2>/dev/null | head -n 1)" ] || return 1
   # Fresh by mtime inside this checkout: record the content hash now, so the tree
   # can be shipped to another checkout/machine (box regress) and still be proven current.
