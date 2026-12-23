@@ -295,10 +295,15 @@ pub(crate) struct Stats {
 }
 
 impl Stats {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Stats { rx_bytes: AtomicU64::new(0), rx_pkts: AtomicU64::new(0), rx_drop: AtomicU64::new(0),
                 tx_bytes: AtomicU64::new(0), tx_pkts: AtomicU64::new(0), tx_drop: AtomicU64::new(0),
                 tx_held: AtomicU64::new(0), rx_weak_host: AtomicU64::new(0) }
+    }
+    pub(crate) fn reset(&self) {
+        for c in [&self.rx_bytes, &self.rx_pkts, &self.rx_drop, &self.tx_bytes, &self.tx_pkts, &self.tx_drop, &self.tx_held, &self.rx_weak_host] {
+            c.store(0, Ordering::Relaxed);
+        }
     }
     pub(crate) fn rx(&self, len: usize) {
         self.rx_pkts.fetch_add(1, Ordering::Relaxed);
@@ -315,10 +320,7 @@ pub(crate) fn reset_nic(id: u8) {
     IFRT.lock()[id as usize] = IfRt::new();
     *DHCP[id as usize].lock() = DhcpState { lease: None, restarts: 0, leases: 0, lost: 0 };
     ADMIN_DOWN[id as usize].store(false, Ordering::Relaxed);
-    let st = &STATS[id as usize];
-    for c in [&st.rx_bytes, &st.rx_pkts, &st.rx_drop, &st.tx_bytes, &st.tx_pkts, &st.tx_drop, &st.tx_held, &st.rx_weak_host] {
-        c.store(0, Ordering::Relaxed);
-    }
+    STATS[id as usize].reset();
 }
 
 pub(crate) static STATS: [Stats; MAX_NETIF] = [const { Stats::new() }; MAX_NETIF];

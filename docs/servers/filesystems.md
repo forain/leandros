@@ -239,6 +239,7 @@ Block ioctls are routed by **fd kind**. A loop device takes its **own** open of 
 ### Design decisions
 
 - **Synthesise sysfs, never store it.** Materialising `/sys/class/block` would cost tmpfs slots and create a coherence problem: every BLKPG change, every `LOOP_SET_FD`/`LOOP_CLR_FD` and every `ftruncate` of a backing file would have to rewrite the tree, and any path that forgot would serve a stale `size`. Directories are `VnodeKind::SysBlock { dev, level }` — no path string, the pair *is* the identity — and attribute files are generated into an ephemeral slot at open time.
+- **`/sys/class/net`** has a page of its own: [networking.md](networking.md#sysclassnet).
 - **Own only `/sys/class/block`.** See the black-desktop regression in [vfs.md](vfs.md#routing-a-path).
 - **Leaf locks only.** `BDEVS` and `LOOPS` are never held across a call out of the module: loop I/O re-enters the VFS on the same thread, so every path copies what it needs, drops the lock, then does I/O.
 - **No yielding inside block I/O.** Syscalls run with interrupts off under IRQ-off spinlocks, so a yield there deadlocks; USB I/O spins with preemption disabled, like virtio.

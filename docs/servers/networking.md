@@ -213,6 +213,17 @@ The connection pool (512) and bound-address pool (512) are global; a COSMIC sess
 
 [`procnet.rs`](../../servers/net/src/procnet.rs) generates the Linux formats so stock tools work: `route` (default-gateway discovery the way `route -n`/`netstat -r` do it), `dev` (per-interface counters), `tcp`, `udp`, `unix`. IPv4 addresses are `%08X` of the network-order word; the `inode` column is the socket's open-file-description id (there is no sockfs); `uid` is the effective uid of the owning process. The VFS calls the generator on every open and parks the bytes in an ephemeral snapshot.
 
+## /sys/class/net
+
+[`servers/sysfs/src/net.rs`](../../servers/sysfs/src/net.rs) renders the links that [`sysnet.rs`](../../servers/net/src/sysnet.rs) reports for the network namespace of the reader; every read asks again. (On Linux the namespace is that of the process that mounted the sysfs; here one `/sys` serves all.) An entry of `/sys/class/net` is a symbolic link: to `/sys/devices/virtual/net/<name>` for `lo`, tun/tap, veth and bridge, to `/sys/devices/platform/<driver>.<slot>/net/<name>` for a NIC. The tree does not know the PCI address of a NIC, so its `device` is a platform device with `driver` and `subsystem` links.
+
+- Attributes: `address`, `addr_len`, `broadcast`, `carrier`, `dormant`, `duplex`, `flags`, `ifindex`, `iflink`, `link_mode`, `mtu`, `operstate`, `speed`, `tx_queue_len`, `type`, `uevent` and others, all read-only. As on Linux, `carrier` of an interface that is down and `speed`/`duplex` without a carrier (and always for `lo` and Wi-Fi) are `EINVAL`.
+- `statistics/`: bytes, packets and drops are counted for NICs, tun/tap, veth and bridges, and `/proc/net/dev` shows the same numbers for the same interfaces; the other files are 0. The traffic of `lo` is not counted.
+- A bridge has `bridge/`, `brif/` and `lower_*`; its ports have `brport/`, `master` and `upper_*`.
+- Missing: writing (`mtu`, `flags`, bridge parameters), `queues/`, `power/`, `phy80211`, and change events for a poller.
+
+`brtest sysfs_net` checks it; the same program passes on Linux, without root too.
+
 ## Limitations and open work
 
 - **No packet sockets** (`EAFNOSUPPORT`). Netlink is `NETLINK_ROUTE` and `NETLINK_NETFILTER`. IPv6 gaps: no DHCPv6, a v4-mapped destination on a v6 ping socket is `EINVAL`.

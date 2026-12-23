@@ -55,6 +55,7 @@ pub mod sysfs_ev;
 pub mod sysclass;
 pub mod systherm;
 pub mod sysinput;
+pub mod sysnet;
 pub mod sysdrm;
 pub mod sysv4l;
 pub mod cgroupfs;

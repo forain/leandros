@@ -18,7 +18,7 @@ use super::*;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use tundev::TunHandle;
-use vif::{VIFS, NETNS};
+use vif::{VIFS, NETNS, VSTATS};
 use vifsel::{NetNsState, Vif, VifKind, NO_TUN, NO_PEER, RXQ_CAP, ns_sid_cap};
 use iface::FIRST_DYN;
 
@@ -89,6 +89,7 @@ fn attach(ns: u16, name: &[u8; 16], tap: bool, h: TunHandle) -> Result<(u32, [u8
         let ifindex = st.next_ifindex;
         st.next_ifindex += 1;
         let mac = [0x02, 0x00, 0x5e, 0x10, (sid as u8), 0x01];
+        VSTATS[sid].reset();
         v[sid] = Some(Vif { netns: ns, ifindex, name: fin, kind, admin_up: false, mtu: 1500, mac,
                             addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: h, pending: false, peer: NO_PEER, master: NO_PEER });
         st.sids.push(sid as Sid);
@@ -145,7 +146,8 @@ fn input(h: TunHandle, frame: &[u8]) -> Result<(), i32> {
         if frame.len() < 14 { return Err(22); }
         frame.to_vec()
     };
-    if x.rxq.len() < RXQ_CAP { x.rxq.push_back(f); }
+    let st = &VSTATS[sid as usize];
+    if x.rxq.len() < RXQ_CAP { st.rx(frame.len()); x.rxq.push_back(f); } else { st.rx_drop.fetch_add(1, Ordering::Relaxed); }
     x.pending = true;
     drop(v);
     drivers::netdev::kick();
@@ -289,19 +291,23 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
         dev.tx.extend(dadtx);
         // Stack lock released: the bridge's own frames enter the switch.
         if kind == VifKind::Bridge {
+            for f in &dev.tx { VSTATS[sid as usize].tx(f.len()); }
             if !dev.tx.is_empty() { crate::l2::forward(sid, sid, dev.tx); }
             continue;
         }
         // A veth end hands its frames to the other end.
         if let Some(p) = peer {
             if dev.tx.is_empty() { continue; }
+            for f in &dev.tx { VSTATS[sid as usize].tx(f.len()); }
             let mut v = VIFS.lock();
             let mtu_ok = |f: &Vec<u8>, m: usize| f.len() <= m + 14;
             if let Some(x) = v.get_mut(p as usize).and_then(|x| x.as_mut()) {
                 if x.admin_up && x.kind == VifKind::Veth {
                     let m = x.mtu as usize;
                     for f in dev.tx {
-                        if x.rxq.len() < RXQ_CAP && mtu_ok(&f, m) { x.rxq.push_back(f); }
+                        let st = &VSTATS[p as usize];
+                        if x.rxq.len() < RXQ_CAP && mtu_ok(&f, m) { st.rx(f.len()); x.rxq.push_back(f); }
+                        else { st.rx_drop.fetch_add(1, Ordering::Relaxed); }
                     }
                     x.pending = true;
                     drop(v);
@@ -314,7 +320,7 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
         if h == NO_TUN { continue; }
         for f in dev.tx {
             if f.len() < 14 { continue; }
-            if !l3 { tundev::deliver(h, f); continue; }
+            if !l3 { VSTATS[sid as usize].tx(f.len()); tundev::deliver(h, f); continue; }
             let et = u16::from_be_bytes([f[12], f[13]]);
             if let Some(na) = if et == 0x86dd { tun_ns_proxy(&f, peer_mac(mac)) } else { None } {
                 if !na.is_empty() {
@@ -341,6 +347,7 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
                 drop(v);
                 drivers::netdev::kick();
             } else if et == 0x0800 || et == 0x86dd {
+                VSTATS[sid as usize].tx(f.len() - 14);
                 tundev::deliver(h, f[14..].to_vec());
             }
         }
@@ -1050,6 +1057,8 @@ fn veth_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>, m
             netns: ns, ifindex, name, kind: VifKind::Veth, admin_up: up, mtu: mtu.unwrap_or(1500), mac,
             addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer, master: NO_PEER,
         };
+        VSTATS[sa].reset();
+        VSTATS[sb].reset();
         v[sa] = Some(mk(ns, ia, na, up, mtu, ma, sb as Sid));
         v[sb] = Some(mk(pns, ib, nb, peer.up, peer.mtu, mb, sa as Sid));
         nss.get_mut(&ns).unwrap().sids.push(sa as Sid);
@@ -1127,6 +1136,7 @@ fn bridge_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>,
         let st = nss.get_mut(&ns).unwrap();
         let ifindex = st.next_ifindex;
         st.next_ifindex += 1;
+        VSTATS[sid].reset();
         v[sid] = Some(Vif {
             netns: ns, ifindex, name: nm, kind: VifKind::Bridge, admin_up: up, mtu: mtu.unwrap_or(1500), mac: m,
             addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER,

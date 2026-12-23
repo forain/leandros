@@ -3813,6 +3813,7 @@ mod mld2;
 mod udpany;
 mod icmpany;
 mod syngate;
+mod sysnet;
 mod lotap;
 mod sa;
 
@@ -3824,6 +3825,7 @@ pub fn init() {
     mcast::init();
     sched::register_dump_hook(dump_sockets);
     vfs::set_proc_net_gen(procnet::generate);
+    vfs::sysnet::set_source(sysnet::links);
     seed_ephemeral();
     init_loopback();
     for nif in drivers::netdev::iter() { init_nic(nif); }
