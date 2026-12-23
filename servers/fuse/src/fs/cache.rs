@@ -516,7 +516,7 @@ impl FuseFs {
             while over() && !self.tr.dead() {
                 if kenv::fatal() { return Some(Err(Errno(4))); }
                 let _ = self.flush_inode_all(ino, None, false);
-                if over() { let _ = self.flush_all(false); }
+                if over() { let _ = self.flush_all(false, false); }
                 if over() { kenv::store().wait(); }
             }
         }
