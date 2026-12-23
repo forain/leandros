@@ -1,4 +1,4 @@
-//! System V IPC: shared memory segments (`shm`), semaphore sets (`sem`) and the limits of a namespace (`ctl`).
+//! System V IPC: shared memory segments (`shm`), semaphore sets (`sem`), message queues (`msg`) and the limits of a namespace (`ctl`).
 //!
 //! Every IPC namespace has its own tables and limits. An identifier is `sequence number * 32768 + slot`; the sequence
 //! number moves on whenever the slot search starts over, so an old identifier never names the next object in its slot.
@@ -15,6 +15,7 @@ use sched::ns::NsId;
 use spin::Mutex;
 
 pub mod ctl;
+pub mod msg;
 pub mod sem;
 pub mod shm;
 
@@ -208,7 +209,7 @@ fn snapshot<R>(count: impl Fn() -> usize, fill: impl Fn(&mut Vec<R>)) -> Result<
 
 // ── Kernel memory ────────────────────────────────────────────────────────────
 
-/// Bytes of kernel memory in semaphore sets and undo lists, of all namespaces. There is no memory cgroup to charge, and none
+/// Bytes of kernel memory in semaphore sets, undo lists and messages, of all namespaces. There is no memory cgroup to charge, and none
 /// of it goes away with the process that made it, so all together get a sixteenth of the memory.
 static USED: AtomicUsize = AtomicUsize::new(0);
 
@@ -319,7 +320,7 @@ fn settle(ns: NsId) {
     let old = {
         let _g = REAP.lock();
         if !is_gone(ns) { return; }
-        let old = (ctl::take_ns(ns), shm::take_ns(ns), sem::take_ns(ns));
+        let old = (ctl::take_ns(ns), shm::take_ns(ns), sem::take_ns(ns), msg::take_ns(ns));
         GONE[ns as usize / 64].fetch_and(!(1 << (ns % 64)), Ordering::AcqRel);
         old
     };
@@ -347,7 +348,7 @@ pub fn init() {
 
 // ── /proc/sysvipc ────────────────────────────────────────────────────────────
 
-pub const PROC_FILES: &[&str] = &["shm", "sem"];
+pub const PROC_FILES: &[&str] = &["shm", "sem", "msg"];
 
 /// Writes text without allocating a line at a time.
 struct W<'a>(&'a mut fscore::text::Text);
@@ -364,6 +365,7 @@ pub fn proc_show(name: &str, pid: u32, out: &mut fscore::text::Text) -> Result<(
     match name {
         "shm" => shm::proc_show(ns, &v, pns, &mut W(out)),
         "sem" => sem::proc_show(ns, &v, &mut W(out)),
+        "msg" => msg::proc_show(ns, &v, pns, &mut W(out)),
         _ => Err(ENOENT),
     }
 }

@@ -2,7 +2,7 @@
 //! are in `vfs_server::sysvipc`.
 
 use super::*;
-use vfs::sysvipc::{self as ipc, ctl, sem, shm, Caller, NewPerm, Perm, EINVAL, ENOMEM};
+use vfs::sysvipc::{self as ipc, ctl, msg, sem, shm, Caller, NewPerm, Perm, EINVAL, ENOMEM};
 
 const E2BIG: isize = -7;
 const EFAULT: isize = -14;
@@ -274,6 +274,97 @@ fn do_semctl(id: i32, num: i32, cmd: i32, arg: usize) -> Result<i32, isize> {
 const SEMID_DS: usize = 104;
 #[cfg(target_arch = "aarch64")]
 const SEMID_DS: usize = 88;
+
+// ── Message queues ───────────────────────────────────────────────────────────
+
+const IPC_NOWAIT: u32 = 0o4000;
+const MSG_NOERROR: u32 = 0o10000;
+const MSG_EXCEPT: u32 = 0o20000;
+const MSG_COPY: u32 = 0o40000;
+const MSG_STAT: i32 = 11;
+const MSG_INFO: i32 = 12;
+const MSG_STAT_ANY: i32 = 13;
+
+pub fn msgget(key: usize, flags: usize) -> isize {
+    ret(Caller::current().and_then(|c| msg::get(&c, key as i32, flags as u32)))
+}
+
+/// A wait that a signal ended starts again when no handler runs.
+fn restart<T>(r: Result<T, isize>) -> Result<T, isize> { r.map_err(|e| if e == ipc::EINTR { ERESTARTNOHAND } else { e }) }
+
+/// msgsnd(2); `from` is a long, the type, and then `len` bytes.
+pub fn msgsnd(id: usize, from: usize, len: usize, flags: usize) -> isize { ret(done(do_msgsnd(id as i32, from, len, flags as u32))) }
+
+fn do_msgsnd(id: i32, from: usize, len: usize, flags: u32) -> Result<(), isize> {
+    let mtype = ua::read_user::<i64>(from).ok_or(EFAULT)?;
+    let c = Caller::current()?;
+    if len > ctl::limits(c.ns).msgmax as usize || id < 0 || mtype < 1 { return Err(EINVAL); }
+    let mut m = msg::Msg::new(mtype, len)?;
+    // SAFETY: the message has `len` bytes.
+    if unsafe { ua::copy_from_user(m.data.as_mut_ptr(), from + 8, len) } != 0 { return Err(EFAULT); }
+    restart(msg::send(&c, id, m, flags & IPC_NOWAIT != 0))
+}
+
+pub fn msgrcv(id: usize, to: usize, max: usize, mtype: usize, flags: usize) -> isize {
+    match do_msgrcv(id as i32, to, max, mtype as i64, flags as u32) { Ok(n) => n as isize, Err(e) => e }
+}
+
+fn do_msgrcv(id: i32, to: usize, max: usize, mtype: i64, flags: u32) -> Result<usize, isize> {
+    if id < 0 || max > isize::MAX as usize { return Err(EINVAL); }
+    let nowait = flags & IPC_NOWAIT != 0;
+    let want = if flags & MSG_COPY != 0 {
+        if flags & MSG_EXCEPT != 0 || !nowait { return Err(EINVAL); }
+        msg::Want::Nth(mtype)
+    } else if mtype == 0 { msg::Want::First }
+        else if mtype < 0 { msg::Want::UpTo(mtype.checked_neg().unwrap_or(i64::MAX)) }
+        else if flags & MSG_EXCEPT != 0 { msg::Want::Not(mtype) } else { msg::Want::Type(mtype) };
+    let c = Caller::current()?;
+    let m = restart(msg::receive(&c, id, want, max, flags & MSG_NOERROR != 0, nowait))?;
+    let n = m.data.len().min(max);
+    // As on Linux, a message that cannot be copied is lost: it has left the queue.
+    // SAFETY: `n` bytes of the message.
+    if !ua::write_user(to, m.mtype) || unsafe { ua::copy_to_user(to + 8, m.data.as_ptr(), n) } != 0 { return Err(EFAULT); }
+    Ok(n)
+}
+
+pub fn msgctl(id: usize, cmd: usize, buf: usize) -> isize { ret(do_msgctl(id as i32, cmd as i32, buf)) }
+
+fn do_msgctl(id: i32, cmd: i32, buf: usize) -> Result<i32, isize> {
+    if id < 0 || cmd < 0 { return Err(EINVAL); }
+    let c = Caller::current()?;
+    match cmd {
+        IPC_INFO | MSG_INFO => {
+            let l = ctl::limits(c.ns);
+            // msgpool, msgmap, msgmax, msgmnb, msgmni, msgssz, msgtql; msgseg is a short.
+            let mut v = [512_000, 16384, l.msgmax, l.msgmnb, l.msgmni, 16, 16384];
+            if cmd == MSG_INFO { let (queues, msgs, bytes) = msg::usage(&c)?; v[0] = queues as u32; v[1] = msgs as u32; v[6] = bytes as u32; }
+            let mut o = Out::<32>::new();
+            for (i, v) in v.into_iter().enumerate() { o.u32(4 * i, v); }
+            o.u32(28, 0xffff);
+            o.put(buf)?;
+            Ok(msg::max_index(&c))
+        }
+        IPC_STAT | MSG_STAT | MSG_STAT_ANY => {
+            let s = msg::stat(&c, id, cmd != IPC_STAT, cmd == MSG_STAT_ANY)?;
+            let mut o = Out::<120>::new();
+            o.perm(&c, &s.perm);
+            for (at, v) in [(48, s.stime as u64), (56, s.rtime as u64), (64, s.ctime as u64), (72, s.bytes), (80, s.count), (88, s.max)] { o.u64(at, v); }
+            o.u32(96, vpid(s.lspid));
+            o.u32(100, vpid(s.lrpid));
+            o.put(buf)?;
+            Ok(if cmd == IPC_STAT { 0 } else { s.id })
+        }
+        IPC_SET => {
+            let b = ua::read_user::<[u8; 120]>(buf).ok_or(EFAULT)?;
+            let (mut p, mut max) = ([0u8; 48], [0u8; 8]);
+            p.copy_from_slice(&b[..48]);
+            max.copy_from_slice(&b[88..96]);
+            done(msg::set(&c, id, &new_perm(&c, &p)?, u64::from_ne_bytes(max)))
+        }
+        IPC_RMID => done(msg::remove(&c, id)),
+        _ => Err(EINVAL),
+    }
+}
 
 /// Once, at boot.
 pub fn init() { ipc::init(); }

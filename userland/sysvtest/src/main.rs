@@ -1,5 +1,5 @@
 //! sysvtest -- System V IPC on raw system calls: identifiers, permissions, lifetimes, limits, namespaces, /proc files.
-//! `sysvtest [shm|sem]`; without an argument every part. The same checks pass on Linux; those that need root (another user, a
+//! `sysvtest [shm|sem|msg]`; without an argument every part. The same checks pass on Linux; those that need root (another user, a
 //! new IPC namespace) are skipped without it. Exits with the number of failed checks.
 
 #![feature(c_variadic)]
@@ -8,6 +8,7 @@
 
 #[path = "../../muslrt/rt.rs"]
 mod rt;
+mod msg;
 mod sem;
 mod shm;
 
@@ -32,6 +33,7 @@ pub mod nr {
     pub const MPROTECT: i64 = 10; pub const MUNMAP: i64 = 11; pub const MREMAP: i64 = 25;
     pub const UNSHARE: i64 = 272; pub const SETGROUPS: i64 = 116; pub const SETRESGID: i64 = 119; pub const SETRESUID: i64 = 117;
     pub const CLOCK_GETTIME: i64 = 228; pub const CLONE: i64 = 56;
+    pub const MSGGET: i64 = 68; pub const MSGSND: i64 = 69; pub const MSGRCV: i64 = 70; pub const MSGCTL: i64 = 71;
     pub const SEMGET: i64 = 64; pub const SEMOP: i64 = 65; pub const SEMCTL: i64 = 66; pub const SEMTIMEDOP: i64 = 220;
     pub const SHMGET: i64 = 29; pub const SHMAT: i64 = 30; pub const SHMCTL: i64 = 31; pub const SHMDT: i64 = 67;
 }
@@ -41,6 +43,7 @@ pub mod nr {
     pub const MPROTECT: i64 = 226; pub const MUNMAP: i64 = 215; pub const MREMAP: i64 = 216;
     pub const UNSHARE: i64 = 97; pub const SETGROUPS: i64 = 159; pub const SETRESGID: i64 = 149; pub const SETRESUID: i64 = 147;
     pub const CLOCK_GETTIME: i64 = 113; pub const CLONE: i64 = 220;
+    pub const MSGGET: i64 = 186; pub const MSGSND: i64 = 189; pub const MSGRCV: i64 = 188; pub const MSGCTL: i64 = 187;
     pub const SEMGET: i64 = 190; pub const SEMOP: i64 = 193; pub const SEMCTL: i64 = 191; pub const SEMTIMEDOP: i64 = 192;
     pub const SHMGET: i64 = 194; pub const SHMAT: i64 = 196; pub const SHMCTL: i64 = 195; pub const SHMDT: i64 = 197;
 }
@@ -170,6 +173,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     if part == b"after-exec" { return shm::after_exec(parse(arg(argv, 2)), parse(arg(argv, 3))); }
     if part.is_empty() || part == b"shm" { shm::run(); }
     if part.is_empty() || part == b"sem" { sem::run(); }
+    if part.is_empty() || part == b"msg" { msg::run(); }
     puts(b"--- sysvtest done: "); putn(FAILS as i64); puts(b" failed ---\n");
     FAILS
 }

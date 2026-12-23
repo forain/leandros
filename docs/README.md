@@ -23,7 +23,7 @@ New here? Read [Overview](overview/README.md), then [Getting started](getting-st
 - [Memory management](kernel/memory.md) — buddy, slab, VMM, demand paging, CoW, the unified page cache, W^X, user-copy discipline
 - [Scheduler and SMP](kernel/scheduler.md) — run queue, context switch, CPU bring-up, watchdog
 - [IPC](kernel/ipc.md) — ports, messages, `sys_call`, auxv service discovery
-- [System V IPC](kernel/sysvipc.md) — shared memory segments, semaphores
+- [System V IPC](kernel/sysvipc.md) — shared memory segments, semaphores, message queues
 - [System calls](kernel/syscalls.md) — the native ABI and the Linux personality
 - [Processes](kernel/processes.md) — thread groups, `fork`/`execve`, the ELF loader, credentials
 - [Threads and futexes](kernel/threads-and-futex.md) — `clone(CLONE_VM)`, `futex`, the pthreads split

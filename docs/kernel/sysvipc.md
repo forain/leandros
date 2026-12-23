@@ -1,6 +1,6 @@
 # System V IPC
 
-Shared memory segments (`shmget`, `shmat`, `shmdt`, `shmctl`) and semaphore sets (`semget`, `semop`, `semtimedop`, `semctl`), with Linux's numbers, 64-bit structures, permission rules, errors and `/proc` files on both architectures. This is what PostgreSQL, X11's MIT-SHM and `fakeroot` ask for by key. POSIX message queues are a different thing ([../servers/vfs.md](../servers/vfs.md)), and so are the kernel's own ports ([ipc.md](ipc.md)).
+Shared memory segments (`shmget`, `shmat`, `shmdt`, `shmctl`), semaphore sets (`semget`, `semop`, `semtimedop`, `semctl`) and message queues (`msgget`, `msgsnd`, `msgrcv`, `msgctl`), with Linux's numbers, 64-bit structures, permission rules, errors and `/proc` files on both architectures. This is what PostgreSQL, X11's MIT-SHM and `fakeroot` ask for by key. POSIX message queues are a different thing ([../servers/vfs.md](../servers/vfs.md)), and so are the kernel's own ports ([ipc.md](ipc.md)).
 
 ## Overview
 
@@ -11,7 +11,8 @@ Shared memory segments (`shmget`, `shmat`, `shmdt`, `shmctl`) and semaphore sets
 | Memory of a segment | an `mm::shmem::ShmObj` | [mm/src/shmem.rs](../../mm/src/shmem.rs) |
 | Limits (`/proc/sys/kernel`) | `shmmax` (2^64 − 2^24 − 1 bytes), `shmall` (half of the memory, in pages), `shmmni` (4096) | `sysvipc/ctl.rs` |
 | Semaphore limits | `/proc/sys/kernel/sem`: 32000 in a set, 1024000000 in all, 500 operations in a call, 32000 sets | `sysvipc/ctl.rs` |
-| Lists | `/proc/sysvipc/{shm,sem}` | `proc_show` |
+| Queue limits | `msgmax` (8192 bytes in a message), `msgmnb` (16384 bytes in a new queue), `msgmni` (32000 queues) | `sysvipc/ctl.rs` |
+| Lists | `/proc/sysvipc/{shm,sem,msg}` | `proc_show` |
 
 ## How it works
 
@@ -45,9 +46,15 @@ A waiting thread is inside a `must_finish` section ([scheduler.md](scheduler.md)
 
 **`SEM_UNDO`.** The adjustments are kept in the set, one array per *undo list*, and are allocated before the call can wait, so that whoever completes the call needs no memory. A list belongs to a process: threads made by `pthread_create` (`CLONE_SYSVSEM`) share it. Three cases have an entry of their own: a thread made without that flag, a process made with it (it shares its parent's list), and a thread that called `unshare(CLONE_SYSVSEM)`. The entry of a new task is reserved before the task exists (`clone_place`), so a clone that cannot have one fails instead of running without. The last owner's exit applies the list, limits the values to 0 and 32767, and lets waiting threads go on; a change of the IPC namespace does the same, and `execve` keeps the list. `SETVAL` and `SETALL` clear the adjustments of the semaphores they set.
 
+### Message queues
+
+Messages go from hand to hand, in the same way. A waiting receiver's entry says which types it takes (`Want`: any, one type, all but one, or the lowest up to a value) and how long a message may be; a message that comes in is put into the first entry that wants it, and a receiver whose buffer is too small gets `E2BIG` while the message goes on to the next one. A waiting sender's entry holds its message; whoever makes room moves it into the queue, oldest first, and a message that does not fit yet does not hold up smaller ones behind it. The queue is full when either its bytes or its number of messages would pass `msg_qbytes`, so empty messages are limited too.
+
+`msgsnd` copies the message in before it takes the lock and `msgrcv` copies it out after it has released it; a message whose copy to user space fails is lost, as on Linux. A signal gives `EINTR` if a handler runs, else the call starts again. `IPC_SET` makes waiting receivers check the permissions again and lets senders in if the queue is larger now; a limit above `msgmnb` needs `CAP_SYS_RESOURCE`.
+
 ### Kernel memory
 
-Semaphore sets and undo arrays take kernel memory that no process owns. All namespaces together may use a sixteenth of the memory (`Charge`); beyond that the calls fail with `ENOMEM`.
+Semaphore sets, undo arrays and messages take kernel memory that no process owns. All namespaces together may use a sixteenth of the memory (`Charge`); beyond that the calls fail with `ENOMEM`.
 
 ### Locking
 

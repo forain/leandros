@@ -51,7 +51,7 @@ Core (this writer's pages):
 - [Memory management](memory.md) — buddy and slab, `AddressSpace`/VMAs, demand paging, lazy copy-on-write fork, the unified page cache, tmpfs/memfd VMOs, W^X, user-copy accessors, and the `ENOMEM` sites.
 - [Scheduler and SMP](scheduler.md) — the global EEVDF run queue, dispatch, preemption, FP/SIMD policy, CPU bring-up and dense CPU indices, the tick watchdog, idle, affinity, the `Stopped` state, kernel threads and sleeping locks.
 - [IPC](ipc.md) — ports, messages, `sys_call` reply ports, direct handlers, the `LIVE_BUCKETS` story, and auxv service discovery.
-- [System V IPC](sysvipc.md) — shared memory segments and semaphore sets: identifiers, permissions, namespaces, waiting, undo.
+- [System V IPC](sysvipc.md) — shared memory segments, semaphore sets and message queues: identifiers, permissions, namespaces, waiting, undo.
 - [System calls](syscalls.md) — the original native IPC ABI, the Linux personality, per-architecture numbers, the single path resolver, and errno conventions.
 - [x86-64](arch-x86_64.md) — GDT/TSS/IDT, APIC and x2APIC, per-CPU SYSCALL stacks, PAT on every CPU, TLB shootdowns, MSI/MSI-X vectors.
 - [AArch64](arch-aarch64.md) — exception vectors, GICv2/GICv3, the virtual timer, the softfloat kernel, MAIR and SCTLR policy, PSCI.

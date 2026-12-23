@@ -990,6 +990,7 @@ mod nr {
     pub const EPOLL_PWAIT:    usize = 22;
     pub const EPOLL_PWAIT2:   usize = 441;
     pub const EVENTFD2:       usize = 19;
+    pub const MSGGET: usize = 186; pub const MSGCTL: usize = 187; pub const MSGRCV: usize = 188; pub const MSGSND: usize = 189;
     pub const SEMGET: usize = 190; pub const SEMCTL: usize = 191; pub const SEMTIMEDOP: usize = 192; pub const SEMOP: usize = 193;
     pub const SHMGET: usize = 194; pub const SHMCTL: usize = 195; pub const SHMAT: usize = 196; pub const SHMDT: usize = 197;
     pub const MQ_OPEN: usize = 180; pub const MQ_UNLINK: usize = 181; pub const MQ_TIMEDSEND: usize = 182;
@@ -1289,6 +1290,7 @@ mod nr {
     pub const EPOLL_PWAIT:    usize = 281;
     pub const EPOLL_PWAIT2:   usize = 441;
     pub const EVENTFD2:       usize = 290;
+    pub const MSGGET: usize = 68; pub const MSGSND: usize = 69; pub const MSGRCV: usize = 70; pub const MSGCTL: usize = 71;
     pub const SEMGET: usize = 64; pub const SEMOP: usize = 65; pub const SEMCTL: usize = 66; pub const SEMTIMEDOP: usize = 220;
     pub const SHMGET: usize = 29; pub const SHMAT: usize = 30; pub const SHMCTL: usize = 31; pub const SHMDT: usize = 67;
     pub const MQ_OPEN: usize = 240; pub const MQ_UNLINK: usize = 241; pub const MQ_TIMEDSEND: usize = 242;
@@ -2768,6 +2770,10 @@ fn dispatch_inner(
         MQ_TIMEDRECEIVE => sys_mq_timedreceive(a0, a1, a2, a3, a4),
         MQ_NOTIFY      => sys_mq_notify(a0, a1),
         MQ_GETSETATTR  => sys_mq_getsetattr(a0, a1, a2),
+        MSGGET         => sysvipc::msgget(a0, a1),
+        MSGSND         => sysvipc::msgsnd(a0, a1, a2, a3),
+        MSGRCV         => sysvipc::msgrcv(a0, a1, a2, a3, a4),
+        MSGCTL         => sysvipc::msgctl(a0, a1, a2),
         SEMGET         => sysvipc::semget(a0, a1, a2),
         SEMOP          => sysvipc::semtimedop(a0, a1, a2, 0),
         SEMTIMEDOP     => sysvipc::semtimedop(a0, a1, a2, a3),
