@@ -1793,8 +1793,8 @@ fn loop_ioctl(pid: u32, n: u8, dev: u16, cmd: usize, arg: usize) -> isize {
             // reopening a truncated path could bind a different file.
             if plen >= path.len() { return -36; } // ENAMETOOLONG
             let (kind, size) = match open_backing(&path[..plen]) {
-                Some(v) => v,
-                None => return -2, // ENOENT
+                Ok(v) => v,
+                Err(e) => return e,
             };
             {
                 let mut l = LOOPS.lock();
@@ -1883,18 +1883,21 @@ pub(crate) fn fd_path_kernel(pid: u32, fd: usize, out: &mut [u8; 128], h: Held) 
     if r <= 0 { None } else { Some((r as usize).min(len)) }
 }
 
-/// Open `path` privately for a loop binding. Returns the vnode and its size.
-fn open_backing(path: &[u8]) -> Option<(VnodeKind, u64)> {
+/// Open `path` privately for a loop binding: the vnode, held until [`close_backing`], and its size. Only a regular file.
+fn open_backing(path: &[u8]) -> Result<(VnodeKind, u64), isize> {
     // tmpfs first, mirroring `tmpfs_path`'s precedence over the mount table
     // (after pivot_root every absolute path matches a mount prefix).
     if let Some(tp) = tmpfs_path(path) {
         let tmp = TMP_FILES.lock();
-        let idx = tmp_find(&tmp, tp)?;
+        let idx = tmp_find(&tmp, tp).ok_or(-2isize)?;
         let owner = tmp_owner(&tmp[..], idx);
-        let len = tmp[owner].len as u64;
-        return Some((VnodeKind::TmpFile { idx: owner, pos: 0, writable: true, ofd: 0 }, len));
+        let e = &tmp[owner];
+        if e.is_dir || e.is_link || e.is_fifo || e.is_sock || e.devtype != 0 { return Err(-22); } // EINVAL
+        let kind = VnodeKind::TmpFile { idx: owner, pos: 0, writable: true, ofd: 0 };
+        tmp_fdref_inc(&kind); // the file outlives its name, as with an open descriptor
+        return Ok((kind, e.len as u64));
     }
-    let port = find_mount_port(path)?;
+    let port = find_mount_port(path).ok_or(-2isize)?;
     // NUL-terminate for the mount server's own `read_cstr`.
     let mut cpath = alloc::vec![0u8; path.len() + 1];
     cpath[..path.len()].copy_from_slice(path);
@@ -1904,9 +1907,9 @@ fn open_backing(path: &[u8]) -> Option<(VnodeKind, u64)> {
     open.data[8..16].copy_from_slice(&(O_RDWR as u64).to_le_bytes());
     open.data[16..24].copy_from_slice(&0u64.to_le_bytes());
     let fid = reply_val(&call_port(port, open));
-    if fid < 0 { return None; }
+    if fid < 0 { return Err(-2); }
     let kind = VnodeKind::MountedFile { port, file_id: fid as u32 };
-    Some((kind, backing_size(kind)))
+    Ok((kind, backing_size(kind)))
 }
 
 fn backing_size(kind: VnodeKind) -> u64 {
@@ -1926,6 +1929,10 @@ fn backing_size(kind: VnodeKind) -> u64 {
 }
 
 fn close_backing(kind: VnodeKind) {
+    if let VnodeKind::TmpFile { idx, .. } = kind {
+        tmp_fdref_dec(&kind);
+        tmp_release_ephemeral(idx);
+    }
     if let VnodeKind::MountedFile { port, file_id } = kind {
         let mut m = Message::empty();
         m.tag = VFS_CLOSE;
