@@ -761,9 +761,9 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     // Alt-Del goes to init as SIGINT from now on, as every Linux init asks.
     let ctl = initctl_listen();
     syscall4(nr::REBOOT, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_CAD_OFF, 0);
-    // `thermal.test_noinit=1` (test knob): init ignores SIGUSR2 so the kernel's fallback power-off is exercised.
+    // `thermal.test_noinit=1` (test knob): init ignores SIGUSR2 and a critical battery, so the kernel's fallback power-off is exercised.
     let usr2_ignored = cmdline_has(b"thermal.test_noinit=1");
-    if usr2_ignored { write_str("[init] thermal.test_noinit=1: ignoring SIGUSR2\n"); }
+    if usr2_ignored { write_str("[init] thermal.test_noinit=1: ignoring SIGUSR2 and the battery\n"); }
     loop {
         if !usr2_ignored && sigusr2_pending() {
             write_str("[init] SIGUSR2 from the kernel (critical temperature or battery): power-off\n");
@@ -774,7 +774,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
                 shutdown_system(action, ctl);
             }
         }
-        battery_tick(ctl);
+        if !usr2_ignored { battery_tick(ctl); }
         let mut status = 0i32;
         // WNOHANG and a short sleep instead of a blocking wait4, so the
         // memory-pressure guard gets to run while nothing exits.

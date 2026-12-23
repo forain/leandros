@@ -14,6 +14,8 @@ is checked with `leandros-sysbus upower` under dbus-run-session.
   cancel      1 % discharging arms init's grace period; the charger returning cancels it, the VM stays up
   poweroff    a file written just before, then 21 -> 1 %: grace period, orderly shutdown (sync, unmount, power-off), QEMU exits
   boot2       same images: the file is there, the root was a clean unmount (no recovery)
+  backstop    init does nothing at 1 % and the kernel's own shutdown hangs before its sync (knobs thermal.test_noinit=1,
+              stop.test_hang=sync): the power still goes off, within 60 + 3 + 30 s of the critical reading
 
 Boots its own image clones; LEANDROS_RUN_ID must be set. Prints `batlow_<step>: PASS|FAIL`, exit 0 iff all passed.
 """
@@ -226,6 +228,24 @@ def run(arch, scale, drv, login):
     step("file_survived", marker and marker[0] in got and "battlow-marker.copy" in got, f"marker={marker}")
     step("clean_unmount", bool(clean) and "roll-forward" not in boot_log.lower(), "root checkpoint was a clean unmount")
     ser.close()
+
+    # nobody answers: init ignores the battery, the kernel's shutdown hangs; the power must go off all the same
+    drv("stop", t=120)
+    subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), os.environ["LEANDROS_DISK_IMAGE"],
+                    "acpi_power.fake=1 thermal.test_noinit=1 thermal.emergency_ms=3000 stop.test_hang=sync"], check=True, stdout=subprocess.DEVNULL)
+    mark = log_size()
+    if drv("start", arch) != 0 or not step("boot3", login(), "init ignores the battery"):
+        return
+    if log_size() < mark:
+        mark = 0
+    driver.serial_run(f"echo 1 > {BAT}/capacity; echo Discharging > {BAT}/status; echo 0 > {AC}/online; echo set-ok", timeout=30 * scale, arch=arch)
+    t0 = time.time()
+    while time.time() - t0 < 240 * scale and driver._qemu_pid() is not None:
+        time.sleep(1)
+    text = log_since(mark)
+    seen = [bool(re.search(p, text)) for p in (r"battery critical for 60 s", r"init did not power off within 3000 ms",
+                                                r"\[STOPTEST\] shutdown hangs here", r"cutting the power without a sync")]
+    step("backstop", driver._qemu_pid() is None and all(seen), f"asked/fallback/hung/cut={seen} after {time.time() - t0:.0f}s")
 
 
 if __name__ == "__main__":
