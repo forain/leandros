@@ -12,6 +12,12 @@ use super::*;
 use xfs_log::{LogDev, LogError, LogState, XLog};
 
 /// The device of the log writer.
+///
+/// Memory below `blk_write` (called with the transaction mutex held, in the nofail scope): the log writer hands over at most one
+/// log record (33 KiB) or one metadata buffer (`MAX_BUF_BB`: 512 KiB) per call. The block layer allocates nothing for it, and of the drivers only
+/// NVMe does: one list entry per command (`exec_reqs`), a few hundred bytes for that length. virtio-blk, USB storage, SDHCI and
+/// module disks copy through buffers made when the disk was found. So no request there is larger than the pool serves (32 KiB);
+/// a caller that writes file data through here in one long call would have to split it.
 pub(crate) struct KDev {
     blk: SharedBlk,
     dev: usize,

@@ -549,7 +549,11 @@ pub fn set_slow_hooks(h: &'static SlowHooks) { SLOW_HOOKS.store(h as *const _ as
 /// Longest one allocation waits for memory in total.
 const SLOW_LIMIT_NS: u64 = 10_000_000_000;
 /// A nofail wait for a block of order 1..=3 in fragmented memory this long is treated as a shortage (OOM kill, then panic).
-const NOFAIL_FRAG_LIMIT_NS: u64 = 30_000_000_000;
+/// The same time after which an ordinary allocation gives up (Linux kills after a few failed rounds of compaction, well below
+/// that). The waiting task holds its file system's lock, so everybody else who writes there waits too: far below the 120 s of
+/// a hung task, and longer than two victims need to give their memory back (`sched::oom`: 3 s each), because it is also the
+/// least time between two such kills.
+const NOFAIL_FRAG_LIMIT_NS: u64 = SLOW_LIMIT_NS;
 /// Rounds after which a failure with memory above the reserve (fragmentation or a lost race, nothing to
 /// kill for) gives up.
 const BACK_ROUNDS: u32 = 4;
