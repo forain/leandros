@@ -10930,24 +10930,14 @@ fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
             });
         }
     }
-    if let Some((pid, rest)) = proc_magic(b, b"cwd") {
-        if rest.is_empty() {
-            let Some(c) = proc_hop(pid, false) else { return Err(-2) };
-            return KPath::from_ns(c?.0.to_vec());
-        }
-    }
-    if let Some((pid, rest)) = proc_magic(b, b"root") {
-        if rest.is_empty() {
-            if sched::exists_probe(pid) != 0 { return Err(-2); }
-            // Another process in a different mount namespace (a Flatpak
-            // sandbox, its xdg-dbus-proxy): the open lands on the root of
-            // THAT namespace's tree, as on Linux, so xdg-desktop-portal can
-            // read `<root>/.flatpak-info` for every caller. The link text
-            // (readlink) stays refused: it cannot be written in our view.
-            // A chrooted target lands on its fs root inside its namespace.
-            let Some(h) = proc_hop(pid, true) else { return Err(-2) };
-            let (r, tm) = h?;
-            return if tm != sched::current_mntns() { KPath::from_ns_mnt(r.to_vec(), tm) } else { KPath::from_ns(r.to_vec()) };
+    // Of another process in a different mount namespace (a Flatpak sandbox, its xdg-dbus-proxy): the open lands in THAT
+    // namespace's tree, as on Linux, so xdg-desktop-portal can read `<root>/.flatpak-info` for every caller. The link text
+    // (readlink) stays refused: it cannot be written in our view. A chrooted target's root is its root inside its namespace.
+    for (what, is_root) in [(&b"cwd"[..], false), (b"root", true)] {
+        if let Some((pid, b"")) = proc_magic(b, what) {
+            let Some(h) = proc_hop(pid, is_root) else { return Err(-2) };
+            let (dir, tm) = h?;
+            return if tm != sched::current_mntns() { KPath::from_ns_mnt(dir.to_vec(), tm) } else { KPath::from_ns(dir.to_vec()) };
         }
     }
     // /proc/<own pid>/fd/N naming a file on a mounted filesystem: reopen it
@@ -14580,9 +14570,9 @@ fn sys_chdir(path_ptr: usize) -> isize {
     let magic = proc_magic(path.bytes(), b"cwd").map_or(false, |(_, r)| r.is_empty())
         || proc_magic(path.bytes(), b"root").map_or(false, |(_, r)| r.is_empty());
     let path = match follow_magic_final(path) { Ok(p) => p, Err(e) => return e };
-    if magic { sched::set_cwd(path.ns_bytes()); return 0; }
+    if magic && path.tree() == sched::current_mntns() { sched::set_cwd(path.ns_bytes()); return 0; }
     // The cwd is a path of the caller's mount tree.
-    if !path.in_own_tree() { return -2; }
+    if !path.in_own_tree() { return if magic { -13 } else { -2 }; }
 
     // Check the target exists by opening it O_RDONLY. Probe the *resolved*
     // path: re-resolving the user pointer here would repeat the work, and
@@ -15339,20 +15329,25 @@ fn proc_linked<T>(pid: u32, mut f: impl FnMut() -> Result<T, isize>) -> Result<T
     }
 }
 
-/// Where /proc/<pid>/root (`is_root`) or /proc/<pid>/cwd leads, with the mount namespace that path is one of. None: no such
-/// process or no directory. The cwd is a path string of the target's mount namespace: until it can be translated through that
-/// namespace's tree, a link into a different one is refused (EACCES) instead of being resolved in the caller's view. The root
-/// may also be in another namespace than 0, whose tree translates what follows.
+/// Where /proc/<pid>/root (`is_root`) or /proc/<pid>/cwd leads, with the mount namespace that path is one of: not always the
+/// caller's. None: no such process or no directory. EACCES: the caller may not follow it, or it leads into the first
+/// namespace, whose tree is not to be seen from another one.
 fn proc_hop(pid: u32, is_root: bool) -> Option<Result<(alloc::sync::Arc<[u8]>, sched::ns::NsId), isize>> {
     if sched::exists_probe(pid) != 0 { return None; }
     proc_linked(pid, || {
-        let tm = sched::ns::mntns_of(pid);
-        if tm != sched::current_mntns() && !(is_root && tm != 0) { return Err(-13); }
-        let p = if is_root { Some(sched::root_arc_of(pid).unwrap_or_else(|| alloc::sync::Arc::from(&b"/"[..]))) } else { sched::cwd_arc_of(pid) };
-        Ok(p.map(|p| (p, tm)))
+        // The path and its namespace have to belong together: the process may change both, without an execve.
+        loop {
+            let tm = sched::ns::mntns_of(pid);
+            if tm == 0 && sched::current_mntns() != 0 { return Err(-13); }
+            let p = if is_root { Some(sched::root_arc_of(pid).unwrap_or_else(|| alloc::sync::Arc::from(&b"/"[..]))) } else { sched::cwd_arc_of(pid) };
+            if sched::ns::mntns_of(pid) == tm { return Ok(p.map(|p| (p, tm))); }
+            if sched::signal::fatal_signal_pending() { return Err(-4); }
+            irq_window();
+        }
     }).transpose()
 }
 
+/// Is the text of a link of `pid` a path of the caller's tree? In another namespace it would name another directory.
 fn proc_same_mntns(pid: u32) -> bool { sched::ns::mntns_of(pid) == sched::current_mntns() }
 
 fn proc_magic<'a>(p: &'a [u8], what: &[u8]) -> Option<(u32, &'a [u8])> {
@@ -15398,7 +15393,7 @@ fn backing_walk_d(ns: &[u8], crossed: &mut bool, denied: &mut isize) -> Option<V
 }
 
 /// [`backing_walk_d`] for a task in mount namespace `mns` != 0.
-/// `via`: the mount the path ends on when its last hop was the root of a process in another mount namespace. A descriptor
+/// `via`: the mount the path ends on when its last hop was the root or cwd of a process in another mount namespace. A descriptor
 /// opened by the path belongs to it, so what is opened below that is resolved in the other tree too ([`tree_below`]).
 fn backing_walk_m(ns: &[u8], crossed: &mut bool, denied: &mut isize, mns: sched::ns::NsId,
                   mid: &mut u32, plen: &mut usize, via: &mut Option<vfs::MntRec>) -> Option<Vec<u8>> {

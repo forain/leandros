@@ -388,7 +388,8 @@ unsafe fn other_ns() {
             && mount(none, b"/\0".as_ptr(), none, MS_REC | MS_PRIVATE, none) == 0
             && bind(&P::new(&[d, b"/s"]), &P::new(&[d, b"/m"]), 0)
             && cover(&P::new(&[d, b"/m/d"]))
-            && bind(&mark(&P::new(&[d, b"/r"]).0, b""), &mark(b"", b""), 0)) as u8;
+            && bind(&mark(&P::new(&[d, b"/r"]).0, b""), &mark(b"", b""), 0)
+            && syscall(nr::CHDIR, P::new(&[d, b"/m/d"]).p()) == 0) as u8;
         write(up[1], &b, 1);
         read(end[0], &mut b, 1);
         _exit(0);
@@ -416,6 +417,18 @@ unsafe fn other_ns() {
         check(&[b"other_ns_script"], wifexited(st) && wexitstatus(st) == 7, st as i64);
     }
     if ok && open_nine(&P::new(&[b"/proc/", &n[i..], b"/root/proc"])) { test_chain(b"other_ns"); }
+    // By its working directory: as a path, as a descriptor, and as the caller's own one, which is refused or the same place.
+    let cwd = P::new(&[b"/proc/", &n[i..], b"/cwd"]);
+    let r = first(&Below { fd: AT_FDCWD, p: P::new(&[&cwd.0, b"/cov/f"]) }, false);
+    check(&[b"other_ns_cwd_path"], r == b'T' as i64, r);
+    let ok = ok && open_nine(&cwd);
+    check(&[b"other_ns_cwd_stage"], ok, *__errno_location() as i64);
+    if ok {
+        for proc in [false, true] { test_links(b"other_ns_cwd", b'H', proc, Some(b'C')); }
+        test_covers(b"other_ns_cwd", false);
+    }
+    let st = in_child(0, || syscall(nr::CHDIR, cwd.p()) != 0 || first(&Below { fd: AT_FDCWD, p: P::new(&[b"cov/f"]) }, false) == b'T' as i64);
+    check(&[b"other_ns_cwd_chdir"], st == 0, st as i64);
     close(FD as c_int);
     for fd in [end[1], up[0], end[0]] { close(fd); }
     waitpid(pid, core::ptr::null_mut(), 0);
