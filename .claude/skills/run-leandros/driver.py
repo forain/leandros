@@ -2174,6 +2174,19 @@ def _stage_long(ser, text, nonce, echo_timeout):
     return f". {path}; rm -f {path}"
 
 
+def print_abi_answers(ser, arch=None):
+    """Print the guest's `abi <call> <name|-> <level> <number> <count>` lines
+    (/proc/kmemstat): every option number the programs of this boot asked for
+    that has no implementation. `-` is a number no table knows. Called at the
+    end of a suite; it never changes the suite's result."""
+    try:
+        r = serial_run("grep '^abi ' /proc/kmemstat", timeout=30, arch=arch, ser=ser)
+        ls = [l.strip() for l in r.get("output", "").splitlines() if l.startswith("abi ")]
+        print("\n".join(ls) if ls else f"abi: no answers counted (rc={r.get('rc')})", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"abi: not read: {e!r}", flush=True)
+
+
 def serial_run(command, timeout=120, echo_timeout=None, arch=None, ser=None, raw=False):
     """Run `command` in the serial shell; return a dict
     {rc, status, output, secs}. status: 'ok' (sentinel seen), 'rc-file'
