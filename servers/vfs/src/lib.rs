@@ -2744,6 +2744,12 @@ pub fn fd_console_gen(pid: u32, fd: usize) -> u32 {
     match tbl.fds[fd].kind { VnodeKind::DevStdio { gen, .. } => gen, _ => 0 }
 }
 
+/// The console generation of the console `pid` started with, whatever its descriptors 0 to 2 are now.
+pub fn console_gen(pid: u32) -> u32 {
+    let mut tbls = TblSlot::new();
+    find_tbl(sched::tgid_of(pid), &mut tbls).map_or(0, |t| t.fds.con_gen)
+}
+
 /// `pid` took the console as its controlling terminal (TIOCSCTTY): its stdio
 /// on the console belongs to that login session from now on, and so does what
 /// its children inherit. A hangup ends those descriptors and leaves init's

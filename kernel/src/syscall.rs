@@ -15064,6 +15064,10 @@ fn sys_lseek(fd: usize, offset: usize, whence: usize) -> isize {
 // The flags belong to the console's open file description on Linux, which a
 // fork shares and an exec keeps: the child gets a copy at fork
 // (`stdio_flags_fork`), exec leaves them alone, a leader's exit drops them.
+// With `console.sharedflags=1` on the command line they are the open file's:
+// one word for the system console and one for that of the login session
+// (`SHARED_FLAGS`), seen by every process on it. Off by default: a program
+// that ends with O_NONBLOCK set leaves it to the shell, as on Linux.
 const O_NONBLOCK: u32 = 0x800;
 
 static STDIO_FLAGS: spin::Mutex<alloc::collections::BTreeMap<u32, u32>> =
@@ -15073,6 +15077,22 @@ static STDIO_FLAGS: spin::Mutex<alloc::collections::BTreeMap<u32, u32>> =
 /// case is one relaxed load and no lock.
 static STDIO_FLAGS_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// `[system console, login session's]`: the flags, with the console generation they belong to in the upper half. A new session
+/// begins without any.
+static SHARED_FLAGS: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn stdio_flags_shared() -> bool {
+    static KNOB: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    match KNOB.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            let on = crate::boot_cmdline().is_some_and(|c| c.split_ascii_whitespace().any(|w| w == "console.sharedflags=1"));
+            KNOB.store(1 + on as u8, core::sync::atomic::Ordering::Relaxed);
+            on
+        }
+        k => k == 2,
+    }
+}
+
 #[inline]
 fn stdio_flags_any() -> bool {
     STDIO_FLAGS_LEN.load(core::sync::atomic::Ordering::Relaxed) != 0
@@ -15081,6 +15101,11 @@ fn stdio_flags_any() -> bool {
 /// `tgid`'s console status flags (0 when none were set).
 fn stdio_flags(tgid: u32) -> u32 {
     if !stdio_flags_any() { return 0; }
+    if stdio_flags_shared() {
+        let gen = vfs::console_gen(tgid);
+        let v = SHARED_FLAGS[(gen != 0) as usize].load(core::sync::atomic::Ordering::Relaxed);
+        return if (v >> 32) as u32 == gen { v as u32 } else { 0 };
+    }
     STDIO_FLAGS.lock().get(&tgid).copied().unwrap_or(0)
 }
 
@@ -15095,7 +15120,7 @@ fn stdio_nonblocking(pid: u32) -> bool {
 /// plain thread's exit leaves its group's flags alone (they are keyed by
 /// tgid, which only a leader's pid matches).
 fn stdio_flags_close_all(pid: u32) {
-    if !stdio_flags_any() { return; }
+    if !stdio_flags_any() || stdio_flags_shared() { return; }
     let mut tbl = STDIO_FLAGS.lock();
     tbl.remove(&pid);
     STDIO_FLAGS_LEN.store(tbl.len(), core::sync::atomic::Ordering::Relaxed);
@@ -15108,11 +15133,20 @@ fn set_stdio_flags(pid: u32, flags: u32) {
 /// fork: the child shares the parent's console description on Linux, so it
 /// starts with the parent's flags.
 fn stdio_flags_fork(parent_tgid: u32, child_tgid: u32) {
+    if stdio_flags_shared() { return; }
     let f = stdio_flags(parent_tgid);
     if f != 0 { set_stdio_flags_tgid(child_tgid, f); }
 }
 
 fn set_stdio_flags_tgid(tgid: u32, flags: u32) {
+    if stdio_flags_shared() {
+        let gen = vfs::console_gen(tgid);
+        if tty_server::console_hung(gen) { return; } // the word is the next session's by now
+        SHARED_FLAGS[(gen != 0) as usize].store((gen as u64) << 32 | flags as u64, core::sync::atomic::Ordering::Relaxed);
+        // From the first flag on every console read asks.
+        if flags != 0 { STDIO_FLAGS_LEN.store(1, core::sync::atomic::Ordering::Relaxed); }
+        return;
+    }
     let mut tbl = STDIO_FLAGS.lock();
     if flags == 0 { tbl.remove(&tgid); } else { tbl.insert(tgid, flags); }
     STDIO_FLAGS_LEN.store(tbl.len(), core::sync::atomic::Ordering::Relaxed);

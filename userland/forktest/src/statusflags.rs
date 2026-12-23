@@ -28,6 +28,7 @@ struct FdMsg { len: u32, _p: i32, level: i32, ty: i32, fd: i32, _p2: i32 }
 
 extern "C" {
     fn dup(fd: i32) -> i32;
+    fn open(path: *const u8, flags: i32, ...) -> i32;
     fn socket(domain: i32, ty: i32, proto: i32) -> i32;
     fn eventfd(init: u32, flags: i32) -> i32;
     fn ioctl(fd: i32, req: i32, ...) -> i32;
@@ -127,8 +128,25 @@ unsafe fn reads(fd: i32) -> i32 {
     if set(fd, false) { 0 } else { 3 }
 }
 
+/// Is `word` in the kernel's command line?
+unsafe fn booted_with(word: &[u8]) -> bool {
+    let mut b = [0u8; 4096];
+    let fd = open(b"/proc/cmdline\0".as_ptr(), 0);
+    let n = read(fd, b.as_mut_ptr() as *mut c_void, b.len());
+    close(fd);
+    n > 0 && b[..n as usize].split(|c| c.is_ascii_whitespace()).any(|w| w == word)
+}
+
 pub unsafe fn run() -> i32 {
     let mut bad = 0;
+    // Standard input, whatever it is: the console shares its flags between processes only with this option.
+    if booted_with(b"console.sharedflags=1") {
+        let was = nonblock(0);
+        let step = if !set(0, false) { 1 } else if !in_child(|| set(0, true)) || !nonblock(0) { 2 }
+            else if !in_child(|| nonblock(0) && set(0, false)) || nonblock(0) { 3 } else { 0 };
+        set(0, was);
+        bad += say(b"status_flags_stdin", step);
+    }
     let mut p = [0i32; 2];
     pipe(p.as_mut_ptr());
     bad += say(b"status_flags_pipe", check(p[0]));
