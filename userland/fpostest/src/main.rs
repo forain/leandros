@@ -99,6 +99,10 @@ const SYS_GETTID: i64 = 178;
 const SYS_COPY_FILE_RANGE: i64 = 326;
 #[cfg(target_arch = "aarch64")]
 const SYS_COPY_FILE_RANGE: i64 = 285;
+#[cfg(target_arch = "x86_64")]
+const SYS_PWRITEV2: i64 = 328;
+#[cfg(target_arch = "aarch64")]
+const SYS_PWRITEV2: i64 = 287;
 
 const WORKERS: usize = 4;
 /// One record: 64 bytes, the first 8 its number, the rest derived from it.
@@ -682,6 +686,8 @@ fn moved(o: &mut Out, dir: &str, what: &str, len: usize) {
                     match what {
                         "read" => read(fd, b.as_mut_ptr(), len),
                         "write" => write(fd, b.as_ptr(), len),
+                        // at the descriptor's position (-1), RWF_DSYNC
+                        "pwritev2 dsync" => { let iov = pieces(&mut b, len / 2); syscall(SYS_PWRITEV2, fd as i64, iov.as_ptr(), 2i64, -1i64, -1i64, 2i64) as isize }
                         _ => { let iov = pieces(&mut b, len / 2); writev(fd, iov.as_ptr(), 2) }
                     }
                 };
@@ -993,7 +999,7 @@ fn main() {
                             "closerace" => if !procs { for wr in [false, true] { for plug in [true, false] { close_race(&mut o, d, wr, plug); } } },
                             "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { close_vec(&mut o, d, w); } },
                             "closewait" => if !procs { for w in ["write", "read", "writev", "readv", "sendfile to", "sendfile from"] { close_wait(&mut o, d, w); } },
-                            "moved" => if !procs { for (w, n) in [("write", 100), ("write", 100_000), ("writev", 100), ("writev", 20_000), ("read", 100)] { moved(&mut o, d, w, n); } },
+                            "moved" => if !procs { for (w, n) in [("write", 100), ("write", 100_000), ("writev", 100), ("writev", 20_000), ("pwritev2 dsync", 100), ("pwritev2 dsync", 20_000), ("read", 100)] { moved(&mut o, d, w, n); } },
                             "setappend" => for w in ["write", "writev"] { set_append(&mut o, d, w, procs, how); },
                             "killcopy" => if !procs { kill_copy(&mut o, d); },
                             "seekneg" => if !procs { seek_neg(&mut o, d); },

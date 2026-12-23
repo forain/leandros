@@ -2486,9 +2486,9 @@ def main(argv, _claimed=False):
                     said = [l for l in lines if "FAIL" in l or any(f in l for f in names)][-12:] or lines[-8:]
                     print("\n".join("    | " + l[:400] for l in said), flush=True)
                 else:
-                    # how often a race test met its race: says what the PASS is worth
+                    # how often a race test met its race, how soon a kill worked: says what the PASS is worth
                     for l in r["output"].splitlines():
-                        if "with the call running at the" in l: print("    | " + l[:400], flush=True)
+                        if "with the call running at the" in l or "ms after SIGKILL" in l: print("    | " + l[:400], flush=True)
                 res.write(f"=== {c}: RC={rc} [{r['status']}, {r['secs']}s]\n{r['output']}\n")
                 res.flush()
                 entry["results"].append({"cmd": c, "rc": r["rc"], "status": r["status"],
